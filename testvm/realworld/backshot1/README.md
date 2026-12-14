@@ -2580,10 +2580,57 @@ row and the lane goes on with the next.  It erases the internal disk of every
 testbed in its lanes, over and over, so it starts only when the user asks for
 it.
 
-The driver is `bs1-all/bs1-all`, on the Mac (python3's standard library); it
-runs nothing but `backshot1 --on LANE STEP`, and ssh only for the REST
-store's free space (through Chopin) and a bootstrap's inputs (the enabled
-hosts of `testvm/hosts.json`, never Bigfoot).
+The driver is `bs1-all/bs1-all` (python3's standard library), on the
+controller: **Bigfoot** (`linux-og`, user m; the user's word, 2026-12-14),
+or the Mac.  It runs nothing but `backshot1 --on LANE STEP`, and ssh only
+for a bootstrap's inputs (the enabled hosts of `testvm/hosts.json`, never
+Bigfoot) and the REST store's free space: `df` of the store's directory on
+Bigfoot itself, through Chopin from anywhere else.  It keeps the controller
+awake: `systemd-inhibit --what=sleep:idle --mode=block` on Linux,
+`caffeinate` on macOS; without one (or logind refusing) it warns and runs
+on.
+
+**On Bigfoot.**  Everything is Bigfoot's own: the runs
+(`~/backotter-work/bs1all/`, each lane's backshot1 state in it), backshot1's
+per-testbed locks (`~/backotter-work/backshot1-locks`), the run records
+(`~/backotter-work/backshot1-runs`) and the keys (`~/.ssh/backshot1`).
+Locks are per controller, so while Bigfoot's run lives the Mac drives none
+of x13, a100, g3, not even `where`.  It runs from Bigfoot's `og1/`/`og2/`
+branch head once this work is on origin (the user pushes main, Bigfoot
+merges `origin/main`, clean).  It takes no farm claim (it uses no farm
+host), but Bigfoot's link and REST server carry every lane: no
+`sync-hosts`, image round or vm work starts on Bigfoot meanwhile (OtterGrind
+included).  "Only Chopin talks to Bigfoot" still holds for every other
+machine.  By hand, once, before the import:
+
+1. `~/.ssh/backshot1` on Bigfoot (0700): `id_ed25519`(`.pub`),
+   `known_hosts`, `ssh_host_ed25519_key`(`.pub`) as on the Mac (the same
+   files: one login key and the pinned host key `bs1-thinkpad`; copy them
+   by hand, never through a farm host's disk), and `rest-password`: the
+   `bs1` login's password, printable ASCII, no newline, 0600 (the server
+   keeps only its bcrypt in `/etc/restic-rest-server/htpasswd`, so it comes
+   from where the user keeps it).
+2. m@Bigfoot reaches `m@chopin.local` (and the other enabled hosts, for
+   bootstrap inputs) by ssh with BatchMode; m on Chopin has `sudo -n`
+   (the import reads mybig512's root-only files through it).
+3. Debian packages: `libarchive-tools` (bsdtar), `iputils-ping`,
+   `net-tools` or `iproute2`, `openssh-client`, `python3`, and
+   `libnss-mdns` with avahi for the `.local` names (`bs1-all check` looks
+   up `chopin.local` and, for a bootstrap row, hosts.json's enabled hosts,
+   without connecting; an ssh_config `Host` entry with its `HostName` does
+   too); `systemd-inhibit`
+   comes with systemd.  From an ssh login logind refuses m's block
+   inhibitor ("Interactive authentication required", seen on cinqcent
+   2026-12-14), and the driver then warns and runs on.  Bigfoot is a server
+   that doesn't suspend by itself, so that is fine; to have the inhibitor
+   anyway, the user (root) adds `/etc/polkit-1/rules.d/50-bs1-inhibit.rules`
+   returning `polkit.Result.YES` for `subject.user == "m"` and the actions
+   `org.freedesktop.login1.inhibit-block-sleep` and `...-block-idle`.
+4. `bs1-all check` until it lists nothing missing but (when a row wants it)
+   `mybig512-disk-passphrase`: only the import copies that file, so before
+   the import check may not list nothing.
+5. Then the import (below), then `bs1-all check` until it lists nothing
+   missing, `dry-run`, the tools dir, `start`.
 
 **The lanes** (`bs1-all dry-run` on 2026-12-14, rows.json `b5bc0ba1e69d`):
 
@@ -2600,14 +2647,17 @@ minutes.  Attended rows come first in each lane ("Attended runs go first").
 **Before a start.**
 
 - The library: `bs1-all/bs1-import-library --dry-run`, then without
-  `--dry-run`.  It copies each `import: copy` row's repository from
-  mybig512's copy (`--source HOST:DIR`, by default
-  `m@chopin.local:/bkoscratch/mybig512-20261206/tree/backshot1`; not there
-  on 2026-12-14, so the user says where) to the REST server, through the
-  REST protocol from that host, byte for byte, and checks it (`--check
-  structure`, or `read-data`).  It records each run on the Mac in
+  `--dry-run`, on the controller.  It copies each `import: copy` row's
+  repository from mybig512 (`--source HOST:DIR`, by default
+  `m@chopin.local:/mnt/mybig512/backshot1`: the drive, mounted read-only on
+  Chopin) to the REST server, through the REST protocol from that host,
+  byte for byte, and checks it (`--check structure`, or `read-data`).
+  mybig512's `keys/` and every `repo-password` are root's, so it reads
+  them through `sudo -n` on Chopin (`--sudo auto`, it says so; `--sudo no`
+  never).  It records each run on the controller in
   `~/backotter-work/backshot1-runs/SERIAL/RUN` with its `repo-url`, and
   mybig512's passphrase in `~/.ssh/backshot1/mybig512-disk-passphrase`.
+  The dry run from the Mac on 2026-12-14 found all 44 runs (142.8 GiB).
   It never deletes, and runs again safely (a partial copy is resumed).  A
   library row with no record parks at `lane.start`; the two `import: none`
   rows (KaOS on x13, TUXEDO on g3) take theirs from the testbed's drive by
@@ -2618,12 +2668,21 @@ minutes.  Attended rows come first in each lane ("Attended runs go first").
   `SHA256SUMS`.  `start --tools DIR` copies it into the run; each lane's
   start stages that copy on its drive (`backshot1 --on LANE stage
   RUNDIR/tools`), and `requeue --restage` stages a newer one.
-- `~/.ssh/backshot1/rest-password` on the Mac (missing on 2026-12-14).
-- `bs1-all dry-run [--lanes ...] [--only ROW...]` prints every lane's steps
-  as backshot1 commands and the rows that have no record yet; nothing runs.
+- `~/.ssh/backshot1/rest-password` on the controller (missing on the Mac
+  on 2026-12-14).
+- `bs1-all check [--lanes ...] [--only ROW...]` lists in one list what the
+  controller lacks: tools (bash, ssh, scp, python3 3.9+, ping, libarchive's
+  tar, arp or ip, sha256sum or shasum, df) and keys (above; `rest-password`
+  when a conf has `BACKUP_REPO`, `mybig512-disk-passphrase` when a row
+  needs it), with notes (`LANE-disk-passphrase` for typing a bootstrap's
+  boot, keep-awake, nss-mdns, where the store's df runs, the state dirs).
+  It asks no testbed; `start` refuses while it lists anything.
+- `bs1-all dry-run [--lanes ...] [--only ROW...]` prints the check, every
+  lane's steps as backshot1 commands and the rows that have no record yet;
+  nothing runs.
 - The user's part: each testbed on its PSU, lid open, its USB Ethernet in,
   its stick in one of its own ports (never a hub), no other USB stick,
-  nobody else's session on them; the Mac on power.  Then they type a
+  nobody else's session on them; the controller on power (Bigfoot's UPS).  Then they type a
   passphrase when a push asks (an old library run's is mybig512's, a
   bootstrap's the testbed's own; about 7 on a100, 7 on x13 and 5 on g3), and
   boot a stick (F12; g3: Esc as the stick leaves) when a lane shows no

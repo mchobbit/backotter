@@ -973,6 +973,10 @@ fn main_inner(args: &[String]) -> (u8, String) {
         if !matches!(opts.stages().as_slice(), [Stage::Plan | Stage::Status]) {
             exec::arm();
         }
+    } else if !matches!(opts.stages().as_slice(), [Stage::Plan | Stage::Status]) {
+        // A writing run in text mode: a SIGTERM or SIGHUP to bko-holt alone
+        // ends the command it runs and its ssh masters before bko-holt.
+        crate::sys::catch_term_signals();
     }
     let (code, out, err) = run(&opts, &text, &sys);
     if opts.json {

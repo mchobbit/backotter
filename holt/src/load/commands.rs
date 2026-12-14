@@ -1200,6 +1200,105 @@ macro_rules! dracut_keep_done {
     };
 }
 
+/// `dracut_keep_tab`!'s sh functions.
+///
+/// `t` reads a crypttab and prints each line as `ID NAME DEV`: DEV its
+/// device (UUID= and the like as their /dev/disk link), ID that device's
+/// MAJ:MIN, or DEV again when it isn't a block device that is there.
+///
+/// `h` reads such lines and prints dracut's --add-device for each device
+/// there and those under it.  Only a device named in a way that stays the
+/// same: a kernel name (/dev/sda3, /dev/dm-1) may be another device's in the
+/// rescue system, and dracut would take it as this machine's.  Any other
+/// name of a device-mapper device stays: /dev/VG/LV.
+///
+/// `u MAJ:MIN` prints a block device and those under it (a partition's
+/// disk, an LV's PVs, an array's members), as dracut's
+/// `check_block_and_slaves_all` follows them: `..` only when it is a block
+/// device.  An NVMe disk's is its controller's character device, and
+/// /dev/block/MAJ:MIN of that number is another device or none.
+macro_rules! dracut_tab_fns {
+    () => {
+        "t() { while read -r x d _ || [ -n \"$x\" ]; do case $x in ''|\\#*) continue ;; esac; \
+case $d in UUID=*) d=/dev/disk/by-uuid/${d#*=} ;; PARTUUID=*) d=/dev/disk/by-partuuid/${d#*=} ;; ID=*) d=/dev/disk/by-id/${d#*=} ;; \
+LABEL=*) d=/dev/disk/by-label/${d#*=} ;; PARTLABEL=*) d=/dev/disk/by-partlabel/${d#*=} ;; '') continue ;; esac; \
+set -- $(stat -L -c '%f %t %T' \"$d\" 2>/dev/null); case ${1-} in 6???) set -- \"$(printf '%d:%d' \"0x$2\" \"0x$3\")\" ;; *) set -- \"$d\" ;; esac; \
+printf '%s %s %s\\n' \"$1\" \"$x\" \"$d\"; done; }; \
+u() { echo \"$1\"; for y in \"/sys/dev/block/$1/slaves/\"* \"/sys/dev/block/$1/..\"; do \
+[ ! -e \"$y/dev\" ] || [ ! \"$y/subsystem\" -ef /sys/class/block ] || u \"$(cat \"$y/dev\")\"; done; }; \
+h() { while read -r d v p; do case $d:$p in [0-9]*:/dev/disk/*|[0-9]*:/dev/mapper/*|[0-9]*:/dev/md*) u \"$d\" ;; \
+[0-9]*:/dev/dm-*) ;; [0-9]*) [ ! -e \"/sys/dev/block/$d/dm\" ] || u \"$d\" ;; esac; done | sort -u | sed 's/^/--add-device /'; }; "
+    };
+}
+
+/// Before dracut: `c`, the restored image's own crypttab (`lsinitrd LSF`);
+/// empty when its listing `l` names none.
+macro_rules! dracut_tab_read {
+    ($lsf:literal) => {
+        concat!(
+            "c=; case $l in *etc/crypttab*) c=$(lsinitrd ",
+            $lsf,
+            " 2>/dev/null) ;; esac; "
+        )
+    };
+}
+
+/// dracut with `dracut_keep_args`! and `$to`, its image arguments, run so
+/// that the remade image keeps the crypttab lines the restored one had
+/// (docs/design/centos.md, "The swap's crypttab line").  Host-only, dracut
+/// takes a line of /etc/crypttab only for a device it counts as the
+/// host's (or with `force` or `x-initrd.attach`), and a swap counts only
+/// when it is on, which the rescue system's never is.  So a LUKS swap of
+/// its own lost its line, and with it its key, and the boot asked for its
+/// passphrase.
+///
+/// dracut runs as it always did.  `g` then prints the lines the restored
+/// image had and the remade one lacks (`$lsf` reads both), by their device,
+/// of those still in /etc/crypttab.  Only when there are any whose device
+/// `h` gives --add-device for does it run again, with that: dracut then
+/// writes the line itself, and the rd.luks.uuid= the source's image had
+/// where it writes a host-only command line.  Any other system's image is
+/// the first run's.  The second run failing (a dracut without the option),
+/// the first is run once more, and its status is the step's.  `w` is what
+/// is lost after the last run, for `dracut_tab_warn`!.
+///
+/// A device goes as MAJ:MIN, a form `_get_fs_type` takes (dracut 049 to
+/// 109) and 99base doesn't: by its /dev name, a host-only command line
+/// would also make the boot wait for the device with no time limit, which
+/// the source's, where it was a swap, didn't.  `x` is digits, colons and
+/// the option alone, so it goes unquoted.  Each device once: dracut's
+/// `push_user_devs` stops at the first it already has.
+macro_rules! dracut_keep_tab {
+    ($opts:literal, $to:literal, $lsf:literal) => {
+        concat!(
+            "g() { j=\" $(lsinitrd ", $lsf, " 2>/dev/null | t | tr '\\n' ' ') \"; ",
+            "e=\" $(t 2>/dev/null </etc/crypttab | tr '\\n' ' ') \"; ",
+            "printf '%s\\n' \"$c\" | t | while read -r d v p; do case $j in *\" $d \"*) continue ;; esac; ",
+            "case $e in *\" $d \"*) printf '%s %s %s\\n' \"$d\" \"$v\" \"$p\" ;; esac; done; }; w=; ",
+            "dracut --force ", $opts, dracut_keep_args!(), $to,
+            " && { [ -z \"$c\" ] || w=$(g); x=$(printf '%s\\n' \"$w\" | h); ",
+            "[ -z \"$x\" ] || { { dracut --force ", $opts, dracut_keep_args!(), " $x", $to,
+            " || dracut --force ", $opts, dracut_keep_args!(), $to, "; } && { w=$(g); :; }; }; }; "
+        )
+    };
+}
+
+/// After dracut's last run and `dracut_keep_done`!: a warning naming the
+/// crypttab lines that image (`$what`) still lacks, and one for those whose
+/// device isn't there.  The step's status stays dracut's.  Its command needs
+/// `Cmd::warns`, or only load.log has them.
+macro_rules! dracut_tab_warn {
+    ($what:literal) => {
+        concat!(
+            "[ \"$s\" -ne 0 ] || [ -z \"$w\" ] || printf '%s\\n' \"$w\" | { r=; y=; while read -r d v p; do ",
+            "if stat -L -c '%f %t %T' \"$p\" >/dev/null 2>&1; then r=\"$r${r:+, }$v ($p)\"; else y=\"$y${y:+, }$v ($p)\"; fi; done; ",
+            "q='warning: the remade initramfs %s lacks crypttab lines the restored one had: %s; %s\\n'; ",
+            "[ -z \"$r\" ] || printf \"$q\" \"", $what, "\" \"$r\" 'the boot may ask for their passphrases' >&2; ",
+            "[ -z \"$y\" ] || printf \"$q\" \"", $what, "\" \"$y\" 'device not found' >&2; }; "
+        )
+    };
+}
+
 /// The boot stage's dracut, in the restored system's chroot: each installed
 /// kernel's initramfs remade (not --regenerate-all: it takes every
 /// directory in /lib/modules, and a removed kernel can leave one behind
@@ -1244,17 +1343,57 @@ pub(crate) const DRACUT_EACH_KERNEL: &str = concat!(
     "[ \"$s\" -eq 0 ] || exit \"$s\"; n=$((n + 1)); done; [ \"$n\" -gt 0 ]"
 );
 
+/// `DRACUT_EACH_KERNEL` for a source with a crypttab: each remade image also
+/// keeps the crypttab lines the restored one had (`dracut_keep_tab`!).
+pub(crate) const DRACUT_EACH_KERNEL_TAB: &str = concat!(
+    dracut_tab_fns!(),
+    "n=0; for k in /lib/modules/*; do [ -d \"$k/kernel\" ] || continue; ",
+    dracut_keep_read!(
+        "-k \"${k##*/}\"",
+        "-k \"${k##*/}\" -f etc/cmdline.d/95resume.conf"
+    ),
+    dracut_tab_read!("-k \"${k##*/}\" -f etc/crypttab"),
+    dracut_keep_tab!(
+        "--kver \"${k##*/}\" ",
+        "",
+        "-k \"${k##*/}\" -f etc/crypttab"
+    ),
+    dracut_keep_done!(),
+    dracut_tab_warn!("of kernel ${k##*/}"),
+    "[ \"$s\" -eq 0 ] || exit \"$s\"; n=$((n + 1)); done; [ \"$n\" -gt 0 ]"
+);
+
 /// `DRACUT_ONE_IMAGE`'s script, with PRE before what it reads and POST
-/// after dracut (`s` its status), before its exit.
+/// after dracut (`s` its status), before its exit.  With `tab`, for a source
+/// with a crypttab: the crypttab lines kept too (`dracut_keep_tab`!), so PRE
+/// is before its first dracut and POST after its last.
 macro_rules! dracut_one_image {
     ($pre:literal, $post:literal) => {
+        dracut_one_image!(
+            @ "",
+            $pre,
+            "",
+            concat!("dracut --force ", dracut_keep_args!(), " \"$i\" \"$k\"; "),
+            $post
+        )
+    };
+    (tab, $pre:literal, $post:literal) => {
+        dracut_one_image!(
+            @ dracut_tab_fns!(),
+            $pre,
+            dracut_tab_read!("-f etc/crypttab \"$i\""),
+            dracut_keep_tab!("", " \"$i\" \"$k\"", "-f etc/crypttab \"$i\""),
+            concat!($post, dracut_tab_warn!("$i"))
+        )
+    };
+    (@ $fns:expr, $pre:literal, $read:expr, $run:expr, $post:expr) => {
         concat!(
+            $fns,
             "k=$1; i=$2; ",
             $pre,
             dracut_keep_read!("\"$i\"", "-f etc/cmdline.d/95resume.conf \"$i\""),
-            "dracut --force ",
-            dracut_keep_args!(),
-            " \"$i\" \"$k\"; ",
+            $read,
+            $run,
             dracut_keep_done!(),
             $post,
             "exit \"$s\""
@@ -1282,6 +1421,18 @@ pub(crate) const DRACUT_ONE_IMAGE_KEEP_MODE: &str = dracut_one_image!(
     "o=; if [ -f \"$i\" ] && [ ! -h \"$i\" ]; then o=$(stat -c '%a %u:%g' \"$i\") || exit; fi; ",
     "[ \"$s\" -ne 0 ] || [ -z \"$o\" ] || { chown \"${o#* }\" \"$i\" && chmod \"${o%% *}\" \"$i\"; } || s=$?; "
 );
+
+/// `DRACUT_ONE_IMAGE_KEEP_MODE` for a source with a crypttab: the mode and
+/// owner IMAGE had before the first dracut, put back after the last (user,
+/// 2026-12-14).
+pub(crate) const DRACUT_ONE_IMAGE_KEEP_MODE_TAB: &str = dracut_one_image!(
+    tab,
+    "o=; if [ -f \"$i\" ] && [ ! -h \"$i\" ]; then o=$(stat -c '%a %u:%g' \"$i\") || exit; fi; ",
+    "[ \"$s\" -ne 0 ] || [ -z \"$o\" ] || { chown \"${o#* }\" \"$i\" && chmod \"${o%% *}\" \"$i\"; } || s=$?; "
+);
+
+/// `DRACUT_ONE_IMAGE` for a source with a crypttab (`dracut_keep_tab`!).
+pub(crate) const DRACUT_ONE_IMAGE_TAB: &str = dracut_one_image!(tab, "", "");
 
 /// `EndeavourOS`'s and Garuda's dracut-rebuild (host-only images, then
 /// non-host-only fallbacks), with dracut's resume module kept as
@@ -9282,6 +9433,9 @@ impl Builder<'_> {
                         false => Cmd::new(&["chroot", t, "dracut-rebuild"]),
                     }
                 }
+                Some("dracut") if self.has_crypttab() => {
+                    Cmd::new(&["chroot", t, "sh", "-c", DRACUT_EACH_KERNEL_TAB]).warns()
+                }
                 Some("dracut") => Cmd::new(&["chroot", t, "sh", "-c", DRACUT_EACH_KERNEL]),
                 // Alpine: mkinitfs KVER writes /boot/initramfs-FLAVOR.
                 Some("mkinitfs") => Cmd::new(&[
@@ -9316,6 +9470,23 @@ impl Builder<'_> {
                 _ => Cmd::new(&["chroot", t, "update-initramfs", "-u", "-k", "all"]),
             },
         )
+    }
+
+    /// Whether the source's crypttab has a line.
+    pub(crate) fn has_crypttab(&self) -> bool {
+        !self.layout.arr(&["storage", "crypttab"]).is_empty()
+    }
+
+    /// The dracut for one kernel and one image: PLAIN's script, or TAB's for
+    /// a source with a crypttab, whose warnings the terminal gets too
+    /// (`dracut_tab_warn`!).
+    pub(crate) fn dracut_one(&self, t: &str, plain: &str, tab: &str, k: &str, image: &str) -> Cmd {
+        let one = |script: &str| Cmd::new(&["chroot", t, "sh", "-c", script, "sh", k, image]);
+        if self.has_crypttab() {
+            one(tab).warns()
+        } else {
+            one(plain)
+        }
     }
 
     /// Whether the source's fstab swaps on a device (not a swap file: what
@@ -9422,7 +9593,8 @@ impl Builder<'_> {
                         self.notes.push(format!("Gentoo: kernel {v} has no /lib/modules/{v}, so dracut can't remake its initramfs; the restored one stays"));
                         continue;
                     }
-                    out.push(Cmd::new(&["chroot", t, "sh", "-c", DRACUT_ONE_IMAGE_KEEP_MODE, "sh", &v, &format!("/boot/initramfs-{v}.img")])
+                    let image = format!("/boot/initramfs-{v}.img");
+                    out.push(self.dracut_one(t, DRACUT_ONE_IMAGE_KEEP_MODE, DRACUT_ONE_IMAGE_KEEP_MODE_TAB, &v, &image)
                         .why(format!("kernel {v}'s initramfs, by the name installkernel gives it, with the restored image's modules, resume, mode and owner")));
                 }
                 if with_image == 0 {

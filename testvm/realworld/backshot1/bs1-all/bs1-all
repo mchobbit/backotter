@@ -3,8 +3,10 @@
 
 One lane per testbed (x13, a100, g3), in parallel, each its own queue from
 rows.json; every step a `backshot1 --on CONF STEP` call.  A failed step parks
-its row and the lane goes on with its next row.  On the controller (the Mac),
-python3's standard library only.
+its row and the lane goes on with its next row.  On the controller,
+python3's standard library only: Bigfoot (linux-og, the user's word
+2026-12-14), or the Mac.  Its state, backshot1's locks and the run records
+are the controller's own (under its ~/backotter-work).
 
     bs1-all start [--lanes x13,a100,g3] [--only ROW...] [--rows FILE] --tools DIR
     bs1-all resume [RUNID]
@@ -14,10 +16,16 @@ python3's standard library only.
     bs1-all continue LANE go|park|retry [RUNID]
     bs1-all stop [LANE] [RUNID]
     bs1-all dry-run [--lanes ...] [--only ROW...] [--rows FILE]
+    bs1-all check [--lanes ...] [--only ROW...] [--rows FILE]
 
 RUNID defaults to `latest`.  start and resume start the driver apart from the
 shell (its output in RUNDIR/driver.log) and return; the journal
-(RUNDIR/journal) is what to watch.  Exit 0; 1 a refusal (said why); 2 usage.
+(RUNDIR/journal) is what to watch.  The driver keeps the controller awake:
+caffeinate on macOS, systemd-inhibit (sleep and idle, block) on Linux, or
+says it can't.  check lists what the controller lacks (its tools and
+~/.ssh/backshot1's keys) in one list and touches no testbed; start refuses
+while that list has anything, and dry-run prints it.  Exit 0; 1 a refusal
+(said why), or check found something missing; 2 usage.
 
 State: ~/backotter-work/bs1all/RUNID/ (BS1ALL_HOME in place of bs1all's
 path).  The environment, for tests and odd setups: BS1ALL_BACKSHOT1 (the
@@ -25,7 +33,12 @@ backshot1 to run), BS1ALL_SSH (the ssh of the REST free-space probe and of the
 bootstrap inputs' lookup), BS1ALL_HOSTS (hosts.json), BS1ALL_CONF_DIR (where
 LANE.conf is), BS1ALL_POLL (seconds between looks at a continue file, 10),
 BS1ALL_TYPED_GRACE (seconds after a typed boot's reboot before
-NEED-PASSPHRASE, 90); backshot1's own BS1_RUNS_DIR and BS1_LOCK_DIR.
+NEED-PASSPHRASE, 90), BS1ALL_REST_STORE (the REST store's directory: df'd
+here when it exists, as on Bigfoot, else through Chopin;
+/media/DantePool/backotter-backshots), BS1ALL_PLATFORM (sys.platform's
+stand-in for the keep-awake), BS1ALL_CAFFEINATED (set: awake already),
+BS1ALL_RESOLVE (check's name lookups faked: `*` all resolve, else the
+comma-separated names that do); backshot1's own BS1_RUNS_DIR, BS1_LOCK_DIR and BS1_KEYS.
 """
 
 import sys
@@ -41,7 +54,9 @@ import os  # noqa: E402
 import re  # noqa: E402
 import shlex  # noqa: E402
 import shutil  # noqa: E402
+import socket  # noqa: E402
 import subprocess  # noqa: E402
+import threading  # noqa: E402
 import time  # noqa: E402
 from pathlib import Path  # noqa: E402
 
@@ -71,8 +86,8 @@ FAILED_AT = re.compile(r"round \d+ of \d+ failed at (\S+)")
 ENTRY_GROWTH = 8
 FREE_MIB_MIN = 4096
 REST_MIN_KIB = 200 * 1024 * 1024
-REST_PROBE = ["m@chopin.local", "ssh", "-o", "BatchMode=yes", "m@bigfoot.local",
-              "df", "-Pk", "/media/DantePool/backotter-backshots"]
+REST_STORE = "/media/DantePool/backotter-backshots"
+REST_PROBE = ["m@chopin.local", "ssh", "-o", "BatchMode=yes", "m@bigfoot.local", "df", "-Pk", REST_STORE]
 WAIT_TYPED = "5400"
 NO_SYSTEM = "{lane} shows no system: boot its stick: F12, on g3 Esc at 'leaving the stick'"
 
@@ -136,9 +151,71 @@ def conf_dir():
     return Path(d) if d else BS1_DIR
 
 
+def keys_dir():
+    k = os.environ.get("BS1_KEYS")
+    return Path(k) if k else Path.home() / ".ssh" / "backshot1"
+
+
+def rest_store():
+    return os.environ.get("BS1ALL_REST_STORE") or REST_STORE
+
+
+def platform():
+    return os.environ.get("BS1ALL_PLATFORM") or sys.platform
+
+
 def hosts_file():
     h = os.environ.get("BS1ALL_HOSTS")
     return Path(h) if h else REPO / "testvm" / "hosts.json"
+
+
+def farm_hosts():
+    """hosts.json's enabled hosts with an ssh name, less Bigfoot (only Chopin talks to it, CLAUDE.md)"""
+    hosts = json.loads(hosts_file().read_text())["hosts"]
+    return [h for h in hosts if h.get("enabled") and h.get("name") != "bigfoot" and h.get("ssh")]
+
+
+RESOLVE_TIMEOUT = 5
+NOT_LOOKED_UP = set(LANES) | {"choubox", "thinkpad", "bigfoot"}   # testbeds (and Bigfoot): never asked
+
+
+def ssh_host(target):
+    return target.rsplit("@", 1)[-1]
+
+
+def resolve_names(names, timeout=RESOLVE_TIMEOUT):
+    """{name: None or why not}: a lookup only (ssh -G's HostName, then getaddrinfo), no connection."""
+    fake = os.environ.get("BS1ALL_RESOLVE")
+    if fake is not None:
+        ok = {n.strip() for n in fake.split(",") if n.strip()}
+        return {n: None if "*" in ok or n in ok else "doesn't resolve (fake)" for n in names}
+    res = {n: f"no answer in {timeout} s" for n in names}
+
+    def one(n):
+        target = n
+        ssh = shutil.which("ssh")
+        if ssh:
+            try:   # -G prints the configuration ssh would use and connects to nothing
+                g = subprocess.run([ssh, "-G", n], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                   timeout=timeout)
+                m = re.search(r"^hostname\s+(\S+)", g.stdout, re.M)
+                if g.returncode == 0 and m:
+                    target = m.group(1)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        try:
+            socket.getaddrinfo(target, 22, proto=socket.IPPROTO_TCP)
+            res[n] = None
+        except (OSError, UnicodeError) as e:
+            res[n] = f"doesn't resolve ({target}: {e})"
+
+    threads = [threading.Thread(target=one, args=(n,), daemon=True) for n in names]
+    for t in threads:
+        t.start()
+    end = time.monotonic() + timeout + 1
+    for t in threads:
+        t.join(max(0, end - time.monotonic()))
+    return dict(res)
 
 
 def sha256(path):
@@ -1133,8 +1210,11 @@ class Lane:
                 raise Park(r["step"], r["log"], f"the REST store has {gib} GiB free")
 
     def rest_free(self, log):
-        """the REST store's free space, through Chopin (df -Pk)"""
-        cmd = [os.environ.get("BS1ALL_SSH", "ssh"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", *REST_PROBE]
+        """the REST store's free space (df -Pk): here on its own host (Bigfoot), else through Chopin"""
+        if os.path.isdir(rest_store()):
+            cmd = ["df", "-Pk", rest_store()]
+        else:
+            cmd = [os.environ.get("BS1ALL_SSH", "ssh"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", *REST_PROBE]
         log.write(f"# {shlex.join(cmd)}\n")
         log.flush()
         try:
@@ -1158,11 +1238,9 @@ class Lane:
 
     def inputs_hosts(self):
         try:
-            hosts = json.loads(hosts_file().read_text())["hosts"]
+            return farm_hosts()
         except (OSError, ValueError, KeyError) as e:
             raise Park("I.inputs", "-", f"can't read {hosts_file()}: {e}")
-        # Only Chopin talks to Bigfoot (CLAUDE.md): never asked.
-        return [h for h in hosts if h.get("enabled") and h.get("name") != "bigfoot" and h.get("ssh")]
 
     def find_inputs(self, row):
         b = row["bootstrap"]
@@ -1313,17 +1391,176 @@ def git_head():
         return None
 
 
+def keep_awake(why):
+    """(the command's prefix that keeps the controller awake, what it is or why there is none)."""
+    if os.environ.get("BS1ALL_CAFFEINATED"):
+        return [], "awake already (BS1ALL_CAFFEINATED)"
+    plat = platform()
+    if plat == "darwin":
+        if shutil.which("caffeinate"):
+            return ["caffeinate", "-dims"], "caffeinate -dims"
+        return [], "no caffeinate: the Mac may sleep in the run"
+    if plat.startswith("linux"):
+        inh = shutil.which("systemd-inhibit")
+        if not inh:
+            return [], "no systemd-inhibit: nothing holds the controller's sleep off; keep it from sleeping by hand"
+        pre = [inh, "--what=sleep:idle", "--mode=block", "--who=bs1-all", f"--why={why}"]
+        try:
+            p = subprocess.run(pre[:-1] + ["--why=bs1-all probe", "true"], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=30)
+            ok, err = p.returncode == 0, (p.stderr.strip().splitlines() or [f"exit {p.returncode}"])[-1]
+        except (OSError, subprocess.SubprocessError) as e:
+            ok, err = False, str(e)
+        if ok:
+            return pre, "systemd-inhibit --what=sleep:idle --mode=block"
+        return [], f"systemd-inhibit refused ({err}): nothing holds the controller's sleep off"
+    return [], f"no keep-awake on {plat}"
+
+
 def spawn_supervisor(run, resume):
     cmd = [sys.executable, "-B", str(SELF), "_supervise", str(run.dir)] + (["--resume"] if resume else [])
     env = os.environ.copy()
-    if sys.platform == "darwin" and not env.get("BS1ALL_CAFFEINATED") and shutil.which("caffeinate"):
-        cmd = ["caffeinate", "-dims"] + cmd
+    pre, awake = keep_awake(f"BackShot1All run {run.id}")
+    cmd = pre + cmd
     env["BS1ALL_CAFFEINATED"] = "1"
+    if not pre and not os.environ.get("BS1ALL_CAFFEINATED"):
+        print(f"bs1-all: warning: {awake}", file=sys.stderr)
+    with open(run.dir / "driver.log", "a") as f:
+        f.write(f"{now()} keep-awake: {awake}\n")
     log = open(run.dir / "driver.log", "ab")
     p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=env,
                          start_new_session=True, close_fds=True)
     log.close()
     return p.pid
+
+
+# ---------------------------------------------------------------- the controller's check
+
+def controller_tools():
+    """[(what, found or None, how to get it on Linux)] of the tools backshot1 runs here."""
+    path = os.environ.get("PATH", "")
+    if platform().startswith("linux"):
+        path += ":/usr/sbin:/sbin"          # backshot1's controller_os adds them for arp
+    which = lambda n: shutil.which(n, path=path)   # noqa: E731
+    out = []
+    for n, pkg in (("bash", "bash"), ("ssh", "openssh-client"), ("scp", "openssh-client"),
+                   ("python3", "python3"), ("ping", "iputils-ping"), ("df", "coreutils"),
+                   ("awk", "mawk"), ("mktemp", "coreutils")):
+        out.append((n, which(n), pkg))
+    tar = which("bsdtar")
+    if not tar and which("tar"):
+        try:
+            v = subprocess.run([which("tar"), "--version"], capture_output=True, text=True, timeout=10).stdout
+            tar = which("tar") if "bsdtar" in v else None
+        except (OSError, subprocess.SubprocessError):
+            tar = None
+    out.append(("libarchive's tar (bsdtar)", tar, "libarchive-tools"))
+    out.append(("arp or ip", which("arp") or which("ip"), "net-tools or iproute2"))
+    out.append(("sha256sum or shasum", which("sha256sum") or which("shasum"), "coreutils"))
+    return out
+
+
+def controller_check(doc, lanes, queues, awake=True):
+    """(missing, notes): what start needs and the controller lacks, in one list; and what it may want."""
+    missing, notes = [], []
+    for what, found, pkg in controller_tools():
+        if not found:
+            missing.append(f"tool: {what}" + (f" (Debian: {pkg})" if platform().startswith("linux") else ""))
+    if sys.version_info < (3, 9):
+        missing.append(f"python3 3.9 or newer (this is {sys.version.split()[0]})")
+    k = keys_dir()
+    byid = {r["id"]: r for r in doc["rows"]}
+    rows = [byid[i] for l in lanes for i in queues.get(l, [])]
+    want = [("id_ed25519", "make-keys"), ("id_ed25519.pub", "make-keys"), ("known_hosts", "make-keys"),
+            ("ssh_host_ed25519_key", "make-keys"), ("ssh_host_ed25519_key.pub", "make-keys")]
+    repo = False
+    for l in lanes:
+        c = conf_dir() / f"{doc['lanes'][l]['conf']}.conf"
+        try:
+            repo = repo or bool(re.search(r"^\s*BACKUP_REPO=\S", c.read_text(), re.M))
+        except OSError:
+            missing.append(f"conf: {c}")
+    if repo:
+        want.append(("rest-password", "the REST login's password, printf '%s', no newline (README, \"Network repository\")"))
+    old_run = lambda r: r["kind"] == "library" and r.get("import") == "copy"   # noqa: E731
+    if any(r.get("unlock") == "mybig512-label" or r.get("attended") and old_run(r) for r in rows):
+        want.append(("mybig512-disk-passphrase", "bs1-import-library copies it from mybig512's keys/"))
+    for f, how in want:
+        p = k / f
+        try:
+            ok = p.is_file() and p.stat().st_size > 0
+        except OSError:
+            ok = False
+        if not ok:
+            missing.append(f"key: {p} ({how})")
+        elif f == "rest-password":
+            b = p.read_bytes()
+            if any(not (32 <= c <= 126) for c in b):
+                missing.append(f"key: {p} has a byte that isn't printable ASCII (a newline?)")
+    for l in lanes:
+        if any(r["lane"] == l and r.get("attended") and not old_run(r) for r in rows):
+            p = k / f"{l}-disk-passphrase"
+            if not p.is_file():
+                notes.append(f"no {p}: the user types {l}'s own passphrase at its typed boots (its drive's "
+                             f"keys/disk-passphrase, which lane.start checks, is what unlocks)")
+    if awake:
+        notes.append(f"keep-awake: {keep_awake('bs1-all check')[1]}")
+    # Names this controller must resolve (a lookup only, no connection; never a testbed's): chopin.local,
+    # bs1-import-library's default --source and the REST probe's hop, and, when a bootstrap row wants
+    # inputs, hosts.json's enabled hosts that lookup asks in order (any one that resolves will do).
+    hint = ("libnss-mdns with avahi for .local names, or an ssh_config Host entry with its HostName"
+            if platform().startswith("linux") else "an ssh_config Host entry with its HostName")
+    names = ["chopin.local"]
+    farm = []
+    if any(r["kind"] == "bootstrap" and r.get("bootstrap", {}).get("inputs") for r in rows):
+        try:
+            farm = [ssh_host(h["ssh"]) for h in farm_hosts()]
+        except (OSError, ValueError, KeyError) as e:
+            missing.append(f"hosts: can't read {hosts_file()} (the bootstrap inputs' lookup): {e}")
+    farm = [n for n in dict.fromkeys(farm) if n.split(".")[0].lower() not in NOT_LOOKED_UP]
+    names += [n for n in farm if n not in names]
+    got = resolve_names(names)
+    if got["chopin.local"]:
+        missing.append(f"name: chopin.local {got['chopin.local']}: the import's --source and the REST probe "
+                       f"go through it ({hint})")
+    if farm:
+        bad = [n for n in farm if got[n]]
+        if len(bad) == len(farm):
+            missing.append(f"name: none of hosts.json's enabled hosts resolves ({', '.join(bad)}): the "
+                           f"bootstrap inputs' lookup asks them ({hint})")
+        elif bad:
+            notes.append(f"doesn't resolve: {', '.join(f'{n} ({got[n]})' for n in bad)}; the bootstrap inputs' "
+                         f"lookup asks the others")
+    notes.append(f"names looked up (no connection): {', '.join(names)}")
+    store = rest_store()
+    notes.append("REST store's free space: " + (f"df {store} here" if os.path.isdir(store)
+                                                 else "df through m@chopin.local"))
+    notes.append(f"state {home()}, records {runs_dir()}, locks {lock_dir()}: this controller's own")
+    return missing, notes
+
+
+def print_check(missing, notes, out=sys.stdout):
+    who = os.environ.get("FARM_CLAIM_OWNER") or "?"
+    print(f"bs1-all check: controller {os.uname().nodename} ({platform()}, FARM_CLAIM_OWNER {who}), "
+          f"keys {keys_dir()}; no testbed asked", file=out)
+    if missing:
+        print(f"MISSING ({len(missing)}):", file=out)
+        for m in missing:
+            print(f"  {m}", file=out)
+    else:
+        print("MISSING: nothing", file=out)
+    for n in notes:
+        print(f"  note: {n}", file=out)
+
+
+def cmd_check(a):
+    rows_file = Path(a.rows or HERE / "rows.json").resolve()
+    doc = load_rows(rows_file)
+    lanes = pick_lanes(doc, a.lanes)
+    queues, _ = plan_lanes(doc, lanes, a.only)
+    missing, notes = controller_check(doc, lanes, queues)
+    print_check(missing, notes)
+    return 1 if missing else 0
 
 
 def refuse_if_alive():
@@ -1345,6 +1582,9 @@ def cmd_start(a):
         src = conf_dir() / f"{doc['lanes'][l]['conf']}.conf"
         if not src.is_file():
             raise Refuse(f"lane {l}: no {src}")
+    missing, _ = controller_check(doc, lanes, queues, awake=False)
+    if missing:
+        raise Refuse(f"the controller lacks {len(missing)} thing(s) (bs1-all check):\n  " + "\n  ".join(missing))
     h = home()
     h.mkdir(parents=True, exist_ok=True)
     while True:
@@ -1617,6 +1857,8 @@ def cmd_dry_run(a):
     out = sys.stdout
     print(f"bs1-all dry-run: {rows_file} (sha256 {sha256(rows_file)[:12]}), lanes {','.join(lanes)}; "
           f"backshot1 {backshot1_path()}; nothing runs", file=out)
+    missing, notes = controller_check(doc, lanes, queues)
+    print_check(missing, notes, out)
     byid = {r["id"]: r for r in doc["rows"]}
     norec = []
     for l in lanes:
@@ -1685,16 +1927,18 @@ def main(argv):
     s.add_argument("runid", nargs="?")
     s = sub.add_parser("stop")
     s.add_argument("words", nargs="*", metavar="[LANE] [RUNID]")
-    s = sub.add_parser("dry-run")
-    s.add_argument("--lanes")
-    s.add_argument("--only", nargs="+")
-    s.add_argument("--rows")
+    for w in ("dry-run", "check"):
+        s = sub.add_parser(w)
+        s.add_argument("--lanes")
+        s.add_argument("--only", nargs="+")
+        s.add_argument("--rows")
     try:
         a = p.parse_args(argv)
         if not a.cmd:
-            raise Usage("which command? start, resume, status, requeue, park, continue, stop, dry-run")
+            raise Usage("which command? start, resume, status, requeue, park, continue, stop, dry-run, check")
         return {"start": cmd_start, "resume": cmd_resume, "status": cmd_status, "requeue": cmd_requeue,
-                "park": cmd_park, "continue": cmd_continue, "stop": cmd_stop, "dry-run": cmd_dry_run}[a.cmd](a)
+                "park": cmd_park, "continue": cmd_continue, "stop": cmd_stop, "dry-run": cmd_dry_run,
+                "check": cmd_check}[a.cmd](a)
     except Usage as e:
         print(f"bs1-all: {e}", file=sys.stderr)
         print(__doc__.split("\n\n")[1], file=sys.stderr)

@@ -132,7 +132,8 @@ class Phase1Detach(unittest.TestCase):
         # (bs1-all is a directory, BackShot1All's own scripts.)
         for f in sorted(f for f in (*BS1.glob("bs1-*"), *(BS1 / "bs1-all").iterdir()) if f.is_file()):
             code = [ln for ln in f.read_text().splitlines() if not ln.lstrip().startswith("#")]
-            self.assertFalse([ln for ln in code if "/run/systemd/system" in ln], f.name)
+            # (/run/systemd/system-generators, gpt-auto's, is another directory.)
+            self.assertFalse([ln for ln in code if re.search(r"/run/systemd/system(?![-\w])", ln)], f.name)
 
     def test_without_systemd_setsid_alone(self):
         r = self.detach(systemd=False)

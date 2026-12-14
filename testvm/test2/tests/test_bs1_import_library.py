@@ -175,6 +175,29 @@ sys.exit(2)
 """
 
 
+# sudo, faked on the "source host": logs its argv; FAKE_SUDO_REFUSE: "a
+# password is required"; else root's reads are played by FAKE_SUDO_GRANT
+# ({path: [mode while it runs, mode after]}), the command run in between.
+FAKE_SUDO = r"""#!/usr/bin/env python3
+import json, os, subprocess, sys
+open(os.environ["FAKE_SUDO_LOG"], "a").write(" ".join(sys.argv[1:]) + "\n")
+args = sys.argv[1:]
+assert args[0] == "-n", args
+if os.environ.get("FAKE_SUDO_REFUSE"):
+    print("sudo: a password is required", file=sys.stderr)
+    sys.exit(1)
+grant = json.loads(os.environ.get("FAKE_SUDO_GRANT") or "{}")
+for p, (during, _) in grant.items():
+    os.chmod(p, during)
+try:
+    rc = subprocess.call(args[1:])
+finally:
+    for p, (_, after) in grant.items():
+        os.chmod(p, after)
+sys.exit(rc)
+"""
+
+
 def h(b):
     return hashlib.sha256(b).hexdigest()
 
@@ -189,6 +212,8 @@ class Base(unittest.TestCase):
         self.bin.mkdir()
         (self.bin / "ssh").write_text(FAKE_SSH)
         (self.bin / "ssh").chmod(0o755)
+        (self.bin / "sudo").write_text(FAKE_SUDO)
+        (self.bin / "sudo").chmod(0o755)
         self.rustic = self.tmp / "rustic-bko"
         self.rustic.write_text(FAKE_RUSTIC)
         self.rustic.chmod(0o755)
@@ -244,7 +269,7 @@ class Base(unittest.TestCase):
         e = dict(os.environ)
         e.update({"PATH": "%s:%s" % (self.bin, e["PATH"]), "BS1_KEYS": str(self.keys),
                   "BS1_RUNS_DIR": str(self.saved), "FAKE_SSH_LOG": str(self.tmp / "ssh.log"),
-                  "FAKE_RUSTIC_LOG": str(self.tmp / "rustic.log")})
+                  "FAKE_RUSTIC_LOG": str(self.tmp / "rustic.log"), "FAKE_SUDO_LOG": str(self.tmp / "sudo.log")})
         e.pop("BS1_SAVE_LIMIT", None)
         e.update(env or {})
         argv = [str(IMPORT), "--rows", str(self.write_rows()),
@@ -571,6 +596,112 @@ class DryRun(Base):
         self.assertIn("store=different REFUSED", r.stdout)
 
 
+class RootOnlySource(Base):
+    """mybig512 as Chopin mounts it: keys/ root's 0700, every repo-password root's 0600.  The ssh user
+    reads them only through sudo -n (--sudo auto), played here by a fake sudo that opens them up for
+    the time of its command."""
+
+    RUNS = ("arch-20261118-180236", "fedora-45-20261120-053419")
+
+    def root_only(self, keys=True, runs=RUNS):
+        grant = {}
+        if keys:
+            grant[str(self.src / "keys")] = [0o700, 0o000]
+        for run in runs:
+            grant[str(self.src / "runs" / run / "repo-password")] = [0o600, 0o000]
+        for p, (_, after) in grant.items():
+            os.chmod(p, after)
+        self.addCleanup(lambda: [os.chmod(p, during) for p, (during, _) in grant.items()])
+        return {"FAKE_SUDO_GRANT": json.dumps(grant)}
+
+    def sudo_log(self):
+        p = self.tmp / "sudo.log"
+        return p.read_text().splitlines() if p.exists() else []
+
+    def test_read_through_sudo(self):
+        r = self.run_import(env=self.root_only())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("SUMMARY done=2 failed=0 passphrase=copied", r.stdout)
+        self.assertIn("read through sudo -n on fake@src", r.stderr)
+        log = self.sudo_log()
+        self.assertEqual(log[0], "-n true")
+        self.assertTrue(any(l.startswith("-n cat -- ") and l.endswith("/keys/disk-passphrase") for l in log))
+        words = [l.split('{"__name__":"__main__"})', 1)[1].split()[0] for l in log if l.startswith("-n python3 -c ")]
+        for w in ("inspect", "upload", "check", "record"):
+            self.assertIn(w, words)
+        self.assertEqual((self.keys / "mybig512-disk-passphrase").read_bytes(), b"mybig512-pass")
+        for run in self.RUNS:
+            self.assertEqual((self.saved / SERIAL / run / "repo-password").read_text(), "repo-pw-" + run)
+        self.assertNotIn("s3cret", "\n".join(log))
+
+    def test_readable_source_needs_no_sudo(self):
+        r = self.run_import()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.sudo_log(), [])
+
+    def test_sudo_refused_fails_the_unreadable_runs(self):
+        env = self.root_only(keys=False, runs=self.RUNS[:1])
+        env["FAKE_SUDO_REFUSE"] = "1"
+        r = self.run_import(env=env)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("sudo -n is refused there", r.stderr)
+        self.assertRegex(r.stdout, r"IMPORT arch-20261118-180236 FAIL source: 1 of its files aren't readable by \S+ "
+                                   r"here, e\.g\. repo-password")
+        self.assertIn("IMPORT fedora-45-20261120-053419 OK", r.stdout)
+        self.assertIn("passphrase=copied", r.stdout)
+        self.assertEqual(self.sudo_log(), ["-n true"])
+        self.assertFalse([p for p in self.posts() if "/arch-" in p], "nothing sent for the run it can't read")
+
+    def test_sudo_refused_keys_unreadable(self):
+        env = self.root_only(runs=())
+        env["FAKE_SUDO_REFUSE"] = "1"
+        r = self.run_import(env=env)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("SUMMARY done=2 failed=0 passphrase=unreadable", r.stdout)
+        self.assertIn("keys/disk-passphrase isn't readable", r.stderr)
+        self.assertFalse((self.keys / "mybig512-disk-passphrase").exists())
+
+    def test_sudo_no_never_asks(self):
+        r = self.run_import("--sudo", "no", "--dry-run", env=self.root_only())
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.sudo_log(), [])
+        self.assertIn("SUMMARY runs=2 found=0 missing=0 refused=2", r.stdout)
+        self.assertIn("SUMMARY-PASSPHRASE unreadable", r.stdout)
+
+    def test_sudo_yes_always(self):
+        r = self.run_import("--sudo", "yes", "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        log = self.sudo_log()
+        self.assertTrue(log and all(l.startswith("-n ") for l in log))
+        self.assertNotIn("-n true", log)
+
+    def test_dry_run_through_sudo_writes_nothing(self):
+        env = self.root_only()
+        r = self.run_import("--dry-run", env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("SUMMARY runs=2 found=2 missing=0 refused=0", r.stdout)
+        self.assertIn("SUMMARY-PASSPHRASE would-copy", r.stdout)
+        self.assertFalse(self.posts())
+        self.assertFalse(self.saved.exists())
+        self.assertFalse((self.keys / "mybig512-disk-passphrase").exists())
+
+    def test_home_is_the_ssh_users_under_sudo(self):
+        """--rustic ~/...: $HOME expanded by the login shell before sudo, never root's."""
+        from importlib.machinery import SourceFileLoader
+        import importlib.util
+        spec = importlib.util.spec_from_loader("bs1_import", SourceFileLoader("bs1_import", str(IMPORT)))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        src = mod.Source("m@chopin.local:/mnt/mybig512/backshot1")
+        self.assertNotIn("sudo", src.cmd("check", "/d", "~/backotter-work/bko-bin/linux/rustic-bko"))
+        src.sudo = True
+        c = src.cmd("check", "/d", "~/backotter-work/bko-bin/linux/rustic-bko", "it's")
+        self.assertTrue(c.startswith("sudo -n python3 -c "), c)
+        self.assertIn(' "$HOME"/backotter-work/bko-bin/linux/rustic-bko ', c)
+        self.assertTrue(c.endswith(" 'it'\"'\"'s'"), c)
+        self.assertEqual(mod.DEFAULT_SOURCE, "m@chopin.local:/mnt/mybig512/backshot1")
+
+
 class Usage(Base):
     def test_only_and_rows(self):
         self.rows.append({"id": "lib-kaos-x13", "kind": "library", "run": "kaos-20261213-162117",
@@ -587,7 +718,7 @@ class Usage(Base):
     def test_default_rest_is_a100s(self):
         src = IMPORT.read_text()
         self.assertIn('conf_value(os.path.join(BS1, "a100.conf"), "BACKUP_REPO")', src)
-        self.assertIn("m@chopin.local:/bkoscratch/mybig512-20261206/tree/backshot1", src)
+        self.assertIn("m@chopin.local:/mnt/mybig512/backshot1", src)
 
     def test_repo_rows_parse(self):
         """The committed rows.json's copy rows all pass load_rows."""

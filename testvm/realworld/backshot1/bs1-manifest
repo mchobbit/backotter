@@ -123,7 +123,8 @@ and root as var/, home/ and root/.  Everything else comes back as it was: the
 base deployments, the checkouts, the rollback deployment's layers, /boot
 (grubenv aside) and the ESP.  The row also names the deployments never booted,
 which lack a layer ("unbooted"): when one was booted since, what its boot made
-is expected (deepin_visited).  Files under ostree/, persistent/ostree/,
+is expected (deepin_visited), and the SHA-256 of each file its power modes can
+put in /etc/tlp.d ("power": deepin_power).  Files under ostree/, persistent/ostree/,
 persistent/overlay/ and boot/immutable/ get the link count and flags columns:
 the three ostree repositories are linked into them.  lastore's apt token
 (DEEPIN_SECRET) is listed with no hash and no size, and never read.
@@ -1051,11 +1052,14 @@ def logical(rel, ostree=None, abroot=None, steamos=False, puppy=(), deepin=None)
 #     account tools' lock and imwheel's configuration;
 #   - DEEPIN_POWER, in the top /etc layer: deepin-power-control's tlp drop-in
 #     for the power mode, balance from the login, saving once the desktop was
-#     idle for 5 min or so.  It writes the mode's file and removes the other's,
-#     which leaves a whiteout over a lower layer's: a new inode, so a new
-#     time, at each boot.  Only a whiteout or bytes the baseline has for
-#     that file pass, and one gone only with the other there
-#     (deepin_power_ok);
+#     idle for 5 min or so, the others by the user's choice or a low battery.
+#     It writes the mode's file and removes the others', which leaves a
+#     whiteout over a lower layer's: a new inode, so a new time, at each boot.
+#     Only a whiteout, bytes the baseline has for that file, or the bytes the
+#     tool makes for that mode from its own files in /usr pass, and one gone
+#     only with another there (deepin_power_ok).  The list of the restored
+#     system works those bytes out (deepin_power), and they count only while
+#     each file they come from is the baseline's (deepin_power_known);
 #   - DEEPIN_SECRET: lastore's apt token, another at each boot;
 #   - boot/grub/grubenv, GRUB's; boot/immutable/lock, deepin-immutable-ctl's
 #     empty lock file (its time);
@@ -1080,7 +1084,10 @@ DEEPIN_HELD = "//deepin-held/"
 DEEPIN_LINKED = ("ostree", "persistent/ostree", "persistent/overlay", "boot/immutable")
 DEEPIN_KEPT = ["boot/efi/[!N]*"]                    # all of the ESP but OVMF's NvVars
 DEEPIN_REMADE = ["etc/.pwd.lock", "etc/systemd/timesyncd.conf.d/deepin.conf", "home/*/.imwheelrc"]
-DEEPIN_POWER = ("tlp.d/30_deepin-power-control_balance.conf", "tlp.d/30_deepin-power-control_saving.conf")
+DEEPIN_MODES = ("balance", "saving", "performance", "lowbat")
+DEEPIN_POWER = tuple(f"tlp.d/30_deepin-power-control_{m}.conf" for m in DEEPIN_MODES)
+DEEPIN_POWER_SRC = "share/deepin-power-control"     # under /usr: configs/*.conf and rules/*.yaml
+DEEPIN_POWER_CONDITIONS = 10                        # more of them aren't tried: 2^10 files a mode
 DEEPIN_SECRET = "apt/apt.conf.d/99lastore-token.conf"
 # chattr(1)'s flags: the others (ext4's extents, inline data and the like)
 # are how the filesystem stores a file.
@@ -1184,6 +1191,234 @@ def deepin_media(rel, rows):
     return all(stat.S_ISDIR(int(r[0], 8)) and p.count("/") <= 2 for p, r in rows.items() if under(p, rel))
 
 
+def overlay_files(root, layers, rel):
+    """The regular files below REL in the overlay of LAYERS (directories of
+    the tree ROOT, the top one first): {path below REL: path in ROOT}.
+    ValueError at what isn't followed here: a redirected directory, a link."""
+    def xattr(p, name):
+        try:
+            return os.getxattr(p, name, follow_symlinks=False)
+        except OSError:
+            return None
+
+    dirs = []
+    for layer in layers:
+        p, last = layer, False
+        for comp in ("", *rel.split("/")):
+            p = os.path.join(p, comp) if comp else p
+            try:
+                st = os.lstat(os.path.join(root, p))
+            except FileNotFoundError:
+                break
+            if not stat.S_ISDIR(st.st_mode):
+                last = True         # a whiteout or a file: nothing below it
+                break
+            if xattr(os.path.join(root, p), OVL_REDIRECT) is not None:
+                raise ValueError(f"{p} is redirected")
+            last = last or xattr(os.path.join(root, p), OVL_OPAQUE) == b"y"
+        else:
+            dirs.append(p)
+        if last:
+            break
+    out, names = {}, {}
+    for d in dirs:
+        for n in os.listdir(os.path.join(root, d)):
+            names.setdefault(n, f"{d}/{n}")
+    for n, p in names.items():
+        st = os.lstat(os.path.join(root, p))
+        if stat.S_ISDIR(st.st_mode):
+            out.update({f"{n}/{k}": v for k, v in overlay_files(root, layers, f"{rel}/{n}").items()})
+        elif stat.S_ISREG(st.st_mode):
+            out[n] = p
+        elif not (stat.S_ISCHR(st.st_mode) and st.st_rdev == 0):
+            raise ValueError(f"{p} is neither a file nor a directory")
+    return out
+
+
+# deepin-power-control (github.com/linuxdeepin/deepin-power-control,
+# internal/config/parser.go and internal/rules; 2.0.8 in deepin 25.3) makes
+# /etc/tlp.d/30_deepin-power-control_MODE.conf of /usr/share/deepin-power-control:
+# each configs/*.conf in the order of their paths, its part before any section
+# and its [MODE] section, then each rules/*.yaml's "config" whose "match" holds,
+# a later value of a key replacing an earlier one.  The file names each key's
+# last source.  So its bytes follow the mode and the rules' features alone:
+# what the machine is (portable, epp, zhaoxin, a PCI device) and, dev-idle-on,
+# whether it runs on battery now.  The features aren't looked up here: each
+# combination of them is made.  What these parsers don't know is refused
+# (ValueError): then only the bytes the baseline has pass.
+
+def power_value(v):
+    """An INI value as the tool writes it: without its double quotes."""
+    v = v.strip()
+    if len(v) > 1 and v[0] == v[-1] == '"':
+        v = v[1:-1]
+    if re.search(r"""["'`\\%#;]""", v):
+        raise ValueError(f"the value {v!r}")
+    return v
+
+
+def power_ini(text):
+    """{SECTION: {KEY: VALUE}} of a configs/*.conf; "DEFAULT": before any."""
+    out = {"DEFAULT": {}}
+    cur = out["DEFAULT"]
+    for ln in text.splitlines():
+        ln = ln.strip()
+        if not ln or ln[0] in "#;":
+            continue
+        m = re.fullmatch(r"\[(\w+)\]", ln)
+        if m:
+            cur = out.setdefault(m.group(1), {})
+            continue
+        m = re.fullmatch(r"(\w+)\s*=(.*)", ln)
+        if not m:
+            raise ValueError(f"the line {ln!r}")
+        cur[m.group(1)] = power_value(m.group(2))
+    return out
+
+
+def power_yaml(text):
+    """A rules/*.yaml: the YAML of lists of mappings, mappings, [a, b] and
+    scalars (all strings here) that such files use."""
+    lines = []
+    for ln in text.splitlines():
+        s = re.sub(r"(^|\s)#.*", "", ln).rstrip()
+        if s.strip():
+            lines.append((len(s) - len(s.lstrip(" ")), s.strip()))
+
+    def scalar(v):
+        m = re.fullmatch(r"""'([^'\\]*)'|"([^"\\]*)"|([\w./-][^'"\[\]{},]*)""", v)
+        if not m or (m.group(3) and re.search(r":(\s|$)", v)):
+            raise ValueError(f"the value {v!r}")
+        return next(g for g in m.groups() if g is not None)
+
+    def block():
+        indent, first = lines[0]
+        if first.startswith("- "):
+            out = []
+            while lines and lines[0][0] == indent and lines[0][1].startswith("- "):
+                rest = lines[0][1][1:]
+                lines[0] = (indent + 1 + len(rest) - len(rest.lstrip()), rest.strip())
+                out.append(block())
+        else:
+            out = {}
+            while lines and lines[0][0] == indent:
+                m = re.fullmatch(r"([\w.-]+):(?:\s+(.*))?", lines[0][1])
+                if not m or m.group(1) in out:
+                    raise ValueError(f"the line {lines[0][1]!r}")
+                lines.pop(0)
+                v = m.group(2)
+                if v and v[0] == "[" and v[-1] == "]":
+                    out[m.group(1)] = [scalar(x.strip()) for x in v[1:-1].split(",")]
+                elif v:
+                    out[m.group(1)] = scalar(v)
+                else:
+                    out[m.group(1)] = block() if lines and lines[0][0] > indent else None
+        if lines and lines[0][0] > indent:
+            raise ValueError(f"the line {lines[0][1]!r}")
+        return out
+
+    out = block() if lines else []
+    if lines or not isinstance(out, list):
+        raise ValueError("not a list of rules")
+    return out
+
+
+def power_sources(files):
+    """What the tool merges, in its order, from FILES ({path below its
+    directory: text}): (name, modes or None for all, the features any of which
+    it takes or None, {SECTION: {KEY: VALUE}}, "" for the mode's own)."""
+    out = []
+    for rel in sorted(f for f in files if f.startswith("configs/") and f.endswith(".conf")):
+        name = os.path.basename(rel)
+        ini, modes = power_ini(files[rel]), None
+        feature = frozenset([name.split("@")[1].removesuffix(".conf")]) if "@" in name else None
+        if len(ini) == 1:
+            stem = name.removesuffix(".conf")
+            modes = [m for m in ("performance", "balance", "saving", "lowbat") if stem == m or f"_{m}" in stem or f"-{m}" in stem][:1] or None
+        out.append((name, modes, feature, ini))
+    for rel in sorted(f for f in files if f.startswith("rules/") and f.endswith(".yaml")):
+        for rule in power_yaml(files[rel]):
+            match = rule.get("match") or {}
+            if set(rule) - {"match", "config", "write", "exec"} or not isinstance(match, dict) or set(match) - {"mode", "feature"}:
+                raise ValueError(f"a rule of {rel}")
+            items = rule.get("config")
+            if items is None:
+                continue
+            if len(set(rule) - {"match"}) != 1 or not isinstance(items, dict) or not all(isinstance(v, str) for v in items.values()):
+                raise ValueError(f"a config of {rel}")
+            modes, feature = match.get("mode"), match.get("feature")
+            if isinstance(feature, dict):
+                feature = [f"{k}:{x}" if x else k for k, v in feature.items() for x in (v if isinstance(v, list) else [v])]
+            feature = frozenset([feature] if isinstance(feature, str) else feature) if feature else None
+            out.append((f"rule: {os.path.basename(rel)}", [modes] if isinstance(modes, str) else modes, feature,
+                        {"": {k: power_value(v) for k, v in items.items()}}))
+    return out
+
+
+def power_file(sources, mode, on):
+    """The tool's file for MODE of SOURCES (power_sources), where the sets of
+    features in ON hold."""
+    merged = {}
+    for name, modes, feature, parts in sources:
+        if (modes and mode not in modes) or (feature and feature not in on):
+            continue
+        for sec in ("DEFAULT", mode, ""):
+            for k, v in parts.get(sec, {}).items():
+                merged[k] = (name, sec or mode, v)
+    by = {}
+    for k, (name, sec, v) in merged.items():
+        by.setdefault(name, {}).setdefault(sec, []).append(f"{k}={v}\n")
+    out = "# This file is auto-generated by deepin-power-control. DO NOT EDIT.\n"
+    for name in sorted(by):
+        out += f"\n# >>> From File: {name}\n"
+        for sec in sorted(by[name], key=lambda s: (s != "DEFAULT", s)):
+            out += f"# [{sec}]\n" + "".join(sorted(by[name][sec], key=lambda x: x.partition("=")[0])) + "\n"
+    return out
+
+
+def deepin_power(root, deepin):
+    """What the running system's deepin-power-control can write in each mode:
+    {"from": [its files, in the tree ROOT], "sha256": {MODE: [...]}}, or
+    {"unknown": WHY}; None without the package."""
+    ext = f"persistent/ostree/data/{deepin['ext']}/checkout/usr"
+    layers = [*deepin["usr"], ext]
+    try:
+        with open(os.path.join(root, ext, "share/deepin-immutable-ctl/state/ostree-parent"), encoding="utf-8") as f:
+            layers.append(f"ostree/deploy/deepin/deploy/{f.read().strip()}/usr")
+    except OSError:
+        pass
+    try:
+        paths = {f: p for f, p in overlay_files(root, layers, DEEPIN_POWER_SRC).items() if re.fullmatch(r"configs/.*\.conf|rules/.*\.yaml", f)}
+        if not paths:
+            return None
+        files = {}
+        for f, p in paths.items():
+            with open(os.path.join(root, p), encoding="utf-8") as fd:
+                files[f] = fd.read()
+        sources = power_sources(files)
+        conditions = sorted({s[2] for s in sources if s[2]}, key=sorted)
+        if len(conditions) > DEEPIN_POWER_CONDITIONS:
+            raise ValueError(f"{len(conditions)} features")
+        sha = {m: sorted({hashlib.sha256(power_file(sources, m, [c for i, c in enumerate(conditions) if n >> i & 1]).encode()).hexdigest()
+                          for n in range(1 << len(conditions))}) for m in DEEPIN_MODES}
+    except (OSError, ValueError, AttributeError, TypeError) as e:
+        return {"unknown": str(e)}
+    return {"from": sorted(paths.values()), "sha256": sha}
+
+
+def deepin_power_known(after, old, new):
+    """({MODE: [SHA-256, ...]}, a line about it) from AFTER, the later
+    manifest's deployment (deepin_power's "power"): nothing unless each file
+    they come from is the baseline's, byte for byte."""
+    p = (after or {}).get("power")
+    if not p or "unknown" in p:
+        return {}, f"not worked out ({p['unknown'] if p else 'this list has none'}), so only bytes the baseline has pass"
+    other = [f for f in p["from"] if f not in old or f not in new or not stat.S_ISREG(int(old[f][0], 8)) or old[f][3] != new[f][3] or old[f][5] != new[f][5]]
+    if other:
+        return {}, f"made from files that aren't the baseline's ({' '.join(other)}), so only bytes the baseline has pass"
+    return p["sha256"], f"worked out from deepin-power-control's {len(p['from'])} files in /usr, which are the baseline's"
+
+
 def whiteout(row):
     """Whether ROW is overlayfs's mark for a removed file (root's, mode 0)."""
     return int(row[0], 8) == stat.S_IFCHR and row[1:4] == ["0", "0", "0"] and row[5] == "dev:0:0"
@@ -1198,14 +1433,17 @@ def deepin_power_ok(label, rel, old, new, deepin):
         return False
     a, b = old.get(rel), new.get(rel)
     if b is None or whiteout(b):
-        # Removed: the other mode's file is there instead.
-        other = new.get(f"{top}/{DEEPIN_POWER[1 - DEEPIN_POWER.index(name)]}")
-        return other is not None and stat.S_ISREG(int(other[0], 8)) and (a is None or whiteout(a) or stat.S_ISREG(int(a[0], 8)))
+        # Removed: another mode's file is there instead.
+        others = [new[p] for n in DEEPIN_POWER if n != name and (p := f"{top}/{n}") in new]
+        return any(stat.S_ISREG(int(o[0], 8)) for o in others) and (a is None or whiteout(a) or stat.S_ISREG(int(a[0], 8)))
     if not stat.S_ISREG(int(b[0], 8)) or b[:3] != ["0o100644", "0", "0"]:
         return False
     if a is not None and not whiteout(a) and not (a[:3] == b[:3] and links_same(a, b)):
         return False
-    # Its bytes: this mode's, as the baseline has them here or in a layer.
+    # Its bytes: this mode's, as the tool makes them, or as the baseline has
+    # them here or in a layer.
+    if b[5] in (deepin.get("power") or {}).get(DEEPIN_MODES[DEEPIN_POWER.index(name)], ()):
+        return True
     return any(r[3] == b[3] and r[5] == b[5] and stat.S_ISREG(int(r[0], 8)) for p, r in old.items() if p.endswith("/" + name))
 
 
@@ -2224,6 +2462,9 @@ def write(root, out, layout=None):
         # deepin's ostree checkouts aren't an ostree system's (above).
         deepin = deepin_default(root)
         if deepin:
+            power = deepin_power(root, deepin)
+            if power:
+                deepin["power"] = power
             f.write(f"{DEEPIN_DEFAULT}\t{json.dumps(deepin, sort_keys=True)}\n")
         ostree = not deepin and ostree_paths.is_ostree(root)
         if ostree:
@@ -2530,6 +2771,10 @@ def compare(old_path, new_path, reformatted=False):
               "as etc/, usr/ and opt/, and persistent/var, home and root as var/, home/ and root/; the base deployments, the checkouts, the "
               "rollback deployment's layers and /boot get no exceptions; written again at each boot or login with the same bytes: "
               f"{' '.join(DEEPIN_REMADE)}; the power mode's tlp drop-in: {' '.join('etc/' + n for n in DEEPIN_POWER)}; lastore's apt token isn't recorded")
+        power, why = deepin_power_known(dpost, old, new)
+        print(f"deepin: the power modes' drop-ins are {why}")
+        for d in filter(None, (dpre, dpost)):
+            d["power"] = power
         if {**(dpre or {}), "unbooted": None} != {**(dpost or {}), "unbooted": None}:
             print("deepin: the default deployment or its layers moved")
         # Booted since: its first boot's directories, and its /var.

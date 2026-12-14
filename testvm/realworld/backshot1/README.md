@@ -1888,12 +1888,19 @@ run on a testbed.
   grub.cfg or the themes.  `bs1-qemu.py` gives a `deepin*` guest the
   virtio-vga card it was installed on, which starts no search.
 - **The power mode.**  deepin-power-control writes one of
-  `/etc/tlp.d/30_deepin-power-control_{balance,saving}.conf` and removes the
-  other: balance at the login, saving after some 5 min of an idle desktop.
-  The comparison lets those two change, in the top `/etc` layer only, to a
-  whiteout (with the other mode's file there) or to bytes the baseline has
-  for that file.  A baseline from a desktop in use has no bytes for saving,
-  so a restored system that went idle fails there: use it, then verify.
+  `/etc/tlp.d/30_deepin-power-control_{balance,saving,performance,lowbat}.conf`
+  and removes the others: balance at the login, saving after some 5 min of an
+  idle desktop, the rest by the user's choice or a low battery.  The
+  comparison lets those four change, in the top `/etc` layer only, to a
+  whiteout (with another mode's file there), to bytes the baseline has for
+  that file, or to the bytes the tool makes for that mode.  It makes them of
+  `/usr/share/deepin-power-control` (`configs/*.conf` and the `rules/*.yaml`
+  that fit the machine and its power source) and nothing else, so bs1-manifest
+  works them out from those files as it lists the tree, and compare uses them
+  only while those files are the baseline's.  So the desktop may be in use or
+  idle, on the mains or on battery, at the backup and at the verify.  Should a
+  later version's files not be understood, compare.txt says so ("not worked
+  out"), and then a mode the baseline has no file of fails.
 - **Hard links** are counted between regular files only, in `deepin.txt` as
   in the manifest.  The repositories link symlinks into the checkouts too,
   and rustic-bko restores those as separate symlinks, an accepted limit
@@ -1920,6 +1927,11 @@ run on a testbed.
   3. `backshot1 check-boot NAME` from the controller, at once.  It first stops
      and masks lastore's daemon for this boot (`--runtime`, in /run), after
      which Confirm can change nothing, and doesn't wait for the cleanup job.
+     Before that it reads the system state and the failed units, and then
+     names each failed unit: one that failed before (a FAIL if it isn't in
+     the baseline), or one the visit made fail itself by stopping it.  Run c7
+     said "system state: degraded" right after the stop, and named nothing:
+     whether lastore-daemon was the unit is for the next run to show.
      It checks that the checkout, base, kernel and initrd of this boot are
      the baseline's, and that the default is unchanged.  The rollback
      deployment is from before `adopt`, so it may lack the fixed host key, or

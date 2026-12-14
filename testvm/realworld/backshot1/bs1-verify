@@ -76,7 +76,9 @@
 # rollback permanent, and Confirm has the focus (bs1-deepin visit): --boot
 # first makes that impossible for this boot (deepin_hold_rollback), then
 # checks without waiting for the cleanup job.  Where it was confirmed already,
-# it says so, compares nothing and fails.
+# it says so, compares nothing and fails.  The system state and the failed
+# units are read before that hold, so a unit the hold makes fail
+# (lastore-daemon, stopped) isn't taken for the boot's (visit_units).
 # The rollback entry writes its own /var layer, so it comes last: the files
 # wouldn't match after it.
 #
@@ -382,6 +384,42 @@ boot_finished() {
     return 1
 }
 
+# A --boot visit's failed units, by name and by whose doing.  visit_before: the
+# system state and the failed units while nothing is stopped or masked yet.
+# visit_units, once all is: says each unit failed by now, and leaves in
+# visit_bad those that are this boot's own and didn't fail before the backup.
+# Not this boot's own: a unit the visit holds (deepin's, bs1-common), and any
+# that failed after visit_before saw the boot over.
+visit_state='' visit_failed='' visit_bad=''
+visit_before() {
+    visit_state=$(systemctl is-system-running 2>/dev/null) || true
+    visit_failed=$(failed_units)
+}
+visit_units() {
+    local u now held='' known
+    now=$(failed_units)
+    visit_bad=
+    ! is_deepin || held=" $DEEPIN_TIMERS $DEEPIN_SERVICES "
+    say "before this visit stopped or masked anything: system state ${visit_state:-unknown}, failed units: $(paste -sd ' ' <<<"${visit_failed:-none}")"
+    while read -r u; do
+        [[ -n $u ]] || continue
+        known=
+        ! grep -Fxqs -e "$u" "$RUN/baseline/failed-units.txt" || known=", and before the backup too"
+        if grep -Fxq -e "$u" <<<"$visit_failed"; then
+            say "  $u failed before this visit touched anything${known:-, and not before the backup}"
+        elif [[ $held == *" $u "* ]]; then
+            say "  $u failed by this visit, which stops or masks it: not the restore's"
+            continue
+        elif [[ $visit_state == running || $visit_state == degraded ]]; then
+            say "  WARNING: $u failed during this visit, with the boot already over${known:-, and not before the backup}: look at its journal"
+            continue
+        else
+            say "  $u failed during this visit, with the boot not over when it began (${visit_state:-unknown})${known:-, and not before the backup}"
+        fi
+        [[ -n $known ]] || visit_bad+="${visit_bad:+ }$u"
+    done < <(printf '%s\n' "$visit_failed" "$now" | LC_ALL=C sort -u)
+}
+
 # deepin_visit: what this boot is (DEEPIN_VISIT: bs1-deepin visit's word), and
 # deepin_stays: whether its rollback is neither confirmed nor being confirmed.
 DEEPIN_VISIT='' DEEPIN_WHY=
@@ -398,6 +436,7 @@ if [[ $BOOT_CHECK == yes ]] && is_deepin; then
     # Before anything else: one Enter at the machine ends this visit.
     deepin_visit
     if [[ $DEEPIN_VISIT == rollback ]]; then
+        visit_before
         check "deepin can't be told to confirm the rollback in this boot (lastore-daemon stopped and masked, --runtime)" deepin_hold_rollback deepin_stays
         deepin_visit
     fi
@@ -413,8 +452,11 @@ fi
 settled=0
 state=$(system_settled) || settled=$?
 say "system state: $state"
+[[ $state != degraded ]] || say "failed units now: $(failed_units | paste -sd ' ')"
 
 if [[ $BOOT_CHECK == yes ]]; then
+    # Nothing is stopped or masked yet but in deepin's rollback boot (above).
+    [[ -n $visit_state ]] || visit_before
     step "this boot's deployment, against the baseline"
     disk=$(internal_disk) || { say "no single disk has serial $INTERNAL_SERIAL"; exit 1; }
     # deepin: its cleanup job first, to its end, then the hold; but not in a
@@ -424,6 +466,8 @@ if [[ $BOOT_CHECK == yes ]]; then
         else check "deepin's cleanup job ran in this boot and is done" deepin_settle; fi
     fi
     hold_updates
+    visit_units
+    check "no unit fails in this boot that didn't before the backup, this visit's own doing aside${visit_bad:+: $visit_bad}" test -z "$visit_bad"
     check "no updater ran since this boot" updaters_quiet
     check "$(root_mount) is on the restored $disk" on_disk "$(root_source)" "$disk"
     if is_abroot; then

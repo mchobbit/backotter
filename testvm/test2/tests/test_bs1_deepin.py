@@ -23,6 +23,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 if os.geteuid() == 0:
     raise unittest.SkipTest("BackShot1's tests don't run as root")
@@ -121,6 +122,80 @@ GRUB_GFXMODE=2560x1080,1920x1440,1920x1200,1920x1080,1024x768,auto
 GRUB_THEME=/boot/grub/themes/deepin-fallback/theme.txt
 GRUB_TIMEOUT=1
 """
+
+
+# deepin-power-control's files, cut down, and what its 2.0.8 itself made of
+# them (run with a made-up /sys): a desktop, then a laptop with EPP, an
+# 1002:699f card, on battery and with --dev-idle.
+POWER = {
+    "configs/00-deepin-power-control-base.conf": """# base
+TLP_ENABLE=1
+# two disks
+DISK_DEVICES="nvme0n1 sda"
+CPU_SCALING_GOVERNOR_ON_AC=ondemand
+PCIE_ASPM_ON_BAT=default
+RADEON_DPM_PERF_LEVEL_ON_AC=auto
+WOL_DISABLE=N
+""",
+    "configs/10-deepin-power-control-mode.conf": """# modes
+
+[performance]
+CPU_SCALING_GOVERNOR_ON_AC=performance
+
+[balance]
+DISK_IDLE_SECS_ON_AC=2
+
+[saving]
+CPU_SCALING_GOVERNOR_ON_AC=powersave
+DISK_APM_LEVEL_ON_AC="128 128"
+
+[lowbat]
+CPU_SCALING_GOVERNOR_ON_AC=powersave
+DISK_IDLE_SECS_ON_AC=6
+""",
+    "configs/sample.yaml": "#wifi_threshold: 100     # KB/s",
+    "rules/11-dev-idle.yaml": """# on battery
+- match:
+    feature: dev-idle-on
+  config:
+    USB_AUTOSUSPEND: "1"
+    # links
+    PCIE_ASPM_ON_BAT: powersave
+""",
+    "rules/15-amd-gpu-dpm.yaml": """- match:
+    feature:
+      pci: ["1002:6611", "1002:699f"]
+  config:
+    RADEON_DPM_PERF_LEVEL_ON_AC: high
+""",
+    "rules/15-epp.yaml": """- match:
+    mode: balance
+    feature: epp
+  config:
+    CPU_SCALING_GOVERNOR_ON_AC: powersave
+""",
+    "rules/15-wol-portable.yaml": """- match:
+    feature: portable
+  config:
+    WOL_DISABLE: Y
+""",
+    "rules/15-zhaoxin-xhci.yaml": """- match:
+    feature: zhaoxin
+  config:
+    RUNTIME_PM_BLACKLIST: '"00:12.0"'
+""",
+    "rules/sample.yaml": "# nothing but comments\n# - match:\n",
+}
+POWER_MADE = {
+    "balance": ("0608d2078d72a9edebf8bdbe21d2526f91b5782e8707a5ab2f1d1363e41a89bd",
+                "aec3d0ff8bf02349a945dea52532561d59759049e02e6426a72835189f80f574"),
+    "saving": ("c646c30b1c953fecf3ee13fee46d5edba465fa48e5d227c511099501f88bfba4",
+               "ff8374a470b2afab589853483bf5d2f44464e79b84fd2b4bf9f7d878d8745f39"),
+    "performance": ("d9efcb7c9f8e72c517d67555f8cef5bb77e8d5e6755937f97a675de9792e76bc",
+                    "23ad100eb2ce72eb991d4818feaf5d1fafca9ca563e858afede01359fc559990"),
+    "lowbat": ("477aa0e9c04cbc42271eb3e4572b818f1f623bd7d4a3c0ddd661c0384cbafd0e",
+               "7a680772352c435b61feef28dcdcbb3f681c09b686233f5b4ed8b9b248110463"),
+}
 
 
 class Tmp(unittest.TestCase):
@@ -579,7 +654,7 @@ class Manifest(Tmp):
         """deepin-power-control's two files, as run c3 had them."""
         top, lower = f"persistent/overlay/data/layer-{LAYER}/etc", f"{self.UP}/etc-upper"
         self.first = f"{M.DEEPIN_DEFAULT}\t{json.dumps({'ext': NEW, 'etc': [top, lower], 'usr': [], 'opt': []})}\n"
-        bal, sav = (f"{top}/{n}" for n in M.DEEPIN_POWER)
+        bal, sav = (f"{top}/{n}" for n in M.DEEPIN_POWER[:2])
 
         def reg(sha, t="1000000000000000000", mode="0o100644"):
             return [mode, "0", "0", "1708", t, sha, "-", "1", "0x0"]
@@ -600,15 +675,118 @@ class Manifest(Tmp):
             with self.subTest(new=new):
                 rc, out = self.cmp(idle, {**low, **new})
                 self.assertEqual(rc == 0, ok, out)
-        # From a desktop in use to an idle one: no bytes for saving.
+        # From a desktop in use to an idle one: no bytes for saving, and a
+        # list that didn't work them out.
         rc, out = self.cmp({**low, bal: reg("ba")}, {**low, bal: white("2"), sav: reg("5a", "2")})
         self.assertNotEqual(rc, 0)
         self.assertIn(f"added: {sav}", out)
         self.assertNotIn(f"changed: {bal}", out)
+        self.assertIn("drop-ins are not worked out (this list has none)", out)
         # Nowhere else: a lower layer, a checkout, another tlp.d file.
         for p in (f"{lower}/{M.DEEPIN_POWER[0]}", f"persistent/ostree/data/{NEW}/checkout/etc/{M.DEEPIN_POWER[0]}", f"{top}/tlp.d/30_deepin-power-control_x.conf"):
             rc, out = self.cmp({**idle, p: reg("ba")}, {**idle, p: reg("ba", "2")})
             self.assertNotEqual(rc, 0, p)
+
+    def power_tree(self, files=None):
+        """A tree with deepin-power-control's FILES in the base deployment;
+        (its root, where they are, a list's rows of them, its first row)."""
+        r = Path(tempfile.mkdtemp(dir=self.t))
+        base = f"ostree/deploy/deepin/deploy/{BASE}/usr/{M.DEEPIN_POWER_SRC}"
+        put(r, f"persistent/ostree/data/{NEW}/checkout/usr/share/deepin-immutable-ctl/state/ostree-parent", BASE + "\n")
+        for n, v in (files or POWER).items():
+            put(r, f"{base}/{n}", v)
+        first = {"ext": NEW, "etc": [f"{self.UP}/etc-upper"], "usr": [f"{self.UP}/usr-upper"], "opt": []}
+        power = M.deepin_power(str(r), first)
+        rows = {f"{base}/{n}": ["0o100644", "0", "0", str(len(v)), "0", hashlib.sha256(v.encode()).hexdigest(), "-", "3", "0x0"]
+                for n, v in (files or POWER).items()}
+        return r, base, rows, f"{M.DEEPIN_DEFAULT}\t{json.dumps({**first, 'power': power})}\n", power
+
+    def test_power_files_as_the_tool_makes_them(self):
+        _, base, _, _, power = self.power_tree()
+        self.assertEqual(sorted(power["from"]), sorted(f"{base}/{n}" for n in POWER if n != "configs/sample.yaml"))
+        self.assertEqual(list(power["sha256"]), list(M.DEEPIN_MODES))
+        for mode, made in POWER_MADE.items():
+            for sha in made:
+                self.assertIn(sha, power["sha256"][mode])
+                self.assertFalse(any(sha in v for m, v in power["sha256"].items() if m != mode))
+        # A quoted YAML value, by its text (RUNTIME_PM_BLACKLIST).
+        src = M.power_sources(POWER)
+        self.assertIn('\n# >>> From File: rule: 15-zhaoxin-xhci.yaml\n# [saving]\nRUNTIME_PM_BLACKLIST=00:12.0\n\n',
+                      M.power_file(src, "saving", [frozenset(["zhaoxin"])]))
+
+    def test_power_mode_not_in_the_baseline(self):
+        """Run c6: the baseline from a desktop in use, the restored one idle."""
+        _, base, shipped, first, _ = self.power_tree()
+        top = f"{self.UP}/etc-upper"
+        names = dict(zip(M.DEEPIN_MODES, (f"{top}/{n}" for n in M.DEEPIN_POWER)))
+
+        def reg(sha, t="2", mode="0o100644"):
+            return [mode, "0", "0", "1708", t, sha, "-", "1", "0x0"]
+
+        was = {**shipped, names["balance"]: reg(POWER_MADE["balance"][0], "1")}
+        white = {names["balance"]: ["0o20000", "0", "0", "0", "2", "dev:0:0", "-"]}
+        for mode, made in POWER_MADE.items():
+            for sha in made:
+                for gone in ({}, white) if mode != "balance" else ({},):
+                    rc, out = self.cmp(was, {**shipped, **gone, names[mode]: reg(sha)}, first)
+                    self.assertEqual(rc, 0, f"{mode}: {out}")
+        self.assertIn("worked out from deepin-power-control's 8 files", out)
+        good = POWER_MADE["saving"][0]
+        for why, new in (("another file", {names["saving"]: reg("5a" * 32)}),
+                         ("another mode's bytes", {names["saving"]: reg(POWER_MADE["lowbat"][0])}),
+                         ("another mode of the file", {names["saving"]: reg(good, mode="0o100600")}),
+                         ("no such mode", {f"{top}/tlp.d/30_deepin-power-control_x.conf": reg(good)}),
+                         ("a lower layer", {names["saving"]: reg(good), f"persistent/overlay/data/{OLD}/etc-upper/{M.DEEPIN_POWER[1]}": reg(good)}),
+                         ("no mode's file", {})):
+            with self.subTest(why=why):
+                self.assertNotEqual(self.cmp(was, {**shipped, **white, **new}, first)[0], 0)
+        # The tool's own files another system's: what they make says nothing.
+        mode = f"{base}/configs/10-deepin-power-control-mode.conf"
+        rc, out = self.cmp({**was, mode: reg("aa" * 32)}, {**shipped, **white, names["saving"]: reg(good)}, first)
+        self.assertNotEqual(rc, 0)
+        self.assertIn(f"aren't the baseline's ({mode})", out)
+        self.assertIn(f"added: {names['saving']}", out)
+
+    def test_power_files_not_understood(self):
+        conf, rule = "configs/00-deepin-power-control-base.conf", "rules/15-epp.yaml"
+        for f, text in ((conf, "A=b # c\n"), (conf, "A\n"), (conf, "A=%(B)s\n"), (rule, "- match: {mode: balance}\n  config:\n    A: b\n"),
+                        (rule, "- config: &x\n    A: b\n"), (rule, "- when: x\n  config:\n    A: b\n"), (rule, "match:\n  mode: x\n"),
+                        (rule, "- match:\n    mode: x\n   config:\n    A: b\n"),
+                        (rule, "".join(f"- match:\n    feature: f{i}\n  config:\n    A: b\n" for i in range(11)))):
+            with self.subTest(text=text):
+                power = self.power_tree({**POWER, f: text})[4]
+                self.assertEqual(list(power), ["unknown"])
+                known, why = M.deepin_power_known({"power": power}, {}, {})
+                self.assertEqual(known, {})
+                self.assertIn("not worked out (", why)
+        # Without the package: nothing in the row.
+        self.assertIsNone(self.power_tree({"x": ""})[4])
+
+    def test_power_files_in_the_layers(self):
+        """The overlay's: an upper layer's file instead of the base's, and
+        its own besides; nothing from below an opaque directory."""
+        r, base, *_ = self.power_tree()
+        upper = f"{self.UP}/usr-upper/{M.DEEPIN_POWER_SRC}"
+        put(r, f"{upper}/rules/15-epp.yaml", "- config:\n    A: b\n")
+        put(r, f"{upper}/configs/20-oem/1.conf", "C=d\n")
+        got = M.overlay_files(str(r), [f"{self.UP}/usr-upper", base[:-len("/" + M.DEEPIN_POWER_SRC)]], M.DEEPIN_POWER_SRC)
+        self.assertEqual(got["rules/15-epp.yaml"], f"{upper}/rules/15-epp.yaml")
+        self.assertEqual(got["configs/20-oem/1.conf"], f"{upper}/configs/20-oem/1.conf")
+        self.assertEqual(got["rules/11-dev-idle.yaml"], f"{base}/rules/11-dev-idle.yaml")
+        self.assertEqual(set(got), {*POWER, "configs/20-oem/1.conf"})
+        (r / upper / "rules/x.yaml").symlink_to("15-epp.yaml")
+        self.assertIn("neither a file nor a directory", M.deepin_power(str(r), {"ext": NEW, "usr": [f"{self.UP}/usr-upper"]})["unknown"])
+        with mock.patch.object(M.os, "getxattr", side_effect=lambda p, n, **k: b"y" if n == M.OVL_OPAQUE else (_ for _ in ()).throw(OSError())):
+            (r / upper / "rules/x.yaml").unlink()
+            got = M.overlay_files(str(r), [f"{self.UP}/usr-upper", base[:-len("/" + M.DEEPIN_POWER_SRC)]], M.DEEPIN_POWER_SRC)
+        self.assertEqual(set(got), {"rules/15-epp.yaml", "configs/20-oem/1.conf"})
+
+    def test_power_in_a_list(self):
+        r, *_ = self.power_tree()
+        put(r, M.DEEPIN_SOURCE, f"{NEW}\n")
+        put(r, f"persistent/ostree/data/{NEW}/config", "upper=default\nlower=none\n")
+        M.write(str(r), str(self.t / "m.tsv"))
+        self.assertIn(POWER_MADE["saving"][0], M.read_deepin(str(self.t / "m.tsv"))["power"]["sha256"]["saving"])
 
     def test_grubs_screen_mode_has_no_rule(self):
         """Run c3's other changes stay failures: the preflight (and the
@@ -1047,8 +1225,8 @@ class Wiring(unittest.TestCase):
         """The hold comes before the wait for the boot's end, and the cleanup
         job isn't waited for."""
         t = (BS1 / "bs1-verify").read_text()
-        self.order(t, "if [[ $BOOT_CHECK == yes ]] && is_deepin; then", "deepin_hold_rollback deepin_stays", "BOOT: $DEEPIN_VISIT: FAIL", "exit 1",
-                   "state=$(system_settled)", "$DEEPIN_VISIT == rollback ]] && ! deepin_cleaning", "boot-check \"$RUN/baseline/deepin.txt\"", "step \"the checks\"", "deepin_stays")
+        self.order(t, "if [[ $BOOT_CHECK == yes ]] && is_deepin; then", "visit_before\n", "deepin_hold_rollback deepin_stays", "BOOT: $DEEPIN_VISIT: FAIL", "exit 1",
+                   "state=$(system_settled)", "[[ -n $visit_state ]] || visit_before\n", "$DEEPIN_VISIT == rollback ]] && ! deepin_cleaning", "hold_updates\n    visit_units\n", "test -z \"$visit_bad\"", "boot-check \"$RUN/baseline/deepin.txt\"", "step \"the checks\"", "deepin_stays")
 
     def visit_block(self, kinds, boot="yes"):
         """bs1-verify's block, its bs1-deepin visit answering KINDS in turn."""
@@ -1061,6 +1239,7 @@ class Wiring(unittest.TestCase):
                 say() {{ echo "$*"; }}
                 check() {{ shift; if "$@"; then echo ok; else echo bad; fi; }}
                 is_deepin() {{ true; }}
+                visit_before() {{ echo state; }}
                 deepin_hold_rollback() {{ echo mask; "$@" || return 1; echo stop; }}
                 DEEPIN_TOOL=t DEEPIN_CLEAN=c RUN=r LOG={d}/boot-1.log ATTEMPT={d} BOOT_CHECK={boot}
                 {block}
@@ -1071,7 +1250,7 @@ class Wiring(unittest.TestCase):
             return r.returncode, r.stdout.split("\n")[:-1], boots.read_text() if boots.exists() else ""
 
     def test_a_visit_is_held_first(self):
-        self.assertEqual(self.visit_block(["rollback"] * 3), (0, ["mask", "stop", "ok", "checks"], ""))
+        self.assertEqual(self.visit_block(["rollback"] * 3), (0, ["state", "mask", "stop", "ok", "checks"], ""))
         self.assertEqual(self.visit_block(["default"]), (0, ["checks"], ""))
         self.assertEqual(self.visit_block(["confirmed"], boot="no"), (0, ["checks"], ""))
 
@@ -1082,8 +1261,67 @@ class Wiring(unittest.TestCase):
         self.assertNotIn("mask", out)
         # Pressed between the two looks: the daemon is left to finish.
         rc, out, _ = self.visit_block(["rollback", "confirming", "confirming"])
-        self.assertEqual((rc, out[:3]), (1, ["mask", "bad", "WHY"]))
+        self.assertEqual((rc, out[:4]), (1, ["state", "mask", "bad", "WHY"]))
         self.assertNotIn("stop", out)
+
+    def visit_units(self, state, before, after, baseline=(), deepin=True):
+        """visit_before, the hold, visit_units: what they say, and visit_bad.
+        `systemctl --failed` gives BEFORE until something is stopped."""
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "run/baseline").mkdir(parents=True)
+            (Path(d) / "run/baseline/failed-units.txt").write_text("".join(u + "\n" for u in baseline))
+            script = f"""
+                say() {{ echo "$*"; }}
+                is_puppy() {{ false; }}; is_easyos() {{ false; }}; is_dinit() {{ false; }}
+                is_deepin() {{ {"true" if deepin else "false"}; }}
+                touched=
+                systemctl() {{
+                    case $1 in
+                        stop) touched=yes ;;
+                        is-system-running) echo {state}; [[ {state} == running ]] ;;
+                        --failed) printf '%s loaded failed failed X\\n' $(if [[ $touched ]]; then echo {" ".join(after)}; else echo {" ".join(before)}; fi) | grep -v '^ ' ;;
+                    esac
+                }}
+                {assignments(BS1 / "bs1-common", "DEEPIN_")}
+                {functions(BS1 / "bs1-common", "failed_units")}
+                {functions(BS1 / "bs1-verify", "visit_before", "visit_units")}
+                RUN={d}/run
+                visit_before
+                systemctl stop x
+                visit_units
+                echo "bad: $visit_bad" """
+            r = subprocess.run(["bash", "-uc", script], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.stderr, "")
+            *said, bad = r.stdout.splitlines()
+            return said, bad[len("bad: "):]
+
+    def test_whose_failed_units(self):
+        lastore, x = "lastore-daemon.service", "x.service"
+        # Cycle c7's rollback visit, if the stop leaves lastore-daemon failed.
+        said, bad = self.visit_units("running", [], [lastore])
+        self.assertEqual(bad, "")
+        self.assertEqual([ln.strip() for ln in said], ["before this visit stopped or masked anything: system state running, failed units: none",
+                                                       f"{lastore} failed by this visit, which stops or masks it: not the restore's"])
+        # Failed before the visit touched it: the boot's, the held one too.
+        for u in (x, lastore):
+            said, bad = self.visit_units("degraded", [u], [u, lastore])
+            self.assertEqual(bad, u)
+            self.assertIn(f"system state degraded, failed units: {u}", said[0])
+            self.assertTrue(any(f"{u} failed before this visit touched anything, and not before the backup" in ln for ln in said), said)
+        # Before the backup too.
+        said, bad = self.visit_units("degraded", [x], [x], baseline=[x])
+        self.assertEqual(bad, "")
+        self.assertIn(f"{x} failed before this visit touched anything, and before the backup too", said[1])
+        # Another, during the visit: told, and the boot's unless it was over.
+        said, bad = self.visit_units("running", [], [x])
+        self.assertEqual(bad, "")
+        self.assertIn(f"WARNING: {x} failed during this visit, with the boot already over, and not before the backup", said[1])
+        said, bad = self.visit_units("starting", [], [x, lastore])
+        self.assertEqual(bad, x)
+        self.assertIn(f"{x} failed during this visit, with the boot not over when it began (starting)", said[2])
+        # Elsewhere no unit is deepin's.
+        self.assertIn("WARNING", self.visit_units("running", [], [lastore], deepin=False)[0][1])
+        self.assertEqual(len(self.visit_units("running", [], [])[0]), 1)
 
     def test_the_tool_goes_along(self):
         t = (BS1 / "backshot1").read_text()

@@ -582,8 +582,14 @@ erase, restore, `bs1-verify`, rollback visit); stick: `deepin-stick-qemu.py`.
 Differences in stick2: 78,023 hard-linked symlinks come back separate
 (bazzite.md), load's own log, and without the kept header the new container's
 own salts, digest, sequence number and missing token. **The user approved this
-restore output, for encrypted deepin, on 2026-12-14.** The unencrypted one
-(`deepin-bootstrap-qemu.sh --plain`) is under test and not approved yet.
+restore output, for encrypted deepin, on 2026-12-14.**
+
+Unencrypted deepin (`deepin-bootstrap-qemu.sh --plain`, `fc0fbcbf`: install,
+third boot and rollback PASS): the stick's backup, restore and boot **PASS**
+(stickD, `9eaa43ce`), 0 unexpected differences; besides the above, /boot's ext4
+journal lacks the `journal_incompat_revoke` flag. **Approved by the user on
+2026-12-14.** Its BackShot1 cycle p1 (`92d0d22b`) passed up to `bs1-verify`,
+then the harness crashed at the rollback visit (`faf035f3`); p2 reruns it.
 
 - deepin never confirms a rollback by itself: it asks and waits. During the
   visit press nothing.

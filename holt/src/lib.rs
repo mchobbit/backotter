@@ -48,6 +48,7 @@ mod scenarios;
 pub mod snapcore;
 pub mod snaplayout;
 pub mod source;
+pub mod sftp;
 pub(crate) mod steamos;
 pub mod stick;
 pub(crate) mod store;

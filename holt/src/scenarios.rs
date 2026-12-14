@@ -2652,6 +2652,78 @@ fn vanilla_fresh_install_and_refusals() {
     assert_eq!(crate::other::restored_marker(&w), "var/lib/abroot");
 }
 
+/// A root --sysroot dump (`Sys::sysroot`, privileged) of Vanilla OS runs
+/// no command, so it makes no read-only mount of an `ABRoot` filesystem the
+/// running system doesn't mount, and nothing in the tree for one: no
+/// /run/bko-holt/abroot-LABEL, no /run/bko-holt.  The init LV's
+/// ext4 is in the kernel (its /sys/fs/ext4 entry), so its read goes as far
+/// as `Sys::with_mount`.  The whole dump leaves the tree as it was.
+#[test]
+fn vanilla_sysroot_untouched() {
+    let t = vanilla_tree(true);
+    t.dir("/sys/fs/ext4/dm-0");
+    // dump's own mounts' contents, which the scenario lays out where a
+    // fake mount would show them: no mount here, so none.
+    std::fs::remove_dir_all(t.p(RUN_DIR)).unwrap();
+    let none = t.p("/nonexistent");
+    let before = tree_state(t.root(), &none);
+    let sys = Sys::sysroot(t.root(), true);
+    let os = crate::osrel::read(&sys);
+    let v = crate::report::build(&sys, os.as_ref(), "2026-11-04T00:00:00Z");
+    assert_eq!(s(&v, &["os", "id"]), "vanilla");
+    let a = v.at(&["boot", "abroot"]).expect("boot.abroot");
+    assert_eq!(s(a, &["present"]), "vos-a");
+    assert!(!t.p(RUN_DIR).exists());
+    let after = tree_state(t.root(), &none);
+    let changed: Vec<_> = before
+        .iter()
+        .filter(|l| !after.contains(l))
+        .chain(after.iter().filter(|l| !before.contains(l)))
+        .collect();
+    assert!(changed.is_empty(), "{changed:#?}");
+    // Nothing mounted, so nothing said of a failed mount.
+    let w = v.get("warnings").map(Value::compact).unwrap_or_default();
+    assert!(!w.contains("read-only mount"), "{w}");
+}
+
+/// Every file, directory and link under DIR, but SKIP, with its mode, size,
+/// mtime and (a small file's) bytes or (a link's) target: what a command
+/// that wrote nothing there leaves as it was.
+fn tree_state(dir: &std::path::Path, skip: &std::path::Path) -> Vec<String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p == skip {
+                continue;
+            }
+            let m = std::fs::symlink_metadata(&p).unwrap();
+            let what = if m.is_dir() {
+                todo.push(p.clone());
+                String::new()
+            } else if m.is_symlink() {
+                std::fs::read_link(&p).unwrap().display().to_string()
+            } else if m.size() <= 1 << 16 {
+                format!("{:?}", std::fs::read(&p).unwrap())
+            } else {
+                String::new()
+            };
+            out.push(format!(
+                "{} {:o} {} {}.{} {what}",
+                p.display(),
+                m.mode(),
+                m.size(),
+                m.mtime(),
+                m.mtime_nsec()
+            ));
+        }
+    }
+    out.sort();
+    out
+}
+
 /// Cinqcent-style md RAID1 over two disks' partitions, ext4 on md0.
 fn md_raid1_tree() -> Tree {
     let t = Tree::new("scn-md");
@@ -12386,7 +12458,7 @@ fn freebsd_pools_glob_file() {
     assert_eq!(
         rs[w].stdin.as_deref(),
         Some(
-            "!/data/**\n!/.bko-holt/luks-headers/**\n!/.bko-holt/luks-headers\n!/.bko-holt/system.json\n!/.bko-holt/source-open.json\n!/.bko-holt\n"
+            "!/data/**\n!/.bko-holt/luks-headers/**\n!/.bko-holt/luks-headers\n!/.bko-holt/system.json\n!/.bko-holt/source-open.json\n!/.bko-holt/**\n!/.bko-holt\n"
         )
     );
     let r = rs

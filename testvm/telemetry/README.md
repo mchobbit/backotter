@@ -98,9 +98,15 @@ keep them) when storing one would leave Bigfoot's `/var` under 2 GiB free.
 Daily, `bko-log-prune.timer` on Bigfoot (installed by setup) prunes every farm
 log store there to 30 days, even when no batch arrives: the telemetry batches
 (`bko-telemetry-recv --prune`, as bkotel), farm-monitor's
-`/var/log/journal/remote` (`journalctl --vacuum-time`) and the rotated copies
+`/home/journal-remote` (`journalctl --vacuum-time`) and the rotated copies
 under `/var/log/bko-farm` (never the live `.log` files). One line per store in
 `journalctl -u bko-log-prune`.
+
+Each push is an ssh login as bkotel. Setup turns linger on for bkotel, so one
+systemd --user manager stays up instead of a new one per login, and masks the
+desktop user units that manager would try (pulseaudio, gpg-agent sockets,
+gnome-keyring, gcr-ssh-agent, speech-dispatcher): links to /dev/null in
+`~bkotel/.config/systemd/user`, whose dirs belong to root like `~/.ssh`.
 
 ## Install
 

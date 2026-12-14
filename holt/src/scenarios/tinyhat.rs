@@ -625,6 +625,55 @@ fn tinyhat_live_warnings() {
     assert_eq!(arr(&v, &["storage", "backup_sources"]).len(), 3);
 }
 
+/// A root --sysroot dump (`Sys::sysroot`, privileged) of a running
+/// tinyhat64 runs no command, so it makes no read-only mount of the
+/// detached TINYHAT, and nothing in the tree for one: no
+/// /run/bko-holt/tinyhat-boot, no /run/bko-holt.  The whole dump leaves
+/// the tree as it was; so does `report-bug --sysroot`'s (its own dump of
+/// the tree, `crate::bugreport::build`, with the `Sys` it makes).
+#[test]
+fn tinyhat_sysroot_untouched() {
+    let t = live_tree(&Th::default());
+    // dump's own mount's contents, which the scenario lays out where a
+    // fake mount would show them: no mount here, so none.
+    std::fs::remove_dir_all(t.p("/run/bko-holt")).unwrap();
+    let none = t.p("/nonexistent");
+    let before = super::tree_state(t.root(), &none);
+    let sys = Sys::sysroot(t.root(), true);
+    let os = crate::osrel::read(&sys);
+    let v = crate::report::build(&sys, os.as_ref(), "2026-11-04T00:00:00Z");
+    assert_eq!(s(&v, &["os", "id"]), "tinyhat");
+    assert!(v.at(&["boot", "tinyhat"]).is_some());
+    assert!(!t.p("/run/bko-holt").exists());
+    let after = super::tree_state(t.root(), &none);
+    let changed: Vec<_> = before
+        .iter()
+        .filter(|l| !after.contains(l))
+        .chain(after.iter().filter(|l| !before.contains(l)))
+        .collect();
+    assert!(changed.is_empty(), "{changed:#?}");
+    // Nothing mounted, so nothing said of a failed mount.
+    let w = v.get("warnings").map(Value::compact).unwrap_or_default();
+    assert!(!w.contains("read-only mount"), "{w}");
+    // report-bug --sysroot: the same.
+    let args = crate::bugreport::Args::default();
+    let report = crate::bugreport::build(&Sys::sysroot(t.root(), true), &args, "2026-11-04T00:00:00Z");
+    // (Its dump refuses the tree, TINYHAT unread, as dump's own would.)
+    assert!(
+        report.notes.iter().any(|n| n.contains("TINYHAT (vda2) couldn't be read")),
+        "{:?}",
+        report.notes
+    );
+    assert!(!t.p("/run/bko-holt").exists());
+    let after = super::tree_state(t.root(), &none);
+    let changed: Vec<_> = before
+        .iter()
+        .filter(|l| !after.contains(l))
+        .chain(after.iter().filter(|l| !before.contains(l)))
+        .collect();
+    assert!(changed.is_empty(), "{changed:#?}");
+}
+
 /// The disks of tinyhat64 attached to the rescue system as vdb (`dump
 /// --disk /dev/vdb`): TINYHAT and THDATA through dump's own read-only
 /// mounts, os-release and the packages out of the squashfs (with the

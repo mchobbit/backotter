@@ -278,6 +278,17 @@ impl Cmd {
     }
 }
 
+/// CMDS with ENV (an sftp repository's variables, crate::sftp) added to
+/// each step that runs the archiver (`Cmd::archiver`): the restore, its
+/// msdosfs wrapper and `restore --help` check, the shared snapshots' and
+/// the raw images' scripts.
+fn with_repo_env(mut cmds: Vec<Cmd>, env: &[(String, String)]) -> Vec<Cmd> {
+    for c in cmds.iter_mut().filter(|c| c.archiver) {
+        c.env.extend(env.iter().cloned());
+    }
+    cmds
+}
+
 pub(crate) fn safe_target_subpath(p: &str) -> bool {
     p.starts_with('/') && !p.contains('\0') && !p.split('/').any(|c| c == "..")
 }
@@ -6994,7 +7005,12 @@ impl Builder<'_> {
         let profile = super::archprofile::args(&self.opts.archiver);
         let mut a = vec![self.opts.archiver.clone()];
         a.extend(profile.iter().cloned());
-        a.extend(["--repository".into(), repo.clone()]);
+        // An sftp repository is rustic-bko's opendal:sftp, its address and
+        // key in variables every archiver step of the stage runs with
+        // (crate::sftp, `with_repo_env`).
+        let (repo_arg, repo_env) =
+            crate::sftp::archiver_repo(&self.opts.archiver, repo, self.opts.ssh_key.as_deref());
+        a.extend(["--repository".into(), repo_arg]);
         if let Some(p) = &self.opts.password_file {
             a.extend(["--password-file".into(), p.clone()]);
         }
@@ -7067,12 +7083,15 @@ impl Builder<'_> {
         // system.json, in every snapshot since open question 15
         // (snaplayout.rs); the opener's document a stick backup of stacked
         // disks keeps beside it (stick-stacks.md E3: a record of the backup,
-        // left out even when /.bko-holt is restored); and /.bko-holt when no
-        // raw volume is under it
+        // left out even when /.bko-holt is restored); and /.bko-holt with
+        // all that is under it when no raw volume is under it
         // (raw_globs leaves the raw partitions' directory out too):
         // the backup tool's staging, not the system's (a glob leaves out
         // the one path it names, `/**` only what is under it; rustic-bko
-        // 0.12.0+backotter.4 checked, oq12 review and record-snaplayout.py).
+        // 0.12.0+backotter.4 checked, oq12 review and record-snaplayout.py),
+        // so both, as for the headers' directory: a file a later backup run
+        // puts there that no glob names comes back otherwise (approved
+        // 2026-12-10, stick-backup.md B6).
         // A snapshot without them matches nothing.  When nothing else is
         // left out, they go on the command line (`--glob`), with no glob
         // file to write; else in the glob file with the rest.
@@ -7083,6 +7102,7 @@ impl Builder<'_> {
             format!("!{}", crate::luksfetch::SOURCE_OPEN_PATH),
         ];
         if !self.has_raw_volumes() {
+            bko_globs.push(format!("!{}/**", crate::luksfetch::BKO_DIR));
             bko_globs.push(format!("!{}", crate::luksfetch::BKO_DIR));
         }
         let be_globs = self.be_globs();
@@ -7253,7 +7273,7 @@ impl Builder<'_> {
                 ..Cmd::default()
             }));
             out.extend(self.root_meta_cmds());
-            return out;
+            return with_repo_env(out, &repo_env);
         }
         let mut out = pre;
         out.push(Cmd {
@@ -7283,7 +7303,7 @@ impl Builder<'_> {
             Cmd::new(&["sh", "-c", &self.atimes(&self.opts.target, "before")])
                 .why("the atimes the restore set, for boot to put back after its reads"),
         );
-        out
+        with_repo_env(out, &repo_env)
     }
 
     /// The restore on a system whose msdosfs (FreeBSD's FAT: the ESP at

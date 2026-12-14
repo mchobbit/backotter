@@ -526,6 +526,7 @@ class Penalty(Case):
         self.machine(self.STICK, serial)
         (self.t / "m" / self.STICK / "drops").write_text(str(drops))
         (self.state(A100) / "rescue-ip").write_text(self.STICK + "\n")
+        (self.state(A100) / "rescue-gone").unlink(missing_ok=True)     # found, as find-rescue does
 
     def sleeps(self):
         return len((self.t / "sleeps").read_text().splitlines())
@@ -621,7 +622,9 @@ class State(Case):
         self.assertEqual(f.read_text(), "192.0.2.54\n")
         (self.t / "restored-as").write_text("gone")
         self.assertEqual(self.go("reboot")[0].returncode, 0)
-        # And one that finds another address replaces it, whole.
+        self.assertTrue((self.state(A100) / "rescue-gone").exists())
+        # And one that finds another address replaces it, whole (and the
+        # stick is there again: no rescue-gone).
         (self.t / "m/gone").rename(self.t / "m/192.0.2.70")
         (self.t / "arp").write_text(self.ARP)
         before = f.stat().st_ino

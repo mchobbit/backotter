@@ -45,7 +45,8 @@ pub const SOURCE_OPEN_PATH: &str = "/.bko-holt/source-open.json";
 const DEFAULT_ARCHIVER: &str = "rustic-bko";
 
 pub const USAGE: &str = "Usage: bko-holt luks-headers LAYOUT DIR --repo REPO [--password-file FILE]
-                             [--snapshot ID] [--archiver PROGRAM] [--json]
+                             [--ssh-key FILE] [--snapshot ID] [--archiver PROGRAM]
+                             [--json]
 
 Fetches the LUKS2 headers the dump LAYOUT kept (storage.luks_headers: dump
 --keep-luks-header, and Ubuntu Core's encrypted partitions always) from the
@@ -60,6 +61,8 @@ fetched or isn't the dump's, nothing is left: DIR is removed.
   --repo REPO          the repository (as load's --repo)
   --password-file FILE its password (under --json, required: nothing asks;
                        without it the archiver asks on the terminal)
+  --ssh-key FILE       the private key that logs in to an sftp repository's
+                       server (as load's --ssh-key)
   --snapshot ID        the snapshot load restores (default latest)
   --archiver PROGRAM   rustic-bko (the default) or restic-bko
   --json               one JSON document on standard output
@@ -174,6 +177,9 @@ pub fn repo_path(file: &str) -> String {
 pub struct Fetch {
     pub repo: String,
     pub password_file: Option<String>,
+    /// --ssh-key FILE: the key that logs in to an sftp repository's server
+    /// (crate::sftp).
+    pub ssh_key: Option<String>,
     pub snapshot: String,
     pub archiver: String,
     /// Standard input for the archiver: none under --json (nothing may
@@ -189,13 +195,20 @@ impl Fetch {
     pub fn asks(&self) -> bool {
         !self.stdin_null && self.password_file.is_none()
     }
+
+    /// The variables the archiver runs with: an sftp repository's
+    /// (crate::sftp), else none.
+    pub fn env(&self) -> Vec<(String, String)> {
+        crate::sftp::archiver_repo(&self.archiver, &self.repo, self.ssh_key.as_deref()).1
+    }
 }
 
 impl Fetch {
     /// The archiver's argv for one header: `ARCHIVER [-P PROFILE]
     /// --repository REPO [--password-file FILE] --no-progress dump
     /// SNAPSHOT:PATH` (restic's takes SNAPSHOT and PATH, and no profile:
-    /// load/archprofile.rs), as load's raw volumes are read.
+    /// load/archprofile.rs), as load's raw volumes are read.  An sftp
+    /// REPO is rustic-bko's `opendal:sftp`, its address in `env`.
     pub fn argv(&self, file: &str) -> Vec<String> {
         self.argv_path(&repo_path(file))
     }
@@ -205,7 +218,9 @@ impl Fetch {
     pub fn argv_path(&self, path: &str) -> Vec<String> {
         let mut pre = vec![self.archiver.clone()];
         pre.extend(crate::load::archprofile::args(&self.archiver));
-        pre.extend(["--repository".to_string(), self.repo.clone()]);
+        let (repo, _) =
+            crate::sftp::archiver_repo(&self.archiver, &self.repo, self.ssh_key.as_deref());
+        pre.extend(["--repository".to_string(), repo]);
         if let Some(p) = &self.password_file {
             pre.extend(["--password-file".to_string(), p.clone()]);
         }
@@ -332,11 +347,12 @@ fn tail_of(r: &mut impl Read) -> Vec<u8> {
     all
 }
 
-/// Runs ARGV and reads at most MAX bytes of its standard output: the
-/// bytes, or why not.  ASKS: its standard error is the terminal's (it may
-/// ask for the password there), not read.
+/// Runs ARGV, with ENV's variables, and reads at most MAX bytes of its
+/// standard output: the bytes, or why not.  ASKS: its standard error is the
+/// terminal's (it may ask for the password there), not read.
 pub(crate) fn run_dump(
     argv: &[String],
+    env: &[(String, String)],
     max: u64,
     stdin_null: bool,
     asks: bool,
@@ -348,8 +364,15 @@ pub(crate) fn run_dump(
     let prog = argv
         .first()
         .ok_or_else(|| DumpFailed::fetch("no archiver".into()))?;
+    // An sftp repository's ssh masters ended when it is done
+    // (crate::sftp::Masters), dropped after the wait below.
+    let masters = crate::sftp::Masters::for_env(env);
     let mut c = Command::new(prog);
-    c.args(&argv[1..]).stdout(Stdio::piped()).stderr(if asks {
+    masters.set(&mut c);
+    c.args(&argv[1..])
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .stdout(Stdio::piped())
+        .stderr(if asks {
         Stdio::inherit()
     } else {
         Stdio::piped()
@@ -453,7 +476,8 @@ pub fn fetch(entries: &[Entry], dir: &Path, f: &Fetch) -> Result<Vec<Value>, (E,
             .map(|i| argv[i + 1..].join(" "))
             .unwrap_or_default();
         let what = format!("{}'s LUKS2 header ({from})", e.device);
-        let mut body = match run_dump(&argv, e.bytes.unwrap_or(HEADER_MAX), f.stdin_null, f.asks())
+        let env = f.env();
+        let mut body = match run_dump(&argv, &env, e.bytes.unwrap_or(HEADER_MAX), f.stdin_null, f.asks())
         {
             Ok(b) => b,
             Err(failed) => {
@@ -501,7 +525,13 @@ pub fn fetch(entries: &[Entry], dir: &Path, f: &Fetch) -> Result<Vec<Value>, (E,
 
 /// `bko-holt luks-headers ARGS`: the exit status.
 pub fn main(args: &[String]) -> u8 {
-    const VALUE_FLAGS: &[&str] = &["--repo", "--password-file", "--snapshot", "--archiver"];
+    const VALUE_FLAGS: &[&str] = &[
+        "--repo",
+        "--password-file",
+        "--ssh-key",
+        "--snapshot",
+        "--archiver",
+    ];
     if jsonout::asks_for_help(args, VALUE_FLAGS) {
         print!("{USAGE}");
         return 0;
@@ -524,6 +554,7 @@ pub fn main(args: &[String]) -> u8 {
     let mut pos: Vec<String> = Vec::new();
     let mut repo = None;
     let mut password_file = None;
+    let mut ssh_key = None;
     let mut snapshot = None;
     let mut archiver = None;
     let mut it = args.iter();
@@ -532,6 +563,7 @@ pub fn main(args: &[String]) -> u8 {
             a if jsonout::is_json_flag(a) => continue,
             "--repo" => &mut repo,
             "--password-file" => &mut password_file,
+            "--ssh-key" => &mut ssh_key,
             "--snapshot" => &mut snapshot,
             "--archiver" => &mut archiver,
             a if a.starts_with('-') => {
@@ -582,6 +614,12 @@ pub fn main(args: &[String]) -> u8 {
     };
     if crate::load::plan::repo_has_password(&repo) {
         return refuse(2, E::BadArgs, "bko-holt luks-headers: --repo: the repository's URL holds a password; it goes in --password-file FILE, never on the command line".into());
+    }
+    let archiver = archiver.unwrap_or_else(|| DEFAULT_ARCHIVER.to_string());
+    if let Some(why) =
+        crate::sftp::args_refused(&archiver, Some(&repo), ssh_key.as_deref(), json)
+    {
+        return refuse(2, E::BadArgs, format!("bko-holt luks-headers: {why}"));
     }
     if json {
         // Nothing asks under --json, and the password file is checked as
@@ -646,8 +684,9 @@ pub fn main(args: &[String]) -> u8 {
     let f = Fetch {
         repo,
         password_file,
+        ssh_key,
         snapshot: snapshot.clone(),
-        archiver: archiver.unwrap_or_else(|| DEFAULT_ARCHIVER.to_string()),
+        archiver,
         stdin_null: json,
     };
     match fetch(&list, Path::new(dir), &f) {
@@ -684,6 +723,28 @@ mod tests {
     use super::*;
     use crate::testutil::TempDir;
     use std::os::unix::fs::PermissionsExt;
+
+    /// An sftp repository's run (`OPENDAL_ENDPOINT` in its variables) gets
+    /// a state directory of its own for opendal's ssh masters
+    /// (crate::sftp::Masters), there while it runs and gone after, even
+    /// when the run is killed for writing too much.
+    #[test]
+    fn an_sftp_dumps_masters_dir_is_its_own() {
+        let env = [("OPENDAL_ENDPOINT".to_string(), "ssh://nas:22".to_string())];
+        let sh = |script: &str| vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()];
+        let out = run_dump(&sh("test -d \"$XDG_STATE_HOME\" && printf %s \"$XDG_STATE_HOME\""), &env, 4096, true, false)
+            .unwrap();
+        let d = String::from_utf8(out).unwrap();
+        assert!(d.starts_with('/'), "{d}");
+        assert!(!Path::new(&d).exists(), "{d}");
+        // Killed over its cap: gone too.
+        let t = TempDir::new("luksfetch-masters");
+        let said = t.path().join("dir");
+        let script = format!("printf %s \"$XDG_STATE_HOME\" > {}; exec yes", said.display());
+        assert!(matches!(run_dump(&sh(&script), &env, 64, true, false), Err(DumpFailed::TooBig(_))));
+        let d = std::fs::read_to_string(&said).unwrap();
+        assert!(d.starts_with('/') && !Path::new(&d).exists(), "{d}");
+    }
 
     /// The archiver's standard error is read to its end through `EINTR`
     /// (ext-audit 010), its last 16 KiB kept; another read error ends it.
@@ -762,6 +823,7 @@ mod tests {
         Fetch {
             repo: "sftp://nas/bko".into(),
             password_file: Some("/k/pw".into()),
+            ssh_key: None,
             snapshot: snapshot.into(),
             archiver: arch.display().to_string(),
             stdin_null: true,
@@ -854,7 +916,7 @@ mod tests {
                 "-P",
                 profile.as_str(),
                 "--repository",
-                "sftp://nas/bko",
+                "opendal:sftp",
                 "--password-file",
                 "/k/pw",
                 "--no-progress",
@@ -862,6 +924,16 @@ mod tests {
                 "latest:/.bko-holt/luks-headers/h.img"
             ]
         );
+        // The sftp address in the variables, the key with it (crate::sftp).
+        let keyed = Fetch {
+            ssh_key: Some("/k/ssh-key".into()),
+            ..f.clone()
+        };
+        let env = keyed.env();
+        assert_eq!(env[0], ("OPENDAL_ENDPOINT".into(), "ssh://nas:22".into()));
+        assert_eq!(env[1], ("OPENDAL_ROOT".into(), "/bko".into()));
+        assert_eq!(env.last().unwrap(), &("OPENDAL_KEY".into(), "/k/ssh-key".into()));
+        assert_eq!(keyed.argv("h.img"), f.argv("h.img"));
         let sub = fetcher(Path::new("/usr/bin/rustic-bko"), "1a2b3c4d:/mnt/src");
         assert_eq!(
             sub.argv("h.img").last().unwrap(),

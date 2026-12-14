@@ -31,13 +31,13 @@
 #
 #   sudo sh /PATH/TO/DRIVE/backshot1/bs1-adopt --luks-off
 #
-# undoes it, and does nothing else.  On deepin that step is off, as it isn't
-# shown yet that deepin boots with another keyscript than its own
-# (docs/design/deepin.md; bs1-luks, "deepin"): its runs are attended, and
+# undoes it, and does nothing else.  On deepin that step replaces deepin's own
+# keyscript, in the default entry's initrd alone: the rollback entry still asks
+# (docs/design/deepin.md; bs1-luks, "deepin").
 #
-#   sudo BS1_DEEPIN_UNLOCK=yes sh /PATH/TO/DRIVE/backshot1/bs1-adopt
+#   sudo BS1_DEEPIN_UNLOCK=no sh /PATH/TO/DRIVE/backshot1/bs1-adopt
 #
-# turns it on.
+# leaves it, and the runs attended.
 #
 # First of all it stops the testbed from ever suspending or hibernating, by a
 # sleep.conf drop-in of BackShot1's own (no_sleep, below), under systemd or

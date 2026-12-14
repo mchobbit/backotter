@@ -44,8 +44,8 @@
 #      decrypt_keyctl's cache ID, which ours ignores).  A volume with
 #      Debian's own keyscript=decrypt_keyctl (MX Linux's installer: it only
 #      keeps one typed passphrase for every volume) gets ours instead; any
-#      other keyscript is attended.  deepin's own (usec-askpass) is too,
-#      unless BS1_DEEPIN_UNLOCK=yes says otherwise (below, "deepin").  On
+#      other keyscript is attended.  deepin's own (usec-askpass) is
+#      replaced too, unless BS1_DEEPIN_UNLOCK=no (below, "deepin").  On
 #      sysvinit, a volume the booted system
 #      opens with Debian's cryptdisks-early or cryptdisks init script (the
 #      same crypttab, keyscript= honoured outside the initramfs too) is D's
@@ -105,7 +105,7 @@
 #      "Family Z").  ZFS encryption without ZFSBootMenu changes nothing and
 #      writes no record, as before: attended.
 #   A  attended: anything else (non-systemd dracut under systemd or without
-#      GRUB's /etc/default/grub, mkinitfs, ostree, deepin by default), and
+#      GRUB's /etc/default/grub, mkinitfs, ostree, deepin if told so), and
 #      any install but Guix whose GRUB reads /boot from a LUKS volume (it
 #      asks before Linux, whatever opens the volume after: lk_grub_luks).
 #      Nothing changes; the record says why.
@@ -214,21 +214,22 @@ LK_GB_UUIDS=
 
 # deepin (docs/design/deepin.md): its root opens by initramfs-tools' cryptroot
 # with deepin's own keyscript, LK_DEEPIN_KS, which asks through Plymouth and
-# reads no key file and no token.  Family D would put bs1-unlock-key in its
-# place and remake the initrd with update-initramfs, which on deepin is a
+# reads no key file and no token.  Family D puts bs1-unlock-key in its
+# place and remakes the initrd with update-initramfs, which on deepin is a
 # wrapper (deepin-immutable-ctl admin exec) that writes the default
-# entry's initrd alone: the rollback entry keeps its own, and asks.
-# NOT SHOWN YET that deepin boots with another keyscript, so this is OFF and
-# a deepin run is attended.  The one switch, for the QEMU run that shows it:
+# entry's initrd alone: the rollback entry keeps its own, and still asks.
+# On by default since a QEMU cycle (c5, 2026-12-14: backup, erase, restore)
+# unlocked by the drive with nothing typed.  To stay attended:
 #
-#   sudo BS1_DEEPIN_UNLOCK=yes sh /PATH/TO/DRIVE/backshot1/bs1-adopt
+#   sudo BS1_DEEPIN_UNLOCK=no sh /PATH/TO/DRIVE/backshot1/bs1-adopt
 #
-# Once on (the record says family D), a later bs1-adopt without the variable
-# keeps it on; `bs1-adopt --luks-off` puts deepin's keyscript back.
+# and so at each later bs1-adopt, or that one turns it on.  It turns nothing
+# off that is on already (the record says family D): `bs1-adopt --luks-off`
+# first, which puts deepin's keyscript back.
 LK_DEEPIN_KS="/lib/usec-crypt-kit/usec-askpass /usr/lib/usec-crypt-kit/usec-askpass"
 lk_deepin() { declare -F is_deepin >/dev/null && is_deepin; }
 lk_deepin_unlock() {
-    [[ ${BS1_DEEPIN_UNLOCK:-} != yes ]] || return 0
+    [[ ${BS1_DEEPIN_UNLOCK:-} == no ]] || return 0
     [[ -r $LUKS_REC ]] && grep -qE "^family='?D'?\$" "$LUKS_REC"
 }
 
@@ -638,7 +639,7 @@ lk_keyscript() {
 # decrypt_keyctl (/lib/cryptsetup/scripts/, where Debian's cryptsetup finds a
 # bare name), which only keeps one typed passphrase for every volume, so D
 # may put BackShot1's in its place: a typed boot then asks for each volume.
-# deepin's own too, with the switch on (lk_deepin_unlock).
+# deepin's own too, unless told to stay attended (lk_deepin_unlock).
 lk_ks_ours() {
     local ks
     ks=$(lk_keyscript "$1")
@@ -2021,9 +2022,8 @@ luks_adopt() {
 
     gen=$(lk_generator)
     cmdline=$(cat "$LK_CMDLINE")
-    # deepin: attended until a QEMU run has shown it boots with another
-    # keyscript than its own (above, "deepin").
-    if lk_deepin && ! lk_deepin_unlock; then family=A reason="deepin asks for the passphrase by its own keyscript (usec-askpass), which reads no key file; that it boots with BackShot1's in its place isn't shown yet, so it stays (BS1_DEEPIN_UNLOCK=yes bs1-adopt tries it)"
+    # deepin: attended only when told so (above, "deepin").
+    if lk_deepin && ! lk_deepin_unlock; then family=A reason="deepin asks for the passphrase by its own keyscript (usec-askpass), which reads no key file, and BS1_DEEPIN_UNLOCK=no keeps it (bs1-adopt without that puts BackShot1's in its place)"
     elif [[ -e $LK_OSTREE_BOOTED ]] && ! lk_deepin; then family=A reason="ostree (bko-holt load refuses LUKS there)"
     # Vanilla OS: /sbin/init is ABRoot's wrapper, whose hook
     # /usr/share/init.d/090-abroot-unlock-var.sh asks for /var's passphrase

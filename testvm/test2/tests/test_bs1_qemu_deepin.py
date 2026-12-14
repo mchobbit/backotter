@@ -1,14 +1,18 @@
 """bs1-qemu.py's deepin round (docs/design/deepin.md): deepin is no ostree
 guest there, its rollback entry is found in grub.cfg and booted once by
 grub-reboot, each boot from power off so that the passphrase
-can be typed; --deepin-unlock and --luks-delays.  No VM: fakes."""
+can be typed, and no longer than that; the rollback confirmed, last;
+--deepin-unlock and --luks-delays.  No VM: fakes."""
 
 import importlib.machinery
 import importlib.util
 import os
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -113,9 +117,87 @@ class Deepin(unittest.TestCase):
         self.assertIn('names.append(os.path.join(HERE, "bs1-deepin"))', TEXT)
         self.assertTrue((BS1 / "bs1-deepin").is_file())
         # bs1-luks's switch, at each bs1-adopt that isn't --luks-off.
-        self.assertIn("${BS1_DEEPIN_UNLOCK:-} != yes", (BS1 / "bs1-luks").read_text())
-        self.assertIn('adopt = ("BS1_DEEPIN_UNLOCK=yes " if a.deepin_unlock', TEXT)
+        self.assertIn("${BS1_DEEPIN_UNLOCK:-} == no", (BS1 / "bs1-luks").read_text())
+        self.assertIn('adopt = ("BS1_DEEPIN_UNLOCK=no " if deepin and not a.deepin_unlock', TEXT)
         self.assertNotIn('backshot1/bs1-adopt", 3600)', TEXT)
+
+    def confirm(self, asks=0, visit="rollback", ends=True, confirmed=0, failed="", typed=False):
+        log, vms = [], []
+
+        def boot(name, typed, stay):
+            log.append((name, typed, stay))
+            vm = mock.Mock()
+            if not ends:
+                vm.proc.wait.side_effect = subprocess.TimeoutExpired("qemu", 1)
+            vms.append(vm)
+            return vm
+        sh = Sh(log, [("awk 'BEGIN", (0, f"1 {DEP}\n")), ("grub-reboot 1", (0, "")), ("dde-rollback", (asks, "")), ("bs1-deepin visit", (0, visit + "\n")),
+                      ("/proc/cmdline", (0, "BOOT_IMAGE=/boot/vmlinuz-6.18 root=x")), ("deepin_settle", (0, "")), ("confirmed-check", (confirmed, "")),
+                      ("failed_units", (0, failed)), ("--unlock", (1, ""))])
+        with mock.patch.object(Q, "fails", []) as fails, mock.patch("builtins.print"):
+            Q.deepin_confirm(sh, "RUN", boot, lambda vm, s: log.append("off"), typed, lambda: log.append("ENTER"))
+        return log, fails
+
+    def test_a_confirmed_rollback(self):
+        log, fails = self.confirm()
+        self.assertEqual(fails, [])
+        # The rollback's initrd asks, and so does the new default's, with the
+        # drive's unlock too (run c5).
+        self.assertEqual(log, [("confirm-default", False, False), "awk 'BEGIN", "grub-reboot 1", "off", ("confirm-rollback", True, True), "dde-rollback", "bs1-deepin visit",
+                               "ENTER", ("confirmed", True, False), "/proc/cmdline", "deepin_settle", "confirmed-check", "failed_units", "--unlock", "off"])
+        self.assertEqual(self.confirm(typed=True)[0][0], ("confirm-default", True, False))
+
+    def test_a_confirmation_gone_wrong(self):
+        for kw, pressed in (({"asks": 1}, False), ({"visit": "confirmed\nwhy"}, False), ({"ends": False}, True), ({"confirmed": 1}, True), ({"failed": "a.service\n"}, True)):
+            with self.subTest(kw=kw):
+                log, fails = self.confirm(**kw)
+                self.assertEqual((len(fails), "ENTER" in log), (1, pressed), fails)
+
+    def test_it_is_last_and_on_its_own_disks(self):
+        at = TEXT.index('print("== deepin: the restored rollback confirmed')
+        self.assertGreater(at, TEXT.index("== LUKS (f)"))
+        block = TEXT[at:TEXT.index('print("FAILED: "', at)]
+        for want in ("rw1a.overlay(internal2, internal,", "rw1a.overlay(drive2, drive,", "disks2", "vars_file)"):
+            self.assertIn(want, block)
+
+    def test_the_typist_stops_once_sshd_answers(self):
+        answers = iter([False, True])
+        with tempfile.TemporaryDirectory() as d:
+            vm = Q.Vm(["sleep", "30"], f"{d}/log", ["sleep", "30"], lambda: next(answers))
+            vm.typer.wait(timeout=10)
+            self.assertIsNone(vm.proc.poll())
+            vm.stop()
+            vm.out.close()
+        self.assertIn("lambda: ssh_banner(a.port))", TEXT)
+
+    def test_ssh_banner(self):
+        for said, want in ((b"SSH-2.0-OpenSSH_10.0\r\n", True), (b"", False)):
+            with socket.create_server(("127.0.0.1", 0)) as s:
+                def serve():
+                    c, _ = s.accept()
+                    c.sendall(said)
+                    c.close()
+                t = threading.Thread(target=serve)
+                t.start()
+                self.assertEqual(Q.ssh_banner(s.getsockname()[1]), want)
+                t.join()
+
+    def test_monitor_key(self):
+        with tempfile.TemporaryDirectory() as d, socket.socket(socket.AF_UNIX) as s, mock.patch.object(time, "sleep"):
+            s.bind(f"{d}/m")
+            s.listen()
+            got = []
+
+            def serve():
+                c, _ = s.accept()
+                c.sendall(b"QEMU monitor\r\n(qemu) ")
+                got.append(c.recv(100))
+                c.close()
+            t = threading.Thread(target=serve)
+            t.start()
+            Q.monitor_key(f"{d}/m", "ret")
+            t.join()
+        self.assertEqual(got, [b"sendkey ret\n"])
 
     def test_the_graphics_card(self):
         """The one deepin was installed on, or its desktop rewrites grub.cfg

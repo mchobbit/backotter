@@ -54,12 +54,17 @@ checked the same way.  A deepin guest (deepin-bootstrap-qemu.sh's GUEST_OUT;
 docs/design/deepin.md: no ostree guest here, though /run/ostree-booted is
 there) boots its restored "Rollback to ..." entry by `grub-reboot` (one shot:
 GRUB clears next_entry as it reads it, as deepin's own "admin rollback" has
-it), then its default, each from power off and checked the same way.
-bs1-adopt leaves it attended, so it needs --luks-typed --luks-monitor (it
-asks through Plymouth).  --deepin-unlock gives bs1-adopt its switch
-BS1_DEEPIN_UNLOCK=yes (bs1-luks, "deepin"): the hands-free run, family D,
-with those two options still, for the boots without the drive and for the
-rollback entry, whose initrd keeps deepin's own prompt.  Its graphics card
+it), then its default, each from power off and checked the same way.  The
+rollback's boot asks, in place of the login screen, whether to keep it, with
+Confirm focused, and waits: so nothing is typed once the guest's sshd answers
+(ssh_banner; in c4 the passphrase's next round confirmed it).  Last of all,
+on overlays of the disks, that entry is booted again and confirmed by an
+Enter, and the rollback must be the default after it (deepin_confirm).
+It needs --luks-typed --luks-monitor (it asks through Plymouth), and is
+attended: bs1-adopt gets BS1_DEEPIN_UNLOCK=no (bs1-luks, "deepin").
+--deepin-unlock leaves bs1-adopt its default instead: the hands-free run,
+family D, with those two options still, for the boots without the drive and
+for the rollback entry, whose initrd keeps deepin's own prompt.  Its graphics card
 is virtio-vga, the one it was installed on (guest_vga; --vga MODEL for
 another): on QEMU's standard one its desktop finds a better screen mode
 for GRUB, and writes grub.cfg and its themes again at two boots, the
@@ -103,7 +108,7 @@ own first boot (and an attended run's restored boots) on the serial console
 --strip-embedded-key first takes a guest's own key file out of crypttab and
 the initramfs (gentoo-systemd, chimera-uefi), so it asks like the A100.
 --luks-delays S,S,... are the seconds after power-on at which --luks-monitor
-types (default 25,50,80).
+types (default 25,50,80), until the guest's sshd answers.
 --luks-off runs "bs1-adopt --luks-off" once after (a): the files must be as
 before bs1-adopt, then it adopts again.
 
@@ -159,10 +164,12 @@ import os
 import random
 import re
 import shutil
+import socket
 import string
 import struct
 import subprocess
 import sys
+import threading
 import time
 import zlib
 
@@ -559,11 +566,47 @@ def check(ok, what):
     rw1a.check(ok, what, fails)
 
 
+def ssh_banner(port):
+    """Whether an sshd answers at PORT.  QEMU's user networking accepts
+    before the guest is up, so only the banner counts."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), 2) as s:
+            s.settimeout(2)
+            return s.recv(8).startswith(b"SSH-")
+    except OSError:
+        return False
+
+
+def monitor_key(sock, key):
+    """KEY pressed on the guest's keyboard, through QEMU's monitor at SOCK."""
+    with socket.socket(socket.AF_UNIX) as mon:
+        mon.settimeout(10)
+        mon.connect(sock)
+        mon.recv(4096)      # its greeting
+        mon.sendall(f"sendkey {key}\n".encode())
+        time.sleep(1)
+
+
 class Vm:
-    def __init__(self, cmd, log, typer=None):
+    """A QEMU, and TYPER, which types the passphrase on its keyboard again and
+    again: killed as soon as ANSWERED() says the guest is past its prompt, or
+    the keys, Enter last, go to whatever has the focus by then (deepin's
+    question whether to confirm a rollback: run c4)."""
+
+    def __init__(self, cmd, log, typer=None, answered=None):
         self.out = open(log, "ab")
         self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=self.out, stderr=subprocess.STDOUT)
         self.typer = subprocess.Popen(typer) if typer else None
+        if typer and answered:
+            threading.Thread(target=self.hush, args=(answered,), daemon=True).start()
+
+    def hush(self, answered):
+        while self.typer.poll() is None:
+            if answered():
+                self.typer.kill()
+                self.typer.wait()
+                return
+            time.sleep(0.5)
 
     def stop(self):
         """TERM first: console-boot.py passes it on to its QEMU, which a KILL
@@ -711,14 +754,15 @@ def sysupdate_boots(root, vm, run, restores):
     return True
 
 
-def deepin_boots(root, vm, run, restores, off, boot, typed):
+def deepin_boots(root, vm, run, restores, off, boot, typed, pinned=None):
     """The restored deepin's "Rollback to ..." entry booted once, by
     grub-reboot, then its default again (next_entry is spent), each checked
     by bs1-verify --boot against the baseline.  Each is a power-off and
     BOOT(NAME, TYPED), not a reboot, since the passphrase is typed from
     there: always at the rollback's, whose initrd bs1-adopt doesn't remake,
-    and at the default's if TYPED (an attended run).  (The VM running at the
-    end, whether it answered.)"""
+    and at the default's if TYPED (an attended run).  PINNED() says whether
+    the fixed host key is presented.  (The VM running at the end, whether it
+    answered.)"""
     drive = f"mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL={LABEL} /mnt/bs1-backup"
     _, out = root.run(DEEPIN_ROLLBACK, 60)
     m = re.fullmatch(r"(\d+) ([0-9a-f]{64}\.\d+)", out.strip())
@@ -739,10 +783,85 @@ def deepin_boots(root, vm, run, restores, off, boot, typed):
             return vm, False
         _, out = root.run("cat /proc/cmdline", 30)
         check(out.startswith(f"BOOT_IMAGE={image}"), f"GRUB booted {said}'s kernel, {image}*: {out[:140].strip()}")
+        if which == "rollback" and pinned:
+            print(f"  (the rollback presents the fixed host key: {'yes' if pinned() else 'no'})", flush=True)
         rc, out = root.show(f"{drive} && bash /mnt/bs1-backup/backshot1/bs1-verify --boot {run}"
                             + (f"; cat $(ls -d {restores}/*[0-9] | tail -n 1)/BOOTS" if which == "default" else ""))
         check(rc == 0 and f"BOOT: {which}: PASS" in out, f"bs1-verify --boot: {said} is the source's")
     return vm, True
+
+
+# deepin's question whether to keep a rollback (dde-rollback, in place of the
+# login screen) is up; then nothing answers it for WAIT s.
+DEEPIN_ASKS = "for i in $(seq 60); do for c in /proc/[0-9]*/comm; do [ \"$(cat $c 2>/dev/null)\" != dde-rollback ] || exit 0; done; sleep 2; done; exit 1"
+DEEPIN_ASKS_S = 60
+
+
+def deepin_confirm(root, run, boot, off, typed, press):
+    """The restored deepin's rollback entry booted once more and confirmed, as
+    a person would who means it: deepin waits for that for ever (its question
+    has no countdown), so nothing is pressed for DEEPIN_ASKS_S s, which must
+    change nothing, then PRESS() is Enter on its focused Confirm.  deepin
+    reboots, and the rollback must be the default: status.list and grub.cfg
+    agree, the cleanup job has run and no unit fails that didn't before the
+    backup.  BOOT(NAME, TYPED, STAY): STAY ends QEMU at the guest's reboot,
+    so that the next boot's passphrase can be typed: always, as the new
+    default's initrd and crypttab are from before bs1-adopt, and with nothing
+    typed it never answered (run c5, hands-free).  It runs last and on
+    overlays of its own, as the disks before it are the earlier checks'."""
+    tools = "/mnt/bs1-backup/backshot1"
+    base = f"{tools}/runs/{run}/baseline"
+    drive = f"mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL={LABEL} /mnt/bs1-backup"
+    vm = boot("confirm-default", typed, False)
+    up = root.up(vm.proc)
+    check(up, "the restored default boots, before a rollback is confirmed")
+    if not up:
+        return vm
+    _, out = root.run(DEEPIN_ROLLBACK, 60)
+    m = re.fullmatch(r"(\d+) ([0-9a-f]{64}\.\d+)", out.strip())
+    rc = root.run(f"grub-reboot {m.group(1)}", 30)[0] if m else 1
+    check(rc == 0, f"GRUB is pointed at the rollback entry again: {out.strip() or 'none'}")
+    if rc != 0:
+        return vm
+    off(vm, root)
+    vm = boot("confirm-rollback", True, True)
+    up = root.up(vm.proc)
+    check(up, "the rollback entry boots again")
+    if not up:
+        return vm
+    rc, _ = root.run(DEEPIN_ASKS, 300)
+    check(rc == 0, "deepin asks whether to keep the rollback (dde-rollback)")
+    rc2, out = root.run(f"{drive} && sleep {DEEPIN_ASKS_S} && python3 {tools}/bs1-deepin visit {base}/deepin.txt; rc=$?; umount /mnt/bs1-backup; exit $rc", DEEPIN_ASKS_S + 120)
+    waits = rc2 == 0 and out.strip() == "rollback"
+    check(waits, f"unanswered for {DEEPIN_ASKS_S} s, it confirms nothing by itself: {out.strip()[:200]}")
+    if rc != 0 or not waits:
+        return vm
+    press()
+    try:
+        vm.proc.wait(timeout=900)
+        ended = True
+    except subprocess.TimeoutExpired:
+        ended = False
+    check(ended, "Enter confirms the rollback, and deepin reboots")
+    if not ended:
+        return vm
+    vm.wait_off()
+    vm = boot("confirmed", True, False)
+    up = root.up(vm.proc)
+    check(up, "the system boots after the confirmed rollback")
+    if not up:
+        return vm
+    _, out = root.run("cat /proc/cmdline", 30)
+    check(out.startswith("BOOT_IMAGE=/boot/vmlinuz-"), f"GRUB booted its default entry: {out[:140].strip()}")
+    rc, _ = root.show(f"{drive} && bash -c '. {tools}/bs1-common && deepin_settle'", 1800)
+    check(rc == 0, "deepin's cleanup job runs and ends there too")
+    rc, _ = root.show(f"python3 {tools}/bs1-deepin confirmed-check {base}/deepin.txt", 300)
+    check(rc == 0, "bs1-deepin confirmed-check: the rollback is the default now, as status.list and grub.cfg have it")
+    rc, out = root.run(f"bash -c '. {tools}/bs1-common && system_settled >/dev/null 2>&1; failed_units | comm -13 {base}/failed-units.txt -'", 400)
+    check(rc == 0 and not out.strip(), f"no unit fails there that didn't before the backup: {' '.join(out.split()) or 'none'}")
+    root.show(f"bash {tools}/bs1-verify --unlock", 120)      # said, not checked: whose initrd the default has now
+    off(vm, root)
+    return vm
 
 
 P1 = "/run/backotter"
@@ -869,7 +988,7 @@ def main():
     ap.add_argument("--luks-typed", action="store_true", help="the guest asks for its LUKS passphrase at boot: answer its first boot")
     ap.add_argument("--luks-monitor", action="store_true", help="with --luks-typed: type it on the keyboard through QEMU's monitor (Plymouth: omarchy)")
     ap.add_argument("--luks-delays", metavar="S,S,...", default="25,50,80", help="with --luks-monitor: when to type, in seconds after power-on (default 25,50,80)")
-    ap.add_argument("--deepin-unlock", action="store_true", help="deepin: bs1-adopt with BS1_DEEPIN_UNLOCK=yes, so that the drive's key unlocks it (hands-free); needs --luks-typed --luks-monitor too")
+    ap.add_argument("--deepin-unlock", action="store_true", help="deepin: bs1-adopt as by default, so that the drive's key unlocks it (hands-free), not with BS1_DEEPIN_UNLOCK=no; needs --luks-typed --luks-monitor too")
     ap.add_argument("--strip-embedded-key", action="store_true", help="first take the guest's own LUKS key file out of crypttab and its initramfs, so it asks")
     ap.add_argument("--luks-off", action="store_true", help="also check bs1-adopt --luks-off, once")
     ap.add_argument("--reformat", action="append", default=[], metavar="MOUNT=TYPE", help="restore the filesystem at MOUNT as TYPE (bko-holt load --reformat)")
@@ -1042,12 +1161,19 @@ def main():
         sys.exit(f"{a.guest_dir} has no luks-keyfile, console-passphrase, luks-passphrase, zfs-passphrase or recovery-key")
     mount_drive = f"mkdir -p /mnt/bs1-backup; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do mount -t ext4 LABEL={LABEL} /mnt/bs1-backup 2>/dev/null && break; sleep 2; done; mountpoint -q /mnt/bs1-backup"
 
-    def boot(name, disks, typed=False, delays=typed_at, pick=None):
+    def boot(name, disks, typed=False, delays=typed_at, pick=None, stay=False):
         """A QEMU of the guest; typed: its LUKS prompt is answered, on the
         serial console or (--luks-monitor) on the keyboard after DELAYS s.
         pick: (PATTERN, KEYS), typed on the serial console when PATTERN shows
-        (console-keys.py: an ABRoot guest's other GRUB entry)."""
+        (console-keys.py: an ABRoot guest's other GRUB entry).
+        stay: QEMU ends at the guest's reboot, and has its monitor at
+        monitor-NAME.sock, typed or not."""
         cmd, log = machine(name, disks), f"{w}/console-{name}.log"
+        sock = f"{w}/monitor-{name}.sock"
+        if stay or (typed and a.luks_monitor):
+            cmd[cmd.index("-monitor") + 1] = f"unix:{sock},server,nowait"
+        if stay:
+            cmd.append("-no-reboot")
         if pick:
             pw = ["--passphrase", passfile] if typed and passfile and not a.luks_monitor else []
             return Vm([sys.executable, CONSOLE_KEYS, *pw, log, pick[0], pick[1], "--", *cmd], f"{w}/console-{name}.wrapper.log")
@@ -1055,10 +1181,7 @@ def main():
             return Vm(cmd, log)
         print(f"  ({name}: the passphrase is typed when asked)", flush=True)
         if a.luks_monitor:
-            sock = f"{w}/monitor-{name}.sock"
-            i = cmd.index("-monitor")
-            cmd[i + 1] = f"unix:{sock},server,nowait"
-            return Vm(cmd, log, [sys.executable, TYPE_LUKS, sock, passfile, *map(str, delays)])
+            return Vm(cmd, log, [sys.executable, TYPE_LUKS, sock, passfile, *map(str, delays)], lambda: ssh_banner(a.port))
         return Vm([sys.executable, CONSOLE_BOOT, log, passfile, "--", *cmd], f"{w}/console-{name}.wrapper.log")
 
     deepin = False
@@ -1182,7 +1305,7 @@ def main():
                                  "umask 077 && cat >/mnt/bs1-backup/backshot1/keys/rest-password && chmod 600 /mnt/bs1-backup/backshot1/keys/rest-password"],
                                 stdin=pw)
         check(r_.returncode == 0, "the REST login's password is on the drive (keys/rest-password)")
-    adopt = ("BS1_DEEPIN_UNLOCK=yes " if a.deepin_unlock else "") + "sh /mnt/bs1-backup/backshot1/bs1-adopt"
+    adopt = ("BS1_DEEPIN_UNLOCK=no " if deepin and not a.deepin_unlock else "") + "sh /mnt/bs1-backup/backshot1/bs1-adopt"
     _, luks_before = root.run(LUKS_FILES, 60)
     rc, _ = root.show(adopt, 3600)
     check(rc == 0, "bs1-adopt passes")
@@ -1518,7 +1641,7 @@ def main():
                 up = sysupdate_boots(root, vm, run, restores)
             if rc == 0 and deepin and attempt == a.restores:
                 vm, up = deepin_boots(root, vm, run, restores, off,
-                                      lambda name, typed: boot(name, [internal_disk(internal, a.bios or by_firmware), usb_drive], typed), typed_restore)
+                                      lambda name, typed: boot(name, [internal_disk(internal, a.bios or by_firmware), usb_drive], typed), typed_restore, host_key_is_pinned)
             if up and attempt == a.restores:
                 _, out = root.run(f"ls -d {restores}/*[0-9] | wc -l; cat {restores}/*[0-9]/RESULT | grep -c PASS")
                 check(out.split() == [str(a.restores), str(a.restores)], f"each of the {a.restores} restores kept its own PASS")
@@ -1542,6 +1665,20 @@ def main():
                 check("UNLOCK=attended" in out and v and "drive" not in v.values(), f"bs1-verify --unlock: typed, not the drive: {v}")
                 root.run(POWEROFF, 60)
             vm.wait_off()
+    if deepin and not fails:
+        print("== deepin: the restored rollback confirmed, on overlays of the disks", flush=True)
+        internal2, drive2 = f"{w}/confirm-internal.qcow2", f"{w}/confirm-drive.qcow2"
+        rw1a.overlay(internal2, internal, str(guest_size - ((1 << 30) if a.smaller else 0)))
+        rw1a.overlay(drive2, drive, "40G")
+        shutil.copy(vars_file, f"{w}/confirm-vars-before.fd")
+        disks2 = [internal_disk(internal2, a.bios or by_firmware), rw1a.usb("drive", drive2, LABEL)]
+        vm = deepin_confirm(root, run, lambda name, typed, stay: boot(name, disks2, typed and passfile is not None, stay=stay), off, typed_restore,
+                            lambda: monitor_key(f"{w}/monitor-confirm-rollback.sock", "ret"))
+        vm.stop()
+        shutil.move(f"{w}/confirm-vars-before.fd", vars_file)
+        if a.discard_on_pass and not fails:
+            os.remove(internal2)
+            os.remove(drive2)
     tpm_stop()
     print("FAILED: " + "; ".join(fails) if fails else "PASS", flush=True)
     if a.discard_on_pass and not fails:

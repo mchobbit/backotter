@@ -35,6 +35,17 @@ bs1-deepin boot-check BASELINE    which of the baseline's deployments this
                                   boot started, the default or the rollback
                                   one, checked against its record; exit 1 if
                                   wrong
+bs1-deepin visit BASELINE         at once, before anything is stopped: is
+                                  this a boot of the rollback entry, and has
+                                  its rollback been confirmed?  "default",
+                                  "rollback", "unknown", or "confirming" or
+                                  "confirmed" and, on line 2, what that means
+bs1-deepin confirmed-check BASELINE
+                                  after a confirmed rollback and its reboot:
+                                  the baseline's rollback deployment is the
+                                  default and runs, its default is the
+                                  rollback entry, status.list and grub.cfg
+                                  agree; exit 1 if wrong
 
 BASELINE is a run's baseline/deepin.txt.  The record's keys:
 
@@ -353,6 +364,24 @@ def workers(proc="/proc"):
     return sorted(found, key=lambda x: int(x.split()[0]))
 
 
+def confirming(proc="/proc"):
+    """The PIDs of `deepin-immutable-ctl admin rollback ...` at work: lastore's
+    daemon runs it (-w) when Confirm is pressed.  Its --can-rollback is only
+    the question whether to ask."""
+    found = []
+    for pid in os.listdir(ROOT + proc):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"{ROOT}{proc}/{pid}/cmdline", "rb") as f:
+                argv = [a.decode(errors="replace") for a in f.read().split(b"\0")]
+        except OSError:
+            continue
+        if os.path.basename(argv[0]) == CTL and argv[1:3] == ["admin", "rollback"] and "--can-rollback" not in argv:
+            found.append(int(pid))
+    return sorted(found)
+
+
 def lastore_jobs():
     """lastore's own job list while its daemon runs, else [] (asking would
     start it)."""
@@ -667,11 +696,94 @@ def compare(old_path, new_path):
     return lines, ok
 
 
+def base_status(base):
+    """The baseline's deployments, the default first."""
+    return [v.split()[1] for v in base.get("status", []) if len(v.split()) == 2]
+
+
+def visit(baseline, lowers=None, pids=None):
+    """(kind, why): what this boot is, for bs1-verify --boot, which asks before
+    it stops anything; quick, so it reads files only.
+
+    In a boot of the rollback entry deepin shows /usr/bin/dde-rollback's
+    question in place of the login screen, "Are you sure you want to roll
+    back to ...?", and waits: it has no countdown (runs r7 and c4), but
+    Confirm has the focus, so one Enter makes the rollback the default and
+    reboots.  Then nothing matches the baseline, by no fault of the restore:
+    the same deployments, in another order."""
+    status, now = base_status(parse(baseline)), status_list()
+    pids = confirming() if pids is None else pids
+    if pids:
+        return "confirming", (f"deepin is making this rollback permanent right now ({CTL} admin rollback, pid {' '.join(map(str, pids))}): Confirm, or Enter, was "
+                              "pressed in the question on its screen.  It reboots when it is done; nothing was stopped or checked")
+    if now != status and sorted(now) == sorted(status):
+        return "confirmed", (f"the rollback was confirmed after the restore (Confirm, or Enter, in the question a rollback boot shows in place of the login "
+                             f"screen): {now[0]} is the default now, and {status[0]}, the backup's default, isn't.  deepin did that, not the restore; the "
+                             "baseline is of the system before it, so a comparison says nothing about the restore.  Only another restore brings that system back")
+    ext = booted_ext(lowers if lowers is not None else lowerdirs())
+    return ("default" if status and ext == status[0] else "rollback" if ext in status else "unknown"), ""
+
+
+def confirmed_check(baseline, live=None):
+    """([line], ok): a confirmed rollback, after its reboot (run c4): the
+    baseline's rollback deployment is the default and is booted, its default
+    has become the rollback entry, and nothing else changed places."""
+    base = parse(baseline)
+    live = live if live is not None else observe()
+    old, now = base_status(base), status_list()
+    lines, ok = [], True
+
+    def check(good, what):
+        nonlocal ok
+        lines.append(("  ok    " if good else "  FAIL  ") + what)
+        ok = ok and good
+
+    if len(old) != 2:
+        check(False, f"the baseline has two deployments, the default and the rollback: {len(old)}")
+        return lines, ok
+    default, rollback = old
+    ext = booted_ext(live["lowers"]) or "-"
+    check(now == [rollback, default], f"status.list has the baseline's two, the rollback first now: {' '.join(now) or 'none'}")
+    check(ext == rollback, f"the baseline's rollback deployment is booted: {ext}")
+    want = dict(fields(v) for v in base.get("deploy", [])).get(rollback) or {}
+    for m in ("/usr", "/etc", "/opt"):
+        low = live["lowers"].get(m) or []
+        check(any(d.endswith(f"{DATA}/{rollback}/checkout{m}") for d in low) and any(d.endswith(f"{BASES}/{want.get('base')}{m}") for d in low),
+              f"{m} is an overlay of its checkout and its base deployment {want.get('base', '-')}")
+    image = re.sub(r"^\([^)]*\)", "", cmdline_arg(live["cmdline"], "BOOT_IMAGE") or "")
+    check(image != "" and entry_kind(image) == "default", f"GRUB started the default entry's kernel: {image or 'no BOOT_IMAGE'}")
+    check(os.path.basename(image) == f"vmlinuz-{live['release']}", f"the running kernel is that one: {live['release']}")
+    cfg = grub_entries(text("/boot/grub/grub.cfg"))
+    kinds = [entry_kind(k) for k, _ in cfg]
+    check(kinds == ["default", *now[1:]], f"grub.cfg agrees with status.list, the default entry and then the rollback one: {' '.join(kinds) or 'no entries'}")
+    # A kernel's bytes as the baseline has that deployment's; an initrd's only
+    # said, since whether deepin keeps or remakes one here isn't known.
+    record = dict(fields(v) for v in base.get("boot", []))
+    on_boot = {k: "/boot/" + re.sub(r"^/(boot/)*", "", k) for e in cfg for k in e}
+    for (k, i), was in zip(cfg, (rollback, "default")):
+        have = sha256(on_boot[k])
+        source = [p for p in record if entry_kind(p) == was and os.path.basename(p) == os.path.basename(k)]
+        check(have != "-" and [(record[p] or {}).get("sha256") for p in source] == [have], f"the kernel of the entry {k} is the baseline's bytes: {source[0] if source else 'none'}")
+        have = sha256(on_boot[i])
+        check(have != "-", f"its initrd is there: {i}")
+        same = [p for p in record if os.path.basename(p) == os.path.basename(i) and record[p].get("sha256") == have]
+        lines.append("  note  its initrd's bytes are " + (f"the baseline's {' '.join(same)}" if same else "none of the baseline's"))
+    if exists(BOOTED_LIST):
+        check(status_list(BOOTED_LIST) == now, f"the initramfs booted from that same list ({BOOTED_LIST})")
+    starred = [a["ext"] for a in live["admin"] if a["booted"]]
+    check(starred == [rollback] and [a["ext"] for a in live["admin"]] == now, f"{CTL} admin status has the same order and marks it as booted: {' '.join(starred) or 'nothing'}")
+    check(not pending() and not any(live["flags"].values()), "no merge, clean-up or rollback waits for the next boot" + "".join(f"; {p}" for p in pending())
+          + "".join(f"; {k}: true" for k, on in live["flags"].items() if on))
+    check(options(live["cmdline"]) == options((base.get("cmdline") or [""])[0]), f"the kernel's options are the baseline's: {' '.join(options(live['cmdline']))}")
+    check(sorted(base.get("fs", [])) == sorted(f"{p} {u}" for p, u in live["fs"].items()), "/ and /persistent are the baseline's filesystems, by UUID")
+    return lines, ok
+
+
 def boot_check(baseline, live=None):
     """(kind, ext, [line], ok) of this boot against BASELINE's record."""
     base = parse(baseline)
     live = live if live is not None else observe()
-    status = [v.split()[1] for v in base.get("status", []) if len(v.split()) == 2]
+    status = base_status(base)
     ext = booted_ext(live["lowers"]) or "-"
     kind = "default" if status and ext == status[0] else "rollback" if ext in status else "unknown"
     lines = []
@@ -738,6 +850,13 @@ def main(argv):
         if len(argv) == 2 and argv[0] == "boot-check":
             kind, ext, lines, ok = boot_check(argv[1])
             print(f"booted: the {kind} deployment {ext}")
+            print("\n".join(lines))
+            return 0 if ok else 1
+        if len(argv) == 2 and argv[0] == "visit":
+            print("\n".join(x for x in visit(argv[1]) if x))
+            return 0
+        if len(argv) == 2 and argv[0] == "confirmed-check":
+            lines, ok = confirmed_check(argv[1])
             print("\n".join(lines))
             return 0 if ok else 1
     except (MissingTool, OSError) as e:

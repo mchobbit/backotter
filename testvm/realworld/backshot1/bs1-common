@@ -341,6 +341,23 @@ deepin_hold_updates() {
         say "WARNING: couldn't mask deepin's update jobs ($DEEPIN_TIMERS $DEEPIN_SERVICES): one could start under this"
     fi
 }
+# deepin_hold_rollback CHECK...: in a rollback entry's boot, nothing can confirm
+# the rollback any more, in this boot only.  deepin shows a question there in
+# place of the login screen (/usr/bin/dde-rollback), whose focused Confirm has
+# lastore-daemon run `deepin-immutable-ctl admin rollback -w` and reboot;
+# with that daemon stopped and masked (--runtime, in /run) an Enter there
+# fails and changes nothing.  Nor can "Cancel and Reboot": reboot by SSH or the
+# power button; the next boot is the default again.  The cleanup job's timer
+# goes too: it would come 5 min after the boot, and the visit doesn't wait.
+# CHECK is asked between the mask and the stop, and false leaves the daemon
+# alone: stopped under a running confirmation, it would take that with it.
+deepin_hold_rollback() {
+    is_deepin || return 0
+    systemctl mask --runtime lastore-daemon.service "$DEEPIN_CLEAN.timer" >/dev/null 2>&1 || { echo "couldn't mask lastore-daemon.service and $DEEPIN_CLEAN.timer"; return 1; }
+    "$@" || return 1
+    systemctl stop lastore-daemon.service "$DEEPIN_CLEAN.timer"
+    ! systemctl is-active -q lastore-daemon.service || { echo "lastore-daemon.service is still active"; return 1; }
+}
 # An ostree system (Bazzite, Silverblue, Kinoite): its / is a composefs
 # overlay, and the physical root, fstab's /, is at /sysroot
 # (docs/design/bazzite.md).  deepin isn't one (is_deepin, above).

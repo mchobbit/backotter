@@ -549,7 +549,7 @@ Still needs a person:
   `phase2` gives up once the stick hasn't answered for 10 min, or once the
   restore has run for `BS1_RESTORE_LIMIT` minutes (300);
 - the firmware's boot entries, once the cycle stops for them (above);
-- an attended run's passphrase, and an ostree run's rollback visit.
+- an attended run's passphrase, and an ostree or deepin run's rollback visit.
 
 ## ostree: Bazzite, Silverblue, Kinoite
 
@@ -1834,7 +1834,9 @@ docs/design/deepin.md.  `/run/ostree-booted` is there, but it is no ostree
 system as Bazzite is (`is_deepin` in bs1-common, tested first): `/` (Roota)
 and `/persistent` (_dde_data) are plain ext4, and `/usr`, `/etc` and `/opt`
 are overlays of layers in the two.  The tree is `/`, `/persistent`, `/boot`
-and `/boot/efi`, never the overlays.  Not yet run, in QEMU or on a testbed.
+and `/boot/efi`, never the overlays.  In QEMU, backup, erase, restore, boot and
+verify pass, typed and unlocked by the drive (c4 and c5, 2026-12-14); not yet
+run on a testbed.
 
 - **Deepin's cleanup job first.**  `deepin-immutable-cleanup.timer` fires 5
   min after the kernel starts (the time at the passphrase prompt counts),
@@ -1906,23 +1908,55 @@ and `/boot/efi`, never the overlays.  Not yet run, in QEMU or on a testbed.
   it, with no exception; link counts under the three repositories and the
   layers), the record (`bs1-deepin compare`), the three repositories, and
   this boot (`bs1-deepin boot-check`).
-- **The rollback entry**, last, at the console: in GRUB pick "Rollback to
-  Deepin 25 Community (DATE)", type the passphrase, then `backshot1
-  check-boot NAME`: the checkout, base, kernel and initrd that boot used
-  are the baseline's.  That boot writes the rollback deployment's own /var
-  layer, so run `verify` before it, not after.  (Where that was its first
-  boot, the manifest comparison expects what it added to its own layers.)
-- **Attended by default**: someone types the passphrase at each boot, so
-  `cycle` refuses it; drive the steps one at a time.  deepin's own keyscript
-  (`usec-askpass`) reads no key file.  bs1-luks has the automatic way
-  (family D: bs1-unlock-key as the keyscript, the initrd remade by deepin's
-  `update-initramfs` wrapper), off until a QEMU run has shown that deepin
-  boots with it.  This turns it on, and a reboot after it uses it:
+- **The rollback entry**, last, by a person at the laptop, after `verify`
+  (that boot writes the rollback deployment's own /var layer):
+  1. In GRUB pick "Rollback to Deepin 25 Community (DATE)" and type the
+     passphrase and Enter, once.  Its own initrd asks, with the drive in too.
+  2. In place of the login screen deepin asks "Are you sure you want to roll
+     back to DATE ...?".  **Press nothing and click nothing there.**  Confirm
+     has the focus, so one Enter (a passphrase typed a second time, say)
+     makes the rollback the default and reboots, some 11 s later.  There is
+     no time limit: the question waits and never answers itself.
+  3. `backshot1 check-boot NAME` from the controller, at once.  It first stops
+     and masks lastore's daemon for this boot (`--runtime`, in /run), after
+     which Confirm can change nothing, and doesn't wait for the cleanup job.
+     It checks that the checkout, base, kernel and initrd of this boot are
+     the baseline's, and that the default is unchanged.  The rollback
+     deployment is from before `adopt`, so it may lack the fixed host key, or
+     sshd: then Ctrl+Alt+F2, log in, mount the drive and run `sudo bash
+     /PATH/TO/DRIVE/backshot1/bs1-verify --boot RUN`.
+  4. Reboot by SSH, the text console or the power button, not by "Cancel and
+     Reboot", which needs that daemon.  GRUB starts the default again;
+     `check-boot NAME` must say `BOOT: default: PASS`.
 
-      sudo BS1_DEEPIN_UNLOCK=yes sh /PATH/TO/DRIVE/backshot1/bs1-adopt
+  If it was confirmed all the same, `check-boot` says `BOOT: confirmed` and
+  compares nothing: the two deployments have changed places, by deepin's
+  doing and not the restore's, and only another restore brings the backup's
+  order back.  (Where the visit was the deployment's first boot, the
+  manifest comparison expects what it added to its own layers.)
+- **`bs1-qemu.py` confirms one rollback**, as its last step, on overlays of
+  the disks, so that nothing before it is touched: the question must wait a
+  minute unanswered, then Enter is pressed, and the next boot must have the
+  rollback as the default, with status.list and grub.cfg in agreement
+  (`bs1-deepin confirmed-check`) and no new failed unit.  It stops typing the
+  passphrase once the guest's sshd answers: in c4 its next round, 50 s after
+  power-on, was the Enter that confirmed the rollback.
+- **Unlocked by the drive**, as any initramfs-tools system (family D, shown
+  in QEMU run c5): bs1-unlock-key takes the place of deepin's own keyscript
+  (`usec-askpass`, which reads no key file), and deepin's `update-initramfs`
+  wrapper remakes the initrd.  A reboot after `adopt` uses it.  The rollback
+  entry has an initrd of its own, which keeps asking.  So once a rollback is
+  confirmed, expect every boot to ask: the new default is from before
+  `adopt`, its crypttab and initrd too (in c5 it never answered with nothing
+  typed; its screen wasn't seen).  Run `bs1-adopt` again there, and reboot.
+  To stay attended:
 
-  `bs1-adopt --luks-off` puts deepin's keyscript back.  The rollback entry
-  has an initrd of its own, which keeps asking.
+      sudo BS1_DEEPIN_UNLOCK=no sh /PATH/TO/DRIVE/backshot1/bs1-adopt
+
+  on the laptop, at each adopt, since one without it (`backshot1 adopt` too)
+  turns the drive's unlock on.  Someone then types the passphrase at each
+  boot, and `cycle` refuses the run.  `bs1-adopt --luks-off` puts deepin's
+  keyscript back.
 
 ## Raw volumes: Nobara's nobara_reserve
 
@@ -2332,7 +2366,7 @@ How depends on what opens the volume:
 | Family | Who | How |
 |---|---|---|
 | S | systemd in the initramfs: dracut (Fedora, EndeavourOS, openSUSE, Gentoo systemd, Ubuntu 26.04), mkinitcpio's `sd-encrypt`; and any volume the booted system opens under systemd; Ubuntu's ZFS keystore on dracut (26.10's "ZFS + encryption", volume `K`) | crypttab's key field `/backshot1/keys/disk-passphrase:LABEL=mybig512`, option `keyfile-timeout=30s`; `/etc/crypttab.initramfs` for `sd-encrypt`; a dracut or mkinitcpio drop-in adds the USB modules, ext4 and the drive's own file system.  On mkinitcpio's unified kernel images (presets with `default_uki`), `rd.luks.name`/`uuid`/`options` in the command line mkinitcpio bakes into them (`/etc/kernel/cmdline`, `/etc/cmdline.d/*.conf`) become each volume's `crypttab.initramfs` line and are taken out of that file, in the same `mkinitcpio -P` (below).  Ubuntu's keystore: a dracut module of BackShot1's, `/usr/lib/dracut/modules.d/99backshot1`, puts the drive's key where `systemd-cryptsetup` looks before it asks (below) |
-| D | initramfs-tools: Debian, Ubuntu up to 25.04, Mint, MX, Chimera; and on sysvinit (MX, Devuan) any volume Debian's `cryptdisks-early` or `cryptdisks` init script opens after the initramfs | crypttab option `keyscript=/usr/local/lib/backshot1/unlock-key` (`bs1-unlock-key`), the key field left as it was (`none`, or decrypt_keyctl's cache ID); it asks with askpass when the drive's key can't be read, and once a boot found no drive the later volumes ask without waiting again.  Debian's `keyscript=decrypt_keyctl` (MX's installer) is replaced by it, the line's other options kept, so a typed boot asks for each volume instead of once for all; any other keyscript is attended.  A late volume needs the keyscript on the root file system (`/usr/local` not a mount of its own) and `CRYPTDISKS_ENABLE` not off (any value starting `N` or `n`, as the init scripts read it); OpenRC's `dmcrypt`, runit and dinit opening one stay attended |
+| D | initramfs-tools: Debian, Ubuntu up to 25.04, Mint, MX, Chimera; and on sysvinit (MX, Devuan) any volume Debian's `cryptdisks-early` or `cryptdisks` init script opens after the initramfs | crypttab option `keyscript=/usr/local/lib/backshot1/unlock-key` (`bs1-unlock-key`), the key field left as it was (`none`, or decrypt_keyctl's cache ID); it asks with askpass when the drive's key can't be read, and once a boot found no drive the later volumes ask without waiting again.  Debian's `keyscript=decrypt_keyctl` (MX's installer) is replaced by it, the line's other options kept, so a typed boot asks for each volume instead of once for all; deepin's own (`usec-askpass`) is replaced too; any other keyscript is attended.  A late volume needs the keyscript on the root file system (`/usr/local` not a mount of its own) and `CRYPTDISKS_ENABLE` not off (any value starting `N` or `n`, as the init scripts read it); OpenRC's `dmcrypt`, runit and dinit opening one stay attended |
 | E | mkinitcpio's busybox `encrypt`: Arch, Manjaro, Omarchy | a `bs1key` hook, put right before `encrypt` by `/etc/mkinitcpio.conf.d/zz-backshot1.conf`, writes `/crypto_keyfile.bin` only if that key opens the volume |
 | N | NixOS (systemd or scripted stage 1) | `/etc/nixos/backshot1-luks.nix`, imported by `backshot1.nix` while it exists, sets each typed `boot.initrd.luks.devices` volume's `keyFile`: systemd stage 1 the same `PATH:LABEL=` form and `keyFileTimeout = 30`; scripted stage 1 a copy its `preOpenCommands` take off the drive (mounted read-only, `norecovery` for xfs), with `fallbackToPassword`; then `nixos-rebuild switch` |
 | B | AerynOS: systemd in the initramfs that comes prebuilt with the kernel (it reads no crypttab of the system's), the kernel command line written by blsforme from `/etc/kernel/cmdline.d` | `/etc/kernel/cmdline.d/90-backshot1-luks.cmdline` gives each volume the initramfs opens `rd.luks.uuid=UUID rd.luks.key=UUID=/backshot1/keys/disk-passphrase:LABEL=mybig512 rd.luks.options=UUID=OPTIONS,keyfile-timeout=30s`, OPTIONS those the other `cmdline.d` files already give it (one `rd.luks.options=` for the volume, since the last wins); then `moss boot sync`, and every boot entry on the ESP must carry the key and those options as the last of each; a volume the booted system opens is S's |
@@ -2340,7 +2374,7 @@ How depends on what opens the volume:
 | R | dracut without systemd under OpenRC or runit (Gentoo `gentoo-luks`, Void), GRUB's menu from `/etc/default/grub` (not BLS) | a block at the end of `/etc/default/grub` adds `rd.luks.key=/backshot1/keys/disk-passphrase:LABEL=mybig512 rd.luks.key.tout=30` to `GRUB_CMDLINE_LINUX`; dracut's crypt module probes the drive for the key and tries it before it asks.  BackShot1's dracut module (`99backshot1`, `add_dracutmodules`) adds a pre-mount hook, `bs1-unlock-key --dracut-done`, that marks each volume in `/run/backshot1-unlock` (`drive` when dracut found the key on the drive and it opens the volume).  The images are remade and checked, then `grub-mkconfig`, and every `linux` line of the menu must carry the key.  A volume OpenRC's `dmcrypt` opens later with a key file of its own on `/` is own; any other late one is attended.  New with docs/design/gentoo-finish.md's GF6b: tested by `test_bs1_luks.py` only, its `bs1-qemu.py` rehearsal on `gentoo-luks` waits for that guest's build |
 | Z | ZFSBootMenu with ZFS native encryption (passphrase) and no LUKS: `void-zbm-enc`, the ZFSBootMenu guide's install | ZFSBootMenu hooks on the ESP in `EFI/ZBM/backshot1/` (a `load-key.d` hook made from `bs1-unlock-key --zfs`, and a `boot-sel.d` hook), named by `zbm.hookroot=UUID=ESP//EFI/ZBM/backshot1 zbm.wait_for=UUID=ESP` added to `EFI/ZBM/VMLINUZ.EFI`'s embedded command line (below) |
 | G | Guix System: GRUB opens /boot's and the store's LUKS1 volume, then the initrd opens it again (`guix15-luks`, Guix's installer's encrypted layout) | `/etc/backshot1/luks.scm`, applied by adopt's `system.scm` while it exists: a boot loader inheriting `grub-efi-bootloader` that writes `EFI/Guix/grubx64.efi` again with BackShot1's script (`cryptomount -k` with the drive's key, else the prompt), `extra-initrd` with the key in a cpio and each volume's `#:key-file`; then `guix system reconfigure` (below) |
-| A | non-systemd dracut under systemd, or without GRUB's `/etc/default/grub` (family R's), Alpine's mkinitfs, ostree, deepin unless switched on ("deepin 25" above); ZFS native encryption not booted by ZFSBootMenu (no record is written for it); GRUB reading /boot from LUKS, whatever the initramfs is, but on Guix System (G; below) | nothing: the run is attended |
+| A | non-systemd dracut under systemd, or without GRUB's `/etc/default/grub` (family R's), Alpine's mkinitfs, ostree, deepin with `BS1_DEEPIN_UNLOCK=no` ("deepin 25" above); ZFS native encryption not booted by ZFSBootMenu (no record is written for it); GRUB reading /boot from LUKS, whatever the initramfs is, but on Guix System (G; below) | nothing: the run is attended |
 
 A volume that already opens with no one typing (a key file of its own in the
 initramfs, TPM2, FIDO2; on B an `rd.luks.key=` of its own in another

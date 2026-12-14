@@ -72,6 +72,11 @@
 # among them), ostree fsck of the three repositories, and this boot
 # (bs1-deepin boot-check).  --boot, after the main check, checks a boot of
 # the rollback entry, picked by hand in GRUB, or of the default one again.
+# A rollback boot asks in place of the login screen whether to make the
+# rollback permanent, and Confirm has the focus (bs1-deepin visit): --boot
+# first makes that impossible for this boot (deepin_hold_rollback), then
+# checks without waiting for the cleanup job.  Where it was confirmed already,
+# it says so, compares nothing and fails.
 # The rollback entry writes its own /var layer, so it comes last: the files
 # wouldn't match after it.
 #
@@ -377,6 +382,34 @@ boot_finished() {
     return 1
 }
 
+# deepin_visit: what this boot is (DEEPIN_VISIT: bs1-deepin visit's word), and
+# deepin_stays: whether its rollback is neither confirmed nor being confirmed.
+DEEPIN_VISIT='' DEEPIN_WHY=
+deepin_visit() {
+    local said
+    said=$(python3 "$DEEPIN_TOOL" visit "$RUN/baseline/deepin.txt" 2>>"$LOG") || said=unknown
+    DEEPIN_VISIT=$(head -n 1 <<<"$said")
+    DEEPIN_WHY=$(sed -n 2p <<<"$said")
+}
+deepin_stays() { deepin_visit; [[ $DEEPIN_VISIT != confirm* ]]; }
+# The cleanup job at work already, which the hold leaves alone.
+deepin_cleaning() { [[ $(systemctl show -P ActiveState "$DEEPIN_CLEAN.service" 2>/dev/null) =~ ^(activating|active|deactivating)$ ]]; }
+if [[ $BOOT_CHECK == yes ]] && is_deepin; then
+    # Before anything else: one Enter at the machine ends this visit.
+    deepin_visit
+    if [[ $DEEPIN_VISIT == rollback ]]; then
+        check "deepin can't be told to confirm the rollback in this boot (lastore-daemon stopped and masked, --runtime)" deepin_hold_rollback deepin_stays
+        deepin_visit
+    fi
+    if [[ $DEEPIN_VISIT == confirm* ]]; then
+        say "$DEEPIN_WHY"
+        echo "$(basename "$LOG" .log) $DEEPIN_VISIT: FAIL: the rollback was confirmed, nothing compared" >>"$ATTEMPT/BOOTS"
+        printf '\n' | tee -a "$LOG"
+        say "BOOT: $DEEPIN_VISIT: FAIL: the rollback was confirmed, nothing compared"
+        exit 1
+    fi
+fi
+
 settled=0
 state=$(system_settled) || settled=$?
 say "system state: $state"
@@ -384,8 +417,12 @@ say "system state: $state"
 if [[ $BOOT_CHECK == yes ]]; then
     step "this boot's deployment, against the baseline"
     disk=$(internal_disk) || { say "no single disk has serial $INTERNAL_SERIAL"; exit 1; }
-    # deepin: its cleanup job first, to its end, then the hold.
-    if is_deepin; then check "deepin's cleanup job ran in this boot and is done" deepin_settle; fi
+    # deepin: its cleanup job first, to its end, then the hold; but not in a
+    # rollback boot, which is held above, unless the job is at work already.
+    if is_deepin; then
+        if [[ $DEEPIN_VISIT == rollback ]] && ! deepin_cleaning; then say "not waiting for deepin's cleanup job: its timer is held in this rollback boot"
+        else check "deepin's cleanup job ran in this boot and is done" deepin_settle; fi
+    fi
     hold_updates
     check "no updater ran since this boot" updaters_quiet
     check "$(root_mount) is on the restored $disk" on_disk "$(root_source)" "$disk"
@@ -457,6 +494,8 @@ elif is_deepin; then
     # Its cleanup job first, to its end, as before the backup: it clears a
     # merge's leftovers away and could make a new deployment, which the
     # comparison below would then show.  Then the hold.
+    check "deepin's rollback wasn't confirmed after the restore" deepin_stays
+    [[ -z $DEEPIN_WHY ]] || say "$DEEPIN_WHY"
     say "waiting for deepin's cleanup job, 5 min after the boot"
     check "deepin's cleanup job ran in this boot and is done" deepin_settle
     check "no package or deployment job is at work (bs1-deepin busy)" python3 "$DEEPIN_TOOL" busy

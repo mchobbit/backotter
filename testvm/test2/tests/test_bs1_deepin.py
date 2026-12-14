@@ -5,7 +5,7 @@ preflight refusals, busy, record, state, fsck, comparison and boot check;
 bs1-manifest's deepin rules (the default deployment's layers matched as /etc,
 /usr and /opt, everything else held, link counts, lastore's token never
 read); bs1-backup's dump flags; bs1-luks's automatic unlock, off unless
-BS1_DEEPIN_UNLOCK=yes; and the wiring.  No VM, no root, no deepin: fakes
+BS1_DEEPIN_UNLOCK=no; and the wiring.  No VM, no root, no deepin: fakes
 after the files of runs r6 and x13."""
 
 import contextlib
@@ -445,6 +445,75 @@ class BootCheck(System):
         put(self.r, f"/boot/initrd.img-{REL}", "another")
         self.fails(self.live, "its initrd on /boot is the baseline's bytes")
 
+    def confirm(self):
+        """The disk after a confirmed rollback, as run c4 left it."""
+        r = self.r
+        put(r, D.DATA + "/status.list", f"{OLD}\n{NEW}\n")
+        put(r, "/boot/grub/grub.cfg", GRUB.replace(OLD, NEW))
+        for n in ("vmlinuz", "initrd.img", "System.map", "config"):
+            put(r, f"/boot/immutable/{NEW}/{n}-{REL}", f"{n} in /boot")
+            put(r, f"/boot/{n}-{REL}", f"{n} in /boot/immutable/{OLD}")
+        live = self.boot(OLD, OLDBASE, f"/boot/vmlinuz-{REL}")
+        del live["lowers"]["/var"]
+        live["admin"] = [{"index": 0, "ext": OLD, "base": OLDBASE, "booted": True}, {"index": 1, "ext": NEW, "base": BASE, "booted": False}]
+        return live
+
+    def visit(self, ext=NEW, pids=()):
+        return D.visit(str(self.base), self.boot(ext, OLDBASE)["lowers"], list(pids))
+
+    def test_visit(self):
+        self.assertEqual(self.visit(), ("default", ""))
+        self.assertEqual(self.visit(OLD), ("rollback", ""))
+        self.assertEqual(self.visit("7a" * 32 + ".0"), ("unknown", ""))
+        kind, why = self.visit(OLD, [1745])
+        self.assertEqual(kind, "confirming")
+        self.assertIn("pid 1745", why)
+        # Whichever runs: before the reboot, after it, or the old default by
+        # what is its GRUB entry now.
+        self.confirm()
+        for ext in (OLD, NEW):
+            kind, why = self.visit(ext)
+            self.assertEqual(kind, "confirmed")
+            self.assertIn(f"{OLD} is the default now, and {NEW}, the backup's default, isn't", why)
+            self.assertIn("not the restore", why)
+            self.assertNotIn("\n", why)
+        # A deployment more or less is no confirmed rollback: let it be compared.
+        put(self.r, D.DATA + "/status.list", f"{'7a' * 32}.0\n{NEW}\n")
+        self.assertEqual(self.visit()[0], "default")
+
+    def test_confirming_is_not_the_question(self):
+        for pid, argv in ((10, ["/usr/sbin/deepin-immutable-ctl", "admin", "rollback", "--can-rollback", "-j"]), (11, ["deepin-immutable-ctl", "admin", "status"]),
+                          (12, ["/usr/sbin/deepin-immutable-ctl", "admin", "rollback", "-w"]), (13, ["grep", "admin", "rollback"])):
+            put(self.r, f"/proc/{pid}/cmdline", "\0".join(argv) + "\0")
+        self.assertEqual(D.confirming(), [12])
+
+    def test_confirmed(self):
+        live = self.confirm()
+        lines, ok = D.confirmed_check(str(self.base), live)
+        self.assertTrue(ok, lines)
+        self.assertIn(f"  note  its initrd's bytes are the baseline's /boot/immutable/{OLD}/initrd.img-{REL}", lines)
+
+        def wrong(want, live=live):
+            lines, ok = D.confirmed_check(str(self.base), live)
+            self.assertFalse(ok)
+            self.assertTrue(any(ln.startswith("  FAIL") and want in ln for ln in lines), lines)
+        wrong("rollback deployment is booted", self.boot(NEW, BASE))
+        wrong("waits for the next boot", dict(live, flags={"MergeModification": True}))
+        put(self.r, "/boot/grub/grub.cfg", GRUB)
+        wrong("grub.cfg agrees with status.list")
+        self.confirm()
+        put(self.r, f"/boot/vmlinuz-{REL}", "another")
+        wrong(f"the kernel of the entry /boot/vmlinuz-{REL}")
+        self.confirm()
+        (self.r / f"boot/immutable/{NEW}/initrd.img-{REL}").unlink()
+        wrong("its initrd is there")
+        self.confirm()
+        put(self.r, D.DATA + "/status.list", f"{NEW}\n{OLD}\n")
+        wrong("the rollback first now")
+
+    def test_before_it_is_confirmed(self):
+        self.assertFalse(D.confirmed_check(str(self.base), self.live)[1])
+
 
 ROWS = ["0o100644", "0", "0", "3", "1000000000000000000", "aa", "-"]
 DIR = ["0o40755", "0", "0", "-", "1", "-", "-"]
@@ -714,7 +783,7 @@ class Common(Tmp):
         answers = "".join(f'"{k}") echo "{v}" ;;\n' for k, v in (units or {}).items())
         exe(self.bin / "systemctl", f'#!/bin/sh\necho "$*" >>"{self.t}/calls"\ncase $1 in\nshow) case "$3 $4" in\n{answers}esac ;;\nis-active) exit 1 ;;\nesac\nexit 0\n')
         (self.t / "os-release").write_text(f"ID={os_id}\n")
-        fns = functions(BS1 / "bs1-common", "is_deepin", "is_ostree", "deepin_settle", "deepin_hold_updates").replace("/etc/os-release", f"{self.t}/os-release")
+        fns = functions(BS1 / "bs1-common", "is_deepin", "is_ostree", "deepin_settle", "deepin_hold_updates", "deepin_hold_rollback").replace("/etc/os-release", f"{self.t}/os-release")
         fns = fns.replace("/run/ostree-booted", str(self.t / "status.list"))
         script = (assignments(BS1 / "bs1-common", "DEEPIN_") + f'\nDEEPIN_STATUS={self.t}/status.list DEEPIN_SETTLED={self.t}/settled DEEPIN_POLL=1 DEEPIN_WAIT=2\n'
                   + "say() { echo \"$*\"; }\n" + fns + "\n" + body)
@@ -763,6 +832,19 @@ class Common(Tmp):
         for u in ("deepin-immutable-cleanup.timer", "deepin-immutable-cleanup.service", "lastore-daemon.service", "lastoreAutoCheck.timer",
                   "apt-daily-upgrade.timer", "dpkg-db-backup.timer"):
             self.assertIn(f" {u}", mask[0])
+
+    def hold_rollback(self, check):
+        (self.t / "calls").unlink(missing_ok=True)
+        r = self.sh(f"ask() {{ systemctl ASKED; {check}; }}; deepin_hold_rollback ask")
+        return r.returncode, (self.t / "calls").read_text().splitlines()
+
+    def test_hold_rollback(self):
+        """Masked, asked, and only then stopped: a confirmation under way is
+        lastore-daemon's child."""
+        mask = "mask --runtime lastore-daemon.service deepin-immutable-cleanup.timer"
+        self.assertEqual(self.hold_rollback("true"), (0, [mask, "ASKED", "stop lastore-daemon.service deepin-immutable-cleanup.timer", "is-active -q lastore-daemon.service"]))
+        self.assertEqual(self.hold_rollback("false"), (1, [mask, "ASKED"]))
+        self.assertEqual(self.sh("deepin_hold_rollback false", os_id="debian").returncode, 0)
 
     def test_dump_flags(self):
         fn = functions(BS1 / "bs1-backup", "dump_flags", "kept_headers")
@@ -893,18 +975,20 @@ class Unlock(Tmp):
     def rec(self):
         return (self.t / "etc/backshot1/luks-unlock").read_text()
 
-    def test_attended_by_default(self):
-        for env in ({}, {"BS1_DEEPIN_UNLOCK": "no"}, {"BS1_DEEPIN_UNLOCK": "1"}):
-            self.adopt(**env)
-            self.assertIn("family=A\n", self.rec())
-            self.assertIn("usec-askpass", self.rec())
-            self.assertNotIn("ostree (bko-holt", self.rec())
-            self.assertEqual((self.t / "crypttab").read_text(), self.TAB)
-            self.assertFalse((self.t / "ith-hook").exists())
-            self.assertFalse((self.t / "remakes").exists())
+    def test_attended_when_told_so(self):
+        self.adopt(BS1_DEEPIN_UNLOCK="no")
+        self.assertIn("family=A\n", self.rec())
+        self.assertIn("usec-askpass", self.rec())
+        self.assertNotIn("ostree (bko-holt", self.rec())
+        self.assertEqual((self.t / "crypttab").read_text(), self.TAB)
+        self.assertFalse((self.t / "ith-hook").exists())
+        self.assertFalse((self.t / "remakes").exists())
+        # The switch holds for one bs1-adopt.
+        self.adopt()
+        self.assertIn("family=D\n", self.rec())
 
-    def test_the_switch(self):
-        out = self.adopt(BS1_DEEPIN_UNLOCK="yes")
+    def test_the_drive_by_default(self):
+        out = self.adopt()
         self.assertIn("family=D\n", self.rec(), out)
         self.assertIn("generator=initramfs-tools\n", self.rec())
         self.assertIn(f"volumes='luks_crypt0:{LUKSU}:D'", self.rec())
@@ -913,17 +997,18 @@ class Unlock(Tmp):
         self.assertNotIn("usec-askpass", tab)
         self.assertEqual((self.t / "remakes").read_text(), "-u -k all\n", "deepin's own wrapper, by its name")
         self.assertIn("manual_add_modules", (self.t / "ith-hook").read_text())
-        # A later bs1-adopt without it changes nothing.
-        self.adopt()
-        self.assertIn("family=D\n", self.rec())
-        self.assertEqual((self.t / "remakes").read_text(), "-u -k all\n")
+        # A later bs1-adopt changes nothing; nor does "no" turn it off.
+        for env in ({}, {"BS1_DEEPIN_UNLOCK": "yes"}, {"BS1_DEEPIN_UNLOCK": "no"}):
+            self.adopt(**env)
+            self.assertIn("family=D\n", self.rec())
+            self.assertEqual((self.t / "remakes").read_text(), "-u -k all\n")
         self.adopt("luks_off")
         self.assertEqual((self.t / "crypttab").read_text(), self.TAB, "deepin's own keyscript is back")
         self.assertFalse((self.t / "ith-hook").exists())
         self.assertFalse((self.t / "etc/backshot1").exists())
 
     def test_nowhere_else(self):
-        self.adopt(deepin=False, BS1_DEEPIN_UNLOCK="yes")
+        self.adopt(deepin=False)
         self.assertIn("family=A\n", self.rec())
         self.assertIn("keyscript of its own (/lib/usec-crypt-kit/usec-askpass)", self.rec())
         self.assertEqual((self.t / "crypttab").read_text(), self.TAB)
@@ -933,9 +1018,10 @@ class Unlock(Tmp):
         self.assertEqual(r.strip(), "prebuilt")
 
     def test_the_command_is_written_down(self):
-        cmd = "sudo BS1_DEEPIN_UNLOCK=yes sh /PATH/TO/DRIVE/backshot1/bs1-adopt"
+        cmd = "sudo BS1_DEEPIN_UNLOCK=no sh /PATH/TO/DRIVE/backshot1/bs1-adopt"
         for f in ("bs1-luks", "bs1-adopt", "README.md"):
             self.assertIn(cmd, (BS1 / f).read_text(), f)
+            self.assertNotIn("shown yet", (BS1 / f).read_text(), f)
 
 
 class Wiring(unittest.TestCase):
@@ -956,6 +1042,48 @@ class Wiring(unittest.TestCase):
         t = (BS1 / "bs1-verify").read_text()
         self.order(t, "DEEPIN_TOOL=", "boot-check \"$RUN/baseline/deepin.txt\"", "step \"the checks\"", "deepin_settle", "\"$DEEPIN_TOOL\" busy", "hold_updates",
                    "\"$DEEPIN_TOOL\" record \"$TREE\"", "\"$DEEPIN_TOOL\" compare", "fsck >", "drop_tree", "boot-check \"$B/deepin.txt\"")
+
+    def test_a_rollback_visit(self):
+        """The hold comes before the wait for the boot's end, and the cleanup
+        job isn't waited for."""
+        t = (BS1 / "bs1-verify").read_text()
+        self.order(t, "if [[ $BOOT_CHECK == yes ]] && is_deepin; then", "deepin_hold_rollback deepin_stays", "BOOT: $DEEPIN_VISIT: FAIL", "exit 1",
+                   "state=$(system_settled)", "$DEEPIN_VISIT == rollback ]] && ! deepin_cleaning", "boot-check \"$RUN/baseline/deepin.txt\"", "step \"the checks\"", "deepin_stays")
+
+    def visit_block(self, kinds, boot="yes"):
+        """bs1-verify's block, its bs1-deepin visit answering KINDS in turn."""
+        t = (BS1 / "bs1-verify").read_text()
+        block = t[t.index("DEEPIN_VISIT='' DEEPIN_WHY="):t.index("settled=0\nstate=")]
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "kinds").write_text("".join(k + "\n" for k in kinds))
+            script = f"""
+                python3() {{ head -n 1 {d}/kinds; sed -i 1d {d}/kinds; echo WHY; }}
+                say() {{ echo "$*"; }}
+                check() {{ shift; if "$@"; then echo ok; else echo bad; fi; }}
+                is_deepin() {{ true; }}
+                deepin_hold_rollback() {{ echo mask; "$@" || return 1; echo stop; }}
+                DEEPIN_TOOL=t DEEPIN_CLEAN=c RUN=r LOG={d}/boot-1.log ATTEMPT={d} BOOT_CHECK={boot}
+                {block}
+                echo checks"""
+            r = subprocess.run(["bash", "-uc", script], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.stderr, "")
+            boots = Path(d) / "BOOTS"
+            return r.returncode, r.stdout.split("\n")[:-1], boots.read_text() if boots.exists() else ""
+
+    def test_a_visit_is_held_first(self):
+        self.assertEqual(self.visit_block(["rollback"] * 3), (0, ["mask", "stop", "ok", "checks"], ""))
+        self.assertEqual(self.visit_block(["default"]), (0, ["checks"], ""))
+        self.assertEqual(self.visit_block(["confirmed"], boot="no"), (0, ["checks"], ""))
+
+    def test_a_confirmed_rollback_is_said(self):
+        rc, out, boots = self.visit_block(["confirmed"])
+        self.assertEqual((rc, out[0], boots), (1, "WHY", "boot-1 confirmed: FAIL: the rollback was confirmed, nothing compared\n"))
+        self.assertNotIn("checks", out)
+        self.assertNotIn("mask", out)
+        # Pressed between the two looks: the daemon is left to finish.
+        rc, out, _ = self.visit_block(["rollback", "confirming", "confirming"])
+        self.assertEqual((rc, out[:3]), (1, ["mask", "bad", "WHY"]))
+        self.assertNotIn("stop", out)
 
     def test_the_tool_goes_along(self):
         t = (BS1 / "backshot1").read_text()

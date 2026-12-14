@@ -112,6 +112,30 @@ touch "$LOG"
 [[ ${#REFORMAT[@]} -eq 0 ]] || printf '%s\n' "${REFORMAT[@]}" >"$ATTEMPT/reformat"
 [[ $LOAD_WIPES == no ]] || echo "the script's release and wipe skipped: bko-holt load --erase does them" >"$ATTEMPT/load-wipes"
 
+# load_wiped: under --load-wipes, what bko-holt load's own log
+# ($HOLT_RUN/log/load.log, from line HOLT_LOG_AT on: this commit's) says it
+# did to the disk.  It logs each command before running it: a dd zeroing
+# /dev/$disk comes only after its wipefs succeeded.  Short of that, a stage
+# begun (partition's release and wipefs, or a later one after a skipped
+# partition) may have written.  No stage begun: load wrote nothing.
+# Prints yes, no or the reason it may have.
+load_wiped() {
+    local l=$HOLT_RUN/log/load.log ours st
+    [[ -n ${HOLT_LOG_AT:-} && -f $l ]] || { echo no; return; }
+    # (Captured first: grep -q leaving early under pipefail could hide a match.)
+    ours=$(tail -n +$((HOLT_LOG_AT + 1)) "$l")
+    if grep -q "^dd if=/dev/zero of=/dev/$disk " <<<"$ours"; then
+        echo yes
+        return
+    fi
+    st=$(sed -n 's/^==== stage \([a-z]*\)$/\1/p' <<<"$ours" | tail -n 1)
+    if [[ -n $st ]]; then
+        echo "bko-holt load --erase got to its $st stage without zeroing /dev/$disk (bko-holt-log/load.log)"
+    else
+        echo no
+    fi
+}
+
 finish() {
     local rc=$?
     trap - EXIT
@@ -119,7 +143,12 @@ finish() {
     if [[ $rc -eq 0 ]]; then
         say "RESULT: PASS"
     else
-        say "RESULT: FAIL during \"$STEP\"; the internal disk has $([[ $WIPED == yes ]] || echo "not ")been wiped"
+        [[ $WIPED != load ]] || WIPED=$(load_wiped)
+        case $WIPED in
+            yes) say "RESULT: FAIL during \"$STEP\"; the internal disk has been wiped" ;;
+            no) say "RESULT: FAIL during \"$STEP\"; the internal disk has not been wiped" ;;
+            *) say "RESULT: FAIL during \"$STEP\"; the internal disk may have been wiped: $WIPED" ;;
+        esac
     fi
     if [[ -n $FREEBSD ]]; then
         { gpart show -lp; bsd_disk_list; mount -p; } >"$ATTEMPT/gpart-rescue.txt" 2>&1
@@ -410,7 +439,10 @@ if [[ $LOAD_WIPES == yes ]]; then
     mnts=$(lsblk -lnpo MOUNTPOINT "/dev/$disk") || die "lsblk can't read /dev/$disk; nothing has been erased"
     [[ -z ${mnts//[[:space:]]/} ]] || die "something on $disk is mounted: ${mnts//$'\n'/ }; nothing has been erased"
     say "the script's release and wipe skipped (--load-wipes): bko-holt load --erase does them"
-    WIPED=yes
+    # Not yet wiped: load's log says what it did (load_wiped), once it runs.
+    HOLT_LOG_AT=0
+    [[ ! -f $HOLT_RUN/log/load.log ]] || HOLT_LOG_AT=$(wc -l <"$HOLT_RUN/log/load.log" | tr -d ' ')
+    WIPED=load
 elif [[ -n $FREEBSD ]]; then
     [[ -n $(bsd_ident "$disk") && $(bsd_ident "$disk") == "$ERASE" ]] || die "$disk's serial changed"
     busy=$(bsd_busy "$disk")
@@ -473,6 +505,7 @@ step "repartitioning, reformatting and restoring"
 log_at=$(wc -l <"$LOG")
 must "${LOAD[@]}" --through restore --commit
 if [[ $LOAD_WIPES == yes ]]; then
+    WIPED=$(load_wiped)
     # With nothing wiped before it, a stage load skips as done would leave
     # the old disk's table, filesystems or files in place.  Once partition
     # runs under --erase no later stage is skipped as done, so these are a

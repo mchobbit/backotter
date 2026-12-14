@@ -8,7 +8,10 @@ right before the commit, nothing mounted, the plan's drive/stick/bystander
 checks, --only-disk.  It refuses before anything is erased unless load's plan
 says the partition stage runs (plan.txt has one, and load's --json plan says
 will_erase for the internal disk), and fails after the commit if load reports
-partition, format or restore "done already".  FreeBSD: exit 2.
+partition, format or restore "done already".  FreeBSD: exit 2.  A failure
+after it says the disk was wiped only once load's own log shows it zeroed the
+disk (after its wipefs), "may have been" once a stage of load's began, and
+"not" before that.
 
 The whole of bs1-restore runs here, unprivileged, against fakes: a copy of it
 and bs1-common beside a fake bko-holt and rustic-bko, every system tool it calls
@@ -84,7 +87,9 @@ case " $* " in
   " report-bug "*) exit 0 ;;
   *" --help "*) printf 'Usage: bko-holt load LAYOUT.json\n  --only-disk DISK   the one disk load may use\n'; exit 0 ;;
   *" --json "*) cat "$T/plan.json"; exit "$(cat "$T/json.rc")" ;;
-  *" --through restore --commit "*) cat "$T/commit.out"; exit 0 ;;
+  *" --through restore --commit "*)
+    mkdir -p "$T/holt-run/log"; cat "$T/load.log.add" >>"$T/holt-run/log/load.log"
+    cat "$T/commit.out"; exit "$(cat "$T/commit.rc")" ;;
   *" --through close --commit "*) printf '# ---- boot ----\n# ---- close ----\n'; exit 0 ;;
   *" --only status "*) echo "next: nothing; every stage is done"; exit 0 ;;
   *) cat "$T/plan.txt"; exit 0 ;;
@@ -122,6 +127,25 @@ EOF
 mkfs.ext4 /dev/nvme0n1p2
 
 # Nothing was written.  To run it: bko-holt load layout.json ... --through close --commit
+"""
+
+# What load's commit appends to RUN_DIR/log/load.log: each command logged
+# before it runs, a stage's head before its commands.
+LOAD_LOG = """==== bko-holt load 0.3.0-test ["bko-holt", "load"]
+==== stage partition
+# nvme0n1 -> /dev/nvme0n1: clear the old table and signatures
+wipefs --all /dev/nvme0n1
+/dev/nvme0n1: 8 bytes were erased at offset 0x00000200 (gpt)
+# /dev/nvme0n1: its first 4 MiB zeroed, and its last 1 MiB
+dd if=/dev/zero of=/dev/nvme0n1 bs=1M count=4 conv=fsync
+==== stage partition done
+==== stage format
+mkfs.ext4 /dev/nvme0n1p2
+==== stage format done
+==== stage mount
+==== stage mount done
+==== stage restore
+==== stage restore done
 """
 
 COMMIT_OUT = """# ---- partition ----
@@ -165,6 +189,8 @@ class LoadWipes(unittest.TestCase):
         for old in ("/cdrom/.disk/backotter.json", "/sys/block/", "/sys/firmware/efi"):
             self.assertIn(old, restore)
             restore = restore.replace(old, f"{root}{old}")
+        self.assertIn("HOLT_RUN=/run/bko-holt\n", restore)
+        restore = restore.replace("HOLT_RUN=/run/bko-holt\n", f"HOLT_RUN={t}/holt-run\n", 1)
         exe(here / "bs1-restore", restore)
 
         common = (BS1 / "bs1-common").read_text()
@@ -196,6 +222,8 @@ layout_keys() { :; }
         self.set_plan(plan_doc())
         (t / "json.rc").write_text("0\n")
         (t / "commit.out").write_text(COMMIT_OUT)
+        (t / "commit.rc").write_text("0\n")
+        (t / "load.log.add").write_text(LOAD_LOG)
         (t / "calls").write_text("")
         self.here, self.run_dir = here, run
 
@@ -343,12 +371,65 @@ layout_keys() { :; }
                 (self.t / "calls").write_text("")
                 stage = marker.split()[2].rstrip(":")
                 (self.t / "commit.out").write_text(re.sub(rf"^# ---- {stage} ----$", marker, COMMIT_OUT, flags=re.M))
+                shutil.rmtree(self.t / "holt-run", True)
+                (self.t / "load.log.add").write_text(
+                    re.sub(r"^==== stage partition\n.*?^==== stage partition done\n", "", LOAD_LOG, flags=re.M | re.S)
+                    if stage == "partition" else LOAD_LOG)
                 r = self.restore("--load-wipes")
                 self.assertEqual(r.returncode, 1, self.log[-2000:])
                 self.assertIn("bko-holt load skipped what it had to redo: " + marker, self.log)
                 self.assertFalse((self.attempt / "RESTORED").exists())
-                self.assertIn("the internal disk has been wiped", self.log)
+                if stage == "partition":
+                    # Load skipped its partition stage: it never zeroed the disk,
+                    # but the stages after it wrote.
+                    self.assertIn("the internal disk may have been wiped: bko-holt load --erase got to its "
+                                  "restore stage without zeroing /dev/nvme0n1", self.log)
+                else:
+                    self.assertIn("the internal disk has been wiped", self.log)
                 self.assertFalse(any("--through close --commit" in c for c in self.calls))
+
+    # --- the result's "wiped", from load's own log ---
+
+    def commit_fails(self, load_log, pre=None):
+        if pre is not None:
+            (self.t / "holt-run/log").mkdir(parents=True)
+            (self.t / "holt-run/log/load.log").write_text(pre)
+        (self.t / "load.log.add").write_text(load_log)
+        (self.t / "commit.rc").write_text("1\n")
+        r = self.restore("--load-wipes")
+        self.assertEqual(r.returncode, 1, self.log[-2000:])
+        self.assertIn('RESULT: FAIL during "repartitioning, reformatting and restoring"', self.log)
+        self.assertFalse((self.attempt / "RESTORED").exists())
+
+    def test_load_fails_before_its_partition_stage(self):
+        # A plan problem only the commit run finds: nothing written.
+        self.commit_fails('==== bko-holt load 0.3.0-test ["bko-holt", "load"]\n')
+        self.assertIn("the internal disk has not been wiped", self.log)
+        self.assertNotIn("has been wiped", self.log)
+
+    def test_load_fails_without_a_log(self):
+        self.commit_fails("")
+        self.assertIn("the internal disk has not been wiped", self.log)
+
+    def test_load_fails_at_its_release_or_wipefs(self):
+        # wipefs's exclusive open hit EBUSY: the installed system is likely
+        # intact, but a release step may have run.
+        log = LOAD_LOG.split("/dev/nvme0n1: 8 bytes")[0] + "FAILED: wipefs exited 1: Device or resource busy\n"
+        self.commit_fails(log)
+        self.assertIn("the internal disk may have been wiped: bko-holt load --erase got to its partition stage "
+                      "without zeroing /dev/nvme0n1 (bko-holt-log/load.log)", self.log)
+        self.assertNotIn("has been wiped", self.log)
+        self.assertNotIn("has not been wiped", self.log)
+
+    def test_load_fails_after_zeroing(self):
+        log = LOAD_LOG.split("==== stage format\n")[0] + "==== stage format\nmkfs.ext4 /dev/nvme0n1p2\nFAILED: mkfs.ext4 exited 1\n"
+        self.commit_fails(log)
+        self.assertIn("the internal disk has been wiped", self.log)
+
+    def test_an_earlier_commits_log_lines_dont_count(self):
+        # The log is appended to: a previous load's zeroing isn't this one's.
+        self.commit_fails('==== bko-holt load 0.3.0-test ["bko-holt", "load"]\n', pre=LOAD_LOG)
+        self.assertIn("the internal disk has not been wiped", self.log)
 
     def test_assemble_nothing_to_do_is_fine(self):
         self.assertIn("# ---- assemble: nothing to do already", COMMIT_OUT)

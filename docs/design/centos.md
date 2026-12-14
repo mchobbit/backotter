@@ -1,10 +1,12 @@
 # CentOS Stream 10 on real hardware (g3), by its own installer
 
 **The QEMU rehearsal PASSES** (rehearsal 4 from 212c3f21 and rehearsal 5
-from 56719a7e, 2026-12-12, copland; see "Rehearsals 4 and 5"). Nothing has
-run on real hardware yet. The user chose the testbed **g3** for that run,
-not the A100 (2026-12-14): "Real run (g3)" has it step by step. Elsewhere,
-"the A100" or "the Thinkpad" is the machine planned until then. How it got
+from 56719a7e, 2026-12-12, copland; see "Rehearsals 4 and 5"), and **the
+real run PASSES** on the testbed g3 (2026-12-14, run
+`centos-10-20261214-103720`; see "The run on g3"). The user chose g3 for it,
+not the A100 (2026-12-14); whether it counts as the gate's A100 run is still
+the user's word to give. Elsewhere, "the A100" or "the Thinkpad" is the
+machine planned until then. How it got
 there: the first QEMU rehearsal (2026-12-12,
 on copland) installed CentOS Stream 10 and booted it to GDM, but its second
 boot failed on SSH: a fault of the rehearsal's QEMU, now fixed (see "First
@@ -20,8 +22,9 @@ bs1-adopt now has the initramfs make it.
 
 bko-holt supports CentOS Stream 10 on this branch (see "bko-holt
 support"). Its HoltTest1 guest is built and on cinqcent (see "HoltTest
-guest"); the runs on it wait for the user's go (see "The evidence for the
-restore output").
+guest"). HoltTest1's verify FAILS there (2 checks), by the order the volumes
+open in and /home's mapping name alone; the user approved the restore output
+knowing that (2026-12-14; see "The evidence for the restore output").
 
 BackShot1 on CentOS Stream needs the testbed installed the
 way a person installs CentOS Stream: Anaconda, "Encrypt my data", the
@@ -852,7 +855,8 @@ wrong, not the install** (a throwaway overlay of the installed disk, booted):
 
 The check now asks in the running greeter's own environment, and that its
 gnome-shell and gsd-power have the gdm database open. `centos-bootstrap.sh`
-is unchanged.
+is unchanged. Try 2, from 9779fe03 with that check, PASSES (82 checks). Both
+tries are in copland's `/bkoscratch/centos-screen-wt/try1` and `try2`.
 
 ## bko-holt support
 
@@ -940,8 +944,8 @@ one restore-path change came later, for the swap's crypttab line, below):
   linux-og-centos`.
 
 **The swap's crypttab line in the remade initramfs** (found 2026-12-13;
-fixed 2026-12-14, the approach approved by the user; its restore output
-still needs the user's approval, on the evidence below). dracut
+fixed 2026-12-14, the approach and then its restore output approved by the
+user, on the evidence below). dracut
 107-11.el10, CentOS Stream 10's (read from the pinned ISO's RPM):
 
 - Host-only, 90crypt's `module-setup.sh` filters `/etc/crypttab` into the
@@ -1090,8 +1094,8 @@ only. For a `UUID=` line the dracut commands are still that step's, but for
 an NVMe controller's number that no longer goes to `--add-device`.) With
 the key field set as bs1-adopt sets it, the step
 before the fix lost the swap's line and the fix kept it, key and
-`keyfile-timeout=30s` included. A boot of such an image hasn't been seen
-yet: that is the cycle under "The evidence for the restore output".
+`keyfile-timeout=30s` included. Such an image has booted since, in the QEMU
+cycle and on g3 (both 2026-12-14).
 
 ## HoltTest guest
 
@@ -1275,9 +1279,20 @@ excused for centos):
 - **kdump's image** (`initramfs-…kdump.img`) is rebuilt by kdumpctl at the
   restored boot, after fsmeta.
 
-## The evidence for the restore output (not run yet)
+## The evidence for the restore output
 
-Three runs, all on one host, in this order. Each needs the user's go.
+**The results (2026-12-14, cinqcent).** The user approved the restore output
+that day, knowing the first one.
+
+- **HoltTest1 `centos1`: verify FAILS (2)**, on both tries. The differences
+  come only from the order the LUKS volumes open in (dm-N) and from /home's
+  mapping name: the race under "What to watch" above. With those undone, 0
+  and 2 differences are left, and the 2 are the same dm-N swap. fsmeta: 0.
+  Evidence: `/bkoscratch/centos-wt/race-judge`.
+- **The BackShot1 cycle in QEMU: PASS**, `/bkoscratch/centos-wt/bs1-centos.log`.
+
+How they were run: three runs, all on one host, in this order. Each needed
+the user's go.
 
 **The host: cinqcent.** The first try (2026-12-13) asked copland for
 `--reserve 9 5` and waited 22 hours. copland, cage, czerny and clementi have
@@ -1387,31 +1402,70 @@ ssh "$H" 'cd ~/backotter-work && WEAR_TAG=bs1:centos:initramfs ./cmp-run.sh --re
 ```
 
 On a pass, keep the logs and remove `/mnt/bko-ram/centos-bs1`; on a failure,
-move it to `/bkoscratch/centos-wt/fail-bs1-N`. Not seen before this run:
-bs1-verify's list of files an EL10 boot changes is AlmaLinux Workstation's,
-and Server with GUI may touch others.
+move it to `/bkoscratch/centos-wt/fail-bs1-N`. bs1-verify's list of files an
+EL10 boot changes is AlmaLinux Workstation's; it was enough for Server with
+GUI too, here and on g3.
 
 ## Real run (g3)
 
-**Not run yet.** The testbed is `g3`, not the A100 (user, 2026-12-14). This
-section was worked out from the code and from the records of the runs before
-it on g3 (TUXEDO, ZimaOS, Nobara's install). Nothing in it has been run.
+**PASS, 2026-12-14**: "The run on g3" below has the results. The testbed is
+`g3`, not the A100 (user, 2026-12-14). The steps were worked out before the
+run, from the code and from the records of the runs before it on g3 (TUXEDO,
+ZimaOS, Nobara's install).
 `testvm/realworld/backshot1/README.md` ("g3's switch", "Putting a bootstrap
 on the drive") and docs/design/tuxedo.md's "Real run" are the models.
 
 | | |
 |---|---|
 | Machine | GMKtec NucBox G3 Pro, i3-10110U, 16 GB, UEFI, Secure Boot off |
-| Erased, twice (install, restore) | SATA `sda`, serial `TTSMA259LX00914`, 477 GB; it holds a released Nobara install: LVM on LUKS, nothing to keep |
+| Erased, twice (install, restore) | SATA `sda`, serial `TTSMA259LX00914`, 477 GB; before the run it held a released Nobara install: LVM on LUKS, nothing to keep |
 | The drive | the rescue stick's own partition 4, `sdb4`, **ext4**, `LABEL=bs1-g3`; the stick's serial is `FC012A3B5455B`, and it reads as ISO 9660 as a whole |
 | The backup | Bigfoot's REST server (`g3.conf`'s `BACKUP_REPO`) |
+
+### The run on g3 (2026-12-14): PASS
+
+Local times; the logs' own are an hour earlier (UTC). Logs on Bigfoot:
+`~/backotter-work/centos-g3`, and the run's record in
+`~/backotter-work/backshot1-runs/TTSMA259LX00914/centos-10-20261214-103720`.
+bko-holt was built from de1cbd6f (sha256 `8c7becf189f5…`), rustic-bko is
+`7098bc27ea65…`.
+
+- **The first install was cut off.** Started 09:41 without
+  `--keep-screen-on`, it ended about 09:47, during the packages' last
+  scripts: no `RESULT`, no `%onerror` log, no network settings. The cause is
+  not established; an abrupt restart is likely.
+- **The second install: `BKO-CENTOS-INSTALL-OK`.** Kexec at 11:20:35, off the
+  network at 11:29. The passphrase was typed once, at the first boot.
+  Anaconda's entry was first in `BootOrder`, and the firmware followed it.
+  mcelog starts cleanly on the Intel CPU. The only failed unit before adopt
+  was `systemd-cryptsetup@home`, the known race.
+- **The screen.** Both connectors were given, `HDMI-A-1,HDMI-A-2`, and the
+  script warned of it. On the installed and on the restored system both stay
+  `enabled` with dpms `On`; the EDID is empty. Whether the monitor shows a
+  picture, the user hasn't confirmed yet.
+- **Adopt, twice:** family S, three volumes; the second left the initramfs
+  alone. g3 was back 45 s after the restart, `UNLOCK=drive`, no failed unit.
+- **The backup.** Phase 1's first try stopped at once ("Read-only file
+  system"): `backshot1` had taken systemd's leftover key mount for the
+  drive's. Fixed since (docs/design/bs1-luks-unattended.md, "A key mount left
+  after the boot"); on the day the mount was unmounted by hand. The second
+  try stored 115,264 files, 4.3 GiB, in Bigfoot's REST server, and read all
+  of it back without error.
+- **The restore**, 11:43:36 to 11:47:00: `RESULT: PASS`. The plan wrote to
+  sda alone, and no crypttab line was reported lost.
+- **bs1-verify: `RESULT: PASS`.** 125,313 files compared: 48 missing, 58
+  added, 23 changed, 1 with other xattrs, none unexpected. The drive's key
+  opened all three volumes, the firmware booted the restored entry, and the
+  package list is unchanged. The restored image's crypttab equals the adopted
+  one's, the swap's line included.
 
 ### What the code says
 
 **`centos-bootstrap.sh` needs one addition for g3: `--keep-screen-on`**
 ("The screen" below). Without the option its kickstart and command line are,
 byte for byte, those rehearsals 4 and 5 passed. With it there are new lines,
-in the kickstart and in `%post`, that no rehearsal has run. Read for g3:
+in the kickstart and in `%post`; their own rehearsal passed on 2026-12-14
+("The rehearsal with `--keep-screen-on`"). Read for g3, before the run:
 
 - **The refusals.** ISO, KEYS_DIR and `/cdrom` must not be on the disk to
   erase: they are on sdb, it is sda. That the drive is the stick the rescue
@@ -1470,7 +1524,7 @@ that file back, and its dracut also adds every module the restored image had.
   and both crypttab lines with the drive's key; the restored system opened
   all three volumes from the drive.
 - The bootstrap rehearsals' drive was XFS, on a hybrid-ISO disk like g3's
-  stick. So CentOS has shown both halves, each in its own run, and g3 is its
+  stick. So CentOS had shown both halves, each in its own run, and g3 was its
   first with ext4 on a hybrid-ISO stick. TUXEDO unlocked from this very
   partition (2026-12-13), by initramfs-tools, not dracut.
 
@@ -1499,12 +1553,13 @@ The user asked for no display power saving on g3 (2026-12-14).
 **Name only the connector the monitor is on.** A forced one counts as a
 monitor: with both, GNOME spreads over two screens, perhaps with the login on
 the one nobody sees. The connector is read on g3 while there is a picture
-(step 3).
+(step 3). The run gave both all the same.
 
 **Not shown:** that g3 then sends a picture a sleeping monitor wakes up to.
 The option makes i915 drive the output without a detected monitor; whether
 g3's HDMI port passes the signal on then is up to its hardware. QEMU has no
-i915 and can't show it. Until it is seen on g3, keep the monitor awake, with
+i915 and can't show it, and the run only showed both outputs driven ("The run
+on g3"). Until a picture is seen on g3, keep the monitor awake, with
 its own power saving off, from before the kexec to the passphrase.
 
 ### The passphrase
@@ -1530,7 +1585,7 @@ g3 isn't touched. CentOS support is on this branch only, in bko-holt and in
 must be built from this branch. Build from its head; `holt/src` is 97db39fd's.
 The binary of the QEMU runs (from f20e0a2e, sha256 `94a3c42a0f36…`) is the
 same for CentOS but for the warnings about lost crypttab lines, whose shell
-has not met a real dracut yet: if it fails there, that one is the way back.
+first met a real dracut on g3, and had nothing to report.
 
 ```
 W=~/backotter-work/centos-g3; mkdir -p $W/state $W/tools
@@ -1764,7 +1819,7 @@ CentOS, its switch at "internal". Phase 1 has copied the run's record to
   console; root is locked and `tester`'s password is still the random one, so
   the way in is the rescue system.
 
-## Unverified until the g3 run
+## What is verified, and what is open
 
 The first rehearsal settled these: the `.treeinfo` values,
 `graphical-server-environment` in the comps, blivet with the hybrid-ISO
@@ -1782,11 +1837,10 @@ Rehearsals 4 and 5 settled the drive and no-drive boots, crypttab's
 `systemd-cryptsetup@home.service` replacing gpt-auto's with no harm from
 gpt-auto's leftovers, and the RPM check under SELinux.
 
-**What g3 shows for the first time:**
+**What g3 showed for the first time (2026-12-14):**
 
 - The kexec into CentOS's kernel on real hardware: its EFI runtime services
-  (Anaconda's efibootmgr), g3's graphics and NIC. In QEMU they worked; on the
-  A100 AlmaLinux's did (alma.md).
+  (Anaconda's efibootmgr) and g3's NIC. Not the picture ("The run on g3").
 - The installer reading the ISO and the keys from ext4, and from a real USB
   stick.
 - A disk that isn't blank: `clearpart --all` over Nobara's LVM on LUKS.
@@ -1801,12 +1855,15 @@ gpt-auto's leftovers, and the RPM check under SELinux.
 - That mcelog starts cleanly on a real Intel CPU. In the rehearsal's VM, on
   an AMD host, it fails ("Rehearsal 2", cause 1).
 
-**What stays unshown after it:**
+**Still not shown:**
 
 - **NVMe.** g3's disk is SATA, so `--add-device` on an NVMe partition (whose
   `..` in sysfs is the controller) stays with the unit tests.
 - Secure Boot, which is off on g3 and refused by the bootstrap.
-- The A100 itself.
+- The dracut step's Gentoo and PCLinuxOS variants on a real restore.
+- The A100 itself. Whether g3 counts as the gate's A100 run is the user's
+  word.
+- A picture on g3's monitor with `--keep-screen-on`.
 - A firmware that follows BootNext with the stick in: g3's doesn't.
 
 Also open:

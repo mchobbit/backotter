@@ -832,6 +832,42 @@ def gnomeos_swap_why(k, a, b):
             "gnome-os.md, GN6), so its size is each boot's own; judge.py fs holds the restored file to the source's bytes")
 
 
+# OpenRC's udev-trigger (Gentoo's; Artix carries it to dinit as
+# /usr/lib/dinit/udev-trigger) writes /run/udev/rules.d/61-dev-root-link.rules
+# at each boot, a SYMLINK+="root" for the device / is on, after udevd has
+# started, and then runs `udevadm trigger` with no `udevadm control --reload`.
+# udevd (systemd 262's udev-manager.c, manager_reload) looks for changed rules
+# at most every 3 s, when it starts on queued events: an event that reached it
+# less than 3 s before the file was written leaves the trigger's events on
+# the old rules, and that boot has no /dev/root.  HoltTest2 artix-dinit
+# t2h-20261214T1426-4f5b clementi: the source's boot had it, the restored
+# boot (the same files: fsmeta 0 differences) lacked it; both boots of the
+# cell's two earlier runs had it.  load writes nothing under /run, and what
+# / is mounted from is compared in storage.mounts.
+DEV_ROOT_LINKS = re.compile(r"^(storage\..+)\.links\.\d+$")
+
+
+def dev_root_link_why(k, a, b):
+    """The dumps' form: why field K of the flattened dumps A (source) and B
+    (restored) may differ, when it is a links entry of the device mounted at
+    / in both and the two link lists differ by /dev/root alone, which one
+    boot's udev made and the other's didn't (DEV_ROOT_LINKS's comment); None
+    otherwise."""
+    m = DEV_ROOT_LINKS.match(k)
+    if not m:
+        return None
+    p = m.group(1)
+    if not all("/" in [v for x, v in d.items() if re.fullmatch(re.escape(p) + r"\.mounted_at\.\d+", x)] for d in (a, b)):
+        return None
+    la, lb = ([v for x, v in d.items() if re.fullmatch(re.escape(p) + r"\.links\.\d+", x)] for d in (a, b))
+    if ("/dev/root" in la) == ("/dev/root" in lb):
+        return None
+    if sorted(x for x in la if x != "/dev/root") != sorted(x for x in lb if x != "/dev/root"):
+        return None
+    return ("/dev/root is udev's link from a rule OpenRC's udev-trigger (Artix's dinit too) writes under /run at each boot, "
+            "racing udevd's 3-second rules check: one boot of the same files had it, the other didn't; nothing load restores")
+
+
 # A GNOME OS boot's state, as ht1.sh's GNOMEOS_STATE prints it: one "KEY
 # VALUE" line each, IMAGE_VERSION (/usr/lib/os-release), /usr's slot (its
 # dm-verity device's slaves, "GPTNAME=PARTUUID" each, sorted), the command
@@ -4593,6 +4629,8 @@ def main():
             why = "a swap file's usable pages: about one fewer for each extent the restored file lies in (its blocks' layout, not restored)"
         if not why:
             why = gnomeos_swap_why(k, a, b)
+        if not why:
+            why = dev_root_link_why(k, a, b)
         if not why and k == "time.rtc_from" and (va, vb) == ("default", "/etc/adjtime") and a.get("time.rtc") == b.get("time.rtc") == "utc":
             why = ("the source was dumped running, before a first shutdown whose script's hwclock made /etc/adjtime (slackware15's); "
                    "the backup, read after it, holds the file (judge.py fs holds it to the source's); the clock stays UTC")

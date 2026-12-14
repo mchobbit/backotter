@@ -6787,5 +6787,48 @@ class Easyos(unittest.TestCase):
         self.assertIn("DIFF boot.easyos.wkg.sfs.sha256", self.bad(d(1000, 3), d(1000, 3, sha="bb")))
 
 
+class DevRootLink(unittest.TestCase):
+    """HoltTest2 artix-dinit t2h-20261214T1426-4f5b clementi: udev-trigger's
+    /run rule for /dev/root races udevd's 3-second rules check, and the
+    restored boot of the same files had no /dev/root.  Only the device both
+    dumps mount at /, and only /dev/root: any other link, or /dev/root on
+    another device, still counts."""
+
+    judge = Geli.judge
+    BASE = ["/dev/disk/by-partuuid/7d118783-03", "/dev/disk/by-uuid/d12ea338-ce14-4c47-90c8-7e72c24a87c6"]
+
+    def guest(self, root_links, root_at=("/",), other_links=()):
+        return dump([disk("vda", 16 * GIB, [
+            part("vda1", 1, 2048, 2097152, ext4(1 * GIB), links=list(other_links), mounted_at=["/boot"]),
+            part("vda2", 2, 2099200, 20971520, ext4(10 * GIB, uuid="11111111-1111-4111-8111-222222222222"),
+                 links=list(root_links), mounted_at=list(root_at))])])
+
+    def test_the_restored_boot_without_it(self):
+        rc, out = self.judge(self.guest(self.BASE + ["/dev/root"]), self.guest(self.BASE))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("/dev/root is udev's link", out)
+        self.assertIn("storage.disks.0.partitions.1.links.2", out)
+
+    def test_the_source_without_it(self):
+        rc, out = self.judge(self.guest(self.BASE), self.guest(self.BASE + ["/dev/root"]))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("/dev/root is udev's link", out)
+
+    def test_another_link_lost_with_it_still_counts(self):
+        rc, out = self.judge(self.guest(self.BASE + ["/dev/root"]), self.guest(self.BASE[:1]))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF storage.disks.0.partitions.1.links.", out)
+
+    def test_not_the_root_device_still_counts(self):
+        rc, out = self.judge(self.guest(self.BASE + ["/dev/root"], root_at=("/srv",)), self.guest(self.BASE, root_at=("/srv",)))
+        self.assertEqual(rc, 1, out)
+        self.assertIn('DIFF storage.disks.0.partitions.1.links.2: "/dev/root" -> "<absent>"', out)
+
+    def test_on_another_device_still_counts(self):
+        rc, out = self.judge(self.guest(self.BASE, other_links=["/dev/root"]), self.guest(self.BASE))
+        self.assertEqual(rc, 1, out)
+        self.assertIn('DIFF storage.disks.0.partitions.0.links.0: "/dev/root" -> "<absent>"', out)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

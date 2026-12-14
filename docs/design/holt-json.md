@@ -7282,8 +7282,16 @@ Built 2026-12-07 (RT10N_FIX).
     is refused.  `report-bug` takes `--ssh-key`'s and `OPENDAL_KEY`'s
     paths as key files and an sftp repository's host and login name (root
     kept) as a hostname and a user name, its folder as a secret when 8
-    characters or more, from `--repo` and from the `OPENDAL_*` variables
-    alone.  bko-rescue passes the session's key copy (`ssh-key`, one of
+    characters or more (a shorter one only where it is named as
+    `OPENDAL_ROOT`: `OPENDAL_ROOT=R` and the env pair, e8943e2a), from
+    `--repo` and from the `OPENDAL_*` variables alone.  The ssh masters
+    opendal's ssh leaves (`ssh -M -f -o ControlPersist=yes`, a daemon out
+    of the archiver's group) are ended after each run however it ended:
+    each sftp run gets its own `XDG_STATE_HOME` and its sockets get `ssh
+    -O exit` (sftp.rs `Masters`, 1ee41906; bko-rescue's jobs the same,
+    sys.rs `SshState`, 43079aa4).  bko-rescue's `repo::place` refuses an
+    sftp address as `parse` does, and gives `OPENDAL_USER=root` when the
+    address names none (c0374903).  bko-rescue passes the session's key copy (`ssh-key`, one of
     its secret files, so also a `--wipe-secret`) as `--ssh-key` on
     luks-headers, snapshot-layout and every load with `--repo`, for an
     sftp address only, and none after `keys_done` (holt_args.rs,

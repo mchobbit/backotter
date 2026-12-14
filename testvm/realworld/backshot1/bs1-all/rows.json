@@ -1207,7 +1207,7 @@
     "selinux"
    ],
    "est_min": 75,
-   "notes": "Rehearsed (QEMU PASS 2026-12-12), never on hardware. Typed once at the first boot. est. default.",
+   "notes": "Passed on g3 on 2026-12-14: run ultramarine-45-20261214-183514 on the REST server (231,081 files compared, 0 unexpected, UNLOCK=drive); ultramarine.md, \"The run on g3\". Typed once at the first boot. selinux may report Ultramarine's own two denials (ultramarine-dgpu-detect.service's udevadm settle), there before the backup too. est. default; that run: install 4, R 10 (read-back 1), B 8.",
    "mode": "cycle",
    "halves": [
     "I",

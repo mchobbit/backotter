@@ -1,15 +1,16 @@
 # Ultramarine Linux 45 on the Thinkpad (BackShot1)
 
-**Status (2026-12-12): rehearsed, PASS; the A100 run waits for the user.**
-The QEMU rehearsal (`testvm/realworld/ultramarine-bootstrap-qemu.sh`) passed
-on Cinqcent on 2026-12-12 (run 5, 58 checks: rescue install, the installed
-boot with the passphrase typed, bs1-adopt twice, the drive unlock, the
-typed unlock without the drive), with the 2026-12-09 `make-img.sh --test`
-image. Runs 1-4 failed on the rehearsal's or the bootstrap's own checks,
+**Status (2026-12-14): BackShot1 PASS on g3** (run
+`ultramarine-45-20261214-183514`: 231,081 files compared, 0 unexpected,
+unlocked from the stick; "The run on g3", below). The QEMU rehearsal
+(`testvm/realworld/ultramarine-bootstrap-qemu.sh`) had passed on Cinqcent on
+2026-12-12 (run 5, 58 checks), with the 2026-12-09 `make-img.sh --test`
+image; its runs 1-4 failed on the rehearsal's or the bootstrap's own checks,
 not on the install (Rehearsal, below). bko-holt's `ultramarine 45` row is in
-(2afa61a5); the A100 needs a bko-holt built with it. Open: bs1-adopt's
-`no_sleep()` leaves /etc/systemd/sleep.conf.d labelled etc_t, not
-systemd_conf_t (Fourth run); the user decides.
+(2afa61a5). Left of the gate in docs/os-branches.md: the scenario test, and
+HoltTest with its fsmeta/judge comparison, for the user to approve. Open:
+bs1-adopt's `no_sleep()` leaves /etc/systemd/sleep.conf.d labelled etc_t,
+not systemd_conf_t (Fourth run); the user decides.
 
 Ultramarine Linux 45 "Cyberdyne", KDE Plasma edition (FyraLabs, based on
 Fedora 45). It is installed on the Lenovo A100 from the BackOtter rescue
@@ -373,9 +374,11 @@ so the drive and nodrive boots did not run:
   logged before auditd started, so `ausearch -ts boot` missed them.
   Saved state: czerny:/bkoscratch/um45-rehearsal-fail4-20261212.
 
-## Real run (the A100) — waits for a bko-holt with the ultramarine row and the user
+## Real run
 
-First put the files on mybig512:
+The commands below are the A100's; another testbed has its own label,
+serial and host name (`testvm/realworld/backshot1/*.conf`).  First put the
+files on the testbed's drive:
 - `ultramarine-bootstrap.sh` and the ISO in `backshot1/ultramarine/`;
 - `keys/disk-passphrase` beside the other keys.
 
@@ -398,3 +401,33 @@ passphrase on screen. After that:
 
 The rehearsal's ultramarine, ultramarine-drive and ultramarine-nodrive
 boots cover these steps.
+
+### The run on g3 (2026-12-14): PASS
+
+The user asked for g3 (GMKtec NucBox G3 Pro, i3-10110U, SATA disk
+`TTSMA259LX00914`). Local times; the logs' own are an hour earlier (UTC).
+Logs on Bigfoot: `~/backotter-work/ultramarine-g3`, and the run's record in
+`~/backotter-work/backshot1-runs/TTSMA259LX00914/ultramarine-45-20261214-183514`.
+bko-holt was built from 78305652 (sha256 `e273c82bfa5a...`), rustic-bko is
+`7098bc27ea65...`.
+
+- **The install**, 19:09 to 19:12:49: `BKO-ULTRAMARINE-INSTALL-OK`, run on
+  the rescue stick by `setsid`, apart from the SSH session. The firmware
+  followed the new `Ultramarine` entry, first in `BootOrder`.
+- **The first boot**: the passphrase typed once, `running`, no failed unit,
+  SELinux enforcing.
+- **Adopt, twice**: family S, one volume; the second left the initramfs
+  alone. After a restart with nothing typed: `UNLOCK=drive`, no failed unit.
+- **The backup**: 213,293 files, 8.2 GiB, 3.9 GiB in Bigfoot's REST server,
+  all of it read back without error.
+- **The restore**, 19:48 to 19:52:52: `RESULT: PASS`. The plan wrote to sda
+  alone.
+- **bs1-verify: `RESULT: PASS`.** 231,081 files compared: 16 missing, 19
+  added, 24 changed, 2 with other xattrs, none unexpected. The drive's key
+  opened the volume, the firmware booted the restored entry, the package
+  list and the btrfs subvolumes are unchanged, and no unit failed.
+- **SELinux denials.** The two of `ultramarine-dgpu-detect.service` (Fourth
+  run) were there before the backup. `backshot1 xcheck`'s `selinux` check,
+  which fails on any denial, wasn't run.
+- Nobody logged in at the desktop between the backup and verify: a login
+  adds files under /home/tester, which verify would call unexpected.

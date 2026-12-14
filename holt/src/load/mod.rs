@@ -31,6 +31,7 @@ pub mod grubprefix;
 pub mod jsonout;
 pub mod kdelinux;
 pub mod kernelfs;
+pub mod keptwipe;
 pub mod layout;
 pub mod logcopy;
 pub mod luks1digest;

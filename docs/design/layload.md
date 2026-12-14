@@ -116,6 +116,23 @@ then `mdadm --assemble`, `cryptsetup open`, `vgchange --activate y`,
 is open already.  It takes the disks as this session's (their partition
 records), so the stages after it run as they would have.
 
+With a kept LUKS2 header (below, "Encryption") `assemble` also clears the
+container first, and the header that then goes back opens what was there
+before, so run over a finished restore it would lose it.  So there, in text
+mode too, a run or a plan in which `assemble` would run is refused before
+anything is written (`load/keptwipe.rs`), unless the disk is blank; or is
+named with `--erase` and the partition stage runs in the same run; or this
+session's partition stage wiped it (its record) and nothing has gone on to
+`mount` since (`RUN_DIR/emptied`, written at that stage's end, removed once
+`mount`, `restore` or `boot` is reached, or `close` with the tree mounted)
+and no such container is still open.  So an `assemble` that failed runs
+again; a restore that began, finished or failed, or one from before a
+reboot, is opened with `--only open` or started again with `--only
+partition` and `--erase`.  `assemble`'s first command looks at all of these
+containers once more before any is cleared: each closed, and with no LUKS
+header unless `RUN_DIR/emptied` is there (the partition stage zeroes each
+partition's first 4 MiB).
+
 So a lost state file (a reboot in the middle) costs nothing, and the state
 file mainly helps `status` explain what happened.
 

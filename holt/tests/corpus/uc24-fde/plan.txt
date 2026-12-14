@@ -50,6 +50,8 @@ EOF
 udevadm settle
 
 # ---- assemble ----
+# the containers whose header is kept: all of them closed, and emptied by the partition stage, before any is cleared
+sh -c 'for d in /dev/sdq5 /dev/sdq4; do [ -e "$d" ] || continue; b=$(basename "$(readlink -f "$d")"); for h in /sys/class/block/"$b"/holders/*; do [ ! -e "$h" ] || { echo "$d is open (${h##*/}): no container was cleared" >&2; exit 1; }; done; [ -e /run/bko-holt/emptied ] || [ "$(dd if="$d" bs=4 count=1 2>/dev/null | tr -d '\''\0'\'')" != LUKS ] || { echo "$d has a LUKS header, and /run/bko-holt/emptied isn'\''t there to say that nothing was restored into it: no container was cleared" >&2; exit 1; }; done'
 # /dev/sdq5: what the source's volume key would bring back of its old contents, cleared before its header is there (wipefs first: it refuses a container still open)
 wipefs --all /dev/sdq5
 # vda5: its data segment's first 8 MiB and last 1 MiB

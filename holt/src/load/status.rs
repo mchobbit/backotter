@@ -1092,9 +1092,13 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
             &r.built,
             || r.rows.clone(),
         );
-        for p in remake_problems(&r.mapping, &r.system, &would, sys) {
-            why.push(p.text);
-        }
+        let remake = remake_problems(&r.mapping, &r.system, &would, sys);
+        let kept = if remake.is_empty() {
+            super::keptwipe::problems(layout, &through, &r.system, sys, &r.mapping, &r.built, &would)
+        } else {
+            Vec::new()
+        };
+        why.extend(remake.into_iter().chain(kept).map(|p| p.text));
     }
     let go_on = why.is_empty();
     let runs: Vec<&str> = if !go_on {

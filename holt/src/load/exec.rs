@@ -20,6 +20,7 @@
 use super::codes::FailureCode;
 use super::commands::Cmd;
 use super::jsonout::{self, FailFacts};
+use super::keptwipe;
 use super::layout::Layout;
 use super::status::{self, State};
 use super::{
@@ -1229,6 +1230,29 @@ fn run_core(
         if ev.stop_asked() {
             return stopped(ev, &mut log, out, err);
         }
+        // The targets aren't just emptied any more (load/keptwipe.rs), be
+        // the stage skipped or not: assemble may not clear them again.
+        if opts.commit
+            && !p.built.kept.is_empty()
+            && keptwipe::ends(s, p.system.mounts.iter().any(|m| p.built.mount_points.contains(&m.target)))
+        {
+            if let Err(e) = forget_mark(sys, &keptwipe::emptied_marker()) {
+                log_line(&mut log, &format!("FAILED: {e}"));
+                ev.fail(
+                    jsonout::failed_event(
+                        Some(s.name()),
+                        None,
+                        FailureCode::WriteFailed,
+                        None,
+                        &FailFacts::default(),
+                        &e,
+                        log_at,
+                    ),
+                    t0,
+                );
+                return (EXIT_FAILED, out, format!("bko-holt load: {}: {e}\n", s.name()));
+            }
+        }
         // --through skips what's done already; --only does what it's told.
         if opts.through.is_some() {
             let (st, why) = state_of(layout, opts, sys, s);
@@ -1355,6 +1379,7 @@ fn run_core(
                 status::restore_done_marker(),
                 status::opened_marker(),
                 status::keys_done_marker(),
+                keptwipe::emptied_marker(),
             ] {
                 let _ = std::fs::remove_file(sys.p(&m));
             }
@@ -1569,7 +1594,14 @@ fn run_core(
             return (EXIT_FAILED, out, err);
         }
         if s == Stage::Partition {
-            if let Err(e) = write_records(sys, &p.mapping.records) {
+            // (And, for a kept header's container, that the disks are empty.)
+            let wrote = write_records(sys, &p.mapping.records).and_then(|()| {
+                if p.built.kept.is_empty() {
+                    return Ok(());
+                }
+                write_mark(sys, &keptwipe::emptied_marker(), &mark)
+            });
+            if let Err(e) = wrote {
                 log_line(&mut log, &format!("FAILED: {e}"));
                 ev.fail(
                     jsonout::failed_event(
@@ -2372,6 +2404,14 @@ fn settle_stage(
 /// host's `RUN_DIR`, or a test's tree).
 fn write_mark(sys: &Sys, path: &str, text: &str) -> Result<(), String> {
     write_file(&sys.p(path).to_string_lossy(), text, false)
+}
+
+/// Removes the mark at PATH, where it is.
+fn forget_mark(sys: &Sys, path: &str) -> Result<(), String> {
+    match std::fs::remove_file(sys.p(path)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{path}: {e}")),
+        _ => Ok(()),
+    }
 }
 
 /// The partition stage's record of each table it wrote (`target::table_record`),

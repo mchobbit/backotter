@@ -473,6 +473,9 @@ pub struct Built {
     /// again.  Not among `stages`, so neither the text plan nor
     /// `plan_sha256` has them.
     pub open: Vec<Cmd>,
+    /// The containers assemble clears before it writes their kept headers
+    /// back (load/keptwipe.rs).
+    pub kept: Vec<super::keptwipe::KeptWipe>,
 }
 
 impl Built {
@@ -654,6 +657,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         note_codes: vec![],
         closers: vec![],
         openers: vec![],
+        kept: vec![],
         pools: vec![],
         filesystems: vec![],
         datasets: vec![],
@@ -769,6 +773,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         mount_points: b.mount_points,
         keys: b.key_asks,
         open: b.openers,
+        kept: b.kept,
     }
 }
 
@@ -786,6 +791,8 @@ pub(crate) struct Builder<'a> {
     /// What the open stage runs, in the order assemble made it
     /// (load/open.rs).
     pub(crate) openers: Vec<Cmd>,
+    /// Built's `kept`.
+    pub(crate) kept: Vec<super::keptwipe::KeptWipe>,
     pub(crate) pools: Vec<String>,
     pub(crate) filesystems: Vec<(String, String, Option<String>)>,
     pub(crate) datasets: Vec<String>,
@@ -2949,6 +2956,20 @@ impl Builder<'_> {
                 missing.join(", ")
             ));
         }
+        // Before any command of the stage: all the containers it clears.
+        if !self.kept.is_empty() {
+            let mut c = super::keptwipe::guard(
+                &self.kept,
+                "/sys",
+                &super::keptwipe::emptied_marker(),
+            );
+            for d in self.kept.iter().flat_map(|k| &k.disks) {
+                if !c.on.contains(d) {
+                    c.on.push(d.clone());
+                }
+            }
+            out.insert(0, c);
+        }
         out
     }
 
@@ -3626,6 +3647,13 @@ impl Builder<'_> {
             self.coded(Problem::new(ProblemCode::KeptHeaderKeyNeeded, text).with("name", &name));
             return;
         };
+        if !wipe.is_empty() {
+            self.kept.push(super::keptwipe::KeptWipe {
+                under: under.to_string(),
+                dev: dev.to_string(),
+                disks: self.disks_under(under),
+            });
+        }
         out.extend(wipe);
         out.push(Cmd::new(&["cryptsetup", "luksHeaderRestore", "--batch-mode", dev, "--header-backup-file", &file]).why(format!(
             "LUKS2 on {dev}: the source's header{}, kept byte for byte (its volume key, keyslots and tokens); no luksFormat, no luksAddKey",
@@ -3657,11 +3685,16 @@ impl Builder<'_> {
     /// data segment, and of each LV of the group on the container, which
     /// vgcfgrestore puts back at the same extents.
     ///
-    /// Only the assemble stage has this, which makes the container's content
-    /// anew; open, and `--through` over a copy that began, run nothing of it.
-    /// wipefs goes first, for its `O_EXCL` open: a container still open (an
-    /// assemble run again after one that failed) stops there, with nothing
-    /// written.  And the header goes on last, so no offset here can harm it.
+    /// Only the assemble stage has this, and it would clear a finished
+    /// restore just as well: `--through` runs assemble again once close has
+    /// taken the containers' nodes away, the partition stage skipped by its
+    /// record (or by the table alone, without --erase).  So such a run is
+    /// refused before it writes anything, unless this session's partition
+    /// stage has just emptied the disk, and the stage's first command looks
+    /// at every container once more (load/keptwipe.rs).  wipefs goes first,
+    /// for its `O_EXCL` open: a container still open stops there, with
+    /// nothing of it written.  And the header goes on last, so no offset here
+    /// can harm it.
     fn kept_wipe(&mut self, name: &str, under: &str, dev: &str, c: &Value) -> Vec<Cmd> {
         let segs = c.get("segments").and_then(Value::as_array);
         let segs: Vec<(Option<u64>, Option<u64>, bool)> = segs

@@ -906,6 +906,7 @@ fn check_listed(
     if keys_done_late(layout, opts, sys, &system, &mapping) {
         problems.retain(|p| !KEY_STEP_CODES.contains(&p.code));
     }
+    let mut kept_wipe = None;
     let json = opts.json.then(|| {
         // open wipes nothing: its gate takes an earlier restore's disks
         // (J14) in place of --erase's.
@@ -934,8 +935,26 @@ fn check_listed(
         let would = would_run(layout, opts, sys, &system, &mapping, &built, || super::status::rows(given, opts, sys).0);
         // Nothing made anew over this session's restore (J19).
         problems.extend(super::status::remake_problems(&mapping, &system, &would, sys));
+        kept_wipe = Some(super::keptwipe::problems(layout, opts, &system, sys, &mapping, &built, &would));
         JsonFacts { plan_sha256, recorded, partition_runs: would.partition, writes: would.writes }
     });
+    // Nothing cleared under a kept LUKS2 header but what this session has
+    // just emptied (load/keptwipe.rs): in text mode too, which makes no other
+    // check of a remake.
+    if !opts.json && !built.kept.is_empty() {
+        let would = would_run(layout, opts, sys, &system, &mapping, &built, || super::status::rows(given, opts, sys).0);
+        kept_wipe = Some(super::keptwipe::problems(layout, opts, &system, sys, &mapping, &built, &would));
+    }
+    for p in kept_wipe.into_iter().flatten() {
+        // (Under --json a target refused for the same already isn't twice.)
+        let said = problems.iter().any(|q| {
+            matches!(q.code, ProblemCode::EraseRequired | ProblemCode::RemakeAfterRestore)
+                && q.str_field("target") == p.str_field("target")
+        });
+        if !said {
+            problems.push(p);
+        }
+    }
     Planned {
         mapping,
         built,

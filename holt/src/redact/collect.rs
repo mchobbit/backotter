@@ -71,6 +71,28 @@ impl Collector {
         }
     }
 
+    /// An sftp repository's server HOST and login name USER (crate::sftp:
+    /// opendal's `OPENDAL_ENDPOINT` and `OPENDAL_USER` say them apart from
+    /// the address): a hostname and a user name, as a dump's are.  An IP
+    /// address is a secret (no short name); root is kept.
+    pub fn learn_login(&mut self, user: Option<&str>, host: Option<&str>) {
+        if let Some(h) = host.map(str::trim).filter(|h| !h.is_empty()) {
+            if h.contains(':') || h.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+                self.learn_secret(h);
+            } else {
+                self.see_text(h);
+                self.add(Ident::Name(Kind::Hostname, h.to_string()));
+                if let Some((short, _)) = h.split_once('.') {
+                    self.add(Ident::Name(Kind::Hostname, short.to_string()));
+                }
+            }
+        }
+        if let Some(u) = user.map(str::trim).filter(|u| !u.is_empty() && *u != "root") {
+            self.see_text(u);
+            self.add(Ident::Name(Kind::User, u.to_string()));
+        }
+    }
+
     /// A key file named on the command line (--key-file NAME=FILE).
     pub fn learn_key_file(&mut self, path: &str) {
         self.key_path(path);

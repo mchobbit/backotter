@@ -49,7 +49,8 @@ an issue at https://github.com/mchobbit/backotter/issues :
 GitHub issues are public, so by default every hostname, machine-id, UUID,
 serial number, label, user name (from /home paths and Ubuntu's USERDATA
 datasets, in the dump, the logs and the error output alike), key-file path,
-MAC address, repository and password-file path gets a pseudonym (host-1,
+MAC address, repository (an sftp one's server, login name and folder too),
+password-file and ssh-key path gets a pseudonym (host-1,
 label2, bc000000-...-0003), the same one everywhere in the file, so
 references still resolve.  Sizes, offsets, feature flags, types and the
 device topology stay as they are.  It prints what it redacted, what it
@@ -678,20 +679,53 @@ fn attached_values(text: &str) -> Vec<Value> {
 /// stages, in `cmd` and `failed` events, in a log's command lines).
 const SECRET_FLAGS: [&str; 3] = ["--repo", "--repository", "--password-file"];
 
+/// The flags whose value is a key file's path: --wipe-secret's (the
+/// caller's own key and password files), --ssh-key's and opendal's
+/// `OPENDAL_KEY` (an sftp repository's key, crate::sftp).
+const KEY_PATH_FLAGS: [&str; 3] = ["--wipe-secret", "--ssh-key", "OPENDAL_KEY"];
+
+/// The variables an sftp repository's archiver steps run with whose value
+/// says where the repository is (crate::sftp, `env`).
+const SFTP_VARS: [&str; 3] = ["OPENDAL_ENDPOINT", "OPENDAL_ROOT", "OPENDAL_USER"];
+
+/// An sftp repository's folder, learned as a secret (replaced wherever it
+/// appears) when it is this long at least: a shorter one (`/bko`) would
+/// take bko-holt's own paths with it.
+const SFTP_ROOT_MIN: usize = 8;
+
 /// What FLAG's VALUE teaches the Collector: a repository or a password
-/// file (`Kind::Secret`), or --key-file NAME=FILE's FILE (and
-/// --wipe-secret's FILE, the same files).  A value that is itself a flag is
-/// a flag with its value missing.
+/// file (`Kind::Secret`), an sftp repository's server, login name and
+/// folder too (crate::sftp: its archiver steps' `OPENDAL_*` variables say
+/// them apart), or a key file's path: --key-file NAME=FILE's FILE and
+/// `KEY_PATH_FLAGS`'.  A value that is itself a flag is a flag with its
+/// value missing.
 fn learn_flag(c: &mut Collector, flag: &str, value: &str) {
     if value.starts_with("--") {
         return;
     }
+    let root = |c: &mut Collector, r: &str| {
+        if r.len() >= SFTP_ROOT_MIN {
+            c.learn_secret(r);
+        }
+    };
     if SECRET_FLAGS.contains(&flag) {
         c.learn_secret(value);
+        if let Some(Ok(s)) = crate::sftp::parse(value) {
+            c.learn_login(Some(&s.user), Some(&s.host));
+            root(c, &s.root);
+        }
     } else if flag == "--key-file" {
         c.learn_key_file(value.split_once('=').map_or(value, |(_, f)| f));
-    } else if flag == "--wipe-secret" {
+    } else if KEY_PATH_FLAGS.contains(&flag) {
         c.learn_key_file(value);
+    } else if flag == "OPENDAL_ENDPOINT" {
+        let hp = value.strip_prefix("ssh://").unwrap_or(value);
+        let host = hp.rsplit_once(':').map_or(hp, |(h, _)| h);
+        c.learn_login(None, Some(host.trim_start_matches('[').trim_end_matches(']')));
+    } else if flag == "OPENDAL_USER" {
+        c.learn_login(Some(value), None);
+    } else if flag == "OPENDAL_ROOT" {
+        root(c, value);
     }
 }
 
@@ -725,9 +759,21 @@ fn learn_text_flags(c: &mut Collector, text: &str) {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b"_-.=".contains(&b))
     };
     let words: Vec<&str> = text.split_whitespace().collect();
+    // A step's variables as `Cmd::shell` writes them: VAR=VALUE.
+    for w in &words {
+        let w = w.trim_start_matches(['\'', '"']);
+        if let Some((k, v)) = w.split_once('=') {
+            if k == "OPENDAL_KEY" || SFTP_VARS.contains(&k) {
+                let v = v.trim_matches(['\'', '"', ',', ';', ')', '`']);
+                if !v.is_empty() && !placeholder(v) {
+                    learn_flag(c, k, v);
+                }
+            }
+        }
+    }
     for w in words.windows(2) {
         let f = w[0].trim_start_matches(['\'', '"']);
-        if !(SECRET_FLAGS.contains(&f) || f == "--key-file" || f == "--wipe-secret") {
+        if !(SECRET_FLAGS.contains(&f) || f == "--key-file" || KEY_PATH_FLAGS.contains(&f)) {
             continue;
         }
         let v = w[1]
@@ -2047,6 +2093,79 @@ mod tests {
             txt.contains("REDACTED1") && txt.contains("REDACTED5"),
             "{txt}"
         );
+    }
+
+    /// An sftp repository (crate::sftp): its server, login name, folder
+    /// and key, from --repo and --ssh-key in a plan's `args`, and from the
+    /// `OPENDAL_*` variables alone in a log's command line and a `cmd`
+    /// event's `env`.
+    #[test]
+    fn an_sftp_repositorys_parts_are_learned() {
+        let t = Tree::new("report-bug-sftp");
+        t.debian13();
+        t.file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+        let strs = |v: &[&str]| Value::Arr(v.iter().map(|x| Value::Str(x.to_string())).collect());
+        let plan = Obj::new()
+            .set("format", "bko-holt-plan")
+            .set("schema", 1u64)
+            .set(
+                "args",
+                strs(&["load", "l.json", "--repo", "sftp://zelda@zeldas-nas.example.org/srv/bko/zelda", "--ssh-key", "/run/bko-rescue/k/ssh-key", "--json"]),
+            )
+            .build();
+        let ev = Obj::new()
+            .set("event", "cmd")
+            .set("stage", "restore")
+            .set("argv", strs(&["rustic-bko", "--repository", "opendal:sftp", "restore"]))
+            .set(
+                "env",
+                Value::Arr(vec![
+                    strs(&["OPENDAL_ENDPOINT", "ssh://[fd00::77]:2222"]),
+                    strs(&["OPENDAL_ROOT", "/tank/backups/hyrule"]),
+                    strs(&["OPENDAL_USER", "ganon"]),
+                    strs(&["OPENDAL_KEY", "/run/bko-rescue/k2/id_hyrule"]),
+                ]),
+            )
+            .build();
+        let plan_path = t.root().join("plan.json");
+        std::fs::write(&plan_path, plan.pretty()).unwrap();
+        let ev_path = t.root().join("events");
+        std::fs::write(&ev_path, ev.compact() + "\n").unwrap();
+        let log_path = t.root().join("load.log");
+        std::fs::write(&log_path, "RUSTIC_STRICT_EXIT=true OPENDAL_ENDPOINT=ssh://linknas.example.org:22 OPENDAL_ROOT=/volume1/bko/link OPENDAL_KNOWN_HOSTS_STRATEGY=strict OPENDAL_USER=linkbk OPENDAL_KEY=/run/bko-rescue/k3/id_link rustic-bko --repository opendal:sftp restore latest /mnt/bko-target\n").unwrap();
+        let sys = Sys::new(
+            t.root(),
+            Box::new(FakeRunner::default().with(
+                "uname -s -r -v -m",
+                "Linux 7.0.0-30-generic #30 SMP x86_64\n",
+            )),
+            true,
+        );
+        let path = |p: &std::path::Path| p.display().to_string();
+        let a = Args {
+            attach: vec![path(&plan_path), path(&ev_path), path(&log_path)],
+            ..Args::default()
+        };
+        let txt = &build(&sys, &a, "2026-11-24T12:00:00Z").text;
+        for gone in [
+            "zeldas-nas",
+            "zelda",
+            "/srv/bko/zelda",
+            "/k/ssh-key",
+            "fd00::77",
+            "/tank/backups/hyrule",
+            "ganon",
+            "id_hyrule",
+            "linknas",
+            "/volume1/bko/link",
+            "linkbk",
+            "id_link",
+        ] {
+            assert!(!txt.contains(gone), "{gone} in:\n{txt}");
+        }
+        assert!(txt.contains("OPENDAL_KNOWN_HOSTS_STRATEGY=strict"), "{txt}");
+        assert!(txt.contains("/run/bko-rescue/k/keyfile"), "{txt}");
     }
 
     #[test]

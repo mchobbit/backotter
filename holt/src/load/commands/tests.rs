@@ -6192,7 +6192,7 @@ fn a_passed_over_entry_whose_system_is_not_in_the_backup() {
         assert_eq!(id_written(&b), "ubuntu");
         let want: Vec<String> = want
             .iter()
-            .map(|why| format!("WARNING: EFI/debian's loader is first in the source's boot order, by the entry for \\EFI\\debian\\shimx64.efi, and {why}: it can stop there with nothing to start, and not go on to this system's: {FIX}"))
+            .map(|why| format!("WARNING: EFI/debian's loader is the first in the source's boot order that starts anything, by the entry for \\EFI\\debian\\shimx64.efi, and {why}: it can stop there with nothing to start, and not go on to this system's: {FIX}"))
             .collect();
         assert_eq!(notes_of(&b, "WARNING"), want, "{what}");
         // Debian's menu is no way to start it then.
@@ -6358,11 +6358,11 @@ fn a_passed_over_entry_and_a_fallback_left_as_restored() {
             Nothing => assert!(first.is_empty() && unknown.is_empty(), "{what}: {first:?} {unknown:?}"),
             Warns(d) => {
                 assert!(unknown.is_empty() && first.len() == 1, "{what}: {first:?} {unknown:?}");
-                assert!(first[0].starts_with(&format!("WARNING: EFI/{d}'s loader is first in the source's boot order, by the entry for ")), "{what}: {first:?}");
+                assert!(first[0].starts_with(&format!("WARNING: EFI/{d}'s loader is the first in the source's boot order that starts anything, by the entry for ")), "{what}: {first:?}");
             }
             Unknown => {
                 assert!(first.is_empty() && unknown.len() == 1, "{what}: {first:?} {unknown:?}");
-                assert!(unknown[0].starts_with(&format!("the entry for {} is first in the source's boot order, and what it starts isn't known; EFI/debian's loader may have nothing to start: its menu was on vda3 (ext4), made empty", file(order[0]))), "{what}: {unknown:?}");
+                assert!(unknown[0].starts_with(&format!("the entry for {} is the first in the source's boot order that starts anything, and what it starts isn't known; EFI/debian's loader may have nothing to start: its menu was on vda3 (ext4), made empty", file(order[0]))), "{what}: {unknown:?}");
             }
         }
         // Left as restored (--reformat compares the two first).
@@ -6371,25 +6371,136 @@ fn a_passed_over_entry_and_a_fallback_left_as_restored() {
     }
 }
 
-/// With no disk mapped (a refused run's plan) nothing is made, so nothing
-/// is said of a menu that "load doesn't make".
-#[test]
-fn a_passed_over_entry_with_no_disk_mapped() {
-    let mut v = from_debian("\\EFI\\ubuntu\\shimx64.efi", &["0007", "0006"], "");
-    *at_mut(&mut v, &["boot", "esps", "0", "contents", "debian_grub_stub"]) =
-        stub_of("bc000000-0000-4000-8000-000000000004");
-    let l = Layout::from_json(v).unwrap();
-    let crate::load::Parsed::Run(o) = crate::load::parse_args(&["l.json".to_string()]).unwrap()
-    else {
+/// Ubuntu and the ESP on vda, started by Debian's entry; Debian's root on
+/// vdb2, mounted at /mnt/debian, so in the backup.
+fn debian_on_vdb(order: &[&str], fb: &str) -> Value {
+    const ROOT: &str = "bc000000-0000-4000-8000-000000000004";
+    const DEBIANS: &str = "bd000000-0000-4000-8000-000000000004";
+    let mut v = from_debian("\\EFI\\ubuntu\\shimx64.efi", order, fb);
+    *at_mut(&mut v, &["boot", "esps", "0", "contents", "debian_grub_stub"]) = stub_of(DEBIANS);
+    let disk = at_mut(&mut v, &["storage", "disks", "0"]).compact();
+    let disk = disk.replace("vda", "vdb").replace("bc000000-", "bd000000-");
+    let mut disk = crate::json::parse(&disk.replace("BC00-0001", "BD00-0001")).unwrap();
+    *at_mut(&mut disk, &["partitions", "0", "mounted_at"]) = Value::Arr(vec![]);
+    *at_mut(&mut disk, &["partitions", "1", "mounted_at", "0"]) =
+        Value::Str("/mnt/debian".into());
+    let root = |v: &mut Value, k: &str| {
+        let x = at_mut(v, &["storage", k, "0"]).compact();
+        let x = x.replace("vda2", "vdb2").replace(ROOT, DEBIANS);
+        crate::json::parse(&x.replace(r#""/","#, r#""/mnt/debian","#)).unwrap()
+    };
+    let (fstab, mount) = (root(&mut v, "fstab"), root(&mut v, "mounts"));
+    for (k, x) in [("disks", disk), ("fstab", fstab), ("mounts", mount)] {
+        match at_mut(&mut v, &["storage", k]) {
+            Value::Arr(a) => a.push(x),
+            _ => panic!("{k}"),
+        }
+    }
+    v
+}
+
+/// V's plan with the disks PAIRS mapped.
+fn built_on(v: &Value, pairs: &[(&str, &str)], extra: &[&str]) -> Built {
+    let l = Layout::from_json(v.clone()).unwrap();
+    let mut a = vec!["l.json".to_string()];
+    a.extend(extra.iter().map(ToString::to_string));
+    let crate::load::Parsed::Run(o) = crate::load::parse_args(&a).unwrap() else {
         unreachable!()
     };
-    let b = build(&l, &o, &Mapping::default());
-    assert_eq!(notes_of(&b, "GRUB is written to").len(), 1, "{:?}", b.notes);
-    assert!(
-        !b.notes.iter().any(|n| n.contains("first in the source's boot order")),
-        "{:?}",
-        b.notes
-    );
+    let m = Mapping {
+        pairs: pairs.iter().map(|(s, t)| ((*s).into(), (*t).into())).collect(),
+        ..Mapping::default()
+    };
+    build(&l, &o, &m)
+}
+
+/// What the plan says of a first entry whose menu isn't restored.
+const FIRST: &str = "the first in the source's boot order that starts anything";
+
+/// While a disk that holds something has no target (a refused run's plan),
+/// nothing is said of a menu that isn't restored: the other system's may be
+/// on that disk.  An empty disk needs no target, and changes nothing.
+#[test]
+fn a_passed_over_entry_with_a_disk_not_mapped() {
+    let deb = &["0007", "0006"][..];
+    let both = &[("vda", "vdc"), ("vdb", "vdd")][..];
+    let vda = &both[..1];
+    let debians = debian_on_vdb(deb, "");
+    // The first entry's loader not known: the fallback, a copy of nothing.
+    let mut unknown = debian_on_vdb(&["0006", "0007"], "");
+    *at_mut(&mut unknown, &["boot", "efi", "entries", "6", "file"]) =
+        Value::Str("\\EFI\\BOOT\\BOOTX64.EFI".into());
+    let unknown = crate::json::parse(
+        &unknown.compact().replace("2.12-1ubuntu7.3", "2.06-2ubuntu7.2"),
+    )
+    .unwrap();
+    // Debian's root mounted nowhere: its menu is lost.
+    let lost = |v: &Value| {
+        let mut v = v.clone();
+        *at_mut(&mut v, &["storage", "disks", "1", "partitions", "1", "mounted_at"]) =
+            Value::Arr(vec![]);
+        for k in ["fstab", "mounts"] {
+            match at_mut(&mut v, &["storage", k]) {
+                Value::Arr(a) => a.pop(),
+                _ => panic!("{k}"),
+            };
+        }
+        v
+    };
+    // Debian's root on no disk, and vdb empty.
+    let mut empty = lost(&debians);
+    let disk = at_mut(&mut empty, &["storage", "disks", "1"]);
+    *at_mut(disk, &["partition_table"]) = Value::Null;
+    *at_mut(disk, &["partitions"]) = Value::Arr(vec![]);
+    for (what, v, pairs, says) in [
+        ("restored", &debians, both, false),
+        ("restored, vda alone", &debians, vda, false),
+        ("restored, none", &debians, &[][..], false),
+        ("lost", &lost(&debians), both, true),
+        ("lost, vda alone", &lost(&debians), vda, false),
+        ("lost, none", &lost(&debians), &[], false),
+        ("unknown", &unknown, both, false),
+        ("unknown, vda alone", &unknown, vda, false),
+        ("unknown, lost", &lost(&unknown), both, true),
+        ("unknown, lost, vda alone", &lost(&unknown), vda, false),
+        ("vdb empty", &empty, vda, true),
+    ] {
+        let b = built_on(v, pairs, &[]);
+        let n = b.notes.join("\n");
+        assert_eq!(notes_of(&b, "GRUB is written to").len(), 1, "{what}: {n}");
+        assert_eq!(n.contains(FIRST), says, "{what}: {n}");
+        assert_eq!(n.contains("WARNING: EFI/debian"), says && !what.contains("unknown"), "{what}: {n}");
+        // Nor that Debian's menu starts this system.
+        assert!(pairs.len() == 2 || !n.contains("as the source did"), "{what}: {n}");
+    }
+}
+
+/// Under any --reformat, not only of GRUB's filesystem, another system's
+/// entry isn't said to start this system as it did the source: its menu
+/// can be on the filesystem made again.  This system's own loader is.
+#[test]
+fn a_passed_over_entry_and_a_reformat_elsewhere() {
+    let both = &[("vda", "vdc"), ("vdb", "vdd")][..];
+    let reformat = &["--reformat", "/mnt/debian=xfs"][..];
+    let debians = debian_on_vdb(&["0007"], "");
+    // Started by the fallback, a copy of Ubuntu's shim.
+    let mut own = debian_on_vdb(&["0006", "0007"], r#", "same_as": "EFI/ubuntu/shimx64.efi""#);
+    *at_mut(&mut own, &["boot", "efi", "entries", "6", "file"]) =
+        Value::Str("\\EFI\\BOOT\\BOOTX64.EFI".into());
+    *at_mut(&mut own, &["boot", "efi", "boot_current"]) = Value::Str("0006".into());
+    for (what, v, extra, did) in [
+        ("Debian's", &debians, &[][..], true),
+        ("Debian's, --reformat", &debians, reformat, false),
+        ("its own", &own, &[], true),
+        ("its own, --reformat", &own, reformat, true),
+    ] {
+        let b = built_on(v, both, extra);
+        let n = notes_of(&b, "GRUB is written to").join("\n");
+        assert!(n.contains("; the source's boot order has no entry for EFI/ubuntu, and none is made: "), "{what}: {n}");
+        assert_eq!(n.contains("this system starts as the source did, by its entry for "), did, "{what}: {n}");
+        // (GRUB's own filesystem keeps its type.)
+        assert!(!n.contains("--reformat"), "{what}: {n}");
+    }
 }
 
 /// --removable where grub-install isn't Debian's copies EFI/ID's own

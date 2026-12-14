@@ -1005,8 +1005,8 @@ unit tests and scenarios.
       one). When no entry in `BootOrder` names O (those outside it are not
       made again), it says to make one, and which ways are known to start
       this system without it: the entry that started the source, made again
-      (not with `--reformat` of GRUB's filesystem), and the fallback where
-      load writes it (Ubuntu's grub-install from 2.12 by default, a copy of
+      (not with `--reformat` of GRUB's filesystem, and another system's not
+      with any `--reformat`), and the fallback where load writes it (Ubuntu's grub-install from 2.12 by default, a copy of
       O's GRUB, `--removable`). No entry is added: the source's are made
       again as before, D's included, in their order. With such a
       `--reformat`, and another system's menu having started the source, the
@@ -1023,13 +1023,18 @@ unit tests and scenarios.
         all of one.
       - Not known: the rest (no list, a copy of nothing or of two systems'
         loaders, a name that is nobody's for certain).
-      - Nothing: a file under `EFI/` that the ESP's list doesn't have, or an
-        entry on a disk that isn't mapped. The next entry counts.
+      - Nothing: a file under `EFI/` that the ESP's list doesn't have. The
+        next entry counts. And every entry, while a disk that holds
+        something has no target: that plan is refused, and what it would
+        restore isn't known, so it says nothing of a menu that isn't
+        restored.
 
       "As the source did" is said only when that entry starts this system's
-      loader, or another's whose menu is restored. Peppermint's refusal when
-      another's entry ranks first (`peppermint_grub()`) and NixOS's and
-      Guix's GRUB still go by `bootloader_id()`, which is unchanged.
+      loader, or another's whose menu is restored and no filesystem is
+      reformatted (any `--reformat` may be of the one its menu is on).
+      Peppermint's refusal when another's entry ranks first
+      (`peppermint_grub()`) and NixOS's and Guix's GRUB still go by
+      `bootloader_id()`, which is unchanged.
 
       **The cost, and a warning for it:** with D's entry first, D's loader
       starts first on the restored machine. If D's system was mounted
@@ -1038,7 +1043,8 @@ unit tests and scenarios.
       should stop at its prompt, and the firmware does not go on to O's
       entry, since a loader did start. Before this change Ubuntu's GRUB was
       in D's place, and started. So the plan then has a second note,
-      "WARNING: EFI/debian's loader is first in the source's boot order ...".
+      "WARNING: EFI/debian's loader is the first in the source's boot order
+      that starts anything ...".
       The first entry that starts something decides, and the loader named is
       that one's, also when the fallback's entry leads to it. When it isn't
       known what the first one starts, and D's menu is lost, the note says
@@ -1066,7 +1072,8 @@ unit tests and scenarios.
       `a_passed_over_entry_that_did_not_start_the_source`,
       `a_passed_over_entry_whose_system_is_not_in_the_backup`,
       `a_passed_over_entry_and_a_fallback_left_as_restored` (one ESP and
-      two), `a_passed_over_entry_with_no_disk_mapped`,
+      two), `a_passed_over_entry_with_a_disk_not_mapped`,
+      `a_passed_over_entry_and_a_reformat_elsewhere`,
       `removable_copies_what_the_own_directory_has`,
       `ubuntu_grub_fallback_when_the_entry_is_anothers`
       (`holt/src/load/commands/tests.rs`; the last pinned `EFI/debian`

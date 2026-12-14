@@ -10267,15 +10267,21 @@ impl Builder<'_> {
     /// (`own_efi_dirs`); load writes GRUB to the first, on GRUB's ESP, and,
     /// if WRITTEN, to the fallback there.  Any other file goes by the list of
     /// the entry's own ESP: by its directory, or for one in EFI/BOOT by the
-    /// directories that have a byte copy of it.  None: load doesn't make the
-    /// entry again (its disk isn't mapped), or its ESP doesn't have the file,
-    /// so the firmware goes on to the next.
+    /// directories that have a byte copy of it.  None: the entry's ESP
+    /// doesn't have the file, so the firmware goes on to the next; load
+    /// doesn't make the entry again (its partition is on no disk); or a disk
+    /// that holds something has no target (the plan is refused), so what is
+    /// restored, another system's menu too, isn't known yet.
     fn loader_of(&self, e: &Value, owns: &[String], written: bool) -> Option<Loader<'_>> {
         let norm = super::efidedupe::norm_path;
         let path = norm(&s(e, "file")?);
         let part = e.at(&["partition", "device"])?.as_str()?;
-        let disk = self.layout.disks.iter().find(|d| d.parts.iter().any(|p| p.name == part))?;
-        self.names.mapping.target_of(&disk.name)?;
+        let disks = &self.layout.disks;
+        let unmapped = |d: &Disk| d.used && self.names.mapping.target_of(&d.name).is_none();
+        let holds = |d: &Disk| d.parts.iter().any(|p| p.name == part);
+        if disks.iter().any(unmapped) || !disks.iter().any(holds) {
+            return None;
+        }
         // (An md array's ESP has its entries on the members.)
         let on = |e: &Value| s(e, "device").is_some_and(|d| d == part || self.sits_on(&d, part, 0));
         let esps = self.layout.arr(&["boot", "esps"]);
@@ -10347,7 +10353,12 @@ impl Builder<'_> {
                     && order.contains(e)
                     && match loader(e) {
                         Some(Loader::Own) => true,
-                        Some(Loader::Other(d, esp)) => self.menu_not_restored(&d, esp).is_none(),
+                        // (Any --reformat may be of the filesystem that
+                        // its menu is on, or of one that it starts.)
+                        Some(Loader::Other(d, esp)) => {
+                            self.opts.reformats.is_empty()
+                                && self.menu_not_restored(&d, esp).is_none()
+                        }
                         _ => false,
                     }
             });
@@ -10368,8 +10379,8 @@ impl Builder<'_> {
         let first = order.iter().find_map(|e| Some((file(e), loader(e)?)));
         let warning = first.and_then(|(f, l)| match l {
             Loader::Own => None,
-            Loader::Other(d, esp) => self.menu_not_restored(&d, esp).map(|why| format!("WARNING: EFI/{d}'s loader is first in the source's boot order, by the entry for {f}, and {why}: it can stop there with nothing to start, and not go on to this system's: {fix}")),
-            Loader::Unknown => self.menu_not_restored(other, others_esp?).map(|why| format!("the entry for {f} is first in the source's boot order, and what it starts isn't known; EFI/{other}'s loader may have nothing to start: {why}; if this system doesn't start, {fix}")),
+            Loader::Other(d, esp) => self.menu_not_restored(&d, esp).map(|why| format!("WARNING: EFI/{d}'s loader is the first in the source's boot order that starts anything, by the entry for {f}, and {why}: it can stop there with nothing to start, and not go on to this system's: {fix}")),
+            Loader::Unknown => self.menu_not_restored(other, others_esp?).map(|why| format!("the entry for {f} is the first in the source's boot order that starts anything, and what it starts isn't known; EFI/{other}'s loader may have nothing to start: {why}; if this system doesn't start, {fix}")),
         });
         self.notes.push(note);
         self.notes.extend(warning);

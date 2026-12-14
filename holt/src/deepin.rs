@@ -194,12 +194,10 @@ impl Deployment {
     pub fn absent_layers(&self, tree: &Tree<'_>) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for r in [&self.upper, &self.lower, &self.opt_upper, &self.opt_lower] {
-            if let Ok(Some(p)) = self.layer_dir(r)
-                && !r.starts_with("default")
-                && !(tree.is_dir)(&p)
-                && !out.contains(&p)
-            {
-                out.push(p);
+            if let Ok(Some(p)) = self.layer_dir(r) {
+                if !r.starts_with("default") && !(tree.is_dir)(&p) && !out.contains(&p) {
+                    out.push(p);
+                }
             }
         }
         out
@@ -419,13 +417,13 @@ pub fn read(
         .and_then(|t| setting(t, "PERSISTENT"))
         .map(|v| v.trim_matches(['"', '\'']).to_string())
         .and_then(|v| v.strip_prefix("UUID=").map(str::to_string));
-    if let Some(d) = &data_uuid
-        && persistent_uuid.as_ref() != Some(d)
-    {
-        refusals.push(format!(
-            "deepin: {PERSISTENT_CONF} names {}, not /persistent's UUID {d}: the next initramfs made wouldn't find it",
-            persistent_uuid.as_deref().unwrap_or("no UUID")
-        ));
+    if let Some(d) = &data_uuid {
+        if persistent_uuid.as_ref() != Some(d) {
+            refusals.push(format!(
+                "deepin: {PERSISTENT_CONF} names {}, not /persistent's UUID {d}: the next initramfs made wouldn't find it",
+                persistent_uuid.as_deref().unwrap_or("no UUID")
+            ));
+        }
     }
     if let Some(why) = writable(sys) {
         refusals.push(format!(
@@ -500,18 +498,18 @@ pub fn read(
             }
         }
     }
-    if let (Some((r, by_entry)), Some(first)) = (&running, ids.first())
-        && r != first
-    {
-        sys.warn(if *by_entry {
-            format!(
-                "deepin: this system runs the rollback deployment {r}, not GRUB's default ({first}): its /var shows changes the next ordinary start doesn't have; restart into the default entry before a backup you mean to keep"
-            )
-        } else {
-            format!(
-                "deepin: a deploy or an update since the last start made another deployment GRUB's default ({first}), and this system still runs {r}: a restored system would start the new one, which hasn't been tried, and the dump's versions and packages are the running one's; restart before a backup you mean to keep"
-            )
-        });
+    if let (Some((r, by_entry)), Some(first)) = (&running, ids.first()) {
+        if r != first {
+            sys.warn(if *by_entry {
+                format!(
+                    "deepin: this system runs the rollback deployment {r}, not GRUB's default ({first}): its /var shows changes the next ordinary start doesn't have; restart into the default entry before a backup you mean to keep"
+                )
+            } else {
+                format!(
+                    "deepin: a deploy or an update since the last start made another deployment GRUB's default ({first}), and this system still runs {r}: a restored system would start the new one, which hasn't been tried, and the dump's versions and packages are the running one's; restart before a backup you mean to keep"
+                )
+            });
+        }
     }
     Some(Dump {
         json: Obj::new()

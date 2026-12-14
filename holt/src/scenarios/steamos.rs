@@ -1404,6 +1404,23 @@ fn steamos_load_plans() {
             assert!(!boot[*i].iter().any(|x| x == "--source"), "{:?}", boot[*i]);
             assert!(boot[*i].iter().any(|x| x == "--source-uuid"), "{:?}", boot[*i]);
         }
+        // A slot with no upper in the dump: the step says so, and isn't
+        // given pairs.
+        for x in SLOT {
+            let sl = arr(&v, &["boot", "steamos", "slots"])
+                .iter()
+                .find(|v| v.get("slot").and_then(Value::as_str) == Some(x))
+                .unwrap();
+            let absent = sl.get("etc_origins_upper_absent").is_some();
+            let c = b
+                .stage(Stage::Boot)
+                .iter()
+                .find(|c| has(&c.argv, &format!("SteamOS slot {x}'s /etc overlay")))
+                .unwrap();
+            let why = c.why.as_deref().unwrap();
+            assert_eq!(why.contains("had no /etc upper"), absent, "{x}: {why}");
+            assert!(!(absent && has(&c.argv, "--entries")), "{:?}", c.argv);
+        }
 
         // --no-nvram.
         let nn = argvs(&plan(&v, &["--no-nvram"]), Stage::Boot);

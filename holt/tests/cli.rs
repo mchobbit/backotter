@@ -369,3 +369,42 @@ fn compare_with_lsblk(v: &Value, ls: &Value, privileged: bool) -> Result<usize, 
     }
     Ok(checked)
 }
+
+/// `ovl-origin` (load's step on `SteamOS`) on a var with no /etc upper, a
+/// slot that never booted: nothing to do, no warning; with the dump's pairs,
+/// that the upper was lost.  Never advice to remove an xattr.
+#[test]
+#[cfg(target_os = "linux")]
+fn ovl_origin_without_an_upper() {
+    let t = Tree::new("ovl-no-upper");
+    t.file("root/etc/hostname", "x\n");
+    let origin =
+        "00fb29004d651004c475094853b71ccacc991d8c8d0701000000000000050000000000000009000000";
+    t.file(
+        "pairs",
+        format!(r#"[{{"path":"ssh/x","lower":"ssh/x","origin":"{origin}"}}]"#),
+    );
+    t.file("none", "[]");
+    let p = |x: &str| t.p(x).to_string_lossy().into_owned();
+    let (upper, lower) = (p("var/lib/overlays/etc/upper"), p("root/etc"));
+    let source = ["ovl-origin", "--source", "77:0701", "--what", "slot B"];
+    let none = p("none");
+    for extra in [&[][..], &["--entries", none.as_str()][..]] {
+        let o = bin(&[&source[..], extra, &[&upper, &lower]].concat(), &[]);
+        assert_eq!(o.status.code(), Some(0));
+        assert_eq!(stderr(&o), "");
+        assert!(stdout(&o).contains("nothing to do"), "{}", stdout(&o));
+    }
+    let pairs = p("pairs");
+    let with = ["--entries", pairs.as_str(), upper.as_str(), lower.as_str()];
+    let o = bin(&[&source[..], &with].concat(), &[]);
+    assert_eq!(o.status.code(), Some(0));
+    let e = stderr(&o);
+    assert!(
+        e.contains("warning: slot B")
+            && e.contains("paired 1 copied-up entries")
+            && e.contains("the upper was lost"),
+        "{e}"
+    );
+    assert!(!e.contains("setfattr") && !e.contains("ESTALE"), "{e}");
+}

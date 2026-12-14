@@ -315,8 +315,8 @@ pub fn decide(f: &Facts<'_>) -> Verdict {
 /// origin on the restored lower.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decoded {
-    /// It names this inode (`st_dev`, `st_ino`).
-    Inode(u64, u64),
+    /// It names this inode (`st_dev`, `st_ino`), of this type.
+    Inode(u64, u64, Kind),
     /// It names none (ESTALE: no inode with that number and generation; or
     /// ENOENT): overlayfs's "origin unknown".
     Stale,
@@ -330,7 +330,8 @@ pub enum EntryVerdict {
     /// overlayfs doesn't try it on this lower: not a handle it reads, another
     /// CPU's endianness, or another filesystem's UUID.
     NotTried,
-    /// It decodes to nothing: "origin unknown", as the kernel takes it.
+    /// It decodes to nothing, or to an inode of another type than the
+    /// entry's: "origin unknown", as the kernel takes it.
     Unknown,
     /// It decodes to the lower's own file at the entry's path.
     Own,
@@ -365,11 +366,16 @@ pub fn tried_handle(origin: &[u8], lower_uuid: Option<[u8; 16]>) -> Option<Handl
 /// The verdict on an entry whose origin the kernel tries (`tried_handle`),
 /// from what it decoded to and the (`st_dev`, `st_ino`) of the lower's file
 /// at the entry's path, without following a link (None: there is none).
-pub fn judge_entry(d: &Decoded, at_path: Option<(u64, u64)>) -> EntryVerdict {
+/// UPPER is the entry's own type, None for a whiteout (`Entry::whiteout`):
+/// `ovl_check_origin_fh` returns ESTALE, so no origin, for an inode of
+/// another type than the upper's (`inode_wrong_type`), and doesn't compare
+/// a whiteout's; as bs1-manifest's `ovl_names_nothing` has it.
+pub fn judge_entry(d: &Decoded, at_path: Option<(u64, u64)>, upper: Option<Kind>) -> EntryVerdict {
     match d {
         Decoded::Stale => EntryVerdict::Unknown,
         Decoded::Failed(e) => EntryVerdict::Unchecked(e.clone()),
-        Decoded::Inode(dev, ino) if at_path == Some((*dev, *ino)) => EntryVerdict::Own,
+        Decoded::Inode(_, _, k) if upper.is_some_and(|u| u != *k) => EntryVerdict::Unknown,
+        Decoded::Inode(dev, ino, _) if at_path == Some((*dev, *ino)) => EntryVerdict::Own,
         Decoded::Inode(..) => EntryVerdict::Other {
             lower_file: at_path.is_some(),
         },
@@ -438,6 +444,8 @@ pub struct Entry {
     /// Whether it is a metacopy file (`trusted.overlay.metacopy`).
     pub metacopy: bool,
     pub kind: Kind,
+    /// Whether it is a whiteout (a character device 0/0, `ovl_is_whiteout`).
+    pub whiteout: bool,
     /// The path below the lower root overlayfs looks it up at
     /// (`lower_path`); None: it has none (an opaque directory on the way, or
     /// a redirect the kernel refuses).
@@ -483,10 +491,15 @@ pub fn lower_path(parent: Option<&Path>, name: &OsStr, redirect: Option<&[u8]>) 
 /// walk's errors: links aren't followed, and an entry on another filesystem
 /// than UPPER's (a mount point below it, which `lstat` and `lgetxattr` see
 /// as the mounted filesystem's root) is neither read nor entered, so it
-/// never becomes an entry that load would write to.
+/// never becomes an entry that load would write to.  dump walks a live
+/// upper: an entry that vanished since its directory was read (ENOENT on
+/// its `lstat`, an xattr or its own `read_dir`) is no entry and no error.
+/// ENOENT on UPPER itself is one, whenever it comes.
 fn upper_entries(upper: &Path, get: &XattrGet<'_>) -> (Vec<Entry>, Vec<String>) {
     use std::os::unix::fs::MetadataExt;
     let (mut out, mut errs) = (Vec::new(), Vec::new());
+    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    let mut vanished = false;
     let dev = match std::fs::symlink_metadata(upper) {
         Ok(m) => m.dev(),
         Err(e) => return (out, vec![format!("{}: {e}", upper.display())]),
@@ -497,6 +510,10 @@ fn upper_entries(upper: &Path, get: &XattrGet<'_>) -> (Vec<Entry>, Vec<String>) 
         let dir = upper.join(&rel);
         let rd = match std::fs::read_dir(&dir) {
             Ok(rd) => rd,
+            Err(e) if gone(&e) && !rel.as_os_str().is_empty() => {
+                vanished = true;
+                continue;
+            }
             Err(e) => {
                 errs.push(format!("{}: {e}", dir.display()));
                 continue;
@@ -513,6 +530,10 @@ fn upper_entries(upper: &Path, get: &XattrGet<'_>) -> (Vec<Entry>, Vec<String>) 
             let (p, r) = (de.path(), rel.join(de.file_name()));
             let md = match std::fs::symlink_metadata(&p) {
                 Ok(m) => m,
+                Err(e) if gone(&e) => {
+                    vanished = true;
+                    continue;
+                }
                 Err(e) => {
                     errs.push(format!("{}: {e}", p.display()));
                     continue;
@@ -529,6 +550,10 @@ fn upper_entries(upper: &Path, get: &XattrGet<'_>) -> (Vec<Entry>, Vec<String>) 
             let enter = kind == Kind::Dir;
             let origin = match get(&p, XATTR_C) {
                 Ok(v) => v.filter(|v| !v.is_empty()),
+                Err(e) if gone(&e) => {
+                    vanished = true;
+                    continue;
+                }
                 Err(e) => {
                     errs.push(format!("{}: {XATTR}: {e}", p.display()));
                     None
@@ -539,6 +564,10 @@ fn upper_entries(upper: &Path, get: &XattrGet<'_>) -> (Vec<Entry>, Vec<String>) 
             }
             let mut own = match get(&p, REDIRECT_C) {
                 Ok(rd) => lower_path(lower.as_deref(), &de.file_name(), rd.as_deref()),
+                Err(e) if gone(&e) => {
+                    vanished = true;
+                    continue;
+                }
                 Err(e) => {
                     errs.push(format!("{}: trusted.overlay.redirect: {e}", p.display()));
                     None
@@ -548,6 +577,10 @@ fn upper_entries(upper: &Path, get: &XattrGet<'_>) -> (Vec<Entry>, Vec<String>) 
                 match get(&p, OPAQUE_C) {
                     Ok(Some(v)) if v == b"y" => own = None,
                     Ok(_) => {}
+                    Err(e) if gone(&e) => {
+                        vanished = true;
+                        continue;
+                    }
                     Err(e) => {
                         errs.push(format!("{}: trusted.overlay.opaque: {e}", p.display()));
                         own = None;
@@ -560,6 +593,7 @@ fn upper_entries(upper: &Path, get: &XattrGet<'_>) -> (Vec<Entry>, Vec<String>) 
                     origin: v,
                     metacopy: kind != Kind::Dir && matches!(get(&p, METACOPY_C), Ok(Some(_))),
                     kind,
+                    whiteout: kind == Kind::Char && md.rdev() == 0,
                     lower: own.clone(),
                     id: (md.dev(), md.ino()),
                 });
@@ -567,6 +601,12 @@ fn upper_entries(upper: &Path, get: &XattrGet<'_>) -> (Vec<Entry>, Vec<String>) 
             if enter {
                 todo.push((r, own));
             }
+        }
+    }
+    // The entries may have vanished with UPPER itself.
+    if vanished {
+        if let Err(e) = std::fs::symlink_metadata(upper) {
+            errs.push(format!("{}: {e}", upper.display()));
         }
     }
     out.sort_by(|a, b| a.rel.cmp(&b.rel));
@@ -926,7 +966,9 @@ fn read_pairs(text: &str) -> (std::collections::BTreeMap<PathBuf, Paired>, Vec<S
 /// and left as they are (`entries_step`).  Nothing else of UPPER changes
 /// but the ctimes of what is rewritten.  UPPER and LOWER must be
 /// directories with no symbolic link on their way (the restored tree's
-/// links are never followed out of it); LOWER is read beneath anything
+/// links are never followed out of it); a missing UPPER (a slot that never
+/// booted has none) is nothing to do, and a warning only when the dump
+/// paired entries in it (`no_upper`); LOWER is read beneath anything
 /// mounted over it (`open_lower`).  Prints what it did; a value left as it
 /// was, or a write that failed, is a warning (stderr, exit status 0: the
 /// boot stage's other steps still run).  Exit status 2 for bad arguments.
@@ -977,6 +1019,13 @@ fn run(a: &Args, pairs: Option<&std::collections::BTreeMap<PathBuf, Paired>>) ->
             "bko-holt ovl-origin: warning: {what}: {XATTR} on {upper} left as the source had it: {why}; with the inodes index on (index=on, or no index= option and a kernel with CONFIG_OVERLAY_FS_INDEX=y) the mount then fails with ESTALE (\"failed to verify upper root origin\"): remove the xattr (setfattr -x {XATTR} {upper}) and the kernel writes the right one"
         );
     };
+    if std::fs::symlink_metadata(upper).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        match no_upper(what, upper, pairs) {
+            Ok(said) => println!("{said}"),
+            Err(warning) => eprintln!("{warning}"),
+        }
+        return 0;
+    }
     for p in [upper, lower] {
         match plain_dir(Path::new(p)) {
             Ok(true) => {}
@@ -1053,6 +1102,26 @@ fn run(a: &Args, pairs: Option<&std::collections::BTreeMap<PathBuf, Paired>>) ->
         pairs,
     );
     0
+}
+
+/// What to say of an UPPER that isn't there: nothing to do (Ok), as for a
+/// slot that never booted, whose first mount makes the upper and its origin;
+/// or, when the dump paired entries in it (PAIRS), that it was lost (Err, a
+/// warning).
+fn no_upper(
+    what: &str,
+    upper: &str,
+    pairs: Option<&std::collections::BTreeMap<PathBuf, Paired>>,
+) -> Result<String, String> {
+    match pairs.and_then(|m| Some((m.len(), m.keys().next()?))) {
+        None => Ok(format!(
+            "ovl-origin: {what}: there is no {upper}: no upper, nothing to do (the kernel writes its {XATTR} once there is one)"
+        )),
+        Some((n, first)) => Err(format!(
+            "bko-holt ovl-origin: warning: {what}: there is no {upper} as restored, but the dump paired {n} copied-up entries in it (first: {}): the upper was lost, and what it changed isn't in the restored tree; nothing to rewrite",
+            first.display()
+        )),
+    }
 }
 
 /// The dump's pairs (PAIRS) whose upper entry isn't among ENTRIES as
@@ -1405,7 +1474,7 @@ fn entries_step(
             .lower
             .as_ref()
             .map_or_else(|| "(no lower path)".into(), |p| p.display().to_string());
-        match judge_entry(&d, at) {
+        match judge_entry(&d, at, (!e.whiteout).then_some(e.kind)) {
             EntryVerdict::NotTried => not_tried += 1,
             EntryVerdict::Unknown => unknown += 1,
             EntryVerdict::Own => own += 1,
@@ -1413,7 +1482,7 @@ fn entries_step(
             EntryVerdict::Other { .. } => {
                 other += 1;
                 let ino = match d {
-                    Decoded::Inode(_, i) => i,
+                    Decoded::Inode(_, i, _) => i,
                     _ => 0,
                 };
                 let (not_own, then) = match at {
@@ -1450,7 +1519,7 @@ fn entries_step(
     }
     let paired = verdicts.iter().filter(|v| v.is_some()).count();
     println!(
-        "ovl-origin: {what}: {} copied-up entries below {upper} have a {XATTR}; {}: {rewritten} rewritten to name their restored lower file, {current} already did (or share a rewritten inode), {left} left (warned), {failed} failed (warned); of the other non-directories, {unknown} decode to nothing on the restored lower (\"origin unknown\" to the kernel), {own} to their own lower file, {other} to another inode (warned), {not_tried} aren't tried on it (another filesystem or encoding), {} not checked; {dirs} other directories left as they are",
+        "ovl-origin: {what}: {} copied-up entries below {upper} have a {XATTR}; {}: {rewritten} rewritten to name their restored lower file, {current} already did (or share a rewritten inode), {left} left (warned), {failed} failed (warned); of the other non-directories, {unknown} decode to nothing (or to another type of file) on the restored lower (\"origin unknown\" to the kernel), {own} to their own lower file, {other} to another inode (warned), {not_tried} aren't tried on it (another filesystem or encoding), {} not checked; {dirs} other directories left as they are",
         entries.len(),
         if pairs.is_some() {
             format!("the dump paired {paired}")
@@ -2054,7 +2123,7 @@ pub fn decode(lower: &std::os::fd::OwnedFd, h: &Handle) -> Decoded {
     // nothing else.
     let f = std::fs::File::from(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
     match f.metadata() {
-        Ok(md) => Decoded::Inode(md.dev(), md.ino()),
+        Ok(md) => Decoded::Inode(md.dev(), md.ino(), Kind::of(md.file_type())),
         Err(e) => Decoded::Failed(format!("fstat: {e}")),
     }
 }
@@ -2399,33 +2468,50 @@ mod tests {
     /// A decoded origin against the lower's file at the entry's path.
     #[test]
     fn judges_a_copied_up_entry() {
-        let own = Decoded::Inode(40, 300);
-        assert_eq!(judge_entry(&own, Some((40, 300))), EntryVerdict::Own);
+        let file = Some(Kind::File);
+        let own = Decoded::Inode(40, 300, Kind::File);
+        assert_eq!(judge_entry(&own, Some((40, 300)), file), EntryVerdict::Own);
         // r8 with overlapping generations: another inode than the path's.
         assert_eq!(
-            judge_entry(&own, Some((40, 301))),
+            judge_entry(&own, Some((40, 301)), file),
             EntryVerdict::Other { lower_file: true }
         );
         // The same number on another subvolume (another st_dev).
         assert_eq!(
-            judge_entry(&own, Some((41, 300))),
+            judge_entry(&own, Some((41, 300)), file),
             EntryVerdict::Other { lower_file: true }
         );
         // No lower file there.
         assert_eq!(
-            judge_entry(&own, None),
+            judge_entry(&own, None, file),
             EntryVerdict::Other { lower_file: false }
         );
         // r8 as it was: nothing with generation 9, "origin unknown".
         assert_eq!(
-            judge_entry(&Decoded::Stale, Some((40, 300))),
+            judge_entry(&Decoded::Stale, Some((40, 300)), file),
             EntryVerdict::Unknown
         );
-        assert_eq!(judge_entry(&Decoded::Stale, None), EntryVerdict::Unknown);
         assert_eq!(
-            judge_entry(&Decoded::Failed("EPERM".into()), None),
+            judge_entry(&Decoded::Stale, None, file),
+            EntryVerdict::Unknown
+        );
+        assert_eq!(
+            judge_entry(&Decoded::Failed("EPERM".into()), None, file),
             EntryVerdict::Unchecked("EPERM".into())
         );
+        // An inode of another type than the entry's: no origin to the
+        // kernel (ovl_check_origin_fh), whatever is at the path.
+        for at in [Some((40, 300)), Some((40, 301)), None] {
+            for k in [Kind::Link, Kind::Fifo, Kind::Char, Kind::Dir] {
+                assert_eq!(judge_entry(&own, at, Some(k)), EntryVerdict::Unknown);
+            }
+        }
+        // But a whiteout's type isn't compared.
+        assert_eq!(
+            judge_entry(&own, Some((40, 301)), None),
+            EntryVerdict::Other { lower_file: true }
+        );
+        assert_eq!(judge_entry(&own, Some((40, 300)), None), EntryVerdict::Own);
     }
 
     /// The upper's walk: entries with an origin (directories too), links
@@ -2533,6 +2619,95 @@ mod tests {
         assert!(errs.len() > 9, "{errs:?}");
     }
 
+    /// An entry that vanishes during the walk of a live upper, at each of
+    /// its reads, is skipped and isn't an error; any other error is, and so
+    /// is the upper root's own ENOENT.
+    #[test]
+    fn walk_skips_what_vanished() {
+        let d = crate::testutil::TempDir::new("ovlorigin-vanish");
+        let u = d.path().join("upper");
+        let make = || {
+            let _ = std::fs::remove_dir_all(&u);
+            std::fs::create_dir_all(u.join("sub/in")).unwrap();
+            for f in ["a", "b", "keep", "sub/in/x"] {
+                std::fs::write(u.join(f), "x").unwrap();
+            }
+        };
+        let enoent = || io::Error::from_raw_os_error(2);
+        let names = |es: &[Entry]| -> Vec<String> {
+            es.iter()
+                .map(|e| e.rel.to_string_lossy().into_owned())
+                .collect()
+        };
+        let origin = |n: &CStr| (n == XATTR_C).then(|| b"o".to_vec());
+        // lstat: whichever of a and b is read first takes the other away.
+        make();
+        let (es, errs) = upper_entries(&u, &|p, n| {
+            for (x, y) in [("a", "b"), ("b", "a")] {
+                if n == XATTR_C && p.ends_with(x) {
+                    std::fs::remove_file(u.join(y)).unwrap();
+                }
+            }
+            Ok(origin(n))
+        });
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(es.len(), 5, "{:?}", names(&es));
+        // Each xattr read, of a file and of a directory.
+        for (x, at) in [
+            ("a", XATTR_C),
+            ("a", REDIRECT_C),
+            ("sub", XATTR_C),
+            ("sub", REDIRECT_C),
+            ("sub", OPAQUE_C),
+        ] {
+            make();
+            let (es, errs) = upper_entries(&u, &|p, n| {
+                if n == at && p == u.join(x) {
+                    return Err(enoent());
+                }
+                Ok(origin(n))
+            });
+            assert!(errs.is_empty(), "{x} {at:?}: {errs:?}");
+            let got = names(&es);
+            assert!(!got.iter().any(|g| g.starts_with(x)), "{x}: {got:?}");
+            assert!(got.iter().any(|g| g == "keep"), "{x}: {got:?}");
+            // The same read failing otherwise is counted.
+            let (_, errs) = upper_entries(&u, &|p, n| {
+                if n == at && p == u.join(x) {
+                    return Err(io::Error::from_raw_os_error(5));
+                }
+                Ok(origin(n))
+            });
+            assert_eq!(errs.len(), 1, "{x} {at:?}: {errs:?}");
+        }
+        // read_dir of a directory below the root: gone, or (counted) no
+        // directory any more.
+        for file in [false, true] {
+            make();
+            let (es, errs) = upper_entries(&u, &|p, n| {
+                if n == OPAQUE_C && p == u.join("sub") {
+                    std::fs::remove_dir_all(p).unwrap();
+                    if file {
+                        std::fs::write(p, "x").unwrap();
+                    }
+                }
+                Ok(origin(n))
+            });
+            assert_eq!(errs.len(), usize::from(file), "{errs:?}");
+            assert_eq!(names(&es), ["a", "b", "keep", "sub"]);
+        }
+        // The root: not there, or gone during the walk.
+        let (es, errs) = upper_entries(&d.path().join("none"), &|_, n| Ok(origin(n)));
+        assert_eq!((es.len(), errs.len()), (0, 1), "{errs:?}");
+        make();
+        let (_, errs) = upper_entries(&u, &|_, _| {
+            let _ = std::fs::remove_dir_all(&u);
+            Err(enoent())
+        });
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].starts_with(&format!("{}: ", u.display())));
+    }
+
     /// dump's walk (`walk_upper`): its errors kept (the dump's
     /// etc_origins_walk_errors), its start time, and a missing upper an
     /// empty walk; not a directory: an error.
@@ -2611,6 +2786,7 @@ mod tests {
             origin: origin.to_vec(),
             metacopy: false,
             kind,
+            whiteout: false,
             lower: lower.map(PathBuf::from),
             id: (1, id),
         }
@@ -2962,6 +3138,7 @@ mod tests {
             origin: origin.clone(),
             metacopy: false,
             kind: Kind::File,
+            whiteout: false,
             lower: Some(rec.lower.clone()),
             id: (1, 1),
         };
@@ -3197,7 +3374,15 @@ mod tests {
         let at = stat_beneath(&fd, Path::new("ssh/x")).unwrap();
         assert!(at.is_some());
         let dd = decode(&fd, &h);
-        assert_eq!(judge_entry(&dd, at), EntryVerdict::Own, "{dd:?}");
+        assert_eq!(
+            judge_entry(&dd, at, Some(Kind::File)),
+            EntryVerdict::Own,
+            "{dd:?}"
+        );
+        assert_eq!(
+            judge_entry(&dd, at, Some(Kind::Link)),
+            EntryVerdict::Unknown
+        );
         assert_eq!(fd_handle(&fd).unwrap(), handle_at(None, &etc, 0).unwrap());
         let mut g = h.clone();
         let n = g.fid.len();

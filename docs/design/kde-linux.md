@@ -693,7 +693,9 @@ writing its own (a run cut short between leaves both: the same arguments
 twice, the next run clears it), and records it nowhere, so `--luks-off` never
 puts it back; `--luks-off` removes it too, adopted or not. If adopt ends in
 family A it stays and adopt says so: it is what opens the root with no one
-typing.
+typing. With `BS1_LUKS=no` it stays too, and adopt names it. An ESP not
+mounted at `/boot` would hide it, so there family own and `--luks-off` stop,
+changing nothing, and family A says it may be there.
 
 **The risk is a unit-name collision.** gpt-auto opens the root LUKS
 itself as `systemd-cryptsetup@root.service`. Family B's

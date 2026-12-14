@@ -2019,10 +2019,18 @@ lk_u_addon() {
     lk_say "wrote $f: $args"
 }
 
+# lk_u_esp_ok: is the ESP mounted at LK_U_ESP (gpt-auto's automount, which
+# the ls triggers)?  If not, an addon on it looks absent.
+lk_u_esp_ok() {
+    ls "$LK_U_ESP/loader" >/dev/null 2>&1
+    [[ $(findmnt -no FSTYPE --target "$LK_U_ESP/loader" 2>/dev/null | tail -n 1) == vfat ]]
+}
+
 # lk_u_first_off: the first boot's one-off addon (LK_U_FIRST_REL), if there,
 # removed from the ESP; False if it can't be.  It is the bootstrap's, not
 # adopt's: in neither LUKS_MADE nor LUKS_ORIG, so --luks-off never puts it
-# back (it would still unlock from the drive).
+# back (it would still unlock from the drive).  On KDE Linux the caller asks
+# lk_u_esp_ok first.
 lk_u_first_off() {
     local f=$LK_U_ESP/$LK_U_FIRST_REL
     [[ -e $f ]] || return 0
@@ -2070,11 +2078,10 @@ lk_kdelinux() {
         fi
         ruuid=$uuid
     done <<<"$vols"
-    ls "$LK_U_ESP/loader" >/dev/null 2>&1    # gpt-auto's automount
     if [[ -n $ruuid ]]; then
         if lk_secure_boot; then unhandled+=("Secure Boot is on, and systemd-stub loads only signed addons: the drive's key can't reach the initrd")
         elif ! command -v ukify >/dev/null || [[ ! -f $LK_U_STUB ]]; then unhandled+=("no ukify or no $LK_U_STUB to build the addon with")
-        elif [[ $(findmnt -no FSTYPE --target "$LK_U_ESP/loader" 2>/dev/null | tail -n 1) != vfat ]]; then unhandled+=("the ESP isn't mounted at $LK_U_ESP")
+        elif ! lk_u_esp_ok; then unhandled+=("the ESP isn't mounted at $LK_U_ESP")
         else
             args=$(lk_u_args "$ruuid")
             vol_list+=("root:$ruuid:U")
@@ -2098,7 +2105,13 @@ lk_kdelinux() {
         mkdir -p "$LUKS_DIR" || return 1
         lk_u_addon "$args" || return 1
     fi
-    if [[ $family != A ]]; then lk_u_first_off || return 1
+    if ! lk_u_esp_ok; then
+        if [[ $family != A ]]; then
+            lk_err "the ESP isn't mounted at $LK_U_ESP, so whether the bootstrap's one-off addon $LK_U_FIRST_REL is on it can't be seen: mount it there and run bs1-adopt again"
+            return 1
+        fi
+        lk_say "the ESP isn't mounted at $LK_U_ESP: if the bootstrap's one-off addon $LK_U_FIRST_REL is on it, the drive still opens the root"
+    elif [[ $family != A ]]; then lk_u_first_off || return 1
     elif [[ -e $LK_U_ESP/$LK_U_FIRST_REL ]]; then
         lk_say "kept $LK_U_ESP/$LK_U_FIRST_REL, the bootstrap's one-off addon: with the drive plugged in it still opens the root (if Secure Boot is off), and without it every boot asks; bs1-adopt again removes it once family U can, bs1-adopt --luks-off at once"
     fi
@@ -2116,7 +2129,17 @@ luks_adopt() {
     local disk key fstype gen family='' reason='' cmdline vols dev uuid name line k o how kf
     local vol_list=() own_list=() edits_tab=() edits_ini=() edits_bls=() unhandled=() early hooks='' files='' cd cdname fix re f own
     local xl_vols=() xl_files=() xl_dir='' xl_kind xl_rest xl_o i e n why
-    if [[ ${BS1_LUKS:-yes} == no ]]; then lk_say "skipped (BS1_LUKS=no)"; return 0; fi
+    if [[ ${BS1_LUKS:-yes} == no ]]; then
+        lk_say "skipped (BS1_LUKS=no)"
+        if declare -F is_kdelinux >/dev/null && is_kdelinux; then
+            if ! lk_u_esp_ok; then
+                lk_say "the ESP isn't mounted at $LK_U_ESP: if the bootstrap's one-off addon $LK_U_FIRST_REL is on it, the drive still opens the root"
+            elif [[ -e $LK_U_ESP/$LK_U_FIRST_REL ]]; then
+                lk_say "left $LK_U_ESP/$LK_U_FIRST_REL, the bootstrap's one-off addon: the drive still opens the root, no record says so, and a backup has it; bs1-adopt --luks-off removes it"
+            fi
+        fi
+        return 0
+    fi
     disk=$(internal_disk) || { lk_err "no single disk has serial $INTERNAL_SERIAL"; return 1; }
     LK_DISK=$disk
     if [[ $OSTYPE == freebsd* ]]; then
@@ -3834,13 +3857,16 @@ luks_off() {
     # unlocking) with no record or made-list left to say so.  Also with no
     # record, if LUKS_MADE or LUKS_ORIG names the addon (an adopt cut short
     # before its record): family U's still, so no initramfs to remake.
+    # Any KDE Linux at all: the bootstrap's one-off addon, recorded nowhere,
+    # is hidden the same way.
     if [[ $(lk_rec_field family) == U ]]; then gen=addon; fi
     uaddon=$LK_U_ESP/$LK_U_ADDON_REL
     if [[ $gen == addon ]] || grep -qxF "$uaddon" "$LUKS_MADE" 2>/dev/null || [[ -e $(lk_orig_name "$uaddon") ]]; then
         gen=addon
-        ls "$LK_U_ESP/loader" >/dev/null 2>&1    # gpt-auto's automount
-        if [[ $(findmnt -no FSTYPE --target "$LK_U_ESP/loader" 2>/dev/null | tail -n 1) != vfat ]]; then
-            lk_err "the ESP isn't mounted at $LK_U_ESP, so its addon $uaddon can't be seen: mount it there and run bs1-adopt --luks-off again; nothing changed"
+    fi
+    if [[ $gen == addon ]] || { declare -F is_kdelinux >/dev/null && is_kdelinux; }; then
+        if ! lk_u_esp_ok; then
+            lk_err "the ESP isn't mounted at $LK_U_ESP, so an addon on it ($LK_U_ADDON_REL, $LK_U_FIRST_REL) can't be seen: mount it there and run bs1-adopt --luks-off again; nothing changed"
             return 1
         fi
     fi

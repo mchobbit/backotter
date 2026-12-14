@@ -625,8 +625,8 @@ class TestLuks(Tmp):
         text = (BS1 / "bs1-luks").read_text()
         lib = "\n".join(re.findall(r"(?m)^lk_(?:u32|u16|pending|remade|orig_name)\(\) \{.*\}$", text)) + "\n" + bash_functions(
             BS1 / "bs1-luks", "lk_save", "lk_mark_pending", "lk_put", "lk_record",
-            "lk_pe_section", "lk_tpm2_token", "lk_u_args", "lk_secure_boot", "lk_u_addon", "lk_u_first_off", "lk_is_root_dev",
-            "lk_kdelinux", "lk_rec_field", "luks_off")
+            "lk_pe_section", "lk_tpm2_token", "lk_u_args", "lk_secure_boot", "lk_u_addon", "lk_u_esp_ok", "lk_u_first_off", "lk_is_root_dev",
+            "lk_kdelinux", "lk_rec_field", "luks_adopt", "luks_off")
         d = self.t / "luks"
         script = (f"set -uo pipefail\nLUKS_DIR={d}\nLUKS_ORIG={d}/orig\nLUKS_MADE={d}/made\nLUKS_REC={d}/luks-unlock\n"
                   f"BACKUP_LABEL=BKOBACKUPA\nLUKS_WAIT=30\nLK_CHANGED=0\nLK_PATH=/backshot1/keys/disk-passphrase\n"
@@ -848,6 +848,56 @@ class TestLuks(Tmp):
         r, rec, _ = self.run_u(form="name", tokens=("systemd-tpm2",), first=True)
         self.assertIn("family=own", rec)
         self.assertFalse(self.first_addon.exists())
+
+    @unittest.skipUnless(BASH44, "bs1-luks needs bash 4.4 or newer")
+    def test_first_boot_addon_esp_not_mounted(self):
+        # The ESP not at LK_U_ESP hides the one-off addon (here still to be
+        # seen, so a removal would show): never taken for an absent one.
+        kde, unmounted = "is_kdelinux() { true; }\n", "findmnt() { echo autofs; }\n"
+        # --luks-off after family A, and before any adopt.
+        for drop in ("", "command rm -rf $LUKS_DIR; "):
+            with self.subTest(drop=drop):
+                r, _, _ = self.run_u(form="name", secure=True, first=True, pre=kde,
+                                     then=f"echo OFF; {drop}{unmounted}luks_off; echo rc=$?\n")
+                off = r.stdout.split("OFF\n")[1]
+                self.assertIn("rc=1", off, r.stdout + r.stderr)
+                self.assertIn("the ESP isn't mounted at", off)
+                self.assertNotIn("nothing to put back", off)
+                self.assertTrue(self.first_addon.exists())
+                self.assertEqual((self.t / "luks/luks-unlock").exists(), not drop)
+        # Not KDE Linux, no family U: --luks-off asks nothing of /boot.
+        r, _, _ = self.run_u(form="name", secure=True, pre="is_kdelinux() { false; }\n", then=f"{unmounted}luks_off; echo rc=$?\n")
+        self.assertIn("rc=0", r.stdout, r.stdout + r.stderr)
+        # Adopt, family A: said, in the record's reason or not.
+        r, rec, _ = self.run_u(form="name", secure=True, first=True, pre=unmounted)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("family=A", rec)
+        self.assertIn("if the bootstrap's one-off addon", r.stdout)
+        self.assertNotIn("kept ", r.stdout)
+        # own: stops, before its record.
+        shutil.rmtree(self.t / "luks")
+        (self.t / "SecureBoot").unlink()
+        r, rec, _ = self.run_u(form="name", tokens=("systemd-tpm2",), first=True, pre=unmounted)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("ERR: the ESP isn't mounted at", r.stdout)
+        self.assertEqual(rec, "")
+        self.assertTrue(self.first_addon.exists())
+
+    @unittest.skipUnless(BASH44, "bs1-luks needs bash 4.4 or newer")
+    def test_first_boot_addon_luks_step_skipped(self):
+        # BS1_LUKS=no: nothing changes, but the one-off addon is named.
+        skip = "echo SKIP; BS1_LUKS=no; luks_adopt; echo rc=$?\n"
+        for kde, first, pre, want in (("true", True, "", f"left {self.first_addon}"), ("true", False, "", ""),
+                                      ("true", True, "findmnt() { echo autofs; }\n", "the ESP isn't mounted at"),
+                                      ("false", True, "", "")):
+            with self.subTest(kde=kde, first=first, pre=pre):
+                self.first_addon.unlink(missing_ok=True)
+                r, _, _ = self.run_u(form="name", secure=True, first=first, pre=f"is_kdelinux() {{ {kde}; }}\n{pre}", then=skip)
+                said = r.stdout.split("SKIP\n")[1].splitlines()
+                self.assertEqual((said[0], said[-1]), ("luks: skipped (BS1_LUKS=no)", "rc=0"), r.stdout + r.stderr)
+                self.assertEqual(len(said), 3 if want else 2, said)
+                self.assertIn(want, said[1])
+                self.assertEqual(self.first_addon.exists(), first)
 
     def test_first_boot_addon_is_the_bootstraps(self):
         # One name and one command line in the two scripts.

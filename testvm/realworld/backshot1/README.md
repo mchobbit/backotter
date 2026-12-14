@@ -1879,7 +1879,9 @@ the raw partitions, and:
   at: `kdelinux-bootstrap.sh --unlock-from LABEL` leaves a one-off addon with
   the same command line, `bs1-firstboot.addon.efi`; bs1-adopt removes it once
   its own is on the ESP (family U, or own), `--luks-off` too, and family A
-  keeps it, saying so (without it every boot would ask).
+  keeps it, saying so (without it every boot would ask).  With `BS1_LUKS=no`
+  it stays, named.  If the ESP isn't mounted at `/boot`, the file can't be
+  seen: own and `--luks-off` stop there, changing nothing.
 
 ## Raw volumes: Nobara's nobara_reserve
 

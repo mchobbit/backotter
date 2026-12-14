@@ -556,6 +556,32 @@ class TestRun(Base):
         self.assertEqual(sum(1 for c in self.calls("x13", "phase2") if "u-1" in c["args"]), 1)
         self.assert_no_driver_errors()
 
+    def test_stop_while_the_next_row_waits_for_a_system_keeps_it_queued(self):
+        rows = self.rows([lib("lib-x1", "x13", "x-1", X13), lib("lib-x2", "x13", "x-2", X13)], lanes=("x13",))
+        # x-1 parks at its cycle; then where shows no system, so lib-x2 waits before it starts.
+        self.rules([{"step": "cycle", "has": "x-1", "rc": 1, "out": "backshot1: round 1 of 1 failed at phase2"},
+                    {"step": "where", "skip": 1, "out": "WHERE=none"}])
+        rid = self.start(rows)
+        wait = self.rundir / "x13" / "WAIT-USER"
+        self.wait_for(wait.exists, what="WAIT-USER")
+        st = self.state("x13")
+        self.assertIn("lib-x1", st["parked"])
+        self.assertEqual(st["queue"], ["lib-x2"])
+        self.assertIsNone(st["current"])
+        self.bs1all("stop", "x13", check=0)
+        self.wait_for(lambda: not (self.rundir / "pid").exists(), what="the driver to stop")
+        self.assertFalse((self.rundir / "ALL-DONE").exists())
+        st = self.state("x13")
+        self.assertEqual(st["queue"], ["lib-x2"])
+        self.assertIsNone(st["current"])
+        self.assertNotIn("lib-x2", st["parked"])
+        self.assertNotIn("lib-x2", st["done"])
+        self.rules([])
+        self.bs1all("resume", rid, check=0)
+        self.assertIn("passed=1 parked=1", self.wait_done())
+        self.assertTrue(self.state("x13")["done"]["lib-x2"]["complete"])
+        self.assert_no_driver_errors()
+
     def test_mybig512_label(self):
         rows = self.rows([lib("lib-m", "x13", "m-1", X13, unlock="mybig512-label"),
                           lib("lib-o", "x13", "o-1", X13)], lanes=("x13",))

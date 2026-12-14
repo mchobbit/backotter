@@ -736,12 +736,9 @@ class Lane:
                     continue
                 if not st["queue"]:
                     break
-                got = []
-                self.update(lambda s: got.append(s["queue"].pop(0)) if s["queue"] else None)
-                if not got:
-                    break
-                rid = got[0]
-                self.run_row(rid)
+                # The row stays queued until run_row makes it current in the same locked
+                # update: a stop or a kill while it waits for a system loses no row.
+                self.run_row(st["queue"][0], from_queue=True)
             self.lane_end()
         except Stopped as e:
             self.row = None
@@ -900,10 +897,15 @@ class Lane:
         self.journal(step, "PARKED", f"at {step}: {reason}; log {log}", row=rid)
 
     # -- a row
-    def run_row(self, rid, resume=None):
+    def run_row(self, rid, resume=None, from_queue=False):
+        """from_queue: rid is the queue's head; it leaves the queue only as it becomes current."""
         rows = {r["id"]: r for r in self.rows()["rows"]}
         row = rows.get(rid)
         if row is None:
+            def unqueue(s):
+                if from_queue and rid in s["queue"]:
+                    s["queue"].remove(rid)
+            self.update(unqueue)
             self.park_now(rid, "lane.start", "-", "no such row in the run's rows.json")
             return
         self.row = None
@@ -922,16 +924,26 @@ class Lane:
         else:
             self.memo = {}
             self.replay_until = None
-            st = self.st()
-            start = st["start_half"].get(rid) or row["halves"][0]
-            ctx = {"where": where, "start_half": start, "restage": bool(st.get("restage"))}
+            got = []
 
             def f(s):
+                if from_queue:
+                    if rid not in s["queue"]:
+                        return      # parked or moved by the session while the lane waited
+                    s["queue"].remove(rid)
+                start = s["start_half"].get(rid) or row["halves"][0]
+                c = {"where": where, "start_half": start, "restage": bool(s.get("restage"))}
                 s["start_half"].pop(rid, None)
                 s["restage"] = False
                 s["current"] = {"row": rid, "half": None, "step": None, "seq": 0, "since": now(),
-                                "running": False, "memo": {}, "ctx": ctx}
+                                "running": False, "memo": {}, "ctx": c}
+                got.append(c)
             self.update(f)
+            if not got:
+                self.row = None
+                return
+            ctx = got[0]
+            start = ctx["start_half"]
             if self.dry:
                 self.say(f"  {rid}: {row['os']} ({row['kind']}, {row['mode']}, unlock {row['unlock']}, "
                          f"halves {','.join(row['halves'][row['halves'].index(start):])}, est. {row['est_min']} min)")

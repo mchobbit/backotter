@@ -2240,6 +2240,59 @@ fn vanilla_guest() {
     );
 }
 
+/// vos-b, the root not running, mounted elsewhere when dumped (at /mnt,
+/// which is /var/mnt on Vanilla): load still mounts it at /part-future, so the
+/// backup's tree must have it there, or the plan must refuse.
+#[test]
+fn vanilla_future_root_mounted_elsewhere() {
+    use crate::load::{Stage, commands::Cmd};
+    let at = "/var/mnt";
+    let t = vanilla_tree(true);
+    let mounts = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+    t.file("/proc/self/mountinfo", format!("{mounts}31 27 0:38 / {at} rw,relatime shared:6 - btrfs /dev/mapper/vos--root-root--b rw,space_cache=v2,subvolid=5,subvol=/\n"));
+    // What vos-b holds, seen at that mount.
+    let b_tree = "/run/bko-holt/abroot-vos-b";
+    for f in [
+        "/abimage.abr".to_string(),
+        format!("/usr/lib/modules/{VANILLA_KB}/modules.dep"),
+    ] {
+        let c = std::fs::read(t.p(&format!("{b_tree}{f}"))).unwrap();
+        t.file(&format!("{at}{f}"), c);
+    }
+    let r = vanilla_runner()
+        .with(&format!("btrfs subvolume list -a -p -u -q {at}"), "")
+        .with(
+            &format!("btrfs subvolume get-default {at}"),
+            "ID 5 (FS_TREE)\n",
+        )
+        .with(&format!("btrfs subvolume list -a -r {at}"), "")
+        .with(&format!("btrfs property get -t s {at}"), "ro=false\n")
+        .with(&format!("btrfs property get -t i {at}"), "");
+    let v = run(&t, true, r);
+    let b = vanilla_plan(&v, &[]);
+    let mount: String = b.stage(Stage::Mount).iter().map(Cmd::shell).collect();
+    assert!(
+        mount.contains(
+            "mount -t btrfs -o defaults /dev/mapper/vos--root-root--b /mnt/bko-target/part-future\n"
+        ),
+        "{mount}"
+    );
+    let sources: Vec<(&str, &str)> = arr(&v, &["storage", "backup_sources"])
+        .iter()
+        .map(|x| {
+            (
+                s(x, &["path"]),
+                x.get("device").and_then(Value::as_str).unwrap_or("-"),
+            )
+        })
+        .collect();
+    assert!(
+        sources.contains(&("/part-future", "dm-5")) || !b.problems.is_empty(),
+        "load mounts vos-b (dm-5) at /part-future, but the backup has it at {at} and nothing at /part-future: sources {sources:?}; no plan problem; dump warnings {:?}",
+        warning_texts(&v)
+    );
+}
+
 /// The future root's btrfs allocation profiles (V5's open finding): sysfs
 /// has /sys/fs/btrfs/UUID only while it's mounted, so `abroot::read` records
 /// them during its own read-only mount, storage.btrfs takes them, and

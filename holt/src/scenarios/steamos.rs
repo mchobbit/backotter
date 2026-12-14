@@ -768,6 +768,37 @@ fn steamos_fresh_install() {
     assert_eq!(s(&v, &["boot", "packages", "grub"]), "2:2.12-holo1");
 }
 
+/// A file kept under /mnt on the running slot (on its var, no mount there):
+/// the backup's tree has the other slot's rootfs over that directory, so the
+/// file isn't backed up, and the dump must at least say so.
+#[test]
+fn steamos_files_under_mnt_are_said() {
+    let st = Steam::default();
+    let (v, warnings) = steamos_dump_fakes(
+        st,
+        steamos_runner(st),
+        &[],
+        &[("/var/mnt/myscripts/backup.sh", "#!/bin/sh\n")],
+        &[],
+    );
+    // The tree's /var/mnt is the other slot's rootfs, not var's directory.
+    assert_eq!(s(source(&v, "/var/mnt"), &["device"]), "vda5");
+    let paths: Vec<(&str, Option<&str>)> = arr(&v, &["storage", "backup_sources"])
+        .iter()
+        .map(|x| (s(x, &["path"]), x.get("from").and_then(Value::as_str)))
+        .collect();
+    let in_a_source = paths
+        .iter()
+        .any(|(_, f)| f.is_some_and(|f| f.starts_with("/var/mnt")));
+    let said = warnings
+        .iter()
+        .any(|w| w.contains("/var/mnt") || w.contains("/mnt/") || w.contains("myscripts"));
+    assert!(
+        in_a_source || said,
+        "/mnt/myscripts/backup.sh is in no backup source (path, from): {paths:?}; and no warning names it: {warnings:?}"
+    );
+}
+
 /// The other slot not cleanly unmounted (a hard power-off mid-update):
 /// rootfs-B's log tree is replayed into a throwaway snapshot, never into
 /// rootfs-B; var-B's journal needs recovery, but its journal is on another

@@ -1441,8 +1441,9 @@ that file back, and its dracut also adds every module the restored image had.
   and both crypttab lines with the drive's key; the restored system opened
   all three volumes from the drive.
 - The bootstrap rehearsals' drive was XFS, on a hybrid-ISO disk like g3's
-  stick. So both halves have been seen, each in its own run: g3 is the first
-  with ext4 on a hybrid-ISO stick.
+  stick. So CentOS has shown both halves, each in its own run, and g3 is its
+  first with ext4 on a hybrid-ISO stick. TUXEDO unlocked from this very
+  partition (2026-12-13), by initramfs-tools, not dracut.
 
 ### The passphrase
 

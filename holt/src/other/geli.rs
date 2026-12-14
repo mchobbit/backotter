@@ -1726,6 +1726,147 @@ mod tests {
         );
     }
 
+    /// `freebsd_ufs_on_geli` with a second disk, vtbd1 (`disk`, its image):
+    /// GELI on `consumer` (all of it, or a partition), attached, with a UFS
+    /// in the provider, which fstab mounts on /data.
+    fn with_geli_data(
+        t: &crate::testutil::Tree,
+        r: crate::sys::FakeRunner,
+        disk: Vec<u8>,
+        consumer: &str,
+    ) -> crate::sys::FakeRunner {
+        let eli = format!("/dev/{consumer}.eli");
+        t.file("/dev/vtbd1", disk)
+            .file(&eli, probe::ufs::sample::image(""));
+        // The fake's ESP holds no FAT: left unmounted here, so that the plan
+        // has no problem but what the second disk brings.
+        let without_esp = |text: &str| -> String {
+            text.lines()
+                .filter(|l| !l.contains("/boot/efi"))
+                .map(|l| format!("{l}\n"))
+                .collect()
+        };
+        let fstab = without_esp(&std::fs::read_to_string(t.p("/etc/fstab")).unwrap());
+        t.file(
+            "/etc/fstab",
+            format!("{fstab}{eli}\t/data\tufs\trw\t2\t2\n"),
+        );
+        let list = format!(
+            "{GUEST_LIST}\nGeom name: {consumer}.eli\nState: ACTIVE\nFlags: AUTORESIZE\nProviders:\n1. Name: {consumer}.eli\nConsumers:\n1. Name: {consumer}\n"
+        );
+        let mount = format!(
+            "{}{eli}\t/data\tufs\trw\t2 2\n",
+            without_esp(&r.answers["mount -p"])
+        );
+        r.with("sysctl -n kern.disks", "vtbd1 vtbd0")
+            .with(
+                "diskinfo -v vtbd1",
+                "vtbd1\n\t512         \t# sectorsize\n\t4194304     \t# mediasize in bytes (4.0M)\n",
+            )
+            .with("geli list", &list)
+            .with(&format!("diskinfo {eli}"), &format!("{eli}\t4096\t131072\t32\n"))
+            .with(
+                &format!("dumpfs -m {eli}"),
+                &format!("# newfs command for {eli} ({eli})\nnewfs -O 2 -U -j -t {eli} \n"),
+            )
+            .with("mount -p", &mount)
+    }
+
+    /// The GELI metadata `geli init` leaves in the last of `bytes`.
+    fn data_metadata(bytes: u64) -> Vec<u8> {
+        probe::geli::sample::sector(7, 0x200, 22, 256, 0, bytes, 4096, 1, 3_031_038, 0)
+    }
+
+    /// Audit other-3: rc.d/geli's list is fstab's .eli lines (not swap, not
+    /// noauto) and then `geli_devices` (rc.subr's `geli_make_list`), so a
+    /// provider only fstab names is attached with its `geli_X_flags`' -k
+    /// too: the dump records that key file, and load sets it.
+    #[test]
+    fn key_files_of_a_provider_only_fstab_lists() {
+        let (t, r) = freebsd_ufs_on_geli();
+        t.file("/etc/rc.conf", "geli_vtbd1p1_flags=\"-k /root/data.key\"\n");
+        let mut disk = one_part_disk("", None);
+        disk[8150 * 512..8151 * 512].copy_from_slice(&data_metadata(8111 * 512));
+        let r = with_geli_data(&t, r, disk, "vtbd1p1");
+        let (v, b, lines) = freebsd::tests::dump_and_plan(&t, r);
+        let g = v
+            .at(&["storage", "disks", "1", "partitions", "0", "geli"])
+            .unwrap();
+        // The fixture: attached, its UFS read.
+        assert_eq!(g.get("attached"), Some(&Value::Bool(true)));
+        assert_eq!(
+            g.at(&["content", "type"]).and_then(Value::as_str),
+            Some("ufs")
+        );
+        let setkey: Vec<&String> = lines.iter().filter(|l| l.contains("geli setkey")).collect();
+        assert!(
+            g.get("keyfiles") == Some(&Value::from(vec!["/root/data.key"]))
+                && setkey
+                    .iter()
+                    .any(|l| l.contains("-K /mnt/bko-target/root/data.key")),
+            "rc.d/geli attaches vtbd1p1 with -k /root/data.key, but the dump says keyed_by {:?}, keyfiles {:?}, and load sets {setkey:?}; plan problems {:?}",
+            g.get("keyed_by"),
+            g.get("keyfiles"),
+            b.problems
+        );
+    }
+
+    /// Audit other-5: GELI on a whole disk (the handbook's `geli init
+    /// /dev/ada1`; `newfs /dev/ada1.eli`) is recorded as a partition's is, so
+    /// load makes the file system inside it, mounts that and sets the key
+    /// file back.
+    #[test]
+    fn geli_on_a_whole_disk_is_recorded_and_remade() {
+        let (t, r) = freebsd_ufs_on_geli();
+        t.file(
+            "/etc/rc.conf",
+            "geli_devices=\"vtbd1\"\ngeli_vtbd1_flags=\"-k /root/ada1.key\"\n",
+        );
+        let mut disk = vec![0u8; 8192 * 512];
+        disk[8191 * 512..].copy_from_slice(&data_metadata(8192 * 512));
+        let r = with_geli_data(&t, r, disk, "vtbd1");
+        let (v, b, lines) = freebsd::tests::dump_and_plan(&t, r);
+        // The fixture: the disk is GELI's, with no partition table.
+        assert_eq!(
+            v.at(&["storage", "disks", "1", "content", "type"])
+                .and_then(Value::as_str),
+            Some("geli")
+        );
+        let has = |stage: &str, words: &[&str]| {
+            lines
+                .iter()
+                .any(|l| l.starts_with(stage) && words.iter().all(|w| l.contains(w)))
+        };
+        let missing: Vec<&str> = [
+            (
+                "the disk's geli record",
+                v.at(&["storage", "disks", "1", "geli"]).is_some(),
+            ),
+            (
+                "newfs on the provider",
+                has("Format: newfs ", &["/dev/vtbd5.eli"]),
+            ),
+            (
+                "/data mounted from the provider",
+                has("Mount: ", &["/dev/vtbd5.eli", "/mnt/bko-target/data"]),
+            ),
+            (
+                "the key file set back",
+                has("Boot: geli setkey", &["-K /mnt/bko-target/root/ada1.key"]),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(what, there)| (!there).then_some(what))
+        .collect();
+        let on_disk: Vec<&String> = lines.iter().filter(|l| l.contains("vtbd5")).collect();
+        assert!(
+            missing.is_empty(),
+            "GELI on the whole of vtbd1 lacks {missing:?}; plan problems {:?}, notes {:?}, commands on the new disk {on_disk:#?}",
+            b.problems,
+            b.notes
+        );
+    }
+
     #[test]
     fn resolve_eli_names() {
         let (t, r) = freebsd_ufs_on_geli();

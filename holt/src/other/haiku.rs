@@ -495,4 +495,104 @@ mod tests {
             assert_eq!(m("1", "size_bytes"), None);
         }
     }
+
+    /// Audit other-6: an unmounted ESP too big to keep (over `ESP_IMAGE_MAX`
+    /// of files, or over 4 GiB) is said, by the dump or by load's plan,
+    /// which otherwise formats it empty and reports success.
+    #[test]
+    fn an_esp_too_big_to_image_is_said() {
+        use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
+        use crate::parttable::build::mbr_entry;
+        let os = crate::osrel::parse("ID=haiku\n");
+        let mut silent = Vec::new();
+        // 70 MiB, every sector in use; and 5 GiB, sparse but for its FAT.
+        for (sectors, filled) in [(143_360u32, true), (10_485_760, false)] {
+            let fat = crate::probe::fat::sample::fat32(sectors, 0x1a2b_3c4d, "EFI");
+            let end = 4096 * 512 + fat.len();
+            let mut img = vec![
+                0u8;
+                if filled {
+                    (4096 + sectors) as usize * 512
+                } else {
+                    end
+                }
+            ];
+            mbr_entry(&mut img[..512], 0, 0x80, 0xeb, 2048, 2048);
+            mbr_entry(&mut img[..512], 1, 0, 0xef, 4096, sectors);
+            img[510] = 0x55;
+            img[511] = 0xaa;
+            let bfs = crate::probe::bfs::sample::image("Haiku");
+            img[2048 * 512..2048 * 512 + bfs.len()].copy_from_slice(&bfs);
+            img[4096 * 512..end].copy_from_slice(&fat);
+            img[end..].fill(0xa5);
+            let t = crate::testutil::Tree::new("haiku-big-esp");
+            t.file("/dev/disk/scsi/2/0/0/raw", img);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(t.p("/dev/disk/scsi/2/0/0/raw"))
+                .unwrap()
+                .set_len(u64::from(4096 + sectors) * 512)
+                .unwrap();
+            let df = "Volume\n Type Total Free Flags Used% Device\n/boot\n bfs 1.0 MiB 0.5 MiB QAM-P-W 50% /dev/disk/scsi/2/0/0/0\n";
+            let boot = "   Mounted at: /boot\n   Block Size:    2.0 KiB (2048 byte)\n Total Blocks:    1.0 MiB (512 blocks)\n  Free Blocks:    0.5 MiB (256 blocks)\n";
+            let sys = Sys::new(
+                t.root(),
+                Box::new(
+                    crate::sys::FakeRunner::default()
+                        .with("df", df)
+                        .with("df /boot", boot),
+                ),
+                true,
+            );
+            let v = report(&sys, Family::Haiku, Some(&os), "2026-12-14T00:00:00Z");
+            let esp = v.at(&["storage", "disks", "0", "partitions", "1"]).unwrap();
+            // The fixture: a FAT ESP, mounted nowhere.
+            assert_eq!(
+                esp.at(&["content", "type"]).and_then(Value::as_str),
+                Some("vfat")
+            );
+            assert_eq!(
+                esp.get("mounted_at"),
+                Some(&Value::from(Vec::<String>::new()))
+            );
+            let l = Layout::from_json(v.clone()).unwrap();
+            let Ok(Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
+                unreachable!()
+            };
+            let b = commands::build(
+                &l,
+                &o,
+                &Mapping {
+                    pairs: vec![(l.disks[0].name.clone(), "sdq".into())],
+                    ..Mapping::default()
+                },
+            );
+            let warnings: Vec<String> = v
+                .get("warnings")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|w| w.as_str().map(str::to_string))
+                .collect();
+            let said = warnings.iter().chain(&b.problems).any(|w| {
+                w.contains("ESP") || w.contains("scsi_2_0_0_1") || w.contains("/scsi/2/0/0/1")
+            });
+            if esp.get("esp_image").is_none() && !said {
+                let format: Vec<String> = b
+                    .stage(Stage::Format)
+                    .iter()
+                    .filter(|c| !c.is_note() && c.argv.join(" ").contains("/sdq/1"))
+                    .map(|c| c.argv.join(" "))
+                    .collect();
+                silent.push(format!(
+                    "{} MiB ESP: esp_image_too_big {:?}, dump warnings {warnings:?}, plan problems {:?}, notes {:?}, format {format:?}",
+                    sectors / 2048,
+                    esp.get("esp_image_too_big"),
+                    b.problems,
+                    b.notes
+                ));
+            }
+        }
+        assert!(silent.is_empty(), "{silent:#?}");
+    }
 }

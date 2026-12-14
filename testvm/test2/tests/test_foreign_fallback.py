@@ -1,7 +1,7 @@
 """make-foreign-fallback.sh (testvm: a private dual-boot-like guest whose
 ESP's fallback loader is Debian's, from an Ubuntu guest): what it refuses,
 its NVRAM entry to the byte (ubuntu24-uefi's own, as shim's fallback wrote it
-and bko-holt dump read it: holt/tests/corpus), and both cases made from a
+and bko-holt dump read it: holt/tests/corpus), and the cases made from a
 fake guest, with the disk, the mount and the NVRAM tools faked: the ESP
 each leaves, the base untouched, nothing left behind by a failure.  No root,
 no disk, no VM."""
@@ -33,7 +33,8 @@ FAKES = {
                  "PART_ENTRY_NUMBER=1\\nPART_ENTRY_OFFSET=2048\\nPART_ENTRY_SIZE=1562624\\n'",
     "bin/virt-fw-vars": r"""case $3 in
 --set-json) cp "$4" "$6"; cp "$4" "$STATE/vars.json" ;;
---print) echo 'Boot0000            : boot entry: title="Ubuntu" devpath=Partition(nr=1)/FilePath(\EFI\ubuntu\shimx64.efi)' ;;
+--print) n=0; for d in ${PRINT:-ubuntu}; do
+    printf 'Boot%04d            : boot entry: title="x" devpath=Partition(nr=1)/FilePath(\\EFI\\%s\\shimx64.efi)\n' "$n" "$d"; n=$((n + 1)); done ;;
 esac""",
     "vm-mount": 'cp -R "$TREE/." "$2/"; touch "$2/.mounted"',
     "vm-umount": 'rm "$1/.mounted"; rm -rf "$STATE/result"; mkdir "$STATE/result"; cp -R "$1/." "$STATE/result/"; rm -rf "$1"; mkdir "$1"',
@@ -104,8 +105,8 @@ class Refusals(Fake):
             ((), "usage:"),
             (("--case", "nvram", "ubuntu24-ffb", self.base), "usage:"),
             (("--what", "x", "a", "b", "c"), "usage:"),
-            (("ubuntu24-ffb", self.base, self.out), "--case is nvram or fallback"),
-            (("--case", "both", "ubuntu24-ffb", self.base, self.out), "--case is nvram or fallback"),
+            (("ubuntu24-ffb", self.base, self.out), "--case is nvram, fallback or other"),
+            (("--case", "both", "ubuntu24-ffb", self.base, self.out), "--case is nvram, fallback or other"),
             (("--case", "nvram", "debian13-ffb", self.base, self.out), "NAME is ubuntu"),
             (("--case", "nvram", "ubuntu26-arm64", self.base, self.out), "NAME is ubuntu"),
             (("--case", "nvram", "ubuntu24-uefi", self.base, self.out), "NAME is the base guest's"),
@@ -167,6 +168,34 @@ class Made(Fake):
         self.assertFalse((self.out / "uefi-vars.fd").exists())
         self.assertEqual((self.base / "vm-run-options").read_text(), "--uefi\n")
         self.assertEqual((self.base / "ubuntu24-uefi.qcow2").read_text(), "disk")
+
+    def test_other(self):
+        r = self.make("other", PRINT="debian ubuntu")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        esp = self.esp()
+        # Debian's loader leads to this disk's system; the rest is nvram's.
+        self.assertEqual(esp["debian/grub.cfg"], STUB)
+        self.assertEqual(esp["BOOT/BOOTX64.EFI"], esp["debian/shimx64.efi"])
+        self.assertEqual({k for k in esp if k.startswith("BOOT/")},
+                         {"BOOT/BOOTX64.EFI", "BOOT/grubx64.efi", "BOOT/mmx64.efi", "BOOT/fbx64.efi"})
+        self.assertEqual((esp["ubuntu/shimx64.efi"], esp["ubuntu/grub.cfg"]), ("ushim", STUB))
+        self.assertEqual((self.out / "vm-run-options").read_text(), "--uefi --no-secure-boot --guest-vars uefi-vars.fd\n")
+        self.assertTrue((self.out / "uefi-vars.fd").exists())
+        # Debian's entry first, then Ubuntu's as shim's fallback makes it; both on the same partition.
+        got = {v["name"]: v["data"] for v in json.loads((self.state / "vars.json").read_text())["variables"]}
+        self.assertEqual(set(got), {"Boot0000", "Boot0001", "BootOrder"})
+        self.assertEqual(got["BootOrder"], "00000100")
+        ubuntu = next(e for e in json.loads(CORPUS.read_text())["boot"]["efi"]["entries"] if e["file"])["load_option_hex"]
+        self.assertEqual(got["Boot0001"], ubuntu)
+        # (The two names are as long as each other, so only they differ.)
+        debian = bytes.fromhex(ubuntu).replace("Ubuntu".encode("utf-16-le"), "debian".encode("utf-16-le"))
+        self.assertEqual(got["Boot0000"], debian.replace("ubuntu".encode("utf-16-le"), "debian".encode("utf-16-le")).hex())
+
+    def test_other_needs_both_entries_in_the_store(self):
+        r = self.make("other", PRINT="ubuntu")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("no entry for EFI/debian", r.stderr)
+        self.assertEqual(list(self.out.parent.iterdir()), [])
 
     def test_a_failure_leaves_nothing(self):
         for what in ("convert", "grub", "fallback"):

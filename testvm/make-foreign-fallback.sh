@@ -4,9 +4,11 @@
 # farm, which is only read: the disk of a dual boot with Debian, for
 # HoltTest1 (holttest1d/ht1.sh) of what bko-holt load's grub-install does to
 # that fallback.  Ubuntu's grub-install writes the fallback path by default;
-# load must leave another system's as restored (--no-extra-removable).
+# load must leave another system's as restored (--no-extra-removable).  And
+# (case other) of the directory load writes GRUB into when the guest was
+# started through that other system's boot entry.
 #
-# Usage: ./make-foreign-fallback.sh --case nvram|fallback [--debian DIR] NAME BASE_DIR WORK_DIR
+# Usage: ./make-foreign-fallback.sh --case nvram|fallback|other [--debian DIR] NAME BASE_DIR WORK_DIR
 #   e.g. ./make-foreign-fallback.sh --case nvram ubuntu24-ffb-nvram \
 #            ~/backotter-work/vms/ubuntu24-uefi /bkoscratch/gfb-wt/vms/ubuntu24-ffb-nvram
 #
@@ -45,50 +47,69 @@
 #             writes a boot entry for each EFI/*/BOOTX64.CSV, Ubuntu's too
 #             (the base guests have theirs from that, and so does a dump of
 #             them), and there would be an entry after all.
-# Both with Secure Boot off: ht1.sh boots on a guest's own store only so, and
+#   other     Ubuntu started from Debian's GRUB menu: uefi-vars.fd, made as
+#             nvram's, has Boot0000 "debian" for \EFI\debian\shimx64.efi
+#             and Boot0001 "Ubuntu" for \EFI\ubuntu\shimx64.efi, BootOrder
+#             0000,0001.  The firmware starts Debian's shim and GRUB, whose
+#             EFI/debian/grub.cfg is fallback's copy of EFI/ubuntu's, so it
+#             leads to this disk's system, and BootCurrent is Debian's.  load
+#             must write GRUB into EFI/ubuntu and leave EFI/debian as
+#             restored.  EFI/BOOT is nvram's, fbx64.efi too: shim looks for
+#             it only when started from EFI/BOOT, which neither entry does.
+#             ht1.sh takes any entry on a disk as the source's own, so read
+#             its "source booted through" line: it must name EFI/debian
+#             (with EFI/debian broken the firmware goes on to Boot0001).  It
+#             boots the restored disk on a new copy of this store, so through
+#             EFI/debian again: that doesn't try EFI/ubuntu's loader.
+# All with Secure Boot off: ht1.sh boots on a guest's own store only so, and
 # Debian's GRUB behind Debian's shim refuses Ubuntu's kernel under it.
 #
 # Results, in WORK_DIR: NAME.qcow2 (a standalone copy, compressed: the base
 # may be updated or collected meanwhile), id_ed25519 and .pub, root-password,
-# vm-run-options, uefi-vars.fd (nvram only), esp-before.txt and esp.txt (the
-# SHA-256 of each file under EFI/, before and after) and made.txt (what it
-# was made from).  It is not a farm guest: not published, not registered, not
+# vm-run-options, uefi-vars.fd (not fallback's), esp-before.txt and esp.txt
+# (the SHA-256 of each file under EFI/, before and after) and made.txt (what
+# it was made from).  It is not a farm guest: not published, not registered, not
 # updated.  ht1.sh finds it by a link ~/backotter-work/vms/NAME, to be
 # removed after the runs.
 #
 # Runs as an ordinary user, with sudo -n for vm-mount, vm-umount and the
 # mounted ESP.  It boots nothing.  Room: about 2 GB in WORK_DIR's parent.
-# Needs: qemu-img, sudo, findmnt, blkid, python3; nvram also virt-fw-vars
-# and OVMF's OVMF_VARS_4M.fd (OVMF_VARS names another).
+# Needs: qemu-img, sudo, findmnt, blkid, python3; nvram and other also
+# virt-fw-vars and OVMF's OVMF_VARS_4M.fd (OVMF_VARS names another).
 
 set -euo pipefail
 export PATH=$PATH:/usr/sbin:/sbin
 
 here=$(dirname "$(realpath "$0")")
 die() { echo "make-foreign-fallback: $*" >&2; exit 1; }
-usage() { die "usage: $0 --case nvram|fallback [--debian DIR] NAME BASE_DIR WORK_DIR"; }
+usage() { die "usage: $0 --case nvram|fallback|other [--debian DIR] NAME BASE_DIR WORK_DIR"; }
 
 OVMF_VARS=${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}
 # The other system's root, on no disk here (case nvram).
 OTHER_UUID=0deb1a00-0000-4000-8000-00000000d13b
 
-# boot_vars NUMBER START SECTORS PARTUUID: virt-fw-vars --set-json's input,
-# Boot0000 "Ubuntu" for \EFI\ubuntu\shimx64.efi on that GPT partition, and a
-# BootOrder of it alone.  (EFI_LOAD_OPTION: attributes, the device path's
-# length, the description, the path: a hard drive node, a file path node, the
-# end node.)
+# boot_vars NUMBER START SECTORS PARTUUID TITLE=DIR...: virt-fw-vars
+# --set-json's input, from Boot0000 on an entry TITLE for
+# \EFI\DIR\shimx64.efi on that GPT partition for each TITLE=DIR, and a
+# BootOrder of them in that order.  (EFI_LOAD_OPTION: attributes, the device
+# path's length, the description, the path: a hard drive node, a file path
+# node, the end node.)
 boot_vars() {
     python3 -I - "$@" <<'PY'
 import json, struct, sys, uuid
 number, start, sectors = (int(x) for x in sys.argv[1:4])
 hd = struct.pack("<BBHIQQ", 4, 1, 42, number, start, sectors) + uuid.UUID(sys.argv[4]).bytes_le + b"\x02\x02"
-name = "\\EFI\\ubuntu\\shimx64.efi\0".encode("utf-16-le")
-path = hd + struct.pack("<BBH", 4, 4, 4 + len(name)) + name + b"\x7f\xff\x04\x00"
-option = struct.pack("<IH", 1, len(path)) + "Ubuntu\0".encode("utf-16-le") + path
 guid = "8be4df61-93ca-11d2-aa0d-00e098032b8c"   # EFI_GLOBAL_VARIABLE
-print(json.dumps({"version": 2, "variables": [
-    {"name": "Boot0000", "guid": guid, "attr": 7, "data": option.hex()},
-    {"name": "BootOrder", "guid": guid, "attr": 7, "data": "0000"}]}))
+variables, order = [], b""
+for i, entry in enumerate(sys.argv[5:]):
+    title, _, folder = entry.partition("=")
+    name = f"\\EFI\\{folder}\\shimx64.efi\0".encode("utf-16-le")
+    path = hd + struct.pack("<BBH", 4, 4, 4 + len(name)) + name + b"\x7f\xff\x04\x00"
+    option = struct.pack("<IH", 1, len(path)) + f"{title}\0".encode("utf-16-le") + path
+    variables.append({"name": f"Boot{i:04X}", "guid": guid, "attr": 7, "data": option.hex()})
+    order += struct.pack("<H", i)
+variables.append({"name": "BootOrder", "guid": guid, "attr": 7, "data": order.hex()})
+print(json.dumps({"version": 2, "variables": variables}))
 PY
 }
 
@@ -103,7 +124,13 @@ while [[ ${1:-} == --* ]]; do
     shift 2
 done
 [[ $# -eq 3 ]] || usage
-[[ $case_ == nvram || $case_ == fallback ]] || die "--case is nvram or fallback, not '$case_'"
+# The store's boot entries, TITLE=DIR, first to last (none: no store).
+case $case_ in
+    nvram) entries=(Ubuntu=ubuntu) ;;
+    fallback) entries=() ;;
+    other) entries=(debian=debian Ubuntu=ubuntu) ;;
+    *) die "--case is nvram, fallback or other, not '$case_'" ;;
+esac
 name=$1
 [[ $name =~ ^ubuntu[a-z0-9-]*[a-z0-9]$ && $name != *-arm64 ]] || die "NAME is ubuntu..., lower case, digits and dashes, not -arm64: not '$name'"
 [[ -d $2 ]] || die "no such guest directory: $2"
@@ -133,7 +160,7 @@ if ! grep -qaF 'grub.debian,' "$grubs" || ! grep -qaF /EFI/debian "$grubs"; then
     die "$grubs isn't Debian's GRUB (no grub.debian in its SBAT, or no /EFI/debian prefix)"
 fi
 need=(qemu-img sudo findmnt blkid python3)
-if [[ $case_ == nvram ]]; then
+if ((${#entries[@]})); then
     need+=(virt-fw-vars)
     [[ -f $OVMF_VARS ]] || die "no $OVMF_VARS (the ovmf package)"
 fi
@@ -187,7 +214,7 @@ echo "EFI/debian, and Debian's shim and GRUB at the fallback path (case $case_)"
 stub=$(sudo -n cat "$efi/ubuntu/grub.cfg")
 uuid=$(sed -nE 's/^search\.fs_uuid ([0-9a-fA-F-]+) root( .*)?$/\1/p' <<<"$stub")
 [[ $uuid =~ ^[0-9a-fA-F-]+$ ]] || die "$base's EFI/ubuntu/grub.cfg isn't grub-install's three lines: $stub"
-[[ $case_ == fallback ]] || stub=${stub//"$uuid"/$OTHER_UUID}
+[[ $case_ != nvram ]] || stub=${stub//"$uuid"/$OTHER_UUID}
 printf '%s\n' "$stub" >"$part/grub.cfg"
 put() { sudo -n cp -- "$1" "$efi/$2"; }
 sudo -n mkdir "$efi/debian"
@@ -208,23 +235,25 @@ sudo -n cmp -s "$efi/BOOT/BOOTX64.EFI" "$efi/debian/shimx64.efi" || die "the fal
 ! sudo -n cmp -s "$efi/BOOT/BOOTX64.EFI" "$efi/ubuntu/shimx64.efi" || die "Debian's shim and Ubuntu's are the same file"
 cmp -s <(grep ' EFI/ubuntu/' "$part/esp-before.txt") <(grep ' EFI/ubuntu/' "$part/esp.txt") || die "EFI/ubuntu changed"
 
-if [[ $case_ == nvram ]]; then
+if ((${#entries[@]})); then
     facts=$(sudo -n blkid -p -o export "$dev") || die "blkid can't read $dev"
     fact() { sed -n "s/^PART_ENTRY_$1=//p" <<<"$facts"; }
     [[ $(fact SCHEME) == gpt ]] || die "$base's ESP isn't on a GPT disk"
-    boot_vars "$(fact NUMBER)" "$(fact OFFSET)" "$(fact SIZE)" "$(fact UUID)" >"$part/vars.json" || die "no boot entry made from: $facts"
+    boot_vars "$(fact NUMBER)" "$(fact OFFSET)" "$(fact SIZE)" "$(fact UUID)" "${entries[@]}" >"$part/vars.json" || die "no boot entry made from: $facts"
     virt-fw-vars -i "$OVMF_VARS" --set-json "$part/vars.json" -o "$part/uefi-vars.fd" >/dev/null 2>&1 || die "virt-fw-vars --set-json failed"
     rm "$part/vars.json"
     # ht1.sh's own test of a store with an entry on a disk (GV_ENTRY).
-    virt-fw-vars -i "$part/uefi-vars.fd" --print 2>/dev/null | grep -E '^Boot[0-9A-F]{4} .*devpath=Partition\(' | grep -qiF 'ubuntu\shimx64.efi' ||
-        die "uefi-vars.fd has no entry for EFI/ubuntu (virt-fw-vars --print)"
+    printed=$(virt-fw-vars -i "$part/uefi-vars.fd" --print 2>/dev/null | grep -E '^Boot[0-9A-F]{4} .*devpath=Partition\(') || :
+    for e in "${entries[@]}"; do
+        grep -qiF "${e#*=}\\shimx64.efi" <<<"$printed" || die "uefi-vars.fd has no entry for EFI/${e#*=} (virt-fw-vars --print)"
+    done
 fi
 
 sudo -n "$here/vm-umount" "$mp" >/dev/null || die "vm-umount of the copy failed"
 rmdir "$mp"
 qemu-img check -q "$disk" || die "the copy's qcow2 isn't clean"
 [[ " ${opts[*]} " == *" --no-secure-boot "* ]] || opts+=(--no-secure-boot)
-[[ $case_ == fallback ]] || opts+=(--guest-vars uefi-vars.fd)
+((${#entries[@]} == 0)) || opts+=(--guest-vars uefi-vars.fd)
 echo "${opts[*]}" >"$part/vm-run-options"
 {
     echo "$name: case $case_, $(date -u +%FT%TZ), by make-foreign-fallback.sh"

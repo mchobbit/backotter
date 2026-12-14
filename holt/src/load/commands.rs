@@ -10991,19 +10991,35 @@ fn lilo_hex(h: &str) -> bool {
 /// one kernel and 253 under another, as other such drivers load first.
 const DYNAMIC_BLOCK_MAJORS: std::ops::RangeInclusive<u64> = 240..=254;
 
+/// BLOCK_EXT_MAJOR (include/linux/major.h): the extended block major,
+/// whose minors the kernel hands out in discovery order (NVMe partitions,
+/// sd partitions past 15, mmcblk past 7), so a number in it may name
+/// another device on the restored hardware (a second NVMe found first).
+const BLOCK_EXT_MAJOR: u64 = 259;
+
 /// Whether lilo's `root=HEX` (glibc's makedev of the device's st_rdev where
 /// lilo ran) is the device the source's kernel numbers DEVNO
-/// (major, minor): the same minor, and the same major, or two dynamic
-/// majors (`DYNAMIC_BLOCK_MAJORS`), since lilo may have run under another
-/// kernel than the one dumped (Slackware's installer: virtio_blk 254 there,
-/// 253 under the huge kernel).  The minor is the device's place on its
-/// driver's disks (vda2 2, vdb2 18), which a renumbered major keeps.
-fn lilo_hex_is(h: &str, (ma, mi): (u64, u64)) -> bool {
+/// (major, minor), so the map's number alone finds the same / on the
+/// restored machine: the same minor, and the same major, or two dynamic
+/// majors (`DYNAMIC_BLOCK_MAJORS`) when no other device in the dump
+/// (OTHERS, every device's devno, DEVNO's included or not) has HEX's own
+/// major:minor, since lilo may have run under another kernel than the one
+/// dumped (Slackware's installer: virtio_blk 254 there, 253 under the huge
+/// kernel).  The minor is the device's place on its driver's disks (vda2
+/// 2, vdb2 18), which a renumbered major keeps.  Never for
+/// `BLOCK_EXT_MAJOR`, on either side: its minors are discovery order.
+fn lilo_hex_is(h: &str, (ma, mi): (u64, u64), others: &[(u64, u64)]) -> bool {
     let Some(n) = lilo_hex(h).then(|| u64::from_str_radix(h, 16).ok()).flatten() else {
         return false;
     };
     let (hma, hmi) = ((n >> 8) & 0xfff, (n & 0xff) | ((n >> 12) & 0xf_ff00));
-    hmi == mi && (hma == ma || (DYNAMIC_BLOCK_MAJORS.contains(&hma) && DYNAMIC_BLOCK_MAJORS.contains(&ma)))
+    if hma == BLOCK_EXT_MAJOR || ma == BLOCK_EXT_MAJOR || hmi != mi {
+        return false;
+    }
+    hma == ma
+        || (DYNAMIC_BLOCK_MAJORS.contains(&hma)
+            && DYNAMIC_BLOCK_MAJORS.contains(&ma)
+            && !others.contains(&(hma, hmi)))
 }
 
 /// Whether lilo writes this root= as a device number (bsect.c's
@@ -11427,8 +11443,9 @@ impl Builder<'_> {
     /// still has the old device's number, which the copy would keep.
     /// None when the dump has no command line (an older dump, or one with
     /// no boot.cmdline), the line has a root= by name, or HEX can't be
-    /// checked against the dump's devno or isn't that device: root= by name
-    /// is added as before.
+    /// checked against the dump's devno, isn't that device, or is in major
+    /// 259, whose minors are discovery order: root= by name is added as
+    /// before.
     fn lilo_stock_image(&self) -> Option<&Value> {
         let roots: Vec<&str> = self
             .cmdline_words()
@@ -11444,7 +11461,10 @@ impl Builder<'_> {
         (kernel_dev_path(root) && lilo_numbers_root(root))
             .then(|| self.source_devno(root))
             .flatten()
-            .filter(|&d| lilo_hex_is(h, d))
+            .filter(|&d| {
+                let all: Vec<(u64, u64)> = self.dump_devnos().into_iter().map(|(_, d)| d).collect();
+                lilo_hex_is(h, d, &all)
+            })
             .map(|_| image)
     }
 
@@ -11488,8 +11508,16 @@ impl Builder<'_> {
             .names
             .src_of_path(&md_name(p))
             .or_else(|| self.names.src_of_path(p))?;
-        let devno = self
-            .layout
+        self.dump_devnos()
+            .into_iter()
+            .find(|(n, _)| *n == src)
+            .map(|(_, d)| d)
+    }
+
+    /// Every disk's and partition's name and major:minor in the dump
+    /// (storage.disks' devno), those with a devno that reads.
+    fn dump_devnos(&self) -> Vec<(String, (u64, u64))> {
+        self.layout
             .arr(&["storage", "disks"])
             .iter()
             .flat_map(|d| {
@@ -11500,10 +11528,12 @@ impl Builder<'_> {
                         .flatten(),
                 )
             })
-            .find(|d| s(d, "name").as_deref() == Some(src.as_str()))
-            .and_then(|d| s(d, "devno"))?;
-        let (ma, mi) = devno.split_once(':')?;
-        Some((ma.parse().ok()?, mi.parse().ok()?))
+            .filter_map(|d| {
+                let devno = s(d, "devno")?;
+                let (ma, mi) = devno.split_once(':')?;
+                Some((s(d, "name")?, (ma.parse().ok()?, mi.parse().ok()?)))
+            })
+            .collect()
     }
 
     /// Whether source device P (a kernel name) is the name its target has

@@ -7487,16 +7487,21 @@ fn lilo_root_copy_stock_image() {
 
 /// `lilo_hex_is`: lilo's root=HEX against the dump's major:minor, the
 /// minor exactly, the major exactly or both dynamic (virtio_blk's 254
-/// where Slackware's installer ran lilo, 253 under the huge kernel).
+/// where Slackware's installer ran lilo, 253 under the huge kernel) when
+/// no other device of the dump is HEX's own; never in major 259.
 #[test]
 fn lilo_hex_is_the_devices_number() {
+    let none: &[(u64, u64)] = &[];
     for (h, d, want) in [
         ("fd02", (253, 2), true),
         ("fe02", (253, 2), true),
         ("FD02", (253, 2), true),
         ("802", (8, 2), true),
         ("fd12", (253, 18), true),
-        ("11032c", (259, 300), true),
+        ("11032c", (259, 300), false),
+        ("10302", (259, 2), false),
+        ("fd02", (259, 2), false),
+        ("10302", (253, 2), false),
         ("fd02", (253, 3), false),
         ("fe01", (253, 2), false),
         ("fd02", (8, 2), false),
@@ -7505,8 +7510,16 @@ fn lilo_hex_is_the_devices_number() {
         ("/dev/vda2", (253, 2), false),
         ("", (253, 2), false),
     ] {
-        assert_eq!(lilo_hex_is(h, d), want, "{h} {d:?}");
+        assert_eq!(lilo_hex_is(h, d, none), want, "{h} {d:?}");
     }
+    // The dump's devices: the root's own, and another's.
+    let vda = [(253, 0), (253, 1), (253, 2)];
+    assert!(lilo_hex_is("fd02", (253, 2), &vda));
+    assert!(lilo_hex_is("fe02", (253, 2), &vda));
+    // fe02 is a device of the dump too (another dynamic-major driver's):
+    // it may be that one.
+    assert!(!lilo_hex_is("fe02", (253, 2), &[(253, 2), (254, 0), (254, 2)]));
+    assert!(lilo_hex_is("fd02", (253, 2), &[(253, 2), (254, 2)]));
 }
 
 #[test]

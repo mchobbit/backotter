@@ -363,8 +363,13 @@ Settled on the guests, 2026-11-14 to 2026-11-18:
   booted when the source's command line is the one lilo makes from a stock
   lilo.conf (one root=, lilo's `root=HEX`, none by name), HEX is the
   device that image's root= names (the dump's devno for it: the same
-  minor, and the same major or two dynamic ones, 240-254, as virtio_blk's
-  254 where the installer ran lilo and 253 under the huge kernel), and
+  minor, and the same major, or two dynamic ones, 240-254, as virtio_blk's
+  254 where the installer ran lilo and 253 under the huge kernel, when no
+  other device in the dump has HEX's own major:minor; never major 259,
+  BLOCK_EXT_MAJOR, on either side: NVMe partitions, sd's past 15 and
+  mmcblk's past 7 get its minors in discovery order, so the number may
+  name another device on the restored machine, a second NVMe found
+  first), and
   that root= has the source's number: the map then gives the restored
   kernel the source's line byte for byte.  Every other image, a source
   whose line has a root= by name too (the guests' bootstrap run above, or

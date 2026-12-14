@@ -129,7 +129,7 @@ class Phase1Detach(unittest.TestCase):
                 self.assertEqual(wait_for(self.dir / "phase1.exit"), "0")
                 self.assertEqual((self.t / "systemd-run.log").exists(), scope)
         # The directory says nothing: nothing in BackShot1 asks for it.
-        for f in sorted(BS1.glob("bs1-*")):
+        for f in sorted(p for p in BS1.glob("bs1-*") if p.is_file()):    # bs1-all/ is a directory
             code = [ln for ln in f.read_text().splitlines() if not ln.lstrip().startswith("#")]
             self.assertFalse([ln for ln in code if "/run/systemd/system" in ln], f.name)
 

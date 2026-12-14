@@ -330,8 +330,9 @@ testbed's lock unless named read-only.
 - On the drive as `backshot1/bs1-hold`, `#!/bin/sh`, POSIX (dash, busybox
   ash), as root on the installed system. No argument but the word; nothing
   read from the drive.
-- **No systemd** (`/run/systemd/system` absent): every word prints
-  `HOLD=none` and exits 0.
+- **No systemd** (PID 1 isn't systemd, by its name, or its executable's when
+  started as init; never `/run/systemd/system`, which KaOS's dinit makes;
+  2026-12-14): every word prints `HOLD=none` and exits 0.
 - **`on`:** in order, each step only if not done already (idempotent):
   1. a transient unit `bs1-hold-inhibit.service` running `systemd-inhibit
      --what=sleep:idle:handle-lid-switch --who=BackShot1 --why=BackShot1All

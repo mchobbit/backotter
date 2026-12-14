@@ -31,7 +31,7 @@
 # Everything is runtime: the state is /run/bs1-hold/state and the masks are
 # systemd's in /run, so a reboot undoes it all and nothing lands in the tree
 # a backup reads or a verify compares.  Nothing on a system without systemd
-# (HOLD=none).  POSIX sh: dash and BusyBox ash too.
+# as PID 1 (HOLD=none).  POSIX sh: dash and BusyBox ash too.
 #
 # It never holds a unit of bs1-common's UPDATERS, SNAPSHOTTERS,
 # UPDATER_DAEMONS or SYSUPDATE_MASK: bs1-backup and bs1-verify stop and judge

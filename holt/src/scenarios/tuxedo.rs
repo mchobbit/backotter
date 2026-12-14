@@ -463,6 +463,46 @@ fn tuxedo_fallback_of_another_system() {
     }
 }
 
+/// Another system's shim and GRUB in EFI/DIR on the ESP, its boot entry
+/// first in `BootOrder`, and TUXEDO OS started from its GRUB menu
+/// (`BootCurrent` is that entry).  Debian's: GRUB goes to EFI/tuxedo, the
+/// other's loader is left as restored, the plan says so, and both entries
+/// are made again, the other's first (user, 2026-12-14;
+/// docs/design/sparky.md).  Ubuntu's, TUXEDO's parent: a derivative's own
+/// directory can be that one, so GRUB goes where the entry says, as ever.
+#[test]
+fn tuxedo_started_from_another_systems_entry() {
+    use crate::efi::GLOBAL;
+    let var = |n: &str| format!("/sys/firmware/efi/efivars/{n}-{GLOBAL}");
+    for (dir, want) in [("debian", "tuxedo"), ("ubuntu", "ubuntu")] {
+        let t = tuxedo(Kind::Stock);
+        let file = format!("\\EFI\\{dir}\\shimx64.efi");
+        let entry = efi_load_option(dir, 2, 34816, 71680, ESP_PART, &file);
+        t.file(&var("Boot0004"), entry)
+            .file(&var("BootOrder"), [7u8, 0, 0, 0, 4, 0, 2, 0, 3, 0])
+            .file(&var("BootCurrent"), [6u8, 0, 0, 0, 4, 0])
+            .file(&format!("/boot/efi/EFI/{dir}/shimx64.efi"), vec![7u8; 300])
+            .file(&format!("/boot/efi/EFI/{dir}/grubx64.efi"), vec![8u8; 400]);
+        let b = plan_of(&run(&t, true, FakeRunner::default()), &[]).unwrap();
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let bt = text(&b, Stage::Boot);
+        // Plain grub-install: the fallback is a copy of EFI/tuxedo's shim.
+        let install = INSTALL.replace("=tuxedo", &format!("={want}"));
+        assert!(bt.contains(&format!("\n{install}\n")), "{bt}");
+        assert_eq!(bt.matches("--bootloader-id=").count(), 1, "{bt}");
+        assert!(!bt.contains(&format!("EFI/{dir}")), "{bt}");
+        let at = |l: &str| bt.find(&format!("--loader '{l}'\n")).expect(&bt);
+        assert!(at("\\EFI\\tuxedo\\shimx64.efi") < at(&file), "{bt}");
+        let n = b.notes.join("\n");
+        assert_eq!(
+            n.contains("GRUB is written to EFI/tuxedo, this system's own directory: the boot entry that started the source (or its first) names EFI/debian, another system's, whose loader is left as restored"),
+            want == "tuxedo",
+            "{n}"
+        );
+        assert!(!n.contains("no boot entry of the source names"), "{n}");
+    }
+}
+
 /// Refused: a TUXEDO OS that isn't 24.04 (22.04's TUXEDO OS 2/3, a 26.04),
 /// at dump and at load, and another system calling itself Ubuntu-like.
 #[test]

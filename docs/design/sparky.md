@@ -681,6 +681,14 @@ Not run: Windows's loader as the fallback, arm64, a derivative (elementary,
 Mint, Zorin), and `EFI/debian` picked as GRUB's directory. Unit tests cover
 them.
 
+### Started from another system's entry: not compared yet
+
+Asked for by the user, 2026-12-14, after the comparison above: the system's own
+directory goes before another system's boot entry ("Another system's boot
+entry", below). It changes where a restore writes GRUB, so it needs its own
+fsmeta/judge comparison. **That has not been run**; so far there are only the
+unit tests and scenarios.
+
 ## Other repo changes Sparky support needs
 
 - **bs1-adopt**: its package install goes by `apt-get`, which Sparky has; no
@@ -859,17 +867,20 @@ them.
       - `--removable`: the user asked for it, `debian_grub_removable()`.
 
       `EFI/<id>`, where GRUB is written, can itself be the other
-      system's: Ubuntu started from Debian's GRUB menu (`BootCurrent` is
-      Debian's entry), or elementary beside Debian with no entry and
-      Debian's fallback (S4 below). So whose the fallback is goes by
+      system's: elementary beside Debian with no entry and Debian's
+      fallback (S4 below), or TUXEDO started by Ubuntu's entry (its
+      parent's, "Another system's boot entry" below). So whose the
+      fallback is goes by
       `own_efi_dirs()`: `<id>` when it is one of this system's names
       (Calamares's label, the os-release ID, `GRUB_DISTRIBUTOR`'s first
       word, `ubuntu` for Mint and elementary), else the directory of one
       of those names, when the ESP has it with a shim or GRUB; else
       `<id>`. Debian's fallback is then kept there too, and Ubuntu's own
-      is still renewed. **GRUB still goes to `EFI/debian`**, over Debian's
-      loader in it, which the plan says in a note when the fallback is
-      kept; which directory is picked is S4, the user's. The cost: a
+      is still renewed. **GRUB no longer goes to `EFI/debian`** when it
+      was Debian's boot entry that named it and the system's own directory
+      is there (2026-12-14, below). With no entry it still does, over
+      Debian's loader in it, which the plan says in a note when the
+      fallback is kept: that is S4, still open. The cost: a
       system in a directory of a name of its own (`--bootloader-id=foo`),
       beside another Ubuntu's `EFI/ubuntu` with another shim, has its own
       fallback taken for another's: left as restored, and the note.
@@ -951,8 +962,66 @@ them.
       Arch's fallback with pearOS's GRUB) or leaving out `--reformat`.
       A flag to override the problem (say, "the fallback is not mine")
       is the user's call; not done.
-    - **Open, for the user (S4, not done):** an Ubuntu derivative in
-      `EFI/ubuntu` (Linux Mint: ID `linuxmint`, `GRUB_DISTRIBUTOR` by
+    - **Another system's boot entry (done 2026-12-14, asked for by the
+      user; the comparison is not run yet).** `bootloader_id()` takes the
+      entry that started the source, then `BootOrder`. When Ubuntu was
+      started from Debian's GRUB menu that is `\EFI\debian\shimx64.efi`,
+      and load wrote Ubuntu's GRUB over Debian's. Now the generic GRUB
+      step, of every distribution, passes over the entry's directory D for
+      this system's own O when all of these hold:
+      1. D is none of this system's names (`own_efi_dirs()`: Calamares's
+         label, the os-release ID, `GRUB_DISTRIBUTOR`'s first word,
+         `ubuntu` for Mint and elementary).
+      2. O, a directory by one of those names, is on GRUB's ESP with a shim
+         or GRUB in it. It is spelled as the ESP spells it. Of several, the
+         one another boot entry names comes first, then the names' order.
+      3. D is a name that an installer gives its own system
+         (`others_vendor_dir()`: an os-release ID of `osrel::SUPPORTED`,
+         or `microsoft`, `opensuse`, `redhat`), and not the directory of
+         this system's parent distribution.
+
+      Otherwise the entry's directory stands, as before:
+      - A neutral or chosen name: Arch in its live `EFI/GRUB` beside a
+        stale `EFI/arch` keeps `GRUB`. So do `EFI/MX` and `EFI/antiX`,
+        whose systems have the os-release ID `debian`.
+      - The parent's: `ubuntu` for a system with Ubuntu's GRUB, `debian`
+        for one with Debian's (Kali, Devuan, Mint's Debian edition),
+        `arch` for Artix, CachyOS, EndeavourOS, Garuda, Manjaro and
+        BigLinux, and `manjaro` for BigLinux. **Ambiguous, and the old
+        behaviour kept:** the dump can't tell a derivative that lives in
+        its parent's directory, beside a stale one by its own name, from a
+        real dual boot with the parent. A wrong switch would leave the
+        loader that starts the machine unrenewed; a wrong stay overwrites
+        the parent's loader, as it always did. So TUXEDO, Zorin or neon
+        started by a real Ubuntu's entry still writes its GRUB into
+        `EFI/ubuntu`.
+      - Sparky started by an entry for `EFI/debian` is that case too. It
+        can be securebootfix's copy of `EFI/sparky`, so GRUB goes to
+        `EFI/debian`, as before.
+
+      The plan has a note when an entry is passed over: where GRUB goes,
+      that D's loader is left as restored, and, when no entry names O, what
+      starts this system. No entry is added: the source's are made again as
+      before, D's included, in their order. With `--reformat` of GRUB's
+      filesystem the note also says that D's loader and menu were made for
+      the old type (a note, not a problem: D is another system's by its
+      name). Peppermint's refusal when another's entry ranks first
+      (`peppermint_grub()`) and NixOS's and Guix's GRUB still go by
+      `bootloader_id()`, which is unchanged.
+
+      What it can still get wrong: a system with the ID `debian` in a
+      directory by none of its names (MX), started by Ubuntu's entry beside
+      a real Debian, gets `EFI/debian` (before, `EFI/ubuntu`).
+
+      Tests: `grub_passes_over_an_entry_that_is_anothers` (the table of
+      systems and directories), `a_passed_over_entry_is_made_again`,
+      `ubuntu_grub_fallback_when_the_entry_is_anothers`
+      (`holt/src/load/commands/tests.rs`; the last pinned `EFI/debian`
+      before), and the scenarios `tuxedo_started_from_another_systems_entry`
+      and `sparky_started_from_another_directory`. No golden plan changed.
+    - **Open, for the user (S4, not done):** with no boot entry, an Ubuntu
+      derivative in `EFI/ubuntu` (Linux Mint: ID `linuxmint`,
+      `GRUB_DISTRIBUTOR` by
       `lsb_release`; elementary OS: ID `elementary`, `lsb_release -d`)
       beside Debian's `EFI/debian`, different images, the fallback a
       copy of neither, gets `debian` (step 6, the first): Mint's GRUB
@@ -963,9 +1032,9 @@ them.
       change) and match it, the first word first, as the ID is; or (b)
       prefer `EFI/ubuntu` when the source's GRUB package version
       contains `ubuntu` (Ubuntu's builds carry it, Debian's do not).
-      The same wrong directory comes with entries, when the source was
-      started from the other system's GRUB menu: `BootCurrent` goes
-      before the system's own entry.
+      The change of 2026-12-14 above is for a boot entry only: step 6 and
+      this case are not changed. (With Debian's entry and `EFI/ubuntu`
+      there, Mint's GRUB now goes to `EFI/ubuntu`.)
     Tests: the scenarios `sparky_no_nvram` (no longer ignored),
     `sparky_no_nvram_unnamed_dir` (step 5 on the dump's own `same_as`:
     `GRUB_DISTRIBUTOR` by `lsb_release`, the installer's directory

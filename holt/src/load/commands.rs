@@ -50,6 +50,12 @@ const UBUNTU_GRUB_IDS: [&str; 7] = [
 /// grub-install is Ubuntu's: docs/design/elementary.md, sparky.md S4).
 const EFI_UBUNTU_IDS: [&str; 2] = ["linuxmint", "elementary"];
 
+/// Directories under EFI/ that an installer names after its system, beside
+/// those called by an os-release ID of `osrel::SUPPORTED`
+/// (`Builder::others_vendor_dir`).  Not MX's and antiX's: their own
+/// os-release says debian, so EFI/MX can be such a "debian"'s own.
+const VENDOR_EFI_DIRS: [&str; 3] = ["microsoft", "opensuse", "redhat"];
+
 /// A closer for a device just let go of (an LV, a LUKS mapping, an md
 /// array): udev probes a device when the last writer closes it, and while
 /// its worker has it open the device can't be stopped.  So udev is waited
@@ -8327,7 +8333,22 @@ impl Builder<'_> {
                     .filter(|m| safe_target_subpath(m))
                     .unwrap_or("/boot/efi")
                     .to_string();
-                let id = self.bootloader_id();
+                // The directory a boot entry or the ESP says, but this
+                // system's own (OWNS's first) where a boot entry names one
+                // that is positively another system's: the source was
+                // started from Debian's GRUB menu, say (user, 2026-12-14;
+                // docs/design/sparky.md).
+                let picked = self.bootloader_id();
+                let mut owns = self.own_efi_dirs(&picked);
+                let passed_over = !owns[0].eq_ignore_ascii_case(&picked)
+                    && self.entry_bootloader_id().is_some()
+                    && self.others_vendor_dir(&picked);
+                let id = if passed_over {
+                    self.note_entry_passed_over(&owns[0], &picked);
+                    owns[0].clone()
+                } else {
+                    picked
+                };
                 let n = self.boot_names();
                 // Mageia's GRUB 2 (no shim; its grubx64.efi is grub2-install's
                 // own image, whose prefix names /boot's partition by number,
@@ -8387,14 +8408,13 @@ impl Builder<'_> {
                 // that is this system's, or a copy of nothing found, is
                 // written as ever.  This system's directory (OWN) is ID, or
                 // the one its name says when ID, which a boot entry or the
-                // fallback gave, is another; any other directory by one of
-                // its names may be its own too, so a copy of a loader there
-                // is not positively another's (`own_efi_dirs`).
-                let owns = if self.grub_install_is_ubuntus() {
-                    self.own_efi_dirs(&id)
-                } else {
-                    vec![id.clone()]
-                };
+                // fallback gave, is another (and was not passed over, above);
+                // any other directory by one of its names may be its own
+                // too, so a copy of a loader there is not positively
+                // another's (`own_efi_dirs`).
+                if !self.grub_install_is_ubuntus() {
+                    owns = vec![id.clone()];
+                }
                 let own = owns[0].clone();
                 let others = if self.opts.removable || !self.grub_install_is_ubuntus() {
                     None
@@ -10123,22 +10143,24 @@ impl Builder<'_> {
         other
     }
 
-    /// This system's own directories under EFI/ on GRUB's ESP, to tell its
-    /// fallback from another system's (`others_fallback`); for a source
-    /// whose GRUB is Ubuntu's.  The first is ID, the one GRUB is written
-    /// to, unless it is none of this system's names and the directory of
-    /// one of them is there with a shim or GRUB: then that one, and ID is
-    /// not among them.  ID can be another system's: the boot entry that
-    /// started the source can be the other's, whose GRUB menu lists this
-    /// one, and with no entry the fallback's directory is picked when no
-    /// name tells (elementary's, `esp_bootloader_id`).  The names, in its
-    /// order: Calamares's label, the os-release ID, `GRUB_DISTRIBUTOR`'s
-    /// first word; and "ubuntu" for `EFI_UBUNTU_IDS`.  After it, the names
+    /// This system's own directories under EFI/ on GRUB's ESP, to pass over
+    /// a boot entry's that is another system's (`others_vendor_dir`), and,
+    /// for a source whose GRUB is Ubuntu's, to tell its fallback from
+    /// another system's (`others_fallback`).  The first is ID, the one
+    /// `bootloader_id` picked, unless it is none of this system's names and
+    /// the directory of one of them is there with a shim or GRUB: then that
+    /// one (of several, the one a boot entry names, in `entry_efi_dirs`'s
+    /// order, else in the names' order), and ID is not among them.  ID can
+    /// be another system's: the boot entry that started the source can be
+    /// the other's, whose GRUB menu lists this one, and with no entry the
+    /// fallback's directory is picked when no name tells (elementary's,
+    /// `esp_bootloader_id`).  The names, in its order: Calamares's label,
+    /// the os-release ID, `GRUB_DISTRIBUTOR`'s first word; and "ubuntu" for
+    /// `EFI_UBUNTU_IDS`.  After it, the names
     /// themselves, there or not: the installer's directory and the one
     /// grub-install makes of `GRUB_DISTRIBUTOR` can differ (elementary's
     /// EFI/ubuntu and EFI/elementary, Linux Lite's EFI/Linux_Lite and
     /// EFI/linux), and the fallback can be a copy of either's loader.
-    /// Where GRUB is written doesn't depend on it.
     fn own_efi_dirs(&self, id: &str) -> Vec<String> {
         let os = self.layout.str_at(&["os", "id"]);
         let distributor = self
@@ -10175,14 +10197,72 @@ impl Builder<'_> {
             })
             .filter_map(|p| efi_dir_of(&p))
             .collect();
-        let own = names
+        let named = |d: &String| names.iter().any(|n| n.eq_ignore_ascii_case(d));
+        let own = self
+            .entry_efi_dirs()
             .iter()
+            .filter(|d| named(d))
+            .chain(&names)
             .find_map(|n| dirs.iter().find(|d| d.eq_ignore_ascii_case(n)))
             .cloned();
         match own {
             Some(d) => std::iter::once(d).chain(names).collect(),
             None => vec![id.to_string()],
         }
+    }
+
+    /// Whether DIR, a directory under EFI/ by none of this system's names
+    /// (`own_efi_dirs`), is positively another system's: an installer's name
+    /// for its own system (Debian's EFI/debian, Windows's EFI/Microsoft).  A
+    /// neutral or chosen name isn't (Arch in its live EFI/GRUB beside a
+    /// stale EFI/arch).  Nor is the directory of this system's parent
+    /// distribution: some derivatives install there, so a directory by
+    /// their own name beside it can be a stale one (and securebootfix's
+    /// EFI/debian on `SparkyLinux` is a copy of Sparky's own).
+    fn others_vendor_dir(&self, dir: &str) -> bool {
+        let parents: &[&str] = match self.layout.str_at(&["os", "id"]) {
+            Some("biglinux") => &["arch", "manjaro"],
+            Some("artix" | "cachyos" | "endeavouros" | "garuda" | "manjaro") => &["arch"],
+            _ if self.grub_install_is_ubuntus() => &["ubuntu"],
+            _ if self.grub_install_is_debians() => &["debian"],
+            _ => &[],
+        };
+        let is = |n: &&str| n.eq_ignore_ascii_case(dir);
+        !parents.iter().any(is)
+            && (VENDOR_EFI_DIRS.iter().any(is)
+                || crate::osrel::SUPPORTED.iter().any(|(id, ..)| is(id)))
+    }
+
+    /// The plan's note where GRUB goes to EFI/OWN, this system's, and not to
+    /// EFI/OTHER, which the source's first boot entry names and which is
+    /// another system's (`others_vendor_dir`): what starts this system when
+    /// no entry names its own directory; and, with a --reformat of GRUB's
+    /// filesystem, what EFI/OTHER's loader can't be counted on for.
+    fn note_entry_passed_over(&mut self, own: &str, other: &str) {
+        let has_entry = self
+            .entry_efi_dirs()
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(own));
+        let menu = if self.opts.no_nvram {
+            String::new()
+        } else {
+            format!("from EFI/{other}'s menu, as before, or ")
+        };
+        let starts = if has_entry {
+            String::new()
+        } else {
+            format!(
+                "; no boot entry of the source names EFI/{own}, and none is made for it: this system starts {menu}by an entry made for EFI/{own}'s loader (efibootmgr --create --loader)"
+            )
+        };
+        let reformat = if self.opts.reformats.is_empty() || !self.reformat_reaches_grub() {
+            String::new()
+        } else {
+            format!(
+                "; --reformat: EFI/{other}'s loader and menu were made for the old filesystem type, so if this system doesn't start from there, start EFI/{own}'s loader"
+            )
+        };
+        self.notes.push(format!("GRUB is written to EFI/{own}, this system's own directory: the boot entry that started the source (or its first) names EFI/{other}, another system's, whose loader is left as restored{starts}{reformat}"));
     }
 
     /// Ubuntu's grub-install (`a`, its argv: chroot T grub-install ...
@@ -10584,18 +10664,25 @@ impl Builder<'_> {
 
     /// The directory under EFI/ the source's loader lives in ("debian"):
     /// the one a boot entry names (`entry_bootloader_id`), else the ESP
-    /// scan's (`esp_bootloader_id`).
+    /// scan's (`esp_bootloader_id`).  The generic GRUB step passes over an
+    /// entry's that is another system's (`others_vendor_dir`).
     pub(crate) fn bootloader_id(&self) -> String {
         self.entry_bootloader_id()
             .unwrap_or_else(|| self.esp_bootloader_id())
     }
 
-    /// The directory under EFI/ a boot entry names.  Only an entry on the
-    /// layout's own disks can say: NVRAM outlives reinstalls, and can list
-    /// other disks' loaders and long-gone systems'.  The entry that booted
-    /// comes first, then `BootOrder`, then the rest.  Spelled as the entry
-    /// spells it.
+    /// The directory under EFI/ a boot entry names: `entry_efi_dirs`'s
+    /// first.
     fn entry_bootloader_id(&self) -> Option<String> {
+        self.entry_efi_dirs().into_iter().next()
+    }
+
+    /// The directories under EFI/ the boot entries name.  Only an entry on
+    /// the layout's own disks can say: NVRAM outlives reinstalls, and can
+    /// list other disks' loaders and long-gone systems'.  The entry that
+    /// booted comes first, then `BootOrder`, then the rest.  Spelled as the
+    /// entry spells it.
+    fn entry_efi_dirs(&self) -> Vec<String> {
         let mut wanted: Vec<String> = self
             .layout
             .str_at(&["boot", "efi", "boot_current"])
@@ -10635,7 +10722,8 @@ impl Builder<'_> {
         entries.sort_by_key(|e| rank(e));
         entries
             .iter()
-            .find_map(|e| e.get("file").and_then(Value::as_str).and_then(efi_dir_of))
+            .filter_map(|e| e.get("file").and_then(Value::as_str).and_then(efi_dir_of))
+            .collect()
     }
 
     /// The directories under EFI/ holding the shim or GRUB image, in the

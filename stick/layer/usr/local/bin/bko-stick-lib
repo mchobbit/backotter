@@ -10,8 +10,9 @@
 #   THIS     how refusals name the command: "this test", "bko-stick-backup"
 #   STEP REASON, and an EXIT trap that reports them (die exits)
 # and gets STICK, CONFIG_DEV (find_stick), INTERNAL and EXTERNALS (find_disks),
-# ROOTS (find_roots); for open_source, also WORK (a private directory in RAM)
-# and KEYS (NAME=FILE key files given), and gets SRC_ROOT, SRC_DOC, KEYS.
+# ROOTS and DEEPIN_ROOTS (find_roots); for open_source, also WORK (a private
+# directory in RAM) and KEYS (NAME=FILE key files given), and gets SRC_ROOT,
+# SRC_DOC, KEYS.
 #
 # The tools mount the same places (/mnt/bko-src, /mnt/bko-config): each takes
 # stick_lock first, before any mount, and holds it until it exits; its EXIT
@@ -20,12 +21,15 @@
 # find_roots, mount_installed and refuse_unmounted handle plain partitions
 # holding ext2/3/4, XFS, vfat and swap, nothing else.  Disks that hold LUKS,
 # LVM, md RAID, btrfs or ZFS (stacked_disks) are opened by bko-holt source
-# open instead (open_source, close_source: docs/design/stick-stacks.md).
+# open instead (open_source, close_source: docs/design/stick-stacks.md), and
+# so is a deepin 25 on plain partitions (DEEPIN_ROOTS), whose /usr, /etc and
+# /opt are layers on two filesystems (docs/design/deepin.md).
 # Every function here only reads the internal disks, and mounts them read-only.
 
-INTERNAL=() EXTERNALS=() ROOTS=()
+INTERNAL=() EXTERNALS=() ROOTS=() DEEPIN_ROOTS=()
 STICK= CONFIG_DEV= OWN_MNT=no BOUND=no BOUND_DIRS=()
 SRC_OPEN=no OPEN_STARTED=no SRC_ROOT= SRC_DOC= STACK_WHAT=
+SOURCE_STATE=/run/bko-holt/source.json      # bko-holt source open's own state file (source_view)
 [[ -n ${KEYS+x} ]] || KEYS=()      # the caller's key files, if it set any
 [[ -n ${HOLD_DISKS+x} ]] || HOLD_DISKS=()   # the caller's disks find_disks leaves out, if it set any
 LIB=$(readlink -f "${BASH_SOURCE[0]}")
@@ -379,8 +383,23 @@ refuse_unhandled() {
     done
 }
 
+# deepin_root DIR: whether the filesystem mounted at DIR is the root (Roota)
+# of an installed deepin 25 (docs/design/deepin.md): an fstab, its ostree
+# deployments and the mount point of its second filesystem, real directories
+# all, as bko-holt source open tells it (holt/src/source/deepin.rs,
+# is_deepin_root).  It has no os-release: that is in a layer.
+deepin_root() {
+    local d
+    [[ -e $1/etc/fstab || -L $1/etc/fstab ]] || return 1
+    for d in ostree ostree/deploy ostree/deploy/deepin ostree/deploy/deepin/deploy persistent; do
+        [[ -d $1/$d && ! -L $1/$d ]] || return 1
+    done
+}
+
+# ROOTS: the partitions holding an installed system's root; DEEPIN_ROOTS:
+# those holding a deepin 25's, which mount_installed can't mount whole.
 find_roots() {
-    ROOTS=()
+    ROOTS=() DEEPIN_ROOTS=()
     local d p fs
     for d in "${INTERNAL[@]}"; do
         while read -r p fs; do
@@ -389,6 +408,7 @@ find_roots() {
             if [[ -f $SRC/etc/fstab && (-e $SRC/etc/os-release || -e $SRC/usr/lib/os-release) ]]; then
                 ROOTS+=("$p")
             fi
+            ! deepin_root "$SRC" || DEEPIN_ROOTS+=("$p")
             umount "$SRC"
         done < <(parts_of "$d")
     done
@@ -513,7 +533,8 @@ holt_has_only_disk() {
 # bko-holt's own words when it refused the disks (from 2026-12-05 on, a system
 # that mounts something at a system path from a disk outside INTERNAL is
 # refused, "--only-disk leaves out D, which the system being dumped needs
-# (why): name it too"), else "bko-holt dump failed".
+# (why): name it too"), or a deepin it can't back up as it is (writable, or
+# a deploy, merge or cleanup unfinished), else "bko-holt dump failed".
 # shellcheck disable=SC2034  # DUMP_WHY is the callers'
 # DUMP_EXTRA (an array, if set): more of dump's options, e.g. --keyboard-desktop.
 chroot_dump() {     # chroot_dump OUTPUT
@@ -539,6 +560,10 @@ chroot_dump() {     # chroot_dump OUTPUT
             grep -E -e '--only-disk leaves out ' -e '^--exclude-disk .*needs this disk')
         if [[ -n $why ]]; then
             DUMP_WHY="the installed system needs a disk besides the internal ones (${INTERNAL[*]}), which are all this backs up: ${why//$'\n'/; }"
+        else
+            # holt/src/deepin.rs's refusals, one line.
+            why=$(sed -n 's/^bko-holt dump: //p' "$err" | grep -E '^(this )?deepin\b' | head -n 1)
+            [[ -z $why ]] || DUMP_WHY="bko-holt can't back this system up as it is: $why"
         fi
     fi
     rm -f "$err"
@@ -644,6 +669,31 @@ elif part == "problems":
     for p in d.get("close_problems") or []:
         print(one("%s: %s" % (p.get("step"), p.get("why"))))
 ' "$1" "$2"
+}
+
+# source_view: what the installed system mounts over its own root from
+# directories already in it, as bko-holt source open worked it out (its state
+# file's view, which the chrooted dump mounts too: holt/src/source/view.rs):
+# {"etc": [DIR, ...], ...}, each DIR from the root, the topmost layer first,
+# for resolve_in_src.  Only deepin has one.  Fails, printing why, when the
+# file isn't this open's or doesn't cover what a deepin's names are read from.
+source_view() {
+    python3 -c '
+import json, re, sys
+plain = re.compile(r"(?!\.{1,2}(/|$))[A-Za-z0-9._-]+(/(?!\.{1,2}(/|$))[A-Za-z0-9._-]+)*")
+try:
+    d = json.load(open(sys.argv[1]))
+    if d.get("format") != "bko-holt-source-state" or d.get("altroot") != sys.argv[2]:
+        sys.exit("%s is not the state of what is open at %s" % tuple(sys.argv[1:3]))
+    view = {v["at"]: v["dirs"] for v in d.get("view") or []}
+    if not all(plain.fullmatch(p) for at, dirs in view.items() for p in [at] + dirs):
+        sys.exit("%s names a path that is not a plain one" % sys.argv[1])
+except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+    sys.exit("%s: %s" % (sys.argv[1], e))
+lacks = [at for at in ("usr", "etc", "var") if not view.get(at)]
+if lacks:
+    sys.exit("%s has nothing of /%s" % (sys.argv[1], ", /".join(lacks)))
+print(json.dumps(view))' "$SOURCE_STATE" "$SRC" 2>&1
 }
 
 # esp_copies_dir: ESP_COPIES, the one directory on the stick that holds the

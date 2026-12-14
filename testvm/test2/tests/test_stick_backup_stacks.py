@@ -576,7 +576,7 @@ class Script(unittest.TestCase):
         # refusal of what nothing mounts.
         t = SCRIPT.read_text()
         plain = re.search(r"^if stacked_disks; then\n.*?^else\n(.*?)^fi\n", t, re.M | re.S).group(1)
-        e6 = re.search(r"if unmounted_esps; then\n(.*?)\n    else\n(.*?)\n    fi\n", plain, re.S)
+        e6 = re.search(r"if unmounted_esps; then\n(.*?)\n        else\n(.*?)\n        fi\n", plain, re.S)
         self.assertTrue(e6, plain)
         self.assertLess(plain.index('mount_installed "$ROOT"'), plain.index("if unmounted_esps"))
         self.assertLess(e6.group(1).index('umount -R "$SRC"'), e6.group(1).index("open_stacked"))

@@ -55,7 +55,8 @@
 #
 # Plain partitions (ext2/3/4, XFS, vfat, swap) it mounts itself, read-only,
 # as it always did.  Disks holding LUKS, LVM, md RAID, btrfs or ZFS, alone or
-# stacked, are opened read-only layer by layer by `bko-holt source open`
+# stacked, and a deepin 25 on any (its /usr and /etc are layers on two
+# filesystems), are opened read-only layer by layer by `bko-holt source open`
 # (docs/design/stick-stacks.md): every disk set read-only first, arrays
 # assembled read-only, pools imported readonly=on, nothing repaired, resynced
 # or replayed; a locked volume's passphrase is typed (three tries a volume)
@@ -100,6 +101,9 @@ KEYS=() STACKED=no HDR_DIR= HDR_FILES=() DEGRADED=() PARTIAL=0 LEFT_OUT=0   # st
 # (backed up as /run/bko-esp, E2); SNAPOPTS: the snapshot's --host and --tag
 # options besides bko-unchecked, which its merge gives again.
 ESP_COPIES='' SNAPOPTS=()
+# A switched-off deepin 25 (deepin_root), and what it mounts over its own root
+# (source_view's JSON; empty for every other system): resolve_in_src.
+DEEPIN=no SRC_VIEW=
 declare -A CAND=()                  # folder it may leave out -> its bytes
 
 usage() { echo "usage: bko-stick-backup [--password-file FILE] [--key-file NAME=FILE]... [--exclude PATH]... [--try-anyway] [--wipe-old-backups] [--poweroff] [--dry-run]" >&2; exit 2; }
@@ -327,11 +331,40 @@ partial_words() {
 }
 
 # Paths in the installed system, one a line, as they really are inside $SRC:
-# its symlinks followed there, not on the stick's own root.
+# its symlinks followed there, not on the stick's own root.  On a deepin 25
+# ($SRC_VIEW) a path under /usr, /etc, /opt, /var, /home or /root is where the
+# running system has it from: the topmost layer that has it (a whiteout hides
+# the layers below it, and so does an opaque directory), or the directory of
+# /persistent bound there (/home/u is /persistent/home/u).
 resolve_in_src() {
     python3 -c '
-import os, sys
+import json, os, stat, sys
 root = sys.argv[1]
+view = json.loads(sys.argv[2] or "{}")
+def opaque(p):
+    try:
+        return os.getxattr(p, "trusted.overlay.opaque", follow_symlinks=False) == b"y"
+    except (OSError, AttributeError):
+        return False
+def where(parts):   # PARTS, a path of the running system: the same from $SRC
+    if not parts or parts[0] not in view:
+        return parts
+    rest, dirs = parts[1:], [d.split("/") for d in view[parts[0]]]
+    for d in dirs:
+        hides = False
+        for i in range(len(rest) + 1):
+            p = os.path.join(root, *d, *rest[:i])
+            try:
+                st = os.lstat(p)
+            except OSError:
+                break
+            # Found; or a file or a whiteout on the way: no layer below counts.
+            if i == len(rest) or not stat.S_ISDIR(st.st_mode):
+                return d + rest
+            hides = hides or opaque(p)
+        if hides:
+            return d + rest
+    return dirs[0] + rest
 def real(path):
     parts, out, hops = [p for p in path.split("/") if p], [], 0
     while parts:
@@ -342,7 +375,7 @@ def real(path):
             if out:
                 out.pop()
             continue
-        full = os.path.join(root, *out, c)
+        full = os.path.join(root, *where(out + [c]))
         if os.path.islink(full):
             hops += 1
             if hops > 40:
@@ -353,16 +386,25 @@ def real(path):
             parts = [p for p in t.split("/") if p] + parts
         else:
             out.append(c)
-    return "/" + "/".join(out)
+    return "/" + "/".join(where(out))
 for line in sys.stdin:
     r = real(line.rstrip("\n"))
     if r is not None:
-        print(r)' "$SRC"
+        print(r)' "$SRC" "$SRC_VIEW"
+}
+
+# in_src PATH...: the first of these paths of the installed system that is a
+# file there, as the stick reads it ($SRC and all); nothing when none is.
+in_src() {
+    printf '%s\n' "$@" | resolve_in_src | while IFS= read -r f; do [[ -f $SRC$f ]] && { echo "$SRC$f"; break; }; done
 }
 
 # The folders it may leave out, with their sizes, into CAND: each mount point,
 # each top-level folder of /, /home and each /home/<user>, by their real paths
-# in the installed system; never / or a folder it can't boot without.
+# in the installed system; never / or a folder it can't boot without.  On a
+# deepin 25 those are its deployments (/ostree) and all of /persistent, the
+# layers of /usr and /etc and the system's /var, but for the users' own
+# /persistent/home (its /home).
 candidates() {
     [[ $CAND_DONE == no ]] || return 0
     CAND_DONE=yes
@@ -382,6 +424,13 @@ candidates() {
                 /sbin | /sbin/* | /sys | /sys/* | /usr | /usr/*) continue ;;
             *,*) continue ;;    # a tag can't hold it
         esac
+        if [[ $DEEPIN == yes ]]; then
+            case $rel in
+                /persistent/home | /persistent/home/*) ;;
+                /ostree | /ostree/* | /sysroot | /sysroot/* | /persistent | /persistent/* | \
+                    /opt | /opt/* | /root | /root/* | /var | /var/*) continue ;;
+            esac
+        fi
         [[ -d $SRC$rel ]] || continue
         b=$(du -x -s --block-size=1 "$SRC$rel" 2>>"$LOG" | cut -f1)
         [[ $b =~ ^[0-9]+$ ]] && CAND[$rel]=$b
@@ -766,6 +815,12 @@ open_stacked() {
     open_source
     ROOT=$SRC_ROOT
     run findmnt -R "$SRC"
+    if deepin_root "$SRC"; then
+        DEEPIN=yes
+        SRC_VIEW=$(source_view) ||
+            die "this deepin's /usr, /etc and /var are in layers, and bko-holt source open doesn't say which ($SRC_VIEW): write a newer image to the stick"
+        say "deepin: its /usr, /etc and /opt are layers on / and /persistent, and its /var and /home are /persistent's: backed up as they are on disk"
+    fi
     say "opened: $(source_doc "$SRC_DOC" opened)"
     while IFS=$'\t' read -r tg why; do
         DEGRADED+=("$tg")
@@ -789,30 +844,48 @@ else
 
     step "finding the installed system"
     find_roots
-    [[ ${#ROOTS[@]} -ge 1 ]] || die "no installed system on the internal disks"
-    [[ ${#ROOTS[@]} -eq 1 ]] || die "more than one installed system (${ROOTS[*]}); $THIS handles one"
-    ROOT=${ROOTS[0]}
-    mount_installed "$ROOT"
-    run findmnt -R "$SRC"
-    if unmounted_esps; then
-        # E6 (the user 2026-12-10): an ESP the installed system never mounts
-        # but boots from (Solus's, which clr-boot-manager mounts; gpt-auto's;
-        # a RAID's copy) is backed up as on stacked disks: bko-holt source
-        # open mounts it read-only (D9), the rest as before.
-        STACK_WHAT="an ESP the installed system never mounts ($UNMOUNTED_ESPS)"
-        say "the internal disks hold $STACK_WHAT, which it boots from: bko-holt source open opens them read-only and mounts it too, as on stacked disks"
-        release_src
-        run umount -R "$SRC" || die "can't unmount $SRC for bko-holt source open"
+    if [[ ${#DEEPIN_ROOTS[@]} -gt 0 ]]; then
+        # Its root has no os-release, and an empty /usr: bko-holt source open
+        # knows its layers, and refuses a second system beside it.
+        STACK_WHAT="a deepin 25, its system in layers on two filesystems"
+        say "${DEEPIN_ROOTS[*]}: deepin 25's immutable system: bko-holt source open opens the internal disks read-only and mounts it"
         open_stacked
     else
-        refuse_unmounted "$THIS backs up only what the installed system mounts"
+        [[ ${#ROOTS[@]} -ge 1 ]] || die "no installed system on the internal disks"
+        [[ ${#ROOTS[@]} -eq 1 ]] || die "more than one installed system (${ROOTS[*]}); $THIS handles one"
+        ROOT=${ROOTS[0]}
+        mount_installed "$ROOT"
+        run findmnt -R "$SRC"
+        if unmounted_esps; then
+            # E6 (the user 2026-12-10): an ESP the installed system never mounts
+            # but boots from (Solus's, which clr-boot-manager mounts; gpt-auto's;
+            # a RAID's copy) is backed up as on stacked disks: bko-holt source
+            # open mounts it read-only (D9), the rest as before.
+            STACK_WHAT="an ESP the installed system never mounts ($UNMOUNTED_ESPS)"
+            say "the internal disks hold $STACK_WHAT, which it boots from: bko-holt source open opens them read-only and mounts it too, as on stacked disks"
+            release_src
+            run umount -R "$SRC" || die "can't unmount $SRC for bko-holt source open"
+            open_stacked
+        else
+            refuse_unmounted "$THIS backs up only what the installed system mounts"
+        fi
     fi
 fi
 
-os=$( . "$SRC/etc/os-release" 2>/dev/null || . "$SRC/usr/lib/os-release"; echo "${PRETTY_NAME:-unknown}")
-host=$(tr -dc 'A-Za-z0-9.-' <"$SRC/etc/hostname" 2>/dev/null)
-if [[ -s $SRC/var/lib/backotter/install-id ]]; then
-    mid=$(tr -d '[:space:]' <"$SRC/var/lib/backotter/install-id")
+# What names the system, where the running system would read it: deepin's are
+# in its layers and in /persistent/var, and its root's own /etc and /var
+# aren't those.
+osrel=$SRC/etc/os-release namef=$SRC/etc/hostname idf=$SRC/var/lib/backotter/install-id
+if [[ $DEEPIN == yes ]]; then
+    osrel=$(in_src /etc/os-release /usr/lib/os-release)
+    [[ -n $osrel ]] || die "this deepin has no os-release in the layers of its /etc and /usr"
+    namef=$(in_src /etc/hostname) idf=$(in_src /var/lib/backotter/install-id)
+fi
+# shellcheck disable=SC1090  # the installed system's
+os=$( . "$osrel" 2>/dev/null || . "$SRC/usr/lib/os-release"; echo "${PRETTY_NAME:-unknown}")
+host=$(tr -dc 'A-Za-z0-9.-' 2>/dev/null <"${namef:-/dev/null}")
+if [[ -s $idf ]]; then
+    mid=$(tr -d '[:space:]' <"$idf")
     [[ $mid =~ ^[A-Za-z0-9._-]{1,64}$ && $mid != .* ]] || die "the installed system's /var/lib/backotter/install-id isn't an ID ('$mid')"
 else
     # This writes nothing to the internal disks, so it can't make one: the
@@ -1309,7 +1382,7 @@ since=$("$STOREPY" layouts-since "$WORK/snapshots-before.json" "$prev_sys" "${ci
 mkdir -p -m 700 "$WORK/bko" || die "can't make $WORK/bko"
 rm -f "$WORK/bko/system.json"
 # os-release as the installed system reads it: a symlink followed inside it.
-osrel=$(printf '%s\n' /etc/os-release /usr/lib/os-release | resolve_in_src | while read -r f; do [[ -f $SRC$f ]] && { echo "$SRC$f"; break; }; done)
+osrel=$(in_src /etc/os-release /usr/lib/os-release)
 # --root: the root directory's own metadata (owner, mode, times, xattrs and
 # SELinux label, ACLs, flags, project ID), which a snapshot of / taken with
 # --as-path / has no node for; bko-holt load's restore stage puts it back

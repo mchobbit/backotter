@@ -186,8 +186,8 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   `/persistent`, taken as they are on disk and restored verbatim, nothing
   regenerated; refused while it is writable, or a deploy, a merge or a
   cleanup isn't finished; live, or switched off through `bko-holt source
-  open` (the rescue stick's own backup calls that for an encrypted deepin,
-  not yet for an unencrypted one); a LUKS volume that crypttab opens with a
+  open` (the rescue stick's own backup calls that for every deepin, and
+  keeps an encrypted one's LUKS2 header); a LUKS volume that crypttab opens with a
   key file needs its header kept or `--key-file`, as `load` makes no keyslot
   of a file in deepin's layers; `src/deepin.rs`, `src/load/deepin.rs`,
   docs/design/deepin.md);

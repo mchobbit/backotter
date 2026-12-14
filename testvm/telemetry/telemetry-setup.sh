@@ -14,6 +14,9 @@
 #      2750; m joins group bkotel to read it), /usr/local/bin/bko-telemetry-recv.
 #      ~bkotel/.ssh and authorized_keys belong to root, so bkotel (which
 #      unpacks what clients send) can't change its own keys.
+#      Linger on for bkotel, and the desktop user units its systemd --user
+#      would start (pulseaudio, gpg-agent, keyring, gcr, speech-dispatcher)
+#      masked in ~bkotel/.config/systemd/user (dirs root's, links bkotel's).
 #   2. Bigfoot's ed25519 host key, read from its /etc/ssh over that same ssh
 #      session (which the Mac's known_hosts has checked: StrictHostKeyChecking
 #      =yes), never from an unchecked scan.
@@ -95,6 +98,27 @@ install -d -m 2750 -o bkotel -g bkotel /var/log/bko-telemetry
 chown -R bkotel:bkotel /var/log/bko-telemetry
 find /var/log/bko-telemetry -type d -exec chmod 2750 {} +
 usermod -aG bkotel m
+# Every push is an ssh login as bkotel; without linger each one started a
+# fresh systemd --user manager, which tried the desktop units below and
+# failed (pulseaudio: no ~/.config/pulse), ~1,200 journal lines a day.
+# Linger keeps one manager running; the units are masked for bkotel only.
+# The dirs stay root's (like ~/.ssh): bkotel can't add user units of its own.
+ud=/var/lib/bkotel/.config/systemd/user
+install -d -m 0755 -o root -g root /var/lib/bkotel/.config /var/lib/bkotel/.config/systemd "$ud"
+masked="pulseaudio.service pulseaudio.socket gpg-agent.socket gpg-agent-browser.socket
+    gpg-agent-extra.socket gpg-agent-ssh.socket gnome-keyring-daemon.service
+    gnome-keyring-daemon.socket gcr-ssh-agent.service gcr-ssh-agent.socket
+    speech-dispatcher.socket"
+for u in $masked; do
+    [ "$(readlink "$ud/$u" 2>/dev/null)" = /dev/null ] || ln -sfn /dev/null "$ud/$u"
+    chown -h bkotel:bkotel "$ud/$u"
+done
+[ "$(loginctl show-user bkotel -P Linger 2>/dev/null)" = yes ] || loginctl enable-linger bkotel
+if systemctl is-active -q "user@$(id -u bkotel).service"; then
+    # a running manager: make it read the masks and stop what it started
+    systemctl --user -M bkotel@ daemon-reload 2>/dev/null || true
+    systemctl --user -M bkotel@ stop $masked 2>/dev/null || true
+fi
 printf %s "$RECV" | base64 -d >/usr/local/bin/.bko-telemetry-recv.new
 chmod 0755 /usr/local/bin/.bko-telemetry-recv.new
 chown root:root /usr/local/bin/.bko-telemetry-recv.new
@@ -242,7 +266,8 @@ fi
 
 if [ "$dry" = 1 ]; then
     say "[dry-run] bigfoot (m@$BIGFOOT, sudo -n): user bkotel, /var/lib/bkotel/.ssh, store /var/log/bko-telemetry" \
-        "(bkotel 2750, m in group bkotel), /usr/local/bin/bko-telemetry-recv, bko-log-prune.timer (daily), a ping self-test"
+        "(bkotel 2750, m in group bkotel), linger for bkotel + its desktop user units masked," \
+        "/usr/local/bin/bko-telemetry-recv, bko-log-prune.timer (daily), a ping self-test"
     say "[dry-run] bigfoot: read its ed25519 host key over that checked ssh session"
     for h in "${hosts[@]}"; do
         say "[dry-run] $h: install /usr/local/sbin/bko-telemetry, bko-telemetry.{service,timer}," \

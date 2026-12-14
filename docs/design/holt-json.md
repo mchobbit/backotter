@@ -1832,7 +1832,7 @@ lists every one.
 | `password_needed` | new, `--json` only (`--repo` without `--password-file`) | | Repository |
 | `repo_has_password` | new, `--json` only | | internal |
 | `erase_required` | new, `--json` only (J19): a target that isn't blank, not in `--erase`, no record of this session | `disk`, `target`, `ours`, `same_identity` | Review with the disk in the ERASED list, or Start again |
-| `remake_after_restore` | new, `--json` only (J19): `assemble` or `format` would run again on a target this session's restore has begun on, with no `partition` in the same run wiping it first | `disk`, `target`, `stage` | Resume's Start again, or `--only open` |
+| `remake_after_restore` | new, `--json` only (J19): `assemble` or `format` would run again on a target this session's restore has begun on, with no `partition` in the same run wiping it first.  In text mode too, and with no restore begun (`load/keptwipe.rs`; "No remaking under a restore"): `assemble` would clear a container whose LUKS2 header the backup kept, on a target that nothing says was just emptied | `disk`, `target`, `stage` | Resume's Start again, or `--only open` |
 | `open_refused` | new, `--json` `--only open` (J14, RT10o): a target this session has no partition record of isn't an earlier restore's (`target::resumable`): its table isn't the layout's, it doesn't carry the layout's identifiers, it is the source machine's own disk (`same_identity`), or it can't be told from it (no WWID or serial on either side to compare; RT10o's review) | `disk`, `target`, `why` (`table`, `not_ours`, `same_identity`, `unknown_identity`) | Resume's Start again |
 | `key_lost` | new, `--only open` (J14, RT10o): a container whose only key was load's temporary one (no `--key-file` for it) can't be opened: the key's file is gone (a reboot), or, for LUKS and GELI, this session's boot replaced it with the restored key file | `name`, `kind`, `path` | Start again, or `--key-file NAME=FILE` with a key it opens with |
 | `plan_changed` | new, `--expect-plan` (J20): the run's `plan_sha256` isn't the one given | `expected`, `got`, `targets` (the disks whose identity moved) | back to Disks: a new plan and Review |
@@ -2335,9 +2335,24 @@ run would refuse):
   `remake_after_restore`.  The ways on are `--only open` and
   `--only mount`, or Start again (`--only partition` with `--erase`, then
   `--through`), which wipes first.
+- **Nor under a kept LUKS2 header, restore begun or not**
+  (`load/keptwipe.rs`; layload.md, "Stages check the disks").  `assemble` clears such a
+  container before its header goes back, so a run or plan in which it would
+  run has the same code, `stage` `assemble`, in text mode too, on each
+  target with one, unless the target is blank; or is named with `--erase`
+  and `partition` runs in the same run; or this session's `partition` wiped
+  it, nothing has gone on to `mount` since (`RUN_DIR/emptied`), and none of
+  these containers is open.  So it also comes where `restore.started` isn't
+  there: a tree mounted and filled by hand, a disk this session has no
+  record of wiping (an earlier boot's restore), an `assemble` that failed
+  with a container still open.  A target that already has `erase_required`
+  or `remake_after_restore` isn't given it twice.  The ways on are the same
+  two.  bko-stick-restore and bs1-restore take the second: refused for this
+  alone, they plan `--only partition` (no `--commit`), and after their own
+  confirmation to erase the disk run it, then `--through restore`.
 - The plan shows both ahead (`will_erase`, `writes`, and the problems), so
   Review's ERASED list is bko-holt's.
-- Text mode is unchanged now: an administrator's `--commit` without
+- Text mode is otherwise unchanged now: an administrator's `--commit` without
   `--erase` onto the source's own disk behaves as today.  J19 says when
   text mode gets the gate.
 
@@ -6277,7 +6292,8 @@ Built 2026-12-07 (RT10N_FIX).
   this session's partition record shows load wrote it (`erase_required`),
   and nothing is made anew under a begun restore unless the same run wipes
   first (`remake_after_restore`); the plan shows `will_erase` and `writes`;
-  text mode unchanged until after OtterGrind1, then the user decides
+  text mode unchanged (but for a kept LUKS2 header's container, since
+  2026-12-14) until after OtterGrind1, then the user decides
   whether it gets the same gate (*recommended*: today `--commit` alone can
   luksFormat the machine's own disk or restore into its old filesystems,
   and the screens' Resume path passes no `--erase`).  Or the gate in text

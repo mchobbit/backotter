@@ -10,7 +10,9 @@
 # touches only that disk.  Leaves BootNext on the restored system; the caller
 # reboots.  RUN can be restored any number of times: each attempt logs to its own
 # runs/RUN/restores/STAMP/, where RESTORED marks success (STAMP-plan for a
-# --plan-only).
+# --plan-only).  In one boot of the stick too, once nothing of the internal
+# disk is mounted or open any more: an attempt that failed with its tree
+# mounted leaves it so, and the preflight stops at that.
 #
 # On Linux any disk besides the internal disk, the drive and the stick is a
 # bystander (a made-up block device such as the stick's zram0 is no disk:
@@ -90,6 +92,19 @@ mkdir -p "$ATTEMPT" || { echo "can't make $ATTEMPT" >&2; exit 2; }
 LOG=$ATTEMPT/restore.log
 touch "$LOG"
 [[ ${#REFORMAT[@]} -eq 0 ]] || printf '%s\n' "${REFORMAT[@]}" >"$ATTEMPT/reformat"
+
+# kept_refusal PLAN: whether the only thing load's refused text plan has
+# against it is that assemble would clear containers whose LUKS2 headers the
+# backup kept, over a restore from earlier in this boot, finished or not
+# (holt/src/load/keptwipe.rs, whose words these are; bko-stick-restore's
+# kept_refusal).  Every problem counted in its "# Problems (N)" has to be
+# that one.
+kept_refusal() {
+    awk '/^# Problems \([0-9]+\)/ { f = 1; want = $3; gsub(/[^0-9]/, "", want); next }
+         f && /^#   - / { n++; if (!index($0, ": assemble would clear the LUKS containers whose headers the backup kept, ")) other = 1; next }
+         f { exit }
+         END { exit !(n > 0 && n == want + 0 && !other) }' "$1"
+}
 
 finish() {
     local rc=$?
@@ -308,10 +323,23 @@ LOADED=yes
 "${LOAD[@]}" >"$ATTEMPT/plan.txt" 2>&1
 rc=$?
 tee -a "$LOG" <"$ATTEMPT/plan.txt"
+PLANS=("$ATTEMPT/plan.txt") REDO=no
+# A restore from earlier in this boot is on the disk, and load won't clear
+# its containers, whose LUKS2 headers the backup kept, unless the partition
+# stage wipes the disk first: planned so here (no --commit: nothing is
+# written), and run so only after the wipe below, which --erase-serial asked
+# for.  This plan has load's other checks too, so nothing else is passed over.
+if [[ $rc -eq 4 ]] && kept_refusal "$ATTEMPT/plan.txt"; then
+    say "a restore from earlier in this boot, finished or not, is on $disk: load won't restore over it, so the plan is to erase it first, from the partition stage (the Problems above are only that)"
+    "${LOAD[@]}" --only partition >"$ATTEMPT/plan-erase.txt" 2>&1
+    rc=$?
+    tee -a "$LOG" <"$ATTEMPT/plan-erase.txt"
+    PLANS+=("$ATTEMPT/plan-erase.txt") REDO=yes
+fi
 [[ $rc -eq 0 ]] || die "the restore plan found problems (exit $rc); nothing has been erased"
 if [[ -n $FREEBSD || $ONLY_DISK == no ]]; then
     for d in "$drive" ${stick:+"$stick"}; do
-        ! grep -qE "/dev/$d([^a-z0-9]|$)" "$ATTEMPT/plan.txt" || die "the plan touches /dev/$d; nothing has been erased"
+        ! grep -qE "/dev/$d([^a-z0-9]|$)" "${PLANS[@]}" || die "the plan touches /dev/$d; nothing has been erased"
     done
 else
     # Linux with load --only-disk: a disk, or a partition of it, that the
@@ -319,12 +347,13 @@ else
     # Not the plan's other comments: under --only-disk its notes list the
     # disks it leaves alone, the drive and the stick among them.
     for d in "$drive" ${stick:+"$stick"} $bystanders; do
-        ! awk -v re="/dev/$d(p?[0-9]+)?([^a-z0-9]|\$)" '(!/^#/ || /^#   .* -> \/dev\//) && $0 ~ re { f = 1 } END { exit !f }' "$ATTEMPT/plan.txt" ||
+        ! awk -v re="/dev/$d(p?[0-9]+)?([^a-z0-9]|\$)" '(!/^#/ || /^#   .* -> \/dev\//) && $0 ~ re { f = 1 } END { exit !f }' "${PLANS[@]}" ||
             die "the plan touches /dev/$d; nothing has been erased"
     done
 fi
 if [[ $PLAN_ONLY == yes ]]; then
     say "plan only: nothing has been erased"
+    [[ $REDO == no ]] || say "the restore from earlier in this boot is still on $disk; a restore without --plan-only erases it first"
     exit 0
 fi
 
@@ -388,6 +417,7 @@ must udevadm settle
 fi
 
 step "repartitioning, reformatting and restoring"
+if [[ $REDO == yes ]]; then must "${LOAD[@]}" --only partition --commit; fi
 must "${LOAD[@]}" --through restore --commit
 
 step "comparing the restored files with the backup"

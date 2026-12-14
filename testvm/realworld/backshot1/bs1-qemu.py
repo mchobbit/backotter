@@ -64,11 +64,14 @@ It needs --luks-typed --luks-monitor (it asks through Plymouth), and is
 attended: bs1-adopt gets BS1_DEEPIN_UNLOCK=no (bs1-luks, "deepin").
 --deepin-unlock leaves bs1-adopt its default instead: the hands-free run,
 family D, with those two options still, for the boots without the drive and
-for the rollback entry, whose initrd keeps deepin's own prompt.  Its graphics card
-is virtio-vga, the one it was installed on (guest_vga; --vga MODEL for
-another): on QEMU's standard one its desktop finds a better screen mode
-for GRUB, and writes grub.cfg and its themes again at two boots, the
-source's and then the restored system's (run c3).
+for the rollback entry, whose initrd keeps deepin's own prompt.  A guest
+without encryption (deepin-bootstrap-qemu.sh --plain: its folder has no
+passphrase) takes none of the three: the same boots, and nothing typed at any
+but the Enter that confirms.  Deepin's graphics card is virtio-vga, the one
+it was installed on (guest_vga; --vga MODEL for another): on QEMU's standard
+one its desktop finds a better screen mode for GRUB, and writes grub.cfg and
+its themes again at two boots, the source's and then the restored system's
+(run c3).
 
 The firmware as vm-run would give the guest (its vm-run-options): a guest
 with --guest-vars FILE and Secure Boot on (no --no-secure-boot) boots with
@@ -754,15 +757,15 @@ def sysupdate_boots(root, vm, run, restores):
     return True
 
 
-def deepin_boots(root, vm, run, restores, off, boot, typed, pinned=None):
+def deepin_boots(root, vm, run, restores, off, boot, typed, pinned=None, luks=True):
     """The restored deepin's "Rollback to ..." entry booted once, by
     grub-reboot, then its default again (next_entry is spent), each checked
     by bs1-verify --boot against the baseline.  Each is a power-off and
     BOOT(NAME, TYPED), not a reboot, since the passphrase is typed from
     there: always at the rollback's, whose initrd bs1-adopt doesn't remake,
-    and at the default's if TYPED (an attended run).  PINNED() says whether
-    the fixed host key is presented.  (The VM running at the end, whether it
-    answered.)"""
+    and at the default's if TYPED (an attended run); at neither without LUKS,
+    where nothing asks.  PINNED() says whether the fixed host key is
+    presented.  (The VM running at the end, whether it answered.)"""
     drive = f"mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL={LABEL} /mnt/bs1-backup"
     _, out = root.run(DEEPIN_ROLLBACK, 60)
     m = re.fullmatch(r"(\d+) ([0-9a-f]{64}\.\d+)", out.strip())
@@ -776,7 +779,7 @@ def deepin_boots(root, vm, run, restores, off, boot, typed, pinned=None):
         return vm, True
     for which, said, image in (("rollback", "the restored rollback", f"/boot/immutable/{dep}/vmlinuz-"), ("default", "then the restored default", "/boot/vmlinuz-")):
         off(vm, root)
-        vm = boot(f"restored-{which}", typed or which == "rollback")
+        vm = boot(f"restored-{which}", luks and (typed or which == "rollback"))
         up = root.up(vm.proc)
         check(up, f"{said} boots and answers")
         if not up:
@@ -797,7 +800,7 @@ DEEPIN_ASKS = "for i in $(seq 60); do for c in /proc/[0-9]*/comm; do [ \"$(cat $
 DEEPIN_ASKS_S = 60
 
 
-def deepin_confirm(root, run, boot, off, typed, press):
+def deepin_confirm(root, run, boot, off, typed, press, luks=True):
     """The restored deepin's rollback entry booted once more and confirmed, as
     a person would who means it: deepin waits for that for ever (its question
     has no countdown), so nothing is pressed for DEEPIN_ASKS_S s, which must
@@ -807,12 +810,13 @@ def deepin_confirm(root, run, boot, off, typed, press):
     backup.  BOOT(NAME, TYPED, STAY): STAY ends QEMU at the guest's reboot,
     so that the next boot's passphrase can be typed: always, as the new
     default's initrd and crypttab are from before bs1-adopt, and with nothing
-    typed it never answered (run c5, hands-free).  It runs last and on
-    overlays of its own, as the disks before it are the earlier checks'."""
+    typed it never answered (run c5, hands-free); without LUKS nothing asks,
+    and nothing is typed.  It runs last and on overlays of its own,
+    as the disks before it are the earlier checks'."""
     tools = "/mnt/bs1-backup/backshot1"
     base = f"{tools}/runs/{run}/baseline"
     drive = f"mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL={LABEL} /mnt/bs1-backup"
-    vm = boot("confirm-default", typed, False)
+    vm = boot("confirm-default", luks and typed, False)
     up = root.up(vm.proc)
     check(up, "the restored default boots, before a rollback is confirmed")
     if not up:
@@ -824,7 +828,7 @@ def deepin_confirm(root, run, boot, off, typed, press):
     if rc != 0:
         return vm
     off(vm, root)
-    vm = boot("confirm-rollback", True, True)
+    vm = boot("confirm-rollback", luks, True)
     up = root.up(vm.proc)
     check(up, "the rollback entry boots again")
     if not up:
@@ -846,7 +850,7 @@ def deepin_confirm(root, run, boot, off, typed, press):
     if not ended:
         return vm
     vm.wait_off()
-    vm = boot("confirmed", True, False)
+    vm = boot("confirmed", luks, False)
     up = root.up(vm.proc)
     check(up, "the system boots after the confirmed rollback")
     if not up:
@@ -859,7 +863,9 @@ def deepin_confirm(root, run, boot, off, typed, press):
     check(rc == 0, "bs1-deepin confirmed-check: the rollback is the default now, as status.list and grub.cfg have it")
     rc, out = root.run(f"bash -c '. {tools}/bs1-common && system_settled >/dev/null 2>&1; failed_units | comm -13 {base}/failed-units.txt -'", 400)
     check(rc == 0 and not out.strip(), f"no unit fails there that didn't before the backup: {' '.join(out.split()) or 'none'}")
-    root.show(f"bash {tools}/bs1-verify --unlock", 120)      # said, not checked: whose initrd the default has now
+    rc, out = root.show(f"bash {tools}/bs1-verify --unlock", 120)
+    if not luks:      # with LUKS said, not checked: whose initrd the default has now
+        check(rc == 0 and "UNLOCK=none" in out, "bs1-verify --unlock: there is no LUKS volume (UNLOCK=none)")
     off(vm, root)
     return vm
 
@@ -1641,7 +1647,8 @@ def main():
                 up = sysupdate_boots(root, vm, run, restores)
             if rc == 0 and deepin and attempt == a.restores:
                 vm, up = deepin_boots(root, vm, run, restores, off,
-                                      lambda name, typed: boot(name, [internal_disk(internal, a.bios or by_firmware), usb_drive], typed), typed_restore, host_key_is_pinned)
+                                      lambda name, typed: boot(name, [internal_disk(internal, a.bios or by_firmware), usb_drive], typed),
+                                      typed_restore, host_key_is_pinned, luks=passfile is not None)
             if up and attempt == a.restores:
                 _, out = root.run(f"ls -d {restores}/*[0-9] | wc -l; cat {restores}/*[0-9]/RESULT | grep -c PASS")
                 check(out.split() == [str(a.restores), str(a.restores)], f"each of the {a.restores} restores kept its own PASS")
@@ -1672,8 +1679,8 @@ def main():
         rw1a.overlay(drive2, drive, "40G")
         shutil.copy(vars_file, f"{w}/confirm-vars-before.fd")
         disks2 = [internal_disk(internal2, a.bios or by_firmware), rw1a.usb("drive", drive2, LABEL)]
-        vm = deepin_confirm(root, run, lambda name, typed, stay: boot(name, disks2, typed and passfile is not None, stay=stay), off, typed_restore,
-                            lambda: monitor_key(f"{w}/monitor-confirm-rollback.sock", "ret"))
+        vm = deepin_confirm(root, run, lambda name, typed, stay: boot(name, disks2, typed, stay=stay), off, typed_restore,
+                            lambda: monitor_key(f"{w}/monitor-confirm-rollback.sock", "ret"), luks=passfile is not None)
         vm.stop()
         shutil.move(f"{w}/confirm-vars-before.fd", vars_file)
         if a.discard_on_pass and not fails:

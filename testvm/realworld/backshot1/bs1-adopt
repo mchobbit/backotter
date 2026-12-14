@@ -87,9 +87,14 @@ SLK_PKGS=/var/lib/pkgtools/packages
 # restore brings it back) and adopt's own updates, as it's written first.
 # BackShot1's by its name, and by its first line.
 SLEEP_DROPINS="/etc/systemd/sleep.conf.d/90-backshot1.conf /etc/elogind/sleep.conf.d/90-backshot1.conf"
+# SteamOS 3.9's own /usr/lib/systemd/sleep.conf.d/steamos-suspend-then-hibernate.conf
+# allows hibernation and sorts after 90-backshot1.conf (the last one wins), so
+# there the same text goes into SLEEP_LAST too.  steamos-bootstrap.sh's seed
+# has both files already, word for word.
+SLEEP_LAST=/etc/systemd/sleep.conf.d/zz-backshot1.conf
 SLEEP_HEAD="# BackShot1 (bs1-adopt): this testbed never sleeps"
 no_sleep() {
-    local sd=${SLEEP_DROPINS%% *} el=${SLEEP_DROPINS##* } f content
+    local sd=${SLEEP_DROPINS%% *} el=${SLEEP_DROPINS##* } f content files
     # FreeBSD's base system suspends only when asked (acpiconf, zzz).
     if [[ $init == bsd ]]; then echo "FreeBSD: nothing here suspends by itself; nothing set"; return 0; fi
     if [[ $init == systemd ]]; then f=$sd
@@ -105,16 +110,20 @@ AllowSuspend=no
 AllowHibernation=no
 AllowSuspendThenHibernate=no
 AllowHybridSleep=no"
-    if [[ -f $f && $(cat "$f") == "$content" ]]; then echo "unchanged: $f"; return 0; fi
-    if mkdir -p "${f%/*}" && printf '%s\n' "$content" >"$f"; then
-        echo "wrote $f"
-    else
-        echo "bs1-adopt: couldn't write $f: an idle desktop could suspend the machine" >&2
-    fi
+    files=("$f")
+    [[ ${distro:-} != steamos ]] || files+=("$SLEEP_LAST")
+    for f in "${files[@]}"; do
+        if [[ -f $f && $(cat "$f") == "$content" ]]; then echo "unchanged: $f"; continue; fi
+        if mkdir -p "${f%/*}" && printf '%s\n' "$content" >"$f"; then
+            echo "wrote $f"
+        else
+            echo "bs1-adopt: couldn't write $f: an idle desktop could suspend the machine" >&2
+        fi
+    done
 }
 sleep_on() {
     local f found=0
-    for f in $SLEEP_DROPINS; do
+    for f in $SLEEP_DROPINS ${SLEEP_LAST:-}; do
         [[ -f $f ]] || continue
         if [[ $(head -n 1 "$f") != "$SLEEP_HEAD"* ]]; then
             echo "bs1-adopt: $f isn't BackShot1's; left there" >&2
@@ -1107,6 +1116,8 @@ STEAMOS_KEEP_LINES="/etc/hostname
 /etc/systemd/system/sockets.target.wants/avahi-daemon.socket
 /etc/systemd/system/dbus-org.freedesktop.Avahi.service
 /etc/systemd/sleep.conf.d/90-backshot1.conf
+/etc/systemd/sleep.conf.d/zz-backshot1.conf
+/etc/udev/rules.d/98-backshot1.rules
 /etc/firewalld/zones/*"
 steamos_keep() {
     local line added=0 lines=$STEAMOS_KEEP_LINES
@@ -1121,6 +1132,28 @@ steamos_keep() {
         added=$((added + 1))
     done <<<"$lines"
     if [[ $added -eq 0 ]]; then echo "unchanged: $STEAMOS_KEEP"; else echo "$STEAMOS_KEEP: $added lines added"; fi
+}
+
+# SteamOS automounts every ext4 on an sd* disk at boot (udev's
+# 99-steamos-automount.rules on 3.8, 99-holo-automount.rules on 3.9, then
+# hwsupport/block-device-event.sh), the backup drive too: fsck.ext4 -y on it,
+# a mount of its own under /run/media, and chmod 777 of its root where the
+# user can't write.  Both rules pass over a device without
+# ID_FS_USAGE=filesystem, so ours, read between 60-persistent-storage.rules
+# (the by-label links are made by then) and them, drops that property from
+# BackShot1's drives.  Nothing else reads it after that; udisks then offers
+# the desktop no mount of them either.  The same file as steamos-bootstrap.sh's
+# seed.
+STEAMOS_UDEV=/etc/udev/rules.d/98-backshot1.rules
+steamos_no_automount() {
+    local content='# BackShot1 (bs1-adopt): SteamOS'"'"'s automounter (99-steamos-automount.rules,
+# 99-holo-automount.rules) keeps off BackShot1'"'"'s drives.
+SUBSYSTEM=="block", KERNEL=="mmcblk*|sd*", ENV{ID_FS_LABEL}=="bs1-*", ENV{ID_FS_USAGE}=""'
+    if [[ -f $STEAMOS_UDEV && $(cat "$STEAMOS_UDEV") == "$content" ]]; then echo "unchanged: $STEAMOS_UDEV"; return 0; fi
+    mkdir -p "${STEAMOS_UDEV%/*}" && printf '%s\n' "$content" >"$STEAMOS_UDEV" ||
+        { echo "bs1-adopt: couldn't write $STEAMOS_UDEV: SteamOS would fsck and mount the backup drive at every boot" >&2; return 1; }
+    echo "wrote $STEAMOS_UDEV"
+    udevadm control --reload || true
 }
 
 # NixOS builds /etc from its configuration, so all of that goes in there.
@@ -1498,6 +1531,8 @@ else
     open_firewall
 fi
 if [[ $distro == steamos ]]; then
+    echo "== SteamOS: its automounter off the backup drive"
+    steamos_no_automount || exit 1
     echo "== SteamOS: adopt's /etc files on the update keep list"
     steamos_keep
 fi

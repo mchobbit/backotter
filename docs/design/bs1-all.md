@@ -275,8 +275,8 @@ testbed has sets it aside with `waiting`:
   branch not merged into main; centos (it passed on g3 on 2026-12-14, driven
   by hand) has an installer started by kexec, which the `bootstrap` step
   can't follow; rhel needs bko-holt support, a rehearsal and
-  the user's DVD; steamos's first boot (the OOBE) and update step need a
-  person; **FreeBSD is out**: the a100-bsd lane has its own stick, UFS drive
+  the user's DVD; steamos's first hardware run is still to come, and its
+  update into slot B is a step no driver does; **FreeBSD is out**: the a100-bsd lane has its own stick, UFS drive
   and driver path, not trivially in.
 
 Each waiting row names a lane for when it joins.

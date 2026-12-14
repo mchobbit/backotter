@@ -48,7 +48,9 @@
 # /esp are automounts, triggered before each coverage check.  It stops if
 # an update waits for its reboot or runs, steamcl boots another slot next,
 # both slots hold one build, or the layout isn't the one load restores
-# (bs1-steamos preflight); masks atomupd and rauc for this boot; records
+# (bs1-steamos preflight and busy); stops and masks atomupd and rauc for this
+# boot before that, --preflight too, as Game Mode's Steam client starts
+# atomupd at each start of its own; records
 # both slots in the baseline (slots.txt); and fails if the running and
 # chosen slot, the boot records' choosing keys or the update marks moved
 # while it ran.
@@ -321,6 +323,26 @@ sysupdate_moved() { python3 "$HERE/bs1-sysupdate" state; }
 # bko-holt dump's flags here: a sysupdate image's LUKS2 headers (GNOME OS's
 # root: dump keeps it always) go to DIR, beside the layout, for load.
 dump_flags() { if is_sysupdate; then echo "--luks-header-dir $1"; fi; }
+# An update being written or waiting for its reboot (bs1-steamos busy).
+steamos_busy() {
+    local problems rc
+    problems=$(python3 "$HERE/bs1-steamos" busy)
+    rc=$?
+    [[ $rc -eq 0 && -z $problems ]] && return 0
+    if [[ $rc -eq 1 && -n $problems ]]; then echo "$problems"; else echo "bs1-steamos busy failed (exit $rc)${problems:+: $problems}"; fi
+    return 1
+}
+# SteamOS: Game Mode's Steam client starts atomupd whenever it starts, with
+# no update under way, so atomupd running is no reason to stop.  With none
+# under way or waiting, it is stopped and masked for this boot (in /run:
+# nothing on the disk), here for --preflight and phase 1 alike, before the
+# checks that refuse a running one; and asked again, for an update that began
+# meanwhile.
+if is_steamos; then
+    why=$(steamos_busy) || die "$why"
+    steamos_hold_updates
+    why=$(steamos_busy) || die "an update began as atomupd was stopped, which cut it short; reboot, update again, then back up: $why"
+fi
 if is_ostree || is_abroot || is_steamos || is_sysupdate; then
     for u in $UPDATERS; do
         ! systemctl is-active -q "$u.service" || die "$u.service is running: an update may be under way; wait for it to finish"
@@ -567,7 +589,7 @@ if [[ ${1:-} == --preflight ]]; then
         why=$(steamos_preflight "$tmp") || { rm -f "$tmp"; die "$why"; }
         steamos_automounts
         (check_coverage "$disk" "$tmp") || { rm -f "$tmp"; exit 1; }
-        say "SteamOS: slot $(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["boot"]["steamos"]["self"])' "$tmp") is running; phase 1 masks atomupd.service and rauc.service for this boot (--runtime)"
+        say "SteamOS: slot $(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["boot"]["steamos"]["self"])' "$tmp") is running; atomupd.service and rauc.service are masked until the next boot (--runtime)"
         say "phase 1 mounts the other slot read-only under $RO_MOUNTS, as the layout's mount hints say: $(python3 -c 'import json, sys; print(" ".join(s["path"] for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or [] if s.get("from") is None))' "$tmp")"
     fi
     if is_puppy; then
@@ -609,7 +631,11 @@ if [[ ${1:-} == --preflight ]]; then
     say "unlocking at boot: $(head -n 1 <<<"$unlock")"
     tail -n +2 <<<"$unlock"
     echo "UNLOCK=${unlock%%:*}"
-    say "PREFLIGHT OK: nothing was changed"
+    if is_steamos; then
+        say "PREFLIGHT OK: nothing was changed on the disk; no update can run until the next boot (reboot to update)"
+    else
+        say "PREFLIGHT OK: nothing was changed"
+    fi
     exit 0
 fi
 

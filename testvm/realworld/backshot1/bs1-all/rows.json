@@ -1845,22 +1845,34 @@
   {
    "id": "bs-steamos",
    "os": "SteamOS 3",
-   "stack": "Valve's image, two A/B slots",
+   "stack": "Valve's 3.8.14 system image written whole (no LUKS), then one update into B: two A/B slots, steamcl+GRUB, read-only btrfs roots",
    "kind": "bootstrap",
    "bootstrap": {
     "script": "steamos-bootstrap.sh",
-    "args": [],
-    "inputs": [],
-    "ok": "",
+    "args": [
+     "--keys",
+     "{KEYS}",
+     "{SERIAL}",
+     "{HOST}"
+    ],
+    "inputs": [
+     {
+      "name": "steamdeck-oobe-system-image-20260707.10-3.8.14.img.zst",
+      "dirs": [
+       "/bkoscratch/rebuild-inputs/steamos3"
+      ]
+     }
+    ],
+    "ok": "BKO-STEAMOS-INSTALL-OK",
     "limit_min": 90
    },
    "origin_serial": null,
-   "lane": "a100",
-   "attended": true,
+   "lane": "x13",
+   "attended": false,
    "unlock": "none",
    "extra_checks": [],
    "est_min": 0,
-   "notes": "",
+   "notes": "The rehearsal (steamos-bootstrap-qemu.sh) passes on Chopin and Cinqcent, last on 2026-12-14 at 78305652. No person needed: the seed has SSH on from the first boot. The image's sha256 is pinned in the script (e55d0747...; 3,290,798,387 bytes), on Chopin. Secure Boot off (steamcl isn't signed). README.md, \"SteamOS 3\".",
    "mode": "cycle",
    "halves": [
     "I",
@@ -1868,7 +1880,7 @@
     "B"
    ],
    "first_boot_typed": false,
-   "waiting": "its first boot (the OOBE) and the update step need a person at the screen beyond a passphrase (steamos-bootstrap.sh; steamos.md S10 waits for the user)"
+   "waiting": "its first hardware run (on x13, driven by hand) is still to come, and between the first boot and adopt it needs one update into slot B and a reboot (steamos-update; README.md, \"SteamOS 3\"), a step no driver does yet"
   },
   {
    "id": "bs-freebsd",

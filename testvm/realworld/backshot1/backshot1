@@ -86,7 +86,8 @@
 #                                 SteamOS: the slot this boot started
 #   backshot1 reboot-other        SteamOS: boot the other slot (holo-reboot
 #                                 --reboot-other: its flag is sticky, so a
-#                                 second one comes back), then wait-host
+#                                 second one comes back): the drive let go and
+#                                 the next boot waited for, as restart does
 #
 # Hands-free (README.md, "The hands-free cycle"):
 #
@@ -112,7 +113,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 die() { echo "backshot1: $*" >&2; exit 1; }
 
-usage() { sed -n '3,109p' "$0"; exit 2; }
+usage() { sed -n '3,110p' "$0"; exit 2; }
 if [[ ${1:-} == --on ]]; then
     [[ -n ${2:-} ]] || die "--on wants a testbed: a100, x13 or g3"
     export BS1_CONF=$2    # exported: this script's calls of itself need it
@@ -838,6 +839,30 @@ rest_password_check() {
         die "$KEYS/rest-password has a byte that isn't printable ASCII (a newline, a NUL, a control or non-ASCII character): it must be printf '%s' PASSWORD, printable ASCII"
 }
 
+# reboot_host CMD: the installed system restarted by CMD (restart,
+# reboot-other), after lane_guard: the drive let go (bs1-release), then CMD,
+# then its next boot waited for, by its boot id, as the old one may still
+# answer for a while.  Dies if the boot id can't be read, the drive isn't let
+# go, the same boot still answers 5 min later, or what wait-host then finds is
+# the same boot (SSH failed once, and nothing had restarted).
+reboot_host() {
+    local idcmd boot now wait end
+    idcmd='cat /proc/sys/kernel/random/boot_id 2>/dev/null || sysctl -n kern.boottime'
+    boot=$(on_host "$idcmd" </dev/null) && [[ -n $boot ]] || die "can't read $HOST's boot id: not restarted"
+    wait=${BS1_RELEASE_WAIT:-60}
+    [[ $wait =~ ^[0-9]+$ ]] || die "BS1_RELEASE_WAIT is seconds, not \"$wait\""
+    on_host "sh -s -- '$BACKUP_LABEL' $wait" <"$here/bs1-release" || die "the drive isn't let go (above): not restarted"
+    on_host "$1" </dev/null || true
+    end=$(( $(date +%s) + 300 ))
+    while now=$(on_host "$idcmd" 2>/dev/null </dev/null) && [[ $now == "$boot" ]]; do
+        [[ $(date +%s) -lt $end ]] || die "$HOST is still in the same boot 5 min after its reboot was asked for"
+        sleep 5
+    done
+    "$0" wait-host
+    now=$(on_host "$idcmd" </dev/null) && [[ -n $now ]] || die "$HOST answers, but not with its boot id: can't tell whether it restarted"
+    [[ $now != "$boot" ]] || die "$HOST is still in the same boot: it never restarted"
+}
+
 # BackShot1All's steps (docs/design/bs1-all.md, "b. backshot1's new steps").
 usage_err() { echo "backshot1: $*" >&2; exit 2; }
 # printable FILE: FILE is printable ASCII alone, no newline (a passphrase).
@@ -1530,16 +1555,13 @@ reboot-other)
     # SteamOS's own tool (docs/design/steamos.md, Decision 7): it sets
     # boot-other on this slot's boot record and asks for the other one, on
     # the ESP only.  3.8.14 has only steamos-reboot.  The drive is let go
-    # first, as before any reboot.
+    # first, and the next boot waited for, as restart does.
     # shellcheck disable=SC2016  # expanded on the host
     on_host 'grep -qx "ID=steamos" /etc/os-release && { command -v holo-reboot || command -v steamos-reboot; } >/dev/null' </dev/null ||
         die "$HOST isn't SteamOS, or has neither holo-reboot nor steamos-reboot"
-    machine_check host
+    lane_guard host
     # shellcheck disable=SC2016  # expanded on the host
-    on_host 'r=$(command -v holo-reboot || command -v steamos-reboot)
-             findmnt -nro TARGET -S LABEL='"$BACKUP_LABEL"' | while read -r d; do umount "$d"; done
-             sync; "$r" --reboot-other' </dev/null || true
-    "$0" wait-host
+    reboot_host 'r=$(command -v holo-reboot || command -v steamos-reboot); sync; "$r" --reboot-other || echo "$r --reboot-other: exit $?" >&2'
     ;;
 hold)
     # The boot's hold, by the drive's bs1-hold (bs1-all.md, "a. bs1-hold").
@@ -1649,22 +1671,11 @@ restart)
     # may still answer for a while).
     [[ $# -eq 1 ]] || usage_err "usage: backshot1 restart"
     lane_guard host
-    idcmd='cat /proc/sys/kernel/random/boot_id 2>/dev/null || sysctl -n kern.boottime'
-    boot=$(on_host "$idcmd" </dev/null) && [[ -n $boot ]] || die "can't read $HOST's boot id: not restarted"
-    wait=${BS1_RELEASE_WAIT:-60}
-    [[ $wait =~ ^[0-9]+$ ]] || die "BS1_RELEASE_WAIT is seconds, not \"$wait\""
-    on_host "sh -s -- '$BACKUP_LABEL' $wait" <"$here/bs1-release" || die "the drive isn't let go (above): not restarted"
     if [[ -n $BSD ]]; then
-        on_host 'sync; shutdown -r now >/dev/null 2>&1 </dev/null &' </dev/null || true
+        reboot_host 'sync; shutdown -r now >/dev/null 2>&1 </dev/null &'
     else
-        on_host 'sync; { systemctl reboot || reboot; } >/dev/null 2>&1 </dev/null &' </dev/null || true
+        reboot_host 'sync; { systemctl reboot || reboot; } >/dev/null 2>&1 </dev/null &'
     fi
-    end=$(( $(date +%s) + 300 ))
-    while now=$(on_host "$idcmd" 2>/dev/null </dev/null) && [[ $now == "$boot" ]]; do
-        [[ $(date +%s) -lt $end ]] || die "$HOST is still in the same boot 5 min after its reboot was asked for"
-        sleep 5
-    done
-    exec "$0" wait-host
     ;;
 bootstrap)
     # An install by testvm/realworld/SCRIPT, from the stick (bs1-all.md,

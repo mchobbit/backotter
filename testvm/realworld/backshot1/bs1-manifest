@@ -1083,6 +1083,10 @@ STEAMOS_EXPECTED = ["etc/steamos-atomupd", "etc/steamos-atomupd/remote-info.conf
                     "var/mnt/var/lib/systemd/random-seed", "var/mnt/var/lib/systemd/timesync/clock",
                     "var/mnt/var/lib/systemd/timers/*", "var/mnt/var/lib/NetworkManager/*",
                     "var/mnt/var/lib/bluetooth/*", "var/mnt/var/lib/sddm/*", "var/mnt/var/lib/iwd/*"]
+# steam.sh makes these two links of the user's home again at every start of
+# the Steam client (rm -f, ln -s), so Game Mode does at every boot: a new
+# mtime is right for them, and nothing else (steam_link_remade).
+STEAMOS_STEAM_LINK = re.compile(r"home/[^/]+/\.steam(?:path|pid)")
 # Added by the restore: load's log, in home's offload (as var/log/bko-holt).
 STEAMOS_ADDED = ["home/.steamos/offload/var/log/bko-holt", "home/.steamos/offload/var/log/bko-holt/*"]
 # Each slot's /etc upper root and its overlay's lower (the slot's rootfs's
@@ -2122,6 +2126,13 @@ def linked(row):
     return len(row) > 8 and row[7] != "-"
 
 
+def steam_link_remade(rel, a, b):
+    """Whether REL is ~/.steampath or ~/.steampid, a symlink in both, with
+    the same target, owner and mode: only its mtime may differ."""
+    return (STEAMOS_STEAM_LINK.fullmatch(rel) is not None and stat.S_ISLNK(int(a[0], 8)) and stat.S_ISLNK(int(b[0], 8))
+            and a[:4] + a[5:6] == b[:4] + b[5:6] and links_same(a, b))
+
+
 def same(rel, a, b, store, ostree=None, abroot=None, remade_also=(), steamos=False, puppy=()):
     # A directory's size only says how big it has ever been, and its mtime
     # moves whenever something inside it does.
@@ -2133,6 +2144,8 @@ def same(rel, a, b, store, ostree=None, abroot=None, remade_also=(), steamos=Fal
     if not (steamos and steamos_strict(rel)) and any(fnmatch.fnmatch(logical(rel, ostree, abroot, steamos, puppy), pat) for pat in remade):
         # Written again by the running system, so its flags are its kernel's.
         return a[:4] + a[5:6] == b[:4] + b[5:6] and links_same(a, b, flags=False)
+    if steamos and steam_link_remade(rel, a, b):
+        return True
     return a[:6] == b[:6] and links_same(a, b)
 
 

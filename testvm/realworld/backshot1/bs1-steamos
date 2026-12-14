@@ -12,6 +12,16 @@ bs1-steamos preflight LAYOUT      the layout load restores (all eight
                                   layout's backup_sources; prints each
                                   problem, exit 1 if any; exit 2 (and says
                                   why) if it couldn't tell
+bs1-steamos busy                  an update being written, or written and
+                                  waiting for its reboot, as the running
+                                  system tells it: rauc.service, atomupd's
+                                  own update status (asked only while it
+                                  runs) and the update marks.  atomupd
+                                  merely running isn't one: Game Mode's
+                                  Steam client starts it.  Prints each
+                                  reason, exit 1 if any; exit 2 if it
+                                  couldn't tell.  bs1-backup asks before
+                                  and after it stops and masks atomupd
 bs1-steamos record LAYOUT TREE    slots.txt: both slots' partitions, builds,
                                   marks, partsets and GRUB, steamcl, the boot
                                   records, this boot's command line (one
@@ -72,6 +82,19 @@ CONF_DIR = "SteamOS/conf"
 ESP_FILES = ("efi/steamos/steamcl.efi", "efi/boot/bootx64.efi", "efi/steamos/steamcl-version")
 REBOOT_FOR_UPDATE = "run/steamos-atomupd/reboot_for_update"
 SYNC_TRIGGER = "run/steamos-atomupd/holo-booted-slot-sync-trigger"
+# atomupd's UpdateStatus (com.steampowered.Atomupd1), as atomupd-manager
+# get-update-status says it in both builds' word list, and what is wrong with
+# each one but idle.  It is the daemon's own state, in memory: idle after
+# a check for updates and after a restart; in-progress from the moment an
+# update starts, before rauc.service does.
+UPDATE_STATUS = {
+    "in-progress": "an update is being written: wait for it to finish, reboot into it, then back up",
+    "paused": "an update is paused half way: let it finish, reboot into it, then back up",
+    "successful": "an update was written and waits for its reboot: reboot into it first",
+    "failed": "an update failed in this boot, so the other slot may be half written: update again and reboot into it, then back up",
+    "cancelled": "an update was cancelled in this boot, so the other slot may be half written: update again and reboot into it, then back up",
+}
+STATUS_WAIT = 60    # seconds: atomupd.service waits up to 20 for the clock before it answers
 # What holo-boot (3.8: steamos-boot) does at a boot that reached its target:
 # marks it good, boot-attempts back to 0.
 BOOT_UNITS = ("holo-boot.service", "steamos-boot.service")
@@ -296,6 +319,48 @@ def observe_preflight():
     return {"readonly": out([tool, "status"]) if tool else None}
 
 
+def unit_state(unit):
+    """UNIT's ActiveState; "inactive" for one systemd doesn't know."""
+    o = out(["systemctl", "show", "-p", "ActiveState", "--value", unit])
+    if o is None or not o.strip():
+        raise OSError(f"systemctl show {unit} said nothing")
+    return o.strip()
+
+
+def update_status():
+    """atomupd's own word on an update ("idle", "in-progress", ...).  The
+    question starts a daemon that isn't running: ask only one that is."""
+    try:
+        r = subprocess.run(["atomupd-manager", "get-update-status"], capture_output=True, text=True, errors="replace",
+                           stdin=subprocess.DEVNULL, timeout=STATUS_WAIT)
+    except subprocess.TimeoutExpired:
+        raise OSError(f"atomupd-manager get-update-status didn't answer in {STATUS_WAIT} s")
+    words = r.stdout.split()
+    if r.returncode != 0 or len(words) != 1:
+        raise OSError(f"atomupd-manager get-update-status: exit {r.returncode}, {(r.stdout + r.stderr).strip() or 'nothing'}")
+    return words[0]
+
+
+def busy(root="/", state=unit_state, status=update_status):
+    """The updates running or waiting now, each a line."""
+    r = []
+    rauc = state("rauc.service")
+    if rauc not in ("inactive", "failed"):
+        r.append(f"rauc.service is {rauc}: an update is being written; wait for it to finish, reboot into it, then back up")
+    if state("atomupd.service") not in ("inactive", "failed"):
+        word = status()
+        if word in UPDATE_STATUS:
+            r.append(f"atomupd says {word}: {UPDATE_STATUS[word]}")
+        elif word != "idle":
+            raise ValueError(f"atomupd's update status is {word!r}, which bs1-steamos doesn't know")
+    # Last, as atomupd writes them when an update ends.
+    if os.path.exists(os.path.join(root, REBOOT_FOR_UPDATE)):
+        r.append(f"an update was written and waits for its reboot (/{REBOOT_FOR_UPDATE}): reboot into it first")
+    if os.path.exists(os.path.join(root, SYNC_TRIGGER)):
+        r.append(f"the shutdown will still sync this slot's /etc into the other's var (/{SYNC_TRIGGER}): reboot first")
+    return r
+
+
 def slot_dirs(tree, s, x):
     """Where TREE has slot X's rootfs, var and efi (S the dump's boot.steamos)."""
     at = SELF_AT if x == s.get("self") else OTHER_AT
@@ -505,6 +570,15 @@ def main(argv):
             problems = preflight(argv[1])
         except Exception as e:  # noqa: BLE001
             print(f"bs1-steamos preflight couldn't tell: {type(e).__name__}: {e}")
+            return 2
+        for p in problems:
+            print(p)
+        return 1 if problems else 0
+    if argv == ["busy"]:
+        try:
+            problems = busy()
+        except Exception as e:  # noqa: BLE001
+            print(f"bs1-steamos busy couldn't tell: {type(e).__name__}: {e}")
             return 2
         for p in problems:
             print(p)

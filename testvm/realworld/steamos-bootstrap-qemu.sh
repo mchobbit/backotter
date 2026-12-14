@@ -33,14 +33,15 @@
 #            and the drive unmounts
 #   first    the disk alone, from NVRAM: SSH as root with the fixed host
 #            key, ID=steamos, slot A (rootfs-A) with /etc/bko-slot "a", the
-#            hostname, A.conf's boot-attempts back to 0 after the boot unit
+#            hostname, A.conf's boot-attempts back to 0 after the boot unit,
+#            the seed's sleep.conf drop-ins and udev rule in effect
 #   update   steamos-update check, then steamos-update (holo-update on
 #            3.9), detached in the guest (systemd-run, its exit status in
 #            /run/bko-update.exit, polled: an hour at most, and the guest
 #            silent on SSH for 10 min fails it), reboot_for_update set; the
 #            serial console in B's grub.cfg; a reboot comes up in slot B on a
-#            newer build with its own rootfs fsid, its boot-attempts 0, and
-#            gets /etc/bko-slot "b"; nothing waits for a reboot or a sync
+#            newer build with its own rootfs fsid, its boot-attempts 0 and
+#            the seed kept, and gets /etc/bko-slot "b"; nothing waits for a reboot or a sync
 #   bs1      the disk as a guest dir (WORK_DIR/guest: the disk, root's key,
 #            the NVRAM with SteamOS's entry, --no-secure-boot) for
 #            bs1-qemu.py, whose own checks must PASS
@@ -226,13 +227,25 @@ systemd-run --quiet --collect --unit=bko-update /bin/sh /run/bko-update.sh'
 UPDATE_POLL='if [ -e /run/bko-update.exit ]; then echo "exit $(cat /run/bko-update.exit)"
 else echo "running $(tail -c 400 /run/bko-update.log 2>/dev/null | tr "\r" "\n" | grep -a "%" | tail -n 1 | tr -cd "[:print:]")"; fi'
 
+# The seed's sleep.conf drop-ins and the udev rule, on either slot: every
+# Allow*= in effect is "no" (the last file wins, and 3.9's own allows
+# hibernation), and the rule keeps the automounter off bs1-*.
+SEED_AWAKE='systemd-analyze cat-config systemd/sleep.conf |
+    awk -F= "/^Allow/ { v[\$1] = \$2 } END { for (k in v) { n++; if (v[k] != \"no\") bad = 1 } exit bad || n != 4 }"'
+SEED_UDEV='grep -qF "ENV{ID_FS_LABEL}==\"bs1-*\", ENV{ID_FS_USAGE}=\"\"" /etc/udev/rules.d/98-backshot1.rules'
+# The seed's new directories that are in the lower /etc too have their overlay
+# origin by now, so no lookup under 3.8's frozen /var has to write one.
+SEED_ORIGINS='for d in systemd udev udev/rules.d; do
+    python3 -c "import os, sys; os.getxattr(sys.argv[1], \"trusted.overlay.origin\")" "/var/lib/overlays/etc/upper/$d" || exit 1
+done'
+
 echo "== rescue: the stick, a blank $SERIAL and the drive"
 vm rescue rescue
 wait_ssh backotter 400 || die "the stick never answered on SSH (console-rescue.log)"
 on backotter 'test -f /cdrom/.disk/backotter.json' || die "that isn't the rescue stick"
 B=/mnt/bs1-backup P=/mnt/bs1-backup/backshot1/steamos
 t0=$SECONDS
-on backotter "sudo -n bash -c 'mkdir -p $B && mount LABEL=$LABEL $B && cd / && bash $P/steamos-bootstrap.sh --detach --desktop-session $SERIAL $HOST'" ||
+on backotter "sudo -n bash -c 'mkdir -p $B && mount LABEL=$LABEL $B && cd / && bash $P/steamos-bootstrap.sh --detach --keys $B/backshot1/keys --desktop-session $SERIAL $HOST'" ||
     die "steamos-bootstrap.sh --detach didn't start"
 rc=""
 while ((SECONDS - t0 < 3600)); do
@@ -282,6 +295,10 @@ if ((${#fails[@]} == 0)); then
         # Its lines are patterns, not the stick's files: B's sshd needs 50-bko.conf.
         check "the keep file keeps /etc/ssh/sshd_config.d/* (a pattern)" on root 'grep -qxF "/etc/ssh/sshd_config.d/*" /etc/atomic-update.conf.d/bko.conf'
 
+        check "the seed: nothing sleeps (sleep.conf's Allow*=no in effect)" on root "$SEED_AWAKE"
+        check "the seed: the automounter keeps off bs1-* (98-backshot1.rules)" on root "$SEED_UDEV"
+        check "the seed's merged directories have their overlay origins before the update" on root "$SEED_ORIGINS"
+
         echo "== update: into slot B"
         on_t 600 root 'u=$(command -v holo-update || command -v steamos-update); "$u" check' >"$W/update-check.log" 2>&1 && urc=0 || urc=$?
         check "an update is offered (steamos-update check: exit $urc)" test "$urc" = 0
@@ -320,6 +337,8 @@ if ((${#fails[@]} == 0)); then
                          cat /etc/atomic-update.conf.d/bko.conf' >"$W/b-facts.txt" 2>&1 || true
                 check "B is another build than A's 20260707.10" sh -c "grep -q '^BUILD_ID=' '$W/b-facts.txt' && ! grep -q 'BUILD_ID=20260707.10' '$W/b-facts.txt'"
                 check "B keeps the seed: sshd on, 50-bko.conf, the keep file" on root 'systemctl is-enabled -q sshd.service && test -s /etc/ssh/sshd_config.d/50-bko.conf && test -s /etc/atomic-update.conf.d/bko.conf'
+                check "B keeps the seed: nothing sleeps" on root "$SEED_AWAKE"
+                check "B keeps the seed: the automounter keeps off bs1-*" on root "$SEED_UDEV"
                 check "/etc/bko-slot b, in B's upper" on root 'echo b >/etc/bko-slot && sync && test "$(cat /etc/bko-slot)" = b'
             elif [[ $upd_ok == yes ]]; then
                 dead first "the reboot into B comes up on SSH"

@@ -3310,6 +3310,411 @@ mod tests {
         );
     }
 
+    // ---- --through after a stage that did not finish ----------------------
+
+    /// A corpus guest's dump.
+    fn corpus_layout(name: &str) -> Layout {
+        let file = format!(
+            "{}/tests/corpus/{name}/src.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let text = std::fs::read_to_string(file).unwrap();
+        Layout::from_json(crate::json::parse(&text).unwrap()).unwrap()
+    }
+
+    /// `rescue` with a blank vdb SECTORS long, the tools of the other
+    /// layouts, and the archiver with its password file.
+    fn blank_rescue(name: &str, sectors: u64) -> (Tree, Sys) {
+        use crate::sys::FakeRunner;
+        use std::os::unix::fs::PermissionsExt;
+        let t = rescue(name, &[]);
+        t.file("/sys/block/vdb/size", format!("{sectors}\n"));
+        for p in [
+            "mkfs.fat",
+            "zpool",
+            "zfs",
+            "lvm",
+            "pvcreate",
+            "vgcreate",
+            "lvcreate",
+            "vgchange",
+            "vgcfgrestore",
+            "efibootmgr",
+            "rustic-bko",
+        ] {
+            t.file(&format!("/usr/sbin/{p}"), "");
+        }
+        t.file("/k/pw", "pw");
+        std::fs::set_permissions(t.p("/k/pw"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(t.p("/k"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let s = Sys::new(
+            t.root(),
+            Box::new(FakeRunner::default().with(
+                "/usr/sbin/rustic-bko --version",
+                "rustic 0.12.0+backotter.4\n",
+            )),
+            true,
+        );
+        (t, s)
+    }
+
+    /// SRC's GPT as the partition stage's sfdisk writes it: its protective
+    /// MBR's entry is not marked active.
+    fn written_gpt(l: &Layout, src: &str) -> Vec<u8> {
+        use crate::parttable::build::{GptSpec, write_gpt};
+        let d = l.disk(src).unwrap();
+        let spec = GptSpec {
+            disk_guid: d.table.as_ref().unwrap().id.as_deref().unwrap(),
+            parts: d
+                .parts
+                .iter()
+                .map(|p| {
+                    let uuid = p.uuid.as_deref().unwrap();
+                    let last = p.start_lba + p.sectors - 1;
+                    (p.ptype.as_str(), uuid, p.start_lba, last, 0, "")
+                })
+                .collect(),
+        };
+        let mut img = vec![0u8; 1 << 20];
+        write_gpt(&mut img, 512, &spec);
+        img
+    }
+
+    /// `img` with UUID's 16 bytes at AT.
+    fn with_uuid(mut img: Vec<u8>, at: usize, uuid: &str) -> Vec<u8> {
+        let hex: String = uuid.chars().filter(|c| *c != '-').collect();
+        for i in 0..16 {
+            img[at + i] = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+        }
+        img
+    }
+
+    /// What a mkfs command leaves on its device: the filesystem, with the
+    /// UUID of the source's node of the same number (vdaN's on vdxN).
+    fn mkfs_leaves(t: &Tree, l: &Layout, c: &Cmd) {
+        let Some(tool) = c.argv.first() else { return };
+        if !["mke2fs", "mkfs.fat", "mkswap", "mkfs.btrfs"].contains(&tool.as_str()) {
+            return;
+        }
+        let dev = c
+            .argv
+            .iter()
+            .rev()
+            .find(|a| a.starts_with("/dev/vd"))
+            .unwrap();
+        let src = format!("vda{}", &dev["/dev/vdx".len()..]);
+        let uuid = l
+            .content(&src)
+            .and_then(|v| v.get("uuid"))
+            .and_then(crate::json::Value::as_str)
+            .unwrap();
+        let img = match tool.as_str() {
+            "mke2fs" => with_uuid(
+                crate::probe::ext::sample::image(0, 0, 0, ""),
+                1024 + 104,
+                uuid,
+            ),
+            "mkfs.fat" => crate::probe::fat::sample::fat32(
+                131_072,
+                u32::from_str_radix(&uuid.replace('-', ""), 16).unwrap(),
+                "",
+            ),
+            "mkswap" => with_uuid(crate::probe::misc::sample::swap(16, ""), 1036, uuid),
+            _ => with_uuid(crate::probe::btrfs::sample::image("", 0), 0x10020, uuid),
+        };
+        t.file(dev, img);
+    }
+
+    fn heads(out: &str) -> Vec<String> {
+        out.lines()
+            .filter(|l| l.starts_with("# ---- "))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// A format stage that failed after mkfs had written the filesystem's
+    /// UUID isn't done: the same --through again must not skip it (audit
+    /// exec-1).  tune2fs, the features' read-back and btrfs's subvolume
+    /// steps all run after the UUID is there.
+    #[test]
+    fn through_runs_a_failed_format_stage_again() {
+        use crate::load::layout::sample;
+        let stages = [Stage::Partition, Stage::Assemble, Stage::Format];
+        let a = opts_of(&["--map", "vda=vdb", "--through", "format", "--commit"]);
+        // neon24, UEFI: a vfat ESP (vda1) and an ext4 / (vda2).
+        let neon = corpus_layout("neon24");
+        // The sample layout, its btrfs with a subvolume fstab doesn't name.
+        let j = sample::bios_mbr().replacen(
+            r#""properties": {"compression": "zstd"}}]"#,
+            r#""properties": {"compression": "zstd"}}, {"id": 257, "top_level": 5, "path": "<FS_TREE>/@rootfs/var/lib/machines", "readonly": false, "properties": {}}]"#,
+            1,
+        );
+        let nested = Layout::from_json(crate::json::parse(&j).unwrap()).unwrap();
+        let mbr = {
+            let mut s = vec![0u8; 512];
+            s[440..444].copy_from_slice(&0x1f2e_3d4cu32.to_le_bytes());
+            for (slot, start, n) in [
+                (0, 2048, 1_953_792),
+                (1, 1_955_840, 3_905_536),
+                (2, 5_861_376, 27_693_056),
+            ] {
+                crate::parttable::build::mbr_entry(&mut s, slot, 0, 0x83, start, n);
+            }
+            s
+        };
+        type Fails = fn(&Cmd) -> bool;
+        let ext4_read_back: Fails = |c| c.check.as_ref().is_some_and(|k| k.0 == "/dev/vdb2");
+        let subvolume: Fails = |c| c.argv.join(" ").contains("var/lib/machines");
+        let mut skipped = Vec::new();
+        for (what, l, table, sectors, fails) in [
+            (
+                "neon24, ext4 /'s read-back",
+                &neon,
+                written_gpt(&neon, "vda"),
+                50_331_648,
+                ext4_read_back,
+            ),
+            (
+                "btrfs, the nested subvolume",
+                &nested,
+                mbr,
+                33_554_432,
+                subvolume,
+            ),
+        ] {
+            let (t, s) = blank_rescue("load-exec-format-failed", sectors);
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                if c.argv.first().is_some_and(|p| p == "sfdisk") {
+                    t.file("/dev/vdb", &table);
+                }
+                mkfs_leaves(&t, l, c);
+                if fails(c) {
+                    return Err("this step failed".to_string());
+                }
+                Ok(Vec::new())
+            };
+            let (code, out, err) = run_with(l, &a, &s, &stages, &step);
+            assert_eq!(code, EXIT_FAILED, "{what}: {out}{err}");
+            assert!(
+                err.contains("bko-holt load: format: this step failed"),
+                "{what}: {err}"
+            );
+            // The same command again, nothing failing now.
+            let fine = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                mkfs_leaves(&t, l, c);
+                Ok(Vec::new())
+            };
+            let (code, out, _) = run_with(l, &a, &s, &stages, &fine);
+            if heads(&out).contains(&"# ---- format: done already".to_string()) {
+                skipped.push(format!("{what}: the rerun exits {code}: {:?}", heads(&out)));
+            }
+        }
+        assert!(
+            skipped.is_empty(),
+            "a format stage that failed is taken for done: {skipped:#?}"
+        );
+    }
+
+    /// Another disk's tree mounted under --target (vdb's, as `--through
+    /// restore` onto it left it) is not the mount stage done for vdc (audit
+    /// exec-2): the run refuses or mounts vdc's, and the archiver never
+    /// writes into vdb's.
+    #[test]
+    fn through_does_not_take_another_disks_mounts_for_the_targets() {
+        // A UEFI source: a vfat ESP (vda1) and an ext4 / (vda2).
+        let l = corpus_layout("neon24");
+        let mut wrong = Vec::new();
+        for json in [false, true] {
+            let (t, s) = blank_rescue("load-exec-other-disk", 50_331_648);
+            // vdb: an earlier restore of the same layout, still mounted.
+            t.file("/dev/vdb", written_gpt(&l, "vda"));
+            for dev in ["/dev/vdb1", "/dev/vdb2"] {
+                let tool = if dev.ends_with('1') {
+                    "mkfs.fat"
+                } else {
+                    "mke2fs"
+                };
+                mkfs_leaves(&t, &l, &Cmd::new(&[tool, dev]));
+            }
+            t.file(
+                "/proc/self/mountinfo",
+                "36 35 253:18 / /mnt/bko-target rw - ext4 /dev/vdb2 rw\n37 36 253:17 / /mnt/bko-target/boot/efi rw - vfat /dev/vdb1 rw\n",
+            );
+            t.file("/mnt/bko-target/etc/fstab", "")
+                .file("/mnt/bko-target/etc/os-release", "ID=neon\n");
+            let m = crate::load::target::prepare(&l, &opts_of(&["--map", "vda=vdb"]), &s).mapping;
+            t.file(
+                &status::restore_started_marker(),
+                status::restore_mark_text(&l, &m),
+            );
+            t.file(
+                &status::restore_done_marker(),
+                status::restore_mark_text(&l, &m),
+            );
+            // vdc, blank: the disk that is meant now.
+            t.disk("vdc", "253:32", &[], 512)
+                .file("/sys/block/vdc/size", "50331648\n");
+            let mut a = vec![
+                "--map",
+                "vda=vdc",
+                "--repo",
+                "/srv/r",
+                "--password-file",
+                "/k/pw",
+                "--through",
+                "restore",
+                "--commit",
+            ];
+            if json {
+                a.push("--json");
+            }
+            let into_vdb = Cell::new(false);
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                let tool = c.argv.first().map(String::as_str);
+                if tool == Some("sfdisk") {
+                    t.file("/dev/vdc", written_gpt(&l, "vda"));
+                }
+                mkfs_leaves(&t, &l, c);
+                if tool == Some("umount") {
+                    t.file("/proc/self/mountinfo", "");
+                }
+                let mounts = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+                if c.archiver && mounts.contains("/mnt/bko-target rw - ext4 /dev/vdb2 ") {
+                    into_vdb.set(true);
+                }
+                Ok(Vec::new())
+            };
+            let o = opts_of(&a);
+            let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
+            // A refusal is fine, one for this test's rescue system isn't.
+            assert!(!err.contains("isn't installed here"), "{err}");
+            let heads = heads(&out);
+            let skipped = heads.contains(&"# ---- mount: done already".to_string());
+            if (code == EXIT_OK && skipped) || into_vdb.get() {
+                wrong.push(format!(
+                    "json={json}: exit {code}, the archiver ran into vdb's tree: {}, {heads:?}",
+                    into_vdb.get()
+                ));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "vdb's mounts are taken for vdc's: {wrong:#?}"
+        );
+    }
+
+    /// What a stage does after its structure is there is the stage's too:
+    /// after a run that ended in it, the same --through again must not skip
+    /// it (audit exec-3).  The protective MBR's active flag is written
+    /// after sfdisk, a ZFS pool's GUID set after zpool create.
+    #[test]
+    fn through_redoes_what_a_stage_does_after_its_structure() {
+        use crate::sys::FakeRunner;
+        let mut lost = Vec::new();
+
+        // (1) rocky10-lvm: BIOS, GPT, the protective MBR's entry active.
+        let l = corpus_layout("rocky10-lvm");
+        let (t, s) = blank_rescue("load-exec-pmbr", 33_554_432);
+        let a = opts_of(&["--map", "vda=vdb", "--through", "partition", "--commit"]);
+        let fail = Cell::new(true);
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            if c.argv.first().is_some_and(|p| p == "sfdisk") {
+                t.file("/dev/vdb", written_gpt(&l, "vda"));
+            }
+            if c.argv.join(" ").contains("seek=446") {
+                if fail.get() {
+                    return Err("this step failed".to_string());
+                }
+                let mut disk = std::fs::read(t.p("/dev/vdb")).unwrap();
+                disk[446] = 0x80;
+                t.file("/dev/vdb", disk);
+            }
+            Ok(Vec::new())
+        };
+        let (code, out, err) = run_with(&l, &a, &s, &[Stage::Partition], &step);
+        assert_eq!(code, EXIT_FAILED, "{out}{err}");
+        assert!(
+            err.contains("bko-holt load: partition: this step failed"),
+            "{err}"
+        );
+        fail.set(false);
+        let (code, out, _) = run_with(&l, &a, &s, &[Stage::Partition], &step);
+        let flag = std::fs::read(t.p("/dev/vdb")).unwrap()[446];
+        if code == EXIT_OK && flag != 0x80 {
+            lost.push(format!(
+                "protective MBR: the rerun exits 0 with byte 446 = {flag:#04x}: {:?}",
+                heads(&out)
+            ));
+        }
+
+        // (2) debian13-zfs: rpool on vda3, its GUID set after zpool create.
+        let l = corpus_layout("debian13-zfs");
+        let d = l.disk("vda").unwrap();
+        let (t, s) = blank_rescue("load-exec-reguid", d.size_bytes / 512);
+        let sig = d.table.as_ref().unwrap().id.clone().unwrap();
+        let sig = u32::from_str_radix(sig.trim_start_matches("0x"), 16).unwrap();
+        let mut mbr = vec![0u8; 512];
+        mbr[440..444].copy_from_slice(&sig.to_le_bytes());
+        for (slot, p) in d.parts.iter().enumerate() {
+            let (start, n) = (p.start_lba as u32, p.sectors as u32);
+            crate::parttable::build::mbr_entry(&mut mbr, slot, 0, 0x83, start, n);
+        }
+        let a = opts_of(&["--map", "vda=vdb", "--through", "assemble", "--commit"]);
+        let stages = [Stage::Partition, Stage::Assemble];
+        let reguids = Cell::new(0);
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            if c.argv.first().is_some_and(|p| p == "sfdisk") {
+                t.file("/dev/vdb", &mbr);
+                for p in &d.parts {
+                    let b = format!("/sys/block/vdb/vdb{}", p.number);
+                    t.file(&format!("{b}/dev"), format!("253:{}\n", 16 + p.number))
+                        .file(&format!("{b}/partition"), format!("{}\n", p.number))
+                        .file(&format!("{b}/start"), format!("{}\n", p.start_lba))
+                        .file(&format!("{b}/size"), format!("{}\n", p.sectors))
+                        .dir(&format!("{b}/holders"))
+                        .file(&format!("/dev/vdb{}", p.number), "");
+                }
+            }
+            if c.argv.join(" ").starts_with("zpool reguid -g ") {
+                reguids.set(reguids.get() + 1);
+                if reguids.get() == 1 {
+                    return Err("this step failed".to_string());
+                }
+            }
+            Ok(Vec::new())
+        };
+        let (code, out, err) = run_with(&l, &a, &s, &stages, &step);
+        assert_eq!(code, EXIT_FAILED, "{out}{err}");
+        assert!(
+            err.contains("bko-holt load: assemble: this step failed"),
+            "{err}"
+        );
+        // zpool create had run: the pool is imported under --target.
+        let s = Sys::new(
+            t.root(),
+            Box::new(
+                FakeRunner::default()
+                    .with("zpool list -H -o name,altroot", "rpool\t/mnt/bko-target\n")
+                    .with(
+                        "zpool status -P",
+                        "  pool: rpool\n state: ONLINE\nconfig:\n\n\tNAME         STATE     READ WRITE CKSUM\n\trpool        ONLINE       0     0     0\n\t  /dev/vdb3  ONLINE       0     0     0\n\nerrors: No known data errors\n",
+                    ),
+            ),
+            true,
+        );
+        let (code, out, _) = run_with(&l, &a, &s, &stages, &step);
+        if code == EXIT_OK && reguids.get() == 1 {
+            lost.push(format!(
+                "zpool reguid: the rerun exits 0 and never runs it: {:?}",
+                heads(&out)
+            ));
+        }
+        assert!(
+            lost.is_empty(),
+            "steps after the structure are skipped for good: {lost:#?}"
+        );
+    }
+
     // ---- the copy marks (RT10e, J10) --------------------------------------
 
     /// The sample layout's source disk as load partitioned it in this

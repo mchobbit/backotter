@@ -823,7 +823,7 @@ onto the same disk; `verify-disk`; reboot; `boot-check`; then a second
 round (A_TRY doesn't build up, the entry count holds). Unit tests:
 `testvm/test2/tests/test_bs1_zimaos.py`.
 
-Rehearsal 4 (cinqcent, 2026-12-13; `/bkoscratch/zimaos-restore4`) got as
+Rehearsal 4 (cinqcent, 2026-12-13; `/bkoscratch/zimaos-restore4`, deleted 2026-12-14) got as
 far as round 1's `phase2`. It failed after 1 s, with only "Connection closed
 by 127.0.0.1 port 2973". The cause was the rehearsal's single address. The
 driver tries `root@HOST` before every word it runs on the stick

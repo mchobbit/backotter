@@ -953,11 +953,14 @@ modules and resume already follow:
    `--add-device` for that device and those under it in sysfs (a partition's
    disk, an LV's PVs, an array's members). dracut then writes the line
    itself. If that run fails, the first command runs again and its status is
-   the step's.
+   the step's: when it fails too, so does the step, with dracut's status.
 5. After the last run the image is read once more. Lines still lost are
    named in one warning on stderr, `warning: the remade initramfs of kernel
-   KVER lacks crypttab lines the restored one had: NAME (DEVICE); …`. The
-   step's status stays dracut's. A line that `/etc/crypttab` no longer has
+   KVER lacks crypttab lines the restored one had: NAME (DEVICE); …`. Lines
+   whose device isn't there get one of their own, ending in `device not
+   found`. They are in load.log and on the terminal (the step is a
+   `Cmd::warns`, only for a source with a crypttab). The step's status stays
+   dracut's. A line that `/etc/crypttab` no longer has
    isn't named: the source's own next dracut would have dropped it too.
 
 Gentoo's step with GRUB (`DRACUT_ONE_IMAGE_KEEP_MODE_TAB`; user, 2026-12-14)
@@ -983,11 +986,12 @@ crypttab. Its systemd-boot step (`load/gentoo_bls.rs`) and PCLinuxOS's
   `PARTLABEL=` are looked up under /dev/disk. Comments and blank lines are
   skipped. 90crypt writes the line into the image with `/dev/disk/by-uuid/…`
   for `UUID=`, so devices are compared, not text.
-  - Given to `--add-device`: the five above, `/dev/disk/*`, `/dev/mapper/*`
-    and `/dev/md*`.
+  - Given to `--add-device`: the five above, `/dev/disk/*`, `/dev/mapper/*`,
+    `/dev/md*`, and any other name of a device-mapper device (one with a
+    `dm` directory in sysfs), so `/dev/VG/LV`, but not `/dev/dm-N`.
   - Not given, only named in the warning when lost: everything else. A
-    kernel name (`/dev/sda3`) may be another disk in the rescue system. An
-    LV named `/dev/VG/LV` is among them; as `/dev/mapper/VG-LV` it is given.
+    kernel name (`/dev/sda3`, `/dev/dm-1`) may be another device in the
+    rescue system.
   - 90crypt 107 itself translates only `UUID=`, `PARTUUID=` and `ID=`. A
     `LABEL=` or `PARTLABEL=` line without `force` stays lost, and is named.
 - **What is under a device.** `..` in sysfs is followed only to a block
@@ -1029,7 +1033,8 @@ mkinitrd to dracut.
   crypttab is found in the restored image, and dracut runs once, as
   before the fix, with no warning. Which supported systems make such images
   hasn't been checked; CentOS's boot image isn't one (lsinitrd read it).
-- Device fields not given to `--add-device` (above): the warning alone.
+- Kernel names in crypttab's device field (`/dev/sda3`, `/dev/dm-1`): the
+  warning alone.
 
 Any of these leaves the first run's image, and the restore goes on:
 lsinitrd missing or failing, an image without crypttab, a dracut that
@@ -1049,7 +1054,9 @@ the guest's swap off, as in a restore.
 `etc/cmdline.d` is empty in all three and the dracut modules are the same.
 The 46 more paths are the host machine's drivers and firmware, with or
 without the fix. (That was c9623b4a's step. The same day's review fixes, the
-block-device check and the warning, have run in the unit tests only.) With
+block-device check, the warning and `/dev/VG/LV`, have run in the unit tests
+only. For a `UUID=` line the dracut commands are still that step's, but for
+an NVMe controller's number that no longer goes to `--add-device`.) With
 the key field set as bs1-adopt sets it, the step
 before the fix lost the swap's line and the fix kept it, key and
 `keyfile-timeout=30s` included. A boot of such an image hasn't been seen

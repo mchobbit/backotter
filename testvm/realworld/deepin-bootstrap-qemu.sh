@@ -4,9 +4,8 @@
 # and its "full disk encryption" (--luks), from the ISO on a fake mybig512;
 # then that disk boots GRUB (shim) by the NVRAM entry the installer made, the
 # passphrase typed blind on the keyboard for usec-askpass's Plymouth prompt.
-# PASSed on 2026-12-13 (docs/design/deepin.md; before umask 077, the checks of
-# the desktop's services and the script's fixed environment, which haven't run
-# yet).  On a KVM host, through QEMU's user
+# PASSed on 2026-12-13 (run 6, b6d24066, under umask 077;
+# docs/design/deepin.md).  On a KVM host, through QEMU's user
 # network (the bootstrap downloads openssh-server's debs once, into the
 # drive, beside the ISO):
 #

@@ -925,9 +925,11 @@ class Scripts(unittest.TestCase):
     def test_rehearsal_status_said(self):
         self.assertNotIn("NOT YET REHEARSED", TEXT)
         self.assertIn("Rehearsed to a PASS", TEXT)
-        self.assertIn("Run once on real hardware", TEXT)
-        self.assertIn("Not yet\n# run since", TEXT)
-        self.assertIn("PASSed on 2026-12-13", QTEXT)
+        self.assertIn("(run 6, b6d24066, 2026-12-13)", TEXT)
+        self.assertIn("On real hardware, x13:", TEXT)
+        self.assertIn("typed boots on 2026-12-14 were good", TEXT)
+        self.assertNotIn("Not yet\n# run since", TEXT)
+        self.assertIn("PASSed on 2026-12-13 (run 6, b6d24066", QTEXT)
 
     def test_qemu_usage(self):
         r = subprocess.run([BASH, str(QEMU)], capture_output=True, text=True, timeout=30)

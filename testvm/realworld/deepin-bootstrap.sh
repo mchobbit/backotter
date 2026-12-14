@@ -6,10 +6,12 @@
 # jobs (/usr/share/deepin-installer/tools/hooks), run in the order the GUI's
 # HooksManager runs them.  Groundwork for BackShot1 on the A100;
 # docs/design/deepin.md has the research.  Rehearsed to a PASS by
-# deepin-bootstrap-qemu.sh (run 5, 2026-12-13).  Run once on real hardware
-# (x13, 2026-12-13), from a caller with umask 077: an unusable system, which is
-# why the caller's umask and environment are no longer used (below).  Not yet
-# run since, in QEMU or on a machine.
+# deepin-bootstrap-qemu.sh (run 6, b6d24066, 2026-12-13), started under umask
+# 077.  On real hardware, x13: the first install (2026-12-13), from a caller
+# with umask 077, was unusable, which is why the caller's umask and environment
+# are no longer used (below); reinstalled the same day with b6d24066, and both
+# typed boots on 2026-12-14 were good (the second: systemd "running", no failed
+# unit).
 # As root, on the rescue:
 #
 #   deepin-bootstrap.sh [--luks] SERIAL ISO KEYS_DIR [HOSTNAME [TIMEZONE]]

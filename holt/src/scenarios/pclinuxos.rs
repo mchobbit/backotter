@@ -797,11 +797,12 @@ fn pclinuxos_with_dracut_beside_mkinitrd() {
     // A source with a crypttab: the same commands, with the script that
     // keeps the restored images' lines (docs/design/centos.md).
     let mut tab = v.clone();
-    let line = crate::json::parse(r#"{"name":"swap","device":"UUID=5d1b8bd0-6d6c-4d0e-9a4e-0c5f5d1d7a11","key":"none","options":"luks"}"#).unwrap();
     tab.at_mut(&["storage"])
         .unwrap()
-        .put("crypttab", Value::Arr(vec![line]));
+        .put("crypttab", super::crypttab_swap());
+    assert_eq!(super::dracut_warns(&b), [false, false]);
     let b = plan(&tab);
+    assert_eq!(super::dracut_warns(&b), [true, true]);
     assert!(b.problems.is_empty(), "{:?}", b.problems);
     assert_eq!(
         boot_stage(&b),

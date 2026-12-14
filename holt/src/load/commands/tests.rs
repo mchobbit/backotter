@@ -385,6 +385,7 @@ fn tab_script(script: &str) -> String {
         "<\"$R/etc/crypttab\"",
         "\"$R/sys/dev/block/$1/slaves/",
         "\"$R/sys/dev/block/$1/..\"",
+        "\"$R/sys/dev/block/$d/dm\"",
         " -ef \"$R/sys/class/block\" ",
     ] {
         assert_eq!(script.matches(p).count(), 1, "{script}");
@@ -454,8 +455,13 @@ fn tab_tree(r: &std::path::Path, kvers: &[(&str, Option<&str>)], tab: &str) {
 
 /// The warning for an image IMG that still lacks the crypttab LINES.
 fn tab_warning(img: &str, lines: &str) -> String {
+    tab_warning_of(img, lines, "the boot may ask for their passphrases")
+}
+
+/// The same, of lines lost for, or with the effect, WHY.
+fn tab_warning_of(img: &str, lines: &str, why: &str) -> String {
     format!(
-        "warning: the remade initramfs {img} lacks crypttab lines the restored one had: {lines}; the boot may ask for their passphrases\n"
+        "warning: the remade initramfs {img} lacks crypttab lines the restored one had: {lines}; {why}\n"
     )
 }
 
@@ -515,46 +521,58 @@ fn dracut_crypttab_first_run_stands() {
     let both = format!("{TAB_ROOT}{TAB_SWAP}");
     let plain = "luks-bbbb UUID=bbbb none discard\n";
     // (what, the restored image's crypttab, /etc/crypttab, files in $R,
-    // the lines lost)
-    type Case<'a> = (&'a str, &'a str, &'a str, &'a [(&'a str, &'a str)], &'a str);
+    // the lines lost, and those lost for a device that isn't there)
+    type Case<'a> = (
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a [(&'a str, &'a str)],
+        [&'a str; 2],
+    );
     let cases: &[Case<'_>] = &[
         // LUKS on / alone (no x-initrd.attach), and LVM in LUKS: dracut
         // counts /'s device itself.
-        ("counted", TAB_SWAP, plain, &[("counted", "259:4")], ""),
-        ("attach", TAB_ROOT, TAB_EL10, &[], ""),
+        (
+            "counted",
+            TAB_SWAP,
+            plain,
+            &[("counted", "259:4")],
+            ["", ""],
+        ),
+        ("attach", TAB_ROOT, TAB_EL10, &[], ["", ""]),
         (
             "forced",
             TAB_SWAP,
             "luks-bbbb UUID=bbbb none discard,force\n",
             &[],
-            "",
+            ["", ""],
         ),
         // The image had no crypttab (no LUKS, or not host-only).
-        ("none in the image", "", TAB_EL10, &[], ""),
-        ("not host-only", "", TAB_EL10, &[("generic", "")], ""),
+        ("none in the image", "", TAB_EL10, &[], ["", ""]),
+        ("not host-only", "", TAB_EL10, &[("generic", "")], ["", ""]),
         // lsinitrd fails; the device is gone; isn't a block device; the
         // line is gone from /etc/crypttab, or the file is.
-        ("lsinitrd", &both, TAB_EL10, &[("broken", "")], ""),
+        ("lsinitrd", &both, TAB_EL10, &[("broken", "")], ["", ""]),
         (
             "device",
             "x /dev/disk/by-uuid/dddd none\n",
             "x UUID=dddd none\n",
             &[],
-            "x (/dev/disk/by-uuid/dddd)",
+            ["", "x (/dev/disk/by-uuid/dddd)"],
         ),
         (
             "file",
             "x /dev/shm/file none\n",
             "x /dev/shm/file none\n",
             &[],
-            "x (/dev/shm/file)",
+            ["x (/dev/shm/file)", ""],
         ),
         (
             "no such tag",
             "x FOO=bbbb none\n",
             "x FOO=bbbb none\n",
             &[],
-            "x (FOO=bbbb)",
+            ["", "x (FOO=bbbb)"],
         ),
         // A kernel name may be another disk's here: not given to dracut.
         (
@@ -562,48 +580,54 @@ fn dracut_crypttab_first_run_stands() {
             "a /dev/nvme0n1p4 none\nluks-aaaa UUID=aaaa none x-initrd.attach\nb /dev/sdz9 none\n",
             "a /dev/nvme0n1p4 none\nluks-aaaa UUID=aaaa none x-initrd.attach\nb /dev/sdz9 none\n",
             &[],
-            "a (/dev/nvme0n1p4), b (/dev/sdz9)",
+            ["a (/dev/nvme0n1p4)", "b (/dev/sdz9)"],
         ),
-        ("stale", &both, TAB_ROOT, &[], ""),
+        ("stale", &both, TAB_ROOT, &[], ["", ""]),
         (
             "comments",
             "# a\n\n \t\n#luks-bbbb UUID=bbbb none\n",
             plain,
             &[],
-            "",
+            ["", ""],
         ),
     ];
-    for (i, (what, img, tab, files, lost)) in cases.iter().enumerate() {
-        let r = t.path().join(format!("root{i}"));
-        tab_tree(&r, &[("6.12.0-1", Some(img))], tab);
-        for (f, text) in *files {
-            std::fs::write(r.join(f), text).unwrap();
+    for (n, sh) in shells().iter().enumerate() {
+        for (i, (what, img, tab, files, [lost, gone])) in cases.iter().enumerate() {
+            let r = t.path().join(format!("root{n}-{i}"));
+            tab_tree(&r, &[("6.12.0-1", Some(img))], tab);
+            for (f, text) in *files {
+                std::fs::write(r.join(f), text).unwrap();
+            }
+            let o = run_script_in(sh, &script, &bin, &r, &tmp, None);
+            assert!(o.status.success(), "{sh:?} {what}: {o:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&o.stdout),
+                "[--force][--kver][6.12.0-1]\n",
+                "{sh:?} {what}"
+            );
+            let mut want = String::new();
+            for (lines, why) in [
+                (lost, "the boot may ask for their passphrases"),
+                (gone, "device not found"),
+            ] {
+                if !lines.is_empty() {
+                    want += &tab_warning_of("of kernel 6.12.0-1", lines, why);
+                }
+            }
+            assert_eq!(String::from_utf8_lossy(&o.stderr), want, "{sh:?} {what}");
         }
-        let o = run_script(&script, &bin, &r, &tmp, None);
-        assert!(o.status.success(), "{what}: {o:?}");
+        // No /etc/crypttab at all.
+        let r = t.path().join(format!("no-tab{n}"));
+        tab_tree(&r, &[("6.12.0-1", Some(&both))], "");
+        std::fs::write(r.join("generic"), "").unwrap();
+        std::fs::remove_file(r.join("etc/crypttab")).unwrap();
+        let o = run_script_in(sh, &script, &bin, &r, &tmp, None);
+        assert!(o.status.success(), "{sh:?}: {o:?}");
         assert_eq!(
             String::from_utf8_lossy(&o.stdout),
-            "[--force][--kver][6.12.0-1]\n",
-            "{what}"
+            "[--force][--kver][6.12.0-1]\n"
         );
-        let want = if lost.is_empty() {
-            String::new()
-        } else {
-            tab_warning("of kernel 6.12.0-1", lost)
-        };
-        assert_eq!(String::from_utf8_lossy(&o.stderr), want, "{what}");
     }
-    // No /etc/crypttab at all.
-    let r = t.path().join("no-tab");
-    tab_tree(&r, &[("6.12.0-1", Some(&both))], "");
-    std::fs::write(r.join("generic"), "").unwrap();
-    std::fs::remove_file(r.join("etc/crypttab")).unwrap();
-    let o = run_script(&script, &bin, &r, &tmp, None);
-    assert!(o.status.success(), "{o:?}");
-    assert_eq!(
-        String::from_utf8_lossy(&o.stdout),
-        "[--force][--kver][6.12.0-1]\n"
-    );
 }
 
 /// The forms field 2 takes, tabs, comments, blank lines and a last line
@@ -618,97 +642,122 @@ fn dracut_crypttab_forms_and_failures() {
     let first = "[--force][--kver][6.12.0-1]\n";
     let second =
         "[--force][--kver][6.12.0-1][--add-device][259:0][--add-device][259:4]\n".to_string();
-    for (i, dev) in [
-        "UUID=bbbb",
-        "/dev/disk/by-uuid/bbbb",
-        "PARTUUID=bbbb-04",
-        "ID=nvme-x-part4",
-        "/dev/disk/by-label/swap",
-        "/dev/md127",
-        "LABEL=swap",
-    ]
-    .iter()
-    .enumerate()
-    {
-        let r = t.path().join(format!("form{i}"));
-        let tab = format!("# swap\n\n \t# x\nluks-bbbb\t{dev}\tnone\tdiscard");
-        tab_tree(&r, &[("6.12.0-1", Some(&tab))], &tab);
-        let o = run_script(&script, &bin, &r, &tmp, None);
-        assert!(o.status.success(), "{dev}: {o:?}");
+    for (n, sh) in shells().iter().enumerate() {
+        for (i, dev) in [
+            "UUID=bbbb",
+            "/dev/disk/by-uuid/bbbb",
+            "PARTUUID=bbbb-04",
+            "ID=nvme-x-part4",
+            "/dev/disk/by-label/swap",
+            "/dev/md127",
+            "LABEL=swap",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let r = t.path().join(format!("form{n}-{i}"));
+            let tab = format!("# swap\n\n \t# x\nluks-bbbb\t{dev}\tnone\tdiscard");
+            tab_tree(&r, &[("6.12.0-1", Some(&tab))], &tab);
+            let o = run_script_in(sh, &script, &bin, &r, &tmp, None);
+            assert!(o.status.success(), "{sh:?} {dev}: {o:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&o.stdout),
+                format!("{first}{second}"),
+                "{sh:?} {dev}"
+            );
+            // 90crypt doesn't follow LABEL=: the line stays lost, and is named.
+            let want = if *dev == "LABEL=swap" {
+                tab_warning("of kernel 6.12.0-1", "luks-bbbb (/dev/disk/by-label/swap)")
+            } else {
+                String::new()
+            };
+            assert_eq!(String::from_utf8_lossy(&o.stderr), want, "{sh:?} {dev}");
+        }
+        // On an LV (253:1) whose PV is 259:5: both are dracut's host devices.
+        // By either of its names, but not by the kernel's, which may be another
+        // device's here: that line is only named.
+        for (i, (dev, given)) in [
+            ("/dev/mapper/vg-swap", true),
+            ("/dev/vg/swap", true),
+            ("/dev/dm-1", false),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let r = t.path().join(format!("lv{n}-{i}"));
+            let tab = format!("luks-bbbb {dev} none discard\n");
+            tab_tree(&r, &[("6.12.0-1", Some(&tab))], &tab);
+            std::fs::write(r.join("devs"), format!("{dev} 253:1 61b0 fd 1\n")).unwrap();
+            let dm = r.join("sys/devices/virtual/block/dm-1");
+            for d in ["slaves", "dm"] {
+                std::fs::create_dir_all(dm.join(d)).unwrap();
+            }
+            for (to, l) in [
+                (r.join("sys/dev/block/259:5"), dm.join("slaves/nvme0n1p5")),
+                (dm.clone(), r.join("sys/dev/block/253:1")),
+            ] {
+                std::os::unix::fs::symlink(std::fs::canonicalize(to).unwrap(), l).unwrap();
+            }
+            let o = run_script_in(sh, &script, &bin, &r, &tmp, None);
+            assert!(o.status.success(), "{sh:?} {dev}: {o:?}");
+            let (runs, want) = if *given {
+                (
+                    format!(
+                        "{first}[--force][--kver][6.12.0-1][--add-device][253:1][--add-device][259:0][--add-device][259:5]\n"
+                    ),
+                    String::new(),
+                )
+            } else {
+                (
+                    first.to_string(),
+                    tab_warning("of kernel 6.12.0-1", "luks-bbbb (/dev/dm-1)"),
+                )
+            };
+            assert_eq!(String::from_utf8_lossy(&o.stdout), runs, "{sh:?} {dev}");
+            assert_eq!(String::from_utf8_lossy(&o.stderr), want, "{sh:?} {dev}");
+        }
+        // No --add-device: the plain image is made again, and stands.
+        let r = t.path().join(format!("old{n}"));
+        tab_tree(&r, &[("6.12.0-1", Some(TAB_SWAP))], TAB_EL10);
+        std::fs::write(r.join("old"), "").unwrap();
+        let o = run_script_in(sh, &script, &bin, &r, &tmp, None);
+        assert!(o.status.success(), "{sh:?}: {o:?}");
         assert_eq!(
             String::from_utf8_lossy(&o.stdout),
-            format!("{first}{second}"),
-            "{dev}"
+            format!("{first}{second}{first}")
         );
-        // 90crypt doesn't follow LABEL=: the line stays lost, and is named.
-        let want = if *dev == "LABEL=swap" {
-            tab_warning("of kernel 6.12.0-1", "luks-bbbb (/dev/disk/by-label/swap)")
-        } else {
-            String::new()
-        };
-        assert_eq!(String::from_utf8_lossy(&o.stderr), want, "{dev}");
+        assert_eq!(
+            std::fs::read_to_string(r.join("img/6.12.0-1")).unwrap(),
+            TAB_ROOT
+        );
+        let lost = tab_warning("of kernel 6.12.0-1", "luks-bbbb (/dev/disk/by-uuid/bbbb)");
+        assert_eq!(
+            String::from_utf8_lossy(&o.stderr),
+            format!("unrecognized option\n{lost}")
+        );
+        // The second run works and the line is still lost (no longer a
+        // host-only image): one warning, for that kernel alone.
+        let r = t.path().join(format!("lost{n}"));
+        let kv = [("6.12.0-1", Some(TAB_SWAP)), ("6.12.0-2", Some(""))];
+        tab_tree(&r, &kv, TAB_EL10);
+        std::fs::write(r.join("generic"), "").unwrap();
+        let o = run_script_in(sh, &script, &bin, &r, &tmp, None);
+        assert!(o.status.success(), "{sh:?}: {o:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout),
+            format!("{first}{second}[--force][--kver][6.12.0-2]\n")
+        );
+        assert_eq!(String::from_utf8_lossy(&o.stderr), lost);
+        // dracut's own failure is the step's, at the first run.
+        let r = t.path().join(format!("fail{n}"));
+        tab_tree(&r, &[("6.12.0-1", Some(TAB_SWAP))], TAB_EL10);
+        std::fs::write(r.join("fail"), "").unwrap();
+        let o = run_script_in(sh, &script, &bin, &r, &tmp, None);
+        assert_eq!(o.status.code(), Some(3), "{sh:?}: {o:?}");
+        assert_eq!(String::from_utf8_lossy(&o.stdout), first);
+        assert_eq!(String::from_utf8_lossy(&o.stderr), "");
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
     }
-    // On an LV (253:1) whose PV is 259:5: both are dracut's host devices.
-    let r = t.path().join("lv");
-    let tab = "luks-bbbb /dev/mapper/vg-swap none discard\n";
-    tab_tree(&r, &[("6.12.0-1", Some(tab))], tab);
-    std::fs::write(r.join("devs"), "/dev/mapper/vg-swap 253:1 61b0 fd 1\n").unwrap();
-    let dm = r.join("sys/devices/virtual/block/dm-1");
-    std::fs::create_dir_all(dm.join("slaves")).unwrap();
-    for (to, l) in [
-        (r.join("sys/dev/block/259:5"), dm.join("slaves/nvme0n1p5")),
-        (dm.clone(), r.join("sys/dev/block/253:1")),
-    ] {
-        std::os::unix::fs::symlink(std::fs::canonicalize(to).unwrap(), l).unwrap();
-    }
-    let o = run_script(&script, &bin, &r, &tmp, None);
-    assert_eq!(
-        String::from_utf8_lossy(&o.stdout),
-        format!(
-            "{first}[--force][--kver][6.12.0-1][--add-device][253:1][--add-device][259:0][--add-device][259:5]\n"
-        )
-    );
-    // No --add-device: the plain image is made again, and stands.
-    let r = t.path().join("old");
-    tab_tree(&r, &[("6.12.0-1", Some(TAB_SWAP))], TAB_EL10);
-    std::fs::write(r.join("old"), "").unwrap();
-    let o = run_script(&script, &bin, &r, &tmp, None);
-    assert!(o.status.success(), "{o:?}");
-    assert_eq!(
-        String::from_utf8_lossy(&o.stdout),
-        format!("{first}{second}{first}")
-    );
-    assert_eq!(
-        std::fs::read_to_string(r.join("img/6.12.0-1")).unwrap(),
-        TAB_ROOT
-    );
-    let lost = tab_warning("of kernel 6.12.0-1", "luks-bbbb (/dev/disk/by-uuid/bbbb)");
-    assert_eq!(
-        String::from_utf8_lossy(&o.stderr),
-        format!("unrecognized option\n{lost}")
-    );
-    // The second run works and the line is still lost (no longer a
-    // host-only image): one warning, for that kernel alone.
-    let r = t.path().join("lost");
-    let kv = [("6.12.0-1", Some(TAB_SWAP)), ("6.12.0-2", Some(""))];
-    tab_tree(&r, &kv, TAB_EL10);
-    std::fs::write(r.join("generic"), "").unwrap();
-    let o = run_script(&script, &bin, &r, &tmp, None);
-    assert!(o.status.success(), "{o:?}");
-    assert_eq!(
-        String::from_utf8_lossy(&o.stdout),
-        format!("{first}{second}[--force][--kver][6.12.0-2]\n")
-    );
-    assert_eq!(String::from_utf8_lossy(&o.stderr), lost);
-    // dracut's own failure is the step's, at the first run.
-    let r = t.path().join("fail");
-    tab_tree(&r, &[("6.12.0-1", Some(TAB_SWAP))], TAB_EL10);
-    std::fs::write(r.join("fail"), "").unwrap();
-    let o = run_script(&script, &bin, &r, &tmp, None);
-    assert_eq!(o.status.code(), Some(3), "{o:?}");
-    assert_eq!(String::from_utf8_lossy(&o.stdout), first);
-    assert_eq!(String::from_utf8_lossy(&o.stderr), "");
-    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
 }
 
 /// Each run, the second and the fallback too, gets the restored image's
@@ -719,61 +768,64 @@ fn dracut_crypttab_runs_keep_modules_and_resume() {
     let bin = tab_fakes(t.path());
     let tmp = t.path().join("tmp");
     let (k, name) = ("6.12.0-1", "initramfs-6.12.0-1.img");
-    for (i, (script, img)) in [
-        (DRACUT_EACH_KERNEL_TAB, k),
-        (DRACUT_ONE_IMAGE_TAB, name),
-        (DRACUT_ONE_IMAGE_KEEP_MODE_TAB, name),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let r = t.path().join(format!("root{i}"));
-        tab_tree(&r, &[(k, None), (name, None)], TAB_EL10);
-        std::fs::remove_dir_all(r.join("lib/modules").join(name)).unwrap();
-        std::fs::write(r.join("img").join(img), TAB_SWAP).unwrap();
-        std::fs::write(
+    for (n, sh) in shells().iter().enumerate() {
+        for (i, (script, img)) in [
+            (DRACUT_EACH_KERNEL_TAB, k),
+            (DRACUT_ONE_IMAGE_TAB, name),
+            (DRACUT_ONE_IMAGE_KEEP_MODE_TAB, name),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let r = t.path().join(format!("root{n}-{i}"));
+            tab_tree(&r, &[(k, None), (name, None)], TAB_EL10);
+            std::fs::remove_dir_all(r.join("lib/modules").join(name)).unwrap();
+            std::fs::write(r.join("img").join(img), TAB_SWAP).unwrap();
+            std::fs::write(
             r.join("listing"),
             format!("Image: x\ndracut modules:\ncrypt\nresume\n=====\n-rw-r--r-- 1 root root 9 Dec 12 18:02 lib/modules/{k}/kernel/x.ko\n"),
         )
         .unwrap();
-        std::fs::write(r.join("resume"), " resume=/dev/mapper/luks-bbbb ").unwrap();
-        std::fs::write(r.join("old"), "").unwrap();
-        let (args, pre, to) = if *img == k {
-            (String::new(), format!("[--kver][{k}]"), String::new())
-        } else {
-            (
-                format!("set -- {k} /boot/{name}; "),
-                String::new(),
-                format!("[/boot/{name}][{k}]"),
-            )
-        };
-        let o = run_script(
-            &format!("{args}{}", tab_script(script)),
-            &bin,
-            &r,
-            &tmp,
-            None,
-        );
-        assert!(o.status.success(), "{o:?}");
-        let out = String::from_utf8_lossy(&o.stdout);
-        let f = out
-            .split_once("[--include][")
-            .unwrap()
-            .1
-            .split_once(']')
-            .unwrap()
-            .0;
-        assert!(f.starts_with(tmp.to_str().unwrap()), "{out}");
-        let keep = format!(
-            "[--force]{pre}[--add-drivers][ x][--add][resume][--include][{f}][/etc/cmdline.d/95resume.conf]"
-        );
-        assert_eq!(
-            out,
-            format!(
-                "{keep}{to}\n{keep}[--add-device][259:0][--add-device][259:4]{to}\n{keep}{to}\n"
-            )
-        );
-        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+            std::fs::write(r.join("resume"), " resume=/dev/mapper/luks-bbbb ").unwrap();
+            std::fs::write(r.join("old"), "").unwrap();
+            let (args, pre, to) = if *img == k {
+                (String::new(), format!("[--kver][{k}]"), String::new())
+            } else {
+                (
+                    format!("set -- {k} /boot/{name}; "),
+                    String::new(),
+                    format!("[/boot/{name}][{k}]"),
+                )
+            };
+            let o = run_script_in(
+                sh,
+                &format!("{args}{}", tab_script(script)),
+                &bin,
+                &r,
+                &tmp,
+                None,
+            );
+            assert!(o.status.success(), "{sh:?}: {o:?}");
+            let out = String::from_utf8_lossy(&o.stdout);
+            let f = out
+                .split_once("[--include][")
+                .unwrap()
+                .1
+                .split_once(']')
+                .unwrap()
+                .0;
+            assert!(f.starts_with(tmp.to_str().unwrap()), "{out}");
+            let keep = format!(
+                "[--force]{pre}[--add-drivers][ x][--add][resume][--include][{f}][/etc/cmdline.d/95resume.conf]"
+            );
+            assert_eq!(
+                out,
+                format!(
+                    "{keep}{to}\n{keep}[--add-device][259:0][--add-device][259:4]{to}\n{keep}{to}\n"
+                )
+            );
+            assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+        }
     }
 }
 
@@ -786,27 +838,29 @@ fn dracut_one_image_keeps_crypttab() {
     let script = format!("set -- {k} {img}; {}", tab_script(DRACUT_ONE_IMAGE_TAB));
     let tmp = t.path().join("tmp");
     let both = format!("{TAB_ROOT}{TAB_SWAP}");
-    let r = t.path().join("root");
-    tab_tree(&r, &[("initramfs-6.18.63.img", Some(&both))], TAB_EL10);
-    let o = run_script(&script, &bin, &r, &tmp, None);
-    assert!(o.status.success(), "{o:?}");
-    assert_eq!(
-        String::from_utf8_lossy(&o.stdout),
-        format!(
-            "[--force][{img}][{k}]\n[--force][--add-device][259:0][--add-device][259:4][{img}][{k}]\n"
-        )
-    );
-    assert_eq!(
-        std::fs::read_to_string(r.join("img/initramfs-6.18.63.img")).unwrap(),
-        both
-    );
-    // The root's line alone: one run.
-    let r = t.path().join("root2");
-    tab_tree(&r, &[("initramfs-6.18.63.img", Some(TAB_ROOT))], TAB_EL10);
-    assert_eq!(
-        String::from_utf8_lossy(&run_script(&script, &bin, &r, &tmp, None).stdout),
-        format!("[--force][{img}][{k}]\n")
-    );
+    for (n, sh) in shells().iter().enumerate() {
+        let r = t.path().join(format!("root{n}"));
+        tab_tree(&r, &[("initramfs-6.18.63.img", Some(&both))], TAB_EL10);
+        let o = run_script_in(sh, &script, &bin, &r, &tmp, None);
+        assert!(o.status.success(), "{sh:?}: {o:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout),
+            format!(
+                "[--force][{img}][{k}]\n[--force][--add-device][259:0][--add-device][259:4][{img}][{k}]\n"
+            )
+        );
+        assert_eq!(
+            std::fs::read_to_string(r.join("img/initramfs-6.18.63.img")).unwrap(),
+            both
+        );
+        // The root's line alone: one run.
+        let r = t.path().join(format!("alone{n}"));
+        tab_tree(&r, &[("initramfs-6.18.63.img", Some(TAB_ROOT))], TAB_EL10);
+        assert_eq!(
+            String::from_utf8_lossy(&run_script_in(sh, &script, &bin, &r, &tmp, None).stdout),
+            format!("[--force][{img}][{k}]\n")
+        );
+    }
 }
 
 /// `DRACUT_ONE_IMAGE_KEEP_MODE` run by sh over a fake tree: dracut (here

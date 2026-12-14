@@ -1197,8 +1197,9 @@ macro_rules! dracut_keep_done {
 ///
 /// `h` reads such lines and prints dracut's --add-device for each device
 /// there and those under it.  Only a device named in a way that stays the
-/// same: a kernel name (/dev/sda3) may be another disk's in the rescue
-/// system, and dracut would take it as this machine's.
+/// same: a kernel name (/dev/sda3, /dev/dm-1) may be another device's in the
+/// rescue system, and dracut would take it as this machine's.  Any other
+/// name of a device-mapper device stays: /dev/VG/LV.
 ///
 /// `u MAJ:MIN` prints a block device and those under it (a partition's
 /// disk, an LV's PVs, an array's members), as dracut's
@@ -1214,7 +1215,8 @@ set -- $(stat -L -c '%f %t %T' \"$d\" 2>/dev/null); case ${1-} in 6???) set -- \
 printf '%s %s %s\\n' \"$1\" \"$x\" \"$d\"; done; }; \
 u() { echo \"$1\"; for y in \"/sys/dev/block/$1/slaves/\"* \"/sys/dev/block/$1/..\"; do \
 [ ! -e \"$y/dev\" ] || [ ! \"$y/subsystem\" -ef /sys/class/block ] || u \"$(cat \"$y/dev\")\"; done; }; \
-h() { while read -r d v p; do case $d:$p in [0-9]*:/dev/disk/*|[0-9]*:/dev/mapper/*|[0-9]*:/dev/md*) u \"$d\" ;; esac; done | sort -u | sed 's/^/--add-device /'; }; "
+h() { while read -r d v p; do case $d:$p in [0-9]*:/dev/disk/*|[0-9]*:/dev/mapper/*|[0-9]*:/dev/md*) u \"$d\" ;; \
+[0-9]*:/dev/dm-*) ;; [0-9]*) [ ! -e \"/sys/dev/block/$d/dm\" ] || u \"$d\" ;; esac; done | sort -u | sed 's/^/--add-device /'; }; "
     };
 }
 
@@ -1270,14 +1272,18 @@ macro_rules! dracut_keep_tab {
     };
 }
 
-/// After dracut's last run and `dracut_keep_done`!: one warning naming the
-/// crypttab lines that image (`$what`) still lacks.  The step's status
-/// stays dracut's.
+/// After dracut's last run and `dracut_keep_done`!: a warning naming the
+/// crypttab lines that image (`$what`) still lacks, and one for those whose
+/// device isn't there.  The step's status stays dracut's.  Its command needs
+/// `Cmd::warns`, or only load.log has them.
 macro_rules! dracut_tab_warn {
     ($what:literal) => {
         concat!(
-            "[ \"$s\" -ne 0 ] || [ -z \"$w\" ] || printf '%s\\n' \"$w\" | { r=; while read -r d v p; do r=\"$r${r:+, }$v ($p)\"; done; ",
-            "printf 'warning: the remade initramfs %s lacks crypttab lines the restored one had: %s; the boot may ask for their passphrases\\n' \"", $what, "\" \"$r\" >&2; }; "
+            "[ \"$s\" -ne 0 ] || [ -z \"$w\" ] || printf '%s\\n' \"$w\" | { r=; y=; while read -r d v p; do ",
+            "if stat -L -c '%f %t %T' \"$p\" >/dev/null 2>&1; then r=\"$r${r:+, }$v ($p)\"; else y=\"$y${y:+, }$v ($p)\"; fi; done; ",
+            "q='warning: the remade initramfs %s lacks crypttab lines the restored one had: %s; %s\\n'; ",
+            "[ -z \"$r\" ] || printf \"$q\" \"", $what, "\" \"$r\" 'the boot may ask for their passphrases' >&2; ",
+            "[ -z \"$y\" ] || printf \"$q\" \"", $what, "\" \"$y\" 'device not found' >&2; }; "
         )
     };
 }
@@ -9408,7 +9414,7 @@ impl Builder<'_> {
                     }
                 }
                 Some("dracut") if self.has_crypttab() => {
-                    Cmd::new(&["chroot", t, "sh", "-c", DRACUT_EACH_KERNEL_TAB])
+                    Cmd::new(&["chroot", t, "sh", "-c", DRACUT_EACH_KERNEL_TAB]).warns()
                 }
                 Some("dracut") => Cmd::new(&["chroot", t, "sh", "-c", DRACUT_EACH_KERNEL]),
                 // Alpine: mkinitfs KVER writes /boot/initramfs-FLAVOR.
@@ -9449,6 +9455,18 @@ impl Builder<'_> {
     /// Whether the source's crypttab has a line.
     pub(crate) fn has_crypttab(&self) -> bool {
         !self.layout.arr(&["storage", "crypttab"]).is_empty()
+    }
+
+    /// The dracut for one kernel and one image: PLAIN's script, or TAB's for
+    /// a source with a crypttab, whose warnings the terminal gets too
+    /// (`dracut_tab_warn`!).
+    pub(crate) fn dracut_one(&self, t: &str, plain: &str, tab: &str, k: &str, image: &str) -> Cmd {
+        let one = |script: &str| Cmd::new(&["chroot", t, "sh", "-c", script, "sh", k, image]);
+        if self.has_crypttab() {
+            one(tab).warns()
+        } else {
+            one(plain)
+        }
     }
 
     /// Whether the source's fstab swaps on a device (not a swap file: what
@@ -9555,12 +9573,8 @@ impl Builder<'_> {
                         self.notes.push(format!("Gentoo: kernel {v} has no /lib/modules/{v}, so dracut can't remake its initramfs; the restored one stays"));
                         continue;
                     }
-                    let one = if self.has_crypttab() {
-                        DRACUT_ONE_IMAGE_KEEP_MODE_TAB
-                    } else {
-                        DRACUT_ONE_IMAGE_KEEP_MODE
-                    };
-                    out.push(Cmd::new(&["chroot", t, "sh", "-c", one, "sh", &v, &format!("/boot/initramfs-{v}.img")])
+                    let image = format!("/boot/initramfs-{v}.img");
+                    out.push(self.dracut_one(t, DRACUT_ONE_IMAGE_KEEP_MODE, DRACUT_ONE_IMAGE_KEEP_MODE_TAB, &v, &image)
                         .why(format!("kernel {v}'s initramfs, by the name installkernel gives it, with the restored image's modules, resume, mode and owner")));
                 }
                 if with_image == 0 {

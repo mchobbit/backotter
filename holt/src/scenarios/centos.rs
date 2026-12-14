@@ -293,22 +293,26 @@ fn centos(home: &str) -> (Tree, FakeRunner) {
 /// The dump, and its plan with the source disk vda going to vdb, /home open
 /// as HOME.
 fn centos_plan(home: &str) -> (Value, Built) {
-    use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
     let (t, runner) = centos(home);
     let v = run(&t, true, runner);
+    let b = plan(&v);
+    (v, b)
+}
+
+fn plan(v: &Value) -> Built {
+    use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
     let l = Layout::from_json(v.clone()).unwrap();
     let Ok(Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
         unreachable!()
     };
-    let b = commands::build(
+    commands::build(
         &l,
         &o,
         &Mapping {
             pairs: vec![("vda".into(), "vdb".into())],
             ..Mapping::default()
         },
-    );
-    (v, b)
+    )
 }
 
 fn stage(b: &Built, st: Stage) -> String {
@@ -769,4 +773,17 @@ fn centos10_backshot1_adopted() {
         stage(&centos_plan("home").1, Stage::Boot),
         "the boot stage as the installer's system's"
     );
+    // A crypttab line dracut's image still lacks is said on the terminal;
+    // with no crypttab the command is the plain one, and says nothing.
+    assert_eq!(super::dracut_warns(&b), [true]);
+    let mut none = v;
+    none.at_mut(&["storage"])
+        .unwrap()
+        .put("crypttab", Value::Arr(Vec::new()));
+    let none = plan(&none);
+    assert_eq!(super::dracut_warns(&none), [false]);
+    assert!(stage(&none, Stage::Boot).contains(&format!(
+        "chroot /mnt/bko-target sh -c {}\n",
+        shell_quote(crate::load::commands::DRACUT_EACH_KERNEL)
+    )));
 }

@@ -230,6 +230,8 @@ fn gentoo_sdboot_crypttab() {
     }
     assert!(!bt.contains(&q(DRACUT_ONE_IMAGE_KEEP_MODE_TAB)), "{bt}");
     assert_eq!(bt.replace(&q(DRACUT_ONE_IMAGE_TAB), &q(DRACUT_ONE_IMAGE)), boot_stage(&without));
+    assert_eq!(super::dracut_warns(&b), [true, true]);
+    assert_eq!(super::dracut_warns(&without), [false, false]);
 }
 
 /// GF5's refusals: an ESP directory that isn't the machine's (a reinstalled

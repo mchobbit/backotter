@@ -183,13 +183,8 @@ impl Builder<'_> {
                 continue;
             }
             let image = format!("{esp}{initrd}");
-            let one = if self.has_crypttab() {
-                DRACUT_ONE_IMAGE_TAB
-            } else {
-                DRACUT_ONE_IMAGE
-            };
             out.push(
-                Cmd::new(&["chroot", t, "sh", "-c", one, "sh", &v, &image])
+                self.dracut_one(t, DRACUT_ONE_IMAGE, DRACUT_ONE_IMAGE_TAB, &v, &image)
                     .why(format!("kernel {v}'s initramfs on the ESP, where installkernel's bls layout put it and systemd-boot's entry {entry} names it, with the restored image's modules and resume")),
             );
         }

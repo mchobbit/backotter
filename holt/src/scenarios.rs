@@ -4205,6 +4205,24 @@ fn gentoo_thinkpad_guest() {
         .collect();
     assert!(mnt.contains("/mnt/bko-target/efi\n"), "{mnt}");
 
+    // With a crypttab, the script that keeps its lines in the image too, and
+    // whose warnings reach the terminal (docs/design/centos.md).
+    assert_eq!(dracut_warns(&b), [false]);
+    let mut tab = v.clone();
+    set_at(&mut tab, &["storage", "crypttab"], crypttab_swap());
+    let tab = plan(tab);
+    assert_eq!(dracut_warns(&tab), [true]);
+    assert_eq!(
+        tab.stage(Stage::Boot)
+            .iter()
+            .map(commands::Cmd::shell)
+            .collect::<String>(),
+        bt.replace(
+            &crate::load::shell_quote(commands::DRACUT_ONE_IMAGE_KEEP_MODE),
+            &crate::load::shell_quote(commands::DRACUT_ONE_IMAGE_KEEP_MODE_TAB)
+        )
+    );
+
     // Each refusal names what it refuses.
     let with = |path: &[&str], val: Value| {
         let mut w = v.clone();
@@ -4587,6 +4605,21 @@ fn gentoo_btrfs_subvolumes() {
         "{bt}"
     );
     assert!(b.notes.is_empty(), "{:?}", b.notes);
+}
+
+/// Whether each dracut command of the boot stage gives its warnings to the
+/// terminal (`Cmd::warns`): a lost crypttab line's, so only with a crypttab.
+fn dracut_warns(b: &crate::load::commands::Built) -> Vec<bool> {
+    b.stage(crate::load::Stage::Boot)
+        .iter()
+        .filter(|c| c.shell().contains("dracut --force "))
+        .map(|c| c.warns)
+        .collect()
+}
+
+/// A dump's crypttab with a LUKS swap's line alone.
+fn crypttab_swap() -> Value {
+    crate::json::parse(r#"[{"name":"swap","device":"UUID=5d1b8bd0-6d6c-4d0e-9a4e-0c5f5d1d7a11","key":"none","options":"luks"}]"#).unwrap()
 }
 
 /// One dracut command per kernel with an initramfs, in version order; a

@@ -114,11 +114,13 @@ It may name an OS and layout: "Run BackShot1 on x13 for Debian 13 with LUKS
 and XFS root".  The session checks holt/README.md's list of supported systems,
 then takes the first of:
 
-1. an existing backup with that layout (docs/design/bs1-all.md's table),
-   restored onto the testbed, the run starting from there.  **Untested** for
-   mybig512's old runs over the network: their repositories are being copied
-   to Bigfoot's share, for now outside the REST server's tree.  A backup
-   taken on another testbed: "A backup from another testbed", below;
+1. an existing backup with that layout (a library row of
+   `bs1-all/rows.json`, which holds docs/design/bs1-all.md's old table since
+   2026-12-14), restored onto the testbed, the run starting from there.
+   mybig512's old runs restore over the network once `bs1-import-library`
+   has copied them into the REST server ("BackShot1All", below); none has
+   been imported by 2026-12-14.  A backup taken on another testbed: "A
+   backup from another testbed", below;
 2. a `testvm/realworld/*-bootstrap.sh` that installs that layout ("Putting a
    bootstrap on the drive", below);
 3. the user's own install: they install it, boot it, run `bs1-adopt` from the
@@ -250,9 +252,11 @@ longer means it.  For those runs (`list`, `verify`, `to-stick`, `phase2`,
         -e '/^BACKUP_REPO=/d' a100.conf >~/backotter-work/a100-mybig512.conf
     ./backshot1 --on ~/backotter-work/a100-mybig512.conf list
 
-`mybig512` is a rescue disk as well, so unplug the A100's own stick
-meanwhile: `to-stick` refuses two.  Install commands in docs/ that read an
-ISO from `/mnt/bs1-backup` need it copied to the new drive first.
+`mybig512` was a rescue disk as well from 2026-12-06 to 2026-12-13; since
+then it is a plain backup drive again (its partition 4, the runs; the image's
+partitions 1-3 are gone), so the A100's own stick stays in.  Install commands
+in docs/ that read an ISO from `/mnt/bs1-backup` need it copied to the new
+drive first.
 
 ## Before a run
 
@@ -2565,6 +2569,110 @@ to do:
 
 The same order holds for BackShot2's runs on the A100 (its tier 3).
 
+## BackShot1All
+
+Every row of `bs1-all/rows.json` on the three testbeds at once, one lane per
+testbed, each its own queue (docs/design/bs1-all.md; built 2026-12-14).  A
+library row restores an old backup (A), then takes and restores a new one in
+that boot (B, with `--load-wipes`); a bootstrap row installs from the stick
+(I), backs up and restores (R), and most do B too.  A failed step parks its
+row and the lane goes on with the next.  It erases the internal disk of every
+testbed in its lanes, over and over, so it starts only when the user asks for
+it.
+
+The driver is `bs1-all/bs1-all`, on the Mac (python3's standard library); it
+runs nothing but `backshot1 --on LANE STEP`, and ssh only for the REST
+store's free space (through Chopin) and a bootstrap's inputs (the enabled
+hosts of `testvm/hosts.json`, never Bigfoot).
+
+**The lanes** (`bs1-all dry-run` on 2026-12-14, rows.json `b5bc0ba1e69d`):
+
+| lane | rows | est. | what |
+|---|---|---|---|
+| x13 | 12 | 441 min | 10 library (Vanilla and KaOS attended), Kubuntu and pearOS bootstraps |
+| a100 | 35 | 955 min | all library, the old runs from mybig512 (3 attended first) |
+| g3 | 9 | 525 min | TUXEDO's library run and 8 bootstraps |
+
+14 rows are `waiting` and skipped: 11 whose OS branch isn't merged, RHEL,
+SteamOS (its OOBE) and FreeBSD (its own lane).  Typed waits aren't in the
+minutes.  Attended rows come first in each lane ("Attended runs go first").
+
+**Before a start.**
+
+- The library: `bs1-all/bs1-import-library --dry-run`, then without
+  `--dry-run`.  It copies each `import: copy` row's repository from
+  mybig512's copy (`--source HOST:DIR`, by default
+  `m@chopin.local:/bkoscratch/mybig512-20261206/tree/backshot1`; not there
+  on 2026-12-14, so the user says where) to the REST server, through the
+  REST protocol from that host, byte for byte, and checks it (`--check
+  structure`, or `read-data`).  It records each run on the Mac in
+  `~/backotter-work/backshot1-runs/SERIAL/RUN` with its `repo-url`, and
+  mybig512's passphrase in `~/.ssh/backshot1/mybig512-disk-passphrase`.
+  It never deletes, and runs again safely (a partial copy is resumed).  A
+  library row with no record parks at `lane.start`; the two `import: none`
+  rows (KaOS on x13, TUXEDO on g3) take theirs from the testbed's drive by
+  `save-run` at the lane's start.
+- The tools: one directory holding `bko-holt` (HoltTest2's static build of
+  main's head: the promoted holt-bin of 2026-12-12 predates TUXEDO's, KaOS's
+  and Peppermint's support), `rustic-bko` (the promoted one) and their
+  `SHA256SUMS`.  `start --tools DIR` copies it into the run; each lane's
+  start stages that copy on its drive (`backshot1 --on LANE stage
+  RUNDIR/tools`), and `requeue --restage` stages a newer one.
+- `~/.ssh/backshot1/rest-password` on the Mac (missing on 2026-12-14).
+- `bs1-all dry-run [--lanes ...] [--only ROW...]` prints every lane's steps
+  as backshot1 commands and the rows that have no record yet; nothing runs.
+- The user's part: each testbed on its PSU, lid open, its USB Ethernet in,
+  its stick in one of its own ports (never a hub), no other USB stick,
+  nobody else's session on them; the Mac on power.  Then they type a
+  passphrase when a push asks (an old library run's is mybig512's, a
+  bootstrap's the testbed's own; about 7 on a100, 7 on x13 and 5 on g3), and
+  boot a stick (F12; g3: Esc as the stick leaves) when a lane shows no
+  system.
+
+**Start and watch.**
+
+    cd testvm/realworld/backshot1/bs1-all
+    ./bs1-all start --tools ~/backotter-work/bs1all/tools-STAMP   # prints RUNID=...
+    tail -n 20 ~/backotter-work/bs1all/latest/journal
+    ./bs1-all status          # or --json
+
+`start` refuses while any driver is alive, then starts one apart from the
+shell and returns.  The state is `~/backotter-work/bs1all/RUNID/` (`latest`
+points at the newest): `run.json`, `rows.json` and `tools/` as started,
+`confs/` (each lane's mybig512 conf), and per lane `state.json`, `journal`
+and `logs/`.  The journal is one line per step: time, lane, row, step,
+status (`START`, `OK`, `FAIL`, `PARKED`, `WAIT-USER`, `NEED-PASSPHRASE`,
+`CONTINUE`, `ALL-DONE`), detail.  Watch it with grep and tail, never read it
+whole.  `NEED-PASSPHRASE` is a typed boot not back 90 s after its reboot:
+push the user.  `WAIT-USER` (the question is in `LANE/WAIT-USER`) waits
+for `bs1-all continue LANE go|park|retry`: a lane that shows no system, or
+a verify whose only differences are the row's `known_diffs`.
+
+**Park, fix, requeue.**  A parked row gets a High-effort fixer at once
+(docs/design/bs1-all.md, "Fix policy").  Then `bs1-all requeue ROW [--from
+A|B|I|R] [--restage]` puts it first in its lane's queue, taken anew from
+rows.json; `bs1-all park ROW [--reason TEXT]` sets a queued row aside;
+`bs1-all stop [LANE]` stops at the next step boundary, never in a step,
+and `bs1-all resume` goes on from the state.  A row whose `unlock` is
+`mybig512-label` runs with the lane's drive relabelled `mybig512` (its key
+mybig512's), so the old run unlocks as it did; the next row that wants the
+drive's own label gets it back, and each lane ends on its own label with
+`hold off`.
+
+**The holds.**  `backshot1 hold on` right after each wait-host, before
+verify: a sleep inhibitor, the sleep targets and the distros' updaters
+masked for the boot, in `/run` (a reboot undoes it).  An updater at work is
+waited for, never stopped.  Systemd is PID 1's name, never
+`/run/systemd/system`, which KaOS's dinit makes (2026-12-14); with no
+systemd, `HOLD=none`.
+
+**Rehearsed** (2026-12-14): `bs1-qemu.py --load-wipes` ("Rehearsal",
+below) on `alpine324-uefi` and `ubuntu26-luks`.  Its first runs stopped at
+"planning the restore": load's `--json` plan refused the run's
+`repo-password` in its 755 directory (`key_file_unsafe`), nothing erased.
+bs1-restore gives that plan private copies of the key files since 3a772ac4,
+and both then passed.  Not rehearsed yet: `bs1-all` itself on hardware.
+
 ## What guards the wipe
 
 - `bs1-restore` wipes only with `--erase-serial` naming this machine's disk.
@@ -2575,10 +2683,11 @@ The same order holds for BackShot2's runs on the A100 (its tier 3).
 - Exactly one disk has the internal disk's serial, and exactly one
   filesystem the drive's label; the stick is `/cdrom`'s disk, never the
   internal disk.  Nothing on the internal disk may be mounted.
-- The stick may be the backup drive, since 2026-12-06: mybig512 is a
-  rescue disk (`docs/design/rescue-disk.md`), the Linux image in
-  partitions 1-3 and the backups in partition 4, so `/cdrom`'s disk is the
-  drive's.  `restore.log` says so ("the stick is the backup drive, ...")
+- The stick may be the backup drive, since 2026-12-06: a rescue disk
+  (`docs/design/rescue-disk.md`), the Linux image in partitions 1-3 and the
+  backups in partition 4, so `/cdrom`'s disk is the drive's.  mybig512 was
+  one from 2026-12-06 to 2026-12-13; no testbed's drive is one now, and the
+  code stays.  `restore.log` says so ("the stick is the backup drive, ...")
   and its summary line marks the stick "(the same disk)".  The guards
   above treat that one disk as both.
 - Any other disk (a second USB stick, a card reader) is a bystander, since
@@ -2764,7 +2873,13 @@ drive GRUB asked once.  On 2026-11-27, the first on a small host: `alpine324-uef
 (`--virtio`) on Cage, placed by `pick-host --reserve 4 6 --guest
 alpine324-uefi --class small`, run `alpine-3.24.4-20261127-012714`, 25
 checks ok.  On 2026-12-02, `chimera` (`--bios --virtio`, SeaBIOS and
-i386-pc GRUB) on Cage PASS, run `chimera-20261202-044115`.
+i386-pc GRUB) on Cage PASS, run `chimera-20261202-044115`.  On
+2026-12-14, `--load-wipes` (BackShot1All's B half; bko-holt 0.2.6, holt-bin
+`25848b09`): `alpine324-uefi` (`--virtio`) on Cage, run
+`alpine-3.24.4-20261214-091952`, 26 checks ok, and `ubuntu26-luks`
+(`--luks-typed`, family S) on Cinqcent, run `ubuntu-26.04-20261214-090938`,
+37 checks ok; each restore's plan said the partition stage wipes the disk
+(`will_erase`), and the restored LUKS system opened by the drive's key.
 
 Every rehearsal also runs the preflight, and checks that the snapshot is named
 `/mnt/bs1-src` and keeps a file's real access time.  On an ostree guest

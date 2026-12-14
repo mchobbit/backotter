@@ -1,0 +1,1885 @@
+{
+ "schema": 1,
+ "updated": "2026-12-14",
+ "about": "BackShot1All's queue (docs/design/bs1-all.md, 'rows.json'). Order within a lane is run order. Rows with 'waiting' are skipped.",
+ "lanes": {
+  "x13": {
+   "conf": "x13",
+   "serial": "214532A60C34"
+  },
+  "a100": {
+   "conf": "a100",
+   "serial": "S7XMNF0Y787118"
+  },
+  "g3": {
+   "conf": "g3",
+   "serial": "TTSMA259LX00914"
+  }
+ },
+ "rows": [
+  {
+   "id": "lib-ubuntu2610-zfs",
+   "os": "Ubuntu 26.10",
+   "stack": "installer's ZFS + encryption: rpool natively encrypted, key in a LUKS2 keystore zvol; shim+GRUB; family S volume K after Q8's adopt",
+   "kind": "library",
+   "run": "ubuntu-26.10-20261119-061810",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": true,
+   "unlock": "attended",
+   "extra_checks": [
+    "zpool",
+    "zfs-keystore"
+   ],
+   "est_min": 30,
+   "notes": "A typed once (keystore). Q8: after A, adopt + restart, so B's restored boot unlocks from the drive (49c78eb, first hardware test); B is then hands-free. A's verify fails on the one stale cache file in L itself (accepted 2026-11-19): known_diffs, answered by the session (WAIT-USER).",
+   "mode": "steps",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "prompts": 1,
+   "table_row": 8,
+   "adopt_before_b": true,
+   "known_diffs": {
+    "A": [
+     "etc/zfs/zfs-list.cache/rpool"
+    ]
+   },
+   "import": "copy"
+  },
+  {
+   "id": "lib-manjaro-cryptodisk",
+   "os": "Manjaro",
+   "stack": "Calamares Encrypt system: LUKS1 btrfs root with /boot inside, GRUB cryptodisk, LUKS1 swap; family A",
+   "kind": "library",
+   "run": "manjaro-20261120-184937",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": true,
+   "unlock": "attended",
+   "extra_checks": [
+    "luks-uuid"
+   ],
+   "est_min": 30,
+   "notes": "Typed at every restored boot, A's and B's: GRUB's prompt, then openswap's. LUKS1 and keyslot 1 (/crypto_keyfile.bin) kept (490571c).",
+   "mode": "steps",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "prompts": 2,
+   "table_row": 9,
+   "import": "copy"
+  },
+  {
+   "id": "lib-alpine-luks",
+   "os": "Alpine 3.24",
+   "stack": "setup-alpine sys+crypt: LUKS2 ext4 root, 300M ESP as /boot, swap, GRUB, mkinitfs cryptroot; family A",
+   "kind": "library",
+   "run": "alpine-3.24.4-20261121-150839",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": true,
+   "unlock": "attended",
+   "extra_checks": [
+    "luks-uuid",
+    "efibootmgr",
+    "nvram-entry=Alpine Linux"
+   ],
+   "est_min": 20,
+   "notes": "Typed at A's and B's restored boot. Ends the attended block: the next row needs nobody.",
+   "mode": "steps",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "prompts": 1,
+   "table_row": 10,
+   "import": "copy"
+  },
+  {
+   "id": "lib-guix-luks",
+   "os": "Guix System 1.5.0",
+   "stack": "LUKS1 + btrfs, GRUB opens it and the initrd again; family G",
+   "kind": "library",
+   "run": "guix-20261126-052113",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "mybig512-label",
+   "extra_checks": [
+    "luks-uuid"
+   ],
+   "est_min": 35,
+   "notes": "Not in the old table (A100 pass 2026-11-26). Family G reads the drive's key at GRUB too: if GRUB's modules were set for xfs (mybig512 was xfs), it can't read ext4 p4 and asks; then the row parks, and the fixer decides (typed once, or limit). est. from its 2026-11-26 run is not recorded: default. Placed right after the attended block (user, 2026-12-14: front-load what may need a person): its GRUB may ask for the passphrase.",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "import": "copy"
+  },
+  {
+   "id": "lib-aeon",
+   "os": "openSUSE Aeon 20261121",
+   "stack": "tik fallback mode (passphrase, not TPM): LUKS2 + btrfs, 13 subvolume mounts, read-only root; family S",
+   "kind": "library",
+   "run": "aeon-20261121-20261123-134515",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "mybig512-label",
+   "extra_checks": [
+    "ro-root"
+   ],
+   "est_min": 25,
+   "notes": "The canary: the newest L, made by a bko-holt close to today's; first cycle --hold, first relabel to mybig512. The drive mounts at /run/bs1-backup (3cc5ea1).",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 11,
+   "import": "copy"
+  },
+  {
+   "id": "lib-bazzite",
+   "os": "Bazzite 44",
+   "stack": "ostree, composefs, btrfs, bootupd shim+GRUB, SELinux, two deployments; no LUKS",
+   "kind": "library",
+   "run": "bazzite-44-20261117-175231",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [
+    "check-boot",
+    "deployments",
+    "selinux"
+   ],
+   "est_min": 50,
+   "notes": "cycle refuses ostree: steps mode. check-boot of the default deployment only; the rollback isn't booted (Q7).",
+   "mode": "steps",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 12,
+   "import": "copy"
+  },
+  {
+   "id": "lib-proxmox-zfs",
+   "os": "Proxmox VE 9.2.2",
+   "stack": "ZFS RAID0 rpool, proxmox-boot-tool systemd-boot ESP out of fstab, static vmbr0",
+   "kind": "library",
+   "run": "debian-13-20261119-182843",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [
+    "zpool",
+    "pve"
+   ],
+   "est_min": 20,
+   "notes": "Static vmbr0 address: the A100's LAN as on 2026-11-19.",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 13,
+   "import": "copy"
+  },
+  {
+   "id": "lib-void-zbm",
+   "os": "Void musl",
+   "stack": "encrypted ZFS zroot, ZFSBootMenu, two BEs; family Z",
+   "kind": "library",
+   "run": "void-20261119-133257",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "mybig512-label",
+   "extra_checks": [
+    "zpool",
+    "zbm-bes"
+   ],
+   "est_min": 25,
+   "notes": "The older BE isn't booted (Decision 4). ZBM reads the key from the drive by label: ext4 p4 relabelled mybig512 (bs1-luks LUKS_MODULES carry ext4).",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 14,
+   "import": "copy"
+  },
+  {
+   "id": "lib-gentoo-systemd-luks",
+   "os": "Gentoo (systemd)",
+   "stack": "1G ESP as /boot, LUKS2 -> LVM vg0 (ext4 root, swap), dracut systemd-cryptsetup, GRUB; family S",
+   "kind": "library",
+   "run": "gentoo-2.18-20261127-203852",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "mybig512-label",
+   "extra_checks": [
+    "luks-uuid"
+   ],
+   "est_min": 30,
+   "notes": "Not in the old table: an A100 pass of 2026-11-27 with its backup on mybig512 (before the 2026-12-06 copy); joins as the gentoo bootstrap's library row. est. like row 2.",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "import": "copy"
+  },
+  {
+   "id": "lib-pika-luks",
+   "os": "PikaOS 4",
+   "stack": "LUKS2 + btrfs, rEFInd, booster; family P",
+   "kind": "library",
+   "run": "pika-4-20261127-070909",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "mybig512-label",
+   "extra_checks": [
+    "luks-uuid"
+   ],
+   "est_min": 30,
+   "notes": "Not in the old table (A100 pass 2026-11-27); the pika bootstrap's library row. est. default. The run is 070909, the newest whose restore passed (2026-11-27, RESULT: PASS at 07:20 and 07:27); 064355 is not on mybig512 (dry-run 2026-12-14).",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "import": "copy"
+  },
+  {
+   "id": "lib-devuan",
+   "os": "Devuan 6",
+   "stack": "ESP, ext2 /boot, LUKS2 -> LVM devvg: btrfs @ @home @snapshots, XFS var, swap; sysvinit; family D",
+   "kind": "library",
+   "run": "devuan-6-20261118-134117",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "mybig512-label",
+   "extra_checks": [
+    "luks-uuid",
+    "plan-fresh"
+   ],
+   "est_min": 20,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 15,
+   "import": "copy"
+  },
+  {
+   "id": "lib-kali",
+   "os": "Kali 2026.3",
+   "stack": "guided encrypted LVM: LUKS2 -> LVM xfs /, ext4 /var, btrfs /srv, swap; ext4 /boot; family D",
+   "kind": "library",
+   "run": "kali-2026.3-20261121-132446",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "mybig512-label",
+   "extra_checks": [
+    "luks-uuid"
+   ],
+   "est_min": 45,
+   "notes": "489k files.",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 16,
+   "import": "copy"
+  },
+  {
+   "id": "lib-tumbleweed-luks",
+   "os": "openSUSE Tumbleweed 20261119",
+   "stack": "Agama: shim + sdbootutil systemd-boot, LUKS2 -> LVM: btrfs root, snapper; SELinux; family S",
+   "kind": "library",
+   "run": "opensuse-tumbleweed-20261119-20261121-184252",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "mybig512-label",
+   "extra_checks": [
+    "boot-entries-initrd",
+    "selinux",
+    "snapper"
+   ],
+   "est_min": 25,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 17,
+   "import": "copy"
+  },
+  {
+   "id": "lib-aerynos",
+   "os": "AerynOS 2026.11",
+   "stack": "1G ESP at /efi, swap, LUKS2 -> XFS /, blsforme; family B",
+   "kind": "library",
+   "run": "aerynos-2026.11-20261118-165316",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "mybig512-label",
+   "extra_checks": [],
+   "est_min": 40,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 18,
+   "import": "copy"
+  },
+  {
+   "id": "lib-arch",
+   "os": "Arch (KDE)",
+   "stack": "1G ESP at /boot, LUKS2 -> F2FS (extra_attr, compression), systemd-boot UKIs, sd-encrypt; family S",
+   "kind": "library",
+   "run": "arch-20261118-180236",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "mybig512-label",
+   "extra_checks": [
+    "ukis"
+   ],
+   "est_min": 30,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 19,
+   "import": "copy"
+  },
+  {
+   "id": "lib-endeavouros",
+   "os": "EndeavourOS",
+   "stack": "systemd-boot, ESP at /efi, dracut, LUKS2 root + LUKS swap, btrfs subvols; family S",
+   "kind": "library",
+   "run": "endeavouros-20261120-175324",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "mybig512-label",
+   "extra_checks": [
+    "subvols"
+   ],
+   "est_min": 20,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 20,
+   "import": "copy"
+  },
+  {
+   "id": "lib-fedora45",
+   "os": "Fedora 45 Workstation",
+   "stack": "600M ESP, ext4 /boot, LUKS2 -> btrfs root+home, zram, GRUB2 BLS via shim, SELinux; family S",
+   "kind": "library",
+   "run": "fedora-45-20261120-053419",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "mybig512-label",
+   "extra_checks": [
+    "selinux"
+   ],
+   "est_min": 25,
+   "notes": "L's RESULT said FAIL: 1 checks (uresourced drop-ins), expected since 9baca61.",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 21,
+   "import": "copy"
+  },
+  {
+   "id": "lib-elementary",
+   "os": "elementary OS 8",
+   "stack": "ESP at /boot/efi, ext4 /boot, LUKS2 cryptdata -> LVM; family D",
+   "kind": "library",
+   "run": "elementary-8-20261118-082412",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "mybig512-label",
+   "extra_checks": [
+    "luks-uuid"
+   ],
+   "est_min": 25,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 22,
+   "import": "copy"
+  },
+  {
+   "id": "lib-pop",
+   "os": "Pop!_OS 24.04",
+   "stack": "LUKS cryptdata -> LVM data-root ext4, 4G ESP, /recovery vfat, kernelstub; family D",
+   "kind": "library",
+   "run": "pop-24.04-20261120-021008",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "mybig512-label",
+   "extra_checks": [
+    "recovery"
+   ],
+   "est_min": 25,
+   "notes": "L's RESULT said FAIL: 1 checks (depmod/kernelstub mtimes), expected since db0873c.",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 23,
+   "import": "copy"
+  },
+  {
+   "id": "lib-mint",
+   "os": "Linux Mint 22.3 Xfce",
+   "stack": "LUKS -> LVM vgmint root + swap, ext4 /boot, shim + GRUB; family D",
+   "kind": "library",
+   "run": "linuxmint-22.3-20261120-082449",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "mybig512-label",
+   "extra_checks": [
+    "luks-uuid"
+   ],
+   "est_min": 30,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 24,
+   "import": "copy"
+  },
+  {
+   "id": "lib-mx",
+   "os": "MX Linux 25.3 Xfce",
+   "stack": "sysvinit, plain /boot, LUKS ext4 / and /home, keyscript; family D",
+   "kind": "library",
+   "run": "debian-13-20261121-065025",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "mybig512-label",
+   "extra_checks": [],
+   "est_min": 20,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 25,
+   "import": "copy"
+  },
+  {
+   "id": "lib-artix-dinit",
+   "os": "Artix (dinit)",
+   "stack": "GRUB, ESP at /boot, LUKS2 -> btrfs @ @home, mkinitcpio encrypt; family E",
+   "kind": "library",
+   "run": "artix-20261123-105657",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "mybig512-label",
+   "extra_checks": [
+    "subvols"
+   ],
+   "est_min": 20,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 26,
+   "import": "copy"
+  },
+  {
+   "id": "lib-artix-openrc",
+   "os": "Artix (OpenRC)",
+   "stack": "1 GiB ESP, ext4 /boot, LUKS2 ext4 root, mkinitcpio encrypt; family E",
+   "kind": "library",
+   "run": "artix-20261118-105750",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "mybig512-label",
+   "extra_checks": [],
+   "est_min": 20,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 27,
+   "import": "copy"
+  },
+  {
+   "id": "lib-rocky",
+   "os": "Rocky 10.3",
+   "stack": "Anaconda automatic: 600M ESP, xfs /boot, VG rlm on a plain partition (xfs root, home), SELinux enforcing",
+   "kind": "library",
+   "run": "rocky-10.3-20261119-202952",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [
+    "selinux",
+    "plan-rlm"
+   ],
+   "est_min": 15,
+   "notes": "The one row with LVM outside LUKS: B's load may release rlm if the stick activated it.",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 28,
+   "import": "copy"
+  },
+  {
+   "id": "lib-leap16",
+   "os": "openSUSE Leap 16.1",
+   "stack": "Agama: btrfs subvols, snapper, default subvolume @/.snapshots/1/snapshot, GRUB, SELinux",
+   "kind": "library",
+   "run": "opensuse-leap-16.1-20261120-031028",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [
+    "default-subvol",
+    "snapper",
+    "selinux"
+   ],
+   "est_min": 25,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 29,
+   "import": "copy"
+  },
+  {
+   "id": "lib-garuda",
+   "os": "Garuda Xfce LTS",
+   "stack": "Calamares btrfs with 7 subvols + .snapshots, 300M ESP",
+   "kind": "library",
+   "run": "garuda-20261118-095037",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [
+    "snapper",
+    "subvols"
+   ],
+   "est_min": 25,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 30,
+   "import": "copy"
+  },
+  {
+   "id": "lib-tumbleweed-xfs",
+   "os": "openSUSE Tumbleweed 20261116",
+   "stack": "XFS /, btrfs /home, vfat ESP, swap; no LUKS",
+   "kind": "library",
+   "run": "opensuse-tumbleweed-20261116-20261118-023201",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [],
+   "est_min": 25,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 31,
+   "import": "copy"
+  },
+  {
+   "id": "lib-nixos-f2fs",
+   "os": "NixOS 26.05",
+   "stack": "F2FS /, vfat ESP at /boot, systemd-boot; no LUKS",
+   "kind": "library",
+   "run": "nixos-26.05-20261118-032308",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [
+    "nixos-gen"
+   ],
+   "est_min": 40,
+   "notes": "Older generations not booted (Decision 4).",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 32,
+   "import": "copy"
+  },
+  {
+   "id": "lib-solus",
+   "os": "Solus 4.9",
+   "stack": "F2FS root, swap, clr-boot-manager's ESP at /boot out of fstab",
+   "kind": "library",
+   "run": "solus-4.9-20261117-202222",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [],
+   "est_min": 30,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 33,
+   "import": "copy"
+  },
+  {
+   "id": "lib-manjaro-f2fs",
+   "os": "Manjaro",
+   "stack": "F2FS root, GRUB with /boot on F2FS, ESP at /boot/efi, swap",
+   "kind": "library",
+   "run": "manjaro-20261120-170005",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [],
+   "est_min": 25,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 34,
+   "import": "copy"
+  },
+  {
+   "id": "lib-slackware",
+   "os": "Slackware64-current (pinned 20261121)",
+   "stack": "ELILO, ESP + ext4 root, rc.d",
+   "kind": "library",
+   "run": "slackware-16.0-20261123-042127",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [],
+   "est_min": 35,
+   "notes": "The slackware bootstrap's library row.",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 35,
+   "import": "copy"
+  },
+  {
+   "id": "lib-chimera",
+   "os": "Chimera (GNOME)",
+   "stack": "ext4 /, ESP as /boot, systemd-boot + gen-systemd-boot, dinit",
+   "kind": "library",
+   "run": "chimera-20261118-040321",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [],
+   "est_min": 20,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 36,
+   "import": "copy"
+  },
+  {
+   "id": "lib-neon",
+   "os": "KDE neon 24.04",
+   "stack": "ext4 /, ESP at /boot/efi, swap",
+   "kind": "library",
+   "run": "neon-24.04-20261117-193337",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [],
+   "est_min": 20,
+   "notes": "The neon bootstrap's library row.",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 37,
+   "import": "copy"
+  },
+  {
+   "id": "lib-mageia",
+   "os": "Mageia 10",
+   "stack": "draklive-install Live Xfce: ESP at /boot/EFI, ext4 / and /home, swap, GRUB 2 without shim",
+   "kind": "library",
+   "run": "mageia-10-20261201-102000",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [],
+   "est_min": 25,
+   "notes": "The mageia bootstrap's library row. est. as the old table's.",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 38,
+   "import": "copy"
+  },
+  {
+   "id": "lib-gentoo-openrc-btrfs",
+   "os": "Gentoo (OpenRC)",
+   "stack": "btrfs @ @home, ESP at /efi, no LUKS",
+   "kind": "library",
+   "run": "gentoo-2.18-20261201-140722",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [
+    "subvols"
+   ],
+   "est_min": 30,
+   "notes": "Not in the old table (A100 pass 2026-12-01). Last on the lane: no LUKS, so the A100 is left on a system that needs nobody.",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "import": "copy"
+  },
+  {
+   "id": "lib-vanilla-x13",
+   "os": "Vanilla OS 3",
+   "stack": "ABRoot two roots on LVM thin, LUKS /var asked by ABRoot's init hook; family A",
+   "kind": "library",
+   "run": "vanilla-3.0-20261117-132713",
+   "origin_serial": "214532A60C34",
+   "lane": "x13",
+   "attended": true,
+   "unlock": "attended",
+   "extra_checks": [
+    "check-boot"
+   ],
+   "est_min": 50,
+   "notes": "Q6 (a) rejoins it (an X13 backup, now back on the X13). cycle refuses ABRoot: steps mode; the other root isn't booted (Decision 4). est. from the old Dropped rows note.",
+   "mode": "steps",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "prompts": 1,
+   "import": "copy"
+  },
+  {
+   "id": "lib-kaos-x13",
+   "os": "KaOS 2026.11",
+   "stack": "512M ESP at /boot, LUKS1 XFS /, Limine, dracut without systemd, dinit; family A",
+   "kind": "library",
+   "run": "kaos-20261213-162117",
+   "origin_serial": "214532A60C34",
+   "lane": "x13",
+   "attended": true,
+   "unlock": "attended",
+   "extra_checks": [
+    "luks-uuid"
+   ],
+   "est_min": 35,
+   "notes": "Already on the REST server; its record is on the x13's drive (and Bigfoot's controller): the lane's save-run copies it here. est. default: its round wasn't recorded.",
+   "mode": "steps",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "prompts": 1,
+   "import": "none"
+  },
+  {
+   "id": "bs-kubuntu",
+   "os": "Kubuntu 26.04.1",
+   "stack": "Calamares replay: 300M ESP, 4G ext4 /boot, LUKS2 -> btrfs @ @home @swap, shim+GRUB; family D",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "kubuntu-bootstrap.sh",
+    "args": [
+     "{SERIAL}",
+     "{INPUT:kubuntu-26.04.1-desktop-amd64.iso}",
+     "{KEYS}",
+     "{HOST}"
+    ],
+    "inputs": [
+     {
+      "name": "kubuntu-26.04.1-desktop-amd64.iso",
+      "dirs": [
+       "/bkoscratch/rebuild-inputs/kubuntu2604"
+      ]
+     }
+    ],
+    "ok": "BKO-KUBUNTU-INSTALL-OK",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "x13",
+   "attended": true,
+   "unlock": "drive",
+   "extra_checks": [
+    "luks-uuid",
+    "subvols"
+   ],
+   "est_min": 75,
+   "notes": "Its library run ubuntu-26.04-20261210-052804 is newer than the 2026-12-06 copy (on mybig512 only), so it is installed again. Typed once, at the first boot before adopt. Needs the stick's wired network. est: install 20 (default), first boot + stage + adopt 10, R 20+20 (row 39's round), B 23.",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": true
+  },
+  {
+   "id": "bs-pearos",
+   "os": "pearOS NiceC0re 2026.11",
+   "stack": "Calamares replay: 300M ESP at /boot/efi, LUKS1 ext4 / with /boot inside, GRUB cryptodisk, mkinitcpio encrypt; family A",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "pearos-bootstrap.sh",
+    "args": [
+     "{SERIAL}",
+     "{INPUT:pearOS-NiceC0re-2026.11-x86_64.iso}",
+     "{KEYS}",
+     "{HOST}"
+    ],
+    "inputs": [
+     {
+      "name": "pearOS-NiceC0re-2026.11-x86_64.iso",
+      "dirs": [
+       "/bkoscratch/rebuild-inputs/pearos2611"
+      ]
+     }
+    ],
+    "ok": "BKO-PEAROS-INSTALL-OK",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "x13",
+   "attended": true,
+   "unlock": "attended",
+   "extra_checks": [
+    "luks-uuid"
+   ],
+   "est_min": 60,
+   "notes": "Its A100 runs (arch-20261212-055715) are newer than the copy. Typed at every boot (GRUB): first boot and R's restored boot; no B (it would add typing). est. default.",
+   "mode": "steps",
+   "halves": [
+    "I",
+    "R"
+   ],
+   "first_boot_typed": true,
+   "prompts": 1
+  },
+  {
+   "id": "lib-nixos-luks",
+   "os": "NixOS 26.05",
+   "stack": "Calamares: LUKS2 xfs root, LUKS2 swap, systemd-boot, systemd stage 1; family N",
+   "kind": "library",
+   "run": "nixos-26.05-20261116-210139",
+   "origin_serial": "214532A60C34",
+   "lane": "x13",
+   "attended": false,
+   "unlock": "mybig512-label",
+   "extra_checks": [
+    "nixos-gen",
+    "luks-uuid"
+   ],
+   "est_min": 36,
+   "notes": "Full A+B (Decision 1); older generations not booted (Decision 4).",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 1,
+   "import": "copy"
+  },
+  {
+   "id": "lib-debian13",
+   "os": "Debian 13",
+   "stack": "guided LVM-on-LUKS2: VG thinkpad-vg (xfs root, ext4 var and srv, swap); family D",
+   "kind": "library",
+   "run": "debian-13-20261116-151543",
+   "origin_serial": "214532A60C34",
+   "lane": "x13",
+   "attended": false,
+   "unlock": "mybig512-label",
+   "extra_checks": [
+    "luks-uuid",
+    "plan-fresh"
+   ],
+   "est_min": 30,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 2,
+   "import": "copy"
+  },
+  {
+   "id": "lib-cachyos-zfs",
+   "os": "CachyOS",
+   "stack": "ZFS root, Limine, no LUKS",
+   "kind": "library",
+   "run": "cachyos-20261116-163026",
+   "origin_serial": "214532A60C34",
+   "lane": "x13",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [
+    "zpool",
+    "plan-fresh"
+   ],
+   "est_min": 30,
+   "notes": "The pool keeps the source's name, not rpool_bko.",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 3,
+   "import": "copy"
+  },
+  {
+   "id": "lib-fedora44",
+   "os": "Fedora 44 Xfce",
+   "stack": "btrfs / and /home subvols, ext4 /boot, vfat ESP, no LUKS",
+   "kind": "library",
+   "run": "fedora-44-20261116-141133",
+   "origin_serial": "214532A60C34",
+   "lane": "x13",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [
+    "selinux"
+   ],
+   "est_min": 25,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 4,
+   "import": "copy"
+  },
+  {
+   "id": "lib-ubuntu2404",
+   "os": "Ubuntu 24.04.5",
+   "stack": "ext4 /, vfat ESP, shim+GRUB, no LUKS",
+   "kind": "library",
+   "run": "ubuntu-24.04-20261116-133442",
+   "origin_serial": "214532A60C34",
+   "lane": "x13",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [],
+   "est_min": 20,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 5,
+   "import": "copy"
+  },
+  {
+   "id": "lib-zorin18",
+   "os": "Zorin OS 18",
+   "stack": "UEFI, plain ext4 /, vfat ESP",
+   "kind": "library",
+   "run": "zorin-18-20261116-181641",
+   "origin_serial": "214532A60C34",
+   "lane": "x13",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [],
+   "est_min": 35,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 6,
+   "import": "copy"
+  },
+  {
+   "id": "lib-biglinux",
+   "os": "BigLinux",
+   "stack": "btrfs @ and @home, Timeshift, systemd-swap, no LUKS",
+   "kind": "library",
+   "run": "biglinux-20261117-145933",
+   "origin_serial": "214532A60C34",
+   "lane": "x13",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [
+    "subvols"
+   ],
+   "est_min": 30,
+   "notes": "Q6 (a) rejoins it (an X13 backup). est. from the old Dropped rows note.",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "import": "copy"
+  },
+  {
+   "id": "lib-alpine-ext4",
+   "os": "Alpine 3.24",
+   "stack": "ext4, OpenRC, UEFI",
+   "kind": "library",
+   "run": "alpine-3.24.4-20261116-192831",
+   "origin_serial": "214532A60C34",
+   "lane": "x13",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [
+    "efibootmgr"
+   ],
+   "est_min": 15,
+   "notes": "Last on the lane: leaves the X13 on a system that needs nobody.",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "table_row": 7,
+   "import": "copy"
+  },
+  {
+   "id": "bs-alma",
+   "os": "AlmaLinux 10.3",
+   "stack": "Anaconda kexec'd from the stick with a kickstart: autopart LVM encrypted, 600M ESP, 2G XFS /boot, LUKS2 -> LVM (XFS / and /home, swap), shim+GRUB, SELinux; family S",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "alma-bootstrap.sh",
+    "args": [
+     "{SERIAL}",
+     "{INPUT:AlmaLinux-10.3-x86_64-dvd.iso}",
+     "{KEYS}",
+     "{HOST}"
+    ],
+    "inputs": [
+     {
+      "name": "AlmaLinux-10.3-x86_64-dvd.iso",
+      "dirs": [
+       "/bkoscratch/rebuild-inputs/alma10"
+      ]
+     }
+    ],
+    "ok": "BKO-ALMA-INSTALL-OK",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "g3",
+   "attended": true,
+   "unlock": "drive",
+   "extra_checks": [
+    "luks-uuid",
+    "selinux"
+   ],
+   "est_min": 75,
+   "notes": "Its library run almalinux-10.3-20261212-143523 is newer than the copy. Typed once at the first boot. kexec from the g3 stick is new (it ran on the A100). est: install 20 (default) + 10 + R 10+10 (row 51) + B 23.",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": true
+  },
+  {
+   "id": "bs-ultramarine",
+   "os": "Ultramarine Linux 45",
+   "stack": "Anaconda replay, LUKS (Encrypt) btrfs, Fedora 45 base; Taidan's first-boot setup stood in; family S",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "ultramarine-bootstrap.sh",
+    "args": [
+     "{SERIAL}",
+     "{INPUT:ultramarine-45-live-anaconda-x86_64.iso}",
+     "{KEYS}",
+     "{HOST}"
+    ],
+    "inputs": [
+     {
+      "name": "ultramarine-45-live-anaconda-x86_64.iso",
+      "dirs": [
+       "/bkoscratch/rebuild-inputs/ultramarine45"
+      ]
+     }
+    ],
+    "ok": "BKO-ULTRAMARINE-INSTALL-OK",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "g3",
+   "attended": true,
+   "unlock": "drive",
+   "extra_checks": [
+    "luks-uuid",
+    "selinux"
+   ],
+   "est_min": 75,
+   "notes": "Rehearsed (QEMU PASS 2026-12-12), never on hardware. Typed once at the first boot. est. default.",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": true
+  },
+  {
+   "id": "bs-nobara",
+   "os": "Nobara 44",
+   "stack": "Calamares replay: 600M ESP, 2G ext4 /boot, LUKS2 -> LVM root, home, swap and the 100 GiB nobara_reserve raw volume, shim + GRUB BLS; family S",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "nobara-bootstrap.sh",
+    "args": [
+     "{SERIAL}",
+     "{INPUT:Nobara-44-Desktop-2026-12-04.iso}",
+     "{KEYS}",
+     "{HOST}"
+    ],
+    "inputs": [
+     {
+      "name": "Nobara-44-Desktop-2026-12-04.iso",
+      "dirs": [
+       "/bkoscratch/rebuild-inputs/nobara44"
+      ]
+     }
+    ],
+    "ok": "BKO-NOBARA-INSTALL-OK",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "g3",
+   "attended": true,
+   "unlock": "drive",
+   "extra_checks": [
+    "luks-uuid",
+    "raw-volume"
+   ],
+   "est_min": 90,
+   "notes": "Never on hardware (rehearsal and HoltTest1 PASS). On g3 (512 GB) rather than the X13 (256 GB) for the raw volume. Typed once at the first boot. est. default plus the raw volume.",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": true
+  },
+  {
+   "id": "bs-peppermint",
+   "os": "Peppermint OS (Devuan excalibur)",
+   "stack": "Calamares replay: 300M ESP at /boot/efi, LUKS1 ext4 / with /boot inside, GRUB cryptodisk at the removable path, runit; family A",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "peppermint-bootstrap.sh",
+    "args": [
+     "{SERIAL}",
+     "{INPUT:peppermint_devuan-amd64.iso}",
+     "{KEYS}",
+     "{HOST}"
+    ],
+    "inputs": [
+     {
+      "name": "peppermint_devuan-amd64.iso",
+      "dirs": [
+       "/bkoscratch/rebuild-inputs/peppermint"
+      ]
+     }
+    ],
+    "ok": "BKO-PEPPERMINT-INSTALL-OK",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "g3",
+   "attended": true,
+   "unlock": "attended",
+   "extra_checks": [
+    "luks-uuid"
+   ],
+   "est_min": 55,
+   "notes": "Its library run peppermint-20261213-035120 is newer than the copy. Typed at every boot (GRUB). No B. est: install 20 + 10 + R 9+9 (row 52) + typing waits not counted.",
+   "mode": "steps",
+   "halves": [
+    "I",
+    "R"
+   ],
+   "first_boot_typed": true,
+   "prompts": 1
+  },
+  {
+   "id": "lib-tuxedo-g3",
+   "os": "TUXEDO OS 24.04",
+   "stack": "tux-install replay: 2G ext3 /boot, 512M ESP, LUKS2 -> LVM system/root ext4, shim+GRUB, iPXE entry; family D",
+   "kind": "library",
+   "run": "tuxedo-24.04-20261213-191827",
+   "origin_serial": "TTSMA259LX00914",
+   "lane": "g3",
+   "attended": false,
+   "unlock": "drive",
+   "extra_checks": [
+    "luks-uuid"
+   ],
+   "est_min": 30,
+   "notes": "Already on the REST server, adopted to bs1-g3 (its own label: no relabel). Record from g3's drive by save-run. Before a second bootstrap on g3 nothing here: no reinstall. tccd: don't reboot before verify. est. default.",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "import": "none"
+  },
+  {
+   "id": "bs-anduinos",
+   "os": "AnduinOS 2.0.5",
+   "stack": "its installer backend: erase disk, btrfs, MOK-signed GRUB, snapshots manager; no LUKS",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "anduinos-bootstrap.sh",
+    "args": [
+     "{SERIAL}",
+     "{INPUT:AnduinOS-2.0.5-amd64.iso}",
+     "{KEYS}",
+     "{HOST}"
+    ],
+    "inputs": [
+     {
+      "name": "AnduinOS-2.0.5-amd64.iso",
+      "dirs": [
+       "/bkoscratch/rebuild-inputs/anduinos2"
+      ]
+     }
+    ],
+    "ok": "BKO-ANDUINOS-INSTALL-OK",
+    "limit_min": 90,
+    "with": [
+     "testvm/anduinos/plan.py"
+    ]
+   },
+   "origin_serial": null,
+   "lane": "g3",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [
+    "subvols"
+   ],
+   "est_min": 60,
+   "notes": "Its only pass was on the X13 before the 2026-11-16 wipe: installed again. est. default.",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": false
+  },
+  {
+   "id": "bs-pclinuxos",
+   "os": "PCLinuxOS 2026.11 KDE",
+   "stack": "mylive-install Automated layout replayed by testvm/pclinuxos/install.sh; no LUKS",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "pclinuxos-bootstrap.sh",
+    "args": [
+     "{SERIAL}",
+     "{INPUT:pclinuxos64-kde-2026.11.iso}",
+     "{KEYS}",
+     "{HOST}"
+    ],
+    "inputs": [
+     {
+      "name": "pclinuxos64-kde-2026.11.iso",
+      "dirs": [
+       "/bkoscratch/rebuild-inputs/pclinuxos"
+      ]
+     }
+    ],
+    "ok": "BKO-PCLINUXOS-INSTALL-OK",
+    "limit_min": 90,
+    "with": [
+     "testvm/pclinuxos/install.sh"
+    ]
+   },
+   "origin_serial": null,
+   "lane": "g3",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [],
+   "est_min": 60,
+   "notes": "PC8 (prepared and rehearsed, never on hardware). est. default.",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": false
+  },
+  {
+   "id": "bs-easyos",
+   "os": "EasyOS 7.5.3",
+   "stack": "dd install, Limine, overlay over easy.sfs; no LUKS; no mDNS",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "easyos-bootstrap.sh",
+    "args": [
+     "{SERIAL}",
+     "{INPUT:easy-7.5.3-amd64.img}",
+     "{KEYS}",
+     "{HOST}"
+    ],
+    "inputs": [
+     {
+      "name": "easy-7.5.3-amd64.img",
+      "dirs": [
+       "/bkoscratch/rebuild-inputs/easyos",
+       "/bkoscratch/easyos-wt"
+      ]
+     }
+    ],
+    "ok": "BKO-EASYOS-INSTALL-OK",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "g3",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [],
+   "est_min": 50,
+   "notes": "Its library run easyos-7.5.3-20261212-192338 is newer than the copy. No mDNS: find_host's MAC fallback. adopt sets no host name on EasyOS; the bootstrap's HOSTNAME does. Input: easyos.md kept the image on Bigfoot; a farm copy must be found (I.inputs parks it otherwise). est: about 25 bootstrap-to-verify (row 40) + B 25.",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": false
+  },
+  {
+   "id": "bs-puppy",
+   "os": "Puppy Linux TrixiePup64 Wayland 2606",
+   "stack": "FrugalPup frugal install: ESP + ext4 with a save folder, PUPMODE 12, GRUB via shim; no LUKS",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "puppy-bootstrap.sh",
+    "args": [
+     "{SERIAL}",
+     "{INPUT:TrixiePup64-Wayland-2606-261203.iso}",
+     "{KEYS}",
+     "{HOST}"
+    ],
+    "inputs": [
+     {
+      "name": "TrixiePup64-Wayland-2606-261203.iso",
+      "dirs": [
+       "/bkoscratch/rebuild-inputs/puppy",
+       "/bkoscratch/puppy-wt"
+      ]
+     }
+    ],
+    "ok": "BKO-PUPPY-INSTALL-OK",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "g3",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [
+    "nvram-entry=Puppy Linux - Grub2"
+   ],
+   "est_min": 30,
+   "notes": "Its library run puppy-2606-20261212-132806 is newer than the copy. No mDNS. Needs the stick's wired network. est: round 5 (row 41) + install and B.",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": false
+  },
+  {
+   "id": "bs-centos",
+   "os": "CentOS Stream 10",
+   "stack": "Anaconda kexec + kickstart, encrypted LVM",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "centos-bootstrap.sh",
+    "args": [],
+    "inputs": [],
+    "ok": "",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "g3",
+   "attended": true,
+   "unlock": "drive",
+   "extra_checks": [],
+   "est_min": 0,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": false,
+   "waiting": "its OS branch os/centos isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
+  },
+  {
+   "id": "bs-deepin",
+   "os": "deepin 25.3.0",
+   "stack": "immutable, LUKS2 System > LVM",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "deepin-bootstrap.sh",
+    "args": [],
+    "inputs": [],
+    "ok": "",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "a100",
+   "attended": true,
+   "unlock": "drive",
+   "extra_checks": [],
+   "est_min": 0,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": false,
+   "waiting": "its OS branch os/deepin isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
+  },
+  {
+   "id": "bs-linuxlite",
+   "os": "Linux Lite 8.2",
+   "stack": "Calamares replay, LUKS, GRUB cryptodisk; family A",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "linuxlite-bootstrap.sh",
+    "args": [],
+    "inputs": [],
+    "ok": "",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "x13",
+   "attended": true,
+   "unlock": "attended",
+   "extra_checks": [],
+   "est_min": 0,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": false,
+   "waiting": "its OS branch os/linuxlite isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
+  },
+  {
+   "id": "bs-lubuntu",
+   "os": "Lubuntu 26.04.1",
+   "stack": "Calamares replay, LUKS2 ext4, dracut; family S",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "lubuntu-bootstrap.sh",
+    "args": [],
+    "inputs": [],
+    "ok": "",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "x13",
+   "attended": true,
+   "unlock": "drive",
+   "extra_checks": [],
+   "est_min": 0,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": false,
+   "waiting": "its OS branch os/lubuntu isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
+  },
+  {
+   "id": "bs-mocaccino",
+   "os": "MocaccinoOS 26.12 KDE",
+   "stack": "Calamares replay, LUKS1 ext4, GRUB cryptodisk; family A",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "mocaccino-bootstrap.sh",
+    "args": [],
+    "inputs": [],
+    "ok": "",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "g3",
+   "attended": true,
+   "unlock": "attended",
+   "extra_checks": [],
+   "est_min": 0,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": false,
+   "waiting": "its OS branch os/mocaccino isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
+  },
+  {
+   "id": "bs-openmandriva",
+   "os": "OpenMandriva ROME 26.09",
+   "stack": "Calamares replay, LUKS1 ext4 with /boot inside, GRUB cryptodisk; family A",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "openmandriva-bootstrap.sh",
+    "args": [],
+    "inputs": [],
+    "ok": "",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "g3",
+   "attended": true,
+   "unlock": "attended",
+   "extra_checks": [],
+   "est_min": 0,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": false,
+   "waiting": "its OS branch os/openmandriva isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
+  },
+  {
+   "id": "bs-parrot",
+   "os": "Parrot OS 7.5 home",
+   "stack": "Calamares replay, LUKS1 btrfs, GRUB cryptodisk; family A",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "parrot-bootstrap.sh",
+    "args": [],
+    "inputs": [],
+    "ok": "",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "x13",
+   "attended": true,
+   "unlock": "attended",
+   "extra_checks": [],
+   "est_min": 0,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": false,
+   "waiting": "its OS branch os/parrot isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
+  },
+  {
+   "id": "bs-q4os",
+   "os": "Q4OS 6.11",
+   "stack": "Calamares replay, LUKS1 ext4 + LUKS1 swap, GRUB cryptodisk; family A",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "q4os-bootstrap.sh",
+    "args": [],
+    "inputs": [],
+    "ok": "",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "x13",
+   "attended": true,
+   "unlock": "attended",
+   "extra_checks": [],
+   "est_min": 0,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": false,
+   "waiting": "its OS branch os/q4os isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
+  },
+  {
+   "id": "bs-sparky",
+   "os": "SparkyLinux 8.4 Xfce",
+   "stack": "Calamares replay, LUKS1 ext4, GRUB cryptodisk; family A",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "sparky-bootstrap.sh",
+    "args": [],
+    "inputs": [],
+    "ok": "",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "g3",
+   "attended": true,
+   "unlock": "attended",
+   "extra_checks": [],
+   "est_min": 0,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": false,
+   "waiting": "its OS branch os/sparky isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
+  },
+  {
+   "id": "bs-xubuntu",
+   "os": "Xubuntu 26.04.1",
+   "stack": "subiquity replay, LUKS -> LVM ext4, dracut; family S",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "xubuntu-bootstrap.sh",
+    "args": [],
+    "inputs": [],
+    "ok": "",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "x13",
+   "attended": true,
+   "unlock": "drive",
+   "extra_checks": [],
+   "est_min": 0,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": false,
+   "waiting": "its OS branch os/xubuntu isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
+  },
+  {
+   "id": "bs-zimaos",
+   "os": "ZimaOS 1.8.1",
+   "stack": "vendor installer replay: 8 partitions, squashfs A/B, RAUC; no LUKS",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "zimaos-bootstrap.sh",
+    "args": [],
+    "inputs": [],
+    "ok": "",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "g3",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [],
+   "est_min": 0,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": false,
+   "waiting": "its OS branch os/zimaos isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
+  },
+  {
+   "id": "bs-rhel",
+   "os": "RHEL 10.3",
+   "stack": "the DVD's Anaconda, Encrypt my data",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "rhel-bootstrap.sh",
+    "args": [],
+    "inputs": [],
+    "ok": "",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "a100",
+   "attended": true,
+   "unlock": "drive",
+   "extra_checks": [],
+   "est_min": 0,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": false,
+   "waiting": "bko-holt on main doesn't support RHEL, the bootstrap was never rehearsed, and its DVD ISO needs the user's Red Hat download"
+  },
+  {
+   "id": "bs-steamos",
+   "os": "SteamOS 3",
+   "stack": "Valve's image, two A/B slots",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "steamos-bootstrap.sh",
+    "args": [],
+    "inputs": [],
+    "ok": "",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "a100",
+   "attended": true,
+   "unlock": "none",
+   "extra_checks": [],
+   "est_min": 0,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": false,
+   "waiting": "its first boot (the OOBE) and the update step need a person at the screen beyond a passphrase (steamos-bootstrap.sh; steamos.md S10 waits for the user)"
+  },
+  {
+   "id": "bs-freebsd",
+   "os": "FreeBSD",
+   "stack": "the a100-bsd lane: FreeBSD stick, UFS lane drive BS1BSD",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "freebsd-bootstrap.sh",
+    "args": [],
+    "inputs": [],
+    "ok": "",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "a100",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [],
+   "est_min": 0,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": false,
+   "waiting": "out of BackShot1All: the FreeBSD lane has its own stick, drive and driver path (docs/design/freebsd-bs1.md); not trivially in"
+  }
+ ]
+}

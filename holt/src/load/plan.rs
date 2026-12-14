@@ -628,17 +628,20 @@ fn json_problems(layout: &Layout, opts: &Options, sys: &Sys, built: &Built) -> V
             passphrase.push(name.to_string());
         }
     }
+    // The key file's NAME, else the flag of a file of the repository's:
+    // its password, its sftp key (crate::sftp).
     let files = opts
         .key_files
         .iter()
-        .map(|(n, f)| (Some(n.as_str()), f.as_str()))
-        .chain(opts.password_file.iter().map(|f| (None, f.as_str())));
-    for (name, path) in files {
+        .map(|(n, f)| (Some(n.as_str()), "--key-file", f.as_str()))
+        .chain(opts.password_file.iter().map(|f| (None, "--password-file", f.as_str())))
+        .chain(opts.ssh_key.iter().map(|f| (None, "--ssh-key", f.as_str())));
+    for (name, flag, path) in files {
         let typed = name.is_some_and(|n| passphrase.iter().any(|p| p == n));
         if let Some((check, why)) = key_file_unsafe(sys, path, typed) {
             let flag = match name {
-                Some(n) => format!("--key-file {n}={path}"),
-                None => format!("--password-file {path}"),
+                Some(n) => format!("{flag} {n}={path}"),
+                None => format!("{flag} {path}"),
             };
             out.push(Problem::new(ProblemCode::KeyFileUnsafe, format!("{flag}: {why}; under --json a key file must be a private file of bko-holt's own user")).with("name", name).with("path", path).with("check", check));
         }

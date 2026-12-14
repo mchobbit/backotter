@@ -3,7 +3,7 @@
 # rescue stick, from the backup drive.
 #
 # Usage: bs1-restore --erase-serial SERIAL [--plan-only] [--detach] [--fit-largest PCT]
-#                    [--reformat MOUNT=TYPE]... RUN
+#                    [--reformat MOUNT=TYPE]... [--load-wipes] RUN
 #
 # SERIAL has to be the internal disk's, repeated here on purpose.  Reads the whole
 # backup again first, and wipes nothing unless that passes and the restore plan
@@ -32,11 +32,24 @@
 # --reformat MOUNT=TYPE is bko-holt load's (docs/design/reformat.md): the
 # filesystem at MOUNT comes back as TYPE.  The attempt's reformat file lists
 # them, for bs1-verify.
+#
+# --load-wipes (docs/design/bs1-all.md, piece c; Linux only, exit 2 on
+# FreeBSD) leaves the release and the wipe to bko-holt load --erase: this
+# script's own (each volume group, array and pool on the disk stopped, the
+# "still active" check, wipefs of every partition and of the disk, blockdev
+# --rereadpt) are skipped.  Every guard stays: the serial right before the
+# commit, nothing mounted, the plan's checks of the drive, the stick and the
+# bystanders, --only-disk.  It refuses, before anything is erased, unless
+# load's plan says the partition stage will run (its --json plan's
+# will_erase for the internal disk, plan.json: the text plan lists every
+# stage whether it runs or not), and fails after the commit if load skipped
+# the partition, format or restore stage ("# ---- STAGE: done already").
+# The attempt's load-wipes file marks such a restore.
 
 # shellcheck disable=SC1091
 . "$(dirname "$(readlink -f "$0")")/bs1-common"
 
-ERASE= PLAN_ONLY=no DETACH=no RUN_NAME= WIPED=no
+ERASE= PLAN_ONLY=no DETACH=no RUN_NAME= WIPED=no LOAD_WIPES=no
 ARGS=() REFORMAT=()
 FIT=
 FREEBSD=
@@ -47,6 +60,7 @@ while [[ $# -gt 0 ]]; do
     case $1 in
         --erase-serial) ERASE=$2; ARGS+=("$1" "$2"); shift 2 ;;
         --plan-only) PLAN_ONLY=yes; ARGS+=("$1"); shift ;;
+        --load-wipes) LOAD_WIPES=yes; ARGS+=("$1"); shift ;;
         --detach) DETACH=yes; shift ;;
         --fit-largest) FIT=$2; ARGS+=("$1" "$2"); shift 2 ;;
         --reformat) [[ ${2:-} == /*=* ]] || { echo "--reformat wants MOUNT=TYPE" >&2; exit 2; }
@@ -55,7 +69,13 @@ while [[ $# -gt 0 ]]; do
         *) RUN_NAME=$1; ARGS+=("$1"); shift ;;
     esac
 done
-[[ -n $RUN_NAME ]] || { echo "usage: $0 --erase-serial SERIAL [--plan-only] [--detach] [--fit-largest PCT] [--reformat MOUNT=TYPE]... RUN" >&2; exit 2; }
+[[ -n $RUN_NAME ]] || { echo "usage: $0 --erase-serial SERIAL [--plan-only] [--detach] [--fit-largest PCT] [--reformat MOUNT=TYPE]... [--load-wipes] RUN" >&2; exit 2; }
+# FreeBSD's load --erase is gpart destroy -F and a 1 MiB dd, which leaves
+# GELI's and ZFS's end-of-disk labels: the script's own wipe below stays.
+if [[ $LOAD_WIPES == yes && -n $FREEBSD ]]; then
+    echo "--load-wipes is Linux only: on FreeBSD the script wipes the disk itself" >&2
+    exit 2
+fi
 RUN=$RUNS/$RUN_NAME
 [[ -d $RUN ]] || { echo "no run $RUN" >&2; exit 2; }
 # Before anything is written: a refused restore isn't an attempt.
@@ -90,6 +110,31 @@ mkdir -p "$ATTEMPT" || { echo "can't make $ATTEMPT" >&2; exit 2; }
 LOG=$ATTEMPT/restore.log
 touch "$LOG"
 [[ ${#REFORMAT[@]} -eq 0 ]] || printf '%s\n' "${REFORMAT[@]}" >"$ATTEMPT/reformat"
+[[ $LOAD_WIPES == no ]] || echo "the script's release and wipe skipped: bko-holt load --erase does them" >"$ATTEMPT/load-wipes"
+
+# load_wiped: under --load-wipes, what bko-holt load's own log
+# ($HOLT_RUN/log/load.log, from line HOLT_LOG_AT on: this commit's) says it
+# did to the disk.  It logs each command before running it: a dd zeroing
+# /dev/$disk comes only after its wipefs succeeded.  Short of that, a stage
+# begun (partition's release and wipefs, or a later one after a skipped
+# partition) may have written.  No stage begun: load wrote nothing.
+# Prints yes, no or the reason it may have.
+load_wiped() {
+    local l=$HOLT_RUN/log/load.log ours st
+    [[ -n ${HOLT_LOG_AT:-} && -f $l ]] || { echo no; return; }
+    # (Captured first: grep -q leaving early under pipefail could hide a match.)
+    ours=$(tail -n +$((HOLT_LOG_AT + 1)) "$l")
+    if grep -q "^dd if=/dev/zero of=/dev/$disk " <<<"$ours"; then
+        echo yes
+        return
+    fi
+    st=$(sed -n 's/^==== stage \([a-z]*\)$/\1/p' <<<"$ours" | tail -n 1)
+    if [[ -n $st ]]; then
+        echo "bko-holt load --erase got to its $st stage without zeroing /dev/$disk (bko-holt-log/load.log)"
+    else
+        echo no
+    fi
+}
 
 finish() {
     local rc=$?
@@ -98,7 +143,12 @@ finish() {
     if [[ $rc -eq 0 ]]; then
         say "RESULT: PASS"
     else
-        say "RESULT: FAIL during \"$STEP\"; the internal disk has $([[ $WIPED == yes ]] || echo "not ")been wiped"
+        [[ $WIPED != load ]] || WIPED=$(load_wiped)
+        case $WIPED in
+            yes) say "RESULT: FAIL during \"$STEP\"; the internal disk has been wiped" ;;
+            no) say "RESULT: FAIL during \"$STEP\"; the internal disk has not been wiped" ;;
+            *) say "RESULT: FAIL during \"$STEP\"; the internal disk may have been wiped: $WIPED" ;;
+        esac
     fi
     if [[ -n $FREEBSD ]]; then
         { gpart show -lp; bsd_disk_list; mount -p; } >"$ATTEMPT/gpart-rescue.txt" 2>&1
@@ -119,6 +169,33 @@ finish() {
 }
 trap finish EXIT
 trap 'die "interrupted"' INT TERM HUP
+
+# LOAD_WIPES_PY PLAN_JSON DISK: whether load's --json plan says its
+# partition stage wipes DISK (each source disk mapped to it: will_erase).
+# Prints the verdict; exit 1, saying why, unless it does.
+# shellcheck disable=SC2016
+LOAD_WIPES_PY='import json, sys
+path, disk = sys.argv[1], sys.argv[2]
+try:
+    with open(path) as f:
+        doc = json.load(f)
+except (OSError, ValueError) as e:
+    sys.exit("load --json gave no plan document: %s" % e)
+if not isinstance(doc, dict) or doc.get("format") != "bko-holt-plan":
+    sys.exit("load --json gave no bko-holt-plan document")
+mine = [d for d in doc.get("disks") or []
+        if isinstance(d, dict) and isinstance(d.get("target"), dict) and d["target"].get("node") == disk]
+if not mine:
+    sys.exit("the plan maps no disk to /dev/%s" % disk)
+for d in mine:
+    src = (d.get("source") or {}).get("name") or "?"
+    we = d["target"].get("will_erase")
+    if we is None:
+        sys.exit("this bko-holt plan does not say whether its partition stage runs (no will_erase): stage a newer bko-holt")
+    if we is not True:
+        sys.exit("%s -> /dev/%s: the partition stage would not run (will_erase false: a record from this boot says load wrote that table already; a restore without --load-wipes wipes it), and nothing else would wipe it" % (src, disk))
+print("the partition stage wipes /dev/%s (the plan: %s)" % (disk, ", ".join("%s -> /dev/%s will_erase" % ((d.get("source") or {}).get("name") or "?", disk) for d in mine)))
+'
 
 # FreeBSD: each disk with its ident, for the logs.
 bsd_disk_list() {
@@ -159,6 +236,7 @@ stick_role() {
 
 step "preflight"
 say "restoring run $RUN_NAME, attempt $(basename "$ATTEMPT")"
+[[ $LOAD_WIPES == no ]] || say "--load-wipes: the script's release and wipe skipped: bko-holt load --erase does them"
 MARKER=/cdrom/.disk/backotter.json
 [[ -z $FREEBSD ]] || MARKER=/.disk/backotter.json
 [[ -f $MARKER ]] || die "this isn't the BackOtter rescue stick"
@@ -260,6 +338,13 @@ if [[ -n $FREEBSD ]]; then
 elif lsblk -lnpo MOUNTPOINT "/dev/$disk" | grep -q .; then die "something on $disk is mounted"; fi
 say "internal: $disk; backup drive: $drive; stick: ${stick:-unplugged (run from RAM)}$([[ -z $stick || $stick != "$drive" ]] || echo " (the same disk)")"
 run "$BIN/bko-holt" --version
+# Which binaries restored it, as bs1-backup logs the ones that backed it up.
+run "$BIN/rustic-bko" --version
+if [[ -n $FREEBSD ]]; then
+    run sha256 -r "$BIN/bko-holt" "$BIN/rustic-bko"
+else
+    run sha256sum "$BIN/bko-holt" "$BIN/rustic-bko"
+fi
 if [[ -n $FREEBSD ]]; then
     run gpart show -lp
     run bsd_disk_list
@@ -323,13 +408,62 @@ else
             die "the plan touches /dev/$d; nothing has been erased"
     done
 fi
+if [[ $LOAD_WIPES == yes ]]; then
+    # The script won't wipe, so load must: its partition stage has to run.
+    # The text plan lists every stage's commands whether --through would
+    # skip it or not, so load's --json plan says: will_erase, for the
+    # internal disk (holt-json.md J19), false where the table is load's by
+    # this boot's record.  Read-only, as the plan above.
+    # Under --json load takes a key file only as a private file in a private
+    # directory (its problem key_file_unsafe, check dir_mode): the run's
+    # repo-password sits in the run's directory, mode 755, and a drive whose
+    # filesystem has no modes shows them all as its mount says.  So the
+    # --json plan reads copies, mode 600 in a 700 directory in RUNDIR (a
+    # tmpfs), removed after it; the text plan and the restore keep the drive's.
+    priv=$(umask 077 && mkdir -p "$RUNDIR" && mktemp -d "$RUNDIR/load-keys.XXXXXX") || die "--load-wipes: no private directory for the --json plan's key files; nothing has been erased"
+    JLOAD=() n=0 next=
+    for w in "${LOAD[@]}"; do
+        case $next in
+        pw) n=$((n + 1)); (umask 077 && cp -- "$w" "$priv/$n") || { rm -rf -- "$priv"; die "--load-wipes: can't copy $w; nothing has been erased"; }
+            w=$priv/$n ;;
+        key) n=$((n + 1)); f=${w#*=}    # NAME=FILE, or FILE alone
+            (umask 077 && cp -- "$f" "$priv/$n") || { rm -rf -- "$priv"; die "--load-wipes: can't copy $f; nothing has been erased"; }
+            if [[ $w == *=* ]]; then w=${w%%=*}=$priv/$n; else w=$priv/$n; fi ;;
+        esac
+        case $w in --password-file) next=pw ;; --key-file) next=key ;; *) next= ;; esac
+        JLOAD+=("$w")
+    done
+    "${JLOAD[@]}" --json >"$ATTEMPT/plan.json" 2>>"$LOG"
+    rc=$?
+    rm -rf -- "$priv"
+    [[ $rc -eq 0 ]] || die "--load-wipes: load's --json plan failed (exit $rc, plan.json); nothing has been erased"
+    awk '/^# ---- partition ----$/ { p = 1; next } /^# ---- / { p = 0 } p && !/^#/ && NF { f = 1 } END { exit !f }' "$ATTEMPT/plan.txt" ||
+        die "--load-wipes: the plan has no partition stage to run (plan.txt); nothing has been erased"
+    why=$(python3 -c "$LOAD_WIPES_PY" "$ATTEMPT/plan.json" "$disk" 2>&1) ||
+        die "--load-wipes: $why (plan.json); nothing has been erased"
+    say "--load-wipes: $why"
+fi
 if [[ $PLAN_ONLY == yes ]]; then
     say "plan only: nothing has been erased"
     exit 0
 fi
 
 step "wiping the internal disk"
-if [[ -n $FREEBSD ]]; then
+if [[ $LOAD_WIPES == yes ]]; then
+    # Linux only (above).  The serial and nothing mounted, as just before a
+    # wipe of the script's own; load --erase then lets go of what holds the
+    # disk (it refuses what is mounted or in use), zeroes its ends and
+    # writes the table.
+    [[ -n $(lsblk -dno SERIAL "/dev/$disk") && $(lsblk -dno SERIAL "/dev/$disk") == "$ERASE" ]] || die "$disk's serial changed"
+    # (Captured first: grep -q leaving early under pipefail could hide a match.)
+    mnts=$(lsblk -lnpo MOUNTPOINT "/dev/$disk") || die "lsblk can't read /dev/$disk; nothing has been erased"
+    [[ -z ${mnts//[[:space:]]/} ]] || die "something on $disk is mounted: ${mnts//$'\n'/ }; nothing has been erased"
+    say "the script's release and wipe skipped (--load-wipes): bko-holt load --erase does them"
+    # Not yet wiped: load's log says what it did (load_wiped), once it runs.
+    HOLT_LOG_AT=0
+    [[ ! -f $HOLT_RUN/log/load.log ]] || HOLT_LOG_AT=$(wc -l <"$HOLT_RUN/log/load.log" | tr -d ' ')
+    WIPED=load
+elif [[ -n $FREEBSD ]]; then
     [[ -n $(bsd_ident "$disk") && $(bsd_ident "$disk") == "$ERASE" ]] || die "$disk's serial changed"
     busy=$(bsd_busy "$disk")
     [[ -z $busy ]] || die "still active on $disk: ${busy//$'\n'/; }; nothing has been erased"
@@ -388,7 +522,17 @@ must udevadm settle
 fi
 
 step "repartitioning, reformatting and restoring"
+log_at=$(wc -l <"$LOG")
 must "${LOAD[@]}" --through restore --commit
+if [[ $LOAD_WIPES == yes ]]; then
+    WIPED=$(load_wiped)
+    # With nothing wiped before it, a stage load skips as done would leave
+    # the old disk's table, filesystems or files in place.  Once partition
+    # runs under --erase no later stage is skipped as done, so these are a
+    # second guard; partition can't be "nothing to do" with --erase.
+    skipped=$(tail -n +$((log_at + 1)) "$LOG" | grep -E '^# ---- (partition: (done|nothing to do)|format: done|restore: done) already' | tr '\n' ' ')
+    [[ -z $skipped ]] || die "--load-wipes: bko-holt load skipped what it had to redo: $skipped"
+fi
 
 step "comparing the restored files with the backup"
 # Content and existence only.  --metadata also compares ctime, inode and link

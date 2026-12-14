@@ -1111,7 +1111,10 @@ reads boot sectors only, the *Check* settled at RT10k).
   own `missing` or `damaged`, as before.  `config_from` is null when
   `config.state` isn't `ok`, `ram_copy` null unless it is `ram_copy`.
   The BSDs', Haiku's and illumos' images make no copy.  A document from
-  a bko-holt before R5 has neither member.
+  a bko-holt before R5 has neither member.  The copy is wiped if
+  nothing later reads it (approved 2026-12-10 by
+  the user; not built: this reader and bko-rescue's waiting reports
+  still read it later, rescue-tui.md's "Passwords").
 - `config.state`: `ok`; `missing` (no marker: not started from a stick;
   no partition N: a file-copying writer, or a CD); `damaged` (partition N
   of another size, not FAT, another FAT serial or label, stick.json
@@ -1300,7 +1303,8 @@ same bytes: the stick isn't read again between the check and the write.
 ### `bko-holt-luks-headers` (open question 12)
 
 `bko-holt luks-headers LAYOUT DIR --repo REPO --password-file FILE
-[--snapshot ID] [--archiver PROGRAM] --json`: the LUKS2 headers the dump
+[--ssh-key FILE] [--snapshot ID] [--archiver PROGRAM] --json`: the LUKS2
+headers the dump
 LAYOUT kept (`storage.luks_headers`: `dump --keep-luks-header DEV`, or
 `--keep-luks-header all` for every LUKS2 container (a stick backup's,
 stick-stacks D4), and an Ubuntu Core's encrypted partitions always),
@@ -1326,11 +1330,18 @@ DIR for `load LAYOUT --luks-header-dir DIR` (`src/luksfetch.rs`).
   every tree, whatever the layout kept (`!/.bko-holt/luks-headers/**`,
   `!/.bko-holt/luks-headers`, `!/.bko-holt/system.json`,
   `!/.bko-holt/source-open.json` (the opener's document a stick backup of
-  stacked disks keeps, stick-stacks.md E3), and `!/.bko-holt` when no raw
-  volume is under it: five `--glob` arguments when nothing else is left
-  out, else lines of its glob file): key material never
+  stacked disks keeps, stick-stacks.md E3), and `!/.bko-holt/**` and
+  `!/.bko-holt` when no raw volume is under it: six `--glob` arguments
+  when nothing else is left out, else lines of its glob file): key
+  material never
   lands on the restored disks, nor the backup tool's directories, even
-  when the layout given is another backup's.
+  when the layout given is another backup's.  Approved 2026-12-10 by the
+  user: `!/.bko-holt/source-open.json` always (built 2026-12-10,
+  ad7a9fb7), and `!/.bko-holt/**` beside `!/.bko-holt` when the layout
+  has no raw volumes (`!/.bko-holt` leaves out the one path it names,
+  not what is under it: stick-backup.md, B6), built 2026-12-14
+  (load/commands.rs's `restore`): a file under `/.bko-holt` that no
+  other glob names no longer comes back.
 - How: for each header, the archiver's `dump` of that one file, read-only
   toward the repository and every disk: `rustic-bko --repository REPO
   --password-file FILE --no-progress dump SNAPSHOT:/.bko-holt/luks-headers/FILE`
@@ -1371,8 +1382,9 @@ DIR for `load LAYOUT --luks-header-dir DIR` (`src/luksfetch.rs`).
 
 ### `bko-holt-snapshot-layout` (open question 15)
 
-`bko-holt snapshot-layout OUT --repo REPO --password-file FILE [--snapshot
-ID] [--install-id ID] [--archiver PROGRAM] --json`: the disk layout the
+`bko-holt snapshot-layout OUT --repo REPO --password-file FILE [--ssh-key
+FILE] [--snapshot ID] [--install-id ID] [--archiver PROGRAM] --json`: the
+disk layout the
 snapshot's own system.json carries, read from the backup and written to OUT
 for `load` (`src/snaplayout.rs`; stick-config.md's "Which copy wins", step
 2).
@@ -6699,14 +6711,18 @@ Built 2026-12-07 (RT10N_FIX).
     before the boot stage starts; its timing approved 2026-12-10 by the
     user: right after the boot stage's key steps (they need the keys), before
     anything runs from the restored system; built 2026-12-10, "What open
-    question 25's wipe built" below; full isolation stays open, no design
-    yet).  Principle 8: the boot stage's
+    question 25's wipe built" below; the review of 2026-12-10's answers
+    approved 2026-12-10 by the user, "What the review of the wipe kept"
+    below; full isolation from a hostile restored system out of scope,
+    approved 2026-12-10 by the user).  Principle 8: the boot stage's
     chroot, with the host's `/dev` and `/run` in it, gives a hostile
     backup root on the rescue host.  To decide: whether the restored
     system's programs could run in something narrower (a mount namespace
     with only the target disks' device nodes and no host `/run`, a
     container, a VM), on which platforms, and what that costs the families
-    that need the host's devices today.  Not started.
+    that need the host's devices today.  Not started, and out of scope
+    (approved 2026-12-10 by the user): the wipe below is what bko does
+    against a hostile restored system.
     **What open question 25's wipe built** (2026-12-10):
     - The boot stage's commands are split: its first note, the *key
       steps* (`Cmd::key_step`: the restored key files' LUKS keyslots and
@@ -6763,6 +6779,20 @@ Built 2026-12-07 (RT10N_FIX).
       still names in `key_needed`/`kept_header_key_needed` (bko-holt's
       marker gone), typed once; Review's fixes go back to the password.
       The LUKS2 headers fetched (`h/`) are kept: no secret.
+    **What the review of the wipe kept** (approved 2026-12-10 by the
+    user; all of it built 2026-12-10, nothing left to build):
+    - `--wipe-secret FILE` as above is accepted.
+    - bko-rescue wipes the repository password (`password`) and the sftp
+      key (`ssh-key`) at the wipe too, beside the passphrases (built:
+      `sys::secret_files`, 2c996dca); a restart through Review after it
+      asks for them again.
+    - The refusal after a failed close stays as built: after the wipe,
+      Try again refuses a status that names a stage before boot
+      (restore.rs, `wiped_no_next`).
+    - The fill/fill-lv resume guard stays as built (target.rs's record
+      guard, "Telling fill from fill-lv on a resume").
+    - Full isolation from a hostile restored system (the first paragraph
+      above) is out of scope.
 26. **A wrong clock and the restore logs** (from open question 20's
     review, 2026-12-07; answered: approved 2026-12-07 by the user, the recommendation; built 2026-12-07, 9fb733ea, "rescue: a restore log under a wrong clock removes none (open question 26)", review fixes 67bf0283: "What a wrong clock and the restore logs built").  bko-rescue names each restore log by the
     clock (`time::stamp_z`) and, after it copies one into the machine's
@@ -7196,3 +7226,75 @@ Built 2026-12-07 (RT10N_FIX).
     it (make-disk-fixtures.py, whose hand-written plans for those calls
     list the bystanders as bko-holt does), and app-lovelace-bystander is
     the refusal; goldens app-review-bystander and app-help-bystander.
+    *The capability list:* bko-holt's `features` (the api document,
+    jsonout.rs `FEATURES`) does not list `--only-disk` (approved
+    2026-12-10 by the user, "for now": the user is reluctant to hide
+    options, and took this one because an older bko-holt without the
+    flag fails safe: it refuses the run, "unknown argument").
+    As built: `FEATURES` names none; look at it again when the list is
+    next changed.
+49. **bko-holt's own sftp runs** (from the sftp host-key screen's build,
+    rescue-tui.md, 2026-12-10; answered: approved 2026-12-10 by the user;
+    built 2026-12-14).  bko-rescue gives rustic-bko an sftp repository as
+    `--repository opendal:sftp` with `OPENDAL_*` variables (rescue's
+    app/repo.rs, `sftp_env`), since rustic-bko has no `sftp:` backend.
+    bko-holt's own rustic-bko runs (`luks-headers`, `snapshot-layout`,
+    load's restore and every other run with `--repo`) still pass
+    `--repository sftp://...`, which rustic-bko refuses, so no restore
+    from an sftp server gets past them.
+    *Answer:* a batch of its own for bko-holt:
+    - `--ssh-key FILE` beside `--repo` (the key stays in its file), and
+      the same translation bko-rescue's `sftp_env`
+      makes: `--repository opendal:sftp`, `OPENDAL_ENDPOINT=ssh://HOST:PORT`
+      (the port always), `OPENDAL_ROOT=/PATH`, `OPENDAL_USER`,
+      `OPENDAL_KEY=FILE` and `OPENDAL_KNOWN_HOSTS_STRATEGY=strict`; the
+      login name and host checked as repo.rs checks them.
+    - Keys only in v1: no password login.
+    - The server's key is in root's known_hosts in RAM, put there before
+      bko-holt runs (bko-rescue's host-key screen, app/hostkey.rs);
+      bko-holt adds none and asks nothing (strict: an unknown key fails).
+    - An `sftp://` address's path is always from `/` (opendal's root is
+      absolute), not from the login's home as restic's `sftp:` takes it
+      (backup-store.md, stick-config.md).
+    - The login name is the address's (`sftp://USER@HOST/...`), else
+      root.
+    - opendal's folder creation is left as it is, no fork patch: its sftp
+      service makes each folder of `OPENDAL_ROOT` that isn't there when it
+      connects (opendal-service-sftp 0.59.5, core.rs), so a path typed
+      wrong leaves empty folders on the server and then finds no
+      repository there.
+    *Built:* holt/src/sftp.rs (`parse`, `env`, `archiver_repo`, `check`):
+    `load`, `luks-headers` and `snapshot-layout` take `--ssh-key FILE`
+    (an absolute path; with an `sftp://` `--repo` and rustic-bko only,
+    else bad arguments; under --json checked as a key file is, load's
+    `key_file_unsafe` problem with `--ssh-key FILE` in its text).  An
+    `sftp://` address rustic-bko can't be given (no path, a password, a
+    login name or host as repo.rs refuses them, a bad port) is refused as
+    bad arguments.  The variables are set on every archiver step of
+    load's restore stage (`Cmd::archiver`: the restore, the msdosfs
+    wrapper, the `restore --help` check, the shared snapshots' and raw
+    images' scripts; the plan shows them before the command and in each
+    step's `env`), on the raw-image listing (rawlist.rs, through
+    `Runner::run_archiver`'s new ENV) and on luks-headers' and
+    snapshot-layout's dumps (`luksfetch::run_dump`).  `OPENDAL_USER` is
+    always set, root when the address names none.  restic-bko keeps its
+    own `sftp:` backend: an address goes to it as it is, and `--ssh-key`
+    is refused.  `report-bug` takes `--ssh-key`'s and `OPENDAL_KEY`'s
+    paths as key files and an sftp repository's host and login name (root
+    kept) as a hostname and a user name, its folder as a secret when 8
+    characters or more (a shorter one only where it is named as
+    `OPENDAL_ROOT`: `OPENDAL_ROOT=R` and the env pair, e8943e2a), from
+    `--repo` and from the `OPENDAL_*` variables alone.  The ssh masters
+    opendal's ssh leaves (`ssh -M -f -o ControlPersist=yes`, a daemon out
+    of the archiver's group) are ended after each run however it ended:
+    each sftp run gets its own `XDG_STATE_HOME` and its sockets get `ssh
+    -O exit` (sftp.rs `Masters`, 1ee41906; bko-rescue's jobs the same,
+    sys.rs `SshState`, 43079aa4).  bko-rescue's `repo::place` refuses an
+    sftp address as `parse` does, and gives `OPENDAL_USER=root` when the
+    address names none (c0374903).  bko-rescue passes the session's key copy (`ssh-key`, one of
+    its secret files, so also a `--wipe-secret`) as `--ssh-key` on
+    luks-headers, snapshot-layout and every load with `--repo`, for an
+    sftp address only, and none after `keys_done` (holt_args.rs,
+    `App::ssh_key_for`).  No new crates.  Tested with fakes only (unit
+    tests and json_cli's fake archivers); not yet tried against a real
+    sftp server.

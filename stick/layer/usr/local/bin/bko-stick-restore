@@ -340,13 +340,15 @@ deepin_name() {
 
 # os_of PARTITION: the OS on it, if it is a root filesystem that can be
 # mounted read-only without replaying a journal (ro_opts; docs/design/
-# ro-boot.md).  A partition mounted already is left alone.  A deepin 25 is
+# ro-boot.md), an ext2/3/4 or XFS through a read-only loop device as
+# deepin_name's (the person may still say no to ERASE).  A partition mounted
+# already is left alone.  A deepin 25 is
 # named even when its layers can't be read: the disk is about to be erased.
 os_of() {
     local fs o name= r
     fs=$(blkid -p -s TYPE -o value "$1" 2>/dev/null)
     case $fs in
-        ext2 | ext3 | ext4 | xfs) o=$(ro_opts "$fs") ;;
+        ext2 | ext3 | ext4 | xfs) o="$(ro_opts "$fs"),loop" ;;
         btrfs) o=ro,rescue=nologreplay ;;
         *) return 1 ;;
     esac
@@ -435,11 +437,16 @@ snap_text() {
 
 # fs_opts FS: how a filesystem that may hold backups is mounted to look in it
 # and to read them: read-only, nothing replayed (no journal or log), no device
-# node or program off it.  False for a type it isn't looked in.
+# node or program off it.  An ext2/3/4 or XFS goes through a loop device,
+# read-only itself (mount sets it so for ro), as deepin_name's: ro,noload
+# alone doesn't keep ext4 from its orphan cleanup or from noting an error in
+# the superblock (docs/design/ro-boot.md), on a disk nobody chose.  Not a
+# btrfs: a loop device would be a second device with its fsid, and ro,
+# rescue=nologreplay writes nothing.  False for a type it isn't looked in.
 fs_opts() {
     case $1 in
         btrfs) echo ro,rescue=nologreplay,nodev,nosuid,noexec ;;
-        ext2 | ext3 | ext4 | xfs) echo "$(ro_opts "$1"),nodev,nosuid,noexec" ;;
+        ext2 | ext3 | ext4 | xfs) echo "$(ro_opts "$1"),loop,nodev,nosuid,noexec" ;;
         *) return 1 ;;
     esac
 }
@@ -547,13 +554,33 @@ scan_backups() {
     done
 }
 
+# bk_disks: every disk the chosen backup's filesystem (BKDEV, BKFS) is on, by
+# kernel name: BKDISK, and for a btrfs on several devices the disk under each
+# of them (scan_backups looks in it once, through the first member it meets).
+# A member is any block device whose superblock carries the fs's UUID (a
+# partition, or a dm or md device: the disks under it count); a copy of the
+# fs on another disk counts as well, which only holds one disk more.
+bk_disks() {
+    local uuid dev type
+    echo "$BKDISK"
+    lsblk -snro NAME,TYPE "$BKDEV" 2>/dev/null | awk '$2 == "disk" { print $1 }'
+    [[ $BKFS == btrfs ]] || return 0
+    uuid=$(blkid -p -s UUID -o value "$BKDEV" 2>/dev/null)
+    [[ -n $uuid ]] || return 0
+    while read -r dev type; do
+        [[ $type != rom && $(blkid -p -s UUID -o value "$dev" 2>/dev/null) == "$uuid" ]] || continue
+        lsblk -snro NAME,TYPE "$dev" 2>/dev/null | awk '$2 == "disk" { print $1 }'
+    done < <(lsblk -nrpo NAME,TYPE 2>/dev/null)
+}
+
 # choose_backup: the backup to restore, from scan_backups' list: --machine's
 # (the first found of that name), else the one picked (Enter: the only one
 # made on this PC's disks; none of them, or several: no default, a number).  None found: the question, which
 # looks again on Enter (run from RAM, the stick may be pulled and the disk
 # with the backup plugged in), m back to the menu (exit 4).  Then MID, and
 # its filesystem mounted read-only at BK as partition 4 is; its disk, unless
-# it is the stick, goes in HOLD_DISKS (never a target).
+# it is the stick, goes in HOLD_DISKS (never a target), with every other disk
+# its filesystem is on (bk_disks).
 choose_backup() {
     local a i def= n=0 top d
     while :; do
@@ -605,9 +632,13 @@ choose_backup() {
     d=$(machine_dir "$MID")
     [[ -f $d/README.txt && -f $(machine_layout "$d") && -f $d/repo/config ]] || die "$BKDEV holds no finished backup $MID now"
     MACHINES=("$MID")
+    # shellcheck disable=SC2034  # HOLD_DISKS is bko-stick-lib's (find_disks)
+    HOLD_DISKS=()
+    for d in $(bk_disks); do
+        [[ $d == "$STICK" || " ${HOLD_DISKS[*]:-} " == *" $d "* ]] || HOLD_DISKS+=("$d")
+    done
+    say "held, never a target: the disk(s) the backup's filesystem is on: ${HOLD_DISKS[*]:-none but the stick}"
     if [[ $BKDISK != "$STICK" ]]; then
-        # shellcheck disable=SC2034  # HOLD_DISKS is bko-stick-lib's (find_disks)
-        HOLD_DISKS=("$BKDISK")
         BKON=$(disk_words "/dev/$BKDISK")
         BKPART="$BKDEV on $(disk_words "/dev/$BKDISK")"
         BKTHING="the disk"
@@ -1462,6 +1493,11 @@ if [[ $rc -ne 0 ]]; then
     [[ -n $why ]] || why=$(grep -v '^#' "$WORK/plan.txt" | grep . | tail -n 2 | paste -sd ' ')
     die "bko-holt load's plan refuses (exit $rc): ${why:-see plan.txt}; nothing was changed"
 fi
+# The disks holding the backup are never targets (find_disks leaves them out;
+# this is the check that it did).
+for t in "${TARGETS[@]}"; do
+    [[ " ${HOLD_DISKS[*]:-} " != *" $t "* ]] || die "/dev/$t holds the backup being restored and can't be a target; nothing was changed"
+done
 others=()
 # Every other disk, made-up ones (real_disk) too: they are only looked for in the plan.
 while read -r n type; do
@@ -1529,7 +1565,9 @@ STEP="waiting for confirmation"
          f { exit }' "$WORK/plan.txt"
     echo
     if [[ $ANY == yes && $BKDISK != "$STICK" ]]; then
-        echo "Neither ${STICK:+the stick, }the disk holding the backup ($BKDEV) nor any other disk is written to.  The whole plan: $WORK/plan.txt"
+        x=$(printf '/dev/%s ' "${HOLD_DISKS[@]}")
+        if [[ ${#HOLD_DISKS[@]} -gt 1 ]]; then x="the disks holding the backup ($BKDEV; ${x% })"; else x="the disk holding the backup ($BKDEV)"; fi
+        echo "Neither ${STICK:+the stick, }$x nor any other disk is written to.  The whole plan: $WORK/plan.txt"
     else
         echo "The stick and any other disk are not written to.  The whole plan: $WORK/plan.txt"
     fi

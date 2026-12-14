@@ -78,6 +78,18 @@ if me == "lsblk":
         print("/dev/" + n, disks[n].get("type", "disk"))
         for p in disks[n].get("parts", []):
             print(p["name"], "part")
+    elif s == "-nrpo NAME,TYPE":
+        for n in fx["order"]:
+            print("/dev/" + n, disks[n].get("type", "disk"))
+            for p in disks[n].get("parts", []):
+                print(p["name"], "part")
+    elif s.startswith("-snro NAME,TYPE /dev/"):  # a device and what it sits on
+        for n in fx["order"]:
+            if a[-1] == "/dev/" + n:
+                print(n, disks[n].get("type", "disk"))
+            elif any(p["name"] == a[-1] for p in disks[n].get("parts", [])):
+                print(a[-1][5:], "part")
+                print(n, disks[n].get("type", "disk"))
     elif a[0] == "-dno" and a[1] in ("MODEL", "SIZE", "SERIAL", "TRAN"):
         print(disks.get(a[-1][5:], {}).get(a[1].lower(), ""))
     else:
@@ -156,7 +168,7 @@ class AnyDisk(unittest.TestCase):
         os.environ["FAKE_T"] = str(t)
         text = SCRIPT.read_text()
         self.funcs = "".join(function(text, n) for n in (
-            "fs_opts", "scan_backups", "choose_backup", "machine_dir", "machine_layout", "layout_info",
+            "fs_opts", "scan_backups", "bk_disks", "choose_backup", "machine_dir", "machine_layout", "layout_info",
             "serials_of", "serial_disk", "matches", "src_words", "machine_rest", "machine_id", "machine_text"))
         self.funcs += re.search(r"^stamp_text\(\) \{.*\}\n", text, re.M).group(0)
         # The stick (sdb): partition 4 a btrfs with the marker, two machines,
@@ -244,9 +256,9 @@ trap 'echo "TO_MENU=$TO_MENU"' EXIT
         p = self.t / "probe"
         # Read-only, nothing replayed; each unmounted at once; the one mounted already not mounted again.
         self.assertIn(f"mount -t btrfs -o ro,rescue=nologreplay,nodev,nosuid,noexec /dev/sdb4 {p}", calls)
-        self.assertIn(f"mount -t xfs -o ro,norecovery,nodev,nosuid,noexec /dev/sdc4 {p}", calls)
-        self.assertIn(f"mount -t ext4 -o ro,noload,nodev,nosuid,noexec /dev/sda1 {p}", calls)
-        self.assertIn(f"mount -t xfs -o ro,norecovery,nodev,nosuid,noexec /dev/sdd1 {p}", calls)
+        self.assertIn(f"mount -t xfs -o ro,norecovery,loop,nodev,nosuid,noexec /dev/sdc4 {p}", calls)
+        self.assertIn(f"mount -t ext4 -o ro,noload,loop,nodev,nosuid,noexec /dev/sda1 {p}", calls)
+        self.assertIn(f"mount -t xfs -o ro,norecovery,loop,nodev,nosuid,noexec /dev/sdd1 {p}", calls)
         mounts = [c for c in calls if c.startswith("mount ")]
         self.assertEqual(len(mounts), 4, mounts)
         self.assertEqual(len([c for c in calls if c.startswith("umount ")]), 4)
@@ -274,7 +286,24 @@ trap 'echo "TO_MENU=$TO_MENU"' EXIT
         self.assertIn("BKPART=/dev/sdc4 on /dev/sdc (Samsung T7, 476.9G, serial T7)", r.stdout)
         self.assertIn("BKTHING=the disk", r.stdout)
         self.assertIn("The backups found, this stick's first:", r.stdout)
-        self.assertIn(f"mount -t xfs -o ro,norecovery,nodev,nosuid,noexec /dev/sdc4 {self.t}/bk", self.calls())
+        self.assertIn(f"mount -t xfs -o ro,norecovery,loop,nodev,nosuid,noexec /dev/sdc4 {self.t}/bk", self.calls())
+
+    def test_every_disk_of_a_btrfs_on_several_is_held(self):
+        # sdd1 and sde1 are one btrfs (U5): listed once, through sdd1; both disks held.
+        self.fx["disks"]["sdd"]["parts"] = [{"name": "/dev/sdd1", "fs": "btrfs", "uuid": "U5"}]
+        self.fx["mounted"] = {}
+        (self.t / "trees" / "sdd1" / "backotter-backup.json").write_text("{}")
+        self.write_fx(self.fx)
+        r = self.run_bash('choose_backup; echo "MID=$MID BKDEV=$BKDEV HOLD=${HOLD_DISKS[*]:-}"', opt_machine="dddd")
+        self.assertIn("MID=dddd BKDEV=/dev/sdd1 HOLD=sdd sde", r.stdout, r.stdout + r.stderr)
+        self.assertFalse(any("sde1" in c for c in self.calls() if c.startswith("mount ")))
+
+    def test_an_ext4_backup_holds_its_disk_only(self):
+        (self.t / "trees" / "sda1" / "backotter-backup.json").write_text("{}")
+        machine(self.t / "trees" / "sda1", "backotter/machines/ffff", "fermi")
+        r = self.run_bash('choose_backup; echo "MID=$MID HOLD=${HOLD_DISKS[*]:-}"', opt_machine="ffff")
+        self.assertIn("MID=ffff HOLD=sda", r.stdout, r.stdout + r.stderr)
+        self.assertIn(f"mount -t ext4 -o ro,noload,loop,nodev,nosuid,noexec /dev/sda1 {self.t}/bk", self.calls())
 
     def test_enter_takes_the_only_one_made_here(self):
         r = self.run_bash('choose_backup; echo "MID=$MID"', "\n")

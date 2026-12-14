@@ -583,6 +583,53 @@ class LaneSh(unittest.TestCase):
         self.go("status", "bs1-g3", "-")
         self.assertIn("mount -t ext4 /dev/sda4 /mnt/bs1-backup", (self.t / "drive-log").read_text())
 
+    KEY = ("/run/systemd/cryptsetup/keydev-luks-7e8ea3a8-a9bd-4082-a483-d59e7cfbb366", "/run/cryptsetup-keydev-home")
+
+    def key_mounts(self, *mounts, mount_rc=0):
+        """findmnt lists MOUNTS for the drive; mkdir, mount and e2label log."""
+        (self.t / "mounts").write_text("".join(f"{m}\n" for m in mounts))
+        exe(self.t / "bin/findmnt", '#!/bin/sh\n[ "$4" != /dev/sda4 ] || cat "$T/mounts"\n')
+        exe(self.t / "bin/mkdir", '#!/bin/sh\necho "mkdir $*" >>"$T/drive-log"\n')
+        exe(self.t / "bin/mount", f'#!/bin/sh\necho "mount $*" >>"$T/drive-log"\nexit {mount_rc}\n')
+
+    def drive_log(self):
+        p = self.t / "drive-log"
+        lines = [ln for ln in p.read_text().splitlines() if ln.startswith(("mkdir ", "mount ")) or re.match(r"e2label \S+ \S", ln)] if p.exists() else []
+        p.unlink(missing_ok=True)
+        return lines
+
+    def test_a_key_mount_is_not_the_drives(self):
+        """systemd-cryptsetup's read-only mount of the drive, left after the
+        boot (g3, CentOS, 2026-12-14): another mount is taken, in any order."""
+        (self.t / "drive/backshot1/keys").mkdir(parents=True)
+        (self.t / "drive/backshot1/keys/label-mode").write_text("mybig512\n")
+        at = str(self.t / "drive")
+        for mounts in ((self.KEY[0], at), (at, self.KEY[0]), (*self.KEY, at)):
+            with self.subTest(mounts=mounts):
+                self.key_mounts(*mounts)
+                r = self.go("status", "bs1-g3", "-")
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "LABEL=bs1-g3\nMODE=mybig512\n", ""))
+                self.assertEqual(self.drive_log(), [])
+
+    def test_only_key_mounts(self):
+        """The drive's own mount is made, after one remount read-write; a
+        remount that fails (its umount service was quicker) tries the next."""
+        own = ["mkdir -p /mnt/bs1-backup", "mount -t ext4 /dev/sda4 /mnt/bs1-backup"]
+        self.key_mounts(*self.KEY)
+        r = self.go("status", "bs1-g3", "-")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.drive_log(), [f"mount -o remount,rw {self.KEY[0]}", *own])
+        self.key_mounts(*self.KEY, mount_rc=32)
+        self.assertEqual(self.go("status", "bs1-g3", "-").returncode, 1)
+        self.assertEqual(self.drive_log(), [f"mount -o remount,rw {k}" for k in self.KEY] + own)
+
+    def test_relabel_with_only_key_mounts(self):
+        """The label is written to a file system that is read-write again."""
+        self.key_mounts(self.KEY[0])
+        self.go("mybig512", "bs1-g3", "-")      # it stops at the empty drive, after both
+        self.assertEqual(self.drive_log(), [f"mount -o remount,rw {self.KEY[0]}", "e2label /dev/sda4 mybig512",
+                                            "mkdir -p /mnt/bs1-backup", "mount -t ext4 /dev/sda4 /mnt/bs1-backup"])
+
     def test_xfs_isnt_relabelled(self):
         r = self.go("mybig512", "bs1-g3", "-", lsblk=STICK_DISK.replace('"@LABEL@" FSTYPE="ext4"', '"@LABEL@" FSTYPE="xfs"'))
         self.assertEqual(r.returncode, 4)

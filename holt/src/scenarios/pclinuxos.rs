@@ -794,6 +794,24 @@ fn pclinuxos_with_dracut_beside_mkinitrd() {
         !bt.contains("initramfs-") && !bt.contains("mkinitrd") && !bt.contains("--kver"),
         "{bt}"
     );
+    // A source with a crypttab: the same commands, with the script that
+    // keeps the restored images' lines (docs/design/centos.md).
+    let mut tab = v.clone();
+    tab.at_mut(&["storage"])
+        .unwrap()
+        .put("crypttab", super::crypttab_swap());
+    assert_eq!(super::dracut_warns(&b), [false, false]);
+    let b = plan(&tab);
+    assert_eq!(super::dracut_warns(&b), [true, true]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert_eq!(
+        boot_stage(&b),
+        bt.replace(
+            &shell_quote(crate::load::commands::DRACUT_ONE_IMAGE),
+            &shell_quote(crate::load::commands::DRACUT_ONE_IMAGE_TAB)
+        )
+    );
+    assert_ne!(boot_stage(&b), bt);
     // The running kernel's is dracut's, the older's mkinitrd's: that one
     // stays.
     let (v, b) = of(images(

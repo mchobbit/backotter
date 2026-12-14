@@ -7289,7 +7289,17 @@ Built 2026-12-07 (RT10N_FIX).
     of the archiver's group) are ended after each run however it ended:
     each sftp run gets its own `XDG_STATE_HOME` and its sockets get `ssh
     -O exit` (sftp.rs `Masters`, 1ee41906; bko-rescue's jobs the same,
-    sys.rs `SshState`, 43079aa4).  bko-rescue's `repo::place` refuses an
+    sys.rs `SshState`, 43079aa4).  A text-mode writing load given SIGTERM
+    or SIGHUP alone (not its group) while a command runs passes it on to
+    that command, waits for it (SIGKILL after 10 s), ends its masters and
+    then dies of the signal, as before; with no command running it dies at
+    once (sys.rs `catch_term_signals`; --json's stop is unchanged).  When
+    an sftp login fails, luks-headers', snapshot-layout's and load's
+    failure text adds ssh's reason (a refused key, an unknown host key, a
+    closed port) from opendal's `Source:` block (or restic-bko's
+    `subprocess ssh:` lines), which rustic's `Message:` and its last lines
+    leave out (sftp.rs `archiver_cause`; load's `tail` stays the last 5
+    lines).  bko-rescue's `repo::place` refuses an
     sftp address as `parse` does, and gives `OPENDAL_USER=root` when the
     address names none (c0374903).  bko-rescue passes the session's key copy (`ssh-key`, one of
     its secret files, so also a `--wipe-secret`) as `--ssh-key` on

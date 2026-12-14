@@ -112,6 +112,17 @@ def overlay(mount, ext, base):
     return [f"/root/persistent/ostree/data/{ext}/checkout{mount}", f"/root/ostree/deploy/deepin/deploy/{base}{mount}"]
 
 
+C3_DDE = """# Written by org.deepin.dde.Grub2
+DEEPIN_GFXMODE_ADJUSTED=
+DEEPIN_GFXMODE_DETECT=1
+GRUB_BACKGROUND=/boot/grub/themes/deepin-fallback/background.jpg
+GRUB_DEFAULT=0
+GRUB_GFXMODE=2560x1080,1920x1440,1920x1200,1920x1080,1024x768,auto
+GRUB_THEME=/boot/grub/themes/deepin-fallback/theme.txt
+GRUB_TIMEOUT=1
+"""
+
+
 class Tmp(unittest.TestCase):
     def setUp(self):
         self.t = Path(tempfile.mkdtemp())
@@ -209,6 +220,16 @@ class Preflight(System):
                 p.unlink()
         self.live["flags"]["PendingClean"] = True
         self.refused("says PendingClean: true")
+
+    def test_grubs_screen_mode(self):
+        """Run c3's baseline: the source's login had started a search."""
+        put(self.r, D.GRUB_DDE, C3_DDE)
+        got = self.refused("still finding GRUB's screen mode", "reboot, log in to the desktop")
+        self.assertEqual(len(got), 1)
+        # Ended (run r7's settled file), failed, or never started.
+        for s in ('# Written by org.deepin.dde.Grub2\nDEEPIN_GFXMODE_ADJUSTED=1\nDEEPIN_GFXMODE_DETECT=\nGRUB_GFXMODE=1920x1080\n', "DEEPIN_GFXMODE_DETECT=2\n", ""):
+            put(self.r, D.GRUB_DDE, s)
+            self.assertEqual(self.pre(), [])
 
     def test_the_rollback_entry_or_an_unbooted_deployment(self):
         self.live = self.boot(OLD, OLDBASE)
@@ -361,7 +382,16 @@ class Record(System):
             put(tree, f"{d}/a", "x")
         os.link(tree / "ostree/a", tree / "ostree/b")
         self.assertIn("links ostree files=2 linked=1 names=2", D.record(str(tree), self.live))
+        # A hard-linked symlink is restored as separate ones: files alike.
+        (tree / "ostree/s").symlink_to("a")
+        os.link(tree / "ostree/s", tree / "ostree/t", follow_symlinks=False)
+        self.assertEqual(os.lstat(tree / "ostree/s").st_nlink, 2)
+        self.assertIn("links ostree files=4 linked=1 names=2", D.record(str(tree), self.live))
         self.base = self.rec("a", tree=str(tree))
+        (tree / "ostree/t").unlink()
+        (tree / "ostree/t").symlink_to("a")
+        lines, ok = D.compare(self.base, self.rec("b", tree=str(tree)))
+        self.assertTrue(ok, lines)
         (tree / "ostree/b").unlink()
         put(tree, "ostree/b", "x")
         lines, ok = D.compare(self.base, self.rec("b", tree=str(tree)))
@@ -475,6 +505,49 @@ class Manifest(Tmp):
             real = f"{self.UP}/etc-upper/{p[4:]}" if p.startswith("etc/") else "persistent/" + p.replace("*", "user")
             self.changed(real, True, c4="2000000000000000000")
             self.changed(real, False, c0="0o100600")
+
+    def test_power_mode(self):
+        """deepin-power-control's two files, as run c3 had them."""
+        top, lower = f"persistent/overlay/data/layer-{LAYER}/etc", f"{self.UP}/etc-upper"
+        self.first = f"{M.DEEPIN_DEFAULT}\t{json.dumps({'ext': NEW, 'etc': [top, lower], 'usr': [], 'opt': []})}\n"
+        bal, sav = (f"{top}/{n}" for n in M.DEEPIN_POWER)
+
+        def reg(sha, t="1000000000000000000", mode="0o100644"):
+            return [mode, "0", "0", "1708", t, sha, "-", "1", "0x0"]
+
+        def white(t):
+            return ["0o20000", "0", "0", "0", t, "dev:0:0", "-"]
+
+        low = {f"{lower}/{M.DEEPIN_POWER[0]}": reg("ba")}
+        idle = {**low, bal: white("1"), sav: reg("5a")}
+        for new, ok in (({bal: white("2"), sav: reg("5a", "2")}, True),       # idle again: c3
+                        ({bal: reg("ba", "2")}, True),                        # in use: the baseline's lower layer has its bytes
+                        ({bal: reg("ba", "2"), sav: reg("5a", "2")}, True),   # changed while the list was made
+                        ({bal: white("2"), sav: reg("xx", "2")}, False),      # bytes nobody knows
+                        ({bal: reg("xx", "2")}, False),
+                        ({bal: white("2")}, False),                           # neither mode's file
+                        ({sav: reg("5a", "2", "0o100600"), bal: white("2")}, False),
+                        ({}, False)):
+            with self.subTest(new=new):
+                rc, out = self.cmp(idle, {**low, **new})
+                self.assertEqual(rc == 0, ok, out)
+        # From a desktop in use to an idle one: no bytes for saving.
+        rc, out = self.cmp({**low, bal: reg("ba")}, {**low, bal: white("2"), sav: reg("5a", "2")})
+        self.assertNotEqual(rc, 0)
+        self.assertIn(f"added: {sav}", out)
+        self.assertNotIn(f"changed: {bal}", out)
+        # Nowhere else: a lower layer, a checkout, another tlp.d file.
+        for p in (f"{lower}/{M.DEEPIN_POWER[0]}", f"persistent/ostree/data/{NEW}/checkout/etc/{M.DEEPIN_POWER[0]}", f"{top}/tlp.d/30_deepin-power-control_x.conf"):
+            rc, out = self.cmp({**idle, p: reg("ba")}, {**idle, p: reg("ba", "2")})
+            self.assertNotEqual(rc, 0, p)
+
+    def test_grubs_screen_mode_has_no_rule(self):
+        """Run c3's other changes stay failures: the preflight (and the
+        rehearsal's graphics card) keep them from happening."""
+        for p in ("boot/grub/grub.cfg", "boot/grub/themes/deepin/theme.txt", "boot/grub/themes.bak/deepin-fallback/theme.txt", f"{self.UP}/etc-upper/default/grub.d/11_dde.cfg"):
+            self.changed(p, False, c5="bb", c4="2000000000000000000")
+        p = "boot/grub/themes.bak/deepin/theme.txt"
+        self.assertNotEqual(self.cmp({"boot": DIR}, {"boot": DIR, p: ROWS})[0], 0)
 
     def test_no_rule_for_all_of_persistent(self):
         self.changed("persistent/var/anything", False, c5="bb")

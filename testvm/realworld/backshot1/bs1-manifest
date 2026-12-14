@@ -1047,8 +1047,15 @@ def logical(rel, ostree=None, abroot=None, steamos=False, puppy=(), deepin=None)
 #     the lists' own (etc/.updated, machine-id, ld.so.cache, var/lib/*,
 #     var/log/*, var/cache/*, the home's caches);
 #   - DEEPIN_REMADE, by the running system's paths: written again at each
-#     boot or login with the same bytes: dde-daemon's tlp and timesyncd
-#     drop-ins, the account tools' lock and imwheel's configuration;
+#     boot or login with the same bytes: dde-daemon's timesyncd drop-in, the
+#     account tools' lock and imwheel's configuration;
+#   - DEEPIN_POWER, in the top /etc layer: deepin-power-control's tlp drop-in
+#     for the power mode, balance from the login, saving once the desktop was
+#     idle for 5 min or so.  It writes the mode's file and removes the other's,
+#     which leaves a whiteout over a lower layer's: a new inode, so a new
+#     time, at each boot.  Only a whiteout or bytes the baseline has for
+#     that file pass, and one gone only with the other there
+#     (deepin_power_ok);
 #   - DEEPIN_SECRET: lastore's apt token, another at each boot;
 #   - boot/grub/grubenv, GRUB's; boot/immutable/lock, deepin-immutable-ctl's
 #     empty lock file (its time);
@@ -1072,8 +1079,8 @@ DEEPIN_BINDS = (("persistent/var/usrlocal", "usr/local"), ("persistent/var", "va
 DEEPIN_HELD = "//deepin-held/"
 DEEPIN_LINKED = ("ostree", "persistent/ostree", "persistent/overlay", "boot/immutable")
 DEEPIN_KEPT = ["boot/efi/[!N]*"]                    # all of the ESP but OVMF's NvVars
-DEEPIN_REMADE = ["etc/.pwd.lock", "etc/tlp.d/30_deepin-power-control_balance.conf", "etc/systemd/timesyncd.conf.d/deepin.conf",
-                 "home/*/.imwheelrc"]
+DEEPIN_REMADE = ["etc/.pwd.lock", "etc/systemd/timesyncd.conf.d/deepin.conf", "home/*/.imwheelrc"]
+DEEPIN_POWER = ("tlp.d/30_deepin-power-control_balance.conf", "tlp.d/30_deepin-power-control_saving.conf")
 DEEPIN_SECRET = "apt/apt.conf.d/99lastore-token.conf"
 # chattr(1)'s flags: the others (ext4's extents, inline data and the like)
 # are how the filesystem stores a file.
@@ -1177,8 +1184,35 @@ def deepin_media(rel, rows):
     return all(stat.S_ISDIR(int(r[0], 8)) and p.count("/") <= 2 for p, r in rows.items() if under(p, rel))
 
 
+def whiteout(row):
+    """Whether ROW is overlayfs's mark for a removed file (root's, mode 0)."""
+    return int(row[0], 8) == stat.S_IFCHR and row[1:4] == ["0", "0", "0"] and row[5] == "dev:0:0"
+
+
+def deepin_power_ok(label, rel, old, new, deepin):
+    """Whether LABEL's difference at REL is deepin-power-control's change of
+    the power mode, or its writing the same mode again (DEEPIN_POWER)."""
+    top = (deepin.get("etc") or [None])[0]
+    name = next((n for n in DEEPIN_POWER if top and rel == f"{top}/{n}"), None)
+    if name is None or label not in ("missing", "added", "changed"):
+        return False
+    a, b = old.get(rel), new.get(rel)
+    if b is None or whiteout(b):
+        # Removed: the other mode's file is there instead.
+        other = new.get(f"{top}/{DEEPIN_POWER[1 - DEEPIN_POWER.index(name)]}")
+        return other is not None and stat.S_ISREG(int(other[0], 8)) and (a is None or whiteout(a) or stat.S_ISREG(int(a[0], 8)))
+    if not stat.S_ISREG(int(b[0], 8)) or b[:3] != ["0o100644", "0", "0"]:
+        return False
+    if a is not None and not whiteout(a) and not (a[:3] == b[:3] and links_same(a, b)):
+        return False
+    # Its bytes: this mode's, as the baseline has them here or in a layer.
+    return any(r[3] == b[3] and r[5] == b[5] and stat.S_ISREG(int(r[0], 8)) for p, r in old.items() if p.endswith("/" + name))
+
+
 def deepin_ok(label, rel, old, new, deepin):
     """Whether LABEL's difference at REL is a boot's on deepin (above)."""
+    if deepin_power_ok(label, rel, old, new, deepin):
+        return True
     if re.fullmatch(re.escape(f"persistent/overlay/data/{deepin.get('ext')}/") + r"(usr|etc|opt|var)-work/work(/.*)?", rel):
         return True
     if label == "added" and any(under(rel, d) for d in deepin.get("made") or []):
@@ -2495,7 +2529,7 @@ def compare(old_path, new_path, reformatted=False):
         print(f"deepin: default deployment {(dpre or {}).get('ext', '(none)')}, after {(dpost or {}).get('ext', '(none)')}; its layers are matched "
               "as etc/, usr/ and opt/, and persistent/var, home and root as var/, home/ and root/; the base deployments, the checkouts, the "
               "rollback deployment's layers and /boot get no exceptions; written again at each boot or login with the same bytes: "
-              f"{' '.join(DEEPIN_REMADE)}; lastore's apt token isn't recorded")
+              f"{' '.join(DEEPIN_REMADE)}; the power mode's tlp drop-in: {' '.join('etc/' + n for n in DEEPIN_POWER)}; lastore's apt token isn't recorded")
         if {**(dpre or {}), "unbooted": None} != {**(dpost or {}), "unbooted": None}:
             print("deepin: the default deployment or its layers moved")
         # Booted since: its first boot's directories, and its /var.

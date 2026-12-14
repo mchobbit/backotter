@@ -117,12 +117,25 @@ class Deepin(unittest.TestCase):
         self.assertIn('adopt = ("BS1_DEEPIN_UNLOCK=yes " if a.deepin_unlock', TEXT)
         self.assertNotIn('backshot1/bs1-adopt", 3600)', TEXT)
 
+    def test_the_graphics_card(self):
+        """The one deepin was installed on, or its desktop rewrites grub.cfg
+        at the restored system's first login (run c3)."""
+        for d, want in (("/x/guest/deepin25", "virtio"), ("/x/deepin25/", "virtio"), ("/x/deepin/ubuntu26-uefi", None), ("bazzite44", None)):
+            self.assertEqual(Q.guest_vga(d), want, d)
+        boot = (BS1.parent / "deepin-bootstrap-qemu.sh").read_text()
+        self.assertIn("-device virtio-vga", boot)
+        # In machine(), so in every boot, and before the BIOS's return.
+        m = TEXT[TEXT.index("    def machine("):TEXT.index("# vm-run's firmware for the guest")]
+        self.assertLess(m.index('cmd += ["-vga", vga]'), m.index("if not a.bios:"))
+        self.assertIn("vga = a.vga or guest_vga(a.guest_dir)", m)
+
     def test_arguments(self):
         def run(*args):
             return subprocess.run([sys.executable, "-B", str(QEMU), "img", "guest", "tools", "/nonexistent/work", *args],
                                   capture_output=True, text=True, timeout=60)
         for args, said in ((("--deepin-unlock",), "--deepin-unlock needs --luks-typed --luks-monitor"),
                            (("--deepin-unlock", "--luks-typed"), "--deepin-unlock needs --luks-typed --luks-monitor"),
+                           (("--vga", "cirrus"), "--vga: invalid choice"),
                            (("--luks-delays", "20;40"), "--luks-delays: seconds")):
             r = run(*args)
             self.assertEqual(r.returncode, 2, r.stderr)

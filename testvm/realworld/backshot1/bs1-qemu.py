@@ -59,7 +59,11 @@ bs1-adopt leaves it attended, so it needs --luks-typed --luks-monitor (it
 asks through Plymouth).  --deepin-unlock gives bs1-adopt its switch
 BS1_DEEPIN_UNLOCK=yes (bs1-luks, "deepin"): the hands-free run, family D,
 with those two options still, for the boots without the drive and for the
-rollback entry, whose initrd keeps deepin's own prompt.
+rollback entry, whose initrd keeps deepin's own prompt.  Its graphics card
+is virtio-vga, the one it was installed on (guest_vga; --vga MODEL for
+another): on QEMU's standard one its desktop finds a better screen mode
+for GRUB, and writes grub.cfg and its themes again at two boots, the
+source's and then the restored system's (run c3).
 
 The firmware as vm-run would give the guest (its vm-run-options): a guest
 with --guest-vars FILE and Secure Boot on (no --no-secure-boot) boots with
@@ -814,6 +818,15 @@ def vm_run_options(guest_dir):
         return []
 
 
+def guest_vga(guest_dir):
+    """The graphics card (QEMU's -vga) GUEST_DIR's system needs, or None for
+    the default.  deepin-bootstrap-qemu.sh installs deepin on virtio-vga, and
+    dde-daemon takes another card's modes for a new screen: the source's login
+    then starts a search for GRUB's mode, which the restored system's first
+    login ends, so grub.cfg and its themes change there with nothing wrong."""
+    return "virtio" if os.path.basename(os.path.abspath(guest_dir)).startswith("deepin") else None
+
+
 def option(opts, name):
     """The value of NAME in OPTS (vm-run's --guest-vars FILE), or None."""
     return opts[opts.index(name) + 1] if name in opts and opts.index(name) + 1 < len(opts) else None
@@ -848,6 +861,7 @@ def main():
     ap.add_argument("--virtio", action="store_true", help="the internal disk is virtio, for a guest whose initramfs has no NVMe driver")
     ap.add_argument("--bios", action="store_true", help="SeaBIOS, not OVMF")
     ap.add_argument("--nic-slot2", action="store_true", help="the network card in PCI slot 2 (enp0s2), as vm-run puts it, for a guest whose firewall names its card (mageia10's shorewall)")
+    ap.add_argument("--vga", choices=("std", "virtio"), help="the graphics card, in every boot (default: virtio for a GUEST_DIR named deepin*, else QEMU's own)")
     ap.add_argument("--smaller", action="store_true", help="restore onto a blank disk 1 GiB smaller, with --fit-largest 10%%")
     ap.add_argument("--discard-on-pass", action="store_true", help="delete the disk images if it passes")
     ap.add_argument("--restores", type=int, default=1, help="how many times to restore the one backup")
@@ -901,6 +915,11 @@ def main():
             disks = [[x + ",bootindex=9" if x.startswith("usb-storage,") and f"serial={LABEL}" in x and "bootindex=" not in x else x for x in d]
                      for d in disks]
         cmd = rw1a.qemu(a.work, name, f"{a.work}/vars.fd", disks, a.port)
+        vga = a.vga or guest_vga(a.guest_dir)
+        if vga:
+            # -vga, not -device: the card stays in the default one's slot,
+            # and so does every device after it.
+            cmd += ["-vga", vga]
         if sb and not a.bios:
             # vm-run's Secure Boot: the secboot code, which needs SMM and
             # its flash marked secure.

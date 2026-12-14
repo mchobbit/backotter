@@ -1848,7 +1848,8 @@ and `/boot/efi`, never the overlays.  Not yet run, in QEMU or on a testbed.
   timers and dpkg's database backup.
 - **Preflight refuses** (`bs1-deepin preflight`, in phase 1 too): the
   immutable mode off or the writable mode on; a merge, a clean-up or a
-  rollback's `/var` that waits for a reboot; a new deployment not booted yet,
+  rollback's `/var` that waits for a reboot; dde-daemon's search for GRUB's
+  screen mode not over (below); a new deployment not booted yet,
   or the rollback entry booted; deepin-immutable-ctl, apt, dpkg or a lastore
   job at work; a deployment that lacks its base or checkout, or the booted
   one a layer (a rollback deployment never booted lacks its own, always); a
@@ -1872,6 +1873,33 @@ and `/boot/efi`, never the overlays.  Not yet run, in QEMU or on a testbed.
 - **lastore's apt token** (`/etc/apt/apt.conf.d/99lastore-token.conf`) is in
   no record: the manifest lists the file with neither hash nor size, and
   nothing here reads it.  The backup itself has it, as it has all of /etc.
+- **GRUB's screen mode.**  When the desktop finds a better mode than GRUB
+  used (a new install, another screen or graphics card), dde-daemon's Grub2
+  service writes `/etc/default/grub.d/11_dde.cfg` with
+  `DEEPIN_GFXMODE_DETECT=1` and a list of modes, and grub.cfg with them and
+  the fallback theme.  The login after the next boot ends the search: those
+  two files, `boot/grub/themes` and `themes.bak` are written again.  A backup
+  taken in between restores exactly, and then the restored system's first
+  login changes them (QEMU run c3: `set gfxmode=LIST` became `1920x1440`, the
+  theme `deepin-fallback` became `deepin`, nothing else).  So the preflight
+  asks for that reboot and login first, and verify has no exception for
+  grub.cfg or the themes.  `bs1-qemu.py` gives a `deepin*` guest the
+  virtio-vga card it was installed on, which starts no search.
+- **The power mode.**  deepin-power-control writes one of
+  `/etc/tlp.d/30_deepin-power-control_{balance,saving}.conf` and removes the
+  other: balance at the login, saving after some 5 min of an idle desktop.
+  The comparison lets those two change, in the top `/etc` layer only, to a
+  whiteout (with the other mode's file there) or to bytes the baseline has
+  for that file.  A baseline from a desktop in use has no bytes for saving,
+  so a restored system that went idle fails there: use it, then verify.
+- **Hard links** are counted between regular files only, in `deepin.txt` as
+  in the manifest.  The repositories link symlinks into the checkouts too,
+  and rustic-bko restores those as separate symlinks, an accepted limit
+  (docs/design/bazzite.md).
+- **diff.txt's "M" lines** are the whiteouts (character devices 0:0) and a
+  FIFO: rustic's diff has no content to compare for a special file and marks
+  each one, equal or not, so bs1-restore doesn't count them.  bs1-manifest
+  compares their type, owner, mode, time and device number.
 - **bs1-verify** compares the files with bs1-manifest's deepin rules (the
   default deployment's layers as /etc, /usr and /opt; everything else, the
   rollback deployment, the checkouts, /boot but grubenv and the ESP among

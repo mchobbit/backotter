@@ -5,7 +5,8 @@ system.  Changes nothing.
 
 bs1-deepin preflight LAYOUT       the immutable mode on and its writable mode
                                   off, no merge, clean-up or rollback waiting
-                                  for the next boot, nothing of
+                                  for the next boot, nor dde-daemon's search
+                                  for GRUB's screen mode, nothing of
                                   deepin-immutable-ctl's, apt's or dpkg's at
                                   work (busy), the default deployment the
                                   booted one, every deployment's checkout
@@ -62,8 +63,8 @@ BASELINE is a run's baseline/deepin.txt.  The record's keys:
                                 tokens, key slots (no salt, digest or key
                                 material), and the whole metadata's SHA-256
   links DIR files=N linked=M names=K
-                                the files under TREE/DIR, those with more than
-                                one name, and all their names
+                                the files under TREE/DIR, the regular ones with
+                                more than one name, and all their names
   cmdline CMDLINE               this boot's /proc/cmdline
 
 Never in it: lastore's apt token (/etc/apt/apt.conf.d/99lastore-token.conf).
@@ -89,6 +90,7 @@ PARENT = "checkout/usr/share/deepin-immutable-ctl/state/ostree-parent"
 BOOTED_LIST = "/run/deepin-immutable-booted-status.list"
 WRITABLE = "/etc/deepin-immutable-ctl/writable.json"
 WRITABLE_RUN = "/run/deepin-immutable-writable/booted"
+GRUB_DDE = "/etc/default/grub.d/11_dde.cfg"
 PERSISTENT_CONF = "/usr/share/initramfs-tools/conf.d/persistent_uuid.conf"
 CTL = "deepin-immutable-ctl"
 # An extension deployment: a commit and its index.
@@ -227,6 +229,16 @@ def immutable(s=None):
     s = s if s is not None else out([CTL, "--immutable-status"]) or ""
     m = re.search(r"Immutable mode\s*:\s*(\w+)", s)
     return m is not None and m.group(1).lower() == "true"
+
+
+def gfxmode_detecting():
+    """Whether dde-daemon's search for GRUB's screen mode waits for a boot.
+    Its Grub2 service starts one when the desktop finds a better mode than
+    GRUB used (a new install, another screen): GRUB_DDE gets
+    DEEPIN_GFXMODE_DETECT=1 and a list of modes, and grub.cfg is written
+    again with the fallback theme.  The login after the next boot ends it:
+    GRUB_DDE, grub.cfg and boot/grub/themes* are written once more."""
+    return key_values(text(GRUB_DDE)).get("DEEPIN_GFXMODE_DETECT") == "1"
 
 
 def writable():
@@ -420,7 +432,11 @@ def luks_record():
 
 
 def link_counts(tree, rel):
-    """(files, files with more than one name, all of those's names)."""
+    """(files, regular files with more than one name, all of those's names).
+    A repository links its symlinks into the checkouts too, but the backup
+    keeps hard links between regular files only: rustic-bko restores such
+    symlinks as separate ones, an accepted limit (docs/design/bazzite.md).
+    So only regular files' links are counted, as bs1-manifest does."""
     files = linked = names = 0
     top = os.path.join(tree, rel)
     dev, seen = os.stat(top).st_dev, set()
@@ -434,7 +450,7 @@ def link_counts(tree, rel):
                         todo.append(e.path)
                     continue
                 files += 1
-                if st.st_nlink > 1 and st.st_ino not in seen:
+                if stat.S_ISREG(st.st_mode) and st.st_nlink > 1 and st.st_ino not in seen:
                     seen.add(st.st_ino)
                     linked += 1
                     names += st.st_nlink
@@ -486,6 +502,9 @@ def preflight(layout_path, live=None):
                          "clean": f"a clean-up of the modification layers is pending ({p}): reboot, and let the cleanup job run",
                          "rollback": f"a confirmed rollback's /var waits to be merged at the next boot ({p}): reboot first",
                          "trash": f"a merge's leftovers are still there ({p}): the cleanup job removes them 5 min after a boot"}[what])
+    if gfxmode_detecting():
+        problems.append(f"deepin is still finding GRUB's screen mode ({GRUB_DDE} has DEEPIN_GFXMODE_DETECT=1), and writes grub.cfg and its "
+                        "themes again at the login after the next boot: reboot, log in to the desktop, and start again")
     for k, on in sorted(live["flags"].items()):
         if on and not any("waits for the next boot" in p or "is pending" in p for p in problems):
             problems.append(f"{CTL} admin status -d booted says {k}: true: reboot, and let the cleanup job run")

@@ -2803,6 +2803,35 @@
    "update": false,
    "notes": "docs/design/truenas.md: TrueNAS CE 25.10, BIOS: boot-pool a two-disk mirror plus data pool tank on a third disk (vm-run-options --disk truenas25-mirror-b.qcow2 --disk truenas25-mirror-data.qcow2 --disk-serials BKOTN0,BKOTN1,BKOTN2); a probe boot only, as truenas25's (its notes say why); in the vm-store since 2026-11-27 (docs/design/img-speed.md F5), so copland, cage and czerny hold it beside Chopin and Cinqcent (choubox does not)"
   },
+  "steamos3": {
+   "kind": "ssh",
+   "plat": "linux",
+   "memory": 4096,
+   "update": false,
+   "harness": [
+    "testvm/make-steamos.sh",
+    "testvm/steamos/**",
+    "testvm/update/in-guest.sh#Linux.steamos",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#steamos"
+   ],
+   "checks": {
+    "pm": "steamos",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-none",
+     "kernel": "K-steamos",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "SteamOS 3 (docs/design/steamos.md S5 and S8): UEFI without Secure Boot (vm-run-options --uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-bus nvme --memory 4096), steamcl and a GRUB a slot, two slots. vm-update's Linux.steamos: steamos-update writes the other slot's image, the reboot must come up in it (K-steamos: one kernel a slot in each rootfs's /boot). No package source (S-none). update false: only a --try, on an overlay, never an update round, because a merge writes image-state and vm-store publish --changed would then take the guest, which Valve's EULA keeps out of the vm-store (Decision 13); it is rebuilt by make-steamos.sh instead. The guest is only in Chopin's and Cinqcent's vms/. established false until its first GuestTest2 run"
+  },
   "tinyhat64": {
    "kind": "probe",
    "plat": "linux",

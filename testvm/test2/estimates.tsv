@@ -152,6 +152,7 @@ holt	holt:truenas25	15.00	900	0.00	25.13	chopin tn6-8 PASS 2026-11-14, its phase
 holt	holt:uc24	4.00	240	0.00	-	ubuntu-core.md: no HoltTest1 run yet (est.): an 8 GiB disk with ~2.2 GiB used, about one Linux source
 holt	holt:anduinos2	5.63	338	0.00	-	anduinos.md A3: as holt:ubuntu26-uefi (r3all chopin: UEFI, Secure Boot), until A5's first run (est.)
 holt	holt:kdelinux	24.30	1458	30.15	30.15	kde-linux.md K7: chopin k7e PASS 2026-12-12, its phases 1458 s (cinqcent's k7f 603 s), ht1.sh on /bkoscratch only (HT_RAM=0, D 32 over every RAM-disk ceiling): gb and gb_disk its disk peak, 29,447,496 KiB (ram-sizes.tsv kdelinux)
+holt	holt:steamos3	11.92	715	0.00	14.94	steamos.md S7: chopin s7b PASS 2026-12-14, its phases 715 s (source 140, backup 209, rebuild 217, verify 149; cinqcent's s7c 614 s), in the RAM disk (D 16): gb_disk its disk peak, 14,591,728 KiB (ram-sizes.tsv steamos3)
 holt	holt:kubuntu2604	6.32	379	0.00	-	as holt:neon24 (Plasma on Ubuntu; pikaos4-luks's LUKS2 Btrfs took 376 s), until measured
 holt	holt:tuxedo	5.63	338	0.00	-	cinqcent tux1 PASS 2026-12-12, all four phases in 338 s (peaks.tsv wall_s; ht1.sh in RAM; RAM-disk peak 15.3 GiB; os/tuxedo's bko-holt; docs/design/tuxedo.md HoltTest), until Test2's own runs
 holt	holt:neon24	6.32	379	0.00	-	chopin ht1u PASS 2026-11-14, 02:07:09Z to 02:13:28Z (ht1.sh, in RAM; cinqcent's ht1u PASS in 436 s)
@@ -252,6 +253,7 @@ guest	guest:biglinux	3.30	198	0.00	-	test2.md 1.8 + 1.5 for a new guest's smoke 
 guest	guest:mint22	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
 guest	guest:mx25	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
 guest	guest:kdelinux	25.00	1500	0.00	-	kde-linux.md K4: vm-update --try 23 min on chopin 2026-12-03 (a whole ~8 GB version) + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
+guest	guest:steamos3	4.00	240	0.00	-	steamos.md S5: the image into the other slot in 59 s (2 MiB downloaded thanks to the seed), its boots ~1 min more, + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
 guest	guest:kubuntu2604	13.98	839	0.00	-	as guest:pikaos4-luks (a Plasma desktop on LUKS2 Btrfs, apt: its vm-update --try 719 s + checks + a new guest's smoke backup), until measured
 guest	guest:tuxedo	13.98	839	0.00	-	as guest:kubuntu2604 (a Plasma desktop on LUKS2, apt, on Ubuntu's base and TUXEDO's archive: kubuntu2604's figure, itself pikaos4-luks's vm-update --try + checks + a new guest's smoke backup), until measured
 guest	guest:neon24	3.30	198	0.00	-	test2.md 1.8 + 1.5 for a new guest's smoke backup

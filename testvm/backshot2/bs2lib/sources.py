@@ -67,6 +67,9 @@ EXCLUDE = {
     "kdelinux": ("later", "nothing of BackShot2 is written for or run on KDE Linux yet: its /usr is an erofs image "
                           "file a version, which a slim can't touch, and its family needs a sysupdate trait "
                           "(docs/design/kde-linux.md, Tests: BackShot2): a later lane"),
+    "steamos3": ("later", "nothing of BackShot2 is written for or run on SteamOS yet: two slots of one disk, each with "
+                          "a read-only btrfs root and its own efi and var partitions, and /etc an overlay on /var "
+                          "(docs/design/steamos.md): a later lane"),
     "debian13-4kn": ("later", "a disk of 4096-byte sectors (OtterGrind1 r4 C-GUESTS, 2026-12-04): nothing of BackShot2 "
                               "is run on one yet, its geometry edits and saved rescuer states are 512-byte disks': "
                               "a later lane"),

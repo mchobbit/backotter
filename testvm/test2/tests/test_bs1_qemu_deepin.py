@@ -1,7 +1,7 @@
 """bs1-qemu.py's deepin round (docs/design/deepin.md): deepin is no ostree
 guest there, its rollback entry is found in grub.cfg and booted once by
-grub-reboot, each boot from power off so that an attended run's passphrase
-is typed; --attended and --luks-delays.  No VM: fakes."""
+grub-reboot, each boot from power off so that the passphrase
+can be typed; --deepin-unlock and --luks-delays.  No VM: fakes."""
 
 import importlib.machinery
 import importlib.util
@@ -75,7 +75,7 @@ class Deepin(unittest.TestCase):
                 r = subprocess.run(["sh", "-c", Q.DEEPIN_ROLLBACK.replace("/boot/grub/grub.cfg", f.name)], capture_output=True, text=True, timeout=30)
                 self.assertEqual((r.stdout.strip(), r.stderr), (want, ""))
 
-    def boots(self, entry=f"1 {DEP}\n", cmdlines=None, verify=None):
+    def boots(self, entry=f"1 {DEP}\n", cmdlines=None, verify=None, typed=True):
         log, booted = [], []
         cmdlines = cmdlines or [f"BOOT_IMAGE=/boot/immutable/{DEP}/vmlinuz-6.18 root=x", "BOOT_IMAGE=/boot/vmlinuz-6.18 root=x"]
         verify = verify or ["BOOT: rollback: PASS", "BOOT: default: PASS"]
@@ -83,14 +83,17 @@ class Deepin(unittest.TestCase):
                       ("--boot RUN", (0, lambda: verify[len(booted) - 1]))])
         with mock.patch.object(Q, "fails", []) as fails, mock.patch("builtins.print"):
             vm, up = Q.deepin_boots(sh, mock.Mock(), "RUN", "/r/restores", lambda vm, s: log.append("off"),
-                                    lambda name: (booted.append(name), log.append(name), mock.Mock())[2])
+                                    lambda name, typed: (booted.append(name), log.append((name, typed)), mock.Mock())[2], typed)
         return up, log, fails
 
     def test_the_rollback_then_the_default_each_from_power_off(self):
         up, log, fails = self.boots()
         self.assertEqual((up, fails), (True, []))
-        self.assertEqual(log, ["awk 'BEGIN", "grub-reboot", "off", "restored-rollback", "/proc/cmdline", "--boot RUN",
-                               "off", "restored-default", "/proc/cmdline", "--boot RUN"])
+        self.assertEqual(log, ["awk 'BEGIN", "grub-reboot", "off", ("restored-rollback", True), "/proc/cmdline", "--boot RUN",
+                               "off", ("restored-default", True), "/proc/cmdline", "--boot RUN"])
+        # Hands-free: the rollback's own initrd asks all the same.
+        log = self.boots(typed=False)[1]
+        self.assertEqual([x for x in log if isinstance(x, tuple)], [("restored-rollback", True), ("restored-default", False)])
 
     def test_the_wrong_kernel_or_verdict_fails(self):
         self.assertEqual(len(self.boots(cmdlines=["BOOT_IMAGE=/boot/vmlinuz-6.18"] * 2)[2]), 1)
@@ -109,13 +112,17 @@ class Deepin(unittest.TestCase):
         self.assertIn(f"DEEPIN_STATUS={Q.DEEPIN_STATUS}\n", common)
         self.assertIn('names.append(os.path.join(HERE, "bs1-deepin"))', TEXT)
         self.assertTrue((BS1 / "bs1-deepin").is_file())
+        # bs1-luks's switch, at each bs1-adopt that isn't --luks-off.
+        self.assertIn("${BS1_DEEPIN_UNLOCK:-} != yes", (BS1 / "bs1-luks").read_text())
+        self.assertIn('adopt = ("BS1_DEEPIN_UNLOCK=yes " if a.deepin_unlock', TEXT)
+        self.assertNotIn('backshot1/bs1-adopt", 3600)', TEXT)
 
     def test_arguments(self):
         def run(*args):
             return subprocess.run([sys.executable, "-B", str(QEMU), "img", "guest", "tools", "/nonexistent/work", *args],
                                   capture_output=True, text=True, timeout=60)
-        for args, said in ((("--attended",), "--attended needs --luks-typed"),
-                           (("--attended", "--luks-typed", "--luks-off"), "--attended needs --luks-typed"),
+        for args, said in ((("--deepin-unlock",), "--deepin-unlock needs --luks-typed --luks-monitor"),
+                           (("--deepin-unlock", "--luks-typed"), "--deepin-unlock needs --luks-typed --luks-monitor"),
                            (("--luks-delays", "20;40"), "--luks-delays: seconds")):
             r = run(*args)
             self.assertEqual(r.returncode, 2, r.stderr)

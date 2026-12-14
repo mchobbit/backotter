@@ -112,10 +112,12 @@
 # (backshot1/bs1-qemu.py; DIR's name is the guest's): a copy of the disk as
 # the "later" boot left it, its NVRAM, root's key, the passphrase.  Then:
 #
-#   bs1-qemu.py TEST_IMG DIR TOOLS_DIR WORK --luks-typed --luks-monitor --attended
+#   bs1-qemu.py TEST_IMG DIR TOOLS_DIR WORK --luks-typed --luks-monitor
 #
-# and, for the hands-free one, the same without --attended, once bs1-adopt
-# can unlock deepin from the drive (the "key" answer).
+# under `cmp-run.sh --reserve-ssd 45 8` with WORK on /bkoscratch (estimates:
+# QEMU's 6 GiB; the repository, the restored disk and the stick), an hour;
+# and for the hands-free one, once the "key" answer is PASS, the same with
+# --deepin-unlock.
 #
 # This script itself does no backup, restore or verify, and runs no bs1-adopt.
 #
@@ -134,8 +136,9 @@
 # without the new boots, 20).  This script can't tell whether it runs under a
 # reservation.  A pass deletes the bulk (the fake drive with the ISO and the
 # keys' copies, the NVMe image, the stick's copy); a failure keeps it all for
-# a look, and no janitor rule covers those two dirs yet: delete them, or move
-# a failure's state to /bkoscratch, by hand.
+# a look: move its state to /bkoscratch/deepin-rehearse by hand.
+# janitor-rules.tsv has both dirs, so put GUEST_OUT (guest/deepin25) and
+# bs1-qemu.py's WORK (bs1) below the latter too.
 #
 # Ends with a line for each answer (PASS or FAIL); prints PASS and exits 0 if
 # all of that held.
@@ -163,7 +166,13 @@ export PATH=$PATH:/usr/sbin:/sbin
 fails=()
 # The experiment running (empty: none), and each answer's line for the end.
 EXP='' answers=()
-die() { echo "deepin-bootstrap-qemu: $*" >&2; exit 1; }
+# die WHY: ends the rehearsal; in an experiment only that one (false, for vm()).
+die() {
+    [[ -n ${EXP:-} ]] || { echo "deepin-bootstrap-qemu: $*" >&2; exit 1; }
+    echo "  FAIL  $EXP: $*"
+    fails+=("$EXP: $*")
+    return 1
+}
 check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
 # want_crypttab: the line generate_cryttab writes (deepin-bootstrap.sh's
 # crypttab_ok has the same pattern).
@@ -334,13 +343,8 @@ vm() {      # vm NAME [rescue|drive|-]: starts QEMU in the background
     # SO_REUSEADDR: the last boot's TIME_WAIT sockets on the port (its ssh
     # sessions through the forward) are no conflict, as they are none to
     # QEMU's forward; a listening socket (another VM's forward) still is.
-    python3 -c 'import socket, sys; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen()' "$PORT" 2>/dev/null || {
-        # In an experiment, this one fails and the next still runs.
-        [[ -n $EXP ]] || die "127.0.0.1:$PORT is taken (another session's VM?): give another PORT"
-        echo "  FAIL  $1: 127.0.0.1:$PORT is taken (another session's VM?)"
-        fails+=("$1-port")
-        return 1
-    }
+    python3 -c 'import socket, sys; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen()' "$PORT" 2>/dev/null ||
+        die "127.0.0.1:$PORT is taken (another session's VM?): give another PORT" || return 1
     qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 8192 -display none \
         -monitor "unix:$W/monitor-$1.sock,server,nowait" -qmp "unix:$W/qmp-$1.sock,server,nowait" \
         "${fw[@]}" -drive "if=pflash,format=raw,unit=1,file=$VARS" \

@@ -54,8 +54,12 @@ checked the same way.  A deepin guest (deepin-bootstrap-qemu.sh's GUEST_OUT;
 docs/design/deepin.md: no ostree guest here, though /run/ostree-booted is
 there) boots its restored "Rollback to ..." entry by `grub-reboot` (one shot:
 GRUB clears next_entry as it reads it, as deepin's own "admin rollback" has
-it), then its default, each from power off, its passphrase typed in an
-attended run, and checked the same way.
+it), then its default, each from power off and checked the same way.
+bs1-adopt leaves it attended, so it needs --luks-typed --luks-monitor (it
+asks through Plymouth).  --deepin-unlock gives bs1-adopt its switch
+BS1_DEEPIN_UNLOCK=yes (bs1-luks, "deepin"): the hands-free run, family D,
+with those two options still, for the boots without the drive and for the
+rollback entry, whose initrd keeps deepin's own prompt.
 
 The firmware as vm-run would give the guest (its vm-run-options): a guest
 with --guest-vars FILE and Secure Boot on (no --no-secure-boot) boots with
@@ -98,10 +102,6 @@ the initramfs (gentoo-systemd, chimera-uefi), so it asks like the A100.
 types (default 25,50,80).
 --luks-off runs "bs1-adopt --luks-off" once after (a): the files must be as
 before bs1-adopt, then it adopts again.
---attended runs "bs1-adopt --luks-off" once, right after bs1-adopt, and
-leaves it so: (a) to (d) are skipped, the preflight must say UNLOCK=attended
-and every boot is typed (so it needs --luks-typed), whatever family the guest
-could have.  Without it the same guest runs hands-free once its family can.
 
 --nic-slot2 puts the network card in PCI slot 2, ahead of the USB controller,
 where vm-run puts it (enp0s2, not enp0s4), for a guest whose firewall names
@@ -707,12 +707,14 @@ def sysupdate_boots(root, vm, run, restores):
     return True
 
 
-def deepin_boots(root, vm, run, restores, off, boot):
+def deepin_boots(root, vm, run, restores, off, boot, typed):
     """The restored deepin's "Rollback to ..." entry booted once, by
     grub-reboot, then its default again (next_entry is spent), each checked
     by bs1-verify --boot against the baseline.  Each is a power-off and
-    BOOT(NAME), not a reboot: an attended run's passphrase is typed from
-    there.  (The VM running at the end, whether it answered.)"""
+    BOOT(NAME, TYPED), not a reboot, since the passphrase is typed from
+    there: always at the rollback's, whose initrd bs1-adopt doesn't remake,
+    and at the default's if TYPED (an attended run).  (The VM running at the
+    end, whether it answered.)"""
     drive = f"mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL={LABEL} /mnt/bs1-backup"
     _, out = root.run(DEEPIN_ROLLBACK, 60)
     m = re.fullmatch(r"(\d+) ([0-9a-f]{64}\.\d+)", out.strip())
@@ -726,7 +728,7 @@ def deepin_boots(root, vm, run, restores, off, boot):
         return vm, True
     for which, said, image in (("rollback", "the restored rollback", f"/boot/immutable/{dep}/vmlinuz-"), ("default", "then the restored default", "/boot/vmlinuz-")):
         off(vm, root)
-        vm = boot(f"restored-{which}")
+        vm = boot(f"restored-{which}", typed or which == "rollback")
         up = root.up(vm.proc)
         check(up, f"{said} boots and answers")
         if not up:
@@ -853,7 +855,7 @@ def main():
     ap.add_argument("--luks-typed", action="store_true", help="the guest asks for its LUKS passphrase at boot: answer its first boot")
     ap.add_argument("--luks-monitor", action="store_true", help="with --luks-typed: type it on the keyboard through QEMU's monitor (Plymouth: omarchy)")
     ap.add_argument("--luks-delays", metavar="S,S,...", default="25,50,80", help="with --luks-monitor: when to type, in seconds after power-on (default 25,50,80)")
-    ap.add_argument("--attended", action="store_true", help="an attended run, every boot typed, even of a guest bs1-adopt can unlock from the drive (bs1-adopt --luks-off after it); needs --luks-typed")
+    ap.add_argument("--deepin-unlock", action="store_true", help="deepin: bs1-adopt with BS1_DEEPIN_UNLOCK=yes, so that the drive's key unlocks it (hands-free); needs --luks-typed --luks-monitor too")
     ap.add_argument("--strip-embedded-key", action="store_true", help="first take the guest's own LUKS key file out of crypttab and its initramfs, so it asks")
     ap.add_argument("--luks-off", action="store_true", help="also check bs1-adopt --luks-off, once")
     ap.add_argument("--reformat", action="append", default=[], metavar="MOUNT=TYPE", help="restore the filesystem at MOUNT as TYPE (bko-holt load --reformat)")
@@ -869,8 +871,8 @@ def main():
         sys.exit("--rest-repo: rest:http(s)://USER@HOST[:PORT]/PATH, no password and no / at its end, with the password in --rest-password FILE")
     if a.ssh_drop and not a.detach:
         ap.error("--ssh-drop needs --detach")
-    if a.attended and (not a.luks_typed or a.luks_off):
-        ap.error("--attended needs --luks-typed, and --luks-off is part of it")
+    if a.deepin_unlock and not (a.luks_typed and a.luks_monitor):
+        ap.error("--deepin-unlock needs --luks-typed --luks-monitor")
     if not re.fullmatch(r"\d+(,\d+)*", a.luks_delays):
         ap.error("--luks-delays: seconds, like 25,50,80")
     typed_at = tuple(int(x) for x in a.luks_delays.split(","))
@@ -1161,24 +1163,21 @@ def main():
                                  "umask 077 && cat >/mnt/bs1-backup/backshot1/keys/rest-password && chmod 600 /mnt/bs1-backup/backshot1/keys/rest-password"],
                                 stdin=pw)
         check(r_.returncode == 0, "the REST login's password is on the drive (keys/rest-password)")
+    adopt = ("BS1_DEEPIN_UNLOCK=yes " if a.deepin_unlock else "") + "sh /mnt/bs1-backup/backshot1/bs1-adopt"
     _, luks_before = root.run(LUKS_FILES, 60)
-    rc, _ = root.show("sh /mnt/bs1-backup/backshot1/bs1-adopt", 3600)
+    rc, _ = root.show(adopt, 3600)
     check(rc == 0, "bs1-adopt passes")
     check(host_key_is_pinned(), "the installed system presents the fixed host key")
     root = Ssh(client, a.port, "root")
     check(root.run("true", 30)[0] == 0, "the BackShot1 key logs in as root")
     _, family = root.run(". /etc/backshot1/luks-unlock 2>/dev/null && echo \"$family\"", 30)
     family = family.strip()
-    if a.attended:
-        print(f"== LUKS: attended, so bs1-adopt --luks-off (it had made it {family or 'nothing'})", flush=True)
-        rc, _ = root.show("sh /mnt/bs1-backup/backshot1/bs1-adopt --luks-off", 3600)
-        _, now = root.run(LUKS_FILES, 60)
-        check(rc == 0 and now == luks_before, "bs1-adopt --luks-off puts back the files as they were before bs1-adopt")
-        if fails:
-            return failed(vm)
-        family = ""
     print(f"  (LUKS: {family or 'not adopted, or no LUKS'})", flush=True)
     drive_bootindex["on"] = family == "G"
+    if deepin and passfile:
+        check(family == ("D" if a.deepin_unlock else "A"), f"bs1-adopt leaves deepin {'to the drive (D)' if a.deepin_unlock else 'attended (A)'}: {family}")
+        if fails:
+            return failed(vm)
 
     def volumes(out):
         """bs1-verify --unlock's volume lines: {NAME: HOW}."""
@@ -1197,7 +1196,7 @@ def main():
     if family in DRIVE_FAMILIES:
         print("== LUKS (a): bs1-adopt again changes nothing", flush=True)
         _, sums = root.run(LUKS_FILES, 60)
-        rc, out = root.show("sh /mnt/bs1-backup/backshot1/bs1-adopt", 3600)
+        rc, out = root.show(adopt, 3600)
         _, sums2 = root.run(LUKS_FILES, 60)
         check(rc == 0 and "unchanged; the initramfs isn't remade" in out and sums == sums2, "a second bs1-adopt changes nothing and remakes nothing")
         if a.luks_off:
@@ -1206,7 +1205,7 @@ def main():
             check(rc == 0 and now == luks_before, "bs1-adopt --luks-off puts back the files as they were before bs1-adopt")
             if now != luks_before:
                 print(f"  before:\n{luks_before}\n  after --luks-off:\n{now}", flush=True)
-            rc, _ = root.show("sh /mnt/bs1-backup/backshot1/bs1-adopt", 3600)
+            rc, _ = root.show(adopt, 3600)
             check(rc == 0, "bs1-adopt again, after --luks-off")
         if fails:
             return failed(vm)
@@ -1307,7 +1306,7 @@ def main():
         check(mode == "drive", f"the preflight says UNLOCK=drive: {mode}")
     elif family == "own":
         check(mode == "own", f"the preflight says UNLOCK=own: {mode}")
-    elif a.attended:
+    elif deepin and passfile:
         check(mode == "attended", f"the preflight says UNLOCK=attended: {mode}")
     # Own by a TPM2 token: this boot's journal said so (unlock_mode), and
     # nothing asked on the console.
@@ -1500,7 +1499,7 @@ def main():
                 up = sysupdate_boots(root, vm, run, restores)
             if rc == 0 and deepin and attempt == a.restores:
                 vm, up = deepin_boots(root, vm, run, restores, off,
-                                      lambda name: boot(name, [internal_disk(internal, a.bios or by_firmware), usb_drive], typed_restore))
+                                      lambda name, typed: boot(name, [internal_disk(internal, a.bios or by_firmware), usb_drive], typed), typed_restore)
             if up and attempt == a.restores:
                 _, out = root.run(f"ls -d {restores}/*[0-9] | wc -l; cat {restores}/*[0-9]/RESULT | grep -c PASS")
                 check(out.split() == [str(a.restores), str(a.restores)], f"each of the {a.restores} restores kept its own PASS")

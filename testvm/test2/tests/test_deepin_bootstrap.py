@@ -16,6 +16,7 @@ import math
 import os
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -1084,6 +1085,27 @@ system_checks() {{ echo "checks $1"; [[ $1 != "{bad}" ]] || fails+=("$1: bad"); 
         self.assertEqual((rc, lines[-1]), (1, "guest D/internal.qcow2 D/vars.fd /g/deepin25"))
         rc, lines = self.flow("deepin settled", env="GUEST_OUT=/g/deepin25")
         self.assertEqual((rc, [l for l in lines if l.startswith("guest")]), (1, []))
+
+    def test_a_taken_port_ends_only_the_experiment(self):
+        s = socket.socket()
+        self.addCleanup(s.close)
+        s.bind(("127.0.0.1", 0))
+        s.listen()
+        body = f"""set -euo pipefail
+W=/nonexistent DISK=x VARS=x OVMF=x SERIAL=s BIG=b fails=() PORT={s.getsockname()[1]}
+{function('die', QTEXT)}
+{function('vm', QTEXT)}
+qemu-system-x86_64() {{ echo started; }}
+rm() {{ :; }}
+vm one drive || echo "next; ${{fails[*]}}"
+"""
+        r = subprocess.run([BASH, "-c", "EXP=key\n" + body], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("next; key: 127.0.0.1", r.stdout)
+        self.assertNotIn("started", r.stdout)
+        r = subprocess.run([BASH, "-c", "EXP=\n" + body], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("next", r.stdout)
 
     def test_guest_out_names(self):
         with tempfile.TemporaryDirectory() as d:

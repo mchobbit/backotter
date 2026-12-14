@@ -1831,6 +1831,63 @@ mod tests {
         assert!(out.contains("names mycustom"), "{out}");
     }
 
+    /// A pool's log, cache and spare vdevs come back, each under its class
+    /// word, a mirrored log as a mirror.
+    #[test]
+    fn zpool_create_keeps_log_cache_and_spare_vdevs() {
+        let part = |n: u32| {
+            format!(
+                r#"{{"name": "vda{n}", "number": {n}, "start_lba": {}, "sectors": 2048, "type": "0xbf", "bootable": false,
+                     "content": {{"type": "zfs_member", "usage": "other", "label": "bpool"}}}}"#,
+                4_000_000 + n * 4096
+            )
+        };
+        let disk = |n: u32| {
+            format!(
+                r#""/dev/vda{n}": {{"name": "/dev/vda{n}", "vdev_type": "disk", "path": "/dev/vda{n}"}}"#
+            )
+        };
+        let parts = format!(
+            r#""label": "bpool"}}}}, {}, {}, {}, {}"#,
+            part(2),
+            part(3),
+            part(5),
+            part(6)
+        );
+        let vdevs = format!(
+            r#""logs": {{"mirror-1": {{"name": "mirror-1", "vdev_type": "mirror", "vdevs": {{{}, {}}}}}}},
+               "l2cache": {{{}}}, "spares": {{{}}},"#,
+            disk(2),
+            disk(3),
+            disk(5),
+            disk(6)
+        );
+        let dump = bpool_dump()
+            .replacen(r#""label": "bpool"}}"#, &parts, 1)
+            .replace(r#""logs": null, "l2cache": null, "spares": null,"#, &vdevs);
+        let l = Layout::from_json(crate::json::parse(&dump).unwrap()).unwrap();
+        let b = commands::build(
+            &l,
+            &opts(&["--map", "vda=vdb"]),
+            &Mapping {
+                pairs: vec![("vda".into(), "vdb".into())],
+                ..Mapping::default()
+            },
+        );
+        let create = b
+            .stage(Stage::Assemble)
+            .iter()
+            .map(commands::Cmd::shell)
+            .find(|c| c.contains("zpool create"))
+            .unwrap();
+        assert!(
+            create.trim_end().ends_with(
+                " bpool /dev/vdb1 log mirror /dev/vdb2 /dev/vdb3 cache /dev/vdb5 spare /dev/vdb6"
+            ),
+            "{create}"
+        );
+    }
+
     /// A pool shaped like Ubuntu's ZFS install boot pool: most features
     /// disabled, a few enabled or active, and `compatibility` set locally
     /// (the ZFS-on-root guides set it for the boot pool so GRUB can read

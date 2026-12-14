@@ -10323,3 +10323,129 @@ esac"#
     );
     assert_eq!(datasets(), want);
 }
+
+/// `bios_mbr` with its btrfs on two partitions, listed vda4 first: devid 1
+/// is vda3 and devid 2 vda4 (`content.device.devid`, as the probe writes
+/// it), each with a GRUB environment block of its own.
+fn two_device_btrfs() -> String {
+    let own = |devid: u8| {
+        format!(r#""device": {{"devid": {devid}}}, "grub_env_block": {{"next_entry": "{devid}"}},"#)
+    };
+    sample::bios_mbr()
+        .replace(r#""devices": ["vda3"]"#, r#""devices": ["vda4", "vda3"]"#)
+        .replace(r#""sectors": 27693056"#, r#""sectors": 13846528"#)
+        .replace(r#""devid": 1,"#, &own(1))
+        .replace(
+            r#""block_group_tree"]}}"#,
+            &format!(
+                r#""block_group_tree"]}}}},
+        {{"name": "vda4", "number": 4, "start_lba": 19707904, "sectors": 13846528, "type": "0x83", "bootable": false,
+         "content": {{"type": "btrfs", "usage": "filesystem", "uuid": "b7b7b7b7-0000-4000-8000-000000000003", "label": null, {} "features": []}}}}"#,
+                own(2)
+            ),
+        )
+}
+
+/// mkfs.btrfs numbers its devices in the order it is given them: a
+/// two-device btrfs's members are given in the source's order, not the
+/// order the dump happens to list them in.
+#[test]
+fn btrfs_members_are_made_in_the_sources_device_order() {
+    let f = text(built_from(&two_device_btrfs(), &[]).stage(Stage::Format));
+    let mkfs = f.lines().find(|l| l.starts_with("mkfs.btrfs ")).unwrap();
+    assert!(mkfs.ends_with(" /dev/vdb3 /dev/vdb4"), "{mkfs}");
+}
+
+/// Every member of a btrfs that had a GRUB environment block gets its own
+/// back, not only the first.
+#[test]
+fn btrfs_grub_env_block_of_every_member() {
+    let b = built_from(&two_device_btrfs(), &[]);
+    let got: Vec<(String, bool)> = b
+        .stage(Stage::Format)
+        .iter()
+        .filter(|c| c.argv.iter().any(|a| a == "seek=512"))
+        .map(|c| {
+            let first = c.stdin.as_deref().unwrap().contains("next_entry=1\n");
+            (c.argv[1].clone(), first)
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("of=/dev/vdb3".into(), true),
+            ("of=/dev/vdb4".into(), false)
+        ]
+    );
+}
+
+/// Every GPT attribute bit of the source's entry is one sfdisk is told:
+/// 0 to 2 by name and 48 to 63 by number (60 read-only, 62 hidden and 63
+/// no-automount among them); any other is refused, not dropped.
+#[test]
+fn gpt_attrs_keeps_every_bit_sfdisk_can_set() {
+    for (bit, name) in [
+        (0, "RequiredPartition"),
+        (1, "NoBlockIOProtocol"),
+        (2, "LegacyBIOSBootable"),
+    ] {
+        assert_eq!(gpt_attrs(1 << bit), Ok(name.to_string()), "bit {bit}");
+    }
+    for bit in 48..64 {
+        assert_eq!(gpt_attrs(1 << bit), Ok(format!("GUID:{bit}")), "bit {bit}");
+    }
+    for bit in 3..48 {
+        assert_eq!(gpt_attrs(1 << bit), Err(bit), "bit {bit}");
+    }
+}
+
+/// A LUKS2 header's label and subsystem are the source's.
+#[test]
+fn luks2_keeps_the_headers_label_and_subsystem() {
+    let plain = r#""uuid": "a3a3a3a3-0000-4000-8000-000000000003", "label": null, "version": "2""#;
+    let named = r#""uuid": "a3a3a3a3-0000-4000-8000-000000000003", "label": "vault", "subsystem": "tagged", "version": "2""#;
+    let j = sample::luks_keyfile();
+    assert!(j.contains(plain));
+    let a = text(built_from(&j.replace(plain, named), &[]).stage(Stage::Assemble));
+    let format = a
+        .lines()
+        .find(|l| l.starts_with("cryptsetup luksFormat "))
+        .unwrap();
+    assert!(
+        format.contains(" --subsystem=tagged ") && format.contains(" --label=vault "),
+        "{format}"
+    );
+}
+
+/// The mount that stands in for an fstab line the dump couldn't resolve is
+/// the one seen at the mount point: the last of two stacked there, and no
+/// bind or alias of another.
+#[test]
+fn unresolved_fstab_fallback_takes_the_mount_seen_there() {
+    let unresolved = (
+        r#""passno": 1,
+        "resolves_to": "vda1""#,
+        r#""passno": 1,
+        "resolves_to": null"#,
+    );
+    let mount_of =
+        |repl: &[(&str, &str)]| text(built_from(&debian13_4kn_with(repl), &[]).stage(Stage::Mount));
+    let want = mount_of(&[]);
+    assert!(
+        want.contains(" /dev/vdb1 /mnt/bko-target/boot/efi\n"),
+        "{want}"
+    );
+    let other = r#""target": "/boot/efi", "source": "/dev/sdz1", "fstype": "vfat", "devno": "8:1", "device": "sdz1", "root": "/""#;
+    // Another file system mounted there first, hidden under the ESP.
+    let under = format!(r#"{other}}}, {{"target": "/boot/efi","#);
+    assert_eq!(
+        mount_of(&[unresolved, (r#""target": "/boot/efi","#, &under)]),
+        want
+    );
+    // An alias listed after the ESP's own mount.
+    let alias = format!(r#""available_bytes": 526209024}}, {{{other}, "alias_of": "/srv/esp""#);
+    assert_eq!(
+        mount_of(&[unresolved, (r#""available_bytes": 526209024"#, &alias)]),
+        want
+    );
+}

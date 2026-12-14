@@ -1629,8 +1629,9 @@ fi
     [[ ! -d $MDIR/layouts ]] || echo "Backups made before 2026-12 carry none: layouts/ has theirs, by the run's time."
     echo
     echo "To restore this machine (it ERASES the disks it restores onto):"
-    echo "  1. Boot the machine from this stick and choose 'Restore this PC from this"
-    echo "     stick' (in the boot menu, or item 6 of the stick's menu).  Or, by hand,"
+    echo "  1. Boot the machine from this stick and choose 'Restore this PC': at the"
+    echo "     top of the boot menu (it runs from RAM), under the boot menu's"
+    echo "     'Advanced...', or item 6 of the stick's console menu.  Or, by hand,"
     echo "     from the stick's shell:"
     echo "  2. mkdir -p /mnt/bko-stick-backup; mount -o ro LABEL=$NAME /mnt/bko-stick-backup"
     echo "     (the stick's partition $PARTNO; unplug any other disk labelled $NAME first)"

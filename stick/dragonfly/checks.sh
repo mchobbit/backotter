@@ -51,8 +51,8 @@ holt-features)
   { test "$m" = "$h" && test -n "$m"; } || { test -z "$m" && ! grep -q holt_features $f; } || exit 1 ;;
 rescue-profile)
   # bko-rescue's profile on this serial console (rescue-tui.md, RT9): a serial
-  # console's rule, drawing ASCII; optional until RT13, so none is a warning.
-  command -v bko-rescue >/dev/null || { echo "warning: no bko-rescue on this image (optional until RT13)"; exit 0; }
+  # console's rule, drawing ASCII; every image has one, so none fails.
+  command -v bko-rescue >/dev/null || { echo "no bko-rescue on this image (every image has one)"; exit 1; }
   p=$(bko-rescue --profile) || exit 1
   r=$(echo "$p" | sed -n 's/^rule //p'); l=$(echo "$p" | sed -n 's/^lines //p')
   echo "rule $r; lines $l"
@@ -70,11 +70,11 @@ check pfi-gone 'test ! -e /etc/rc.d/pfi'
 check tools 'for c in fdisk disklabel64 gpt newfs newfs_hammer2 hammer2 newfs_msdos mount_msdos cryptsetup lvm dmsetup camcontrol cpdup ssh; do command -v $c >/dev/null || { echo no $c; exit 1; }; done; echo all present'
 check binaries 'restic-bko version | head -n 1 | grep backotter && rustic-bko --version | grep backotter'
 check bko-holt 'bko-holt --version | grep "^bko-holt [0-9]"'
-# bko-rescue (docs/design/rescue-tui.md, RT9): a tool, optional until RT13, so an image
-# without it passes with a warning; its own checks on this serial console: the raw-mode
-# round trip, and a profile of a serial console drawing ASCII.
-check bko-rescue 'command -v bko-rescue >/dev/null || { echo "warning: no bko-rescue on this image (optional until RT13)"; exit 0; }; bko-rescue --version | grep "^bko-rescue [0-9]"'
-check rescue-tty 'command -v bko-rescue >/dev/null || { echo "warning: no bko-rescue on this image (optional until RT13)"; exit 0; }; bko-rescue --check-tty'
+# bko-rescue (docs/design/rescue-tui.md, RT9): a tool every image carries, as bko-holt
+# (the user, 2026-12-14), so an image without it fails; its own checks on this serial
+# console: the raw-mode round trip, and a profile of a serial console drawing ASCII.
+check bko-rescue 'command -v bko-rescue >/dev/null || { echo "no bko-rescue on this image (every image has one)"; exit 1; }; bko-rescue --version | grep "^bko-rescue [0-9]"'
+check rescue-tty 'command -v bko-rescue >/dev/null || { echo "no bko-rescue on this image (every image has one)"; exit 1; }; bko-rescue --check-tty'
 check rescue-profile 'sh /tmp/bko-checks.sh rescue-profile'
 check dump-schemas 'sh /tmp/bko-checks.sh dump-schemas'
 check holt-features 'sh /tmp/bko-checks.sh holt-features'

@@ -24,18 +24,20 @@
 # platform whose holt-bin wasn't brought along still gets its done.exit (its
 # pin then writes bins-stale, and says what it wanted), but counts as failed.
 #
-# bko-rescue goes along the same way (docs/design/rescue-tui.md, RT9): when the
-# image has one (bko-bin.sha256's ./bko-rescue line, bko-rescue.commit), DEST's
-# rescue-bin/P gets it and its COMMIT from this host's rescue-bin/P, checked
+# bko-rescue goes along the same way (docs/design/rescue-tui.md, RT9): the
+# image's (bko-bin.sha256's ./bko-rescue line, bko-rescue.commit) goes to
+# DEST's rescue-bin/P with its COMMIT, from this host's rescue-bin/P, checked
 # and renamed as bko-holt is, and DEST's rescue-bin/SHA256SUMS is written anew
 # over its eight platforms (linux-arm64 too), as img-refresh-rescue.sh writes
-# it.  An image without one leaves DEST's rescue-bin/P as it is.  bko-rescue
-# is optional until RT13: a bko-rescue that can't be brought along is a
-# WARNING, and the platform doesn't count as failed (ImgTest2's pin is never
-# stale for it).  BKO_XCOPY_NO_RESCUE names platforms (space-separated) whose
-# bko-rescue isn't carried: img_round.py's fan-out names those where DEST's
-# rescue-bin/P is neither the plan's set nor the image's, so a copy could roll
-# it back.
+# it.  Every image built since 2026-12-14 carries one (the builders refuse
+# otherwise); an older image without one leaves DEST's rescue-bin/P as it is,
+# with a WARNING (img_publish.py won't publish it).  A bko-rescue that can't be
+# brought along is a WARNING too, and the platform doesn't count as failed: the
+# image carries its own bko-rescue, and DEST's rescue-bin only feeds a later
+# build there (no test runs it from ImgTest2's pin, which is never stale for
+# it).  BKO_XCOPY_NO_RESCUE names platforms (space-separated) whose bko-rescue
+# isn't carried: img_round.py's fan-out names those where DEST's rescue-bin/P
+# is neither the plan's set nor the image's, so a copy could roll it back.
 #
 # BKO_WORK and BKO_IMG_DIR name this host's images directory, BKO_HOLT_BIN its
 # holt-bin (default BKO_WORK/holt-bin), BKO_RESCUE_BIN its rescue-bin (default
@@ -138,13 +140,13 @@ holt_along() {
     land bko-holt "$DH" linux,freebsd,netbsd,openbsd,dragonfly,illumos,haiku "$p" "$want" "$c" "$tmp" || return 1
     echo "DEST's holt-bin/$p is bko-holt ${want:0:12}, commit ${c:0:7}"
 }
-# DEST's rescue-bin/P: the bko-rescue and COMMIT the image P was built with,
-# when it has one.  0 and what it is now (or that there is none to carry), or
-# 1 and why not.
+# DEST's rescue-bin/P: the bko-rescue and COMMIT the image P was built with.
+# 0 and what it is now, or 1 and why not (an image from before every image
+# carried one among them).
 rescue_along() {
     local p=$1 want c got tmp
     want=$(awk '$2 == "./bko-rescue" { print $1 }' "$I/$p/bko-bin.sha256" 2>/dev/null)
-    [[ -n $want ]] || { echo "the image has no bko-rescue: DEST's rescue-bin/$p left as it is"; return 0; }
+    [[ -n $want ]] || { echo "the image has no bko-rescue (built before every image carried one; img-publish won't take it): DEST's rescue-bin/$p left as it is"; return 1; }
     [[ " ${BKO_XCOPY_NO_RESCUE:-} " != *" $p "* ]] ||
         { echo "not carried (BKO_XCOPY_NO_RESCUE): DEST's rescue-bin/$p is neither the plan's set nor the image's, and a copy could roll it back"; return 1; }
     c=$(head -n 1 "$I/$p/bko-rescue.commit" 2>/dev/null)
@@ -177,7 +179,7 @@ for p in "$@"; do
         else
             echo "$p: DEST's holt-bin/$p NOT brought in line with the image, its pin will write bins-stale: $out" >&2; f=1
         fi
-        # (bko-rescue is optional until RT13: a WARNING, never a failed platform.)
+        # (DEST's rescue-bin: a WARNING, never a failed platform; the image carries its own.)
         if out=$(rescue_along "$p"); then
             echo "$p: $out"
         else

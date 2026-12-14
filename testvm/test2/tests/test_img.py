@@ -1424,6 +1424,9 @@ class ImgOne(unittest.TestCase):
         wr(self.holt, "holt\n", 0o755)
         self.commit = "ab" * 20
         wr(os.path.join(self.w, "holt-bin", "netbsd", "COMMIT"), self.commit + "\n")
+        # (every image carries bko-rescue: img-one.sh refuses a rescue-bin without it)
+        wr(os.path.join(self.w, "rescue-bin", "netbsd", "bko-rescue"), "rescue\n", 0o755)
+        wr(os.path.join(self.w, "rescue-bin", "netbsd", "COMMIT"), self.commit + "\n")
         wr(os.path.join(self.s, "make-img-bsd.sh"),
            '#!/bin/sh\nif [ "$1" = --test ]; then d=$3; else d=$2; fi\necho image >"$d/x.img"\necho "Wrote $d/x.img"\n', 0o755)
         wr(os.path.join(self.s, "boot-test.py"), "print('  ok   tools  all')\n")

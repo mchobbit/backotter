@@ -30,8 +30,9 @@
 # read by the images as holt-bin is, so it goes as holt-bin does (the image
 # locks, the round's refusal).  Two more checks before it goes: a source with
 # no PLATFORM/bko-rescue (no rescue-bin, or an empty one) promotes nothing
-# and says so, not a failure (bko-rescue is optional until RT13); and a
-# source whose SHA256SUMS is missing (a refresh cut short) or lacks a line
+# and FAILS the set (every image carries bko-rescue since 2026-12-14: fill the
+# source's rescue-bin first, stick/img-refresh-rescue.sh; the other sets still
+# go); and a source whose SHA256SUMS is missing (a refresh cut short) or lacks a line
 # for one of its PLATFORM/bko-rescue is promoted nowhere: an unsealed set
 # would pass the sha256 checks and be refused by the next image round.
 #
@@ -252,7 +253,8 @@ for set in $sets; do
         rc=$?
         case $rc in
             0) ;;
-            4) log "$set: none on $from (no PLATFORM/bko-rescue in $from:$W/$set): nothing to promote (bko-rescue is optional until RT13)"
+            4) log "$set: FAILED: none on $from (no PLATFORM/bko-rescue in $from:$W/$set), and every image carries bko-rescue: fill it there first (stick/img-refresh-rescue.sh COMMIT, from build-holt.sh's HOLT_CRATE=rescue builds): promoted nowhere"
+               failed+=" $set@$from"
                continue ;;
             *) log "$set: FAILED: $from:$W/$set isn't sealed (its SHA256SUMS is missing or lacks a bko-rescue; exit $rc): promoted nowhere"
                failed+=" $set@$from"

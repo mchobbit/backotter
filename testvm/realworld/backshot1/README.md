@@ -1624,7 +1624,7 @@ from the boot records `SteamOS/conf/A.conf` and `B.conf`.  BackShot1 knows it
 by os-release's `ID=steamos` and `/` on a partition named `rootfs-A` or
 `rootfs-B` (`is_steamos` in bs1-common).  Plumbed on 2026-12-08 (S9).  The
 rehearsal, `steamos-bootstrap-qemu.sh`, passes on Chopin and Cinqcent, last
-on 2026-12-14 at `78305652` (runs r13 and c5).  **Still open: its first
+on 2026-12-14 with the final code (runs r15 and c6).  **Still open: its first
 hardware run**, planned on x13; any testbed will do.
 
 **Installing it (Decision 9).**  With Secure Boot off in the firmware
@@ -1868,7 +1868,7 @@ WORK_DIR` rehearses all of it in QEMU: the bootstrap (`--detach`, plus
 gets no `--desktop-session`) onto a blank NVMe with the A100's serial, the first boot into A, the update into B,
 then `bs1-qemu.py` on that disk (adopt, the run, both other-slot boots).
 It needs Valve's update servers (~1-2 GB).  It passed on both hosts, Chopin
-and Cinqcent, again on 2026-12-14 at `78305652` (r13, c5); the seed's sleep
+and Cinqcent, again on 2026-12-14 with the final code (r15, c6); the seed's sleep
 and udev files are newer than those runs.
 
 ## GNOME OS (a systemd-sysupdate image): raw /usr slots and a TPM-sealed root

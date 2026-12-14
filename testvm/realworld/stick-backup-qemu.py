@@ -2842,8 +2842,8 @@ ls -d /run/backotter/stick-backup/*/keys /run/backotter/stick-backup/*/luks-head
 # Partition 4's newest backup, as one JSON line FACTS={...}: its tags, the opener's
 # document in the snapshot, the kept LUKS2 headers (each against the bytes at the start of
 # the device of its UUID, where that device exists now), D9's filesystems in the snapshot,
-# the run's RESULT and unreadable.txt, restorable.json, backups.txt; ABSENT: whether that
-# path is missing from the snapshot.
+# the run's RESULT and unreadable.txt, its layout's NVRAM (boot.efi), restorable.json,
+# backups.txt; ABSENT: whether that path is missing from the snapshot.
 FACTS = r"""mkdir -p /mnt/pf && mount -o ro LABEL=BKOBACKUP /mnt/pf || { echo 'FACTS={}'; exit 0; }
 python3 - "$(ls -d /mnt/pf/backotter/machines/*/ | head -n 1)" $ABSENT <<'EOF'
 import glob, json, os, subprocess, sys
@@ -2902,6 +2902,7 @@ if logs:
     f["result"] = rd(logs[-1] + "RESULT")
     f["unreadable"] = rd(logs[-1] + "unreadable.txt")
     f["logfiles"] = sorted(os.listdir(logs[-1]))
+    f["efi"] = (json.loads(rd(logs[-1] + "layout.json") or "{}").get("boot") or {}).get("efi")
 f["restorable"] = json.loads(rd("/mnt/pf/restorable.json") or "null")
 f["backups"] = rd(m + "backups.txt")
 print("FACTS=" + json.dumps(f))
@@ -3024,6 +3025,17 @@ def facts_checks(res: Results, case: str, who: str, f: dict, expect: str, want_e
         res.check(case, k in kinds, f"{who}: source open mounted a {k} (D9)")
 
 
+def nvram_check(res: Results, case: str, who: str, f: dict) -> None:
+    """After a boot A on the guest's own NVRAM: the backup's layout has a boot entry of the
+    guest's, its loader on one of the guest's partitions (what load makes again).  Without
+    it the VM's firmware dropped them before the backup ran, and the restore can't."""
+    es = (f.get("efi") or {}).get("entries") or []
+    own = [f"{e.get('description')} ({e['partition']['device']}, {e['file']})" for e in es
+           if e.get("file") and (e.get("partition") or {}).get("device")]
+    res.check(case, bool(own), f"{who}: the backup's layout has the guest's own boot entries "
+              f"({'; '.join(own) or 'none, only: ' + ', '.join(str(e.get('description')) for e in es)})")
+
+
 def prep_boot(a: argparse.Namespace, res: Results, case: str, who: str, base: dict[int, str], script: str,
               ok: str, cut: bool, keys_from: str | None = None, landed=None) -> bool:
     """A boot of a fresh stick with BASE (overlays of the guest's disks, written to here) and
@@ -3087,6 +3099,8 @@ def boot_a_vars(gdir: str, tag: str) -> str | None:
     (void-zbm-enc's ZFSBootMenu ones: it has no EFI/BOOT fallback, docs/design/
     zfsbootmenu.md Decision 7) and load makes them on the restored disks (HN3, Q2-F2,
     2026-12-10: on a fresh store there were none, and boot C ended in the UEFI Shell).
+    stack_run then gives the guest's disks a bootindex too: with the stick's alone, OVMF
+    deletes the guest's entries from this copy before the stick's system starts.
     None for any other guest (VM's default, a.vars).  Boot B stays on a fresh store, a new
     machine's (rt_restore), so the restored disks boot on the entries load made, never on
     the source's (compare.py's rule)."""
@@ -3133,8 +3147,11 @@ def stack_run(a: argparse.Namespace, res: Results, case: str, guest: str, *, gdi
         return {}, ""
     run = {i: overlay(f"{tag}-d{i}-run.qcow2", p) for i, p in base.items()}
     stick = overlay(f"{tag}-stick.qcow2", stick_base or f"{w}/stick-base.qcow2")
-    vm = VM(a, f"{case}-{who}", [usb("stick", stick)] + [bkos(i, p) for i, p in run.items()] + (extra or []),
-            vars_file=boot_a_vars(gdir, tag))
+    own = boot_a_vars(gdir, tag)
+    # On the guest's own NVRAM each disk has a bootindex, after the stick's: at a boot with
+    # any bootindex, OVMF deletes the entries of the disks QEMU's boot order doesn't name.
+    vm = VM(a, f"{case}-{who}", [usb("stick", stick)] + [(bkos_boot if own else bkos)(i, p) for i, p in run.items()]
+            + (extra or []), vars_file=own)
     facts, out = {}, ""
     try:
         if not res.check(case, vm.wait_ssh(), f"{who}: the stick boots and answers over SSH"):
@@ -3158,6 +3175,8 @@ def stack_run(a: argparse.Namespace, res: Results, case: str, guest: str, *, gdi
         if expect != "REFUSED":
             facts = get_facts(vm, case, who, absent=absent)
             facts_checks(res, case, who, facts, expect, want_extra)
+            if own:
+                nvram_check(res, case, who, facts)
             save_repo(vm, who)
     finally:
         vm.stop()

@@ -809,6 +809,17 @@ fn snapcore_fde_guest() {
     ] {
         assert!(asm.contains(&l), "{l}: {asm}");
     }
+    // Each container's ends are zeroed before its header is written back
+    // (load/commands.rs, kept_wipe): nothing of the old contents is there at
+    // its first open.
+    for d in ["/dev/vdb4", "/dev/vdb5"] {
+        let at = |w: String| asm.find(&w).unwrap_or_else(|| panic!("no {w}: {asm}"));
+        let (w, z) = (at(format!("wipefs --all {d}\n")), at(format!("d={d}; o=")));
+        assert!(
+            w < z && z < at(format!("luksHeaderRestore --batch-mode {d} ")),
+            "{asm}"
+        );
+    }
     let cmds: String = asm
         .lines()
         .filter(|l| !l.starts_with('#'))

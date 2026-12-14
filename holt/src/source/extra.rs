@@ -300,6 +300,7 @@ impl Opener<'_> {
                 fstype: String::new(),
             },
             abroot: None,
+            deepin: false,
         })
     }
 

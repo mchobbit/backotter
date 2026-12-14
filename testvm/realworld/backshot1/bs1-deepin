@@ -1,0 +1,869 @@
+#!/usr/bin/env python3
+"""BackShot1's records and checks for deepin 25's immutable system
+(bs1-common's is_deepin: docs/design/deepin.md).  As root, on the running
+system.  Changes nothing.
+
+bs1-deepin preflight LAYOUT       the immutable mode on and its writable mode
+                                  off, no merge, clean-up or rollback waiting
+                                  for the next boot, nor dde-daemon's search
+                                  for GRUB's screen mode, nothing of
+                                  deepin-immutable-ctl's, apt's or dpkg's at
+                                  work (busy), the default deployment the
+                                  booted one, every deployment's checkout
+                                  and base, the booted one's layers and
+                                  both GRUB entries' kernels and initrds
+                                  there, and a LAYOUT load restores: no
+                                  refusal in its boot.deepin, its four
+                                  filesystems, and each LUKS2 header kept;
+                                  prints each problem, exit 1 if any; exit 2
+                                  (and says why) if it couldn't tell
+bs1-deepin busy                   deepin-immutable-ctl, apt or dpkg running,
+                                  or lastore with a job: one line each, exit 1
+                                  if any
+bs1-deepin record [TREE]          deepin.txt: one "KEY VALUE" a line (below).
+                                  TREE: bs1-backup's read-only tree of the
+                                  disk, whose hard links are counted too
+bs1-deepin state                  the deployments, grub.cfg, /boot's files and
+                                  the waiting merges: before and after the
+                                  backup, which nothing may move
+bs1-deepin fsck                   ostree fsck of the three repositories; exit
+                                  1 if one fails
+bs1-deepin compare OLD NEW        two records: every key that a restore must
+                                  bring back, and the LUKS2 tokens and key
+                                  slots; exit 1 if one differs
+bs1-deepin boot-check BASELINE    which of the baseline's deployments this
+                                  boot started, the default or the rollback
+                                  one, checked against its record; exit 1 if
+                                  wrong
+bs1-deepin visit BASELINE         at once, before anything is stopped: is
+                                  this a boot of the rollback entry, and has
+                                  its rollback been confirmed?  "default",
+                                  "rollback", "unknown", or "confirming" or
+                                  "confirmed" and, on line 2, what that means
+bs1-deepin confirmed-check BASELINE
+                                  after a confirmed rollback and its reboot:
+                                  the baseline's rollback deployment is the
+                                  default and runs, its default is the
+                                  rollback entry, status.list and grub.cfg
+                                  agree; exit 1 if wrong
+
+BASELINE is a run's baseline/deepin.txt.  The record's keys:
+
+  version ID VERSION            os-release's
+  immutable yes|no              deepin-immutable-ctl --immutable-status
+  booted EXT                    the deployment /usr's overlay is made of
+  status N EXT                  /persistent/ostree/data/status.list, in order
+                                (the first is the default)
+  deploy EXT base=B upper=U lower=L opt_upper=U opt_lower=L
+                                each one's base deployment (ostree-parent)
+                                and layers (its config), "-" where not said
+  admin N ext=E base=B booted=yes|no
+                                deepin-immutable-ctl admin status
+  pending WHAT                  a merge, clean-up or rollback that waits
+  persistent-uuid UUID          the initramfs's persistent_uuid.conf
+  fs PATH UUID                  the filesystems at / and /persistent
+  grub sha256=S                 /boot/grub/grub.cfg
+  entry KIND linux=P initrd=P   each kernel grub.cfg names, default or the
+                                deployment its path has (its own entries: a
+                                kernel with ostree=)
+  boot PATH sha256=S            each kernel, initrd, System.map and config in
+                                /boot and /boot/immutable/EXT
+  link PATH TARGET              /boot/boot
+  luks UUID label=L token N JSON / keyslot N ... / header sha256=S
+                                each LUKS2 volume on the machine's crypttab:
+                                tokens, key slots (no salt, digest or key
+                                material), and the whole metadata's SHA-256
+  links DIR files=N linked=M names=K
+                                the files under TREE/DIR, the regular ones with
+                                more than one name, and all their names
+  cmdline CMDLINE               this boot's /proc/cmdline
+
+Never in it: lastore's apt token (/etc/apt/apt.conf.d/99lastore-token.conf).
+Nothing here opens that file.
+"""
+
+import glob
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+
+# The paths are the running system's; ROOT moves for the unit tests.
+ROOT = ""
+DATA = "/persistent/ostree/data"
+OVERLAY = "/persistent/overlay/data"
+BASES = "/ostree/deploy/deepin/deploy"
+REPOS = ("/ostree/repo", "/persistent/ostree/repo", "/boot/immutable/repo")
+PARENT = "checkout/usr/share/deepin-immutable-ctl/state/ostree-parent"
+BOOTED_LIST = "/run/deepin-immutable-booted-status.list"
+WRITABLE = "/etc/deepin-immutable-ctl/writable.json"
+WRITABLE_RUN = "/run/deepin-immutable-writable/booted"
+GRUB_DDE = "/etc/default/grub.d/11_dde.cfg"
+PERSISTENT_CONF = "/usr/share/initramfs-tools/conf.d/persistent_uuid.conf"
+CTL = "deepin-immutable-ctl"
+# An extension deployment: a commit and its index.
+EXT = re.compile(r"[0-9a-f]{64}\.\d+")
+# What must not be at work, by argv[0]: deepin's own tool, and the package
+# tools (its wrappers run the .real ones).  deepin-immutable-ctl's
+# --immutable-status and `admin status` are BackShot1's own questions.
+WORKERS = ("deepin-immutable-ctl", "apt", "apt-get", "apt.real", "apt-get.real", "aptitude", "dpkg", "dpkg.real",
+           "update-initramfs", "update-initramfs.real", "grub-mkconfig")
+BOOT_FILES = ("vmlinuz-*", "initrd.img-*", "System.map-*", "config-*")
+LINK_DIRS = ("ostree", "persistent/ostree", "boot/immutable")
+
+
+class MissingTool(Exception):
+    pass
+
+
+def out(cmd, timeout=120):
+    """CMD's stdout, or None if it failed or isn't there."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    return p.stdout if p.returncode == 0 else None
+
+
+def text(path):
+    try:
+        with open(ROOT + path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def exists(path):
+    return os.path.lexists(ROOT + path)
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    try:
+        with open(ROOT + path, "rb") as f:
+            for b in iter(lambda: f.read(1 << 20), b""):
+                h.update(b)
+    except OSError:
+        return "-"
+    return h.hexdigest()
+
+
+def paths(pattern):
+    """glob, as the running system names them."""
+    return sorted(p[len(ROOT):] for p in glob.glob(ROOT + pattern))
+
+
+def key_values(s):
+    """KEY=VALUE lines, blanks and comments left out."""
+    r = {}
+    for ln in (s or "").splitlines():
+        k, eq, v = ln.partition("=")
+        if eq and not k.lstrip().startswith("#"):
+            r[k.strip()] = v.strip().strip("\"'")
+    return r
+
+
+def status_list(path=DATA + "/status.list"):
+    """The deployments, in order; a KEY:VALUE line (expired:EXT) isn't one."""
+    return [ln.strip() for ln in (text(path) or "").splitlines() if ln.strip() and ":" not in ln]
+
+
+def deployment(ext):
+    cfg = key_values(text(f"{DATA}/{ext}/config"))
+    return {"base": (text(f"{DATA}/{ext}/{PARENT}") or "").strip() or "-",
+            **{k: cfg.get(k) or "-" for k in ("upper", "lower", "opt_upper", "opt_lower")}}
+
+
+def parts(ext, d):
+    """The directories a deploy makes for deployment EXT: there whether it
+    was ever booted or not."""
+    return [f"{DATA}/{ext}/checkout", f"{BASES}/{d['base']}"]
+
+
+def layers(ext, d):
+    """The directories of deployment EXT's modifications.  A deploy only
+    writes a layer's hash into the config, and the deployment's first boot
+    makes the directory (deepin-immutable-mount-root), so a rollback
+    deployment never booted lacks its own, on every deepin (run c1); only the
+    running one has all of its.  bko-holt has it so too (absent_layers)."""
+    r = [f"{OVERLAY}/{ext}"]
+    for k in ("upper", "lower", "opt_upper", "opt_lower"):
+        v = d[k]
+        if v in ("-", "default", "none"):
+            continue
+        r.append(f"{OVERLAY}/{v[len('default:'):]}" if v.startswith("default:") else f"{OVERLAY}/layer-{v}")
+    return r
+
+
+def pending():
+    """What the next boot, or the cleanup job, would still do to the layers."""
+    r = []
+    for p in paths(f"{DATA}/*/merge_modification_flag"):
+        r.append(f"merge {p}")
+    for p in paths(f"{DATA}/*/pending_clean_flag") + paths(f"{OVERLAY}/*/pending_clean_flag"):
+        r.append(f"clean {p}")
+    for p in paths(f"{OVERLAY}/*/var_upper_confirm_rollback_flag"):
+        r.append(f"rollback {p}")
+    for p in paths(f"{OVERLAY}/*/*-upper.trash") + paths(f"{OVERLAY}/layer-*/tmp-upper-*.trash"):
+        r.append(f"trash {p}")
+    return r
+
+
+def admin_status(s=None):
+    """`admin status`: [{index, ext, base, booted}]."""
+    s = s if s is not None else out([CTL, "admin", "status"])
+    if s is None:
+        raise MissingTool(f"{CTL} admin status failed")
+    r = []
+    for ln in s.splitlines():
+        m = re.match(r"\s*(\*?)\s*\(index:\s*(\d+)\)", ln)
+        if m:
+            r.append({"index": int(m.group(2)), "booted": bool(m.group(1)), "ext": "-", "base": "-"})
+            continue
+        m = re.match(r"\s*(ExtCommitIdIdx|BaseCommitIdIdx)\s*:\s*(\S+)", ln)
+        if m and r:
+            r[-1]["ext" if m.group(1).startswith("Ext") else "base"] = m.group(2)
+    return r
+
+
+def booted_flags(s=None):
+    """MergeModification and PendingClean, as `admin status -d booted` has
+    them: {name: bool}; what it doesn't say isn't there."""
+    s = s if s is not None else out([CTL, "admin", "status", "-d", "booted"]) or ""
+    return {k: v.lower() == "true" for k, v in re.findall(r"(MergeModification|PendingClean)\s*:\s*(\w+)", s)}
+
+
+def immutable(s=None):
+    s = s if s is not None else out([CTL, "--immutable-status"]) or ""
+    m = re.search(r"Immutable mode\s*:\s*(\w+)", s)
+    return m is not None and m.group(1).lower() == "true"
+
+
+def gfxmode_detecting():
+    """Whether dde-daemon's search for GRUB's screen mode waits for a boot.
+    Its Grub2 service starts one when the desktop finds a better mode than
+    GRUB used (a new install, another screen): GRUB_DDE gets
+    DEEPIN_GFXMODE_DETECT=1 and a list of modes, and grub.cfg is written
+    again with the fallback theme.  The login after the next boot ends it:
+    GRUB_DDE, grub.cfg and boot/grub/themes* are written once more."""
+    return key_values(text(GRUB_DDE)).get("DEEPIN_GFXMODE_DETECT") == "1"
+
+
+def writable():
+    """deepin-immutable-writable's state: what makes the read-only parts
+    writable, now or at the next boot.  Its file has the settings under
+    "conf" ({"version": 5, "conf": {"enable": false, "booted": false, ...}}:
+    run r7); beside it is taken too."""
+    r = []
+    s = text(WRITABLE)
+    if s is not None:
+        try:
+            j = json.loads(s)
+        except ValueError:
+            return [f"{WRITABLE} isn't JSON"]
+        j = j if isinstance(j, dict) else {}
+        conf = j["conf"] if isinstance(j.get("conf"), dict) else {}
+        r += [f"{WRITABLE} has {k} on" for k in ("enable", "booted") if True in (j.get(k), conf.get(k))]
+    if exists(WRITABLE_RUN) and (text(WRITABLE_RUN) or "").strip().lower() not in ("false", "0", "no"):
+        r.append(f"{WRITABLE_RUN} is there")
+    return r
+
+
+def lowerdirs(mountinfo=None):
+    """{"/usr": [lowerdir, ...]} for the overlays at /usr, /etc, /opt, /var."""
+    r = {}
+    for ln in (mountinfo if mountinfo is not None else text("/proc/self/mountinfo") or "").splitlines():
+        left, dash, right = ln.partition(" - ")
+        l, rt = left.split(), right.split(None, 2)
+        if not dash or len(l) < 5 or len(rt) < 3 or rt[0] != "overlay" or l[4] not in ("/usr", "/etc", "/opt", "/var"):
+            continue
+        for o in rt[2].split(","):
+            if o.startswith("lowerdir="):
+                r[l[4]] = o[len("lowerdir="):].replace("\\:", ":").split(":")
+    return r
+
+
+def booted_ext(lowers):
+    """The deployment whose checkout is in /usr's overlay."""
+    for d in lowers.get("/usr") or []:
+        m = re.search(r"/persistent/ostree/data/([^/]+)/checkout/usr$", d)
+        if m:
+            return m.group(1)
+    return None
+
+
+def cmdline_arg(cmdline, key):
+    for w in cmdline.split():
+        if w.startswith(key + "="):
+            return w.split("=", 1)[1]
+    return None
+
+
+def options(cmdline):
+    """The kernel's options a restore must bring back: not BOOT_IMAGE, which
+    says the entry, nor DEEPIN_GFXMODE, which GRUB fills in with the modes
+    of the screen that was on."""
+    return [w for w in cmdline.split() if not w.startswith(("BOOT_IMAGE=", "DEEPIN_GFXMODE="))]
+
+
+def entry_kind(path):
+    """A kernel's path, as GRUB has it: the deployment it's kept for, or
+    "default"."""
+    m = re.search(r"/immutable/([^/]+)/", path or "")
+    return m.group(1) if m else "default"
+
+
+def grub_entries(cfg):
+    """[(linux, initrd)] of grub.cfg's own entries for deepin (a kernel with
+    ostree=), each pair once, in order."""
+    r, linux = [], None
+    for ln in (cfg or "").splitlines():
+        w = ln.split()
+        if len(w) > 1 and w[0] in ("linux", "linuxefi"):
+            linux = w[1] if any(x.startswith("ostree=") for x in w) else None
+        elif len(w) > 1 and w[0] in ("initrd", "initrdefi") and linux:
+            if (linux, w[1]) not in r:
+                r.append((linux, w[1]))
+            linux = None
+        elif ln.startswith("}") and linux:
+            r.append((linux, "-"))
+            linux = None
+    return r
+
+
+def boot_files():
+    r = []
+    for pat in BOOT_FILES:
+        r += paths(f"/boot/{pat}") + paths(f"/boot/immutable/*/{pat}")
+    return sorted(r)
+
+
+def workers(proc="/proc"):
+    """WORKERS' processes, by argv[0] ("PID NAME"); a script's by its path
+    (the wrappers are shell scripts: /bin/bash /usr/bin/apt-get)."""
+    found = []
+    for pid in os.listdir(ROOT + proc):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"{ROOT}{proc}/{pid}/cmdline", "rb") as f:
+                argv = [a.decode(errors="replace") for a in f.read().split(b"\0")]
+        except OSError:
+            continue
+        name = os.path.basename(argv[0])
+        if name in ("bash", "sh", "dash") and len(argv) > 1:
+            name = os.path.basename(argv[1])
+        if name not in WORKERS:
+            continue
+        if name == CTL and ("status" in argv or "--immutable-status" in argv):
+            continue
+        found.append(f"{pid} {name}")
+    return sorted(found, key=lambda x: int(x.split()[0]))
+
+
+def confirming(proc="/proc"):
+    """The PIDs of `deepin-immutable-ctl admin rollback ...` at work: lastore's
+    daemon runs it (-w) when Confirm is pressed.  Its --can-rollback is only
+    the question whether to ask."""
+    found = []
+    for pid in os.listdir(ROOT + proc):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"{ROOT}{proc}/{pid}/cmdline", "rb") as f:
+                argv = [a.decode(errors="replace") for a in f.read().split(b"\0")]
+        except OSError:
+            continue
+        if os.path.basename(argv[0]) == CTL and argv[1:3] == ["admin", "rollback"] and "--can-rollback" not in argv:
+            found.append(int(pid))
+    return sorted(found)
+
+
+def lastore_jobs():
+    """lastore's own job list while its daemon runs, else [] (asking would
+    start it)."""
+    if (out(["systemctl", "is-active", "lastore-daemon.service"]) or "").strip() != "active":
+        return []
+    o = out(["busctl", "get-property", "org.deepin.dde.Lastore1", "/org/deepin/dde/Lastore1",
+             "org.deepin.dde.Lastore1.Manager", "JobList"], 30)
+    return re.findall(r'"([^"]+)"', o or "")
+
+
+def busy(live=None):
+    live = live if live is not None else {"workers": workers(), "jobs": lastore_jobs()}
+    r = []
+    if live.get("workers"):
+        r.append(f"at work: {', '.join(live['workers'])}: a package or deployment job is under way; let it finish")
+    if live.get("jobs"):
+        r.append(f"lastore (deepin's updater) has a job: {', '.join(live['jobs'])}; let it finish, or cancel it in the Control Center")
+    return r
+
+
+def crypt_devices():
+    """The LUKS volumes crypttab names: [(name, device)]."""
+    r = []
+    for ln in (text("/etc/crypttab") or "").splitlines():
+        w = ln.split()
+        if len(w) < 2 or w[0].startswith("#"):
+            continue
+        dev = w[1]
+        for tag, d in (("UUID=", "by-uuid"), ("PARTUUID=", "by-partuuid"), ("LABEL=", "by-label"), ("PARTLABEL=", "by-partlabel")):
+            if dev.startswith(tag):
+                dev = f"/dev/disk/{d}/{dev[len(tag):]}"
+        r.append((w[0], dev))
+    return r
+
+
+def luks_lines(name, meta, dump):
+    """The "luks" lines of one volume: META luksDump's JSON metadata, DUMP its
+    text (the label and UUID are in the binary header).  Of the key slots
+    only the kinds and sizes; no salt or digest."""
+    def said(key):
+        m = re.search(rf"^{key}:[ \t]*(\S.*)$", dump or "", re.M)
+        v = m.group(1).strip() if m else "-"
+        return "-" if v.startswith("(no ") else v
+
+    def canon(x):
+        return json.dumps(x, sort_keys=True, separators=(",", ":"))
+
+    lines = [f"luks {name} uuid={said('UUID')} label={said('Label')}"]
+    for i, s in sorted((meta.get("segments") or {}).items()):
+        lines.append(f"luks {name} segment {i} {s.get('encryption')} sector={s.get('sector_size')} offset={s.get('offset')}")
+    for i, k in sorted((meta.get("keyslots") or {}).items()):
+        kdf, area = k.get("kdf") or {}, k.get("area") or {}
+        cost = " ".join(f"{c}={kdf[c]}" for c in ("hash", "iterations", "time", "memory", "cpus") if c in kdf)
+        lines.append(f"luks {name} keyslot {i} {k.get('type')} key_size={k.get('key_size')} {kdf.get('type')} {cost} {area.get('encryption')}")
+    for i, t in sorted((meta.get("tokens") or {}).items()):
+        # A token of another kind (a TPM's) may carry a sealed blob: its
+        # hash says it came back.
+        plain = set(t) <= {"type", "keyslots"}
+        lines.append(f"luks {name} token {i} " + (canon(t) if plain else
+                     canon({"type": t.get("type"), "keyslots": t.get("keyslots")}) + f" sha256={hashlib.sha256(canon(t).encode()).hexdigest()}"))
+    lines.append(f"luks {name} metadata sha256={hashlib.sha256(canon(meta).encode()).hexdigest()}")
+    return lines
+
+
+def luks_record():
+    r = []
+    for name, dev in crypt_devices():
+        o = out(["cryptsetup", "luksDump", "--dump-json-metadata", dev])
+        try:
+            meta = json.loads(o) if o else None
+        except ValueError:
+            meta = None
+        if not isinstance(meta, dict):
+            raise MissingTool(f"cryptsetup luksDump --dump-json-metadata {dev} ({name}) failed")
+        r += luks_lines(name, meta, out(["cryptsetup", "luksDump", dev]))
+    return r
+
+
+def link_counts(tree, rel):
+    """(files, regular files with more than one name, all of those's names).
+    A repository links its symlinks into the checkouts too, but the backup
+    keeps hard links between regular files only: rustic-bko restores such
+    symlinks as separate ones, an accepted limit (docs/design/bazzite.md).
+    So only regular files' links are counted, as bs1-manifest does."""
+    files = linked = names = 0
+    top = os.path.join(tree, rel)
+    dev, seen = os.stat(top).st_dev, set()
+    todo = [top]
+    while todo:
+        with os.scandir(todo.pop()) as it:
+            for e in it:
+                st = e.stat(follow_symlinks=False)
+                if stat.S_ISDIR(st.st_mode):
+                    if st.st_dev == dev:
+                        todo.append(e.path)
+                    continue
+                files += 1
+                if stat.S_ISREG(st.st_mode) and st.st_nlink > 1 and st.st_ino not in seen:
+                    seen.add(st.st_ino)
+                    linked += 1
+                    names += st.st_nlink
+    return files, linked, names
+
+
+def observe():
+    """What the record, the preflight and the boot check ask the system."""
+    o = key_values(text("/etc/os-release"))
+    return {"os": o, "immutable": immutable(), "lowers": lowerdirs(), "admin": admin_status(), "flags": booted_flags(),
+            "cmdline": (text("/proc/cmdline") or "").strip(), "release": os.uname().release, "luks": luks_record(),
+            "fs": {p: (out(["findmnt", "-nro", "UUID", p]) or "").strip() or "-" for p in ("/", "/persistent")}}
+
+
+def preflight(layout_path, live=None):
+    with open(layout_path) as f:
+        layout = json.load(f)
+    if live is None:
+        live = {**observe(), "workers": workers(), "jobs": lastore_jobs()}
+    problems = []
+    # The layout: bko-holt's own refusals, the filesystems, the kept headers.
+    dp = (layout.get("boot") or {}).get("deepin")
+    if not isinstance(dp, dict):
+        problems.append("bko-holt dump found no deepin immutable system here (no boot.deepin): this bko-holt is too old, or can't restore one")
+    else:
+        for k in ("refusals", "problems"):
+            problems += [f"bko-holt dump refuses: {r}" for r in dp.get(k) or []]
+    st = layout.get("storage") or {}
+    got = {s.get("path") for s in st.get("backup_sources") or [] if s.get("from", s.get("path")) is not None}
+    lost = [p for p in ("/", "/persistent", "/boot") if p not in got]
+    if lost:
+        problems.append(f"the layout's sources don't have {' '.join(lost)} (they are {' '.join(sorted(map(str, got))) or 'none'}): the backup would lack them")
+    if "/sysroot" in got or (layout.get("boot") or {}).get("ostree") is not None:
+        problems.append("bko-holt dump took this deepin for an ostree system (Fedora's kind), which it isn't")
+    crypts = sum(1 for d in st.get("disks") or [] for x in [d, *(d.get("partitions") or [])]
+                 if (x.get("content") or {}).get("type") == "crypto_LUKS")
+    heads = len(st.get("luks_headers") or [])
+    if heads < crypts:
+        # Why, in the dump's own words: only its layout has them.
+        why = next((w for w in layout.get("warnings") or [] if "LUKS2 header" in w and not w.startswith("deepin:")), None)
+        problems.append(f"the dump keeps {heads} of the {crypts} LUKS2 headers: load would make new volume keys, and deepin's usec-full-crypt token would be gone (dump --keep-luks-header all)" + (f": {why}" if why else ""))
+    # The system.
+    if not live["immutable"]:
+        problems.append(f"{CTL} --immutable-status doesn't say \"Immutable mode:true\": this BackShot1 backs up only an immutable deepin")
+    problems += [f"deepin's writable mode: {w}: turn it off and reboot first" for w in writable()]
+    for w in pending():
+        what, _, p = w.partition(" ")
+        problems.append({"merge": f"a merge of the modification layers waits for the next boot ({p}): reboot first",
+                         "clean": f"a clean-up of the modification layers is pending ({p}): reboot, and let the cleanup job run",
+                         "rollback": f"a confirmed rollback's /var waits to be merged at the next boot ({p}): reboot first",
+                         "trash": f"a merge's leftovers are still there ({p}): the cleanup job removes them 5 min after a boot"}[what])
+    if gfxmode_detecting():
+        problems.append(f"deepin is still finding GRUB's screen mode ({GRUB_DDE} has DEEPIN_GFXMODE_DETECT=1), and writes grub.cfg and its "
+                        "themes again at the login after the next boot: reboot, log in to the desktop, and start again")
+    for k, on in sorted(live["flags"].items()):
+        if on and not any("waits for the next boot" in p or "is pending" in p for p in problems):
+            problems.append(f"{CTL} admin status -d booted says {k}: true: reboot, and let the cleanup job run")
+    problems += busy(live)
+    status, boot = status_list(), booted_ext(live["lowers"])
+    if not status:
+        problems.append(f"{DATA}/status.list names no deployment")
+    elif boot is None:
+        problems.append("can't tell which deployment is booted: /usr isn't an overlay of one")
+    elif boot != status[0]:
+        problems.append(f"the booted deployment is {boot}, and the default one is {status[0]}: a new deployment waits for its reboot, or this is the rollback entry; boot the default one first")
+    starred = [a["ext"] for a in live["admin"] if a["booted"]]
+    if boot is not None and starred != [boot]:
+        problems.append(f"{CTL} admin status marks {' '.join(starred) or 'nothing'} as booted, and /usr's overlay is of {boot}")
+    if [a["ext"] for a in live["admin"]] != status:
+        problems.append(f"{CTL} admin status and status.list don't list the same deployments")
+    for ext in status:
+        d = deployment(ext)
+        if d["base"] == "-":
+            problems.append(f"deployment {ext} doesn't say its base ({PARENT})")
+            continue
+        gone = [p for p in parts(ext, d) + (layers(ext, d) if ext == boot else []) if not os.path.isdir(ROOT + p)]
+        if gone:
+            problems.append(f"deployment {ext} lacks {' '.join(gone)}")
+    entries = grub_entries(text("/boot/grub/grub.cfg"))
+    if not entries:
+        problems.append("/boot/grub/grub.cfg names no kernel")
+    for linux, initrd in entries:
+        for p in (linux, initrd):
+            if p == "-" or not os.path.isfile(ROOT + "/boot" + p):
+                problems.append(f"grub.cfg names {p}, which isn't on /boot")
+    kinds = {entry_kind(linux) for linux, _ in entries}
+    for k in sorted(kinds - {"default"} - set(status)):
+        problems.append(f"grub.cfg has an entry for {k}, which status.list doesn't list")
+    return problems
+
+
+def record(tree=None, live=None):
+    live = live if live is not None else observe()
+    lines = [f"version {live['os'].get('ID') or '-'} {live['os'].get('VERSION_ID') or '-'}",
+             f"immutable {'yes' if live['immutable'] else 'no'}", f"booted {booted_ext(live['lowers']) or '-'}"]
+    status = status_list()
+    lines += [f"status {i} {e}" for i, e in enumerate(status)]
+    for e in status:
+        d = deployment(e)
+        lines.append(f"deploy {e} " + " ".join(f"{k}={d[k]}" for k in ("base", "upper", "lower", "opt_upper", "opt_lower")))
+    lines += [f"admin {a['index']} ext={a['ext']} base={a['base']} booted={'yes' if a['booted'] else 'no'}" for a in live["admin"]]
+    lines += [f"pending {p}" for p in pending()]
+    lines += [f"pending {k}" for k, on in sorted(live["flags"].items()) if on]
+    uuid = key_values(text(PERSISTENT_CONF)).get("PERSISTENT") or "-"
+    lines.append(f"persistent-uuid {uuid.removeprefix('UUID=')}")
+    lines += [f"fs {p} {u}" for p, u in sorted(live["fs"].items())]
+    lines.append(f"grub sha256={sha256('/boot/grub/grub.cfg')}")
+    lines += [f"entry {entry_kind(k)} linux={k} initrd={i}" for k, i in grub_entries(text("/boot/grub/grub.cfg"))]
+    lines += [f"boot {p} sha256={sha256(p)}" for p in boot_files()]
+    if os.path.islink(ROOT + "/boot/boot"):
+        lines.append(f"link /boot/boot {os.readlink(ROOT + '/boot/boot')}")
+    else:
+        lines.append("link /boot/boot -")
+    lines += live["luks"]
+    if tree:
+        for d in LINK_DIRS:
+            lines.append("links {} files={} linked={} names={}".format(d, *link_counts(tree, d)))
+    lines.append(f"cmdline {live['cmdline']}")
+    return lines
+
+
+def state(live=None):
+    """What a deployment, a rollback, a merge or a kernel update moves, now."""
+    live = live if live is not None else {"admin": admin_status(), "flags": booted_flags(), "workers": workers()}
+    lines = [f"status {ln}" for ln in (text(DATA + "/status.list") or "").splitlines()]
+    lines += [f"admin {a['index']} {a['ext']} {a['base']} {'booted' if a['booted'] else '-'}" for a in live["admin"]]
+    lines += [f"deploy {e} " + " ".join(deployment(e).values()) for e in status_list()]
+    lines += [f"pending {p}" for p in pending()]
+    lines += [f"flag {k} {v}" for k, v in sorted(live["flags"].items())]
+    for p in ["/boot/grub/grub.cfg", *boot_files()]:
+        try:
+            st = os.lstat(ROOT + p)
+            lines.append(f"file {p} {st.st_ino} {st.st_size} {st.st_mtime_ns}")
+        except OSError:
+            lines.append(f"file {p} -")
+    lines.append(f"workers {len(live['workers'])}")
+    return lines
+
+
+def fsck(run=None):
+    """ostree fsck of each repository: ([line], ok)."""
+    def real(repo):
+        try:
+            p = subprocess.run(["ostree", "fsck", f"--repo={repo}"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        except FileNotFoundError:
+            raise MissingTool("there is no ostree") from None
+        return p.returncode, p.stdout
+
+    lines, ok = [], True
+    for repo in REPOS:
+        rc, said = (run or real)(repo)
+        last = [ln for ln in re.split(r"[\r\n]+", said) if ln.strip()]
+        bad = [ln for ln in last if re.search(r"error|corrupt|missing", ln, re.I)]
+        lines.append(f"  {'ok   ' if rc == 0 else 'FAIL '} ostree fsck {repo}: " + ("; ".join((bad or last)[-3:]) if rc else (last[-1].strip() if last else "passed")))
+        ok = ok and rc == 0
+    return lines, ok
+
+
+def parse(path):
+    r = {}
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for ln in f.read().splitlines():
+            k, _, v = ln.partition(" ")
+            r.setdefault(k, []).append(v)
+    return r
+
+
+def fields(v):
+    """'X a=1 b=2' -> (X, {a: 1, b: 2})."""
+    w = v.split()
+    return (w[0] if w else "-"), dict(x.split("=", 1) for x in w[1:] if "=" in x)
+
+
+# What a restore must bring back, by the record's key.
+SAME = (("version", "os-release's version"), ("immutable", "the immutable mode"), ("booted", "the booted deployment"),
+        ("status", "the deployments in status.list, in order"), ("deploy", "each deployment's base and layers"),
+        ("admin", "deepin-immutable-ctl admin status"), ("pending", "nothing new waits for the next boot"),
+        ("persistent-uuid", "the initramfs's UUID for /persistent"), ("fs", "the UUIDs of / and /persistent"),
+        ("grub", "grub.cfg's bytes"), ("entry", "grub.cfg's kernels and initrds"),
+        ("boot", "the kernels, initrds, System.maps and configs on /boot"), ("link", "/boot/boot"),
+        ("links", "the hard links of the three repositories"), ("cmdline", "the kernel command line"))
+
+
+def compare(old_path, new_path):
+    """([line], ok)."""
+    a, b = parse(old_path), parse(new_path)
+    lines, ok = [], True
+
+    def check(good, what, why=""):
+        nonlocal ok
+        lines.append(("  ok    " if good else "  FAIL  ") + what + (f": {why}" if why else ""))
+        ok = ok and good
+
+    def moved(x, y):
+        return "; ".join([f"-{v}" for v in x if v not in y][:3] + [f"+{v}" for v in y if v not in x][:3]) or "in another order"
+
+    for k, what in SAME:
+        x, y = a.get(k, []), b.get(k, [])
+        if k == "links" and not (x and y):
+            continue
+        if k == "cmdline":
+            x, y = ([" ".join([f"BOOT_IMAGE={cmdline_arg(v, 'BOOT_IMAGE')}", *options(v)]) for v in z] for z in (x, y))
+        if k != "pending" and not x:
+            check(False, what, f"the baseline has no {k}")
+            continue
+        check(x == y, what, "" if x == y else moved(x, y))
+    # The LUKS2 header, a part at a time: which part went says what happened.
+    for part, what in (("uuid=", "UUIDs and labels"), ("segment", "ciphers"), ("keyslot", "key slots"), ("token", "tokens"),
+                       ("metadata", "whole metadata")):
+        x, y = ([v for v in r.get("luks", []) if len(v.split()) > 1 and v.split()[1].startswith(part)] for r in (a, b))
+        if not x and not y:
+            continue
+        check(x == y, f"the LUKS2 headers' {what}" + (f" ({len(x)})" if x == y else ""), "" if x == y else moved(x, y))
+    return lines, ok
+
+
+def base_status(base):
+    """The baseline's deployments, the default first."""
+    return [v.split()[1] for v in base.get("status", []) if len(v.split()) == 2]
+
+
+def visit(baseline, lowers=None, pids=None):
+    """(kind, why): what this boot is, for bs1-verify --boot, which asks before
+    it stops anything; quick, so it reads files only.
+
+    In a boot of the rollback entry deepin shows /usr/bin/dde-rollback's
+    question in place of the login screen, "Are you sure you want to roll
+    back to ...?", and waits: it has no countdown (runs r7 and c4), but
+    Confirm has the focus, so one Enter makes the rollback the default and
+    reboots.  Then nothing matches the baseline, by no fault of the restore:
+    the same deployments, in another order."""
+    status, now = base_status(parse(baseline)), status_list()
+    pids = confirming() if pids is None else pids
+    if pids:
+        return "confirming", (f"deepin is making this rollback permanent right now ({CTL} admin rollback, pid {' '.join(map(str, pids))}): Confirm, or Enter, was "
+                              "pressed in the question on its screen.  It reboots when it is done; nothing was stopped or checked")
+    if now != status and sorted(now) == sorted(status):
+        return "confirmed", (f"the rollback was confirmed after the restore (Confirm, or Enter, in the question a rollback boot shows in place of the login "
+                             f"screen): {now[0]} is the default now, and {status[0]}, the backup's default, isn't.  deepin did that, not the restore; the "
+                             "baseline is of the system before it, so a comparison says nothing about the restore.  Only another restore brings that system back")
+    ext = booted_ext(lowers if lowers is not None else lowerdirs())
+    return ("default" if status and ext == status[0] else "rollback" if ext in status else "unknown"), ""
+
+
+def confirmed_check(baseline, live=None):
+    """([line], ok): a confirmed rollback, after its reboot (run c4): the
+    baseline's rollback deployment is the default and is booted, its default
+    has become the rollback entry, and nothing else changed places."""
+    base = parse(baseline)
+    live = live if live is not None else observe()
+    old, now = base_status(base), status_list()
+    lines, ok = [], True
+
+    def check(good, what):
+        nonlocal ok
+        lines.append(("  ok    " if good else "  FAIL  ") + what)
+        ok = ok and good
+
+    if len(old) != 2:
+        check(False, f"the baseline has two deployments, the default and the rollback: {len(old)}")
+        return lines, ok
+    default, rollback = old
+    ext = booted_ext(live["lowers"]) or "-"
+    check(now == [rollback, default], f"status.list has the baseline's two, the rollback first now: {' '.join(now) or 'none'}")
+    check(ext == rollback, f"the baseline's rollback deployment is booted: {ext}")
+    want = dict(fields(v) for v in base.get("deploy", [])).get(rollback) or {}
+    for m in ("/usr", "/etc", "/opt"):
+        low = live["lowers"].get(m) or []
+        check(any(d.endswith(f"{DATA}/{rollback}/checkout{m}") for d in low) and any(d.endswith(f"{BASES}/{want.get('base')}{m}") for d in low),
+              f"{m} is an overlay of its checkout and its base deployment {want.get('base', '-')}")
+    image = re.sub(r"^\([^)]*\)", "", cmdline_arg(live["cmdline"], "BOOT_IMAGE") or "")
+    check(image != "" and entry_kind(image) == "default", f"GRUB started the default entry's kernel: {image or 'no BOOT_IMAGE'}")
+    check(os.path.basename(image) == f"vmlinuz-{live['release']}", f"the running kernel is that one: {live['release']}")
+    cfg = grub_entries(text("/boot/grub/grub.cfg"))
+    kinds = [entry_kind(k) for k, _ in cfg]
+    check(kinds == ["default", *now[1:]], f"grub.cfg agrees with status.list, the default entry and then the rollback one: {' '.join(kinds) or 'no entries'}")
+    # A kernel's bytes as the baseline has that deployment's; an initrd's only
+    # said, since whether deepin keeps or remakes one here isn't known.
+    record = dict(fields(v) for v in base.get("boot", []))
+    on_boot = {k: "/boot/" + re.sub(r"^/(boot/)*", "", k) for e in cfg for k in e}
+    for (k, i), was in zip(cfg, (rollback, "default")):
+        have = sha256(on_boot[k])
+        source = [p for p in record if entry_kind(p) == was and os.path.basename(p) == os.path.basename(k)]
+        check(have != "-" and [(record[p] or {}).get("sha256") for p in source] == [have], f"the kernel of the entry {k} is the baseline's bytes: {source[0] if source else 'none'}")
+        have = sha256(on_boot[i])
+        check(have != "-", f"its initrd is there: {i}")
+        same = [p for p in record if os.path.basename(p) == os.path.basename(i) and record[p].get("sha256") == have]
+        lines.append("  note  its initrd's bytes are " + (f"the baseline's {' '.join(same)}" if same else "none of the baseline's"))
+    if exists(BOOTED_LIST):
+        check(status_list(BOOTED_LIST) == now, f"the initramfs booted from that same list ({BOOTED_LIST})")
+    starred = [a["ext"] for a in live["admin"] if a["booted"]]
+    check(starred == [rollback] and [a["ext"] for a in live["admin"]] == now, f"{CTL} admin status has the same order and marks it as booted: {' '.join(starred) or 'nothing'}")
+    check(not pending() and not any(live["flags"].values()), "no merge, clean-up or rollback waits for the next boot" + "".join(f"; {p}" for p in pending())
+          + "".join(f"; {k}: true" for k, on in live["flags"].items() if on))
+    check(options(live["cmdline"]) == options((base.get("cmdline") or [""])[0]), f"the kernel's options are the baseline's: {' '.join(options(live['cmdline']))}")
+    check(sorted(base.get("fs", [])) == sorted(f"{p} {u}" for p, u in live["fs"].items()), "/ and /persistent are the baseline's filesystems, by UUID")
+    return lines, ok
+
+
+def boot_check(baseline, live=None):
+    """(kind, ext, [line], ok) of this boot against BASELINE's record."""
+    base = parse(baseline)
+    live = live if live is not None else observe()
+    status = base_status(base)
+    ext = booted_ext(live["lowers"]) or "-"
+    kind = "default" if status and ext == status[0] else "rollback" if ext in status else "unknown"
+    lines = []
+
+    def check(good, what):
+        lines.append(("  ok    " if good else "  FAIL  ") + what)
+
+    check(ext in status, f"/usr is made of one of the baseline's {len(status)} deployments: {ext}")
+    want = dict(fields(v) for v in base.get("deploy", [])).get(ext) or {}
+    for m in ("/usr", "/etc", "/opt"):
+        low = live["lowers"].get(m) or []
+        check(any(d.endswith(f"{DATA}/{ext}/checkout{m}") for d in low) and any(d.endswith(f"{BASES}/{want.get('base')}{m}") for d in low),
+              f"{m} is an overlay of its checkout and its base deployment {want.get('base', '-')}")
+    image = cmdline_arg(live["cmdline"], "BOOT_IMAGE") or ""
+    image = re.sub(r"^\([^)]*\)", "", image)
+    check(entry_kind(image) == ("default" if kind == "default" else ext) and kind != "unknown",
+          f"GRUB started the {kind} entry's kernel: {image or 'no BOOT_IMAGE'}")
+    check(os.path.basename(image) == f"vmlinuz-{live['release']}", f"the running kernel is that one: {live['release']}")
+    old = dict(fields(v) for v in base.get("boot", []))
+    # GRUB's paths go through /boot/boot, a link to /boot itself.
+    real = "/boot/" + re.sub(r"^/(boot/)*", "", image)
+    initrd = next((i for k, i in grub_entries(text("/boot/grub/grub.cfg")) if k == image), None)
+    for what, p in (("kernel", real), ("initrd", "/boot/" + re.sub(r"^/(boot/)*", "", initrd) if initrd else None)):
+        h = (old.get(p) or {}).get("sha256")
+        check(p is not None and h not in (None, "-") and sha256(p) == h, f"its {what} on /boot is the baseline's bytes: {p or 'grub.cfg names none'}")
+    check([f"sha256={sha256('/boot/grub/grub.cfg')}"] == base.get("grub"), "grub.cfg is the baseline's bytes")
+    check(status_list() == status, f"status.list lists the baseline's deployments, the default first ({len(status)})")
+    if exists(BOOTED_LIST):
+        check(status_list(BOOTED_LIST) == status, f"the initramfs booted from that same list ({BOOTED_LIST})")
+    starred = [a["ext"] for a in live["admin"] if a["booted"]]
+    check(starred == [ext], f"{CTL} admin status marks it as booted: {' '.join(starred) or 'nothing'}")
+    check(not pending() and not any(live["flags"].values()), "no merge, clean-up or rollback waits for the next boot"
+          + "".join(f"; {p}" for p in pending()) + "".join(f"; {k}: true" for k, on in live["flags"].items() if on))
+    check(options(live["cmdline"]) == options((base.get("cmdline") or [""])[0]), f"the kernel's options are the baseline's: {' '.join(options(live['cmdline']))}")
+    check(sorted(base.get("fs", [])) == sorted(f"{p} {u}" for p, u in live["fs"].items()), "/ and /persistent are the baseline's filesystems, by UUID")
+    if kind != "default" and os.path.isdir(f"{ROOT}{OVERLAY}/{ext}/var-upper"):
+        check("/var" in live["lowers"], "/var is an overlay over the system's own (the rollback deployment's var-upper)")
+    return kind, ext, lines, all(ln.startswith("  ok") for ln in lines)
+
+
+def main(argv):
+    if argv[:1] in (["preflight"], ["busy"]) and len(argv) == (2 if argv[0] == "preflight" else 1):
+        # A refusal skipped because something broke would let the backup
+        # through, so a crash is a failure of its own (exit 2).
+        try:
+            problems = preflight(argv[1]) if argv[0] == "preflight" else busy()
+        except Exception as e:  # noqa: BLE001
+            print(f"bs1-deepin {argv[0]} couldn't tell: {type(e).__name__}: {e}")
+            return 2
+        for p in problems:
+            print(p)
+        return 1 if problems else 0
+    try:
+        if len(argv) in (1, 2) and argv[0] == "record":
+            print("\n".join(record(argv[1] if len(argv) == 2 else None)))
+            return 0
+        if argv == ["state"]:
+            print("\n".join(state()))
+            return 0
+        if argv == ["fsck"] or (len(argv) == 3 and argv[0] == "compare"):
+            lines, ok = fsck() if argv == ["fsck"] else compare(*argv[1:])
+            print("\n".join(lines))
+            return 0 if ok else 1
+        if len(argv) == 2 and argv[0] == "boot-check":
+            kind, ext, lines, ok = boot_check(argv[1])
+            print(f"booted: the {kind} deployment {ext}")
+            print("\n".join(lines))
+            return 0 if ok else 1
+        if len(argv) == 2 and argv[0] == "visit":
+            print("\n".join(x for x in visit(argv[1]) if x))
+            return 0
+        if len(argv) == 2 and argv[0] == "confirmed-check":
+            lines, ok = confirmed_check(argv[1])
+            print("\n".join(lines))
+            return 0 if ok else 1
+    except (MissingTool, OSError) as e:
+        print(f"bs1-deepin {argv[0]}: {e}", file=sys.stderr)
+        return 2
+    sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

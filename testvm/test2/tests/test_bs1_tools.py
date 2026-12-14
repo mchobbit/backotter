@@ -385,9 +385,9 @@ class Imports(unittest.TestCase):
 
     def test_covers_the_staged_scripts(self):
         drv = (BS1 / "backshot1").read_text()
-        m = re.search(r'cp "\$here"/bs1-\{([a-z,-]+)\} "\$here/\.\./\.\./ostree_paths\.py" "\$t/"', drv)
+        m = re.search(r'cp "\$here"/bs1-\{([a-z,-]+)\} "\$here/bs1-(deepin)" "\$here/\.\./\.\./ostree_paths\.py" "\$t/"', drv)
         self.assertIsNotNone(m, "stage_tree's list of scripts")
-        files = [BS1 / f"bs1-{n}" for n in m.group(1).split(",")] + [BS1.parent.parent / "ostree_paths.py"]
+        files = [BS1 / f"bs1-{n}" for n in [*m.group(1).split(","), m.group(2)]] + [BS1.parent.parent / "ostree_paths.py"]
         self.assertIn(BS1 / "bs1-tools-check", files)
         found = set()
         std = set(getattr(sys, "stdlib_module_names", ()))

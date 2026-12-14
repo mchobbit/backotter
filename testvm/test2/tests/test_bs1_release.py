@@ -6,7 +6,9 @@
 - bs1-release (`backshot1 release-drive`) unmounts every mount of the
   drive's label, lazily only as the last resort, waits until the kernel has
   let go, and says when the drive is safe to pull: on 2026-12-07 it was
-  pulled while phase 1 still had it mounted, and XFS shut down;
+  pulled while phase 1 still had it mounted, and XFS shut down.  It unmounts
+  what a desktop mounted of the disk's other partitions too (deepin on x13,
+  2026-12-14), and never /cdrom or the like;
 - `backshot1 to-stick --no-drive` sends the scripts over SSH, since the
   drive's can't run with the drive unplugged.
 
@@ -90,10 +92,11 @@ class Bystanders(unittest.TestCase):
 
 
 # The fakes for bs1-release.  $T/mounts: one "DEVICE TARGET" line a mount
-# (TARGET as findmnt -r writes it); $T/busy/NAME (NAME the target's last
-# component, spaces as _): umount fails while it exists; $T/lazy-held: a
-# lazy unmount leaves /sys/fs/xfs/sdz4 behind, which the fake sleep removes
-# after that many sleeps.
+# (TARGET as findmnt -r writes it), the last the uppermost; $T/parts: the
+# disk's partitions (sdz4); $T/swap: one of them in use as swap; $T/busy/NAME
+# (NAME the target's last component, spaces as _): umount fails while it
+# exists; $T/lazy-held: a lazy unmount leaves /sys/fs/xfs/sdz4 behind, which
+# the fake sleep removes after that many sleeps.
 RELEASE_FAKES = {
     "findmnt": r"""#!/bin/sh
 src=
@@ -106,11 +109,19 @@ awk -v s="$src" '$1 == s { print $2; f = 1 } END { exit !f }' "$T/mounts"
     "umount": r"""#!/bin/sh
 lazy=
 [ "$1" != -l ] || { lazy=1; shift; }
-echo "umount${lazy:+ -l} $1" >>"$T/log"
+printf '%s\n' "umount${lazy:+ -l} $1" >>"$T/log"
 k=$(printf '%s' "${1##*/}" | tr ' ' _)
 if [ -z "$lazy" ] && [ -e "$T/busy/$k" ]; then echo "umount: $1: target is busy." >&2; exit 32; fi
-esc=$(printf '%s' "$1" | sed 's/ /\\x20/g')
-E="$esc" awk '$2 != ENVIRON["E"]' "$T/mounts" >"$T/mounts.new" && mv "$T/mounts.new" "$T/mounts"
+python3 -B - "$1" "$T/mounts" <<'EOF' || { echo "umount: $1: not mounted." >&2; exit 32; }
+import os, sys
+e = "".join(chr(b) if 0x21 <= b <= 0x7e and b != 0x5c else "\\x%02x" % b for b in os.fsencode(sys.argv[1]))
+ls = open(sys.argv[2]).read().splitlines()
+at = [i for i, l in enumerate(ls) if l.split()[1] == e]
+if not at:
+    sys.exit(1)
+del ls[at[-1]]
+open(sys.argv[2], "w").write("".join(l + "\n" for l in ls))
+EOF
 if [ -n "$lazy" ] && [ -e "$T/lazy-held" ]; then mkdir -p "$T/sys/fs/xfs/sdz4"; fi
 exit 0
 """,
@@ -123,7 +134,15 @@ exit 0
     "lsblk": r"""#!/bin/sh
 case "$*" in
 *-nrso*) echo "sdz4 part"; echo "sdz disk" ;;
-*-nrpo*) cat "$T/disk-tree" 2>/dev/null || printf '/dev/sdz \n/dev/sdz4 \n' ;;
+*"-nrpo NAME "*) echo /dev/sdz; sed 's,^,/dev/,' "$T/parts" ;;
+*"-nrpo NAME,MOUNTPOINT "*)
+    # One mount point a partition, as lsblk has it.
+    echo "/dev/sdz "
+    while read -r p; do
+        m=$(awk -v d="/dev/$p" '$1 == d { m = $2 } END { print m }' "$T/mounts")
+        [ "$(cat "$T/swap" 2>/dev/null)" != "$p" ] || m='[SWAP]'
+        echo "/dev/$p $m"
+    done <"$T/parts" ;;
 *MODEL*) echo "mybig512 bridge" ;;
 *SERIAL*) echo "012345678921" ;;
 esac
@@ -143,6 +162,7 @@ class Release(unittest.TestCase):
             exe(b / n, text)
         (self.t / "busy").mkdir()
         (self.t / "sys/block/sdz/sdz4/holders").mkdir(parents=True)
+        (self.t / "parts").write_text("sdz1\nsdz3\nsdz4\n")
         (self.t / "mounts").write_text("/dev/sdz4 /mnt/bs1-backup\n/dev/sdz4 /run/media/m/mybig\\x20512\n")
         self.script = self.t / "bs1-release"
         text = (BS1 / "bs1-release").read_text()
@@ -205,11 +225,121 @@ class Release(unittest.TestCase):
 
     def test_another_partition_of_the_disk_mounted(self):
         """mybig512 is a rescue disk: booted from it, not from RAM, /cdrom is on it."""
-        (self.t / "disk-tree").write_text("/dev/sdz \n/dev/sdz1 /cdrom\n/dev/sdz4 \n")
-        r, _ = self.go("mybig512")
+        (self.t / "mounts").write_text("/dev/sdz1 /cdrom\n/dev/sdz4 /mnt/bs1-backup\n")
+        r, log = self.go("mybig512")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(log, ["umount /mnt/bs1-backup"])
         self.assertIn("/dev/sdz1 at /cdrom", r.stdout)
         self.assertIn("NOT SAFE TO PULL /dev/sdz", r.stdout)
+
+    def test_a_desktop_mounted_every_partition(self):
+        """deepin on x13, 2026-12-14: the ESP's mount point with spaces, and BACKOTTER."""
+        (self.t / "mounts").write_text("/dev/sdz4 /media/bko/bs1-x13\n/dev/sdz1 /media/bko/Ubuntu-Server\\x2026.10\\x20amd64\n"
+                                       "/dev/sdz3 /media/bko/BACKOTTER\n/dev/nvme0n1p3 /\n")
+        r, log = self.go("bs1-x13")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(log, ["umount /media/bko/bs1-x13", "umount /media/bko/Ubuntu-Server 26.10 amd64", "umount /media/bko/BACKOTTER"])
+        self.assertIn("SAFE TO PULL: nothing", r.stdout)
+        self.assertEqual((self.t / "mounts").read_text(), "/dev/nvme0n1p3 /\n")
+
+    def test_escaped_characters(self):
+        for raw in ("a b", "tab\there", "back\\slash", "back\\x20slash", "Café", "a\\nb", "new\nline", "100% 0407", "\\0041", "ends "):
+            for part in ("sdz1", "sdz4"):
+                with self.subTest(raw=raw, part=part):
+                    (self.t / "log").unlink(missing_ok=True)
+                    esc = "".join(chr(b) if 0x21 <= b <= 0x7e and b != 0x5c else f"\\x{b:02x}" for b in raw.encode())
+                    (self.t / "mounts").write_text(f"/dev/{part} /media/m/{esc}\n")
+                    r, _ = self.go("mybig512")
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertEqual((self.t / "log").read_text(), f"umount /media/m/{raw}\n")
+
+    def test_several_mounts_of_one_partition(self):
+        """At two places, one under the other, and twice at one mount point."""
+        (self.t / "mounts").write_text("/dev/sdz4 /mnt/bs1-backup\n/dev/sdz4 /mnt/bs1-backup\n/dev/sdz3 /mnt/x\n/dev/sdz1 /mnt/x/in\\x20ner\n"
+                                       "/dev/sdz3 /run/media/m/BACKOTTER\n/dev/sdz3 /run/media/m/BACKOTTER\n")
+        r, log = self.go("mybig512")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(log, ["umount /mnt/bs1-backup"] * 2 + ["umount /run/media/m/BACKOTTER", "umount /mnt/x/in ner", "umount /mnt/x",
+                                                                "umount /run/media/m/BACKOTTER"])
+        self.assertEqual((self.t / "mounts").read_text(), "")
+
+    def test_one_partition_at_cdrom_and_on_the_desktop(self):
+        """The running rescue's own mount stays, and is still named though lsblk shows another."""
+        (self.t / "mounts").write_text("/dev/sdz1 /cdrom\n/dev/sdz1 /media/m/ESP\n/dev/sdz3 /media/m/BACKOTTER\n")
+        (self.t / "busy/ESP").touch()
+        r, log = self.go("mybig512")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn("umount /cdrom", log)
+        self.assertIn("umount /media/m/BACKOTTER", log)
+        self.assertIn("/dev/sdz1 at /cdrom", r.stdout)
+        self.assertIn("/dev/sdz1 at /media/m/ESP", r.stdout)
+        self.assertIn("NOT SAFE TO PULL /dev/sdz", r.stdout)
+
+    def test_never_unmounts_the_systems_own(self):
+        for at in ("/", "/boot", "/boot/efi", "/cdrom", "/run/live/medium", "/initrd/mnt/dev_save", "/mediaX", "/home/m/stick"):
+            with self.subTest(at=at):
+                (self.t / "log").unlink(missing_ok=True)
+                (self.t / "mounts").write_text(f"/dev/sdz3 {at}\n")
+                r, log = self.go("mybig512")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertEqual(log, [])
+                self.assertIn(f"/dev/sdz3 at {at}\n", r.stdout)
+
+    def test_another_partition_busy_is_never_lazy(self):
+        (self.t / "mounts").write_text("/dev/sdz3 /media/m/BACK\\x20OTTER\n")
+        (self.t / "busy/BACK_OTTER").touch()
+        r, log = self.go("mybig512")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(log, ["umount /media/m/BACK OTTER"] * 3)
+        self.assertIn("4242", r.stdout)
+        self.assertIn("/dev/sdz3 at /media/m/BACK OTTER\n", r.stdout)
+        self.assertIn("NOT SAFE TO PULL /dev/sdz", r.stdout)
+
+    def test_swap_on_the_disk(self):
+        (self.t / "swap").write_text("sdz3\n")
+        r, log = self.go("mybig512")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("/dev/sdz3 at [SWAP]", r.stdout)
+
+    def test_the_kernel_still_has_another_partition(self):
+        """Mounted in another mount namespace, say: in neither findmnt nor lsblk."""
+        (self.t / "mounts").write_text("/dev/sdz3 /media/m/x\n")
+        (self.t / "sys/fs/ext4/sdz3").mkdir(parents=True)
+        r, _ = self.go("mybig512", "6")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("after 6 s the kernel still has /dev/sdz3 in use", r.stdout)
+        self.assertIn("NOT SAFE TO PULL /dev/sdz", r.stdout)
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("findmnt") and subprocess.run(
+        ["unshare", "-Urm", "sh", "-c", "mount -t tmpfs x /media"], capture_output=True).returncode == 0, "needs user namespaces")
+    def test_real_findmnt_and_umount(self):
+        """In a mount namespace of its own, tmpfs mounts whose sources are named as the stick's partitions."""
+        for n in ("findmnt", "umount", "fuser", "sleep"):
+            (self.t / "bin" / n).unlink()
+        (self.t / "mounts").write_text("")
+        sh = r"""set -e
+mount -t tmpfs x /media
+cd /media
+for d in "Ubuntu-Server 26.10 amd64" BACKOTTER bs1-x13 "$(printf 'Caf\303\251 \\134')"; do mkdir "$d"; done
+mount -t tmpfs /dev/sdz1 "Ubuntu-Server 26.10 amd64"
+mount -t tmpfs /dev/sdz3 BACKOTTER
+mount -t tmpfs /dev/sdz3 BACKOTTER
+mount -t tmpfs /dev/sdz3 Caf*
+mount -t tmpfs /dev/sdz4 bs1-x13
+cd /
+[ "$(grep -c /dev/sdz /proc/self/mounts)" = 5 ]
+rc=0
+"$1" -s -- bs1-x13 4 <"$2" || rc=$?
+echo "left: $(grep -c /dev/sdz /proc/self/mounts)"
+exit $rc
+"""
+        r = subprocess.run(["unshare", "-Urm", SH, "-c", sh, "-", SH, str(self.script)], capture_output=True, text=True, timeout=60,
+                           env={"PATH": f"{self.t}/bin:{os.environ['PATH']}", "T": str(self.t), "FAKE_DEV": "/dev/sdz4"})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("unmounted /media/Ubuntu-Server 26.10 amd64\n", r.stdout)
+        self.assertIn("unmounted /media/Café \\134\n", r.stdout)
+        self.assertIn("SAFE TO PULL: nothing", r.stdout)
+        self.assertIn("left: 0", r.stdout)
 
     def test_a_holder_on_the_disk(self):
         (self.t / "sys/block/sdz/sdz4/holders/dm-3").mkdir()

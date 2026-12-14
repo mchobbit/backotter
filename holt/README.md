@@ -178,11 +178,21 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   --disk` from the rescue system, docs/design/tinyhat.md), Puppy Linux
   TrixiePup64 Wayland 2606 (a UEFI frugal install, PUPMODE 12 live: its
   backup is its ESP and the ext4 holding the sfs files and the save folder,
-  `src/puppy.rs`; live, or offline by `dump --disk`, docs/design/puppy.md)
-  and EasyOS 7.5 (7.5.3 checked, the amd64 drive image as installed, the
+  `src/puppy.rs`; live, or offline by `dump --disk`, docs/design/puppy.md),
+  EasyOS 7.5 (7.5.3 checked, the amd64 drive image as installed, the
   session on the drive, not in zram: its backup is the image's FAT and the
   ext4 holding the working directory, `src/easyos.rs`; live, or offline by
-  `dump --disk`, docs/design/easyos.md);
+  `dump --disk`, docs/design/easyos.md)
+  and deepin 25 (its immutable system as the installer makes it, with UEFI
+  boot, encrypted or not: ostree checkouts and layers on `/` and
+  `/persistent`, taken as they are on disk and restored verbatim, nothing
+  regenerated; refused while it is writable, or a deploy, a merge or a
+  cleanup isn't finished; live, or switched off through `bko-holt source
+  open` (the rescue stick's own backup calls that for every deepin, and
+  keeps an encrypted one's LUKS2 header); a LUKS volume that crypttab opens with a
+  key file needs its header kept or `--key-file`, as `load` makes no keyslot
+  of a file in deepin's layers; `src/deepin.rs`, `src/load/deepin.rs`,
+  docs/design/deepin.md);
 - ostree (image-mode) systems among them: Bazzite 44, and Fedora's atomic
   desktops (Silverblue and Kinoite 44, which say `fedora 44`; not 45), told apart
   by ostree's own markers (`src/ostree.rs`).  `load` version 1 refuses

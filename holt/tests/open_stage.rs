@@ -95,7 +95,7 @@ fn words(c: &Cmd) -> String {
     c.argv.join(" ")
 }
 
-const MAKES: [&str; 14] = [
+const MAKES: [&str; 16] = [
     "luksFormat",
     "mdadm --create",
     "pvcreate",
@@ -110,6 +110,8 @@ const MAKES: [&str; 14] = [
     "sfdisk",
     "/dev/urandom",
     "luksHeaderRestore",
+    "wipefs",
+    "/dev/zero",
 ];
 
 #[test]

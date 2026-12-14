@@ -6278,4 +6278,169 @@ mod tests {
         }
         assert!(left.is_empty(), "{}", left.join("\n"));
     }
+
+    /// Audit r2rerun-2: the boot stage unmounts the inactive boot
+    /// environments (and the tree ESPs) before anything that can fail, and
+    /// status counts them done while unmounted only once boot.done is there.
+    /// After a failed boot stage the mount row then asks for the mount stage
+    /// again, which can't run over what is still mounted (`zfs mount`), and
+    /// rescue's Try again is refused (the keys are wiped).  TrueNAS, two
+    /// inactive BEs beside the booted one, its boot stage failing at its
+    /// first chroot.
+    #[test]
+    fn audit_r2rerun2_a_failed_boot_stage_leaves_the_mount_row_done() {
+        let l = corpus_layout("truenas25");
+        let (t, s) = blank_rescue("load-exec-boot-failed", 67_108_864);
+        t.file("/dev/vdb", written_gpt(&l, "vda"));
+        // The boot pool's compatibility= set, which the plan looks for.
+        t.file(
+            "/usr/share/zfs/compatibility.d/grub2",
+            "async_destroy\nempty_bpobj\n",
+        );
+        let o = opts_of(&["--map", "vda=vdb", "--only", "boot", "--commit"]);
+        // The tree as the mount stage leaves it, and a system restored in it.
+        let built = plan::check(&l, &o, &s).built;
+        let mounted = RefCell::new(built.mount_points.clone());
+        let write_mounts = || {
+            let text: String = mounted
+                .borrow()
+                .iter()
+                .enumerate()
+                .map(|(i, p)| format!("{} 35 0:{i} / {p} rw - zfs boot-pool rw\n", 40 + i))
+                .collect();
+            t.file("/proc/self/mountinfo", text);
+        };
+        write_mounts();
+        let marker = crate::other::restored_marker(&l.v);
+        t.file(&format!("/mnt/bko-target/{marker}"), "")
+            .file("/mnt/bko-target/etc/fstab", "")
+            .file("/mnt/bko-target/etc/os-release", "ID=debian\n");
+        let mount_row = || {
+            let (rows, _) = status::rows(&l, &o, &s);
+            let r = rows.into_iter().find(|r| r.0 == Stage::Mount).unwrap();
+            (r.1, r.2)
+        };
+        assert_eq!(mount_row(), (State::Done, String::new()), "the control");
+
+        let bes = |m: &[String]| m.iter().filter(|p| p.contains("/run/bko-be/")).count();
+        let before = bes(&mounted.borrow());
+        assert!(before >= 2, "{mounted:?}");
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            if c.argv.first().is_some_and(|a| a == "chroot") {
+                return Err("this step failed".to_string());
+            }
+            if let Some((_, p)) = c.argv.last().and_then(|a| a.split_once("|| umount ")) {
+                mounted.borrow_mut().retain(|m| m != p.trim_matches('\''));
+                write_mounts();
+            }
+            Ok(Vec::new())
+        };
+        let (code, out, err) = run_with(&l, &o, &s, &[Stage::Boot], &step);
+        assert_eq!(code, EXIT_FAILED, "{out}{err}");
+        assert!(
+            err.contains("bko-holt load: boot: this step failed"),
+            "{err}"
+        );
+        assert_eq!(bes(&mounted.borrow()), 0, "the BEs came off first");
+        assert!(!t.p(&status::boot_marker()).exists());
+
+        let (state, why) = mount_row();
+        assert!(
+            state == State::Done,
+            "after the failed boot stage status asks for the mount stage again: mount {}: {why}",
+            st_word(state)
+        );
+    }
+
+    /// Audit r2rerun-3: format mounts a btrfs top level at
+    /// `RUN_DIR/btrfs/UUID` and unmounts it only with its last command.  A
+    /// failure or a stop between leaves it mounted, close doesn't take it,
+    /// and Start again's `partition --erase` is refused: the target is in
+    /// use, mounted outside --target.  Tumbleweed, its format stage failing
+    /// at its first `btrfs subvolume create`.
+    #[test]
+    fn audit_r2rerun3_start_again_after_a_failure_inside_a_btrfs_top() {
+        let l = corpus_layout("tumbleweed");
+        let table = {
+            let mut s = vec![0u8; 512];
+            s[440..444].copy_from_slice(&0xbc00_0001u32.to_le_bytes());
+            for (slot, boot, kind, start, n) in [
+                (0, 0x80, 0x83, 2048, 2_097_152),
+                (1, 0, 0x82, 2_099_200, 4_194_304),
+                (2, 0, 0x83, 6_293_504, 27_260_928),
+            ] {
+                crate::parttable::build::mbr_entry(&mut s, slot, boot, kind, start, n);
+            }
+            s
+        };
+        let top = format!("{RUN_DIR}/btrfs/");
+        for failing in [false, true] {
+            let (t, s) = blank_rescue("load-exec-btrfs-top", 33_554_432);
+            let mounted = Cell::new(false);
+            let fail = Cell::new(failing);
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                let tool = c.argv.first().map(String::as_str);
+                let all = c.argv.join(" ");
+                if tool == Some("sfdisk") {
+                    t.file("/dev/vdb", &table);
+                    for (n, start, size) in [
+                        (1, 2048, 2_097_152),
+                        (2, 2_099_200, 4_194_304),
+                        (3, 6_293_504, 27_260_928),
+                    ] {
+                        let devno = format!("253:{}", 16 + n);
+                        t.partition("vdb", &format!("vdb{n}"), &devno, n, start, size, &[]);
+                    }
+                }
+                mkfs_leaves(&t, &l, c);
+                // The top level mounted, and whatever takes it off again.
+                if tool == Some("mount") && all.contains(&top) {
+                    let at = c.argv.last().unwrap();
+                    t.file(
+                        "/proc/self/mountinfo",
+                        format!("40 35 0:45 / {at} rw - btrfs /dev/vdb3 rw,subvolid=5\n"),
+                    );
+                    mounted.set(true);
+                } else if all.contains("umount") && all.contains(top.trim_end_matches('/')) {
+                    t.file("/proc/self/mountinfo", "");
+                    mounted.set(false);
+                }
+                if fail.get() && all.starts_with("btrfs subvolume create ") {
+                    return Err("this step failed".to_string());
+                }
+                Ok(Vec::new())
+            };
+            let run_it = |a: &[&str], stages: &[Stage]| {
+                let a = [&["--map", "vda=vdb", "--commit"], a].concat();
+                run_with(&l, &opts_of(&a), &s, stages, &step)
+            };
+            let (code, out, err) = run_it(
+                &["--through", "format"],
+                &[Stage::Partition, Stage::Assemble, Stage::Format],
+            );
+            if failing {
+                assert!(
+                    code == EXIT_FAILED && err.contains("format: this step failed"),
+                    "{out}{err}"
+                );
+            } else {
+                assert_eq!(code, EXIT_OK, "{out}{err}");
+                assert!(!mounted.get(), "{out}");
+            }
+            fail.set(false);
+            // Start again: close (bko-rescue's first, when something is
+            // open; its own end is r2rerun-1's matter), then a new
+            // partition stage over the disk.
+            let _ = run_it(&["--only", "close"], &[Stage::Close]);
+            let (code, out, err) = run_it(
+                &["--only", "partition", "--erase", "/dev/vdb"],
+                &[Stage::Partition],
+            );
+            assert_eq!(
+                code, EXIT_OK,
+                "format failed inside the btrfs: {failing}; Start again: {out}{err}"
+            );
+            assert!(!mounted.get(), "{failing}: the top level is still mounted");
+        }
+    }
 }

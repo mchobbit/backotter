@@ -10109,3 +10109,217 @@ fn audit_r2numbers2_an_ashift_9_pool_is_made_ashift_9_again() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// Audit r2rerun-1: close run again, or run when the failure came before
+/// mount, finds nothing mounted at the target.  Its first command there is a
+/// bare `umount --recursive`, which exits 1 ("not mounted", util-linux
+/// 2.41), so the stage ends before any closer; and a closer fails on what is
+/// closed already.  Ubuntu's ZFS root (rpool, bpool): the close stage run by
+/// sh, ending at its first failure as exec does, over a fake umount and a
+/// fake zpool.
+#[test]
+fn audit_r2rerun1_close_can_be_run_again() {
+    let t = crate::testutil::TempDir::new("close-again");
+    let d = t.path().display().to_string();
+    let (tmp, target) = (t.path().join("tmp"), format!("{d}/target"));
+    let b = built_from(&corpus_json("ubuntu26-zfs"), &["--target", &target]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let exe = std::env::current_exe().unwrap().display().to_string();
+    let script = format!(
+        "set -e\n{}",
+        text(b.stage(Stage::Close)).replace(&exe, "bko-holt-fake")
+    );
+    let (r, bp) = (
+        script.find("zpool export rpool").expect(&script),
+        script.find("zpool export bpool").expect(&script),
+    );
+    assert!(r < bp, "{script}");
+    let bin = fakes(
+        t.path(),
+        &[
+            (
+                "umount",
+                format!(
+                    r#"for at; do :; done
+[ -e {d}/mounted ] || {{ echo "umount: $at: not mounted." >&2; exit 1; }}
+rm {d}/mounted"#
+                ),
+            ),
+            (
+                "zpool",
+                format!(
+                    r#"for p; do :; done
+[ -e {d}/pool-$p ] || {{ echo "cannot open '$p': no such pool" >&2; exit 1; }}
+case $1 in
+export) [ ! -e {d}/busy-$p ] || {{ echo "cannot export '$p': pool is busy" >&2; exit 1; }}
+    rm {d}/pool-$p ;;
+esac"#
+                ),
+            ),
+            // For a close that asks first, or takes mounts off itself.
+            ("mountpoint", format!("[ -e {d}/mounted ]")),
+            ("findmnt", format!("[ -e {d}/mounted ]")),
+            (
+                "bko-holt-fake",
+                format!("[ \"$1\" != umount-tree ] || rm -f {d}/mounted"),
+            ),
+            ("zfs", String::new()),
+            ("udevadm", String::new()),
+            ("nsenter", String::new()),
+            ("sleep", String::new()),
+        ],
+    );
+    let close = || run_script(&script, &bin, t.path(), &tmp, None);
+    let there = |f: &str| t.path().join(f).exists();
+    let put = |f: &str| std::fs::write(t.path().join(f), "").unwrap();
+    // What the mount and assemble stages leave: MOUNTED or not, both pools.
+    let left = |mounted: bool| {
+        let _ = std::fs::remove_file(t.path().join("mounted"));
+        if mounted {
+            put("mounted");
+        }
+        put("pool-rpool");
+        put("pool-bpool");
+    };
+    let closed = || !there("mounted") && !there("pool-rpool") && !there("pool-bpool");
+
+    // Control: a close with nothing in its way passes.
+    left(true);
+    let o = close();
+    assert!(
+        o.status.success() && closed(),
+        "{}\n{script}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+
+    let mut broken = Vec::new();
+    let mut again = |what: &str| {
+        let o = close();
+        if !o.status.success() || !closed() {
+            broken.push(format!(
+                "{what}: {} (rpool imported: {}, bpool imported: {})",
+                String::from_utf8_lossy(&o.stderr).trim(),
+                there("pool-rpool"),
+                there("pool-bpool")
+            ));
+        }
+    };
+    // The format stage failed: the pools are there, nothing was mounted.
+    left(false);
+    again("close after a failed format");
+    // An export failed once, after the unmount: rpool's, then bpool's (rpool
+    // exported by then).
+    for pool in ["rpool", "bpool"] {
+        left(true);
+        put(&format!("busy-{pool}"));
+        let first = close();
+        let err = String::from_utf8_lossy(&first.stderr).into_owned();
+        assert!(
+            !first.status.success()
+                && err.contains(&format!("cannot export '{pool}': pool is busy"))
+                && !there("mounted"),
+            "{err}\n{script}"
+        );
+        std::fs::remove_file(t.path().join(format!("busy-{pool}"))).unwrap();
+        again(&format!("close again after {pool}'s export failed once"));
+    }
+    assert!(broken.is_empty(), "{}", broken.join("\n"));
+}
+
+/// Audit r2rerun-4: Try again and `--through` run the whole format stage
+/// again over what a failed or stopped attempt left.  The datasets it made
+/// are still there (the pool is assemble's), and a bare `zfs create` of one
+/// fails, "dataset already exists".  Ubuntu's ZFS root: the stage run by sh
+/// over a fake zfs (a list of datasets) whose create of one of them, past
+/// the first, fails once.
+#[test]
+fn audit_r2rerun4_a_failed_zfs_format_stage_can_be_run_again() {
+    let t = crate::testutil::TempDir::new("zfs-format-again");
+    let d = t.path().display().to_string();
+    let (tmp, target) = (t.path().join("tmp"), format!("{d}/target"));
+    let b = built_from(&corpus_json("ubuntu26-zfs"), &["--target", &target]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let exe = std::env::current_exe().unwrap().display().to_string();
+    let script = format!(
+        "set -e\n{}",
+        text(b.stage(Stage::Format))
+            .replace(&exe, "bko-holt-fake")
+            .replace(RUN_DIR, &format!("{d}/run"))
+    );
+    let var = "rpool/ROOT/ubuntu_atq8qv/var";
+    assert!(
+        script.matches("zfs create ").count() > 2 && script.contains(var),
+        "{script}"
+    );
+    let list = format!("{d}/datasets");
+    let bin = fakes(
+        t.path(),
+        &[
+            (
+                "zfs",
+                format!(
+                    r#"L={list}
+for ds; do :; done
+case $1 in
+create)
+    ! grep -qxF -- "$ds" $L || {{ echo "cannot create '$ds': dataset already exists" >&2; exit 1; }}
+    [ ! -e {d}/fail ] || [ "$ds" != {var} ] || {{ echo "cannot create '$ds': I/O error" >&2; exit 1; }}
+    echo "$ds" >>$L ;;
+list)
+    case $ds in
+    */* | rpool | bpool)
+        grep -qxF -- "$ds" $L || {{ echo "cannot open '$ds': dataset does not exist" >&2; exit 1; }}
+        echo "$ds" ;;
+    *) cat $L ;;
+    esac ;;
+destroy) awk -v d="$ds" '$0 != d && index($0, d "/") != 1' $L >$L.new && mv $L.new $L ;;
+esac"#
+                ),
+            ),
+            ("mkfs.fat", String::new()),
+            ("mkswap", String::new()),
+            ("udevadm", String::new()),
+            ("bko-holt-fake", String::new()),
+        ],
+    );
+    let format = || run_script(&script, &bin, t.path(), &tmp, None);
+    // What assemble leaves: the pools' own datasets.
+    let fresh = || std::fs::write(&list, "rpool\nbpool\n").unwrap();
+    let datasets = || {
+        let mut v: Vec<String> = std::fs::read_to_string(&list)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        v.sort();
+        v
+    };
+
+    // Control: an attempt that nothing interrupts passes.
+    fresh();
+    let clean = format();
+    assert!(
+        clean.status.success(),
+        "{}\n{script}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    let want = datasets();
+
+    fresh();
+    std::fs::write(t.path().join("fail"), "").unwrap();
+    let first = format();
+    let err = String::from_utf8_lossy(&first.stderr).into_owned();
+    assert!(
+        !first.status.success() && err.contains(&format!("cannot create '{var}': I/O error")),
+        "{err}\n{script}"
+    );
+    assert!(datasets().len() > 2, "some were made: {:?}", datasets());
+    std::fs::remove_file(t.path().join("fail")).unwrap();
+    let again = format();
+    assert!(
+        again.status.success(),
+        "the format stage run again fails: {}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    assert_eq!(datasets(), want);
+}

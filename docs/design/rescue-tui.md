@@ -649,6 +649,13 @@ screen: the type system says so.
     wiped again at that run's `keys_done`.  A Review fix after the wipe
     starts again from the password, and so does Disks from "the disks
     changed" (review of 2026-12-10).  `h/` (the LUKS2 headers) stays.
+    The review's answers (approved 2026-12-10 by the user, all built):
+    `--wipe-secret` is accepted; the repository password and the sftp key
+    are wiped with the passphrases, and a restart through Review asks for
+    them again; the refusal after a failed close and the fill/fill-lv
+    resume guard stay; full isolation from a hostile restored system is
+    out of scope (holt-json.md's open question 25, "What the review of the
+    wipe kept").
   - The RAM directory: `/run/bko-rescue` on Linux, `/var/run/bko-rescue` on
     the BSDs and illumos (OpenBSD's `/var` is an mfs, per its checks.sh;
     *Check* the others), and on Haiku ui.md's open question 4.

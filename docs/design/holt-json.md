@@ -6699,14 +6699,18 @@ Built 2026-12-07 (RT10N_FIX).
     before the boot stage starts; its timing approved 2026-12-10 by the
     user: right after the boot stage's key steps (they need the keys), before
     anything runs from the restored system; built 2026-12-10, "What open
-    question 25's wipe built" below; full isolation stays open, no design
-    yet).  Principle 8: the boot stage's
+    question 25's wipe built" below; the review of 2026-12-10's answers
+    approved 2026-12-10 by the user, "What the review of the wipe kept"
+    below; full isolation from a hostile restored system out of scope,
+    approved 2026-12-10 by the user).  Principle 8: the boot stage's
     chroot, with the host's `/dev` and `/run` in it, gives a hostile
     backup root on the rescue host.  To decide: whether the restored
     system's programs could run in something narrower (a mount namespace
     with only the target disks' device nodes and no host `/run`, a
     container, a VM), on which platforms, and what that costs the families
-    that need the host's devices today.  Not started.
+    that need the host's devices today.  Not started, and out of scope
+    (approved 2026-12-10 by the user): the wipe below is what bko does
+    against a hostile restored system.
     **What open question 25's wipe built** (2026-12-10):
     - The boot stage's commands are split: its first note, the *key
       steps* (`Cmd::key_step`: the restored key files' LUKS keyslots and
@@ -6763,6 +6767,20 @@ Built 2026-12-07 (RT10N_FIX).
       still names in `key_needed`/`kept_header_key_needed` (bko-holt's
       marker gone), typed once; Review's fixes go back to the password.
       The LUKS2 headers fetched (`h/`) are kept: no secret.
+    **What the review of the wipe kept** (approved 2026-12-10 by the
+    user; all of it built 2026-12-10, nothing left to build):
+    - `--wipe-secret FILE` as above is accepted.
+    - bko-rescue wipes the repository password (`password`) and the sftp
+      key (`ssh-key`) at the wipe too, beside the passphrases (built:
+      `sys::secret_files`, 2c996dca); a restart through Review after it
+      asks for them again.
+    - The refusal after a failed close stays as built: after the wipe,
+      Try again refuses a status that names a stage before boot
+      (restore.rs, `wiped_no_next`).
+    - The fill/fill-lv resume guard stays as built (target.rs's record
+      guard, "Telling fill from fill-lv on a resume").
+    - Full isolation from a hostile restored system (the first paragraph
+      above) is out of scope.
 26. **A wrong clock and the restore logs** (from open question 20's
     review, 2026-12-07; answered: approved 2026-12-07 by the user, the recommendation; built 2026-12-07, 9fb733ea, "rescue: a restore log under a wrong clock removes none (open question 26)", review fixes 67bf0283: "What a wrong clock and the restore logs built").  bko-rescue names each restore log by the
     clock (`time::stamp_z`) and, after it copies one into the machine's

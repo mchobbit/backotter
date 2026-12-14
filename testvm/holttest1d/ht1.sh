@@ -4489,9 +4489,11 @@ phase_verify() {
     [[ -z $ROLOG ]] || rolog_judge_src
 # t2-only-end
     # SteamOS: what the restored /etc overlays' origins named before the first
-    # boot, which the restored system may have changed by its dump.
+    # boot, which the restored system may have changed by its dump, and what
+    # the source's did on its disk, which it may have changed after its dump.
     local preboot=()
     ! steamos_is || [[ ! -s $R/logs/restored-steamos-origins.json ]] || preboot=(--steamos-preboot "$R/logs/restored-steamos-origins.json")
+    ! steamos_is || [[ ! -s $R/logs/source-steamos-origins.json ]] || preboot+=(--steamos-source "$R/logs/source-steamos-origins.json")
     # (--reformat first: --degraded has to come right before the dumps.)
     if python3 "$HERE/judge.py" "${REFORMAT[@]}" "${preboot[@]}" "${how[@]}" "$jsrc" "$R/dumps/dst.json" > "$R/logs/judge.txt" 2>&1; then
         ok "the dumps agree ($(tail -1 "$R/logs/judge.txt"))"

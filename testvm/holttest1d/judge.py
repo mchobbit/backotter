@@ -4,7 +4,7 @@ copy's after it booted.  Prints one DIFF line per field that differs, and
 exits 1 if any field outside IGNORED differs.
 
 Usage: judge.py [--expect] [--new-uuids] [--removable] [--nvram-kept] [--disk-ports] [--reformat MOUNT=TYPE]...
-                [--steamos-preboot DST-ORIGINS.json]
+                [--steamos-preboot DST-ORIGINS.json] [--steamos-source SRC-ORIGINS.json]
                 [--grow BYTES | --fit BYTES [--fit-pct PCT | --fit-lv] | --degraded] SRC.json DST.json
        judge.py fs FSMETA.py SRC-META.json DST-META.json [--no-atime] [--new-uuids] [--reformat MOUNT=TYPE]...
                [--swap-files-of SRC.json] [--tinyhat-booted [--tinyhat-grow]] [--tinyhat-dump SRC.json]
@@ -128,7 +128,15 @@ BackShot2's option sweep (B9) adds what each of load's flags changes on purpose:
                the source's dump paired and the restored one's doesn't, or
                pairs with another lower file, is the restored system's own
                doing (cupsd rotating a file) when that record has it, naming
-               its own lower file (steamos_dump_judge)
+               its own lower file, and a replaced file can look so (at most
+               STEAMOS_CHANGED_MAX of them, never all: steamos_dump_judge)
+--steamos-source SRC-ORIGINS.json
+               (dump form, with --steamos-preboot) steamos-origins' record of
+               the source's disk, made after its shutdown: such an entry that
+               the source itself changed after its dump (this record has no
+               origin there, or another than the dump's) is excused when the
+               restored tree's record is the same there.  A record of either
+               option that is missing or can't be read excuses nothing
 --nvram-kept   tier 2's boots shared one NVRAM with the rescuer: the firmware's
                own boot entries (no HD() path: its disks, network, shell), the
                entries on a disk the machine doesn't have (the rescuer's own:
@@ -150,6 +158,7 @@ so the list can't grow without anyone seeing it.
 
 import base64
 import copy
+import functools
 import hashlib
 import json
 import re
@@ -1240,6 +1249,7 @@ def steamos_missing(before):
     return out + [name for r, name in STEAMOS_GLOBS if not any(re.search(r, p) and m.get("type") == "file" for p, m in before.items())]
 
 
+@functools.cache
 def bs1_manifest():
     """BackShot1's bs1-manifest as a module (testvm/realworld/backshot1/, a
     script with no .py): its overlay origin marks and their rules, which
@@ -1347,20 +1357,70 @@ def steamos_origins_judge(before, after, so, do):
     return bad, ok
 
 
-def steamos_preboot_right(preboot, path):
-    """Whether PREBOOT, steamos_origins' record of the restored tree before its
-    first boot (None: not given), has PATH (a dump's etc_origins path, or its
-    "hex:" form) below the booted slot's /etc upper with an origin that names
-    its own lower file there."""
+# Why a restored dump may have left a copied-up entry unpaired (holt's
+# ovlorigin.rs, Why::code) once the running system put another file in its
+# place: the new file came with another file's origin, or one whose lower
+# file or path isn't there.  The other codes (lookup-failed, other-uuid,
+# other-flags, not-ovl-fb) are a lower that can't be read or isn't the one
+# the origin names, or a damaged origin: no file's replacement gives them.
+STEAMOS_REPLACED_WHY = ("other-file", "no-lower-file", "other-type", "no-lower-path")
+# How many of the booted slot's paired entries the restored system may have
+# changed between its boot and its dump.  Three: the files cupsd rotates that
+# the guest's dump pairs (cups/classes.conf, printers.conf and
+# subscriptions.conf.O, of 17 entries; most others are directories, which
+# nothing replaces).  More is an overlay or a dump gone wrong.
+STEAMOS_CHANGED_MAX = 3
+
+
+def steamos_record(path):
+    """steamos-origins' record at PATH; None, said in a line, when it is
+    missing or isn't one (it then excuses nothing)."""
+    try:
+        rec = load_json(path)
+        if isinstance(rec, dict):
+            return rec
+        why = "not a JSON object"
+    except (OSError, ValueError, EOFError) as e:
+        why = str(e)
+    print(f"no record of the /etc overlays' origins, so it excuses nothing: {path}: {why}")
+    return None
+
+
+def steamos_record_row(rec, path=None):
+    """[origin in hex, its mark] in REC (steamos_origins' record, or None) of
+    PATH (a dump's etc_origins path, or its "hex:" form) below the booted
+    slot's /etc upper, or of that upper root itself; None when REC has none."""
     import os
-    bm = bs1_manifest()
-    if path.startswith("hex:"):
+    top = next(iter(bs1_manifest().STEAMOS_UPPER_ROOTS))
+    if path is not None and path.startswith("hex:"):
         path = os.fsdecode(bytes.fromhex(path[len("hex:"):]))
-    v = (preboot or {}).get(f"{next(iter(bm.STEAMOS_UPPER_ROOTS))}/{path}")
-    return isinstance(v, list) and len(v) == 2 and bool(v[0]) and v[1] in bm.OVL_LOWER_MARKS
+    return (rec or {}).get(top if path is None else f"{top}/{path}")
 
 
-def steamos_dump_judge(src, dst, preboot=None):
+def steamos_names_lower(row):
+    """Whether ROW (steamos_record_row's) has an origin that names its own lower file."""
+    return isinstance(row, list) and len(row) == 2 and bool(row[0]) and row[1] in bs1_manifest().OVL_LOWER_MARKS
+
+
+def steamos_stale(pairs, disk, preboot):
+    """Those of PAIRS ({path: origin}, the source's dump's for the booted
+    slot) that the source changed after its dump and the restore has as the
+    source's disk had them: DISK (steamos_origins' record of the source's
+    disk after its shutdown) has no origin there, or another, and PREBOOT
+    (the restored tree's before its first boot) has the same row, or none,
+    too.  Nothing unless both records can tell "no origin" from "not read":
+    each has the upper root's origin, naming its lower /etc, and DISK has at
+    least one pair as the dump does (so it is of that slot)."""
+    if not all(steamos_names_lower(steamos_record_row(r)) for r in (disk, preboot)):
+        return set()
+    rows = {p: steamos_record_row(disk, p) for p, o in pairs.items() if o}
+    has = {p: r[0] for p, r in rows.items() if isinstance(r, list) and len(r) == 2}
+    if not any(has[p] == pairs[p] for p in has):
+        return set()
+    return {p for p, r in rows.items() if (r is None or p in has and has[p] != pairs[p]) and r == steamos_record_row(preboot, p)}
+
+
+def steamos_dump_judge(src, dst, preboot=None, disk=None):
     """(bad, notes): the two dumps' boot.steamos fields that can't be the
     same, judged and taken out of both, the rest left for the comparison of
     every field:
@@ -1372,9 +1432,14 @@ def steamos_dump_judge(src, dst, preboot=None):
         the restore made anew (judge.py fs judges what each names); the paths
         and their lower paths must be the source's, but for entries the
         booted slot copied up after the source's dump, and for paired ones of
-        the booted slot that are gone or replaced in the restored dump, made
-        after the restored system booted, where PREBOOT (the restored tree's
-        origins before that boot) has them right (steamos_preboot_right);
+        the booted slot that are gone or replaced in the restored dump (left
+        unpaired there only for a STEAMOS_REPLACED_WHY):
+          - that the source changed after its dump, by DISK, its disk's
+            origins after its shutdown, and PREBOOT, the restored tree's
+            before its first boot (steamos_stale);
+          - that the restored system changed between its boot and its dump:
+            PREBOOT has them naming their own lower file.  At most
+            STEAMOS_CHANGED_MAX entries may have changed so, and not all;
       - when the dump's walk started, and compsize's sizes (how the kernel's
         zstd and the extents fell out as load wrote the rootfs, whose files
         judge.py fs compares)."""
@@ -1413,16 +1478,32 @@ def steamos_dump_judge(src, dst, preboot=None):
         if not all(isinstance(x, list) for x in (la, lb, ua, ub)):
             continue
         pa, pb = paths(la, "lower"), paths(lb, "lower")
-        since = [p for p in sorted(pa) if pa[p] != pb.get(p) and name == me == d.get("self") and steamos_preboot_right(preboot, p)]
+        na, nb = paths(ua, "why"), paths(ub, "why")
+        changed = [p for p in sorted(pa) if pa[p] != pb.get(p)]
+        stale, since = [], []
+        if name == me == d.get("self"):
+            found = steamos_stale(paths(la, "origin"), disk, preboot)
+            may = [p for p in changed if p not in nb or nb[p] in STEAMOS_REPLACED_WHY]
+            stale = [p for p in may if p in found]
+            since = [p for p in may if p not in found and steamos_names_lower(steamos_record_row(preboot, p))]
+            # (The stale ones aside: the disks' records show those.)
+            n, of = len(changed) - len(stale), len(pa) - len(stale)
+            if since and (n > STEAMOS_CHANGED_MAX or n == of):
+                bad.append(f"slot {name}: {n} of {of} paired /etc entries gone or replaced, more than the restored system's own doing "
+                           f"(at most {STEAMOS_CHANGED_MAX}, and not all)")
+                since = []
+        if stale:
+            notes.append(f"slot {name}: {len(stale)} paired /etc entries the source changed after its dump (its disk's record), "
+                         f"restored as its disk had them: {', '.join(stale)}")
         if since:
             notes.append(f"slot {name}: {len(since)} paired /etc entries restored right (the record before the restored disk's first boot), "
-                         f"gone or replaced since by the restored system: {', '.join(since[:6])}")
-        for p in sorted(set(pa) - set(since)):
+                         f"gone or replaced since by the restored system: {', '.join(since)}")
+        for p in sorted(set(pa) - set(since) - set(stale)):
             if p not in pb:
-                bad.append(f"slot {name}: /etc's copied-up {p} was paired with its lower file on the source, and isn't restored")
+                bad.append(f"slot {name}: /etc's copied-up {p} was paired with its lower file on the source, and isn't restored"
+                           + (f" (it has an origin there, unpaired: {nb[p]})" if p in nb else ""))
             elif pa[p] != pb[p]:
                 bad.append(f"slot {name}: /etc's copied-up {p}: its lower file {pa[p]} -> {pb[p]}")
-        na, nb = paths(ua, "why"), paths(ub, "why")
         new = sorted((set(pb) | set(nb)) - set(pa) - set(na))
         if new and name == me:
             notes.append(f"slot {name}: {len(new)} /etc entries copied up since the source's dump: {', '.join(new[:6])}")
@@ -1430,7 +1511,7 @@ def steamos_dump_judge(src, dst, preboot=None):
             bad.append(f"slot {name}: {len(new)} /etc entries with an origin the source's dump hadn't, and it hasn't booted since: {', '.join(new[:6])}")
         for p in sorted(set(na) - set(nb)):
             bad.append(f"slot {name}: /etc's copied-up {p} had an origin with no pair on the source ({na[p]}), and is {'paired' if p in pb else 'gone'} restored")
-        notes.append(f"slot {name}: {len(pa) - len(since)} /etc origins paired with the source's lower files, as restored")
+        notes.append(f"slot {name}: {len(pa) - len(since) - len(stale)} /etc origins paired with the source's lower files, as restored")
         for x in (a, b):
             for k in ("etc_origins", "etc_origins_seen_unpaired", "etc_origins_unpaired"):
                 x.pop(k, None)
@@ -4874,15 +4955,17 @@ def main():
     grow, fit, pct, plan_only = 0, None, None, None
     flags = set()
     reforms = []
-    preboot = None
-    while sys.argv[1] in ("--steamos-preboot", "--expect", "--new-uuids", "--removable", "--nvram-kept", "--disk-ports", "--grow", "--fit", "--fit-pct", "--fit-plan", "--reformat", "--fit-lv"):
+    preboot = disk = None
+    while sys.argv[1] in ("--steamos-preboot", "--steamos-source", "--expect", "--new-uuids", "--removable", "--nvram-kept", "--disk-ports", "--grow", "--fit", "--fit-pct", "--fit-plan", "--reformat", "--fit-lv"):
         if sys.argv[1] in ("--expect", "--new-uuids", "--removable", "--nvram-kept", "--disk-ports", "--fit-lv"):
             flags.add(sys.argv.pop(1))
             continue
         if sys.argv[1] == "--reformat":
             reforms += reformat_args(sys.argv[1:3])
         elif sys.argv[1] == "--steamos-preboot":
-            preboot = load_json(sys.argv[2])
+            preboot = steamos_record(sys.argv[2])
+        elif sys.argv[1] == "--steamos-source":
+            disk = steamos_record(sys.argv[2])
         elif sys.argv[1] == "--grow":
             grow = int(sys.argv[2])
         elif sys.argv[1] == "--fit":
@@ -4913,7 +4996,7 @@ def main():
         src, dst = dm_by_name(src), dm_by_name(dst)
         print(f"device-mapper devices compared by name: their dm-N differ ({', '.join(f'{v} {k}' for k, v in sorted(ns.items()) if nd.get(k) != v)} on the source)")
     tu_bad, tu_notes = transactional_judge(src, dst)
-    so_bad, so_notes = steamos_dump_judge(src, dst, preboot)
+    so_bad, so_notes = steamos_dump_judge(src, dst, preboot, disk)
     rf_bad, rf_notes = reformat_expect(src, dst, reforms) if reforms else ([], [])
     made_src, made_uuid_src = lvcreate_made(src)
     made_dst, made_uuid_dst = lvcreate_made(dst)

@@ -7036,14 +7036,20 @@ class SteamOsDumps(unittest.TestCase):
         return {"boot": {"steamos": {"self": "B", "other": "A", "slots": [slot("A"), slot("B")],
                                      "esp": {"confs": {"A": conf("A", "2", "1"), "B": conf("B", str(n), str(n))}}}}}
 
-    def judge(self, change=lambda b: None, preboot=None):
+    def judge(self, change=lambda b: None, preboot=None, disk=None, both=lambda s: None):
+        """BOTH changes both dumps, CHANGE the restored one; PREBOOT and DISK: the records, a str as the file's text, "" for no file."""
         a, b = self.dump(), self.dump(True)
+        both(a["boot"]["steamos"])
+        both(b["boot"]["steamos"])
         change(b["boot"]["steamos"])
         with tempfile.TemporaryDirectory() as t:
-            for n, d in (("a", a), ("b", b), ("o", preboot)):
-                with open(os.path.join(t, n), "w") as f:
-                    json.dump(d, f)
-            flag = ["--steamos-preboot", os.path.join(t, "o")] if preboot is not None else []
+            flag = []
+            for n, d in (("a", a), ("b", b), ("--steamos-preboot", preboot), ("--steamos-source", disk)):
+                if n.startswith("--") and d is not None:
+                    flag += [n, os.path.join(t, n)]
+                if d is not None and d != "":
+                    with open(os.path.join(t, n), "w") as f:
+                        f.write(d if isinstance(d, str) else json.dumps(d))
             r = subprocess.run([sys.executable, "-I", JUDGE, *flag, os.path.join(t, "a"), os.path.join(t, "b")], capture_output=True, text=True)
         return r.returncode, r.stdout + r.stderr
 
@@ -7100,7 +7106,7 @@ class SteamOsDumps(unittest.TestCase):
 
         def unpaired(s):
             gone(1)(s)
-            s["slots"][1]["etc_origins_seen_unpaired"].append({"path": "cups", "why": "other"})
+            s["slots"][1]["etc_origins_seen_unpaired"].append({"path": "cups", "why": "other-file"})
 
         def lower(s):
             s["slots"][1]["etc_origins"][0]["lower"] = "x"
@@ -7125,10 +7131,150 @@ class SteamOsDumps(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("DIFF steamos: slot A: /etc's copied-up cups was paired with its lower file on the source, and isn't restored", out)
         # One right, one not: the other is still a DIFF.
-        rc, out = self.judge(lambda s: s["slots"][1].update(etc_origins=[]), {own + "/cups": ["00fb", "lower"]})
+        def two(s):
+            gone(1)(s)
+            s["slots"][1]["etc_origins"][0]["lower"] = "x"
+        rc, out = self.judge(two, {own + "/cups": ["00fb", "lower"]}, both=self.more(1))
         self.assertEqual(rc, 1, out)
         self.assertIn("DIFF steamos: slot B: /etc's copied-up machine-id", out)
         self.assertNotIn("copied-up cups", out)
+
+    @staticmethod
+    def more(n):
+        """N more paired entries in slot B, e0 and on."""
+        def f(s):
+            s["slots"][1]["etc_origins"] += [{"path": f"e{i}", "lower": f"e{i}", "origin": f"00fbe{i}"} for i in range(n)]
+        return f
+
+    @staticmethod
+    def without(*names, why=None):
+        """The restored dump's slot B without those entries, or with them unpaired for WHY."""
+        def f(s):
+            b = s["slots"][1]
+            b["etc_origins"] = [e for e in b["etc_origins"] if e["path"] not in names]
+            if why:
+                b["etc_origins_seen_unpaired"] += [{"path": n, "why": why} for n in names]
+        return f
+
+    def test_why_a_changed_entry_is_unpaired(self):
+        """Only a reason that another file in its place gives excuses a paired entry the restored dump left
+        unpaired; the codes are holt's (ovlorigin.rs, Why::code)."""
+        right = {f"{SOS_UP[0]}/cups": ["00fb", "lower"]}
+        with open(os.path.join(HERE, "../../holt/src/ovlorigin.rs")) as f:
+            s = f.read()
+        s = s[s.index("pub const fn code(self)"):]
+        codes = set(re.findall(r'Self::\w+ => "([a-z-]+)"', s[:s.index("\n    }\n")]))
+        fine = {"other-file", "no-lower-file", "other-type", "no-lower-path"}
+        self.assertEqual(codes - fine, {"lookup-failed", "other-uuid", "other-flags", "not-ovl-fb"})
+        self.assertLess(fine, codes)
+        for why in sorted(codes | {"new-code"}):
+            rc, out = self.judge(self.without("cups", why=why), right)
+            self.assertEqual(rc, 0 if why in fine else 1, (why, out))
+            self.assertIn("slot B: 1 paired /etc entries restored right" if why in fine else
+                          f"DIFF steamos: slot B: /etc's copied-up cups was paired with its lower file on the source, and isn't restored "
+                          f"(it has an origin there, unpaired: {why})", out)
+
+    def test_how_many_the_restored_system_may_change(self):
+        """Three of the slot's paired entries, and never all of them."""
+        names = [f"e{i}" for i in range(6)]
+        right = {f"{SOS_UP[0]}/{p}": ["00fb", "lower"] for p in ["cups", "machine-id"] + names}
+        for n, gone, want in ((6, names[:3], 0), (6, names[:4], 1), (6, names + ["cups", "machine-id"], 1),
+                              (1, ["cups", "e0"], 0), (1, ["cups", "e0", "machine-id"], 1), (0, ["cups", "machine-id"], 1)):
+            rc, out = self.judge(self.without(*gone), right, both=self.more(n))
+            self.assertEqual(rc, want, (n, gone, out))
+            self.assertEqual(out.count("DIFF steamos: slot B: /etc's copied-up"), len(gone) if want else 0, out)
+            self.assertIn(f"DIFF steamos: slot B: {len(gone)} of {n + 2} paired /etc entries gone or replaced, more than" if want else
+                          f"slot B: {len(gone)} paired /etc entries restored right", out)
+        # One that isn't right counts too.
+        rc, out = self.judge(self.without(*names[:4]), {p: v for p, v in right.items() if not p.endswith("/e0")}, both=self.more(6))
+        self.assertEqual((rc, out.count("DIFF steamos: slot B: /etc's copied-up")), (1, 4), out)
+
+    def records(self, **disk):
+        """(preboot, disk), both as slot B's dump pairs but for cups, which neither has; DISK: more of both."""
+        own = SOS_UP[0]
+        src = {own: ["00fb99", "lower"], own + "/machine-id": ["00fb11", "lower"]}
+        dst = {own: ["00fb98", "lower"], own + "/machine-id": ["00fb21", "lower"]}
+        more = {f"{own}/{p}": v for p, v in disk.items()}
+        return dst | more, src | more
+
+    def test_an_entry_the_source_changed_after_its_dump(self):
+        """A paired entry of the booted slot that the source's disk no longer has as its dump did, and the restored
+        disk has as the source's: a counted note, whatever the restored dump has there."""
+        def lower(s):
+            s["slots"][1]["etc_origins"][0]["lower"] = "x"
+        note = ("slot B: 1 paired /etc entries the source changed after its dump (its disk's record), "
+                "restored as its disk had them: cups;")
+        for change in (self.without("cups"), self.without("cups", why="other-file"), lower):
+            for rows in ({}, {"cups": ["00fb77", "unknown"]}):
+                pre, disk = self.records(**rows)
+                rc, out = self.judge(change, pre, disk)
+                self.assertEqual(rc, 0, (rows, out))
+                self.assertIn(note, out)
+                self.assertIn("slot B: 1 /etc origins paired with the source's lower files, as restored", out)
+                self.assertNotIn("restored right", out)
+        pre, disk = self.records()
+        cups, root = SOS_UP[0] + "/cups", SOS_UP[0]
+        for p, d, why in (
+                (pre, disk | {cups: ["00fb10", "lower"]}, "the source's disk still has the dump's pair"),
+                (pre | {cups: ["00fb10", "other"]}, disk | {cups: ["00fb10", "other"]}, "the dump's value, whatever it names"),
+                (pre, disk | {cups: ["00fb77", "unknown"]}, "the restored disk lacks the source's"),
+                (pre | {cups: ["00fb77", "unknown"]}, disk, "the restored disk has one the source's hasn't"),
+                (pre | {cups: ["00fb78", "unknown"]}, disk | {cups: ["00fb77", "unknown"]}, "another value restored"),
+                (pre | {cups: "x"}, disk | {cups: "x"}, "no row"),
+                (pre, None, "no option"), (None, disk, "no restored record"),
+                (pre, "", "no file"), ("", disk, "no restored file"), (pre, "{", "cut short"), ("{", disk, "a cut restored one"),
+                (pre, [], "not a record"), (pre, {}, "an empty record"), ({}, disk, "an empty restored record"),
+                (pre, {root: disk[root]}, "a record that has none of the dump's pairs"),
+                (pre, disk | {root: ["", "none"]}, "an upper root with no origin"),
+                (pre | {root: ["00fb98", "unknown"]}, disk, "a restored upper root that names nothing")):
+            rc, out = self.judge(self.without("cups"), p, d)
+            self.assertEqual(rc, 1, (why, out))
+            self.assertIn("DIFF steamos: slot B: /etc's copied-up cups was paired with its lower file on the source, and isn't restored", out, why)
+            self.assertNotIn("after its dump", out)
+            self.assertNotIn("Traceback", out)
+        # A reason no replaced file gives.
+        rc, out = self.judge(self.without("cups", why="lookup-failed"), pre, disk)
+        self.assertEqual(rc, 1, out)
+        # The other slot, whose upper no boot has changed.
+        def other(s):
+            s["slots"][0]["etc_origins"] = s["slots"][0]["etc_origins"][1:]
+        top = SOS_UP[1]
+        rc, out = self.judge(other, pre | {top: ["00fb", "lower"]}, disk | {top: ["00fb", "lower"], cups: ["00fb10", "lower"]})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF steamos: slot A: /etc's copied-up cups was paired", out)
+
+    def test_changed_before_and_after_the_restore(self):
+        """The source's own changes don't count among the restored system's, nor save it from having changed all."""
+        own = SOS_UP[0]
+        pre, disk = self.records()
+        rc, out = self.judge(self.without("cups", "e0", "e1", "e2"), pre | {f"{own}/e{i}": [f"00fbf{i}", "lower"] for i in range(4)},
+                             disk | {f"{own}/e{i}": [f"00fbe{i}", "lower"] for i in range(4)}, both=self.more(4))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("as its disk had them: cups;", out)
+        self.assertIn("since by the restored system: e0, e1, e2;", out)
+        self.assertIn("slot B: 2 /etc origins paired", out)
+        rc, out = self.judge(self.without("cups", "machine-id"), pre, disk)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF steamos: slot B: 1 of 1 paired /etc entries gone or replaced", out)
+        self.assertNotIn("copied-up cups", out)
+
+    def test_ht1_gives_both_records(self):
+        with open(os.path.join(HERE, "ht1.sh")) as f:
+            s = f.read()
+        a = s.index("    local preboot=()\n")
+        part = s[a:s.index("    # (--reformat first", a)]
+        self.assertIn('judge.py" "${REFORMAT[@]}" "${preboot[@]}" "${how[@]}" "$jsrc"', s[a:a + 1500])
+        for is_, have, want in (("true", ("source", "restored"), ["--steamos-preboot", "restored", "--steamos-source", "source"]),
+                                ("true", ("source",), ["--steamos-source", "source"]), ("true", (), []), ("false", ("source", "restored"), [])):
+            with tempfile.TemporaryDirectory() as t:
+                os.mkdir(os.path.join(t, "logs"))
+                for w in have:
+                    with open(os.path.join(t, "logs", f"{w}-steamos-origins.json"), "w") as f:
+                        f.write("{}")
+                r = subprocess.run(["bash", "-euc", f'steamos_is() {{ {is_}; }}\nR=$1\nf() {{\n{part}\nprintf "%s\\n" "${{preboot[@]}}"; }}\nf', "_", t],
+                                   capture_output=True, text=True)
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+                self.assertEqual([x.replace(t + "/logs/", "").replace("-steamos-origins.json", "") for x in r.stdout.split()], want)
 
 
 class SteamOsBoot(unittest.TestCase):

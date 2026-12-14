@@ -440,7 +440,15 @@ boot records (`SteamOS/conf/A.conf`, `B.conf`) choose: B, then A when asked.
   entry of the booted slot that the source's dump paired, gone or replaced in
   the restored one, is a counted note when `restored-steamos-origins.json`
   (made before that boot; `--steamos-preboot`) has it naming its own lower
-  file, and a DIFF otherwise.
+  file, and a DIFF otherwise: also when the restored dump left it unpaired
+  for a reason no replaced file gives (`STEAMOS_REPLACED_WHY`), and when more
+  than 3 of the slot's paired entries changed (`STEAMOS_CHANGED_MAX`: the
+  files cupsd rotates), or all.  The source runs on after its dump too: an
+  entry it changed before its shutdown, so that `source-steamos-origins.json`
+  (made from its disk; `--steamos-source`) has no origin there or another than
+  the dump's, is a counted note when `restored-steamos-origins.json` has the
+  same there (s7a: cupsd rotated `cups/subscriptions.conf.O`).  `judge.py fs`
+  holds the files themselves to the source's disk either way.
 - **Room.**  D 16, MEM 4, from the first run's peaks (s7a on Chopin: 14.2 GiB
   of RAM disk, 2.5 GiB anon).  Only Chopin
   and Cinqcent have the guest, and the archivers mustn't preallocate on

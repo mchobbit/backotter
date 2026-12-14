@@ -512,6 +512,8 @@ step "booting the installer: Anaconda installs onto $DISK and reboots into AlmaL
 sync
 mount -o remount,ro "$DRIVE_MNT" 2>/dev/null || echo "(the drive at $DRIVE_MNT stays read-write: something has a file open for writing)"
 echo BKO-ALMA-KEXEC
-# A moment for this output to reach the caller over SSH.
-setsid bash -c "sleep 3; $(declare -f kexec); kexec exec" </dev/null >/dev/null 2>&1 &
+# A moment for this output to reach the caller over SSH; if the reboot into
+# it fails, the child unloads it, or a later plain reboot of the rescue would
+# boot the installer and erase the disk.
+setsid bash -c "sleep 3; $(declare -f kexec); kexec exec || kexec unload" </dev/null >/dev/null 2>&1 &
 exit 0

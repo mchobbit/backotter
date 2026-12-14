@@ -1491,9 +1491,12 @@ in the kickstart and in `%post`; their own rehearsal passed on 2026-12-14
 g3 by itself, so `backshot1 reboot` has no chance to set it, and at "stick"
 g3 would end in its rescue system. The kexec doesn't pass through the
 firmware or the stick's GRUB, so the switch doesn't disturb it; it counts at
-the installer's restart. There is no driver step that sets it without a
-restart: `bs1-stick-switch internal` is run by hand, below. A forgotten
-switch costs nothing but time: g3 comes up in the rescue system, and
+the installer's restart. In the run below `bs1-stick-switch internal` was run
+by hand; since then `backshot1 bootstrap --kexec` sets it, deletes a BootNext
+still pending, and follows the hand-over, and `backshot1 wait-install` waits
+for the installed system and reads `RESULT`. BackShot1All's row `bs-centos`
+runs these two (docs/design/bs1-all.md); they haven't run on a machine yet. A
+forgotten switch costs nothing but time: g3 comes up in the rescue system, and
 `backshot1 --on g3 reboot` sets it and starts CentOS.
 
 **No `bs1-efi oneshot` is needed**, unlike for Nobara. Once the stick has

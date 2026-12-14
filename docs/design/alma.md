@@ -479,6 +479,8 @@ bash /mnt/bs1-backup/backshot1/alma/alma-bootstrap.sh S7XMNF0Y787118 \
 - The script prints `BKO-ALMA-KEXEC`, then SSH drops.
 - No SSH while Anaconda installs. Watch the screen, or read the drive's
   `install-<time>/` afterwards.
+- BackShot1All's row `bs-alma` (g3) does this by `backshot1 bootstrap
+  --kexec` and `wait-install` (docs/design/bs1-all.md); not run yet.
 - It reboots into AlmaLinux. That first boot needs the passphrase typed
   (Plymouth), as does every boot until bs1-adopt sets up family S.
 

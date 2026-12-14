@@ -2632,15 +2632,15 @@ machine.  By hand, once, before the import:
 5. Then the import (below), then `bs1-all check` until it lists nothing
    missing, `dry-run`, the tools dir, `start`.
 
-**The lanes** (`bs1-all dry-run` on 2026-12-14, rows.json `b5bc0ba1e69d`):
+**The lanes** (`bs1-all dry-run` on 2026-12-14, rows.json `dfb2d365e498`):
 
 | lane | rows | est. | what |
 |---|---|---|---|
 | x13 | 12 | 441 min | 10 library (Vanilla and KaOS attended), Kubuntu and pearOS bootstraps |
 | a100 | 35 | 955 min | all library, the old runs from mybig512 (3 attended first) |
-| g3 | 9 | 525 min | TUXEDO's library run and 8 bootstraps |
+| g3 | 10 | 575 min | TUXEDO's library run and 9 bootstraps |
 
-14 rows are `waiting` and skipped: 11 whose OS branch isn't merged, RHEL,
+13 rows are `waiting` and skipped: 10 whose OS branch isn't merged, RHEL,
 SteamOS (its OOBE) and FreeBSD (its own lane).  Typed waits aren't in the
 minutes.  Attended rows come first in each lane ("Attended runs go first").
 
@@ -2684,7 +2684,7 @@ minutes.  Attended rows come first in each lane ("Attended runs go first").
   its stick in one of its own ports (never a hub), no other USB stick,
   nobody else's session on them; the controller on power (Bigfoot's UPS).  Then they type a
   passphrase when a push asks (an old library run's is mybig512's, a
-  bootstrap's the testbed's own; about 7 on a100, 7 on x13 and 5 on g3), and
+  bootstrap's the testbed's own; about 7 on a100, 8 on x13 and 7 on g3), and
   boot a stick (F12; g3: Esc as the stick leaves) when a lane shows no
   system.
 
@@ -2703,7 +2703,10 @@ and `logs/`.  The journal is one line per step: time, lane, row, step,
 status (`START`, `OK`, `FAIL`, `PARKED`, `WAIT-USER`, `NEED-PASSPHRASE`,
 `CONTINUE`, `ALL-DONE`), detail.  Watch it with grep and tail, never read it
 whole.  `NEED-PASSPHRASE` is a typed boot not back 90 s after its reboot:
-push the user.  `WAIT-USER` (the question is in `LANE/WAIT-USER`) waits
+push the user.  For AlmaLinux and CentOS (`I.wait-install`) it comes 6 min
+into the installer, which runs first, 6 to 20 min, and can't be seen from
+here: type when the screen asks, and never restart the machine because the
+screen stands still.  `WAIT-USER` (the question is in `LANE/WAIT-USER`) waits
 for `bs1-all continue LANE go|park|retry`: a lane that shows no system, or
 a verify whose only differences are the row's `known_diffs`.
 
@@ -2718,6 +2721,19 @@ mybig512's), so the old run unlocks as it did; the next row that wants the
 drive's own label gets it back, and each lane ends on its own label with
 `hold off`.
 
+**Installers started by kexec** (AlmaLinux, CentOS: `bootstrap.kexec_result`
+in rows.json).  The script ends by booting the installer in the stick's
+place, and the installer restarts the machine by itself.  So `backshot1
+bootstrap ... --kexec` first sets the stick's switch to "internal" (g3) and
+deletes a BootNext still pending, and `backshot1 wait-install ROWID --result
+MARKER` takes the place of `reboot` and `wait-host`: it waits for the
+installed system, or for the stick again, and passes only when the one new
+`backshot1/bootstrap/ROWID/install-*/RESULT` on the drive is MARKER
+(docs/design/bs1-all.md, "b. backshot1's new steps").  A row interrupted in
+`bootstrap` is parked and never installed again by itself; let the installer
+end before anything else, then `wait-install` by hand, with `BS1_STATE` the
+lane's `bs1-state/`, says how it did.
+
 **The holds.**  `backshot1 hold on` right after each wait-host, before
 verify: a sleep inhibitor, the sleep targets and the distros' updaters
 masked for the boot, in `/run` (a reboot undoes it).  An updater at work is
@@ -2730,7 +2746,8 @@ below) on `alpine324-uefi` and `ubuntu26-luks`.  Its first runs stopped at
 "planning the restore": load's `--json` plan refused the run's
 `repo-password` in its 755 directory (`key_file_unsafe`), nothing erased.
 bs1-restore gives that plan private copies of the key files since 3a772ac4,
-and both then passed.  Not rehearsed yet: `bs1-all` itself on hardware.
+and both then passed.  Not rehearsed yet: `bs1-all` itself on hardware, and
+`bootstrap --kexec` with `wait-install` anywhere but in the unit tests.
 
 ## What guards the wipe
 

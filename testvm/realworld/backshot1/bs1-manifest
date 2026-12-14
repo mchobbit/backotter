@@ -521,6 +521,15 @@ PCLINUXOS_EXPECTED = ["etc/adjtime", ".dbus/session-bus/*"]
 RUNIT_SOURCE = "usr/share/runit/sv.now"
 RUNIT_CHANGED = ["usr/share/runit/sv.now/*/.meta/wtime", "etc/runit/override-sysv.d/*.pkgrunit"]
 RUNIT_ADDED = ["etc/runit/override-sysv.d/*.pkgrunit"]
+# Void's runit (void-runit; a baseline with the script itself): every
+# shutdown sources etc/runit/shutdown.d/40-hwclock.sh, whose "hwclock
+# --systohc --utc" (rc.conf's HARDWARECLOCK) writes the time into
+# etc/adjtime (void-zbm-enc, Q40 20261214og1; the first round's restore,
+# which didn't boot, had it exactly as the source).  Other bytes and mtime,
+# with the same size (only its two 10-digit times move), mode, owner and
+# attributes; made anew or gone, it is held.
+VOID_HWCLOCK = "etc/runit/shutdown.d/40-hwclock.sh"
+VOID_CHANGED = ["etc/adjtime"]
 
 # pearOS NiceC0re 2026.11 (docs/design/pearos.md, "Real run" and "Second
 # restore"; a baseline with its first-login setup's usr/local/bin/post_setup).
@@ -2980,6 +2989,9 @@ def compare(old_path, new_path, reformatted=False):
     if runit:
         print(f"runit-services: other bytes expected, same mode and owner: {' '.join(RUNIT_CHANGED)}; "
               f"added as a regular file: {' '.join(RUNIT_ADDED)}")
+    void = VOID_HWCLOCK in old
+    if void:
+        print(f"Void: other bytes expected, same size, mode and owner: {' '.join(VOID_CHANGED)} ({VOID_HWCLOCK}, at every shutdown)")
     pear = PEAROS_SOURCE in old
     pear_remade, pear_expected = (PEAROS_REMADE, PEAROS_EXPECTED) if pear else ([], [])
     if pear:
@@ -3052,6 +3064,7 @@ def compare(old_path, new_path, reformatted=False):
                        and not any(fnmatch.fnmatch(p, pat) for pat in slk_expected + mga_expected + pclos_expected + tn_expected + bsd + su_expected + first_boot)
                        and not (pclos and pclos_run_ok(label, p, old))
                        and not (runit and runit_ok(label, p, old, new))
+                       and not (void and label == "changed" and old[p][3] == new[p][3] and tn_changed_ok(p, old[p], new[p], VOID_CHANGED))
                        and not (mkinitfs and label == "changed" and p == MKINITFS_CONF)
                        and not (eos and easyos_copy_ok(label, p, eos, old, new))
                        and not any(fnmatch.fnmatch(p, pat) for pat in pear_expected)

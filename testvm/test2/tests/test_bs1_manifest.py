@@ -486,6 +486,98 @@ class RunitServicesChurn(unittest.TestCase):
         self.assertIn(f"changed: {self.PKGRUNIT}", out)
 
 
+class VoidAdjtime(unittest.TestCase):
+    """Void's runit: each shutdown's 40-hwclock.sh writes etc/adjtime
+    (stick-stacks Q40 void-zbm-enc, 20261214og1); only its times, only with
+    that script in the baseline."""
+
+    BEFORE = "0.000000 1794820556 0.000000\n1794820556\nUTC\n"
+    AFTER = "0.000000 1797279285 0.000000\n1797279285\nUTC\n"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, M.VOID_HWCLOCK, "hwclock --systohc\n")
+        put(self.root, "etc/adjtime", self.BEFORE)
+        put(self.root, "etc/rc.conf", 'HARDWARECLOCK="UTC"\n')
+
+    compare = SlackwareChurn.compare
+    touch = SlackwareChurn.touch
+
+    def shutdown(self):
+        self.touch("etc/adjtime", self.AFTER)
+
+    def held(self, change, *lines):
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(out.split("files compared: ")[1].splitlines()[1:], list(lines), out)
+
+    def test_a_shutdown(self):
+        rc, out = self.compare(self.shutdown)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("changed: 1, of which unexpected: 0", out)
+        self.assertIn("Void: other bytes expected, same size, mode and owner: etc/adjtime", out)
+
+    def test_another_mode(self):
+        self.held(lambda: (self.shutdown(), os.chmod(self.root / "etc/adjtime", 0o600)), "changed: etc/adjtime")
+
+    def test_another_owner(self):
+        rc, out = self.compare(self.shutdown)
+        self.assertEqual(rc, 0, out)
+        a, b = self.t / "a.tsv", self.t / "b.tsv"
+        rows = [ln.split("\t") for ln in b.read_text().splitlines()]
+        for col in (2, 3):
+            with self.subTest(col=col):
+                b.write_text("".join("\t".join([*r[:col], "12345", *r[col + 1:]] if r[0] == "etc/adjtime" else r) + "\n" for r in rows))
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    self.assertEqual(M.compare(str(a), str(b)), 1)
+                self.assertIn("\nchanged: etc/adjtime\n", buf.getvalue())
+
+    def test_another_label(self):
+        label = [b"system_u:object_r:adjtime_t:s0\x00"]
+
+        def field(p):
+            return "security.selinux=" + base64.b64encode(label[0]).decode() if str(p).endswith("/etc/adjtime") else "-"
+        a, b = self.t / "a.tsv", self.t / "b.tsv"
+        with mock.patch.object(M, "xattrs", field):
+            M.write(str(self.root), str(a))
+            self.shutdown()
+            label[0] = b"system_u:object_r:etc_t:s0\x00"
+            M.write(str(self.root), str(b))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(M.compare(str(a), str(b)), 1)
+        self.assertIn("\nxattrs: etc/adjtime (", buf.getvalue())
+        self.assertNotIn("\nchanged: etc/adjtime", buf.getvalue())
+
+    def test_another_size(self):
+        self.held(lambda: self.touch("etc/adjtime", ""), "changed: etc/adjtime")
+
+    def test_a_link_in_its_place(self):
+        def change():
+            (self.root / "etc/adjtime").unlink()
+            (self.root / "etc/adjtime").symlink_to("x" * len(self.BEFORE))
+        self.held(change, "changed: etc/adjtime")
+
+    def test_gone(self):
+        self.held((self.root / "etc/adjtime").unlink, "missing: etc/adjtime")
+
+    def test_new(self):
+        (self.root / "etc/adjtime").unlink()
+        self.held(lambda: put(self.root, "etc/adjtime", self.AFTER), "added: etc/adjtime")
+
+    def test_the_rest_is_held(self):
+        self.held(lambda: (self.shutdown(), self.touch(M.VOID_HWCLOCK, "hwclock --hctosys\n"),
+                           self.touch("etc/rc.conf", 'HARDWARECLOCK="XYZ"\n')),
+                  "changed: etc/rc.conf", f"changed: {M.VOID_HWCLOCK}")
+
+    def test_without_the_script(self):
+        (self.root / M.VOID_HWCLOCK).unlink()
+        self.held(self.shutdown, "changed: etc/adjtime")
+
+
 class PearosChurn(unittest.TestCase):
     """pearOS NiceC0re 2026.11's restored boot (the A100, 2026-12-11 and -12):
     its first-login setup cp's usr/local/bin/post_setup again (a new mtime

@@ -690,8 +690,24 @@ const SFTP_VARS: [&str; 3] = ["OPENDAL_ENDPOINT", "OPENDAL_ROOT", "OPENDAL_USER"
 
 /// An sftp repository's folder, learned as a secret (replaced wherever it
 /// appears) when it is this long at least: a shorter one (`/bko`) would
-/// take bko-holt's own paths with it.
+/// take bko-holt's own paths with it, so it is replaced only where it is
+/// said to be the folder (`short_root`).
 const SFTP_ROOT_MIN: usize = 8;
+
+/// A short sftp folder R, replaced only as opendal's `OPENDAL_ROOT`: in a
+/// log's command line (`OPENDAL_ROOT=R`, shell-quoted as `Cmd::shell`
+/// writes it) and in a plan's or an event's `env` pair (`["OPENDAL_ROOT",
+/// "R"]`, compact or pretty).  A log line or plan step that names it so
+/// would otherwise keep a folder named after a person or a machine.
+fn short_root(c: &mut Collector, r: &str) {
+    let j = Value::Str(r.to_string()).compact();
+    let j = j[1..j.len() - 1].to_string();
+    let mut forms = vec![["OPENDAL_ROOT=".to_string(), load::shell_quote(r), String::new()]];
+    for sep in [",", ", "] {
+        forms.push([format!("\"OPENDAL_ROOT\"{sep}\""), j.clone(), "\"".to_string()]);
+    }
+    c.learn_keyed(r, forms);
+}
 
 /// What FLAG's VALUE teaches the Collector: a repository or a password
 /// file (`Kind::Secret`), an sftp repository's server, login name and
@@ -706,6 +722,8 @@ fn learn_flag(c: &mut Collector, flag: &str, value: &str) {
     let root = |c: &mut Collector, r: &str| {
         if r.len() >= SFTP_ROOT_MIN {
             c.learn_secret(r);
+        } else {
+            short_root(c, r);
         }
     };
     if SECRET_FLAGS.contains(&flag) {
@@ -2166,6 +2184,61 @@ mod tests {
         }
         assert!(txt.contains("OPENDAL_KNOWN_HOSTS_STRATEGY=strict"), "{txt}");
         assert!(txt.contains("/run/bko-rescue/k/keyfile"), "{txt}");
+    }
+
+    /// A short sftp folder (under `SFTP_ROOT_MIN`) is replaced where it is
+    /// named as `OPENDAL_ROOT`: a log's `OPENDAL_ROOT=/zelda`, a pretty
+    /// plan's and a compact event's env pair; the same letters elsewhere
+    /// (bko-holt's own `/bko...` paths) stay.
+    #[test]
+    fn a_short_sftp_folder_is_replaced_as_opendal_root() {
+        let t = Tree::new("report-bug-sftp-short");
+        t.debian13();
+        t.file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+        let strs = |v: &[&str]| Value::Arr(v.iter().map(|x| Value::Str(x.to_string())).collect());
+        let plan = Obj::new()
+            .set("format", "bko-holt-plan")
+            .set("schema", 1u64)
+            .set(
+                "env",
+                Value::Arr(vec![strs(&["OPENDAL_ROOT", "/epona"]), strs(&["OPENDAL_USER", "root"])]),
+            )
+            .build();
+        let ev = Obj::new()
+            .set("event", "cmd")
+            .set("stage", "restore")
+            .set("env", Value::Arr(vec![strs(&["OPENDAL_ROOT", "/navi"])]))
+            .build();
+        let plan_path = t.root().join("plan.json");
+        std::fs::write(&plan_path, plan.pretty()).unwrap();
+        let ev_path = t.root().join("events");
+        std::fs::write(&ev_path, ev.compact() + "\n").unwrap();
+        let log_path = t.root().join("load.log");
+        std::fs::write(&log_path, "OPENDAL_ENDPOINT=ssh://nas.example.org:22 OPENDAL_ROOT=/zelda OPENDAL_KNOWN_HOSTS_STRATEGY=strict OPENDAL_USER=root rustic-bko --repository opendal:sftp restore latest /mnt/bko-target\nOPENDAL_ROOT=/bko rustic-bko -P /run/bko-holt/archiver-profile.toml snapshots\n").unwrap();
+        let sys = Sys::new(
+            t.root(),
+            Box::new(FakeRunner::default().with(
+                "uname -s -r -v -m",
+                "Linux 7.0.0-30-generic #30 SMP x86_64\n",
+            )),
+            true,
+        );
+        let path = |p: &std::path::Path| p.display().to_string();
+        let a = Args {
+            attach: vec![path(&plan_path), path(&ev_path), path(&log_path)],
+            ..Args::default()
+        };
+        let txt = &build(&sys, &a, "2026-11-24T12:00:00Z").text;
+        for gone in ["zelda", "/epona", "/navi", "OPENDAL_ROOT=/bko "] {
+            assert!(!txt.contains(gone), "{gone} in:\n{txt}");
+        }
+        assert!(txt.contains("OPENDAL_ROOT=REDACTED"), "{txt}");
+        assert!(txt.contains("\"OPENDAL_ROOT\", \"REDACTED"), "{txt}");
+        assert!(txt.contains("\"OPENDAL_ROOT\",\"REDACTED"), "{txt}");
+        for kept in ["/mnt/bko-target", "/run/bko-holt/archiver-profile.toml"] {
+            assert!(txt.contains(kept), "{kept} not in:\n{txt}");
+        }
     }
 
     #[test]

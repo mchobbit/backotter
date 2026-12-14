@@ -71,6 +71,20 @@ impl Collector {
         }
     }
 
+    /// A VALUE replaced only in FORMS ([before, the value as written there,
+    /// after]), not wherever it appears: one too short for that (an sftp
+    /// folder such as `/zelda`, which as `/bko` would take bko-holt's own
+    /// paths with it), where its context says what it is.
+    pub fn learn_keyed(&mut self, value: &str, forms: Vec<[String; 3]>) {
+        if value.is_empty() || forms.is_empty() {
+            return;
+        }
+        for f in &forms {
+            self.see_text(&f.concat());
+        }
+        self.add(Ident::Keyed(Kind::Secret, value.to_string(), forms));
+    }
+
     /// An sftp repository's server HOST and login name USER (crate::sftp:
     /// opendal's `OPENDAL_ENDPOINT` and `OPENDAL_USER` say them apart from
     /// the address): a hostname and a user name, as a dump's are.  An IP

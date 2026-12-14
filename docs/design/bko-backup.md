@@ -1,12 +1,7 @@
 # Backing up a running Linux system (`bko-backup`)
 
-Status: draft 2026-12-14, revised after review the same day, for the
-user's review.  Nothing is built.  The direction (a static binary on the
-bko-holt crate, rustic-bko beside it, snapshots where the file system has
-them, `setup` once then `run` from a timer, Linux only in v1, a local
-drive or a REST server) was agreed with the user before this draft; the
-rest are this draft's recommendations, each open until approved.  Branch
-`bko-backup`.
+Status: approved by the user 2026-12-14, all open questions as
+recommended.  Nothing is built.  Branch `bko-backup`.
 
 ## Goal
 
@@ -847,7 +842,7 @@ Estimates are a High-effort agent's working days, review included.
 v1 is BB0-BB14 (about 25 days; BB2b drops out if open question 4 goes
 the other way); BB15 follows on the user's go.
 
-## Open questions
+## Open questions (all approved as recommended, 2026-12-14)
 
 1. **The name.**  Keep `bko-backup` beside the GRUB IDs of the same name?
    *Recommendation:* keep it (decision 1); the GRUB IDs are never typed.

@@ -78,6 +78,32 @@ fn write_sparse(p: &Path, data: &[u8]) {
     f.set_len(data.len() as u64).unwrap();
 }
 
+/// A loop device of an image file, its partitions' nodes made, for the
+/// root-only tests; detached when dropped.
+pub struct Loop(pub String);
+
+impl Loop {
+    pub fn new(img: &Path) -> Self {
+        let o = std::process::Command::new("losetup")
+            .args(["-f", "--show", "-P"])
+            .arg(img)
+            .output()
+            .expect("run losetup");
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let l = Self(String::from_utf8(o.stdout).unwrap().trim().to_string());
+        let _ = std::process::Command::new("udevadm").arg("settle").status();
+        l
+    }
+}
+
+impl Drop for Loop {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("losetup")
+            .args(["-d", &self.0])
+            .status();
+    }
+}
+
 /// A fake root directory.  Paths are given absolute ("/sys/block/sda/size")
 /// and land under the tree's own directory.
 pub struct Tree {

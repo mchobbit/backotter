@@ -572,7 +572,11 @@ noted; 7 is moot after step 0):
   written p1 through its own node. `zimaos-check` now opens the disk with
   `O_DIRECT` (`FileSource::open_direct`); raw-write has synced by then. A
   disk that can't be opened so fails the check (exit 3). An image file is
-  read as before.
+  read as before. The tests of the stale cache need root and a loop device,
+  so they are ignored by default: `zimaos_check_past_the_disks_cache`, and
+  `superblock_read_past_the_cache` for `md-lbs`, which had the same fault.
+  After a change to either read, run holt's library test binary as root with
+  `--ignored past_the`.
 - **Offline, every disk of the rescue system is looked at.** `dump --disk`
   reads each disk in `/sys/block` for the fixed PARTUUIDs, not only those
   it was given, and refuses (`duplicate`) when another one carries them:

@@ -154,6 +154,50 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// A superblock changed behind the member's page cache (md's own writes
+    /// pass it) is the one md-lbs changes, not the cached one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "root only: a loop device"]
+    fn superblock_read_past_the_cache() {
+        use std::os::unix::fs::FileExt;
+        const EVENTS: usize = 200;
+        let sb = |events: u32| {
+            let mut sb = vec![0u8; 4096];
+            sb[0..4].copy_from_slice(&MAGIC.to_le_bytes());
+            sb[4..8].copy_from_slice(&1u32.to_le_bytes());
+            sb[EVENTS..EVENTS + 4].copy_from_slice(&events.to_le_bytes());
+            sb[MAX_DEV..MAX_DEV + 4].copy_from_slice(&128u32.to_le_bytes());
+            sb[LBS..LBS + 4].copy_from_slice(&512u32.to_le_bytes());
+            let c = csum(&sb).unwrap();
+            sb[CSUM..CSUM + 4].copy_from_slice(&c.to_le_bytes());
+            sb
+        };
+        let dir = crate::testutil::TempDir::new("mdsb-cache");
+        let path = dir.path().join("img");
+        let mut img = vec![0u8; 2 << 20];
+        img[4096..8192].copy_from_slice(&sb(5));
+        std::fs::write(&path, &img).unwrap();
+        let l = crate::testutil::Loop::new(&path);
+        // Held open, its cache is kept.
+        let held = std::fs::File::open(&l.0).unwrap();
+        let cached = || {
+            let mut b = vec![0u8; 4096];
+            held.read_exact_at(&mut b, 4096).unwrap();
+            le32(&b, EVENTS)
+        };
+        assert_eq!(cached(), 5);
+        // The image file is the disk: a write to it passes the loop's cache.
+        let f = OpenOptions::new().write(true).open(&path).unwrap();
+        f.write_all_at(&sb(9), 4096).unwrap();
+        f.sync_all().unwrap();
+        assert_eq!(cached(), 5, "the cache isn't stale: nothing tested");
+        assert_eq!(set_logical_block_size(&l.0, 4096, 0), Ok(true));
+        let after = std::fs::read(&path).unwrap();
+        let after = &after[4096..8192];
+        assert_eq!((le32(after, EVENTS), le32(after, LBS)), (9, 0));
+    }
+
     #[test]
     fn checksum_out_of_bounds_is_none() {
         // RustAudit1 H2-04: a max_dev past the slice, or a short slice, is

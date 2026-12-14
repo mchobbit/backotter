@@ -1919,6 +1919,58 @@ fn zimaos_check_reads_the_restored_disk() {
     );
 }
 
+/// `zimaos-check` where the disk's page cache is older than what raw-write
+/// wrote through the partitions' nodes (`BackShot1` on g3, 2026-12-14): a
+/// right restore passes, and a p1 changed since the disk was cached fails.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "root only: a loop device with partitions"]
+fn zimaos_check_past_the_disks_cache() {
+    use std::os::unix::fs::FileExt;
+    let t = Tree::new("scn-zimaos-cache");
+    t.file("/l.json", live_dump().pretty());
+    let img = disk(&good_env(), false);
+    let range = |i: usize| {
+        let (a, n) = EXTENTS[i];
+        (a * 512) as usize..((a + n) * 512) as usize
+    };
+    // As the partition stage leaves it: p1-p6 zeros.
+    let mut blank = img.clone();
+    (0..6).for_each(|i| blank[range(i)].fill(0));
+    t.file("/disk.img", &blank);
+    let l = crate::testutil::Loop::new(&t.p("/disk.img"));
+    let part = |i: usize| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(format!("{}p{i}", l.0))
+            .unwrap()
+    };
+    // p8 held open, as when mounted: the disk's cache is kept.
+    let _p8 = part(8);
+    let cached = || std::fs::read(&l.0).unwrap();
+    assert!(cached() == blank);
+    for i in 0..6 {
+        let src = &img[range(i)];
+        crate::load::rawvol::write_diff(&mut &src[..], &part(i + 1), Some(src.len() as u64), 65536)
+            .unwrap();
+    }
+    assert!(cached() == blank, "the cache isn't stale: nothing tested");
+    let args = [t.p("/l.json").to_string_lossy().into_owned(), l.0.clone()];
+    assert_eq!(crate::load::zimaos::main(&args), 0);
+    // The other way: the cache has the right bytes, p1 no longer does.
+    let flushed = std::process::Command::new("blockdev")
+        .args(["--flushbufs", &l.0])
+        .status();
+    assert!(flushed.is_ok_and(|s| s.success()));
+    assert!(cached() == img);
+    let p1 = part(1);
+    p1.write_all_at(&[b'x'; 4096], 8 << 20).unwrap();
+    p1.sync_all().unwrap();
+    assert!(cached() == img, "the cache isn't stale: nothing tested");
+    assert_eq!(crate::load::zimaos::main(&args), 1);
+}
+
 /// IMG with slot A's system half zeroed (a raw write that broke off, or,
 /// once booted, an update's).
 fn torn_p3(img: &[u8]) -> Vec<u8> {

@@ -105,7 +105,7 @@ pub struct FileSource {
     file: File,
     size: u64,
     head: OnceCell<Vec<u8>>,
-    /// Opened with `O_DIRECT` (`open_direct`).
+    /// Opened with `O_DIRECT` (`open_direct`); `head` is then unused.
     direct: bool,
 }
 
@@ -256,6 +256,14 @@ impl FileSource {
         } else {
             0
         };
+        // tmpfs, where the tests run, takes a direct read that a disk refuses.
+        debug_assert!(
+            !self.direct
+                || (offset % BLOCK == 0
+                    && (len as u64 % BLOCK == 0 || offset + len as u64 == self.size)
+                    && buf[pad..].as_ptr().align_offset(BLOCK as usize) == 0),
+            "unaligned O_DIRECT read: {offset}+{len}"
+        );
         let mut got = 0;
         while got < len {
             match self
@@ -279,7 +287,9 @@ impl ByteSource for FileSource {
         self.size
     }
     fn read_at(&self, offset: u64, len: usize) -> Vec<u8> {
-        if offset.saturating_add(len as u64) <= HEAD as u64 {
+        // A direct read with a bad sector anywhere in it gives nothing, so
+        // a direct source reads only the blocks asked for, not the head.
+        if !self.direct && offset.saturating_add(len as u64) <= HEAD as u64 {
             let head = self.head.get_or_init(|| self.raw_read(0, HEAD));
             return MemSource::slice(head, offset as usize, len);
         }
@@ -642,6 +652,50 @@ mod tests {
             assert_eq!(d.read_at(off, len), b.read_at(off, len), "{off}+{len}");
         }
         assert_eq!(d.read_exact_at(0, data.len()), Some(data));
+    }
+
+    /// The same where the size is whole sectors but not whole 4 KiB blocks.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn file_source_direct_reads_the_last_part_block() {
+        let dir = crate::testutil::TempDir::new("bytes-direct-end");
+        let path = dir.path().join("img");
+        let data: Vec<u8> = (0..HEAD + 4096 + 512).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        File::open(&path).unwrap().sync_all().unwrap();
+        let end = data.len() as u64;
+        let d = match FileSource::open_o_direct(&path) {
+            Ok(d) if !d.raw_read_exact(end - 512, 512).is_empty() => d,
+            _ => {
+                eprintln!("no O_DIRECT read of 512 bytes here");
+                return;
+            }
+        };
+        let b = FileSource::open(&path).unwrap();
+        for (off, len) in [(end - 3, 3), (end - 600, 600), (end - 5000, 1 << 20)] {
+            assert_eq!(d.read_at(off, len), b.read_at(off, len), "{off}+{len}");
+        }
+    }
+
+    /// A direct source reads only the blocks asked for, each time: it keeps
+    /// no head, which one bad sector in the first MiB would empty.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn file_source_direct_keeps_no_head() {
+        use std::os::unix::fs::FileExt;
+        let dir = crate::testutil::TempDir::new("bytes-direct-head");
+        let path = dir.path().join("img");
+        std::fs::write(&path, vec![1u8; 2 * HEAD]).unwrap();
+        let Ok(d) = FileSource::open_o_direct(&path) else {
+            eprintln!("no O_DIRECT here");
+            return;
+        };
+        assert_eq!(d.read_at(0, 512), vec![1u8; 512]);
+        assert!(d.head.get().is_none());
+        let w = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        w.write_all_at(&[2u8; 4096], 4096).unwrap();
+        w.sync_all().unwrap();
+        assert_eq!(d.read_at(4096, 4096), vec![2u8; 4096]);
     }
 
     /// An image file, and a missing one, are to `open_direct` as to `open`.

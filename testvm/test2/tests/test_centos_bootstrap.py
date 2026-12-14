@@ -73,8 +73,8 @@ def pinned(name, text=TEXT):
 
 CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in ("TZONE", "LOCALE", "KEYMAP", "USERNAME", "ENVIRONMENT", "KS_FILE",
                                                    "KS_INCLUDE"))
-FUNCTIONS = ["die", "check_passphrase", "cpu_v3", "ssh_key", "plain_path", "installer_cmdline", "udev_rule",
-             "kickstart_text", "initrd_append"]
+FUNCTIONS = ["die", "check_passphrase", "cpu_v3", "ssh_key", "plain_path", "check_connectors", "screen_args", "installer_cmdline",
+             "udev_rule", "screen_post", "kickstart_text", "initrd_append"]
 
 
 def exe(path, text):
@@ -94,8 +94,8 @@ class Base(unittest.TestCase):
         return out
 
     def kickstart(self, serial="S7XMNF0Y787118", host="a100", keys="/backshot1/keys",
-                  out="/backshot1/centos/install-20261211-070000", size=DISK_BYTES, sshd=0):
-        return self.out(f"kickstart_text {serial} {host} {keys} {out} '{KEY}' {size} {sshd}")
+                  out="/backshot1/centos/install-20261211-070000", size=DISK_BYTES, sshd=0, screen=""):
+        return self.out(f"kickstart_text {serial} {host} {keys} {out} '{KEY}' {size} {sshd} '{screen}'")
 
 
 class Arguments(unittest.TestCase):
@@ -114,6 +114,24 @@ class Arguments(unittest.TestCase):
                 rc, out = self.run_script(*opts, *args)
                 self.assertEqual(rc, 1, out)
                 self.assertIn("run it as root", out)
+
+    def test_keep_screen_on(self):
+        args = ("S7XMNF0Y787118", "/x/a.iso", "/x/keys", "g3")
+        for good in ("HDMI-A-1", "HDMI-A-1,HDMI-A-2", "DP-1", "eDP-1", "DVI-D-1", "VGA-1"):
+            rc, out = self.run_script("--dry-run", "--keep-screen-on", good, *args)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("run it as root", out)
+        for bad in ("", "HDMI-A-1,", ",HDMI-A-1", "HDMI-A-1,,DP-1", "HDMI-A-1 DP-1", "HDMI-A-1\nDP-1", "HDMI-A-1\n", "HDMI-1",
+                    "HDMI-A-0", "HDMI-A", "hdmi-a-1", "card0-HDMI-A-1", "HDMI-A-1:e", "HDMI-A-1;reboot", "$(id)", "*", "@KEYS@",
+                    'HDMI-A-1"', "HDMI-A-1,HDMI-A-1", "S7XMNF0Y787118"):
+            rc, out = self.run_script("--keep-screen-on", bad, *args)
+            self.assertEqual(rc, 1, out)
+            self.assertNotIn("run it as root", out)
+            self.assertIn("--keep-screen-on", out)
+        for opts in (("--keep-screen-on",), ("--keep-screen-on", "DP-1", "--keep-screen-on", "DP-2", *args)):
+            rc, out = self.run_script(*opts)
+            self.assertEqual(rc, 1, out)
+            self.assertNotIn("run it as root", out)
 
     def test_dry_run_is_an_argument(self):
         # The old variable: sudo's env_reset would drop it and the real
@@ -232,6 +250,14 @@ class Pieces(Base):
         self.assertNotIn("inst.repo", out)
         self.assertNotIn("console=", out)
 
+    def test_installer_cmdline_keeps_the_screen_on(self):
+        base = f"installer_cmdline {UUIDS['/']} /backshot1/centos/{ISO[0]}"
+        plain = self.out(f"{base} 0").rstrip("\n")
+        self.assertEqual(self.out(f"{base} 0 ''"), plain + "\n")
+        self.assertEqual(self.out(f"{base} 0 HDMI-A-1"), plain + " video=HDMI-A-1:1920x1080@60e consoleblank=0\n")
+        self.assertEqual(self.out(f"{base} 0 HDMI-A-1,HDMI-A-2"),
+                         plain + " video=HDMI-A-1:1920x1080@60e video=HDMI-A-2:1920x1080@60e consoleblank=0\n")
+
     def test_plain_path(self):
         for p in ("/backshot1/keys", "/a/" + ISO[0], "/x/install-20261211-070000"):
             self.assertEqual(self.sh(f"plain_path '{p}'")[0], 0, p)
@@ -289,6 +315,63 @@ class Kickstart(Base):
         self.assertIn(f'\nsshpw --username=root --sshkey "{KEY}"\n', ks1)
         self.assertEqual(ks1.count("sshpw "), 1)
         self.assertNotRegex(ks1, r"@[A-Z_]+@")
+
+    def test_keep_screen_on_adds_its_lines_only(self):
+        plain = self.kickstart()
+        for word in ("SCREEN", "bootloader", "video=", "consoleblank", "dconf"):
+            self.assertNotIn(word, plain)
+        ks = self.kickstart(screen="HDMI-A-1,HDMI-A-2")
+        self.assertNotRegex(ks, "@[A-Z_]*@")
+        self.assertEqual(ks.count('\nbootloader --append="video=HDMI-A-1:1920x1080@60e video=HDMI-A-2:1920x1080@60e '
+                                  'consoleblank=0"\n'), 1)
+        for head, body in sections(ks):
+            r = subprocess.run([BASH, "-n"], input=body, capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stderr), (0, ""), head)
+        # Without the two added pieces it's the plain kickstart.
+        rest = re.sub(r"^bootloader .*\n", "", ks, flags=re.M)
+        rest = re.sub(r"^# --keep-screen-on: .*?(?=^# What Anaconda made)", "", rest, flags=re.M | re.S)
+        self.assertEqual(rest, plain)
+
+    def screen_post(self, options, profile="user-db:user\nsystem-db:gdm\n"):
+        """The option's %post part run on files in a directory."""
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        for p in ("bin", "etc/dconf/profile", "usr/share/dconf/profile", "boot/loader/entries"):
+            (d / p).mkdir(parents=True)
+        (d / "usr/share/dconf/profile/gdm").write_text(profile)
+        (d / "etc/dconf/profile/user").write_text("user-db:user\nsystem-db:local\n")
+        (d / "boot/loader/entries/abc-6.12.0-1.el10.x86_64.conf").write_text(f"title x\noptions {options}\n")
+        (d / "boot/loader/entries/abc-0-rescue.conf").write_text("title r\noptions root=x\n")
+        exe(d / "bin/rpm", "#!/bin/sh\necho 6.12.0-1.el10.x86_64\n")
+        exe(d / "bin/restorecon", f'#!/bin/sh\necho "$@" >{d}/restorecon\n')
+        exe(d / "bin/dconf", f'#!/bin/sh\n[ "$*" = update ] || exit 2\nfor b in gdm local; do cat {d}/etc/dconf/db/$b.d/* '
+                             f">{d}/etc/dconf/db/$b; done\n")
+        body = re.search(r"^# --keep-screen-on: .*?(?=^# What Anaconda made)", self.kickstart(screen="HDMI-A-1,HDMI-A-2"),
+                         re.M | re.S).group(0)
+        body = re.sub(r"(?<![\w.])/(etc/dconf|usr/share/dconf|boot/loader)", rf"{d}/\1", body)
+        r = subprocess.run([BASH, "-c", 'set -euo pipefail\ndie() { echo "$*" >&2; exit 1; }\numask 022\n' + body],
+                           capture_output=True, text=True, timeout=30,
+                           env={"PATH": f"{d}/bin:{os.environ['PATH']}"})
+        return r, d
+
+    def test_keep_screen_on_post(self):
+        good = "root=x ro video=HDMI-A-1:1920x1080@60e consoleblank=0 video=HDMI-A-2:1920x1080@60e rhgb quiet"
+        r, d = self.screen_post(good)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        for db in ("gdm", "local"):
+            f = d / f"etc/dconf/db/{db}.d/90-backshot1-screen"
+            self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o644)
+            self.assertEqual([x for x in f.read_text().splitlines() if x and x[0] != "#"],
+                             ["[org/gnome/desktop/session]", "idle-delay=uint32 0",
+                              "[org/gnome/settings-daemon/plugins/power]", "sleep-inactive-ac-type='nothing'"])
+        self.assertEqual((d / "restorecon").read_text(), f"-R {d}/etc/dconf\n")
+        # Anaconda alone would carry the last video= over, and no consoleblank=.
+        r, _ = self.screen_post("root=x ro video=HDMI-A-2:1920x1080@60e consoleblank=0")
+        self.assertIn("hasn't video=HDMI-A-1:1920x1080@60e", r.stderr)
+        r, _ = self.screen_post(good.replace("consoleblank=0 ", ""))
+        self.assertIn("hasn't consoleblank=0", r.stderr)
+        r, _ = self.screen_post(good, profile="user-db:user\n")
+        self.assertIn("gdm database", r.stderr)
 
     def test_scripts_parse(self):
         for head, body in sections(self.kickstart()):

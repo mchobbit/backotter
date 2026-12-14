@@ -1380,9 +1380,10 @@ on the drive") and docs/design/tuxedo.md's "Real run" are the models.
 
 ### What the code says
 
-**`centos-bootstrap.sh` needs no change for g3.** So the script that runs is
-the one rehearsals 4 and 5 passed (`git diff 56719a7e` shows two comment
-lines), and no new rehearsal is needed. Read for g3:
+**`centos-bootstrap.sh` needs one addition for g3: `--keep-screen-on`**
+("The screen" below). Without the option its kickstart and command line are,
+byte for byte, those rehearsals 4 and 5 passed. With it there are new lines,
+in the kickstart and in `%post`, that no rehearsal has run. Read for g3:
 
 - **The refusals.** ISO, KEYS_DIR and `/cdrom` must not be on the disk to
   erase: they are on sdb, it is sda. That the drive is the stick the rescue
@@ -1444,6 +1445,39 @@ that file back, and its dracut also adds every module the restored image had.
   stick. So CentOS has shown both halves, each in its own run, and g3 is its
   first with ext4 on a hybrid-ISO stick. TUXEDO unlocked from this very
   partition (2026-12-13), by initramfs-tools, not dracut.
+
+### The screen
+
+g3 loses its picture when the monitor goes to sleep, until a restart: i915
+then finds both connectors "disconnected", without EDID, and drives nothing.
+The user asked for no display power saving on g3 (2026-12-14).
+`--keep-screen-on HDMI-A-1` does this:
+
+- **The installer** gets `video=HDMI-A-1:1920x1080@60e consoleblank=0`. `e`
+  takes the connector as connected whatever the detection says. `D` is the
+  same on HDMI-A: it differs only on DVI-I and HDMI-B (read in the code of
+  the ISO's own kernel, 6.12.0-292.el10). The mode is named because without
+  EDID there is no other at that size.
+- **The new system** gets the same by `bootloader --append=`. The ISO's
+  Anaconda does list `video` in `preserved_arguments`, but carries only the
+  last `video=` over, and no `consoleblank=`. An argument it gets both ways
+  it writes once. `%post` fails the install if the new kernel's boot entry
+  lacks one. dracut puts the present GPU's driver in the initramfs (45drm),
+  so this should hold for the passphrase prompt too.
+- **GDM and GNOME** never blank or suspend when idle: `idle-delay` 0 and
+  `sleep-inactive-ac-type` 'nothing', in the dconf databases `gdm` and
+  `local`. Locking the screen by hand may still blank it.
+
+**Name only the connector the monitor is on.** A forced one counts as a
+monitor: with both, GNOME spreads over two screens, perhaps with the login on
+the one nobody sees. The connector is read on g3 while there is a picture
+(step 3).
+
+**Not shown:** that g3 then sends a picture a sleeping monitor wakes up to.
+The option makes i915 drive the output without a detected monitor; whether
+g3's HDMI port passes the signal on then is up to its hardware. QEMU has no
+i915 and can't show it. Until it is seen on g3, keep the monitor awake, with
+its own power saving off, from before the kexec to the passphrase.
 
 ### The passphrase
 
@@ -1556,9 +1590,13 @@ rescue "sudo -n stat -c %s $ISO" </dev/null     # 10988158976; the script checks
 ### Step 3. The dry run
 
 Everything up to the kexec's load, then unloaded again: nothing is erased.
+First the connector the monitor is on: the one that says `connected` while
+there is a picture. `HDMI-A-1` below is an example.
 
 ```
-rescue "sudo -n bash $B/centos/centos-bootstrap.sh --dry-run $SER $ISO $B/keys g3" </dev/null 2>&1 | tee $W/dry-run.log
+rescue 'grep . /sys/class/drm/card*-*/status' </dev/null
+echo SCREEN=HDMI-A-1 >>$W/env.sh; . $W/env.sh
+rescue "sudo -n bash $B/centos/centos-bootstrap.sh --dry-run --keep-screen-on $SCREEN $SER $ISO $B/keys g3" </dev/null 2>&1 | tee $W/dry-run.log
 ```
 
 It must say:
@@ -1566,6 +1604,7 @@ It must say:
 - `the disk: /dev/sda (TTSMA259LX00914, …`
 - `the drive: /dev/sdb4 (ext4, UUID …) on /dev/sdb, a hybrid ISO as a whole (serial FC012A3B5455B)`
 - no `stays read-write`
+- `the screen: HDMI-A-1 kept on, …`, and no `WARNING` after it
 - at the end `BKO-CENTOS-KEXEC-DRY`
 
 ### Step 4. The switch, then the install. THIS ERASES g3's INTERNAL DISK
@@ -1575,7 +1614,7 @@ It must say:
 ```
 rescue "sudo -n bash $B/bs1-stick-switch internal" </dev/null        # the stick's switch (...) is at "internal"
 rescue 'sudo -n efibootmgr | grep ^BootNext' </dev/null && rescue 'sudo -n efibootmgr -N' </dev/null
-rescue "sudo -n bash $B/centos/centos-bootstrap.sh $SER $ISO $B/keys g3" </dev/null 2>&1 | tee $W/bootstrap.log
+rescue "sudo -n bash $B/centos/centos-bootstrap.sh --keep-screen-on $SCREEN $SER $ISO $B/keys g3" </dev/null 2>&1 | tee $W/bootstrap.log
 ```
 
 - Run the last line only if the first said so. The `efibootmgr -N` runs only

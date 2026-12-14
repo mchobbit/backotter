@@ -40,10 +40,20 @@ SYSTEMCTL = r"""#!/bin/sh
 echo "systemctl $*" >>"$T/log"
 U=$T/u
 case $1 in
-show) u=$4
-    if [ -e "$U/masked/$u" ]; then echo LoadState=masked
-    elif [ -e "$U/loaded/$u" ]; then echo LoadState=loaded
-    else echo LoadState=not-found; fi ;;
+show) eval "u=\${$#}"; shift
+    while [ $# -gt 1 ]; do
+        [ "$1" = -p ] || exit 9
+        p=$2; shift 2
+        case $p in
+        LoadState) if [ -e "$U/masked/$u" ]; then v=masked; elif [ -e "$U/loaded/$u" ]; then v=loaded; else v=not-found; fi ;;
+        ActiveState) v=inactive
+            for s in active activating deactivating reloading; do [ ! -e "$U/$s/$u" ] || v=$s; done ;;
+        SubState) if [ -e "$U/autorestart/$u" ]; then v=auto-restart; else v=start; fi ;;
+        Triggers) v=$(cat "$U/triggers/$u" 2>/dev/null) ;;
+        *) exit 9 ;;
+        esac
+        echo "$p=$v"
+    done ;;
 is-active) [ "$2" = --quiet ] && u=$3 || u=$2; [ -e "$U/active/$u" ] ;;
 stop) [ ! -e "$U/fail-stop/$2" ] || exit 1; rm -f "$U/active/$2" ;;
 start) [ ! -e "$U/fail-start/$2" ] || exit 1; [ ! -e "$U/masked/$2" ] || exit 1; touch "$U/active/$2" ;;
@@ -56,6 +66,20 @@ SYSTEMD_RUN = r"""#!/bin/sh
 echo "systemd-run $*" >>"$T/log"
 [ ! -e "$T/u/fail-run" ] || exit 1
 case "$*" in --unit=bs1-hold-inhibit\ --collect\ systemd-inhibit\ *) touch "$T/u/active/bs1-hold-inhibit.service" ;; *) exit 9 ;; esac
+"""
+
+
+# The fake sleep: each unit of T/u/done-after (a count of sleeps) finishes
+# when its count runs out: inactive, or active should T/u/then-active have it.
+SLEEP_BIN = r"""#!/bin/sh
+echo "sleep $*" >>"$T/log"
+for f in "$T"/u/done-after/*; do
+    [ -e "$f" ] || continue
+    n=$(($(cat "$f") - 1)); u=${f##*/}
+    if [ "$n" -gt 0 ]; then echo "$n" >"$f"; continue; fi
+    rm -f "$f" "$T/u/activating/$u" "$T/u/deactivating/$u"
+    [ ! -e "$T/u/then-active/$u" ] || touch "$T/u/active/$u"
+done
 """
 
 
@@ -108,7 +132,8 @@ class Case(unittest.TestCase):
         self.t = Path(tempfile.mkdtemp(prefix="bs1-hold-"))
         self.addCleanup(shutil.rmtree, self.t, True)
         (self.t / "bin").mkdir()
-        for d in ("loaded", "active", "masked", "fail-mask", "fail-stop", "fail-start", "fail-unmask"):
+        for d in ("loaded", "active", "masked", "fail-mask", "fail-stop", "fail-start", "fail-unmask",
+                  "activating", "deactivating", "reloading", "autorestart", "triggers", "done-after", "then-active"):
             (self.t / "u" / d).mkdir(parents=True)
         self.root = self.t / "root"
         (self.root / "run/systemd/system").mkdir(parents=True)
@@ -116,6 +141,7 @@ class Case(unittest.TestCase):
         (self.t / "uid").write_text("0\n")
         exe(self.t / "bin/systemctl", SYSTEMCTL)
         exe(self.t / "bin/systemd-run", SYSTEMD_RUN)
+        exe(self.t / "bin/sleep", SLEEP_BIN)
         for u in SLEEP:
             self.unit(u)
 
@@ -124,11 +150,11 @@ class Case(unittest.TestCase):
         for s in states:
             (self.t / "u" / s / name).touch()
 
-    def go(self, *args):
+    def go(self, *args, **env):
         (self.t / "log").unlink(missing_ok=True)
         r = subprocess.run([self.sh, str(HOLD), *args], capture_output=True, text=True, timeout=30,
                            env={"PATH": f"{self.t}/bin:{os.environ['PATH']}", "T": str(self.t),
-                                "BS1_HOLD_ROOT": str(self.root)})
+                                "BS1_HOLD_ROOT": str(self.root), **env})
         log = self.t / "log"
         return r, log.read_text().splitlines() if log.exists() else []
 
@@ -191,6 +217,88 @@ class Hold(Case):
         self.assertTrue(all(ln.split()[1] in ("show", "is-active", "stop", "mask") for ln in log if ln.startswith("systemctl")))
         self.assertTrue(all("--runtime" in ln for ln in log if " mask " in ln))
         self.assertEqual(self.files(), ["run/bs1-hold/state"])
+
+    def test_an_updater_at_work_is_waited_for(self):
+        """apt-daily-upgrade.service running unattended-upgrade (a oneshot:
+        activating, which is-active calls not active): never stopped, waited
+        for, then masked; its timer stopped and masked before."""
+        self.unit("apt-daily-upgrade.timer", "active")
+        self.unit("apt-daily-upgrade.service", "activating")
+        (self.t / "u/done-after/apt-daily-upgrade.service").write_text("3\n")
+        r, log = self.go("on")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("systemctl stop apt-daily-upgrade.service", log)
+        self.assertEqual(len([ln for ln in log if ln.startswith("sleep ")]), 3)
+        self.assertLess(max(i for i, ln in enumerate(log) if ln.startswith("sleep ")),
+                        log.index("systemctl mask --runtime apt-daily-upgrade.service"))
+        self.assertLess(log.index("systemctl mask --runtime apt-daily-upgrade.timer"),
+                        log.index("sleep 5"))
+        self.assertEqual(self.state[-3:], ["stopped apt-daily-upgrade.timer", "masked apt-daily-upgrade.timer",
+                                           "masked apt-daily-upgrade.service"])
+        self.assertIn("apt-daily-upgrade.service is activating: waiting", r.stdout)
+        self.assertEqual(r.stdout.splitlines()[-1], "HOLD=on")
+
+    def test_an_updater_that_doesnt_finish_is_a_failure(self):
+        self.unit("dnf-makecache.service", "activating")
+        r, log = self.go("on", BS1_HOLD_WAIT="12")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("dnf-makecache.service is still activating after 12s", r.stderr)
+        self.assertNotIn("systemctl stop dnf-makecache.service", log)
+        self.assertEqual(len([ln for ln in log if ln.startswith("sleep ")]), 3)
+        # Masked all the same, so that off undoes it.
+        self.assertIn("masked dnf-makecache.service", self.state)
+        self.assertEqual(self.has("activating"), ["dnf-makecache.service"])
+        for bad in ("ten", "-5", "1.5"):
+            r, log = self.go("on", BS1_HOLD_WAIT=bad)
+            self.assertEqual((r.returncode, log), (2, []))
+
+    def test_running_states(self):
+        """Reloading counts as running; deactivating is waited for; a
+        restart loop (activating, auto-restart) is stopped at once; one
+        activating that comes up is stopped once it has."""
+        self.unit("packagekit.service", "reloading")
+        self.unit("snapd.service", "activating")
+        (self.t / "u/done-after/snapd.service").write_text("1\n")
+        (self.t / "u/then-active/snapd.service").touch()
+        self.unit("tuxedo-tomte.service", "activating", "autorestart")
+        self.unit("rebootmgr.service", "deactivating")
+        (self.t / "u/done-after/rebootmgr.service").write_text("2\n")
+        r, log = self.go("on")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for u in ("packagekit.service", "snapd.service", "tuxedo-tomte.service"):
+            self.assertIn(f"stopped {u}", self.state)
+        self.assertNotIn("stopped rebootmgr.service", self.state)
+        self.assertNotIn("systemctl stop rebootmgr.service", log)
+        self.assertEqual(len([ln for ln in log if ln.startswith("sleep ")]), 2)
+        self.assertNotIn("snapd.service", self.has("active"))
+
+    def test_a_timers_own_job_is_waited_for(self):
+        """dnf-automatic.timer's dnf-automatic.service, which the list doesn't
+        name: waited for after the timer is masked, never stopped or masked."""
+        self.unit("dnf-automatic.timer", "active")
+        (self.t / "u/triggers/dnf-automatic.timer").write_text("dnf-automatic.service")
+        self.unit("dnf-automatic.service", "activating")
+        (self.t / "u/done-after/dnf-automatic.service").write_text("2\n")
+        r, log = self.go("on")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertLess(log.index("systemctl mask --runtime dnf-automatic.timer"), log.index("sleep 5"))
+        self.assertFalse([ln for ln in log if re.match(r"systemctl (stop|mask).* dnf-automatic\.service", ln)])
+        self.assertEqual(self.has("activating"), [])
+        # Still at work after the wait: a failure.
+        self.go("off")
+        self.unit("dnf-automatic.service", "activating")
+        r, _ = self.go("on", BS1_HOLD_WAIT="5")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("dnf-automatic.service is still activating after 5s", r.stderr)
+        # One the list names is left to its own turn (apt-daily-upgrade).
+        self.go("off")
+        (self.t / "u/activating/dnf-automatic.service").unlink()
+        self.unit("apt-daily-upgrade.timer", "active")
+        (self.t / "u/triggers/apt-daily-upgrade.timer").write_text("apt-daily-upgrade.service")
+        self.unit("apt-daily-upgrade.service", "activating")
+        r, log = self.go("on", BS1_HOLD_WAIT="0")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr.count("apt-daily-upgrade.service is still activating"), 1)
 
     def test_on_again_changes_nothing(self):
         self.unit("apt-daily.timer", "active")

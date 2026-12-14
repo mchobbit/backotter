@@ -294,11 +294,19 @@ is_this_host() {
 }
 # host_sweep: as find-rescue sweeps for the stick, for the installed system:
 # each address the controller's ARP table has for the testbed's MACs (its
-# ONBOARD_MACS and the shared adapters), but the stick's (STATE/rescue-ip), is
-# asked as root; the first that is_this_host is HOST, kept in STATE/host-ip.
-# At most once a minute (STATE/host-sweep): each step looks for the host.
+# ONBOARD_MACS and the shared adapters) is asked as root; the first that
+# is_this_host is HOST, kept in STATE/host-ip.  The stick's address
+# (STATE/rescue-ip) isn't, while the stick may be there: its sshd refuses
+# root, and a few refusals make it drop the controller's every connection
+# (PerSourcePenalties, see machine_check).  Once `reboot` has restarted the
+# stick into the installed system (STATE/rescue-gone, until find-rescue
+# finds a stick again) it is asked too, last: the stick and the installed
+# system come up on one MAC and DHCP mostly hands both the same lease, so
+# the restored system answers there.  is_this_host tells the two apart all
+# the same (the stick's marker).  At most once a minute (STATE/host-sweep):
+# each step looks for the host.
 host_sweep() {
-    local now last net prefix i table m a ips=() rescue
+    local now last net prefix i table m a ips=() rescue last_ip=
     now=$(date +%s)
     last=$(cat "$STATE/host-sweep" 2>/dev/null || true)
     [[ $last =~ ^[0-9]+$ ]] || last=0
@@ -316,9 +324,12 @@ host_sweep() {
     rescue=$(cat "$STATE/rescue-ip" 2>/dev/null || true)
     for m in "${MACS[@]}"; do
         while read -r a; do
-            if [[ -n $a && $a != "$rescue" && " ${ips[*]-} " != *" $a "* ]]; then ips+=("$a"); fi
+            [[ -n $a && " ${ips[*]-} " != *" $a "* ]] || continue
+            if [[ $a != "$rescue" ]]; then ips+=("$a")
+            elif [[ -e $STATE/rescue-gone ]]; then last_ip=$a; fi
         done < <(awk -v m="$m" '$2 == m { print $1 }' <<<"$table")
     done
+    [[ -z $last_ip ]] || ips+=("$last_ip")
     for a in ${ips[@]+"${ips[@]}"}; do
         is_this_host "$a" || continue
         HOST=$a
@@ -694,6 +705,7 @@ neigh_table() {
 # found_rescue IP: find-rescue's answer.
 found_rescue() {
     echo "$1" >"$STATE/rescue-ip.$$" && mv -f "$STATE/rescue-ip.$$" "$STATE/rescue-ip" || die "can't write $STATE/rescue-ip"
+    rm -f "$STATE/rescue-gone"
     echo "RESCUE=$1"
 }
 
@@ -1384,6 +1396,8 @@ reboot)
     [[ -z $STICK_SWITCH ]] || stick_switch rescue ||
         die "the stick's switch isn't set to \"internal\" (above), so $SOURCE_HOST would start the stick again: not restarted"
     if [[ -n $BSD ]]; then on_rescue 'mdo shutdown -r now' || true; else on_rescue 'sudo -n systemctl reboot' || true; fi
+    # The stick's address may be the installed system's next (host_sweep).
+    : >"$STATE/rescue-gone" || true
     ;;
 wait-host)
     limit=${BS1_WAIT_HOST:-600}    # seconds

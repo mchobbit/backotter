@@ -340,8 +340,16 @@ testbed's lock unless named read-only.
   2. `systemctl mask --runtime` of `sleep.target suspend.target
      hibernate.target hybrid-sleep.target suspend-then-hibernate.target`;
   3. for each unit of `HOLD_UNITS` that is loaded (LoadState not
-     `not-found`) and not masked already: stop it if active, then `mask
-     --runtime`. `HOLD_UNITS`: `apt-daily.timer apt-daily.service
+     `not-found`) and not masked already: stop it if running (ActiveState
+     `active`, `reloading` or `refreshing`, or `activating` in SubState
+     `auto-restart`), then `mask --runtime`. One `activating` or
+     `deactivating` (a oneshot updater at work: `systemctl is-active` calls
+     it not active) is waited for, never stopped, since a TERM in mid-dpkg or
+     mid-rpm leaves the system half upgraded: up to `BS1_HOLD_WAIT` seconds
+     (1800) each, then masked all the same and a failure (exit 1). A timer's
+     own job that the list doesn't name (its `Triggers`, e.g.
+     `dnf-automatic.service`) is waited for the same way once the timer is
+     masked. `HOLD_UNITS`: `apt-daily.timer apt-daily.service
      apt-daily-upgrade.timer apt-daily-upgrade.service
      unattended-upgrades.service dnf-makecache.timer dnf-makecache.service
      dnf-automatic.timer dnf-automatic-install.timer
@@ -392,6 +400,12 @@ mybig512 conf). New and changed:
   does (the testbed's `ONBOARD_MACS` and the shared adapters), tries root
   with the pinned key on each address, and takes the first whose disk is the
   conf's serial (not the stick: no `/cdrom/.disk/backotter.json`). The
+  stick's address (`$STATE/rescue-ip`) is left out while the stick may be
+  there (its sshd refuses root, then drops the controller for a while);
+  once `reboot` has restarted the stick (`$STATE/rescue-gone`, removed when
+  find-rescue finds a stick) it is asked too, last: the stick and the
+  installed system share the onboard MAC and mostly get one DHCP lease, so
+  the restored system answers there. The
   address is cached in `$STATE/host-ip` and tried first next time, always
   rechecked; at most one sweep a minute. **`find-host`** (read-only) does it
   and prints `HOST=ADDRESS` and `NAME=HOSTNAME`; exit 0, or 1 if none.

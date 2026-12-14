@@ -10,7 +10,19 @@
 #                        unit bs1-hold-inhibit.service (systemd-run --collect);
 #                     2. the sleep targets masked --runtime;
 #                     3. each unit of HOLD_UNITS that is loaded and not masked
-#                        already: stopped if active, then masked --runtime
+#                        already: stopped if running, then masked --runtime.
+#                        Running is systemd's ActiveState active, reloading or
+#                        refreshing; a unit activating or deactivating (a
+#                        oneshot updater at work: apt-daily-upgrade.service
+#                        running unattended-upgrade, dnf-makecache.service)
+#                        is waited for, never stopped, since a TERM in mid-dpkg
+#                        or mid-rpm leaves the system half upgraded.  Up to
+#                        BS1_HOLD_WAIT seconds (1800) for each; one still at
+#                        work then is a failure (exit 1), masked but left
+#                        running.  One activating in auto-restart (a restart
+#                        loop, nothing running) is stopped at once.  A
+#                        timer's own job, should the list not name it
+#                        (dnf-automatic.service), is waited for the same way.
 #   bs1-hold off      undo what the state file says this hold did: unmask,
 #                     start again what it stopped (timers, sockets, snapd and
 #                     packagekit only), stop the inhibitor, delete the state
@@ -27,7 +39,7 @@
 #
 # The state, one line per change, as it is made (temp file and rename):
 #   inhibit           the inhibitor unit was started
-#   stopped UNIT      UNIT was active and was stopped
+#   stopped UNIT      UNIT was running and was stopped
 #   masked UNIT       UNIT was masked --runtime
 #
 # Exit: 0; 1 a part failed (what was done stays in the state, so off undoes
@@ -36,6 +48,10 @@
 # BS1_HOLD_ROOT (tests only) is put before /run's paths.
 
 set -u
+
+WAIT=${BS1_HOLD_WAIT:-1800}
+POLL=5
+case $WAIT in ''|*[!0-9]*) echo "bs1-hold: BS1_HOLD_WAIT is seconds" >&2; exit 2 ;; esac
 
 R=${BS1_HOLD_ROOT:-}
 DIR=$R/run/bs1-hold
@@ -49,6 +65,7 @@ dnf5-automatic.timer packagekit.service packagekit-offline-update.service fwupd-
 pamac-mirrorlist.timer pamac-cleancache.timer tuxedo-tomte.timer tuxedo-tomte.service
 transactional-update.timer rebootmgr.service pve-daily-update.timer pop-system-updater.service
 mintupdate-automation-upgrade.timer mintupdate-automation-autoremove.timer snapd.service snapd.socket"
+LISTED=$(echo $HOLD_UNITS)
 # What off starts again, of what on stopped: these only wait for their time
 # or a request.  A service such as apt-daily.service would run its job now.
 restartable() {
@@ -75,6 +92,31 @@ record() {
 recorded() { [ -e "$STATE" ] && grep -qxF -- "$1" "$STATE"; }
 # load_state UNIT: systemd's LoadState of UNIT (loaded, not-found, masked...).
 load_state() { systemctl show -p LoadState "$1" 2>/dev/null | sed -n 's/^LoadState=//p'; }
+# active_state UNIT: its ActiveState (active, activating, deactivating,
+# reloading, refreshing, inactive, failed), with /auto-restart added when it
+# waits to be started again (a restart loop: nothing of it runs).
+active_state() {
+    as=$(systemctl show -p ActiveState "$1" 2>/dev/null | sed -n 's/^ActiveState=//p')
+    if [ "$as" = activating ] &&
+            [ "$(systemctl show -p SubState "$1" 2>/dev/null | sed -n 's/^SubState=//p')" = auto-restart ]; then
+        as=activating/auto-restart
+    fi
+    echo "$as"
+}
+# settle UNIT: wait, up to WAIT seconds, for UNIT to leave activating and
+# deactivating (auto-restart aside).  1 if it hasn't.
+settle() {
+    waited=0
+    while :; do
+        case $(active_state "$1") in
+        activating|deactivating) ;;
+        *) return 0 ;;
+        esac
+        [ "$waited" -lt "$WAIT" ] || return 1
+        sleep "$POLL"
+        waited=$((waited + POLL))
+    done
+}
 inhibitor_up() { systemctl is-active --quiet "$UNIT.service"; }
 
 hold_on() {
@@ -109,7 +151,20 @@ hold_on() {
         case $(load_state "$u") in
         ''|not-found|masked) continue ;;
         esac
-        if systemctl is-active --quiet "$u"; then
+        st=$(active_state "$u")
+        case $st in
+        activating|deactivating)
+            echo "$u is $st: waiting for it to finish (up to ${WAIT}s)"
+            if settle "$u"; then
+                st=$(active_state "$u")
+            else
+                echo "bs1-hold: $u is still $(active_state "$u") after ${WAIT}s: masked, left running" >&2
+                rc=1
+                st=busy
+            fi ;;
+        esac
+        case $st in
+        active|reloading|refreshing|*/auto-restart)
             if systemctl stop "$u" >/dev/null 2>&1; then
                 record "stopped $u" || rc=1
                 echo "stopped $u"
@@ -117,8 +172,8 @@ hold_on() {
                 echo "bs1-hold: couldn't stop $u" >&2
                 rc=1
                 continue
-            fi
-        fi
+            fi ;;
+        esac
         if systemctl mask --runtime "$u" >/dev/null 2>&1; then
             record "masked $u" || rc=1
             echo "masked $u (--runtime)"
@@ -126,6 +181,20 @@ hold_on() {
             echo "bs1-hold: couldn't mask $u" >&2
             rc=1
         fi
+        # A timer's job that isn't in the list (dnf-automatic.service,
+        # pve-daily-update.service...): stopping the timer leaves it at
+        # work, so it is waited for too (its timer masked now, nothing
+        # starts it again).
+        case $u in *.timer) ;; *) continue ;; esac
+        for j in $(systemctl show -p Triggers "$u" 2>/dev/null | sed -n 's/^Triggers=//p'); do
+            case " $LISTED " in *" $j "*) continue ;; esac
+            st=$(active_state "$j")
+            case $st in activating|deactivating) ;; *) continue ;; esac
+            echo "$j (of $u) is $st: waiting for it to finish (up to ${WAIT}s)"
+            settle "$j" && continue
+            echo "bs1-hold: $j is still $(active_state "$j") after ${WAIT}s: left running" >&2
+            rc=1
+        done
     done
     echo "HOLD=on"
     return $rc

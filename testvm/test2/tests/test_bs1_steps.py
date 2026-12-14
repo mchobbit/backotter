@@ -267,15 +267,35 @@ class FindHost(Case):
         self.assertEqual(log[0], "root@192.0.2.77 check")
 
     def test_never_the_stick(self):
-        self.machine("192.0.2.54", X13)     # the stick, by rescue-ip
-        self.machine("192.0.2.55", X13)     # another stick, by its marker
+        """The stick, by its marker, never; its address (rescue-ip) not at
+        all while the stick may be there (its sshd refuses root, then drops
+        everybody); once reboot has restarted it (rescue-gone), asked last,
+        and the installed system found there (one MAC, one DHCP lease)."""
+        self.machine("192.0.2.54", X13)     # the restored system, at the old rescue-ip
+        self.machine("192.0.2.55", X13)     # a stick, by its marker
         (self.t / "m/192.0.2.55/stick").touch()
         (self.state(X13) / "rescue-ip").write_text("192.0.2.54\n")
         (self.t / "arp").write_text(f"? (192.0.2.54) at {X13_MAC} [ether] on eth0\n? (192.0.2.55) at {X13_MAC} [ether] on eth0\n")
         r, log = self.go("find-host", conf="x13")
         self.assertEqual(r.returncode, 1)
-        self.assertNotIn("root@192.0.2.54 check", log)
+        self.assertFalse([ln for ln in log if ln.startswith("root@192.0.2.54 ")])
         self.assertIn("root@192.0.2.55 marker", log)
+        self.assertFalse((self.state(X13) / "host-ip").exists())
+        # After reboot.
+        (self.state(X13) / "host-sweep").unlink()
+        (self.state(X13) / "rescue-gone").touch()
+        r, log = self.go("find-host", conf="x13")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines()[0], "HOST=192.0.2.54")
+        self.assertEqual((self.state(X13) / "host-ip").read_text(), "192.0.2.54\n")
+        self.assertLess(log.index("root@192.0.2.55 marker"), log.index("root@192.0.2.54 check"))
+        # The stick up again at its address all the same: its marker refuses it.
+        (self.state(X13) / "host-ip").unlink()
+        (self.state(X13) / "host-sweep").unlink()
+        (self.t / "m/192.0.2.54/stick").touch()
+        r, log = self.go("find-host", conf="x13")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("root@192.0.2.54 marker", log)
         self.assertFalse((self.state(X13) / "host-ip").exists())
 
     def test_once_a_minute(self):

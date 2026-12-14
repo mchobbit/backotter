@@ -410,6 +410,17 @@ HWDB_REMADE = ["etc/udev/hwdb.bin"]
 TMPFILES_TMP = "usr/lib/tmpfiles.d/tmp.conf"
 TMP_LABELS = (b"system_u:object_r:root_t:s0\x00", b"system_u:object_r:tmp_t:s0\x00")
 
+# Alpine restored onto an NVMe disk or an SD card: load adds that disk's word
+# to mkinitfs.conf's features when they lack it (holt/src/load/mkinitfs.rs; the
+# user's decision, 2026-12-14).  The list of the restored system has what the
+# file would hash to without the words load can add, at the end of the value as
+# it adds them (mkinitfs_without), so the change is expected only when the
+# baseline's file is that, byte for byte, with the same mode and owner: its
+# mtime is load's.  Any other change of it, or of its attributes, is unexpected.
+MKINITFS_CONF = "etc/mkinitfs/mkinitfs.conf"
+MKINITFS_WITHOUT = "/mkinitfs-without"
+MKINITFS_ADDS = ("nvme", "mmc", "nvme mmc")
+
 # Proxmox VE (a baseline with pvebanner: docs/design/proxmox.md).  These are
 # written again with the same bytes: pvebanner.service writes etc/issue at
 # every boot, from the address /etc/hosts gives the node; the restore's
@@ -2489,6 +2500,9 @@ def write(root, out, layout=None):
         present = abroot_present(root)
         if present:
             f.write(f"{ABROOT_PRESENT}\t{present}\n")
+        mkinitfs = mkinitfs_without(root)
+        if mkinitfs:
+            f.write(f"{MKINITFS_WITHOUT}\t{json.dumps(mkinitfs, sort_keys=True)}\n")
         steamos = os.path.isfile(os.path.join(root, STEAMOS_SOURCE))
         ovl = OvlCtx(ovl_layout_pairs(layout), ovl_layout_seen(layout)) if steamos else None
         if steamos:
@@ -2557,7 +2571,7 @@ def read(path):
             if rel == OSTREE_DEFAULT:
                 default = rest[0]
                 continue
-            if rel in (ABROOT_PRESENT, STEAMOS_CONF):
+            if rel in (ABROOT_PRESENT, STEAMOS_CONF, MKINITFS_WITHOUT):
                 continue
             # A socket belongs to the process that made it, and isn't backed up.
             if not stat.S_ISSOCK(int(rest[0], 8)):
@@ -2706,6 +2720,41 @@ def tmp_relabeled(rel, a, b):
     if {k for k in set(x) | set(y) if x.get(k) != y.get(k)} != {"security.selinux"}:
         return False
     return tuple(base64.b64decode(v.get("security.selinux") or "") for v in (x, y)) == TMP_LABELS
+
+
+def mkinitfs_without(root):
+    """{WORDS: [size, SHA-256]} of ROOT's mkinitfs.conf without each of
+    MKINITFS_ADDS at the end of its one features="..." line; {} for none."""
+    try:
+        with open(os.path.join(root, MKINITFS_CONF), "rb") as f:
+            b = f.read()
+    except OSError:
+        return {}
+    out = {}
+    for words in MKINITFS_ADDS:
+        was, n = re.subn(rb'^(features="[^"\n]*) ' + words.encode() + rb'"', rb'\1"', b, flags=re.M)
+        if n == 1:
+            out[words] = [str(len(was)), hashlib.sha256(was).hexdigest()]
+    return out
+
+
+def read_mkinitfs(path):
+    """The manifest's mkinitfs_without, {} where it has none."""
+    with open(path, encoding="utf-8", errors="surrogateescape") as f:
+        for _, line in zip(range(8), f):
+            rel, _, rest = line.rstrip("\n").partition("\t")
+            if rel == MKINITFS_WITHOUT:
+                return json.loads(rest)
+    return {}
+
+
+def mkinitfs_added(old, new, without):
+    """The words load added to mkinitfs.conf (MKINITFS_WITHOUT), or None:
+    nothing but them and the mtime differs."""
+    a, b = old.get(MKINITFS_CONF), new.get(MKINITFS_CONF)
+    if a is None or b is None or a[:3] != b[:3] or not stat.S_ISREG(int(a[0], 8)) or not links_same(a, b):
+        return None
+    return next((w for w, row in without.items() if w in MKINITFS_ADDS and [a[3], a[5]] == row and a[5] != b[5]), None)
 
 
 def compress_property(a, b):
@@ -2901,6 +2950,10 @@ def compare(old_path, new_path, reformatted=False):
     if tmp_first:
         print(f"first boot: the baseline has no {' or '.join(UPDATE_STAMPS)}, so systemd-tmpfiles' label on /tmp is expected "
               "(root_t to tmp_t alone)")
+    mkinitfs = mkinitfs_added(old, new, read_mkinitfs(new_path))
+    if mkinitfs:
+        print(f"Alpine: load added {mkinitfs!r} to {MKINITFS_CONF}'s features for the disk restored onto: expected, with a new mtime; "
+              "nothing else in it changed")
     pve = PROXMOX_REMADE if PROXMOX_SOURCE in old else []
     if pve:
         print(f"Proxmox VE: written again by a boot or the restore, so with new mtimes, but the same otherwise: {' '.join(p for p in pve if p in old)}")
@@ -2999,6 +3052,7 @@ def compare(old_path, new_path, reformatted=False):
                        and not any(fnmatch.fnmatch(p, pat) for pat in slk_expected + mga_expected + pclos_expected + tn_expected + bsd + su_expected + first_boot)
                        and not (pclos and pclos_run_ok(label, p, old))
                        and not (runit and runit_ok(label, p, old, new))
+                       and not (mkinitfs and label == "changed" and p == MKINITFS_CONF)
                        and not (eos and easyos_copy_ok(label, p, eos, old, new))
                        and not any(fnmatch.fnmatch(p, pat) for pat in pear_expected)
                        and not (label == "changed" and tn_changed_ok(p, old[p], new[p], tn_changed))

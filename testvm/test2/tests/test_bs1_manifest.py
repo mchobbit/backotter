@@ -895,6 +895,72 @@ class SnapperFilelist(unittest.TestCase):
             self.assertIn(f"added: {p}", out)
 
 
+class AlpineMkinitfs(unittest.TestCase):
+    """Alpine restored onto NVMe: load adds nvme to mkinitfs.conf's features
+    (2026-12-14).  Only that word (or mmc), there, and nothing else of the
+    file but its mtime."""
+
+    WAS = 'features="ata base ide scsi usb virtio ext4 lvm"\n'
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, M.MKINITFS_CONF, self.WAS)
+        put(self.root, "etc/alpine-release", "3.24.3\n")
+
+    def compare(self, text, also=lambda: None):
+        a, b = self.t / "a.tsv", self.t / "b.tsv"
+        p = self.root / M.MKINITFS_CONF
+        M.write(str(self.root), str(a))
+        p.write_text(text)
+        t = time.time() + 100
+        os.utime(p, (t, t))
+        also()
+        M.write(str(self.root), str(b))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b))
+        return rc, buf.getvalue()
+
+    def test_the_added_word(self):
+        for words in ("nvme", "mmc", "nvme mmc"):
+            put(self.root, M.MKINITFS_CONF, self.WAS)
+            rc, out = self.compare(self.WAS.replace('lvm"', f'lvm {words}"'))
+            self.assertEqual(rc, 0, out)
+            self.assertIn("changed: 1, of which unexpected: 0", out)
+            self.assertIn(f"load added {words!r} to etc/mkinitfs/mkinitfs.conf's features", out)
+
+    def test_anything_else_is_unexpected(self):
+        for text in (self.WAS,                                       # only its mtime
+                     self.WAS.replace('lvm"', 'lvm raid"'),          # another word
+                     self.WAS.replace('"ata', '"nvme ata'),          # not where load adds it
+                     self.WAS.replace(' lvm"', ' nvme"'),            # a word lost
+                     self.WAS.replace('lvm"', 'lvm nvme"') + "#\n",  # more than the word
+                     self.WAS.replace('lvm"', "lvm  nvme\"")):
+            with self.subTest(text=text):
+                put(self.root, M.MKINITFS_CONF, self.WAS)
+                rc, out = self.compare(text)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("\nchanged: etc/mkinitfs/mkinitfs.conf", out)
+                self.assertNotIn("load added", out)
+
+    def test_mode_and_attributes_are_held(self):
+        new = self.WAS.replace('lvm"', 'lvm nvme"')
+        rc, out = self.compare(new, lambda: (self.root / M.MKINITFS_CONF).chmod(0o600))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("\nchanged: etc/mkinitfs/mkinitfs.conf", out)
+        # A word the baseline had already isn't an addition of load's.
+        put(self.root, M.MKINITFS_CONF, new)
+        rc, out = self.compare(new)
+        self.assertEqual(rc, 1, out)
+
+    def test_a_list_without_the_row(self):
+        # An older list of the restored system: nothing is excused.
+        (self.t / "old.tsv").write_text("etc\t0o40755\t0\t0\t0\t0\t-\t-\n")
+        self.assertEqual(M.read_mkinitfs(str(self.t / "old.tsv")), {})
+
+
 class SystemdFirstBoot(unittest.TestCase):
     """A system backed up before it ever finished a boot (no .updated stamp):
     the restored copy's first boot compiles etc/udev/hwdb.bin again and gives

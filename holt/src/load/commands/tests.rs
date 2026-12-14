@@ -2013,6 +2013,66 @@ fn bootloader_id_of_several_esp_dirs() {
         );
         assert_eq!(id_of("debian", lsb, &no_fb), "debian");
     }
+    // Ubuntu's grub-install (2.12 and later, by grub2-common's version)
+    // overwrites the fallback by default, so nothing says it is left as
+    // restored; the steps themselves are the same, and a --reformat that
+    // reaches GRUB's filesystem is refused as elsewhere, saying why.
+    let ubuntu_beside = |fb: &str| {
+        format!(
+            r#"{{"path": "EFI/BOOT/BOOTX64.EFI"{fb}}}, {{"path": "EFI/arch/grubx64.efi"}}, {{"path": "EFI/ubuntu/grubx64.efi"}}, {{"path": "EFI/ubuntu/shimx64.efi"}}"#
+        )
+    };
+    let with_grub = |files: &str, version: &str, extra: &[&str]| {
+        let j = json_of("ubuntu", lsb, files, true).replacen(
+            r#""efi": {"entries": []}"#,
+            &format!(r#""packages": {{"grub2-common": "{version}"}}, "efi": {{"entries": []}}"#),
+            1,
+        );
+        assert!(j.contains(version));
+        let b = built_from(&j, extra);
+        (
+            b.problems.join("\n"),
+            b.notes.join("\n"),
+            text(b.stage(Stage::Boot)),
+        )
+    };
+    let overwritten = "the booting fallback EFI/BOOT/BOOTX64.EFI is a copy of EFI/arch's loader, and is overwritten: GRUB is written to EFI/ubuntu, and this system's grub-install (Ubuntu's) writes EFI/ubuntu's loader to the fallback path too";
+    let refused =
+        "--reformat: the booting fallback EFI/BOOT/BOOTX64.EFI is a copy of EFI/arch's GRUB, ";
+    let arch_fb = ubuntu_beside(r#", "same_as": "EFI/arch/grubx64.efi""#);
+    let lone_fb = ubuntu_beside("");
+    let reformat: &[&str] = &["--reformat", "/=ext4"];
+    let (_, _, plain) = with_grub(&arch_fb, "2.06-2ubuntu7.2", &[]);
+    for v in ["2.12-1ubuntu7.3", "2.14-2ubuntu2.1"] {
+        let (p, n, t) = with_grub(&arch_fb, v, &[]);
+        assert!(
+            n.contains(overwritten) && !n.contains("not renewed") && !p.contains("fallback"),
+            "{p}\n{n}"
+        );
+        assert_eq!(t, plain);
+        let (p, n, _) = with_grub(&arch_fb, v, reformat);
+        assert!(
+            p.contains(&format!("{refused}which this system's grub-install"))
+                && !p.contains("not renewed")
+                && n.contains(overwritten),
+            "{p}\n{n}"
+        );
+        let (p, n, _) = with_grub(&lone_fb, v, reformat);
+        assert!(
+            !p.contains("fallback") && !n.contains("left as restored"),
+            "{p}\n{n}"
+        );
+    }
+    // Not Debian's, nor an Ubuntu's before 2.12.
+    for v in ["2.12-9+deb13u2", "2.06-2ubuntu7.2"] {
+        let (p, n, _) = with_grub(&arch_fb, v, reformat);
+        assert!(
+            n.contains(&unrenewed("arch")) && p.contains(&format!("{refused}not renewed")),
+            "{p}\n{n}"
+        );
+        let (_, n, _) = with_grub(&lone_fb, v, reformat);
+        assert!(n.contains("left as restored"), "{n}");
+    }
     // Ubuntu beside Fedora: the ID's, though EFI/fedora comes first.
     let ubuntu = r#"{"path": "EFI/fedora/shimx64.efi"}, {"path": "EFI/ubuntu/shimx64.efi"}"#;
     assert_eq!(id_of("ubuntu", lsb, ubuntu), "ubuntu");

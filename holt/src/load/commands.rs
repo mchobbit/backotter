@@ -8210,12 +8210,23 @@ impl Builder<'_> {
                 let reformat_grub = !self.opts.reformats.is_empty() && self.reformat_reaches_grub();
                 if !self.opts.removable {
                     let fb = n.fallback;
+                    // Ubuntu's own grub-install writes the fallback too,
+                    // without being asked: nothing is left as restored.
+                    // The --reformat problem stays (that the fallback may
+                    // be another system's is still worth a stop), saying so.
+                    let by_default = self.grub_install_writes_fallback();
                     if let Some((other, grub_copy)) = self.unrenewed_fallback(&id) {
-                        self.notes.push(format!("the booting fallback {fb} is a copy of EFI/{other}'s loader, not renewed: GRUB is written to EFI/{id}, and with no boot entry the firmware boots the fallback as restored (on a shared ESP it can be another system's)"));
-                        if grub_copy && reformat_grub {
+                        self.notes.push(if by_default {
+                            format!("the booting fallback {fb} is a copy of EFI/{other}'s loader, and is overwritten: GRUB is written to EFI/{id}, and this system's grub-install (Ubuntu's) writes EFI/{id}'s loader to the fallback path too, by default (on a shared ESP the old one can be another system's)")
+                        } else {
+                            format!("the booting fallback {fb} is a copy of EFI/{other}'s loader, not renewed: GRUB is written to EFI/{id}, and with no boot entry the firmware boots the fallback as restored (on a shared ESP it can be another system's)")
+                        });
+                        if grub_copy && reformat_grub && by_default {
+                            self.problems.push(format!("--reformat: the booting fallback {fb} is a copy of EFI/{other}'s GRUB, which this system's grub-install (Ubuntu's) overwrites with EFI/{id}'s loader by default: give --removable to say that it may (this system's loader at the fallback path, over EFI/{other}'s copy, then checked)"));
+                        } else if grub_copy && reformat_grub {
                             self.problems.push(format!("--reformat: the booting fallback {fb} is a copy of EFI/{other}'s GRUB, not renewed; if it is this system's GRUB as it was, it reads /boot only as the old filesystem type and the firmware stops in grub rescue: give --removable (this system's GRUB at the fallback path, over EFI/{other}'s copy) or leave out --reformat"));
                         }
-                    } else if reformat_grub && self.fallback_left_alone() {
+                    } else if reformat_grub && !by_default && self.fallback_left_alone() {
                         self.notes.push(format!("--reformat: the booting fallback {fb} is no copy of EFI/{id}'s loader and is left as restored; if it is this system's GRUB it reads /boot only as the old filesystem type: give --removable to put this system's GRUB there"));
                     }
                 }
@@ -9768,6 +9779,21 @@ impl Builder<'_> {
             || matches!(self.layout.str_at(&["os", "id"]), Some(id) if DEBIAN_GRUB_IDS.contains(&id))
     }
 
+    /// Whether the source's grub-install writes the fallback path by default
+    /// (shim, or GRUB without it; `debian_grub_removable`): Ubuntu's since
+    /// 2.12, by the version of the package it comes in, grub2-common
+    /// ("2.12-1ubuntu7.3", also on TUXEDO OS, Mint, elementary, Zorin).
+    /// For the plan's messages only: what is run doesn't depend on it.
+    fn grub_install_writes_fallback(&self) -> bool {
+        ["grub2-common", "grub-common"]
+            .iter()
+            .find_map(|p| self.layout.str_at(&["boot", "packages", p]))
+            .is_some_and(|v| {
+                v.contains("ubuntu")
+                    && super::reformat::package_version(v).is_some_and(|n| n >= (2, 12))
+            })
+    }
+
     /// Whether the source's ESP had its fallback loader (EFI/BOOT/BOOTX64.EFI,
     /// BOOTAA64.EFI) as a byte copy of GRUB's image in EFI/ID, as the
     /// dump's ESP inventory says (its `same_as`, which names the first copy
@@ -10399,7 +10425,8 @@ impl Builder<'_> {
     /// than ID's, and whether what it copies there is the GRUB image (not
     /// only the shim; a directory whose GRUB it copies first): load writes
     /// GRUB into EFI/ID and leaves the fallback as restored, since on a
-    /// shared ESP it can be another system's (docs/design/sparky.md).
+    /// shared ESP it can be another system's (docs/design/sparky.md);
+    /// Ubuntu's grub-install overwrites it (`grub_install_writes_fallback`).
     fn unrenewed_fallback(&self, id: &str) -> Option<(String, bool)> {
         if self.entry_bootloader_id().is_some() {
             return None;

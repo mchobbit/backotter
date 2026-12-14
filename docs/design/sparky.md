@@ -566,6 +566,18 @@ fsmeta/judge comparison.
       `--reformat` of this one does not break, and `--removable` would
       overwrite it: the note only. Both are uncoded (code `other` in
       `--json`), as the boot stage's other notes and problems.
+    - Ubuntu's grub-install (2.12 and later, by grub2-common's version:
+      `grub_install_writes_fallback()`; Ubuntu, TUXEDO OS, Mint,
+      elementary, Zorin, KDE neon) writes the fallback path by default,
+      so there the fallback is overwritten with `EFI/<id>`'s loader,
+      another system's or not, with or without `--removable`. Only the
+      words differ: the note says "and is overwritten", the `--reformat`
+      problem says the same and asks for `--removable`, and the
+      pure-removable note below is not given. 2.12's default was seen
+      (docs/design/tuxedo.md); 2.14's is assumed the same. **Open, for
+      the user:** whether to keep another system's fallback there
+      (`--no-extra-removable`), and whether the `--reformat` problem
+      should go for these systems, since the fallback is renewed.
     - A pure-removable source: its GRUB only at the fallback path
       (`grub-install --removable`), no copy in any `EFI/<id>`, beside a
       stale directory (a leftover `EFI/arch`, the single candidate) or

@@ -421,6 +421,35 @@ fn tuxedo_fallback_as_ubuntu() {
     assert_eq!(bt, text(&ub, Stage::Boot));
 }
 
+/// On an ESP shared with Arch, no NVRAM entry, the fallback a copy of
+/// Arch's GRUB: GRUB goes to EFI/tuxedo, and the plan says that TUXEDO's
+/// grub-install (Ubuntu's 2.12) overwrites the fallback, not that it is
+/// left as restored.
+#[test]
+fn tuxedo_fallback_of_another_system() {
+    let (mut v, _) = plan(Kind::Stock, &[]);
+    set_at(&mut v, &["boot", "efi", "entries"], Value::Arr(vec![]));
+    let mut esp = arr(&v, &["boot", "esps"])[0].clone();
+    let files = crate::json::parse(
+        r#"[{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/arch/grubx64.efi"},
+            {"path": "EFI/arch/grubx64.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"},
+            {"path": "EFI/tuxedo/grubx64.efi"},
+            {"path": "EFI/tuxedo/shimx64.efi"}]"#,
+    )
+    .unwrap();
+    set_at(&mut esp, &["contents", "files"], files);
+    set_at(&mut v, &["boot", "esps"], Value::Arr(vec![esp]));
+    let b = plan_of(&v, &[]).unwrap();
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(text(&b, Stage::Boot).contains(&format!("\n{INSTALL}\n")));
+    let n = b.notes.join("\n");
+    assert!(
+        n.contains("is a copy of EFI/arch's loader, and is overwritten: GRUB is written to EFI/tuxedo")
+            && !n.contains("not renewed"),
+        "{n}"
+    );
+}
+
 /// Refused: a TUXEDO OS that isn't 24.04 (22.04's TUXEDO OS 2/3, a 26.04),
 /// at dump and at load, and another system calling itself Ubuntu-like.
 #[test]

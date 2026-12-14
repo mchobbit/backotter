@@ -989,7 +989,9 @@ fn target_sector_size(
 /// against LAYOUT, in DEVICE's own logical sector size, a line on stderr
 /// for each raw partition it reads (for the boot stage's log).  `--nvram`:
 /// the boot stage makes `ZimaOS`'s NVRAM entry, so a mismatch's remedy
-/// gives its command.  Reads and writes nothing but its report.  Exit 0
+/// gives its command.  DEVICE is read past its page cache
+/// (`FileSource::open_direct`); where it can't be, that is exit 3, not a
+/// check of what may be stale.  Reads and writes nothing but its report.  Exit 0
 /// when all agree, 1 on a mismatch (each said, then what to do), 2 on bad
 /// usage, 3 when the layout or the disk can't be read; anything but 0
 /// fails the boot stage.
@@ -1015,7 +1017,10 @@ pub fn main_with(args: &[String], sysfs_root: &std::path::Path) -> u8 {
         let l = Layout::from_json(v).map_err(|e| format!("{layout}: {e}"))?;
         of(&l.v).ok_or_else(|| format!("{layout}: no boot.zimaos (not a ZimaOS dump)"))?;
         let path = std::path::Path::new(dev);
-        let src = crate::bytes::FileSource::open(path).map_err(|e| format!("{dev}: {e}"))?;
+        // Past the disk's cache: raw-write wrote (and synced) through the
+        // partitions' nodes, and the disk's cache can still hold the zeros
+        // the partition stage wrote (BackShot1 on g3, 2026-12-14).
+        let src = crate::bytes::FileSource::open_direct(path).map_err(|e| format!("{dev}: {e}"))?;
         let ss = target_sector_size(path, &src, sysfs_root)?;
         let cx = Context {
             disk: dev.clone(),

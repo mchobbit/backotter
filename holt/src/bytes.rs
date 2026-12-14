@@ -105,6 +105,33 @@ pub struct FileSource {
     file: File,
     size: u64,
     head: OnceCell<Vec<u8>>,
+    /// Opened with `O_DIRECT` (`open_direct`).
+    direct: bool,
+}
+
+/// What `FileSource` reads in: a multiple of it at a multiple of it (into
+/// memory at one, with `O_DIRECT`), whatever the sector size.
+const BLOCK: u64 = 4096;
+
+/// Linux's `O_DIRECT`, from its fcntl.h (holt has no libc crate): it differs
+/// by architecture.  None for one not listed.
+#[cfg(target_os = "linux")]
+const fn o_direct() -> Option<i32> {
+    if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
+        Some(0o200_000)
+    } else if cfg!(any(target_arch = "powerpc", target_arch = "powerpc64")) {
+        Some(0o400_000)
+    } else if cfg!(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    )) {
+        Some(0o40_000)
+    } else {
+        None
+    }
 }
 
 impl FileSource {
@@ -117,6 +144,52 @@ impl FileSource {
             file,
             size,
             head: OnceCell::new(),
+            direct: false,
+        })
+    }
+
+    /// `open`, but a Linux block device is read past its page cache
+    /// (`O_DIRECT`): what the disk holds.  The kernel keeps one cache for a
+    /// disk and one for each of its partitions, so a read through one node
+    /// can give bytes older than a write through another (md's own writes
+    /// pass them all).  Such a write must have been synced first.  An image
+    /// file has one cache, always right, and is read as by `open`; so is any
+    /// device elsewhere.  A block device that can't be opened so is an
+    /// error, never read through the cache instead.
+    ///
+    /// # Errors
+    ///
+    /// When `path` can't be opened (so), or sought to its end.
+    pub fn open_direct(path: &Path) -> std::io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if std::fs::metadata(path)?.file_type().is_block_device() {
+                return Self::open_o_direct(path);
+            }
+        }
+        Self::open(path)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_o_direct(path: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flag = o_direct().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "no O_DIRECT known for this architecture",
+            )
+        })?;
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flag)
+            .open(path)?;
+        let size = file.seek(SeekFrom::End(0))?;
+        Ok(Self {
+            file,
+            size,
+            head: OnceCell::new(),
+            direct: true,
         })
     }
 
@@ -127,6 +200,7 @@ impl FileSource {
             file: File::open(path)?,
             size,
             head: OnceCell::new(),
+            direct: false,
         })
     }
 
@@ -138,6 +212,7 @@ impl FileSource {
             file: self.file,
             size,
             head: OnceCell::new(),
+            direct: self.direct,
         }
     }
 
@@ -147,10 +222,19 @@ impl FileSource {
     /// in a u64 reads nothing (unchecked, it wrapped, and `end - start`
     /// asked for a buffer the size of the device).
     fn raw_read(&self, offset: u64, len: usize) -> Vec<u8> {
-        const A: u64 = 4096;
+        const A: u64 = BLOCK;
         let Some(stop) = offset.checked_add(len as u64) else {
             return Vec::new();
         };
+        // O_DIRECT takes no read that ends off a sector, as one past the end may.
+        let stop = if self.direct {
+            stop.min(self.size)
+        } else {
+            stop
+        };
+        if stop < offset {
+            return Vec::new();
+        }
         let start = offset - offset % A;
         let end = stop.div_ceil(A).saturating_mul(A).min(self.size.max(stop));
         let skip = (offset - start) as usize;
@@ -164,17 +248,28 @@ impl FileSource {
     }
 
     fn raw_read_exact(&self, offset: u64, len: usize) -> Vec<u8> {
-        let mut buf = vec![0u8; len];
+        // O_DIRECT also wants the memory it reads into aligned.
+        let spare = if self.direct { BLOCK as usize } else { 0 };
+        let mut buf = vec![0u8; len.saturating_add(spare)];
+        let pad = if self.direct {
+            buf.as_ptr().align_offset(BLOCK as usize).min(spare)
+        } else {
+            0
+        };
         let mut got = 0;
         while got < len {
-            match self.file.read_at(&mut buf[got..], offset + got as u64) {
+            match self
+                .file
+                .read_at(&mut buf[pad + got..pad + len], offset + got as u64)
+            {
                 Ok(0) => break,
                 Ok(n) => got += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
-        buf.truncate(got);
+        buf.truncate(pad + got);
+        buf.drain(..pad);
         buf
     }
 }
@@ -505,6 +600,60 @@ mod tests {
         let s = FileSource::open(&path).unwrap().with_size(HEAD as u64);
         assert_eq!(s.size(), HEAD as u64);
         assert_eq!(s.read_at(0, 16), data[0..16].to_vec());
+    }
+
+    /// `O_DIRECT` reads (forced here on a file: a test has no block device)
+    /// give what buffered ones do, at any offset and length, past the end
+    /// too.  Nothing to test where the file system refuses `O_DIRECT`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn file_source_direct_reads_as_buffered() {
+        let dir = crate::testutil::TempDir::new("bytes-direct");
+        let path = dir.path().join("img");
+        let data: Vec<u8> = (0..HEAD + 3 * 4096).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        File::open(&path).unwrap().sync_all().unwrap();
+        let d = match FileSource::open_o_direct(&path) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("no O_DIRECT here: {e}");
+                return;
+            }
+        };
+        let b = FileSource::open(&path).unwrap();
+        assert!(d.direct && !b.direct);
+        assert_eq!(d.size(), b.size());
+        let (head, end) = (HEAD as u64, data.len() as u64);
+        for (off, len) in [
+            (0, 16),
+            (513, 4096),
+            (head - 8, 16),
+            (head, 4096),
+            (head + 1, 4095),
+            (head + 4095, 4098),
+            (5, HEAD + 4096),
+            (end - 3, 3),
+            (end - 3, 512),
+            (end - 4096, 1 << 20),
+            (end, 10),
+            (end + 5000, 10),
+            (u64::MAX - 512, 16384),
+        ] {
+            assert_eq!(d.read_at(off, len), b.read_at(off, len), "{off}+{len}");
+        }
+        assert_eq!(d.read_exact_at(0, data.len()), Some(data));
+    }
+
+    /// An image file, and a missing one, are to `open_direct` as to `open`.
+    #[test]
+    fn open_direct_of_an_image_file() {
+        let dir = crate::testutil::TempDir::new("bytes-direct-img");
+        let path = dir.path().join("img");
+        std::fs::write(&path, b"hello").unwrap();
+        let f = FileSource::open_direct(&path).unwrap();
+        assert!(!f.direct);
+        assert_eq!(f.read_at(3, 10), b"lo".to_vec());
+        assert!(FileSource::open_direct(&dir.path().join("missing")).is_err());
     }
 
     #[test]

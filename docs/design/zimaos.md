@@ -566,6 +566,13 @@ noted; 7 is moot after step 0):
   goes to the boot stage's log. The check reads the target's GPT in the target's
   own logical sector size (sysfs's `logical_block_size`; an image file's
   by where its GPT header is), not the dump's.
+- **The check reads past the page cache** (2026-12-14). On g3 a right
+  restore failed it: Linux caches `/dev/sda` and `/dev/sda1` apart, the
+  partition stage's zeros were still in the disk's cache, and raw-write had
+  written p1 through its own node. `zimaos-check` now opens the disk with
+  `O_DIRECT` (`FileSource::open_direct`); raw-write has synced by then. A
+  disk that can't be opened so fails the check (exit 3). An image file is
+  read as before.
 - **Offline, every disk of the rescue system is looked at.** `dump --disk`
   reads each disk in `/sys/block` for the fixed PARTUUIDs, not only those
   it was given, and refuses (`duplicate`) when another one carries them:

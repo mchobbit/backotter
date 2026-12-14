@@ -1185,6 +1185,70 @@ macro_rules! dracut_keep_done {
     };
 }
 
+/// `dracut_keep_tab`!'s two sh functions.  `t` reads a crypttab and prints
+/// each line's device that is there, as MAJ:MIN; `u MAJ:MIN` prints that
+/// device and those under it (a partition's disk, an LV's PVs, an array's
+/// members), as dracut follows a host device.
+macro_rules! dracut_tab_fns {
+    () => {
+        "t() { while read -r x d _ || [ -n \"$x\" ]; do case $x in ''|\\#*) continue ;; esac; \
+case $d in UUID=*) d=/dev/disk/by-uuid/${d#*=} ;; PARTUUID=*) d=/dev/disk/by-partuuid/${d#*=} ;; ID=*) d=/dev/disk/by-id/${d#*=} ;; \
+LABEL=*) d=/dev/disk/by-label/${d#*=} ;; PARTLABEL=*) d=/dev/disk/by-partlabel/${d#*=} ;; /dev/*) ;; *) continue ;; esac; \
+set -- $(stat -L -c '%f %t %T' \"$d\" 2>/dev/null); case ${1-} in 6???) printf '%d:%d\\n' \"0x$2\" \"0x$3\" ;; esac; done; }; \
+u() { echo \"$1\"; for y in \"/sys/dev/block/$1/slaves/\"*/dev \"/sys/dev/block/$1/../dev\"; do [ ! -e \"$y\" ] || u \"$(cat \"$y\")\"; done; }; "
+    };
+}
+
+/// Before dracut: `c`, the restored image's own crypttab (`lsinitrd LSF`);
+/// empty when its listing `l` names none.
+macro_rules! dracut_tab_read {
+    ($lsf:literal) => {
+        concat!(
+            "c=; case $l in *etc/crypttab*) c=$(lsinitrd ",
+            $lsf,
+            " 2>/dev/null) ;; esac; "
+        )
+    };
+}
+
+/// dracut with `dracut_keep_args`! and `$to`, its image arguments, run so
+/// that the remade image keeps the crypttab lines the restored one had
+/// (docs/design/centos.md, "The swap's crypttab line").  Host-only, dracut
+/// takes a line of /etc/crypttab only for a device it counts as the
+/// host's (or with `force` or `x-initrd.attach`), and a swap counts only
+/// when it is on, which the rescue system's never is.  So a LUKS swap of
+/// its own lost its line, and with it its key, and the boot asked for its
+/// passphrase.
+///
+/// dracut runs as it always did.  Only when the image it made lacks a line
+/// the restored one had (`$lsf` reads both), whose device is there and
+/// still in /etc/crypttab, does it run again, with --add-device for that
+/// device and those under it: dracut then writes the line itself, and the
+/// rd.luks.uuid= the source's image had where it writes a host-only command
+/// line.  Any other system's image is the first run's.  The second run
+/// failing (a dracut without the option), the first is run once more, and
+/// its status is the step's.
+///
+/// A device goes as MAJ:MIN, a form `_get_fs_type` takes (dracut 049 to
+/// 109) and 99base doesn't: by its /dev name, a host-only command line
+/// would also make the boot wait for the device with no time limit, which
+/// the source's, where it was a swap, didn't.  `x` is digits, colons and
+/// the option alone, so it goes unquoted.  Each device once: dracut's
+/// `push_user_devs` stops at the first it already has.
+macro_rules! dracut_keep_tab {
+    ($opts:literal, $to:literal, $lsf:literal) => {
+        concat!(
+            "dracut --force ", $opts, dracut_keep_args!(), $to,
+            " && { x=; [ -z \"$c\" ] || x=$(n=\" $(lsinitrd ", $lsf, " 2>/dev/null | t | tr '\\n' ' ') \"; ",
+            "e=\" $(t 2>/dev/null </etc/crypttab | tr '\\n' ' ') \"; ",
+            "printf '%s\\n' \"$c\" | t | while read -r d; do case $n in *\" $d \"*) continue ;; esac; ",
+            "case $e in *\" $d \"*) u \"$d\" ;; esac; done | sort -u | sed 's/^/--add-device /'); ",
+            "[ -z \"$x\" ] || dracut --force ", $opts, dracut_keep_args!(), " $x", $to,
+            " || dracut --force ", $opts, dracut_keep_args!(), $to, "; }; "
+        )
+    };
+}
+
 /// The boot stage's dracut, in the restored system's chroot: each installed
 /// kernel's initramfs remade (not --regenerate-all: it takes every
 /// directory in /lib/modules, and a removed kernel can leave one behind
@@ -1229,6 +1293,25 @@ pub(crate) const DRACUT_EACH_KERNEL: &str = concat!(
     "[ \"$s\" -eq 0 ] || exit \"$s\"; n=$((n + 1)); done; [ \"$n\" -gt 0 ]"
 );
 
+/// `DRACUT_EACH_KERNEL` for a source with a crypttab: each remade image also
+/// keeps the crypttab lines the restored one had (`dracut_keep_tab`!).
+pub(crate) const DRACUT_EACH_KERNEL_TAB: &str = concat!(
+    dracut_tab_fns!(),
+    "n=0; for k in /lib/modules/*; do [ -d \"$k/kernel\" ] || continue; ",
+    dracut_keep_read!(
+        "-k \"${k##*/}\"",
+        "-k \"${k##*/}\" -f etc/cmdline.d/95resume.conf"
+    ),
+    dracut_tab_read!("-k \"${k##*/}\" -f etc/crypttab"),
+    dracut_keep_tab!(
+        "--kver \"${k##*/}\" ",
+        "",
+        "-k \"${k##*/}\" -f etc/crypttab"
+    ),
+    dracut_keep_done!(),
+    "[ \"$s\" -eq 0 ] || exit \"$s\"; n=$((n + 1)); done; [ \"$n\" -gt 0 ]"
+);
+
 /// `DRACUT_EACH_KERNEL`'s dracut for one kernel and one image, both named:
 /// `sh -c DRACUT_ONE_IMAGE sh KVER IMAGE`.  Gentoo's (`gentoo_initramfs)`:
 /// its 01-gentoo.conf is host-only too, so the image IMAGE was (read by
@@ -1242,6 +1325,17 @@ pub(crate) const DRACUT_ONE_IMAGE: &str = concat!(
     "dracut --force ",
     dracut_keep_args!(),
     " \"$i\" \"$k\"; ",
+    dracut_keep_done!(),
+    "exit \"$s\""
+);
+
+/// `DRACUT_ONE_IMAGE` for a source with a crypttab (`dracut_keep_tab`!).
+pub(crate) const DRACUT_ONE_IMAGE_TAB: &str = concat!(
+    dracut_tab_fns!(),
+    "k=$1; i=$2; ",
+    dracut_keep_read!("\"$i\"", "-f etc/cmdline.d/95resume.conf \"$i\""),
+    dracut_tab_read!("-f etc/crypttab \"$i\""),
+    dracut_keep_tab!("", " \"$i\" \"$k\"", "-f etc/crypttab \"$i\""),
     dracut_keep_done!(),
     "exit \"$s\""
 );
@@ -9193,6 +9287,9 @@ impl Builder<'_> {
                         false => Cmd::new(&["chroot", t, "dracut-rebuild"]),
                     }
                 }
+                Some("dracut") if self.has_crypttab() => {
+                    Cmd::new(&["chroot", t, "sh", "-c", DRACUT_EACH_KERNEL_TAB])
+                }
                 Some("dracut") => Cmd::new(&["chroot", t, "sh", "-c", DRACUT_EACH_KERNEL]),
                 // Alpine: mkinitfs KVER writes /boot/initramfs-FLAVOR.
                 Some("mkinitfs") => Cmd::new(&[
@@ -9227,6 +9324,11 @@ impl Builder<'_> {
                 _ => Cmd::new(&["chroot", t, "update-initramfs", "-u", "-k", "all"]),
             },
         )
+    }
+
+    /// Whether the source's crypttab has a line.
+    fn has_crypttab(&self) -> bool {
+        !self.layout.arr(&["storage", "crypttab"]).is_empty()
     }
 
     /// Whether the source's fstab swaps on a device (not a swap file: what
@@ -9299,7 +9401,8 @@ impl Builder<'_> {
                         self.notes.push(format!("Gentoo: kernel {v} has no /lib/modules/{v}, so dracut can't remake its initramfs; the restored one stays"));
                         continue;
                     }
-                    out.push(Cmd::new(&["chroot", t, "sh", "-c", DRACUT_ONE_IMAGE, "sh", &v, &format!("/boot/initramfs-{v}.img")])
+                    let one = if self.has_crypttab() { DRACUT_ONE_IMAGE_TAB } else { DRACUT_ONE_IMAGE };
+                    out.push(Cmd::new(&["chroot", t, "sh", "-c", one, "sh", &v, &format!("/boot/initramfs-{v}.img")])
                         .why(format!("kernel {v}'s initramfs, by the name installkernel gives it, with the restored image's modules and resume")));
                 }
                 if with_image == 0 {

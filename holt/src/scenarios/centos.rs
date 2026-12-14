@@ -550,7 +550,7 @@ fn centos10_guest() {
     let d = bt
         .find(&format!(
             "chroot /mnt/bko-target sh -c {}\n",
-            shell_quote(crate::load::commands::DRACUT_EACH_KERNEL)
+            shell_quote(crate::load::commands::DRACUT_EACH_KERNEL_TAB)
         ))
         .expect(&bt);
     let cfg = bt
@@ -760,7 +760,7 @@ fn centos10_backshot1_adopted() {
     assert!(
         bt.contains(&format!(
             "chroot /mnt/bko-target sh -c {}\n",
-            shell_quote(crate::load::commands::DRACUT_EACH_KERNEL)
+            shell_quote(crate::load::commands::DRACUT_EACH_KERNEL_TAB)
         )),
         "{bt}"
     );

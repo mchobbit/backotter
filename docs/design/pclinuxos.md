@@ -1464,6 +1464,21 @@ holt-bin's, built from 25848b09; rustic-bko 7098bc27):
   (6d09bf09); `pcl2` listed it on both, so it did not exercise that.
 - Not run: the A100.
 
+**BackShot1 on g3, 2026-12-14: PASS** (the user: "Run BackShot1 on g3,
+testing PCLinuxOS"; g3 in place of the A100: SATA disk TTSMA259LX00914,
+UEFI, Secure Boot off).  `bs1-all` run 20261214-140824, row bs-pclinuxos,
+halves I, R and B, from `os/pclinuxos`, bko-holt 0b642f72, rustic-bko
+7098bc27:
+
+- I: `pclinuxos-bootstrap.sh` installed from the stick.  The first try parked
+  before the wipe: the row didn't copy the openssh-server RPM (3f69b4d3, which
+  also checks a SATA disk's drivers and the NIC's).
+- R (run pclinuxos-2026-20261214-142607): 237,405 files, 0 unexpected.
+- B, `--load-wipes` (run pclinuxos-2026-20261214-144756): 237,408 files, 0
+  unexpected.
+- One check not applicable in both: failed units (init).  The restored system
+  runs from `/dev/sda3` (kernel 6.18.64-pclos1).
+
 ## Risks
 
 - **No signatures anywhere.**

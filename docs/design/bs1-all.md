@@ -836,7 +836,8 @@ succeeds. Now per row, not per run:
   carries every lane's backups and restores, so no sync-hosts or image work
   there meanwhile ("The controller: Bigfoot").
 - **g3 and the bootstraps:** they were written for the A100's NVMe; g3's disk
-  is SATA. TUXEDO, ZimaOS and CentOS have run there; the others haven't.
+  is SATA. TUXEDO, ZimaOS, CentOS and PCLinuxOS have run there; the others
+  haven't.
 - **Firmware boot entries:** counted after every half (the lane loop).
 - **NVMe wear:** about 120 restores of a few to about 20 GiB each, spread over
   three disks: under 1 TB in all (est.).

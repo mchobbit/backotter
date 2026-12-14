@@ -8,7 +8,7 @@ BackShot1 are unchanged; the last section lists what they lack, so no backup
 or restore of deepin has been tried. The first install on real hardware (x13,
 2026-12-13) booted but was unusable, because the script passed its caller's
 umask on to deepin's installer. The fixed script passed run 6 and then
-reinstalled x13; that install has not been seen booted yet ("x13" below).
+reinstalled x13, where both typed boots were good ("x13, reinstall" below).
 Apart from what is marked as seen in QEMU or on x13, the findings below come
 from reading the ISO's files and deepin-installer's source.
 
@@ -491,9 +491,23 @@ left as the caller has them: nothing in either log points to one.
 With `b6d24066`, 21:23 to 21:28 UTC, after the user's OK for a second erase:
 exit 0, `BKO-HOOKS-OK` (189 s), `BKO-DEEPIN-INSTALL-OK`, deepin first in
 BootOrder. A separate read-only look at the disk showed 0755 on every
-directory that had been 0700. **Not verified yet: the booted system.** x13
-was rebooted into it at about 21:30 UTC and hadn't appeared on the network
-by 03:55 UTC on 2026-12-14; someone has to type the passphrase there.
+directory that had been 0700.
+
+Two boots on 2026-12-14, each with the passphrase typed at the machine and
+then checked over SSH (logs: Bigfoot, `~/backotter-work/deepin-x13-20261213/`,
+`boot1*` and `boot2*`):
+
+- **First boot**: it had waited about 7.5 hours at the passphrase prompt.
+  The first-boot work succeeded; dbus, NetworkManager, logind, the display
+  manager, ssh and avahi were active. "degraded" by one unit,
+  `coredump-reporter.service`: its timer has `OnBootSec=5m`, already past
+  after the long wait, so it ran before `/var/log/deepin` existed.
+- **Second boot**: "running", no failed unit.
+- x13 has a TPM; the typed passphrase unlocks the disk as in QEMU. The LUKS2
+  header has one pbkdf2 keyslot and the one token, `usec-full-crypt`.
+- With `bko`'s session open, deepin mounts the BackOtter stick's partitions
+  under `/media/bko` (seen on the first boot, not on the second, where
+  nobody had logged in).
 
 ## Unknowns that need a run
 

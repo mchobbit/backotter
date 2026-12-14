@@ -1518,8 +1518,9 @@ opened by the stick's key (`UNLOCK=drive` on each one after adopt).
   untyped and the file was removed before adopt. By a hand-made script, not
   the bootstrap: a bootstrap option that does this would leave nothing to type.
   (*Later on 2026-12-14:* that option is `--unlock-from LABEL`, and bs1-adopt
-  removes the addon itself; unit-tested, not yet rehearsed
-  (`kdelinux-bootstrap-qemu.sh --luks --untyped`) nor run on real hardware.)
+  removes the addon itself; `kdelinux-bootstrap-qemu.sh --luks --untyped`
+  PASSes on Chopin at cef09b01, 85 checks, to a throwaway REST server; not
+  yet run on real hardware.)
 - **Failed boots use up the boot counter.** V1's UKI was at `+0-4` after
   them, and then `kde-linux-bless-userspace.service` fails on every good boot
   too (`systemd-bless-boot indeterminate`: "already marked bad"), so it is

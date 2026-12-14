@@ -1087,5 +1087,8 @@ Not rehearsed yet.
   yet.
 - `release-drive` unmounts every mount of the label, as before;
   `reboot-other` does now too. The FreeBSD lane has no such mounts.
+- `backshot1`'s `LANE_SH` (`drive-info`, `drive-label`) does as `DRIVE`, by
+  the drive's partition; it remounts before a new label too, which ext4
+  takes only read-write.
 
-Unit tests: test_bs1_drive.py.
+Unit tests: test_bs1_drive.py, test_bs1_steps.py (`LaneSh`).

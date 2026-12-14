@@ -3438,8 +3438,9 @@ def q38(a: argparse.Namespace, res: Results) -> None:
     res.check(case, spike().sha256(ext) == ext_before, f"{lg}-uncovered: the ext4 disk hashes the same on the host")
     JANITOR.done((case,), "q38-*.raw")
     # E2's fallback: the root's own /run/bko-esp, so the ESP copies (vfat) have nowhere to go.
+    # The refusal lists each of them (three here: one ESP is /boot/efi), and nothing else.
     stack_run(a, res, case, "ubuntu26-raid", label="ubuntu26-raid-ownesp", expect="REFUSED",
-              refusal=r"the installed system doesn't mount /dev/\S+ \(vfat\), so it wouldn't be backed up; "
+              refusal=r"the installed system doesn't mount /dev/\S+ \(vfat\)(?:, /dev/\S+ \(vfat\))*, so it wouldn't be backed up; "
                       r"bko-stick-backup backs up only what the installed system mounts",
               prep=lambda b: prep_boot(a, res, case, "ubuntu26-raid-ownesp", b,
                                        ROOT_RUN_FILE.replace("$MORE", ROOT_RUN_ESP), "onrun", cut=False))

@@ -5,7 +5,8 @@
 //! installkernel's `bls` layout: each kernel's dracut image is remade where
 //! the systemd-boot entry names it, ESP/TOKEN/KVER/initrd, by the same
 //! `DRACUT_ONE_IMAGE` as the compat layout's (not its `_KEEP_MODE`: the
-//! ESP is vfat, whose files have the mount's mode and owner).  Only the
+//! ESP is vfat, whose files have the mount's mode and owner), or its `_TAB`
+//! for a source with a crypttab, as everywhere.  Only the
 //! entries under the token kernel-install names the directory by on the
 //! restored system (its entry token, else /etc/machine-id) are remade;
 //! another system's or a hand-written entry is kept as it was.  A source
@@ -23,7 +24,7 @@
 //! `BOOTCTL_KEEP_ETC`, which keeps /etc/kernel/entry-token as the source
 //! had it.
 
-use super::commands::{Builder, Cmd, DRACUT_ONE_IMAGE};
+use super::commands::{Builder, Cmd, DRACUT_ONE_IMAGE, DRACUT_ONE_IMAGE_TAB};
 use crate::json::Value;
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -183,7 +184,7 @@ impl Builder<'_> {
             }
             let image = format!("{esp}{initrd}");
             out.push(
-                Cmd::new(&["chroot", t, "sh", "-c", DRACUT_ONE_IMAGE, "sh", &v, &image])
+                self.dracut_one(t, DRACUT_ONE_IMAGE, DRACUT_ONE_IMAGE_TAB, &v, &image)
                     .why(format!("kernel {v}'s initramfs on the ESP, where installkernel's bls layout put it and systemd-boot's entry {entry} names it, with the restored image's modules and resume")),
             );
         }

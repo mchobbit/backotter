@@ -270,9 +270,11 @@ testbed has sets it aside with `waiting`:
   mybig512 alone: they are newer than the 2026-12-06 copy. If that later
   part of mybig512 is copied too, each can become a library row (Open
   points).
-- 14 wait: centos, deepin, linuxlite, lubuntu, mocaccino, openmandriva,
+- 14 wait: deepin, linuxlite, lubuntu, mocaccino, openmandriva,
   parrot, q4os, sparky, xubuntu and zimaos have their support on an OS
-  branch not merged into main; rhel needs bko-holt support, a rehearsal and
+  branch not merged into main; centos (it passed on g3 on 2026-12-14, driven
+  by hand) has an installer started by kexec, which the `bootstrap` step
+  can't follow; rhel needs bko-holt support, a rehearsal and
   the user's DVD; steamos's first boot (the OOBE) and update step need a
   person; **FreeBSD is out**: the a100-bsd lane has its own stick, UFS drive
   and driver path, not trivially in.
@@ -834,7 +836,7 @@ succeeds. Now per row, not per run:
   carries every lane's backups and restores, so no sync-hosts or image work
   there meanwhile ("The controller: Bigfoot").
 - **g3 and the bootstraps:** they were written for the A100's NVMe; g3's disk
-  is SATA. TUXEDO and ZimaOS have run there; the others haven't.
+  is SATA. TUXEDO, ZimaOS and CentOS have run there; the others haven't.
 - **Firmware boot entries:** counted after every half (the lane loop).
 - **NVMe wear:** about 120 restores of a few to about 20 GiB each, spread over
   three disks: under 1 TB in all (est.).

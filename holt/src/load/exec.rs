@@ -2919,6 +2919,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&short);
     }
 
+    /// The crypttab lines dracut's step names as lost reach the terminal
+    /// through a command that `warns`, as that step's is for a source with a
+    /// crypttab (the script itself, its tools sh functions).
+    #[test]
+    fn run_cmd_crypttab_lost() {
+        let s = Sys::host();
+        let t = Tree::new("load-exec-crypttab");
+        t.file("/tab", "swap UUID=bko-no-such none\n");
+        let script = format!(
+            "lsinitrd() {{ case \"$*\" in *95resume*) ;; *-f*) [ -e \"$R/ran\" ] || cat \"$R/tab\" ;; *) echo etc/crypttab ;; esac; }}; \
+             dracut() {{ : > \"$R/ran\"; }}; {}",
+            super::super::commands::DRACUT_ONE_IMAGE_TAB.replace("</etc/crypttab", "<\"$R/tab\"")
+        );
+        let mut c = Cmd::new(&["sh", "-c", &script, "sh", "6.12.0-1", "/boot/i.img"]);
+        c.env.push(("R".into(), t.root().display().to_string()));
+        assert_eq!(run_cmd(&c, &mut None, &s), Ok(Vec::new()));
+        std::fs::remove_file(t.root().join("ran")).unwrap();
+        assert_eq!(
+            run_cmd(&c.warns(), &mut None, &s),
+            Ok(vec!["warning: the remade initramfs /boot/i.img lacks crypttab lines the restored one had: swap (/dev/disk/by-uuid/bko-no-such); device not found".to_string()])
+        );
+    }
+
     /// A read-back runs in-process: the device as the source's passes, and
     /// a feature the source didn't have stops it, by name.
     #[test]

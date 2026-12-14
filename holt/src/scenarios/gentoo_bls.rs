@@ -211,6 +211,29 @@ fn gentoo_sdboot_bls() {
     assert!(b.notes.iter().any(|n| n.contains("installkernel's bls layout")), "{:?}", b.notes);
 }
 
+/// A source with a crypttab: the same commands with `DRACUT_ONE_IMAGE_TAB`,
+/// which keeps the restored images' crypttab lines (docs/design/centos.md);
+/// not its `_KEEP_MODE_TAB` (vfat).  Nothing else of the boot stage changes.
+#[test]
+fn gentoo_sdboot_crypttab() {
+    use crate::load::commands::{DRACUT_ONE_IMAGE_KEEP_MODE_TAB, DRACUT_ONE_IMAGE_TAB};
+    let (_, without) = plan(&gentoo_sdboot(false), |_| {});
+    let t = gentoo_sdboot(false);
+    t.file("/etc/crypttab", "swap UUID=5d1b8bd0-6d6c-4d0e-9a4e-0c5f5d1d7a11 none luks,discard\n");
+    let (v, b) = plan(&t, |_| {});
+    assert_eq!(arr(&v, &["storage", "crypttab"]).len(), 1);
+    let q = crate::load::shell_quote;
+    let bt = boot_stage(&b);
+    for k in [KV, KV_OLD] {
+        let c = format!("chroot /mnt/bko-target sh -c {} sh {k} /efi/{MID}/{k}/initrd\n", q(DRACUT_ONE_IMAGE_TAB));
+        assert!(bt.contains(&c), "{bt}");
+    }
+    assert!(!bt.contains(&q(DRACUT_ONE_IMAGE_KEEP_MODE_TAB)), "{bt}");
+    assert_eq!(bt.replace(&q(DRACUT_ONE_IMAGE_TAB), &q(DRACUT_ONE_IMAGE)), boot_stage(&without));
+    assert_eq!(super::dracut_warns(&b), [true, true]);
+    assert_eq!(super::dracut_warns(&without), [false, false]);
+}
+
 /// GF5's refusals: an ESP directory that isn't the machine's (a reinstalled
 /// ESP: /etc/machine-id changed, or an entry token that names another), no
 /// machine ID at all, a kernel without modules (a note, its image kept),

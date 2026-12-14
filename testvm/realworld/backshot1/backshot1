@@ -443,7 +443,13 @@ sleep() { command sleep "$@" 9>&-; }
 # from the partition's first bytes, and the A100's drive, a hybrid ISO whose
 # fourth partition was mybig512's XFS, came up as iso9660, read-only, with the
 # ISO's files (2026-12-12).
-DRIVE="d=\$(findmnt -nro TARGET -S LABEL=$BACKUP_LABEL | head -n 1); if [ -z \"\$d\" ]; then d=/mnt/bs1-backup; mkdir -p \$d 2>/dev/null || { d=/run/bs1-backup; mkdir -p \$d || exit 1; }; modprobe -q $BACKUP_FSTYPE 2>/dev/null; mount -t $BACKUP_FSTYPE LABEL=$BACKUP_LABEL \$d || exit 1; fi"
+# A mount systemd-cryptsetup made to read the key (/run/systemd/cryptsetup/
+# keydev-NAME) is never d: it is read-only, its umount service may take it
+# away, and one can stay after the boot (g3, CentOS, 2026-12-14).  With only
+# such mounts, the file system itself is read-only, and the kernel refuses a
+# second, read-write mount of it (EBUSY, "would change RO state"): so one of
+# them is remounted read-write first, which disturbs no reader, as umount could.
+DRIVE="m=\$(findmnt -nro TARGET -S LABEL=$BACKUP_LABEL); d=\$(echo \"\$m\" | grep -Ev \"^/run/(systemd/cryptsetup/|cryptsetup-)keydev-\" | head -n 1); if [ -z \"\$d\" ]; then d=/mnt/bs1-backup; mkdir -p \$d 2>/dev/null || { d=/run/bs1-backup; mkdir -p \$d || exit 1; }; for k in \$m; do mount -o remount,rw \"\$k\" && break; done; modprobe -q $BACKUP_FSTYPE 2>/dev/null; mount -t $BACKUP_FSTYPE LABEL=$BACKUP_LABEL \$d || exit 1; fi"
 # FreeBSD: the lane drive, /dev/ufs/BACKUP_LABEL, where it is mounted already
 # (GhostBSD's desktop may have), else checked (it is mounted by hand, so rc's
 # fsck never sees it, and an unclean UFS won't mount read-write) and mounted
@@ -915,9 +921,19 @@ done <<EOF
 $all
 EOF
 [ "$c" -eq 1 ] || { say "$c partitions labelled $own or $my on the stick /dev/$stick"; exit 1; }
-d=$(findmnt -nro TARGET -S "$p" 2>/dev/null | head -n 1)
+# As DRIVE does: never a key mount systemd-cryptsetup left, read-only.
+m=$(findmnt -nro TARGET -S "$p" 2>/dev/null)
+d=$(printf '%s\n' "$m" | grep -Ev "^/run/(systemd/cryptsetup/|cryptsetup-)keydev-" | head -n 1)
+# With only such mounts the file system itself is read-only: one is remounted
+# read-write, before a mount of our own or a new label, which need that.
+key_mounts_rw() {
+    [ -z "$d" ] || return 0
+    for mp in $m; do mount -o remount,rw "$mp" && break; done
+    m=
+}
 mount_it() {
     [ -z "$d" ] || return 0
+    key_mounts_rw
     d=/mnt/bs1-backup
     mkdir -p $d 2>/dev/null || { d=/run/bs1-backup; mkdir -p $d || return 1; }
     modprobe -q "$pfs" 2>/dev/null
@@ -926,6 +942,7 @@ mount_it() {
 label_now() { e2label "$p" 2>/dev/null || echo "$plabel"; }
 relabel() {
     [ "$(label_now)" != "$1" ] || return 0
+    key_mounts_rw
     e2label "$p" "$1" || { say "e2label $p $1 failed"; return 1; }
     udevadm trigger --action=change "$p" >/dev/null 2>&1
     udevadm settle >/dev/null 2>&1
@@ -1520,7 +1537,7 @@ reboot-other)
     machine_check host
     # shellcheck disable=SC2016  # expanded on the host
     on_host 'r=$(command -v holo-reboot || command -v steamos-reboot)
-             d=$(findmnt -nro TARGET -S LABEL='"$BACKUP_LABEL"' | head -n 1); [ -z "$d" ] || umount "$d"
+             findmnt -nro TARGET -S LABEL='"$BACKUP_LABEL"' | while read -r d; do umount "$d"; done
              sync; "$r" --reboot-other' </dev/null || true
     "$0" wait-host
     ;;

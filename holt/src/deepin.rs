@@ -57,6 +57,9 @@ const OSTREE_PARENT: &str = "usr/share/deepin-immutable-ctl/state/ostree-parent"
 pub const PERSISTENT_CONF: &str = "/usr/share/initramfs-tools/conf.d/persistent_uuid.conf";
 /// deepin-immutable-writable's state: `enable` (the next boot) and `booted`.
 const WRITABLE: &str = "/etc/deepin-immutable-ctl/writable.json";
+/// status.list as it was when the running system started, which deepin's
+/// initramfs copies there at each start.
+const BOOTED_LIST: &str = "/run/deepin-immutable-booted-status.list";
 /// There while the system runs writable.
 const WRITABLE_RUNNING: &str = "/run/deepin-immutable-writable/booted";
 /// The program every deploy, merge, clean and undeploy runs in.
@@ -170,17 +173,32 @@ impl Deployment {
             ("opt_upper", &d.opt_upper),
             ("opt_lower", &d.opt_lower),
         ] {
-            match d.layer_dir(r) {
-                Err(e) => return Err(format!("{at}/config: {k}={r}: {e}")),
-                // A layer by its hash is made whole by a merge; a
-                // deployment's own upper is made by the boot that needs it.
-                Ok(Some(p)) if !r.starts_with("default") && !(tree.is_dir)(&p) => {
-                    return Err(format!("{at}/config: {k}={r}: {p} isn't there"));
-                }
-                Ok(_) => {}
+            if let Err(e) = d.layer_dir(r) {
+                return Err(format!("{at}/config: {k}={r}: {e}"));
             }
         }
         Ok(d)
+    }
+
+    /// The layers `config` names by their hash that aren't in TREE.  That's
+    /// no damage by itself: a deploy only writes the hash, and the first
+    /// boot of the deployment makes the directory, empty
+    /// (deepin-immutable-mount-root's `mkdir -p`, for an upper and a lower
+    /// one alike).  So every deepin's rollback deployment, which its first
+    /// boot makes, lacks its upper until it is booted.  The running
+    /// deployment has all of its.
+    pub fn absent_layers(&self, tree: &Tree<'_>) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for r in [&self.upper, &self.lower, &self.opt_upper, &self.opt_lower] {
+            if let Ok(Some(p)) = self.layer_dir(r)
+                && !r.starts_with("default")
+                && !(tree.is_dir)(&p)
+                && !out.contains(&p)
+            {
+                out.push(p);
+            }
+        }
+        out
     }
 
     /// The directory a setting's value names (`none`: none).
@@ -276,18 +294,21 @@ fn ctl_jobs(sys: &Sys) -> Vec<String> {
 }
 
 /// The deployment the running system booted: GRUB's `BOOT_IMAGE` under
-/// `/boot/immutable/<id>/`, else status.list's first, as deepin's
-/// `try_get_ostree` has it.
-fn booted(cmdline: &str, ids: &[String]) -> Option<String> {
+/// `/boot/immutable/<id>/` (true: by its own entry, a rollback), else
+/// status.list's first, as deepin's `try_get_ostree` has it.  AT_START is
+/// that list's ids when the system started (`BOOTED_LIST`): a deploy since
+/// then has put its own first in the list of now (IDS), which only does
+/// where the start's isn't there.
+fn booted(cmdline: &str, at_start: &[String], ids: &[String]) -> Option<(String, bool)> {
     cmdline
         .split_whitespace()
         .find_map(|w| {
             w.strip_prefix("BOOT_IMAGE=/boot/immutable/")?
                 .split_once('/')
                 .filter(|(_, f)| f.starts_with("vmlinuz-"))
-                .map(|(id, _)| id.to_string())
+                .map(|(id, _)| (id.to_string(), true))
         })
-        .or_else(|| ids.first().cloned())
+        .or_else(|| at_start.first().or(ids.first()).map(|i| (i.clone(), false)))
 }
 
 /// Why writable mode is on, when it is.
@@ -403,7 +424,14 @@ pub fn read(
     let running = if sys.offline_source() {
         None
     } else {
-        booted(&sys.read("/proc/cmdline").unwrap_or_default(), &ids)
+        booted(
+            &sys.read("/proc/cmdline").unwrap_or_default(),
+            &sys.read(BOOTED_LIST)
+                .as_deref()
+                .map(status_ids)
+                .unwrap_or_default(),
+            &ids,
+        )
     };
     let tree = Tree {
         read: &|p| sys.read(p),
@@ -419,6 +447,14 @@ pub fn read(
                         "deepin: deployment {id}: {p}: restart, let the system settle (deepin-immutable-cleanup.timer runs a few minutes after the start), and dump again"
                     ));
                 }
+                let runs = running.as_ref().map(|(r, _)| *r == d.id);
+                if runs == Some(true) {
+                    for p in d.absent_layers(&tree) {
+                        refusals.push(format!(
+                            "deepin: deployment {id}, which is running: its layer {p} isn't there, so what it holds wouldn't be in the backup"
+                        ));
+                    }
+                }
                 let mut layers: Vec<String> = Vec::new();
                 for dir in OVERLAID {
                     for p in d.stack(&tree, dir) {
@@ -431,7 +467,7 @@ pub fn read(
                     Obj::new()
                         .set("id", d.id.as_str())
                         .set("base", d.base.as_str())
-                        .set("booted", running.as_ref().map(|r| *r == d.id))
+                        .set("booted", runs)
                         .set("upper", d.upper.as_str())
                         .set("lower", d.lower.as_str())
                         .set("opt_upper", d.opt_upper.as_str())
@@ -442,12 +478,18 @@ pub fn read(
             }
         }
     }
-    if let (Some(r), Some(first)) = (&running, ids.first())
+    if let (Some((r, by_entry)), Some(first)) = (&running, ids.first())
         && r != first
     {
-        sys.warn(format!(
-            "deepin: this system runs the rollback deployment {r}, not GRUB's default ({first}): its /var shows changes the next ordinary start doesn't have; restart into the default entry before a backup you mean to keep"
-        ));
+        sys.warn(if *by_entry {
+            format!(
+                "deepin: this system runs the rollback deployment {r}, not GRUB's default ({first}): its /var shows changes the next ordinary start doesn't have; restart into the default entry before a backup you mean to keep"
+            )
+        } else {
+            format!(
+                "deepin: a deploy or an update since the last start made another deployment GRUB's default ({first}), and this system still runs {r}: a restored system would start the new one, which hasn't been tried, and the dump's versions and packages are the running one's; restart before a backup you mean to keep"
+            )
+        });
     }
     Some(Dump {
         json: Obj::new()
@@ -473,12 +515,24 @@ pub fn header_note(sys: &Sys, luks: &[String], kept: &[String]) {
         .collect();
     if !without.is_empty() {
         sys.warn(format!(
-            "deepin: the LUKS2 header of {d} isn't kept: load would make a new container, with a key derivation and tokens of its own, not deepin's (its installer's usec-full-crypt token among them). `bko-holt dump --keep-luks-header {d}` keeps it, so the restored disk opens with the same passphrase in the same way",
-            d = without.join(", ")
+            "deepin: the LUKS2 header of {} isn't kept: load would make a new container, with a key derivation and tokens of its own, not deepin's (its installer's usec-full-crypt token among them). `bko-holt dump{}` keeps it, so the restored disk opens with the same passphrase in the same way",
+            without.join(", "),
+            without
+                .iter()
+                .map(|d| format!(" --keep-luks-header {d}"))
+                .collect::<String>()
         ));
     }
-    if luks.iter().any(|d| kept.contains(d)) {
-        sys.warn("deepin: the kept LUKS2 header is a file of its own: keep it with this dump (load looks beside the layout, or in its --luks-header-dir), and load will ask for the passphrase deepin asks for at its start".to_string());
+    let with: Vec<String> = luks
+        .iter()
+        .filter(|d| kept.contains(d))
+        .map(|d| format!("--key-file {d}=FILE"))
+        .collect();
+    if !with.is_empty() {
+        sys.warn(format!(
+            "deepin: a kept LUKS2 header is a file of its own: keep it with this dump (load looks beside the layout, or in its --luks-header-dir). load doesn't ask for the passphrase that opens it, the one deepin asks for at its start: it needs {}, FILE holding the passphrase with no newline at its end",
+            with.join(" and ")
+        ));
     }
 }
 
@@ -537,20 +591,25 @@ mod tests {
         assert_eq!(
             booted(
                 "BOOT_IMAGE=/boot/vmlinuz-6.18.56 root=UUID=x ostree=auto",
+                &[],
                 &ids
-            )
-            .as_deref(),
-            Some(ID0)
+            ),
+            Some((ID0.to_string(), false))
+        );
+        // A deploy since the start: the list of then, not of now.
+        assert_eq!(
+            booted("BOOT_IMAGE=/boot/vmlinuz-6.18.56", &ids[1..], &ids),
+            Some((ID1.to_string(), false))
         );
         assert_eq!(
             booted(
                 &format!("BOOT_IMAGE=/boot/immutable/{ID1}/vmlinuz-6.18.56 ostree=auto"),
+                &ids,
                 &ids
-            )
-            .as_deref(),
-            Some(ID1)
+            ),
+            Some((ID1.to_string(), true))
         );
-        assert_eq!(booted("", &[]), None);
+        assert_eq!(booted("", &[], &[]), None);
     }
 
     /// A tree of the files FILES and the directories DIRS.
@@ -617,11 +676,30 @@ mod tests {
             );
             assert!(Deployment::read(t, "../x").is_err());
         });
-        // Its layer gone, or its base: not as deepin leaves it.
-        with_tree(&files, &dirs[1..], |t| {
-            let e = Deployment::read(t, ID0).unwrap_err();
-            assert!(e.contains("layer-a769c2cac15c142a isn't there"), "{e}");
+        // Its layer not made yet (it has never been booted): read, the
+        // layer told once and in no stack.
+        with_tree(&files, &dirs, |t| {
+            assert!(
+                Deployment::read(t, ID0)
+                    .unwrap()
+                    .absent_layers(t)
+                    .is_empty()
+            );
         });
+        let unbooted: Vec<String> = dirs
+            .iter()
+            .filter(|d| !d.starts_with(layer))
+            .cloned()
+            .collect();
+        with_tree(&files, &unbooted, |t| {
+            let d = Deployment::read(t, ID0).unwrap();
+            assert_eq!(d.absent_layers(t), [layer]);
+            assert_eq!(
+                d.stack(t, "usr").first(),
+                Some(&format!("{OVERLAY}/{ID0}/usr-upper"))
+            );
+        });
+        // Its base gone: not as deepin leaves it.
         let no_base: Vec<String> = dirs
             .iter()
             .filter(|d| !d.starts_with(BASES))

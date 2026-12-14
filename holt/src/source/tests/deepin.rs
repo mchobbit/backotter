@@ -303,6 +303,25 @@ fn deepin_unencrypted_and_broken() {
         v.retain(|(p, _)| !p.contains(part));
         v
     };
+    // Deployed and never started: its start makes the layer, so the view is
+    // what is there, and it's said.
+    let f = plain(&roota(), &without(dde_data(), &format!("layer-{LAYER}")));
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    let gone = format!("/layer-{LAYER}/");
+    let mut want = want_view();
+    for w in &mut want {
+        w.dirs.retain(|d| !d.contains(&gone));
+    }
+    assert_eq!(State::load(&f, STATE).unwrap().unwrap().view, want);
+    assert!(
+        v.pretty().contains("its first start makes it"),
+        "{}",
+        v.pretty()
+    );
+    assert_eq!(super::super::close(&f, STATE).0, 0);
+    all_closed(&f, &["/dev/vda"]);
+
     for (root, data, want) in [
         (
             roota(),
@@ -313,11 +332,6 @@ fn deepin_unencrypted_and_broken() {
             roota(),
             without(dde_data(), "/config"),
             "config can't be read",
-        ),
-        (
-            roota(),
-            without(dde_data(), &format!("layer-{LAYER}")),
-            "isn't there",
         ),
     ] {
         let f = plain(&root, &data);

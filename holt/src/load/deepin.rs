@@ -17,7 +17,8 @@
 //! Roota's raw `/etc/fstab` would otherwise let the generic boot stage
 //! start, in a chroot with no `/usr`.
 
-use super::commands::{Builder, Cmd, atimes_cmd, log_copy};
+use super::codes::{Problem, ProblemCode};
+use super::commands::{Builder, Cmd, atimes_cmd, log_copy, restorable_key_file};
 use crate::deepin::{BASES, OS_ID, safe_id};
 use crate::json::Value;
 
@@ -141,6 +142,65 @@ echo "deepin: $n kernels with their initramfs, $nd deployments with their bases"
 }
 
 impl Builder<'_> {
+    /// The LUKS volumes that crypttab opens with a key file of the restored
+    /// system, where load makes the container anew (a kept header has the
+    /// key file's keyslot in it).  The generic boot stage gives the restored
+    /// file a keyslot (`restored_key_files`) and takes the temporary key
+    /// away.  Here the file is in a layer of `/etc`, not at its path in the
+    /// target, and no keyslot of it is made: without --key-file the
+    /// temporary key would be the only one, and it goes with the rescue
+    /// system, so that's a problem; with it, a note.
+    fn deepin_key_files(&mut self) {
+        let layout = self.layout;
+        for dm in layout.arr(&["storage", "dm_devices"]) {
+            let name = dm.str_at(&["name"]).unwrap_or_default();
+            if dm.str_at(&["dm", "target"]) != Some("crypt")
+                || layout.random_key_crypt(name).is_some()
+            {
+                continue;
+            }
+            let under = layout.slaves(name).into_iter().next().unwrap_or_default();
+            if crate::luksheader::kept(&layout.v, &under).is_some() {
+                continue;
+            }
+            let dm_name = dm.str_at(&["dm", "dm_name"]).unwrap_or(name);
+            let Some(e) = layout.crypttab_entry(dm_name, dm.str_at(&["dm", "luks_uuid"])) else {
+                continue;
+            };
+            let open_as = e.str_at(&["name"]).unwrap_or(dm_name).to_string();
+            let Some(k) = e.str_at(&["key_file"]).filter(|k| restorable_key_file(k)) else {
+                continue;
+            };
+            // As the plan's keys have it: one that has to be given.
+            for a in self.key_asks.iter_mut().filter(|a| a.kind == "luks") {
+                if a.names.contains(&open_as) {
+                    a.unlock = "key_file_elsewhere";
+                }
+            }
+            if self.opts.key_file(&open_as).is_some() {
+                self.notes.push(format!("deepin: {open_as}: crypttab opens it with the key file {k}, which load makes no keyslot for (the file is in one of /etc's layers): unless --key-file's FILE has that key, the restored system can't open {open_as} by itself until you add it there: cryptsetup luksAddKey DEVICE {k}"));
+            } else {
+                let keep = if layout.content(&under).and_then(|c| c.str_at(&["version"]))
+                    == Some("2")
+                {
+                    format!(
+                        ", or dump again with --keep-luks-header {under}, which keeps the keyslots it has"
+                    )
+                } else {
+                    String::new()
+                };
+                self.problem_once_coded(
+                    Problem::new(
+                        ProblemCode::KeyFileUnrestorable,
+                        format!("deepin: {open_as}: crypttab opens it with the key file {k}, which load makes no keyslot for (the file is in one of /etc's layers), so the new container would have no key that lasts: give --key-file {open_as}=FILE, FILE a copy of {k} (the backup has it, under /persistent){keep}"),
+                    )
+                    .with("name", &open_as)
+                    .with("key_file", k),
+                );
+            }
+        }
+    }
+
     /// What isn't restored on deepin (plan problems).  D is `boot.deepin`.
     fn deepin_problems(&mut self, d: &Value) {
         if d.as_object().is_none() {
@@ -226,6 +286,7 @@ impl Builder<'_> {
     /// support", 4).
     pub(crate) fn deepin_boot(&mut self, d: &Value) -> Vec<Cmd> {
         self.deepin_problems(d);
+        self.deepin_key_files();
         let t = self.opts.target.clone();
         let mut out = vec![Cmd::note(format!(
             "refuses to start unless {t}/{MARKER} is there: the restored /persistent, with deepin's deployments"

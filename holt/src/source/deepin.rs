@@ -83,7 +83,7 @@ impl Opener<'_> {
             text: format!("deepin: {why}: not a system its own start would find whole"),
             dev: None,
         };
-        let (id, view) = {
+        let (id, view, absent) = {
             let tree = Tree {
                 read: &|p| self.h.read(&self.plain(p)?),
                 is_dir: &|p| self.plain(p).is_some_and(|x| self.h.is_real_dir(&x)),
@@ -112,8 +112,14 @@ impl Opener<'_> {
                         dirs: vec![rel(&p)],
                     }),
             );
-            (id, view)
+            (id, view, dep.absent_layers(&tree))
         };
+        if !absent.is_empty() {
+            self.note(format!(
+                "deepin: deployment {id} has no {} yet: its first start makes it, empty, so this system hasn't been started since it was deployed",
+                absent.join(", ")
+            ));
+        }
         self.state.view = view;
         self.save()?;
         self.note(format!(

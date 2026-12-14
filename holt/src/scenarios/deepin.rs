@@ -17,6 +17,9 @@ const ID0: &str = "09d731ac2630ab9a03bc35dc245413e639c5b4db38e75457255ed8e732e5f
 const ID1: &str = "9f257cf21f77f976d69c8cc45ff9a292868410c8ee2556e16f0806ec682551f0.0";
 const BASE: &str = "8ce136004ec55186c3da1bf2122cbdc81e97b91a28f663656604a59565338bcb";
 const LAYER: &str = "a769c2cac15c142a";
+/// The rollback deployment's own layer, which nothing has made: only its
+/// first boot does (x13).
+const UNMADE: &str = "a543ae5b00112233";
 /// The PARTUUIDs, the LUKS2 UUID, the file systems' UUIDs (`ext::sample`'s
 /// with the first byte changed), the ESP's volume ID.
 const ESP_PART: &str = "ccc6aca3-a49f-4897-b9e5-6dac116a46a5";
@@ -106,7 +109,7 @@ fn on_disk(t: &Tree) {
         )
         .file(
             &format!("{CONFIG}/{ID1}/config"),
-            format!("upper={LAYER}\nlower=none\n"),
+            format!("upper={UNMADE}\nlower=none\nopt_upper={LAYER}\nopt_lower=default:{ID0}\n"),
         )
         .symlink("/boot/boot", ".")
         .file("/boot/grub/grub.cfg", grub_cfg())
@@ -399,7 +402,18 @@ fn deepin_dump_reads_its_deployments() {
         assert_eq!(arr(&dep[0], &["layers"]).len(), 6);
         assert_eq!(s(&dep[1], &["base"]), format!("{BASE}.2"));
         assert_eq!(dep[1].get("booted"), Some(&Value::Bool(false)));
-        assert_eq!(arr(&dep[1], &["layers"]).len(), 3);
+        // Its own layer isn't made yet; /opt's are the other's.
+        assert_eq!(s(&dep[1], &["upper"]), UNMADE);
+        assert_eq!(
+            arr(&dep[1], &["layers"])
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>(),
+            [
+                format!("{OVERLAY}/layer-{LAYER}/opt"),
+                format!("{OVERLAY}/{ID0}/opt-upper"),
+            ]
+        );
         let w: Vec<&str> = arr(&v, &["warnings"])
             .iter()
             .filter_map(Value::as_str)
@@ -482,6 +496,13 @@ fn deepin_dump_refuses_unfinished_changes() {
                 "",
             );
         }),
+        (
+            "the running one's layer gone",
+            "layer-a769c2cac15c142a isn't there",
+            |t| {
+                std::fs::remove_dir_all(t.p(&format!("{OVERLAY}/layer-{LAYER}"))).unwrap();
+            },
+        ),
         ("a base gone", "its base deployment", |t| {
             std::fs::remove_dir_all(t.p(&format!("{}/{BASE}.2", crate::deepin::BASES))).unwrap();
         }),
@@ -524,6 +545,10 @@ fn deepin_dump_refuses_unfinished_changes() {
 #[test]
 fn deepin_rollback_boot_is_said() {
     let t = deepin_tree(false);
+    // Its boot has made its layer.
+    for d in crate::deepin::OVERLAID {
+        t.dir(&format!("{OVERLAY}/layer-{UNMADE}/{d}"));
+    }
     t.file(
         "/proc/cmdline",
         format!("BOOT_IMAGE=/boot/immutable/{ID1}/vmlinuz-{KV} root=UUID={ROOTA} ostree=auto\n"),
@@ -540,6 +565,124 @@ fn deepin_rollback_boot_is_said() {
     assert_eq!(
         v.at(&["boot", "deepin", "deployments", "1", "booted"]),
         Some(&Value::Bool(true))
+    );
+}
+
+/// A deploy since the last start: the list has a new first deployment, and
+/// the one that runs is the start's, told apart from a rollback's boot.  The
+/// new one's layer is still unmade, which is no refusal.
+#[test]
+fn deepin_deploy_since_the_start_is_said() {
+    let t = deepin_tree(false);
+    t.file(&format!("{CONFIG}/status.list"), format!("{ID1}\n{ID0}\n"))
+        .file(
+            "/run/deepin-immutable-booted-status.list",
+            format!("{ID0}\n{ID1}\n"),
+        );
+    let v = run(&t, true, FakeRunner::default());
+    assert_eq!(crate::deepin::refusal(&v), None);
+    let w = arr(&v, &["warnings"]);
+    assert!(
+        w.iter()
+            .filter_map(Value::as_str)
+            .any(|w| w.contains(&format!(
+                "GRUB's default ({ID1}), and this system still runs {ID0}"
+            ))),
+        "{w:?}"
+    );
+    let dep = arr(&v, &["boot", "deepin", "deployments"]);
+    for (i, id, runs) in [(0, ID1, false), (1, ID0, true)] {
+        assert_eq!(s(&dep[i], &["id"]), id);
+        assert_eq!(dep[i].get("booted"), Some(&Value::Bool(runs)), "{id}");
+    }
+}
+
+/// The header note with two containers: an option for each device, as
+/// dump's arguments take them; and what load needs for those kept.
+#[test]
+fn deepin_header_note() {
+    let t = Tree::new("deepin-note");
+    let say = |kept: &[&str]| {
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let own = |l: &[&str]| l.iter().map(ToString::to_string).collect::<Vec<_>>();
+        crate::deepin::header_note(&sys, &own(&["nvme0n1p3", "sda1"]), &own(kept));
+        sys.warnings()
+    };
+    let w = say(&[]);
+    assert!(
+        w.len() == 1
+            && w[0].contains(
+                "`bko-holt dump --keep-luks-header nvme0n1p3 --keep-luks-header sda1` keeps"
+            ),
+        "{w:?}"
+    );
+    let w = say(&["nvme0n1p3", "sda1"]);
+    assert!(
+        w.len() == 1
+            && w[0].contains("--key-file nvme0n1p3=FILE and --key-file sda1=FILE")
+            && w[0].contains("load doesn't ask"),
+        "{w:?}"
+    );
+}
+
+/// A LUKS volume crypttab opens with a key file: the boot stage makes no
+/// keyslot of it, so the temporary key must never be the new container's
+/// only one.  A kept header has the keyslot already.
+#[test]
+fn deepin_key_file_volume() {
+    let v = deepin_dump();
+    let mut tab = arr(&v, &["storage", "crypttab"]).to_vec();
+    super::set_at(
+        &mut tab[0],
+        &["key_file"],
+        Value::from("/etc/keys/data.key"),
+    );
+    let v = with(&v, &["storage", "crypttab"], Value::Arr(tab));
+    let b = plan(&v, &[]);
+    let p: Vec<&String> = b
+        .problems
+        .iter()
+        .filter(|p| p.contains("/etc/keys/data.key"))
+        .collect();
+    assert!(
+        p.len() == 1
+            && p[0].contains("give --key-file luks_crypt0=FILE")
+            && p[0].contains("--keep-luks-header nvme0n1p3"),
+        "{:?}",
+        b.problems
+    );
+    let b = plan(&v, &["--key-file", "luks_crypt0=/run/key"]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(
+        !stage(&b, Stage::Assemble).contains("/dev/urandom"),
+        "a temporary key"
+    );
+    assert!(
+        b.notes
+            .iter()
+            .any(|n| n.contains("cryptsetup luksAddKey DEVICE /etc/keys/data.key")),
+        "{:?}",
+        b.notes
+    );
+    // Kept: nothing of it said, whatever else the plan finds.
+    let kept = crate::json::Obj::new().set("device", "nvme0n1p3").build();
+    let k = with(&v, &["storage", "luks_headers"], Value::Arr(vec![kept]));
+    let b = plan(&k, &["--key-file", "luks_crypt0=/run/key"]);
+    assert!(
+        !b.problems
+            .iter()
+            .chain(&b.notes)
+            .any(|p| p.contains("/etc/keys/data.key")),
+        "{:?} {:?}",
+        b.problems,
+        b.notes
+    );
+    // The installer's own crypttab (key field `none`) has none of this.
+    assert!(
+        plan(&deepin_dump(), &[])
+            .problems
+            .iter()
+            .all(|p| !p.contains("key file"))
     );
 }
 

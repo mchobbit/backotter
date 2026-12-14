@@ -185,8 +185,11 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   boot, encrypted or not: ostree checkouts and layers on `/` and
   `/persistent`, taken as they are on disk and restored verbatim, nothing
   regenerated; refused while it is writable, or a deploy, a merge or a
-  cleanup isn't finished; live, or switched off
-  through `source open`; `src/deepin.rs`, `src/load/deepin.rs`,
+  cleanup isn't finished; live, or switched off through `bko-holt source
+  open` (the rescue stick's own backup calls that for an encrypted deepin,
+  not yet for an unencrypted one); a LUKS volume that crypttab opens with a
+  key file needs its header kept or `--key-file`, as `load` makes no keyslot
+  of a file in deepin's layers; `src/deepin.rs`, `src/load/deepin.rs`,
   docs/design/deepin.md);
 - ostree (image-mode) systems among them: Bazzite 44, and Fedora's atomic
   desktops (Silverblue and Kinoite 44, which say `fedora 44`; not 45), told apart

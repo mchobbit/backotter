@@ -313,6 +313,11 @@ pub(crate) fn unused(v: &Value) -> Vec<Unused> {
     ] {
         used.extend(arr(v, &["storage", list]).iter().filter_map(|e| s(e, key)));
     }
+    used.extend(
+        arr(v, &["storage", "dmcrypt", "entries"])
+            .iter()
+            .filter_map(|e| s(e, "resolves_to")),
+    );
     for d in arr(v, &["storage", "dm_devices"]) {
         used.extend(arr(d, &["slaves"]).iter().filter_map(Value::as_str));
     }

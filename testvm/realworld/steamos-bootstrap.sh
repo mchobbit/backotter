@@ -11,7 +11,7 @@
 #
 #   SERIAL     the one disk to OVERWRITE, by serial number (lsblk -dno SERIAL):
 #              exactly one whole internal disk, not the drive's or the stick's
-#   HOSTNAME   default thinkpad
+#   HOSTNAME   default a100
 #   --detach   in the background, past a dropped SSH connection: the log,
 #              pid and exit status in /run/bko-steamos/ (install.log, pid, exit)
 #   --inputs   where the image is (default: this script's directory,
@@ -89,7 +89,7 @@ while [[ $# -gt 0 ]]; do
 done
 [[ ${#pos[@]} -ge 1 && ${#pos[@]} -le 2 ]] || die "$USAGE"
 SERIAL=${pos[0]}
-HOSTNAME_=${pos[1]:-thinkpad}
+HOSTNAME_=${pos[1]:-a100}
 [[ $SERIAL =~ ^[A-Za-z0-9._-]+$ ]] || die "SERIAL \"$SERIAL\" isn't a plain serial number"
 [[ $HOSTNAME_ =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "HOSTNAME \"$HOSTNAME_\" isn't a plain host name"
 # By default the image is beside the script, which the detached run reads

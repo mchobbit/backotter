@@ -68,6 +68,15 @@ class Tmp(unittest.TestCase):
         self.bin = self.t / "bin"
         self.bin.mkdir()
 
+    # The drive bs1-adopt runs from, where a class's adopt() takes it.
+    label = "mybig512"
+
+    def other_drive(self, label="bs1-a100"):
+        """bs1-adopt from another drive from now on; its key spec."""
+        self.label = label
+        exe(self.bin / "blkid", f"#!/bin/sh\necho {label}\n")
+        return KEYSPEC.replace("mybig512", label)
+
     def env(self, **kw):
         return {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", **kw}
 
@@ -317,6 +326,20 @@ class Evidence(Tmp):
         self.mark.write_text("root drive\nroot typed\n")
         self.assertEqual(self.call("unlock_how root E"), "typed\n")
 
+    def test_r_reads_the_last_mark(self):
+        self.assertEqual(self.call("unlock_how cryptroot R"), "typed\n")
+        self.mark.write_text("cryptroot drive\n")
+        self.assertEqual(self.call("unlock_how cryptroot R"), "drive\n")
+        self.mark.write_text("cryptroot fetched\n")
+        self.assertEqual(self.call("unlock_how cryptroot R"), "fetched\n")
+
+    def test_r_mode_drive_with_a_dmcrypt_volume_own(self):
+        self.names = "cryptroot\ncryptdata"
+        self.record("R", volumes="cryptroot:abc:R", own="cryptdata:def")
+        self.mark.write_text("cryptroot drive\n")
+        self.assertEqual(self.call("unlock_mode nvme0n1"),
+                         "drive: the backup drive's key opened every typed volume at this boot (family R)\n  cryptroot drive\n  cryptdata own\n")
+
     def test_mode_drive(self):
         self.record("D", volumes="root:abc:D")
         self.mark.write_text("root drive\n")
@@ -382,6 +405,60 @@ class Evidence(Tmp):
 
 UUID = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
 OTHER = "11111111-2222-3333-4444-555555555555"
+
+
+@unittest.skipUnless(BASH, "needs bash 4 or newer")
+class VerifyOtherDrive(Tmp):
+    """bs1-verify's "opened by the backup drive's key" checks and its RESULT,
+    as written: a restored record that names another drive's label makes them
+    not applicable, said and counted; else they are as strict as ever."""
+
+    def verify(self, label, now="typed", freebsd="", kenv=""):
+        t = self.t
+        (t / "baseline").mkdir(exist_ok=True)
+        (t / "baseline/unlock.txt").write_text("drive: the backup drive's key opened every typed volume at this boot (family D)\n"
+                                               "  root drive\n  home drive\n  data own\n")
+        rec = t / "luks-unlock"
+        rec.unlink(missing_ok=True)
+        if label is not None:
+            rec.write_text(f"family=D\nlabel='{label}'\n" if label else "family=D\n")
+        exe(self.bin / "kenv", f"#!/bin/sh\necho '{kenv}'\n")
+        v = (BS1 / "bs1-verify").read_text()
+        a = v.index('if [[ $(head -n 1 "$RUN/baseline/unlock.txt"')
+        block = v[a:v.index("# Own by a TPM2 token", a)]
+        end = v[v.rindex("if [[ $fails -eq 0 ]]; then r=PASS"):]
+        counters = v[v.index("fails=0\ncheck() {"):v.index("trap drop_tree EXIT")]
+        script = (f'set -uo pipefail\nRUN="{t}" ATTEMPT="{t}" LOG="{t}/verify.log" LUKS_REC="{rec}" BACKUP_LABEL=bs1-x13 FREEBSD={freebsd} disk=d\n'
+                  'say() { echo "$*" | tee -a "$LOG"; }\n'
+                  f'unlock_mode() {{ printf "x: y\\n  root {now}\\n  home {now}\\n  data own\\n"; }}\n'
+                  + functions(BS1 / "bs1-common", "luks_rec") + counters + block + end)
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, env=self.env())
+        self.assertEqual(r.stderr, "")
+        self.assertTrue((t / "RESULT").exists(), r)
+        return r.returncode, r.stdout, (t / "RESULT").read_text().strip()
+
+    def test_another_drives_label(self):
+        for freebsd, n in (("", 2), ("1", 3)):
+            for now in ("typed", "drive"):
+                with self.subTest(freebsd=freebsd, now=now):
+                    rc, out, result = self.verify("mybig512", now, freebsd)
+                    self.assertEqual((rc, result), (0, f"PASS ({n} not applicable, NOT checked: see n/a in verify.log)"), out)
+                    self.assertEqual(out.count("  n/a   "), n)
+                    self.assertIn("root was opened by the backup drive's key: the restored system looks for it on LABEL=mybig512", out)
+                    self.assertIn(f"RESULT: {result}", out)
+                    self.assertNotIn("  ok ", out)
+
+    def test_strict_otherwise(self):
+        """This drive's label, a record without one, and no record."""
+        for label in ("bs1-x13", "", None):
+            with self.subTest(label=label):
+                rc, out, result = self.verify(label)
+                self.assertEqual((rc, result), (1, "FAIL: 2 checks"), out)
+                rc, out, result = self.verify(label, "drive")
+                self.assertEqual((rc, result), (0, "PASS"), out)
+                self.assertNotIn("n/a", out)
+                self.assertEqual(self.verify(label, "drive", "1")[2], "FAIL: 1 checks")
+                self.assertEqual(self.verify(label, "drive", "1", "drive x")[2], "PASS")
 
 
 @unittest.skipUnless(BASH, "needs bash 4 or newer")
@@ -741,6 +818,356 @@ class UnlockKeyKeystore(Tmp):
         self.assertEqual(self.run_key("--keystore").returncode, 0)
         self.assertFalse(self.key.exists())
         self.assertEqual(self.marks(), [])
+
+
+class UnlockKeyDracutDone(Tmp):
+    """bs1-unlock-key --dracut-done (family R): BackShot1's pre-mount hook
+    after dracut's crypt module, which read rd.luks.key itself."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.t / "root"
+        for d in ("etc/backshot1", "run", "tmp", "dev/disk/by-label", "dev/disk/by-uuid", "dev/mapper", "drive/backshot1/keys"):
+            (self.root / d).mkdir(parents=True)
+        (self.root / "drive/backshot1/keys/disk-passphrase").write_text("s3cret")
+        (self.root / f"dev/disk/by-uuid/{UUID}").write_text("")
+        exe(self.bin / "mount", f'#!/bin/sh\nfor d; do :; done\ncp -R "{self.root}/drive/." "$d/"\n')
+        exe(self.bin / "umount", '#!/bin/sh\nrm -rf "$1"/*\n')
+        exe(self.bin / "modprobe", "#!/bin/sh\nexit 0\n")
+        exe(self.bin / "sleep", f'#!/bin/sh\necho slept >>"{self.t}/slept"\n')
+        exe(self.bin / "cryptsetup", f'#!/bin/sh\necho "$@" >>"{self.t}/cryptsetup-calls"\nexit "$(cat "{self.t}/cryptsetup-rc" 2>/dev/null || echo 0)"\n')
+        (self.root / "etc/backshot1/luks-unlock").write_text(
+            f"family=R\nlabel=mybig512\npath=/backshot1/keys/disk-passphrase\nfstype=ext4\nwait=30\nvolumes='cryptroot:{UUID}:R'\nown='cryptdata:{OTHER}'\n")
+
+    def found(self):
+        """The drive came, and dracut's probe-keydev found the key on it."""
+        (self.root / "dev/disk/by-label/mybig512").write_text("")
+        (self.root / "tmp/luks.keys").write_text("*:/dev/sdb1:/backshot1/keys/disk-passphrase\n")
+
+    def opened(self):
+        (self.root / "dev/mapper/cryptroot").write_text("")
+
+    def run_done(self):
+        r = subprocess.run(["sh", str(BS1 / "bs1-unlock-key"), "--dracut-done"], capture_output=True, text=True,
+                           env=self.env(BS1_UNLOCK_ROOT=str(self.root)))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        p = self.root / "run/backshot1-unlock"
+        return p.read_text().splitlines() if p.exists() else []
+
+    def test_the_drive_opened_it(self):
+        self.found()
+        self.opened()
+        self.assertEqual(self.run_done(), ["cryptroot drive"])
+        self.assertIn(f"--test-passphrase --key-file {self.root}/run/backshot1-key.", (self.t / "cryptsetup-calls").read_text())
+        self.assertIn(f" {self.root}/dev/disk/by-uuid/{UUID}\n", (self.t / "cryptsetup-calls").read_text())
+        self.assertEqual([p.name for p in (self.root / "run").iterdir()], ["backshot1-unlock"], "no key left in /run")
+        self.assertFalse((self.t / "slept").exists(), "the hook never waits for the drive")
+
+    def test_no_key_found_was_typed(self):
+        (self.root / "dev/disk/by-label/mybig512").write_text("")
+        self.opened()
+        self.assertEqual(self.run_done(), ["cryptroot typed"])
+        self.assertFalse((self.t / "cryptsetup-calls").exists())
+
+    def test_a_key_that_doesnt_fit_was_typed(self):
+        self.found()
+        self.opened()
+        (self.t / "cryptsetup-rc").write_text("2")
+        self.assertEqual(self.run_done(), ["cryptroot typed"])
+
+    def test_cryptsetup_that_cant_tell_is_fetched(self):
+        self.found()
+        self.opened()
+        (self.t / "cryptsetup-rc").write_text("127")
+        self.assertEqual(self.run_done(), ["cryptroot fetched"])
+
+    def test_not_open_was_typed(self):
+        self.found()
+        self.assertEqual(self.run_done(), ["cryptroot typed"])
+
+    def test_own_volumes_are_not_marked(self):
+        self.found()
+        self.opened()
+        (self.root / "dev/mapper/cryptdata").write_text("")
+        self.assertEqual(self.run_done(), ["cryptroot drive"])
+
+
+GENTOO_GRUB = 'GRUB_DISTRIBUTOR="Gentoo"\nGRUB_CMDLINE_LINUX="console=ttyS0,115200 rd.luks.uuid=' + UUID + '"\nGRUB_TIMEOUT=2\n'
+GENTOO_DMCRYPT = ("# /etc/conf.d/dmcrypt\n\n# target=crypt-home\n# source='/dev/sda5'\n\n"
+                  "target=cryptdata\nsource='UUID=" + OTHER + "'\nkey='{key}'\n")
+
+
+@unittest.skipUnless(BASH, "needs bash 4 or newer")
+class AdoptR(Tmp):
+    """luks_adopt and luks_off on a fake gentoo-luks (gentoo-finish.md GF6a,
+    GF6b): OpenRC, dracut without systemd opening / (cryptroot, its
+    crypttab key field none once its own key file is out), GRUB's menu from
+    /etc/default/grub, and /srv/data's LUKS2 opened by OpenRC's dmcrypt with
+    a key file on /.  Family R: rd.luks.key through GRUB_CMDLINE_LINUX and
+    grub-mkconfig, BackShot1's dracut module with its pre-mount hook; the
+    dmcrypt volume own."""
+
+    def setUp(self):
+        super().setUp()
+        t = self.t
+        self.here = t / "drive/backshot1"
+        (self.here / "keys").mkdir(parents=True)
+        shutil.copy(BS1 / "bs1-unlock-key", self.here / "bs1-unlock-key")
+        (self.here / "keys/disk-passphrase").write_text("s3cret")
+        for d in ("boot/grub", "etc/default", "etc/conf.d", "etc/cryptsetup-keys.d"):
+            (t / d).mkdir(parents=True)
+        self.grub = t / "etc/default/grub"
+        self.grub.write_text(GENTOO_GRUB)
+        self.cfg = t / "boot/grub/grub.cfg"
+        self.cfg.write_text("old menu\n")
+        self.datakey = t / "etc/cryptsetup-keys.d/cryptdata.key"
+        self.datakey.write_text("r4nd0m")
+        self.dmcrypt = t / "etc/conf.d/dmcrypt"
+        self.dmcrypt.write_text(GENTOO_DMCRYPT.format(key=self.datakey))
+        self.tab = f"cryptroot\tUUID={UUID}\tnone\tluks,discard\n"
+        (t / "crypttab").write_text(self.tab)
+        (t / "proc-cmdline").write_text(f"BOOT_IMAGE=/vmlinuz-6.18.65-gentoo-dist root=UUID=r ro console=ttyS0,115200 rd.luks.uuid={UUID}\n")
+        self.mods = t / "usr/lib/dracut/modules.d"
+        self.mods.mkdir(parents=True)
+        self.conf = t / "etc/dracut.conf.d/90-backshot1.conf"
+        self.ours = self.mods / "99backshot1"
+        self.init = "openrc"
+        self.vols = f"/dev/vda4 {UUID} cryptroot\n/dev/vda3 {OTHER} cryptdata"
+        exe(self.bin / "findmnt", textwrap.dedent(f"""\
+            #!/bin/sh
+            case "$1 $2" in
+            "-no TARGET") echo "{t}/drive" ;;
+            "-no SOURCE") echo /dev/sdb1 ;;
+            "-no FSTYPE") echo ext4 ;;
+            esac
+            """))
+        exe(self.bin / "blkid", "#!/bin/sh\necho mybig512\n")
+        exe(self.bin / "cryptsetup", f'#!/bin/sh\necho "$@" >>"{t}/cryptsetup-calls"\nexit 0\n')
+        exe(self.bin / "modinfo", "#!/bin/sh\nexit 1\n")
+        exe(self.bin / "sleep", "#!/bin/sh\nexit 0\n")
+        # grub-mkconfig: a linux line per kernel, with /etc/default/grub's
+        # GRUB_CMDLINE_LINUX (sourced, as grub-mkconfig does).
+        exe(self.bin / "grub-mkconfig", textwrap.dedent(f"""\
+            #!/bin/bash
+            [ "$1" = -o ] || exit 2
+            echo "$2" >>"{t}/mkconfigs"
+            . "{self.grub}"
+            [ -e "{t}/mkconfig-drops" ] && GRUB_CMDLINE_LINUX=
+            {{ printf 'menuentry Gentoo {{\n\tlinux\t/vmlinuz-6.18.65-gentoo-dist root=UUID=r ro %s\n\tinitrd\t/initramfs-6.18.65-gentoo-dist.img\n}}\n' "$GRUB_CMDLINE_LINUX"
+              printf 'menuentry recovery {{\n\tlinux\t/vmlinuz-6.18.65-gentoo-dist root=UUID=r ro single %s\n}}\n' "$GRUB_CMDLINE_LINUX"; }} >"$2"
+            """))
+        rel = str(t).lstrip("/")
+        exe(self.bin / "cpio", "#!/bin/sh\necho 'cpio (GNU cpio) 2.15'\n")
+        # The remade image: dracut's crypt and lvm, no systemd; BackShot1's
+        # hook, script and record when its module is there and asked for.
+        exe(self.bin / "lsinitrd", textwrap.dedent(f"""\
+            #!/bin/sh
+            [ "$1" = -m ] && {{ printf 'base\ncrypt\nlvm\n'; [ -e "{t}/with-systemd" ] && echo systemd; exit 0; }}
+            echo "-rwxr-xr-x 1 root root 1 Dec 13 00:00 sbin/cryptroot-ask"
+            [ -e "{t}/no-hooks" ] && exit 0
+            if [ -f "{self.ours}/module-setup.sh" ] && grep -q 'add_dracutmodules+=" backshot1 "' "{self.conf}"; then
+                echo "-rwxr-xr-x 1 root root 1 Dec 13 00:00 var/lib/dracut/hooks/pre-mount/95-backshot1-unlock-done.sh"
+                echo "-rwxr-xr-x 1 root root 1 Dec 13 00:00 {rel}/usr/local/lib/backshot1/unlock-key"
+                echo "-rw-r--r-- 1 root root 1 Dec 13 00:00 {rel}/etc/backshot1/luks-unlock"
+            fi
+            """))
+
+    def adopt(self, what="luks_adopt", rc=0):
+        t = self.t
+        script = textwrap.dedent(f"""\
+            . "{BS1}/bs1-luks"
+            LUKS_DIR="{t}/etc/backshot1" LUKS_ORIG="{t}/etc/backshot1/orig" LUKS_MADE="{t}/etc/backshot1/made" LUKS_REC="{t}/etc/backshot1/luks-unlock"
+            LK_CMDLINE="{t}/proc-cmdline" LK_CRYPTTAB="{t}/crypttab" LK_IMG_DIRS="{t}/boot"
+            LK_DRACUT_CONF="{self.conf}" LK_DRACUT_MODS="{self.mods}" UNLOCK_KEY="{t}/usr/local/lib/backshot1/unlock-key"
+            LK_GRUB_DEFAULT="{self.grub}" LK_GRUB_CFGS="{t}/boot/grub/grub.cfg {t}/boot/grub2/grub.cfg" LK_DMCRYPT="{self.dmcrypt}"
+            here="{self.here}" init={self.init} BACKUP_LABEL={self.label} INTERNAL_SERIAL=S1
+            internal_disk() {{ echo vda; }}
+            is_abroot() {{ false; }}
+            lk_generator() {{ echo dracut; }}
+            lk_dracut_systemd() {{ [ -e "{t}/with-systemd" ]; }}
+            lk_luks_volumes() {{ printf '%s\\n' "{self.vols}"; }}
+            lk_early() {{ [[ $1 == cryptroot ]]; }}
+            lk_remake() {{ echo "$1" >>"{t}/remakes"; date >"{t}/boot/initramfs-6.18.65-gentoo-dist.img"; }}
+            {what}
+            """)
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, env=self.env())
+        self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
+        self.assertNotIn("command not found", r.stderr)
+        return r.stdout + r.stderr
+
+    def count(self, name):
+        p = self.t / name
+        return len(p.read_text().splitlines()) if p.exists() else 0
+
+    def rec(self):
+        return (self.t / "etc/backshot1/luks-unlock").read_text().replace("'\\''", "'")
+
+    def test_cut_off_before_the_remake(self):
+        """The next adopt remakes the initramfs, though it has nothing left
+        to write; so does the next --luks-off."""
+        cut = "lk_remake() { exit 9; }; "
+        pending = self.t / "etc/backshot1/remake-pending"
+        self.adopt()
+        with (self.here / "bs1-unlock-key").open("a") as f:
+            f.write("# newer\n")
+        self.adopt(cut + "luks_adopt", rc=9)
+        n = self.count("remakes")
+        out = self.adopt()
+        self.assertIn("an earlier run stopped before the initramfs was remade", out)
+        self.assertGreater(self.count("remakes"), n)
+        self.assertFalse(pending.exists())
+        n = self.count("remakes")
+        self.assertIn("unchanged; the initramfs isn't remade", self.adopt())
+        self.assertEqual(self.count("remakes"), n)
+        self.adopt(cut + "luks_off", rc=9)
+        self.assertEqual(self.count("remakes"), n)
+        self.assertIn("remaking the initramfs", self.adopt("luks_off"))
+        self.assertGreater(self.count("remakes"), n)
+        self.assertNotIn("rd.luks.key", self.cfg.read_text())
+        self.assertFalse((self.t / "etc/backshot1").exists())
+
+    def test_adopt_rerun_and_off(self):
+        t = self.t
+        out = self.adopt()
+        self.assertIn(f"family R (initramfs: dracut): cryptroot:{UUID}:R; own: cryptdata:{OTHER}", out)
+        rec = self.rec()
+        self.assertIn("family=R\n", rec)
+        self.assertIn(f"volumes='cryptroot:{UUID}:R'\n", rec)
+        self.assertIn(f"own='cryptdata:{OTHER}'\n", rec)
+        self.assertEqual(self.grub.read_text(), GENTOO_GRUB + textwrap.dedent(f"""\
+            # BackShot1 (bs1-adopt): dracut's crypt module reads the LUKS key from the
+            # backup drive (rd.luks.key), trying for 30 s before it asks.
+            # TESTBED ONLY; bs1-adopt --luks-off takes it out.
+            GRUB_CMDLINE_LINUX="${{GRUB_CMDLINE_LINUX:+$GRUB_CMDLINE_LINUX }}rd.luks.key={KEYSPEC} rd.luks.key.tout=30"
+            """))
+        cfg = self.cfg.read_text()
+        self.assertEqual(cfg.count(f"rd.luks.uuid={UUID} rd.luks.key={KEYSPEC} rd.luks.key.tout=30\n"), 2, cfg)
+        conf = self.conf.read_text()
+        self.assertIn('add_dracutmodules+=" backshot1 "', conf)
+        self.assertIn('filesystems+=" ext4 "', conf)
+        setup = (self.ours / "module-setup.sh").read_text()
+        self.assertIn("depends() { echo crypt; return 0; }", setup)
+        self.assertIn('inst_hook pre-mount 95 "$moddir/backshot1-unlock-done.sh"', setup)
+        self.assertNotIn("zfs", setup)
+        self.assertTrue((self.ours / "backshot1-unlock-done.sh").read_text().endswith(f"{t}/usr/local/lib/backshot1/unlock-key --dracut-done\n"))
+        self.assertEqual((t / "usr/local/lib/backshot1/unlock-key").read_text(), (BS1 / "bs1-unlock-key").read_text())
+        self.assertEqual((t / "crypttab").read_text(), self.tab, "dracut without systemd reads no crypttab key spec")
+        self.assertEqual(self.dmcrypt.read_text(), GENTOO_DMCRYPT.format(key=self.datakey))
+        self.assertEqual((self.count("remakes"), self.count("mkconfigs")), (1, 1))
+        out = self.adopt()
+        self.assertIn("unchanged; the initramfs isn't remade", out)
+        self.assertEqual((self.count("remakes"), self.count("mkconfigs")), (1, 1))
+        # Rebooted: this boot's command line has BackShot1's key, which is no
+        # key of the system's own.
+        (t / "proc-cmdline").write_text(f"BOOT_IMAGE=/vmlinuz root=UUID=r ro rd.luks.uuid={UUID} rd.luks.key={KEYSPEC} rd.luks.key.tout=30\n")
+        out = self.adopt()
+        self.assertIn("unchanged; the initramfs isn't remade", out)
+
+        self.adopt("luks_off")
+        self.assertEqual(self.grub.read_text(), GENTOO_GRUB)
+        self.assertNotIn("rd.luks.key", self.cfg.read_text(), "--luks-off writes GRUB's menu again")
+        self.assertFalse(self.ours.exists())
+        self.assertFalse(self.conf.exists())
+        self.assertFalse((t / "usr/local/lib/backshot1/unlock-key").exists())
+        self.assertFalse((t / "etc/backshot1").exists())
+        self.assertEqual((self.count("remakes"), self.count("mkconfigs")), (2, 2))
+
+    def test_again_from_another_drive(self):
+        # The key on this boot's command line is the former drive's, and
+        # BackShot1's all the same: not "a key of its own" (family A).
+        self.adopt()
+        new = self.other_drive()
+        (self.t / "proc-cmdline").write_text(f"BOOT_IMAGE=/vmlinuz root=UUID=r ro rd.luks.uuid={UUID} rd.luks.key={KEYSPEC} rd.luks.key.tout=30\n")
+        out = self.adopt()
+        self.assertIn(f"family R (initramfs: dracut): cryptroot:{UUID}:R; own: cryptdata:{OTHER}", out)
+        self.assertIn("label=bs1-a100\n", self.rec())
+        for f in (self.grub, self.cfg):
+            self.assertIn(f"rd.luks.key={new} ", f.read_text())
+            self.assertNotIn("mybig512", f.read_text())
+        self.assertEqual((self.count("remakes"), self.count("mkconfigs")), (2, 2))
+        self.adopt("luks_off")
+        self.assertEqual(self.grub.read_text(), GENTOO_GRUB)
+
+    def test_a_menu_that_lost_the_key_is_written_again(self):
+        self.adopt()
+        self.cfg.write_text("menuentry x {\n\tlinux\t/vmlinuz ro\n}\n")
+        out = self.adopt()
+        self.assertIn("writing GRUB's menu", out)
+        self.assertIn(f"rd.luks.key={KEYSPEC}", self.cfg.read_text())
+
+    def test_a_menu_without_the_key_puts_everything_back(self):
+        (self.t / "mkconfig-drops").write_text("")
+        out = self.adopt(rc=1)
+        self.assertIn("has a linux line without rd.luks.key", out)
+        self.assertIn("putting everything back", out)
+        self.assertEqual(self.grub.read_text(), GENTOO_GRUB)
+        self.assertFalse(self.ours.exists())
+        self.assertFalse((self.t / "etc/backshot1").exists())
+
+    def test_an_image_without_the_hook_puts_everything_back(self):
+        (self.t / "no-hooks").write_text("")
+        out = self.adopt(rc=1)
+        self.assertIn("has no pre-mount hook 95-backshot1-unlock-done.sh", out)
+        self.assertEqual(self.grub.read_text(), GENTOO_GRUB)
+        self.assertEqual(self.count("mkconfigs"), 1, "only --luks-off's: the menu never had the key")
+
+    def attended(self, why):
+        before = self.grub.read_text() if self.grub.exists() else None
+        out = self.adopt()
+        self.assertIn("luks: A: ", out)
+        self.assertIn("family=A\n", self.rec())
+        self.assertIn(why, self.rec())
+        self.assertEqual(self.grub.read_text() if self.grub.exists() else None, before)
+        self.assertFalse(self.ours.exists())
+        self.assertFalse(self.conf.exists())
+        self.assertEqual((self.count("remakes"), self.count("mkconfigs")), (0, 0))
+
+    def test_under_systemd_as_before(self):
+        self.init = "systemd"
+        self.attended("reason='dracut without its systemd module (rd.luks.key needs the command line)'")
+
+    def test_no_grub_defaults(self):
+        self.grub.unlink()
+        self.attended("dracut without its systemd module, and no ")
+
+    def test_grub_bls(self):
+        self.grub.write_text(GENTOO_GRUB + "GRUB_ENABLE_BLSCFG=true\n")
+        self.attended("GRUB's BLS entries (GRUB_ENABLE_BLSCFG=true)")
+
+    def test_no_grub_menu(self):
+        self.cfg.unlink()
+        self.attended("no GRUB menu")
+
+    def test_an_rd_luks_key_of_its_own(self):
+        self.grub.write_text(GENTOO_GRUB.replace("console=", "rd.luks.key=/k:/dev/sdc1 console="))
+        self.attended("rd.luks.key=/k:/dev/sdc1 of its own")
+
+    def test_dmcrypt_without_a_key_file_is_attended(self):
+        self.dmcrypt.write_text(GENTOO_DMCRYPT.format(key=self.datakey).replace(f"key='{self.datakey}'\n", ""))
+        self.attended("cryptdata is opened after the initramfs by OpenRC's dmcrypt, without a key file of its own on /")
+
+    def test_dmcrypt_gpg_key_is_attended(self):
+        self.dmcrypt.write_text(GENTOO_DMCRYPT.format(key=f"{self.datakey}:gpg"))
+        self.attended("cryptdata is opened after the initramfs by OpenRC's dmcrypt, without a key file")
+
+    def test_root_alone(self):
+        self.vols = f"/dev/vda4 {UUID} cryptroot"
+        out = self.adopt()
+        self.assertIn(f"family R (initramfs: dracut): cryptroot:{UUID}:R\n", out)
+
+    def test_runit_void(self):
+        # Void: runit, no dmcrypt; the same family.
+        self.init = "runit"
+        self.vols = f"/dev/vda4 {UUID} cryptroot"
+        out = self.adopt()
+        self.assertIn(f"family R (initramfs: dracut): cryptroot:{UUID}:R", out)
+        self.assertIn(f"rd.luks.key={KEYSPEC}", self.cfg.read_text())
+
+    def test_root_with_its_own_key_file_is_own(self):
+        (self.t / "crypttab").write_text(f"cryptroot\tUUID={UUID}\t/etc/cryptsetup-keys.d/cryptroot.key\tluks,discard\n")
+        out = self.adopt()
+        self.assertIn("luks: own: every LUKS volume unlocks with no one typing", out)
+        self.assertEqual(self.grub.read_text(), GENTOO_GRUB)
 
 
 @unittest.skipUnless(BASH, "needs bash 4 or newer")
@@ -1220,7 +1647,7 @@ class AdoptUki(Tmp):
             LK_CMDLINE="{t}/proc-cmdline" LK_CRYPTTAB="{t}/etc/crypttab" LK_CRYPTTAB_INI="{self.ini}" LK_MKI_CONF_D="{t}/etc/mkinitcpio.conf.d"
             LK_IMG_DIRS="{t}/efi" LK_UKI_PRESETS="{t}/etc/mkinitcpio.d" LK_UKI_FILES="{self.cmdline} {t}/usr/lib/kernel/cmdline"
             LK_UKI_DROPIN="{t}/etc/cmdline.d" LK_STUB_INFO="{self.stub}"
-            here="{self.drive}/backshot1" init=systemd BACKUP_LABEL=mybig512 INTERNAL_SERIAL=S1
+            here="{self.drive}/backshot1" init=systemd BACKUP_LABEL={self.label} INTERNAL_SERIAL=S1
             internal_disk() {{ echo nvme0n1; }}
             is_abroot() {{ false; }}
             lk_generator() {{ echo mkinitcpio; }}
@@ -1278,6 +1705,18 @@ class AdoptUki(Tmp):
         self.assertFalse((self.t / "etc/backshot1").exists())
         self.assertEqual(self.remakes(), 2)
         self.assertEqual(self.uki(), self.LINE.strip())
+
+    def test_again_from_another_drive(self):
+        self.adopt()
+        self.boot()
+        new = self.other_drive()
+        out = self.adopt()
+        self.assertIn(f"family S (initramfs: mkinitcpio): root:{UUID}:S", out)
+        self.assertEqual(self.ini.read_text(), f"root\tUUID={UUID}\t{new}\tdiscard,keyfile-timeout=30s\n")
+        self.assertEqual(self.remakes(), 2)
+        self.adopt("luks_off")
+        self.assertFalse(self.ini.exists())
+        self.assertEqual(self.cmdline.read_text(), self.LINE)
 
     def test_an_existing_crypttab_initramfs_line(self):
         # The command line's options were in force, not the line's; its
@@ -2394,6 +2833,26 @@ class AdoptD(Tmp):
         self.assertFalse((self.t / "etc/initramfs-tools/hooks/backshot1").exists())
         self.assertEqual(self.remakes(), 0)
 
+    def test_cut_off_before_the_remake(self):
+        """The next adopt remakes the initramfs, though it has nothing left
+        to write; so does the next --luks-off."""
+        cut = "lk_remake() { exit 9; }; "
+        pending = self.t / "etc/backshot1/remake-pending"
+        self.adopt(cut + "luks_adopt", rc=9)
+        n = self.remakes()
+        out = self.adopt()
+        self.assertIn("an earlier run stopped before the initramfs was remade", out)
+        self.assertGreater(self.remakes(), n)
+        self.assertFalse(pending.exists())
+        n = self.remakes()
+        self.assertIn("unchanged; the initramfs isn't remade", self.adopt())
+        self.assertEqual(self.remakes(), n)
+        self.adopt(cut + "luks_off", rc=9)
+        self.assertEqual(self.remakes(), n)
+        self.assertIn("remaking the initramfs", self.adopt("luks_off"))
+        self.assertGreater(self.remakes(), n)
+        self.assertFalse((self.t / "etc/backshot1").exists())
+
     def test_mx_decrypt_keyctl_root_and_cryptdisks_home(self):
         t = self.t
         out = self.adopt()
@@ -2921,7 +3380,7 @@ class GrubBlsFakes(Tmp):
             LK_SELINUX_FS="{t}/sys/fs/selinux" LK_SELINUX_CONF="{t}/etc/selinux/config"
             LK_GRUB_DEFAULT="{self.grub}" LK_GB_ENTRIES="{t}/boot/loader/entries" LK_GB_KCMDLINE="{self.kcmd}" LK_GRUBENV="{self.grubenv}"
             UNLOCK_KEY="{t}/usr/local/lib/backshot1/unlock-key"
-            here="{self.here}" init=systemd BACKUP_LABEL=mybig512 INTERNAL_SERIAL=S1
+            here="{self.here}" init=systemd BACKUP_LABEL={self.label} INTERNAL_SERIAL=S1
             internal_disk() {{ echo nvme0n1; }}
             is_abroot() {{ false; }}
             lk_generator() {{ echo {self.gen}; }}
@@ -2977,6 +3436,49 @@ def gb_grubenv(kernelopts):
 
 
 @unittest.skipUnless(BASH, "needs bash 4 or newer")
+class AdoptNix(Tmp):
+    """lk_nixos's choice between its own key and the user's, with the
+    configuration nix would evaluate given."""
+
+    def nixos(self, key, label="bs1-a100", rec=""):
+        t = self.t
+        (t / "importer.nix").write_text("./backshot1-luks.nix\n")
+        (t / "rec").write_text(rec)
+        script = textwrap.dedent(f"""\
+            . "{BS1}/bs1-luks"
+            LUKS_DIR="{t}/etc/backshot1" LUKS_ORIG="{t}/etc/backshot1/orig" LUKS_MADE="{t}/etc/backshot1/made" LUKS_REC="{t}/rec"
+            LK_NIX_IMPORTER="{t}/importer.nix" LK_NIX_MODULE="{t}/backshot1-luks.nix"
+            LK_PATH=/backshot1/keys/disk-passphrase BACKUP_LABEL={label}
+            LK_KEYSPEC=$LK_PATH:LABEL=$BACKUP_LABEL
+            lk_nix_devices() {{ echo "systemd yes"; echo "dev root /dev/disk/by-uuid/{UUID} {key} -"; }}
+            lk_nix_eval() {{ echo '"/nix/store/new-initrd"'; }}
+            lk_grub_luks() {{ :; }}
+            lk_remake() {{ echo "$1" >>"{t}/remakes"; }}
+            lk_nix_check() {{ true; }}
+            lk_nixos "/dev/vda2 {UUID} root" ext4
+            """)
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, env=self.env())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout + r.stderr
+
+    def test_the_former_drives_key_is_ours(self):
+        out = self.nixos(KEYSPEC)
+        self.assertIn(f"family N (NixOS, systemd stage 1): root:{UUID}:N", out)
+        self.assertIn("/backshot1/keys/disk-passphrase:LABEL=bs1-a100", (self.t / "backshot1-luks.nix").read_text())
+        self.assertTrue((self.t / "remakes").exists())
+
+    def test_a_path_the_last_record_names(self):
+        # Scripts staged in another directory of the former drive.
+        old = "/old/backshot1/keys/disk-passphrase:LABEL=mybig512"
+        self.assertIn("family N", self.nixos(old, rec="label=mybig512\npath=/old/backshot1/keys/disk-passphrase\n"))
+
+    def test_the_users_key_stays(self):
+        out = self.nixos("/keys/root.key:LABEL=mybig512", rec="label=mybig512\npath=/backshot1/keys/disk-passphrase\n")
+        self.assertIn("own: every LUKS volume unlocks with no one typing", out)
+        self.assertFalse((self.t / "backshot1-luks.nix").exists())
+
+
+@unittest.skipUnless(BASH, "needs bash 4 or newer")
 class AdoptGrubBls(GrubBlsFakes):
     """luks_adopt and luks_off on dracut with GRUB's BLS entries (Nobara 44:
     rd.luks.options=UUID=... on every entry, /etc/kernel/cmdline, GRUB's
@@ -2997,6 +3499,50 @@ class AdoptGrubBls(GrubBlsFakes):
     @staticmethod
     def stripped(s):
         return s.replace(f" {GB_OPT}", "").replace(f"rd.luks.options={UUID}=discard ", "")
+
+    def test_again_from_another_drive(self):
+        # The live A100 (Nobara on LUKS, adopted from mybig512) and the stick
+        # bs1-a100: the former drive's key entry is BackShot1's, so it is
+        # moved to the new drive, not recorded as the system's own key file.
+        before = self.files()
+        self.adopt()
+        self.boot()
+        new = self.other_drive()
+        out = self.adopt()
+        self.assertIn(f"family S (initramfs: dracut): luks-{UUID}:{UUID}:S", out)
+        self.assertIn("family=S\ngenerator=dracut\nlabel=bs1-a100\n", self.rec())
+        self.assertEqual(self.tab.read_text(), f"# /etc/crypttab\nluks-{UUID}\tUUID={UUID}\t{new}\tluks,discard,x-initrd.attach,keyfile-timeout=30s\n")
+        self.assertIn(f"luks-{UUID}\tUUID={UUID}\t{new}\t", self.image()["etc/crypttab"])
+        self.assertEqual(len(self.dracut_calls()), 2)
+        out = self.adopt()
+        self.assertIn("unchanged; the initramfs isn't remade", out)
+        self.adopt("luks_off")
+        self.assertEqual(self.files(), before, "--luks-off still puts back what was there before the first adopt")
+
+    def test_a_system_taken_for_its_own_is_put_right(self):
+        # What the fault left: the record says own, and the new label, over a
+        # crypttab with the former drive's entry.
+        self.adopt()
+        self.boot()
+        new = self.other_drive("bs1-x13")
+        rec = self.t / "etc/backshot1/luks-unlock"
+        rec.write_text(f"family=own\ngenerator=dracut\nlabel=bs1-x13\npath=/backshot1/keys/disk-passphrase\nvolumes=''\nown='luks-{UUID}:{UUID}'\n")
+        out = self.adopt()
+        self.assertIn("family S", out)
+        self.assertIn(f"\t{new}\t", self.tab.read_text())
+
+    def test_a_key_file_of_the_users_stays(self):
+        # On a drive of the user's own, and one named as the former drive at
+        # another path.
+        for key in ("/etc/cryptsetup-keys.d/root.key", "/keys/root.key:LABEL=mybig512", "/backshot1/keys/other:LABEL=mybig512",
+                    "/backshot1/keys/disk-passphrase:UUID=1234-5678", "/mnt/backshot1/keys/disk-passphrase:LABEL=mybig512"):
+            with self.subTest(key=key):
+                tab = f"luks-{UUID} UUID={UUID} {key} luks,discard,x-initrd.attach\n"
+                self.tab.write_text(tab)
+                self.other_drive()
+                out = self.adopt()
+                self.assertIn("own: every LUKS volume unlocks with no one typing", out)
+                self.assertEqual(self.tab.read_text(), tab)
 
     def test_adopt_rerun_reboot_and_off(self):
         before = self.files()
@@ -3748,6 +4294,50 @@ class AdoptGptAuto(GptAutoFakes, GrubBlsFakes):
         self.assertFalse((self.t / self.KD_MOD).exists())
         self.assertEqual(self.files(), before)
         self.assertNotIn(self.KD_TMPFILES, self.image())
+
+    def test_cut_off_after_the_rename(self):
+        """Cut off before the remake: crypttab already has /home's line as
+        home.  The next adopt finishes it in the same boot or after a reboot
+        (gpt-auto opened home), with the record's renamed= and the image's
+        key directory; --luks-off puts the old name back."""
+        self.selinux()
+        before = self.files()
+        pending = self.t / "etc/backshot1/remake-pending"
+        for hmap in (f"luks-{GA_H}", "home"):
+            with self.subTest(hmap=hmap):
+                self.opened(f"luks-{GA_H}")
+                n = len(self.dracut_calls())
+                self.ga_adopt("lk_remake() { exit 9; }; luks_adopt", rc=9)
+                self.assertTrue(pending.exists())
+                self.assertEqual(self.tab.read_text(), GA_ADOPTED)
+                self.assertEqual(len(self.dracut_calls()), n)
+                self.opened(hmap)
+                out = self.ga_adopt()
+                self.assertIn("an earlier run stopped before the initramfs was remade", out)
+                self.assertIn(f"is named home, systemd-gpt-auto-generator's name for it (it was luks-{GA_H})", out)
+                self.assertEqual(len(self.dracut_calls()), n + 1)
+                self.assertFalse(pending.exists())
+                self.assertEqual(self.tab.read_text(), GA_ADOPTED)
+                self.assertIn(f"\nrenamed='home:{GA_H}:luks-{GA_H}'\n", self.rec())
+                self.assertIn("/run/systemd/cryptsetup/keydev-home ", self.image()[self.KD_TMPFILES])
+                self.assertIn("unchanged; the initramfs isn't remade", self.ga_adopt())
+                self.ga_adopt("luks_off")
+                self.assertEqual(self.files(), before)
+                self.assertFalse((self.t / "etc/backshot1").exists())
+
+    def test_renamed_line_with_the_former_drives_key(self):
+        """/home's line, renamed for a drive with another label, is ours:
+        it's written anew for this one and stays named home."""
+        self.ga_adopt()
+        key = GA_ADOPTED.split("home\t", 1)[1].split("\t")[1]
+        path, label = key.split(":LABEL=")
+        rec = self.t / "etc/backshot1/luks-unlock"
+        for f in (self.tab, rec):
+            f.write_text(f.read_text().replace(key, path + ":LABEL=formerdrive").replace(f"label={label}\n", "label=formerdrive\n"))
+        self.assertNotIn(key, self.tab.read_text())
+        self.assertIn(f"home:{GA_H}:S", self.ga_adopt())
+        self.assertEqual(self.tab.read_text(), GA_ADOPTED)
+        self.assertIn(f"\nrenamed='home:{GA_H}:luks-{GA_H}'\n", self.rec())
 
     def test_selinux_late_volume_not_renamed_gets_its_dir(self):
         # gpt-auto off: the late volume keeps luks-<UUID>; its directory too.

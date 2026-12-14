@@ -140,7 +140,7 @@ class FindRescue(unittest.TestCase):
             (self.t / "keys" / f).write_text(f + "\n")
         (self.t / "state").mkdir()
         self.conf = self.t / "c.conf"
-        self.conf.write_text("SOURCE_HOST=thinkpad\nINTERNAL_SERIAL=S\nBACKUP_LABEL=mybig512\n")
+        self.conf.write_text("SOURCE_HOST=a100\nINTERNAL_SERIAL=S\nBACKUP_LABEL=mybig512\n")
         exe(self.t / "bin/uname", '#!/bin/sh\necho "$FAKE_UNAME"\n')
         # ping: logs its arguments for the sweep's first address.
         exe(self.t / "bin/ping", '#!/bin/sh\nfor a; do l=$a; done\ncase $l in *.1) echo "$*" >>"$T/ping" ;; esac\nexit 1\n')

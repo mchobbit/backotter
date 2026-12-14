@@ -1288,6 +1288,141 @@
     "established": false
    }
   },
+  "gentoo-btrfs": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
+    "testvm/update/in-guest.sh#Linux.portage",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#portage"
+   ],
+   "checks": {
+    "pm": "portage",
+    "rules": {
+     "source": "S-portage",
+     "loader": "L-grub",
+     "kernel": "K-gentoo",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   }
+  },
+  "gentoo-uki": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
+    "testvm/update/in-guest.sh#Linux.portage",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#portage"
+   ],
+   "checks": {
+    "pm": "portage",
+    "rules": {
+     "source": "S-portage",
+     "loader": "L-sd",
+     "kernel": "K-gentoo",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   }
+  },
+  "gentoo-luks": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
+    "testvm/update/in-guest.sh#Linux.portage",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#portage"
+   ],
+   "checks": {
+    "pm": "portage",
+    "rules": {
+     "source": "S-portage",
+     "loader": "L-grub",
+     "kernel": "K-gentoo",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   }
+  },
+  "gentoo-ugrd": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
+    "testvm/update/in-guest.sh#Linux.portage",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#portage"
+   ],
+   "checks": {
+    "pm": "portage",
+    "rules": {
+     "source": "S-portage",
+     "loader": "L-grub",
+     "kernel": "K-gentoo",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   }
+  },
+  "gentoo-sdboot": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
+    "testvm/update/in-guest.sh#Linux.portage",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#portage"
+   ],
+   "checks": {
+    "pm": "portage",
+    "rules": {
+     "source": "S-portage",
+     "loader": "L-sd",
+     "kernel": "K-gentoo",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   }
+  },
   "ghostbsd26": {
    "kind": "ssh",
    "plat": "freebsd",
@@ -1573,6 +1708,36 @@
    },
    "notes": "docs/design/kali.md: kali-rolling built by make-debian.sh --kali (testvm/debian/preseed.cfg), UEFI without Secure Boot (vm-run-options --uefi --no-secure-boot), GRUB in EFI/kali; its one apt source has no -security suite (guest/limits.json); established false until its first GuestTest2 run"
   },
+  "kdelinux": {
+   "kind": "ssh",
+   "plat": "linux",
+   "memory": 4096,
+   "ram_gib": 10,
+   "harness": [
+    "testvm/make-kdelinux.sh",
+    "testvm/kdelinux/**",
+    "stick/add-ssh-key.sh",
+    "testvm/update/in-guest.sh#Linux.sysupdate",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#sysupdate"
+   ],
+   "checks": {
+    "pm": "sysupdate",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-sd",
+     "kernel": "K-uki",
+     "boot": "B-lin",
+     "mounts": "M-none"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "KDE Linux (docs/design/kde-linux.md, K4 and K8): UEFI without Secure Boot (vm-run-options --uefi --no-secure-boot --memory 4096), systemd-boot with a Type #2 UKI a version, an erofs image file a version on the btrfs top level; two versions kept (InstancesMax=2 by an /etc/sysupdate.d override). vm-update's Linux.sysupdate: updatectl update, the newest version booted and its UKI blessed after the reboot (K-uki: one UKI a version, each .osrel's IMAGE_VERSION matched); no package source (S-none), no fstab (M-none). A --try downloads a whole version (~8 GB: 8007 MiB of overlay, 23 min on chopin 2026-12-03), so ram_gib 10. established false until its first GuestTest2 run"
+  },
   "kinoite44": {
    "kind": "ssh",
    "plat": "linux",
@@ -1635,6 +1800,41 @@
     "established": false
    },
    "notes": "Kubuntu 26.04.1 as Calamares 3.3.14 lays out Erase disk + Encrypt system + btrfs (make-kubuntu.sh around realworld/kubuntu-bootstrap.sh, BackShot1's installer replay): ESP, ext4 /boot, LUKS2 luks-<UUID> holding btrfs @, @home, @swap; shim and GRUB from grub-install's NVRAM entry (vm-run-options --uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOKUBTEST --memory 4096: the install disk's serial, as debconf's grub-efi/install_devices names virtio-BKOKUBTEST-part1); the passphrase typed on ttyS0 (console-passphrase); the harness lists bs1-common, bs1-verify and ostree_paths.py, which only the rehearsal's adopt and drive paths use (KUBUNTU_GUEST stops before them), because check-manifests --spec follows kubuntu-bootstrap-qemu.sh's references and fails without them; established false until its first GuestTest2 run"
+  },
+  "tuxedo": {
+   "kind": "ssh",
+   "plat": "linux",
+   "memory": 4096,
+   "harness": [
+    "testvm/make-tuxedo.sh",
+    "testvm/realworld/tuxedo-bootstrap.sh",
+    "testvm/realworld/tuxedo-bootstrap-qemu.sh",
+    "testvm/omarchy/type-luks-passphrase.py",
+    "stick/add-ssh-key.sh",
+    "testvm/realworld/backshot1/bs1-common",
+    "testvm/realworld/backshot1/bs1-verify",
+    "testvm/ostree_paths.py",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "TUXEDO OS 24.04 (TUXEDO-OS-202610191505.iso, Ubuntu noble base, KDE Plasma) as tux-install.sh lays out the encrypted whole-disk install (make-tuxedo.sh around realworld/tuxedo-bootstrap.sh, BackShot1's installer replay): ext3 /boot, ESP at /boot/efi, LUKS2 crypt_dev_vda3 holding LVM system/root, ext4 /; shim and GRUB from grub-install's NVRAM entry \"TUXEDO OS\" (vm-run-options --uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOTUXTEST --memory 4096: the install disk's serial and the installer's variable store, with its iPXE WebFAI entry last); the passphrase typed on ttyS0 (console-passphrase); TUXEDO's own apt archive beside Ubuntu's; the harness lists bs1-common, bs1-verify and ostree_paths.py, which only the rehearsal's adopt and drive paths use (TUXEDO_GUEST stops before them), because check-manifests --spec follows tuxedo-bootstrap-qemu.sh's references and fails without them; established false until its first GuestTest2 run"
   },
   "leap16": {
    "kind": "ssh",

@@ -2,7 +2,7 @@
 # Rehearse centos-bootstrap.sh end to end in QEMU (first run 2026-12-12 on
 # copland: docs/design/centos.md "First rehearsal").  The rescue system, booted from a
 # fake mybig512 (the rescue image's partitions 1-3 and an XFS partition 4
-# labelled mybig512 at 16 GiB, as the Thinkpad's drive is since 2026-12-06,
+# labelled mybig512 at 16 GiB, as the A100's drive is since 2026-12-06,
 # so its disk reads as ISO 9660 as a whole), kexecs CentOS Stream 10's
 # Anaconda with the kickstart, which installs onto a blank NVMe disk from the
 # DVD ISO on that drive, "Standard Partition" with "Encrypt my data": three
@@ -25,8 +25,8 @@
 # GiB Anaconda's automatic partitioning wants before it makes /home) and the
 # fake mybig512 (32 GiB sparse, serial BKOMYBIG512; ~11 GiB written: the
 # ISO).  The firmware is OVMF's Secure Boot build with an empty store, so
-# Secure Boot is off but supported, as on the Thinkpad.  8 GiB of RAM, as
-# the Thinkpad has; -cpu host (CentOS Stream 10 needs x86-64-v3).  Four
+# Secure Boot is off but supported, as on the A100.  8 GiB of RAM, as
+# the A100 has; -cpu host (CentOS Stream 10 needs x86-64-v3).  Four
 # boots:
 #
 #   rescue  the fake mybig512 (booted) and the blank disk: the drive mounted
@@ -39,7 +39,7 @@
 #           (anaconda-rescue.log), until it reboots (QEMU -no-reboot: QEMU
 #           exits).  On a timeout, the installer's /tmp logs over its sshd
 #           (root, the client key) into installer-*.txt: every run here
-#           passes --installer-sshd, which the Thinkpad's run never does
+#           passes --installer-sshd, which the A100's run never does
 #           (the installer's root has an empty password; QEMU forwards the
 #           port on the host's loopback only).  Lines of the installer's log
 #           that name the drive's disk with an error go to

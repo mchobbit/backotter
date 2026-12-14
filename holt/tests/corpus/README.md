@@ -818,6 +818,19 @@ restored `/crypto_keyfile.bin` as a keyslot with the temporary key, then
 runs `mkinitcpio -P`, `grub-install --bootloader-id=pearOS_NiceC0re
 --no-nvram` and `grub-mkconfig`, and makes the `pearOS_NiceC0re` NVRAM
 entry.
+kdelinux (`make-kdelinux.sh`: KDE Linux by testvm/kdelinux/install.sh from
+the rescue stick, two versions, 202611240254 and 202611270255 by sysupdate;
+UEFI, systemd-boot with a Type #2 UKI a version, the ESP at @system/boot by
+gpt-auto, the btrfs top level holding @system, etc.mstack.v and an erofs
+image file a version, simple quotas; docs/design/kde-linux.md) was added on
+2026-12-12 from its HoltTest1 run `k7f` on cinqcent, PASS, dumped by the
+bko-holt 0.2.6 that run used (holt-bin 0b642f729731), collected with
+`--hosts chopin,cinqcent --sources` (the newest PASS of `k7e` and `k7f`).  Its
+golden plan makes the btrfs with `-O ...,squota,...`, the subvolumes in path
+order (a placeholder for the source's ID 262, @system/.etc.EPOCH's, deleted
+before quotas are on; the restore makes that snapshot), restores the image
+files, UKIs, loader.conf and /etc layers as they were, and makes the two
+systemd-boot NVRAM entries: no chroot, no bootctl install, no initramfs.
 The others weren't collected again ("Adding a source", below).  index.tsv's `host`, `run`, `result`,
 `report_time` (report.txt's mtime), `generated` (the dump's own time),
 `tool_version` and `generation` (the guest's image-state generation at
@@ -1148,6 +1161,16 @@ of one kind: sysupdate's match patterns (`gnomeos_@v` with an `.efi` suffix and 
 taken for e-mail addresses; leakscan.py and corpus_build's step 3 now
 leave a match pattern whose every `@` is a sysupdate specifier alone, at
 that JSON path only (`boot.sysupdate.transfers[].{source,target}.match_pattern[]`).
+So did kdelinux (2026-12-12), collected and built twice from a private
+directory on Bigfoot (the linux-og controller, a farm host: the raw dump
+never left the farm, and was deleted after the build): Bigfoot with 32 of its
+39 strings and the raw dump's identifiers, and with the git e-mail, 0
+findings (its plans scanned too); the same sha256 from both builds (src.json
+`b29ceb3e...`, the row's index.tsv `5200f9f1...`).  The other hosts' strings
+(collect-dumps.sh --scan on chopin, cinqcent and the small hosts) were not
+scanned: that session ran nothing on the farm.  Its plan.json was blessed on
+aarch64 and its `here.arch` set back to `x86_64` by hand, as every other
+plan.json has it (plan_json.rs's check passes only on x86_64 hosts).
 
 So did tinyhat64 (2026-12-08; Tiny Hat 1.0.9, docs/design/tinyhat.md TH7),
 collected from HoltTest1 run `th9reg` on chopin (PASS, bko-holt 0.2.6, the

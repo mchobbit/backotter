@@ -155,6 +155,50 @@ UEFI.add("pearos2611")
 NEW_GUESTS.add("pearos2611")
 PM["pacman"] += " pearos2611"
 PM_OF["pearos2611"] = "pacman"
+# kdelinux (2026-12-12, docs/design/kde-linux.md K8): SticTest2's (K6), GuestTest2's and a HoltTest2
+# source (1Obscure), UEFI; systemd-sysupdate (LINUX_PMS's sysupdate, above).
+GUESTS.append("kdelinux")
+UEFI.add("kdelinux")
+NEW_GUESTS.add("kdelinux")
+PM["sysupdate"] = "kdelinux"
+PM_OF["kdelinux"] = "sysupdate"
+# gentoo-btrfs (2026-12-13, docs/design/gentoo-finish.md GF4): GuestTest2's and a HoltTest2 source
+# (family G), UEFI, held until built; SticTest2's too (testvm/stictest1/gentoo-btrfs).
+GUESTS.append("gentoo-btrfs")
+UEFI.add("gentoo-btrfs")
+NEW_GUESTS.add("gentoo-btrfs")
+PM["portage"] += " gentoo-btrfs"
+PM_OF["gentoo-btrfs"] = "portage"
+# gentoo-sdboot (2026-12-13, docs/design/gentoo-finish.md): GuestTest2's and a HoltTest2 source
+# (family G), UEFI, held until built; no SticTest2 check (gentoo's and gentoo-systemd's file systems).
+GUESTS.append("gentoo-sdboot")
+UEFI.add("gentoo-sdboot")
+NEW_GUESTS.add("gentoo-sdboot")
+PM["portage"] += " gentoo-sdboot"
+PM_OF["gentoo-sdboot"] = "portage"
+# gentoo-uki (2026-12-13, docs/design/gentoo-finish.md): GuestTest2's and a HoltTest2 source
+# (family G), UEFI, held until built; no SticTest2 check (gentoo's and gentoo-systemd's file systems).
+GUESTS.append("gentoo-uki")
+UEFI.add("gentoo-uki")
+NEW_GUESTS.add("gentoo-uki")
+PM["portage"] += " gentoo-uki"
+PM_OF["gentoo-uki"] = "portage"
+# gentoo-luks and gentoo-ugrd (2026-12-13, docs/design/gentoo-finish.md GF6a, GF7): GuestTest2's and
+# HoltTest2 sources (family G), UEFI, held until built; no SticTest2 check (gentoo's file systems,
+# and gentoo-btrfs's @ and @home).
+for _g in ("gentoo-luks", "gentoo-ugrd"):
+    GUESTS.append(_g)
+    UEFI.add(_g)
+    NEW_GUESTS.add(_g)
+    PM["portage"] += " " + _g
+    PM_OF[_g] = "portage"
+# tuxedo (2026-12-13, docs/design/tuxedo.md): GuestTest2's and a HoltTest2 source (family U), UEFI,
+# held until published; no SticTest2 check (no stictest1/tuxedo).
+GUESTS.append("tuxedo")
+UEFI.add("tuxedo")
+NEW_GUESTS.add("tuxedo")
+PM["apt"] += " tuxedo"
+PM_OF["tuxedo"] = "apt"
 T0 = 1793491200        # 2026-11-01T00:00:00Z
 ENV = {"GIT_AUTHOR_NAME": "t2", "GIT_AUTHOR_EMAIL": "t2", "GIT_COMMITTER_NAME": "t2", "GIT_COMMITTER_EMAIL": "t2",
        "GIT_AUTHOR_DATE": "2026-11-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-11-01T00:00:00Z",

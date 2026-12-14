@@ -657,6 +657,188 @@ fn dracut_one_image_keeps_crypttab() {
     );
 }
 
+/// `DRACUT_ONE_IMAGE_KEEP_MODE` run by sh over a fake tree: dracut (here
+/// one that writes the image under its umask 077) leaves IMAGE 0600, and
+/// the image gets back the mode and owner it had (0644 and this user's);
+/// with no image before, dracut's mode stays; dracut's failure is the
+/// script's, and then nothing is put back.  Everything else is
+/// `DRACUT_ONE_IMAGE`'s, which this script holds whole.
+#[test]
+fn dracut_one_image_keeps_mode_and_owner() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let inner = DRACUT_ONE_IMAGE
+        .strip_prefix("k=$1; i=$2; ")
+        .and_then(|r| r.strip_suffix("exit \"$s\""))
+        .unwrap();
+    assert!(DRACUT_ONE_IMAGE_KEEP_MODE.contains(inner));
+    let t = crate::testutil::TempDir::new("dracut-one-mode");
+    let (r, k) = (t.path().join("root"), "6.18.63-gentoo-dist-bin");
+    std::fs::create_dir_all(&r).unwrap();
+    let boot = t.path().join("boot");
+    std::fs::create_dir_all(&boot).unwrap();
+    let img = boot.join(format!("initramfs-{k}.img"));
+    std::fs::write(&img, "old").unwrap();
+    std::fs::set_permissions(&img, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let dracut = "umask 077; for a; do i=$k; k=$a; done; rm -f \"$i\" && echo new > \"$i\"\n";
+    let bin = fakes(
+        t.path(),
+        &[
+            ("lsinitrd", "exit 1".to_string()),
+            ("dracut", dracut.to_string()),
+        ],
+    );
+    let tmp = t.path().join("tmp");
+    let with =
+        |i: &std::path::Path| format!("set -- {k} {}; {DRACUT_ONE_IMAGE_KEEP_MODE}", i.display());
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().mode() & 0o7777;
+    let o = run_script(&with(&img), &bin, &r, &tmp, None);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(std::fs::read_to_string(&img).unwrap(), "new\n");
+    assert_eq!(mode(&img), 0o644);
+    let (me, was) = (
+        std::fs::metadata(&boot).unwrap(),
+        std::fs::metadata(&img).unwrap(),
+    );
+    assert_eq!((was.uid(), was.gid()), (me.uid(), me.gid()));
+    // A 0640 image stays 0640.
+    std::fs::set_permissions(&img, std::fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(
+        run_script(&with(&img), &bin, &r, &tmp, None)
+            .status
+            .success()
+    );
+    assert_eq!(mode(&img), 0o640);
+    // No image before: dracut's 0600.
+    let new = boot.join("initramfs-new.img");
+    assert!(
+        run_script(&with(&new), &bin, &r, &tmp, None)
+            .status
+            .success()
+    );
+    assert_eq!(mode(&new), 0o600);
+    // dracut fails: its status, and the image (its own now) as it left it.
+    let failing =
+        "umask 077; for a; do i=$k; k=$a; done; rm -f \"$i\" && echo half > \"$i\"; exit 3\n";
+    let bin = fakes(
+        t.path(),
+        &[
+            ("lsinitrd", "exit 1".to_string()),
+            ("dracut", failing.to_string()),
+        ],
+    );
+    let o = run_script(&with(&img), &bin, &r, &tmp, None);
+    assert_eq!(o.status.code(), Some(3));
+    assert_eq!(mode(&img), 0o600);
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+}
+
+/// `DRACUT_ONE_IMAGE_KEEP_MODE_TAB`: each dracut writes the image under its
+/// umask 077, and it gets back the mode and owner it had after the last:
+/// after one run, after the second (the crypttab line the first lost), and
+/// after the fallback (a dracut that refuses --add-device).  dracut failing,
+/// at the first run or at all, is the script's failure, and nothing is put
+/// back, as without a crypttab.
+#[test]
+fn dracut_one_image_keeps_crypttab_mode_and_owner() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().mode() & 0o7777;
+    let t = crate::testutil::TempDir::new("dracut-tab-mode");
+    let k = "6.18.63-gentoo-dist";
+    let name = "initramfs-6.18.63.img";
+    let both = format!("{TAB_ROOT}{TAB_SWAP}");
+    let swap = "[--add-device][259:0][--add-device][259:4]";
+    // dracut also writes the image the script names, and chown prints the
+    // owner it's given.
+    let tab = tab_fakes(t.path());
+    let bin = fakes(
+        t.path(),
+        &[
+            ("lsinitrd", format!("exec {tab}/lsinitrd \"$@\"")),
+            (
+                "dracut",
+                format!(
+                    "(umask 077; for a; do i=$z; z=$a; done; rm -f \"$i\"; echo new > \"$i\")\n\
+                     if [ -e \"$R/fail2\" ]; then [ ! -e \"$R/ran\" ] || : > \"$R/fail\"; : > \"$R/ran\"; fi\n\
+                     exec {tab}/dracut \"$@\""
+                ),
+            ),
+            (
+                "stat",
+                format!("[ \"$1 $2\" != '-c %a %u:%g' ] || exec /usr/bin/stat \"$@\"; exec {tab}/stat \"$@\""),
+            ),
+            ("chown", "echo \"chown $1\"; exec /usr/bin/chown \"$@\"".into()),
+        ],
+    );
+    let tmp = t.path().join("tmp");
+    // (what, the restored image's crypttab, a file in $R, its runs' extra
+    // arguments, the status)
+    let cases: &[(&str, &str, &str, &[&str], i32)] = &[
+        ("one run", TAB_ROOT, "", &[""], 0),
+        ("two runs", &both, "", &["", swap], 0),
+        ("fallback", &both, "old", &["", swap, ""], 0),
+        ("no image crypttab", "", "", &[""], 0),
+        ("dracut fails", &both, "fail", &[""], 3),
+        ("only the first run works", &both, "fail2", &["", swap, ""], 3),
+    ];
+    for (sh_n, sh) in shells().iter().enumerate() {
+        for (i, (what, img_tab, file, runs, rc)) in cases.iter().enumerate() {
+            for was in [0o644, 0o640] {
+                let r = t.path().join(format!("root{sh_n}-{i}-{was:o}"));
+                tab_tree(&r, &[(name, Some(img_tab))], TAB_EL10);
+                if !file.is_empty() {
+                    std::fs::write(r.join(file), "").unwrap();
+                }
+                let img = r.join(name);
+                std::fs::write(&img, "old").unwrap();
+                std::fs::set_permissions(&img, std::fs::Permissions::from_mode(was)).unwrap();
+                let owner = std::fs::metadata(&img).unwrap();
+                let i = img.display();
+                let script = format!("set -- {k} {i}; {}", tab_script(DRACUT_ONE_IMAGE_KEEP_MODE_TAB));
+                let o = run_script_in(sh, &script, &bin, &r, &tmp, None);
+                assert_eq!(o.status.code(), Some(*rc), "{sh:?} {what}: {o:?}");
+                let mut want: String = runs.iter().map(|x| format!("[--force]{x}[{i}][{k}]\n")).collect();
+                if *rc == 0 {
+                    want += &format!("chown {}:{}\n", owner.uid(), owner.gid());
+                }
+                assert_eq!(String::from_utf8_lossy(&o.stdout), want, "{sh:?} {what}");
+                assert_eq!(std::fs::read_to_string(&img).unwrap(), "new\n", "{sh:?} {what}");
+                assert_eq!(mode(&img), if *rc == 0 { was } else { 0o600 }, "{sh:?} {what}");
+                let now = std::fs::metadata(&img).unwrap();
+                assert_eq!((now.uid(), now.gid()), (owner.uid(), owner.gid()), "{sh:?} {what}");
+                if *what == "two runs" {
+                    assert_eq!(std::fs::read_to_string(r.join("img").join(name)).unwrap(), both, "{sh:?}");
+                }
+            }
+        }
+    }
+    // No image before: dracut's mode stays, and nothing is chowned.
+    let r = t.path().join("none");
+    tab_tree(&r, &[(name, None)], TAB_EL10);
+    let img = r.join(name);
+    let script = format!("set -- {k} {}; {}", img.display(), tab_script(DRACUT_ONE_IMAGE_KEEP_MODE_TAB));
+    let o = run_script(&script, &bin, &r, &tmp, None);
+    assert!(o.status.success(), "{o:?}");
+    assert!(!String::from_utf8_lossy(&o.stdout).contains("chown"), "{o:?}");
+    assert_eq!(mode(&img), 0o600);
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+}
+
+/// One source for the four one-image scripts: without a crypttab, what they
+/// were before it; the crypttab ones hold the same mode and owner steps.
+#[test]
+fn dracut_one_image_scripts_share_their_parts() {
+    let (pre, post) = (
+        DRACUT_ONE_IMAGE_KEEP_MODE.split_once("l=$(lsinitrd").unwrap().0,
+        DRACUT_ONE_IMAGE_KEEP_MODE.split_once("rm -f \"$f\"; ").unwrap().1,
+    );
+    assert!(pre.contains("stat -c '%a %u:%g'") && post.contains("chown"));
+    let tab = DRACUT_ONE_IMAGE_KEEP_MODE_TAB;
+    assert_eq!(tab.matches(pre).count(), 1);
+    assert!(tab.ends_with(post));
+    assert!(tab.find(pre) < tab.find("dracut --force") && tab.rfind("dracut --force") < tab.rfind(post));
+    assert_eq!(tab.replace(pre, "k=$1; i=$2; ").replace(post, "exit \"$s\""), DRACUT_ONE_IMAGE_TAB);
+}
+
 /// `DRACUT_REBUILD_RESUME`: a drop-in adds the resume module while
 /// dracut-rebuild runs when a host-only image had it (a fallback's
 /// doesn't count), and is removed after; one already there stays.
@@ -3018,6 +3200,51 @@ fn plain_dm_crypt_swap_with_a_random_key_is_left_to_crypttab() {
         "{:?}",
         b.problems
     );
+}
+
+/// OpenRC's dmcrypt (Gentoo, Alpine) `swap=crypt-swap` with no `key=`, as
+/// the stock /etc/conf.d/dmcrypt's swap example has it: dmcrypt opens it
+/// with its default options `-c aes -h sha1 -d /dev/urandom`, so it is
+/// the random-key plain swap above, made at every boot by the restored
+/// dmcrypt.  Options of its own naming a random key file are too; ones
+/// naming none (a passphrase at every boot) stay a Problem.
+#[test]
+fn dmcrypt_keyless_swap_is_a_random_key_plain_swap() {
+    let layout = |opts: &str| {
+        sample::bios_mbr()
+            .replace(
+                r#""content": {"type": "swap", "usage": "other", "uuid": "5e5e5e5e-0000-4000-8000-000000000002", "label": null, "page_size": 4096}"#,
+                r#""content": null"#,
+            )
+            .replace(
+                r#""dm_devices": []"#,
+                r#""dm_devices": [{"name": "dm-0", "kind": "dm", "size_bytes": 1999634432, "slaves": ["vda2"], "holders": [],
+                        "content": {"type": "swap", "usage": "other", "uuid": "de0ff632-a412-4f03-bc76-41b6f2566ced", "label": null, "version": "1"},
+                        "dm": {"dm_name": "crypt-swap", "dm_uuid": "CRYPT-PLAIN-crypt-swap", "mapper_path": "/dev/mapper/crypt-swap", "target": "crypt", "crypt_type": "PLAIN"}}]"#,
+            )
+            .replace(
+                r#"{"spec": "UUID=5e5e5e5e-0000-4000-8000-000000000002", "file": "none", "type": "swap", "options": "sw", "freq": 0, "passno": 0, "resolves_to": "vda2"}"#,
+                r#"{"spec": "/dev/mapper/crypt-swap", "file": "none", "type": "swap", "options": "sw", "freq": 0, "passno": 0, "resolves_to": "dm-0"}"#,
+            )
+            .replace(
+                r#""crypttab": null"#,
+                &format!(r#""crypttab": null, "dmcrypt": {{"entries": [{{"name": "crypt-swap", "type": "swap", "device": "/dev/vda2", "key_file": null, "key_path": null, "key_mode": null, "key_present": null, "header": null, "loop_file": null, "remdev": null, "cryptsetup_options": {opts}, "options": ["swap"], "resolves_to": "vda2"}}], "other_lines": []}}"#),
+            )
+    };
+    let j = layout("null");
+    assert!(j.contains("\"dmcrypt\": {") && j.contains("CRYPT-PLAIN-crypt-swap"));
+    let b = built_from(&j, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let all: String = b.stages.iter().map(|(_, c)| text(c)).collect();
+    assert!(!all.contains("cryptsetup") && !all.contains("mkswap"), "{all}");
+    assert!(b.notes.iter().any(|n| n
+        == "dm-0 (crypt-swap): plain dm-crypt that /etc/conf.d/dmcrypt makes at every boot with a random key from /dev/urandom (swap): nothing is made on vda2 but the partition (its ends zeroed, as every new partition's); the restored system's /etc/conf.d/dmcrypt makes it at its first boot"), "{:?}", b.notes);
+    let b = built_from(&layout(r#""-c aes-xts-plain64 -s 512 --key-file=/dev/random""#), &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(b.notes.iter().any(|n| n.contains("random key from /dev/random (swap)")), "{:?}", b.notes);
+    // Options of its own with no key file: a passphrase, not a random key.
+    let b = built_from(&layout(r#""-c aes-xts-plain64 -s 512""#), &[]);
+    assert!(b.problems.iter().any(|p| p == "dm-0: vda2 doesn't hold a LUKS header in the dump (plain dm-crypt isn't supported)"), "{:?}", b.problems);
 }
 
 /// LUKS1, as Guix's installer makes it (Guix's cryptsetup is built
@@ -6030,6 +6257,34 @@ fn vg_text() {
     // A writable LV without the flag: no lvchange.
     let cl = closers(&vg);
     assert!(!cl.iter().any(|c| c.contains("lvchange")), "{cl:?}");
+    // Tags (Nobara's read-only nobara_reserve has one): the group's and
+    // the LV's are in the metadata, vgcfgrestore's to put back, the
+    // read-only LV's too; none where there are none, and close does what
+    // it did without them.
+    assert!(!t.contains("tags"), "{t}");
+    let tagged = crate::json::parse(
+        &ro_skip
+            .compact()
+            .replacen("\"flags\":[],", "\"flags\":[],\"tags\":[\"site.lab\"],", 1)
+            .replacen(
+                "\"flags\":[\"ACTIVATION_SKIP\"],",
+                "\"flags\":[\"ACTIVATION_SKIP\"],\"tags\":[\"nobara.rollback.reserve\",\"b\"],",
+                1,
+            ),
+    )
+    .unwrap();
+    let tt = vg_metadata(&tagged).unwrap();
+    assert!(
+        tt.contains("\tflags = []\n\ttags = [\"site.lab\"]\n\textent_size = 8192\n"),
+        "{tt}"
+    );
+    assert!(tt.contains("\t\troot {\n\t\t\tid = \"LLLL\"\n\t\t\tstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\n\t\t\tflags = []\n\t\t\ttags = [\"nobara.rollback.reserve\", \"b\"]\n"), "{tt}");
+    assert_eq!(
+        tt.replace("\ttags = [\"site.lab\"]\n", "")
+            .replace("\t\t\ttags = [\"nobara.rollback.reserve\", \"b\"]\n", ""),
+        rt
+    );
+    assert_eq!(closers(&tagged), closers(&ro_skip));
 }
 
 /// A volume group name LVM wouldn't make (a `..` in it would put its

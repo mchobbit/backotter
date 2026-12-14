@@ -55,7 +55,7 @@ class Spec(unittest.TestCase):
         self.sf = rows_guest.load_spec(REPO)
 
     def test_ninety_four_guests_and_the_exclusion(self):
-        self.assertEqual(len(self.sf.names()), 110)   # 105 (tinyhat64, kubuntu2604, pearos2611), and A6's five arm64 guests
+        self.assertEqual(len(self.sf.names()), 117)   # 112 (tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo), and A6's five arm64 guests
         self.assertNotIn("freebsd15-builder", self.sf.names())
         # (debian13-hostile and debian13-4kn: HoltTest2 sources only, OtterGrind1 r4 C-GUESTS)
         self.assertEqual(sorted(self.sf.data["excluded"]), ["debian13-4kn", "debian13-hostile", "freebsd15-builder",
@@ -89,7 +89,7 @@ class Spec(unittest.TestCase):
                                       "microos", "aeon", "ubuntu24-uefi", "ubuntu24-luks", "elementary8", "elementary8-luks",
                                       "void-zbm", "void-zbm-enc", "freebsd15-geli-bios", "freebsd15-geli-ufs", "slackware15", "slackware15-uefi", "pclinuxos", "pclinuxos-bios", "mageia10",
                                       "alpine324-arm64", "debian13-arm64", "debian13-zfs-arm64", "fedora44-arm64", "ubuntu26-arm64",
-                                      "alpine325", "kubuntu2604", "pearos2611"]))
+                                      "alpine325", "kubuntu2604", "pearos2611", "kdelinux", "gentoo-btrfs", "gentoo-sdboot", "gentoo-uki", "gentoo-luks", "gentoo-ugrd", "tuxedo"]))
         for n in new:
             self.assertIn("testvm/test2/guest/new-guest.sh", self.sf.entry(n)["harness"], n)
 
@@ -2320,6 +2320,34 @@ class PrePlan(unittest.TestCase):
         io.sh = sh
         guest.pre_plan(ctx, Word(), lambda x: None, io=io)
         self.assertTrue(ctx.facts["chopin"]["guests"]["manjaro"]["imgsum"])
+
+    def test_a_held_guest_is_left_out(self):
+        """holds.json's guests run no cell: no image sum of a guest linked by hand, no identity."""
+        io = FakeIO()
+        rs = RS(Word(), hosts=("cinqcent",))
+        ctx = Ctx(rs)
+        ctx.facts = {"cinqcent": {"guests": {
+            "manjaro": {"generation": None, "imgsum": None, "disks": [{"path": "/w/manjaro.qcow2"}]},
+            "tuxedo": {"generation": None, "imgsum": None, "disks": [{"path": "/w/tuxedo.qcow2"}]}}}}
+        ctx.options = {"universe": ["guest:manjaro", "guest:tuxedo"]}
+        ctx.holds = {"tuxedo": "not published yet"}
+        asked = []
+
+        def sh(host, cmd, timeout=60, input=None):
+            asked.append(cmd)
+            return 0, json.dumps({"/w/manjaro.qcow2": "ab" * 32}) + "\n", ""
+        io.sh = sh
+        said = []
+        guest.pre_plan(ctx, Word(), said.append, io=io)
+        self.assertTrue(ctx.facts["cinqcent"]["guests"]["manjaro"]["imgsum"])
+        self.assertIsNone(ctx.facts["cinqcent"]["guests"]["tuxedo"]["imgsum"])
+        self.assertEqual(len(asked), 1)
+        self.assertNotIn("tuxedo", asked[0])
+        self.assertEqual(said, ["cinqcent: image sums of manjaro"])
+        ctx.holds = {}      # (T2_UNHOLD=tuxedo: the plan runs it, so its sums are taken)
+        asked.clear()
+        guest.pre_plan(ctx, Word(), said.append, io=io)
+        self.assertIn("tuxedo", asked[0])
 
 
 class Sweep(unittest.TestCase):

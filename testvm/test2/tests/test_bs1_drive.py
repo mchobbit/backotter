@@ -39,16 +39,16 @@ for a; do
     echo "mkdir $a" >>"$FAKE_LOG"
 done
 """,
-    "modprobe": "#!/bin/sh\nexit 0\n",
+    "modprobe": '#!/bin/sh\necho "modprobe $*" >>"$FAKE_LOG"\n',
     "mount": '#!/bin/sh\necho "mount $*" >>"$FAKE_LOG"\nexit "${FAKE_MOUNT_RC:-0}"\n',
 }
 
 
-def drive_text():
-    """DRIVE's value, as backshot1 would send it for LABEL."""
+def drive_text(fstype="xfs"):
+    """DRIVE's value, as backshot1 would send it for LABEL, a drive of FSTYPE."""
     m = re.search(r"^DRIVE=.*$", (BS1 / "backshot1").read_text(), re.M)
     assert m, "no DRIVE= in backshot1"
-    out = subprocess.run([BASH, "-c", f'BACKUP_LABEL={LABEL}\n{m.group(0)}\nprintf %s "$DRIVE"'],
+    out = subprocess.run([BASH, "-c", f'BACKUP_LABEL={LABEL} BACKUP_FSTYPE={fstype}\n{m.group(0)}\nprintf %s "$DRIVE"'],
                          capture_output=True, text=True, timeout=10)
     assert out.returncode == 0, out.stderr
     return out.stdout
@@ -80,15 +80,22 @@ class Drive(unittest.TestCase):
     def test_mounts_at_mnt(self):
         rc, out, err, calls = self.drive()
         self.assertEqual((rc, out, err), (0, "d=/mnt/bs1-backup\n", ""))
-        self.assertEqual(calls[1:], ["mkdir /mnt/bs1-backup", f"mount -t xfs LABEL={LABEL} /mnt/bs1-backup"])
+        self.assertEqual(calls[1:], ["mkdir /mnt/bs1-backup", "modprobe -q xfs", f"mount -t xfs LABEL={LABEL} /mnt/bs1-backup"])
         self.assertEqual(calls[0], f"findmnt -nro TARGET -S LABEL={LABEL}")
+
+    def test_an_ext4_drive(self):
+        """BACKUP_FSTYPE=ext4, the rescue sticks' partition 4: its module, and
+        mounted as that by name."""
+        rc, out, err, calls = self.drive(drive_text("ext4"))
+        self.assertEqual((rc, out, err), (0, "d=/mnt/bs1-backup\n", ""))
+        self.assertEqual(calls[1:], ["mkdir /mnt/bs1-backup", "modprobe -q ext4", f"mount -t ext4 LABEL={LABEL} /mnt/bs1-backup"])
 
     def test_read_only_mnt_falls_back_to_run(self):
         """Aeon, MicroOS: /mnt can't take a directory, /run can; the first
         mkdir's complaint isn't shown."""
         rc, out, err, calls = self.drive(FAKE_RO="/mnt")
         self.assertEqual((rc, out, err), (0, "d=/run/bs1-backup\n", ""))
-        self.assertEqual(calls[1:], ["mkdir /run/bs1-backup", f"mount -t xfs LABEL={LABEL} /run/bs1-backup"])
+        self.assertEqual(calls[1:], ["mkdir /run/bs1-backup", "modprobe -q xfs", f"mount -t xfs LABEL={LABEL} /run/bs1-backup"])
 
     def test_neither_can_be_made(self):
         """Stops, saying why, before any mount."""
@@ -113,12 +120,14 @@ class Drive(unittest.TestCase):
             self.assertEqual((rc, out), (1, ""))
             self.assertEqual(calls[-1], f"mount -t xfs LABEL={LABEL} {at}")
 
-    def test_typed_xfs(self):
-        """The Linux lane's drive is XFS, mounted by type: BusyBox's mount
-        (EasyOS) took the A100's hybrid-ISO drive for iso9660 (2026-12-12)."""
-        text = drive_text()
-        self.assertIn(f"modprobe -q xfs 2>/dev/null; mount -t xfs LABEL={LABEL} $d", text)
-        self.assertNotRegex(text, r"mount LABEL=")
+    def test_typed(self):
+        """The Linux lane's drive is mounted by type, its conf's: BusyBox's
+        mount (EasyOS) took the A100's hybrid-ISO drive for iso9660
+        (2026-12-12)."""
+        for fs in ("xfs", "ext4"):
+            text = drive_text(fs)
+            self.assertIn(f"modprobe -q {fs} 2>/dev/null; mount -t {fs} LABEL={LABEL} $d", text)
+            self.assertNotRegex(text, r"mount LABEL=")
 
     def test_staged_check(self):
         """STAGED, after DRIVE before a staged script: a drive without
@@ -222,6 +231,13 @@ class BsdDrive(Drive):
         self.assertNotIn("'", text)
         rc, out, _, _ = self.bsd(f"/bin/sh -c '{text}; echo \"inner=$d\"'")
         self.assertEqual((rc, out), (0, "inner=/mnt/bs1-backup\nd=\n"))
+
+    def test_an_ext4_drive(self):
+        """BACKUP_FSTYPE=ext4, the rescue sticks' partition 4: its module, and
+        mounted as that by name."""
+        rc, out, err, calls = self.drive(drive_text("ext4"))
+        self.assertEqual((rc, out, err), (0, "d=/mnt/bs1-backup\n", ""))
+        self.assertEqual(calls[1:], ["mkdir /mnt/bs1-backup", "modprobe -q ext4", f"mount -t ext4 LABEL={LABEL} /mnt/bs1-backup"])
 
     def test_read_only_mnt_falls_back_to_run(self):
         self.skipTest("FreeBSD has no /run fallback")

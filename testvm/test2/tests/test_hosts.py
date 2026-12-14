@@ -103,7 +103,7 @@ class Hosts(unittest.TestCase):
                          [f"loop:{n}@{h}" for n in ("linux", "sparse") for h in t2lib.DEFAULT_HOSTS])
 
     def test_leakscan_knows_every_host(self):
-        self.assertEqual(leakscan.HOSTS, t2lib.KNOWN_HOSTS)
+        self.assertLessEqual(set(t2lib.KNOWN_HOSTS), set(leakscan.HOSTS))   # (the live table's: test_host_table)
         self.assertEqual([c for c, _ in leakscan.pattern_findings("made on Copland, copied to copland.local")],
                          ["host", "host"])
         self.assertEqual(leakscan.pattern_findings("made on copland", True), [])
@@ -111,6 +111,8 @@ class Hosts(unittest.TestCase):
         self.assertEqual([c for c, _ in leakscan.pattern_findings("made on Bigfoot, copied to bigfoot.local")],
                          ["host", "host"])
         self.assertEqual([c for c, _ in leakscan.pattern_findings("made on Choubox, copied to choubox.local")],
+                         ["host", "host"])   # (out of the farm since 2026-12-13, its name still private)
+        self.assertEqual([c for c, _ in leakscan.pattern_findings("made on Clementi, copied to clementi.local")],
                          ["host", "host"])
         self.assertEqual(leakscan.pattern_findings("cages, encaged, a birdcage"), [])   # cage counts as a word only
 

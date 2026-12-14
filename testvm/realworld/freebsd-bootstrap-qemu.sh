@@ -4,7 +4,7 @@
 # drive through BackShot1's driver, installs FreeBSD 15.1 onto a blank NVMe
 # disk with FreeBSD's own installer, detached, from the memstick's pkgbase
 # repository on that drive, and then the disk alone boots by the NVRAM entry
-# the bootstrap made, answering SSH as thinkpad.  On any amd64 KVM host:
+# the bootstrap made, answering SSH as a100.  On any amd64 KVM host:
 #
 #   freebsd-bootstrap-qemu.sh [LAYOUTS] TEST_IMG MEDIA_DIR WORK_DIR [PORT]
 #
@@ -17,7 +17,7 @@
 # ~/backotter-work/img-media/freebsd/ does.  bko-holt and rustic-bko come from
 # ~/backotter-work/holt-bin/freebsd/ and bko-bin/freebsd/ (HOLT=, RUSTIC=
 # override).  Everything is written in WORK_DIR: BackShot1's keys (make-keys),
-# the conf (thinkpad-bsd.conf with this rehearsal's serials), the stick's copy
+# the conf (a100-bsd.conf with this rehearsal's serials), the stick's copy
 # (the keys added by add-ssh-key.sh --host-key), a 24 GiB NVMe disk (serial
 # BKOBSDNVME01), an 8 GiB lane drive (BKOBSDLANE01), the stand-in mybig512
 # (012345678921, GPT, its partition XFS, its GUID in NEVER_PARTUUIDS),
@@ -40,7 +40,7 @@
 #            attached, the lane drive still at /mnt/bs1-backup, the keys and
 #            the passphrase gone from the stick's /tmp, BootNext set
 #   LAYOUT   the disk alone, from NVRAM: root's SSH with the fixed host key,
-#            host name thinkpad, BootCurrent the bootstrap's entry, FreeBSD
+#            host name a100, BootCurrent the bootstrap's entry, FreeBSD
 #            15.1, root's password locked, one host key, the layout's file
 #            systems and swap; zfs-geli: the loader's passphrase prompt typed
 #            by console-boot.py, once
@@ -68,7 +68,7 @@ PORT=${4:-22880}
 HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKOBSDNVME01 LANE=BKOBSDLANE01 STICK=BKOBSDSTICK1 NEVER=012345678921 MSTICK=BKOMEMSTICK1
-HOSTNAME_=thinkpad
+HOSTNAME_=a100
 MEMSTICK=FreeBSD-15.1-RELEASE-amd64-memstick.img
 HOLT=${HOLT:-$HOME/backotter-work/holt-bin/freebsd/bko-holt}
 RUSTIC=${RUSTIC:-$HOME/backotter-work/bko-bin/freebsd/rustic-bko}
@@ -115,8 +115,9 @@ dd if="$W/never.part" of="$W/never.raw" bs=1M seek=1 conv=notrunc,sparse status=
 rm -f "$W/never.part"
 
 {
-    cat "$HERE/backshot1/thinkpad-bsd.conf"
+    cat "$HERE/backshot1/a100-bsd.conf"
     echo "# freebsd-bootstrap-qemu.sh's serials (QEMU's serial= is da(4)'s and nda(4)'s ident)"
+    echo "FORMER_NAMES="
     echo "INTERNAL_SERIAL=$SERIAL"
     echo "LANE_SERIAL=$LANE"
     echo "STICK_SERIAL=$STICK"
@@ -130,7 +131,7 @@ mkdir -p "$W/bin" "$W/state"
 printf '#!/bin/sh\nexec /usr/bin/ssh -p %s "$@"\n' "$PORT" >"$W/bin/ssh"
 chmod 755 "$W/bin/ssh"
 echo 127.0.0.1 >"$W/state/rescue-ip"
-b() { BS1_CONF=$W/bs1.conf BS1_KEYS=$K BS1_STATE=$W/state PATH=$W/bin:$PATH bash "$HERE/backshot1/backshot1" "$@" </dev/null; }
+b() { BS1_CONF=$W/bs1.conf BS1_KEYS=$K BS1_STATE=$W/state BS1_LOCK_DIR=$W/lock PATH=$W/bin:$PATH bash "$HERE/backshot1/backshot1" "$@" </dev/null; }
 
 T=$W/tools
 rm -rf "$T"
@@ -314,7 +315,7 @@ for L in "${layouts[@]}"; do
     fi
     echo "  ok    root's SSH, with the fixed host key, $((SECONDS - t0)) s after power-on"
     on root 'hostname; freebsd-version -ku; uname -r; efibootmgr -v; mount -p; swapctl -l; gpart show -l nda0; zpool list -v 2>/dev/null; zfs list 2>/dev/null; bectl list 2>/dev/null; geli status 2>/dev/null; ls /etc/ssh/ssh_host_*; pw usershow root; grep -i "^PermitRootLogin" /etc/ssh/sshd_config; cat /etc/rc.conf' </dev/null >"$W/$L-facts.txt" 2>&1 || true
-    check "$L: host name thinkpad" test "$(on root 'hostname -s' </dev/null)" = "$HOSTNAME_"
+    check "$L: host name a100" test "$(on root 'hostname -s' </dev/null)" = "$HOSTNAME_"
     cur=$(sed -n 's/^BootCurrent: *//p' "$W/$L-facts.txt")
     check "$L: the firmware booted Boot$cur, the bootstrap's Boot$entry" test -n "$entry" -a "$cur" = "$entry"
     check "$L: FreeBSD 15.1" grep -q '^15\.1-RELEASE' "$W/$L-facts.txt"

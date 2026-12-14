@@ -1,7 +1,8 @@
 # Farm telemetry to Bigfoot
 
 Every 15 minutes each farm host (chopin, cinqcent, cage, copland, czerny,
-choubox) sends one batch to Bigfoot: its journal since the batch before (kernel messages
+clementi; choubox until it left the farm, 2026-12-13) sends one batch to Bigfoot:
+its journal since the batch before (kernel messages
 included) and a snapshot of its state. After a host freezes, the batches
 show what it was doing before, and the time the batches stopped dates the
 freeze. Written after Cage froze twice on 2026-11-16 (16:00 idle, 22:13
@@ -171,7 +172,7 @@ backups. Readable by root and group `bkotel` (m) only.
 ## Removing
 
     testvm/telemetry/telemetry-setup.sh --uninstall cage          # one host
-    testvm/telemetry/telemetry-setup.sh --uninstall chopin cinqcent cage copland choubox
+    testvm/telemetry/telemetry-setup.sh --uninstall chopin cinqcent cage copland czerny clementi
 
 This stops and removes the timer, units, script, settings and
 `/var/lib/bko-telemetry` (key and spool) and `/run/bko-telemetry` on each host, and drops the host's

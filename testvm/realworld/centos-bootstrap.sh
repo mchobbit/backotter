@@ -17,7 +17,7 @@
 #                     EMPTY password (lorax's runtime-postinstall) and its
 #                     sshd_config.anaconda lets empty passwords in, so on a
 #                     real machine anyone on its network would be root with
-#                     the drive mounted: never on the Thinkpad
+#                     the drive mounted: never on the A100
 #
 #   SERIAL    the one disk to ERASE, by serial number (lsblk -dno SERIAL):
 #             not a USB disk, not the one holding ISO or KEYS_DIR, not the
@@ -192,7 +192,7 @@ plain_path() { [[ $1 =~ ^/[A-Za-z0-9._/+-]*$ && $1 != *..* ]]; }
 # x86-64).  No inst.repo: the DNF source is then "the installation image
 # mounted by Dracut".  No console=: Anaconda carries the installer's
 # console= over to the new system (anaconda.conf's preserved_arguments), and
-# the Thinkpad's has none.
+# the A100's has none.
 installer_cmdline() {
     local sshd=
     [[ ${3:-0} != 1 ]] || sshd=' inst.sshd'

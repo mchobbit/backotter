@@ -54,6 +54,9 @@ shares() {
     tinyhat64|tinyhat32) echo tinyhat ;;    # built from the tinyhat folder's written images
     alpine325) echo alpine324 ;;            # built with alpine324's Arch ISO and keys
     arch-gptauto) echo arch ;;              # built from arch's ISO and key
+    gentoo-btrfs) echo gentoo ;;            # gentoo's OpenRC stage3
+    gentoo-luks|gentoo-ugrd) echo gentoo ;; # gentoo's OpenRC stage3
+    gentoo-sdboot|gentoo-uki) echo gentoo-systemd ;;   # gentoo-systemd's systemd stage3
     esac
 }
 MODE=build
@@ -161,6 +164,14 @@ gentoo)     cmd=(asm $T/make-bootstrap.sh gentoo "$W") ;;
 # gentoo-systemd: the same, with the systemd stage3 from
 # /bkoscratch/rebuild-inputs/gentoo-systemd.
 gentoo-systemd) cmd=(asm $T/make-bootstrap.sh gentoo-systemd "$W") ;;
+# gentoo-btrfs (gentoo's stage3), gentoo-sdboot and gentoo-uki (gentoo-systemd's),
+# from the rebuild-inputs folder each shares (shares()).
+gentoo-btrfs) cmd=(asm $T/make-bootstrap.sh gentoo-btrfs "$W") ;;
+gentoo-sdboot) cmd=(asm $T/make-bootstrap.sh gentoo-sdboot "$W") ;;
+gentoo-uki) cmd=(asm $T/make-bootstrap.sh gentoo-uki "$W") ;;
+# gentoo-luks and gentoo-ugrd (gentoo-finish.md GF6a, GF7): gentoo's stage3.
+gentoo-luks) cmd=(asm $T/make-bootstrap.sh gentoo-luks "$W") ;;
+gentoo-ugrd) cmd=(asm $T/make-bootstrap.sh gentoo-ugrd "$W") ;;
 artix-dinit|artix-s6) cmd=(asm $T/make-bootstrap.sh $G "$W") ;;
 nixos2605)  cmd=(asm $T/make-bootstrap.sh nixos "$W") ;;
 # slackware15, slackware15-uefi: Slackware 15.0's frozen tree (series a, ap,

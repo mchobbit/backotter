@@ -403,13 +403,36 @@ efivarfs bound in):
      image after its kernel's package: their own `dracut-rebuild`);
    - mkinitcpio (Arch and its family): `mkinitcpio -P`; mkinitfs (Alpine):
      `mkinitfs K` for each kernel;
-   - Gentoo (docs/design/gentoo.md): installkernel's `install.conf` names
-     the generator.  dracut makes each kernel's image under installkernel's
-     name, `dracut --force /boot/initramfs-K.img K`, for each kernel that
-     had one; `none` makes nothing.  genkernel, ugrd, a unified kernel
-     image, an installkernel layout other than `grub` or `compat`, and an
-     image at `/lib/modules/K/initrd` are refused by name.
-     installkernel's `.old` copies come back as they were, with a note;
+   - Gentoo (docs/design/gentoo.md, docs/design/gentoo-finish.md):
+     installkernel's `install.conf` names the generator and the layout.
+     With the `grub` or `compat` layout, dracut makes each kernel's image
+     under installkernel's name, `dracut --force /boot/initramfs-K.img K`,
+     for each kernel that had one, and puts the restored image's mode and
+     owner back after it (`DRACUT_ONE_IMAGE_KEEP_MODE`: dracut's umask
+     would leave installkernel's 0644 image 0600; GF1); `none` makes
+     nothing, and its note names kernels that still have an image in
+     /boot.  ugrd (GF7) remakes each `/boot/initramfs-K.img` in the chroot
+     as installkernel's hook does, `ugrd --no-rotate --kver K` into a new
+     file that gets the old image's mode and owner and then replaces it
+     (a failed run leaves the restored one), with the restored
+     `config.toml` as it is, host-only and validated against the restored
+     mounts; refused without ugrd installed, with a detached header or a
+     key file missing at the dump.  The `bls` layout with systemd-boot
+     (GF5): dracut remakes the initrd each systemd-boot entry names on the
+     ESP, `ESP/TOKEN/KVER/initrd` (plain `DRACUT_ONE_IMAGE`: the ESP is
+     vfat), only for entries under this machine's entry token (else its
+     machine ID); another system's or a hand-written entry is kept with a
+     note, and none under the token while others exist (a reinstalled
+     ESP) is refused.  The `uki` layout (GF8): only the dist-kernel's
+     prebuilt `generic-uki` with no generator, kept as restored in
+     `ESP/EFI/Linux` (each checked against the dump's size), nothing
+     remade.  Refused by name: genkernel, an unknown generator (images in
+     /boot, no install.conf, no dracut), dracut- and ukify-made UKIs, other
+     layouts, an image at `/lib/modules/K/initrd`; at plan time also a ZFS
+     root and split-usr (a musl CHOST is a note).  All of GF1-GF8 is code
+     only so far: the guests that test it aren't built (gentoo.md,
+     "Status").  installkernel's `.old` copies come back as they were,
+     with a note;
    - booster (PikaOS, docs/design/pikaos.md; `booster.yaml`'s keys under
      `boot.initramfs.booster`): `booster build --force --kernel-version K
      /boot/booster.img-K` for each kernel that had one, host-only as the
@@ -468,7 +491,10 @@ efivarfs bound in):
      `grub2-mkconfig`) into the restored grub.cfg.  This also embeds the restored LV's
      `(lvmid/VG-UUID/LV-UUID)` when /boot/grub is on LVM (Gentoo's
      Thinkpad).  On Gentoo through shim it refuses: it would write an
-     unsigned GRUB over the signed one.
+     unsigned GRUB over the signed one.  So it does on Gentoo with
+     Secure Boot on and no shim (the owner's own keys, GF1), and on a
+     Gentoo with no ESP in the dump where fstab names one, instead of
+     falling back to `/boot/efi`.
      The ID keeps its case (BigLinux's `\EFI\BigLinux`).  On BigLinux with
      /boot on btrfs, `btrfs filesystem defragment --nocomp -r` of /boot
      and /usr/share/grub follows, as its installer's `btrfs-fix` does, so
@@ -513,7 +539,10 @@ efivarfs bound in):
    - GRUB's core in a BIOS boot partition (AnduinOS installs both): a
      `grub-install --target=i386-pc` on each disk whose BIOS boot partition
      held GRUB's core in the dump, before `update-grub`.
-   - systemd-boot: `bootctl install`.
+   - systemd-boot: `bootctl install`.  For Gentoo's `bls` and `uki`
+     layouts it runs in `BOOTCTL_KEEP_ETC`, which puts
+     `/etc/kernel/entry-token` back as the source had it (bootctl would
+     write one).
    - LILO (Slackware on BIOS, `boot.lilo`): `lilo -t -v`, then `lilo -v`,
      in the chroot, on a copy of lilo.conf (`/etc/lilo.conf.bko-holt`,
      removed after) in which each image whose root= is a /dev/ path gets
@@ -1510,6 +1539,14 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   crypttab.initramfs and `rd.luks.key=`, not FILES's file by itself), a
   `cryptkey=` on a device, or another FILES entry no `cryptkey=rootfs:`
   names; nor for a dump made before the field existed (2026-12-12).
+- Volumes OpenRC's dmcrypt opens (`/etc/conf.d/dmcrypt`, the dump's
+  `storage.dmcrypt`) and ugrd's containers (`config.toml`'s
+  `[cryptsetup.NAME]`, `boot.initramfs.ugrd`) are crypttab's when
+  crypttab doesn't name them: a key file among them gets the temporary
+  key and its keyslot in `boot` (Gentoo, gentoo-finish.md GF6a and GF7).
+  load refuses a dmcrypt entry whose device the layout doesn't restore,
+  whose key file wasn't there or isn't in the backup, and a detached
+  header or loop file.
 - The restored keyslots of such a container (as on Manjaro's GRUB-read
   path) aren't the source's slot for slot: without `--key-file`, slot 0 is
   empty once the temporary key is removed, slot 1 is the new passphrase at

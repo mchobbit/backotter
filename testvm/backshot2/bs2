@@ -157,7 +157,7 @@ RUN_HOSTS = {h: HOSTS_TABLE.ssh(h) for h in HOSTS_TABLE.names(arch="amd64")}
 # preference (leads(), assign()): any host of the run that holds a source may lead it, and
 # each leads its share (img-speed F18, 2026-11-27).  Before F18 only the big ones led, since
 # BackShot2's sources are not published to the store and a small host's cache held at most
-# alpine324; copland, cage and czerny now hold all 54, choubox 36 (bs2 plan says who has what).
+# alpine324; copland, cage and czerny now hold all 54 (bs2 plan says who has what).
 HOME_HOSTS = [h for h in HOSTS_TABLE.names(default=True, arch="amd64") if HOSTS_TABLE.class_rank(h) == 0] or \
     list(HOSTS_TABLE.names(default=True, arch="amd64"))
 if not HOME_HOSTS:
@@ -245,7 +245,7 @@ def slots(h):
 
 def sweeps_at_once(h):
     """How many of H's tier 0 sweeps run at once (launch(), sweep_lanes()): BS2_SWEEPS (a
-    whole number, 1 or more), else its queue slots (slots(): big 5, small 2, Choubox 1), at
+    whole number, 1 or more), else its queue slots (slots(): big 5, small 2), at
     most SWEEPS_AT_ONCE.  A sweep is light (light()): one CPU, a memory peak of at most
     0.24 GB (the wear log's mpeak over every tier 0 sweep on chopin, cinqcent, cage and
     czerny to 2026-11-30), a few sparse files in the RAM disk, its own scratch and chroot

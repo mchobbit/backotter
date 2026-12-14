@@ -414,16 +414,50 @@ H=$(testvm/pick-host --reserve 13 4 --hosts cinqcent,chopin --needs rescuer-uefi
 
 ## HoltTest (HoltTest1 from the -wt copy)
 
-**Not run yet.** ht1.sh finds the guest by the link `~/backotter-work/vms/sparky`
+**PASS three times, 2026-12-14, on Chopin** (guest built there the same day,
+the install 620 s; bko-holt f576a883013e, the A100 run's build):
+
+| Run | What it covers | fsmeta | judge |
+|---|---|---|---|
+| `spk1` | `--key-file`, booted through the install's NVRAM entry | 0 differences, 360 from the boot stage | 0 differences of 620 fields, 8 ignored |
+| `spk2` (guest dir `sparky-nonvram`) | the same disk with no NVRAM store, so no entry names it | 0, 360 | 0 of 596, 8 ignored |
+| `spk3-typed` | load asks for the passphrase (no `--key-file`) | 0, 360 | 0 of 620, 8 ignored |
+
+Records: `chopin:/bkoscratch/holttest1d/{spk1/sparky,spk2/sparky-nonvram,spk3-typed/sparky}`.
+The comparison waits for the user's approval. A PASS doesn't show these, so
+they were read by hand:
+
+- **GRUB's directory.** `spk1` ran `grub-install --bootloader-id=Sparky` (from
+  the NVRAM entry), `spk2` `--bootloader-id=sparky` (from the ESP scan), not
+  `debian`. In both, the ESP's files are the same set with the same contents;
+  `EFI/sparky`'s files and the fallback have new times, and every file in
+  `EFI/debian` keeps its own. `spk2`'s source and restored disk both booted by
+  the fallback loader.
+- **Key slots.** `spk3-typed`: source passphrase in slot 0 (5,295,838
+  iterations) and key file in slot 1 (5,229,804); restored passphrase in slot 1
+  (5,295,838) and key file in slot 2 (5,957,818), slot 0 empty. Both open the
+  volume, and the restored disk's GRUB said `Slot 1 opened`
+  (`spk3-typed/sparky/slots.txt`).
+- **The 360 boot-stage paths:** `/boot/grub` (329), Samba's sockets in
+  `private/msg.sock` (17; no archiver restores a socket), the ESP's loaders
+  (7), the initrd (2), load's log and its directory (3), and the times of
+  `/boot` and `/var/tmp`.
+
+`spk3-typed` can't be done by ht1.sh alone, which always gives `--key-file`. It
+was `ht1-debug.sh sparky setup 13`, `again partition`, the load typed in a tmux
+terminal, then `verify`; `typed.sh` beside its records has the load command.
+
+ht1.sh finds the guest by the link `~/backotter-work/vms/sparky`
 to the built dir, as for Peppermint and TUXEDO (docs/design/tuxedo.md,
 "HoltTest"): nothing published, nothing registered.
 
-**The reservation: `--reserve 13 4`, an estimate.** ram-size.sh has no row for
-the guest and would say D 6. Sparky has 5.7 GiB in `/`. Peppermint, the
+**The reservation: `--reserve 13 4`.** Measured: 9.5 GiB of RAM disk and
+2.5 GiB of memory at the peak, 555 and 581 s, so `11 4` would do (ceil(1.10 x
+9.5 + 0.25)). ram-size.sh has no row for the guest and would say D 6. The
+estimate before the runs: Sparky has 5.7 GiB in `/`. Peppermint, the
 nearest guest (Xfce on Debian, LUKS1 with `/boot` inside, 4.7 GiB backed up),
 peaked at 8.3 GiB, 1.77 times that. So about 10.1 GiB here, and
-ceil(1.10 x 10.1 + 0.25) = 12, and 1 for the estimate. The run's peak replaces
-it.
+ceil(1.10 x 10.1 + 0.25) = 12, and 1 for the estimate.
 
 **bko-holt** is this branch's: the promoted one refuses `ID=sparky`.
 `cinqcent:/bkoscratch/sparky-wt/holt-bin/bko-holt` is the A100 run's (36f3f859,
@@ -598,8 +632,9 @@ Load is not changed for them here.
   `luksFormat` puts the passphrase in slot 0 and the boot stage the key file
   in slot 1. That layout matches the source; only the iterations above
   differ. Seen so on the A100, and approved by the user with that run's
-  result (2026-12-14). The path that asks for the passphrase (slots 1 and 2)
-  still waits for the HoltTest comparison.
+  result (2026-12-14). The path that asks for the passphrase gave slots 1 and
+  2 as described (HoltTest `spk3-typed`, 2026-12-14); that waits for the
+  user's approval.
 
 A possible generic fix, not made: load could pin the slots. The temporary key
 would go to `--key-slot=7`, the passphrase to `--key-slot=0` and the key file
@@ -843,8 +878,8 @@ fsmeta/judge comparison.
     silent for Windows's fallback; the scenarios assert no fallback
     note on the real dumps). It changes restore output
     for a source with no NVRAM entry and several ESP directories holding
-    its loader, so it still wants an fsmeta/judge comparison with the
-    rest of this branch.
+    its loader, so it needed an fsmeta/judge comparison: HoltTest
+    `spk2`, PASS 2026-12-14, waits for the user's approval.
 - **testvm/janitor-rules.tsv**: done: `/mnt/bko-ram/sparky-wt` (listed only);
   DISK_DIR's NVMe image is under `/bkoscratch/*-wt`.
 - **testvm/realworld/backshot1 README and docs/design/bs1-all.md**: a row

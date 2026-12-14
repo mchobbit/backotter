@@ -17,8 +17,9 @@ systemd-cryptsetup-generator may not make /home's key drive directory.
 bs1-adopt now has the initramfs make it.
 
 bko-holt supports CentOS Stream 10 on this branch (see "bko-holt
-support"). Its HoltTest1 guest is prepared but not yet built: building and
-running it wait for the user's go (see "HoltTest guest").
+support"). Its HoltTest1 guest is built and on cinqcent (see "HoltTest
+guest"); the runs on it wait for the user's go (see "The evidence for the
+restore output").
 
 BackShot1 on CentOS Stream needs the Thinkpad (the Lenovo A100) installed the
 way a person installs CentOS Stream: Anaconda, "Encrypt my data", the
@@ -945,12 +946,25 @@ modules and resume already follow:
    (`lsinitrd -k KVER -f etc/crypttab`), when its listing names one.
 2. dracut runs exactly as before.
 3. The new image's crypttab is read. A line is lost when the restored
-   image had its device and the new one doesn't, the device is a block
-   device in the chroot, and the restored `/etc/crypttab` still names it.
-4. Only then dracut runs a second time, with `--add-device` for that device
-   and those under it in sysfs (a partition's disk, an LV's PVs, an array's
-   members). dracut then writes the line itself. If that run fails, the
-   first command runs again and its status is the step's.
+   image had its device, the new one doesn't, and the restored
+   `/etc/crypttab` still names it.
+4. Only when a lost line's device is a block device in the chroot, named in
+   a way that stays the same (below), dracut runs a second time, with
+   `--add-device` for that device and those under it in sysfs (a partition's
+   disk, an LV's PVs, an array's members). dracut then writes the line
+   itself. If that run fails, the first command runs again and its status is
+   the step's.
+5. After the last run the image is read once more. Lines still lost are
+   named in one warning on stderr, `warning: the remade initramfs of kernel
+   KVER lacks crypttab lines the restored one had: NAME (DEVICE); …`. The
+   step's status stays dracut's. A line that `/etc/crypttab` no longer has
+   isn't named: the source's own next dracut would have dropped it too.
+
+Gentoo's step with GRUB (`DRACUT_ONE_IMAGE_KEEP_MODE_TAB`; user, 2026-12-14)
+also puts back the image's mode and owner. They are read before the first
+dracut and set after the last, and only when dracut succeeded, as without a
+crypttab. Its systemd-boot step (`load/gentoo_bls.rs`) and PCLinuxOS's
+(`load/mkinitrd_rh.rs`) use `DRACUT_ONE_IMAGE_TAB`.
 
 - **Why not `--add-device` at once.** It would change the command, and with
   a host-only command line the image, of systems whose rescue dracut counts
@@ -966,10 +980,22 @@ modules and resume already follow:
     name. The source's image had no such wait: 99base leaves swaps out. A
     MAJ:MIN isn't such a name, so none is added.
 - **The forms of field 2.** `UUID=`, `PARTUUID=`, `ID=`, `LABEL=` and
-  `PARTLABEL=` are looked up under /dev/disk as 90crypt does (107 has the
-  first three), `/dev/...` is taken as it is. Anything else, comments and
-  blank lines are skipped. 90crypt writes the line into the image with
-  `/dev/disk/by-uuid/…` for `UUID=`, so devices are compared, not text.
+  `PARTLABEL=` are looked up under /dev/disk. Comments and blank lines are
+  skipped. 90crypt writes the line into the image with `/dev/disk/by-uuid/…`
+  for `UUID=`, so devices are compared, not text.
+  - Given to `--add-device`: the five above, `/dev/disk/*`, `/dev/mapper/*`
+    and `/dev/md*`.
+  - Not given, only named in the warning when lost: everything else. A
+    kernel name (`/dev/sda3`) may be another disk in the rescue system. An
+    LV named `/dev/VG/LV` is among them; as `/dev/mapper/VG-LV` it is given.
+  - 90crypt 107 itself translates only `UUID=`, `PARTUUID=` and `ID=`. A
+    `LABEL=` or `PARTLABEL=` line without `force` stays lost, and is named.
+- **What is under a device.** `..` in sysfs is followed only to a block
+  device, as dracut's `check_block_and_slaves_all` does. An NVMe disk's `..`
+  is its controller, whose `dev` is a character device's number (`236:0`);
+  as a block device that number is another device or none. The A100 has
+  NVMe and the QEMU cycle virtio, so only the unit tests show this: their
+  fake sysfs has an NVMe disk in its controller's directory.
 - **What else `--add-device` changes in an image.** The partition joins
   `host_fs_types` as crypto_LUKS. With `hostonly_cmdline=yes`, 90crypt then
   writes its `rd.luks.uuid=` to `etc/cmdline.d/90crypt.conf`, as it did in
@@ -978,10 +1004,12 @@ modules and resume already follow:
 - **`--include` can't do it:** dracut's `inst` leaves a file that is
   already in the image, and 90crypt has written the root's line by then.
 
-**Whose restored image changes:** dracut systems (the generic step, and
-Gentoo's `DRACUT_ONE_IMAGE_TAB`) whose source image had a crypttab line for
-a LUKS device that neither holds /, /boot, /usr or the ESP nor has `force`
-or `x-initrd.attach`. In practice that is a LUKS swap of its own.
+**Whose restored image changes:** dracut systems whose source image had a
+crypttab line for a LUKS device that neither holds /, /boot, /usr or the ESP
+nor has `force` or `x-initrd.attach`. In practice that is a LUKS swap of its
+own. The systems are those of the generic step, Gentoo with GRUB and with
+systemd-boot's `bls` layout, and PCLinuxOS when its owner switched from
+mkinitrd to dracut.
 
 | system | what changes |
 |---|---|
@@ -990,13 +1018,23 @@ or `x-initrd.attach`. In practice that is a LUKS swap of its own.
 | an image with no crypttab, or not host-only | nothing in the image |
 | a LUKS swap of its own (CentOS's `autopart --type=plain --encrypted`) | the swap's line, and `90crypt.conf` where dracut writes a host-only command line |
 
-Not covered: KaOS, EndeavourOS with GRUB and Garuda. Their images come from
-a hook or dracut-rebuild that takes no arguments.
+**Not covered:**
+
+- KaOS, EndeavourOS with GRUB and Garuda. Their images come from a hook or
+  dracut-rebuild that takes no arguments. Nothing is said about a lost line
+  there.
+- Squashed images (dracut's `squash`, `squash-squashfs` and `squash-erofs`
+  modules). `lsinitrd -f etc/crypttab` doesn't look inside the squashfs or
+  erofs root (107 reads that one as `squashfs-root/etc/crypttab`), so no
+  crypttab is found in the restored image, and dracut runs once, as
+  before the fix, with no warning. Which supported systems make such images
+  hasn't been checked; CentOS's boot image isn't one (lsinitrd read it).
+- Device fields not given to `--add-device` (above): the warning alone.
 
 Any of these leaves the first run's image, and the restore goes on:
 lsinitrd missing or failing, an image without crypttab, a dracut that
 refuses `--add-device`, a device that isn't there, a line no longer in
-`/etc/crypttab`.
+`/etc/crypttab`. The warning names the line in the third and fourth case.
 
 **Checked on the real dracut** (2026-12-14, copland): an overlay of the
 `centos` guest's disk, mounted with vm-mount, the step run in vm-chroot with
@@ -1010,7 +1048,9 @@ the guest's swap off, as in a restore.
 
 `etc/cmdline.d` is empty in all three and the dracut modules are the same.
 The 46 more paths are the host machine's drivers and firmware, with or
-without the fix. With the key field set as bs1-adopt sets it, the step
+without the fix. (That was c9623b4a's step. The same day's review fixes, the
+block-device check and the warning, have run in the unit tests only.) With
+the key field set as bs1-adopt sets it, the step
 before the fix lost the swap's line and the fix kept it, key and
 `keyfile-timeout=30s` included. A boot of such an image hasn't been seen
 yet: that is the cycle under "The evidence for the restore output".
@@ -1085,7 +1125,8 @@ serves every crypttab name and the dm names not in crypttab, so gpt-auto's
 **Where.** The ISO and the rehearsals' rescue test image are on copland:
 `/bkoscratch/rebuild-inputs/centos10/` and
 `/bkoscratch/rebuild-inputs/centos10-rescue/rescue-test.img`. The
-rehearsals ran there, so the guest belongs there too, if pick-host agrees.
+rehearsals ran there, so the guest was built there. It moved to cinqcent on
+2026-12-14.
 
 The estimate for the HoltTest run is D 9 M 5:
 - about 4.5 to 5 GiB in / after the install;
@@ -1213,17 +1254,13 @@ guest is there already.
 - The cycle: `--reserve 12 6`. An estimate: ~5 GiB restored disk, ~1 GiB the
   source's writes, ~3 GiB the drive, 1.3 GiB the stick. M is the README's.
 
-**0. Move the guest, and build.** From Bigfoot, in this worktree. The guest
-is removed from copland only after its copy's checksums match:
+**0. Build.** From Bigfoot, in this worktree. The guest is on cinqcent
+already (`~/backotter-work/vms/centos`, moved from copland on 2026-12-14,
+its checksums matched):
 
 ```
 testvm/pick-host --reserve 12 6 --needs rescuer-uefi --needs debs --hosts cinqcent
-H=m@cinqcent.local C=m@copland.local
-ssh "$H" 'test ! -e ~/backotter-work/vms/centos && test ! -e ~/backotter-work/vms/centos.part' &&
-  ssh "$C" 'cd ~/backotter-work/vms && rsync -a --sparse centos/ m@cinqcent.local:backotter-work/vms/centos.part/ &&
-    cd centos && sha256sum *' > /tmp/centos-guest.sha256 &&
-  ssh "$H" 'cd ~/backotter-work/vms/centos.part && sha256sum -c - && cd .. && mv -T centos.part centos' < /tmp/centos-guest.sha256 &&
-  ssh "$C" 'rm -rf ~/backotter-work/vms/centos'
+H=m@cinqcent.local
 rsync -a --delete --exclude .git --exclude target ./ "$H":backotter-work/centos-wt/
 ssh "$H" 'mkdir -p /bkoscratch/centos-wt /mnt/bko-ram/centos-holt && cd ~/backotter-work &&
   WEAR_TAG=ht1:centos1:build-linux ./cmp-run.sh --reserve 3 4 env TMPDIR=/mnt/bko-ram/centos-holt \
@@ -1254,20 +1291,24 @@ delete it once the comparison is read.
 `testvm/realworld/initramfs-compare.sh` mounts each disk read-only, one
 after the other, copies its `/boot/initramfs-*.img` out (not kdump's) and
 compares `etc/crypttab`, `etc/cmdline.d`, dracut's modules and the list of
-paths. It exits 0 when the crypttab and cmdline.d are the same. It is a
+paths. It exits 0 when the crypttab and cmdline.d are the same and, with
+`--want-crypttab 2`, the crypttab has two lines in every image but
+`0-rescue`'s: two images that both lost it would be "the same". It is a
 script of its own because an edit to ht1.sh or judge.py re-keys every holt
 cell.
 
 ```
 ssh "$H" 'cd ~/backotter-work && K=/bkoscratch/holttest1d/centos1/centos && WEAR_TAG=ht1:centos1:initramfs ./cmp-run.sh --reserve 2 1 \
-    sudo /home/m/backotter-work/centos-wt/testvm/realworld/initramfs-compare.sh --key /home/m/backotter-work/vms/centos/luks-passphrase \
+    sudo /home/m/backotter-work/centos-wt/testvm/realworld/initramfs-compare.sh --key /home/m/backotter-work/vms/centos/luks-passphrase --want-crypttab 2 \
     $K/src-0.qcow2 $K/dst-0.qcow2 /mnt/bko-ram/centos-initramfs; sudo mv /mnt/bko-ram/centos-initramfs /bkoscratch/centos-wt/'
 ```
 
 - Wanted: `crypttab the same (2 lines)` and `cmdline the same (0 lines)` for
   the kernel's image; the `0-rescue` image the same in everything. A
   `files differs` note names the rescue machine's drivers and firmware.
-- Tried on copland (2026-12-14) with the guest's disk as the source: exit 0
+- If it says it couldn't undo vm-mount, a disk may still be mounted: run the
+  vm-umount command it prints before anything else.
+- Tried on copland (2026-12-14, before `--want-crypttab`) with the guest's disk as the source: exit 0
   for a disk remade by the fixed step, exit 1 with the swap's line shown for
   one remade by the step before it.
 
@@ -1297,12 +1338,13 @@ ssh "$H" 'mkdir -p /mnt/bko-ram/centos-bs1/tools && cd /mnt/bko-ram/centos-bs1 &
   with every volume `drive`, the swap's `luks-…` included, and end in
   `PASS`. Without the fix the restored boot would wait for the swap's
   passphrase and never answer on SSH.
-- The restored image's crypttab, for the record (it must have the drive's
-  key on both lines, so this comparison with the unadopted guest exits 1):
+- The restored image's crypttab, for the record. It must have the drive's
+  key on both lines, so this comparison with the unadopted guest exits 1,
+  with `crypttab differs` and no `has … lines, not 2`:
 
 ```
 ssh "$H" 'cd ~/backotter-work && WEAR_TAG=bs1:centos:initramfs ./cmp-run.sh --reserve 2 1 \
-    sudo /home/m/backotter-work/centos-wt/testvm/realworld/initramfs-compare.sh --key /home/m/backotter-work/vms/centos/luks-passphrase \
+    sudo /home/m/backotter-work/centos-wt/testvm/realworld/initramfs-compare.sh --key /home/m/backotter-work/vms/centos/luks-passphrase --want-crypttab 2 \
     /home/m/backotter-work/vms/centos/centos.qcow2 /mnt/bko-ram/centos-bs1/w/internal.qcow2 /mnt/bko-ram/centos-bs1/initramfs'
 ```
 
@@ -1311,9 +1353,16 @@ move it to `/bkoscratch/centos-wt/fail-bs1-N`. Not seen before this run:
 bs1-verify's list of files an EL10 boot changes is AlmaLinux Workstation's,
 and Server with GUI may touch others.
 
-## Real run (the Thinkpad)
+## Real run (the A100)
 
-Copy these to mybig512's XFS (`LABEL=mybig512`):
+The testbed is `a100` (`testvm/realworld/backshot1/a100.conf`; the machine's
+name was `thinkpad` until 2026-12-13): host name `a100`, disk
+`S7XMNF0Y787118`, and as the backup drive its own rescue stick's ext4
+partition 4, `LABEL=bs1-a100` (mybig512 before). BackShot1's steps after the
+install are `backshot1 --on a100 STEP`; there is no default testbed. It needs
+the user's go.
+
+Copy these to that partition:
 
 - `testvm/realworld/centos-bootstrap.sh` → `backshot1/centos/centos-bootstrap.sh`
 - `CentOS-Stream-10-20261207.0-x86_64-dvd1.iso` → `backshot1/centos/`
@@ -1331,7 +1380,7 @@ bash /mnt/bs1-backup/backshot1/centos/centos-bootstrap.sh S7XMNF0Y787118 \
 - `--dry-run` first, if wanted (as an argument: `sudo` keeps it).
 - The script prints `BKO-CENTOS-KEXEC`, then SSH drops.
 - No `--installer-sshd` here: the installer runs no sshd. Its progress is on
-  the Thinkpad's screen; its logs and `RESULT` land on the drive's
+  the A100's screen; its logs and `RESULT` land on the drive's
   `backshot1/centos/install-<time>/`. Go on to BackShot1 only if `RESULT` is
   `BKO-CENTOS-INSTALL-OK`.
 - It reboots into CentOS Stream. Until bs1-adopt, every boot asks for the

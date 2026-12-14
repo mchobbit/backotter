@@ -6787,5 +6787,487 @@ class Easyos(unittest.TestCase):
         self.assertIn("DIFF boot.easyos.wkg.sfs.sha256", self.bad(d(1000, 3), d(1000, 3, sha="bb")))
 
 
+def steamos_hex(mark):
+    """An origin's stand-in: bytes of its own for each MARK (a struct ovl_fb isn't needed to compare)."""
+    return (b"\x00\xfb" + mark.encode()).hex()
+
+
+SOS_UP = ("var/lib/overlays/etc/upper", "var/mnt/var/lib/overlays/etc/upper")
+
+
+class FsSteamOs(unittest.TestCase):
+    """judge.py fs over a SteamOS 3 restore (S7, docs/design/steamos.md): the
+    tree vm-mount makes of both slots.  Both rootfs trees, each efi's GRUB
+    and partsets and steamcl must be the source's; nothing else may differ
+    but load's log and the /etc overlays' origins, judged by what they name."""
+
+    @staticmethod
+    def tree():
+        t = {p: meta("dir") for p in ("var", "home", "efi", "esp", "var/mnt", "var/mnt/var", "var/mnt/efi")}
+
+        def put(p, **kw):
+            d = p.rsplit("/", 1)[0] if "/" in p else ""
+            while d and d not in t:
+                t[d] = meta("dir")
+                d = d.rsplit("/", 1)[0] if "/" in d else ""
+            t[p] = meta("file", **kw)
+        for top in ("", "var/mnt/"):
+            for p in ("usr/lib/steamos-atomupd/client.conf", "usr/bin/bash", "etc/fstab", "etc/steamos-atomupd/manifest.json",
+                      "boot/vmlinuz-linux-neptune", "boot/initramfs-linux-neptune.img", "efi/EFI/steamos/grub.cfg", "efi/EFI/steamos/grubx64.efi",
+                      *(f"efi/SteamOS/partsets/{n}" for n in ("all", "self", "other", "shared", "A", "B")), "var/lib/systemd/random-seed",
+                      "var/lib/overlays/etc/upper/machine-id", "var/lib/overlays/etc/upper/hostname"):
+                put(top + p)
+        for p in ("esp/efi/steamos/steamcl.efi", "esp/efi/steamos/steamcl-version", "esp/efi/steamos/steamcl-restricted", "esp/efi/boot/bootx64.efi",
+                  "esp/SteamOS/conf/A.conf", "esp/SteamOS/conf/B.conf", "home/deck/f", "home/.steamos/offload/var/log/wtmp"):
+            put(p)
+        for top in SOS_UP:
+            t[top]["xattrs"]["trusted.overlay.origin"] = steamos_hex("src" + top)
+            t[top + "/machine-id"]["xattrs"]["trusted.overlay.origin"] = steamos_hex("src-id" + top)
+        return t
+
+    @staticmethod
+    def restored(t):
+        """T as load leaves it: the origins rewritten, its log there."""
+        a = copy.deepcopy(t)
+        for p, e in a.items():
+            if "trusted.overlay.origin" in e["xattrs"]:
+                e["xattrs"]["trusted.overlay.origin"] = steamos_hex("new" + p)
+        a["home/.steamos/offload/var/log"]["mtime"] = 2
+        a["home/.steamos/offload/var/log/bko-holt"] = meta("dir")
+        a["home/.steamos/offload/var/log/bko-holt/load.log"] = meta("file")
+        return a
+
+    @staticmethod
+    def origins(t, **marks):
+        """T's record as steamos-origins has it, each "lower" but for MARKS."""
+        out = {p: [e["xattrs"]["trusted.overlay.origin"], "lower"] for p, e in t.items() if "trusted.overlay.origin" in e["xattrs"]}
+        for p, m in marks.items():
+            out[p][1] = m
+        return out
+
+    def judge(self, before, after, so=None, do=None, flag=True):
+        so, do = so or self.origins(before), do or self.origins(after)
+        with tempfile.TemporaryDirectory() as tmp:
+            f = {}
+            for name, d in (("src-meta.json", before), ("dst-meta.json", after), ("so.json", so), ("do.json", do)):
+                f[name] = os.path.join(tmp, name)
+                with open(f[name], "w") as h:
+                    json.dump(d, h)
+            extra = ["--steamos-origins", f["so.json"], f["do.json"]] if flag else []
+            r = subprocess.run([sys.executable, "-I", JUDGE, "fs", FSMETA, f["src-meta.json"], f["dst-meta.json"], *extra], capture_output=True, text=True)
+        return r.returncode, r.stdout + r.stderr
+
+    def changed(self, changes):
+        src = self.tree()
+        a = self.restored(src)
+        for p, c in changes.items():
+            a[p].update(c)
+        return self.judge(src, a)
+
+    def test_a_restore_passes(self):
+        rc, out = self.judge(self.tree(), self.restored(self.tree()))
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("DIFF", out)
+        self.assertRegex(out, r"SteamOS kept: \d+ paths")
+        self.assertIn("4 /etc overlay origins name in the restored tree", out)
+        self.assertRegex(out, r"load's own log .*: 2: home/\.steamos/offload/var/log/bko-holt, ")
+        rc, out = self.judge(self.tree(), self.tree())
+        self.assertEqual(rc, 0, out)
+
+    def test_the_kept_paths_hold_to_a_changed_byte(self):
+        for p in ("usr/bin/bash", "etc/fstab", "boot/initramfs-linux-neptune.img", "boot/vmlinuz-linux-neptune",
+                  "var/mnt/usr/bin/bash", "var/mnt/etc/fstab", "var/mnt/boot/initramfs-linux-neptune.img",
+                  "efi/EFI/steamos/grub.cfg", "efi/EFI/steamos/grubx64.efi", "efi/SteamOS/partsets/self",
+                  "var/mnt/efi/EFI/steamos/grub.cfg", "var/mnt/efi/EFI/steamos/grubx64.efi", "var/mnt/efi/SteamOS/partsets/other",
+                  "esp/efi/steamos/steamcl.efi", "esp/efi/boot/bootx64.efi", "esp/efi/steamos/steamcl-restricted"):
+            for c, kind in (({"sha256": "cd"}, "content"), ({"mtime": 2}, "mtime"), ({"mode": 0o600}, "mode")):
+                rc, out = self.changed({p: c})
+                self.assertEqual(rc, 1, f"{p} {c}: {out}")
+                self.assertIn(f"DIFF {kind}: 1: {p}", out)
+
+    def test_the_rest_is_held_too(self):
+        """Nothing of a boot's churn is excused: the record is made before the restored disk boots."""
+        for p in ("esp/SteamOS/conf/A.conf", "esp/SteamOS/conf/B.conf", "var/lib/systemd/random-seed", "var/mnt/var/lib/systemd/random-seed",
+                  "home/deck/f", "home/.steamos/offload/var/log/wtmp", SOS_UP[0] + "/hostname", SOS_UP[1] + "/machine-id"):
+            rc, out = self.changed({p: {"sha256": "cd"}})
+            self.assertEqual(rc, 1, f"{p}: {out}")
+            self.assertIn(f"DIFF content: 1: {p}", out)
+        # A path BOOT_STAGE would excuse elsewhere, and load's log anywhere but home's offload.
+        src = self.tree()
+        for p in ("var/log", "var/log/bko-holt", "boot/grub", "etc/mtab"):
+            a = self.restored(src)
+            a[p] = meta("dir")
+            rc, out = self.judge(src, a)
+            self.assertEqual(rc, 1, f"{p}: {out}")
+            self.assertIn(f"DIFF extra: 1: {p}", out)
+        a = self.restored(src)
+        del a["var/mnt/usr/bin/bash"]
+        rc, out = self.judge(src, a)
+        self.assertIn("DIFF missing: 1: var/mnt/usr/bin/bash", out)
+
+    def test_origins(self):
+        src = self.tree()
+        a = self.restored(src)
+        up, ent = SOS_UP[1], SOS_UP[0] + "/machine-id"
+        so, do = self.origins(src), self.origins(a)
+        # A root left as it was, byte for byte: no record differs, and the slot wouldn't boot.
+        b = copy.deepcopy(a)
+        b[up]["xattrs"] = dict(src[up]["xattrs"])
+        rc, out = self.judge(src, b, so, self.origins(b, **{up: "unknown"}))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF overlay origin (an upper root's origin: names 'lower' on the source, 'unknown' restored): 1: {up}", out)
+        # An entry: lower -> unknown or other fails, rewritten or left.
+        for m in ("unknown", "other", "lower-null", "none"):
+            rc, out = self.judge(src, a, so, self.origins(a, **{ent: m}))
+            self.assertEqual(rc, 1, (m, out))
+            self.assertIn(f"1: {ent}", out)
+        # One the dump never saw, left as it was: the kernel's "origin unknown".
+        b = copy.deepcopy(a)
+        b[ent]["xattrs"] = dict(src[ent]["xattrs"])
+        for m, want in (("lower-unpaired", 0), ("other", 0), ("lower", 1)):
+            rc, out = self.judge(src, b, self.origins(src, **{ent: m}), self.origins(b, **{ent: "unknown"}))
+            self.assertEqual(rc, want, (m, out))
+        rc, out = self.judge(src, b, self.origins(src, **{ent: "lower-unpaired"}), self.origins(b, **{ent: "other"}))
+        self.assertEqual(rc, 1, out)
+        # Another trusted.* that differs isn't the origin's.
+        b = copy.deepcopy(a)
+        b[ent]["xattrs"]["trusted.overlay.metacopy"] = ""
+        rc, out = self.judge(src, b)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF trusted-xattr: 2: {ent}, {ent}", out)
+        # Origins of another tree, one left out, or none given at all.
+        rc, out = self.judge(src, a, so, so)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("its restored origin isn't the restored record's", out)
+        rc, out = self.judge(src, a, so, {k: v for k, v in do.items() if k != ent})
+        self.assertEqual(rc, 1, out)
+        rc, out = self.judge(src, a, so, {k: v for k, v in do.items() if k != up})
+        self.assertIn("have no such upper root", out)
+        rc, out = self.judge(src, a, flag=False)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF not judged (what the /etc overlays' origins name: --steamos-origins)", out)
+        self.assertIn("DIFF trusted-xattr: 4: ", out)
+
+    def test_the_no_compress_mark(self):
+        """m for c on a rootfs file with the same property is btrfs's own; any other flag or property isn't."""
+        z = {"btrfs.compression": b"zstd".hex()}
+        for (bf, bx, bb), (af, ax, ab), want in (
+                ((0x400, z, True), (0x4, z, True), 0), ((0x1400, z, True), (0x4, z, True), 0), ((0x400, {}, True), (0x4, {}, True), 1),
+                ((0x400, z, True), (0x4, {}, True), 1), ((0x400, z, True), (0x14, z, True), 1), ((0x4, z, True), (0x0, z, True), 1),
+                ((0x400, z, True), (0x800000, z, True), 1), ((0x400, z, False), (0x4, z, False), 1)):
+            for p in ("usr/bin/bash", "var/mnt/usr/bin/bash"):
+                src = self.tree()
+                src[p].update(flags=bf, xattrs=bx, btrfs=bb)
+                a = self.restored(src)
+                a[p].update(flags=af, xattrs=ax, btrfs=ab)
+                rc, out = self.judge(src, a)
+                self.assertEqual(rc, want, (hex(bf), hex(af), out))
+                if want:
+                    self.assertRegex(out, rf"DIFF (inode flags|other-xattr): 1: {p}")
+                else:
+                    self.assertIn("btrfs's own no-compress mark", out)
+
+    def test_the_source_must_have_both_slots(self):
+        src = self.tree()
+        for p in ("var/mnt/efi/EFI/steamos/grub.cfg", "efi/SteamOS/partsets/self", "esp/efi/steamos/steamcl.efi", "esp/SteamOS/conf/B.conf",
+                  "var/mnt/boot/vmlinuz-linux-neptune", "var/mnt/etc/steamos-atomupd/manifest.json", "var/mnt/usr/lib/steamos-atomupd/client.conf"):
+            s = copy.deepcopy(src)
+            del s[p]
+            rc, out = self.judge(s, self.restored(s))
+            self.assertEqual(rc, 1, f"{p}: {out}")
+            self.assertRegex(out, r"DIFF not in the source's record \(SteamOS's two slots.*: 1: ")
+
+    def test_refused_elsewhere(self):
+        t = {"etc": meta("dir")}
+        rc, out = self.judge(t, t, {"x": ["", "none"]}, {"x": ["", "none"]})
+        self.assertEqual(rc, 1)
+        self.assertIn("--steamos-origins is for a SteamOS tree", out)
+
+    def test_the_rules_are_bs1_manifests(self):
+        j = FsKdeLinux.judge_mod()
+        bm = j.bs1_manifest()
+        self.assertEqual(j.STEAMOS_SOURCE, bm.STEAMOS_SOURCE)
+        self.assertEqual(j.STEAMOS_ORIGIN, bm.OVL_ORIGIN)
+        self.assertEqual(tuple(bm.STEAMOS_UPPER_ROOTS), SOS_UP)
+        import fnmatch
+        kept = [bm.ci_pattern(p) for p in bm.STEAMOS_KEPT]
+        paths = set(self.tree()) | {".", "opt", "variety", "homes/x", "espx", "efi/EFI", "efi/SteamOS/partsets", "efi/efi/STEAMOS/GRUB.CFG",
+                                    "var/mnt2", "var/mnt/variety", "var/mnt/home/x", "var/mnt/esp", "var/mnt/efi/EFI", "var/mnt/var/lib/x",
+                                    "esp/EFI/BOOT/BOOTX64.EFI", "esp/efi/boot/fonts/default.pf2", "esp/efi/steamos/steamos-bootconf", "ESP/x",
+                                    "EFI/EFI/steamos/grub.cfg", "esp/efi/steamos/steamcl-menu", "esp/efi/steamos/steamcl-nvram-debug", "esp/efi/steamos/steamcl-verbose"}
+        for p in sorted(paths):
+            want = bm.steamos_strict(p) or any(fnmatch.fnmatchcase(p, k) for k in kept)
+            self.assertEqual(bool(re.search(j.STEAMOS_KEPT, p)), want, p)
+        for p in ("home/.steamos/offload/var/log/bko-holt", "home/.steamos/offload/var/log/bko-holt/load.log"):
+            self.assertTrue(any(fnmatch.fnmatchcase(p, k) for k in bm.STEAMOS_ADDED), p)
+            self.assertTrue(any(re.search(r, p) and "extra" in kinds for r, kinds, _ in j.STEAMOS_EXPECTED), p)
+
+    def test_origins_of_no_tree(self):
+        with tempfile.TemporaryDirectory() as t:
+            r = subprocess.run([sys.executable, "-I", JUDGE, "steamos-origins", t], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("no var/lib/overlays/etc/upper in", r.stderr)
+            for top, low in zip(SOS_UP, ("etc", "var/mnt/etc")):
+                os.makedirs(os.path.join(t, top))
+                os.makedirs(os.path.join(t, low))
+            r = subprocess.run([sys.executable, "-I", JUDGE, "steamos-origins", t], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads(r.stdout), {p: ["", "none"] for p in SOS_UP})
+
+
+class SteamOsDumps(unittest.TestCase):
+    """judge.py on two dumps of a SteamOS machine: what each boot and each
+    restore makes anew in boot.steamos is judged, the rest compared."""
+
+    @staticmethod
+    def dump(restored=False):
+        n = 2 if restored else 1
+
+        def slot(x):
+            return {"slot": x, "ro": True, "grub_cfg": "aa", "etc_handle": f"01{n}{x}", "vmlinuz": {"sha256": "bb"},
+                    "compsize": {"percent": 50 + n, "disk_bytes": 100 + n, "uncompressed_bytes": 200, "referenced_bytes": 210},
+                    "etc_origins": [{"path": p, "lower": p, "origin": f"00fb{n}{i}"} for i, p in enumerate(("cups", "machine-id"))],
+                    "etc_origins_unpaired": 1, "etc_origins_seen_unpaired": [{"path": "odd", "why": "other"}],
+                    "etc_origins_walk_errors": 0, "etc_origins_walk_started": f"{n}00.000000000"}
+
+        def conf(x, count, when):
+            return {"boot-requested-at": "20261203081111", "boot-other": "0", "boot-attempts": "0", "boot-count": count, "boot-time": when,
+                    "comment": f"[2026-12-0{n} 00:11:11 -0800] bootconf mode: boot-ok" if x == "B" else "[2026-12-03 00:11:11 -0800] bootconf mode: reboot (other)"}
+        return {"boot": {"steamos": {"self": "B", "other": "A", "slots": [slot("A"), slot("B")],
+                                     "esp": {"confs": {"A": conf("A", "2", "1"), "B": conf("B", str(n), str(n))}}}}}
+
+    def judge(self, change=lambda b: None):
+        a, b = self.dump(), self.dump(True)
+        change(b["boot"]["steamos"])
+        with tempfile.TemporaryDirectory() as t:
+            for n, d in (("a", a), ("b", b)):
+                with open(os.path.join(t, n), "w") as f:
+                    json.dump(d, f)
+            r = subprocess.run([sys.executable, "-I", JUDGE, os.path.join(t, "a"), os.path.join(t, "b")], capture_output=True, text=True)
+        return r.returncode, r.stdout + r.stderr
+
+    def test_a_restore_passes(self):
+        rc, out = self.judge()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("slot B: 2 /etc origins paired with the source's lower files, as restored", out)
+
+    def test_what_still_fails(self):
+        def at(*path):
+            def f(s):
+                *p, k, v = path
+                for x in p:
+                    s = s[x]
+                s[k] = v
+            return f
+        for change, want in (
+                (at("slots", 0, "ro", False), "boot.steamos.slots.0.ro"),
+                (at("slots", 1, "grub_cfg", "cc"), "boot.steamos.slots.1.grub_cfg"),
+                (at("slots", 1, "etc_handle", None), "boot.steamos.slots.1.etc_handle"),
+                (at("slots", 1, "etc_origins_walk_errors", 1), "etc_origins_walk_errors"),
+                (at("esp", "confs", "A", "boot-count", "3"), "confs.A.boot-count"),
+                (at("esp", "confs", "B", "boot-attempts", "1"), "confs.B.boot-attempts"),
+                (at("esp", "confs", "B", "boot-other", "1"), "confs.B.boot-other"),
+                (at("esp", "confs", "B", "comment", "[2026-12-02 00:11:11 -0800] bootconf mode: reboot (other)"), "confs.B.comment"),
+                (at("slots", 0, "etc_origins", 1, "lower", "x"), "steamos: slot A: /etc's copied-up machine-id: its lower file machine-id -> x"),
+                (at("slots", 1, "etc_origins", []), "steamos: slot B: /etc's copied-up cups was paired"),
+                (at("slots", 1, "etc_origins_seen_unpaired", []), "steamos: slot B: /etc's copied-up odd had an origin with no pair"),
+                (at("self", "A"), "boot.steamos.self")):
+            rc, out = self.judge(change)
+            self.assertEqual(rc, 1, (want, out))
+            self.assertIn(f"DIFF {want}" if want.startswith(("boot", "steamos")) else want, out)
+
+    def test_an_entry_copied_up_since(self):
+        """The booted slot's overlay may have more than the source's dump saw; the other's, unbooted, may not."""
+        for i, want in ((1, 0), (0, 1)):
+            def more(s):
+                s["slots"][i]["etc_origins"].append({"path": "new", "lower": "new", "origin": "00"})
+                s["slots"][i]["etc_origins_seen_unpaired"].append({"path": "late", "why": "stale"})
+            rc, out = self.judge(more)
+            self.assertEqual(rc, want, out)
+            self.assertIn("late, new", out)
+
+
+class SteamOsBoot(unittest.TestCase):
+    """ht1.sh's boots of a SteamOS source and its restored disk (S7): the
+    default slot, the other by --reboot-other and the default again, each
+    state (STEAMOS_STATE) judged by judge.py's steamos-* forms."""
+
+    @staticmethod
+    def state(slot="B", **kw):
+        s = {"slot": slot, "root": f"rootfs-{slot} {'a' if slot == 'A' else 'b'}0000000-0000-4000-8000-000000000000", "ro": "true",
+             "build": "20260707.10 3.8.14 steamdeck-oobe" if slot == "A" else "20261023.100 3.9.5 steamdeck", "bko-slot": slot.lower(),
+             "boot-unit": "steamos-boot.service success" if slot == "A" else "holo-boot.service success", "boot-attempts": "0",
+             "cmdline": f"BOOT_IMAGE=/boot/vmlinuz root=PARTUUID={slot}"}
+        for p in ("efi/EFI/steamos/grub.cfg", "efi/EFI/steamos/grubx64.efi", "efi/SteamOS/partsets/all", "efi/SteamOS/partsets/self",
+                  "efi/SteamOS/partsets/other", "esp/efi/steamos/steamcl.efi", "esp/efi/boot/bootx64.efi"):
+            s["file:/" + p] = ("c" if p.startswith("esp") else slot.lower()) * 64
+        s.update(kw)
+        return "".join(f"{k} {x}\n" for k, x in s.items() if x is not None)
+
+    run_judge = KdeLinuxBoot.run_judge
+
+    def test_slots(self):
+        for s, want in (("A", "A B\n"), ("B", "B A\n")):
+            self.assertEqual(self.run_judge("steamos-slots", "@s", files={"s": self.state(s)}), (0, want))
+        for s in ("none", "C", None):
+            rc, out = self.run_judge("steamos-slots", "@s", files={"s": self.state("A").replace("slot A", f"slot {s or ''}", 1)})
+            self.assertEqual(rc, 1, out)
+            self.assertIn("no slot in the boot's state", out)
+
+    def test_boot(self):
+        for s in ("A", "B"):
+            rc, out = self.run_judge("steamos-boot", "@s", "@d", s, files={"s": self.state(s), "d": self.state(s)})
+            self.assertEqual(rc, 0, out)
+            self.assertIn(f"0 differences; {s}", out)
+        for change in ({"ro": "false"}, {"boot-attempts": "1"}, {"build": "20260707.10 3.8.14 steamdeck"}, {"bko-slot": "a"}, {"cmdline": "x"},
+                       {"root": "rootfs-B c0000000-0000-4000-8000-000000000000"}, {"boot-unit": "holo-boot.service never ran (inactive)"},
+                       {"file:/efi/EFI/steamos/grub.cfg": "0" * 64}, {"file:/esp/efi/steamos/steamcl.efi": None},
+                       {"file:/efi/SteamOS/partsets/new": "0" * 64}):
+            rc, out = self.run_judge("steamos-boot", "@s", "@d", "B", files={"s": self.state(), "d": self.state(**change)})
+            self.assertEqual(rc, 1, (change, out))
+            self.assertIn(f"DIFF {next(iter(change))}: ", out)
+        # The other slot never booted, on either side.
+        rc, out = self.run_judge("steamos-boot", "@s", "@d", "A", files={"s": self.state(), "d": self.state()})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF the source's boot of A: this-image says B, not A", out)
+        # Bad in the same way on both is still bad.
+        for change in ({"ro": "false"}, {"boot-attempts": "2"}, {"boot-unit": "holo-boot.service exit-code"}):
+            rc, out = self.run_judge("steamos-boot", "@s", "@d", "B", files={"s": self.state(**change), "d": self.state(**change)})
+            self.assertEqual(rc, 1, (change, out))
+
+    def test_baseline(self):
+        rc, out = self.run_judge("steamos-baseline", "B=@b", "A=@a", files={"a": self.state("A"), "b": self.state("B")})
+        self.assertEqual(rc, 0, out)
+        for a, want in ((self.state("B"), "A: this-image says B"), (self.state("A", **{"bko-slot": "b"}), "both slots have bko-slot 'b'"),
+                        (self.state("A", **{"file:/esp/efi/boot/bootx64.efi": "d" * 64}), "file:/esp/efi/boot/bootx64.efi"),
+                        (self.state("A", **{"boot-attempts": "1"}), "A: boot-attempts is 1, not 0")):
+            rc, out = self.run_judge("steamos-baseline", "B=@b", "A=@a", files={"a": a, "b": self.state("B")})
+            self.assertEqual(rc, 1, out)
+            self.assertIn(want, out)
+        rc, out = self.run_judge("steamos-baseline", "B=@b", files={"b": self.state("B")})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("not both A and B", out)
+
+    def test_state_snippet(self):
+        """STEAMOS_STATE over a fake guest, 3.9's tool names and 3.8's: a state judge.py takes as a good boot."""
+        with open(os.path.join(HERE, "ht1.sh")) as f:
+            m = re.search(r"^STEAMOS_STATE='(.*?)'$", f.read(), re.S | re.M)
+        self.assertIsNotNone(m, "ht1.sh has no STEAMOS_STATE")
+        j = FsKdeLinux.judge_mod()
+        for slot, gen in (("A", "steamos"), ("B", "holo")):
+            with tempfile.TemporaryDirectory() as t:
+                files = {"etc/steamos-atomupd/manifest.json": '{\n  "product": "steamos",\n  "variant": "steamdeck",\n  "version": "3.9.5",\n  "buildid": "20261023.100"\n}\n',
+                         "etc/bko-slot": slot.lower() + "\n", "proc/cmdline": "a  b=c\n",
+                         f"esp/SteamOS/conf/{slot}.conf": "boot-other: 0\nboot-attempts: 0\nboot-count: 7\n"}
+                for k in j.STEAMOS_BOOT_FILES:
+                    files[k[len("file:/"):]] = k
+                for p, text in files.items():
+                    os.makedirs(os.path.dirname(os.path.join(t, p)), exist_ok=True)
+                    with open(os.path.join(t, p), "w") as f:
+                        f.write(text)
+                tools = {f"{gen}-bootconf": f"echo {slot}", "findmnt": "echo /dev/vda5", "btrfs": "echo ro=true", "sleep": ":",
+                         "lsblk": f"echo 'rootfs-{slot}   b0000000-0000-4000-8000-000000000000'",
+                         "systemctl": f'case "$*" in "cat {gen}-boot.service") ;; cat*) exit 1 ;; '
+                                      f'*ActiveState*) if [ -e {t}/ran ]; then echo active; else : > {t}/ran; echo inactive; fi ;; '
+                                      f'*ExecMain*) echo 0 ;; *Result*) echo success ;; esac'}
+                os.makedirs(os.path.join(t, "bin"))
+                for n, body in tools.items():
+                    with open(os.path.join(t, "bin", n), "w") as f:
+                        f.write(f"#!/bin/sh\n{body}\n")
+                    os.chmod(os.path.join(t, "bin", n), 0o755)
+                script = re.sub(r"(?<![\w.])/(etc|esp|efi|proc)/", rf"{t}/\1/", m[1])
+                r = subprocess.run(["sh", "-c", script], capture_output=True, text=True, env={"PATH": f"{t}/bin:/usr/bin:/bin"})
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+                out = r.stdout.replace(f"file:{t}/", "file:/")
+                self.assertTrue(os.path.exists(f"{t}/ran"))
+                st = j.steamos_state(out)
+                self.assertEqual(j.steamos_boot_bad(st, slot), [], out)
+                self.assertEqual(st["boot-unit"], f"{gen}-boot.service success")
+                self.assertEqual((st["build"], st["cmdline"]), ("20261023.100 3.9.5 steamdeck", "a  b=c"))
+
+    # ht1.sh's SteamOS functions over a fake guest whose --reboot-other moves
+    # to the other slot (or, with IGNORE_OTHER, boots the same again).
+    FAKE = r'''
+set -uo pipefail
+R=$1 HERE=$2 gkey=key fails=0
+mkdir -p "$R/logs"
+say() { echo "$*" >> "$R/report.txt"; }; ok() { say "PASS $*"; }; bad() { say "FAIL $*"; fails=$((fails + 1)); }
+STEAMOS_STATE=STATE STEAMOS_OTHER=OTHER
+sshk() { shift; echo "ssh $*" >> "$R/calls"; [[ $1 != STATE ]] || cat "$R/state-$(cat "$R/booted")"; }
+vm_reboot() { echo "reboot ${2:-}" >> "$R/calls"; [[ -z ${NO_BOOT:-} ]] || return 1
+    [[ -n ${IGNORE_OTHER:-} ]] || { if grep -q A "$R/booted"; then echo B; else echo A; fi > "$R/b"; mv "$R/b" "$R/booted"; }; }
+bootstate() { echo running; }
+eval "$(sed -n '/^steamos_is() {/p; /^steamos_state() {/p; /^bootstate_same() {/,/^}$/p' "$HERE/ht1.sh")"
+eval "$(for f in reboot_other source judge_boot bootstate verify; do sed -n "/^steamos_$f() {/,/^}$/p" "$HERE/ht1.sh"; done)"
+"$3"; echo "rc $? fails $fails" >> "$R/report.txt"
+'''
+
+    def fake(self, fn, states, source=None, **env):
+        with tempfile.TemporaryDirectory() as r:
+            os.makedirs(os.path.join(r, "logs"))
+            files = {f"state-{v}": s for v, s in states.items()}
+            files.update({"booted": "B\n"}, **{f"logs/{n}": x for n, x in (source or {}).items()})
+            for n, x in files.items():
+                with open(os.path.join(r, n), "w") as f:
+                    f.write(x)
+            p = subprocess.run(["bash", "-c", self.FAKE, "fake", r, HERE, fn], capture_output=True, text=True, env=dict(os.environ, **env))
+            self.assertEqual(p.stderr, "")
+            out = []
+            for n in ("report.txt", "calls"):
+                with open(os.path.join(r, n)) as f:
+                    out.append(f.read().splitlines())
+            logs = {}
+            for n in os.listdir(os.path.join(r, "logs")):
+                with open(os.path.join(r, "logs", n)) as f:
+                    logs[n] = f.read()
+            return out[0], out[1], logs
+
+    BOTH = ["ssh STATE", "reboot OTHER", "ssh STATE", "reboot OTHER", "ssh STATE"]
+
+    def test_source(self):
+        st = {s: self.state(s) for s in "AB"}
+        rep, calls, logs = self.fake("steamos_source", st)
+        self.assertEqual(rep[-1], "rc 0 fails 0", rep)
+        self.assertRegex(rep[0], r"^PASS steamos: the source booted its default slot B \(20261023\.100 3\.9\.5 steamdeck\), A \(.*\) by --reboot-other and B again")
+        self.assertEqual(calls, self.BOTH)
+        self.assertEqual(logs["source-steamos-slots.txt"], "B\nA\n")
+        self.assertEqual((logs["source-steamos-A.txt"], logs["source-steamos-B.txt"]), (st["A"], st["B"]))
+        for env in ({"IGNORE_OTHER": "1"}, {"NO_BOOT": "1"}):
+            rep, _, logs = self.fake("steamos_source", st, **env)
+            self.assertEqual(rep[-1], "rc 1 fails 1", rep)
+            self.assertNotIn("source-steamos-slots.txt", logs)
+
+    def test_verify(self):
+        st = {s: self.state(s) for s in "AB"}
+        src = {"source-steamos-A.txt": st["A"], "source-steamos-B.txt": st["B"], "source-steamos-slots.txt": "B\nA\n",
+               "source-bootstate.txt": "running\n", "source-steamos-other-bootstate.txt": "running\n"}
+        rep, calls, _ = self.fake("steamos_verify", st, src)
+        self.assertEqual(rep[-1], "rc 0 fails 0", rep)
+        self.assertEqual([x.split(" is the source's")[0] for x in rep if "restored" in x],
+                         ["PASS steamos: the restored default boot of slot B", "PASS steamos: the restored --reboot-other boot of slot A",
+                          "PASS steamos: the restored --reboot-other boot back of slot B"])
+        self.assertEqual(calls, self.BOTH)
+        rep, _, _ = self.fake("steamos_verify", dict(st, A=self.state("A", ro="false")), src)
+        self.assertEqual(rep[-1], "rc 0 fails 1", rep)
+        self.assertRegex(rep[1], r"^FAIL steamos: the restored --reboot-other boot of slot A isn't the source's: DIFF .*ro")
+        rep, _, _ = self.fake("steamos_verify", st, dict(src, **{"source-steamos-other-bootstate.txt": "degraded\nx.service failed\n"}))
+        self.assertEqual(rep[-1], "rc 0 fails 0", rep)
+        rep, _, _ = self.fake("steamos_verify", st, src, IGNORE_OTHER="1")
+        self.assertRegex(rep[1], r"^FAIL .*this-image says B, not A")
+        rep, _, _ = self.fake("steamos_verify", st, src, NO_BOOT="1")
+        self.assertRegex(rep[1], r"^FAIL steamos: restored: slot A boots by --reboot-other \(no SSH")
+
+    def test_the_dispatch(self):
+        with open(os.path.join(HERE, "ht1.sh")) as f:
+            s = f.read()
+        for want in ("then echo steamos; else echo plain; fi') in", "        steamos) steamos_source || { vm_down \"$gkey\"; return; } ;;",
+                     '    steamos_origins "$SRC_MP" source "$R/dumps/src.json"', '        steamos_origins "$DST_MP" restored',
+                     "    ! steamos_is || steamos_verify", "    rm -f \"$R/logs/source-steamos\"*"):
+            self.assertEqual(s.count(want), 1, want)
+        # The records are made while the trees are mounted.
+        self.assertLess(s.index('steamos_origins "$SRC_MP"'), s.index('"$T/vm-umount" "$SRC_MP"', s.index('steamos_origins "$SRC_MP"')))
+        self.assertIn('"$T/vm-umount" "$DST_MP"', s[s.index('steamos_origins "$DST_MP"'):s.rindex('if python3 "$HERE/judge.py" fs ')])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

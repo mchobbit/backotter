@@ -35,6 +35,35 @@ const CONFIG: &str = "/persistent/ostree/data";
 const OVERLAY: &str = "/persistent/overlay/data";
 const PARENT: &str = "checkout/usr/share/deepin-immutable-ctl/state/ostree-parent";
 
+const WRITABLE: &str = "/etc/deepin-immutable-ctl/writable.json";
+
+/// deepin-immutable-writable's file as run 7 had it (state-later.log), no
+/// newline at its end, with the switches as given.
+fn writable_json(enable: bool, booted: bool) -> String {
+    format!(
+        r#"{{
+    "version": 5,
+    "conf": {{
+        "enable": {enable},
+        "booted": {booted},
+        "whitelist": [],
+        "overlayDirs": [],
+        "overlayAllDirs": true,
+        "clearAfterReboot": true,
+        "cleanData": false
+    }}
+}}"#
+    )
+}
+
+/// A deployment's `config` with run 7's lines: SETS (the layers), then what
+/// every one has.
+fn config(sets: &str) -> String {
+    format!(
+        "{sets}replace=\ntime=1797229820\nsystem_version=deepin-V25-25.3.0-100.100\nopt_shared_across_deploys=true\nsupport_redirect_dir=true\n"
+    )
+}
+
 /// `ext::sample`'s ext4 with LABEL and UUID's first byte FIRST.
 fn ext4(label: &str, first: u8) -> Vec<u8> {
     let mut i = ext::sample::image(0x4 | 0x1000, 0x2 | 0x40 | 0x80 | 0x200, 0x1 | 0x400, label);
@@ -92,8 +121,11 @@ fn grub_cfg() -> String {
             "Rollback to Deepin 25 Community (2026/12/13 22:14:40)",
             &back
         ),
-        entry("Deepin 25 Community, with Linux", "/boot"),
-        entry("Rollback to Deepin 25 Community, with Linux", &back),
+        entry(&format!("Deepin 25 Community, with Linux {KV}"), "/boot"),
+        entry(
+            &format!("Rollback to Deepin 25 Community, with Linux {KV} (2026/12/13 22:14:40)"),
+            &back,
+        ),
     )
 }
 
@@ -105,11 +137,13 @@ fn on_disk(t: &Tree) {
         .file(&format!("{CONFIG}/status.list"), format!("{ID0}\n{ID1}\n"))
         .file(
             &format!("{CONFIG}/{ID0}/config"),
-            format!("upper={LAYER}\nlower=default\n"),
+            config(&format!("upper={LAYER}\nlower=default\n")),
         )
         .file(
             &format!("{CONFIG}/{ID1}/config"),
-            format!("upper={UNMADE}\nlower=none\nopt_upper={LAYER}\nopt_lower=default:{ID0}\n"),
+            config(&format!(
+                "upper={UNMADE}\nlower=default\nopt_upper={LAYER}\nopt_lower=default:{ID0}\n"
+            )),
         )
         .symlink("/boot/boot", ".")
         .file("/boot/grub/grub.cfg", grub_cfg())
@@ -128,9 +162,17 @@ fn on_disk(t: &Tree) {
     }
     for d in crate::deepin::OVERLAID {
         t.dir(&format!("{OVERLAY}/{ID0}/{d}-upper"))
+            .dir(&format!("{OVERLAY}/{ID0}/{d}-work"))
             .dir(&format!("{OVERLAY}/layer-{LAYER}/{d}"));
     }
-    for dir in ["/boot".to_string(), format!("/boot/immutable/{ID1}")] {
+    // All a rollback deployment has of its own until its first boot.
+    t.dir(&format!("{OVERLAY}/{ID1}/var-upper"));
+    // Each deployment's copy; the default one's entry boots /boot's own.
+    for dir in [
+        "/boot".to_string(),
+        format!("/boot/immutable/{ID0}"),
+        format!("/boot/immutable/{ID1}"),
+    ] {
         t.file(&format!("{dir}/vmlinuz-{KV}"), vec![b'k'; 19])
             .file(&format!("{dir}/initrd.img-{KV}"), vec![b'i'; 24]);
     }
@@ -138,7 +180,7 @@ fn on_disk(t: &Tree) {
 
 fn fstab() -> String {
     format!(
-        "# /dev/mapper/vg1797195891-Roota LABEL=Roota\nUUID={ROOTA} / ext4 rw,relatime,x-systemd.device-timeout=0 0 1\n\n# /dev/mapper/vg1797195891-_dde_data LABEL=_dde_data\nUUID={DATA} /persistent ext4 rw,relatime,x-systemd.device-timeout=0 0 2\n\n# LABEL=Boot\nUUID={BOOT} /boot ext4 rw,relatime 0 2\n\n# LABEL=EFI\nUUID=89CF-0F4A /boot/efi vfat rw,relatime,fmask=0022,dmask=0022,codepage=437,iocharset=iso8859-1,shortname=mixed,errors=remount-ro,noauto,x-systemd.automount 0 2\n\nUUID={SWAP} none swap defaults,pri=-2,x-systemd.device-timeout=0 0 0\n\n/persistent/home /home none defaults,bind 0 0\n/persistent/root /root none defaults,bind 0 0\n"
+        "# /etc/fstab: static file system information.\n#\n# <file system> <mount point>   <type>  <options>       <dump>  <pass>\n# /dev/mapper/vg1797195891-Roota LABEL=Roota\nUUID={ROOTA}\t/         \text4      \trw,relatime,x-systemd.device-timeout=0\t0 1\n\n# /dev/mapper/vg1797195891-_dde_data LABEL=_dde_data\nUUID={DATA}\t/persistent\text4      \trw,relatime,x-systemd.device-timeout=0\t0 2\n\n# /dev/nvme0n1p2 LABEL=Boot\nUUID={BOOT}\t/boot     \text4      \trw,relatime\t0 2\n\n# /dev/nvme0n1p1 LABEL=EFI\nUUID=89CF-0F4A      \t/boot/efi \tvfat      \trw,relatime,fmask=0022,dmask=0022,codepage=437,iocharset=iso8859-1,shortname=mixed,errors=remount-ro,noauto,x-systemd.automount\t0 2\n\nUUID={SWAP}\tnone      \tswap      \tdefaults,pri=-2,x-systemd.device-timeout=0\t0 0\n\n/persistent/home /home none defaults,bind 0 0\n/persistent/root /root none defaults,bind 0 0\n"
     )
 }
 
@@ -198,7 +240,7 @@ fn deepin_tree(enc: bool) -> Tree {
             )
             .file("/sys/block/dm-0/slaves/nvme0n1p3", "")
             .symlink("/dev/mapper/luks_crypt0", "../dm-0")
-            .file("/etc/crypttab", format!("luks_crypt0 UUID={LUKS_UUID}  none luks,initramfs,keyscript=/lib/usec-crypt-kit/usec-askpass\n"));
+            .file("/etc/crypttab", format!("# <target name>\t<source device>\t\t<key file>\t<options>\nluks_crypt0 UUID={LUKS_UUID}  none luks,initramfs,keyscript=/lib/usec-crypt-kit/usec-askpass\n"));
         for (i, (lv, id, image)) in [
             ("SWAP", "sw4p00", misc::sample::swap(16, "SWAP")),
             ("Roota", "r00t4a", ext4("Roota", 0xdb)),
@@ -275,7 +317,8 @@ fn deepin_tree(enc: bool) -> Tree {
         .file("/run/ostree-booted", "")
         .file("/ostree/repo/config", "[core]\nrepo_version=1\nmode=bare\n")
         .file(crate::deepin::PERSISTENT_CONF, format!("PERSISTENT=UUID={DATA}\n"))
-        .file("/etc/deepin-immutable-ctl/writable.json", "{\"enable\":false,\"booted\":false,\"whitelist\":[],\"cleanData\":false,\"clearAfterReboot\":false}\n")
+        .file("/run/deepin-immutable-booted-status.list", format!("{ID0}\n{ID1}\n"))
+        .file(WRITABLE, writable_json(false, false))
         .file("/usr/sbin/update-initramfs", "#!/bin/sh\n")
         .file("/usr/sbin/update-grub", "#!/bin/sh\n")
         .file("/usr/lib/dpkg/var/status", "Package: grub-efi-amd64\nStatus: install ok installed\nArchitecture: amd64\nVersion: 2.12-1deepin\n\nPackage: initramfs-tools\nStatus: install ok installed\nArchitecture: all\nVersion: 0.142\n\n")
@@ -402,8 +445,9 @@ fn deepin_dump_reads_its_deployments() {
         assert_eq!(arr(&dep[0], &["layers"]).len(), 6);
         assert_eq!(s(&dep[1], &["base"]), format!("{BASE}.2"));
         assert_eq!(dep[1].get("booted"), Some(&Value::Bool(false)));
-        // Its own layer isn't made yet; /opt's are the other's.
+        // Its own layer and uppers aren't made yet; /opt's are the other's.
         assert_eq!(s(&dep[1], &["upper"]), UNMADE);
+        assert_eq!(s(&dep[1], &["lower"]), "default");
         assert_eq!(
             arr(&dep[1], &["layers"])
                 .iter()
@@ -456,17 +500,36 @@ fn deepin_dump_refuses_unfinished_changes() {
             );
         }),
         ("writable at the next boot", "has \"enable\": true", |t| {
-            t.file(
-                "/etc/deepin-immutable-ctl/writable.json",
-                "{\"enable\":true,\"booted\":false}",
-            );
+            t.file(WRITABLE, writable_json(true, false));
         }),
         ("writable now", "has \"booted\": true", |t| {
-            t.file(
-                "/etc/deepin-immutable-ctl/writable.json",
-                "{\"enable\":false,\"booted\":true}",
-            );
+            t.file(WRITABLE, writable_json(false, true));
         }),
+        (
+            "writable, the switches at the top level",
+            "has \"enable\": true",
+            |t| {
+                t.file(WRITABLE, "{\"enable\":true,\"booted\":false}");
+            },
+        ),
+        ("writable.json cut short", "writable.json isn't JSON", |t| {
+            t.file(WRITABLE, &writable_json(false, false)[..60]);
+        }),
+        (
+            "writable.json of another shape",
+            "writable.json has no \"enable\" that is true or false",
+            |t| {
+                t.file(WRITABLE, "{\"version\":6,\"conf\":{}}");
+            },
+        ),
+        (
+            "writable.json unreadable",
+            "writable.json can't be read",
+            |t| {
+                std::fs::remove_file(t.p(WRITABLE)).unwrap();
+                t.dir(WRITABLE);
+            },
+        ),
         (
             "writable, by its marker",
             "deepin-immutable-writable/booted is there",
@@ -519,6 +582,9 @@ fn deepin_dump_refuses_unfinished_changes() {
         crate::report::build(&sys, os.as_ref(), "2026-12-14T00:00:00Z")
     };
     assert_eq!(crate::deepin::refusal(&dump(&t)), None);
+    // No writable.json: none was ever set.
+    std::fs::remove_file(t.p(WRITABLE)).unwrap();
+    assert_eq!(crate::deepin::refusal(&dump(&t)), None);
     drop(t);
     for (what, want, change) in cases {
         let t = deepin_tree(false);
@@ -545,9 +611,11 @@ fn deepin_dump_refuses_unfinished_changes() {
 #[test]
 fn deepin_rollback_boot_is_said() {
     let t = deepin_tree(false);
-    // Its boot has made its layer.
-    for d in crate::deepin::OVERLAID {
-        t.dir(&format!("{OVERLAY}/layer-{UNMADE}/{d}"));
+    // Its boot has made its layer and uppers, with no opt: /opt's are the
+    // default deployment's (run 7's state-rollback.log).
+    for d in ["usr", "etc"] {
+        t.dir(&format!("{OVERLAY}/layer-{UNMADE}/{d}"))
+            .dir(&format!("{OVERLAY}/{ID1}/{d}-upper"));
     }
     t.file(
         "/proc/cmdline",
@@ -565,6 +633,20 @@ fn deepin_rollback_boot_is_said() {
     assert_eq!(
         v.at(&["boot", "deepin", "deployments", "1", "booted"]),
         Some(&Value::Bool(true))
+    );
+    assert_eq!(
+        arr(&v, &["boot", "deepin", "deployments", "1", "layers"])
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>(),
+        [
+            format!("{OVERLAY}/layer-{UNMADE}/usr"),
+            format!("{OVERLAY}/{ID1}/usr-upper"),
+            format!("{OVERLAY}/layer-{UNMADE}/etc"),
+            format!("{OVERLAY}/{ID1}/etc-upper"),
+            format!("{OVERLAY}/layer-{LAYER}/opt"),
+            format!("{OVERLAY}/{ID0}/opt-upper"),
+        ]
     );
 }
 

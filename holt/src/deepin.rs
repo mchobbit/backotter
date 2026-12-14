@@ -55,8 +55,12 @@ pub const BASES: &str = "/ostree/deploy/deepin/deploy";
 const OSTREE_PARENT: &str = "usr/share/deepin-immutable-ctl/state/ostree-parent";
 /// What the initramfs finds `/persistent` by (`PERSISTENT=UUID=...`).
 pub const PERSISTENT_CONF: &str = "/usr/share/initramfs-tools/conf.d/persistent_uuid.conf";
-/// deepin-immutable-writable's state: `enable` (the next boot) and `booted`.
+/// deepin-immutable-writable's state, its switches (`SWITCHES`) under `conf`
+/// (`{"version": 5, "conf": {"enable": false, "booted": false, ...}}`, QEMU
+/// run 7).
 const WRITABLE: &str = "/etc/deepin-immutable-ctl/writable.json";
+/// `WRITABLE`'s switches: writable from the next boot on, and in this one.
+const SWITCHES: [&str; 2] = ["enable", "booted"];
 /// status.list as it was when the running system started, which deepin's
 /// initramfs copies there at each start.
 const BOOTED_LIST: &str = "/run/deepin-immutable-booted-status.list";
@@ -316,14 +320,32 @@ fn writable(sys: &Sys) -> Option<String> {
     if sys.exists(WRITABLE_RUNNING) {
         return Some(format!("{WRITABLE_RUNNING} is there"));
     }
-    let t = sys.read(WRITABLE)?;
-    let Ok(v) = crate::json::parse(&t) else {
+    if !sys.exists(WRITABLE) {
+        return None;
+    }
+    let Some(t) = sys.read(WRITABLE) else {
+        return Some(format!("{WRITABLE} can't be read, so it can't be told"));
+    };
+    writable_json(&t)
+}
+
+/// What `WRITABLE`'s text T has on, or why that can't be told: each switch is
+/// looked for under `conf`, and beside it too, and one that is in neither
+/// place as a true or false is never taken for off.
+fn writable_json(t: &str) -> Option<String> {
+    let Ok(v) = crate::json::parse(t) else {
         return Some(format!("{WRITABLE} isn't JSON, so it can't be told"));
     };
-    ["enable", "booted"]
+    let has = |k: &str, on: bool| {
+        [v.get("conf").and_then(|c| c.get(k)), v.get(k)].contains(&Some(&Value::Bool(on)))
+    };
+    if let Some(k) = SWITCHES.iter().find(|k| has(k, true)) {
+        return Some(format!("{WRITABLE} has \"{k}\": true"));
+    }
+    SWITCHES
         .iter()
-        .find(|k| v.get(k) == Some(&Value::Bool(true)))
-        .map(|k| format!("{WRITABLE} has \"{k}\": true"))
+        .find(|k| !has(k, false))
+        .map(|k| format!("{WRITABLE} has no \"{k}\" that is true or false, so it can't be told"))
 }
 
 /// deepin's part of the dump, when this is deepin.  SOURCES are the generic
@@ -583,6 +605,40 @@ mod tests {
         assert_eq!(setting(c, "lower").as_deref(), Some("default"));
         assert_eq!(setting(c, "opt_upper"), None);
         assert_eq!(setting(c, "opt_lower"), None);
+    }
+
+    /// `writable.json`: run 7's shape, the same switches at the top level,
+    /// and what tells nothing, which is never "off".
+    #[test]
+    fn writable_switches() {
+        let json = |enable: &str, booted: &str| {
+            format!(
+                "{{\n    \"version\": 5,\n    \"conf\": {{\n        \"enable\": {enable},\n        \"booted\": {booted},\n        \"whitelist\": []\n    }}\n}}"
+            )
+        };
+        assert_eq!(writable_json(&json("false", "false")), None);
+        assert_eq!(writable_json("{\"enable\":false,\"booted\":false}"), None);
+        for (t, want) in [
+            (json("true", "false"), "has \"enable\": true"),
+            (json("false", "true"), "has \"booted\": true"),
+            (
+                "{\"enable\":true,\"booted\":false}".into(),
+                "has \"enable\": true",
+            ),
+            (
+                "{\"enable\":true,\"conf\":{\"enable\":false,\"booted\":false}}".into(),
+                "has \"enable\": true",
+            ),
+            (json("\"true\"", "false"), "has no \"enable\""),
+            (json("false", "null"), "has no \"booted\""),
+            ("{\"version\":5,\"conf\":null}".into(), "has no \"enable\""),
+            ("[]".into(), "has no \"enable\""),
+            (String::new(), "isn't JSON"),
+            (json("false", "false")[..60].into(), "isn't JSON"),
+        ] {
+            let e = writable_json(&t).unwrap_or_else(|| panic!("{t}: not told"));
+            assert!(e.contains(want), "{t}: {e}");
+        }
     }
 
     #[test]

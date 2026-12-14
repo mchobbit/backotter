@@ -7749,3 +7749,335 @@ fn luks2_open_gives_back_persistent_flags() {
     assert_eq!(text(b.stage(Stage::Assemble)), before);
     assert!(before.contains("cryptsetup open "), "{before}");
 }
+
+/// The corpus's NAME layout as a value.
+fn corpus_value(name: &str) -> Value {
+    let p = format!(
+        "{}/tests/corpus/{name}/src.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    crate::json::parse(&std::fs::read_to_string(p).unwrap()).unwrap()
+}
+
+/// V's member at PATH (keys and array indices).
+fn at_mut<'a>(v: &'a mut Value, path: &[&str]) -> &'a mut Value {
+    path.iter().fold(v, |v, k| match k.parse::<usize>() {
+        Ok(i) => &mut v.as_array_mut().unwrap()[i],
+        Err(_) => v.get_mut(k).unwrap_or_else(|| panic!("no {k}")),
+    })
+}
+
+/// Adds to V's disks a copy of the disk FROM, named TO.
+fn add_disk_like(v: &mut Value, from: &str, to: &str) {
+    let disks = at_mut(v, &["storage", "disks"]).as_array_mut().unwrap();
+    let d = disks
+        .iter()
+        .find(|d| d.get("name").and_then(Value::as_str) == Some(from))
+        .unwrap();
+    let copy = crate::json::parse(&d.compact().replace(from, to)).unwrap();
+    disks.push(copy);
+}
+
+/// A hot spare is one of the devices `mdadm --create` is given, so it must
+/// be counted (--spare-devices): mdadm otherwise refuses ("You have listed
+/// more devices (5) than are in the array(4)!"), after the partition stage
+/// has wiped the disks.
+#[test]
+fn md_create_counts_a_hot_spare() {
+    let mut v = corpus_value("ubuntu26-raid");
+    add_disk_like(&mut v, "vdd", "vde");
+    let md = at_mut(&mut v, &["storage", "md_arrays", "0"]);
+    at_mut(md, &["slaves"])
+        .as_array_mut()
+        .unwrap()
+        .push("vde2".into());
+    at_mut(md, &["md", "members"]).as_array_mut().unwrap().push(
+        crate::json::parse(r#"{"device": "vde2", "slot": "none", "state": "spare"}"#).unwrap(),
+    );
+    let b = zfsmirror_built(
+        &v.compact(),
+        &[
+            ("vda", "vda"),
+            ("vdb", "vdb"),
+            ("vdc", "vdc"),
+            ("vdd", "vdd"),
+            ("vde", "vde"),
+        ],
+    );
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let a = &b
+        .stage(Stage::Assemble)
+        .iter()
+        .find(|c| {
+            c.argv
+                .starts_with(&["mdadm".to_string(), "--create".to_string()])
+        })
+        .expect("an mdadm --create")
+        .argv;
+    let count = |k: &str| {
+        a.iter()
+            .find_map(|x| x.strip_prefix(k))
+            .map_or(0, |n| n.parse::<usize>().unwrap())
+    };
+    let (raid, spare) = (count("--raid-devices="), count("--spare-devices="));
+    // After "mdadm --create NODE": the options, then the devices.
+    let devices: Vec<&String> = a[3..].iter().filter(|x| !x.starts_with("--")).collect();
+    assert!(
+        devices.iter().any(|d| *d == "/dev/vde2"),
+        "the spare: {a:?}"
+    );
+    assert_eq!(
+        devices.len(),
+        raid + spare,
+        "mdadm is given {} devices for --raid-devices={raid} and --spare-devices={spare}: {a:?}",
+        devices.len()
+    );
+    assert_eq!((raid, spare), (4, 1), "{a:?}");
+}
+
+/// The vdevs that `zpool create`, and any `zpool add` after it, make of
+/// POOL, as zpool(8) reads their words: every device after `mirror` or
+/// `raidzN` is that group's until the next keyword.  Each (class, kind,
+/// devices), sorted.
+fn pool_topology(cmds: &[Cmd], pool: &str) -> Vec<(String, String, Vec<String>)> {
+    let mut out: Vec<(String, String, Vec<String>)> = Vec::new();
+    for c in cmds {
+        let a: Vec<&str> = c.argv.iter().map(String::as_str).collect();
+        if !matches!(a.as_slice(), ["zpool", "create" | "add", ..]) {
+            continue;
+        }
+        let mut i = 2;
+        while a[i].starts_with('-') {
+            i += if matches!(a[i], "-o" | "-O" | "-t" | "-R" | "-m") {
+                2
+            } else {
+                1
+            };
+        }
+        assert_eq!(a[i], pool, "{a:?}");
+        let (mut class, mut group) = ("data", false);
+        for &w in &a[i + 1..] {
+            match w {
+                "log" | "cache" | "spare" => (class, group) = (w, false),
+                "mirror" | "raidz1" | "raidz2" | "raidz3" => {
+                    out.push((class.into(), w.into(), Vec::new()));
+                    group = true;
+                }
+                dev if group => out.last_mut().unwrap().2.push(dev.into()),
+                dev => out.push((class.into(), "disk".into(), vec![dev.into()])),
+            }
+        }
+    }
+    out.iter_mut().for_each(|v| v.2.sort());
+    out.sort();
+    out
+}
+
+/// `zpool create tank mirror a b; zpool add -f tank c` is a mirror and a
+/// stripe.  A bare path after `mirror a b` is a third member of the mirror,
+/// so a single disk after a group (in zpool status's order) can't just be
+/// appended to the create's words: likewise after raidz, and in logs.
+#[test]
+fn a_single_disk_beside_a_group_stays_its_own_vdev() {
+    let disk = |d: &str| {
+        format!(r#""/dev/{d}3": {{"name": "/dev/{d}3", "vdev_type": "disk", "path": "/dev/{d}3"}}"#)
+    };
+    let group = |name: &str, ty: &str, disks: &[&str]| {
+        let kids: Vec<String> = disks.iter().map(|d| disk(d)).collect();
+        format!(
+            r#""{name}": {{"name": "{name}", "vdev_type": "{ty}", "vdevs": {{{}}}}}"#,
+            kids.join(", ")
+        )
+    };
+    let vdev = |class: &str, kind: &str, disks: &[&str]| {
+        (
+            class.to_string(),
+            kind.to_string(),
+            disks
+                .iter()
+                .map(|d| format!("/dev/{d}3"))
+                .collect::<Vec<_>>(),
+        )
+    };
+    // (the shape, the root's vdevs, the logs, what the source has)
+    let shapes = [
+        (
+            "mirror + disk",
+            format!(
+                "{}, {}",
+                group("mirror-0", "mirror", &["vda", "vdb"]),
+                disk("vdc")
+            ),
+            None,
+            vec![
+                vdev("data", "disk", &["vdc"]),
+                vdev("data", "mirror", &["vda", "vdb"]),
+            ],
+        ),
+        (
+            "raidz1 + disk",
+            format!(
+                "{}, {}",
+                group("raidz1-0", "raidz", &["vda", "vdb", "vdc"]),
+                disk("vdd")
+            ),
+            None,
+            vec![
+                vdev("data", "disk", &["vdd"]),
+                vdev("data", "raidz1", &["vda", "vdb", "vdc"]),
+            ],
+        ),
+        (
+            "disk, log mirror + log disk",
+            disk("vda"),
+            Some(format!(
+                "{}, {}",
+                group("mirror-1", "mirror", &["vdb", "vdc"]),
+                disk("vdd")
+            )),
+            vec![
+                vdev("data", "disk", &["vda"]),
+                vdev("log", "disk", &["vdd"]),
+                vdev("log", "mirror", &["vdb", "vdc"]),
+            ],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (what, root, logs, want) in shapes {
+        let mut v = corpus_value("proxmox9-mirror");
+        add_disk_like(&mut v, "vdb", "vdc");
+        add_disk_like(&mut v, "vdb", "vdd");
+        let pool = at_mut(
+            &mut v,
+            &["storage", "zfs", "tools", "imported_pools", "0", "vdevs"],
+        );
+        *at_mut(pool, &["vdevs", "rpool", "vdevs"]) =
+            crate::json::parse(&format!("{{{root}}}")).unwrap();
+        if let Some(l) = logs {
+            *at_mut(pool, &["logs"]) = crate::json::parse(&format!("{{{l}}}")).unwrap();
+        }
+        let b = zfsmirror_built(
+            &v.compact(),
+            &[
+                ("vda", "vda"),
+                ("vdb", "vdb"),
+                ("vdc", "vdc"),
+                ("vdd", "vdd"),
+            ],
+        );
+        assert!(b.problems.is_empty(), "{what}: {:?}", b.problems);
+        let got = pool_topology(b.stage(Stage::Assemble), "rpool");
+        if got != want {
+            wrong.push(format!("{what}: made as {got:?}, the source has {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A sparse zvol (`zfs create -s -V`, Proxmox's thin provisioning) has no
+/// refreservation set, so the dump records none; `zfs create -V` without -s
+/// reserves the whole volume.  It must be made with -s, or with
+/// refreservation=none.
+#[test]
+fn a_sparse_zvol_is_made_sparse() {
+    let create = |v: &Value| {
+        let b = built_from(&v.compact(), &[]);
+        b.stage(Stage::Assemble)
+            .iter()
+            .chain(b.stage(Stage::Format))
+            .find(|c| {
+                c.argv
+                    .starts_with(&["zfs".to_string(), "create".to_string()])
+                    && c.argv
+                        .last()
+                        .is_some_and(|d| d == "rpool/data/vm-100-disk-0")
+            })
+            .expect("the zvol's zfs create")
+            .argv
+            .clone()
+    };
+    // As dumped, a thick one: its reservation is replayed.
+    let mut v = corpus_value("proxmox9");
+    let thick = create(&v);
+    assert!(
+        thick.contains(&"refreservation=70254592".to_string()),
+        "{thick:?}"
+    );
+    // The same volume made sparse: `zfs get -s local,received` lists no
+    // refreservation for it.
+    let vol = at_mut(&mut v, &["storage", "zfs", "tools", "datasets"])
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|d| d.get("name").and_then(Value::as_str) == Some("rpool/data/vm-100-disk-0"))
+        .unwrap();
+    let Value::Obj(props) = at_mut(vol, &["properties"]) else {
+        panic!("no properties");
+    };
+    props.retain(|(k, _)| k != "refreservation");
+    let sparse = create(&v);
+    assert!(
+        sparse
+            .iter()
+            .any(|a| a == "-s" || a == "refreservation=none"),
+        "a sparse zvol is made thick (no -s, no refreservation=none): {sparse:?}"
+    );
+}
+
+/// btrfs numbers subvolumes in the order they are made, so a gap in the
+/// source's IDs is burnt with placeholders.  Past 4096 none are made: each
+/// subvolume after such a gap gets another ID than the source's, which a
+/// plan must at least say.
+#[test]
+fn btrfs_ids_after_a_long_gap_are_kept_or_said_not_to_be() {
+    let subs: [(u64, &str); 4] = [
+        (256, "@rootfs"),
+        (5000, "@swap"),
+        (5001, "@images"),
+        (5003, "@libvirt"),
+    ];
+    let list: Vec<String> = subs
+        .iter()
+        .map(|(id, p)| {
+            format!(r#"{{"id": {id}, "top_level": 5, "path": "<FS_TREE>/{p}", "readonly": false}}"#)
+        })
+        .collect();
+    let one = r#""subvolumes": [{"id": 256, "top_level": 5, "path": "<FS_TREE>/@rootfs", "readonly": false, "properties": {"compression": "zstd"}}],"#;
+    let j = sample::bios_mbr().replace(one, &format!(r#""subvolumes": [{}],"#, list.join(", ")));
+    assert_ne!(j, sample::bios_mbr());
+    let b = built_from(&j, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    // btrfs gives each subvolume made the next ID, from 256 up.
+    let top = format!("{RUN_DIR}/btrfs/b7b7b7b7-0000-4000-8000-000000000003/");
+    let mut next = 256u64;
+    let mut made: Vec<(String, u64)> = Vec::new();
+    for c in b.stage(Stage::Format) {
+        let a: Vec<&str> = c.argv.iter().map(String::as_str).collect();
+        if let ["btrfs", "subvolume", "create" | "snapshot", .., path] = a.as_slice() {
+            if let Some(p) = path.strip_prefix(&top) {
+                made.push((p.to_string(), next));
+            }
+            next += 1;
+        }
+    }
+    let mut wrong = Vec::new();
+    for (id, path) in subs {
+        let got = made
+            .iter()
+            .find(|(p, _)| p == path)
+            .unwrap_or_else(|| panic!("{path} isn't made: {made:?}"))
+            .1;
+        let said = b.problems.iter().chain(&b.notes).any(|t| {
+            t.contains(path)
+                || t.contains(&id.to_string())
+                || t.contains("subvolume ID")
+                || t.contains("subvolid")
+        });
+        if got != id && !said {
+            wrong.push(format!(
+                "{path}: source ID {id}, made as {got}, with no problem or note"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}\nnotes: {:?}", b.notes);
+}

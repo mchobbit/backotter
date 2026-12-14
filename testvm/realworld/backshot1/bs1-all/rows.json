@@ -1716,30 +1716,44 @@
   {
    "id": "bs-sparky",
    "os": "SparkyLinux 8.4 Xfce",
-   "stack": "Calamares replay, LUKS1 ext4, GRUB cryptodisk; family A",
+   "stack": "Calamares replay: 300M ESP at /boot/efi, LUKS1 ext4 / with /boot inside, GRUB cryptodisk, initramfs-tools with a key file in the image; family A",
    "kind": "bootstrap",
    "bootstrap": {
     "script": "sparky-bootstrap.sh",
-    "args": [],
-    "inputs": [],
-    "ok": "",
+    "args": [
+     "{SERIAL}",
+     "{INPUT:sparkylinux-8.4-x86_64-xfce.iso}",
+     "{KEYS}",
+     "{HOST}"
+    ],
+    "inputs": [
+     {
+      "name": "sparkylinux-8.4-x86_64-xfce.iso",
+      "dirs": [
+       "/bkoscratch/rebuild-inputs/sparky-8.4"
+      ]
+     }
+    ],
+    "ok": "BKO-SPARKY-INSTALL-OK",
     "limit_min": 90
    },
    "origin_serial": null,
    "lane": "g3",
    "attended": true,
    "unlock": "attended",
-   "extra_checks": [],
-   "est_min": 0,
-   "notes": "",
-   "mode": "cycle",
+   "extra_checks": [
+    "luks-uuid"
+   ],
+   "est_min": 31,
+   "notes": "Passed on the A100 (S7XMNF0Y787118) on 2026-12-14: run sparky-8.4-20261214-110145 on the REST server (187,458 files compared, 0 unexpected); sparky.md, \"Real run\". Never on g3. The ISO is on Chopin and Cinqcent. Typed at every boot (GRUB), the install's first boot included. No B. At the merge the row goes up after bs-peppermint (a lane's attended rows run first). est., from that run: install 5 + 10 + R 8+8 (backup 4, restore 2, verify 2); typing waits not counted.",
+   "mode": "steps",
    "halves": [
     "I",
-    "R",
-    "B"
+    "R"
    ],
-   "first_boot_typed": false,
-   "waiting": "its OS branch os/sparky isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
+   "first_boot_typed": true,
+   "prompts": 1,
+   "waiting": "its OS branch os/sparky isn't merged into main: bko-holt (and BackShot1) support for it lives there; its gate's tests passed (2026-12-14), and the main machine drops this field at the merge"
   },
   {
    "id": "bs-xubuntu",

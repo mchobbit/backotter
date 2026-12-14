@@ -98,8 +98,9 @@ from one testbed (README, "The server on Bigfoot") will be slower with three.
   run so far).
 - **Bootstrap row, B,** where rows.json lists it: as the library row's B,
   with `--load-wipes`. It is "cheap" when it costs machine time only: every
-  bootstrap row whose restored boot needs nobody has B; the two family A
-  rows (pearOS, Peppermint), typed at every boot, don't.
+  bootstrap row whose restored boot needs nobody has B; the family A rows
+  (pearOS, Peppermint and, once merged, SparkyLinux), typed at every boot,
+  don't.
 - **After each A, R and B:** `entries` (the firmware's boot entries,
   counted) and `xcheck RUN ID...` (the row's `extra_checks`, below).
 - **Runs are named in full,** never by distro, as before; B's and R's names

@@ -1,17 +1,18 @@
 # deepin 25.3.0 on the Thinkpad: groundwork for BackShot1
 
-Status, 2026-12-13: the install-and-boot rehearsal in QEMU **PASSes** (run 5,
-`17677e2e`, on Chopin). Written: `testvm/realworld/deepin-bootstrap.sh` (the
+Status, 2026-12-14: the install-and-boot rehearsal in QEMU **PASSes** (run 6,
+`b6d24066`, on Chopin). Written: `testvm/realworld/deepin-bootstrap.sh` (the
 install), `testvm/realworld/deepin-bootstrap-qemu.sh` (its QEMU rehearsal) and
 `testvm/test2/tests/test_deepin_bootstrap.py` (its unit tests). bko-holt and
 BackShot1 are unchanged; the last section lists what they lack, so no backup
-or restore of deepin has been tried. The one install on real hardware (x13,
-2026-12-13) booted but is unusable, because the script passed its caller's
-umask on to deepin's installer; the fix is in the script and has not been run
-yet, in QEMU or on a machine ("x13, first install" below). Apart from what is marked as seen in QEMU, the findings below come
+or restore of deepin has been tried. The first install on real hardware (x13,
+2026-12-13) booted but was unusable, because the script passed its caller's
+umask on to deepin's installer. The fixed script passed run 6 and then
+reinstalled x13; that install has not been seen booted yet ("x13" below).
+Apart from what is marked as seen in QEMU or on x13, the findings below come
 from reading the ISO's files and deepin-installer's source.
 
-The five runs, all on 2026-12-13:
+The six runs, all on 2026-12-13:
 
 | run | commit | result |
 |---|---|---|
@@ -20,8 +21,9 @@ The five runs, all on 2026-12-13:
 | 3 | `19812a70` | stopped in `before_chroot/13_mount_persistent`: `modprobe overlay` found no modules for the rescue's kernel |
 | 4 | `bce6c21c` | installed, booted and unlocked; two checks failed on wrong expectations of the harness |
 | 5 | `17677e2e` | **PASS**: install (hooks 379 s), first boot and settled boot unlocked by typing (SSH at 35 s each), no failed unit on the settled boot, the untyped boot stays locked for 240 s |
+| 6 | `b6d24066` | **PASS**, with the script started under umask 077: the same boots as run 5, plus the directory modes, and dbus, NetworkManager, logind and the display manager active on both typed boots |
 
-Logs: chopin, `/bkoscratch/deepin-rehearse/r1-state` to `r5-state`.
+Logs: chopin, `/bkoscratch/deepin-rehearse/r1-state` to `r6-state`.
 
 ## The ISO
 
@@ -422,7 +424,7 @@ On the second, "settled" boot, after the installer's first boot work:
 
 The first install on real hardware (the laptop x13, `--luks`) ended with
 `BKO-DEEPIN-INSTALL-OK`. deepin booted and the typed passphrase unlocked the
-disk, but **the system is unusable and the install has not been redone**:
+disk, but **that system was unusable** (redone the same day, next section):
 dbus, systemd-resolved, systemd-timesyncd and polkit fail with "Failed to
 execute ...: Permission denied", logind and lightdm fail for want of dbus, so
 there is no network and no login screen, and `deepin-installer-extra.service`
@@ -439,7 +441,7 @@ mode of its upper dir, so `/usr` and `/etc` were closed to everyone but root.
 The rehearsal ran with the default umask, where all of these are 0755, and
 nothing in the script or the harness looked at the modes.
 
-**Fix** (unit-tested only):
+**Fix** (`b6d24066`; run 6 passed with it, and x13's reinstall used it):
 
 - The script sets umask 022 before anything else. Each secret it writes (the
   user's password on the drive and in the chroot's `/run`, the leak check's
@@ -454,8 +456,8 @@ nothing in the script or the harness looked at the modes.
   `var`, `ostree` and `overlay`, and for what is directly in `overlay/data`.
   They don't show the rest: that those are 0755 too rests on the comparison
   made when x13's disk was looked at, on the ISO's own modes and on the
-  installer's plain `mkdir -p`, so the next rehearsal has to confirm that the
-  check takes a good install. `/boot` and `/root` are 0700 on a good system too and are
+  installer's plain `mkdir -p`. Run 6 confirmed that the check takes a good
+  install. `/boot` and `/root` are 0700 on a good system too and are
   left out, as are the overlays' work dirs and the deployments' own top
   directories, whose modes run 5 didn't record (the rehearsal's facts now do).
 - It also runs `dbus-daemon --version` as uid 65534 in `/target`. That is the
@@ -483,6 +485,15 @@ What the script still passed on, or used itself, is now fixed too:
 Neither has a controlling terminal, and the installer's apt calls that
 install packages set `DEBIAN_FRONTEND=noninteractive`. Resource limits are
 left as the caller has them: nothing in either log points to one.
+
+## x13, reinstall, 2026-12-13
+
+With `b6d24066`, 21:23 to 21:28 UTC, after the user's OK for a second erase:
+exit 0, `BKO-HOOKS-OK` (189 s), `BKO-DEEPIN-INSTALL-OK`, deepin first in
+BootOrder. A separate read-only look at the disk showed 0755 on every
+directory that had been 0700. **Not verified yet: the booted system.** x13
+was rebooted into it at about 21:30 UTC and hadn't appeared on the network
+by 03:55 UTC on 2026-12-14; someone has to type the passphrase there.
 
 ## Unknowns that need a run
 

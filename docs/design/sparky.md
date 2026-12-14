@@ -319,6 +319,154 @@ boots:
 
 There is no drive-unlock boot: family A unlocks nothing from the drive.
 
+## The farm guest (sparky)
+
+`testvm/make-sparky.sh NAME ISO TEST_IMG WORK_DIR` builds the QEMU farm guest
+`sparky` from the bootstrap's own install, as `make-peppermint.sh` and
+`make-tuxedo.sh` build theirs (docs/design/peppermint.md and tuxedo.md, "The
+farm guest"). It runs the rehearsal above in its guest mode:
+`SPARKY_GUEST=NAME` and `SPARKY_GUEST_SETUP=FILE` (the farm's setup script).
+A rehearsal never sets them. Run with every outside tool stubbed, the script
+before and after the change makes the same 103 calls with the same words. The
+name has no version: osrel.rs takes every SparkyLinux 8.
+
+**Not built yet.**
+
+- **The install** goes onto a 32 GiB virtio disk (vda, serial BKOSPKTEST),
+  with the host name NAME. The fstab module's SSD test reads vda's rotational
+  flag, 1 on the farm, so fstab has no `/tmp` line there; the checks follow
+  the flag.
+- **The rescue boot keeps the rehearsal's firmware**, OVMF's Secure Boot build
+  with an empty store. Peppermint's and TUXEDO's guests install on
+  `OVMF_CODE_4M.fd` instead. Here that would give another system: that
+  firmware has no `SecureBoot` variable, so `securebootinstall` would do
+  nothing, and the guest would have no shim, no signed GRUB and no fwupd,
+  which the A100's install has.
+- **Every later boot is on `OVMF_CODE_4M.fd`** (vm-run `--no-secure-boot`'s),
+  on the rescue boot's variable store. Both builds use the one empty template,
+  `OVMF_VARS_4M.fd` (Debian's ovmf README: "with any OVMF_CODE image"). That a
+  store written by the one boots on the other is not yet seen here: the
+  guest's first boot shows it.
+- **The NVRAM entry.** That firmware has an EFI shell, into which
+  Peppermint's first build fell. Sparky has an entry of its own, so the store
+  is kept, as TUXEDO's is, and the rescue boot has one more check: BootOrder
+  starts with the entry for `\EFI\Sparky\shimx64.efi` (it did in the
+  rehearsal: `0002,0001,0000`).
+- **Its first boot** is the disk alone, the passphrase typed at GRUB by
+  console-boot.py, with the rehearsal's checks. **The setup script** then runs
+  in bs1-adopt's place:
+  - root and `tester` get one password (SHA-512), and
+    `/root/tester-password` goes;
+  - `console=tty0 console=ttyS0,115200n8` goes after the installer's
+    `GRUB_CMDLINE_LINUX_DEFAULT='quiet cryptdevice=... splash'`, then
+    update-grub. It stops if the file has not exactly one such line, if
+    `GRUB_ENABLE_CRYPTODISK=y` is gone or if grub.cfg has no `cryptomount`.
+
+  **GRUB's prompt needs no change of the system**: it is on OVMF's console,
+  which the serial port carries, as for Peppermint, pearOS and the
+  rehearsal. The kernel's words are for what follows. cryptroot asks on the
+  last `console=`, so a key file that no longer opened the volume would put
+  "Please unlock disk" in the serial log. That is where ht1.sh looks to tell
+  that the initramfs asked nothing; without the words that check could not
+  fail. Nothing else changes: lightdm's autologin, Xfce, Plymouth, GRUB's
+  terminal, the ESP and the NVRAM entry stay. There is no nodrive boot. The
+  run prints `INSTALLED`.
+- **The check boot** boots the guest as `vm-run-options` says, with
+  `--snapshot`, the passphrase typed at GRUB. Over SSH (`check-boot.txt`): no
+  failed unit, the host name, os-release, the command line, the LUKS1 `/` on
+  vda2 and the ESP on vda1, crypttab's one line and its key file opening the
+  volume, BootCurrent `\EFI\Sparky\shimx64.efi`, the ESP's files, ssh, the
+  passwords. The serial log must have ttyS0's `sparky login:` and no "Please
+  unlock disk". Then `uefi-vars.fd` must have an entry on a partition (ht1.sh's
+  `GV_ENTRY`), and the qcow2 snapshot `fresh-install` is taken.
+
+The guest dir holds what ht1.sh reads, `sparky.qcow2`, `uefi-vars.fd`,
+`console-passphrase`, `id_ed25519` and `vm-run-options`
+(`--uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOSPKTEST --memory 4096`),
+and `root-password`. On a failure `failed-<time>/` there keeps the logs,
+screenshots, facts, `vars.fd` and the keys (mode 600), and the disk stays.
+
+**The build** reserves `--reserve 8 12`, the rehearsal's figures: QEMU's
+8 GiB, and in `TMPDIR` the stick's copy and the fake mybig512 with the ISO
+(about 5 GiB); the disk is on `/bkoscratch`. The ISO is on Chopin and
+Cinqcent, the rescue image (the rehearsal's) on every host. From Bigfoot, in
+this worktree:
+
+```
+H=$(testvm/pick-host --reserve 13 4 --hosts cinqcent,chopin --needs rescuer-uefi --needs debs) &&
+  rsync -a --delete --exclude .git --exclude target ./ "$H":backotter-work/sparky-wt/ &&
+  ssh "$H" 'mkdir -p /bkoscratch/sparky-wt/vms && cd ~/backotter-work &&
+    WEAR_TAG=sparky:guest setsid -f ./cmp-run.sh --reserve 8 12 env TMPDIR=/mnt/bko-ram \
+      ~/backotter-work/sparky-wt/testvm/make-sparky.sh sparky \
+      /bkoscratch/rebuild-inputs/sparky-8.4/sparkylinux-8.4-x86_64-xfce.iso \
+      ~/backotter-work/images/linux/test/backotter-live-linux-dev.20261212.cf9c247-amd64.img \
+      /bkoscratch/sparky-wt/vms/sparky \
+      >/bkoscratch/sparky-wt/make-sparky.log 2>&1 </dev/null'
+```
+
+- The host is picked for the HoltTest's reservation, since the guest isn't
+  copied. `TMPDIR` goes inside the reservation, because cmp-run.sh's
+  `sudo -E` drops it.
+- It ends with `Done: .../sparky.qcow2`, or `make-sparky:` and the log to
+  read. It refuses an existing `sparky.qcow2`.
+- The guest is not published and not registered. It lives only in
+  `/bkoscratch/sparky-wt/vms/sparky` on that host (janitor: `*-wt`, 21 days).
+
+## HoltTest (HoltTest1 from the -wt copy)
+
+**Not run yet.** ht1.sh finds the guest by the link `~/backotter-work/vms/sparky`
+to the built dir, as for Peppermint and TUXEDO (docs/design/tuxedo.md,
+"HoltTest"): nothing published, nothing registered.
+
+**The reservation: `--reserve 13 4`, an estimate.** ram-size.sh has no row for
+the guest and would say D 6. Sparky has 5.7 GiB in `/`. Peppermint, the
+nearest guest (Xfce on Debian, LUKS1 with `/boot` inside, 4.7 GiB backed up),
+peaked at 8.3 GiB, 1.77 times that. So about 10.1 GiB here, and
+ceil(1.10 x 10.1 + 0.25) = 12, and 1 for the estimate. The run's peak replaces
+it.
+
+**bko-holt** is this branch's: the promoted one refuses `ID=sparky`.
+`cinqcent:/bkoscratch/sparky-wt/holt-bin/bko-holt` is the A100 run's (36f3f859,
+sha256 f576a883...), and `holt/` hasn't changed since. On another host, or
+after a change, build it from the copy:
+
+```
+ssh "$H" 'mkdir -p /mnt/bko-ram/sparky-holt && cd ~/backotter-work &&
+  WEAR_TAG=ht1:spk1:build-linux ./cmp-run.sh --reserve 3 4 env TMPDIR=/mnt/bko-ram/sparky-holt \
+    HOLT_SRC=$HOME/backotter-work/sparky-wt/holt HOLT_OUT=/bkoscratch/sparky-wt/holt-bin \
+    HOLT_LOGS=/bkoscratch/sparky-wt/holt-logs ~/backotter-work/sparky-wt/testvm/holttest1d/build-holt.sh linux;
+  rm -rf /mnt/bko-ram/sparky-holt'
+```
+
+**The run**, all four phases (`HT_PORT`: a free by-hand port from 2690 to
+2699; `spk1`: the run's name):
+
+```
+ssh "$H" 'test -e ~/backotter-work/vms/sparky || ln -sn /bkoscratch/sparky-wt/vms/sparky ~/backotter-work/vms/sparky
+  cd ~/backotter-work && WEAR_TAG=ht1:spk1:sparky HT_PORT=2696 HT_HOLT=/bkoscratch/sparky-wt/holt-bin/bko-holt \
+    setsid -f ./cmp-run.sh --reserve 13 4 sudo -E ~/backotter-work/sparky-wt/testvm/holttest1d/ht1.sh sparky spk1 \
+    >/bkoscratch/sparky-wt/ht1-spk1.log 2>&1 </dev/null'
+ssh "$H" 'tail -n 1 /bkoscratch/holttest1d/spk1/sparky/report.txt'    # once it has finished
+```
+
+Remove the `vms/sparky` link when done. The user approves `report.txt`,
+`logs/fsjudge.txt` and `logs/judge.txt`. What they must show:
+
+- **fsmeta: 0 differences.** The boot stage's rules (judge.py has none for
+  Sparky) may excuse the rebuilt initrd, `/boot/grub`, the ESP's loaders
+  (`EFI/sparky` and the fallback), `var/lib/initramfs-tools` and
+  `var/log/bko-holt`.
+- **What no rule excuses:** the initrd's mode (600), and any other mode, owner
+  or missing file. `EFI/debian` should be the source's, times included, and
+  there should be no new directory in `EFI`; the EFI rule would excuse both,
+  so read the `boot stage` lines.
+- **The boots:** source and restored disk both through
+  `\EFI\Sparky\shimx64.efi`, and crypttab's key file as on the source: it
+  and the passphrase each open the volume, the initramfs asked nothing.
+- **The key slots**: their numbers and the key file slot's iterations may
+  differ ("Known restore differences"). Whether ht1.sh's load gives
+  `--key-file` or asks decides which numbers to expect.
+
 ## Real run (the A100)
 
 **PASS on 2026-12-14** (the user: "Yes. Use a100."), BackShot1 on a100
@@ -701,4 +849,6 @@ fsmeta/judge comparison.
   DISK_DIR's NVMe image is under `/bkoscratch/*-wt`.
 - **testvm/realworld/backshot1 README and docs/design/bs1-all.md**: a row
   for SparkyLinux (attended, family A) once the real run is done.
-- **Optional**: a Test2 guest (`sparky84`) if the user wants it in the farm.
+- **The farm guest**: `testvm/make-sparky.sh` ("The farm guest (sparky)").
+  Publishing and registering it is the main machine's (the list in
+  docs/design/tuxedo.md, "What only the main machine can do").

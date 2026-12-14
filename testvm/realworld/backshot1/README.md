@@ -2399,7 +2399,8 @@ and on the restored ZimaOS:
 
 pushes `bs1-zimaos boot-check` with those files. It checks:
 - slot A, and no first boot (no `systemd.condition-first-boot`,
-  casaos-first-boot's condition false, the hostname helper not run again);
+  casaos-first-boot.service loaded and its condition evaluated this boot
+  and false, the hostname helper not run again);
 - the host name, sshd enabled and active, and MACHINE_ID;
 - slot A marked good within 10 min, `B_OK`, and BootCurrent the entry;
 - `.etc-state`'s generations unchanged (no `/etc` rebuild), no new failed

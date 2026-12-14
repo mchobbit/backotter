@@ -209,10 +209,12 @@ class BootCheck(M.Base):
         (self.t / "helper.log").write_text("BackShot1: hostname set\n")
         self.systemctl()
 
-    def systemctl(self, failed="", rc=0):
+    def systemctl(self, failed="", rc=0, load="loaded", cond="no", at="10873912", show_rc=0):
+        """at None: no ConditionTimestampMonotonic line; load None: no line at all."""
+        show = "" if load is None else f"ConditionResult={cond}\\n" + (f"ConditionTimestampMonotonic={at}\\n" if at is not None else "") + f"LoadState={load}\\n"
         M.exe(self.bin / "systemctl", f"""#!/bin/sh
 case $* in
-*ConditionResult*) echo no ;;
+"show -p LoadState -p ConditionResult -p ConditionTimestampMonotonic casaos-first-boot.service") printf '{show}'; exit {show_rc} ;;
 is-enabled*) echo enabled ;;
 is-active*) echo active ;;
 --failed*) printf '{failed}'; exit {rc} ;;
@@ -250,7 +252,7 @@ boot_current() {{ echo 0002; }}
 is_puppy() {{ false; }}; is_easyos() {{ false; }}; is_dinit() {{ false; }}
 """ + M.function(COMMON, "failed_units")
                       + zfuncs("env_of", "grubenv_keys", "mark_good_wait", "helper_count", "live_get_all", "rauc_status", "rauc_plain", "check", "same", "host_is",
-                               "no_first_boot_arg", "same_generations", "new_failed", "rauc_same", "word_boot_check")
+                               "no_first_boot_arg", "condition_false", "same_generations", "new_failed", "rauc_same", "word_boot_check")
                       + f"word_boot_check {d}; echo rc=$?")
         self.assertNotEqual(r.returncode, 99, "diff is on the PATH")
         return r.stdout
@@ -361,6 +363,34 @@ is_puppy() {{ false; }}; is_easyos() {{ false; }}; is_dinit() {{ false; }}
         self.fails(self.boot(), "no first boot: no systemd.condition-first-boot")
         c.unlink()
         self.fails(self.boot(), "no first boot: no systemd.condition-first-boot")
+
+    def test_first_boot_condition(self):
+        what = "no first boot: casaos-first-boot.service's condition was evaluated, and false "
+        seen = "(ConditionResult={}, ConditionTimestampMonotonic={}, LoadState={})\n"
+        out = self.boot()
+        self.assertIn("ok    " + what + seen.format("no", "10873912", "loaded"), out)
+        self.assertIn("BOOT: PASS\nrc=0\n", out)
+        for load, cond, at in (
+                ("not-found", "no", "0"),  # no such unit
+                ("not-found", "no", "10873912"),
+                ("masked", "no", "10873912"),
+                ("loaded", "no", "0"),  # never evaluated
+                ("loaded", "no", ""),
+                ("loaded", "yes", "10873912"),  # a first boot
+                ("loaded", "", "10873912")):
+            with self.subTest(load=load, cond=cond, at=at):
+                self.systemctl(load=load, cond=cond, at=at)
+                out = self.boot()
+                self.assertIn("FAIL  " + what + seen.format(cond, at, load), out)
+                self.fails(out, what)
+        for kw, why in ((dict(at=None), "(ConditionResult=no, LoadState=loaded)"),
+                        (dict(load=None), "(systemctl show said nothing)"),
+                        (dict(show_rc=1), "(systemctl show failed)")):
+            with self.subTest(**kw):
+                self.systemctl(**kw)
+                out = self.boot()
+                self.assertIn("FAIL  " + what + why + "\n", out)
+                self.fails(out, what)
 
     def test_generations_and_helper(self):
         base = "helper 0\nhostname g3\ngrubenv MACHINE_ID=m1\ngrubenv B_OK=0\n"

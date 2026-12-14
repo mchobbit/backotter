@@ -85,13 +85,14 @@
 # stop once the attempt is chosen, also writes its RESULT.
 #
 # boot-check, on the restored ZimaOS: slot A; no first boot (no
-# systemd.condition-first-boot, casaos-first-boot.service's condition false,
-# the hostname helper's log as the baseline's); the host name; sshd enabled
-# and active; grubenv's MACHINE_ID the baseline's; slot A marked good within
-# BS1_ZIMAOS_WAIT seconds; B_OK the baseline's; BootCurrent the entry
-# verify-disk saw; .etc-state's generations the baseline's (no /etc
-# rebuild); no failed unit the live record hadn't; `rauc status` the live
-# record's, its colours and slot markers apart (rauc_same); drive_guard.
+# systemd.condition-first-boot; casaos-first-boot.service loaded, its
+# condition evaluated this boot, and false; the hostname helper's log as the
+# baseline's); the host name; sshd enabled and active; grubenv's MACHINE_ID
+# the baseline's; slot A marked good within BS1_ZIMAOS_WAIT seconds; B_OK the
+# baseline's; BootCurrent the entry verify-disk saw; .etc-state's
+# generations the baseline's (no /etc rebuild); no failed unit the live
+# record hadn't; `rauc status` the live record's, its colours and slot
+# markers apart (rauc_same); drive_guard.
 # Prints BOOT: PASS or BOOT: FAIL: N checks; exit 1 on a FAIL.
 #
 # drive-guard, live and boot-check run on ZimaOS, which has no diff (1.8.1;
@@ -215,10 +216,10 @@ root_has_key() {
 # hasn't, as the seed has it; nothing when it has all three, and false when
 # they can't be read (awk fails).  sshd -T's effective values, as
 # zimaos-bootstrap-qemu.sh checks them: PermitRootLogin prohibit-password
-# (sshd -T says without-password), PerSourceMaxStartups none, and no PerSourcePenalties with a "kind:duration" (an sshd without the
-# keyword has none).  Only where sshd -T fails (or says nothing): FILE's
-# first active line of each keyword before any Match block (sshd keeps the
-# first).
+# (sshd -T says without-password), PerSourceMaxStartups none, and no
+# PerSourcePenalties with a "kind:duration" (an sshd without the keyword has
+# none).  Only where sshd -T fails (or says nothing): FILE's first active
+# line of each keyword before any Match block (sshd keeps the first).
 seed_missing() {
     local t
     if t=$("$ZIMAOS_SSHD" -T 2>/dev/null) && [[ -n $t ]]; then
@@ -1027,6 +1028,14 @@ no_first_boot_arg() {
     local c
     c=$(cat "$ZIMAOS_CMDLINE" 2>/dev/null) && [[ -n $c && $c != *systemd.condition-first-boot* ]]
 }
+# condition_false STATE: STATE, `systemctl show`'s LoadState, ConditionResult
+# and ConditionTimestampMonotonic of a unit, is of one that is loaded, its
+# condition evaluated this boot, and false.  ConditionResult alone is "no"
+# too for a unit that doesn't exist or was never started (the time is 0).
+condition_false() {
+    local s=$'\n'$1$'\n'
+    [[ $s == *$'\nLoadState=loaded\n'* && $s == *$'\nConditionResult=no\n'* && $s =~ $'\nConditionTimestampMonotonic='[1-9][0-9]*$'\n' ]]
+}
 # same_generations WANT: .etc-state's generations, listed, are WANT's lines
 # (none where there is no such directory).
 same_generations() {
@@ -1159,8 +1168,9 @@ word_boot_check() {
     say "the boot: $w"
     check "slot A booted (rauc.slot=A, root=PARTUUID=$ZIMAOS_SYSTEM0)" slot_a_booted
     check "no first boot: no systemd.condition-first-boot on the command line (grubenv's MACHINE_ID kept)" no_first_boot_arg
-    w=$(systemctl show -p ConditionResult --value casaos-first-boot.service 2>/dev/null)
-    check "no first boot: casaos-first-boot.service's condition was false (ConditionResult=${w:-none})" test "$w" = no
+    w=$(systemctl show -p LoadState -p ConditionResult -p ConditionTimestampMonotonic casaos-first-boot.service 2>/dev/null) || w="systemctl show failed"
+    w=${w:-systemctl show said nothing}
+    check "no first boot: casaos-first-boot.service's condition was evaluated, and false (${w//$'\n'/, })" condition_false "$w"
     want=$(sed -n 's/^helper //p' "$B")
     now=$(helper_count "$ZIMAOS_HELPER_LOG")
     check "the first-boot hostname helper didn't run again (${now:-?} runs in its log, the baseline's ${want:-?})" test "$now" = "${want:--}"

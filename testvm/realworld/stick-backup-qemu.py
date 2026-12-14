@@ -256,6 +256,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import gzip
 import json
 import os
 import re
@@ -3558,6 +3559,29 @@ else
 fi
 bko-holt source close --json >/run/bs1m/close.json; echo "close=$?"
 """
+# The ESPs on the BKOS disks, a line each: "esp SERIAL UUID".
+ESP_LINES = (r"""for n in $(lsblk -dnro NAME,SERIAL | awk '$2 ~ /^BKOS1D/ {print $1"="$2}'); do """
+             r"""lsblk -lnro FSTYPE,UUID "/dev/${n%%=*}" | awk -v s="${n#*=}" '$1 == "vfat" {print "esp", s, $2}'; done""")
+# Those, and the installed system's fstab (its hash, what it mounts at /boot/efi), opened
+# read-only as ROOTMETA opens it.
+ESPS = r"""set -u
+mkdir -p -m 700 /run/bs1m
+disks=; for n in $(lsblk -dnro NAME,SERIAL | awk '$2 ~ /^BKOS1D/ {print $1}'); do disks="$disks --disk /dev/$n"; done
+keys=; for k in /run/sbk-keys/*; do [ -f "$k" ] && keys="$keys --key-file ${k##*/}=$k"; done
+bko-holt source open $disks $keys --altroot /mnt/bko-src --json >/run/bs1m/open.json; rc=$?
+echo "open=$rc"
+if [ $rc -eq 0 ]; then
+    echo "fstab $(sha256sum </mnt/bko-src/etc/fstab | cut -d' ' -f1)"
+    awk '$1 !~ /^#/ && $2 == "/boot/efi" {print "spec", $1}' /mnt/bko-src/etc/fstab
+else
+    head -c 3000 /run/bs1m/open.json
+fi
+bko-holt source close --json >/run/bs1m/close.json; echo "close=$?"
+""" + ESP_LINES + "\n"
+# The same of the booted guest, and the disk and UUID /boot/efi is mounted from.
+BOOTED_ESPS = ("; echo \"fstab $(sha256sum </etc/fstab | cut -d' ' -f1)\"; " + ESP_LINES
+               + "; d=$(findmnt -no SOURCE /boot/efi) && echo \"bootefi $(lsblk -dno SERIAL \"/dev/$(lsblk -dno PKNAME \"$d\")\") "
+               "$(lsblk -dno UUID \"$d\")\"; true")
 # What fsmeta.py compares for a directory, of / (its "." entry): all of it, the atime too
 # (load's boot stage puts the restore's back; the restored disks are read before they boot).
 ROOT_FIELDS = ("mode", "uid", "gid", "atime_ns", "mtime_ns", "xattrs", "flags", "projid")
@@ -3578,6 +3602,59 @@ def root_record(vm: VM, res: Results, case: str, who: str, dest: str) -> dict | 
         return None
     with open(dest) as f:
         return json.load(f)
+
+
+def esp_facts(text: str) -> dict:
+    """ESPS' and BOOTED_ESPS' lines: {"fstab": its hash, "spec": /boot/efi's, "bootefi":
+    [SERIAL, UUID], "esps": {SERIAL: UUID}}, only what TEXT has."""
+    out: dict = {"esps": {}}
+    for w in (ln.split() for ln in text.splitlines()):
+        if len(w) == 2 and w[0] in ("fstab", "spec"):
+            out.setdefault(w[0], w[1])
+        elif len(w) == 3 and w[0] == "esp":
+            out["esps"][w[1]] = w[2]
+        elif len(w) == 3 and w[0] == "bootefi":
+            out["bootefi"] = w[1:]
+    return out
+
+
+def esp_record(vm: VM, res: Results, case: str, who: str) -> dict:
+    """The BKOS disks' ESPs and the installed system's fstab (ESPS), everything closed again."""
+    r = vm.root(ESPS, 600)
+    save_out(vm.a, case, f"{who}: the ESPs and fstab", r.stdout + r.stderr)
+    got = esp_facts(r.stdout)
+    res.check(case, "open=0" in r.stdout and "close=0" in r.stdout and "fstab" in got and bool(got["esps"]),
+              f"{who}: its ESPs' UUIDs and its fstab read ({len(got['esps'])} ESPs)")
+    return got
+
+
+def esp_problems(src: dict, got: dict, stand_in: bool) -> list[str]:
+    """What differs in GOT, a degraded build's ESPs and fstab, from what it must have: SRC's,
+    but with STAND_IN the first disk's ESP, and only it, has the UUID fstab names for
+    /boot/efi (A1), and a booted guest's /boot/efi is mounted from it."""
+    want = dict(src.get("esps") or {})
+    first = min(want, default="")
+    uuid = re.sub(r"^(UUID=|/dev/disk/by-uuid/)", "", src.get("spec", "")).strip('"')
+    out = []
+    if uuid in want.values():
+        out.append(f"the source has an ESP with fstab's UUID {uuid} (its disk isn't left out)")
+    if stand_in and want:
+        want[first] = uuid
+    if not src.get("fstab") or got.get("fstab") != src["fstab"]:
+        out.append(f"/etc/fstab's hash is {got.get('fstab')}, the source's {src.get('fstab')}")
+    out += [f"{s}'s ESP has the UUID {got['esps'].get(s)}, not {want.get(s)}"
+            for s in sorted(set(want) | set(got["esps"])) if got["esps"].get(s) != want.get(s)]
+    if stand_in and "bootefi" in got and got["bootefi"] != [first, uuid]:
+        out.append(f"/boot/efi is mounted from {' '.join(got['bootefi'])}, not {first} {uuid}")
+    return out
+
+
+def keep_manifests(*paths: str) -> None:
+    """A gzip copy of each manifest beside it, PATH.gz: JANITOR's patterns take the .tsv
+    files with the case's disks, and a failed compare can't be looked into without them."""
+    for p in paths:
+        with open(p, "rb") as f, gzip.open(p + ".gz", "wb") as g:
+            shutil.copyfileobj(f, g)
 
 
 def root_differences(before: dict, after: dict) -> list[str]:
@@ -3609,6 +3686,24 @@ UNITS_LISTED = "failed units listed"
 FAILED_UNITS = ("; timeout 60 systemctl is-system-running --wait >/dev/null 2>&1; "
                 "f=$(systemctl list-units --failed --plain --no-legend --no-pager) && "
                 f"{{ [ -z \"$f\" ] || echo \"$f\" | sed 's/^/failed unit: /'; echo '{UNITS_LISTED}'; }}; true")
+
+
+# A boot that systemd gave up on: emergency.service's own words, or the unit it stopped for.
+STOPPED = r"You are in emergency mode|Dependency failed for .*(?:/boot/efi|Local File Systems)"
+
+
+def wait_console(vm: VM, path: str, pat: str, timeout: int) -> str:
+    """The first text matching PAT in the console log PATH within TIMEOUT s, or ""."""
+    end = time.time() + timeout
+    while True:
+        try:
+            with open(path, errors="replace") as f:
+                m = re.search(pat, f.read())
+        except OSError:
+            m = None
+        if m or time.time() > end or vm.proc.poll() is not None:
+            return m.group(0) if m else ""
+        time.sleep(2)
 
 
 def guest_uefi(gdir: str) -> bool:
@@ -3706,7 +3801,8 @@ def manifest(vm: VM, res: Results, case: str, who: str, dest: str) -> bool:
 def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: tuple[int, ...] = (),
                onto: tuple[int, ...] | None = None, pre: str = "", want: tuple[str, ...] = (),
                booted=None, before_tsv: str | None = None, before_root: str | None = None,
-               both_orders: bool = False, units: bool = False) -> str:
+               both_orders: bool = False, units: bool = False, esps: dict | None = None,
+               stand_in: bool = True, stops: bool = False) -> str:
     """Boots B, C and D over the stick stack_run left for (CASE, G, DROP): the restore onto
     blank disks ONTO (indexes of the guest's disks, each of its disk's size and serial;
     default all), a --dry-run first (the blank disks hash the same after it); PRE: the
@@ -3720,7 +3816,11 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
     disk's MBR boot code is GRUB's (read on the host), and boot C runs again with the disks'
     boot order reversed, so the system boots whichever disk is first (Q41 zfsmirror,
     2026-12-11: GRUB went only on the disk the heal added).  UNITS: the booted guest, a
-    systemd one, lists its failed units too (FAILED_UNITS).  Returns the restore's output."""
+    systemd one, lists its failed units too (FAILED_UNITS).  ESPS: the source's esp_record;
+    the restored disks' ESPs and fstab are checked against it (esp_problems, STAND_IN) before
+    their first boot, and with STAND_IN in the booted guest too.  STOPS: the guest's fstab
+    waits for an ESP that isn't there, so boot C must start the system and end in emergency
+    mode (STOPPED on the serial console), not answer over SSH.  Returns the restore's output."""
     w = a.work
     gdir = os.path.join(a.vms, g)
     who = stack_who(g, drop)
@@ -3783,6 +3883,11 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
                 save_out(a, case, f"{rwho}: / against the source's", "\n".join(diffs) or "the same")
                 res.check(case, not diffs, f"{rwho}: the restored / has the source's own metadata exactly "
                           f"({', '.join(ROOT_FIELDS)})" + (f": {'; '.join(diffs)}" if diffs else ""))
+        if rc == 0 and esps is not None:
+            bad = esp_problems(esps, esp_record(vm, res, case, f"{rwho} restored"), stand_in)
+            res.check(case, not bad, f"{rwho}: "
+                      + ("the first disk's ESP has the UUID fstab names for /boot/efi, each other ESP its own"
+                         if stand_in else "each ESP has its own UUID") + ", fstab is the source's" + (f" (FOUND: {'; '.join(bad)})" if bad else ""))
     finally:
         vm.stop()
     if rc != 0:
@@ -3807,13 +3912,24 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
         vm = VM(a, f"{case}-{who}-booted{sfx}", [bkos_boot(i, blanks[i], bus, rank) for rank, i in enumerate(order)],
                 uefi=uefi, vars_file=vars_fd, wrap=wrap, memory=restored_memory(uefi), nic_addr=nic_addr)
         try:
+            if stops:
+                console = f"{w}/console-{case}-{who}-booted{sfx}" + ("-typed.log" if typed else ".log")
+                said = wait_console(vm, console, STOPPED, 600)
+                res.check(case, said != "", f"{owho}: the restored system starts, and stops for the /boot/efi it hasn't,"
+                          f" as the restore said ({said or 'nothing on the console'})")
+                continue
             up = vm.wait_ssh(900, "root", key)
-            r = vm.ssh(BOOTED + (FAILED_UNITS if units else ""), 120, "root", key)
+            r = vm.ssh(BOOTED + (FAILED_UNITS if units else "") + (BOOTED_ESPS if esps is not None else ""), 120, "root", key)
             save_out(a, case, f"{owho}: the restored guest", r.stdout + r.stderr)
             if res.check(case, up and r.returncode == 0, f"{owho}: the restored guest boots"
                          + (" (its passphrase typed on the serial console)" if typed else "") + " and answers over SSH"):
                 if booted is not None:
                     booted(r.stdout)
+                if esps is not None:
+                    got = esp_facts(r.stdout)
+                    bad = esp_problems(esps, got, stand_in) + ([] if "bootefi" in got else ["nothing is mounted at /boot/efi"])
+                    res.check(case, not bad, f"{owho}: booted, /boot/efi is mounted from the first disk's ESP, and the ESPs' "
+                              "UUIDs and fstab are as restored" + (f" (FOUND: {'; '.join(bad)})" if bad else ""))
             vm.ssh("poweroff", 20, "root", key)
             try:
                 vm.proc.wait(timeout=180)
@@ -3841,15 +3957,16 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
     if ok:
         r = subprocess.run(["python3", BS1_MANIFEST, "--compare", before_tsv, after_tsv], capture_output=True, text=True)
         save_out(a, case, f"{rwho}: bs1-manifest --compare", r.stdout + r.stderr)
-        res.check(case, r.returncode == 0, f"{rwho}: bs1-manifest --compare finds nothing unexpected (exit {r.returncode})")
+        if not res.check(case, r.returncode == 0, f"{rwho}: bs1-manifest --compare finds nothing unexpected (exit {r.returncode})"):
+            keep_manifests(before_tsv, after_tsv)
     return out
 
 
 def rt_backup(a: argparse.Namespace, res: Results, case: str, g: str, drop: tuple[int, ...] = (),
-              baseline: bool = False) -> tuple[dict, str]:
+              baseline: bool = False, esps: dict | None = None) -> tuple[dict, str]:
     """Boot A: stack_run's first backup of G (DROP left out) on a 64 GiB stick (rt-stick0:
     partition 4 hashes in minutes), BASELINE: the source's manifest first, to
-    WORK_DIR/<case>-<who>-before.tsv.  The D9 filesystems STACKS names for G are checked in
+    WORK_DIR/<case>-<who>-before.tsv.  ESPS: filled with the source's esp_record.  The D9 filesystems STACKS names for G are checked in
     the snapshot, as Q35 checks them."""
     w = a.work
     if not os.path.exists(f"{w}/rt-stick0.qcow2"):
@@ -3861,6 +3978,9 @@ def rt_backup(a: argparse.Namespace, res: Results, case: str, g: str, drop: tupl
         def during(vm: VM, names: list[str]) -> None:
             manifest(vm, res, case, f"{who} (the source)", f"{w}/{case.lower()}-{who}-before.tsv")
             root_record(vm, res, case, f"{who} (the source)", f"{w}/{case.lower()}-{who}-root-before.json")
+    elif esps is not None:
+        def during(vm: VM, names: list[str]) -> None:
+            esps.update(esp_record(vm, res, case, f"{who} (the source)"))
     return stack_run(a, res, case, g, drop=drop, during=during, stick_base=f"{w}/rt-stick0.qcow2",
                      want_extra=dict(STACKS).get(g, ()))
 
@@ -3946,7 +4066,8 @@ def q41_guest(a: argparse.Namespace, res: Results, case: str, g: str, whole: tup
     esp = (r"/boot/efi",) if guest_uefi(gdir) else ()
     m = JANITOR.mark(case)
     try:
-        facts, _ = rt_backup(a, res, case, g, drop=(0,))
+        src: dict | None = {} if esp else None
+        facts, _ = rt_backup(a, res, case, g, drop=(0,), esps=src)
         if facts.get("id"):
             restore((0,), pre="1\n",
                     want=("degraded source: ", "missing when the backup was made", "restored whole"),
@@ -3954,9 +4075,29 @@ def q41_guest(a: argparse.Namespace, res: Results, case: str, g: str, whole: tup
             restore((0,), onto=tuple(range(1, n)), pre="DEGRADED\n",
                     want=("Restored from what the backup has, it is built DEGRADED", "Built DEGRADED")
                     + (("Don't connect the old missing disk to this PC again",) if esp else ()),
-                    booted=checks(part0 + esp, True, f"{g} degraded, disk 0 left out", units=True), units=True)
+                    booted=checks(part0 + esp, True, f"{g} degraded, disk 0 left out", units=True), units=True,
+                    esps=src)
     finally:
         backup_done((0,), m)
+
+
+def q41_other_esp(a: argparse.Namespace, res: Results, case: str, g: str) -> None:
+    """Q41 for G, whose fstab mounts the second disk's ESP too, at /boot/efi2: disk 0 left
+    out, restored DEGRADED onto the other.  GRUB goes on /boot/efi2's, no ESP takes another's
+    UUID, and the restore says so and that the first boot may stop; it does (fstab's
+    /boot/efi has no nofail)."""
+    m = JANITOR.mark(case)
+    src: dict = {}
+    try:
+        facts, _ = rt_backup(a, res, case, g, drop=(0,), esps=src)
+        if facts.get("id"):
+            out = rt_restore(a, res, case, g, drop=(0,), onto=(1,), pre="DEGRADED\n",
+                             want=("Built DEGRADED", "the boot loader is on the other one, /boot/efi2",
+                                   "Its first boot may stop there"), esps=src, stand_in=False, stops=True)
+            res.check(case, "Don't connect the old missing disk" not in out, f"{g} degraded: no ESP takes the missing one's UUID")
+    finally:
+        stem = f"{case.lower()}-{stack_who(g, (0,))}"
+        JANITOR.done((case,), f"{stem}*.qcow2", f"{stem}*.fd", since=m)
 
 
 def q41(a: argparse.Namespace, res: Results) -> None:
@@ -3965,7 +4106,9 @@ def q41(a: argparse.Namespace, res: Results) -> None:
     in its list, the healthy layout (disk 1 asked for: menu 1), restored whole, booted with
     a healthy array and pool; (2) onto the disks the backup has: DEGRADED typed, built
     degraded, booted.  Then both with disk 0 left out instead, the one fstab's /boot/efi is
-    on (raid): mounted after either, and after the degraded one no unit failed."""
+    on (raid): mounted after either, and after the degraded one no unit failed, the first
+    disk's ESP alone has the UUID fstab names, and fstab is the source's.  Last,
+    debian13-stack with disk 0 left out, built degraded (q41_other_esp)."""
     case = "Q41"
     for g, whole, part, part0 in (
             ("ubuntu26-raid", (r"\[4/4\] \[UUUU\]",), (r"\[4/3\] \[U_UU\]",), (r"\[4/3\] \[_UUU\]",)),
@@ -3977,6 +4120,9 @@ def q41(a: argparse.Namespace, res: Results) -> None:
         q41_guest(a, res, case, g, whole, part, part0)
         # (Its files go even when its first backup gave no id.)
         JANITOR.done((case,), f"q41-{g}-*.qcow2", f"q41-{g}-*.fd", since=m)
+    g = "debian13-stack"
+    if res.check(case, os.path.isdir(os.path.join(a.vms, g)), f"{g}: the guest is there"):
+        q41_other_esp(a, res, case, g)
 
 
 # A systemd-tpm2 token on a keyslot of its own beside the passphrase's (a new random key

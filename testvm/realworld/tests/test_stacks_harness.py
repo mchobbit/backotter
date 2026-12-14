@@ -4,6 +4,7 @@
 """
 
 import argparse
+import gzip
 import importlib.machinery
 import importlib.util
 import os
@@ -74,6 +75,7 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
         self.fail_at = None     # a restore's ONTO+DROP that fails
         self.orders = {}        # a restore's ONTO+DROP: both_orders asked for
         self.booted = {}        # a restore's ONTO+DROP: its check of the booted guest
+        self.esps = {}          # a restore's ONTO+DROP: (ESPS, STAND_IN, STOPS)
         self.asked = {}         # a restore's ONTO+DROP: (the answers, the words wanted, UNITS)
         for name, fake in (("rt_backup", self.rt_backup), ("rt_restore", self.rt_restore),
                            ("spike", lambda: types.SimpleNamespace(guest_disks=lambda gdir, g: ["d0", "d1"]))):
@@ -95,7 +97,7 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
         with open(os.path.join(self.work, name), "wb") as f:
             f.write(b"x" * 4096)
 
-    def rt_backup(self, a, res, case, g, drop=(), baseline=False):
+    def rt_backup(self, a, res, case, g, drop=(), baseline=False, esps=None):
         who = sbq.stack_who(g, drop)
         self.seen.append((f"backup {who}", self.files()))
         for n in ("stick", "d0", "d0-run"):
@@ -103,7 +105,8 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
         return {"id": "abc"}, ""
 
     def rt_restore(self, a, res, case, g, *, drop=(), onto=None, pre="", want=(), booted=None,
-                   before_tsv=None, before_root=None, both_orders=False, units=False):
+                   before_tsv=None, before_root=None, both_orders=False, units=False, esps=None, stand_in=True,
+                   stops=False):
         who = sbq.stack_who(g, drop)
         onto = (0, 1) if onto is None else onto
         rtag = f"{case.lower()}-{who}-onto{''.join(map(str, onto))}"
@@ -111,6 +114,7 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
         self.orders[rtag] = both_orders
         self.booted[rtag] = booted
         self.asked[rtag] = (pre, want, units)
+        self.esps[rtag] = (esps, stand_in, stops)
         for n in [f"r{i}.qcow2" for i in onto] + ["stick.qcow2", "dstick.qcow2", "vars.fd"]:
             self.touch(f"{rtag}-{n}")
         if self.fail_at == rtag:
@@ -151,6 +155,8 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
             pre, want, units = self.asked["q41-zm-drop0-onto1"]
             self.assertEqual((pre, units), ("DEGRADED\n", True))
             self.assertEqual(note in want, uefi)
+            self.assertEqual(self.esps["q41-zm-drop0-onto1"], ({} if uefi else None, True, False))
+            self.assertEqual(self.esps["q41-zm-drop0-onto01"][0], None)
             self.assertFalse(any(u for k, (_, _, u) in self.asked.items() if k != "q41-zm-drop0-onto1"))
             efi = "sda1 part vfat /boot/efi\n"
             for text, bad in ((efi + sbq.UNITS_LISTED, 0), (efi, 1),
@@ -161,6 +167,79 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
                     self.booted["q41-zm-drop0-onto1"](text)
                     del self.res.check
                     self.assertEqual(len(said), bad, said)
+
+    def test_the_other_esp_takes_no_uuid(self):
+        # debian13-stack, whose fstab mounts the second ESP too: no stand-in, and the boot stops.
+        a = self.janitor()
+        sbq.q41_other_esp(a, self.res, "Q41", "ds")
+        self.assertEqual([s for s, _ in self.seen], ["backup ds-drop0", "restore q41-ds-drop0-onto1"])
+        pre, want, _ = self.asked["q41-ds-drop0-onto1"]
+        self.assertEqual(pre, "DEGRADED\n")
+        self.assertIn("the boot loader is on the other one, /boot/efi2", want)
+        self.assertEqual(self.esps["q41-ds-drop0-onto1"], ({}, False, True))
+        self.assertEqual(self.files(), [])
+
+    def test_esp_problems(self):
+        src = sbq.esp_facts("open=0\nfstab aa\nspec /dev/disk/by-uuid/C92A-80C8\nclose=0\n"
+                            "esp BKOS1D2 C94B-0001\nesp BKOS1D1 C94A-2B66\n")
+        self.assertEqual(src, {"fstab": "aa", "spec": "/dev/disk/by-uuid/C92A-80C8",
+                               "esps": {"BKOS1D1": "C94A-2B66", "BKOS1D2": "C94B-0001"}})
+        good = "fstab aa\nesp BKOS1D1 C92A-80C8\nesp BKOS1D2 C94B-0001\n"
+        for text, stand_in, words in (
+                (good, True, None), (good + "bootefi BKOS1D1 C92A-80C8\n", True, None),
+                (good + "bootefi BKOS1D2 C94B-0001\n", True, "/boot/efi is mounted from BKOS1D2"),
+                (good.replace("aa", "bb"), True, "/etc/fstab's hash"),
+                (good.replace("C94B-0001", "C92A-80C8"), True, "BKOS1D2's ESP has the UUID C92A-80C8"),
+                (good, False, "BKOS1D1's ESP has the UUID C92A-80C8"),
+                (good.replace("C92A-80C8", "C94A-2B66"), False, None),
+                (good.replace("C92A-80C8", "C94A-2B66"), True, "BKOS1D1's ESP has the UUID C94A-2B66"),
+                ("", True, "/etc/fstab's hash")):
+            with self.subTest(text=text, stand_in=stand_in):
+                bad = sbq.esp_problems(src, sbq.esp_facts(text), stand_in)
+                self.assertTrue(any(words in b for b in bad) if words else not bad, bad)
+        self.assertTrue(sbq.esp_problems({}, {"esps": {}}, True), "nothing read is no pass")
+
+    def test_esp_scripts(self):
+        # With stand-in tools: what the scripts print is what esp_facts reads.
+        fake = """lsblk() { case "$*" in
+            "-dnro NAME,SERIAL") printf 'sda OTHER\\nnvme0n1 BKOS1D1\\nnvme1n1 BKOS1D2\\n' ;;
+            "-lnro FSTYPE,UUID /dev/nvme0n1") printf ' \\nvfat C92A-80C8\\nlinux_raid_member ff\\n' ;;
+            "-lnro FSTYPE,UUID /dev/nvme1n1") printf ' \\nvfat C94B-0001\\n' ;;
+            "-dno PKNAME /dev/nvme0n1p1") echo nvme0n1 ;;
+            "-dno SERIAL /dev/nvme0n1") echo BKOS1D1 ;;
+            "-dno UUID /dev/nvme0n1p1") echo C92A-80C8 ;;
+            *) echo "lsblk $*?" ;; esac; }
+            findmnt() { echo /dev/nvme0n1p1; }; true"""
+        r = subprocess.run(["sh", "-c", fake + sbq.BOOTED_ESPS], capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        got = sbq.esp_facts(r.stdout)
+        self.assertRegex(got.pop("fstab"), "^[0-9a-f]{64}$")
+        self.assertEqual(got, {"esps": {"BKOS1D1": "C92A-80C8", "BKOS1D2": "C94B-0001"}, "bootefi": ["BKOS1D1", "C92A-80C8"]})
+        self.assertEqual(subprocess.run(["sh", "-n", "-c", sbq.ESPS]).returncode, 0)
+
+    def test_stopped_is_seen_on_the_console(self):
+        log = os.path.join(self.work, "console.log")
+        vm = types.SimpleNamespace(proc=types.SimpleNamespace(poll=lambda: 0))
+        self.assertEqual(sbq.wait_console(vm, log, sbq.STOPPED, 0), "")
+        for text, said in (("[DEPEND] Dependency failed for boot-efi.mount - /boot/efi.", True),
+                           ("You are in emergency mode. After", True), ("debian login:", False)):
+            with open(log, "w") as f:
+                f.write(text)
+            self.assertEqual(sbq.wait_console(vm, log, sbq.STOPPED, 0) != "", said, text)
+
+    def test_manifests_of_a_failed_compare_stay(self):
+        a = self.janitor()
+        m = sbq.JANITOR.mark("Q40")
+        paths = [os.path.join(self.work, f"q40-zm-{x}.tsv") for x in ("before", "onto01-after")]
+        for p in paths:
+            with open(p, "w") as f:
+                f.write(f"{p}\t0o100644\n")
+        sbq.keep_manifests(*paths)
+        sbq.JANITOR.done(("Q40",), "q40-zm-*.tsv", since=m)
+        for p in paths:
+            self.assertFalse(os.path.exists(p))
+            with gzip.open(p + ".gz", "rt") as f:
+                self.assertEqual(f.read(), f"{p}\t0o100644\n")
 
     def test_failed_units_script(self):
         # Run by sh with a stand-in systemctl: each failed unit a line, the marker last, and

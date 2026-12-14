@@ -566,7 +566,7 @@ fn sparky_started_from_another_directory() {
         assert_eq!(bt.matches("--bootloader-id=").count(), 1, "{bt}");
         let n = b.notes.join("\n");
         assert_eq!(
-            n.contains("names EFI/ubuntu, another system's, whose loader is left as restored; no boot entry of the source names EFI/sparky, and none is made for it: this system starts from EFI/ubuntu's menu, as before, or by an entry"),
+            n.contains("names EFI/ubuntu, another system's, whose loader is left as restored; the source's boot order has no entry for EFI/sparky, and none is made: this system starts as the source did, by its entry for \\EFI\\ubuntu\\shimx64.efi, made again, or by "),
             dir == "ubuntu",
             "{n}"
         );

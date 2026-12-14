@@ -495,11 +495,11 @@ fn tuxedo_started_from_another_systems_entry() {
         assert!(at("\\EFI\\tuxedo\\shimx64.efi") < at(&file), "{bt}");
         let n = b.notes.join("\n");
         assert_eq!(
-            n.contains("GRUB is written to EFI/tuxedo, this system's own directory: the boot entry that started the source (or its first) names EFI/debian, another system's, whose loader is left as restored"),
+            n.contains("GRUB is written to EFI/tuxedo, this system's own directory: the boot entry that started the source names EFI/debian, another system's, whose loader is left as restored"),
             want == "tuxedo",
             "{n}"
         );
-        assert!(!n.contains("no boot entry of the source names"), "{n}");
+        assert!(!n.contains("boot order"), "{n}");
     }
 }
 

@@ -1000,14 +1000,41 @@ unit tests and scenarios.
         `EFI/debian`, as before.
 
       The plan has a note when an entry is passed over: where GRUB goes,
-      that D's loader is left as restored, and, when no entry names O, what
-      starts this system. No entry is added: the source's are made again as
-      before, D's included, in their order. With `--reformat` of GRUB's
-      filesystem the note also says that D's loader and menu were made for
-      the old type (a note, not a problem: D is another system's by its
-      name). Peppermint's refusal when another's entry ranks first
-      (`peppermint_grub()`) and NixOS's and Guix's GRUB still go by
-      `bootloader_id()`, which is unchanged.
+      whether D's entry started the source or is only the first that names
+      a directory, and that D's loader is left as restored (when the ESP has
+      one). When no entry in `BootOrder` names O (those outside it are not
+      made again), it says what starts this system: the entry that started
+      the source, made again; the fallback, where load writes it (Ubuntu's
+      grub-install by default, a copy of O's GRUB, `--removable`); or an
+      entry the user makes. No entry is added: the source's are made again
+      as before, D's included, in their order. With `--reformat` of GRUB's
+      filesystem, and D's menu having started the source, the note also says
+      that D's loader and menu were made for the old type (a note, not a
+      problem: D is another system's by its name). Peppermint's refusal when
+      another's entry ranks first (`peppermint_grub()`) and NixOS's and
+      Guix's GRUB still go by `bootloader_id()`, which is unchanged.
+
+      **The cost, and a warning for it:** with D's entry first, D's loader
+      starts first on the restored machine. If D's system was mounted
+      nowhere on the source (the usual dual boot), its root is not in the
+      backup and load makes it empty: D's GRUB finds no `grub.cfg` and
+      should stop at its prompt, and the firmware does not go on to O's
+      entry, since a loader did start. Before this change Ubuntu's GRUB was
+      in D's place, and started. So the plan then has a second note,
+      "WARNING: EFI/debian's entry comes before this system's ...": which
+      filesystem is empty (`menu_not_restored()`: the one that
+      `EFI/debian/grub.cfg` searches for, where the dump has it; for any
+      other loader, every filesystem made empty "may have been" it, a closed
+      LUKS container too), and what to do (choose O's entry and put it
+      first, or make one). Inferred from how Debian's GRUB works, not
+      booted; `make-foreign-fallback.sh`'s case `other` cannot show it,
+      since its `EFI/debian/grub.cfg` leads to Ubuntu. **Open, for the
+      user:** whether load should then put O's entry first, or make one;
+      today it keeps the source's order.
+
+      With `--removable` and a grub-install that isn't Debian's, the copy
+      to the fallback path takes O's shim only if the ESP has one:
+      `via_shim` says how the source was started, which here was D's shim.
 
       What it can still get wrong: a system with the ID `debian` in a
       directory by none of its names (MX), started by Ubuntu's entry beside
@@ -1015,6 +1042,10 @@ unit tests and scenarios.
 
       Tests: `grub_passes_over_an_entry_that_is_anothers` (the table of
       systems and directories), `a_passed_over_entry_is_made_again`,
+      `a_passed_over_entry_and_what_starts_this_system`,
+      `a_passed_over_entry_that_did_not_start_the_source`,
+      `a_passed_over_entry_whose_system_is_not_in_the_backup`,
+      `removable_copies_what_the_own_directory_has`,
       `ubuntu_grub_fallback_when_the_entry_is_anothers`
       (`holt/src/load/commands/tests.rs`; the last pinned `EFI/debian`
       before), and the scenarios `tuxedo_started_from_another_systems_entry`

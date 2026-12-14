@@ -586,6 +586,15 @@ fn efi_dir_of(f: &str) -> Option<String> {
     .then(|| parts[1].to_string())
 }
 
+/// Whether FILES, an ESP's file list in the dump, has a file under EFI/DIR
+/// whose path ends in END (lower case).
+fn dir_has(files: &[Value], dir: &str, end: &str) -> bool {
+    files.iter().filter_map(|f| s(f, "path")).any(|p| {
+        p.to_ascii_lowercase().ends_with(end)
+            && efi_dir_of(&p).is_some_and(|d| d.eq_ignore_ascii_case(dir))
+    })
+}
+
 /// Of FOUND (directories under EFI/, each with its shim or GRUB files, as
 /// `Builder::esp_loader_dirs` gives them), those whose files the fallback
 /// loader FALLBACK is a byte copy of one of (`esp_entries_same`).
@@ -8343,12 +8352,7 @@ impl Builder<'_> {
                 let passed_over = !owns[0].eq_ignore_ascii_case(&picked)
                     && self.entry_bootloader_id().is_some()
                     && self.others_vendor_dir(&picked);
-                let id = if passed_over {
-                    self.note_entry_passed_over(&owns[0], &picked);
-                    owns[0].clone()
-                } else {
-                    picked
-                };
+                let id = if passed_over { owns[0].clone() } else { picked.clone() };
                 let n = self.boot_names();
                 // Mageia's GRUB 2 (no shim; its grubx64.efi is grub2-install's
                 // own image, whose prefix names /boot's partition by number,
@@ -8368,6 +8372,13 @@ impl Builder<'_> {
                         self.notes.push(format!("PCLinuxOS: the source booted through shim, which PCLinuxOS doesn't have: grub2-install's EFI/{id}/{} is unsigned, so with Secure Boot on it must be signed again by hand", n.grub));
                     }
                 }
+                // via_shim says how the source was started: of an entry
+                // passed over, not whether EFI/ID has a shim to copy.
+                let via_shim = if passed_over {
+                    dir_has(self.grub_esp_files(), &id, &format!("/{}", n.shim))
+                } else {
+                    via_shim
+                };
                 let a = vec![
                     "chroot".to_string(),
                     t.clone(),
@@ -8429,6 +8440,12 @@ impl Builder<'_> {
                     && !self.opts.removable
                     && others.is_none()
                     && !copy;
+                if passed_over {
+                    let fallback_own = self.opts.removable
+                        || copy
+                        || (others.is_none() && self.grub_install_writes_fallback());
+                    self.note_entry_passed_over(&id, &picked, fallback_own);
+                }
                 // A booting fallback that is a copy of another directory's
                 // loader (no boot entry, GRUB's directory not the one it
                 // copies: the stale-directory cost, docs/design/sparky.md)
@@ -10044,14 +10061,16 @@ impl Builder<'_> {
             .to_string()
     }
 
+    /// The files of GRUB's ESP (`grub_esp`), as the dump listed them.
+    fn grub_esp_files(&self) -> &[Value] {
+        self.layout
+            .arr(&["boot", "esps", &self.grub_esp(), "contents", "files"])
+    }
+
     /// The path on GRUB's ESP (`grub_esp`), as the dump listed it, of the
     /// file whose name ends in `suffix` (any case), outside EFI/BOOT.
     fn esp_file(&self, suffix: &str) -> Option<String> {
-        let files = self
-            .layout
-            .arr(&["boot", "esps", &self.grub_esp(), "contents", "files"])
-            .to_vec();
-        files.iter().filter_map(|f| s(f, "path")).find(|p| {
+        self.grub_esp_files().iter().filter_map(|f| s(f, "path")).find(|p| {
             p.to_ascii_lowercase().ends_with(suffix)
                 && !p.to_ascii_lowercase().starts_with("efi/boot/")
         })
@@ -10233,36 +10252,131 @@ impl Builder<'_> {
                 || crate::osrel::SUPPORTED.iter().any(|(id, ..)| is(id)))
     }
 
-    /// The plan's note where GRUB goes to EFI/OWN, this system's, and not to
-    /// EFI/OTHER, which the source's first boot entry names and which is
-    /// another system's (`others_vendor_dir`): what starts this system when
-    /// no entry names its own directory; and, with a --reformat of GRUB's
-    /// filesystem, what EFI/OTHER's loader can't be counted on for.
-    fn note_entry_passed_over(&mut self, own: &str, other: &str) {
-        let has_entry = self
-            .entry_efi_dirs()
+    /// The plan's notes where GRUB goes to EFI/OWN, this system's, and not
+    /// to EFI/OTHER, which the first boot entry that names a directory names
+    /// and which is another system's (`others_vendor_dir`): what starts this
+    /// system when no entry made again names its own directory (`efi_entries`
+    /// makes those in `BootOrder`); with a --reformat of GRUB's filesystem,
+    /// what the menu that started the source can't be counted on for; and a
+    /// warning when EFI/OTHER's loader is started first and what it starts
+    /// isn't in the backup (`menu_not_restored`).  FALLBACK_OWN: load writes
+    /// this system's loader to the fallback path.
+    fn note_entry_passed_over(&mut self, own: &str, other: &str, fallback_own: bool) {
+        let fb = self.boot_names().fallback;
+        let no_nvram = self.opts.no_nvram;
+        let entries = self.layout_entries();
+        let numbered = |n: &str| {
+            let is = |e: &&&Value| s(e, "number").as_deref() == Some(n);
+            entries.iter().find(is).and_then(|e| s(e, "file"))
+        };
+        let order: Vec<String> = self.boot_order().iter().filter_map(|n| numbered(n)).collect();
+        let started = self
+            .layout
+            .str_at(&["boot", "efi", "boot_current"])
+            .and_then(numbered);
+        let names = |f: &str, d: &str| efi_dir_of(f).is_some_and(|x| x.eq_ignore_ascii_case(d));
+        let from_other = started.as_deref().is_some_and(|f| names(f, other));
+        let there = self.layout.arr(&["boot", "esps"]).iter().any(|e| {
+            let files = e.at(&["contents", "files"]).and_then(Value::as_array);
+            files.is_some_and(|f| dir_has(f, other, ".efi"))
+        });
+        let lost = there.then(|| self.menu_not_restored(other)).flatten();
+
+        let which = if from_other {
+            "the boot entry that started the source"
+        } else {
+            "the source's first boot entry that names a directory"
+        };
+        let mut note = format!("GRUB is written to EFI/{own}, this system's own directory: {which} names EFI/{other}, another system's");
+        if there {
+            note += ", whose loader is left as restored";
+        }
+        let has_entry = order.iter().any(|f| names(f, own));
+        if !has_entry {
+            let mut ways = Vec::new();
+            if let Some(f) = started.filter(|f| !no_nvram && lost.is_none() && order.contains(f)) {
+                ways.push(format!("as the source did, by its entry for {f}, made again"));
+            }
+            if fallback_own {
+                ways.push(format!("by the fallback {fb}, written with this system's loader"));
+            }
+            ways.push(format!("by an entry made for EFI/{own}'s loader (efibootmgr --create --loader)"));
+            note += &format!("; the source's boot order has no entry for EFI/{own}, and none is made: this system starts {}", ways.join(", or "));
+        }
+        if from_other && !self.opts.reformats.is_empty() && self.reformat_reaches_grub() {
+            note += &format!("; --reformat: EFI/{other}'s loader and menu were made for the old filesystem type, so if this system doesn't start from there, start EFI/{own}'s loader");
+        }
+        self.notes.push(note);
+
+        // Which the firmware tries first, EFI/OTHER's loader or this
+        // system's (its own, or the fallback by an entry for it).
+        let starts_own = |f: &String| {
+            names(f, own) || (fallback_own && super::efidedupe::norm_path(f) == super::efidedupe::norm_path(fb))
+        };
+        let first = order.iter().find(|f| names(f, other) || starts_own(f));
+        if let Some(why) = lost.filter(|_| first.is_some_and(|f| names(f, other))) {
+            let when = if no_nvram {
+                "in the source's boot order, which this firmware may still have"
+            } else {
+                "in the boot order, as on the source"
+            };
+            let fix = if has_entry && !no_nvram {
+                format!("choose EFI/{own}'s entry in the firmware's boot menu, then put it first (efibootmgr --bootorder)")
+            } else {
+                format!("make an entry for EFI/{own}'s loader, which goes first (efibootmgr --create --loader)")
+            };
+            self.notes.push(format!("WARNING: EFI/{other}'s entry comes before this system's {when}, and {why}: the firmware starts EFI/{other}'s loader, which can stop there with nothing to start, and not go on to this system's: {fix}"));
+        }
+    }
+
+    /// Why EFI/OTHER's loader, another system's, may find no menu or system
+    /// on the restored disks: the filesystem it reads is made empty, the
+    /// other system having been mounted nowhere, so not in the backup.
+    /// EFI/debian's grub.cfg says which one (`debian_grub_stub`); of any
+    /// other loader, each one made empty (or LUKS container that was closed)
+    /// may be it.
+    fn menu_not_restored(&self, other: &str) -> Option<String> {
+        let leaves = self.leaves();
+        let ty = |c: &Value| s(c, "type").unwrap_or_default();
+        let stub: Vec<&str> = self
+            .layout
+            .arr(&["boot", "esps", &self.grub_esp(), "contents", "debian_grub_stub", "search_uuids"])
             .iter()
-            .any(|d| d.eq_ignore_ascii_case(own));
-        let menu = if self.opts.no_nvram {
-            String::new()
-        } else {
-            format!("from EFI/{other}'s menu, as before, or ")
+            .filter(|_| other.eq_ignore_ascii_case("debian"))
+            .filter_map(Value::as_str)
+            .collect();
+        let searched = |c: &Value| {
+            s(c, "uuid").is_some_and(|u| stub.iter().any(|x| x.eq_ignore_ascii_case(&u)))
         };
-        let starts = if has_entry {
-            String::new()
+        // (A pool's UUID is written another way in grub.cfg.)
+        if !stub.is_empty() && !leaves.iter().any(|(_, c)| searched(c) || ty(c) == "zfs_member") {
+            return Some(format!("its menu is on the filesystem {}, which load doesn't make", stub.join(", ")));
+        }
+        let empty: Vec<String> = leaves
+            .iter()
+            .filter(|(n, c)| match ty(c).as_str() {
+                "swap" | "vfat" | "msdos" => false,
+                "crypto_LUKS" => !self
+                    .layout
+                    .arr(&["storage", "dm_devices"])
+                    .iter()
+                    .filter_map(|d| s(d, "name"))
+                    .any(|d| self.sits_on(&d, n, 0)),
+                t if MADE_BY_ASSEMBLE.contains(&t) => false,
+                _ => !self.has_files(n, c),
+            })
+            .filter(|(_, c)| stub.is_empty() || searched(c))
+            .map(|(n, c)| format!("{n} ({})", ty(c)))
+            .collect();
+        if empty.is_empty() {
+            return None;
+        }
+        let what = if stub.is_empty() {
+            "its menu or system may have been on"
         } else {
-            format!(
-                "; no boot entry of the source names EFI/{own}, and none is made for it: this system starts {menu}by an entry made for EFI/{own}'s loader (efibootmgr --create --loader)"
-            )
+            "its menu was on"
         };
-        let reformat = if self.opts.reformats.is_empty() || !self.reformat_reaches_grub() {
-            String::new()
-        } else {
-            format!(
-                "; --reformat: EFI/{other}'s loader and menu were made for the old filesystem type, so if this system doesn't start from there, start EFI/{own}'s loader"
-            )
-        };
-        self.notes.push(format!("GRUB is written to EFI/{own}, this system's own directory: the boot entry that started the source (or its first) names EFI/{other}, another system's, whose loader is left as restored{starts}{reformat}"));
+        Some(format!("{what} {}, made empty: not mounted when the dump was made, so not in the backup", empty.join(", ")))
     }
 
     /// Ubuntu's grub-install (`a`, its argv: chroot T grub-install ...
@@ -10677,6 +10791,34 @@ impl Builder<'_> {
         self.entry_efi_dirs().into_iter().next()
     }
 
+    /// The source's `BootOrder`.
+    fn boot_order(&self) -> Vec<String> {
+        self.layout
+            .arr(&["boot", "efi", "boot_order"])
+            .iter()
+            .filter_map(|x| x.as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// The source's boot entries on the layout's own disks.
+    fn layout_entries(&self) -> Vec<&Value> {
+        let on_layout = |e: &&Value| {
+            e.at(&["partition", "device"])
+                .and_then(Value::as_str)
+                .is_some_and(|part| {
+                    self.layout
+                        .disks
+                        .iter()
+                        .any(|d| d.parts.iter().any(|p| p.name == part))
+                })
+        };
+        self.layout
+            .arr(&["boot", "efi", "entries"])
+            .iter()
+            .filter(on_layout)
+            .collect()
+    }
+
     /// The directories under EFI/ the boot entries name.  Only an entry on
     /// the layout's own disks can say: NVRAM outlives reinstalls, and can
     /// list other disks' loaders and long-gone systems'.  The entry that
@@ -10689,36 +10831,13 @@ impl Builder<'_> {
             .map(str::to_string)
             .into_iter()
             .collect();
-        wanted.extend(
-            self.layout
-                .v
-                .at(&["boot", "efi", "boot_order"])
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|x| x.as_str().map(str::to_string)),
-        );
+        wanted.extend(self.boot_order());
         let rank = |e: &Value| {
             s(e, "number")
                 .and_then(|n| wanted.iter().position(|w| *w == n))
                 .unwrap_or(usize::MAX)
         };
-        let on_layout = |e: &Value| {
-            e.at(&["partition", "device"])
-                .and_then(Value::as_str)
-                .is_some_and(|part| {
-                    self.layout
-                        .disks
-                        .iter()
-                        .any(|d| d.parts.iter().any(|p| p.name == part))
-                })
-        };
-        let mut entries: Vec<&Value> = self
-            .layout
-            .arr(&["boot", "efi", "entries"])
-            .iter()
-            .filter(|e| on_layout(e))
-            .collect();
+        let mut entries = self.layout_entries();
         entries.sort_by_key(|e| rank(e));
         entries
             .iter()
@@ -10998,15 +11117,7 @@ impl Builder<'_> {
     /// one at the front), each with its optional data.
     pub(crate) fn efi_entries(&mut self) -> Vec<Cmd> {
         let entries = self.layout.arr(&["boot", "efi", "entries"]).to_vec();
-        let order: Vec<String> = self
-            .layout
-            .v
-            .at(&["boot", "efi", "boot_order"])
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|x| x.as_str().map(str::to_string))
-            .collect();
+        let order = self.boot_order();
         let mut picked: Vec<&Value> = Vec::new();
         for n in &order {
             if let Some(e) = entries

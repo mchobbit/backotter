@@ -888,10 +888,21 @@ impl Builder<'_> {
         let (Some("lvm"), Some(vg), Some(lv)) = (dm("target"), dm("vg"), dm("lv")) else {
             return;
         };
+        if self.has_files(src, c) || self.volatile(vg, lv) {
+            return;
+        }
+        self.notes.push(format!(
+            "{vg}/{lv}: its {ty} is made anew and stays empty: it was mounted nowhere when the dump was made (a running container's is mounted in the container alone), so no backup of files has what was on it; back that up another way"
+        ));
+    }
+
+    /// Whether the backup has files of the filesystem C on SRC: it was
+    /// mounted when the dump was made, or is one of `backup_sources`.
+    pub(crate) fn has_files(&self, src: &str, c: &Value) -> bool {
         // Every device of a btrfs of several.
         let uuid = s(c, "uuid");
         let mut devs = vec![src.to_string()];
-        if ty == "btrfs" {
+        if s(c, "type").as_deref() == Some("btrfs") {
             devs.extend(
                 self.layout
                     .arr(&["storage", "btrfs"])
@@ -906,22 +917,16 @@ impl Builder<'_> {
             let at = self.layout.device(n).and_then(|x| x.get("mounted_at"));
             at.and_then(Value::as_array).is_some_and(|a| !a.is_empty())
         };
-        let source = self
-            .layout
+        self.layout
             .arr(&["storage", "backup_sources"])
             .iter()
             .chain(self.layout.arr(&["storage", "mounts"]))
-            .any(|x| s(x, "device").is_some_and(|n| devs.contains(&n)));
-        if source || devs.iter().any(mounted) || self.volatile(vg, lv) {
-            return;
-        }
-        self.notes.push(format!(
-            "{vg}/{lv}: its {ty} is made anew and stays empty: it was mounted nowhere when the dump was made (a running container's is mounted in the container alone), so no backup of files has what was on it; back that up another way"
-        ));
+            .any(|x| s(x, "device").is_some_and(|n| devs.contains(&n)))
+            || devs.iter().any(mounted)
     }
 
     /// Whether NAME's device sits on SRC, straight or through others.
-    fn sits_on(&self, name: &str, src: &str, depth: usize) -> bool {
+    pub(crate) fn sits_on(&self, name: &str, src: &str, depth: usize) -> bool {
         let under = self.layout.slaves(name);
         under.iter().any(|x| x == src)
             || (depth < 8 && under.iter().any(|x| self.sits_on(x, src, depth + 1)))

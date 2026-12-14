@@ -6511,6 +6511,31 @@ impl Builder<'_> {
             .collect()
     }
 
+    /// Every mount the mount stage makes, as a path of the restored system
+    /// (`/` for the root).
+    fn tree_mount_points(&self) -> Vec<String> {
+        self.mount_points
+            .iter()
+            .filter_map(|d| d.strip_prefix(self.opts.target.as_str()))
+            .map(|r| if r.is_empty() { "/".to_string() } else { r.to_string() })
+            .collect()
+    }
+
+    /// The directories, as paths in the target, that the atimes' listing has
+    /// to name because `find` won't come to them (`looped_mount_points`);
+    /// those in a read-only shared snapshot are left out with it
+    /// (`ro_shared`: no atime can be put back there).
+    fn atime_dirs(&self) -> Vec<String> {
+        let (t, ro) = (&self.opts.target, self.ro_shared());
+        let mount_points = self.tree_mount_points();
+        self.btrfs
+            .values()
+            .flat_map(|p| p.looped_mount_points(&mount_points))
+            .map(|p| format!("{t}{p}"))
+            .filter(|p| !ro.iter().any(|r| super::shared::under_dir(p, r)))
+            .collect()
+    }
+
     /// `v`, a subvolume of the btrfs `fs`, is one of its Timeshift
     /// snapshots (`btrfs_plans`), which aren't made.
     fn is_timeshift(&self, fs: &Value, v: &Value) -> bool {
@@ -7361,13 +7386,7 @@ impl Builder<'_> {
         // /home, /var, ... under / rather than the mount stage's mkdir's),
         // right after the aliases' exclusions, so that what --pools,
         // --reformat and the rest leave out after them stays out.
-        let target = self.opts.target.as_str();
-        let mount_points: Vec<String> = self
-            .mount_points
-            .iter()
-            .filter_map(|d| d.strip_prefix(target))
-            .map(|r| if r.is_empty() { "/".to_string() } else { r.to_string() })
-            .collect();
+        let mount_points = self.tree_mount_points();
         let alias_mps: Vec<String> = self
             .btrfs
             .values()
@@ -7966,12 +7985,15 @@ fn snapshot_path(snapshot: &str, path: &str) -> (String, String) {
 /// with `bko-holt atimes-back` (atimesback.rs: one utimensat a path, a
 /// symlink's own atime, what is gone skipped, an immutable or append-only
 /// one's flags off for the moment), which reads `comm`'s records of the
-/// paths whose atime moved.
-pub(crate) fn atimes_cmd(t: &str, what: &str, prune: &[String]) -> String {
-    atimes_cmd_in(t, what, prune, None)
-}
-
-/// `atimes_cmd`; with `RUN_KEEP` (a directory of T/run), that directory is
+/// paths whose atime moved.  What PRUNE names is left out, with all below it.
+///
+/// DIRS are directories listed by name, beside what `find` comes to from T:
+/// the mount points a btrfs subvolume shows bare where it appears again
+/// below itself (`Builder::atime_dirs`).  `find` doesn't go into such a
+/// loop, but openSUSE's setfiles and grub2-mkconfig do, in this stage (Q40
+/// leap16; the user's decision, 2026-12-14).
+///
+/// With `RUN_KEEP` (a directory of T/run), that directory is
 /// listed, not pruned with the rest of T/run: Ubuntu Core's whole tree is
 /// in run/mnt (load/snapcore.rs), Tiny Hat's ESP and TINYHAT in run/tinyhat
 /// (load/tinyhat.rs).
@@ -7979,6 +8001,7 @@ pub(crate) fn atimes_cmd_in(
     t: &str,
     what: &str,
     prune: &[String],
+    dirs: &[String],
     run_keep: Option<&str>,
 ) -> String {
     let more: String = prune
@@ -7996,12 +8019,20 @@ pub(crate) fn atimes_cmd_in(
     } else {
         format!("-path {}", shell_quote(&format!("{t}/run")))
     };
-    let list = format!(
-        "find {qt} \\( -path {} -o -path {} -o -path {} -o {run}{more} \\) -prune -o -printf '%A@\\t%p\\0' | LC_ALL=C sort -z",
+    let mut find = format!(
+        "find {qt} \\( -path {} -o -path {} -o -path {} -o {run}{more} \\) -prune -o -printf '%A@\\t%p\\0'",
         shell_quote(&format!("{t}/dev")),
         shell_quote(&format!("{t}/proc")),
         shell_quote(&format!("{t}/sys"))
     );
+    if !dirs.is_empty() {
+        let dirs: Vec<String> = dirs.iter().map(|d| shell_quote(d)).collect();
+        find = format!(
+            "{{ {find}; find {} -maxdepth 0 -printf '%A@\\t%p\\0'; }}",
+            dirs.join(" ")
+        );
+    }
+    let list = format!("{find} | LC_ALL=C sort -z");
     let b = format!("{RUN_DIR}/atimes.before");
     if what == "before" {
         format!("mkdir -p -m 700 {RUN_DIR} && {list} > {b}")
@@ -8146,7 +8177,7 @@ impl Builder<'_> {
         // reads gets its atime bumped: each file's atime, as the restore
         // set it, is kept here and put back at the end.
         out.extend(self.root_atime_remount(&t));
-        out.push(Cmd::new(&["sh", "-c", &atimes_cmd(&t, "if-missing", &self.ro_shared())]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
+        out.push(Cmd::new(&["sh", "-c", &self.atimes(&t, "if-missing")]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
         out.extend(self.rewrite_cmd(false));
         // LVM's devices file (RHEL, Fedora): LVM run in the chroot (by dracut)
         // would record the rescue system's names for the PVs in it; it's
@@ -9021,7 +9052,7 @@ impl Builder<'_> {
         })
     }
 
-    /// `atimes_cmd` for this layout (Ubuntu Core's tree is under T/run/mnt,
+    /// `atimes_cmd_in` for this layout (Ubuntu Core's tree is under T/run/mnt,
     /// Tiny Hat's ESP and TINYHAT under T/run/tinyhat, Puppy's ESP under
     /// T/run/puppy).
     pub(crate) fn atimes(&self, t: &str, what: &str) -> String {
@@ -9036,7 +9067,7 @@ impl Builder<'_> {
         } else {
             None
         };
-        atimes_cmd_in(t, what, &self.ro_shared(), keep)
+        atimes_cmd_in(t, what, &self.ro_shared(), &self.atime_dirs(), keep)
     }
 
     /// The dump's `storage.btrfs` entry of the filesystem on source device

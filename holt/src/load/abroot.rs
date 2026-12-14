@@ -12,7 +12,7 @@
 //! exist, makes the UEFI entries, writes its log, and ends as every Linux
 //! boot stage does.
 
-use super::commands::{Builder, Cmd, atimes_cmd, log_copy};
+use super::commands::{Builder, Cmd, log_copy};
 use crate::json::Value;
 
 /// What a restored `ABRoot` tree has once the restore is done: the present
@@ -321,7 +321,7 @@ impl Builder<'_> {
         let mut out = vec![Cmd::note(format!(
             "refuses to start unless {t}/{marker} is there: the restored present root"
         ))];
-        out.push(Cmd::new(&["sh", "-c", &atimes_cmd(&t, "if-missing", &self.ro_shared())]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
+        out.push(Cmd::new(&["sh", "-c", &self.atimes(&t, "if-missing")]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
         let what = "ABRoot: /boot (the master grub.cfg), the ESP, the init LV and both roots are restored as they were; no initramfs, no grub-install, no update-grub (a failing stub on Vanilla OS), no chroot";
         self.notes.push(what.into());
         out.push(Cmd::note(what));

@@ -17,7 +17,7 @@
 //! that systemd-boot is on the ESP; makes the UEFI entries; writes its log;
 //! and ends as every Linux boot stage does.
 
-use super::commands::{Builder, Cmd, atimes_cmd, log_copy};
+use super::commands::{Builder, Cmd, log_copy};
 use super::shared::{Mount, Sub};
 use crate::json::Value;
 
@@ -555,7 +555,7 @@ impl Builder<'_> {
         let mut out = vec![Cmd::note(format!(
             "refuses to start unless {t}/{MARKER} is there: the restored btrfs top level (a file only the restore writes)"
         ))];
-        out.push(Cmd::new(&["sh", "-c", &atimes_cmd(&t, "if-missing", &self.ro_shared())]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
+        out.push(Cmd::new(&["sh", "-c", &self.atimes(&t, "if-missing")]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
         let what = "KDE Linux: the ESP, the UKIs, loader.conf, the image files and the /etc layers are restored as they were; no initramfs, no bootctl install, no chroot";
         self.notes.push(what.into());
         out.push(Cmd::note(what));

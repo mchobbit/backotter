@@ -30,8 +30,9 @@ Per run, a failure refusing that run only:
      the source's runs/RUN without repo/, restores/, rawpart-stage/,
      rawvol-stage/, plus repo-url and bs1all-import.json, by backshot1's
      save_run rules (0700, 0600, the BS1_SAVE_LIMIT rule, saved_check).  A
-     record there that is the same but for bs1all-import.json: kept; one
-     that differs: the new one goes beside it as RUN.differs-STAMP and the
+     record there that is the same but for bs1all-import.json: kept, its
+     bs1all-import.json replaced (0600, temp then rename; record=updated)
+     when the new one says more (another check or snapshots); one that differs: the new one goes beside it as RUN.differs-STAMP and the
      run fails.
 Once, first: the source's keys/disk-passphrase to BS1_KEYS
 (~/.ssh/backshot1)/mybig512-disk-passphrase, 0600, never printed; one there
@@ -67,6 +68,9 @@ DEFAULT_RUSTIC = "~/backotter-work/bko-bin/linux/rustic-bko"
 CHECKS = ("none", "structure", "read-data")
 LEFT_OUT = "backshot1-left-out"
 META = "bs1all-import.json"
+# The fields of META that say what was copied and verified: a record whose
+# META differs in one of them gets the new META ("record=updated").
+META_KEYS = ("repo_url", "source", "files", "bytes", "config_sha256", "check", "snapshots", "row")
 EX_FAIL, EX_USAGE, EX_UNREACH = 1, 2, 3
 # rest-upload's own exits.
 R_UNREACH, R_REFUSED, R_LEFT_OUT = 3, 4, 94
@@ -197,8 +201,17 @@ def saved_check(d):
             read(f)
         if hashlib.sha256(read("layout.json")).hexdigest() != read("PHASE1_OK").decode("ascii", "replace").strip():
             return "its layout.json is not the one PHASE1_OK names"
-        for h in json.loads(read("layout.json")).get("storage", {}).get("luks_headers") or []:
+        lj = json.loads(read("layout.json"))
+        storage = lj.get("storage", {}) if isinstance(lj, dict) else None
+        headers = storage.get("luks_headers") if isinstance(storage, dict) else None
+        if not isinstance(storage, dict) or headers is not None and not isinstance(headers, list):
+            return "its layout.json isn't usable"
+        for h in headers or []:
+            if not isinstance(h, dict):
+                return "its layout.json isn't usable"
             f = h.get("file")
+            if not isinstance(f, str) or os.path.isabs(f) or ".." in f.split("/"):
+                return "its layout.json has a LUKS header with an unusable file name"
             if not f:
                 return "its layout.json has a LUKS header with no file name"
             if hashlib.sha256(read(f)).hexdigest() != h.get("sha256"):
@@ -333,8 +346,8 @@ class Importer:
         m = read_meta(d)
         return "present" if m and m.get("repo_url") == self.url(run) else "present-other"
 
-    def make_record(self, row, up, chk):
-        run, serial = row["run"], row["origin_serial"]
+    def make_record(self, row, serial, up, chk):
+        run = row["run"]
         saved_dir = os.path.join(self.runs_root, serial)
         old = os.umask(0o077)
         try:
@@ -371,7 +384,7 @@ class Importer:
             dest = os.path.join(saved_dir, run)
             if os.path.exists(dest):
                 if tree(part, (META,)) == tree(dest, (META,)):
-                    return "same"
+                    return self.update_meta(part, dest, meta)
                 other = "%s.differs-%s" % (dest, time.strftime("%Y%m%d-%H%M%S", time.gmtime()))
                 os.rename(part, other)
                 part = None
@@ -383,10 +396,35 @@ class Importer:
             if part:
                 shutil.rmtree(part, ignore_errors=True)
 
+    def update_meta(self, part, dest, meta):
+        """DEST's record matches PART's but for META: keep it ("same"), or put the new META in
+        when it says more (a stronger check, other snapshots, another copy): "updated"."""
+        old = read_meta(dest)
+        if isinstance(old, dict) and all(old.get(k) == meta.get(k) for k in META_KEYS):
+            return "same"
+        fd, tmp = tempfile.mkstemp(prefix=".%s." % META, dir=dest)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as f, open(os.path.join(part, META), "rb") as src:
+                shutil.copyfileobj(src, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.rename(tmp, os.path.join(dest, META))
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        return "updated"
+
     def import_run(self, row, info):
-        run, serial = row["run"], row["origin_serial"]
+        run = row["run"]
         if not info or not info.get("ok"):
             raise RunFailed("source", (info or {}).get("why", "no answer from the source"))
+        serial = row.get("origin_serial")
+        if not isinstance(serial, str) or not serial or "/" in serial or "\0" in serial or serial.startswith("."):
+            raise RunFailed("source", "its row's origin_serial %r can't name a directory" % (serial,))
         st, up = self.src.call("upload", self.src.dir, run, self.rest, pw=self.pw)
         if st != 0 or not up or "files" not in up:
             why = (up or {}).get("error") or ("ssh to %s failed" % self.src.host if st == 255 else "exit %d" % st)
@@ -402,7 +440,7 @@ class Importer:
             st, chk = self.src.call("check", self.src.dir, run, self.rest, self.a.rustic, self.a.check, pw=self.pw)
             if st != 0 or not chk or not chk.get("ok"):
                 raise RunFailed("check", (chk or {}).get("detail") or (chk or {}).get("error") or "exit %d" % st)
-        rec = self.make_record(row, up, chk)
+        rec = self.make_record(row, serial, up, chk)
         return "uploaded=%d/%s check=%s record=%s" % (up["uploaded_files"], human(up["uploaded_bytes"]),
                                                       chk["check"], rec)
 
@@ -465,6 +503,9 @@ class Importer:
                 done += 1
             except RunFailed as e:
                 print("IMPORT %s FAIL %s" % (r["run"], e), flush=True)
+                failed += 1
+            except Exception as e:
+                print("IMPORT %s FAIL internal: %s: %s" % (r["run"], type(e).__name__, e), flush=True)
                 failed += 1
         print("SUMMARY done=%d failed=%d passphrase=%s" % (done, failed, pstate), flush=True)
         return EX_FAIL if failed or pstate == "missing" else 0

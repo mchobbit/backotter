@@ -336,6 +336,55 @@ class Import(Base):
         calls = [json.loads(x) for x in (self.tmp / "rustic.log").read_text().splitlines()]
         self.assertTrue(any("--read-data" in c for c in calls))
 
+    def test_stronger_check_updates_the_record(self):
+        run = "arch-20261118-180236"
+        self.assertEqual(self.run_import("--only", run).returncode, 0)
+        meta_p = self.saved / SERIAL / run / "bs1all-import.json"
+        self.assertEqual(json.loads(meta_p.read_text())["check"], "structure")
+        r = self.run_import("--only", run, "--check", "read-data")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("check=read-data record=updated", r.stdout)
+        self.assertEqual(json.loads(meta_p.read_text())["check"], "read-data")
+        self.assertEqual(stat.S_IMODE(meta_p.stat().st_mode), 0o600)
+        self.assertFalse([n for n in os.listdir(meta_p.parent) if n.startswith(".")])
+        # The next read-data rerun reads the record and checks nothing again.
+        (self.tmp / "rustic.log").unlink()
+        r = self.run_import("--only", run, "--check", "read-data")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("not checked again", r.stderr)
+        self.assertIn("record=same", r.stdout)
+        self.assertFalse((self.tmp / "rustic.log").exists())
+
+    def test_storage_null_fails_that_run_only(self):
+        d = self.src / "runs" / "arch-20261118-180236"
+        lj = json.dumps({"disks": [{"serial": SERIAL}], "storage": None}).encode()
+        (d / "layout.json").write_bytes(lj)
+        (d / "PHASE1_OK").write_text(h(lj) + "\n")
+        r = self.run_import()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("IMPORT arch-20261118-180236 FAIL record:", r.stdout)
+        self.assertIn("isn't usable", r.stdout)
+        self.assertIn("IMPORT fedora-45-20261120-053419 OK", r.stdout)
+        self.assertIn("SUMMARY done=1 failed=1", r.stdout)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_row_without_serial_fails_that_run_only(self):
+        del self.rows[0]["origin_serial"]
+        r = self.run_import()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("IMPORT arch-20261118-180236 FAIL", r.stdout)
+        self.assertIn("SUMMARY done=1 failed=1", r.stdout)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_os_error_fails_the_run_not_the_import(self):
+        self.saved.mkdir(mode=0o700)
+        (self.saved / SERIAL).write_text("a file where the serial's dir goes")
+        r = self.run_import()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count("FAIL internal: "), 2, r.stdout)
+        self.assertIn("SUMMARY done=0 failed=2", r.stdout)
+        self.assertNotIn("Traceback", r.stderr)
+
     def test_resume_partial_copy(self):
         run = "arch-20261118-180236"
         want = self.repo_files(run)

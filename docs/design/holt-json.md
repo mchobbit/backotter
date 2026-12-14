@@ -1333,7 +1333,13 @@ DIR for `load LAYOUT --luks-header-dir DIR` (`src/luksfetch.rs`).
   volume is under it: five `--glob` arguments when nothing else is left
   out, else lines of its glob file): key material never
   lands on the restored disks, nor the backup tool's directories, even
-  when the layout given is another backup's.
+  when the layout given is another backup's.  Approved 2026-12-10 by the
+  user: `!/.bko-holt/source-open.json` always (built 2026-12-10,
+  ad7a9fb7), and `!/.bko-holt/**` beside `!/.bko-holt` when the layout
+  has no raw volumes (`!/.bko-holt` leaves out the one path it names,
+  not what is under it: stick-backup.md, B6).  The `/**` glob is not
+  built yet: load/commands.rs's `restore` adds `!/.bko-holt` alone, so
+  a file under `/.bko-holt` that no other glob names comes back.
 - How: for each header, the archiver's `dump` of that one file, read-only
   toward the repository and every disk: `rustic-bko --repository REPO
   --password-file FILE --no-progress dump SNAPSHOT:/.bko-holt/luks-headers/FILE`

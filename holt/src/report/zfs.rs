@@ -698,4 +698,42 @@ mod tests {
         assert_eq!(mountpoints(&other)[3].1, "/mnt/x/var");
         assert_eq!(pool(&other, "allocated"), Some(0));
     }
+
+    /// Audit r2names-2: `zfs get -H` prints a value as it is, so a user
+    /// property holding a newline or a tab spans lines or fields.  The dump
+    /// records the whole value and its source, or the restored dataset
+    /// lacks what the source had.
+    #[test]
+    fn audit_r2names2_property_values_with_newline_or_tab_are_recorded_whole() {
+        let r = runner(None, false).with(
+            "zfs get -H -p -t filesystem,volume -s local,received -o name,property,value,source all",
+            "rpool/data\tcom.example:notes\tline 1\nline 2\tlocal\n\
+             rpool/data\tcom.example:tabbed\ta\tb\tlocal\n\
+             rpool/data\tmountpoint\tlegacy\tlocal\n",
+        );
+        let v = tools(r, None);
+        let data = v
+            .get("datasets")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .find(|d| d.get_str("name") == Some("rpool/data"))
+            .unwrap();
+        let prop = |p: &str| {
+            let at = |k: &str| data.at(&["properties", p, k]).and_then(Value::as_str);
+            (at("value"), at("source"))
+        };
+        assert_eq!(
+            [
+                prop("com.example:notes"),
+                prop("com.example:tabbed"),
+                prop("mountpoint"),
+            ],
+            [
+                (Some("line 1\nline 2"), Some("local")),
+                (Some("a\tb"), Some("local")),
+                (Some("legacy"), Some("local")),
+            ]
+        );
+    }
 }

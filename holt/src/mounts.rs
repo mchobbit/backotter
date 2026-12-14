@@ -675,6 +675,27 @@ short line
         assert_eq!(j.get("type").and_then(Value::as_str), Some("ext4"));
     }
 
+    /// Audit r2names-1: fstab(5)'s fields are separated by spaces and tabs
+    /// only (libmount, getmntent); a no-break or ideographic space is a
+    /// character of the label or mount point it's in.
+    #[test]
+    fn audit_r2names1_fstab_splits_on_space_and_tab_only() {
+        let f = parse_fstab(
+            "LABEL=Mes\u{a0}photos /data ext4 defaults 0 2\nUUID=x\t/mnt/a\u{3000}b\text4 defaults 0 2\n",
+        );
+        let got: Vec<(&str, &str, &str)> = f
+            .iter()
+            .map(|e| (e.spec.as_str(), e.file.as_str(), e.vfstype.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("LABEL=Mes\u{a0}photos", "/data", "ext4"),
+                ("UUID=x", "/mnt/a\u{3000}b", "ext4"),
+            ]
+        );
+    }
+
     #[test]
     fn crypttab() {
         let c = parse_crypttab(

@@ -3673,4 +3673,69 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
             "on ext4 these files are under /boot, --check passes and the boot stage makes no entry again:\n{text}\nboot stage:\n{boot}"
         );
     }
+
+    /// Audit r2names-3: nothing that reads fstab or /etc/default/grub wants
+    /// UTF-8, so a comment in Latin-1 doesn't stop --reformat's rewrite,
+    /// after the files are already restored, and is kept byte for byte.
+    #[test]
+    fn audit_r2names3_a_latin1_byte_does_not_stop_the_rewrite() {
+        let t = crate::testutil::TempDir::new("audit-r2names3");
+        let root = t.path().to_string_lossy().into_owned();
+        std::fs::create_dir_all(format!("{root}/etc/default")).unwrap();
+        let fstab_path = format!("{root}/etc/fstab");
+        let grub_path = format!("{root}/etc/default/grub");
+        std::fs::write(
+            &fstab_path,
+            b"# Datenpl\xe4tte\nUUID=1b64 / btrfs subvol=/@,noatime 0 0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &grub_path,
+            b"# Men\xfc\nGRUB_CMDLINE_LINUX=\"rootflags=subvol=@ rhgb\"\n",
+        )
+        .unwrap();
+        let c = Change {
+            folded: vec![],
+            ..change()
+        };
+        let layout = crate::json::parse(r#"{"boot": {"esps": [{"mounted_at": "/efi"}]}}"#).unwrap();
+        let mut run = Run {
+            t: &root,
+            log: String::new(),
+            errors: vec![],
+        };
+        run.rewrite(&c, &layout, false);
+        assert!(run.errors.is_empty(), "{:?}", run.errors);
+        assert_eq!(
+            std::fs::read(&fstab_path).unwrap(),
+            b"# Datenpl\xe4tte\nUUID=1b64\t/\txfs\tnoatime\t0\t0\n"
+        );
+        assert_eq!(
+            std::fs::read(&grub_path).unwrap(),
+            b"# Men\xfc\nGRUB_CMDLINE_LINUX=\"rhgb\"\n"
+        );
+    }
+
+    /// Audit r2names-4: a quoted command line followed by a space or a
+    /// comment is still edited inside its quotes; what follows the closing
+    /// quote stays, and so does the quote.
+    #[test]
+    fn audit_r2names4_text_after_the_closing_quote_keeps_the_quote() {
+        let c = change();
+        assert_eq!(
+            [
+                default_grub("GRUB_CMDLINE_LINUX=\"rhgb rootflags=subvol=root\" \n", &c),
+                default_grub(
+                    "GRUB_CMDLINE_LINUX=\"rhgb rootflags=subvol=root\" # btrfs\n",
+                    &c
+                ),
+                default_limine("KERNEL_CMDLINE[default]+=\"rw rootflags=subvol=@\" \n", &c),
+            ],
+            [
+                "GRUB_CMDLINE_LINUX=\"rhgb\" \n",
+                "GRUB_CMDLINE_LINUX=\"rhgb\" # btrfs\n",
+                "KERNEL_CMDLINE[default]+=\"rw\" \n",
+            ]
+        );
+    }
 }

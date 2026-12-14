@@ -146,9 +146,9 @@ class Heal(unittest.TestCase):
         self.assertEqual(line["resolves_to"], new["partitions"][0]["name"])
         # This corpus dump is a running system's: no ESP copy is in its
         # backup (/run/bko-esp), so the degraded layout has none to give the
-        # UUID to.  It stays as the dump has it, and noesp says so.
+        # UUID to.  It stays as the dump has it, and lostesp says so.
         self.assertEqual(dg, drop_disk(corpus("ubuntu26-raid"), "vda"))
-        self.assertEqual([x for x in lines if x[0] in ("esp", "noesp", "otheresp")], [["noesp", f"/dev/disk/by-uuid/{esp_uuid}", "yes", self.NOCOPY]])
+        self.assertEqual([x for x in lines if x[0].endswith("esp")], [["lostesp", "/boot/efi", f"/dev/disk/by-uuid/{esp_uuid}", "yes", self.NOCOPY]])
         # Only once, and not when the fstab's ESP is there (vdb dropped).
         r, lines, h, _ = self.heal(drop_disk(corpus("ubuntu26-raid"), "vdb"))
         new = [k for k in h["storage"]["disks"] if k["name"] == "vdb"][0]
@@ -182,7 +182,7 @@ class Heal(unittest.TestCase):
         was = self.without(self.stick_dump(), "vda")
         r, lines, h, dg = self.heal(self.without(self.stick_dump(), "vda"))
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual([x for x in lines if x[0] in ("esp", "noesp", "otheresp")], [["esp", "vdb1", "vdb", "BC00-0001"]])
+        self.assertEqual([x for x in lines if x[0].endswith("esp")], [["esp", "vdb1", "vdb", "BC00-0001"]])
         want = copy.deepcopy(was)
         vdb = [k for k in want["storage"]["disks"] if k["name"] == "vdb"][0]
         self.assertEqual(vdb["partitions"][0]["content"]["uuid"], "BC00-0002")
@@ -198,7 +198,7 @@ class Heal(unittest.TestCase):
         # Another disk missing: fstab's ESP is there, nothing to do.
         r, lines, _, dg = self.heal(self.without(self.stick_dump(), "vdc"))
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertFalse([x for x in lines if x[0] in ("esp", "noesp", "otheresp")], lines)
+        self.assertFalse([x for x in lines if x[0].endswith("esp")], lines)
         self.assertEqual(dg, self.without(self.stick_dump(), "vdc"))
         # BIOS: nothing boots from an ESP.
         d = self.without(self.stick_dump(), "vda")
@@ -206,14 +206,14 @@ class Heal(unittest.TestCase):
         d["firmware"]["mode"] = "bios"
         want = copy.deepcopy(d)
         r, lines, _, dg = self.heal(d)
-        self.assertFalse([x for x in lines if x[0] in ("esp", "noesp", "otheresp")], lines)
+        self.assertFalse([x for x in lines if x[0].endswith("esp")], lines)
         self.assertEqual(dg, want)
         # No /boot/efi in fstab.
         d = self.without(self.stick_dump(), "vda")
         d["storage"]["fstab"] = [e for e in d["storage"]["fstab"] if e["file"] != "/boot/efi"]
         want = copy.deepcopy(d)
         r, lines, _, dg = self.heal(d)
-        self.assertFalse([x for x in lines if x[0] in ("esp", "noesp", "otheresp")], lines)
+        self.assertFalse([x for x in lines if x[0].endswith("esp")], lines)
         self.assertEqual(dg, want)
         # Nothing missing: no layout at all.
         r, lines, _, _ = self.heal(self.stick_dump())
@@ -225,15 +225,15 @@ class Heal(unittest.TestCase):
         d["storage"]["backup_sources"] = [b for b in d["storage"]["backup_sources"] if "/bko-esp/" not in b["path"]]
         want = copy.deepcopy(d)
         r, lines, _, dg = self.heal(d)
-        self.assertEqual([x for x in lines if x[0] in ("esp", "noesp", "otheresp")],
-                         [["noesp", "/dev/disk/by-uuid/BC00-0001", "yes", self.NOCOPY]])
+        self.assertEqual([x for x in lines if x[0].endswith("esp")],
+                         [["lostesp", "/boot/efi", "/dev/disk/by-uuid/BC00-0001", "yes", self.NOCOPY]])
         self.assertEqual(dg, want)
         d = self.without(self.stick_dump(), "vda")
         [e for e in d["storage"]["fstab"] if e["file"] == "/boot/efi"][0]["spec"] = "PARTUUID=abc"
         want = copy.deepcopy(d)
         r, lines, _, dg = self.heal(d)
-        self.assertEqual([x for x in lines if x[0] in ("esp", "noesp", "otheresp")],
-                         [["noesp", "PARTUUID=abc", "yes", "its copies on the other disks can't take its place, because "
+        self.assertEqual([x for x in lines if x[0].endswith("esp")],
+                         [["noesp", "/boot/efi", "PARTUUID=abc", "yes", "its copies on the other disks can't take its place, because "
                            "fstab doesn't name it by its filesystem's UUID"]])
         self.assertEqual(dg, want)
 
@@ -249,14 +249,145 @@ class Heal(unittest.TestCase):
             return d
         r, lines, _, dg = self.heal(dump())
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual([x for x in lines if x[0] in ("esp", "noesp", "otheresp")],
-                         [["otheresp", "UUID=BC00-0001", "yes", "/boot/efi2"]])
+        self.assertEqual([x for x in lines if x[0].endswith("esp")],
+                         [["otheresp", "/boot/efi", "UUID=BC00-0001", "yes", "/boot/efi2"]])
         self.assertEqual(dg, dump())
         # With nofail, no boot waits for it.
         d = dump()
         self.efi_line(d)["options"] = "umask=0077,nofail"
         _, lines, _, _ = self.heal(d)
-        self.assertIn(["otheresp", "UUID=BC00-0001", "no", "/boot/efi2"], lines)
+        self.assertIn(["otheresp", "/boot/efi", "UUID=BC00-0001", "no", "/boot/efi2"], lines)
+
+        # A slash at the end of the path, in fstab: the same.
+        d = dump()
+        [e for e in d["storage"]["fstab"] if e["file"] == "/boot/efi2"][0]["file"] = "/boot/efi2/"
+        self.efi_line(d)["file"] = "/boot/efi/"
+        _, lines, _, _ = self.heal(d)
+        self.assertIn(["otheresp", "/boot/efi", "UUID=BC00-0001", "yes", "/boot/efi2"], lines)
+        # That ESP another system's, on a disk with no member: it isn't this one's to start from.
+        d = dump()
+        d["storage"]["disks"].append({"name": "vdx", "partitions": [
+            {"name": "vdx1", "content": {"type": "vfat", "uuid": "BC00-0009"}}]})
+        line = [e for e in d["storage"]["fstab"] if e["file"] == "/boot/efi2"][0]
+        line.update(resolves_to="vdx1", spec="UUID=BC00-0009")
+        d["boot"]["esps"] = [{"device": "vdx1", "mounted_at": "/boot/efi2",
+                              "contents": {"files": [{"path": "EFI/fedora/shimx64.efi"}]}}]
+        _, lines, _, _ = self.heal(d)
+        self.assertIn(["lostesp", "/boot/efi", "UUID=BC00-0001", "yes", self.NOCOPY], lines)
+
+    def test_degraded_a_copy_before_another_mounted_esp(self):
+        # vdb's ESP at /boot/efi2, vdc's and vdd's copies unmounted: a copy takes the UUID.
+        def dump():
+            d = self.without(self.stick_dump(), "vda")
+            s = d["storage"]
+            s["fstab"].append({"spec": "UUID=BC00-0002", "file": "/boot/efi2", "type": "vfat", "options": "nofail",
+                               "resolves_to": "vdb1"})
+            for b in s["backup_sources"]:
+                if b["device"] == "vdb1":
+                    b["path"] = "/boot/efi2"
+            d["boot"]["esps"] = [{"device": "vdb1", "mounted_at": "/boot/efi2"}]
+            return d
+        _, lines, _, dg = self.heal(dump())
+        self.assertEqual([x for x in lines if x[0].endswith("esp")], [["esp", "vdc1", "vdc", "BC00-0001"]])
+        self.assertIn("BC00-0002", json.dumps(dg["storage"]["disks"]), "vdb's keeps its own")
+        # A line with no UUID for a copy to take: GRUB goes on /boot/efi2.
+        d = dump()
+        self.efi_line(d)["spec"] = "LABEL=EFI"
+        _, lines, _, _ = self.heal(d)
+        self.assertIn(["otheresp", "/boot/efi", "LABEL=EFI", "yes", "/boot/efi2"], lines)
+
+    def test_degraded_esp_at_other_paths(self):
+        for at in ("/efi", "/boot", "/boot/EFI"):
+            with self.subTest(at=at):
+                # No ESP left, whatever the loader; with copies, only fstab's /boot/efi has one take its place.
+                d = self.without(self.stick_dump(), "vda")
+                self.efi_line(d)["file"] = at
+                _, lines, _, dg = self.heal(copy.deepcopy(d))
+                self.assertEqual([x[:2] for x in lines if x[0].endswith("esp")], [["noesp", at]])
+                self.assertEqual(dg, d)
+                d["storage"]["backup_sources"] = []
+                _, lines, _, _ = self.heal(d)
+                self.assertIn(["lostesp", at, "/dev/disk/by-uuid/BC00-0001", "yes", self.NOCOPY], lines)
+        # No line for one (gpt-auto): an ESP is left, or none.
+        d = self.without(self.stick_dump(), "vda")
+        d["storage"]["fstab"] = [e for e in d["storage"]["fstab"] if e["file"] != "/boot/efi"]
+        self.assertFalse([x for x in self.heal(copy.deepcopy(d))[1] if x[0].endswith("esp")])
+        for k in d["storage"]["disks"]:
+            k["partitions"] = k["partitions"][1:]
+        self.assertIn(["lostesp", "-", "-", "no", "the backup has no EFI partition from another disk"], self.heal(d)[1])
+        # BIOS GRUB, dumped on a stick that started by UEFI: it needs no ESP.
+        d["boot"]["loader"]["firmware"] = "bios"
+        self.assertFalse([x for x in self.heal(d)[1] if x[0].endswith("esp")])
+
+    def mint(self):
+        """The RAID's dump as Mint's: the ESP copies' loader is in EFI/ubuntu."""
+        d = self.without(self.stick_dump(), "vda")
+        d["os"]["id"] = "linuxmint"
+        d["boot"]["esps"] = [{"device": f"{k}1", "mounted_at": f"/run/bko-esp/{k}1",
+                              "contents": {"files": [{"path": "EFI/ubuntu/shimx64.efi"}]}} for k in ("vdb", "vdc", "vdd")]
+        for e in d["boot"]["efi"]["entries"]:
+            if (e.get("partition") or {}).get("device"):
+                e["partition"]["device"] = None
+        return d
+
+    def test_degraded_members_over_luks_and_lvm(self):
+        # The array on LVs in LUKS volumes: its members' disks are found all the same.
+        d = self.mint()
+        d["boot"]["efi"]["entries"] = []
+        s = d["storage"]
+        for i, k in enumerate(("vdb", "vdc", "vdd")):
+            s["dm_devices"] += [{"name": f"dm-{20 + i}", "slaves": [f"dm-{30 + i}"], "dm": {"dm_name": f"vg-{k}"}},
+                                {"name": f"dm-{30 + i}", "slaves": [f"{k}2"], "dm": {"dm_name": f"{k}2_crypt"}}]
+            for m in s["md_arrays"][0]["md"]["members"]:
+                if m["device"] == f"{k}2":
+                    m["device"] = f"dm-{20 + i}"
+        _, lines, _, _ = self.heal(d)
+        self.assertIn(["esp", "vdb1", "vdb", "BC00-0001"], lines)
+
+        # dm devices the dump doesn't describe: the array's slaves lead to the disks.
+        d = self.mint()
+        for i, m in enumerate(d["storage"]["md_arrays"][0]["md"]["members"]):
+            m["device"] = f"dm-9{i}"
+        for e in d["boot"]["efi"]["entries"]:
+            if e.get("file"):
+                e["partition"]["device"] = "vda1"       # the missing disk's, by name
+        _, lines, _, _ = self.heal(d)
+        self.assertIn(["esp", "vdb1", "vdb", "BC00-0001"], lines)
+
+    def test_degraded_pool_over_luks(self):
+        d = drop_disk(corpus("ubuntu26-zfsmirror"), "vdb")
+        d["boot"]["loader"]["firmware"] = "uefi"
+        s = d["storage"]
+        s["md_arrays"] = []
+        s.setdefault("dm_devices", []).append({"name": "dm-9", "slaves": ["vda3"], "dm": {"dm_name": "zcrypt"}})
+        s["fstab"] = [{"spec": "UUID=BC00-0001", "file": "/boot/efi", "type": "vfat", "options": "", "resolves_to": None}]
+        p = [k for k in s["disks"] if k["name"] == "vda"][0]["partitions"][0]
+        p["content"] = {"type": "vfat", "uuid": "BC00-0002"}
+        s["backup_sources"] = [{"path": "/run/bko-esp/x", "fstype": "vfat", "device": p["name"]}]
+        mirror = s["zfs"]["tools"]["imported_pools"][0]["vdevs"]["vdevs"]["rpool"]["vdevs"]["mirror-0"]["vdevs"]
+        [v for v in mirror.values() if v["path"] == "/dev/vda3"][0]["path"] = "/dev/mapper/zcrypt"
+        _, lines, _, _ = self.heal(d)
+        self.assertIn(["esp", p["name"], "vda", "BC00-0001"], lines)
+
+    def test_degraded_the_boot_entries_name_the_loader(self):
+        # The only copy on a disk with no member (the array's disks have none): Mint's is
+        # known by the missing disk's boot entry, EFI/ubuntu.
+        def dump():
+            d = self.mint()
+            s = d["storage"]
+            s["md_arrays"][0]["md"]["members"] = [m for m in s["md_arrays"][0]["md"]["members"] if m["device"] != "vdd2"]
+            s["md_arrays"][0]["slaves"].remove("vdd2")
+            s["backup_sources"] = [b for b in s["backup_sources"] if b["device"] == "vdd1"]
+            return d
+        _, lines, _, _ = self.heal(dump())
+        self.assertIn(["esp", "vdd1", "vdd", "BC00-0001"], lines)
+        # An entry that names it on that other disk is another system's; so may be one of two.
+        entry = [e for e in dump()["boot"]["efi"]["entries"] if e.get("file")][0]
+        for more in (dict(entry, partition={"device": "vdd1"}), dict(entry, file="\\EFI\\fedora\\shimx64.efi")):
+            d = dump()
+            d["boot"]["efi"]["entries"].append(more)
+            _, lines, _, _ = self.heal(d)
+            self.assertEqual([x[0] for x in lines if x[0].endswith("esp")], ["lostesp"])
 
     def test_degraded_type_auto_and_two_lines(self):
         d = self.without(self.stick_dump(), "vda")
@@ -269,7 +400,7 @@ class Heal(unittest.TestCase):
             d["storage"]["fstab"].append(dict(self.efi_line(d), spec="UUID=BC00-0009", resolves_to=resolves))
             was = copy.deepcopy(d)
             _, lines, _, dg = self.heal(d)
-            self.assertEqual([x for x in lines if x[0] in ("esp", "noesp", "otheresp")], want)
+            self.assertEqual([x for x in lines if x[0].endswith("esp")], want)
             self.assertEqual(dg == was, not want)
 
     def test_degraded_which_copy(self):
@@ -291,12 +422,15 @@ class Heal(unittest.TestCase):
         # The array's disk with the system's loader before one without.
         _, lines, _, _ = self.heal(stray(base(), vdb1="EFI/BOOT/BOOTX64.EFI", vdc1="EFI/ubuntu/shimx64.efi"))
         self.assertIn(["esp", "vdc1", "vdc", "BC00-0001"], lines)
+        # Another system's alone on a member's disk, after one with nothing to tell.
+        _, lines, _, _ = self.heal(stray(base(), vdb1="EFI/fedora/shimx64.efi", vdc1="EFI/BOOT/BOOTX64.EFI"))
+        self.assertIn(["esp", "vdc1", "vdc", "BC00-0001"], lines)
         # The stray one alone: nothing to take it, and the layout as it was.
         d = stray(base(), vda1="EFI/fedora/shimx64.efi")
         d["storage"]["backup_sources"] = [b for b in d["storage"]["backup_sources"] if b["device"] in ("dm-0", "vda1")]
         was = copy.deepcopy(d)
         _, lines, _, dg = self.heal(d)
-        self.assertIn(["noesp", "/dev/disk/by-uuid/BC00-0001", "yes",
+        self.assertIn(["lostesp", "/boot/efi", "/dev/disk/by-uuid/BC00-0001", "yes",
                        "the other EFI partitions in the backup (vda1) don't look like this system's"], lines)
         self.assertEqual(dg, was)
 
@@ -309,6 +443,10 @@ class Heal(unittest.TestCase):
                            (f"{m}2\n" + grub.replace("/boot/efi", "/boot/efi2"), ""),
                            (f"chroot {t} grub2-mkconfig -o /boot/grub2/grub.cfg\n", ""),
                            (f"chroot {t} bootctl install --no-variables\n", "/boot/efi\n"),
+                           (f"mount -t ext4 -o rw /dev/sdq2 {t}/boot\nchroot {t} bootctl install --no-variables\n", "/boot/efi\n"),
+                           (f"mount -t ext4 -o rw /dev/sdq2 {t}/boot\nmount -t auto /dev/sdq1 {t}/efi/\n"
+                            f"chroot {t} bootctl install --no-variables\n", ""),
+                           (m.replace("vfat", "ext4") + "\n" + grub, "/boot/efi\n"),
                            (f"mount -t vfat /dev/sdq1 {t}/boot\nchroot {t} bootctl install --no-variables\n", "")):
             with self.subTest(plan=plan):
                 (self.t / "plan.txt").write_text(plan)
@@ -744,6 +882,7 @@ hsize() {{ echo "$1 B"; }}
 layout_info() {{ printf 'x\\n1\\n2\\n3\\n'; }}
 confirm_word() {{ echo "ASK: $1"; read -r w; [[ $w == "$2" ]] || die "not confirmed"; }}
 {function(t, "src_words")}
+{function(t, "esp_gone")}
 {function(t, "esp_words")}
 {function(t, "espcopy_words")}
 {case}
@@ -777,35 +916,46 @@ TGT=/mnt/bko-target LOG=/dev/null STACKSPY={STACKS}
         self.assertIn("layout-degraded.json", o)
         self.assertNotIn("EFI partition", o)
 
-    LEFT = "{}\tUUID=BC00-0001\t{}\t{}\n"
+    LEFT = "{}\t/boot/efi\tUUID=BC00-0001\t{}\t{}\n"
 
     def test_degraded_without_an_esp_is_refused(self):
-        # Where the boot stage would fail, before anything is erased, and with the reason.
-        no = self.LEFT.format("noesp", "yes", "the backup has no copy of it from another disk")
-        rc, o = self.degraded(self.GROUP + no, "a b c", plan=self.GRUB)
+        # No ESP of the system's left: whatever the boot stage would do, before the question.
+        no = self.LEFT.format("lostesp", "yes", "the backup has no copy of it from another disk")
+        shim = "chroot /mnt/bko-target grub2-mkconfig -o /x\n"
+        for plan in (self.GRUB, shim, self.MOUNT + self.GRUB):
+            rc, o = self.degraded(self.GROUP + no, "a b c", plan=plan)
+            self.assertEqual(rc, 2, o)
+            self.assertIn("DIE: it can't be built degraded: the EFI partition the system mounts at /boot/efi "
+                          "(UUID=BC00-0001) was on a missing disk, and the backup has no copy of it from another disk; "
+                          "nothing was changed", o)
+            self.assertNotIn("ASK:", o)
+        rc, o = self.degraded(self.GROUP + "lostesp\t-\t-\tno\tthe backup has no EFI partition from another disk\n", "a b c", plan=shim)
         self.assertEqual(rc, 2, o)
-        self.assertIn("DIE: it can't be built degraded: the EFI partition the system starts from (its /boot/efi, "
-                      "UUID=BC00-0001) was on a missing disk, and the backup has no copy of it from another disk; "
-                      "nothing was changed", o)
+        self.assertIn("the EFI partition the system starts from was on a missing disk, and the backup has no EFI", o)
+        # Copies that can't take its place: where the boot stage would fail.
+        rc, o = self.degraded(self.GROUP + self.LEFT.format("noesp", "yes", "its copies can't"), "a b c", plan=self.GRUB)
+        self.assertEqual(rc, 2, o)
+        self.assertIn("was on a missing disk, and its copies can't; nothing was changed", o)
         # An ESP copy that the plan doesn't mount, for whatever reason.
         rc, o = self.degraded(self.GROUP + "esp\tvdb1\tvdb\tBC00-0001\n", "a b c", plan=self.GRUB)
         self.assertEqual(rc, 2, o)
-        self.assertIn("(its /boot/efi) was on a missing disk, and the plan mounts nothing at /boot/efi", o)
+        self.assertIn("at /boot/efi (UUID BC00-0001) was on a missing disk, and the plan mounts no EFI partition at /boot/efi", o)
         # Whole, it doesn't matter.
         rc, o = self.degraded(self.GROUP + no, "a b c d", plan=self.GRUB)
         self.assertEqual(rc, 0, o)
         self.assertIn("layout-healed.json", o)
         # Before the disks are erased; the confirm screen has the note.
         t = self.t
-        self.assertLess(t.index("it can't be built degraded: the EFI partition"), t.index("THESE DISKS WILL BE ERASED"))
+        self.assertLess(t.rindex("it can't be built degraded: "), t.index("THESE DISKS WILL BE ERASED"))
         self.assertLess(t.index("|| esp_words\n"), t.index("THESE DISKS WILL BE ERASED"))
 
     def test_degraded_the_boot_stage_would_complete(self):
-        # Fedora's GRUB through shim: nothing is installed on an ESP, so nothing would fail.
-        no = self.LEFT.format("noesp", "no", "the backup has no copy of it from another disk")
+        # Fedora's GRUB through shim, with copies that can't take the place of a LABEL= line's:
+        # nothing is installed on an ESP, so nothing would fail.
+        no = self.LEFT.format("noesp", "no", "its copies can't take its place")
         rc, o = self.degraded(self.GROUP + no, "a b c", plan="chroot /mnt/bko-target grub2-mkconfig -o /x\n")
         self.assertEqual(rc, 0, o)
-        self.assertIn("(UUID=BC00-0001) was on a missing disk, and isn't made again: the backup has no copy of it", o)
+        self.assertIn("(UUID=BC00-0001) was on a missing disk, and isn't made again: its copies can't", o)
         self.assertIn("may not start from these disks", o)
         self.assertNotIn("emergency mode", o)
         # debian13-stack: GRUB on the other ESP, the line without nofail.

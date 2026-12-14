@@ -75,6 +75,10 @@ exit 0
 ''',
     "blkid": LOGGED + 'echo /dev/sda1\n',
     "tac": "#!/bin/sh\nawk '{ a[NR] = $0 } END { for (i = NR; i > 0; i--) print a[i] }'\n",
+    # The host's own sync flushes every disk of the machine running the
+    # tests: seconds each on a busy Mac, and bs1-restore syncs after each
+    # log line, so the runs took 30 s and timed out under t2 self-test.
+    "sync": "#!/bin/sh\nexit 0\n",
 }
 for _n in ("wipefs", "blockdev", "vgchange", "pvs", "mdadm", "zpool", "udevadm", "mount",
            "efibootmgr", "dmesg", "journalctl"):

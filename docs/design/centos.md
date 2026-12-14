@@ -1,9 +1,11 @@
-# CentOS Stream 10 on the Thinkpad, by its own installer
+# CentOS Stream 10 on real hardware (g3), by its own installer
 
 **The QEMU rehearsal PASSES** (rehearsal 4 from 212c3f21 and rehearsal 5
 from 56719a7e, 2026-12-12, copland; see "Rehearsals 4 and 5"). Nothing has
-run on the A100 yet; that waits for the user's go. How it got there: the
-first QEMU rehearsal (2026-12-12,
+run on real hardware yet. The user chose the testbed **g3** for that run,
+not the A100 (2026-12-14): "Real run (g3)" has it step by step. Elsewhere,
+"the A100" or "the Thinkpad" is the machine planned until then. How it got
+there: the first QEMU rehearsal (2026-12-12,
 on copland) installed CentOS Stream 10 and booted it to GDM, but its second
 boot failed on SSH: a fault of the rehearsal's QEMU, now fixed (see "First
 rehearsal"). The second answered on SSH and failed three checks before
@@ -21,7 +23,7 @@ support"). Its HoltTest1 guest is built and on cinqcent (see "HoltTest
 guest"); the runs on it wait for the user's go (see "The evidence for the
 restore output").
 
-BackShot1 on CentOS Stream needs the Thinkpad (the Lenovo A100) installed the
+BackShot1 on CentOS Stream needs the testbed installed the
 way a person installs CentOS Stream: Anaconda, "Encrypt my data", the
 partitions created automatically, no hand-made layout. This one uses
 Anaconda's "Standard Partition" scheme: LUKS2 on plain partitions, no LVM.
@@ -50,8 +52,8 @@ CentOS Stream 10 (x86_64), `CentOS-Stream-10-20261207.0-x86_64-dvd1.iso`:
   "digests signatures OK" means the key signed the RPM. A count other than
   5703 is a HARNESS line: the check broke, and it never passes.
 - CentOS Stream 10 is built for x86-64-v3. The script refuses a CPU without
-  avx, avx2, bmi1, bmi2, f16c, fma, abm (LZCNT), movbe or xsave. It has not
-  been checked that the A100's CPU has them; the script's check will say.
+  avx, avx2, bmi1, bmi2, f16c, fma, abm (LZCNT), movbe or xsave. g3's
+  i3-10110U has AVX2 (read on g3, 2026-12-14); the script checks the rest.
   The rehearsal runs QEMU with `-cpu host`.
 
 ## The method: Anaconda, kexec'd from the rescue system
@@ -67,7 +69,7 @@ This is as in alma.md:
   - No `inst.repo`: the DNF source is the image that dracut mounted.
   - No `console=`: Anaconda copies it to the new system (anaconda.conf's
     `preserved_arguments`).
-  - No `inst.sshd` on the Thinkpad. The installer's root has an empty
+  - No `inst.sshd` on a real machine. The installer's root has an empty
     password (lorax's `runtime-postinstall.tmpl`), and its
     `sshd_config.anaconda` allows root, passwords and empty passwords.
     `sshpw --sshkey` only adds a key; it sets no password. So with the
@@ -248,7 +250,7 @@ the script. Each place it could end up is covered:
   first. Any log that holds the passphrase stays behind and is named in
   `SKIPPED`, and `RESULT` is then `FAILED-LEAK`: Anaconda copies those same
   logs to the new system's /var/log/anaconda after `%post`, so that system
-  must not be used or backed up. On the Thinkpad, `RESULT` is the only check
+  must not be used or backed up. On a real machine, `RESULT` is the only check
   of this.
 
 ### What is not the installer's
@@ -997,9 +999,10 @@ crypttab. Its systemd-boot step (`load/gentoo_bls.rs`) and PCLinuxOS's
 - **What is under a device.** `..` in sysfs is followed only to a block
   device, as dracut's `check_block_and_slaves_all` does. An NVMe disk's `..`
   is its controller, whose `dev` is a character device's number (`236:0`);
-  as a block device that number is another device or none. The A100 has
-  NVMe and the QEMU cycle virtio, so only the unit tests show this: their
-  fake sysfs has an NVMe disk in its controller's directory.
+  as a block device that number is another device or none. g3's disk is SATA
+  and the QEMU cycle's virtio, so only the unit tests show this, also after
+  the g3 run: their fake sysfs has an NVMe disk in its controller's
+  directory.
 - **What else `--add-device` changes in an image.** The partition joins
   `host_fs_types` as crypto_LUKS. With `hostonly_cmdline=yes`, 90crypt then
   writes its `rd.luks.uuid=` to `etc/cmdline.d/90crypt.conf`, as it did in
@@ -1320,7 +1323,7 @@ ssh "$H" 'cd ~/backotter-work && K=/bkoscratch/holttest1d/centos1/centos && WEAR
   one remade by the step before it.
 
 **3. The whole BackShot1 cycle on the adopted system**, in QEMU. This is the
-case the fix is for, and it must pass before the A100 run. The rehearsal
+case the fix is for, and it must pass before the real run. The rehearsal
 above stops after the unlock boots. `bs1-qemu.py` runs the rest on the
 HoltTest guest, as in alma.md's step 4: it adopts, boots with the drive and
 without it, backs up, restores from the rescue stick onto the same disk,
@@ -1360,41 +1363,340 @@ move it to `/bkoscratch/centos-wt/fail-bs1-N`. Not seen before this run:
 bs1-verify's list of files an EL10 boot changes is AlmaLinux Workstation's,
 and Server with GUI may touch others.
 
-## Real run (the A100)
+## Real run (g3)
 
-The testbed is `a100` (`testvm/realworld/backshot1/a100.conf`; the machine's
-name was `thinkpad` until 2026-12-13): host name `a100`, disk
-`S7XMNF0Y787118`, and as the backup drive its own rescue stick's ext4
-partition 4, `LABEL=bs1-a100` (mybig512 before). BackShot1's steps after the
-install are `backshot1 --on a100 STEP`; there is no default testbed. It needs
-the user's go.
+**Not run yet.** The testbed is `g3`, not the A100 (user, 2026-12-14). This
+section was worked out from the code and from the records of the runs before
+it on g3 (TUXEDO, ZimaOS, Nobara's install). Nothing in it has been run.
+`testvm/realworld/backshot1/README.md` ("g3's switch", "Putting a bootstrap
+on the drive") and docs/design/tuxedo.md's "Real run" are the models.
 
-Copy these to that partition:
+| | |
+|---|---|
+| Machine | GMKtec NucBox G3 Pro, i3-10110U, 16 GB, UEFI, Secure Boot off |
+| Erased, twice (install, restore) | SATA `sda`, serial `TTSMA259LX00914`, 477 GB; it holds a released Nobara install: LVM on LUKS, nothing to keep |
+| The drive | the rescue stick's own partition 4, `sdb4`, **ext4**, `LABEL=bs1-g3`; the stick's serial is `FC012A3B5455B`, and it reads as ISO 9660 as a whole |
+| The backup | Bigfoot's REST server (`g3.conf`'s `BACKUP_REPO`) |
 
-- `testvm/realworld/centos-bootstrap.sh` → `backshot1/centos/centos-bootstrap.sh`
-- `CentOS-Stream-10-20261207.0-x86_64-dvd1.iso` → `backshot1/centos/`
-- `backshot1/keys/disk-passphrase` (`printf '%s'`, no newline), next to the
-  existing `authorized_keys` and `ssh_host_ed25519_key{,.pub}`.
+### What the code says
 
-On the rescue system, as root:
+**`centos-bootstrap.sh` needs no change for g3.** So the script that runs is
+the one rehearsals 4 and 5 passed (`git diff 56719a7e` shows two comment
+lines), and no new rehearsal is needed. Read for g3:
+
+- **The refusals.** ISO, KEYS_DIR and `/cdrom` must not be on the disk to
+  erase: they are on sdb, it is sda. That the drive is the stick the rescue
+  system was started from is refused nowhere, and the fake mybig512 in the
+  rehearsals was booted the same way.
+- **ext4.** The script takes it. The pinned ISO's `initrd.img` has `ext4`,
+  `jbd2` and `mbcache` beside `xfs` (listed 2026-12-14), and its
+  `anaconda-diskroot` mounts the device by `mount -o ro DEVICE`, no type
+  named. The rehearsals' partition 4 was XFS, so ext4 there is new.
+- **The read-only remount** is of partition 4 alone; the live system runs
+  from partition 1 and RAM. If a file on partition 4 is open for writing, the
+  script says the drive "stays read-write" and goes on; the installer's mount
+  then replays ext4's journal. So write no log there.
+- **The udev rule** names the stick by `ID_SERIAL_SHORT`, which the script
+  reads on g3 and prints. If the installer's udev gave another one, dracut
+  would find no installer: it stops in the initramfs, nothing erased.
+- **`%pre`** finds sda by its serial again, and checks that it is not USB,
+  not the drive's disk, not mounted, and has the size seen before.
+- **The CPU.** Comet Lake has all nine flags; only `avx2` was read on g3. The
+  dry run checks the rest.
+
+**The stick's switch goes to "internal" before the kexec.** Anaconda restarts
+g3 by itself, so `backshot1 reboot` has no chance to set it, and at "stick"
+g3 would end in its rescue system. The kexec doesn't pass through the
+firmware or the stick's GRUB, so the switch doesn't disturb it; it counts at
+the installer's restart. There is no driver step that sets it without a
+restart: `bs1-stick-switch internal` is run by hand, below. A forgotten
+switch costs nothing but time: g3 comes up in the rescue system, and
+`backshot1 --on g3 reboot` sets it and starts CentOS.
+
+**No `bs1-efi oneshot` is needed**, unlike for Nobara. Once the stick has
+left, g3's firmware follows BootNext, else `BootOrder`.
+
+- Nobara's installer made no entry, and pointed BootNext at the first of
+  `BootOrder`, which was the erased ZimaOS's.
+- Anaconda (rhel-10's `bootloader/efi.py`) deletes the entries named
+  "CentOS Stream", then runs `efibootmgr -c -w -L "CentOS Stream" … -l
+  \EFI\centos\shimx64.efi`, which puts the new one first in `BootOrder`. It
+  doesn't touch BootNext. When efibootmgr fails, so does the install
+  (RESULT `FAILED`), so this can't go unseen.
+- Old entries (ZimaOS, Fedora, debian) stay behind it and do no harm. An old
+  **BootNext** would go first. `bs1-stick-switch internal` deletes it only
+  when it names "BKO rescue", so step 4 looks, and deletes another.
+- BackShot1's restore sets BootNext to the restored system's entry itself.
+
+**The initramfs after adopt has what the stick needs.** bs1-luks writes
+`add_drivers+=` with `usb_storage uas sd_mod xhci_pci ext4` (those the kernel
+has as modules or built in) and `filesystems+=" ext4 "` into
+`/etc/dracut.conf.d/90-backshot1.conf`, whatever / is on. The restore brings
+that file back, and its dracut also adds every module the restored image had.
+
+- **Seen in QEMU:** `bs1-qemu.py`'s drive is **ext4** too (`BKOBACKUPA`, a
+  USB disk of its own). In its cycle of 2026-12-14 on cinqcent (bko-holt from
+  f20e0a2e, log `/bkoscratch/centos-wt/bs1-centos.log`: `PASS`) the restored
+  image has `ext4`, `jbd2`, `usb-storage`, `uas` and `backshot1-keydev.conf`,
+  and both crypttab lines with the drive's key; the restored system opened
+  all three volumes from the drive.
+- The bootstrap rehearsals' drive was XFS, on a hybrid-ISO disk like g3's
+  stick. So both halves have been seen, each in its own run: g3 is the first
+  with ext4 on a hybrid-ISO stick.
+
+### The passphrase
+
+The user set one fixed password for BackShot tests (2026-12-14), and does not
+mind it being logged. Its value is in the controller's memory note
+`backshot-test-password.md`, and stays out of this repo.
+
+- A file of its own on the controller, `~/.ssh/backshot1/g3-centos-disk-passphrase`.
+  `~/.ssh/backshot1/g3-disk-passphrase` is left as it is: g3's older backups
+  need it.
+- On the drive it replaces `keys/disk-passphrase`, the one name every script
+  reads. **Before an older backup is restored on g3, put
+  `g3-disk-passphrase` back there.**
+- `tester` gets the same password over SSH after the first boot. Not in the
+  kickstart: `%post` fails the install when the passphrase is in a file of
+  the new system, and `/root/tester-password` would be one.
+
+### Step 0. On Bigfoot: the files and the tools
+
+g3 isn't touched. CentOS support is on this branch only, in bko-holt and in
+`bs1-luks`: the driver and the scripts must be this worktree's, and bko-holt
+must be built from this branch. Build from its head; `holt/src` is 97db39fd's.
+The binary of the QEMU runs (from f20e0a2e, sha256 `94a3c42a0f36…`) is the
+same for CentOS but for the warnings about lost crypttab lines, whose shell
+has not met a real dracut yet: if it fails there, that one is the way back.
 
 ```
-mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-a100 /mnt/bs1-backup
-bash /mnt/bs1-backup/backshot1/centos/centos-bootstrap.sh S7XMNF0Y787118 \
-  /mnt/bs1-backup/backshot1/centos/CentOS-Stream-10-20261207.0-x86_64-dvd1.iso /mnt/bs1-backup/backshot1/keys a100
+W=~/backotter-work/centos-g3; mkdir -p $W/state $W/tools
+cat >$W/env.sh <<'ENV'
+set -o pipefail
+W=~/backotter-work/centos-g3; R=~/git/backotter-os-centos; D=$R/testvm/realworld/backshot1
+K=~/.ssh/backshot1; P=$K/g3-centos-disk-passphrase; SER=TTSMA259LX00914
+B=/mnt/bs1-backup/backshot1; ISO_NAME=CentOS-Stream-10-20261207.0-x86_64-dvd1.iso; ISO=$B/centos/$ISO_NAME
+export BS1_HOST=g3.local BS1_STATE=$W/state
+[ -s $W/state/net ] || echo 192.168.68.185/24 >$W/state/net
+OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 -i $K/id_ed25519 -o IdentitiesOnly=yes
+      -o HostKeyAlias=bs1-thinkpad -o UserKnownHostsFile=$K/known_hosts -o StrictHostKeyChecking=yes)
+rescue() { ssh "${OPTS[@]}" "backotter@$(cat $W/state/rescue-ip)" "$@"; }
+put() { rescue "sudo -n sh -c 'umask 077; cat >$B/$2'" <"$1"; }
+G() { ssh "${OPTS[@]}" "root@$BS1_HOST" "$@"; }
+bs() { "$D/backshot1" --on g3 "$@"; }
+ENV
+. $W/env.sh
+
+# The passphrase, from the memory note, never typed or shown.
+N=~/.claude/projects/-home-m-git-backotter/memory/backshot-test-password.md
+[ -e $P ] || (umask 077; sed -n 's/^User, .* BackShot tests is `\([^`]*\)`.*/\1/p' $N | tr -d '\n' >$P)
+wc -c <$P        # 8 or more
+
+# bko-holt for x86-64, on a farm host (not cinqcent's centos-wt: the evidence's).
+git -C $R status --short; git -C $R rev-parse HEAD | tee $W/tools.commit       # clean
+H=m@copland.local
+rsync -a --delete --exclude .git --exclude target $R/ $H:backotter-work/centos-g3-wt/
+ssh $H 'T=/mnt/bko-ram/centos-g3-build; mkdir -p $T /bkoscratch/centos-g3 && cd ~/backotter-work &&
+  WEAR_TAG=bs1:centos-g3:build ./cmp-run.sh --reserve 3 4 env TMPDIR=$T HOLT_SRC=/home/m/backotter-work/centos-g3-wt/holt \
+    HOLT_OUT=/bkoscratch/centos-g3/holt-bin HOLT_LOGS=/bkoscratch/centos-g3/holt-logs \
+    /home/m/backotter-work/centos-g3-wt/testvm/holttest1d/build-holt.sh linux; rc=$?; rm -rf $T; exit $rc'
+scp $H:/bkoscratch/centos-g3/holt-bin/bko-holt $W/tools/
+
+# rustic-bko 0.12.0+backotter.8 for x86-64: TUXEDO's and ZimaOS's on g3.
+cp ~/backotter-work/tuxedo-g3/tools/rustic-bko $W/tools/
+sha256sum $W/tools/* | tee $W/tools.sha256     # rustic-bko: 7098bc27ea65...
+file $W/tools/*                                 # both x86-64, static
 ```
 
-- `--dry-run` first, if wanted (as an argument: `sudo` keeps it).
-- The script prints `BKO-CENTOS-KEXEC`, then SSH drops.
-- No `--installer-sshd` here: the installer runs no sshd. Its progress is on
-  the A100's screen; its logs and `RESULT` land on the drive's
-  `backshot1/centos/install-<time>/`. Go on to BackShot1 only if `RESULT` is
-  `BKO-CENTOS-INSTALL-OK`.
-- It reboots into CentOS Stream. Until bs1-adopt, every boot asks for the
-  passphrase (Plymouth). It is asked once: systemd-cryptsetup tries the
-  cached passphrase on the other volumes.
+### Step 1. Look at g3
 
-## Unverified until the A100 run
+It must be up from its stick, and hold nothing anybody wants. Nothing is
+changed. No other driver may use g3 meanwhile (BackShot1All's g3 lane, say):
+the driver's lock doesn't cover the install, which is no step of the driver's.
+
+```
+. ~/backotter-work/centos-g3/env.sh
+bs find-rescue                                  # RESCUE=192.168.68.185
+rescue 'hostname; lsblk -o NAME,SIZE,TYPE,TRAN,SERIAL,FSTYPE,LABEL,MOUNTPOINTS; cat /sys/kernel/security/lockdown;
+  ls -d /sys/firmware/efi/runtime-map/0; sudo -n efibootmgr; findmnt -S LABEL=bs1-g3' </dev/null
+```
+
+- `backotter`; sda is `TTSMA259LX00914`, with no mount point; one stick;
+  `[none]`.
+- `runtime-map/0` must be there: from it the kexec'd kernel gets its EFI
+  runtime services, and without them Anaconda would install as for a BIOS
+  machine.
+
+### Step 2. The files on the stick's partition 4
+
+```
+rescue "sudo -n sh -c 'mkdir -p /mnt/bs1-backup; findmnt -S LABEL=bs1-g3 >/dev/null || mount -t ext4 LABEL=bs1-g3 /mnt/bs1-backup;
+  mkdir -p $B/centos && mkdir -p -m 700 $B/keys; df -h /mnt/bs1-backup; ls -la $B $B/keys'" </dev/null       # 12 GB free, or more
+
+# The passphrase there now: the controller must have it before it goes.
+rescue "sudo -n cat $B/keys/disk-passphrase" </dev/null | cmp - $K/g3-disk-passphrase && echo SAVED-ALREADY
+```
+
+Go on only after `SAVED-ALREADY` (or when there is no such file). Otherwise
+copy it to a file of its own in `~/.ssh/backshot1` first.
+
+```
+put $P keys/disk-passphrase
+put $K/id_ed25519.pub keys/authorized_keys
+put $K/ssh_host_ed25519_key keys/ssh_host_ed25519_key
+put $K/ssh_host_ed25519_key.pub keys/ssh_host_ed25519_key.pub
+put $R/testvm/realworld/centos-bootstrap.sh centos/centos-bootstrap.sh
+for f in bs1-common bs1-efi bs1-stick-switch; do put $D/$f $f; done
+put $D/g3.conf bs1.conf
+ssh -o BatchMode=yes m@copland.local "cat /bkoscratch/rebuild-inputs/centos10/$ISO_NAME" </dev/null | rescue "sudo -n sh -c 'cat >$ISO'"
+rescue "sudo -n stat -c %s $ISO" </dev/null     # 10988158976; the script checks the sha256
+```
+
+### Step 3. The dry run
+
+Everything up to the kexec's load, then unloaded again: nothing is erased.
+
+```
+rescue "sudo -n bash $B/centos/centos-bootstrap.sh --dry-run $SER $ISO $B/keys g3" </dev/null 2>&1 | tee $W/dry-run.log
+```
+
+It must say:
+
+- `the disk: /dev/sda (TTSMA259LX00914, …`
+- `the drive: /dev/sdb4 (ext4, UUID …) on /dev/sdb, a hybrid ISO as a whole (serial FC012A3B5455B)`
+- no `stays read-write`
+- at the end `BKO-CENTOS-KEXEC-DRY`
+
+### Step 4. The switch, then the install. THIS ERASES g3's INTERNAL DISK
+
+**From here until step 6 a person is at g3, with a screen and a keyboard.**
+
+```
+rescue "sudo -n bash $B/bs1-stick-switch internal" </dev/null        # the stick's switch (...) is at "internal"
+rescue 'sudo -n efibootmgr | grep ^BootNext' </dev/null && rescue 'sudo -n efibootmgr -N' </dev/null
+rescue "sudo -n bash $B/centos/centos-bootstrap.sh $SER $ISO $B/keys g3" </dev/null 2>&1 | tee $W/bootstrap.log
+```
+
+- Run the last line only if the first said so. The `efibootmgr -N` runs only
+  when a BootNext is left.
+- It ends in `BKO-CENTOS-KEXEC`, and SSH drops about 3 s later. A connection
+  lost before that line stops the script with nothing erased.
+- The installer has no SSH. With `inst.text quiet` its screen stands still
+  for minutes while packages install: **leave it alone for 25 minutes.** (On
+  the A100, AlmaLinux's first install was cut short by a person who thought
+  it hung.) It took 6 min in QEMU; from a USB stick it may take longer.
+- It restarts by itself. The stick says "leaving the stick for the internal
+  disk" and waits 5 s: **don't press Esc.** Then CentOS asks for the
+  passphrase.
+
+### Step 5. The first boot: the passphrase is typed once, at g3
+
+US layout. One prompt: the other two volumes open with what was typed. Then,
+on Bigfoot:
+
+```
+. ~/backotter-work/centos-g3/env.sh
+for i in 1 2 3; do bs wait-host && break; done  # g3, CentOS Stream 10 (Coughlan)
+G "mkdir -p /mnt/bs1-backup; findmnt -S LABEL=bs1-g3 >/dev/null || mount -t ext4 LABEL=bs1-g3 /mnt/bs1-backup;
+  cat \$(ls -d $B/centos/install-* | tail -n 1)/RESULT; efibootmgr; lsblk -o NAME,SIZE,TYPE,TRAN,SERIAL,FSTYPE,MOUNTPOINTS;
+  cat /etc/crypttab; getenforce; ip -br addr; systemctl is-system-running --wait; systemctl --failed --no-legend" </dev/null
+```
+
+Go on only if `RESULT` is `BKO-CENTOS-INSTALL-OK`. BootCurrent should be
+"CentOS Stream". If g3 doesn't answer:
+
+- **`g3.local` is the fixed address 192.168.68.185 on Bigfoot**
+  (`/etc/hosts`). The router may give CentOS another: look for
+  `e0:51:d8:20:b1:d5` in `ip neigh` after a ping sweep, and set `BS1_HOST`
+  to that address in env.sh.
+- **The rescue system came up instead:** `bs find-rescue`, read `RESULT` on
+  the stick, and if it is OK, `bs reboot`.
+- **The installer stopped** (an error on the screen): turn g3 off and on, and
+  press Esc at "leaving the stick" for the rescue system. The logs and
+  `RESULT` are in `backshot1/centos/install-<time>/` on partition 4, unless
+  it stopped before it could write them.
+
+Until adopt, every boot asks for the passphrase.
+
+### Step 6. Stage, tester's password, adopt, one restart
+
+Nobody needs to type from here on.
+
+```
+bs stage $W/tools
+{ printf 'tester:'; cat $P; echo; } | G chpasswd && { cat $P; echo; } | G 'cat >/root/tester-password'
+bs adopt 2>&1 | tee $W/adopt1.log               # family S, three volumes, "remaking the initramfs", ok
+bs adopt 2>&1 | tee $W/adopt2.log               # "the initramfs isn't remade"
+G 'i=/boot/initramfs-$(uname -r).img; lsinitrd $i | grep -E "/(ext4|jbd2|usb-storage|uas|sd_mod)\.ko|backshot1-keydev";
+  lsinitrd -f etc/crypttab $i; cat /etc/crypttab /etc/dracut.conf.d/90-backshot1.conf' </dev/null | tee $W/initramfs-adopted.txt
+
+b=$(G cat /proc/sys/kernel/random/boot_id </dev/null); G 'sync; systemctl reboot' </dev/null
+for i in $(seq 60); do sleep 10; n=$(G cat /proc/sys/kernel/random/boot_id </dev/null 2>/dev/null) && [ "$n" != "$b" ] && break; done
+bs wait-host; bs unlock                         # UNLOCK=drive
+```
+
+- The image must have `ext4`, `usb-storage`, `uas` and `backshot1-keydev`,
+  and two crypttab lines (root, swap) with
+  `/backshot1/keys/disk-passphrase:LABEL=bs1-g3`; `/etc/crypttab` has three.
+- The restart is `systemctl reboot`, not `bs reboot`, which is for the stick.
+  The switch rests at "internal".
+- If g3 doesn't come back, it may be at the passphrase prompt: that is the
+  fallback after 30 s without the key, and somebody must type it.
+
+### Step 7. The backup
+
+```
+G 'systemctl stop dnf-makecache.timer fwupd-refresh.timer packagekit 2>/dev/null; systemctl --failed --no-legend' </dev/null
+bs preflight                                    # UNLOCK=drive, PREFLIGHT OK
+bs phase1 --detach 2>&1 | tee $W/phase1.log     # ends with RUN=centos-10-STAMP
+RUN=$(sed -n 's/^RUN=//p' $W/phase1.log | tail -n 1); echo "$RUN" | tee $W/RUN
+bs to-stick                                     # sets the switch to "stick", and finds the rescue system
+bs plan $RUN 2>&1 | tee $W/plan.log             # writes to sda alone
+```
+
+### Step 8. The restore. THIS ERASES g3's INTERNAL DISK AGAIN
+
+```
+. ~/backotter-work/centos-g3/env.sh; RUN=$(cat $W/RUN)
+rescue 'lsblk -dnro NAME,SERIAL | grep TTSMA259LX00914' </dev/null
+bs phase2 $RUN 2>&1 | tee $W/phase2.log         # RESULT: PASS
+rescue "sudo -n grep -rn 'warning: the remade initramfs' $B/runs/$RUN/restores" </dev/null        # nothing: no crypttab line lost
+bs reboot                                       # the switch to "internal" first; BootNext is the restore's
+bs wait-host && bs verify $RUN 2>&1 | tee $W/verify.log     # UNLOCK=drive, RESULT: PASS
+G 'i=/boot/initramfs-$(uname -r).img; lsinitrd $i | grep -E "/(ext4|jbd2|usb-storage|uas|sd_mod)\.ko|backshot1-keydev";
+  lsinitrd -f etc/crypttab $i' </dev/null | tee $W/initramfs-restored.txt
+```
+
+Nothing is typed at that boot. `verify` should start within about 10 min of
+it: `dnf-makecache.timer` is back after a restart. g3 is left on the restored
+CentOS, its switch at "internal". Phase 1 has copied the run's record to
+`~/backotter-work/backshot1-runs/TTSMA259LX00914/` on Bigfoot.
+
+### A person is needed at g3
+
+1. From step 4 to step 5: watching the installer, and typing the passphrase
+   once at the first boot.
+2. Only if something fails: Esc at "leaving the stick" for the rescue system,
+   the passphrase at a boot the drive didn't unlock, the power button.
+
+### The risks
+
+- **The disk is erased early in the install.** If the install then fails, g3
+  has no system; the stick still starts by Esc, and the bootstrap can run
+  again.
+- **The kexec on real hardware is new for CentOS's kernel.** The screen may
+  stay dark, though AlmaLinux's, done the same way, worked on the A100.
+  `RESULT` and SSH after the first boot tell, not the screen.
+- **One stick is everything:** the live system, the ISO, the keys and the
+  run's records. If it drops off the bus during the install, the install
+  fails.
+- **The connection is bound to the installer's name for the NIC** (see "First
+  rehearsal"). The same kernel names it on the installed system, so it should
+  be the same. If not, g3 comes up with no network and needs a person at its
+  console; root is locked and `tester`'s password is still the random one, so
+  the way in is the rescue system.
+
+## Unverified until the g3 run
 
 The first rehearsal settled these: the `.treeinfo` values,
 `graphical-server-environment` in the comps, blivet with the hybrid-ISO
@@ -1408,16 +1710,39 @@ passphrase opening all three volumes. The second settled these:
 - kdump with a LUKS root leaves no failed unit: kdump.service built its
   initramfs and started.
 
-Still open:
-
 Rehearsals 4 and 5 settled the drive and no-drive boots, crypttab's
 `systemd-cryptsetup@home.service` replacing gpt-auto's with no harm from
 gpt-auto's leftovers, and the RPM check under SELinux.
 
-- That kexec, the kexec'd kernel's EFI runtime services, and the A100's
-  graphics and NIC all work on the A100 (as in alma.md). In QEMU the kexec
-  and the install worked.
-- That mcelog starts cleanly on the A100's Intel N100.
+**What g3 shows for the first time:**
+
+- The kexec into CentOS's kernel on real hardware: its EFI runtime services
+  (Anaconda's efibootmgr), g3's graphics and NIC. In QEMU they worked; on the
+  A100 AlmaLinux's did (alma.md).
+- The installer reading the ISO and the keys from ext4, and from a real USB
+  stick.
+- A disk that isn't blank: `clearpart --all` over Nobara's LVM on LUKS.
+- The stick's switch across a restart that nobody's script asked for, and
+  g3's firmware following Anaconda's entry in `BootOrder`.
+- SATA: the installer, host-only dracut, and the second dracut run's
+  `--add-device` on a SATA partition. QEMU's cycle was on virtio.
+- The key read from ext4 on a hybrid-ISO stick, by the initramfs and by the
+  booted system under SELinux (`keydev-home`), with a real stick's delay.
+- A 477 GB disk: / at 70 GiB, the rest /home.
+- CentOS's backup in a network repository, and its restore from there.
+- That mcelog starts cleanly on a real Intel CPU. In the rehearsal's VM, on
+  an AMD host, it fails ("Rehearsal 2", cause 1).
+
+**What stays unshown after it:**
+
+- **NVMe.** g3's disk is SATA, so `--add-device` on an NVMe partition (whose
+  `..` in sysfs is the controller) stays with the unit tests.
+- Secure Boot, which is off on g3 and refused by the bootstrap.
+- The A100 itself.
+- A firmware that follows BootNext with the stick in: g3's doesn't.
+
+Also open:
+
 - Keys the typer sends after the volumes opened land at GDM's prompt (the
   first rehearsal's secure log shows them as failed logins for tester).
   Whether the text of one is logged anywhere is still for no_leak over

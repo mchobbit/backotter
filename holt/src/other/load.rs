@@ -2931,4 +2931,148 @@ mod tests {
             b.notes
         );
     }
+
+    // ---- Audit 2026-12-14, integer math and sizes (r2numbers) --------------
+
+    /// Audit r2numbers-3: NetBSD's disklabel counts a disk's sectors in 32
+    /// bits (`d_secperunit`; a bigger disk's "total sectors" is capped at
+    /// 4294967295), while its GPT and wedges are 64-bit.  A 4 TB disk with a
+    /// root partition reaching past sector 2^32 is to be dumped, seen as a
+    /// target and written at its real size.  The fake NetBSD also answers
+    /// drvctl's sectors-per-unit, the 64-bit count (not tried on a real
+    /// NetBSD): a fix that asks something else adds that answer here.
+    #[test]
+    fn audit_r2numbers3_a_netbsd_disk_over_2_tib_keeps_its_size() {
+        use crate::load::{Stage, commands, target::Mapping, writetable};
+        use std::os::unix::fs::FileExt;
+        // What the dump, the target scan and the partition stage's SIZE say
+        // of a disk of SECTORS 512-byte sectors, and write-table's answer to
+        // the dump's disk at that SIZE: empty when all four are right.
+        let wrong_about = |sectors: u64| -> Vec<String> {
+            let bytes = sectors * 512;
+            // The disk: a sparse file with its GPT, swap then the root, to
+            // the last usable sector.
+            let gpt = crate::json::parse(&format!(
+                r#"{{"size_bytes": {bytes}, "partition_table": {{"type": "gpt", "sector_size": 512, "disk_guid": "0a1b2c3d-4e5f-4061-8293-a4b5c6d7e8f9"}},
+                  "partitions": [
+                    {{"number": 1, "start_lba": 2048, "sectors": 8388608, "type": "49f48d32-b10e-11dc-b99b-0019d1879648", "uuid": "11111111-2222-4333-8444-555555555555", "partlabel": "swap0"}},
+                    {{"number": 2, "start_lba": 8390656, "end_lba": {}, "type": "49f48d5a-b10e-11dc-b99b-0019d1879648", "uuid": "66666666-7777-4888-9999-aaaaaaaaaaaa", "partlabel": "root"}}]}}"#,
+                sectors - 34
+            ))
+            .unwrap();
+            let t = Tree::new("audit-r2numbers3");
+            t.file("/dev/rsd0d", []).file(
+                "/etc/fstab",
+                "NAME=root / ffs rw 1 1\nNAME=swap0 none swap sw 0 0\n",
+            );
+            let disk = std::fs::OpenOptions::new()
+                .write(true)
+                .open(t.p("/dev/rsd0d"))
+                .unwrap();
+            disk.set_len(bytes).unwrap();
+            for (off, b) in writetable::plan(&gpt, bytes).unwrap() {
+                disk.write_all_at(&b, off).unwrap();
+            }
+            let label = format!(
+                "# /dev/rsd0d:\ntype: SCSI\nbytes/sector: 512\ntotal sectors: {}\n\n4 partitions:\n#        size    offset     fstype [fsize bsize cpg/sgs]\n d: {0}         0     unused      0     0\n",
+                sectors.min(u64::from(u32::MAX))
+            );
+            let wedges = format!(
+                "/dev/rsd0d: 2 wedges:\ndk0: swap0, 8388608 blocks at 2048, type: swap\ndk1: root, {} blocks at 8390656, type: ffs\n",
+                sectors - 34 - 8_390_656 + 1
+            );
+            let r = FakeRunner::default()
+                .with("uname -s", "NetBSD")
+                .with("uname -r", "11.0")
+                .with("sysctl -n machdep.bootmethod", "bios")
+                .with("sysctl -n hw.disknames", "sd0 dk0 dk1 cd0")
+                .with("disklabel sd0", &label)
+                .with("dkctl sd0 listwedges", &wedges)
+                .with(
+                    "drvctl -p sd0 disk-info/geometry/sectors-per-unit",
+                    &format!("{sectors}\n"),
+                );
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let mut wrong = Vec::new();
+
+            let v = crate::other::dump(&sys, Family::NetBsd, "2026-12-14T00:00:00Z", &[]).unwrap();
+            let d = v.at(&["storage", "disks", "0"]).unwrap();
+            // Control: the table and both partitions were read.
+            assert_eq!(
+                d.get("partitions").and_then(Value::as_array).map(Vec::len),
+                Some(2),
+                "{}",
+                d.compact()
+            );
+            let dumped = d.get_u64_lenient("size_bytes").unwrap();
+            if dumped != bytes {
+                wrong.push(format!(
+                    "the dump says {dumped} bytes, the disk has {bytes}"
+                ));
+            }
+            let scanned = raw_disks(&sys, Family::NetBsd)[0].size;
+            if scanned != bytes {
+                wrong.push(format!(
+                    "the target scan says {scanned} bytes, the disk has {bytes}"
+                ));
+            }
+
+            // The partition stage's write-table, its SIZE worked out by sh
+            // on the target (a disk like the source's).
+            let l = Layout::from_json(v.clone()).unwrap();
+            let b = commands::build(
+                &l,
+                &opts(),
+                &Mapping {
+                    pairs: vec![("sd0".into(), "sd1".into())],
+                    ..Mapping::default()
+                },
+            );
+            let script = b
+                .stage(Stage::Partition)
+                .iter()
+                .filter_map(|c| c.argv.get(2))
+                .find_map(|s| s.split_once(" write-table ").map(|(_, rest)| rest))
+                .unwrap_or_else(|| panic!("no write-table: {:?}", b.problems));
+            // The target's disklabel and drvctl, programs on PATH.  Each is
+            // written by a child process, so that no fd of this one is open
+            // for writing when another test's thread forks (ETXTBSY).
+            for (name, body) in [
+                ("disklabel", format!("printf '%s' '{label}'")),
+                ("drvctl", format!("echo {sectors}")),
+            ] {
+                let st = std::process::Command::new("/bin/sh")
+                    .args([
+                        "-c",
+                        "printf '#!/bin/sh\\n%s\\n' \"$2\" >\"$1\" && chmod 755 \"$1\"",
+                        "sh",
+                    ])
+                    .arg(t.p(name))
+                    .arg(body)
+                    .status()
+                    .unwrap();
+                assert!(st.success());
+            }
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("echo {script}")])
+                .env("PATH", format!("{}:/usr/bin:/bin", t.root().display()))
+                .output()
+                .unwrap();
+            let words = String::from_utf8(out.stdout).unwrap();
+            let size: u64 = words.split_whitespace().last().unwrap().parse().unwrap();
+            if size != bytes {
+                wrong.push(format!(
+                    "write-table is given {size} bytes, the disk has {bytes}"
+                ));
+            }
+            if let Err(e) = writetable::plan(d, size) {
+                wrong.push(format!("write-table of the dump's disk: {e}"));
+            }
+            wrong
+        };
+        // Control: 1 TB, all of it within disklabel's 32 bits.
+        assert_eq!(wrong_about(1_953_525_168), Vec::<String>::new());
+        let wrong = wrong_about(7_814_037_168);
+        assert!(wrong.is_empty(), "a 4 TB disk:\n{}", wrong.join("\n"));
+    }
 }

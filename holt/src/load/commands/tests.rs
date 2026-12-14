@@ -9956,3 +9956,156 @@ fn audit_r2fields8_grub_in_a_partition_boots_again() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}\nnotes {:?}\n{steps}", b.notes);
 }
+
+// ---- Audit 2026-12-14, integer math and sizes (r2numbers) ------------------
+
+/// Audit r2numbers-2: a pool made on 512-byte-sector disks with the ashift
+/// property 0 (automatic) has ashift 9 vdevs.  `min_auto_ashift` is only a
+/// floor: OpenZFS takes a new vdev's ashift from the disk's physical sector
+/// size where that is larger, so on a 512e replacement disk (logical 512,
+/// physical 4096; load compares the logical sizes only) the pool comes back
+/// ashift 12, and it can't be changed after.  The maximum over the vdevs
+/// also raises the data vdevs to 12 where only a log vdev is 12, on disks
+/// like the source's own.
+///
+/// The plan's `zpool create` is run by sh with a fake zpool that notes its
+/// words and the module's two limits at that moment; vdev.c's rule (OpenZFS
+/// 2.4.5, `vdev_open` and `vdev_ashift_optimize`) then gives the ashift of
+/// the data vdev it makes.
+#[test]
+fn audit_r2numbers2_an_ashift_9_pool_is_made_ashift_9_again() {
+    // debian13-zfs's dump with the pool's ashift 0 and its data vdev's 9;
+    // LOG: a log vdev of that ashift on vda2 (its swap otherwise).
+    let source = |log: Option<u64>| -> Value {
+        let mut v = zfs_corpus_json("debian13-zfs");
+        let pool = v
+            .at_mut(&["storage", "zfs", "tools", "imported_pools", "0"])
+            .unwrap();
+        pool.at_mut(&["properties"]).unwrap().put("ashift", "0");
+        match pool.at_mut(&["local_properties"]).unwrap() {
+            Value::Obj(o) => o.retain(|(k, _)| k != "ashift"),
+            _ => panic!("local_properties"),
+        }
+        let label = v
+            .at_mut(&["storage", "zfs", "pools_from_labels", "0"])
+            .unwrap();
+        let vdevs = label
+            .at_mut(&["top_level_vdevs"])
+            .and_then(Value::as_array_mut)
+            .unwrap();
+        vdevs[0].put("ashift", 9_u64);
+        if let Some(a) = log {
+            vdevs.push(
+                crate::json::parse(&format!(
+                    r#"{{"type": "disk", "id": 1, "guid": 7, "path": "/dev/vda2", "whole_disk": 0, "ashift": {a}, "is_log": 1}}"#
+                ))
+                .unwrap(),
+            );
+            v.at_mut(&["storage", "zfs", "tools", "imported_pools", "0", "vdevs"])
+                .unwrap()
+                .put(
+                    "logs",
+                    crate::json::parse(
+                        r#"{"/dev/vda2": {"vdev_type": "disk", "path": "/dev/vda2"}}"#,
+                    )
+                    .unwrap(),
+                );
+            v.at_mut(&["storage", "disks", "0", "partitions", "1"])
+                .unwrap()
+                .put(
+                    "content",
+                    crate::json::parse(r#"{"type": "zfs_member", "pool_name": "rpool"}"#).unwrap(),
+                );
+            v.at_mut(&["storage"])
+                .unwrap()
+                .put("swaps", Value::Arr(vec![]));
+            v.at_mut(&["storage", "fstab"])
+                .and_then(Value::as_array_mut)
+                .unwrap()
+                .retain(|e| e.get_str("type") != Some("swap"));
+        }
+        v
+    };
+    // The data vdev's ashift when the plan's zpool create makes it on a disk
+    // of 512-byte logical and 2^PHYSICAL-byte physical sectors, and that
+    // command.
+    let made = |v: &Value, physical: u64| -> (u64, String) {
+        let b = built_from(&v.compact(), &[]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let cmd = b
+            .stages
+            .iter()
+            .flat_map(|(_, c)| c)
+            .map(Cmd::shell)
+            .find(|c| c.contains("zpool create "))
+            .expect("a zpool create");
+        let t = crate::testutil::TempDir::new("audit-r2numbers2");
+        let d = t.path().display().to_string();
+        // The module's defaults (vdev.c).
+        std::fs::write(t.path().join("zfs_vdev_min_auto_ashift"), "9\n").unwrap();
+        std::fs::write(t.path().join("zfs_vdev_max_auto_ashift"), "14\n").unwrap();
+        let bin = fakes(
+            t.path(),
+            &[(
+                "zpool",
+                format!(
+                    "[ \"$1\" = create ] || exit 0\necho $(cat {d}/zfs_vdev_min_auto_ashift {d}/zfs_vdev_max_auto_ashift) \"$@\" >{d}/made"
+                ),
+            )],
+        );
+        let out = run_script(
+            &cmd.replace("/sys/module/zfs/parameters", &d),
+            &bin,
+            t.path(),
+            &t.path().join("tmp"),
+            None,
+        );
+        assert!(out.status.success(), "{cmd}\n{out:?}");
+        let call = std::fs::read_to_string(t.path().join("made")).expect("zpool create ran");
+        let words: Vec<&str> = call.split_whitespace().collect();
+        let (min, max): (u64, u64) = (words[0].parse().unwrap(), words[1].parse().unwrap());
+        let asked = words
+            .windows(2)
+            .find(|w| w[0] == "-o" && w[1].starts_with("ashift="))
+            .map_or(0, |w| w[1]["ashift=".len()..].parse::<u64>().unwrap());
+        let logical = 9;
+        let ashift = if asked >= logical {
+            asked
+        } else if logical < physical && physical <= max {
+            max.max(logical).min(min.max(physical))
+        } else {
+            min.max(logical)
+        };
+        (ashift, cmd)
+    };
+    // Controls: the same disks as the source's (512n) get its ashift 9, and
+    // a source of ashift 12 gets 12 on 512e ones.
+    assert_eq!(made(&source(None), 9).0, 9);
+    let mut twelve = source(None);
+    twelve
+        .at_mut(&[
+            "storage",
+            "zfs",
+            "pools_from_labels",
+            "0",
+            "top_level_vdevs",
+            "0",
+        ])
+        .unwrap()
+        .put("ashift", 12_u64);
+    assert_eq!(made(&twelve, 12).0, 12);
+
+    let mut wrong = Vec::new();
+    for (what, log, physical) in [
+        ("all vdevs 9, onto a 512e disk", None, 12),
+        ("data vdev 9 and log vdev 12, onto 512n disks", Some(12), 9),
+    ] {
+        let (ashift, cmd) = made(&source(log), physical);
+        if ashift != 9 {
+            wrong.push(format!(
+                "{what}: the data vdev comes back ashift {ashift}\n{cmd}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

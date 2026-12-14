@@ -111,7 +111,10 @@ KEYS=() PPF=() TYPED=() KEYSAID=() TOKENS=() DEG_LINES=() NK=0 KEYFILE= NOTED=no
 SRCDOC=- PARTIAL_N= HEALED=no BUILT_DEGRADED=no
 # bko-stick-stacks heal's answer for a degraded build without fstab's ESP: esp
 # (PARTITION DISK UUID), or otheresp, noesp or lostesp (the word, DIR, SPEC, STOPS, OTHER or WHY).
-ESPCOPY=() ESPLEFT=() NOENTRY=no
+# NOLOADER: why the ESP it has doesn't start the system unless load's plan
+# installs a boot loader on it.  BIOSBOOT: what says the system starts by BIOS
+# when the dump, made on a stick started by UEFI, says UEFI.
+ESPCOPY=() ESPLEFT=() NOENTRY=no NOLOADER='' BIOSBOOT=''
 declare -A NEWDISK=()               # a disk the healed layout adds -> what it takes
 MID= MDIR= MREL= NEWLAYOUT=no SNAPARG= REPO= HOST= OS= SNAP_ID= SNAP_PATH= SNAP_WHEN= SNAP_BYTES= SNAP_TAGS= LAYOUT=
 FIT=no ONLY_DISK=no
@@ -1327,6 +1330,8 @@ case $hrc in
                 note) say "note: $a" ;;
                 esp) ESPCOPY=("$a" "$b" "$c") ;;
                 otheresp | noesp | lostesp) ESPLEFT=("$what" "$a" "$b" "$c" "$d") ;;
+                noloader) NOLOADER=$a ;;
+                biosboot) BIOSBOOT=$a ;;
             esac
         done <"$WORK/heal.txt"
         nlayout=$(layout_info "$LAYOUT" | tail -n +2 | wc -l | tr -d ' ')
@@ -1348,6 +1353,8 @@ case $hrc in
             # No ESP of the system's is left, whatever its boot loader: it
             # couldn't start, so nothing is erased for it (the user's
             # decision, 2026-12-14).
+            [[ -z $BIOSBOOT ]] ||
+                die "it can't be built degraded from this backup: the system starts by BIOS ($BIOSBOOT, and it has no EFI partition), but the backup was made on a stick that had started by UEFI, with the disk its boot loader was on missing, and so says UEFI. Start the stick by BIOS (the firmware's legacy or CSM boot), make the backup again and restore that one; nothing was changed"
             [[ ${ESPLEFT[0]-} != lostesp ]] || die "it can't be built degraded: $(esp_gone), and ${ESPLEFT[4]}; nothing was changed"
             echo "Restored from what the backup has, it is built DEGRADED: as it was when the backup was made."
             confirm_word "Type DEGRADED to build it degraded (anything else stops, nothing changed): " DEGRADED
@@ -1529,17 +1536,25 @@ if [[ $rc -ne 0 ]]; then
     [[ -n $why ]] || why=$(grep -v '^#' "$WORK/plan.txt" | grep . | tail -n 2 | paste -sd ' ')
     die "bko-holt load's plan refuses (exit $rc): ${why:-see plan.txt}; nothing was changed"
 fi
-# Built degraded without fstab's ESP: refused before anything is erased when
-# load's boot stage would install a boot loader on an ESP it has nowhere to
-# mount (Fedora's, through shim, installs none).
-if [[ $BUILT_DEGRADED == yes && $((${#ESPCOPY[@]} + ${#ESPLEFT[@]})) -gt 0 ]]; then
+# Built degraded, where an ESP may be missing: refused before anything is
+# erased when load's boot stage would install a boot loader on an ESP it has
+# nowhere to mount, or installs none (behind shim, Limine, rEFInd: they come
+# back as files) and the ESP left holds none.  (BIOS plans have neither.)
+if [[ $BUILT_DEGRADED == yes ]]; then
     x=$("$STACKSPY" esp-unmounted "$WORK/plan.txt" "$TGT" 2>>"$LOG" | head -n 1) ||
         die "can't tell from the plan where the boot loader goes; nothing was changed"
     if [[ -n $x ]]; then
         why="the plan mounts no EFI partition at $x for the boot loader"
         [[ ${ESPLEFT[0]-} != noesp ]] || why=${ESPLEFT[4]}
-        [[ ${#ESPLEFT[@]} -gt 0 ]] || ESPLEFT=(esp /boot/efi "UUID ${ESPCOPY[2]}")
-        die "it can't be built degraded: $(esp_gone), and $why; nothing was changed"
+        [[ ${#ESPLEFT[@]} -gt 0 || ${#ESPCOPY[@]} -eq 0 ]] || ESPLEFT=(esp /boot/efi "UUID ${ESPCOPY[2]}")
+        [[ ${#ESPLEFT[@]} -eq 0 ]] || why="$(esp_gone), and $why"
+        die "it can't be built degraded: $why; nothing was changed"
+    fi
+    if [[ -n $NOLOADER ]]; then
+        x=$("$STACKSPY" esp-installs "$WORK/plan.txt" 2>>"$LOG") ||
+            die "can't tell from the plan whether a boot loader is installed; nothing was changed"
+        [[ $x == yes ]] ||
+            die "it can't be built degraded: $NOLOADER, and this system's is only restored, not installed anew; nothing was changed"
     fi
     grep -qE '^[^#]*efibootmgr .*--create' "$WORK/plan.txt" || NOENTRY=yes
 fi

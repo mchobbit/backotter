@@ -34,6 +34,7 @@ mod rawpart;
 mod rawvol;
 mod records;
 mod slackware;
+mod stacks;
 mod steamos;
 mod tinyhat;
 mod truenas;

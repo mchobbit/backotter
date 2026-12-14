@@ -1,0 +1,579 @@
+// ---- audit 20261214 round 2, "r2stacks": unusual stack combinations ----
+
+//! One test a finding (find-r2stacks.md): the real dump of a fake system
+//! tree, then the real plan of it.  Each tree is `base` and the disks that
+//! hold the stack in question.
+
+use super::{MIB, put, run, s, uefi_shim};
+use crate::json::Value;
+use crate::load::commands::{self, Built, Cmd};
+use crate::load::layout::Layout;
+use crate::load::target::Mapping;
+use crate::load::{Parsed, Stage};
+use crate::parttable::build::{GptSpec, write_gpt};
+use crate::probe::{ext, lvm, md, misc};
+use crate::sys::FakeRunner;
+use crate::testutil::{TempDir, Tree};
+
+/// The layout V planned onto other disks, PAIRS (source, target).
+fn plan(v: &Value, pairs: &[(&str, &str)]) -> Built {
+    let l = Layout::from_json(v.clone()).unwrap();
+    let Ok(Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
+        unreachable!()
+    };
+    commands::build(
+        &l,
+        &o,
+        &Mapping {
+            pairs: pairs
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+            ..Mapping::default()
+        },
+    )
+}
+
+/// STAGE's commands that run PROG.
+fn cmds<'a>(b: &'a Built, stage: Stage, prog: &'a str) -> impl Iterator<Item = &'a Cmd> {
+    b.stage(stage)
+        .iter()
+        .filter(move |c| c.argv.first().is_some_and(|p| p == prog))
+}
+
+/// Everything a restore of V says: the dump's warnings, the plan's
+/// problems and notes.
+fn said(v: &Value, b: &Built) -> Vec<String> {
+    v.at(&["warnings"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .chain(b.problems.iter().cloned())
+        .chain(b.notes.iter().cloned())
+        .collect()
+}
+
+/// `uefi_shim` with initramfs-tools installed, so that the plan of it has no
+/// problem of its own.
+fn base() -> Tree {
+    let t = uefi_shim();
+    let status: String = [
+        ("grub-efi-amd64-signed", "amd64", "1+2.12+9+deb13u2"),
+        ("shim-signed", "amd64", "1.47+15.8-1"),
+        ("initramfs-tools", "all", "0.148.3"),
+    ]
+    .iter()
+    .map(|(n, a, v)| {
+        format!("Package: {n}\nStatus: install ok installed\nArchitecture: {a}\nVersion: {v}\n\n")
+    })
+    .collect();
+    t.file("/var/lib/dpkg/status", status);
+    t
+}
+
+/// The dump's content type of partition NAME.
+fn content_type<'a>(v: &'a Value, name: &str) -> &'a str {
+    v.at(&["storage", "disks"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d.get("partitions").and_then(Value::as_array))
+        .flatten()
+        .find(|p| p.get("name").and_then(Value::as_str) == Some(name))
+        .map_or_else(
+            || panic!("no partition {name}"),
+            |p| s(p, &["content", "type"]),
+        )
+}
+
+const PART_TYPE_DATA: &str = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7";
+/// Each added disk's one partition: sectors 2048 to 32734.
+const PART_START: u64 = 2048;
+const PART_SECTORS: u64 = 30687;
+
+/// A 16 MiB GPT disk NAME (sdb, sdc) added to T, its one partition (NAME1)
+/// of type TYPE holding CONTENT from its start.
+fn add_disk(t: &Tree, name: &str, minor: u32, type_guid: &str, content: &[u8]) {
+    let mut img = vec![0u8; 16 * MIB];
+    let disk_guid = format!("6f1c2c3d-0000-4000-8000-0000000000{minor:02}");
+    let part_guid = format!("bbbbbbbb-0000-4000-8000-0000000000{minor:02}");
+    write_gpt(
+        &mut img,
+        512,
+        &GptSpec {
+            disk_guid: &disk_guid,
+            parts: vec![(
+                type_guid,
+                &part_guid,
+                PART_START,
+                PART_START + PART_SECTORS - 1,
+                0,
+                "",
+            )],
+        },
+    );
+    put(&mut img, 2048, content);
+    let part = format!("{name}1");
+    t.disk(name, &format!("8:{minor}"), &img, 512).partition(
+        name,
+        &part,
+        &format!("8:{}", minor + 1),
+        1,
+        PART_START,
+        PART_SECTORS,
+        &img,
+    );
+}
+
+/// An ext4 of 4 MiB whose UUID is not the root's.
+const DATA_UUID: &str = "d0111213-1415-1617-1819-1a1b1c1d1e1f";
+fn data_ext4() -> Vec<u8> {
+    let mut e = ext::sample::image(0x4 | 0x1000, 0x2 | 0x40 | 0x80 | 0x200, 0x1 | 0x400, "data");
+    e[1024 + 4..1024 + 8].copy_from_slice(&1024u32.to_le_bytes());
+    e[1024 + 104] = 0xd0;
+    e
+}
+
+/// `uefi_shim`'s mountinfo and fstab with a line more in each (either may be
+/// empty).
+fn also(t: &Tree, mount: &str, fstab: &str) {
+    t.file(
+        "/proc/self/mountinfo",
+        format!("26 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme1n1p2 rw,errors=remount-ro\n27 26 259:1 / /boot/efi rw,relatime shared:2 - vfat /dev/nvme1n1p1 rw,fmask=0077\n{mount}"),
+    )
+    .file(
+        "/etc/fstab",
+        format!("UUID=10111213-1415-1617-1819-1a1b1c1d1e1f / ext4 errors=remount-ro 0 1\nPARTUUID=0b5f04ed-e731-4ac6-933e-83ff25657722 /boot/efi vfat umask=0077 0 1\n{fstab}"),
+    );
+}
+
+/// The member DEV of a RAID1 of RAID_DISKS, metadata META, on a partition of
+/// `PART_SECTORS`: the array's DATA at the data offset (1 MiB with 1.2, the
+/// member's start with 1.0 and 0.90, whose superblocks are at its end).
+fn member(meta: &str, dev: u16, raid_disks: u32, data: &[u8]) -> Vec<u8> {
+    let sectors = PART_SECTORS as usize;
+    let size = sectors * 512;
+    let (mut m, data_at) = match meta {
+        "1.2" => {
+            let mut m = md::sample::v1(size, 4096, "src:0", 1, u32::from(dev), dev);
+            m[4096 + 92..4096 + 96].copy_from_slice(&raid_disks.to_le_bytes());
+            (m, 2048)
+        }
+        "1.0" => {
+            let at = ((sectors - 16) & !7) * 512;
+            let mut m = md::sample::v1(size, at, "src:0", 1, u32::from(dev), dev);
+            m[at + 92..at + 96].copy_from_slice(&raid_disks.to_le_bytes());
+            m[at + 128..at + 136].fill(0); // data_offset
+            (m, 0)
+        }
+        "0.90" => {
+            let at = ((sectors & !127) - 128) * 512;
+            let mut m = vec![0u8; size];
+            // magic, 0.90.0, set_uuid0, ctime, level, size (KiB), raid_disks,
+            // md_minor, set_uuid1..3: the UUID that 1.x's sample has.
+            for (word, v) in [
+                (0, 0xa92b_4efc_u32),
+                (2, 90),
+                (5, 0x3031_3233),
+                (6, 1_762_300_000),
+                (7, 1),
+                (8, 15168),
+                (10, raid_disks),
+                (13, 0x3435_3637),
+                (14, 0x3839_3a3b),
+                (15, 0x3c3d_3e3f),
+            ] {
+                m[at + 4 * word..at + 4 * word + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            (m, 0)
+        }
+        other => panic!("metadata {other}"),
+    };
+    put(&mut m, data_at, data);
+    m
+}
+
+/// md0, a RAID1 with metadata META and a member on each of DISKS (sdb, sdc),
+/// its content DATA.
+fn add_md0(t: &Tree, meta: &str, disks: &[&str], data: &[u8]) {
+    let n = u32::try_from(disks.len()).unwrap();
+    for (i, (name, minor)) in disks.iter().zip([16u32, 32]).enumerate() {
+        let dev = u16::try_from(i).unwrap();
+        add_disk(t, name, minor, super::RAID, &member(meta, dev, n, data));
+        t.file(&format!("/sys/block/{name}/{name}1/holders/md0"), "");
+    }
+    t.disk("md0", "9:0", data, 512)
+        .file("/sys/block/md0/md/level", "raid1\n")
+        .file("/sys/block/md0/md/raid_disks", format!("{n}\n"))
+        .file("/sys/block/md0/md/metadata_version", format!("{meta}\n"))
+        .file("/sys/block/md0/md/array_state", "clean\n")
+        .file("/sys/block/md0/md/degraded", "0\n")
+        .file(
+            "/run/udev/data/b9:0",
+            "S:md/0\nE:MD_UUID=30313233:34353637:38393a3b:3c3d3e3f\nE:MD_DEVNAME=0\n",
+        )
+        .file(
+            "/etc/mdadm/mdadm.conf",
+            format!("HOMEHOST <system>\nARRAY /dev/md/0 metadata={meta} UUID=30313233:34353637:38393a3b:3c3d3e3f\n"),
+        );
+    for (i, name) in disks.iter().enumerate() {
+        t.file(&format!("/sys/block/md0/slaves/{name}1"), "")
+            .file(
+                &format!("/sys/block/md0/md/dev-{name}1/slot"),
+                format!("{i}\n"),
+            )
+            .file(&format!("/sys/block/md0/md/dev-{name}1/state"), "in_sync\n");
+    }
+}
+
+/// The plan's `mdadm --create`.
+fn md_create(b: &Built) -> &Cmd {
+    cmds(b, Stage::Assemble, "mdadm")
+        .find(|c| c.argv.iter().any(|a| a == "--create"))
+        .unwrap_or_else(|| panic!("no mdadm --create: {:?}", b.problems))
+}
+
+// r2stacks-1
+
+/// A PV on an md RAID1: with metadata 1.0 and 0.90 the data starts at the
+/// members' start, so each member shows the PV label too.  The PV is the
+/// array all the same: pvcreate on a member of the array the plan has just
+/// created fails (the array holds it), after the disks are repartitioned.
+/// Metadata 1.2 is the control.
+#[test]
+fn r2stacks_1_pv_on_md_1_0_or_0_90_is_the_array() {
+    let pv = lvm::sample::pv(512, 1 << 20);
+    let mut wrong = Vec::new();
+    for meta in ["1.2", "1.0", "0.90"] {
+        let t = base();
+        add_md0(&t, meta, &["sdb", "sdc"], &pv);
+        t.disk("dm-0", "253:0", &data_ext4(), 512)
+            .file("/sys/block/dm-0/dm/name", "vg0-root\n")
+            .file(
+                "/sys/block/dm-0/dm/uuid",
+                "LVM-Yb3kFa0Pz1AbCdEfGhIjKlMnOpQrStUvr00t00aaaabbbbccccddddeeeeffffff\n",
+            )
+            .file("/sys/block/dm-0/slaves/md0", "")
+            .file("/sys/block/md0/holders/dm-0", "")
+            .symlink("/dev/mapper/vg0-root", "../dm-0")
+            .disk("dm-1", "253:1", &misc::sample::swap(1024, ""), 512)
+            .file("/sys/block/dm-1/dm/name", "vg0-swap_1\n")
+            .file(
+                "/sys/block/dm-1/dm/uuid",
+                "LVM-Yb3kFa0Pz1AbCdEfGhIjKlMnOpQrStUvsw4p00aaaabbbbccccddddeeeeffffff\n",
+            )
+            .file("/sys/block/dm-1/slaves/md0", "")
+            .file("/sys/block/md0/holders/dm-1", "")
+            .symlink("/dev/mapper/vg0-swap_1", "../dm-1");
+        also(
+            &t,
+            "28 26 253:0 / /srv rw,relatime shared:3 - ext4 /dev/mapper/vg0-root rw\n",
+            "/dev/mapper/vg0-root /srv ext4 defaults 0 2\n/dev/mapper/vg0-swap_1 none swap sw 0 0\n",
+        );
+        let v = run(&t, true, FakeRunner::default());
+        // The members really do show what they're meant to.
+        for part in ["sdb1", "sdc1"] {
+            assert_eq!(content_type(&v, part), "linux_raid_member", "{meta}");
+        }
+        let recorded = s(
+            &v,
+            &[
+                "storage",
+                "lvm",
+                "volume_groups",
+                "0",
+                "physical_volumes",
+                "0",
+                "device",
+            ],
+        );
+        let b = plan(
+            &v,
+            &[("nvme1n1", "nvme9n1"), ("sdb", "sdx"), ("sdc", "sdy")],
+        );
+        let array = md_create(&b).argv[2].clone();
+        let pvcreate: Vec<&str> = cmds(&b, Stage::Assemble, "pvcreate")
+            .filter_map(|c| c.argv.last().map(String::as_str))
+            .collect();
+        if pvcreate != [array.as_str()] {
+            wrong.push(format!(
+                "metadata {meta}: the dump's PV is on {recorded}; mdadm creates {array}, then pvcreate runs on {pvcreate:?} (problems {:?})",
+                b.problems
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// r2stacks-2
+
+/// An NTFS or exFAT boot sector: as much of a volume as the probe reads.
+fn windows_volume(ty: &str) -> Vec<u8> {
+    let mut b = vec![0u8; 65536];
+    if ty == "exfat" {
+        b[3..11].copy_from_slice(b"EXFAT   ");
+        b[72..80].copy_from_slice(&PART_SECTORS.to_le_bytes());
+        b[100..104].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        b[105] = 1;
+        b[108] = 9;
+        b[109] = 3;
+    } else {
+        b[3..11].copy_from_slice(b"NTFS    ");
+        b[11..13].copy_from_slice(&512u16.to_le_bytes());
+        b[13] = 8;
+        b[0x28..0x30].copy_from_slice(&(PART_SECTORS - 1).to_le_bytes());
+        b[0x48..0x50].copy_from_slice(&0x0123_4567_89ab_cdefu64.to_le_bytes());
+    }
+    b[510..512].copy_from_slice(&[0x55, 0xaa]);
+    b
+}
+
+/// Linux beside Windows, the Windows partition in fstab: BackOtter makes no
+/// NTFS or exFAT, so the new partition is blank and can't be mounted.  A
+/// mount of it fails after the disks are wiped, before anything is restored
+/// (`nofail` is stripped).
+#[test]
+fn r2stacks_2_fstab_ntfs_or_exfat_partition_left_blank_is_not_mounted() {
+    let mut wrong = Vec::new();
+    for (volume, fstype, uuid) in [
+        ("ntfs", "ntfs3", "0123456789ABCDEF"),
+        ("ntfs", "ntfs-3g", "0123456789ABCDEF"),
+        ("exfat", "exfat", "1234-5678"),
+    ] {
+        let t = base();
+        add_disk(&t, "sdb", 16, PART_TYPE_DATA, &windows_volume(volume));
+        let mounted_as = if fstype == "ntfs-3g" {
+            "fuseblk"
+        } else {
+            fstype
+        };
+        also(
+            &t,
+            &format!(
+                "28 26 8:17 / /mnt/windows rw,relatime shared:3 - {mounted_as} /dev/sdb1 rw\n"
+            ),
+            &format!("UUID={uuid} /mnt/windows {fstype} defaults,nofail 0 0\n"),
+        );
+        let v = run(&t, true, FakeRunner::default());
+        assert_eq!(content_type(&v, "sdb1"), volume);
+        assert_eq!(s(&v, &["storage", "fstab", "2", "resolves_to"]), "sdb1");
+        let b = plan(&v, &[("nvme1n1", "nvme9n1"), ("sdb", "sdz")]);
+        // A mkfs of any kind on the new partition.
+        let made = b.stage(Stage::Format).iter().any(|c| {
+            c.argv.first().is_some_and(|p| p.starts_with("mk"))
+                && c.argv.iter().any(|a| a == "/dev/sdz1")
+        });
+        let mount =
+            cmds(&b, Stage::Mount, "mount").find(|c| c.argv.iter().any(|a| a == "/dev/sdz1"));
+        if let Some(m) = mount.filter(|_| !made) {
+            wrong.push(format!(
+                "{fstype}: nothing is made on /dev/sdz1, yet the plan runs `{}` (problems {:?})",
+                m.argv.join(" "),
+                b.problems
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// r2stacks-3
+
+/// An ext4 on a partition, and one on an md array, that nothing had mounted
+/// when the dump was made: no backup of files has what is on it, and the
+/// restore makes it again, same UUID, empty.  It must say so (as it does for
+/// an LV in that state).
+#[test]
+fn r2stacks_3_unmounted_filesystem_made_empty_is_said() {
+    let mut wrong = Vec::new();
+    for (name, dev) in [("sdb1", "/dev/sdz1"), ("md0", "/dev/md/0")] {
+        let t = base();
+        if name == "md0" {
+            add_md0(&t, "1.2", &["sdb", "sdc"], &data_ext4());
+        } else {
+            add_disk(&t, "sdb", 16, super::LINUX, &data_ext4());
+        }
+        let v = run(&t, true, FakeRunner::default());
+        let mut pairs = vec![("nvme1n1", "nvme9n1"), ("sdb", "sdz")];
+        if name == "md0" {
+            pairs.push(("sdc", "sdy"));
+        }
+        let b = plan(&v, &pairs);
+        // It is made again, under the source's UUID.
+        assert!(
+            cmds(&b, Stage::Format, "mke2fs").any(|c| {
+                c.argv.iter().any(|a| a == DATA_UUID) && c.argv.iter().any(|a| a == dev)
+            }),
+            "{name}: no mke2fs of {dev}: {:?}",
+            b.problems
+        );
+        let said = said(&v, &b);
+        if !said.iter().any(|l| {
+            l.contains(name) && ["empty", "backup", "mounted"].iter().any(|w| l.contains(w))
+        }) {
+            wrong.push(format!(
+                "{name}: its ext4 is made anew, empty, and no warning, problem or note says so: {said:#?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// r2stacks-4
+
+/// bcache's superblock checksum: CRC-64 (ECMA-182, not reflected), all ones
+/// in and out.
+fn bcache_crc64(b: &[u8]) -> u64 {
+    !b.iter().fold(!0u64, |mut crc, &x| {
+        crc ^= u64::from(x) << 56;
+        for _ in 0..8 {
+            crc = (crc << 1) ^ (0x42f0_e1eb_a9ea_3693 * (crc >> 63));
+        }
+        crc
+    })
+}
+
+/// A bcache superblock (`struct cache_sb_disk`, linux/bcache.h) at 4 KiB:
+/// VERSION 1 a backing device's, 3 a cache device's; both of one cache set.
+fn bcache_sb(version: u64) -> Vec<u8> {
+    let mut img = vec![0u8; 65536];
+    let sb = &mut img[4096..8192];
+    sb[8..16].copy_from_slice(&8u64.to_le_bytes()); // offset, in sectors
+    sb[16..24].copy_from_slice(&version.to_le_bytes());
+    sb[24..40].copy_from_slice(&[
+        0xc6, 0x85, 0x73, 0xf6, 0x4e, 0x1a, 0x45, 0xca, 0x82, 0x65, 0xf5, 0x7f, 0x48, 0xba, 0x6d,
+        0x81,
+    ]);
+    sb[40..56].fill(if version == 1 { 0xb1 } else { 0xca }); // uuid
+    sb[56..72].fill(0x5e); // set_uuid
+    if version == 3 {
+        sb[184..192].copy_from_slice(&28u64.to_le_bytes()); // nbuckets
+        sb[194..196].copy_from_slice(&1024u16.to_le_bytes()); // bucket_size
+        sb[196..198].copy_from_slice(&1u16.to_le_bytes()); // nr_in_set
+    }
+    sb[192..194].copy_from_slice(&8u16.to_le_bytes()); // block_size, sectors
+    sb[204..206].copy_from_slice(&1u16.to_le_bytes()); // first_bucket
+    // No journal buckets (`keys` 0): the sum ends where `d` starts.
+    let sum = bcache_crc64(&sb[8..208]);
+    sb[..8].copy_from_slice(&sum.to_le_bytes());
+    img
+}
+
+/// / on the NVMe, /srv an ext4 on bcache0: backing device sdb1, cache sdc1.
+/// The restore can't take those two for bcachefs: it can't run `bcachefs
+/// format` on them, and if it can't build bcache it has to say so.  A spare
+/// disk is mapped to bcache0, so that nothing else stops the plan.
+#[test]
+fn r2stacks_4_bcache_is_not_bcachefs() {
+    let t = base();
+    add_disk(&t, "sdb", 16, super::LINUX, &bcache_sb(1));
+    add_disk(&t, "sdc", 32, super::LINUX, &bcache_sb(3));
+    t.disk("bcache0", "252:0", &data_ext4(), 512)
+        .file("/sys/block/bcache0/slaves/sdb1", "")
+        .file("/sys/block/bcache0/slaves/sdc1", "")
+        .file("/sys/block/sdb/sdb1/holders/bcache0", "")
+        .file("/sys/block/sdc/sdc1/holders/bcache0", "");
+    also(
+        &t,
+        "28 26 252:0 / /srv rw,relatime shared:3 - ext4 /dev/bcache0 rw\n",
+        &format!("UUID={DATA_UUID} /srv ext4 defaults 0 2\n"),
+    );
+    let v = run(&t, true, FakeRunner::default());
+    let types = ["sdb1", "sdc1"].map(|p| content_type(&v, p));
+    let b = plan(
+        &v,
+        &[
+            ("nvme1n1", "nvme9n1"),
+            ("sdb", "sdx"),
+            ("sdc", "sdy"),
+            ("bcache0", "sdz"),
+        ],
+    );
+    let formats: Vec<String> = cmds(&b, Stage::Format, "bcachefs")
+        .map(|c| c.argv.join(" "))
+        .collect();
+    let said = said(&v, &b);
+    let mut wrong = Vec::new();
+    if !formats.is_empty() {
+        wrong.push(format!(
+            "the dump records the backing and cache partitions as {types:?}; the plan runs {formats:#?}"
+        ));
+    }
+    // A word on bcache itself, not bcachefs or the device's name.
+    if !said.iter().any(|l| {
+        l.replace("bcachefs", "")
+            .replace("bcache0", "")
+            .contains("bcache")
+    }) {
+        wrong.push(format!(
+            "no warning, problem or note is about bcache: {said:#?}"
+        ));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// r2stacks-5
+
+/// What mdadm says to C, the plan's `mdadm --create`, run for real with
+/// names that don't exist for the array and its members (so nothing can be
+/// made): None where mdadm isn't installed.
+fn mdadm_for_real(c: &Cmd) -> Option<String> {
+    let tool = ["/usr/sbin/mdadm", "/sbin/mdadm", "/usr/bin/mdadm"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).is_file())?;
+    let d = TempDir::new("r2stacks-mdadm");
+    let argv = c.argv[1..].iter().map(|a| {
+        if a == &c.argv[2] {
+            "/dev/md/bko-r2stacks-none".to_string()
+        } else if a.starts_with("/dev/") {
+            d.path().join("none").display().to_string()
+        } else {
+            a.clone()
+        }
+    });
+    let out = std::process::Command::new(tool)
+        .args(argv)
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    Some(String::from_utf8_lossy(&out.stderr).trim().to_string())
+}
+
+/// A mirror shrunk to one disk (`mdadm --grow --raid-devices=1 --force`):
+/// mdadm creates an array of one device only with --force.  Without it the
+/// create fails after the disks are repartitioned.
+#[test]
+fn r2stacks_5_md_array_of_one_disk_is_created_with_force() {
+    let t = base();
+    add_md0(&t, "1.2", &["sdb"], &data_ext4());
+    also(
+        &t,
+        "28 26 9:0 / /srv rw,relatime shared:3 - ext4 /dev/md0 rw\n",
+        &format!("UUID={DATA_UUID} /srv ext4 defaults 0 2\n"),
+    );
+    let v = run(&t, true, FakeRunner::default());
+    assert_eq!(
+        v.at(&["storage", "md_arrays", "0", "md", "raid_disks"])
+            .and_then(Value::as_u64),
+        Some(1)
+    );
+    let b = plan(&v, &[("nvme1n1", "nvme9n1"), ("sdb", "sdz")]);
+    let create = md_create(&b);
+    assert!(
+        create.argv.iter().any(|a| a == "--raid-devices=1"),
+        "{:?}",
+        create.argv
+    );
+    let mdadm = mdadm_for_real(create);
+    let refused = mdadm
+        .as_deref()
+        .is_some_and(|e| e.contains("unusual number of drives"));
+    assert!(
+        create.argv.iter().any(|a| a == "--force") && !refused,
+        "`{}`\nmdadm: {mdadm:?}\nplan problems {:?}",
+        create.argv.join(" "),
+        b.problems
+    );
+}

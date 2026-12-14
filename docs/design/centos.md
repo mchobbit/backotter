@@ -831,6 +831,29 @@ ended `PASS`, exit 0, with 71 and 72 checks ok and no FAIL or HARNESS line:
 Each run's logs are in copland's `/bkoscratch/centos-runN-wt`; the disk
 images were deleted.
 
+### The rehearsal with `--keep-screen-on` (2026-12-14, copland, from b34710f2)
+
+The install and boot 2 passed but for two checks, so bs1-adopt and the last
+two boots didn't run. gdm's `idle-delay` read 300 and its
+`sleep-inactive-ac-type` 'suspend', the schemas' defaults. **The check was
+wrong, not the install** (a throwaway overlay of the installed disk, booted):
+
+- The check ran `gsettings` as gdm in root's SSH environment. There
+  `XDG_DATA_DIRS` starts with `/root/.local/share/flatpak/exports/share`,
+  where gdm may not look. dconf stops at that error: "Unable to open
+  …/dconf/profile/gdm: Permission denied … using the null configuration".
+  tester's `user` profile is in /etc/dconf, which is looked in first.
+- The running greeter (GDM 47: user gdm) has `DCONF_PROFILE=gdm` and a
+  `XDG_DATA_DIRS` of its own. Its gnome-shell has /etc/dconf/db/gdm open, and
+  `gsettings` in its environment gives 0 and 'nothing'.
+- Left alone for 414 s, the greeter kept the output on (mutter's
+  PowerSaveMode 0, the connector's dpms `On`). With the two dconf files
+  removed and gdm restarted, it was off at 360 s (PowerSaveMode 3, `Off`).
+
+The check now asks in the running greeter's own environment, and that its
+gnome-shell and gsd-power have the gdm database open. `centos-bootstrap.sh`
+is unchanged.
+
 ## bko-holt support
 
 CentOS Stream 10 has its own row in `holt/src/osrel.rs`'s SUPPORTED:

@@ -746,30 +746,36 @@ class Rehearsal(unittest.TestCase):
             self.assertIn(want, r.stderr)
             self.assertEqual((d / "w").exists(), "/nonexistent" in want)
 
-    def screen(self, cmdline, options, gdm="0", relabel=""):
+    def screen(self, cmdline, options, gdm="0", relabel="", gdb="/etc/dconf/db/gdm", greeter=True):
         """SCREEN_SH on fakes, then screen_check on what it printed."""
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d, True)
         (d / "bin").mkdir()
         (d / "entries").mkdir()
-        (d / "cmdline").write_text(cmdline + "\n")
+        for x in (71, 72):
+            (d / f"proc/{x}").mkdir(parents=True)
+            (d / f"proc/{x}/maps").write_text(f"7f00-7f01 r--p 00000000 fd:00 45 {' ' * 10}{gdb}\n")
+            (d / f"proc/{x}/environ").write_text(f"HOME=/home/gdm\0DCONF_PROFILE=gdm\0PATH={d}/bin:{os.environ['PATH']}\0A=b c\0")
+        (d / "proc/cmdline").write_text(cmdline + "\n")
         (d / "entries/abc-6.12.0.conf").write_text(f"title x\noptions {options} \n")
         (d / "entries/abc-0-rescue.conf").write_text("options root=x\n")
         exe(d / "bin/uname", "#!/bin/sh\necho 6.12.0\n")
-        exe(d / "bin/chown", "#!/bin/sh\n")
-        exe(d / "bin/getent", "#!/bin/sh\necho \"$2:x:42:42::/home/$2:/bin/sh\"\n")
+        exe(d / "bin/sleep", "#!/bin/sh\n")
+        exe(d / "bin/ps", "#!/bin/sh\n" + ("echo '   71 gnome-shell'\necho '   72 gsd-power'\n" if greeter else ""))
         exe(d / "bin/runuser", '#!/bin/sh\nshift 3\nexec "$@"\n')
-        # 300 and 'suspend' are the schemas' defaults; gdm's value needs its profile.
-        exe(d / "bin/gsettings", '#!/bin/sh\n[ "$1" = get ] || exit 1\nv=0; [ "$HOME" != /home/gdm ] || { v=300; '
+        # 300 and 'suspend' are the schemas' defaults; gdm's value needs its
+        # profile, which dconf can't open past root's XDG_DATA_DIRS.
+        exe(d / "bin/gsettings", '#!/bin/sh\n[ "$1" = get ] || exit 1\nv=0; [ -z "${XDG_DATA_DIRS:-}" ] || v=300; [ "$HOME" != /home/gdm ] || { v=300; '
                                  f'[ "${{DCONF_PROFILE:-}}" != gdm ] || v={gdm}; }}\n'
                                  "case $3 in idle-delay) echo \"uint32 $v\" ;; sleep-inactive-ac-type) "
                                  "[ $v = 0 ] && echo \"'nothing'\" || echo \"'suspend'\" ;; esac\n")
         exe(d / "bin/restorecon", f"#!/bin/sh\n[ \"$*\" = '-nRv /etc/dconf' ] && printf '%s' '{relabel}'\n")
         guest = re.search(r"^read -r -d '' SCREEN_SH <<'SH' \|\| true\n(.*?)^SH$", QTEXT, re.M | re.S).group(1)
-        guest = guest.replace("/boot/loader/entries", f"{d}/entries").replace("/proc/cmdline", f"{d}/cmdline")
+        guest = guest.replace("/boot/loader/entries", f"{d}/entries").replace("/proc/", f"{d}/proc/")
         want = ["video=HDMI-A-1:1920x1080@60e", "consoleblank=0"]
         r = subprocess.run([BASH, "-s", "--", *want], input=guest, capture_output=True, text=True, timeout=30,
-                           env={**os.environ, "PATH": f"{d}/bin:{os.environ['PATH']}"})
+                           env={**os.environ, "PATH": f"{d}/bin:{os.environ['PATH']}",
+                                "XDG_DATA_DIRS": "/root/.local/share/flatpak/exports/share:/usr/share"})
         (d / "out").write_text(r.stdout + r.stderr)
         r = subprocess.run([BASH, "-c", "set -euo pipefail\nfails=()\n" + qfunction("check") + qfunction("screen_check")
                             + 'screen_check "$@"; echo "${#fails[@]} failed"', "x", str(d / "out"), *want],
@@ -781,11 +787,13 @@ class Rehearsal(unittest.TestCase):
         good = "root=x ro consoleblank=0 video=HDMI-A-1:1920x1080@60e rhgb quiet"
         fails, out = self.screen("BOOT_IMAGE=y " + good, good)
         self.assertEqual(fails, [], out)
-        self.assertEqual(out.count("  ok    "), 8)
+        self.assertEqual(out.count("  ok    "), 10)
         twice = good + " video=HDMI-A-1:1920x1080@60e"
         for args, want in (((good, twice), 2), ((twice, good), 2), ((good.replace("consoleblank=0 ", ""), good), 2),
                            ((good + " video=HDMI-A-2:1920x1080@60e", good), 1), ((good, good, "300"), 2),
-                           ((good, good, "0", "Would relabel /etc/dconf/db/gdm"), 1)):
+                           ((good, good, "0", "Would relabel /etc/dconf/db/gdm"), 1),
+                           ((good, good, "0", "", "/etc/dconf/db/local"), 2),
+                           ((good, good, "0", "", "/etc/dconf/db/gdm", False), 4)):
             fails, out = self.screen(*args)
             self.assertEqual(len(fails), want, out)
 

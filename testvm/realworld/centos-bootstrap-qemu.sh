@@ -124,9 +124,10 @@
 # centos-bootstrap.sh (each of its runs here), and boot 2 then checks what it
 # leaves on the installed system (screen-on.txt): each video= argument and
 # consoleblank=0 once in /proc/cmdline and in the running kernel's BLS entry,
-# and no other; idle-delay 0 and sleep-inactive-ac-type 'nothing' as gdm
-# reads them (the gdm dconf profile) and as tester does; /etc/dconf labelled
-# as the policy has it.  QEMU has no HDMI-A-1: the kernel ignores a video=
+# and no other; idle-delay 0 and sleep-inactive-ac-type 'nothing' for the
+# running greeter (its processes have the gdm database open, and gsettings in
+# their environment says so) and for tester; /etc/dconf labelled as the
+# policy has it.  QEMU has no HDMI-A-1: the kernel ignores a video=
 # for a connector that isn't there, and the picture is not tested.  Not with
 # GUEST_OUT, whose guest is the plain install.
 #
@@ -402,8 +403,13 @@ rpm_check() {
 # SCREEN_SH ARG... (as root on the installed system): what --keep-screen-on
 # left there, one fact a line: how often each ARG is in /proc/cmdline and in
 # the running kernel's BLS entry, and how many video= and consoleblank= there
-# are in all; the two settings as USER's programs get them (gdm's with its
-# greeter's dconf profile); what restorecon would relabel in /etc/dconf.
+# are in all; whether the running greeter's gnome-shell and gsd-power have the
+# gdm database open; the two settings as gsettings reads them in gsd-power's
+# own environment, and as tester; what restorecon would relabel in /etc/dconf.
+# Never in root's environment: its XDG_DATA_DIRS starts with root's own
+# flatpak directory (/root/.local/share/flatpak/exports/share), where gdm may
+# not look, and dconf then gives up on the profile ("Permission denied ...
+# using the null configuration") and gsettings prints the schema's defaults.
 read -r -d '' SCREEN_SH <<'SH' || true
 set -uo pipefail
 bls=$(ls /boot/loader/entries/*"$(uname -r)".conf)
@@ -414,17 +420,23 @@ for a in "$@"; do
 done
 echo "cmdline all: $(words </proc/cmdline | grep -cE '^(video|consoleblank)=')"
 echo "bls all: $(grep '^options[[:space:]]' "$bls" | words | grep -cE '^(video|consoleblank)=')"
-get() {     # get USER KEY [VAR=VALUE]: gsettings as USER, with a runtime directory of its own
-    local u=$1 k=$2 d v
+proc() { ps -u gdm -o pid=,comm= | awk -v n="$1" '$2 == n { print $1; exit }'; }
+for _ in $(seq 60); do [[ -z $(proc gnome-shell) || -z $(proc gsd-power) ]] || break; sleep 1; done
+genv=()
+for n in gnome-shell gsd-power; do
+    p=$(proc $n)
+    echo "greeter $n: $([[ -n $p ]] && grep -q ' /etc/dconf/db/gdm$' "/proc/$p/maps" && echo "has the gdm database open" || echo "pid ${p:-none}, the gdm database not open")"
+    [[ -z $p ]] || mapfile -d '' -t genv <"/proc/$p/environ"
+done
+# get USER KEY VAR=VALUE...: gsettings as USER with that environment alone
+get() {
+    local u=$1 k=$2
     shift 2
-    d=$(mktemp -d) && chown "$u:" "$d"
-    v=$(cd / && runuser -u "$u" -- env HOME="$(getent passwd "$u" | cut -d: -f6)" XDG_RUNTIME_DIR="$d" "$@" gsettings get $k </dev/null 2>&1 | tail -n 1)
-    rm -rf "$d"
-    echo "$u ${k##* }: $v"
+    echo "$u ${k##* }: $(cd / && runuser -u "$u" -- env -i "$@" gsettings get $k </dev/null 2>&1 | tail -n 1)"
 }
 for k in 'org.gnome.desktop.session idle-delay' 'org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type'; do
-    get gdm "$k" DCONF_PROFILE=gdm
-    get tester "$k"
+    if ((${#genv[@]})); then get gdm "$k" "${genv[@]}"; fi
+    get tester "$k" HOME=/home/tester PATH="$PATH"
 done
 echo "relabel: $(restorecon -nRv /etc/dconf 2>&1 | tr '\n' ' ')"
 SH
@@ -436,6 +448,9 @@ screen_check() {
         check "$a once in /proc/cmdline and in the BLS entry" sh -c 'grep -qxF "cmdline $2: 1" "$1" && grep -qxF "bls $2: 1" "$1"' x "$f" "$a"
     done
     check "no other video= or consoleblank= in either" sh -c 'grep -qxF "cmdline all: $2" "$1" && grep -qxF "bls all: $2" "$1"' x "$f" "$#"
+    for a in gnome-shell gsd-power; do
+        check "the running greeter's $a has the gdm dconf database open" grep -qxF "greeter $a: has the gdm database open" "$f"
+    done
     for u in gdm tester; do
         for w in "idle-delay: uint32 0" "sleep-inactive-ac-type: 'nothing'"; do
             check "$u's ${w/:/ is} ($(grep "^$u ${w%%:*}: " "$f" | head -n 1 | cut -c 1-120))" grep -qxF "$u $w" "$f"

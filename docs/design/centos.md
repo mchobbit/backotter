@@ -478,6 +478,11 @@ cd /mnt/bko-ram && WEAR_TAG=centos:rehearse DISK_DIR=/bkoscratch/centos-wt \
   <rescue test img> /bkoscratch/rebuild-inputs/centos10/CentOS-Stream-10-20261207.0-x86_64-dvd1.iso /mnt/bko-ram/centos-wt
 ```
 
+`KEEP_SCREEN_ON=HDMI-A-1` (through `env`, after the reservation) rehearses
+`--keep-screen-on`: boot 2 then checks the kernel arguments, the dconf
+settings and the labels it leaves on the installed system. QEMU has no such
+connector, so the picture itself isn't tested.
+
 The ISO is in `/bkoscratch/rebuild-inputs/centos10/` on the farm. The bulk
 goes in `/bkoscratch/centos-wt`: an 80G and a 32G sparse disk, about 25 GiB
 written. Delete it on a pass.

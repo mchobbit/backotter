@@ -120,6 +120,16 @@
 # still, /dev/vda: partitions vda1 to vda5) instead of NVMe; the install is
 # the same.
 #
+# KEEP_SCREEN_ON=CONNECTOR[,CONNECTOR] passes --keep-screen-on to
+# centos-bootstrap.sh (each of its runs here), and boot 2 then checks what it
+# leaves on the installed system (screen-on.txt): each video= argument and
+# consoleblank=0 once in /proc/cmdline and in the running kernel's BLS entry,
+# and no other; idle-delay 0 and sleep-inactive-ac-type 'nothing' as gdm
+# reads them (the gdm dconf profile) and as tester does; /etc/dconf labelled
+# as the policy has it.  QEMU has no HDMI-A-1: the kernel ignores a video=
+# for a connector that isn't there, and the picture is not tested.  Not with
+# GUEST_OUT, whose guest is the plain install.
+#
 # GUEST_OUT=DIR (TARGET_BUS virtio, its default then) builds HoltTest1's
 # guest instead: DIR is ~/backotter-work/vms/centos on the one host that has
 # it (the user's OS-branch exception, as AlmaLinux's: not in the vm-store,
@@ -221,6 +231,19 @@ if [[ -n $GUEST_OUT ]]; then
     [[ $TARGET_BUS == virtio ]] || die "GUEST_OUT needs TARGET_BUS=virtio: EL's dracut is host-only, so an NVMe install boots on NVMe only"
     [[ $GUEST_OUT == /* ]] || GUEST_OUT=$PWD/$GUEST_OUT
     guest_out_ok "$GUEST_OUT" || exit 1
+fi
+# KEEP_SCREEN_ON, checked by centos-bootstrap.sh's own rule before anything
+# is made (it ends up in a command line on the rescue).
+KEEP_SCREEN_ON=${KEEP_SCREEN_ON:-}
+screen_want=()                  # the kernel arguments it must leave
+if [[ -n $KEEP_SCREEN_ON ]]; then
+    [[ -z $GUEST_OUT ]] || die "KEEP_SCREEN_ON isn't for GUEST_OUT: HoltTest's guest is the plain install"
+    rule=$(sed -n '/^check_connectors() {/,/^}/p' "$HERE/centos-bootstrap.sh")
+    [[ -n $rule ]] || die "centos-bootstrap.sh has no check_connectors"
+    eval "$rule"
+    check_connectors "$KEEP_SCREEN_ON"
+    for c in ${KEEP_SCREEN_ON//,/ }; do screen_want+=("video=$c:1920x1080@60e"); done
+    screen_want+=(consoleblank=0)
 fi
 # What `backshot1 stage` copies of BackShot1's onto the drive (its scp line,
 # but the binaries: bs1-adopt and bs1-verify --unlock need none).
@@ -375,6 +398,50 @@ rpm_check() {
     else
         check "every RPM on the ISO ($rpms, BaseOS and AppStream) is signed by the CentOS Official key: $ok OK" test "$ok" = "$rpms"
     fi
+}
+# SCREEN_SH ARG... (as root on the installed system): what --keep-screen-on
+# left there, one fact a line: how often each ARG is in /proc/cmdline and in
+# the running kernel's BLS entry, and how many video= and consoleblank= there
+# are in all; the two settings as USER's programs get them (gdm's with its
+# greeter's dconf profile); what restorecon would relabel in /etc/dconf.
+read -r -d '' SCREEN_SH <<'SH' || true
+set -uo pipefail
+bls=$(ls /boot/loader/entries/*"$(uname -r)".conf)
+words() { tr -s '[:space:]' '\n'; }
+for a in "$@"; do
+    echo "cmdline $a: $(words </proc/cmdline | grep -cxF -- "$a")"
+    echo "bls $a: $(grep '^options[[:space:]]' "$bls" | words | grep -cxF -- "$a")"
+done
+echo "cmdline all: $(words </proc/cmdline | grep -cE '^(video|consoleblank)=')"
+echo "bls all: $(grep '^options[[:space:]]' "$bls" | words | grep -cE '^(video|consoleblank)=')"
+get() {     # get USER KEY [VAR=VALUE]: gsettings as USER, with a runtime directory of its own
+    local u=$1 k=$2 d v
+    shift 2
+    d=$(mktemp -d) && chown "$u:" "$d"
+    v=$(cd / && runuser -u "$u" -- env HOME="$(getent passwd "$u" | cut -d: -f6)" XDG_RUNTIME_DIR="$d" "$@" gsettings get $k </dev/null 2>&1 | tail -n 1)
+    rm -rf "$d"
+    echo "$u ${k##* }: $v"
+}
+for k in 'org.gnome.desktop.session idle-delay' 'org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type'; do
+    get gdm "$k" DCONF_PROFILE=gdm
+    get tester "$k"
+done
+echo "relabel: $(restorecon -nRv /etc/dconf 2>&1 | tr '\n' ' ')"
+SH
+# screen_check FILE ARG...: SCREEN_SH's output (FILE) is as it must be.
+screen_check() {
+    local f=$1 a w u
+    shift
+    for a in "$@"; do
+        check "$a once in /proc/cmdline and in the BLS entry" sh -c 'grep -qxF "cmdline $2: 1" "$1" && grep -qxF "bls $2: 1" "$1"' x "$f" "$a"
+    done
+    check "no other video= or consoleblank= in either" sh -c 'grep -qxF "cmdline all: $2" "$1" && grep -qxF "bls all: $2" "$1"' x "$f" "$#"
+    for u in gdm tester; do
+        for w in "idle-delay: uint32 0" "sleep-inactive-ac-type: 'nothing'"; do
+            check "$u's ${w/:/ is} ($(grep "^$u ${w%%:*}: " "$f" | head -n 1 | cut -c 1-120))" grep -qxF "$u $w" "$f"
+        done
+    done
+    check "/etc/dconf is labelled as the policy has it ($(grep '^relabel: ' "$f" | cut -c 1-200))" grep -qxF "relabel: " "$f"
 }
 # VOLS_SH: on the installed system, one line per volume (/, /home, swap):
 # MOUNT MAPPING LUKS_UUID PARTITION FSTYPE LUKS_VERSION.
@@ -619,7 +686,7 @@ put "$ISO" "$P/$(basename "$ISO")" 644
 for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub disk-passphrase; do put "$K/$f" "$KD/$f" 600; done
 on backotter 'sudo -n sync'
 echo "  staged in $((SECONDS - t0)) s"
-RUN="cd / && bash $P/centos-bootstrap.sh --installer-sshd"
+RUN="cd / && bash $P/centos-bootstrap.sh --installer-sshd${KEEP_SCREEN_ON:+ --keep-screen-on $KEEP_SCREEN_ON}"
 ARGS="$P/$(basename "$ISO") $KD $HOST"
 set +e
 out=$(on backotter "sudo -n bash -c '$RUN NOSUCHSERIAL $ARGS'" 2>&1)
@@ -840,6 +907,10 @@ if ((${#fails[@]} == 0)); then
         check "the SELinux labels of root's keys, the host key and the sshd drop-in are the policy's" \
             on root 'test -z "$(restorecon -nvR /root/.ssh /root/tester-password /etc/ssh 2>&1)"'
         check "the passphrase is in no file of /etc, /root, /boot or /var/log" no_leak /etc /root /boot /var/log
+        if [[ -n $KEEP_SCREEN_ON ]]; then
+            on root "bash -s -- ${screen_want[*]}" >"$W/screen-on.txt" 2>&1 <<<"$SCREEN_SH" || true
+            screen_check "$W/screen-on.txt" "${screen_want[@]}"
+        fi
         if [[ -n $GUEST_OUT ]]; then
             # ht1.sh's boots have this NIC (vm-run's -nic): the connection
             # Anaconda bound to the installer's name for it must be this

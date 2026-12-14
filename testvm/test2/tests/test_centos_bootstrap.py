@@ -726,6 +726,69 @@ class Rehearsal(unittest.TestCase):
             if not line.lstrip().startswith("#") and re.search(r"(^|[;&|(]\s*)(ssh|scp) ", line.strip()):
                 self.assertIn("timeout", line, line)
 
+    def test_keep_screen_on_is_opt_in(self):
+        line = re.search(r'^RUN=.*$', QTEXT, re.M).group(0)
+        def run(v):
+            return subprocess.run([BASH, "-c", f'set -u; P=/p; {line}; echo "$RUN"'], capture_output=True, text=True,
+                                  env={**os.environ, "KEEP_SCREEN_ON": v}).stdout
+        self.assertEqual(run(""), "cd / && bash /p/centos-bootstrap.sh --installer-sshd\n")
+        self.assertEqual(run("HDMI-A-1"), "cd / && bash /p/centos-bootstrap.sh --installer-sshd --keep-screen-on HDMI-A-1\n")
+        self.assertIn('        if [[ -n $KEEP_SCREEN_ON ]]; then\n            on root "bash -s -- ${screen_want[*]}"', QTEXT)
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        for env, want in (({"KEEP_SCREEN_ON": "HDMI-A-1'; x"}, "isn't CONNECTOR[,CONNECTOR]"),
+                          ({"KEEP_SCREEN_ON": "Virtual-1"}, "isn't a connector's name"),
+                          ({"KEEP_SCREEN_ON": "HDMI-A-1", "GUEST_OUT": str(d / "centos")}, "KEEP_SCREEN_ON isn't for GUEST_OUT"),
+                          ({"KEEP_SCREEN_ON": "HDMI-A-1"}, "no /nonexistent.img")):
+            r = subprocess.run([BASH, str(QEMU), "/nonexistent.img", "/nonexistent.iso", str(d / "w")], capture_output=True,
+                               text=True, timeout=30, env={**os.environ, **env})
+            self.assertEqual(r.returncode, 1, env)
+            self.assertIn(want, r.stderr)
+            self.assertEqual((d / "w").exists(), "/nonexistent" in want)
+
+    def screen(self, cmdline, options, gdm="0", relabel=""):
+        """SCREEN_SH on fakes, then screen_check on what it printed."""
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "bin").mkdir()
+        (d / "entries").mkdir()
+        (d / "cmdline").write_text(cmdline + "\n")
+        (d / "entries/abc-6.12.0.conf").write_text(f"title x\noptions {options} \n")
+        (d / "entries/abc-0-rescue.conf").write_text("options root=x\n")
+        exe(d / "bin/uname", "#!/bin/sh\necho 6.12.0\n")
+        exe(d / "bin/chown", "#!/bin/sh\n")
+        exe(d / "bin/getent", "#!/bin/sh\necho \"$2:x:42:42::/home/$2:/bin/sh\"\n")
+        exe(d / "bin/runuser", '#!/bin/sh\nshift 3\nexec "$@"\n')
+        # 300 and 'suspend' are the schemas' defaults; gdm's value needs its profile.
+        exe(d / "bin/gsettings", '#!/bin/sh\n[ "$1" = get ] || exit 1\nv=0; [ "$HOME" != /home/gdm ] || { v=300; '
+                                 f'[ "${{DCONF_PROFILE:-}}" != gdm ] || v={gdm}; }}\n'
+                                 "case $3 in idle-delay) echo \"uint32 $v\" ;; sleep-inactive-ac-type) "
+                                 "[ $v = 0 ] && echo \"'nothing'\" || echo \"'suspend'\" ;; esac\n")
+        exe(d / "bin/restorecon", f"#!/bin/sh\n[ \"$*\" = '-nRv /etc/dconf' ] && printf '%s' '{relabel}'\n")
+        guest = re.search(r"^read -r -d '' SCREEN_SH <<'SH' \|\| true\n(.*?)^SH$", QTEXT, re.M | re.S).group(1)
+        guest = guest.replace("/boot/loader/entries", f"{d}/entries").replace("/proc/cmdline", f"{d}/cmdline")
+        want = ["video=HDMI-A-1:1920x1080@60e", "consoleblank=0"]
+        r = subprocess.run([BASH, "-s", "--", *want], input=guest, capture_output=True, text=True, timeout=30,
+                           env={**os.environ, "PATH": f"{d}/bin:{os.environ['PATH']}"})
+        (d / "out").write_text(r.stdout + r.stderr)
+        r = subprocess.run([BASH, "-c", "set -euo pipefail\nfails=()\n" + qfunction("check") + qfunction("screen_check")
+                            + 'screen_check "$@"; echo "${#fails[@]} failed"', "x", str(d / "out"), *want],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout)
+        return [x for x in r.stdout.splitlines() if x.startswith("  FAIL")], r.stdout
+
+    def test_keep_screen_on_checks(self):
+        good = "root=x ro consoleblank=0 video=HDMI-A-1:1920x1080@60e rhgb quiet"
+        fails, out = self.screen("BOOT_IMAGE=y " + good, good)
+        self.assertEqual(fails, [], out)
+        self.assertEqual(out.count("  ok    "), 8)
+        twice = good + " video=HDMI-A-1:1920x1080@60e"
+        for args, want in (((good, twice), 2), ((twice, good), 2), ((good.replace("consoleblank=0 ", ""), good), 2),
+                           ((good + " video=HDMI-A-2:1920x1080@60e", good), 1), ((good, good, "300"), 2),
+                           ((good, good, "0", "Would relabel /etc/dconf/db/gdm"), 1)):
+            fails, out = self.screen(*args)
+            self.assertEqual(len(fails), want, out)
+
     def test_bs1_stage_line(self):
         # The scripts the rehearsal stages are those `backshot1 stage` copies.
         stage = (BS1 / "backshot1").read_text()

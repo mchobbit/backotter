@@ -974,10 +974,10 @@ second).
   times. A look at `rauc status` by hand agreed.
 - TUXEDO's run on the stick is unchanged (SHA-256 of its 42 files).
 
-**Gate (docs/os-branches.md), still the user's to say:** that the g3 PASS
-counts as the A100 run (as for TUXEDO), and that the judge's comparison of
-restore output (`zimaos-judge.py fs`, "Restore rehearsal") is approved. A
-farm guest and a HoltTest entry come later, from the main machine.
+**Gate (docs/os-branches.md): met (user, 2026-12-14).** The g3 PASS counts as
+the A100 run, and the judge's comparison of restore output
+(`zimaos-judge.py fs`, "Restore rehearsal") is approved. A farm guest and a
+HoltTest entry come later, from the main machine.
 
 g3 is left on ZimaOS. Its boot checks' logs wait on the controller, in
 `$BS1_STATE/zimaos/pending`. What follows is the runbook the run used.

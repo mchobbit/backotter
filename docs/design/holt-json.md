@@ -7214,3 +7214,10 @@ Built 2026-12-07 (RT10N_FIX).
     it (make-disk-fixtures.py, whose hand-written plans for those calls
     list the bystanders as bko-holt does), and app-lovelace-bystander is
     the refusal; goldens app-review-bystander and app-help-bystander.
+    *The capability list:* bko-holt's `features` (the api document,
+    jsonout.rs `FEATURES`) does not list `--only-disk` (approved
+    2026-12-10 by the user, "for now": the user is reluctant to hide
+    options, and took this one because an older bko-holt without the
+    flag fails safe: it refuses the run, "unknown argument").
+    As built: `FEATURES` names none; look at it again when the list is
+    next changed.

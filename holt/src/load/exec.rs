@@ -209,7 +209,15 @@ fn failed_text(
     err: &str,
     tail: &[&str],
 ) -> String {
-    let said = |k: &String| tail.iter().any(|l| l.contains(k.as_str()));
+    // Said already: in the tail's lines joined as the cause joins its own
+    // (a `Message:` paragraph of 2 or 3 lines is in no one tail line).
+    let joined = tail
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let said = |k: &String| joined.contains(k.as_str());
     let cause = if c.archiver {
         match crate::sftp::archiver_cause(err) {
             Some(k) => Some(k).filter(|k| !said(k)),
@@ -2798,6 +2806,14 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(e, "sh failed (exit status: 1):\n    Message:\n    no such repo");
+        // A paragraph of 2 lines, both in the tail: not twice either.
+        let e = run_cmd(
+            &Cmd::new(&["sh", "-c", "printf 'Message:\\nno such\\nrepo\\n\\nmore\\n' >&2; exit 1"]).archiver(),
+            &mut None,
+            &s,
+        )
+        .unwrap_err();
+        assert_eq!(e, "sh failed (exit status: 1):\n    Message:\n    no such\n    repo\n    \n    more");
     }
 
     /// Set in `text_term_child`'s process: `idle`, or the directory of its

@@ -502,7 +502,7 @@ leaves three things:
 
 The installed boots also take screendumps later on (up to 450 s).
 
-### The driver's rehearsal (`BS1_KEXEC`): NOT YET RUN
+### The driver's rehearsal (`BS1_KEXEC`): PASS 2026-12-14
 
 `BS1_KEXEC=1` has the install made by the real `backshot1`, run on the QEMU
 host, with the arguments of BackShot1All's row `bs-centos`: `bootstrap
@@ -534,6 +534,13 @@ cd /mnt/bko-ram && WEAR_TAG=centos:kexec ~/backotter-work/cmp-run.sh --reserve 6
   that prefers the stick, the search for the machine by name or MAC
   (`BS1_HOST` is set), the copy of the ISO from a farm host, and `bs1-all`
   itself.
+
+**First run, 2026-12-14, copland, `BS1_KEXEC=1`, at dd782eb7: PASS**, all
+checks. `bootstrap --kexec` took 37 s (the ISO was on the drive already) and
+said `KEXEC=seen`. The installer restarted the VM 369 s after the hand-over,
+and `wait-install` passed 64 s after that. With the stick booted instead it
+exited 1, as it must. The later boots, `bs1-adopt` and `--luks-off` passed
+too. Logs: copland `/bkoscratch/centos-kexec`.
 
 ### First rehearsal (2026-12-12, copland, from fb95b14b)
 

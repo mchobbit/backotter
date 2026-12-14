@@ -2747,7 +2747,8 @@ below) on `alpine324-uefi` and `ubuntu26-luks`.  Its first runs stopped at
 `repo-password` in its 755 directory (`key_file_unsafe`), nothing erased.
 bs1-restore gives that plan private copies of the key files since 3a772ac4,
 and both then passed.  Not rehearsed yet: `bs1-all` itself on hardware, and
-`bootstrap --kexec` with `wait-install` anywhere but in the unit tests.
+`bootstrap --kexec` with `wait-install` on a real machine, or for AlmaLinux.
+CentOS's passed in QEMU (2026-12-14, docs/design/centos.md, `BS1_KEXEC`).
 
 ## What guards the wipe
 

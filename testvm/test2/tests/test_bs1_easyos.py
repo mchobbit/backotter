@@ -688,6 +688,8 @@ class StickSerial(Base):
     def test_to_stick_matches_by_it(self):
         t = (BS1 / "bs1-to-stick").read_text()
         self.assertNotIn("lsblk -dno SERIAL", t)
+        self.assertIn("\nfind_stick\n", t)
+        t = (BS1 / "bs1-common").read_text()
         self.assertIn('serial=$(disk_serial "$1")', t)
         self.assertIn('[[ -n $d && $(disk_serial "$d") == "$STICK_SERIAL" ]] || continue', t)
 

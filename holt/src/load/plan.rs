@@ -2663,4 +2663,73 @@ mod tests {
         );
         assert!(!out.contains("# Problems"), "{out}");
     }
+
+    /// Mutation audit: `plan` itself carries the bystander check, so a disk
+    /// left alone whose ESP the restore's proxmox-boot-tool would find by
+    /// volume ID stops the run.
+    #[test]
+    fn a_bystander_the_stages_would_touch_stops_the_plan() {
+        let t = tree();
+        let esp = crate::probe::fat::sample::fat32(8192, 0x1234_abcd, "EFI");
+        t.disk("vdc", "253:32", &[], 512)
+            .file("/sys/block/vdc/size", "33554432\n")
+            .partition("vdc", "vdc1", "253:33", 1, 2048, 8192, &[])
+            .file("/dev/vdc1", &esp);
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let o = opts(&["--map", "vda=vdb", "--exclude-disk", "vdc"]);
+        let vid = target::scan(&s, &o, &[]).disk("vdc").unwrap().uuids.clone();
+        assert!(!vid.is_empty(), "the ESP's volume ID wasn't read");
+        let mut v = crate::json::parse(&sample::bios_mbr()).unwrap();
+        if let crate::json::Value::Obj(top) = &mut v {
+            for (k, x) in top.iter_mut() {
+                if let ("boot", crate::json::Value::Obj(b)) = (k.as_str(), x) {
+                    b.push((
+                        "proxmox_boot".into(),
+                        crate::json::parse(&format!(r#"{{"uuids": ["{}"]}}"#, vid[0])).unwrap(),
+                    ));
+                }
+            }
+        }
+        let l = Layout::from_json(v).unwrap();
+        let p = check(&l, &o, &s);
+        assert!(
+            p.problems
+                .iter()
+                .any(|x| x.code == crate::load::codes::ProblemCode::BystanderTouched),
+            "{:?}",
+            p.problems
+        );
+    }
+
+    /// Mutation audit: a ZFS dataset's passphrase file that ends in a
+    /// newline is refused, as a LUKS key's is: the newline would be part of
+    /// the passphrase the restored pool asks for.
+    #[test]
+    fn a_dataset_passphrase_file_ending_in_a_newline_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tree();
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let j = sample::bios_mbr().replace(
+            r#""zfs": {"pools_from_labels": [], "tools": null}"#,
+            r#""zfs": {"pools_from_labels": [], "tools": {"imported_pools": [], "datasets": [{"name": "rpool/secret", "encryptionroot": "rpool/secret", "keyformat": "passphrase"}]}}"#,
+        );
+        assert_ne!(j, sample::bios_mbr());
+        let l = Layout::from_json(crate::json::parse(&j).unwrap()).unwrap();
+        let mode = |p: &str, m: u32| {
+            std::fs::set_permissions(t.p(p), std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        let built = commands::build(&l, &opts(&[]), &Mapping::default());
+        let unsafe_keys = |content: &str| {
+            t.file("/keys/secret", content);
+            mode("/keys", 0o700);
+            mode("/keys/secret", 0o600);
+            let o = opts(&["--key-file", "rpool/secret=/keys/secret"]);
+            json_problems(&l, &o, &s, &built)
+                .iter()
+                .filter_map(|p| p.str_field("check").map(str::to_string))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(unsafe_keys("correct horse"), Vec::<String>::new());
+        assert_eq!(unsafe_keys("correct horse\n"), ["newline"]);
+    }
 }

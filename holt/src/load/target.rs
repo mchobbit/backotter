@@ -4500,4 +4500,424 @@ mod tests {
         assert_eq!(row(&l, &through, &s, Stage::Partition).0, State::Done);
         assert!(runs(&through).is_empty() && runs(&erase).is_empty());
     }
+
+    // Mutation audit (load's target checks): each test below passes on the
+    // code as it is and fails on one small, dangerous change to a refusal.
+
+    /// An MBR whose signature is SIG with PARTS as (slot, start, sectors).
+    fn mbr_signed(sig: u32, parts: &[(usize, u32, u32)]) -> Vec<u8> {
+        let mut s = mbr(parts);
+        s[440..444].copy_from_slice(&sig.to_le_bytes());
+        s
+    }
+
+    /// vdb2 on the blank vdb, with no filesystem signature.
+    fn with_vdb2(t: &Tree) {
+        t.partition("vdb", "vdb2", "253:18", 2, 4096, 65536, &[]);
+    }
+
+    /// vdb as `check_target` sees it, mapped from the sample's vda.
+    fn mapped_to_vdb(t: &Tree, l: &Layout, erase: bool) -> Mapping {
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let mut a = vec!["--map", "vda=vdb"];
+        if erase {
+            a.extend(["--erase", "/dev/vdb"]);
+        }
+        prepare(l, &opts(&a), &s).mapping
+    }
+
+    /// Only mounts at or under --target are load's own: a path that merely
+    /// starts with its name (/mnt/bko-target-old) is somebody else's, and
+    /// the disk under it is refused even with --erase.
+    #[test]
+    fn a_mount_beside_the_target_dir_is_not_loads_own() {
+        let t = tree();
+        with_vdb2(&t);
+        let at = |dir: &str| {
+            t.file(
+                "/proc/self/mountinfo",
+                format!("30 1 253:18 / {dir} rw - ext4 /dev/vdb2 rw\n"),
+            );
+            mapped_to_vdb(&t, &layout(), true)
+        };
+        for dir in ["/mnt/bko-target-old", "/mnt/bko-target2/boot"] {
+            let m = at(dir);
+            assert_eq!(codes(&m), [ProblemCode::InUse], "{dir}: {:?}", m.problems);
+        }
+        for dir in ["/mnt/bko-target", "/mnt/bko-target/boot"] {
+            let m = at(dir);
+            assert!(m.problems.is_empty(), "{dir}: {:?}", m.problems);
+        }
+    }
+
+    /// Swap on a partition of the target (not the whole disk, which is
+    /// what a rescue system's `swapon -a` takes) is refused even with
+    /// --erase.
+    #[test]
+    fn swap_on_a_target_partition_is_refused_even_with_erase() {
+        let t = tree();
+        with_vdb2(&t);
+        t.file(
+            "/proc/swaps",
+            "Filename\tType\tSize\tUsed\tPriority\n/dev/vdb2 partition 32764 0 -2\n",
+        );
+        for erase in [false, true] {
+            let m = mapped_to_vdb(&t, &layout(), erase);
+            let p = m
+                .problems
+                .iter()
+                .find(|p| p.code == ProblemCode::InUse)
+                .unwrap_or_else(|| panic!("erase={erase}: {:?}", m.problems));
+            assert!(p.text.contains("vdb2 is in use as swap"), "{p}");
+        }
+    }
+
+    /// The running system's / on an LV of the source's own disk: its table
+    /// is the layout's, so nothing else (not `held`, not `not_blank`)
+    /// stops the plan.  Only seeing / through the LVM stack does.
+    #[test]
+    fn root_stacked_on_the_sources_own_disk_is_never_a_target() {
+        let t = tree();
+        old_vg0(&t);
+        t.file("/dev/vdb", own_table());
+        t.file(
+            "/proc/self/mountinfo",
+            "30 1 252:0 / / rw - ext4 /dev/mapper/vg0-root rw\n",
+        );
+        for erase in [false, true] {
+            let m = mapped_to_vdb(&t, &layout(), erase);
+            assert!(
+                m.problems
+                    .iter()
+                    .any(|p| p.code == ProblemCode::RunningRoot),
+                "erase={erase}: {:?}",
+                m.problems
+            );
+        }
+    }
+
+    /// A pool that only shares a layout pool's name (imported by the system
+    /// load runs on, not under --target) holds its disk: not load's own.
+    #[test]
+    fn a_same_named_pool_not_under_the_target_dir_holds_its_disk() {
+        let t = tree();
+        with_vdb2(&t);
+        let s = |altroot: &str| {
+            Sys::new(
+                t.root(),
+                Box::new(
+                    FakeRunner::default()
+                        .with("zpool list -H -o name,altroot", &format!("rpool\t{altroot}\n"))
+                        .with(
+                            "zpool status -P",
+                            "  pool: rpool\n state: ONLINE\nconfig:\n\n\tNAME        STATE     READ WRITE CKSUM\n\trpool       ONLINE       0     0     0\n\t  /dev/vdb2 ONLINE       0     0     0\n\nerrors: No known data errors\n",
+                        ),
+                ),
+                true,
+            )
+        };
+        let held = |altroot: &str| {
+            let sys = s(altroot);
+            scan(&sys, &opts(&["--map", "vda=vdb"]), &["rpool".into()])
+                .disk("vdb")
+                .unwrap()
+                .in_use
+                .clone()
+        };
+        assert_eq!(held("-"), ["vdb2 is a vdev of the imported pool rpool"]);
+        assert_eq!(
+            held("/mnt/other"),
+            ["vdb2 is a vdev of the imported pool rpool"]
+        );
+        assert!(held("/mnt/bko-target").is_empty());
+    }
+
+    /// One of the layout's UUIDs on a disk doesn't make the disk this
+    /// layout's: with anything else there too, it isn't blank.
+    #[test]
+    fn one_of_the_layouts_uuids_beside_other_data_is_not_ours() {
+        let t = tree();
+        let s = sys(&t);
+        let l = layout();
+        let o = opts(&["--map", "vda=vdb"]);
+        let problems = |uuids: &[&str]| {
+            let mut system = scan(&s, &o, &[]);
+            let d = system.disks.iter_mut().find(|d| d.b.name == "vdb").unwrap();
+            d.uuids = uuids.iter().map(ToString::to_string).collect();
+            d.signatures = uuids
+                .iter()
+                .map(|u| format!("vdb1: ext4 UUID={u}"))
+                .collect();
+            codes(&map(&l, &o, &system, &s))
+        };
+        let ours = "0b0e2c6e-1111-4222-8333-444455556666";
+        let other = "99999999-9999-4999-8999-999999999999";
+        assert!(problems(&[ours]).is_empty());
+        assert_eq!(problems(&[ours, other]), [ProblemCode::NotBlank]);
+        assert_eq!(problems(&[other, ours]), [ProblemCode::NotBlank]);
+    }
+
+    /// An MBR signature of 0 is no identity: a disk that shares it with the
+    /// source (any FAT boot sector does) is not this layout's.
+    #[test]
+    fn a_zero_mbr_signature_does_not_make_a_disk_ours() {
+        let t = tree();
+        t.file("/dev/vdb", mbr_signed(0, &[(0, 2048, 4096)]));
+        let zero = sample::bios_mbr().replace("1f2e3d4c", "00000000");
+        let l = Layout::from_json(crate::json::parse(&zero).unwrap()).unwrap();
+        assert_eq!(
+            l.disks[0].table.as_ref().and_then(|t| t.id.as_deref()),
+            Some("0x00000000")
+        );
+        let m = mapped_to_vdb(&t, &l, false);
+        assert_eq!(codes(&m), [ProblemCode::NotBlank], "{:?}", m.problems);
+    }
+
+    /// Identity is the WWID when both sides have one, else serial and model
+    /// together: a differing WWID or model is another disk, whatever else
+    /// matches, and it is never picked by identity.
+    #[test]
+    fn identity_needs_the_wwid_or_serial_and_model() {
+        let disk = |wwid: Option<&str>, serial: &str, model: &str| {
+            let mut d = layout().disks[0].clone();
+            d.wwid = wwid.map(str::to_string);
+            d.serial = Some(serial.into());
+            d.model = Some(model.into());
+            d
+        };
+        let dev = |wwid: Option<&str>, serial: &str, model: &str| BlockDev {
+            wwid: wwid.map(str::to_string),
+            serial: Some(serial.into()),
+            model: Some(model.into()),
+            ..BlockDev::default()
+        };
+        let src = disk(Some("naa.1"), "S1", "M1");
+        assert!(same_identity(&src, &dev(Some("naa.1"), "S9", "M9")));
+        assert!(!same_identity(&src, &dev(Some("naa.2"), "S1", "M1")));
+        assert!(same_identity(&src, &dev(None, "S1", "M1")));
+        assert!(!same_identity(&src, &dev(None, "S1", "M2")));
+        assert!(!same_identity(&src, &dev(None, "S2", "M1")));
+        // One WWID on both is one disk, whatever the serials say.
+        assert!(!other_disk(&src, &dev(Some("naa.1"), "S9", "M9")));
+        assert!(other_disk(&src, &dev(Some("naa.2"), "S1", "M1")));
+    }
+
+    /// A volume group of the layout's name on an md array with one member
+    /// on the target and one off it is not the target's: the member left
+    /// attached carries it into the restored system.
+    #[test]
+    fn a_volume_group_only_partly_on_the_targets_is_refused() {
+        let t = tree();
+        let s = sys(&t);
+        let o = opts(&["--map", "vda=vdb"]);
+        let j = sample::bios_mbr().replace(
+            r#""lvm": {"volume_groups": []}"#,
+            r#""lvm": {"volume_groups": [{"name": "vg0"}]}"#,
+        );
+        let l = Layout::from_json(crate::json::parse(&j).unwrap()).unwrap();
+        let dup = |disks: &[&str]| {
+            let mut system = scan(&s, &o, &[]);
+            system.pvs = vec![HostPv {
+                dev: "md0".into(),
+                uuid: "u".into(),
+                vg: "vg0".into(),
+                vg_uuid: "v".into(),
+                disks: disks.iter().map(ToString::to_string).collect(),
+            }];
+            codes(&map(&l, &o, &system, &s))
+        };
+        assert!(dup(&["vdb"]).is_empty());
+        for disks in [&["vdb", "vdc"][..], &["vdc", "vdb"], &["vdc"]] {
+            assert_eq!(dup(disks), [ProblemCode::DuplicateVg], "{disks:?}");
+        }
+    }
+
+    /// A record of another table on the same disk (another fit's, or an
+    /// earlier layout's partitions) doesn't say load wrote this one: with
+    /// --erase the partition stage runs again.
+    #[test]
+    fn a_record_of_other_partitions_is_not_this_tables() {
+        let t = tree();
+        t.file("/dev/vdb", own_table());
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let l = layout();
+        let o = opts(&["--map", "vda=vdb", "--erase", "/dev/vdb"]);
+        let system = scan(&s, &o, &[]);
+        let (d, vdb) = (l.disk("vda").unwrap(), system.disk("vdb").unwrap());
+        let record = table_record_text(&l, d, vdb, &s);
+        assert!(
+            record.contains("\npartition 3 5861376 27693056\n"),
+            "{record}"
+        );
+        for (text, wrote) in [
+            (record.clone(), true),
+            (record.replace("27693056", "20000000"), false),
+            (
+                record.replace("table 0x1f2e3d4c", "table 0x00000001"),
+                false,
+            ),
+            (record.replace("partition 3 5861376 27693056\n", ""), false),
+        ] {
+            t.file(&table_record("vdb"), text);
+            assert_eq!(load_wrote(&l, d, vdb, &s), wrote);
+            assert_eq!(partition_counts_done(&l, d, vdb, &o, &s), wrote);
+        }
+    }
+
+    /// --fit of one disk leaves the others at the source's size: a smaller
+    /// target for one of those is still refused.
+    #[test]
+    fn a_fit_of_one_disk_does_not_excuse_anothers_small_target() {
+        let t = tree();
+        let s = sys(&t);
+        let two = sample::bios_mbr().replacen(
+            r#""disks": ["#,
+            r#""disks": [{"name": "vdy", "kind": "disk", "size_bytes": 1048576, "logical_sector_size": 512, "partition_table": null, "partitions": [], "content": {"type": "ext4", "usage": "filesystem", "uuid": "77777777-0000-4000-8000-000000000007"}},"#,
+            1,
+        );
+        let l = Layout::from_json(crate::json::parse(&two).unwrap()).unwrap();
+        let o = opts(&["--map", "vda=vdc", "--map", "vdy=vdb", "--fit", "vdy=fill"]);
+        assert!(o.fitting() && o.fit_by("vda").is_none());
+        let m = map(&l, &o, &scan(&s, &o, &[]), &s);
+        assert_eq!(codes(&m), [ProblemCode::TargetTooSmall], "{:?}", m.problems);
+        assert_eq!(m.problems.0[0].str_field("disk"), Some("vda"));
+    }
+
+    /// --leave-out-disk: a target here that is the disk left out, by its
+    /// identity, its table's identifier or (alone) a filesystem of it, is
+    /// refused.
+    #[test]
+    fn a_left_out_disk_is_known_by_identity_table_or_filesystem() {
+        let t = tree();
+        t.file("/dev/vdb", own_table());
+        t.file("/sys/block/vdb/device/serial", "LEFT1\n")
+            .file("/sys/block/vdb/device/model", "M\n");
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let kept = layout();
+        let o = opts(&["--map", "vda=vdb"]);
+        let system = scan(&s, &o, &[]);
+        let m = Mapping {
+            pairs: vec![("vda".into(), "vdb".into())],
+            ..Mapping::default()
+        };
+        let uuid = "88888888-0000-4000-8000-000000000008";
+        let other = |f: &dyn Fn(&mut Disk)| {
+            let mut d = kept.disks[0].clone();
+            d.name = "vdx".into();
+            d.table = None;
+            d.parts.clear();
+            d.content = crate::json::Value::Null;
+            f(&mut d);
+            let left = crate::load::layout::LeftOut {
+                layout: kept.clone(),
+                notes: vec![],
+                problems: vec![],
+                disks: vec![d],
+            };
+            left_out_disk_problems(&o, &left, &m, &system).len()
+        };
+        assert_eq!(other(&|_| {}), 0);
+        let fs = |d: &mut Disk| {
+            d.content =
+                crate::json::parse(&format!(r#"{{"type": "ext4", "uuid": "{uuid}"}}"#)).unwrap();
+        };
+        assert_eq!(other(&fs), 0, "not on this target");
+        assert_eq!(
+            other(&|d| {
+                d.serial = Some("LEFT1".into());
+                d.model = Some("M".into());
+            }),
+            1
+        );
+        let mut with_fs = scan(&s, &o, &[]);
+        with_fs
+            .disks
+            .iter_mut()
+            .find(|d| d.b.name == "vdb")
+            .unwrap()
+            .uuids = vec![uuid.into()];
+        let mut d = kept.disks[0].clone();
+        d.name = "vdx".into();
+        d.table = None;
+        d.parts.clear();
+        fs(&mut d);
+        let left = crate::load::layout::LeftOut {
+            layout: kept.clone(),
+            notes: vec![],
+            problems: vec![],
+            disks: vec![d],
+        };
+        let p = left_out_disk_problems(&o, &left, &m, &with_fs);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert_eq!(p[0].str_field("target"), Some("vdb"));
+    }
+
+    /// --pools: a target holding a left-out pool's label anywhere on it is
+    /// refused, whatever else its partitions hold before it (a pool's data
+    /// partition usually follows an ESP).
+    #[test]
+    fn a_left_out_pool_is_found_after_other_filesystems() {
+        let t = tree();
+        let s = sys(&t);
+        let o = opts(&["--map", "vda=vdb"]);
+        let m = Mapping {
+            pairs: vec![("vda".into(), "vdb".into())],
+            ..Mapping::default()
+        };
+        let only = crate::load::layout::OnlyPools {
+            layout: layout(),
+            notes: vec![],
+            problems: vec![],
+            disks: vec![],
+            guids: vec![("data".into(), "1234567890".into())],
+        };
+        for uuids in [&["1234567890"][..], &["abcd-ef01", "1234567890"]] {
+            let mut system = scan(&s, &o, &[]);
+            system
+                .disks
+                .iter_mut()
+                .find(|d| d.b.name == "vdb")
+                .unwrap()
+                .uuids = uuids.iter().map(ToString::to_string).collect();
+            let p = left_out_pool_problems(&o, &only, &m, &system);
+            assert_eq!(p.len(), 1, "{uuids:?}: {p:?}");
+            assert_eq!(p[0].code, ProblemCode::PoolLeftOut);
+        }
+    }
+
+    /// --erase of one target says nothing about another: a fitted table on a
+    /// disk not named with --erase still needs its fit again.
+    #[test]
+    fn erasing_one_target_keeps_the_fitted_check_on_the_others() {
+        let t = tree();
+        t.file(
+            "/sys/block/vdb/size",
+            format!("{}\n", 33_554_432 - 2_097_152),
+        )
+        .file(
+            "/dev/vdb",
+            mbr(&[
+                (0, 2048, 1_953_792),
+                (1, 1_955_840, 3_905_536),
+                (2, 5_861_376, 27_693_056 - 2_097_152),
+            ]),
+        );
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let two = sample::fittable().replacen(
+            r#""disks": ["#,
+            r#""disks": [{"name": "vdy", "kind": "disk", "size_bytes": 1048576, "logical_sector_size": 512, "partition_table": null, "partitions": [], "content": {"type": "ext4", "usage": "filesystem", "uuid": "77777777-0000-4000-8000-000000000007"}},"#,
+            1,
+        );
+        let l = Layout::from_json(crate::json::parse(&two).unwrap()).unwrap();
+        for erase in [&[][..], &["--erase", "/dev/vdc"]] {
+            let mut a = vec!["--map", "vda=vdb", "--map", "vdy=vdc"];
+            a.extend(erase);
+            let p = prepare(&l, &opts(&a), &s).mapping.problems;
+            assert!(
+                p.iter().any(|p| p.code == ProblemCode::FittedOtherPct
+                    && p.str_field("target") == Some("vdb")),
+                "{erase:?}: {p:?}"
+            );
+        }
+    }
 }

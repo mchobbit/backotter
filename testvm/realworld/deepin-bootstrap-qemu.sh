@@ -9,7 +9,10 @@
 # network (the bootstrap downloads openssh-server's debs once, into the
 # drive, beside the ISO):
 #
-#   deepin-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]
+#   deepin-bootstrap-qemu.sh [--plain] TEST_IMG ISO WORK_DIR [PORT]
+#
+# --plain installs without encryption (below); the rest is about the encrypted
+# install.
 #
 # TEST_IMG is a rescue image from "make-img.sh --test" (copied, never
 # written); ISO deepin-desktop-community-25.3.0-amd64.iso (its sha256 is
@@ -121,6 +124,22 @@
 #
 # This script itself does no backup, restore or verify, and runs no bs1-adopt.
 #
+# --plain (not run yet) is deepin's "full disk" install without encryption:
+# deepin-bootstrap.sh without --luks, so no LUKS and no LVM either; SWAP, Roota
+# and _dde_data are the partitions p3 to p5 (docs/design/deepin.md, "The
+# layout").  No passphrase is made, put on the drive, typed or kept, and the
+# boots come up by themselves.  The same boots (deepin, settled, later) and
+# their checks, but for the layout's (plain_layout below: those five
+# partitions and nothing on them, root= and persistent_uuid.conf by p4's and
+# p5's UUIDs, fstab's swap p3, no line in crypttab) and without what is about
+# the passphrase (its leaks, bs1-verify --unlock); the same rollback
+# experiment.  key, token and locked are about the LUKS volume: the answers
+# say they were skipped.  GUEST_OUT's folder has no luks-passphrase, which is
+# how deepin-stick-qemu.py --plain-guest wants it, and its name has to begin
+# with "deepin" (bs1-qemu.py gives only such a guest the virtio-vga it was
+# installed on; without --luks-typed and --luks-monitor for this one).  Some
+# 35 minutes (run 7, with all the experiments, took 43).
+#
 # DISK_DIR=DIR puts the NVMe disk's image in DIR (a cool disk) where a small
 # host's RAM disk can't hold it.  ADD_SSH_KEY=FILE is stick/add-ssh-key.sh,
 # where it isn't ../../stick's.  PORT (default 3013, which no other bootstrap
@@ -145,7 +164,10 @@
 
 # shellcheck disable=SC2016,SC2029  # strings expanded on the guest, by design
 set -euo pipefail
-IMG=${1:?usage: deepin-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]}
+# LUKS_ARG: deepin-bootstrap.sh's option; TYPED, BY: what the lines say of a boot.
+PLAIN=no LUKS_ARG='--luks ' TYPED='typed ' BY='the passphrase typed on the keyboard'
+if [[ ${1:-} == --plain ]]; then PLAIN=yes LUKS_ARG='' TYPED='' BY='no encryption, nothing typed'; shift; fi
+IMG=${1:?usage: deepin-bootstrap-qemu.sh [--plain] TEST_IMG ISO WORK_DIR [PORT]}
 ISO=${2:?}
 W=${3:?}
 PORT=${4:-3013}
@@ -257,7 +279,8 @@ guest_out_ok() {
 # guest_dir DISK VARS KEYS PASS DIR: the guest's folder DIR, as
 # alma-bootstrap-qemu.sh's, made in DIR.part, then renamed.  --guest-vars with
 # no --no-secure-boot keeps it on the firmware it was installed on, OVMF's
-# Secure Boot build (its store has no keys, so Secure Boot stays off).
+# Secure Boot build (its store has no keys, so Secure Boot stays off).  PASS
+# is empty for a system without encryption: no luks-passphrase then.
 guest_dir() {
     local disk=$1 vars=$2 keys=$3 pass=$4 out=$5 tmp name
     name=$(basename "$out") tmp=$out.part
@@ -268,13 +291,15 @@ guest_dir() {
         echo "--uefi --guest-vars uefi-vars.fd --memory 4096" >"$tmp/vm-run-options" &&
         install -m 600 "$keys/id_ed25519" "$tmp/id_ed25519" &&
         install -m 644 "$keys/id_ed25519.pub" "$tmp/id_ed25519.pub" &&
-        install -m 600 "$pass" "$tmp/luks-passphrase" &&
+        { [[ -z $pass ]] || install -m 600 "$pass" "$tmp/luks-passphrase"; } &&
         mv "$tmp" "$out"
 }
 
 if [[ -n $GUEST_OUT ]]; then
     [[ $GUEST_OUT == /* ]] || GUEST_OUT=$PWD/$GUEST_OUT
     guest_out_ok "$GUEST_OUT" || exit 1
+    [[ $PLAIN == no || $(basename "$GUEST_OUT") == deepin* ]] ||
+        { echo "GUEST_OUT $GUEST_OUT: its name has to begin with deepin (bs1-qemu.py's virtio-vga)" >&2; exit 1; }
 fi
 mkdir -p "$W"
 W=$(cd "$W" && pwd)
@@ -285,9 +310,12 @@ ssh-keygen -q -t ed25519 -N '' -C deepin-bootstrap-qemu -f "$K/id_ed25519"
 ssh-keygen -q -t ed25519 -N '' -C root@deepin-bootstrap-qemu -f "$K/ssh_host_ed25519_key"
 cp "$K/id_ed25519.pub" "$K/authorized_keys"
 printf 'deepin-bootstrap-qemu %s\n' "$(cut -d' ' -f1,2 "$K/ssh_host_ed25519_key.pub")" >"$K/known_hosts"
-PASS=$K/disk-passphrase
-(umask 077; openssl rand -base64 64 | tr -dc 'a-z0-9' | head -c 24 >"$PASS")
-[[ $(wc -c <"$PASS") -eq 24 ]] || die "a short passphrase came out of openssl; run again"
+PASS=
+if [[ $PLAIN == no ]]; then
+    PASS=$K/disk-passphrase
+    (umask 077; openssl rand -base64 64 | tr -dc 'a-z0-9' | head -c 24 >"$PASS")
+    [[ $(wc -c <"$PASS") -eq 24 ]] || die "a short passphrase came out of openssl; run again"
+fi
 
 cp "$IMG" "$W/stick.img"
 "${ADD_SSH_KEY:-$HERE/../../stick/add-ssh-key.sh}" --host-key "$K/ssh_host_ed25519_key" "$W/stick.img" "$K/id_ed25519.pub" >/dev/null
@@ -469,6 +497,58 @@ echo "--- the initrd"; lsinitramfs "/boot/initrd.img-$(uname -r)" | grep -E "per
 echo "--- deepin-installer-extra.log"; base64 -d /var/log/deepin-installer/deepin-installer-extra.log 2>/dev/null | grep -aiE "update-initramfs|first backup|finalize|warning|error" | cut -c1-300 | head -n 40
 echo "--- TPM"; ls /dev | grep -E "tpm|tcm" || echo none
 echo "--- files under /persistent written since this boot"; find /persistent -xdev -type f -newermt "@$(sed -n "s/^btime //p" /proc/stat)" 2>/dev/null | cut -d/ -f1-6 | sort | uniq -c | sort -rn | head -n 40'
+[[ $PLAIN == no ]] || FACTS=$(sed '/^echo "--- luksDump"/d' <<<"$FACTS")
+
+# luks_layout NAME: system_checks' layout: LVM on LUKS2, and crypttab.
+luks_layout() {
+    local n=$1
+    check "$n: p3 is LUKS2 labelled System with a usec-full-crypt token, open as luks_crypt0" \
+        on root 'd=/dev/nvme0n1p3; test "$(cryptsetup luksDump $d | sed -n "s/^Version:\s*//p")" = 2 &&
+                 test "$(cryptsetup luksDump $d | sed -n "s/^Label:\s*//p")" = System &&
+                 cryptsetup luksDump $d | grep -q usec-full-crypt && test -e /dev/mapper/luks_crypt0'
+    check "$n: one VG on luks_crypt0 holds the LVs SWAP, Roota and _dde_data, in that order" \
+        on root 'vg=$(pvs --noheadings -o vg_name /dev/mapper/luks_crypt0 | tr -d " ") && test -n "$vg" &&
+                 test "$(lvs --noheadings -o lv_name,seg_start_pe --sort seg_start_pe "$vg" | awk "{print \$1}" | tr "\n" " ")" = "SWAP Roota _dde_data "'
+    check "$n: root=UUID= is Roota's, mounted at /" \
+        on root 'vg=$(pvs --noheadings -o vg_name /dev/mapper/luks_crypt0 | tr -d " ") && test -n "$vg" &&
+                 r=$(blkid -o value -s UUID "/dev/$vg/Roota") && test -n "$r" && grep -qE "(^| )root=UUID=$r( |\$)" /proc/cmdline &&
+                 test "$(findmnt -nro UUID,FSROOT -M /)" = "$r /"'
+    # deepin-immutable-grub-generate writes no persistent= (its line is "linux
+    # %s/vmlinuz-%s root=%s %s"): the installer puts the UUID in this file, the
+    # initramfs-tools copy it into the initrd, and scripts/ostree there takes
+    # it before any persistent= of the command line.
+    check "$n: persistent_uuid.conf names _dde_data, mounted whole at /persistent" \
+        on root 'vg=$(pvs --noheadings -o vg_name /dev/mapper/luks_crypt0 | tr -d " ") && test -n "$vg" &&
+                 p=$(blkid -o value -s UUID "/dev/$vg/_dde_data") && test -n "$p" &&
+                 test "$(cat /usr/share/initramfs-tools/conf.d/persistent_uuid.conf)" = "PERSISTENT=UUID=$p" &&
+                 test "$(findmnt -nro UUID,FSROOT -M /persistent)" = "$p /"'
+    on root 'cat /etc/crypttab' >"$W/crypttab.txt" 2>&1 || true
+    check "$n: crypttab is luks_crypt0 UUID=... none luks,initramfs,keyscript=usec-askpass, its only line" \
+        sh -c 'test "$(grep -cvE "^\s*(#|$)" "$1")" = 1 && grep -vE "^\s*(#|$)" "$1" | grep -qE "$2"' sh "$W/crypttab.txt" "$(want_crypttab)"
+}
+# plain_layout NAME: the same on an install without encryption:
+# deepin's partitions, each a filesystem (or swap) itself.
+PLAIN_DISK="${TDEV}p1 part vfat EFI
+${TDEV}p2 part ext4 Boot
+${TDEV}p3 part swap SWAP
+${TDEV}p4 part ext4 Roota
+${TDEV}p5 part ext4 _dde_data"
+plain_layout() {
+    local n=$1
+    check "$n: the disk is p1 EFI, p2 Boot, p3 SWAP, p4 Roota and p5 _dde_data, with no LUKS volume and no LVM" \
+        test "$(on root "lsblk -nro NAME,TYPE,FSTYPE,LABEL /dev/$TDEV" | awk 'NR > 1 { print $1, $2, $3, $4 }' | LC_ALL=C sort)" = "$PLAIN_DISK"
+    check "$n: root=UUID= is Roota's, p4, mounted at /" \
+        on root 'r=$(blkid -o value -s UUID /dev/nvme0n1p4) && test -n "$r" && grep -qE "(^| )root=UUID=$r( |\$)" /proc/cmdline &&
+                 test "$(findmnt -nro UUID,FSROOT -M /)" = "$r /"'
+    check "$n: persistent_uuid.conf names _dde_data, p5, mounted whole at /persistent" \
+        on root 'p=$(blkid -o value -s UUID /dev/nvme0n1p5) && test -n "$p" &&
+                 test "$(cat /usr/share/initramfs-tools/conf.d/persistent_uuid.conf)" = "PERSISTENT=UUID=$p" &&
+                 test "$(findmnt -nro UUID,FSROOT -M /persistent)" = "$p /"'
+    check "$n: fstab's one swap is SWAP, p3" \
+        on root 's=$(blkid -o value -s UUID /dev/nvme0n1p3) && test -n "$s" &&
+                 test "$(awk "\$1 !~ /^#/ && \$3 == \"swap\" { print \$1 }" /etc/fstab)" = "UUID=$s"'
+    check "$n: crypttab has no line" on root '! grep -qvE "^\s*(#|$)" /etc/crypttab'
+}
 
 # system_checks NAME: the checks of the booted system, its facts and its
 # journal, as facts-NAME.log and journal-NAME.log.
@@ -500,29 +580,7 @@ system_checks() {
     check "$n: os-release says ID=deepin" grep -qx 'ID=deepin' "$W/facts-$n.log"
     check "$n: hostname is $HOST" test "$(on root cat /proc/sys/kernel/hostname)" = "$HOST"
     check "$n: /run/ostree-booted is there (what ostree::detect reads)" on root 'test -e /run/ostree-booted'
-    check "$n: p3 is LUKS2 labelled System with a usec-full-crypt token, open as luks_crypt0" \
-        on root 'd=/dev/nvme0n1p3; test "$(cryptsetup luksDump $d | sed -n "s/^Version:\s*//p")" = 2 &&
-                 test "$(cryptsetup luksDump $d | sed -n "s/^Label:\s*//p")" = System &&
-                 cryptsetup luksDump $d | grep -q usec-full-crypt && test -e /dev/mapper/luks_crypt0'
-    check "$n: one VG on luks_crypt0 holds the LVs SWAP, Roota and _dde_data, in that order" \
-        on root 'vg=$(pvs --noheadings -o vg_name /dev/mapper/luks_crypt0 | tr -d " ") && test -n "$vg" &&
-                 test "$(lvs --noheadings -o lv_name,seg_start_pe --sort seg_start_pe "$vg" | awk "{print \$1}" | tr "\n" " ")" = "SWAP Roota _dde_data "'
-    check "$n: root=UUID= is Roota's, mounted at /" \
-        on root 'vg=$(pvs --noheadings -o vg_name /dev/mapper/luks_crypt0 | tr -d " ") && test -n "$vg" &&
-                 r=$(blkid -o value -s UUID "/dev/$vg/Roota") && test -n "$r" && grep -qE "(^| )root=UUID=$r( |\$)" /proc/cmdline &&
-                 test "$(findmnt -nro UUID,FSROOT -M /)" = "$r /"'
-    # deepin-immutable-grub-generate writes no persistent= (its line is "linux
-    # %s/vmlinuz-%s root=%s %s"): the installer puts the UUID in this file, the
-    # initramfs-tools copy it into the initrd, and scripts/ostree there takes
-    # it before any persistent= of the command line.
-    check "$n: persistent_uuid.conf names _dde_data, mounted whole at /persistent" \
-        on root 'vg=$(pvs --noheadings -o vg_name /dev/mapper/luks_crypt0 | tr -d " ") && test -n "$vg" &&
-                 p=$(blkid -o value -s UUID "/dev/$vg/_dde_data") && test -n "$p" &&
-                 test "$(cat /usr/share/initramfs-tools/conf.d/persistent_uuid.conf)" = "PERSISTENT=UUID=$p" &&
-                 test "$(findmnt -nro UUID,FSROOT -M /persistent)" = "$p /"'
-    on root 'cat /etc/crypttab' >"$W/crypttab.txt" 2>&1 || true
-    check "$n: crypttab is luks_crypt0 UUID=... none luks,initramfs,keyscript=usec-askpass, its only line" \
-        sh -c 'test "$(grep -cvE "^\s*(#|$)" "$1")" = 1 && grep -vE "^\s*(#|$)" "$1" | grep -qE "$2"' sh "$W/crypttab.txt" "$(want_crypttab)"
+    if [[ $PLAIN == yes ]]; then plain_layout "$n"; else luks_layout "$n"; fi
     cur=$(on root "efibootmgr | sed -n 's/^BootCurrent: //p'" || true)
     check "$n: the firmware booted Boot$cur, \\EFI\\deepin\\shimx64.efi" sh -c "test -n '$cur' && grep -E '^Boot$cur' '$W/facts-$n.log' | grep -qi 'EFI.deepin.shimx64.efi'"
     check "$n: sshd and avahi are enabled, the installer's services aren't" \
@@ -530,7 +588,7 @@ system_checks() {
                  ! systemctl is-enabled -q deepin-installer.service 2>/dev/null && ! systemctl is-enabled -q deepin-installer-first-boot.service 2>/dev/null &&
                  ! systemctl is-enabled -q deepin-installer-extra.service 2>/dev/null'
     check "$n: the installed config holds no DI_CRYPT_PASSWORD" on root '! grep -qE "^DI_CRYPT_PASSWORD *= *\"?[^\" ]" /etc/deepin-installer/deepin-installer.conf'
-    check "$n: the passphrase is in no file of /etc, /root, /var/log, /boot, /persistent/overlay or the ostree repos" \
+    [[ $PLAIN == yes ]] || check "$n: the passphrase is in no file of /etc, /root, /var/log, /boot, /persistent/overlay or the ostree repos" \
         no_leak /etc /root /var/log /boot /persistent/overlay /ostree /persistent/ostree
 }
 # state NAME: what a deploy would change, as state-NAME.log, in sections:
@@ -554,13 +612,13 @@ SAME="status.list admin-status deployments grub.cfg boot"
 state() { on root "$STATE" >"$W/state-$1.log" 2>&1 || true; }
 # typed_boot NAME [rescue|drive|- [DELAY...]]: the disk and the drive (or what
 # vm() makes of the second word) from NVRAM, the passphrase typed (after each
-# DELAY s); fails if root's SSH doesn't answer.
+# DELAY s; with --plain nothing is typed); fails if root's SSH doesn't answer.
 typed_boot() {
     local n=$1 t=$SECONDS with=${2:-drive} at
     shift; [[ $# -eq 0 ]] || shift
     at=("$@"); [[ $# -gt 0 ]] || at=(20 30 40 55 70 90 120 160 200)
     vm "$n" "$with" || return 1
-    typer "$n" "${at[@]}"
+    [[ $PLAIN == yes ]] || typer "$n" "${at[@]}"
     shots "$n" 20 45 90 150 240
     if ! wait_ssh root 900; then
         echo "  FAIL  $n: the installed disk never answered on SSH (console-$n.log, screen-$n-*.png, typer-$n.log)"
@@ -578,6 +636,7 @@ typed_boot() {
 experiment() {
     local n=$1 what=$2 f0=${#fails[@]} r=PASS
     [[ " $EXPERIMENTS " == *" $n "* ]] || { answers+=("$n: not run (EXPERIMENTS)"); return 0; }
+    if [[ $PLAIN == yes && $n != rollback ]]; then answers+=("$n: skipped (--plain: there is no LUKS volume)"); return 0; fi
     echo "== $n: $what"
     EXP=$n NOTE=
     if fork "$n"; then "x_$n" || check "$n: it ran to its end" false
@@ -778,7 +837,7 @@ on backotter "sudo -n bash -c 'mkdir -p $B && mount LABEL=$BIG $B && mkdir -p $P
 t0=$SECONDS
 put "$HERE/deepin-bootstrap.sh" "$P/deepin-bootstrap.sh" 755
 put "$ISO" "$P/$(basename "$ISO")" 644
-for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub disk-passphrase; do put "$K/$f" "$KD/$f" 600; done
+for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub ${PASS:+disk-passphrase}; do put "$K/$f" "$KD/$f" 600; done
 on backotter 'sudo -n sync'
 on backotter 'sudo -n losetup --raw -nO NAME,BACK-FILE' >"$W/loops-before.txt" || die "no losetup on the stick"
 on backotter 'cat /proc/swaps' >"$W/swaps-before.txt"
@@ -786,7 +845,7 @@ echo "  staged in $((SECONDS - t0)) s"
 t0=$SECONDS
 set +e
 # umask 077: the caller's must not matter (it did on x13).
-ON_TIMEOUT=7200 on backotter "sudo -n bash -c 'umask 077 && cd / && bash $P/deepin-bootstrap.sh --luks $SERIAL $P/$(basename "$ISO") $KD $HOST'" >"$W/bootstrap.log" 2>&1
+ON_TIMEOUT=7200 on backotter "sudo -n bash -c 'umask 077 && cd / && bash $P/deepin-bootstrap.sh $LUKS_ARG$SERIAL $P/$(basename "$ISO") $KD $HOST'" >"$W/bootstrap.log" 2>&1
 rc=$?
 set -e
 echo "  deepin-bootstrap.sh: exit $rc after $((SECONDS - t0)) s (bootstrap.log)"
@@ -799,7 +858,7 @@ grep -E '^deepin-bootstrap: ' "$W/bootstrap.log" | tail -n 1 || true
 tail -n 3 "$W/bootstrap.log"
 check "deepin-bootstrap.sh ran to the end" grep -qx BKO-DEEPIN-INSTALL-OK "$W/bootstrap.log"
 check "every hook job ran (BKO-HOOKS-OK)" grep -qx BKO-HOOKS-OK "$W/bootstrap.log"
-check "the passphrase is in none of the three logs" sh -c "! grep -qaF -f '$PASS' '$W/bootstrap.log' '$W/console-rescue.log' '$W/journal-rescue.log'"
+[[ $PLAIN == yes ]] || check "the passphrase is in none of the three logs" sh -c "! grep -qaF -f '$PASS' '$W/bootstrap.log' '$W/console-rescue.log' '$W/journal-rescue.log'"
 check "nothing of the target is still mounted" on backotter "! findmnt -rn -o SOURCE | grep -qE '$TDEV|/dev/mapper/(luks_crypt|vg)'"
 check "no LUKS mapping or LV is left open" on backotter "! ls /dev/mapper | grep -qE '^(luks_crypt|vg[0-9])'"
 check "no process's mount namespace holds /run/bko-deepin" on backotter "sudo -n sh -c '! grep -qs /run/bko-deepin /proc/[0-9]*/mountinfo'"
@@ -816,20 +875,22 @@ vm_off backotter 'sudo -n systemctl poweroff'
 
 reached=no
 if ((${#fails[@]} == 0)); then
-    echo "== deepin: the disk and $BIG, from NVRAM, the passphrase typed on the keyboard"
+    echo "== deepin: the disk and $BIG, from NVRAM, $BY"
     if typed_boot deepin; then
         reached=yes
         t1=$SECONDS
         check "the installer's first boot work ended (deepin-installer-extra.service)" first_boot_done
         echo "  it took $((SECONDS - t1)) s"
         system_checks deepin
-        on root 'journalctl -b -o cat --no-pager | grep -iE "usec-askpass|luks_crypt0|ask-password|cryptsetup" | head -n 20' >"$W/unlock-journal.txt" 2>&1 || true
-        echo "  the journal on the unlock (not checked): $(tr '\n' ' ' <"$W/unlock-journal.txt" | cut -c1-600)"
-        on root 'mkdir -p -m 700 /run/bs1-check' || true
-        printf 'SOURCE_HOST=%s\nINTERNAL_SERIAL=%s\nBACKUP_LABEL=%s\n' "$HOST" "$SERIAL" "$BIG" >"$W/bs1.conf"
-        timeout --foreground 600 scp "${SCP_OPTS[@]}" "$HERE/backshot1/bs1-common" "$HERE/backshot1/bs1-verify" "$W/bs1.conf" root@127.0.0.1:/run/bs1-check/ || true
-        on root 'bash /run/bs1-check/bs1-verify --unlock' >"$W/unlock.txt" 2>&1 || true
-        echo "  bs1-verify --unlock (not checked): $(tr '\n' ' ' <"$W/unlock.txt")"
+        if [[ $PLAIN == no ]]; then
+            on root 'journalctl -b -o cat --no-pager | grep -iE "usec-askpass|luks_crypt0|ask-password|cryptsetup" | head -n 20' >"$W/unlock-journal.txt" 2>&1 || true
+            echo "  the journal on the unlock (not checked): $(tr '\n' ' ' <"$W/unlock-journal.txt" | cut -c1-600)"
+            on root 'mkdir -p -m 700 /run/bs1-check' || true
+            printf 'SOURCE_HOST=%s\nINTERNAL_SERIAL=%s\nBACKUP_LABEL=%s\n' "$HOST" "$SERIAL" "$BIG" >"$W/bs1.conf"
+            timeout --foreground 600 scp "${SCP_OPTS[@]}" "$HERE/backshot1/bs1-common" "$HERE/backshot1/bs1-verify" "$W/bs1.conf" root@127.0.0.1:/run/bs1-check/ || true
+            on root 'bash /run/bs1-check/bs1-verify --unlock' >"$W/unlock.txt" 2>&1 || true
+            echo "  bs1-verify --unlock (not checked): $(tr '\n' ' ' <"$W/unlock.txt")"
+        fi
         vm_off root 'systemctl poweroff'
     fi
     vm_kill
@@ -853,7 +914,7 @@ if [[ $reached == yes ]]; then
     fi
     vm_kill
 
-    echo "== later: a third typed boot, past deepin-immutable-cleanup"
+    echo "== later: a third ${TYPED}boot, past deepin-immutable-cleanup"
     f0=${#fails[@]}
     if typed_boot later; then
         later=yes
@@ -886,7 +947,7 @@ if [[ -n $GUEST_OUT ]]; then
         check "the guest's folder $GUEST_OUT (no: the third boot didn't come up)" false
     fi
 fi
-check "the passphrase is in none of the logs kept" sh -c "! grep -qaF -f '$PASS' '$W'/*.log"
+[[ $PLAIN == yes ]] || check "the passphrase is in none of the logs kept" sh -c "! grep -qaF -f '$PASS' '$W'/*.log"
 
 if ((${#answers[@]})); then echo "== answers"; printf '  %s\n' "${answers[@]}"; fi
 if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi

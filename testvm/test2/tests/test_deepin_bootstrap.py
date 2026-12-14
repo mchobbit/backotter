@@ -8,9 +8,10 @@ and full disk encryption: LUKS2 "System" holding one VG with SWAP, Roota and
 _dde_data), the swap size, the settings the GUI's pages set, the oem hook
 04_set_kernel's rewrite, root's home from the installed fstab, crypttab's
 one line, the passphrase file's shape.  The rehearsal: its arguments, its
-port, its drive, its checks.  No root, no disk: the script stops at its root
+port, its drive, its checks, and --plain (no encryption).  No root, no disk: the script stops at its root
 check.  Runs on bash 3.2.  Rehearsed in QEMU (docs/design/deepin.md)."""
 
+import importlib.util
 import json
 import math
 import os
@@ -18,6 +19,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -936,12 +938,12 @@ class Scripts(unittest.TestCase):
     def test_qemu_usage(self):
         r = subprocess.run([BASH, str(QEMU)], capture_output=True, text=True, timeout=30)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("usage: deepin-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]", r.stderr)
+        self.assertIn("usage: deepin-bootstrap-qemu.sh [--plain] TEST_IMG ISO WORK_DIR [PORT]", r.stderr)
 
     def test_qemu_drive_and_run(self):
         self.assertIn("P=$B/backshot1/deepin", QTEXT)
         self.assertIn("KD=$B/backshot1/keys", QTEXT)
-        self.assertIn("deepin-bootstrap.sh --luks $SERIAL", QTEXT)
+        self.assertIn("deepin-bootstrap.sh $LUKS_ARG$SERIAL", QTEXT)
         self.assertIn("BKO-DEEPIN-INSTALL-OK", QTEXT)
         self.assertIn("BKO-DEEPIN-INSTALL-OK", TEXT)
         self.assertIn("cmp-run.sh --reserve 10 16", QTEXT)
@@ -950,7 +952,7 @@ class Scripts(unittest.TestCase):
 
     def test_rehearsal_under_umask_077(self):
         code = "\n".join(l for l in QTEXT.splitlines() if not l.lstrip().startswith("#"))
-        self.assertIn("sudo -n bash -c 'umask 077 && cd / && bash $P/deepin-bootstrap.sh --luks $SERIAL", code)
+        self.assertIn("sudo -n bash -c 'umask 077 && cd / && bash $P/deepin-bootstrap.sh $LUKS_ARG$SERIAL", code)
         # The stick's user can't look into what sudo made.
         self.assertIn('on backotter "sudo -n test -s $P/', code)
 
@@ -991,8 +993,8 @@ class Scripts(unittest.TestCase):
                                        input=first + left, capture_output=True, text=True, timeout=30)
                     self.assertEqual((r.returncode, r.stdout), (0, left), r.stderr)
         code = "\n".join(l for l in QTEXT.splitlines() if not l.lstrip().startswith("#"))
-        self.assertLess(code.index('>"$W/loops-before.txt"'), code.index("deepin-bootstrap.sh --luks $SERIAL"))
-        self.assertLess(code.index("deepin-bootstrap.sh --luks $SERIAL"), code.index('no_new_loops "$W/loops-before.txt"'))
+        self.assertLess(code.index('>"$W/loops-before.txt"'), code.index("deepin-bootstrap.sh $LUKS_ARG$SERIAL"))
+        self.assertLess(code.index("deepin-bootstrap.sh $LUKS_ARG$SERIAL"), code.index('no_new_loops "$W/loops-before.txt"'))
 
     def test_rehearsal_waits_for_the_first_boot_work(self):
         code = "\n".join(l for l in QTEXT.splitlines() if not l.lstrip().startswith("#"))
@@ -1038,13 +1040,14 @@ class Scripts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             stub = f"""set -euo pipefail
 W={d} D={d} K={d} HERE={d} PASS={d}/none B=/b BIG=big HOST=h SERIAL=s boot_s=35 fails=() SCP_OPTS=(-q) qemu_pid=$$
+PLAIN=no TYPED='typed ' BY='the passphrase typed on the keyboard'
 INTERNAL={d}/internal.qcow2 EXP= NOTE= answers=() SAME=x EXPERIMENTS="rollback key token locked" GUEST_OUT=
 {env}
 {function('check', QTEXT)}
 {function('experiment', QTEXT)}
 vm() {{ echo "vm $1"; }}
 on() {{ :; }}; vm_off() {{ :; }}; vm_kill() {{ :; }}; shots() {{ :; }}; shot() {{ :; }}; timeout() {{ :; }}; first_boot_done() {{ :; }}; sh() {{ :; }}
-state() {{ :; }}; same_state() {{ :; }}; cleanup_ran() {{ :; }}; guest_dir() {{ echo "guest $1 $2 $5"; }}
+state() {{ :; }}; same_state() {{ :; }}; cleanup_ran() {{ :; }}; guest_dir() {{ echo "guest $1 $2 $5"; echo "pass=$4"; }}
 fork() {{ DISK={d}/disk-$1 VARS={d}/vars-$1; }}
 x() {{ echo "exp $1 $DISK"; [[ " {works or 'rollback key token locked'} " == *" $1 "* ]] || fails+=("$1: bad"); }}
 x_rollback() {{ x rollback; }}; x_key() {{ x key; false; echo "still here"; }}; x_token() {{ x token; }}; x_locked() {{ x locked; }}
@@ -1079,6 +1082,36 @@ system_checks() {{ echo "checks $1"; [[ $1 != "{bad}" ]] || fails+=("$1: bad"); 
         self.assertIn("key: not run (EXPERIMENTS)", self.out)
         self.assertEqual(self.flow("deepin settled", bad="later")[0], 1)
         self.assertIn("  later: FAIL: ", self.out)
+
+    PLAIN = "PLAIN=yes TYPED= BY='no encryption, nothing typed' PASS="
+
+    def test_plain_skips_what_is_about_the_volume_and_says_so(self):
+        rc, lines = self.flow("deepin settled later", env=self.PLAIN)
+        self.assertEqual((rc, lines), (0, self.EVERY[:7]))
+        got = [l.strip() for l in self.out.split("== answers\n")[1].splitlines()]
+        self.assertTrue(got[0].startswith("later: PASS: ") and got[1].startswith("rollback: PASS: "), got)
+        self.assertEqual(got[2:], [f"{x}: skipped (--plain: there is no LUKS volume)" for x in ("key", "token", "locked")])
+        self.assertNotIn("passphrase", self.out)
+        self.assertNotIn("bs1-verify", self.out)
+        self.assertIn("== deepin: the disk and big, from NVRAM, no encryption, nothing typed\n", self.out)
+        self.assertIn("== later: a third boot, past", self.out)
+        # A failure is one here too, and an experiment left out by name is that.
+        self.assertEqual(self.flow("deepin settled later", env=self.PLAIN, works="none")[0], 1)
+        self.assertEqual(self.flow("deepin settled later", env=self.PLAIN, bad="settled")[0], 1)
+        rc, lines = self.flow("deepin settled later", env=self.PLAIN + ' EXPERIMENTS="key"')
+        self.assertEqual((rc, lines), (0, self.EVERY[:6]))
+        self.assertIn("rollback: not run (EXPERIMENTS)", self.out)
+        self.assertIn("key: skipped", self.out)
+        self.assertEqual(self.flow("deepin settled later", env=self.PLAIN + " GUEST_OUT=/g/deepin25-plain"),
+                         (0, self.EVERY[:7] + ["guest D/internal.qcow2 D/vars.fd /g/deepin25-plain"]))
+        self.assertIn("pass=\n", self.out)
+
+    def test_the_default_says_what_it_said(self):
+        self.flow("deepin settled later", env="GUEST_OUT=/g/deepin25")
+        for line in ("== deepin: the disk and big, from NVRAM, the passphrase typed on the keyboard", "== later: a third typed boot, past deepin-immutable-cleanup",
+                     "  bs1-verify --unlock (not checked): ", "  ok    the passphrase is in none of the logs kept", "pass=D/none"):
+            self.assertIn(line + "\n", self.out)
+        self.assertNotIn("skipped", self.out)
 
     def test_guest_out_is_the_disk_the_experiments_left_alone(self):
         rc, lines = self.flow("deepin settled later", works="token", env="GUEST_OUT=/g/deepin25")
@@ -1246,6 +1279,168 @@ submenu 'Advanced options' {
             if other != QEMU:
                 self.assertNotRegex(other.read_text(), rf"(?m)^PORT=\$\{{\d:-{port}\}}", other.name)
         self.assertIn("is taken (another session's VM?)", function("vm", QTEXT))
+
+
+class Plain(unittest.TestCase):
+    """deepin-bootstrap-qemu.sh --plain: deepin's layout without encryption."""
+
+    def bash(self, body, *args):
+        return subprocess.run([BASH, "-c", "set -euo pipefail\n" + body, "x", *args], capture_output=True, text=True, timeout=60)
+
+    def test_the_bootstraps_command_line(self):
+        """The arguments, then the remote command as the script builds it."""
+        head = QTEXT[QTEXT.index("\nPLAIN=no "):QTEXT.index("\nHERE=")]
+        cmd = re.search(r'on backotter ("sudo -n bash -c \'umask 077 .*\'") >', QTEXT).group(1)
+        body = head + f"\nP=/p KD=/k SERIAL=S HOST=h\nprintf '%s|' \"$IMG\" \"$ISO\" \"$W\" \"$PORT\"; printf '%s' {cmd}"
+        for args, port, luks in ((["i", "/x/d.iso", "w"], "3013", "--luks "), (["--plain", "i", "/x/d.iso", "w"], "3013", ""),
+                                 (["--plain", "i", "/x/d.iso", "w", "4000"], "4000", "")):
+            r = self.bash(body, *args)
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
+            self.assertEqual(r.stdout, f"i|/x/d.iso|w|{port}|sudo -n bash -c 'umask 077 && cd / && bash /p/deepin-bootstrap.sh {luks}S /p/d.iso /k h'")
+        self.assertIn("usage:", self.bash(head, "--plain").stderr)
+
+    @unittest.skipUnless(shutil.which("ssh-keygen") and shutil.which("openssl"), "no ssh-keygen or openssl")
+    def test_no_passphrase_is_made_or_staged(self):
+        make = QTEXT[QTEXT.index("\nK=$W/keys\n"):QTEXT.index('\ncp "$IMG" ')]
+        stage = re.search(r"^for f in authorized_keys .*; done$", QTEXT, re.M).group(0)
+        keys = ["authorized_keys", "ssh_host_ed25519_key", "ssh_host_ed25519_key.pub"]
+        for plain, more in (("yes", []), ("no", ["disk-passphrase"])):
+            with tempfile.TemporaryDirectory() as d:
+                r = self.bash(f"W={d} PLAIN={plain} KD=/k\n{function('die', QTEXT)}put() {{ echo \"$2 $3\"; }}\n{make}\n{stage}")
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+                self.assertEqual(r.stdout.splitlines(), [f"/k/{f} 600" for f in keys + more])
+                p = Path(d) / "keys" / "disk-passphrase"
+                self.assertEqual(p.exists(), plain == "no")
+                if plain == "no":
+                    self.assertRegex(p.read_text(), r"\A[a-z0-9]{24}\Z")
+                    self.assertEqual(p.stat().st_mode & 0o777, 0o600)
+
+    def test_nothing_is_typed(self):
+        for plain, want in (("yes", ["vm deepin drive"]), ("no", ["vm deepin drive", "typer deepin 20 30 40 55 70 90 120 160 200"])):
+            r = self.bash(f"""PLAIN={plain} boot_s=0 fails=()
+vm() {{ echo "vm $*"; }}; typer() {{ echo "typer $*"; }}; typer_stop() {{ :; }}; shots() {{ :; }}; wait_ssh() {{ :; }}
+{function('typed_boot', QTEXT)}typed_boot deepin""")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.splitlines()[:-1], want)
+            self.assertIn("ok    deepin: root's SSH", r.stdout)
+
+    def test_the_facts_leave_luks_out(self):
+        facts = re.search(r"^FACTS='.*?'\n\[\[ \$PLAIN[^\n]*\n", QTEXT, re.M | re.S).group(0)
+        luks = self.bash(f"PLAIN=no\n{facts}printf %s \"$FACTS\"").stdout
+        plain = self.bash(f"PLAIN=yes\n{facts}printf %s \"$FACTS\"").stdout
+        self.assertEqual([l for l in luks.splitlines() if l not in plain.splitlines()], [l for l in luks.splitlines() if "luksDump" in l])
+        self.assertNotIn("luksDump", plain)
+        self.assertEqual(len(luks.splitlines()) - len(plain.splitlines()), 1)
+
+    def test_which_layout_is_checked(self):
+        checks = function("system_checks", QTEXT)
+        for plain, want in (("yes", "plain deepin"), ("no", "luks deepin")):
+            with tempfile.TemporaryDirectory() as d:
+                r = self.bash(f"""W={d} HOST=h FACTS= PLAIN={plain}
+on() {{ :; }}; check() {{ echo "check $1"; }}; plain_layout() {{ echo "plain $1"; }}; luks_layout() {{ echo "luks $1"; }}
+{checks}system_checks deepin""")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual([l for l in r.stdout.splitlines() if l.startswith(("plain", "luks"))], [want])
+            self.assertEqual("the passphrase is in no file" in r.stdout, plain == "no")
+        self.assertIn('"$(want_crypttab)"', function("luks_layout", QTEXT))
+
+    # The disk as "lsblk -nro NAME,TYPE,FSTYPE,LABEL" shows it, and the rest.
+    LSBLK = ("nvme0n1 disk  \nnvme0n1p1 part vfat EFI\nnvme0n1p2 part ext4 Boot\nnvme0n1p3 part swap SWAP\n"
+             "nvme0n1p4 part ext4 Roota\nnvme0n1p5 part ext4 _dde_data\n")
+    GOOD = {"lsblk": LSBLK, "cmdline": "BOOT_IMAGE=/boot/vmlinuz-6.18 root=UUID=u4 ostree=auto\n", "conf": "PERSISTENT=UUID=u5\n",
+            "root": "u4 /\n", "persistent": "u5 /\n",
+            "fstab": "# /dev/nvme0n1p4 LABEL=Roota\nUUID=u4\t/\text4\trw,relatime\t0 1\n\nUUID=u3      \tnone      \tswap      \tdefaults,pri=-2\t0 0\n"
+                     "/persistent/home /home none defaults,bind 0 0\n",
+            "crypttab": "# <target name>\t<source device>\t\t<key file>\t<options>\n\n"}
+
+    def layout(self, **other):
+        """plain_layout's failed checks on a guest of GOOD but for OTHER, its
+        commands run by sh as over ssh."""
+        prelude = QTEXT[QTEXT.index('\nPLAIN_DISK="'):QTEXT.index("\nplain_layout() {")]
+        func = function("plain_layout", QTEXT)
+        with tempfile.TemporaryDirectory() as d:
+            for k, v in {**self.GOOD, **other}.items():
+                (Path(d) / k).write_text(v)
+            for path, name in (("/proc/cmdline", "cmdline"), ("/usr/share/initramfs-tools/conf.d/persistent_uuid.conf", "conf"),
+                               ("/etc/fstab", "fstab"), ("/etc/crypttab", "crypttab")):
+                self.assertIn(path, func)
+                func = func.replace(path, f"{d}/{name}")
+            stub = f"""lsblk() {{ cat {d}/lsblk; }}
+blkid() {{ case $5 in /dev/nvme0n1p[345]) echo "u${{5#/dev/nvme0n1p}}" ;; esac; }}
+findmnt() {{ case $4 in /) cat {d}/root ;; /persistent) cat {d}/persistent ;; esac; }}
+"""
+            (Path(d) / "stub").write_text(stub)
+            r = self.bash(f"""TDEV=nvme0n1 fails=()
+{function('check', QTEXT)}
+on() {{ shift; sh -c ". {d}/stub
+$*"; }}{prelude}
+{func}plain_layout deepin""")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual(len(r.stdout.splitlines()), 5, r.stdout)
+        return [l.split(": ", 1)[1].split()[0] for l in r.stdout.splitlines() if not l.startswith("  ok ")]
+
+    def test_the_layout(self):
+        self.assertEqual(self.layout(), [])
+        for bad in (self.LSBLK.replace("nvme0n1p3 part swap SWAP\n", "nvme0n1p3 part crypto_LUKS System\nluks_crypt0 crypt LVM2_member \n"),
+                    self.LSBLK + "vg1-SWAP lvm swap SWAP\n", self.LSBLK.replace("Roota", "x"), self.LSBLK.replace("nvme0n1p5 part ext4 _dde_data\n", ""), ""):
+            self.assertEqual(self.layout(lsblk=bad), ["the"], bad)
+        self.assertEqual(self.layout(cmdline="root=UUID=u44\n"), ["root=UUID="])
+        self.assertEqual(self.layout(root="u4 /sysroot\n"), ["root=UUID="])
+        self.assertEqual(self.layout(conf="PERSISTENT=UUID=u4\n"), ["persistent_uuid.conf"])
+        self.assertEqual(self.layout(persistent=""), ["persistent_uuid.conf"])
+        swap = "UUID=u3      \tnone      \tswap"
+        self.assertEqual(self.layout(fstab=self.GOOD["fstab"].replace(swap, "#" + swap)), ["fstab's"])
+        self.assertEqual(self.layout(fstab=self.GOOD["fstab"] + "UUID=u9 none swap defaults 0 0\n"), ["fstab's"])
+        self.assertEqual(self.layout(crypttab=CRYPTTAB_LINE), ["crypttab"])
+
+    def test_its_layout_is_the_bootstraps_plan(self):
+        """PLAIN_DISK against what deepin-bootstrap.sh without --luks asks for."""
+        r = self.bash(function("partition_policy") + "partition_policy 0 /dev/nvme0n1 167772160 512 300 4096 10684 23552 none")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        fs = {"linux-swap": "swap"}
+        parts = [o for o in json.loads(r.stdout) if o["type"] != "disk"]
+        self.assertEqual({o["type"] for o in parts}, {"partition"})
+        want = "\n".join(f"nvme0n1p{i} part {fs.get(o['filesystem'], o['filesystem'])} {o['label']}" for i, o in enumerate(parts, 1))
+        m = re.search(r'^PLAIN_DISK="(.*?)"$', QTEXT, re.M | re.S)
+        self.assertEqual(m.group(1).replace("${TDEV}", "nvme0n1"), want)
+
+    def load(self, path, name):
+        spec = importlib.util.spec_from_file_location(name, path)
+        m = importlib.util.module_from_spec(spec)
+        sys.modules[name] = m
+        self.addCleanup(sys.modules.pop, name, None)
+        spec.loader.exec_module(m)
+        return m
+
+    def test_the_guests_folder_is_what_its_readers_want(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "keys").mkdir()
+            for f in ("keys/id_ed25519", "keys/id_ed25519.pub", "disk", "vars", "pass"):
+                (Path(d) / f).write_text("abc123")
+            made = {}
+            for name, pw in (("deepin25-plain", ""), ("deepin25", f"{d}/pass")):
+                r = self.bash('qemu-img() { cp "$4" "$5"; }\n' + function("guest_out_ok", QTEXT) + function("guest_dir", QTEXT) + 'guest_dir "$@"',
+                              f"{d}/disk", f"{d}/vars", f"{d}/keys", pw, f"{d}/guest/{name}")
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+                made[name] = sorted(p.name for p in (Path(d) / "guest" / name).iterdir())
+            files = ["id_ed25519", "id_ed25519.pub", "uefi-vars.fd", "vm-run-options"]
+            self.assertEqual(made, {"deepin25-plain": sorted(files + ["deepin25-plain.qcow2"]), "deepin25": sorted(files + ["deepin25.qcow2", "luks-passphrase"])})
+            dsq = self.load(TESTVM / "realworld" / "deepin-stick-qemu.py", "dsq_for_plain")
+            self.assertEqual(dsq.guest_problems(f"{d}/guest/deepin25-plain", False), [])
+            self.assertEqual(dsq.guest_problems(f"{d}/guest/deepin25", True), [])
+            bs1 = self.load(TESTVM / "realworld" / "backshot1" / "bs1-qemu.py", "bs1_qemu_for_plain")
+            self.assertEqual(bs1.guest_vga(f"{d}/guest/deepin25-plain"), "virtio")
+            self.assertEqual(bs1.own_nvram(f"{d}/guest/deepin25-plain"), f"{d}/guest/deepin25-plain/uefi-vars.fd")
+
+    def test_guest_outs_name(self):
+        """Before anything is made; the encrypted one's isn't looked at."""
+        with tempfile.TemporaryDirectory() as d:
+            for name, args, why in (("plain25", ["--plain"], "has to begin with deepin"), ("deepin25-plain", ["--plain"], "no /nonexistent or"), ("other", [], "no /nonexistent or")):
+                r = subprocess.run([BASH, str(QEMU), *args, "/nonexistent", "/nonexistent.iso", f"{d}/w"], capture_output=True, text=True, timeout=30,
+                                   env={**os.environ, "GUEST_OUT": f"{d}/{name}"})
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(why, r.stderr)
+                self.assertFalse((Path(d) / name).exists())
 
 
 if __name__ == "__main__":

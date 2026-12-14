@@ -7,8 +7,10 @@ unlocked from the stick; "The run on g3", below). The QEMU rehearsal
 2026-12-12 (run 5, 58 checks), with the 2026-12-09 `make-img.sh --test`
 image; its runs 1-4 failed on the rehearsal's or the bootstrap's own checks,
 not on the install (Rehearsal, below). bko-holt's `ultramarine 45` row is in
-(2afa61a5). Left of the gate in docs/os-branches.md: the scenario test, and
-HoltTest with its fsmeta/judge comparison, for the user to approve. Open:
+(2afa61a5), with a scenario test (b2d391a4, 8233846c). HoltTest1 `um1`
+PASSed on Cinqcent on 2026-12-14: fsmeta 0 differences, judge 0 of 819
+fields ("The farm guest (ultramarine45)"). Left of the gate in
+docs/os-branches.md: the user's approval of that comparison. Open:
 bs1-adopt's `no_sleep()` leaves /etc/systemd/sleep.conf.d labelled etc_t,
 not systemd_conf_t (Fourth run); the user decides.
 
@@ -379,7 +381,8 @@ so the drive and nodrive boots did not run:
 `testvm/make-ultramarine.sh NAME ISO TEST_IMG WORK_DIR` builds the QEMU test
 guest ultramarine45 for HoltTest. It runs the rehearsal above in its guest
 mode: `ULTRAMARINE_GUEST=NAME` and `ULTRAMARINE_GUEST_SETUP=FILE` (the farm's
-setup script). Without them the rehearsal is unchanged. Not built yet.
+setup script). Without them the rehearsal is unchanged. First built on
+Cinqcent on 2026-12-14 (the install took 469 s, the disk 6.2 GiB).
 
 - The install goes onto a 32 GiB disk (sparse, about 6 GiB written; the
   rehearsal's is 40 GiB), on virtio (vda, serial BKOUMTEST, partitions vda1
@@ -413,6 +416,17 @@ The guest dir holds `ultramarine45.qcow2`, `console-passphrase`,
 `root-password`, `id_ed25519`, `uefi-vars.fd` and `vm-run-options`:
 `--uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOUMTEST --memory 4096`.
 Unit tests: `Guest` in `test_ultramarine_bootstrap.py`.
+
+**HoltTest1 `um1`: PASS** (Cinqcent, 2026-12-14, bko-holt of d402e1c1,
+sha256 `ebcc3d5305ad...`, rustic-bko `7098bc27ea65...`). fsmeta: 0
+differences, 13 from the boot stage (the kernel's initramfs, grub.cfg, the
+BLS entries, load's log, and the directories those are in). judge: 0
+differences and 19 ignored (times, usage, btrfs subvolume UUIDs, zram) of
+819 fields. The restored disk booted through the Ultramarine NVRAM entry,
+its state the source's, `degraded`. Records: Cinqcent
+`/bkoscratch/holttest1d/um1/ultramarine45/`; the guest is kept in
+`/bkoscratch/ultramarine-wt/vms/ultramarine45` there, its `vms/` link and
+the ISO's copy removed.
 
 **HoltTest from this branch.** The guest is not registered in Test2: that is
 adding a farm guest, which an OS branch doesn't do (docs/design/nobara.md,
@@ -474,9 +488,8 @@ ssh "$H" 'tail -n 5 /bkoscratch/ultramarine-wt/ht1-um1.log; tail -n 1 /bkoscratc
 ssh "$H" 'rm ~/backotter-work/vms/ultramarine45'      # once it is done
 ```
 
-- `--reserve 14 5` is an estimate: g3's backup was 3.9 GiB in the
-  repository, the restored disk is about 6 GiB, and the rescuer and the
-  overlays take about 2 more. If the RAM disk has no room, `HT_RAM=0` under
+- `um1` ran under `--reserve 16 5`; its peak was 10.2 GiB of RAM disk and
+  2.7 GiB of memory, so 14 5 does. If the RAM disk has no room, `HT_RAM=0` under
   `cmp-run.sh --reserve-ssd 14 5` works on /bkoscratch, as Nobara's did.
 - The records are in `/bkoscratch/holttest1d/um1/ultramarine45/`. Verify is
   the fsmeta/judge comparison: the user approves `report.txt`,

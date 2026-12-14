@@ -6,7 +6,10 @@ a hosts.json of its own (BS1ALL_HOSTS): lanes in parallel, park and keep
 going, requeue, resume after a kill (a read-only step runs again, a changing
 one parks), the attended path (NEED-PASSPHRASE), WAIT-USER and its continue
 file, the mybig512 relabel, a bootstrap row, stop, the journal's format, and
-dry-run (prints, runs nothing, keeps no state).  No testbed, no network."""
+dry-run (prints, runs nothing, keeps no state).  The controller: Bigfoot's
+(Linux: systemd-inhibit present, refused or absent, the REST store df'd here)
+and the Mac's (caffeinate), and `check`'s one list of missing tools and keys.
+No testbed, no network."""
 
 import json
 import hashlib
@@ -124,6 +127,28 @@ print(123456789)
 '''
 
 
+# systemd-inhibit or caffeinate, faked: logs its argv in BS1FAKE/NAME.jsonl,
+# drops its options and runs the rest (BS1FAKE/NAME-refused: exit 1).
+AWAKE = r'''#!/usr/bin/env python3
+import json, os, subprocess, sys
+d, name = os.environ["BS1FAKE"], os.path.basename(sys.argv[0])
+with open(os.path.join(d, name + ".jsonl"), "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\n")
+if os.path.exists(os.path.join(d, name + "-refused")):
+    print("Failed to inhibit: Access denied", file=sys.stderr)
+    sys.exit(1)
+args = list(sys.argv[1:])
+while args and args[0].startswith("-"):
+    args.pop(0)
+sys.exit(subprocess.call(args))
+'''
+# What check wants on PATH; a stand-in when this machine has none (a farm
+# host without bsdtar or arp).
+TOOLS = ("bash", "ssh", "scp", "python3", "ping", "df", "awk", "mktemp", "bsdtar", "arp", "sha256sum")
+KEYS = ("id_ed25519", "id_ed25519.pub", "known_hosts", "ssh_host_ed25519_key", "ssh_host_ed25519_key.pub",
+        "rest-password", "mybig512-disk-passphrase")
+
+
 def exe(path, text):
     Path(path).write_text(text)
     os.chmod(path, 0o755)
@@ -171,11 +196,21 @@ class Base(unittest.TestCase):
             {"name": "off", "ssh": "m@off.local", "enabled": False},
             {"name": "chopin", "ssh": "m@chopin.local", "enabled": True}]}
         (self.tmp / "hosts.json").write_text(json.dumps(hosts))
+        self.keys = self.tmp / "keys"
+        self.keys.mkdir(mode=0o700)
+        for k in KEYS:
+            (self.keys / k).write_text("x")
+        self.stubs = self.tmp / "stubs"     # last on PATH: only what this machine lacks
+        self.stubs.mkdir()
+        for t in TOOLS:
+            exe(self.stubs / t, "#!/bin/sh\nexit 0\n")
         self.env = dict(os.environ, BS1FAKE=str(self.fake), BS1ALL_BACKSHOT1=str(self.tmp / "backshot1"),
                         BS1ALL_SSH=str(self.tmp / "ssh"), BS1ALL_HOME=str(self.home),
                         BS1ALL_HOSTS=str(self.tmp / "hosts.json"), BS1_RUNS_DIR=str(self.runs),
                         BS1_LOCK_DIR=str(self.locks), BS1ALL_POLL="0.1", BS1ALL_TYPED_GRACE="0.4",
-                        BS1ALL_CAFFEINATED="1", PYTHONDONTWRITEBYTECODE="1")
+                        BS1ALL_CAFFEINATED="1", PYTHONDONTWRITEBYTECODE="1", BS1_KEYS=str(self.keys),
+                        BS1ALL_REST_STORE=str(self.tmp / "no-store"),
+                        PATH=os.environ.get("PATH", "/usr/bin:/bin") + ":" + str(self.stubs))
         self.rundir = None
 
     def tearDown(self):
@@ -676,6 +711,149 @@ class TestRun(Base):
         self.assertTrue(s["lanes"]["x13"]["done"]["lib-x"]["complete"])
         p = self.bs1all("status", check=0)
         self.assertIn("x13: not running", p.stdout)
+
+
+class TestController(Base):
+    """Bigfoot (Linux) and the Mac as the controller."""
+
+    def only_path(self, drop=()):
+        """A PATH of links to what check and the driver run, from this machine or the stand-ins, less DROP."""
+        d = self.tmp / "only"
+        d.mkdir()
+        path = self.env["PATH"]
+        for t in TOOLS + ("sh", "ps", "git", "tar", "uname", "env"):
+            if t in drop:
+                continue
+            w = sys.executable if t == "python3" else shutil.which(t, path=path)
+            if w:
+                os.symlink(w, d / t)
+        return str(d)
+
+    def awake_fake(self, name):
+        d = self.tmp / "awake"
+        d.mkdir(exist_ok=True)
+        exe(d / name, AWAKE)
+        return str(d)
+
+    def awake_calls(self, name):
+        p = self.fake / f"{name}.jsonl"
+        return [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
+
+    def one_row(self):
+        return self.rows([lib("lib-x", "x13", "x-1", X13)], lanes=("x13",))
+
+    def test_check_lists_what_is_missing_in_one_list(self):
+        self.one_row()
+        (self.keys / "rest-password").unlink()
+        (self.keys / "id_ed25519").write_text("")
+        self.env.update(PATH=self.only_path(drop=("bsdtar", "tar")), BS1ALL_PLATFORM="linux")
+        p = self.bs1all("check", "--rows", str(self.tmp / "rows.json"), check=1)
+        self.assertIn("MISSING (3):", p.stdout)
+        self.assertIn("tool: libarchive's tar (bsdtar) (Debian: libarchive-tools)", p.stdout)
+        self.assertIn(f"key: {self.keys / 'id_ed25519'} (make-keys)", p.stdout)
+        self.assertIn(f"key: {self.keys / 'rest-password'}", p.stdout)
+        self.assertIn("no testbed asked", p.stdout)
+        self.assertFalse((self.fake / "calls.jsonl").exists(), "check ran backshot1")
+        self.assertFalse((self.fake / "ssh.jsonl").exists(), "check ran ssh")
+        self.assertFalse(self.home.exists(), "check kept state")
+
+    def test_check_passes_and_names_the_mybig512_passphrase_only_when_wanted(self):
+        self.one_row()
+        (self.keys / "mybig512-disk-passphrase").unlink()
+        p = self.bs1all("check", "--rows", str(self.tmp / "rows.json"), check=0)
+        self.assertIn("MISSING: nothing", p.stdout)
+        self.rows([lib("lib-m", "x13", "m-1", X13, unlock="mybig512-label")], lanes=("x13",))
+        p = self.bs1all("check", "--rows", str(self.tmp / "rows.json"), check=1)
+        self.assertIn("mybig512-disk-passphrase (bs1-import-library", p.stdout)
+
+    def test_check_refuses_a_rest_password_with_a_newline(self):
+        self.one_row()
+        (self.keys / "rest-password").write_text("pw\n")
+        p = self.bs1all("check", "--rows", str(self.tmp / "rows.json"), check=1)
+        self.assertIn("isn't printable ASCII", p.stdout)
+
+    def test_start_refuses_while_check_finds_something(self):
+        rows = self.one_row()
+        (self.keys / "known_hosts").unlink()
+        p = self.bs1all("start", "--rows", str(rows), "--tools", str(self.tools), check=1)
+        self.assertIn("the controller lacks 1 thing(s)", p.stderr)
+        self.assertIn("known_hosts", p.stderr)
+        self.assertFalse(self.home.exists() and [x for x in self.home.iterdir() if x.name != "latest"])
+        self.assertFalse((self.fake / "calls.jsonl").exists())
+
+    def test_dry_run_prints_the_check(self):
+        rows = self.one_row()
+        (self.keys / "rest-password").unlink()
+        p = self.bs1all("dry-run", "--rows", str(rows), check=0)
+        self.assertIn("bs1-all check: controller", p.stdout)
+        self.assertIn("MISSING (1):", p.stdout)
+
+    def test_linux_keeps_awake_by_systemd_inhibit(self):
+        rows = self.one_row()
+        del self.env["BS1ALL_CAFFEINATED"]
+        self.env.update(BS1ALL_PLATFORM="linux", PATH=self.awake_fake("systemd-inhibit") + ":" + self.env["PATH"])
+        rid = self.start(rows)
+        self.assertIn("passed=1", self.wait_done())
+        calls = self.awake_calls("systemd-inhibit")
+        self.assertEqual(calls[0][-1], "true", "probed first")
+        wrap = calls[-1]
+        self.assertEqual(wrap[:4], ["--what=sleep:idle", "--mode=block", "--who=bs1-all", f"--why=BackShot1All run {rid}"])
+        self.assertIn("_supervise", wrap)
+        self.assertIn("keep-awake: systemd-inhibit --what=sleep:idle --mode=block", self.driver_log())
+        self.assertFalse(self.awake_calls("caffeinate"))
+        self.assert_no_driver_errors()
+
+    def test_linux_inhibit_refused_runs_on_with_a_warning(self):
+        rows = self.one_row()
+        del self.env["BS1ALL_CAFFEINATED"]
+        (self.fake / "systemd-inhibit-refused").touch()
+        self.env.update(BS1ALL_PLATFORM="linux", PATH=self.awake_fake("systemd-inhibit") + ":" + self.env["PATH"])
+        p = self.bs1all("start", "--rows", str(rows), "--tools", str(self.tools), check=0)
+        self.rundir = self.home / re.search(r"^RUNID=(\S+)", p.stdout, re.M).group(1)
+        self.assertIn("warning: systemd-inhibit refused (Failed to inhibit: Access denied)", p.stderr)
+        self.assertIn("passed=1", self.wait_done())
+        self.assertEqual(len(self.awake_calls("systemd-inhibit")), 1, "the probe alone")
+
+    def test_linux_without_systemd_inhibit_runs_on_with_a_warning(self):
+        rows = self.one_row()
+        del self.env["BS1ALL_CAFFEINATED"]
+        self.env.update(BS1ALL_PLATFORM="linux", PATH=self.only_path(drop=("systemd-inhibit",)))
+        p = self.bs1all("start", "--rows", str(rows), "--tools", str(self.tools), check=0)
+        self.rundir = self.home / re.search(r"^RUNID=(\S+)", p.stdout, re.M).group(1)
+        self.assertIn("warning: no systemd-inhibit", p.stderr)
+        self.assertIn("passed=1", self.wait_done())
+        self.assertIn("keep-awake: no systemd-inhibit", self.driver_log())
+
+    def test_mac_keeps_awake_by_caffeinate(self):
+        rows = self.one_row()
+        del self.env["BS1ALL_CAFFEINATED"]
+        self.env.update(BS1ALL_PLATFORM="darwin", PATH=self.awake_fake("caffeinate") + ":" + self.env["PATH"])
+        self.start(rows)
+        self.assertIn("passed=1", self.wait_done())
+        calls = self.awake_calls("caffeinate")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "-dims")
+        self.assertIn("_supervise", calls[0])
+
+    def test_rest_store_here_is_dfd_here(self):
+        """On Bigfoot the store is a local directory: df'd here, never through Chopin."""
+        rows = self.one_row()
+        store = self.tmp / "store"
+        store.mkdir()
+        self.env["BS1ALL_REST_STORE"] = str(store)
+        self.start(rows)
+        wait = self.rundir / "x13" / "WAIT-USER"
+        self.wait_for(lambda: wait.exists() or (self.rundir / "ALL-DONE").exists(), what="the end or WAIT-USER")
+        if wait.exists():       # this machine's own disk under 200 GiB free
+            self.assertIn("the REST store has", wait.read_text())
+            self.bs1all("continue", "x13", "go", check=0)
+        self.assertIn("passed=1", self.wait_done())
+        ssh = (self.fake / "ssh.jsonl").read_text() if (self.fake / "ssh.jsonl").exists() else ""
+        self.assertNotIn("df", ssh)
+        free = [l for l in self.jlines() if l[2] == "B.rest-free" and l[3] == "OK"]
+        self.assertTrue(free and free[0][4].startswith("AVAIL_KIB="), free)
+        logs = list((self.rundir / "x13" / "logs" / "lib-x").glob("*-rest-free.log"))
+        self.assertIn(f"# df -Pk {store}\n", logs[0].read_text())
 
 
 if __name__ == "__main__":

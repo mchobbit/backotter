@@ -26,6 +26,9 @@ decisions of that day (all binding):**
    next row. The watching session dispatches a High-effort fixer per parked
    row, and after the fix is committed runs `bs1-all requeue ROW`. Other
    lanes are unaffected.
+5. **The controller is Bigfoot** (`linux-og`, user m; the user's word,
+   later that day: "Use Bigfoot to run BackShot1All in due course"). See
+   "The controller: Bigfoot", below. The Mac can still run it.
 
 Decisions 1-5 (2026-11-17) and Q6-Q10's answers (2026-12-03, as
 recommended) still hold where these don't replace them (Decisions, below).
@@ -45,6 +48,57 @@ notes). History before today, in one line each: 2026-11-13 first draft;
 est. marks an estimate. A row's halves: **A** restores a library run, **B**
 backs up the system there now and restores that, **I** installs by a
 bootstrap and adopts, **R** is the bootstrap row's first round trip.
+
+## The controller: Bigfoot
+
+Decided 2026-12-14 (decision 5). What it means:
+
+- **Where things live.** bs1-all, backshot1 and bs1-import-library run on
+  Bigfoot as m, from its checkout. Their state is Bigfoot's own: the runs
+  (`~/backotter-work/bs1all/`), backshot1's locks
+  (`~/backotter-work/backshot1-locks`, one per testbed disk, per controller)
+  and per-testbed state, the run records (`~/backotter-work/backshot1-runs`)
+  and the keys (`~/.ssh/backshot1`, with `rest-password`). Nothing of it is
+  shared with the Mac.
+- **When.** After this work is on origin: the user pushes main, Bigfoot
+  merges `origin/main` into its `og1/`/`og2/` branch (clean merges only,
+  CLAUDE.md "Two controllers") and runs from that head. First
+  `bs1-import-library` (dry run, then the copy), then `bs1-all check`,
+  `dry-run` and `start`.
+- **The import from Bigfoot:** `--source m@chopin.local:/mnt/mybig512/backshot1`
+  (the default since 2026-12-14: mybig512 is mounted read-only on Chopin).
+  Bigfoot sshes to Chopin; `rest-upload` there sends the copy to Bigfoot's
+  REST server over HTTP (192.168.68.197:8432), as from any controller;
+  records and `mybig512-disk-passphrase` land on Bigfoot. mybig512's
+  `keys/` (0700) and every `runs/RUN/repo-password` (0600) are root's, so
+  the import reads them through `sudo -n` on Chopin (`--sudo auto`).
+- **No farm claim.** BackShot1All uses no farm host (only Chopin's mount of
+  mybig512 for the import, read-only, and a bootstrap input's read), so it
+  takes no farm claim. But it leans on Bigfoot's link and REST server: while
+  it runs, Bigfoot's other controller work (OtterGrind1/2 on `og1/`/`og2/`)
+  starts no `sync-hosts`, no image round and no vm work that would starve
+  that link or the server, and the session watching BackShot1All says so
+  before anything else starts on Bigfoot.
+- **One controller per testbed.** backshot1's locks are per controller, so
+  the Mac can't see Bigfoot's: the Mac drives none of x13, a100, g3 while
+  the run lives (not even `backshot1 --on LANE where`).
+- **Only Chopin talks to Bigfoot** still holds for every other machine.
+  Bigfoot itself asks the REST store's free space locally (`df` of
+  `/media/DantePool/backotter-backshots`); from the Mac the probe still goes
+  through Chopin.
+- **Keeping awake.** bs1-all runs its driver under `systemd-inhibit
+  --what=sleep:idle --mode=block` on Linux (caffeinate on macOS); without it,
+  or when logind refuses (from an ssh login it wants polkit's leave:
+  README, "On Bigfoot"), it says so and runs on. Bigfoot doesn't suspend by
+  itself.
+- **The controller's check.** `bs1-all check` (also printed by `dry-run`,
+  and refusing `start`) lists in one list what the controller lacks: its
+  tools (bash, ssh, scp, python3 3.9+, ping, libarchive's tar, arp or ip,
+  sha256sum or shasum, df) and keys (`id_ed25519`, `known_hosts`,
+  `ssh_host_ed25519_key` and their `.pub`, `rest-password` when a lane's
+  conf has `BACKUP_REPO`, `mybig512-disk-passphrase` when a row needs it),
+  with notes (each lane's own passphrase file for typing, keep-awake,
+  nss-mdns, where the store's df runs). It asks no testbed.
 
 ## Goal
 
@@ -295,9 +349,9 @@ rows.json is this spec's; d validates it but doesn't edit it. Pieces a and b
 meet at one point: b's `stage` lists `bs1-hold` and `bs1-xcheck`, and b's
 `hold` step runs `bs1-hold` (a's contract). Pieces b and c meet at
 `--load-wipes` (b passes it through; c gives it meaning). d calls only b's CLI;
-e is alone. Scripts the Mac runs work under macOS bash 3.2 and BSD userland
-(`backshot1` stays bash and keeps its 3.2 care, 05d788fd); Python is python3
-stdlib only. Scripts on the testbeds are POSIX sh or bash as the file already
+e is alone. Scripts the controller runs work on Linux (Bigfoot) and under
+macOS bash 3.2 and BSD userland (`backshot1` stays bash and keeps its 3.2
+care, 05d788fd); Python is python3 stdlib only. Scripts on the testbeds are POSIX sh or bash as the file already
 is.
 
 Then, in order:
@@ -309,10 +363,9 @@ Then, in order:
    - the tools: HoltTest2's static build of main's head and the promoted
      rustic-bko, into `~/backotter-work/bs1all/tools-STAMP/` with
      `SHA256SUMS` (`bs1-all start --tools DIR` takes it);
-   - `~/.ssh/backshot1/rest-password` on the Mac (it isn't there on
-     2026-12-14: Open points);
+   - `~/.ssh/backshot1/rest-password` on the controller (Bigfoot);
    - `bs1-import-library --dry-run`, then the import itself (piece e);
-   - `bs1-all dry-run`.
+   - `bs1-all check`, then `bs1-all dry-run`.
 1. **The `--erase` path review** (the draft's item 1): b3af94d and d965dc5
    at today's bko-holt, one High review, the holt suite once in a warm dir.
 2. **Rehearsals** (pick-host, in parallel): `bs1-qemu.py --load-wipes`
@@ -500,9 +553,9 @@ mybig512 conf). New and changed:
 ### d. bs1-all, the driver (piece d)
 
 `testvm/realworld/backshot1/bs1-all/bs1-all`, python3 stdlib, on the
-controller (the Mac). It calls only `testvm/realworld/backshot1/backshot1`
+controller (Bigfoot; the Mac can). It calls only `testvm/realworld/backshot1/backshot1`
 (env `BS1ALL_BACKSHOT1` overrides the path, for tests), never ssh itself,
-except the REST free-space probe below.
+except the REST free-space probe below and a bootstrap's inputs' lookup.
 
 **CLI**
 
@@ -514,8 +567,10 @@ except the REST free-space probe below.
     bs1-all continue LANE go|park|retry [RUNID]
     bs1-all stop [LANE] [RUNID]
     bs1-all dry-run [--lanes ...] [--only ROW...] [--rows FILE]
+    bs1-all check [--lanes ...] [--only ROW...] [--rows FILE]
 
-RUNID defaults to `latest`. Exit 0; 1 a refusal (said why); 2 usage.
+RUNID defaults to `latest`. Exit 0; 1 a refusal (said why), or `check`
+found something missing; 2 usage.
 
 - `start`: refuses while another driver of any run is alive (its `pid`
   file). Validates rows.json (fields and types above; ids unique; lanes known;
@@ -523,8 +578,10 @@ RUNID defaults to `latest`. Exit 0; 1 a refusal (said why); 2 usage.
   `--tools DIR` (required) holds `bko-holt`, `rustic-bko` and
   `SHA256SUMS` matching them. Makes `RUNID` (UTC `YYYYMMDD-HHMMSS`) and the
   `latest` symlink, starts one lane process per lane, writes
-  `ALL-DONE` when all end. On macOS it runs itself under `caffeinate -dims`
-  (once: `BS1ALL_CAFFEINATED=1`).
+  `ALL-DONE` when all end. It refuses while `check` lists anything. It
+  keeps the controller awake: on macOS under `caffeinate -dims`, on Linux
+  under `systemd-inhibit --what=sleep:idle --mode=block` (probed first; if
+  absent or refused, a warning and on); once: `BS1ALL_CAFFEINATED=1`.
 - `resume`: as start, from the run's state. A row that was in a step that
   changes something (bootstrap, phase1, to-stick, phase2, reboot, restart,
   adopt, stage, drive-label, put-run) is parked "interrupted at STEP"; one in
@@ -540,7 +597,10 @@ RUNID defaults to `latest`. Exit 0; 1 a refusal (said why); 2 usage.
 - `dry-run`: no ssh, no state; prints for each lane its rows in order and
   each row's backshot1 command lines (B's and R's run as `<RUN of phase1>`),
   the rows skipped and why (`waiting`, no controller record, input dirs), and
-  the lane's est. minutes.
+  the lane's est. minutes; first, `check`'s list.
+- `check`: no ssh, no state, no testbed: the controller's missing tools and
+  keys in one list, and notes ("The controller: Bigfoot"). Exit 1 if
+  anything is missing.
 
 **State:** `~/backotter-work/bs1all/RUNID/` (`BS1ALL_HOME` overrides the root):
 
@@ -594,10 +654,12 @@ refused; env `BS1_STATE`, `BS1_RESTORE_LIMIT=90`):
      keys/disk-passphrase at LANE: N prompts").
    - Before each `phase1` and `bootstrap`: `drive-info` FREE_MIB at least
      4096 (plus the inputs' size for a bootstrap), else WAIT-USER; the REST
-     store's free space by `ssh m@chopin.local ssh -o BatchMode=yes
-     m@bigfoot.local df -Pk /media/DantePool/backotter-backshots` at least
-     200 GiB, else WAIT-USER (only Chopin talks to Bigfoot; if the probe
-     itself fails, an `OK` line "rest-free unknown" and on).
+     store's free space at least 200 GiB, else WAIT-USER: on Bigfoot
+     (the store's directory there) `df -Pk
+     /media/DantePool/backotter-backshots`, elsewhere `ssh m@chopin.local
+     ssh -o BatchMode=yes m@bigfoot.local df -Pk ...` (only Chopin talks to
+     Bigfoot); if the probe itself fails, an `OK` line "rest-free unknown"
+     and on.
    - After each A, R and B: `entries`; more than 8 above the baseline:
      WAIT-USER (delete the copies). Then `xcheck`.
    - `adopt_before_b`: `adopt`, `restart`, `unlock` (must say `drive`)
@@ -622,7 +684,7 @@ refused; env `BS1_STATE`, `BS1_RESTORE_LIMIT=90`):
 ### e. bs1-import-library (piece e)
 
 `testvm/realworld/backshot1/bs1-all/bs1-import-library`, python3 stdlib, on
-the Mac; it drives the source host over ssh and sends `rest-upload` (python3
+the controller (Bigfoot; the Mac can); it drives the source host over ssh and sends `rest-upload` (python3
 stdlib) there for the copy. The REST server's `rest/` tree belongs to
 `restic-rest-server` (mode 2750, group m), so a file copy as m couldn't
 write it; the copy goes through the REST protocol instead, as every BackShot1
@@ -631,14 +693,27 @@ talks to Bigfoot). The repository arrives byte for byte (same config, keys,
 packs, so the same password and snapshot IDs), owned by the server.
 
     bs1-import-library [--rows FILE] [--only ROW|RUN...] [--source HOST:DIR]
-                       [--rest URL] [--rest-password FILE] [--check none|structure|read-data]
-                       [--rustic PATH] [--dry-run]
+                       [--rest URL] [--rest-password FILE] [--sudo auto|yes|no]
+                       [--check none|structure|read-data] [--rustic PATH] [--dry-run]
 
 - Defaults: `--rows` this directory's rows.json; `--source
-  m@chopin.local:/bkoscratch/mybig512-20261206/tree/backshot1` (DIR holds
-  `runs/` and `keys/`); `--rest` the `BACKUP_REPO` of `a100.conf`;
-  `--rest-password ~/.ssh/backshot1/rest-password`; `--check structure`;
-  `--rustic ~/backotter-work/bko-bin/linux/rustic-bko` on the source host.
+  m@chopin.local:/mnt/mybig512/backshot1` (mybig512 itself, mounted
+  read-only on Chopin; DIR holds `runs/` and `keys/`); `--rest` the
+  `BACKUP_REPO` of `a100.conf`; `--rest-password
+  ~/.ssh/backshot1/rest-password`; `--check structure`; `--rustic
+  ~/backotter-work/bko-bin/linux/rustic-bko` on the source host (`~` the ssh
+  user's, also under sudo); `--sudo auto`.
+- **sudo on the source host.** mybig512's `keys/` (0700) and every
+  `runs/RUN/repo-password` (0600) are root's, which m can't read (the first
+  dry run said "the source has no keys/disk-passphrase" for that reason,
+  2026-12-14). The first `inspect` runs as the ssh user and counts, per
+  run, the files the copy, check and record would read that it can't, and
+  says whether `keys/disk-passphrase` is unreadable. `--sudo auto`: if any,
+  and `sudo -n true` works there, every later `rest-upload` and the
+  passphrase's `cat` run under `sudo -n` (it only reads; rustic-bko with
+  `--no-cache`), and `inspect` runs again so; if sudo is refused, those runs
+  fail at the source's checks (nothing sent) and the passphrase is
+  `unreadable`. `--sudo yes`: always; `no`: never.
 - **Which runs:** rows with `kind` library and `import` copy (and `--only`).
 - **Per run**, each step refusing for that run (the others go on):
   1. source: `runs/RUN/repo/config`, `layout.json`, `PHASE1_OK` (equal to
@@ -658,7 +733,7 @@ packs, so the same password and snapshot IDs), owned by the server.
      of the source and of the copy compared (same IDs), the password given
      as `bs1-rustic` gives it (in `RUSTIC_REPOSITORY`), the repository's own
      by `--password-file` from the source's `repo-password`. Read-only.
-  5. record on the Mac, in `~/backotter-work/backshot1-runs/ORIGIN_SERIAL/RUN`
+  5. record on the controller, in `~/backotter-work/backshot1-runs/ORIGIN_SERIAL/RUN`
      (`BS1_RUNS_DIR` as backshot1 reads it): the source's `runs/RUN` without
      `repo/`, `restores/`, `rawpart-stage/`, `rawvol-stage/` (tar over
      ssh into a temp dir beside it), plus `repo-url` (`BASE/RUN`) and
@@ -730,8 +805,8 @@ succeeds. Now per row, not per run:
 - **Before the start:** each testbed on its PSU directly, lid open, its USB
   Ethernet in, its rescue stick in one of its own ports (never a hub), no
   other USB stick; nobody else's session on the three machines. The REST
-  login's password on the Mac (`~/.ssh/backshot1/rest-password`), and the
-  Mac on power.
+  login's password on Bigfoot (`~/.ssh/backshot1/rest-password`), Bigfoot
+  on its UPS, and the Mac driving none of the three testbeds.
 - **At the start:** type the disk passphrase when a push asks: an old
   library run's is mybig512's, a bootstrap's the testbed's own
   `keys/disk-passphrase`; the push says which. About 7 prompts on a100, 7 on
@@ -750,8 +825,11 @@ succeeds. Now per row, not per run:
   systems, adopted to the lane's own label, would ask at boot meanwhile.
   `drive-label` resumes after any interruption.
 - **The REST store:** about 124 GB of imported repositories (the old table's
-  sizes, est.) plus one repository per B and R; the free-space probe goes
-  through Chopin.
+  sizes, est.) plus one repository per B and R; the free-space probe is
+  local on Bigfoot (through Chopin from any other controller). Bigfoot is
+  the store, the controller and an OtterGrind controller at once: its link
+  carries every lane's backups and restores, so no sync-hosts or image work
+  there meanwhile ("The controller: Bigfoot").
 - **g3 and the bootstraps:** they were written for the A100's NVMe; g3's disk
   is SATA. TUXEDO and ZimaOS have run there; the others haven't.
 - **Firmware boot entries:** counted after every half (the lane loop).
@@ -776,12 +854,12 @@ unattended stretch, now per lane.
 
 ## Open points
 
-- **The mybig512 copy isn't where Decision 3 says.** On 2026-12-14
-  `/bkoscratch/mybig512-20261206` is not on Chopin (read-only `ls` as m);
-  the README says mybig512's repositories were being copied to Bigfoot's
-  share, outside the REST tree. bs1-import-library takes `--source HOST:DIR`
-  for wherever it is (a host the Mac reaches; not Bigfoot itself: only
-  Chopin talks to Bigfoot). The user says where.
+- **The mybig512 copy isn't where Decision 3 said** (`/bkoscratch/mybig512-20261206`
+  is not on Chopin). Settled 2026-12-14: mybig512 itself is mounted
+  read-only (`ro,norecovery`) at `chopin:/mnt/mybig512`, now the default
+  `--source`; the import reads it through `sudo -n` there and never writes
+  it. The dry run from the Mac that day found all 44 copy rows' runs (142.8
+  GiB) and the passphrase.
 - **The rest of mybig512.** The drive itself holds 77 runs (2026-12-13),
   among them the later passes of Kubuntu, EasyOS, Puppy, pearOS, AlmaLinux
   and Peppermint; copied too, each can become a library row in place of its
@@ -790,7 +868,8 @@ unattended stretch, now per lane.
   user's word.
 - **Controller state.** The Mac has no `~/.ssh/backshot1/rest-password` and
   no `~/backotter-work/backshot1-runs/`: the REST runs so far were driven
-  from Bigfoot. KaOS's and TUXEDO's records come from their testbeds' drives
+  from Bigfoot, the controller now (decision 5); what it needs by hand is
+  in the README ("BackShot1All", "On Bigfoot"). KaOS's and TUXEDO's records come from their testbeds' drives
   by `save-run`; if a stick was written anew since, they wait.
 - **OS branches** that still edit the old table (zimaos, deepin and others)
   will conflict with this file at their merge: their row is rows.json's (drop

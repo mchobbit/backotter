@@ -1,4 +1,4 @@
-# SparkyLinux 8.4 Xfce on the Thinkpad (BackShot1)
+# SparkyLinux 8.4 Xfce on the A100 (BackShot1)
 
 2026-12-11. `testvm/realworld/sparky-bootstrap.sh` installs SparkyLinux 8.4
 "Seven Sisters", the Xfce edition, on the A100 from the rescue stick. It lays
@@ -319,21 +319,60 @@ boots:
 
 There is no drive-unlock boot: family A unlocks nothing from the drive.
 
-## Real run (the Thinkpad)
+## Real run (the A100)
 
-**NOT DONE. BLOCKED: bko-holt can't back this system up yet.** `bko-holt
-dump` refuses os-release `ID=sparky`. SparkyLinux is not in
-`holt/src/osrel.rs` `SUPPORTED`, and holt does not count derivatives by
-`ID_LIKE` (`supported()` matches on ID only). Every BackShot1 backup starts
-with `bko-holt dump` (`bs1-backup`), so after bs1-adopt the backup would stop
-with "this is SparkyLinux 8.4 (Seven-Sisters) (ID=sparky, VERSION_ID=8.4),
-and bko-holt dump supports only ... for now". The rehearsal runs only the
-install, bs1-adopt and `bs1-verify --unlock`, never a dump, so its PASS does
-not show this. The real run waits for bko-holt's Sparky support (see "Other
-repo changes"), then the rehearsal, then the user.
+**PASS on 2026-12-14** (the user: "Yes. Use a100."), BackShot1 on a100
+(internal disk `S7XMNF0Y787118`, Secure Boot off), driven from Bigfoot
+(`linux-og`), the backup on Bigfoot's REST server, the keys on the rescue
+stick's partition 4 (`bs1-a100`). It had a KDE Linux test install, its backup
+saved. Attended, family A.
+
+| | |
+|---|---|
+| Install | 5 min (the copy 150 s), `BKO-SPARKY-INSTALL-OK`, 5.7 GiB in / |
+| First boot | passphrase typed at GRUB; the `Sparky` entry; `running`, no failed unit |
+| Adopt | family A, the second run a no-op |
+| Backup | `sparky-8.4-20261214-110145`: 172,652 files, 5.6 GiB, 2.3 GiB added; check with all data read: no error |
+| Restore | 2 min, `RESULT: PASS`; the plan writes to nvme0n1 alone; rustic's diff against the target, before any boot: 0 files, directories or symlinks differ (3 FIFOs of parcellite's are listed `M`; their mode, owner and size are the source's) |
+| Verify | `RESULT: PASS`: 187,458 files compared, 0 unexpected (22 missing, 29 added, 383 changed, 2 xattrs, all expected); the firmware booted the restored `\EFI\Sparky\shimx64.efi`; packages unchanged |
+
+Binaries: bko-holt 0.2.6 from 36f3f859 (sha256 f576a883...), rustic-bko
+0.12.0+backotter.8 (7098bc27...). Records on Bigfoot:
+`~/backotter-work/backshot1-runs/S7XMNF0Y787118/sparky-8.4-20261214-110145`
+and `~/backotter-work/sparky-a100/` (every step's log, the LUKS headers'
+dumps, the ESP's sums, the restore's record).
+
+Looked at by hand beyond `verify`:
+
+- **The ESP is the source's byte for byte**: `EFI/Sparky`, `EFI/debian` (the
+  securebootfix copy) and the fallback, after grub-install ran again.
+- **The layout** (`bko-holt dump` before and after): partitions, GPT names and
+  UUIDs, the LUKS UUID, cipher and digest iterations, ext4's UUID and
+  features are the same. Only free space, mkfs's time, the initramfs's size
+  (95,360,038 to 95,355,878 bytes) and NVRAM's numbers differ.
+- **Key slots**: 0 and 1, as the source's. Slot 0 has its iterations
+  (6,432,980); slot 1, the key file's, 7,653,838 for 6,553,600 ("Known
+  restore differences").
+- **One mode that `verify` files under /var's expected changes**:
+  `/var/lib/AccountsService/users/tester`, 0644 to 0600, same time and
+  content. Not the restore's: its ctime is the second accounts-daemon
+  started in the restored system's first boot, and rustic's diff before
+  that boot found no difference.
+
+Not shown by this run: the no-NVRAM choice of GRUB's directory (the A100 has
+a `Sparky` entry), and a restore that asks for the passphrase.
+
+At the install's first boot the machine answered about 10 min after its
+reboot, once the user had chosen the first item of GRUB's menu
+(`GRUB_TIMEOUT=5`; whether the menu was waiting wasn't looked into). The
+restored system answered within 3 min. Nobody reported a second passphrase
+prompt at either.
+
+### The steps
 
 Stage the drive: `sparky-bootstrap.sh` and the ISO in
-`backshot1/sparky/` on mybig512, the keys in `backshot1/keys/` (as now).
+`backshot1/sparky/` on the stick's partition 4, the keys in
+`backshot1/keys/` (the usual disk passphrase, `~/.ssh/backshot1/disk-passphrase`).
 Then, on the stick:
 
 ```
@@ -343,11 +382,11 @@ bash /mnt/bs1-backup/backshot1/sparky/sparky-bootstrap.sh S7XMNF0Y787118 \
     /mnt/bs1-backup/backshot1/keys a100
 ```
 
-The stick needs a wired network (openssh-server). Then the Thinkpad boots
-the disk and the person types the passphrase at GRUB, once. bs1-adopt is
-run, and (once bko-holt supports SparkyLinux) the backup and restore are
-done by hand (attended), with the
-passphrase typed at GRUB, as with Manjaro.
+The stick needs a wired network (openssh-server). Run it apart from the ssh
+session (`setsid`, log and exit status in /run). Then `reboot`, the passphrase
+typed at GRUB, `wait-host`, `hold on`, `stage`, `adopt`, `phase1 --detach`,
+`to-stick`, `plan`, `phase2`, `reboot`, the passphrase typed again, `hold on`
+and `verify`, by hand (attended): `cycle` refuses family A.
 
 ## Open doubts (those the rehearsal didn't settle; see "Rehearsal" for the settled ones)
 
@@ -407,7 +446,7 @@ Load is not changed for them here.
 - **With `--key-file`** (BackShot1's typed passphrase, as for Parrot),
   `luksFormat` puts the passphrase in slot 0 and the boot stage the key file
   in slot 1. That layout matches the source; only the iterations above
-  differ.
+  differ. Seen so on the A100 (2026-12-14).
 
 A possible generic fix, not made: load could pin the slots. The temporary key
 would go to `--key-slot=7`, the passphrase to `--key-slot=0` and the key file

@@ -108,16 +108,19 @@ ARCHIVE_PACKAGES=(dosfstools nilfs-tools f2fs-tools systemd-zram-generator)
 # layer must be too.  Through another host of Ubuntu's, which serves the same
 # archive, so that apt's preferences can tell it from the release pocket.
 UPDATES=http://security.ubuntu.com/ubuntu/
-ARCHIVE_DEPENDENCIES=(libsodium23 libsodium26)   # bcachefs-tools needs one: 23 (26.04's), 26 (26.10's)
 # bcachefs, from its own repository: the tools into the layer, and the DKMS
 # source of the same version to build the module from.  Pinned to the version
 # boot-tested; the repository keeps only its latest, so a new release there
-# fails the build until this is bumped.
+# fails the build until this is bumped (1.39.7 -> 1.40.1 on 2026-12-14, when
+# 1.39.7 was gone).  Since 1.40, bcachefs-tools also needs the repository's
+# bcachefs-archive-keyring of the same version (a keyring file, inert on the
+# image, which has no apt.bcachefs.org source), and no longer libsodium.
 # apt.bcachefs.org builds for some Debian and Ubuntu releases, by codename,
 # and the Ubuntu release takes the one built against its libraries.  26.10
-# (stonking) has none of its own (checked 2026-11-20): Debian forky's is the
-# same 1.39.7, linked against libsodium26 as stonking is (resolute's and
-# questing's want libsodium23, which stonking no longer has).
+# (stonking) has none of its own (checked 2026-12-14): Debian forky's is the
+# same 1.40.1, with the same dependencies as resolute's (in 1.39.7, forky's
+# was linked against libsodium26 as stonking is, and resolute's and
+# questing's wanted libsodium23, which stonking no longer has).
 # RELEASE=DIST words, not an associative array: --settings runs under the
 # Mac's bash 3.2 too (testvm/test2/tests/test_arm64_image.py).
 BCACHEFS_DIST=(resolute=resolute stonking=forky)
@@ -125,7 +128,7 @@ BCACHEFS_REPO=""                             # https://apt.bcachefs.org/DIST/, o
 BCACHEFS_SUITE=bcachefs-tools-release
 BCACHEFS_KEY=keys/apt.bcachefs.org.asc       # from https://apt.bcachefs.org/apt.bcachefs.org.asc
 BCACHEFS_KEY_FPR=64DA57BD19CDE340D3B2DA48F7578FFBB284AA61
-BCACHEFS_VERSION=1.39.7
+BCACHEFS_VERSION=1.40.1
 BCACHEFS_DEB_VERSION=1:$BCACHEFS_VERSION
 # The stick must never import or mount the pools of the machine it rescues on
 # its own; BackOtter imports them explicitly when restoring.
@@ -455,7 +458,7 @@ Package: *
 Pin: origin "$(uri_host "$ARCHIVE")"
 Pin-Priority: -1
 
-Package: ${ARCHIVE_PACKAGES[*]} ${ARCHIVE_DEPENDENCIES[*]}
+Package: ${ARCHIVE_PACKAGES[*]}
 Pin: origin "$(uri_host "$ARCHIVE")"
 Pin-Priority: 500
 
@@ -463,7 +466,7 @@ Package: *
 Pin: origin "$(uri_host "$BCACHEFS_REPO")"
 Pin-Priority: -1
 
-Package: bcachefs-tools
+Package: bcachefs-tools bcachefs-archive-keyring
 Pin: origin "$(uri_host "$BCACHEFS_REPO")"
 Pin-Priority: 500
 EOF
@@ -512,8 +515,12 @@ in_kb apt-get "${kb_apt_opts[@]}" -q --error-on=any update >/dev/null
 # -updates lists a kernel's headers only while that kernel is recent.
 in_kb apt-cache "${kb_apt_opts[@]}" show "linux-headers-$KVER" >/dev/null 2>&1 ||
     die "$suite-updates no longer has linux-headers-$KVER: rebuild the base from a newer ISO"
+# Since 1.40 the module is mostly Rust, with no C-only build.  It uses the
+# kernel's own Rust only from kernel 7.4; on older ones (the image's 7.0)
+# it builds its vendored copy of the kernel's Rust crates, with the release's
+# rustc (1.89 or later) and its matching rust-src, and bindgen (libclang).
 in_kb apt-get "${kb_apt_opts[@]}" -y -q --no-install-recommends install \
-    dkms gcc make "linux-headers-$KVER" >/dev/null
+    dkms gcc make "linux-headers-$KVER" rustc rust-src bindgen >/dev/null
 mkdir "$kb_root$kb_apt/deb"
 in_kb chown _apt "$kb_apt/deb"     # apt downloads as _apt
 in_kb sh -c "cd $kb_apt/deb && apt-get ${kb_apt_opts[*]} -q download bcachefs-kernel-dkms=$BCACHEFS_DEB_VERSION" >/dev/null
@@ -522,10 +529,9 @@ in_kb sh -c "dpkg-deb -x $kb_apt/deb/bcachefs-kernel-dkms_*.deb /"
 echo 'sign_file=/nonexistent' >"$kb_root/etc/dkms/framework.conf.d/backotter-unsigned.conf"
 in_kb dkms add -m bcachefs -v "$BCACHEFS_VERSION" >/dev/null
 # Build it here: the module's build would first fetch a prebuilt one from
-# module.bcachefs.org (given a URL that fails, it doesn't), and leave out
-# the parts written in Rust.
+# module.bcachefs.org (given a URL that fails, it doesn't).
 kb_dkms=/var/lib/dkms/bcachefs/$BCACHEFS_VERSION/$KVER/$KERNEL_MACHINE
-in_kb env BCACHEFS_MODULE_URL=file:///nonexistent BCACHEFS_RUST=0 \
+in_kb env BCACHEFS_MODULE_URL=file:///nonexistent \
     dkms build -m bcachefs -v "$BCACHEFS_VERSION" -k "$KVER" >/dev/null ||
     { tail -n 20 "$kb_root$kb_dkms/log/make.log" >&2; die "the bcachefs module didn't build"; }
 # DKMS keeps the module's debug info (bcachefs's dkms.conf says STRIP=no, to

@@ -15,6 +15,7 @@ use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 
 mod bystanders;
+mod deepin;
 mod dmcrypt;
 mod easyos;
 mod espcopies;
@@ -11610,6 +11611,8 @@ const DUMPS: &[Dump] = &[
         run(&elementary(true), true, FakeRunner::default())
     }),
     ("tuxedo", tuxedo::tuxedo_dump),
+    ("deepin", deepin::deepin_dump),
+    ("deepin_plain", deepin::deepin_plain_dump),
     ("slackware15", || {
         run(&slackware15(), true, FakeRunner::default())
     }),

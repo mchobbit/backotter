@@ -2462,7 +2462,9 @@ pub fn build_with(
             ));
         }
     }
-    let ostree = crate::ostree::detect(sys, &mountinfo);
+    // deepin (crate::deepin) is laid out by ostree but isn't booted or
+    // backed up as Fedora's atomic desktops are: told first.
+    let ostree = !crate::deepin::is_deepin(os) && crate::ostree::detect(sys, &mountinfo);
     let fstab_resolved: Vec<(&mounts::FstabEntry, Option<String>)> = fstab_noted
         .iter()
         .map(|(e, to, _)| (*e, to.clone()))
@@ -2692,6 +2694,13 @@ pub fn build_with(
             s.note = Some(crate::sysupdate::gnomeos::ROOT_NOTE.to_string());
         }
     }
+    // deepin (crate::deepin): the generic sources, /'s own note, and its
+    // deployments.
+    let deepin = crate::deepin::read(sys, os, &mut sources, &|name| {
+        devs.iter()
+            .find(|d| d.b.name == name)
+            .and_then(Dev::fs_uuid)
+    });
     let want_luks: Vec<String> = snapcore
         .as_ref()
         .map(|sc| sc.luks.clone())
@@ -2700,6 +2709,14 @@ pub fn build_with(
         .chain(gnomeos.iter().flat_map(|g| g.luks.clone()))
         .collect();
     let luks_headers = crate::luksheader::capture(sys, &[&disks, &md, &dm], &want_luks, luks);
+    if deepin.is_some() {
+        let kept: Vec<String> = luks_headers
+            .iter()
+            .filter_map(|h| h.str_at(&["device"]).map(str::to_string))
+            .collect();
+        let luks2 = crate::luksheader::luks2_names(&[&disks, &md, &dm]);
+        crate::deepin::header_note(sys, &luks2, &kept);
+    }
     if let Some(g) = gnomeos.as_mut() {
         g.require_headers(
             sys,
@@ -2963,6 +2980,7 @@ pub fn build_with(
     let boot = crate::easyos::add_to_boot(boot, easyos.as_ref());
     let boot = crate::qubes::add_to_boot(boot, crate::qubes::xen_json(sys));
     let boot = crate::sysupdate::add_to_boot(boot, sysupdate.as_ref());
+    let boot = crate::deepin::add_to_boot(boot, deepin.as_ref());
     let boot = cbm_esps(boot, &ctx, sys, &packages, &fstab_resolved);
     let boot = mark_gpt_auto_esps(boot, sys, &packages, &fstab_resolved);
     // The keyboard and the time zone (crate::keyboard, crate::tz; RT10l).

@@ -17,6 +17,7 @@ pub mod bytes;
 // D9 (RustAudit1): the parsers fed truncated and bit-flipped samples.
 #[cfg(test)]
 mod d9;
+pub(crate) mod deepin;
 pub mod disksel;
 pub mod easyos;
 pub(crate) mod efi;
@@ -193,6 +194,7 @@ pub fn dump_with(
         .or_else(|| puppy::refusal(&v))
         .or_else(|| easyos::refusal(&v))
         .or_else(|| sysupdate::refusal(&v))
+        .or_else(|| deepin::refusal(&v))
         .or_else(|| report::refusal(&v))
     {
         Some(e) => Err(e),

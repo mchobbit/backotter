@@ -376,7 +376,18 @@ fn dump(args: &[String]) -> ExitCode {
         // Chrooted into a system `bko-holt source open` mounted (the
         // stick's dump), the dump reads from the disks what the stick's own
         // boot would show; on the running system this is None.
-        None => Sys::host().with_source(bko_holt::source::chrooted_source()),
+        None => {
+            let source = bko_holt::source::chrooted_source();
+            if source.is_some()
+                && let Err(e) = bko_holt::source::enter_source_view()
+            {
+                eprintln!(
+                    "bko-holt dump: the opened system's own mounts (its /usr, /etc and /opt are layers) can't be made for the dump: {e}"
+                );
+                return ExitCode::from(3);
+            }
+            Sys::host().with_source(source)
+        }
     }
     .with_keyboard_desktop(keyboard_desktop);
     if !disks.is_empty() {

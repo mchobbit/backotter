@@ -3519,6 +3519,8 @@ impl Builder<'_> {
             let name = label.clone().unwrap_or_else(|| open_as.to_string());
             let how = if super::gnomeos::of(&self.layout.v).is_some() {
                 "GNOME OS: its recovery key as text, the dashed groups exactly with no newline, as `printf %s KEY > FILE` writes them"
+            } else if super::deepin::of(&self.layout.v).is_some() {
+                super::deepin::KEY_HOW
             } else {
                 "Ubuntu Core: its recovery key, made into FILE by `bko-holt recovery-key-file FILE`"
             };
@@ -7645,6 +7647,9 @@ impl Builder<'_> {
     fn boot_stage(&mut self) -> Vec<Cmd> {
         if let Some(fam) = self.fam {
             return self.other_boot(fam);
+        }
+        if let Some(d) = super::deepin::of(&self.layout.v) {
+            return self.deepin_boot(&d.clone());
         }
         if let Some(o) = super::ostree::of(&self.layout.v) {
             return self.ostree_boot(&o.clone());

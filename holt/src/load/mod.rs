@@ -18,6 +18,7 @@ pub mod atimesback;
 pub mod codes;
 pub mod easyos;
 pub mod commands;
+pub mod deepin;
 pub mod dmcrypt;
 pub mod efidedupe;
 pub mod espdir;

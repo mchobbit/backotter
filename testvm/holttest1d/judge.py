@@ -260,6 +260,38 @@ def drop_removable(d):
                     f.pop("same_as")
 
 
+def floppy_one_side(src, dst):
+    """An empty floppy drive (fdN: QEMU's i440fx floppy controller) in one
+    dump's storage.other_devices and not the other's, left out of that dump,
+    with a note; None when there is none. Whether the guest's floppy module
+    gets the controller is a race at boot: udev loads parport_pc at the same
+    time, and its Super-I/O probe holds 0x3f0-0x3f2 for a moment, so floppy's
+    request_region(0x3f2) can fail ("floppy0: Floppy io-port 0x03f2 in use")
+    and no fd0 appears (t2h-20261214T1638-d6b1 pclinuxos-bios+reformat-ext4's
+    source boot; 2 of the guest's 5 logged boots). Nothing a restore writes
+    makes a floppy drive. A floppy in both dumps is compared; one that holds
+    anything (content, partitions, a mount, a holder) is never left out."""
+    def floppies(d):
+        devs = (d.get("storage") or {}).get("other_devices")
+        return devs if isinstance(devs, list) else []
+
+    def empty_floppy(e):
+        return (isinstance(e, dict) and e.get("kind") == "floppy" and re.fullmatch(r"fd\d+", str(e.get("name")))
+                and e.get("content") is None and not e.get("partitions") and not e.get("mounted_at") and not e.get("holders"))
+
+    notes = []
+    for d, o, side in ((src, dst, "the source"), (dst, src, "the restored system")):
+        others = {e.get("name") for e in floppies(o) if isinstance(e, dict)}
+        gone = [e for e in floppies(d) if empty_floppy(e) and e.get("name") not in others]
+        if gone:
+            d["storage"]["other_devices"] = [e for e in floppies(d) if not any(e is g for g in gone)]
+            notes.append(f"{', '.join(e['name'] for e in gone)} on {side} only")
+    if not notes:
+        return None
+    return ("an empty floppy drive one boot's floppy module didn't get (its request for the controller's ports races "
+            "parport_pc's Super-I/O probe), left out: " + "; ".join(notes))
+
+
 # --disk-ports: a by-path link's leading PCI address, and what follows it.
 BY_PATH_PCI = re.compile(r"^/dev/disk/by-path/((?:virtio-)?pci-)([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])((?:-.*)?)$")
 
@@ -4515,6 +4547,9 @@ def main():
             drop_removable(d)
         if "--nvram-kept" in flags:
             nvram_kept(d)
+    fl = floppy_one_side(src, dst)
+    if fl:
+        print(fl)
     fb = fallback_boot(src, dst)
     if fb:
         print(fb)

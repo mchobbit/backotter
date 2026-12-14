@@ -1703,6 +1703,61 @@ class SwapOnZram(unittest.TestCase):
         self.assertIn("DIFF storage.swaps.0.size_bytes", out)
 
 
+class FloppyOneBoot(unittest.TestCase):
+    """t2h-20261214T1638-d6b1 pclinuxos-bios+reformat-ext4 (chopin): the
+    source boot's floppy module lost the FDC's ports to parport_pc's Super-I/O
+    probe ("floppy0: Floppy io-port 0x03f2 in use"), the restored boot's got
+    them: fd0 in the restored dump only, sr0 moved to index 1. An empty
+    floppy on one side is left out; anything else about it still counts."""
+
+    judge = Geli.judge
+
+    @staticmethod
+    def fd0(**extra):
+        f = {"name": "fd0", "path": "/dev/fd0", "kind": "floppy", "devno": "2:0", "size_bytes": 4096, "size": "4 KiB",
+             "logical_sector_size": 512, "physical_sector_size": 512, "read_only": False, "discard": False,
+             "links": [], "holders": [], "slaves": [], "partition_table": None, "partitions": [], "content": None,
+             "mounted_at": []}
+        f.update(extra)
+        return f
+
+    @staticmethod
+    def sr0(seq):
+        return {"name": "sr0", "path": "/dev/sr0", "kind": "rom", "devno": "11:0", "size_bytes": 1073741312,
+                "size": "1024 MiB", "read_only": True, "links": ["/dev/cdrom", f"/dev/disk/by-diskseq/{seq}",
+                                                                 "/dev/disk/by-id/ata-QEMU_DVD-ROM_QM00003"],
+                "holders": [], "partitions": [], "content": None, "mounted_at": []}
+
+    def guest(self, *others):
+        return dump([disk("vda", 16 * GIB, [part("vda1", 1, 2048, 2097152, ext4(1 * GIB))])], other_devices=list(others))
+
+    def test_a_floppy_on_one_boot_only_is_left_out(self):
+        for src, dst, side in ((self.guest(self.sr0(36)), self.guest(self.fd0(), self.sr0(37)), "the restored system"),
+                               (self.guest(self.fd0(), self.sr0(36)), self.guest(self.sr0(37)), "the source")):
+            rc, out = self.judge(src, dst)
+            self.assertEqual(rc, 0, out)
+            self.assertIn(f"left out: fd0 on {side} only", out)
+            self.assertNotIn("DIFF", out)
+
+    def test_a_floppy_in_both_is_compared(self):
+        rc, out = self.judge(self.guest(self.fd0(), self.sr0(36)), self.guest(self.fd0(read_only=True), self.sr0(37)))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF storage.other_devices.0.read_only: false -> true", out)
+        self.assertNotIn("left out", out)
+
+    def test_a_floppy_holding_anything_still_counts(self):
+        for extra in ({"content": ext4(1440 * 1024)}, {"mounted_at": ["/mnt/floppy"]}, {"holders": ["dm-0"]}):
+            rc, out = self.judge(self.guest(self.sr0(36)), self.guest(self.fd0(**extra), self.sr0(37)))
+            self.assertEqual(rc, 1, (extra, out))
+            self.assertIn("DIFF storage.other_devices.0.name: \"sr0\" -> \"fd0\"", out)
+            self.assertNotIn("left out", out)
+
+    def test_another_device_on_one_side_still_counts(self):
+        rc, out = self.judge(self.guest(self.sr0(36)), self.guest(self.fd0(kind="rom", name="sr1", path="/dev/sr1"), self.sr0(37)))
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("left out", out)
+
+
 class SwapFileExtents(unittest.TestCase):
     """BackShot2All bs2all-20261128-101037 tier 1 (ubuntu24-uefi dd79a276):
     /swap.img came back in 46 extents for the source's 2, and /proc/swaps

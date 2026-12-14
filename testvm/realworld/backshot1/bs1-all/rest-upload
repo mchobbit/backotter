@@ -8,7 +8,10 @@ hand or by the tests it reads that password line alone.
 
 Standard library only (python3 3.9 or newer).  Every word but `record`
 prints one JSON object on standard output; progress and reasons go to
-standard error, which never holds the password.
+standard error, which never holds the password.  bs1-import-library runs it
+under `sudo -n` on the source host when the source's files are root's
+(mybig512's runs/RUN/repo-password and keys/, 0600 and 0700): it only reads
+there, and rustic-bko runs with --no-cache.
 
     rest-upload ping URL
         whether the REST server at URL (rest:http(s)://USER@HOST[:PORT]/PATH)
@@ -16,8 +19,11 @@ standard error, which never holds the password.
     rest-upload inspect DIR RUN=SERIAL...
         read-only: each run's source checks (DIR/runs/RUN: repo/config,
         layout.json, PHASE1_OK its sha256, repo-password, SERIAL a value in
-        layout.json, no repo-url), its repository's files and bytes by type,
-        and its record's size.  Exit 3 if DIR or DIR/runs is missing.
+        layout.json, no repo-url, every file the copy, check and record read
+        readable by this user: "unreadable" counts those that aren't), its
+        repository's files and bytes by type, and its record's size; and
+        keys/disk-passphrase's state (present, absent, unreadable).  Exit 3
+        if DIR or DIR/runs is missing.
     rest-upload probe DIR RUN URL      (URL: the store's base, BACKUP_REPO)
         read-only: the copy's state at URL/RUN (config absent, the same or
         different) and what an upload would send.  Exit 3 if unreachable.
@@ -74,6 +80,25 @@ class Refused(Exception):
 
 class Failed(Exception):
     pass
+
+
+class Unreadable(Failed):
+    """A file or directory this user can't read (mybig512's keys/ and runs' repo-password are root's)."""
+
+
+def walk_error(e):
+    """os.walk's onerror: a directory it can't list is never skipped in silence."""
+    if isinstance(e, PermissionError):
+        raise Unreadable("can't read %s: %s" % (e.filename, e.strerror))
+    raise Failed("can't read %s: %s" % (e.filename, e.strerror))
+
+
+def whoami():
+    try:
+        import pwd
+        return pwd.getpwuid(os.geteuid()).pw_name
+    except (ImportError, KeyError):
+        return "uid %d" % os.geteuid()
 
 
 def say(msg):
@@ -216,7 +241,7 @@ def local_files(repo):
         got = {}
         top = os.path.join(repo, t)
         if os.path.isdir(top):
-            for dirpath, dirnames, filenames in os.walk(top):
+            for dirpath, dirnames, filenames in os.walk(top, onerror=walk_error):
                 dirnames.sort()
                 for n in sorted(filenames) + [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]:
                     p = os.path.join(dirpath, n)
@@ -247,7 +272,7 @@ def sha256_file(path):
 def record_files(d, limit_mib):
     """(relative paths, left_out): runs/RUN's regular files but the pruned dirs, as save_run lists them."""
     found = []
-    for dirpath, dirnames, filenames in os.walk(d):
+    for dirpath, dirnames, filenames in os.walk(d, onerror=walk_error):
         if dirpath == d:
             dirnames[:] = [x for x in dirnames if x not in PRUNE]
         dirnames.sort()
@@ -262,6 +287,21 @@ def record_files(d, limit_mib):
     # find -size -2048: fewer than 2048 blocks of 512 bytes, rounded up.
     keep = [r for r, st in found if not r.startswith("baseline" + os.sep) or (st.st_size + 511) // 512 < 2048]
     return keep, True, kib
+
+
+def unreadable(d, files, cfg):
+    """What runs/RUN's copy, check and record would read that this user can't (relative paths)."""
+    bad = []
+    try:
+        keep, _, _ = record_files(d, 1 << 40)
+        bad += [r for r in keep if not os.access(os.path.join(d, r), os.R_OK)]
+    except Unreadable as e:
+        bad.append(str(e))
+    if not os.access(cfg, os.R_OK):
+        bad.append("repo/config")
+    for t in TYPES:
+        bad += [os.path.relpath(p, d) for p, _ in files[t].values() if not os.access(p, os.R_OK)]
+    return bad
 
 
 def values(obj):
@@ -285,6 +325,11 @@ def inspect_run(top, run, serial):
         if os.path.lexists(os.path.join(d, "repo-url")):
             raise Failed("it has a repo-url: its repository isn't in runs/%s/repo" % run)
         files, (cfg, _) = local_files(os.path.join(d, "repo"))
+        bad = unreadable(d, files, cfg)
+        if bad:
+            r["unreadable"] = len(bad)
+            raise Unreadable("%d of its files aren't readable by %s here, e.g. %s"
+                             % (len(bad), whoami(), bad[0]))
         try:
             with open(os.path.join(d, "layout.json"), "rb") as f:
                 layout = f.read()
@@ -317,8 +362,14 @@ def inspect_run(top, run, serial):
         _, left_out, kib = record_files(d, int(os.environ.get("BS1_SAVE_LIMIT", "512")))
         r["record_kib"], r["record_left_out"] = kib, left_out
         r["ok"] = True
+    except Unreadable as e:
+        r["why"] = str(e)
+        r.setdefault("unreadable", 1)
     except Failed as e:
         r["why"] = str(e)
+    except PermissionError as e:
+        r["why"] = "can't read it: %s" % e
+        r["unreadable"] = 1
     except OSError as e:
         r["why"] = "can't read it: %s" % e
     return r
@@ -379,9 +430,22 @@ def w_inspect(top, pairs):
         if not sep:
             raise Failed("inspect wants RUN=SERIAL, not %s" % p)
         runs.append(inspect_run(top, run, serial))
-    kp = os.path.join(top, "keys", "disk-passphrase")
-    out({"runs": runs, "disk_passphrase": os.path.isfile(kp) and os.path.getsize(kp) > 0})
+    out({"runs": runs, "disk_passphrase": passphrase_state(top), "user": whoami()})
     return 0
+
+
+def passphrase_state(top):
+    """keys/disk-passphrase: present, absent, or unreadable (keys/ is root's 0700 on mybig512)."""
+    kd = os.path.join(top, "keys")
+    kp = os.path.join(kd, "disk-passphrase")
+    if os.path.isdir(kd) and not os.access(kd, os.R_OK | os.X_OK):
+        return "unreadable"
+    try:
+        if os.path.getsize(kp) == 0 or not os.path.isfile(kp):
+            return "absent"
+    except OSError:
+        return "absent"
+    return "present" if os.access(kp, os.R_OK) else "unreadable"
 
 
 def w_probe(top, run, url):

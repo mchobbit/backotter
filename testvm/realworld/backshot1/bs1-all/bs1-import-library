@@ -5,7 +5,7 @@ BackShot1's REST store, and each run's record made on this controller, so
 every lane restores them over the network.
 
     bs1-import-library [--rows FILE] [--only ROW|RUN...] [--source HOST:DIR]
-                       [--rest URL] [--rest-password FILE]
+                       [--rest URL] [--rest-password FILE] [--sudo auto|yes|no]
                        [--check none|structure|read-data] [--rustic PATH] [--dry-run]
 
 Which runs: rows.json's rows of kind library with import copy (--only: those
@@ -15,6 +15,19 @@ to write), by rest-upload, which this sends on ssh's standard input with the
 REST login's password after it: nothing is written on the source host, and
 the password is in no argument.  The repository arrives byte for byte (same
 config, keys and packs: the same password and snapshot ids).
+
+The source by default is mybig512 itself, mounted read-only on Chopin
+(m@chopin.local:/mnt/mybig512/backshot1).  Its keys/ (0700) and every
+runs/RUN/repo-password (0600) are root's, so --sudo auto (the default) runs
+rest-upload, and the passphrase's read, under `sudo -n` on the source host
+when the first inspect (as the ssh user) finds a file it can't read and
+`sudo -n true` works there; --sudo yes: always, no: never (the runs it
+can't read fail at the source's checks).  sudo there only reads.
+
+The controller may be any machine with ssh to the source: Bigfoot
+(linux-og, BackShot1All's controller since 2026-12-14) or the Mac.  On
+Bigfoot the copy still goes Chopin -> Bigfoot's REST server over HTTP; the
+records and the passphrase land in Bigfoot's own BS1_RUNS_DIR and BS1_KEYS.
 
 Per run, a failure refusing that run only:
   1. the source's checks (rest-upload inspect);
@@ -63,9 +76,10 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 BS1 = os.path.dirname(HERE)
 RUN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 REST_RE = re.compile(r"^rest:https?://[^/@:]+@[^/@\s]+/\S*[^/\s]$")
-DEFAULT_SOURCE = "m@chopin.local:/bkoscratch/mybig512-20261206/tree/backshot1"
+DEFAULT_SOURCE = "m@chopin.local:/mnt/mybig512/backshot1"
 DEFAULT_RUSTIC = "~/backotter-work/bko-bin/linux/rustic-bko"
 CHECKS = ("none", "structure", "read-data")
+SUDO = ("auto", "yes", "no")
 LEFT_OUT = "backshot1-left-out"
 META = "bs1all-import.json"
 # The fields of META that say what was copied and verified: a record whose
@@ -117,6 +131,7 @@ class Source:
         if not sep or not host or not d.startswith("/") or host.startswith("-"):
             raise Usage("--source is HOST:/ABSOLUTE/DIR, not %s" % spec)
         self.host, self.dir = host, d.rstrip("/") or "/"
+        self.sudo = False       # rest-upload and cat under `sudo -n` there
         with open(os.path.join(HERE, "rest-upload"), "rb") as f:
             self.script = f.read()
 
@@ -128,7 +143,15 @@ class Source:
         return b"%d\n" % len(self.script) + self.script + (pw or "").encode("ascii") + b"\n"
 
     def cmd(self, word, *args):
-        return " ".join(["python3", "-c", shlex.quote(BOOT), word] + [shlex.quote(a) for a in args])
+        # ~/ is the ssh user's home, also under sudo: the login shell expands
+        # $HOME before sudo runs.
+        q = ['"$HOME"/' + shlex.quote(a[2:]) if a.startswith("~/") else shlex.quote(a) for a in args]
+        return " ".join((["sudo", "-n"] if self.sudo else []) + ["python3", "-c", shlex.quote(BOOT), word] + q)
+
+    def can_sudo(self):
+        r = subprocess.run(self.argv("sudo -n true"), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+        return r.returncode == 0
 
     def call(self, word, *args, pw=None):
         """(exit, JSON) of rest-upload WORD ARGS on the source host; ssh's own failure: (255, None)."""
@@ -141,7 +164,7 @@ class Source:
 
     def cat(self, rel):
         """The bytes of DIR/REL, or None."""
-        r = subprocess.run(self.argv("cat -- " + shlex.quote(self.dir + "/" + rel)),
+        r = subprocess.run(self.argv(("sudo -n " if self.sudo else "") + "cat -- " + shlex.quote(self.dir + "/" + rel)),
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         return r.stdout if r.returncode == 0 else None
 
@@ -296,6 +319,9 @@ class Importer:
         if not re.match(r"^[1-9][0-9]*$", self.limit):
             raise Usage("BS1_SAVE_LIMIT is MiB, not \"%s\"" % self.limit)
         self.pw = None
+        self.kp_state = None
+        if a.sudo == "yes":
+            self.src.sudo = True
         try:
             with open(os.path.expanduser(a.rest_password), "rb") as f:
                 pw = f.read().rstrip(b"\r\n")
@@ -317,6 +343,9 @@ class Importer:
         dest = os.path.join(self.keys, "mybig512-disk-passphrase")
         got = self.src.cat("keys/disk-passphrase")
         if not got:
+            if self.kp_state == "unreadable" and not self.src.sudo:
+                return "unreadable", ("the source's keys/disk-passphrase isn't readable by %s's user (keys/ is root's) "
+                                      "and sudo -n isn't used there (mybig512-label rows need it)" % self.src.host)
             return "missing", "the source has no keys/disk-passphrase (mybig512-label rows need it)"
         try:
             with open(dest, "rb") as f:
@@ -338,6 +367,21 @@ class Importer:
             os.unlink(tmp)
             raise
         return "copied", None
+
+    def inspect(self, pairs):
+        """(None, rest-upload inspect's answer), or (exit code, None) after saying why."""
+        st, got = self.src.call("inspect", self.src.dir, *pairs)
+        how = " (through sudo -n)" if self.src.sudo else ""
+        if st == 255 or got is None:
+            say("can't reach the source %s%s (exit %d)" % (self.src.host, how, st))
+            return EX_UNREACH, None
+        if st == R_UNREACH:
+            say("the source %s:%s: %s" % (self.src.host, self.src.dir, got.get("error")))
+            return EX_UNREACH, None
+        if st != 0:
+            say("the source's checks failed%s (exit %d)" % (how, st))
+            return EX_FAIL, None
+        return None, got
 
     def record_state(self, serial, run):
         d = self.saved(serial, run)
@@ -464,16 +508,22 @@ class Importer:
                 return EX_FAIL
         # The source.
         pairs = ["%s=%s" % (r["run"], r.get("origin_serial") or "") for r in rows]
-        st, got = self.src.call("inspect", self.src.dir, *pairs)
-        if st == 255 or got is None:
-            say("can't reach the source %s (exit %d)" % (self.src.host, st))
-            return EX_UNREACH
-        if st == R_UNREACH:
-            say("the source %s:%s: %s" % (self.src.host, self.src.dir, got.get("error")))
-            return EX_UNREACH
-        if st != 0:
-            say("the source's checks failed (exit %d)" % st)
-            return EX_FAIL
+        bad, got = self.inspect(pairs)
+        if bad is not None:
+            return bad
+        if self.a.sudo == "auto" and not self.src.sudo and \
+                (any(i.get("unreadable") for i in got.get("runs", [])) or got.get("disk_passphrase") == "unreadable"):
+            if self.src.can_sudo():
+                say("the source's root-only files (keys/, runs' repo-password) aren't %s's: read through sudo -n on %s"
+                    % (got.get("user", "the ssh user"), self.src.host))
+                self.src.sudo = True
+                bad, got = self.inspect(pairs)
+                if bad is not None:
+                    return bad
+            else:
+                say("some of the source's files aren't readable by %s on %s, and sudo -n is refused there: "
+                    "those runs fail" % (got.get("user", "the ssh user"), self.src.host))
+        self.kp_state = got.get("disk_passphrase")
         infos = {i["run"]: i for i in got.get("runs", [])}
         # The store.
         store = "not read: no %s" % self.a.rest_password
@@ -494,7 +544,7 @@ class Importer:
         if dry:
             failed = self.dry(rows, infos, store)
             print("SUMMARY-PASSPHRASE %s" % pstate)
-            return EX_FAIL if failed or pstate in ("differs", "missing") else 0
+            return EX_FAIL if failed or pstate in ("differs", "missing", "unreadable") else 0
         done = 0
         for r in rows:
             try:
@@ -508,7 +558,7 @@ class Importer:
                 print("IMPORT %s FAIL internal: %s: %s" % (r["run"], type(e).__name__, e), flush=True)
                 failed += 1
         print("SUMMARY done=%d failed=%d passphrase=%s" % (done, failed, pstate), flush=True)
-        return EX_FAIL if failed or pstate == "missing" else 0
+        return EX_FAIL if failed or pstate in ("missing", "unreadable") else 0
 
     def dry(self, rows, infos, store):
         found = missing = refused = 0
@@ -562,6 +612,7 @@ def main(argv):
     ap.add_argument("--rest", default=None)
     ap.add_argument("--rest-password", default=None)
     ap.add_argument("--check", choices=CHECKS, default="structure")
+    ap.add_argument("--sudo", choices=SUDO, default="auto")
     ap.add_argument("--rustic", default=DEFAULT_RUSTIC)
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)

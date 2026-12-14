@@ -38,6 +38,7 @@ mod truenas;
 mod tuxedo;
 mod ubuntu_core;
 mod ugrd;
+mod ultramarine;
 mod zfsbootmenu;
 
 const MIB: usize = 1 << 20;

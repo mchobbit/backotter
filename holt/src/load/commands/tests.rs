@@ -5785,12 +5785,14 @@ fn ubuntu_grub_fallback_when_the_directory_is_anothers() {
             "{n}"
         );
         assert!(p.is_empty(), "{p}");
-        let (_, p) = kept(&j, file, &["--reformat", "/=xfs"]);
-        assert_eq!(
-            p.contains("is a copy of EFI/debian's GRUB, not renewed"),
-            fb == deb_grub,
-            "{p}"
+        // Debian's GRUB doesn't read the filesystem made again: said, not
+        // refused.
+        let (n, p) = kept(&j, file, &["--reformat", "/=xfs"]);
+        assert!(
+            n.contains("is a copy of EFI/debian's loader, not renewed"),
+            "{n}"
         );
+        assert!(!p.contains("fallback"), "{p}");
     }
     // Ubuntu's own, and nobody's for certain: the command as ever.
     for fb in [r#", "same_as": "EFI/ubuntu/shimx64.efi""#, ""] {
@@ -5816,6 +5818,121 @@ fn ubuntu_grub_fallback_when_the_directory_is_anothers() {
     let b = built_from(&with_esp_files("elementary8", &custom, false), &[]);
     let bt = text(b.stage(Stage::Boot));
     assert!(bt.contains(&format!("\n{install}\n")), "{bt}");
+}
+
+/// A system can have two directories, the installer's and the one
+/// grub-install makes of GRUB_DISTRIBUTOR (elementary's EFI/ubuntu and
+/// EFI/elementary, Linux Lite's EFI/Linux_Lite and EFI/linux): a fallback
+/// that is a copy of either's loader isn't positively another system's, so
+/// grub-install is run as ever, and renews it.  With no boot entry the note
+/// and the --reformat problem say "overwritten", as before 61892bc6.  A
+/// third directory's is still kept.
+#[test]
+fn ubuntu_grub_fallback_of_the_systems_second_directory() {
+    let files = |dirs: [&str; 2], fb: &str| {
+        let d = |d: &str| {
+            format!(r#"{{"path": "EFI/{d}/grubx64.efi"}}, {{"path": "EFI/{d}/shimx64.efi"}}"#)
+        };
+        format!(
+            r#"[{{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/{fb}"}}, {}, {}, {}]"#,
+            d("debian"),
+            d(dirs[0]),
+            d(dirs[1])
+        )
+    };
+    // The plan of J, GRUB written to EFI/ID: whether the fallback is kept;
+    // the notes; the problems.
+    let plan = |j: &str, id: &str, extra: &[&str]| {
+        let b = built_from(j, extra);
+        let bt = text(b.stage(Stage::Boot));
+        let kept = bt.contains("--no-extra-removable");
+        let install = format!(
+            "chroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id={id} --no-nvram\n"
+        );
+        assert_eq!(bt.contains(&format!("\n{install}")), !kept, "{bt}");
+        assert!(bt.contains(&format!("--bootloader-id={id} ")), "{bt}");
+        (kept, b.notes.join("\n"), b.problems.join("\n"))
+    };
+    let elementary = ["elementary", "ubuntu"];
+    let lite = ["Linux_Lite", "linux"];
+    // Linux Lite's GRUB_DISTRIBUTOR; its os-release ID is ubuntu.
+    let lites = |j: String| {
+        let mut v = crate::json::parse(&j).unwrap();
+        *at_mut(
+            &mut v,
+            &["boot", "grub", "default_grub", "GRUB_DISTRIBUTOR"],
+        ) = Value::Str("Linux Lite".into());
+        v.compact()
+    };
+    let reformat: &[&str] = &["--reformat", "/=xfs"];
+    // With a boot entry (EFI/ubuntu's): nothing to say.
+    for fb in ["elementary/shimx64.efi", "elementary/grubx64.efi"] {
+        let j = with_esp_files("elementary8", &files(elementary, fb), true);
+        for extra in [&[][..], &["--no-nvram"], reformat] {
+            let (kept, n, p) = plan(&j, "ubuntu", extra);
+            assert!(!kept, "{fb}");
+            assert!(
+                !n.contains("booting fallback") && !n.contains("another system's, left"),
+                "{n}"
+            );
+            assert!(!p.contains("fallback"), "{p}");
+        }
+    }
+    // With none: GRUB to the one its name says.
+    for (j, id, other) in [
+        (
+            with_esp_files(
+                "elementary8",
+                &files(elementary, "ubuntu/grubx64.efi"),
+                false,
+            ),
+            "elementary",
+            "ubuntu",
+        ),
+        (
+            lites(with_esp_files(
+                "ubuntu24-uefi",
+                &files(lite, "linux/grubx64.efi"),
+                false,
+            )),
+            "Linux_Lite",
+            "linux",
+        ),
+    ] {
+        let said = format!(
+            "is a copy of EFI/{other}'s loader, and is overwritten: GRUB is written to EFI/{id}, "
+        );
+        let (kept, n, p) = plan(&j, id, &[]);
+        assert!(!kept && n.contains(&said) && p.is_empty(), "{n}\n{p}");
+        assert!(!n.contains("not renewed"), "{n}");
+        let (kept, n, p) = plan(&j, id, reformat);
+        assert!(!kept && n.contains(&said), "{n}");
+        assert!(
+            p.contains(&format!("--reformat: the booting fallback EFI/BOOT/BOOTX64.EFI is a copy of EFI/{other}'s GRUB, which this system's grub-install (Ubuntu's) overwrites")),
+            "{p}"
+        );
+    }
+    // Debian's, beside both: kept.
+    for (j, id) in [
+        (
+            with_esp_files(
+                "elementary8",
+                &files(elementary, "debian/shimx64.efi"),
+                true,
+            ),
+            "ubuntu",
+        ),
+        (
+            lites(with_esp_files(
+                "ubuntu24-uefi",
+                &files(lite, "debian/shimx64.efi"),
+                false,
+            )),
+            "Linux_Lite",
+        ),
+    ] {
+        assert!(plan(&j, id, &[]).0, "{id}");
+    }
 }
 
 /// With no version of GRUB's package in the dump, the os-release ID says

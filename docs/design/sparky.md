@@ -809,7 +809,8 @@ fsmeta/judge comparison.
       fallback, with a boot entry (the usual dual boot) or without.
       `others_fallback()` says it is another's only when the dump's ESP
       inventory does: the fallback is a byte copy of no shim or GRUB in
-      `EFI/<id>`, and of an EFI binary in another directory under `EFI/`
+      `EFI/<id>` or another directory by one of this system's names, and
+      of an EFI binary in some other directory under `EFI/`
       (`EFI/debian`, `EFI/fedora`, `EFI/systemd`, Windows's
       `EFI/Microsoft/Boot/bootmgfw.efi`). Then the step is
       `chroot T sh -c GRUB_KEEP_FALLBACK sh grub-install ...`, which gives
@@ -819,9 +820,10 @@ fsmeta/judge comparison.
       grub2-common's version (`grub_install_is_ubuntus()`; the os-release
       ID when the dump has none); Debian's and all others' commands are
       unchanged. The rest is as it was:
-      - the system's own fallback (a copy of `EFI/<id>`'s shim or GRUB,
-        also when another directory holds the same signed shim): plain
-        `grub-install`, which renews it;
+      - the system's own fallback (a copy of the shim or GRUB in
+        `EFI/<id>` or a second directory by one of its names, below;
+        also when another system's directory holds the same signed shim):
+        plain `grub-install`, which renews it;
       - a copy of nothing found, so nobody's for certain (an old shim of
         the system's own, after an update): plain `grub-install`, which
         overwrites it, and the plan does not say so;
@@ -832,7 +834,7 @@ fsmeta/judge comparison.
       system's: Ubuntu started from Debian's GRUB menu (`BootCurrent` is
       Debian's entry), or elementary beside Debian with no entry and
       Debian's fallback (S4 below). So whose the fallback is goes by
-      `own_efi_dir()`: `<id>` when it is one of this system's names
+      `own_efi_dirs()`: `<id>` when it is one of this system's names
       (Calamares's label, the os-release ID, `GRUB_DISTRIBUTOR`'s first
       word, `ubuntu` for Mint and elementary), else the directory of one
       of those names, when the ESP has it with a shim or GRUB; else
@@ -844,9 +846,25 @@ fsmeta/judge comparison.
       beside another Ubuntu's `EFI/ubuntu` with another shim, has its own
       fallback taken for another's: left as restored, and the note.
 
+      A system can also have two directories: the installer's, and the one
+      grub-install makes of `GRUB_DISTRIBUTOR` when it is run without
+      `--bootloader-id` (elementary's `EFI/ubuntu` and `EFI/elementary`,
+      Linux Lite's `EFI/Linux_Lite` and `EFI/linux`). So a copy of the
+      shim or GRUB in any directory by one of its names is not positively
+      another system's: plain `grub-install`, which renews it. The cost:
+      elementary, or Linux Lite (whose os-release ID is `ubuntu`), in a
+      directory of its own beside a real Ubuntu whose loader is the
+      fallback still overwrites it, as before; with no boot entry the
+      plan says so (the note "... and is overwritten", and the
+      `--reformat` problem for a GRUB copy, both as before).
+
       The note and the `--reformat` problem above are Debian's, word for
-      word ("not renewed"), also here; with a boot entry there is neither,
-      and the step's own comment in the plan says what is kept and why.
+      word ("not renewed"), for a fallback that is kept; with a boot entry
+      there is neither, and the step's own comment in the plan says what
+      is kept and why. The problem is not raised where `<id>` is the
+      other system's directory and the fallback a copy of its GRUB
+      (elementary beside Debian, no entry): it was not before, and that
+      GRUB does not read the filesystem made again; the notes say it.
       With a boot entry and `--no-nvram` a note says that no entry is
       made and the fallback is the other system's, so the firmware does
       not start this one by itself (before the change Ubuntu's loader was

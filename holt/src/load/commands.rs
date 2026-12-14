@@ -8387,16 +8387,19 @@ impl Builder<'_> {
                 // that is this system's, or a copy of nothing found, is
                 // written as ever.  This system's directory (OWN) is ID, or
                 // the one its name says when ID, which a boot entry or the
-                // fallback gave, is another (`own_efi_dir`).
-                let own = if self.grub_install_is_ubuntus() {
-                    self.own_efi_dir(&id)
+                // fallback gave, is another; any other directory by one of
+                // its names may be its own too, so a copy of a loader there
+                // is not positively another's (`own_efi_dirs`).
+                let owns = if self.grub_install_is_ubuntus() {
+                    self.own_efi_dirs(&id)
                 } else {
-                    id.clone()
+                    vec![id.clone()]
                 };
+                let own = owns[0].clone();
                 let others = if self.opts.removable || !self.grub_install_is_ubuntus() {
                     None
                 } else {
-                    self.others_fallback(&own)
+                    self.others_fallback(&owns)
                 };
                 // Nor is another system's renewed as a copy of ID's GRUB,
                 // when ID is that system's directory.
@@ -8421,7 +8424,16 @@ impl Builder<'_> {
                 // beside a Debian) is that system's, which --reformat of
                 // this one's filesystem doesn't break, and --removable
                 // would overwrite.  Even a GRUB copy can be another
-                // system's (the open item in docs/design/sparky.md).
+                // system's (the open item in docs/design/sparky.md).  No
+                // problem for a copy of EFI/ID's own GRUB where ID is the
+                // other system's directory (OWN isn't ID): the fallback
+                // kept is that system's, and the note is enough.
+                //
+                // One that Ubuntu's grub-install writes after all, a copy
+                // of a loader in a second directory by one of this system's
+                // names, isn't left: the note and the problem say so (it
+                // may still be another system's, a real Ubuntu's EFI/ubuntu
+                // beside elementary's EFI/elementary).
                 //
                 // A fallback that is a copy of no found directory's loader
                 // (nor Windows's) is left as restored too: a source whose
@@ -8445,13 +8457,22 @@ impl Builder<'_> {
                             self.notes.push(format!("--no-nvram: no boot entry is made, and the fallback {fb} is a copy of {other}, another system's, left as restored: firmware without the source's entries starts that loader, not this system's; make an entry for EFI/{id}'s loader (efibootmgr --create --loader), or give --removable (this system's loader at the fallback path, over the other's)"));
                         }
                     }
+                    let overwritten = others.is_none() && self.grub_install_writes_fallback();
                     if let Some((other, grub_copy)) = self.unrenewed_fallback(&own) {
-                        self.notes.push(format!("the booting fallback {fb} is a copy of EFI/{other}'s loader, not renewed: GRUB is written to EFI/{id}, and with no boot entry the firmware boots the fallback as restored (on a shared ESP it can be another system's)"));
-                        if grub_copy && reformat_grub {
-                            self.problems.push(format!("--reformat: the booting fallback {fb} is a copy of EFI/{other}'s GRUB, not renewed; if it is this system's GRUB as it was, it reads /boot only as the old filesystem type and the firmware stops in grub rescue: give --removable (this system's GRUB at the fallback path, over EFI/{other}'s copy) or leave out --reformat"));
+                        self.notes.push(if overwritten {
+                            format!("the booting fallback {fb} is a copy of EFI/{other}'s loader, and is overwritten: GRUB is written to EFI/{id}, and this system's grub-install (Ubuntu's) writes EFI/{id}'s loader to the fallback path too, by default (on a shared ESP the old one can be another system's)")
+                        } else {
+                            format!("the booting fallback {fb} is a copy of EFI/{other}'s loader, not renewed: GRUB is written to EFI/{id}, and with no boot entry the firmware boots the fallback as restored (on a shared ESP it can be another system's)")
+                        });
+                        if grub_copy && reformat_grub && self.unrenewed_fallback(&id).is_some() {
+                            self.problems.push(if overwritten {
+                                format!("--reformat: the booting fallback {fb} is a copy of EFI/{other}'s GRUB, which this system's grub-install (Ubuntu's) overwrites with EFI/{id}'s loader by default: give --removable to say that it may (this system's loader at the fallback path, over EFI/{other}'s copy, then checked)")
+                            } else {
+                                format!("--reformat: the booting fallback {fb} is a copy of EFI/{other}'s GRUB, not renewed; if it is this system's GRUB as it was, it reads /boot only as the old filesystem type and the firmware stops in grub rescue: give --removable (this system's GRUB at the fallback path, over EFI/{other}'s copy) or leave out --reformat")
+                            });
                         }
                     } else if reformat_grub
-                        && (others.is_some() || !self.grub_install_writes_fallback())
+                        && !overwritten
                         && self.fallback_left_alone()
                     {
                         // Not said of a fallback Ubuntu's grub-install
@@ -10067,14 +10088,14 @@ impl Builder<'_> {
     /// The loader, as the dump's ESP inventory spells its path, of another
     /// system that the fallback loader (EFI/BOOT/BOOTX64.EFI) of GRUB's ESP
     /// (`grub_esp`, which grub-install writes) is a byte copy of: an EFI
-    /// binary in a directory under EFI/ other than BOOT and ID
-    /// (EFI/debian's shim, Windows's EFI/Microsoft/Boot/bootmgfw.efi).
-    /// None when the fallback is (also) a copy of a shim or GRUB in EFI/ID,
-    /// this system's own (`own_efi_dir`); when it is a copy of nothing
+    /// binary in a directory under EFI/ other than BOOT and OWNS, this
+    /// system's (`own_efi_dirs`): EFI/debian's shim, Windows's
+    /// EFI/Microsoft/Boot/bootmgfw.efi.  None when the fallback is (also) a
+    /// copy of a shim or GRUB in one of OWNS; when it is a copy of nothing
     /// found, whose is not known; and when there is none.  Boot entries
     /// don't matter: they say what the firmware tries first, not whose the
     /// fallback is.
-    fn others_fallback(&self, id: &str) -> Option<String> {
+    fn others_fallback(&self, owns: &[String]) -> Option<String> {
         let n = self.boot_names();
         let esp = self.grub_esp();
         let files = self
@@ -10091,7 +10112,7 @@ impl Builder<'_> {
                 continue;
             };
             let low = path.to_ascii_lowercase();
-            if !dir.eq_ignore_ascii_case(id) {
+            if !owns.iter().any(|o| o.eq_ignore_ascii_case(&dir)) {
                 if low.ends_with(".efi") && other.is_none() {
                     other = Some(path);
                 }
@@ -10102,18 +10123,23 @@ impl Builder<'_> {
         other
     }
 
-    /// This system's own directory under EFI/ on GRUB's ESP, to tell its
+    /// This system's own directories under EFI/ on GRUB's ESP, to tell its
     /// fallback from another system's (`others_fallback`); for a source
-    /// whose GRUB is Ubuntu's.  ID, the one GRUB is written to, unless it is
-    /// none of this system's names and the directory of one of them is there
-    /// with a shim or GRUB: then that one.  ID can be another system's: the
-    /// boot entry that started the source can be the other's, whose GRUB
-    /// menu lists this one, and with no entry the fallback's directory is
-    /// picked when no name tells (elementary's, `esp_bootloader_id`).  The
-    /// names, in its order: Calamares's label, the os-release ID,
-    /// `GRUB_DISTRIBUTOR`'s first word; and "ubuntu" for `EFI_UBUNTU_IDS`.
+    /// whose GRUB is Ubuntu's.  The first is ID, the one GRUB is written
+    /// to, unless it is none of this system's names and the directory of
+    /// one of them is there with a shim or GRUB: then that one, and ID is
+    /// not among them.  ID can be another system's: the boot entry that
+    /// started the source can be the other's, whose GRUB menu lists this
+    /// one, and with no entry the fallback's directory is picked when no
+    /// name tells (elementary's, `esp_bootloader_id`).  The names, in its
+    /// order: Calamares's label, the os-release ID, `GRUB_DISTRIBUTOR`'s
+    /// first word; and "ubuntu" for `EFI_UBUNTU_IDS`.  After it, the names
+    /// themselves, there or not: the installer's directory and the one
+    /// grub-install makes of `GRUB_DISTRIBUTOR` can differ (elementary's
+    /// EFI/ubuntu and EFI/elementary, Linux Lite's EFI/Linux_Lite and
+    /// EFI/linux), and the fallback can be a copy of either's loader.
     /// Where GRUB is written doesn't depend on it.
-    fn own_efi_dir(&self, id: &str) -> String {
+    fn own_efi_dirs(&self, id: &str) -> Vec<String> {
         let os = self.layout.str_at(&["os", "id"]);
         let distributor = self
             .layout
@@ -10134,7 +10160,7 @@ impl Builder<'_> {
         .flatten()
         .collect();
         if names.iter().any(|n| n.eq_ignore_ascii_case(id)) {
-            return id.to_string();
+            return std::iter::once(id.to_string()).chain(names).collect();
         }
         let n = self.boot_names();
         let (shim, grub) = (format!("/{}", n.shim), format!("/{}", n.grub));
@@ -10149,11 +10175,14 @@ impl Builder<'_> {
             })
             .filter_map(|p| efi_dir_of(&p))
             .collect();
-        names
+        let own = names
             .iter()
             .find_map(|n| dirs.iter().find(|d| d.eq_ignore_ascii_case(n)))
-            .cloned()
-            .unwrap_or_else(|| id.to_string())
+            .cloned();
+        match own {
+            Some(d) => std::iter::once(d).chain(names).collect(),
+            None => vec![id.to_string()],
+        }
     }
 
     /// Ubuntu's grub-install (`a`, its argv: chroot T grub-install ...
@@ -10804,7 +10833,8 @@ impl Builder<'_> {
     /// GRUB into EFI/ID and leaves the fallback as restored, since on a
     /// shared ESP it can be another system's (docs/design/sparky.md).
     /// Ubuntu's grub-install, which would overwrite it, is told not to
-    /// (`others_fallback`, which finds it too).
+    /// (`others_fallback`, which finds it too), but for a copy of a loader
+    /// in another directory by one of this system's names (`own_efi_dirs`).
     fn unrenewed_fallback(&self, id: &str) -> Option<(String, bool)> {
         if self.entry_bootloader_id().is_some() {
             return None;

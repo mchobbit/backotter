@@ -1005,9 +1005,11 @@ unit tests and scenarios.
       one). When no entry in `BootOrder` names O (those outside it are not
       made again), it says what starts this system: the entry that started
       the source, made again; the fallback, where load writes it (Ubuntu's
-      grub-install by default, a copy of O's GRUB, `--removable`); or an
-      entry the user makes. No entry is added: the source's are made again
-      as before, D's included, in their order. With `--reformat` of GRUB's
+      grub-install from 2.12 by default, a copy of O's GRUB, `--removable`)
+      or leaves one that is a copy of O's shim, or that started the source
+      and is no other's copy; or an entry the user makes. No entry is
+      added: the source's are made again as before, D's included, in their
+      order. With `--reformat` of GRUB's
       filesystem, and D's menu having started the source, the note also says
       that D's loader and menu were made for the old type (a note, not a
       problem: D is another system's by its name). Peppermint's refusal when
@@ -1045,6 +1047,7 @@ unit tests and scenarios.
       `a_passed_over_entry_and_what_starts_this_system`,
       `a_passed_over_entry_that_did_not_start_the_source`,
       `a_passed_over_entry_whose_system_is_not_in_the_backup`,
+      `a_passed_over_entry_and_a_fallback_left_as_restored`,
       `removable_copies_what_the_own_directory_has`,
       `ubuntu_grub_fallback_when_the_entry_is_anothers`
       (`holt/src/load/commands/tests.rs`; the last pinned `EFI/debian`

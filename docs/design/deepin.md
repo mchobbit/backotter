@@ -1,18 +1,18 @@
 # deepin 25.3.0 on the Thinkpad: groundwork for BackShot1
 
-Status, 2026-12-14: the install-and-boot rehearsal in QEMU **PASSes** (run 6,
-`b6d24066`, on Chopin). Written: `testvm/realworld/deepin-bootstrap.sh` (the
+Status, 2026-12-14: the install-and-boot rehearsal in QEMU **PASSes** (run 7,
+`1d93435d`, on Cinqcent), its experiments included. Written: `testvm/realworld/deepin-bootstrap.sh` (the
 install), `testvm/realworld/deepin-bootstrap-qemu.sh` (its QEMU rehearsal) and
-`testvm/test2/tests/test_deepin_bootstrap.py` (its unit tests). bko-holt and
-BackShot1 are unchanged; the last section lists what they lack, so no backup
-or restore of deepin has been tried. The first install on real hardware (x13,
+`testvm/test2/tests/test_deepin_bootstrap.py` (its unit tests). Support
+in bko-holt, BackShot1, the stick's backup and the image tools is written and
+unit-tested ("The plan: full support"); no restore has passed yet. The first install on real hardware (x13,
 2026-12-13) booted but was unusable, because the script passed its caller's
 umask on to deepin's installer. The fixed script passed run 6 and then
 reinstalled x13, where both typed boots were good ("x13, reinstall" below).
 Apart from what is marked as seen in QEMU or on x13, the findings below come
 from reading the ISO's files and deepin-installer's source.
 
-The six runs, all on 2026-12-13:
+The runs, 1 to 6 on 2026-12-13, 7 on 2026-12-14:
 
 | run | commit | result |
 |---|---|---|
@@ -22,8 +22,10 @@ The six runs, all on 2026-12-13:
 | 4 | `bce6c21c` | installed, booted and unlocked; two checks failed on wrong expectations of the harness |
 | 5 | `17677e2e` | **PASS**: install (hooks 379 s), first boot and settled boot unlocked by typing (SSH at 35 s each), no failed unit on the settled boot, the untyped boot stays locked for 240 s |
 | 6 | `b6d24066` | **PASS**, with the script started under umask 077: the same boots as run 5, plus the directory modes, and dbus, NetworkManager, logind and the display manager active on both typed boots |
+| 7 | `1d93435d` | **PASS**, the extended rehearsal: a third boot past the cleanup job, the rollback entry, BackShot1's keyscript, no LUKS2 token, and the locked boot |
 
-Logs: chopin, `/bkoscratch/deepin-rehearse/r1-state` to `r6-state`.
+Logs: chopin, `/bkoscratch/deepin-rehearse/r1-state` to `r6-state`; run 7's
+on cinqcent, `/bkoscratch/deepin-rehearse/r7-state`.
 
 ## The ISO
 
@@ -305,10 +307,9 @@ Side effects the installer has on the rescue, which the script cannot avoid:
 The rehearsal (`deepin-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]`,
 default port 3013):
 
-- It is an install-and-boot rehearsal only. A BackShot1 rehearsal (backup,
-  restore, verify) of deepin needs items 1–6 and 9–12 below first: bko-holt
-  dump refuses `ID=deepin`, bs1-backup's ostree preflight needs rpm-ostree,
-  and backshot1 refuses attended and ostree cycles.
+- It installs and boots deepin, then tries four experiments on copies of the
+  disk. The BackShot1 cycle (backup, erase, restore, verify) is
+  `backshot1/bs1-qemu.py`'s, on the guest that `GUEST_OUT=DIR` leaves.
 - Run it under `cmp-run.sh --reserve 10 16` with `WEAR_TAG=deepin:rehearse`,
   on a host from `pick-host --reserve 10 16`, with WORK_DIR
   `/mnt/bko-ram/deepin-rehearse` and `DISK_DIR=/bkoscratch/deepin-rehearse`.
@@ -546,12 +547,21 @@ then checked over SSH (logs: Bigfoot, `~/backotter-work/deepin-x13-20261213/`,
   `admin deploy --auto-refresh`; lastore's units are transient and D-Bus
   started.
 
+## Seen in QEMU run 7 (2026-12-14)
+
+- **A third boot**, past the cleanup job, changes no deployment, grub.cfg or
+  file of `/boot`.
+- **The rollback entry** boots (by `grub-reboot`), "running", and the default
+  after it. The visit makes that deployment's layer and its `*-upper` and
+  `*-work` dirs, so a file comparison comes before it.
+- **Another keyscript works**: BackShot1's, at
+  `/usr/local/lib/backshot1/unlock-key`, installed through deepin's
+  `update-initramfs` wrapper, unlocks from the drive with nothing typed, and
+  asks for the passphrase without the drive.
+- **The LUKS2 token isn't needed**: without it the typed passphrase unlocks.
+
 ## Unknowns that need a run
 
-- Whether a third or later boot makes a new deployment by itself: the cleanup
-  job should above 200 MiB, and x13's `opt-upper` is 365 MB, yet it made none.
-- A boot of the rollback entry, on the source or restored.
-- A boot with a keyscript of BackShot1's, and one without the LUKS2 token.
 - A real `deepin-immutable-ctl upgrade`, and whether it keeps an
   initramfs-tools hook.
 - A real `apt-get install` on the booted system (a purge worked).

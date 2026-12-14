@@ -376,9 +376,13 @@ pub fn record_load_run(args: &[String], exit: u8, stderr: &str) {
 /// STDERR as `REDACTED` (`load::plan::text_repo_redacted`: text mode takes
 /// `--repo rest:https://user:pass@host/`, and its failure may quote the
 /// archiver's words); STDERR's before it is cut to its last 64 KiB, as a
-/// cut could leave a password's start the redaction no longer sees.
+/// cut could leave a password's start the redaction no longer sees.  An
+/// argument that is a URL is redacted whole first (`repo_redacted`, as
+/// --json's refusal reads it), as an unquoted word's redaction would stop
+/// at a space or a `"` typed in its password.
 fn load_run_record(args: &[String], exit: u8, stderr: &str, cwd: &str) -> Value {
     let red = |s: &str| load::plan::text_repo_redacted(s).into_owned();
+    let red_arg = |a: &String| red(&load::plan::repo_redacted(a));
     let err = red(stderr);
     let err = tail_bytes(&err, 65536);
     Obj::new()
@@ -388,7 +392,7 @@ fn load_run_record(args: &[String], exit: u8, stderr: &str, cwd: &str) -> Value 
         .set("cwd", cwd)
         .set(
             "args",
-            Value::Arr(args.iter().map(|a| Value::Str(red(a))).collect()),
+            Value::Arr(args.iter().map(|a| Value::Str(red_arg(a))).collect()),
         )
         .set("exit", u64::from(exit))
         .set("stderr", err)
@@ -2294,6 +2298,29 @@ mod tests {
         let v = load_run_record(&args, 1, &long, "/root");
         let err = v.get("stderr").and_then(Value::as_str).unwrap();
         assert!(!err.contains("s3cret") && err.len() <= 65536, "{}", &err[..80]);
+    }
+
+    /// A password typed with a space or a `"` in it: the argument still
+    /// recorded with it `REDACTED` (as before ext-audit 006's redaction of
+    /// text mode's record, --json's was `repo_redacted`), and the plan's
+    /// shell-quoted command and Go's quoting of the URL in the error output
+    /// alike.
+    #[test]
+    fn a_load_run_record_redacts_passwords_with_spaces_and_quotes() {
+        for pw in ["s3 cret", "s3\"cret", "s3'cret x"] {
+            let repo = format!("rest:https://zelda:{pw}@nas/r");
+            let args = s(&["l.json", "--repo", &repo, "--json"]);
+            let said = format!(
+                "rustic-bko --repository {} restore latest /mnt/bko-target\nFatal: parse {:?}: net/url: invalid userinfo\n",
+                load::shell_quote(&repo),
+                repo.strip_prefix("rest:").unwrap()
+            );
+            let v = load_run_record(&args, 1, &said, "/root");
+            let text = v.pretty();
+            assert!(!text.contains("cret"), "{pw:?}: {text}");
+            assert_eq!(v.arr_at(&["args"])[2].as_str(), Some("rest:https://zelda:REDACTED@nas/r"));
+            assert_eq!(text.matches("zelda:REDACTED@nas").count(), 3, "{text}");
+        }
     }
 
     #[test]

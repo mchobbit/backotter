@@ -1734,7 +1734,11 @@ in the environment, in a document or in an event.  Only their paths do.
    snapshot-layout, a `--stderr` or `--attach` file's last 16 MiB), the
    line it splits is dropped, as its rest is no URL a redaction knows;
    every `--json` line gets the same redaction once more
-   (`jsonout::line`).  The plan text mode prints still shows `--repo` as
+   (`jsonout::line`).  A quoted URL (`{:?}`'s and Go's `"..."`, a
+   shell's `'...'`, a JSON string of either) ends at its closing quote,
+   so a password typed with a space or a quote in it is redacted whole;
+   an argument that is a URL is redacted whole in `last-load.json`.
+   The plan text mode prints still shows `--repo` as
    given: it is the user's own command line, to run by hand.
 10. **Core dumps:** under `--json` bko-holt sets `RLIMIT_CORE` to 0 for
     itself and its children (cryptsetup and the archiver hold keys), and

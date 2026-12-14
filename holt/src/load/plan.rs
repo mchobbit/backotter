@@ -685,8 +685,11 @@ pub fn repo_redacted(repo: &str) -> String {
 /// `repo_redacted`'s rule for each `SCHEME://`, not only the first (a
 /// load.log line, a command as `Cmd::shell` writes it, an archiver's
 /// stderr: ext-audit 006).  In text a URL's authority ends at its first
-/// `/`, white space or `"` (`{:?}`'s quote), none of which restic's URL
-/// parser takes in a password.  TEXT with no such URL is given back as it
+/// `/`, and, as `url_authority_end` says, at its closing quote when the
+/// URL's word opens with one (`{:?}`'s and Go's `%q`'s `"`, a shell's
+/// `'`), else at white space or `"`: a password typed with a space or a
+/// quote in it (rustic-bko takes one, percent-encoding it) is redacted
+/// whole where it is quoted.  TEXT with no such URL is given back as it
 /// is.
 pub fn text_repo_redacted(text: &str) -> std::borrow::Cow<'_, str> {
     let mut out = String::new();
@@ -697,9 +700,7 @@ pub fn text_repo_redacted(text: &str) -> std::borrow::Cow<'_, str> {
     while let Some(i) = text[at..].find("://") {
         let start = at + i + 3;
         let rest = &text[start..];
-        let end = rest
-            .find(|c: char| c == '/' || c == '"' || c.is_whitespace())
-            .unwrap_or(rest.len());
+        let end = url_authority_end(text, at, at + i, start) - start;
         let userinfo = rest[..end].rsplit_once('@').map(|(u, _)| u);
         if let Some((userinfo, user)) =
             userinfo.and_then(|u| u.split_once(':').map(|(user, _)| (u, user)))
@@ -709,13 +710,61 @@ pub fn text_repo_redacted(text: &str) -> std::borrow::Cow<'_, str> {
             out.push_str("REDACTED");
             done = start + userinfo.len();
         }
-        at = start + end;
+        // On from this `://`: a quoted authority's span can run up to the
+        // next URL's `//`.
+        at = done.max(start);
     }
     if done == 0 {
         return std::borrow::Cow::Borrowed(text);
     }
     out.push_str(&text[done..]);
     std::borrow::Cow::Owned(out)
+}
+
+/// Where in TEXT the authority of the URL whose `://` is at SEP (its
+/// authority from START) ends, for `text_repo_redacted`.  Always at a `/`
+/// or a line's end.  Else by the quote the URL's word opens with (the
+/// nearest `"` or `'` before SEP, after FROM, the last URL's end, with no
+/// white space between):
+/// - `"`, after K backslashes (K is 1 in a JSON string's `\"`): at the
+///   first `"` after no more than K backslashes; one after more is a quote
+///   escaped inside the string (`{:?}`'s and `%q`'s `\"`, JSON's `\\\"`).
+/// - `'` (`shell_quote`): at the first `'` that doesn't begin `'\''` (in
+///   a JSON string `'\\''`), the shell's quote inside a quoted word.
+/// - none: at white space or `"`.
+fn url_authority_end(text: &str, from: usize, sep: usize, start: usize) -> usize {
+    let b = text.as_bytes();
+    let backslashes = |k: usize| b[..k].iter().rev().take_while(|&&c| c == b'\\').count();
+    let opener = text[from..sep]
+        .char_indices()
+        .map(|(i, c)| (from + i, c))
+        .rev()
+        .find(|&(_, c)| c.is_whitespace() || c == '"' || c == '\'')
+        .filter(|&(_, c)| c == '"' || c == '\'');
+    // The length of the shell's `'\''` at E (`'\\''` in a JSON string),
+    // or 0.
+    let inner_quote = |e: usize| {
+        let n = b[e + 1..].iter().take_while(|&&c| c == b'\\').count();
+        if b[e] == b'\'' && n > 0 && b[e + 1 + n..].starts_with(b"''") { n + 3 } else { 0 }
+    };
+    let mut e = start;
+    while let Some(c) = text[e..].chars().next() {
+        let end = c == '/'
+            || c == '\n'
+            || match opener {
+                Some((q, '"')) => c == '"' && backslashes(e) <= backslashes(q),
+                Some(_) => c == '\'' && inner_quote(e) == 0,
+                None => c == '"' || c.is_whitespace(),
+            };
+        if end {
+            break;
+        }
+        e += match opener {
+            Some((_, '\'')) if c == '\'' => inner_quote(e),
+            _ => c.len_utf8(),
+        };
+    }
+    e
 }
 
 /// ARGS with each that holds a repository URL's password redacted
@@ -2332,6 +2381,66 @@ mod tests {
             text_repo_redacted("no URL: u:p@h"),
             std::borrow::Cow::Borrowed(_)
         ));
+    }
+
+    /// A password typed with a space or a quote in it (rustic-bko takes
+    /// one, percent-encoding it; Go's url.Parse quotes it in its error) is
+    /// redacted whole where its URL is quoted: load.log's `{:?}` of the
+    /// arguments, `Cmd::shell`'s `'...'` (a `'` in it as `'\''`), Go's
+    /// `%q`, a JSON string of any of them.  A quoted URL's span ends at its
+    /// closing quote, not at an escaped one, and the next URL is still
+    /// seen.  Unquoted, a URL still ends at white space.
+    #[test]
+    fn text_repo_redacted_quoted_urls() {
+        for (t, want) in [
+            (
+                "==== bko-holt load 1.0 [\"l.json\", \"--repo\", \"rest:https://u:pa ss@h/r\"]",
+                "==== bko-holt load 1.0 [\"l.json\", \"--repo\", \"rest:https://u:REDACTED@h/r\"]",
+            ),
+            (
+                "[\"--repo\", \"rest:https://u:a \\\"b\\\" c@h\", \"--commit\"]",
+                "[\"--repo\", \"rest:https://u:REDACTED@h\", \"--commit\"]",
+            ),
+            (
+                "rustic-bko --repository 'rest:https://u:it'\\''s me@h/r' restore latest /mnt",
+                "rustic-bko --repository 'rest:https://u:REDACTED@h/r' restore latest /mnt",
+            ),
+            (
+                "x '--repo=rest:https://u:p q@h' y",
+                "x '--repo=rest:https://u:REDACTED@h' y",
+            ),
+            (
+                "Fatal: parse \"https://u:pa\\\"ss w@h/r\": net/url: invalid userinfo",
+                "Fatal: parse \"https://u:REDACTED@h/r\": net/url: invalid userinfo",
+            ),
+            (
+                "{\"text\":\"parse \\\"https://u:pa\\\\\\\"ss w@h/r\\\": invalid\"}",
+                "{\"text\":\"parse \\\"https://u:REDACTED@h/r\\\": invalid\"}",
+            ),
+            (
+                "{\"text\":\"\\\"https://h:1\\\" then u@x\"}",
+                "{\"text\":\"\\\"https://h:1\\\" then u@x\"}",
+            ),
+            (
+                "\"https://h:1 and https://u:pw@x\"",
+                "\"https://h:1 and https://u:REDACTED@x\"",
+            ),
+            ("see https://h:1 u@x", "see https://h:1 u@x"),
+            ("'https://h:1\nu:v@w'", "'https://h:1\nu:v@w'"),
+        ] {
+            assert_eq!(text_repo_redacted(t), want, "{t}");
+        }
+        // The JSON lines stay JSON.
+        let v = crate::json::Obj::new()
+            .set("text", "parse \"https://u:pa\\\"ss w@h/r\": invalid; 'sftp://a:b'\\''c d@h/'")
+            .build()
+            .compact();
+        let r = text_repo_redacted(&v);
+        let back = crate::json::parse(&r).unwrap();
+        assert_eq!(
+            back.get_str("text"),
+            Some("parse \"https://u:REDACTED@h/r\": invalid; 'sftp://a:REDACTED@h/'")
+        );
     }
 
     /// OG4 cnames-2: an fstab or crypttab entry the dump marks `ambiguous`

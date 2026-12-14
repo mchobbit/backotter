@@ -1476,6 +1476,7 @@ halves I, R and B, from `os/pclinuxos`, bko-holt 0b642f72, rustic-bko
 - R (run pclinuxos-2026-20261214-142607): 237,405 files, 0 unexpected.
 - B, `--load-wipes` (run pclinuxos-2026-20261214-144756): 237,408 files, 0
   unexpected.
+- The user: a run on any testbed counts for the gate (2026-12-14).
 - One check not applicable in both: failed units (init).  The restored system
   runs from `/dev/sda3` (kernel 6.18.64-pclos1).
 

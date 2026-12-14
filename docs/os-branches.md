@@ -23,7 +23,8 @@ holds the procedure and the prompt that starts a session.
    - adversarial review of every `holt/src` change (High effort);
    - HoltTest of the OS's restore, and an fsmeta/judge comparison of
      restore output: the user approves the result;
-   - the A100 run (BackShot1), only after the user says so, on the disk
+   - a BackShot1 run on a real testbed (x13, g3 or a100: any one counts;
+     user, 2026-12-14), only after the user says so, on the disk
      serial the user confirms;
    - the row in `docs/design/bs1-all.md`, and a memory note.
 4. **Merge.** The session reports "ready to merge" with the gate's evidence.
@@ -64,7 +65,7 @@ from a copy in ~/backotter-work/<name>-wt, checking disk space first: other
 sessions share the farm. Source changes are made by High-effort Opus
 subagents (model "opus"); changes to holt/src get an adversarial review.
 Any bko-holt change that alters restore output needs my approval with the
-fsmeta/judge comparison. Ask me again before touching the A100, which many
+fsmeta/judge comparison. Ask me again before touching a testbed, which many
 sessions want, and only erase the disk with the serial I confirm. At the
 start of each work day merge origin/main into the branch (clean merges
 only). When the gate passes, update the OS's row in docs/design/bs1-all.md,

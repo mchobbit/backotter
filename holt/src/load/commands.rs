@@ -10985,6 +10985,27 @@ fn lilo_hex(h: &str) -> bool {
     (1..=8).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// The block majors a driver that asks for any gets: register_blkdev(0,
+/// ..) takes the first free one from 254 down (block/genhd.c), within
+/// devices.txt's 240-254 for local use.  `virtio_blk`'s is one, 254 under
+/// one kernel and 253 under another, as other such drivers load first.
+const DYNAMIC_BLOCK_MAJORS: std::ops::RangeInclusive<u64> = 240..=254;
+
+/// Whether lilo's `root=HEX` (glibc's makedev of the device's st_rdev where
+/// lilo ran) is the device the source's kernel numbers DEVNO
+/// (major, minor): the same minor, and the same major, or two dynamic
+/// majors (`DYNAMIC_BLOCK_MAJORS`), since lilo may have run under another
+/// kernel than the one dumped (Slackware's installer: virtio_blk 254 there,
+/// 253 under the huge kernel).  The minor is the device's place on its
+/// driver's disks (vda2 2, vdb2 18), which a renumbered major keeps.
+fn lilo_hex_is(h: &str, (ma, mi): (u64, u64)) -> bool {
+    let Some(n) = lilo_hex(h).then(|| u64::from_str_radix(h, 16).ok()).flatten() else {
+        return false;
+    };
+    let (hma, hmi) = ((n >> 8) & 0xfff, (n & 0xff) | ((n >> 12) & 0xf_ff00));
+    hmi == mi && (hma == ma || (DYNAMIC_BLOCK_MAJORS.contains(&hma) && DYNAMIC_BLOCK_MAJORS.contains(&ma)))
+}
+
 /// Whether lilo writes this root= as a device number (bsect.c's
 /// `bsect_common)`: any but `current`, /dev/mapper/..., LABEL= and UUID=,
 /// which go through as text.  Only /dev/ paths are rewritten here.
@@ -11399,20 +11420,32 @@ impl Builder<'_> {
     /// is the one lilo makes from a stock lilo.conf: one root=, lilo's
     /// `root=HEX` (bsect_common's), and no root= by name after it, as
     /// Slackware's own lilo writes it after a kernel update.  For
-    /// `lilo_root_copy`, which then adds no root= by name to its append=.
+    /// `lilo_root_copy`, which then adds no root= by name to its append=,
+    /// so the map's number alone finds /.  So HEX must be the device the
+    /// image's root= names now (`lilo_hex_is`): lilo.conf's root= changed
+    /// and lilo run again, with the dump taken before the reboot, the line
+    /// still has the old device's number, which the copy would keep.
     /// None when the dump has no command line (an older dump, or one with
-    /// no boot.cmdline), or the line has a root= by name: root= by name is
-    /// added as before.
+    /// no boot.cmdline), the line has a root= by name, or HEX can't be
+    /// checked against the dump's devno or isn't that device: root= by name
+    /// is added as before.
     fn lilo_stock_image(&self) -> Option<&Value> {
         let roots: Vec<&str> = self
             .cmdline_words()
             .into_iter()
             .filter_map(|w| w.strip_prefix("root="))
             .collect();
-        match roots.as_slice() {
-            [h] if lilo_hex(h) => self.lilo_booted(),
-            _ => None,
-        }
+        let [h] = roots.as_slice() else {
+            return None;
+        };
+        let image = self.lilo_booted()?;
+        let root = s(image, "root").or_else(|| self.layout.str_at(&["boot", "lilo", "root"]).map(str::to_string))?;
+        let root = root.trim();
+        (kernel_dev_path(root) && lilo_numbers_root(root))
+            .then(|| self.source_devno(root))
+            .flatten()
+            .filter(|&d| lilo_hex_is(h, d))
+            .map(|_| image)
     }
 
     /// The device number the source's /boot/map has for lilo.conf's root=
@@ -11442,6 +11475,15 @@ impl Builder<'_> {
                 return Some(format!("0x{}", h.to_ascii_lowercase()));
             }
         }
+        let (ma, mi) = self.source_devno(p)?;
+        // glibc's makedev, as lilo's int st_rdev holds it.
+        (ma <= 0xfff && mi <= 0xf_ffff)
+            .then(|| format!("0x{:x}", ((mi & 0xf_ff00) << 12) | (ma << 8) | (mi & 0xff)))
+    }
+
+    /// The major:minor the source's kernel gave source device P (a kernel
+    /// name), from the dump's devno; None when the dump has none for it.
+    fn source_devno(&self, p: &str) -> Option<(u64, u64)> {
         let src = self
             .names
             .src_of_path(&md_name(p))
@@ -11461,10 +11503,7 @@ impl Builder<'_> {
             .find(|d| s(d, "name").as_deref() == Some(src.as_str()))
             .and_then(|d| s(d, "devno"))?;
         let (ma, mi) = devno.split_once(':')?;
-        let (ma, mi): (u64, u64) = (ma.parse().ok()?, mi.parse().ok()?);
-        // glibc's makedev, as lilo's int st_rdev holds it.
-        (ma <= 0xfff && mi <= 0xf_ffff)
-            .then(|| format!("0x{:x}", ((mi & 0xf_ff00) << 12) | (ma << 8) | (mi & 0xff)))
+        Some((ma.parse().ok()?, mi.parse().ok()?))
     }
 
     /// Whether source device P (a kernel name) is the name its target has

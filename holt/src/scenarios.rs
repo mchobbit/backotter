@@ -10777,6 +10777,24 @@ fn slackware15_guest() {
         .map(Cmd::shell)
         .collect();
     assert!(bt.contains("\n  root=\"0xfe02\"\n  label=\"Linux\"\n  read-only\n  append=\" vt.default_utf8=0 root=/dev/vda2\"\nEOF\n"), "{bt}");
+    // A line whose number isn't the device lilo.conf's root= names now
+    // (root= moved and lilo run again, the dump taken before the reboot:
+    // another minor, or a fixed major that isn't the dump's): root= by
+    // name, as the source's next boot would find / by lilo.conf's root=.
+    for line in [
+        "BOOT_IMAGE=Linux ro root=fe01 vt.default_utf8=0\n",
+        "BOOT_IMAGE=Linux ro root=802 vt.default_utf8=0\n",
+    ] {
+        t.file("/proc/cmdline", line);
+        let bt: String = slackware_plan(&t, "vdb", &[])
+            .1
+            .stage(Stage::Boot)
+            .iter()
+            .map(Cmd::shell)
+            .collect();
+        assert!(bt.contains("\n  label=\"Linux\"\n  read-only\n  append=\" vt.default_utf8=0 root=/dev/vda2\"\nEOF\n"), "{line}: {bt}");
+        assert!(!bt.contains("where the source's command line has none"), "{line}: {bt}");
+    }
     assert!(
         !b.stage(Stage::Boot)
             .iter()

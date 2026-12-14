@@ -361,12 +361,18 @@ Settled on the guests, 2026-11-14 to 2026-11-18:
   and `make_backup` writes nothing to a 1:3 device).  Since 2026-12-14 the
   copy adds no `root=/dev/vda2` to the append= of the image the source
   booted when the source's command line is the one lilo makes from a stock
-  lilo.conf (one root=, lilo's `root=HEX`, none by name) and that image's
-  root= has the source's number: the map then gives the restored kernel
-  the source's line byte for byte.  Every other image, a source whose line
-  has a root= by name too (the guests' bootstrap run above, or a map an
-  earlier load wrote), an image with no number for its root=, and a dump
-  with no command line (boot.cmdline) still get root= by name.  HoltTest2
+  lilo.conf (one root=, lilo's `root=HEX`, none by name), HEX is the
+  device that image's root= names (the dump's devno for it: the same
+  minor, and the same major or two dynamic ones, 240-254, as virtio_blk's
+  254 where the installer ran lilo and 253 under the huge kernel), and
+  that root= has the source's number: the map then gives the restored
+  kernel the source's line byte for byte.  Every other image, a source
+  whose line has a root= by name too (the guests' bootstrap run above, or
+  a map an earlier load wrote), a HEX that isn't that device or can't be
+  checked (lilo.conf's root= moved and lilo run again before the dump,
+  with no reboot: the line names the old device), an image with no number
+  for its root=, and a dump with no command line (boot.cmdline) still get
+  root= by name.  HoltTest2
   t2h-20261214T1426-4f5b: the guest update of 2026-12-14 ran slackpkg's
   lilo in slackware15 (kernel 5.15.227), which wrote the stock line
   `root=fd02` with no root= by name, and the restored line had

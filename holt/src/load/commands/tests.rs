@@ -7485,6 +7485,30 @@ fn lilo_root_copy_stock_image() {
     assert!(c.added.is_empty() && c.unnamed.is_empty() && c.numbered == ["Linux's root=/dev/vda2 as 0xfd02"], "{c:?}");
 }
 
+/// `lilo_hex_is`: lilo's root=HEX against the dump's major:minor, the
+/// minor exactly, the major exactly or both dynamic (virtio_blk's 254
+/// where Slackware's installer ran lilo, 253 under the huge kernel).
+#[test]
+fn lilo_hex_is_the_devices_number() {
+    for (h, d, want) in [
+        ("fd02", (253, 2), true),
+        ("fe02", (253, 2), true),
+        ("FD02", (253, 2), true),
+        ("802", (8, 2), true),
+        ("fd12", (253, 18), true),
+        ("11032c", (259, 300), true),
+        ("fd02", (253, 3), false),
+        ("fe01", (253, 2), false),
+        ("fd02", (8, 2), false),
+        ("802", (253, 2), false),
+        ("fd12", (253, 2), false),
+        ("/dev/vda2", (253, 2), false),
+        ("", (253, 2), false),
+    ] {
+        assert_eq!(lilo_hex_is(h, d), want, "{h} {d:?}");
+    }
+}
+
 #[test]
 fn shell_heredoc_and_hostile_targets_are_quoted() {
     let mut c = Cmd::new(&["sfdisk", "/dev/vdb"]).input("label: gpt\nEOF\nEOF_1\n".into());

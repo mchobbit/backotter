@@ -917,8 +917,15 @@ class XCheck(unittest.TestCase):
 
     def test_efibootmgr_and_ro_root(self):
         self.fake("findmnt", 'echo "ro,relatime"\n')
+        # No efibootmgr: the fakes alone on the PATH that bs1-xcheck makes
+        # itself, system directories and all, since this host may have one.
+        x, at = self.d / "bs1-xcheck", "\n# Tests only: the running system's root"
+        text = x.read_text()
+        self.assertEqual(text.count(at), 1)
+        x.write_text(text.replace(at, f"\nos.environ['PATH'] = {str(self.t / 'bin')!r}{at}"))
         r, res = self.go("efibootmgr", "ro-root")
         self.assertEqual((res["efibootmgr"][0], res["ro-root"][0]), ("FAIL", "PASS"))
+        x.write_text(text)
         self.fake("efibootmgr", "exit 0\n")
         self.fake("findmnt", 'echo "rw,relatime"\n')
         r, res = self.go("efibootmgr", "ro-root")
@@ -969,6 +976,7 @@ class XCheck(unittest.TestCase):
         (self.root / "etc/selinux/config").write_text("SELINUX=enforcing\nSELINUXTYPE=targeted\n")
         (self.root / "sys/fs/selinux").mkdir(parents=True)
         (self.root / "sys/fs/selinux/enforce").write_text("1")
+        self.fake("ausearch", "exit 1\n")      # not this host's own audit log
         self.fake("journalctl", 'cat "$T/journal"\n')
         (self.t / "journal").write_text("kernel: something\n")
         _, res = self.go("selinux")

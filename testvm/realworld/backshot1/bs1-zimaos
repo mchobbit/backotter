@@ -91,8 +91,12 @@
 # BS1_ZIMAOS_WAIT seconds; B_OK the baseline's; BootCurrent the entry
 # verify-disk saw; .etc-state's generations the baseline's (no /etc
 # rebuild); no failed unit the live record hadn't; `rauc status` the live
-# record's; drive_guard.  Prints BOOT: PASS or BOOT: FAIL: N checks; exit 1
-# on a FAIL.
+# record's, its colours and slot markers apart (rauc_same); drive_guard.
+# Prints BOOT: PASS or BOOT: FAIL: N checks; exit 1 on a FAIL.
+#
+# drive-guard, live and boot-check run on ZimaOS, which has no diff (1.8.1;
+# awk, cmp, comm, python3, sed and sort it has): nothing there may take a
+# command's silence for "no difference" without its exit status.
 #
 # The paths move for the unit tests (test_bs1_zimaos.py).
 
@@ -175,8 +179,21 @@ mark_good_wait() {
 rauc_operation() {
     busctl get-property de.pengutronix.rauc / de.pengutronix.rauc.Installer Operation 2>/dev/null | sed -n 's/^s "\(.*\)"$/\1/p'
 }
-# ota_pending: an offline update bundle waits in ZIMAOS_OTA.
-ota_pending() { [[ -d $ZIMAOS_OTA && -n $(ls -A "$ZIMAOS_OTA" 2>/dev/null) ]]; }
+# rauc_status: `rauc status`, always in the C locale: by the locale its slot
+# markers are x and o, or UTF-8 symbols.  Colour codes come with either.
+rauc_status() { LC_ALL=C rauc status 2>/dev/null; }
+# rauc_plain: stdin, `rauc status`'s text, without its colour codes, and with
+# each slot's marker (x, o, or a UTF-8 symbol) as *: the slot's state, on the
+# same line, says what the marker does.
+rauc_plain() { LC_ALL=C sed -E $'s/\033\\[[0-9;]*m//g; s/^([xo]|[^ -~]+) +\\[/* [/'; }
+# ota_pending: an offline update bundle waits in ZIMAOS_OTA, or what is in it
+# can't be told.
+ota_pending() {
+    local l
+    [[ -d $ZIMAOS_OTA ]] || return 1
+    l=$(ls -A "$ZIMAOS_OTA" 2>/dev/null) || return 0
+    [[ -n $l ]]
+}
 # key_pairs FILE: each key line's "TYPE BASE64", options before it dropped.
 key_pairs() {
     tr -d '\r' <"$1" 2>/dev/null |
@@ -186,17 +203,19 @@ key_pairs() {
 # root_has_key WANT: every key of WANT (the controller's) is in root's
 # ZIMAOS_ROOT_KEYS.
 root_has_key() {
-    local want have
+    local want have rc=0
     want=$(key_pairs "$1")
     [[ -n $want ]] || return 1
     have=$(key_pairs "$ZIMAOS_ROOT_KEYS")
-    ! grep -qvxF -f <(printf '%s\n' "${have:-////}") <<<"$want"
+    grep -qvxF -f <(printf '%s\n' "${have:-////}") <<<"$want" || rc=$?
+    # 1: no key is left over; anything above is grep's own failure.
+    [[ $rc -eq 1 ]]
 }
 # seed_missing FILE: each of the seed's three sshd settings that sshd
-# hasn't, as the seed has it; nothing when it has all three.  sshd -T's
-# effective values, as zimaos-bootstrap-qemu.sh checks them: PermitRootLogin
-# prohibit-password (sshd -T says without-password), PerSourceMaxStartups
-# none, and no PerSourcePenalties with a "kind:duration" (an sshd without the
+# hasn't, as the seed has it; nothing when it has all three, and false when
+# they can't be read (awk fails).  sshd -T's effective values, as
+# zimaos-bootstrap-qemu.sh checks them: PermitRootLogin prohibit-password
+# (sshd -T says without-password), PerSourceMaxStartups none, and no PerSourcePenalties with a "kind:duration" (an sshd without the
 # keyword has none).  Only where sshd -T fails (or says nothing): FILE's
 # first active line of each keyword before any Match block (sshd keeps the
 # first).
@@ -212,7 +231,7 @@ seed_missing() {
                 if (pms != "none") print "PerSourceMaxStartups none"
                 if (pp) print "PerSourcePenalties no"
             }'
-        return 0
+        return
     fi
     [[ -r $1 ]] || { printf '%s\n' "PermitRootLogin prohibit-password" "PerSourceMaxStartups none" "PerSourcePenalties no"; return 0; }
     awk '
@@ -233,11 +252,13 @@ boot_current() {
     efibootmgr 2>/dev/null | sed -n 's/^BootCurrent: *//p' | head -n 1
 }
 boot_next() { efibootmgr 2>/dev/null | sed -n 's/^BootNext: *//p' | head -n 1; }
-# helper_count LOG: the first-boot hostname helper's runs in LOG (0 without).
+# helper_count LOG: the first-boot hostname helper's runs in LOG (0 without);
+# nothing, and false, when LOG can't be read.
 helper_count() {
     local n
-    n=$(grep -c "$ZIMAOS_HELPER_LINE" "$1" 2>/dev/null) || true
-    echo "${n:-0}"
+    [[ -e $1 ]] || { echo 0; return 0; }
+    n=$(grep -c "$ZIMAOS_HELPER_LINE" "$1" 2>/dev/null) || [[ $? -eq 1 ]] || return 1
+    echo "$n"
 }
 
 # drive_devs: the partitions labelled BACKUP_LABEL, by node, probed anew.
@@ -392,11 +413,16 @@ storage_age() {
 # kernel's start: a minute is several times that, for a slower machine and
 # stick.
 # The service must get there within GUARD_WAIT seconds (wait-host returns as
-# soon as sshd answers), or nothing is known, which is false too.
+# soon as sshd answers), or nothing is known, which is false too.  So is a
+# ZimaOS without the tools that look for the drive: without them it would
+# seem not to be plugged in.
 GUARD_STATE=''
 drive_guard() {
     local age='' m w devs end=$((SECONDS + GUARD_WAIT + GUARD_AGE)) n seen=0
     GUARD_STATE=''
+    for w in blkid lsblk sfdisk; do
+        command -v "$w" >/dev/null || { say "!!!! no $w here: whether ZimaOS has the drive $BACKUP_LABEL isn't known"; return 1; }
+    done
     say "the drive ($BACKUP_LABEL) mustn't be mounted here: watching until $ZIMAOS_STORAGE has been active for $GUARD_AGE s"
     while :; do
         m=$(drive_mounts)
@@ -493,9 +519,9 @@ word_live() {
     [[ ${order%% *} == A ]] || why+=("another slot is pending: grubenv's ORDER is \"$order\", not A first (an update waits for its reboot)")
     op=$(rauc_operation)
     [[ $op == idle ]] || why+=("rauc isn't idle (its Operation: ${op:-unknown}): an update may be under way; wait for it")
-    ! ota_pending || why+=("an offline update waits in $ZIMAOS_OTA: install or remove it first")
+    ! ota_pending || why+=("an offline update waits in $ZIMAOS_OTA (or it can't be listed): install or remove it first")
     root_has_key "$HERE/keys/authorized_keys" || why+=("the controller's key (keys/authorized_keys) isn't in root's $ZIMAOS_ROOT_KEYS")
-    m=$(seed_missing "$ZIMAOS_SSHD_CONFIG")
+    m=$(seed_missing "$ZIMAOS_SSHD_CONFIG") || why+=("sshd's effective settings can't be read (sshd -T, awk)")
     [[ -z $m ]] || why+=("sshd's effective settings (sshd -T; else $ZIMAOS_SSHD_CONFIG's first active lines) haven't the seed's $(paste -sd ',' - <<<"$m" | sed 's/,/, /g') (zimaos-bootstrap.sh's)")
     if [[ ${#why[@]} -gt 0 ]]; then
         for w in "${why[@]}"; do say "refused: $w"; done
@@ -515,7 +541,8 @@ word_live() {
     echo "LIVE sshd $(systemctl is-active sshd 2>/dev/null) $(systemctl is-enabled sshd 2>/dev/null)"
     echo "LIVE drive $GUARD_STATE"
     failed_units | sed 's/^/LIVE failed /'
-    rauc status 2>/dev/null | sed 's/^/LIVE rauc /'
+    if ! w=$(rauc_status) || [[ -z $w ]]; then die "rauc status failed, or said nothing: boot-check would have no slots to compare"; fi
+    printf '%s\n' "$w" | sed 's/^/LIVE rauc /'
     # Again, at the end: nothing to wait for now.
     drive_guard || die "ZimaOS had the drive mounted, or may have (above): no backup"
     echo "LIVE result OK"
@@ -700,7 +727,8 @@ zimaos_facts_missing() {
     return 0
 }
 # same_lines PREFIX BASELINE NOW: NOW's PREFIX lines are BASELINE's, which
-# has some; the differences go to the log.
+# has some; the differences go to the log.  verify-disk's, on the stick: its
+# diff isn't on ZimaOS.  The verdict doesn't hang on it.
 same_lines() {
     local a b
     a=$(grep "^$1 " "$2")
@@ -994,7 +1022,53 @@ check() {
 same() { [[ -n $1 && $1 == "$2" ]]; }
 # host_is NAME: this host is SOURCE_HOST, and so is NAME (up to a dot).
 host_is() { [[ $(this_host) == "$SOURCE_HOST" && ${1%%.*} == "$SOURCE_HOST" ]]; }
-no_first_boot_arg() { ! grep -q 'systemd.condition-first-boot' "$ZIMAOS_CMDLINE"; }
+# no_first_boot_arg: the command line, read, hasn't it.
+no_first_boot_arg() {
+    local c
+    c=$(cat "$ZIMAOS_CMDLINE" 2>/dev/null) && [[ -n $c && $c != *systemd.condition-first-boot* ]]
+}
+# same_generations WANT: .etc-state's generations, listed, are WANT's lines
+# (none where there is no such directory).
+same_generations() {
+    local g=''
+    if [[ -d $ZIMAOS_GENERATIONS ]]; then
+        g=$(ls -1A "$ZIMAOS_GENERATIONS" 2>/dev/null) && g=$(LC_ALL=C sort <<<"$g") || return 1
+    fi
+    [[ $g == "$1" ]]
+}
+# new_failed: the failed units the live record (LIVE) hadn't, one a line;
+# false when that can't be told.
+new_failed() {
+    local was now
+    command -v systemctl >/dev/null || return 1
+    was=$(live_get_all failed) && was=$(LC_ALL=C sort <<<"$was") || return 1
+    now=$(failed_units) && now=$(LC_ALL=C sort <<<"$now") || return 1
+    LC_ALL=C comm -13 <(printf '%s\n' "$was") <(printf '%s\n' "$now")
+}
+# rauc_same: `rauc status` is the live record's (LIVE), line for line: the
+# compatible, the booted and the activated slot, and each slot's name, device,
+# type, state, bootname and boot status; only what rauc_plain takes away may
+# differ.  Else false, having said which lines (the first 10) or why it can't
+# be told.  Bash compares them: ZimaOS has no diff.
+rauc_same() {
+    local was now a b n=0
+    if ! was=$(live_get_all rauc) || ! was=$(rauc_plain <<<"$was"); then say "  can't read the live record's rauc status (sed)"; return 1; fi
+    [[ $was == *[![:space:]]* ]] || { say "  the live record has no rauc status (no LIVE rauc lines)"; return 1; }
+    now=$(rauc_status) || { say "  rauc status failed"; return 1; }
+    now=$(rauc_plain <<<"$now") || { say "  can't read rauc status (sed)"; return 1; }
+    [[ $now == *[![:space:]]* ]] || { say "  rauc status said nothing"; return 1; }
+    [[ $was != "$now" ]] || return 0
+    while [[ -n $was || -n $now ]] && ((n < 10)); do
+        a=${was%%$'\n'*} b=${now%%$'\n'*}
+        if [[ $a != "$b" ]]; then
+            say "  rauc status: \"$b\", the live record: \"$a\""
+            n=$((n + 1))
+        fi
+        if [[ $was == *$'\n'* ]]; then was=${was#*$'\n'}; else was=; fi
+        if [[ $now == *$'\n'* ]]; then now=${now#*$'\n'}; else now=; fi
+    done
+    return 1
+}
 
 # verify_disk_exit RC: verify-disk's EXIT trap: the tree away, and where it
 # stopped (a die, a signal) after choosing the attempt and before its
@@ -1075,7 +1149,7 @@ word_verify_disk() {
 }
 
 word_boot_check() {
-    local in=${1:-$HERE/in} B L entry env w now gens want
+    local in=${1:-$HERE/in} B L entry env w now want
     B=$in/zimaos.txt L=$in/live.txt
     for w in "$B" "$L" "$in/entry"; do [[ -s $w ]] || { echo "no $w (backshot1 boot-check sends the run's, as verify-disk kept them)" >&2; exit 2; }; done
     LIVE=$(grep '^LIVE ' "$L")
@@ -1089,7 +1163,7 @@ word_boot_check() {
     check "no first boot: casaos-first-boot.service's condition was false (ConditionResult=${w:-none})" test "$w" = no
     want=$(sed -n 's/^helper //p' "$B")
     now=$(helper_count "$ZIMAOS_HELPER_LOG")
-    check "the first-boot hostname helper didn't run again ($now runs in its log, the baseline's ${want:-?})" test "$now" = "${want:--}"
+    check "the first-boot hostname helper didn't run again (${now:-?} runs in its log, the baseline's ${want:-?})" test "$now" = "${want:--}"
     want=$(sed -n 's/^hostname //p' "$B")
     check "the host name is $SOURCE_HOST, upper_etc's in the baseline (${want:-none})" host_is "$want"
     check "sshd is enabled and active" test "$(systemctl is-enabled sshd 2>/dev/null) $(systemctl is-active sshd 2>/dev/null)" = "enabled active"
@@ -1101,17 +1175,14 @@ word_boot_check() {
     check "slot A was marked good (A_OK=1, A_TRY=0)" test -z "$w"
     env=$(grubenv_keys "$ZIMAOS_GRUBENV")
     want=$(sed -n 's/^grubenv B_OK=//p' "$B")
-    check "B_OK is the baseline's (${want:-none})" test "$(env_of B_OK "$env")" = "$want"
+    check "B_OK is the baseline's (${want:-none})" same "$want" "$(env_of B_OK "$env")"
     w=$(boot_current)
     check "the firmware booted $entry, load's ZimaOS entry (BootCurrent ${w:-unread})" same "$(tr 'a-f' 'A-F' <<<"$entry")" "$(tr 'a-f' 'A-F' <<<"$w")"
-    gens=$({ ls -1A "$ZIMAOS_GENERATIONS" 2>/dev/null || true; } | LC_ALL=C sort)
     want=$(sed -n 's/^generation //p' "$B")
-    check "no /etc rebuild: .etc-state's generations are the baseline's ($(grep -c . <<<"$want"))" test "$gens" = "$want"
-    w=$(comm -13 <(sed -n 's/^LIVE failed //p' <<<"$LIVE" | LC_ALL=C sort) <(failed_units | LC_ALL=C sort))
+    check "no /etc rebuild: .etc-state's generations are the baseline's ($(grep -c . <<<"$want"))" same_generations "$want"
+    w=$(new_failed) || w=${w:-"not known: systemctl, awk, sort or comm failed"}
     check "no failed unit the live record hadn't${w:+ (now failed: $(paste -sd ' ' - <<<"$w"))}" test -z "$w"
-    w=$(diff <(sed -n 's/^LIVE rauc //p' <<<"$LIVE") <(rauc status 2>/dev/null) | grep '^[<>]' | head -n 10)
-    [[ -z $w ]] || printf '%s\n' "$w" | sed 's/^/  /' | tee -a "$LOG"
-    check "rauc's slots are as in the live record (rauc status)" test -z "$w"
+    check "rauc's slots are as in the live record (rauc status)" rauc_same
     check "ZimaOS hasn't the drive ($BACKUP_LABEL), and nothing has had it mounted" drive_guard
     printf '\n' | tee -a "$LOG"
     if [[ $fails -eq 0 ]]; then say "BOOT: PASS"; return 0; fi

@@ -146,7 +146,9 @@ slot_a_booted || echo c""")
     def test_rauc_status_stderr_dropped(self):
         text = Z.read_text()
         self.assertNotIn("rauc status 2>&1", text)
-        self.assertEqual(text.count("rauc status 2>/dev/null"), 2)
+        # One place runs it, in the C locale: live's record and boot-check's.
+        self.assertEqual(text.count("LC_ALL=C rauc status 2>/dev/null"), 1)
+        self.assertEqual(text.count("$(rauc_status)"), 2)
 
     def test_root_key(self):
         want, have = self.t / "want", self.t / "have"
@@ -158,6 +160,261 @@ slot_a_booted || echo c""")
         self.assertEqual(self.bash(pre + f"root_has_key {want} || echo no").stdout, "no\n")
         want.write_text("# nothing\n")
         self.assertEqual(self.bash(pre + f"root_has_key {want} || echo no").stdout, "no\n")
+
+
+# `rauc status` of ZimaOS 1.8.1 on g3 as the live record has it: the C
+# locale's markers, and colours.
+RAUC = """=== System Info ===
+Compatible:  zimaos-zimacube
+Variant:    \x20
+Booted from: kernel.0 (A)
+
+=== Bootloader ===
+Activated: kernel.0 (A)
+
+=== Slot States ===
+  \x1b[1m[boot.0]\x1b[0m (/dev/disk/by-partlabel/casaos-boot, vfat, inactive\x1b[0m)
+
+\x1b[1mx\x1b[0m \x1b[32m\x1b[32m\x1b[1m[kernel.0]\x1b[0m (/dev/disk/by-partlabel/casaos-kernel0, raw, \x1b[1mbooted\x1b[0m)
+      bootname: \x1b[34mA\x1b[0m
+      boot status: \x1b[32mgood\x1b[0m
+    \x1b[32m\x1b[1m[rootfs.0]\x1b[0m (/dev/disk/by-partlabel/casaos-system0, raw, active\x1b[0m)
+
+o \x1b[1m[kernel.1]\x1b[0m (/dev/disk/by-partlabel/casaos-kernel1, raw, inactive\x1b[0m)
+      bootname: \x1b[34mB\x1b[0m
+      boot status: \x1b[31mbad\x1b[0m
+    \x1b[1m[rootfs.1]\x1b[0m (/dev/disk/by-partlabel/casaos-system1, raw, inactive\x1b[0m)
+"""
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class BootCheck(M.Base):
+    """boot-check's compares with the live record and the baseline, on a PATH
+    with ZimaOS's tools alone: no diff.  Each must fail where its command is
+    missing or fails."""
+
+    TOOLS = ("awk", "cat", "comm", "date", "grep", "head", "ls", "paste", "sed", "sort", "tee", "tr")
+    OK = "ok    rauc's slots are as in the live record (rauc status)"
+    BAD = "FAIL  rauc's slots are as in the live record (rauc status)"
+
+    def setUp(self):
+        super().setUp()
+        for tool in self.TOOLS:
+            (self.bin / tool).symlink_to(shutil.which(tool))
+        self.gens = self.t / "generations"
+        self.gens.mkdir()
+        (self.gens / "b840").mkdir()
+        (self.t / "cmdline").write_text("root=/dev/x rauc.slot=A\n")
+        (self.t / "grubenv").write_text("ORDER=A B\nA_OK=1\nA_TRY=0\nB_OK=0\nB_TRY=0\nMACHINE_ID=m1\n")
+        (self.t / "helper.log").write_text("BackShot1: hostname set\n")
+        self.systemctl()
+
+    def systemctl(self, failed="", rc=0):
+        M.exe(self.bin / "systemctl", f"""#!/bin/sh
+case $* in
+*ConditionResult*) echo no ;;
+is-enabled*) echo enabled ;;
+is-active*) echo active ;;
+--failed*) printf '{failed}'; exit {rc} ;;
+esac
+""")
+
+    def drop(self, tool):
+        (self.bin / tool).unlink()
+
+    def boot(self, now=RAUC, was=RAUC, rc=0, failed="", baseline="", rauc=True):
+        """word_boot_check itself; only what isn't compared here is made up."""
+        d = self.t / "in"
+        d.mkdir(exist_ok=True)
+        (d / "entry").write_text("0002\n")
+        (d / "zimaos.txt").write_text(baseline or "helper 1\nhostname g3\ngrubenv MACHINE_ID=m1\ngrubenv B_OK=0\ngeneration b840\n")
+        (d / "live.txt").write_text("LIVE format 1\n" + "".join(f"LIVE failed {u}\n" for u in failed.split())
+                                    + "".join(f"LIVE rauc {l}\n" for l in was.splitlines()) + "LIVE result OK\n", encoding="utf-8")
+        (self.t / "rauc").write_text(now, encoding="utf-8")
+        if rauc:
+            M.exe(self.bin / "rauc", f'#!/bin/sh\n[ "$*" = status ] && [ "$LC_ALL" = C ] || exit 9\ncat {self.t}/rauc\necho noise >&2\nexit {rc}\n')
+        # The script's own PATH only: no diff.
+        r = self.bash(f"""set +e  # as bs1-common
+PATH={self.bin} LOG={self.t}/boot.log HERE=/h SOURCE_HOST=g3 BACKUP_LABEL=bs1-g3 ZIMAOS_WAIT=0 ZIMAOS_SYSTEM0={GUID0}
+ZIMAOS_KEYS='ORDER A_OK A_TRY B_OK B_TRY MACHINE_ID' ZIMAOS_HELPER_LINE='BackShot1: hostname set'
+ZIMAOS_CMDLINE={self.t}/cmdline ZIMAOS_GRUBENV={self.t}/grubenv ZIMAOS_GENERATIONS={self.gens} ZIMAOS_HELPER_LOG={self.t}/helper.log
+fails=0
+! command -v diff >/dev/null || exit 99
+say() {{ printf '%s\\n' "$*" | tee -a "$LOG"; }}
+step() {{ :; }}
+system_settled() {{ echo running; }}
+slot_a_booted() {{ :; }}
+drive_guard() {{ :; }}
+this_host() {{ echo g3; }}
+boot_current() {{ echo 0002; }}
+is_puppy() {{ false; }}; is_easyos() {{ false; }}; is_dinit() {{ false; }}
+""" + M.function(COMMON, "failed_units")
+                      + zfuncs("env_of", "grubenv_keys", "mark_good_wait", "helper_count", "live_get_all", "rauc_status", "rauc_plain", "check", "same", "host_is",
+                               "no_first_boot_arg", "same_generations", "new_failed", "rauc_same", "word_boot_check")
+                      + f"word_boot_check {d}; echo rc=$?")
+        self.assertNotEqual(r.returncode, 99, "diff is on the PATH")
+        return r.stdout
+
+    def fails(self, out, *want):
+        """OUT is a FAIL of WANT's checks (how each begins) and no others."""
+        got = [l[6:] for l in out.splitlines() if l.startswith("FAIL  ")]
+        self.assertEqual(len(got), len(want), out)
+        for g, w in zip(got, want):
+            self.assertTrue(g.startswith(w), out)
+        self.assertIn(f"BOOT: FAIL: {len(want)} checks\nrc=1\n", out)
+
+    def test_same_without_diff(self):
+        out = self.boot()
+        self.assertIn(self.OK, out)
+        self.assertIn("BOOT: PASS\nrc=0\n", out)
+        self.assertNotIn("noise", out)
+
+    def test_colours_and_markers_apart(self):
+        plain = RAUC
+        for c in ("0", "1", "31", "32", "34"):
+            plain = plain.replace(f"\x1b[{c}m", "")
+        self.assertNotIn("\x1b", plain)
+        symbols = RAUC.replace("\x1b[1mx\x1b[0m ", "\x1b[32m●\x1b[0m ").replace("\no ", "\n○ ")
+        self.assertEqual(symbols.count("●") + symbols.count("○"), 2)
+        for a in (RAUC, plain, symbols):
+            for b in (RAUC, plain, symbols):
+                self.assertIn(self.OK, self.boot(now=a, was=b))
+
+    def test_differences_fail(self):
+        for old, new, line in (
+                ("\x1b[31mbad", "\x1b[32mgood", '  rauc status: "      boot status: good", the live record: "      boot status: bad"'),
+                ("\x1b[32mgood", "\x1b[31mbad", '  rauc status: "      boot status: bad", the live record: "      boot status: good"'),
+                ("casaos-system0, raw, active", "casaos-system0, raw, inactive", "casaos-system0, raw, inactive)"),
+                ("casaos-kernel0, raw, \x1b[1mbooted", "casaos-kernel0, raw, \x1b[1minactive", "casaos-kernel0, raw, inactive)"),
+                ("casaos-boot, vfat", "casaos-boot, ext4", "casaos-boot, ext4, inactive)"),
+                ("by-partlabel/casaos-system1", "by-partlabel/other", "by-partlabel/other, raw"),
+                ("[rootfs.1]", "[rootfs.2]", "[rootfs.2] ("),
+                ("\x1b[34mB", "\x1b[34mC", "bootname: C"),
+                ("zimaos-zimacube", "zimaos-other", "Compatible:  zimaos-other"),
+                ("Booted from: kernel.0 (A)", "Booted from: kernel.1 (B)", "Booted from: kernel.1 (B)"),
+                ("Activated: kernel.0 (A)", "Activated: kernel.1 (B)", "Activated: kernel.1 (B)"),
+                # A marker where there was none says the slot has a bootname.
+                ("    \x1b[1m[rootfs.1]", "o \x1b[1m[rootfs.1]", "* [rootfs.1]")):
+            self.assertEqual(RAUC.count(old), 1, old)
+            out = self.boot(now=RAUC.replace(old, new))
+            self.assertIn(line, out)
+            self.assertEqual(out.count("  rauc status: "), 1, out)
+            self.fails(out, "rauc's slots")
+        # A slot gone, or one more.
+        short = RAUC[:RAUC.index("\no ")]
+        for now, was in ((short, RAUC), (RAUC, short)):
+            out = self.boot(now=now, was=was)
+            self.assertIn("[kernel.1]", out)
+            self.fails(out, "rauc's slots")
+
+    def test_at_most_ten_lines(self):
+        out = self.boot(now="".join(f"other {i}\n" for i in range(30)))
+        self.assertEqual(out.count("  rauc status: "), 10)
+        self.assertIn(self.BAD, out)
+
+    def test_nothing_to_compare_fails(self):
+        for was in ("", "\n\n"):
+            for now in (RAUC, ""):
+                out = self.boot(was=was, now=now)
+                self.assertIn("the live record has no rauc status", out)
+                self.fails(out, "rauc's slots")
+        for now in ("", "\n \n"):
+            out = self.boot(now=now)
+            self.assertIn("rauc status said nothing", out)
+            self.fails(out, "rauc's slots")
+
+    def test_rauc_fails(self):
+        # Also where it printed all of it first.
+        out = self.boot(rc=1)
+        self.assertIn("rauc status failed", out)
+        self.fails(out, "rauc's slots")
+        self.drop("rauc")
+        self.fails(self.boot(rauc=False), "rauc's slots")
+
+    def test_sed_missing_or_failing(self):
+        self.drop("sed")
+        self.assertIn(self.BAD, self.boot())
+        self.assertIn("can't read the live record's rauc status (sed)", self.boot())
+        M.exe(self.bin / "sed", f"#!/bin/sh\n{shutil.which('sed')} \"$@\"\nexit 4\n")
+        self.assertIn(self.BAD, self.boot())
+
+    def test_failed_units(self):
+        self.systemctl("a.service loaded failed failed A\\n")
+        self.assertIn("BOOT: PASS", self.boot(failed="b.service a.service"))
+        out = self.boot(failed="b.service")
+        self.assertIn("(now failed: a.service)", out)
+        self.fails(out, "no failed unit")
+        # Not known: systemctl fails, or a tool is missing.
+        self.systemctl(rc=1)
+        self.fails(self.boot(), "no failed unit")
+        self.systemctl()
+        for tool in ("comm", "awk"):
+            self.drop(tool)
+            self.fails(self.boot(), "no failed unit")
+            (self.bin / tool).symlink_to(shutil.which(tool))
+        self.drop("systemctl")
+        self.assertIn("FAIL  no failed unit the live record hadn't (now failed: not known", self.boot())
+
+    def test_command_line(self):
+        c = self.t / "cmdline"
+        c.write_text("rauc.slot=A systemd.condition-first-boot=true\n")
+        self.fails(self.boot(), "no first boot: no systemd.condition-first-boot")
+        c.unlink()
+        self.fails(self.boot(), "no first boot: no systemd.condition-first-boot")
+
+    def test_generations_and_helper(self):
+        base = "helper 0\nhostname g3\ngrubenv MACHINE_ID=m1\ngrubenv B_OK=0\n"
+        (self.t / "helper.log").unlink()
+        (self.gens / "b840").rmdir()
+        self.assertIn("BOOT: PASS", self.boot(baseline=base))
+        self.gens.rmdir()
+        self.assertIn("BOOT: PASS", self.boot(baseline=base))
+        self.gens.mkdir()
+        # Nothing in the baseline, and nothing that could be read here.
+        self.drop("ls")
+        self.fails(self.boot(baseline=base), "no /etc rebuild")
+        (self.bin / "ls").symlink_to(shutil.which("ls"))
+        (self.t / "helper.log").mkdir()  # grep's exit 2
+        self.fails(self.boot(baseline=base), "the first-boot hostname helper")
+
+    def test_b_ok_in_neither(self):
+        (self.t / "grubenv").write_text("A_OK=1\nA_TRY=0\nMACHINE_ID=m1\n")
+        self.fails(self.boot(baseline="helper 1\nhostname g3\ngrubenv MACHINE_ID=m1\ngeneration b840\n"), "B_OK is the baseline's")
+
+    def live(self, now=RAUC, rc=0):
+        """word_live's record of it."""
+        (self.t / "rauc").write_text(now)
+        M.exe(self.bin / "rauc", f"#!/bin/sh\ncat {self.t}/rauc\nexit {rc}\n")
+        body = M.function(Z, "word_live")
+        part = body[body.index("    if ! w=$(rauc_status)"):body.index("    # Again, at the end")]
+        return self.bash(f"set +e\nPATH={self.bin}\ndie() {{ echo \"DIE $*\"; exit 1; }}\n" + zfuncs("rauc_status") + part)
+
+    def test_live_records_it(self):
+        r = self.live()
+        self.assertEqual((r.returncode, r.stdout), (0, "".join(f"LIVE rauc {l}\n" for l in RAUC.splitlines())), r.stderr)
+        for kw in (dict(now=""), dict(rc=1)):
+            r = self.live(**kw)
+            self.assertEqual(r.returncode, 1)
+            self.assertTrue(r.stdout.startswith("DIE rauc status failed, or said nothing"), r.stdout)
+
+    def test_live_gate_needs_its_tools(self):
+        """The gate's "nothing found" answers, where the command is missing."""
+        ota, keys = self.t / "ota", self.t / "keys"
+        pre = f"set +e\nPATH={self.bin} ZIMAOS_OTA={ota} ZIMAOS_ROOT_KEYS={keys} ZIMAOS_SSHD=sshd\n" + zfuncs("ota_pending", "key_pairs", "root_has_key", "seed_missing")
+        M.exe(self.bin / "sshd", "#!/bin/sh\nprintf 'permitrootlogin no\\n'\n")
+        keys.write_text("ssh-ed25519 AAAAkey x\n")
+        run = lambda what: self.bash(pre + what + "; echo rc=$?").stdout
+        self.assertEqual(run("ota_pending"), "rc=1\n")
+        ota.mkdir()
+        self.assertEqual(run("ota_pending"), "rc=1\n")
+        self.assertEqual(run(f"root_has_key {keys}"), "rc=0\n")
+        self.assertIn("rc=0", run("seed_missing /none"))
+        for tool, what, rc in (("ls", "ota_pending", 0), ("grep", f"root_has_key {keys}", 1), ("awk", "seed_missing /none", 127)):
+            self.drop(tool)
+            self.assertEqual(run(what), f"rc={rc}\n", tool)
+            (self.bin / tool).symlink_to(shutil.which(tool))
+        (ota / "x.raucb").write_text("")
+        self.assertEqual(run("ota_pending"), "rc=0\n")
 
 
 def live_record(host="thinkpad", age=60, os_="zimaos 1.8.1", slot="A", result=True):
@@ -691,6 +948,7 @@ case "$*" in
 esac
 """)
         M.exe(self.bin / "findmnt", f"#!/bin/sh\nfor a; do d=$a; done\ngrep \"^$d[ []\" {t}/mounts\n")
+        M.exe(self.bin / "lsblk", "#!/bin/sh\nexit 9\n")
         M.exe(self.bin / "umount", f"""#!/bin/sh
 echo "umount $*" >>{t}/umounts
 [ "$1" != "{busy}" ] || exit 32
@@ -888,6 +1146,16 @@ echo "sleep $*" >>{t}/sleeps
         self.assertIn("this boot's kernel had it mounted: EXT4-fs (sdc4)", self.guard(klog=self.WAS.replace("sdb4", "sdc4")))
         # Another partition's is none of it.
         self.assertIn("rc=0", self.guard(klog=self.WAS.replace("sdb4", "sdb40").replace(self.UUID, "2e")))
+
+    def test_a_missing_tool_is_no_answer(self):
+        # Without blkid no stick is found, which passed as "not plugged in".
+        for tool in ("blkid", "lsblk", "sfdisk"):
+            r = self.bash(f"""set +e
+PATH={self.bin} LOG=/dev/null BACKUP_LABEL=bs1-x13 GUARD_AGE=60 GUARD_WAIT=0
+blkid() {{ :; }}; lsblk() {{ :; }}; sfdisk() {{ :; }}; unset -f {tool}
+say() {{ echo "$*"; }}
+""" + zfuncs("drive_guard") + "drive_guard; echo rc=$?")
+            self.assertEqual(r.stdout, f"!!!! no {tool} here: whether ZimaOS has the drive bs1-x13 isn't known\nrc=1\n", r.stderr)
 
     def test_no_kernel_log_is_no_answer(self):
         for klog in ("", "Linux version 6.12"):

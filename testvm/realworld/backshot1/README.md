@@ -2403,7 +2403,9 @@ pushes `bs1-zimaos boot-check` with those files. It checks:
 - the host name, sshd enabled and active, and MACHINE_ID;
 - slot A marked good within 10 min, `B_OK`, and BootCurrent the entry;
 - `.etc-state`'s generations unchanged (no `/etc` rebuild), no new failed
-  unit, and `rauc status` as in the record;
+  unit, and `rauc status` as in the record, line for line but for its
+  colours and slot markers (x and o, or symbols, by the locale). ZimaOS has
+  no `diff`; a check whose command is missing or fails is a FAIL;
 - the drive is hidden, and nothing has had it mounted (as `drive-guard`).
 
 It prints `BOOT: PASS` or `BOOT: FAIL`. ZimaOS mustn't write the drive, so

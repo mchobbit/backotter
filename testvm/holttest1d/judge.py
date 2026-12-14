@@ -1389,6 +1389,17 @@ SNAPCORE_STAGE = [
     (r"^run/mnt/data/system-data/var/log/bko-holt(/|$)", _WRITTEN, "load's own log, copied in by the snapcore boot stage (Ubuntu Core's /var/log is ubuntu-data's system-data/var/log)"),
     (r"^run/mnt/data/system-data/var/log$", {"mtime (dirs)", "atime (dirs)"}, "system-data/var/log/bko-holt made"),
 ]
+# A deepin 25 source (docs/design/deepin.md; load's deepin boot stage,
+# holt/src/load/deepin.rs): the stage regenerates nothing (kernels,
+# initramfs, grub.cfg, shim and GRUB come back as dumped) and writes only its
+# log, to /persistent/var/log/bko-holt (the running system's /var/log/bko-holt:
+# /var is /persistent/var bound there).  So no generic boot-stage rule
+# applies: what load writes is that log and the directory it is made in.
+DEEPIN_SOURCE = "persistent/ostree/data/status.list"   # (load's deepin::MARKER)
+DEEPIN_STAGE = [
+    (r"^persistent/var/log/bko-holt(/|$)", _WRITTEN, "load's own log, copied in by the deepin boot stage (deepin's /var is /persistent/var)"),
+    (r"^persistent/var/log$", {"mtime (dirs)", "atime (dirs)"}, "persistent/var/log/bko-holt made"),
+]
 SNAPCORE_HELD = r"^run/mnt/(ubuntu-seed|ubuntu-boot)(/|$)|\.snap$|^run/mnt/data/system-data/var/lib/snapd/(modeenv|state\.json)$"
 SNAPCORE_REQUIRED = (SNAPCORE_SOURCE, "run/mnt/data/system-data/var/lib/snapd/state.json",
                      "run/mnt/ubuntu-seed/EFI/ubuntu/grubenv", "run/mnt/ubuntu-seed/EFI/boot/bootx64.efi",
@@ -2374,6 +2385,7 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     solus = any(re.search(SOLUS_SOURCE, p) for p in before)
     tu = any(re.search(TU_SOURCE, p) for p in before)
     snapcore = before.get(SNAPCORE_SOURCE, {}).get("type") == "file"
+    deepin = before.get(DEEPIN_SOURCE, {}).get("type") == "file"
     tinyhat = before.get(TINYHAT_SOURCE, {}).get("type") == "file"
     if (th_booted or th_grow) and not tinyhat:
         sys.exit(f"judge.py fs: --tinyhat-booted and --tinyhat-grow are for a Tiny Hat source, and {src_path} has no {TINYHAT_SOURCE}")
@@ -2483,7 +2495,7 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
             or (mageia and ((re.search(MAGEIA_KEPT, q) and q not in renewed) or (q == MAGEIA_GRUBENV and kind in MAGEIA_GRUBENV_HELD)))
 
     def stage_why(kind, q):
-        return next((w for r, kinds, w in own_stage + (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else [] if own_only else BOOT_STAGE)
+        return next((w for r, kinds, w in own_stage + (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else DEEPIN_STAGE if deepin else [] if own_only else BOOT_STAGE)
                      if kind in kinds and re.search(r, q)), None)
     alias_slots = set() if tu else root_alias_slots(before, after)
     for kind, paths in diff.items():
@@ -2497,7 +2509,7 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
                 # Load's cp and touch -r of the remade initrd; its bytes are judged above.
                 why = "load copies the remade /boot/initrd.gz over the ESP's (as eliloconfig does)" if kind in ("content", "mtime", "atime") else None
             elif not why and not kept:
-                why = next((w for r, kinds, w in (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else [] if own_only else BOOT_STAGE) if kind in kinds and re.search(r, p)), None)
+                why = next((w for r, kinds, w in (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else DEEPIN_STAGE if deepin else [] if own_only else BOOT_STAGE) if kind in kinds and re.search(r, p)), None)
             if not why and not kept and not tu:
                 # The booted root seen again through its snapper slot
                 # (openSUSE's / is the subvolume .snapshots/N/snapshot, and
@@ -2605,6 +2617,8 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     if snapcore:
         held = [p for p in before if re.search(SNAPCORE_HELD, p)]
         print(f"Ubuntu Core: no boot-stage excuse but load's log: {len(held)} paths of ubuntu-seed, ubuntu-boot, the .snaps, modeenv and state.json held to the source's")
+    if deepin:
+        print("deepin: no boot-stage excuse but load's log in /persistent/var/log/bko-holt: /boot, the ESP and the layers held to the source's")
     n = sum(len(v) for v in real.values())
     print(f"{n} differences, {sum(len(v) for v in allowed.values())} from the boot stage")
     sys.exit(1 if n else 0)

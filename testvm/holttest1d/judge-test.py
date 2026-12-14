@@ -5439,6 +5439,62 @@ class FsSnapcore(unittest.TestCase):
         self.assertIn(f"DIFF extra: 2: {self.D}/var/log/bko-holt, {self.D}/var/log/bko-holt/load.log", out)
 
 
+class FsDeepin(unittest.TestCase):
+    """judge.py fs over a deepin 25 restore (docs/design/deepin.md): load's
+    deepin boot stage regenerates nothing and writes its log to
+    /persistent/var/log/bko-holt (/var is /persistent/var bound there), so
+    that log and persistent/var/log's times are its only excuse; /boot and
+    the ESP get none (t2h-20261214T1941-c179: the log and the var/log mtime
+    were the only DIFFs)."""
+
+    SRC = {"persistent": meta("dir"), "persistent/ostree": meta("dir"), "persistent/ostree/data": meta("dir"),
+           "persistent/ostree/data/status.list": meta("file"), "persistent/var": meta("dir"),
+           "persistent/var/log": meta("dir"), "persistent/var/log/syslog": meta("file"),
+           "boot": meta("dir"), "boot/grub": meta("dir"), "boot/grub/grub.cfg": meta("file"),
+           "boot/initrd.img-6.12.0-amd64": meta("file"), "boot/efi": meta("dir"), "boot/efi/EFI": meta("dir"),
+           "boot/efi/EFI/deepin": meta("dir"), "boot/efi/EFI/deepin/grubx64.efi": meta("file"),
+           "var": meta("dir"), "var/log": meta("dir")}
+
+    judge = Fs.judge
+
+    def with_log(self, src):
+        a = copy.deepcopy(src)
+        a["persistent/var/log/bko-holt"] = meta("dir")
+        a["persistent/var/log/bko-holt/load.log"] = meta("file")
+        a["persistent/var/log"]["mtime"] = 2
+        return a
+
+    def test_loads_log_under_persistent(self):
+        rc, out = self.judge(self.SRC, self.with_log(self.SRC))
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("DIFF", out)
+        self.assertIn("copied in by the deepin boot stage (deepin's /var is /persistent/var)): 2: persistent/var/log/bko-holt, persistent/var/log/bko-holt/load.log", out)
+        self.assertIn("(persistent/var/log/bko-holt made): 1: persistent/var/log", out)
+        self.assertIn("deepin: no boot-stage excuse but load's log", out)
+        self.assertIn("0 differences, 3 from the boot stage", out)
+
+    def test_boot_esp_and_the_rest_of_var_log_still_count(self):
+        """The generic boot stage's excuses (grub.cfg, an initramfs, the ESP's
+        loaders, /var/log/bko-holt on /) are not deepin's: they count."""
+        a = self.with_log(self.SRC)
+        for p in ("boot/grub/grub.cfg", "boot/initrd.img-6.12.0-amd64", "boot/efi/EFI/deepin/grubx64.efi", "persistent/var/log/syslog"):
+            a[p].update(sha256="cd")
+        a["persistent/var/log"]["mode"] = 0o700
+        a["var/log/bko-holt"] = meta("dir")
+        rc, out = self.judge(self.SRC, a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF content: 4: boot/efi/EFI/deepin/grubx64.efi, boot/grub/grub.cfg, boot/initrd.img-6.12.0-amd64, persistent/var/log/syslog", out)
+        self.assertIn("DIFF mode: 1: persistent/var/log", out)
+        self.assertIn("DIFF extra: 1: var/log/bko-holt", out)
+
+    def test_without_the_marker_the_log_under_persistent_counts(self):
+        src = {p: m for p, m in self.SRC.items() if p != "persistent/ostree/data/status.list"}
+        rc, out = self.judge(src, self.with_log(src))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF extra: 2: persistent/var/log/bko-holt, persistent/var/log/bko-holt/load.log", out)
+        self.assertNotIn("deepin", out)
+
+
 class Transactional(unittest.TestCase):
     """judge.py's boot.transactional (M5): the restored machine boots the
     source's default, its pending update, as its default, and

@@ -703,6 +703,17 @@ source's boot must wait out deepin-immutable-cleanup.service (5 minutes after
 the kernel starts) before ht1.sh powers it off, as BackShot1's tools do (plan
 item 8); the run will say.
 
+The first run (`t2h-20261214T1941-c179`, at `23e3e6bf`) FAILED on the
+harness's side only: ht1.sh dumped without the LUKS2 header, so load made a
+new container (no `usec-full-crypt` token, `sequence_id` 3, not 5), and
+judge.py fs knew no deepin rule for load's log in
+`/persistent/var/log/bko-holt`. ht1.sh now keeps the header for a deepin
+source (`dump --keep-luks-header`, as BackShot1 and the stick do; aeon's
+path), and judge.py fs's `DEEPIN_STAGE` excuses that log and
+`persistent/var/log`'s times only, in place of the generic boot-stage rules:
+the stage regenerates nothing, so `/boot` and the ESP are held to the
+source's.
+
 ## Unknowns that need a run
 
 - A real `deepin-immutable-ctl upgrade`, and whether it keeps an

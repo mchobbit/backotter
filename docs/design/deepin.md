@@ -645,6 +645,64 @@ guests are on cinqcent, `/bkoscratch/deepin-rehearse/guest/deepin25` (LUKS2,
 its `luks-passphrase` beside it) and `deepin25-plain`; a new rescue image is
 needed before a stick knows deepin.
 
+## The farm guest (2026-12-14, main)
+
+`deepin25`, the encrypted guest above (run 7's GUEST_OUT, the disk as its
+third boot left it), is a HoltTest2 source, family Obscure (HoltTest1's
+1Obscure), and a HoltTest2 source only: immutable deepin has no vm-update path
+(in-guest.sh has no section for `deepin-immutable-ctl`, whose upgrade is
+untested, below), so guest/spec.json lists it as excluded and GuestTest2 has
+no cell for it. The unencrypted `deepin25-plain` isn't registered: the LUKS
+guest covers more of bko-holt, and the harness unlocks it as it does Omarchy's
+(below). Its folder:
+
+- `deepin25.qcow2`, the 80 GiB NVMe disk (17.7 GiB allocated: 7.0 GiB used
+  in Roota, 7.2 GiB in _dde_data, 0.5 GiB in /boot), with a `fresh-install`
+  snapshot; `uefi-vars.fd`, the install's store (BootOrder first: `deepin`,
+  `\EFI\deepin\shimx64.efi`); `id_ed25519` (root); `luks-passphrase`, typed on
+  the keyboard through QEMU's monitor (`omarchy/type-luks-passphrase.py`:
+  usec-askpass asks through Plymouth), as ht1.sh, compare.py and vm-update do
+  for a guest whose first passphrase file is that one.
+- `vm-run-options`: `--uefi --no-secure-boot --guest-vars uefi-vars.fd
+  --disk-bus nvme --disk-serials BKODEEPINTEST --vga virtio --memory 4096`.
+  `--no-secure-boot`: the install's firmware was OVMF's Secure Boot build with
+  an empty store (Secure Boot off), and ht1.sh boots a guest on copies of its
+  own store (GVARS: through deepin's NVRAM entry, as x13) only with it. The
+  install's NVMe disk and serial. `--vga virtio`, new in vm-run for this guest:
+  the card it was installed on, as bs1-qemu.py's guest_vga gives it (run c3).
+
+A check boot of that folder on Cinqcent (vm-run with those options,
+`--snapshot`, the passphrase typed as ht1.sh types it): SSH after 41 s,
+"running" with no failed unit, booted by Boot0002 (deepin's entry), the
+virtio GPU, the layout above. Not published yet: Chopin has the folder as
+`vms/deepin25` (sha256 of the disk the stage's), but `vm-store publish deepin25
+--no-relink --dry-run` refuses it, as a raw copy of 17.73 GiB would leave
+183 GiB on the mirror, under its 200 GiB floor (store README, "The floor":
+`VM_STORE_FLOOR_REFLINK=1`, the copy being a reflink on Chopin's XFS, or a
+lower floor, is the user's call). Until then Cinqcent has it behind the by-hand
+link `~/backotter-work/vms/deepin25` -> `/bkoscratch/deepin25-stage/deepin25`
+(janitor-rules.tsv parks it 30 days). Once published (state-less: an `i`
+version), remove that link and the stage folder, run `vm-store link deepin25`
+on Cinqcent (link refuses to replace a link to somewhere else), and
+`vm-store relink-caches deepin25` for the other cache hosts.
+`testvm/make-deepin.sh` (rebuild-one.sh's recipe) builds it again: the
+rehearsal with no experiments and GUEST_OUT, then the options and the
+snapshot; not run yet. Its inputs on Chopin: `rebuild-inputs/deepin25` (the
+ISO) and `rebuild-inputs/deepin25-rescue/rescue-test.img`
+(backotter-live-linux-dev.20261212.cf9c247-amd64.img, the image run 7 used).
+
+Registered in classes.json (Obscure, holt.uefi), holt/spec.json,
+estimates.tsv and ram-sizes.tsv (both estimates: D 27, MEM 5, so Chopin or
+Cinqcent only), holttest1all.batch's 1Obscure; held in holds.json until its
+first HoltTest2 PASS gives holt/tests/corpus its dump (golden_plans.rs fails
+on a source without one). Its first run, the owner's, from the Mac:
+`T2_UNHOLD=deepin25 testvm/test2/t2 HoltTest2 deepin25 --hosts cinqcent`.
+Then the corpus dump (corpus README, "Adding a source"), the measured peak in
+ram-sizes.tsv, the hold's line out. Not yet known for HoltTest: whether the
+source's boot must wait out deepin-immutable-cleanup.service (5 minutes after
+the kernel starts) before ht1.sh powers it off, as BackShot1's tools do (plan
+item 8); the run will say.
+
 ## Unknowns that need a run
 
 - A real `deepin-immutable-ctl upgrade`, and whether it keeps an

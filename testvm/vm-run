@@ -3,7 +3,7 @@
 #
 # Usage: vm-run [--uefi [--no-secure-boot] [--uefi-vars FILE | --guest-vars FILE] [--mok CERT]... | --q35] [--cdrom ISO] [--snapshot | --ram [--keep]]
 #               [--discard] [--disk-bus BUS] [--disk IMAGE]... [--disk-serials LIST] [--disk-slots LIST] [--disk-ports LIST]
-#               [--disk-block-sizes LIST] [--nic MODEL] [--legacy-virtio-net] [--mac ADDR] [--tpm DIR | --guest-tpm DIR] [--cpus N] [--memory MB] [--serial-log FILE] [--no-vga]
+#               [--disk-block-sizes LIST] [--nic MODEL] [--legacy-virtio-net] [--mac ADDR] [--tpm DIR | --guest-tpm DIR] [--cpus N] [--memory MB] [--serial-log FILE] [--no-vga | --vga MODEL]
 #               [--qemu-options FILE]
 #               IMAGE [-- QEMU_ARGS...]
 #
@@ -95,6 +95,13 @@
 #   --no-vga      no graphics card, for a guest whose boot loader waits at a
 #                 video-mode menu for a key on the PS/2 keyboard, which the
 #                 serial console never sends (Redox)
+#   --vga MODEL   that graphics card (QEMU's -vga MODEL: virtio, std, ...)
+#                 instead of QEMU's default, for a guest whose desktop keys
+#                 its screen modes on the card it was installed on (deepin25:
+#                 virtio, as deepin-bootstrap-qemu.sh installs it; on another
+#                 card dde-daemon writes grub.cfg and its themes again,
+#                 docs/design/deepin.md run c3).  The last of --vga and
+#                 --no-vga wins
 #
 # Other hardware, e.g. to restore onto a machine unlike the original:
 #   --disk-bus BUS
@@ -296,6 +303,7 @@ while [[ $# -gt 0 ]]; do
         --discard) discard=,discard=unmap,detect-zeroes=unmap; shift ;;
         --serial-log) console=(-display none -serial "file:$2" -monitor none); shift 2 ;;
         --no-vga) vga=(-vga none); shift ;;
+        --vga) [[ ${2:-} =~ ^[a-z][a-z0-9-]*$ ]] || die "--vga needs a model (virtio, std, ...)"; vga=(-vga "$2"); shift 2 ;;
         --disk-bus) bus=$2; shift 2 ;;
         --disk) extra+=("$(realpath "$2")"); shift 2 ;;
         --disk-serials) IFS=, read -ra serials <<<"$2"; shift 2 ;;
@@ -324,7 +332,7 @@ if [[ $aarch64 == yes ]]; then
 else
     [[ $bios == no ]] || die "unknown option --bios"
 fi
-[[ $# -ge 1 ]] || die "usage: $0 [--uefi [--no-secure-boot] [--uefi-vars FILE | --guest-vars FILE] [--mok CERT]... | --q35] [--cdrom ISO] [--snapshot | --ram [--keep]] [--discard] [--disk-bus BUS] [--disk IMAGE]... [--disk-serials LIST] [--disk-slots LIST] [--disk-ports LIST] [--disk-block-sizes LIST] [--nic MODEL] [--legacy-virtio-net] [--mac ADDR] [--tpm DIR] [--cpus N] [--memory MB] [--serial-log FILE] [--no-vga] [--qemu-options FILE] IMAGE [-- QEMU_ARGS...]"
+[[ $# -ge 1 ]] || die "usage: $0 [--uefi [--no-secure-boot] [--uefi-vars FILE | --guest-vars FILE] [--mok CERT]... | --q35] [--cdrom ISO] [--snapshot | --ram [--keep]] [--discard] [--disk-bus BUS] [--disk IMAGE]... [--disk-serials LIST] [--disk-slots LIST] [--disk-ports LIST] [--disk-block-sizes LIST] [--nic MODEL] [--legacy-virtio-net] [--mac ADDR] [--tpm DIR] [--cpus N] [--memory MB] [--serial-log FILE] [--no-vga | --vga MODEL] [--qemu-options FILE] IMAGE [-- QEMU_ARGS...]"
 image_arg=$1 image=$(realpath "$1")
 shift
 [[ ${1:-} == -- ]] && shift

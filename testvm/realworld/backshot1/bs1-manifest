@@ -121,7 +121,9 @@ deployment and the directories its three overlays are made of, whose files
 are matched against the lists as etc/, usr/ and opt/, and persistent/var, home
 and root as var/, home/ and root/.  Everything else comes back as it was: the
 base deployments, the checkouts, the rollback deployment's layers, /boot
-(grubenv aside) and the ESP.  Files under ostree/, persistent/ostree/,
+(grubenv aside) and the ESP.  The row also names the deployments never booted,
+which lack a layer ("unbooted"): when one was booted since, what its boot made
+is expected (deepin_visited).  Files under ostree/, persistent/ostree/,
 persistent/overlay/ and boot/immutable/ get the link count and flags columns:
 the three ostree repositories are linked into them.  lastore's apt token
 (DEEPIN_SECRET) is listed with no hash and no size, and never read.
@@ -1056,7 +1058,13 @@ def logical(rel, ostree=None, abroot=None, steamos=False, puppy=(), deepin=None)
 #     desktop's drives: only empty directories (deepin_media);
 #   - trusted.overlay.origin's value under persistent/overlay/ (a file
 #     copied up anew): present before and after.  Opaque marks, redirects and
-#     whiteouts must come back as they were.
+#     whiteouts must come back as they were;
+#   - a deployment never booted before the backup, the rollback's usually, has
+#     no directory yet for the layer its config names, and only a var-upper.
+#     Its first boot (deepin-immutable-mount-root) makes the layer and its
+#     own X-upper and X-work (run r7).  Where the layer is there after and
+#     wasn't before (deepin_visited), what was added in those is that
+#     boot's, and its var-upper is matched against the lists as var/.
 DEEPIN_SOURCE = "persistent/ostree/data/status.list"
 DEEPIN_DEFAULT = "/deepin-default"
 DEEPIN_PARTS = ("etc", "usr", "opt")
@@ -1077,15 +1085,44 @@ def deepin_secret(rel):
     return rel.startswith("persistent/") and rel.endswith("/" + DEEPIN_SECRET)
 
 
+def deepin_unbooted(root, exts):
+    """{EXT: [DIR, ...]}: the layers those of EXTS name in their config by
+    hash that aren't in the tree ROOT, so deployments never booted."""
+    out = {}
+    for ext in exts:
+        dirs = []
+        try:
+            with open(os.path.join(root, "persistent/ostree/data", ext, "config"), encoding="utf-8", errors="surrogateescape") as f:
+                for ln in f:
+                    k, _, v = (x.strip() for x in ln.partition("="))
+                    d = f"persistent/overlay/data/layer-{v}"
+                    if (k in ("upper", "lower", "opt_upper", "opt_lower") and v and v != "none" and v.partition(":")[0] != "default"
+                            and d not in dirs and not os.path.isdir(os.path.join(root, d))):
+                        dirs.append(d)
+        except OSError:
+            pass
+        if dirs:
+            out[ext] = dirs
+    return out
+
+
+def deepin_visited(before, rows):
+    """BEFORE's deployments never booted (deepin_default's "unbooted", or
+    None) whose layers ROWS, a later manifest's, has: booted since."""
+    return {e: dirs for e, dirs in ((before or {}).get("unbooted") or {}).items() if all(d in rows for d in dirs)}
+
+
 def deepin_default(root):
     """The default deployment of the deepin tree ROOT and the directories its
     overlays are made of ({"ext": EXT, "etc": [DIR, ...], "usr": ..., "opt":
-    ...}); None if it isn't one."""
+    ...}), and, if any, the others never booted ("unbooted":
+    deepin_unbooted's); None if it isn't one."""
     try:
         with open(os.path.join(root, DEEPIN_SOURCE), encoding="utf-8", errors="surrogateescape") as f:
-            ext = next((ln.strip() for ln in f if ln.strip() and ":" not in ln), "-")
+            exts = [ln.strip() for ln in f if ln.strip() and ":" not in ln]
     except OSError:
         return None
+    ext = exts[0] if exts else "-"
     cfg = {}
     try:
         with open(os.path.join(root, "persistent/ostree/data", ext, "config"), encoding="utf-8", errors="surrogateescape") as f:
@@ -1109,14 +1146,18 @@ def deepin_default(root):
             else:
                 dirs.append(f"persistent/overlay/data/layer-{ref}/{part}")
         d[part] = dirs
+    unbooted = deepin_unbooted(root, exts[1:])
+    if unbooted:
+        d["unbooted"] = unbooted
     return d
 
 
 def deepin_logical(rel, deepin):
     """REL as the lists name it on deepin: a layer of the default deployment
     as the path its overlay shows it at, _dde_data's var, home and root as
-    theirs; the ESP, mnt and media as they are; else held (no list's)."""
-    for part in DEEPIN_PARTS:
+    theirs (and the var-upper of a deployment booted since the baseline, as
+    var); the ESP, mnt and media as they are; else held (no list's)."""
+    for part in (*DEEPIN_PARTS, "var"):
         for d in deepin.get(part) or []:
             if under(rel, d):
                 return part + rel[len(d):]
@@ -1139,6 +1180,8 @@ def deepin_media(rel, rows):
 def deepin_ok(label, rel, old, new, deepin):
     """Whether LABEL's difference at REL is a boot's on deepin (above)."""
     if re.fullmatch(re.escape(f"persistent/overlay/data/{deepin.get('ext')}/") + r"(usr|etc|opt|var)-work/work(/.*)?", rel):
+        return True
+    if label == "added" and any(under(rel, d) for d in deepin.get("made") or []):
         return True
     if label in ("missing", "added"):
         if deepin_media(rel, old if label == "missing" else new):
@@ -2453,8 +2496,16 @@ def compare(old_path, new_path, reformatted=False):
               "as etc/, usr/ and opt/, and persistent/var, home and root as var/, home/ and root/; the base deployments, the checkouts, the "
               "rollback deployment's layers and /boot get no exceptions; written again at each boot or login with the same bytes: "
               f"{' '.join(DEEPIN_REMADE)}; lastore's apt token isn't recorded")
-        if dpre != dpost:
+        if {**(dpre or {}), "unbooted": None} != {**(dpost or {}), "unbooted": None}:
             print("deepin: the default deployment or its layers moved")
+        # Booted since: its first boot's directories, and its /var.
+        for ext, dirs in sorted(deepin_visited(dpre, new).items()):
+            top = f"persistent/overlay/data/{ext}"
+            print(f"deepin: deployment {ext} was never booted before the backup and has been since ({' '.join(dirs)} is there now), so what "
+                  "that boot added to its layer and to its own upper and work directories is expected, and its var-upper is matched as var/")
+            for d in filter(None, (dpre, dpost)):
+                d["made"] = d.get("made", []) + dirs + [f"{top}/{p}-{k}" for p in (*DEEPIN_PARTS, "var") for k in ("upper", "work")]
+                d["var"] = d.get("var", []) + [f"{top}/var-upper"]
     dmapping = {"missing": dpre, "added": dpost, "changed": dpre, "xattrs": dpre}
     amapping = {"missing": apre, "added": apost, "changed": apre, "xattrs": apre}
     sysupdate = sysupdate_system(old)

@@ -44,7 +44,7 @@ M = load("bs1_manifest_deepin_under_test", BS1 / "bs1-manifest")
 
 NEW, OLD = "1a" * 32 + ".0", "2b" * 32 + ".0"           # the default, the rollback
 BASE, OLDBASE = "3c" * 32 + ".1", "4d" * 32 + ".0"
-LAYER = "5e" * 32
+LAYER, NEWLAYER = "53ea1757dfff98a8", "b44a1dd7887908a1"   # the rollback's layer and the default's: 16 digits, as run r7's
 REL = "6.18.56-amd64-desktop-rolling"
 ROOTU, DATAU, LUKSU = "dbfc991c-3954-4117-aa4d-77b2e49cbfc7", "0d0d0d0d-0000-4000-8000-000000000002", "0d0d0d0d-0000-4000-8000-000000000003"
 OPTS = f"root=UUID={ROOTU} ostree=auto video=efifb:nobgrt splash quiet loglevel=0 locales=en_US.UTF-8 DEEPIN_GFXMODE=$DEEPIN_GFXMODE efi-pstore.pstore_disable=N luks.crypttab=n"
@@ -126,12 +126,15 @@ class System(Tmp):
         self.r = self.t / "r"
         r = self.r
         put(r, D.DATA + "/status.list", f"{NEW}\n{OLD}\nexpired:{'6f' * 32}.0\n")
-        for ext, base, up in ((NEW, BASE, "default"), (OLD, OLDBASE, LAYER)):
-            put(r, f"{D.DATA}/{ext}/config", f"upper={up}\nlower=none\n")
+        # As run r7's: the rollback was never booted, so it has no directory
+        # for its layer yet, and of its own only a var-upper.
+        for ext, base, conf in ((NEW, BASE, f"upper={NEWLAYER}\nlower=default\n"),
+                                (OLD, OLDBASE, f"upper={LAYER}\nlower=default\nopt_upper={NEWLAYER}\nopt_lower=default:{NEW}\n")):
+            put(r, f"{D.DATA}/{ext}/config", conf)
             put(r, f"{D.DATA}/{ext}/{D.PARENT}", base + "\n")
-            mkdir(r, f"{D.OVERLAY}/{ext}/etc-upper")
             mkdir(r, f"{D.BASES}/{base}")
-        mkdir(r, f"{D.OVERLAY}/layer-{LAYER}")
+        mkdir(r, f"{D.OVERLAY}/{NEW}/etc-upper")
+        mkdir(r, f"{D.OVERLAY}/layer-{NEWLAYER}")
         mkdir(r, f"{D.OVERLAY}/{OLD}/var-upper")
         put(r, "/boot/grub/grub.cfg", GRUB)
         for d in ("/boot", f"/boot/immutable/{OLD}"):
@@ -215,11 +218,42 @@ class Preflight(System):
 
     def test_parts_gone(self):
         shutil.rmtree(self.r / D.BASES.lstrip("/") / OLDBASE)
-        shutil.rmtree(self.r / D.OVERLAY.lstrip("/") / f"layer-{LAYER}")
+        shutil.rmtree(self.r / D.OVERLAY.lstrip("/") / f"layer-{NEWLAYER}")
         (self.r / f"boot/immutable/{OLD}/initrd.img-{REL}").unlink()
-        self.refused(f"deployment {OLD} lacks", f"layer-{LAYER}", f"names /boot/immutable/{OLD}/initrd.img-{REL}, which isn't on /boot")
+        self.refused(f"deployment {OLD} lacks {D.BASES}/{OLDBASE}", f"deployment {NEW} lacks {D.OVERLAY}/layer-{NEWLAYER}", f"names /boot/immutable/{OLD}/initrd.img-{REL}, which isn't on /boot")
         (self.r / D.DATA.lstrip("/") / OLD / D.PARENT).unlink()
         self.refused(f"deployment {OLD} doesn't say its base")
+
+    def test_a_rollback_never_booted(self):
+        """Run c1: every normal deepin's rollback lacks its layer until its
+        first boot; it isn't a fault, before that boot or after."""
+        over = self.r / D.OVERLAY.lstrip("/")
+        self.assertFalse((over / f"layer-{LAYER}").exists())
+        self.assertEqual(self.pre(), [])
+        shutil.rmtree(over / OLD)
+        self.assertEqual(self.pre(), [])
+        for d in (f"layer-{LAYER}/usr", f"layer-{LAYER}/etc", f"{OLD}/etc-upper", f"{OLD}/var-upper"):
+            (over / d).mkdir(parents=True)
+        self.assertEqual(self.pre(), [])
+
+    def test_why_no_header_was_kept(self):
+        why = "nvme0n1p3: can't make /mnt/x for its LUKS2 header (a directory above it, /mnt, is writable by its group or others (mode 0777))"
+        self.layout["storage"]["luks_headers"] = []
+        self.layout["warnings"] = ["something else", why]
+        self.refused("keeps 0 of the 1 LUKS2 headers", why)
+
+    def test_writable_json(self):
+        """Run r7's file: the switches are under "conf"."""
+        conf = {"enable": False, "booted": False, "whitelist": [], "overlayDirs": [], "overlayAllDirs": True, "clearAfterReboot": True, "cleanData": False}
+        put(self.r, D.WRITABLE, json.dumps({"version": 5, "conf": conf}))
+        self.assertEqual(self.pre(), [])
+        for k in ("enable", "booted"):
+            for j in ({"version": 5, "conf": dict(conf, **{k: True})}, {k: True}):
+                put(self.r, D.WRITABLE, json.dumps(j))
+                self.refused(f"{D.WRITABLE} has {k} on")
+        for j in ([], {"conf": None}):
+            put(self.r, D.WRITABLE, json.dumps(j))
+            self.assertEqual(self.pre(), [])
 
     def test_at_work(self):
         self.live.update(workers=["99 dpkg.real"], jobs=["/org/deepin/dde/Lastore1/Job1"])
@@ -271,7 +305,7 @@ class Record(System):
 
     def test_what_it_says(self):
         t = Path(self.rec("a")).read_text()
-        for ln in (f"booted {NEW}", f"status 0 {NEW}", f"status 1 {OLD}", f"deploy {OLD} base={OLDBASE} upper={LAYER} lower=none opt_upper=- opt_lower=-",
+        for ln in (f"booted {NEW}", f"status 0 {NEW}", f"status 1 {OLD}", f"deploy {OLD} base={OLDBASE} upper={LAYER} lower=default opt_upper={NEWLAYER} opt_lower=default:{NEW}",
                    f"persistent-uuid {DATAU}", f"fs / {ROOTU}", f"entry {OLD} linux=/boot/immutable/{OLD}/vmlinuz-{REL} initrd=/boot/immutable/{OLD}/initrd.img-{REL}",
                    "link /boot/boot .", 'luks luks_crypt0 token 0 {"keyslots":["0"],"type":"usec-full-crypt"}'):
             self.assertIn(ln, t.splitlines())
@@ -473,6 +507,73 @@ class Manifest(Tmp):
         for p in ("ostree/repo/objects/00/x.file", "persistent/ostree/repo/objects/00/x.file", "boot/immutable/repo/objects/00/x.file"):
             self.changed(p, False, c7="2")
 
+    def visit(self, unbooted=True, after=None):
+        """compare over a rollback visit, as run r7's added things; AFTER
+        is added to the later rows."""
+        over = "persistent/overlay/data"
+        first = json.loads(self.first.split("\t")[1])
+        before = dict(first, unbooted={OLD: [f"{over}/layer-{LAYER}"]}) if unbooted else first
+        old = {f"{over}/{OLD}": DIR, f"{over}/{OLD}/var-upper": DIR, f"{over}/{OLD}/var-upper/seen": ROWS, f"ostree/deploy/deepin/deploy/{OLDBASE}/usr/x": ROWS}
+        new = dict(old)
+        for d in (f"layer-{LAYER}", f"layer-{LAYER}/etc", f"layer-{LAYER}/usr", *(f"{OLD}/{x}" for x in ("etc-upper", "etc-work", "opt-work", "usr-upper", "usr-work", "var-work"))):
+            new[f"{over}/{d}"] = DIR
+        new[f"{over}/layer-{LAYER}/etc/resolv.conf"] = new[f"{over}/{OLD}/var-upper/log/new"] = ROWS
+        for k, v in (after or {}).items():
+            if v is None:
+                del new[k]
+            else:
+                new[k] = v
+        keep, self.first = self.first, f"{M.DEEPIN_DEFAULT}\t{json.dumps(before)}\n"
+        try:
+            return self.cmp(old, new, keep)
+        finally:
+            self.first = keep
+
+    def test_a_rollback_visit(self):
+        rc, out = self.visit()
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"deployment {OLD} was never booted before the backup and has been since", out)
+        self.assertNotIn("moved", out)
+        # One booted before the backup already gets no exception.
+        rc, out = self.visit(unbooted=False)
+        self.assertNotEqual(rc, 0, out)
+        self.assertNotIn("has been since", out)
+
+    def test_a_visit_excuses_only_what_it_adds(self):
+        over = "persistent/overlay/data"
+        for k, v in ((f"{over}/{OLD}/var-upper/seen", None), (f"{over}/{OLD}/var-upper/seen", ROWS[:5] + ["bb"] + ROWS[6:]),
+                     (f"ostree/deploy/deepin/deploy/{OLDBASE}/usr/x", None), (f"{over}/layer-{NEWLAYER}/etc/x", ROWS),
+                     (f"{over}/{NEW}/usr-upper/x", ROWS), (f"persistent/ostree/data/{OLD}/checkout/etc/x", ROWS)):
+            with self.subTest(k=k, v=v):
+                rc, out = self.visit(after={k: v})
+                self.assertNotEqual(rc, 0, out)
+
+    def test_the_unbooted(self):
+        r = self.tree()
+        mkdir(r, f"persistent/overlay/data/layer-{LAYER}")
+        put(r, f"persistent/ostree/data/{OLD}/config", f"upper={LAYER}\nlower=default\nopt_upper={NEWLAYER}\nopt_lower=default:{NEW}\n")
+        mkdir(r, f"persistent/overlay/data/layer-{NEWLAYER}")
+        self.assertNotIn("unbooted", M.deepin_default(str(r)))
+        (r / f"persistent/overlay/data/layer-{LAYER}").rmdir()
+        self.assertEqual(M.deepin_default(str(r))["unbooted"], {OLD: [f"persistent/overlay/data/layer-{LAYER}"]})
+        self.assertIn('"unbooted"', self.write(r, "u.tsv").splitlines()[0])
+
+    def test_a_visit_from_trees(self):
+        """write and compare over a tree, before and after the visit."""
+        r = self.tree()
+        put(r, f"persistent/ostree/data/{OLD}/config", f"upper={LAYER}\nlower=default\n")
+        put(r, f"persistent/overlay/data/{OLD}/var-upper/lib/x", "x")
+        self.write(r, "a.tsv")
+        put(r, f"persistent/overlay/data/layer-{LAYER}/etc/.updated", "x")
+        mkdir(r, f"persistent/overlay/data/layer-{LAYER}/usr")
+        mkdir(r, f"persistent/overlay/data/{OLD}/etc-upper")
+        put(r, f"persistent/overlay/data/{OLD}/var-upper/lib/y", "x")
+        self.write(r, "b.tsv")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = M.compare(str(self.t / "a.tsv"), str(self.t / "b.tsv"))
+        self.assertEqual(rc, 0, out.getvalue())
+
     def test_the_default_moved(self):
         rc, out = self.cmp({"boot/x": ROWS}, {"boot/x": ROWS}, self.first.replace(NEW, OLD))
         self.assertIn("the default deployment or its layers moved", out)
@@ -603,6 +704,69 @@ class Common(Tmp):
         (self.t / "h.img").write_text("x")
         self.assertEqual(subprocess.run(ask, capture_output=True, text=True).stdout, "h.img\n")
 
+    def keep(self, heads, files):
+        """keep_headers with dump's FILES in a private directory and HEADS
+        in the layout: its exit code, what it says, and the run directory."""
+        src, run = Path(tempfile.mkdtemp(dir=self.t)), Path(tempfile.mkdtemp(dir=self.t))
+        os.chmod(run, 0o777)
+        for n, b in files.items():
+            (src / n).write_bytes(b)
+        (run / "layout.json").write_text(json.dumps({"storage": {"luks_headers": heads} if heads is not None else {}}))
+        r = subprocess.run(["bash", "-c", functions(BS1 / "bs1-backup", "keep_headers") + f'\nkeep_headers "{src}" "{run}"'], capture_output=True, text=True)
+        self.assertEqual(r.stderr, "")
+        return r.returncode, r.stdout, run
+
+    def test_keep_headers(self):
+        b = os.urandom(3 << 20)
+        good = {"file": "luks2-header-nvme0n1p3.img", "bytes": len(b), "sha256": hashlib.sha256(b).hexdigest()}
+        n = good["file"]
+        rc, out, run = self.keep([good], {n: b})
+        self.assertEqual((rc, out), (0, ""))
+        self.assertEqual((run / n).read_bytes(), b)
+        self.assertEqual(stat.S_IMODE((run / n).stat().st_mode), 0o600)
+        for heads in (None, []):
+            rc, out, run = self.keep(heads, {})
+            self.assertEqual((rc, out, os.listdir(run)), (0, "", ["layout.json"]))
+        for head, files, want in ((dict(good, sha256="0" * 64), {n: b}, "isn't the one the layout lists"), (good, {n: b[:-1]}, "isn't the one the layout lists"),
+                                  (dict(good, bytes=1), {n: b}, "isn't the one the layout lists"), (good, {}, "can't keep"),
+                                  (dict(good, file="../x"), {n: b}, "isn't a file's name"), ({}, {n: b}, "isn't a file's name")):
+            with self.subTest(head=head):
+                rc, out, run = self.keep([head], files)
+                self.assertEqual(rc, 1)
+                self.assertIn(want, out)
+                self.assertEqual(os.listdir(run), ["layout.json"])
+
+    def test_phase_1s_headers_go_through_run(self):
+        """Run c1: dump keeps no header below the backup drive's root, 0777."""
+        t = (BS1 / "bs1-backup").read_text()
+        self.assertNotIn('dump_flags "$RUN"', t)
+        body = t[t.index("if [[ -n $(dump_flags x) ]]; then"):]
+        body = body[:body.index("\nfi\n", body.index("keep_headers")) + 4]
+        b = b"header"
+        for d in ("hbin", "run", "drive"):
+            (self.t / d).mkdir()
+        head = {"file": "h.img", "bytes": len(b), "sha256": hashlib.sha256(b).hexdigest()}
+        exe(self.t / "hbin/bko-holt", f"""#!/usr/bin/env bash
+echo "$@" >>"{self.t}/args"
+while [[ $# -gt 0 ]]; do [[ $1 != --luks-header-dir ]] || {{ stat -c %a "$2" >"{self.t}/mode"; printf header >"$2/h.img"; }}; shift; done
+echo '{json.dumps({"storage": {"luks_headers": [head]}})}'
+""")
+        for deepin in ("true", "false"):
+            for f in (*(self.t / "drive").iterdir(), self.t / "args"):
+                f.unlink(missing_ok=True)
+            sh = (f"set -u\ndie() {{ echo \"$@\"; exit 1; }}\nis_deepin() {{ {deepin}; }}\nis_sysupdate() {{ false; }}\nhdr= disk=nvme0n1 BIN={self.t}/hbin SYS_RUN={self.t}/run "
+                  f"RUN={self.t}/drive LOG={self.t}/log\n{functions(BS1 / 'bs1-backup', 'dump_flags', 'keep_headers')}\n{body}\necho \"hdr=$hdr\"\n")
+            r = subprocess.run(["bash", "-c", sh], capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "hdr=\n", ""))
+            self.assertEqual(os.listdir(self.t / "run"), [], "the private copy stays")
+            if deepin == "true":
+                self.assertEqual((self.t / "mode").read_text(), "700\n")
+                self.assertEqual((self.t / "drive/h.img").read_bytes(), b)
+                self.assertIn(f"--luks-header-dir {self.t}/run/bs1-hdr.", (self.t / "args").read_text())
+            else:
+                self.assertEqual(os.listdir(self.t / "drive"), ["layout.json"])
+                self.assertNotIn("--luks-header-dir", (self.t / "args").read_text())
+
 
 @unittest.skipUnless(BASH44, "needs bash 4.4")
 class Unlock(Tmp):
@@ -712,7 +876,7 @@ class Wiring(unittest.TestCase):
     def test_backup(self):
         t = (BS1 / "bs1-backup").read_text()
         self.order(t, "    if is_deepin; then why=$(deepin_settle)", "why=$(deepin_preflight \"$tmp\")",
-                   "\nif is_deepin; then\n", "deepin_settle", "deepin_busy) ||", "deepin_hold_updates", "deepin-before.txt", "deepin_preflight \"$RUN/layout.json\"",
+                   "\nif is_deepin; then\n", "deepin_settle", "deepin_busy) ||", "deepin_hold_updates", "deepin-before.txt", "keep_headers \"$hdr\" \"$RUN\"", "deepin_preflight \"$RUN/layout.json\"",
                    "kept_headers \"$RUN\"", "bs1-deepin\" fsck", "bs1-deepin\" record \"$TREE\"", "deepin-after.txt")
 
     def test_verify(self):

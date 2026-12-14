@@ -8,7 +8,8 @@ bs1-deepin preflight LAYOUT       the immutable mode on and its writable mode
                                   for the next boot, nothing of
                                   deepin-immutable-ctl's, apt's or dpkg's at
                                   work (busy), the default deployment the
-                                  booted one, every deployment's parts and
+                                  booted one, every deployment's checkout
+                                  and base, the booted one's layers and
                                   both GRUB entries' kernels and initrds
                                   there, and a LAYOUT load restores: no
                                   refusal in its boot.deepin, its four
@@ -163,9 +164,19 @@ def deployment(ext):
             **{k: cfg.get(k) or "-" for k in ("upper", "lower", "opt_upper", "opt_lower")}}
 
 
+def parts(ext, d):
+    """The directories a deploy makes for deployment EXT: there whether it
+    was ever booted or not."""
+    return [f"{DATA}/{ext}/checkout", f"{BASES}/{d['base']}"]
+
+
 def layers(ext, d):
-    """The directories deployment EXT is made of."""
-    r = [f"{DATA}/{ext}/checkout", f"{OVERLAY}/{ext}", f"{BASES}/{d['base']}"]
+    """The directories of deployment EXT's modifications.  A deploy only
+    writes a layer's hash into the config, and the deployment's first boot
+    makes the directory (deepin-immutable-mount-root), so a rollback
+    deployment never booted lacks its own, on every deepin (run c1); only the
+    running one has all of its.  bko-holt has it so too (absent_layers)."""
+    r = [f"{OVERLAY}/{ext}"]
     for k in ("upper", "lower", "opt_upper", "opt_lower"):
         v = d[k]
         if v in ("-", "default", "none"):
@@ -220,7 +231,9 @@ def immutable(s=None):
 
 def writable():
     """deepin-immutable-writable's state: what makes the read-only parts
-    writable, now or at the next boot."""
+    writable, now or at the next boot.  Its file has the settings under
+    "conf" ({"version": 5, "conf": {"enable": false, "booted": false, ...}}:
+    run r7); beside it is taken too."""
     r = []
     s = text(WRITABLE)
     if s is not None:
@@ -228,7 +241,9 @@ def writable():
             j = json.loads(s)
         except ValueError:
             return [f"{WRITABLE} isn't JSON"]
-        r += [f"{WRITABLE} has {k} on" for k in ("enable", "booted") if isinstance(j, dict) and j.get(k) is True]
+        j = j if isinstance(j, dict) else {}
+        conf = j["conf"] if isinstance(j.get("conf"), dict) else {}
+        r += [f"{WRITABLE} has {k} on" for k in ("enable", "booted") if True in (j.get(k), conf.get(k))]
     if exists(WRITABLE_RUN) and (text(WRITABLE_RUN) or "").strip().lower() not in ("false", "0", "no"):
         r.append(f"{WRITABLE_RUN} is there")
     return r
@@ -458,7 +473,9 @@ def preflight(layout_path, live=None):
                  if (x.get("content") or {}).get("type") == "crypto_LUKS")
     heads = len(st.get("luks_headers") or [])
     if heads < crypts:
-        problems.append(f"the dump keeps {heads} of the {crypts} LUKS2 headers: load would make new volume keys, and deepin's usec-full-crypt token would be gone (dump --keep-luks-header all)")
+        # Why, in the dump's own words: only its layout has them.
+        why = next((w for w in layout.get("warnings") or [] if "LUKS2 header" in w and not w.startswith("deepin:")), None)
+        problems.append(f"the dump keeps {heads} of the {crypts} LUKS2 headers: load would make new volume keys, and deepin's usec-full-crypt token would be gone (dump --keep-luks-header all)" + (f": {why}" if why else ""))
     # The system.
     if not live["immutable"]:
         problems.append(f"{CTL} --immutable-status doesn't say \"Immutable mode:true\": this BackShot1 backs up only an immutable deepin")
@@ -490,7 +507,7 @@ def preflight(layout_path, live=None):
         if d["base"] == "-":
             problems.append(f"deployment {ext} doesn't say its base ({PARENT})")
             continue
-        gone = [p for p in layers(ext, d) if not os.path.isdir(ROOT + p)]
+        gone = [p for p in parts(ext, d) + (layers(ext, d) if ext == boot else []) if not os.path.isdir(ROOT + p)]
         if gone:
             problems.append(f"deployment {ext} lacks {' '.join(gone)}")
     entries = grub_entries(text("/boot/grub/grub.cfg"))

@@ -1807,8 +1807,9 @@ Linux later).  Built 2026-12-09 (GN10):
   set, or systemd-sysupdate or fwupd is at work (`bs1-sysupdate preflight`,
   `busy`); stops and masks `systemd-sysupdate-{update,reboot}`,
   `systemd-sysupdated`, `systemd-sysupdate@` and `fwupd` for the boot
-  (--runtime); dumps with `--luks-header-dir RUN` (load reads the kept LUKS2
-  header beside the layout); records `baseline/sysupdate.txt` (slots, raw
+  (--runtime); dumps the kept LUKS2 header to a private directory in `/run`
+  and copies it beside the layout, where load reads it (`keep_headers`, as on
+  deepin below); records `baseline/sysupdate.txt` (slots, raw
   partitions' SHA-256, UKIs, boot entry variables, command line); after the
   manifest, stages the four raw partitions on the drive with `bko-holt
   rawpart-stage` (each checked against the dump), binds them read-only at
@@ -1849,11 +1850,15 @@ and `/boot/efi`, never the overlays.  Not yet run, in QEMU or on a testbed.
   immutable mode off or the writable mode on; a merge, a clean-up or a
   rollback's `/var` that waits for a reboot; a new deployment not booted yet,
   or the rollback entry booted; deepin-immutable-ctl, apt, dpkg or a lastore
-  job at work; a deployment that lacks its base, checkout or a layer; a
+  job at work; a deployment that lacks its base or checkout, or the booted
+  one a layer (a rollback deployment never booted lacks its own, always); a
   kernel or initrd grub.cfg names that isn't there; a dump without
   `boot.deepin` or a LUKS2 header.
 - **The LUKS2 header is kept** (`dump --keep-luks-header all
-  --luks-header-dir RUN`): the volume key, the key slot and deepin's
+  --luks-header-dir /run/bs1-hdr.X`, then copied beside the layout, mode
+  0600, each copy checked by size and SHA-256; dump writes none below a
+  directory others can change, and the first run's backup drive had a 0777
+  root): the volume key, the key slot and deepin's
   `usec-full-crypt` token come back.  It holds the source's key slots, as
   the run directory's `repo-password` opens its backup: the drive stays with
   the testbeds.
@@ -1877,7 +1882,8 @@ and `/boot/efi`, never the overlays.  Not yet run, in QEMU or on a testbed.
   Deepin 25 Community (DATE)", type the passphrase, then `backshot1
   check-boot NAME`: the checkout, base, kernel and initrd that boot used
   are the baseline's.  That boot writes the rollback deployment's own /var
-  layer, so run `verify` before it, not after.
+  layer, so run `verify` before it, not after.  (Where that was its first
+  boot, the manifest comparison expects what it added to its own layers.)
 - **Attended by default**: someone types the passphrase at each boot, so
   `cycle` refuses it; drive the steps one at a time.  deepin's own keyscript
   (`usec-askpass`) reads no key file.  bs1-luks has the automatic way

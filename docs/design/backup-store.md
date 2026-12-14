@@ -135,7 +135,14 @@ against well over 100.
    snapshot:" (every snapshot with no README.txt; the newest only with a
    README.txt but no usable ID), so the rename is no longer "rename only".
 3. **Where on an sftp server or a plain directory?** Approved 2026-12-07: the
-   `backotter/` folder at the path the user gives, same layout.
+   `backotter/` folder at the path the user gives, same layout.  An
+   `sftp://HOST/PATH` address's PATH is always from `/`, not from the
+   login's home (approved 2026-12-10 by the user): rustic-bko reaches an
+   sftp server through opendal, whose root is always absolute, so
+   `sftp://nas.local/backotter/lovelace` is `/backotter/lovelace` on
+   the server.  bko-rescue reads it so (built 2026-12-10, rescue's
+   app/repo.rs `sftp_env`); bko-holt's own runs not yet (holt-json.md's
+   open question 49).
 
 ## BackShot1 and mybig512
 

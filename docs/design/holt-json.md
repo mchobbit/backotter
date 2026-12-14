@@ -7221,3 +7221,33 @@ Built 2026-12-07 (RT10N_FIX).
     flag fails safe: it refuses the run, "unknown argument").
     As built: `FEATURES` names none; look at it again when the list is
     next changed.
+49. **bko-holt's own sftp runs** (from the sftp host-key screen's build,
+    rescue-tui.md, 2026-12-10; answered: approved 2026-12-10 by the user;
+    not built yet).  bko-rescue gives rustic-bko an sftp repository as
+    `--repository opendal:sftp` with `OPENDAL_*` variables (rescue's
+    app/repo.rs, `sftp_env`), since rustic-bko has no `sftp:` backend.
+    bko-holt's own rustic-bko runs (`luks-headers`, `snapshot-layout`,
+    load's restore and every other run with `--repo`) still pass
+    `--repository sftp://...`, which rustic-bko refuses, so no restore
+    from an sftp server gets past them.
+    *Answer:* a batch of its own for bko-holt:
+    - `--ssh-key FILE` beside `--repo` (the key stays in its file), and
+      the same translation bko-rescue's `sftp_env`
+      makes: `--repository opendal:sftp`, `OPENDAL_ENDPOINT=ssh://HOST:PORT`
+      (the port always), `OPENDAL_ROOT=/PATH`, `OPENDAL_USER`,
+      `OPENDAL_KEY=FILE` and `OPENDAL_KNOWN_HOSTS_STRATEGY=strict`; the
+      login name and host checked as repo.rs checks them.
+    - Keys only in v1: no password login.
+    - The server's key is in root's known_hosts in RAM, put there before
+      bko-holt runs (bko-rescue's host-key screen, app/hostkey.rs);
+      bko-holt adds none and asks nothing (strict: an unknown key fails).
+    - An `sftp://` address's path is always from `/` (opendal's root is
+      absolute), not from the login's home as restic's `sftp:` takes it
+      (backup-store.md, stick-config.md).
+    - The login name is the address's (`sftp://USER@HOST/...`), else
+      root.
+    - opendal's folder creation is left as it is, no fork patch: its sftp
+      service makes each folder of `OPENDAL_ROOT` that isn't there when it
+      connects (opendal-service-sftp 0.59.5, core.rs), so a path typed
+      wrong leaves empty folders on the server and then finds no
+      repository there.

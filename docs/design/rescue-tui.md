@@ -1642,7 +1642,11 @@ holt_schema.py over the scenarios.  No holt change.
   bko-holt's own rustic-bko runs (`luks-headers`, `snapshot-layout`,
   load's restore) still pass `--repository sftp://...`, which rustic-bko
   refuses: an sftp restore needs bko-holt to pass the same opendal form
-  and the key.
+  and the key.  Approved 2026-12-10 by the user, not built yet:
+  bko-holt's own batch, `--ssh-key FILE` and this same translation (keys
+  only in v1, the server's key in root's known_hosts in RAM, the path
+  always from `/`, the login name the address's else root, opendal's
+  folder creation left as it is); holt-json.md's open question 49.
 - **Built since (2026-12-09, backup-store.md):** the scan of this computer's
   disks for backups.  `bko-store scan --json` (the stick's helper) runs once
   a session before Type a location; what it finds is listed in Type a

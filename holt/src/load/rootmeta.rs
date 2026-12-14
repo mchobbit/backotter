@@ -17,9 +17,10 @@
 //! where the source's file system has none.  Load's restore stage puts them
 //! back once the archiver has run, before it lists the atimes for the boot
 //! stage to put back (so a boot stage's read of `/` moves its atime back
-//! too).  Only for a snapshot named by its ID alone: one named `ID:PATH`
-//! (the old layout's `ID:/mnt/bko-src`) has its root's node, which
-//! `--target-metadata` restores.
+//! too).  Only for a snapshot named by its ID alone, or as `ID:/` (its
+//! root has no node either; approved 2026-12-10): one named `ID:PATH` (the
+//! old layout's `ID:/mnt/bko-src`) has its root's node, which
+//! `--target-metadata` restores (`whole_snapshot`).
 //!
 //! What `root-meta` does, in this order, to TARGET (a directory, not
 //! followed if a symlink: then it fails):
@@ -58,6 +59,15 @@
 use crate::json::{Obj, Value};
 use std::io;
 use std::path::Path;
+
+/// Whether SNAPSHOT names a whole snapshot, whose root has no node: an ID
+/// alone (or `latest`), or `ID:/` (approved 2026-12-10, stick-backup.md
+/// "Review answers"); not `ID:PATH`, a snapshot of a path, whose node in
+/// the backup gives the root its metadata.
+#[must_use]
+pub fn whole_snapshot(snapshot: &str) -> bool {
+    snapshot.split_once(':').is_none_or(|(_, p)| p == "/")
+}
 
 /// The layout's key (bko-store's `system-json --root`).
 pub const KEY: &str = "snapshot_root";
@@ -610,7 +620,7 @@ impl super::commands::Builder<'_> {
     /// the backup is restored, where the layout keeps it.
     pub(crate) fn root_meta_by_hand_note(&mut self) -> Vec<super::commands::Cmd> {
         match RootMeta::of_layout(&self.layout.v) {
-            Ok(Some(m)) if !self.opts.snapshot.contains(':') => {
+            Ok(Some(m)) if whole_snapshot(&self.opts.snapshot) => {
                 let mut argv = vec![
                     "bko-holt".to_string(),
                     "root-meta".into(),
@@ -637,8 +647,8 @@ impl super::commands::Builder<'_> {
     /// snapshots, thin volumes and raw partitions): the layout's
     /// `snapshot_root` put back on the target's root by `bko-holt
     /// root-meta`.  None without one; a note for a snapshot named
-    /// `ID:PATH` (its root has its node) or a system that isn't Linux; a
-    /// problem for one this can't read.
+    /// `ID:PATH` (its root has its node; `ID:/` is a whole snapshot) or a
+    /// system that isn't Linux; a problem for one this can't read.
     pub(crate) fn root_meta_cmds(&mut self) -> Vec<super::commands::Cmd> {
         use super::commands::Cmd;
         let m = match RootMeta::of_layout(&self.layout.v) {
@@ -649,7 +659,7 @@ impl super::commands::Builder<'_> {
                 return Vec::new();
             }
         };
-        if self.opts.snapshot.contains(':') {
+        if !whole_snapshot(&self.opts.snapshot) {
             return vec![Cmd::note(format!(
                 "the layout keeps the root directory's own metadata ({KEY}) for a snapshot of / alone; snapshot {} is of a path, whose node in the backup gave the root its metadata (--target-metadata)",
                 self.opts.snapshot
@@ -1490,6 +1500,17 @@ mod tests {
         assert_eq!(apply(Path::new("/t"), &m, &mut f).failed.len(), 1);
     }
 
+    /// `ID:/` names the whole snapshot as a bare ID does; a path doesn't.
+    #[test]
+    fn whole_snapshots() {
+        for s in ["1a2b3c4d", "latest", "1a2b3c4d:/", "latest:/"] {
+            assert!(whole_snapshot(s), "{s}");
+        }
+        for s in ["1a2b3c4d:/mnt/bko-src", "1a2b3c4d:", "1a2b3c4d://", "1a2b3c4d:/etc"] {
+            assert!(!whole_snapshot(s), "{s}");
+        }
+    }
+
     /// The namespaces it makes exact, and those it leaves alone.
     #[test]
     fn managed_namespaces() {
@@ -1577,6 +1598,17 @@ mod tests {
                 .any(|c| c.argv.get(1).map(String::as_str) == Some("root-meta"))
         );
         assert_eq!(none.len(), cmds.len() - 1);
+        // `ID:/` is the whole snapshot: the same step.
+        let slash = restore_stage(&plan(
+            Some(m.to_value()),
+            &["--repo", "/srv/r", "--snapshot", "1a2b3c4d:/"],
+        ));
+        let sr = slash
+            .iter()
+            .find(|c| c.argv.get(1).map(String::as_str) == Some("root-meta"))
+            .expect("root-meta for ID:/");
+        assert_eq!(sr.argv[1..], want[..]);
+        assert!(!slash.iter().any(|c| c.is_note() && c.why.as_deref().is_some_and(|w| w.contains("is of a path"))));
         // A snapshot of a path keeps its root's node: a note, no step.
         let old = plan(
             Some(m.to_value()),

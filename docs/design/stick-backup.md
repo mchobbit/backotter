@@ -339,7 +339,8 @@ Built 2026-12-09:
   on a system that isn't Linux (a note); without `--repo` the plan's note
   gives the command to run by hand.  A `snapshot_root` this bko-holt can't
   read (another schema, a bad value) refuses the plan.
-- **Review answers** (approved 2026-12-10 by the user; neither built yet):
+- **Review answers** (approved 2026-12-10 by the user; the second built
+  2026-12-14):
   - *btrfs compression on `/`.*  The source's `btrfs.compression` is put
     back with the other xattrs (step 3), but setting the inode flags last
     (step 7) can change it again: on btrfs the compression flags and the
@@ -350,9 +351,10 @@ Built 2026-12-09:
     rootmeta.rs sets all the flags in one call and sets the xattr only
     in step 3.
   - *A snapshot named `ID:/`* counts as a whole-snapshot ID: its root has
-    no node either, so root-meta runs for it as for a bare ID.  Today
-    any `:` in `--snapshot` makes it `ID:PATH` (rootmeta.rs
-    `root_meta_cmds`, `root_meta_by_hand_note`: the note instead).
+    no node either, so root-meta runs for it as for a bare ID.  Built
+    2026-12-14 (rootmeta.rs `whole_snapshot`, used by `root_meta_cmds`
+    and `root_meta_by_hand_note`); `ID:PATH` with any other path keeps
+    the note.
 - **Check.**  bko-stick-restore, right after `--through restore`, runs
   `bko-store root-compare LAYOUT TARGET` beside D8's compare: mode, owner,
   mtime, xattrs, flags and project ID against `snapshot_root` (not the

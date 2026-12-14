@@ -160,6 +160,10 @@ enum Ident {
     Dec(u64, usize),
     Name(Kind, String),
     Path(Kind, String),
+    /// A value replaced only where something around it says what it is
+    /// (`Collector::learn_keyed`): the value, and each form it takes as
+    /// [before, the value as written there, after].
+    Keyed(Kind, String, Vec<[String; 3]>),
     /// A string given to be stripped (report-bug's `--strip-file`): replaced
     /// wherever it appears, as an other identifier.
     Strip(String),

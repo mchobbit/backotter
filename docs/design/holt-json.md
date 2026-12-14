@@ -1303,7 +1303,8 @@ same bytes: the stick isn't read again between the check and the write.
 ### `bko-holt-luks-headers` (open question 12)
 
 `bko-holt luks-headers LAYOUT DIR --repo REPO --password-file FILE
-[--snapshot ID] [--archiver PROGRAM] --json`: the LUKS2 headers the dump
+[--ssh-key FILE] [--snapshot ID] [--archiver PROGRAM] --json`: the LUKS2
+headers the dump
 LAYOUT kept (`storage.luks_headers`: `dump --keep-luks-header DEV`, or
 `--keep-luks-header all` for every LUKS2 container (a stick backup's,
 stick-stacks D4), and an Ubuntu Core's encrypted partitions always),
@@ -1329,17 +1330,18 @@ DIR for `load LAYOUT --luks-header-dir DIR` (`src/luksfetch.rs`).
   every tree, whatever the layout kept (`!/.bko-holt/luks-headers/**`,
   `!/.bko-holt/luks-headers`, `!/.bko-holt/system.json`,
   `!/.bko-holt/source-open.json` (the opener's document a stick backup of
-  stacked disks keeps, stick-stacks.md E3), and `!/.bko-holt` when no raw
-  volume is under it: five `--glob` arguments when nothing else is left
-  out, else lines of its glob file): key material never
+  stacked disks keeps, stick-stacks.md E3), and `!/.bko-holt/**` and
+  `!/.bko-holt` when no raw volume is under it: six `--glob` arguments
+  when nothing else is left out, else lines of its glob file): key
+  material never
   lands on the restored disks, nor the backup tool's directories, even
   when the layout given is another backup's.  Approved 2026-12-10 by the
   user: `!/.bko-holt/source-open.json` always (built 2026-12-10,
   ad7a9fb7), and `!/.bko-holt/**` beside `!/.bko-holt` when the layout
   has no raw volumes (`!/.bko-holt` leaves out the one path it names,
-  not what is under it: stick-backup.md, B6).  The `/**` glob is not
-  built yet: load/commands.rs's `restore` adds `!/.bko-holt` alone, so
-  a file under `/.bko-holt` that no other glob names comes back.
+  not what is under it: stick-backup.md, B6), built 2026-12-14
+  (load/commands.rs's `restore`): a file under `/.bko-holt` that no
+  other glob names no longer comes back.
 - How: for each header, the archiver's `dump` of that one file, read-only
   toward the repository and every disk: `rustic-bko --repository REPO
   --password-file FILE --no-progress dump SNAPSHOT:/.bko-holt/luks-headers/FILE`
@@ -1380,8 +1382,9 @@ DIR for `load LAYOUT --luks-header-dir DIR` (`src/luksfetch.rs`).
 
 ### `bko-holt-snapshot-layout` (open question 15)
 
-`bko-holt snapshot-layout OUT --repo REPO --password-file FILE [--snapshot
-ID] [--install-id ID] [--archiver PROGRAM] --json`: the disk layout the
+`bko-holt snapshot-layout OUT --repo REPO --password-file FILE [--ssh-key
+FILE] [--snapshot ID] [--install-id ID] [--archiver PROGRAM] --json`: the
+disk layout the
 snapshot's own system.json carries, read from the backup and written to OUT
 for `load` (`src/snaplayout.rs`; stick-config.md's "Which copy wins", step
 2).
@@ -7232,7 +7235,7 @@ Built 2026-12-07 (RT10N_FIX).
     next changed.
 49. **bko-holt's own sftp runs** (from the sftp host-key screen's build,
     rescue-tui.md, 2026-12-10; answered: approved 2026-12-10 by the user;
-    not built yet).  bko-rescue gives rustic-bko an sftp repository as
+    built 2026-12-14).  bko-rescue gives rustic-bko an sftp repository as
     `--repository opendal:sftp` with `OPENDAL_*` variables (rescue's
     app/repo.rs, `sftp_env`), since rustic-bko has no `sftp:` backend.
     bko-holt's own rustic-bko runs (`luks-headers`, `snapshot-layout`,
@@ -7260,3 +7263,38 @@ Built 2026-12-07 (RT10N_FIX).
       connects (opendal-service-sftp 0.59.5, core.rs), so a path typed
       wrong leaves empty folders on the server and then finds no
       repository there.
+    *Built:* holt/src/sftp.rs (`parse`, `env`, `archiver_repo`, `check`):
+    `load`, `luks-headers` and `snapshot-layout` take `--ssh-key FILE`
+    (an absolute path; with an `sftp://` `--repo` and rustic-bko only,
+    else bad arguments; under --json checked as a key file is, load's
+    `key_file_unsafe` problem with `--ssh-key FILE` in its text).  An
+    `sftp://` address rustic-bko can't be given (no path, a password, a
+    login name or host as repo.rs refuses them, a bad port) is refused as
+    bad arguments.  The variables are set on every archiver step of
+    load's restore stage (`Cmd::archiver`: the restore, the msdosfs
+    wrapper, the `restore --help` check, the shared snapshots' and raw
+    images' scripts; the plan shows them before the command and in each
+    step's `env`), on the raw-image listing (rawlist.rs, through
+    `Runner::run_archiver`'s new ENV) and on luks-headers' and
+    snapshot-layout's dumps (`luksfetch::run_dump`).  `OPENDAL_USER` is
+    always set, root when the address names none.  restic-bko keeps its
+    own `sftp:` backend: an address goes to it as it is, and `--ssh-key`
+    is refused.  `report-bug` takes `--ssh-key`'s and `OPENDAL_KEY`'s
+    paths as key files and an sftp repository's host and login name (root
+    kept) as a hostname and a user name, its folder as a secret when 8
+    characters or more (a shorter one only where it is named as
+    `OPENDAL_ROOT`: `OPENDAL_ROOT=R` and the env pair, e8943e2a), from
+    `--repo` and from the `OPENDAL_*` variables alone.  The ssh masters
+    opendal's ssh leaves (`ssh -M -f -o ControlPersist=yes`, a daemon out
+    of the archiver's group) are ended after each run however it ended:
+    each sftp run gets its own `XDG_STATE_HOME` and its sockets get `ssh
+    -O exit` (sftp.rs `Masters`, 1ee41906; bko-rescue's jobs the same,
+    sys.rs `SshState`, 43079aa4).  bko-rescue's `repo::place` refuses an
+    sftp address as `parse` does, and gives `OPENDAL_USER=root` when the
+    address names none (c0374903).  bko-rescue passes the session's key copy (`ssh-key`, one of
+    its secret files, so also a `--wipe-secret`) as `--ssh-key` on
+    luks-headers, snapshot-layout and every load with `--repo`, for an
+    sftp address only, and none after `keys_done` (holt_args.rs,
+    `App::ssh_key_for`).  No new crates.  Tested with fakes only (unit
+    tests and json_cli's fake archivers); not yet tried against a real
+    sftp server.

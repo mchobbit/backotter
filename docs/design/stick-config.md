@@ -327,8 +327,9 @@ server, never from the login's home as restic's `sftp:` takes it
 opendal, whose root is absolute.  The login name is the URL's USER, else
 root; the login is by key only (no password), and the server's key must
 be in root's known_hosts in RAM first (bko-rescue's host-key screen).
-bko-rescue does so (built 2026-12-10); bko-holt's own runs not yet
-(holt-json.md's open question 49, backup-store.md's open question 3).
+bko-rescue does so (built 2026-12-10), and bko-holt's own runs too
+(built 2026-12-14: holt/src/sftp.rs, `--ssh-key FILE`; holt-json.md's
+open question 49, backup-store.md's open question 3).
 
 Readers (`bko-holt stick`, holt-json.md's "bko-holt-stick") strip a UTF-8
 byte-order mark first, since some Windows editors write one and JSON

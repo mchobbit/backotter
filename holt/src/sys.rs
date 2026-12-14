@@ -26,8 +26,15 @@ pub trait Runner {
     /// repository over a slow link can outlast `time_limit`.  Its standard
     /// output when it exits 0, else why not, with its own last line where
     /// there is one.  ASKS: it may ask for the password on the terminal.
-    fn run_archiver(&self, path: &str, args: &[&str], asks: bool) -> Result<String, String> {
-        let _ = asks;
+    /// ENV: the variables it runs with (an sftp repository's, crate::sftp).
+    fn run_archiver(
+        &self,
+        path: &str,
+        args: &[&str],
+        env: &[(String, String)],
+        asks: bool,
+    ) -> Result<String, String> {
+        let _ = (asks, env);
         self.run_file(path, args)
             .ok_or_else(|| format!("{path} failed"))
     }
@@ -94,12 +101,18 @@ impl Runner for RealRunner {
         self.exec(p, args)
     }
 
-    fn run_archiver(&self, path: &str, args: &[&str], asks: bool) -> Result<String, String> {
+    fn run_archiver(
+        &self,
+        path: &str,
+        args: &[&str],
+        env: &[(String, String)],
+        asks: bool,
+    ) -> Result<String, String> {
         let argv: Vec<String> = std::iter::once(&path)
             .chain(args)
             .map(ToString::to_string)
             .collect();
-        crate::luksfetch::run_dump(&argv, MAX_STDOUT, !asks, asks)
+        crate::luksfetch::run_dump(&argv, env, MAX_STDOUT, !asks, asks)
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .map_err(|e| match e {
                 crate::luksfetch::DumpFailed::Fetch { why, .. }
@@ -967,8 +980,14 @@ impl Sys {
     }
 
     /// Runs load's archiver; see `Runner::run_archiver`.
-    pub fn run_archiver(&self, path: &str, args: &[&str], asks: bool) -> Result<String, String> {
-        self.runner.run_archiver(path, args, asks)
+    pub fn run_archiver(
+        &self,
+        path: &str,
+        args: &[&str],
+        env: &[(String, String)],
+        asks: bool,
+    ) -> Result<String, String> {
+        self.runner.run_archiver(path, args, env, asks)
     }
 
     /// Whether a system tool `run` would run is installed; see

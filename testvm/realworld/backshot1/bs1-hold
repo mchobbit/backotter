@@ -31,7 +31,7 @@
 # Everything is runtime: the state is /run/bs1-hold/state and the masks are
 # systemd's in /run, so a reboot undoes it all and nothing lands in the tree
 # a backup reads or a verify compares.  Nothing on a system without systemd
-# as PID 1 (HOLD=none).  POSIX sh: dash and BusyBox ash too.
+# (HOLD=none).  POSIX sh: dash and BusyBox ash too.
 #
 # It never holds a unit of bs1-common's UPDATERS, SNAPSHOTTERS,
 # UPDATER_DAEMONS or SYSUPDATE_MASK: bs1-backup and bs1-verify stop and judge
@@ -79,11 +79,13 @@ usage() { echo "usage: bs1-hold on|off|status" >&2; exit 2; }
 [ $# -eq 1 ] || usage
 case $1 in on|off|status) ;; *) usage ;; esac
 [ "$(id -u)" = 0 ] || { echo "bs1-hold: run it as root" >&2; exit 3; }
-# PID 1's program, as bs1-common's pid1_name reads it, not /run/systemd/system:
-# KaOS's dinit makes that directory, and systemd-run can't work there.
+# Systemd is PID 1's name, as bs1-common's pid1_name reads it, never
+# /run/systemd/system: KaOS's dinit makes that directory (its rcboot.sh) and
+# keeps systemctl and systemd-run, which can't work there.  A PID 1 started
+# as init is named by its executable (KaOS's /sbin/init links to dinit).
 pid1=$(cat "$R/proc/1/comm" 2>/dev/null)
 if [ "$pid1" = init ]; then
-    pid1=$(readlink "$R/proc/1/exe" 2>/dev/null)
+    pid1=$(readlink "$R/proc/1/exe" 2>/dev/null) || pid1=init
     pid1=${pid1##*/}
     pid1=${pid1% (deleted)}
 fi

@@ -615,7 +615,12 @@ stacked disks keeps): five `--glob` arguments, or one more line of the glob
 file; re-blessed 2026-12-10 for that alone.  Since E4 (2026-12-10) the
 snapper roots' plans (leap16, microos, tumbleweed) let the mount-point
 directories their alias shows bare through again: `**` first in the glob
-file, then those paths after the aliases' exclusions.  At boot they regenerate nothing: the check of modeenv against
+file, then those paths after the aliases' exclusions.  Since
+stick-backup.md B6 (approved 2026-12-10, built 2026-12-14) a plan whose
+layout has no raw volumes also leaves out `/.bko-holt/**`, before
+`/.bko-holt` (a glob leaves out only the path it names): six `--glob`
+arguments, or one more line of the glob file; the plans changed only so,
+by that one glob.  At boot they regenerate nothing: the check of modeenv against
 the restored trees, `bko-holt snapcore-boot-areas`, the log and the atimes;
 no grub-install, update-grub, chroot or NVRAM entry.  The kept headers' key
 files and header files are the golden plans' own (common/mod.rs, "The

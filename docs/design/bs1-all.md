@@ -259,8 +259,11 @@ layouts, then the rest; and ends on a row that needs nobody.
   hands-free), Manjaro's GRUB cryptodisk (two prompts at A's and at B's boot),
   Alpine LUKS (one each); then Aeon, the canary (the newest L, the first
   `cycle --hold` and the first relabel); Bazzite, Proxmox, Void ZBM, Gentoo
-  systemd LUKS, Guix LUKS, PikaOS LUKS; the other LUKS rows (Devuan to Artix
-  OpenRC); the plain ones; Gentoo OpenRC btrfs last.
+  systemd LUKS, PikaOS LUKS (run pika-4-20261127-070909, the newest whose
+  restore passed; 064355 isn't on mybig512); the other LUKS rows (Devuan to
+  Artix OpenRC); the plain ones; Gentoo OpenRC btrfs last. Guix LUKS goes
+  right after Alpine, before Aeon (user, 2026-12-14: front-load whatever may
+  need a person), as its GRUB may ask for the passphrase (rows.json).
 - **x13:** Vanilla OS (typed once per restored boot, steps mode), KaOS (the
   same), Kubuntu (typed at its first boot only), pearOS (typed at every
   boot); then NixOS LUKS, Debian 13, CachyOS ZFS, Fedora 44, Ubuntu 24.04,
@@ -330,9 +333,9 @@ testbed's lock unless named read-only.
 - On the drive as `backshot1/bs1-hold`, `#!/bin/sh`, POSIX (dash, busybox
   ash), as root on the installed system. No argument but the word; nothing
   read from the drive.
-- **No systemd** (PID 1's program isn't `systemd`, read as bs1-common's
-  `pid1_name` does; KaOS's dinit makes `/run/systemd/system` too): every
-  word prints `HOLD=none` and exits 0.
+- **No systemd** (PID 1 isn't systemd, by its name, or its executable's when
+  started as init; never `/run/systemd/system`, which KaOS's dinit makes;
+  2026-12-14): every word prints `HOLD=none` and exits 0.
 - **`on`:** in order, each step only if not done already (idempotent):
   1. a transient unit `bs1-hold-inhibit.service` running `systemd-inhibit
      --what=sleep:idle:handle-lid-switch --who=BackShot1 --why=BackShot1All

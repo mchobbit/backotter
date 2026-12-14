@@ -286,7 +286,7 @@ out.  Load's globs (approved 2026-12-10 by the user): always
 `!/.bko-holt/source-open.json` (built 2026-12-10, ad7a9fb7: the stacked
 run's document no longer comes back), and `!/.bko-holt/**` beside
 `!/.bko-holt` when the layout has no raw volumes, so nothing under it
-comes back either (not built yet; holt-json.md, "bko-holt-luks-headers").
+comes back either (built 2026-12-14; holt-json.md, "bko-holt-luks-headers").
 Built 2026-12-09 (bko-stick-backup, bko-store `raw-of`; tests:
 test_stick_backup_store.py `BkoHoltDir`, `test_raw_of_*`).  A stick
 backup takes no raw volume's image itself, so a layout with raw volumes
@@ -339,20 +339,24 @@ Built 2026-12-09:
   on a system that isn't Linux (a note); without `--repo` the plan's note
   gives the command to run by hand.  A `snapshot_root` this bko-holt can't
   read (another schema, a bad value) refuses the plan.
-- **Review answers** (approved 2026-12-10 by the user; neither built yet):
+- **Review answers** (approved 2026-12-10 by the user; both built
+  2026-12-14):
   - *btrfs compression on `/`.*  The source's `btrfs.compression` is put
     back with the other xattrs (step 3), but setting the inode flags last
     (step 7) can change it again: on btrfs the compression flags and the
     property are one setting.  So step 7 becomes three: the inode flags
     without the restricting bits (immutable, append-only), then
     `btrfs.compression` set again to the source's value, then immutable
-    and append-only last through `FS_IOC_FSSETXATTR`.  Today
-    rootmeta.rs sets all the flags in one call and sets the xattr only
-    in step 3.
+    and append-only last through `FS_IOC_FSSETXATTR`, which keeps the
+    other flags and the property (`FS_IOC_SETFLAGS` where the file
+    system refuses it as unsupported).  Built 2026-12-14 (rootmeta.rs
+    `apply`, steps 7a-7c; the property set again only where step 3 set
+    it and 7a ran; tests pin the order of the calls).
   - *A snapshot named `ID:/`* counts as a whole-snapshot ID: its root has
-    no node either, so root-meta runs for it as for a bare ID.  Today
-    any `:` in `--snapshot` makes it `ID:PATH` (rootmeta.rs
-    `root_meta_cmds`, `root_meta_by_hand_note`: the note instead).
+    no node either, so root-meta runs for it as for a bare ID.  Built
+    2026-12-14 (rootmeta.rs `whole_snapshot`, used by `root_meta_cmds`
+    and `root_meta_by_hand_note`); `ID:PATH` with any other path keeps
+    the note.
 - **Check.**  bko-stick-restore, right after `--through restore`, runs
   `bko-store root-compare LAYOUT TARGET` beside D8's compare: mode, owner,
   mtime, xattrs, flags and project ID against `snapshot_root` (not the

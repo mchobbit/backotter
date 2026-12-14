@@ -8,7 +8,7 @@ UPDATER_DAEMONS, SYSUPDATE_MASK).
 
 No root, no systemd: fakes for id, systemctl and systemd-run, whose units
 are files under T/u (loaded, active, masked), and BS1_HOLD_ROOT in front of
-/run and /proc/1."""
+/run and of /proc/1 (PID 1's comm and exe: systemd or not)."""
 
 import os
 import re
@@ -147,12 +147,13 @@ class Case(unittest.TestCase):
             self.unit(u)
 
     def pid1(self, comm, exe=None):
-        p = self.root / "proc/1"
-        shutil.rmtree(p, True)
-        p.mkdir(parents=True)
-        (p / "comm").write_text(comm + "\n")
+        """PID 1 as bs1-hold reads it: ROOT/proc/1/comm, and its exe link."""
+        d = self.root / "proc/1"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "comm").write_text(comm + "\n")
+        (d / "exe").unlink(missing_ok=True)
         if exe:
-            (p / "exe").symlink_to(exe)
+            (d / "exe").symlink_to(exe)
 
     def unit(self, name, *states):
         (self.t / "u/loaded" / name).touch()
@@ -194,22 +195,28 @@ class Hold(Case):
             self.assertEqual((r.returncode, log), (3, []))
 
     def test_no_systemd(self):
-        # KaOS's dinit, started as /sbin/init, makes /run/systemd/system.
+        """PID 1 decides, not /run/systemd/system: KaOS's dinit makes that
+        directory (its rcboot.sh) and keeps systemctl, which can't work there;
+        its /sbin/init is a link to dinit."""
         (self.root / "run/systemd/system").mkdir(parents=True)
-        for pid1 in (("runit",), ("init",), ("init", "/usr/bin/dinit"), ("init", "/usr/bin/dinit (deleted)")):
-            self.pid1(*pid1)
+        for comm, exe in (("dinit", None), ("init", "/usr/bin/dinit"), ("init", "/usr/bin/dinit (deleted)"),
+                          ("init", "/sbin/init"), ("runit", None), ("", None)):
+            self.pid1(comm, exe)
             for w in ("on", "off", "status"):
-                with self.subTest(pid1=pid1, w=w):
+                with self.subTest(comm=comm, exe=exe, w=w):
                     r, log = self.go(w)
                     self.assertEqual((r.returncode, r.stdout, log), (0, "HOLD=none\n", []))
+        shutil.rmtree(self.root / "proc")
+        r, log = self.go("on")
+        self.assertEqual((r.returncode, r.stdout, log), (0, "HOLD=none\n", []))
         self.assertEqual(self.files(), [])
 
     def test_systemd_started_as_init(self):
-        for exe1 in ("/usr/lib/systemd/systemd", "/usr/lib/systemd/systemd (deleted)"):
-            with self.subTest(exe1=exe1):
-                self.pid1("init", exe1)
-                r, _ = self.go("status")
-                self.assertEqual((r.returncode, r.stdout), (1, "HOLD=off\n"))
+        """PID 1 started as /sbin/init, a link to systemd: held."""
+        self.pid1("init", "/usr/lib/systemd/systemd")
+        r, log = self.go("on")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("inhibit", self.state)
 
     def test_on(self):
         self.unit("apt-daily.timer", "active")

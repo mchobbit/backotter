@@ -141,8 +141,9 @@ against well over 100.
    sftp server through opendal, whose root is always absolute, so
    `sftp://nas.local/backotter/lovelace` is `/backotter/lovelace` on
    the server.  bko-rescue reads it so (built 2026-12-10, rescue's
-   app/repo.rs `sftp_env`); bko-holt's own runs not yet (holt-json.md's
-   open question 49).
+   app/repo.rs `sftp_env`), and bko-holt's own runs too (built
+   2026-12-14, holt/src/sftp.rs, `--ssh-key`; holt-json.md's open
+   question 49).
 
 ## BackShot1 and mybig512
 

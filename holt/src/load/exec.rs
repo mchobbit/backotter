@@ -66,7 +66,11 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
     if let Some(path) = &c.write {
         return write_file(path, c.stdin.as_deref().unwrap_or(""), c.private).map(|()| Vec::new());
     }
+    // An sftp repository's ssh masters ended when it is done
+    // (crate::sftp::Masters).
+    let masters = crate::sftp::Masters::for_env(&c.env);
     let mut cmd = Command::new(&c.argv[0]);
+    masters.set(&mut cmd);
     cmd.args(&c.argv[1..])
         .env("LC_ALL", "C")
         .envs(c.env.iter().map(|(k, v)| (k, v)))
@@ -378,7 +382,11 @@ fn run_cmd_json_out(
             .map_err(StepFail::of_text);
     }
     let prog = &c.argv[0];
+    // An sftp repository's ssh masters ended when it is done, however
+    // (crate::sftp::Masters): dropped after the wait below.
+    let masters = crate::sftp::Masters::for_env(&c.env);
     let mut cmd = Command::new(prog);
+    masters.set(&mut cmd);
     cmd.args(&c.argv[1..])
         .env("LC_ALL", "C")
         .envs(c.env.iter().map(|(k, v)| (k, v)))

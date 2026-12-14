@@ -2681,6 +2681,38 @@ fn headers_t(luks: Luks) -> T {
 
 const HEADER_FILES: [&str; 2] = ["luks2-header-bc000000-0000-4000-8000-00000000000a.img", "luks2-header-bc000000-0000-4000-8000-00000000000c.img"];
 
+/// The key given on Log in (holt-json.md's open question 49): every
+/// bko-holt run that reaches the sftp repository passes the session's copy
+/// as --ssh-key, the boot stage wipes it with the other secrets
+/// (--wipe-secret), and once the secrets are wiped no run passes it.
+#[test]
+fn the_sftp_key_goes_to_every_holt_run_that_reads_the_backup() {
+    let files: Vec<(String, Vec<u8>)> = HEADER_FILES.iter().map(|f| (f.to_string(), format!("LUKS header {f}").into_bytes())).collect();
+    let mut t = headers_t(Luks::Files(files));
+    let key = t.app.session.bytes_file("ssh-key", b"-----BEGIN OPENSSH PRIVATE KEY-----\n").unwrap();
+    t.app.ssh_key = Some(key.clone());
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, P, Pick(0), P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let r = ran(&t);
+    let arg = format!(" --ssh-key {} ", key.display());
+    let fetch = r.iter().find(|l| l.contains(" luks-headers ")).expect("a fetch");
+    assert!(fetch.contains(&arg), "{fetch}");
+    let loads: Vec<&String> = r.iter().filter(|l| l.contains("bko-holt load") && l.contains(" --repo ")).collect();
+    assert!(!loads.is_empty() && loads.iter().all(|l| l.contains(&arg)), "{r:#?}");
+    let mut run = t.app.full_load(holt_args::Stage::Through("close".into()), true).unwrap();
+    assert_eq!(run.ssh_key.as_deref(), Some(key.as_path()));
+    assert!(run.wipe_secrets.contains(&key), "{:?}", run.wipe_secrets);
+    run.commit = true;
+    let words: Vec<String> = holt_args::argv(&holt_args::HoltCmd::Load(&run), false).iter().map(|x| x.to_string_lossy().to_string()).collect();
+    let at = |w: &str| words.iter().enumerate().filter(|(_, x)| *x == w).map(|(i, _)| words[i + 1].clone()).collect::<Vec<_>>();
+    assert_eq!(at("--ssh-key"), [key.display().to_string()]);
+    assert!(at("--wipe-secret").contains(&key.display().to_string()), "{words:?}");
+    // A repository that isn't sftp gets none; after the wipe, none.
+    assert_eq!(t.app.ssh_key_for("/srv/restic"), None);
+    t.app.secrets_wiped = true;
+    assert_eq!(t.app.full_load(holt_args::Stage::Only("boot".into()), true).unwrap().ssh_key, None);
+}
+
 #[test]
 fn kept_headers_are_fetched_before_the_first_plan() {
     let files: Vec<(String, Vec<u8>)> = HEADER_FILES.iter().map(|f| (f.to_string(), format!("LUKS header {f}").into_bytes())).collect();

@@ -75,6 +75,10 @@ exit 0
 ''',
     "blkid": LOGGED + 'echo /dev/sda1\n',
     "tac": "#!/bin/sh\nawk '{ a[NR] = $0 } END { for (i = NR; i > 0; i--) print a[i] }'\n",
+    # The host's own sync flushes every disk of the machine running the
+    # tests: seconds each on a busy Mac, and bs1-restore syncs after each
+    # log line, so the runs took 30 s and timed out under t2 self-test.
+    "sync": "#!/bin/sh\nexit 0\n",
 }
 for _n in ("wipefs", "blockdev", "vgchange", "pvs", "mdadm", "zpool", "udevadm", "mount",
            "efibootmgr", "dmesg", "journalctl"):
@@ -86,7 +90,18 @@ case " $* " in
   *" --version "*) echo "bko-holt 0.3.0-test"; exit 0 ;;
   " report-bug "*) exit 0 ;;
   *" --help "*) printf 'Usage: bko-holt load LAYOUT.json\n  --only-disk DISK   the one disk load may use\n'; exit 0 ;;
-  *" --json "*) cat "$T/plan.json"; exit "$(cat "$T/json.rc")" ;;
+  *" --json "*)
+    # load --json takes a key file only as a private file in a private
+    # directory (key_file_unsafe, dir_mode): record what it was given.
+    next=
+    for w in "$@"; do
+      case $next in
+        pw) echo "password $w $(ls -ld "$(dirname "$w")" | cut -c1-10) $(ls -l "$w" | cut -c1-10) $(cat "$w")" >>"$T/json-keys" ;;
+        key) f=${w#*=}; echo "key ${w%%=*} $f $(ls -ld "$(dirname "$f")" | cut -c1-10) $(ls -l "$f" | cut -c1-10) $(cat "$f")" >>"$T/json-keys" ;;
+      esac
+      case $w in --password-file) next=pw ;; --key-file) next=key ;; *) next= ;; esac
+    done
+    cat "$T/plan.json"; exit "$(cat "$T/json.rc")" ;;
   *" --through restore --commit "*)
     mkdir -p "$T/holt-run/log"; cat "$T/load.log.add" >>"$T/holt-run/log/load.log"
     cat "$T/commit.out"; exit "$(cat "$T/commit.rc")" ;;
@@ -191,6 +206,8 @@ class LoadWipes(unittest.TestCase):
             restore = restore.replace(old, f"{root}{old}")
         self.assertIn("HOLT_RUN=/run/bko-holt\n", restore)
         restore = restore.replace("HOLT_RUN=/run/bko-holt\n", f"HOLT_RUN={t}/holt-run\n", 1)
+        self.assertIn("RUNDIR=/run/backotter ", restore)
+        restore = restore.replace("RUNDIR=/run/backotter ", f"RUNDIR={t}/rundir ", 1)
         exe(here / "bs1-restore", restore)
 
         common = (BS1 / "bs1-common").read_text()
@@ -206,7 +223,7 @@ internal_disk() { echo nvme0n1; }
 backup_disk() { echo sda; }
 disk_of() { case $1 in /dev/sdb*) echo sdb ;; /dev/sda*) echo sda ;; *) echo nvme0n1 ;; esac; }
 layout_is_uefi() { return 1; }
-layout_keys() { :; }
+layout_keys() { [ ! -f "$T/layout-keys" ] || cat "$T/layout-keys"; }
 """
         (here / "bs1-common").write_text(common)
 
@@ -280,6 +297,40 @@ layout_keys() { :; }
         serial_at = max(i for i, c in enumerate(self.calls) if c == "lsblk -dno SERIAL /dev/nvme0n1")
         commit_at = min(i for i, c in enumerate(self.calls) if "--through restore --commit" in c)
         self.assertLess(serial_at, commit_at)
+
+    def test_json_plan_reads_private_copies_of_the_key_files(self):
+        """Rehearsal 2026-12-14 (alpine324-uefi): load --json refused the
+        run's repo-password, in a directory of mode 755 (key_file_unsafe).
+        The --json plan reads copies, 600 in a 700 directory, gone after it;
+        the text plan and the commit keep the drive's own files."""
+        os.chmod(self.run_dir, 0o755)
+        pp = self.here / "keys" / "disk-passphrase"
+        pp.write_text("secret\n")
+        (self.t / "layout-keys").write_text(f"luks-root={pp}\n")
+        r = self.restore("--load-wipes")
+        self.assertEqual(r.returncode, 0, self.log[-3000:])
+        got = (self.t / "json-keys").read_text().splitlines()
+        self.assertEqual(len(got), 2, got)
+        pw = got[0].split()
+        self.assertEqual(pw[0], "password")
+        self.assertEqual(pw[2:], ["drwx------", "-rw-------", "pw"], got[0])
+        self.assertNotEqual(pw[1], str(self.run_dir / "repo-password"))
+        key = got[1].split()
+        self.assertEqual(key[:2], ["key", "luks-root"])
+        self.assertEqual(key[3:], ["drwx------", "-rw-------", "secret"], got[1])
+        self.assertEqual(os.path.dirname(pw[1]), os.path.dirname(key[2]))
+        self.assertFalse(os.path.exists(os.path.dirname(pw[1])), "the private copies were left behind")
+        others = [c for c in self.called("bko-holt") if "--password-file" in c and " --json" not in c]
+        self.assertTrue(others)
+        for c in others:
+            self.assertIn(f"--password-file {self.run_dir / 'repo-password'}", c)
+            self.assertIn(f"--key-file luks-root={pp}", c)
+
+    def test_json_plan_copies_go_even_when_it_fails(self):
+        (self.t / "json.rc").write_text("4\n")
+        r = self.restore("--load-wipes")
+        self.assert_refused_unwiped(r, "load's --json plan failed (exit 4")
+        self.assertEqual([p.name for p in (self.t / "rundir").iterdir() if p.name.startswith("load-keys.")], [])
 
     def test_without_load_wipes_the_script_wipes(self):
         r = self.restore()

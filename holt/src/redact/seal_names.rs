@@ -289,6 +289,33 @@ impl Sealer {
         self.sub(orig, &pseudo, Edge::Any);
     }
 
+    /// A value too short to replace wherever it appears (an sftp folder,
+    /// `/zelda`), replaced in FORMS only: [before, the value as written
+    /// there, after], each with the value's pseudonym (a secret's, the
+    /// one it has as a path when it has one) between the same two.
+    pub(super) fn keyed(&mut self, kind: Kind, orig: &str, forms: &[[String; 3]]) {
+        let pseudo = match self
+            .r
+            .entries
+            .iter()
+            .find(|e| e.kind == kind && e.original == orig)
+        {
+            Some(e) => e.pseudonym.clone(),
+            None => {
+                let p = self.next("secret", |n| vec![format!("REDACTED{n}")])[0].clone();
+                self.entry(kind, orig, &p);
+                p
+            }
+        };
+        for [before, value, after] in forms {
+            self.sub(
+                format!("{before}{value}{after}"),
+                format!("{before}{pseudo}{after}"),
+                Edge::Right,
+            );
+        }
+    }
+
     /// A string to strip: `stripped1`, `stripped2`... anywhere it appears.
     pub(super) fn strip(&mut self, orig: &str) {
         if self

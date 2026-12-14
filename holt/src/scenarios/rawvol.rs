@@ -492,7 +492,13 @@ fn raw_images_are_looked_for_first() {
         fn run(&self, _: &str, _: &[&str]) -> Option<String> {
             None
         }
-        fn run_archiver(&self, p: &str, a: &[&str], asks: bool) -> Result<String, String> {
+        fn run_archiver(
+            &self,
+            p: &str,
+            a: &[&str],
+            _: &[(String, String)],
+            asks: bool,
+        ) -> Result<String, String> {
             assert!(!asks);
             match a.contains(&"--long") {
                 true => Err(format!("{p} exited 2: For more information, try '--help'.")),

@@ -275,6 +275,17 @@ impl Cmd {
     }
 }
 
+/// CMDS with ENV (an sftp repository's variables, crate::sftp) added to
+/// each step that runs the archiver (`Cmd::archiver`): the restore, its
+/// msdosfs wrapper and `restore --help` check, the shared snapshots' and
+/// the raw images' scripts.
+fn with_repo_env(mut cmds: Vec<Cmd>, env: &[(String, String)]) -> Vec<Cmd> {
+    for c in cmds.iter_mut().filter(|c| c.archiver) {
+        c.env.extend(env.iter().cloned());
+    }
+    cmds
+}
+
 pub(crate) fn safe_target_subpath(p: &str) -> bool {
     p.starts_with('/') && !p.contains('\0') && !p.split('/').any(|c| c == "..")
 }
@@ -6931,7 +6942,12 @@ impl Builder<'_> {
         let profile = super::archprofile::args(&self.opts.archiver);
         let mut a = vec![self.opts.archiver.clone()];
         a.extend(profile.iter().cloned());
-        a.extend(["--repository".into(), repo.clone()]);
+        // An sftp repository is rustic-bko's opendal:sftp, its address and
+        // key in variables every archiver step of the stage runs with
+        // (crate::sftp, `with_repo_env`).
+        let (repo_arg, repo_env) =
+            crate::sftp::archiver_repo(&self.opts.archiver, repo, self.opts.ssh_key.as_deref());
+        a.extend(["--repository".into(), repo_arg]);
         if let Some(p) = &self.opts.password_file {
             a.extend(["--password-file".into(), p.clone()]);
         }
@@ -7194,7 +7210,7 @@ impl Builder<'_> {
                 ..Cmd::default()
             }));
             out.extend(self.root_meta_cmds());
-            return out;
+            return with_repo_env(out, &repo_env);
         }
         let mut out = pre;
         out.push(Cmd {
@@ -7224,7 +7240,7 @@ impl Builder<'_> {
             Cmd::new(&["sh", "-c", &self.atimes(&self.opts.target, "before")])
                 .why("the atimes the restore set, for boot to put back after its reads"),
         );
-        out
+        with_repo_env(out, &repo_env)
     }
 
     /// The restore on a system whose msdosfs (FreeBSD's FAT: the ESP at

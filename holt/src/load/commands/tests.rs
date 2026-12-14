@@ -3360,6 +3360,11 @@ fn mount_restore_boot_close() {
     assert!(!m.contains("swap"));
     let r = text(b.stage(Stage::Restore));
     assert!(r.contains(&format!("RUSTIC_STRICT_EXIT=true rustic-bko -P {} --repository /srv/repo --password-file /run/pw --no-progress restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt/source-open.json' --glob '!/.bko-holt/**' --glob '!/.bko-holt' latest /mnt/bko-target\n", crate::load::archprofile::path())), "{r}");
+    // An sftp repository (crate::sftp): rustic-bko's opendal:sftp, the
+    // address and the key in the restore's variables.
+    let sb = built(&["--repo", "sftp://bko@nas.local:2222/srv/bko/l", "--password-file", "/run/pw", "--ssh-key", "/run/k"]);
+    let sr = text(sb.stage(Stage::Restore));
+    assert!(sr.contains(&format!("RUSTIC_STRICT_EXIT=true OPENDAL_ENDPOINT=ssh://nas.local:2222 OPENDAL_ROOT=/srv/bko/l OPENDAL_KNOWN_HOSTS_STRATEGY=strict OPENDAL_USER=bko OPENDAL_KEY=/run/k rustic-bko -P {} --repository opendal:sftp --password-file /run/pw --no-progress restore ", crate::load::archprofile::path())), "{sr}");
     let bt = text(b.stage(Stage::Boot));
     assert!(
         bt.contains("chroot /mnt/bko-target grub-install --target=i386-pc /dev/vdb\n"),

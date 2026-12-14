@@ -2935,6 +2935,19 @@ mod tests {
             "cryptroot=k/0",
         ]);
         assert_eq!(unsafe_check(&plan(&l, &a, &s).1), ["regular", "absolute"]);
+        // An sftp repository's key file is checked as one (crate::sftp).
+        t.file("/k/ssh", "-----BEGIN OPENSSH PRIVATE KEY-----\n");
+        mode("/k/ssh", 0o644);
+        let mut a = base.to_vec();
+        a.extend(["--repo", "sftp://nas/bko", "--password-file", "/k/0", "--ssh-key", "/k/ssh"]);
+        let v = plan(&l, &a, &s).1;
+        assert_eq!(unsafe_check(&v), ["mode"]);
+        assert!(
+            v.arr_at(&["problems"])
+                .iter()
+                .any(|p| p.get_str("text").is_some_and(|t| t.starts_with("--ssh-key /k/ssh: "))),
+            "{v:?}"
+        );
         // A password in the repository's URL: refused, and nowhere in the
         // document (args, the commands, their reasons, text), nor on
         // standard error.

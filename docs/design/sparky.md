@@ -681,13 +681,35 @@ Not run: Windows's loader as the fallback, arm64, a derivative (elementary,
 Mint, Zorin), and `EFI/debian` picked as GRUB's directory. Unit tests cover
 them.
 
-### Started from another system's entry: not compared yet
+### Started from another system's entry: the comparison (2026-12-14)
 
 Asked for by the user, 2026-12-14, after the comparison above: the system's own
 directory goes before another system's boot entry ("Another system's boot
 entry", below). It changes where a restore writes GRUB, so it needs its own
-fsmeta/judge comparison. **That has not been run**; so far there are only the
-unit tests and scenarios.
+fsmeta/judge comparison. **Run on Chopin, 2026-12-14;
+waiting for the user's approval.** HoltTest1 with guests from
+`make-foreign-fallback.sh --case other` (Ubuntu started through Debian's entry,
+the first of two). OLD is afd4ff7e (bko-holt ab156ba45e14), NEW 80d95f5a
+(b678f24bdced).
+
+| Guest | OLD: EFI/debian | OLD judge | NEW: EFI/debian | NEW judge |
+|---|---|---|---|---|
+| `ubuntu24-ffb-other` | shim, GRUB, mmx64, CSV replaced | 9 of 579 | untouched | 0 of 576 |
+| `ubuntu26-ffb-other` | shim, GRUB, mmx64, CSV replaced | 9 of 635 | untouched | 0 of 632 |
+| `ubuntu24-uefi` (control) | not run | | has none | 0 of 527 |
+| `ubuntu26-uefi` (control) | not run | | has none | 0 of 584 |
+
+fsmeta gave 0 differences in all six, and every restored disk booted. NEW
+rewrites `EFI/ubuntu` with the same bytes. Records:
+`chopin:/bkoscratch/holttest1d/god-{old,fin}/`, the per-file list in
+`/bkoscratch/god-wt/esp-compare.txt`.
+
+**The cost, booted too:** with Debian's entry first and its root's filesystem
+not there (`ubuntu24-ffb-other`, its Debian stub given another UUID), the
+firmware starts Debian's GRUB, which stops at `grub>`; it does not go on to
+Ubuntu's entry. With Ubuntu's entry first the same disk boots. OLD would start
+Ubuntu there (not booted), its GRUB being in `EFI/debian`. Load only warns of it: whether
+to put this system's entry first then is the user's decision, open.
 
 ## Other repo changes Sparky support needs
 
@@ -963,7 +985,7 @@ unit tests and scenarios.
       A flag to override the problem (say, "the fallback is not mine")
       is the user's call; not done.
     - **Another system's boot entry (done 2026-12-14, asked for by the
-      user; the comparison is not run yet).** `bootloader_id()` takes the
+      user; the comparison is run, not yet approved).** `bootloader_id()` takes the
       entry that started the source, then `BootOrder`. When Ubuntu was
       started from Debian's GRUB menu that is `\EFI\debian\shimx64.efi`,
       and load wrote Ubuntu's GRUB over Debian's. Now the generic GRUB

@@ -223,6 +223,13 @@ pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options
             sys.warn(format!("{n}: not running as root, so its LUKS2 header wasn't saved: load can't keep it, and can't restore this layout"));
             continue;
         }
+        if !sys.runs_commands() {
+            // dump's --sysroot: cryptsetup isn't run, so nothing is made
+            // (or removed) in the tree it describes for its file; said as
+            // the command's failure is.
+            sys.warn(format!("{n}: `cryptsetup luksHeaderBackup {node}` failed: its LUKS2 header isn't kept, so load can't restore this layout"));
+            continue;
+        }
         let file = file_name(uuid, &n);
         let path = format!("{}/{file}", dir.trim_end_matches('/'));
         let made = make_header_dir(sys, &dir);

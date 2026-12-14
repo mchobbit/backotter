@@ -421,6 +421,11 @@ pub struct Sys {
     handles: HashMap<String, crate::ovlorigin::Handle>,
     /// `overlay_upper`'s xattrs for a test, by path and name.
     xattrs: HashMap<String, Vec<(String, Vec<u8>)>>,
+    /// False for dump's --sysroot (`Sys::sysroot`), which runs no command:
+    /// what only a command could list (luet's packages) or do (a mount, a
+    /// LUKS header's backup) is left out, and nothing is made in the tree
+    /// for one.
+    runs_commands: bool,
 }
 
 impl Sys {
@@ -435,7 +440,21 @@ impl Sys {
             keyboard_desktop: false,
             handles: HashMap::new(),
             xattrs: HashMap::new(),
+            runs_commands: true,
         }
+    }
+
+    /// The tree under DIR as dump's --sysroot describes it: its files only,
+    /// no command run (a runner that answers none), PRIVILEGED or not.
+    pub fn sysroot(dir: impl Into<PathBuf>, privileged: bool) -> Self {
+        let mut s = Self::new(dir, Box::new(FakeRunner::default()), privileged);
+        s.runs_commands = false;
+        s
+    }
+
+    /// Whether commands run at all (not under --sysroot: `Sys::sysroot`).
+    pub fn runs_commands(&self) -> bool {
+        self.runs_commands
     }
 
     /// The running system, as whoever we are.
@@ -993,7 +1012,9 @@ impl Sys {
     /// As `with_ro_mount`, with OPTS as given: a read-write mount when
     /// they make one (`bko-holt stick --boot-default`'s of the stick's
     /// config partition, `crate::stick`).  Unmounted, and AT removed, the
-    /// same way.
+    /// same way.  None, unsaid, where no command runs (dump's --sysroot,
+    /// `Sys::sysroot`): no mount can be made, and AT isn't made in the tree
+    /// the dump describes.
     pub fn with_mount<R>(
         &self,
         ty: &str,
@@ -1003,6 +1024,9 @@ impl Sys {
         words: &RoMountWords,
         f: impl FnOnce(&str) -> R,
     ) -> Option<R> {
+        if !self.runs_commands {
+            return None;
+        }
         if let Err(e) = std::fs::create_dir_all(self.p(at)) {
             self.warn(format!("{}: {e}", words.cant_make));
             return None;

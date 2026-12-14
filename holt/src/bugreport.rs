@@ -177,7 +177,7 @@ pub fn main(args: &[String]) -> ExitCode {
             eprintln!("bko-holt report-bug: --sysroot {d}: not a directory");
             return ExitCode::from(2);
         }
-        Some(d) => Sys::new(d, Box::new(FakeRunner::default()), crate::sys::euid() == 0),
+        Some(d) => Sys::sysroot(d, crate::sys::euid() == 0),
         None => Sys::host(),
     };
     let now = crate::timestamp();

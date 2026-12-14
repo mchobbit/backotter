@@ -127,6 +127,22 @@ pub fn holt_says(what: &str) -> String {
     format!("This stick's bko-holt gave an answer bko-rescue can't use: {what}.")
 }
 pub const HOLT_NO_LOCK: &str = "This is a dry run, but bko-holt didn't confirm its lock (BKO_HOLT_NO_COMMIT), so bko-rescue stops here: nothing has been run that writes.";
+/// A needed api feature missing (holt-json.md's open question 50): what
+/// the stick's bko-holt has no part of, in `holt_lacks`' words.
+pub fn holt_lacks(what: &str) -> String {
+    format!("This stick's bko-holt is older than this bko-rescue: it can't {what}, and every restore here needs that.  bko-rescue stops here: nothing has been written.  Use a stick whose bko-holt and bko-rescue were made together.")
+}
+/// `only_disk`: load's `--only-disk`.
+pub const LACKS_ONLY_DISK: &str = "leave alone every disk but the ones chosen for the restore (--only-disk)";
+/// `wipe_secret`: load's `--wipe-secret`.
+pub const LACKS_WIPE_SECRET: &str = "wipe the passwords and keys typed here before the restored system runs anything (--wipe-secret)";
+/// `ssh_key`: an sftp repository (holt-json.md's open questions 49 and 50).
+pub const HOLT_NO_SFTP_TITLE: &str = "this stick can't restore from an sftp server";
+pub fn holt_no_sftp_what(name: &str, url: &str) -> String {
+    format!("{name}'s backups are at {url}, an sftp server, and this stick's bko-holt is too old to restore from one.")
+}
+pub const HOLT_NO_SFTP_WHY: &str = "This stick's bko-holt is older than its bko-rescue: it can't reach an sftp server (--ssh-key), so every restore from one would fail before it began.  Nothing has been written.";
+pub const HOLT_NO_SFTP_TODO: &str = "Use a stick whose bko-holt and bko-rescue were made together, or a copy of the backups on a disk or a REST server (type its address).";
 pub const STARTING: &str = "Reading this stick's settings.";
 /// Every screen's, in a dry run (rescue-tui.md, "Dry run").
 pub const DRY_RUN_BANNER: &str = "DRY RUN: nothing will be written";
@@ -1686,7 +1702,7 @@ pub const ALL: &[&str] = &[
     STATE_CHECKSUM_MISSING, STATE_SCHEMA_UNKNOWN, STATE_UNREADABLE, STATE_OTHER, STATE_NO_REPO, STATE_BAD_REPO, LOCATION_TITLE, LOCATION_ASK,
     LOCATION_EXAMPLES, LOCATION_MISSING, LOCATION_DAMAGED, LOCATION_UNREADABLE, LOCATION_EMPTY, LOCATION_NO_HOLT,
     LOCATION_EMPTY_FIELD, LOCATION_BAD, KEYBOARD_BEFORE_TYPING, TWO_STICKS_TITLE, TWO_STICKS, BTN_RETRY, HOLT_TITLE,
-    HOLT_TOO_OLD, HOLT_NO_LOCK, STARTING, DRY_RUN_BANNER, NETWORK_TITLE, NETWORK_PORTS, NETWORK_NO_PORTS, NETWORK_CANT_LIST, PORT_NO_CABLE,
+    HOLT_TOO_OLD, HOLT_NO_LOCK, LACKS_ONLY_DISK, LACKS_WIPE_SECRET, HOLT_NO_SFTP_TITLE, HOLT_NO_SFTP_WHY, HOLT_NO_SFTP_TODO, STARTING, DRY_RUN_BANNER, NETWORK_TITLE, NETWORK_PORTS, NETWORK_NO_PORTS, NETWORK_CANT_LIST, PORT_NO_CABLE,
     PORT_NO_ADDRESS, PORT_UP, PORT_UNKNOWN, NO_WIFI, BTN_TRY_AGAIN, BTN_SET_BY_HAND, NETWORK_WAITING, SET_BY_HAND_TITLE,
     SET_BY_HAND, KB_SSH_SHORT, KB_SERIAL_SHORT, PASSWORD_TITLE, TYPE_PASSWORD, PASSWORD_NOT_THIS, PASSWORD_KEPT, TYPE_PASSWORD_PLAIN, PASSWORD_KEPT_PLAIN, BTN_KEPT, YZ_SWAPPED, HINT_HEAD, BTN_RECOVERY,
     OPENING_TITLE, FROM_DEFAULT, FROM_CHOSEN, K_CHANGES, KEYBOARD_SSH, KEYBOARD_SERIAL, KEYBOARD_FIXED, OFFER_TITLE,
@@ -1719,6 +1735,9 @@ mod tests {
         }
         for s in [
             machine_here("x", "y"),
+            holt_lacks(LACKS_ONLY_DISK),
+            holt_lacks(LACKS_WIPE_SECRET),
+            holt_no_sftp_what("lovelace", "sftp://nas.local/backotter/lovelace"),
             found_of(&["lovelace".to_string(), "babbage".to_string()]),
             store_kept("WD Elements 25A3, 4.00 TB", "/run/bko-store/sdb4"),
             opening_store("lovelace", "WD Elements 25A3, 4.00 TB"),

@@ -78,6 +78,21 @@ pub const FIT_FILL_LV_FEATURE: &str = "fit_fill_lv";
 /// `layouts_since` on (holt-json.md's open question 32).
 pub const SINCE_FEATURE: &str = "layouts_since";
 
+/// The api features for the flags bko-rescue passes that an older bko-holt
+/// refuses as unknown arguments (holt-json.md's open question 50), each
+/// with the older features whose bko-holt had the flag already, so a
+/// bko-holt from before the feature was named still counts: load's
+/// `--only-disk` (from 3997e3e5, before `open_stage` and `fit_per_disk`
+/// were listed), needed by every plan from Review on, dry runs too.
+pub const ONLY_DISK_FEATURES: &[&str] = &["only_disk", "open_stage", FIT_FEATURE];
+/// Load's `--wipe-secret` (from e6ad44ee, before `stick_boot_default`):
+/// every committing run passes it, so a restore that writes needs it.
+pub const WIPE_SECRET_FEATURES: &[&str] = &["wipe_secret", "stick_boot_default"];
+/// `--ssh-key`, and an sftp repository at all (b45ce8d2, open question
+/// 49): every restore from an sftp server needs it.  No older feature
+/// implies it.
+pub const SSH_KEY_FEATURES: &[&str] = &["ssh_key"];
+
 /// The api document's schema this reads, and the documents it needs.
 pub const API_SCHEMA: u64 = 1;
 pub const NEEDS: &[(&str, u64)] = &[("stick", 1), ("recovery", 1), ("stick_copy", layout::COPY_SCHEMA), ("plan", plan::PLAN_SCHEMA), ("status", plan::STATUS_SCHEMA)];
@@ -369,6 +384,10 @@ pub struct App {
     /// stick's copy for a backup that holds no layout says it can't tell
     /// whether the backup's check failed.
     pub(crate) holt_since: bool,
+    /// Its api document lists `ssh_key` (holt-json.md's open questions 49
+    /// and 50): it takes `--ssh-key` and an sftp repository.  Without it
+    /// Repository stops at an sftp address, before anything is typed.
+    pub(crate) holt_ssh_key: bool,
     /// The Restore: its runs, the one running, how they ended.
     pub(crate) restore: Option<restore::Restore>,
     /// Files a bug report attaches (a failed run's events).
@@ -456,6 +475,7 @@ impl App {
             fit_fill_lv: false,
             lv_refused: Vec::new(),
             holt_since: false,
+            holt_ssh_key: false,
             restore: None,
             attach: Vec::new(),
             watch: pending::Watch::default(),
@@ -529,8 +549,30 @@ impl App {
 
     // ---- Running programs ----
 
+    /// Whether this bko-holt takes what api feature F names (`holt_args::
+    /// needs`' names).  `only_disk` and `wipe_secret` once its api
+    /// document was read: `api` refused one without them (without
+    /// `wipe_secret` in a dry run only, which never passes it).
+    pub(crate) fn holt_has(&self, f: &str) -> bool {
+        match f {
+            FIT_FEATURE => self.fit_per_disk,
+            FIT_FILL_LV_FEATURE => self.fit_fill_lv,
+            "ssh_key" => self.holt_ssh_key,
+            "only_disk" | "wipe_secret" => self.version.is_some(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn holt_cmd(&self, c: &HoltCmd) -> Option<Cmd> {
         let h = self.holt.as_ref()?;
+        // Never a flag this bko-holt would refuse as unknown (holt-json.md's
+        // open question 50): Start and Repository stop before any screen
+        // could ask for one, so this is the last guard, not the message
+        // (the app tests fail on it).
+        if let Some(f) = holt_args::needs(c, self.opts.dry_run).into_iter().find(|f| !self.holt_has(f)) {
+            assert!(!cfg!(test), "a bko-holt command needing {f}, which this bko-holt doesn't list");
+            return None;
+        }
         let mut cmd = Cmd::new(h, holt_args::argv(c, self.opts.dry_run));
         cmd.env = holt_args::env(self.opts.dry_run);
         cmd.stdout_max = DOC_MAX;
@@ -590,6 +632,7 @@ impl App {
                 self.fit_per_disk = a.fit_per_disk;
                 self.fit_fill_lv = a.fit_fill_lv;
                 self.holt_since = a.holt_since;
+                self.holt_ssh_key = a.ssh_key;
             }
             Err(why) => return self.holt_problem(ui, why),
         }
@@ -1226,6 +1269,12 @@ impl App {
 
     fn repository(&mut self, ui: &mut dyn Ui) -> Go {
         let Some(t) = self.target() else { return Go::Back };
+        // A bko-holt without `ssh_key` can't restore from an sftp server
+        // (holt-json.md's open question 50): said here, before its host
+        // key, a password or a plan, never as an unknown argument later.
+        if repo::sftp(&t.place.url).is_some() && !self.holt_ssh_key {
+            return self.problem(ui, Problem::holt_no_sftp(&t));
+        }
         // An sftp server's key, before anything is typed (hostkey.rs).
         if let Some(g) = self.host_key(ui, &t) {
             return g;
@@ -2164,6 +2213,24 @@ impl Problem {
         }
     }
 
+    /// An sftp address with a bko-holt that can't reach one (no `ssh_key`
+    /// in its api: holt-json.md's open question 50).  No Try again: the
+    /// stick stays what it is.  Back leaves Repository.
+    pub(crate) fn holt_no_sftp(t: &Target) -> Problem {
+        let url = Clean::line(&t.place.url, cap::LINE).as_str().to_string();
+        Problem {
+            code: "holt_no_sftp",
+            screen: s::SCR_REPOSITORY,
+            title: s::HOLT_NO_SFTP_TITLE.to_string(),
+            what: s::holt_no_sftp_what(t.name.as_str(), &url),
+            why: s::HOLT_NO_SFTP_WHY.to_string(),
+            todo: s::HOLT_NO_SFTP_TODO.to_string(),
+            fixes: vec![(s::BTN_TYPE_LOCATION.to_string(), Go::To(Step::Location)), (s::BTN_MACHINE.to_string(), Go::Reset(Step::Machine))],
+            again: false,
+            back: Some(Go::Back),
+        }
+    }
+
     /// An sftp login's help (`repo_login_failed`), by ssh's words: a key
     /// the server refused gets the "use a key" words and the key-file fix
     /// (keys only: no password form); a key that changed, a key that
@@ -2370,6 +2437,10 @@ pub(crate) struct Api {
     pub fit_fill_lv: bool,
     /// Its `features` list `layouts_since` (open question 32).
     pub holt_since: bool,
+    /// It takes `--ssh-key` and an sftp repository (`SSH_KEY_FEATURES`).
+    /// `--only-disk` and, in a run that may write, `--wipe-secret` are
+    /// needed by every restore: without them `api` refuses.
+    pub ssh_key: bool,
 }
 
 /// `--version --json`: its version, its RUN_DIR and what of the later
@@ -2400,7 +2471,19 @@ pub(crate) fn api(x: &Output, dry_run: bool) -> Result<Api, String> {
     let has = |name: &str| v.get("features").and_then(Value::as_array).is_some_and(|a| a.iter().any(|f| f.as_str() == Some(name)));
     let (fit_per_disk, holt_since) = (has(FIT_FEATURE), has(SINCE_FEATURE));
     let fit_fill_lv = fit_per_disk && has(FIT_FILL_LV_FEATURE);
-    Ok(Api { version, run_dir, snapshot_layouts, fit_per_disk, fit_fill_lv, holt_since })
+    let any = |names: &[&str]| names.iter().any(|n| has(n));
+    // The flags every restore here passes (holt-json.md's open question
+    // 50): refused now, before a machine is chosen, not as an unknown
+    // argument once the plans begin.  A dry run never passes
+    // --wipe-secret.
+    if !any(ONLY_DISK_FEATURES) {
+        return Err(s::holt_lacks(s::LACKS_ONLY_DISK));
+    }
+    if !dry_run && !any(WIPE_SECRET_FEATURES) {
+        return Err(s::holt_lacks(s::LACKS_WIPE_SECRET));
+    }
+    let ssh_key = any(SSH_KEY_FEATURES);
+    Ok(Api { version, run_dir, snapshot_layouts, fit_per_disk, fit_fill_lv, holt_since, ssh_key })
 }
 
 /// The recovery document's verdict, in words.

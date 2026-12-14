@@ -2027,6 +2027,12 @@ bko-rescue's own, from its `rustic-bko snapshots` and sftp runs:
   Type a location, Shell, Report; never a silent switch.
 - `repo_error`: anything else rustic-bko reports (a damaged repository, a
   crash).  Try again, Shell, Report.
+- `holt_no_sftp` (holt-json.md's open question 50, 2026-12-14): an sftp
+  address, and the stick's bko-holt has no `ssh_key` in its api (it is
+  from before `--ssh-key`, so every restore from the server would fail at
+  its first plan).  Shown on Repository before the host key or a
+  password.  Fix: Type a location (a copy on a disk or a REST server),
+  Another machine; Shell, Report, Back.  No Try again.
 
 ### With a fix: the disk is a little smaller
 

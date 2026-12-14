@@ -359,6 +359,9 @@ Looked at by hand beyond `verify`:
   started in the restored system's first boot, and rustic's diff before
   that boot found no difference.
 
+**The user approved this restore result on 2026-12-14**, the key file slot's
+iterations included.
+
 Not shown by this run: the no-NVRAM choice of GRUB's directory (the A100 has
 a `Sparky` entry), and a restore that asks for the passphrase.
 
@@ -446,7 +449,9 @@ Load is not changed for them here.
 - **With `--key-file`** (BackShot1's typed passphrase, as for Parrot),
   `luksFormat` puts the passphrase in slot 0 and the boot stage the key file
   in slot 1. That layout matches the source; only the iterations above
-  differ. Seen so on the A100 (2026-12-14).
+  differ. Seen so on the A100, and approved by the user with that run's
+  result (2026-12-14). The path that asks for the passphrase (slots 1 and 2)
+  still waits for the HoltTest comparison.
 
 A possible generic fix, not made: load could pin the slots. The temporary key
 would go to `--key-slot=7`, the passphrase to `--key-slot=0` and the key file

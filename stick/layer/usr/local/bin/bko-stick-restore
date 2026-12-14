@@ -548,8 +548,8 @@ scan_backups() {
 }
 
 # choose_backup: the backup to restore, from scan_backups' list: --machine's
-# (the first found of that name), else the one picked (Enter: the only one,
-# or the only one made on this PC's disks).  None found: the question, which
+# (the first found of that name), else the one picked (Enter: the only one
+# made on this PC's disks; none of them, or several: no default, a number).  None found: the question, which
 # looks again on Enter (run from RAM, the stick may be pulled and the disk
 # with the backup plugged in), m back to the menu (exit 4).  Then MID, and
 # its filesystem mounted read-only at BK as partition 4 is; its disk, unless
@@ -577,14 +577,14 @@ choose_backup() {
         done
         [[ -n $PICK ]] || die "--machine $OPT_MACHINE: no disk holds a finished backup of that name"
     else
-        if [[ ${#FOUND[@]} -eq 1 ]]; then
-            def=1
-        else
-            for i in "${!FOUND_MATCH[@]}"; do
-                [[ ${FOUND_MATCH[$i]} == yes ]] && { n=$((n + 1)); def=$((i + 1)); }
-            done
-            [[ $n -eq 1 ]] || def=
-        fi
+        # Enter takes only a backup made on this PC's disks, even when it
+        # is the only one found: another machine's is never the default
+        # (it would erase this PC's disks for a stranger's layout), so it
+        # takes typing its number.
+        for i in "${!FOUND_MATCH[@]}"; do
+            [[ ${FOUND_MATCH[$i]} == yes ]] && { n=$((n + 1)); def=$((i + 1)); }
+        done
+        [[ $n -eq 1 ]] || def=
         echo
         if [[ -n $STICK ]]; then echo "The backups found, this stick's first:"; else echo "The backups found:"; fi
         menu "$def" "${FOUND_TEXT[@]}"

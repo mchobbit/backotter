@@ -323,7 +323,34 @@ trap 'echo "TO_MENU=$TO_MENU"' EXIT
         r = self.run_bash('choose_backup; echo "MID=$MID TO_MENU_NOW=$TO_MENU"', "\n\n", stick="")
         self.assertIn("Running from RAM: you may unplug the stick now", r.stdout)
         self.assertIn("The backups found:", r.stdout, r.stdout + r.stderr)
-        self.assertIn("MID=cccc TO_MENU_NOW=no", r.stdout, "the only one: Enter takes it")
+        self.assertIn("MID=cccc TO_MENU_NOW=no", r.stdout, "the only one, made here: Enter takes it")
+
+    def only_another_machines(self):
+        # One backup on any disk, and it was made on another machine (eeee's
+        # disk has serial X; this PC's sda is S1).
+        self.write_fx({"order": ["sda", "sde"], "disks": {"sda": self.fx["disks"]["sda"], "sde": self.fx["disks"]["sde"]},
+                       "mounted": self.fx["mounted"]})
+
+    def test_the_only_one_found_is_no_default_when_another_machines(self):
+        self.only_another_machines()
+        r = self.run_bash('choose_backup; echo REACHED', "\n", stick="")
+        # (read -p shows no prompt without a terminal: the answer tells.)
+        self.assertIn("not confirmed; nothing was changed", r.stdout, r.stdout + r.stderr)
+        self.assertNotIn("REACHED", r.stdout, "another machine's backup is never the default: Enter takes nothing")
+        self.assertEqual(r.returncode, 1)
+        self.assertFalse(any(c.endswith("/bk") for c in self.calls()), "nothing mounted at BK")
+
+    def test_the_only_one_found_another_machines_is_taken_by_its_number(self):
+        self.only_another_machines()
+        r = self.run_bash('choose_backup; echo "MID=$MID"', "1\n", stick="")
+        self.assertIn("MID=eeee", r.stdout, r.stdout + r.stderr)
+
+    def test_several_none_made_here_no_default(self):
+        self.fx["disks"]["sda"]["serial"] = "S9"
+        self.write_fx(self.fx)
+        r = self.run_bash('choose_backup; echo REACHED', "\n")
+        self.assertIn("not confirmed; nothing was changed", r.stdout, r.stdout + r.stderr)
+        self.assertNotIn("REACHED", r.stdout)
 
     def test_no_answer_stops(self):
         self.write_fx({"order": ["sda"], "disks": {"sda": self.fx["disks"]["sda"]}})

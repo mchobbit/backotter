@@ -947,6 +947,127 @@ fn hybrid_mbr_from_sgdisk() {
     assert_eq!(gpt.parts.len(), 2);
 }
 
+/// Audit 2026-12-14 fit-1: a GPT disk with a hybrid MBR (an entry for the FAT
+/// ESP beside the 0xEE one).  Load's partition stage, its own commands run on
+/// an image from sfdisk on, leaves the source's MBR entries in sector 0
+/// (docs/design/layload.md: "Hybrid MBRs: recreated from
+/// `protective_mbr.entries`").  The source is the corpus's microos disk,
+/// made hybrid by sgdisk and recorded as dump records it.
+#[test]
+fn partition_stage_keeps_a_hybrid_mbr() {
+    use bko_holt::load::commands::Built;
+    use bko_holt::load::layout::Layout;
+    use bko_holt::load::{Parsed, Stage, parse_args};
+    if need("sgdisk").is_none() || need("sfdisk").is_none() {
+        return;
+    }
+    // The object key, or array index, under v.
+    fn under<'a>(v: &'a mut Value, k: &str) -> &'a mut Value {
+        match v {
+            Value::Obj(kv) => &mut kv.iter_mut().find(|(key, _)| key == k).unwrap().1,
+            Value::Arr(a) => &mut a[k.parse::<usize>().unwrap()],
+            _ => panic!("nothing under {k}"),
+        }
+    }
+    let plan = |v: &Value| -> Built {
+        let layout = Layout::from_json(v.clone()).unwrap();
+        let Ok(Parsed::Run(o)) = parse_args(&["l.json".to_string()]) else {
+            panic!()
+        };
+        let mut m = bko_holt::load::target::Mapping::default();
+        m.pairs = vec![("vda".into(), "bkofit".into())];
+        bko_holt::load::commands::build(&layout, &o, &m)
+    };
+    // The partition stage's commands from sfdisk on, run on IMG.
+    let apply = |b: &Built, img: &Path| -> String {
+        let here = |x: &str| x.replace("/dev/bkofit", s(img));
+        let cmds = b.stage(Stage::Partition);
+        let first = cmds
+            .iter()
+            .position(|c| c.argv.first().is_some_and(|a| a == "sfdisk") && c.stdin.is_some())
+            .expect("the sfdisk script");
+        let mut ran = String::new();
+        for c in &cmds[first..] {
+            let Some(prog) = c.argv.first().filter(|p| *p != "udevadm") else {
+                continue;
+            };
+            let args: Vec<String> = c.argv[1..].iter().map(|a| here(a)).collect();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            match &c.stdin {
+                Some(i) => run_stdin(prog, &args, &here(i)),
+                None => run(prog, &args),
+            };
+            ran += &c.shell();
+        }
+        ran
+    };
+    let read = |p: &Path| parttable::read_table(&FileSource::open(p).unwrap(), 512).unwrap();
+    let extents = |t: &Table| {
+        let Table::Gpt { gpt, .. } = t else {
+            panic!("not a GPT")
+        };
+        gpt.parts
+            .iter()
+            .map(|p| (p.number, p.first_lba, p.last_lba, p.uuid.clone()))
+            .collect::<Vec<_>>()
+    };
+
+    let mut dump = json::parse(
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/corpus/microos/src.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let size = Layout::from_json(dump.clone()).unwrap().disks[0].size_bytes;
+    let total = size / 512;
+    // The source: the dump's GPT, then a hybrid MBR naming its ESP.
+    let dir = TempDir::new("rt-load-hybrid");
+    let src = image_bytes(&dir, "src", size);
+    apply(&plan(&dump), &src);
+    run("sgdisk", &["-h", "2", s(&src)]);
+    let t = read(&src);
+    let header = t.header_json(512, total);
+    assert_eq!(
+        header.at(&["protective_mbr", "hybrid"]),
+        Some(&Value::Bool(true))
+    );
+    let mut disk = &mut dump;
+    for k in ["storage", "disks", "0", "partition_table", "protective_mbr"] {
+        disk = under(disk, k);
+    }
+    *disk = header.at(&["protective_mbr"]).unwrap().clone();
+
+    // Its restore: planned with nothing said against it.
+    let b = plan(&dump);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let out = image_bytes(&dir, "out", size);
+    let ran = apply(&b, &out);
+    let got = read(&out);
+    // The commands ran: the GPT is the source's.
+    assert_eq!(extents(&got), extents(&t));
+    // And so is the MBR in front of it.
+    let entries = |h: &Value| {
+        h.at(&["protective_mbr", "entries"])
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .map(|e| {
+                ["type", "start_lba", "sectors", "bootable"]
+                    .map(|k| e.get(k).map(Value::compact).unwrap())
+                    .join(" ")
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        entries(&got.header_json(512, total)),
+        entries(&header),
+        "the source's hybrid MBR entries (type, start, sectors, active) are gone\nnotes: {:?}\nran:\n{ran}",
+        b.notes
+    );
+}
+
 #[test]
 fn partitions_with_filesystems_end_to_end() {
     // A partitioned image whose partitions hold real filesystems: probing

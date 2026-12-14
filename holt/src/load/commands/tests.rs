@@ -1905,6 +1905,84 @@ fn mkfs_fat_keeps_a_non_default_media_byte() {
     }
 }
 
+/// Audit 2026-12-14 fit-3: a filesystem smaller than its partition (`btrfs
+/// filesystem resize -8G /`, or one mkfs was given a size) isn't made filling
+/// it: its mkfs, or a step after it, is given the dump's size.
+#[test]
+fn a_filesystem_smaller_than_its_partition_is_made_at_its_size() {
+    let mut wrong = vec![];
+    // (the corpus dump, the filesystem, its mkfs, the dump's figures as they
+    // are and made smaller, the smaller size in bytes)
+    let cases: [(&str, &str, &str, &[(&str, &str)], u64); 3] = [
+        (
+            "microos",
+            "btrfs",
+            "mkfs.btrfs",
+            &[("25745666048", "17155731456")],
+            17_155_731_456,
+        ),
+        (
+            "aerynos",
+            "FAT",
+            "mkfs.fat",
+            &[
+                (r#""total_sectors": 2097144"#, r#""total_sectors": 1048572"#),
+                (r#""size_bytes": 1073737728"#, r#""size_bytes": 536868864"#),
+            ],
+            536_868_864,
+        ),
+        (
+            "aerynos",
+            "f2fs",
+            "mkfs.f2fs",
+            &[
+                (r#""blocks": 3407360"#, r#""blocks": 2097152"#),
+                (r#""size_bytes": 13956546560"#, r#""size_bytes": 8589934592"#),
+            ],
+            8_589_934_592,
+        ),
+    ];
+    for (corpus, what, mkfs, smaller, bytes) in cases {
+        let mut j = std::fs::read_to_string(format!(
+            "{}/tests/corpus/{corpus}/src.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        for (from, to) in smaller {
+            assert!(j.contains(from), "{corpus}: {from}");
+            j = j.replace(from, to);
+        }
+        let b = built_from(&j, &[]);
+        assert!(b.problems.is_empty(), "{what}: {:?}", b.problems);
+        let after: Vec<&Cmd> = [Stage::Format, Stage::Mount, Stage::Restore, Stage::Boot]
+            .iter()
+            .flat_map(|&s| b.stage(s))
+            .collect();
+        let made = after
+            .iter()
+            .find(|c| c.argv.first().is_some_and(|a| a == mkfs))
+            .unwrap_or_else(|| panic!("{what}: no {mkfs}"));
+        // The size as bytes, KiB (mkfs.fat's blocks), 512-byte or 4 KiB
+        // sectors (mkfs.f2fs's), bare, with K, or as --byte-count=N.
+        let sizes: Vec<String> = [bytes, bytes / 1024, bytes / 512, bytes / 4096]
+            .iter()
+            .map(u64::to_string)
+            .chain([format!("{}K", bytes / 1024)])
+            .collect();
+        let given = after.iter().flat_map(|c| &c.argv).any(|a| {
+            let a = a.strip_prefix("--byte-count=").unwrap_or(a);
+            sizes.iter().any(|s| s == a)
+        });
+        if !given {
+            wrong.push(format!(
+                "{what} of {bytes} bytes, smaller than its partition: nothing gives it that size: {}",
+                made.shell().trim_end()
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// OG4 C-LOAD: an ESP the dump keeps as its bytes (`esp_image`: alpinebsd's,
 /// media 0xf0) is written whole with the partition table, its BPB's media
 /// byte with it, so no mkfs.fat or newfs_msdos runs on it and nothing

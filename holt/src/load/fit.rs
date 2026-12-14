@@ -4833,6 +4833,55 @@ mod tests {
         assert!(f.disks[0].stays.as_deref().is_some_and(|x| x.contains("keeps that size")));
     }
 
+    /// Audit 2026-12-14 fit-2: a filesystem that did fill its device, but for
+    /// what its mkfs can't use, grows with it (layload.md: "one that filled its
+    /// container fills it again"): short of the partition's end by part of a
+    /// block (a cloud image's root after growpart), or by the last block group
+    /// mke2fs leaves out.  The block counts are mke2fs 1.47.2's own for those
+    /// sizes.
+    #[test]
+    fn a_filesystem_that_filled_its_device_to_whole_blocks_grows() {
+        // A group of 32768 blocks of 4 KiB: more than that left over after
+        // a fill is a filesystem that didn't grow.
+        const GROUP: u64 = 128 << 20;
+        let mut wrong = vec![];
+        let e = |blocks: u64| ext4(blocks, Some(blocks / 2));
+        // (what, the partition's start and sectors, the filesystem, its blocks)
+        for (what, start, sectors, content, blocks) in [
+            ("ext4, aligned (control)", 227_328, 41_715_672, e(5_214_459), 5_214_459),
+            ("ext4, 3584 bytes short (growpart)", 227_328, 41_715_679, e(5_214_459), 5_214_459),
+            ("XFS, 3584 bytes short (growpart)", 227_328, 41_715_679, xfs(5_214_459, 1_303_615), 5_214_459),
+            ("ext4, 1 MiB short (8193 MiB)", 2048, 8193 * M, e(2_097_152), 2_097_152),
+        ] {
+            let total = start + sectors + 33;
+            let v = D::gpt(total)
+                .part(1, start, sectors, &content, "")
+                .mount("vda1", blocks * 4096, blocks * 2048)
+                .build();
+            let f = fit_by(&v, (total + 30 * G) * 512, By::Fill);
+            assert!(f.problems.is_empty(), "{what}: {:?}", f.problems);
+            let out = f.v.as_ref().unwrap();
+            let grown = geom(out)[0].2;
+            assert_eq!(grown, sectors + 30 * G, "{what}");
+            let got = at(out, &["storage", "disks", "0", "partitions", "0", "content", "blocks"]);
+            if grown * 512 - got * 4096 >= GROUP {
+                wrong.push(format!(
+                    "{what}: the partition grows to {grown} sectors, the filesystem stays at {got} blocks: {:?}",
+                    f.disks[0].notes
+                ));
+            }
+        }
+        // The same for fill-lv: a 10372 MiB LV holds a 10368 MiB ext4.
+        let fs = |bytes: u64| ext4(bytes / 4096 - 1024, Some(bytes / 8192));
+        let (d, n) = lv_disk(&fs, "root", "/", false, 2270);
+        assert_eq!(n * EXT, 10372 << 20);
+        let f = fit_by(&d.build(), LV_BIGGER, By::FillLv);
+        if !f.problems.is_empty() {
+            wrong.push(format!("fill-lv, 4 MiB short (10372 MiB LV): {:?}", f.problems));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     #[test]
     fn every_other_stack_is_refused() {
         let root = 20 * G;

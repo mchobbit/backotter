@@ -895,6 +895,141 @@ class SnapperFilelist(unittest.TestCase):
             self.assertIn(f"added: {p}", out)
 
 
+class SystemdFirstBoot(unittest.TestCase):
+    """A system backed up before it ever finished a boot (no .updated stamp):
+    the restored copy's first boot compiles etc/udev/hwdb.bin again and gives
+    /tmp the policy's SELinux label (stick-stacks Q40 rocky10-raid5,
+    20261210b).  Only those, only that, only then."""
+
+    ROOT_T = b"system_u:object_r:root_t:s0\x00"
+    TMP_T = b"system_u:object_r:tmp_t:s0\x00"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, M.HWDB_UPDATE_UNIT, "[Service]\n")
+        put(self.root, M.TMPFILES_TMP, "q /tmp 1777 root root 10d\n")
+        put(self.root, "etc/udev/hwdb.bin", "KSLPHHRH compiled")
+        for d in ("tmp", "var/tmp", "srv"):
+            (self.root / d).mkdir(parents=True)
+        (self.root / "tmp").chmod(0o1777)
+        self.labels = {"tmp": {"security.selinux": self.ROOT_T}}
+
+    def compare(self, change):
+        def field(p):
+            x = self.labels.get(os.path.relpath(p, self.root), {"security.selinux": b"system_u:object_r:etc_t:s0\x00"})
+            return ",".join(f"{k}={base64.b64encode(v).decode()}" for k, v in sorted(x.items())) or "-"
+        a, b = self.t / "a.tsv", self.t / "b.tsv"
+        with mock.patch.object(M, "xattrs", field):
+            M.write(str(self.root), str(a))
+            change()
+            M.write(str(self.root), str(b))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b))
+        return rc, buf.getvalue()
+
+    def rewrite(self, rel, content=None):
+        p = self.root / rel
+        if content is not None:
+            p.write_text(content)
+        t = time.time() + 100
+        os.utime(p, (t, t))
+
+    def boot(self):
+        for stamp in M.UPDATE_STAMPS:
+            put(self.root, stamp, "# This file was created by systemd-update-done.\n")
+        self.rewrite("etc/udev/hwdb.bin")
+        self.labels["tmp"] = {"security.selinux": self.TMP_T}
+
+    def fails(self, also, *lines):
+        def change():
+            self.boot()
+            also()
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        bad = out.split("files compared: ")[1].splitlines()[1:]
+        self.assertEqual([ln.split(" (")[0] for ln in bad], list(lines), out)
+
+    def test_a_first_boot(self):
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("xattrs: 1, of which unexpected: 0", out)
+        self.assertIn("systemd-hwdb-update's first run is expected", out)
+        self.assertIn("systemd-tmpfiles' label on /tmp is expected", out)
+
+    def test_hwdb_other_bytes(self):
+        self.fails(lambda: self.rewrite("etc/udev/hwdb.bin", "KSLPHHRH other..."), "changed: etc/udev/hwdb.bin")
+
+    def test_hwdb_other_mode(self):
+        self.fails(lambda: (self.root / "etc/udev/hwdb.bin").chmod(0o600), "changed: etc/udev/hwdb.bin")
+
+    def test_hwdb_other_label(self):
+        self.fails(lambda: self.labels.update({"etc/udev/hwdb.bin": {"security.selinux": self.TMP_T}}), "xattrs: etc/udev/hwdb.bin")
+
+    def test_hwdb_gone(self):
+        self.fails((self.root / "etc/udev/hwdb.bin").unlink, "missing: etc/udev/hwdb.bin")
+
+    def test_tmp_other_mode(self):
+        self.fails(lambda: (self.root / "tmp").chmod(0o755), "changed: tmp")
+
+    def test_tmp_other_owner(self):
+        root = self.t / "b.tsv"
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 0, out)
+        rows = root.read_text().splitlines()
+        for col in (2, 3):
+            with self.subTest(col=col):
+                def owned(ln):
+                    f = ln.split("\t")
+                    if f[0] == "tmp":
+                        f[col] = "12345"
+                    return "\t".join(f)
+                root.write_text("".join(owned(ln) + "\n" for ln in rows))
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    self.assertEqual(M.compare(str(self.t / "a.tsv"), str(root)), 1)
+                self.assertIn("\nchanged: tmp\n", buf.getvalue())
+
+    def test_tmp_other_labels(self):
+        for label in (b"system_u:object_r:unlabeled_t:s0\x00", b"unconfined_u:object_r:tmp_t:s0\x00", b"system_u:object_r:tmp_t:s0:c1\x00"):
+            with self.subTest(label=label):
+                self.setUp()
+                self.fails(lambda: self.labels.update(tmp={"security.selinux": label}), "xattrs: tmp")
+
+    def test_tmp_label_lost(self):
+        self.fails(lambda: self.labels.update(tmp={}), "xattrs: tmp")
+
+    def test_tmp_another_attribute_too(self):
+        self.fails(lambda: self.labels["tmp"].update({"system.posix_acl_default": b"x"}), "xattrs: tmp")
+
+    def test_tmp_from_another_label(self):
+        self.labels["tmp"] = {"security.selinux": b"system_u:object_r:default_t:s0\x00"}
+        self.fails(lambda: None, "xattrs: tmp")
+
+    def test_only_tmp(self):
+        self.labels["srv"] = self.labels["var/tmp"] = {"security.selinux": self.ROOT_T}
+        self.fails(lambda: self.labels.update({d: {"security.selinux": self.TMP_T} for d in ("srv", "var/tmp")}), "xattrs: srv", "xattrs: var/tmp")
+
+    def test_booted_before_the_backup(self):
+        # Either stamp in the baseline: no first boot, both are held.
+        for stamp in M.UPDATE_STAMPS:
+            with self.subTest(stamp=stamp):
+                self.setUp()
+                put(self.root, stamp, "x")
+                self.fails(lambda: None, "changed: etc/udev/hwdb.bin", "xattrs: tmp")
+
+    def test_not_booted_since(self):
+        # No stamp after either: the restore's own doing.
+        self.fails(lambda: [(self.root / s).unlink() for s in M.UPDATE_STAMPS], "changed: etc/udev/hwdb.bin", "xattrs: tmp")
+
+    def test_each_by_its_writer(self):
+        (self.root / M.HWDB_UPDATE_UNIT).unlink()
+        (self.root / M.TMPFILES_TMP).unlink()
+        self.fails(lambda: None, "changed: etc/udev/hwdb.bin", "xattrs: tmp")
+
+
 SELINUX = {"security.selinux": b"system_u:object_r:usr_t:s0\x00"}
 
 

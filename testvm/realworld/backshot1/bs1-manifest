@@ -392,6 +392,23 @@ CLOUD_INIT_FIRST = [
 # mldsa44_ed25519).  Only with no host key in the baseline: a key it has
 # stays held (EXPECTED's rsa, ecdsa and dsa aside).
 SSH_HOST_KEYS = "etc/ssh/ssh_host_*"
+# systemd's: a system that has never finished a boot has neither .updated
+# stamp, and systemd-update-done.service writes both at the end of its first
+# (rocky10-raid5, Q40 20261210b on chopin and cinqcent; the first round's
+# restore, which didn't boot, had both paths below exactly as the source).
+# Only with both stamps missing in the baseline and both there after:
+#   etc/udev/hwdb.bin  systemd-hwdb-update.service (ConditionNeedsUpdate=/etc)
+#     compiles it again, from the same hwdb.d: a new mtime, the same
+#     otherwise.  Other bytes, mode, owner or label stay unexpected.
+#   tmp  systemd-tmpfiles (tmp.conf's /tmp) gives it the policy's label; the
+#     installer had left the root_t it was made with.  That one change of
+#     label and nothing else: a mode or owner is "changed", another label or
+#     attribute stays in "xattrs".
+UPDATE_STAMPS = ["etc/.updated", "var/.updated"]
+HWDB_UPDATE_UNIT = "usr/lib/systemd/system/systemd-hwdb-update.service"
+HWDB_REMADE = ["etc/udev/hwdb.bin"]
+TMPFILES_TMP = "usr/lib/tmpfiles.d/tmp.conf"
+TMP_LABELS = (b"system_u:object_r:root_t:s0\x00", b"system_u:object_r:tmp_t:s0\x00")
 
 # Proxmox VE (a baseline with pvebanner: docs/design/proxmox.md).  These are
 # written again with the same bytes: pvebanner.service writes etc/issue at
@@ -2680,6 +2697,17 @@ def relabeled_boot(rel, a, b):
     return {k for k in set(x) | set(y) if x.get(k) != y.get(k)} == {"security.selinux"}
 
 
+def tmp_relabeled(rel, a, b):
+    """Whether REL is the root's /tmp, its extended attributes differing only
+    in the SELinux label, from the one to the other of TMP_LABELS."""
+    if rel != "tmp" or not (stat.S_ISDIR(int(a[0], 8)) and stat.S_ISDIR(int(b[0], 8))):
+        return False
+    x, y = parse_xattrs(a[6]), parse_xattrs(b[6])
+    if {k for k in set(x) | set(y) if x.get(k) != y.get(k)} != {"security.selinux"}:
+        return False
+    return tuple(base64.b64decode(v.get("security.selinux") or "") for v in (x, y)) == TMP_LABELS
+
+
 def compress_property(a, b):
     """Whether a regular file's extended attributes differ only in a
     btrfs.compression property it gained, with the compress flag
@@ -2864,6 +2892,15 @@ def compare(old_path, new_path, reformatted=False):
               f"snapd's seeding and multipathd's and LVM's first starts are expected: {' '.join(CLOUD_INIT_FIRST)}")
     if keys_first:
         print(f"first boot: the baseline has no SSH host key, so those sshd's first start made are expected: {SSH_HOST_KEYS}")
+    updated_first = all(p not in old and p in new for p in UPDATE_STAMPS)
+    hwdb_remade = HWDB_REMADE if updated_first and HWDB_UPDATE_UNIT in old else []
+    tmp_first = updated_first and TMPFILES_TMP in old
+    if hwdb_remade:
+        print(f"first boot: the baseline has no {' or '.join(UPDATE_STAMPS)}, so systemd-hwdb-update's first run is expected, "
+              f"with a new mtime, but the same otherwise: {' '.join(hwdb_remade)}")
+    if tmp_first:
+        print(f"first boot: the baseline has no {' or '.join(UPDATE_STAMPS)}, so systemd-tmpfiles' label on /tmp is expected "
+              "(root_t to tmp_t alone)")
     pve = PROXMOX_REMADE if PROXMOX_SOURCE in old else []
     if pve:
         print(f"Proxmox VE: written again by a boot or the restore, so with new mtimes, but the same otherwise: {' '.join(p for p in pve if p in old)}")
@@ -2926,7 +2963,7 @@ def compare(old_path, new_path, reformatted=False):
               f"copies, with their source's bytes: etc/{{asound.conf,asound.state,pulse/default.pa}}.CARD+pci+VVVV:DDDD, "
               f"etc/modprobe.d.VVVV:DDDD+.../NAME, root/Choices/ROX-Filer/PuppyPinBACKUP")
         pup, pup_expected, pup_added = pup + eos, pup_expected + eos_expected, pup_added + eos_added
-    changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + slk_remade + mga_remade + pclos_remade + tn_remade + bsd_remade + eos_remade,
+    changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + slk_remade + mga_remade + pclos_remade + tn_remade + bsd_remade + eos_remade + hwdb_remade,
                                                                 steamos, puppy=pup, deepin=dpre))
     if pear_remade:
         changed = [p for p in changed if not same(p, old[p], new[p], store, odef, apre, pear_remade, steamos, puppy=pup)]
@@ -2970,6 +3007,7 @@ def compare(old_path, new_path, reformatted=False):
                        and not (label in ("added", "changed") and SNAPPER_FILELIST.fullmatch(p))
                        and not (reformatted and any(fnmatch.fnmatch(p, pat) for pat in REFORMAT_EXPECTED))
                        and not (label == "xattrs" and (relabeled_boot(p, old[p], new[p]) or p in compressed
+                                                         or (tmp_first and tmp_relabeled(p, old[p], new[p]))
                                                          or (steamos and steamos_origin_rewritten(p, old[p], new[p]))))]
         print(f"{label}: {len(paths)}, of which unexpected: {len(unexpected)}")
         bad += [f"{label}: {p}" + (f" ({xattr_diff(old[p], new[p])})" if label == "xattrs" else "") for p in unexpected]

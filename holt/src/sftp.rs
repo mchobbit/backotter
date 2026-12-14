@@ -345,8 +345,9 @@ const CAUSE_MAX: usize = 400;
 /// closed port, while rustic's `Message:` and its last lines only say the
 /// backend failed), else restic-bko's `subprocess ssh: ` lines (its sftp
 /// backend passes ssh's standard error on so).  At most the block's last 3
-/// lines, joined with a space, its final period dropped, at most
-/// `CAUSE_MAX` characters; None when ERR has neither.
+/// lines, joined with a space, every URL's password redacted, its final
+/// period dropped, at most `CAUSE_MAX` characters; None when ERR has
+/// neither.
 pub fn archiver_cause(err: &str) -> Option<String> {
     let lines: Vec<&str> = err.lines().map(str::trim).collect();
     let block: Vec<&str> = match lines.iter().rposition(|l| l.starts_with("Source:")) {
@@ -370,6 +371,9 @@ pub fn archiver_cause(err: &str) -> Option<String> {
     block.dedup();
     let last = &block[block.len().saturating_sub(3)..];
     let text = last.join(" ");
+    // Every URL's password redacted before the cut, which could leave a
+    // password's start the redaction no longer sees (ext-audit 006).
+    let text = crate::load::plan::text_repo_redacted(&text);
     let text = text.trim_end_matches('.').trim_end();
     if text.is_empty() {
         return None;
@@ -626,6 +630,12 @@ disabled backtrace (set 'RUST_BACKTRACE=\"1\"' environment variable to enable)
         let c = archiver_cause(&long).unwrap();
         assert!(c.starts_with("c d xxx"), "{c}");
         assert_eq!(c.chars().count(), CAUSE_MAX + 1);
+        // A URL's password redacted before the cut, even one the cut
+        // would split.
+        let pad = "y".repeat(CAUSE_MAX - 20);
+        let c = archiver_cause(&format!("Source:\n {pad} https://me:s3cretpassword@nas/r\n")).unwrap();
+        assert!(!c.contains("s3cr"), "{c}");
+        assert!(c.starts_with(&format!("{pad} https://me:RE")), "{c}");
     }
 
     #[test]

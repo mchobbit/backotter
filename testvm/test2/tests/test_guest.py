@@ -2321,6 +2321,34 @@ class PrePlan(unittest.TestCase):
         guest.pre_plan(ctx, Word(), lambda x: None, io=io)
         self.assertTrue(ctx.facts["chopin"]["guests"]["manjaro"]["imgsum"])
 
+    def test_a_held_guest_is_left_out(self):
+        """holds.json's guests run no cell: no image sum of a guest linked by hand, no identity."""
+        io = FakeIO()
+        rs = RS(Word(), hosts=("cinqcent",))
+        ctx = Ctx(rs)
+        ctx.facts = {"cinqcent": {"guests": {
+            "manjaro": {"generation": None, "imgsum": None, "disks": [{"path": "/w/manjaro.qcow2"}]},
+            "tuxedo": {"generation": None, "imgsum": None, "disks": [{"path": "/w/tuxedo.qcow2"}]}}}}
+        ctx.options = {"universe": ["guest:manjaro", "guest:tuxedo"]}
+        ctx.holds = {"tuxedo": "not published yet"}
+        asked = []
+
+        def sh(host, cmd, timeout=60, input=None):
+            asked.append(cmd)
+            return 0, json.dumps({"/w/manjaro.qcow2": "ab" * 32}) + "\n", ""
+        io.sh = sh
+        said = []
+        guest.pre_plan(ctx, Word(), said.append, io=io)
+        self.assertTrue(ctx.facts["cinqcent"]["guests"]["manjaro"]["imgsum"])
+        self.assertIsNone(ctx.facts["cinqcent"]["guests"]["tuxedo"]["imgsum"])
+        self.assertEqual(len(asked), 1)
+        self.assertNotIn("tuxedo", asked[0])
+        self.assertEqual(said, ["cinqcent: image sums of manjaro"])
+        ctx.holds = {}      # (T2_UNHOLD=tuxedo: the plan runs it, so its sums are taken)
+        asked.clear()
+        guest.pre_plan(ctx, Word(), said.append, io=io)
+        self.assertIn("tuxedo", asked[0])
+
 
 class Sweep(unittest.TestCase):
     def setUp(self):

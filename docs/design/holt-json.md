@@ -526,7 +526,8 @@ Unchanged, plus one under `--json` only:
  "features": ["no_commit_env", "stop", "progress", "candidates", "sizes",
               "stick", "recovery_words", "stick_copy", "luks_headers",
               "snapshot_layout", "open_stage", "fit_per_disk",
-              "layouts_since"],
+              "fit_fill_lv", "layouts_since", "stick_boot_default",
+              "only_disk", "wipe_secret", "ssh_key"],
  "platform": {"os": "linux", "arch": "x86_64"},
  "run_dir": "/run/bko-holt", "no_commit": false}
 ```
@@ -544,6 +545,20 @@ Unchanged, plus one under `--json` only:
   `layouts_since` (open question 32: its `stick --json` passes each
   machine's `layouts_since` on), and the image's boot test checks the
   two lists are the same (`holt-features`).
+- `only_disk`, `wipe_secret` and `ssh_key` (open question 50) name the
+  flags bko-rescue passes that an older bko-holt refuses as unknown
+  arguments: load's `--only-disk` and `--wipe-secret`, and `--ssh-key`
+  (load, luks-headers, snapshot-layout) with an sftp repository at all.
+  A bko-holt from before a name was listed may have the flag already:
+  bko-rescue counts `open_stage` or `fit_per_disk` as `only_disk`, and
+  `stick_boot_default` as `wipe_secret` (their commits came after the
+  flag's); nothing older says `ssh_key`.  bko-rescue refuses, on Start,
+  a bko-holt without `only_disk` (every plan from Review on passes
+  `--only-disk`, a dry run's too) and, in a run that may write, without
+  `wipe_secret` (every committing run passes it); and, on Repository,
+  an sftp address when it lacks `ssh_key` (`holt_no_sftp`).  It never
+  runs a command line whose flags its bko-holt lacks (holt_args.rs
+  `needs`, `App::holt_cmd`).
 - `dump_schemas` lists the dump schemas this bko-holt's `load` reads
   (`layout.rs`'s `DUMP_SCHEMAS`).  An image build copies it into the
   stick's marker (`marker.py --holt-api`), so the backup tool can warn
@@ -7325,3 +7340,85 @@ Built 2026-12-07 (RT10N_FIX).
     `App::ssh_key_for`).  No new crates.  Tested with fakes only (unit
     tests and json_cli's fake archivers); not yet tried against a real
     sftp server.
+50. **A newer bko-rescue with an older bko-holt** (2026-12-14; answered:
+    "Yes, fix it", the user, 2026-12-14; built 2026-12-14).  bko-rescue
+    passes `--ssh-key` to bko-holt for an sftp repository since open
+    question 49, but bko-holt only took it from b45ce8d2, and its api
+    `features` didn't say so; bko-rescue checked only `fit_per_disk`,
+    `fit_fill_lv` and `layouts_since`.  The image round's commit check
+    (img_round.py `rescue_check`) passes a holt-bin older than rescue-bin,
+    so such a pair would pass it and fail every sftp restore at its first
+    plan with `unknown argument "--ssh-key"` (bad arguments).
+    *Every flag bko-rescue passes, against bko-holt's history since the
+    api's `features` existed (ea86b9ce, 2026-11-24):*
+    - `--version --json`: the first call, before any feature is known;
+      a bko-holt without it answers in text, `HOLT_TOO_OLD`.  Every other
+      call comes after it, on a bko-holt that passed `api`, so
+      `documents` (`NEEDS`: stick, recovery, stick_copy, plan, status)
+      cover `stick --json`, `stick --copy`, `recovery-words`, `load`'s
+      `--expect-plan`, `report-bug --attach` and `--strip-file` (all
+      before stick_copy, b9bc4ebb), and `--luks-header-dir`, `--reformat`,
+      `--key-file`, `--map`, `--erase`, `--snapshot`, `--removable`,
+      `--no-nvram`, `--through`, `--only` (older still).  A report made
+      on Start's problem screen passes `--output` alone (no strip lines,
+      nothing attached yet).
+    - `luks-headers`: called only for a layout whose copy counts headers,
+      which only a bko-holt with it counts (3100b259); `snapshot-layout`
+      and its `--install-id`: only when `documents` lists
+      `snapshot_layout` (134286f3).
+    - `--fit`: `fit_per_disk`; `--fit SRC=fill-lv`: `fit_fill_lv` (as
+      before).
+    - `--only open`: only when status's `resume.stages` says so, which
+      only a bko-holt with it writes (`open_stage`, 2ed75ba4).
+    - `--accept-empty VG/LV`: only for bko-holt's own `lv_unread` problem,
+      from the same commit (22704182).
+    - Not covered before: load's `--only-disk` (3997e3e5, 2026-12-05,
+      after `snapshot_layout` and before `open_stage`), passed on every
+      plan from Review on, dry runs too; `--wipe-secret` (e6ad44ee,
+      2026-12-10, after `fit_fill_lv` and before `stick_boot_default`),
+      on every committing run; `--ssh-key` (b45ce8d2), on every run that
+      reaches an sftp repository, which a bko-holt without it can't reach
+      at all (its rustic-bko is given `sftp://...`).
+    *Built:* bko-holt's `FEATURES` lists `only_disk`, `wipe_secret` and
+    `ssh_key` (jsonout.rs).  bko-rescue (app/mod.rs `api`) counts
+    `only_disk`, or `open_stage` or `fit_per_disk`, as the first;
+    `wipe_secret`, or `stick_boot_default`, as the second; `ssh_key`
+    alone as the third.  Without the first, and in a run that may write
+    without the second, Start's problem screen says what this bko-holt
+    can't do (`holt_lacks`: "older than this bko-rescue ... nothing has
+    been written"), before a machine is chosen: nothing but `--version
+    --json` has run.  Without the third, Repository stops at an sftp
+    address before its host key, a password or a plan (`holt_no_sftp`:
+    Type a location, Another machine, Shell, Report, Back; no Try again);
+    a local or REST repository goes on.  `holt_args::needs` names the
+    features a command line needs; each caller that can pass one asks
+    `App::holt_lack` first and, should it ever answer (the two checks
+    above come first), shows one problem screen naming the flag
+    (`Problem::holt_lacks`; a restore's run fails in the same words) and
+    runs nothing; `App::holt_cmd` builds none whose feature this
+    bko-holt lacks (the app tests fail on one built without asking).  The fake bko-holt (testvm/rescue/fake-bko-holt) refuses
+    `--ssh-key`, `--wipe-secret`, `--only-disk` and `--fit` as an older
+    bko-holt does (exit 2, `bad_args`, logged `refused`) when its
+    scenario's api document doesn't list them, and so does the Rust
+    tests' fake (a panic); every scenario's api document bko-rescue
+    accepts lists the three (make-disk-fixtures.py `flag_features`).
+    Tests: holt_args' `needs_names_each_later_flag`, the app tests
+    `a_bko_holt_without_a_flag_every_restore_passes_stops_at_the_start`
+    and `a_bko_holt_without_ssh_key_stops_an_sftp_address_at_repository`
+    (goldens `app-holt-lacks-only-disk`, `app-holt-no-sftp`), app-test.py's
+    `test_older_holt`, jsonout's `the_flag_features_are_listed_and_taken`.
+    The image round (review of 2026-12-14): `img_round.py`'s
+    `rescue_check` also refuses a holt-bin commit that lacks one of
+    `RESCUE_HOLT_FLOORS` (dd49f613, b45ce8d2, e6ad44ee, 3997e3e5: the
+    features, `--ssh-key`, `--wipe-secret`, `--only-disk`) that
+    rescue-bin's commit has, so no image pairs a bko-rescue with a
+    bko-holt it refuses or that refuses it; marker.py's `WANTED_FEATURES`
+    warns of a bko-holt without `ssh_key`.  The last guard's fallback
+    (`a_command_line_this_bko_holt_would_refuse_gets_one_problem_screen`)
+    and a REST restore to Done with a bko-holt without `ssh_key`
+    (`a_bko_holt_without_ssh_key_restores_from_a_rest_server_to_done`)
+    have tests; app-test.py's `test_older_holt` also drives Start's
+    `wipe_secret`-only refusal and its dry-run exemption.  The illumos
+    image keeps `ssh-keyscan` (keep.backotter, checks.sh `tools`), which
+    bko-rescue's host-key screen needs: without it a fresh stick's
+    strict host-key check refused every sftp server.

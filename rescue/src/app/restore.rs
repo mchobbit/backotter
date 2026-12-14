@@ -694,6 +694,10 @@ impl App {
         r.stop_asked = false;
         let dry = self.opts.dry_run;
         let n = r.next;
+        if let Some(f) = self.holt_lack(&HoltCmd::Load(&l)) {
+            self.fail_now(s::NOT_STARTED, s::holt_lacks_what(s::lacks_words(f)));
+            return;
+        }
         let Some(mut cmd) = self.holt_cmd(&HoltCmd::Load(&l)) else {
             self.fail_now(s::NOT_STARTED, s::holt_missing("bko-holt"));
             return;

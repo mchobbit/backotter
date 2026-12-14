@@ -271,6 +271,9 @@ impl App {
     /// Run a load that writes one document (a plan, a status): its
     /// document, read; else where to go, its problem screen shown.
     pub(crate) fn holt_doc(&mut self, ui: &mut dyn Ui, l: &Load, format: &str, title: &str, text: &str) -> Result<crate::json::Value, Go> {
+        if let Some(f) = self.holt_lack(&HoltCmd::Load(l)) {
+            return Err(self.problem(ui, super::Problem::holt_lacks(s::SCR_DISKS, f)));
+        }
         let Some(mut cmd) = self.holt_cmd(&HoltCmd::Load(l)) else { return Err(Go::Back) };
         // A status is small; a plan carries the stages and the text.
         cmd.stdout_max = if l.stage == Stage::Status { plan::STATUS_MAX } else { plan::PLAN_MAX };

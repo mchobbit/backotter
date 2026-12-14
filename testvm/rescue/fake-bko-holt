@@ -76,6 +76,16 @@ or the environment: not a whole argument, the PATH of a NAME=PATH or a
 whole environment value, nor, for a key of 8 bytes or more, inside one
 (a short key is in many words by chance: "e" in "--key-file").
 
+An older bko-holt refuses a flag it doesn't know (holt-json.md's open
+question 50): when the scenario has an api document (the call whose argv
+is `--version --json`), a call passing `--ssh-key`, `--wipe-secret`,
+`--only-disk` or `--fit` (`SRC=fill-lv`'s too) whose feature the document
+doesn't list (FLAG_FEATURES: the feature, or a later one whose bko-holt had
+the flag already) is refused as bko-holt refuses an unknown argument: exit
+2, its line on stderr and, under --json, a `bko-holt-error` document (code
+`bad_args`) on stdout, logged as "refused".  So no run of bko-rescue
+passes a flag the bko-holt it asked can't take.
+
 With BKO_HOLT_NO_COMMIT set to anything but empty or 0 (holt-json.md, J12),
 `--commit` is refused as bko-holt refuses it: exit 2, bko-holt's line on
 stderr and, under --json, a `bko-holt-error` document (code `no_commit`) on
@@ -255,6 +265,64 @@ def refuse_commit(value, argv):
         doc = {"format": "bko-holt-error", "schema": 1, "version": VERSION,
                "generated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "dry_run": True,
                "exit": 2, "code": "no_commit", "text": line}
+        sys.stdout.write(json.dumps(doc, separators=(",", ":")) + "\n")
+        sys.stdout.flush()
+    print(line, file=sys.stderr)
+    return 2
+
+
+# The flags bko-rescue passes that an older bko-holt refuses as unknown
+# arguments, each with the api features any of which says a bko-holt takes
+# it (holt-json.md's open question 50): the flag's own, and a later one
+# whose bko-holt had it already (load's --only-disk came before open_stage
+# and fit_per_disk were listed, --wipe-secret before stick_boot_default).
+FLAG_FEATURES = {
+    "--ssh-key": ("ssh_key",),
+    "--wipe-secret": ("wipe_secret", "stick_boot_default"),
+    "--only-disk": ("only_disk", "open_stage", "fit_per_disk"),
+    "--fit": ("fit_per_disk",),
+}
+
+
+def api_features(scen, calls):
+    """The features the scenario's api document lists (the call answering
+    `--version --json`), or None when it has none."""
+    for c in calls:
+        a = read(os.path.join(scen, c), "argv")
+        if a is not None and a.split() == [b"--version", b"--json"]:
+            try:
+                doc = json.loads(read(os.path.join(scen, c), "stdout") or b"")
+            except ValueError:
+                return None
+            if isinstance(doc, dict) and doc.get("format") == "bko-holt-api":
+                return doc.get("features") or []
+            return None
+    return None
+
+
+def refused_flag(argv, features):
+    """The first flag of ARGV a bko-holt listing FEATURES refuses as an
+    unknown argument, or None."""
+    if features is None:
+        return None
+    for i, a in enumerate(argv):
+        names = FLAG_FEATURES.get(a)
+        if names is None:
+            continue
+        if not any(n in features for n in names):
+            return a
+        if a == "--fit" and i + 1 < len(argv) and argv[i + 1].endswith("=fill-lv") and "fit_fill_lv" not in features:
+            return a
+    return None
+
+
+def refuse_flag(flag, argv):
+    """An older bko-holt's refusal of FLAG: bad arguments."""
+    line = "bko-holt %s: unknown argument %s" % (argv[0] if argv else "", json.dumps(flag))
+    if any(a == "--json" or a.startswith("--json=") for a in argv):
+        doc = {"format": "bko-holt-error", "schema": 1, "version": VERSION,
+               "generated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "dry_run": no_commit() is not None,
+               "exit": 2, "code": "bad_args", "text": line}
         sys.stdout.write(json.dumps(doc, separators=(",", ":")) + "\n")
         sys.stdout.flush()
     print(line, file=sys.stderr)
@@ -474,6 +542,13 @@ def main():
     argv = sys.argv[1:]
     scen = os.environ.get("FAKE_BKO_HOLT_SCENARIO") or os.path.join(HERE, "scenarios", "demo")
     entry = {"argv": argv, "scenario": scen, "no_commit_env": os.environ.get("BKO_HOLT_NO_COMMIT")}
+    calls = sorted(d for d in os.listdir(scen) if os.path.isdir(os.path.join(scen, d))) if os.path.isdir(scen) else []
+    # Its arguments first, as bko-holt parses them before anything else.
+    flag = refused_flag(argv, api_features(scen, calls)) if argv[:1] != ["--version"] else None
+    if flag is not None:
+        entry.update(call=None, ok=False, refused=flag)
+        log(entry)
+        return refuse_flag(flag, argv)
     checks, keys, watched = [], [], []
     for flag, given, path in key_paths(argv):
         if path is None:
@@ -498,7 +573,6 @@ def main():
         for c in checks:
             print("fake-bko-holt: CHECK FAILED: %s" % c, file=sys.stderr)
         return 97
-    calls = sorted(d for d in os.listdir(scen) if os.path.isdir(os.path.join(scen, d))) if os.path.isdir(scen) else []
     wipe, argv_m = wipe_secrets(argv)
     entry["wipe_secrets"] = wipe
     hits = [c for c in calls if match(os.path.join(scen, c), argv_m)]

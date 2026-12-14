@@ -84,7 +84,107 @@ class RescueCheck(unittest.TestCase):
     def test_an_ancestor_passes(self):
         bad, warn, seen = self.check({"netbsd": commits()}, anc=True)
         self.assertEqual((bad, warn), ({}, []))
-        self.assertEqual(seen, [(H40, R40)])   # holt's is asked to be an ancestor of rescue's
+        self.assertEqual(seen[0], (H40, R40))   # holt's is asked to be an ancestor of rescue's
+        # Then the newest floor rescue's has, and holt's has it too.
+        self.assertEqual(seen[1:], [("dd49f613", R40), ("dd49f613", H40)])
+
+    def line(self, order, unknown=()):
+        """An ancestor over the commits ORDER, oldest first, each the parent of the next; one in
+        UNKNOWN is a commit git doesn't have."""
+        def ancestor(a, b):
+            if a in unknown or b in unknown:
+                return f"fatal: Not a valid commit name {a}"
+            return order.index(a) <= order.index(b)
+        return ancestor
+
+    def test_holt_without_a_floor_rescue_has_refuses(self):
+        """Open question 50: holt-bin an ancestor of rescue-bin, but from before a bko-holt commit
+        whose flags or features rescue-bin's bko-rescue passes or asks for: refused, naming the
+        newest such floor rescue-bin has."""
+        old, new = "1" * 40, "2" * 40
+        floors = [f for f, _ in reversed(R.RESCUE_HOLT_FLOORS)]   # oldest first
+        cases = [
+            # holt before every floor, rescue after them all: the newest named.
+            ([old] + floors + [new], "dd49f613"),
+            # rescue between --ssh-key and the features: --ssh-key named.
+            ([old, "3997e3e5", "e6ad44ee", "b45ce8d2", new, "dd49f613"], "b45ce8d2"),
+            # holt with --only-disk and --wipe-secret, rescue with --ssh-key.
+            (["3997e3e5", "e6ad44ee", old, "b45ce8d2", new, "dd49f613"], "b45ce8d2"),
+            # holt before --only-disk only.
+            ([old, "3997e3e5", new, "e6ad44ee", "b45ce8d2", "dd49f613"], "3997e3e5"),
+        ]
+        for order, named in cases:
+            with self.subTest(named=named, order=order):
+                bad, warn = R.rescue_check({"netbsd": commits(holt=old, rescue=new)}, ["netbsd"], self.line(order))
+                self.assertEqual(warn, [])
+                self.assertIn(f"holt-bin's commit 1111111 predates {named} (", bad["netbsd"])
+                self.assertIn("which rescue-bin's 2222222 relies on", bad["netbsd"])
+                self.assertIn(f"at or after {named} (stick/img-refresh-holt.sh)", bad["netbsd"])
+
+    def test_holt_with_every_floor_rescue_has_passes(self):
+        old, new = "1" * 40, "2" * 40
+        floors = [f for f, _ in reversed(R.RESCUE_HOLT_FLOORS)]
+        for order in (floors + [old, new],                      # both after every floor
+                      [old, new] + floors,                      # both before every floor
+                      ["3997e3e5", "e6ad44ee", old, new, "b45ce8d2", "dd49f613"]):   # the same floors
+            with self.subTest(order=order):
+                bad, warn = R.rescue_check({"netbsd": commits(holt=old, rescue=new)}, ["netbsd"], self.line(order))
+                self.assertEqual((bad, warn), ({}, []))
+
+    def test_a_floor_git_doesnt_have_is_not_rescues(self):
+        """A floor this repository doesn't have (a branch not merged yet) can't be under rescue-bin's
+        commit: the older floors are checked."""
+        old, new = "1" * 40, "2" * 40
+        order = ["3997e3e5", "e6ad44ee", "b45ce8d2", old, new]
+        bad, _ = R.rescue_check({"netbsd": commits(holt=old, rescue=new)}, ["netbsd"], self.line(order, unknown=("dd49f613",)))
+        self.assertEqual(bad, {})
+        order = ["3997e3e5", "e6ad44ee", old, "b45ce8d2", new]
+        bad, _ = R.rescue_check({"netbsd": commits(holt=old, rescue=new)}, ["netbsd"], self.line(order, unknown=("dd49f613",)))
+        self.assertIn("predates b45ce8d2", bad["netbsd"])
+
+    def test_a_floor_git_cant_place_under_holt_refuses(self):
+        old, new = "1" * 40, "2" * 40
+
+        def ancestor(a, b):
+            if (a, b) == ("dd49f613", old):
+                return "git: timed out"
+            return True
+        bad, _ = R.rescue_check({"netbsd": commits(holt=old, rescue=new)}, ["netbsd"], ancestor)
+        self.assertIn("can't tell whether dd49f613 is an ancestor of 1111111: git: timed out", bad["netbsd"])
+
+    def test_rescues_older_features_came_after_the_flags(self):
+        """Open question 50: bko-rescue (app/mod.rs ONLY_DISK_FEATURES, WIPE_SECRET_FEATURES) takes a
+        bko-holt listing an older feature as one with the flag.  Checked here against bko-holt's
+        history, not a copy of the table: the commit that first put each such feature in holt/src has
+        the flag's commit as an ancestor."""
+        src = open(os.path.join(WT, "rescue", "src", "app", "mod.rs")).read()
+        flags = {"ONLY_DISK_FEATURES": "3997e3e5", "WIPE_SECRET_FEATURES": "e6ad44ee"}
+        for const, flag in flags.items():
+            m = re.search(r"pub const %s: &\[&str\] = &\[([^\]]*)\];" % const, src)
+            self.assertIsNotNone(m, const)
+            names = [x.strip() for x in m.group(1).split(",") if x.strip()]
+            consts = {"FIT_FEATURE": "fit_per_disk"}
+            names = [consts.get(n, n.strip('"')) for n in names]
+            self.assertEqual(names[0], const.split("_FEATURES")[0].lower())
+            for name in names[1:]:
+                with self.subTest(const=const, feature=name):
+                    r = subprocess.run(["git", "-C", WT, "log", "--format=%H", "--reverse", "-S", '"%s"' % name, "--", "holt/src"],
+                                       capture_output=True, text=True, timeout=120)
+                    first = r.stdout.split()[:1]
+                    if r.returncode or not first:
+                        self.skipTest(f"no history of {name} here: {r.stderr.strip()[:100]}")
+                    a = R.is_ancestor(flag, first[0])
+                    if isinstance(a, str):
+                        self.skipTest(f"{flag} not in this repository: {a}")
+                    self.assertIs(a, True, f"{name} first listed in {first[0][:8]}, which lacks {flag}")
+
+    def test_the_floors_are_in_this_repository_newest_first(self):
+        floors = [f for f, _ in R.RESCUE_HOLT_FLOORS]
+        for a, b in zip(floors[1:], floors):
+            r = R.is_ancestor(a, b)
+            if isinstance(r, str):
+                self.skipTest(f"{a} or {b} not in this repository: {r}")
+            self.assertIs(r, True, f"{a} an ancestor of {b}")
 
     def test_a_later_holt_refuses(self):
         bad, _, _ = self.check({"netbsd": commits()}, anc=False)

@@ -286,7 +286,7 @@ out.  Load's globs (approved 2026-12-10 by the user): always
 `!/.bko-holt/source-open.json` (built 2026-12-10, ad7a9fb7: the stacked
 run's document no longer comes back), and `!/.bko-holt/**` beside
 `!/.bko-holt` when the layout has no raw volumes, so nothing under it
-comes back either (not built yet; holt-json.md, "bko-holt-luks-headers").
+comes back either (built 2026-12-14; holt-json.md, "bko-holt-luks-headers").
 Built 2026-12-09 (bko-stick-backup, bko-store `raw-of`; tests:
 test_stick_backup_store.py `BkoHoltDir`, `test_raw_of_*`).  A stick
 backup takes no raw volume's image itself, so a layout with raw volumes

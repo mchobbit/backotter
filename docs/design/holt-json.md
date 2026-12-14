@@ -1329,17 +1329,18 @@ DIR for `load LAYOUT --luks-header-dir DIR` (`src/luksfetch.rs`).
   every tree, whatever the layout kept (`!/.bko-holt/luks-headers/**`,
   `!/.bko-holt/luks-headers`, `!/.bko-holt/system.json`,
   `!/.bko-holt/source-open.json` (the opener's document a stick backup of
-  stacked disks keeps, stick-stacks.md E3), and `!/.bko-holt` when no raw
-  volume is under it: five `--glob` arguments when nothing else is left
-  out, else lines of its glob file): key material never
+  stacked disks keeps, stick-stacks.md E3), and `!/.bko-holt/**` and
+  `!/.bko-holt` when no raw volume is under it: six `--glob` arguments
+  when nothing else is left out, else lines of its glob file): key
+  material never
   lands on the restored disks, nor the backup tool's directories, even
   when the layout given is another backup's.  Approved 2026-12-10 by the
   user: `!/.bko-holt/source-open.json` always (built 2026-12-10,
   ad7a9fb7), and `!/.bko-holt/**` beside `!/.bko-holt` when the layout
   has no raw volumes (`!/.bko-holt` leaves out the one path it names,
-  not what is under it: stick-backup.md, B6).  The `/**` glob is not
-  built yet: load/commands.rs's `restore` adds `!/.bko-holt` alone, so
-  a file under `/.bko-holt` that no other glob names comes back.
+  not what is under it: stick-backup.md, B6), built 2026-12-14
+  (load/commands.rs's `restore`): a file under `/.bko-holt` that no
+  other glob names no longer comes back.
 - How: for each header, the archiver's `dump` of that one file, read-only
   toward the repository and every disk: `rustic-bko --repository REPO
   --password-file FILE --no-progress dump SNAPSHOT:/.bko-holt/luks-headers/FILE`

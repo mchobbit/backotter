@@ -7004,12 +7004,15 @@ impl Builder<'_> {
         // system.json, in every snapshot since open question 15
         // (snaplayout.rs); the opener's document a stick backup of stacked
         // disks keeps beside it (stick-stacks.md E3: a record of the backup,
-        // left out even when /.bko-holt is restored); and /.bko-holt when no
-        // raw volume is under it
+        // left out even when /.bko-holt is restored); and /.bko-holt with
+        // all that is under it when no raw volume is under it
         // (raw_globs leaves the raw partitions' directory out too):
         // the backup tool's staging, not the system's (a glob leaves out
         // the one path it names, `/**` only what is under it; rustic-bko
-        // 0.12.0+backotter.4 checked, oq12 review and record-snaplayout.py).
+        // 0.12.0+backotter.4 checked, oq12 review and record-snaplayout.py),
+        // so both, as for the headers' directory: a file a later backup run
+        // puts there that no glob names comes back otherwise (approved
+        // 2026-12-10, stick-backup.md B6).
         // A snapshot without them matches nothing.  When nothing else is
         // left out, they go on the command line (`--glob`), with no glob
         // file to write; else in the glob file with the rest.
@@ -7020,6 +7023,7 @@ impl Builder<'_> {
             format!("!{}", crate::luksfetch::SOURCE_OPEN_PATH),
         ];
         if !self.has_raw_volumes() {
+            bko_globs.push(format!("!{}/**", crate::luksfetch::BKO_DIR));
             bko_globs.push(format!("!{}", crate::luksfetch::BKO_DIR));
         }
         let be_globs = self.be_globs();

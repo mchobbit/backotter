@@ -836,6 +836,24 @@ order (a placeholder for the source's ID 262, @system/.etc.EPOCH's, deleted
 before quotas are on; the restore makes that snapshot), restores the image
 files, UKIs, loader.conf and /etc layers as they were, and makes the two
 systemd-boot NVRAM entries: no chroot, no bootctl install, no initramfs.
+steamos3 (`make-steamos.sh`: SteamOS from Valve's recovery image by its own
+installer, 3.8.14 in slot A and the update to 3.9.5 in slot B, which is
+booted; UEFI without Secure Boot, an NVMe disk with esp, efi-A and efi-B
+(FAT), rootfs-A and rootfs-B (read-only btrfs), var-A and var-B, home; steamcl
+choosing the slot; /etc an overlay on /var; docs/design/steamos.md) was added
+on 2026-12-14 from its HoltTest1 run `s7b` on chopin, PASS, dumped by the
+bko-holt 0.2.6 that run used. The guest is only on Chopin and Cinqcent and
+never in the vm-store (Valve's EULA, Decision 13 there): collect its dump from
+one of those two. The dump has the installer's filesystem labels (both efi
+partitions `efi`, both var partitions `var`, FAT32); the system image's own
+(`efi-A` and `efi-B`, FAT16) are in no dump: `steamos_load_plans`
+(holt/src/scenarios/steamos.rs) plans them from a made-up one. Its golden plan
+makes the eight partitions with their own names, types and PARTUUIDs, mounts
+both slots where `storage.backup_sources` has them (golden_plans.rs checks
+that the two agree), restores the boot chain as it was, checks the partsets,
+boot records and each slot's GRUB against the new GPT, puts the /etc overlays'
+origins back, makes the `SteamOS` NVRAM entry for steamcl.efi and, last, makes
+both rootfs read-only again: no chroot, no mkinitcpio, no grub-install.
 The others weren't collected again ("Adding a source", below).  index.tsv's `host`, `run`, `result`,
 `report_time` (report.txt's mtime), `generated` (the dump's own time),
 `tool_version` and `generation` (the guest's image-state generation at
@@ -872,7 +890,10 @@ raw dumps are), for each dump:
    `os.kernel_version` or `os.kernel_release` (which redact.rs leaves as
    they are) that is a hostname redact.rs replaced becomes that hostname's
    pseudonym (dragonfly6's build signature, debian13's release tag).
-   index.tsv's `scrubbed` counts both.
+   A disk's serial in a `load_option_hex` becomes its pseudonym too, at the
+   same length (steamos3's: OVMF's own entry for an NVMe disk holds the
+   serial in UTF-16, and redact.rs replaces it in `description` only).
+   index.tsv's `scrubbed` counts all three.
 4. Third-party boot code (FreeBSD's and NetBSD's boot blocks, illumos's and
    Sculpt's ESP images, MBR boot code) is replaced by a fixed filler of the
    same length (the bytes `bko-holt corpus: boot code left out, see
@@ -1176,6 +1197,15 @@ findings (its plans scanned too); the same sha256 from both builds (src.json
 scanned: that session ran nothing on the farm.  Its plan.json was blessed on
 aarch64 and its `here.arch` set back to `x86_64` by hand, as every other
 plan.json has it (plan_json.rs's check passes only on x86_64 hosts).
+So did steamos3 (2026-12-14), collected and built twice in a private
+directory on cinqcent (/bkoscratch/linux-og-steamos-s8, deleted after the
+build): chopin with 143 of its 148 strings, cinqcent with 143 of its 148 and
+the raw dump's identifiers, copland with 127 of its 132, cage and czerny with
+129 of their 134, clementi with 131 of its 136, Bigfoot (the controller) with
+the git e-mail, 0 findings (its plans scanned too); the same sha256 from both
+builds (src.json `6a00dcc8...`, index.tsv `66cf828e...`).  Its first build
+had 1 finding, the disk's serial in UTF-16 in a `load_option_hex`: step 3
+replaces it since.
 
 So did tinyhat64 (2026-12-08; Tiny Hat 1.0.9, docs/design/tinyhat.md TH7),
 collected from HoltTest1 run `th9reg` on chopin (PASS, bko-holt 0.2.6, the

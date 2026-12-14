@@ -1111,7 +1111,10 @@ reads boot sectors only, the *Check* settled at RT10k).
   own `missing` or `damaged`, as before.  `config_from` is null when
   `config.state` isn't `ok`, `ram_copy` null unless it is `ram_copy`.
   The BSDs', Haiku's and illumos' images make no copy.  A document from
-  a bko-holt before R5 has neither member.
+  a bko-holt before R5 has neither member.  The copy is wiped if
+  nothing later reads it (approved 2026-12-10 by
+  the user; not built: this reader and bko-rescue's waiting reports
+  still read it later, rescue-tui.md's "Passwords").
 - `config.state`: `ok`; `missing` (no marker: not started from a stick;
   no partition N: a file-copying writer, or a CD); `damaged` (partition N
   of another size, not FAT, another FAT serial or label, stick.json

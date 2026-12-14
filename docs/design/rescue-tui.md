@@ -656,6 +656,15 @@ screen: the type system says so.
     resume guard stay; full isolation from a hostile restored system is
     out of scope (holt-json.md's open question 25, "What the review of the
     wipe kept").
+  - The stick's config copy in RAM (`/run/backotter/config`, key-access's
+    copy made at boot: holt-json.md's "The copy made at boot",
+    rescue-ram.md R5) is wiped if nothing later reads it (approved
+    2026-12-10 by the user).  Not built: nothing wipes it today, and it
+    still has readers after a restore's wipe: `bko-holt stick`, which
+    reads it when the stick isn't there (`config_from` `ram_copy`), and
+    bko-rescue's reports waiting in RAM, which take the stick they go to
+    from its `source.json` (pending.rs, report.rs).  It is wiped only
+    once none of them will read it.
   - The RAM directory: `/run/bko-rescue` on Linux, `/var/run/bko-rescue` on
     the BSDs and illumos (OpenBSD's `/var` is an mfs, per its checks.sh;
     *Check* the others), and on Haiku ui.md's open question 4.

@@ -7036,14 +7036,15 @@ class SteamOsDumps(unittest.TestCase):
         return {"boot": {"steamos": {"self": "B", "other": "A", "slots": [slot("A"), slot("B")],
                                      "esp": {"confs": {"A": conf("A", "2", "1"), "B": conf("B", str(n), str(n))}}}}}
 
-    def judge(self, change=lambda b: None):
+    def judge(self, change=lambda b: None, preboot=None):
         a, b = self.dump(), self.dump(True)
         change(b["boot"]["steamos"])
         with tempfile.TemporaryDirectory() as t:
-            for n, d in (("a", a), ("b", b)):
+            for n, d in (("a", a), ("b", b), ("o", preboot)):
                 with open(os.path.join(t, n), "w") as f:
                     json.dump(d, f)
-            r = subprocess.run([sys.executable, "-I", JUDGE, os.path.join(t, "a"), os.path.join(t, "b")], capture_output=True, text=True)
+            flag = ["--steamos-preboot", os.path.join(t, "o")] if preboot is not None else []
+            r = subprocess.run([sys.executable, "-I", JUDGE, *flag, os.path.join(t, "a"), os.path.join(t, "b")], capture_output=True, text=True)
         return r.returncode, r.stdout + r.stderr
 
     def test_a_restore_passes(self):
@@ -7085,6 +7086,49 @@ class SteamOsDumps(unittest.TestCase):
             rc, out = self.judge(more)
             self.assertEqual(rc, want, out)
             self.assertIn("late, new", out)
+
+
+    def test_an_entry_the_restored_system_changed(self):
+        """A paired entry gone or replaced in the restored dump, made after the restored system's boot: a counted
+        note only for the booted slot, and only when the record before that boot has it naming its own lower file."""
+        own = SOS_UP[0]
+
+        def gone(i):
+            def f(s):
+                s["slots"][i]["etc_origins"] = [e for e in s["slots"][i]["etc_origins"] if e["path"] != "cups"]
+            return f
+
+        def unpaired(s):
+            gone(1)(s)
+            s["slots"][1]["etc_origins_seen_unpaired"].append({"path": "cups", "why": "other"})
+
+        def lower(s):
+            s["slots"][1]["etc_origins"][0]["lower"] = "x"
+        right = {f"{top}/{p}": [steamos_hex(p), "lower"] for top in SOS_UP for p in ("cups", "machine-id")}
+        for change in (gone(1), unpaired, lower):
+            for mark in ("lower", "lower-null"):
+                rc, out = self.judge(change, right | {own + "/cups": ["00fb", mark]})
+                self.assertEqual(rc, 0, out)
+                self.assertIn("slot B: 1 paired /etc entries restored right (the record before the restored disk's first boot), "
+                              "gone or replaced since by the restored system: cups;", out)
+                self.assertIn("slot B: 1 /etc origins paired with the source's lower files, as restored", out)
+            # No record, or one that doesn't have it right.
+            rest = {p: v for p, v in right.items() if p != own + "/cups"}
+            for o in (None, {}, rest, *(rest | {own + "/cups": v} for v in (
+                    ["00fb", "unknown"], ["00fb", "other"], ["00fb", "unmarked"], ["00fb", "lower-unpaired"], ["", "none"], ["", "lower"], "lower"))):
+                rc, out = self.judge(change, o)
+                self.assertEqual(rc, 1, (o, out))
+                self.assertIn("DIFF steamos: slot B: /etc's copied-up cups", out)
+                self.assertNotIn("restored right", out)
+        # The other slot's, which hasn't booted since.
+        rc, out = self.judge(gone(0), right)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF steamos: slot A: /etc's copied-up cups was paired with its lower file on the source, and isn't restored", out)
+        # One right, one not: the other is still a DIFF.
+        rc, out = self.judge(lambda s: s["slots"][1].update(etc_origins=[]), {own + "/cups": ["00fb", "lower"]})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF steamos: slot B: /etc's copied-up machine-id", out)
+        self.assertNotIn("copied-up cups", out)
 
 
 class SteamOsBoot(unittest.TestCase):

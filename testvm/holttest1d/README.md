@@ -434,7 +434,12 @@ boot records (`SteamOS/conf/A.conf`, `B.conf`) choose: B, then A when asked.
   `boot-count`, `boot-time` and its comment's time, the handles, when the
   dump's walk started, and compsize's sizes.  The other slot's boot record,
   `boot-attempts`, `boot-other`, each origin's path and lower path, and all
-  else in `boot.steamos` are compared.
+  else in `boot.steamos` are compared.  The restored dump is made after the
+  restored system booted, which may by then have rotated a copied-up file: an
+  entry of the booted slot that the source's dump paired, gone or replaced in
+  the restored one, is a counted note when `restored-steamos-origins.json`
+  (made before that boot; `--steamos-preboot`) has it naming its own lower
+  file, and a DIFF otherwise.
 - **Room.**  D 24, MEM 5 are estimates until the first runs.  Only Chopin
   and Cinqcent have the guest, and the archivers mustn't preallocate on
   btrfs (bko-bin's since 2026-12-03 don't; docs/design/steamos.md "What S5

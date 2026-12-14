@@ -4488,8 +4488,12 @@ phase_verify() {
 # t2-only: rolog
     [[ -z $ROLOG ]] || rolog_judge_src
 # t2-only-end
+    # SteamOS: what the restored /etc overlays' origins named before the first
+    # boot, which the restored system may have changed by its dump.
+    local preboot=()
+    ! steamos_is || [[ ! -s $R/logs/restored-steamos-origins.json ]] || preboot=(--steamos-preboot "$R/logs/restored-steamos-origins.json")
     # (--reformat first: --degraded has to come right before the dumps.)
-    if python3 "$HERE/judge.py" "${REFORMAT[@]}" "${how[@]}" "$jsrc" "$R/dumps/dst.json" > "$R/logs/judge.txt" 2>&1; then
+    if python3 "$HERE/judge.py" "${REFORMAT[@]}" "${preboot[@]}" "${how[@]}" "$jsrc" "$R/dumps/dst.json" > "$R/logs/judge.txt" 2>&1; then
         ok "the dumps agree ($(tail -1 "$R/logs/judge.txt"))"
     else
         bad "the dumps differ: $(grep -c '^DIFF' "$R/logs/judge.txt") fields (logs/judge.txt)"

@@ -15,8 +15,9 @@ generic top-level `ro` and `compress-force=zstd`, load, the guest tools),
 S6 (SticTest1 PASS on Chopin and Cinqcent), S7 (HoltTest1 PASS on both),
 S9 (BackShot1's code; its rehearsal PASS on both, last at `920ef1c6`) and
 S11 (the docs). S10 is on the testbed x13, not the A100 (user, 2026-12-14:
-"Using x13"), and hasn't passed yet; S8 (the golden plan and Test2
-registration) is being built ("What the runs of 2026-12-14 found"). The
+"Using x13"), and hasn't passed yet; S8 (the golden plan
+`holt/tests/corpus/steamos3` and Test2's registration) is committed, with no
+HoltTest2 or GuestTest2 run yet ("What the runs of 2026-12-14 found"). The
 guest is in Chopin's and Cinqcent's caches, not in the vm-store
 (Decision 13).
 

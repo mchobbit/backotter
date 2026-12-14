@@ -526,9 +526,17 @@ pub fn read(
     })
 }
 
+/// The type of the LUKS2 token deepin's installer imports for the keyslot of
+/// the passphrase typed into it.  Unlike systemd-cryptenroll's or clevis's
+/// it marks no machine-made key: deepin's askpass asks without it, and the
+/// typed passphrase opens the slot with or without it (docs/design/deepin.md).
+pub const TOKEN: &str = "usec-full-crypt";
+
 /// What dump says of the LUKS2 container deepin's installer makes
 /// (`LUKS`, its devices; KEPT, those whose header this dump kept): its
-/// passphrase, key derivation and token can come back only with the header.
+/// passphrase, volume key and token can come back only with the header (the
+/// key derivation's kind and cost do without it, load's
+/// `luks_passphrase_keyslot`).
 pub fn header_note(sys: &Sys, luks: &[String], kept: &[String]) {
     let without: Vec<&str> = luks
         .iter()
@@ -537,7 +545,7 @@ pub fn header_note(sys: &Sys, luks: &[String], kept: &[String]) {
         .collect();
     if !without.is_empty() {
         sys.warn(format!(
-            "deepin: the LUKS2 header of {} isn't kept: load would make a new container, with a key derivation and tokens of its own, not deepin's (its installer's usec-full-crypt token among them). `bko-holt dump{}` keeps it, so the restored disk opens with the same passphrase in the same way",
+            "deepin: the LUKS2 header of {} isn't kept: load would make a new container, with a new volume key, a passphrase given then and no token (its installer's {TOKEN} token would be gone). `bko-holt dump{}` keeps it, so the restored disk opens with the same passphrase in the same way",
             without.join(", "),
             without
                 .iter()

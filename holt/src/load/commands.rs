@@ -3168,7 +3168,9 @@ impl Builder<'_> {
             // TPM2, FIDO2 or recovery key: Aeon's two) has its minimal PBKDF
             // (PBKDF2, 1000 iterations), meant for a high-entropy key, which
             // on a typed passphrase would cost an attacker nothing; with no
-            // other, cryptsetup's own (benchmarked) instead.
+            // other, cryptsetup's own (benchmarked) instead.  deepin's
+            // usec-full-crypt token marks its typed passphrase's slot, so
+            // that slot's is copied (the user's decision, 2026-12-14).
             let ks = luks_passphrase_keyslot(&c);
             if ks.is_null()
                 && c.get("keyslots")
@@ -10837,9 +10839,12 @@ pub(crate) enum OptionalData {
 }
 
 /// The LUKS2 content C's first keyslot that no token names (a passphrase's
-/// or a key file's), or Null when every one is a token's.
+/// or a key file's); else the only one that deepin's `TOKEN` alone names,
+/// its typed passphrase's; else Null: every one is a token's, or which is
+/// the passphrase's can't be told.
 pub(crate) fn luks_passphrase_keyslot(c: &Value) -> Value {
-    let bound: Vec<String> = c
+    // (keyslot, the type of a token that names it)
+    let bound: Vec<(String, Option<String>)> = c
         .get("tokens")
         .and_then(Value::as_array)
         .into_iter()
@@ -10847,22 +10852,38 @@ pub(crate) fn luks_passphrase_keyslot(c: &Value) -> Value {
         .flat_map(|t| {
             t.get("keyslots")
                 .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default()
-        })
-        .filter_map(|k| {
-            k.as_str()
-                .map(str::to_string)
-                .or_else(|| k.as_u64().map(|n| n.to_string()))
+                .into_iter()
+                .flatten()
+                .filter_map(|k| {
+                    k.as_str()
+                        .map(str::to_string)
+                        .or_else(|| k.as_u64().map(|n| n.to_string()))
+                })
+                .map(|k| (k, s(t, "type")))
         })
         .collect();
-    c.get("keyslots")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|k| s(k, "id").is_none_or(|id| !bound.contains(&id)))
-        .cloned()
-        .unwrap_or(Value::Null)
+    let slots = || {
+        c.get("keyslots")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+    };
+    if let Some(free) =
+        slots().find(|k| s(k, "id").is_none_or(|id| !bound.iter().any(|(b, _)| *b == id)))
+    {
+        return free.clone();
+    }
+    let mut typed = slots().filter(|k| {
+        let id = s(k, "id");
+        bound
+            .iter()
+            .filter(|(b, _)| Some(b) == id.as_ref())
+            .all(|(_, t)| t.as_deref() == Some(crate::deepin::TOKEN))
+    });
+    match (typed.next(), typed.next()) {
+        (Some(k), None) => k.clone(),
+        _ => Value::Null,
+    }
 }
 
 /// The dumped entry E's optional data, from the tail of its load option

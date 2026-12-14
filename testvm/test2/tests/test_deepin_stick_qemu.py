@@ -97,11 +97,10 @@ def new_container(f, d):
     h = f["luks"]["p3"]
     h["header_sha256"] = "h2"
     h["json"]["tokens"] = {}
-    h["json"]["keyslots"]["0"]["kdf"] = {"type": "argon2id", "time": 4, "memory": 1048576, "cpus": 4, "salt": "z"}
+    h["json"]["keyslots"]["0"]["kdf"]["salt"] = "z"
     h["json"]["digests"]["0"] |= {"salt": "y", "digest": "x", "iterations": 8}
     c = d["storage"]["disks"][0]["partitions"][0]["content"]
     c["tokens"], c["sequence_id"] = [], 3
-    c["keyslots"][0] |= {"kdf": "argon2id", "kdf_hash": None, "kdf_iterations": None, "kdf_memory": 1048576}
 
 
 class Compare(unittest.TestCase):
@@ -204,10 +203,33 @@ class Compare(unittest.TestCase):
             new_container(f, d)
         rc, out, _ = self.run_it(change, anew=True)
         self.assertEqual(rc, 0, out)
-        self.assertIn(dsq.KDF, out)
-        self.assertIn('  limit: storage.disks.0.partitions.0.content.keyslots.0.kdf: "pbkdf2" -> "argon2id"', out)
+        self.assertIn(dsq.ANEW, out)
+        self.assertNotIn("  limit: ", out)
         # A kept header excuses none of it.
         self.assertEqual(self.run_it(change)[0], 1)
+
+    def test_anew_holds_the_kdf(self):
+        # cryptsetup's default in place of the source's, or only another cost or hash.
+        argon = {"type": "argon2id", "time": 4, "memory": 1048576, "cpus": 4, "salt": "z"}
+        for kdf, slot, field in (
+                (argon, {"kdf": "argon2id", "kdf_hash": None, "kdf_iterations": None, "kdf_memory": 1048576}, "kdf"),
+                ({"type": "pbkdf2", "hash": "sha256", "iterations": 8, "salt": "z"}, {"kdf_iterations": 8}, "kdf_iterations"),
+                ({"type": "pbkdf2", "hash": "sha512", "iterations": 9, "salt": "z"}, {"kdf_hash": "sha512"}, "kdf_hash")):
+            def both(t, f, d, kdf=kdf, slot=slot):
+                new_container(f, d)
+                f["luks"]["p3"]["json"]["keyslots"]["0"]["kdf"] = kdf
+                d["storage"]["disks"][0]["partitions"][0]["content"]["keyslots"][0] |= slot
+
+            def header_alone(t, f, d, kdf=kdf):
+                new_container(f, d)
+                f["luks"]["p3"]["json"]["keyslots"]["0"]["kdf"] = kdf
+            with self.subTest(field):
+                rc, out, lists = self.run_it(both, anew=True)
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"  UNEXPECTED: storage.disks.0.partitions.0.content.keyslots.0.{field}: ", out)
+                self.assertRegex(lists["disk-differences.tsv"], r"(?m)^UNEXPECTED\tluks\.p3\.json\.keyslots\.0\.kdf\.")
+                self.assertNotRegex(lists["disk-differences.tsv"], r"(?m)^UNEXPECTED\t.*\.salt\t")
+                self.assertEqual(self.run_it(header_alone, anew=True)[0], 1)
 
     def test_anew_holds_the_rest(self):
         for more in (lambda f, d: f["fs"]["p3"]["blkid"].update(UUID="other"), lambda f, d: f["fs"]["p3"]["blkid"].update(LABEL=""),

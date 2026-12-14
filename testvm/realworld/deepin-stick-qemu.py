@@ -54,12 +54,11 @@ summary and listed in full:
             bazzite.md), with their targets and metadata
   limit     hard-linked devices, FIFOs and sockets (overlayfs's whiteouts) that come back
             separate, and sockets, which no archiver restores: judge.py's rules for other
-            systems, for the user to accept for deepin.  In C-B, the new key slot's KDF:
-            the source's one slot is named by deepin's token, so load doesn't copy its
-            pbkdf2 and takes cryptsetup's default, benchmarked (argon2id)
+            systems, for the user to accept for deepin
   design    load's own log, /persistent/var/log/bko-holt; and, in C-B, the parts of the
             LUKS2 header that a new container can't have (salts, digests, the
-            token)
+            token).  Its key slot's KDF (type, hash, cost) must be the source's: load
+            copies it (the user's decision, 2026-12-14)
   noted     fields of a filesystem that aren't its identity, features or geometry
 
 In WORK_DIR: results.txt (every check), summary.txt (the verdicts and the comparisons, for
@@ -474,25 +473,17 @@ EXT_HELD = ("Filesystem UUID", "Filesystem volume name", "Filesystem features", 
 EXT_VOLATILE = ("Last mounted on", "Filesystem state", "Overhead clusters", "Free blocks", "Free inodes", "Filesystem created",
                 "Last mount time", "Last write time", "Mount count", "Last checked", "Lifetime writes", "Checksum",
                 "Journal sequence", "Journal start", "Journal checksum", "First orphan inode", "Next check after")
-# In a container made anew (C-B), what the kept header alone could keep.
+# In a container made anew (C-B), what the kept header alone could keep.  The key slot's KDF
+# isn't among it but for its salt: load copies the source's.
 ANEW_FACTS = re.compile(r"^luks\.p\d+\.(header_sha256$|json\.(tokens(\.|$)|digests\.\d+\.(salt|digest|iterations)$|"
                         r"keyslots\.\d+\.kdf\.salt$))")
 ANEW_JUDGE = re.compile(r"^storage\.disks\.\d+\.partitions\.\d+\.content\.(tokens(\.|:|$)|sequence_id$)")
-# The new key slot's KDF isn't the source's, though load copies a passphrase slot's: it
-# takes a slot that a token names for a machine key's (load/commands.rs,
-# luks_passphrase_keyslot), and deepin's usec-full-crypt token names its passphrase's.
-KDF = ("the new key slot's KDF: cryptsetup's default, benchmarked, not the source's (its one slot is named by deepin's token, "
-       "so load doesn't take its cost for a passphrase's)")
-KDF_FACTS = re.compile(r"^luks\.p\d+\.json\.keyslots\.\d+\.kdf\.(type|hash|iterations|time|memory|cpus)$")
-KDF_JUDGE = re.compile(r"^storage\.disks\.\d+\.partitions\.\d+\.content\.keyslots\.\d+\.kdf(_(hash|iterations|time|memory|cpus))?$")
 
 
 def facts_class(key: str, anew: bool) -> tuple[str, str]:
     """(CLASS, why) of one field of facts.json that differs."""
     if anew and ANEW_FACTS.match(key):
         return "design", ANEW
-    if anew and KDF_FACTS.match(key):
-        return "limit", KDF
     m = re.match(r"^fs\.(.+?)\.ext\.(.+)$", key)
     if m:
         if m.group(2) in EXT_VOLATILE:
@@ -504,13 +495,13 @@ def facts_class(key: str, anew: bool) -> tuple[str, str]:
 
 
 def judge_lines(text: str, anew: bool) -> dict[str, list[str]]:
-    """judge.py's DIFF lines by class: UNEXPECTED, and a new container's limit and design."""
-    out: dict[str, list[str]] = {"UNEXPECTED": [], "limit": [], "design": []}
+    """judge.py's DIFF lines by class: UNEXPECTED, and a new container's design."""
+    out: dict[str, list[str]] = {"UNEXPECTED": [], "design": []}
     for ln in text.splitlines():
         m = re.match(r"^DIFF (.+?): ", ln)
         if m or ln.startswith("DIFF "):
             k = m.group(1) if m else ""
-            out["design" if anew and ANEW_JUDGE.match(k) else "limit" if anew and KDF_JUDGE.match(k) else "UNEXPECTED"].append(ln[5:])
+            out["design" if anew and ANEW_JUDGE.match(k) else "UNEXPECTED"].append(ln[5:])
     return out
 
 

@@ -589,7 +589,17 @@ stage, or after it. Without the stage, load's generic path finds Roota's raw
 3. **LUKS**: a note in dump advises `--keep-luks-header`; load's message for
    the missing key says what deepin's key is. Keeping the header stays optional
    (user, 2026-12-14): BackShot1 and the stick keep it, a plain dump only
-   advises it.
+   advises it. A container made without the header keeps the source's own key
+   derivation (user, 2026-12-14): type, hash and cost, pbkdf2 with sha256 and
+   the source's iterations, not cryptsetup's benchmarked argon2id. load copies
+   a passphrase slot's cost and skips a slot that a token names, as it holds a
+   machine's key (TPM2, FIDO2, clevis, a recovery key). `usec-full-crypt` is
+   the exception: the installer imports it for the slot of the passphrase typed
+   into it, and that passphrase opens the slot with or without the token. Only
+   deepin's token may name the slot and only one such slot may be there, and a
+   slot that no token names goes first; else the old rule stands, and the plan
+   says so (`luks_passphrase_keyslot`). The volume key, the salts and the token
+   still come back only with the kept header.
 4. **Boot stage**: regenerates nothing. It checks the marker
    (`persistent/ostree/data/status.list`), `/boot/boot`, every kernel and
    initrd of both GRUB entries, the UUIDs, and each deployment's base; then

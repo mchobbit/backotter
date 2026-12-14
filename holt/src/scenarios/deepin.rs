@@ -75,7 +75,7 @@ fn ext4(label: &str, first: u8) -> Vec<u8> {
 /// under aes-xts-plain64, label `System`, its own token type.
 fn luks2_deepin() -> Vec<u8> {
     let mut img = luks::sample::luks2(LUKS_UUID, "System");
-    let json = r#"{"keyslots":{"0":{"type":"luks2","key_size":64,"af":{"type":"luks1","stripes":4000,"hash":"sha256"},"area":{"type":"raw","offset":"32768","size":"258048","encryption":"aes-xts-plain64","key_size":64},"kdf":{"type":"pbkdf2","hash":"sha256","iterations":2000000,"salt":"c2FsdA=="}}},"tokens":{"0":{"type":"usec-full-crypt","keyslots":["0"]}},"segments":{"0":{"type":"crypt","offset":"16777216","size":"dynamic","iv_tweak":"0","encryption":"aes-xts-plain64","sector_size":512}},"digests":{"0":{"type":"pbkdf2","keyslots":["0"],"segments":["0"],"hash":"sha256","iterations":1000,"salt":"eA==","digest":"eA=="}},"config":{"json_size":"12288","keyslots_size":"16744448"}}"#;
+    let json = r#"{"keyslots":{"0":{"type":"luks2","key_size":32,"af":{"type":"luks1","stripes":4000,"hash":"sha256"},"area":{"type":"raw","offset":"32768","size":"131072","encryption":"aes-xts-plain64","key_size":32},"kdf":{"type":"pbkdf2","hash":"sha256","iterations":5882614,"salt":"c2FsdA=="}}},"tokens":{"0":{"type":"usec-full-crypt","keyslots":["0"]}},"segments":{"0":{"type":"crypt","offset":"16777216","size":"dynamic","iv_tweak":"0","encryption":"aes-xts-plain64","sector_size":512}},"digests":{"0":{"type":"pbkdf2","keyslots":["0"],"segments":["0"],"hash":"sha256","iterations":1000,"salt":"eA==","digest":"eA=="}},"config":{"json_size":"12288","keyslots_size":"16744448"}}"#;
     for off in [0usize, 16384] {
         let area = &mut img[off + 4096..off + 16384];
         area.fill(0);
@@ -695,7 +695,9 @@ fn deepin_header_note() {
         w.len() == 1
             && w[0].contains(
                 "`bko-holt dump --keep-luks-header nvme0n1p3 --keep-luks-header sda1` keeps"
-            ),
+            )
+            && w[0].contains("with a new volume key, a passphrase given then and no token")
+            && !w[0].contains("derivation"),
         "{w:?}"
     );
     let w = say(&["nvme0n1p3", "sda1"]);
@@ -1143,6 +1145,109 @@ fn deepin_check_script() {
     );
     let (ok, e) = check(&t, d);
     assert!(ok && e.contains("warning: status.list names"), "{e}");
+}
+
+/// A container made anew keeps the source's key derivation (the user's
+/// decision, 2026-12-14): deepin's token marks its typed passphrase's slot,
+/// where every other token's slot holds a machine's key, whose cost a
+/// passphrase never gets.
+#[test]
+fn deepin_new_container_kdf() {
+    use crate::load::commands::luks_passphrase_keyslot;
+    let v = deepin_dump();
+    let format = |v: &Value| {
+        let b = plan(v, &["--key-file", "luks_crypt0=/run/key"]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let l: Vec<String> = stage(&b, Stage::Assemble)
+            .lines()
+            .filter(|l| l.contains("luksFormat"))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(l.len(), 1, "{l:?}");
+        let said = b.notes.iter().any(|n| n.contains("every keyslot"));
+        (l[0].clone(), said)
+    };
+    let source = format!(
+        "cryptsetup luksFormat --batch-mode --type=luks2 --cipher=aes-xts-plain64 --key-size=256 --sector-size=512 --offset=32768 --pbkdf=pbkdf2 --pbkdf-force-iterations=5882614 --hash=sha256 --luks2-metadata-size=16384 --luks2-keyslots-size=16744448 --label=System --uuid={LUKS_UUID} --key-file=/run/key /dev/nvme1n1p3"
+    );
+    assert_eq!(format(&v), (source.clone(), false));
+
+    // The container's content with KEYSLOTS (id, iterations) and TOKENS
+    // (type, the slots it names).
+    let part = ["storage", "disks", "0", "partitions", "2", "content"];
+    let content = |keyslots: &[(&str, u64)], tokens: &[(&str, &[&str])]| {
+        let mut c = v.at(&part).cloned().unwrap();
+        let one = c.at(&["keyslots", "0"]).cloned().unwrap();
+        c.put(
+            "keyslots",
+            Value::Arr(
+                keyslots
+                    .iter()
+                    .map(|(id, n)| {
+                        let mut k = one.clone();
+                        k.put("id", *id);
+                        k.put("kdf_iterations", *n);
+                        k
+                    })
+                    .collect(),
+            ),
+        );
+        c.put(
+            "tokens",
+            Value::Arr(
+                tokens
+                    .iter()
+                    .map(|(ty, ks)| {
+                        crate::json::Obj::new()
+                            .set("type", *ty)
+                            .set(
+                                "keyslots",
+                                Value::Arr(ks.iter().map(|k| Value::from(*k)).collect()),
+                            )
+                            .build()
+                    })
+                    .collect(),
+            ),
+        );
+        c
+    };
+    let t = crate::deepin::TOKEN;
+    let slot = |c: &Value| {
+        luks_passphrase_keyslot(c)
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    let two = [("0", 1000), ("1", 5_882_614)];
+    for (want, keyslots, tokens) in [
+        // A TPM's slot beside deepin's: never its cost, whichever is first.
+        (
+            Some("1"),
+            &two[..],
+            &[("systemd-tpm2", &["0"][..]), (t, &["1"])][..],
+        ),
+        // A slot no token names comes first, as on every other system.
+        (Some("1"), &two, &[(t, &["0"])]),
+        // The same slot in another token too, before or after deepin's.
+        (None, &two[..1], &[(t, &["0"]), ("systemd-tpm2", &["0"])]),
+        (None, &two[..1], &[("clevis", &["0"]), (t, &["0"])]),
+        // Two of deepin's: which one was typed isn't known.
+        (None, &two, &[(t, &["0", "1"])]),
+        (None, &two, &[(t, &["0"]), (t, &["1"])]),
+        // Nobody else's token, nor one like it.
+        (None, &two[..1], &[("systemd-recovery", &["0"])]),
+        (None, &two[..1], &[("systemd-fido2", &["0"])]),
+        (None, &two[..1], &[("usec-full-crypt2", &["0"])]),
+        (None, &[], &[]),
+    ] {
+        let c = content(keyslots, tokens);
+        assert_eq!(slot(&c).as_deref(), want, "{keyslots:?} {tokens:?}");
+    }
+    // Without one, cryptsetup's own, and the plan says so.
+    let mut bound = v.clone();
+    *bound.at_mut(&part).unwrap() = content(&two[..1], &[(t, &["0"]), ("systemd-tpm2", &["0"])]);
+    let (l, said) = format(&bound);
+    assert!(said && !l.contains("--pbkdf"), "{l}");
 }
 
 /// `load status` goes by status.list on `/persistent`: the raw `/` has the

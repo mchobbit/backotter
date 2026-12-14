@@ -2585,6 +2585,55 @@ mod tests {
         }
     }
 
+    /// r2bugreport-3 (audit 2026-12-14): the secrets of fstab's mount
+    /// options reach no redacted report: CIFS's pass= and password2=, Ceph's
+    /// secret=, and the whole of a password= value that has a quote or a
+    /// backslash in it.
+    #[test]
+    fn r2bugreport_3_mount_option_secrets_reach_no_report() {
+        let t = Tree::new("report-bug-mount-secrets");
+        t.debian13();
+        t.file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n")
+            .file(
+                "/etc/fstab",
+                "//nas/s0 /mnt/a cifs username=alice,password=PlainControl0,uid=1000 0 0\n\
+                 //nas/s1 /mnt/b cifs username=alice,pass=SecretOfPass1,uid=1000 0 0\n\
+                 //nas/s2 /mnt/c cifs username=alice,password2=SecretOfPassTwo2,uid=1000 0 0\n\
+                 10.0.0.5:6789:/ /mnt/d ceph name=admin,secret=AQBsecretOfCeph3==,noatime 0 0\n\
+                 //nas/s4 /mnt/e cifs username=alice,password=Ab'TailAfterQuote4,uid=1000 0 0\n\
+                 //nas/s5 /mnt/f cifs username=alice,password=Cd\\TailAfterBackslash5,uid=1000 0 0\n",
+            );
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let b = build(&sys, &Args::default(), "2026-12-14T12:00:00Z");
+        // The control: fstab's lines are in the report, a plain password= hidden.
+        assert!(
+            b.text.contains("password=<password>") && !b.text.contains("PlainControl0"),
+            "{}",
+            b.text
+        );
+        let leaked: Vec<&str> = [
+            "SecretOfPass1",
+            "SecretOfPassTwo2",
+            "AQBsecretOfCeph3",
+            "TailAfterQuote4",
+            "TailAfterBackslash5",
+        ]
+        .into_iter()
+        .filter(|x| b.text.contains(x) || b.terminal.contains(x))
+        .collect();
+        let lines: Vec<&str> = b
+            .text
+            .lines()
+            .filter(|l| leaked.iter().any(|x| l.contains(x)))
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "in the redacted report: {leaked:?}\n{}",
+            lines.join("\n")
+        );
+    }
+
     /// A --stderr or --attach file over `STDERR_TAIL_MAX`: the line its cut
     /// split is left out (its rest, `lda:s3cret@nas/r`, has no `://`), a
     /// line the cut didn't split kept.

@@ -107,7 +107,7 @@ fn frugal_files(t: &Tree, base: &str) {
 /// folder's upper, the ext4 at /initrd/mnt/dev_save, the ESP mounted
 /// nowhere, /etc/fstab empty, os-release bdrv's (ID=debian); /run a
 /// directory of the overlay (of the save layer), no tmpfs.
-fn live_tree(mode: u32, more: bool) -> Tree {
+pub(super) fn live_tree(mode: u32, more: bool) -> Tree {
     live_tree_on(mode, more, &disk(more))
 }
 
@@ -152,7 +152,7 @@ fn live_tree_on(mode: u32, more: bool, img: &[u8]) -> Tree {
 /// The dump as `bko-holt dump` makes it of the tree (`crate::dump_with`'s
 /// steps: Puppy's os-release first, then the report), with the refusal lib
 /// would make of it.
-fn live_run(t: &Tree) -> (Value, Option<String>) {
+pub(super) fn live_run(t: &Tree) -> (Value, Option<String>) {
     let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
     let os = crate::puppy::live_os(&sys);
     assert_eq!(os.as_ref().and_then(|o| o.get("ID")), Some("puppy"));

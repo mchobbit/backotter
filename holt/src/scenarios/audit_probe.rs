@@ -18,24 +18,24 @@ use crate::sys::FakeRunner;
 use crate::testutil::Tree;
 
 /// Partition 1 of every disk here: 64 MiB at 1 MiB.
-const START: u64 = 2048;
-const SECTORS: u64 = 131_072;
+pub(super) const START: u64 = 2048;
+pub(super) const SECTORS: u64 = 131_072;
 
 /// The UUID whose sixteen bytes are all ID.
-fn uuid(id: u8) -> String {
+pub(super) fn uuid(id: u8) -> String {
     let h = |n: usize| format!("{id:02x}").repeat(n);
     format!("{}-{}-{}-{}-{}", h(4), h(2), h(2), h(2), h(6))
 }
 
 /// A 64 MiB ext4's superblock, its UUID all ID.
-fn ext4(id: u8, label: &str) -> Vec<u8> {
+pub(super) fn ext4(id: u8, label: &str) -> Vec<u8> {
     let mut e = ext::sample::image(0x4 | 0x1000, 0x2 | 0x40 | 0x80 | 0x200, 0x1 | 0x400, label);
     e[1024 + 104..1024 + 120].fill(id);
     e
 }
 
 /// A 72 MiB disk image: an MBR table, partition 1 holding FS.
-fn mbr_disk(fs: &[u8]) -> Vec<u8> {
+pub(super) fn mbr_disk(fs: &[u8]) -> Vec<u8> {
     let mut img = vec![0u8; 72 * MIB];
     mbr_entry(&mut img[..512], 0, 0, 0x83, 2048, 131_072);
     put(&mut img, 2048, fs);
@@ -44,7 +44,7 @@ fn mbr_disk(fs: &[u8]) -> Vec<u8> {
 
 /// The machine: GRUB in sda's MBR, / ext4 on sda1.  FSTAB and MOUNTS are
 /// the lines for what a test adds.
-fn machine(name: &str, fstab: &str, mounts: &str) -> Tree {
+pub(super) fn machine(name: &str, fstab: &str, mounts: &str) -> Tree {
     let t = Tree::new(name);
     t.debian13();
     let mut img = vec![0u8; 72 * MIB];
@@ -84,7 +84,7 @@ fn machine(name: &str, fstab: &str, mounts: &str) -> Tree {
 
 /// load's plan for dump V, every disk it uses on a target of its own (sdq
 /// on, in the dump's order).
-fn planned(v: &Value) -> Built {
+pub(super) fn planned(v: &Value) -> Built {
     let l = Layout::from_json(v.clone()).unwrap();
     let pairs = l
         .disks

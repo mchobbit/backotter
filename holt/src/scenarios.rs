@@ -15,6 +15,7 @@ use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 
 mod audit_probe;
+mod audit_r2bugreport;
 mod bystanders;
 mod centos;
 mod dmcrypt;

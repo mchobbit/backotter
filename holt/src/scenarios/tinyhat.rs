@@ -25,7 +25,7 @@ const OWN_XFS: &str = crate::tinyhat::OWN_XFS_OPTIONS;
 
 /// How the scenario's machine differs from tinyhat64 after its build.
 #[derive(Clone)]
-struct Th {
+pub(super) struct Th {
     /// p3 THDATA there (else the image never booted).
     data: bool,
     /// The kernel's command line's persistence words.
@@ -209,7 +209,7 @@ fn data_files(t: &Tree, base: &str) {
 /// overlay of the squashfs (loop0, its backing file on the detached
 /// TINYHAT) and THDATA's root-<mkfs time>/upper, THDATA at /persist with
 /// persist's binds, TINYHAT detached, the ESP automounted at /media/vda1.
-fn live_tree(th: &Th) -> Tree {
+pub(super) fn live_tree(th: &Th) -> Tree {
     let t = Tree::new("scn-tinyhat");
     let img = disk(th.data);
     t.disk("vda", "254:0", &img, 512)
@@ -306,7 +306,7 @@ fn live_tree(th: &Th) -> Tree {
 
 /// dump's commands: its read-only mount of TINYHAT (vda2) and THDATA
 /// (offline: vdb2, vdb3), and unsquashfs on the squashfs.
-fn runner(boot_dev: &str, data_dev: &str) -> FakeRunner {
+pub(super) fn runner(boot_dev: &str, data_dev: &str) -> FakeRunner {
     let sfs = format!("{OWN_BOOT}/tinyhat/root.sfs");
     FakeRunner::default()
         .with(

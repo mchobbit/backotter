@@ -259,8 +259,11 @@ layouts, then the rest; and ends on a row that needs nobody.
   hands-free), Manjaro's GRUB cryptodisk (two prompts at A's and at B's boot),
   Alpine LUKS (one each); then Aeon, the canary (the newest L, the first
   `cycle --hold` and the first relabel); Bazzite, Proxmox, Void ZBM, Gentoo
-  systemd LUKS, Guix LUKS, PikaOS LUKS; the other LUKS rows (Devuan to Artix
-  OpenRC); the plain ones; Gentoo OpenRC btrfs last.
+  systemd LUKS, PikaOS LUKS (run pika-4-20261127-070909, the newest whose
+  restore passed; 064355 isn't on mybig512); the other LUKS rows (Devuan to
+  Artix OpenRC); the plain ones; Gentoo OpenRC btrfs last. Guix LUKS goes
+  right after Alpine, before Aeon (user, 2026-12-14: front-load whatever may
+  need a person), as its GRUB may ask for the passphrase (rows.json).
 - **x13:** Vanilla OS (typed once per restored boot, steps mode), KaOS (the
   same), Kubuntu (typed at its first boot only), pearOS (typed at every
   boot); then NixOS LUKS, Debian 13, CachyOS ZFS, Fedora 44, Ubuntu 24.04,

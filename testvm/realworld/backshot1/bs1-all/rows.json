@@ -99,6 +99,28 @@
    "import": "copy"
   },
   {
+   "id": "lib-guix-luks",
+   "os": "Guix System 1.5.0",
+   "stack": "LUKS1 + btrfs, GRUB opens it and the initrd again; family G",
+   "kind": "library",
+   "run": "guix-20261126-052113",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "mybig512-label",
+   "extra_checks": [
+    "luks-uuid"
+   ],
+   "est_min": 35,
+   "notes": "Not in the old table (A100 pass 2026-11-26). Family G reads the drive's key at GRUB too: if GRUB's modules were set for xfs (mybig512 was xfs), it can't read ext4 p4 and asks; then the row parks, and the fixer decides (typed once, or limit). est. from its 2026-11-26 run is not recorded: default. Placed right after the attended block (user, 2026-12-14: front-load what may need a person): its GRUB may ask for the passphrase.",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "import": "copy"
+  },
+  {
    "id": "lib-aeon",
    "os": "openSUSE Aeon 20261121",
    "stack": "tik fallback mode (passphrase, not TPM): LUKS2 + btrfs, 13 subvolume mounts, read-only root; family S",
@@ -217,33 +239,11 @@
    "import": "copy"
   },
   {
-   "id": "lib-guix-luks",
-   "os": "Guix System 1.5.0",
-   "stack": "LUKS1 + btrfs, GRUB opens it and the initrd again; family G",
-   "kind": "library",
-   "run": "guix-20261126-052113",
-   "origin_serial": "S7XMNF0Y787118",
-   "lane": "a100",
-   "attended": false,
-   "unlock": "mybig512-label",
-   "extra_checks": [
-    "luks-uuid"
-   ],
-   "est_min": 35,
-   "notes": "Not in the old table (A100 pass 2026-11-26). Family G reads the drive's key at GRUB too: if GRUB's modules were set for xfs (mybig512 was xfs), it can't read ext4 p4 and asks; then the row parks, and the fixer decides (typed once, or limit). est. from its 2026-11-26 run is not recorded: default.",
-   "mode": "cycle",
-   "halves": [
-    "A",
-    "B"
-   ],
-   "import": "copy"
-  },
-  {
    "id": "lib-pika-luks",
    "os": "PikaOS 4",
    "stack": "LUKS2 + btrfs, rEFInd, booster; family P",
    "kind": "library",
-   "run": "pika-4-20261127-064355",
+   "run": "pika-4-20261127-070909",
    "origin_serial": "S7XMNF0Y787118",
    "lane": "a100",
    "attended": false,
@@ -252,7 +252,7 @@
     "luks-uuid"
    ],
    "est_min": 30,
-   "notes": "Not in the old table (A100 pass 2026-11-27); the pika bootstrap's library row. est. default.",
+   "notes": "Not in the old table (A100 pass 2026-11-27); the pika bootstrap's library row. est. default. The run is 070909, the newest whose restore passed (2026-11-27, RESULT: PASS at 07:20 and 07:27); 064355 is not on mybig512 (dry-run 2026-12-14).",
    "mode": "cycle",
    "halves": [
     "A",

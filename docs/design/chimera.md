@@ -29,6 +29,14 @@ All of C1-C7 are done, with the fixes after them:
   root, the ESP as /boot and systemd-boot (`chimera-20261118-040321`, 87,202
   files compared, one round after d2173ce expected syslog-ng's state in
   /var).
+- **BackShot1 on g3, 2026-12-14** (another testbed's backup first): the A100's
+  `chimera-20261118-040321` restored onto g3 (NVMe source onto SATA `sda`,
+  057a425e): plan and phase2 PASS; verify compared 87,202 files, 0 unexpected,
+  one check FAIL as expected (the hostname is the backup's `thinkpad`; an
+  imported run has no `baseline/hostname.txt`). Adopted as g3, then
+  `chimera-20261214-164628`: phase1, plan, phase2 `--load-wipes` and verify
+  PASS (87,226 files compared, 0 missing, 0 unexpected). bko-holt 0.2.6 built
+  from 78305652, rustic 0.12.0+backotter.8.
 - **Test2:** every cell of the three guests PASS on 2026-11-18 and
   2026-11-19 (stic, holt, guest), but for that one HARNESS row.
 - **GuestTest2's `S-apk`** reads apk v3's `repositories.d/*.list` too

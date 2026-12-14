@@ -7938,3 +7938,42 @@ fn atimes_list_names_the_dirs_find_leaves_out() {
         assert!(!atimes_cmd_in("/t", what, &[], &[], None).contains("-maxdepth"));
     }
 }
+
+/// Alpine onto NVMe or an SD card: the boot stage adds the disk's mkinitfs
+/// feature (load/mkinitfs.rs), on the disks restored onto, not the source's;
+/// any other target keeps the step as it was, and no other distribution has
+/// it.
+#[test]
+fn mkinitfs_feature_only_for_the_target_disk() {
+    let alpine = sample::bios_mbr()
+        .replace(
+            r#""id": "debian", "version_id": "13""#,
+            r#""id": "alpine", "version_id": "3.24.3""#,
+        )
+        .replace(
+            r#""efi": null,"#,
+            r#""efi": null, "initramfs": {"generator": "mkinitfs"},"#,
+        );
+    let boot = |json: &str, target: &str| {
+        let l = Layout::from_json(crate::json::parse(json).unwrap()).unwrap();
+        let o = match crate::load::parse_args(&["l.json".to_string()]).unwrap() {
+            crate::load::Parsed::Run(o) => o,
+            _ => unreachable!(),
+        };
+        let m = Mapping {
+            pairs: vec![("vda".into(), target.into())],
+            ..Mapping::default()
+        };
+        text(build(&l, &o, &m).stage(Stage::Boot))
+    };
+    let plain = "chroot /mnt/bko-target sh -c 'for k in /lib/modules/*; do mkinitfs \"${k##*/}\" || exit; done'\n";
+    for t in ["vdb", "sda"] {
+        let b = boot(&alpine, t);
+        assert!(b.contains(plain) && !b.contains("add nvme") && !b.contains("add mmc"), "{b}");
+    }
+    let b = boot(&alpine, "nvme0n1");
+    assert!(b.contains("add nvme; for k in") && !b.contains(plain) && !b.contains("add mmc"), "{b}");
+    let b = boot(&alpine, "mmcblk0");
+    assert!(b.contains("add mmc; for k in") && !b.contains("add nvme"), "{b}");
+    assert!(!boot(&sample::bios_mbr(), "nvme0n1").contains("mkinitfs"));
+}

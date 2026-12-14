@@ -9664,6 +9664,16 @@ impl Builder<'_> {
         })
     }
 
+    /// The mkinitfs features the disks restored onto need (load/mkinitfs.rs).
+    fn mkinitfs_features(&self) -> Vec<&'static str> {
+        super::mkinitfs::features_of(
+            self.layout
+                .disks
+                .iter()
+                .filter_map(|d| self.names.mapping.target_of(&d.name)),
+        )
+    }
+
     /// Every initramfs remade by the source's own generator; None for one
     /// that came prebuilt with its kernel (`AerynOS`).
     fn initramfs(&self, t: &str) -> Option<Cmd> {
@@ -9699,14 +9709,8 @@ impl Builder<'_> {
                     Cmd::new(&["chroot", t, "sh", "-c", DRACUT_EACH_KERNEL_TAB]).warns()
                 }
                 Some("dracut") => Cmd::new(&["chroot", t, "sh", "-c", DRACUT_EACH_KERNEL]),
-                // Alpine: mkinitfs KVER writes /boot/initramfs-FLAVOR.
-                Some("mkinitfs") => Cmd::new(&[
-                    "chroot",
-                    t,
-                    "sh",
-                    "-c",
-                    "for k in /lib/modules/*; do mkinitfs \"${k##*/}\" || exit; done",
-                ]),
+                // Alpine (load/mkinitfs.rs): with the disk driver a target needs.
+                Some("mkinitfs") => super::mkinitfs::initramfs(t, &self.mkinitfs_features()),
                 // PikaOS: what booster's own update-initramfs runs for each
                 // kernel, without its dpkg-trigger and backup paths; host-only
                 // as booster.yaml says, from the chroot's /sys (this machine's).

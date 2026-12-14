@@ -3688,21 +3688,65 @@ FAILED_UNITS = ("; timeout 60 systemctl is-system-running --wait >/dev/null 2>&1
                 f"{{ [ -z \"$f\" ] || echo \"$f\" | sed 's/^/failed unit: /'; echo '{UNITS_LISTED}'; }}; true")
 
 
-# A boot that systemd gave up on: emergency.service's own words, or the unit it stopped for.
-STOPPED = r"You are in emergency mode|Dependency failed for .*(?:/boot/efi|Local File Systems)"
+EMERGENCY = "You are in emergency mode"
 
 
-def wait_console(vm: VM, path: str, pat: str, timeout: int) -> str:
-    """The first text matching PAT in the console log PATH within TIMEOUT s, or ""."""
+def stopped_problems(text: str, spec: str) -> list[str]:
+    """What is wrong with TEXT, the console of a boot that must end in emergency mode for
+    want of /boot/efi alone (SPEC, its fstab line's): not in emergency mode, /boot/efi's mount
+    and device not among what failed, or another mount among it."""
+    # systemd's status lines: coloured, with a unit's "-" as \\x2d, the middle of a long one cut.
+    text = re.sub(r"\x1b\[[0-9;]*m", "", text).replace("\\x2d", "-")
+    uuid = re.sub(r"^(UUID=|/dev/disk/by-uuid/)", "", spec).strip('"')
+    ours = re.compile(r"/boot/efi(?![\w/-])|\bboot-efi\.mount" + (f"|{re.escape(uuid)}" if uuid else ""))
+    failed = [m.group(0).strip() for m in
+              re.finditer(r"(Timed out waiting for device|Dependency failed for|Failed to mount) [^\r\n]*", text)]
+    out = [] if EMERGENCY in text else ["no emergency mode"]
+    if not any(ours.search(x) for x in failed):
+        out.append("/boot/efi isn't among what failed")
+    out += [f"another mount failed: {x}" for x in failed if not ours.search(x)
+            and (x.startswith("Failed to mount") or re.search(r"\.mount\b| for /| - /(?!dev/)", x))]
+    return out
+
+
+# Test only, once every check of the restore is done: nofail on /boot/efi's line in the fstab
+# of the restored system (an ext4 root, on md, LUKS and LVM as they come), from the stick.
+ADD_NOFAIL = r"""set -u
+kf=; for f in /run/sbk-keys/console-passphrase /run/sbk-keys/luks-passphrase; do [ -s "$f" ] && { kf=$f; break; }; done
+disks=$(lsblk -dnpro NAME,SERIAL | awk '$2 ~ /^BKOS1D/ {print $1}')
+of() { lsblk -lnpo NAME,FSTYPE $disks | awk -v t="$1" '$2 == t {print $1}' | sort -u; }
+mdadm --assemble --scan --run --config=partitions
+for m in /sys/block/md*; do [ "$(cat "$m/md/array_state" 2>/dev/null)" != inactive ] || mdadm --run "/dev/${m##*/}"; done
+udevadm settle; n=0
+for d in $(of crypto_LUKS); do n=$((n + 1)); cryptsetup open --key-file "$kf" "$d" "q41nofail$n"; done
+udevadm settle; vgs=$(vgs --noheadings -o vg_name); vgchange -ay $vgs; udevadm settle
+mkdir -p /mnt/q41nofail
+for d in $(of ext4); do
+    mount -t ext4 "$d" /mnt/q41nofail || continue
+    f=/mnt/q41nofail/etc/fstab
+    if [ -f $f ]; then
+        sed -i -E 's#^([^\#[:space:]]+[[:space:]]+/boot/efi[[:space:]]+[^[:space:]]+[[:space:]]+)([^[:space:]]+)#\1\2,nofail#' $f
+        awk '$2 == "/boot/efi" && $4 ~ /,nofail$/ {print "nofail: " $0}' $f
+    fi
+    umount /mnt/q41nofail
+done
+vgchange -an $vgs
+while [ $n -gt 0 ]; do cryptsetup close "q41nofail$n"; n=$((n - 1)); done
+mdadm --stop --scan; sync
+"""
+
+
+def wait_console(vm: VM, path: str, word: str, timeout: int) -> str:
+    """The console log PATH once it has WORD, or after TIMEOUT s or the guest's end."""
     end = time.time() + timeout
     while True:
         try:
             with open(path, errors="replace") as f:
-                m = re.search(pat, f.read())
+                text = f.read()
         except OSError:
-            m = None
-        if m or time.time() > end or vm.proc.poll() is not None:
-            return m.group(0) if m else ""
+            text = ""
+        if word in text or time.time() > end or vm.proc.poll() is not None:
+            return text
         time.sleep(2)
 
 
@@ -3820,7 +3864,8 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
     the restored disks' ESPs and fstab are checked against it (esp_problems, STAND_IN) before
     their first boot, and with STAND_IN in the booted guest too.  STOPS: the guest's fstab
     waits for an ESP that isn't there, so boot C must start the system and end in emergency
-    mode (STOPPED on the serial console), not answer over SSH.  Returns the restore's output."""
+    mode for that mount alone (stopped_problems, on the serial console); then, a test-only
+    edit, that line gets nofail (ADD_NOFAIL), and the system must boot and answer over SSH.  Returns the restore's output."""
     w = a.work
     gdir = os.path.join(a.vms, g)
     who = stack_who(g, drop)
@@ -3904,20 +3949,57 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
                       f"{rwho}: restored disk {i}'s MBR boot code is GRUB's"
                       + ("" if any(code) else " (FOUND: zeros)"))
         orders.append(list(reversed(blanks)))
+
+    def booted_vm(sfx: str, order: list[int]) -> VM:
+        wrap = (["python3", CONSOLE_BOOT, f"{w}/console-{case}-{who}-booted{sfx}-typed.log", os.path.join(gdir, typed[0]), "--"]
+                if typed else None)
+        return VM(a, f"{case}-{who}-booted{sfx}", [bkos_boot(i, blanks[i], bus, rank) for rank, i in enumerate(order)],
+                  uefi=uefi, vars_file=vars_fd, wrap=wrap, memory=restored_memory(uefi), nic_addr=nic_addr)
+
+    if stops:
+        vm = booted_vm("", orders[0])
+        try:
+            text = wait_console(vm, f"{w}/console-{case}-{who}-booted" + ("-typed.log" if typed else ".log"), EMERGENCY, 600)
+        finally:
+            vm.kill()
+            vm.console.close()
+        bad = stopped_problems(text, (esps or {}).get("spec", ""))
+        if not res.check(case, not bad, f"{rwho}: the restored system starts, and stops for the /boot/efi it hasn't and no "
+                         "other mount, as the restore said" + (f" (FOUND: {'; '.join(bad)})" if bad else "")):
+            return out
+        vm = VM(a, f"{case}-{who}-nofail", [usb("stick", overlay(f"{rtag}-nstick.qcow2", f"{tag}-stick.qcow2"))]
+                + [bkos(i, p) for i, p in blanks.items()], uefi=uefi, vars_file=vars_fd, nic_addr=nic_addr)
+        try:
+            if not res.check(case, vm.wait_ssh(), f"{rwho}: the stick boots beside the restored disks"):
+                return out
+            put_keys(vm, gdir)
+            r = vm.root(ADD_NOFAIL, 600)
+            save_out(a, case, f"{rwho}: nofail added by the test", r.stdout + r.stderr)
+            if not res.check(case, len(re.findall(r"^nofail: ", r.stdout, re.M)) == 1,
+                             f"{rwho}: the test adds nofail to the restored fstab's /boot/efi"):
+                return out
+        finally:
+            vm.stop()
+        vm = booted_vm("-nofail", orders[0])
+        try:
+            up = vm.wait_ssh(900, "root", key)
+            r = vm.ssh(BOOTED, 120, "root", key)
+            save_out(a, case, f"{rwho}: the restored guest, with nofail", r.stdout + r.stderr)
+            res.check(case, up and r.returncode == 0, f"{rwho}: with nofail there, the restored guest boots and answers over SSH")
+            vm.ssh("poweroff", 20, "root", key)
+            try:
+                vm.proc.wait(timeout=180)
+            except subprocess.TimeoutExpired:
+                pass
+        finally:
+            vm.kill()
+            vm.console.close()
+        return out
     for n, order in enumerate(orders):
         sfx = "" if n == 0 else "-rev"
         owho = rwho if len(orders) == 1 else f"{rwho} (disk {order[0]} first)"
-        wrap = (["python3", CONSOLE_BOOT, f"{w}/console-{case}-{who}-booted{sfx}-typed.log", os.path.join(gdir, typed[0]), "--"]
-                if typed else None)
-        vm = VM(a, f"{case}-{who}-booted{sfx}", [bkos_boot(i, blanks[i], bus, rank) for rank, i in enumerate(order)],
-                uefi=uefi, vars_file=vars_fd, wrap=wrap, memory=restored_memory(uefi), nic_addr=nic_addr)
+        vm = booted_vm(sfx, order)
         try:
-            if stops:
-                console = f"{w}/console-{case}-{who}-booted{sfx}" + ("-typed.log" if typed else ".log")
-                said = wait_console(vm, console, STOPPED, 600)
-                res.check(case, said != "", f"{owho}: the restored system starts, and stops for the /boot/efi it hasn't,"
-                          f" as the restore said ({said or 'nothing on the console'})")
-                continue
             up = vm.wait_ssh(900, "root", key)
             r = vm.ssh(BOOTED + (FAILED_UNITS if units else "") + (BOOTED_ESPS if esps is not None else ""), 120, "root", key)
             save_out(a, case, f"{owho}: the restored guest", r.stdout + r.stderr)
@@ -4085,7 +4167,7 @@ def q41_other_esp(a: argparse.Namespace, res: Results, case: str, g: str) -> Non
     """Q41 for G, whose fstab mounts the second disk's ESP too, at /boot/efi2: disk 0 left
     out, restored DEGRADED onto the other.  GRUB goes on /boot/efi2's, no ESP takes another's
     UUID, and the restore says so and that the first boot may stop; it does (fstab's
-    /boot/efi has no nofail)."""
+    /boot/efi has no nofail), and boots once the test has added that."""
     m = JANITOR.mark(case)
     src: dict = {}
     try:

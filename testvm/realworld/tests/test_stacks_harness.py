@@ -217,15 +217,50 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
         self.assertEqual(got, {"esps": {"BKOS1D1": "C92A-80C8", "BKOS1D2": "C94B-0001"}, "bootefi": ["BKOS1D1", "C92A-80C8"]})
         self.assertEqual(subprocess.run(["sh", "-n", "-c", sbq.ESPS]).returncode, 0)
 
-    def test_stopped_is_seen_on_the_console(self):
+    def test_stopped_for_boot_efi_alone(self):
+        # systemd's own lines (colours, \\x2d, a long one's middle cut).
+        dev = ("[\x1b[0;1;31m TIME \x1b[0m] Timed out waiting for device \x1b[0;1;39mdev-d…\x1b[0m"
+               "x2duuid-C92A\\x2d80C8.device - /dev/disk/by-uuid/C92A-80C8.\r\n")
+        dep = "[\x1b[0;1;38;5;185mDEPEND\x1b[0m] Dependency failed for \x1b[0;1;39m{}\x1b[0m.\r\n"
+        efi, lfs = dep.format("boot-efi.mount\x1b[0m - /boot/efi"), dep.format("local-fs.target\x1b[0m - Local File Systems")
+        end = "You are in emergency mode. After logging in, type\r\n"
+        for text, words in (
+                (dev + efi + lfs + end, None), (dev + lfs + end, None), (efi + end, None),
+                (dev + dep.format("/boot/efi") + lfs + end, None),
+                (dev + efi + lfs, "no emergency mode"),
+                (lfs + end, "/boot/efi isn't among"),
+                (dep.format("boot-efi2.mount - /boot/efi2") + lfs + end, "/boot/efi isn't among"),
+                (dev + efi + dep.format("boot-efi2.mount - /boot/efi2") + lfs + end, "another mount failed: Dependency failed for boot-efi2"),
+                (efi + dep.format("srv.mount - /srv") + end, "another mount failed"),
+                (efi + dep.format("/srv") + end, "another mount failed"),
+                (efi + "[FAILED] Failed to mount boot.mount - /boot.\r\n" + end, "another mount failed"),
+                ("debian login:", "no emergency mode")):
+            with self.subTest(text=text):
+                bad = sbq.stopped_problems(text, "UUID=C92A-80C8")
+                self.assertTrue(any(words in b for b in bad) if words else not bad, bad)
+
+    def test_wait_console(self):
         log = os.path.join(self.work, "console.log")
         vm = types.SimpleNamespace(proc=types.SimpleNamespace(poll=lambda: 0))
-        self.assertEqual(sbq.wait_console(vm, log, sbq.STOPPED, 0), "")
-        for text, said in (("[DEPEND] Dependency failed for boot-efi.mount - /boot/efi.", True),
-                           ("You are in emergency mode. After", True), ("debian login:", False)):
-            with open(log, "w") as f:
-                f.write(text)
-            self.assertEqual(sbq.wait_console(vm, log, sbq.STOPPED, 0) != "", said, text)
+        self.assertEqual(sbq.wait_console(vm, log, sbq.EMERGENCY, 0), "")
+        with open(log, "w") as f:
+            f.write(sbq.EMERGENCY)
+        self.assertEqual(sbq.wait_console(vm, log, sbq.EMERGENCY, 0), sbq.EMERGENCY)
+
+    def test_add_nofail_script(self):
+        # Its sed and awk, on an fstab; the rest of the script parses.
+        self.assertEqual(subprocess.run(["sh", "-n", "-c", sbq.ADD_NOFAIL]).returncode, 0)
+        f = os.path.join(self.work, "fstab")
+        keep = "# UUID=1 /boot/efi vfat umask=0077 0 1\nUUID=BC00-0002 /boot/efi2 vfat umask=0077,nofail 0 1\n"
+        with open(f, "w") as o:
+            o.write(keep + "UUID=BC00-0001 /boot/efi vfat umask=0077 0 1\n")
+        lines = [x.strip() for x in sbq.ADD_NOFAIL.splitlines() if x.strip().startswith(("sed -i", "awk '$2 == \"/boot/efi\""))]
+        self.assertEqual(len(lines), 2)
+        r = subprocess.run(["sh", "-c", f"f={f}\n" + "\n".join(lines)], capture_output=True, text=True)
+        line = "UUID=BC00-0001 /boot/efi vfat umask=0077,nofail 0 1\n"
+        self.assertEqual((r.stdout, r.stderr), ("nofail: " + line, ""))
+        with open(f) as o:
+            self.assertEqual(o.read(), keep + line)
 
     def test_manifests_of_a_failed_compare_stay(self):
         a = self.janitor()

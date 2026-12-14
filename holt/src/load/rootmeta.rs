@@ -2078,4 +2078,64 @@ mod tests {
         assert_eq!(main(&[]), 2);
         std::fs::remove_dir_all(&base).unwrap();
     }
+
+    #[test]
+    fn mutation_a_group_alone_is_put_back() {
+        let mut f = restored();
+        f.stat.as_mut().unwrap().gid = 1000;
+        let r = apply(Path::new("/t"), &meta(), &mut f);
+        assert!(r.failed.is_empty(), "{r:?}");
+        assert_eq!(f.stat.unwrap().gid, 0);
+    }
+
+    /// Append-only alone refuses the later steps as immutable does.
+    #[test]
+    fn mutation_an_append_only_target_is_unlocked_first() {
+        let mut f = restored();
+        f.flags = Some(0x0008_0020);
+        let m = meta();
+        let r = apply(Path::new("/t"), &m, &mut f);
+        assert!(r.failed.is_empty(), "{r:?}");
+        assert_eq!(f.stat.unwrap().mode, 0o040_751);
+        assert_eq!(f.times, Some((m.atime, m.mtime)));
+        assert_eq!(f.flags, Some(0x0008_0090));
+    }
+
+    /// A flag the source's root hadn't (nodump, here) goes.
+    #[test]
+    fn mutation_a_flag_the_source_hadnt_is_cleared() {
+        let mut f = restored();
+        f.flags = Some(0x0008_0040);
+        let r = apply(Path::new("/t"), &meta(), &mut f);
+        assert!(r.failed.is_empty(), "{r:?}");
+        assert_eq!(f.flags, Some(0x0008_0090));
+    }
+
+    /// The source's project ID 0 takes a target's other one off.
+    #[test]
+    fn mutation_a_project_id_goes_back_to_0() {
+        let mut f = restored();
+        f.projid = Some(42);
+        let r = apply(Path::new("/t"), &meta(), &mut f);
+        assert!(r.failed.is_empty(), "{r:?}");
+        assert_eq!(f.projid, Some(0));
+    }
+
+    /// Casefolding is kept from the layout, so that a root which differs is
+    /// warned about rather than silently left.
+    #[test]
+    fn mutation_casefolding_is_kept_and_warned_about() {
+        let mut m = meta();
+        m.flags = Some(CASEFOLD | 0x80);
+        let lay = Obj::new().set(KEY, m.to_value()).build();
+        let back = RootMeta::of_layout(&lay).unwrap().unwrap();
+        assert_eq!(back.flags, Some(CASEFOLD | 0x80));
+        let r = apply(Path::new("/t"), &back, &mut restored());
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.starts_with("casefolding is on on the source's root and off here")),
+            "{r:?}"
+        );
+    }
 }

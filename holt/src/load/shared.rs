@@ -1374,4 +1374,49 @@ mod tests {
         assert_eq!(snapper_slot("@/.snapshots/x/snapshot"), None);
         assert_eq!(snapper_slot("@/snaps/1/snapshot"), None);
     }
+
+    /// A nested subvolume that another subvolume is mounted over (or
+    /// above) isn't in the backup: the backup's path holds the covering
+    /// mount's files, which a shared snapshot must never be made exact from.
+    #[test]
+    fn mutation_a_covered_subvolume_has_no_backup_path() {
+        let ms = [m("/", "@"), m("/.snapshots", "@snaps")];
+        for p in ["@/.snapshots", "@/.snapshots/1/snapshot"] {
+            assert_eq!(backup_path(&ms, p), None, "{p}");
+        }
+        // A leftover of snapper's default layout under the covering mount:
+        // not shared, whatever the backup has at that path.
+        let subs = [
+            sub("@", 256, "a", None, false),
+            sub("@snaps", 257, "b", None, false),
+            sub("@/.snapshots/1/snapshot", 258, "c", Some("a"), true),
+        ];
+        let p = plan(&subs, &ms);
+        assert!(p.shared.is_empty(), "{p:?}");
+    }
+
+    /// A slot's nested subvolumes are made parents first, whatever their
+    /// IDs: making a parent removes what is at its place, and would take a
+    /// child made before it with it.
+    #[test]
+    fn mutation_a_slots_nested_subvolumes_are_made_parents_first() {
+        let subs = [
+            sub("@", 256, "a", None, false),
+            sub("@/.snapshots", 257, "b", None, false),
+            sub("@/.snapshots/1/snapshot", 258, "c", None, false),
+            sub("@/.snapshots/2/snapshot", 269, "d", Some("c"), true),
+            sub("@/.snapshots/2/snapshot/etc", 300, "e", None, false),
+            sub("@/.snapshots/2/snapshot/etc/inner", 280, "f", None, false),
+        ];
+        let p = plan(
+            &subs,
+            &[
+                m("/", "@/.snapshots/1/snapshot"),
+                m("/.snapshots", "@/.snapshots"),
+            ],
+        );
+        let s = p.get("@/.snapshots/2/snapshot").unwrap();
+        let order: Vec<&str> = s.children.iter().map(|c| c.rest.as_str()).collect();
+        assert_eq!(order, ["etc", "etc/inner"]);
+    }
 }

@@ -59,14 +59,15 @@ class Drive(unittest.TestCase):
     def setUp(self):
         self.t = Path(tempfile.mkdtemp(prefix="bs1-drive-"))
         self.addCleanup(shutil.rmtree, self.t, True)
-        # Only the fakes, and head: no real mkdir or mount can be reached.
+        # Only the fakes, head and grep: no real mkdir or mount can be reached.
         self.bin = self.t / "bin"
         self.bin.mkdir()
         for name, text in FAKES.items():
             p = self.bin / name
             p.write_text(text)
             os.chmod(p, os.stat(p).st_mode | stat.S_IXUSR)
-        os.symlink(shutil.which("head"), self.bin / "head")
+        for tool in ("head", "grep"):
+            os.symlink(shutil.which(tool), self.bin / tool)
         self.log = self.t / "log"
         self.log.write_text("")
 
@@ -112,6 +113,47 @@ class Drive(unittest.TestCase):
             rc, out, err, calls = self.drive(FAKE_MOUNTED=at, FAKE_RO="/mnt /run")
             self.assertEqual((rc, out, err), (0, f"d={at}\n", ""))
             self.assertEqual(len(calls), 1, calls)
+
+    KEY = ("/run/systemd/cryptsetup/keydev-luks-7e8ea3a8-a9bd-4082-a483-d59e7cfbb366", "/run/systemd/cryptsetup/keydev-home")
+
+    def test_a_key_mount_is_not_the_drives(self):
+        """systemd-cryptsetup's read-only mount of the drive, left after the
+        boot (g3, CentOS, 2026-12-14): another mount is taken, in any order."""
+        at = "/run/media/user/" + LABEL
+        for mounts in ((self.KEY[0], at), (at, self.KEY[0]), (*self.KEY, at), ("/run/cryptsetup-keydev-home", at)):
+            self.log.write_text("")
+            rc, out, err, calls = self.drive(FAKE_MOUNTED="\n".join(mounts))
+            self.assertEqual((rc, out, err), (0, f"d={at}\n", ""))
+            self.assertEqual(len(calls), 1, calls)
+
+    def test_only_key_mounts(self):
+        """The drive's own mount is made, after one remount read-write: the
+        kernel refuses a read-write mount of a file system mounted read-only."""
+        for mounts in (self.KEY[:1], self.KEY):
+            self.log.write_text("")
+            rc, out, err, calls = self.drive(FAKE_MOUNTED="\n".join(mounts))
+            self.assertEqual((rc, out, err), (0, "d=/mnt/bs1-backup\n", ""))
+            self.assertEqual(calls[1:], ["mkdir /mnt/bs1-backup", f"mount -o remount,rw {self.KEY[0]}", "modprobe -q xfs",
+                                         f"mount -t xfs LABEL={LABEL} /mnt/bs1-backup"])
+
+    def test_key_mounts_gone_meanwhile(self):
+        """A remount that fails (its umount service was quicker) tries the
+        next; the mount is tried all the same, and its status counts."""
+        rc, out, _, calls = self.drive(FAKE_MOUNTED="\n".join(self.KEY), FAKE_MOUNT_RC="32")
+        self.assertEqual((rc, out), (1, ""))
+        self.assertEqual(calls[2:], [f"mount -o remount,rw {k}" for k in self.KEY] + ["modprobe -q xfs", f"mount -t xfs LABEL={LABEL} /mnt/bs1-backup"])
+
+    def test_reboot_other_lets_go_of_every_mount(self):
+        """A key mount listed first must not keep the drive's own mounted."""
+        src = (BS1 / "backshot1").read_text()
+        m = re.search(r"^ +(findmnt -nro TARGET -S LABEL=.*umount.*)$", src, re.M)
+        self.assertTrue(m)
+        exe = self.bin / "umount"
+        exe.write_text('#!/bin/sh\necho "umount $*" >>"$FAKE_LOG"\n')
+        exe.chmod(0o755)
+        rc, _, err, calls = self.drive(m.group(1).replace("'\"$BACKUP_LABEL\"'", LABEL), FAKE_MOUNTED=self.KEY[0] + "\n/mnt/bs1-backup")
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual(calls, [f"findmnt -nro TARGET -S LABEL={LABEL}", f"umount {self.KEY[0]}", "umount /mnt/bs1-backup"])
 
     def test_mount_fails(self):
         for ro, at in (("", "/mnt/bs1-backup"), ("/mnt", "/run/bs1-backup")):

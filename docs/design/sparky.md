@@ -655,8 +655,8 @@ fsmeta/judge comparison.
 
 ## Another system's fallback on Ubuntu's GRUB: the comparison (2026-12-14)
 
-The user asked for the change on 2026-12-14; this comparison waits for their
-approval. HoltTest1 on Chopin with guests from `testvm/make-foreign-fallback.sh`
+The user asked for the change and approved this comparison on 2026-12-14.
+HoltTest1 on Chopin with guests from `testvm/make-foreign-fallback.sh`
 (an Ubuntu guest whose ESP also has Debian's `EFI/debian`, and Debian's shim and
 GRUB at the fallback path). OLD is e05504a1 (bko-holt 33303178e4d8), NEW is
 afd4ff7e (ab156ba45e14). Ubuntu 24.04 has GRUB 2.12, 26.04 has 2.14, and both

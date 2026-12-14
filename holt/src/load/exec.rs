@@ -198,8 +198,10 @@ fn stderr_tail(err: &str) -> Vec<&str> {
 /// standard error's TAIL, a line each.  For the archiver, the cause its
 /// standard error ERR gives where its last lines don't
 /// (`crate::sftp::archiver_cause`: ssh's reason an sftp login failed, which
-/// rustic-bko writes above its multi-line summary) after the status:
-/// `PROG failed (STATUS): CAUSE`.
+/// rustic-bko writes above its multi-line summary), else rustic-bko's own
+/// `Message:` (`crate::sftp::archiver_message`: e.g. that the repository
+/// has no config file, which sits above its last 5 lines) after the
+/// status: `PROG failed (STATUS): CAUSE`.
 fn failed_text(
     c: &Cmd,
     prog: &str,
@@ -207,8 +209,12 @@ fn failed_text(
     err: &str,
     tail: &[&str],
 ) -> String {
+    let said = |k: &String| tail.iter().any(|l| l.contains(k.as_str()));
     let cause = if c.archiver {
-        crate::sftp::archiver_cause(err).filter(|k| !tail.iter().any(|l| l.contains(k.as_str())))
+        match crate::sftp::archiver_cause(err) {
+            Some(k) => Some(k).filter(|k| !said(k)),
+            None => crate::sftp::archiver_message(err).filter(|k| !said(k)),
+        }
     } else {
         None
     };
@@ -2763,6 +2769,35 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(e, "sh failed (exit status: 1):\n    subprocess ssh: Host key verification failed.");
+    }
+
+    /// With no ssh reason, the archiver's failure says rustic-bko's own
+    /// `Message:`, which sits above its last 5 lines: a missing repository
+    /// path's `No repository config file found` (the real-sftp test, case
+    /// 3); not twice when the tail has it; another command's: as before.
+    #[test]
+    fn an_archiver_failure_says_rustic_s_message() {
+        let t = Tree::new("load-exec-rustic-message");
+        t.file("/err", crate::sftp::tests::RUSTIC_NO_CONFIG);
+        let script = format!("cat {} >&2; exit 1", t.p("/err").display());
+        let s = Sys::host();
+        let e = run_cmd(&Cmd::new(&["sh", "-c", &script]).archiver(), &mut None, &s).unwrap_err();
+        assert!(
+            e.starts_with("sh failed (exit status: 1): No repository config file found for opendal:sftp:. Please check the repository.\n    "),
+            "{e}"
+        );
+        assert!(e.ends_with("    disabled backtrace (set 'RUST_BACKTRACE=\"1\"' environment variable to enable)"), "{e}");
+        assert_eq!(e.lines().count(), 6, "{e}");
+        let e = run_cmd(&Cmd::new(&["sh", "-c", &script]), &mut None, &s).unwrap_err();
+        assert!(e.starts_with("sh failed (exit status: 1):\n    "), "{e}");
+        assert!(!e.contains("No repository"), "{e}");
+        let e = run_cmd(
+            &Cmd::new(&["sh", "-c", "printf 'Message:\\nno such repo\\n' >&2; exit 1"]).archiver(),
+            &mut None,
+            &s,
+        )
+        .unwrap_err();
+        assert_eq!(e, "sh failed (exit status: 1):\n    Message:\n    no such repo");
     }
 
     /// Set in `text_term_child`'s process: `idle`, or the directory of its

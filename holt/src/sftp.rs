@@ -385,6 +385,37 @@ pub fn archiver_cause(err: &str) -> Option<String> {
     })
 }
 
+/// What rustic-bko's own error says, from its standard error ERR: the
+/// paragraph after its last `Message:` line (rustic's summary, e.g. `No
+/// repository config file found for opendal:sftp:. Please check the
+/// repository.`), which sits above its `Some additional details` and
+/// backtrace lines, so a failure's last lines leave it out.  At most the
+/// paragraph's first 3 lines, joined with a space, every URL's password
+/// redacted, at most `CAUSE_MAX` characters; None when ERR has none.
+pub fn archiver_message(err: &str) -> Option<String> {
+    let lines: Vec<&str> = err.lines().map(str::trim).collect();
+    let i = lines.iter().rposition(|l| *l == "Message:")?;
+    let para: Vec<&str> = lines[i + 1..]
+        .iter()
+        .copied()
+        .skip_while(|l| l.is_empty())
+        .take_while(|l| !l.is_empty())
+        .take(3)
+        .collect();
+    let text = para.join(" ");
+    // Redacted before the cut (ext-audit 006).
+    let text = crate::load::plan::text_repo_redacted(&text);
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some(if text.chars().count() > CAUSE_MAX {
+        text.chars().take(CAUSE_MAX).collect::<String>() + "…"
+    } else {
+        text.to_string()
+    })
+}
+
 /// The checks of `--ssh-key KEY` with `--repo REPO` and ARCHIVER, shared by
 /// load, luks-headers and snapshot-layout: why they don't go together, or
 /// None.  An `sftp://` address rustic-bko reads must be one `parse` takes;
@@ -636,6 +667,51 @@ disabled backtrace (set 'RUST_BACKTRACE=\"1\"' environment variable to enable)
         let c = archiver_cause(&format!("Source:\n {pad} https://me:s3cretpassword@nas/r\n")).unwrap();
         assert!(!c.contains("s3cr"), "{c}");
         assert!(c.starts_with(&format!("{pad} https://me:RE")), "{c}");
+    }
+
+    /// rustic-bko's standard error for an sftp repository path that does
+    /// not exist, as the real-sftp test (case 3) saw it: opendal's logged
+    /// NotFound with no `Source:` block, then rustic's own error, whose
+    /// `Message:` says so above its last 5 lines.
+    pub(crate) const RUSTIC_NO_CONFIG: &str = "\
+[INFO] using no config file
+[WARN] service=sftp name=: stat failed NotFound (permanent) at stat => Sftp server reported error kind NoSuchFile
+error: `rustic_core` experienced an error related to `repository`.
+
+Message:
+No repository config file found for opendal:sftp:. Please check the repository.
+
+
+Some additional details ...
+
+Backtrace:
+disabled backtrace (set 'RUST_BACKTRACE=\"1\"' environment variable to enable)
+";
+
+    #[test]
+    fn the_message_is_rustic_s_summary() {
+        assert_eq!(archiver_cause(RUSTIC_NO_CONFIG), None);
+        assert_eq!(
+            archiver_message(RUSTIC_NO_CONFIG).as_deref(),
+            Some("No repository config file found for opendal:sftp:. Please check the repository.")
+        );
+        assert_eq!(
+            archiver_message(RUSTIC_REFUSED).as_deref(),
+            Some("Checking for the presence of `config` in the backend failed.")
+        );
+        // None: no `Message:`, or nothing after it.
+        assert_eq!(archiver_message("Fatal: wrong password or no key found\n"), None);
+        assert_eq!(archiver_message("Message:\n\n\n"), None);
+        // The last `Message:`; at most 3 lines of its paragraph; at most
+        // CAUSE_MAX characters; a URL's password redacted.
+        assert_eq!(
+            archiver_message("Message:\nold\n\nMessage:\n a\n b\n c\n d\n\ne\n").as_deref(),
+            Some("a b c")
+        );
+        let c = archiver_message(&format!("Message:\n{}\n", "x".repeat(500))).unwrap();
+        assert_eq!(c.chars().count(), CAUSE_MAX + 1);
+        let c = archiver_message("Message:\nno config at https://me:s3cretpassword@nas/r\n").unwrap();
+        assert!(!c.contains("s3cr"), "{c}");
     }
 
     #[test]

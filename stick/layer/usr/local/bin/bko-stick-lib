@@ -696,6 +696,142 @@ if lacks:
 print(json.dumps(view))' "$SOURCE_STATE" "$SRC" 2>&1
 }
 
+# deepin_view: source_view's JSON for a deepin 25 no source open has opened:
+# its root is mounted at $SRC and its second filesystem at $SRC/persistent.
+# /usr and /etc only, which is all an os-release is read through.  The layers
+# are the default deployment's, as deepin's initramfs and bko-holt work them
+# out (holt/src/deepin.rs, Deployment::read and stack).  Fails, with why on
+# stderr, when a file that says which they are is missing or damaged; no link
+# is followed, and only regular files are read.
+deepin_view() {
+    python3 -c '
+import json, os, re, stat, sys
+DATA, OVERLAY, BASES = "persistent/ostree/data", "persistent/overlay/data", "ostree/deploy/deepin/deploy"
+def mode(path):
+    full, m = sys.argv[1], stat.S_IFDIR
+    for c in path.split("/"):
+        if not stat.S_ISDIR(m):
+            raise ValueError("%s: not a directory on the way" % path)
+        full = os.path.join(full, c)
+        m = os.lstat(full).st_mode
+    return m
+def is_dir(path):
+    try:
+        return stat.S_ISDIR(mode(path))
+    except (OSError, ValueError):
+        return False
+def read(path):
+    if not stat.S_ISREG(mode(path)):
+        raise ValueError("%s is not a regular file" % path)
+    with open(os.path.join(sys.argv[1], path), errors="replace") as f:
+        return f.read(65536)
+def an_id(i, path):
+    if not re.fullmatch("[A-Za-z0-9._-]{1,128}", i) or not i.strip("."):
+        raise ValueError("%s: %r is no id" % (path, i[:80]))
+    return i
+try:
+    ids = [l.strip() for l in read(DATA + "/status.list").splitlines()]
+    ids = [l for l in ids if l and ":" not in l]
+    if not ids:
+        raise ValueError("status.list names no deployment")
+    me = DATA + "/" + an_id(ids[0], "status.list")
+    config = {}
+    for l in read(me + "/config").splitlines():
+        k, eq, v = l.strip().partition("=")
+        if eq and v.strip() and not k.startswith("#"):
+            config[k.strip()] = v.strip()
+    parent = me + "/checkout/usr/share/deepin-immutable-ctl/state/ostree-parent"
+    base = BASES + "/" + an_id(read(parent).strip(), parent)
+    if not is_dir(base + "/usr"):
+        raise ValueError("%s is not there, or has no usr" % base)
+    tops = []
+    for v in (config.get("upper", "default"), config.get("lower", "none")):
+        if v == "default" or v.startswith("default:"):
+            tops.append(OVERLAY + "/" + an_id(v[8:] if ":" in v else ids[0], "config") + "/%s-upper")
+        elif v != "none":
+            tops.append(OVERLAY + "/layer-" + an_id(v, "config") + "/%s")
+    view = {}
+    for at in ("usr", "etc"):
+        dirs = [t % at for t in tops] + [me + "/checkout/" + at, base + "/" + at]
+        view[at] = [d for i, d in enumerate(dirs) if d not in dirs[:i] and is_dir(d)]
+        if not view[at]:
+            raise ValueError("no layer has /" + at)
+except (OSError, ValueError) as e:
+    sys.exit("deepin: %s" % e)
+print(json.dumps(view))' "$SRC"
+}
+
+# (bko-stick-backup has this and in_src too, the same, and runs its own.)
+#
+# Paths in the installed system, one a line, as they really are inside $SRC:
+# its symlinks followed there, not on the stick's own root.  On a deepin 25
+# ($SRC_VIEW) a path under /usr, /etc, /opt, /var, /home or /root is where the
+# running system has it from: the topmost layer that has it (a whiteout hides
+# the layers below it, and so does an opaque directory), or the directory of
+# /persistent bound there (/home/u is /persistent/home/u).
+resolve_in_src() {
+    python3 -c '
+import json, os, stat, sys
+root = sys.argv[1]
+view = json.loads(sys.argv[2] or "{}")
+def opaque(p):
+    try:
+        return os.getxattr(p, "trusted.overlay.opaque", follow_symlinks=False) == b"y"
+    except (OSError, AttributeError):
+        return False
+def where(parts):   # PARTS, a path of the running system: the same from $SRC
+    if not parts or parts[0] not in view:
+        return parts
+    rest, dirs = parts[1:], [d.split("/") for d in view[parts[0]]]
+    for d in dirs:
+        hides = False
+        for i in range(len(rest) + 1):
+            p = os.path.join(root, *d, *rest[:i])
+            try:
+                st = os.lstat(p)
+            except OSError:
+                break
+            # Found; or a file or a whiteout on the way: no layer below counts.
+            if i == len(rest) or not stat.S_ISDIR(st.st_mode):
+                return d + rest
+            hides = hides or opaque(p)
+        if hides:
+            return d + rest
+    return dirs[0] + rest
+def real(path):
+    parts, out, hops = [p for p in path.split("/") if p], [], 0
+    while parts:
+        c = parts.pop(0)
+        if c == ".":
+            continue
+        if c == "..":
+            if out:
+                out.pop()
+            continue
+        full = os.path.join(root, *where(out + [c]))
+        if os.path.islink(full):
+            hops += 1
+            if hops > 40:
+                return None
+            t = os.readlink(full)
+            if t.startswith("/"):
+                out = []
+            parts = [p for p in t.split("/") if p] + parts
+        else:
+            out.append(c)
+    return "/" + "/".join(where(out))
+for line in sys.stdin:
+    r = real(line.rstrip("\n"))
+    if r is not None:
+        print(r)' "$SRC" "$SRC_VIEW"
+}
+
+# in_src PATH...: the first of these paths of the installed system that is a
+# file there, as the stick reads it ($SRC and all); nothing when none is.
+in_src() {
+    printf '%s\n' "$@" | resolve_in_src | while IFS= read -r f; do [[ -f $SRC$f ]] && { echo "$SRC$f"; break; }; done
+}
+
 # esp_copies_dir: ESP_COPIES, the one directory on the stick that holds the
 # ESP copies source open mounted ($SRC_DOC's esp_copies: each at DIR/KEY,
 # backed up as /run/bko-esp/KEY), or empty when there are none; dies when

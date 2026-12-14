@@ -290,15 +290,58 @@ os_release_name() {
             [[ $t == /* ]] && p=$1$t
         fi
         [[ -f $p ]] || continue
-        sed -n 's/^PRETTY_NAME=//p' "$p" | head -n 1 | sed "s/^[\"']//; s/[\"']\$//" | tr -dc '[:print:]'
+        pretty_name "$p"
         return 0
     done
     return 1
 }
 
+# pretty_name FILE: the PRETTY_NAME of this os-release.
+pretty_name() {
+    sed -n 's/^PRETTY_NAME=//p' "$1" | head -n 1 | sed "s/^[\"']//; s/[\"']\$//" | tr -dc '[:print:]'
+}
+
+# deepin_name PARTITION: PRETTY_NAME of the deepin 25 whose root, PARTITION,
+# is mounted at PROBE.  Its os-release is in the layers of /usr and /etc
+# (docs/design/deepin.md), most of them on the filesystem its fstab names for
+# /persistent: that one is mounted there, read-only, for the look.  It is
+# looked for on the same disk only (a copy of this deepin on another disk has
+# the same UUIDs), and left alone when it is mounted already.  It goes through
+# a loop device, which is read-only itself: ro,noload alone doesn't keep ext4
+# from its orphan cleanup or from noting an error in the superblock.  False
+# when anything on the way is missing or damaged.
+deepin_name() {
+    local SRC=$PROBE SRC_VIEW='' at=$PROBE/persistent f uuid disk p fs dev='' name=''
+    f=$(in_src /etc/fstab)
+    [[ -n $f ]] || return 1
+    uuid=$(awk '$1 !~ /^#/ && $2 == "/persistent" { print $1; exit }' "$f" | tr -d "\"'")
+    case $uuid in
+        UUID=?*) uuid=${uuid#UUID=} ;;
+        /dev/disk/by-uuid/?*) uuid=${uuid#/dev/disk/by-uuid/} ;;
+        *) return 1 ;;
+    esac
+    disk=$(lsblk -no PKNAME "$1" 2>/dev/null | head -n 1)
+    [[ -n $disk ]] || return 1
+    while read -r p _; do
+        [[ $(blkid -p -s UUID -o value "$p" 2>/dev/null) == "$uuid" ]] && { dev=$p; break; }
+    done < <(parts_of "$disk")
+    [[ -n $dev && $dev != "$1" ]] || return 1
+    fs=$(blkid -p -s TYPE -o value "$dev" 2>/dev/null)
+    case $fs in ext2 | ext3 | ext4 | xfs) ;; *) return 1 ;; esac
+    ! findmnt -rn -S "$dev" >/dev/null || return 1
+    mount -t "$fs" -o "$(ro_opts "$fs"),loop,nodev,nosuid,noexec" "$dev" "$at" || return 1
+    if SRC_VIEW=$(deepin_view); then
+        f=$(in_src /etc/os-release /usr/lib/os-release)
+        [[ -z $f ]] || name=$(pretty_name "$f")
+    fi
+    umount "$at" || umount -l "$at"
+    [[ -n $name ]] && echo "$name"
+}
+
 # os_of PARTITION: the OS on it, if it is a root filesystem that can be
 # mounted read-only without replaying a journal (ro_opts; docs/design/
-# ro-boot.md).  A partition mounted already is left alone.
+# ro-boot.md).  A partition mounted already is left alone.  A deepin 25 is
+# named even when its layers can't be read: the disk is about to be erased.
 os_of() {
     local fs o name= r
     fs=$(blkid -p -s TYPE -o value "$1" 2>/dev/null)
@@ -312,6 +355,9 @@ os_of() {
     for r in "$PROBE" "$PROBE/@"; do
         name=$(os_release_name "$r") && [[ -n $name ]] && break
     done
+    if [[ -z $name ]] && deepin_root "$PROBE"; then
+        name=$(deepin_name "$1" 2>>"$LOG") || name="deepin (version unreadable)"
+    fi
     umount "$PROBE" 2>>"$LOG" || umount -l "$PROBE" 2>>"$LOG"
     [[ -n $name ]] && echo "$name"
 }
@@ -798,7 +844,7 @@ finish() {
         run "${LOAD[@]}" --only close --commit
         ! findmnt -rn "$TGT" >/dev/null || run umount --recursive "$TGT"
     fi
-    findmnt -rn "$PROBE" >/dev/null && umount "$PROBE"
+    findmnt -rn "$PROBE" >/dev/null && umount --recursive "$PROBE"     # deepin_name mounts inside it
     if [[ -d $WORK ]]; then
         lsblk -o NAME,SIZE,TYPE,TRAN,FSTYPE,LABEL,UUID,MOUNTPOINT,MODEL,SERIAL >"$WORK/lsblk-end.txt" 2>&1
         dmesg -T >"$WORK/dmesg.txt" 2>&1

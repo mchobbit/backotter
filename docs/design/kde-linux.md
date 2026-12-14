@@ -20,6 +20,8 @@ day ("What K8 did"): `kdelinux` is a HoltTest2 source and a GuestTest2 guest.
 Status 2026-12-13: K10 built, and its QEMU rehearsal with `--luks` passes
 ("What K10 found").
 Status 2026-12-14: K11 done: BackShot1 PASS on the A100 ("What K11 found").
+The user approved HoltTest1's restore comparison (K7, fsmeta/judge) the same
+day: the gate in docs/os-branches.md is met.
 
 **Conventions.** est. marks an estimate. Every KDE Linux fact carries where
 it comes from:

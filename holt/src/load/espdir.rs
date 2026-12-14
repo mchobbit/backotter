@@ -89,7 +89,9 @@ impl Builder<'_> {
     /// would resolve): `bko-stick-stacks heal` makes it so.
     pub(crate) fn tree_esp_for_boot_efi(&self) -> Option<(String, String, String)> {
         if self.fam.is_some()
-            || self.mount_points.contains(&format!("{}/boot/efi", self.opts.target))
+            || self
+                .mount_points
+                .contains(&format!("{}/boot/efi", self.opts.target))
         {
             return None;
         }

@@ -27,8 +27,7 @@ use crate::load::commands::Cmd;
 
 /// Every kernel's initramfs, under the name mkinitfs gives it
 /// (/boot/initramfs-FLAVOR).
-const EACH_KERNEL: &str =
-    "for k in /lib/modules/*; do mkinitfs \"${k##*/}\" || exit; done";
+const EACH_KERNEL: &str = "for k in /lib/modules/*; do mkinitfs \"${k##*/}\" || exit; done";
 
 /// `has WORD`: mkinitfs.conf's features, as mkinitfs reads them (it sources
 /// the file), name it.  `add WORD`: named there from now on, or a warning.
@@ -126,11 +125,20 @@ mod tests {
         fn new(name: &str, conf: Option<&str>) -> Self {
             let dir = crate::testutil::TempDir::new(name);
             let r = dir.path();
-            for d in ["etc/mkinitfs/features.d", "lib/modules/6.1-lts", "lib/modules/6.2-virt", "bin"] {
+            for d in [
+                "etc/mkinitfs/features.d",
+                "lib/modules/6.1-lts",
+                "lib/modules/6.2-virt",
+                "bin",
+            ] {
                 std::fs::create_dir_all(r.join(d)).unwrap();
             }
             for w in ["nvme", "mmc"] {
-                std::fs::write(r.join(format!("etc/mkinitfs/features.d/{w}.modules")), "x\n").unwrap();
+                std::fs::write(
+                    r.join(format!("etc/mkinitfs/features.d/{w}.modules")),
+                    "x\n",
+                )
+                .unwrap();
             }
             if let Some(c) = conf {
                 std::fs::write(r.join("etc/mkinitfs/mkinitfs.conf"), c).unwrap();
@@ -215,7 +223,10 @@ mod tests {
             );
             assert!(now.mtime() > was.mtime(), "the edit's own time");
             assert!(
-                err.lines().count() == 1 && err.contains("warning:") && err.contains("had no nvme") && err.contains(": added"),
+                err.lines().count() == 1
+                    && err.contains("warning:")
+                    && err.contains("had no nvme")
+                    && err.contains(": added"),
                 "{err}"
             );
             // Every kernel's image is made after the edit.
@@ -225,12 +236,18 @@ mod tests {
             age(&r.conf());
             let before = (r.read(), std::fs::metadata(r.conf()).unwrap().mtime());
             let (_, err) = r.run(&sh, &["nvme"]);
-            assert_eq!((r.read(), std::fs::metadata(r.conf()).unwrap().mtime()), before);
+            assert_eq!(
+                (r.read(), std::fs::metadata(r.conf()).unwrap().mtime()),
+                before
+            );
             assert!(err.is_empty(), "{err}");
             // Both kinds of disk: each lacking one.
             let (_, err) = r.run(&sh, &["nvme", "mmc"]);
             assert!(r.read().contains(" cryptkey nvme mmc\""), "{}", r.read());
-            assert!(err.lines().count() == 1 && err.contains("had no mmc"), "{err}");
+            assert!(
+                err.lines().count() == 1 && err.contains("had no mmc"),
+                "{err}"
+            );
         }
     }
 
@@ -265,10 +282,22 @@ mod tests {
         for sh in shells() {
             for (conf, want) in [
                 // A word that only contains the name isn't the name.
-                ("features='ata nvme-tcp'\n", "features='ata nvme-tcp nvme'\n"),
-                ("features=\"ata\" # my disks: features=\"x\"\n", "features=\"ata nvme\" # my disks: features=\"x\"\n"),
-                ("export features='ata'\t#x", "export features='ata nvme'\t#x"),
-                ("if true; then\n\t features=\"ata\"  \nfi\n", "if true; then\n\t features=\"ata nvme\"  \nfi\n"),
+                (
+                    "features='ata nvme-tcp'\n",
+                    "features='ata nvme-tcp nvme'\n",
+                ),
+                (
+                    "features=\"ata\" # my disks: features=\"x\"\n",
+                    "features=\"ata nvme\" # my disks: features=\"x\"\n",
+                ),
+                (
+                    "export features='ata'\t#x",
+                    "export features='ata nvme'\t#x",
+                ),
+                (
+                    "if true; then\n\t features=\"ata\"  \nfi\n",
+                    "if true; then\n\t features=\"ata nvme\"  \nfi\n",
+                ),
                 (
                     "disable_features=\"a\"\n  # features='b'\nfeatures=\"ata\"\nkmod_features='c'\n",
                     "disable_features=\"a\"\n  # features='b'\nfeatures=\"ata nvme\"\nkmod_features='c'\n",
@@ -279,7 +308,11 @@ mod tests {
                 let (out, err) = r.run(&sh, &["nvme"]);
                 assert_eq!(r.read(), want, "{sh:?}: {err}");
                 assert!(err.lines().count() == 1 && err.contains(": added"), "{err}");
-                assert_eq!(out.lines().filter(|l| l.ends_with(" nvme")).count(), 2, "{out}");
+                assert_eq!(
+                    out.lines().filter(|l| l.ends_with(" nvme")).count(),
+                    2,
+                    "{out}"
+                );
             }
         }
     }
@@ -331,7 +364,9 @@ mod tests {
                 assert_eq!(r.read(), conf, "{sh:?}");
                 assert_eq!(std::fs::metadata(r.conf()).unwrap().mtime(), 1_000_000_000);
                 assert!(
-                    err.lines().count() == 1 && err.contains("warning:") && err.contains("left as it is"),
+                    err.lines().count() == 1
+                        && err.contains("warning:")
+                        && err.contains("left as it is"),
                     "{sh:?} {conf}: {err}"
                 );
                 // The images are remade all the same.
@@ -339,7 +374,8 @@ mod tests {
             }
             // No such feature in this mkinitfs; no configuration at all.
             let r = Root::new("mkinitfs-nofeature", Some(STOCK));
-            std::fs::remove_file(r.dir.path().join("etc/mkinitfs/features.d/nvme.modules")).unwrap();
+            std::fs::remove_file(r.dir.path().join("etc/mkinitfs/features.d/nvme.modules"))
+                .unwrap();
             let (_, err) = r.run(&sh, &["nvme"]);
             assert_eq!(r.read(), STOCK);
             assert!(err.contains("has no such feature"), "{err}");

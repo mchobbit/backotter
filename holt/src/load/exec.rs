@@ -6443,4 +6443,290 @@ mod tests {
             assert!(!mounted.get(), "{failing}: the top level is still mounted");
         }
     }
+
+    // ---- restore fidelity: what a mutation run found no test held ----------
+
+    /// `run_cmd_json` on C against SYS, no events.
+    fn json_step(c: &Cmd, sys: &Sys) -> Result<Vec<String>, StepFail> {
+        let never = || false;
+        let at = At {
+            stage: Stage::Restore,
+            n: 1,
+            part: None,
+        };
+        run_cmd_json(c, &mut None, sys, &mut Events::none(&never), &at)
+    }
+
+    /// A stop interrupted the archiver: the step is stopped even when the
+    /// archiver takes the SIGINT and exits 0, as its copy is not whole (a
+    /// success here would go on to the complete mark).
+    #[test]
+    fn an_interrupted_archiver_that_exits_0_is_still_stopped() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = Tree::new("load-exec-sigint-exit0");
+        t.file(
+            "/fake-rustic",
+            "#!/bin/sh\ntrap 'exit 0' INT\necho '{\"message_type\":\"status\",\"seconds_elapsed\":1,\"total_bytes\":300,\"bytes_done\":100,\"error_count\":0}'\ni=0; while [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done\nexit 7\n",
+        );
+        std::fs::set_permissions(t.p("/fake-rustic"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let fake = t.p("/fake-rustic").to_string_lossy().into_owned();
+        let c = Cmd::new(&[fake.as_str()]).archiver();
+        let asked = |evs: &[Value]| {
+            evs.iter()
+                .any(|e| e.get_str("event") == Some("progress"))
+        };
+        let (r, _, log) = stream(&t, &c, &asked);
+        let f = r.expect_err(&log);
+        assert!(f.stopped && f.facts.status == Some(0), "{f:?}: {log}");
+    }
+
+    /// Under --json too (bko-rescue's way) a read-back that finds what was
+    /// made unlike the source's fails its step.
+    #[test]
+    fn a_failed_read_back_fails_under_json() {
+        use crate::sys::FakeRunner;
+        let t = Tree::new("load-exec-json-readback");
+        let img = crate::probe::ext::sample::image(0x0004, 0x0002 | 0x0040, 0x0001, "root");
+        t.file("/dev/vdb1", &img);
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let src = crate::probe::probe_all(&crate::bytes::MemSource(img))
+            .remove(0)
+            .to_json();
+        let c = Cmd::read_back("/dev/vdb1", &src);
+        assert_eq!(json_step(&c, &s), Ok(Vec::new()));
+        t.file(
+            "/dev/vdb1",
+            crate::probe::ext::sample::image(0x0004 | 0x1000, 0x0002 | 0x0040, 0x0001, "root"),
+        );
+        let f = json_step(&c, &s).expect_err("orphan_file, which the source's had not");
+        assert!(f.text.contains("orphan_file"), "{f:?}");
+    }
+
+    /// Under --json too a private file a step writes into the restored
+    /// system is 0600, as the source kept it.
+    #[test]
+    fn a_private_write_under_json_is_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = Tree::new("load-exec-json-private");
+        let f = t.p("/etc/lilo.conf.bko-holt");
+        let c = Cmd::write_file(&f.to_string_lossy(), "password=secret\n".to_string()).private();
+        assert_eq!(json_step(&c, &Sys::host()), Ok(Vec::new()));
+        assert_eq!(
+            std::fs::metadata(&f).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+    }
+
+    /// --commit with --sysroot is refused before any step: the checks would
+    /// read the tree under --sysroot while the steps wrote the running
+    /// system's disks.
+    #[test]
+    fn a_commit_with_a_sysroot_runs_nothing() {
+        let (_t, s, l) = restored("load-exec-sysroot", "/usr/sbin/rustic-bko");
+        let lay = layout_of(&l);
+        let a = opts_of(&[
+            "--map", "vda=vdb", "--only", "assemble", "--commit", "--sysroot", "/tmp",
+        ]);
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            panic!("ran: {}", c.shell());
+        };
+        let (code, _, err) = run_with(&lay, &a, &s, &[Stage::Assemble], &step);
+        assert_eq!(code, EXIT_FAILED, "{err}");
+        assert!(err.contains("--commit can't write with --sysroot"), "{err}");
+    }
+
+    /// A stage whose commands all passed but whose read-back shows it only
+    /// partly done fails: here mount, with /boot still not mounted, which a
+    /// restore after it would fill on the root filesystem instead.
+    #[test]
+    fn a_stage_left_partly_done_fails() {
+        let (t, s, l) = restored("load-exec-partly", "/usr/sbin/rustic-bko");
+        t.file(
+            "/proc/self/mountinfo",
+            "36 35 253:19 / /mnt/bko-target rw,relatime - btrfs /dev/vdb3 rw\n",
+        );
+        let lay = layout_of(&l);
+        let a = opts_of(&["--map", "vda=vdb", "--only", "mount", "--commit"]);
+        let fine = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Ok(Vec::new());
+        let (code, out, err) = run_with(&lay, &a, &s, &[Stage::Mount], &fine);
+        assert_eq!(code, EXIT_FAILED, "{out}{err}");
+        assert!(
+            err.contains("mount ran, but the disks don't show it done: partly done"),
+            "{err}"
+        );
+    }
+
+    /// Close syncs and checks the file systems before its first command:
+    /// umount reports no writeback error, so one the kernel made read-only
+    /// after a lost write stops it there, the tree still mounted.
+    #[test]
+    fn close_checks_the_file_systems_before_it_unmounts() {
+        let (t, s, l) = restored("load-exec-close-settle", "/usr/sbin/rustic-bko");
+        let info = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+        t.file(
+            "/proc/self/mountinfo",
+            info.replace("btrfs /dev/vdb3 rw", "btrfs /dev/vdb3 ro"),
+        );
+        let lay = layout_of(&l);
+        let a = opts_of(&["--map", "vda=vdb", "--only", "close", "--commit"]);
+        let ran = Cell::new(0);
+        let step = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            ran.set(ran.get() + 1);
+            Ok(Vec::new())
+        };
+        let (code, _, err) = run_with(&lay, &a, &s, &[Stage::Close], &step);
+        assert_eq!(code, EXIT_FAILED, "{err}");
+        assert!(err.contains("the kernel made it read-only"), "{err}");
+        assert_eq!(ran.get(), 0, "{err}");
+    }
+
+    /// Assemble and restore forget that boot's key steps ran: new
+    /// containers, or new key files in the tree, need their keyslots again,
+    /// or the restored system can't unlock them.
+    #[test]
+    fn assemble_and_restore_forget_the_key_steps() {
+        let (t, s, l) = restored("load-exec-keys-forgotten", "/usr/sbin/rustic-bko");
+        t.file("/usr/sbin/rustic-bko", "");
+        let lay = layout_of(&l);
+        let fine = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Ok(Vec::new());
+        for (name, stage) in [("assemble", Stage::Assemble), ("restore", Stage::Restore)] {
+            let m = crate::load::target::prepare(&lay, &opts_of(&["--map", "vda=vdb"]), &s).mapping;
+            t.file(
+                &status::keys_done_marker(),
+                status::restore_mark_text(&lay, &m),
+            );
+            let a = opts_of(&[
+                "--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw", "--only", name,
+                "--commit",
+            ]);
+            assert!(status::keys_done_here(&lay, &m, &s), "{name}");
+            let (code, out, err) = run_with(&lay, &a, &s, &[stage], &fine);
+            assert_eq!(code, EXIT_OK, "{name}: {out}{err}");
+            assert!(!t.p(&status::keys_done_marker()).exists(), "{name}");
+        }
+    }
+
+    /// The partition stage forgets each table's record before it writes, so
+    /// a run that failed part way leaves none; one that ran records every
+    /// disk, so a rerun doesn't wipe the second again.
+    #[test]
+    fn the_partition_stage_records_every_disk_or_none() {
+        let l = corpus_layout("fedora44-raid");
+        let d = l.disk("vda").unwrap();
+        let (t, s) = blank_rescue("load-exec-two-records", d.size_bytes / 512);
+        t.file("/usr/sbin/mdadm", "");
+        t.disk("vdc", "253:32", &[], 512)
+            .file("/sys/block/vdc/size", format!("{}\n", d.size_bytes / 512));
+        let args = [
+            "--map",
+            "vda=vdb",
+            "--map",
+            "vdb=vdc",
+            "--erase",
+            "/dev/vdb",
+            "--erase",
+            "/dev/vdc",
+            "--only",
+            "partition",
+            "--commit",
+        ];
+        let a = opts_of(&args);
+        let records = crate::load::target::prepare(&l, &a, &s).mapping.records;
+        assert_eq!(records.len(), 2);
+        let there = || records.iter().filter(|(p, _)| t.p(p).exists()).count();
+        let fine = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Ok(Vec::new());
+        // Its commands pass (the read-back after the records doesn't, the
+        // step having written nothing).
+        let (_, out, err) = run_with(&l, &a, &s, &[Stage::Partition], &fine);
+        assert_eq!(there(), 2, "{out}{err}");
+        let fails = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Err("it failed".to_string());
+        let (code, out, err) = run_with(&l, &a, &s, &[Stage::Partition], &fails);
+        assert_eq!(code, EXIT_FAILED, "{out}{err}");
+        assert!(err.contains("it failed"), "{err}");
+        assert_eq!(there(), 0, "{out}{err}");
+    }
+
+    /// A pool on the targets: close isn't done while it is imported (skipped,
+    /// it would never be exported and the restored system would refuse it at
+    /// boot).
+    #[test]
+    fn an_imported_pool_leaves_close_not_done() {
+        use crate::sys::FakeRunner;
+        let l = corpus_layout("debian13-zfs");
+        let d = l.disk("vda").unwrap();
+        let (t, _) = blank_rescue("load-exec-pool-open", d.size_bytes / 512);
+        let sig = d.table.as_ref().unwrap().id.clone().unwrap();
+        let sig = u32::from_str_radix(sig.trim_start_matches("0x"), 16).unwrap();
+        let mut mbr = vec![0u8; 512];
+        mbr[440..444].copy_from_slice(&sig.to_le_bytes());
+        for (slot, p) in d.parts.iter().enumerate() {
+            let (start, n) = (p.start_lba as u32, p.sectors as u32);
+            let boot = if slot == 0 { 0x80 } else { 0 };
+            crate::parttable::build::mbr_entry(&mut mbr, slot, boot, 0x83, start, n);
+        }
+        t.file("/dev/vdb", &mbr);
+        for p in &d.parts {
+            let b = format!("/sys/block/vdb/vdb{}", p.number);
+            t.file(&format!("{b}/dev"), format!("253:{}\n", 16 + p.number))
+                .file(&format!("{b}/partition"), format!("{}\n", p.number))
+                .file(&format!("{b}/start"), format!("{}\n", p.start_lba))
+                .file(&format!("{b}/size"), format!("{}\n", p.sectors))
+                .dir(&format!("{b}/holders"));
+        }
+        let uuid = |n: &str| {
+            l.content(n)
+                .and_then(|v| v.get("uuid"))
+                .and_then(|u| {
+                    u.as_str()
+                        .map(str::to_string)
+                        .or_else(|| u.as_u64().map(|n| n.to_string()))
+                })
+                .unwrap()
+        };
+        t.file(
+            "/dev/vdb1",
+            with_uuid(
+                crate::probe::ext::sample::image(0, 0, 0, ""),
+                1024 + 104,
+                &uuid("vda1"),
+            ),
+        );
+        t.file(
+            "/dev/vdb2",
+            with_uuid(crate::probe::misc::sample::swap(16, ""), 1036, &uuid("vda2")),
+        );
+        let guid: u64 = uuid("vda3").parse().unwrap();
+        let label = crate::json::parse(&format!(
+            r#"{{"version": 5000, "name": "rpool", "state": 0, "txg": 4, "pool_guid": {guid}, "guid": 2, "vdev_children": 1, "vdev_tree": {{"type": "disk", "id": 0, "guid": 2, "path": "/dev/vda3"}}}}"#
+        ))
+        .unwrap();
+        t.file(
+            "/dev/vdb3",
+            crate::probe::zfs::pack::vdev(4 << 20, &label),
+        );
+        let o = opts_of(&["--map", "vda=vdb", "--only", "status"]);
+        let rows = |vdevs: &str| {
+            let mut r = FakeRunner::default();
+            if !vdevs.is_empty() {
+                r = r
+                    .with("zpool list -H -o name,altroot", "rpool\t/mnt/bko-target\n")
+                    .with(
+                        "zpool status -P",
+                        &format!("  pool: rpool\n state: ONLINE\nconfig:\n\n\tNAME         STATE     READ WRITE CKSUM\n\trpool        ONLINE       0     0     0\n{vdevs}\nerrors: No known data errors\n"),
+                    );
+            }
+            let s = Sys::new(t.root(), Box::new(r), true);
+            let (rows, _) = status::rows(&l, &o, &s);
+            let of = |st: Stage| rows.iter().find(|x| x.0 == st).unwrap().clone();
+            (of(Stage::Assemble), of(Stage::Close))
+        };
+        // Exported: closed.
+        let (_, close) = rows("");
+        assert_eq!(close.1, State::Done, "{close:?}");
+        // Imported on the target: assembled, and still open.
+        let (assemble, close) = rows("\t  /dev/vdb3  ONLINE       0     0     0\n");
+        assert_eq!(assemble.1, State::Done, "{assemble:?}");
+        assert_eq!(close.1, State::NotDone, "{close:?}");
+    }
 }

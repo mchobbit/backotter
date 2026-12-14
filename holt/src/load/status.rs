@@ -2718,4 +2718,96 @@ mod tests {
         assert_eq!(resume(&s), r#"{"go_on":true,"why":[],"stages":["close"]}"#);
         assert_eq!(doc_of(&l, &a, &s).1.get_str("next"), Some("close"));
     }
+
+    // ---- restore fidelity: what a mutation run found no test held ----------
+
+    /// A complete mark left by the restore of another backup of the same
+    /// machine (same host, same disks, another dump time) isn't this one's:
+    /// taken for it, --through would skip the restore and keep the older
+    /// backup's files.
+    #[test]
+    fn another_backups_complete_mark_is_not_this_ones() {
+        let t = rescue_j("status-json-other-backup", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let at = "2026-12-01T00:00:00Z";
+        let l = sample::bios_mbr().replacen('{', &format!(r#"{{"generated": "{at}","#), 1);
+        record(&t, &l, &s);
+        mounted(&t);
+        let restore = || {
+            doc_of(&l, &["--map", "vda=vdb", "--only", "status", "--json"], &s)
+                .1
+                .arr_at(&["stages"])
+                .iter()
+                .find(|r| r.get_str("name") == Some("restore"))
+                .and_then(|r| r.get_str("state").map(str::to_string))
+                .unwrap()
+        };
+        assert!(mark(&l, &s).contains(at));
+        t.file(
+            &restore_done_marker(),
+            mark(&l, &s).replace(at, "2001-02-03T04:05:06Z"),
+        );
+        assert_eq!(restore(), "partly");
+        t.file(&restore_done_marker(), mark(&l, &s));
+        assert_eq!(restore(), "done");
+    }
+
+    /// Open records the disks it takes only where the open gate would take
+    /// them (`target::resumable`): in text mode, which has no gate, never the
+    /// source machine's own disk, which the record would later let load skip
+    /// partitioning or treat as its own work.
+    #[test]
+    fn open_adopts_no_record_for_the_sources_own_disk() {
+        let t = rescue_j("status-open-adopt-same", &source_mbr());
+        t.file("/sys/block/vdb/device/wwid", "naa.5000c500a1b2c3d4\n");
+        formatted(&t);
+        let s = sys_j(&t, FakeRunner::default());
+        let same = sample::bios_mbr().replacen(
+            r#""wwid": null"#,
+            r#""wwid": "naa.5000c500a1b2c3d4""#,
+            1,
+        );
+        let a = opts_j(&[
+            "--map",
+            "vda=vdb",
+            "--repo",
+            "/srv/r",
+            "--password-file",
+            "/k/pw",
+            "--only",
+            "open",
+            "--commit",
+        ]);
+        let (code, out, err) = crate::load::run(&a, &same, &s);
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert!(s.exists(&opened_marker()), "{out}{err}");
+        assert!(!s.exists(&target::table_record("vdb")), "{out}{err}");
+    }
+
+    /// An LV grown to another size than this plan's (another fit made it)
+    /// leaves assemble not done even with every node there: the restore
+    /// would copy into a volume that isn't the source's.
+    #[test]
+    fn an_lv_of_another_size_is_not_assembled() {
+        let l = Layout::from_json(crate::json::parse(&sample::fittable_lvm(false)).unwrap()).unwrap();
+        let grown = mbr_with(27_693_056 + 2_097_152);
+        let lvs = "lvs --devicesfile  --devices /dev/vdb3 --noheadings --nosuffix --units b -o lv_size vg0/root";
+        let o = fit_opts(&["--fit", "vda=fill-lv"]);
+        for (extents, done) in [(3508u64, true), (3252, false)] {
+            let t = bigger_target(grown.clone());
+            let s = Sys::new(
+                t.root(),
+                Box::new(FakeRunner::default().with(lvs, &format!("  {}\n", extents * 4_194_304))),
+                true,
+            );
+            let r = read(&l, &o, &s);
+            assert!(!r.built.made.is_empty());
+            for (_, node) in &r.built.made {
+                t.file(&crate::other::node_path(&s, node), "");
+            }
+            let (rows, _) = rows(&l, &o, &s);
+            let row = rows.iter().find(|r| r.0 == Stage::Assemble).unwrap();
+            assert_eq!(row.1 == State::Done, done, "{row:?}");
+        }
+    }
 }

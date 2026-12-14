@@ -595,6 +595,16 @@ fn dir_has(files: &[Value], dir: &str, end: &str) -> bool {
     })
 }
 
+/// Whose loader a boot entry starts (`Builder::loader_of`).
+enum Loader<'a> {
+    /// This system's.
+    Own,
+    /// The one in this directory under EFI/, another system's, on this ESP.
+    Other(String, &'a Value),
+    /// Nobody's that the dump shows.
+    Unknown,
+}
+
 /// Of FOUND (directories under EFI/, each with its shim or GRUB files, as
 /// `Builder::esp_loader_dirs` gives them), those whose files the fallback
 /// loader FALLBACK is a byte copy of one of (`esp_entries_same`).
@@ -8444,7 +8454,7 @@ impl Builder<'_> {
                     let written = self.opts.removable
                         || copy
                         || (others.is_none() && self.grub_install_writes_fallback());
-                    self.note_entry_passed_over(&id, &picked, written);
+                    self.note_entry_passed_over(&picked, written);
                 }
                 // A booting fallback that is a copy of another directory's
                 // loader (no boot entry, GRUB's directory not the one it
@@ -10252,132 +10262,133 @@ impl Builder<'_> {
                 || crate::osrel::SUPPORTED.iter().any(|(id, ..)| is(id)))
     }
 
-    /// The plan's notes where GRUB goes to EFI/OWN, this system's, and not
-    /// to EFI/OTHER, which the first boot entry that names a directory names
-    /// and which is another system's (`others_vendor_dir`): what starts this
-    /// system when no entry made again names its own directory (`efi_entries`
-    /// makes those in `BootOrder`); with a --reformat of GRUB's filesystem,
-    /// what the menu that started the source can't be counted on for; and a
-    /// warning when EFI/OTHER's loader is started first and what it starts
-    /// isn't in the backup (`menu_not_restored`).  WRITTEN: load writes this
-    /// system's loader to the fallback path; one it leaves can be this
-    /// system's already.
-    fn note_entry_passed_over(&mut self, own: &str, other: &str, written: bool) {
-        let fb = self.boot_names().fallback;
-        let no_nvram = self.opts.no_nvram;
-        let entries = self.layout_entries();
-        let numbered = |n: &str| {
-            let is = |e: &&&Value| s(e, "number").as_deref() == Some(n);
-            entries.iter().find(is).and_then(|e| s(e, "file"))
+    /// Whose loader the boot entry E starts on the restored machine, by its
+    /// partition and path.  OWNS: this system's directories
+    /// (`own_efi_dirs`); load writes GRUB to the first, on GRUB's ESP, and,
+    /// if WRITTEN, to the fallback there.  Any other file goes by the list of
+    /// the entry's own ESP: by its directory, or for one in EFI/BOOT by the
+    /// directories that have a byte copy of it.  None: load doesn't make the
+    /// entry again (its disk isn't mapped), or its ESP doesn't have the file,
+    /// so the firmware goes on to the next.
+    fn loader_of(&self, e: &Value, owns: &[String], written: bool) -> Option<Loader<'_>> {
+        let norm = super::efidedupe::norm_path;
+        let path = norm(&s(e, "file")?);
+        let part = e.at(&["partition", "device"])?.as_str()?;
+        let disk = self.layout.disks.iter().find(|d| d.parts.iter().any(|p| p.name == part))?;
+        self.names.mapping.target_of(&disk.name)?;
+        // (An md array's ESP has its entries on the members.)
+        let on = |e: &Value| s(e, "device").is_some_and(|d| d == part || self.sits_on(&d, part, 0));
+        let esps = self.layout.arr(&["boot", "esps"]);
+        let i = esps.iter().position(on);
+        if i.is_some_and(|i| i.to_string() == self.grub_esp())
+            && (efi_dir_of(&path).is_some_and(|d| d.eq_ignore_ascii_case(&owns[0]))
+                || (written && path == norm(self.boot_names().fallback)))
+        {
+            return Some(Loader::Own);
+        }
+        let Some(files) = i.and_then(|i| esps[i].at(&["contents", "files"])?.as_array()) else {
+            return Some(Loader::Unknown);
         };
-        let order: Vec<String> = self.boot_order().iter().filter_map(|n| numbered(n)).collect();
-        let started = self
-            .layout
-            .str_at(&["boot", "efi", "boot_current"])
-            .and_then(numbered);
-        let names = |f: &str, d: &str| efi_dir_of(f).is_some_and(|x| x.eq_ignore_ascii_case(d));
-        let from_other = started.as_deref().is_some_and(|f| names(f, other));
-        let on_esp = |d: &str| {
-            self.layout.arr(&["boot", "esps"]).iter().any(|e| {
-                let files = e.at(&["contents", "files"]).and_then(Value::as_array);
-                files.is_some_and(|f| dir_has(f, d, ".efi"))
-            })
+        let dir = |f: &Value| s(f, "path").and_then(|p| efi_dir_of(&p));
+        let Some(file) = files.iter().find(|f| s(f, "path").is_some_and(|p| norm(&p) == path)) else {
+            // (The list is of EFI/, not of the ESP's other directories.)
+            return (!path.starts_with("efi\\")).then_some(Loader::Unknown);
         };
-        let lost_of = |d: &str| on_esp(d).then(|| self.menu_not_restored(d)).flatten();
-        let there = on_esp(other);
-        let lost = lost_of(other);
+        let mut dirs: Vec<String> = match dir(file) {
+            Some(d) => vec![d],
+            None => files.iter().filter(|f| esp_entries_same(f, file)).filter_map(dir).collect(),
+        };
+        dirs.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        let own = |d: &String| owns.iter().any(|o| o.eq_ignore_ascii_case(d));
+        Some(match &dirs[..] {
+            [_, ..] if dirs.iter().all(own) => Loader::Own,
+            [d] if self.others_vendor_dir(d) => Loader::Other(d.clone(), &esps[i?]),
+            _ => Loader::Unknown,
+        })
+    }
 
-        // The other system whose loader started the source: the entry's
-        // directory, or the one the fallback, left as it is, is a copy from.
-        // None: this system's, or nobody's for certain, which started it.
-        let is_fb = |f: &str| super::efidedupe::norm_path(f) == super::efidedupe::norm_path(fb);
-        let others_fb = if written {
-            None
-        } else {
-            self.others_fallback(&self.own_efi_dirs(other))
-        };
-        let by = started.as_deref().and_then(|f| {
-            efi_dir_of(f).or_else(|| others_fb.as_deref().filter(|_| is_fb(f)).and_then(efi_dir_of))
-        });
-        // The entry that started the source, where it can again.
-        let again = started
-            .as_deref()
-            .filter(|_| by.as_deref().and_then(lost_of).is_none());
-        // Why the fallback starts this system, if it does.  (One that is
-        // nobody's for certain can be a GRUB that reads only the old type.)
+    /// The plan's notes where GRUB goes to this system's own directory and
+    /// not to EFI/OTHER, which the first boot entry that names a directory
+    /// names and which is another system's (`others_vendor_dir`): what is
+    /// known to start this system when no entry names its directory; with a
+    /// --reformat of GRUB's filesystem, what the menu that started the
+    /// source can't be counted on for; and what the first entry that starts
+    /// something starts (`loader_of`, WRITTEN as there), when that is another
+    /// system's loader whose menu isn't in the backup (`menu_not_restored`),
+    /// or isn't known and EFI/OTHER's menu isn't.
+    fn note_entry_passed_over(&mut self, other: &str, written: bool) {
+        let owns = self.own_efi_dirs(other);
+        let own = &owns[0];
         let reformat_grub = !self.opts.reformats.is_empty() && self.reformat_reaches_grub();
-        let fallback_own = if written {
-            Some("written with this system's loader".to_string())
-        } else if self.esp_files_same(fb, &format!("EFI/{own}/{}", self.boot_names().shim)) {
-            Some(format!("a copy of EFI/{own}'s loader, left as restored"))
-        } else if by.is_none() && started.as_deref().is_some_and(is_fb) && !reformat_grub {
-            Some("which started the source, left as restored".to_string())
-        } else {
-            None
-        };
+        let entries = self.layout_entries();
+        let numbered = |n: &str| entries.iter().copied().find(|e| s(e, "number").as_deref() == Some(n));
+        let order: Vec<&Value> = self.boot_order().iter().filter_map(|n| numbered(n)).collect();
+        let started = self.layout.str_at(&["boot", "efi", "boot_current"]).and_then(numbered);
+        let file = |e: &Value| s(e, "file").unwrap_or_default();
+        let loader = |e: &Value| self.loader_of(e, &owns, written);
+        let others_esp = entries.iter().find_map(|e| match loader(e)? {
+            Loader::Other(d, esp) if d.eq_ignore_ascii_case(other) => Some(esp),
+            _ => None,
+        });
 
-        let which = if from_other {
+        let which = if started.is_some_and(|e| efi_dir_of(&file(e)).is_some()) {
             "the boot entry that started the source"
         } else {
             "the source's first boot entry that names a directory"
         };
         let mut note = format!("GRUB is written to EFI/{own}, this system's own directory: {which} names EFI/{other}, another system's");
-        if there {
+        if others_esp.is_some() {
             note += ", whose loader is left as restored";
         }
-        let has_entry = order.iter().any(|f| names(f, own));
-        if !has_entry {
-            let mut ways = Vec::new();
-            if let Some(f) = again.filter(|f| !no_nvram && order.iter().any(|o| o == f)) {
-                ways.push(format!("as the source did, by its entry for {f}, made again"));
+        if !order.iter().any(|e| efi_dir_of(&file(e)).is_some_and(|d| d.eq_ignore_ascii_case(own))) {
+            let again = started.filter(|e| {
+                !self.opts.no_nvram
+                    && !reformat_grub
+                    && order.contains(e)
+                    && match loader(e) {
+                        Some(Loader::Own) => true,
+                        Some(Loader::Other(d, esp)) => self.menu_not_restored(&d, esp).is_none(),
+                        _ => false,
+                    }
+            });
+            let did = again.map(|e| format!("as the source did, by its entry for {}, made again", file(e)));
+            let fallback = written.then(|| format!("by the fallback {}, written with this system's loader", self.boot_names().fallback));
+            let ways: Vec<String> = did.into_iter().chain(fallback).collect();
+            note += &format!("; the source's boot order has no entry for EFI/{own}, and none is made: ");
+            if !ways.is_empty() {
+                note += &format!("this system starts {}; ", ways.join(", or "));
             }
-            if let Some(how) = &fallback_own {
-                ways.push(format!("by the fallback {fb}, {how}"));
-            }
-            ways.push(format!("by an entry made for EFI/{own}'s loader (efibootmgr --create --loader)"));
-            note += &format!("; the source's boot order has no entry for EFI/{own}, and none is made: this system starts {}", ways.join(", or "));
+            note += &format!("to start it from EFI/{own}, make one (efibootmgr --create --loader)");
         }
-        if from_other && reformat_grub {
-            note += &format!("; --reformat: EFI/{other}'s loader and menu were made for the old filesystem type, so if this system doesn't start from there, start EFI/{own}'s loader");
+        if let (true, Some(Loader::Other(d, _))) = (reformat_grub, started.and_then(loader)) {
+            note += &format!("; --reformat: EFI/{d}'s loader and menu were made for the old filesystem type, so if this system doesn't start from there, start EFI/{own}'s loader");
         }
 
-        // Which the firmware tries first, EFI/OTHER's loader or what starts
-        // this system (its own, the fallback by an entry for it, or the
-        // entry that started the source).
-        let starts_own = |f: &String| {
-            names(f, own) || (fallback_own.is_some() && is_fb(f)) || again == Some(f.as_str())
-        };
-        let first = order.iter().find(|f| names(f, other) || starts_own(f));
-        let warning = lost.filter(|_| first.is_some_and(|f| names(f, other))).map(|why| {
-            let when = if no_nvram {
-                "in the source's boot order, which this firmware may still have"
-            } else {
-                "in the boot order, as on the source"
-            };
-            let fix = if has_entry && !no_nvram {
-                format!("choose EFI/{own}'s entry in the firmware's boot menu, then put it first (efibootmgr --bootorder)")
-            } else {
-                format!("make an entry for EFI/{own}'s loader, which goes first (efibootmgr --create --loader)")
-            };
-            format!("WARNING: EFI/{other}'s entry comes before this system's {when}, and {why}: the firmware starts EFI/{other}'s loader, which can stop there with nothing to start, and not go on to this system's: {fix}")
+        let fix = format!("choose EFI/{own}'s entry in the firmware's boot menu and put it first (efibootmgr --bootorder), or make one (efibootmgr --create --loader)");
+        let first = order.iter().find_map(|e| Some((file(e), loader(e)?)));
+        let warning = first.and_then(|(f, l)| match l {
+            Loader::Own => None,
+            Loader::Other(d, esp) => self.menu_not_restored(&d, esp).map(|why| format!("WARNING: EFI/{d}'s loader is first in the source's boot order, by the entry for {f}, and {why}: it can stop there with nothing to start, and not go on to this system's: {fix}")),
+            Loader::Unknown => self.menu_not_restored(other, others_esp?).map(|why| format!("the entry for {f} is first in the source's boot order, and what it starts isn't known; EFI/{other}'s loader may have nothing to start: {why}; if this system doesn't start, {fix}")),
         });
         self.notes.push(note);
         self.notes.extend(warning);
     }
 
-    /// Why EFI/OTHER's loader, another system's, may find no menu or system
-    /// on the restored disks: the filesystem it reads is made empty, the
-    /// other system having been mounted nowhere, so not in the backup.
+    /// Why EFI/OTHER's loader on ESP, another system's, may find no menu or
+    /// system on the restored disks: the filesystem it reads is made empty,
+    /// the other system having been mounted nowhere, so not in the backup.
     /// EFI/debian's grub.cfg says which one (`debian_grub_stub`); of any
     /// other loader, each one made empty (or LUKS container that was closed)
     /// may be it.
-    fn menu_not_restored(&self, other: &str) -> Option<String> {
+    fn menu_not_restored(&self, other: &str, esp: &Value) -> Option<String> {
         let leaves = self.leaves();
         let ty = |c: &Value| s(c, "type").unwrap_or_default();
-        let stub: Vec<&str> = self
-            .layout
-            .arr(&["boot", "esps", &self.grub_esp(), "contents", "debian_grub_stub", "search_uuids"])
-            .iter()
+        let stub: Vec<&str> = esp
+            .at(&["contents", "debian_grub_stub", "search_uuids"])
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
             .filter(|_| other.eq_ignore_ascii_case("debian"))
             .filter_map(Value::as_str)
             .collect();

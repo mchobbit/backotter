@@ -1,0 +1,199 @@
+#!/bin/sh
+# BackShot1All's hold (docs/design/bs1-all.md, "Holds, tools, hosts" and
+# "a. bs1-hold"): for the rest of this boot, nothing suspends the machine
+# and no distro updater runs under a verify or a phase 1.  On the backup
+# drive as backshot1/bs1-hold; run as root on the installed system, by
+# `backshot1 hold on|off|status` right after wait-host.
+#
+#   bs1-hold on       take the hold (each part only if it isn't there yet):
+#                     1. a sleep, idle and lid-switch inhibitor, the transient
+#                        unit bs1-hold-inhibit.service (systemd-run --collect);
+#                     2. the sleep targets masked --runtime;
+#                     3. each unit of HOLD_UNITS that is loaded and not masked
+#                        already: stopped if active, then masked --runtime
+#   bs1-hold off      undo what the state file says this hold did: unmask,
+#                     start again what it stopped (timers, sockets, snapd and
+#                     packagekit only), stop the inhibitor, delete the state
+#   bs1-hold status   HOLD=on|off|none and the state's lines
+#
+# Everything is runtime: the state is /run/bs1-hold/state and the masks are
+# systemd's in /run, so a reboot undoes it all and nothing lands in the tree
+# a backup reads or a verify compares.  Nothing on a system without systemd
+# (HOLD=none).  POSIX sh: dash and BusyBox ash too.
+#
+# It never holds a unit of bs1-common's UPDATERS, SNAPSHOTTERS,
+# UPDATER_DAEMONS or SYSUPDATE_MASK: bs1-backup and bs1-verify stop and judge
+# those themselves (test_bs1_hold.py reads bs1-common and checks).
+#
+# The state, one line per change, as it is made (temp file and rename):
+#   inhibit           the inhibitor unit was started
+#   stopped UNIT      UNIT was active and was stopped
+#   masked UNIT       UNIT was masked --runtime
+#
+# Exit: 0; 1 a part failed (what was done stays in the state, so off undoes
+# it); 2 usage; 3 not root.  status: 0 on or none, 1 off.
+#
+# BS1_HOLD_ROOT (tests only) is put before /run's paths.
+
+set -u
+
+R=${BS1_HOLD_ROOT:-}
+DIR=$R/run/bs1-hold
+STATE=$DIR/state
+UNIT=bs1-hold-inhibit
+SLEEP_TARGETS="sleep.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target"
+HOLD_UNITS="apt-daily.timer apt-daily.service apt-daily-upgrade.timer apt-daily-upgrade.service
+unattended-upgrades.service dnf-makecache.timer dnf-makecache.service
+dnf-automatic.timer dnf-automatic-install.timer dnf-automatic-download.timer dnf-automatic-notifyonly.timer
+dnf5-automatic.timer packagekit.service packagekit-offline-update.service fwupd-refresh.timer
+pamac-mirrorlist.timer pamac-cleancache.timer tuxedo-tomte.timer tuxedo-tomte.service
+transactional-update.timer rebootmgr.service pve-daily-update.timer pop-system-updater.service
+mintupdate-automation-upgrade.timer mintupdate-automation-autoremove.timer snapd.service snapd.socket"
+# What off starts again, of what on stopped: these only wait for their time
+# or a request.  A service such as apt-daily.service would run its job now.
+restartable() {
+    case $1 in
+    *.timer|*.socket|snapd.service|packagekit.service) return 0 ;;
+    esac
+    return 1
+}
+
+usage() { echo "usage: bs1-hold on|off|status" >&2; exit 2; }
+[ $# -eq 1 ] || usage
+case $1 in on|off|status) ;; *) usage ;; esac
+[ "$(id -u)" = 0 ] || { echo "bs1-hold: run it as root" >&2; exit 3; }
+if [ ! -d "$R/run/systemd/system" ]; then
+    echo "HOLD=none"
+    exit 0
+fi
+
+# record LINE: LINE added to the state, by a temp file and rename.
+record() {
+    mkdir -p "$DIR" || return 1
+    { [ ! -e "$STATE" ] || cat "$STATE"; printf '%s\n' "$1"; } >"$STATE.tmp" && mv -f "$STATE.tmp" "$STATE"
+}
+recorded() { [ -e "$STATE" ] && grep -qxF -- "$1" "$STATE"; }
+# load_state UNIT: systemd's LoadState of UNIT (loaded, not-found, masked...).
+load_state() { systemctl show -p LoadState "$1" 2>/dev/null | sed -n 's/^LoadState=//p'; }
+inhibitor_up() { systemctl is-active --quiet "$UNIT.service"; }
+
+hold_on() {
+    rc=0
+    # 1. The inhibitor.  Started anew should it have gone (the state may
+    # say it was).
+    if inhibitor_up; then
+        recorded inhibit || record inhibit || rc=1
+        echo "the inhibitor $UNIT.service is there already"
+    elif systemd-run --unit="$UNIT" --collect \
+            systemd-inhibit --what=sleep:idle:handle-lid-switch --who=BackShot1 --why=BackShot1All --mode=block \
+            sleep infinity >/dev/null 2>&1; then
+        recorded inhibit || record inhibit || rc=1
+        echo "inhibitor: $UNIT.service holds sleep, idle and the lid switch off"
+    else
+        echo "bs1-hold: couldn't start $UNIT.service (systemd-run, systemd-inhibit)" >&2
+        rc=1
+    fi
+    # 2. The sleep targets.
+    for t in $SLEEP_TARGETS; do
+        [ "$(load_state "$t")" != masked ] || continue
+        if systemctl mask --runtime "$t" >/dev/null 2>&1; then
+            record "masked $t" || rc=1
+            echo "masked $t (--runtime)"
+        else
+            echo "bs1-hold: couldn't mask $t" >&2
+            rc=1
+        fi
+    done
+    # 3. The updaters this system has.
+    for u in $HOLD_UNITS; do
+        case $(load_state "$u") in
+        ''|not-found|masked) continue ;;
+        esac
+        if systemctl is-active --quiet "$u"; then
+            if systemctl stop "$u" >/dev/null 2>&1; then
+                record "stopped $u" || rc=1
+                echo "stopped $u"
+            else
+                echo "bs1-hold: couldn't stop $u" >&2
+                rc=1
+                continue
+            fi
+        fi
+        if systemctl mask --runtime "$u" >/dev/null 2>&1; then
+            record "masked $u" || rc=1
+            echo "masked $u (--runtime)"
+        else
+            echo "bs1-hold: couldn't mask $u" >&2
+            rc=1
+        fi
+    done
+    echo "HOLD=on"
+    return $rc
+}
+
+hold_off() {
+    if [ ! -e "$STATE" ]; then
+        echo "HOLD=off"
+        return 0
+    fi
+    rc=0 left=
+    # Unmask first, so that what is started again can start.
+    while read -r what u; do
+        [ "$what" = masked ] || continue
+        if systemctl unmask --runtime "$u" >/dev/null 2>&1; then
+            echo "unmasked $u"
+        else
+            echo "bs1-hold: couldn't unmask $u" >&2
+            left="$left
+masked $u"
+            rc=1
+        fi
+    done <"$STATE"
+    while read -r what u; do
+        [ "$what" = stopped ] || continue
+        restartable "$u" || { echo "left stopped: $u (it starts at its time, or the next boot)"; continue; }
+        if systemctl start "$u" >/dev/null 2>&1; then
+            echo "started $u"
+        else
+            echo "bs1-hold: couldn't start $u again" >&2
+            left="$left
+stopped $u"
+            rc=1
+        fi
+    done <"$STATE"
+    if grep -qx inhibit "$STATE"; then
+        if ! inhibitor_up || systemctl stop "$UNIT.service" >/dev/null 2>&1; then
+            echo "stopped the inhibitor $UNIT.service"
+        else
+            echo "bs1-hold: couldn't stop $UNIT.service" >&2
+            left="$left
+inhibit"
+            rc=1
+        fi
+    fi
+    if [ $rc -eq 0 ]; then
+        rm -f "$STATE" "$STATE.tmp" || rc=1
+    else
+        # What couldn't be undone stays, for another off.
+        printf '%s\n' "$left" | sed '/^$/d' >"$STATE.tmp" && mv -f "$STATE.tmp" "$STATE"
+    fi
+    echo "HOLD=off"
+    return $rc
+}
+
+hold_status() {
+    if [ -e "$STATE" ] && grep -qx inhibit "$STATE" && inhibitor_up; then
+        echo "HOLD=on"
+        cat "$STATE"
+        return 0
+    fi
+    echo "HOLD=off"
+    [ ! -e "$STATE" ] || cat "$STATE"
+    return 1
+}
+
+case $1 in
+on) hold_on ;;
+off) hold_off ;;
+status) hold_status ;;
+esac

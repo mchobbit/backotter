@@ -1582,7 +1582,10 @@ mind it being logged. Its value is in the controller's memory note
 
 g3 isn't touched. CentOS support is on this branch only, in bko-holt and in
 `bs1-luks`: the driver and the scripts must be this worktree's, and bko-holt
-must be built from this branch. Build from its head; `holt/src` is 97db39fd's.
+must be built from this branch. Build from its head. The run's `holt/src` was
+97db39fd's. origin/main, merged in after the run, changes one command for
+g3's layout: the restore's, which leaves out all of `/.bko-holt`
+(`!/.bko-holt/**` too), not only the files there it names.
 The binary of the QEMU runs (from f20e0a2e, sha256 `94a3c42a0f36…`) is the
 same for CentOS but for the warnings about lost crypttab lines, whose shell
 first met a real dracut on g3, and had nothing to report.

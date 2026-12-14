@@ -484,6 +484,9 @@ pub struct Built {
     /// again.  Not among `stages`, so neither the text plan nor
     /// `plan_sha256` has them.
     pub open: Vec<Cmd>,
+    /// The containers assemble clears before it writes their kept headers
+    /// back (load/keptwipe.rs).
+    pub kept: Vec<super::keptwipe::KeptWipe>,
 }
 
 impl Built {
@@ -665,6 +668,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         note_codes: vec![],
         closers: vec![],
         openers: vec![],
+        kept: vec![],
         pools: vec![],
         filesystems: vec![],
         datasets: vec![],
@@ -780,6 +784,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         mount_points: b.mount_points,
         keys: b.key_asks,
         open: b.openers,
+        kept: b.kept,
     }
 }
 
@@ -797,6 +802,8 @@ pub(crate) struct Builder<'a> {
     /// What the open stage runs, in the order assemble made it
     /// (load/open.rs).
     pub(crate) openers: Vec<Cmd>,
+    /// Built's `kept`.
+    pub(crate) kept: Vec<super::keptwipe::KeptWipe>,
     pub(crate) pools: Vec<String>,
     pub(crate) filesystems: Vec<(String, String, Option<String>)>,
     pub(crate) datasets: Vec<String>,
@@ -1146,6 +1153,10 @@ pub fn sfdisk_script(d: &Disk, target: &str, same_size: bool) -> Result<String, 
 /// end, ZFS's two labels at each end, filesystem superblocks.
 pub const ZERO_HEAD: u64 = 4 << 20;
 pub const ZERO_TAIL: u64 = 1 << 20;
+/// As `ZERO_HEAD`, for what a kept LUKS2 header brings back (`kept_wipe`):
+/// past 4 MiB, the furthest from its start that a LUKS2 container's second
+/// header can be.
+const KEPT_HEAD: u64 = 8 << 20;
 
 /// `dracut_keep_read`!'s first part: `l` and `m`.
 macro_rules! dracut_keep_mods {
@@ -1645,6 +1656,94 @@ pub(crate) fn zero_disk(dev: &str) -> Vec<Cmd> {
         Cmd::new(&["dd", "if=/dev/zero", &format!("of={dev}"), "bs=1M", &format!("count={}", ZERO_HEAD >> 20), "conv=fsync"]).why(format!("{dev}: its first {} MiB zeroed, and its last {} MiB (a GPT's backup, md 0.90/1.0 superblocks, ZFS's end labels)", ZERO_HEAD >> 20, ZERO_TAIL >> 20)),
         Cmd::new(&["sh", "-c", &format!("n=$(blockdev --getsz {q}) && dd if=/dev/zero of={q} bs=512 seek=$((n - {tail})) count={tail} conv=fsync")]),
     ]
+}
+
+/// LEN zero bytes at byte OFFSET of DEV (both whole 512-byte sectors), in
+/// the largest blocks they are whole numbers of.
+fn zero_at(dev: &str, offset: u64, len: u64) -> Cmd {
+    let bs = [1 << 20, 4096]
+        .into_iter()
+        .find(|bs| offset % bs == 0 && len % bs == 0)
+        .unwrap_or(512);
+    zero(dev, bs, offset / bs, len / bs)
+}
+
+/// The data segment of a LUKS2 container on DEV that starts at byte OFFSET
+/// and has SIZE bytes (None: `dynamic`, to DEV's end, read when it runs):
+/// its first 8 MiB and its last 1 MiB, or all of it when it's smaller.
+fn zero_segment(dev: &str, offset: u64, size: Option<u64>) -> Cmd {
+    let end = size.map_or_else(
+        || "e=$n".to_string(),
+        |s| format!("e={}", offset.saturating_add(s) / 512),
+    );
+    let (o, head, tail) = (offset / 512, KEPT_HEAD / 512, ZERO_TAIL / 512);
+    Cmd::new(&[
+        "sh",
+        "-c",
+        &format!(
+            "d={}; o={o}; n=$(blockdev --getsz \"$d\") || exit; {end}; \
+[ \"$o\" -lt \"$e\" ] && [ \"$e\" -le \"$n\" ] || {{ echo \"$d has $n sectors: the data segment ($o to $e) isn't in it\" >&2; exit 1; }}; \
+h=$((o + {head})); [ \"$h\" -le \"$e\" ] || h=$e; t=$((e - {tail})); [ \"$t\" -ge \"$h\" ] || t=$h; \
+z() {{ [ \"$1\" -ge \"$2\" ] || dd if=/dev/zero of=\"$d\" bs=512 seek=\"$1\" count=$(($2 - $1)) conv=notrunc,fsync; }}; z \"$o\" \"$h\" && z \"$t\" \"$e\"",
+            shell_quote(dev)
+        ),
+    ])
+}
+
+/// Where the LVs of VG start and end on its physical volume PV, in bytes
+/// of PV: (LV, offset, length), the first 8 MiB and the last 1 MiB of each
+/// (of each of its stripes).  Any number the dump lacks, or that overflows,
+/// leaves that LV out.
+fn lv_ends(vg: &Value, pv: &Value) -> Vec<(String, u64, u64)> {
+    let mut out = Vec::new();
+    let (Some(pv_name), Some(start), Some(ext)) = (
+        s(pv, "name"),
+        num(pv, "pe_start_bytes"),
+        num(vg, "extent_size_bytes"),
+    ) else {
+        return out;
+    };
+    for lv in vg
+        .get("logical_volumes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let name = s(lv, "name").unwrap_or_default();
+        let segs = lv.get("segments").and_then(Value::as_array);
+        let segs = segs.map_or(&[][..], |a| a);
+        for (i, seg) in segs.iter().enumerate() {
+            let (first, last) = (i == 0, i + 1 == segs.len());
+            let stripes = seg.get("stripes").and_then(Value::as_array);
+            let stripes = stripes.map_or(&[][..], |a| a);
+            let n = (stripes.len() / 2) as u64;
+            let Some(len) = num(seg, "extent_count")
+                .and_then(|c| c.checked_div(n))
+                .and_then(|c| c.checked_mul(ext))
+                .filter(|&l| l > 0)
+            else {
+                continue;
+            };
+            for st in stripes.chunks_exact(2) {
+                let at = st[1]
+                    .as_u64()
+                    .and_then(|e| e.checked_mul(ext))
+                    .and_then(|b| b.checked_add(start))
+                    .filter(|b| b.checked_add(len).is_some());
+                let Some(at) = at.filter(|_| st[0].as_str() == Some(pv_name.as_str())) else {
+                    continue;
+                };
+                let head = if first { len.min(KEPT_HEAD) } else { 0 };
+                let tail = if last { (len - head).min(ZERO_TAIL) } else { 0 };
+                for (o, l) in [(at, head), (at + len - tail, tail)] {
+                    if l > 0 {
+                        out.push((name.clone(), o, l));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Each partition the table will have: its first 4 MiB (all of it when
@@ -3019,6 +3118,20 @@ impl Builder<'_> {
                 missing.join(", ")
             ));
         }
+        // Before any command of the stage: all the containers it clears.
+        if !self.kept.is_empty() {
+            let mut c = super::keptwipe::guard(
+                &self.kept,
+                "/sys",
+                &super::keptwipe::emptied_marker(),
+            );
+            for d in self.kept.iter().flat_map(|k| &k.disks) {
+                if !c.on.contains(d) {
+                    c.on.push(d.clone());
+                }
+            }
+            out.insert(0, c);
+        }
         out
     }
 
@@ -3128,7 +3241,7 @@ impl Builder<'_> {
         // The dump kept this header (crate::luksheader): written back, not
         // made anew.
         if let Some(h) = crate::luksheader::kept(&self.layout.v, &under).cloned() {
-            self.luks_keep_header(&under, &dev, &open_as, &c, &h, out);
+            self.luks_keep_header(&name, &under, &dev, &open_as, &c, &h, out);
             return;
         }
         let version = s(&c, "version").unwrap_or("2".into());
@@ -3213,11 +3326,15 @@ impl Builder<'_> {
         } else {
             let seg = c.at(&["segments", "0"]).cloned().unwrap_or(Value::Null);
             // The PBKDF the new passphrase's keyslot takes: the first source
-            // keyslot no token names.  A token's (systemd-cryptenroll's
-            // TPM2, FIDO2 or recovery key: Aeon's two) has its minimal PBKDF
+            // keyslot no token names (deepin: below).  A token's
+            // (systemd-cryptenroll's TPM2, FIDO2 or recovery key: Aeon's
+            // two) has its minimal PBKDF
             // (PBKDF2, 1000 iterations), meant for a high-entropy key, which
             // on a typed passphrase would cost an attacker nothing; with no
-            // other, cryptsetup's own (benchmarked) instead.
+            // other, cryptsetup's own (benchmarked) instead.  deepin's
+            // usec-full-crypt token marks its typed passphrase's slot, so
+            // that slot's is copied, before any other's (the user's
+            // decision, 2026-12-14).
             let ks = luks_passphrase_keyslot(&c);
             if ks.is_null()
                 && c.get("keyslots")
@@ -3601,9 +3718,12 @@ impl Builder<'_> {
     /// with --key-file (by the container's name, its LUKS label or the
     /// device): the source's volume key, keyslots and tokens, so whatever
     /// opened it there (a TPM-sealed key, a recovery key) opens it here.  No
-    /// luksFormat, no luksAddKey, no token change.
+    /// luksFormat, no luksAddKey, no token change.  NAME is the opened
+    /// container's source device.
+    #[allow(clippy::too_many_arguments)]
     fn luks_keep_header(
         &mut self,
+        name: &str,
         under: &str,
         dev: &str,
         open_as: &str,
@@ -3643,6 +3763,7 @@ impl Builder<'_> {
                 _ => {}
             }
         }
+        let wipe = self.kept_wipe(name, under, dev, c);
         let key = self
             .opts
             .key_file(open_as)
@@ -3681,6 +3802,8 @@ impl Builder<'_> {
             let name = label.clone().unwrap_or_else(|| open_as.to_string());
             let how = if super::gnomeos::of(&self.layout.v).is_some() {
                 "GNOME OS: its recovery key as text, the dashed groups exactly with no newline, as `printf %s KEY > FILE` writes them"
+            } else if super::deepin::of(&self.layout.v).is_some() {
+                super::deepin::KEY_HOW
             } else {
                 "Ubuntu Core: its recovery key, made into FILE by `bko-holt recovery-key-file FILE`"
             };
@@ -3690,6 +3813,14 @@ impl Builder<'_> {
             self.coded(Problem::new(ProblemCode::KeptHeaderKeyNeeded, text).with("name", &name));
             return;
         };
+        if !wipe.is_empty() {
+            self.kept.push(super::keptwipe::KeptWipe {
+                under: under.to_string(),
+                dev: dev.to_string(),
+                disks: self.disks_under(under),
+            });
+        }
+        out.extend(wipe);
         out.push(Cmd::new(&["cryptsetup", "luksHeaderRestore", "--batch-mode", dev, "--header-backup-file", &file]).why(format!(
             "LUKS2 on {dev}: the source's header{}, kept byte for byte (its volume key, keyslots and tokens); no luksFormat, no luksAddKey",
             label.map(|l| format!(" ({l})")).unwrap_or_default()
@@ -3704,6 +3835,103 @@ impl Builder<'_> {
         self.closers
             .push(settled(&["cryptsetup", "close", open_as]));
         self.open_luks(under, dev, open_as, Some(&key));
+    }
+
+    /// What a kept header would bring back with it, zeroed on DEV before
+    /// the header is written there.  The header has the source's volume key,
+    /// so on the source's own disk (or one restored to before) the old
+    /// ciphertext, which the partition stage left beyond the partition's
+    /// ends, decrypts to the old contents: pvcreate refuses a physical volume
+    /// that is in a group ("without -ff", deepin's first real cycle), LVM,
+    /// md or udev may take the old layers up as soon as the container is
+    /// open, and an LV load leaves empty (NTFS, a closed LUKS container)
+    /// would have its old filesystem.  A container luksFormat makes has a
+    /// new volume key, and none of this.  So, on the raw device, where
+    /// nothing sees the old signatures even for a moment: both ends of each
+    /// data segment, and of each LV of the group on the container, which
+    /// vgcfgrestore puts back at the same extents.
+    ///
+    /// Only the assemble stage has this, and it would clear a finished
+    /// restore just as well: `--through` runs assemble again once close has
+    /// taken the containers' nodes away, the partition stage skipped by its
+    /// record (or by the table alone, without --erase).  So such a run is
+    /// refused before it writes anything, unless this session's partition
+    /// stage has just emptied the disk, and the stage's first command looks
+    /// at every container once more (load/keptwipe.rs).  wipefs goes first,
+    /// for its `O_EXCL` open: a container still open stops there, with
+    /// nothing of it written.  And the header goes on last, so no offset here
+    /// can harm it.
+    fn kept_wipe(&mut self, name: &str, under: &str, dev: &str, c: &Value) -> Vec<Cmd> {
+        let segs = c.get("segments").and_then(Value::as_array);
+        let segs: Vec<(Option<u64>, Option<u64>, bool)> = segs
+            .into_iter()
+            .flatten()
+            .map(|g| {
+                (
+                    num(g, "offset").filter(|o| o % 512 == 0),
+                    num(g, "size"),
+                    g.get("integrity").is_some_and(|i| !i.is_null()),
+                )
+            })
+            .collect();
+        if segs.is_empty() || segs.iter().any(|(o, _, _)| o.is_none()) {
+            self.problems.push(format!("{under}: the dump doesn't say where its kept LUKS2 header's data segment starts, so what the source's volume key would bring back there can't be cleared"));
+            return vec![];
+        }
+        if segs.iter().any(|(_, _, integrity)| *integrity) {
+            self.problems.push(format!("{under}: its kept LUKS2 header has dm-integrity under the data segment, whose superblock and tags aren't in the header: load can't make them again"));
+            return vec![];
+        }
+        let mut out = vec![Cmd::new(&["wipefs", "--all", dev]).why(format!(
+            "{dev}: what the source's volume key would bring back of its old contents, cleared before its header is there (wipefs first: it refuses a container still open)"
+        ))];
+        for (offset, size, _) in &segs {
+            out.push(zero_segment(dev, offset.unwrap_or(0), *size).why(format!(
+                "{under}: its data segment's first {} MiB and last {} MiB",
+                KEPT_HEAD >> 20,
+                ZERO_TAIL >> 20
+            )));
+        }
+        // With one segment, a byte of the container is that byte of the
+        // segment; with more (a reencryption under way) the LVs aren't
+        // worked out.
+        let [(Some(offset), size, _)] = segs[..] else {
+            return out;
+        };
+        let have = self.layout.device(under).and_then(|v| num(v, "size_bytes"));
+        let end = size.map_or(have, |s| offset.checked_add(s));
+        let mut lvs: Vec<(String, u64, u64)> = Vec::new();
+        for vg in self.layout.arr(&["storage", "lvm", "volume_groups"]) {
+            let pvs = vg.get("physical_volumes").and_then(Value::as_array);
+            for pv in pvs.into_iter().flatten() {
+                if s(pv, "device").as_deref() == Some(name) {
+                    let vn = s(vg, "name").unwrap_or_default();
+                    lvs.extend(
+                        lv_ends(vg, pv)
+                            .into_iter()
+                            .map(|(l, o, n)| (format!("{vn}/{l}"), o, n)),
+                    );
+                }
+            }
+        }
+        let mut last = String::new();
+        for (lv, o, len) in lvs {
+            let Some(at) = offset.checked_add(o).filter(|a| {
+                a % 512 == 0
+                    && len % 512 == 0
+                    && a.checked_add(len)
+                        .is_some_and(|e| end.is_some_and(|end| e <= end))
+            }) else {
+                continue;
+            };
+            let mut z = zero_at(dev, at, len);
+            if lv != last {
+                z = z.why(format!("{lv}: where it starts and ends in the container"));
+                last = lv;
+            }
+            out.push(z);
+        }
+        out
     }
 
     fn vg(&mut self, vg: &Value, out: &mut Vec<Cmd>) {
@@ -7817,6 +8045,9 @@ impl Builder<'_> {
         if let Some(fam) = self.fam {
             return self.other_boot(fam);
         }
+        if let Some(d) = super::deepin::of(&self.layout.v) {
+            return self.deepin_boot(&d.clone());
+        }
         if let Some(o) = super::ostree::of(&self.layout.v) {
             return self.ostree_boot(&o.clone());
         }
@@ -10801,10 +11032,13 @@ pub(crate) enum OptionalData {
     Bytes(Vec<u8>),
 }
 
-/// The LUKS2 content C's first keyslot that no token names (a passphrase's
-/// or a key file's), or Null when every one is a token's.
+/// The LUKS2 content C's only keyslot that deepin's `TOKEN` and no other
+/// token names, its typed passphrase's; else the first that no token names
+/// (a passphrase's or a key file's, which on deepin its owner added); else
+/// Null: every one is a token's, or which is the passphrase's can't be told.
 pub(crate) fn luks_passphrase_keyslot(c: &Value) -> Value {
-    let bound: Vec<String> = c
+    // (keyslot, the type of a token that names it)
+    let bound: Vec<(String, Option<String>)> = c
         .get("tokens")
         .and_then(Value::as_array)
         .into_iter()
@@ -10812,20 +11046,40 @@ pub(crate) fn luks_passphrase_keyslot(c: &Value) -> Value {
         .flat_map(|t| {
             t.get("keyslots")
                 .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default()
-        })
-        .filter_map(|k| {
-            k.as_str()
-                .map(str::to_string)
-                .or_else(|| k.as_u64().map(|n| n.to_string()))
+                .into_iter()
+                .flatten()
+                .filter_map(|k| {
+                    k.as_str()
+                        .map(str::to_string)
+                        .or_else(|| k.as_u64().map(|n| n.to_string()))
+                })
+                .map(|k| (k, s(t, "type")))
         })
         .collect();
-    c.get("keyslots")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|k| s(k, "id").is_none_or(|id| !bound.contains(&id)))
+    let slots = || {
+        c.get("keyslots")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+    };
+    // The types of the tokens that name the keyslot K.
+    let named_by = |k: &Value| -> Vec<Option<&str>> {
+        let id = s(k, "id");
+        bound
+            .iter()
+            .filter(|(b, _)| Some(b) == id.as_ref())
+            .map(|(_, t)| t.as_deref())
+            .collect()
+    };
+    let mut typed = slots().filter(|k| {
+        let by = named_by(k);
+        !by.is_empty() && by.iter().all(|t| *t == Some(crate::deepin::TOKEN))
+    });
+    if let (Some(k), None) = (typed.next(), typed.next()) {
+        return k.clone();
+    }
+    slots()
+        .find(|k| named_by(k).is_empty())
         .cloned()
         .unwrap_or(Value::Null)
 }

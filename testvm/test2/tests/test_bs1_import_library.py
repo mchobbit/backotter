@@ -202,6 +202,16 @@ def h(b):
     return hashlib.sha256(b).hexdigest()
 
 
+def load_import():
+    """bs1-import-library as a module (a new one each call)."""
+    from importlib.machinery import SourceFileLoader
+    import importlib.util
+    spec = importlib.util.spec_from_loader("bs1_import", SourceFileLoader("bs1_import", str(IMPORT)))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="bs1imp."))
@@ -265,7 +275,7 @@ class Base(unittest.TestCase):
                                  [{"id": "bs-alma", "kind": "bootstrap"}]}))
         return p
 
-    def run_import(self, *extra, env=None, rest=None, source=None):
+    def run_import(self, *extra, env=None, rest=None, source=None, rustic=True):
         e = dict(os.environ)
         e.update({"PATH": "%s:%s" % (self.bin, e["PATH"]), "BS1_KEYS": str(self.keys),
                   "BS1_RUNS_DIR": str(self.saved), "FAKE_SSH_LOG": str(self.tmp / "ssh.log"),
@@ -275,7 +285,7 @@ class Base(unittest.TestCase):
         argv = [str(IMPORT), "--rows", str(self.write_rows()),
                 "--source", source or "fake@src:%s" % self.src,
                 "--rest", rest or "rest:http://%s@127.0.0.1:%d/bs1" % (USER, self.store.port),
-                "--rustic", str(self.rustic)] + list(extra)
+                ] + (["--rustic", str(self.rustic)] if rustic else []) + list(extra)
         r = subprocess.run(argv, env=e, capture_output=True, text=True, timeout=120)
         self.assertNotIn(PW, r.stdout + r.stderr)
         self.assertNotIn("s3cret", r.stdout + r.stderr)
@@ -687,19 +697,83 @@ class RootOnlySource(Base):
 
     def test_home_is_the_ssh_users_under_sudo(self):
         """--rustic ~/...: $HOME expanded by the login shell before sudo, never root's."""
-        from importlib.machinery import SourceFileLoader
-        import importlib.util
-        spec = importlib.util.spec_from_loader("bs1_import", SourceFileLoader("bs1_import", str(IMPORT)))
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        src = mod.Source("m@chopin.local:/mnt/mybig512/backshot1")
+        mod = load_import()
+        src = mod.Source("someone-else@src.example:/media/backshot1")
         self.assertNotIn("sudo", src.cmd("check", "/d", "~/backotter-work/bko-bin/linux/rustic-bko"))
         src.sudo = True
         c = src.cmd("check", "/d", "~/backotter-work/bko-bin/linux/rustic-bko", "it's")
         self.assertTrue(c.startswith("sudo -n python3 -c "), c)
         self.assertIn(' "$HOME"/backotter-work/bko-bin/linux/rustic-bko ', c)
         self.assertTrue(c.endswith(" 'it'\"'\"'s'"), c)
-        self.assertEqual(mod.DEFAULT_SOURCE, "m@chopin.local:/mnt/mybig512/backshot1")
+        self.assertEqual(mod.DEFAULT_SOURCE, "m@bigfoot.local:/media/DantePool/backotter-backshots/mybig512-20261213/tree/backshot1")
+
+
+class LocalSource(Base):
+    """The source on the controller itself (Bigfoot holds mybig512's copy and has no ssh to itself):
+    the same commands run here with sh -c, sudo -n and "$HOME" as over ssh, and ssh never runs."""
+
+    def test_this_host(self):
+        from unittest import mock
+        mod = load_import()
+        host = mock.patch.object(mod.socket, "gethostname", return_value="Bigfoot")
+        host.start()
+        self.addCleanup(host.stop)
+        user = mock.patch.object(mod.getpass, "getuser", return_value="m")
+        user.start()
+        self.addCleanup(user.stop)
+        self.assertTrue(mod.Source(mod.DEFAULT_SOURCE).local)
+        self.assertEqual(mod.Source(mod.DEFAULT_SOURCE).dir,
+                         "/media/DantePool/backotter-backshots/mybig512-20261213/tree/backshot1")
+        for spec in ("bigfoot:/d", "m@bigfoot:/d", "localhost:/d", "m@localhost:/d", "/d"):
+            self.assertTrue(mod.Source(spec).local, spec)
+        for spec in ("root@bigfoot.local:/d", "m@chopin.local:/d", "fake@src:/d", "bigfoot2.local:/d"):
+            self.assertFalse(mod.Source(spec).local, spec)
+        src = mod.Source("/d")
+        self.assertEqual(src.argv("true"), ["sh", "-c", "true"])
+        mod.socket.gethostname.return_value = "Mac.lan"
+        self.assertFalse(mod.Source(mod.DEFAULT_SOURCE).local)
+        self.assertEqual(mod.Source(mod.DEFAULT_SOURCE).argv("true")[-2:], ["m@bigfoot.local", "true"])
+
+    def test_full_import_here(self):
+        r = self.run_import(source=str(self.src))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("SUMMARY done=2 failed=0 passphrase=copied", r.stdout)
+        self.assertFalse((self.tmp / "ssh.log").exists(), "no ssh for a source here")
+        meta = json.loads((self.saved / SERIAL / "arch-20261118-180236" / "bs1all-import.json").read_text())
+        self.assertEqual(meta["source"], "localhost:%s/runs/arch-20261118-180236" % self.src)
+
+    def test_root_only_here_through_sudo(self):
+        grant = {str(self.src / "keys"): [0o700, 0o000]}
+        for run in RootOnlySource.RUNS:
+            grant[str(self.src / "runs" / run / "repo-password")] = [0o600, 0o000]
+        for p, (_, after) in grant.items():
+            os.chmod(p, after)
+        self.addCleanup(lambda: [os.chmod(p, during) for p, (during, _) in grant.items()])
+        r = self.run_import("--dry-run", source=str(self.src), env={"FAKE_SUDO_GRANT": json.dumps(grant)})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("SUMMARY runs=2 found=2 missing=0 refused=0", r.stdout)
+        self.assertIn("SUMMARY-PASSPHRASE would-copy", r.stdout)
+        log = (self.tmp / "sudo.log").read_text().splitlines()
+        self.assertEqual(log[0], "-n true")
+        self.assertFalse((self.tmp / "ssh.log").exists())
+        self.assertFalse(self.posts())
+        self.assertFalse(self.saved.exists())
+
+    def test_default_rustic_by_the_source_machine(self):
+        """No --rustic: bko-bin/linux/ on x86_64, linux-arm64/ on arm64 (Bigfoot), in the source user's home."""
+        mod = load_import()
+        self.assertEqual(mod.RUSTIC_BY_MACHINE["aarch64"], "~/backotter-work/bko-bin/linux-arm64/rustic-bko")
+        self.assertEqual(mod.DEFAULT_RUSTIC, "~/backotter-work/bko-bin/linux/rustic-bko")
+        want = mod.RUSTIC_BY_MACHINE.get(os.uname().machine, mod.DEFAULT_RUSTIC)
+        home = self.tmp / "home"
+        exe = home / want[2:]
+        exe.parent.mkdir(parents=True)
+        exe.write_text(FAKE_RUSTIC)
+        exe.chmod(0o755)
+        r = self.run_import(source=str(self.src), rustic=False, env={"HOME": str(home)})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("SUMMARY done=2 failed=0", r.stdout)
+        self.assertTrue((self.tmp / "rustic.log").read_text())
 
 
 class Usage(Base):
@@ -718,7 +792,7 @@ class Usage(Base):
     def test_default_rest_is_a100s(self):
         src = IMPORT.read_text()
         self.assertIn('conf_value(os.path.join(BS1, "a100.conf"), "BACKUP_REPO")', src)
-        self.assertIn("m@chopin.local:/mnt/mybig512/backshot1", src)
+        self.assertIn('DEFAULT_SOURCE = "' + "m@bigfoot.local:/media/DantePool/backotter-backshots/mybig512-20261213/tree/backshot1" + '"', src)
 
     def test_repo_rows_parse(self):
         """The committed rows.json's copy rows all pass load_rows."""

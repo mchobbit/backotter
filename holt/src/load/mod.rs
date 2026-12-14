@@ -18,6 +18,7 @@ pub mod atimesback;
 pub mod codes;
 pub mod easyos;
 pub mod commands;
+pub mod deepin;
 pub mod dmcrypt;
 pub mod efidedupe;
 pub mod espdir;
@@ -30,6 +31,7 @@ pub mod grubprefix;
 pub mod jsonout;
 pub mod kdelinux;
 pub mod kernelfs;
+pub mod keptwipe;
 pub mod layout;
 pub mod logcopy;
 pub mod luks1digest;
@@ -862,12 +864,9 @@ pub fn main(args: &[String]) -> u8 {
     eprint!("{err}");
     if records_itself(args) {
         // Under --json a password in --repo's URL is refused and never
-        // recorded (holt-json.md, "args"); text mode records ARGS as ever.
-        if jsonout::find_json_flag(args, VALUE_FLAGS).is_some() {
-            crate::bugreport::record_load_run(&plan::args_redacted(args), code, &err);
-        } else {
-            crate::bugreport::record_load_run(args, code, &err);
-        }
+        // recorded (holt-json.md, "args"); text mode's is recorded as
+        // `REDACTED`, in ARGS and ERR alike (record_load_run).
+        crate::bugreport::record_load_run(args, code, &err);
     }
     code
 }

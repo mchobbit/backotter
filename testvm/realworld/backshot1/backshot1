@@ -91,6 +91,7 @@
 #   backshot1 check-boot NAME     ostree: check the deployment this boot started;
 #                                 ABRoot: the root this boot started;
 #                                 SteamOS: the slot this boot started
+#                                 deepin: the default or rollback deployment
 #   backshot1 reboot-other        SteamOS: boot the other slot (holo-reboot
 #                                 --reboot-other: its flag is sticky, so a
 #                                 second one comes back), then wait-host
@@ -119,7 +120,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 die() { echo "backshot1: $*" >&2; exit 1; }
 
-usage() { sed -n '3,116p' "$0"; exit 2; }
+usage() { sed -n '3,117p' "$0"; exit 2; }
 if [[ ${1:-} == --on ]]; then
     [[ -n ${2:-} ]] || die "--on wants a testbed: a100, x13 or g3"
     export BS1_CONF=$2    # exported: this script's calls of itself need it
@@ -763,7 +764,7 @@ stage_tree() {
     local tools=$1 t=$2
     mkdir -p "$t/bin" "$t/runs" "$t/keys"
     chmod 700 "$t/keys"
-    cp "$here"/bs1-{common,common-freebsd,lane,backup,restore,verify,manifest,ostree,abroot,steamos,sysupdate,adopt,luks,unlock-key,list,to-stick,efi,hold,xcheck,tools,tools-check} "$here/../../ostree_paths.py" "$t/"
+    cp "$here"/bs1-{common,common-freebsd,lane,backup,restore,verify,manifest,ostree,abroot,steamos,sysupdate,adopt,luks,unlock-key,list,to-stick,efi,hold,xcheck,tools,tools-check} "$here/bs1-deepin" "$here/../../ostree_paths.py" "$t/"
     cp "$here/bs1-rustic" "$t/"         # a network repository's archiver
     [[ -z $STICK_SWITCH ]] || cp "$here/bs1-stick-switch" "$t/"
     cp "$conf" "$t/bs1.conf"
@@ -1178,6 +1179,7 @@ stage)
     d=$(on_host "$DRIVE; echo \"\$d\"")
     on_host "mkdir -p '$d/backshot1/bin' '$d/backshot1/runs' '$d/backshot1/keys'; chmod 700 '$d/backshot1/keys'"
     scp -q "${OPTS[@]}" "$here"/bs1-{common,backup,restore,verify,manifest,ostree,abroot,steamos,sysupdate,adopt,luks,unlock-key,list,to-stick,efi,hold,xcheck} "root@$HOST:$d/backshot1/"
+    scp -q "${OPTS[@]}" "$here/bs1-deepin" "root@$HOST:$d/backshot1/"   # deepin 25's records and checks (not in the list above: each rehearsal has a copy of it)
     scp -q "${OPTS[@]}" "$here/bs1-rustic" "root@$HOST:$d/backshot1/"   # a network repository's archiver
     [[ -z $STICK_SWITCH ]] || scp -q "${OPTS[@]}" "$here/bs1-stick-switch" "root@$HOST:$d/backshot1/"
     scp -q "${OPTS[@]}" "$here/../../ostree_paths.py" "root@$HOST:$d/backshot1/"   # bs1-manifest's and bs1-ostree's

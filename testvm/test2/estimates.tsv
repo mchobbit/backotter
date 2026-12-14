@@ -153,6 +153,7 @@ holt	holt:anduinos2	5.63	338	0.00	-	anduinos.md A3: as holt:ubuntu26-uefi (r3all
 holt	holt:kdelinux	24.30	1458	30.15	30.15	kde-linux.md K7: chopin k7e PASS 2026-12-12, its phases 1458 s (cinqcent's k7f 603 s), ht1.sh on /bkoscratch only (HT_RAM=0, D 32 over every RAM-disk ceiling): gb and gb_disk its disk peak, 29,447,496 KiB (ram-sizes.tsv kdelinux)
 holt	holt:kubuntu2604	6.32	379	0.00	-	as holt:neon24 (Plasma on Ubuntu; pikaos4-luks's LUKS2 Btrfs took 376 s), until measured
 holt	holt:tuxedo	5.63	338	0.00	-	cinqcent tux1 PASS 2026-12-12, all four phases in 338 s (peaks.tsv wall_s; ht1.sh in RAM; RAM-disk peak 15.3 GiB; os/tuxedo's bko-holt; docs/design/tuxedo.md HoltTest), until Test2's own runs
+holt	holt:deepin25	20.00	1200	0.00	-	est. (no run yet): above holt:omarchy (LUKS, 15.4 GiB left, 561 s): deepin.md's c10 cycle backed up 642,135 files, 14.8 GiB in use (6.4 GiB into the repository), so ~2.3x omarchy's files, and a source boot that waits out usec-askpass's typed passphrase; until Test2's own runs
 holt	holt:neon24	6.32	379	0.00	-	chopin ht1u PASS 2026-11-14, 02:07:09Z to 02:13:28Z (ht1.sh, in RAM; cinqcent's ht1u PASS in 436 s)
 holt	holt:elementary8	9.03	542	0.00	-	chopin elem6c2 2026-11-14, 18:06:47Z to its ledger row at 18:15:49Z, all four phases (ht1.sh, in RAM; it FAILed only on the dumps' grub.cfg, os-prober's leak, since fixed: elementary.md E6), until a PASS (est.)
 holt	holt:elementary8-luks	9.03	542	0.00	-	as holt:elementary8, until measured (est.)

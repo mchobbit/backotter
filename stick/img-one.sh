@@ -69,7 +69,11 @@
 # repository disk, a 256 MiB ext4 file made from the image's own rustic-bko,
 # is in TMPDIR too, for the length of the mode.  uefi-backup-ram (docs/design/
 # boot-menu.md) backs a small internal disk up to the stick from RAM (about 3
-# minutes; the disk, 256 MiB, in TMPDIR).
+# minutes; the disk, 256 MiB, in TMPDIR).  uefi-restore-ram-otherdisk (the
+# same) backs BKO_WORK's vms/ubuntu26-uefi up to a first stick, then restores
+# it from RAM with "Restore this PC", that stick plugged in as another disk
+# (its backup and the restored disks, about 5 GiB, in TMPDIR: img-lanes.sh's
+# floor holds them).
 #
 # Provenance (docs/design/img-speed.md §3, C7): the inputs' digests are taken
 # when the build starts (img_inputs.py digest; for FreeBSD once its builder is
@@ -95,7 +99,7 @@
 # build's own lock); BKO_IMG_RETAIN=0 skips it.
 set -u
 # The boot modes each image is tested in (img_inputs.py's tests digest reads these two lines).
-MODES_linux="bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick uefi-toram uefi-toram-repo uefi-backup-ram"
+MODES_linux="bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick uefi-toram uefi-toram-repo uefi-backup-ram uefi-restore-ram-otherdisk"
 MODES_other="bios uefi"
 REFRESH=""
 if [[ ${1:-} == --refresh-from ]]; then REFRESH=${2:-}; shift 2 || exit 2; fi

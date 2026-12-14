@@ -38,7 +38,14 @@ pub const NO_COMMIT_VAR: &str = "BKO_HOLT_NO_COMMIT";
 /// passes each machine's `layouts_since` on, holt-json.md's open questions
 /// 22 and 32; `fit_fill_lv`: `--fit SRC=fill-lv`, the verdicts' `grow.lv`
 /// and the plan's `fit[].lv`, open question 37; `stick_boot_default`:
-/// `stick --boot-default`, boot-menu.md's B4).
+/// `stick --boot-default`, boot-menu.md's B4).  And the flags bko-rescue
+/// passes that an older bko-holt refuses as unknown arguments, so a newer
+/// bko-rescue refuses early instead (holt-json.md's open question 50):
+/// `only_disk`: load's `--only-disk` (3997e3e5; any bko-holt listing
+/// `open_stage` or `fit_per_disk` has it too); `wipe_secret`: load's
+/// `--wipe-secret` (e6ad44ee; any listing `stick_boot_default` has it);
+/// `ssh_key`: `--ssh-key` on load, luks-headers and snapshot-layout, and an
+/// sftp repository through rustic-bko's opendal:sftp (open question 49).
 pub const FEATURES: &[&str] = &[
     "no_commit_env",
     "stop",
@@ -55,6 +62,9 @@ pub const FEATURES: &[&str] = &[
     "fit_fill_lv",
     "layouts_since",
     "stick_boot_default",
+    "only_disk",
+    "wipe_secret",
+    "ssh_key",
 ];
 
 /// The documents this bko-holt writes, each with the schemas it writes.
@@ -118,10 +128,14 @@ pub enum ErrorCode {
     /// written or removed, or what was read back isn't what was written
     /// (exit 1; boot-menu.md).
     BootWriteFailed,
+    /// `stick --boot-default ID`: the stick's image has a boot menu from
+    /// before it read `backotter/boot.env`, so nothing is written (exit 1;
+    /// boot-menu.md).
+    BootEnvUnread,
 }
 
 impl ErrorCode {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::BadArgs,
         Self::NoCommit,
         Self::LayoutUnreadable,
@@ -144,6 +158,7 @@ impl ErrorCode {
         Self::SystemRefused,
         Self::NotRoot,
         Self::BootWriteFailed,
+        Self::BootEnvUnread,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -170,6 +185,7 @@ impl ErrorCode {
             Self::SystemRefused => "system_refused",
             Self::NotRoot => "not_root",
             Self::BootWriteFailed => "boot_write_failed",
+            Self::BootEnvUnread => "boot_env_unread",
         }
     }
 }
@@ -293,10 +309,14 @@ pub fn header(format: &str) -> Obj {
 }
 
 /// One document as standard output carries it: one line, scrubbed of
-/// recovery keys and password= items' values as text plans are.
+/// recovery keys and password= items' values as text plans are, and of
+/// every repository URL's password (`plan::text_repo_redacted`; each
+/// event's own text and tail are redacted before their cut already, so
+/// this is a last net, ext-audit 006).
 pub fn line(v: &Value) -> String {
-    crate::redact::scrub_passwords(&crate::redact::scrub_recovery_keys(&v.compact())).into_owned()
-        + "\n"
+    let c = crate::redact::scrub_recovery_keys(&v.compact()).into_owned();
+    let c = super::plan::text_repo_redacted(&c);
+    crate::redact::scrub_passwords(&c).into_owned() + "\n"
 }
 
 /// The `bko-holt-error` document: the whole of standard output when a run
@@ -1512,6 +1532,20 @@ mod tests {
         a.iter().map(ToString::to_string).collect()
     }
 
+    /// Every --json line is redacted once more: a repository URL's password
+    /// as `REDACTED` wherever it is in the document, the line still JSON.
+    #[test]
+    fn a_line_holds_no_url_password() {
+        let v = Obj::new()
+            .set("text", "x rest:https://u:s3cret@h/r y")
+            .set("tail", Value::Arr(vec![Value::from("\"sftp://a:b\\\"c@h/\" said")]))
+            .build();
+        let l = line(&v);
+        assert!(!l.contains("s3cret"), "{l}");
+        let back = crate::json::parse(l.trim_end()).unwrap();
+        assert_eq!(back.get_str("text"), Some("x rest:https://u:REDACTED@h/r y"));
+    }
+
     #[test]
     fn no_commit_values() {
         assert_eq!(no_commit_value(None), None);
@@ -1632,7 +1666,8 @@ mod tests {
                 "system_fetch_failed",
                 "system_refused",
                 "not_root",
-                "boot_write_failed"
+                "boot_write_failed",
+                "boot_env_unread"
             ]
         );
         let d = error_doc(
@@ -2460,6 +2495,23 @@ mod tests {
         // Nothing to open: an empty list.
         let (_, v, _) = plan(&sample::bios_mbr(), &a, &s);
         assert_eq!(v.get("open").unwrap().compact(), "[]");
+    }
+
+    /// Open question 50: each flag bko-rescue passes that an older bko-holt
+    /// refuses has its api feature, and load takes it (a value flag, so
+    /// `--json`'s first pass skips its value).
+    #[test]
+    fn the_flag_features_are_listed_and_taken() {
+        for (feature, flag) in [
+            ("only_disk", "--only-disk"),
+            ("wipe_secret", "--wipe-secret"),
+            ("ssh_key", "--ssh-key"),
+        ] {
+            assert!(FEATURES.contains(&feature), "{feature}");
+            assert!(crate::load::VALUE_FLAGS.contains(&flag), "{flag}");
+        }
+        let mut seen = std::collections::HashSet::new();
+        assert!(FEATURES.iter().all(|f| seen.insert(*f)), "each feature once");
     }
 
     /// `--fit SRC=fill-lv` (open question 37) in the plan document: `fit[].lv`

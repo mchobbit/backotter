@@ -3535,7 +3535,12 @@ phase_source() {
     rm -f "$R/logs/source-kdelinux"*
     # And a GNOME OS source each version's boot, and its TPM policy (gnomeos_source).
     rm -f "$R/logs/source-gnomeos"* "$R/logs/source-tpm-policy.txt"
-    case $(sshk "$gkey" 'if [ -e /run/ostree-booted ]; then echo ostree; elif [ -f /usr/share/abroot/abroot.json ] && command -v abroot >/dev/null; then echo abroot; elif [ -d /var/guix/profiles ] && command -v guix >/dev/null; then echo guix; elif command -v tukit >/dev/null && findmnt -no OPTIONS / | tr , "\n" | grep -qx ro; then echo tu; elif [ -f /data/freenas-v1.db ] && command -v midclt >/dev/null; then echo truenas; elif grep -qxE "ID=\"?org[.]gnome[.]os\"?" /usr/lib/os-release 2>/dev/null && lsblk -no PARTLABEL | grep -q "^gnomeos_usr_"; then echo gnomeos; elif [ -d /system/etc.mstack.v ] && ls /system/kde-linux_*.erofs >/dev/null 2>&1; then echo kdelinux; else echo plain; fi') in
+    # deepin 25's immutable system (deepin25; docs/design/deepin.md) comes
+    # first: its initramfs writes /run/ostree-booted, but it has no BLS
+    # entries and no ostree deployments that boot as ostree_source wants
+    # (holt/src/deepin.rs, bs1-common is_deepin).  Its source is the plain
+    # one: /, /persistent, /boot and /boot/efi, dumped as they are.
+    case $(sshk "$gkey" 'if [ -f /persistent/ostree/data/status.list ] && grep -sqxE "ID=\"?deepin\"?" /etc/os-release /usr/lib/os-release; then echo deepin; elif [ -e /run/ostree-booted ]; then echo ostree; elif [ -f /usr/share/abroot/abroot.json ] && command -v abroot >/dev/null; then echo abroot; elif [ -d /var/guix/profiles ] && command -v guix >/dev/null; then echo guix; elif command -v tukit >/dev/null && findmnt -no OPTIONS / | tr , "\n" | grep -qx ro; then echo tu; elif [ -f /data/freenas-v1.db ] && command -v midclt >/dev/null; then echo truenas; elif grep -qxE "ID=\"?org[.]gnome[.]os\"?" /usr/lib/os-release 2>/dev/null && lsblk -no PARTLABEL | grep -q "^gnomeos_usr_"; then echo gnomeos; elif [ -d /system/etc.mstack.v ] && ls /system/kde-linux_*.erofs >/dev/null 2>&1; then echo kdelinux; else echo plain; fi') in
         ostree) ostree_source || { vm_down "$gkey"; return; } ;;
         abroot) abroot_source || { vm_down "$gkey"; return; } ;;
         guix) guix_source || { vm_down "$gkey"; return; } ;;
@@ -3543,7 +3548,7 @@ phase_source() {
         truenas) truenas_source || { vm_down "$gkey"; return; } ;;
         kdelinux) kdelinux_source || { vm_down "$gkey"; return; } ;;
         gnomeos) gnomeos_source || { vm_down "$gkey"; return; } ;;
-        plain) ;;
+        plain|deepin) ;;
         *) bad "source: no answer over SSH to whether it is ostree"; vm_down "$gkey"; return ;;
     esac
 # t2-only: rolog

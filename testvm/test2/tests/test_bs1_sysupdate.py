@@ -519,7 +519,10 @@ class TestWiring(unittest.TestCase):
         self.assertIn("sysupdate_hold_updates", t)
         self.assertLess(t.index("why=$(sysupdate_busy)"), t.index("    sysupdate_hold_updates"))
         self.assertLess(t.index("sysupdate-before.txt"), t.index('step "the layout"'))
-        self.assertIn('$(dump_flags "$RUN")', t)
+        # Never below the drive's root, which others may write (deepin's run c1).
+        self.assertIn('$(dump_flags "$hdr") >"$RUN/layout.json"', t)
+        self.assertLess(t.index('keep_headers "$hdr" "$RUN"'), t.index('why=$(sysupdate_preflight "$RUN/layout.json")'))
+        self.assertIn('[[ -z $hdr ]] || rm -rf "$hdr"; ', t)
         self.assertIn("baseline/sysupdate.txt", t.replace('"$B/sysupdate.txt"', "baseline/sysupdate.txt"))
         # Staged after the manifest, before the backup; unstaged after it and on exit.
         self.assertLess(t.index('bs1-manifest" "$TREE" "$B/manifest.tsv"'), t.index('rawpart_stage "$RUN/layout.json"'))

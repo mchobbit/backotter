@@ -575,6 +575,27 @@ Built on the Mac, unit-tested there; nothing has run on the farm yet.
 - The machine's folder: by install-id as before, else `root-UUID` of the
   root filesystem (a ZFS root: its dataset's GUID).
 
+## deepin 25 (2026-12-14)
+
+deepin 25's root partition has no os-release: `/usr` and `/etc` are layers
+on it and on a second filesystem, `/persistent` (deepin.md).  Since
+`85841928`, `find_roots` tells such a root by its fstab, its deployments and
+`/persistent` (`DEEPIN_ROOTS`), and `bko-stick-backup` opens it with
+`bko-holt source open` even on plain partitions; the hostname, os-release and
+install-id are read through the layers.  `bko-stick-restore` names the deepin
+on a disk it is about to erase the same way, without `source open`: it mounts
+`/persistent`'s filesystem, looked for on that disk only, read-only and
+through a read-only loop device, and works the default deployment's layers
+out itself (`deepin_view`).  Anything missing or damaged there gives "deepin
+(version unreadable)", never a failed restore; an encrypted deepin shows as
+any locked LUKS partition does.  `bko-realworld-1a` still doesn't take a
+deepin, which would need `source open` and its close around the test's own
+mounts and wipe; it now says so instead of "no installed system".  The loop
+device is there because ext4's orphan cleanup writes to an uncleanly stopped
+filesystem even under `ro,noload` (seen 2026-12-14 on a test image); the first
+look at each partition, the same for every system, still mounts it that way.
+No stick has been booted with any of this.
+
 ## Tests
 
 ### Q: QEMU rehearsal on the farm (via `testvm/pick-host`)

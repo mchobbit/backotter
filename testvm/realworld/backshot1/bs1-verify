@@ -2,7 +2,8 @@
 # BackShot1: did the restored system come back?  As root, on the restored system.
 #
 # Usage: bs1-verify RUN
-#        bs1-verify --boot RUN     ostree: check the deployment this boot started
+#        bs1-verify --boot RUN     ostree, ABRoot, SteamOS, sysupdate, deepin:
+#                                  check the system this boot started
 #        bs1-verify --unlock       how this boot opened the LUKS volumes: UNLOCK=...
 #
 # Checks the run's newest restore, which has to have succeeded: an older attempt's
@@ -57,6 +58,29 @@
 # usrhash and /usr partition, the UKI systemd-boot started, its bytes and
 # blessing, no one-shot entry left, the command line).  --boot checks a
 # boot of the other slot (bootctl set-oneshot), or of the default again.
+#
+# On deepin 25 (docs/design/deepin.md) it first waits for deepin's cleanup
+# job, which comes 5 min after the restored system's first boot and could
+# make a new deployment, then stops and masks it and the updaters for this
+# boot (bs1-common's deepin_settle and deepin_hold_updates); compares the
+# files (bs1-manifest's deepin rules: the booted deployment's layers matched
+# as /etc, /usr and /opt, the rollback one's as they were, /boot and the ESP
+# byte for byte, the link counts of the three ostree repositories); then
+# the system with the baseline's deepin.txt (bs1-deepin compare: the
+# deployments, their bases and layers, grub.cfg, each kernel and initrd, the
+# UUIDs, and the LUKS2 header's key slots and tokens, deepin's usec-full-crypt
+# among them), ostree fsck of the three repositories, and this boot
+# (bs1-deepin boot-check).  --boot, after the main check, checks a boot of
+# the rollback entry, picked by hand in GRUB, or of the default one again.
+# A rollback boot asks in place of the login screen whether to make the
+# rollback permanent, and Confirm has the focus (bs1-deepin visit): --boot
+# first makes that impossible for this boot (deepin_hold_rollback), then
+# checks without waiting for the cleanup job.  Where it was confirmed already,
+# it says so, compares nothing and fails.  The system state and the failed
+# units are read before that hold, so a unit the hold makes fail
+# (lastore-daemon, stopped) isn't taken for the boot's (visit_units).
+# The rollback entry writes its own /var layer, so it comes last: the files
+# wouldn't match after it.
 #
 # On Puppy Linux (docs/design/puppy.md) the files' tree is the layout's,
 # the frugal install's partition and the ESP, mounted read-only under
@@ -130,7 +154,7 @@ RUN=$RUNS/${1:?usage: bs1-verify [--boot] RUN}
 ATTEMPT=$(ls -d "$RUN"/restores/*[0-9] 2>/dev/null | tail -n 1)
 [[ -n $ATTEMPT && -f $ATTEMPT/RESTORED ]] || { echo "$RUN's newest restore (${ATTEMPT:-none}) didn't finish" >&2; exit 2; }
 if [[ $BOOT_CHECK == yes ]]; then
-    is_ostree || is_abroot || is_steamos || is_sysupdate || { echo "--boot is for an ostree system's deployments, an ABRoot system's roots, a SteamOS system's slots or a sysupdate image's slots" >&2; exit 2; }
+    is_ostree || is_abroot || is_steamos || is_sysupdate || is_deepin || { echo "--boot is for an ostree system's deployments, an ABRoot system's roots, a SteamOS system's slots, a sysupdate image's slots or deepin's deployments" >&2; exit 2; }
     [[ -s $ATTEMPT/RESULT ]] || { echo "bs1-verify $1 hasn't checked this restore yet" >&2; exit 2; }
     LOG=$ATTEMPT/boot-$(date -u +%Y%m%d-%H%M%S).log
 else
@@ -170,6 +194,7 @@ hold_updates() {
     done
     steamos_hold_updates
     sysupdate_hold_updates
+    deepin_hold_updates
 }
 updaters_quiet() {
     local u j ran=
@@ -197,6 +222,7 @@ OSTREE_TOOL=$HERE/bs1-ostree
 ABROOT_TOOL=$HERE/bs1-abroot
 STEAMOS_TOOL=$HERE/bs1-steamos
 SYSUPDATE_TOOL=$HERE/bs1-sysupdate
+DEEPIN_TOOL=$HERE/bs1-deepin
 # A sysupdate image: each raw partition of the backup's layout (the /usr
 # slots and their verity hash partitions) is on the restored disk with the
 # same PARTUUID, label, type, size and SHA-256, by the restored system's
@@ -358,14 +384,90 @@ boot_finished() {
     return 1
 }
 
+# A --boot visit's failed units, by name and by whose doing.  visit_before: the
+# system state and the failed units while nothing is stopped or masked yet.
+# visit_units, once all is: says each unit failed by now, and leaves in
+# visit_bad those that are this boot's own and didn't fail before the backup.
+# Not this boot's own: a unit the visit holds (deepin's, bs1-common), and any
+# that failed after visit_before saw the boot over.
+visit_state='' visit_failed='' visit_bad=''
+visit_before() {
+    visit_state=$(systemctl is-system-running 2>/dev/null) || true
+    visit_failed=$(failed_units)
+}
+visit_units() {
+    local u now held='' known
+    now=$(failed_units)
+    visit_bad=
+    ! is_deepin || held=" $DEEPIN_TIMERS $DEEPIN_SERVICES "
+    say "before this visit stopped or masked anything: system state ${visit_state:-unknown}, failed units: $(paste -sd ' ' <<<"${visit_failed:-none}")"
+    while read -r u; do
+        [[ -n $u ]] || continue
+        known=
+        ! grep -Fxqs -e "$u" "$RUN/baseline/failed-units.txt" || known=", and before the backup too"
+        if grep -Fxq -e "$u" <<<"$visit_failed"; then
+            say "  $u failed before this visit touched anything${known:-, and not before the backup}"
+        elif [[ $held == *" $u "* ]]; then
+            say "  $u failed by this visit, which stops or masks it: not the restore's"
+            continue
+        elif [[ $visit_state == running || $visit_state == degraded ]]; then
+            say "  WARNING: $u failed during this visit, with the boot already over${known:-, and not before the backup}: look at its journal"
+            continue
+        else
+            say "  $u failed during this visit, with the boot not over when it began (${visit_state:-unknown})${known:-, and not before the backup}"
+        fi
+        [[ -n $known ]] || visit_bad+="${visit_bad:+ }$u"
+    done < <(printf '%s\n' "$visit_failed" "$now" | LC_ALL=C sort -u)
+}
+
+# deepin_visit: what this boot is (DEEPIN_VISIT: bs1-deepin visit's word), and
+# deepin_stays: whether its rollback is neither confirmed nor being confirmed.
+DEEPIN_VISIT='' DEEPIN_WHY=
+deepin_visit() {
+    local said
+    said=$(python3 "$DEEPIN_TOOL" visit "$RUN/baseline/deepin.txt" 2>>"$LOG") || said=unknown
+    DEEPIN_VISIT=$(head -n 1 <<<"$said")
+    DEEPIN_WHY=$(sed -n 2p <<<"$said")
+}
+deepin_stays() { deepin_visit; [[ $DEEPIN_VISIT != confirm* ]]; }
+# The cleanup job at work already, which the hold leaves alone.
+deepin_cleaning() { [[ $(systemctl show -P ActiveState "$DEEPIN_CLEAN.service" 2>/dev/null) =~ ^(activating|active|deactivating)$ ]]; }
+if [[ $BOOT_CHECK == yes ]] && is_deepin; then
+    # Before anything else: one Enter at the machine ends this visit.
+    deepin_visit
+    if [[ $DEEPIN_VISIT == rollback ]]; then
+        visit_before
+        check "deepin can't be told to confirm the rollback in this boot (lastore-daemon stopped and masked, --runtime)" deepin_hold_rollback deepin_stays
+        deepin_visit
+    fi
+    if [[ $DEEPIN_VISIT == confirm* ]]; then
+        say "$DEEPIN_WHY"
+        echo "$(basename "$LOG" .log) $DEEPIN_VISIT: FAIL: the rollback was confirmed, nothing compared" >>"$ATTEMPT/BOOTS"
+        printf '\n' | tee -a "$LOG"
+        say "BOOT: $DEEPIN_VISIT: FAIL: the rollback was confirmed, nothing compared"
+        exit 1
+    fi
+fi
+
 settled=0
 state=$(system_settled) || settled=$?
 say "system state: $state"
+[[ $state != degraded ]] || say "failed units now: $(failed_units | paste -sd ' ')"
 
 if [[ $BOOT_CHECK == yes ]]; then
+    # Nothing is stopped or masked yet but in deepin's rollback boot (above).
+    [[ -n $visit_state ]] || visit_before
     step "this boot's deployment, against the baseline"
     disk=$(internal_disk) || { say "no single disk has serial $INTERNAL_SERIAL"; exit 1; }
+    # deepin: its cleanup job first, to its end, then the hold; but not in a
+    # rollback boot, which is held above, unless the job is at work already.
+    if is_deepin; then
+        if [[ $DEEPIN_VISIT == rollback ]] && ! deepin_cleaning; then say "not waiting for deepin's cleanup job: its timer is held in this rollback boot"
+        else check "deepin's cleanup job ran in this boot and is done" deepin_settle; fi
+    fi
     hold_updates
+    visit_units
+    check "no unit fails in this boot that didn't before the backup, this visit's own doing aside${visit_bad:+: $visit_bad}" test -z "$visit_bad"
     check "no updater ran since this boot" updaters_quiet
     check "$(root_mount) is on the restored $disk" on_disk "$(root_source)" "$disk"
     if is_abroot; then
@@ -381,6 +483,10 @@ if [[ $BOOT_CHECK == yes ]]; then
         # Which slot this boot started, the default or the other (bootctl
         # set-oneshot), against the baseline's record of it.
         python3 "$SYSUPDATE_TOOL" boot-check "$RUN/baseline/sysupdate.txt" >"$LOG.check" 2>&1
+    elif is_deepin; then
+        # Which deployment this boot started, the default or the rollback
+        # one (its GRUB entry picked by hand), against the baseline's record.
+        python3 "$DEEPIN_TOOL" boot-check "$RUN/baseline/deepin.txt" >"$LOG.check" 2>&1
     else
         python3 "$OSTREE_TOOL" boot-check "$RUN/baseline/deployments.txt" >"$LOG.check" 2>&1
     fi
@@ -428,6 +534,16 @@ elif is_sysupdate; then
     hold_updates
     check "no updater ran since this boot (systemd-sysupdate's update and reboot units)" updaters_quiet
     check "no update or firmware flash is at work (bs1-sysupdate busy)" python3 "$SYSUPDATE_TOOL" busy
+elif is_deepin; then
+    # Its cleanup job first, to its end, as before the backup: it clears a
+    # merge's leftovers away and could make a new deployment, which the
+    # comparison below would then show.  Then the hold.
+    check "deepin's rollback wasn't confirmed after the restore" deepin_stays
+    [[ -z $DEEPIN_WHY ]] || say "$DEEPIN_WHY"
+    say "waiting for deepin's cleanup job, 5 min after the boot"
+    check "deepin's cleanup job ran in this boot and is done" deepin_settle
+    check "no package or deployment job is at work (bs1-deepin busy)" python3 "$DEEPIN_TOOL" busy
+    hold_updates
 fi
 # The backup's own name, even where the testbed has been renamed since; a run
 # from before phase 1 recorded it: any name the testbed has had.
@@ -794,6 +910,30 @@ if is_sysupdate; then
     cat "$O/boot-check.txt" >>"$LOG"
     check "this boot is the baseline's default slot, as bs1-sysupdate boot-check sees it (sysupdate/boot-check.txt): its usrhash, /usr partition, UKI and its bytes, the command line" \
         test "$rc" = 0 -a "$(head -n 1 "$O/boot-check.txt")" = "booted: the default slot $(sed -n 's/^booted //p' "$B/sysupdate.txt" 2>/dev/null)"
+fi
+
+if is_deepin; then
+    step "deepin's deployments, /boot and LUKS2 header, against the baseline's"
+    B=$RUN/baseline O=$ATTEMPT/deepin
+    mkdir -p "$O"
+    check "the baseline has its deepin record (deepin.txt)" test -s "$B/deepin.txt"
+    if python3 "$DEEPIN_TOOL" record "$TREE" >"$O/deepin.txt" 2>>"$LOG"; then
+        python3 "$DEEPIN_TOOL" compare "$B/deepin.txt" "$O/deepin.txt" >"$O/compare.txt" 2>&1
+        rc=$?
+        tee -a "$LOG" <"$O/compare.txt"
+        # Its own lines say which; a crash before any counts as one.
+        n=$(grep -c '^  FAIL' "$O/compare.txt")
+        [[ $rc -eq 0 ]] || fails=$((fails + (n > 0 ? n : 1)))
+    else
+        check "bs1-deepin record works on the restored system" false
+    fi
+    check "ostree fsck passes on the three repositories (deepin/fsck.txt)" sh -c "python3 '$DEEPIN_TOOL' fsck >'$O/fsck.txt' 2>&1"
+    drop_tree
+    python3 "$DEEPIN_TOOL" boot-check "$B/deepin.txt" >"$O/boot-check.txt" 2>&1
+    rc=$?
+    cat "$O/boot-check.txt" >>"$LOG"
+    check "this boot is the baseline's default deployment, as bs1-deepin boot-check sees it (deepin/boot-check.txt): its layers, kernel, initrd and command line" \
+        test "$rc" = 0 -a "$(head -n 1 "$O/boot-check.txt")" = "booted: the default deployment $(sed -n 's/^booted //p' "$B/deepin.txt" 2>/dev/null)"
 fi
 
 if [[ $fails -eq 0 ]]; then r=PASS; else r="FAIL: $fails checks"; fi

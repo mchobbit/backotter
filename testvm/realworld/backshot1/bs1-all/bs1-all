@@ -1564,7 +1564,8 @@ def controller_check(doc, lanes, queues, awake=True):
     if awake:
         notes.append(f"keep-awake: {keep_awake('bs1-all check')[1]}")
     # Names this controller must resolve (a lookup only, no connection; never a testbed's): chopin.local,
-    # bs1-import-library's default --source and the REST probe's hop, and, when a bootstrap row wants
+    # the REST probe's hop (bs1-import-library's default --source is Bigfoot's copy of mybig512, local
+    # on Bigfoot, and Bigfoot is never looked up), and, when a bootstrap row wants
     # inputs, hosts.json's enabled hosts that lookup asks in order (any one that resolves will do).
     hint = ("libnss-mdns with avahi for .local names, or an ssh_config Host entry with its HostName"
             if platform().startswith("linux") else "an ssh_config Host entry with its HostName")
@@ -1579,8 +1580,7 @@ def controller_check(doc, lanes, queues, awake=True):
     names += [n for n in farm if n not in names]
     got = resolve_names(names)
     if got["chopin.local"]:
-        missing.append(f"name: chopin.local {got['chopin.local']}: the import's --source and the REST probe "
-                       f"go through it ({hint})")
+        missing.append(f"name: chopin.local {got['chopin.local']}: the REST probe goes through it ({hint})")
     if farm:
         bad = [n for n in farm if got[n]]
         if len(bad) == len(farm):

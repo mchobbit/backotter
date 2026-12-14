@@ -1,33 +1,43 @@
 #!/usr/bin/env python3
 """BackShot1All (docs/design/bs1-all.md, "e. bs1-import-library"): the library
-runs' repositories, copied from mybig512's copy on a farm host into
-BackShot1's REST store, and each run's record made on this controller, so
-every lane restores them over the network.
+runs' repositories, copied from mybig512's copy on Bigfoot into BackShot1's
+REST store, and each run's record made on this controller, so every lane
+restores them over the network.
 
-    bs1-import-library [--rows FILE] [--only ROW|RUN...] [--source HOST:DIR]
+    bs1-import-library [--rows FILE] [--only ROW|RUN...] [--source [HOST:]DIR]
                        [--rest URL] [--rest-password FILE] [--sudo auto|yes|no]
                        [--check none|structure|read-data] [--rustic PATH] [--dry-run]
 
 Which runs: rows.json's rows of kind library with import copy (--only: those
 named, by row id or run).  The copy goes through the REST protocol from the
-source host (only Chopin talks to Bigfoot; the store's rest/ tree isn't m's
-to write), by rest-upload, which this sends on ssh's standard input with the
-REST login's password after it: nothing is written on the source host, and
-the password is in no argument.  The repository arrives byte for byte (same
-config, keys and packs: the same password and snapshot ids).
+source host (the store's rest/ tree is restic-rest-server's, not m's to
+write), by rest-upload, which this sends on the standard input of the
+command run there with the REST login's password after it: nothing is
+written on the source host, and the password is in no argument.  The
+repository arrives byte for byte (same config, keys and packs: the same
+password and snapshot ids).
 
-The source by default is mybig512 itself, mounted read-only on Chopin
-(m@chopin.local:/mnt/mybig512/backshot1).  Its keys/ (0700) and every
-runs/RUN/repo-password (0600) are root's, so --sudo auto (the default) runs
-rest-upload, and the passphrase's read, under `sudo -n` on the source host
-when the first inspect (as the ssh user) finds a file it can't read and
-`sudo -n true` works there; --sudo yes: always, no: never (the runs it
-can't read fail at the source's checks).  sudo there only reads.
+The source by default is mybig512's copy on Bigfoot
+(m@bigfoot.local:/media/DantePool/backotter-backshots/mybig512-20261213/tree/backshot1,
+rsync -aHXS of the whole drive, taken 2026-12-13; the drive itself left the
+farm 2026-12-14).  The source host runs the commands over ssh; a source on
+this machine (HOST this machine's own name, or localhost, with no user or
+this user; or a bare /DIR) runs them here with sh -c, no ssh: Bigfoot, which
+holds the copy, has no ssh to itself.  The copy keeps mybig512's owners: its
+keys/ (0700) and every runs/RUN/repo-password (0600) are root's, so --sudo
+auto (the default) runs rest-upload, and the passphrase's read, under
+`sudo -n` on the source host when the first inspect (as the ssh user) finds
+a file it can't read and `sudo -n true` works there; --sudo yes: always,
+no: never (the runs it can't read fail at the source's checks).  sudo there
+only reads.  --rustic (the check's rustic-bko on the source host) by
+default is ~/backotter-work/bko-bin/linux/rustic-bko, or linux-arm64/ when
+the source host is arm64 (Bigfoot).
 
-The controller may be any machine with ssh to the source: Bigfoot
-(linux-og, BackShot1All's controller since 2026-12-14) or the Mac.  On
-Bigfoot the copy still goes Chopin -> Bigfoot's REST server over HTTP; the
-records and the passphrase land in Bigfoot's own BS1_RUNS_DIR and BS1_KEYS.
+So the import runs on Bigfoot (linux-og, BackShot1All's controller since
+2026-12-14, and the REST server's host): the copy goes from the dataset to
+the REST server on the same machine over HTTP, and the records and the
+passphrase land in Bigfoot's own BS1_RUNS_DIR and BS1_KEYS.  From another
+controller it would ssh to Bigfoot, which CLAUDE.md leaves to Chopin.
 
 Per run, a failure refusing that run only:
   1. the source's checks (rest-upload inspect);
@@ -60,12 +70,14 @@ the store can't be reached, or the source dir is missing.
 
 import argparse
 import fcntl
+import getpass
 import hashlib
 import json
 import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
@@ -76,8 +88,11 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 BS1 = os.path.dirname(HERE)
 RUN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 REST_RE = re.compile(r"^rest:https?://[^/@:]+@[^/@\s]+/\S*[^/\s]$")
-DEFAULT_SOURCE = "m@chopin.local:/mnt/mybig512/backshot1"
+DEFAULT_SOURCE = "m@bigfoot.local:/media/DantePool/backotter-backshots/mybig512-20261213/tree/backshot1"
+# The check's rustic-bko on the source host, by its machine (rest-upload inspect's "machine").
 DEFAULT_RUSTIC = "~/backotter-work/bko-bin/linux/rustic-bko"
+RUSTIC_BY_MACHINE = {"aarch64": "~/backotter-work/bko-bin/linux-arm64/rustic-bko",
+                     "arm64": "~/backotter-work/bko-bin/linux-arm64/rustic-bko"}
 CHECKS = ("none", "structure", "read-data")
 SUDO = ("auto", "yes", "no")
 LEFT_OUT = "backshot1-left-out"
@@ -123,19 +138,38 @@ def conf_value(path, name):
     return None
 
 
+def this_host(host):
+    """Whether HOST (ssh's [USER@]NAME) is this machine as this user: NAME localhost, or this machine's
+    name (its first label, case aside: bigfoot.local on bigfoot), and USER absent or this user."""
+    user, at, name = host.rpartition("@")
+    if at and user != getpass.getuser():
+        return False
+    short = name.split(".")[0].lower()
+    return name.lower() in ("localhost", "127.0.0.1", "::1") or \
+        short == socket.gethostname().split(".")[0].lower()
+
+
 class Source:
-    """The source host and directory, and rest-upload run there over ssh."""
+    """The source host and directory, and rest-upload run there: over ssh, or here with sh -c when
+    the source is this machine."""
 
     def __init__(self, spec):
-        host, sep, d = spec.partition(":")
+        if spec.startswith("/"):
+            host, sep, d = "localhost", ":", spec
+        else:
+            host, sep, d = spec.partition(":")
         if not sep or not host or not d.startswith("/") or host.startswith("-"):
-            raise Usage("--source is HOST:/ABSOLUTE/DIR, not %s" % spec)
+            raise Usage("--source is HOST:/ABSOLUTE/DIR or /ABSOLUTE/DIR, not %s" % spec)
         self.host, self.dir = host, d.rstrip("/") or "/"
+        self.local = this_host(host)
         self.sudo = False       # rest-upload and cat under `sudo -n` there
         with open(os.path.join(HERE, "rest-upload"), "rb") as f:
             self.script = f.read()
 
     def argv(self, cmd):
+        if self.local:
+            # Here, as ssh's login shell would run it there: "$HOME" expanded before any sudo.
+            return ["sh", "-c", cmd]
         return [os.environ.get("BS1IMPORT_SSH", "ssh"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
                 "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=10", self.host, cmd]
 
@@ -320,6 +354,7 @@ class Importer:
             raise Usage("BS1_SAVE_LIMIT is MiB, not \"%s\"" % self.limit)
         self.pw = None
         self.kp_state = None
+        self.rustic = a.rustic
         if a.sudo == "yes":
             self.src.sudo = True
         try:
@@ -481,7 +516,7 @@ class Importer:
             chk = {"check": meta["check"], "ok": True, "snapshots": meta.get("snapshots", [])}
             say("%s: nothing sent, and its record says it passed check %s: not checked again" % (run, meta["check"]))
         else:
-            st, chk = self.src.call("check", self.src.dir, run, self.rest, self.a.rustic, self.a.check, pw=self.pw)
+            st, chk = self.src.call("check", self.src.dir, run, self.rest, self.rustic, self.a.check, pw=self.pw)
             if st != 0 or not chk or not chk.get("ok"):
                 raise RunFailed("check", (chk or {}).get("detail") or (chk or {}).get("error") or "exit %d" % st)
         rec = self.make_record(row, serial, up, chk)
@@ -524,6 +559,7 @@ class Importer:
                 say("some of the source's files aren't readable by %s on %s, and sudo -n is refused there: "
                     "those runs fail" % (got.get("user", "the ssh user"), self.src.host))
         self.kp_state = got.get("disk_passphrase")
+        self.rustic = self.a.rustic or RUSTIC_BY_MACHINE.get(got.get("machine"), DEFAULT_RUSTIC)
         infos = {i["run"]: i for i in got.get("runs", [])}
         # The store.
         store = "not read: no %s" % self.a.rest_password
@@ -613,7 +649,8 @@ def main(argv):
     ap.add_argument("--rest-password", default=None)
     ap.add_argument("--check", choices=CHECKS, default="structure")
     ap.add_argument("--sudo", choices=SUDO, default="auto")
-    ap.add_argument("--rustic", default=DEFAULT_RUSTIC)
+    ap.add_argument("--rustic", default=None, help="default: %s, or %s on an arm64 source host"
+                    % (DEFAULT_RUSTIC, RUSTIC_BY_MACHINE["aarch64"]))
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
     keys = os.environ.get("BS1_KEYS") or os.path.expanduser("~/.ssh/backshot1")

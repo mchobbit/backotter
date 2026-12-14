@@ -109,8 +109,15 @@ impl Redactor {
             out.push(b[i]);
             i += 1;
         }
-        String::from_utf8(out)
-            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+        let out = String::from_utf8(out)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        // Nor a repository URL's password, --no-redact or not (ext-audit
+        // 006): after the substitutions, so a repository learned whole as
+        // a secret still gets its pseudonym.
+        match crate::load::plan::text_repo_redacted(&out) {
+            std::borrow::Cow::Borrowed(_) => out,
+            std::borrow::Cow::Owned(r) => r,
+        }
     }
 
     /// Pseudonyms back to the originals: for checking, never for the bundle.

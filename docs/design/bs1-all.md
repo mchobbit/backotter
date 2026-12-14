@@ -65,13 +65,19 @@ Decided 2026-12-14 (decision 5). What it means:
   CLAUDE.md "Two controllers") and runs from that head. First
   `bs1-import-library` (dry run, then the copy), then `bs1-all check`,
   `dry-run` and `start`.
-- **The import from Bigfoot:** `--source m@chopin.local:/mnt/mybig512/backshot1`
-  (the default since 2026-12-14: mybig512 is mounted read-only on Chopin).
-  Bigfoot sshes to Chopin; `rest-upload` there sends the copy to Bigfoot's
-  REST server over HTTP (192.168.68.197:8432), as from any controller;
-  records and `mybig512-disk-passphrase` land on Bigfoot. mybig512's
-  `keys/` (0700) and every `runs/RUN/repo-password` (0600) are root's, so
-  the import reads them through `sudo -n` on Chopin (`--sudo auto`).
+- **The import from Bigfoot:** `--source
+  m@bigfoot.local:/media/DantePool/backotter-backshots/mybig512-20261213/tree/backshot1`,
+  the default since mybig512 left Chopin (2026-12-14): its copy on Bigfoot
+  (`rsync -aHXS` of the whole drive, checksums compared). Bigfoot is that
+  host itself, so the import runs `rest-upload` there with `sh -c`, no ssh
+  (Bigfoot has none to itself), and it sends the copy to Bigfoot's REST
+  server over HTTP (192.168.68.197:8432); records and
+  `mybig512-disk-passphrase` land on Bigfoot. The copy keeps the drive's
+  owners: `keys/` (0700) and every `runs/RUN/repo-password` (0600) are
+  root's, so the import reads them through `sudo -n` on Bigfoot (`--sudo
+  auto`). Until then the default was the drive itself, mounted read-only on
+  Chopin (`m@chopin.local:/mnt/mybig512/backshot1`), Bigfoot sshing to
+  Chopin.
 - **No farm claim.** BackShot1All uses no farm host (only Chopin's mount of
   mybig512 for the import, read-only, and a bootstrap input's read), so it
   takes no farm claim. But it leans on Bigfoot's link and REST server: while
@@ -107,15 +113,15 @@ Decided 2026-12-14 (decision 5). What it means:
 
 Show that today's `bko-holt` and `rustic-bko` (one build of each, staged on
 all three drives) do a full bare-metal round trip on real machines for every
-row of `testvm/realworld/backshot1/bs1-all/rows.json`: 46 library rows and 11
-bootstrap rows, 13 more set aside (rows.json `waiting`, below).
+row of `testvm/realworld/backshot1/bs1-all/rows.json`: 47 library rows and 11
+bootstrap rows, 12 more set aside (rows.json `waiting`, below).
 
 ## Testbeds and lanes
 
 | Lane | conf | Disk | Limits that steer rows | Rows (est. min) |
 |---|---|---|---|---|
 | a100 | `a100.conf` | Samsung 512 GB `S7XMNF0Y787118` | Secure Boot off (since 2026-12-01); its own runs from mybig512 | 35 library (955) |
-| x13 | `x13.conf` | Micron 256 GB `214532A60C34` | 256 GB disk; stick in a laptop port, never a hub; USB Ethernet only | 10 library, 2 bootstrap (441) |
+| x13 | `x13.conf` | Micron 256 GB `214532A60C34` | 256 GB disk; stick in a laptop port, never a hub; USB Ethernet only | 11 library, 2 bootstrap (513) |
 | g3 | `g3.conf` | TWSC 512 GB SATA `TTSMA259LX00914` | the stick's switch (README, "g3's switch"); full runs so far: TUXEDO, ZimaOS, CentOS | 1 library, 9 bootstrap (575) |
 
 The minutes are rows.json's `est_min` summed. A library row's figure is the
@@ -194,7 +200,8 @@ Per row, rows.json's `unlock` says which way:
   doesn't matter; it stays the testbed's own. Ubuntu 26.10's row adopts after A
   (Q8), so its B is hands-free on the testbed's own label.
 - `drive`: a run or install adopted to this testbed's own drive (KaOS has
-  none, TUXEDO on g3 does, every bootstrap after its adopt).
+  none, TUXEDO on g3 and deepin on the x13 do, every bootstrap after its
+  adopt).
 - `none`: no LUKS.
 
 Family G (Guix) is the one row that reads the key at GRUB as well; if GRUB
@@ -264,15 +271,15 @@ one exception (NEED-PASSPHRASE). Anything else a person must do, an input the
 farm doesn't have, support that isn't on main, or hardware only another
 testbed has sets it aside with `waiting`:
 
-- 9 are covered by a library row (no reinstall): gentoo (two runs), guix,
-  kaos, mageia, neon, pika, slackware, tuxedo, void-zbm.
+- 10 are covered by a library row (no reinstall): deepin, gentoo (two runs),
+  guix, kaos, mageia, neon, pika, slackware, tuxedo, void-zbm.
 - 11 are bootstrap rows: alma, anduinos, centos, easyos, kubuntu, nobara, pclinuxos,
   pearos, peppermint, puppy, ultramarine. Six of them have a passing library
   run (Kubuntu, EasyOS, Puppy, pearOS, AlmaLinux, Peppermint), but on
   mybig512 alone: they are newer than the 2026-12-06 copy. If that later
   part of mybig512 is copied too, each can become a library row (Open
   points).
-- 13 wait: deepin, linuxlite, lubuntu, mocaccino, openmandriva,
+- 12 wait: linuxlite, lubuntu, mocaccino, openmandriva,
   parrot, q4os, sparky, xubuntu and zimaos have their support on an OS
   branch not merged into main; rhel needs bko-holt support, a rehearsal and
   the user's DVD; steamos's first boot (the OOBE) and update step need a
@@ -292,7 +299,7 @@ verify; verify's own checks, the unlock check among them, aren't repeated):
 | `selinux` | Enforcing where the baseline was, and no AVC denial this boot |
 | `plan-fresh` | (B) the attempt's `plan.txt`: the partition stage runs, nothing to release |
 | `plan-rlm` | (B, Rocky) as `plan-fresh`, but releasing VG `rlm` is allowed |
-| `check-boot` | `bs1-verify --boot RUN` passes (ostree's default deployment, ABRoot's root) |
+| `check-boot` | `bs1-verify --boot RUN` passes (ostree's or deepin's default deployment, ABRoot's root) |
 | `deployments` | `rpm-ostree status` lists the baseline's deployments |
 | `pve` | `proxmox-boot-tool status` lists the ESP; pve-cluster and pveproxy active; `/etc/pve` mounted; root's `authorized_keys` link resolves |
 | `zbm-bes` | both boot environments there; `/etc/hostid` the baseline's |
@@ -325,8 +332,9 @@ layouts, then the rest; and ends on a row that needs nobody.
   need a person), as its GRUB may ask for the passphrase (rows.json).
 - **x13:** Vanilla OS (typed once per restored boot, steps mode), KaOS (the
   same), Kubuntu (typed at its first boot only), pearOS (typed at every
-  boot); then NixOS LUKS, Debian 13, CachyOS ZFS, Fedora 44, Ubuntu 24.04,
-  Zorin, BigLinux; Alpine ext4 last.
+  boot); then deepin (its own run, drive unlock; its rollback entry, typed
+  and then a question to leave alone, isn't booted), NixOS LUKS, Debian 13,
+  CachyOS ZFS, Fedora 44, Ubuntu 24.04, Zorin, BigLinux; Alpine ext4 last.
 - **g3:** AlmaLinux, CentOS, Ultramarine, Nobara (each typed at its first boot
   only), Peppermint (every boot); then TUXEDO (its own run, drive unlock),
   AnduinOS, PCLinuxOS, EasyOS, Puppy.
@@ -363,8 +371,8 @@ Then, in order:
 
 0. **Read-only checks and the tools** (the session, no wipe):
    - each lane: `backshot1 --on LANE where`, `drive-info`, `entries` (the
-     baseline count), `list` (KaOS's run on the x13's drive, TUXEDO's on
-     g3's);
+     baseline count), `list` (KaOS's and deepin's runs on the x13's drive,
+     TUXEDO's on g3's);
    - the tools: HoltTest2's static build of main's head and the promoted
      rustic-bko, into `~/backotter-work/bs1all/tools-STAMP/` with
      `SHA256SUMS` (`bs1-all start --tools DIR` takes it);
@@ -576,6 +584,13 @@ mybig512 conf). New and changed:
   if the partition, format or restore stage reports "done already" (the
   `# ---- STAGE: done already` lines the boot stage's check reads; the
   engineer confirms the exact markers from load's output).
+- Over a restore from earlier in the same boot of the stick whose LUKS2
+  headers the backup kept (deepin, GNOME OS, Ubuntu Core), load's plan
+  refuses, and bs1-restore runs `--only partition --commit` by itself first
+  (holt-json.md, `remake_after_restore`). With `--load-wipes` that run is
+  the wipe: its dry run (`plan-erase.txt`, not a `plan.json`) has to show
+  the partition stage, load's log has to show the disk zeroed after it, and
+  "partition: done already" is then right for the run that follows.
 - The attempt directory gets a file `load-wipes`, and the log says "the
   script's release and wipe skipped: bko-holt load --erase does them".
 - **In every mode**, `--plan-only` included, after the `bko-holt --version`
@@ -732,16 +747,20 @@ client reaches the store, from the source host (Chopin, the one host that
 talks to Bigfoot). The repository arrives byte for byte (same config, keys,
 packs, so the same password and snapshot IDs), owned by the server.
 
-    bs1-import-library [--rows FILE] [--only ROW|RUN...] [--source HOST:DIR]
+    bs1-import-library [--rows FILE] [--only ROW|RUN...] [--source [HOST:]DIR]
                        [--rest URL] [--rest-password FILE] [--sudo auto|yes|no]
                        [--check none|structure|read-data] [--rustic PATH] [--dry-run]
 
 - Defaults: `--rows` this directory's rows.json; `--source
-  m@chopin.local:/mnt/mybig512/backshot1` (mybig512 itself, mounted
-  read-only on Chopin; DIR holds `runs/` and `keys/`); `--rest` the
-  `BACKUP_REPO` of `a100.conf`; `--rest-password
+  m@bigfoot.local:/media/DantePool/backotter-backshots/mybig512-20261213/tree/backshot1`
+  (mybig512's copy on Bigfoot; DIR holds `runs/` and `keys/`; until
+  2026-12-14 `m@chopin.local:/mnt/mybig512/backshot1`, the drive itself); a
+  source on this machine (HOST its own name or `localhost`, no user or this
+  user, or a bare `/DIR`) is run here with `sh -c`, any other over ssh;
+  `--rest` the `BACKUP_REPO` of `a100.conf`; `--rest-password
   ~/.ssh/backshot1/rest-password`; `--check structure`; `--rustic
-  ~/backotter-work/bko-bin/linux/rustic-bko` on the source host (`~` the ssh
+  ~/backotter-work/bko-bin/linux/rustic-bko` on the source host, or
+  `linux-arm64/` when `inspect` says it is arm64 (Bigfoot) (`~` the ssh
   user's, also under sudo); `--sudo auto`.
 - **sudo on the source host.** mybig512's `keys/` (0700) and every
   `runs/RUN/repo-password` (0600) are root's, which m can't read (the first
@@ -895,11 +914,15 @@ unattended stretch, now per lane.
 ## Open points
 
 - **The mybig512 copy isn't where Decision 3 said** (`/bkoscratch/mybig512-20261206`
-  is not on Chopin). Settled 2026-12-14: mybig512 itself is mounted
-  read-only (`ro,norecovery`) at `chopin:/mnt/mybig512`, now the default
-  `--source`; the import reads it through `sudo -n` there and never writes
+  is not on Chopin). Settled 2026-12-14: mybig512 itself was mounted
+  read-only (`ro,norecovery`) at `chopin:/mnt/mybig512` and made the default
+  `--source`; the import read it through `sudo -n` there and never wrote
   it. The dry run from the Mac that day found all 44 copy rows' runs (142.8
-  GiB) and the passphrase.
+  GiB) and the passphrase. Later that day the drive left Chopin for good;
+  the default is now its copy on Bigfoot,
+  `/media/DantePool/backotter-backshots/mybig512-20261213/tree/backshot1`,
+  read there without ssh. A dry run on Bigfoot at 16:13Z found all 44 runs
+  already in the store (`store=same`) with their records.
 - **The rest of mybig512.** The drive itself holds 77 runs (2026-12-13),
   among them the later passes of Kubuntu, EasyOS, Puppy, pearOS, AlmaLinux
   and Peppermint; copied too, each can become a library row in place of its
@@ -909,8 +932,9 @@ unattended stretch, now per lane.
 - **Controller state.** The Mac has no `~/.ssh/backshot1/rest-password` and
   no `~/backotter-work/backshot1-runs/`: the REST runs so far were driven
   from Bigfoot, the controller now (decision 5); what it needs by hand is
-  in the README ("BackShot1All", "On Bigfoot"). KaOS's and TUXEDO's records come from their testbeds' drives
-  by `save-run`; if a stick was written anew since, they wait.
-- **OS branches** that still edit the old table (zimaos, deepin and others)
+  in the README ("BackShot1All", "On Bigfoot"). KaOS's, TUXEDO's and deepin's
+  records come from their testbeds' drives by `save-run`; if a stick was
+  written anew since, they wait.
+- **OS branches** that still edit the old table (zimaos and others)
   will conflict with this file at their merge: their row is rows.json's (drop
   the table hunk, clear the row's `waiting`).

@@ -4,8 +4,8 @@
 from 56719a7e, 2026-12-12, copland; see "Rehearsals 4 and 5"), and **the
 real run PASSES** on the testbed g3 (2026-12-14, run
 `centos-10-20261214-103720`; see "The run on g3"). The user chose g3 for it,
-not the A100 (2026-12-14); whether it counts as the gate's A100 run is still
-the user's word to give. Elsewhere, "the A100" or "the Thinkpad" is the
+not the A100 (2026-12-14); it counts as the
+gate's A100 run (user, 2026-12-14). Elsewhere, "the A100" or "the Thinkpad" is the
 machine planned until then. How it got
 there: the first QEMU rehearsal (2026-12-12,
 on copland) installed CentOS Stream 10 and booted it to GDM, but its second
@@ -1861,8 +1861,8 @@ gpt-auto's leftovers, and the RPM check under SELinux.
   `..` in sysfs is the controller) stays with the unit tests.
 - Secure Boot, which is off on g3 and refused by the bootstrap.
 - The dracut step's Gentoo and PCLinuxOS variants on a real restore.
-- The A100 itself. Whether g3 counts as the gate's A100 run is the user's
-  word.
+- The A100 itself. g3 counts as the gate's A100 run (user,
+  2026-12-14).
 - A picture on g3's monitor with `--keep-screen-on`.
 - A firmware that follows BootNext with the stick in: g3's doesn't.
 

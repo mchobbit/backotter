@@ -8,7 +8,7 @@ UPDATER_DAEMONS, SYSUPDATE_MASK).
 
 No root, no systemd: fakes for id, systemctl and systemd-run, whose units
 are files under T/u (loaded, active, masked), and BS1_HOLD_ROOT in front of
-/run."""
+/run and /proc/1."""
 
 import os
 import re
@@ -136,7 +136,8 @@ class Case(unittest.TestCase):
                   "activating", "deactivating", "reloading", "autorestart", "triggers", "done-after", "then-active"):
             (self.t / "u" / d).mkdir(parents=True)
         self.root = self.t / "root"
-        (self.root / "run/systemd/system").mkdir(parents=True)
+        (self.root / "run").mkdir(parents=True)
+        self.pid1("systemd")
         exe(self.t / "bin/id", '#!/bin/sh\n[ "$1" = -u ] || exit 9\ncat "$T/uid"\n')
         (self.t / "uid").write_text("0\n")
         exe(self.t / "bin/systemctl", SYSTEMCTL)
@@ -144,6 +145,14 @@ class Case(unittest.TestCase):
         exe(self.t / "bin/sleep", SLEEP_BIN)
         for u in SLEEP:
             self.unit(u)
+
+    def pid1(self, comm, exe=None):
+        p = self.root / "proc/1"
+        shutil.rmtree(p, True)
+        p.mkdir(parents=True)
+        (p / "comm").write_text(comm + "\n")
+        if exe:
+            (p / "exe").symlink_to(exe)
 
     def unit(self, name, *states):
         (self.t / "u/loaded" / name).touch()
@@ -167,7 +176,7 @@ class Case(unittest.TestCase):
         return sorted(p.name for p in (self.t / "u" / kind).iterdir())
 
     def files(self):
-        return sorted(str(p.relative_to(self.root)) for p in self.root.rglob("*") if p.is_file())
+        return sorted(str(p.relative_to(self.root)) for p in (self.root / "run").rglob("*") if p.is_file())
 
 
 class Hold(Case):
@@ -185,12 +194,22 @@ class Hold(Case):
             self.assertEqual((r.returncode, log), (3, []))
 
     def test_no_systemd(self):
-        shutil.rmtree(self.root / "run/systemd")
-        for w in ("on", "off", "status"):
-            with self.subTest(w=w):
-                r, log = self.go(w)
-                self.assertEqual((r.returncode, r.stdout, log), (0, "HOLD=none\n", []))
+        # KaOS's dinit, started as /sbin/init, makes /run/systemd/system.
+        (self.root / "run/systemd/system").mkdir(parents=True)
+        for pid1 in (("runit",), ("init",), ("init", "/usr/bin/dinit"), ("init", "/usr/bin/dinit (deleted)")):
+            self.pid1(*pid1)
+            for w in ("on", "off", "status"):
+                with self.subTest(pid1=pid1, w=w):
+                    r, log = self.go(w)
+                    self.assertEqual((r.returncode, r.stdout, log), (0, "HOLD=none\n", []))
         self.assertEqual(self.files(), [])
+
+    def test_systemd_started_as_init(self):
+        for exe1 in ("/usr/lib/systemd/systemd", "/usr/lib/systemd/systemd (deleted)"):
+            with self.subTest(exe1=exe1):
+                self.pid1("init", exe1)
+                r, _ = self.go("status")
+                self.assertEqual((r.returncode, r.stdout), (1, "HOLD=off\n"))
 
     def test_on(self):
         self.unit("apt-daily.timer", "active")

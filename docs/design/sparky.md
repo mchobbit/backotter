@@ -828,9 +828,29 @@ fsmeta/judge comparison.
       - no fallback: plain `grub-install`, which writes one;
       - `--removable`: the user asked for it, `debian_grub_removable()`.
 
+      `EFI/<id>`, where GRUB is written, can itself be the other
+      system's: Ubuntu started from Debian's GRUB menu (`BootCurrent` is
+      Debian's entry), or elementary beside Debian with no entry and
+      Debian's fallback (S4 below). So whose the fallback is goes by
+      `own_efi_dir()`: `<id>` when it is one of this system's names
+      (Calamares's label, the os-release ID, `GRUB_DISTRIBUTOR`'s first
+      word, `ubuntu` for Mint and elementary), else the directory of one
+      of those names, when the ESP has it with a shim or GRUB; else
+      `<id>`. Debian's fallback is then kept there too, and Ubuntu's own
+      is still renewed. **GRUB still goes to `EFI/debian`**, over Debian's
+      loader in it, which the plan says in a note when the fallback is
+      kept; which directory is picked is S4, the user's. The cost: a
+      system in a directory of a name of its own (`--bootloader-id=foo`),
+      beside another Ubuntu's `EFI/ubuntu` with another shim, has its own
+      fallback taken for another's: left as restored, and the note.
+
       The note and the `--reformat` problem above are Debian's, word for
       word ("not renewed"), also here; with a boot entry there is neither,
       and the step's own comment in the plan says what is kept and why.
+      With a boot entry and `--no-nvram` a note says that no entry is
+      made and the fallback is the other system's, so the firmware does
+      not start this one by itself (before the change Ubuntu's loader was
+      there).
       The pure-removable note below is not given for a fallback that
       Ubuntu's 2.12 or later writes (`grub_install_writes_fallback()`).
       2.12's default was seen (docs/design/tuxedo.md); 2.14's is assumed
@@ -897,6 +917,9 @@ fsmeta/judge comparison.
       change) and match it, the first word first, as the ID is; or (b)
       prefer `EFI/ubuntu` when the source's GRUB package version
       contains `ubuntu` (Ubuntu's builds carry it, Debian's do not).
+      The same wrong directory comes with entries, when the source was
+      started from the other system's GRUB menu: `BootCurrent` goes
+      before the system's own entry.
     Tests: the scenarios `sparky_no_nvram` (no longer ignored),
     `sparky_no_nvram_unnamed_dir` (step 5 on the dump's own `same_as`:
     `GRUB_DISTRIBUTOR` by `lsb_release`, the installer's directory

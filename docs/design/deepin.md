@@ -596,9 +596,11 @@ stage, or after it. Without the stage, load's generic path finds Roota's raw
    machine's key (TPM2, FIDO2, clevis, a recovery key). `usec-full-crypt` is
    the exception: the installer imports it for the slot of the passphrase typed
    into it, and that passphrase opens the slot with or without the token. Only
-   deepin's token may name the slot and only one such slot may be there, and a
-   slot that no token names goes first; else the old rule stands, and the plan
-   says so (`luks_passphrase_keyslot`). The volume key, the salts and the token
+   deepin's token may name the slot and only one such slot may be there; it
+   then goes before a slot that no token names, such as a key file's the owner
+   added, which may be far cheaper. Else the old rule stands: the first slot
+   that no token names, or with none cryptsetup's default, and the plan says so
+   (`luks_passphrase_keyslot`). The volume key, the salts and the token
    still come back only with the kept header.
 4. **Boot stage**: regenerates nothing. It checks the marker
    (`persistent/ostree/data/status.list`), `/boot/boot`, every kernel and

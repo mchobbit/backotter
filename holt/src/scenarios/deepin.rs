@@ -1219,6 +1219,7 @@ fn deepin_new_container_kdf() {
             .map(str::to_string)
     };
     let two = [("0", 1000), ("1", 5_882_614)];
+    let three = [("0", 1000), ("1", 1000), ("2", 1000)];
     for (want, keyslots, tokens) in [
         // A TPM's slot beside deepin's: never its cost, whichever is first.
         (
@@ -1226,8 +1227,16 @@ fn deepin_new_container_kdf() {
             &two[..],
             &[("systemd-tpm2", &["0"][..]), (t, &["1"])][..],
         ),
-        // A slot no token names comes first, as on every other system.
-        (Some("1"), &two, &[(t, &["0"])]),
+        // A slot deepin's owner added (a key file's, say, at 1000
+        // iterations) never goes before the typed passphrase's.
+        (Some("0"), &two, &[(t, &["0"])]),
+        (Some("1"), &two, &[(t, &["1"])]),
+        // With deepin's slot another token's too, or two of deepin's, the
+        // slot no token names; so without deepin's token, as ever.
+        (Some("1"), &two, &[(t, &["0"]), ("systemd-tpm2", &["0"])]),
+        (Some("2"), &three, &[(t, &["0", "1"])]),
+        (Some("1"), &two, &[("systemd-tpm2", &["0"])]),
+        (Some("0"), &two, &[]),
         // The same slot in another token too, before or after deepin's.
         (None, &two[..1], &[(t, &["0"]), ("systemd-tpm2", &["0"])]),
         (None, &two[..1], &[("clevis", &["0"]), (t, &["0"])]),
@@ -1242,6 +1251,16 @@ fn deepin_new_container_kdf() {
     ] {
         let c = content(keyslots, tokens);
         assert_eq!(slot(&c).as_deref(), want, "{keyslots:?} {tokens:?}");
+    }
+    // The plan of a deepin with a key file's cheap slot added, before or
+    // after the typed passphrase's: the source's own cost all the same.
+    for (keyslots, typed) in [
+        ([("0", 5_882_614), ("1", 1000)], "0"),
+        ([("0", 1000), ("1", 5_882_614)], "1"),
+    ] {
+        let mut added = v.clone();
+        *added.at_mut(&part).unwrap() = content(&keyslots, &[(t, &[typed])]);
+        assert_eq!(format(&added), (source.clone(), false));
     }
     // Without one, cryptsetup's own, and the plan says so.
     let mut bound = v.clone();

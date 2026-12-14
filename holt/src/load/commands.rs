@@ -3164,13 +3164,15 @@ impl Builder<'_> {
         } else {
             let seg = c.at(&["segments", "0"]).cloned().unwrap_or(Value::Null);
             // The PBKDF the new passphrase's keyslot takes: the first source
-            // keyslot no token names.  A token's (systemd-cryptenroll's
-            // TPM2, FIDO2 or recovery key: Aeon's two) has its minimal PBKDF
+            // keyslot no token names (deepin: below).  A token's
+            // (systemd-cryptenroll's TPM2, FIDO2 or recovery key: Aeon's
+            // two) has its minimal PBKDF
             // (PBKDF2, 1000 iterations), meant for a high-entropy key, which
             // on a typed passphrase would cost an attacker nothing; with no
             // other, cryptsetup's own (benchmarked) instead.  deepin's
             // usec-full-crypt token marks its typed passphrase's slot, so
-            // that slot's is copied (the user's decision, 2026-12-14).
+            // that slot's is copied, before any other's (the user's
+            // decision, 2026-12-14).
             let ks = luks_passphrase_keyslot(&c);
             if ks.is_null()
                 && c.get("keyslots")
@@ -10838,10 +10840,10 @@ pub(crate) enum OptionalData {
     Bytes(Vec<u8>),
 }
 
-/// The LUKS2 content C's first keyslot that no token names (a passphrase's
-/// or a key file's); else the only one that deepin's `TOKEN` alone names,
-/// its typed passphrase's; else Null: every one is a token's, or which is
-/// the passphrase's can't be told.
+/// The LUKS2 content C's only keyslot that deepin's `TOKEN` and no other
+/// token names, its typed passphrase's; else the first that no token names
+/// (a passphrase's or a key file's, which on deepin its owner added); else
+/// Null: every one is a token's, or which is the passphrase's can't be told.
 pub(crate) fn luks_passphrase_keyslot(c: &Value) -> Value {
     // (keyslot, the type of a token that names it)
     let bound: Vec<(String, Option<String>)> = c
@@ -10868,22 +10870,26 @@ pub(crate) fn luks_passphrase_keyslot(c: &Value) -> Value {
             .into_iter()
             .flatten()
     };
-    if let Some(free) =
-        slots().find(|k| s(k, "id").is_none_or(|id| !bound.iter().any(|(b, _)| *b == id)))
-    {
-        return free.clone();
-    }
-    let mut typed = slots().filter(|k| {
+    // The types of the tokens that name the keyslot K.
+    let named_by = |k: &Value| -> Vec<Option<&str>> {
         let id = s(k, "id");
         bound
             .iter()
             .filter(|(b, _)| Some(b) == id.as_ref())
-            .all(|(_, t)| t.as_deref() == Some(crate::deepin::TOKEN))
+            .map(|(_, t)| t.as_deref())
+            .collect()
+    };
+    let mut typed = slots().filter(|k| {
+        let by = named_by(k);
+        !by.is_empty() && by.iter().all(|t| *t == Some(crate::deepin::TOKEN))
     });
-    match (typed.next(), typed.next()) {
-        (Some(k), None) => k.clone(),
-        _ => Value::Null,
+    if let (Some(k), None) = (typed.next(), typed.next()) {
+        return k.clone();
     }
+    slots()
+        .find(|k| named_by(k).is_empty())
+        .cloned()
+        .unwrap_or(Value::Null)
 }
 
 /// The dumped entry E's optional data, from the tail of its load option

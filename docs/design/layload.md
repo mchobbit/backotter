@@ -1482,10 +1482,10 @@ The JSON records how each container was made but never a key.
 - LUKS: `cryptsetup luksFormat` with the recorded type (1 or 2), cipher, key
   size, sector size, data offset (`--offset`), header and keyslot area sizes,
   label, subsystem and UUID, and the KDF (argon2id, argon2i or pbkdf2) and
-  cost of the source's passphrase keyslot: the first that no token names, or
-  on deepin the one its own `usec-full-crypt` token names.  With none, a
-  token's slots being made for machine keys, the KDF is cryptsetup's default,
-  benchmarked on this machine.  The keys follow how the original system
+  cost of the source's passphrase keyslot: on deepin the one its own
+  `usec-full-crypt` token names, else the first that no token names.  With
+  none, a token's slots being made for machine keys, the KDF is cryptsetup's
+  default, benchmarked on this machine.  The keys follow how the original system
   unlocked itself (below).
 - Tokens (systemd-tpm2, systemd-fido2, clevis) can't be restored: they're
   bound to hardware or to keys the backup doesn't hold.  `plan` lists them,

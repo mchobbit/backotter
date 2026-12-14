@@ -414,8 +414,28 @@ if [[ $LOAD_WIPES == yes ]]; then
     # skip it or not, so load's --json plan says: will_erase, for the
     # internal disk (holt-json.md J19), false where the table is load's by
     # this boot's record.  Read-only, as the plan above.
-    "${LOAD[@]}" --json >"$ATTEMPT/plan.json" 2>>"$LOG"
+    # Under --json load takes a key file only as a private file in a private
+    # directory (its problem key_file_unsafe, check dir_mode): the run's
+    # repo-password sits in the run's directory, mode 755, and a drive whose
+    # filesystem has no modes shows them all as its mount says.  So the
+    # --json plan reads copies, mode 600 in a 700 directory in RUNDIR (a
+    # tmpfs), removed after it; the text plan and the restore keep the drive's.
+    priv=$(umask 077 && mkdir -p "$RUNDIR" && mktemp -d "$RUNDIR/load-keys.XXXXXX") || die "--load-wipes: no private directory for the --json plan's key files; nothing has been erased"
+    JLOAD=() n=0 next=
+    for w in "${LOAD[@]}"; do
+        case $next in
+        pw) n=$((n + 1)); (umask 077 && cp -- "$w" "$priv/$n") || { rm -rf -- "$priv"; die "--load-wipes: can't copy $w; nothing has been erased"; }
+            w=$priv/$n ;;
+        key) n=$((n + 1)); f=${w#*=}    # NAME=FILE, or FILE alone
+            (umask 077 && cp -- "$f" "$priv/$n") || { rm -rf -- "$priv"; die "--load-wipes: can't copy $f; nothing has been erased"; }
+            if [[ $w == *=* ]]; then w=${w%%=*}=$priv/$n; else w=$priv/$n; fi ;;
+        esac
+        case $w in --password-file) next=pw ;; --key-file) next=key ;; *) next= ;; esac
+        JLOAD+=("$w")
+    done
+    "${JLOAD[@]}" --json >"$ATTEMPT/plan.json" 2>>"$LOG"
     rc=$?
+    rm -rf -- "$priv"
     [[ $rc -eq 0 ]] || die "--load-wipes: load's --json plan failed (exit $rc, plan.json); nothing has been erased"
     awk '/^# ---- partition ----$/ { p = 1; next } /^# ---- / { p = 0 } p && !/^#/ && NF { f = 1 } END { exit !f }' "$ATTEMPT/plan.txt" ||
         die "--load-wipes: the plan has no partition stage to run (plan.txt); nothing has been erased"

@@ -862,7 +862,8 @@ RB_W = "backotter-work"
 class PromoteRescue(unittest.TestCase):
     """testvm/promote-bins.sh carries rescue-bin as it carries holt-bin: checked by a manifest,
     under the image locks, refused while a round holds the host; none on the source FAILS the set
-    (every image carries bko-rescue), the other sets still going; an unsealed source (no SHA256SUMS, or a bko-rescue without its
+    when --sets names it (every image carries bko-rescue; with no --sets it is said, not failed),
+    the other sets still going; an unsealed source (no SHA256SUMS, or a bko-rescue without its
     line) goes nowhere; an arm64 host gets linux-arm64/ alone."""
 
     def setUp(self):
@@ -911,6 +912,16 @@ class PromoteRescue(unittest.TestCase):
         self.assertIn("rescue-bin: FAILED: none on chopin (no PLATFORM/bko-rescue in chopin:backotter-work/rescue-bin), "
                       "and every image carries bko-rescue: fill it there first", r.stdout)
         self.assertIn("FAILED: rescue-bin@chopin", r.stdout)
+        self.assertIsNotNone(self.w.read("cage", f"{RB_W}/holt-bin/linux/bko-holt"))
+        self.assertFalse(os.path.exists(os.path.join(self.w.home("cage"), self.rb)))
+
+    def test_none_on_the_source_without_sets_is_said_not_failed(self):
+        # (a routine promotion with no --sets: its exit speaks for the sets that went)
+        shutil.rmtree(os.path.join(self.w.home("chopin"), self.rb))
+        r = self.pb("cage")
+        self.assertIn("rescue-bin: NOT PROMOTED: none on chopin", r.stdout)
+        self.assertNotIn("rescue-bin@chopin", r.stdout)
+        self.assertNotIn("rescue-bin: FAILED", r.stdout)
         self.assertIsNotNone(self.w.read("cage", f"{RB_W}/holt-bin/linux/bko-holt"))
         self.assertFalse(os.path.exists(os.path.join(self.w.home("cage"), self.rb)))
 

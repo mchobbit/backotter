@@ -243,7 +243,7 @@ def pin_bins(pdir, plat, want, work, idir=None):
         except OSError:
             got = None
         if got != sha:
-            if name != "bko-rescue":   # (optional until RT13: never stale)
+            if name != "bko-rescue":   # (never stale for it: no test runs bko-rescue from the pin)
                 stale[name] = stale_note(name, plat, src, got, sha, idir or "")
             elif os.path.lexists(pinned):
                 # (nor kept: an earlier image's bko-rescue, at another sha256, isn't this image's)

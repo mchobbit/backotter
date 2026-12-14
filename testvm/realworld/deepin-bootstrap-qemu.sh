@@ -24,7 +24,8 @@
 # names as themselves; no final newline, as BackShot1 keeps it).  The
 # firmware is OVMF's Secure Boot build with an empty store, so Secure Boot is
 # off but supported, as on the A100.  8 GiB of RAM, as the A100 has
-# (the installer sizes swap from it).  Four boots:
+# (the installer sizes swap from it).  The boots (PASSed up to "settled", and
+# "locked", in run 6; the others, from 2026-12-14, not run yet):
 #
 #   rescue  the stick, the blank disk and the drive: deepin-bootstrap.sh
 #           --luks, under umask 077 (as x13's caller had, whose install was
@@ -60,25 +61,60 @@
 #           bs1-luks has no deepin family yet, see the design note)
 #   settled the same again, typed: every check once more, and no failed unit
 #           at all.  This is the system a backup would see: the first boot
-#           wrote the initrds again, purged the installer and deployed
-#   locked  the same disk again, nothing typed: no SSH while QEMU runs for
+#           wrote the initrds again, purged the installer and deployed.  Then
+#           it waits for deepin-immutable-cleanup.service (5 minutes after
+#           the kernel's start) to have run and ended, as x13's second boot
+#           saw, and keeps the system's state (state-settled.log: the
+#           deployments, grub.cfg, every file of /boot)
+#   later   a third typed boot, the same checks: the state is the settled
+#           boot's, and still is once the cleanup job has run again (does a
+#           later boot make a new deployment by itself?)
+#
+# Then four experiments, "answers" to the design note's open questions (the
+# plan's item 12).  Each runs on its own copy of the disk (a qcow2 overlay on
+# it, which takes the writes) and of the NVRAM, so none sees another's
+# changes, and each says PASS or FAIL for itself at the end, whatever the
+# others did:
+#
+#   rollback  a typed boot, where `grub-reboot N` names the entry "Rollback to
+#           ..."; the typed boot of that entry (kernel and initrd of
+#           /boot/immutable/ID, ID's overlays, its own /var overlay), next_entry
+#           spent; then a typed boot with nothing chosen, which must be the
+#           default again with the state unchanged.  By grub-reboot since it is
+#           what deepin's own "admin rollback" runs: it writes next_entry into
+#           grubenv only, and GRUB (00_header's lines in grub.cfg) clears it as
+#           it reads it.  Not by the menu: deepin's GRUB draws it with gfxterm
+#           and has no serial terminal, so console-keys.py would see nothing,
+#           and keys sent blind into its 5 s would be a guess
+#   key     a typed boot, where BackShot1's keyscript (bs1-unlock-key, family
+#           D's files, written here by hand: bs1-adopt isn't asked) takes
+#           usec-askpass's place in crypttab, reading the key from the drive,
+#           and deepin's own update-initramfs (the wrapper) remakes the
+#           initrds; then a boot with the drive and nothing typed, which must
+#           answer on SSH by itself (if it doesn't, the passphrase is typed
+#           then, to see whether the prompt is there); then one without the
+#           drive, typed at the keyscript's own prompt
+#   token   a typed boot, where the LUKS2 token usec-full-crypt is removed;
+#           then a typed boot without it, as after a restore that made the
+#           LUKS volume anew
+#   locked  nothing typed, usec-askpass: no SSH while QEMU runs for
 #           the typed boots' time to SSH plus 2 minutes (at least 240 s), so
 #           the disk waits for its passphrase and the typed boots'
-#           unlock came from the typing (the screens show the prompt).  Last,
-#           as QEMU is killed there.
+#           unlock came from the typing (the screens show the prompt)
 #
-# The last two run whenever the first typed boot answered on SSH, whatever
+# All of those run whenever the first typed boot answered on SSH, whatever
 # its checks said.  Of each typed boot, facts-NAME.log has the facts read there
-# and journal-NAME.log its journal.  All that is read-only on the system.
+# and journal-NAME.log its journal; state-*.log the states compared.  Outside
+# the experiments' copies all that is read-only on the system.
+# EXPERIMENTS="rollback key" runs those only (default: all four; "" none).
 #
-# An install-and-boot rehearsal only: no backup, restore or verify.  A
-# BackShot1 rehearsal of deepin needs bko-holt's and BackShot1's deepin work
-# first (bko-holt dump refuses ID=deepin; bs1-backup's ostree preflight needs
-# rpm-ostree; backshot1 refuses attended and ostree cycles: the design note's
-# "What bko-holt and BackShot1 are missing").  No bs1-adopt either: it was
-# never tried on deepin.  Its ostree refusal is in pkg_install, which runs
-# only for a missing sshd, python3, findmnt/lsblk or avahi-daemon, so what it
-# does here is unknown (design note, item 10).
+# GUEST_OUT=DIR also makes DIR, a GUEST_DIR for BackShot1's own rehearsal
+# (backshot1/bs1-qemu.py; DIR's name is the guest's): a copy of the disk as
+# the "later" boot left it, its NVRAM, root's key, the passphrase.  Then:
+#
+#   bs1-qemu.py TEST_IMG DIR TOOLS_DIR WORK --luks-typed --luks-monitor --attended
+#
+# This script itself does no backup, restore or verify, and runs no bs1-adopt.
 #
 # DISK_DIR=DIR puts the NVMe disk's image in DIR (a cool disk) where a small
 # host's RAM disk can't hold it.  ADD_SSH_KEY=FILE is stick/add-ssh-key.sh,
@@ -90,13 +126,16 @@
 # on a host `testvm/pick-host --reserve 10 16` gives (estimates: QEMU's 8 GiB
 # and its overhead; in WORK_DIR the stick's copy and the fake mybig512
 # holding the 7 GiB ISO; the 80G qcow2, which the install grows by some 15
-# GiB, in DISK_DIR).  This script can't tell whether it runs under a
+# GiB, in DISK_DIR, with up to 5 GiB of the experiments' overlays, and
+# GUEST_OUT's copy, another 15 GiB, where it is).  Some 50 minutes (run 6,
+# without the new boots, 20).  This script can't tell whether it runs under a
 # reservation.  A pass deletes the bulk (the fake drive with the ISO and the
 # keys' copies, the NVMe image, the stick's copy); a failure keeps it all for
 # a look, and no janitor rule covers those two dirs yet: delete them, or move
 # a failure's state to /bkoscratch, by hand.
 #
-# Prints PASS and exits 0 if all of that held.
+# Ends with a line for each answer (PASS or FAIL); prints PASS and exits 0 if
+# all of that held.
 
 # shellcheck disable=SC2016,SC2029  # strings expanded on the guest, by design
 set -euo pipefail
@@ -112,8 +151,15 @@ BIG=mybig512
 B=/mnt/bs1-backup
 P=$B/backshot1/deepin
 KD=$B/backshot1/keys
+EXPERIMENTS=${EXPERIMENTS-rollback key token locked}
+GUEST_OUT=${GUEST_OUT:-}
+for x in $EXPERIMENTS; do
+    case $x in rollback | key | token | locked) ;; *) echo "EXPERIMENTS: no experiment $x (rollback key token locked)" >&2; exit 2 ;; esac
+done
 export PATH=$PATH:/usr/sbin:/sbin
 fails=()
+# The experiment running (empty: none), and each answer's line for the end.
+EXP='' answers=()
 die() { echo "deepin-bootstrap-qemu: $*" >&2; exit 1; }
 check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
 # want_crypttab: the line generate_cryttab writes (deepin-bootstrap.sh's
@@ -157,6 +203,65 @@ first_boot_done() {
     return 1
 }
 
+# cleanup_ran: waits (20 minutes at most) until deepin-immutable-cleanup.service
+# has run and ended since this boot (its timer: 5 minutes after the kernel
+# started; Type=simple, "admin deploy --auto-refresh --wait-boot").
+cleanup_ran() {
+    local s=
+    for _ in $(seq 120); do
+        s=$(ON_TIMEOUT=30 on root 'systemctl show -p ActiveState,Result,ExecMainStartTimestampMonotonic,ExecMainStatus deepin-immutable-cleanup.service' 2>/dev/null | tr '\n' ' ' || true)
+        if [[ $s == *ExecMainStartTimestampMonotonic=[1-9]* && $s =~ ActiveState=(inactive|failed) ]]; then
+            [[ $s == *ActiveState=inactive* && $s == *Result=success* ]] && return 0
+            break
+        fi
+        sleep 10
+    done
+    echo "        it is: $s"
+    return 1
+}
+# section FILE NAME: the lines of a state file (STATE, below) under "== NAME".
+section() { awk -v n="$2" '/^== / { on = ($0 == "== " n); next } on' "$1"; }
+# same_state A B SECTION...: those sections of two state files are there and the
+# same; prints what differs.
+same_state() {
+    local a=$1 b=$2 s d r=0
+    shift 2
+    for s in "$@"; do
+        if [[ -z $(section "$a" "$s") || -z $(section "$b" "$s") ]]; then echo "        $s: not recorded"; r=1; continue; fi
+        d=$(diff <(section "$a" "$s") <(section "$b" "$s")) && continue
+        echo "        $s changed ($(basename "$a") <, $(basename "$b") >):"
+        head -n 12 <<<"$d" | cut -c1-220 | sed 's/^/          /'
+        r=1
+    done
+    return $r
+}
+# guest_out_ok DIR: DIR can be made a guest's folder: a plain guest name,
+# and neither DIR nor DIR.part there yet.
+guest_out_ok() {
+    [[ $(basename "$1") =~ ^[a-z0-9][a-z0-9._-]*$ ]] || { echo "GUEST_OUT $1: its name isn't a plain guest name" >&2; return 1; }
+    [[ ! -e $1 && ! -L $1 ]] || { echo "GUEST_OUT $1 exists already: move it away first" >&2; return 1; }
+    [[ ! -e $1.part && ! -L $1.part ]] || { echo "GUEST_OUT: $1.part is left from an earlier run: remove it first" >&2; return 1; }
+}
+# guest_dir DISK VARS KEYS PASS DIR: the guest's folder DIR, as
+# alma-bootstrap-qemu.sh's, made in DIR.part, then renamed.
+guest_dir() {
+    local disk=$1 vars=$2 keys=$3 pass=$4 out=$5 tmp name
+    name=$(basename "$out") tmp=$out.part
+    guest_out_ok "$out" || return 1
+    mkdir -p "$(dirname "$out")" && mkdir -m 755 "$tmp" || return 1
+    qemu-img convert -O qcow2 "$disk" "$tmp/$name.qcow2" &&
+        install -m 644 "$vars" "$tmp/uefi-vars.fd" &&
+        echo "--uefi --no-secure-boot --memory 4096" >"$tmp/vm-run-options" &&
+        install -m 600 "$keys/id_ed25519" "$tmp/id_ed25519" &&
+        install -m 644 "$keys/id_ed25519.pub" "$tmp/id_ed25519.pub" &&
+        install -m 600 "$pass" "$tmp/luks-passphrase" &&
+        mv "$tmp" "$out"
+}
+
+if [[ -n $GUEST_OUT ]]; then
+    [[ $GUEST_OUT == /* ]] || GUEST_OUT=$PWD/$GUEST_OUT
+    guest_out_ok "$GUEST_OUT" || exit 1
+fi
 mkdir -p "$W"
 W=$(cd "$W" && pwd)
 [[ -s $IMG && -s $ISO ]] || die "no $IMG or $ISO"
@@ -175,8 +280,9 @@ cp "$IMG" "$W/stick.img"
 qemu-img create -q -f qcow2 -F raw -b "$W/stick.img" "$W/stick.qcow2" 16G
 D=${DISK_DIR:-$W}
 mkdir -p "$D"
-INTERNAL=$(cd "$D" && pwd)/internal.qcow2
-rm -f "$INTERNAL"
+D=$(cd "$D" && pwd)
+INTERNAL=$D/internal.qcow2
+rm -f "$INTERNAL" "$D"/disk-*.qcow2 "$W"/vars-*.fd
 qemu-img create -q -f qcow2 "$INTERNAL" "$SIZE"
 cp "$OVMF/OVMF_VARS_4M.fd" "$W/vars.fd"
 # The fake mybig512: GPT, one 16 GiB XFS partition labelled mybig512 at 1
@@ -200,8 +306,17 @@ put() { ON_TIMEOUT=3600 on backotter "sudo -n sh -c 'umask 077 && mkdir -p \"\$(
 
 qemu_pid=
 boot_s=0
+# The disk and the NVRAM vm() boots: the installed ones, or, after fork NAME,
+# copies of them (the disk's an overlay on it: it isn't written again while
+# any overlay is used).
+DISK=$INTERNAL VARS=$W/vars.fd
+fork() {
+    DISK=$D/disk-$1.qcow2 VARS=$W/vars-$1.fd
+    rm -f "$DISK"
+    qemu-img create -q -f qcow2 -F qcow2 -b "$INTERNAL" "$DISK" && cp "$W/vars.fd" "$VARS"
+}
 vm() {      # vm NAME [rescue|drive|-]: starts QEMU in the background
-    local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
+    local d=(-drive "if=none,id=internal,format=qcow2,file=$DISK" -device "nvme,drive=internal,serial=$SERIAL")
     local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
     # shellcheck disable=SC2054  # QEMU's own commas
     local fw=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
@@ -214,11 +329,16 @@ vm() {      # vm NAME [rescue|drive|-]: starts QEMU in the background
     # SO_REUSEADDR: the last boot's TIME_WAIT sockets on the port (its ssh
     # sessions through the forward) are no conflict, as they are none to
     # QEMU's forward; a listening socket (another VM's forward) still is.
-    python3 -c 'import socket, sys; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen()' "$PORT" 2>/dev/null ||
-        die "127.0.0.1:$PORT is taken (another session's VM?): give another PORT"
+    python3 -c 'import socket, sys; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen()' "$PORT" 2>/dev/null || {
+        # In an experiment, this one fails and the next still runs.
+        [[ -n $EXP ]] || die "127.0.0.1:$PORT is taken (another session's VM?): give another PORT"
+        echo "  FAIL  $1: 127.0.0.1:$PORT is taken (another session's VM?)"
+        fails+=("$1-port")
+        return 1
+    }
     qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 8192 -display none \
         -monitor "unix:$W/monitor-$1.sock,server,nowait" -qmp "unix:$W/qmp-$1.sock,server,nowait" \
-        "${fw[@]}" -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd" \
+        "${fw[@]}" -drive "if=pflash,format=raw,unit=1,file=$VARS" \
         -device qemu-xhci,id=usb -device virtio-rng-pci -device virtio-vga "${d[@]}" \
         -netdev "user,id=n,hostfwd=tcp:127.0.0.1:$PORT-:22" -device virtio-net-pci,netdev=n \
         -serial "file:$W/console-$1.log" </dev/null >"$W/qemu-$1.log" 2>&1 &
@@ -227,7 +347,7 @@ vm() {      # vm NAME [rescue|drive|-]: starts QEMU in the background
 wait_ssh() {     # wait_ssh USER SECONDS
     local end=$((SECONDS + $2))
     while ((SECONDS < end)); do
-        kill -0 "$qemu_pid" 2>/dev/null || return 1
+        [[ -n $qemu_pid ]] && kill -0 "$qemu_pid" 2>/dev/null || return 1
         ON_TIMEOUT=30 on "$1" true 2>/dev/null && return 0
         sleep 5
     done
@@ -404,12 +524,34 @@ system_checks() {
     check "$n: the passphrase is in no file of /etc, /root, /var/log, /boot, /persistent/overlay or the ostree repos" \
         no_leak /etc /root /var/log /boot /persistent/overlay /ostree /persistent/ostree
 }
-# typed_boot NAME: the disk and the drive from NVRAM, the passphrase typed;
-# fails if root's SSH doesn't answer.
+# state NAME: what a deploy would change, as state-NAME.log, in sections:
+# the deployments (status.list, admin status, the checkouts), grub.cfg and all
+# of /boot but grubenv (no mtimes, and the ESP apart); then what may differ
+# from boot to boot.
+STATE='s() { echo "== $1"; }
+s status.list; cat /persistent/ostree/data/status.list
+s admin-status; deepin-immutable-ctl admin status
+s deployments; ls -d /ostree/deploy/deepin/deploy/*.[0-9]* /persistent/ostree/data/*.[0-9]*; grep -H . /persistent/ostree/data/*.[0-9]*/config
+s grub.cfg; sha256sum </boot/grub/grub.cfg; grep -E "^[[:space:]]*(menuentry|submenu|linux|initrd)[[:space:]]" /boot/grub/grub.cfg
+s boot; cd /boot && { find . -xdev ! -path ./grub/grubenv \( -type f -printf "%y %m %u:%g links=%n %s %p\n" -o -printf "%y %m %u:%g %p %l\n" \) | LC_ALL=C sort
+    find . -xdev -type f ! -path ./grub/grubenv -print0 | LC_ALL=C sort -z | xargs -0 sha256sum; }
+s grubenv; grub-editenv /boot/grub/grubenv list
+s booted; deepin-immutable-ctl admin status -d booted
+s layers; ls -d /persistent/overlay/data/* /persistent/overlay/data/*/*
+s sizes; du -sm /persistent/overlay/data/*/* 2>/dev/null
+s flags; ls -la /persistent/ostree/data/*.[0-9]*/ | grep -v checkout; cat /etc/deepin-immutable-ctl/writable.json
+s history; tail -n 20 /var/log/deepin-immutable-ctl/history.log'
+SAME="status.list admin-status deployments grub.cfg boot"
+state() { on root "$STATE" >"$W/state-$1.log" 2>&1 || true; }
+# typed_boot NAME [rescue|drive|- [DELAY...]]: the disk and the drive (or what
+# vm() makes of the second word) from NVRAM, the passphrase typed (after each
+# DELAY s); fails if root's SSH doesn't answer.
 typed_boot() {
-    local n=$1 t=$SECONDS
-    vm "$n" drive
-    typer "$n" 20 30 40 55 70 90 120 160 200
+    local n=$1 t=$SECONDS with=${2:-drive} at
+    shift; [[ $# -eq 0 ]] || shift
+    at=("$@"); [[ $# -gt 0 ]] || at=(20 30 40 55 70 90 120 160 200)
+    vm "$n" "$with" || return 1
+    typer "$n" "${at[@]}"
     shots "$n" 20 45 90 150 240
     if ! wait_ssh root 900; then
         echo "  FAIL  $n: the installed disk never answered on SSH (console-$n.log, screen-$n-*.png, typer-$n.log)"
@@ -420,6 +562,201 @@ typed_boot() {
     t=$((SECONDS - t))
     ((t <= boot_s)) || boot_s=$t
     echo "  ok    $n: root's SSH, with the fixed host key, $t s after power-on"
+}
+# experiment NAME WHAT: x_NAME on its own copy of the disk; its answer is FAIL
+# if any check of it failed, and the next one runs either way (called by `||`,
+# which also keeps errexit out of x_NAME).
+experiment() {
+    local n=$1 what=$2 f0=${#fails[@]} r=PASS
+    [[ " $EXPERIMENTS " == *" $n "* ]] || { answers+=("$n: not run (EXPERIMENTS)"); return 0; }
+    echo "== $n: $what"
+    EXP=$n NOTE=
+    if fork "$n"; then "x_$n" || check "$n: it ran to its end" false
+    else check "$n: a copy of the disk" false
+    fi
+    vm_kill
+    EXP=
+    ((${#fails[@]} == f0)) || r=FAIL
+    answers+=("$n: $r: $what${NOTE:+ ($NOTE)}")
+}
+NOTE=
+# off_root: the booted system off, its QEMU gone.
+off_root() { vm_off root 'systemctl poweroff'; }
+
+# ROLLBACK_ENTRY: "INDEX ID" of grub.cfg's rollback entry: its place among the
+# entries before the first submenu (grub-reboot's number), and the deployment
+# its kernel is under.
+ROLLBACK_ENTRY='awk "BEGIN { n = -1 } /^submenu / { exit }
+    /^menuentry / { n++; r = (index(\$0, \"Rollback to \") > 0) }
+    r && /^[ \t]*linux[ \t]/ { split(\$2, a, \"/\"); if (a[3] == \"immutable\") print n, a[4]; exit }" /boot/grub/grub.cfg'
+x_rollback() {
+    local e i id
+    typed_boot rb-set || return 0
+    state rb-set
+    e=$(on root "$ROLLBACK_ENTRY" || true)
+    read -r i id <<<"$e" || true
+    check "rollback: grub.cfg has a rollback entry of a deployment: \"$e\"" test -n "${id:-}"
+    [[ -n ${id:-} ]] || return 0
+    check "rollback: that deployment is status.list's second" test "$(section "$W/state-rb-set.log" status.list | sed -n 2p)" = "$id"
+    check "rollback: grub-reboot $i puts next_entry=$i in grubenv" \
+        on root "grub-reboot $i && grub-editenv /boot/grub/grubenv list | grep -qx next_entry=$i"
+    off_root
+    typed_boot rollback || return 0
+    ON_TIMEOUT=300 on root 'systemctl is-system-running --wait; systemctl --failed --no-legend --plain' >"$W/failed-rollback.log" 2>&1 || true
+    on root "$FACTS" >"$W/facts-rollback.log" 2>&1 || true
+    on root 'journalctl -b -o short-precise --no-pager' >"$W/journal-rollback.log" 2>&1 || true
+    state rollback
+    check "rollback: the kernel came from /boot/immutable/$id" on root "grep -q '^BOOT_IMAGE=/boot/immutable/$id/vmlinuz-' /proc/cmdline"
+    check "rollback: admin status says $id is booted" \
+        on root "deepin-immutable-ctl admin status | grep -A1 '^\*' | grep -qF 'ExtCommitIdIdx: $id'"
+    check "rollback: /usr, /etc and /opt are $id's overlays" \
+        on root "for d in usr etc opt; do findmnt -no OPTIONS /\$d | grep -qF '/persistent/ostree/data/$id/checkout/'\$d || { echo \"        /\$d isn't\"; exit 1; }; done"
+    check "rollback: /var is an overlay with $id's var-upper" \
+        on root "test \"\$(stat -f -c %T /var)\" = overlayfs && findmnt -rno FSTYPE,OPTIONS /var | grep '^overlay ' | grep -qF '/persistent/overlay/data/$id/var-upper'"
+    check "rollback: dbus, NetworkManager, logind and the display manager are active" \
+        on root 'r=0; for u in dbus NetworkManager systemd-logind display-manager; do s=$(systemctl is-active $u.service); [ "$s" = active ] || { echo "        $u.service: $s"; r=1; }; done; exit $r'
+    check "rollback: GRUB has spent next_entry" on root "! grub-editenv /boot/grub/grubenv list | grep -q '^next_entry=.'"
+    NOTE="its state and failed units: $(tr '\n' ' ' <"$W/failed-rollback.log" | cut -c1-200)"
+    off_root
+    typed_boot rb-back || return 0
+    state rb-back
+    check "rollback: the next boot is the default again, its kernel /boot/vmlinuz-*" on root "grep -q '^BOOT_IMAGE=/boot/vmlinuz-' /proc/cmdline"
+    # shellcheck disable=SC2086  # the sections, one word each
+    check "rollback: the deployments, grub.cfg and /boot are as before the visit" same_state "$W/state-rb-set.log" "$W/state-rb-back.log" $SAME
+    same_state "$W/state-rb-set.log" "$W/state-rb-back.log" grubenv booted layers | sed 's/^ */  (not checked) /' || true
+    off_root
+}
+
+# The keyscript's files, as bs1-adopt's family D writes them (bs1-luks's
+# lk_record and lk_files), for the drive $BIG, XFS; run on the guest as
+# `sh FILE KEYSCRIPT`, KEYSCRIPT the path to install it at.
+key_install() {
+    cat <<SH
+set -e
+ks=\$1
+u=\$(awk '\$1 == "luks_crypt0" { sub(/^UUID=/, "", \$2); print \$2 }' /etc/crypttab)
+[ -n "\$u" ]
+mkdir -p "\$(dirname "\$ks")" /etc/backshot1
+install -m 755 /run/bs1-check/bs1-unlock-key "\$ks"
+cat >/etc/backshot1/luks-unlock <<REC
+family=D
+generator=initramfs-tools
+label=$BIG
+path=/backshot1/keys/disk-passphrase
+fstype=xfs
+wait=30
+volumes='luks_crypt0:\$u:D'
+own=''
+reason=''
+REC
+cat >/etc/initramfs-tools/hooks/backshot1 <<'HOOK'
+#!/bin/sh
+PREREQ=""
+prereqs() { echo "\$PREREQ"; }
+case \$1 in prereqs) prereqs; exit 0 ;; esac
+. /usr/share/initramfs-tools/hook-functions
+mkdir -p "\$DESTDIR/etc/backshot1"
+cp /etc/backshot1/luks-unlock "\$DESTDIR/etc/backshot1/luks-unlock"
+for m in xhci_pci usb_storage uas sd_mod xfs; do manual_add_modules "\$m"; done
+HOOK
+chmod 755 /etc/initramfs-tools/hooks/backshot1
+sed "/^luks_crypt0[[:space:]]/s|keyscript=[^,[:space:]]*|keyscript=\$ks|" /etc/crypttab >/run/bs1-check/crypttab
+cat /run/bs1-check/crypttab >/etc/crypttab
+cat /etc/crypttab
+readlink -f "\$(command -v update-initramfs)"
+update-initramfs -u -k all
+echo "BKO-INITRD-REMADE"
+lsinitramfs "/boot/initrd.img-\$(uname -r)" >/run/bs1-check/initrd.lst
+grep -E 'unlock-key|luks-unlock|/xfs\.ko|cryptsetup/askpass|cryptroot/crypttab' /run/bs1-check/initrd.lst
+SH
+}
+# in_initrd KEYSCRIPT: the remade initrd has it and the record.
+in_initrd() {
+    on root "grep -qxE '(\./)?${1#/}' /run/bs1-check/initrd.lst && grep -qxE '(\./)?etc/backshot1/luks-unlock' /run/bs1-check/initrd.lst"
+}
+x_key() {
+    local ks ok=no t
+    key_install >"$W/key-install.sh"
+    typed_boot key-set || return 0
+    state key-set
+    on root 'mkdir -p -m 700 /run/bs1-check' || true
+    check "key: BackShot1's keyscript is copied to the system" \
+        timeout --foreground 600 scp "${SCP_OPTS[@]}" "$HERE/backshot1/bs1-unlock-key" "$W/key-install.sh" root@127.0.0.1:/run/bs1-check/
+    # bs1-adopt's own place first; /usr/local is a bind of /var/usrlocal, which
+    # the wrapper's private /usr may not have, so then one in /etc.
+    for ks in /usr/local/lib/backshot1/unlock-key /etc/backshot1/unlock-key; do
+        ON_TIMEOUT=1800 on root "sh /run/bs1-check/key-install.sh $ks" >"$W/key-install-$(cut -d/ -f2 <<<"$ks").log" 2>&1 || true
+        if in_initrd "$ks"; then ok=yes; break; fi
+        echo "  (the initrd hasn't got $ks: key-install-$(cut -d/ -f2 <<<"$ks").log)"
+    done
+    check "key: deepin's update-initramfs put the keyscript and its record into the initrd ($ks)" test "$ok" = yes
+    NOTE="keyscript at $ks"
+    state key-made
+    same_state "$W/state-key-set.log" "$W/state-key-made.log" status.list grub.cfg boot | sed 's/^ */  (what remaking the initrd changed) /' || true
+    off_root
+    # What the next two boots say doesn't hang on the checks above.
+    vm key drive || return 0
+    shots key 30 60 120 180
+    t=$SECONDS
+    if wait_ssh root $((boot_s + 180)); then
+        echo "  ok    key: untyped, root's SSH $((SECONDS - t)) s after power-on"
+        check "key: the keyscript says the drive's key opened luks_crypt0" on root 'tail -n 1 /run/backshot1-unlock | grep -qx "luks_crypt0 drive"'
+        state key-drive
+        on root 'journalctl -b -o short-precise --no-pager' >"$W/journal-key.log" 2>&1 || true
+        on root 'systemctl is-system-running --wait; systemctl --failed --no-legend --plain' >"$W/failed-key.log" 2>&1 || true
+        echo "  its state and failed units (not checked): $(tr '\n' ' ' <"$W/failed-key.log" | cut -c1-200)"
+        off_root
+    else
+        echo "  FAIL  key: untyped, with the drive, no SSH in $((SECONDS - t)) s (screen-key-*.png, console-key.log)"
+        fails+=(key-untyped)
+        NOTE+="; untyped it didn't unlock"
+        shot key untyped
+        # Is there a prompt, at least?
+        typer key 1 15 40 80
+        if wait_ssh root 300; then
+            echo "  (typed then, the passphrase unlocked it: the prompt was there)"
+            NOTE+=", typed it did"
+            on root 'cat /run/backshot1-unlock; journalctl -b -o short-precise --no-pager' >"$W/journal-key.log" 2>&1 || true
+            off_root
+        else
+            NOTE+=", nor typed"
+        fi
+        shot key typed
+    fi
+    vm_kill
+    # The keyscript waits 30 s for the drive before it asks.
+    typed_boot key-nodrive - 45 60 75 95 120 150 200 || { NOTE+="; without the drive the prompt didn't take the passphrase"; return 0; }
+    check "key: without the drive its prompt took the typed passphrase (the fallback)" on root 'tail -n 1 /run/backshot1-unlock | grep -qx "luks_crypt0 typed"'
+    off_root
+}
+
+x_token() {
+    local slots
+    typed_boot token-set || return 0
+    slots=$(on root 'cryptsetup luksDump /dev/nvme0n1p3 | sed -n "/^Keyslots:/,/^Tokens:/p"' || true)
+    check "token: the LUKS2 header has the token usec-full-crypt, its only one" \
+        on root 'test "$(cryptsetup luksDump /dev/nvme0n1p3 | sed -n "/^Tokens:/,/^Digests:/p" | grep -E "^ +[0-9]+: ")" = "  0: usec-full-crypt"'
+    check "token: cryptsetup token remove takes it away" on root 'cryptsetup token remove --token-id 0 /dev/nvme0n1p3 && ! cryptsetup luksDump /dev/nvme0n1p3 | grep -q usec-full-crypt'
+    check "token: the keyslots are as they were" test "$(on root 'cryptsetup luksDump /dev/nvme0n1p3 | sed -n "/^Keyslots:/,/^Tokens:/p"' || true)" = "$slots"
+    off_root
+    typed_boot notoken || return 0
+    check "token: that boot's header has no token, and the typed passphrase opened it" \
+        on root '! cryptsetup luksDump /dev/nvme0n1p3 | grep -q usec-full-crypt && test -e /dev/mapper/luks_crypt0'
+    check "token: nothing put the token back, and the crypttab is the installer's" \
+        sh -c 'grep -vE "^\s*(#|$)" | grep -qE "$1"' sh "$(want_crypttab)" < <(on root 'cat /etc/crypttab')
+    on root 'journalctl -b -o short-precise --no-pager' >"$W/journal-notoken.log" 2>&1 || true
+    off_root
+}
+
+x_locked() {
+    # Long enough for the slowest typed boot's time to SSH and two minutes more.
+    local wait_s=$((boot_s + 120 > 240 ? boot_s + 120 : 240)) locked=no
+    vm locked drive || return 0
+    shots locked 60 150 $((wait_s - 10))
+    if ! wait_ssh root "$wait_s" && kill -0 "$qemu_pid" 2>/dev/null; then locked=yes; fi
+    shot locked end
+    vm_kill
+    check "untyped, the disk waits for its passphrase: no SSH in $wait_s s, QEMU up (screen-locked-*.png)" test "$locked" = yes
 }
 trap 'vm_kill' EXIT
 
@@ -491,35 +828,59 @@ fi
 
 # The boots below don't wait for the checks above: a failed one must not hide
 # their results.
+later=no
 if [[ $reached == yes ]]; then
     echo "== settled: the same again, after the installer's first boot work"
     if typed_boot settled; then
         # Within 5 minutes of the boot: then deepin-immutable-cleanup.timer
         # may start a deploy, which masks it (only_deepins_mask).
         system_checks settled
+        state settled-early
+        check "settled: deepin-immutable-cleanup.service has run and ended well" cleanup_ran
+        state settled
+        # shellcheck disable=SC2086  # the sections, one word each
+        check "settled: that job left the deployments, grub.cfg and /boot alone" same_state "$W/state-settled-early.log" "$W/state-settled.log" $SAME
         vm_off root 'systemctl poweroff'
     fi
     vm_kill
-fi
 
-# The control: nothing typed, the same disk must not come up.  Last, since
-# QEMU is killed at the prompt (a boot after that one might find GRUB's
-# record of a failed boot).
-if [[ $reached == yes ]]; then
-    echo "== locked: the disk and $BIG, nothing typed"
-    # Long enough for the slower typed boot's time to SSH and two minutes more.
-    wait_s=$((boot_s + 120 > 240 ? boot_s + 120 : 240))
-    vm locked drive
-    shots locked 60 150 $((wait_s - 10))
-    locked=no
-    if ! wait_ssh root "$wait_s" && kill -0 "$qemu_pid" 2>/dev/null; then locked=yes; fi
-    shot locked end
+    echo "== later: a third typed boot, past deepin-immutable-cleanup"
+    f0=${#fails[@]}
+    if typed_boot later; then
+        later=yes
+        state later-early
+        system_checks later
+        # shellcheck disable=SC2086
+        check "later: the deployments, grub.cfg and /boot are the settled boot's" same_state "$W/state-settled.log" "$W/state-later-early.log" $SAME
+        check "later: deepin-immutable-cleanup.service has run and ended well" cleanup_ran
+        state later
+        # shellcheck disable=SC2086
+        check "later: and still are after that job: no new deployment" same_state "$W/state-settled.log" "$W/state-later.log" $SAME
+        same_state "$W/state-settled.log" "$W/state-later.log" grubenv booted layers sizes flags history | sed 's/^ */  (not checked) /' || true
+        vm_off root 'systemctl poweroff'
+    fi
     vm_kill
-    check "untyped, the disk waits for its passphrase: no SSH in $wait_s s, QEMU up (screen-locked-*.png)" test "$locked" = yes
+    if ((${#fails[@]} == f0)); then r=PASS; else r=FAIL; fi
+    answers+=("later: $r: a third boot past the cleanup job changes no deployment, grub.cfg or /boot")
+
+    experiment rollback "the entry \"Rollback to ...\" boots, and the default after it"
+    experiment key "BackShot1's keyscript unlocks from the drive, its prompt is the fallback"
+    experiment token "without the LUKS2 token the typed passphrase still unlocks"
+    experiment locked "with nothing typed the disk stays locked"
+    DISK=$INTERNAL VARS=$W/vars.fd
+fi
+if [[ -n $GUEST_OUT ]]; then
+    # As the "later" boot left it: the experiments wrote to their copies.
+    if [[ $later == yes ]]; then
+        check "the guest's folder is made: $GUEST_OUT" guest_dir "$INTERNAL" "$W/vars.fd" "$K" "$PASS" "$GUEST_OUT"
+    else
+        check "the guest's folder $GUEST_OUT (no: the third boot didn't come up)" false
+    fi
 fi
 check "the passphrase is in none of the logs kept" sh -c "! grep -qaF -f '$PASS' '$W'/*.log"
 
+if ((${#answers[@]})); then echo "== answers"; printf '  %s\n' "${answers[@]}"; fi
 if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
 # A pass deletes the bulk (and the copies of the keys on the fake drive).
-rm -f "$W/$BIG.raw" "$INTERNAL" "$W/stick.qcow2" "$W/stick.img"
+rm -f "$W/$BIG.raw" "$D"/disk-*.qcow2 "$INTERNAL" "$W/stick.qcow2" "$W/stick.img"
 echo PASS

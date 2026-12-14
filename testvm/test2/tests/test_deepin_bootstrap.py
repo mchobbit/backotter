@@ -52,6 +52,7 @@ def pinned(name):
     return m.group(1)
 
 
+CRYPTTAB_LINE = "luks_crypt0 UUID=01234567-89ab-cdef-0123-456789abcdef  none luks,initramfs,keyscript=/lib/usec-crypt-kit/usec-askpass\n"
 CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in ("EFI_MIB", "BOOT_MIB", "ROOTA_MIB", "SWAP_MAX_MIB", "CRYPT_MAP"))
 FUNCTIONS = ["die", "check_passphrase", "swap_mib", "partition_policy", "installer_settings", "set_kernel_rewrite",
              "root_home", "crypttab_ok", "serial_disks", "swaps_outside", "swap_unit", "zram_forget",
@@ -995,7 +996,7 @@ class Scripts(unittest.TestCase):
     def test_rehearsal_waits_for_the_first_boot_work(self):
         code = "\n".join(l for l in QTEXT.splitlines() if not l.lstrip().startswith("#"))
         self.assertLess(code.index("(deepin-installer-extra.service)\" first_boot_done"), code.index("system_checks deepin\n"))
-        self.assertLess(code.index("system_checks deepin\n"), code.index("vm_off root 'systemctl poweroff'"))
+        self.assertLess(code.index("system_checks deepin\n"), code.index("vm_off root 'systemctl poweroff'", code.index("\nreached=no\n")))
         for said, rc in (("inactive", 0), ("failed", 1)):
             body = f"on() {{ echo {said}; return 3; }}\nsleep() {{ :; }}\n{function('first_boot_done', QTEXT)}first_boot_done"
             r = subprocess.run([BASH, "-c", "set -euo pipefail\n" + body], capture_output=True, text=True, timeout=30)
@@ -1006,10 +1007,11 @@ class Scripts(unittest.TestCase):
         self.assertIn("vm locked drive", code)
         self.assertIn('if ! wait_ssh root "$wait_s" && kill -0 "$qemu_pid" 2>/dev/null; then locked=yes; fi', code)
         self.assertLess(code.index("typed_boot deepin"), code.index("typed_boot settled"))
-        self.assertLess(code.index("typed_boot settled"), code.index("vm locked drive"))
+        self.assertLess(code.index("typed_boot settled"), code.index("typed_boot later"))
+        self.assertLess(code.index("typed_boot later"), code.index("\n    experiment locked "))
         self.assertNotIn("typer locked", code)
         tail = code[code.rindex('if ((${#fails[@]})); then echo "FAILED'):]
-        self.assertIn('rm -f "$W/$BIG.raw" "$INTERNAL" "$W/stick.qcow2" "$W/stick.img"', tail)
+        self.assertIn('rm -f "$W/$BIG.raw" "$D"/disk-*.qcow2 "$INTERNAL" "$W/stick.qcow2" "$W/stick.img"', tail)
         self.assertLess(tail.index("rm -f"), tail.index("echo PASS"))
 
     def test_only_deepins_own_failed_unit_is_let_pass(self):
@@ -1027,30 +1029,175 @@ class Scripts(unittest.TestCase):
         self.assertIn('if [[ $n == deepin ]]; then\n        check "$n: no unit failed but', checks)
         self.assertIn('    else\n        check "$n: no unit failed: ', checks)
 
-    def flow(self, reach, bad=""):
+    def flow(self, reach, bad="", env="", works=""):
         """The rehearsal from the first typed boot to its end, over stubs:
-        REACH the boots that answer on SSH, BAD a boot whose checks fail."""
+        REACH the boots that answer on SSH, BAD a boot whose checks fail,
+        WORKS the experiments that pass."""
         body = QTEXT[QTEXT.index("\nreached=no\n"):QTEXT.index("# A pass deletes the bulk")]
         with tempfile.TemporaryDirectory() as d:
             stub = f"""set -euo pipefail
-W={d} HERE={d} PASS={d}/none B=/b BIG=big HOST=h SERIAL=s boot_s=35 fails=() SCP_OPTS=(-q) qemu_pid=$$
+W={d} D={d} K={d} HERE={d} PASS={d}/none B=/b BIG=big HOST=h SERIAL=s boot_s=35 fails=() SCP_OPTS=(-q) qemu_pid=$$
+INTERNAL={d}/internal.qcow2 EXP= NOTE= answers=() SAME=x EXPERIMENTS="rollback key token locked" GUEST_OUT=
+{env}
 {function('check', QTEXT)}
+{function('experiment', QTEXT)}
 vm() {{ echo "vm $1"; }}
 on() {{ :; }}; vm_off() {{ :; }}; vm_kill() {{ :; }}; shots() {{ :; }}; shot() {{ :; }}; timeout() {{ :; }}; first_boot_done() {{ :; }}; sh() {{ :; }}
+state() {{ :; }}; same_state() {{ :; }}; cleanup_ran() {{ :; }}; guest_dir() {{ echo "guest $1 $2 $5"; }}
+fork() {{ DISK={d}/disk-$1 VARS={d}/vars-$1; }}
+x() {{ echo "exp $1 $DISK"; [[ " {works or 'rollback key token locked'} " == *" $1 "* ]] || fails+=("$1: bad"); }}
+x_rollback() {{ x rollback; }}; x_key() {{ x key; false; echo "still here"; }}; x_token() {{ x token; }}; x_locked() {{ x locked; }}
 wait_ssh() {{ return 1; }}
 typed_boot() {{ echo "typed $1"; [[ " {reach} " == *" $1 "* ]] || {{ fails+=("$1-boot"); return 1; }}; }}
 system_checks() {{ echo "checks $1"; [[ $1 != "{bad}" ]] || fails+=("$1: bad"); }}
 """
             r = subprocess.run([BASH, "-c", stub + body], capture_output=True, text=True, timeout=30)
-        self.assertEqual(r.stderr, "")
-        return r.returncode, [l for l in r.stdout.splitlines() if l.startswith(("typed", "checks", "vm "))]
+            self.assertEqual(r.stderr, "")
+            self.out = r.stdout.replace(d, "D")
+        return r.returncode, [l for l in self.out.splitlines() if l.startswith(("typed", "checks", "exp ", "guest "))]
+
+    EVERY = ["typed deepin", "checks deepin", "typed settled", "checks settled", "typed later", "checks later",
+             "exp rollback D/disk-rollback", "exp key D/disk-key", "exp token D/disk-token", "exp locked D/disk-locked"]
 
     def test_a_failed_check_hides_no_later_boot(self):
-        every = ["typed deepin", "checks deepin", "typed settled", "checks settled", "vm locked"]
-        self.assertEqual(self.flow("deepin settled"), (0, every))
-        self.assertEqual(self.flow("deepin settled", bad="deepin"), (1, every))
-        self.assertEqual(self.flow("deepin"), (1, [l for l in every if l != "checks settled"]))
+        every = self.EVERY
+        self.assertEqual(self.flow("deepin settled later"), (0, every))
+        self.assertIn("still here", self.out)          # a false command inside an experiment doesn't end it
+        self.assertEqual(self.flow("deepin settled later", bad="deepin"), (1, every))
+        self.assertEqual(self.flow("deepin"), (1, [l for l in every if l not in ("checks settled", "checks later")]))
         self.assertEqual(self.flow(""), (1, ["typed deepin"]))
+
+    def test_each_experiment_answers_for_itself(self):
+        rc, lines = self.flow("deepin settled later", works="rollback token locked")
+        self.assertEqual((rc, lines), (1, self.EVERY))
+        got = [l.strip().split(": ")[:2] for l in self.out.split("== answers\n")[1].splitlines() if ": " in l and not l.startswith("FAILED")]
+        self.assertEqual(got, [["later", "PASS"], ["rollback", "PASS"], ["key", "FAIL"], ["token", "PASS"], ["locked", "PASS"]])
+        # Only the ones asked for; the main boots all the same.
+        rc, lines = self.flow("deepin settled later", env='EXPERIMENTS="token"')
+        self.assertEqual((rc, [l for l in lines if l.startswith("exp")]), (0, ["exp token D/disk-token"]))
+        self.assertIn("key: not run (EXPERIMENTS)", self.out)
+        self.assertEqual(self.flow("deepin settled", bad="later")[0], 1)
+        self.assertIn("  later: FAIL: ", self.out)
+
+    def test_guest_out_is_the_disk_the_experiments_left_alone(self):
+        rc, lines = self.flow("deepin settled later", works="token", env="GUEST_OUT=/g/deepin25")
+        self.assertEqual((rc, lines[-1]), (1, "guest D/internal.qcow2 D/vars.fd /g/deepin25"))
+        rc, lines = self.flow("deepin settled", env="GUEST_OUT=/g/deepin25")
+        self.assertEqual((rc, [l for l in lines if l.startswith("guest")]), (1, []))
+
+    def test_guest_out_names(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "there").mkdir()
+            (Path(d) / "half.part").mkdir()
+            for name, rc in (("deepin25", 0), ("there", 1), ("half", 1), ("Deepin 25", 1)):
+                r = subprocess.run([BASH, "-c", function("guest_out_ok", QTEXT) + 'guest_out_ok "$1"', "x", f"{d}/{name}"],
+                                   capture_output=True, text=True, timeout=30)
+                self.assertEqual(r.returncode, rc, r.stderr)
+
+    def test_states_are_compared_by_section(self):
+        base = "== status.list\na.0\nb.0\n== boot\nf 1 ./x\n== grubenv\nboot_success=0\n"
+        with tempfile.TemporaryDirectory() as d:
+            def same(other, *sections):
+                (Path(d) / "a").write_text(base)
+                (Path(d) / "b").write_text(other)
+                r = subprocess.run([BASH, "-c", "set -euo pipefail\n" + function("section", QTEXT) + function("same_state", QTEXT) +
+                                    'same_state "$@"', "x", f"{d}/a", f"{d}/b", *sections], capture_output=True, text=True, timeout=30)
+                self.assertEqual(r.stderr, "")
+                return r.returncode, r.stdout
+            self.assertEqual(same(base, "status.list", "boot"), (0, ""))
+            self.assertEqual(same(base.replace("success=0", "success=1"), "status.list", "boot"), (0, ""))
+            rc, out = same(base.replace("a.0", "c.0").replace("./x", "./y"), "status.list", "boot")
+            self.assertEqual(rc, 1)
+            self.assertIn("status.list changed", out)
+            self.assertIn("> c.0", out)
+            self.assertIn("boot changed", out)          # the first difference doesn't hide the second
+            self.assertEqual(same("", "status.list")[0], 1)         # nothing read is not "the same"
+
+    def test_the_cleanup_job_must_have_run_and_ended(self):
+        for said, rc in (("ActiveState=inactive Result=success ExecMainStartTimestampMonotonic=300123 ExecMainStatus=0", 0),
+                         ("ActiveState=failed Result=exit-code ExecMainStartTimestampMonotonic=300123 ExecMainStatus=1", 1),
+                         ("ActiveState=active Result=success ExecMainStartTimestampMonotonic=300123 ExecMainStatus=0", 1),
+                         ("ActiveState=inactive Result=success ExecMainStartTimestampMonotonic=0 ExecMainStatus=0", 1)):
+            r = subprocess.run([BASH, "-c", "set -euo pipefail\non() { printf '%s\\n' " + said + "; }\nsleep() { :; }\n" +
+                                function("cleanup_ran", QTEXT) + "cleanup_ran"], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, rc, said + r.stderr)
+
+    GRUB = """function gfxmode { x; }
+menuentry 'Deepin 25 Community' --class deepin {
+\tlinux\t/boot/vmlinuz-6.12 root=UUID=1 ostree=auto
+\tinitrd\t/initrd.img-6.12
+}
+menuentry 'Rollback to Deepin 25 Community (2026-12-13)' --class deepin {
+\tlinux\t/boot/immutable/%s.0/vmlinuz-6.12 root=UUID=1 ostree=auto
+}
+submenu 'Advanced options' {
+\tmenuentry 'Rollback to older' {
+\t\tlinux\t/boot/immutable/%s.1/vmlinuz-6.12 root=UUID=1
+\t}
+}
+""" % ("b" * 64, "c" * 64)
+
+    def test_the_rollback_entry_is_found_by_its_kernel(self):
+        # As the guest's sh runs it, from the single-quoted string.
+        prog = subprocess.run([BASH, "-c", re.search(r"^ROLLBACK_ENTRY='.*?'$", QTEXT, re.M | re.S).group(0) + '\nprintf %s "$ROLLBACK_ENTRY"'],
+                              capture_output=True, text=True, timeout=30).stdout
+        with tempfile.NamedTemporaryFile("w") as f:
+            for text, want in ((self.GRUB, f"1 {'b' * 64}.0"), (self.GRUB.replace("menuentry 'Rollback to Deepin", "menuentry 'Deepin"), ""),
+                               (self.GRUB.replace("/immutable/", "/"), "")):
+                f.seek(0); f.truncate(); f.write(text); f.flush()
+                r = subprocess.run(["sh", "-c", prog.replace("/boot/grub/grub.cfg", f.name)], capture_output=True, text=True, timeout=30)
+                self.assertEqual((r.stdout.strip(), r.stderr), (want, ""))
+
+    def test_what_is_kept_of_the_state_only_reads(self):
+        state = re.search(r"^STATE='(.*?)'$", QTEXT, re.M | re.S).group(1)
+        self.assertNotIn("'", state)
+        r = subprocess.run([BASH, "-n"], input=state, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotRegex(state, r"\b(touch|mount|mkdir|rm|grub-reboot|set|unset|update-initramfs)\b")
+        self.assertNotRegex(state.replace("2>/dev/null", ""), r">\s*[/\w]")
+        for s in re.search(r'^SAME="(.*)"$', QTEXT, re.M).group(1).split():
+            self.assertIn(f"s {s};", state)
+
+    def test_the_keyscript_files_are_family_ds(self):
+        """key_install on a fake root: crypttab, the record and the hook."""
+        body = subprocess.run([BASH, "-c", "BIG=mybig512\n" + function("key_install", QTEXT) + "key_install"],
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(body.stderr, "")
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for p in ("etc/initramfs-tools/hooks", "run/bs1-check", "boot", "bin"):
+                (root / p).mkdir(parents=True)
+            (root / "etc/crypttab").write_text(CRYPTTAB_LINE)
+            (root / "run/bs1-check/bs1-unlock-key").write_text("#!/bin/sh\n")
+            (root / "bin/update-initramfs").write_text("#!/bin/sh\necho made $*\n")
+            (root / "bin/lsinitramfs").write_text("#!/bin/sh\necho usr/local/lib/backshot1/unlock-key\necho etc/backshot1/luks-unlock\n")
+            for f in (root / "bin").iterdir():
+                f.chmod(0o755)
+            script = re.sub(r"(?<![\w$}/])/(etc|run|boot|usr/local)(?=/)", rf"{d}/\1", body.stdout)
+            script = script.replace('"$DESTDIR' + d, '"$DESTDIR')
+            r = subprocess.run(["sh", "-c", script, "sh", f"{d}/usr/local/lib/backshot1/unlock-key"], capture_output=True, text=True,
+                               timeout=30, env={**os.environ, "PATH": f"{d}/bin:{os.environ['PATH']}"})
+            self.assertEqual(r.returncode, 0, r.stderr + script)
+            self.assertIn("made -u -k all", r.stdout)
+            self.assertIn("BKO-INITRD-REMADE", r.stdout)
+            tab = (root / "etc/crypttab").read_text()
+            self.assertIn(f"keyscript={d}/usr/local/lib/backshot1/unlock-key", tab)
+            self.assertNotIn("usec-askpass", tab)
+            self.assertEqual(tab.split()[:2], CRYPTTAB_LINE.split()[:2])
+            rec = (root / "etc/backshot1/luks-unlock").read_text()
+            uuid = CRYPTTAB_LINE.split()[1].removeprefix("UUID=")
+            self.assertIn(f"volumes='luks_crypt0:{uuid}:D'\n", rec)
+            for line in ("family=D", "label=mybig512", "path=/backshot1/keys/disk-passphrase", "fstype=xfs"):
+                self.assertIn(line + "\n", rec)
+            self.assertTrue(os.access(root / "usr/local/lib/backshot1/unlock-key", os.X_OK))
+            self.assertEqual(subprocess.run(["sh", "-n", root / "etc/initramfs-tools/hooks/backshot1"]).returncode, 0)
+
+    def test_experiments_never_write_the_installed_disk(self):
+        self.assertIn('-b "$INTERNAL" "$DISK"', function("fork", QTEXT))
+        self.assertIn("file=$DISK", function("vm", QTEXT))
+        self.assertIn("file=$VARS", function("vm", QTEXT))
+        for x in ("rollback", "key", "token", "locked"):
+            self.assertNotIn("$INTERNAL", function(f"x_{x}", QTEXT))
 
     def test_the_facts_only_read(self):
         facts = re.search(r"^FACTS='(.*?)'$", QTEXT, re.M | re.S).group(1)

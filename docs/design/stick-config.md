@@ -321,6 +321,15 @@ control character, or holds a password (`user:password@`: never in a URL,
 the stick asks for it) is refused: that machine's own URL stands, the rest
 of the file applies, and a note names the machine, never the URL.
 
+An `sftp://[USER@]HOST[:PORT]/PATH` URL's PATH is always from `/` on the
+server, never from the login's home as restic's `sftp:` takes it
+(approved 2026-12-10 by the user): rustic-bko reaches sftp through
+opendal, whose root is absolute.  The login name is the URL's USER, else
+root; the login is by key only (no password), and the server's key must
+be in root's known_hosts in RAM first (bko-rescue's host-key screen).
+bko-rescue does so (built 2026-12-10); bko-holt's own runs not yet
+(holt-json.md's open question 49, backup-store.md's open question 3).
+
 Readers (`bko-holt stick`, holt-json.md's "bko-holt-stick") strip a UTF-8
 byte-order mark first, since some Windows editors write one and JSON
 doesn't allow it, and read the file with the same 64 KiB limit as

@@ -3,7 +3,7 @@
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 use bko_holt::load::jsonout;
-use bko_holt::sys::{FakeRunner, Sys};
+use bko_holt::sys::Sys;
 use std::io::Write;
 use std::process::ExitCode;
 
@@ -367,11 +367,7 @@ fn dump(args: &[String]) -> ExitCode {
                 eprintln!("bko-holt dump: --sysroot {d}: not a directory");
                 return ExitCode::from(2);
             }
-            Sys::new(
-                d,
-                Box::new(FakeRunner::default()),
-                bko_holt::sys::euid() == 0,
-            )
+            Sys::sysroot(d, bko_holt::sys::euid() == 0)
         }
         // Chrooted into a system `bko-holt source open` mounted (the
         // stick's dump), the dump reads from the disks what the stick's own

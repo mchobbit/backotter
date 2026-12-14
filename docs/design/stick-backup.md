@@ -282,7 +282,12 @@ rocky10-lvm, 2026-12-09, where D8 caught it); a system's own file of that name
 and the restore gives back the run's instead.  Otherwise (no raw volumes,
 or a `/.bko-holt` that isn't a directory, under which `--add-file` can't
 put files) it is left out whole, with a note in the log, as load leaves it
-out.  Built 2026-12-09 (bko-stick-backup, bko-store `raw-of`; tests:
+out.  Load's globs (approved 2026-12-10 by the user): always
+`!/.bko-holt/source-open.json` (built 2026-12-10, ad7a9fb7: the stacked
+run's document no longer comes back), and `!/.bko-holt/**` beside
+`!/.bko-holt` when the layout has no raw volumes, so nothing under it
+comes back either (not built yet; holt-json.md, "bko-holt-luks-headers").
+Built 2026-12-09 (bko-stick-backup, bko-store `raw-of`; tests:
 test_stick_backup_store.py `BkoHoltDir`, `test_raw_of_*`).  A stick
 backup takes no raw volume's image itself, so a layout with raw volumes
 (Qubes, an LV holding a partition table) doesn't restore from it yet.
@@ -334,6 +339,20 @@ Built 2026-12-09:
   on a system that isn't Linux (a note); without `--repo` the plan's note
   gives the command to run by hand.  A `snapshot_root` this bko-holt can't
   read (another schema, a bad value) refuses the plan.
+- **Review answers** (approved 2026-12-10 by the user; neither built yet):
+  - *btrfs compression on `/`.*  The source's `btrfs.compression` is put
+    back with the other xattrs (step 3), but setting the inode flags last
+    (step 7) can change it again: on btrfs the compression flags and the
+    property are one setting.  So step 7 becomes three: the inode flags
+    without the restricting bits (immutable, append-only), then
+    `btrfs.compression` set again to the source's value, then immutable
+    and append-only last through `FS_IOC_FSSETXATTR`.  Today
+    rootmeta.rs sets all the flags in one call and sets the xattr only
+    in step 3.
+  - *A snapshot named `ID:/`* counts as a whole-snapshot ID: its root has
+    no node either, so root-meta runs for it as for a bare ID.  Today
+    any `:` in `--snapshot` makes it `ID:PATH` (rootmeta.rs
+    `root_meta_cmds`, `root_meta_by_hand_note`: the note instead).
 - **Check.**  bko-stick-restore, right after `--through restore`, runs
   `bko-store root-compare LAYOUT TARGET` beside D8's compare: mode, owner,
   mtime, xattrs, flags and project ID against `snapshot_root` (not the
@@ -362,7 +381,8 @@ Built 2026-12-09:
   SELinux label, flags, project ID).  Q40 still failed, not on the root:
   D8 found `/.bko-holt` and `/.bko-holt/source-open.json` restored (load
   leaves out `/.bko-holt` by its own path only, so a stacked run's
-  source-open.json comes back: a load change, waiting for the user), so
+  source-open.json comes back: a load change, approved 2026-12-10 by the
+  user and built 2026-12-10, ad7a9fb7, B6 above), so
   boot B's own record of `/` didn't run.  On the way it found two bugs,
   fixed: stacked_disks' `lsblk -lnro` (util-linux 2.41 refuses it, so every
   stacked disk was refused, 5ae226f1) and the read-back's `--password-file`

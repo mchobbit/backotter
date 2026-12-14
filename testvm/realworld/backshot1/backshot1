@@ -7,8 +7,8 @@
 #
 #   backshot1 stage TOOLS_DIR     put the scripts, tools and keys on the backup drive
 #   backshot1 stage --rescue TOOLS_DIR
-#                                 FreeBSD lane: the same, through the stick, before
-#                                 any install exists
+#                                 the same, through the stick, before any install
+#                                 exists (or while the disk is wiped)
 #   backshot1 tools [--rebuild | --from DIR]
 #                                 FreeBSD lane, on the installed system: build the
 #                                 stick's tool root (bash, python3) on the drive
@@ -42,15 +42,45 @@
 #                                 (installed system or stick) and say when it is
 #                                 safe to pull; before any "unplug the drive"
 #   backshot1 find-rescue         find the booted rescue stick; prints its address
-#   backshot1 plan NAME [--reformat MOUNT=TYPE]...
+#   backshot1 plan NAME [--load-wipes] [--reformat MOUNT=TYPE]...
 #                                 on the stick: read the backup, plan the restore
-#   backshot1 phase2 NAME [--reformat MOUNT=TYPE]...
+#   backshot1 phase2 NAME [--load-wipes] [--reformat MOUNT=TYPE]...
 #                                 on the stick: WIPE the internal disk, restore
-#                                 (--reformat: that filesystem comes back as TYPE)
+#                                 (--reformat: that filesystem comes back as TYPE;
+#                                 --load-wipes: bko-holt load's own wipe, not
+#                                 bs1-restore's)
 #   backshot1 reboot              on the stick: boot the restored system (g3: the
 #                                 stick's switch first, or no reboot)
 #   backshot1 wait-host           wait for the restored system to answer SSH
+#                                 (BS1_WAIT_HOST seconds, 600)
+#   backshot1 restart             the installed system: let the drive go, reboot,
+#                                 wait-host
 #   backshot1 verify NAME         on the restored system: check it
+#   backshot1 hold on|off|status  the drive's bs1-hold on the installed system:
+#                                 sleep and the updaters held off for the boot
+#   backshot1 xcheck RUN [--half A|B|R] ID...
+#                                 the drive's bs1-xcheck on the restored system:
+#                                 BackShot1All's extra checks (bs1-xcheck -h)
+#
+# Read-only, for BackShot1All's driver (docs/design/bs1-all.md):
+#
+#   backshot1 where               WHERE=host|rescue|none, and its address
+#   backshot1 find-host           HOST=ADDRESS NAME=HOSTNAME of the installed
+#                                 system: by name, else by the testbed's MACs
+#   backshot1 entries             ENTRIES=N, the firmware's Boot#### entries
+#   backshot1 drive-info          the drive: WHERE, LABEL, MODE, FREE_MIB, KEY,
+#                                 BKO_HOLT_SHA256, RUSTIC_SHA256, STAGED
+#
+#   backshot1 drive-label mybig512|own|status
+#                                 with the testbed's own conf: relabel its drive
+#                                 mybig512 (and its key mybig512's), or back
+#   backshot1 put-run --if-missing NAME
+#                                 put-run, unless the drive has the run already
+#   backshot1 bootstrap ROWID SCRIPT --erase-serial SERIAL [--with PATH]...
+#             [--input SRC]... [--ok MARKER] [--limit MIN] -- ARGS...
+#                                 on the stick: put testvm/realworld/SCRIPT and
+#                                 its inputs on the drive and run it detached:
+#                                 it ERASES the internal disk and installs
 #   backshot1 check-boot NAME     ostree: check the deployment this boot started;
 #                                 ABRoot: the root this boot started;
 #                                 SteamOS: the slot this boot started
@@ -60,12 +90,15 @@
 #
 # Hands-free (README.md, "The hands-free cycle"):
 #
-#   backshot1 cycle NAME|--phase1 COUNT --erase-serial SERIAL [--reformat MOUNT=TYPE]...
+#   backshot1 cycle NAME|--phase1 COUNT --erase-serial SERIAL [--hold] [--load-wipes]
+#             [--reformat MOUNT=TYPE]...
 #                                 COUNT rounds of to-stick, plan, phase2, reboot,
 #                                 wait-host, verify: WIPES the internal disk each
 #                                 round; stops at the first failure.  --phase1
 #                                 in place of NAME: a new backup first (phase1
-#                                 --detach), which the rounds restore
+#                                 --detach), which the rounds restore.  --hold:
+#                                 hold on before each verify; --load-wipes: to
+#                                 plan and phase2
 #
 # NAME is a run, or a distro for its newest backup: ubuntu-26.10, debian-13.
 #
@@ -79,7 +112,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 die() { echo "backshot1: $*" >&2; exit 1; }
 
-usage() { sed -n '3,76p' "$0"; exit 2; }
+usage() { sed -n '3,109p' "$0"; exit 2; }
 if [[ ${1:-} == --on ]]; then
     [[ -n ${2:-} ]] || die "--on wants a testbed: a100, x13 or g3"
     export BS1_CONF=$2    # exported: this script's calls of itself need it
@@ -221,11 +254,24 @@ has_disk() {
     fi
     if [[ $1 == host ]]; then on_host "$cmd" </dev/null; else on_rescue "$cmd" </dev/null; fi
 }
-# find_host: HOST, the first of HOSTS that has this testbed's disk; else the
-# first that answers, for machine_check to refuse; else the first.
+# find_host: HOST, the installed system with this testbed's disk: the address
+# a sweep found before (STATE/host-ip, checked again each time), else the
+# first of HOSTS that has the disk, else an address of the testbed's MACs
+# that has it (host_sweep); else the first of HOSTS that answers, for
+# machine_check to refuse; else the first.  BS1_HOST is HOSTS alone, and no
+# sweep.  Every old run comes up as thinkpad, on the X13 and the A100 at
+# once, and EasyOS and Puppy have no mDNS at all (bs1-all.md, "Host names").
 find_host() {
     local h rc up=
-    [[ ${#HOSTS[@]} -gt 1 ]] || return 0
+    [[ -z ${BS1_HOST:-} ]] || return 0
+    # One name and no MAC of its own (a conf of the tests, or one made by
+    # hand): that name, unasked, as before.
+    [[ ${#HOSTS[@]} -gt 1 || -n ${ONBOARD_MACS:-} ]] || return 0
+    if [[ -s $STATE/host-ip ]]; then
+        h=$(cat "$STATE/host-ip")
+        if is_this_host "$h"; then HOST=$h; return 0; fi
+        rm -f "$STATE/host-ip"
+    fi
     for h in "${HOSTS[@]}"; do
         HOST=$h rc=0
         has_disk host 2>/dev/null || rc=$?
@@ -233,6 +279,65 @@ find_host() {
         [[ $rc -eq 255 ]] || up=${up:-$h}
     done
     HOST=${up:-${HOSTS[0]}}
+    [[ -n ${NO_SWEEP:-} ]] || host_sweep || true
+}
+# is_this_host ADDRESS: root at ADDRESS (the pinned key) has this testbed's
+# disk and isn't the stick (the stick's marker; its sshd takes backotter
+# alone anyway).
+is_this_host() {
+    local keep=$HOST rc=0 marker=/cdrom/.disk/backotter.json
+    [[ -z $BSD ]] || marker=/.disk/backotter.json
+    HOST=$1
+    { has_disk host && on_host "test ! -e $marker" </dev/null; } 2>/dev/null || rc=1
+    HOST=$keep
+    return $rc
+}
+# host_sweep: as find-rescue sweeps for the stick, for the installed system:
+# each address the controller's ARP table has for the testbed's MACs (its
+# ONBOARD_MACS and the shared adapters) is asked as root; the first that
+# is_this_host is HOST, kept in STATE/host-ip.  The stick's address
+# (STATE/rescue-ip) isn't, while the stick may be there: its sshd refuses
+# root, and a few refusals make it drop the controller's every connection
+# (PerSourcePenalties, see machine_check).  Once `reboot` has restarted the
+# stick into the installed system (STATE/rescue-gone, until find-rescue
+# finds a stick again) it is asked too, last: the stick and the installed
+# system come up on one MAC and DHCP mostly hands both the same lease, so
+# the restored system answers there.  is_this_host tells the two apart all
+# the same (the stick's marker).  At most once a minute (STATE/host-sweep):
+# each step looks for the host.
+host_sweep() {
+    local now last net prefix i table m a ips=() rescue last_ip=
+    now=$(date +%s)
+    last=$(cat "$STATE/host-sweep" 2>/dev/null || true)
+    [[ $last =~ ^[0-9]+$ ]] || last=0
+    (( now - last >= 60 )) || return 1
+    echo "$now" >"$STATE/host-sweep" || return 1
+    controller_os
+    command -v ping >/dev/null || return 1
+    command -v arp >/dev/null || command -v ip >/dev/null || return 1
+    net=$(net_cidr saved)
+    while read -r prefix; do
+        for i in $(seq 1 254); do "${PING[@]}" "$prefix.$i" >/dev/null 2>&1 & done
+        wait
+    done < <(net_sweeps "$net")
+    table=$(neigh_table)
+    rescue=$(cat "$STATE/rescue-ip" 2>/dev/null || true)
+    for m in "${MACS[@]}"; do
+        while read -r a; do
+            [[ -n $a && " ${ips[*]-} " != *" $a "* ]] || continue
+            if [[ $a != "$rescue" ]]; then ips+=("$a")
+            elif [[ -e $STATE/rescue-gone ]]; then last_ip=$a; fi
+        done < <(awk -v m="$m" '$2 == m { print $1 }' <<<"$table")
+    done
+    [[ -z $last_ip ]] || ips+=("$last_ip")
+    for a in ${ips[@]+"${ips[@]}"}; do
+        is_this_host "$a" || continue
+        HOST=$a
+        { echo "$a" >"$STATE/host-ip.$$" && mv -f "$STATE/host-ip.$$" "$STATE/host-ip"; } || true
+        echo "backshot1: no name of $SOURCE_HOST's reaches a system with disk $INTERNAL_SERIAL; found it at $a, by its MAC" >&2
+        return 0
+    done
+    return 1
 }
 # at_host: the installed system is up, and is this testbed: else this testbed
 # is on its stick, or off.  Another testbed may be up meanwhile under a name
@@ -328,21 +433,6 @@ take_lock() {
 }
 # A sleep that outlives a killed driver must not keep the lock.
 sleep() { command sleep "$@" 9>&-; }
-
-# What each step needs first.  find-rescue and wait-host only look, so a
-# testbed that isn't ready has them; list, plan, preflight and unlock mount
-# the drive, but change nothing a second driver would mind.  reboot is the
-# stick's alone, and find-rescue wants the installed system only for a network
-# nobody saved: no tries as root there (machine_check says why).
-case ${1:-} in
-stage|adopt|tools|format-lane|phase1|save-run|put-run|to-stick|release-drive|phase2|reboot|cycle|verify|check-boot|reboot-other)
-    ready_check
-    echo "backshot1: testbed $SOURCE_HOST, internal disk $INTERNAL_SERIAL (${conf##*/}): $1" >&2
-    take_lock "$@"
-    [[ $1 == reboot ]] || find_host ;;
-list|plan|preflight|unlock) ready_check; find_host ;;
-find-rescue) [[ -s $STATE/net ]] || find_host ;;
-esac
 
 # Sets d to the drive's mount point on the machine, mounting it if nothing
 # has: at /mnt/bs1-backup, or at /run/bs1-backup where that can't be made
@@ -615,6 +705,7 @@ neigh_table() {
 # found_rescue IP: find-rescue's answer.
 found_rescue() {
     echo "$1" >"$STATE/rescue-ip.$$" && mv -f "$STATE/rescue-ip.$$" "$STATE/rescue-ip" || die "can't write $STATE/rescue-ip"
+    rm -f "$STATE/rescue-gone"
     echo "RESCUE=$1"
 }
 
@@ -659,9 +750,10 @@ stage_tree() {
     local tools=$1 t=$2
     mkdir -p "$t/bin" "$t/runs" "$t/keys"
     chmod 700 "$t/keys"
-    cp "$here"/bs1-{common,common-freebsd,lane,backup,restore,verify,manifest,ostree,abroot,steamos,sysupdate,adopt,luks,unlock-key,list,to-stick,efi,tools,tools-check} "$here/../../ostree_paths.py" "$t/"
+    cp "$here"/bs1-{common,common-freebsd,lane,backup,restore,verify,manifest,ostree,abroot,steamos,sysupdate,adopt,luks,unlock-key,list,to-stick,efi,hold,xcheck,tools,tools-check} "$here/../../ostree_paths.py" "$t/"
     cp "$here/../../holttest1d/judge.py" "$t/"     # bs1-manifest's, on KDE Linux (kdelinux_path)
     cp "$here/bs1-rustic" "$t/"         # a network repository's archiver
+    [[ -z $STICK_SWITCH ]] || cp "$here/bs1-stick-switch" "$t/"
     cp "$conf" "$t/bs1.conf"
     cp "$tools/bko-holt" "$tools/rustic-bko" "$t/bin/"
     cp "$KEYS/id_ed25519.pub" "$t/keys/authorized_keys"
@@ -741,16 +833,230 @@ rest_password_check() {
         die "$KEYS/rest-password has a byte that isn't printable ASCII (a newline, a NUL, a control or non-ASCII character): it must be printf '%s' PASSWORD, printable ASCII"
 }
 
+# BackShot1All's steps (docs/design/bs1-all.md, "b. backshot1's new steps").
+usage_err() { echo "backshot1: $*" >&2; exit 2; }
+# printable FILE: FILE is printable ASCII alone, no newline (a passphrase).
+printable() { [[ $(LC_ALL=C tr -d ' -~' <"$1" | wc -c | tr -d ' ') == 0 ]]; }
+# testbed_at: host or rescue, where this testbed is now, checked by its disk
+# (machine_check); dies if neither answers.  Run as $(testbed_at) || exit 1.
+testbed_at() {
+    if at_host; then machine_check host; echo host; return 0; fi
+    if ! { [[ -s $STATE/rescue-ip ]] && has_disk rescue 2>/dev/null; }; then
+        rescue_up >/dev/null || die "neither $SOURCE_HOST's installed system nor its stick answers"
+    fi
+    machine_check rescue
+    echo rescue
+}
+# as_root_sh WHERE ARGS: the script on stdin, by sh -s -- ARGS, as root on the
+# installed system (WHERE host) or the stick (rescue).  ARGS: plain words.
+as_root_sh() {
+    local where=$1; shift
+    if [[ $where == host ]]; then on_host "sh -s -- $*"; else on_rescue "sudo -n sh -s -- $*"; fi
+}
+# as_root WHERE CMD: CMD (POSIX sh, no single quote in it) as root there.
+# Standard input is CMD's.
+as_root() {
+    if [[ $1 == host ]]; then on_host "$2"; else on_rescue "sudo -n sh -c '$2'"; fi
+}
+# LANE_SH, by sh -s -- WORD OWN STICK_SERIAL|- (as root, wherever the testbed
+# is): the lane's drive, the one partition labelled OWN (the conf's
+# BACKUP_LABEL) or mybig512 on the testbed's own stick, the disk holding its
+# BACKOTTER partition (STICK_SERIAL's, if set); mounted if nothing has it, at
+# /mnt/bs1-backup (or /run/bs1-backup) as DRIVE does.  WORD:
+#   status    LABEL= MODE=
+#   info      LABEL= MODE= FREE_MIB= KEY= BKO_HOLT_SHA256= RUSTIC_SHA256= STAGED=
+#   mybig512  relabel it mybig512 (ext4 only), keys/disk-passphrase to .own
+#             and bs1.conf to .own (once each), bs1.conf's BACKUP_LABEL
+#             mybig512; prints D=MOUNTPOINT.  The passphrase and label-mode
+#             come after, from the controller
+#   own       the reverse
+# Exit 4: refused (another device labelled so, not ext4); 1 failed.
+read -r -d '' LANE_SH <<'LANE_SH_EOF' || true
+set -u
+word=$1 own=$2 stickser=$3 my=mybig512
+[ "$stickser" != - ] || stickser=
+say() { echo "backshot1: $*" >&2; }
+all=$(lsblk -Ppno NAME,LABEL,FSTYPE,PKNAME,TYPE,SERIAL 2>/dev/null) || { say "lsblk failed"; exit 1; }
+disks= bk=
+while IFS= read -r l; do
+    [ -n "$l" ] || continue
+    NAME= LABEL= FSTYPE= PKNAME= TYPE= SERIAL=
+    eval "$l"
+    [ "$TYPE" != disk ] || disks="$disks
+${NAME##*/} $(printf '%s' "$SERIAL" | tr -d ' ')"
+    [ "$LABEL" = BACKOTTER ] && [ -n "$PKNAME" ] || continue
+    case " $bk " in *" ${PKNAME##*/} "*) ;; *) bk="$bk ${PKNAME##*/}" ;; esac
+done <<EOF
+$all
+EOF
+stick= n=0
+for k in $bk; do
+    if [ -n "$stickser" ]; then
+        s=$(printf '%s\n' "$disks" | awk -v k="$k" '$1 == k { print $2; exit }')
+        [ "$s" = "$stickser" ] || continue
+    fi
+    stick=$k n=$((n + 1))
+done
+[ "$n" -eq 1 ] || { say "$n BackOtter sticks here (disks with a BACKOTTER partition${stickser:+, serial $stickser}):${bk:- none}"; exit 1; }
+p= plabel= pfs= others_my= others_own= c=0
+while IFS= read -r l; do
+    [ -n "$l" ] || continue
+    NAME= LABEL= FSTYPE= PKNAME= TYPE= SERIAL=
+    eval "$l"
+    [ "$LABEL" = "$own" ] || [ "$LABEL" = "$my" ] || continue
+    if [ "${PKNAME##*/}" = "$stick" ]; then
+        [ "$NAME" = "$p" ] && continue
+        p=$NAME plabel=$LABEL pfs=$FSTYPE c=$((c + 1))
+    elif [ "$LABEL" = "$my" ]; then
+        others_my="$others_my $NAME"
+    else
+        others_own="$others_own $NAME"
+    fi
+done <<EOF
+$all
+EOF
+[ "$c" -eq 1 ] || { say "$c partitions labelled $own or $my on the stick /dev/$stick"; exit 1; }
+d=$(findmnt -nro TARGET -S "$p" 2>/dev/null | head -n 1)
+mount_it() {
+    [ -z "$d" ] || return 0
+    d=/mnt/bs1-backup
+    mkdir -p $d 2>/dev/null || { d=/run/bs1-backup; mkdir -p $d || return 1; }
+    modprobe -q "$pfs" 2>/dev/null
+    mount -t "$pfs" "$p" "$d" || { say "can't mount $p ($pfs) at $d"; return 1; }
+}
+label_now() { e2label "$p" 2>/dev/null || echo "$plabel"; }
+relabel() {
+    [ "$(label_now)" != "$1" ] || return 0
+    e2label "$p" "$1" || { say "e2label $p $1 failed"; return 1; }
+    udevadm trigger --action=change "$p" >/dev/null 2>&1
+    udevadm settle >/dev/null 2>&1
+    plabel=$1
+    echo "backshot1: $p is labelled $1 now" >&2
+}
+mode() {
+    m=own
+    [ ! -s "$d/backshot1/keys/label-mode" ] || m=$(cat "$d/backshot1/keys/label-mode")
+    echo "$m"
+}
+b= k=
+case $word in
+status)
+    mount_it || exit 1
+    echo "LABEL=$(label_now)"
+    echo "MODE=$(mode)"
+    ;;
+info)
+    mount_it || exit 1
+    b=$d/backshot1 k=$d/backshot1/keys
+    echo "LABEL=$(label_now)"
+    echo "MODE=$(mode)"
+    echo "FREE_MIB=$(df -Pk "$d" | awk 'NR == 2 { print int($4 / 1024) }')"
+    if [ -s "$k/disk-passphrase" ]; then echo KEY=present; else echo KEY=absent; fi
+    for x in bko-holt:BKO_HOLT rustic-bko:RUSTIC; do
+        s=
+        [ ! -f "$b/bin/${x%%:*}" ] || s=$(sha256sum "$b/bin/${x%%:*}" | cut -c1-64)
+        echo "${x#*:}_SHA256=$s"
+    done
+    if [ -e "$b/bs1-hold" ] && [ -e "$b/bs1-xcheck" ]; then echo STAGED=yes; else echo STAGED=no; fi
+    ;;
+mybig512)
+    [ "$pfs" = ext4 ] || { say "$p is $pfs: only an ext4 drive is relabelled"; exit 4; }
+    [ -z "$others_my" ] || { say "another device is labelled $my already:$others_my (unplug it): nothing changed"; exit 4; }
+    relabel "$my" || exit 1
+    mount_it || exit 1
+    b=$d/backshot1 k=$d/backshot1/keys
+    [ -e "$b/bs1.conf" ] || [ -e "$b/bs1.conf.own" ] || { say "nothing is staged on $p (no backshot1/bs1.conf): stage first"; exit 1; }
+    if [ ! -e "$k/disk-passphrase.own" ]; then
+        [ -s "$k/disk-passphrase" ] || { say "$p has no keys/disk-passphrase of its own to keep"; exit 1; }
+        mv "$k/disk-passphrase" "$k/disk-passphrase.own" || exit 1
+    fi
+    [ -e "$b/bs1.conf.own" ] || mv "$b/bs1.conf" "$b/bs1.conf.own" || exit 1
+    { grep -v '^BACKUP_LABEL=' "$b/bs1.conf.own"; echo "BACKUP_LABEL=$my"; } >"$b/bs1.conf.tmp" &&
+        mv -f "$b/bs1.conf.tmp" "$b/bs1.conf" || exit 1
+    sync
+    echo "D=$d"
+    ;;
+own)
+    [ -z "$others_own" ] || { say "another device is labelled $own already:$others_own (unplug it): nothing changed"; exit 4; }
+    relabel "$own" || exit 1
+    mount_it || exit 1
+    b=$d/backshot1 k=$d/backshot1/keys
+    [ ! -e "$k/disk-passphrase.own" ] || mv -f "$k/disk-passphrase.own" "$k/disk-passphrase" || exit 1
+    [ ! -e "$b/bs1.conf.own" ] || mv -f "$b/bs1.conf.own" "$b/bs1.conf" || exit 1
+    rm -f "$k/label-mode" || exit 1
+    sync
+    ;;
+*) say "LANE_SH: no word $word"; exit 2 ;;
+esac
+LANE_SH_EOF
+# The firmware's boot entries on the installed system, counted as cycle
+# counts them.  In efivarfs, which every system has (AerynOS has no
+# efibootmgr): Boot#### of the global GUID, not BootNext or BootOrder.
+# FreeBSD: its efibootmgr's list, " Boot0001* ..." or "+Boot0001* ...", with
+# -v, or the entries out of BootOrder (ours) aren't in it.
+# shellcheck disable=SC2016  # expanded on the laptop
+count_entries() {
+    if [[ -n $BSD ]]; then
+        on_host 'l=$(efibootmgr -v) || exit 1; echo "$l" | grep -Ec "^[+ ]?Boot[0-9A-Fa-f]{4}" || true' </dev/null
+        return
+    fi
+    on_host 'v=/sys/firmware/efi/efivars; findmnt -rn $v >/dev/null || mount -t efivarfs efivarfs $v || exit 1
+        l=$(ls $v) || exit 1; echo "$l" | grep -c "^Boot[0-9A-F][0-9A-F][0-9A-F][0-9A-F]-8be4df61-93ca-11d2-aa0d-00e098032b8c" || true' </dev/null
+}
+# xcheck's ids (bs1-xcheck has their checks).
+XCHECK_IDS="luks-uuid zpool zfs-keystore selinux plan-fresh plan-rlm check-boot deployments pve zbm-bes snapper subvols default-subvol boot-entries-initrd ukis nixos-gen efibootmgr recovery ro-root raw-volume"
+xcheck_id() {
+    case $1 in
+    nvram-entry=*)
+        # A label: printable, and nothing a shell or a quote would take.
+        local re='^[A-Za-z0-9 ._+:,()/-]+$'
+        [[ ${1#nvram-entry=} =~ $re ]] ;;
+    *) [[ " $XCHECK_IDS " == *" $1 "* ]] ;;
+    esac
+}
+
+# What each step needs first.  find-rescue, wait-host, where and find-host
+# only look, so a testbed that isn't ready has them; list, plan, preflight,
+# unlock, entries, drive-info, xcheck and the status words of hold and
+# drive-label read the drive or the system, but change nothing a second driver
+# would mind.  reboot and bootstrap are the stick's alone, and find-rescue
+# wants the installed system only for a network nobody saved: no tries as root
+# there (machine_check says why), nor a sweep for the installed system.
+case ${1:-} in
+stage|adopt|tools|format-lane|phase1|save-run|put-run|to-stick|release-drive|phase2|reboot|cycle|verify|check-boot|reboot-other|restart|bootstrap|hold|drive-label)
+    if [[ ( $1 == hold || $1 == drive-label ) && ${2:-} == status ]]; then
+        ready_check
+        find_host
+    else
+        ready_check
+        echo "backshot1: testbed $SOURCE_HOST, internal disk $INTERNAL_SERIAL (${conf##*/}): $1" >&2
+        take_lock "$@"
+        [[ $1 == reboot || $1 == bootstrap ]] || find_host
+    fi ;;
+list|plan|preflight|unlock|entries|drive-info|xcheck) ready_check; find_host ;;
+where|find-host) find_host ;;
+find-rescue) [[ -s $STATE/net ]] || NO_SWEEP=1 find_host ;;
+esac
+
 case ${1:-} in
 stage)
     rest_password_check
     if [[ ${2:-} == --rescue ]]; then
-        # FreeBSD: no installed system yet, so through the stick, as root by
-        # mdo, behind the guard (D3).
-        [[ -n $BSD ]] || die "stage --rescue is the FreeBSD lane's (--on a100-bsd)"
+        # No installed system (yet, or a phase 2 left the disk wiped), so
+        # through the stick, as root: stage_tree's tree, as stage sends it.
         tools=${3:?usage: backshot1 stage --rescue TOOLS_DIR}
         for b in bko-holt rustic-bko; do [[ -x $tools/$b ]] || die "no $tools/$b"; done
+        [[ -s $STATE/rescue-ip ]] || rescue_up >/dev/null || die "the stick isn't found (find-rescue, above): nothing staged"
         machine_check rescue
+        if [[ -z $BSD ]]; then
+            t=$(mktemp -d "${TMPDIR:-/tmp}/bs1-stage.XXXXXX")
+            trap 'rm -rf "$t"' EXIT
+            stage_tree "$tools" "$t"
+            tar_tree "$t" | on_rescue "sudo -n sh -c '$DRIVE; mkdir -p \$d/backshot1 && tar -xpf - -C \$d/backshot1 && cd \$d/backshot1 && { [ ! -e keys/disk-passphrase ] || chmod 600 keys/disk-passphrase; } && bin/bko-holt --version && bin/rustic-bko --version && ls -la'" ||
+                die "staging through the stick failed"
+            exit 0
+        fi
+        # FreeBSD: as root by mdo, behind the guard (D3).
         lane rescue guard --lane </dev/null || die "the guard refused: nothing staged"
         t=$(mktemp -d "${TMPDIR:-/tmp}/bs1-stage.XXXXXX")
         trap 'rm -rf "$t"' EXIT
@@ -779,7 +1085,7 @@ stage)
     fi
     d=$(on_host "$DRIVE; echo \"\$d\"")
     on_host "mkdir -p '$d/backshot1/bin' '$d/backshot1/runs' '$d/backshot1/keys'; chmod 700 '$d/backshot1/keys'"
-    scp -q "${OPTS[@]}" "$here"/bs1-{common,backup,restore,verify,manifest,ostree,abroot,steamos,sysupdate,adopt,luks,unlock-key,list,to-stick,efi} "root@$HOST:$d/backshot1/"
+    scp -q "${OPTS[@]}" "$here"/bs1-{common,backup,restore,verify,manifest,ostree,abroot,steamos,sysupdate,adopt,luks,unlock-key,list,to-stick,efi,hold,xcheck} "root@$HOST:$d/backshot1/"
     scp -q "${OPTS[@]}" "$here/bs1-rustic" "root@$HOST:$d/backshot1/"   # a network repository's archiver
     [[ -z $STICK_SWITCH ]] || scp -q "${OPTS[@]}" "$here/bs1-stick-switch" "root@$HOST:$d/backshot1/"
     scp -q "${OPTS[@]}" "$here/../../ostree_paths.py" "root@$HOST:$d/backshot1/"   # bs1-manifest's and bs1-ostree's
@@ -898,6 +1204,19 @@ save-run)
     ( save_run "$run" )
     ;;
 put-run)
+    if [[ ${2:-} == --if-missing ]]; then
+        [[ $# -eq 3 ]] || usage_err "usage: backshot1 put-run [--if-missing] RUN"
+        run_name "$3"
+        rc=0
+        on_drive "[ ! -e \"\$d/backshot1/runs/$3\" ] || exit 0; exit 3" </dev/null || rc=$?
+        if [[ $rc -eq 0 ]]; then
+            echo "backshot1: $3 is on the drive already" >&2
+            exit 0
+        fi
+        [[ $rc -eq 3 ]] || die "can't look for runs/$3 on the drive (exit $rc)"
+        put_run "$3"
+        exit 0
+    fi
     [[ $# -eq 2 ]] || die "usage: backshot1 put-run RUN"
     put_run "$2"
     ;;
@@ -1079,10 +1398,14 @@ reboot)
     [[ -z $STICK_SWITCH ]] || stick_switch rescue ||
         die "the stick's switch isn't set to \"internal\" (above), so $SOURCE_HOST would start the stick again: not restarted"
     if [[ -n $BSD ]]; then on_rescue 'mdo shutdown -r now' || true; else on_rescue 'sudo -n systemctl reboot' || true; fi
+    # The stick's address may be the installed system's next (host_sweep).
+    : >"$STATE/rescue-gone" || true
     ;;
 wait-host)
+    limit=${BS1_WAIT_HOST:-600}    # seconds
+    [[ $limit =~ ^[1-9][0-9]*$ ]] || die "BS1_WAIT_HOST is seconds, not \"$limit\""
     sleep 30
-    wait_for "the restored system" 600 "it may be at an unlock prompt, or hung; it needs a person" host_up
+    wait_for "the restored system" "$limit" "it may be at an unlock prompt, or hung; it needs a person" host_up
     if [[ -n $BSD ]]; then
         on_host 'hostname -s; sed -n "s/^PRETTY_NAME=//p" /etc/os-release | tr -d "\""; efibootmgr 2>/dev/null | grep "^BootCurrent"' </dev/null || true
         exit
@@ -1090,15 +1413,20 @@ wait-host)
     on_host 'cat /proc/sys/kernel/hostname; sed -n "s/^PRETTY_NAME=//p" /etc/os-release | tr -d "\""; if command -v efibootmgr >/dev/null; then efibootmgr | head -n 1; fi' </dev/null
     ;;
 cycle)
-    usage="usage: backshot1 cycle NAME|--phase1 COUNT --erase-serial SERIAL [--reformat MOUNT=TYPE]..."
+    usage="usage: backshot1 cycle NAME|--phase1 COUNT --erase-serial SERIAL [--hold] [--load-wipes] [--reformat MOUNT=TYPE]..."
     name=${2:?$usage}
     count=${3:?$usage}
     shift 3
-    erase= extra=() first=
+    erase= extra=() first= hold=
     while [[ $# -gt 0 ]]; do
         case $1 in
             --erase-serial) erase=${2:-}; shift 2 || die "$usage" ;;
             --reformat) [[ ${2:-} == /*=* ]] || die "--reformat wants MOUNT=TYPE"; extra+=("$1" "$2"); shift 2 ;;
+            # bko-holt load's own wipe (bs1-restore --load-wipes), at plan and phase2.
+            --load-wipes) extra+=("$1"); shift ;;
+            # The boot's hold (bs1-hold) before each verify: B's phase 1, in
+            # the boot a round leaves, is held too.
+            --hold) hold=yes; shift ;;
             *) die "$usage" ;;
         esac
     done
@@ -1145,10 +1473,11 @@ EOF
     for ((i = 1; i <= count; i++)); do
         echo "=== round $i of $count: $run"
         start=$(date +%s)
-        for step in to-stick plan phase2 reboot wait-host verify; do
+        for step in to-stick plan phase2 reboot wait-host ${hold:+hold} verify; do
             case $step in
                 plan|phase2) args=("$run" ${extra[@]+"${extra[@]}"}) ;;
                 verify) args=("$run") ;;
+                hold) args=(on) ;;
                 *) args=() ;;
             esac
             echo "--- round $i: $step"
@@ -1159,20 +1488,8 @@ EOF
         # The restore's boot stage deletes an entry for the same partition and
         # loader before it makes the source's again, so the count should hold
         # steady; this is a safety net, should copies pile up anyway, to stop
-        # before they fill the firmware's variable store.  Counted in efivarfs,
-        # which every system has (AerynOS has no efibootmgr): Boot#### of the
-        # global GUID, not BootNext or BootOrder.  Expanded on the laptop.
-        # FreeBSD: its efibootmgr's list, " Boot0001* ..." or "+Boot0001* ...",
-        # with -v, or the entries out of BootOrder (ours) aren't in it.
-        # shellcheck disable=SC2016
-        if [[ -n $BSD ]]; then
-            n=$(on_host 'l=$(efibootmgr -v) || exit 1; echo "$l" | grep -Ec "^[+ ]?Boot[0-9A-Fa-f]{4}" || true' </dev/null) ||
-                die "can't count the firmware's boot entries after round $i"
-        else
-        n=$(on_host 'v=/sys/firmware/efi/efivars; findmnt -rn $v >/dev/null || mount -t efivarfs efivarfs $v || exit 1
-            l=$(ls $v) || exit 1; echo "$l" | grep -c "^Boot[0-9A-F][0-9A-F][0-9A-F][0-9A-F]-8be4df61-93ca-11d2-aa0d-00e098032b8c" || true' </dev/null) ||
-            die "can't count the firmware's boot entries after round $i"
-        fi
+        # before they fill the firmware's variable store (count_entries).
+        n=$(count_entries) || die "can't count the firmware's boot entries after round $i"
         first=${first:-$n}
         echo "=== round $i of $count: $n firmware boot entries (round 1: $first)"
         (( n - first <= ${BS1_ENTRY_GROWTH:-8} )) ||
@@ -1208,6 +1525,306 @@ reboot-other)
              d=$(findmnt -nro TARGET -S LABEL='"$BACKUP_LABEL"' | head -n 1); [ -z "$d" ] || umount "$d"
              sync; "$r" --reboot-other' </dev/null || true
     "$0" wait-host
+    ;;
+hold)
+    # The boot's hold, by the drive's bs1-hold (bs1-all.md, "a. bs1-hold").
+    [[ $# -eq 2 && ( ${2:-} == on || ${2:-} == off || ${2:-} == status ) ]] || usage_err "usage: backshot1 hold on|off|status"
+    lane_guard host
+    rc=0
+    on_host "$DRIVE; $STAGED; [ -e \"\$d/backshot1/bs1-hold\" ] || exit 99; exec sh \"\$d/backshot1/bs1-hold\" $2" </dev/null || rc=$?
+    [[ $rc -ne 99 ]] || die "the drive has no bs1-hold: stage first"
+    exit "$rc"
+    ;;
+xcheck)
+    # BackShot1All's extra checks, by the drive's bs1-xcheck, on the restored
+    # system: read-only there.
+    usage="usage: backshot1 xcheck RUN [--half A|B|R] ID..."
+    [[ $# -ge 2 ]] || usage_err "$usage"
+    run=$2
+    shift 2
+    [[ $run =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || usage_err "\"$run\" isn't a run's name"
+    half=()
+    if [[ ${1:-} == --half ]]; then
+        case ${2:-} in A|B|R) half=(--half "$2"); shift 2 ;; *) usage_err "$usage" ;; esac
+    fi
+    [[ $# -gt 0 ]] || usage_err "$usage"
+    for id; do xcheck_id "$id" || usage_err "no xcheck id \"$id\" (ids: $XCHECK_IDS nvram-entry=LABEL)"; done
+    [[ -z $BSD ]] || die "xcheck is the Linux lanes'"
+    lane_guard host
+    q=$(printf '%q ' "$run" ${half[@]+"${half[@]}"} "$@")
+    rc=0
+    on_host "$DRIVE; $STAGED; [ -e \"\$d/backshot1/bs1-xcheck\" ] || exit 99; exec $PY3 \"\$d/backshot1/bs1-xcheck\" $q" </dev/null || rc=$?
+    [[ $rc -ne 99 ]] || die "the drive has no bs1-xcheck: stage first"
+    exit "$rc"
+    ;;
+find-host)
+    [[ $# -eq 1 ]] || usage_err "usage: backshot1 find-host"
+    is_this_host "$HOST" || { echo "backshot1: no system with disk $INTERNAL_SERIAL answers as root, by name (${HOSTS[*]}) or by the testbed's MACs" >&2; exit 1; }
+    name=$(on_host 'cat /proc/sys/kernel/hostname 2>/dev/null || hostname' </dev/null) || name=
+    echo "HOST=$HOST"
+    echo "NAME=$name"
+    ;;
+where)
+    [[ $# -eq 1 ]] || usage_err "usage: backshot1 where"
+    if is_this_host "$HOST"; then
+        echo "WHERE=host"
+        echo "HOST=$HOST"
+    elif [[ -s $STATE/rescue-ip ]] && has_disk rescue 2>/dev/null; then
+        echo "WHERE=rescue"
+        echo "RESCUE=$(cat "$STATE/rescue-ip")"
+    elif out=$(rescue_up 2>/dev/null) && [[ $out == *RESCUE=* ]]; then
+        echo "WHERE=rescue"
+        grep '^RESCUE=' <<<"$out" | tail -n 1
+    else
+        echo "WHERE=none"
+    fi
+    ;;
+entries)
+    [[ $# -eq 1 ]] || usage_err "usage: backshot1 entries"
+    is_this_host "$HOST" || { echo "backshot1: $SOURCE_HOST's installed system doesn't answer: no entries counted" >&2; exit 1; }
+    n=$(count_entries) && [[ $n =~ ^[0-9]+$ ]] || { echo "backshot1: can't count the firmware's boot entries on $HOST" >&2; exit 1; }
+    echo "ENTRIES=$n"
+    ;;
+drive-info)
+    [[ $# -eq 1 ]] || usage_err "usage: backshot1 drive-info"
+    [[ -z $BSD ]] || die "drive-info is the Linux lanes'"
+    [[ $BACKUP_LABEL =~ ^[A-Za-z0-9._-]+$ ]] || die "$conf's BACKUP_LABEL \"$BACKUP_LABEL\" isn't a plain label"
+    at=$(testbed_at) || exit 1
+    out=$(as_root_sh "$at" info "$BACKUP_LABEL" "${STICK_SERIAL:--}" <<<"$LANE_SH") || exit 1
+    echo "WHERE=$at"
+    printf '%s\n' "$out"
+    ;;
+drive-label)
+    # The drive relabelled mybig512 for an old run whose LUKS boot looks for
+    # that label (bs1-all.md, "Old runs and their unlock"), and back.
+    [[ $# -eq 2 && ( ${2:-} == mybig512 || ${2:-} == own || ${2:-} == status ) ]] || usage_err "usage: backshot1 drive-label mybig512|own|status"
+    [[ -z $BSD ]] || die "drive-label is the Linux lanes'"
+    [[ $BACKUP_LABEL != mybig512 ]] ||
+        usage_err "drive-label runs with the testbed's own conf (--on a100, x13 or g3), never one whose BACKUP_LABEL is mybig512 ($conf)"
+    [[ $BACKUP_LABEL =~ ^[A-Za-z0-9._-]+$ ]] || die "$conf's BACKUP_LABEL \"$BACKUP_LABEL\" isn't a plain label"
+    pass=$KEYS/mybig512-disk-passphrase
+    if [[ $2 == mybig512 ]]; then
+        [[ -s $pass ]] || { echo "backshot1: no $pass (mybig512's passphrase; bs1-import-library copies it): nothing changed" >&2; exit 4; }
+        printable "$pass" || { echo "backshot1: $pass has a byte that isn't printable ASCII (a final newline?): nothing changed" >&2; exit 4; }
+        [[ $BACKUP_FSTYPE == ext4 ]] || { echo "backshot1: $conf's drive is $BACKUP_FSTYPE: only an ext4 drive is relabelled: nothing changed" >&2; exit 4; }
+    fi
+    at=$(testbed_at) || exit 1
+    rc=0
+    out=$(as_root_sh "$at" "$2" "$BACKUP_LABEL" "${STICK_SERIAL:--}" <<<"$LANE_SH") || rc=$?
+    [[ $rc -ne 4 ]] || exit 4
+    [[ $rc -eq 0 ]] || die "drive-label $2 failed (above; exit $rc): run it again, each part is skipped once done"
+    case $2 in
+    status) printf '%s\n' "$out" ;;
+    own) echo "backshot1: the drive is $BACKUP_LABEL again, with its own key and bs1.conf" >&2 ;;
+    mybig512)
+        d=$(sed -n 's/^D=//p' <<<"$out" | tail -n 1)
+        [[ $d =~ ^/[A-Za-z0-9._/+-]*$ ]] || die "the drive's mount point \"$d\" isn't one this writes to"
+        # mybig512's passphrase in place of the drive's own (kept as .own):
+        # made 600 before a byte is in it, over SSH's stdin, never an
+        # argument; label-mode last, once all of it is done.
+        as_root "$at" "umask 077; k=$d/backshot1/keys; cat >\$k/disk-passphrase.tmp && chmod 600 \$k/disk-passphrase.tmp && mv -f \$k/disk-passphrase.tmp \$k/disk-passphrase && echo mybig512 >\$k/label-mode.tmp && mv -f \$k/label-mode.tmp \$k/label-mode && sync" <"$pass" ||
+            die "the drive is labelled mybig512, but its key isn't mybig512's yet: drive-label mybig512 again"
+        echo "backshot1: the drive is mybig512 now, with mybig512's key (its own kept as keys/disk-passphrase.own) and BACKUP_LABEL=mybig512 in bs1.conf" >&2
+        ;;
+    esac
+    ;;
+restart)
+    # The installed system restarted: the drive let go first, as before any
+    # reboot, then wait-host for its next boot (by its boot id: the old one
+    # may still answer for a while).
+    [[ $# -eq 1 ]] || usage_err "usage: backshot1 restart"
+    lane_guard host
+    idcmd='cat /proc/sys/kernel/random/boot_id 2>/dev/null || sysctl -n kern.boottime'
+    boot=$(on_host "$idcmd" </dev/null) && [[ -n $boot ]] || die "can't read $HOST's boot id: not restarted"
+    wait=${BS1_RELEASE_WAIT:-60}
+    [[ $wait =~ ^[0-9]+$ ]] || die "BS1_RELEASE_WAIT is seconds, not \"$wait\""
+    on_host "sh -s -- '$BACKUP_LABEL' $wait" <"$here/bs1-release" || die "the drive isn't let go (above): not restarted"
+    if [[ -n $BSD ]]; then
+        on_host 'sync; shutdown -r now >/dev/null 2>&1 </dev/null &' </dev/null || true
+    else
+        on_host 'sync; { systemctl reboot || reboot; } >/dev/null 2>&1 </dev/null &' </dev/null || true
+    fi
+    end=$(( $(date +%s) + 300 ))
+    while now=$(on_host "$idcmd" 2>/dev/null </dev/null) && [[ $now == "$boot" ]]; do
+        [[ $(date +%s) -lt $end ]] || die "$HOST is still in the same boot 5 min after its reboot was asked for"
+        sleep 5
+    done
+    exec "$0" wait-host
+    ;;
+bootstrap)
+    # An install by testvm/realworld/SCRIPT, from the stick (bs1-all.md,
+    # "Bootstrap row, I"): the script and its inputs onto the drive, then
+    # run detached there, as root, polled.  It ERASES the internal disk.
+    usage="usage: backshot1 bootstrap ROWID SCRIPT --erase-serial SERIAL [--with PATH]... [--input SRC]... [--ok MARKER] [--limit MIN] -- ARGS..."
+    [[ $# -ge 3 ]] || usage_err "$usage"
+    rowid=$2 script=$3
+    shift 3
+    erase= ok= limit=120 withs=() inputs=() dashes=
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --erase-serial) [[ $# -ge 2 ]] || usage_err "$usage"; erase=$2; shift 2 ;;
+            --with) [[ -n ${2:-} ]] || usage_err "$usage"; withs+=("$2"); shift 2 ;;
+            --input) [[ -n ${2:-} ]] || usage_err "$usage"; inputs+=("$2"); shift 2 ;;
+            --ok) [[ -n ${2:-} ]] || usage_err "$usage"; ok=$2; shift 2 ;;
+            --limit) [[ -n ${2:-} ]] || usage_err "$usage"; limit=$2; shift 2 ;;
+            --) dashes=yes; shift; break ;;
+            *) usage_err "$usage" ;;
+        esac
+    done
+    [[ -n $dashes ]] || usage_err "$usage"
+    name_re='^[A-Za-z0-9][A-Za-z0-9._+-]*$'
+    [[ $rowid =~ $name_re ]] || usage_err "\"$rowid\" isn't a row's id"
+    [[ $script =~ $name_re && -f $here/../$script ]] || usage_err "no testvm/realworld/$script"
+    [[ $limit =~ ^[1-9][0-9]*$ ]] || usage_err "--limit is minutes, not \"$limit\""
+    repo=$(cd "$here/../../.." && pwd)
+    for w in ${withs[@]+"${withs[@]}"}; do
+        [[ $w != /* && /$w/ != */../* && -f $repo/$w && ${w##*/} =~ $name_re ]] || usage_err "--with $w isn't a file of the repository"
+    done
+    # Each input: HOST:/PATH, HOST a farm host of testvm/hosts.json (its
+    # name or its ssh target; Bigfoot is never asked), or a path here.
+    srcs=() names=()
+    for x in ${inputs[@]+"${inputs[@]}"}; do
+        if [[ $x =~ ^([^/:]+):(/.*)$ ]]; then
+            h=${BASH_REMATCH[1]} path=${BASH_REMATCH[2]}
+            target=$(python3 -B -c 'import json, sys
+for r in json.load(open(sys.argv[1]))["hosts"]:
+    if sys.argv[2] in (r.get("name"), r.get("ssh")) and r.get("enabled") and r.get("name") != "bigfoot" and r.get("ssh"):
+        print(r["ssh"])
+        break
+else:
+    sys.exit(1)' "${BS1_HOSTS_JSON:-$repo/testvm/hosts.json}" "$h") || usage_err "--input $x: $h isn't an enabled farm host of testvm/hosts.json"
+            srcs+=("$target:$path")
+        else
+            path=$x
+            srcs+=("$path")
+        fi
+        [[ $path =~ ^/?[A-Za-z0-9._+/-]+$ && /$path/ != */../* && ${path##*/} =~ $name_re ]] || usage_err "--input $x: not a plain path"
+        [[ " ${names[*]-} " != *" ${path##*/} "* ]] || usage_err "two inputs named ${path##*/}"
+        names+=("${path##*/}")
+    done
+    bt=$(mktemp -d "${TMPDIR:-/tmp}/bs1-bootstrap.XXXXXX")
+    trap 'rm -rf "${bt:?}"' EXIT
+    # fill_args DIR KEYS SERIAL HOST NAME... -- ARGS...: ARGS with their
+    # placeholders filled, each ended by a NUL; exit 2 on one it doesn't know.
+    fill_args() {
+        python3 -B -c 'import re, sys
+a = sys.argv[1:]
+i = a.index("--")
+rdir, keys, serial, host = a[:4]
+names = set(a[4:i])
+def sub(m):
+    k = m.group(1)
+    if k in ("SERIAL", "KEYS", "HOST", "DIR"):
+        return {"SERIAL": serial, "KEYS": keys, "HOST": host, "DIR": rdir}[k]
+    if k.startswith("INPUT:") and k[6:] in names:
+        return rdir + "/" + k[6:]
+    sys.stderr.write("backshot1: bootstrap: no placeholder {%s} (inputs: %s)\n" % (k, " ".join(sorted(names)) or "none"))
+    sys.exit(2)
+sys.stdout.write("".join(re.sub(r"\{([A-Z]+(?::[^{}]*)?)\}", sub, x) + "\0" for x in a[i + 1:]))' "$@"
+    }
+    # The placeholders, checked before anything is done.
+    fill_args /DIR /KEYS "$INTERNAL_SERIAL" "$SOURCE_HOST" ${names[@]+"${names[@]}"} -- "$@" >"$bt/args" || exit 2
+    [[ -z $BSD ]] || die "bootstrap is the Linux lanes' (the FreeBSD lane's install is freebsd-bootstrap.sh, README)"
+    [[ $erase == "$INTERNAL_SERIAL" ]] || die "the bootstrap ERASES the internal disk: name it, --erase-serial $INTERNAL_SERIAL"
+    # On the stick, this testbed's.
+    NO_SWEEP=1 find_host
+    if has_disk host 2>/dev/null; then
+        echo "backshot1: $SOURCE_HOST's installed system is up ($HOST): a bootstrap runs from its stick (to-stick first): nothing done" >&2
+        exit 3
+    fi
+    if ! { [[ -s $STATE/rescue-ip ]] && has_disk rescue 2>/dev/null; } && ! rescue_up >/dev/null; then
+        echo "backshot1: $SOURCE_HOST isn't on its stick (find-rescue, above): nothing done" >&2
+        exit 3
+    fi
+    machine_check rescue
+    d=$(on_rescue "sudo -n sh -c '$DRIVE; $STAGED; echo \"\$d\"'" </dev/null) || die "can't mount the drive on the stick (above)"
+    [[ $d =~ ^/[A-Za-z0-9._/+-]*$ ]] || die "the drive's mount point \"$d\" isn't one this writes to"
+    rdir=$d/backshot1/bootstrap/$rowid
+    # The script and its --with files, beside each other.
+    mkdir "$bt/row"
+    cp "$here/../$script" "$bt/row/"
+    for w in ${withs[@]+"${withs[@]}"}; do cp "$repo/$w" "$bt/row/"; done
+    tar_tree "$bt/row" | on_rescue "sudo -n sh -c 'mkdir -p $rdir && tar -xpf - -C $rdir'" ||
+        die "can't put $script on the drive"
+    # The inputs: each one's SHA-256 where it is, copied only if the drive
+    # hasn't it, and checked again there.
+    local_sha() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -c1-64; }
+    for ((n = 0; n < ${#srcs[@]}; n++)); do
+        src=${srcs[n]} name=${names[n]}
+        if [[ $src == *:/* ]]; then
+            want=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "${src%%:*}" "sha256sum ${src#*:}" </dev/null 2>/dev/null | cut -c1-64) || want=
+        else
+            want=$( [[ -f $src ]] && local_sha "$src") || want=
+        fi
+        [[ $want =~ ^[0-9a-f]{64}$ ]] || { echo "backshot1: input $src isn't there (or its SHA-256 can't be read): nothing erased" >&2; exit 4; }
+        have=$(on_rescue "sudo -n sh -c 'sha256sum $rdir/$name 2>/dev/null | cut -c1-64; true'" </dev/null) || die "can't read $rdir/$name on the stick"
+        if [[ $have == "$want" ]]; then
+            echo "backshot1: $name is on the drive already ($want)" >&2
+            continue
+        fi
+        echo "backshot1: copying $name to the drive, from $src" >&2
+        st=(0 0)
+        if [[ $src == *:/* ]]; then
+            ssh -o BatchMode=yes -o ServerAliveInterval=30 "${src%%:*}" "cat ${src#*:}" </dev/null |
+                on_rescue "sudo -n sh -c 'umask 022; cat >$rdir/$name.part'" || st=("${PIPESTATUS[@]}")
+        else
+            on_rescue "sudo -n sh -c 'umask 022; cat >$rdir/$name.part'" <"$src" || st=(0 $?)
+        fi
+        have=$(on_rescue "sudo -n sh -c 'sha256sum $rdir/$name.part 2>/dev/null | cut -c1-64; true'" </dev/null) || have=
+        if [[ ${st[0]} -ne 0 || ${st[1]} -ne 0 || $have != "$want" ]]; then
+            on_rescue "sudo -n sh -c 'cd $rdir && rm -f ./$name.part'" </dev/null || true
+            echo "backshot1: $name came to the drive short or wrong (SHA-256 ${have:-none}, $src's $want; exit ${st[0]}, ${st[1]}): nothing erased" >&2
+            exit 4
+        fi
+        on_rescue "sudo -n sh -c 'cd $rdir && mv -f ./$name.part ./$name'" </dev/null || die "can't name $rdir/$name"
+    done
+    # The run, in /run (not the drive, which bash would read it from as it
+    # goes): its pid while it runs, its output, its status last.
+    args=()
+    fill_args "$rdir" "$d/backshot1/keys" "$INTERNAL_SERIAL" "$SOURCE_HOST" ${names[@]+"${names[@]}"} -- "$@" >"$bt/args" || exit 2
+    while IFS= read -r -d '' a; do args+=("$a"); done <"$bt/args"
+    {
+        echo '#!/bin/bash'
+        echo "# backshot1 bootstrap $rowid: $script"
+        echo "cd /run/bs1-bootstrap || exit 1"
+        echo "echo \$\$ >./$rowid.pid"
+        echo "cd $(printf '%q' "$rdir") || { echo 1 >/run/bs1-bootstrap/$rowid.exit; exit 1; }"
+        printf 'bash ./%q' "$script"
+        printf ' %q' ${args[@]+"${args[@]}"}
+        echo " </dev/null >/run/bs1-bootstrap/$rowid.log 2>&1"
+        echo "echo \$? >/run/bs1-bootstrap/$rowid.exit.tmp"
+        echo "cd /run/bs1-bootstrap && mv -f ./$rowid.exit.tmp ./$rowid.exit && exec rm -f ./$rowid.pid"
+    } >"$bt/run"
+    rc=0
+    on_rescue "sudo -n sh -c 'mkdir -p /run/bs1-bootstrap && cd /run/bs1-bootstrap || exit 1; [ -s ./$rowid.pid ] && kill -0 \$(cat ./$rowid.pid) 2>/dev/null && exit 7; rm -f ./$rowid.exit ./$rowid.log && cat >./$rowid.run'" <"$bt/run" || rc=$?
+    [[ $rc -ne 7 ]] || die "$script for $rowid is running on the stick already (/run/bs1-bootstrap/$rowid.log)"
+    [[ $rc -eq 0 ]] || die "can't write /run/bs1-bootstrap/$rowid.run on the stick"
+    echo "backshot1: $script starts on the stick: it ERASES disk $INTERNAL_SERIAL; its output: /run/bs1-bootstrap/$rowid.log there" >&2
+    on_rescue "sudo -n sh -c 'setsid bash /run/bs1-bootstrap/$rowid.run </dev/null >/dev/null 2>&1 &'" </dev/null || die "$script didn't start (above)"
+    end=$(( $(date +%s) + limit * 60 ))
+    status='' misses=0
+    until [[ -n $status ]]; do
+        sleep 20
+        # The remote side always succeeds, so a failure here is ssh's.
+        if out=$(on_rescue "$SUDO cat /run/bs1-bootstrap/$rowid.exit 2>/dev/null; true" 2>/dev/null </dev/null); then
+            status=$out misses=0
+        elif (( ++misses >= 30 )); then
+            die "the stick stopped answering (30 tries, 10 min) during $script; it may still be running there: /run/bs1-bootstrap/$rowid.log"
+        fi
+        if [[ -z $status && $(date +%s) -ge $end ]]; then
+            echo "backshot1: no $rowid.exit from the stick within $limit min (--limit); $script may still be running there: /run/bs1-bootstrap/$rowid.log" >&2
+            exit 5
+        fi
+    done
+    [[ $status =~ ^[0-9]+$ ]] || die "/run/bs1-bootstrap/$rowid.exit says \"$status\""
+    # Its log, here and on the drive beside the script, whatever the end.
+    on_rescue "$SUDO cat /run/bs1-bootstrap/$rowid.log" </dev/null >"$STATE/bootstrap-$rowid.log" || echo "backshot1: couldn't copy /run/bs1-bootstrap/$rowid.log here" >&2
+    on_rescue "sudo -n sh -c 'cp /run/bs1-bootstrap/$rowid.log $rdir/ && sync'" </dev/null || echo "backshot1: couldn't copy /run/bs1-bootstrap/$rowid.log to the drive" >&2
+    tail -n 30 "$STATE/bootstrap-$rowid.log"
+    last=$(awk '/[^[:space:]]/ { l = $0 } END { print l }' "$STATE/bootstrap-$rowid.log" | tr -d '\r')
+    [[ $status -eq 0 ]] || die "$script exited $status (log: $STATE/bootstrap-$rowid.log); the disk may be wiped"
+    [[ -z $ok || $last == "$ok" ]] || die "$script exited 0, but its last line isn't $ok (log: $STATE/bootstrap-$rowid.log)"
+    echo "backshot1: $script passed for $rowid (log: $STATE/bootstrap-$rowid.log)" >&2
     ;;
 *)
     usage

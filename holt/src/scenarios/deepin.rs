@@ -899,6 +899,28 @@ fn deepin_kept_header() {
         )
         .build();
     let v = with(&v, &["storage", "luks_headers"], Value::Arr(vec![kept]));
+    // (The sample's opened container has no bytes to find the PV's label in.)
+    let crypt = arr(&v, &["storage", "dm_devices"])
+        .iter()
+        .find(|d| d.at(&["dm", "target"]).and_then(Value::as_str) == Some("crypt"))
+        .map(|d| s(d, &["name"]).to_string())
+        .unwrap();
+    let pv = [
+        "storage",
+        "lvm",
+        "volume_groups",
+        "0",
+        "physical_volumes",
+        "0",
+        "device",
+    ];
+    assert!(v.at(&pv[..6]).is_some());
+    let at_idx = |v: &Value, path: &[&str], x: Value| {
+        let mut v = v.clone();
+        *v.at_mut(path).unwrap() = x;
+        v
+    };
+    let v = at_idx(&v, &pv, Value::from(crypt.as_str()));
     let hdir = dir.root().to_string_lossy().into_owned();
     let b = plan(
         &v,
@@ -914,6 +936,62 @@ fn deepin_kept_header() {
         asm.contains("cryptsetup open --key-file=/run/key /dev/nvme1n1p3 luks_crypt0"),
         "{asm}"
     );
+    // The source's volume key would bring the old contents back from the
+    // ciphertext still on its disk (c2: pvcreate's "without -ff"), so the
+    // container's ends and its LVs' are zeroed on the raw partition before
+    // the header is there, and nothing between that and the first open.
+    let cmds = b.stage(Stage::Assemble);
+    let at = |w: &str| {
+        cmds.iter()
+            .position(|c| c.argv.join(" ").contains(w))
+            .unwrap_or_else(|| panic!("no {w}: {asm}"))
+    };
+    let (wipefs, header) = (at("wipefs --all /dev/nvme1n1p3"), at("luksHeaderRestore"));
+    assert_eq!(at("cryptsetup open"), header + 1);
+    assert!(header < at("pvcreate") && at("pvcreate") < at("vgcfgrestore"));
+    let zeros: Vec<String> = cmds[wipefs + 1..header]
+        .iter()
+        .map(|c| c.argv.join(" "))
+        .collect();
+    assert!(
+        zeros[0].starts_with("sh -c d=/dev/nvme1n1p3; o=32768; n=$(blockdev --getsz"),
+        "{zeros:?}"
+    );
+    // SWAP (extents 0 to 3), Roota (4 to 11), _dde_data (12 to 23) of 4 MiB
+    // after the segment's 16 MiB and the PV's 1 MiB.  (The sample's
+    // partition is smaller than its group says: what isn't in it is left
+    // out.)
+    let dd = |seek: u64, count: u64| {
+        format!("dd if=/dev/zero of=/dev/nvme1n1p3 bs=1048576 seek={seek} count={count} conv=fsync")
+    };
+    assert_eq!(
+        zeros[1..],
+        [dd(17, 8), dd(32, 1), dd(33, 8), dd(64, 1)],
+        "{asm}"
+    );
+    for c in &cmds[wipefs..header] {
+        let w = c.argv.join(" ");
+        assert!(
+            w.contains("/dev/nvme1n1p3") && !w.contains("/dev/mapper"),
+            "{w}"
+        );
+    }
+    // Only there: not in open, nor where the container is made anew.
+    for st in [
+        Stage::Partition,
+        Stage::Open,
+        Stage::Format,
+        Stage::Mount,
+        Stage::Close,
+    ] {
+        let t = stage(&b, st);
+        assert!(
+            !t.contains("/dev/nvme1n1p3; o=") && !t.contains("wipefs --all /dev/nvme1n1p3"),
+            "{t}"
+        );
+    }
+    let anew = plan(&deepin_dump(), &["--key-file", "luks_crypt0=/run/key"]);
+    assert!(!stage(&anew, Stage::Assemble).contains("/dev/zero"));
     assert!(
         !asm.lines()
             .any(|l| !l.starts_with('#') && l.contains("luksFormat")),
@@ -932,6 +1010,47 @@ fn deepin_kept_header() {
         "{:?}",
         b.problems
     );
+    // What can't be cleared, or made again, is refused before the erase.
+    let seg = |k: &str, x: Value| {
+        at_idx(
+            &v,
+            &[
+                "storage",
+                "disks",
+                "0",
+                "partitions",
+                "2",
+                "content",
+                "segments",
+                "0",
+                k,
+            ],
+            x,
+        )
+    };
+    for (k, x, want) in [
+        (
+            "offset",
+            Value::Null,
+            "where its kept LUKS2 header's data segment starts",
+        ),
+        (
+            "integrity",
+            Value::from("hmac(sha256)"),
+            "dm-integrity under the data segment",
+        ),
+    ] {
+        let b = plan(
+            &seg(k, x),
+            &["--luks-header-dir", &hdir, "--key-file", "System=/run/key"],
+        );
+        assert!(
+            b.problems.iter().any(|p| p.contains(want)),
+            "{want}: {:?}",
+            b.problems
+        );
+        assert!(!stage(&b, Stage::Assemble).contains("/dev/zero"), "{want}");
+    }
 }
 
 /// Runs the boot stage's check on T, with D: its exit status and stderr.

@@ -109,6 +109,7 @@ ANY=no TO_MENU=no BKDEV= BKFS= BKDISK= BKON="this stick" BKPART="the stick's par
 FOUND=() FOUND_TEXT=() FOUND_MATCH=()
 KEYS=() PPF=() TYPED=() KEYSAID=() TOKENS=() DEG_LINES=() NK=0 KEYFILE= NOTED=no HDRS=
 SRCDOC=- PARTIAL_N= HEALED=no BUILT_DEGRADED=no
+ESPCOPY=() ESPGONE=                 # bko-stick-stacks heal's esp (PARTITION DISK UUID) and noesp, for a degraded build
 declare -A NEWDISK=()               # a disk the healed layout adds -> what it takes
 MID= MDIR= MREL= NEWLAYOUT=no SNAPARG= REPO= HOST= OS= SNAP_ID= SNAP_PATH= SNAP_WHEN= SNAP_BYTES= SNAP_TAGS= LAYOUT=
 FIT=no ONLY_DISK=no
@@ -219,6 +220,21 @@ src_words() {
     [[ $4 == - ]] || t+=", $4"
     [[ $3 == - ]] && t+=", no serial" || t+=", serial $3"
     echo "$t)"
+}
+
+# espcopy_words: what a degraded build does with the ESP copy that takes the
+# place of the missing disk's (ESPCOPY), its target named when one is chosen.
+espcopy_words() {
+    local i line n b s m words="disk ${ESPCOPY[1]}" on=
+    for line in ${DISKS[@]+"${DISKS[@]}"}; do
+        IFS=$'\t' read -r n b s m <<<"$line"
+        [[ $n != "${ESPCOPY[1]}" ]] || words="disk $(src_words "$n" "$b" "$s" "$m")"
+    done
+    for i in "${!SRCS[@]}"; do
+        [[ ${SRCS[$i]} != "${ESPCOPY[1]}" ]] || on=", restored onto /dev/${TARGETS[$i]},"
+    done
+    echo "The EFI partition the system mounts at /boot/efi was on a missing disk: the copy of it on the backup's $words$on takes its place, with its UUID ${ESPCOPY[2]}."
+    echo "Don't connect the old missing disk to this PC again unless it is erased first: its EFI partition has that same UUID."
 }
 
 # machine_layout DIR: the layout a machine folder's disks are told by before
@@ -891,6 +907,7 @@ finish() {
             [[ -z $PARTIAL_N ]] || say "This backup was PARTIAL: $PARTIAL_N path(s) couldn't be read whole when it was made: left out, or back without their metadata (its unreadable.txt lists them)."
             [[ $HEALED == no ]] || say "The array(s) or pool(s) degraded when the backup was made came back whole: each missing member has a disk of its own again."
             [[ $BUILT_DEGRADED == no ]] || say "Built DEGRADED, as the backup's source was: add a disk for each missing member (mdadm --add, zpool attach) to make it whole."
+            [[ $BUILT_DEGRADED == no || ${#ESPCOPY[@]} -eq 0 ]] || say "$(espcopy_words | tail -n 1)"
             for x in ${TOKENS[@]+"${TOKENS[@]}"}; do
                 IFS=$'\t' read -r a b c <<<"$x"
                 say "Enrol again: $(token_words "$a" "$b" "$c")"
@@ -1266,6 +1283,8 @@ case $hrc in
                     say "the healthy layout adds $a ($(hsize "$b"), its partitions as $c's) for $d"
                     ;;
                 note) say "note: $a" ;;
+                esp) ESPCOPY=("$a" "$b" "$c") ;;
+                noesp) ESPGONE=$a ;;
             esac
         done <"$WORK/heal.txt"
         nlayout=$(layout_info "$LAYOUT" | tail -n +2 | wc -l | tr -d ' ')
@@ -1284,10 +1303,15 @@ case $hrc in
             fi
             [[ $degrade_ok == yes ]] ||
                 die "the backup's degraded array or pool can't be built degraded either (a ZFS raidz, or a pool disk that isn't part of a mirror, is missing from it); nothing was changed"
+            # Refused here, before anything is erased: the boot stage would
+            # fail with no ESP to install the boot loader on.
+            [[ -z $ESPGONE ]] ||
+                die "it can't be built degraded: the EFI partition the system starts from ($ESPGONE, its /boot/efi) was on a missing disk, and the backup has no copy of it from another disk; nothing was changed"
             echo "Restored from what the backup has, it is built DEGRADED: as it was when the backup was made."
             confirm_word "Type DEGRADED to build it degraded (anything else stops, nothing changed): " DEGRADED
             LAYOUT=$WORK/layout-degraded.json BUILT_DEGRADED=yes
             say "built degraded, from the members the backup has"
+            [[ ${#ESPCOPY[@]} -eq 0 ]] || say "the ESP copy ${ESPCOPY[0]} gets the vfat UUID ${ESPCOPY[2]} that fstab names for /boot/efi: it was on a disk missing when the backup was made"
         fi
         ;;
     3) [[ $SNAP_TAGS != *degraded:* ]] || say "tagged degraded, but its layout names every member: restored as it is" ;;
@@ -1492,6 +1516,7 @@ STEP="waiting for confirmation"
     for x in ${DEG_LINES[@]+"${DEG_LINES[@]}"}; do echo "${x^}."; done
     [[ $HEALED == no ]] || echo "It is restored whole: each missing member gets a disk of its own (below), filled from the others."
     [[ $BUILT_DEGRADED == no ]] || echo "It is restored DEGRADED, from the members the backup has: add disks to it later."
+    [[ $BUILT_DEGRADED == no || ${#ESPCOPY[@]} -eq 0 ]] || espcopy_words
     if [[ ${#KEYSAID[@]} -gt 0 ]]; then
         echo "Encrypted volumes:"
         for x in "${KEYSAID[@]}"; do echo "  $x"; done

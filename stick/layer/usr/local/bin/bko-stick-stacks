@@ -11,11 +11,16 @@ for bash's `read`.
       missing one, cloned from a member's disk that was there, so that load
       makes the healthy layout.  DEGRADED: LAYOUT as load can build it with
       the members it names (md as it is: load leaves the missing slots out;
-      a ZFS mirror without its missing leaves).  SOURCE_DOC (bko-holt
-      source open's document, from the snapshot) may be "-".  Prints
+      a ZFS mirror without its missing leaves), and, on a UEFI machine whose
+      fstab names an ESP for /boot/efi that was on a missing disk, with one
+      ESP copy that was there given that ESP's UUID (degraded_esp).
+      SOURCE_DOC (bko-holt source open's document, from the snapshot) may be
+      "-".  Prints
         group KIND NAME HAVE NEED HEAL DEGRADE TEXT
         disk NAME BYTES TEMPLATE WHAT
         note TEXT
+        esp PARTITION DISK UUID       (DEGRADED's: the copy that takes UUID)
+        noesp UUID                    (DEGRADED has no ESP to take it)
       HEAL and DEGRADE: yes or no.  Exit 0 with something degraded, 3 with
       nothing degraded (no file written), 1 when LAYOUT can't be read.
   bko-stick-stacks keys PLAN LAYOUT HDRDIR
@@ -224,6 +229,50 @@ def fstab_ids(d, clones, notes):
             notes.append(f"{p['name']} gets the {t} UUID {u} that fstab names for {e.get('file')}: it was on "
                          f"the disk missing when the backup was made")
             break
+
+
+def content_uuids(d):
+    """The UUID of everything the layout's devices hold, lower case."""
+    out = set()
+    for sect in ("disks", "md_arrays", "dm_devices"):
+        for x in storage(d).get(sect) or []:
+            for y in [x] + list(x.get("partitions") or []):
+                u = (y.get("content") or {}).get("uuid")
+                if u:
+                    out.add(str(u).lower())
+    return out
+
+
+def degraded_esp(d):
+    """D, the degraded layout: the ESP fstab mounts at /boot/efi was on a disk
+    missing from the backup (only one disk's ESP is in fstab: a RAID's other
+    disks hold copies nothing mounts, which the backup has under /run/bko-esp,
+    D9).  The first such copy takes the UUID fstab names, so the restored
+    system finds its /boot/efi and the boot stage has an ESP to install GRUB
+    on (the user's decision, 2026-12-14).  The fstab line's resolves_to stays
+    as it is, null: load then mounts the copy there only in the boot stage,
+    after the restore was compared with the backup, whose /boot/efi is empty
+    (holt/src/load/espdir.rs).  Returns the line to print, or None when
+    nothing is to be done: BIOS, or fstab's ESP is in the layout."""
+    boot = d.get("boot") or {}
+    if "uefi" not in ((boot.get("loader") or {}).get("firmware"), (d.get("firmware") or {}).get("mode")):
+        return None
+    e = next((e for e in storage(d).get("fstab") or []
+              if str(e.get("file") or "").rstrip("/") == "/boot/efi" and e.get("type") == "vfat"), None)
+    if e is None or e.get("resolves_to"):
+        return None
+    u = fstab_uuid(e.get("spec"))
+    if u and u.lower() in content_uuids(d):
+        return None
+    copies = {b.get("device") for b in storage(d).get("backup_sources") or []
+              if b.get("fstype") == "vfat" and str(b.get("path") or "").startswith("/run/bko-esp/")}
+    for k, p in devices(d).values():
+        c = (p or {}).get("content") or {}
+        if p is not None and p.get("name") in copies and c.get("type") == "vfat" and c.get("uuid") \
+                and u and re.fullmatch(r"[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}", u):
+            c["uuid"] = u
+            return ["esp", p.get("name"), k.get("name"), u]
+    return ["noesp", u or e.get("spec")]
 
 
 def md_missing(md):
@@ -445,6 +494,9 @@ def heal(layout_path, doc_path, healed_path, degraded_path):
         lines.append(["disk", c.name, c.disk.get("size_bytes") or 0, c.template.get("name"), "; ".join(c.what)])
     for n in notes:
         lines.append(["note", n])
+    esp = degraded_esp(degraded)
+    if esp:
+        lines.append(esp)
     with open(healed_path, "w") as f:
         json.dump(healed, f)
     with open(degraded_path, "w") as f:

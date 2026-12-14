@@ -6784,7 +6784,7 @@ impl Builder<'_> {
     /// DEV DIR`, at `at` in the restored system; an fstab `auto` one too
     /// when the source had a vfat/msdos filesystem mounted there) with
     /// `fat_time_option`'s option added, and the plan saying why.
-    fn fat_time(&self, at: &str, c: &mut Cmd) {
+    pub(crate) fn fat_time(&self, at: &str, c: &mut Cmd) {
         if self.fam.is_some()
             || c.argv.len() != 7
             || c.argv[0] != "mount"
@@ -6985,7 +6985,14 @@ impl Builder<'_> {
                             s(b, "path").as_deref() == Some(file.as_str())
                                 && s(b, "source") == s(e, "spec")
                         });
-                if !legacy_source {
+                let stand_in = (file.trim_end_matches('/') == "/boot/efi")
+                    .then(|| self.tree_esp_for_boot_efi())
+                    .flatten();
+                if let Some((dev, _, _)) = stand_in {
+                    self.notes.push(format!(
+                        "fstab's {file} ({ty}) was on a disk missing from the backup: the ESP copy {dev} has its UUID now, and the boot stage mounts it there (its own files in the backup went with that disk)"
+                    ));
+                } else if !legacy_source {
                     self.notes.push(format!(
                         "fstab's {file} ({ty}) isn't on the layout's disks; not mounted"
                     ));
@@ -8067,6 +8074,7 @@ impl Builder<'_> {
         first.extend(self.be_activate_cmds());
         first.extend(self.be_unmount_cmds());
         first.extend(self.tree_esp_unmount_cmds());
+        first.extend(self.tree_esp_boot_efi_mount());
         out.splice(at..at, first);
         out.extend(self.readonly_sets());
         out

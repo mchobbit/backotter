@@ -1868,8 +1868,7 @@ WORK_DIR` rehearses all of it in QEMU: the bootstrap (`--detach`, plus
 gets no `--desktop-session`) onto a blank NVMe with the A100's serial, the first boot into A, the update into B,
 then `bs1-qemu.py` on that disk (adopt, the run, both other-slot boots).
 It needs Valve's update servers (~1-2 GB).  It passed on both hosts, Chopin
-and Cinqcent, again on 2026-12-14 with the final code (r15, c6); the seed's sleep
-and udev files are newer than those runs.
+and Cinqcent, again on 2026-12-14 with the final code (r15, c6).
 
 ## GNOME OS (a systemd-sysupdate image): raw /usr slots and a TPM-sealed root
 

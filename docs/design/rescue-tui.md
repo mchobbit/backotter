@@ -1647,15 +1647,16 @@ holt_schema.py over the scenarios.  No holt change.
   address is letters, digits, `.`, `_` and `-` only, and a host may not
   start with `-`.  Tested with fakes (tests/sftp.rs; the pty runs put
   `fake-ssh/ssh-keyscan`, which finds no key, first on PATH).  *Check* on
-  the images that ssh-keyscan and ssh-keygen are there.  **Not built:**
-  bko-holt's own rustic-bko runs (`luks-headers`, `snapshot-layout`,
-  load's restore) still pass `--repository sftp://...`, which rustic-bko
-  refuses: an sftp restore needs bko-holt to pass the same opendal form
-  and the key.  Approved 2026-12-10 by the user, not built yet:
-  bko-holt's own batch, `--ssh-key FILE` and this same translation (keys
-  only in v1, the server's key in root's known_hosts in RAM, the path
-  always from `/`, the login name the address's else root, opendal's
-  folder creation left as it is); holt-json.md's open question 49.
+  the images that ssh-keyscan and ssh-keygen are there.  **Built since
+  (2026-12-14; approved 2026-12-10 by the user):** bko-holt's own batch,
+  `--ssh-key FILE` and this same translation (keys only in v1, the
+  server's key in root's known_hosts in RAM, the path always from `/`,
+  the login name the address's else root, opendal's folder creation left
+  as it is; holt/src/sftp.rs); bko-rescue passes the session's key copy
+  as `--ssh-key` on luks-headers, snapshot-layout and every load with
+  `--repo` (holt_args.rs, `App::ssh_key_for`), the copy wiped by
+  `--wipe-secret` and redacted in bug reports; holt-json.md's open
+  question 49.
 - **Built since (2026-12-09, backup-store.md):** the scan of this computer's
   disks for backups.  `bko-store scan --json` (the stick's helper) runs once
   a session before Type a location; what it finds is listed in Type a

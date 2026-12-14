@@ -1549,6 +1549,76 @@ mod tests {
         assert_eq!(to("/mnt/c"), None);
     }
 
+    /// A FreeBSD whose `tunefs -p DEV` answers as the real one does: each
+    /// line of its report is a warnx (sbin/tunefs/tunefs.c, `printfs`), so
+    /// on stderr, and it exits 0.  The child runs through `RealRunner`, with
+    /// the pipes the dump's own commands get.  /dev/vtbd0p3.eli has POSIX.1e
+    /// ACLs on, any other device `NFSv4` ACLs.  The rest is the table's.
+    struct TunefsOnStderr(crate::sys::FakeRunner);
+
+    impl crate::sys::Runner for TunefsOnStderr {
+        fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
+            if prog != "tunefs" {
+                return self.0.run(prog, args);
+            }
+            let (a, n) = if args.last() == Some(&"/dev/vtbd0p3.eli") {
+                ("enabled", "disabled")
+            } else {
+                ("disabled", "enabled")
+            };
+            let script = format!(
+                "printf '%s\\n' \
+                 'tunefs: POSIX.1e ACLs: (-a)                                {a}' \
+                 'tunefs: NFSv4 ACLs: (-N)                                   {n}' >&2"
+            );
+            crate::sys::RealRunner {
+                timeout: crate::sys::TIME_LIMIT,
+            }
+            .run_file("/bin/sh", &["-c", &script])
+        }
+    }
+
+    /// r2errors-1: UFS with ACLs turned on by tunefs, plain and inside GELI,
+    /// is dumped with them on.  `load` replays `tunefs -a|-N enable` from
+    /// these fields alone, and newfs has no option for either.
+    #[test]
+    fn audit_r2errors1_tunefs_acls_are_dumped() {
+        let (t, r) = freebsd_ufs_on_geli();
+        t.file("/dev/vtbd1", one_part_disk("data", Some("data")));
+        let r = r.with("sysctl -n kern.disks", "vtbd1 vtbd0").with(
+            "diskinfo -v vtbd1",
+            "vtbd1\n\t512         \t# sectorsize\n\t4194304     \t# mediasize in bytes (4.0M)\n",
+        );
+        let sys = Sys::new(t.root(), Box::new(TunefsOnStderr(r)), true);
+        let v = freebsd::report(&sys, super::super::Family::FreeBsd, None, "x");
+        let part = |name: &str| {
+            v.at(&["storage", "disks"])
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|d| d.get("partitions").and_then(Value::as_array))
+                .flatten()
+                .find(|p| p.get("name").and_then(Value::as_str) == Some(name))
+                .unwrap_or_else(|| panic!("no {name}: {}", v.pretty()))
+        };
+        let plain = part("vtbd1p1").get("tunefs");
+        let geli = part("vtbd0p3").at(&["geli", "tunefs"]);
+        // Both were asked, and each tunefs exited 0.
+        assert!(plain.is_some() && geli.is_some(), "{}", v.pretty());
+        let on = |tunefs: Option<&Value>, flag: &str| {
+            tunefs
+                .and_then(|o| o.get(flag))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        assert_eq!(
+            (on(plain, "-N"), on(geli, "-a")),
+            (Some("enabled".to_string()), Some("enabled".to_string())),
+            "tunefs recorded: plain {plain:?}, on GELI {geli:?}; warnings {:?}",
+            v.get("warnings")
+        );
+    }
+
     #[test]
     fn dump_records_a_ufs_root_on_geli() {
         let (t, r) = freebsd_ufs_on_geli();

@@ -18,7 +18,8 @@ Status 2026-12-12: K7 run and passing, both guests on two hosts, and
 restic-bko's compare on `kdelinux-luks` run ("What K7 found"); K8 done the same
 day ("What K8 did"): `kdelinux` is a HoltTest2 source and a GuestTest2 guest.
 Status 2026-12-13: K10 built, and its QEMU rehearsal with `--luks` passes
-("What K10 found"). K11, the A100, waits for the user.
+("What K10 found").
+Status 2026-12-14: K11 done: BackShot1 PASS on the A100 ("What K11 found").
 
 **Conventions.** est. marks an estimate. Every KDE Linux fact carries where
 it comes from:
@@ -746,7 +747,8 @@ family A (attended, front-loaded, [[front-load-manual-tests]]).
 
 Checked against `backshot1/backshot1`, `kdelinux-bootstrap.sh`, `steps.sh`
 and README.md ("Putting a bootstrap on the drive", "Network repository")
-on 2026-12-13; **not yet run**. The A100 replaces whatever it runs: the
+on 2026-12-13; run 2026-12-14, PASS, with the changes "What K11 found"
+lists (V1 alone on the stick, V2 from a URL, the first boot untyped). The A100 replaces whatever it runs: the
 bootstrap ERASES `S7XMNF0Y787118`. Ask the user first. From the
 controller, in `testvm/realworld` of the branch's checkout:
 
@@ -797,7 +799,10 @@ on the stick):
     backshot1/backshot1 --on a100 reboot             # the stick stays in: its partition 4 is the drive
 
 **3. V1's first boot: the one typed.** At the A100, the passphrase at
-Plymouth. Then:
+Plymouth, **within about 2 minutes** (after that: emergency mode, root
+locked) and on the **US layout**, so somebody must be at the keyboard before
+the reboot. Each boot that fails here uses one of V1's 3 tries ("What K11
+found", which also has the way that needs no typing). Then:
 
     backshot1/backshot1 --on a100 wait-host          # a100, KDE Linux, BootCurrent
     host() { ssh -i $K/id_ed25519 -o IdentitiesOnly=yes -o HostKeyAlias=bs1-thinkpad \
@@ -1459,3 +1464,40 @@ A100 backs up).  Only V1's first boot is typed: the update, V2, the one-shot V1
 and the restored boots open the root from the drive, and V2's `/etc` carries
 adopt's files forward.  Still unrehearsed: real firmware and a real USB stick.
 
+## What K11 found
+
+2026-12-14, BackShot1 on the A100 (S7XMNF0Y787118), from os/kde at 33511c5a:
+**PASS**. 202611240254 installed from the rescue stick with `--luks`, adopt,
+the update to 202611270255, both versions booted; then run
+`kde-linux-202611270255-20261214-071653` to Bigfoot's REST server: 173,267
+files, 26.1 GiB, 11.6 GiB added; backup and read-back 20 min, at about
+13 MiB/s on the wire. Wipe and restore 5 min. `verify`: RESULT PASS, 188,721
+files compared, 0 unexpected missing, added, changed or xattrs;
+`check-boot`: other PASS, default PASS. Every boot after the install was
+opened by the stick's key (`UNLOCK=drive` on each one after adopt).
+
+- **The typed first boot never worked, so it is not covered.** The first time
+  nobody was at the keyboard within the prompt's 2 minutes: emergency mode.
+  The second time the passphrase was typed and refused. The file opens the
+  volume (`cryptsetup open --test-passphrase`), so the likely cause is the
+  prompt's US layout under a French keyboard; not confirmed.
+- **What was done instead:** from the stick, an addon with family U's own
+  command line (bs1-luks's name form, the key on `bs1-a100`) was built with
+  the image's own `ukify` (the erofs mounted as `/usr` of a throwaway chroot)
+  and put on the ESP as `loader/addons/bs1-firstboot.addon.efi`; V1 booted
+  untyped and the file was removed before adopt. By a hand-made script, not
+  the bootstrap: a bootstrap option that does this would leave nothing to type.
+- **Failed boots use up the boot counter.** V1's UKI was at `+0-4` after
+  them, and then `kde-linux-bless-userspace.service` fails on every good boot
+  too (`systemd-bless-boot indeterminate`: "already marked bad"), so it is
+  never blessed. With V1 booted and healthy, `/usr/lib/systemd/systemd-bless-boot
+  good` by hand cleared it, before the update was booted and before the
+  backup. V2 blessed itself.
+- **avahi took `a100-2.local`** on one boot (a conflict with itself as the
+  IPv6 address changed), and `wait-host` waited for `a100.local` in vain.
+  `BS1_HOST=ADDRESS` avoids it; used from preflight on.
+- **The stick writes slowly** (USB 2, behind a hub here): V1's 7.4 GiB took
+  about 15 minutes, with hung-task messages for `sync` on the screen,
+  harmless. So only V1 went on it, and V2 came from the controller over HTTP
+  (`steps.sh update http://...`).
+- The stick booted from behind that hub, by `to-stick` and by F12.

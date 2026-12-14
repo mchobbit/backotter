@@ -833,8 +833,8 @@ never by `ID_LIKE`: ID=rhel, a rebuild whose `ID_LIKE` names centos, and
 picks its tools by the target's files (grub2-mkconfig, dracut, setfiles),
 not by the ID. Dump and load both refuse a system that has no row.
 
-**The audit of the dump and load path** (no restore-path code changed; the
-layout was covered already):
+**The audit of the dump and load path** (the layout was covered already;
+one restore-path change came later, for the swap's crypttab line, below):
 
 - **Three LUKS2 volumes on plain partitions, no LVM.**
   - The assemble stage runs one `luksFormat` per partition. Each keeps
@@ -860,9 +860,10 @@ layout was covered already):
   kdump-utils' `link-volume-key=@u::%logon:kdump-cryptsetup:vk-<UUID>`
   come back byte for byte; the dump records them.
 - **dracut runs in the chroot with the restored crypttab.**
-  `DRACUT_EACH_KERNEL` remakes each kernel's image with that image's own
-  modules, the resume module and `95resume.conf`. kdump's own image is
-  rebuilt by kdumpctl at a later boot.
+  `DRACUT_EACH_KERNEL_TAB` (a source with a crypttab) remakes each kernel's
+  image with that image's own modules, the resume module, `95resume.conf`
+  and the crypttab lines it had. kdump's own image is rebuilt by kdumpctl
+  at a later boot.
 - **GRUB, BLS and the ESP** take the EL arm: grub through shim, from
   `BootCurrent`, grub2-efi-x64 and shim-x64.
   - The ESP's files (EFI/centos's shim, GRUB and stub grub.cfg, and
@@ -907,48 +908,112 @@ layout was covered already):
 - The full suite runs once per change, with `testvm/holt-warm test
   linux-og-centos`.
 
-**The swap's crypttab line in the remade initramfs (found 2026-12-13; not
-changed: it needs the user).** dracut 107-11.el10, CentOS Stream 10's
-(read from the pinned ISO's RPM):
+**The swap's crypttab line in the remade initramfs** (found 2026-12-13;
+fixed 2026-12-14, the approach approved by the user; its restore output
+still needs the user's approval, on the evidence below). dracut
+107-11.el10, CentOS Stream 10's (read from the pinned ISO's RPM):
 
 - Host-only, 90crypt's `module-setup.sh` filters `/etc/crypttab` into the
   image. A line goes in when its options have `force` or
   `x-initrd.attach`, or when its device is a crypto_LUKS device in
   `host_fs_types`. Nothing else, `install_items` aside, puts crypttab in.
-- `host_fs_types` comes from the host devices: the mount points `/`,
-  `/boot`, `/usr` and the like, `--add-device`, fstab's `x-initrd.mount`,
-  and the swaps in `/proc/swaps` that fstab names (`/usr/bin/dracut`,
-  "TODO - with sysroot, /proc/swaps is not relevant").
-- Load's `DRACUT_EACH_KERNEL` runs in the chroot with the rescue's /proc
-  bound in, and the rescue has no swap on. So the remade image keeps the
-  root's line (`x-initrd.attach`) and loses the swap's. The source image
-  had it: it was made on the running system, its swap on.
+- `host_fs_types` comes from the host devices and what is under them: the
+  mount points `/`, `/boot`, `/usr` and the like, `--add-device`, fstab's
+  `x-initrd.mount`, and the swaps in `/proc/swaps` that fstab names
+  (`/usr/bin/dracut`, "TODO - with sysroot, /proc/swaps is not relevant").
+- Load's dracut runs in the chroot with the rescue's /proc bound in, and
+  the rescue has no swap on. So the remade image kept the root's line
+  (`x-initrd.attach`) and lost the swap's. The source image had it: it was
+  made on the running system, its swap on.
 - **Anaconda's system** boots the same either way. The command line's
   `rd.luks.uuid=luks-<the swap's UUID>` makes the swap's unit in the
-  initramfs, and the one typed passphrase is cached for it. Only the
-  image's content differs, which judge's BOOT_STAGE doesn't compare.
+  initramfs, and the one typed passphrase is cached for it.
 - **The BackShot1-adopted system** (the A100 run's) differs at boot.
   bs1-adopt's 90-backshot1.conf has no `install_items+=" /etc/crypttab "`:
   bs1-luks adds that only when the first remake's image lacks a line
-  (`LK_TAB_MISSING`), and rehearsal 5's remake had both lines, so the
-  log has no "isn't host-only" fallback. The swap gets the drive's key
-  only from the image's crypttab. Without that line,
+  (`LK_TAB_MISSING`), and rehearsal 5's remake had both lines. The swap
+  gets the drive's key only from the image's crypttab. Without that line,
   `rd.luks.uuid` opens the swap with no key, and nothing typed is cached
-  (the root opened with the drive's key). The restored A100 would wait at
-  a passphrase prompt for the swap.
-- **A fix, for the user to approve:** `DRACUT_EACH_KERNEL` passes
-  `--add-device` for each device the restored image's own `etc/crypttab`
-  names (`lsinitrd -k KVER -f etc/crypttab`, field 2, where it is a block
-  device in the chroot). That is the same rule as its kernel modules and
-  resume: the remade image keeps what the source's had. It changes restore
-  output (the initramfs's crypttab and `etc/cmdline.d/90crypt.conf`) for
-  every dracut system whose image had a crypttab line that the rescue's
-  chroot doesn't make host-only: a LUKS swap of its own (this layout),
-  and any line bs1-adopt or a person forced in. LUKS on / alone, or LVM in
-  LUKS (Rocky, AlmaLinux), already keeps its line and would be unchanged.
-  fsmeta and judge don't see the difference (BOOT_STAGE), so the
-  comparison is `lsinitrd -f etc/crypttab` on the source's and the
-  restored image.
+  (the root opened with the drive's key). The restored A100 would have
+  waited at a passphrase prompt for the swap.
+
+**The fix** (`dracut_keep_tab!` in `holt/src/load/commands.rs`). The remade
+image keeps the crypttab lines the source's image had, the rule its kernel
+modules and resume already follow:
+
+1. Before dracut, the restored image's own `etc/crypttab` is read
+   (`lsinitrd -k KVER -f etc/crypttab`), when its listing names one.
+2. dracut runs exactly as before.
+3. The new image's crypttab is read. A line is lost when the restored
+   image had its device and the new one doesn't, the device is a block
+   device in the chroot, and the restored `/etc/crypttab` still names it.
+4. Only then dracut runs a second time, with `--add-device` for that device
+   and those under it in sysfs (a partition's disk, an LV's PVs, an array's
+   members). dracut then writes the line itself. If that run fails, the
+   first command runs again and its status is the step's.
+
+- **Why not `--add-device` at once.** It would change the command, and with
+  a host-only command line the image, of systems whose rescue dracut counts
+  the device already. Comparing afterwards asks dracut itself, instead of
+  repeating its rules.
+- **Why MAJ:MIN, not the name.** `--add-device` puts its argument in
+  `user_devs` (dracut 107 and 109; `host_devs` in 049 and 059). Two things
+  read it there:
+  - `_get_fs_type` takes a MAJ:MIN (`/dev/block/$1`, the form dracut itself
+    gets from `find_block_device`) as well as a /dev path, but no `UUID=`.
+  - 99base, with `hostonly_cmdline=yes` (not EL10's: 01-dist.conf says
+    `no`), makes the boot wait without a time limit for each `/dev/?*`
+    name. The source's image had no such wait: 99base leaves swaps out. A
+    MAJ:MIN isn't such a name, so none is added.
+- **The forms of field 2.** `UUID=`, `PARTUUID=`, `ID=`, `LABEL=` and
+  `PARTLABEL=` are looked up under /dev/disk as 90crypt does (107 has the
+  first three), `/dev/...` is taken as it is. Anything else, comments and
+  blank lines are skipped. 90crypt writes the line into the image with
+  `/dev/disk/by-uuid/…` for `UUID=`, so devices are compared, not text.
+- **What else `--add-device` changes in an image.** The partition joins
+  `host_fs_types` as crypto_LUKS. With `hostonly_cmdline=yes`, 90crypt then
+  writes its `rd.luks.uuid=` to `etc/cmdline.d/90crypt.conf`, as it did in
+  the source's image. A dracut that takes 90crypt only with a crypto_LUKS
+  host device (059, or `hostonly_mode=strict`) takes it again.
+- **`--include` can't do it:** dracut's `inst` leaves a file that is
+  already in the image, and 90crypt has written the root's line by then.
+
+**Whose restored image changes:** dracut systems (the generic step, and
+Gentoo's `DRACUT_ONE_IMAGE_TAB`) whose source image had a crypttab line for
+a LUKS device that neither holds /, /boot, /usr or the ESP nor has `force`
+or `x-initrd.attach`. In practice that is a LUKS swap of its own.
+
+| system | what changes |
+|---|---|
+| no crypttab (every non-LUKS system) | nothing: the same command, the plan too |
+| LUKS on / alone, LVM in LUKS (Rocky, AlmaLinux) | nothing in the image: the first run stands. The plan's text has the longer script |
+| an image with no crypttab, or not host-only | nothing in the image |
+| a LUKS swap of its own (CentOS's `autopart --type=plain --encrypted`) | the swap's line, and `90crypt.conf` where dracut writes a host-only command line |
+
+Not covered: KaOS, EndeavourOS with GRUB and Garuda. Their images come from
+a hook or dracut-rebuild that takes no arguments.
+
+Any of these leaves the first run's image, and the restore goes on:
+lsinitrd missing or failing, an image without crypttab, a dracut that
+refuses `--add-device`, a device that isn't there, a line no longer in
+`/etc/crypttab`.
+
+**Checked on the real dracut** (2026-12-14, copland): an overlay of the
+`centos` guest's disk, mounted with vm-mount, the step run in vm-chroot with
+the guest's swap off, as in a restore.
+
+| | `etc/crypttab` in the image | paths in the image |
+|---|---|---|
+| the source's own | root, swap | 2862 |
+| the step before the fix | root | 2908 |
+| the step with the fix | root, swap: the source's, byte for byte | 2908, the same as before the fix |
+
+`etc/cmdline.d` is empty in all three and the dracut modules are the same.
+The 46 more paths are the host machine's drivers and firmware, with or
+without the fix. With the key field set as bs1-adopt sets it, the step
+before the fix lost the swap's line and the fix kept it, key and
+`keyfile-timeout=30s` included. A boot of such an image hasn't been seen
+yet: that is the cycle under "The evidence for the restore output".
 
 ## HoltTest guest
 
@@ -1028,7 +1093,8 @@ The estimate for the HoltTest run is D 9 M 5:
 - a ~5 GiB restored disk (LUKS data doesn't compress);
 - AlmaLinux's alma2 peaked at 7.0 GiB.
 
-That fits under copland's 10 GiB RAM disk. ram-sizes.tsv gets no row here:
+On a 10 GiB RAM disk (copland's) that is the whole ceiling, so the run goes
+to a big host ("The evidence for the restore output"). ram-sizes.tsv gets no row here:
 it is a plumbing digest input, and a row there makes the four canaries due.
 The first passes' peaks can give it one, when the user agrees.
 
@@ -1071,19 +1137,11 @@ ssh "$H" 'mkdir -p /mnt/bko-ram/centos-holt && cd ~/backotter-work &&
   rm -rf /mnt/bko-ram/centos-holt'
 ```
 
-**The run** covers all four phases. `HT_PORT` is a free by-hand port from
-2690 to 2699, and `centos1` is the run's name:
-
-```
-ssh "$H" 'cd ~/backotter-work && WEAR_TAG=ht1:centos1:centos HT_PORT=2696 HT_HOLT=/bkoscratch/centos-wt/holt-bin/bko-holt \
-    setsid -f ./cmp-run.sh --reserve 9 5 sudo -E /home/m/backotter-work/centos-wt/testvm/holttest1d/ht1.sh centos centos1 \
-    >/bkoscratch/centos-wt/ht1-centos1.log 2>&1 </dev/null'
-```
-
-The records go to `/bkoscratch/holttest1d/centos1/centos/`: `report.txt`
-(its last line is `RESULT:`), `logs/fsjudge.txt` and `logs/judge.txt`. Like
-any by-hand ht1.sh run, it writes a HoltTest1 row to that host's Test2
-ledger. No Test2 cell plans it, because the guest isn't in classes.json.
+**The run** is under "The evidence for the restore output", next. The
+records go to `/bkoscratch/holttest1d/centos1/centos/`: `report.txt` (its
+last line is `RESULT:`), `logs/fsjudge.txt` and `logs/judge.txt`. Like any
+by-hand ht1.sh run, it writes a HoltTest1 row to that host's Test2 ledger.
+No Test2 cell plans it, because the guest isn't in classes.json.
 
 **What judge and fsmeta should show** (as AlmaLinux's alma3; nothing is
 excused for centos):
@@ -1130,15 +1188,128 @@ excused for centos):
 - **The NIC name:** the guest's build checks it under its own `-nic`,
   which is vm-run's. A run whose boots don't answer on SSH, while the
   console shows GDM, points here.
-- **The swap's crypttab line** in the remade initramfs (above): the
-  HoltTest guest is Anaconda's system, so its restored boot opens the swap
-  with the typed passphrase and health shows swap on. The adopted A100
-  restore needs the fix above first.
+- **The swap's crypttab line** in the remade initramfs (above): fsmeta and
+  judge don't see it. `initramfs-compare.sh` does (next section).
 - **SELinux:** ht1.sh's SELinux note covers `rocky*` and `fedora*` only,
   so `centos` gets none. The build checks enforcing and no AVC on the
   source.
 - **kdump's image** (`initramfs-…kdump.img`) is rebuilt by kdumpctl at the
   restored boot, after fsmeta.
+
+## The evidence for the restore output (not run yet)
+
+Three runs, all on one host, in this order. Each needs the user's go.
+
+**The host: cinqcent.** The first try (2026-12-13) asked copland for
+`--reserve 9 5` and waited 22 hours. copland, cage, czerny and clementi have
+a 10 GiB RAM disk, whose ceiling (`cmp-run.sh --ceiling`) is 9.0 GiB: a D of
+9 there needs the whole disk free. chopin and cinqcent have 30 GiB, ceiling
+29.0. The cycle's D of 12 (below) fits on those two only, and the guest must
+stay on one host. `pick-host` offers cinqcent before chopin, and the `alma`
+guest is there already.
+
+- HoltTest1: `--reserve 9 5`. The estimate above; AlmaLinux's alma2 peaked
+  at 7.0 GiB.
+- The cycle: `--reserve 12 6`. An estimate: ~5 GiB restored disk, ~1 GiB the
+  source's writes, ~3 GiB the drive, 1.3 GiB the stick. M is the README's.
+
+**0. Move the guest, and build.** From Bigfoot, in this worktree. The guest
+is removed from copland only after its copy's checksums match:
+
+```
+testvm/pick-host --reserve 12 6 --needs rescuer-uefi --needs debs --hosts cinqcent
+H=m@cinqcent.local C=m@copland.local
+ssh "$H" 'test ! -e ~/backotter-work/vms/centos && test ! -e ~/backotter-work/vms/centos.part' &&
+  ssh "$C" 'cd ~/backotter-work/vms && rsync -a --sparse centos/ m@cinqcent.local:backotter-work/vms/centos.part/ &&
+    cd centos && sha256sum *' > /tmp/centos-guest.sha256 &&
+  ssh "$H" 'cd ~/backotter-work/vms/centos.part && sha256sum -c - && cd .. && mv -T centos.part centos' < /tmp/centos-guest.sha256 &&
+  ssh "$C" 'rm -rf ~/backotter-work/vms/centos'
+rsync -a --delete --exclude .git --exclude target ./ "$H":backotter-work/centos-wt/
+ssh "$H" 'mkdir -p /bkoscratch/centos-wt /mnt/bko-ram/centos-holt && cd ~/backotter-work &&
+  WEAR_TAG=ht1:centos1:build-linux ./cmp-run.sh --reserve 3 4 env TMPDIR=/mnt/bko-ram/centos-holt \
+    HOLT_SRC=/home/m/backotter-work/centos-wt/holt HOLT_OUT=/bkoscratch/centos-wt/holt-bin \
+    HOLT_LOGS=/bkoscratch/centos-wt/holt-logs /home/m/backotter-work/centos-wt/testvm/holttest1d/build-holt.sh linux;
+  rm -rf /mnt/bko-ram/centos-holt; ls -l /bkoscratch/centos-wt/holt-bin/bko-holt'
+```
+
+**1. HoltTest1 `centos1`**, in two steps: a pass that ran verify deletes
+the disks, and the comparison needs them. Without verify the run keeps
+everything (its `kept.txt` says `fail: everything kept (exit 0, no verify)`),
+and verify then goes on from that state:
+
+```
+ssh "$H" 'cd ~/backotter-work && WEAR_TAG=ht1:centos1:centos HT_PORT=2696 HT_HOLT=/bkoscratch/centos-wt/holt-bin/bko-holt \
+    setsid -f ./cmp-run.sh --reserve 9 5 sudo -E /home/m/backotter-work/centos-wt/testvm/holttest1d/ht1.sh centos centos1 \
+    source backup rebuild >/bkoscratch/centos-wt/ht1-centos1.log 2>&1 </dev/null'
+# report.txt ends in RESULT: PASS: the comparison (2), then
+ssh "$H" 'cd ~/backotter-work && WEAR_TAG=ht1:centos1:centos HT_PORT=2696 HT_HOLT=/bkoscratch/centos-wt/holt-bin/bko-holt \
+    setsid -f ./cmp-run.sh --reserve 9 5 sudo -E /home/m/backotter-work/centos-wt/testvm/holttest1d/ht1.sh centos centos1 \
+    verify >/bkoscratch/centos-wt/ht1-centos1-verify.log 2>&1 </dev/null'
+```
+
+After verify the first step's state is `centos1/centos.1` (about 12 GiB):
+delete it once the comparison is read.
+
+**2. The initramfs comparison.**
+`testvm/realworld/initramfs-compare.sh` mounts each disk read-only, one
+after the other, copies its `/boot/initramfs-*.img` out (not kdump's) and
+compares `etc/crypttab`, `etc/cmdline.d`, dracut's modules and the list of
+paths. It exits 0 when the crypttab and cmdline.d are the same. It is a
+script of its own because an edit to ht1.sh or judge.py re-keys every holt
+cell.
+
+```
+ssh "$H" 'cd ~/backotter-work && K=/bkoscratch/holttest1d/centos1/centos && WEAR_TAG=ht1:centos1:initramfs ./cmp-run.sh --reserve 2 1 \
+    sudo /home/m/backotter-work/centos-wt/testvm/realworld/initramfs-compare.sh --key /home/m/backotter-work/vms/centos/luks-passphrase \
+    $K/src-0.qcow2 $K/dst-0.qcow2 /mnt/bko-ram/centos-initramfs; sudo mv /mnt/bko-ram/centos-initramfs /bkoscratch/centos-wt/'
+```
+
+- Wanted: `crypttab the same (2 lines)` and `cmdline the same (0 lines)` for
+  the kernel's image; the `0-rescue` image the same in everything. A
+  `files differs` note names the rescue machine's drivers and firmware.
+- Tried on copland (2026-12-14) with the guest's disk as the source: exit 0
+  for a disk remade by the fixed step, exit 1 with the swap's line shown for
+  one remade by the step before it.
+
+**3. The whole BackShot1 cycle on the adopted system**, in QEMU. This is the
+case the fix is for, and it must pass before the A100 run. The rehearsal
+above stops after the unlock boots. `bs1-qemu.py` runs the rest on the
+HoltTest guest, as in alma.md's step 4: it adopts, boots with the drive and
+without it, backs up, restores from the rescue stick onto the same disk,
+boots the restored system with the drive and nothing typed, runs bs1-verify,
+then boots it once without the drive.
+
+```
+ssh "$H" 'mkdir -p /mnt/bko-ram/centos-bs1/tools && cd /mnt/bko-ram/centos-bs1 &&
+  cp /bkoscratch/centos-wt/holt-bin/bko-holt ~/backotter-work/bko-bin/linux/rustic-bko tools/ &&
+  cd ~/backotter-work && WEAR_TAG=bs1:centos setsid -f ./cmp-run.sh --reserve 12 6 \
+    env TMPDIR=/mnt/bko-ram/centos-bs1 python3 /home/m/backotter-work/centos-wt/testvm/realworld/backshot1/bs1-qemu.py \
+    /home/m/backotter-work/images/linux/test/backotter-live-linux-dev.20261212.cf9c247-amd64.img \
+    /home/m/backotter-work/vms/centos /mnt/bko-ram/centos-bs1/tools /mnt/bko-ram/centos-bs1/w --port 2978 \
+    --virtio --nic-slot2 --luks-typed --luks-monitor >/bkoscratch/centos-wt/bs1-centos.log 2>&1 </dev/null'
+```
+
+- `--virtio`: the guest was installed on virtio-blk, and EL's initramfs is
+  host-only. `--nic-slot2`: Anaconda's connection is bound to `enp0s2`,
+  vm-run's slot, and nothing else comes up (see "First rehearsal").
+- No `--discard-on-pass`: the restored disk stays in `w/internal.qcow2`.
+- The log must say `(LUKS: S)`, then, for the restored system, `UNLOCK=drive`
+  with every volume `drive`, the swap's `luks-…` included, and end in
+  `PASS`. Without the fix the restored boot would wait for the swap's
+  passphrase and never answer on SSH.
+- The restored image's crypttab, for the record (it must have the drive's
+  key on both lines, so this comparison with the unadopted guest exits 1):
+
+```
+ssh "$H" 'cd ~/backotter-work && WEAR_TAG=bs1:centos:initramfs ./cmp-run.sh --reserve 2 1 \
+    sudo /home/m/backotter-work/centos-wt/testvm/realworld/initramfs-compare.sh --key /home/m/backotter-work/vms/centos/luks-passphrase \
+    /home/m/backotter-work/vms/centos/centos.qcow2 /mnt/bko-ram/centos-bs1/w/internal.qcow2 /mnt/bko-ram/centos-bs1/initramfs'
+```
+
+On a pass, keep the logs and remove `/mnt/bko-ram/centos-bs1`; on a failure,
+move it to `/bkoscratch/centos-wt/fail-bs1-N`. Not seen before this run:
+bs1-verify's list of files an EL10 boot changes is AlmaLinux Workstation's,
+and Server with GUI may touch others.
 
 ## Real run (the Thinkpad)
 

@@ -231,7 +231,9 @@ impl Fetch {
 
 /// What the archiver said on standard error, in one short line: the line
 /// after rustic's `Message:`, else its last `error` line, else the last
-/// line that isn't its backtrace's (restic's `Fatal: ...`).
+/// line that isn't its backtrace's (restic's `Fatal: ...`), at most 300
+/// characters; then, in brackets, the cause those lines leave out
+/// (`crate::sftp::archiver_cause`: ssh's reason an sftp login failed).
 fn last_line(err: &[u8]) -> String {
     let t = String::from_utf8_lossy(err);
     let lines: Vec<&str> = t.lines().map(str::trim).collect();
@@ -246,13 +248,20 @@ fn last_line(err: &[u8]) -> String {
                 .rev()
                 .find(|l| !l.is_empty() && !l.to_ascii_lowercase().contains("backtrace"))
         });
-    let l = said.copied().unwrap_or("").to_string();
-    // Every URL's password, not only the first's (ext-audit 006).
-    let l = crate::load::plan::text_repo_redacted(&l).into_owned();
-    if l.chars().count() > 300 {
+    // Every URL's password, not only the first's (ext-audit 006), before
+    // the cut.
+    let redacted = |s: &str| crate::load::plan::text_repo_redacted(s).into_owned();
+    let l = redacted(said.copied().unwrap_or(""));
+    let l = if l.chars().count() > 300 {
         l.chars().take(300).collect::<String>() + "…"
     } else {
         l
+    };
+    match crate::sftp::archiver_cause(&t).map(|c| redacted(&c)) {
+        Some(c) if l.contains(&c) => l,
+        Some(c) if l.is_empty() => c,
+        Some(c) => format!("{l} ({c})"),
+        None => l,
     }
 }
 
@@ -1184,5 +1193,20 @@ mod tests {
             "error at https://mirror/x then rest:https://u:REDACTED@h/r"
         );
         assert!(last_line(&[b'a'; 400]).chars().count() == 301);
+    }
+
+    /// An sftp login that failed: ssh's reason after rustic's message,
+    /// which alone is the same for a wrong key, an unknown host key and a
+    /// closed port (the real-sftp test, case 3).
+    #[test]
+    fn an_sftp_login_failure_says_ssh_s_reason() {
+        assert_eq!(
+            last_line(crate::sftp::tests::RUSTIC_REFUSED.as_bytes()),
+            "Checking for the presence of `config` in the backend failed. (failed to connect to the remote host: bkosftpusr@otterhost-sftp: Permission denied (publickey))"
+        );
+        assert_eq!(
+            last_line(b"subprocess ssh: Host key verification failed.\nFatal: unable to open repository at sftp:nas:/r: unable to start the sftp session, error: EOF\n"),
+            "Fatal: unable to open repository at sftp:nas:/r: unable to start the sftp session, error: EOF (Host key verification failed)"
+        );
     }
 }

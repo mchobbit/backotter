@@ -50,7 +50,12 @@ its default by a second one, each checked by "bs1-verify --boot".  A
 systemd-sysupdate guest (gnomeos51, gnomeos51-tpm: docs/design/gnome-os.md)
 boots its restored other /usr slot by `bootctl set-oneshot` (its UKI, from
 the baseline's sysupdate.txt), then its default by a plain reboot, each
-checked the same way.
+checked the same way.  A deepin guest (deepin-bootstrap-qemu.sh's GUEST_OUT;
+docs/design/deepin.md: no ostree guest here, though /run/ostree-booted is
+there) boots its restored "Rollback to ..." entry by `grub-reboot` (one shot:
+GRUB clears next_entry as it reads it, as deepin's own "admin rollback" has
+it), then its default, each from power off, its passphrase typed in an
+attended run, and checked the same way.
 
 The firmware as vm-run would give the guest (its vm-run-options): a guest
 with --guest-vars FILE and Secure Boot on (no --no-secure-boot) boots with
@@ -89,8 +94,14 @@ own first boot (and an attended run's restored boots) on the serial console
 (omarchy/type-luks-passphrase.py: Plymouth asks on the screen).
 --strip-embedded-key first takes a guest's own key file out of crypttab and
 the initramfs (gentoo-systemd, chimera-uefi), so it asks like the A100.
+--luks-delays S,S,... are the seconds after power-on at which --luks-monitor
+types (default 25,50,80).
 --luks-off runs "bs1-adopt --luks-off" once after (a): the files must be as
 before bs1-adopt, then it adopts again.
+--attended runs "bs1-adopt --luks-off" once, right after bs1-adopt, and
+leaves it so: (a) to (d) are skipped, the preflight must say UNLOCK=attended
+and every boot is typed (so it needs --luks-typed), whatever family the guest
+could have.  Without it the same guest runs hands-free once its family can.
 
 --nic-slot2 puts the network card in PCI slot 2, ahead of the USB controller,
 where vm-run puts it (enp0s2, not enp0s4), for a guest whose firewall names
@@ -191,6 +202,20 @@ PROBE_ALT = ('{ t=$(findmnt -no TARGET --target "$d"); s=$(findmnt -vno SOURCE -
 EASYOS_PROBE = r"""grep -qsE "^DISTRO_NAME_NORMAL=[\"']?EasyOS[\"']?[[:space:]]*$" /etc/DISTRO_SPECS && echo easyos-system"""
 EASYOS_ROOT = (r"""if grep -qsE "^DISTRO_NAME_NORMAL=[\"']?EasyOS[\"']?[[:space:]]*$" /etc/DISTRO_SPECS; then """
                r"""r=/mnt/$(sed -n "s/^WKG_DEV=[\"']\{0,1\}\([^\"'; ]*\).*/\1/p" /etc/rc.d/PUPSTATE | tail -n 1); fi; """)
+# deepin 25, immutable (docs/design/deepin.md; bs1-common's is_deepin): prints
+# deepin-system.  Its initramfs leaves /run/ostree-booted, but / is Roota
+# itself, an ext4, not a composefs overlay over /sysroot.
+DEEPIN_STATUS = "/persistent/ostree/data/status.list"
+DEEPIN_PROBE = f"[ -e {DEEPIN_STATUS} ] && grep -qx ID=deepin /etc/os-release && echo deepin-system"
+# Before a deepin is powered off: deepin-immutable-cleanup.service, which
+# starts 5 minutes after the kernel and may be merging layers, has ended.
+DEEPIN_IDLE = "for i in $(seq 120); do systemctl is-active -q deepin-immutable-cleanup.service || systemctl show -P ActiveState deepin-immutable-cleanup.service | grep -qx activating || break; sleep 5; done"
+# "INDEX ID" of the entry "Rollback to ..." in deepin's grub.cfg: its place
+# among the entries before the first submenu (grub-reboot's number), and the
+# deployment its kernel is under (/boot/immutable/ID).
+DEEPIN_ROLLBACK = r"""awk 'BEGIN { n = -1 } /^submenu / { exit }
+/^menuentry / { n++; r = (index($0, "Rollback to ") > 0) }
+r && /^[ \t]*linux[ \t]/ { split($2, a, "/"); if (a[3] == "immutable") print n, a[4]; exit }' /boot/grub/grub.cfg"""
 # Points GRUB at the one BLS entry whose ostree= leads to a deployment other
 # than the booted one, by grubenv's `default`, and prints the entry's ID
 # (ht1.sh's OSTREE_OTHER, docs/design/bazzite.md B6).
@@ -682,6 +707,38 @@ def sysupdate_boots(root, vm, run, restores):
     return True
 
 
+def deepin_boots(root, vm, run, restores, off, boot):
+    """The restored deepin's "Rollback to ..." entry booted once, by
+    grub-reboot, then its default again (next_entry is spent), each checked
+    by bs1-verify --boot against the baseline.  Each is a power-off and
+    BOOT(NAME), not a reboot: an attended run's passphrase is typed from
+    there.  (The VM running at the end, whether it answered.)"""
+    drive = f"mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL={LABEL} /mnt/bs1-backup"
+    _, out = root.run(DEEPIN_ROLLBACK, 60)
+    m = re.fullmatch(r"(\d+) ([0-9a-f]{64}\.\d+)", out.strip())
+    check(m is not None, f"the restored grub.cfg has a rollback entry of a deployment: {out.strip() or 'none'}")
+    if m is None:
+        return vm, True
+    n, dep = m.groups()
+    rc, out = root.run(f"grub-reboot {n} && grub-editenv /boot/grub/grubenv list | grep -x next_entry={n}", 30)
+    check(rc == 0, f"GRUB is pointed at the restored rollback, entry {n} ({dep}): {out.strip()}")
+    if rc != 0:
+        return vm, True
+    for which, said, image in (("rollback", "the restored rollback", f"/boot/immutable/{dep}/vmlinuz-"), ("default", "then the restored default", "/boot/vmlinuz-")):
+        off(vm, root)
+        vm = boot(f"restored-{which}")
+        up = root.up(vm.proc)
+        check(up, f"{said} boots and answers")
+        if not up:
+            return vm, False
+        _, out = root.run("cat /proc/cmdline", 30)
+        check(out.startswith(f"BOOT_IMAGE={image}"), f"GRUB booted {said}'s kernel, {image}*: {out[:140].strip()}")
+        rc, out = root.show(f"{drive} && bash /mnt/bs1-backup/backshot1/bs1-verify --boot {run}"
+                            + (f"; cat $(ls -d {restores}/*[0-9] | tail -n 1)/BOOTS" if which == "default" else ""))
+        check(rc == 0 and f"BOOT: {which}: PASS" in out, f"bs1-verify --boot: {said} is the source's")
+    return vm, True
+
+
 P1 = "/run/backotter"
 
 
@@ -795,6 +852,8 @@ def main():
     ap.add_argument("--earlier-restore", action="store_true", help="back up a system that shows it was restored once before (its /var/log/bko-holt)")
     ap.add_argument("--luks-typed", action="store_true", help="the guest asks for its LUKS passphrase at boot: answer its first boot")
     ap.add_argument("--luks-monitor", action="store_true", help="with --luks-typed: type it on the keyboard through QEMU's monitor (Plymouth: omarchy)")
+    ap.add_argument("--luks-delays", metavar="S,S,...", default="25,50,80", help="with --luks-monitor: when to type, in seconds after power-on (default 25,50,80)")
+    ap.add_argument("--attended", action="store_true", help="an attended run, every boot typed, even of a guest bs1-adopt can unlock from the drive (bs1-adopt --luks-off after it); needs --luks-typed")
     ap.add_argument("--strip-embedded-key", action="store_true", help="first take the guest's own LUKS key file out of crypttab and its initramfs, so it asks")
     ap.add_argument("--luks-off", action="store_true", help="also check bs1-adopt --luks-off, once")
     ap.add_argument("--reformat", action="append", default=[], metavar="MOUNT=TYPE", help="restore the filesystem at MOUNT as TYPE (bko-holt load --reformat)")
@@ -810,6 +869,11 @@ def main():
         sys.exit("--rest-repo: rest:http(s)://USER@HOST[:PORT]/PATH, no password and no / at its end, with the password in --rest-password FILE")
     if a.ssh_drop and not a.detach:
         ap.error("--ssh-drop needs --detach")
+    if a.attended and (not a.luks_typed or a.luks_off):
+        ap.error("--attended needs --luks-typed, and --luks-off is part of it")
+    if not re.fullmatch(r"\d+(,\d+)*", a.luks_delays):
+        ap.error("--luks-delays: seconds, like 25,50,80")
+    typed_at = tuple(int(x) for x in a.luks_delays.split(","))
     os.makedirs(a.work, exist_ok=True)
     dirty = rolog_targets(os.path.join(a.rolog, "targets.tsv")) if a.rolog else []
     if a.rolog and sorted(t["target"] for t in dirty) != sorted(ROLOG_AT):
@@ -957,7 +1021,7 @@ def main():
         sys.exit(f"{a.guest_dir} has no luks-keyfile, console-passphrase, luks-passphrase, zfs-passphrase or recovery-key")
     mount_drive = f"mkdir -p /mnt/bs1-backup; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do mount -t ext4 LABEL={LABEL} /mnt/bs1-backup 2>/dev/null && break; sleep 2; done; mountpoint -q /mnt/bs1-backup"
 
-    def boot(name, disks, typed=False, delays=(25, 50, 80), pick=None):
+    def boot(name, disks, typed=False, delays=typed_at, pick=None):
         """A QEMU of the guest; typed: its LUKS prompt is answered, on the
         serial console or (--luks-monitor) on the keyboard after DELAYS s.
         pick: (PATTERN, KEYS), typed on the serial console when PATTERN shows
@@ -976,7 +1040,11 @@ def main():
             return Vm(cmd, log, [sys.executable, TYPE_LUKS, sock, passfile, *map(str, delays)])
         return Vm([sys.executable, CONSOLE_BOOT, log, passfile, "--", *cmd], f"{w}/console-{name}.wrapper.log")
 
+    deepin = False
+
     def off(vm, sh):
+        if deepin:
+            sh.run(DEEPIN_IDLE, 700)
         sh.run("umount /mnt/bs1-backup 2>/dev/null; " + POWEROFF, 60)
         vm.wait_off()
 
@@ -1061,6 +1129,8 @@ def main():
     # Up to the first dot, as bs1-common's this_host reads it: Slackware's
     # rc.M gives the kernel /etc/HOSTNAME's fully qualified name.
     host = host.strip().splitlines()[-1].split(".")[0]
+    _, out = root.run(DEEPIN_PROBE, 30)
+    deepin = "deepin-system" in out
     rc, _ = root.show(f"{mount_drive} && mkdir -p /mnt/bs1-backup/backshot1/bin /mnt/bs1-backup/backshot1/runs; rc=$?; . /etc/os-release; echo $PRETTY_NAME; exit $rc")
     check(rc == 0, "the source guest mounts the backup drive")
     if fails:
@@ -1072,6 +1142,7 @@ def main():
             f.write(f"BACKUP_REPO={a.rest_repo}\n")
     scp = ["scp", "-q", *SSH, "-i", key, "-P", str(a.port)]
     names = [os.path.join(HERE, f"bs1-{n}") for n in ("common", "backup", "restore", "verify", "manifest", "ostree", "abroot", "steamos", "sysupdate", "adopt", "luks", "unlock-key", "list", "efi", "rustic")]
+    names.append(os.path.join(HERE, "bs1-deepin"))
     names.append(os.path.join(HERE, "..", "..", "ostree_paths.py"))      # bs1-manifest's and bs1-ostree's
     subprocess.run([*scp, *names, conf, f"root@127.0.0.1:/mnt/bs1-backup/backshot1/"], check=True)
     subprocess.run([*scp, f"{a.tools}/bko-holt", f"{a.tools}/rustic-bko", "root@127.0.0.1:/mnt/bs1-backup/backshot1/bin/"], check=True)
@@ -1098,6 +1169,14 @@ def main():
     check(root.run("true", 30)[0] == 0, "the BackShot1 key logs in as root")
     _, family = root.run(". /etc/backshot1/luks-unlock 2>/dev/null && echo \"$family\"", 30)
     family = family.strip()
+    if a.attended:
+        print(f"== LUKS: attended, so bs1-adopt --luks-off (it had made it {family or 'nothing'})", flush=True)
+        rc, _ = root.show("sh /mnt/bs1-backup/backshot1/bs1-adopt --luks-off", 3600)
+        _, now = root.run(LUKS_FILES, 60)
+        check(rc == 0 and now == luks_before, "bs1-adopt --luks-off puts back the files as they were before bs1-adopt")
+        if fails:
+            return failed(vm)
+        family = ""
     print(f"  (LUKS: {family or 'not adopted, or no LUKS'})", flush=True)
     drive_bootindex["on"] = family == "G"
 
@@ -1194,7 +1273,7 @@ def main():
     if a.earlier_restore:
         root.run("mkdir -p /var/log/bko-holt; echo '==== stage boot done' >/var/log/bko-holt/load.log")
     _, ostree = root.run("test -e /run/ostree-booted && echo ostree-booted", 30)
-    ostree = "ostree-booted" in ostree
+    ostree = "ostree-booted" in ostree and not deepin
     _, abroot = root.run("test -e /usr/share/abroot/abroot.json && echo abroot-system", 30)
     abroot = "abroot-system" in abroot
     _, steamos = root.run("grep -qx ID=steamos /etc/os-release && echo steamos-system", 30)
@@ -1228,6 +1307,8 @@ def main():
         check(mode == "drive", f"the preflight says UNLOCK=drive: {mode}")
     elif family == "own":
         check(mode == "own", f"the preflight says UNLOCK=own: {mode}")
+    elif a.attended:
+        check(mode == "attended", f"the preflight says UNLOCK=attended: {mode}")
     # Own by a TPM2 token: this boot's journal said so (unlock_mode), and
     # nothing asked on the console.
     _, own_rec = root.run(". /etc/backshot1/luks-unlock 2>/dev/null && echo \"$own\"", 30)
@@ -1381,9 +1462,10 @@ def main():
         # BIOS has no NVRAM to go by; nor had a source the firmware booted by its own entry.
         vm = boot(f"restored{attempt}", [internal_disk(internal, a.bios or by_firmware), usb_drive], typed_restore)
         # A ZFS root is a dataset, which lsblk can't follow; bs1-verify checks its
-        # pool.  On ostree / is a composefs overlay, and the disk is /sysroot's.
+        # pool.  On ostree / is a composefs overlay, and the disk is /sysroot's
+        # (not on deepin, whose / is the disk's).
         # On EasyOS / is an overlay: the working partition's (EASYOS_ROOT).
-        up = root.up(vm.proc, f"r=/; [ -e /run/ostree-booted ] && r=/sysroot; {EASYOS_ROOT}findmnt -no FSTYPE $r | grep -qx zfs || lsblk -snlo NAME \"$(findmnt -n -o SOURCE $r | sed 's/\\[.*//')\" | grep -qx {dev}")
+        up = root.up(vm.proc, f"r=/; [ -e /run/ostree-booted ] && [ ! -e {DEEPIN_STATUS} ] && r=/sysroot; {EASYOS_ROOT}findmnt -no FSTYPE $r | grep -qx zfs || lsblk -snlo NAME \"$(findmnt -n -o SOURCE $r | sed 's/\\[.*//')\" | grep -qx {dev}")
         check(up, "the restored system boots " + ("by itself" if a.bios else "from the disk's removable-media loader, as the source did," if by_firmware else "from NVRAM") + " and answers")
         if up:
             check(host_key_is_pinned(), "the restored system presents the fixed host key")
@@ -1416,6 +1498,9 @@ def main():
                 up = steamos_boots(root, vm, run, restores)
             if rc == 0 and sysupdate and attempt == a.restores:
                 up = sysupdate_boots(root, vm, run, restores)
+            if rc == 0 and deepin and attempt == a.restores:
+                vm, up = deepin_boots(root, vm, run, restores, off,
+                                      lambda name: boot(name, [internal_disk(internal, a.bios or by_firmware), usb_drive], typed_restore))
             if up and attempt == a.restores:
                 _, out = root.run(f"ls -d {restores}/*[0-9] | wc -l; cat {restores}/*[0-9]/RESULT | grep -c PASS")
                 check(out.split() == [str(a.restores), str(a.restores)], f"each of the {a.restores} restores kept its own PASS")

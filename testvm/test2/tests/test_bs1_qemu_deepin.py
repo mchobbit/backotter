@@ -1,0 +1,126 @@
+"""bs1-qemu.py's deepin round (docs/design/deepin.md): deepin is no ostree
+guest there, its rollback entry is found in grub.cfg and booted once by
+grub-reboot, each boot from power off so that an attended run's passphrase
+is typed; --attended and --luks-delays.  No VM: fakes."""
+
+import importlib.machinery
+import importlib.util
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+if os.geteuid() == 0:
+    raise unittest.SkipTest("BackShot1's tests don't run as root")
+
+BS1 = Path(__file__).resolve().parents[2] / "realworld" / "backshot1"
+QEMU = BS1 / "bs1-qemu.py"
+
+
+def load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    m = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(m)
+    return m
+
+
+Q = load("bs1_qemu_deepin_under_test", QEMU)
+TEXT = QEMU.read_text()
+DEP = "9f25" * 16 + ".0"
+# As run 6's grub.cfg has them.
+GRUB = f"""menuentry 'Deepin 25 Community' --class gnu-linux  {{
+\tlinux /boot/vmlinuz-6.18 root=UUID=1 ostree=auto
+}}
+menuentry 'Rollback to Deepin 25 Community (2026/12/13 22:14:40)' --class gnu-linux  {{
+\tlinux /boot/immutable/{DEP}/vmlinuz-6.18 root=UUID=1 ostree=auto
+}}
+submenu 'Advanced options for Deepin 25 Community' {{
+menuentry 'Rollback to Deepin 25 Community, with Linux 6.18' --class gnu-linux  {{
+\tlinux /boot/immutable/{DEP}/vmlinuz-6.18 root=UUID=1 ostree=auto
+}}
+}}
+"""
+
+
+class Sh:
+    """The guest: answers by the first of ANSWERS' words in the command."""
+
+    def __init__(self, log, answers, up=True):
+        self.log, self.answers, self.alive = log, answers, up
+
+    def run(self, command, timeout=0):
+        for word, (rc, out) in self.answers:
+            if word in command:
+                self.log.append(word)
+                return rc, out() if callable(out) else out
+        raise AssertionError(f"unexpected: {command}")
+
+    show = run
+
+    def up(self, proc):
+        return self.alive
+
+
+class Deepin(unittest.TestCase):
+    def test_the_rollback_entry(self):
+        with tempfile.NamedTemporaryFile("w") as f:
+            for text, want in ((GRUB, f"1 {DEP}"), (GRUB.replace("menuentry 'Rollback to Deepin 25 Community (", "menuentry 'Deepin ("), "")):
+                f.seek(0)
+                f.truncate()
+                f.write(text)
+                f.flush()
+                r = subprocess.run(["sh", "-c", Q.DEEPIN_ROLLBACK.replace("/boot/grub/grub.cfg", f.name)], capture_output=True, text=True, timeout=30)
+                self.assertEqual((r.stdout.strip(), r.stderr), (want, ""))
+
+    def boots(self, entry=f"1 {DEP}\n", cmdlines=None, verify=None):
+        log, booted = [], []
+        cmdlines = cmdlines or [f"BOOT_IMAGE=/boot/immutable/{DEP}/vmlinuz-6.18 root=x", "BOOT_IMAGE=/boot/vmlinuz-6.18 root=x"]
+        verify = verify or ["BOOT: rollback: PASS", "BOOT: default: PASS"]
+        sh = Sh(log, [("awk 'BEGIN", (0, entry)), ("grub-reboot", (0, "next_entry=1")), ("/proc/cmdline", (0, lambda: cmdlines[len(booted) - 1])),
+                      ("--boot RUN", (0, lambda: verify[len(booted) - 1]))])
+        with mock.patch.object(Q, "fails", []) as fails, mock.patch("builtins.print"):
+            vm, up = Q.deepin_boots(sh, mock.Mock(), "RUN", "/r/restores", lambda vm, s: log.append("off"),
+                                    lambda name: (booted.append(name), log.append(name), mock.Mock())[2])
+        return up, log, fails
+
+    def test_the_rollback_then_the_default_each_from_power_off(self):
+        up, log, fails = self.boots()
+        self.assertEqual((up, fails), (True, []))
+        self.assertEqual(log, ["awk 'BEGIN", "grub-reboot", "off", "restored-rollback", "/proc/cmdline", "--boot RUN",
+                               "off", "restored-default", "/proc/cmdline", "--boot RUN"])
+
+    def test_the_wrong_kernel_or_verdict_fails(self):
+        self.assertEqual(len(self.boots(cmdlines=["BOOT_IMAGE=/boot/vmlinuz-6.18"] * 2)[2]), 1)
+        self.assertEqual(len(self.boots(verify=["BOOT: default: PASS", "BOOT: default: PASS"])[2]), 1)
+
+    def test_no_rollback_entry_boots_nothing(self):
+        up, log, fails = self.boots(entry="")
+        self.assertEqual((up, len(fails), log), (True, 1, ["awk 'BEGIN"]))
+
+    def test_deepin_is_no_ostree_guest(self):
+        self.assertIn('ostree = "ostree-booted" in ostree and not deepin\n', TEXT)
+        self.assertIn('[ -e /run/ostree-booted ] && [ ! -e {DEEPIN_STATUS} ] && r=/sysroot;', TEXT)
+        self.assertIn("ID=deepin", Q.DEEPIN_PROBE)
+        # The same two facts as bs1-common's is_deepin.
+        common = (BS1 / "bs1-common").read_text()
+        self.assertIn(f"DEEPIN_STATUS={Q.DEEPIN_STATUS}\n", common)
+        self.assertIn('names.append(os.path.join(HERE, "bs1-deepin"))', TEXT)
+        self.assertTrue((BS1 / "bs1-deepin").is_file())
+
+    def test_arguments(self):
+        def run(*args):
+            return subprocess.run([sys.executable, "-B", str(QEMU), "img", "guest", "tools", "/nonexistent/work", *args],
+                                  capture_output=True, text=True, timeout=60)
+        for args, said in ((("--attended",), "--attended needs --luks-typed"),
+                           (("--attended", "--luks-typed", "--luks-off"), "--attended needs --luks-typed"),
+                           (("--luks-delays", "20;40"), "--luks-delays: seconds")):
+            r = run(*args)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn(said, r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

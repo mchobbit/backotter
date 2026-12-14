@@ -114,6 +114,9 @@
 #
 #   bs1-qemu.py TEST_IMG DIR TOOLS_DIR WORK --luks-typed --luks-monitor --attended
 #
+# and, for the hands-free one, the same without --attended, once bs1-adopt
+# can unlock deepin from the drive (the "key" answer).
+#
 # This script itself does no backup, restore or verify, and runs no bs1-adopt.
 #
 # DISK_DIR=DIR puts the NVMe disk's image in DIR (a cool disk) where a small
@@ -243,7 +246,9 @@ guest_out_ok() {
     [[ ! -e $1.part && ! -L $1.part ]] || { echo "GUEST_OUT: $1.part is left from an earlier run: remove it first" >&2; return 1; }
 }
 # guest_dir DISK VARS KEYS PASS DIR: the guest's folder DIR, as
-# alma-bootstrap-qemu.sh's, made in DIR.part, then renamed.
+# alma-bootstrap-qemu.sh's, made in DIR.part, then renamed.  --guest-vars with
+# no --no-secure-boot keeps it on the firmware it was installed on, OVMF's
+# Secure Boot build (its store has no keys, so Secure Boot stays off).
 guest_dir() {
     local disk=$1 vars=$2 keys=$3 pass=$4 out=$5 tmp name
     name=$(basename "$out") tmp=$out.part
@@ -251,7 +256,7 @@ guest_dir() {
     mkdir -p "$(dirname "$out")" && mkdir -m 755 "$tmp" || return 1
     qemu-img convert -O qcow2 "$disk" "$tmp/$name.qcow2" &&
         install -m 644 "$vars" "$tmp/uefi-vars.fd" &&
-        echo "--uefi --no-secure-boot --memory 4096" >"$tmp/vm-run-options" &&
+        echo "--uefi --guest-vars uefi-vars.fd --memory 4096" >"$tmp/vm-run-options" &&
         install -m 600 "$keys/id_ed25519" "$tmp/id_ed25519" &&
         install -m 644 "$keys/id_ed25519.pub" "$tmp/id_ed25519.pub" &&
         install -m 600 "$pass" "$tmp/luks-passphrase" &&

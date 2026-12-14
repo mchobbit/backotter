@@ -10449,3 +10449,141 @@ fn unresolved_fstab_fallback_takes_the_mount_seen_there() {
         want
     );
 }
+
+/// A pool renamed because the system load runs on has one of its name: the
+/// boot stage's `zfs set keylocation` and `zpool set cachefile` name the
+/// restored pool, never the running system's.
+#[test]
+fn boot_stage_zfs_sets_name_the_renamed_pool() {
+    let l = Layout::from_json(crate::json::parse(&zfsmirror_json()).unwrap()).unwrap();
+    let Ok(crate::load::Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
+        unreachable!()
+    };
+    let m = Mapping {
+        pairs: vec![("vda".into(), "vdc".into()), ("vdb".into(), "vdd".into())],
+        pool_names: vec![("rpool".into(), "rpool_bko".into())],
+        ..Mapping::default()
+    };
+    let bt = text(build(&l, &o, &m).stage(Stage::Boot));
+    assert!(
+        bt.contains("zfs set keylocation=file:///run/keystore/rpool/system.key rpool_bko\n"),
+        "{bt}"
+    );
+    assert!(
+        bt.contains("zpool set cachefile=/mnt/bko-target/etc/zfs/zpool.cache rpool_bko\n"),
+        "{bt}"
+    );
+    for l in bt.lines().filter(|l| l.starts_with("zfs set") || l.starts_with("zpool set")) {
+        assert!(!l.ends_with(" rpool") && !l.contains(" rpool/"), "{l}");
+    }
+}
+
+/// Two NVRAM entries of one loader (two kernel command lines): NVRAM's old
+/// copies are deleted once, before the first is made, so that the second
+/// entry's delete can't take the first one made with it.
+#[test]
+fn boot_stage_dedupes_a_loader_once_for_its_entries() {
+    let mut v = corpus_dump("ubuntu24-uefi");
+    let entry = |n: &str, desc: &str| {
+        crate::json::parse(&format!(
+            r#"{{"number": "{n}", "description": "{desc}", "active": true, "hidden": false, "category": "boot", "file": "\\EFI\\ubuntu\\twice.efi", "optional_data_bytes": 0, "partition": {{"number": 1, "table": "gpt", "device": "vda1"}}}}"#
+        ))
+        .unwrap()
+    };
+    let efi = v.at_mut(&["boot", "efi"]).unwrap();
+    let entries = efi.get_mut("entries").and_then(Value::as_array_mut).unwrap();
+    entries.push(entry("0007", "twice one"));
+    entries.push(entry("0008", "twice two"));
+    efi.put(
+        "boot_order",
+        crate::json::parse(r#"["0007", "0008"]"#).unwrap(),
+    );
+    let b = built_from(&v.compact(), &[]);
+    let bt = text(b.stage(Stage::Boot));
+    let dedupes: Vec<usize> = bt
+        .match_indices(" efi-dedupe /dev/vdb 1 '\\EFI\\ubuntu\\twice.efi'\n")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(dedupes.len(), 1, "{bt}");
+    let creates: Vec<usize> = bt
+        .match_indices(" --loader '\\EFI\\ubuntu\\twice.efi'\n")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(creates.len(), 2, "{bt}");
+    assert!(dedupes[0] < creates[0], "{bt}");
+}
+
+/// The generic UKIs' check fails for a UKI that is missing, short or long,
+/// and passes when every one has the dump's size.
+#[test]
+fn uki_size_check_fails_on_a_wrong_size() {
+    let t = crate::testutil::TempDir::new("uki-sizes");
+    std::fs::write(t.path().join("a.efi"), [0u8; 10]).unwrap();
+    std::fs::write(t.path().join("b.efi"), [0u8; 20]).unwrap();
+    let (a, b) = (t.path().join("a.efi"), t.path().join("b.efi"));
+    let gone = t.path().join("gone.efi");
+    let run = |pairs: &[(&std::path::Path, &str)]| {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", crate::load::gentoo_bls::UKI_SIZES, "sh"]);
+        for (p, n) in pairs {
+            c.arg(p).arg(n);
+        }
+        c.output().unwrap().status.success()
+    };
+    assert!(run(&[(&a, "10"), (&b, "20")]));
+    assert!(!run(&[(&a, "11"), (&b, "20")]), "a short UKI passed");
+    assert!(!run(&[(&a, "9"), (&b, "20")]), "a long UKI passed");
+    // Whichever pair it is: a later good one doesn't hide an earlier bad one.
+    assert!(!run(&[(&gone, "10"), (&b, "20")]), "a missing UKI passed");
+}
+
+/// A BIOS boot partition whose GRUB core the dump couldn't read
+/// (`grub_core_present` null): no BIOS boot code is written over it, and the
+/// plan says so.
+#[test]
+fn boot_stage_writes_no_bios_grub_over_an_unread_core() {
+    let j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/anduinos2/src.json"
+    ))
+    .unwrap();
+    let unread = swapped(
+        &j,
+        r#""grub_core_present": true"#,
+        r#""grub_core_present": null"#,
+    );
+    let b = built_from(&unread, &[]);
+    let bt = text(b.stage(Stage::Boot));
+    assert!(!bt.contains("grub-install"), "{bt}");
+    assert!(
+        b.notes.iter().any(|n| n.starts_with(
+            "vda has a BIOS boot partition, but the dump records no GRUB core in it"
+        )),
+        "{:?}",
+        b.notes
+    );
+}
+
+/// A LUKS2 header the dump kept is written back with the source's keyslots,
+/// its key file's among them: the boot stage adds none.
+#[test]
+fn boot_stage_adds_no_keyslot_to_a_kept_header() {
+    let j = data_luks("", Some("/etc/keys/data.key"), &["luks"]);
+    let b = built_from(&j, &[]);
+    let bt = text(b.stage(Stage::Boot));
+    assert!(bt.contains("luksAddKey"), "the sample changed: {bt}");
+
+    let mut v = crate::json::parse(&j).unwrap();
+    v.at_mut(&["storage"]).unwrap().put(
+        "luks_headers",
+        crate::json::parse(&format!(
+            r#"[{{"device": "vda2", "uuid": "{DATA_UUID}", "file": "luks2-header-{DATA_UUID}.img", "bytes": 16777216, "sha256": "{}"}}]"#,
+            "0".repeat(64)
+        ))
+        .unwrap(),
+    );
+    let b = built_from(&v.compact(), &[]);
+    let bt = text(b.stage(Stage::Boot));
+    assert!(!bt.contains("luksAddKey"), "{bt}");
+    assert!(!bt.contains("luksRemoveKey"), "{bt}");
+}

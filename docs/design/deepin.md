@@ -505,190 +505,107 @@ then checked over SSH (logs: Bigfoot, `~/backotter-work/deepin-x13-20261213/`,
 - **Second boot**: "running", no failed unit.
 - x13 has a TPM; the typed passphrase unlocks the disk as in QEMU. The LUKS2
   header has one pbkdf2 keyslot and the one token, `usec-full-crypt`.
-- With `bko`'s session open, deepin mounts the BackOtter stick's partitions
-  under `/media/bko` (seen on the first boot, not on the second, where
-  nobody had logged in).
+- deepin mounts the BackOtter stick's partitions under `/media/bko` on both
+  boots, without anyone logging in: lightdm opens a session for `bko` behind
+  the lock screen.
+
+## The installed system, read on x13 (2026-12-14)
+
+- **Overlays.** `/usr`, `/etc` and `/opt` each have one upper and three
+  lowers, topmost first: `/persistent/overlay/data/layer-<hash>/X` (upper),
+  `/persistent/overlay/data/<ext>.0/X-upper`,
+  `/persistent/ostree/data/<ext>.0/checkout/X`, and on Roota
+  `/ostree/deploy/deepin/deploy/<base>.N/X`. The chain: the first line of
+  `/persistent/ostree/data/status.list`, that id's `config` (`upper=`,
+  `lower=`, `opt_upper=`, `opt_lower=`), then
+  `checkout/usr/share/deepin-immutable-ctl/state/ostree-parent` for the base.
+- **Layers merge at boot.** With a `merge_modification_flag` in `<ext>.0`, the
+  initramfs merges the upper into `<ext>.0/*-upper` and starts an empty upper.
+  `admin status -d booted` shows `MergeModification` and `PendingClean`. The
+  merge leaves `*.trash` dirs, which the cleanup job removes.
+- **Two deployments** after the first boot, always: the installer's first boot
+  work ends in `admin deploy --backup`, the GRUB entry "Rollback to ...". It
+  has its own base checkout (`.1` and `.2` of one commit) and a `var-upper`
+  that is mounted over `/var` when it is booted.
+- **The initrd** was regenerated once, by `update-initramfs` through deepin's
+  wrapper; the deploy only copied it to `/boot/immutable/<ext>.0/`. The
+  rollback entry boots that copy.
+- **Roota's raw `/etc`** holds `fstab` (the live one, byte for byte) and
+  `lsb-release`, and no os-release. `/boot/boot` is a link to `.`, and every
+  path in grub.cfg goes through it.
+- **usec-askpass** (disassembled) reads no token and no TPM unless crypttab
+  says `tpm2-device=`; it asks through Plymouth. Nothing but the installer
+  names `usec-full-crypt`.
+- **What a restore must keep**: about 168,000 hard-linked inodes (lost links
+  would triple Roota's data), overlay whiteouts and `trusted.overlay.opaque`,
+  6 programs with file capabilities, one `+i` file, ACLs, grubenv. Overlay
+  origins need no rewrite. `ostree fsck` passes on all three repos
+  (`/ostree/repo`, `/persistent/ostree/repo`, `/boot/immutable/repo`).
+- **Jobs**: `deepin-immutable-cleanup.timer` fires 5 minutes after the
+  kernel's start (the wait at the passphrase prompt counts) and runs
+  `admin deploy --auto-refresh`; lastore's units are transient and D-Bus
+  started.
 
 ## Unknowns that need a run
 
-- Whether the GUI's unattended mode sets keys this script does not, such as
-  `DI_COMPONENT_PACKAGES`, `DI_CM_*` or `DI_FULLDISK_MULTIDISK_DEVICE`.
-- Whether the plan's sectors match the GUI's exactly. The rules are taken
-  from source, not observed.
-- What the installed system looks like booted:
-  - whether a later deploy or update also regenerates the initramfs, and
-    whether any of these drops an initramfs-tools hook;
-  - whether an `apt-get install` through deepin's wrapper works on the booted
-    system;
-  - churn per boot under `/persistent` (run 5's `facts-settled.log` has
-    counts of the files written since the boot, not analysed);
-  - whether a keyscript other than usec-askpass still boots.
-- What usec-askpass does where there is a TPM. The installer binds nothing to
-  it (`DI_IS_AUTO_DECRYPT` is false, so crypttab has no `tpm2-device=`), but
-  with a TPM it adds `rng_core.default_quality=1000` to the kernel's command
-  line, and the askpass has TPM and PIN paths of its own.
+- Whether a third or later boot makes a new deployment by itself: the cleanup
+  job should above 200 MiB, and x13's `opt-upper` is 365 MB, yet it made none.
+- A boot of the rollback entry, on the source or restored.
+- A boot with a keyscript of BackShot1's, and one without the LUKS2 token.
+- A real `deepin-immutable-ctl upgrade`, and whether it keeps an
+  initramfs-tools hook.
+- A real `apt-get install` on the booted system (a purge worked).
 
-## What bko-holt and BackShot1 are missing
+## The plan: full support
 
-Line numbers are at commit `9cb51392`, except those the 2026-12-11 review
-added (at `efabb6b6`). Sizes: S is under a day, M a few days, L a week or
-more.
+Approved by the user on 2026-12-14, in the full version: rollback, automatic
+unlock and stick backups included. The reviews behind it (code at `f1d6298b`
+and x13): Bigfoot,
+`~/backotter-work/deepin-x13-20261213/plan-review.json`.
+
+**Landing order.** deepin's `osrel` row lands in the same commit as the boot
+stage, or after it. Without the stage, load's generic path finds Roota's raw
+`/etc/fstab`, erases the disk, then fails in a chroot whose `/usr` is empty.
 
 ### bko-holt
 
-1. **deepin's OS identity** (S). There is no `osrel` row for `ID=deepin`
-   (`holt/src/osrel.rs` around line 284), so dump refuses deepin outright
-   (`holt/src/lib.rs:177` `osrel::check_supported`, before the report is
-   built), and load refuses it too (`holt/src/load/layout.rs:290`).
-2. **deepin is taken for Fedora-style ostree** (S). `holt/src/ostree.rs:24-31`
-   `detect` returns true on `/run/ostree-booted`, which deepin's initramfs
-   writes. Everything ostree-specific downstream then applies: stateroots,
-   `/sysroot`, deployments, the ostree boot stage. deepin must be detected
-   first and kept out of that path.
-3. **A deepin-immutable dump reader** (M–L). It needs a new
-   `deepin_immutable.rs` that records Roota's repo and deployment, the
-   `/persistent` layout, `status.list`, `persistent_uuid.conf` and the
-   overlay uppers, wired in at `holt/src/report.rs:2456-2547` next to
-   `ostree::detect`. `holt/src/boot.rs:1079,1092` also reports this
-   generator as "prebuilt".
-4. **The LUKS2 token and PBKDF** (S–M). On the luksFormat path,
-   `holt/src/load/commands.rs:9875` `luks_passphrase_keyslot` skips
-   token-bound keyslots. Its note is at 2674 and in
-   `holt/src/load/jsonout.rs:800-802` (`tokens_json`). deepin binds keyslot
-   0, the only one, to the non-systemd token `usec-full-crypt`. That path
-   recreates no LUKS2 token at all (load has no `cryptsetup token import`;
-   its JSON lists tokens only as ones to enrol again), so:
-   - (a) keep the source's pbkdf2 parameters for the new keyslot and
-     re-import the `usec-full-crypt` token JSON bound to it (or show that
-     usec-askpass works without the token); or
-   - (b), preferred: restore with `--keep-luks-header`
-     (`holt/src/luksheader.rs:178ff`, `holt/src/load/commands.rs:2970-3070`),
-     which keeps the token, label and keyslots byte for byte. dump writes
-     kept headers to `/run/bko-holt/luks-headers` (RAM,
-     `holt/src/luksheader.rs:24-25`) unless `--luks-header-dir` says, so
-     BackShot1's `dump_flags` (`bs1-backup:216`, sysupdate systems only
-     today) must emit `--keep-luks-header DEV --luks-header-dir $1` on
-     deepin, putting the header beside layout.json, where `bs1-backup:548`
-     and load read it.
-5. **The mount tree** (M). The tree needs Roota at `/` (not a deployment),
-   `_dde_data` at `/persistent`, and no writes through the overlays:
-   `holt/src/load/commands.rs:6019-6060`. The fstab bind lines (`/home` and
-   `/root`, from inside `/persistent`) are most likely skipped already, with
-   a note: `resolve()` resolves only `/dev/` paths and `TAG=value`
-   (`holt/src/report.rs:402-437`), and `mounted_device_at` ignores alias
-   mounts (`holt/src/load/commands.rs:6002`). The scenario test (item 8)
-   should confirm it.
-6. **A deepin boot stage** (M). It needs a new `load/deepin.rs` modelled on
-   `holt/src/load/ostree.rs:219-250` `ostree_boot`:
-   - put back `/boot` and the ESP verbatim (shim, grub, `grub.efi`,
-     `usec-crypt`);
-   - check that grub.cfg's `root=` UUID, the initrd's
-     `persistent_uuid.conf` (grub.cfg has no `persistent=`) and crypttab
-     still match;
-   - recreate the `deepin` NVRAM entry (`efi_entries`) and log to
-     `/persistent/var/log`.
+1. **Detection**: `ID=deepin` plus deepin's own files, tested before
+   `ostree::detect`, which both `/run/ostree-booted` and `ostree=auto` would
+   trigger. The sources are then `/`, `/persistent`, `/boot` and `/boot/efi`.
+2. **Dump** records Roota's, `_dde_data`'s and `persistent_uuid.conf`'s UUIDs,
+   status.list and each deployment's base. It refuses: a deepin that is not
+   immutable, `deepin-immutable-writable` enabled, a deploy running, a merge
+   or clean pending.
+3. **LUKS**: a note in dump advises `--keep-luks-header`; load's message for
+   the missing key says what deepin's key is. Keeping the header by default is
+   the user's decision, not taken yet.
+4. **Boot stage**: regenerates nothing. It checks the marker
+   (`persistent/ostree/data/status.list`), `/boot/boot`, every kernel and
+   initrd of both GRUB entries, the UUIDs, and each deployment's base; then
+   makes the NVRAM entry and logs to `/persistent/var/log/bko-holt`.
+5. **From the stick**: an installed deepin that is switched off is recognised
+   and backed up.
+6. **Scenarios**, the README's list, the `osrel` row.
 
-   It is dispatched in `boot_stage` at `holt/src/load/commands.rs:7109-7114`,
-   with markers at `holt/src/other/mod.rs:333`,
-   `holt/src/load/status.rs:530` and `holt/src/load/reformat.rs:558`.
-   Today `holt/src/load/ostree.rs:143,152` refuses LUKS and LVM. The generic
-   Linux path would be wrong here: it needs etc/fstab at 7139, runs
-   update-initramfs at 8680, grub-install at 7515 and update-grub at 8302.
-7. **Overlay origins** (probably none; the rehearsal's mountinfo
-   confirms). deepin passes no `index=`, and its kernel builds overlayfs
-   with the index off (see "The system"). By holt's own analysis
-   (`holt/src/ovlorigin.rs:5-10`), the upper root's origin is checked at
-   mount only with the index on, and an entry whose handle can't be decoded
-   is taken as "origin unknown" (`:36-39`). `trusted.overlay.redirect`
-   holds a lower path, not a file handle (`:80`), and a restore keeps paths.
-   What is left is small: an entry's `trusted.overlay.origin` decoding to
-   an unrelated inode on the restored ext4 lower. Only if that matters
-   would the SteamOS rewrite (`holt/src/ovlorigin.rs`,
-   `holt/src/load/steamos.rs:774-800`) be generalized.
-8. **Scenarios and tests** (M). It needs a deepin scenario in
-   `holt/src/scenarios.rs`: GPT, ESP, `/boot`, LUKS2 with the usec token,
-   LVM, and two ext4 filesystems with the persistent tree.
-   `luks_lvm_tree` at line 878 covers the generic part already.
+### BackShot1 and the test tools
 
-Already generic, and unchanged by deepin:
+7. `is_ostree` false on deepin, a **bs1-deepin** tool (preflight, record,
+   compare, rollback boot check), the kept LUKS header, `ostree fsck` and the
+   token in verify.
+8. **Jobs**: wait until the cleanup job has run once, then mask it and
+   lastore for that boot (`--runtime`).
+9. **Manifest**: the raw layer paths mapped to `/etc`, `/usr`, `/opt`, `/var`,
+   `/home` and `/root`; narrow churn rules from a two-boot comparison; boot
+   files and link counts compared as they are.
+10. **Automatic unlock** by initramfs-tools (family D), if the keyscript run
+    below shows that it can work, through deepin's `update-initramfs` wrapper.
+11. **ostree_paths.py, vm-mount, vm-chroot, compare.py**: a deepin root from
+    its layers, for HoltTest and the fsmeta/judge comparison.
 
-- GPT, and LUKS2's UUID, label and cipher;
-- LVM by `vgcfgrestore` (`holt/src/load/commands.rs:3074-3130`);
-- `mke2fs -U` and `mkswap -U` (4488).
+### Runs
 
-UUIDs are always kept: `--new-uuids` is refused at
-`holt/src/load/commands.rs:650`. That matters because grub.cfg,
-`persistent_uuid.conf` and crypttab name UUIDs.
-
-### BackShot1 (`testvm/realworld/backshot1/`)
-
-9. **bs1-luks** (M).
-   - Its `/run/ostree-booted` tests take deepin for Fedora-style ostree:
-     `:1474` gives it family A ("bko-holt load refuses LUKS there");
-     `lk_generator` (`:208-209`) returns `prebuilt`, so `lk_remake` never
-     reaches its initramfs-tools arm (`:258`), and the `prebuilt` arm
-     (`:272`) does nothing without moss. deepin must not be taken as ostree
-     there; its generator is initramfs-tools.
-   - `lk_ks_ours` at `:391-399` rejects any keyscript other than none,
-     BackShot1's or decrypt_keyctl, so usec-askpass is refused (`:1614`
-     records it).
-   - What family D writes is writable on deepin: `/etc` (an rw overlay),
-     `/etc/initramfs-tools/hooks` (`LK_ITH_HOOK`, `:123`), `/boot` (ext4),
-     and `UNLOCK_KEY` (`:104`, `/usr/local/lib/backshot1/unlock-key`),
-     which lands in `/persistent/var/usrlocal` through the `/usr/local`
-     bind. The family-D hook at `:1894-1906` is never reached (family A is
-     set first). The open question is whether `deepin-immutable-ctl` deploy
-     or update regenerates the initrd and drops the hook.
-   - A hands-free family needs the usec token and askpass understood first,
-     so deepin stays attended (family A) until then.
-10. **bs1-adopt** (S–M). Its ostree refusal (`:216-219`, with an
-    `rpm-ostree install` hint) is inside `pkg_install`, which runs only when
-    sshd (`:827-828`), python3 (`:841`), findmnt/lsblk or avahi-daemon
-    (`:913-914`) is missing. deepin-bootstrap.sh installs openssh-server and
-    enables avahi, so bs1-adopt may never reach that branch; it takes the
-    distro from os-release's ID (`:143`) and doesn't refuse an unknown one.
-    What it does on deepin is untested. Whether apt works on the booted
-    system (`/usr` read-only) is an unknown above; a deepin branch may need
-    deepin-immutable-ctl's or deepin-immutable-writable's way to make
-    `/usr` writable.
-11. **bs1-common, bs1-backup, bs1-verify, backshot1** (M).
-    - bs1-common: `is_ostree` (`:167`), `root_mount=/sysroot` (`:258`),
-      `UPDATERS` (`:270`), and `internal_mounts` (`:362`), which builds the
-      backup tree from the layout's `backup_sources` on any `is_ostree`
-      system.
-    - bs1-backup: `:160-166`, `217` (the updater check), `387`
-      (`unhinted_check` skipped on ostree), `435`, `484-488`, `535`,
-      `622-625` and `683-686`. Its `ostree_preflight` needs rpm-ostree
-      (`bs1-ostree:112-118`), so phase 1 dies on deepin.
-    - bs1-verify: `:106` (`--boot` accepted on ostree), `:378-383` and
-      `493-523`.
-    - backshot1: `:533` refuses attended runs and `:536` refuses runs whose
-      info says ostree, so a deepin cycle can only be restored by hand
-      today.
-12. **A bs1-deepin tool** (M). Like bs1-ostree and bs1-abroot, it would
-    record and check the deployment (`deepin-immutable-ctl admin status`,
-    `status.list`), the persistent UUID and the kernel, run preflight
-    (pending deploys, lastore jobs) and verify that the same deployment
-    booted.
-13. **bs1-manifest and ostree_paths.py** (M).
-    - bs1-manifest: churn paths for `/persistent` (`:140`), the logical path
-      mapping from the upper dirs to `/usr`, `/etc` and `/opt` (`:651-670`),
-      and the hardlink counts of the ostree checkout (`:1658-1676`).
-    - `testvm/ostree_paths.py` (compare.py, vm-mount and vm-chroot use it
-      too; backshot1 copies it, `:220`, `:293`) works on paths from the
-      physical root, and its `_DEPLOYMENT` pattern (`:65`) matches deepin's
-      base deployment `ostree/deploy/deepin/deploy/<commit>.0`. So
-      `is_ostree()` (`:89-90`) is true on deepin's Roota, and
-      `default_deployment()` (`:158-170`), finding no BLS entry with
-      `ostree=`, returns the only deployment; `logical()` then maps its
-      `etc/` to `/etc`. That is wrong for deepin, whose live `/etc` is the
-      overlay with its upper in `/persistent/overlay/data/layer-<hash>/etc`:
-      deepin's paths are mislabelled, not missed. deepin has to be told
-      apart (by `persistent/ostree/data` or `status.list`, say) and mapped
-      from the overlay uppers.
-
-Rough total: about 5–8 weeks of work by the sizes above (item 7 probably
-none), or 2–3 weeks of elapsed time only with several sessions in
-parallel. The bko-holt pieces (2, 3, 5, 6) and BackShot1's (9–13) can go on
-in parallel once a rehearsed install shows the booted layout, which answers
-most of the unknowns above.
+12. QEMU: a third boot past the cleanup job, the rollback entry, BackShot1's
+    keyscript; then full cycles, attended and hands-free.
+13. x13: a real cycle. **Erasing it needs the user's OK**, as does the A100.
+14. The user approves the restore's output on the fsmeta/judge comparison.
+    The HoltTest guest is added on the main machine, not from this branch.

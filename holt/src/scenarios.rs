@@ -33,6 +33,7 @@ mod slackware;
 mod steamos;
 mod tinyhat;
 mod truenas;
+mod tuxedo;
 mod ubuntu_core;
 mod ugrd;
 mod zfsbootmenu;
@@ -11608,6 +11609,7 @@ const DUMPS: &[Dump] = &[
     ("elementary_luks", || {
         run(&elementary(true), true, FakeRunner::default())
     }),
+    ("tuxedo", tuxedo::tuxedo_dump),
     ("slackware15", || {
         run(&slackware15(), true, FakeRunner::default())
     }),

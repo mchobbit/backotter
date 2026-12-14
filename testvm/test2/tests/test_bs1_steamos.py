@@ -1802,6 +1802,70 @@ esac
         for v in ("cur", "fa", "fb"):
             self.assertRegex(t, rf"{v}=\$\(on root [^\n]*\) \|\| {v}=\"\"")
 
+    def test_bootstrap_qemu_held_session(self):
+        # One root session held over the update, so that no poll's login
+        # mounts /run/user/0 under rauc's post-install.
+        t = (REALWORLD / "steamos-bootstrap-qemu.sh").read_text()
+        self.assertLess(t.index("if ! hold_open; then"), t.index('elif ! on root "$UPDATE_START"'))
+        self.assertIn("trap 'hold_close; ", t)
+        for f in ("vm_kill", "vm_off"):
+            self.assertRegex(t, rf"(?m)^{f}\(\) \{{[^\n]*\n    hold_close$")
+        funcs = t[t.index("\nHOLD="):t.index("\nvm_kill() {")] + t[t.index('\nupdate_rc=""'):t.index("\n# The running slot")]
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            # ssh: the held session says "held" and stays, or drops at once
+            # the first time with $W/drop; each one's pid is in $W/pids.
+            (d / "ssh").write_text("""#!/bin/sh
+echo $$ >>"$W/pids"
+[ ! -e "$W/refuse" ] || { echo "Permission denied"; exit 255; }
+echo held
+if [ -e "$W/drop" ]; then rm "$W/drop"; sleep 1.5; echo "Connection reset"; exit 255; fi
+exec sleep 60
+""")
+            (d / "ssh").chmod(0o755)
+            head = f"""set -euo pipefail
+export W={d} PATH={d}:$PATH
+OPTS=() UPDATE_POLL=poll t1=0 qemu_pid=$$ n=0
+on_t() {{ echo poll >>"$W/polls"; [[ $(wc -l <"$W/polls") -lt 6 ]] && echo "running 5%" || echo "exit 0"; }}
+"""
+            end = """
+trap hold_close EXIT
+sleep() { command sleep 0.7; }
+hold_open || { echo NOT-HELD; exit 3; }
+update_wait 60 && echo "rc=$update_rc" || echo FAILED
+"""
+
+            def run(console, *flags):
+                for f in ("pids", "polls", "drop", "refuse"):
+                    (d / f).unlink(missing_ok=True)
+                for f in flags:
+                    (d / f).touch()
+                (d / "console-first.log").write_text(console)
+                r = subprocess.run(["bash", "-c", head + funcs + end], capture_output=True, text=True, timeout=60)
+                pids = (d / "pids").read_text().split()
+                for p in pids:      # none outlives the script
+                    self.assertFalse(Path("/proc", p).exists(), r.stdout)
+                return r.stdout + r.stderr, len(pids)
+
+            started = "systemd[1]: Started [systemd-run] /bin/sh /run/bko-update.sh.\n"
+            post = started + "rauc[2450]: Starting post install handler: /usr/lib/rauc/post-install.sh\n"
+            out, n = run(started)
+            self.assertIn("rc=0", out)
+            self.assertEqual(n, 1)
+            out, n = run(started, "drop")                   # before the post-install: opened again
+            self.assertIn("dropped", out)
+            self.assertIn("open again", out)
+            self.assertIn("rc=0", out)
+            self.assertEqual(n, 2)
+            for console in (post, "no journal\n"):          # during it, or no way to tell: no new login
+                out, n = run(console, "drop")
+                self.assertIn("can't be reopened", out)
+                self.assertIn("FAILED", out)
+                self.assertEqual(n, 1)
+            out, n = run(started, "refuse")
+            self.assertIn("no held root session: Permission denied", out)
+            self.assertIn("NOT-HELD", out)
+
     def test_bootstrap_refuses(self):
         # Not the rescue stick, or not root: it stops before anything else.
         r = subprocess.run(["bash", str(REALWORLD / "steamos-bootstrap.sh"), "--inputs", tempfile.gettempdir(), "S7XMNF0Y787118"],

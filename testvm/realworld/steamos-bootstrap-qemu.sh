@@ -38,7 +38,9 @@
 #   update   steamos-update check, then steamos-update (holo-update on
 #            3.9), detached in the guest (systemd-run, its exit status in
 #            /run/bko-update.exit, polled: an hour at most, and the guest
-#            silent on SSH for 10 min fails it), reboot_for_update set; the
+#            silent on SSH for 10 min fails it), one root session held open
+#            from before it starts until its exit status is read (hold_open,
+#            hold.log), reboot_for_update set; the
 #            serial console in B's grub.cfg; a reboot comes up in slot B on a
 #            newer build with its own rootfs fsid, its boot-attempts 0 and
 #            the seed kept, and gets /etc/bko-slot "b"; nothing waits for a reboot or a sync
@@ -136,7 +138,55 @@ wait_ssh() {     # wait_ssh USER SECONDS
     done
     return 1
 }
+# The held root session.  With no root session open, each root login mounts
+# /run/user/0 and the last logout unmounts it.  rauc's post-install has /run
+# bound in a temporary chroot, where a new mount under /run shows up too: a
+# poll's login just as it unmounted that failed the update on 2026-12-14
+# ("umount: /tmp/tmp.X/run: target is busy").  So one session stays open over
+# the update, and the polls' logins mount nothing.
+HOLD='export XDG_RUNTIME_DIR=/run/user/0
+for i in $(seq 60); do
+    if mountpoint -q /run/user/0 && systemctl is-active -q user@0.service; then
+        case $(systemctl --user is-system-running 2>/dev/null) in running|degraded) echo held; exec sleep 7200 ;; esac
+    fi
+    sleep 1
+done
+echo "/run/user/0 is not mounted, or user@0.service has not settled, after 60 s"; exit 1'
+hold_pid=
+hold_open() {   # opens it and waits until it says "held": /run/user/0 mounted, user@0 settled
+    local end=$((SECONDS + 90))
+    hold_close
+    rm -f "$W/hold.log"
+    # As patient as update_wait with a silent guest: 20 x 30 s.
+    ssh "${OPTS[@]}" -o ServerAliveCountMax=20 root@127.0.0.1 "$HOLD" </dev/null >"$W/hold.log" 2>&1 &
+    hold_pid=$!
+    while ((SECONDS < end)); do
+        kill -0 "$hold_pid" 2>/dev/null || break
+        if grep -qx held "$W/hold.log" 2>/dev/null; then return 0; fi
+        sleep 1
+    done
+    echo "  (no held root session: $(tail -n 1 "$W/hold.log" 2>/dev/null))"
+    hold_close
+    return 1
+}
+hold_close() {  # ends it, by its pid; the guest's sleep goes with the reboot or poweroff that follows
+    [[ -n $hold_pid ]] || return 0
+    kill "$hold_pid" 2>/dev/null || true
+    wait "$hold_pid" 2>/dev/null || true
+    hold_pid=
+}
+# Whether rauc's post-install may be running, from the serial console alone (a
+# login to ask would be the harm).  A console without the update's start, or
+# quiet for 2 min, can't tell: yes.
+post_install_maybe() {
+    local c=$W/console-first.log
+    grep -aq 'Started .*/run/bko-update\.sh' "$c" 2>/dev/null || return 0
+    if grep -aq 'bko-update\.service: Deactivated' "$c"; then return 1; fi
+    [[ -n $(find "$c" -mmin -2) ]] || return 0
+    grep -aqE 'All slots updated|Starting post install handler' "$c"
+}
 vm_kill() {     # this script's QEMU (by its pid) killed, if it still runs
+    hold_close
     [[ -n $qemu_pid ]] || return 0
     if kill "$qemu_pid" 2>/dev/null; then
         sleep 3; kill -9 "$qemu_pid" 2>/dev/null || true
@@ -145,6 +195,7 @@ vm_kill() {     # this script's QEMU (by its pid) killed, if it still runs
     qemu_pid=
 }
 vm_off() {      # vm_off USER CMD: CMD powers it off; then waits, and kills only this QEMU
+    hold_close
     [[ -n $qemu_pid ]] || return 0
     on "$1" "$2" >/dev/null 2>&1 || true
     for _ in $(seq 180); do kill -0 "$qemu_pid" 2>/dev/null || { wait "$qemu_pid" 2>/dev/null || true; qemu_pid=; return 0; }; sleep 1; done
@@ -165,7 +216,7 @@ reboot_wait() {     # reboot_wait CMD: CMD reboots; then waits for a new boot ID
     done
     return 1
 }
-trap '[[ -z $qemu_pid ]] || kill "$qemu_pid" 2>/dev/null || true' EXIT
+trap 'hold_close; [[ -z $qemu_pid ]] || kill "$qemu_pid" 2>/dev/null || true' EXIT
 dead() {        # dead NAME WHAT: a guest that stopped answering: its console's last word, FAIL, its QEMU killed
     echo "  FAIL  $2 (console-$1.log)"
     fails+=("$2")
@@ -179,6 +230,27 @@ update_wait() {     # update_wait SECONDS: polls the detached update; update_rc 
     update_rc=""
     while ((SECONDS < end)); do
         kill -0 "$qemu_pid" 2>/dev/null || { echo "  QEMU is gone"; return 1; }
+        # No poll without the held session: its login would mount /run/user/0.
+        if ! kill -0 "$hold_pid" 2>/dev/null; then
+            if [[ -n $hold_pid ]]; then
+                echo "  the held root session dropped, $((SECONDS - t1)) s into the update: $(tail -n 1 "$W/hold.log" 2>/dev/null)"
+                hold_close
+            fi
+            if post_install_maybe; then
+                echo "  it can't be reopened: rauc's post-install may be running, and a new root login could fail it (console-first.log)"
+                return 1
+            elif hold_open; then
+                heard=$SECONDS
+                echo "  (the held root session is open again)"
+                if post_install_maybe; then echo "  (the update got to its post-install meanwhile: if it fails with \"target is busy\", that login is why)"; fi
+            elif ((SECONDS - heard >= 600)); then
+                echo "  no held root session, and no word from the guest, for $((SECONDS - heard)) s"
+                return 1
+            else
+                sleep 20
+                continue
+            fi
+        fi
         if out=$(on_t 60 root "$UPDATE_POLL" 2>/dev/null); then
             heard=$SECONDS
             if [[ $out == exit\ * ]]; then update_rc=${out#exit }; return 0; fi
@@ -303,12 +375,15 @@ if ((${#fails[@]} == 0)); then
         on_t 600 root 'u=$(command -v holo-update || command -v steamos-update); "$u" check' >"$W/update-check.log" 2>&1 && urc=0 || urc=$?
         check "an update is offered (steamos-update check: exit $urc)" test "$urc" = 0
         t1=$SECONDS
-        if ! on root "$UPDATE_START"; then
+        if ! hold_open; then
+            dead first "a root session stays open for the update (hold.log)"
+        elif ! on root "$UPDATE_START"; then
             dead first "steamos-update starts (systemd-run)"
         elif ! update_wait 3600; then
             on_t 60 root 'cat /run/bko-update.log' >"$W/update.log" 2>&1 || true
             dead first "steamos-update ends, within the hour and with the guest answering ($((SECONDS - t1)) s; update.log)"
         else
+            hold_close
             on_t 60 root 'cat /run/bko-update.log' >"$W/update.log" 2>&1 || true
             echo "  steamos-update: exit $update_rc after $((SECONDS - t1)) s (update.log)"
             nf=${#fails[@]}

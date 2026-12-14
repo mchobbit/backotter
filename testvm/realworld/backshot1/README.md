@@ -1686,19 +1686,45 @@ and nothing has to be typed or clicked on the screen.
    and is slow: `BS1_WAIT_HOST=900`).  The screen shows Game Mode's
    first-time setup (the OOBE); leave it there.  No Steam login: that is the
    user's call.
-2. **One update into B**, over SSH as root, detached from the session by
-   `systemd-run`, as `steamos-bootstrap-qemu.sh` does it (an update outlives
-   a dropped SSH connection that way):
+2. **One update into B**, over SSH as root, **in one session that stays open
+   until the update has ended**: the update is detached from it by
+   `systemd-run` (it outlives a dropped connection that way), and the polling
+   runs inside it, never as new logins.  ADDRESS is what `backshot1 --on x13
+   find-host` prints as `HOST=`:
 
+       K=~/.ssh/backshot1
+       ssh -i $K/id_ed25519 -o IdentitiesOnly=yes -o HostKeyAlias=bs1-thinkpad \
+           -o UserKnownHostsFile=$K/known_hosts -o BatchMode=yes \
+           -o ServerAliveInterval=30 -o ServerAliveCountMax=20 root@ADDRESS bash -s <<"EOF"
+       mountpoint /run/user/0 && systemctl is-active user@0.service || exit 1
        cat >/run/bko-update.sh <<"EOS"
        u=$(command -v holo-update || command -v steamos-update)
        "$u" </dev/null >/run/bko-update.log 2>&1
        echo $? >/run/bko-update.exit
        EOS
        rm -f /run/bko-update.exit
-       systemd-run --quiet --collect --unit=bko-update /bin/sh /run/bko-update.sh
+       systemd-run --quiet --collect --unit=bko-update /bin/sh /run/bko-update.sh </dev/null || exit 1
+       for i in $(seq 180); do
+           [ ! -e /run/bko-update.exit ] || break
+           sleep 20
+           tail -c 400 /run/bko-update.log | tr "\r" "\n" | grep -a % | tail -n 1
+       done
+       echo "update: exit $(cat /run/bko-update.exit || echo none after an hour)"
+       ls /run/steamos-atomupd/reboot_for_update
+       EOF
 
-   Poll for `/run/bko-update.exit` (an hour at most; it downloads 1-2 GB).
+   Why one session: with no other root session open, each root login mounts
+   `/run/user/0` and the logout unmounts it.  rauc's post-install has `/run`
+   bound in a temporary chroot, and a login just as it unmounts that puts the
+   new mount in there: `umount: /tmp/tmp.X/run: target is busy`, and the
+   update fails (the rehearsal's r14 on Chopin, 2026-12-14, which polled by a
+   new login every 20 s).  So no `backshot1` step and no other root login on
+   the testbed meanwhile either.  If the session drops, don't log in again
+   until an hour after the start, when the update has ended; then read
+   `/run/bko-update.exit` in one login.  `steamos-bootstrap-qemu.sh` holds a
+   root session over its update for the same reason.
+
+   An hour at most; it downloads 1-2 GB.
    It must say 0, and `/run/steamos-atomupd/reboot_for_update` must be there.
    The setup on the screen may have started an update of its own:
    `atomupd-manager get-update-status` says `in-progress`, or `successful`

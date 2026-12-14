@@ -1064,3 +1064,28 @@ The fake dracut runs the module's `install()`. The image's real dracut and
 systemd-tmpfiles were also tried on the rehearsal's image, in a chroot.
 
 Not rehearsed yet.
+
+## A key mount left after the boot (2026-12-14)
+
+- **What happened.** On g3 (CentOS Stream 10, family S), a boot unlocked by
+  the drive left the drive mounted, read-only, at
+  `/run/systemd/cryptsetup/keydev-luks-UUID`. The booted system's systemd had
+  started the key mount again for the root volume, which was open already, so
+  its umount service did not run again. It is a race: the next boot left
+  nothing.
+- **The effect.** `backshot1` took the first mount of the drive's label, this
+  one, and phase 1 stopped: "Read-only file system".
+- **The fix.** `backshot1`'s `DRIVE` never takes a mount under
+  `/run/systemd/cryptsetup/keydev-*` (or `/run/cryptsetup-keydev-*`). It uses
+  another mount of the label, or makes its own.
+- **Why it remounts first.** A mounted file system has one superblock, and
+  the kernel refuses a read-write mount of it while it is read-only (EBUSY,
+  "Can't mount, would change RO state", fs/super.c). So when only key mounts
+  are there, `DRIVE` remounts one read-write, then mounts the drive at its
+  own place. The key mount stays: an unmount could take the key from a volume
+  still being opened. From the kernel's source; not run on a real leftover
+  yet.
+- `release-drive` unmounts every mount of the label, as before;
+  `reboot-other` does now too. The FreeBSD lane has no such mounts.
+
+Unit tests: test_bs1_drive.py.

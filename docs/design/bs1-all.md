@@ -96,9 +96,12 @@ Decided 2026-12-14 (decision 5). What it means:
   tools (bash, ssh, scp, python3 3.9+, ping, libarchive's tar, arp or ip,
   sha256sum or shasum, df) and keys (`id_ed25519`, `known_hosts`,
   `ssh_host_ed25519_key` and their `.pub`, `rest-password` when a lane's
-  conf has `BACKUP_REPO`, `mybig512-disk-passphrase` when a row needs it),
-  with notes (each lane's own passphrase file for typing, keep-awake,
-  nss-mdns, where the store's df runs). It asks no testbed.
+  conf has `BACKUP_REPO`, `mybig512-disk-passphrase` when a row needs it)
+  and names (`chopin.local`, and for a bootstrap row at least one of
+  hosts.json's enabled hosts, must resolve: ssh -G's HostName, then a
+  lookup, no connection), with notes (each lane's own passphrase file for
+  typing, keep-awake, the names looked up, where the store's df runs). It
+  asks no testbed.
 
 ## Goal
 

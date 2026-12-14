@@ -36,8 +36,9 @@ BS1ALL_TYPED_GRACE (seconds after a typed boot's reboot before
 NEED-PASSPHRASE, 90), BS1ALL_REST_STORE (the REST store's directory: df'd
 here when it exists, as on Bigfoot, else through Chopin;
 /media/DantePool/backotter-backshots), BS1ALL_PLATFORM (sys.platform's
-stand-in for the keep-awake), BS1ALL_CAFFEINATED (set: awake already);
-backshot1's own BS1_RUNS_DIR, BS1_LOCK_DIR and BS1_KEYS.
+stand-in for the keep-awake), BS1ALL_CAFFEINATED (set: awake already),
+BS1ALL_RESOLVE (check's name lookups faked: `*` all resolve, else the
+comma-separated names that do); backshot1's own BS1_RUNS_DIR, BS1_LOCK_DIR and BS1_KEYS.
 """
 
 import sys
@@ -53,7 +54,9 @@ import os  # noqa: E402
 import re  # noqa: E402
 import shlex  # noqa: E402
 import shutil  # noqa: E402
+import socket  # noqa: E402
 import subprocess  # noqa: E402
+import threading  # noqa: E402
 import time  # noqa: E402
 from pathlib import Path  # noqa: E402
 
@@ -164,6 +167,55 @@ def platform():
 def hosts_file():
     h = os.environ.get("BS1ALL_HOSTS")
     return Path(h) if h else REPO / "testvm" / "hosts.json"
+
+
+def farm_hosts():
+    """hosts.json's enabled hosts with an ssh name, less Bigfoot (only Chopin talks to it, CLAUDE.md)"""
+    hosts = json.loads(hosts_file().read_text())["hosts"]
+    return [h for h in hosts if h.get("enabled") and h.get("name") != "bigfoot" and h.get("ssh")]
+
+
+RESOLVE_TIMEOUT = 5
+NOT_LOOKED_UP = set(LANES) | {"choubox", "thinkpad", "bigfoot"}   # testbeds (and Bigfoot): never asked
+
+
+def ssh_host(target):
+    return target.rsplit("@", 1)[-1]
+
+
+def resolve_names(names, timeout=RESOLVE_TIMEOUT):
+    """{name: None or why not}: a lookup only (ssh -G's HostName, then getaddrinfo), no connection."""
+    fake = os.environ.get("BS1ALL_RESOLVE")
+    if fake is not None:
+        ok = {n.strip() for n in fake.split(",") if n.strip()}
+        return {n: None if "*" in ok or n in ok else "doesn't resolve (fake)" for n in names}
+    res = {n: f"no answer in {timeout} s" for n in names}
+
+    def one(n):
+        target = n
+        ssh = shutil.which("ssh")
+        if ssh:
+            try:   # -G prints the configuration ssh would use and connects to nothing
+                g = subprocess.run([ssh, "-G", n], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                   timeout=timeout)
+                m = re.search(r"^hostname\s+(\S+)", g.stdout, re.M)
+                if g.returncode == 0 and m:
+                    target = m.group(1)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        try:
+            socket.getaddrinfo(target, 22, proto=socket.IPPROTO_TCP)
+            res[n] = None
+        except (OSError, UnicodeError) as e:
+            res[n] = f"doesn't resolve ({target}: {e})"
+
+    threads = [threading.Thread(target=one, args=(n,), daemon=True) for n in names]
+    for t in threads:
+        t.start()
+    end = time.monotonic() + timeout + 1
+    for t in threads:
+        t.join(max(0, end - time.monotonic()))
+    return dict(res)
 
 
 def sha256(path):
@@ -1186,11 +1238,9 @@ class Lane:
 
     def inputs_hosts(self):
         try:
-            hosts = json.loads(hosts_file().read_text())["hosts"]
+            return farm_hosts()
         except (OSError, ValueError, KeyError) as e:
             raise Park("I.inputs", "-", f"can't read {hosts_file()}: {e}")
-        # Only Chopin talks to Bigfoot (CLAUDE.md): never asked.
-        return [h for h in hosts if h.get("enabled") and h.get("name") != "bigfoot" and h.get("ssh")]
 
     def find_inputs(self, row):
         b = row["bootstrap"]
@@ -1455,14 +1505,33 @@ def controller_check(doc, lanes, queues, awake=True):
                              f"keys/disk-passphrase, which lane.start checks, is what unlocks)")
     if awake:
         notes.append(f"keep-awake: {keep_awake('bs1-all check')[1]}")
-    if platform().startswith("linux"):
+    # Names this controller must resolve (a lookup only, no connection; never a testbed's): chopin.local,
+    # bs1-import-library's default --source and the REST probe's hop, and, when a bootstrap row wants
+    # inputs, hosts.json's enabled hosts that lookup asks in order (any one that resolves will do).
+    hint = ("libnss-mdns with avahi for .local names, or an ssh_config Host entry with its HostName"
+            if platform().startswith("linux") else "an ssh_config Host entry with its HostName")
+    names = ["chopin.local"]
+    farm = []
+    if any(r["kind"] == "bootstrap" and r.get("bootstrap", {}).get("inputs") for r in rows):
         try:
-            nss = Path("/etc/nsswitch.conf").read_text()
-        except OSError:
-            nss = ""
-        if not re.search(r"^hosts:.*\bmdns", nss, re.M):
-            notes.append("no mdns in /etc/nsswitch.conf's hosts: (libnss-mdns): backshot1 finds a testbed by "
-                         "address all the same")
+            farm = [ssh_host(h["ssh"]) for h in farm_hosts()]
+        except (OSError, ValueError, KeyError) as e:
+            missing.append(f"hosts: can't read {hosts_file()} (the bootstrap inputs' lookup): {e}")
+    farm = [n for n in dict.fromkeys(farm) if n.split(".")[0].lower() not in NOT_LOOKED_UP]
+    names += [n for n in farm if n not in names]
+    got = resolve_names(names)
+    if got["chopin.local"]:
+        missing.append(f"name: chopin.local {got['chopin.local']}: the import's --source and the REST probe "
+                       f"go through it ({hint})")
+    if farm:
+        bad = [n for n in farm if got[n]]
+        if len(bad) == len(farm):
+            missing.append(f"name: none of hosts.json's enabled hosts resolves ({', '.join(bad)}): the "
+                           f"bootstrap inputs' lookup asks them ({hint})")
+        elif bad:
+            notes.append(f"doesn't resolve: {', '.join(f'{n} ({got[n]})' for n in bad)}; the bootstrap inputs' "
+                         f"lookup asks the others")
+    notes.append(f"names looked up (no connection): {', '.join(names)}")
     store = rest_store()
     notes.append("REST store's free space: " + (f"df {store} here" if os.path.isdir(store)
                                                  else "df through m@chopin.local"))

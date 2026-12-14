@@ -209,7 +209,7 @@ class Base(unittest.TestCase):
                         BS1ALL_HOSTS=str(self.tmp / "hosts.json"), BS1_RUNS_DIR=str(self.runs),
                         BS1_LOCK_DIR=str(self.locks), BS1ALL_POLL="0.1", BS1ALL_TYPED_GRACE="0.4",
                         BS1ALL_CAFFEINATED="1", PYTHONDONTWRITEBYTECODE="1", BS1_KEYS=str(self.keys),
-                        BS1ALL_REST_STORE=str(self.tmp / "no-store"),
+                        BS1ALL_REST_STORE=str(self.tmp / "no-store"), BS1ALL_RESOLVE="*",
                         PATH=os.environ.get("PATH", "/usr/bin:/bin") + ":" + str(self.stubs))
         self.rundir = None
 
@@ -765,6 +765,55 @@ class TestController(Base):
         self.rows([lib("lib-m", "x13", "m-1", X13, unlock="mybig512-label")], lanes=("x13",))
         p = self.bs1all("check", "--rows", str(self.tmp / "rows.json"), check=1)
         self.assertIn("mybig512-disk-passphrase (bs1-import-library", p.stdout)
+
+    def test_check_wants_chopin_local_to_resolve(self):
+        self.one_row()
+        self.env.update(BS1ALL_RESOLVE="", BS1ALL_PLATFORM="linux")
+        p = self.bs1all("check", "--rows", str(self.tmp / "rows.json"), check=1)
+        self.assertIn("MISSING (1):", p.stdout)
+        self.assertIn("name: chopin.local doesn't resolve", p.stdout)
+        self.assertIn("libnss-mdns with avahi", p.stdout)
+        self.assertIn("ssh_config", p.stdout)
+        self.assertIn("names looked up (no connection): chopin.local\n", p.stdout)
+        self.assertFalse((self.fake / "ssh.jsonl").exists(), "check ran ssh")
+        self.env.update(BS1ALL_RESOLVE="chopin.local")
+        p = self.bs1all("check", "--rows", str(self.tmp / "rows.json"), check=0)
+        self.assertIn("MISSING: nothing", p.stdout)
+
+    def test_check_looks_up_the_inputs_hosts_only_for_a_bootstrap_row_never_a_testbed(self):
+        hosts = json.loads((self.tmp / "hosts.json").read_text())
+        hosts["hosts"] += [{"name": "cage", "ssh": "m@cage.local", "enabled": True},
+                           {"name": "g3", "ssh": "root@g3.local", "enabled": True},
+                           {"name": "choubox", "ssh": "m@choubox.local", "enabled": True}]
+        (self.tmp / "hosts.json").write_text(json.dumps(hosts))
+        self.rows([boot("boot-k", "x13")], lanes=("x13",))
+        rows = str(self.tmp / "rows.json")
+        p = self.bs1all("check", "--rows", rows)
+        self.assertIn("names looked up (no connection): chopin.local, cage.local\n", p.stdout)
+        for n in ("bigfoot", "off.local", "g3.local", "choubox"):
+            self.assertNotIn(n, p.stdout.split("names looked up")[1].splitlines()[0])
+        # one inputs host down: a note, the lookup asks the others
+        self.env.update(BS1ALL_RESOLVE="chopin.local")
+        p = self.bs1all("check", "--rows", rows)
+        self.assertIn("doesn't resolve: cage.local", p.stdout)
+        self.assertNotIn("name: ", p.stdout)
+        # none resolves: missing
+        self.env.update(BS1ALL_RESOLVE="")
+        p = self.bs1all("check", "--rows", rows)
+        self.assertIn("name: chopin.local doesn't resolve", p.stdout)
+        self.assertIn("name: none of hosts.json's enabled hosts resolves (chopin.local, cage.local)", p.stdout)
+        # a library row asks only chopin.local
+        self.one_row()
+        self.env.update(BS1ALL_RESOLVE="*")
+        p = self.bs1all("check", "--rows", rows, check=0)
+        self.assertIn("names looked up (no connection): chopin.local\n", p.stdout)
+
+    def test_start_refuses_while_a_name_doesnt_resolve(self):
+        rows = self.one_row()
+        self.env.update(BS1ALL_RESOLVE="")
+        p = self.bs1all("start", "--rows", str(rows), "--tools", str(self.tools), check=1)
+        self.assertIn("chopin.local doesn't resolve", p.stderr)
+        self.assertFalse((self.fake / "calls.jsonl").exists())
 
     def test_check_refuses_a_rest_password_with_a_newline(self):
         self.one_row()

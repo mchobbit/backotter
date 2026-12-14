@@ -2615,7 +2615,10 @@ machine.  By hand, once, before the import:
    (the import reads mybig512's root-only files through it).
 3. Debian packages: `libarchive-tools` (bsdtar), `iputils-ping`,
    `net-tools` or `iproute2`, `openssh-client`, `python3`, and
-   `libnss-mdns` with avahi (only for `.local` names); `systemd-inhibit`
+   `libnss-mdns` with avahi for the `.local` names (`bs1-all check` looks
+   up `chopin.local` and, for a bootstrap row, hosts.json's enabled hosts,
+   without connecting; an ssh_config `Host` entry with its `HostName` does
+   too); `systemd-inhibit`
    comes with systemd.  From an ssh login logind refuses m's block
    inhibitor ("Interactive authentication required", seen on cinqcent
    2026-12-14), and the driver then warns and runs on.  Bigfoot is a server
@@ -2623,10 +2626,11 @@ machine.  By hand, once, before the import:
    anyway, the user (root) adds `/etc/polkit-1/rules.d/50-bs1-inhibit.rules`
    returning `polkit.Result.YES` for `subject.user == "m"` and the actions
    `org.freedesktop.login1.inhibit-block-sleep` and `...-block-idle`.
-4. `bs1-all check` until it lists nothing missing.
-5. Then the import (below), `bs1-all check` again (it wants
-   `mybig512-disk-passphrase`, which the import copies), `dry-run`, the
-   tools dir, `start`.
+4. `bs1-all check` until it lists nothing missing but (when a row wants it)
+   `mybig512-disk-passphrase`: only the import copies that file, so before
+   the import check may not list nothing.
+5. Then the import (below), then `bs1-all check` until it lists nothing
+   missing, `dry-run`, the tools dir, `start`.
 
 **The lanes** (`bs1-all dry-run` on 2026-12-14, rows.json `b5bc0ba1e69d`):
 

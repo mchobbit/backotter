@@ -1809,8 +1809,9 @@ and nothing has to be typed or clicked on the screen.
   (`lower -> unknown`).  bs1-backup stops (`bs1-steamos preflight`) when
   the dump has a slot's `etc_handle` but no `etc_origins` (a walk or
   pairing that failed: the message names what to look at; a var without
-  the upper is an empty walk, not this), or when a slot's walk counted
-  errors.
+  the upper is an empty walk, not this), when it read a slot's rootfs but
+  has no `etc_handle` for it and the var isn't without an upper (load would
+  leave that upper's origin), or when a slot's walk counted errors.
   load has no proof to rewrite it, so it comes back
   byte for byte, and `verify` accepts it only when, as restored, it names
   no inode (`lower-unpaired -> unknown`, likewise from `other`, a value

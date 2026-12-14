@@ -260,6 +260,13 @@ def preflight(layout, root="/", live=None):
         unread = [k for k in ("efi", "rootfs", "var") if (sl.get("read") or {}).get(k) is not True]
         if unread:
             problems.append(f"bko-holt dump couldn't read slot {x}'s {', '.join(unread)}")
+        # No etc_handle of a rootfs it read, where the var has an upper (or
+        # the dump doesn't say it has none): load gets no --source, so it
+        # leaves that upper's origin, and the slot's overlay may not mount.
+        if (sl.get("read") or {}).get("rootfs") is True and sl.get("etc_origins_upper_absent") is not True and not sl.get("etc_handle"):
+            problems.append(f"bko-holt dump read slot {x}'s rootfs but recorded no handle of its /etc (etc_handle): look at the layout's "
+                            f"warnings about it, and that the dump ran as root; load would leave the /etc upper's origin naming the "
+                            f"source's inode, and the restored slot's /etc overlay may not mount (ESTALE)")
         # Privileged, dump reads etc_handle and pairs the /etc upper's
         # copied-up entries in the same mount (holt/src/steamos.rs): a
         # handle with no etc_origins is a walk or a pairing that failed

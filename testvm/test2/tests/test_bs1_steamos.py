@@ -80,7 +80,9 @@ def layout(slf="B"):
                         "fstype": FSTYPE[lab], "source": dev, "mount": None if mounted else hint, "note": "x"})
     sources.sort(key=lambda s: s["path"])
     slots = [{"slot": x, "booted": x == slf, "read": {"efi": True, "rootfs": True, "var": True}, "ro": True,
-              "roothash": False, "dirlock": False, "rootfs_rw_marker": False} for x in S.SLOTS]
+              "roothash": False, "dirlock": False, "rootfs_rw_marker": False, "etc_handle": f"77:0{i}", "etc_origins": [],
+              "etc_origins_seen_unpaired": [], "etc_origins_walk_errors": 0, "etc_origins_walk_started": "1765400000.000000000"}
+             for i, x in enumerate(S.SLOTS)]
     return {"boot": {"steamos": {
         "self": slf, "other": oth, "roles": roles, "missing_roles": [], "other_partitions": [],
         "esp": {"selected": slf, "selected_fallback": False, "boot_other": None, "factory_reset": False, "factory_reset_files": []},
@@ -236,8 +238,7 @@ class TestPreflight(unittest.TestCase):
         # A privileged dump with etc_handle but no etc_origins: its pairing
         # failed, so load would leave every copied-up entry: a stop.
         a, b = self.s["slots"]
-        a["etc_handle"] = b["etc_handle"] = "77:00"
-        b["etc_origins"] = []
+        del a["etc_origins"]
         p = self.problems()
         self.assertEqual([x for x in p if "etc_origins" in x],
                          ["bko-holt dump read slot A's /etc handle (etc_handle) but recorded no etc_origins for its /etc upper's "
@@ -248,18 +249,40 @@ class TestPreflight(unittest.TestCase):
         a.update({"etc_origins": [], "etc_origins_seen_unpaired": [], "etc_origins_walk_errors": 0,
                   "etc_origins_walk_started": "1765400000.000000000", "etc_origins_upper_absent": True})
         self.assertFalse(any("etc_origins" in x for x in self.problems()))
-        # Unprivileged (neither): not this stop.
-        del a["etc_origins"]
-        del a["etc_handle"], b["etc_handle"]
+        # Neither: not this stop, but test_rootfs_without_handle's.
+        del a["etc_origins"], a["etc_handle"], a["etc_origins_upper_absent"]
         self.assertFalse(any("etc_origins" in x for x in self.problems()))
+
+    def test_rootfs_without_handle(self):
+        # A rootfs the dump read with no etc_handle: load would leave the
+        # /etc upper's origin, so a stop, unless the var has no upper.
+        for i, x in enumerate(S.SLOTS):
+            sl = self.s["slots"][i]
+            h = sl.pop("etc_handle")
+            want = [f"bko-holt dump read slot {x}'s rootfs but recorded no handle of its /etc (etc_handle): look at the layout's "
+                    f"warnings about it, and that the dump ran as root; load would leave the /etc upper's origin naming the "
+                    f"source's inode, and the restored slot's /etc overlay may not mount (ESTALE)"]
+            self.assertEqual(self.problems(), want)
+            for v in (None, ""):
+                sl["etc_handle"] = v
+                self.assertEqual(self.problems(), want)
+            del sl["etc_handle"]
+            sl["etc_origins_upper_absent"] = False
+            self.assertEqual(self.problems(), want)
+            sl["etc_origins_upper_absent"] = True
+            self.assertEqual(self.problems(), [])
+            # A rootfs it couldn't read is its own stop, not this one.
+            del sl["etc_origins_upper_absent"]
+            sl["read"]["rootfs"] = False
+            self.assertEqual(self.problems(), [f"bko-holt dump couldn't read slot {x}'s rootfs"])
+            sl["read"]["rootfs"] = True
+            sl["etc_handle"] = h
+        self.assertEqual(self.problems(), [])
 
     def test_walk_errors(self):
         # The dump's walk of an upper met errors (an entry or a subtree it
         # couldn't read): a stop, naming the count.
-        a, b = self.s["slots"]
-        for x in (a, b):
-            x.update({"etc_handle": "77:00", "etc_origins": [], "etc_origins_seen_unpaired": [], "etc_origins_walk_errors": 0,
-                      "etc_origins_walk_started": "1765400000.000000000"})
+        b = self.s["slots"][1]
         self.assertEqual(self.problems(), [])
         b["etc_origins_walk_errors"] = 3
         p = self.problems()

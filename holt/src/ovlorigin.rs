@@ -891,11 +891,14 @@ struct Args {
     /// --entries: the dump's `slots[].etc_origins` (a JSON array of
     /// `Paired::json`) in this file, `-` for stdin.
     entries: Option<String>,
+    /// --upper-absent: the dump saw that there was no UPPER
+    /// (`slots[].etc_origins_upper_absent`).
+    upper_absent: bool,
     upper: String,
     lower: String,
 }
 
-const USAGE: &str = "usage: bko-holt ovl-origin [--source TYPE:HEX] [--source-uuid UUID] [--entries FILE|-] [--what TEXT] UPPER LOWER";
+const USAGE: &str = "usage: bko-holt ovl-origin [--source TYPE:HEX] [--source-uuid UUID] [--entries FILE|-] [--upper-absent] [--what TEXT] UPPER LOWER";
 
 /// ARGS read, or what is wrong with them.
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -903,6 +906,10 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut pos = Vec::new();
     let mut it = args.iter();
     while let Some(x) = it.next() {
+        if x == "--upper-absent" {
+            a.upper_absent = true;
+            continue;
+        }
         if !matches!(
             x.as_str(),
             "--source" | "--source-uuid" | "--what" | "--entries"
@@ -957,7 +964,7 @@ fn read_pairs(text: &str) -> (std::collections::BTreeMap<PathBuf, Paired>, Vec<S
 }
 
 /// `bko-holt ovl-origin [--source TYPE:HEX] [--source-uuid UUID] [--entries
-/// FILE|-] [--what TEXT] UPPER LOWER`: UPPER's origin decided (`decide`)
+/// FILE|-] [--upper-absent] [--what TEXT] UPPER LOWER`: UPPER's origin decided (`decide`)
 /// and, if so, rewritten to name LOWER, with `lsetxattr(2)`
 /// (`XATTR_REPLACE`); then the copied-up entries below UPPER that the dump
 /// paired (--entries, its `slots[].etc_origins`) rewritten as
@@ -966,9 +973,9 @@ fn read_pairs(text: &str) -> (std::collections::BTreeMap<PathBuf, Paired>, Vec<S
 /// and left as they are (`entries_step`).  Nothing else of UPPER changes
 /// but the ctimes of what is rewritten.  UPPER and LOWER must be
 /// directories with no symbolic link on their way (the restored tree's
-/// links are never followed out of it); a missing UPPER (a slot that never
-/// booted has none) is nothing to do, and a warning only when the dump
-/// paired entries in it (`no_upper`); LOWER is read beneath anything
+/// links are never followed out of it); a missing UPPER is nothing to do
+/// when the dump saw none either (--upper-absent: a slot that never booted),
+/// and a warning otherwise (`no_upper`); LOWER is read beneath anything
 /// mounted over it (`open_lower`).  Prints what it did; a value left as it
 /// was, or a write that failed, is a warning (stderr, exit status 0: the
 /// boot stage's other steps still run).  Exit status 2 for bad arguments.
@@ -1020,7 +1027,7 @@ fn run(a: &Args, pairs: Option<&std::collections::BTreeMap<PathBuf, Paired>>) ->
         );
     };
     if std::fs::symlink_metadata(upper).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-        match no_upper(what, upper, pairs) {
+        match no_upper(what, upper, a.upper_absent, pairs) {
             Ok(said) => println!("{said}"),
             Err(warning) => eprintln!("{warning}"),
         }
@@ -1104,24 +1111,32 @@ fn run(a: &Args, pairs: Option<&std::collections::BTreeMap<PathBuf, Paired>>) ->
     0
 }
 
-/// What to say of an UPPER that isn't there: nothing to do (Ok), as for a
-/// slot that never booted, whose first mount makes the upper and its origin;
-/// or, when the dump paired entries in it (PAIRS), that it was lost (Err, a
-/// warning).
+/// What to say of an UPPER that isn't there: nothing to do (Ok) when the
+/// dump saw none either (ABSENT, and no PAIRS), as for a slot that never
+/// booted, whose first mount makes the upper and its origin; otherwise that
+/// it is missing as restored (Err, a warning), with what the dump paired in
+/// it (PAIRS).
 fn no_upper(
     what: &str,
     upper: &str,
+    absent: bool,
     pairs: Option<&std::collections::BTreeMap<PathBuf, Paired>>,
 ) -> Result<String, String> {
-    match pairs.and_then(|m| Some((m.len(), m.keys().next()?))) {
-        None => Ok(format!(
-            "ovl-origin: {what}: there is no {upper}: no upper, nothing to do (the kernel writes its {XATTR} once there is one)"
-        )),
-        Some((n, first)) => Err(format!(
-            "bko-holt ovl-origin: warning: {what}: there is no {upper} as restored, but the dump paired {n} copied-up entries in it (first: {}): the upper was lost, and what it changed isn't in the restored tree; nothing to rewrite",
+    let why = match pairs.and_then(|m| Some((m.len(), m.keys().next()?))) {
+        None if absent => {
+            return Ok(format!(
+                "ovl-origin: {what}: there is no {upper}, as when the dump was made: nothing to do (the kernel writes its {XATTR} once there is one)"
+            ));
+        }
+        None => "the dump doesn't say that there was none".to_string(),
+        Some((n, first)) => format!(
+            "the dump paired {n} copied-up entries in it (first: {})",
             first.display()
-        )),
-    }
+        ),
+    };
+    Err(format!(
+        "bko-holt ovl-origin: warning: {what}: there is no {upper} as restored, and {why}: the upper was lost, or its var isn't mounted there; nothing is rewritten, and if it was lost, what it changed in /etc isn't in the restored tree"
+    ))
 }
 
 /// The dump's pairs (PAIRS) whose upper entry isn't among ENTRIES as
@@ -3974,6 +3989,7 @@ mod tests {
             source_uuid: Some(fsid),
             what: Some("test".into()),
             entries: None,
+            upper_absent: false,
             upper: s(u),
             lower: s(&lower),
         };

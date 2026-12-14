@@ -370,9 +370,10 @@ fn compare_with_lsblk(v: &Value, ls: &Value, privileged: bool) -> Result<usize, 
     Ok(checked)
 }
 
-/// `ovl-origin` (load's step on `SteamOS`) on a var with no /etc upper, a
-/// slot that never booted: nothing to do, no warning; with the dump's pairs,
-/// that the upper was lost.  Never advice to remove an xattr.
+/// `ovl-origin` (load's step on `SteamOS`) on a var with no /etc upper: with
+/// --upper-absent (the dump saw none: a slot that never booted) nothing to
+/// do, no warning; without it, or with the dump's pairs, that the upper is
+/// missing.  Never advice to remove an xattr.
 #[test]
 #[cfg(target_os = "linux")]
 fn ovl_origin_without_an_upper() {
@@ -387,24 +388,37 @@ fn ovl_origin_without_an_upper() {
     t.file("none", "[]");
     let p = |x: &str| t.p(x).to_string_lossy().into_owned();
     let (upper, lower) = (p("var/lib/overlays/etc/upper"), p("root/etc"));
+    let (none, pairs) = (p("none"), p("pairs"));
     let source = ["ovl-origin", "--source", "77:0701", "--what", "slot B"];
-    let none = p("none");
-    for extra in [&[][..], &["--entries", none.as_str()][..]] {
+    let run = |extra: &[&str]| {
         let o = bin(&[&source[..], extra, &[&upper, &lower]].concat(), &[]);
-        assert_eq!(o.status.code(), Some(0));
-        assert_eq!(stderr(&o), "");
-        assert!(stdout(&o).contains("nothing to do"), "{}", stdout(&o));
+        assert_eq!(o.status.code(), Some(0), "{extra:?}");
+        (stdout(&o), stderr(&o))
+    };
+    for extra in [
+        &["--upper-absent"][..],
+        &["--upper-absent", "--entries", none.as_str()][..],
+    ] {
+        let (o, e) = run(extra);
+        assert_eq!(e, "");
+        assert!(o.contains("nothing to do"), "{o}");
     }
-    let pairs = p("pairs");
-    let with = ["--entries", pairs.as_str(), upper.as_str(), lower.as_str()];
-    let o = bin(&[&source[..], &with].concat(), &[]);
-    assert_eq!(o.status.code(), Some(0));
-    let e = stderr(&o);
-    assert!(
-        e.contains("warning: slot B")
-            && e.contains("paired 1 copied-up entries")
-            && e.contains("the upper was lost"),
-        "{e}"
-    );
-    assert!(!e.contains("setfattr") && !e.contains("ESTALE"), "{e}");
+    let unsaid = "the dump doesn't say that there was none";
+    let paired = "the dump paired 1 copied-up entries in it (first: ssh/x)";
+    for (extra, want) in [
+        (&[][..], unsaid),
+        (&["--entries", none.as_str()][..], unsaid),
+        (&["--entries", pairs.as_str()][..], paired),
+        (&["--upper-absent", "--entries", pairs.as_str()][..], paired),
+    ] {
+        let (o, e) = run(extra);
+        assert_eq!(o, "", "{extra:?}");
+        assert!(
+            e.contains("warning: slot B")
+                && e.contains(want)
+                && e.contains("the upper was lost, or its var isn't mounted there"),
+            "{extra:?}: {e}"
+        );
+        assert!(!e.contains("setfattr") && !e.contains("ESTALE"), "{e}");
+    }
 }

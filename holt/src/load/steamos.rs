@@ -778,8 +778,9 @@ impl Builder<'_> {
     /// paired with their own lower files (`slots[].etc_origins`, on its
     /// standard input) are rewritten the same way; the others are checked.
     /// A slot whose var had no upper when the dump was made (it never
-    /// booted: `etc_origins_upper_absent`) has the step too, which finds
-    /// nothing to do unless one is restored after all.
+    /// booted: `etc_origins_upper_absent`) has the step too, told so with
+    /// --upper-absent: it finds nothing to do unless one is restored after
+    /// all.  Without the flag a missing upper is a warning.
     fn steamos_origins(&self, st: &Value) -> Vec<Cmd> {
         let t = &self.opts.target;
         let Some(slf) = self_slot(st) else {
@@ -817,6 +818,13 @@ impl Builder<'_> {
                 if paired.is_some() {
                     a.extend(["--entries".into(), "-".into()]);
                 }
+                let absent = slot(st, x)
+                    .and_then(|v| v.get("etc_origins_upper_absent"))
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                if absent {
+                    a.push("--upper-absent".into());
+                }
                 a.push(format!("{}/{ETC_UPPER}", at(var)));
                 a.push(format!("{}/etc", at(root)));
                 let entries = if paired.is_some() {
@@ -824,10 +832,6 @@ impl Builder<'_> {
                 } else {
                     ""
                 };
-                let absent = slot(st, x)
-                    .and_then(|v| v.get("etc_origins_upper_absent"))
-                    .and_then(Value::as_bool)
-                    == Some(true);
                 let why = if absent {
                     format!("{vl} had no /etc upper when the dump was made (slot {x} never booted): nothing to do, unless one is restored after all, whose {} then is rewritten to the restored /etc's handle if it named the source's", crate::ovlorigin::XATTR)
                 } else {

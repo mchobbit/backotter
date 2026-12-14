@@ -1420,6 +1420,8 @@ fn steamos_load_plans() {
             let why = c.why.as_deref().unwrap();
             assert_eq!(why.contains("had no /etc upper"), absent, "{x}: {why}");
             assert!(!(absent && has(&c.argv, "--entries")), "{:?}", c.argv);
+            let told = c.argv.iter().any(|a| a == "--upper-absent");
+            assert_eq!(told, absent, "{:?}", c.argv);
         }
 
         // --no-nvram.
@@ -1484,18 +1486,22 @@ fn steamos_etc_handles() {
                 .unwrap_or_else(|| panic!("{x}: {boot:?}"));
             assert_eq!(a[1], "ovl-origin");
             let n = a.len();
-            assert_eq!(
-                a[2..n - 2],
-                [
-                    "--what".to_string(),
-                    format!("SteamOS slot {x}'s /etc overlay"),
-                    "--source".into(),
-                    h[i].into(),
-                    "--source-uuid".into(),
-                    st.fsid(i).into()
-                ],
-                "{a:?}"
-            );
+            let mut want = vec![
+                "--what".to_string(),
+                format!("SteamOS slot {x}'s /etc overlay"),
+                "--source".into(),
+                h[i].into(),
+                "--source-uuid".into(),
+                st.fsid(i).into(),
+            ];
+            // A slot the dump saw no upper in (it never booted): told so.
+            let sl = slots
+                .iter()
+                .find(|v| v.get("slot").and_then(Value::as_str) == Some(x));
+            if sl.unwrap().get("etc_origins_upper_absent").is_some() {
+                want.push("--upper-absent".into());
+            }
+            assert_eq!(a[2..n - 2], want, "{a:?}");
             assert_eq!(a[n - 2], format!("{var}/lib/overlays/etc/upper"));
             assert_eq!(a[n - 1], format!("{root}/etc"));
         }

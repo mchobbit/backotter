@@ -15231,3 +15231,44 @@ fn audit_zfs8_unmounted_datasets_are_said() {
         "made empty with no word from dump or load: {unsaid:?}; all they say: {said:#?}"
     );
 }
+
+/// Audit 2026-12-14, r2fields-3: `zfs get all` leaves out userquota@,
+/// groupquota@ and projectquota@ (zfsprops(7)), and a delegation (`zfs
+/// allow`) is no property at all, so dump has to ask for each by itself.
+#[test]
+fn audit_r2fields3_zfs_space_quotas_and_delegations_are_asked_for() {
+    let (t, runner) = zfs_root_tree();
+    let calls = std::rc::Rc::clone(&runner.calls);
+    let v = run(&t, true, runner);
+    // Control: the zfs tools answered, and the datasets were read.
+    let tools = v.at(&["storage", "zfs", "tools"]).unwrap();
+    assert_eq!(s(tools, &["datasets", "0", "name"]), "rpool");
+    let calls = calls.borrow();
+    let ran = |p: &str| calls.iter().any(|c| c.starts_with(p));
+    let got = |p: &str| {
+        calls
+            .iter()
+            .any(|c| c.starts_with("zfs get ") && c.contains(p))
+    };
+    let mut never = Vec::new();
+    if !(ran("zfs userspace ") || got("userquota@")) {
+        never.push("per-user quotas");
+    }
+    let all_types = calls
+        .iter()
+        .any(|c| c.starts_with("zfs userspace ") && c.contains(" -t "));
+    if !(ran("zfs groupspace ") || all_types || got("groupquota@")) {
+        never.push("per-group quotas");
+    }
+    if !(ran("zfs projectspace ") || got("projectquota@")) {
+        never.push("per-project quotas");
+    }
+    if !ran("zfs allow ") {
+        never.push("delegations (zfs allow)");
+    }
+    let zfs: Vec<&String> = calls.iter().filter(|c| c.starts_with("zfs ")).collect();
+    assert!(
+        never.is_empty(),
+        "dump never asks for {never:?}; it ran {zfs:#?}"
+    );
+}

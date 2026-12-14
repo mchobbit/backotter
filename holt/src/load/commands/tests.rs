@@ -9607,3 +9607,352 @@ fn audit_r2bsd_1_a_freebsd_vdev_by_label_or_id_is_a_device_of_the_layout() {
     }
     assert!(refused.is_empty(), "{refused:#?}");
 }
+
+// ---- Audit 2026-12-14, round 2: recorded by dump, never applied by load -----
+
+/// The corpus dump of GUEST.
+fn corpus_dump(guest: &str) -> Value {
+    let path = format!(
+        "{}/tests/corpus/{guest}/src.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    crate::json::parse(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// The content of the partition NAME in the dump V, to change.
+fn partition_content<'a>(v: &'a mut Value, name: &str) -> &'a mut Value {
+    v.at_mut(&["storage", "disks"])
+        .and_then(Value::as_array_mut)
+        .unwrap()
+        .iter_mut()
+        .filter_map(|d| d.get_mut("partitions").and_then(Value::as_array_mut))
+        .flatten()
+        .find(|p| p.get_str("name") == Some(name))
+        .and_then(|p| p.get_mut("content"))
+        .unwrap_or_else(|| panic!("the corpus changed, no {name}"))
+}
+
+/// Whether a problem or a note of B holds `said`.
+fn told(b: &Built, said: impl Fn(&str) -> bool) -> bool {
+    b.problems.iter().chain(&b.notes).any(|m| said(m))
+}
+
+/// r2fields-1: the default saved in systemd-boot's menu (`bootctl
+/// set-default`: LoaderEntryDefault, in NVRAM alone) is written again by the
+/// generic systemd-boot arm, or load says it isn't.
+#[test]
+fn audit_r2fields1_systemd_boots_saved_default_is_not_lost_silently() {
+    let mut v = corpus_dump("endeavouros");
+    v.at_mut(&["boot", "efi", "loader_interface"])
+        .unwrap()
+        .put("loader_entry_default", "arch-lts.conf");
+    let b = built_pairs(&v.compact(), &[("vda", "sdq")]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    // The generic systemd-boot arm.
+    let boot = text(b.stage(Stage::Boot));
+    assert!(boot.contains("bootctl install --no-variables\n"), "{boot}");
+    let names = |m: &str| m.contains("arch-lts.conf") || m.contains("LoaderEntryDefault");
+    assert!(
+        names(&every_step(&b)) || told(&b, names),
+        "the saved default arch-lts.conf is neither set nor spoken of: notes {:?}\n{boot}",
+        b.notes
+    );
+}
+
+/// r2fields-2: a RAID1 member the source had write-mostly or failfast
+/// (members[].state) gets that flag again, and it alone: mdadm's
+/// --write-mostly and --failfast hold for every device named after them.
+#[test]
+fn audit_r2fields2_md_members_keep_write_mostly_and_failfast() {
+    let mut lost = Vec::new();
+    for (flag, state) in [
+        ("writemostly", "in_sync,write_mostly"),
+        ("failfast", "in_sync,failfast"),
+    ] {
+        let mut v = corpus_dump("fedora44-raid");
+        let member = v
+            .at_mut(&["storage", "md_arrays", "0", "md", "members", "1"])
+            .unwrap();
+        assert_eq!(member.get_str("device"), Some("vdb2"), "the corpus changed");
+        member.put("state", state);
+        let b = built_pairs(&v.compact(), &[("vda", "sdq"), ("vdb", "sdr")]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let steps = every_command(&b);
+        let create = steps
+            .lines()
+            .find(|l| l.starts_with("mdadm --create ") && l.contains("/dev/sdr2"))
+            .unwrap_or_else(|| panic!("no array of sdr2: {steps}"));
+        let words: Vec<&str> = create.split_whitespace().collect();
+        let at = |w: &str| words.iter().position(|x| *x == w);
+        let option = if flag == "writemostly" {
+            "--write-mostly"
+        } else {
+            "--failfast"
+        };
+        // On the create line, between the other member and this one; or
+        // written to the member's md state afterwards.
+        let on_create = matches!(
+            (at("/dev/sdq2"), at(option), at("/dev/sdr2")),
+            (Some(other), Some(o), Some(this)) if other < o && o < this
+        );
+        let afterwards = steps
+            .lines()
+            .any(|l| !l.starts_with("mdadm --create ") && l.contains(flag) && l.contains("sdr2"));
+        let said = told(&b, |m| {
+            m.contains(option.trim_start_matches('-'))
+                || state.split(',').any(|s| s != "in_sync" && m.contains(s))
+        });
+        if !(on_create || afterwards || said) {
+            lost.push(format!("{state}: {create}; notes {:?}", b.notes));
+        }
+    }
+    assert!(
+        lost.is_empty(),
+        "the member's flag is dropped, unsaid: {lost:#?}"
+    );
+}
+
+/// r2fields-4: an entry the source had disabled (`efibootmgr -A`) isn't
+/// recreated active without a word, and one kept out of BootOrder isn't
+/// dropped without one.
+#[test]
+fn audit_r2fields4_uefi_entries_keep_inactive_and_out_of_order() {
+    let mut v = corpus_dump("ubuntu24-uefi");
+    let entry = |number: &str, desc: &str, active: bool, file: &str| {
+        let e = format!(
+            r#"{{"number": "{number}", "description": "{desc}", "active": {active}, "hidden": false, "category": "boot", "file": "{file}", "optional_data_bytes": 0, "partition": {{"number": 1, "table": "gpt", "device": "vda1"}}}}"#
+        );
+        crate::json::parse(&e).unwrap()
+    };
+    let efi = v.at_mut(&["boot", "efi"]).unwrap();
+    let entries = efi
+        .get_mut("entries")
+        .and_then(Value::as_array_mut)
+        .unwrap();
+    entries.push(entry(
+        "0007",
+        "Old kernel",
+        false,
+        r"\\EFI\\ubuntu\\old.efi",
+    ));
+    entries.push(entry(
+        "0008",
+        "Rescue loader",
+        true,
+        r"\\EFI\\rescue\\rescue.efi",
+    ));
+    // The disabled one first, the rescue loader not in the order.
+    let order = efi
+        .get_mut("boot_order")
+        .and_then(Value::as_array_mut)
+        .unwrap();
+    order.insert(0, Value::from("0007"));
+    let b = built_pairs(&v.compact(), &[("vda", "sdq")]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let boot = text(b.stage(Stage::Boot));
+    let mut wrong = Vec::new();
+    let created = boot
+        .lines()
+        .find(|l| l.contains("efibootmgr") && l.contains("Old kernel"));
+    // Made inactive, on its create or by a later efibootmgr.
+    let deactivated = boot
+        .lines()
+        .filter(|l| !l.starts_with('#') && l.contains("efibootmgr"))
+        .flat_map(str::split_whitespace)
+        .any(|w| matches!(w.trim_matches(['"', '\'', ';']), "-A" | "--inactive"));
+    if !(created.is_some() && deactivated) && !told(&b, |m| m.contains("Old kernel")) {
+        wrong.push(format!(
+            "the disabled entry comes back active or not at all, unsaid: {created:?}"
+        ));
+    }
+    if !boot.contains("Rescue loader") && !told(&b, |m| m.contains("Rescue loader")) {
+        wrong.push("the entry outside BootOrder is neither made nor spoken of".to_string());
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}\nnotes {:?}\n{boot}", b.notes);
+}
+
+/// r2fields-5: a RAID5 kept consistent by a partial parity log
+/// (--consistency-policy=ppl) or by a write journal is made so again, or
+/// load says it can't be.  A journal appended as one more device is neither:
+/// mdadm refuses it once the disks are partitioned.
+#[test]
+fn audit_r2fields5_md_keeps_its_ppl_and_write_journal() {
+    let pairs = [("vda", "sdq"), ("vdb", "sdr"), ("vdc", "sds")];
+    let raid5 = |b: &Built| {
+        every_command(b)
+            .lines()
+            .find(|l| l.starts_with("mdadm --create ") && l.contains("--level=raid5"))
+            .map(str::to_string)
+            .unwrap_or_else(|| panic!("no raid5: {}", every_command(b)))
+    };
+    let mut wrong = Vec::new();
+
+    let mut v = corpus_dump("rocky10-raid5");
+    for p in ["vda2", "vdb2", "vdc2"] {
+        let c = partition_content(&mut v, p);
+        c.put("ppl", true);
+        c.put("write_intent_bitmap", false);
+    }
+    let b = built_pairs(&v.compact(), &pairs);
+    let create = raid5(&b);
+    let ppl = ["--consistency-policy=ppl", "--consistency-policy ppl"];
+    let said = told(&b, |m| {
+        m.to_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w == "ppl" || w == "consistency")
+    });
+    if !ppl.iter().any(|x| create.contains(x)) && !said {
+        wrong.push(format!(
+            "PPL: the array has no log and no bitmap, unsaid: {create}"
+        ));
+    }
+
+    let mut v = corpus_dump("rocky10-raid5");
+    let md = v.at_mut(&["storage", "md_arrays", "1", "md"]).unwrap();
+    assert_eq!(md.get_str("level"), Some("raid5"), "the corpus changed");
+    md.put("raid_disks", 2u64);
+    let journal = md.at_mut(&["members", "2"]).unwrap();
+    assert_eq!(
+        journal.get_str("device"),
+        Some("vdc2"),
+        "the corpus changed"
+    );
+    journal.put("slot", "journal");
+    journal.put("state", "journal");
+    let b = built_pairs(&v.compact(), &pairs);
+    let create = raid5(&b);
+    let journalled = ["--write-journal /dev/sds2", "--write-journal=/dev/sds2"];
+    if !journalled.iter().any(|x| create.contains(x))
+        && !b
+            .problems
+            .iter()
+            .any(|p| p.to_lowercase().contains("journal"))
+    {
+        wrong.push(format!(
+            "journal: not made a journal, no problem (problems {:?}): {create}",
+            b.problems
+        ));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// r2fields-6: a filesystem with quotas on (XFS's quota_flags, ext4's
+/// `quota` feature) has limits in its metadata that no archiver carries:
+/// load puts them back or says they're gone.
+#[test]
+fn audit_r2fields6_quota_limits_are_not_lost_silently() {
+    let speaks = |b: &Built| {
+        told(b, |m| m.to_lowercase().contains("quota"))
+            || every_command(b).lines().any(|l| {
+                ["xfs_quota", "setquota", "edquota", "repquota"]
+                    .iter()
+                    .any(|t| l.contains(t))
+            })
+    };
+    let mut silent = Vec::new();
+
+    let mut v = corpus_dump("rocky10");
+    let plain = built_pairs(&v.compact(), &[("vda", "sdq")]);
+    assert!(
+        plain.problems.is_empty() && !speaks(&plain),
+        "{:?}",
+        plain.notes
+    );
+    // User quotas accounted, enforced and checked (the superblock's qflags).
+    partition_content(&mut v, "vda3").put("quota_flags", "0x0007");
+    let b = built_pairs(&v.compact(), &[("vda", "sdq")]);
+    if !speaks(&b) {
+        silent.push(format!("xfs quota_flags: notes {:?}", b.notes));
+    }
+
+    let plain = built_from(&sample::bios_mbr(), &[]);
+    assert!(!speaks(&plain), "{:?}", plain.notes);
+    let ext4 = swapped(
+        &sample::bios_mbr(),
+        r#""has_journal", "#,
+        r#""has_journal", "quota", "#,
+    );
+    let b = built_from(&ext4, &[]);
+    assert!(
+        every_command(&b).contains("quota"),
+        "the feature is asked of mke2fs"
+    );
+    if !speaks(&b) {
+        silent.push(format!("ext4 quota: notes {:?}", b.notes));
+    }
+    assert!(
+        silent.is_empty(),
+        "the limits come back empty, unsaid: {silent:#?}"
+    );
+}
+
+/// r2fields-7: a V4 XFS without projid32bit and an asciici (case-folding)
+/// XFS are asked of mkfs.xfs, whose own choice is otherwise the opposite.
+#[test]
+fn audit_r2fields7_mkfs_xfs_names_projid16_and_asciici() {
+    let cmd = |c: &str| mkfs_xfs("/dev/x", &crate::json::parse(c).unwrap(), None).join(" ");
+    let mut wrong = Vec::new();
+    // RHEL 6's mkfs.xfs made these: no crc, 16-bit project IDs.
+    let v4 = cmd(
+        r#"{"block_size":4096,"inode_size":256,"version_flags":["attr","nlink","align","logv2","extflg","dirv2","morebits"],"features":["lazysbcount","attr2","ftype"]}"#,
+    );
+    assert!(v4.contains("crc=0"), "{v4}");
+    if !v4.contains("projid32bit=0") {
+        wrong.push(format!("projid32bit off isn't asked for: {v4}"));
+    }
+    let ci = cmd(
+        r#"{"block_size":4096,"inode_size":512,"version_flags":["attr","nlink","align","logv2","extflg","dirv2","asciici","morebits"],"features":["lazysbcount","attr2","projid32bit","crc","ftype"]}"#,
+    );
+    if !ci.contains("version=ci") {
+        wrong.push(format!("asciici isn't asked for: {ci}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// r2fields-8: Debian on BIOS with GRUB in the root partition (debconf's
+/// install_devices /dev/vda1) and a generic MBR that chainloads it: that
+/// grub-install needs --force (blocklists), and the MBR's code is written
+/// again, or load says it isn't.
+#[test]
+fn audit_r2fields8_grub_in_a_partition_boots_again() {
+    let mut v = corpus_dump("debian13");
+    v.at_mut(&["boot", "grub", "debconf"])
+        .unwrap()
+        .put("grub-pc/install_devices", "/dev/vda1");
+    let disk = v.at_mut(&["storage", "disks", "0"]).unwrap();
+    // 440 bytes of another loader's MBR, under the key write-table reads.
+    let code = "M8CO0LwA".repeat(55) + "M8CO0Lw=";
+    let mbr =
+        format!(r#"{{"kind": "unknown", "first_bytes": "33c08ed0bc00", "code_b64": "{code}"}}"#);
+    disk.put("boot_code", crate::json::parse(&mbr).unwrap());
+    disk.at_mut(&["partitions", "0"]).unwrap().put(
+        "boot_code",
+        crate::json::parse(r#"{"kind": "grub2"}"#).unwrap(),
+    );
+    let b = built_pairs(&v.compact(), &[("vda", "sdq")]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let steps = every_command(&b);
+    let install = steps
+        .lines()
+        .find(|l| l.contains("grub-install ") && l.split_whitespace().any(|w| w == "/dev/sdq1"))
+        .unwrap_or_else(|| panic!("no grub-install on sdq1: {steps}"));
+    let mut wrong = Vec::new();
+    if !install.split_whitespace().any(|w| w == "--force") {
+        wrong.push(format!(
+            "grub-install on a partition without --force: {install}"
+        ));
+    }
+    // A step that writes boot code onto the whole disk (not the zeroing).
+    let written = steps.lines().any(|l| {
+        !l.contains("if=/dev/zero")
+            && l.split(|c: char| c.is_whitespace() || c == '=' || c == '\'')
+                .any(|w| w == "/dev/sdq")
+            && ["bs=440", "count=440", "mbr", "boot-code", "bootcode"]
+                .iter()
+                .any(|x| l.contains(x))
+    });
+    if !written && !told(&b, |m| m.contains("MBR") || m.contains("boot code")) {
+        wrong.push("the MBR's code is neither written nor spoken of".to_string());
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}\nnotes {:?}\n{steps}", b.notes);
+}

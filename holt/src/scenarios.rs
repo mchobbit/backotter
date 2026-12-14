@@ -31,6 +31,7 @@ mod puppy;
 mod qubes;
 mod rawpart;
 mod rawvol;
+mod records;
 mod slackware;
 mod steamos;
 mod tinyhat;

@@ -951,6 +951,29 @@
    "prompts": 1
   },
   {
+   "id": "lib-deepin-x13",
+   "os": "deepin 25.3.0",
+   "stack": "immutable (ostree checkouts and overlays on / and /persistent): 300M ESP, 4G ext4 /boot, LUKS2 System > LVM (swap, Roota, _dde_data, ext4), shim+GRUB; family D in place of deepin's usec-askpass",
+   "kind": "library",
+   "run": "deepin-25-20261214-140342",
+   "origin_serial": "214532A60C34",
+   "lane": "x13",
+   "attended": false,
+   "unlock": "drive",
+   "extra_checks": [
+    "luks-uuid",
+    "check-boot"
+   ],
+   "est_min": 72,
+   "notes": "Not in the old table (x13 pass 2026-12-14; deepin.md, \"The run on x13\"). Already on the REST server, adopted to bs1-x13 (its own label: no relabel); its record is on the x13's drive (and Bigfoot's controller): the lane's save-run copies it here. Installed by deepin-bootstrap.sh --luks from deepin-desktop-community-25.3.0-amd64.iso (on Clementi, /bkoscratch/rebuild-inputs/deepin25); no bootstrap row (decision 1). check-boot of the default deployment only; the rollback entry always asks for the passphrase and then a question a person must leave alone (README, \"deepin 25\"), so its visit isn't part of the row. Verify and preflight wait for deepin's cleanup job, 5 min after each boot. deepin's desktop mounts the stick's other partitions under /media/bko, which release-drive couldn't unmount (by device instead). est., from that run: A 25 (stick and plan 4, restore 11, verify 10) + B 47 (preflight and phase 1 22, then as A).",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "import": "none"
+  },
+  {
    "id": "lib-nixos-luks",
    "os": "NixOS 26.05",
    "stack": "Calamares: LUKS2 xfs root, LUKS2 swap, systemd-boot, systemd stage 1; family N",
@@ -1533,34 +1556,6 @@
    ],
    "first_boot_typed": true,
    "waiting": "its installer is kexec'd: the stick's rescue system is gone about 3 s after the script's last line, and backshot1's bootstrap step, which polls the stick for the script's exit, and the reboot step after it can't follow the installer's own restart (nor is g3's stick switch set to internal before the kexec); the row runs once they can"
-  },
-  {
-   "id": "bs-deepin",
-   "os": "deepin 25.3.0",
-   "stack": "immutable, LUKS2 System > LVM",
-   "kind": "bootstrap",
-   "bootstrap": {
-    "script": "deepin-bootstrap.sh",
-    "args": [],
-    "inputs": [],
-    "ok": "",
-    "limit_min": 90
-   },
-   "origin_serial": null,
-   "lane": "a100",
-   "attended": true,
-   "unlock": "drive",
-   "extra_checks": [],
-   "est_min": 0,
-   "notes": "",
-   "mode": "cycle",
-   "halves": [
-    "I",
-    "R",
-    "B"
-   ],
-   "first_boot_typed": false,
-   "waiting": "its OS branch os/deepin isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
   },
   {
    "id": "bs-linuxlite",

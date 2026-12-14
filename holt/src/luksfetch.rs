@@ -364,7 +364,11 @@ pub(crate) fn run_dump(
     let prog = argv
         .first()
         .ok_or_else(|| DumpFailed::fetch("no archiver".into()))?;
+    // An sftp repository's ssh masters ended when it is done
+    // (crate::sftp::Masters), dropped after the wait below.
+    let masters = crate::sftp::Masters::for_env(env);
     let mut c = Command::new(prog);
+    masters.set(&mut c);
     c.args(&argv[1..])
         .envs(env.iter().map(|(k, v)| (k, v)))
         .stdout(Stdio::piped())
@@ -719,6 +723,28 @@ mod tests {
     use super::*;
     use crate::testutil::TempDir;
     use std::os::unix::fs::PermissionsExt;
+
+    /// An sftp repository's run (`OPENDAL_ENDPOINT` in its variables) gets
+    /// a state directory of its own for opendal's ssh masters
+    /// (crate::sftp::Masters), there while it runs and gone after, even
+    /// when the run is killed for writing too much.
+    #[test]
+    fn an_sftp_dumps_masters_dir_is_its_own() {
+        let env = [("OPENDAL_ENDPOINT".to_string(), "ssh://nas:22".to_string())];
+        let sh = |script: &str| vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()];
+        let out = run_dump(&sh("test -d \"$XDG_STATE_HOME\" && printf %s \"$XDG_STATE_HOME\""), &env, 4096, true, false)
+            .unwrap();
+        let d = String::from_utf8(out).unwrap();
+        assert!(d.starts_with('/'), "{d}");
+        assert!(!Path::new(&d).exists(), "{d}");
+        // Killed over its cap: gone too.
+        let t = TempDir::new("luksfetch-masters");
+        let said = t.path().join("dir");
+        let script = format!("printf %s \"$XDG_STATE_HOME\" > {}; exec yes", said.display());
+        assert!(matches!(run_dump(&sh(&script), &env, 64, true, false), Err(DumpFailed::TooBig(_))));
+        let d = std::fs::read_to_string(&said).unwrap();
+        assert!(d.starts_with('/') && !Path::new(&d).exists(), "{d}");
+    }
 
     /// The archiver's standard error is read to its end through `EINTR`
     /// (ext-audit 010), its last 16 KiB kept; another read error ends it.

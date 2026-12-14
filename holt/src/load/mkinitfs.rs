@@ -15,8 +15,11 @@
 //! the word changes in it.  Its mtime is the edit's, as for every file load
 //! edits (`rewrite.rs`): the source's time would claim the source's content.
 //! With the word there already nothing is written, so a second run changes
-//! nothing.  A file it can't edit safely (no `features="..."` line, or more
-//! than one) is left as it is, with a warning.
+//! nothing.  It edits one `features="..."` or `features='...'` line,
+//! indented, exported or with a comment after it as it may be.  A file it
+//! can't edit safely (no such line, more than one assignment to `features`,
+//! an expansion in it) is left as it is, with a warning, which
+//! bko-stick-restore repeats with its result.
 //!
 //! The kernel command line (`modules=`) is never changed.
 
@@ -29,18 +32,22 @@ const EACH_KERNEL: &str =
 
 /// `has WORD`: mkinitfs.conf's features, as mkinitfs reads them (it sources
 /// the file), name it.  `add WORD`: named there from now on, or a warning.
-/// The `x` keeps the file's last newlines through `$()`.
+/// The `x` keeps the file's last newlines through `$()`.  `there WORD`: a
+/// directory mkinitfs looks in (the file may set `features_dirs`) has it.
 const ADD_FEATURE: &str = concat!(
     "f=/etc/mkinitfs/mkinitfs.conf; ",
     "has() { case \" $(unset features; . \"$f\" >/dev/null 2>&1; echo $features) \" in *\" $1 \"*) return 0 ;; esac; return 1; }; ",
     "cant() { echo \"bko-holt: warning: the disk restored onto needs the mkinitfs feature $1, which $f doesn't name, and $2: left as it is; the restored system may not find its root\" >&2; }; ",
+    "there() { (unset features_dir; features_dirs=/etc/mkinitfs/features.d; . \"$f\" >/dev/null 2>&1; for d in $features_dirs; do [ ! -e \"$d/$1.modules\" ] || exit 0; done; exit 1); }; ",
+    "s='[[:space:]]'; p=\"$s*(export$s+)?features=\"; c=\"(($s+#.*)?$s*)\\$\"; ",
+    "dq=\"^($p\\\"[^\\\"\\$\\`\\\\\\\\]*)\\\"$c\"; sq=\"^($p'[^']*)'$c\"; ",
     "add() { ",
     "[ -f \"$f\" ] || { cant \"$1\" \"that file isn't there\"; return; }; ",
     "has \"$1\" && return; ",
-    "[ -e \"/etc/mkinitfs/features.d/$1.modules\" ] || { cant \"$1\" \"this mkinitfs has no such feature\"; return; }; ",
-    "[ \"$(grep -c '^[^#]*features=' \"$f\")\" = 1 ] && grep -q '^features=\"[^\"$`\\\\]*\"[[:space:]]*$' \"$f\" || { cant \"$1\" \"it has no single features=\\\"...\\\" line to add it to\"; return; }; ",
+    "there \"$1\" || { cant \"$1\" \"this mkinitfs has no such feature\"; return; }; ",
+    "[ \"$(grep -cE '^([^#]*[^#_[:alnum:]])?features[+]?=' \"$f\")\" = 1 ] && [ \"$(grep -cE -e \"$dq\" -e \"$sq\" \"$f\")\" = 1 ] || { cant \"$1\" \"it has no single features=\\\"...\\\" line to add it to safely\"; return; }; ",
     "old=$(cat \"$f\"; echo x); ",
-    "new=$(sed \"s/^\\(features=\\\"[^\\\"]*\\)\\\"/\\1 $1\\\"/\" \"$f\"; echo x); ",
+    "new=$(sed -E -e \"s/$dq/\\1 $1\\\"\\3/\" -e \"s/$sq/\\1 $1'\\3/\" \"$f\"; echo x); ",
     "if printf %s \"${new%x}\" >\"$f\" && has \"$1\"; then echo \"bko-holt: warning: $f's features had no $1, which the disk restored onto needs: added\" >&2; ",
     "else printf %s \"${old%x}\" >\"$f\"; cant \"$1\" \"adding it failed\"; fi; }; ",
 );
@@ -254,11 +261,62 @@ mod tests {
     }
 
     #[test]
+    fn other_ways_to_write_the_line() {
+        for sh in shells() {
+            for (conf, want) in [
+                // A word that only contains the name isn't the name.
+                ("features='ata nvme-tcp'\n", "features='ata nvme-tcp nvme'\n"),
+                ("features=\"ata\" # my disks: features=\"x\"\n", "features=\"ata nvme\" # my disks: features=\"x\"\n"),
+                ("export features='ata'\t#x", "export features='ata nvme'\t#x"),
+                ("if true; then\n\t features=\"ata\"  \nfi\n", "if true; then\n\t features=\"ata nvme\"  \nfi\n"),
+                (
+                    "disable_features=\"a\"\n  # features='b'\nfeatures=\"ata\"\nkmod_features='c'\n",
+                    "disable_features=\"a\"\n  # features='b'\nfeatures=\"ata nvme\"\nkmod_features='c'\n",
+                ),
+                ("features=\"\"\n", "features=\" nvme\"\n"),
+            ] {
+                let r = Root::new("mkinitfs-forms", Some(conf));
+                let (out, err) = r.run(&sh, &["nvme"]);
+                assert_eq!(r.read(), want, "{sh:?}: {err}");
+                assert!(err.lines().count() == 1 && err.contains(": added"), "{err}");
+                assert_eq!(out.lines().filter(|l| l.ends_with(" nvme")).count(), 2, "{out}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_files_features_dirs_are_looked_in() {
+        for sh in shells() {
+            let r = Root::new("mkinitfs-dirs", None);
+            let d = r.dir.path().to_string_lossy().into_owned();
+            std::fs::create_dir_all(r.dir.path().join("own")).unwrap();
+            std::fs::rename(
+                r.dir.path().join("etc/mkinitfs/features.d/nvme.modules"),
+                r.dir.path().join("own/nvme.modules"),
+            )
+            .unwrap();
+            // In a directory the file adds to mkinitfs's own.
+            let conf = format!("features_dirs=\"$features_dirs {d}/own\"\nfeatures=\"ata\"\n");
+            std::fs::write(r.conf(), &conf).unwrap();
+            let (_, err) = r.run(&sh, &["nvme"]);
+            assert_eq!(r.read(), conf.replace("ata", "ata nvme"), "{err}");
+            // Not in the only one it names.
+            let conf = format!("features_dirs={d}/own\nfeatures=\"ata\"\n");
+            std::fs::write(r.conf(), &conf).unwrap();
+            let (_, err) = r.run(&sh, &["mmc"]);
+            assert_eq!(r.read(), conf);
+            assert!(err.contains("has no such feature"), "{err}");
+        }
+    }
+
+    #[test]
     fn a_file_it_cannot_edit_is_left_with_a_warning() {
         for sh in shells() {
             for conf in [
-                // A word that only contains the name isn't the name.
-                "features='ata nvme-tcp'\n",
+                "features=\"ata 'x'\n\"\n",
+                "if true; then features=\"ata\"; fi\n",
+                "features='ata'#x\n",
+                "features=\"ata\"\nexport features='ata ext4'\n",
                 "features=\"ata $extra\"\n",
                 "features=\"ata\"\nfeatures=\"$features ext4\"\n",
                 "features=\"ata\n  ext4\"\n",

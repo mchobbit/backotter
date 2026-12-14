@@ -653,6 +653,34 @@ for every LUKS cryptodisk restore that adds a key file (Manjaro's and
 Parrot's as well as Sparky's). It needs the user's approval and an
 fsmeta/judge comparison.
 
+## Another system's fallback on Ubuntu's GRUB: the comparison (2026-12-14)
+
+The user asked for the change on 2026-12-14; this comparison waits for their
+approval. HoltTest1 on Chopin with guests from `testvm/make-foreign-fallback.sh`
+(an Ubuntu guest whose ESP also has Debian's `EFI/debian`, and Debian's shim and
+GRUB at the fallback path). OLD is e05504a1 (bko-holt 33303178e4d8), NEW is
+afd4ff7e (ab156ba45e14). Ubuntu 24.04 has GRUB 2.12, 26.04 has 2.14, and both
+grub-installs list `--no-extra-removable`.
+
+| Guest | OLD: EFI/BOOT | OLD judge | NEW: EFI/BOOT | NEW judge |
+|---|---|---|---|---|
+| `ubuntu24-ffb-nvram` | BOOTX64, fbx64, mmx64 replaced | 8 differences | untouched | 0 of 559 |
+| `ubuntu24-ffb-fallback` (no entry) | BOOTX64, mmx64 replaced, fbx64 added | 71 | untouched | 0 of 537 |
+| `ubuntu26-ffb-nvram` | BOOTX64, fbx64, mmx64 replaced | 8 | untouched | 0 of 615 |
+| `ubuntu26-ffb-fallback` (no entry) | BOOTX64, mmx64 replaced, fbx64 added | 71 | untouched | 0 of 594 |
+| `ubuntu24-uefi` (its own fallback) | not run | | renewed, same bytes | 0 of 527 |
+| `ubuntu26-uefi` (its own fallback) | not run | | renewed, same bytes | 0 of 584 |
+
+"Untouched" is the same bytes and the same time. `EFI/debian` was untouched in
+all runs, and `EFI/ubuntu` rewritten with the same bytes. fsmeta gave 0
+differences in all ten, and every restored disk booted by itself. Records:
+`chopin:/bkoscratch/holttest1d/gfb-{old,new}/`, with the per-file list in
+`gfb-old/esp-compare.txt`; the OLD runs' disks were deleted.
+
+Not run: Windows's loader as the fallback, arm64, a derivative (elementary,
+Mint, Zorin), and `EFI/debian` picked as GRUB's directory. Unit tests cover
+them.
+
 ## Other repo changes Sparky support needs
 
 - **bs1-adopt**: its package install goes by `apt-get`, which Sparky has; no

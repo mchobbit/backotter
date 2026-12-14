@@ -632,6 +632,19 @@ ever unmounted the drive's own label; since then it unmounts what a desktop
 mounted of the disk's other partitions too (README, "Pulling the drive").
 Not run on x13 yet.
 
+## After merging main (2026-12-14)
+
+`84af5e64` merges origin/main `78305652`. On `3ebd8d85`, in QEMU: a hands-free
+cycle with both rollback steps (c10) and `deepin-stick-qemu.py` with the
+encrypted and the unencrypted guest (stick3, parts A, B and D) **PASS**, 0
+unexpected differences. `bs1-release` changed after that (`ae987cc2`), with
+unit tests only.
+
+For the main machine: the merge into `main`, and the HoltTest guest. The QEMU
+guests are on cinqcent, `/bkoscratch/deepin-rehearse/guest/deepin25` (LUKS2,
+its `luks-passphrase` beside it) and `deepin25-plain`; a new rescue image is
+needed before a stick knows deepin.
+
 ## Unknowns that need a run
 
 - A real `deepin-immutable-ctl upgrade`, and whether it keeps an

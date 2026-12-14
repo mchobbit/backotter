@@ -505,8 +505,9 @@ in_kb() { chroot "$kb_root" "$@"; }
 kb_apt=/tmp/backotter-kmod-apt
 mkdir -p "$kb_root$kb_apt"/{sources,preferences,lists/partial}
 cp "$here/$BCACHEFS_KEY" "$kb_root$kb_apt/bcachefs.asc"
+# universe for rust-src and bindgen (below).
 write_source "$kb_root$kb_apt/sources" ubuntu "$ARCHIVE" "$suite $suite-updates $suite-security" \
-    /usr/share/keyrings/ubuntu-archive-keyring.gpg
+    /usr/share/keyrings/ubuntu-archive-keyring.gpg "main universe"
 write_source "$kb_root$kb_apt/sources" bcachefs "$BCACHEFS_REPO" "$BCACHEFS_SUITE" "$kb_apt/bcachefs.asc"
 kb_apt_opts=(-o "Dir::Etc::SourceList=/dev/null" -o "Dir::Etc::SourceParts=$kb_apt/sources"
              -o "Dir::Etc::Preferences=/dev/null" -o "Dir::Etc::PreferencesParts=$kb_apt/preferences"

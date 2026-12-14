@@ -216,11 +216,12 @@ impl App {
         let mut l = Load::new(&layout, stage);
         // Once a run's keys_done wiped the secrets (holt-json.md's open
         // question 25), the runs left (boot, close) read no backup: no
-        // repository, password or snapshot is passed until the password is
-        // typed again.
+        // repository, password, sftp key or snapshot is passed until the
+        // password is typed again.
         if !self.secrets_wiped {
             l.repo = self.target().map(|t| t.place.url);
             l.password_file = self.password.clone();
+            l.ssh_key = l.repo.as_deref().and_then(|r| self.ssh_key_for(r));
             l.snapshot = self.snap_arg();
         }
         // Whatever secret the session holds now (a passphrase typed again

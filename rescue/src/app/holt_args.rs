@@ -20,7 +20,11 @@
 //! place).  From Review's plan on, every load names each disk confirmed
 //! there with `--only-disk` (approved 2026-12-09 by the user), so bko-holt
 //! leaves every other disk attached alone and refuses a plan that would
-//! touch one (`bystander_touched`).
+//! touch one (`bystander_touched`).  Every run that reaches an sftp
+//! repository (luks-headers, snapshot-layout, a load with `--repo`) passes
+//! the session's copy of the key given on Log in as `--ssh-key FILE`
+//! (holt-json.md's open question 49): bko-holt gives it to rustic-bko as
+//! opendal's key, as repo.rs does for bko-rescue's own runs.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -71,6 +75,9 @@ pub struct Load {
     pub stage: Stage,
     pub repo: Option<String>,
     pub password_file: Option<PathBuf>,
+    /// `--ssh-key FILE`: the session's copy of the key that logs in to an
+    /// sftp repository's server (`App::ssh_key`).
+    pub ssh_key: Option<PathBuf>,
     pub key_files: Vec<(String, PathBuf)>,
     /// `--wipe-secret FILE`, a committing run's only: the session's secret
     /// files (`sys::secret_files`), which bko-holt's boot stage zeroes and
@@ -107,6 +114,7 @@ impl Load {
             stage,
             repo: None,
             password_file: None,
+            ssh_key: None,
             key_files: Vec::new(),
             wipe_secrets: Vec::new(),
             map: Vec::new(),
@@ -151,6 +159,7 @@ pub enum HoltCmd<'a> {
         dir: &'a Path,
         repo: &'a str,
         password_file: &'a Path,
+        ssh_key: Option<&'a Path>,
         snapshot: Option<&'a str>,
     },
     /// The layout the snapshot's own system.json carries, to `out`, of
@@ -159,6 +168,7 @@ pub enum HoltCmd<'a> {
         out: &'a Path,
         repo: &'a str,
         password_file: &'a Path,
+        ssh_key: Option<&'a Path>,
         snapshot: &'a str,
         install_id: Option<&'a str>,
     },
@@ -185,16 +195,23 @@ pub fn argv(cmd: &HoltCmd, dry_run: bool) -> Vec<OsString> {
         HoltCmd::Version => vec![os("--version"), os("--json")],
         HoltCmd::Stick => vec![os("stick"), os("--json")],
         HoltCmd::StickCopy { install_id, out } => vec![os("stick"), os("--copy"), os(install_id), out.as_os_str().to_owned(), os("--json")],
-        HoltCmd::LuksHeaders { layout, dir, repo, password_file, snapshot } => {
+        HoltCmd::LuksHeaders { layout, dir, repo, password_file, ssh_key, snapshot } => {
             let mut v = vec![os("luks-headers"), layout.as_os_str().to_owned(), dir.as_os_str().to_owned(), os("--repo"), os(repo), os("--password-file"), password_file.as_os_str().to_owned()];
+            if let Some(k) = ssh_key {
+                v.extend([os("--ssh-key"), k.as_os_str().to_owned()]);
+            }
             if let Some(s) = snapshot {
                 v.extend([os("--snapshot"), os(s)]);
             }
             v.push(os("--json"));
             v
         }
-        HoltCmd::SnapshotLayout { out, repo, password_file, snapshot, install_id } => {
-            let mut v = vec![os("snapshot-layout"), out.as_os_str().to_owned(), os("--repo"), os(repo), os("--password-file"), password_file.as_os_str().to_owned(), os("--snapshot"), os(snapshot)];
+        HoltCmd::SnapshotLayout { out, repo, password_file, ssh_key, snapshot, install_id } => {
+            let mut v = vec![os("snapshot-layout"), out.as_os_str().to_owned(), os("--repo"), os(repo), os("--password-file"), password_file.as_os_str().to_owned()];
+            if let Some(k) = ssh_key {
+                v.extend([os("--ssh-key"), k.as_os_str().to_owned()]);
+            }
+            v.extend([os("--snapshot"), os(snapshot)]);
             if let Some(i) = install_id {
                 v.extend([os("--install-id"), os(i)]);
             }
@@ -229,6 +246,9 @@ pub fn argv(cmd: &HoltCmd, dry_run: bool) -> Vec<OsString> {
             }
             if let Some(p) = &l.password_file {
                 v.extend([os("--password-file"), p.as_os_str().to_owned()]);
+            }
+            if let Some(k) = &l.ssh_key {
+                v.extend([os("--ssh-key"), k.as_os_str().to_owned()]);
             }
             for (name, p) in &l.key_files {
                 let mut kf = OsString::from(format!("{name}="));
@@ -296,8 +316,8 @@ mod tests {
             HoltCmd::Version,
             HoltCmd::Stick,
             HoltCmd::StickCopy { install_id: "0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90", out: p },
-            HoltCmd::LuksHeaders { layout: p, dir: p, repo: "sftp://nas.local/backotter/lovelace", password_file: p, snapshot: Some("1a2b3c4d") },
-            HoltCmd::SnapshotLayout { out: p, repo: "sftp://nas.local/backotter/lovelace", password_file: p, snapshot: "1a2b3c4d", install_id: Some("0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90") },
+            HoltCmd::LuksHeaders { layout: p, dir: p, repo: "sftp://nas.local/backotter/lovelace", password_file: p, ssh_key: Some(p), snapshot: Some("1a2b3c4d") },
+            HoltCmd::SnapshotLayout { out: p, repo: "sftp://nas.local/backotter/lovelace", password_file: p, ssh_key: Some(p), snapshot: "1a2b3c4d", install_id: Some("0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90") },
             HoltCmd::RecoveryWords { out: p },
             HoltCmd::ReportBug { out: p, no_redact: false, strip: Some(p), attach: &[] },
             HoltCmd::ReportBug { out: p, no_redact: true, strip: None, attach: &[] },
@@ -313,6 +333,7 @@ mod tests {
             let mut l = Load::new(Path::new("/run/bko-rescue/layout.json"), stage);
             l.repo = Some("sftp://nas.local/backotter/lovelace".into());
             l.password_file = Some("/run/bko-rescue/s-1-0/password".into());
+            l.ssh_key = Some("/run/bko-rescue/s-1-0/ssh-key".into());
             l.key_files.push(("cryptroot".into(), "/run/bko-rescue/s-1-0/k0".into()));
             l.map.push(("sda".into(), "nvme0n1".into()));
             l.erase.push("nvme0n1".into());
@@ -384,7 +405,7 @@ mod tests {
             words.join(" "),
             format!(
                 "load /run/bko-rescue/layout.json --json --through close --repo sftp://nas.local/backotter/lovelace \
-                 --password-file /run/bko-rescue/s-1-0/password --key-file cryptroot=/run/bko-rescue/s-1-0/k0 \
+                 --password-file /run/bko-rescue/s-1-0/password --ssh-key /run/bko-rescue/s-1-0/ssh-key --key-file cryptroot=/run/bko-rescue/s-1-0/k0 \
                  --map sda=nvme0n1 --erase nvme0n1 --only-disk nvme0n1 --snapshot 1a2b3c4d --luks-header-dir /run/bko-rescue/s-1-0/h \
                  --expect-plan {} --fit sda=5 --fit sdb=fill --reformat /srv=xfs --accept-empty pve/vm-101-disk-0 --removable --no-nvram",
                 "ab".repeat(32)
@@ -402,15 +423,15 @@ mod tests {
         assert_eq!(s(HoltCmd::RecoveryWords { out: p }), "recovery-words /r/o --json");
         let (l, h, pw) = (Path::new("/r/layout.json"), Path::new("/r/h"), Path::new("/r/password"));
         assert_eq!(
-            s(HoltCmd::LuksHeaders { layout: l, dir: h, repo: "sftp://nas/bko", password_file: pw, snapshot: Some("1a2b3c4d") }),
-            "luks-headers /r/layout.json /r/h --repo sftp://nas/bko --password-file /r/password --snapshot 1a2b3c4d --json"
+            s(HoltCmd::LuksHeaders { layout: l, dir: h, repo: "sftp://nas/bko", password_file: pw, ssh_key: Some(Path::new("/r/ssh-key")), snapshot: Some("1a2b3c4d") }),
+            "luks-headers /r/layout.json /r/h --repo sftp://nas/bko --password-file /r/password --ssh-key /r/ssh-key --snapshot 1a2b3c4d --json"
         );
-        assert_eq!(s(HoltCmd::LuksHeaders { layout: l, dir: h, repo: "/srv/r", password_file: pw, snapshot: None }), "luks-headers /r/layout.json /r/h --repo /srv/r --password-file /r/password --json");
+        assert_eq!(s(HoltCmd::LuksHeaders { layout: l, dir: h, repo: "/srv/r", password_file: pw, ssh_key: None, snapshot: None }), "luks-headers /r/layout.json /r/h --repo /srv/r --password-file /r/password --json");
         assert_eq!(
-            s(HoltCmd::SnapshotLayout { out: l, repo: "sftp://nas/bko", password_file: pw, snapshot: "1a2b3c4d", install_id: Some("0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90") }),
-            "snapshot-layout /r/layout.json --repo sftp://nas/bko --password-file /r/password --snapshot 1a2b3c4d --install-id 0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90 --json"
+            s(HoltCmd::SnapshotLayout { out: l, repo: "sftp://nas/bko", password_file: pw, ssh_key: Some(Path::new("/r/ssh-key")), snapshot: "1a2b3c4d", install_id: Some("0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90") }),
+            "snapshot-layout /r/layout.json --repo sftp://nas/bko --password-file /r/password --ssh-key /r/ssh-key --snapshot 1a2b3c4d --install-id 0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90 --json"
         );
-        assert_eq!(s(HoltCmd::SnapshotLayout { out: l, repo: "/srv/r", password_file: pw, snapshot: "1a2b3c4d", install_id: None }), "snapshot-layout /r/layout.json --repo /srv/r --password-file /r/password --snapshot 1a2b3c4d --json");
+        assert_eq!(s(HoltCmd::SnapshotLayout { out: l, repo: "/srv/r", password_file: pw, ssh_key: None, snapshot: "1a2b3c4d", install_id: None }), "snapshot-layout /r/layout.json --repo /srv/r --password-file /r/password --snapshot 1a2b3c4d --json");
         assert_eq!(s(HoltCmd::ReportBug { out: p, no_redact: false, strip: Some(Path::new("/r/s")), attach: &[] }), "report-bug --output /r/o --strip-file /r/s");
         assert_eq!(s(HoltCmd::ReportBug { out: p, no_redact: true, strip: Some(Path::new("/r/s")), attach: &[] }), "report-bug --output /r/o --no-redact", "--strip-file means nothing there");
     }

@@ -8159,3 +8159,383 @@ fn btrfs_ids_after_a_long_gap_are_kept_or_said_not_to_be() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}\nnotes: {:?}", b.notes);
 }
+
+// Audit cmds2 (2026-12-14): defects in the second half of commands.rs,
+// each test failing until its defect is fixed.
+
+fn corpus_json(name: &str) -> String {
+    std::fs::read_to_string(format!(
+        "{}/tests/corpus/{name}/src.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
+}
+
+/// `bios_mbr` with vda1's fstab line replaced by `line` (nothing, when
+/// empty), and `mounts` and `backup_sources` as the dump records them.
+fn bios_mbr_vda1(line: &str, data_at: Option<&str>) -> String {
+    let boot = r#"{"spec": "UUID=0b0e2c6e-1111-4222-8333-444455556666", "file": "/boot", "type": "ext4", "options": "defaults", "freq": 0, "passno": 2, "resolves_to": "vda1"},"#;
+    let mut mounts = vec![r#"{"target": "/", "source": "/dev/vda3", "device": "vda3", "fstype": "btrfs", "root": "/@rootfs", "options": "rw,relatime", "super_options": "rw,subvol=/@rootfs"}"#.to_string()];
+    let mut sources = vec![r#"{"path": "/", "from": "/", "device": "vda3", "fstype": "btrfs", "source": "/dev/vda3", "subvol": "@rootfs"}"#.to_string()];
+    if let Some(at) = data_at {
+        mounts.push(format!(
+            r#"{{"target": "{at}", "source": "/dev/vda1", "device": "vda1", "fstype": "ext4", "root": "/", "options": "rw,relatime", "super_options": "rw"}}"#
+        ));
+        sources.push(format!(
+            r#"{{"path": "{at}", "from": "{at}", "device": "vda1", "fstype": "ext4", "source": "/dev/vda1", "subvol": null}}"#
+        ));
+    }
+    let j = sample::bios_mbr();
+    assert!(j.contains(boot) && j.contains(r#""mounts": [],"#));
+    j.replace(boot, line).replace(
+        r#""mounts": [],"#,
+        &format!(
+            r#""mounts": [{}], "backup_sources": [{}],"#,
+            mounts.join(", "),
+            sources.join(", ")
+        ),
+    )
+}
+
+/// cmds2-1: a filesystem the source mounted without an fstab line (Proxmox
+/// VE's directory storage is a mnt-pve-NAME.mount unit) is in the backup's
+/// tree (`backup_sources`), and format makes it, so the mount stage must mount
+/// it (or load must refuse).  Else the restore writes its files into the
+/// parent filesystem, and the unit mounts the empty one over them at boot.
+#[test]
+fn a_filesystem_mounted_without_an_fstab_line_is_mounted_for_the_restore() {
+    let j = bios_mbr_vda1("", Some("/mnt/pve/data"));
+    let b = built_from(&j, &["--repo", "/srv/repo", "--password-file", "/run/pw"]);
+    // The premise: its filesystem is made anew.
+    let f = text(b.stage(Stage::Format));
+    assert!(
+        f.lines()
+            .any(|l| l.starts_with("mke2fs ") && l.contains(" /dev/vdb1 ")),
+        "{f}"
+    );
+    let m = text(b.stage(Stage::Mount));
+    assert!(
+        m.contains(" /dev/vdb1 /mnt/bko-target/mnt/pve/data\n")
+            || b.problems.iter().any(|p| p.contains("/mnt/pve/data")),
+        "vda1 is made but never mounted, so /mnt/pve/data's files are restored into /\nmount stage:\n{m}problems: {:?}\nnotes: {:?}",
+        b.problems,
+        b.notes
+    );
+}
+
+/// cmds2-2: Secure Boot on and no shim: the loader on the restored ESP is
+/// signed with the owner's own keys (`sbctl sign -s`), and grub-install
+/// writes an unsigned one over it, which the firmware won't start.  Load
+/// must leave it, sign it again, or refuse (as it does for Gentoo).
+#[test]
+fn an_own_key_signed_loader_is_not_replaced_by_an_unsigned_one() {
+    let j = corpus_json("endeavouros-grub");
+    assert!(j.contains(r#""secure_boot": null,"#) && j.contains(r#""via_shim": false"#));
+    let j = j
+        .replace(r#""secure_boot": null,"#, r#""secure_boot": true,"#)
+        .replacen(r#""id": "endeavouros""#, r#""id": "arch""#, 1);
+    let b = built_from(&j, &[]);
+    let bt = text(b.stage(Stage::Boot));
+    let overwritten = bt
+        .lines()
+        .any(|l| l.contains("grub-install ") && l.contains("--target=x86_64-efi"));
+    assert!(
+        !overwritten
+            || bt.contains("sbctl sign")
+            || bt.contains("sbsign ")
+            || !b.problems.is_empty(),
+        "Secure Boot with own keys: an unsigned GRUB is written over the signed one, with no problem\nboot stage:\n{bt}problems: {:?}\nnotes: {:?}",
+        b.problems,
+        b.notes
+    );
+}
+
+/// cmds2-3: a GPT disk that boots both ways (an ESP, and GRUB's core in a
+/// BIOS boot partition), dumped under UEFI: the partition stage blanks the
+/// disk's start, so the boot stage must write the i386-pc boot code again,
+/// as it does for `AnduinOS` (`anduinos_bios_install_too`).  The generic UEFI
+/// GRUB arm (Debian) and the /boot/grub2 through-shim one (Fedora).
+#[test]
+fn a_disk_that_boots_by_bios_too_gets_its_bios_boot_code_back() {
+    let mut lost = Vec::new();
+    for (name, at, sectors, install) in [
+        ("debian13-hostile", 16_517_120u64, 2048u64, "grub-install"),
+        ("fedora44-uefi", 33_552_384, 2015, "grub2-install"),
+    ] {
+        let mut v = crate::json::parse(&corpus_json(name)).unwrap();
+        let disk = v.at_mut(&["storage", "disks", "0"]).unwrap();
+        let parts = disk
+            .get_mut("partitions")
+            .and_then(Value::as_array_mut)
+            .unwrap();
+        let n = parts.len() + 1;
+        parts.push(
+            crate::json::parse(&format!(
+                r#"{{"name": "vda{n}", "path": "/dev/vda{n}", "number": {n}, "start_lba": {at}, "end_lba": {}, "sectors": {sectors}, "start_bytes": {}, "size_bytes": {}, "type": "21686148-6449-6e6f-744e-656564454649", "type_name": "BIOS boot", "uuid": "bc000000-0000-4000-8000-0000000000bb", "partlabel": "bios", "attributes": "0x0000000000000000", "attribute_flags": [], "links": [], "holders": [], "mounted_at": [], "content": null}}"#,
+                at + sectors - 1,
+                at * 512,
+                sectors * 512
+            ))
+            .unwrap(),
+        );
+        disk.put(
+            "boot_code",
+            crate::json::parse(&format!(
+                r#"{{"kind": "grub2", "first_bytes": "eb639000000000000000000000000000", "grub_core_lba": {at}, "grub_boot_drive": "0xff", "grub_core_present": true, "grub_core_in": "partition"}}"#
+            ))
+            .unwrap(),
+        );
+        v.at_mut(&["boot", "grub"]).unwrap().put(
+            "installed_platforms",
+            Value::Arr(vec![Value::from("i386-pc"), Value::from("x86_64-efi")]),
+        );
+        let b = built_from(&v.compact(), &[]);
+        let bt = text(b.stage(Stage::Boot));
+        // The premise: the partition table has the BIOS boot partition.
+        let pt = text(b.stage(Stage::Partition));
+        assert!(
+            pt.to_ascii_uppercase()
+                .contains("21686148-6449-6E6F-744E-656564454649"),
+            "{name}: {pt}"
+        );
+        let bios = bt.lines().any(|l| {
+            l.contains(install) && l.contains("--target=i386-pc") && l.ends_with(" /dev/vdb")
+        });
+        if !bios && b.problems.is_empty() {
+            lost.push(format!(
+                "{name}: no {install} --target=i386-pc and no problem\nboot stage:\n{bt}notes: {:?}",
+                b.notes
+            ));
+        }
+    }
+    assert!(lost.is_empty(), "{}", lost.join("\n"));
+}
+
+/// cmds2-4: the source's grub.cfg had an entry os-prober made (Windows on
+/// another disk, `GRUB_DISABLE_OS_PROBER=false`).  The boot stage's grub.cfg
+/// commands, run over a fake target whose grub-mkconfig adds what os-prober
+/// finds: the entry must still be there afterwards, or a note must say it
+/// is gone.
+#[test]
+fn an_os_prober_entry_is_kept_or_its_loss_is_said() {
+    let t = crate::testutil::TempDir::new("grub-other-system");
+    let (root, tmp) = (t.path().join("target"), t.path().join("tmp"));
+    let grub = r#""grub": {"debconf""#;
+    let j = sample::bios_mbr();
+    assert!(j.contains(grub));
+    let j = j
+        .replace(
+            r#""id": "debian", "version_id": "13""#,
+            r#""id": "ubuntu", "version_id": "24.04""#,
+        )
+        .replace(
+            grub,
+            r#""grub": {"default_grub": {"GRUB_DISABLE_OS_PROBER": "false"}, "grub_cfg": {"entries": ["Ubuntu", "Windows 10 (on /dev/sdb1)"]}, "debconf""#,
+        );
+    let b = built_from(&j, &["--target", root.to_str().unwrap()]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+
+    // The restored tree.  os-prober finds the Windows disk, which is intact.
+    std::fs::create_dir_all(root.join("boot/grub")).unwrap();
+    let cfg = root.join("boot/grub/grub.cfg");
+    std::fs::write(
+        &cfg,
+        "menuentry 'Ubuntu' {}\nmenuentry 'Windows 10 (on /dev/sdb1)' {}\n",
+    )
+    .unwrap();
+    // Run by sh (below), so plain files do.
+    std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+    std::fs::write(
+        root.join("usr/bin/os-prober"),
+        "echo '/dev/sdb1:Windows 10:Windows:chain'\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("usr/bin/true"), "exit 0\n").unwrap();
+    // mount --bind and umount as a copy over and back; chroot runs only
+    // grub.cfg's maker, which lists what the tree's os-prober prints.
+    let bin = fakes(
+        t.path(),
+        &[
+            (
+                "mount",
+                "[ \"$1\" = --bind ] || exit 0\nmv \"$3\" \"$3.covered\" && cp -p \"$2\" \"$3\"".into(),
+            ),
+            (
+                "umount",
+                "[ ! -e \"$1.covered\" ] || mv \"$1.covered\" \"$1\"".into(),
+            ),
+            (
+                "grep",
+                "[ \"$3\" = /proc/self/mountinfo ] || PATH=/usr/bin:/bin exec grep \"$@\"\np=${2# }; [ -e \"${p% }.covered\" ]".into(),
+            ),
+            (
+                "chroot",
+                "r=$1; shift\ncase \"$*\" in *update-grub*|*grub-mkconfig*) ;; *) exit 0 ;; esac\n{ echo \"menuentry 'Ubuntu' {}\"; sh \"$r/usr/bin/os-prober\" | while IFS=: read -r dev name rest; do echo \"menuentry '$name (on $dev)' {}\"; done; } >\"$r/boot/grub/grub.cfg\"".into(),
+            ),
+        ],
+    );
+    let sh = |script: &str| {
+        let o = run_script(script, &bin, &root, &tmp, None);
+        assert!(
+            o.status.success(),
+            "{script}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    };
+    // The fake's control: with os-prober in place the entry is made.
+    sh("chroot \"$R\" env LANG=C update-grub");
+    assert!(
+        std::fs::read_to_string(&cfg)
+            .unwrap()
+            .contains("Windows 10")
+    );
+
+    let cmds: Vec<String> = b
+        .stage(Stage::Boot)
+        .iter()
+        .map(Cmd::shell)
+        .filter(|c| {
+            ["os-prober", "update-grub", "grub-mkconfig", "grub.cfg"]
+                .iter()
+                .any(|w| c.contains(w))
+        })
+        .collect();
+    assert!(!cmds.is_empty());
+    for c in &cmds {
+        sh(c);
+    }
+    let got = std::fs::read_to_string(&cfg).unwrap();
+    let said = b
+        .notes
+        .iter()
+        .any(|n| n.contains("os-prober") || n.contains("Windows"));
+    assert!(
+        got.contains("Windows 10") || said,
+        "the Windows entry is gone from grub.cfg and no note says so\ngrub.cfg:\n{got}commands:\n{}notes: {:?}",
+        cmds.concat(),
+        b.notes
+    );
+}
+
+/// cmds2-5: a boot stage that failed after the chroot's LVM rewrote
+/// system.devices (grub2-mkconfig, efibootmgr) is run again whole (exec.rs
+/// skips only key steps): the file put back at its end must still be the
+/// restored one, not the rewritten one saved by the second run.
+#[test]
+fn lvm_devices_file_is_the_restored_one_after_a_boot_stage_run_again() {
+    let t = crate::testutil::TempDir::new("lvm-again");
+    let (root, run, tmp) = (
+        t.path().join("target"),
+        t.path().join("run"),
+        t.path().join("tmp"),
+    );
+    let b = built_from(
+        &corpus_json("rocky10-lvm"),
+        &["--target", root.to_str().unwrap()],
+    );
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    // The boot stage's scripts over the saved copy, RUN_DIR under the test's.
+    let saved = format!("{}/lvm-devices", RUN_DIR);
+    let cmds: Vec<String> = b
+        .stage(Stage::Boot)
+        .iter()
+        .filter(|c| c.argv.len() == 3 && c.argv[2].contains(&saved))
+        .map(|c| c.argv[2].replace(RUN_DIR, run.to_str().unwrap()))
+        .collect();
+    // The save (first) and the put-back (last).
+    assert!(cmds.len() >= 2, "{cmds:?}");
+    let (back, before) = cmds.split_last().unwrap();
+
+    std::fs::create_dir_all(root.join("etc/lvm/devices")).unwrap();
+    std::fs::create_dir_all(&run).unwrap();
+    let devices = root.join("etc/lvm/devices/system.devices");
+    let bin = fakes(t.path(), &[]);
+    let sh = |script: &str| {
+        let o = run_script(script, &bin, &root, &tmp, None);
+        assert!(
+            o.status.success(),
+            "{script}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    };
+    let restored = "IDTYPE=sys_wwid IDNAME=source-disk DEVNAME=/dev/vda3\n";
+    let rescue = "IDTYPE=devname IDNAME=/dev/vdb3 DEVNAME=/dev/vdb3\n";
+    // The chroot's LVM, between the save and the put-back.
+    let lvm = || std::fs::write(&devices, rescue).unwrap();
+
+    // The control: a run that goes through.
+    std::fs::write(&devices, restored).unwrap();
+    before.iter().for_each(|c| sh(c));
+    lvm();
+    sh(back);
+    assert_eq!(std::fs::read_to_string(&devices).unwrap(), restored);
+
+    // A run that fails before the put-back, then Try again.
+    std::fs::remove_dir_all(&run).unwrap();
+    std::fs::create_dir_all(&run).unwrap();
+    before.iter().for_each(|c| sh(c));
+    lvm();
+    before.iter().for_each(|c| sh(c));
+    lvm();
+    sh(back);
+    assert_eq!(
+        std::fs::read_to_string(&devices).unwrap(),
+        restored,
+        "the second run saved the rewritten system.devices and put it back"
+    );
+}
+
+/// cmds2-6: debconf names only disk 1, and grub-install was run on disk 2 of
+/// the md RAID1 by hand (ubuntu26-zfsmirror: /boot is md0 over both disks,
+/// GRUB's boot.img and core in both MBRs).  The partition stage blanks disk
+/// 2's MBR: it must get boot code again, or a note must say it gets none.
+#[test]
+fn a_mirror_disk_that_held_grub_but_debconf_omits_is_not_left_blank_unsaid() {
+    let j = zfsmirror_json();
+    let both = r#""grub-pc/install_devices": "/dev/vda, /dev/vdb""#;
+    assert!(j.contains(both));
+    let j = j.replace(both, r#""grub-pc/install_devices": "/dev/vda""#);
+    let v = crate::json::parse(&j).unwrap();
+    assert_eq!(
+        v.at(&["storage", "disks", "1", "boot_code", "grub_core_present"]),
+        Some(&Value::Bool(true))
+    );
+    let b = zfsmirror_built(&j, &[("vda", "sdq"), ("vdb", "sdr")]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let got = bios_grub_targets(&b);
+    let said = b.notes.iter().any(|n| {
+        (n.contains("vdb") || n.contains("/dev/sdr"))
+            && (n.contains("GRUB") || n.contains("boot code"))
+    });
+    assert!(
+        got.iter().any(|d| d == "/dev/sdr") || said,
+        "disk 2 gets no BIOS boot code and no note says so: grub-install on {got:?}\nnotes: {:?}",
+        b.notes
+    );
+}
+
+/// cmds2-7: a noauto fstab filesystem that wasn't mounted when the source
+/// was dumped is not in the backup; what the backup has under its mount
+/// point are /'s own files.  Mounting it for the restore puts them on it,
+/// hidden from the restored system, which doesn't mount it.
+#[test]
+fn an_unmounted_noauto_filesystem_is_not_mounted_for_the_restore() {
+    let line = r#"{"spec": "UUID=0b0e2c6e-1111-4222-8333-444455556666", "file": "/mnt/backup", "type": "ext4", "options": "noauto", "freq": 0, "passno": 0, "resolves_to": "vda1"},"#;
+    let at = " /dev/vdb1 /mnt/bko-target/mnt/backup\n";
+    // The control: mounted when dumped, it is in the backup, and is mounted.
+    let b = built_from(&bios_mbr_vda1(line, Some("/mnt/backup")), &[]);
+    let m = text(b.stage(Stage::Mount));
+    assert!(
+        b.problems.is_empty() && m.contains(at),
+        "{m}{:?}",
+        b.problems
+    );
+    let b = built_from(&bios_mbr_vda1(line, None), &[]);
+    let m = text(b.stage(Stage::Mount));
+    assert!(
+        !m.contains(at),
+        "the unmounted noauto filesystem is mounted over /'s own /mnt/backup, whose files the restore then puts on it\nmount stage:\n{m}problems: {:?}\nnotes: {:?}",
+        b.problems,
+        b.notes
+    );
+}

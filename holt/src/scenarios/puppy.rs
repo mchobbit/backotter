@@ -666,3 +666,48 @@ fn puppy_no_shim_refused() {
         assert!(!stage_text(&b, Stage::Boot).contains("efibootmgr"), "{extra:?}");
     }
 }
+
+/// niche-2 (audit 2026-12-14): a Puppy booted by legacy BIOS through code in
+/// the MBR (no /sys/firmware/efi): load must write boot code BIOS can start,
+/// or the dump or load must refuse; not succeed with neither that nor an
+/// NVRAM entry.
+#[test]
+fn audit_niche2_bios_booted_puppy_is_refused_or_keeps_its_boot_code() {
+    use crate::load::Stage;
+    // Stand-in for syslinux's gptmbr.bin in the protective MBR's code area.
+    let mut img = disk(false);
+    img[..440].fill(0x90);
+    img[..3].copy_from_slice(&[0x33, 0xc0, 0xfa]);
+    let t = live_tree_on(12, false, &img);
+    std::fs::remove_dir_all(t.p("/sys/firmware")).unwrap();
+    let (v, refused) = live_run(&t);
+    assert_eq!(s(&v, &["firmware", "mode"]), "bios");
+    let b = plan_of(&v, &[]);
+    let run: String = [Stage::Partition, Stage::Format, Stage::Restore, Stage::Boot]
+        .iter()
+        .map(|st| stage_text(&b, *st))
+        .collect::<String>()
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let writes_boot_code = [
+        "boot-areas",
+        "grub-install",
+        "extlinux",
+        "syslinux",
+        "gptmbr",
+    ]
+    .iter()
+    .any(|w| run.contains(w));
+    assert!(
+        refused.is_some() || !b.problems.is_empty() || writes_boot_code,
+        "BIOS-booted source: no refusal, no plan problem, no boot code written, efibootmgr {}; notes: {:#?}",
+        if run.contains("efibootmgr --quiet --create") {
+            "entry made"
+        } else {
+            "entry not made"
+        },
+        b.notes
+    );
+}

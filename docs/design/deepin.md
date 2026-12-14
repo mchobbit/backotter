@@ -5,7 +5,9 @@ Status, 2026-12-14: the install-and-boot rehearsal in QEMU **PASSes** (run 7,
 install), `testvm/realworld/deepin-bootstrap-qemu.sh` (its QEMU rehearsal) and
 `testvm/test2/tests/test_deepin_bootstrap.py` (its unit tests). Support
 in bko-holt, BackShot1, the stick's backup and the image tools is written and
-unit-tested ("The plan: full support"); no restore has passed yet. The first install on real hardware (x13,
+unit-tested ("The plan: full support"), and encrypted deepin passes backup,
+restore, boot, rollback and the detailed comparison in QEMU ("Restore cycles in
+QEMU"); no restore on real hardware yet. The first install on real hardware (x13,
 2026-12-13) booted but was unusable, because the script passed its caller's
 umask on to deepin's installer. The fixed script passed run 6 and then
 reinstalled x13, where both typed boots were good ("x13, reinstall" below).
@@ -559,6 +561,38 @@ then checked over SSH (logs: Bigfoot, `~/backotter-work/deepin-x13-20261213/`,
   `update-initramfs` wrapper, unlocks from the drive with nothing typed, and
   asks for the passphrase without the drive.
 - **The LUKS2 token isn't needed**: without it the typed passphrase unlocks.
+
+## Restore cycles in QEMU (2026-12-14)
+
+On Cinqcent, run 7's encrypted guest. c: a whole BackShot1 cycle (backup,
+erase, restore, `bs1-verify`, rollback visit); stick: `deepin-stick-qemu.py`.
+
+| run | commit | result |
+|---|---|---|
+| c1 | `f7280556` | FAIL before any erase: `bs1-deepin` refused the unbooted rollback's missing layer; the drive's mode kept the LUKS2 header out (`654337b6`) |
+| c2 | `ab356be7` | backup PASS, restore FAIL at pvcreate: the old LVM came back under the kept header's old key (`3e0c944c`) |
+| c3 | `3e0c944c` | restore and boot PASS; verify FAIL on the harness: another graphics card than the install's made dde search for a GRUB screen mode; symlinks counted as hard links (`059bfe6b`) |
+| c4, c5 | `059bfe6b` | verify PASS, attended and hands-free; the rollback visit FAILed: the harness's typed Enter most likely hit deepin's "roll back?" question (`01a3e16d`) |
+| c6 | `01a3e16d` | verify FAIL on one file: the power mode's tlp drop-in, written after 5.5 minutes idle (`92d0d22b`) |
+| c7 | `01a3e16d` | **PASS**, hands-free, with the rollback visit and a confirmed rollback |
+| c8, c9 | `92d0d22b` | **PASS**, attended and hands-free |
+| stick1 | `5a4a9120` | comparison clean; FAIL on the NVRAM entry, which the harness had let OVMF delete (`9eaa43ce`) |
+| stick2 | `9eaa43ce` | **PASS**: the stick's backup of a switched-off deepin, its restore with the kept header, one without it, both booted; both disks against the original before their first boot: 0 unexpected of about 682,500 paths, GPT, LUKS2, LVM and filesystems |
+
+Differences in stick2: 78,023 hard-linked symlinks come back separate
+(bazzite.md), load's own log, and without the kept header the new container's
+own salts, digest, sequence number and missing token. **The user approved this
+restore output, for encrypted deepin, on 2026-12-14.** The unencrypted one
+(`deepin-bootstrap-qemu.sh --plain`) is under test and not approved yet.
+
+- deepin never confirms a rollback by itself: it asks and waits. During the
+  visit press nothing.
+- After a confirmed rollback the default boots on the rollback's own initrd,
+  without BackShot1's keyscript: the passphrase is asked for until `bs1-adopt`
+  runs again (that rerun is untested).
+
+Logs: cinqcent, `~/backotter-work/deepin-results` and
+`/bkoscratch/deepin-rehearse/c*-out.log`.
 
 ## Unknowns that need a run
 

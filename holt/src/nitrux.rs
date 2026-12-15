@@ -60,8 +60,15 @@ const NUTS_LOCK_VAR: &str = "/var/run/nuts-cpp.lock";
 /// Written once an update is applied: the disk holds a system the running
 /// one hasn't started yet.
 pub(crate) const NUTS_PENDING: &str = "/run/nuts-cpp-pending-reboot";
-/// The program NUTS runs inside overlayroot-chroot to unpack an update.
+/// The program NUTS runs inside overlayroot-chroot to unpack an update
+/// (`/usr/sbin/nuts-agent PARAMS`, its argv[0] that path).
 const NUTS_AGENT: &str = "nuts-agent";
+/// NUTS's D-Bus service (`/usr/lib/x86_64-linux-gnu/libexec/nuts-helper`,
+/// org.nxos.nuts): `applyUpdate` runs in it, and nowhere else.
+const NUTS_HELPER: &str = "nuts-helper";
+/// overlayroot's script that remounts the real root read-write and chroots
+/// into it (a shell script: argv[1] is its path).
+const OVERLAYROOT_CHROOT: &str = "overlayroot-chroot";
 /// GRUB on the ESP: grub-install --bootloader-id=Nitrux, no shim.
 pub(crate) const GRUB_EFI: &str = "EFI/Nitrux/grubx64.efi";
 /// `/`'s note in `storage.backup_sources` under overlayroot.
@@ -73,7 +80,10 @@ pub(crate) fn is_nitrux(os: Option<&OsRelease>) -> bool {
 }
 
 /// `overlayroot=`'s value on a kernel command line, the last one given (as
-/// overlayroot's own `get_cmdline` takes it).
+/// overlayroot's init-bottom script takes it).  Nitrux's fork of that
+/// script reads nothing else (no /etc/overlayroot.conf: a builtin empty
+/// value, then the kernel line), so the kernel line is the whole of it;
+/// any value but `tmpfs` or `tmpfs:...` leaves the root as it is.
 pub(crate) fn overlayroot_arg(cmdline: &str) -> Option<&str> {
     cmdline
         .split_whitespace()
@@ -134,41 +144,66 @@ pub(crate) struct Fs {
     pub luks: Option<String>,
 }
 
-/// The process ids whose program is nuts-agent.
-fn agents(sys: &Sys) -> Vec<String> {
-    sys.list("/proc")
+/// The process ids whose program is NAME: argv[0]'s last component, or
+/// argv[1]'s where argv[0] is a shell running a script.
+fn running(sys: &Sys, name: &str) -> Vec<String> {
+    let base = |a: &str| a.rsplit('/').next().unwrap_or("").to_string();
+    let mut out: Vec<String> = sys
+        .list("/proc")
         .into_iter()
         .filter(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
         .filter(|p| {
             sys.read(&format!("/proc/{p}/cmdline")).is_some_and(|c| {
-                let argv0 = c.split('\0').next().unwrap_or("");
-                argv0.rsplit('/').next() == Some(NUTS_AGENT)
+                let mut argv = c.split('\0');
+                let a0 = base(argv.next().unwrap_or(""));
+                a0 == name
+                    || (matches!(a0.as_str(), "sh" | "bash" | "dash")
+                        && argv.next().is_some_and(|a1| base(a1) == name))
             })
         })
-        .collect()
+        .collect();
+    out.sort_by_key(|p| p.parse::<u64>().unwrap_or(0));
+    out
 }
 
-/// The aliases mountbinds makes, out of SOURCES: /Users and anything under
-/// /System, each a bind of one of the tree's filesystems (the device of
-/// one of `TREE`'s sources).  One that isn't is a refusal: the tree would
-/// miss what it holds, or hold it twice.
-fn drop_binds(sources: &mut Vec<BackupSource>, refusals: &mut Vec<String>) {
+/// The second mounts of the tree's filesystems, out of SOURCES: what
+/// mountbinds binds at /Users and under /System, and under overlayroot
+/// (OVERLAY) anything mounted inside the real root at `LOWER/...` (NUTS's
+/// agent mounts NX_HOME and NX_VAR_LIB at its /home and /var/lib in
+/// overlayroot-chroot, and may leave them; an admin's mount there), each a
+/// mount of one of the tree's filesystems (the device of one of `TREE`'s
+/// sources).  One that isn't is a refusal: the tree would miss what it
+/// holds, or restore it into the real root's own directory.
+fn drop_binds(sources: &mut Vec<BackupSource>, refusals: &mut Vec<String>, overlay: bool) {
     let tree_devs: Vec<String> = sources
         .iter()
         .filter(|s| TREE.contains(&s.path.as_str()))
         .filter_map(|s| s.device.clone())
         .collect();
-    let bind = |p: &str| p == USERS || p == SYSTEM || p.starts_with(&format!("{SYSTEM}/"));
-    for s in sources.iter().filter(|s| bind(&s.path)) {
+    let under = |p: &str, d: &str| p.starts_with(&format!("{d}/"));
+    let bind = |s: &BackupSource| {
+        let p = s.path.as_str();
+        p == USERS
+            || p == SYSTEM
+            || under(p, SYSTEM)
+            || (overlay
+                && (under(p, LOWER) || s.from.as_deref().is_some_and(|f| under(f, LOWER))))
+    };
+    for s in sources.iter().filter(|s| bind(s)) {
         if !s.device.as_ref().is_some_and(|d| tree_devs.contains(d)) {
+            let what = if s.path.starts_with(SYSTEM) || s.path == USERS {
+                "where mountbinds binds the system's own directories"
+            } else {
+                "inside the real root at /media/root-ro (by NUTS's agent, or in an overlayroot-chroot session)"
+            };
             refusals.push(format!(
-                "Nitrux: {} ({}) is mounted where mountbinds binds the system's own directories, but isn't one of the backup's filesystems (/, /home, /var/lib, /boot/efi): bko-holt doesn't know what it is",
+                "Nitrux: {} ({}) is mounted {what}, but isn't one of the backup's filesystems (/, /home, /var/lib, /boot/efi): bko-holt doesn't know what it is",
                 s.path,
                 s.device.as_deref().unwrap_or(&s.source)
             ));
         }
     }
-    sources.retain(|s| !bind(&s.path));
+    sources.retain(|s| !bind(s));
 }
 
 /// Nitrux's part of the dump, when this is Nitrux.  SOURCES are the
@@ -235,7 +270,7 @@ pub(crate) fn read(
         });
         sources.sort_by(|a, b| a.path.cmp(&b.path));
     }
-    drop_binds(sources, &mut refusals);
+    drop_binds(sources, &mut refusals, mode == "overlayroot");
     let at = |p: &str| sources.iter().find(|s| s.path == p);
     for p in TREE {
         if at(p).and_then(|s| s.device.as_ref()).is_none() {
@@ -253,23 +288,59 @@ pub(crate) fn read(
             ));
         }
     }
+    // NUTS (nuts-cpp a96f222d): nuts-helper's applyUpdate creates the lock
+    // (no pid in it) before anything else and removes it on every return;
+    // only nuts-agent, which it runs through overlayroot-chroot, writes the
+    // real root and /var/lib.  A helper killed part-way leaves the lock in
+    // /run until the next start, and NUTS itself won't run while it's
+    // there: such a lock, with no NUTS process alive, is only a warning.
     let mut nuts: Vec<String> = Vec::new();
     if !offline {
-        for f in [NUTS_LOCK, NUTS_LOCK_VAR] {
-            if sys.exists(f) && nuts.is_empty() {
+        let agent = running(sys, NUTS_AGENT);
+        let helper = running(sys, NUTS_HELPER);
+        let chroot = running(sys, OVERLAYROOT_CHROOT);
+        let lock = [NUTS_LOCK, NUTS_LOCK_VAR].into_iter().find(|f| sys.exists(f));
+        if let Some(f) = lock {
+            nuts.push("lock".into());
+            let alive: Vec<String> = [(NUTS_HELPER, &helper), (OVERLAYROOT_CHROOT, &chroot)]
+                .iter()
+                .filter(|(_, p)| !p.is_empty())
+                .map(|(n, p)| format!("{n} (pid {})", p.join(", ")))
+                .collect();
+            if agent.is_empty() && !alive.is_empty() {
                 refusals.push(format!(
-                    "Nitrux: {f} is there: NUTS is applying an update to / and /var/lib (or one stopped half-way since this start), and a backup now could pair a new /var/lib with an old /; dump again when it's done, or after a restart"
+                    "Nitrux: {f} is there and {} is running: NUTS is applying an update to / and /var/lib, and a backup now could pair a new /var/lib with an old /; dump again when it's done",
+                    alive.join(", ")
                 ));
-                nuts.push("lock".into());
+            } else if agent.is_empty() {
+                sys.warn(format!(
+                    "Nitrux: {f} is there, but no NUTS process is running: an update stopped part-way since this start (NUTS itself won't run again until a restart clears it); check that / and /var/lib are whole before a backup you mean to keep"
+                ));
             }
         }
-        let jobs = agents(sys);
-        if !jobs.is_empty() {
+        if !agent.is_empty() {
             refusals.push(format!(
                 "Nitrux: {NUTS_AGENT} is running (pid {}): NUTS is unpacking an update into the real root; dump again when it's done",
-                jobs.join(", ")
+                agent.join(", ")
             ));
             nuts.push("agent".into());
+        }
+        if lock.is_none() && agent.is_empty() && !chroot.is_empty() {
+            sys.warn(format!(
+                "Nitrux: {OVERLAYROOT_CHROOT} is running (pid {}): the real root is writable in its session, and what it changes while the backup reads / may be half in it",
+                chroot.join(", ")
+            ));
+            nuts.push("chroot".into());
+        }
+        // nuts-helper's step before applyUpdate (no lock yet): xfsdump of
+        // the real root into /home/.nuts, then zstd.
+        let dump = running(sys, "xfsdump");
+        if !dump.is_empty() {
+            sys.warn(format!(
+                "Nitrux: xfsdump is running (pid {}): NUTS (or someone) is writing a dump of the real root, under /home/.nuts for NUTS's own; the backup may hold it half-written, and NUTS's update may follow",
+                dump.join(", ")
+            ));
+            nuts.push("xfsdump".into());
         }
         if sys.exists(NUTS_PENDING) {
             sys.warn(format!(
@@ -279,6 +350,7 @@ pub(crate) fn read(
         }
     }
     let uuid = |p: &str| of(p).and_then(|f| f.uuid);
+    let label = |p: &str| of(p).and_then(|f| f.label);
     let esp = of("/boot/efi");
     Some(Dump {
         json: Obj::new()
@@ -290,6 +362,8 @@ pub(crate) fn read(
             .set("root_luks_uuid", root.as_ref().and_then(|r| r.luks.clone()))
             .set("home_uuid", uuid("/home"))
             .set("var_lib_uuid", uuid("/var/lib"))
+            .set("home_label", label("/home"))
+            .set("var_lib_label", label("/var/lib"))
             .set("esp_uuid", esp.and_then(|f| f.uuid))
             .set("grub_efi", sys.is_file(&format!("/boot/efi/{GRUB_EFI}")))
             .set("nuts", nuts)
@@ -416,16 +490,30 @@ mod tests {
             src("/var/lib", "dm-2"),
         ];
         let mut r = Vec::new();
-        drop_binds(&mut s, &mut r);
+        drop_binds(&mut s, &mut r, true);
         assert!(r.is_empty(), "{r:?}");
         assert_eq!(
             s.iter().map(|x| x.path.as_str()).collect::<Vec<_>>(),
             ["/", "/boot/efi", "/home", "/var/lib"]
         );
         let mut s = vec![src("/", "dm-0"), src("/home", "dm-1"), src("/Users", "sdb1"), src("/System/Boot", "dm-0")];
-        drop_binds(&mut s, &mut r);
+        drop_binds(&mut s, &mut r, true);
         assert_eq!(r.len(), 1, "{r:?}");
         assert!(r[0].contains("/Users (sdb1)"), "{r:?}");
         assert_eq!(s.len(), 2);
+        // Inside the real root: NUTS's agent's mounts, dropped; another
+        // filesystem, refused; without overlayroot, an ordinary mount.
+        let mut r = Vec::new();
+        let mut s = vec![src("/", "dm-0"), src("/home", "dm-1"), src("/var/lib", "dm-2"), src("/media/root-ro/home", "dm-1"), src("/media/root-ro/var/lib", "dm-2")];
+        drop_binds(&mut s, &mut r, true);
+        assert!(r.is_empty(), "{r:?}");
+        assert_eq!(s.len(), 3);
+        let mut s = vec![src("/", "dm-0"), src("/media/root-ro/mnt", "sdb1")];
+        drop_binds(&mut s, &mut r, true);
+        assert!(r[0].contains("/media/root-ro/mnt (sdb1) is mounted inside the real root"), "{r:?}");
+        let mut r = Vec::new();
+        let mut s = vec![src("/", "dm-0"), src("/media/root-ro/mnt", "sdb1")];
+        drop_binds(&mut s, &mut r, false);
+        assert!(r.is_empty() && s.len() == 2, "{r:?}");
     }
 }

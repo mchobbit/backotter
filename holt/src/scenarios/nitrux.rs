@@ -390,6 +390,8 @@ fn nitrux_dump_tree() {
     assert_eq!(n.str_at(&["root_luks_uuid"]), Some(ROOT_LUKS));
     assert_eq!(n.str_at(&["home_uuid"]), Some(HOME_F2FS));
     assert_eq!(n.str_at(&["var_lib_uuid"]), Some(VARLIB_F2FS));
+    assert_eq!(n.str_at(&["home_label"]), Some("NX_HOME"));
+    assert_eq!(n.str_at(&["var_lib_label"]), Some("NX_VAR_LIB"));
     assert_eq!(n.str_at(&["esp_uuid"]), Some("D7A1-35C1"));
     assert_eq!(n.at(&["grub_efi"]).and_then(Value::as_bool), Some(true));
     assert!(arr(n, &["refusals"]).is_empty());
@@ -417,12 +419,58 @@ fn nitrux_dump_refusals() {
         let b = plan(v, &[]);
         assert!(b.problems.iter().any(|p| p.starts_with("the dump refused this system: Nitrux") && p.contains(want)), "{:?}", b.problems);
     };
-    // NUTS applying an update.
-    refused(&dump_with(|t| { t.file("/run/nuts-cpp.lock", ""); }), "/run/nuts-cpp.lock is there");
-    refused(&dump_with(|t| { t.file("/var/run/nuts-cpp.lock", ""); }), "/var/run/nuts-cpp.lock is there");
+    // NUTS applying an update: its lock with nuts-helper alive (or its
+    // overlayroot-chroot, a shell script), by either path; nuts-agent.
+    const HELPER: &str = "/usr/lib/x86_64-linux-gnu/libexec/nuts-helper\0";
     refused(
-        &dump_with(|t| { t.file("/proc/4242/cmdline", "/usr/sbin/nuts-agent\0--apply\0"); }),
+        &dump_with(|t| { t.file("/run/nuts-cpp.lock", "").file("/proc/900/cmdline", HELPER); }),
+        "/run/nuts-cpp.lock is there and nuts-helper (pid 900) is running",
+    );
+    refused(
+        &dump_with(|t| { t.file("/var/run/nuts-cpp.lock", "").file("/proc/901/cmdline", "/bin/sh\0/usr/sbin/overlayroot-chroot\0/usr/sbin/nuts-agent\0/run/nuts-agent-params.ini\0"); }),
+        "/var/run/nuts-cpp.lock is there and overlayroot-chroot (pid 901) is running",
+    );
+    refused(
+        &dump_with(|t| { t.file("/proc/4242/cmdline", "/usr/sbin/nuts-agent\0/run/nuts-agent-params.ini\0"); }),
         "nuts-agent is running (pid 4242)",
+    );
+    // A stale lock (its helper killed since this start): a warning.
+    let v = dump_with(|t| { t.file("/run/nuts-cpp.lock", ""); });
+    assert_eq!(crate::nitrux::refusal(&v), None);
+    assert!(warnings(&v).iter().any(|w| w.contains("/run/nuts-cpp.lock is there, but no NUTS process is running")), "{:?}", warnings(&v));
+    // nuts-helper idle (a D-Bus service), no lock: nothing.
+    let v = dump_with(|t| { t.file("/proc/900/cmdline", HELPER); });
+    assert_eq!(crate::nitrux::refusal(&v), None);
+    assert!(arr(&v, &["boot", "nitrux", "nuts"]).is_empty());
+    // An overlayroot-chroot session, or xfsdump writing NUTS's backup: warnings.
+    let v = dump_with(|t| {
+        t.file("/proc/950/cmdline", "/bin/sh\0/usr/sbin/overlayroot-chroot\0")
+            .file("/proc/951/cmdline", "/usr/sbin/xfsdump\0-l\0000\0");
+    });
+    assert_eq!(crate::nitrux::refusal(&v), None);
+    let w = warnings(&v);
+    assert!(w.iter().any(|w| w.contains("overlayroot-chroot is running (pid 950)")), "{w:?}");
+    assert!(w.iter().any(|w| w.contains("xfsdump is running (pid 951)")), "{w:?}");
+    // NUTS's agent's mounts of NX_HOME and NX_VAR_LIB inside the real root,
+    // left after an update: not read twice, nor restored into the XFS.
+    let v = dump_with(|t| {
+        t.file(
+            "/proc/self/mountinfo",
+            format!(
+                "{}45 27 254:1 / /media/root-ro/home rw,relatime - f2fs /dev/mapper/luks-{HOME_LUKS} {F2FS_OPTS}\n46 27 254:2 / /media/root-ro/var/lib rw,relatime - f2fs /dev/mapper/luks-{VARLIB_LUKS} {F2FS_OPTS}\n",
+                mountinfo()
+            ),
+        );
+    });
+    assert_eq!(crate::nitrux::refusal(&v), None);
+    assert_eq!(paths(&v), ["/", "/boot/efi", "/home", "/var/lib"]);
+    assert!(plan(&v, &[]).problems.is_empty());
+    // Another filesystem mounted there: refused.
+    refused(
+        &dump_with(|t| {
+            t.file("/proc/self/mountinfo", format!("{}45 27 259:2 / /media/root-ro/mnt rw,relatime - ext4 /dev/nvme0n1p2 rw\n", mountinfo()));
+        }),
+        "/media/root-ro/mnt (nvme0n1p2) is mounted inside the real root",
     );
     // Another overlay, or none on the kernel line.
     refused(
@@ -543,17 +591,62 @@ fn nitrux_plan_refusals() {
     }
     let b = plan(&w, &[]);
     assert!(b.problems.iter().any(|p| p.starts_with("Nitrux: the dump has nothing of its layout")), "{:?}", b.problems);
+    // No GRUB on the ESP: told before anything is erased.
+    let v = dump_with(|t| {
+        std::fs::remove_file(t.p("/boot/efi/EFI/Nitrux/grubx64.efi")).unwrap();
+    });
+    assert_eq!(v.at(&["boot", "nitrux", "grub_efi"]).and_then(Value::as_bool), Some(false));
+    let b = plan(&v, &[]);
+    assert!(b.problems.iter().any(|p| p.starts_with("Nitrux: the dump found no GRUB at /boot/efi/EFI/Nitrux/grubx64.efi")), "{:?}", b.problems);
 }
 
-/// Runs the boot stage's check on T, with D: its exit status and stderr.
-fn check(t: &Tree, d: &Value) -> (bool, String) {
-    let script = crate::load::nitrux::check_script(&t.root().to_string_lossy(), d);
-    let o = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
+/// What the restored tree has mounted: (path under it, UUID, label).
+type Mounted<'a> = &'a [(&'a str, &'a str, &'a str)];
+
+/// The restored filesystems as load mounts them.
+const MOUNTED: Mounted<'static> = &[
+    ("/", ROOT_XFS, "NX_ROOT"),
+    ("/home", HOME_F2FS, "NX_HOME"),
+    ("/var/lib", VARLIB_F2FS, "NX_VAR_LIB"),
+];
+
+/// Runs the boot stage's check on T, with D, findmnt answering for M (a
+/// stand-in first on PATH): its exit status and stderr.
+fn check_with(t: &Tree, d: &Value, m: Mounted<'_>) -> (bool, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::fs::canonicalize(t.root()).unwrap();
+    let r = root.to_string_lossy();
+    let bin = Tree::new("nitrux-findmnt");
+    let table: String = m
+        .iter()
+        .map(|(p, u, l)| format!("{r}{}\t{u}\t{l}\n", p.trim_end_matches('/')))
+        .collect();
+    bin.file("/table", table).file(
+        "/findmnt",
+        "#!/bin/sh\nf=; m=; while [ $# -gt 0 ]; do case $1 in -o) f=$2; shift ;; -M) m=$2; shift ;; esac; shift; done\nawk -F '\\t' -v m=\"$m\" -v f=\"$f\" '$1 == m { print (f == \"UUID\" ? $2 : $3); x = 1 } END { exit !x }' \"$(dirname \"$0\")/table\"\n",
+    );
+    std::fs::set_permissions(bin.p("/findmnt"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = crate::load::nitrux::check_script(&r, d);
+    let path = format!("{}:{}", bin.root().to_string_lossy(), std::env::var("PATH").unwrap_or_default());
+    let o = std::process::Command::new("sh").args(["-c", &script]).env("PATH", path).output().unwrap();
     (o.status.success(), String::from_utf8_lossy(&o.stderr).into_owned())
 }
 
+fn check(t: &Tree, d: &Value) -> (bool, String) {
+    check_with(t, d, MOUNTED)
+}
+
+/// os-prober's entry for a Debian on another disk (30_os-prober), and a
+/// 40_custom one with a quoted path under `($root)`.
+fn others() -> String {
+    format!(
+        "menuentry 'Debian GNU/Linux 13 (trixie) (on /dev/sda2)' --class debian $menuentry_id_option 'osprober-gnulinux-simple-1111' {{\n\tinsmod part_gpt\n\tinsmod ext2\n\tsearch --no-floppy --fs-uuid --set=root 1111-2222\n\tlinux /boot/vmlinuz-6.12.48+deb13-amd64 root=UUID=1111-2222 ro quiet\n\tinitrd /boot/initrd.img-6.12.48+deb13-amd64\n}}\nmenuentry 'Custom' {{\n\tlinux \"($root)/boot/vmlinuz-{KV}\" root=UUID={ROOT_XFS} quiet\n\tinitrd '($root)/boot/initrd.img-{KV}'\n}}\n"
+    )
+}
+
 /// The boot stage's check on a restored tree: whole, then with each thing
-/// the start needs missing; another filesystem's search is a warning.
+/// the start needs missing; another system's entries and files are only
+/// warnings.
 #[test]
 fn nitrux_check_script() {
     let v = nitrux_dump();
@@ -568,9 +661,19 @@ fn nitrux_check_script() {
     };
     let t = restored();
     assert_eq!(check(&t, d), (true, String::new()));
-    t.file("/boot/grub/grub.cfg", format!("{}menuentry 'Other' {{\n\tsearch --no-floppy --fs-uuid --set=root 1111-2222\n\tlinux /boot/vmlinuz-{KV} root=UUID=1111-2222\n}}\n", grub_cfg()));
+    // Another system's entries (os-prober's, with files on its own disk),
+    // and a custom one under ($root), quoted: warnings only.
+    t.file("/boot/grub/grub.cfg", format!("{}{}", grub_cfg(), others()));
     let (ok, err) = check(&t, d);
-    assert!(ok && err.contains("Nitrux: warning: grub.cfg searches for the filesystem 1111-2222"), "{err}");
+    assert!(ok, "{err}");
+    assert!(err.contains("Nitrux: warning: grub.cfg searches for the filesystem 1111-2222"), "{err}");
+    assert!(err.contains("Nitrux: warning: grub.cfg: another system's linux /boot/vmlinuz-6.12.48+deb13-amd64 isn't on the restored /"), "{err}");
+    assert!(err.contains("Nitrux: warning: grub.cfg: another system's initrd /boot/initrd.img-6.12.48+deb13-amd64 isn't on the restored /"), "{err}");
+    assert_eq!(err.lines().count(), 3, "{err}");
+    // ... and the custom entry's files are checked as Nitrux's own.
+    std::fs::remove_file(t.p(&format!("/boot/initrd.img-{KV}"))).unwrap();
+    let (ok, err) = check(&t, d);
+    assert!(!ok && err.contains(&format!("grub.cfg: initrd /boot/initrd.img-{KV} isn't on the restored /")), "{err}");
     for (edit, want) in [
         (format!("/boot/vmlinuz-{KV}"), format!("grub.cfg: linux /boot/vmlinuz-{KV} isn't on the restored /")),
         (format!("/boot/initrd.img-{KV}"), format!("grub.cfg: initrd /boot/initrd.img-{KV} isn't on the restored /")),
@@ -583,9 +686,17 @@ fn nitrux_check_script() {
         assert!(!ok && err.contains(&want), "{edit}: {err}");
         assert!(err.trim_end().ends_with("of the things its start needs aren't in the restored tree"), "{err}");
     }
+    let no_main = "grub.cfg has no entry as 10_linux writes it";
+    let mapper = format!("root=/dev/mapper/luks-{ROOT_LUKS}");
     for (cfg, want) in [
-        (grub_cfg().replace(&format!("root=UUID={ROOT_XFS}"), "root=UUID=0000"), "grub.cfg has no entry that starts the root filesystem"),
-        (grub_cfg().replace(&format!("cryptomount -u {ROOT_LUKS}"), "cryptomount -u 0000"), "grub.cfg opens no LUKS container"),
+        // No entry by the root's UUID: the Xe entry has one, but opens nothing.
+        (grub_cfg().replace(&format!("linux\t/boot/vmlinuz-{KV} root=UUID={ROOT_XFS}"), &format!("linux\t/boot/vmlinuz-{KV} root=UUID=0000")), no_main),
+        // The entries open another container: the font block's alone doesn't count.
+        (grub_cfg().replace(&format!("\tcryptomount -u {ROOT_LUKS}"), "\tcryptomount -u 0000"), no_main),
+        // The last root= (the booted one) another container's.
+        (grub_cfg().replace(&mapper, "root=/dev/mapper/luks-0000"), "its last root= (the one initramfs-tools takes) is '/dev/mapper/luks-0000'"),
+        // The mapper last, but no cryptdevice= of the container.
+        (grub_cfg().replace(&format!("cryptdevice=UUID={ROOT_LUKS}:"), "cryptdevice=UUID=0000:"), no_main),
     ] {
         let t = restored();
         t.file("/boot/grub/grub.cfg", cfg);
@@ -594,6 +705,16 @@ fn nitrux_check_script() {
     }
     // GRUB's own form: the UUID without its dashes.
     let t = restored();
-    t.file("/boot/grub/grub.cfg", grub_cfg().replace(&format!("cryptomount -u {ROOT_LUKS}"), &format!("cryptomount -u {}", ROOT_LUKS.replace('-', ""))));
+    t.file("/boot/grub/grub.cfg", grub_cfg().replace(&format!("\tcryptomount -u {ROOT_LUKS}"), &format!("\tcryptomount -u {}", ROOT_LUKS.replace('-', ""))));
     assert_eq!(check(&t, d), (true, String::new()));
+    // The mounts: one missing, another filesystem, another label.
+    let t = restored();
+    for (m, want) in [
+        (&MOUNTED[..2], "nothing is mounted at /var/lib in the restored tree"),
+        (&[MOUNTED[0], ("/home", VARLIB_F2FS, "NX_HOME"), MOUNTED[2]][..], &*format!("the filesystem at /home is {VARLIB_F2FS}, not {HOME_F2FS}")),
+        (&[("/", ROOT_XFS, "root"), MOUNTED[1], MOUNTED[2]][..], "the filesystem at / is labelled 'root', not 'NX_ROOT'"),
+    ] {
+        let (ok, err) = check_with(&t, d, m);
+        assert!(!ok && err.contains(want), "{want}: {err}");
+    }
 }

@@ -931,30 +931,52 @@ grub.cfg and NVRAM entry).
   `overlayroot`. Booted with `overlayroot=disabled` (or no overlay at `/`)
   it is `plain`, read as any system; opened by `source open`, `offline`.
   An overlay `/` that isn't overlayroot's tmpfs over `/media/root-ro` is
-  refused.
+  refused. The kernel line is the whole of overlayroot's configuration:
+  Nitrux's fork of the init-bottom script reads a builtin empty value and
+  then `/proc/cmdline`, no `/etc/overlayroot.conf`.
 - **The tree:** `backup_sources` is `/` (read from `/media/root-ro`, its
   `from`; its note says the merged `/` and the tmpfs upper are never read
   and this boot's unsaved changes aren't in the backup, Decision 4),
   `/boot/efi`, `/home`, `/var/lib`. mountbinds' `/Users` and `/System/*`
   are dropped (a bind of a filesystem outside those four is refused: the
   generic code took `/Users`, a bind of `/home` with root `/`, for a source
-  of its own). Each of the four missing is a refusal, and so is a `/` that
-  isn't XFS. `/home/.nuts` is in `/home` and kept whole (Decision 3).
+  of its own). Under overlayroot, a mount inside the real root
+  (`/media/root-ro/...`) of one of the four is dropped too: NUTS's agent
+  mounts NX_HOME and NX_VAR_LIB at `/media/root-ro/home` and `/var/lib` in
+  overlayroot-chroot and may leave them, and the generic code would read
+  them a second time and restore them into the XFS's own empty
+  directories; one of another filesystem is refused. Each of the four
+  missing is a refusal, and so is a `/` that isn't XFS. `/home/.nuts` is in `/home` and kept whole (Decision 3).
 - **fstab, crypttab, `/etc/conf.d/dmcrypt`** are read from
   `/media/root-ro/etc/` under overlayroot (`nitrux::real_path`, three
   one-line hunks in report.rs), so `storage.fstab` is the installer's.
-- **NUTS:** `/run/nuts-cpp.lock` or `/var/run/nuts-cpp.lock` present, or a
-  `nuts-agent` process, is a refusal (nuts-cpp's `applyUpdate` holds the
-  lock from start to end on every path out; `/run` is a tmpfs, so a crash
-  leaves it only until the next start). `/run/nuts-cpp-pending-reboot` is a
-  warning. Only live, not on `source open`.
+- **NUTS** (nuts-cpp a96f222d, read for the review): `applyUpdate` runs
+  only in `nuts-helper` (the D-Bus service
+  `/usr/lib/x86_64-linux-gnu/libexec/nuts-helper`, ISO squashfs). It
+  creates `/var/run/nuts-cpp.lock` (`/run`; an empty file, no pid) first
+  and removes it on every return of the function, failure or success; only
+  `nuts-agent` (argv[0] `/usr/sbin/nuts-agent`, run as
+  `overlayroot-chroot /usr/sbin/nuts-agent /run/nuts-agent-params.ini`, so
+  under a shell whose argv[1] is overlayroot-chroot) writes the real root
+  and `/var/lib`. The helper's signal handler doesn't remove the lock, so a
+  helper killed part-way leaves it until the next start (NUTS itself then
+  refuses to run). So: a running `nuts-agent` is a refusal; the lock with
+  `nuts-helper` or `overlayroot-chroot` alive is a refusal; the lock with
+  neither alive is stale and only a warning (nothing can be writing, and a
+  refusal would block every dump until a restart). An idle `nuts-helper`
+  without the lock is nothing. Warnings, not refusals: an
+  `overlayroot-chroot` session without the lock (the real root writable),
+  a running `xfsdump` (the helper's backup step before `applyUpdate`,
+  writing under `/home/.nuts`, which the lock doesn't cover: the backup
+  could hold that dump half-written), and
+  `/run/nuts-cpp-pending-reboot`. Only live, not on `source open`.
 - **No dpkg database** (undebianize): `boot.packages` is empty and nothing
   is said of it; no dump or load code takes an empty package list for
   damage (`boot::installed_packages` falls through; reformat's package use
   isn't reached, `--reformat` is refused for Nitrux).
 - **`boot.nitrux`:** `mode`, `overlayroot` (the kernel line's value),
   `lower`, `root_uuid`, `root_label`, `root_luks_uuid`, `home_uuid`,
-  `var_lib_uuid`, `esp_uuid`, `grub_efi` (`EFI/Nitrux/grubx64.efi` on the
+  `var_lib_uuid`, `home_label`, `var_lib_label`, `esp_uuid`, `grub_efi` (`EFI/Nitrux/grubx64.efi` on the
   ESP), `nuts` (what of NUTS was seen) and `refusals`.
 - A warning when the LUKS2 headers aren't kept (`--keep-luks-header`),
   as for deepin: load then makes each container anew with the same UUID,
@@ -975,19 +997,37 @@ grub.cfg and NVRAM entry).
   `/crypto_keyfile.bin` gets its keyslot in each container load made anew
   (`restored_key_files`: `cryptsetup luksAddKey` from the rescue system,
   then the temporary key removed; nothing with kept headers). A check
-  script (`check_script`, warns) fails the stage when: `/`, `/home`,
-  `/var/lib` don't have the dump's UUIDs; `grub.cfg` is missing, has no
-  `linux` line with `root=UUID=<root>`, or (encrypted root) no `cryptomount
-  -u` of the root's container (dashed or GRUB's dashless form); a `linux`
-  or `initrd` path of any entry isn't a non-empty file on the restored `/`;
-  `EFI/Nitrux/grubx64.efi` isn't on the ESP. A `search --fs-uuid` for
-  a filesystem other than the root or the ESP is a warning. Then the
+  script (`check_script`, warns) fails the stage when:
+  - nothing is mounted at `/`, `/home` or `/var/lib` in the target, or
+    the filesystem there hasn't the dump's UUID or label (NUTS finds
+    NX_ROOT, NX_HOME and NX_VAR_LIB by label, the rescue entry NX_ROOT);
+  - `grub.cfg` is missing, or has no entry as 10_linux writes it: inside
+    the entry a `cryptomount -u` of the root's container (dashed or
+    GRUB's dashless form; the one before every entry, the font block's,
+    doesn't count), and a `linux` line with `root=UUID=<root>` whose
+    **last** `root=` is that or `/dev/mapper/luks-<container>` with
+    `cryptdevice=UUID=<container>:` beside it. The booted root is the last
+    `root=` (initramfs-tools' init takes the last), and on run 7 that is
+    the mapper, after 10_linux's own `root=UUID=`. The Intel Xe entry
+    (`root=UUID=` but no `cryptomount`) doesn't count. Unencrypted: an
+    entry with `root=UUID=<root>`.
+  - an entry that starts this system (its `linux` line names the root by
+    UUID, label or container mapper, or it `search`es for the root's UUID
+    or label) has another last `root=`, or a kernel or initramfs that isn't
+    a non-empty file on the restored `/` (`($root)/...` and quoted paths
+    are read as on `/`; another device's or one with a variable is only
+    warned of);
+  - `EFI/Nitrux/grubx64.efi` isn't on the ESP.
+  Another system's entries (os-prober's: Nitrux ships
+  `GRUB_DISABLE_OS_PROBER=false`; 40_custom's) are warnings only: their
+  missing files, their `search` for another filesystem. Then the
   source's NVRAM entry (`Nitrux`, `\EFI\Nitrux\grubx64.efi`, unless
   `--no-nvram`), the log to `/var/log/bko-holt`, and the common tail.
 - **Refused in the plan:** the dump's refusals, BIOS boot, `--new-uuids`
   (Decision 5), a dump without `boot.nitrux`, fstab's `/`, `/home`,
-  `/var/lib` on a filesystem whose UUID isn't the one in `boot.nitrux`, and
-  any of the four missing from `backup_sources`.
+  `/var/lib` on a filesystem whose UUID isn't the one in `boot.nitrux`,
+  any of the four missing from `backup_sources`, and a dump that found no
+  `EFI/Nitrux/grubx64.efi` on the ESP (load installs no GRUB).
 
 ### Shared files changed (each a small hunk)
 
@@ -1005,6 +1045,35 @@ grub.cfg and NVRAM entry).
   (fit tests over every dump).
 - `holt/README.md`: Nitrux 7 in the list of supported systems (its test
   holds the list to `SUPPORTED`).
+
+### Review findings, fixed (adversarial review of f3f285c4)
+
+1. The check required every grub.cfg entry's kernel and initramfs on the
+   restored `/`. A multi-boot Nitrux (os-prober on) has entries whose files
+   are on another disk; the check failed, the NVRAM entry was never made,
+   and with no fallback loader the disk wouldn't boot. Now only Nitrux's
+   own entries' files are required; others' are warnings (a scenario test
+   with os-prober's entry, and a 40_custom one with quoted `($root)`
+   paths). The earlier test's "Other" entry used Nitrux's own kernel path,
+   which hid it.
+2. Under overlayroot, a mount inside `/media/root-ro/` (NUTS's agent's
+   NX_HOME and NX_VAR_LIB) stayed a source of its own: `/home` read twice,
+   restored into the XFS. Now dropped when it is one of the four
+   filesystems, refused otherwise (scenario test).
+3. `root_label` was recorded but not checked: the check compares the
+   labels of `/`, `/home`, `/var/lib` (`home_label`, `var_lib_label` added
+   to `boot.nitrux`).
+4. `grub_efi=false` failed only late in the boot stage: now a plan problem.
+5. The `root=UUID=` and `cryptomount` checks were met by the Xe entry or
+   the font block alone: now required in one entry, with the last
+   `root=` and `cryptdevice=` checked (above).
+6. An empty `findmnt` answer was skipped: now "nothing is mounted at ...",
+   a failure (tested with a findmnt stand-in).
+7. `overlayroot=` only from the kernel line: checked against the fork's
+   init-bottom script, which reads no config file (above); nothing to change.
+8. NUTS: checked against nuts-cpp's source (above). A lock with no NUTS
+   process alive is now a warning, not a refusal; `xfsdump` and an
+   `overlayroot-chroot` session are warnings.
 
 ### Restore output
 
@@ -1032,14 +1101,19 @@ not changed here:
 `holt/src/nitrux.rs` (kernel line, which root, binds), `osrel::tests::nitrux`,
 and six scenario tests: the dump's tree and records (and the real root's
 crypttab read when the merged one differs), the refusals (lock by both
-paths, nuts-agent, another overlay, no `overlayroot=`, `/var/lib`
-unmounted; pending reboot only warns), overlayroot=disabled, the plan
+paths with nuts-helper or overlayroot-chroot alive, nuts-agent, another
+overlay, no `overlayroot=`, `/var/lib` unmounted, another filesystem inside
+`/media/root-ro`; a stale lock, an overlayroot-chroot session, xfsdump and
+a pending reboot only warn; NUTS's agent's mounts dropped), overlayroot=disabled, the plan
 (LUKS UUIDs, mkfs lines, mounts, a boot stage with no chroot or
 regeneration, the key file's keyslots, the NVRAM entry, `--no-nvram`), the
 plan's refusals (`--new-uuids`, no `boot.nitrux`), and the check script
-run on restored trees (whole; each of kernel, initramfs, GRUB, grub.cfg
-missing; another root UUID; another container; GRUB's dashless UUID;
-a foreign `search` only warns). Not tested: `source open` of a Nitrux
+run on restored trees with a findmnt stand-in (whole; each of kernel,
+initramfs, GRUB, grub.cfg missing; no 10_linux entry by the root's UUID;
+the entries opening another container; another last `root=`; no
+`cryptdevice=`; GRUB's dashless UUID; `/var/lib` unmounted, another
+filesystem at `/home`, another label at `/`; os-prober's and a 40_custom
+entry: warnings, the custom entry's files still required). Not tested: `source open` of a Nitrux
 disk (mode `offline`), and a plain (unencrypted) install.
 
 Results: `testvm/holt-warm test osnitrux` (chopin, Rust 1.94.1), every

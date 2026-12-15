@@ -260,6 +260,38 @@ def drop_removable(d):
                     f.pop("same_as")
 
 
+def floppy_one_side(src, dst):
+    """An empty floppy drive (fdN: QEMU's i440fx floppy controller) in one
+    dump's storage.other_devices and not the other's, left out of that dump,
+    with a note; None when there is none. Whether the guest's floppy module
+    gets the controller is a race at boot: udev loads parport_pc at the same
+    time, and its Super-I/O probe holds 0x3f0-0x3f2 for a moment, so floppy's
+    request_region(0x3f2) can fail ("floppy0: Floppy io-port 0x03f2 in use")
+    and no fd0 appears (t2h-20261214T1638-d6b1 pclinuxos-bios+reformat-ext4's
+    source boot; 2 of the guest's 5 logged boots). Nothing a restore writes
+    makes a floppy drive. A floppy in both dumps is compared; one that holds
+    anything (content, partitions, a mount, a holder) is never left out."""
+    def floppies(d):
+        devs = (d.get("storage") or {}).get("other_devices")
+        return devs if isinstance(devs, list) else []
+
+    def empty_floppy(e):
+        return (isinstance(e, dict) and e.get("kind") == "floppy" and re.fullmatch(r"fd\d+", str(e.get("name")))
+                and e.get("content") is None and not e.get("partitions") and not e.get("mounted_at") and not e.get("holders"))
+
+    notes = []
+    for d, o, side in ((src, dst, "the source"), (dst, src, "the restored system")):
+        others = {e.get("name") for e in floppies(o) if isinstance(e, dict)}
+        gone = [e for e in floppies(d) if empty_floppy(e) and e.get("name") not in others]
+        if gone:
+            d["storage"]["other_devices"] = [e for e in floppies(d) if not any(e is g for g in gone)]
+            notes.append(f"{', '.join(e['name'] for e in gone)} on {side} only")
+    if not notes:
+        return None
+    return ("an empty floppy drive one boot's floppy module didn't get (its request for the controller's ports races "
+            "parport_pc's Super-I/O probe), left out: " + "; ".join(notes))
+
+
 # --disk-ports: a by-path link's leading PCI address, and what follows it.
 BY_PATH_PCI = re.compile(r"^/dev/disk/by-path/((?:virtio-)?pci-)([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])((?:-.*)?)$")
 
@@ -830,6 +862,42 @@ def gnomeos_swap_why(k, a, b):
         return None
     return ("GNOME OS remakes its swap file at every boot, sized from that boot's RAM (/swap/default-swap on a loop device: "
             "gnome-os.md, GN6), so its size is each boot's own; judge.py fs holds the restored file to the source's bytes")
+
+
+# OpenRC's udev-trigger (Gentoo's; Artix carries it to dinit as
+# /usr/lib/dinit/udev-trigger) writes /run/udev/rules.d/61-dev-root-link.rules
+# at each boot, a SYMLINK+="root" for the device / is on, after udevd has
+# started, and then runs `udevadm trigger` with no `udevadm control --reload`.
+# udevd (systemd 262's udev-manager.c, manager_reload) looks for changed rules
+# at most every 3 s, when it starts on queued events: an event that reached it
+# less than 3 s before the file was written leaves the trigger's events on
+# the old rules, and that boot has no /dev/root.  HoltTest2 artix-dinit
+# t2h-20261214T1426-4f5b clementi: the source's boot had it, the restored
+# boot (the same files: fsmeta 0 differences) lacked it; both boots of the
+# cell's two earlier runs had it.  load writes nothing under /run, and what
+# / is mounted from is compared in storage.mounts.
+DEV_ROOT_LINKS = re.compile(r"^(storage\..+)\.links\.\d+$")
+
+
+def dev_root_link_why(k, a, b):
+    """The dumps' form: why field K of the flattened dumps A (source) and B
+    (restored) may differ, when it is a links entry of the device mounted at
+    / in both and the two link lists differ by /dev/root alone, which one
+    boot's udev made and the other's didn't (DEV_ROOT_LINKS's comment); None
+    otherwise."""
+    m = DEV_ROOT_LINKS.match(k)
+    if not m:
+        return None
+    p = m.group(1)
+    if not all("/" in [v for x, v in d.items() if re.fullmatch(re.escape(p) + r"\.mounted_at\.\d+", x)] for d in (a, b)):
+        return None
+    la, lb = ([v for x, v in d.items() if re.fullmatch(re.escape(p) + r"\.links\.\d+", x)] for d in (a, b))
+    if ("/dev/root" in la) == ("/dev/root" in lb):
+        return None
+    if sorted(x for x in la if x != "/dev/root") != sorted(x for x in lb if x != "/dev/root"):
+        return None
+    return ("/dev/root is udev's link from a rule OpenRC's udev-trigger (Artix's dinit too) writes under /run at each boot, "
+            "racing udevd's 3-second rules check: one boot of the same files had it, the other didn't; nothing load restores")
 
 
 # A GNOME OS boot's state, as ht1.sh's GNOMEOS_STATE prints it: one "KEY
@@ -4493,6 +4561,9 @@ def main():
             drop_removable(d)
         if "--nvram-kept" in flags:
             nvram_kept(d)
+    fl = floppy_one_side(src, dst)
+    if fl:
+        print(fl)
     fb = fallback_boot(src, dst)
     if fb:
         print(fb)
@@ -4607,6 +4678,8 @@ def main():
             why = "a swap file's usable pages: about one fewer for each extent the restored file lies in (its blocks' layout, not restored)"
         if not why:
             why = gnomeos_swap_why(k, a, b)
+        if not why:
+            why = dev_root_link_why(k, a, b)
         if not why and k == "time.rtc_from" and (va, vb) == ("default", "/etc/adjtime") and a.get("time.rtc") == b.get("time.rtc") == "utc":
             why = ("the source was dumped running, before a first shutdown whose script's hwclock made /etc/adjtime (slackware15's); "
                    "the backup, read after it, holds the file (judge.py fs holds it to the source's); the clock stays UTC")

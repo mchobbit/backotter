@@ -3498,6 +3498,146 @@ fn a_zfs_dataset_below_an_fstab_mount_point_isnt_hidden_under_it() {
     );
 }
 
+/// `zfs_fake` with /home an ext4 of its own (vda4) and rpool/media at
+/// /home/media (and, with CHILD, rpool/media/sub at /home/media/sub).
+/// EXT4_DIR: the ext4 has a media directory; ROOT_DIR: the root's
+/// filesystem has home/media under /home (zfs mount made it there when the
+/// dataset was mounted before the ext4).
+fn zfs_media_order(ext4_dir: bool, root_dir: bool, child: bool) -> Fake {
+    let t = tree(&[n("/dev/vda", "disk", "")
+        .kid(n("/dev/vda1", "part", "vfat").uuid("EF"))
+        .kid(n("/dev/vda3", "part", "zfs_member"))
+        .kid(n("/dev/vda4", "part", "ext4").uuid("HOME"))]);
+    let mut rows = format!("rpool\toff\tnone\t-\tno\nrpool/ROOT/void\tnoauto\t{ALT}\tavailable\tyes\nrpool/ROOT/old\tnoauto\t{ALT}\tavailable\tno\nrpool/media\ton\t{ALT}/home/media\tavailable\tno\n");
+    if child {
+        rows.push_str(&format!("rpool/media/sub\ton\t{ALT}/home/media/sub\tavailable\tno\n"));
+    }
+    let mut f = zfs_fake("ONLINE")
+        .exact(&lsblk_key(&[]), Out::text(&t))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+        .text(
+            &["zfs", "list", "-r", "-H", "-o", "name,canmount,mountpoint,keystatus,mounted", "-t", "filesystem", "rpool"],
+            &rows,
+        )
+        .content("rpool/ROOT/void", &[("etc/fstab", "UUID=EF /boot/efi vfat defaults 0 0\nUUID=HOME /home ext4 defaults 0 2\n")])
+        .content("rpool/media", &[("film", ""), ("sub/.k", "")])
+        .content("rpool/media/sub", &[("s", "")])
+        .content("/dev/vda4", &[("m/x", "")]);
+    if ext4_dir {
+        f = f.content("/dev/vda4", &[("media/.k", "")]);
+    }
+    if root_dir {
+        f = f.content("rpool/ROOT/void", &[("home/media/.k", "")]);
+    }
+    f.zfs_mp
+        .insert("rpool/media".into(), format!("{ALT}/home/media"));
+    f.zfs_mp
+        .insert("rpool/media/sub".into(), format!("{ALT}/home/media/sub"));
+    let (argv, out) = lsblk_s("/dev/vda4", "/dev/vda");
+    let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let f = f.text(&a, &out);
+    clean_ext(f, &["/dev/vda4"])
+}
+
+/// Audit regression (open-4's fix): a dataset mounted before an ext4 at
+/// its parent, which has no directory for it, is hidden on the installed
+/// system.  It used to be opened (the dataset hidden); the path-order fix
+/// refused the whole open target_unsafe.  It is opened again, the dataset
+/// mounted first as there, with a note.
+#[test]
+fn a_dataset_the_fstab_parent_hides_is_mounted_first_with_a_note_not_refused() {
+    for child in [false, true] {
+        let f = zfs_media_order(false, true, child);
+        let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+        ok_or_show(c, &v, &f);
+        let mut want = vec![
+            ALT.to_string(),
+            format!("{ALT}/boot/efi"),
+            format!("{ALT}/home/media"),
+        ];
+        if child {
+            want.push(format!("{ALT}/home/media/sub"));
+        }
+        // /home last, over the dataset, as on the installed system (the
+        // fake's lookup goes by the longest mount point, not by order).
+        want.push(format!("{ALT}/home"));
+        assert_eq!(f.mounted(), want, "child {child}");
+        let doc: Vec<&str> = v
+            .get_arr("mounts")
+            .unwrap()
+            .iter()
+            .filter_map(|m| m.get_str("target"))
+            .collect();
+        assert_eq!(
+            doc,
+            want.iter()
+                .map(|t| t.strip_prefix(ALT).filter(|r| !r.is_empty()).unwrap_or("/"))
+                .collect::<Vec<_>>(),
+            "{}",
+            v.pretty()
+        );
+        let notes: Vec<String> = v
+            .get_arr("notes")
+            .unwrap()
+            .iter()
+            .map(Value::compact)
+            .filter(|n| n.contains("hidden"))
+            .collect();
+        assert_eq!(notes.len(), 1, "{}", v.pretty());
+        assert!(
+            notes[0].contains("WARNING") && notes[0].contains("rpool/media's") && notes[0].contains("/home"),
+            "{notes:?}"
+        );
+        let (c, _) = super::close(&f, STATE);
+        assert_eq!(c, 0);
+        all_closed(&f, &["/dev/vda"]);
+    }
+}
+
+/// Neither the ext4 nor the root's filesystem has the dataset's
+/// directory: refused, as before the path-order fix.
+#[test]
+fn a_dataset_with_no_directory_anywhere_is_still_refused() {
+    let f = zfs_media_order(false, false, false);
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    assert_ne!(c, 0);
+    assert_eq!(refusal(&v).0, "target_unsafe", "{}", v.pretty());
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
+}
+
+/// The ext4 has the dataset's directory (audit open-4): the dataset goes
+/// over it, and its child on it, with no note; neither is taken as hidden
+/// for the child's directory the ext4 hasn't.
+#[test]
+fn a_dataset_on_its_fstab_parent_and_its_child_arent_taken_as_hidden() {
+    for root_dir in [false, true] {
+        let f = zfs_media_order(true, root_dir, true);
+        let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+        ok_or_show(c, &v, &f);
+        assert_eq!(
+            f.mounted(),
+            [
+                ALT.to_string(),
+                format!("{ALT}/boot/efi"),
+                format!("{ALT}/home"),
+                format!("{ALT}/home/media"),
+                format!("{ALT}/home/media/sub"),
+            ]
+        );
+        assert!(f.lexists(&format!("{ALT}/home/media/film")));
+        assert!(
+            !v.get_arr("notes")
+                .unwrap()
+                .iter()
+                .any(|n| n.compact().contains("hidden")),
+            "{}",
+            v.pretty()
+        );
+    }
+}
+
 #[test]
 fn an_fstab_kernel_name_isnt_read_in_the_sticks_numbering_without_a_word() {
     // The installed system calls disk A sda and disk B sdb; the stick's

@@ -1522,7 +1522,11 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   btrfs and vfat, the types with a write-free read-only mount S1 proved)
   and the pools' datasets, in one list in path order, so that a parent
   is mounted first whichever kind each is (another boot environment's
-  children left out).  A dataset with mountpoint `legacy` that no fstab
+  children left out).  A dataset whose mount point the fstab
+  filesystem above it has no directory for is hidden by it on the
+  installed system (`zfs mount` made the directory below, so it was
+  mounted first): it is mounted before that line here too, with a note
+  (a WARNING when it holds files, which the backup then hasn't).  A dataset with mountpoint `legacy` that no fstab
   line mounts, or `none` (canmount on or noauto), is mounted read-only
   at the probe directory to look into: empty, a note; holding files,
   listed in `unmounted`; then unmounted.

@@ -81,6 +81,11 @@ pub struct Plan {
     /// The same aliases, each with where its subvolume is mounted
     /// (`alias_mounts`): the mount-point directories it shows bare.
     pub alias_mounts: Vec<(String, String)>,
+    /// Every mount point the backup read, this filesystem's and any
+    /// other's (`backup_mount_points`): where the backup holds what was
+    /// mounted there.  One below an alias is let through again after the
+    /// alias's exclusion (`globs`).
+    pub mount_points: Vec<String>,
     /// In the order they are made: each family's in its contents' (`gen`),
     /// which is the source's ID order but after a rollback, and the
     /// families interleaved by source ID, each after its base.
@@ -133,12 +138,14 @@ impl Plan {
     /// snapshot's directory (which stays, empty: the backup has it).  A
     /// glob excludes only what it matches, not what is below it: hence
     /// `/**`.  Each path is escaped (`glob_literal`), so that one holding a
-    /// glob metacharacter is matched as itself.
+    /// glob metacharacter is matched as itself.  A mount point below an
+    /// alias is let through again right after it (`alias_globs`): the
+    /// caller puts `**` first when `lets_through`.
     pub fn globs(&self) -> Vec<String> {
         let mut g: Vec<String> = self
             .aliases
             .iter()
-            .map(|a| format!("!{}/**", glob_literal(a)))
+            .flat_map(|a| alias_globs(a, &self.mount_points))
             .collect();
         g.extend(
             self.shared
@@ -162,6 +169,13 @@ impl Plan {
     /// (`/` for the root): each one directly on an aliased subvolume's mount
     /// (no other mount between) is one.  A glob without `!` means every
     /// path must be let through by one: the caller puts `**` first.
+    /// Whether `globs` lets a path through again (a glob without `!`).
+    pub fn lets_through(&self) -> bool {
+        self.aliases
+            .iter()
+            .any(|a| below_alias(a, &self.mount_points).next().is_some())
+    }
+
     pub fn alias_mount_point_globs(&self, mount_points: &[String]) -> Vec<String> {
         let mut out = BTreeSet::new();
         for (alias, at) in &self.alias_mounts {
@@ -207,6 +221,60 @@ pub(crate) fn glob_literal(path: &str) -> String {
     out
 }
 
+/// The mount points among MOUNT_POINTS strictly below the alias ALIAS:
+/// the backup holds there what was mounted there, another filesystem or
+/// another subvolume, not the aliased subvolume's files (audit meta-1).
+fn below_alias<'a>(alias: &'a str, mount_points: &'a [String]) -> impl Iterator<Item = &'a String> {
+    mount_points
+        .iter()
+        .filter(move |p| p.as_str() != alias && under_dir(p, alias))
+}
+
+/// The main restore's globs for the alias ALIAS: `!ALIAS/**`, then each
+/// mount point below it let through again, its node and all below it
+/// (rustic-bko's later glob wins; it restores the parents a path needs).
+/// A glob without `!` means every path must be let through by one: the
+/// caller puts `**` first.
+pub fn alias_globs(alias: &str, mount_points: &[String]) -> Vec<String> {
+    let mut g = vec![format!("!{}/**", glob_literal(alias))];
+    for p in below_alias(alias, mount_points) {
+        let p = glob_literal(p);
+        g.push(format!("{p}/**"));
+        g.push(p);
+    }
+    g
+}
+
+/// Every mount point the backup of the layout V read, as paths of the
+/// restored system: `storage.backup_sources`' paths, or without them (an
+/// older dump's, a layout given by hand) fstab's, but for swap, `noauto`
+/// and bind lines.  The backup holds what was mounted there, so no
+/// subvolume shows again at or below one (`covered`).
+pub(crate) fn backup_mount_points(v: &crate::json::Value) -> Vec<String> {
+    use crate::json::Value;
+    let s = |x: &Value, k: &str| x.get(k).and_then(Value::as_str).map(str::to_string);
+    let arr = |path: &[&str]| v.at(path).and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut out: BTreeSet<String> = arr(&["storage", "backup_sources"])
+        .iter()
+        .filter_map(|b| s(b, "path"))
+        .filter(|p| p.starts_with('/'))
+        .collect();
+    if out.is_empty() {
+        for e in arr(&["storage", "fstab"]) {
+            let o = s(&e, "options").unwrap_or_default();
+            if s(&e, "type").as_deref() == Some("swap")
+                || o.split(',').any(|x| matches!(x, "noauto" | "bind" | "rbind"))
+            {
+                continue;
+            }
+            if let Some(f) = s(&e, "file").filter(|f| f.starts_with('/')) {
+                out.insert(f);
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
 /// `inner` is `outer` or below it (`""` is the top level, above all).
 fn under(inner: &str, outer: &str) -> bool {
     outer.is_empty() || inner == outer || inner.starts_with(&format!("{outer}/"))
@@ -231,12 +299,15 @@ fn rest_of<'a>(p: &'a str, outer: &str) -> &'a str {
     }
 }
 
-/// Whether a mount other than `at` covers `path`, a path below `at`.
-fn covered(mounts: &[Mount], at: &str, path: &str) -> bool {
-    mounts.iter().any(|m| {
-        let t = m.target.as_str();
-        t != at && under_dir(t, at) && (path == t || under_dir(path, t))
-    })
+/// Whether a mount other than `at` covers `path`, a path below `at`: one of
+/// this filesystem's (`mounts`) or another mount point the backup read
+/// (`others`, `backup_mount_points`), whose files the backup holds there.
+fn covered(mounts: &[Mount], others: &[String], at: &str, path: &str) -> bool {
+    mounts
+        .iter()
+        .map(|m| m.target.as_str())
+        .chain(others.iter().map(String::as_str))
+        .any(|t| t != at && under_dir(t, at) && (path == t || under_dir(path, t)))
 }
 
 /// The directory `p` is `dir` or below it.
@@ -245,25 +316,30 @@ fn under_dir(p: &str, dir: &str) -> bool {
 }
 
 /// Where the backup holds the unmounted subvolume `path`: below the mount
-/// of its deepest mounted ancestor, unless a mount covers it.
-pub fn backup_path(mounts: &[Mount], path: &str) -> Option<String> {
+/// of its deepest mounted ancestor, unless a mount covers it (`others`:
+/// `covered`).
+pub fn backup_path(mounts: &[Mount], others: &[String], path: &str) -> Option<String> {
     let m = mounts
         .iter()
         .filter(|m| m.subvol != path && under(path, &m.subvol))
         .max_by_key(|m| (m.subvol.len(), std::cmp::Reverse(m.target.clone())))?;
     let b = join(&m.target, rest_of(path, &m.subvol));
-    (!covered(mounts, &m.target, &b)).then_some(b)
+    (!covered(mounts, others, &m.target, &b)).then_some(b)
 }
 
-/// Where a mounted subvolume shows up again, nested in another one mounted.
-pub fn aliases(mounts: &[Mount]) -> Vec<String> {
-    let out: BTreeSet<String> = alias_mounts(mounts).into_iter().map(|(a, _)| a).collect();
+/// Where a mounted subvolume shows up again, nested in another one mounted
+/// (`others`: `covered`).
+pub fn aliases(mounts: &[Mount], others: &[String]) -> Vec<String> {
+    let out: BTreeSet<String> = alias_mounts(mounts, others)
+        .into_iter()
+        .map(|(a, _)| a)
+        .collect();
     out.into_iter().collect()
 }
 
 /// `aliases`, each with the target of the mount of the subvolume it shows
 /// again, by alias (a subvolume mounted twice: its first target).
-pub fn alias_mounts(mounts: &[Mount]) -> Vec<(String, String)> {
+pub fn alias_mounts(mounts: &[Mount], others: &[String]) -> Vec<(String, String)> {
     let mut out: BTreeMap<String, String> = BTreeMap::new();
     for inner in mounts {
         for outer in mounts {
@@ -271,7 +347,7 @@ pub fn alias_mounts(mounts: &[Mount]) -> Vec<(String, String)> {
                 continue;
             }
             let a = join(&outer.target, rest_of(&inner.subvol, &outer.subvol));
-            if !covered(mounts, &outer.target, &a) {
+            if !covered(mounts, others, &outer.target, &a) {
                 out.entry(a).or_insert_with(|| inner.target.clone());
             }
         }
@@ -302,11 +378,26 @@ pub(crate) fn slot_child(path: &str) -> Option<(&str, &str)> {
 }
 
 /// The shared snapshots of a filesystem with these subvolumes and mounts,
-/// and the IDs everything gets.
+/// and the IDs everything gets, with no other mount point (tests).
+#[cfg(test)]
 pub fn plan(subs: &[Sub], mounts: &[Mount]) -> Plan {
+    plan_among(subs, mounts, &[])
+}
+
+/// The shared snapshots of a filesystem with these subvolumes and mounts,
+/// among every mount point the backup read (OTHERS, `backup_mount_points`:
+/// a path another filesystem covers holds its files, not a subvolume's),
+/// and the IDs everything gets.
+pub fn plan_among(subs: &[Sub], mounts: &[Mount], others: &[String]) -> Plan {
+    let mount_points: BTreeSet<String> = mounts
+        .iter()
+        .map(|m| m.target.clone())
+        .chain(others.iter().cloned())
+        .collect();
     let mut plan = Plan {
-        aliases: aliases(mounts),
-        alias_mounts: alias_mounts(mounts),
+        aliases: aliases(mounts, others),
+        alias_mounts: alias_mounts(mounts, others),
+        mount_points: mount_points.into_iter().collect(),
         ..Plan::default()
     };
     let mounted: BTreeSet<&str> = mounts.iter().map(|m| m.subvol.as_str()).collect();
@@ -340,7 +431,7 @@ pub fn plan(subs: &[Sub], mounts: &[Mount]) -> Plan {
     let cand_paths: BTreeSet<String> = cands.iter().map(|s| s.path.clone()).collect();
     let mut accepted: Vec<(String, Shared)> = Vec::new(); // (family, shared)
     for s in cands {
-        let Some(backup) = backup_path(mounts, &s.path) else {
+        let Some(backup) = backup_path(mounts, others, &s.path) else {
             continue;
         };
         // Subvolumes nested in it: a snapper slot's are its children (each
@@ -1105,17 +1196,17 @@ mod tests {
         // under it.
         let ms = vec![m("/", "@"), m("/home", "@home"), m("/mnt/top", "")];
         assert_eq!(
-            aliases(&ms),
+            aliases(&ms, &[]),
             vec!["/mnt/top/@".to_string(), "/mnt/top/@home".into()]
         );
         // Nested and mounted where it is: no alias.
-        assert!(aliases(&[m("/", "@"), m("/var", "@/var")]).is_empty());
+        assert!(aliases(&[m("/", "@"), m("/var", "@/var")], &[]).is_empty());
         assert_eq!(
-            backup_path(&[m("/", "@"), m("/var", "@/var")], "@/var/lib/x"),
+            backup_path(&[m("/", "@"), m("/var", "@/var")], &[], "@/var/lib/x"),
             Some("/var/lib/x".into())
         );
         assert_eq!(
-            backup_path(&[m("/", "@"), m("/var", "@/var")], "@other"),
+            backup_path(&[m("/", "@"), m("/var", "@/var")], &[], "@other"),
             None
         );
     }
@@ -1382,7 +1473,7 @@ mod tests {
     fn mutation_a_covered_subvolume_has_no_backup_path() {
         let ms = [m("/", "@"), m("/.snapshots", "@snaps")];
         for p in ["@/.snapshots", "@/.snapshots/1/snapshot"] {
-            assert_eq!(backup_path(&ms, p), None, "{p}");
+            assert_eq!(backup_path(&ms, &[], p), None, "{p}");
         }
         // A leftover of snapper's default layout under the covering mount:
         // not shared, whatever the backup has at that path.
@@ -1418,5 +1509,73 @@ mod tests {
         let s = p.get("@/.snapshots/2/snapshot").unwrap();
         let order: Vec<&str> = s.children.iter().map(|c| c.rest.as_str()).collect();
         assert_eq!(order, ["etc", "etc/inner"]);
+    }
+
+    /// Audit meta-1: a subvolume shows again where no mount of any
+    /// filesystem covers it.  The top level at /, `home` mounted at
+    /// /mnt/oldhome: /home is its alias, unless another filesystem was
+    /// mounted at /home (or above it, below /), where the backup holds that
+    /// one's files.  One mounted below the alias, or a subvolume of this
+    /// filesystem mounted there, is let through again after `!/home/**`.
+    #[test]
+    fn another_mount_on_or_below_an_alias() {
+        let subs = [sub("home", 256, "u256", None, false), sub("data", 257, "u257", None, false)];
+        let ms = [m("/", ""), m("/mnt/oldhome", "home")];
+        let others = |o: &[&str]| -> Vec<String> { o.iter().map(|x| x.to_string()).collect() };
+        // Nothing else: /home is the alias.
+        let p = plan_among(&subs, &ms, &[]);
+        assert_eq!(p.aliases, ["/home"]);
+        assert_eq!(p.globs(), ["!/home/**"]);
+        assert!(!p.lets_through());
+        // An ext4 at /home: no alias, nothing left out.
+        for o in [others(&["/", "/home", "/mnt/oldhome"]), others(&["/home"])] {
+            let p = plan_among(&subs, &ms, &o);
+            assert!(p.aliases.is_empty(), "{o:?}: {:?}", p.aliases);
+            assert!(p.globs().is_empty(), "{o:?}");
+        }
+        // Above it: the same.
+        assert!(aliases(&[m("/", ""), m("/mnt/oldhome", "srv/home")], &others(&["/srv"])).is_empty());
+        // Below it: the alias stays, the mount point is let through, the
+        // later glob winning.
+        let p = plan_among(&subs, &ms, &others(&["/home/data"]));
+        assert_eq!(p.aliases, ["/home"]);
+        assert_eq!(p.globs(), ["!/home/**", "/home/data/**", "/home/data"]);
+        assert!(p.lets_through());
+        // A subvolume of this filesystem mounted below the alias: the same.
+        let ms2 = [m("/", ""), m("/mnt/oldhome", "home"), m("/home/data", "data")];
+        let p = plan_among(&subs, &ms2, &[]);
+        assert_eq!(p.aliases, ["/data", "/home"]);
+        assert_eq!(
+            p.globs(),
+            ["!/data/**", "!/home/**", "/home/data/**", "/home/data"]
+        );
+        // A glob metacharacter is escaped in the let-through as well.
+        assert_eq!(
+            alias_globs("/home", &others(&["/home/a[1]", "/homes", "/home"])),
+            ["!/home/**", "/home/a\\[1\\]/**", "/home/a\\[1\\]"]
+        );
+        // A covered unmounted subvolume has no backup path.
+        assert_eq!(backup_path(&ms, &[], "srv/x"), Some("/srv/x".into()));
+        assert_eq!(backup_path(&ms, &others(&["/srv"]), "srv/x"), None);
+    }
+
+    /// The mount points the backup read: `storage.backup_sources`' paths,
+    /// else fstab's but for swap, noauto and bind lines.
+    #[test]
+    fn backup_mount_points_of_a_layout() {
+        let fstab = r#"[{"file": "/", "type": "btrfs", "options": "defaults"},
+            {"file": "/home", "type": "ext4", "options": "defaults"},
+            {"file": "none", "type": "swap", "options": "sw"},
+            {"file": "/swap", "type": "swap", "options": "sw"},
+            {"file": "/mnt/usb", "type": "ext4", "options": "noauto,user"},
+            {"file": "/srv/www", "type": "none", "options": "bind"},
+            {"file": "/srv/r", "type": "none", "options": "rw,rbind"}]"#;
+        let v = crate::json::parse(&format!(r#"{{"storage": {{"fstab": {fstab}}}}}"#)).unwrap();
+        assert_eq!(backup_mount_points(&v), ["/", "/home"]);
+        let v = crate::json::parse(&format!(
+            r#"{{"storage": {{"fstab": {fstab}, "backup_sources": [{{"path": "/", "from": "/"}}, {{"path": "/data", "from": "/data"}}]}}}}"#
+        ))
+        .unwrap();
+        assert_eq!(backup_mount_points(&v), ["/", "/data"]);
     }
 }

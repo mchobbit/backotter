@@ -3905,11 +3905,11 @@ fn timeshift_snapshots_are_told_apart() {
     };
     let ms = [m("/", "@"), m("/home", "@home")];
     assert_eq!(
-        timeshift_snapshot("timeshift-btrfs/snapshots/2026-11-14_10-00-01/@", &ms),
+        timeshift_snapshot("timeshift-btrfs/snapshots/2026-11-14_10-00-01/@", &ms, &[]),
         Some("2026-11-14_10-00-01")
     );
     assert_eq!(
-        timeshift_snapshot("timeshift-btrfs/snapshots/2026-11-14_10-00-01/@home", &ms),
+        timeshift_snapshot("timeshift-btrfs/snapshots/2026-11-14_10-00-01/@home", &ms, &[]),
         Some("2026-11-14_10-00-01")
     );
     for p in [
@@ -3920,16 +3920,16 @@ fn timeshift_snapshots_are_told_apart() {
         "@/timeshift-btrfs/snapshots/X/@",
         "@snapshots/1/snapshot",
     ] {
-        assert_eq!(timeshift_snapshot(p, &ms), None, "{p}");
+        assert_eq!(timeshift_snapshot(p, &ms, &[]), None, "{p}");
     }
     // Mounted, or in the backup through a mount of the top level: not left out.
     let p = "timeshift-btrfs/snapshots/X/@";
     assert_eq!(
-        timeshift_snapshot(p, &[m("/", "@"), m("/mnt/old", p)]),
+        timeshift_snapshot(p, &[m("/", "@"), m("/mnt/old", p)], &[]),
         None
     );
     assert_eq!(
-        timeshift_snapshot(p, &[m("/", "@"), m("/mnt/top", "")]),
+        timeshift_snapshot(p, &[m("/", "@"), m("/mnt/top", "")], &[]),
         None
     );
 }
@@ -10942,6 +10942,7 @@ fn a_disk_after_a_mirror_is_added_after_the_create() {
         text(b.stage(Stage::Assemble))
     );
 }
+
 /// cmds-3: a bigalloc ext4's mke2fs gets its cluster size (-C), and -g and
 /// -E resize= in clusters a group, as mke2fs counts them (a 512 MiB ext4
 /// made with -C 16384: 131072 blocks a group, 32768 clusters, 15 reserved
@@ -10999,4 +11000,51 @@ fn readback_holds_an_ext4_to_its_cluster_size() {
         "{d:?}"
     );
     assert!(crate::load::readback::differences("/dev/vdb1", &want, &want).is_empty());
+}
+
+/// Audit meta-1, the glob file itself: an ext4 mounted below the alias
+/// /home is let through again right after `!/home/**`, and since that is
+/// a glob without `!`, the file starts with `**` (else it would let
+/// through nothing else); with nothing below the alias the file is as it
+/// was, all exclusions.
+#[test]
+fn a_mount_below_an_alias_is_let_through_after_it() {
+    let fs = "b7b7b7b7-0000-4000-8000-000000000003";
+    let top_level_root = sample::bios_mbr()
+        .replace(
+            r#""subvolumes": [{"id": 256, "top_level": 5, "path": "<FS_TREE>/@rootfs", "readonly": false, "properties": {"compression": "zstd"}}],"#,
+            r#""subvolumes": [{"id": 256, "top_level": 5, "path": "<FS_TREE>/home", "readonly": false}],"#,
+        )
+        .replace(
+            &format!(r#"{{"spec": "UUID={fs}", "file": "/", "type": "btrfs", "options": "defaults,subvol=@rootfs", "freq": 0, "passno": 0, "resolves_to": "vda3"}},"#),
+            &format!(
+                r#"{{"spec": "UUID={fs}", "file": "/", "type": "btrfs", "options": "defaults", "freq": 0, "passno": 0, "resolves_to": "vda3"}},
+                   {{"spec": "UUID={fs}", "file": "/mnt/oldhome", "type": "btrfs", "options": "subvol=home", "freq": 0, "passno": 0, "resolves_to": "vda3"}},"#
+            ),
+        );
+    let glob_lines = |j: &str| -> Vec<String> {
+        let b = built_from(j, &["--repo", "/srv/repo", "--password-file", "/run/pw"]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let w = b
+            .stage(Stage::Restore)
+            .iter()
+            .find_map(|c| {
+                c.write
+                    .as_ref()
+                    .and(c.stdin.as_ref())
+                    .filter(|s| s.contains("!/home/**"))
+                    .cloned()
+            })
+            .expect("the glob file");
+        w.lines().map(str::to_string).collect()
+    };
+    let plain = glob_lines(&top_level_root);
+    assert!(plain.iter().all(|g| g.starts_with('!')), "{plain:?}");
+    let below = glob_lines(&top_level_root.replace(
+        r#""file": "/boot", "type": "ext4""#,
+        r#""file": "/home/data", "type": "ext4""#,
+    ));
+    assert_eq!(below[0], "**", "{below:?}");
+    let at = below.iter().position(|g| g == "!/home/**").unwrap();
+    assert_eq!(below[at + 1..at + 3], ["/home/data/**", "/home/data"], "{below:?}");
 }

@@ -639,7 +639,11 @@ impl Names<'_> {
 /// top level, mounted nowhere and in no backup path (shared.rs), so the
 /// backup has none of it.  Its NAME (Timeshift's date), or None.  Made, it
 /// would be an empty restore point: restoring it would empty `/`.
-fn timeshift_snapshot<'a>(path: &'a str, mounts: &[crate::load::shared::Mount]) -> Option<&'a str> {
+fn timeshift_snapshot<'a>(
+    path: &'a str,
+    mounts: &[crate::load::shared::Mount],
+    others: &[String],
+) -> Option<&'a str> {
     let (name, sub) = path
         .strip_prefix("timeshift-btrfs/snapshots/")?
         .split_once('/')?;
@@ -647,7 +651,7 @@ fn timeshift_snapshot<'a>(path: &'a str, mounts: &[crate::load::shared::Mount]) 
         return None;
     }
     let mounted = mounts.iter().any(|m| m.subvol == path);
-    (!mounted && crate::load::shared::backup_path(mounts, path).is_none()).then_some(name)
+    (!mounted && crate::load::shared::backup_path(mounts, others, path).is_none()).then_some(name)
 }
 
 pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
@@ -6260,6 +6264,10 @@ impl Builder<'_> {
             return;
         }
         let share = !self.opts.btrfs_copy;
+        // Every mount point the backup read: one of another filesystem at
+        // or above a path where a subvolume would show again means the
+        // backup holds that filesystem's files there, not an alias's.
+        let others = crate::load::shared::backup_mount_points(&self.layout.v);
         for fs in self.layout.arr(&["storage", "btrfs"]).to_vec() {
             let Some(uuid) = s(&fs, "uuid") else { continue };
             let strip = |p: &str| {
@@ -6357,7 +6365,8 @@ impl Builder<'_> {
             let ts: Vec<(String, String)> = subs
                 .iter()
                 .filter_map(|x| {
-                    timeshift_snapshot(&x.path, &mounts).map(|n| (x.path.clone(), n.to_string()))
+                    timeshift_snapshot(&x.path, &mounts, &others)
+                        .map(|n| (x.path.clone(), n.to_string()))
                 })
                 .collect();
             if !ts.is_empty() {
@@ -6379,7 +6388,7 @@ impl Builder<'_> {
                 self.timeshift
                     .insert(uuid.clone(), ts.into_iter().map(|(p, _)| p).collect());
             }
-            let mut plan = crate::load::shared::plan(&subs, &mounts);
+            let mut plan = crate::load::shared::plan_among(&subs, &mounts, &others);
             if share {
                 self.notes
                     .extend(plan.notes.iter().map(|n| format!("btrfs {uuid}: {n}")));
@@ -7285,6 +7294,15 @@ impl Builder<'_> {
             .flat_map(|p| p.alias_mount_point_globs(&mount_points))
             .collect();
         let alias_mps_any = !alias_mps.is_empty();
+        // Mount points below an alias let through again (Plan::globs), and
+        // --reformat's likewise: positive globs too (audit meta-1).
+        let mounts_let_through = self.btrfs.values().any(super::shared::Plan::lets_through)
+            || self
+                .layout
+                .arr(&["load_reformat", "restore_globs"])
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|g| !g.starts_with('!'));
         globs.extend(alias_mps);
         let pool_globs = self.left_out_pool_globs();
         let reformat_globs: Vec<String> = self
@@ -7359,7 +7377,7 @@ impl Builder<'_> {
         globs.splice(0..0, be_globs);
         // A glob without `!` lets only what some glob lets through: `**`
         // first, once (illumos' BE globs may have it already).
-        if alias_mps_any && globs.first().is_none_or(|g| g != "**") {
+        if (alias_mps_any || mounts_let_through) && globs.first().is_none_or(|g| g != "**") {
             globs.insert(0, "**".into());
         }
         let aliases = self.btrfs.values().any(|p| !p.aliases.is_empty());
@@ -7467,7 +7485,12 @@ impl Builder<'_> {
                 } else {
                     "left out of the restore: btrfs subvolumes mounted elsewhere, seen again (aliases), and the contents of the shared snapshots, made after it"
                 };
-                format!("{base}; and {bko_why}")
+                let below = if mounts_let_through {
+                    "; what is mounted below an alias (another filesystem, another subvolume) restored all the same, the backup holding it there"
+                } else {
+                    ""
+                };
+                format!("{base}{below}; and {bko_why}")
             };
             pre.push(
                 Cmd::write_file(&file, globs.iter().map(|g| format!("{g}\n")).collect()).why(why),

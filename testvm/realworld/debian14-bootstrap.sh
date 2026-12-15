@@ -75,7 +75,9 @@
 # rescue's OpenZFS is newer than forky's); /usr/sbin/policy-rc.d keeps
 # package scripts from starting services in the chroot (removed after); no
 # os-prober (d-i installs it, but here it would list the stick), no
-# installation-report or popularity-contest.
+# installation-report or popularity-contest; debootstrap runs with a wget
+# stand-in on its PATH (the rescue has no wget, which debootstrap demands
+# even for a file: mirror it copies with cp).
 
 set -euo pipefail
 USAGE="usage: debian14-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME"
@@ -303,6 +305,7 @@ on_disk() {
     [[ -n $d ]] || die "can't tell which disk holds $2 ($s)"
     while read -r t l; do
         if [[ $t == disk ]]; then [[ $l != "$DISK" ]] || die "$2 is on $DISK"; continue; fi
+        # shellcheck disable=SC2015  # die exits: no fall-through
         bf=$(losetup -nO BACK-FILE "$l" | sed 's/[[:space:]]*$//') && [[ $bf == /* ]] ||
             die "can't tell what file backs $l ($2)"
         bf=$(findmnt -nro SOURCE --target "$bf") || die "findmnt can't tell what holds $l's backing file ($2)"
@@ -402,6 +405,35 @@ fi
 DBS_SCRIPT=$DBS_DIR/scripts/$SUITE
 [[ -f $DBS_SCRIPT ]] || DBS_SCRIPT=$DBS_DIR/scripts/sid
 [[ -f $DBS_SCRIPT ]] || die "debootstrap has no script for $SUITE or sid"
+# debootstrap stops at once without a wget on PATH ("You must install wget
+# to download packages"), though with a file: mirror it copies the files
+# with cp and never runs wget (functions' just_get).  The rescue has no
+# wget: debootstrap alone gets $W/bin first on its PATH, where a stand-in
+# copies a file: URL to its -O and refuses any other (the base system
+# comes from the ISO, never the network).
+mkdir -p "$W/bin"
+cat >"$W/bin/wget" <<'EOF'
+#!/bin/sh
+# debian14-bootstrap.sh's wget for debootstrap with a file: mirror.
+out="" url=""
+while [ $# -gt 0 ]; do
+    case $1 in
+    -O|-U|--user-agent) [ $# -ge 2 ] || break; [ "$1" != -O ] || out=$2; shift 2 ;;
+    -O?*) out=${1#-O}; shift ;;
+    -*) shift ;;
+    *) url=$1; shift ;;
+    esac
+done
+case $url in
+    file://*/*) path=/${url#file://*/} ;;
+    file:/*) path=${url#file:} ;;
+    *) echo "wget (debian14-bootstrap's stand-in): refusing $url: the mirror is the ISO (file:)" >&2; exit 1 ;;
+esac
+[ -n "$out" ] || { echo "wget (debian14-bootstrap's stand-in): no -O for $url" >&2; exit 1; }
+[ -f "$path" ] || { echo "wget (debian14-bootstrap's stand-in): no $path" >&2; exit 8; }
+exec cp "$path" "$out"
+EOF
+chmod 755 "$W/bin/wget"
 
 # --- partman: erase, the table, LUKS2, the file systems ----------------------------------
 step "erasing $DISK ($SERIAL, $(lsblk -dno SIZE,MODEL "$DISK" | tr -s ' '))"
@@ -495,7 +527,7 @@ mkdir -p "$T/home"; mount -t btrfs "/dev/mapper/$HMAP" "$T/home"
 # debian-archive-keyring this installs.
 step "debootstrap $SUITE from the ISO ($(basename "$DBS_SCRIPT") script)"
 t0=$(date +%s)
-DEBOOTSTRAP_DIR=$DBS_DIR sh "$DBS" --no-check-gpg --components=main --arch=amd64 \
+PATH=$W/bin:$PATH DEBOOTSTRAP_DIR=$DBS_DIR sh "$DBS" --no-check-gpg --components=main --arch=amd64 \
     "$SUITE" "$T" "file://$W/iso" "$DBS_SCRIPT" >"$W/debootstrap.log" 2>&1 || {
     tail -n 30 "$W/debootstrap.log" >&2
     [[ ! -f $T/debootstrap/debootstrap.log ]] || tail -n 30 "$T/debootstrap/debootstrap.log" >&2
@@ -596,6 +628,7 @@ step "OpenZFS: zfs-dkms (its module for $kver), zfsutils-linux"
 apt_install apt-zfs.log zfs-dkms zfsutils-linux
 compgen -G "$T/usr/lib/modules/$kver/updates/dkms/zfs.ko*" >/dev/null ||
     { cat "$T"/var/lib/dkms/zfs/*/build/make.log 2>/dev/null | tail -n 30 >&2; die "zfs-dkms built no module for $kver"; }
+# shellcheck disable=SC2016  # dpkg-query's format, not the shell's
 TARGET_ZFS_V=$(in_root dpkg-query -W -f '${Version}' zfsutils-linux)
 TARGET_ZFS=$(zfs_xy "$TARGET_ZFS_V")
 [[ -n $TARGET_ZFS ]] || die "can't tell the target's OpenZFS version ($TARGET_ZFS_V)"
@@ -702,6 +735,7 @@ grep -E '^[[:space:]]*linux[[:space:]]' "$T/boot/grub/grub.cfg" | grep -qF "vmli
 step "tidying the build's own files"
 rm -f "$T/usr/sbin/policy-rc.d"
 in_root apt-get clean
+# shellcheck disable=SC2015  # die exits: no fall-through
 cmp -s "$KEYS/ssh_host_ed25519_key" "$T/etc/ssh/ssh_host_ed25519_key" &&
     cmp -s "$KEYS/ssh_host_ed25519_key.pub" "$T/etc/ssh/ssh_host_ed25519_key.pub" ||
     die "/etc/ssh/ssh_host_ed25519_key isn't the fixed host key any more"
@@ -727,6 +761,7 @@ find "$T/boot/efi" -type f | sed "s|^$T||" | sort
 in_root efibootmgr -v | grep -Ev '^ +(dp|data):' || true
 echo "os-release: $(grep -E '^(ID|VERSION_ID|VERSION_CODENAME|PRETTY_NAME)=' "$T/usr/lib/os-release" | paste -sd ' ' -)"
 grep -q '^VERSION_ID=' "$T/usr/lib/os-release" || echo "os-release: no VERSION_ID (testing)"
+# shellcheck disable=SC2016  # dpkg-query's format, not the shell's
 echo "kernel: $kver; $(in_root dpkg-query -W -f '${Package} ${Version}\n' zfs-dkms cryptsetup grub-efi-amd64 shim-signed | paste -sd ',' -)"
 for u in ssh avahi-daemon zfs-import-cache zfs-import-scan zfs-mount zfs.target networking; do
     echo "$u: $(in_root systemctl is-enabled "$u" 2>&1 || true)"

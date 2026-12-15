@@ -34,7 +34,8 @@ FAKES = {
     "bin/virt-fw-vars": r"""case $3 in
 --set-json) cp "$4" "$6"; cp "$4" "$STATE/vars.json" ;;
 --print) n=0; for d in ${PRINT:-ubuntu}; do
-    printf 'Boot%04d            : boot entry: title="x" devpath=Partition(nr=1)/FilePath(\\EFI\\%s\\shimx64.efi)\n' "$n" "$d"; n=$((n + 1)); done ;;
+    printf 'Boot%04d            : boot entry: title="x" devpath=Partition(nr=1)/FilePath(\\EFI\\%s\\shimx64.efi)\n' "$n" "$d"; n=$((n + 1)); done
+    [ -z "${NEXT:-}" ] || printf 'BootNext            : boot order: %s\n' "$NEXT" ;;
 esac""",
     "vm-mount": 'cp -R "$TREE/." "$2/"; touch "$2/.mounted"',
     "vm-umount": 'rm "$1/.mounted"; rm -rf "$STATE/result"; mkdir "$STATE/result"; cp -R "$1/." "$STATE/result/"; rm -rf "$1"; mkdir "$1"',
@@ -105,8 +106,8 @@ class Refusals(Fake):
             ((), "usage:"),
             (("--case", "nvram", "ubuntu24-ffb", self.base), "usage:"),
             (("--what", "x", "a", "b", "c"), "usage:"),
-            (("ubuntu24-ffb", self.base, self.out), "--case is nvram, fallback or other"),
-            (("--case", "both", "ubuntu24-ffb", self.base, self.out), "--case is nvram, fallback or other"),
+            (("ubuntu24-ffb", self.base, self.out), "--case is nvram, fallback, other or lost"),
+            (("--case", "both", "ubuntu24-ffb", self.base, self.out), "--case is nvram, fallback, other or lost"),
             (("--case", "nvram", "debian13-ffb", self.base, self.out), "NAME is ubuntu"),
             (("--case", "nvram", "ubuntu26-arm64", self.base, self.out), "NAME is ubuntu"),
             (("--case", "nvram", "ubuntu24-uefi", self.base, self.out), "NAME is the base guest's"),
@@ -183,13 +184,38 @@ class Made(Fake):
         self.assertTrue((self.out / "uefi-vars.fd").exists())
         # Debian's entry first, then Ubuntu's as shim's fallback makes it; both on the same partition.
         got = {v["name"]: v["data"] for v in json.loads((self.state / "vars.json").read_text())["variables"]}
-        self.assertEqual(set(got), {"Boot0000", "Boot0001", "BootOrder"})
+        self.assertEqual(set(got), {"Boot0000", "Boot0001", "BootOrder"})   # (no BootNext: lost's)
         self.assertEqual(got["BootOrder"], "00000100")
         ubuntu = next(e for e in json.loads(CORPUS.read_text())["boot"]["efi"]["entries"] if e["file"])["load_option_hex"]
         self.assertEqual(got["Boot0001"], ubuntu)
         # (The two names are as long as each other, so only they differ.)
         debian = bytes.fromhex(ubuntu).replace("Ubuntu".encode("utf-16-le"), "debian".encode("utf-16-le"))
         self.assertEqual(got["Boot0000"], debian.replace("ubuntu".encode("utf-16-le"), "debian".encode("utf-16-le")).hex())
+
+    def test_lost(self):
+        r = self.make("lost", PRINT="debian ubuntu", NEXT="0001")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        esp = self.esp()
+        # Debian's GRUB looks for a root on no disk here (Debian's, not in the backup); the rest is other's.
+        self.assertNotIn(ROOT_UUID, esp["debian/grub.cfg"])
+        self.assertIn("0deb1a00-0000-4000-8000-00000000d13b", esp["debian/grub.cfg"])
+        self.assertEqual(len(esp["debian/grub.cfg"]), len(STUB))
+        self.assertEqual((esp["ubuntu/shimx64.efi"], esp["ubuntu/grub.cfg"]), ("ushim", STUB))
+        self.assertEqual({k for k in esp if k.startswith("BOOT/")},
+                         {"BOOT/BOOTX64.EFI", "BOOT/grubx64.efi", "BOOT/mmx64.efi", "BOOT/fbx64.efi"})
+        self.assertEqual((self.out / "vm-run-options").read_text(), "--uefi --no-secure-boot --guest-vars uefi-vars.fd\n")
+        # other's two entries and BootOrder, and BootNext Ubuntu's: the source's boot starts it.
+        got = {v["name"]: v["data"] for v in json.loads((self.state / "vars.json").read_text())["variables"]}
+        self.assertEqual(set(got), {"Boot0000", "Boot0001", "BootOrder", "BootNext"})
+        self.assertEqual((got["BootOrder"], got["BootNext"]), ("00000100", "0100"))
+        ubuntu = next(e for e in json.loads(CORPUS.read_text())["boot"]["efi"]["entries"] if e["file"])["load_option_hex"]
+        self.assertEqual(got["Boot0001"], ubuntu)
+
+    def test_lost_needs_boot_next_in_the_store(self):
+        r = self.make("lost", PRINT="debian ubuntu")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("no BootNext 1", r.stderr)
+        self.assertEqual(list(self.out.parent.iterdir()), [])
 
     def test_other_needs_both_entries_in_the_store(self):
         r = self.make("other", PRINT="ubuntu")

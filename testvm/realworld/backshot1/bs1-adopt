@@ -189,10 +189,13 @@ if (. "$here/bs1-common" && is_puppy); then puppy=yes; fi
 # own is init, busybox's busybox: as before.  EasyOS's is busybox's, and
 # its services are rc.services': it runs every executable /etc/init.d/*
 # with start at boot (rc.shutdown with stop), with no runlevels, no
-# update-rc.d and no service: rc.services, never sysv.
+# update-rc.d and no service: rc.services, never sysv.  Obarun's 66 (0.9:
+# no longer on s6, docs/design/obarun.md): PID 1 is 66-scandir, started by
+# /sbin/init's `66 boot`; 66 with its own command, before s6's test.
 init_system() {
     local n=$1
     if [[ $n == init && -n ${2:-} ]]; then n=${2##*/}; n=${n% (deleted)}; fi
+    if [[ $n == 66-scandir ]] && command -v 66 >/dev/null; then echo 66; return; fi
     case $n in
     systemd | dinit | runit) echo "$n" ;;
     s6-svscan) echo s6 ;;
@@ -588,6 +591,12 @@ sysv_enable() {
     fi
 }
 
+# s66_status NAME: 66's Status line for NAME ("enabled, up (pid 767) since
+# 2s by boot", "enabled, done since 4s by boot"), its colours taken out.
+s66_status() {
+    66 status "$1" 2>/dev/null | awk '{ gsub(/\033\[[0-9;]*m/, "") } sub(/^Status *: */, "") { print; exit }'
+}
+
 start_service() {   # start_service NAME...: the first name this system knows
     local s rc i pid
     [[ $init != systemd ]] || systemctl daemon-reload
@@ -659,6 +668,21 @@ start_service() {   # start_service NAME...: the first name this system knows
             service "$s" restart || service "$s" start || continue
             return 0
             ;;
+        66)
+            # Obarun: a frontend in /etc/66/service (the local one, which
+            # wins) or /usr/share/66/service; sshd's is sshd-66serv's.  One
+            # that was up already is restarted, so that it takes what adopt
+            # changed (sshd: the fixed host key); up means 66 status says so.
+            [[ -e /etc/66/service/$s || -e /usr/share/66/service/$s ]] || continue
+            pid=no
+            [[ $(s66_status "$s") != "enabled, up "* ]] || pid=up
+            66 enable --start "$s" >/dev/null 2>&1 || true
+            [[ $pid != up ]] || 66 restart "$s" >/dev/null 2>&1 || true
+            for i in 1 2 3 4 5; do
+                [[ $(s66_status "$s") != "enabled, up "* ]] || return 0
+                sleep 2
+            done
+            ;;
         s6)
             [[ -d /etc/s6/sv/$s-srv ]] || continue
             s6 repository sync
@@ -705,6 +729,11 @@ set_hostname() {
     echo "$SOURCE_HOST" >/proc/sys/kernel/hostname
     # OpenRC's own place for it, on Artix.
     if [[ -f /etc/conf.d/hostname ]]; then sed -i "s/^hostname=.*/hostname=\"$SOURCE_HOST\"/" /etc/conf.d/hostname; fi
+    # 66: boot@system's HOSTNAME names the machine at boot, and only 66's
+    # own commands change it (obarun-bootstrap.sh sets it); said, not set.
+    if [[ $init == 66 ]] && ! grep -qsx "HOSTNAME=!$SOURCE_HOST" /etc/66/conf/boot@system/*/boot@system; then
+        echo "bs1-adopt: 66's boot@system names another host at boot: 66 configure -r 'HOSTNAME=!$SOURCE_HOST' boot@system, then reboot" >&2
+    fi
     sysconfig_hostname
 }
 

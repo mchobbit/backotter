@@ -1657,8 +1657,8 @@ swap_names() {
 # it ended: systemd's is-system-running once it's running or degraded (no
 # job left: a unit that times out, such as systemd-networkd-wait-online's
 # 120 s, has failed by then), FreeBSD's /etc/rc, Slackware's rc.M or
-# PCLinuxOS's rc or Puppy's rc.services once it's done, dinit once no service
-# is changing state; no-systemd at once on any other init (OpenRC, runit, s6,
+# PCLinuxOS's rc or Puppy's rc.services once it's done, dinit or 66 once no
+# service is changing state; no-systemd at once on any other init (OpenRC, runit, s6,
 # Shepherd, the other sysvinits), which nothing here looks at.  "unknown" (or
 # the state it was still in) and false if the boot didn't finish by then.  bs1-backup
 # waits for it before its baseline, bs1-verify before its checks, so both
@@ -1725,8 +1725,43 @@ dinit_services() {
         want == "failed" && box ~ /X/ { print name }
         END { exit !NR }'
 }
+# 66 (Obarun, docs/design/obarun.md): PID 1 is 66-scandir.  `66 status`
+# lists every tree's services, "|-NAME (pid=N|done, state=Enabled, ...)";
+# `66 status NAME`'s Status line says what one is doing: "enabled, up (pid
+# 767) since 2s by boot", "enabled, done since 4s by boot", or starting,
+# stopping, finishing, restarting while it changes.
+is_66() { command -v 66 >/dev/null && [[ $(pid1_name) == 66-scandir ]]; }
+# (Its callers ask `command -v 66` first, so that a caller's copy of one of
+# them without is_66 beside it, as the tests take them, never reaches it.)
+# s66_services changing|failed: the enabled services in that state (failed:
+# neither up nor done, nor changing).  False when 66 lists none.
+s66_services() {
+    local names n st
+    names=$(66 status 2>/dev/null | awk '{ gsub(/\033\[[0-9;]*m/, "") }
+        /^[|`]-[^ ]+ \(pid=.*state=Enabled/ { sub(/^[|`]-/, ""); sub(/ .*$/, ""); print }') || true
+    [[ -n $names ]] || return 1
+    for n in $names; do
+        st=$(66 status "$n" 2>/dev/null | awk '{ gsub(/\033\[[0-9;]*m/, "") } sub(/^Status *: */, "") { print; exit }') || true
+        if [[ $st =~ (^|[^a-z])(starting|stopping|finishing|restarting)([^a-z]|$) ]]; then
+            [[ $1 != changing ]] || echo "$n"
+        elif [[ $1 == failed && ! $st =~ ^enabled,\ (up\ \(pid\ [0-9]+\)|done)( |$) ]]; then
+            echo "$n"
+        fi
+    done
+}
 system_settled() {
     local s=''
+    if command -v 66 >/dev/null && is_66; then
+        for _ in $(seq 60); do
+            if ! s=$(s66_services changing); then s=unknown
+            elif [[ -z $s ]]; then echo 66-finished; return 0
+            else s="66: ${s//$'\n'/ } changing"
+            fi
+            sleep 5
+        done
+        echo "$s"
+        return 1
+    fi
     if is_dinit; then
         for _ in $(seq 60); do
             if ! s=$(dinit_services changing); then s=unknown
@@ -1784,6 +1819,7 @@ failed_units() {
     # Puppy's and EasyOS's busybox init keeps no failed services: nothing.
     if is_puppy || is_easyos; then return 0
     elif is_dinit; then dinit_services failed | LC_ALL=C sort
+    elif command -v 66 >/dev/null && is_66; then s66_services failed | LC_ALL=C sort
     elif command -v systemctl >/dev/null; then
         systemctl --failed --no-legend --no-pager --plain 2>/dev/null | awk '{ print $1 }' | LC_ALL=C sort
     elif command -v herd >/dev/null; then
@@ -1798,6 +1834,7 @@ failed_units_by() {
     if is_puppy || is_easyos; then return 1
     elif [[ $OSTYPE == freebsd* ]]; then echo rc.d
     elif is_dinit; then echo dinit
+    elif command -v 66 >/dev/null && is_66; then echo 66
     elif command -v systemctl >/dev/null; then echo systemd
     elif command -v herd >/dev/null; then echo shepherd
     else return 1

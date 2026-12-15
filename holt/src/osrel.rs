@@ -188,6 +188,10 @@ pub fn openindiana_release(text: &str) -> Option<OsRelease> {
 /// `/` and `/persistent`) is the four filesystems as they are on disk
 /// (`crate::deepin`), restored with nothing regenerated and no chroot, and
 /// its NVRAM entry made again (docs/design/deepin.md).
+/// Obarun (Arch underneath, `ID_LIKE=arch`, 66 as init) boots as Arch does:
+/// mkinitcpio with the encrypt hook, GRUB in EFI/obarun on the ESP at
+/// /boot, grub-mkconfig; nothing in load knows 66 (docs/design/obarun.md);
+/// its scenario is `scenarios/obarun.rs`.
 pub const SUPPORTED: &[(&str, &str, &str)] = &[
     ("debian", "13", "Debian 13"),
     ("linuxmint", "22", "Linux Mint 22"),
@@ -328,6 +332,13 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     ("endeavouros", "", "EndeavourOS"),
     ("manjaro", "", "Manjaro"),
     ("biglinux", "", "BigLinux"),
+    // Obarun (Arch underneath, ID_LIKE=arch, its own repositories, 66 as
+    // init): rolling, BUILD_ID=rolling and no VERSION_ID; "*", as for Artix
+    // and KaOS, since its images are dated (IMAGE_VERSION=2026.12.01 on the
+    // ISO) and an os-release that starts writing one is still Obarun.
+    // mkinitcpio with the encrypt hook, GRUB in EFI/obarun with
+    // grub-mkconfig, as Arch (docs/design/obarun.md).  Never by ID_LIKE.
+    ("obarun", "*", "Obarun Linux"),
     // Arch-based, rolling, no VERSION_ID: GRUB on btrfs, with dracut through
     // garuda-dracut-support, and snapper's snapshots nested in @.
     ("garuda", "", "Garuda Linux"),
@@ -710,6 +721,7 @@ pub(crate) mod tests {
         assert!(supported("endeavouros", ""));
         assert!(supported("manjaro", ""));
         assert!(supported("biglinux", ""));
+        assert!(supported("obarun", ""));
         assert!(supported("garuda", ""));
         assert!(supported("slackware", "15.0"));
         assert!(supported("chimera", "20261101"));
@@ -880,6 +892,32 @@ pub(crate) mod tests {
         assert!(supported_names().contains("Omarchy, KaOS, EndeavourOS"));
         // Not by its likeness.
         assert!(check_supported(Some(&parse("ID=kaos-ish\nID_LIKE=kaos\n"))).is_err());
+    }
+
+    /// Obarun's /usr/lib/os-release (/etc/os-release links to it), as the
+    /// rehearsal's installed system has it (docs/design/obarun.md, run 2):
+    /// `BUILD_ID=rolling`, no `VERSION_ID`, `ID_LIKE=arch` last.
+    const OBARUN: &str = "NAME=\"Obarun Linux\"\nPRETTY_NAME=\"Obarun Linux\"\nID=obarun\nBUILD_ID=rolling\nANSI_COLOR=\"38;2;23;147;209\"\nHOME_URL=\"https://web.obarun.org/\"\nDOCUMENTATION_URL=\"https://wiki.obarun.org/\"\nSUPPORT_URL=\"https://forum.obarun.org/\"\nBUG_REPORT_URL=\"https://git.obarun.org/groups/pkg/-/issues\"\nID_LIKE=arch\n";
+
+    #[test]
+    fn obarun() {
+        let o = parse(OBARUN);
+        assert_eq!(o.get("ID"), Some("obarun"));
+        assert_eq!(o.get("ID_LIKE"), Some("arch"));
+        assert_eq!(o.get("VERSION_ID"), None);
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(supported("obarun", ""));
+        assert!(supported("obarun", "2026.12.01"));
+        assert!(supported_names().contains("BigLinux, Obarun Linux, Garuda Linux"));
+        // Not by its likeness: another ID_LIKE=arch system (Hyperbola,
+        // Parabola, an unknown one) isn't Obarun, nor one like Obarun.
+        for t in [
+            "NAME=\"Hyperbola\"\nID=hyperbola\nID_LIKE=arch\nBUILD_ID=rolling\n",
+            "ID=parabola\nID_LIKE=arch\n",
+            "ID=obarun-ish\nID_LIKE=\"obarun arch\"\nBUILD_ID=rolling\n",
+        ] {
+            assert!(check_supported(Some(&parse(t))).is_err(), "{t}");
+        }
     }
 
     /// Peppermint OS's Devuan edition, /usr/lib/os-release as

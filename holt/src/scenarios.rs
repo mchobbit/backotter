@@ -24,6 +24,7 @@ mod gentoo_bls;
 mod gnomeos;
 mod kaos;
 mod mageia;
+mod obarun;
 mod openindiana;
 mod pclinuxos;
 mod peppermint;

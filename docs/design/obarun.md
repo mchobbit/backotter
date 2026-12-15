@@ -207,6 +207,91 @@ Each is a comment in the script.
    root must not depend on bash or sh syntax (the rehearsal wraps its
    commands in `sh -c`; bs1-adopt will need the same).
 
+## bko-holt support (2026-12-15)
+
+What the restore needs was read from the rehearsal's installed disk (run
+2, mounted read-only by `vm-mount --ro`): its files are those in
+"Resolved from the ISO" 8, and also `/etc/vconsole.conf` `KEYMAP=us`,
+`/etc/hostname`, `/etc/adjtime` (UTC), `/etc/localtime` a link to
+`zoneinfo/UTC`, `/etc/mkinitcpio.d/linux.preset` (`PRESETS=('default')`),
+`/etc/os-release` a link to `../usr/lib/os-release`, `/sbin/init` an
+execline script (`66 boot`), `EFI/BOOT/BOOTX64.EFI` the same bytes as
+`EFI/obarun/grubx64.efi`, and `/boot/syslinux/splash.png` (the `syslinux`
+package is installed; nothing boots it).
+
+- `holt/src/osrel.rs`: the row `("obarun", "*", "Obarun Linux")`, after
+  BigLinux.  `*` rather than `""` (Arch's, EndeavourOS's): as for Artix,
+  KaOS and Chimera, a rolling system whose images are dated (the ISO's
+  `IMAGE_VERSION=2026.12.01`) may start writing a `VERSION_ID`, and is
+  still Obarun.  Matched by `ID` alone; `ID_LIKE=arch` is never used (the
+  test refuses Hyperbola, Parabola and an `ID_LIKE=obarun` lookalike).
+- Restore: nothing new in `holt/src/load`.  The scenario
+  (`holt/src/scenarios/obarun.rs`: `obarun_dump`, `obarun_restore`,
+  `obarun_new_uuids_refused`) shows the existing Arch paths do it all:
+  GRUB from `BootCurrent`'s entry (not syslinux), mkinitcpio as the
+  generator; the LUKS2 container made again with its own UUID and opened
+  as `cryptroot`, so `cryptdevice=UUID=` in `/etc/default/grub` and
+  grub.cfg stays right (load never edits `/etc/default/grub`, crypttab or
+  mkinitcpio.conf, so `BINARIES=(dmsetup)` comes back as restored); the XFS
+  and the ESP with their UUIDs, as fstab names them; the boot stage runs
+  `mkinitcpio -P` once, `grub-install --target=x86_64-efi
+  --efi-directory=/boot --bootloader-id=obarun --no-nvram`, renews the
+  fallback copy (`EFI/BOOT/BOOTX64.EFI`, a copy of GRUB on the source),
+  `grub-mkconfig`, then the `obarun` NVRAM entry.  `--new-uuids`, the one
+  way a restore could make the container under another UUID, is refused
+  (not built), so the `cryptdevice=` UUID can't go stale.
+- The keymap the passphrase is typed under: mkinitcpio's `keymap` hook
+  (before `encrypt`) reads `/etc/vconsole.conf`, which keyboard.rs already
+  reads; boot@system's `KEYMAP=!us` agrees with it (obinstall writes both).
+  The hostname (`/etc/hostname`) and the hardware clock (`/etc/adjtime`)
+  have readers too.  No reader of boot@system's file is added: nothing the
+  dump or the restore does uses a value only it has.  Should a person set
+  boot@system's KEYMAP apart from vconsole.conf, the console after boot and
+  the unlock prompt differ; the prompt's is vconsole.conf's, as recorded.
+- No restore output changes, for Obarun or any other OS: the only
+  `holt/src` changes are the row, its tests and the scenario.
+
+## BackShot1 under 66 (2026-12-15)
+
+- `bs1-adopt`: `init_system` says `66` when PID 1 is `66-scandir` and the
+  `66` command is there (before s6's test; a `/sbin/init` PID 1 by its
+  executable, as KaOS's).  `start_service`'s 66 arm takes a frontend in
+  `/etc/66/service` or `/usr/share/66/service` (sshd's is `sshd`, from
+  sshd-66serv), runs `66 enable --start NAME`, and `66 restart NAME` when it
+  was up already (obinstall enabled sshd; adopt's host key needs the
+  restart), then waits for `66 status NAME`'s Status line to say `enabled,
+  up`.  `set_hostname` writes /etc/hostname as before, and under 66 says so
+  when boot@system's `HOSTNAME` names another host (it decides at boot, and
+  only `66 configure` changes it; obarun-bootstrap.sh sets it).
+- `bs1-common`: `is_66`, `s66_services changing|failed`, and 66 arms in
+  `system_settled` (`66-finished` once no enabled service is starting,
+  stopping, finishing or restarting), `failed_units` (enabled services
+  neither up nor done) and `failed_units_by` (`66`); `bs1-verify`'s
+  `boot_finished` takes `66-finished`.
+- `backshot1`: root's login shell on Obarun is zsh, which stops at a glob
+  that matches nothing (`has_disk`'s `/sys/block/*/serial` on an NVMe-only
+  machine) and doesn't split an unquoted `$m` (DRIVE's).  `on_host` (Linux)
+  sends `ON_HOST_SH`, `[ -z "${ZSH_VERSION:-}" ] || emulate sh;`, as a word
+  ahead of every command: zsh goes into its sh emulation, any other shell
+  only runs the test.  Checked with Obarun's own zsh 5.9.2 in a read-only
+  chroot of the rehearsal disk: without it `no matches found`, with it the
+  glob stays literal and `$m` splits.
+- Tests: `testvm/test2/tests/test_bs1_obarun.py` (the rehearsal's `66
+  status` outputs; its zsh case runs where zsh is installed).
+
+## Open items for the user
+
+1. **mDNS.** Obarun has avahi (installed by the JWM theme) but no 66
+   frontend for it (obextra has no `avahi-66serv`), so bs1-adopt's
+   `start_mdns` ends with "couldn't start any of: avahi-daemon avahidaemon"
+   and adopt stops there, before its LUKS step.  Not invented here: a
+   frontend of BackShot1's own, skipping mDNS on Obarun (the testbed
+   reached by its address, as for an image system without avahi), or
+   another way is the user's call.
+2. The hostname under 66: adopt doesn't run `66 configure` on boot@system
+   (a live `66 reconfigure boot@system` brings the boot services down and
+   up); it relies on obarun-bootstrap.sh's `HOSTNAME`, and warns otherwise.
+
 ## Still unverified
 
 - Real hardware: the testbed's NVMe and NIC drivers (the script checks
@@ -249,7 +334,7 @@ passphrase); the obarun-again boot found it in no file of `/var/log`.
 |---|---|
 | Design doc | this file |
 | QEMU rehearsal | PASS 2026-12-15 (run 2, Clementi) |
-| bko-holt support | not started |
+| bko-holt support | done 2026-12-15: osrel row, scenario, 66 arm in BackShot1's scripts (no restore output change) |
 | Adversarial review | not started |
 | HoltTest + fsmeta/judge, user approval | not started |
 | BackShot1 (testbed the user names) | not started |

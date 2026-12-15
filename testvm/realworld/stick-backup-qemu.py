@@ -3559,9 +3559,10 @@ else
 fi
 bko-holt source close --json >/run/bs1m/close.json; echo "close=$?"
 """
-# The ESPs on the BKOS disks, a line each: "esp SERIAL UUID".
+# The ESPs on the BKOS disks, a line each: "esp SERIAL UUID".  -r alone: it is a list
+# already, and lsblk refuses -l with it ("mutually exclusive"), which read no ESP at all.
 ESP_LINES = (r"""for n in $(lsblk -dnro NAME,SERIAL | awk '$2 ~ /^BKOS1D/ {print $1"="$2}'); do """
-             r"""lsblk -lnro FSTYPE,UUID "/dev/${n%%=*}" | awk -v s="${n#*=}" '$1 == "vfat" {print "esp", s, $2}'; done""")
+             r"""lsblk -nro FSTYPE,UUID "/dev/${n%%=*}" | awk -v s="${n#*=}" '$1 == "vfat" {print "esp", s, $2}'; done""")
 # Those, and the installed system's fstab (its hash, what it mounts at /boot/efi), opened
 # read-only as ROOTMETA opens it.
 ESPS = r"""set -u
@@ -3635,7 +3636,7 @@ def esp_problems(src: dict, got: dict, stand_in: bool) -> list[str]:
     want = dict(src.get("esps") or {})
     first = min(want, default="")
     uuid = re.sub(r"^(UUID=|/dev/disk/by-uuid/)", "", src.get("spec", "")).strip('"')
-    out = []
+    out = [] if want and got["esps"] else ["no ESP read" + ("" if want else " from the source")]
     if uuid in want.values():
         out.append(f"the source has an ESP with fstab's UUID {uuid} (its disk isn't left out)")
     if stand_in and want:

@@ -15,6 +15,7 @@ import sys
 import tempfile
 import types
 import unittest
+import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(os.path.dirname(HERE), "stick-backup-qemu.py")
@@ -199,23 +200,88 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
                 self.assertTrue(any(words in b for b in bad) if words else not bad, bad)
         self.assertTrue(sbq.esp_problems({}, {"esps": {}}, True), "nothing read is no pass")
 
-    def test_esp_scripts(self):
-        # With stand-in tools: what the scripts print is what esp_facts reads.
-        fake = """lsblk() { case "$*" in
+    # A stand-in lsblk that takes its options as util-linux's does: -l, -r, -P and -J
+    # are mutually exclusive (Q41 on cinqcent, 2026-12-15, ran "lsblk -lnro FSTYPE,UUID",
+    # got "lsblk: options --list and --raw cannot be combined" on the stick and
+    # "lsblk: mutually exclusive arguments: --pairs --tree --list --raw" on the booted
+    # guest, and read 0 ESPs).  Its output is -r's: a space between columns, an empty
+    # column empty (a disk's line with neither FSTYPE nor UUID is one space).
+    FAKE_LSBLK = """lsblk() {
+            o=${1#-}; n=0; for f in l r P J; do case "$o" in *"$f"*) n=$((n + 1)) ;; esac; done
+            [ "$n" -le 1 ] || { echo "lsblk: mutually exclusive arguments: --pairs --tree --list --raw" >&2; return 1; }
+            case "$*" in
             "-dnro NAME,SERIAL") printf 'sda OTHER\\nnvme0n1 BKOS1D1\\nnvme1n1 BKOS1D2\\n' ;;
-            "-lnro FSTYPE,UUID /dev/nvme0n1") printf ' \\nvfat C92A-80C8\\nlinux_raid_member ff\\n' ;;
-            "-lnro FSTYPE,UUID /dev/nvme1n1") printf ' \\nvfat C94B-0001\\n' ;;
+            "-nro FSTYPE,UUID /dev/nvme0n1") printf ' \\nvfat C92A-80C8\\nlinux_raid_member 5d1c0bd1-8f2a-b0b2-3a3c-6d4f20e1a7c4\\nLVM2_member QW0d6m-3Rnc-oZ2d-yv3c-zP2N-0gdY-1i8nD3\\next4 6a6f2c1e-3d10-4e3b-9c8a-2f6b1c0e9d77\\n' ;;
+            "-nro FSTYPE,UUID /dev/nvme1n1") printf ' \\nvfat C94B-0001\\nlinux_raid_member 5d1c0bd1-8f2a-b0b2-3a3c-6d4f20e1a7c4\\n' ;;
             "-dno PKNAME /dev/nvme0n1p1") echo nvme0n1 ;;
             "-dno SERIAL /dev/nvme0n1") echo BKOS1D1 ;;
             "-dno UUID /dev/nvme0n1p1") echo C92A-80C8 ;;
             *) echo "lsblk $*?" ;; esac; }
             findmnt() { echo /dev/nvme0n1p1; }; true"""
-        r = subprocess.run(["sh", "-c", fake + sbq.BOOTED_ESPS], capture_output=True, text=True, timeout=30)
+
+    def test_esp_scripts(self):
+        # With stand-in tools: what the scripts print is what esp_facts reads.
+        r = subprocess.run(["sh", "-c", self.FAKE_LSBLK + sbq.BOOTED_ESPS], capture_output=True, text=True, timeout=30)
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         got = sbq.esp_facts(r.stdout)
         self.assertRegex(got.pop("fstab"), "^[0-9a-f]{64}$")
         self.assertEqual(got, {"esps": {"BKOS1D1": "C92A-80C8", "BKOS1D2": "C94B-0001"}, "bootefi": ["BKOS1D1", "C92A-80C8"]})
         self.assertEqual(subprocess.run(["sh", "-n", "-c", sbq.ESPS]).returncode, 0)
+
+    def test_esp_record_on_the_stick(self):
+        # ESPS as the stick runs it (bko-holt and the mounted fstab stood in), through
+        # esp_record: its check passes with both ESPs read, and fails with none.
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "src", "etc"))
+            with open(os.path.join(d, "src", "etc", "fstab"), "w") as f:
+                # Its ESP is on the disk left out (BKOS1D0, not among the disks).
+                f.write("# /boot/efi was on /dev/nvme0n1p1 during curtin installation\n"
+                        "/dev/disk/by-uuid/C90D-0000 /boot/efi vfat defaults 0 1\n")
+            os.makedirs(os.path.join(d, "bin"))
+            with open(os.path.join(d, "bin", "bko-holt"), "w") as f:
+                f.write("#!/bin/sh\necho '{}'\n")
+            os.chmod(os.path.join(d, "bin", "bko-holt"), 0o755)
+            env = dict(os.environ, PATH=os.path.join(d, "bin") + os.pathsep + os.environ["PATH"])
+
+            class VM:
+                a = None
+
+                def __init__(self, change):
+                    self.change = change
+
+                def root(self, command, timeout=300, check=False):
+                    script = self.change(command).replace("/mnt/bko-src", os.path.join(d, "src"))
+                    script = script.replace("/run/bs1m", os.path.join(d, "run"))
+                    return subprocess.run(["sh", "-c", fake + "\n" + script], capture_output=True, text=True,
+                                          timeout=30, env=env)
+
+            fake = self.FAKE_LSBLK
+            # The fixed script, and the one Q41 ran (-l with -r).
+            for change, ok, n in ((lambda c: c, True, 2),
+                                  (lambda c: c.replace("lsblk -nro FSTYPE", "lsblk -lnro FSTYPE"), False, 0)):
+                with self.subTest(ok=ok):
+                    seen = []
+                    res = types.SimpleNamespace(check=lambda case, good, what: seen.append((good, what)) or good)
+                    with unittest.mock.patch.object(sbq, "save_out"):
+                        got = sbq.esp_record(VM(change), res, "Q41", "rd (the source)")
+                    self.assertEqual(seen, [(ok, f"rd (the source): its ESPs' UUIDs and its fstab read ({n} ESPs)")])
+                    self.assertEqual(got.get("spec"), "/dev/disk/by-uuid/C90D-0000")
+                    if ok:
+                        self.assertEqual(got["esps"], {"BKOS1D1": "C92A-80C8", "BKOS1D2": "C94B-0001"})
+                        self.assertEqual(sbq.esp_problems(got, got, False), [])
+                    else:
+                        self.assertIn("no ESP read from the source", sbq.esp_problems(got, got, False))
+
+    @unittest.skipUnless(shutil.which("lsblk"), "no util-linux lsblk here")
+    def test_esp_lsblk_options_real(self):
+        # This host's own lsblk takes every option set the ESP scripts give it (a missing
+        # device is its only complaint).
+        sets = set(re.findall(r"lsblk (-[a-zA-Z]+) ([A-Z,]+)", sbq.ESP_LINES + sbq.BOOTED_ESPS))
+        self.assertIn(("-nro", "FSTYPE,UUID"), sets)
+        for opts, cols in sorted(sets):
+            r = subprocess.run(["lsblk", opts, cols, "/dev/bko-no-such-disk"], capture_output=True, text=True, timeout=30)
+            with self.subTest(opts=opts):
+                self.assertNotRegex(r.stderr, "exclusive|cannot be combined|invalid option|unknown column")
 
     def test_stopped_for_boot_efi_alone(self):
         # systemd's own lines (colours, \\x2d, a long one's middle cut).

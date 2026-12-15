@@ -15243,6 +15243,127 @@ fn audit_zfs8_unmounted_datasets_are_said() {
     );
 }
 
+/// zfs-3's other half: a stale same-named rpool whose GUID sorts after the
+/// live one's is refused too, with what to do, and the live pool's vdevs'
+/// ashift (its property 0) comes from its own labels, not from the stale
+/// pool's, whichever sorts first.
+#[test]
+fn zfs3_the_live_pools_labels_by_its_guid() {
+    let dump = |old_guid: u64, old_ashift: u64| {
+        let (t, mut runner) = zfs_root_tree();
+        zfs_more_disk(
+            &t,
+            "vdb",
+            16,
+            Some(&format!(
+                r#"{{"version": 5000, "name": "rpool", "state": 1, "txg": 9, "pool_guid": {old_guid}, "top_guid": 2, "guid": 2,
+                "vdev_children": 1, "vdev_tree": {{"type": "disk", "id": 0, "guid": 2, "path": "/dev/vdb1", "ashift": {old_ashift}}}}}"#
+            )),
+        );
+        let key = runner
+            .answers
+            .keys()
+            .find(|k| k.starts_with("zpool get "))
+            .unwrap()
+            .clone();
+        let a = runner.answers.get_mut(&key).unwrap();
+        assert!(a.contains("ashift\t12\tlocal"));
+        *a = a.replace("ashift\t12\tlocal", "ashift\t0\tdefault") + "\nguid\t777\t-\n";
+        run(&t, true, runner)
+    };
+    let pairs = [("vda", "sdq"), ("vdb", "sdr")];
+    let refused = |b: &crate::load::commands::Built| {
+        b.problems
+            .iter()
+            .find(|p| p.starts_with("ZFS pool rpool has labels on disk but wasn't imported"))
+            .cloned()
+    };
+    // The stale pool's GUID after the live one's.
+    let b = zfs_plan_onto(dump(900, 9), &pairs, &[]);
+    let p = refused(&b).unwrap_or_else(|| panic!("{:?}", b.problems));
+    assert!(
+        p.contains("isn't the imported rpool (GUID 777) but another pool of that name (GUID 900, on vdb1)")
+            && p.contains("zpool labelclear")
+            && p.contains("--exclude-disk"),
+        "{p}"
+    );
+    // ... and before it, with another ashift than the live pool's 12.
+    let b = zfs_plan_onto(dump(700, 9), &pairs, &[]);
+    assert!(refused(&b).is_some(), "{:?}", b.problems);
+    let cmds = all_cmds(&b);
+    assert!(cmds.contains("echo 12 > /sys/module/zfs/parameters/zfs_vdev_min_auto_ashift"), "{cmds}");
+    assert!(cmds.lines().any(|l| l == "zpool reguid -g 777 rpool"), "{cmds}");
+}
+
+/// zfs-6's other half: a hot spare's label on a device no imported pool
+/// has as its spare (`zpool remove` leaves it) isn't refused either; it is
+/// said, and nothing is made there.
+#[test]
+fn zfs6_a_spare_label_of_no_pool_is_said() {
+    let (t, runner) = zfs_root_tree();
+    zfs_more_disk(
+        &t,
+        "vdb",
+        16,
+        Some(r#"{"version": 5000, "state": 3, "guid": 5001, "path": "/dev/vdb1"}"#),
+    );
+    let v = run(&t, true, runner);
+    let b = zfs_plan_onto(v, &[("vda", "sdq"), ("vdb", "sdr")], &[]);
+    assert!(
+        !b.problems.iter().any(|p| p.contains("wasn't imported")),
+        "{:?}",
+        b.problems
+    );
+    assert!(
+        b.notes.iter().any(|n| n
+            == "vdb1: a ZFS hot spare's or cache device's label, of no pool the dump has imported: nothing is made there"),
+        "{:?}",
+        b.notes
+    );
+    let create = all_cmds(&b);
+    let create = create.lines().find(|l| l.starts_with("zpool create ")).unwrap();
+    assert!(create.ends_with(" rpool /dev/sdq3"), "{create}");
+}
+
+/// zfs-8's controls: an unmounted dataset of 1 MiB or less (an empty
+/// container) isn't said, nor is one the dump lists a backup source for,
+/// nor anything in a dump that lists no backup sources (an older one).
+#[test]
+fn zfs8_only_unbacked_unmounted_data_is_said() {
+    let (t, mut runner) = zfs_root_tree();
+    zfs_answer_more(
+        &mut runner,
+        "zfs list ",
+        "rpool/empty\tfilesystem\t98304\t2000\t98304\t/empty\tnoauto\tno\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tformD\ton\tsensitive\ton\ton\t1\t-\n\
+         rpool/archive\tfilesystem\t5000000000\t2000\t5000000000\t/archive\tnoauto\tno\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tformD\ton\tsensitive\ton\ton\t1\t-\n",
+    );
+    let v = run(&t, true, runner);
+    let said = |v: &Value| {
+        let b = zfs_plan_onto(v.clone(), &[("vda", "vdb")], &[]);
+        b.notes
+            .iter()
+            .filter(|n| n.starts_with("ZFS datasets that weren't mounted"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let notes = said(&v);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("rpool/archive (4.7 GiB)") && !notes[0].contains("rpool/empty"), "{notes:?}");
+    // A source for it (a BE's, say): unsaid.
+    let mut with = v.clone();
+    with.at_mut(&["storage", "backup_sources"])
+        .and_then(Value::as_array_mut)
+        .unwrap()
+        .push(crate::json::parse(r#"{"path": "/archive", "fstype": "zfs", "source": "rpool/archive"}"#).unwrap());
+    assert!(said(&with).is_empty(), "{:?}", said(&with));
+    // No backup sources in the dump: unsaid.
+    let mut old = v;
+    if let Some(Value::Obj(st)) = old.at_mut(&["storage"]) {
+        st.retain(|(k, _)| k != "backup_sources");
+    }
+    assert!(said(&old).is_empty(), "{:?}", said(&old));
+}
+
 /// Audit 2026-12-14, r2fields-3: `zfs get all` leaves out userquota@,
 /// groupquota@ and projectquota@ (zfsprops(7)), and a delegation (`zfs
 /// allow`) is no property at all, so dump has to ask for each by itself.

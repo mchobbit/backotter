@@ -156,16 +156,26 @@ impl Plan {
     /// `/.snapshots/1/snapshot/home` for the root's `/home`.  The mount
     /// stage makes them (`mkdir -p`), so without these they keep the
     /// restore's time.  Restored through the alias, which is the same
-    /// subvolume, they get the source's; their contents stay left out (the
-    /// node alone; nothing is mounted over them there).  `mount_points` are
-    /// every mount the mount stage makes, as paths of the restored system
-    /// (`/` for the root): each one directly on an aliased subvolume's mount
-    /// (no other mount between) is one.  A glob without `!` means every
-    /// path must be let through by one: the caller puts `**` first.
+    /// subvolume, they get the source's, and so do their contents (`/**`):
+    /// what the subvolume itself holds there, under the mount on the
+    /// running system, which the backup too holds only through the alias
+    /// (nothing is mounted over them there).  MicroOS's transactional-update
+    /// writes into a new slot's own `/var` and `/usr/local`, which `@/var`
+    /// and `@/usr/local` then cover: the booted slot's come back only so
+    /// (HoltTest2 microos, 2026-12-15).  What
+    /// `globs` leaves out below one of them stays out: the caller puts
+    /// `excluded_again` after these.  `mount_points` are every mount the
+    /// mount stage makes, as paths of the restored system (`/` for the
+    /// root): each one directly on an aliased subvolume's mount (no other
+    /// mount between) is one.  A glob without `!` means every path must be
+    /// let through by one: the caller puts `**` first.
     pub fn alias_mount_point_globs(&self, mount_points: &[String]) -> Vec<String> {
         bare_mount_points(self.alias_mounts.iter(), mount_points)
             .iter()
-            .map(|p| glob_literal(p))
+            .flat_map(|p| {
+                let g = glob_literal(p);
+                [g.clone(), format!("{g}/**")]
+            })
             .collect()
     }
 
@@ -182,6 +192,34 @@ impl Plan {
         .into_iter()
         .collect()
     }
+}
+
+/// Of EXCLUDED (`Plan::globs`' `!PATH/**` lines), those at or below a
+/// directory whose contents LET (`Plan::alias_mount_point_globs`) lets
+/// through again (`DIR/**`), to go after LET, so that they stay out: the
+/// last glob a path matches decides.  An alias or shared snapshot nested
+/// where a mount point is (a subvolume mounted there that shows again in
+/// the aliased one, or one made after the restore) keeps its own way back.
+/// The paths are escaped alike (`glob_literal`), so they compare as they
+/// are.
+pub fn excluded_again(excluded: &[String], let_through: &[String]) -> Vec<String> {
+    let dirs: Vec<&str> = let_through
+        .iter()
+        .filter(|g| !g.starts_with('!'))
+        .filter_map(|g| g.strip_suffix("/**"))
+        .collect();
+    excluded
+        .iter()
+        .filter(|g| {
+            g.strip_prefix('!')
+                .map(|p| p.strip_suffix("/**").unwrap_or(p))
+                .is_some_and(|p| {
+                    dirs.iter()
+                        .any(|d| p == *d || p.starts_with(&format!("{d}/")))
+                })
+        })
+        .cloned()
+        .collect()
 }
 
 /// The mount-point directories each of ALIASES (with its subvolume's mount)
@@ -1101,20 +1139,32 @@ mod tests {
             p.alias_mount_point_globs(&mps),
             [
                 "/.snapshots/1/snapshot/.snapshots",
+                "/.snapshots/1/snapshot/.snapshots/**",
                 "/.snapshots/1/snapshot/boot/efi",
+                "/.snapshots/1/snapshot/boot/efi/**",
                 "/.snapshots/1/snapshot/boot/grub2/x86_64-efi",
+                "/.snapshots/1/snapshot/boot/grub2/x86_64-efi/**",
                 "/.snapshots/1/snapshot/home",
+                "/.snapshots/1/snapshot/home/**",
                 "/.snapshots/1/snapshot/run/bko-be/x",
+                "/.snapshots/1/snapshot/run/bko-be/x/**",
                 "/.snapshots/1/snapshot/usr/local",
+                "/.snapshots/1/snapshot/usr/local/**",
                 "/.snapshots/1/snapshot/var",
+                "/.snapshots/1/snapshot/var/**",
             ]
         );
         // The slot is / again below /, a loop find won't go into: the
         // atimes' listing names the same directories.
+        let bare = |g: Vec<String>| -> Vec<String> {
+            g.into_iter().filter(|g| !g.ends_with("/**")).collect()
+        };
         assert_eq!(
             p.looped_mount_points(&mps),
-            p.alias_mount_point_globs(&mps)
+            bare(p.alias_mount_point_globs(&mps))
         );
+        // Nothing the aliases' exclusions leave out lies below them here.
+        assert!(excluded_again(&p.globs(), &p.alias_mount_point_globs(&mps)).is_empty());
         // No alias, nothing let through.
         let flat = plan(&suse(&[]), &[m("/", "@"), m("/home", "@/home")]);
         assert!(flat.alias_mount_point_globs(&mps).is_empty());
@@ -1128,7 +1178,14 @@ mod tests {
             .to_vec();
         assert_eq!(
             p.alias_mount_point_globs(&mps),
-            ["/mnt/top/@/home", "/mnt/top/@/mnt/top", "/mnt/top/@home/a\\[1\\]"]
+            [
+                "/mnt/top/@/home",
+                "/mnt/top/@/home/**",
+                "/mnt/top/@/mnt/top",
+                "/mnt/top/@/mnt/top/**",
+                "/mnt/top/@home/a\\[1\\]",
+                "/mnt/top/@home/a\\[1\\]/**",
+            ]
         );
         // Of those only @ is a loop (/mnt/top/@ is below /, its own
         // mount); @home isn't below /home, so find lists it by itself.
@@ -1136,6 +1193,38 @@ mod tests {
             p.looped_mount_points(&mps),
             ["/mnt/top/@/home", "/mnt/top/@/mnt/top"]
         );
+        // A subvolume nested where a mount point is, mounted there and so
+        // an alias itself in the top level's view (@/.snapshots below @):
+        // its contents, the snapshots, stay left out after `/**`, and its
+        // directory comes through.
+        let ms = vec![
+            m("/", "@"),
+            m("/.snapshots", "@/.snapshots"),
+            m("/mnt/top", ""),
+        ];
+        let p = plan(&[], &ms);
+        let mps: Vec<String> = ["/", "/.snapshots", "/mnt/top"].map(String::from).to_vec();
+        let lets = p.alias_mount_point_globs(&mps);
+        assert_eq!(
+            lets,
+            [
+                "/mnt/top/@/.snapshots",
+                "/mnt/top/@/.snapshots/**",
+                "/mnt/top/@/mnt/top",
+                "/mnt/top/@/mnt/top/**",
+            ]
+        );
+        assert_eq!(p.globs(), ["!/mnt/top/@/**", "!/mnt/top/@/.snapshots/**"]);
+        assert_eq!(
+            excluded_again(&p.globs(), &lets),
+            ["!/mnt/top/@/.snapshots/**"]
+        );
+        // A shared snapshot's contents below one, and only those.
+        let ex: Vec<String> = ["!/a/**", "!/a/b/c/**", "!/a/bc/**", "!/a/b/**"]
+            .map(String::from)
+            .to_vec();
+        let lets: Vec<String> = ["/a/b", "/a/b/**"].map(String::from).to_vec();
+        assert_eq!(excluded_again(&ex, &lets), ["!/a/b/c/**", "!/a/b/**"]);
     }
 
     #[test]

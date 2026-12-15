@@ -7552,10 +7552,11 @@ impl Builder<'_> {
             .values()
             .flat_map(super::shared::Plan::globs)
             .collect();
-        // The mount-point directories the aliases show bare, let through
-        // again (stick-stacks.md E4: the source's times on openSUSE's
-        // /home, /var, ... under / rather than the mount stage's mkdir's),
-        // right after the aliases' exclusions, so that what --pools,
+        // The mount-point directories the aliases show, and what they hold
+        // under the mounts, let through again (stick-stacks.md E4: the
+        // source's times on openSUSE's /home, /var, ... under / rather than
+        // the mount stage's mkdir's; MicroOS's slot's own /var and
+        // /usr/local, which only the alias shows), right after the aliases' exclusions, so that what --pools,
         // --reformat and the rest leave out after them stays out.
         let mount_points = self.tree_mount_points();
         let alias_mps: Vec<String> = self
@@ -7564,7 +7565,11 @@ impl Builder<'_> {
             .flat_map(|p| p.alias_mount_point_globs(&mount_points))
             .collect();
         let alias_mps_any = !alias_mps.is_empty();
+        // What the aliases' and shared snapshots' exclusions leave out below
+        // those directories stays out, after them.
+        let again = super::shared::excluded_again(&globs, &alias_mps);
         globs.extend(alias_mps);
+        globs.extend(again);
         let pool_globs = self.left_out_pool_globs();
         let reformat_globs: Vec<String> = self
             .layout
@@ -7742,7 +7747,7 @@ impl Builder<'_> {
                 } else if only_reformat {
                     "left out of the restore (--reformat): btrfs subvolumes mounted elsewhere, seen again (aliases), and btrfs snapshots, which the new type can't hold as snapshots"
                 } else if alias_mps_any {
-                    "left out of the restore: btrfs subvolumes mounted elsewhere, seen again (aliases), but for the mount-point directories they show bare (whose own metadata the backup holds only there), and the contents of the shared snapshots, made after it"
+                    "left out of the restore: btrfs subvolumes mounted elsewhere, seen again (aliases), but for the mount-point directories they show, with what those hold under the mounts (which the backup holds only there), and the contents of the shared snapshots, made after it"
                 } else {
                     "left out of the restore: btrfs subvolumes mounted elsewhere, seen again (aliases), and the contents of the shared snapshots, made after it"
                 };

@@ -192,7 +192,7 @@ is on the tmpfs).
 |---|---|---|
 | GPT, partition names (`NX_ROOT`...), types, sizes, order | from the dump's layout | no |
 | LUKS2 headers (UUIDs, key slots, the Argon2id key file slot) | kept header, as deepin and Peppermint | no |
-| XFS on NX_ROOT: UUID, label `NX_ROOT`, `inode64` | `mkfs.xfs -m uuid=` (`commands::mkfs_xfs`) | no |
+| XFS on NX_ROOT: UUID, label `NX_ROOT`, `inode64` | `mkfs.xfs -m uuid=` (`commands::mkfs_xfs`); the label must be kept, as GRUB's rescue entry finds NX_ROOT by it (below) | no |
 | f2fs on NX_HOME and NX_VAR_LIB: UUID, labels, features `extra_attr,compression,encrypt` (+ whatever `mkfs.f2fs` set) | `commands::mkfs_f2fs` with the source's features | no |
 | Per-file f2fs compression flags (`FS_COMPR_FL`, `chattr +c`) and any fscrypt policies | *check* N1: whether any file carries them; bko-holt's archiver keeps inode flags (*check* that it keeps `c` on f2fs) | — |
 | Swap: UUID, label `SWAP` | `mkswap -U -L` | no |
@@ -200,6 +200,14 @@ is on the tmpfs).
 | ESP: `\EFI\Nitrux\grubx64.efi` (*check*), no fallback | from the backup | no |
 | NVRAM entry "Nitrux" | load's boot stage | made again |
 | `/home` (with `.nuts/`), `/var/lib` | from their filesystems | no |
+
+GRUB's rescue entry (`42_nx_rescue`, package nitrux-rescue-mode: "Enter
+Rescue Mode (Restore NUTS Backup)") finds NX_ROOT by its file system label:
+`search --no-floppy --label --set=root NX_ROOT`, then `linux ...
+root=LABEL=NX_ROOT nx_rescue=1`. A restore that loses the XFS label
+`NX_ROOT` breaks that entry. With LUKS, GRUB sees the label only after its
+`cryptomount` of the root's container. The nitrux boot should show whether
+the entry finds NX_ROOT there.
 
 If a UUID must change (a restore onto a new layout), the boot stage would
 have to run `update-initramfs` and `update-grub` in a chroot of the real
@@ -495,6 +503,30 @@ lines, so the .deb check never matched. The script now uses `dpkg-deb
 --show`. That step's parses of apt's and dpkg-deb's output are now
 functions with unit tests.
 
+Rehearsal 3 ran the whole install, and every teardown check passed. It
+stopped at the grub.cfg check, which wanted overlayroot on every kernel
+line. The image's `/etc/grub.d` also has:
+
+- `42_nx_rescue` (nitrux-rescue-mode): the entry "Enter Rescue Mode
+  (Restore NUTS Backup)". It runs `search --no-floppy --label --set=root
+  NX_ROOT`, then `linux ... root=LABEL=NX_ROOT nx_rescue=1`. It has no
+  overlayroot on purpose: it xfsrestores NX_ROOT. Nitrux's update-grub
+  takes `ro` off it too.
+- `43_intel_xe_mode`: the submenu "Nitrux [Intel Xe mode]". Its linux lines
+  carry overlayroot and their own `root=UUID=`.
+
+The check is now `grub_linux_check`, which the rehearsal's nitrux boot also
+runs on the guest's grub.cfg. It prints every linux line with its
+`/etc/grub.d` section and its verdict:
+
+- every line but the rescue entry has `overlayroot=tmpfs:swap=1,recurse=0`;
+- 10_linux's lines have grubcfg's `cryptdevice=`, `root=` and `resume=`,
+  and one of them boots the kernel;
+- there is exactly one `nx_rescue=1` line, and it has `root=LABEL=NX_ROOT`;
+- no line keeps a standalone `ro`.
+
+bootstrap.log has the rescue entry's linux line.
+
 The shellprocess steps run the commands read from their own confs, and the
 image's own `linker` and `undebianize` (their SHA-256 is printed). Header
 facts derived from the Calamares 3.4.2 and kpmcore 26.04 source:
@@ -623,6 +655,8 @@ Settled only by the rehearsal:
   installed, grub-efi-amd64-signed is not);
 - whether the initramfs asks again;
 - whether dmcrypt opens `/home` and `/var/lib` (Unlock path, above);
+- whether GRUB's rescue entry finds NX_ROOT by its label once it has run
+  `cryptomount` on the root's LUKS container (the restore table, above);
 - how bs1-adopt fares without apt (`pkg_install`) and with `/etc` on the
   overlay.
 

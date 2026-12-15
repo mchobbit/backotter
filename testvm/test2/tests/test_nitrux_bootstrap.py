@@ -60,7 +60,7 @@ FUNCTIONS = ["die", "check_passphrase", "bytes_to_sectors", "align_end_4k", "swa
              "fstab_module_disk", "disk_ssd", "fstab_line", "crypttab_line", "fstab_text", "crypttab_text",
              "dmcrypt_append", "grub_cmdline", "grub_default_params", "grub_default_rewrite", "exec_sequence",
              "status_version", "zone_allows_ssh", "zone_add_port22", "shellprocess_script", "deb_ok",
-             "deb_package_version", "apt_sim_installs", "apt_show_size_sha"]
+             "deb_package_version", "apt_sim_installs", "apt_show_size_sha", "grub_linux_check"]
 
 
 def layout_py(lss, total, mem):
@@ -349,6 +349,85 @@ esac
         self.assertEqual(self.out("cat | apt_show_size_sha\n", stdin=text), f"111 {'a' * 64}\n")
         self.assertEqual(self.out("printf 'Size: 9\\nSHA256: cc\\n' | apt_show_size_sha\n"), "9 cc\n")
         self.assertEqual(self.out("printf 'Package: x\\n' | apt_show_size_sha\n"), "")
+
+    # grub.cfg as rehearsal 3's image makes it: 10_linux's entries (grubcfg's
+    # line), 42_nx_rescue's entry (no overlayroot, root=LABEL=NX_ROOT),
+    # 43_intel_xe_mode's submenu (overlayroot, its own root=UUID=).
+    R, S = "11111111-1111-4111-8111-111111111111", "44444444-4444-4444-8444-444444444444"
+    GRUBCFG = f"""### BEGIN /etc/grub.d/00_header ###
+set default="0"
+### END /etc/grub.d/00_header ###
+
+### BEGIN /etc/grub.d/10_linux ###
+menuentry 'Nitrux' --class nitrux --class os $menuentry_id_option 'gnulinux-simple-x' {{
+	cryptomount -u 11111111111141118111111111111111
+	linux	/boot/vmlinuz-7.2.6-nitrux root=/dev/mapper/luks-{R}  amd_prefcore=enabled overlayroot=tmpfs:swap=1,recurse=0 quiet cryptdevice=UUID={R}:luks-{R} root=/dev/mapper/luks-{R} splash resume=/dev/mapper/luks-{S}
+	initrd	/boot/initrd.img-7.2.6-nitrux
+}}
+submenu 'Advanced options for Nitrux' $menuentry_id_option 'gnulinux-advanced-x' {{
+	menuentry 'Nitrux, with Linux 7.2.6-nitrux' --class nitrux {{
+		linux	/boot/vmlinuz-7.2.6-nitrux root=/dev/mapper/luks-{R}  amd_prefcore=enabled overlayroot=tmpfs:swap=1,recurse=0 quiet cryptdevice=UUID={R}:luks-{R} root=/dev/mapper/luks-{R} splash resume=/dev/mapper/luks-{S}
+		initrd	/boot/initrd.img-7.2.6-nitrux
+	}}
+}}
+### END /etc/grub.d/10_linux ###
+
+### BEGIN /etc/grub.d/42_nx_rescue ###
+menuentry 'Enter Rescue Mode (Restore NUTS Backup)' {{
+	search --no-floppy --label --set=root NX_ROOT
+	linux /boot/vmlinuz-7.2.6-nitrux root=LABEL=NX_ROOT nx_rescue=1
+	initrd /boot/initrd.img-7.2.6-nitrux
+}}
+### END /etc/grub.d/42_nx_rescue ###
+
+### BEGIN /etc/grub.d/43_intel_xe_mode ###
+submenu 'Nitrux [Intel Xe mode]' {{
+	menuentry 'Nitrux, Linux 7.2.6-nitrux [Intel Xe mode]' {{
+		linux /boot/vmlinuz-7.2.6-nitrux root=UUID=99999999-9999-4999-8999-999999999999 overlayroot=tmpfs:swap=1,recurse=0 quiet splash i915.force_probe=!* xe.force_probe=*
+		initrd /boot/initrd.img-7.2.6-nitrux
+	}}
+}}
+### END /etc/grub.d/43_intel_xe_mode ###
+"""
+
+    def judge(self, cfg):
+        f = self.tmpfile(cfg)
+        return self.sh(f"grub_linux_check {f} 7.2.6-nitrux {self.R} luks-{self.R} luks-{self.S}\n")
+
+    def test_grub_linux_check(self):
+        rc, out, err = self.judge(self.GRUBCFG)
+        self.assertEqual(rc, 0, out + err)
+        # Every linux line printed with its section and verdict.
+        self.assertEqual(len(re.findall(r"(?m)^    linux \[", out)), 4, out)
+        self.assertIn("linux [10_linux] grubcfg ok:", out)
+        self.assertIn("linux [42_nx_rescue] rescue ok: linux /boot/vmlinuz-7.2.6-nitrux root=LABEL=NX_ROOT nx_rescue=1", out)
+        self.assertIn("linux [43_intel_xe_mode] overlay ok:", out)
+        self.assertIn("grub_linux_check \"$cfg\"", CODE)
+        self.assertIn("rescue entry (42_nx_rescue)", CODE)
+
+    def test_grub_linux_check_fails(self):
+        g = self.GRUBCFG
+        xe = "overlayroot=tmpfs:swap=1,recurse=0 quiet splash i915"
+        rescue = "linux /boot/vmlinuz-7.2.6-nitrux root=LABEL=NX_ROOT nx_rescue=1\n"
+        lin10 = f"root=/dev/mapper/luks-{self.R} splash resume=/dev/mapper/luks-{self.S}\n"
+        for why, cfg, want in (
+                ("a normal entry without overlayroot", g.replace(xe, "quiet splash i915"),
+                 "43_intel_xe_mode] overlay FAIL no overlayroot"),
+                ("a 10_linux entry without overlayroot", g.replace("enabled overlayroot=tmpfs:swap=1,recurse=0 quiet", "enabled quiet", 1),
+                 "10_linux] grubcfg FAIL no overlayroot"),
+                ("no rescue entry", g.replace("\t" + rescue, ""), "0 nx_rescue=1 lines, not 1"),
+                ("two rescue entries", g.replace(rescue, rescue + "\t" + rescue), "2 nx_rescue=1 lines, not 1"),
+                ("the rescue entry by another root", g.replace("root=LABEL=NX_ROOT nx", "root=/dev/sda2 nx"),
+                 "rescue FAIL no root=LABEL=NX_ROOT"),
+                ("ro kept on the rescue entry", g.replace("NX_ROOT nx_rescue=1", "NX_ROOT ro nx_rescue=1"), "rescue FAIL ro;"),
+                ("ro kept on 10_linux's", g.replace(lin10, lin10.replace(" splash", " ro splash"), 1), "grubcfg FAIL ro;"),
+                ("10_linux without resume=", g.replace(f" resume=/dev/mapper/luks-{self.S}", ""), "no resume=/dev/mapper/luks-"),
+                ("no 10_linux kernel", g.replace("vmlinuz-7.2.6-nitrux root=/dev/mapper", "vmlinuz-7.1.0 root=/dev/mapper"),
+                 "no 10_linux line boots /boot/vmlinuz-7.2.6-nitrux")):
+            with self.subTest(why):
+                rc, out, err = self.judge(cfg)
+                self.assertNotEqual(rc, 0, why)
+                self.assertIn(want, out)
 
     def test_zone(self):
         z = self.tmpfile('<?xml version="1.0"?>\n<zone>\n  <short>Public</short>\n  <service name="dhcpv6-client"/>\n</zone>\n')

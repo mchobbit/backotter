@@ -201,6 +201,10 @@
 # Package Version prints "Package: x" lines.  deb_package_version uses
 # dpkg-deb --show; the SSH step's other parses are functions with unit
 # tests (apt_sim_installs, apt_show_size_sha, which reads all its input).
+# Rehearsal 3 stopped at the grub.cfg check: the image's 42_nx_rescue adds a
+# rescue entry (root=LABEL=NX_ROOT nx_rescue=1, no overlayroot, found by
+# GRUB's search --label NX_ROOT) and 43_intel_xe_mode a submenu (with
+# overlayroot): grub_linux_check judges each line and prints it.
 
 set -euo pipefail
 USAGE="usage: nitrux-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME"
@@ -706,6 +710,51 @@ shellprocess_script() {
              }
              gsub(/\$\{ROOT\}/, "/", out); print out
          }' "$1"
+}
+
+# grub_linux_check CFG KVER ROOT_LUKS_UUID ROOT_MAP SWAP_MAP: grub.cfg's
+# linux lines, each printed with its section (### BEGIN /etc/grub.d/...)
+# and its verdict; nonzero when one fails.  No line keeps a standalone ro
+# (undebianize's update-grub takes it off).  The one nx_rescue=1 line
+# (42_nx_rescue, nitrux-rescue-mode: it xfsrestores NX_ROOT, so no
+# overlayroot) has root=LABEL=NX_ROOT.  A recovery line ("single") is
+# judged only for ro.  Every other line has overlayroot=tmpfs:swap=1,
+# recurse=0 (43_intel_xe_mode's submenu too, with its own root=UUID=);
+# 10_linux's have grubcfg's cryptdevice=, root= and resume= (no SWAP_MAP
+# "": no resume=), and one of them boots /boot/vmlinuz-KVER.
+grub_linux_check() {
+    awk -v kver="$2" -v uuid="$3" -v map="$4" -v swap="$5" '
+        function has(l, w) { return index(" " l " ", " " w " ") > 0 }
+        /^### BEGIN \/etc\/grub\.d\// { sec = $3; sub(/^\/etc\/grub\.d\//, "", sec) }
+        /^### END / { sec = "" }
+        /^[ \t]*linux[ \t]/ {
+            l = $0; gsub(/[ \t]+/, " ", l); sub(/^ /, "", l); sub(/ $/, "", l)
+            why = ""
+            if (has(l, "nx_rescue=1")) {
+                kind = "rescue"; nres++
+                if (!has(l, "root=LABEL=NX_ROOT")) why = why " no root=LABEL=NX_ROOT;"
+            } else if (has(l, "single")) {
+                kind = "recovery"
+            } else {
+                kind = "overlay"
+                if (!has(l, "overlayroot=tmpfs:swap=1,recurse=0")) why = why " no overlayroot=tmpfs:swap=1,recurse=0;"
+                if (sec == "10_linux") {
+                    kind = "grubcfg"
+                    if (index(l, "linux /boot/vmlinuz-" kver " ") == 1) nk++
+                    if (!has(l, "cryptdevice=UUID=" uuid ":" map)) why = why " no cryptdevice=UUID=" uuid ":" map ";"
+                    if (!has(l, "root=/dev/mapper/" map)) why = why " no root=/dev/mapper/" map ";"
+                    if (swap != "" && !has(l, "resume=/dev/mapper/" swap)) why = why " no resume=/dev/mapper/" swap ";"
+                }
+            }
+            if (has(l, "ro")) why = why " ro;"
+            if (why != "") bad++
+            printf "    linux [%s] %s %s: %s\n", (sec == "" ? "-" : sec), kind, (why == "" ? "ok" : "FAIL" why), l
+        }
+        END {
+            if (nk < 1) { printf "    FAIL: no 10_linux line boots /boot/vmlinuz-%s\n", kver; bad++ }
+            if (nres != 1) { printf "    FAIL: %d nx_rescue=1 lines, not 1\n", nres; bad++ }
+            exit (bad > 0)
+        }' "$1"
 }
 
 # deb_package_version FILE: a .deb's "Package Version", one line, by the
@@ -1544,17 +1593,12 @@ check_writes
 step "checking the install"
 cfg=$T/boot/grub/grub.cfg
 kre=$(sed 's/[.+]/\\&/g' <<<"$KVER")
-# The kernel lines but recovery's ("single", GRUB_CMDLINE_LINUX only).
-lin=$(grep -E "^[[:space:]]*linux[[:space:]]+/boot/vmlinuz-${kre}[[:space:]]" "$cfg" | grep -vE '[[:space:]]single([[:space:]]|$)' || true)
-[[ -n $lin ]] || die "/boot/grub/grub.cfg doesn't boot /boot/vmlinuz-$KVER"
 grep -qE "^[[:space:]]*initrd[[:space:]](.*[[:space:]])?/boot/initrd\.img-${kre}\$" "$cfg" || die "/boot/grub/grub.cfg doesn't load $INITRD"
-while read -r l; do
-    [[ " $l " == *" overlayroot=tmpfs:swap=1,recurse=0 "* ]] || die "a kernel line of grub.cfg has no overlayroot=tmpfs:swap=1,recurse=0"
-    [[ " $l " != *" ro "* ]] || die "a kernel line of grub.cfg still has ro (undebianize's update-grub takes it off)"
-    [[ " $l " == *" cryptdevice=UUID=${LUKS_OF[NX_ROOT]}:${MAP_OF[NX_ROOT]} "* && " $l " == *" root=/dev/mapper/${MAP_OF[NX_ROOT]} "* ]] ||
-        die "a kernel line of grub.cfg lacks grubcfg's cryptdevice= or root="
-    [[ -z $SWAP_MAP || " $l " == *" resume=/dev/mapper/$SWAP_MAP "* ]] || die "a kernel line of grub.cfg lacks resume=/dev/mapper/$SWAP_MAP"
-done <<<"$lin"
+# Every linux line, judged (grub_linux_check); the rescue entry's logged.
+echo "    grub.cfg's linux lines:"
+grub_linux_check "$cfg" "$KVER" "${LUKS_OF[NX_ROOT]}" "${MAP_OF[NX_ROOT]}" "$SWAP_MAP" ||
+    die "grub.cfg's linux lines aren't as expected (each judged above)"
+echo "    rescue entry (42_nx_rescue): $(grep -m 1 -E '^[[:space:]]*linux[[:space:]].*[[:space:]]nx_rescue=1([[:space:]]|$)' "$cfg" | sed 's/^[[:space:]]*//')"
 nodash=${LUKS_OF[NX_ROOT]//-/}
 grep -qE "^[[:space:]]*cryptomount -u (${nodash}|${LUKS_OF[NX_ROOT]})" "$cfg" || die "/boot/grub/grub.cfg has no cryptomount for NX_ROOT"
 ! grep -q '^[[:space:]]*menuentry .*(on /dev/' "$cfg" || die "/boot/grub/grub.cfg lists another disk's system (os-prober ran)"

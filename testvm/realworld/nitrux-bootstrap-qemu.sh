@@ -47,8 +47,10 @@
 #              (overlayroot) over /media/root-ro, the XFS on luks-<NX_ROOT>;
 #              /home and /var/lib f2fs on their luks-<UUID>; the swap on
 #              luks-<SWAP>; fstab's, crypttab's and /etc/conf.d/dmcrypt's
-#              lines; grub.cfg's kernel lines with overlayroot and without
-#              ro, /proc/cmdline the same; the initramfs with cryptroot and
+#              lines; grub.cfg's linux lines judged by the bootstrap's
+#              grub_linux_check (overlayroot on all but the one rescue
+#              entry, nx_rescue=1 root=LABEL=NX_ROOT; none with ro),
+#              /proc/cmdline with overlayroot and grubcfg's parameters; the initramfs with cryptroot and
 #              the key file; ssh and avahi-daemon started by OpenRC.  Then
 #              the "Unverified" items of docs/design/nitrux.md, printed with
 #              what this boot shows of each.  Then BackShot1's scripts
@@ -110,6 +112,11 @@ F2FS_OPTS=compress_algorithm=zstd:6,compress_chksum,atgc,gc_merge,lazytime
 export PATH=$PATH:/usr/sbin:/sbin
 fails=()
 die() { echo "nitrux-bootstrap-qemu: $*" >&2; exit 1; }
+# grub_linux_check, the bootstrap's own judge of grub.cfg's linux lines
+# (the rescue entry, 10_linux's, the Xe submenu's), run here on the guest's
+# grub.cfg.
+eval "$(sed -n '/^grub_linux_check() {$/,/^}$/p' "$HERE/nitrux-bootstrap.sh")"
+declare -F grub_linux_check >/dev/null || die "no grub_linux_check in $HERE/nitrux-bootstrap.sh"
 check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
 # What `backshot1 stage` copies of BackShot1's onto the drive (its scp line,
 # but the binaries: bs1-adopt and bs1-verify --unlock need none).
@@ -487,18 +494,21 @@ tmpfs /tmp tmpfs defaults,noatime,mode=1777 0 0\""
                      test \"\$(stat -c %a.%s /media/root-ro/crypto_keyfile.bin)\" = 600.2048"
         check "/etc/conf.d/dmcrypt ends with /home's and /var/lib's targets (source by UUID, the key file)" \
             on root "test \"\$(grep -E '^(target|source|key)=' /etc/conf.d/dmcrypt | tail -n 6)\" = \"\$(for p in $HOMEP $VARP; do u=\$(cryptsetup luksUUID /dev/\$p); printf 'target=luks-%s\nsource=/dev/disk/by-uuid/%s\nkey=/crypto_keyfile.bin\n' \$u \$u; done)\""
-        check "grub.cfg's kernel lines (not recovery's) and /proc/cmdline: overlayroot=tmpfs:swap=1,recurse=0, cryptdevice= and root= for NX_ROOT, resume= for the swap, no ro" \
-            on root "u=$uuid; s=\$(cryptsetup luksUUID /dev/$SWAPP); l=\$(grep -E '^\s*linux\s+/boot/vmlinuz-$KVER\s' /boot/grub/grub.cfg | grep -vE '\ssingle(\s|\$)') && test -n \"\$l\" &&
-                     for x in \"\$l\" \"\$(cat /proc/cmdline)\"; do
-                         printf '%s\n' \"\$x\" | while read -r k; do
-                             k=\" \$k \"
-                             case \$k in *' overlayroot=tmpfs:swap=1,recurse=0 '*) ;; *) exit 1 ;; esac
-                             case \$k in *\" cryptdevice=UUID=\$u:luks-\$u \"*) ;; *) exit 1 ;; esac
-                             case \$k in *\" root=/dev/mapper/luks-\$u \"*) ;; *) exit 1 ;; esac
-                             case \$k in *\" resume=/dev/mapper/luks-\$s \"*) ;; *) exit 1 ;; esac
-                             case \$k in *' ro '*) exit 1 ;; esac
-                         done || exit 1
-                     done"
+        # grub.cfg's linux lines, each judged and printed: overlayroot on
+        # all but the rescue entry (exactly one, nx_rescue=1,
+        # root=LABEL=NX_ROOT), grubcfg's cryptdevice=, root= and resume= on
+        # 10_linux's, no ro anywhere.
+        swapu=$(on root "cryptsetup luksUUID /dev/$SWAPP" || true)
+        on root 'cat /boot/grub/grub.cfg' >"$W/grub.cfg" 2>/dev/null || : >"$W/grub.cfg"
+        check "grub.cfg's linux lines: overlayroot=tmpfs:swap=1,recurse=0 on all but the one rescue entry (nx_rescue=1, root=LABEL=NX_ROOT), cryptdevice=, root= and resume= on 10_linux's, no ro (grub.cfg)" \
+            grub_linux_check "$W/grub.cfg" "$KVER" "$uuid" "luks-$uuid" "luks-$swapu"
+        check "/proc/cmdline: overlayroot=tmpfs:swap=1,recurse=0, cryptdevice= and root= for NX_ROOT, resume= for the swap, no ro" \
+            on root "u=$uuid; s=\$(cryptsetup luksUUID /dev/$SWAPP); k=\" \$(cat /proc/cmdline) \";
+                     case \$k in *' overlayroot=tmpfs:swap=1,recurse=0 '*) ;; *) exit 1 ;; esac
+                     case \$k in *\" cryptdevice=UUID=\$u:luks-\$u \"*) ;; *) exit 1 ;; esac
+                     case \$k in *\" root=/dev/mapper/luks-\$u \"*) ;; *) exit 1 ;; esac
+                     case \$k in *\" resume=/dev/mapper/luks-\$s \"*) ;; *) exit 1 ;; esac
+                     case \$k in *' ro '*) exit 1 ;; esac"
         check "GRUB: GRUB_ENABLE_CRYPTODISK=y, GRUB_DISTRIBUTOR 'Nitrux', cryptomount, no os-prober entry" \
             on root "grep -qx GRUB_ENABLE_CRYPTODISK=y /etc/default/grub && grep -qxE \"GRUB_DISTRIBUTOR=['\\\"]?Nitrux['\\\"]?\" /etc/default/grub &&
                      grep -qE '^\s*cryptomount -u ' /boot/grub/grub.cfg && ! grep -q '(on /dev/' /boot/grub/grub.cfg"

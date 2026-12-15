@@ -3125,3 +3125,84 @@ fn an_easyos_working_partition_is_refused_with_the_way_to_read_it() {
     assert!(text.contains("/dev/vda2:/easyos") && text.contains("dump --disk"), "{text}");
     all_closed(&f, &["/dev/vda"]);
 }
+
+/// `close::release` over a fake /proc: the first process found in a
+/// namespace (a udev worker) is gone before nsenter opens it; the next
+/// process in that namespace (udevd) takes the tree out instead.
+#[test]
+fn release_survives_a_process_gone() {
+    struct P {
+        procs: RefCell<BTreeMap<String, String>>,
+        calls: RefCell<Vec<String>>,
+    }
+    impl Host for P {
+        fn run(&self, argv: &[&str]) -> Out {
+            // nsenter -t PID ...: the worker is gone by then.
+            if argv[2] == "27677" {
+                self.procs.borrow_mut().remove("27677");
+                return Out::fail(1, "nsenter: cannot open /proc/27677/ns/mnt: No such file or directory");
+            }
+            self.calls.borrow_mut().push(argv.join(" "));
+            Out::text("")
+        }
+        fn read(&self, path: &str) -> Option<String> {
+            let pid = path.strip_prefix("/proc/")?.strip_suffix("/mountinfo")?;
+            self.procs.borrow().get(pid)?;
+            Some("22 1 0:40 / /mnt/bko-src rw - ext4 /dev/vda2 rw\n".into())
+        }
+        fn read_dev(&self, _: &str, _: usize) -> Option<Vec<u8>> {
+            None
+        }
+        fn lexists(&self, _: &str) -> bool {
+            false
+        }
+        fn is_real_dir(&self, _: &str) -> bool {
+            false
+        }
+        fn readlink(&self, path: &str) -> Option<String> {
+            if path == "/proc/self/ns/mnt" {
+                return Some("mnt:[1]".into());
+            }
+            let pid = path.strip_prefix("/proc/")?.strip_suffix("/ns/mnt")?;
+            self.procs.borrow().get(pid).cloned()
+        }
+        fn realpath(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn list(&self, path: &str) -> Vec<String> {
+            assert_eq!(path, "/proc");
+            vec!["27677".into(), "464".into(), "468".into(), "self".into()]
+        }
+        fn mkdir(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn write_private(&self, _: &str, _: &str, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn remove(&self, _: &str) {}
+        fn lock(&self, _: &str) -> Result<Option<Box<dyn std::any::Any>>, String> {
+            Ok(None)
+        }
+        fn key_problem(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn sleep(&self, _: u64) {}
+        fn log(&self, _: &str) {}
+    }
+    let h = P {
+        procs: RefCell::new(
+            [("27677", "mnt:[2]"), ("464", "mnt:[3]"), ("468", "mnt:[2]")]
+                .map(|(p, n)| (p.to_string(), n.to_string()))
+                .into(),
+        ),
+        calls: RefCell::new(Vec::new()),
+    };
+    super::close::release(&h, &["/mnt/bko-src".to_string()]);
+    assert_eq!(
+        *h.calls.borrow(),
+        [
+            "nsenter -t 464 -m umount --recursive /mnt/bko-src",
+            "nsenter -t 468 -m umount --recursive /mnt/bko-src",
+        ]
+    );
+}

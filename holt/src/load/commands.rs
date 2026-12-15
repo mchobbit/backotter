@@ -10959,7 +10959,12 @@ impl Builder<'_> {
         // A snap's namespace has the target under /var/lib/snapd/hostfs as
         // well: every mount point whose path ends in the target's goes.
         // With nothing mounted at the target itself, so too every mount
-        // under such a path, deepest first.
+        // under such a path, deepest first.  The process a namespace is
+        // entered by may be a short-lived one (a udev worker) gone before
+        // nsenter opens its namespace ("cannot open /proc/PID/ns/mnt"):
+        // the namespace counts as done only if that process is still in it
+        // afterwards, else the next process in it (udevd itself) does it
+        // again (ImgTest2 ubuntu24+img, 2026-12-15: the pool stayed busy).
         let qt = shell_quote(t);
         let ns_script = if qt == *t && !t.bytes().any(|b| matches!(b, b'.' | b'^')) {
             let at = if rooted {
@@ -10976,9 +10981,10 @@ impl Builder<'_> {
                  at() {{ {at}; }}; \
                  for f in /proc/[0-9]*/mountinfo; do grep -q '{t}[ /]' \"$f\" 2>/dev/null || continue; \
                  p=${{f#/proc/}}; p=${{p%/mountinfo}}; ns=$(readlink /proc/$p/ns/mnt) || continue; \
-                 case $seen in *\" $ns \"*) continue;; esac; seen=\"$seen$ns \"; \
+                 case $seen in *\" $ns \"*) continue;; esac; \
                  echo \"unmounting {t} in $ns (pid $p, $(cat /proc/$p/comm))\"; \
-                 for m in $(at <\"$f\"); do nsenter -t \"$p\" -m umount --recursive \"$m\" || true; done; done; \
+                 for m in $(at <\"$f\"); do nsenter -t \"$p\" -m umount --recursive \"$m\" || true; done; \
+                 [ \"$(readlink /proc/$p/ns/mnt 2>/dev/null)\" != \"$ns\" ] || seen=\"$seen$ns \"; done; \
                  awk '{{ for (i = 7; i < NF; i++) if ($i == \"-\") {{ if ($(i + 1) == \"nsfs\" && $4 ~ /^mnt:\\[/) print $4, $5; break }} }}' /proc/self/mountinfo | \
                  while read -r ns b; do case $seen in *\" $ns \"*) continue;; esac; seen=\"$seen$ns \"; \
                  ms=$(nsenter --mount=\"$b\" cat /proc/self/mountinfo | at); [ -n \"$ms\" ] || continue; \
@@ -10996,9 +11002,10 @@ impl Builder<'_> {
                  at() {{ {at}; }}; \
                  for f in /proc/[0-9]*/mountinfo; do grep -Fq -- \"$t\" \"$f\" 2>/dev/null || continue; \
                  p=${{f#/proc/}}; p=${{p%/mountinfo}}; ns=$(readlink /proc/$p/ns/mnt) || continue; \
-                 case $seen in *\" $ns \"*) continue;; esac; seen=\"$seen$ns \"; \
+                 case $seen in *\" $ns \"*) continue;; esac; \
                  echo \"unmounting $t in $ns (pid $p, $(cat /proc/$p/comm))\"; \
-                 at <\"$f\" | while IFS= read -r m; do nsenter -t \"$p\" -m umount --recursive \"$m\" || true; done; done; \
+                 at <\"$f\" | while IFS= read -r m; do nsenter -t \"$p\" -m umount --recursive \"$m\" || true; done; \
+                 [ \"$(readlink /proc/$p/ns/mnt 2>/dev/null)\" != \"$ns\" ] || seen=\"$seen$ns \"; done; \
                  awk '{{ for (i = 7; i < NF; i++) if ($i == \"-\") {{ if ($(i + 1) == \"nsfs\" && $4 ~ /^mnt:\\[/) print $4, $5; break }} }}' /proc/self/mountinfo | \
                  while read -r ns b; do case $seen in *\" $ns \"*) continue;; esac; seen=\"$seen$ns \"; \
                  ms=$(nsenter --mount=\"$b\" cat /proc/self/mountinfo | at); [ -n \"$ms\" ] || continue; \

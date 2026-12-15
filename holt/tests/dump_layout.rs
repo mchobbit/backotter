@@ -2,6 +2,16 @@
 //! `bko-holt dump` (the binary) on the same sysroots: the same bytes, or the
 //! same refusal (exit status, message, usage, report hint).
 //!
+//! What it shows: that the binary hands each flag to `dump_layout` as the
+//! matching `DumpRequest` field, and prints its refusals as before.  The
+//! fixture is made so that each flag tried changes the layout
+//! (`--keyboard-desktop` a user's desktop layout, `--only-disk` a second
+//! disk left out), so a flag dropped on either side fails here.  It does
+//! not by itself show that `bko-holt dump`'s output is what it was before
+//! BB0: the binary calls `dump_layout` too.  For that, set BKO_HOLT_BIN to
+//! an older `bko-holt` (BB0's check ran it against the binary before it);
+//! the layout's own contents are tested where they are made.
+//!
 //! One test in this file on purpose: it sets `SOURCE_DATE_EPOCH` in this
 //! process, so that both sides stamp the same time, and nothing else may run
 //! beside it.
@@ -61,15 +71,41 @@ fn dump_layout_is_bko_holt_dump() {
     unsafe { std::env::set_var("SOURCE_DATE_EPOCH", EPOCH) };
 
     let t = Tree::new("dl-cli-sysroot");
-    t.debian13().disk("vda", "254:0", &vec![0u8; 1 << 20], 512);
+    // Two disks, and a user whose KDE layout --keyboard-desktop reads.
+    t.debian13()
+        .disk("vda", "254:0", &vec![0u8; 1 << 20], 512)
+        .disk("vdb", "254:16", &vec![0u8; 1 << 20], 512)
+        .file(
+            "/etc/passwd",
+            "root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000::/home/alice:/bin/bash\n",
+        )
+        .file(
+            "/home/alice/.config/kxkbrc",
+            "[Layout]\nLayoutList=de\nUse=true\n",
+        );
     let root = t.root().to_str().unwrap();
     let req = DumpRequest {
         sysroot: Some(root.to_string()),
         ..DumpRequest::default()
     };
-    // A layout, indented and compact, with the keyboard flag, one disk kept.
+    // A layout, indented and compact, with the keyboard flag, one disk kept;
+    // each flag changes it.
     let text = dump_layout(&req).unwrap();
     assert!(text.starts_with("{\n  \"format\": \"bko-holt\",\n"));
+    assert!(text.contains("\"vda\"") && text.contains("\"vdb\""), "{text}");
+    assert!(!text.contains("kxkbrc"), "{text}");
+    let kb = dump_layout(&DumpRequest {
+        keyboard_desktop: true,
+        ..req.clone()
+    })
+    .unwrap();
+    assert!(kb.contains("\"kxkbrc\"") && kb.contains("\"de\""), "{kb}");
+    let one = dump_layout(&DumpRequest {
+        only: vec!["vda".into()],
+        ..req.clone()
+    })
+    .unwrap();
+    assert!(one.contains("\"vda\"") && !one.contains("vdb"), "{one}");
     same(&["--sysroot", root], &req);
     same(
         &["--compact", "--sysroot", root],

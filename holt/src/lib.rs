@@ -257,6 +257,21 @@ impl DumpError {
 /// scrubbed out of it, and the `LAYOUT_MAX` check.  Ok: the bytes
 /// `bko-holt dump` writes.
 ///
+/// # Side effects
+///
+/// Without `sysroot`, run chrooted into a system `bko-holt source open`
+/// mounted (`source::chrooted_source`), it mounts that system's view
+/// (`source::enter_source_view`): the calling thread leaves its mount
+/// namespace for a private one (unshare(CLONE_NEWNS), `/` made rprivate)
+/// and the view's layers are mounted over `/usr`, `/etc` and `/opt` there,
+/// for the rest of the thread's life; nothing undoes them.  So call it
+/// there once per process, before any other thread is started (unshare
+/// refuses a thread that shares its filesystem attributes: exit status 3,
+/// "no mount namespace of its own"); a second call mounts the layers again
+/// over the first.  `bko-holt dump` calls it once.  With `sysroot`, or on
+/// a running system (where `/` is init's root, in its mount namespace or
+/// a private one), it changes nothing.
+///
 /// # Errors
 ///
 /// As `bko-holt dump` refuses: the exit status, the message, and whether
@@ -477,5 +492,31 @@ mod dump_layout_tests {
             v.compact()
         };
         assert_eq!(drop_ts(&pretty), drop_ts(&compact));
+    }
+
+    /// A recovery key in a file whose text the dump copies (the kernel
+    /// version string) never reaches the layout, indented or compact.
+    #[test]
+    fn recovery_keys_are_scrubbed() {
+        let key = "12345-00001-65535-00256-54321-00000-11111-22222";
+        let t = Tree::new("dl-scrub");
+        t.debian13()
+            .disk("vda", "254:0", &vec![0u8; 1 << 20], 512)
+            .file("/proc/sys/kernel/version", format!("#1 SMP {key}\n"));
+        let req = DumpRequest {
+            sysroot: Some(t.root().to_str().unwrap().to_string()),
+            ..DumpRequest::default()
+        };
+        for compact in [false, true] {
+            let text = dump_layout(&DumpRequest {
+                compact,
+                ..req.clone()
+            })
+            .unwrap();
+            assert!(
+                text.contains("#1 SMP <recovery-key>") && !text.contains(key),
+                "{text}"
+            );
+        }
     }
 }

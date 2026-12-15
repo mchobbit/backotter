@@ -1113,71 +1113,97 @@ struct Backup {
 /// The script that writes the backups again in the directory `$b`, using
 /// the directory `meta` (load's, in RAM) for the new providers' metadata
 /// as read now.  First which providers had a backup there, all of them
-/// before anything is written; then every new backup, under a temporary
-/// name, and only when all are written each put in place; then each
-/// written one's old names removed, never a name some provider's new
-/// backup now holds.  One provider's new name can be another's old one (a
-/// mirror restored with its disks' names shifted or swapped).
+/// before anything is written; then every new backup read into `meta`, and
+/// only when all are read each put in place; then each written one's old
+/// names removed, never a name some provider's new backup now holds.  One
+/// provider's new name can be another's old one (a mirror restored with its
+/// disks' names shifted or swapped).  Nothing but the backups' own names is
+/// written in `$b` when no name is shared so, so a name kept (the source's
+/// device and the new one the same) is written over in place and the
+/// directory keeps the times the restore gave it.
 ///
 /// The boot stage runs again (after a rescue reboot, or a retry after a
 /// failed step), so the script must too: a name that is another
 /// provider's new name counts as this provider's old backup only while it
 /// isn't that provider's metadata as it is now (an old backup describes a
-/// master key and salt that no longer exist); a provider's own new name
-/// holding its own metadata means it had one; and a temporary name left
-/// by a run stopped in the middle means the same.  A provider whose
-/// backup can't be written fails the script with every name as it was.
+/// master key and salt that no longer exist), and a provider's own new name
+/// holding its own metadata means it had one.  Once one provider's new
+/// backup goes over another's old name, the names alone can no longer tell
+/// (a write stopped part-way leaves a name holding neither), so when names
+/// are shared, which providers had one is kept in `$b/.bko-had`, written
+/// and synced before the first name is written over and removed only when
+/// all is done; a run that finds it takes it as it is.  A provider whose
+/// backup can't be read fails the script with every name as it was.
 fn backup_script(bs: &[Backup], meta: &str) -> String {
     let q = crate::load::shell_quote;
     let at = |n: &str| format!("\"$b\"/{}", q(&format!("{n}.eli")));
-    let tmp = |b: &Backup| at(&format!(".bko-new.{}", b.tgt));
     let owner = |n: &str| bs.iter().position(|b| b.tgt == n);
+    let shared = bs
+        .iter()
+        .enumerate()
+        .any(|(i, b)| b.cands.iter().any(|n| owner(n).is_some_and(|j| j != i)));
+    let had = "\"$b\"/.bko-had";
     let mut s = format!(
         "umask 077; d={}; rm -rf \"$d\"; mkdir -p \"$d\" || exit 1; trap 'rm -rf \"$d\"' EXIT; m() {{ [ -f \"$d\"/$1 ] || geli backup \"$2\" \"$d\"/$1 || exit 1; }}; ",
         q(meta)
     );
+    let mut find = String::new();
     for (i, b) in bs.iter().enumerate() {
         s += &format!("f{i}=; ");
         for n in &b.cands {
             match owner(n) {
                 Some(j) if j != i => {
-                    s += &format!(
+                    find += &format!(
                         "[ ! -f {f} ] || {{ m {j} {dev}; cmp -s {f} \"$d\"/{j}; }} || f{i}=1; ",
                         f = at(n),
                         dev = q(&bs[j].dev)
                     );
                 }
-                _ => s += &format!("[ ! -f {} ] || f{i}=1; ", at(n)),
+                _ => find += &format!("[ ! -f {} ] || f{i}=1; ", at(n)),
             }
         }
         if !b.cands.contains(&b.tgt) {
-            s += &format!(
+            find += &format!(
                 "[ ! -f {f} ] || {{ m {i} {dev}; ! cmp -s {f} \"$d\"/{i}; }} || f{i}=1; ",
                 f = at(&b.tgt),
                 dev = q(&b.dev)
             );
         }
-        s += &format!("[ ! -f {} ] || f{i}=1; ", tmp(b));
     }
-    s += "e=0; ";
-    for (i, b) in bs.iter().enumerate() {
+    if shared {
+        let arms: String = bs
+            .iter()
+            .enumerate()
+            .map(|(i, b)| format!("{}) f{i}=1 ;; ", q(&b.tgt)))
+            .collect();
         s += &format!(
-            "[ -z \"$f{i}\" ] || geli backup {} {} || e=1; ",
-            q(&b.dev),
-            tmp(b)
+            "if [ -f {had} ]; then while read -r n; do case $n in {arms}esac; done < {had}; else {find}fi; "
+        );
+    } else {
+        s += &find;
+    }
+    // Every new backup read before any name is written: one that can't be
+    // leaves them all as they were.
+    for (i, b) in bs.iter().enumerate() {
+        s += &format!("[ -z \"$f{i}\" ] || m {i} {}; ", q(&b.dev));
+    }
+    if shared {
+        let any: String = (0..bs.len()).map(|i| format!("$f{i}")).collect();
+        let lines: String = bs
+            .iter()
+            .enumerate()
+            .map(|(i, b)| format!("[ -z \"$f{i}\" ] || echo {}; ", q(&b.tgt)))
+            .collect();
+        s += &format!(
+            "[ -z \"{any}\" ] || [ -f {had} ] || {{ {{ {lines}}} > {had}.new && mv {had}.new {had} && sync; }} || exit 1; "
         );
     }
-    s += &format!(
-        "[ $e = 0 ] || {{ rm -f {}; exit 1; }}; ",
-        bs.iter().map(tmp).collect::<Vec<_>>().join(" ")
-    );
     // Written over an existing name, a backup keeps that file's inode,
     // owner and mode, as geli backup's own write did.
     for (i, b) in bs.iter().enumerate() {
         s += &format!(
-            "[ -z \"$f{i}\" ] || {{ cat {t} > {f} && rm -f {t}; }} || exit 1; ",
-            t = tmp(b),
-            f = at(&b.tgt)
+            "[ -z \"$f{i}\" ] || cat \"$d\"/{i} > {} || exit 1; ",
+            at(&b.tgt)
         );
     }
     for (i, b) in bs.iter().enumerate() {
@@ -1191,6 +1217,9 @@ fn backup_script(bs: &[Backup], meta: &str) -> String {
         if !rm.is_empty() {
             s += &format!("[ -z \"$f{i}\" ] || {{ {rm}}}; ");
         }
+    }
+    if shared {
+        s += &format!("rm -f {had} || exit 1; ");
     }
     s += "exit 0";
     s
@@ -2130,12 +2159,14 @@ mod tests {
         for want in [
             "b=/mnt/bko-target/var/backups; ",
             "f0=; [ ! -f \"$b\"/vtbd0p3.eli ] || f0=1; ",
-            "[ -z \"$f0\" ] || geli backup /dev/vtbd1p3 \"$b\"/.bko-new.vtbd1p3.eli || e=1; ",
-            "cat \"$b\"/.bko-new.vtbd1p3.eli > \"$b\"/vtbd1p3.eli && ",
+            "[ -z \"$f0\" ] || m 0 /dev/vtbd1p3; ",
+            "[ -z \"$f0\" ] || cat \"$d\"/0 > \"$b\"/vtbd1p3.eli || exit 1; ",
             "[ -z \"$f0\" ] || { rm -f \"$b\"/vtbd0p3.eli; }; ",
         ] {
             assert!(bk.contains(want), "{want}: {bk}");
         }
+        // One provider, no name shared: nothing else written in $b.
+        assert!(!bk.contains(".bko-had"), "{bk}");
         assert!(!bt.iter().any(|x| x.contains("setkey")));
     }
 
@@ -2652,10 +2683,9 @@ mod tests {
         assert!(o.status.success(), "{o:?}");
         assert!(!t.join("bootpool/boot/vtbd0p3.eli").exists());
         let new = t.join("bootpool/boot/vtbd1p3.eli");
-        let tr = std::fs::canonicalize(&t).unwrap();
         assert_eq!(
             std::fs::read_to_string(&new).unwrap(),
-            format!("backup /dev/vtbd1p3 {}/bootpool/boot/.bko-new.vtbd1p3.eli\n", tr.display())
+            format!("backup /dev/vtbd1p3 {meta}/geli-meta/0\n")
         );
         assert_eq!(std::fs::metadata(&new).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::read_to_string(t.join("bootpool/boot/other.eli")).unwrap(), "kept");
@@ -2687,7 +2717,9 @@ mod tests {
     /// when one provider's backup fails, every name stays as it was and
     /// the script fails.  The boot stage runs again (a rescue reboot, a
     /// retry): every case ends the same after a second run, and a failed
-    /// run's retry ends as a run that never failed.
+    /// run's retry ends as a run that never failed, also one stopped while
+    /// writing a name over another provider's old one, or a failed run
+    /// after that; a name kept leaves the directory's times alone.
     #[test]
     fn a_mirrors_backups_survive_shifted_and_swapped_names() {
         use std::os::unix::fs::PermissionsExt;
@@ -2702,6 +2734,14 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(bin.join("geli"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A cat that fails with $FAIL "cat", its target already truncated
+        // by the shell (a write stopped part-way, or a full disk).
+        std::fs::write(
+            bin.join("cat"),
+            "#!/bin/sh\n[ \"$FAIL\" != cat ] || exit 1\nexec /bin/cat \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(bin.join("cat"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
         let meta = tmp.path().join("meta").display().to_string();
         let bk = |src: &str, dev: &str| Backup {
@@ -2807,13 +2847,13 @@ mod tests {
         );
         // A run stopped between its writes (power lost): the first
         // provider's backup in place over the second's old one, the
-        // second's still under its temporary name.  The next run still
-        // knows the second had one.
+        // second's not yet written.  The next run still knows the second
+        // had one.
         let d = tmp.path().join("stopped");
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("vtbd0p4.eli"), "old").unwrap();
         std::fs::write(d.join("vtbd1p4.eli"), "/dev/vtbd1p4\n").unwrap();
-        std::fs::write(d.join(".bko-new.vtbd2p4.eli"), "/dev/vtbd2p4\n").unwrap();
+        std::fs::write(d.join(".bko-had"), "vtbd1p4\nvtbd2p4\n").unwrap();
         for p in std::fs::read_dir(&d).unwrap() {
             std::fs::set_permissions(p.unwrap().path(), std::fs::Permissions::from_mode(0o600)).unwrap();
         }
@@ -2824,6 +2864,46 @@ mod tests {
                 f(&[("vtbd1p4.eli", "/dev/vtbd1p4 600"), ("vtbd2p4.eli", "/dev/vtbd2p4 600")])
             )
         );
+        // The first write stopped part-way over a name the second provider
+        // never had (vtbd1p4.eli left empty): the retry still gives it none.
+        let one = f(&[("vtbd1p4.eli", "/dev/vtbd1p4 600")]);
+        assert_eq!(runs("cutone", &shift, &["vtbd0p4"], &["cat", ""]), (vec![false, true], one.clone()));
+        assert_eq!(runs("cutone2", &shift, &["vtbd0p4"], &["cat", "", ""]), (vec![false, true, true], one));
+        // The same over the second's old backup, then a run whose backup
+        // fails, then the retry: the second keeps its backup.
+        let both = f(&[("vtbd1p4.eli", "/dev/vtbd1p4 600"), ("vtbd2p4.eli", "/dev/vtbd2p4 600")]);
+        assert_eq!(
+            runs("cutbad", &shift, &["vtbd0p4", "vtbd1p4"], &["cat", "/dev/vtbd2p4", ""]),
+            (vec![false, false, true], both)
+        );
+        assert_eq!(
+            runs("cutswap", &swap, &["ada0p4", "ada1p4"], &["cat", "/dev/ada0p4", "", ""]),
+            (
+                vec![false, false, true, true],
+                f(&[("ada0p4.eli", "/dev/ada0p4 600"), ("ada1p4.eli", "/dev/ada1p4 600")])
+            )
+        );
+        // A name kept: written over in place, the directory's times as the
+        // restore set them.
+        let d = tmp.path().join("kept");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("vtbd0p4.eli"), "old").unwrap();
+        let st = std::process::Command::new("touch")
+            .args(["-t", "200101010000"])
+            .arg(&d)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let before = std::fs::metadata(&d).unwrap().modified().unwrap();
+        let o = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("b={}; {}", d.display(), backup_script(&same, &meta)))
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        assert_eq!(std::fs::read_to_string(d.join("vtbd0p4.eli")).unwrap(), "/dev/vtbd0p4\n");
+        assert_eq!(std::fs::metadata(&d).unwrap().modified().unwrap(), before);
     }
 
     /// The boot-pool layout's ESP (F11): fstab says /boot/efi, /boot being

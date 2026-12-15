@@ -4,8 +4,9 @@
 bko-holt's supported Linux OSes, on the branch `os/nitrux` (CLAUDE.md "OS
 branches", docs/os-branches.md). This is the gate's first item: sources, the
 installer's layout, what is read-only, how updates are applied, what a
-restore must recreate, and the unverified assumptions. **Not yet approved;
-nothing is built.** The decisions are in the last section.
+restore must recreate, and the unverified assumptions. **Approved by the
+user 2026-12-15 with every recommended decision** (the last section), along
+with downloading the mesa ISO.
 
 It is written against the other immutable systems bko-holt supports:
 Vanilla OS (docs/design/vanillaos.md, ABRoot's A/B roots), Aeon/MicroOS
@@ -323,6 +324,8 @@ system and is read as one.
 
 ## Decisions for the user
 
+**Approved by the user 2026-12-15: every recommendation as written.**
+
 1. **What is supported:** `nitrux` `7` by the major, Nitrux's encrypted
    and plain Calamares layouts with overlayroot on (recommended); or 7.0.0
    only, by the full version.
@@ -339,3 +342,97 @@ system and is read as one.
    (stricter, but every running system has some).
 5. **Changed UUIDs:** refused in v1 (recommended); or regenerate the
    initramfs and grub.cfg in a chroot (+1 d).
+
+## What the ISO showed (N1a, 2026-12-15)
+
+The mesa ISO, read without booting: `bsdtar` for the ISO's files and
+`unsquashfs -cat` for `casper/filesystem.squashfs`, on czerny. Where this
+section and the sections above disagree, this one wins.
+
+**The ISO.** `nitrux-contemporary-cachy-mesa-5dbf2755-amd64.iso`,
+2,793,234,432 bytes, SHA-512 matches SourceForge's
+`Release/SHA512/nitrux-contemporary-cachy-mesa-5dbf2755-amd64.sha512`
+(`1959bc45...5f7439`). `gpg --verify` with the detached `.asc`: **GOODSIG**
+and VALIDSIG from `4B9AC6E0DC32598D1352A2269BADD780C10AA9DB` ("Nitrux
+Latinoamericana S.C. (Nitrux Sign Key) <hello@nxos.org>", rsa3072, made
+2026-01-07, expires 2027-03-25), signed 2026-10-08. The key came from
+keyserver.ubuntu.com over HTTPS, and its fingerprint is the one the 7.0.0
+announcement gives. The ISO, its `.sha512`, its `.asc` and the key
+(`nitrux-key.asc`) are on czerny in `/bkoscratch/rebuild-inputs/nitrux7/`.
+
+**os-release** (settles unverified item 6): `NAME="Nitrux"`, `ID=nitrux`,
+`ID_LIKE=linux`, `VERSION_ID="7.0.0"`, `VERSION="7.0.0"`,
+`PRETTY_NAME="Nitrux 7.0.0"`, `VERSION_CODENAME=nitrux`.
+
+**The installer is Calamares 3.4.2**, with a different sequence from the
+repository's head. The exec steps, in order: partition, mount, unpackfs,
+machineid, locale, keyboard, localecfg, **luksbootkeyfile, fstab,
+openrcdmcryptcfg** (`/etc/conf.d/dmcrypt`), users, displaymanager (greetd),
+networkcfg, hwclock, services-openrc (disables `gpu-vendor-check`),
+`nx-SP#01linker` (`/usr/bin/linker`: links `/usr/bin/apt*` and `dpkg*` to
+`/opt/1..36`), `nx-SP#02initrd` (`MODULES=most` to `dep`), initramfscfg,
+initramfs (`kernel: all`), grubcfg, bootloader, packages (removes calamares,
+calamares-settings-nitrux, casper, nitrux-live-user, rsync, python3-toml),
+`nx-SP#03rdpkg` (`undebianize`), `nx-SP#04greetd`, umount. There is **no
+`select-kernel` step** in 7.0.0: the image has one kernel,
+`7.2.6-nitrux` (`/boot/vmlinuz-7.2.6-nitrux`, an initrd of 145 MB built
+with `MODULES=most`).
+
+**`undebianize` takes dpkg and apt out of the installed system.** It
+force-removes the apt packages, deletes dpkg's and apt's programs, `/etc/apt`,
+`/etc/dpkg`, **`/var/lib/dpkg`**, `/var/lib/apt/lists`, `/var/cache/apt`,
+deletes the live user `nitrux`, runs `update-grub`, and points every `apt*`
+and `dpkg*` name at `/usr/bin/nx-pkgmgr-policy`. So the installed Nitrux has
+no package database: whatever bko-holt reads from dpkg on Debian (the
+package list in the report, `osrel`'s package checks) finds nothing, and
+must not take that for damage (N3). NUTS brings its own dpkg (an AppImage)
+and a `var-lib-dpkg-<ver>.tar.xz` with each update.
+
+**No SSH.** Neither the live system nor the installed one has openssh-server
+or dropbear (no `sshd`, no init script, no dpkg entry). The bootstrap must
+add one, and there is no apt in the target to do it (Decision 2's script:
+N2 decides how, e.g. Debian forky's `openssh-server` .debs at the image's
+snapshot, checked by the signed lists' SHA-256, installed before
+`undebianize`, with an OpenRC service).
+
+**firewalld is on** (`firewalld-openrc` in the default runlevel, zone
+`public`, `ReloadPolicy=INPUT:DROP`). *Check* N1b that zone `public` lets
+port 22 in.
+
+**`mountbinds`** (default runlevel, not in the live session) binds, at every
+boot of the installed system: `/dev` → `/System/Devices`, `/boot` →
+`/System/Boot`, `/etc` → `/System/Configuration`, `/usr/sbin`, `/usr/bin`,
+`/opt` → `/System/Binaries/{Administrative,Standard,Optional}`, `/mnt`,
+`/media` → `/System/Filesystems/{Internal,External}`, `/usr/lib` →
+`/System/Libraries`, `/usr/share` → `/System/Shareable`, `/var` →
+`/System/Variable`, and **`/home` → `/Users`**. They are aliases of the
+overlay or of NX_HOME: dump reads none of them (the mount points themselves
+are empty directories on NX_ROOT and come back as such), and `/Users` must
+not be taken for a second home filesystem.
+
+**Boot.** `/etc/default/grub` in the image: `GRUB_ENABLE_CRYPTODISK=y`,
+`GRUB_DISTRIBUTOR="Nitrux"`, `GRUB_DISABLE_OS_PROBER=false`; grubcfg then
+sets `GRUB_DEFAULT=saved`, `GRUB_TIMEOUT=0` (`countdown`),
+`GRUB_DISABLE_SUBMENU=true`, and the kernel line with
+`overlayroot=tmpfs:swap=1,recurse=0`. `bootloader.conf`: GRUB,
+`installEFIFallback: false`, no bootloader id (so Calamares' branding
+`bootloaderEntryName: Nitrux`). shim-signed is installed in the image but
+the bootloader module doesn't use it. `/usr/sbin/update-grub` is Nitrux's:
+`grub-mkconfig`, a `grub.cfg.bak` copy, then `sed 's/\bro\b//g'`, so the
+installed kernel line has no `ro` (item 4: *check* N1b how overlayroot then
+mounts the lower).
+
+**initramfs.** initramfs-tools `0.150ubuntu7`, cryptsetup-initramfs 2.8.6,
+Nitrux's `crypttab-initramfs-hook`, `nx-rescue-hook` with
+`local-top/nx-rescue-mode`, overlayroot's hook and `init-bottom` script.
+`luksopenswaphookcfg` writes `/etc/openswap.conf`.
+
+**Users.** Calamares makes the user with `/bin/zsh`, groups `sudo` and
+`wheel` among others, `setRootPassword: false` (root stays locked), a
+12-character minimum with weak passwords allowed; the host name is
+`<login>-Nitrux`. The live session is casper's `username=nitrux
+hostname=live`.
+
+**Versions** in the image: calamares 3.4.2-1.1+b1, cryptsetup 2:2.8.6-2,
+f2fs-tools 1.16.0-2+b2, xfsprogs 6.19.0-1, xfsdump 3.2.0-2, openrc 0.63.3-1,
+nuts-cpp 3.0.3-1, nx-overlayroot 0.50.3.

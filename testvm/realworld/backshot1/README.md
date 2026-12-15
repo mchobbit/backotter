@@ -1645,14 +1645,18 @@ from the boot records `SteamOS/conf/A.conf` and `B.conf`.  BackShot1 knows it
 by os-release's `ID=steamos` and `/` on a partition named `rootfs-A` or
 `rootfs-B` (`is_steamos` in bs1-common).  Plumbed on 2026-12-08 (S9).  The
 rehearsal, `steamos-bootstrap-qemu.sh`, passes on Chopin and Cinqcent, last
-on 2026-12-14 with the final code (runs r15 and c6).  **Still open: its first
-hardware run**, planned on x13; any testbed will do.
+on 2026-12-14 with the final code (runs r15 and c6).  **On hardware it
+PASSes**: x13, 2026-12-15, run `steamos-3.9.8-20261215-064141` (3.8.14 in A,
+3.9.8 in B; its repository on Bigfoot's REST server): plan, phase2, verify
+and both slots' boots (docs/design/steamos.md, "What S10 found").  bs1-all's
+row for it is that run's library row, `lib-steamos-x13`.
 
 **Installing it (Decision 9).**  With Secure Boot off in the firmware
 (steamcl isn't signed) and the testbed on its stick, `backshot1 bootstrap`
 puts `testvm/realworld/steamos-bootstrap.sh` and Valve's system image (the
 script pins its SHA-256) into the drive's `backshot1/bootstrap/bs-steamos/`
-and runs the script there, as rows.json's `bs-steamos` has it.  For x13, whose
+and runs the script there (rows.json had it as the row `bs-steamos` until
+the library row took its place).  For x13, whose
 `INTERNAL_SERIAL` is 214532A60C34, this ERASES the internal disk:
 
     backshot1 --on x13 bootstrap bs-steamos steamos-bootstrap.sh --erase-serial 214532A60C34 \
@@ -1660,7 +1664,11 @@ and runs the script there, as rows.json's `bs-steamos` has it.  For x13, whose
         --ok BKO-STEAMOS-INSTALL-OK --limit 90 -- --keys {KEYS} {SERIAL} {HOST}
 
 The drive needs `backshot1/keys/` first: with no system staged from yet,
-"Putting a bootstrap on the drive", above.  By hand on the stick it is
+"Putting a bootstrap on the drive", above.  On a testbed whose network may drop
+under a long copy (x13's USB adapter did, on the stick, during the 3.3 GB
+image), copy the image onto the drive's `backshot1/bootstrap/bs-steamos/`
+beforehand, from the system the testbed runs: `bootstrap` skips an input
+whose sha256 is already the same there.  By hand on the stick it is
 `steamos-bootstrap.sh --detach [--inputs DIR] [--keys DIR] SERIAL HOSTNAME`,
 the image beside the script and the keys in `../keys` unless those say
 otherwise.
@@ -1744,6 +1752,18 @@ and nothing has to be typed or clicked on the screen.
    until an hour after the start, when the update has ended; then read
    `/run/bko-update.exit` in one login.  `steamos-bootstrap-qemu.sh` holds a
    root session over its update for the same reason.
+
+   **On a flaky network, instead of the held session** (x13, 2026-12-15):
+   x13's USB network adapter went silent under the update's long download,
+   with no kernel message, and the update failed (a casync GET error).  What
+   passed: `loginctl enable-linger root` first, so that `/run/user/0` stays
+   mounted and a new root login neither mounts nor unmounts it (no race, so
+   the polling may log in anew each time and a dropped session costs
+   nothing); a watchdog on the testbed that resets the adapter's USB device
+   when the gateway stops answering; the update tried up to 4 times; and
+   `loginctl disable-linger root` once it has ended.  It passed on its first
+   try there, with no reset needed.  Use it as an option where the network
+   is unreliable; the held session above is the default.
 
    An hour at most; it downloads 1-2 GB.
    It must say 0, and `/run/steamos-atomupd/reboot_for_update` must be there.

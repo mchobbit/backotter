@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "updated": "2026-12-14",
+ "updated": "2026-12-15",
  "about": "BackShot1All's queue (docs/design/bs1-all.md, 'rows.json'). Order within a lane is run order. Rows with 'waiting' are skipped.",
  "lanes": {
   "x13": {
@@ -974,6 +974,28 @@
    "import": "none"
   },
   {
+   "id": "lib-steamos-x13",
+   "os": "SteamOS 3.9.8",
+   "stack": "Valve's 3.8.14 system image (20260707.10) in slot A, updated once into B (3.9.8, 20261208.2): eight GPT partitions by partlabel, steamcl+GRUB per slot, read-only btrfs roots, /etc overlays on each var; no LUKS",
+   "kind": "library",
+   "run": "steamos-3.9.8-20261215-064141",
+   "origin_serial": "214532A60C34",
+   "lane": "x13",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [
+    "check-boot"
+   ],
+   "est_min": 46,
+   "notes": "Not in the old table (x13 pass 2026-12-15; steamos.md, \"What S10 found\"). Already on the REST server; its record is on the x13's drive (and Bigfoot's controller): the lane's save-run copies it here. Installed by steamos-bootstrap.sh, then one update into B by hand (README, \"SteamOS 3\"), which no driver does; no bootstrap row (decision 1). Its verify needs 6debb248 (the Wi-Fi backend drop-in's new mtime). check-boot of the default slot only; the other slot's visit (backshot1 reboot-other, twice) needs nobody but is no step of the driver's, so it isn't part of the row. est., from that run: A 15 (stick 2, plan 2, restore 8, boot and verify 3) + B 31 (preflight and phase 1 14, its backup 81 s, then as A).",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "import": "none"
+  },
+  {
    "id": "lib-nixos-luks",
    "os": "NixOS 26.05",
    "stack": "Calamares: LUKS2 xfs root, LUKS2 swap, systemd-boot, systemd stage 1; family N",
@@ -1836,46 +1858,6 @@
    ],
    "first_boot_typed": false,
    "waiting": "bko-holt on main doesn't support RHEL, the bootstrap was never rehearsed, and its DVD ISO needs the user's Red Hat download"
-  },
-  {
-   "id": "bs-steamos",
-   "os": "SteamOS 3",
-   "stack": "Valve's 3.8.14 system image written whole (no LUKS), then one update into B: two A/B slots, steamcl+GRUB, read-only btrfs roots",
-   "kind": "bootstrap",
-   "bootstrap": {
-    "script": "steamos-bootstrap.sh",
-    "args": [
-     "--keys",
-     "{KEYS}",
-     "{SERIAL}",
-     "{HOST}"
-    ],
-    "inputs": [
-     {
-      "name": "steamdeck-oobe-system-image-20260707.10-3.8.14.img.zst",
-      "dirs": [
-       "/bkoscratch/rebuild-inputs/steamos3"
-      ]
-     }
-    ],
-    "ok": "BKO-STEAMOS-INSTALL-OK",
-    "limit_min": 90
-   },
-   "origin_serial": null,
-   "lane": "x13",
-   "attended": false,
-   "unlock": "none",
-   "extra_checks": [],
-   "est_min": 0,
-   "notes": "The rehearsal (steamos-bootstrap-qemu.sh) passes on Chopin and Cinqcent, last on 2026-12-14 at 78305652. No person needed: the seed has SSH on from the first boot. The image's sha256 is pinned in the script (e55d0747...; 3,290,798,387 bytes), on Chopin. Secure Boot off (steamcl isn't signed). README.md, \"SteamOS 3\".",
-   "mode": "cycle",
-   "halves": [
-    "I",
-    "R",
-    "B"
-   ],
-   "first_boot_typed": false,
-   "waiting": "its first hardware run (on x13, driven by hand) is still to come, and between the first boot and adopt it needs one update into slot B and a reboot (steamos-update; README.md, \"SteamOS 3\"), a step no driver does yet"
   },
   {
    "id": "bs-freebsd",

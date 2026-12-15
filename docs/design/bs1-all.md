@@ -113,15 +113,15 @@ Decided 2026-12-14 (decision 5). What it means:
 
 Show that today's `bko-holt` and `rustic-bko` (one build of each, staged on
 all three drives) do a full bare-metal round trip on real machines for every
-row of `testvm/realworld/backshot1/bs1-all/rows.json`: 47 library rows and 10
-bootstrap rows, 13 more set aside (rows.json `waiting`, below).
+row of `testvm/realworld/backshot1/bs1-all/rows.json`: 48 library rows and 10
+bootstrap rows, 12 more set aside (rows.json `waiting`, below).
 
 ## Testbeds and lanes
 
 | Lane | conf | Disk | Limits that steer rows | Rows (est. min) |
 |---|---|---|---|---|
 | a100 | `a100.conf` | Samsung 512 GB `S7XMNF0Y787118` | Secure Boot off (since 2026-12-01); its own runs from mybig512 | 35 library (955) |
-| x13 | `x13.conf` | Micron 256 GB `214532A60C34` | 256 GB disk; stick in a laptop port, never a hub; USB Ethernet only | 11 library, 2 bootstrap (513) |
+| x13 | `x13.conf` | Micron 256 GB `214532A60C34` | 256 GB disk; stick in a laptop port, never a hub; USB Ethernet only | 12 library, 2 bootstrap (559) |
 | g3 | `g3.conf` | TWSC 512 GB SATA `TTSMA259LX00914` | the stick's switch (README, "g3's switch"); one full run so far (TUXEDO, 2026-12-13) | 1 library, 8 bootstrap (525) |
 
 The minutes are rows.json's `est_min` summed. A library row's figure is the
@@ -269,21 +269,20 @@ one exception (NEED-PASSPHRASE). Anything else a person must do, an input the
 farm doesn't have, support that isn't on main, or hardware only another
 testbed has sets it aside with `waiting`:
 
-- 10 are covered by a library row (no reinstall): deepin, gentoo (two runs),
-  guix, kaos, mageia, neon, pika, slackware, tuxedo, void-zbm.
+- 11 are covered by a library row (no reinstall): deepin, gentoo (two runs),
+  guix, kaos, mageia, neon, pika, slackware, steamos, tuxedo, void-zbm.
 - 10 are bootstrap rows: alma, anduinos, easyos, kubuntu, nobara, pclinuxos,
   pearos, peppermint, puppy, ultramarine. Six of them have a passing library
   run (Kubuntu, EasyOS, Puppy, pearOS, AlmaLinux, Peppermint), but on
   mybig512 alone: they are newer than the 2026-12-06 copy. If that later
   part of mybig512 is copied too, each can become a library row (Open
   points).
-- 13 wait: linuxlite, lubuntu, mocaccino, openmandriva,
+- 12 wait: linuxlite, lubuntu, mocaccino, openmandriva,
   parrot, q4os, sparky, xubuntu and zimaos have their support on an OS
   branch not merged into main; centos (it passed on g3 on 2026-12-14, driven
   by hand) has an installer started by kexec, which the `bootstrap` step
   can't follow; rhel needs bko-holt support, a rehearsal and
-  the user's DVD; steamos's first hardware run is still to come, and its
-  update into slot B is a step no driver does; **FreeBSD is out**: the a100-bsd lane has its own stick, UFS drive
+  the user's DVD; **FreeBSD is out**: the a100-bsd lane has its own stick, UFS drive
   and driver path, not trivially in.
 
 Each waiting row names a lane for when it joins.
@@ -299,7 +298,7 @@ verify; verify's own checks, the unlock check among them, aren't repeated):
 | `selinux` | Enforcing where the baseline was, and no AVC denial this boot |
 | `plan-fresh` | (B) the attempt's `plan.txt`: the partition stage runs, nothing to release |
 | `plan-rlm` | (B, Rocky) as `plan-fresh`, but releasing VG `rlm` is allowed |
-| `check-boot` | `bs1-verify --boot RUN` passes (ostree's or deepin's default deployment, ABRoot's root) |
+| `check-boot` | `bs1-verify --boot RUN` passes (ostree's or deepin's default deployment, ABRoot's root, SteamOS's default slot) |
 | `deployments` | `rpm-ostree status` lists the baseline's deployments |
 | `pve` | `proxmox-boot-tool status` lists the ESP; pve-cluster and pveproxy active; `/etc/pve` mounted; root's `authorized_keys` link resolves |
 | `zbm-bes` | both boot environments there; `/etc/hostid` the baseline's |
@@ -333,7 +332,9 @@ layouts, then the rest; and ends on a row that needs nobody.
 - **x13:** Vanilla OS (typed once per restored boot, steps mode), KaOS (the
   same), Kubuntu (typed at its first boot only), pearOS (typed at every
   boot); then deepin (its own run, drive unlock; its rollback entry, typed
-  and then a question to leave alone, isn't booted), NixOS LUKS, Debian 13,
+  and then a question to leave alone, isn't booted), SteamOS (its own run,
+  no LUKS; its other slot isn't booted: `reboot-other` is no driver step),
+  NixOS LUKS, Debian 13,
   CachyOS ZFS, Fedora 44, Ubuntu 24.04, Zorin, BigLinux; Alpine ext4 last.
 - **g3:** AlmaLinux, Ultramarine, Nobara (each typed at its first boot
   only), Peppermint (every boot); then TUXEDO (its own run, drive unlock),
@@ -371,7 +372,7 @@ Then, in order:
 
 0. **Read-only checks and the tools** (the session, no wipe):
    - each lane: `backshot1 --on LANE where`, `drive-info`, `entries` (the
-     baseline count), `list` (KaOS's and deepin's runs on the x13's drive,
+     baseline count), `list` (KaOS's, deepin's and SteamOS's runs on the x13's drive,
      TUXEDO's on g3's);
    - the tools: HoltTest2's static build of main's head and the promoted
      rustic-bko, into `~/backotter-work/bs1all/tools-STAMP/` with
@@ -897,8 +898,8 @@ unattended stretch, now per lane.
 - **Controller state.** The Mac has no `~/.ssh/backshot1/rest-password` and
   no `~/backotter-work/backshot1-runs/`: the REST runs so far were driven
   from Bigfoot, the controller now (decision 5); what it needs by hand is
-  in the README ("BackShot1All", "On Bigfoot"). KaOS's, TUXEDO's and deepin's
-  records come from their testbeds' drives by `save-run`; if a stick was
+  in the README ("BackShot1All", "On Bigfoot"). KaOS's, TUXEDO's, deepin's and
+  SteamOS's records come from their testbeds' drives by `save-run`; if a stick was
   written anew since, they wait.
 - **OS branches** that still edit the old table (zimaos and others)
   will conflict with this file at their merge: their row is rows.json's (drop

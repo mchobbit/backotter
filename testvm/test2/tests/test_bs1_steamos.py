@@ -1812,18 +1812,28 @@ esac
         self.assertNotIn('"$inputs/.."', t)
 
     def test_row(self):
-        """rows.json's bs-steamos: what backshot1 bootstrap is given on x13."""
+        """rows.json's lib-steamos-x13: x13's run of 2026-12-15, already on
+        the REST server, in place of the bootstrap row (bs1-all decision 1)."""
         doc = json.loads((BS1 / "bs1-all" / "rows.json").read_text())
-        row = next(r for r in doc["rows"] if r["id"] == "bs-steamos")
-        b = row["bootstrap"]
-        t = (REALWORLD / b["script"]).read_text()
-        self.assertEqual(b["args"], ["--keys", "{KEYS}", "{SERIAL}", "{HOST}"])
-        self.assertIn(f"IMAGE={b['inputs'][0]['name']}\n", t)
-        self.assertEqual(b["inputs"][0]["dirs"], ["/bkoscratch/rebuild-inputs/steamos3"])
-        self.assertEqual(t.rstrip().splitlines()[-1], f'echo "{b["ok"]}"')
-        self.assertEqual((row["lane"], row["attended"]), ("x13", False))
-        self.assertIn("first hardware run", row["waiting"])
-        self.assertIn("a step no driver does yet", row["waiting"])
+        self.assertFalse([r for r in doc["rows"] if r["id"] == "bs-steamos"])
+        row = next(r for r in doc["rows"] if r["id"] == "lib-steamos-x13")
+        self.assertEqual((row["kind"], row["run"], row["origin_serial"], row["lane"]),
+                         ("library", "steamos-3.9.8-20261215-064141", "214532A60C34", "x13"))
+        self.assertEqual((row["attended"], row["unlock"], row["mode"], row["import"]), (False, "none", "cycle", "none"))
+        self.assertEqual(row["halves"], ["A", "B"])
+        self.assertIn("check-boot", row["extra_checks"])
+        self.assertNotIn("waiting", row)
+
+    def test_readme_bootstrap(self):
+        """README's backshot1 bootstrap line for x13: the script's arguments,
+        its image and its last line."""
+        t = (REALWORLD / "steamos-bootstrap.sh").read_text()
+        r = (BS1 / "README.md").read_text()
+        name = "steamdeck-oobe-system-image-20260707.10-3.8.14.img.zst"
+        self.assertIn(f"IMAGE={name}\n", t)
+        self.assertIn(f"--input chopin:/bkoscratch/rebuild-inputs/steamos3/{name}", r)
+        self.assertEqual(t.rstrip().splitlines()[-1], 'echo "BKO-STEAMOS-INSTALL-OK"')
+        self.assertIn("--ok BKO-STEAMOS-INSTALL-OK --limit 90 -- --keys {KEYS} {SERIAL} {HOST}", r)
 
     def test_bootstrap_qemu_seed(self):
         t = (REALWORLD / "steamos-bootstrap-qemu.sh").read_text()

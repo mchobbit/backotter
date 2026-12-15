@@ -131,6 +131,53 @@
 # for a connector that isn't there, and the picture is not tested.  Not with
 # GUEST_OUT, whose guest is the plain install.
 #
+# BS1_KEXEC=1 rehearses BackShot1's driver for an installer started by kexec:
+# the install is made by the real `backshot1` of this tree, run on this host,
+# as BackShot1All's row bs-centos has it (rows.json's script, arguments,
+# markers and limits; only --input is ISO's path here, not HOST:/PATH), and
+# the VM restarts from the installer into the installed system by itself.
+# BS1_KEXEC=only stops after that part.  The boots are then:
+#
+#   rescue  staged as above, but in the row's backshot1/bootstrap/bs-centos/
+#           (so the driver finds the ISO there by its SHA-256, and doesn't
+#           copy it); the refusals and --dry-run as above.  No run here has
+#           --installer-sshd: BackShot1All's hasn't, and the installer's only
+#           way out is the virtio log port.  Then, by the driver:
+#           - wait-install before any bootstrap, and a bootstrap with another
+#             disk's serial: refused, the disk still blank;
+#           - an older install-*/RESULT that passed is put on the drive, and
+#             a BootNext naming the stick in the NVRAM: both must not count;
+#           - bootstrap --kexec: exit 0, KEXEC=seen, BootNext deleted, the
+#             script's last line BKO-CENTOS-KEXEC;
+#           - wait-install, started at once: the installer runs, QEMU says
+#             RESET (resets-rescue.log), and only then the passphrase is
+#             typed; exit 0, the one new install-*, RESULT
+#             BKO-CENTOS-INSTALL-OK.  Nothing else of this script asks the VM
+#             over SSH meanwhile.  BootCurrent is Anaconda's entry, first in
+#             BootOrder;
+#           - wait-install again: the same; with another --result: refused;
+#             bootstrap again: refused (exit 3), as the installed system is up.
+#           In this boot the stick has no bootindex, so the firmware goes by
+#           its NVRAM at each start: the stick while the disk is blank, then
+#           Anaconda's entry, with the stick still in.  With a bootindex OVMF
+#           would put the stick first again after the install
+#   stick   the stick put first by a bootindex, on a copy of the NVRAM:
+#           wait-install's other ending.  It must say that the installer
+#           passed but the machine is on its stick again, and exit 1
+#   centos, centos-drive, centos-nodrive as above (not with "only")
+#
+# The driver's output is in WORK_DIR/driver/logs/bs-centos/NN-STEP.log, as
+# BackShot1All names it.  It reaches this run's VM and nothing else: its
+# environment is made anew (env -i) with a state, locks, home and keys of its
+# own in WORK_DIR/driver; BS1_HOST, so no name is looked up and no sweep for
+# the installed system made; the conf's disk is BKOCENTEST, which every step
+# checks first; the keys are this run's, the host key pinned.  Its ssh is a
+# wrapper that takes root@ and backotter@127.0.0.1 alone (ssh-calls.log) and
+# adds the port; its ping sends nothing, and its arp knows one machine, the VM.
+# NOT rehearsed: g3's STICK_SWITCH.  QEMU's stick has no switch, and OVMF
+# follows the NVRAM with the stick in, which g3's firmware doesn't; the conf
+# leaves it unset.  Not with GUEST_OUT.  KEEP_SCREEN_ON is the row's.
+#
 # GUEST_OUT=DIR (TARGET_BUS virtio, its default then) builds HoltTest1's
 # guest instead: DIR is ~/backotter-work/vms/centos on the one host that has
 # it (the user's OS-branch exception, as AlmaLinux's: not in the vm-store,
@@ -233,6 +280,48 @@ if [[ -n $GUEST_OUT ]]; then
     [[ $GUEST_OUT == /* ]] || GUEST_OUT=$PWD/$GUEST_OUT
     guest_out_ok "$GUEST_OUT" || exit 1
 fi
+# BS1_KEXEC: BackShot1All's row, run by the real driver (the header).
+BS1_KEXEC=${BS1_KEXEC:-}
+ROW=bs-centos
+# row_args WHAT: from rows.json's ROW, one a line: the arguments of
+# `backshot1 bootstrap` (WHAT bootstrap) and of `wait-install` (wait) as
+# bs1-all's half_I and wait_install make them, with ISO for the input; or the
+# script's last line and the installer's RESULT (markers), or
+# --keep-screen-on's connectors (screen).
+row_args() {
+    python3 -B -c 'import json, os, sys
+what, rows, rid, serial, iso = sys.argv[1:]
+r = next(x for x in json.load(open(rows))["rows"] if x["id"] == rid)
+b, limit = r["bootstrap"], r["bootstrap"].get("limit_min", 120)
+if what == "bootstrap":
+    if [i["name"] for i in b["inputs"]] != [os.path.basename(iso)]:
+        sys.exit("%s has other inputs than %s" % (rid, iso))
+    out = [rid, b["script"], "--erase-serial", serial]
+    for w in b.get("with", []):
+        out += ["--with", w]
+    out += ["--input", iso, "--ok", b["ok"], "--kexec", "--limit", str(limit), "--", *b["args"]]
+elif what == "wait":
+    out = [rid, "--result", b["kexec_result"], "--limit", str(limit + (90 if r.get("first_boot_typed") else 10))]
+elif what == "markers":
+    out = [b["ok"], b["kexec_result"]]
+else:
+    a = b["args"]
+    out = [a[a.index("--keep-screen-on") + 1]] if "--keep-screen-on" in a else []
+print("\n".join(out))' "$1" "$HERE/backshot1/bs1-all/rows.json" "$ROW" "$SERIAL" "$ISO"
+}
+case $BS1_KEXEC in
+'') ;;
+1 | only)
+    [[ -z $GUEST_OUT ]] || die "BS1_KEXEC isn't for GUEST_OUT: HoltTest's guest is the plain install"
+    P=$B/backshot1/bootstrap/$ROW
+    [[ $ISO == /* ]] || ISO=$PWD/$ISO
+    { row=$(row_args bootstrap) && mapfile -t BOOT_ARGS <<<"$row" && row=$(row_args wait) && mapfile -t WAIT_ARGS <<<"$row" &&
+        row=$(row_args markers) && mapfile -t MARKS <<<"$row" && row=$(row_args screen); } || die "can't read $ROW in bs1-all's rows.json"
+    [[ -z ${KEEP_SCREEN_ON:-} || $KEEP_SCREEN_ON == "$row" ]] || die "KEEP_SCREEN_ON=$KEEP_SCREEN_ON: with BS1_KEXEC it is the row's, \"$row\""
+    KEEP_SCREEN_ON=$row
+    ;;
+*) die "BS1_KEXEC=$BS1_KEXEC: 1 or only" ;;
+esac
 # KEEP_SCREEN_ON, checked by centos-bootstrap.sh's own rule before anything
 # is made (it ends up in a command line on the rescue).
 KEEP_SCREEN_ON=${KEEP_SCREEN_ON:-}
@@ -528,7 +617,7 @@ qemu_pid=
 # slot before the NIC: enp0s6 in the installer, enp0s5 in the later boots
 # (the first rehearsal's boot 2: GDM up, sshd listening, no IP).
 NIC_SLOT=0x10
-vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
+vm() {      # vm NAME [rescue|kexec|stick|drive]: starts QEMU in the background
     local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL")
     case $TARGET_BUS in
     nvme) d+=(-device "nvme,drive=internal,serial=$SERIAL") ;;
@@ -555,9 +644,17 @@ vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
     rescue) d+=(-drive "if=none,id=big,format=raw,file=$BIGRAW" -device "usb-storage,bus=usb.0,drive=big,serial=$BIG_SERIAL,bootindex=1")
             more=(-no-reboot -device virtio-serial-pci -chardev "file,id=alog,path=$W/anaconda-$1.log"
                   -device "virtserialport,chardev=alog,name=org.fedoraproject.anaconda.log.0") ;;
+    # BS1_KEXEC's: the same, but the firmware chooses by its NVRAM (no
+    # bootindex) and the installer's reboot is a real one, which the QMP
+    # socket of its own tells (events); then the stick put first again.
+    kexec) d+=("${big[@]}")
+           more=(-device virtio-serial-pci -chardev "file,id=alog,path=$W/anaconda-$1.log"
+                 -device "virtserialport,chardev=alog,name=org.fedoraproject.anaconda.log.0"
+                 -qmp "unix:$W/events-$1.sock,server,nowait") ;;
+    stick) big[3]+=,bootindex=1; d+=("${big[@]}") ;;
     drive) d+=("${big[@]}") ;;
     esac
-    rm -f "$W/monitor-$1.sock" "$W/qmp-$1.sock"
+    rm -f "$W/monitor-$1.sock" "$W/qmp-$1.sock" "$W/events-$1.sock"
     qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m "$mem" -display none \
         -monitor "unix:$W/monitor-$1.sock,server,nowait" -qmp "unix:$W/qmp-$1.sock,server,nowait" \
         "${fw[@]}" -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd" \
@@ -685,11 +782,280 @@ no_leak() {
     [[ -z $out ]] || echo "        in: $out"
     [[ -z $out ]]
 }
-trap 'typer_stop; vm_kill' EXIT
+
+# --- BS1_KEXEC: BackShot1's driver (the header) --------------------------------------
+DRV=$W/driver
+DRV_CONF=$DRV/$HOST.conf
+VM_MAC=52:54:00:12:34:56        # QEMU's first NIC
+OLD_INSTALL=install-20200101-000000     # put on the drive before the install: it must not count
+DRV_ENV=()
+# drv_setup: the driver's own world in WORK_DIR/driver, nothing of it from an
+# earlier run; dies unless its ssh refuses every other machine.
+drv_setup() {
+    local ssh rc=0
+    ssh=$(command -v ssh)
+    rm -rf "${DRV:?}"
+    mkdir -p "$DRV"/{bin,home,tmp,state,locks,runs,"logs/$ROW"}
+    mkdir -m 700 "$DRV/keys"
+    cp -p "$K"/id_ed25519{,.pub} "$K"/ssh_host_ed25519_key{,.pub} "$DRV/keys/"
+    BS1_KEYS=$DRV/keys "$HERE/backshot1/make-keys" >/dev/null       # known_hosts, as the driver wants it
+    cat >"$DRV_CONF" <<CONF
+# centos-bootstrap-qemu.sh's VM (BS1_KEXEC).  No STICK_SWITCH: QEMU has none.
+TESTBED_READY=yes
+SOURCE_HOST=$HOST
+INTERNAL_SERIAL=$SERIAL
+ONBOARD_MACS=$VM_MAC
+BACKUP_LABEL=$BIG
+BACKUP_FSTYPE=xfs
+CONF
+    cat >"$DRV/ssh_config" <<CONF
+Host 127.0.0.1
+    Port $PORT
+    ProxyCommand none
+Host *
+    ProxyCommand false
+CONF
+    cat >"$DRV/bin/ssh" <<SH
+#!/bin/bash
+# centos-bootstrap-qemu.sh's ssh for backshot1: to this run's VM alone.
+a=("\$@") i=0
+while [[ \${a[i]:-} == -[oi] ]]; do i=\$((i + 2)); done
+case \${a[i]:-} in
+root@127.0.0.1 | backotter@127.0.0.1) echo "\${a[i]}" >>"$DRV/ssh-calls.log"; exec "$ssh" -F "$DRV/ssh_config" "\$@" ;;
+esac
+echo "REFUSED \${a[i]:-}" >>"$DRV/ssh-calls.log"
+echo "centos-bootstrap-qemu: \"\${a[i]:-}\" isn't this run's VM: refused" >&2
+exit 255
+SH
+    printf '#!/bin/sh\necho "centos-bootstrap-qemu: no scp here" >&2\nexit 255\n' >"$DRV/bin/scp"
+    printf '#!/bin/sh\n# Sends nothing.\nexit 1\n' >"$DRV/bin/ping"
+    printf '#!/bin/sh\necho "? (127.0.0.1) at %s [ether] on lo"\n' "$VM_MAC" >"$DRV/bin/arp"
+    chmod 755 "$DRV"/bin/*
+    # As to-stick leaves it: the testbed's network is known.
+    echo 127.0.0.1/24 >"$DRV/state/net"
+    DRV_ENV=(PATH="$DRV/bin:$PATH" HOME="$DRV/home" TMPDIR="$DRV/tmp" LANG=C.UTF-8 BS1_HOST=127.0.0.1 BS1_PREFIX=127.0.0
+             BS1_KEYS="$DRV/keys" BS1_STATE="$DRV/state" BS1_LOCK_DIR="$DRV/locks" BS1_RUNS_DIR="$DRV/runs"
+             BS1_HOSTS_JSON=/dev/null BS1_RESTORE_LIMIT=90)
+    timeout 20 env -i "${DRV_ENV[@]}" ssh -o BatchMode=yes root@192.0.2.1 true 2>/dev/null || rc=$?
+    [[ $rc == 255 && $(cat "$DRV/ssh-calls.log") == "REFUSED root@192.0.2.1" ]] || die "the driver's ssh doesn't refuse another machine: not started"
+    rm "$DRV/ssh-calls.log"
+}
+# drv_start SECONDS STEP ARGS...: `backshot1 --on CONF STEP ARGS` in the
+# background, cut off after SECONDS; its output in drv_log.  drv_wait: its
+# end, the exit status in drv_rc.  drv: both.  drv_stop: end it now (timeout
+# passes the TERM to the driver and its children, its own process group).
+drv_pid='' drv_rc='' drv_log='' drv_n=0
+drv_start() {
+    local limit=$1; shift
+    drv_n=$((drv_n + 1))
+    drv_log=$(printf '%s/logs/%s/%02d-%s.log' "$DRV" "$ROW" "$drv_n" "$1")
+    echo "# $(date -u +%FT%TZ) $HERE/backshot1/backshot1 --on $DRV_CONF $*" >"$drv_log"
+    timeout -k 15 "$limit" env -i "${DRV_ENV[@]}" "$HERE/backshot1/backshot1" --on "$DRV_CONF" "$@" </dev/null >>"$drv_log" 2>&1 &
+    drv_pid=$!
+}
+drv_wait() { drv_rc=0; wait "$drv_pid" || drv_rc=$?; drv_pid=; }
+drv() {
+    drv_start "$@"
+    drv_wait
+    echo "  backshot1 $2: exit $drv_rc (${drv_log#"$W/"}): $(tail -n 1 "$drv_log" | cut -c 1-200)"
+}
+drv_stop() {
+    [[ -n $drv_pid ]] || return 0
+    kill "$drv_pid" 2>/dev/null || true
+    wait "$drv_pid" 2>/dev/null || true
+    drv_pid=
+}
+# drv_said RC TEXT...: the last step ended with RC and said each TEXT.
+drv_said() {
+    local t
+    [[ $drv_rc == "$1" ]] || return 1
+    for t in "${@:2}"; do grep -qF -- "$t" "$drv_log" || return 1; done
+}
+# events NAME: QEMU's RESET and SHUTDOWN events, "SECONDS EVENT guest|host
+# REASON" a line, in WORK_DIR/resets-NAME.log.  A kexec is no RESET: the first
+# one after it is the installer's reboot.
+ev_pid=
+events() {
+    : >"$W/resets-$1.log"
+    python3 - "$W/events-$1.sock" "$W/resets-$1.log" <<'PY' >/dev/null 2>&1 &
+import json, socket, sys, time
+s = socket.socket(socket.AF_UNIX)
+for _ in range(300):
+    try:
+        s.connect(sys.argv[1])
+        break
+    except OSError:
+        time.sleep(0.2)
+f, out = s.makefile("rw"), open(sys.argv[2], "a", buffering=1)
+f.readline()
+f.write('{"execute": "qmp_capabilities"}\n')
+f.flush()
+for line in f:
+    e = json.loads(line)
+    if "return" in e:
+        out.write("watching\n")
+    elif e.get("event") in ("RESET", "SHUTDOWN"):
+        d = e.get("data", {})
+        out.write("%d %s %s %s\n" % (e["timestamp"]["seconds"], e["event"], "guest" if d.get("guest") else "host", d.get("reason", "?")))
+PY
+    ev_pid=$!
+}
+events_stop() { [[ -z $ev_pid ]] || kill "$ev_pid" 2>/dev/null || true; ev_pid=; }
+resets_n() { grep -c ' RESET guest ' "$W/resets-$1.log" || true; }
+
+# new_result: the last step named one new install-* (not OLD_INSTALL) and the
+# marker as its RESULT, each once.
+new_result() {
+    local d
+    d=$(sed -n "s#^INSTALL_DIR=backshot1/bootstrap/$ROW/##p" "$drv_log")
+    [[ $d =~ ^install-[0-9]{8}-[0-9]{6}$ && $d != "$OLD_INSTALL" && $(grep '^RESULT=' "$drv_log") == "RESULT=${MARKS[1]}" ]]
+}
+# nvram_ok FILE: efibootmgr -v's output (FILE): BootCurrent is the first of
+# BootOrder, Anaconda's entry, and no BootNext is left.
+nvram_ok() {
+    local cur
+    cur=$(sed -n 's/^BootCurrent: *//p' "$1")
+    [[ -n $cur && $(sed -n 's/^BootOrder: *\([0-9A-Fa-f]*\).*/\1/p' "$1") == "$cur" ]] || return 1
+    ! grep -q '^BootNext' "$1" || return 1
+    grep "^Boot$cur" "$1" | grep -qi 'EFI.centos.shimx64.efi'
+}
+
+# drv_refusals: what the driver must refuse before any install.
+drv_refusals() {
+    local a=("${BOOT_ARGS[@]}")
+    echo "== driver: what it refuses before the install"
+    drv 120 wait-install "${WAIT_ARGS[@]}"
+    check "wait-install with no bootstrap recorded is refused" drv_said 1 "no bootstrap --kexec of $ROW recorded here"
+    a[3]=NOSUCHSERIAL           # --erase-serial's
+    drv 120 bootstrap "${a[@]}"
+    check "bootstrap with another serial than the conf's is refused" drv_said 1 "name it, --erase-serial $SERIAL"
+    check "the disk is still blank, nothing loaded" \
+        on backotter "d=\$(lsblk -dnrpo NAME,SERIAL | awk '\$2 == \"$SERIAL\" { print \$1 }'); test -n \"\$d\" &&
+                      test \"\$(lsblk -nro TYPE \$d | grep -c part)\" = 0 && test \"\$(cat /sys/kernel/kexec_loaded)\" = 0"
+}
+
+# drv_install: the install, from bootstrap --kexec to wait-install's answer.
+drv_install() {
+    local t0 next treset='' why='' r0
+    check "an older install of the row that passed is on the drive ($OLD_INSTALL)" \
+        on backotter "sudo -n sh -c 'mkdir -p $P/$OLD_INSTALL && echo ${MARKS[1]} >$P/$OLD_INSTALL/RESULT && sync'"
+    check "a BootNext naming the stick is pending" \
+        on backotter "sudo -n sh -c 'c=\$(efibootmgr | sed -n \"s/^BootCurrent: *//p\"); test -n \"\$c\" && efibootmgr -q -n \"\$c\" && efibootmgr | grep -q \"^BootNext: *\$c\"'"
+    check "QEMU's events are watched, no restart so far" sh -c "grep -qx watching '$W/resets-rescue.log' && ! grep -q RESET '$W/resets-rescue.log'"
+    ((${#fails[@]} == 0)) || return 0
+    echo "== driver: backshot1 bootstrap $ROW ... --kexec, then wait-install"
+    t0=$SECONDS
+    drv 1800 bootstrap "${BOOT_ARGS[@]}"
+    r0=$(resets_n rescue)
+    cp "$DRV/state/bootstrap-$ROW.log" "$W/bootstrap.log" 2>/dev/null || : >"$W/bootstrap.log"
+    check "bootstrap --kexec exits 0 (after $((SECONDS - t0)) s)" test "$drv_rc" = 0
+    if [[ $drv_rc != 0 ]]; then
+        no_ssh rescue
+        return 0
+    fi
+    check "it saw the script's end before the stick went: KEXEC=seen" grep -qx KEXEC=seen "$drv_log"
+    check "it named this testbed: $HOST, disk $SERIAL" grep -qF "testbed $HOST, internal disk $SERIAL ($HOST.conf): bootstrap" "$drv_log"
+    check "it found the ISO on the drive by its SHA-256" grep -qF "$(basename "$ISO") is on the drive already" "$drv_log"
+    check "it deleted the pending BootNext" grep -qF "deleted a BootNext still pending" "$drv_log"
+    check "the script's last line is ${MARKS[0]}" test "$(awk 'NF { l = $0 } END { print l }' "$W/bootstrap.log")" = "${MARKS[0]}"
+    check "its record for wait-install has $OLD_INSTALL as an older one" grep -qxF "DIR=$OLD_INSTALL" "$DRV/state/kexec-$ROW"
+    check "no restart of the VM up to there" test "$r0" = 0
+
+    echo "  the installer: waiting up to $INSTALL_TIMEOUT s for its restart (resets-rescue.log, anaconda-rescue.log)"
+    shots rescue 120 600 1200 2400
+    t0=$SECONDS next=$((SECONDS + 300))
+    drv_start $((INSTALL_TIMEOUT + 1200)) wait-install "${WAIT_ARGS[@]}"
+    while kill -0 "$drv_pid" 2>/dev/null; do
+        if ! kill -0 "$qemu_pid" 2>/dev/null; then why="QEMU is gone (qemu-rescue.log)"; break; fi
+        if [[ -z $treset ]]; then
+            if (($(resets_n rescue) > 0)); then
+                treset=$SECONDS
+                echo "  the VM restarted $((SECONDS - t0)) s after the hand-over; the passphrase is typed from here on"
+                typer rescue 30 45 60 80 100 130 160 200 240
+                shots rescue 20 40 70 150 300 450
+            elif ((SECONDS - t0 >= INSTALL_TIMEOUT)); then
+                why="the installer hasn't restarted the VM within $INSTALL_TIMEOUT s"
+                break
+            fi
+        elif ((SECONDS - treset >= 900)); then
+            why="wait-install has no answer 900 s after the installer's restart"
+            break
+        fi
+        if ((SECONDS >= next)); then
+            echo "    $((SECONDS - t0)) s: $(grep -aE 'INFO (anaconda|program)' "$W/anaconda-rescue.log" 2>/dev/null | tail -n 1 | cut -c 1-150)"
+            next=$((SECONDS + 300))
+        fi
+        sleep 2
+    done
+    if [[ -n $why ]]; then drv_stop; drv_rc="none: $why"; else drv_wait; fi
+    typer_stop
+    shots_stop
+    echo "  backshot1 wait-install: exit $drv_rc (${drv_log#"$W/"}), $((SECONDS - t0)) s after the hand-over${treset:+, $((SECONDS - treset)) s after the restart}"
+    tail -n 5 "$drv_log"
+    check "the installer ran after the kexec (anaconda-rescue.log), then restarted the VM: $(resets_n rescue) restart(s)" \
+        sh -c "test -s '$W/anaconda-rescue.log' && grep -q ' RESET guest ' '$W/resets-rescue.log'"
+    check "wait-install passes: exit $drv_rc" test "$drv_rc" = 0
+    if [[ $drv_rc != 0 ]]; then
+        no_ssh rescue
+        return 0
+    fi
+    check "it took the one new install-*, RESULT=${MARKS[1]}" new_result
+    check "it saw the installed system: $HOST, CentOS Stream 10" \
+        sh -c "grep -qx '$HOST' '$drv_log' && grep -q '^CentOS Stream 10' '$drv_log' && grep -qF 'its system is up at 127.0.0.1' '$drv_log'"
+}
+
+# drv_after: the installed system is up: its firmware's choice, wait-install
+# again, and what must be refused now; then a clean power-off.
+drv_after() {
+    local first
+    first=$(grep '^INSTALL_DIR=' "$drv_log")
+    on root 'efibootmgr -v' >"$W/kexec-nvram.txt" 2>&1 || true
+    check "the firmware booted Anaconda's entry (\\EFI\\centos\\shimx64.efi), first in BootOrder, with the stick in; no BootNext (kexec-nvram.txt)" \
+        nvram_ok "$W/kexec-nvram.txt"
+    drv 300 wait-install "${WAIT_ARGS[@]}"
+    check "wait-install again: the same answer" drv_said 0 "$first" "RESULT=${MARKS[1]}"
+    drv 300 wait-install "$ROW" --result "${MARKS[1]}-NOT" --limit 5
+    check "wait-install with another --result is refused" drv_said 1 "the installer didn't pass" "not \"${MARKS[1]}-NOT\""
+    drv 300 bootstrap "${BOOT_ARGS[@]}"
+    check "bootstrap is refused while the installed system is up (exit 3)" drv_said 3 "installed system is up"
+    vm_off root 'systemctl poweroff'
+    check "the installed system powered itself off" test "$off_clean" = 1
+}
+
+# drv_stick: wait-install's other ending, the stick up again after the
+# installer passed.  On a copy of the NVRAM: with a bootindex OVMF drops the
+# entries its boot order doesn't name (bs1-qemu-bsd.py), Anaconda's too.
+drv_stick() {
+    echo "== stick: the stick boots again instead: wait-install says so"
+    cp "$W/vars.fd" "$W/vars-installed.fd"
+    vm stick stick
+    shots stick 20 40 70 150 300
+    drv 900 wait-install "${WAIT_ARGS[@]}"
+    check "wait-install finds the stick, reads RESULT there, and is refused: not in the installed system" \
+        drv_said 1 "RESULT=${MARKS[1]}" "the installer passed" "came up on its stick again"
+    if [[ $drv_rc == 124 || $drv_rc == 137 ]]; then no_ssh stick; fi
+    vm_off backotter 'sudo -n systemctl poweroff'
+    cp "$W/vars-installed.fd" "$W/vars.fd"
+}
+# drv_clean: the driver talked to this VM alone, and wrote no passphrase.
+drv_clean() {
+    check "the driver's ssh went to this run's VM alone (driver/ssh-calls.log)" \
+        sh -c "test -s '$DRV/ssh-calls.log' && ! grep -qvxE '(root|backotter)@127\.0\.0\.1' '$DRV/ssh-calls.log'"
+    check "the passphrase is in none of the driver's files" sh -c "test -z \"\$(grep -rlaF -f '$PASS' '$DRV')\""
+}
+trap 'typer_stop; drv_stop; events_stop; vm_kill' EXIT
 
 echo "== rescue: the fake $BIG (booted) and a blank $SERIAL ($TARGET_BUS, $TDEV)"
-vm rescue rescue
-wait_ssh backotter 400 || die "the rescue never answered on SSH (console-rescue.log)"
+if [[ -n $BS1_KEXEC ]]; then
+    echo "  BS1_KEXEC=$BS1_KEXEC: the install by the real backshot1, as BackShot1All's $ROW has it (driver/)"
+    drv_setup
+    vm rescue kexec
+    events rescue
+    wait_ssh backotter 400 rescue || { shot rescue timeout; die "the rescue never answered on SSH (console-rescue.log, ssh-probe-rescue.log, screen-rescue-timeout.png; it has no bootindex)"; }
+else
+    vm rescue rescue
+    wait_ssh backotter 400 || die "the rescue never answered on SSH (console-rescue.log)"
+fi
 on backotter 'test -f /cdrom/.disk/backotter.json' || die "that isn't the rescue system"
 check "the drive's disk reads as ISO 9660 as a whole (as mybig512 does)" \
     on backotter "test \"\$(sudo -n blkid -p -s TYPE -o value \$(lsblk -dnrpo NAME,SERIAL | awk '\$2 == \"$BIG_SERIAL\" { print \$1 }'))\" = iso9660"
@@ -702,6 +1068,7 @@ for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub disk-pass
 on backotter 'sudo -n sync'
 echo "  staged in $((SECONDS - t0)) s"
 RUN="cd / && bash $P/centos-bootstrap.sh --installer-sshd${KEEP_SCREEN_ON:+ --keep-screen-on $KEEP_SCREEN_ON}"
+[[ -z $BS1_KEXEC ]] || RUN=${RUN/ --installer-sshd/}
 ARGS="$P/$(basename "$ISO") $KD $HOST"
 set +e
 out=$(on backotter "sudo -n bash -c '$RUN NOSUCHSERIAL $ARGS'" 2>&1)
@@ -718,35 +1085,46 @@ check "the disk is still blank after it, nothing loaded, /run/bko-centos gone" \
                   test \"\$(lsblk -nro TYPE \$d | grep -c part)\" = 0 && ! test -e /run/bko-centos && test \"\$(cat /sys/kernel/kexec_loaded)\" = 0"
 ((${#fails[@]} == 0)) || { echo "FAILED: ${fails[*]}"; exit 1; }
 
-t0=$SECONDS
-set +e
-ON_TIMEOUT=1800 on backotter "sudo -n bash -c '$RUN $SERIAL $ARGS'" >"$W/bootstrap.log" 2>&1
-rc=$?
-set -e
-echo "  centos-bootstrap.sh: exit $rc after $((SECONDS - t0)) s (bootstrap.log)"
-tail -n 4 "$W/bootstrap.log"
-check "centos-bootstrap.sh hands over to the installer" grep -qx BKO-CENTOS-KEXEC "$W/bootstrap.log"
-echo "  the installer: waiting up to $INSTALL_TIMEOUT s for it to finish and reboot (anaconda-rescue.log)"
-shots rescue 120 600 1200 2400
-t0=$SECONDS next=$((SECONDS + 300)) done=no
-while ((SECONDS - t0 < INSTALL_TIMEOUT)); do
-    if ! kill -0 "$qemu_pid" 2>/dev/null; then done=yes; break; fi
-    if ((SECONDS >= next)); then
-        echo "    $((SECONDS - t0)) s: $(grep -aE 'INFO (anaconda|program)' "$W/anaconda-rescue.log" 2>/dev/null | tail -n 1 | cut -c 1-150)"
-        next=$((SECONDS + 300))
-    fi
-    sleep 10
-done
-if [[ $done == no ]]; then
-    echo "  the installer hasn't finished: its logs over its sshd (installer-*.txt)"
-    for f in anaconda program storage packaging; do
-        timeout 60 ssh "${IOPTS[@]}" root@127.0.0.1 "tail -n 200 /tmp/$f.log" >"$W/installer-$f.txt" 2>&1 || true
-    done
-    shot rescue timeout
+if [[ -n $BS1_KEXEC ]]; then
+    drv_refusals
+    ((${#fails[@]} > 0)) || drv_install
+    ((${#fails[@]} > 0)) || drv_after
     vm_kill
+    events_stop
+    ((${#fails[@]} > 0)) || drv_stick
+    vm_kill
+    drv_clean
+else
+    t0=$SECONDS
+    set +e
+    ON_TIMEOUT=1800 on backotter "sudo -n bash -c '$RUN $SERIAL $ARGS'" >"$W/bootstrap.log" 2>&1
+    rc=$?
+    set -e
+    echo "  centos-bootstrap.sh: exit $rc after $((SECONDS - t0)) s (bootstrap.log)"
+    tail -n 4 "$W/bootstrap.log"
+    check "centos-bootstrap.sh hands over to the installer" grep -qx BKO-CENTOS-KEXEC "$W/bootstrap.log"
+    echo "  the installer: waiting up to $INSTALL_TIMEOUT s for it to finish and reboot (anaconda-rescue.log)"
+    shots rescue 120 600 1200 2400
+    t0=$SECONDS next=$((SECONDS + 300)) done=no
+    while ((SECONDS - t0 < INSTALL_TIMEOUT)); do
+        if ! kill -0 "$qemu_pid" 2>/dev/null; then done=yes; break; fi
+        if ((SECONDS >= next)); then
+            echo "    $((SECONDS - t0)) s: $(grep -aE 'INFO (anaconda|program)' "$W/anaconda-rescue.log" 2>/dev/null | tail -n 1 | cut -c 1-150)"
+            next=$((SECONDS + 300))
+        fi
+        sleep 10
+    done
+    if [[ $done == no ]]; then
+        echo "  the installer hasn't finished: its logs over its sshd (installer-*.txt)"
+        for f in anaconda program storage packaging; do
+            timeout 60 ssh "${IOPTS[@]}" root@127.0.0.1 "tail -n 200 /tmp/$f.log" >"$W/installer-$f.txt" 2>&1 || true
+        done
+        shot rescue timeout
+        vm_kill
+    fi
+    qemu_pid=
+    check "the installer finished and rebooted within $INSTALL_TIMEOUT s (took $((SECONDS - t0)) s)" test "$done" = yes
 fi
-qemu_pid=
-check "the installer finished and rebooted within $INSTALL_TIMEOUT s (took $((SECONDS - t0)) s)" test "$done" = yes
 check "the passphrase is in none of the rescue's and the installer's logs" \
     sh -c "! grep -qaF -f '$PASS' '$W/bootstrap-dry.log' '$W/bootstrap.log' '$W/console-rescue.log' '$W/anaconda-rescue.log'"
 check "no traceback in the installer's log" sh -c "! grep -qa 'Traceback' '$W/anaconda-rescue.log'"
@@ -757,6 +1135,11 @@ grep -aE 'ERR|ERROR|Traceback|[Ee]xception|failed' "$W/anaconda-rescue.log" 2>/d
     grep -aE 'iso9660|isodir|/run/install/repo|sd[a-z]|BKOMYBIG512|mybig512|mounted' >"$W/installer-drive-errors.txt" || true
 [[ ! -s $W/installer-drive-errors.txt ]] ||
     echo "  NOTE  the installer's log has errors about the drive's disk: installer-drive-errors.txt ($(wc -l <"$W/installer-drive-errors.txt") lines)"
+if [[ $BS1_KEXEC == only ]]; then
+    if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
+    echo "PASS (BS1_KEXEC=only: the driver's part; not the installed system's checks, bs1-adopt or the later boots)"
+    exit 0
+fi
 
 BS1=$B/backshot1
 MOUNT_BIG="mkdir -p $B; for i in \$(seq 15); do mount LABEL=$BIG $B 2>/dev/null && break; sleep 2; done; mountpoint -q $B"

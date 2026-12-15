@@ -55,7 +55,7 @@ class Spec(unittest.TestCase):
         self.sf = rows_guest.load_spec(REPO)
 
     def test_ninety_four_guests_and_the_exclusion(self):
-        self.assertEqual(len(self.sf.names()), 117)   # 112 (tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo), and A6's five arm64 guests
+        self.assertEqual(len(self.sf.names()), 119)   # 114 (tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo, ultramarine45, steamos3), and A6's five arm64 guests
         self.assertNotIn("freebsd15-builder", self.sf.names())
         # (debian13-hostile and debian13-4kn: HoltTest2 sources only, OtterGrind1 r4 C-GUESTS; deepin25 too, 2026-12-14)
         self.assertEqual(sorted(self.sf.data["excluded"]), ["debian13-4kn", "debian13-hostile", "deepin25", "freebsd15-builder",
@@ -89,7 +89,7 @@ class Spec(unittest.TestCase):
                                       "microos", "aeon", "ubuntu24-uefi", "ubuntu24-luks", "elementary8", "elementary8-luks",
                                       "void-zbm", "void-zbm-enc", "freebsd15-geli-bios", "freebsd15-geli-ufs", "slackware15", "slackware15-uefi", "pclinuxos", "pclinuxos-bios", "mageia10",
                                       "alpine324-arm64", "debian13-arm64", "debian13-zfs-arm64", "fedora44-arm64", "ubuntu26-arm64",
-                                      "alpine325", "kubuntu2604", "pearos2611", "kdelinux", "gentoo-btrfs", "gentoo-sdboot", "gentoo-uki", "gentoo-luks", "gentoo-ugrd", "tuxedo"]))
+                                      "alpine325", "kubuntu2604", "pearos2611", "kdelinux", "gentoo-btrfs", "gentoo-sdboot", "gentoo-uki", "gentoo-luks", "gentoo-ugrd", "tuxedo", "ultramarine45", "steamos3"]))
         for n in new:
             self.assertIn("testvm/test2/guest/new-guest.sh", self.sf.entry(n)["harness"], n)
 
@@ -104,6 +104,9 @@ class Spec(unittest.TestCase):
         q = self.sf.entry("qubes43")       # dom0 has no network: a console probe, refreshed by a reinstall (docs/design/qubes.md)
         self.assertEqual((q["kind"], q["update"], q["timeout_s"]), ("qubes", False, 7200))
         self.assertIn("testvm/test2/guest/probe-qubes.sh", q["harness"])
+        # steamos3 (docs/design/steamos.md, Decision 13): a merge would write image-state, and then
+        # vm-store publish --changed would take the guest
+        self.assertIs(self.sf.entry("steamos3")["update"], False)
         d = self.sf.entry("dragonfly6")
         self.assertEqual((d["cpus"], d["memory"], d["timeout_s"]), (4, 6144, 7200))
         # Proxmox VE: 2048 ran the update out of memory (t2v-20261204T0725-2db8: pve-manager's
@@ -140,7 +143,7 @@ class Spec(unittest.TestCase):
         with open(os.path.join(REPO, "testvm/test2/guest/limits.json"), encoding="utf-8") as f:
             d = json.load(f)
         self.assertEqual(sorted(d), ["ghostbsd26-zfs", "kali", "kinoite44", "mageia10", "microos", "omnios60", "omnios60-mirror", "pclinuxos", "pclinuxos-bios", "pikaos4", "pikaos4-luks",
-                                     "slackware15", "slackware15-uefi", "vanilla3"])
+                                     "slackware15", "slackware15-uefi", "steamos3", "vanilla3"])
         self.assertEqual(sorted(d["kinoite44"]), ["after:boot-state", "after:failed-units", "after:fstab", "image:free"])
         # PikaOS (pikaos.md): its one apt suite, pika, is rolling (sid's), with no -security suite
         for g in ("pikaos4", "pikaos4-luks"):
@@ -150,6 +153,9 @@ class Spec(unittest.TestCase):
         self.assertEqual(d["vanilla3"]["after:failed-units"]["lines"], ["failed systemd-networkd-wait-online.service"])
         self.assertEqual(d["vanilla3"]["after:boot-state"]["lines"], ["state degraded"])
         self.assertEqual(sorted(d["vanilla3"]), ["after:boot-state", "after:failed-units"])
+        self.assertEqual(d["steamos3"]["after:failed-units"]["lines"], ["failed kdumpst-init.service"])
+        self.assertEqual(d["steamos3"]["after:boot-state"]["lines"], ["state degraded"])
+        self.assertEqual(sorted(d["steamos3"]), ["after:boot-state", "after:failed-units"])
         # OmniOS (make-omnios.sh): cloud-init:initlocal disabled after the first boot, so the stages
         # that require it stay offline at every boot
         for g in ("omnios60", "omnios60-mirror"):

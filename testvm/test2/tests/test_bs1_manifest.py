@@ -886,6 +886,36 @@ class FreeBsdChurn(unittest.TestCase):
         rc, out = self.compare(lambda: put(self.root, "etc/x/.sujournalx", "x\n"))
         self.assertEqual(rc, 1, out)
 
+    def test_the_boot_pool_layout(self):
+        # zfs-bootpool-geli (F11): /boot links into the boot pool, so the
+        # kernel, the saved entropy and the pool cache are under bootpool/;
+        # and load writes /boot/PROV.eli again for the new provider.
+        shutil.rmtree(self.root / "boot")
+        for rel in ("kernel/kernel", "entropy", "zfs/zpool.cache", "nda0p4.eli", "loader.conf"):
+            put(self.root, f"bootpool/boot/{rel}", f"{rel}\n")
+        (self.root / "boot").symlink_to("bootpool/boot")
+
+        def boot():
+            for rel in self.BOOT:
+                if not rel.startswith("boot/"):
+                    put(self.root, rel, "written at this boot\n")
+            for rel in ("entropy", "zfs/zpool.cache", "nda0p4.eli"):
+                put(self.root, f"bootpool/boot/{rel}", "written again\n")
+        rc, out = self.compare(boot)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("FreeBSD: changed, made or gone at a boot", out)
+        self.assertIn("bootpool/boot/*.eli", out)
+        rc, out = self.compare(lambda: put(self.root, "bootpool/boot/loader.conf", "other\n"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("changed: bootpool/boot/loader.conf", out)
+
+    def test_eli_backups_held_without_a_boot_pool(self):
+        # Outside the boot-pool layout a /boot/*.eli is held.
+        put(self.root, "boot/nda0p3.eli", "metadata\n")
+        rc, out = self.compare(lambda: put(self.root, "boot/nda0p3.eli", "other\n"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("changed: boot/nda0p3.eli", out)
+
     def test_not_freebsd(self):
         (self.root / "boot/kernel/kernel").unlink()
         rc, out = self.compare(self.boot)

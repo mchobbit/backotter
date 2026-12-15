@@ -1596,9 +1596,11 @@ def main():
             status = out.strip() if rc == 0 else ""
         rescue.show("sudo -n tail -n 12 /run/backotter/restore.out")
         # How long the boot stage took, and how many atimes it had to put back.
+        # (atimes-back's own count line; the before list is gzipped, and
+        # the after list was never a file.)
         rescue.show("sudo -n sh -c 'grep -A200 \"==== redoing the boot loader\" /run/backotter/restore.out | grep -m1 -E \"exit [0-9]+ after\"; "
-                    "echo atimes to put back: $(LC_ALL=C comm -z -23 /run/bko-holt/atimes.before /run/bko-holt/atimes.after | tr -cd \"\\0\" | wc -c) "
-                    "of $(tr -cd \"\\0\" </run/bko-holt/atimes.before | wc -c)'")
+                    "grep -a -h -m1 \"atimes-back: \" /run/bko-holt/log/load.log /run/backotter/restore.out | head -n 1; "
+                    "echo atimes listed: $(gzip -dc /run/bko-holt/atimes.before.gz | tr -cd \"\\0\" | wc -c)'")
         check(status == "0", f"restore {attempt} passes")
         if a.load_wipes:
             rc, _ = rescue.run(f"sudo -n sh -c 'a=$(ls -d {restores}/*[0-9] | tail -n 1); test -s $a/load-wipes && test -s $a/plan.json'")

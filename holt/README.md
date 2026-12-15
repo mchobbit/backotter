@@ -157,6 +157,7 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
 - Linux: Debian 12 and 13 (Proxmox VE 9 on it, ZFS root; TrueNAS CE 25.10 on 12, its boot environments), Devuan 6,
   Peppermint OS (Devuan excalibur) (its Devuan edition only, by VERSION_CODENAME;
   `src/load/peppermint.rs`), Ubuntu 24.04 and 26.04, Linux Mint 22,
+  SparkyLinux 8 (Debian 13 underneath, its Calamares encrypted install: /boot inside LUKS1; docs/design/sparky.md),
   Pop!_OS 24.04, Vanilla OS 3, Zorin OS 18, KDE neon 24.04, AnduinOS 2, elementary OS 8, TUXEDO OS 24.04, Arch Linux, CachyOS, Artix Linux, Omarchy,
   EndeavourOS, Manjaro, Garuda Linux, BigLinux, Alpine Linux 3, AerynOS, Solus 4, Void Linux (also on a ZFS root with ZFSBootMenu, its boot environments), Chimera Linux,
   KaOS (dinit, dracut, Limine; docs/design/kaos.md), Obarun Linux (66, mkinitcpio, GRUB; docs/design/obarun.md),
@@ -221,8 +222,10 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   (fscrypt) policies, two rootfs of one fsid, a dump taken while an update
   was written, BIOS boot, `--new-uuids`, `--fit`, `--fit-largest` and
   `--new-machine`, and another used disk unless `--leave-out-disk` names
-  it.  Not yet farm-tested: its guest `steamos3` has no SticTest1 check or
-  HoltTest1 run yet (docs/design/steamos.md, S6-S8);
+  it.  Tested: SticTest1 and HoltTest1 on its guest `steamos3` (Chopin
+  and Cinqcent, 2026-12-14), and BackShot1 on real hardware (x13,
+  2026-12-15: 3.8.14 in A, 3.9.8 in B, both slots booted); no HoltTest2 or
+  GuestTest2 run yet (docs/design/steamos.md, S6-S10);
 - FreeBSD 14 and 15, HardenedBSD 15, GhostBSD 26 (`src/other/freebsd.rs`),
   NetBSD 11, AlpineBSD 1 and OpenBSD 8 (`labelled.rs`), DragonFly 6
   (`dfly.rs`), OmniOS and OpenIndiana Hipster (illumos, `illumos.rs`;

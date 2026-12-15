@@ -469,6 +469,7 @@ pub fn main(args: &[String]) -> u8 {
             snapshot: snapshot.unwrap_or_else(|| "latest".to_string()),
             archiver,
             stdin_null: json,
+            archiver_threads: Fetch::env_cap(),
         },
         install_id,
     };
@@ -585,6 +586,7 @@ mod tests {
                 snapshot: "1a2b3c4d".into(),
                 archiver: arch.display().to_string(),
                 stdin_null: true,
+                archiver_threads: None,
             },
             install_id: Some(ID.to_string()),
         };
@@ -792,6 +794,7 @@ mod tests {
             snapshot: snapshot.into(),
             archiver: archiver.into(),
             stdin_null: true,
+            archiver_threads: None,
         };
         let p = |snapshot: &str, archiver: &str| {
             dumped_path(&f(snapshot, archiver).argv_path(SYSTEM_PATH)).to_string()

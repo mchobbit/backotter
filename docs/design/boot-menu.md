@@ -1,6 +1,6 @@
 # A shorter boot menu for the Linux rescue image
 
-Status: spec, approved by the user 2026-12-11 with every recommendation (OQ1-OQ4). Nothing is built; the build waits for the user's "proceed".
+Status: spec, approved by the user 2026-12-11 with every recommendation (OQ1-OQ4); B2 built (f8bba166) and later steps since. 2026-12-15: "Other Options and the low-RAM entries" approved by the user with every recommendation (LO1-LO4); the user said "proceed" 2026-12-15: LR1-LR5 built, LR6 and LR7 not yet.
 The user proposed this on 2026-12-11 "for discussion"; their answers so far are
 under Decisions. Linux image only (amd64 and arm64, both from `stick/make-img.sh`).
 The other six platforms keep their own loaders and menus.
@@ -27,6 +27,11 @@ serial-only box shows nothing until someone picks entry 3 blind. `--test`
 images default to entry 3.
 
 ## The new menu
+
+(B2's menu, as approved 2026-12-11. Since LR3 the third top item is Other
+Options..., which holds Advanced...; "Something else..." is folded into
+Advanced: see "Other Options and the low-RAM entries" below for the menu as
+built.)
 
 Top level (GRUB waits for a key; no timeout):
 
@@ -100,7 +105,9 @@ with no Linux boot. On arm64 the serial name is `ttyAMA0`, as today.
    is applied only when `bko_default` is one of the harmless ids:
    `advanced>bko-rescue`, `advanced>bko-rescue-nomodeset`,
    `advanced>more>bko-rescue-serial`, `advanced>more>bko-rescue-toram` and
-   `advanced>more>bko-rescue-toram-serial`. Otherwise it is ignored and GRUB
+   `advanced>more>bko-rescue-toram-serial` (since LR3 the same entries under
+   `other>advanced>`, these paths kept as aliases; see "Ids as built" below).
+   Otherwise it is ignored and GRUB
    waits as usual: GRUB boots entry 0 for a default it can't find, and entry
    0 is now Restore. Remote access then needs `authorized_keys` on p3, as today.
    `bko-holt stick --boot-default ID [--boot-timeout N]` writes the file (GRUB's
@@ -134,7 +141,8 @@ and tests keep their words:
 
 GRUB names an entry inside a submenu by its path: `advanced>bko-backup`,
 `advanced>more>bko-rescue-serial`. `bko_entry`, `boot.env` and `set default`
-all take that form.
+all take that form. (Since LR3 the paths are longer and `more` is gone:
+"Ids as built", below.)
 
 The restore entries are no longer hidden when the stick holds no backup
 (stick-restore-boot.md, "Offered only when the stick holds a backup"): they now
@@ -147,7 +155,7 @@ only) keeps working for scripts and tests; no GRUB entry uses it.
 - Release images: `set timeout=-1`, no default (GRUB highlights the first
   item and waits).
 - `--test` images: `set timeout=3`, `set default="advanced>more>bko-rescue-serial"`,
-  as today's entry 3.
+  as today's entry 3 (since LR3 `other>advanced>bko-rescue-serial`).
 - `boot.env` (above) may set a harmless default and a timeout.
 
 ## Test and harness changes
@@ -208,6 +216,192 @@ only) keeps working for scripts and tests; no GRUB entry uses it.
 | B5 | Harness: the default patch by id path, the new modes and checks | `boot-test.py`, `boot-modes.sh`, `stick-backup-qemu.py`, `test_arm64_image.py` |
 | B6 | Docs: rescue-ram.md Q1 reversed, stick-restore-boot.md's offer rule, stick-config.md's `boot.env`, README.txt on p3 | `docs/design`, `stick/config-partition` |
 | B7 | A `--test` image on the farm: all Linux boot modes; then the next image round and the A100 by hand | farm, the user |
+
+## Other Options and the low-RAM entries (proposed 2026-12-15)
+
+Status: approved by the user 2026-12-15 with every recommendation (LO1-LO4); LR1-LR5 built 2026-12-15 (below), LR6 and LR7 not yet. Follows rescue-ram.md's
+"Decided: minimum RAM 3 GiB" (the user, 2026-12-15). The user's sketch: the
+top level's third item becomes **Other Options**, which holds the low-RAM
+twins of the top two and today's Advanced.
+
+```
+Restore this PC
+Back up this PC
+Other Options...
+    Restore this PC (low RAM)
+    Back up this PC (low RAM)
+    Advanced...
+        (today's Advanced, less its two plain Restore/Back up entries)
+```
+
+**What "low RAM" means.** Run from the stick (no `toram`: the ~850 MiB RAM copy
+is the part zram can't shrink), plus a kernel argument `bko.lowmem` that
+bko-stick-restore and bko-stick-backup pass on as:
+
+- **fewer archiver threads** (1-2): rustic-bko's restore peak was 660 MiB with
+  2 CPUs and 982 MiB with 8 (rescue-ram.md, measured). There is no knob for this
+  today; bko-holt load needs one (an option or environment for the archiver).
+  Built (LR1): load's `--archiver-threads N`, else `BKO_ARCHIVER_THREADS=N` in
+  bko-holt's environment (0 or empty: no cap, the default). Each archiver step
+  runs with `GOMAXPROCS`, `RAYON_NUM_THREADS` and `BKO_ARCHIVER_THREADS` N and,
+  on Linux, pinned to N CPUs, which rustic-bko's restore readers (4 a CPU) and
+  backup maps count; `luks-headers` and `snapshot-layout` read the variable
+  too (load and report-bug's plan take it at the run, not when parsing).
+  bko-stick-backup runs rustic-bko itself, so LR2 caps it there by pinning
+  (`taskset -c 0-$((N-1))`): rustic-bko's backup maps count the CPUs it is
+  pinned to and read none of the variables. On FreeBSD and illumos load
+  only sets the variables (no pinning), which leave rustic-bko's restore
+  readers as they are; this menu is the Linux image's.
+- **bigger zram** (about 100 % of RAM instead of half), set at boot from the
+  argument. The archiver's memory compresses about 2.5:1.
+
+The keep-the-stick-in message these entries show replaces the toram message:
+"Low-RAM mode: running from this stick; leave it plugged in until the restore
+ends."
+
+**Hint on the top two.** When a toram entry boots on a machine with less than
+3 GiB installed (`MemTotal` under 2.5 GiB, LO4), the console says so before
+anything is written: "This PC has N GiB of RAM; BackOtter needs 3 GiB to run
+from RAM. Reboot and choose Other Options > Restore this PC (low RAM), or press
+Enter to try anyway." Nothing switches by itself.
+
+**As built (LR2, LR4; 2026-12-15).**
+- `bko.lowmem` makes zram0 `min(ram, 8192)` MiB (half of RAM otherwise): a
+  drop-in for `systemd-zram-setup@zram0.service` runs
+  `/usr/lib/backotter/lowmem-zram` first (`ExecStartPre=-`), which writes
+  `/run/systemd/zram-generator.conf.d/90-backotter-lowmem.conf` (zram-size
+  only); `zram-generator --setup-device` reads the configuration when the unit
+  starts, and a drop-in overrides the main file key by key. A failure leaves
+  zram0 at half. `stick/linux/checks.sh`'s zram0 check expects all of RAM on a
+  `bko.lowmem` boot.
+- bko-stick-backup and bko-stick-restore read `bko.lowmem` themselves
+  (bko-stick-lib's `lowmem_cap`, once their log is open, before any archiver
+  runs), so a run from the console's menu on that boot is capped too:
+  `BKO_ARCHIVER_THREADS`, `GOMAXPROCS` and `RAYON_NUM_THREADS` 2, and the whole
+  run pinned to its first 2 CPUs (`taskset -p`), which rustic-bko's restore
+  readers and backup maps count. 2, not 1: 2 CPUs is the measured 660 MiB
+  point; 1 is unmeasured and slower again. `BKO_ARCHIVER_THREADS` already set
+  wins (0: no cap). The log says what was applied.
+- The console's line on a `bko.lowmem` boot is the spec's, with "backup" for
+  a backup ("...until the backup ends."); on the status screen, "Low-RAM mode:
+  running from this stick; leave it plugged in."
+- The hint (LR4) is shown by the console before it starts bko-stick-backup or
+  bko-stick-restore on a `toram` boot with `MemTotal` under 2.5 GiB (N, its
+  `MemTotal` rounded down to a tenth, so at most 2.4), the entry named for the
+  run (Back up this PC (low RAM) for a backup). Enter starts the run; r
+  reboots, m goes to the menu. The edge was first built at 3 GiB of
+  `MemTotal`, which gave the hint to a PC with the official 3 GiB too (its
+  `MemTotal` is 170-310 MiB less, rescue-ram.md); the user resolved it
+  2026-12-15: 2.5 GiB of `MemTotal` (LO4; `MIN_RAM_KIB` in the console). The
+  official minimum stays 3 GiB, and "needs 3 GiB" still means installed.
+
+**Support.** Below 3 GiB nothing is promised. The low-RAM entries are what to
+try; measured so far: Bazzite (1.1 M files) from the stick at 2 GiB with about
+600 MiB to spare (before the thread cap). 1.5 GiB is to be measured with them.
+
+### Ids
+
+| id | Where | Change |
+|----|-------|--------|
+| `other` | top (submenu) | new, title "Other Options..." |
+| `bko-restore`, `bko-backup` | other | moved from advanced; titles gain "(low RAM)"; kernel extras gain `bko.lowmem` |
+| `advanced` | other (submenu) | moved; loses `bko-restore` and `bko-backup` |
+| everything under `advanced` | `other>advanced>...` | unchanged ids, longer path |
+
+`boot.env`'s harmless list, the `--test` default
+(`other>advanced>more>bko-rescue-serial`), `bko-holt stick --boot-default` and
+the harness's `bko_entry` paths take the new paths. The old `advanced>...` paths
+stay accepted as aliases in `boot.env` (a stick written before keeps booting its
+default).
+
+### Ids as built (LR3, LR5; 2026-12-15)
+
+LO2 folds Something else (`more`) into Advanced, so nothing is three levels
+down and the `--test` default is `other>advanced>bko-rescue-serial`, not the
+`other>advanced>more>...` above. The menu `stick/make-img.sh` writes:
+
+```
+Restore this PC                     bko-restore-ram          toram bko.restore
+Back up this PC                     bko-backup-ram           toram bko.stick-backup
+Other Options...                    other
+    Restore this PC (low RAM)       other>bko-restore        bko.restore bko.lowmem
+    Back up this PC (low RAM)       other>bko-backup         bko.stick-backup bko.lowmem
+    Advanced...                     other>advanced
+        Restore this PC (serial console ttyS0)        ...>bko-restore-serial        bko.restore
+        Back up this PC (serial console ttyS0)        ...>bko-backup-serial         bko.stick-backup
+        BackOtter menu                                ...>bko-rescue
+        BackOtter menu (safe graphics)                ...>bko-rescue-nomodeset      nomodeset
+        BackOtter menu (serial console ttyS0)         ...>bko-rescue-serial
+        BackOtter menu (run from RAM)                 ...>bko-rescue-toram          toram
+        BackOtter menu (run from RAM, serial console) ...>bko-rescue-toram-serial   toram
+        Reboot                                        ...>bko-reboot                (GRUB reboot)
+        UEFI firmware settings                        ...>bko-fwsetup               (UEFI only)
+        the stock firmware entries
+```
+
+(`...>` is `other>advanced>`; ttyAMA0 on arm64. The serial twins get no
+`bko.lowmem`, LO3.)
+
+- **`boot.env`**: GRUB takes `other>advanced>bko-rescue`, `-nomodeset`,
+  `-serial`, `-toram` and `-toram-serial`. The old paths `advanced>bko-rescue`,
+  `advanced>bko-rescue-nomodeset`, `advanced>more>bko-rescue-serial`,
+  `advanced>more>bko-rescue-toram` and `advanced>more>bko-rescue-toram-serial`
+  are aliases: `regexp --set=1:bko_leaf` makes each `other>advanced>` plus its
+  id before the harmless check. Nothing else is an alias (no
+  `other>advanced>more>...`, no `advanced>bko-rescue-serial`).
+- **`bko-holt stick --boot-default`** (holt/src/stick/boot.rs) takes the five
+  new paths and the five aliases and writes the id as given. An alias boots on
+  every menu that reads `boot.env`; a new path only on one from LR3 on. So
+  when the stick's grub.cfg is on /cdrom and lacks the new paths' regexp, a new
+  path is refused (`boot_env_unread`, exit 1) with the alias to give instead.
+  Run from RAM (no grub.cfg) only the marker's `stick_boot_default` is
+  checked, as before: no marker field says whether the menu has Other
+  Options, so a new path on a stick from between B2 and LR3, run from RAM, is
+  written and then ignored at boot. bs1-to-stick keeps its alias,
+  `advanced>bko-rescue`, which boots on both menus.
+- **`--test` default**: `other>advanced>bko-rescue-serial` in the same 64-byte
+  field.
+- **Harness**: boot-test.py's `TORAM_PATH` is `other>advanced>bko-rescue-toram-serial`,
+  `TOP_ITEMS` ends with Other Options..., `HARNESS_PATHS` has the new paths
+  (with `other>bko-restore` and `other>bko-backup`), and a new check,
+  `menu-lowmem`, wants `bko.lowmem` on the low-RAM pair (from the stick, not
+  toram) and on no other entry. `--boot-env`'s first boot names the alias
+  `advanced>more>bko-rescue-serial`, so uefi-boot-env proves the alias in
+  GRUB. stick-backup-qemu.py's `bko_entry` paths are
+  `other>advanced>bko-backup-serial`, `-restore-serial` and `-rescue-serial`;
+  `bko_entry` takes no aliases. An image from before LR3 fails the new
+  menu checks, as a B2 image failed B5's.
+
+### Open questions (all answered as recommended, the user 2026-12-15)
+
+- **LO1. Order of the top two.** The user's sketch lists Back up first; D1 put
+  Restore first. Recommendation: keep Restore first (the person who boots a
+  rescue stick most often needs it), unless the user prefers Back up first.
+- **LO2. Flatten "Something else..." into Advanced?** Advanced is now two
+  levels down, Something else three. Recommendation: yes; with Restore and Back
+  up gone Advanced has room (serial twins, BackOtter menu, safe graphics,
+  Reboot, run-from-RAM menus, firmware settings, stock entries), and the
+  `more>` ids keep working as aliases.
+- **LO3. Do the serial restore/backup twins get `bko.lowmem`?** They already
+  run from the stick. Recommendation: no; the cap only slows them on machines
+  with RAM to spare.
+- **LO4. Hint threshold.** Recommendation: 3 GiB of `MemTotal` (the official
+  minimum), not "available", so it is the same on every boot. Answer (the
+  user, 2026-12-15): `MemTotal`, but 2.5 GiB (2,621,440 KiB), so a PC with
+  3 GiB installed (`MemTotal` 170-310 MiB less) gets no hint; the official
+  minimum stays 3 GiB.
+
+### Order of work (after approval; source changes by High-effort Opus subagents)
+
+| Step | What | Where |
+|------|------|-------|
+| LR1 | The archiver thread cap in load, off by default (built 2026-12-15: `--archiver-threads N`, else `BKO_ARCHIVER_THREADS`; `holt/src/load/archcap.rs`) | `holt/src` |
+| LR2 | `bko.lowmem`: thread cap and zram size (built 2026-12-15, "As built (LR2, LR4)") | `bko-stick-restore`, `bko-stick-backup`, `stick/layer` (zram-generator) |
+| LR3 | The menu: Other Options, the two low-RAM entries, Advanced moved (and LO2) (built 2026-12-15, "Ids as built") | `make-img.sh` |
+| LR4 | The under-3-GiB hint on the toram entries (built 2026-12-15; edge `MemTotal` < 2.5 GiB, LO4) | `bko-stick-lib`, `console` |
+| LR5 | Paths and aliases: `boot.env`, `--boot-default`, harness `bko_entry` (built 2026-12-15, "Ids as built") | `holt/src/stick`, `boot-test.py`, `stick-backup-qemu.py`, `test_arm64_image.py` |
+| LR6 | A `--test` image: all Linux boot modes, plus Bazzite low-RAM at 2 GiB and 1.5 GiB (`testvm/restmem/inimage.sh`) | farm |
+| LR7 | The next image round (Bigfoot) and the A100 by hand | Bigfoot, the user |
 
 ## Decisions (the user, 2026-12-11)
 

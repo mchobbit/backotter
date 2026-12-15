@@ -256,6 +256,14 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // (docs/design/peppermint.md).
     ("peppermint", "", "Peppermint OS (Devuan excalibur)"),
     ("pop", "24", "Pop!_OS 24.04"),
+    // SparkyLinux 8 (Debian 13 trixie underneath, ID=sparky, ID_LIKE=debian,
+    // so the Debian rows don't take it): VERSION_ID="8.4", taken by its major,
+    // so every 8.x point release; a 9 is checked before it's claimed.
+    // Calamares 3.3.14's encrypted install: an ESP and one LUKS1 ext4 root
+    // holding /boot, its key file in crypttab and the initramfs,
+    // GRUB_ENABLE_CRYPTODISK=y, initramfs-tools, GRUB in EFI/Sparky with
+    // securebootfix's copy in EFI/debian (docs/design/sparky.md).
+    ("sparky", "8", "SparkyLinux 8"),
     // Debian sid underneath, ABRoot v2 (crate::abroot): VERSION_ID="3.0",
     // taken by its major.  Not 2 (Orchid) until a guest shows it.
     ("vanilla", "3", "Vanilla OS 3"),
@@ -701,6 +709,7 @@ pub(crate) mod tests {
         assert!(supported("devuan", "6"));
         assert!(supported("peppermint", ""));
         assert!(supported("pop", "24.04"));
+        assert!(supported("sparky", "8.4"));
         assert!(supported("vanilla", "3"));
         assert!(supported("cachyos", ""));
         assert!(supported("void", ""));
@@ -1064,11 +1073,13 @@ pub(crate) mod tests {
         );
     }
 
-    /// An Ultramarine 45 /usr/lib/os-release: ID, VERSION_ID (which
-    /// ultramarine-bootstrap.sh checks in the image) and ID_LIKE as
-    /// docs/design/ultramarine.md records them; the other fields in Fedora's
+    /// An Ultramarine 45 /usr/lib/os-release: ID, VERSION_ID,
+    /// VERSION_CODENAME and PRETTY_NAME as the dump of the system installed
+    /// on g3 has them (BackShot1 run ultramarine-45-20261214-183514), NAME
+    /// and VERSION as its BLS entries' titles, ID_LIKE as
+    /// docs/design/ultramarine.md records it; the other fields in Fedora's
     /// shape, not copied from an installed system.
-    const ULTRAMARINE45: &str = "NAME=\"Ultramarine Linux\"\nVERSION=\"45 (Cyberdyne)\"\nID=ultramarine\nID_LIKE=fedora\nVERSION_ID=45\nVERSION_CODENAME=\"cyberdyne\"\nPLATFORM_ID=\"platform:f45\"\nPRETTY_NAME=\"Ultramarine Linux 45 (Cyberdyne)\"\nANSI_COLOR=\"0;38;2;60;110;180\"\nLOGO=fedora-logo-icon\nCPE_NAME=\"cpe:/o:fyralabs:ultramarine:45\"\nDEFAULT_HOSTNAME=\"ultramarine\"\nHOME_URL=\"https://ultramarine-linux.org/\"\nSUPPORT_URL=\"https://ultramarine-linux.org/community\"\nBUG_REPORT_URL=\"https://github.com/Ultramarine-Linux/issues/issues\"\nVARIANT=\"KDE Plasma Edition\"\nVARIANT_ID=kde\n";
+    const ULTRAMARINE45: &str = "NAME=\"Ultramarine\"\nVERSION=\"45 (Cyberdyne)\"\nID=ultramarine\nID_LIKE=fedora\nVERSION_ID=45\nVERSION_CODENAME=\"cyberdyne\"\nPLATFORM_ID=\"platform:f45\"\nPRETTY_NAME=\"Ultramarine 45\"\nANSI_COLOR=\"0;38;2;60;110;180\"\nLOGO=fedora-logo-icon\nCPE_NAME=\"cpe:/o:fyralabs:ultramarine:45\"\nDEFAULT_HOSTNAME=\"ultramarine\"\nHOME_URL=\"https://ultramarine-linux.org/\"\nSUPPORT_URL=\"https://ultramarine-linux.org/community\"\nBUG_REPORT_URL=\"https://github.com/Ultramarine-Linux/issues/issues\"\nVARIANT=\"KDE Plasma Edition\"\nVARIANT_ID=kde\n";
 
     #[test]
     fn ultramarine45() {
@@ -1482,7 +1493,7 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&o)).is_ok());
         // 3.0 is taken by its major, as Alpine's 3.22 is; 3.1 too.
         assert!(supported("vanilla", "3.1"));
-        assert!(supported_names().contains("Pop!_OS 24.04, Vanilla OS 3, "));
+        assert!(supported_names().contains("SparkyLinux 8, Vanilla OS 3, "));
         // Not Orchid (2.0) until a guest shows it, nor a 4.
         for v in ["2.0", "4.0"] {
             let e = check_supported(Some(&parse(&VANILLA.replace("3.0", v)))).unwrap_err();
@@ -1498,6 +1509,39 @@ pub(crate) mod tests {
             )))
             .is_err()
         );
+    }
+
+    /// SparkyLinux 8.4's os-release.  ID, VERSION_ID and PRETTY_NAME are the
+    /// ones recorded from the ISO's image (docs/design/sparky.md, "Release,
+    /// checksum, signature", the Image row); NAME, VERSION, ID_LIKE=debian
+    /// and VERSION_CODENAME are shaped like Debian's own file, not recorded.
+    pub(crate) const SPARKY: &str = "PRETTY_NAME=\"SparkyLinux 8.4 (Seven-Sisters)\"\nNAME=\"SparkyLinux\"\nVERSION_ID=\"8.4\"\nVERSION=\"8.4 (Seven-Sisters)\"\nVERSION_CODENAME=trixie\nID=sparky\nID_LIKE=debian\n";
+
+    #[test]
+    fn sparky8() {
+        let o = parse(SPARKY);
+        assert_eq!(o.get("ID"), Some("sparky"));
+        assert_eq!(o.get("VERSION_ID"), Some("8.4"));
+        assert_eq!(
+            o.get("PRETTY_NAME"),
+            Some("SparkyLinux 8.4 (Seven-Sisters)")
+        );
+        assert!(check_supported(Some(&o)).is_ok());
+        // Taken by its major: the next 8.x point release too.
+        assert!(check_supported(Some(&parse(&SPARKY.replace("8.4", "8.5")))).is_ok());
+        assert!(supported_names().contains("Pop!_OS 24.04, SparkyLinux 8, Vanilla OS 3"));
+        // Not a 9 until one is checked, nor 7 (Debian 12 underneath).
+        for v in ["9.0", "7.9"] {
+            let e = check_supported(Some(&parse(&SPARKY.replace("8.4", v)))).unwrap_err();
+            assert!(
+                e.contains(&format!("(ID=sparky, VERSION_ID={v})")) && e.contains("SparkyLinux 8,"),
+                "{e}"
+            );
+        }
+        // Not by its likeness: with ID_LIKE=debian and Debian 13's
+        // VERSION_ID, a Sparky still isn't taken by the Debian 13 row (it
+        // would be if supported() fell back to ID_LIKE).
+        assert!(check_supported(Some(&parse(&SPARKY.replace("\"8.4\"", "\"13\"")))).is_err());
     }
 
     /// The microos guest's /usr/lib/os-release (openSUSE's

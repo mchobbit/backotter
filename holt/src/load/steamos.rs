@@ -777,6 +777,10 @@ impl Builder<'_> {
     /// with a warning (`crate::ovlorigin`).  The copied-up entries the dump
     /// paired with their own lower files (`slots[].etc_origins`, on its
     /// standard input) are rewritten the same way; the others are checked.
+    /// A slot whose var had no upper when the dump was made (it never
+    /// booted: `etc_origins_upper_absent`) has the step too, told so with
+    /// --upper-absent: it finds nothing to do unless one is restored after
+    /// all.  Without the flag a missing upper is a warning.
     fn steamos_origins(&self, st: &Value) -> Vec<Cmd> {
         let t = &self.opts.target;
         let Some(slf) = self_slot(st) else {
@@ -814,6 +818,13 @@ impl Builder<'_> {
                 if paired.is_some() {
                     a.extend(["--entries".into(), "-".into()]);
                 }
+                let absent = slot(st, x)
+                    .and_then(|v| v.get("etc_origins_upper_absent"))
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                if absent {
+                    a.push("--upper-absent".into());
+                }
                 a.push(format!("{}/{ETC_UPPER}", at(var)));
                 a.push(format!("{}/etc", at(root)));
                 let entries = if paired.is_some() {
@@ -821,11 +832,16 @@ impl Builder<'_> {
                 } else {
                     ""
                 };
+                let why = if absent {
+                    format!("{vl} had no /etc upper when the dump was made (slot {x} never booted): nothing to do, unless one is restored after all, whose {} then is rewritten to the restored /etc's handle if it named the source's", crate::ovlorigin::XATTR)
+                } else {
+                    format!("{vl}'s /etc upper root: its {} names the source {rl}'s /etc by inode, which the restore made anew; 3.8's initramfs mounts the overlay with the index on, which checks it (ESTALE otherwise): rewritten to the restored /etc's handle, nothing else changed, when it named the source's /etc{entries}", crate::ovlorigin::XATTR)
+                };
                 Some(
                     Cmd {
                         argv: a,
                         stdin: paired.map(|p| p + "\n"),
-                        why: Some(format!("{vl}'s /etc upper root: its {} names the source {rl}'s /etc by inode, which the restore made anew; 3.8's initramfs mounts the overlay with the index on, which checks it (ESTALE otherwise): rewritten to the restored /etc's handle, nothing else changed, when it named the source's /etc{entries}", crate::ovlorigin::XATTR)),
+                        why: Some(why),
                         ..Cmd::default()
                     }
                     .warns(),
@@ -852,7 +868,7 @@ impl Builder<'_> {
         let mut out = vec![Cmd::note(format!(
             "refuses to start unless {t}/{MARKER} is there: the restored rootfs"
         ))];
-        out.push(Cmd::new(&["sh", "-c", &self.atimes(&t, "if-missing")]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
+        out.push(self.atimes_cmd(&t, "if-missing"));
         let what = "SteamOS: the ESP (steamcl, the boot records), both efi partitions (GRUB, the partsets) and both rootfs are restored as they were; no mkinitcpio, no grub-install, no update-grub, no steamcl-install, no chroot: every PARTUUID and fsid they name is kept";
         self.notes.push(what.into());
         out.push(Cmd::note(what));

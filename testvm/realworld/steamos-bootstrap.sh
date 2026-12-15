@@ -1,29 +1,32 @@
 #!/bin/bash
-# Install SteamOS 3 on a real machine (the A100, BackShot1's laptop) from the
+# Install SteamOS 3 on a real machine (a BackShot1 testbed) from the
 # BackOtter rescue stick: Valve's own system image written onto the disk by
 # serial, then the seed made offline and the NVRAM entry steamcl-install
 # makes.  docs/design/steamos.md, "Installing it from the BackOtter stick"
 # (Decision 9; Decision 2's path 2).  Only our code and the stick's tools run;
 # no SteamOS program runs on the stick.  As root, on the rescue, from the
-# drive:
+# drive (`backshot1 bootstrap` runs it so, with no --detach of its own):
 #
-#   steamos-bootstrap.sh [--detach] [--inputs DIR] [--desktop-session] SERIAL [HOSTNAME]
+#   steamos-bootstrap.sh [--detach] [--inputs DIR] [--keys DIR] [--desktop-session] SERIAL [HOSTNAME]
 #
 #   SERIAL     the one disk to OVERWRITE, by serial number (lsblk -dno SERIAL):
 #              exactly one whole internal disk, not the drive's or the stick's
 #   HOSTNAME   default a100
 #   --detach   in the background, past a dropped SSH connection: the log,
 #              pid and exit status in /run/bko-steamos/ (install.log, pid, exit)
-#   --inputs   where the image is (default: this script's directory,
-#              <drive>/backshot1/steamos/); the keys are in ../keys beside it
+#   --inputs   where the image is (default: this script's directory)
+#   --keys     where the keys are (default: ../keys beside the inputs, so
+#              <drive>/backshot1/keys for <drive>/backshot1/steamos/; backshot1
+#              bootstrap's inputs are in backshot1/bootstrap/ROWID/, and its
+#              {KEYS} names the directory)
 #   --desktop-session   also the test guest's session seed (testvm/steamos/
 #              install.sh): sddm's autologin of the image user into Plasma, and
 #              the Steam client's autostart entry hidden, both keep-listed.  For
-#              the QEMU rehearsal only, where Game Mode's screen stays black; the
-#              A100 keeps what Valve's first boot does (Decision 12)
+#              the QEMU rehearsal only, where Game Mode's screen stays black; a
+#              testbed keeps what Valve's first boot does (Decision 12)
 #
 # Inputs: DIR/steamdeck-oobe-system-image-20260707.10-3.8.14.img.zst (its
-# pinned SHA-256 checked); DIR/../keys/authorized_keys (root's login),
+# pinned SHA-256 checked); in the keys' directory authorized_keys (root's login),
 # ssh_host_ed25519_key{,.pub} (the fixed host key) and, if there,
 # deck-password-hash (a crypt(3) hash for the image user, `openssl passwd
 # -6`; without it the user keeps the image's).
@@ -44,7 +47,9 @@
 #     console: sshd enabled; sshd_config.d/50-bko.conf (root by key only, keys
 #     also read from /etc/ssh/bko_authorized_keys/%u: root's home is an
 #     offload bind made at the first boot); the fixed host key; the hostname;
-#     the image user's password hash (if given); the keep file
+#     the image user's password hash (if given); sleep.conf.d's drop-ins (the
+#     machine never suspends) and udev's 98-backshot1.rules (SteamOS's
+#     automounter keeps off partitions labelled bs1-*); the keep file
 #     atomic-update.conf.d/bko.conf, so all of it survives updates (its
 #     directory opaque, with the lower's entries: see there); and
 #     bko-slot "a" (never keep-listed: each slot has its own letter).
@@ -55,15 +60,15 @@
 #     '\EFI\steamos\steamcl.efi'`, steamcl-install's own command.  Entries
 #     labelled SteamOS or naming the old disk's partitions are deleted first;
 #     SteamOS is left first in BootOrder.
-#  6. Logs to /run/bko-steamos/install.log (with --detach), copied to
-#     <drive>/backshot1/steamos/install-DATE-exitRC.log.  The last line is
+#  6. With --detach, logs to /run/bko-steamos/install.log, copied to
+#     INPUTS/install-DATE-exitRC.log.  The last line is
 #     BKO-STEAMOS-INSTALL-OK.
 #
-# Then, attended: the first boot (the OOBE), `backshot1 wait-host`, the update
-# into B, adopt (backshot1/README.md, "SteamOS").
+# Then the first boot, `backshot1 wait-host`, the update into B, adopt
+# (backshot1/README.md, "SteamOS").
 
 set -euo pipefail
-USAGE="usage: steamos-bootstrap.sh [--detach] [--inputs DIR] [--desktop-session] SERIAL [HOSTNAME]"
+USAGE="usage: steamos-bootstrap.sh [--detach] [--inputs DIR] [--keys DIR] [--desktop-session] SERIAL [HOSTNAME]"
 IMAGE=steamdeck-oobe-system-image-20260707.10-3.8.14.img.zst
 IMAGE_SHA256=e55d074791398954a22193013028fdf3aa00b44c87a373a1608aa6b577af81d3
 STATE=/run/bko-steamos
@@ -76,12 +81,14 @@ say() { echo "== $(date -u +%H:%M:%S) $*"; }
 # --- Arguments ------------------------------------------------------------------------
 detach=no
 inputs=""
+keys=""
 desktop=no
 pos=()
 while [[ $# -gt 0 ]]; do
     case $1 in
         --detach) detach=yes; shift ;;
         --inputs) inputs=${2:?--inputs DIR}; shift 2 ;;
+        --keys) keys=${2:?--keys DIR}; shift 2 ;;
         --desktop-session) desktop=yes; shift ;;
         -*) die "$USAGE" ;;
         *) pos+=("$1"); shift ;;
@@ -96,7 +103,13 @@ HOSTNAME_=${pos[1]:-a100}
 # from a copy in /run: so the directory is settled here, before that.
 [[ -n $inputs ]] || inputs=$(dirname "$(readlink -f "$0")")
 inputs=$(cd "$inputs" && pwd) || die "no directory $inputs"
-args=(--inputs "$inputs")
+if [[ -n $keys ]]; then
+    k=$(cd "$keys" && pwd) || die "no directory $keys"
+    keys=$k
+else
+    keys=$(dirname "$inputs")/keys
+fi
+args=(--inputs "$inputs" --keys "$keys")
 [[ $desktop == no ]] || args+=(--desktop-session)
 args+=("$SERIAL" "$HOSTNAME_")
 
@@ -171,7 +184,6 @@ else
 fi
 say "stick: kernel $(uname -r); inputs in $inputs"
 
-keys=$(cd "$inputs/.." && pwd)/keys
 for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub; do
     [[ -s $keys/$f ]] || die "no $keys/$f"
 done
@@ -285,6 +297,54 @@ install -m 600 "$keys/ssh_host_ed25519_key" "$U/ssh/ssh_host_ed25519_key"
 install -m 644 "$keys/ssh_host_ed25519_key.pub" "$U/ssh/ssh_host_ed25519_key.pub"
 echo "$HOSTNAME_" >"$U/hostname"
 
+# Never asleep: Game Mode's Steam client and the idle desktop suspend through
+# logind, which refuses what sleep.conf disallows.  bs1-adopt's no_sleep
+# writes the same two files (and then says "unchanged"); this covers the first
+# boot and the update before it.  The second is for its name: 3.9's own
+# /usr/lib/systemd/sleep.conf.d/steamos-suspend-then-hibernate.conf allows
+# hibernation, sorts after 90-backshot1.conf, and the last one wins.
+#
+# Safe from 3.8's frozen-/var trap (atomic-update.conf.d, below): it needs a
+# directory that is in the upper and the lower, without an origin yet.
+# Neither build's /etc has a systemd/sleep.conf.d, so this one is the upper's
+# alone: nothing to merge, no origin ever written.  Checked here; its parent,
+# /etc/systemd, is looked up by PID 1 at every boot.
+[[ ! -e $L/systemd/sleep.conf.d ]] ||
+    die "the image's /etc has a systemd/sleep.conf.d: the seed's would be merged with it, and 3.8's post-install could hang on it"
+install -d -m 755 "$U/systemd/sleep.conf.d"
+cat >"$U/systemd/sleep.conf.d/90-backshot1.conf" <<'EOF'
+# BackShot1 (bs1-adopt): this testbed never sleeps, so that no idle desktop suspends it under a
+# backup or a check.  bs1-adopt --sleep-on removes this file.
+[Sleep]
+AllowSuspend=no
+AllowHibernation=no
+AllowSuspendThenHibernate=no
+AllowHybridSleep=no
+EOF
+cp "$U/systemd/sleep.conf.d/90-backshot1.conf" "$U/systemd/sleep.conf.d/zz-backshot1.conf"
+chmod 644 "$U/systemd/sleep.conf.d/90-backshot1.conf" "$U/systemd/sleep.conf.d/zz-backshot1.conf"
+
+# SteamOS's automounter (udev's 99-steamos-automount.rules, 3.9's
+# 99-holo-automount.rules) takes every filesystem on an sd* disk at boot:
+# fsck.ext4 -y, a mount under /run/media and, where the user can't write,
+# chmod 777 of its root.  It skips what has no ID_FS_USAGE=filesystem, so
+# this rule, in name order after 60-persistent-storage.rules (which makes the
+# by-label links) and before either, drops that property from BackShot1's
+# drives (bs1-*).  bs1-adopt's steamos_no_automount writes the same file.
+#
+# /etc/udev and /etc/udev/rules.d are in the lower too (rules.d empty), so
+# they are merged, and overlayfs writes their origins at their first lookup.
+# That is at every boot, long before any update: the initrd has mounted the
+# /etc overlay by then, and systemd-udevd reads udev.conf and lists rules.d
+# as it starts.
+install -d -m 755 "$U/udev" "$U/udev/rules.d"
+cat >"$U/udev/rules.d/98-backshot1.rules" <<'EOF'
+# BackShot1 (bs1-adopt): SteamOS's automounter (99-steamos-automount.rules,
+# 99-holo-automount.rules) keeps off BackShot1's drives.
+SUBSYSTEM=="block", KERNEL=="mmcblk*|sd*", ENV{ID_FS_LABEL}=="bs1-*", ENV{ID_FS_USAGE}=""
+EOF
+chmod 644 "$U/udev/rules.d/98-backshot1.rules"
+
 # The keep list's lines are rsync patterns, quoted: unquoted, bash expands a
 # glob here against the stick's own /etc (S9's second rehearsal kept the
 # stick's sshd_config.d/50-backotter.conf, and B's sshd refused root's key).
@@ -295,6 +355,9 @@ keep=(
     /etc/ssh/ssh_host_ed25519_key
     /etc/ssh/ssh_host_ed25519_key.pub
     /etc/systemd/system/multi-user.target.wants/sshd.service
+    /etc/systemd/sleep.conf.d/90-backshot1.conf
+    /etc/systemd/sleep.conf.d/zz-backshot1.conf
+    /etc/udev/rules.d/98-backshot1.rules
 )
 if [[ -n $user_hash ]]; then
     for f in passwd group shadow gshadow; do cp -a "$L/$f" "$U/$f"; done
@@ -352,7 +415,8 @@ python3 -c 'import os, sys; os.setxattr(sys.argv[1], "trusted.overlay.opaque", b
     printf '%s\n' "${keep[@]}"
 } >"$U/atomic-update.conf.d/bko.conf"
 for k in '/etc/ssh/sshd_config.d/*' '/etc/ssh/bko_authorized_keys/*' /etc/ssh/ssh_host_ed25519_key \
-    /etc/systemd/system/multi-user.target.wants/sshd.service; do
+    /etc/systemd/system/multi-user.target.wants/sshd.service /etc/systemd/sleep.conf.d/90-backshot1.conf \
+    /etc/systemd/sleep.conf.d/zz-backshot1.conf /etc/udev/rules.d/98-backshot1.rules; do
     grep -qxF -- "$k" "$U/atomic-update.conf.d/bko.conf" || die "the keep file lacks the line $k"
 done
 chmod 644 "$U/atomic-update.conf.d/bko.conf"

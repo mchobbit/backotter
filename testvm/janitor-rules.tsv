@@ -74,6 +74,8 @@
 /mnt/bko-ram/tuxedo-rehearse	record	-	report	-	*	tuxedo-bootstrap-qemu.sh's WORK_DIR; listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/tuxedo-rehearse)
 /bkoscratch/stickstacks/*	record	days=7	archive-then-delete	results	*	stacks-spike.py's runs whose disks changed (disk copies, stick)
 {HOME}/backotter-work/stickstacks/*	record	days=21	archive-then-delete	results	*	stacks-spike.py's run logs (stick-stacks.md S1)
+{HOME}/backotter-work/restmem/*	record	days=21	archive-then-delete	results	*	testvm/restmem/restmem.sh's records: results.tsv, repo.json, each restore's logs (rescue-ram.md, "Restore memory")
+/mnt/bko-ram/restmem	record	-	report	-	*	restmem.sh's WORK in RAM; listed only: /mnt/bko-ram is protected (`restmem.sh clean WORK` deletes it)
 /bkoscratch/rg-*	record	days=14	archive-then-delete	attic	*	RescueGrind1's isolated t2 host root and failed live state (rescuegrind1.md §10)
 /bkoscratch/deepin-rehearse	record	days=14	archive-then-delete	results	*	deepin-bootstrap-qemu.sh's DISK_DIR (NVMe image) and a failed run's WORK_DIR moved here by hand; a PASS deletes the bulk
 /mnt/bko-ram/deepin-rehearse	record	-	report	-	*	deepin-bootstrap-qemu.sh's WORK_DIR; listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/deepin-rehearse)
@@ -82,11 +84,13 @@
 /mnt/bko-ram/peppermint-wt	record	-	report	-	*	peppermint-bootstrap-qemu.sh's WORK_DIR (clementi); listed only: /mnt/bko-ram is protected (its runs' logs are kept in /bkoscratch/peppermint-wt, which /bkoscratch/*-wt covers, as is DISK_DIR's NVMe image there)
 /mnt/bko-ram/easyos-wt	record	-	report	-	*	easyos-bootstrap-qemu.sh's WORK_DIR (czerny); listed only: /mnt/bko-ram is protected (a PASS deletes the bulk; runs' logs and the installed disk for the offline HoltTest cell are kept in /bkoscratch/easyos-wt, which /bkoscratch/*-wt covers)
 /mnt/bko-ram/mocaccino-wt	record	-	report	-	*	mocaccino-bootstrap-qemu.sh's WORK_DIR (docs/design/mocaccino.md); listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/mocaccino-wt, which /bkoscratch/*-wt covers, as is DISK_DIR's NVMe image there)
+/mnt/bko-ram/sparky-wt	record	-	report	-	*	sparky-bootstrap-qemu.sh's WORK_DIR (docs/design/sparky.md); listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/sparky-wt, which /bkoscratch/*-wt covers, as is DISK_DIR's NVMe image there)
 /mnt/bko-ram/midnightbsd41-wt	record	-	report	-	*	midnightbsd/src-upgrade.sh's SCRATCH_DIR (its build disk, kept when a run fails, for RESUME=1); listed only: /mnt/bko-ram is protected (a PASS deletes the build disk; a failure's is moved to /bkoscratch/midnightbsd41-wt, which /bkoscratch/*-wt covers)
 /mnt/bko-ram/obarun-wt-run*	record	-	report	-	*	obarun-bootstrap-qemu.sh's WORK_DIRs, one a rehearsal (clementi; docs/design/obarun.md); listed only: /mnt/bko-ram is protected (a PASS deletes the bulk; runs' logs and DISK_DIR's NVMe image are kept in /bkoscratch/obarun-wt, which /bkoscratch/*-wt covers)
 
 # ---- rebuildable caches: deleted
 /bkoscratch/holt-warm/*	cache	days=14	delete	-	*	testvm/holt-warm rebuilds a tag cold
+/bkoscratch/restmem/*	cache	days=3	delete	-	*	testvm/restmem/restmem.sh's WORK and capped restores' targets on the SSD: guest repositories its repo step rebuilds, fetch's read-only copies of a BackShot1 run's REST repository (disk.img), inimage.sh's run disks (`restmem.sh clean WORK` deletes them)
 {HOME}/backotter-work/rg-*/images	cache	days=3	delete	-	*	RescueGrind1's grind images (testvm/rescuegrind/rg; never images/P)
 /bkoscratch/rg-*/t2/img-pin	cache	days=3	delete	-	*	the isolated t2 world's pins of grind images (hard links)
 /bkoscratch/rg-*/t2/holt-bin	cache	days=14	delete	-	*	the isolated t2 world's per-code bko-holt builds
@@ -101,6 +105,8 @@
 /bkoscratch/kubuntu2604-build	parked	days=30	archive-then-delete	attic	chopin	kubuntu2604's first build (make-kubuntu.sh, 2026-12-10), not published: vm-store publish from it, or rebuild
 /bkoscratch/pearos2611-build	parked	days=30	archive-then-delete	attic	chopin	pearos2611's first build (make-pearos.sh, os/pearos), until vm-store publish takes it into vms/: publish from it, or rebuild
 /bkoscratch/deepin25-stage	parked	days=30	archive-then-delete	attic	cinqcent	deepin25's farm guest folder (2026-12-14, docs/design/deepin.md "The farm guest"), behind the by-hand link ~/backotter-work/vms/deepin25 until vm-store publishes it from Chopin's vms/deepin25: then remove the link and the folder, and run vm-store link deepin25 here
+/bkoscratch/ultramarine-wt	parked	days=30	archive-then-delete	attic	cinqcent	ultramarine45's farm guest folder vms/ultramarine45 (make-ultramarine.sh, 2026-12-14; docs/design/ultramarine.md "The farm guest"), with um1's bko-holt and logs; no link to it in ~/backotter-work/vms: Chopin has the copy in vms/ultramarine45 (sha256-checked), and once vm-store publishes that and the user agrees, delete this folder and run vm-store link ultramarine45 here (above /bkoscratch/*-wt's 21 days)
+/bkoscratch/freebsd15-geli-bootpool-build	parked	days=30	archive-then-delete	attic	chopin,cinqcent	freebsd15-geli-bootpool, the boot-pool GELI guest (make-freebsd.sh --bootpool-geli, 2026-12-15; docs/design/geli-unmet.md C1), not published, behind the by-hand link ~/backotter-work/vms/freebsd15-geli-bootpool on each host: vm-store publish from it, or rebuild; then remove the link and the folder, and run vm-store link freebsd15-geli-bootpool here
 
 # ---- leftovers of finished work: archived after 3 days (named) or 14-21 days (by shape)
 /bkoscratch/imgspeed*	leftover	days=3	archive-then-delete	attic
@@ -142,4 +148,5 @@
 /bkoscratch/zfs244-t2	leftover	days=14	archive-then-delete	attic
 /bkoscratch/rt10j-t2	leftover	days=14	archive-then-delete	attic
 /bkoscratch/geli2-build	leftover	days=14	archive-then-delete	attic
+{HOME}/backotter-work/geli-c1*-logs	leftover	days=14	archive-then-delete	attic	chopin,cinqcent	GELI C1 rehearsal logs (bs1-qemu-bsd.py runs)
 /bkoscratch/*-wt	leftover	days=21	archive-then-delete	attic

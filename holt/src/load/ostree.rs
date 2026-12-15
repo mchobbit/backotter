@@ -222,7 +222,7 @@ impl Builder<'_> {
         let mut out = vec![Cmd::note(format!(
             "refuses to start unless {t}/{MARKER} is there: the restored physical root, with the repository and the deployments"
         ))];
-        out.push(Cmd::new(&["sh", "-c", &self.atimes(&t, "if-missing")]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
+        out.push(self.atimes_cmd(&t, "if-missing"));
         let what = "ostree: /boot, the ESP and /ostree are restored verbatim; no initramfs, no grub2-mkconfig, no grub2-install, no chroot";
         self.notes.push(what.into());
         out.push(Cmd::note(what));
@@ -363,6 +363,7 @@ mod tests {
         ] {
             assert!(!run.contains(no), "{no}: {bt}");
         }
+        crate::load::commands::assert_atimes_by_bash(&bt);
         let pos = |s: &str| bt.find(s).unwrap_or_else(|| panic!("{s}: {bt}"));
         let listed = pos("atimes.before");
         let check = pos("/boot/loader/entries/ostree-*.conf");
@@ -379,7 +380,7 @@ mod tests {
         let label = pos(
             "security.selinux /mnt/bko-target/var/log /mnt/bko-target/var/log/bko-holt /mnt/bko-target\n",
         );
-        let back = pos("atimes.after");
+        let back = pos("atimes-back");
         assert!(
             listed < check && check < nvram && nvram < log && log < label && label < back,
             "{bt}"

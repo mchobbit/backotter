@@ -1,12 +1,13 @@
 //! `bko-holt atimes-back` (not in the usage: run by load's boot stage, last
 //! but for the read-only flags: commands.rs `atimes_cmd_in`'s "restore"
 //! form).  The restore stage lists every path's atime under the target
-//! (`RUN_DIR/atimes.before`, GNU find's `%A@\t%p\0`, sorted); the boot
-//! stage's reads (the initramfs, the loader's config, and the listing's
-//! own readdir, which relatime turns into a new atime on every directory
-//! the restore left with an old one) move some of them; the boot stage
-//! lists them again (`atimes.after`), and `comm -z -23` of the two gives
-//! the "before" record of each path whose atime moved, or that is gone.
+//! (`RUN_DIR/atimes.before.gz`, GNU find's `%A@\t%p\0`, sorted, then
+//! gzipped); the boot stage's reads (the initramfs, the loader's config, and
+//! the listing's own readdir, which relatime turns into a new atime on
+//! every directory the restore left with an old one) move some of them; the
+//! boot stage lists them again (into a pipe, never a file), and `comm -z
+//! -23` of the two gives the "before" record of each path whose atime
+//! moved, or that is gone.
 //! This reads those NUL-ended records on stdin and puts each atime back,
 //! one system call a path where a `touch` a path took a fork and an exec
 //! (minutes on a big tree: ~28,000 paths on ubuntu26-uefi).

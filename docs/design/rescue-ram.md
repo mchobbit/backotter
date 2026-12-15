@@ -9,6 +9,15 @@ S5 (2026-12-07): bko-holt 8c288a63 (3bf42c7) promoted to the 7 amd64 hosts; imag
 The Ubuntu-based Linux rescue image should be able to run entirely from RAM, so the stick
 can be pulled after boot. It should also compress the memory it uses while it runs.
 
+## Decided: minimum RAM 3 GiB
+
+The official minimum RAM for a BackOtter restore with the Linux rescue image is
+**3 GiB** (user, 2026-12-15). Measured 2026-12-15 with bko-holt beb46402: a
+1.1-million-file machine (Bazzite, 59 GiB) restores from RAM (toram) with the stock
+/run in 3 GiB with 626 MiB to spare ("Restore memory (measured 2026-12-14/15)" below).
+2 GiB also passed, but with 1 MiB to spare and is not supported. Below 3 GiB nothing is
+promised; ways to go lower are listed but not planned.
+
 ## Decided: keep all firmware and drivers
 
 On 2026-12-06 the user decided that the image keeps all firmware and loads every driver as
@@ -466,6 +475,187 @@ on the A100 (2026-12-07). Recommend: nothing more; BackShot1 covers it.
   and `linux/replug-checks.sh` checks the serial, the save, the files on
   p3, no temporary file, pending/ empty and nothing mounted.
 
+## Restore memory (measured 2026-12-14/15)
+
+How much RAM a whole-machine restore needs, and so how small a machine can restore while
+the image runs from RAM (R3) with zram (R4). The largest backup measured is a real
+BackShot1 machine's: Bazzite 44 on the A100 (run `bazzite-44-20261117-175231`, read from
+Bigfoot's REST server): 1.12 million files, the most of any a100 or x13 run on the server.
+
+### Results
+
+The archiver alone, on a farm host (Ryzen 5 5600H, 12 threads; Chopin, and Cinqcent for
+debian13 and mint22), restoring the snapshot to an SSD directory as `bko-holt load`'s
+restore stage runs it. "Smallest cap" is the smallest cgroup `memory.max` under which the
+restore still ends with exit 0 and no OOM kill (to 32 MiB; the failing cap below it in
+brackets).
+
+| backup | files | snapshot | repo | tool | anon peak | smallest cap | wall (uncapped) |
+|---|---|---|---|---|---|---|---|
+| debian13 (guest) | 32,641 | 879 MiB | 481 MiB | rustic-bko | 431 MiB | not bisected | 3.5 s |
+| | | | | restic-bko | 234 MiB | not bisected | 4.9 s |
+| mint22 (guest) | 524,259 | 7.2 GiB | 3.3 GiB | rustic-bko | 633 MiB | 884 MiB (856) | 31 s |
+| | | | | restic-bko | 423 MiB | 604 MiB (576) | 48 s |
+| garuda (guest, its snapper snapshots too) | 3,206,785 | 92.3 GiB | 7.5 GiB | rustic-bko | 805 MiB | 928 MiB (896) | 75 s |
+| | | | | restic-bko | 365 MiB | 492 MiB (464) | 81 s |
+| Bazzite 44, A100 (real, REST) | 1,123,768 | 58.9 GiB (17.5 GiB written) | 7.0 GiB | rustic-bko | 840 MiB | 1,072 MiB (1,048) | 283 s |
+| | | | | restic-bko | 541 MiB | 616 MiB (592) | 284 s |
+
+bko-holt and its whole tree: `bko-holt load` of the Bazzite backup, every stage
+(partition to close), inside the Linux rescue image (`backotter-live-linux-dev.20261214.846a1f2`,
+the host's pinned --test image, the same squashfs as the release) booted in QEMU (UEFI,
+Secure Boot) onto a blank 512 GB disk, the repository on a second disk. "toram" is the
+run from RAM entry: casper's copy is 854 MiB of tmpfs. bko-holt's own peak (VmHWM) was
+10 MiB in every run (at most 19 MiB summed while its `atimes-back` helper runs beside
+it); the tree's peak is the archiver's plus that.
+
+| RAM | CPUs | boot | /run | after boot, available | result | wall | tree anon peak | tree RSS peak | lowest available | zram: stored, held |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 6 GiB | 8 | toram | 10 % | 4,442 MiB | PASS | 380 s | 982 MiB | 1,002 MiB | 3,141 MiB | 0 |
+| 6 GiB | 2 | toram | 10 % | 4,529 MiB | PASS | 291 s | 660 MiB | 681 MiB | 3,568 MiB | 0 |
+| 4.5 GiB | 2 | toram | 10 % | 3,000 MiB | PASS | 458 s | 682 MiB | 702 MiB | 2,078 MiB | 956, 940 MiB |
+| 4 GiB | 2 | toram | 10 % | 2,527 MiB | FAIL: /run full | 423 s | 677 MiB | 697 MiB | 1,553 MiB | 962, 945 MiB |
+| 3 GiB | 2 | toram | 10 % | 1,499 MiB | FAIL: /run full | 555 s | 682 MiB | 702 MiB | 622 MiB | 1,136, 972 MiB |
+| 2 GiB | 2 | toram | 10 % | 681 MiB | FAIL: /run full | 580 s | 495 MiB | 497 MiB | 42 MiB | 934, 896 MiB |
+| 2.5 GiB | 2 | toram | 1 GiB | 1,171 MiB | PASS | 603 s | 640 MiB | 651 MiB | 318 MiB | 1,178, 985 MiB |
+| 2 GiB | 2 | toram | 1 GiB | 677 MiB | PASS (barely) | 619 s | 621 MiB | 623 MiB | 3 MiB | 928, 896 MiB |
+| 2 GiB | 2 | stick | 1 GiB | 1,524 MiB | PASS | 405 s | 683 MiB | 703 MiB | 613 MiB | 360, 139 MiB |
+| 1.5 GiB | 2 | toram | 10 % | 186 MiB | FAIL: OOM kill (restore) | 472 s | 178 MiB | 184 MiB | 0 | 683, 678 MiB |
+| 3 GiB | 2 | toram | 10 % | 1,508 MiB | PASS (fixed bko-holt; /run peak 22 MiB) | 517 s | 663 MiB | 682 MiB | 626 MiB | 1,053, 979 MiB |
+| 2 GiB | 2 | toram | 10 % | 679 MiB | PASS, barely (fixed bko-holt; /run peak 22 MiB) | 665 s | 594 MiB | 596 MiB | 1 MiB | 936, 908 MiB |
+
+("/run 1 GiB": remounted that size before load, to see what memory alone allows. RAM is
+QEMU's `-m`; the kernel's MemTotal is 170-310 MiB less. "Fixed bko-holt", the last two
+rows (2026-12-15, Chopin): bko-holt built from beb46402 (fix 1 below), static, run from
+the repository disk instead of the image's own (`inimage.sh --holt`), the image and
+everything else unchanged; its plan's restore and boot stages ran the new gzipped list
+and the piped comparison. `atimes.before.gz` was 23,082,824 bytes, 9.4 times smaller
+than the old `atimes.before` (216,963,389), about 20 bytes a restored file; /run (282 and
+188 MiB) peaked at 22 MiB in both runs, and nothing was OOM-killed.)
+
+What the runs show:
+
+- **The archiver is the memory peak; bko-holt is not.** bko-holt itself stays near
+  10 MiB. Of its other steps only the boot stage's `find | sort` of every restored path
+  (the atimes check) is sizable: about 240 MiB of anon for 1.1 million files.
+- **The archiver's memory grows with its threads.** rustic-bko (0.12.0+backotter.8, the
+  same build on the hosts and in the image) on the same backup: 660 MiB with 2 CPUs,
+  982 MiB with 8, 840 MiB on the 12-thread host. Its dry run (index and trees, no file
+  data) peaks at 319 MiB. restic-bko needs one half to two thirds of rustic-bko's anon on
+  the big backups (dry run 208 MiB), but load runs rustic-bko.
+- **Before 2026-12-15 the binding limit was /run, not memory.** load kept two lists of every
+  restored path with its atime (`/run/bko-holt/atimes.before` and `atimes.after`) in
+  /run, which the image mounts as tmpfs at 10 % of RAM. For 1.1 million paths they are
+  414 MiB together, so the boot stage fails ("sort: write failed ... No space left on
+  device") below about 4.3 GiB of RAM, after a complete restore stage (at 2 GiB the
+  full /run cut the run's own records short too). The lists stay in /run after load
+  ends. /tmp and the overlay root are 50 % of RAM. *Fixed in bko-holt 2026-12-15 (fix 1
+  below): one list, `atimes.before.gz` (`gzip -1`, about 12 times smaller on a real
+  root, 4.4 times at worst), and the after list only in a pipe. Measured in the image
+  (the last two rows): the list is 22 MiB for Bazzite (9.4:1), and the same restore that
+  failed at 3 and 2 GiB with the stock /run now passes at both; memory is the limit
+  again, and 2 GiB toram is at its edge (1 MiB available at the lowest).*
+- **zram helps the archiver, not the RAM copy.** Without toram, zram held 360 MiB of
+  swapped memory (the archiver's anon, the /run lists) in 139 MiB (2.6:1; sampler.py's
+  probe of rustic-bko's anon estimated 2.3:1 on garuda and on Bazzite). With
+  toram, under pressure the kernel swaps casper's tmpfs copy into zram, and that is
+  squashfs, already compressed: 900-1,180 MiB stored in nearly as much (1.0-1.2:1). It
+  keeps the system alive at 2 GiB, slowly (619 s against 291 s), but buys almost no room.
+- **A cap needs the anon plus some cache.** The smallest passing cap is the anon peak
+  plus 75-250 MiB for the page cache of what is being written, and near it a restore
+  runs two to three times slower (Bazzite, rustic-bko at 1,072 MiB: 678 s against 283 s).
+- **Uncapped memory.peak is page cache.** On the host it was 34 GiB for Bazzite; in the
+  image the kernel writes back and drops it as needed, so it never limited a run.
+
+### Method
+
+- testvm/restmem/restmem.sh (host runs): `repo` backs up a farm guest's image, mounted
+  read-only, with rustic-bko; `fetch` copies a BackShot1 run's repository from the REST
+  server with GETs only (rest-mirror.py, every file's SHA-256 checked against its name)
+  into an ext4 image on the SSD; `restore` runs the archiver with load's argv (rustic-bko)
+  or the nearest (restic-bko), as root, in a transient systemd scope with
+  MemorySwapMax=0, sampling the cgroup's memory.stat every 0.2 s and GNU time's maximum
+  RSS; `bisect` finds the smallest MemoryMax that still completes. Targets on the SSD,
+  so their page cache can be written back and dropped as on a real disk.
+- testvm/restmem/inimage.sh (in the image): boots the host's pinned Linux image behind a
+  qcow2 overlay whose menu default is patched to the run from RAM serial entry (or not,
+  for "stick"), with a blank target of the source disk's size and the repository disk;
+  img-boot.py starts sshd with a per-run key; inimage-inner.sh runs `bko-holt load
+  layout.json --map nvme0n1=/dev/vdb --erase --only-disk --repo --snapshot
+  latest:/mnt/bs1-src --no-nvram --commit` (bs1-restore's argv; the image's bko-holt, or
+  with `--holt FILE` that one, copied onto the repository disk) in a systemd scope and
+  samples every 0.5 s: the scope's anon, file and shmem, each process's VmRSS and
+  VmHWM, MemAvailable, swap and zram0's mm_stat, and /run's use.
+- All on Chopin and Cinqcent under `cmp-run.sh --reserve-ssd`; records in
+  `~/backotter-work/restmem/<run>/` on each host (results.tsv, bisect.tsv, inimage.tsv
+  and every run's samples).
+
+### Conclusion
+
+The image takes about 1.3 GiB of a toram machine before the restore starts (the 854 MiB
+copy and about 450 MiB of system), about 350 MiB booted from the stick. Then the restore
+needs the archiver's anon (above), page cache to write through (the kernel takes what is
+left), and, before 2026-12-15, /run room for load's two path lists: about 390 bytes a
+restored file, in a /run of 10 % of RAM, so RAM of at least 3.9 KB a file, toram or not.
+Since then load keeps one gzipped list (fix 1): about 16 bytes a file at the 12:1
+measured on a real root, 45 at the worst case's 4.4:1, so /run is no longer the limit
+and the "/run big enough" columns hold as they are: measured for Bazzite on
+2026-12-15, the stock 10 % /run, 3 GiB toram PASS (626 MiB available at the lowest) and
+2 GiB toram PASS with 1 MiB to spare, the list 22 MiB (about 20 bytes a file, 9.4:1).
+
+| backup | archiver anon | path lists (before the fix) | path list since 2026-12-15 (estimate) | before the fix (toram or stick) | /run big enough: toram | /run big enough: stick |
+|---|---|---|---|---|---|---|
+| small (30 k files, 1 GB) | 230-430 MiB | 12 MiB | about 0.5-1.5 MiB | 2 GiB toram, 1.5 GiB stick | same | same |
+| medium (0.5 M files, 7 GB) | 420-650 MiB | about 190 MiB | about 8-22 MiB | 2.5 GiB (a 2 GiB /run is just too small) | 2.5 GiB | 2 GiB |
+| large (1.1 M files, 60 GB: Bazzite) | 540-980 MiB | 414 MiB | about 17-47 MiB | **4.5 GiB** (4 GiB fails) | **2.5 GiB** (2 GiB barely) | **2 GiB** |
+| very large (3.2 M files: garuda) | 370-810 MiB | about 1.2 GiB | about 50-140 MiB | about 12 GiB | 3.5 GiB | 3 GiB |
+
+The bold figures are measured end to end in the image ("/run big enough": remounted at
+1 GiB, the lists still in RAM; the toram one measured again with the stock /run and the
+fixed bko-holt, 2026-12-15: 2 GiB passes as barely as it did with /run at 1 GiB); the
+others are estimates from the archiver's host figures, the image's own use and the
+lists' size. Lists kept on the target's disk would
+take their size off the last two columns.
+
+- **Minimum RAM for a toram restore** (official minimum: 3 GiB, "Decided" above): 2 GiB for a small backup, 2.5 GiB for a medium
+  one, and 2.5 GiB for a 1.1-million-file machine since fix 1 (before it 4.5 GiB,
+  because of the /run lists): 3 GiB restores Bazzite with the stock /run with 626 MiB to
+  spare; 2 GiB does too, but with 1-3 MiB to spare and over twice as slow.
+- **zram's headroom:** about 2.5:1 on the archiver's anon, so it holds a few hundred MiB
+  of it in under half that on a 2-3 GiB machine. Under toram it mostly holds the RAM
+  copy instead, which is squashfs and doesn't compress (1.0-1.2:1): it then keeps a
+  restore at the edge alive, slowly, but adds almost no room.
+- **When the stick is needed:** casper falls back to the stick only when the copy itself
+  doesn't fit (`MemFree + Cached` under about 850 MiB: a machine under about 1.2 GiB).
+  That is too late for a restore: at 1.5 GiB the copy fits and the restore is
+  OOM-killed; at 2 GiB a large backup only just survives, even with /run big enough. A machine under 2.5 GiB should
+  restore booted from the stick (no toram) and keep the stick in; booted from the stick
+  a large backup restores in 2 GiB with 600 MiB to spare (measured with /run at 1 GiB;
+  since fix 1 the stock /run holds the list).
+
+Fixes worth making (not made here: bko-holt and the image's menu, for the user):
+
+1. **bko-holt load: the atimes lists out of /run.** `/run/bko-holt/atimes.before` and
+   `atimes.after` (every restored path and its atime) are 414 MiB for Bazzite, more than
+   a 4 GiB machine's /run, so the boot stage fails after a complete restore; they also
+   stay in /run after load ends. Kept on the target's own disk (or compared as a stream)
+   they would cost no RAM; on /tmp (50 % of RAM) they would at least fit.
+   **Done 2026-12-15** (commands.rs `atimes_cmd_in`): the before list is kept
+   `gzip -1`ed in /run (`atimes.before.gz`, written to a `.part` and renamed under
+   pipefail), and the after list goes from `sort` to `comm` through a pipe, never a
+   file. The target's disk was ruled out (restore fidelity), /tmp or a tmpfs of
+   bko-holt's own only moves the wall, and the stick's partition isn't always there.
+   gzip's ratio on cinqcent's Debian root (4.79 M paths, 525 MB): 12.1:1 at -1 (2.5 s),
+   14:1 at -6, 15:1 for zstd -3 (not on every host); random atimes, the worst case,
+   4.4:1. **Measured 2026-12-15** in the image with the stock /run: Bazzite at 3 GiB
+   toram PASS (517 s), at 2 GiB PASS with 1 MiB to spare (665 s); /run peaked at 22 MiB,
+   the list 22 MiB (9.4:1) (the table's last two rows).
+2. **The toram entries' threshold:** fall back to the stick under about 2.5 GiB (the
+   copy plus about 1.5 GiB), not only when the copy doesn't fit.
+3. **The archiver's threads on a small machine:** rustic-bko's anon grew from 660 MiB
+   with 2 CPUs to 982 MiB with 8 (about 50 MiB a CPU); fewer restore threads when RAM is
+   short would lower the peak.
+
 ## Open questions (recommendations first)
 
 - **Q1.** Is "run from RAM" the default entry? **No:** it adds the copy time (10-60 s,
@@ -478,8 +668,6 @@ on the A100 (2026-12-07). Recommend: nothing more; BackShot1 covers it.
 
 ## Not covered
 
-- **Restore memory use** (rustic-bko's index, bko-holt). It is likely the real peak on a big
-  restore, and is worth measuring separately.
 - **Cutting firmware, drivers, packages or kernel modules.** Decided against (see above).
 
 ### Outcome of L2-L8 (2026-12-09)

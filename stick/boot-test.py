@@ -60,22 +60,23 @@ write QEMU was given is in the overlay by then (writethrough); a write the guest
 still held in its own cache when QEMU was killed is not seen.
 
 The Linux menu (docs/design/boot-menu.md) has submenus, and GRUB names an entry
-in one by its id path: advanced>more>bko-rescue-serial.  make-img.sh writes the
+in one by its id path: other>advanced>bko-rescue-serial.  make-img.sh writes the
 default as a fixed-width field, 'set default="..."' padded with spaces, and
 boot-test makes another path the default by writing it into that field in the
 stick's overlay, the image untouched (default_patches; an older image's
 "set default=N" gets the entry's number, as before).  Every Linux boot also has
 checks made here, printed beside the guest's: menu-top, menu-timeout,
-menu-restore and menu-paths (the image's /boot/grub/grub.cfg, read with xorriso: the top
-items Restore this PC and Back up this PC, both run from RAM, and Advanced...;
-set timeout=-1 and no default on a release image, 3 and
-advanced>more>bko-rescue-serial on a --test one; the restore entries always
-shown, never behind restorable.json; every path the harness boots), and
+menu-restore, menu-lowmem and menu-paths (the image's /boot/grub/grub.cfg, read with
+xorriso: the top items Restore this PC and Back up this PC, both run from RAM, and
+Other Options...; set timeout=-1 and no default on a release image, 3 and
+other>advanced>bko-rescue-serial on a --test one; the restore entries always
+shown, never behind restorable.json; bko.lowmem on the two low-RAM entries in Other
+Options, from the stick, and on no other; every path the harness boots), and
 grub-serial: GRUB's menu text on the serial log before the kernel's first line
 (GRUB's own serial terminal, or the firmware's copy of its console).
 
 --toram (Linux, USB; docs/design/rescue-ram.md) boots the "run from RAM" serial
-entry, advanced>more>bko-rescue-toram-serial, made the default in the stick's
+entry, other>advanced>bko-rescue-toram-serial, made the default in the stick's
 overlay (above): its serial console is what boot-test reads; the top items run
 from RAM through the same casper toram, on the screen.  linux/toram-checks.sh then checks that casper copied only the
 squashfs files and .disk/ into a tmpfs at /cdrom and let go of the stick, that
@@ -139,10 +140,11 @@ about 5 GiB with ubuntu26-uefi.  The first boot's serial log is LOG with
 
 --boot-env (Linux, USB; uefi-boot-env) boots twice with /backotter/boot.env on
 the config partition (GRUB's 1024-byte environment block, written in the
-stick's overlay).  First it names advanced>more>bko-rescue-serial with
-bko_timeout=5, over a default made advanced>bko-rescue (no serial console):
-GRUB must count down from 5 and the console come up on the serial line, and the
-usual checks run.  Then it names bko-restore-ram, which isn't harmless, with
+stick's overlay).  First it names advanced>more>bko-rescue-serial, the old path
+of other>advanced>bko-rescue-serial (an alias since Other Options), with
+bko_timeout=5, over a default made other>advanced>bko-rescue (no serial console):
+GRUB must take the alias, count down from 5 and the console come up on the serial
+line, and the usual checks run.  Then it names bko-restore-ram, which isn't harmless, with
 bko_timeout=1: GRUB must ignore both, count down from the menu's own timeout
 and boot its own default (the serial entry), which starts no restore.  That
 boot's serial log is LOG with ".ignored" before its suffix.
@@ -273,16 +275,25 @@ TORAM_ENTRY = b"bko-rescue-toram-serial"
 TORAM_DROPS = {"ro-boot-initrd", "casper-identity", "marker", "live-media"}
 # The Linux menu (docs/design/boot-menu.md): entries by their id paths, as GRUB names an
 # entry inside a submenu.  TORAM_PATH is TORAM_ENTRY's; TEST_DEFAULT the --test image's
-# default; HARMLESS the ids a boot.env may name; HARNESS_PATHS every path this harness and
-# testvm/realworld/stick-backup-qemu.py boot (menu-paths).
-TORAM_PATH = "advanced>more>bko-rescue-toram-serial"
-TEST_DEFAULT = "advanced>more>bko-rescue-serial"
+# default; HARMLESS the ids a boot.env may name; BOOT_ENV_ALIASES the same entries' paths in
+# the menu before Other Options, which a boot.env may name too ("Other Options and the
+# low-RAM entries"); LOWMEM the low-RAM entries, the only ones with bko.lowmem;
+# HARNESS_PATHS every path this harness and testvm/realworld/stick-backup-qemu.py boot
+# (menu-paths).
+TORAM_PATH = "other>advanced>bko-rescue-toram-serial"
+TEST_DEFAULT = "other>advanced>bko-rescue-serial"
 TOP_ITEMS = (("bko-restore-ram", "Restore this PC"), ("bko-backup-ram", "Back up this PC"),
-             ("advanced", "Advanced..."))
-HARMLESS = ("advanced>bko-rescue", "advanced>bko-rescue-nomodeset", "advanced>more>bko-rescue-serial",
-            "advanced>more>bko-rescue-toram", "advanced>more>bko-rescue-toram-serial")
-HARNESS_PATHS = ("bko-restore-ram", "bko-backup-ram", "advanced>bko-restore", "advanced>bko-restore-serial",
-                 "advanced>bko-backup", "advanced>bko-backup-serial") + HARMLESS
+             ("other", "Other Options..."))
+HARMLESS = ("other>advanced>bko-rescue", "other>advanced>bko-rescue-nomodeset", "other>advanced>bko-rescue-serial",
+            "other>advanced>bko-rescue-toram", "other>advanced>bko-rescue-toram-serial")
+BOOT_ENV_ALIASES = {"advanced>bko-rescue": "other>advanced>bko-rescue",
+                    "advanced>bko-rescue-nomodeset": "other>advanced>bko-rescue-nomodeset",
+                    "advanced>more>bko-rescue-serial": "other>advanced>bko-rescue-serial",
+                    "advanced>more>bko-rescue-toram": "other>advanced>bko-rescue-toram",
+                    "advanced>more>bko-rescue-toram-serial": "other>advanced>bko-rescue-toram-serial"}
+LOWMEM = {"other>bko-restore": "bko.restore", "other>bko-backup": "bko.stick-backup"}
+HARNESS_PATHS = ("bko-restore-ram", "bko-backup-ram", "other>bko-restore", "other>bko-backup",
+                 "other>advanced>bko-restore-serial", "other>advanced>bko-backup-serial") + HARMLESS
 # make-img.sh's default line: a fixed-width field, the value padded with spaces after its
 # closing quote (GRUB ignores them); an older image's numbered default.
 DEFAULT_FIELD = re.compile(rb'^set default="([^"$]*)"( *)$', re.M)
@@ -696,10 +707,12 @@ def menu_timeout(text: str) -> str | None:
 
 def menu_shape_checks(text: bytes) -> list[tuple[str, bool, str]]:
     """The Linux menu's shape (docs/design/boot-menu.md), as (name, ok, detail): menu-top (Restore
-    this PC, Back up this PC, both toram, and the Advanced... submenu, first), menu-timeout
+    this PC, Back up this PC, both toram, and the Other Options... submenu, first), menu-timeout
     (-1 and no default on a release image; 3 and TEST_DEFAULT on a --test one, its field wide
     enough for any of HARNESS_PATHS), menu-restore (the restore entries bko.restore, never
-    inside a restorable.json test) and menu-paths (every one of HARNESS_PATHS there)."""
+    inside a restorable.json test), menu-lowmem (LOWMEM's entries bko.lowmem and their own
+    word, not toram; no other entry bko.lowmem) and menu-paths (every one of HARNESS_PATHS
+    there)."""
     t = text.decode(errors="replace")
     items = menu_items(t)
     by = {i["path"]: i for i in items}
@@ -727,12 +740,19 @@ def menu_shape_checks(text: bytes) -> list[tuple[str, bool, str]]:
                                     f"its field {width} bytes (needs {need})"))
     live = [ln.strip() for ln in t.splitlines() if not ln.strip().startswith("#")]
     hidden = [ln for ln in live if "restorable.json" in ln]
-    restores = ("bko-restore-ram", "advanced>bko-restore", "advanced>bko-restore-serial")
+    restores = ("bko-restore-ram", "other>bko-restore", "other>advanced>bko-restore-serial")
     bad = [p for p in restores if "bko.restore" not in words(p) or "bko.stick-restore" in words(p)]
     out.append(("menu-restore", not hidden and not bad,
                 f"restore entries {', '.join(restores)}: "
                 + (f"not bko.restore: {', '.join(bad)}; " if bad else "bko.restore; ")
                 + (f"behind {hidden[0]}" if hidden else "no restorable.json test")))
+    low = [p for p, w in LOWMEM.items() if "bko.lowmem" not in words(p) or w not in words(p) or "toram" in words(p)]
+    others = [i["path"] for i in items if i["path"] not in LOWMEM and "bko.lowmem" in (i["linux"] or [])]
+    out.append(("menu-lowmem", not low and not others,
+                f"low-RAM entries {', '.join(LOWMEM)}: "
+                + (f"not bko.lowmem and their own word, from the stick: {', '.join(low)}" if low
+                   else "bko.lowmem, from the stick")
+                + (f"; bko.lowmem on others too: {', '.join(others)}" if others else "; on no other entry")))
     missing = [p for p in HARNESS_PATHS if p not in by]
     out.append(("menu-paths", not missing, "missing: " + ", ".join(missing) if missing
                 else f"all {len(HARNESS_PATHS)} the harness boots"))
@@ -1154,9 +1174,11 @@ def run_job(img: str, platform: str, mode: str, media: str, log_path: str, timeo
             if job == "boot-env":
                 own = menu_timeout(menu_cfg(img, jtmp).decode(errors="replace"))
                 env = "backotter/boot.env"
+                # The old path of TEST_DEFAULT: the alias must boot the same entry.
+                alias = next(a for a, p in BOOT_ENV_ALIASES.items() if p == TEST_DEFAULT)
                 ok = boot(img, platform, mode, media, log_path, timeout, user, manifest, arch, extra=extra,
-                          default="advanced>bko-rescue", job="env-applied", countdown=("boot-env-countdown", 5),
-                          files={env: grub_env_block({"bko_default": TEST_DEFAULT, "bko_timeout": "5"})})
+                          default="other>advanced>bko-rescue", job="env-applied", countdown=("boot-env-countdown", 5),
+                          files={env: grub_env_block({"bko_default": alias, "bko_timeout": "5"})})
                 print(f"{mode}: boot.env naming bko-restore-ram, a second boot "
                       f"(serial log {side_log(log_path, 'ignored')})")
                 ignored = boot(img, platform, mode, media, side_log(log_path, "ignored"), timeout, user, None, arch,

@@ -375,7 +375,7 @@ impl Builder<'_> {
         let mut out = vec![Cmd::note(format!(
             "refuses to start unless {t}/{MARKER} is there: the restored root (a file only the restore writes)"
         ))];
-        out.push(Cmd::new(&["sh", "-c", &self.atimes(&t, "if-missing")]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
+        out.push(self.atimes_cmd(&t, "if-missing"));
         let what = "GNOME OS: shim, systemd-boot, the UKIs, their addons, loader/keys, loader/credentials and the random seed are restored with the ESP as they were, the /usr slots byte for byte; no initramfs, no bootctl install, no chroot";
         self.notes.push(what.into());
         out.push(Cmd::note(what));

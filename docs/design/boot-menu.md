@@ -260,10 +260,10 @@ The keep-the-stick-in message these entries show replaces the toram message:
 ends."
 
 **Hint on the top two.** When a toram entry boots on a machine with less than
-3 GiB, the console says so before anything is written: "This PC has N GiB of
-RAM; BackOtter needs 3 GiB to run from RAM. Reboot and choose Other Options >
-Restore this PC (low RAM), or press Enter to try anyway." Nothing switches by
-itself.
+3 GiB installed (`MemTotal` under 2.5 GiB, LO4), the console says so before
+anything is written: "This PC has N GiB of RAM; BackOtter needs 3 GiB to run
+from RAM. Reboot and choose Other Options > Restore this PC (low RAM), or press
+Enter to try anyway." Nothing switches by itself.
 
 **As built (LR2, LR4; 2026-12-15).**
 - `bko.lowmem` makes zram0 `min(ram, 8192)` MiB (half of RAM otherwise): a
@@ -286,11 +286,14 @@ itself.
   a backup ("...until the backup ends."); on the status screen, "Low-RAM mode:
   running from this stick; leave it plugged in."
 - The hint (LR4) is shown by the console before it starts bko-stick-backup or
-  bko-stick-restore on a `toram` boot with `MemTotal` under 3 GiB (N rounded
-  down to a tenth), the entry named for the run (Back up this PC (low RAM) for
-  a backup). Enter starts the run; r reboots, m goes to the menu. A 3 GiB PC's
-  `MemTotal` is 170-310 MiB under 3 GiB (rescue-ram.md), so it gets the hint
-  too (LO4 as approved; `MIN_RAM_KIB` in the console).
+  bko-stick-restore on a `toram` boot with `MemTotal` under 2.5 GiB (N, its
+  `MemTotal` rounded down to a tenth, so at most 2.4), the entry named for the
+  run (Back up this PC (low RAM) for a backup). Enter starts the run; r
+  reboots, m goes to the menu. The edge was first built at 3 GiB of
+  `MemTotal`, which gave the hint to a PC with the official 3 GiB too (its
+  `MemTotal` is 170-310 MiB less, rescue-ram.md); the user resolved it
+  2026-12-15: 2.5 GiB of `MemTotal` (LO4; `MIN_RAM_KIB` in the console). The
+  official minimum stays 3 GiB, and "needs 3 GiB" still means installed.
 
 **Support.** Below 3 GiB nothing is promised. The low-RAM entries are what to
 try; measured so far: Bazzite (1.1 M files) from the stick at 2 GiB with about
@@ -383,7 +386,10 @@ Other Options...                    other
   run from the stick. Recommendation: no; the cap only slows them on machines
   with RAM to spare.
 - **LO4. Hint threshold.** Recommendation: 3 GiB of `MemTotal` (the official
-  minimum), not "available", so it is the same on every boot.
+  minimum), not "available", so it is the same on every boot. Answer (the
+  user, 2026-12-15): `MemTotal`, but 2.5 GiB (2,621,440 KiB), so a PC with
+  3 GiB installed (`MemTotal` 170-310 MiB less) gets no hint; the official
+  minimum stays 3 GiB.
 
 ### Order of work (after approval; source changes by High-effort Opus subagents)
 
@@ -392,7 +398,7 @@ Other Options...                    other
 | LR1 | The archiver thread cap in load, off by default (built 2026-12-15: `--archiver-threads N`, else `BKO_ARCHIVER_THREADS`; `holt/src/load/archcap.rs`) | `holt/src` |
 | LR2 | `bko.lowmem`: thread cap and zram size (built 2026-12-15, "As built (LR2, LR4)") | `bko-stick-restore`, `bko-stick-backup`, `stick/layer` (zram-generator) |
 | LR3 | The menu: Other Options, the two low-RAM entries, Advanced moved (and LO2) (built 2026-12-15, "Ids as built") | `make-img.sh` |
-| LR4 | The under-3-GiB hint on the toram entries (built 2026-12-15) | `bko-stick-lib`, `console` |
+| LR4 | The under-3-GiB hint on the toram entries (built 2026-12-15; edge `MemTotal` < 2.5 GiB, LO4) | `bko-stick-lib`, `console` |
 | LR5 | Paths and aliases: `boot.env`, `--boot-default`, harness `bko_entry` (built 2026-12-15, "Ids as built") | `holt/src/stick`, `boot-test.py`, `stick-backup-qemu.py`, `test_arm64_image.py` |
 | LR6 | A `--test` image: all Linux boot modes, plus Bazzite low-RAM at 2 GiB and 1.5 GiB (`testvm/restmem/inimage.sh`) | farm |
 | LR7 | The next image round (Bigfoot) and the A100 by hand | Bigfoot, the user |

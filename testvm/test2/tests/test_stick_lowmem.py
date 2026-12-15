@@ -1,7 +1,7 @@
 """The rescue stick's low-RAM mode (docs/design/boot-menu.md, "Other Options and the
 low-RAM entries", LR2 and LR4): bko-stick-lib's lowmem_cap (the archiver's thread cap
 and the run's CPU pinning on a bko.lowmem boot), lowmem-zram (zram0 about all of RAM
-then), the console's low-RAM line and its under-3-GiB hint on a toram boot, and
+then), the console's low-RAM line and its hint on a toram boot (MemTotal under 2.5 GiB), and
 checks.sh's zram0 check.
 
 Each function runs alone in bash with /proc and /sys swapped for files of the test's
@@ -257,7 +257,7 @@ class LowmemZram(Tmp):
 
 @unittest.skipUnless(BASH, "needs bash")
 class Console(Tmp):
-    """The console's low-RAM line and its under-3-GiB hint."""
+    """The console's low-RAM line and its hint under 2.5 GiB of MemTotal (under 3 GiB installed)."""
 
     def meminfo(self, kib):
         (self.t / "meminfo").write_text(f"MemTotal:       {kib} kB\nMemFree:         1000 kB\nMemAvailable:    9999999 kB\n")
@@ -301,7 +301,7 @@ class Console(Tmp):
         r = self.run_console(f"low_ram_hint {what}; echo rc=$?", stdin=stdin)
         return r.stdout, (self.t / "systemctl").read_text() if (self.t / "systemctl").exists() else ""
 
-    def test_the_hint_under_3_gib_enter_tries_anyway(self):
+    def test_the_hint_under_the_edge_enter_tries_anyway(self):
         self.cmdline("BOOT_IMAGE=/casper/vmlinuz toram bko.restore")
         self.meminfo(2 * GIB_KIB - 200 * 1024)     # a 2 GiB PC: MemTotal a little under
         out, sc = self.hint("restore", "\n")
@@ -327,15 +327,19 @@ class Console(Tmp):
         self.assertTrue(out.endswith("rc=1\n"), out)
         self.assertEqual(sc, "reboot\n")
 
-    def test_just_under_3_gib_never_reads_3(self):
+    def test_just_under_2_5_gib_never_reads_2_5(self):
         self.cmdline("toram bko.restore")
-        self.meminfo(3 * GIB_KIB - 1)
+        self.meminfo(5 * GIB_KIB // 2 - 1)
         out, _ = self.hint("restore", "\n")
-        self.assertIn("This PC has 2.9 GiB of RAM;", out)
+        self.assertIn("This PC has 2.4 GiB of RAM;", out)
+        self.assertTrue(out.endswith("rc=0\n"), out)
 
-    def test_no_hint_at_3_gib_or_without_toram(self):
+    def test_no_hint_at_2_5_gib_or_without_toram(self):
         self.cmdline("BOOT_IMAGE=/casper/vmlinuz toram bko.restore")
-        for kib in (3 * GIB_KIB, 16 * GIB_KIB):
+        # 2.5 GiB of MemTotal is the edge; a 3 GiB PC reports 170-310 MiB less
+        # than 3 GiB (rescue-ram.md) and gets no hint either.
+        for kib in (5 * GIB_KIB // 2, 3 * GIB_KIB - 310 * 1024, 3 * GIB_KIB - 170 * 1024,
+                    3 * GIB_KIB, 16 * GIB_KIB):
             with self.subTest(kib=kib):
                 self.meminfo(kib)
                 self.assertEqual(self.hint("restore", "")[0], "rc=0\n")
@@ -360,7 +364,7 @@ class Console(Tmp):
         # The boot's run, given up at the hint, is ended for the other consoles.
         self.assertIn('[[ ${1:-} != boot ]] || : >"$BOOT_MARK/ended"\n        return\n', rb)
         self.assertIn('[[ ${2:-} != boot ]] || : >"$BOOT_MARK/ended"\n        return\n', rr)
-        self.assertIn("MIN_RAM_KIB=$((3 * 1024 * 1024))", c)
+        self.assertIn("MIN_RAM_KIB=$((5 * 1024 * 1024 / 2))\n", c)
 
 
 @unittest.skipUnless(SH, "needs sh")

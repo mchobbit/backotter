@@ -26,7 +26,10 @@ BACKUP_ARG=bko.stick-backup
 RESTORE_ARG=bko.stick-restore
 RESTORE_ANY_ARG=bko.restore
 LOWMEM_ARG=bko.lowmem                    # the low-RAM entries (boot-menu.md, LR2)
-MIN_RAM_KIB=$((3 * 1024 * 1024))         # the official minimum, 3 GiB (rescue-ram.md), as MemTotal (LO4)
+# The hint's edge, 2.5 GiB of MemTotal (LO4, the user 2026-12-15): a PC with
+# the official minimum, 3 GiB (rescue-ram.md), reports 170-310 MiB less and
+# gets no hint.
+MIN_RAM_KIB=$((5 * 1024 * 1024 / 2))
 BOOT_MARK=/run/backotter/boot-backup     # made by the one console that starts the boot's run
 BACKUP=/usr/local/bin/bko-stick-backup
 RESTORE=/usr/local/bin/bko-stick-restore
@@ -77,10 +80,11 @@ ram_line() {
 }
 
 # low_ram_hint backup|restore: on a boot with toram (the top two GRUB items)
-# and less than 3 GiB of MemTotal (boot-menu.md LO4: MemTotal, not what is
-# available, so it says the same on every boot), the hint (LR4), before the
-# run starts and so before anything is written.  Enter tries anyway; r
-# reboots, m goes back to the menu (false then).  Nothing switches by itself.
+# and less than 2.5 GiB of MemTotal, so less than the official 3 GiB
+# installed (boot-menu.md LO4: MemTotal, not what is available, so it says
+# the same on every boot), the hint (LR4), before the run starts and so
+# before anything is written.  Enter tries anyway; r reboots, m goes back
+# to the menu (false then).  Nothing switches by itself.
 # True, saying nothing, on any other boot.  Bash builtins only (run from RAM).
 low_ram_hint() {
     local words w toram=no k v kib= tenths entry="Restore this PC"
@@ -94,7 +98,7 @@ low_ram_hint() {
         [[ $k == MemTotal: ]] && kib=$v
     done 2>/dev/null </proc/meminfo
     [[ $kib =~ ^[0-9]+$ && $kib -lt $MIN_RAM_KIB ]] || return 0
-    # Rounded down, so a PC just short of 3 GiB never reads "3.0".
+    # Rounded down, so a PC just short of 2.5 GiB never reads "2.5".
     tenths=$((kib * 10 / 1048576))
     echo "This PC has $((tenths / 10)).$((tenths % 10)) GiB of RAM; BackOtter needs 3 GiB to run from RAM."
     echo "Reboot and choose Other Options > $entry (low RAM),"

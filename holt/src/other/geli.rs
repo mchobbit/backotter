@@ -1071,6 +1071,16 @@ impl Builder<'_> {
                 Cmd::new(&["sh", "-c", &format!("f=; for n in {list}; do [ ! -f {b}/{n}.eli ] || f=1; done; [ -z \"$f\" ] || {{ (umask 077; geli backup {qd} {qb}) && for n in {list}; do [ {n} = {} ] || rm -f {b}/{n}.eli; done; }}", q(&tgt))])
                     .why(format!("{}: /var/backups' GELI metadata backup, written again for the new provider (the restored one is the old provider's)", p.src)),
             );
+            // The same for /boot's (geli.md load step 5): bsdinstall's
+            // boot-pool layout makes its provider with `geli init -B
+            // /boot/PROV.eli`, and its /boot is a link into the boot pool
+            // (bootpool/boot), so the directory is the link's, when that
+            // stays in the target; never one outside it (the rescuer's).
+            let qt = q(&t);
+            out.push(
+                Cmd::new(&["sh", "-c", &format!("b=$(realpath {bt} 2>/dev/null) || exit 0; case $b in {qt}/*) ;; *) echo \"/boot leads outside the target ($b): its GELI metadata backups are left as they are\" >&2; exit 0 ;; esac; f=; for n in {list}; do [ ! -f \"$b\"/{n}.eli ] || f=1; done; [ -z \"$f\" ] || {{ (umask 077; geli backup {qd} \"$b\"/{qtg}.eli) && for n in {list}; do [ {n} = {qtg} ] || rm -f \"$b\"/{n}.eli; done; }}", bt = q(&format!("{t}/boot")), qtg = q(&tgt))])
+                    .why(format!("{}: /boot's GELI metadata backup (geli init -B, the boot-pool layout's), written again for the new provider (the restored one is the old provider's)", p.src)),
+            );
         }
         out
     }
@@ -2456,6 +2466,100 @@ mod tests {
                 "geli setkey -n 0 -K /mnt/bko-target/boot/geli.key -i 3031038 -J {RUN_DIR}/keys/vtbd0p3.pass /dev/vtbd1p3"
             )
         );
+    }
+
+    /// geli.md load step 5 for bsdinstall's boot-pool layout (F11): the
+    /// provider made with `geli init -B /boot/PROV.eli` and keyed by both,
+    /// /boot a link into the boot pool.  The boot stage writes /boot's
+    /// metadata backup again for the new provider, after setkey (the backup
+    /// holds the key slots), through the link, removes the stale one, and
+    /// never writes where /boot leads outside the target.
+    #[test]
+    fn boot_pool_layouts_boot_backup_is_written_again_after_setkey() {
+        use crate::load::Stage;
+        use std::os::unix::fs::PermissionsExt;
+        let b = plan(
+            zfs_on_geli(|r| {
+                put(r, "keyed_by", Value::from("both"));
+                put(r, "keyfiles", Value::from(vec!["/boot/encryption.key"]));
+            }),
+            &["--key-file", "vtbd0p3=/k/geli.pass"],
+        );
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let bt = stage(&b, Stage::Boot);
+        let setkey = bt
+            .iter()
+            .position(|x| x.starts_with("geli setkey"))
+            .unwrap_or_else(|| panic!("{bt:?}"));
+        assert_eq!(
+            bt[setkey],
+            "geli setkey -n 0 -K /mnt/bko-target/boot/encryption.key -i 3031038 -J /k/geli.pass /dev/vtbd1p3"
+        );
+        let var = bt
+            .iter()
+            .position(|x| x.contains("/var/backups"))
+            .unwrap_or_else(|| panic!("{bt:?}"));
+        let boot = bt
+            .iter()
+            .position(|x| x.contains("realpath /mnt/bko-target/boot"))
+            .unwrap_or_else(|| panic!("{bt:?}"));
+        assert!(setkey < var && var < boot, "{bt:?}");
+        // The script itself, run with a geli that writes its arguments.
+        let script = b
+            .stage(Stage::Boot)
+            .iter()
+            .find(|c| c.argv.get(2).is_some_and(|a| a.contains("realpath")))
+            .map(|c| c.argv[2].clone())
+            .unwrap();
+        let tmp = crate::testutil::TempDir::new("geli-boot-backup");
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("geli"), "#!/bin/sh\necho \"$*\" >\"$3\"\n").unwrap();
+        std::fs::set_permissions(bin.join("geli"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let run = |t: &std::path::Path| {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(script.replace("/mnt/bko-target", &t.display().to_string()))
+                .env("PATH", &path)
+                .output()
+                .unwrap()
+        };
+        // /boot a relative link into the boot pool, the stale backup there.
+        let t = tmp.path().join("t");
+        std::fs::create_dir_all(t.join("bootpool/boot")).unwrap();
+        std::os::unix::fs::symlink("bootpool/boot", t.join("boot")).unwrap();
+        std::fs::write(t.join("bootpool/boot/vtbd0p3.eli"), "old").unwrap();
+        std::fs::write(t.join("bootpool/boot/other.eli"), "kept").unwrap();
+        let o = run(&t);
+        assert!(o.status.success(), "{o:?}");
+        assert!(!t.join("bootpool/boot/vtbd0p3.eli").exists());
+        let new = t.join("bootpool/boot/vtbd1p3.eli");
+        let tr = std::fs::canonicalize(&t).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&new).unwrap(),
+            format!("backup /dev/vtbd1p3 {}/bootpool/boot/vtbd1p3.eli\n", tr.display())
+        );
+        assert_eq!(std::fs::metadata(&new).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(t.join("bootpool/boot/other.eli")).unwrap(), "kept");
+        // No backup of the source's there: nothing written.
+        let t2 = tmp.path().join("t2");
+        std::fs::create_dir_all(t2.join("boot")).unwrap();
+        let o = run(&t2);
+        assert!(o.status.success(), "{o:?}");
+        assert_eq!(std::fs::read_dir(t2.join("boot")).unwrap().count(), 0);
+        // /boot leading outside the target: left alone, said so.
+        let t3 = tmp.path().join("t3");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&t3).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("vtbd0p3.eli"), "rescuer's").unwrap();
+        std::os::unix::fs::symlink(&outside, t3.join("boot")).unwrap();
+        let o = run(&t3);
+        assert!(o.status.success(), "{o:?}");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("/boot leads outside the target"), "{o:?}");
+        assert_eq!(std::fs::read_to_string(outside.join("vtbd0p3.eli")).unwrap(), "rescuer's");
+        assert!(!outside.join("vtbd1p3.eli").exists());
     }
 
     #[test]

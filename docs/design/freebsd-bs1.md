@@ -324,15 +324,26 @@ covers it, geli2.md).
 
 bs1-adopt's ESP check matches mount -p's real path, `/bootpool/boot/efi`.
 
-Two of the three boots D7 asks for PASSed in the rehearsal (`bs1-qemu-bsd.py
---layouts zfs-bootpool-geli --rounds 0`):
+All three boots D7 asks for PASSed in the whole-cycle rehearsal
+(`bs1-qemu-bsd.py --layouts zfs-bootpool-geli`, three rounds, cinqcent,
+2026-12-15, from a git archive of 9858d4b5 with a FreeBSD bko-holt built
+from it, sha256 32755238; run freebsd-15.1-20261215-101326; logs in
+cinqcent:~/backotter-work/geli-c1c-logs/bootpool.log and bootpool-run/):
 
 - With the drive: nothing typed, `bs1.unlock=drive:disk1p1`.
 - Without it: one passphrase typed at loader.lua, none at the kernel,
   `bs1.unlock=none`.
+- The restored system, with the drive: nothing typed in any of the three
+  rounds (round 1 step by step, rounds 2-3 by `cycle`), and each verify saw
+  `kenv bs1.unlock=drive:disk1p1`. The stick's own boots asked nothing (its
+  loader tastes only GELIBOOT providers).
 
-The third boot (the restored system, with the drive) waits for bko-holt's
-load of `keyed_by: both`.
+Two prompts in the whole run: the first install's boot and the drive-absent
+boot. Each verify's churn: what a boot changes, plus `bootpool/boot/nda0p4.eli`,
+the GELI metadata backup bko-holt load writes again for the new provider
+(bs1-manifest's FREEBSD_BOOTPOOL_EXPECTED; the first try at 7956ddb3 failed
+verify on that list, fixed in 9858d4b5). The same day `zfs-geli` alone
+(chopin, 7956ddb3) still PASSed: 7 prompts in three rounds, as at 0f595dfa.
 
 ## GELI unlock
 
@@ -542,7 +553,7 @@ option 3 (the stick's slice) or family F in QEMU only.
 | F8 | The A100, `zfs`: confirm `backshot1 list` (on the Linux lane) shows a PASSed backup of the current install first; bootstrap, adopt, preflight, phase 1, `cycle 1` (its first to-stick is the first NVRAM write on the A100, with F2's saved BootOrder to put back) | RESULT PASS, the restored system booted by the restored ESP's entry, BootOrder as saved | 0.5 d |
 | F9 | The A100, `ufs` | as F8 | 0.25 d |
 | F10 | The A100, `zfs-geli`, attended, step by step: to-stick, plan, phase2, reboot, wait-host, verify | RESULT PASS with the user typing at each prompt (the stick's and the restored system's); `UNLOCK=attended` in unlock.txt | 0.5 d |
-| F11 | Family F: `make-freebsd.sh --bootpool-geli` guest and HoltTest1 of its `keyed_by: both` restore (geli.md load step 5); the bs1-luks step and `local.lua`; F7 for `zfs-bootpool-geli` with the bootindex arrangement; then the A100, gated on F2's `lsdev` | HoltTest1 PASS on two hosts; the rehearsal's three boots as D7 says; on the A100, a cycle with nothing typed and `kenv bs1.unlock` showing the drive | 1.5 d |
+| F11 | Family F: `make-freebsd.sh --bootpool-geli` guest and HoltTest1 of its `keyed_by: both` restore (geli.md load step 5); the bs1-luks step and `local.lua`; F7 for `zfs-bootpool-geli` with the bootindex arrangement; then the A100, gated on F2's `lsdev` | HoltTest1 PASS on two hosts; the rehearsal's three boots as D7 says; on the A100, a cycle with nothing typed and `kenv bs1.unlock` showing the drive. QEMU half done 2026-12-15: HoltTest1 `freebsd15-geli-bootpool` PASS on cinqcent and chopin (c1p3; c1g after the review fixes), judge 0 differences; the whole-cycle rehearsal PASS with the three boots (drive present: 0 prompts; drive absent: 1 typed; restored with the drive: 0 prompts, three rounds), see "The install". Left: the A100 | 1.5 d |
 | F12 | Docs: README's FreeBSD section, bs1-all.md's FreeBSD block and rows, geli.md D7's pointer | the rows are in bs1-all.md with their estimates, and the README says how to run the lane | 0.25 d |
 | F13 | GhostBSD 26 (below) | a GhostBSD `zfs` cycle PASS on the A100 | 1.5 d |
 

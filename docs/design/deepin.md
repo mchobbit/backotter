@@ -714,6 +714,15 @@ path), and judge.py fs's `DEEPIN_STAGE` excuses that log and
 the stage regenerates nothing, so `/boot` and the ESP are held to the
 source's.
 
+The run after those fixes (`t2h-20261215T0027-33f7`, at `b8ad3c63`, cinqcent)
+PASSED: fsmeta 0 differences (78026 excused as the boot stage's: load's log
+and its directory, and 78023 hardlinked ostree symlinks restored as separate
+symlinks), the dumps 0 differences (32 ignored, of 1128 fields), the restored
+disk booted through deepin's NVRAM entry; disk peak 22.8 GiB, now in
+ram-sizes.tsv (D 26, MEM 6). The hold stays: the corpus dump fails
+`collect-dumps.sh --scan` (the guest's NVMe serial left in the UTF-16 bytes of
+OVMF's NVMe boot entry, `load_option_hex`), which needs a redact fix first.
+
 ## Unknowns that need a run
 
 - A real `deepin-immutable-ctl upgrade`, and whether it keeps an

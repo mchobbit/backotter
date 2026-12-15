@@ -30,6 +30,7 @@ pub mod luksheader;
 pub mod lzma;
 pub mod mdsb;
 pub mod mounts;
+pub(crate) mod nitrux;
 pub mod osrel;
 pub(crate) mod ostree;
 pub mod other;
@@ -196,6 +197,7 @@ pub fn dump_with(
         .or_else(|| easyos::refusal(&v))
         .or_else(|| sysupdate::refusal(&v))
         .or_else(|| deepin::refusal(&v))
+        .or_else(|| nitrux::refusal(&v))
         .or_else(|| report::refusal(&v))
     {
         Some(e) => Err(e),

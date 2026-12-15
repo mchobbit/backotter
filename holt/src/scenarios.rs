@@ -24,6 +24,7 @@ mod gentoo_bls;
 mod gnomeos;
 mod kaos;
 mod mageia;
+pub(crate) mod nitrux;
 mod openindiana;
 mod pclinuxos;
 mod peppermint;
@@ -11785,6 +11786,7 @@ const DUMPS: &[Dump] = &[
     ("tuxedo", tuxedo::tuxedo_dump),
     ("deepin", deepin::deepin_dump),
     ("deepin_plain", deepin::deepin_plain_dump),
+    ("nitrux", nitrux::nitrux_dump),
     ("slackware15", || {
         run(&slackware15(), true, FakeRunner::default())
     }),

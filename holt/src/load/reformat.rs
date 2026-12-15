@@ -557,6 +557,8 @@ fn layout_refusal(v: &Value) -> Option<Problem> {
     let id = v.at(&["os", "id"]).and_then(Value::as_str);
     let other = if crate::load::deepin::of(v).is_some() {
         Some("deepin".to_string())
+    } else if crate::load::nitrux::of(v).is_some() {
+        Some("Nitrux".to_string())
     } else if crate::load::ostree::of(v).is_some() {
         Some("an ostree system".to_string())
     } else if crate::load::abroot::of(v).is_some() {

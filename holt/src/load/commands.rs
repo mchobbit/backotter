@@ -8087,6 +8087,9 @@ impl Builder<'_> {
         if let Some(d) = super::deepin::of(&self.layout.v) {
             return self.deepin_boot(&d.clone());
         }
+        if let Some(n) = super::nitrux::of(&self.layout.v) {
+            return self.nitrux_boot(&n.clone());
+        }
         if let Some(o) = super::ostree::of(&self.layout.v) {
             return self.ostree_boot(&o.clone());
         }

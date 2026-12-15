@@ -32,26 +32,31 @@
 #     which the console starts the any-disk restore) and "Back up this PC"
 #     (bko-backup-ram: toram bko.stick-backup, on which the console starts
 #     bko-stick-backup, docs/design/stick-backup-boot.md), both run from RAM
-#     (docs/design/rescue-ram.md), and the submenu "Advanced..." (advanced),
-#     whose entries run from the stick: Restore and Back up on the serial
-#     console (bko-restore-serial, bko-backup-serial; console=ttyS0, for IPMI
-#     serial-over-LAN and tests; ttyAMA0 on arm64, whose image also keeps the
-#     stock menu's $cmdline) and on the screen (bko-restore, bko-backup), the
-#     plain BackOtter menu (bko-rescue) and in safe graphics
-#     (bko-rescue-nomodeset), GRUB's reboot (bko-reboot), and the submenu
-#     "Something else..." (more): the BackOtter menu on the serial console
-#     (bko-rescue-serial), run from RAM (bko-rescue-toram) and both
-#     (bko-rescue-toram-serial), GRUB's fwsetup under UEFI (bko-fwsetup) and
-#     the stock menu's firmware entries.  The restore entries are always
-#     shown: bko.restore looks on every disk (restorable.json only puts this
-#     stick's backup first).  GRUB waits for a key (no timeout, no default);
-#     on amd64 its menu is on the first serial port too, when there is one.
-#     A stick's config partition may name a harmless default and a timeout in
-#     backotter/boot.env (bko-holt stick --boot-default), and $bko_entry,
-#     which nothing in an image sets, picks any entry by its path, such as
-#     advanced>bko-backup (the QEMU tests set it in their stick copy's EFI
-#     partition grub.cfg).  The default line is a fixed 64-byte field that
-#     boot-test.py patches in place
+#     (docs/design/rescue-ram.md), and the submenu "Other Options..."
+#     (other), whose entries run from the stick: the same two in low-RAM mode
+#     (bko-restore, bko-backup: bko.lowmem, which bko-stick-restore and
+#     bko-stick-backup take as a smaller archiver and a bigger zram;
+#     boot-menu.md, "Other Options and the low-RAM entries"), and the
+#     submenu "Advanced..." (advanced): Restore and Back up on the serial
+#     console (bko-restore-serial, bko-backup-serial, no bko.lowmem, LO3;
+#     console=ttyS0, for IPMI serial-over-LAN and tests; ttyAMA0 on arm64,
+#     whose image also keeps the stock menu's $cmdline), the plain BackOtter
+#     menu (bko-rescue), in safe graphics (bko-rescue-nomodeset), on the
+#     serial console (bko-rescue-serial), run from RAM (bko-rescue-toram) and
+#     both (bko-rescue-toram-serial), GRUB's reboot (bko-reboot), GRUB's
+#     fwsetup under UEFI (bko-fwsetup) and the stock menu's firmware entries
+#     (LO2 folded the old "Something else..." submenu, more, into Advanced).
+#     The restore entries are always shown: bko.restore looks on every disk
+#     (restorable.json only puts this stick's backup first).  GRUB waits for
+#     a key (no timeout, no default); on amd64 its menu is on the first
+#     serial port too, when there is one.  A stick's config partition may
+#     name a harmless default and a timeout in backotter/boot.env (bko-holt
+#     stick --boot-default; the paths of the menu before Other Options,
+#     advanced>... and advanced>more>..., are taken as the same entries under
+#     other>advanced>), and $bko_entry, which nothing in an image sets, picks
+#     any entry by its path, such as other>advanced>bko-backup-serial (the
+#     QEMU tests set it in their stick copy's EFI partition grub.cfg).  The
+#     default line is a fixed 64-byte field that boot-test.py patches in place
 #   - adds /.disk/backotter.json, the image marker, and a third partition:
 #     256 MiB of FAT16 labelled BACKOTTER, the stick's writable config
 #     partition (see docs/design/stick-config.md), holding copies of the
@@ -69,7 +74,7 @@
 # still boot with Secure Boot on.  The EFI partition's only change is that
 # one grub.cfg, which no signature covers.
 #
-# --test makes the serial-console entry (advanced>more>bko-rescue-serial) the
+# --test makes the serial-console entry (other>advanced>bko-rescue-serial) the
 # default with a 3-second timeout, for boot-test.py.
 #
 # Needs: xorriso 1.5 or later, dosfstools, mtools, squashfs-tools 4.6 or
@@ -94,7 +99,7 @@ die() { echo "make-img: $*" >&2; exit 1; }
 
 if [[ ${1:-} == --test ]]; then
     TIMEOUT=3
-    DEFAULT='advanced>more>bko-rescue-serial'   # the serial-console entry
+    DEFAULT='other>advanced>bko-rescue-serial'   # the serial-console entry
     shift
 fi
 [[ $# -eq 3 || $# -eq 4 ]] || die "usage: $0 [--test] SOURCE_ISO SLIM_DIR LAYER_DIR [OUT_IMG]"
@@ -311,20 +316,32 @@ EOF
 # bko_timeout, never code (checked under UEFI, Secure Boot lockdown and BIOS,
 # boot-menu.md B1).  The default is taken only when it is one of the harmless
 # ids, the timeout only with it (BOOT_ENV_TIMEOUT if it isn't a number);
-# anything else, and GRUB waits as usual.  Read only from the stick PIN_CFG
-# pinned (bko_pin): never a CD, never another stick's menu.  The -f test keeps
-# a missing file's error off the screen.  regexp and loadenv are in Ubuntu's
-# signed GRUB; BIOS GRUB loads loadenv and fat from the ISO's i386-pc.
+# anything else, and GRUB waits as usual.  The harmless ids of the menu before
+# Other Options (advanced>bko-rescue, advanced>bko-rescue-nomodeset and
+# advanced>more>bko-rescue-serial, -toram and -toram-serial) are aliases,
+# made the same entry's new path first (boot-menu.md, "Other Options and the
+# low-RAM entries"): a stick given a default then keeps booting it.  Read
+# only from the stick PIN_CFG pinned (bko_pin): never a CD, never another
+# stick's menu.  The -f test keeps a missing file's error off the screen.
+# regexp and loadenv are in Ubuntu's signed GRUB; BIOS GRUB loads loadenv and
+# fat from the ISO's i386-pc.
 IFS= read -r -d '' BOOT_ENV_CFG <<'EOF' || true
 # A per-stick boot default (docs/design/boot-menu.md): only a harmless id.
 set bko_default=
 set bko_timeout=
+set bko_leaf=
 if [ -n "$bko_pin" ]; then
     if [ -f "($bko_disk,gpt@CONFIG_PART@)/backotter/boot.env" ]; then
         load_env --skip-sig --file "($bko_disk,gpt@CONFIG_PART@)/backotter/boot.env" bko_default bko_timeout
     fi
 fi
-if regexp '^(advanced>bko-rescue|advanced>bko-rescue-nomodeset|advanced>more>bko-rescue-serial|advanced>more>bko-rescue-toram|advanced>more>bko-rescue-toram-serial)$' "$bko_default"; then
+# The old paths, from before Other Options: the same entries, now under other>advanced>.
+if regexp --set=1:bko_leaf '^advanced>(bko-rescue|bko-rescue-nomodeset)$' "$bko_default"; then
+    set bko_default="other>advanced>$bko_leaf"
+elif regexp --set=1:bko_leaf '^advanced>more>(bko-rescue-serial|bko-rescue-toram|bko-rescue-toram-serial)$' "$bko_default"; then
+    set bko_default="other>advanced>$bko_leaf"
+fi
+if regexp '^other>advanced>(bko-rescue|bko-rescue-nomodeset|bko-rescue-serial|bko-rescue-toram|bko-rescue-toram-serial)$' "$bko_default"; then
     set default="$bko_default"
     if regexp '^[0-9]+$' "$bko_timeout"; then
         set timeout="$bko_timeout"
@@ -367,8 +384,9 @@ else
     stock_firmware=$(sed -n '/^grub_platform/,$p' "$work/grub.cfg.stock")
 fi
 # Its bare "grub_platform" line goes too: no command of that name is in Ubuntu's
-# GRUB, so it only printed "can't find command" (inside "Something else..." now,
-# on the serial line as well) before the $grub_platform test that follows it.
+# GRUB, so it only printed "can't find command" (inside Other Options >
+# Advanced now, on the serial line as well) before the $grub_platform test
+# that follows it.
 stock_firmware=$(awk '
     /^[[:space:]]*grub_platform[[:space:]]*$/ { next }
     /^[[:space:]]*menuentry[[:space:]]/ && /UEFI Firmware Settings/ { skip = 1 }
@@ -413,7 +431,7 @@ EOF
     # Last, so that it wins over both defaults above.
     cat <<'EOF'
 # An entry by its path, for the QEMU tests (docs/design/stick-backup-boot.md):
-# advanced>bko-backup, advanced>more>bko-rescue-serial and the like.
+# other>bko-backup, other>advanced>bko-rescue-serial and the like.
 if [ -n "$bko_entry" ]; then set default="$bko_entry"; set timeout=1; fi
 
 EOF
@@ -423,28 +441,29 @@ EOF
     # bko-stick-backup on bko.stick-backup (stick-backup-boot.md).
     entry "Restore this PC" bko-restore-ram "toram bko.restore"
     entry "Back up this PC" bko-backup-ram "toram bko.stick-backup"
-    echo 'submenu "Advanced..." --id advanced {'
+    echo 'submenu "Other Options..." --id other {'
     {
-        entry "Restore this PC (serial console $serial)" bko-restore-serial \
-            "console=tty0 console=$serial,115200n8 bko.restore"
-        entry "Back up this PC (serial console $serial)" bko-backup-serial \
-            "console=tty0 console=$serial,115200n8 bko.stick-backup"
-        entry "Restore this PC" bko-restore "bko.restore"
-        entry "Back up this PC" bko-backup "bko.stick-backup"
-        entry "BackOtter menu" bko-rescue ""
-        entry "BackOtter menu (safe graphics)" bko-rescue-nomodeset "nomodeset"
-        cat <<'EOF'
-menuentry "Reboot" --id bko-reboot {
-    reboot
-}
-EOF
-        echo 'submenu "Something else..." --id more {'
+        # Low-RAM mode (boot-menu.md, "Other Options and the low-RAM
+        # entries"): from the stick, with bko.lowmem.
+        entry "Restore this PC (low RAM)" bko-restore "bko.restore bko.lowmem"
+        entry "Back up this PC (low RAM)" bko-backup "bko.stick-backup bko.lowmem"
+        echo 'submenu "Advanced..." --id advanced {'
         {
+            # The serial twins run from the stick without bko.lowmem (LO3).
+            entry "Restore this PC (serial console $serial)" bko-restore-serial \
+                "console=tty0 console=$serial,115200n8 bko.restore"
+            entry "Back up this PC (serial console $serial)" bko-backup-serial \
+                "console=tty0 console=$serial,115200n8 bko.stick-backup"
+            entry "BackOtter menu" bko-rescue ""
+            entry "BackOtter menu (safe graphics)" bko-rescue-nomodeset "nomodeset"
             entry "BackOtter menu (serial console $serial)" bko-rescue-serial "console=tty0 console=$serial,115200n8"
             entry "BackOtter menu (run from RAM)" bko-rescue-toram "toram"
             entry "BackOtter menu (run from RAM, serial console $serial)" bko-rescue-toram-serial \
                 "console=tty0 console=$serial,115200n8 toram"
             cat <<'EOF'
+menuentry "Reboot" --id bko-reboot {
+    reboot
+}
 if [ "$grub_platform" = "efi" ]; then
     menuentry "UEFI firmware settings" --id bko-fwsetup {
         fwsetup

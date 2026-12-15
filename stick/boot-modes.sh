@@ -26,8 +26,10 @@
 # --guest DIR's disks (default BKO_WORK's vms/ubuntu26-uefi) up to a first stick, then boots
 # a second from RAM, pulls it, plugs the first in as another disk and restores from it with
 # the console's "Restore this PC" (--restore-otherdisk DIR; about 5 GiB in TMPDIR); and
-# uefi-boot-env boots a boot.env naming a harmless entry, then one naming bko-restore-ram,
-# which GRUB must ignore (--boot-env).  Every Linux mode also checks the image's menu and
+# uefi-boot-env boots a boot.env naming a harmless entry by its old path (an alias since
+# Other Options), then one naming bko-restore-ram, which GRUB must ignore (--boot-env).
+# Every Linux mode also checks the image's menu (its top items Restore this PC, Back up
+# this PC and Other Options..., the low-RAM entries, every path the harness boots) and
 # GRUB's menu on the serial line (boot-test.py).  For each,
 # boot-test.py (beside this script) writes OUT/boot-MODE.log (the serial console),
 # OUT/boot-MODE.out (its verdicts) and OUT/boot-MODE.rc (its exit status).  At most N

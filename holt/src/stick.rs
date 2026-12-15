@@ -83,11 +83,17 @@ stick.
                   Linux sticks: make the stick's boot menu boot entry ID by
                   itself once it has shown for --boot-timeout seconds, for a
                   computer reached only over the network.  ID is one of
-                  advanced>bko-rescue, advanced>bko-rescue-nomodeset,
-                  advanced>more>bko-rescue-serial,
-                  advanced>more>bko-rescue-toram and
-                  advanced>more>bko-rescue-toram-serial: the BackOtter menu,
-                  which writes nothing without a person.  Written as
+                  other>advanced>bko-rescue,
+                  other>advanced>bko-rescue-nomodeset,
+                  other>advanced>bko-rescue-serial,
+                  other>advanced>bko-rescue-toram and
+                  other>advanced>bko-rescue-toram-serial: the BackOtter menu,
+                  which writes nothing without a person.  Their paths in the
+                  menu before Other Options (advanced>bko-rescue,
+                  advanced>bko-rescue-nomodeset and
+                  advanced>more>bko-rescue-serial, -toram and -toram-serial)
+                  are taken too, and boot on a stick of either menu; a stick
+                  whose menu is older refuses the new paths.  Written as
                   backotter/boot.env on the config partition of the stick
                   this system was started from (mounted for the write).
                   `none` removes the file: the menu waits for a key again.

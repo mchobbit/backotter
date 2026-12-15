@@ -117,10 +117,14 @@ only those two variables, never commands.  It is a GRUB environment block
 
 GRUB uses `bko_default` only when it is one of the harmless ids, which boot
 the BackOtter menu and never back up or restore:
-`advanced>bko-rescue`, `advanced>bko-rescue-nomodeset`,
-`advanced>more>bko-rescue-serial`, `advanced>more>bko-rescue-toram` and
-`advanced>more>bko-rescue-toram-serial`.  Any other value is ignored and the
-menu waits as usual.  Remote access then needs `authorized_keys` as well.
+`other>advanced>bko-rescue`, `other>advanced>bko-rescue-nomodeset`,
+`other>advanced>bko-rescue-serial`, `other>advanced>bko-rescue-toram` and
+`other>advanced>bko-rescue-toram-serial`, or the same entries' paths in the
+menu before Other Options (`advanced>bko-rescue`,
+`advanced>bko-rescue-nomodeset`, `advanced>more>bko-rescue-serial`,
+`advanced>more>bko-rescue-toram` and `advanced>more>bko-rescue-toram-serial`),
+which it takes as aliases (boot-menu.md, "Other Options and the low-RAM
+entries").  Any other value is ignored and the menu waits as usual.  Remote access then needs `authorized_keys` as well.
 
 `bko-holt stick --boot-default ID [--boot-timeout N]` writes the file;
 `--boot-default none` removes it.  It runs only on Linux started off that

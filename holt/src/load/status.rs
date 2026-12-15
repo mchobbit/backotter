@@ -636,6 +636,11 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
     let mut checked = 0usize;
     let illumos = fam == Some(Family::Illumos);
     let mut check_raw = |name: &str, node: String| {
+        // A replace's old device, or a spare that was in use: made as
+        // nothing, or as a spare (`Built::zfs_set_aside`).
+        if built.zfs_set_aside.iter().any(|d| d == name) {
+            return;
+        }
         let ty = layout
             .content(name)
             .and_then(|c| c.get("type"))

@@ -4729,6 +4729,7 @@ fn leap16_uefi_grub_through_shim() {
         under: BTreeMap::new(),
         accepted: BTreeSet::new(),
         unmade: BTreeSet::new(),
+        zfs_set_aside: vec![],
     };
     assert_eq!(b.bootloader_id(), "opensuse");
     assert_eq!(
@@ -5822,6 +5823,7 @@ fn zfs_create_time_properties() {
         under: BTreeMap::new(),
         accepted: BTreeSet::new(),
         unmade: BTreeSet::new(),
+        zfs_set_aside: vec![],
     };
     let props = b.ds_props(&ds, false);
     assert!(
@@ -6580,6 +6582,7 @@ fn vg_text() {
             under: BTreeMap::new(),
             accepted: BTreeSet::new(),
             unmade: BTreeSet::new(),
+            zfs_set_aside: vec![],
         };
         let mut out = vec![];
         b.vg(vg, &mut out);
@@ -9435,6 +9438,49 @@ fn audit_zfs7_a_default_under_a_parent_that_differs() {
     assert!(missing.is_empty(), "{missing:#?}");
 }
 
+/// zfs-7's controls: a child with its parent's values is made as before
+/// (formD said, as it isn't the default; the default unsaid under a parent
+/// that has it too), and a field the dump has as `-` stays unsaid.
+#[test]
+fn zfs7_a_child_like_its_parent_is_made_as_before() {
+    let mut v = zfs_corpus_json("debian13-zfs");
+    for (name, fields) in [
+        (
+            "rpool/legacy",
+            r#""normalization": "none", "utf8only": "off""#,
+        ),
+        (
+            "rpool/legacy/old",
+            r#""normalization": "none", "utf8only": "off""#,
+        ),
+        (
+            "rpool/unknown",
+            r#""normalization": "-", "utf8only": "-", "casesensitivity": "-""#,
+        ),
+    ] {
+        let at = name.trim_start_matches("rpool");
+        add_dataset(
+            &mut v,
+            "rpool/srv",
+            &format!(r#"{{"name": "{name}", "mountpoint": "{at}", {fields}}}"#),
+            &format!(r#"{{"mountpoint": {{"value": "{at}", "source": "local"}}}}"#),
+        );
+    }
+    let b = built_from(&v.compact(), &[]);
+    let srv = making(&b, "rpool/srv");
+    assert!(has_o(srv, "normalization=formD") && has_o(srv, "utf8only=on"), "{srv:?}");
+    let zpl = |ds: &str| -> Vec<String> {
+        making(&b, ds)
+            .iter()
+            .filter(|w| ["normalization=", "utf8only=", "casesensitivity="].iter().any(|p| w.starts_with(p)))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(zpl("rpool/legacy"), ["normalization=none", "utf8only=off"]);
+    assert!(zpl("rpool/legacy/old").is_empty(), "{:?}", zpl("rpool/legacy/old"));
+    assert!(zpl("rpool/unknown").is_empty(), "{:?}", zpl("rpool/unknown"));
+}
+
 // ---- Audit 2026-12-14, the crypto area (crypto-1 .. crypto-8) --------------
 
 /// vda2's content as `bios_mbr` has it (its swap), and its fstab line.
@@ -10983,6 +11029,135 @@ fn a_pool_mid_replace_gives_zpool_no_word_it_refuses() {
         }
     }
     assert!(wrong.is_empty(), "zpool refuses these: {wrong:#?}");
+}
+
+/// proxmox9-mirror with its root vdev tree ROOT (the members of
+/// `zpool status -j`'s root) and its spares SPARES, planned onto its own
+/// disks (and vdc, a copy of vdb, where ROOT names it).
+fn pool_with_vdevs(root: &str, spares: Option<&str>) -> Built {
+    let mut v = corpus_value("proxmox9-mirror");
+    let three = root.contains("vdc");
+    if three {
+        add_disk_like(&mut v, "vdb", "vdc");
+    }
+    let pool = at_mut(
+        &mut v,
+        &["storage", "zfs", "tools", "imported_pools", "0", "vdevs"],
+    );
+    *at_mut(pool, &["vdevs", "rpool", "vdevs"]) =
+        crate::json::parse(&format!("{{{root}}}")).unwrap();
+    if let Some(sp) = spares {
+        *at_mut(pool, &["spares"]) = crate::json::parse(&format!("{{{sp}}}")).unwrap();
+    }
+    let mut pairs = vec![("vda", "vda"), ("vdb", "vdb")];
+    if three {
+        pairs.push(("vdc", "vdc"));
+    }
+    zfsmirror_built(&v.compact(), &pairs)
+}
+
+/// `zpool status -j`'s leaf for partition 3 of disk D.
+fn leaf3(d: &str) -> String {
+    format!(r#""/dev/{d}3": {{"name": "/dev/{d}3", "vdev_type": "disk", "path": "/dev/{d}3"}}"#)
+}
+
+/// rpool's `zpool create`, from its pool name on (the vdev words).
+fn create_words(b: &Built) -> String {
+    let c = b
+        .stage(Stage::Assemble)
+        .iter()
+        .find(|c| c.argv.starts_with(&["zpool".to_string(), "create".to_string()]))
+        .unwrap_or_else(|| panic!("no zpool create; problems {:?}", b.problems));
+    let at = c.argv.iter().position(|a| a == "rpool").unwrap();
+    c.argv[at..].join(" ")
+}
+
+/// Audit lead-2: what is made of a replace in progress (the new device; the
+/// old one is set aside) and of a hot spare in use (the device it stands
+/// in for; the spare a spare again), said in a note each, and kept for
+/// status's close check (`Built::zfs_set_aside`); in a mirror too, which
+/// was refused before.  A plain mirror is as it was.
+#[test]
+fn a_replace_or_a_spare_in_use_is_made_as_its_end() {
+    let (a, b, c) = (leaf3("vda"), leaf3("vdb"), leaf3("vdc"));
+    let plain = pool_with_vdevs(
+        &format!(r#""mirror-0": {{"name": "mirror-0", "vdev_type": "mirror", "vdevs": {{{a}, {b}}}}}"#),
+        None,
+    );
+    assert!(plain.problems.is_empty(), "{:?}", plain.problems);
+    assert_eq!(create_words(&plain), "rpool mirror /dev/vda3 /dev/vdb3");
+    assert!(plain.zfs_set_aside.is_empty());
+    assert!(!plain.notes.iter().any(|n| n.contains("ZFS pool rpool:")), "{:?}", plain.notes);
+
+    let replacing = pool_with_vdevs(
+        &format!(r#""replacing-0": {{"name": "replacing-0", "vdev_type": "replacing", "vdevs": {{{a}, {b}}}}}"#),
+        None,
+    );
+    assert!(replacing.problems.is_empty(), "{:?}", replacing.problems);
+    assert_eq!(create_words(&replacing), "rpool /dev/vdb3");
+    assert_eq!(replacing.zfs_set_aside, ["vda3"]);
+    assert!(
+        replacing.notes.iter().any(|n| n.starts_with("ZFS pool rpool: replacing-0 was a replace in progress")
+            && n.contains("made with vdb3")
+            && n.ends_with("nothing is made on vda3")),
+        "{:?}",
+        replacing.notes
+    );
+
+    // The old device gone (a failed disk replaced): the new one, and
+    // nothing set aside.
+    let gone = r#""/dev/sdz3": {"name": "/dev/sdz3", "vdev_type": "disk", "path": "/dev/sdz3"}"#;
+    let b2 = pool_with_vdevs(
+        &format!(r#""replacing-0": {{"name": "replacing-0", "vdev_type": "replacing", "vdevs": {{{gone}, {b}}}}}, {a}"#),
+        None,
+    );
+    assert!(b2.problems.is_empty(), "{:?}", b2.problems);
+    assert_eq!(create_words(&b2), "rpool /dev/vdb3 /dev/vda3");
+    assert!(b2.zfs_set_aside.is_empty());
+
+    let spare = pool_with_vdevs(
+        &format!(r#""spare-0": {{"name": "spare-0", "vdev_type": "spare", "vdevs": {{{a}, {b}}}}}"#),
+        Some(&b),
+    );
+    assert!(spare.problems.is_empty(), "{:?}", spare.problems);
+    assert_eq!(create_words(&spare), "rpool /dev/vda3 spare /dev/vdb3");
+    assert_eq!(spare.zfs_set_aside, ["vdb3"]);
+    assert!(
+        spare.notes.iter().any(|n| n.starts_with("ZFS pool rpool: hot spare vdb3 stood in for vda3 (spare-0)")),
+        "{:?}",
+        spare.notes
+    );
+
+    // In a mirror: mirror-0 {vda3, replacing-1 {vdb3, vdc3}}.
+    let in_mirror = pool_with_vdevs(
+        &format!(
+            r#""mirror-0": {{"name": "mirror-0", "vdev_type": "mirror", "vdevs": {{{a}, "replacing-1": {{"name": "replacing-1", "vdev_type": "replacing", "vdevs": {{{b}, {c}}}}}}}}}"#
+        ),
+        None,
+    );
+    assert!(in_mirror.problems.is_empty(), "{:?}", in_mirror.problems);
+    assert_eq!(create_words(&in_mirror), "rpool mirror /dev/vda3 /dev/vdc3");
+    assert_eq!(in_mirror.zfs_set_aside, ["vdb3"]);
+
+    // A single disk in replace after a mirror is added after the create, as
+    // any single disk there (audit cmds-2).
+    let after = pool_with_vdevs(
+        &format!(
+            r#""mirror-0": {{"name": "mirror-0", "vdev_type": "mirror", "vdevs": {{{a}, {b}}}}}, "replacing-1": {{"name": "replacing-1", "vdev_type": "replacing", "vdevs": {{"/dev/sdz3": {{"name": "/dev/sdz3", "vdev_type": "disk", "path": "/dev/sdz3"}}, {c}}}}}"#
+        ),
+        None,
+    );
+    assert!(after.problems.is_empty(), "{:?}", after.problems);
+    assert_eq!(create_words(&after), "rpool mirror /dev/vda3 /dev/vdb3");
+    assert!(
+        after
+            .stage(Stage::Assemble)
+            .iter()
+            .any(|c| c.argv.join(" ") == "zpool add -f rpool /dev/vdc3"
+                || c.argv.iter().any(|w| w.contains("zpool add -f rpool /dev/vdc3"))),
+        "{:#?}",
+        after.stage(Stage::Assemble).iter().map(Cmd::shell).collect::<Vec<_>>()
+    );
 }
 
 /// Audit lead-3: during `mdadm --replace` sysfs gives the member being

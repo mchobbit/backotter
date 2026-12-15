@@ -484,6 +484,11 @@ pub struct Built {
     /// again.  Not among `stages`, so neither the text plan nor
     /// `plan_sha256` has them.
     pub open: Vec<Cmd>,
+    /// Source devices of a ZFS pool's replacing or spare vdev that aren't
+    /// made as they were (`one_of`): a replace's old device (nothing made),
+    /// a spare that was in use (a spare again).  Close's check of the
+    /// labels doesn't look for the pool's GUID on them.
+    pub zfs_set_aside: Vec<String>,
 }
 
 impl Built {
@@ -683,6 +688,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         under: BTreeMap::new(),
         accepted: BTreeSet::new(),
         unmade: BTreeSet::new(),
+        zfs_set_aside: vec![],
     };
     b.be_mounts = b.find_be_mounts();
     b.be_restored = b.find_restored_bes();
@@ -785,6 +791,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         mount_points: b.mount_points,
         keys: b.key_asks,
         open: b.openers,
+        zfs_set_aside: b.zfs_set_aside,
     }
 }
 
@@ -831,6 +838,8 @@ pub(crate) struct Builder<'a> {
     /// Those devices (source names), which nothing mounts
     /// (load/unrecognised.rs).
     pub(crate) unmade: BTreeSet<String>,
+    /// Built's `zfs_set_aside`.
+    pub(crate) zfs_set_aside: Vec<String>,
 }
 
 /// Marks the steps OUT[FROM..] that nothing marked yet as made on DISKS
@@ -932,6 +941,7 @@ impl Builder<'_> {
             &mut words,
             &mut leaves,
             &mut probs,
+            &mut vec![],
         );
         let mut out: Vec<String> = Vec::new();
         for l in leaves {
@@ -1883,6 +1893,7 @@ fn vdev_words(
     runs: &mut Vec<Vec<String>>,
     leaves: &mut Vec<String>,
     problems: &mut Vec<String>,
+    aside: &mut Vec<Aside>,
 ) {
     let Some(kids) = tree.as_object() else { return };
     if runs.is_empty() {
@@ -1896,7 +1907,7 @@ fn vdev_words(
             runs.last_mut().unwrap().push(class.to_string());
         }
         first = false;
-        if after_group && matches!(ty, "disk" | "file") {
+        if after_group && matches!(ty, "disk" | "file" | "replacing" | "spare") {
             runs.push(if class.is_empty() {
                 Vec::new()
             } else {
@@ -1907,7 +1918,8 @@ fn vdev_words(
         let words = runs.last_mut().unwrap();
         match ty {
             "disk" | "file" => leaf(names, v, name, words, leaves, problems),
-            "mirror" | "raidz" | "replacing" | "spare" => {
+            "replacing" | "spare" => one_of(names, v, name, ty, words, leaves, problems, aside),
+            "mirror" | "raidz" => {
                 after_group = true;
                 let word = name.split('-').next().unwrap_or(ty);
                 words.push(if word == "raidz" {
@@ -1921,7 +1933,12 @@ fn vdev_words(
                     .into_iter()
                     .flatten()
                 {
-                    leaf(names, c, cn, words, leaves, problems);
+                    match c.get("vdev_type").and_then(Value::as_str) {
+                        Some(cty @ ("replacing" | "spare")) => {
+                            one_of(names, c, cn, cty, words, leaves, problems, aside);
+                        }
+                        _ => leaf(names, c, cn, words, leaves, problems),
+                    }
                 }
             }
             other => problems.push(format!(
@@ -1929,6 +1946,69 @@ fn vdev_words(
             )),
         }
     }
+}
+
+/// A replacing-N or spare-N vdev, of a pool dumped during `zpool replace`
+/// or with a hot spare in use (audit lead-2): `zpool create` takes neither
+/// word, so it is made as the one device the pool has once that is over.
+pub(crate) struct Aside {
+    /// The vdev's name (replacing-0) and kind (replacing, spare).
+    pub vdev: String,
+    pub kind: String,
+    /// The source device made in its place, and the others (source names).
+    pub kept: Option<String>,
+    pub left: Vec<String>,
+}
+
+/// The device of replacing or spare vdev V (named NAME, of kind TY) that
+/// is made (`Aside`): of a replace, the new device (the last that the
+/// layout knows), as the pool is once its resilver is done; of a spare in
+/// use, the device it stands in for (the first), the spare staying the
+/// pool's spare (its `spares` list has it).
+#[allow(clippy::too_many_arguments)]
+fn one_of(
+    names: &Names<'_>,
+    v: &Value,
+    name: &str,
+    ty: &str,
+    words: &mut Vec<String>,
+    leaves: &mut Vec<String>,
+    problems: &mut Vec<String>,
+    aside: &mut Vec<Aside>,
+) {
+    let kids: Vec<(&String, &Value)> = v
+        .get("vdevs")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .map(|(n, c)| (n, c))
+        .collect();
+    let src = |(n, c): &(&String, &Value)| {
+        names.src_of_path(c.get("path").and_then(Value::as_str).unwrap_or(n))
+    };
+    let pick = if ty == "replacing" {
+        kids.iter()
+            .rposition(|k| src(k).is_some())
+            .unwrap_or(kids.len().saturating_sub(1))
+    } else {
+        0
+    };
+    let Some((kn, k)) = kids.get(pick) else {
+        problems.push(format!("ZFS vdev {name} has no devices in the dump"));
+        return;
+    };
+    leaf(names, k, kn, words, leaves, problems);
+    aside.push(Aside {
+        vdev: name.to_string(),
+        kind: ty.to_string(),
+        kept: src(&kids[pick]),
+        left: kids
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != pick)
+            .filter_map(|(_, k)| src(k))
+            .collect(),
+    });
 }
 
 fn leaf(
@@ -1977,6 +2057,31 @@ fn legacy_pool_version(p: &Value) -> Option<u64> {
         .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))?;
     (n != 5000).then_some(n)
 }
+/// A pool GUID as the dump has it (a string, or a number in older dumps),
+/// as decimal text; None when it is missing, empty or `-`.
+fn guid_text(g: Option<&Value>) -> Option<String> {
+    let g = g?;
+    g.as_str()
+        .map(str::to_string)
+        .or_else(|| g.as_u64().map(|n| n.to_string()))
+        .filter(|t| !t.is_empty() && t != "-")
+}
+
+/// An imported pool's own GUID (`zpool get`'s guid), where the dump has it.
+fn imported_guid(p: &Value) -> Option<String> {
+    guid_text(p.at(&["properties", "guid"]))
+}
+
+/// Whether label record L (`pools_from_labels`) is a hot spare's or a cache
+/// device's: OpenZFS's `vdev_aux_label_generate` gives them no pool name
+/// or GUID, only their own, and the state spare (3) or l2cache (4).  They
+/// are a pool's `spares` and `l2cache` vdevs, not a pool (audit zfs-6).
+fn aux_label(l: &Value) -> bool {
+    s(l, "name").is_none_or(|n| n.is_empty())
+        && guid_text(l.get("pool_guid")).is_none()
+        && matches!(l.get("state").and_then(Value::as_u64), Some(3 | 4))
+}
+
 /// Dataset properties `zfs create -o` can't take.
 const DS_PROPS_SKIP: [&str; 7] = [
     "pbkdf2salt",
@@ -2963,11 +3068,40 @@ impl Builder<'_> {
             if self.pool_in_raw_volumes(p) {
                 continue;
             }
-            if !pools
-                .iter()
-                .any(|q| s(q, "name").as_deref() == Some(n.as_str()))
-            {
-                self.problems.push(format!("ZFS pool {n} has labels on disk but wasn't imported when the dump was made, so its properties and datasets weren't recorded"));
+            if aux_label(p) {
+                self.aux_note(p, &pools);
+                continue;
+            }
+            // By GUID where both have one: a stale exported pool of the
+            // same name (an earlier install's rpool) isn't the imported one
+            // (audit zfs-3).
+            let g = guid_text(p.get("pool_guid"));
+            let is = |q: &Value| match (&g, imported_guid(q)) {
+                (Some(g), Some(qg)) => *g == qg,
+                _ => s(q, "name").as_deref() == Some(n.as_str()),
+            };
+            if !pools.iter().any(is) {
+                let mut t = format!("ZFS pool {n} has labels on disk but wasn't imported when the dump was made, so its properties and datasets weren't recorded");
+                if let Some(q) = pools
+                    .iter()
+                    .find(|q| s(q, "name").as_deref() == Some(n.as_str()))
+                {
+                    let on: Vec<String> = p
+                        .get("member_devices")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect();
+                    t += &format!(
+                        ": it isn't the imported {n} (GUID {}) but another pool of that name (GUID {}, on {}), an earlier install's, say: nothing restores it; disconnect its disks or clear their labels (`zpool labelclear`), or dump again with --exclude-disk naming them",
+                        imported_guid(q).unwrap_or_default(),
+                        g.clone().unwrap_or_default(),
+                        if on.is_empty() { "a disk".to_string() } else { on.join(", ") }
+                    );
+                }
+                self.problems.push(t);
             }
         }
         for p in pools {
@@ -2985,6 +3119,7 @@ impl Builder<'_> {
                 &mut words,
                 &mut leaves,
                 &mut probs,
+                &mut vec![],
             );
             let outs = self
                 .zvols_of(&s(&p, "name").unwrap_or_default())
@@ -4040,6 +4175,94 @@ impl Builder<'_> {
         self.closers.extend(later);
     }
 
+    /// The `pools_from_labels` record of imported pool P: the one of P's own
+    /// GUID (`properties.guid`), as a stale exported pool (an earlier
+    /// install's rpool on another disk) may have the same name and sort
+    /// first (audit zfs-3, `fit::one_pool`); by name where the dump has no
+    /// GUID for P.
+    fn pool_labels(&self, p: &Value) -> Option<Value> {
+        let labels = self.layout.arr(&["storage", "zfs", "pools_from_labels"]);
+        let found = match imported_guid(p) {
+            Some(g) => labels
+                .iter()
+                .find(|l| guid_text(l.get("pool_guid")).as_deref() == Some(g.as_str())),
+            None => {
+                let name = s(p, "name");
+                labels.iter().find(|l| s(l, "name").is_some() && s(l, "name") == name)
+            }
+        };
+        found.cloned()
+    }
+
+    /// A hot spare's or cache device's labels (`aux_label`, label record L)
+    /// are made with the pool that has the device as its spare or cache; on
+    /// a device no imported pool of POOLS has so, they are said, and nothing
+    /// is made there.
+    fn aux_note(&mut self, l: &Value, pools: &[Value]) {
+        let mut theirs: Vec<String> = Vec::new();
+        for p in pools {
+            for k in ["spares", "l2cache"] {
+                for (n, v) in p
+                    .at(&["vdevs", k])
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flatten()
+                {
+                    let path = v.get("path").and_then(Value::as_str).unwrap_or(n);
+                    theirs.extend(self.names.src_of_path(path));
+                }
+            }
+        }
+        let left: Vec<String> = l
+            .get("member_devices")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|d| !theirs.iter().any(|t| t == d))
+            .map(str::to_string)
+            .collect();
+        if !left.is_empty() {
+            self.notes.push(format!(
+                "{}: a ZFS hot spare's or cache device's label, of no pool the dump has imported: nothing is made there",
+                left.join(", ")
+            ));
+        }
+    }
+
+    /// What `one_of` made of pool NAME's replacing and spare vdevs, said;
+    /// the devices it leaves out, or makes a spare not in use, kept for
+    /// status, whose close check doesn't look for the pool's label there
+    /// (`Built::zfs_set_aside`).
+    fn aside_notes(&mut self, name: &str, aside: Vec<Aside>) {
+        for a in aside {
+            let kept = a.kept.clone().unwrap_or_else(|| "?".into());
+            let left = a.left.join(", ");
+            self.notes.push(if a.kind == "replacing" {
+                format!(
+                    "ZFS pool {name}: {} was a replace in progress when the dump was made; the pool is made with {kept} in its place, as it is once the replace is done{}",
+                    a.vdev,
+                    if left.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", and nothing is made on {left}")
+                    }
+                )
+            } else {
+                format!(
+                    "ZFS pool {name}: hot spare {} stood in for {kept} ({}) when the dump was made; the pool is made with {kept}, and the spare is its spare again, not in use",
+                    if left.is_empty() { "?" } else { left.as_str() },
+                    a.vdev
+                )
+            });
+            for d in a.left {
+                if !self.zfs_set_aside.contains(&d) {
+                    self.zfs_set_aside.push(d);
+                }
+            }
+        }
+    }
+
     fn pool(&mut self, p: &Value, out: &mut Vec<Cmd>) {
         let name = s(p, "name").unwrap_or_default();
         let mut words = vec![];
@@ -4055,12 +4278,14 @@ impl Builder<'_> {
             self.problems.push(format!("ZFS pool {name}: its vdev tree isn't in the dump (zpool status -j failed when it was made)"));
             return;
         };
-        vdev_words(&self.names, &root, "", &mut words, &mut leaves, &mut probs);
+        let mut aside = vec![];
+        vdev_words(&self.names, &root, "", &mut words, &mut leaves, &mut probs, &mut aside);
         for (k, class) in [("logs", "log"), ("l2cache", "cache"), ("spares", "spare")] {
             if let Some(t) = p.at(&["vdevs", k]).filter(|v| !v.is_null()) {
-                vdev_words(&self.names, t, class, &mut words, &mut leaves, &mut probs);
+                vdev_words(&self.names, t, class, &mut words, &mut leaves, &mut probs, &mut aside);
             }
         }
+        self.aside_notes(&name, aside);
         for k in ["special", "dedup"] {
             if p.at(&["vdevs", k]).is_some_and(|v| !v.is_null()) {
                 probs.push(format!(
@@ -4118,10 +4343,7 @@ impl Builder<'_> {
             )
         {
             let label_ashift = self
-                .layout
-                .arr(&["storage", "zfs", "pools_from_labels"])
-                .iter()
-                .find(|l| s(l, "name").as_deref() == Some(name.as_str()))
+                .pool_labels(p)
                 .and_then(|l| {
                     l.get("top_level_vdevs")
                         .and_then(Value::as_array)
@@ -4223,17 +4445,8 @@ impl Builder<'_> {
             }
         }
         let guid = self
-            .layout
-            .arr(&["storage", "zfs", "pools_from_labels"])
-            .iter()
-            .find(|l| s(l, "name").as_deref() == Some(name.as_str()))
-            .and_then(|l| {
-                l.get("pool_guid").and_then(|g| {
-                    g.as_str()
-                        .map(str::to_string)
-                        .or_else(|| g.as_u64().map(|n| n.to_string()))
-                })
-            });
+            .pool_labels(p)
+            .and_then(|l| guid_text(l.get("pool_guid")));
         match &guid {
             // illumos' zpool reguid has no -g.
             Some(_) if self.fam == Some(crate::other::Family::Illumos) => self.notes.push(format!(
@@ -4414,6 +4627,26 @@ impl Builder<'_> {
             .cloned()
     }
 
+    /// What dataset NAME, made with no word of the create-time property K
+    /// (normalization, utf8only, casesensitivity), takes from its parent as
+    /// load makes it: the nearest ancestor's own value in the dump, which
+    /// `ds_props` gives each it makes.  None for a pool's own dataset, or
+    /// when no ancestor has the field.
+    fn zpl_inherited(&self, name: &str, k: &str) -> Option<String> {
+        let mut p = name;
+        while let Some((parent, _)) = p.rsplit_once('/') {
+            if let Some(v) = self
+                .dataset(parent)
+                .and_then(|d| s(&d, k))
+                .filter(|v| v != "-")
+            {
+                return Some(v);
+            }
+            p = parent;
+        }
+        None
+    }
+
     /// A dataset's own properties for `zfs create -o` / `zpool create -O`.
     /// Encryption keys come from --key-file or a temporary key file.
     fn ds_props(&mut self, ds: &Value, _root: bool) -> Vec<(String, String)> {
@@ -4469,7 +4702,14 @@ impl Builder<'_> {
                 ("utf8only", "off"),
                 ("casesensitivity", "sensitive"),
             ] {
-                if let Some(v) = s(ds, k).filter(|v| v != default && v != "-") {
+                // A new dataset takes these from its parent, not from the
+                // default (audit zfs-7): `normalization=none utf8only=off`
+                // under Ubuntu's formD rpool, for names that aren't UTF-8.
+                // So also said where the parent's, as made, differ.
+                let from_parent = self.zpl_inherited(&name, k);
+                if let Some(v) = s(ds, k).filter(|v| {
+                    v != "-" && (v != default || from_parent.as_ref().is_some_and(|p| p != v))
+                }) {
                     if !out.iter().any(|(x, _)| x == k) {
                         out.push((k.into(), v));
                     }
@@ -6524,6 +6764,56 @@ impl Builder<'_> {
         }
         self.clone_notes();
         self.illumos_be_notes();
+        self.unmounted_note();
+    }
+
+    /// The datasets the dump found unmounted, so a backup has no source for
+    /// them, that held more than 1 MiB (freebsd-bs1's `check_coverage`
+    /// threshold, which empty containers stay under): made empty, said
+    /// (audit zfs-8), as a locked boot environment is by the dump.  Only
+    /// where the dump lists its backup sources (older ones don't) and has
+    /// none for the dataset.
+    fn unmounted_note(&mut self) {
+        let Some(sources) = self
+            .layout
+            .v
+            .at(&["storage", "backup_sources"])
+            .and_then(Value::as_array)
+        else {
+            return;
+        };
+        let backed: Vec<String> = sources.iter().filter_map(|b| s(b, "source")).collect();
+        let empty: Vec<String> = self
+            .layout
+            .arr(&["storage", "zfs", "tools", "datasets"])
+            .iter()
+            .filter(|d| {
+                s(d, "type").as_deref() == Some("filesystem")
+                    && s(d, "mounted").as_deref() == Some("no")
+                    && num(d, "referenced").is_some_and(|r| r > 1 << 20)
+                    && s(d, "name").is_some_and(|n| !backed.contains(&n))
+            })
+            .filter_map(|d| {
+                Some(format!(
+                    "{} ({})",
+                    s(d, "name")?,
+                    crate::report::human(num(d, "referenced")?)
+                ))
+            })
+            .collect();
+        if empty.is_empty() {
+            return;
+        }
+        let (shown, more) = empty.split_at(empty.len().min(10));
+        self.notes.push(format!(
+            "ZFS datasets that weren't mounted when the dump was made, so the backup has none of their files: {}{}; they are made empty (mount them, or load their keys, and dump and back up again to have them)",
+            shown.join(", "),
+            if more.is_empty() {
+                String::new()
+            } else {
+                format!(" and {} more", more.len())
+            }
+        ));
     }
 
     fn make_dataset(&mut self, ds: &Value, out: &mut Vec<Cmd>) {

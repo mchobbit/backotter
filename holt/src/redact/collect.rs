@@ -9,7 +9,7 @@ use super::spans::{
 };
 use super::tables::{
     GENERIC_USERS, GUID_KEYS, HEX_KEYS, HOST_KEYS, LABEL_KEYS, SERIAL_KEYS, STRIP_MIN, TYPE_KEYS,
-    generic_qube, is_blob_key, is_mbr_partuuid,
+    generic_qube, is_b64_key, is_blob_key, is_mbr_partuuid,
 };
 use super::{Ident, Kind};
 
@@ -29,6 +29,9 @@ pub struct Collector {
     /// md's array names, "host:name": the labels whose colon is md's.
     pub(super) md_labels: BTreeSet<String>,
     pub(super) corpus: String,
+    /// Every blob's bytes (`_hex`, `_b64` values): a name's stand-in in
+    /// binary must not be in one already (`Sealer::standin`).
+    pub(super) blobs: Vec<Vec<u8>>,
 }
 
 impl Collector {
@@ -224,6 +227,7 @@ impl Collector {
             }
         }
         if is_blob_key(key) {
+            self.blob(key, s);
             return;
         }
         if TYPE_KEYS.contains(&key) {
@@ -309,6 +313,20 @@ impl Collector {
             {
                 self.hex(t, Kind::Id);
             }
+        }
+    }
+
+    /// A blob's bytes, decoded as `Redactor::value` decodes them.
+    fn blob(&mut self, key: &str, s: &str) {
+        let b = if is_b64_key(key) {
+            crate::bytes::unbase64(s)
+        } else if s.len() % 2 == 0 && s.bytes().all(is_hex) {
+            Some(hex_bytes(&s.to_ascii_lowercase()))
+        } else {
+            None
+        };
+        if let Some(b) = b.filter(|b| !b.is_empty()) {
+            self.blobs.push(b);
         }
     }
 

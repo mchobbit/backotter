@@ -129,6 +129,7 @@ impl Sealer {
             && !self.c.os_words.contains(&orig.to_ascii_lowercase());
         if wordy {
             self.sub(orig, &pseudo, Edge::Word);
+            self.name_bin(orig, &pseudo);
         } else {
             self.whole(kind, orig, &pseudo);
         }
@@ -287,6 +288,7 @@ impl Sealer {
         };
         self.entry(kind, orig, &pseudo);
         self.sub(orig, &pseudo, Edge::Any);
+        self.name_bin(orig, &pseudo);
     }
 
     /// A value too short to replace wherever it appears (an sftp folder,
@@ -329,6 +331,7 @@ impl Sealer {
         let p = self.next("stripped", |n| vec![format!("stripped{n}")])[0].clone();
         self.entry(Kind::Id, orig, &p);
         self.r.stripped.push(p.clone());
+        self.name_bin(orig, &p);
         // In values and text wherever it is, but never in an object key:
         // bko-holt's keys are its own words, not the user's.
         if !self.r.subs.iter().any(|s| s.from == orig) {

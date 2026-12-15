@@ -128,10 +128,14 @@ pub enum ErrorCode {
     /// written or removed, or what was read back isn't what was written
     /// (exit 1; boot-menu.md).
     BootWriteFailed,
+    /// `stick --boot-default ID`: the stick's image has a boot menu from
+    /// before it read `backotter/boot.env`, so nothing is written (exit 1;
+    /// boot-menu.md).
+    BootEnvUnread,
 }
 
 impl ErrorCode {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::BadArgs,
         Self::NoCommit,
         Self::LayoutUnreadable,
@@ -154,6 +158,7 @@ impl ErrorCode {
         Self::SystemRefused,
         Self::NotRoot,
         Self::BootWriteFailed,
+        Self::BootEnvUnread,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -180,6 +185,7 @@ impl ErrorCode {
             Self::SystemRefused => "system_refused",
             Self::NotRoot => "not_root",
             Self::BootWriteFailed => "boot_write_failed",
+            Self::BootEnvUnread => "boot_env_unread",
         }
     }
 }
@@ -1660,7 +1666,8 @@ mod tests {
                 "system_fetch_failed",
                 "system_refused",
                 "not_root",
-                "boot_write_failed"
+                "boot_write_failed",
+                "boot_env_unread"
             ]
         );
         let d = error_doc(

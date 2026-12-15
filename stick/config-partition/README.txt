@@ -67,7 +67,13 @@ Starting by itself: backotter/boot.env
 The Linux stick's boot menu waits for a key; it never starts anything on its
 own.  For a machine with no screen or keyboard, reached only over the
 network, boot.env names one menu entry to start after a few seconds.  Write
-it with bko-holt, not a text editor (it is a fixed 1024-byte block):
+it with bko-holt, not a text editor (it is a fixed 1024-byte block).
+
+bko-holt writes it only from Linux started off this very stick: it finds
+the partition through the disk the running system was started from, so it
+can't do it from your own computer, from another stick, or with this one
+merely plugged in.  Boot the machine from this stick, choose the boot menu's
+Advanced... > BackOtter menu, then 1) Shell, and run as root:
 
   bko-holt stick --boot-default 'advanced>bko-rescue' --boot-timeout 10
   bko-holt stick --boot-default none        (removes it)

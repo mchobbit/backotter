@@ -13,6 +13,9 @@ pub struct Redactor {
     /// (from, to, short): byte patterns for decoded boot code and EFI load
     /// options; short ones (8 bytes or fewer) only in EFI load options.
     pub(super) bin: Vec<(Vec<u8>, Vec<u8>, bool)>,
+    /// (name's form, stand-in): a name's same-length stand-ins in blobs
+    /// (`Sealer::name_bin`), which `unredact` maps back in text too.
+    pub(super) bin_text: Vec<(String, String)>,
     pub(super) nums: Vec<(u64, u64)>,
     pub entries: Vec<Entry>,
     /// (kind, value, why it was kept)
@@ -53,6 +56,9 @@ impl Redactor {
             back.entry(s.to.clone()).or_insert_with(|| s.from.clone());
         }
         for (_, f, t) in &self.whole_subs {
+            back.entry(t.clone()).or_insert_with(|| f.clone());
+        }
+        for (f, t) in &self.bin_text {
             back.entry(t.clone()).or_insert_with(|| f.clone());
         }
         self.back = back.into_iter().collect();
@@ -284,8 +290,9 @@ impl Redactor {
     }
 
     /// Identifiers in binary: EFI load options (`short`: their 4-byte MBR
-    /// signatures and 6-byte MACs too) and boot code.  Same lengths, so
-    /// every offset stays.
+    /// signatures and 6-byte MACs too), boot code, every other blob.  Same
+    /// lengths, so every offset stays: a name's stand-in is as long as the
+    /// name (`Sealer::name_bin`).
     fn bytes(&self, b: &[u8], short: bool) -> Vec<u8> {
         let mut out = b.to_vec();
         let mut i = 0;

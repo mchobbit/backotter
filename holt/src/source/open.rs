@@ -1940,10 +1940,10 @@ impl<'a> Opener<'a> {
     /// The file REL under ROOT; the mounted installed system's, through its
     /// own layers where it has them (`deepin`).
     fn read_in(&self, root: &str, rel: &str) -> Option<String> {
-        if root == self.o.altroot
-            && let Some(p) = self.view_path(rel)
-        {
-            return self.h.read(&p?);
+        if root == self.o.altroot {
+            if let Some(p) = self.view_path(rel) {
+                return self.h.read(&p?);
+            }
         }
         self.h.read(&self.in_root(root, rel)?)
     }

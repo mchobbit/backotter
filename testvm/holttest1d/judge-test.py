@@ -1703,6 +1703,61 @@ class SwapOnZram(unittest.TestCase):
         self.assertIn("DIFF storage.swaps.0.size_bytes", out)
 
 
+class FloppyOneBoot(unittest.TestCase):
+    """t2h-20261214T1638-d6b1 pclinuxos-bios+reformat-ext4 (chopin): the
+    source boot's floppy module lost the FDC's ports to parport_pc's Super-I/O
+    probe ("floppy0: Floppy io-port 0x03f2 in use"), the restored boot's got
+    them: fd0 in the restored dump only, sr0 moved to index 1. An empty
+    floppy on one side is left out; anything else about it still counts."""
+
+    judge = Geli.judge
+
+    @staticmethod
+    def fd0(**extra):
+        f = {"name": "fd0", "path": "/dev/fd0", "kind": "floppy", "devno": "2:0", "size_bytes": 4096, "size": "4 KiB",
+             "logical_sector_size": 512, "physical_sector_size": 512, "read_only": False, "discard": False,
+             "links": [], "holders": [], "slaves": [], "partition_table": None, "partitions": [], "content": None,
+             "mounted_at": []}
+        f.update(extra)
+        return f
+
+    @staticmethod
+    def sr0(seq):
+        return {"name": "sr0", "path": "/dev/sr0", "kind": "rom", "devno": "11:0", "size_bytes": 1073741312,
+                "size": "1024 MiB", "read_only": True, "links": ["/dev/cdrom", f"/dev/disk/by-diskseq/{seq}",
+                                                                 "/dev/disk/by-id/ata-QEMU_DVD-ROM_QM00003"],
+                "holders": [], "partitions": [], "content": None, "mounted_at": []}
+
+    def guest(self, *others):
+        return dump([disk("vda", 16 * GIB, [part("vda1", 1, 2048, 2097152, ext4(1 * GIB))])], other_devices=list(others))
+
+    def test_a_floppy_on_one_boot_only_is_left_out(self):
+        for src, dst, side in ((self.guest(self.sr0(36)), self.guest(self.fd0(), self.sr0(37)), "the restored system"),
+                               (self.guest(self.fd0(), self.sr0(36)), self.guest(self.sr0(37)), "the source")):
+            rc, out = self.judge(src, dst)
+            self.assertEqual(rc, 0, out)
+            self.assertIn(f"left out: fd0 on {side} only", out)
+            self.assertNotIn("DIFF", out)
+
+    def test_a_floppy_in_both_is_compared(self):
+        rc, out = self.judge(self.guest(self.fd0(), self.sr0(36)), self.guest(self.fd0(read_only=True), self.sr0(37)))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF storage.other_devices.0.read_only: false -> true", out)
+        self.assertNotIn("left out", out)
+
+    def test_a_floppy_holding_anything_still_counts(self):
+        for extra in ({"content": ext4(1440 * 1024)}, {"mounted_at": ["/mnt/floppy"]}, {"holders": ["dm-0"]}):
+            rc, out = self.judge(self.guest(self.sr0(36)), self.guest(self.fd0(**extra), self.sr0(37)))
+            self.assertEqual(rc, 1, (extra, out))
+            self.assertIn("DIFF storage.other_devices.0.name: \"sr0\" -> \"fd0\"", out)
+            self.assertNotIn("left out", out)
+
+    def test_another_device_on_one_side_still_counts(self):
+        rc, out = self.judge(self.guest(self.sr0(36)), self.guest(self.fd0(kind="rom", name="sr1", path="/dev/sr1"), self.sr0(37)))
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("left out", out)
+
+
 class SwapFileExtents(unittest.TestCase):
     """BackShot2All bs2all-20261128-101037 tier 1 (ubuntu24-uefi dd79a276):
     /swap.img came back in 46 extents for the source's 2, and /proc/swaps
@@ -5439,6 +5494,62 @@ class FsSnapcore(unittest.TestCase):
         self.assertIn(f"DIFF extra: 2: {self.D}/var/log/bko-holt, {self.D}/var/log/bko-holt/load.log", out)
 
 
+class FsDeepin(unittest.TestCase):
+    """judge.py fs over a deepin 25 restore (docs/design/deepin.md): load's
+    deepin boot stage regenerates nothing and writes its log to
+    /persistent/var/log/bko-holt (/var is /persistent/var bound there), so
+    that log and persistent/var/log's times are its only excuse; /boot and
+    the ESP get none (t2h-20261214T1941-c179: the log and the var/log mtime
+    were the only DIFFs)."""
+
+    SRC = {"persistent": meta("dir"), "persistent/ostree": meta("dir"), "persistent/ostree/data": meta("dir"),
+           "persistent/ostree/data/status.list": meta("file"), "persistent/var": meta("dir"),
+           "persistent/var/log": meta("dir"), "persistent/var/log/syslog": meta("file"),
+           "boot": meta("dir"), "boot/grub": meta("dir"), "boot/grub/grub.cfg": meta("file"),
+           "boot/initrd.img-6.12.0-amd64": meta("file"), "boot/efi": meta("dir"), "boot/efi/EFI": meta("dir"),
+           "boot/efi/EFI/deepin": meta("dir"), "boot/efi/EFI/deepin/grubx64.efi": meta("file"),
+           "var": meta("dir"), "var/log": meta("dir")}
+
+    judge = Fs.judge
+
+    def with_log(self, src):
+        a = copy.deepcopy(src)
+        a["persistent/var/log/bko-holt"] = meta("dir")
+        a["persistent/var/log/bko-holt/load.log"] = meta("file")
+        a["persistent/var/log"]["mtime"] = 2
+        return a
+
+    def test_loads_log_under_persistent(self):
+        rc, out = self.judge(self.SRC, self.with_log(self.SRC))
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("DIFF", out)
+        self.assertIn("copied in by the deepin boot stage (deepin's /var is /persistent/var)): 2: persistent/var/log/bko-holt, persistent/var/log/bko-holt/load.log", out)
+        self.assertIn("(persistent/var/log/bko-holt made): 1: persistent/var/log", out)
+        self.assertIn("deepin: no boot-stage excuse but load's log", out)
+        self.assertIn("0 differences, 3 from the boot stage", out)
+
+    def test_boot_esp_and_the_rest_of_var_log_still_count(self):
+        """The generic boot stage's excuses (grub.cfg, an initramfs, the ESP's
+        loaders, /var/log/bko-holt on /) are not deepin's: they count."""
+        a = self.with_log(self.SRC)
+        for p in ("boot/grub/grub.cfg", "boot/initrd.img-6.12.0-amd64", "boot/efi/EFI/deepin/grubx64.efi", "persistent/var/log/syslog"):
+            a[p].update(sha256="cd")
+        a["persistent/var/log"]["mode"] = 0o700
+        a["var/log/bko-holt"] = meta("dir")
+        rc, out = self.judge(self.SRC, a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF content: 4: boot/efi/EFI/deepin/grubx64.efi, boot/grub/grub.cfg, boot/initrd.img-6.12.0-amd64, persistent/var/log/syslog", out)
+        self.assertIn("DIFF mode: 1: persistent/var/log", out)
+        self.assertIn("DIFF extra: 1: var/log/bko-holt", out)
+
+    def test_without_the_marker_the_log_under_persistent_counts(self):
+        src = {p: m for p, m in self.SRC.items() if p != "persistent/ostree/data/status.list"}
+        rc, out = self.judge(src, self.with_log(src))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF extra: 2: persistent/var/log/bko-holt, persistent/var/log/bko-holt/load.log", out)
+        self.assertNotIn("deepin", out)
+
+
 class Transactional(unittest.TestCase):
     """judge.py's boot.transactional (M5): the restored machine boots the
     source's default, its pending update, as its default, and
@@ -6785,6 +6896,49 @@ class Easyos(unittest.TestCase):
         self.assertIn("boot.easyos.session.upper_entries", out)
         self.assertIn("boot.easyos.session.tempwork_entries.0", out)
         self.assertIn("DIFF boot.easyos.wkg.sfs.sha256", self.bad(d(1000, 3), d(1000, 3, sha="bb")))
+
+
+class DevRootLink(unittest.TestCase):
+    """HoltTest2 artix-dinit t2h-20261214T1426-4f5b clementi: udev-trigger's
+    /run rule for /dev/root races udevd's 3-second rules check, and the
+    restored boot of the same files had no /dev/root.  Only the device both
+    dumps mount at /, and only /dev/root: any other link, or /dev/root on
+    another device, still counts."""
+
+    judge = Geli.judge
+    BASE = ["/dev/disk/by-partuuid/7d118783-03", "/dev/disk/by-uuid/d12ea338-ce14-4c47-90c8-7e72c24a87c6"]
+
+    def guest(self, root_links, root_at=("/",), other_links=()):
+        return dump([disk("vda", 16 * GIB, [
+            part("vda1", 1, 2048, 2097152, ext4(1 * GIB), links=list(other_links), mounted_at=["/boot"]),
+            part("vda2", 2, 2099200, 20971520, ext4(10 * GIB, uuid="11111111-1111-4111-8111-222222222222"),
+                 links=list(root_links), mounted_at=list(root_at))])])
+
+    def test_the_restored_boot_without_it(self):
+        rc, out = self.judge(self.guest(self.BASE + ["/dev/root"]), self.guest(self.BASE))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("/dev/root is udev's link", out)
+        self.assertIn("storage.disks.0.partitions.1.links.2", out)
+
+    def test_the_source_without_it(self):
+        rc, out = self.judge(self.guest(self.BASE), self.guest(self.BASE + ["/dev/root"]))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("/dev/root is udev's link", out)
+
+    def test_another_link_lost_with_it_still_counts(self):
+        rc, out = self.judge(self.guest(self.BASE + ["/dev/root"]), self.guest(self.BASE[:1]))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF storage.disks.0.partitions.1.links.", out)
+
+    def test_not_the_root_device_still_counts(self):
+        rc, out = self.judge(self.guest(self.BASE + ["/dev/root"], root_at=("/srv",)), self.guest(self.BASE, root_at=("/srv",)))
+        self.assertEqual(rc, 1, out)
+        self.assertIn('DIFF storage.disks.0.partitions.1.links.2: "/dev/root" -> "<absent>"', out)
+
+    def test_on_another_device_still_counts(self):
+        rc, out = self.judge(self.guest(self.BASE, other_links=["/dev/root"]), self.guest(self.BASE))
+        self.assertEqual(rc, 1, out)
+        self.assertIn('DIFF storage.disks.0.partitions.0.links.0: "/dev/root" -> "<absent>"', out)
 
 
 if __name__ == "__main__":

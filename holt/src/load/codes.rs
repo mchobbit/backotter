@@ -133,6 +133,7 @@ codes! {
         RawImagesUnchecked => "raw_images_unchecked",
         DuplicateName => "duplicate_name",
         Bystanders => "bystanders",
+        NotRestored => "not_restored",
         Other => "other",
     }
 }

@@ -740,6 +740,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
             .push("--no-inactive-bes is for an illumos layout's boot environments; this layout isn't illumos'".into());
     }
     b.steamos_unrecognised();
+    b.other_disk_problems();
     let partition = b.partition();
     let assemble = b.assemble();
     b.unrecognised_problems();
@@ -5251,6 +5252,7 @@ impl Builder<'_> {
                 continue;
             };
             self.unmounted_lv_note(&src, &c);
+            self.unbacked_note(&src, &c);
             let why = format!(
                 "{src}: {ty}{}",
                 s(&c, "label")

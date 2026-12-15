@@ -11,8 +11,9 @@
 # backup; a larger /run shows what memory alone allows.
 #
 # The repository disk (label BKOREPO: restmem.sh fetch's) is mounted
-# read-only at /mnt/repo: its repo/, pw and layout.json.  The target is the
-# disk with serial bkotgt0.  load runs as bs1-restore runs it (--map, --erase,
+# read-only at /mnt/repo: its repo/, pw and layout.json, and bko-holt when
+# inimage.sh --holt put one there: that one runs instead of the image's.
+# The target is the disk with serial bkotgt0.  load runs as bs1-restore runs it (--map, --erase,
 # --only-disk, --repo, --password-file, --snapshot latest:PATH), plus
 # --no-nvram (the VM's firmware store isn't the machine's), through THROUGH
 # (default close: every stage), in a systemd scope of its own
@@ -48,7 +49,10 @@ du -sm /cdrom >"$O/cdrom-du.txt" 2>/dev/null
 cat /proc/cmdline >"$O/cmdline"
 if [ -n "$RUNSIZE" ]; then mount -o remount,size="$RUNSIZE" /run || { echo "can't remount /run size=$RUNSIZE" >"$O/error"; exit 2; }; fi
 df -k /run /tmp / /dev/shm >"$O/df.before" 2>&1
-HOLT=$(command -v bko-holt) || { echo "no bko-holt in the image" >"$O/error"; exit 2; }
+if [ -x "$R/bko-holt" ]; then HOLT=$R/bko-holt
+else HOLT=$(command -v bko-holt) || { echo "no bko-holt in the image" >"$O/error"; exit 2; }
+fi
+echo "$HOLT" >"$O/holt-path"
 "$HOLT" --version >"$O/holt-version" 2>&1
 command -v rustic-bko >"$O/archiver-path" 2>&1
 rustic-bko --version >"$O/archiver-version" 2>&1

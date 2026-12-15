@@ -512,9 +512,17 @@ it); the tree's peak is the archiver's plus that.
 | 2 GiB | 2 | toram | 1 GiB | 677 MiB | PASS (barely) | 619 s | 621 MiB | 623 MiB | 3 MiB | 928, 896 MiB |
 | 2 GiB | 2 | stick | 1 GiB | 1,524 MiB | PASS | 405 s | 683 MiB | 703 MiB | 613 MiB | 360, 139 MiB |
 | 1.5 GiB | 2 | toram | 10 % | 186 MiB | FAIL: OOM kill (restore) | 472 s | 178 MiB | 184 MiB | 0 | 683, 678 MiB |
+| 3 GiB | 2 | toram | 10 % | 1,508 MiB | PASS (fixed bko-holt; /run peak 22 MiB) | 517 s | 663 MiB | 682 MiB | 626 MiB | 1,053, 979 MiB |
+| 2 GiB | 2 | toram | 10 % | 679 MiB | PASS, barely (fixed bko-holt; /run peak 22 MiB) | 665 s | 594 MiB | 596 MiB | 1 MiB | 936, 908 MiB |
 
 ("/run 1 GiB": remounted that size before load, to see what memory alone allows. RAM is
-QEMU's `-m`; the kernel's MemTotal is 170-310 MiB less.)
+QEMU's `-m`; the kernel's MemTotal is 170-310 MiB less. "Fixed bko-holt", the last two
+rows (2026-12-15, Chopin): bko-holt built from beb46402 (fix 1 below), static, run from
+the repository disk instead of the image's own (`inimage.sh --holt`), the image and
+everything else unchanged; its plan's restore and boot stages ran the new gzipped list
+and the piped comparison. `atimes.before.gz` was 23,082,824 bytes, 9.4 times smaller
+than the old `atimes.before` (216,963,389), about 20 bytes a restored file; /run (282 and
+188 MiB) peaked at 22 MiB in both runs, and nothing was OOM-killed.)
 
 What the runs show:
 
@@ -526,7 +534,7 @@ What the runs show:
   982 MiB with 8, 840 MiB on the 12-thread host. Its dry run (index and trees, no file
   data) peaks at 319 MiB. restic-bko needs one half to two thirds of rustic-bko's anon on
   the big backups (dry run 208 MiB), but load runs rustic-bko.
-- **The binding limit today is /run, not memory.** load keeps two lists of every
+- **Before 2026-12-15 the binding limit was /run, not memory.** load kept two lists of every
   restored path with its atime (`/run/bko-holt/atimes.before` and `atimes.after`) in
   /run, which the image mounts as tmpfs at 10 % of RAM. For 1.1 million paths they are
   414 MiB together, so the boot stage fails ("sort: write failed ... No space left on
@@ -534,8 +542,10 @@ What the runs show:
   full /run cut the run's own records short too). The lists stay in /run after load
   ends. /tmp and the overlay root are 50 % of RAM. *Fixed in bko-holt 2026-12-15 (fix 1
   below): one list, `atimes.before.gz` (`gzip -1`, about 12 times smaller on a real
-  root, 4.4 times at worst), and the after list only in a pipe; not yet measured in
-  the image.*
+  root, 4.4 times at worst), and the after list only in a pipe. Measured in the image
+  (the last two rows): the list is 22 MiB for Bazzite (9.4:1), and the same restore that
+  failed at 3 and 2 GiB with the stock /run now passes at both; memory is the limit
+  again, and 2 GiB toram is at its edge (1 MiB available at the lowest).*
 - **zram helps the archiver, not the RAM copy.** Without toram, zram held 360 MiB of
   swapped memory (the archiver's anon, the /run lists) in 139 MiB (2.6:1; sampler.py's
   probe of rustic-bko's anon estimated 2.3:1 on garuda and on Bazzite). With
@@ -563,7 +573,8 @@ What the runs show:
   for "stick"), with a blank target of the source disk's size and the repository disk;
   img-boot.py starts sshd with a per-run key; inimage-inner.sh runs `bko-holt load
   layout.json --map nvme0n1=/dev/vdb --erase --only-disk --repo --snapshot
-  latest:/mnt/bs1-src --no-nvram --commit` (bs1-restore's argv) in a systemd scope and
+  latest:/mnt/bs1-src --no-nvram --commit` (bs1-restore's argv; the image's bko-holt, or
+  with `--holt FILE` that one, copied onto the repository disk) in a systemd scope and
   samples every 0.5 s: the scope's anon, file and shmem, each process's VmRSS and
   VmHWM, MemAvailable, swap and zram0's mm_stat, and /run's use.
 - All on Chopin and Cinqcent under `cmp-run.sh --reserve-ssd`; records in
@@ -578,8 +589,10 @@ needs the archiver's anon (above), page cache to write through (the kernel takes
 left), and, before 2026-12-15, /run room for load's two path lists: about 390 bytes a
 restored file, in a /run of 10 % of RAM, so RAM of at least 3.9 KB a file, toram or not.
 Since then load keeps one gzipped list (fix 1): about 16 bytes a file at the 12:1
-measured on a real root, 45 at the worst case's 4.4:1, so /run should stop being the
-limit and the "/run big enough" columns should hold as they are (to be measured).
+measured on a real root, 45 at the worst case's 4.4:1, so /run is no longer the limit
+and the "/run big enough" columns hold as they are: measured for Bazzite on
+2026-12-15, the stock 10 % /run, 3 GiB toram PASS (626 MiB available at the lowest) and
+2 GiB toram PASS with 1 MiB to spare, the list 22 MiB (about 20 bytes a file, 9.4:1).
 
 | backup | archiver anon | path lists (before the fix) | path list since 2026-12-15 (estimate) | before the fix (toram or stick) | /run big enough: toram | /run big enough: stick |
 |---|---|---|---|---|---|---|
@@ -589,14 +602,16 @@ limit and the "/run big enough" columns should hold as they are (to be measured)
 | very large (3.2 M files: garuda) | 370-810 MiB | about 1.2 GiB | about 50-140 MiB | about 12 GiB | 3.5 GiB | 3 GiB |
 
 The bold figures are measured end to end in the image ("/run big enough": remounted at
-1 GiB, the lists still in RAM); the others are estimates from the archiver's host
-figures, the image's own use and the lists' size. Lists kept on the target's disk would
+1 GiB, the lists still in RAM; the toram one measured again with the stock /run and the
+fixed bko-holt, 2026-12-15: 2 GiB passes as barely as it did with /run at 1 GiB); the
+others are estimates from the archiver's host figures, the image's own use and the
+lists' size. Lists kept on the target's disk would
 take their size off the last two columns.
 
 - **Minimum RAM for a toram restore:** 2 GiB for a small backup, 2.5 GiB for a medium
-  one, and today 4.5 GiB for a 1.1-million-file machine, because of the /run lists. With
-  /run big enough, 2.5 GiB restores a 1.1-million-file machine; 2 GiB does too,
-  but with 3 MiB to spare and twice as slow.
+  one, and 2.5 GiB for a 1.1-million-file machine since fix 1 (before it 4.5 GiB,
+  because of the /run lists): 3 GiB restores Bazzite with the stock /run with 626 MiB to
+  spare; 2 GiB does too, but with 1-3 MiB to spare and over twice as slow.
 - **zram's headroom:** about 2.5:1 on the archiver's anon, so it holds a few hundred MiB
   of it in under half that on a 2-3 GiB machine. Under toram it mostly holds the RAM
   copy instead, which is squashfs and doesn't compress (1.0-1.2:1): it then keeps a
@@ -606,7 +621,8 @@ take their size off the last two columns.
   That is too late for a restore: at 1.5 GiB the copy fits and the restore is
   OOM-killed; at 2 GiB a large backup only just survives, even with /run big enough. A machine under 2.5 GiB should
   restore booted from the stick (no toram) and keep the stick in; booted from the stick
-  a large backup restores in 2 GiB with 600 MiB to spare (once /run holds the lists).
+  a large backup restores in 2 GiB with 600 MiB to spare (measured with /run at 1 GiB;
+  since fix 1 the stock /run holds the list).
 
 Fixes worth making (not made here: bko-holt and the image's menu, for the user):
 
@@ -622,7 +638,9 @@ Fixes worth making (not made here: bko-holt and the image's menu, for the user):
    bko-holt's own only moves the wall, and the stick's partition isn't always there.
    gzip's ratio on cinqcent's Debian root (4.79 M paths, 525 MB): 12.1:1 at -1 (2.5 s),
    14:1 at -6, 15:1 for zstd -3 (not on every host); random atimes, the worst case,
-   4.4:1. Left: the in-image rerun at 2 and 3 GiB toram with the stock /run.
+   4.4:1. **Measured 2026-12-15** in the image with the stock /run: Bazzite at 3 GiB
+   toram PASS (517 s), at 2 GiB PASS with 1 MiB to spare (665 s); /run peaked at 22 MiB,
+   the list 22 MiB (9.4:1) (the table's last two rows).
 2. **The toram entries' threshold:** fall back to the stick under about 2.5 GiB (the
    copy plus about 1.5 GiB), not only when the copy doesn't fit.
 3. **The archiver's threads on a small machine:** rustic-bko's anon grew from 660 MiB

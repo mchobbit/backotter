@@ -6,7 +6,7 @@
 #
 #   cd ~/backotter-work/restmem-wt
 #   WEAR_TAG=RESTMEM:RUN ~/backotter-work/cmp-run.sh --reserve-ssd D M \
-#       testvm/restmem/inimage.sh WORK SRC_DISK MEM_MIB [--cpus N] [--no-toram] [--through STAGE] [--run-size SIZE] [--port P]
+#       testvm/restmem/inimage.sh WORK SRC_DISK MEM_MIB [--cpus N] [--no-toram] [--through STAGE] [--run-size SIZE] [--holt FILE] [--port P]
 #
 # WORK is restmem.sh fetch's (WORK/disk.img, its repo/ and pw, WORK/repo.json's
 # snapshot_path) with the machine's layout.json at WORK/layout.json.  The image
@@ -26,7 +26,11 @@
 # one line goes to RECORDS/inimage.tsv, and the guest is powered off.  WORK/disk
 # is unmounted for the run (the guest has the disk) and mounted again after.
 # --run-size SIZE remounts the guest's /run that size (tmpfs size=, 1024M)
-# before load: see inimage-inner.sh.
+# before load: see inimage-inner.sh.  --holt FILE (a static Linux bko-holt,
+# build-holt.sh linux's) runs that bko-holt instead of the image's: it is
+# copied onto the repository disk as bko-holt, and inimage-inner.sh runs it
+# from there (read-only, outside the tree load restores); without --holt an
+# earlier run's copy is removed, so the image's own runs.
 # Exit: load's exit status inside the guest; 3 the guest never answered SSH.
 set -euo pipefail
 HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
@@ -37,14 +41,15 @@ export LC_ALL
 die() { echo "inimage: $*" >&2; exit 2; }
 say() { echo "inimage: $(date -u +%H:%M:%S) $*" >&2; }
 
-(($# >= 3)) || die "usage: inimage.sh WORK SRC_DISK MEM_MIB [--cpus N] [--no-toram] [--through STAGE] [--run-size SIZE] [--port P]"
+(($# >= 3)) || die "usage: inimage.sh WORK SRC_DISK MEM_MIB [--cpus N] [--no-toram] [--through STAGE] [--run-size SIZE] [--holt FILE] [--port P]"
 W=$1 SRC=$2 MEM=$3; shift 3
-TORAM=1 THROUGH=close PORT=2796 CPUS=2 RUNSIZE=''
+TORAM=1 THROUGH=close PORT=2796 CPUS=2 RUNSIZE='' HOLT=''
 while (($#)); do
     case $1 in
         --no-toram) TORAM=''; shift ;;
         --cpus) CPUS=$2; shift 2 ;;
         --run-size) RUNSIZE=$2; shift 2 ;;
+        --holt) HOLT=$2; shift 2 ;;
         --through) THROUGH=$2; shift 2 ;;
         --port) PORT=$2; shift 2 ;;
         *) die "unknown $1" ;;
@@ -53,6 +58,7 @@ done
 case $W in /bkoscratch/restmem/?*) ;; *) die "WORK must be under /bkoscratch/restmem/: $W" ;; esac
 [[ $MEM =~ ^[0-9]+$ ]] || die "MEM_MIB is a number"
 [[ -f $W/disk.img && -f $W/layout.json && -f $W/repo.json ]] || die "WORK needs disk.img, layout.json and repo.json (restmem.sh fetch)"
+[[ -z $HOLT || ( -f $HOLT && -x $HOLT ) ]] || die "--holt: no executable $HOLT"
 [[ ! -e $W/stop ]] || { say "$W/stop is there: nothing done"; exit 75; }
 PIN=${T2_HOST_ROOT:-/bkoscratch/test2}/img-pin/linux
 [[ -f $PIN/rescuer.img ]] || die "no pinned image $PIN/rescuer.img"
@@ -60,7 +66,7 @@ if ss -ltn "sport = :$PORT" | grep -q LISTEN; then die "port $PORT is taken: giv
 REC=${RESTMEM_RECORDS:-$HOME/backotter-work/restmem/$(basename "$W")}
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 BOOT=stick; [[ -z $TORAM ]] || BOOT=toram
-NAME=inimage-$MEM-c$CPUS-$BOOT${RUNSIZE:+-run$RUNSIZE}-$STAMP
+NAME=inimage-$MEM-c$CPUS-$BOOT${RUNSIZE:+-run$RUNSIZE}${HOLT:+-holt}-$STAMP
 V=$W/$NAME          # the run's disks and key (deleted at the end)
 OUT=$REC/$NAME      # its records
 mkdir -p "$V" "$OUT"
@@ -77,6 +83,11 @@ remount=''
 if mountpoint -q "$W/disk"; then
     cp "$W/layout.json" "$W/disk/layout.json"
     cp "$HERE/inimage-inner.sh" "$W/disk/inimage-inner.sh"
+    if [[ -n $HOLT ]]; then
+        cp "$HOLT" "$W/disk/bko-holt.part" && chmod 755 "$W/disk/bko-holt.part" && mv -f "$W/disk/bko-holt.part" "$W/disk/bko-holt"
+    else
+        rm -f "$W/disk/bko-holt"
+    fi
     sync
     sudo umount "$W/disk"
     remount=1
@@ -118,7 +129,7 @@ qemu-img create -q -f qcow2 "$V/target.qcow2" "$SIZE"
 ssh-keygen -q -t ed25519 -N '' -C restmem -f "$V/key"
 SSHO=(-i "$V/key" -p "$PORT" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5 root@127.0.0.1)
 
-say "booting $(basename "$(readlink -f "$PIN/rescuer.img")") with ${MEM} MiB, $CPUS CPUs${TORAM:+, run from RAM}; target $SRC ($SIZE bytes)"
+say "booting $(basename "$(readlink -f "$PIN/rescuer.img")") with ${MEM} MiB, $CPUS CPUs${TORAM:+, run from RAM}; target $SRC ($SIZE bytes)${HOLT:+; bko-holt $HOLT}"
 SSH_PORT=$PORT python3 -B "$TESTVM/holttest1d/img-boot.py" "$V/serial.log" linux "$V/key.pub" -- \
     "$TESTVM/vm-run" --uefi --memory "$MEM" --cpus "$CPUS" --disk-serials bkostick,bkotgt0,bkorepo \
     --disk "$V/target.qcow2" --disk "$W/disk.img" "$V/stick.qcow2" </dev/null >/dev/null 2>"$V/serial.log.vm-run" &

@@ -135,7 +135,8 @@
 # or any removal stops the run); avahi-daemon, efibootmgr and python3 the
 # same way if the image lacks them (bs1-adopt can't install them on
 # Nitrux); an OpenRC service "ssh" (openrc-run, sshd daemonizing, in the
-# default runlevel), and avahi-daemon's if it has none; port 22/tcp in
+# default runlevel), and avahi-daemon's if it has none; Nitrux's
+# dnscrypt-proxy moved off port 5353 (below); port 22/tcp in
 # firewalld's zone public (/etc/firewalld/zones/public.xml) unless the zone
 # lets ssh in already; root by key only over SSH, the fixed host key.  The
 # passphrase is read only by cryptsetup, from KEYS_DIR on its stdin: never
@@ -205,6 +206,16 @@
 # rescue entry (root=LABEL=NX_ROOT nx_rescue=1, no overlayroot, found by
 # GRUB's search --label NX_ROOT) and 43_intel_xe_mode a submenu (with
 # overlayroot): grub_linux_check judges each line and prints it.
+# Rehearsal 5: avahi-daemon couldn't bind *:5353 ("Detected another IPv4
+# mDNS stack", "bind() failed: Address already in use", both families):
+# Nitrux's dnscrypt-proxy listens on 127.0.0.1:5353 and [::1]:5353 (its
+# nitrux-dnscrypt-proxy.toml; NetworkManager's dnsmasq forwards there), a
+# Go socket without SO_REUSEADDR.  Nothing in the image answers mDNS (no
+# avahi-daemon, mdnsd, systemd-resolved or kdeconnectd; only avahi's
+# client libraries and an AppArmor profile for an absent mdnsd), so avahi
+# stays and dnscrypt-proxy moves to DNSCRYPT_PORT on the same loopback
+# addresses (dnscrypt_move_port): the one change to Nitrux's own
+# configuration for BackShot1's mDNS.
 
 set -euo pipefail
 USAGE="usage: nitrux-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME"
@@ -271,6 +282,12 @@ CRYPTSETUP_VERSION=2:2.8.6-2
 SNAPSHOT=20260725T202958Z
 SNAPSHOT_SUITE=testing
 DEBIAN_KEYRING=/usr/share/keyrings/debian-archive-keyring.gpg
+# Nitrux's dnscrypt-proxy (its OpenRC service's -config) and the dnsmasq
+# drop-in that forwards to it, both on port 5353, which avahi-daemon needs:
+# moved to DNSCRYPT_PORT (unused in the image's /etc; loopback only).
+DNSCRYPT_TOML=etc/dnscrypt-proxy/nitrux-dnscrypt-proxy.toml
+DNSCRYPT_DNSMASQ=etc/NetworkManager/dnsmasq.d/05-dnscrypt-proxy-conf.conf
+DNSCRYPT_PORT=5335
 # settings.conf's exec sequence, which this script replays.
 EXEC_SEQUENCE="partition mount unpackfs machineid locale keyboard localecfg luksbootkeyfile fstab openrcdmcryptcfg users displaymanager networkcfg hwclock services-openrc shellprocess@nx-SP#01linker shellprocess@nx-SP#02initrd initramfscfg initramfs grubcfg bootloader packages shellprocess@nx-SP#03rdpkg shellprocess@nx-SP#04greetd umount"
 # What a person picks in the installer's pages.
@@ -775,6 +792,48 @@ apt_show_size_sha() {
                 END { if (s != "") print s, h }'
 }
 
+# dnscrypt_move_port ROOT: Nitrux's dnscrypt-proxy off port 5353, the mDNS
+# port avahi-daemon binds on every address: the toml's listen_addresses and
+# the dnsmasq drop-in's two servers, from exactly the lines Nitrux 7.0.0
+# ships, to DNSCRYPT_PORT on the same loopback addresses.  Each file is
+# rewritten in place (its inode, mode and owner kept).  No toml: nothing to
+# do.  Anything else unexpected: an error, nothing written.
+dnscrypt_move_port() {
+    local toml=$1/$DNSCRYPT_TOML conf=$1/$DNSCRYPT_DNSMASQ init=$1/etc/init.d/dnscrypt-proxy tmp
+    local p=$DNSCRYPT_PORT old="listen_addresses = ['127.0.0.1:5353', '[::1]:5353']"
+    if [[ ! -e $toml ]]; then
+        echo "    dnscrypt-proxy: no /$DNSCRYPT_TOML, nothing on port 5353 to move"
+        return 0
+    fi
+    if [[ ! -f $init ]] || ! grep -qF -- "-config /$DNSCRYPT_TOML" "$init"; then
+        echo "    dnscrypt-proxy: /etc/init.d/dnscrypt-proxy doesn't run -config /$DNSCRYPT_TOML"; return 1
+    fi
+    if [[ $(grep -cxF "$old" "$toml") != 1 ]]; then
+        echo "    dnscrypt-proxy: /$DNSCRYPT_TOML has no line $old"; return 1
+    fi
+    if [[ ! -f $conf || $(grep -cxE 'server=(127\.0\.0\.1|::1)#5353' "$conf") != 2 ]]; then
+        echo "    dnscrypt-proxy: /$DNSCRYPT_DNSMASQ hasn't server=127.0.0.1#5353 and server=::1#5353"; return 1
+    fi
+    if [[ $(grep -vhE '^[[:space:]]*#' "$toml" "$conf" | grep -c 5353) != 3 ]]; then
+        echo "    dnscrypt-proxy: port 5353 is in its files elsewhere too"; return 1
+    fi
+    if grep -vhE '^[[:space:]]*#' "$toml" "$conf" | grep -qE "[:#]$p([^0-9]|\$)"; then
+        echo "    dnscrypt-proxy: port $p is in use in its files already"; return 1
+    fi
+    tmp=$(mktemp)
+    if ! sed "s/^listen_addresses = \['127\.0\.0\.1:5353', '\[::1\]:5353'\]\$/listen_addresses = ['127.0.0.1:$p', '[::1]:$p']/" "$toml" >"$tmp" ||
+       ! cat "$tmp" >"$toml" ||
+       ! sed -E "s/^server=(127\.0\.0\.1|::1)#5353\$/server=\1#$p/" "$conf" >"$tmp" ||
+       ! cat "$tmp" >"$conf"; then
+        rm -f "$tmp"; echo "    dnscrypt-proxy: rewriting its files failed"; return 1
+    fi
+    rm -f "$tmp"
+    if grep -vhE '^[[:space:]]*#' "$toml" "$conf" | grep -q 5353; then
+        echo "    dnscrypt-proxy: port 5353 is still in its files"; return 1
+    fi
+    echo "    dnscrypt-proxy: 127.0.0.1 and ::1 port 5353 moved to $p (/$DNSCRYPT_TOML, /$DNSCRYPT_DNSMASQ): avahi-daemon binds *:5353"
+}
+
 # deb_ok FILE BYTES SHA256: FILE is that size and has that SHA-256.
 deb_ok() {
     [[ -f $1 && $(wc -c <"$1" | tr -d ' ') == "$2" && $(sha256sum "$1" | awk '{ print $1 }') == "$3" ]]
@@ -1153,7 +1212,7 @@ WRITE_FILES="etc/fstab etc/crypttab etc/conf.d/dmcrypt etc/locale.gen etc/locale
     etc/default/grub etc/sudoers.d/10-installer etc/greetd/config.toml etc/greetd/environments
     root/tester-password usr/sbin/policy-rc.d crypto_keyfile.bin
     etc/initramfs-tools/conf.d/calamares-safe-initramfs.conf usr/share/initramfs-tools/hooks/encrypt_hook
-    etc/init.d/ssh etc/init.d/avahi-daemon etc/firewalld/zones/public.xml
+    etc/init.d/ssh etc/init.d/avahi-daemon etc/firewalld/zones/public.xml $DNSCRYPT_TOML $DNSCRYPT_DNSMASQ
     root/.ssh/authorized_keys etc/ssh/sshd_config.d/10-backshot1.conf"
 WRITE_DIRS="etc etc/default etc/default/grub.d etc/conf.d etc/greetd etc/init.d etc/firewalld etc/firewalld/zones
     etc/ssh etc/ssh/sshd_config.d root root/.ssh etc/NetworkManager/system-connections tmp usr/sbin run
@@ -1558,6 +1617,8 @@ fi
 in_root rc-update add avahi-daemon default >/dev/null 2>&1 || true
 [[ -L $T/etc/runlevels/default/avahi-daemon || -L $T/etc/runlevels/boot/avahi-daemon ]] || die "avahi-daemon isn't in a runlevel"
 echo "    OpenRC: ssh (bootstrap's), avahi-daemon ($avahi_svc's) in the default runlevel"
+# avahi-daemon binds *:5353: Nitrux's dnscrypt-proxy moves off that port.
+dnscrypt_move_port "$T" || die "dnscrypt-proxy's port 5353 can't be moved (avahi-daemon can't bind beside it)"
 # firewalld's zone public: port 22/tcp unless it lets ssh in already.
 if [[ -d $T/usr/lib/firewalld || -d $T/etc/firewalld ]]; then
     zone=$T/etc/firewalld/zones/public.xml

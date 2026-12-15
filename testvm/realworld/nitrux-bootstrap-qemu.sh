@@ -51,7 +51,9 @@
 #              grub_linux_check (overlayroot on all but the one rescue
 #              entry, nx_rescue=1 root=LABEL=NX_ROOT; none with ro),
 #              /proc/cmdline with overlayroot and grubcfg's parameters; the initramfs with cryptroot and
-#              the key file; ssh and avahi-daemon started by OpenRC.  Then
+#              the key file; ssh and avahi-daemon started by OpenRC, UDP
+#              5353 avahi-daemon's alone and dnscrypt-proxy's files on
+#              the bootstrap's DNSCRYPT_PORT (mdns_port_ok).  Then
 #              the "Unverified" items of docs/design/nitrux.md, printed with
 #              what this boot shows of each.  Then BackShot1's scripts
 #              staged on the drive as `backshot1 stage` does (bs1.conf:
@@ -121,6 +123,12 @@ die() { echo "nitrux-bootstrap-qemu: $*" >&2; exit 1; }
 # grub.cfg.
 eval "$(sed -n '/^grub_linux_check() {$/,/^}$/p' "$HERE/nitrux-bootstrap.sh")"
 declare -F grub_linux_check >/dev/null || die "no grub_linux_check in $HERE/nitrux-bootstrap.sh"
+# Where the bootstrap moved Nitrux's dnscrypt-proxy (off avahi's port 5353).
+for v in DNSCRYPT_TOML DNSCRYPT_DNSMASQ DNSCRYPT_PORT; do
+    val=$(sed -n "s|^$v=\([A-Za-z0-9._/-]*\)\$|\1|p" "$HERE/nitrux-bootstrap.sh")
+    [[ -n $val ]] || die "no $v= in $HERE/nitrux-bootstrap.sh"
+    printf -v "$v" '%s' "$val"
+done
 check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
 # What `backshot1 stage` copies of BackShot1's onto the drive (its scp line,
 # but the binaries: bs1-adopt and bs1-verify --unlock need none).
@@ -400,6 +408,7 @@ booted() {
     cur=$(on root "$EFIVARS; efibootmgr | sed -n 's/^BootCurrent: //p'" || true)
     check "the firmware booted Boot$cur, \\EFI\\Nitrux\\" sh -c "test -n '$cur' && grep -E '^Boot$cur' '$W/$n-facts.txt' | grep -qiE 'EFI.Nitrux.(grubx64|shimx64)\.efi'"
     check "OpenRC started ssh and avahi-daemon" services_up
+    check "UDP 5353 is avahi-daemon's alone; dnscrypt-proxy's toml and dnsmasq's drop-in say port $DNSCRYPT_PORT" mdns_port_ok
     avahi_diag "$n"
 }
 # services_up: ssh's and avahi-daemon's rc-service status; both printed
@@ -409,12 +418,28 @@ services_up() {
     on root 'for s in ssh avahi-daemon; do echo "rc-service $s status:"; rc-service $s status 2>&1; done' 2>&1 | sed 's/^/    /' || true
     return 1
 }
+# mdns_port_ok: every UDP socket on port 5353 (ss -ulpn, printed) is
+# avahi-daemon's, and there is one; dnscrypt-proxy's toml listens on
+# 127.0.0.1 and [::1] port DNSCRYPT_PORT and the dnsmasq drop-in forwards
+# there, neither naming 5353 (rehearsal 5: dnscrypt-proxy held 5353).
+mdns_port_ok() {
+    local u c
+    u=$(on root "ss -Hulpn 'sport = :5353'") || return 1
+    c=$(on root "cat /$DNSCRYPT_TOML /$DNSCRYPT_DNSMASQ") || return 1
+    sed 's/^/    udp 5353: /' <<<"$u"
+    [[ -n $u ]] && ! grep -qv '"avahi-daemon"' <<<"$u" &&
+        grep -qxF "listen_addresses = ['127.0.0.1:$DNSCRYPT_PORT', '[::1]:$DNSCRYPT_PORT']" <<<"$c" &&
+        [[ $(grep -cxE "server=(127\.0\.0\.1|::1)#$DNSCRYPT_PORT" <<<"$c") == 2 ]] &&
+        ! grep -vE '^[[:space:]]*#' <<<"$c" | grep -q 5353
+}
 # avahi_diag NAME: why avahi-daemon does or doesn't run (WORK_DIR/NAME-avahi.txt,
 # and the log when it doesn't): its user, its runtime and D-Bus's
 # directories, its configuration's check, a foreground start as its service
 # runs it and one as root without its chroot (each under timeout: only that
 # process is stopped), its D-Bus policy and AppArmor profile, rc.log and
-# messages.
+# messages; who holds port 5353 (ss, and /proc/net/udp{,6}'s socket inodes
+# to the processes' fds and command lines), whether the host name.local
+# resolves, dnscrypt-proxy's listen and dnsmasq's server lines.
 avahi_diag() {
     on root 'q() { echo "--- $*"; }
         q id avahi; id avahi; getent group avahi netdev
@@ -430,7 +455,17 @@ avahi_diag() {
         aa-status 2>/dev/null | grep -i avahi || echo "(aa-status names no avahi profile)"
         grep -vE "^[[:space:]]*(#|$)" /etc/avahi/avahi-daemon.conf 2>&1
         head -n 3 /etc/init.d/avahi-daemon
-        q /var/log/rc.log, messages; tail -n 25 /var/log/rc.log 2>&1; grep -iE "avahi|dbus" /var/log/messages 2>&1 | tail -n 25' >"$W/$1-avahi.txt" 2>&1 || true
+        q /var/log/rc.log, messages; tail -n 25 /var/log/rc.log 2>&1; grep -iE "avahi|dbus" /var/log/messages 2>&1 | tail -n 25
+        q port 5353 UDP and TCP, port '"$DNSCRYPT_PORT"' UDP; ss -ulpn "sport = :5353" 2>&1; ss -tlpn "sport = :5353" 2>&1; ss -ulpn "sport = :'"$DNSCRYPT_PORT"'" 2>&1
+        q /proc/net/udp and udp6: port 5353 sockets and the processes holding them
+        for f in /proc/net/udp /proc/net/udp6; do
+            awk "NR > 1 && \$2 ~ /:14E9\$/ { print \$2, \$10 }" $f | while read -r a i; do
+                echo "$f $a inode $i:"
+                for p in /proc/[0-9]*; do ls -l $p/fd 2>/dev/null | grep -qF "socket:[$i]" && echo "  pid ${p#/proc/}: $(tr "\0" " " <$p/cmdline)"; done
+            done
+        done
+        q the host name in .local; h=$(hostname); timeout 10 getent hosts "$h.local" || echo "(getent hosts $h.local: nothing; nsswitch $(grep "^hosts:" /etc/nsswitch.conf))"
+        q dnscrypt-proxy and dnsmasq; grep -E "^listen_addresses" '"/$DNSCRYPT_TOML"' 2>&1; grep -E "^server=" '"/$DNSCRYPT_DNSMASQ"' 2>&1; rc-service dnscrypt-proxy status 2>&1' >"$W/$1-avahi.txt" 2>&1 || true
     if ! on root 'rc-service avahi-daemon status >/dev/null 2>&1'; then
         echo "  avahi-daemon isn't started: what $1-avahi.txt shows"
         sed 's/^/    /' "$W/$1-avahi.txt"

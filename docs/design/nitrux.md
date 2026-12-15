@@ -596,6 +596,8 @@ For BackShot1 only, before undebianize (after it there is no dpkg):
     openssh-client may be upgraded.
 - An OpenRC service `ssh` (openrc-run, `sshd -t` first) in the default
   runlevel, and avahi-daemon's if the image has none.
+- Nitrux's dnscrypt-proxy moved from port 5353 to 5335, on the same
+  loopback addresses (What rehearsal 5 showed).
 - Port 22/tcp in firewalld's zone public (`/etc/firewalld/zones/public.xml`),
   unless that zone lets ssh in already.
 - Root logs in by key only, with the fixed host key.
@@ -614,6 +616,9 @@ For BackShot1 only, before undebianize (after it there is no dpkg):
   `/root/tester-password`.
 - Europe/Paris, en_US.UTF-8, us.
 - The swap's size comes from the rescue's MemTotal.
+- dnscrypt-proxy listens on 127.0.0.1 and `[::1]` port 5335, not 5353, so
+  that avahi-daemon can bind the mDNS port (BackShot1's only change to
+  Nitrux's own configuration).
 
 **Rehearsal.** `testvm/realworld/nitrux-bootstrap-qemu.sh` runs three boots:
 rescue, nitrux (the passphrase typed at GRUB, from NVRAM) and
@@ -632,6 +637,8 @@ nitrux-nodrive. It runs with OVMF's Secure Boot build (Secure Boot off),
   - BootCurrent `\EFI\Nitrux\`;
   - ssh and avahi under OpenRC (rc-status of both when either is down,
     and `NAME-avahi.txt`'s diagnostic of avahi-daemon at each boot);
+  - UDP 5353 held by avahi-daemon alone, and dnscrypt-proxy's toml and
+    dnsmasq's drop-in on port 5335;
   - no passphrase leak;
   - bs1-adopt twice (family A);
   - `UNLOCK=attended` on the nodrive boot;
@@ -655,7 +662,6 @@ Settled only by the rehearsal:
 
 - whether GRUB's rescue entry finds NX_ROOT by its label once it has run
   `cryptomount` on the root's LUKS container (the restore table, above);
-- why avahi-daemon doesn't start (What rehearsal 4 showed, fix 2);
 - whether bs1-adopt's write-through lasts a reboot (fix 3).
 
 Settled from the image on 2026-12-15 (the pins list above): the module
@@ -753,3 +759,71 @@ Three causes made its four FAILs:
    The nodrive boot now checks that the record and files are still there
    after the reboot, and are in `/media/root-ro`. The unit tests are in
    `testvm/test2/tests/test_bs1_nitrux.py`.
+
+## What rehearsal 5 showed (2026-12-15)
+
+The fstab checks pass. Everything that still failed came from avahi:
+bs1-adopt stopped at "couldn't start any of: avahi-daemon", so there was no
+LUKS record and no second adopt.
+
+**The cause.** `NAME-avahi.txt` settled it. The avahi user, its runtime
+directory, the D-Bus socket and its policy are all fine, and AppArmor is
+not involved. Both `--debug` starts print "Detected another IPv4 mDNS
+stack" (and IPv6), then "bind() failed: Address already in use", then
+"Failed to create server: No suitable network protocol available".
+
+The other socket isn't mDNS. It is Nitrux's dnscrypt-proxy:
+- Its OpenRC service (default runlevel; rehearsal 5 shows it started) runs
+  `-config /etc/dnscrypt-proxy/nitrux-dnscrypt-proxy.toml`.
+- That toml has `listen_addresses = ['127.0.0.1:5353', '[::1]:5353']`.
+- NetworkManager runs dnsmasq (`dns=dnsmasq`), on 127.0.0.1 and ::1 port
+  53. Its drop-in `/etc/NetworkManager/dnsmasq.d/05-dnscrypt-proxy-conf.conf`
+  forwards to `server=127.0.0.1#5353` and `server=::1#5353`.
+
+avahi binds `0.0.0.0:5353` and `[::]:5353`. When that fails it warns about
+"another mDNS stack" and tries again with SO_REUSEADDR. That only works if
+the other socket set SO_REUSEADDR too. dnscrypt-proxy is a Go program, and
+Go sets it on UDP sockets only for multicast addresses, so both families
+fail.
+
+**Nothing else in the image answers mDNS**, so nothing publishes
+`<hostname>.local`. The image's squashfs (listing and `/etc`) has:
+- no avahi-daemon, mdnsd, mDNSResponder, systemd-resolved or kdeconnectd;
+- only avahi's client libraries (libavahi-client3, -common3, -glib1), which
+  need a daemon;
+- pipewire's module-zeroconf-discover (an avahi client), KF6 DNSSD, and an
+  AppArmor profile `usr.sbin.mdnsd` with no `/usr/sbin/mdnsd` behind it;
+- `hosts: files dns` in nsswitch (no nss-mdns);
+- no other use of 5353 in `/etc` (dnsmasq.conf's `#port=5353` is a
+  comment).
+
+**The choice.** Keeping avahi and moving dnscrypt-proxy is the smallest
+correct change; accepting another responder isn't possible, since there is
+none. The two cannot share the port: avahi binds every address, and
+dnscrypt-proxy's socket refuses a second binder. So the bootstrap's
+`dnscrypt_move_port` moves dnscrypt-proxy to port 5335, on the same
+loopback addresses, in both files:
+- `listen_addresses = ['127.0.0.1:5335', '[::1]:5335']`;
+- `server=127.0.0.1#5335` and `server=::1#5335`.
+
+It starts only from exactly the lines Nitrux 7.0.0 ships (5353 in no other
+line, 5335 in none), rewrites each file in place, and stops the run on
+anything else.
+
+Nothing else changes: DNS still goes dnsmasq → dnscrypt-proxy on
+loopback, and NetworkManager's `98-set-dnscrypt-relay` rewrites only the
+toml's anonymized-DNS block, so it keeps the new port. This is
+BackShot1's only change to Nitrux's own configuration. A restore copies it
+back like any other file. A Nitrux update that replaces the toml or the
+drop-in would put dnscrypt-proxy back on 5353 and stop avahi again.
+
+**What the rehearsal now shows:**
+- A check at each boot: every UDP socket on 5353 is avahi-daemon's (the
+  `ss -ulpn` lines are printed), and the two files name 5335 and not 5353.
+- `NAME-avahi.txt` also has:
+  - `ss` for UDP and TCP 5353 and UDP 5335;
+  - the 5353 sockets in `/proc/net/udp{,6}`, traced by socket inode to the
+    owning processes and their command lines (in case `ss -p` falls short);
+  - `getent hosts <hostname>.local`;
+  - dnscrypt-proxy's listen line, dnsmasq's server lines, and the
+    dnscrypt-proxy service's status.

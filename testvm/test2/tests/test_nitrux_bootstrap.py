@@ -54,13 +54,14 @@ def quoted(name):
 
 CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in
                     ("ESP_GAP_BYTES", "ESP_BYTES", "GPT_OVERHEAD", "REQUIRED_B", "ESP_NAME", "SWAP_NAME", "CRYPTTAB_OPTIONS",
-                     "OPT_EFI", "OPT_F2FS"))
+                     "OPT_EFI", "OPT_F2FS", "DNSCRYPT_TOML", "DNSCRYPT_DNSMASQ", "DNSCRYPT_PORT"))
 CONSTANTS += "".join(f'{n}="{quoted(n)}"\n' for n in ("LAYOUT", "KERNEL_PARAMS"))
 FUNCTIONS = ["die", "check_passphrase", "bytes_to_sectors", "align_end_4k", "swap_suggestion", "layout_plan",
              "fstab_module_disk", "disk_ssd", "fstab_line", "crypttab_line", "fstab_text", "crypttab_text",
              "dmcrypt_append", "grub_cmdline", "grub_default_params", "grub_default_rewrite", "exec_sequence",
              "status_version", "zone_allows_ssh", "zone_add_port22", "shellprocess_script", "deb_ok",
-             "deb_package_version", "apt_sim_installs", "apt_show_size_sha", "grub_linux_check"]
+             "deb_package_version", "apt_sim_installs", "apt_show_size_sha", "grub_linux_check",
+             "dnscrypt_move_port"]
 
 
 def layout_py(lss, total, mem):
@@ -439,6 +440,91 @@ submenu 'Nitrux [Intel Xe mode]' {{
         self.out(f"zone_allows_ssh {self.tmpfile('<zone><service name=\"ssh\"/></zone>')}\n")
 
 
+class Dnscrypt(Base):
+    # Rehearsal 5: avahi-daemon couldn't bind *:5353 beside Nitrux's
+    # dnscrypt-proxy on 127.0.0.1:5353 and [::1]:5353.  The files as the
+    # image has them (the toml's other lines abridged).
+    TOML = ("##############################################\n"
+            "#   dnscrypt-proxy configuration for Nitrux   #\n"
+            "##############################################\n\n"
+            "listen_addresses = ['127.0.0.1:5353', '[::1]:5353']\n"
+            "cache = false\n"
+            "server_names = [\n  'adguard-dns-doh',\n  'quad9-dnscrypt-ip4-filter-pri'\n]\n\n"
+            "# BEGIN AUTO ANONYMIZED DNS\n[anonymized_dns]\nskip_incompatible = true\n# END AUTO ANONYMIZED DNS\n")
+    CONF = ("###########################################\n"
+            "#   Send DNS queries to dnscrypt-proxy.   #\n"
+            "###########################################\n\n"
+            "server=127.0.0.1#5353\nserver=::1#5353\nproxy-dnssec\n")
+    INIT = ("#!/sbin/openrc-run\n\ndescription=\"DNSCrypt client proxy daemon\"\n"
+            "command=\"/usr/sbin/dnscrypt-proxy\"\n"
+            "command_args=\"-config /etc/dnscrypt-proxy/nitrux-dnscrypt-proxy.toml -syslog\"\n")
+
+    def root(self, toml=TOML, conf=CONF, init=INIT):
+        r = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, r)
+        for rel, text, mode in ((pinned("DNSCRYPT_TOML"), toml, 0o644), (pinned("DNSCRYPT_DNSMASQ"), conf, 0o640),
+                                ("etc/init.d/dnscrypt-proxy", init, 0o755)):
+            if text is None:
+                continue
+            f = r / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(text)
+            os.chmod(f, mode)
+        return r
+
+    def files(self, r):
+        return [(r / pinned(n)).read_text() if (r / pinned(n)).exists() else None
+                for n in ("DNSCRYPT_TOML", "DNSCRYPT_DNSMASQ")]
+
+    def test_moves_both(self):
+        port = pinned("DNSCRYPT_PORT")
+        self.assertNotEqual(port, "5353")
+        r = self.root()
+        toml, conf = r / pinned("DNSCRYPT_TOML"), r / pinned("DNSCRYPT_DNSMASQ")
+        before = [(os.stat(f).st_ino, os.stat(f).st_mode) for f in (toml, conf)]
+        out = self.out(f"dnscrypt_move_port {r}\n")
+        self.assertIn(f"port 5353 moved to {port}", out)
+        self.assertEqual(self.files(r), [
+            self.TOML.replace("listen_addresses = ['127.0.0.1:5353', '[::1]:5353']",
+                              f"listen_addresses = ['127.0.0.1:{port}', '[::1]:{port}']"),
+            self.CONF.replace("#5353\n", f"#{port}\n")])
+        # Rewritten in place: the inode and the mode kept.
+        self.assertEqual([(os.stat(f).st_ino, os.stat(f).st_mode) for f in (toml, conf)], before)
+
+    def test_no_dnscrypt_proxy(self):
+        r = self.root(toml=None)
+        self.assertIn("nothing on port 5353 to move", self.out(f"dnscrypt_move_port {r}\n"))
+        self.assertEqual(self.files(r), [None, self.CONF])
+
+    def test_unexpected_files_change_nothing(self):
+        port = pinned("DNSCRYPT_PORT")
+        cases = {
+            "another config": dict(init=self.INIT.replace("nitrux-dnscrypt-proxy.toml", "dnscrypt-proxy.toml")),
+            "no init script": dict(init=None),
+            "another listen line": dict(toml=self.TOML.replace("'[::1]:5353'", "'[::1]:53'")),
+            "listen line twice": dict(toml=self.TOML + "listen_addresses = ['127.0.0.1:5353', '[::1]:5353']\n"),
+            "one server": dict(conf=self.CONF.replace("server=::1#5353\n", "")),
+            "no drop-in": dict(conf=None),
+            "port in use": dict(conf=self.CONF + f"server=127.0.0.2#{port}\n"),
+            "5353 elsewhere": dict(toml=self.TOML + "fallback = '127.0.0.1:5353'\n"),
+        }
+        for why, kw in cases.items():
+            with self.subTest(why):
+                r = self.root(**kw)
+                before = self.files(r)
+                rc, out, _ = self.sh(f"dnscrypt_move_port {r}\n")
+                self.assertEqual(rc, 1, out)
+                self.assertEqual(self.files(r), before)
+
+    def test_in_the_bootstrap(self):
+        # After avahi-daemon's service, before undebianize; both files are
+        # writes check_writes keeps inside the target.
+        i = CODE.index('dnscrypt_move_port "$T" || die')
+        self.assertLess(CODE.index('in_root rc-update add avahi-daemon default'), i)
+        self.assertLess(i, CODE.index("shellprocess_run 'nx-SP#03rdpkg'"))
+        self.assertIn("$DNSCRYPT_TOML $DNSCRYPT_DNSMASQ", quoted("WRITE_FILES"))
+
+
 class Rehearsal(unittest.TestCase):
     def test_bash_n(self):
         for s in (SCRIPT, QEMU):
@@ -493,6 +579,25 @@ class Rehearsal(unittest.TestCase):
         self.assertIn('cmp -s "$W/adopt-files-2.txt" "$W/adopt-files-nodrive.txt"', nodrive)
         self.assertIn('grep -qE "$(want_family_a)" "$W/luks-record-nodrive.txt"', nodrive)
         self.assertIn("/media/root-ro/etc/backshot1/luks-unlock", nodrive)
+
+    def test_rehearsal_5_fixes(self):
+        # Port 5353 judged at each boot; the diagnostic names its holders.
+        self.assertIn("check \"UDP 5353 is avahi-daemon's alone; dnscrypt-proxy's toml and dnsmasq's drop-in say port "
+                      "$DNSCRYPT_PORT\" mdns_port_ok", QTEXT)
+        ok = function("mdns_port_ok", QTEXT)
+        for s in ("ss -Hulpn 'sport = :5353'", "'\"avahi-daemon\"'", "/$DNSCRYPT_TOML /$DNSCRYPT_DNSMASQ"):
+            self.assertIn(s, ok)
+        diag = function("avahi_diag", QTEXT)
+        for s in ('ss -ulpn "sport = :5353"', 'ss -tlpn "sport = :5353"', "/proc/net/udp /proc/net/udp6", ":14E9",
+                  'socket:[$i]', "$p/cmdline", 'getent hosts "$h.local"', "rc-service dnscrypt-proxy status"):
+            self.assertIn(s, diag)
+        # The wrapper reads the bootstrap's own values.
+        loader = QTEXT[QTEXT.index("for v in DNSCRYPT_TOML"):]
+        loader = loader[:loader.index("done\n") + 5]
+        r = subprocess.run([BASH, "-c", f"set -eu\ndie() {{ exit 9; }}\nHERE={SCRIPT.parent}\n{loader}"
+                            'echo "$DNSCRYPT_TOML $DNSCRYPT_DNSMASQ $DNSCRYPT_PORT"'],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.stdout.split(), [pinned(n) for n in ("DNSCRYPT_TOML", "DNSCRYPT_DNSMASQ", "DNSCRYPT_PORT")])
 
 
 if __name__ == "__main__":

@@ -3905,11 +3905,11 @@ fn timeshift_snapshots_are_told_apart() {
     };
     let ms = [m("/", "@"), m("/home", "@home")];
     assert_eq!(
-        timeshift_snapshot("timeshift-btrfs/snapshots/2026-11-14_10-00-01/@", &ms),
+        timeshift_snapshot("timeshift-btrfs/snapshots/2026-11-14_10-00-01/@", &ms, &[]),
         Some("2026-11-14_10-00-01")
     );
     assert_eq!(
-        timeshift_snapshot("timeshift-btrfs/snapshots/2026-11-14_10-00-01/@home", &ms),
+        timeshift_snapshot("timeshift-btrfs/snapshots/2026-11-14_10-00-01/@home", &ms, &[]),
         Some("2026-11-14_10-00-01")
     );
     for p in [
@@ -3920,16 +3920,16 @@ fn timeshift_snapshots_are_told_apart() {
         "@/timeshift-btrfs/snapshots/X/@",
         "@snapshots/1/snapshot",
     ] {
-        assert_eq!(timeshift_snapshot(p, &ms), None, "{p}");
+        assert_eq!(timeshift_snapshot(p, &ms, &[]), None, "{p}");
     }
     // Mounted, or in the backup through a mount of the top level: not left out.
     let p = "timeshift-btrfs/snapshots/X/@";
     assert_eq!(
-        timeshift_snapshot(p, &[m("/", "@"), m("/mnt/old", p)]),
+        timeshift_snapshot(p, &[m("/", "@"), m("/mnt/old", p)], &[]),
         None
     );
     assert_eq!(
-        timeshift_snapshot(p, &[m("/", "@"), m("/mnt/top", "")]),
+        timeshift_snapshot(p, &[m("/", "@"), m("/mnt/top", "")], &[]),
         None
     );
 }
@@ -11072,4 +11072,243 @@ fn a_gap_in_btrfs_devids_is_made_or_said() {
         "devid 3 is made as 2 without a word: {:?}\n{f}",
         b.notes
     );
+}
+
+/// cmds-1, the members md_create_counts_a_hot_spare leaves out: a RAID5
+/// write journal (sysfs slot `journal`) is given with --write-journal, not
+/// counted as a raid or spare device, and is assembled with the rest; a
+/// member the kernel marked faulty and took out of its slot (slot `none`)
+/// is left out of both, with a note.
+#[test]
+fn md_create_gives_a_journal_and_leaves_out_a_faulty_member() {
+    let mut v = corpus_value("ubuntu26-raid");
+    add_disk_like(&mut v, "vdd", "vde");
+    add_disk_like(&mut v, "vdd", "vdf");
+    let md = at_mut(&mut v, &["storage", "md_arrays", "0"]);
+    let slaves = at_mut(md, &["slaves"]).as_array_mut().unwrap();
+    slaves.push("vde2".into());
+    slaves.push("vdf2".into());
+    *at_mut(md, &["md", "level"]) = "raid5".into();
+    *at_mut(md, &["md", "layout"]) = "2".into();
+    let members = at_mut(md, &["md", "members"]).as_array_mut().unwrap();
+    members.push(
+        crate::json::parse(r#"{"device": "vde2", "slot": "journal", "state": "journal"}"#).unwrap(),
+    );
+    members.push(
+        crate::json::parse(r#"{"device": "vdf2", "slot": "none", "state": "faulty"}"#).unwrap(),
+    );
+    let b = zfsmirror_built(
+        &v.compact(),
+        &[
+            ("vda", "vda"),
+            ("vdb", "vdb"),
+            ("vdc", "vdc"),
+            ("vdd", "vdd"),
+            ("vde", "vde"),
+            ("vdf", "vdf"),
+        ],
+    );
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let a = &b
+        .stage(Stage::Assemble)
+        .iter()
+        .find(|c| {
+            c.argv
+                .starts_with(&["mdadm".to_string(), "--create".to_string()])
+        })
+        .expect("an mdadm --create")
+        .argv;
+    assert!(a.contains(&"--raid-devices=4".to_string()), "{a:?}");
+    assert!(a.contains(&"--write-journal=/dev/vde2".to_string()), "{a:?}");
+    assert!(!a.iter().any(|x| x.starts_with("--spare-devices")), "{a:?}");
+    let devices: Vec<&String> = a[3..].iter().filter(|x| !x.starts_with("--")).collect();
+    assert_eq!(
+        devices,
+        ["/dev/vda2", "/dev/vdb2", "/dev/vdc2", "/dev/vdd2"],
+        "{a:?}"
+    );
+    assert!(!a.iter().any(|x| x.contains("vdf2")), "{a:?}");
+    assert!(
+        b.notes
+            .iter()
+            .any(|n| n.contains("vdf2") && n.contains("faulty")),
+        "{:?}",
+        b.notes
+    );
+    // open assembles the journal with the members, not the faulty one.
+    let all = text(b.stage(Stage::Open));
+    let assemble = all
+        .lines()
+        .find(|l| l.contains("mdadm --assemble"))
+        .expect("open's mdadm --assemble");
+    assert!(assemble.contains("/dev/vde2"), "{assemble}");
+    assert!(!assemble.contains("/dev/vdf2"), "{assemble}");
+}
+
+/// cmds-2: the single disk after a mirror is a `zpool add -f` right after
+/// the create, by the pool's name here; under the source's ashift (the
+/// pool's own property 0, the labels' 12) both run inside the one script
+/// that sets zfs_vdev_min_auto_ashift, so that the added vdev gets it too.
+/// A disk before the mirror needs no add.
+#[test]
+fn a_disk_after_a_mirror_is_added_after_the_create() {
+    let disk = |d: &str| {
+        format!(r#""/dev/{d}3": {{"name": "/dev/{d}3", "vdev_type": "disk", "path": "/dev/{d}3"}}"#)
+    };
+    let mirror = format!(
+        r#""mirror-0": {{"name": "mirror-0", "vdev_type": "mirror", "vdevs": {{{}, {}}}}}"#,
+        disk("vda"),
+        disk("vdb")
+    );
+    let build = |root: String, auto_ashift: bool| {
+        let mut v = corpus_value("proxmox9-mirror");
+        add_disk_like(&mut v, "vdb", "vdc");
+        let pool = at_mut(&mut v, &["storage", "zfs", "tools", "imported_pools", "0"]);
+        *at_mut(pool, &["vdevs", "vdevs", "rpool", "vdevs"]) =
+            crate::json::parse(&format!("{{{root}}}")).unwrap();
+        if auto_ashift {
+            if let Value::Obj(o) = at_mut(pool, &["local_properties"]) {
+                o.retain(|(k, _)| k != "ashift");
+            }
+            *at_mut(pool, &["properties", "ashift"]) = "0".into();
+        }
+        let b = zfsmirror_built(&v.compact(), &[("vda", "vda"), ("vdb", "vdb"), ("vdc", "vdc")]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        b
+    };
+    // Plain: the create, then the add.
+    let b = build(format!("{mirror}, {}", disk("vdc")), false);
+    let a = b.stage(Stage::Assemble);
+    let create = a
+        .iter()
+        .position(|c| c.argv.starts_with(&["zpool".to_string(), "create".into()]))
+        .expect("zpool create");
+    assert!(a[create].argv.ends_with(&["rpool".into(), "mirror".into(), "/dev/vda3".into(), "/dev/vdb3".into()]), "{:?}", a[create].argv);
+    assert_eq!(a[create + 1].argv, ["zpool", "add", "-f", "rpool", "/dev/vdc3"]);
+    // Under the labels' ashift: both in the script.
+    let b = build(format!("{mirror}, {}", disk("vdc")), true);
+    let script = text(b.stage(Stage::Assemble));
+    let line = script
+        .lines()
+        .find(|l| l.contains("zfs_vdev_min_auto_ashift"))
+        .expect("the ashift script");
+    assert!(
+        line.contains("mirror /dev/vda3 /dev/vdb3 && zpool add -f rpool /dev/vdc3; s=$?"),
+        "{line}"
+    );
+    // The disk first: one create, no add.
+    let b = build(format!("{}, {mirror}", disk("vdc")), false);
+    assert!(
+        !b.stage(Stage::Assemble)
+            .iter()
+            .any(|c| c.argv.starts_with(&["zpool".to_string(), "add".into()])),
+        "{}",
+        text(b.stage(Stage::Assemble))
+    );
+}
+
+/// cmds-3: a bigalloc ext4's mke2fs gets its cluster size (-C), and -g and
+/// -E resize= in clusters a group, as mke2fs counts them (a 512 MiB ext4
+/// made with -C 16384: 131072 blocks a group, 32768 clusters, 15 reserved
+/// GDT blocks, which resize=33554432 gives back).  Without bigalloc the
+/// words are as before.
+#[test]
+fn bigalloc_ext4_is_made_with_its_cluster_size() {
+    let c = crate::json::parse(
+        r#"{"type": "ext4", "block_size": 4096, "cluster_size": 16384, "blocks": 131072, "blocks_per_group": 131072, "reserved_gdt_blocks": 15, "descriptor_size": 64, "inodes": 32768, "features": ["has_journal", "resize_inode", "extent", "64bit", "flex_bg", "bigalloc"]}"#,
+    )
+    .unwrap();
+    assert_eq!(ext_cluster_ratio(&c), 4);
+    assert_eq!(ext_bigalloc_problem(&c), None);
+    assert_eq!(resize_for(&c), Some(33_554_432));
+    let a = mke2fs("/dev/x", &c).join(" ");
+    assert!(a.contains(" -C 16384 "), "{a}");
+    assert!(a.contains(" -g 32768 "), "{a}");
+    assert!(a.contains("resize=33554432"), "{a}");
+    // No bigalloc: no -C, -g in blocks, though a cluster_size is there.
+    let plain = crate::json::parse(
+        r#"{"type": "ext4", "block_size": 4096, "cluster_size": 16384, "blocks": 131072, "blocks_per_group": 32768, "features": ["extent"]}"#,
+    )
+    .unwrap();
+    assert_eq!(ext_cluster_ratio(&plain), 1);
+    let a = mke2fs("/dev/x", &plain).join(" ");
+    assert!(!a.contains(" -C "), "{a}");
+    assert!(a.contains(" -g 32768 "), "{a}");
+    assert_eq!(ext_bigalloc_problem(&plain), None);
+    // bigalloc without the cluster size, or with one that isn't whole
+    // blocks: refused in the plan, not left to mke2fs after partitioning.
+    for bad in [
+        r#"{"type": "ext4", "block_size": 4096, "blocks_per_group": 131072, "features": ["bigalloc"]}"#,
+        r#"{"type": "ext4", "block_size": 4096, "cluster_size": 2048, "blocks_per_group": 131072, "features": ["bigalloc"]}"#,
+        r#"{"type": "ext4", "block_size": 4096, "cluster_size": 16384, "blocks_per_group": 131070, "features": ["bigalloc"]}"#,
+    ] {
+        let c = crate::json::parse(bad).unwrap();
+        assert!(ext_bigalloc_problem(&c).is_some(), "{bad}");
+    }
+}
+
+/// cmds-3: format's read-back holds a bigalloc ext4 to its cluster size.
+#[test]
+fn readback_holds_an_ext4_to_its_cluster_size() {
+    let want = crate::json::parse(
+        r#"{"type": "ext4", "uuid": "e4e4e4e4-0000-4000-8000-000000000004", "block_size": 4096, "cluster_size": 16384, "features": ["bigalloc"]}"#,
+    )
+    .unwrap();
+    let got = crate::json::parse(
+        r#"{"type": "ext4", "uuid": "e4e4e4e4-0000-4000-8000-000000000004", "block_size": 4096, "cluster_size": 65536, "features": ["bigalloc"]}"#,
+    )
+    .unwrap();
+    let d = crate::load::readback::differences("/dev/vdb1", &want, &got);
+    assert!(
+        d.iter().any(|x| x.contains("cluster_size") && x.contains("16384")),
+        "{d:?}"
+    );
+    assert!(crate::load::readback::differences("/dev/vdb1", &want, &want).is_empty());
+}
+
+/// Audit meta-1, the glob file itself: an ext4 mounted below the alias
+/// /home is let through again right after `!/home/**`, and since that is
+/// a glob without `!`, the file starts with `**` (else it would let
+/// through nothing else); with nothing below the alias the file is as it
+/// was, all exclusions.
+#[test]
+fn a_mount_below_an_alias_is_let_through_after_it() {
+    let fs = "b7b7b7b7-0000-4000-8000-000000000003";
+    let top_level_root = sample::bios_mbr()
+        .replace(
+            r#""subvolumes": [{"id": 256, "top_level": 5, "path": "<FS_TREE>/@rootfs", "readonly": false, "properties": {"compression": "zstd"}}],"#,
+            r#""subvolumes": [{"id": 256, "top_level": 5, "path": "<FS_TREE>/home", "readonly": false}],"#,
+        )
+        .replace(
+            &format!(r#"{{"spec": "UUID={fs}", "file": "/", "type": "btrfs", "options": "defaults,subvol=@rootfs", "freq": 0, "passno": 0, "resolves_to": "vda3"}},"#),
+            &format!(
+                r#"{{"spec": "UUID={fs}", "file": "/", "type": "btrfs", "options": "defaults", "freq": 0, "passno": 0, "resolves_to": "vda3"}},
+                   {{"spec": "UUID={fs}", "file": "/mnt/oldhome", "type": "btrfs", "options": "subvol=home", "freq": 0, "passno": 0, "resolves_to": "vda3"}},"#
+            ),
+        );
+    let glob_lines = |j: &str| -> Vec<String> {
+        let b = built_from(j, &["--repo", "/srv/repo", "--password-file", "/run/pw"]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let w = b
+            .stage(Stage::Restore)
+            .iter()
+            .find_map(|c| {
+                c.write
+                    .as_ref()
+                    .and(c.stdin.as_ref())
+                    .filter(|s| s.contains("!/home/**"))
+                    .cloned()
+            })
+            .expect("the glob file");
+        w.lines().map(str::to_string).collect()
+    };
+    let plain = glob_lines(&top_level_root);
+    assert!(plain.iter().all(|g| g.starts_with('!')), "{plain:?}");
+    let below = glob_lines(&top_level_root.replace(
+        r#""file": "/boot", "type": "ext4""#,
+        r#""file": "/home/data", "type": "ext4""#,
+    ));
+    assert_eq!(below[0], "**", "{below:?}");
+    let at = below.iter().position(|g| g == "!/home/**").unwrap();
+    assert_eq!(below[at + 1..at + 3], ["/home/data/**", "/home/data"], "{below:?}");
 }

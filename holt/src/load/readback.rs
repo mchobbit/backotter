@@ -79,9 +79,11 @@ fn comparable(ty: &str, f: &str) -> bool {
     }
 }
 
-/// The fields that hold each type's block size (and FAT's FAT size).
+/// The fields that hold each type's block size (and FAT's FAT size, ext's
+/// bigalloc cluster size).
 fn geometry(ty: &str) -> &'static [&'static str] {
     match ty {
+        "ext2" | "ext3" | "ext4" => &["block_size", "cluster_size"],
         "btrfs" => &["sector_size"],
         "vfat" | "msdos" => &["fat_bits", "bytes_per_sector", "sectors_per_cluster"],
         "swap" => &["page_size"],

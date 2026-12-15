@@ -215,6 +215,9 @@ pub struct Change {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Reformat {
     pub changes: Vec<Change>,
+    /// Every mount point the backup read (`shared::backup_mount_points`):
+    /// one below an alias is let through again (`restore_globs`).
+    pub mount_points: Vec<String>,
     pub problems: Problems,
     pub notes: Notes,
 }
@@ -876,6 +879,7 @@ fn fold_mounts(
 fn classify_subvolumes(
     fs: &Value,
     mounts: &[Mount],
+    others: &[String],
     mounted_subs: &[String],
 ) -> (Vec<String>, Vec<String>, Vec<(String, String)>) {
     let all: Vec<(String, Option<String>, Option<String>)> = arr(fs, &["subvolumes"])
@@ -896,7 +900,7 @@ fn classify_subvolumes(
         if mounted_subs.contains(p) {
             continue;
         }
-        let Some(b) = shared::backup_path(mounts, p) else {
+        let Some(b) = shared::backup_path(mounts, others, p) else {
             unmounted.push(p.clone());
             continue;
         };
@@ -1042,9 +1046,13 @@ fn one_change(
     // a mount (the backup holds them there), and those it doesn't hold.
     // A snapshot below a mount is left out of the restore, as is a
     // mounted subvolume seen again below another mount (shared.rs).
-    let (unmounted, nested, snapshots) = classify_subvolumes(&n.fs, &mounts, &mounted_subs);
+    // Another filesystem mounted at or above a path covers it: the backup
+    // holds that one's files there (audit meta-1).
+    let others = shared::backup_mount_points(v);
+    let (unmounted, nested, snapshots) =
+        classify_subvolumes(&n.fs, &mounts, &others, &mounted_subs);
     let aliases = if n.from == "btrfs" {
-        shared::aliases(&mounts)
+        shared::aliases(&mounts, &others)
     } else {
         Vec::new()
     };
@@ -1227,6 +1235,7 @@ pub fn work_out(v: &Value, reformats: &[(String, String)]) -> Reformat {
     if reformats.is_empty() {
         return r;
     }
+    r.mount_points = shared::backup_mount_points(v);
     if let Some(p) = layout_refusal(v) {
         r.problems.push(p);
         return r;
@@ -1251,11 +1260,13 @@ impl Reformat {
         // (`[`, `]`, `*`, `?`, `{`, `}`, `\`) aren't parsed as wildcards.
         let mut g = Vec::new();
         for c in &self.changes {
-            g.extend(
-                c.aliases
-                    .iter()
-                    .map(|a| format!("!{}/**", shared::glob_literal(a))),
-            );
+            // A mount point below an alias, let through again after it
+            // (`shared::alias_globs`): the restore stage puts `**` first.
+            let mut mps: Vec<String> = self.mount_points.clone();
+            mps.extend(std::iter::once(&c.mount).chain(&c.folded).cloned());
+            mps.sort();
+            mps.dedup();
+            g.extend(c.aliases.iter().flat_map(|a| shared::alias_globs(a, &mps)));
             g.extend(
                 c.snapshots
                     .iter()
@@ -1644,6 +1655,49 @@ mod tests {
         );
         let edited_twice = apply(edited.clone(), &Reformat::default());
         assert_eq!(one(&edited_twice, &[("/", "xfs")]).0, "edited");
+    }
+
+    /// Audit meta-1, by --reformat's route: with the top level at /, @home
+    /// shows again at /@home, an alias left out; but where another
+    /// filesystem (the ESP here) was mounted at /@home the backup holds its
+    /// files there, so it is no alias, and one mounted below it (at
+    /// /@home/efi) is let through again after the alias's exclusion.
+    #[test]
+    fn another_filesystem_on_or_below_an_alias_is_restored() {
+        let top = eos()
+            .compact()
+            .replace("subvol=/@,noatime", "noatime");
+        let globs = |text: &str| {
+            let r = work_out(&crate::json::parse(text).unwrap(), &re(&[("/", "ext4")]));
+            assert!(r.problems.is_empty(), "{:?}", r.problems);
+            (r.changes[0].aliases.clone(), r.restore_globs())
+        };
+        let (aliases, g) = globs(&top);
+        assert!(aliases.contains(&"/@home".to_string()), "{aliases:?}");
+        assert!(g.contains(&"!/@home/**".to_string()), "{g:?}");
+        assert!(g.iter().all(|x| x.starts_with('!')), "{g:?}");
+
+        let (aliases, g) = globs(&top.replace(r#""file":"/efi""#, r#""file":"/@home""#));
+        assert!(!aliases.contains(&"/@home".to_string()), "{aliases:?}");
+        assert!(!g.iter().any(|x| x.starts_with("!/@home")), "{g:?}");
+
+        let (aliases, g) = globs(&top.replace(r#""file":"/efi""#, r#""file":"/@home/efi""#));
+        assert!(aliases.contains(&"/@home".to_string()), "{aliases:?}");
+        let at = g.iter().position(|x| x == "!/@home/**").expect("the alias's exclusion");
+        assert_eq!(g[at + 1..at + 3], ["/@home/efi/**", "/@home/efi"], "{g:?}");
+        // The restore stage puts ** first for these.
+        let v = apply(
+            crate::json::parse(&top.replace(r#""file":"/efi""#, r#""file":"/@home/efi""#)).unwrap(),
+            &work_out(
+                &crate::json::parse(&top.replace(r#""file":"/efi""#, r#""file":"/@home/efi""#)).unwrap(),
+                &re(&[("/", "ext4")]),
+            ),
+        );
+        assert!(
+            v.at(&["load_reformat", "restore_globs"])
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("/@home/efi/**")))
+        );
     }
 
     /// openSUSE's layout: the root is snapper's snapshot 1, seen again

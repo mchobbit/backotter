@@ -639,7 +639,11 @@ impl Names<'_> {
 /// top level, mounted nowhere and in no backup path (shared.rs), so the
 /// backup has none of it.  Its NAME (Timeshift's date), or None.  Made, it
 /// would be an empty restore point: restoring it would empty `/`.
-fn timeshift_snapshot<'a>(path: &'a str, mounts: &[crate::load::shared::Mount]) -> Option<&'a str> {
+fn timeshift_snapshot<'a>(
+    path: &'a str,
+    mounts: &[crate::load::shared::Mount],
+    others: &[String],
+) -> Option<&'a str> {
     let (name, sub) = path
         .strip_prefix("timeshift-btrfs/snapshots/")?
         .split_once('/')?;
@@ -647,7 +651,7 @@ fn timeshift_snapshot<'a>(path: &'a str, mounts: &[crate::load::shared::Mount]) 
         return None;
     }
     let mounted = mounts.iter().any(|m| m.subvol == path);
-    (!mounted && crate::load::shared::backup_path(mounts, path).is_none()).then_some(name)
+    (!mounted && crate::load::shared::backup_path(mounts, others, path).is_none()).then_some(name)
 }
 
 pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
@@ -1866,26 +1870,45 @@ pub fn md_layout_name(level: &str, n: u64) -> Option<String> {
     }
 }
 
-/// The devices a pool's vdev tree names, and its `zpool create` vdev words.
+/// The devices a pool's vdev tree names, and its vdev words: the first
+/// run for `zpool create`, each later one for a `zpool add` after it.  A
+/// single disk that follows a mirror or raidz (`zpool add -f` onto such a
+/// pool) starts a new run: zpool reads a bare path after `mirror a b` as a
+/// third member of that mirror (audit cmds-2), so the source's vdevs, in
+/// its order, need the add.
 fn vdev_words(
     names: &Names<'_>,
     tree: &Value,
     class: &str,
-    words: &mut Vec<String>,
+    runs: &mut Vec<Vec<String>>,
     leaves: &mut Vec<String>,
     problems: &mut Vec<String>,
 ) {
     let Some(kids) = tree.as_object() else { return };
+    if runs.is_empty() {
+        runs.push(Vec::new());
+    }
     let mut first = true;
+    let mut after_group = false;
     for (name, v) in kids {
         let ty = v.get("vdev_type").and_then(Value::as_str).unwrap_or("disk");
         if first && !class.is_empty() {
-            words.push(class.to_string());
+            runs.last_mut().unwrap().push(class.to_string());
         }
         first = false;
+        if after_group && matches!(ty, "disk" | "file") {
+            runs.push(if class.is_empty() {
+                Vec::new()
+            } else {
+                vec![class.to_string()]
+            });
+            after_group = false;
+        }
+        let words = runs.last_mut().unwrap();
         match ty {
             "disk" | "file" => leaf(names, v, name, words, leaves, problems),
             "mirror" | "raidz" | "replacing" | "spare" => {
+                after_group = true;
                 let word = name.split('-').next().unwrap_or(ty);
                 words.push(if word == "raidz" {
                     "raidz1".to_string()
@@ -3030,7 +3053,16 @@ impl Builder<'_> {
         let level = s(&md, "level").unwrap_or_default();
         let n = num(&md, "raid_disks").unwrap_or(0) as usize;
         let mut slots: Vec<String> = vec!["missing".into(); n];
+        // Members outside the array's slots (sysfs slot `none` or
+        // `journal`): hot spares, counted with --spare-devices, and the
+        // RAID4/5/6 write journal, given with --write-journal; mdadm
+        // refuses more devices than --raid-devices without them.  A member
+        // the kernel had marked faulty and taken out of its slot is left
+        // out, with a note: it held nothing of the array's.
+        let mut spares: Vec<String> = Vec::new();
+        let mut journals: Vec<String> = Vec::new();
         let mut first_member = None;
+        let mut first_active = None;
         // (source device, node here) of each member, for open.
         let mut members: Vec<(String, String)> = Vec::new();
         for m in md
@@ -3040,15 +3072,39 @@ impl Builder<'_> {
             .flatten()
         {
             let dev = s(m, "device").unwrap_or_default();
-            first_member.get_or_insert(dev.clone());
             let node = self.names.dev(&dev).unwrap_or_else(|| format!("<{dev}>"));
-            members.push((dev.clone(), node.clone()));
-            match s(m, "slot").and_then(|x| x.parse::<usize>().ok()) {
-                Some(i) if i < n => slots[i] = node,
-                _ => slots.push(node), // a spare
+            let slot = s(m, "slot").unwrap_or_default();
+            let state = s(m, "state").unwrap_or_default();
+            let has = |w: &str| state.split(',').any(|x| x.trim() == w);
+            match slot.parse::<usize>().ok() {
+                Some(i) if i < n => {
+                    first_active.get_or_insert(dev.clone());
+                    slots[i] = node.clone();
+                }
+                _ if slot == "journal" || has("journal") => journals.push(node.clone()),
+                _ if has("faulty") => {
+                    self.notes.push(format!(
+                        "md array {name}: its member {dev} was marked faulty and out of the array (slot {}): it is left out, as the source's array ran without it; {node} gets only its partition",
+                        if slot.is_empty() { "not recorded" } else { slot.as_str() }
+                    ));
+                    continue;
+                }
+                _ => spares.push(node.clone()), // a hot spare
             }
+            first_member.get_or_insert(dev.clone());
+            members.push((dev, node));
         }
-        let sb = first_member
+        if journals.len() > 1 {
+            self.problems.push(format!(
+                "md array {name}: the dump gives it {} write journals ({}); md takes one",
+                journals.len(),
+                journals.join(", ")
+            ));
+        }
+        // The superblock's figures (version, data offset, bitmap) from a
+        // member in a slot: a spare's or journal's may differ.
+        let sb = first_active
+            .or(first_member)
             .and_then(|m| self.layout.content(&m).cloned())
             .unwrap_or(Value::Null);
         let meta = s(&md, "metadata_version")
@@ -3064,6 +3120,12 @@ impl Builder<'_> {
             format!("--level={level}"),
             format!("--raid-devices={n}"),
         ];
+        if !spares.is_empty() {
+            a.push(format!("--spare-devices={}", spares.len()));
+        }
+        if let Some(j) = journals.first() {
+            a.push(format!("--write-journal={j}"));
+        }
         if let Some(c) = num(&md, "chunk_size").filter(|&c| c > 0 && level != "raid1") {
             a.push(format!("--chunk={}K", c / 1024));
         }
@@ -3098,6 +3160,7 @@ impl Builder<'_> {
             if bitmap { "internal" } else { "none" }
         ));
         a.extend(slots);
+        a.extend(spares);
         out.push(Cmd {
             argv: a,
             why: Some(format!("md array {name} ({level})")),
@@ -4102,18 +4165,32 @@ impl Builder<'_> {
         a.push("-R".into());
         a.push(self.opts.target.clone());
         a.push(name.clone());
-        a.extend(words);
+        let mut runs = words.into_iter();
+        a.extend(runs.next().unwrap_or_default());
+        // A single disk after a mirror or raidz (vdev_words): added after
+        // the create, in the source's order, -f as zpool create's (zpool
+        // add refuses a mismatched replication level without it).
+        let adds: Vec<Vec<String>> = runs
+            .map(|r| {
+                let mut add = vec!["zpool".to_string(), "add".into(), "-f".into(), here.clone()];
+                add.extend(r);
+                add
+            })
+            .collect();
         let why = match legacy {
             Some(v) => format!("ZFS pool {name}, at the source's version {v} (no feature flags)"),
             None => format!("ZFS pool {name}, with the source's feature flags only"),
         };
+        let add_why = format!(
+            "ZFS pool {name}: a single-disk vdev after a mirror or raidz, as the source's (in zpool create it would join that group)"
+        );
         match min_ashift {
             Some(n) => {
-                let create = a
-                    .iter()
-                    .map(|w| shell_quote(w))
+                let create = std::iter::once(&a)
+                    .chain(&adds)
+                    .map(|c| c.iter().map(|w| shell_quote(w)).collect::<Vec<_>>().join(" "))
                     .collect::<Vec<_>>()
-                    .join(" ");
+                    .join(" && ");
                 let p = "/sys/module/zfs/parameters/zfs_vdev_min_auto_ashift";
                 let script = if self.fam == Some(crate::other::Family::FreeBsd) {
                     format!(
@@ -4124,16 +4201,26 @@ impl Builder<'_> {
                         "old=$(cat {p}); echo {n} > {p}; {create}; s=$?; echo $old > {p}; exit $s"
                     )
                 };
+                let added = if adds.is_empty() { String::new() } else { format!("; {add_why}") };
                 out.push(
                     Cmd::new(&["sh", "-c", &script])
-                        .why(format!("{why}; its vdevs' ashift {n}, as the source's")),
+                        .why(format!("{why}; its vdevs' ashift {n}, as the source's{added}")),
                 );
             }
-            None => out.push(Cmd {
-                argv: a,
-                why: Some(why),
-                ..Cmd::default()
-            }),
+            None => {
+                out.push(Cmd {
+                    argv: a,
+                    why: Some(why),
+                    ..Cmd::default()
+                });
+                for add in adds {
+                    out.push(Cmd {
+                        argv: add,
+                        why: Some(add_why.clone()),
+                        ..Cmd::default()
+                    });
+                }
+            }
         }
         let guid = self
             .layout
@@ -4497,6 +4584,8 @@ pub(crate) fn resize_for(c: &Value) -> Option<u64> {
         num(c, "blocks")?,
         num(c, "blocks_per_group")?,
     );
+    // mke2fs works it out from its -g, which with bigalloc counts clusters.
+    let bpg = bpg / ext_cluster_ratio(c);
     let desc = num(c, "descriptor_size").filter(|&d| d >= 32).unwrap_or(32);
     let gdpb = bs / desc;
     if r == 0 || gdpb == 0 || bpg == 0 {
@@ -4504,6 +4593,49 @@ pub(crate) fn resize_for(c: &Value) -> Option<u64> {
     }
     let d = n.div_ceil(bpg).div_ceil(gdpb);
     d.checked_add(r)?.checked_mul(gdpb)?.checked_mul(bpg)
+}
+
+/// Blocks a cluster of the ext content C: its cluster size over its block
+/// size with bigalloc (each a power of two, the cluster no smaller), else 1.
+/// A bigalloc dump without both is refused by the plan (`ext_bigalloc_problem`).
+pub(crate) fn ext_cluster_ratio(c: &Value) -> u64 {
+    let bigalloc = c
+        .get("features")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("bigalloc")));
+    match (num(c, "cluster_size"), num(c, "block_size")) {
+        (Some(cs), Some(bs)) if bigalloc && bs > 0 && cs >= bs && cs % bs == 0 => cs / bs,
+        _ => 1,
+    }
+}
+
+/// Why load can't make the bigalloc ext content C again: mke2fs needs its
+/// cluster size (-C), and -g in clusters, which the dump gives only as its
+/// cluster and block sizes.  None for one it can make, and for no bigalloc.
+pub(crate) fn ext_bigalloc_problem(c: &Value) -> Option<String> {
+    let bigalloc = c
+        .get("features")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("bigalloc")));
+    if !bigalloc {
+        return None;
+    }
+    match (num(c, "cluster_size"), num(c, "block_size")) {
+        (Some(cs), Some(bs)) if bs > 0 && cs >= bs && cs % bs == 0 => {
+            let ratio = cs / bs;
+            match num(c, "blocks_per_group") {
+                Some(g) if g % ratio != 0 => Some(format!(
+                    "its bigalloc ext's {g} blocks a group aren't a whole number of its {cs}-byte clusters"
+                )),
+                _ => None,
+            }
+        }
+        (cs, bs) => Some(format!(
+            "its ext has bigalloc, but the dump gives its cluster size as {} and its block size as {}: mke2fs needs both (-C, and -g in clusters)",
+            cs.map_or_else(|| "nothing".to_string(), |x| x.to_string()),
+            bs.map_or_else(|| "nothing".to_string(), |x| x.to_string())
+        )),
+    }
 }
 
 pub fn mke2fs(dev: &str, c: &Value) -> Vec<String> {
@@ -4541,8 +4673,16 @@ pub fn mke2fs(dev: &str, c: &Value) -> Vec<String> {
     if let Some(n) = num(c, "inodes") {
         a.extend(["-N".into(), n.to_string()]);
     }
+    // bigalloc: the cluster size, and -g in clusters a group, not blocks
+    // (layload.md, "Feature sets"); mke2fs refuses the blocks' count.
+    let ratio = ext_cluster_ratio(c);
+    if feats.iter().any(|f| f == "bigalloc") {
+        if let Some(cs) = num(c, "cluster_size") {
+            a.extend(["-C".into(), cs.to_string()]);
+        }
+    }
     if let Some(g) = num(c, "blocks_per_group") {
-        a.extend(["-g".into(), g.to_string()]);
+        a.extend(["-g".into(), (g / ratio).to_string()]);
     }
     if let Some(g) = num(c, "flex_bg_size") {
         a.extend(["-G".into(), g.to_string()]);
@@ -5303,6 +5443,9 @@ impl Builder<'_> {
             }
             match ty.as_str() {
                 "ext2" | "ext3" | "ext4" => {
+                    if let Some(p) = ext_bigalloc_problem(&c) {
+                        self.problems.push(format!("{src}: {p}"));
+                    }
                     out.push(Cmd {
                         argv: mke2fs(&dev, &c),
                         why: Some(why),
@@ -6123,6 +6266,10 @@ impl Builder<'_> {
             return;
         }
         let share = !self.opts.btrfs_copy;
+        // Every mount point the backup read: one of another filesystem at
+        // or above a path where a subvolume would show again means the
+        // backup holds that filesystem's files there, not an alias's.
+        let others = crate::load::shared::backup_mount_points(&self.layout.v);
         for fs in self.layout.arr(&["storage", "btrfs"]).to_vec() {
             let Some(uuid) = s(&fs, "uuid") else { continue };
             let strip = |p: &str| {
@@ -6230,7 +6377,8 @@ impl Builder<'_> {
             let ts: Vec<(String, String)> = subs
                 .iter()
                 .filter_map(|x| {
-                    timeshift_snapshot(&x.path, &mounts).map(|n| (x.path.clone(), n.to_string()))
+                    timeshift_snapshot(&x.path, &mounts, &others)
+                        .map(|n| (x.path.clone(), n.to_string()))
                 })
                 .collect();
             if !ts.is_empty() {
@@ -6252,7 +6400,7 @@ impl Builder<'_> {
                 self.timeshift
                     .insert(uuid.clone(), ts.into_iter().map(|(p, _)| p).collect());
             }
-            let mut plan = crate::load::shared::plan(&subs, &mounts);
+            let mut plan = crate::load::shared::plan_among(&subs, &mounts, &others);
             if share {
                 self.notes
                     .extend(plan.notes.iter().map(|n| format!("btrfs {uuid}: {n}")));
@@ -7170,6 +7318,15 @@ impl Builder<'_> {
             .flat_map(|p| p.alias_mount_point_globs(&mount_points))
             .collect();
         let alias_mps_any = !alias_mps.is_empty();
+        // Mount points below an alias let through again (Plan::globs), and
+        // --reformat's likewise: positive globs too (audit meta-1).
+        let mounts_let_through = self.btrfs.values().any(super::shared::Plan::lets_through)
+            || self
+                .layout
+                .arr(&["load_reformat", "restore_globs"])
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|g| !g.starts_with('!'));
         globs.extend(alias_mps);
         let pool_globs = self.left_out_pool_globs();
         let reformat_globs: Vec<String> = self
@@ -7244,7 +7401,7 @@ impl Builder<'_> {
         globs.splice(0..0, be_globs);
         // A glob without `!` lets only what some glob lets through: `**`
         // first, once (illumos' BE globs may have it already).
-        if alias_mps_any && globs.first().is_none_or(|g| g != "**") {
+        if (alias_mps_any || mounts_let_through) && globs.first().is_none_or(|g| g != "**") {
             globs.insert(0, "**".into());
         }
         let aliases = self.btrfs.values().any(|p| !p.aliases.is_empty());
@@ -7352,7 +7509,12 @@ impl Builder<'_> {
                 } else {
                     "left out of the restore: btrfs subvolumes mounted elsewhere, seen again (aliases), and the contents of the shared snapshots, made after it"
                 };
-                format!("{base}; and {bko_why}")
+                let below = if mounts_let_through {
+                    "; what is mounted below an alias (another filesystem, another subvolume) restored all the same, the backup holding it there"
+                } else {
+                    ""
+                };
+                format!("{base}{below}; and {bko_why}")
             };
             pre.push(
                 Cmd::write_file(&file, globs.iter().map(|g| format!("{g}\n")).collect()).why(why),

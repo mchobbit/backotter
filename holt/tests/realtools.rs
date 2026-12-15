@@ -1897,7 +1897,7 @@ fn load_remakes_a_bigalloc_ext4() {
             Err(e) => wrong.push(format!("cluster {cluster}: {e}")),
             Ok(new) => {
                 let got = probe::content_json(&probe_file(&new));
-                for k in ["cluster_size", "blocks_per_group", "blocks"] {
+                for k in ["cluster_size", "blocks_per_group", "blocks", "reserved_gdt_blocks", "inodes"] {
                     if got.get(k) != want.get(k) {
                         wrong.push(format!(
                             "cluster {cluster}: {k} {:?}, the source's {:?}",

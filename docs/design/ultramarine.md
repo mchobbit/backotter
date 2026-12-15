@@ -9,8 +9,10 @@ image; its runs 1-4 failed on the rehearsal's or the bootstrap's own checks,
 not on the install (Rehearsal, below). bko-holt's `ultramarine 45` row is in
 (2afa61a5), with a scenario test (b2d391a4, 8233846c). HoltTest1 `um1`
 PASSed on Cinqcent on 2026-12-14: fsmeta 0 differences, judge 0 of 819
-fields ("The farm guest (ultramarine45)"). Left of the gate in
-docs/os-branches.md: the user's approval of that comparison. Open:
+fields ("The farm guest (ultramarine45)"); the user approved that restore
+output on 2026-12-15. The gate in docs/os-branches.md is met; left: merging
+origin/main in (a conflict in testvm/test2/classes.json and its golden,
+waiting for the user's word), then the Mac merges. Open:
 bs1-adopt's `no_sleep()` leaves /etc/systemd/sleep.conf.d labelled etc_t,
 not systemd_conf_t (Fourth run); the user decides.
 
@@ -417,7 +419,7 @@ The guest dir holds `ultramarine45.qcow2`, `console-passphrase`,
 `--uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOUMTEST --memory 4096`.
 Unit tests: `Guest` in `test_ultramarine_bootstrap.py`.
 
-**HoltTest1 `um1`: PASS** (Cinqcent, 2026-12-14, bko-holt of d402e1c1,
+**HoltTest1 `um1`: PASS, approved by the user 2026-12-15** (Cinqcent, 2026-12-14, bko-holt of d402e1c1,
 sha256 `ebcc3d5305ad...`, rustic-bko `7098bc27ea65...`). fsmeta: 0
 differences, 13 from the boot stage (the kernel's initramfs, grub.cfg, the
 BLS entries, load's log, and the directories those are in). judge: 0

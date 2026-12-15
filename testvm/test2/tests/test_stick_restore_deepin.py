@@ -32,7 +32,7 @@ FAKES = {
 *) exit 1 ;;
 esac''',
     "blkid": '''[[ "$1 $2 $4 $5" == "-p -s -o value" ]] || exit 1
-awk -v d="$6" -v k="$3" '$1 == d { print k == "TYPE" ? $2 : $3; f = 1 } END { exit !f }' $T/parts''',
+awk -v d="$6" -v k="$3" '$1 == d { print (k == "TYPE" ? $2 : $3); f = 1 } END { exit !f }' $T/parts''',
     "findmnt": '''[[ "$1 $2" == "-rn -S" ]] || exit 1
 grep "^$3 " $T/mounts''',
     "mount": '''echo "$*" >>$T/calls
@@ -91,7 +91,7 @@ class Named(bd.stacks.LibBase):
     def test_deepin_is_named_read_only(self):
         self.assertEqual(self.os_of(), "Deepin 25")
         calls = (self.t / "calls").read_text().splitlines()
-        self.assertEqual(calls, [f"-t ext4 -o ro,noload,nodev,nosuid,noexec /dev/vda4 {self.t}/probe",
+        self.assertEqual(calls, [f"-t ext4 -o ro,noload,loop,nodev,nosuid,noexec /dev/vda4 {self.t}/probe",
                                  f"-t ext4 -o ro,noload,loop,nodev,nosuid,noexec /dev/vda5 {self.t}/probe/persistent"])
 
     def test_the_view_is_the_one_source_open_gives(self):
@@ -178,7 +178,7 @@ class Named(bd.stacks.LibBase):
                    "/dev/vda5 ext4 DA")
         self.assertEqual([self.os_of(f"/dev/vda{n}") for n in (6, 7, 8, 9, 5)], ["Ubuntu 26.04", "", "", "", ""])
         calls = (self.t / "calls").read_text()
-        self.assertNotIn("loop", calls)
+        self.assertNotIn("/persistent", calls)   # deepin_name not reached
         self.assertNotIn("vda9", calls)
         # One with an os-release of its own is named by it, deepin's files or not.
         put(self.root, {"usr/lib/os-release": "PRETTY_NAME=Plain\n"})

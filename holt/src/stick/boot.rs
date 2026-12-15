@@ -21,6 +21,12 @@
 //! file, and only an id of the list, so the file can make a stick boot
 //! nothing that writes a disk.  Linux only: the other platforms' images
 //! have their own loaders and menus.
+//!
+//! A default is written only to a stick whose image reads the file
+//! (`image_reads_boot_env`): an image from before the boot menu has a menu
+//! that never looks at it, and the stick would wait for a key after this
+//! said it boots by itself.  `none` is never refused: removing a file no
+//! menu reads harms nothing.
 
 use super::{DIR, Located, Marker, NotOk, check_identity, locate_linux, not_ok, read_marker};
 use crate::bytes::OffsetSource;
@@ -56,6 +62,15 @@ pub const TIMEOUT_DEFAULT: u32 = 10;
 /// The longest wait taken, in seconds (an hour).  The shortest is 1: the
 /// menu always shows, so a person at the screen can still pick another.
 pub const TIMEOUT_MAX: u32 = 3600;
+
+/// The api feature an image's marker lists in `holt_features` when its
+/// bko-holt has `stick --boot-default` (boot-menu.md's B4).
+pub const BOOT_FEATURE: &str = "stick_boot_default";
+
+/// The stick's own GRUB menu, on the ISO 9660 casper mounted at /cdrom:
+/// the one GRUB shows under BIOS and, through the EFI partition's grub.cfg
+/// that sources it, under UEFI (make-img.sh).
+pub const GRUB_CFG: &str = "/cdrom/boot/grub/grub.cfg";
 
 /// GRUB's environment block: its size and first line (grub-editenv's).
 pub const ENV_BLOCK_BYTES: usize = 1024;
@@ -184,6 +199,51 @@ fn check_partition(sys: &Sys, m: &Marker, loc: &Located) -> Result<(), NotOk> {
     }
 }
 
+/// Whether the image of the stick whose marker is M has a boot menu that
+/// reads `BOOT_ENV`, or why not (the refusal's words).
+///
+/// The signal, in this order:
+///   1. The menu itself, `GRUB_CFG`, when /cdrom has it: it reads the file
+///      when a line runs `load_env` on `backotter/boot.env` (make-img.sh's
+///      `BOOT_ENV_CFG`, since f8bba166).  This is the proof: it is what
+///      GRUB runs, whatever bko-holt the image carries; the marker only
+///      says which bko-holt that is, so it is the second-best word.
+///   2. When /cdrom has no menu: run from RAM (toram), casper's copy in RAM
+///      holds only `casper/*.squashfs` and `.disk/` (rescue-ram.md, R3b),
+///      and bko-holt has no ISO 9660 reader to look on the stick itself.
+///      Then the marker, which `.disk/` keeps: its `holt_features` must
+///      list `BOOT_FEATURE`.  The marker and the menu come from the same
+///      image build, and the feature landed (b02dd483) minutes after the
+///      menu began to read the file, so an image whose bko-holt lists it
+///      has a menu that reads it.  A marker that names no features is from
+///      before both.  Neither the image's version nor its build date says
+///      it as well: a version or date says when, not what the menu holds.
+fn image_reads_boot_env(sys: &Sys, m: &Marker) -> Result<(), String> {
+    let newer = "write a newer image to the stick (docs/design/boot-menu.md)";
+    if let Some(cfg) = sys.read(GRUB_CFG) {
+        let reads = cfg.lines().any(|l| {
+            let l = l.trim_start();
+            l.starts_with("load_env ") && l.contains("/backotter/boot.env")
+        });
+        return if reads {
+            Ok(())
+        } else {
+            Err(format!(
+                "this stick's boot menu ({GRUB_CFG}) doesn't read {BOOT_ENV}: its image is from before the boot menu could start an entry by itself, so the stick would still wait for a key; {newer}"
+            ))
+        };
+    }
+    match &m.holt_features {
+        Some(f) if f.iter().any(|x| x == BOOT_FEATURE) => Ok(()),
+        Some(_) => Err(format!(
+            "this stick's image doesn't list {BOOT_FEATURE} among its bko-holt's features (its marker), so its boot menu is from before it read {BOOT_ENV} and the stick would still wait for a key; {newer}"
+        )),
+        None => Err(format!(
+            "this stick's image is from before images named their bko-holt's features (its marker names none), and so from before its boot menu read {BOOT_ENV}: the stick would still wait for a key; {newer}"
+        )),
+    }
+}
+
 /// What `write_at` did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Done {
@@ -259,8 +319,10 @@ pub const RO_OPTIONS: &str = "ro,nosuid,nodev,noexec";
 /// # Errors
 ///
 /// The refusal: not root (`not_root`, exit 2); the config partition not
-/// found, or not the image's (`config_not_ok`, exit 1); the mount, the
-/// write or the read-back failed (`boot_write_failed`, exit 1).
+/// found, or not the image's (`config_not_ok`, exit 1); a default for a
+/// stick whose image doesn't read boot.env (`boot_env_unread`, exit 1,
+/// nothing mounted); the mount, the write or the read-back failed
+/// (`boot_write_failed`, exit 1).
 pub fn set(sys: &Sys, choice: &BootChoice) -> Result<Value, Refusal> {
     if !sys.privileged {
         return Err((
@@ -284,6 +346,15 @@ pub fn set(sys: &Sys, choice: &BootChoice) -> Result<Value, Refusal> {
             ),
         )));
     };
+    if matches!(choice, BootChoice::Default { .. }) {
+        image_reads_boot_env(sys, &m).map_err(|why| {
+            (
+                ErrorCode::BootEnvUnread,
+                1,
+                format!("bko-holt stick --boot-default: {why}; nothing was written"),
+            )
+        })?;
+    }
     let at = mount_dir();
     let words = |what: &str| RoMountWords {
         cant_make: format!("{at} can't be made for the {what} mount of {dev}"),
@@ -579,6 +650,82 @@ mod tests {
         let (code, _, line) = set(&sys, &c).unwrap_err();
         assert_eq!(code, ErrorCode::BootWriteFailed, "{line}");
         assert!(line.contains("wasn't checked"), "{line}");
+    }
+
+    /// make-img.sh's menu lines that read boot.env, as the stick's
+    /// grub.cfg has them (BOOT_ENV_CFG, partition 3).
+    const MENU_READS: &str = "set bko_default=\nif [ -n \"$bko_pin\" ]; then\n    if [ -f \"($bko_disk,gpt3)/backotter/boot.env\" ]; then\n        load_env --skip-sig --file \"($bko_disk,gpt3)/backotter/boot.env\" bko_default bko_timeout\n    fi\nfi\n";
+
+    /// `marker(3)` with its holt_features line as LINE ("" drops it).
+    fn marker_features(line: &str) -> String {
+        marker(3)
+            .lines()
+            .map(|l| {
+                if l.contains("holt_features") {
+                    line.to_string()
+                } else {
+                    format!("{l}\n")
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_stick_whose_menu_doesnt_read_boot_env_is_refused() {
+        let c = default("advanced>bko-rescue", 10);
+        let refused = |t: &Tree, why: &str| {
+            let (sys, calls) = mounting(t, true, true);
+            let (code, exit, line) = set(&sys, &c).unwrap_err();
+            assert_eq!((code, exit), (ErrorCode::BootEnvUnread, 1), "{line}");
+            assert!(line.contains(why), "{line}");
+            assert!(
+                line.contains("write a newer image") && line.ends_with("nothing was written"),
+                "{line}"
+            );
+            assert!(
+                !calls.borrow().iter().any(|c| c.starts_with("mount")),
+                "nothing mounted"
+            );
+            assert!(!on_stick(t).exists());
+        };
+        let works = |t: &Tree| {
+            let (sys, _) = mounting(t, true, true);
+            assert_eq!(set(&sys, &c).unwrap().get_str("done"), Some("written"));
+        };
+        // The menu on /cdrom says, whatever the marker lists: an old menu
+        // under a marker naming the feature is refused ...
+        let t = stick();
+        t.file(
+            GRUB_CFG,
+            "set timeout=-1\nmenuentry \"BackOtter\" {\n  linux /casper/vmlinuz\n}\n",
+        );
+        refused(
+            &t,
+            "(/cdrom/boot/grub/grub.cfg) doesn't read backotter/boot.env",
+        );
+        // ... and a menu that reads it is taken under a marker naming none.
+        let t = stick();
+        t.file(GRUB_CFG, MENU_READS);
+        t.file("/cdrom/.disk/backotter.json", marker_features(""));
+        works(&t);
+        // No menu on /cdrom (run from RAM): the marker's holt_features.
+        let t = stick();
+        t.file(
+            "/cdrom/.disk/backotter.json",
+            marker_features("  \"holt_features\": [\"stick\", \"snapshot_layout\"],\n"),
+        );
+        refused(&t, "doesn't list stick_boot_default");
+        let t = stick();
+        t.file("/cdrom/.disk/backotter.json", marker_features(""));
+        refused(&t, "from before images named their bko-holt's features");
+        // none is never refused: no menu reads a file that isn't there.
+        let (sys, _) = mounting(&t, true, true);
+        assert_eq!(
+            set(&sys, &BootChoice::None).unwrap().get_str("done"),
+            Some("not_there")
+        );
+        // The sample marker lists it: taken.
+        works(&stick());
     }
 
     #[test]

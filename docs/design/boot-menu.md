@@ -106,6 +106,11 @@ with no Linux boot. On arm64 the serial name is `ttyAMA0`, as today.
    `bko-holt stick --boot-default ID [--boot-timeout N]` writes the file (GRUB's
    1024-byte environment block); `--boot-default none` removes it. Absent on
    every image, so a stick never boots anything by itself unless someone asked.
+   A default is refused (`boot_env_unread`, exit 1, nothing written) on a stick
+   whose image's menu doesn't read the file: its grub.cfg on /cdrom has no
+   `load_env` of `backotter/boot.env`, or, run from RAM where /cdrom holds no
+   grub.cfg, its marker's `holt_features` lack `stick_boot_default`
+   (holt/src/stick/boot.rs, `image_reads_boot_env`).
 3. The tests' `bko_entry` hook comes last and wins over both.
 
 ## Entry ids

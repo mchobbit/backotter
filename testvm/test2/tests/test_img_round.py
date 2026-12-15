@@ -548,6 +548,22 @@ class ReserveGib(unittest.TestCase):
         TI.wr(os.path.join(d, "peak-kib"), str(4 << 20) + "\n")   # the copies measured: the peak's larger
         self.assertEqual(self.F.reserve_gib(d, "linux", modes), 4.7)
 
+    def test_the_otherdisk_restore_adds_its_guest(self):
+        # uefi-restore-ram-otherdisk: its backup and the restored disks in TMPDIR (OTHERDISK_TMP_GIB).
+        d = os.path.join(self.t, "linux")
+        os.makedirs(os.path.join(d, "test"))
+        modes = ["bios", "uefi", "uefi-2stick", "bios-2stick", "uefi-restore-ram-otherdisk"]
+        self.assertEqual(self.F.reserve_gib(d, "linux", modes), 10.5)        # 3 x 1.49 + 0.5 + 5.5 = 10.47
+        self.assertEqual(self.F.reserve_gib(d, "linux", ["bios", "uefi-restore-ram-otherdisk"]), 6.0)  # no image
+        with open(os.path.join(d, "test", "t.img"), "wb") as f:
+            f.truncate(1278279680)
+        TI.wr(os.path.join(d, "peak-kib"), "1021400\n")
+        self.assertEqual(self.F.reserve_gib(d, "linux", modes), 9.6)         # 3 x 1.19 + 0.5 + 5.5 = 9.57
+        TI.wr(os.path.join(d, "peak-kib"), "12000000\n")  # a round that measured it: 1.1 x 11.44 + 0.25 = 12.84
+        self.assertEqual(self.F.reserve_gib(d, "linux", modes), 12.8)
+        # The round's own list (img-one.sh's MODES_linux) has it.
+        self.assertIn("uefi-restore-ram-otherdisk", TI.II.modes_of(os.path.dirname(STICK))["linux"])
+
 
 class FactsScript(TI.EnvCase):
     """img_round_facts.py on a fixture host: what the planner reads, and it reads only."""
@@ -584,7 +600,9 @@ class FactsScript(TI.EnvCase):
         # No images/linux: its first build's figure, from img-one.sh's modes (two 2-stick ones).
         self.assertNotIn("linux", f["images"])
         two = sum("-2stick" in m for m in TI.II.modes_of(w)["linux"])
-        self.assertEqual(f["reserve_gib"]["linux"], {0: 1.0, 1: 3.5}.get(two, 5.0))
+        # (and uefi-restore-ram-otherdisk's guest, 5.5 GiB, when they have it)
+        x = 5.5 if "uefi-restore-ram-otherdisk" in TI.II.modes_of(w)["linux"] else 0
+        self.assertEqual(f["reserve_gib"]["linux"], {0: 1.0 if not x else 6.0, 1: 3.5 + x}.get(two, 5.0 + x))
         self.assertNotIn("trees", nb["provenance"]["base"])
         self.assertEqual(f["images"]["haiku"]["why"], "no test image (a build moved it away)")
         self.assertEqual(f["sets"]["bko-bin"], sha("sums\n"))

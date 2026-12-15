@@ -825,7 +825,8 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
 - `--map SRC=DST` maps a source disk (its kernel name in the JSON, e.g. `vda`)
   to a target disk (`/dev/nvme0n1`, or a `/dev/disk/by-id` link).
 - `--erase DEV` allows a target disk that isn't blank to be wiped.  It names
-  the whole disk, once per disk.  There's no "erase everything" flag.
+  the whole disk, once per disk, in any form `--map` takes (`/dev/sdb`,
+  `sdb`, or a `/dev/disk/by-id` link).  There's no "erase everything" flag.
 - `--fit-largest PCT`: a target disk a little smaller or bigger than its
   source may be used, by contracting or expanding each disk's largest
   partition by at most PCT percent (1 to 50).  Linux layouts only; `plan`

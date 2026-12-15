@@ -1106,7 +1106,7 @@ pub fn plan_doc(
                                 .set("contents", target::contents(sys, t))
                                 .set("ours", t.is_ours(d, &uuids))
                                 .set("recorded", recorded(node))
-                                .set("erase", target::is_erased(opts, t))
+                                .set("erase", target::is_erased(opts, t, sys))
                                 .set("will_erase", facts.is_some_and(|f| f.partition_runs))
                                 .set("writes", writes)
                                 .set(

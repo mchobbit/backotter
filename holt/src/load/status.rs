@@ -335,7 +335,7 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
         };
         // A disk with no table has nothing to check, unless it's named with
         // --erase: then the stage that wipes it is done only by its record.
-        if d.table.is_none() && !target::is_erased(opts, t) {
+        if d.table.is_none() && !target::is_erased(opts, t, sys) {
             continue;
         }
         total += 1;

@@ -494,7 +494,9 @@ unlock_mode() {
             how=typed mode=attended why="the loader asks for the passphrase of the GELIBOOT provider $name"
         elif [[ $it == -1 ]]; then
             how=own
-        elif [[ $kv == drive* && -r $GELI_REC ]]; then
+        # (G_ELI_FLAG_BOOT 0x2: the kernel attaches it at boot, with the
+        # passphrase local.lua cached for it; rc.d/geli's would ask.)
+        elif [[ $kv == drive* && -r $GELI_REC ]] && (( flags & 0x2 )); then
             how=drive
             [[ $mode == attended ]] || mode=drive why="the lane drive's key opened every GELI provider that asks at this boot ($kv)"
         else

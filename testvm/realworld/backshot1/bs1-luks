@@ -2193,27 +2193,131 @@ lk_p_check() {
     [[ $bad -eq 0 ]]
 }
 
-# lk_bsd_adopt DISK: luks_adopt on FreeBSD (docs/design/freebsd-bs1.md, D7),
-# a guard only: no LUKS and no initramfs.  What may ask at boot is GELI (the
-# loader, for a GELIBOOT provider; the kernel, for one without) and ZFS
-# native encryption.  Nothing here makes either unlock from the drive yet
-# (family F, a GELI boot pool keyed by passphrase and key file, is F11), so
+# Family F (docs/design/freebsd-bs1.md D7, F11): the boot-pool layout
+# (zfs-bootpool-geli: /boot on a plain pool, the root's GELI provider made
+# with geli init -b and keyed by a passphrase and the loader's key file
+# /boot/encryption.key).  The loader runs /boot/lua/local.lua before its own
+# "GELI Passphrase:" prompt (loader.lua: try_include("local"), then
+# password.check); BackShot1's reads the passphrase from the lane drive
+# (UFS, which the loader reads) and hands it to the kernel as
+# kern.geom.eli.passphrase, which g_eli tries, with the preloaded key file,
+# before it would ask.  The drive is known by keys/loader-mark beside
+# keys/disk-passphrase: "BS1-LOADER-MARK LABEL TOKEN", made once per drive
+# here, its line baked into local.lua, so no other disk's file is read.
+# Without that drive the loader asks, as installed.  local.lua and the
+# record are in the installed system (on the boot pool and in /etc), so
+# they come back with the restore.
+LK_BSD_LUA=${LK_BSD_LUA:-/boot/lua/local.lua}
+LK_BSD_MARK=keys/loader-mark
+
+# lk_bsd_lua MARK: the local.lua that looks for the drive whose
+# keys/loader-mark's first line is MARK.  The loader's Lua: io.open,
+# io.read with no size (the whole file), loader.setenv.  disk0-15, p1-p4:
+# the UEFI loader's names for what the firmware shows (lsdev).  The
+# passphrase is the key file's first line, as geli -j reads it.  bs1.unlock
+# (kenv after boot) says drive:DEV or none, for bs1-verify and unlock_mode.
+lk_bsd_lua() {
+    local mark=${1//\\/\\\\}
+    mark=${mark//\"/\\\"}
+    cat <<EOF
+-- BackShot1 (bs1-adopt, family F: docs/design/freebsd-bs1.md, D7).
+-- TESTBED ONLY: whoever has the lane drive and this machine together can
+-- read the disk.  bs1-adopt --luks-off removes it.
+-- Before the loader's GELI passphrase prompt: the lane drive's key, if the
+-- firmware shows that drive; else the prompt, as without this file.
+local mark = "$mark"
+local function slurp(path)
+	local f = io.open(path)
+	if f == nil then
+		return nil
+	end
+	local s = io.read(f)
+	io.close(f)
+	return s
+end
+local function find()
+	for d = 0, 15 do
+		for p = 1, 4 do
+			local dev = "disk" .. d .. "p" .. p
+			local m = slurp(dev .. ":/backshot1/$LK_BSD_MARK")
+			if m ~= nil and m:match("^[^\n]*") == mark then
+				local k = slurp(dev .. ":/backshot1/keys/disk-passphrase")
+				if k ~= nil then
+					k = k:match("^[^\n]*")
+					if k ~= "" then
+						return dev, k
+					end
+				end
+			end
+		end
+	end
+	return nil, nil
+end
+local dev, key = find()
+if dev ~= nil then
+	loader.setenv("kern.geom.eli.passphrase", key)
+	loader.setenv("geom_eli_passphrase_prompt", "NO")
+	loader.setenv("bs1.unlock", "drive:" .. dev)
+	print("BackShot1: the GELI passphrase from the lane drive (" .. dev .. ")")
+else
+	loader.setenv("bs1.unlock", "none")
+	print("BackShot1: no lane drive with this system's key; the GELI passphrase prompt follows")
+end
+EOF
+}
+
+# lk_bsd_mark: the drive's keys/loader-mark line, made once (mode 600, as
+# keys/ is the drive's secrets) and kept after.  A line of another label is
+# made again: a drive formatted anew.
+lk_bsd_mark() {
+    local f=$here/$LK_BSD_MARK line token
+    line=$(head -n 1 "$f" 2>/dev/null) || line=
+    if [[ $line =~ ^BS1-LOADER-MARK\ ([^ ]+)\ ([0-9a-f]{16})$ && ${BASH_REMATCH[1]} == "$BACKUP_LABEL" ]]; then
+        printf '%s\n' "$line"
+        return 0
+    fi
+    token=$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')
+    [[ $token =~ ^[0-9a-f]{16}$ ]] || { lk_err "no token from /dev/urandom"; return 1; }
+    line="BS1-LOADER-MARK $BACKUP_LABEL $token"
+    (umask 077 && printf '%s\n' "$line" >"$f") || { lk_err "can't write $f"; return 1; }
+    lk_say "wrote $f (the lane drive's mark for the loader)" >&2
+    printf '%s\n' "$line"
+}
+
+# lk_bsd_plain_boot: the loader can read /boot/lua: it isn't on a GELI
+# provider (a UFS /boot on .eli, or a pool with an .eli vdev).
+lk_bsd_plain_boot() {
+    local src
+    src=$(df -P /boot/lua/ 2>/dev/null | awk 'NR == 2 { print $1 }')
+    [[ -n $src ]] || return 1
+    case $src in
+    /dev/*) [[ $src != *.eli ]] ;;
+    *) zpool list -vHP "${src%%/*}" >/dev/null 2>&1 && ! zpool list -vHP "${src%%/*}" 2>/dev/null | grep -q '\.eli' ;;
+    esac
+}
+
+# lk_bsd_adopt DISK: luks_adopt on FreeBSD (docs/design/freebsd-bs1.md, D7).
+# What may ask at boot is GELI (the loader, for a GELIBOOT provider; the
+# loader's "GELI Passphrase:" or the kernel, for one without) and ZFS native
+# encryption.  Family F, where every provider that asks is a boot provider
+# (geli -b) without GELIBOOT, /boot is plain and no ZFS encryption asks:
+# local.lua and the record GELI_REC, then a reboot with the drive.  Else
 # nothing changes but the record: own where every provider opens by key
 # files alone, else attended, with why.  ZFS encryption alone writes no
 # record, as on Linux without ZFSBootMenu.  A provider that asks needs the
-# drive's key to open it (geli attach -C, which attaches nothing), as
+# drive's key to open it (geli attach -C, with the loader's key files), as
 # Linux's volumes do: the restore makes it again with that passphrase.
 lk_bsd_adopt() {
-    local disk=$1 name flags it zfs reason='' family why
-    local asks=() boot=() typed=() own_list=()
+    local disk=$1 name flags it zfs reason='' family why mark first
+    local asks=() boot=() typed=() own_list=() noboot=()
     zfs=$(zfs_passphrase_roots "$disk" | paste -s -d ' ' -)
     while read -r name flags it; do
         [[ -n $name ]] || continue
         if [[ $it == -1 ]]; then own_list+=("$name")
         else
             asks+=("$name")
-            # G_ELI_FLAG_GELIBOOT
-            if (( flags & 0x80 )); then boot+=("$name"); else typed+=("$name"); fi
+            # G_ELI_FLAG_GELIBOOT 0x80; G_ELI_FLAG_BOOT 0x2
+            if (( flags & 0x80 )); then boot+=("$name"); else typed+=("$name"); (( flags & 0x2 )) || noboot+=("$name"); fi
         fi
     done < <(geli_providers "$disk")
     if [[ ${#asks[@]} -eq 0 && ${#own_list[@]} -eq 0 ]]; then
@@ -2234,14 +2338,38 @@ lk_bsd_adopt() {
         lk_say "the drive's key opens every GELI provider on $disk that asks: ${asks[*]}"
         family=A
         [[ ${#boot[@]} -eq 0 ]] || reason="the loader asks for the passphrase of the GELIBOOT provider ${boot[*]}"
-        [[ ${#typed[@]} -eq 0 ]] || reason+="${reason:+; }${typed[*]} asks for a passphrase at boot, and unlocking it from the drive (family F) isn't built yet (freebsd-bs1.md F11)"
+        if [[ ${#typed[@]} -gt 0 ]]; then
+            if [[ ${#noboot[@]} -gt 0 ]]; then
+                reason+="${reason:+; }${noboot[*]} isn't attached by the kernel at boot (no geli -b): rc.d/geli asks, which the loader's key doesn't answer"
+            elif ! lk_bsd_plain_boot; then
+                reason+="${reason:+; }${typed[*]} asks at boot, and /boot is on GELI too, where the loader can't read a local.lua"
+            elif [[ -e $LK_BSD_LUA ]] && ! grep -q '^-- BackShot1 (bs1-adopt, family F' "$LK_BSD_LUA"; then
+                reason+="${reason:+; }${typed[*]} asks at boot, and $LK_BSD_LUA is this system's own, which family F would replace: move it aside and bs1-adopt again"
+            elif [[ ${#boot[@]} -eq 0 && -z $zfs ]]; then
+                family=F reason="the loader's local.lua reads the passphrase of ${typed[*]} from the lane drive ($BACKUP_LABEL), and asks without it"
+            fi
+        fi
     else
         family=own reason="every GELI provider opens with no one typing (key files only)"
     fi
     [[ -z $zfs ]] || { family=A; reason+="${reason:+; }ZFS native encryption asks for $zfs"; }
-    lk_say "$family: $reason; nothing else changes"
+    first=$LK_CHANGED
+    if [[ $family == F ]]; then
+        mark=$(lk_bsd_mark) || return 1
+        lk_put "$LK_BSD_LUA" 644 "$(lk_bsd_lua "$mark")" || return 1
+        lk_put "$GELI_REC" 644 "# BackShot1 (bs1-adopt, family F): the loader's $LK_BSD_LUA reads these
+# providers' passphrase from the lane drive.  TESTBED ONLY; bs1-adopt --luks-off removes it.
+label=$BACKUP_LABEL
+mark=$(lk_q "$mark")
+providers=$(lk_q "${typed[*]}")
+keyfiles=$(lk_q "$(for name in "${typed[@]}"; do geli_keyfiles "$name"; done | paste -s -d ' ' -)")" || return 1
+    fi
+    if [[ $family == F ]]; then lk_say "F: $reason"; else lk_say "$family: $reason; nothing else changes"; fi
     mkdir -p "$LUKS_DIR" || return 1
-    lk_put "$LUKS_REC" 644 "$(lk_record "$family" geli ufs "" "${own_list[*]}" "$reason")"
+    lk_put "$LUKS_REC" 644 "$(lk_record "$family" geli ufs "$([[ $family != F ]] || echo "${typed[*]}")" "${own_list[*]}" "$reason")" || return 1
+    if [[ $family == F && $LK_CHANGED -gt $first ]]; then
+        lk_say "done: reboot once with the lane drive plugged in, nothing typed, before the next backup (preflight wants a boot the drive unlocked)"
+    fi
 }
 
 # lk_tpm2_token DEV: does DEV's LUKS2 header hold a systemd-tpm2 token
@@ -4042,6 +4170,9 @@ luks_off() {
     # image comes back from orig/ like any other file).  Only on that ESP,
     # mounted where adopt found it: else nothing changes.
     if [[ $(lk_rec_field generator) == zfsbootmenu ]]; then gen=zfsbootmenu zhooks=$(lk_rec_field hooks); fi
+    # FreeBSD (family F's local.lua and record, lk_bsd_adopt): no initramfs,
+    # nothing to remake; the files come back or go as family Z's do.
+    if [[ $OSTYPE == freebsd* ]]; then gen=zfsbootmenu; fi
     if [[ -n $zhooks ]]; then
         zesp=$(lk_rec_field esp)
         if ! lk_zbm_esp_ok "$zhooks" "$zesp"; then

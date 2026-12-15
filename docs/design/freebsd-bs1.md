@@ -307,6 +307,33 @@ Layouts:
 UFS on GELI (geli-ufs.sh's layout) is out of scope for the A100 (QEMU
 covers it, geli2.md).
 
+`zfs-bootpool-geli` needed three repairs to 15.1's own boot-pool install
+(freebsd-bootstrap.sh, F11 rehearsal on cinqcent, 2026-12-15):
+
+- zfsboot mounts a tmpfs on the new root before it creates it, so the
+  bootstrap now makes `$CHROOT` first. Without it the script restarted the
+  partitioning forever.
+- The boot pool sits inside zroot's tree, so the installer's
+  `zpool export zroot` found zroot busy. The boot pool is now unmounted, not
+  exported, so its `zpool.cache` keeps both pools.
+- 15.1 imports nothing from `/boot/zfs/zpool.cache` at boot. The kernel
+  imports only the root pool, and rc.d/zpool reads `/etc/zfs/zpool.cache`
+  first. So the cache is copied to `/etc/zfs`. The ESP's fstab entry gets
+  `late`, because `/boot/efi` lies through the `/boot` link and
+  mountcritlocal runs before rc.d/zpool.
+
+bs1-adopt's ESP check matches mount -p's real path, `/bootpool/boot/efi`.
+
+Two of the three boots D7 asks for PASSed in the rehearsal (`bs1-qemu-bsd.py
+--layouts zfs-bootpool-geli --rounds 0`):
+
+- With the drive: nothing typed, `bs1.unlock=drive:disk1p1`.
+- Without it: one passphrase typed at loader.lua, none at the kernel,
+  `bs1.unlock=none`.
+
+The third boot (the restored system, with the drive) waits for bko-holt's
+load of `keyed_by: both`.
+
 ## GELI unlock
 
 How FreeBSD unlocks, from the survey's reading of 15.0 and 15.1 source

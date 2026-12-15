@@ -3181,8 +3181,104 @@ impl Builder<'_> {
         out
     }
 
+    /// An md array's own partitions (a table on md0, md0p1 ...): nothing
+    /// here makes them (`probe-2`), so the array comes back without them.
+    /// One that something uses (fstab or a mount, the backup, a stack on
+    /// it) is a problem: its files would land on the filesystem above and
+    /// its fstab line would fail at boot.  One that only swap or nothing
+    /// uses is a note.
+    fn md_partitions(&mut self, v: &Value, name: &str) {
+        let parts: Vec<(String, String)> = v
+            .get("partitions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                let n = s(p, "name")?;
+                let ty = p
+                    .at(&["content", "type"])
+                    .and_then(Value::as_str)
+                    .unwrap_or("nothing recognised")
+                    .to_string();
+                Some((n, ty))
+            })
+            .collect();
+        if parts.is_empty() {
+            return;
+        }
+        let l = self.layout;
+        let named = |list: &str, key: &str, dev: &str, skip_swap: bool| {
+            l.arr(&["storage", list]).iter().any(|e| {
+                e.get(key).and_then(Value::as_str) == Some(dev)
+                    && !(skip_swap && s(e, "type").as_deref() == Some("swap"))
+            })
+        };
+        let under = |dev: &str| {
+            l.arr(&["storage", "dm_devices"]).iter().any(|d| {
+                d.get("slaves")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(dev)))
+                    && s(d, "name").is_none_or(|n| l.random_key_crypt(&n).is_none())
+            }) || l.arr(&["storage", "md_arrays"]).iter().any(|a| {
+                a.at(&["md", "members"])
+                    .and_then(Value::as_array)
+                    .is_some_and(|m| m.iter().any(|x| s(x, "device").as_deref() == Some(dev)))
+            }) || l
+                .arr(&["storage", "lvm", "volume_groups"])
+                .iter()
+                .filter_map(|g| g.get("physical_volumes").and_then(Value::as_array))
+                .flatten()
+                .any(|p| s(p, "device").as_deref() == Some(dev))
+        };
+        let mut used = Vec::new();
+        let mut rest = Vec::new();
+        for (p, ty) in &parts {
+            let at: Vec<String> = l
+                .arr(&["storage", "fstab"])
+                .iter()
+                .filter(|e| s(e, "resolves_to").as_deref() == Some(p.as_str()))
+                .filter_map(|e| s(e, "file"))
+                .filter(|f| f.starts_with('/'))
+                .collect();
+            let what = if at.is_empty() {
+                format!("{p} ({ty})")
+            } else {
+                format!("{p} ({ty}, {})", at.join(", "))
+            };
+            if named("fstab", "resolves_to", p, true)
+                || named("mounts", "device", p, false)
+                || named("backup_sources", "device", p, false)
+                || l.arr(&["storage", "crypttab"]).iter().any(|e| {
+                    // Swap or /tmp crypttab makes afresh at each boot.
+                    s(e, "resolves_to").as_deref() == Some(p.as_str())
+                        && !e.get("options").and_then(Value::as_array).is_some_and(|o| {
+                            o.iter().any(|x| matches!(x.as_str(), Some("swap" | "tmp")))
+                        })
+                })
+                || under(p)
+            {
+                used.push(what);
+            } else {
+                rest.push(what);
+            }
+        }
+        if !used.is_empty() {
+            self.problems.push(format!(
+                "md array {name} has a partition table, and its partitions {} are in use: bko-holt load makes no partitions inside an md array, so they would not come back, their files restored into the filesystem above and their fstab lines failing at boot; put the filesystems on the array itself (or on partitions under it), then dump and back up again",
+                used.join(", ")
+            ));
+        }
+        if !rest.is_empty() {
+            self.notes.push(format!(
+                "md array {name} has a partition table: bko-holt load makes no partitions inside an md array, so {} won't come back (nothing mounts a filesystem from them, and the backup doesn't have them)",
+                rest.join(", ")
+            ));
+        }
+    }
+
     fn md(&mut self, v: &Value, outs: &[(String, String)], out: &mut Vec<Cmd>) {
         let name = s(v, "name").unwrap_or_default();
+        self.md_partitions(v, &name);
         let md = v.get("md").cloned().unwrap_or(Value::Null);
         let node = outs.first().map(|o| o.1.clone()).unwrap_or_default();
         let level = s(&md, "level").unwrap_or_default();
@@ -3253,8 +3349,14 @@ impl Builder<'_> {
             "--assume-clean".into(),
             format!("--metadata={meta}"),
             format!("--level={level}"),
-            format!("--raid-devices={n}"),
         ];
+        // An array of one device (a mirror shrunk to one disk, or made to
+        // be grown later): mdadm creates it only with --force, given
+        // before the number ("'1' is an unusual number of drives").
+        if n == 1 {
+            a.push("--force".into());
+        }
+        a.push(format!("--raid-devices={n}"));
         if !spares.is_empty() {
             a.push(format!("--spare-devices={}", spares.len()));
         }
@@ -5534,7 +5636,7 @@ impl Builder<'_> {
             if self.names.mapping.target_of(&d.name).is_none() {
                 continue;
             }
-            if !d.content.is_null() {
+            if !d.content.is_null() && !self.leftover_under_table(d) {
                 out.push((d.name.clone(), d.content.clone()));
                 out.extend(crate::other::geli::inner_leaf(self.layout, &d.name));
             }
@@ -5587,9 +5689,56 @@ impl Builder<'_> {
         out
     }
 
+    /// Whether disk D's own content is a leftover under its partition table
+    /// (`probe-1`): a filesystem made on the whole disk before an MBR table
+    /// was written over it by a tool that didn't wipe (a scripted sfdisk),
+    /// whose superblock past sector 0 is still there.  The kernel made
+    /// partitions from the table, and nothing mounts or reads the whole
+    /// disk, so the table is what the disk holds: making that filesystem
+    /// on the whole target would wipe the table the partition stage has
+    /// just written.  (A FAT on the whole disk reads as a table with no
+    /// partitions, and stays.)  Members and containers, which assemble
+    /// judges, are left as they are.
+    fn leftover_under_table(&self, d: &Disk) -> bool {
+        if d.content.is_null()
+            || MADE_BY_ASSEMBLE.contains(&s(&d.content, "type").unwrap_or_default().as_str())
+            || d.parts.is_empty()
+            || d.table.as_ref().is_none_or(|t| t.kind != TableKind::Mbr)
+        {
+            return false;
+        }
+        let names = |list: &str, key: &str| {
+            self.layout
+                .arr(&["storage", list])
+                .iter()
+                .any(|e| e.get(key).and_then(Value::as_str) == Some(d.name.as_str()))
+        };
+        ![
+            ("fstab", "resolves_to"),
+            ("crypttab", "resolves_to"),
+            ("mounts", "device"),
+            ("swaps", "device"),
+            ("backup_sources", "device"),
+        ]
+        .iter()
+        .any(|(list, key)| names(list, key))
+    }
+
     fn format(&mut self) -> Vec<Cmd> {
         let mut out = Vec::new();
         let mut btrfs_done: Vec<String> = Vec::new();
+        for d in &self.layout.disks {
+            if self.names.mapping.target_of(&d.name).is_some() && self.leftover_under_table(d) {
+                self.notes.push(format!(
+                    "{}: the {}{} signature on the whole disk is a leftover under its partition table (nothing mounts the whole disk): it isn't made; its partitions are",
+                    d.name,
+                    s(&d.content, "type").unwrap_or_default(),
+                    s(&d.content, "label")
+                        .map(|l| format!(" \"{l}\""))
+                        .unwrap_or_default()
+                ));
+            }
+        }
         let mut on = OnMark::at(out.len());
         for (src, c) in self.leaves() {
             on.next(&mut out, self.disks_under(&src));

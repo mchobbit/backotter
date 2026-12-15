@@ -672,7 +672,8 @@ fn rootfs_json(sys: &Sys, base: &str, slot: &str, dir: &str, o: &mut Obj) -> Vec
     // The rootfs's own /etc's file handle (`TYPE:HEX`), not the overlay's
     // over it on the booted slot: what the slot's var's /etc upper root's
     // trusted.overlay.origin names, which load rewrites to the restored
-    // /etc's (crate::ovlorigin).  Left out where it can't be read.
+    // /etc's (crate::ovlorigin).  Left out where it can't be read (a
+    // warning, when privileged).
     o.put_some("etc_handle", sys.tree_handle(base, "etc").map(|h| h.text()));
     o.put("vmlinuz", vmlinuz);
     o.put("initramfs", initramfs);

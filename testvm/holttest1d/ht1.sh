@@ -64,7 +64,15 @@
 #            backup (rawpart_stage) and judged on the dumps (judge.py
 #            rawparts), with judge.py fs --gnomeos; gnomeos51-tpm's restored
 #            disk boots on the source's TPM (cell c) and on a new one
-#            (cell d: gnomeos_cell_d; README "The GNOME OS guests")
+#            (cell d: gnomeos_cell_d; README "The GNOME OS guests").
+#            A SteamOS source (steamos3) has its other slot booted too, by
+#            SteamOS's own `--reboot-other` over SSH, and its default again,
+#            all in one QEMU (the choice is kept on the ESP), on the source
+#            before its dump and on the restored disk after its dump, each
+#            held to the source's (steamos_source, steamos_verify), and
+#            judge.py fs gets --steamos-origins, what the /etc overlays'
+#            origins name in each tree (steamos_origins; README "The SteamOS
+#            guest")
 #
 # Where it works (ht1-lib.sh): with HT_RAM unset, in RAM when the run holds
 # a reservation of at least 1 GiB, else on /bkoscratch (a note: line says
@@ -906,10 +914,13 @@ vm_wait() { local key=$1 end=$((SECONDS + 600))
 }
 # Reboot the guest over SSH and wait for its next boot (a new boot ID: its
 # SSH answers for a while after `systemctl reboot`, so vm_wait can't tell).
-vm_reboot() { local key=$1 id now
+# CMD, when given, is what reboots it (SteamOS's --reboot-other), its output
+# in LOG.
+vm_reboot() { local key=$1 cmd=${2:-} log=${3:-/dev/null} id now
     id=$(TMO=20 sshk "$key" cat /proc/sys/kernel/random/boot_id) && [[ -n $id ]] || return 1
     # Guix System (Shepherd) has no systemctl: its own reboot.
-    TMO=20 sshk "$key" 'if command -v systemctl >/dev/null; then systemctl reboot; else reboot; fi' >/dev/null 2>&1
+    [[ -n $cmd ]] || cmd='if command -v systemctl >/dev/null; then systemctl reboot; else reboot; fi'
+    TMO=20 sshk "$key" "$cmd" >"$log" 2>&1
     local end=$((SECONDS + 600))
     while ((SECONDS < end)); do
         now=$(TMO=8 sshk "$key" cat /proc/sys/kernel/random/boot_id 2>/dev/null) && [[ -n $now && $now != "$id" ]] && return 0
@@ -2511,6 +2522,119 @@ kdelinux_verify() {
         fi
     done
 }
+# A SteamOS 3 guest (steamos3; docs/design/steamos.md, S7) has two slots, A
+# and B, each a read-only btrfs image with its own var (/etc's overlay upper)
+# and efi (GRUB and the partsets).  steamcl on the ESP starts the one the
+# boot records there name (SteamOS/conf/{A,B}.conf); `holo-reboot
+# --reboot-other` (3.8: steamos-reboot) writes them for the other slot, which
+# stays the choice until it is asked again.  So the other slot's boot and the
+# one back are reboots in the same QEMU, never a new --snapshot one, which
+# would drop those records: on the source before its dump (its writes go into
+# the backup: the records end as they began, the default chosen), and on the
+# restored disk after its dump.  STEAMOS_STATE is what a boot shows (judge.py's
+# STEAMOS_BOOT_KEYS and STEAMOS_BOOT_FILES); it waits for the unit that marks
+# the boot good, which starts after graphical.target, so boot-attempts is this
+# boot's last word.  (No single quote in it: ht1.sh has it in a pair.)
+# shellcheck disable=SC2016  # the guest's
+STEAMOS_STATE='bc=$(command -v holo-bootconf || command -v steamos-bootconf); slot=$("$bc" this-image 2>/dev/null)
+u=holo-boot.service; systemctl cat $u >/dev/null 2>&1 || u=steamos-boot.service
+p() { systemctl show -p "$1" --value $u 2>/dev/null; }
+i=0; while [ $i -lt 180 ]; do
+    case $(p ActiveState),$(p ExecMainExitTimestampMonotonic) in active,*|failed,*|inactive,[1-9]*) break ;; esac
+    sleep 1; i=$((i + 1))
+done
+case $(p ActiveState),$(p ExecMainExitTimestampMonotonic) in active,*|inactive,[1-9]*) r=$(p Result) ;; *) r="never ran ($(p ActiveState))" ;; esac
+m() { sed -n "s/^.*\"$1\": *\"\([^\"]*\)\".*/\1/p" /etc/steamos-atomupd/manifest.json | head -n 1; }
+echo "slot ${slot:-none}"
+echo "root $(lsblk -dno PARTLABEL,PARTUUID "$(findmnt -vno SOURCE /)" | tr -s " ")"
+echo "ro $(btrfs property get -ts / ro 2>&1 | sed -n "s/^ro=//p")"
+echo "build $(m buildid) $(m version) $(m variant)"
+echo "bko-slot $(cat /etc/bko-slot 2>/dev/null)"
+echo "boot-unit $u $r"
+ls /efi/SteamOS /esp/SteamOS >/dev/null 2>&1   # (automounts)
+echo "boot-attempts $(sed -n "s/^boot-attempts:[[:space:]]*//p" "/esp/SteamOS/conf/$slot.conf" 2>/dev/null)"
+echo "cmdline $(cat /proc/cmdline)"
+for f in /efi/EFI/steamos/grub.cfg /efi/EFI/steamos/grubx64.efi /efi/SteamOS/partsets/* /esp/efi/boot/bootx64.efi /esp/efi/steamos/steamcl.efi \
+    /esp/efi/steamos/steamcl-version /esp/efi/steamos/steamcl-restricted /esp/efi/steamos/steamcl-verbose /esp/efi/steamos/steamcl-menu; do
+    [ -f "$f" ] && echo "file:$f $(sha256sum < "$f" | cut -d" " -f1)"
+done; :'
+# shellcheck disable=SC2016  # the guest's
+STEAMOS_OTHER='r=$(command -v holo-reboot || command -v steamos-reboot) && "$r" --reboot-other'
+# Exit 0 for a SteamOS source (steamos_source's record).
+steamos_is() { [[ -s $R/logs/source-steamos-slots.txt ]]; }
+# WHO NAME: the running guest's state in logs/WHO-steamos-NAME.txt.
+steamos_state() { TMO=300 sshk "$gkey" "$STEAMOS_STATE" > "$R/logs/$1-steamos-$2.txt" 2> "$R/logs/$1-steamos-$2.err"; }
+# WHO SLOT: the running guest reboots into its other slot, which is SLOT.
+# Exit 1 (a FAIL said) when nothing answers on a new boot.
+steamos_reboot_other() {
+    vm_reboot "$gkey" "$STEAMOS_OTHER" "$R/logs/$1-steamos-reboot-$2.log" && return 0
+    bad "steamos: $1: slot $2 boots by --reboot-other (no SSH on a new boot; logs/$1-steamos-reboot-$2.log, logs/$1-serial.log)"; return 1
+}
+# The source's baseline: logs/source-steamos-{A,B}.txt, the other slot's boot
+# state, and source-steamos-slots.txt, the default first.  Exit 1 when the
+# run can go no further.
+steamos_source() {
+    local L=$R/logs out own other
+    steamos_state source first
+    out=$(python3 "$HERE/judge.py" steamos-slots "$L/source-steamos-first.txt" 2>&1) ||
+        { bad "steamos: the source's slots: $out (logs/source-steamos-first.txt)"; return 1; }
+    read -r own other <<<"$out"
+    steamos_reboot_other source "$other" || return 1
+    steamos_state source "$other"
+    bootstate "$gkey" > "$L/source-steamos-other-bootstate.txt"
+    steamos_reboot_other source "$own" || return 1
+    steamos_state source "$own"
+    cmp -s "$L/source-steamos-first.txt" "$L/source-steamos-$own.txt" ||
+        { bad "steamos: the source's boot of $own after $other isn't its first: $(diff "$L/source-steamos-first.txt" "$L/source-steamos-$own.txt" | grep '^[<>]' | head -2 | tr '\n' ' ')"; return 1; }
+    python3 "$HERE/judge.py" steamos-baseline "$own=$L/source-steamos-$own.txt" "$other=$L/source-steamos-$other.txt" > "$L/source-steamos-baseline.txt" 2>&1 ||
+        { bad "steamos: the source's boots: $(grep '^DIFF' "$L/source-steamos-baseline.txt" | head -3 | tr '\n' ' ')(logs/source-steamos-baseline.txt)"; return 1; }
+    printf '%s\n' "$own" "$other" > "$L/source-steamos-slots.txt"
+    ok "steamos: the source booted its default slot $own ($(sed -n 's/^build //p' "$L/source-steamos-$own.txt")), $other ($(sed -n 's/^build //p' "$L/source-steamos-$other.txt")) by --reboot-other and $own again, each marked good, with boot-attempts 0"
+}
+# TREE WHO [SRC.json]: what the /etc overlays' origins name in TREE, a
+# mounted SteamOS disk, for judge.py fs (R/logs/WHO-steamos-origins.json).
+steamos_origins() {
+    steamos_is || return 0
+    local f=$R/logs/$2-steamos-origins
+    rm -f "$f.json"
+    python3 "$HERE/judge.py" steamos-origins "$1" ${3:+"$3"} > "$f.json" 2> "$f.err" && rm -f "$f.err" && return 0
+    rm -f "$f.json"
+    bad "steamos: read the $2 tree's /etc overlay origins: $(tail -n 1 "$f.err") (logs/$2-steamos-origins.err)"
+}
+# SLOT NAME HOW: the restored boot's state (logs/restored-steamos-NAME.txt)
+# held to the source's boot of SLOT.
+steamos_judge_boot() {
+    local L=$R/logs j=$R/logs/restored-steamos-$2-judge.txt
+    steamos_state restored "$2"
+    if python3 "$HERE/judge.py" steamos-boot "$L/source-steamos-$1.txt" "$L/restored-steamos-$2.txt" "$1" > "$j" 2>&1; then
+        ok "steamos: the restored $3 of slot $1 is the source's: this-image, rootfs-$1's PARTUUID, ro=true, the build, /etc/bko-slot, marked good, boot-attempts 0, the command line, GRUB, the partsets and steamcl"
+    else
+        bad "steamos: the restored $3 of slot $1 isn't the source's: $(grep '^DIFF' "$j" | head -4 | tr '\n' ' ')(logs/${j##*/})"
+    fi
+}
+# SLOT SOURCE RESTORED: the restored boot's state (systemd's) against the source's of SLOT.
+steamos_bootstate() {
+    local L=$R/logs
+    bootstate "$gkey" > "$L/$3"
+    if bootstate_same "$L/$2" "$L/$3"; then
+        ok "steamos: slot $1's boot state as the source's ($(tr '\n' ' ' < "$L/$3" | sed 's/ $//'))"
+    else
+        bad "steamos: slot $1's boot state: source $(tr '\n' ' ' < "$L/$2"), restored $(tr '\n' ' ' < "$L/$3")"
+    fi
+}
+# The restored disk's boots against the baseline: the default (booted
+# already, and dumped), the other slot and the default again.
+steamos_verify() {
+    local L=$R/logs own other
+    { read -r own; read -r other; } < "$L/source-steamos-slots.txt"
+    steamos_judge_boot "$own" "$own" "default boot"
+    steamos_reboot_other restored "$other" || return
+    steamos_judge_boot "$other" "$other" "--reboot-other boot"
+    steamos_bootstate "$other" source-steamos-other-bootstate.txt restored-steamos-other-bootstate.txt
+    steamos_reboot_other restored "$own" || return
+    steamos_judge_boot "$own" back "--reboot-other boot back"
+    steamos_bootstate "$own" source-bootstate.txt restored-steamos-back-bootstate.txt
+}
 # A GNOME OS guest (gnomeos51; gnomeos51-tpm, its root in LUKS2 with the key
 # sealed to its TPM; docs/design/gnome-os.md, GN7): two versions, each a
 # /usr slot (the raw partitions gnomeos_usr_V, its erofs, and
@@ -3535,6 +3659,8 @@ phase_source() {
     rm -f "$R/logs/source-kdelinux"*
     # And a GNOME OS source each version's boot, and its TPM policy (gnomeos_source).
     rm -f "$R/logs/source-gnomeos"* "$R/logs/source-tpm-policy.txt"
+    # And a SteamOS source its other slot, then its default again (steamos_source).
+    rm -f "$R/logs/source-steamos"*
     # deepin 25's immutable system (deepin25; docs/design/deepin.md) comes
     # first: its initramfs writes /run/ostree-booted, but it has no BLS
     # entries and no ostree deployments that boot as ostree_source wants
@@ -3542,7 +3668,7 @@ phase_source() {
     # one: /, /persistent, /boot and /boot/efi, dumped as they are, with
     # its LUKS2 header kept (dflags, below).
     local deepin=0
-    case $(sshk "$gkey" 'if [ -f /persistent/ostree/data/status.list ] && grep -sqxE "ID=\"?deepin\"?" /etc/os-release /usr/lib/os-release; then echo deepin; elif [ -e /run/ostree-booted ]; then echo ostree; elif [ -f /usr/share/abroot/abroot.json ] && command -v abroot >/dev/null; then echo abroot; elif [ -d /var/guix/profiles ] && command -v guix >/dev/null; then echo guix; elif command -v tukit >/dev/null && findmnt -no OPTIONS / | tr , "\n" | grep -qx ro; then echo tu; elif [ -f /data/freenas-v1.db ] && command -v midclt >/dev/null; then echo truenas; elif grep -qxE "ID=\"?org[.]gnome[.]os\"?" /usr/lib/os-release 2>/dev/null && lsblk -no PARTLABEL | grep -q "^gnomeos_usr_"; then echo gnomeos; elif [ -d /system/etc.mstack.v ] && ls /system/kde-linux_*.erofs >/dev/null 2>&1; then echo kdelinux; else echo plain; fi') in
+    case $(sshk "$gkey" 'if [ -f /persistent/ostree/data/status.list ] && grep -sqxE "ID=\"?deepin\"?" /etc/os-release /usr/lib/os-release; then echo deepin; elif [ -e /run/ostree-booted ]; then echo ostree; elif [ -f /usr/share/abroot/abroot.json ] && command -v abroot >/dev/null; then echo abroot; elif [ -d /var/guix/profiles ] && command -v guix >/dev/null; then echo guix; elif command -v tukit >/dev/null && findmnt -no OPTIONS / | tr , "\n" | grep -qx ro; then echo tu; elif [ -f /data/freenas-v1.db ] && command -v midclt >/dev/null; then echo truenas; elif grep -qxE "ID=\"?org[.]gnome[.]os\"?" /usr/lib/os-release 2>/dev/null && lsblk -no PARTLABEL | grep -q "^gnomeos_usr_"; then echo gnomeos; elif [ -d /system/etc.mstack.v ] && ls /system/kde-linux_*.erofs >/dev/null 2>&1; then echo kdelinux; elif [ -f /usr/lib/steamos-atomupd/client.conf ] && { command -v holo-bootconf || command -v steamos-bootconf; } >/dev/null; then echo steamos; else echo plain; fi') in
         ostree) ostree_source || { vm_down "$gkey"; return; } ;;
         abroot) abroot_source || { vm_down "$gkey"; return; } ;;
         guix) guix_source || { vm_down "$gkey"; return; } ;;
@@ -3550,6 +3676,7 @@ phase_source() {
         truenas) truenas_source || { vm_down "$gkey"; return; } ;;
         kdelinux) kdelinux_source || { vm_down "$gkey"; return; } ;;
         gnomeos) gnomeos_source || { vm_down "$gkey"; return; } ;;
+        steamos) steamos_source || { vm_down "$gkey"; return; } ;;
         deepin) deepin=1 ;;
         plain) ;;
         *) bad "source: no answer over SSH to whether it is ostree"; vm_down "$gkey"; return ;;
@@ -3669,6 +3796,7 @@ phase_backup() {
     # (The raw volumes' images are in the backup; the record is of the tree without them, as the restore makes it.)
     rawvol_unstage
     python3 "$T/compare/fsmeta.py" record "$SRC_MP" "$(ht_meta_new src)" > "$R/logs/fsmeta-src.log" 2>&1 || bad "fsmeta record of the source"
+    steamos_origins "$SRC_MP" source "$R/dumps/src.json"
     esp_record "$SRC_MP" src >> "$R/logs/esp-record.log" 2>&1 || bad "record the source's ESPs that nothing mounts (logs/esp-record.log)"
     truenas_record "$SRC_MP" src
     rawpart_unstage
@@ -4200,6 +4328,7 @@ phase_verify() {
         HT_MOUNTED=$DST_MP
         python3 "$T/compare/fsmeta.py" record "$DST_MP" "$(ht_meta_new dst)" "${BS2_FSMETA[@]}" > "$R/logs/fsmeta-dst.log" 2>&1
         [[ $VARIANT != bs2 ]] || bs2_after_dst_record
+        steamos_origins "$DST_MP" restored
         esp_record "$DST_MP" dst >> "$R/logs/esp-record.log" 2>&1 || bad "record the restored ESPs that nothing mounts (logs/esp-record.log)"
         truenas_record "$DST_MP" dst
         mok_check "$DST_MP"
@@ -4219,6 +4348,10 @@ phase_verify() {
         local kdl=(); [[ ! -s $R/logs/source-kdelinux-versions.txt ]] || kdl=(--kdelinux "$(head -n 1 "$R/logs/source-kdelinux-versions.txt")")
         # (GNOME OS: the ESP held to the source's bytes, the staged raw images left out: judge.py's GNOMEOS_SOURCE.)
         ! gnomeos_is || kdl+=(--gnomeos)
+        # (SteamOS: what the /etc overlays' origins, which load rewrites, name in each tree; without both a DIFF.)
+        if steamos_is && [[ -s $R/logs/source-steamos-origins.json && -s $R/logs/restored-steamos-origins.json ]]; then
+            kdl+=(--steamos-origins "$R/logs/source-steamos-origins.json" "$R/logs/restored-steamos-origins.json")
+        fi
         # (EasyOS: a running one's dump, so load's reset of its running
         # flags is expected, and required: judge.py's easyos_flags.)
         ((easyos)) && kdl+=(--easyos-dump "$R/dumps/src.json")
@@ -4356,6 +4489,8 @@ sys.exit(0 if (d.get("boot") or {}).get("deepin") and (d.get("storage") or {}).g
     [[ ! -f $R/logs/source-kdelinux-versions.txt ]] || kdelinux_verify
     # And a GNOME OS source's other versions, by bootctl set-oneshot.
     ! gnomeos_is || gnomeos_verify
+    # And a SteamOS source's other slot and its default again, by --reboot-other.
+    ! steamos_is || steamos_verify
     if [[ $VARIANT == bs2 ]]; then bs2_restored_down; else vm_down "$gkey"; fi
     # A GNOME OS source with GTPM: cell d, the restored disk on a new machine.
     gnomeos_cell_d
@@ -4378,8 +4513,14 @@ sys.exit(0 if (d.get("boot") or {}).get("deepin") and (d.get("storage") or {}).g
 # t2-only: rolog
     [[ -z $ROLOG ]] || rolog_judge_src
 # t2-only-end
+    # SteamOS: what the restored /etc overlays' origins named before the first
+    # boot, which the restored system may have changed by its dump, and what
+    # the source's did on its disk, which it may have changed after its dump.
+    local preboot=()
+    ! steamos_is || [[ ! -s $R/logs/restored-steamos-origins.json ]] || preboot=(--steamos-preboot "$R/logs/restored-steamos-origins.json")
+    ! steamos_is || [[ ! -s $R/logs/source-steamos-origins.json ]] || preboot+=(--steamos-source "$R/logs/source-steamos-origins.json")
     # (--reformat first: --degraded has to come right before the dumps.)
-    if python3 "$HERE/judge.py" "${REFORMAT[@]}" "${how[@]}" "$jsrc" "$R/dumps/dst.json" > "$R/logs/judge.txt" 2>&1; then
+    if python3 "$HERE/judge.py" "${REFORMAT[@]}" "${preboot[@]}" "${how[@]}" "$jsrc" "$R/dumps/dst.json" > "$R/logs/judge.txt" 2>&1; then
         ok "the dumps agree ($(tail -1 "$R/logs/judge.txt"))"
     else
         bad "the dumps differ: $(grep -c '^DIFF' "$R/logs/judge.txt") fields (logs/judge.txt)"

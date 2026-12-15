@@ -199,6 +199,14 @@ UEFI.add("tuxedo")
 NEW_GUESTS.add("tuxedo")
 PM["apt"] += " tuxedo"
 PM_OF["tuxedo"] = "apt"
+# steamos3 (2026-12-14, docs/design/steamos.md S8): SticTest2's (S6), GuestTest2's and a HoltTest2
+# source (1Obscure), UEFI; steamos-update (in-guest.sh's Linux.steamos).
+GUESTS.append("steamos3")
+UEFI.add("steamos3")
+NEW_GUESTS.add("steamos3")
+LINUX_PMS += ("steamos",)
+PM["steamos"] = "steamos3"
+PM_OF["steamos3"] = "steamos"
 # deepin25 (2026-12-14, docs/design/deepin.md "The farm guest"): a HoltTest2 source only (family
 # Obscure; HOLT_ONLY: immutable deepin has no vm-update path, so no GuestTest2 cell), UEFI, held
 # until its corpus dump; no SticTest2 check.

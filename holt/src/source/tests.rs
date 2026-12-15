@@ -1551,12 +1551,13 @@ fn a_degraded_encrypted_pool_is_imported_read_only_and_mounted() {
     assert_eq!(d.get_arr("vdevs").unwrap().len(), 2);
     // The root by mountpoint / (no bootfs), ZBM's inactive one passed over.
     assert_eq!(v.str_at(&["root", "dataset"]), Some("rpool/ROOT/void"));
+    // Datasets and fstab's lines in one list, in path order (audit open-4).
     assert_eq!(
         f.mounted(),
         [
             ALT.to_string(),
-            format!("{ALT}/home"),
-            format!("{ALT}/boot/efi")
+            format!("{ALT}/boot/efi"),
+            format!("{ALT}/home")
         ]
     );
     let un: Vec<&str> = v
@@ -3250,6 +3251,108 @@ fn the_btrfs_default_subvolume_doesnt_overrule_fstab_and_the_kernel_line() {
 }
 
 #[test]
+fn the_btrfs_root_is_the_one_the_boot_entries_name_else_refused_when_unclear() {
+    let outcome = |f: &Fake| {
+        let (c, v) = open(f, &opts(&["vda"], &[]));
+        match v.str_at(&["root", "subvol"]) {
+            Some(s) if c == 0 => s.to_string(),
+            _ => refusal(&v).0,
+        }
+    };
+    let rolled_back = || {
+        btrfs_roots(
+            "ID 5 (FS_TREE)\n",
+            "ID 256 gen 9 top level 5 parent_uuid - path @.broken\n\
+             ID 257 gen 9 top level 5 parent_uuid - path @home\n\
+             ID 258 gen 9 top level 5 parent_uuid 1-2 path @snapshots/1\n\
+             ID 259 gen 9 top level 5 parent_uuid 3-4 path @\n",
+            &[
+                (256, "@.broken", "@"),
+                (258, "@snapshots/1", "@"),
+                (259, "@", "@"),
+            ],
+            259,
+        )
+    };
+    // No kernel command line to read (a UKI's is in the EFI binary): the
+    // moved-aside root's fstab mounts / from @, which holds a root too.
+    let unread = rolled_back().content("/dev/vda1", &[("grub/grub.cfg", "")]);
+    let (_, v) = open(&unread, &opts(&["vda"], &[]));
+    let (code, text) = refusal(&v);
+    assert_eq!(code, "two_roots", "{}", v.pretty());
+    assert!(text.contains("@.broken") && text.contains("mounts / from @"), "{text}");
+    // A line whose root= is another filesystem boots another system.
+    let other = rolled_back().content(
+        "/dev/vda1",
+        &[(
+            "grub/grub.cfg",
+            "linux /vmlinuz root=UUID=FS1 rootflags=subvol=@\nlinux /vmlinuz root=UUID=BOOT rootflags=subvol=@snapshots/1\n",
+        )],
+    );
+    // The old root deleted after the rollback: only snapshots hold a root
+    // (no_root before), the boot entries name @.
+    let deleted = btrfs_roots(
+        "ID 5 (FS_TREE)\n",
+        "ID 257 gen 9 top level 5 parent_uuid - path @home\n\
+         ID 258 gen 9 top level 5 parent_uuid 1-2 path @snapshots/1\n\
+         ID 259 gen 9 top level 5 parent_uuid 3-4 path @\n",
+        &[(258, "@snapshots/1", "@"), (259, "@", "@")],
+        259,
+    );
+    // openSUSE with systemd-boot: an entry for each snapshot, / by the
+    // default subvolume (no subvol= in fstab), the first install's root
+    // not a snapshot.
+    let suse_fstab = "UUID=FS1 / btrfs defaults 0 0\nUUID=BOOT /boot ext4 defaults 1 2\n";
+    let suse = btrfs_roots(
+        "ID 260 gen 9 top level 256 path @/.snapshots/5/snapshot\n",
+        "ID 256 gen 9 top level 5 parent_uuid - path @\n\
+         ID 257 gen 9 top level 256 parent_uuid - path @/.snapshots/1/snapshot\n\
+         ID 260 gen 9 top level 256 parent_uuid 5-6 path @/.snapshots/5/snapshot\n",
+        &[
+            (257, "@/.snapshots/1/snapshot", "@/.snapshots/1/snapshot"),
+            (260, "@/.snapshots/5/snapshot", "@/.snapshots/5/snapshot"),
+        ],
+        260,
+    )
+    .content(
+        "/dev/vda2",
+        &[
+            ("@/.snapshots/1/snapshot/etc/fstab", suse_fstab),
+            ("@/.snapshots/5/snapshot/etc/fstab", suse_fstab),
+        ],
+    );
+    // The same with GRUB, which names no subvolume: the default boots.
+    let mut suse_grub = btrfs_roots(
+        "ID 260 gen 9 top level 256 path @/.snapshots/5/snapshot\n",
+        "ID 256 gen 9 top level 5 parent_uuid - path @\n\
+         ID 257 gen 9 top level 256 parent_uuid - path @/.snapshots/1/snapshot\n\
+         ID 260 gen 9 top level 256 parent_uuid 5-6 path @/.snapshots/5/snapshot\n",
+        &[(260, "@/.snapshots/5/snapshot", "x")],
+        260,
+    )
+    .content(
+        "/dev/vda2",
+        &[("@/.snapshots/5/snapshot/etc/fstab", suse_fstab)],
+    )
+    .content("/dev/vda1", &[("grub/grub.cfg", "linux /vmlinuz root=UUID=FS1 ro\n")]);
+    // A mount without subvol= gets the default.
+    let mut suse = suse;
+    for f in [&mut suse, &mut suse_grub] {
+        f.default_sub
+            .insert("/dev/vda2".into(), "@/.snapshots/5/snapshot".into());
+    }
+    assert_eq!(
+        [
+            outcome(&other),
+            outcome(&deleted),
+            outcome(&suse),
+            outcome(&suse_grub)
+        ],
+        ["@", "@", "@/.snapshots/5/snapshot", "@/.snapshots/5/snapshot"]
+    );
+}
+
+#[test]
 fn a_legacy_or_none_zfs_dataset_fstab_doesnt_name_isnt_passed_over_in_silence() {
     // rpool/varlog, mountpoint=legacy, mounted at /var/log by a systemd
     // var-log.mount unit and not by fstab; rpool/old, mountpoint=none.  Each
@@ -3266,6 +3369,71 @@ fn a_legacy_or_none_zfs_dataset_fstab_doesnt_name_isnt_passed_over_in_silence() 
         .filter(|ds| !doc.contains(ds))
         .collect();
     assert_eq!(unnamed, Vec::<&str>::new(), "exit {c}: {}", v.pretty());
+}
+
+#[test]
+fn legacy_and_none_datasets_are_looked_into_and_those_with_files_listed() {
+    let f = zfs_fake("ONLINE")
+        .text(
+            &["zfs", "list", "-r", "-H", "-o", "name,canmount,mountpoint,keystatus,mounted", "-t", "filesystem", "rpool"],
+            &format!(
+                "rpool\toff\tnone\t-\tno\nrpool/ROOT/void\tnoauto\t{ALT}\tavailable\tyes\nrpool/ROOT/old\tnoauto\t{ALT}\tavailable\tno\n\
+                 rpool/home\ton\t{ALT}/home\tavailable\tno\nrpool/varlog\ton\tlegacy\t-\tno\nrpool/lxd\tnoauto\tlegacy\t-\tno\nrpool/empty\ton\tnone\t-\tno\n\
+                 rpool/locked\ton\tlegacy\tunavailable\tno\nrpool/bad\ton\tnone\t-\tno\nrpool/lf\ton\tlegacy\t-\tno\nrpool/gone\toff\tlegacy\t-\tno\n"
+            ),
+        )
+        .content(
+            "rpool/ROOT/void",
+            &[
+                ("etc/fstab", "UUID=EF /boot/efi vfat defaults 0 0\nrpool/lf /opt/lf zfs defaults 0 0\n"),
+                ("opt/lf/.k", ""),
+            ],
+        )
+        .content("rpool/varlog", &[("syslog", "")])
+        .content("rpool/lxd", &[("c1/rootfs/etc/hostname", "")])
+        .content("rpool/lf", &[("x", "")])
+        .words(&["mount", "-t", "zfs", "rpool/bad"], Out::fail(1, "cannot mount"));
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    let un: Vec<(String, String)> = v
+        .get_arr("unmounted")
+        .unwrap()
+        .iter()
+        .map(|u| {
+            (
+                u.get_str("name").unwrap_or_default().to_string(),
+                u.get_str("why").unwrap_or_default().to_string(),
+            )
+        })
+        .filter(|u| u.0 != "rpool/ROOT/old")
+        .collect();
+    let names: Vec<&str> = un.iter().map(|u| u.0.as_str()).collect();
+    // The fstab line's is mounted; canmount=off is never mounted (the
+    // container datasets), as before.
+    assert_eq!(names, ["rpool/varlog", "rpool/lxd", "rpool/locked", "rpool/bad"], "{un:?}");
+    assert!(un[0].1.contains("mountpoint=legacy") && un[0].1.contains("holds files"), "{un:?}");
+    assert!(un[2].1.contains("key isn't loaded"), "{un:?}");
+    assert!(un[3].1.contains("mountpoint=none") && un[3].1.contains("won't mount"), "{un:?}");
+    let notes = v.get_arr("notes").unwrap();
+    assert!(
+        notes.iter().any(|n| n.compact().contains("rpool/empty") && n.compact().contains("no files")),
+        "{}",
+        v.pretty()
+    );
+    assert!(f.called("mount -t zfs -o ro,zfsutil rpool/empty"));
+    assert!(f.called("mount -t zfs -o ro rpool/varlog"));
+    assert_eq!(
+        f.mounted(),
+        [
+            ALT.to_string(),
+            format!("{ALT}/boot/efi"),
+            format!("{ALT}/home"),
+            format!("{ALT}/opt/lf")
+        ]
+    );
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
 }
 
 /// `zfs_fake` with /home an ext4 of its own (vda4) and, for rpool/home,

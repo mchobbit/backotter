@@ -1502,9 +1502,16 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   --forget`, then the internal devices only).  The one root: the
   filesystem with `/etc/fstab` and an os-release (a pool's `bootfs`, ZFS
   Boot Menu's active one or the dataset at `/`, the canmount=on one when
-  several are; ABRoot's present root by `vos-boot`'s grub.cfg; a btrfs
-  root inside another, such as an nspawn machine, is its content); two
-  are `two_roots`.  The names are read from the root, and from the
+  several are; ABRoot's present root by `vos-boot`'s grub.cfg; on btrfs
+  the subvolume the kernel command lines' `rootflags=subvol=` or
+  `subvolid=` name (grub.cfg, loader entries, /etc/kernel/cmdline,
+  grub's defaults, in the root and on its /boot, /efi and /boot/efi; a
+  rolled-back root is a snapshot), the default among several named
+  unless two are not snapshots, else with none named the default
+  subvolume or the non-snapshot one, refused when that one's fstab
+  mounts / from another subvolume holding a root; a btrfs root inside
+  another, such as an nspawn machine, is its content); two are
+  `two_roots`.  The names are read from the root, and from the
   installed system's /boot, /efi and /boot/efi (loader entries,
   grub.cfg) when the root doesn't name a mapping.  When the installed
   system's crypttab, mdadm.conf or kernel command line names a mapping or array
@@ -1512,8 +1519,12 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   that a dump sees what the system sees.  Then the rest by fstab (devices
   that resolve outside the named disks refused; only ext2/3/4, XFS,
   btrfs and vfat, the types with a write-free read-only mount S1 proved)
-  and the pools' datasets, parents first (another boot environment's
-  children left out).
+  and the pools' datasets, in one list in path order, so that a parent
+  is mounted first whichever kind each is (another boot environment's
+  children left out).  A dataset with mountpoint `legacy` that no fstab
+  line mounts, or `none` (canmount on or noauto), is mounted read-only
+  at the probe directory to look into: empty, a note; holding files,
+  listed in `unmounted`; then unmounted.
 - `extra` (stick-stacks D9): the boot filesystems the installed system
   never mounts, mounted read-only after fstab's so the backup holds them
   (`src/source/extra.rs`).  `target` is the path the backup has each at.
@@ -1561,7 +1572,9 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   Open goes on; the caller warns.
 - `unmounted`: what isn't backed up (D8): `subvolume` (btrfs subvolumes
   outside the mounted trees: snapshots, other roots), `dataset`
-  (canmount off or noauto, other boot environments and their children),
+  (canmount off or noauto, other boot environments and their children;
+  mountpoint `legacy` with no fstab line or `none`, holding files, its
+  key not loaded or not mountable to look),
   `lv` (`VG/LV` LVM skips at activation, such as a thin snapshot),
   `swap`, `missing` (a nofail or noauto fstab entry whose device isn't
   here), `filesystem` (ABRoot's other root; with `--allow-uncovered`, a

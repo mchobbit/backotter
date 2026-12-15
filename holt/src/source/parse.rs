@@ -751,6 +751,57 @@ pub fn cmdline_luks_name(text: &str, uuid: &str) -> Option<String> {
     None
 }
 
+/// A btrfs subvolume a kernel command line boots as `/`:
+/// `rootflags=subvol=PATH` (PATH from the top level, without its leading
+/// `/`) or `rootflags=subvolid=ID`, with the line's `root=` when it has
+/// one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootSubvol {
+    pub root: Option<String>,
+    pub subvol: Option<String>,
+    pub subvolid: Option<u64>,
+}
+
+/// Each line of TEXT (grub.cfg, a loader entry, /etc/kernel/cmdline,
+/// grub's defaults) whose `rootflags=` names a subvolume.  A line with
+/// `subvolid=` is taken by its ID, as the kernel does.
+pub fn cmdline_root_subvols(text: &str) -> Vec<BootSubvol> {
+    let mut out = Vec::new();
+    for l in text.lines() {
+        let words: Vec<&str> = l
+            .split(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+            .filter(|w| !w.is_empty())
+            .collect();
+        let Some(flags) = words
+            .iter()
+            .rev()
+            .find_map(|w| w.strip_prefix("rootflags="))
+        else {
+            continue;
+        };
+        let mut b = BootSubvol {
+            root: words
+                .iter()
+                .rev()
+                .find_map(|w| w.strip_prefix("root="))
+                .map(str::to_string),
+            subvol: None,
+            subvolid: None,
+        };
+        for o in flags.split(',') {
+            if let Some(p) = o.strip_prefix("subvol=") {
+                b.subvol = Some(p.trim_start_matches('/').to_string());
+            } else if let Some(i) = o.strip_prefix("subvolid=") {
+                b.subvolid = i.parse().ok();
+            }
+        }
+        if b.subvol.is_some() || b.subvolid.is_some() {
+            out.push(b);
+        }
+    }
+    out
+}
+
 /// The default menu entry's root label (`vos-a` or `vos-b`) in `ABRoot`'s
 /// `grub.cfg` on `vos-boot`: `set default=N`, then the Nth `menuentry`'s
 /// `configfile` line.
@@ -1022,6 +1073,31 @@ mod tests {
         let alpine = format!("default_kernel_opts=\"cryptroot=UUID={u} cryptdm=lukscrypt\"");
         assert_eq!(cmdline_luks_name(&alpine, u).as_deref(), Some("lukscrypt"));
         assert_eq!(cmdline_luks_name(&alpine, "ffff"), None);
+    }
+
+    #[test]
+    fn rootflags_subvolumes() {
+        let cfg = "menuentry 'Ubuntu' {\n\tlinux\t/@/boot/vmlinuz root=UUID=F ro rootflags=subvol=@  quiet splash\n}\n\tlinux /vmlinuz root=/dev/sda2 rootflags=compress=zstd,subvolid=259\nGRUB_CMDLINE_LINUX=\"rootflags=subvol=/@snapshots/1/snapshot\"\nlinux /vmlinuz root=UUID=F ro quiet\n";
+        assert_eq!(
+            cmdline_root_subvols(cfg),
+            [
+                BootSubvol {
+                    root: Some("UUID=F".into()),
+                    subvol: Some("@".into()),
+                    subvolid: None
+                },
+                BootSubvol {
+                    root: Some("/dev/sda2".into()),
+                    subvol: None,
+                    subvolid: Some(259)
+                },
+                BootSubvol {
+                    root: None,
+                    subvol: Some("@snapshots/1/snapshot".into()),
+                    subvolid: None
+                },
+            ]
+        );
     }
 
     #[test]

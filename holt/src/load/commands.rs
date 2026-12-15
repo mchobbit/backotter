@@ -3569,7 +3569,15 @@ impl Builder<'_> {
         // temporary key's (the source's first keyslot's): cryptsetup asks
         // for it on the terminal, twice.  The temporary key opens the
         // container until boot replaces it with the restored key file.
-        let ask = ((cryptodisk || hook_key.is_some()) && !given)
+        // The keyslots' numbers as the source's (`own_slots`): a temporary
+        // key in one the source doesn't use, the new passphrase in the
+        // source passphrase's.
+        let asks = (cryptodisk || hook_key.is_some()) && !given && key.is_some();
+        let slots = own_slots(&c, !given && key.is_some(), asks);
+        if slots.format_arg {
+            a.push(format!("--key-slot={}", slots.format));
+        }
+        let ask = asks
             .then(|| key.clone())
             .flatten()
             .map(|tmp| {
@@ -3586,6 +3594,9 @@ impl Builder<'_> {
                         })
                         .cloned(),
                 );
+                if let (Some(n), true) = (slots.ask, slots.ask_arg) {
+                    add.push(format!("--key-slot={n}"));
+                }
                 add.push(dev.clone());
                 let why = match &hook_key {
                     Some(k) => format!(
@@ -8844,29 +8855,38 @@ impl Builder<'_> {
     /// file K to the LUKS device UNDER (the source's content C), each
     /// shell-quoted with a space before it: the source's keyslot's cost
     /// (`key_file_keyslot_cost`), and its number (`--key-slot`, which
-    /// without `--new-key-slot` is the new keyslot's) unless one of TAKEN,
-    /// the keyslots load made before it, has that number.  Where the cost
+    /// without `--new-key-slot` is the new keyslot's) unless one of OWN,
+    /// the keyslots load made before it (`own_slots`), has that number
+    /// (then cryptsetup's lowest free one, and a note).  Where the cost
     /// can't be told, none (cryptsetup's benchmark) and a coded note.
-    fn key_file_cost(&mut self, c: &Value, under: &str, k: &str, taken: &[u64]) -> String {
+    fn key_file_cost(&mut self, c: &Value, under: &str, k: &str, own: OwnSlots) -> String {
         let luks = if s(c, "version").as_deref() == Some("1") {
             "LUKS1"
         } else {
             "LUKS2"
         };
+        let taken: Vec<u64> = std::iter::once(own.format).chain(own.ask).collect();
         match key_file_keyslot_cost(c) {
             Ok(cost) => {
                 if let Some(m) = cost.memory {
                     self.pbkdf_memory.push((under.to_string(), m));
                 }
                 let mut args = cost.args;
-                if let Some(n) = cost.slot.filter(|n| !taken.contains(n)) {
-                    args.push(format!("--key-slot={n}"));
+                match cost.slot {
+                    Some(n) if !taken.contains(&n) => args.push(format!("--key-slot={n}")),
+                    // The source had one keyslot, the key file's, and
+                    // --key-file's key took its number.
+                    Some(n) => self.notes.push(format!(
+                        "{luks} on {under}: the keyslot of the restored key file {k}, if one is added (none is when the key given opens the container already), can't have the source's number {n}, which load's keyslot {} has: cryptsetup gives it the lowest free one",
+                        if own.format == n { "luksFormat's" } else { "for the passphrase" }
+                    )),
+                    None => {}
                 }
                 args.iter().map(|a| format!(" {}", shell_quote(a))).collect()
             }
             Err(why) => {
                 self.coded_note(
-                    Note::new(NoteCode::LuksPbkdf, format!("{luks} on {under}: the keyslot of the restored key file {k} gets cryptsetup's default PBKDF, benchmarked here, not the source's cost: {why}"))
+                    Note::new(NoteCode::LuksPbkdf, format!("{luks} on {under}: the keyslot of the restored key file {k}, if one is added (none is when the key given opens the container already), gets cryptsetup's default PBKDF, benchmarked here, not the source's cost: {why}"))
                         .with("dev", under)
                         .with("key_file", k),
                 );
@@ -9011,7 +9031,7 @@ impl Builder<'_> {
                     shell_quote(&under),
                 );
                 // luksFormat's keyslot (0) is --key-file's.
-                let cost = self.key_file_cost(&content, &under, &k, &[0]);
+                let cost = self.key_file_cost(&content, &under, &k, own_slots(&content, false, false));
                 out.push(
                     Cmd::new(&["sh", "-c", &luks_key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={g}{new_slice}{cost} {u} {r}"))])
                         .why(format!("{open_as}: the restored key file {k}{of_hook}, a keyslot beside --key-file's, unless it opens {under} already"))
@@ -9048,9 +9068,10 @@ impl Builder<'_> {
                     shell_quote(&tmp),
                     shell_quote(&under),
                 );
-                // luksFormat's keyslot (0) is the temporary key's, assemble's
-                // luksAddKey's (1) the passphrase's.
-                let cost = self.key_file_cost(&content, &under, &k, &[0, 1]);
+                // luksFormat's keyslot is the temporary key's, assemble's
+                // luksAddKey's the passphrase's (`own_slots`, as assemble
+                // placed them).
+                let cost = self.key_file_cost(&content, &under, &k, own_slots(&content, true, true));
                 // Run again (a boot stage tried again before its key
                 // steps all ran) it adds no second keyslot of the same key
                 // and removes the temporary one only while it still opens.
@@ -9073,8 +9094,8 @@ impl Builder<'_> {
                 shell_quote(&tmp),
                 shell_quote(&under),
             );
-            // luksFormat's keyslot (0) is the temporary key's.
-            let cost = self.key_file_cost(&content, &under, &k, &[0]);
+            // luksFormat's keyslot is the temporary key's (`own_slots`).
+            let cost = self.key_file_cost(&content, &under, &k, own_slots(&content, true, false));
             out.push(
                 Cmd::new(&["sh", "-c", &luks_key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={x}{new_slice}{cost} {u} {r}"))])
                     .why(format!("{open_as}: the restored key file {k}, unless it opens {under} already"))
@@ -11149,6 +11170,81 @@ pub(crate) enum OptionalData {
     Bytes(Vec<u8>),
 }
 
+/// The source's keyslot numbers in the LUKS content C: LUKS2 every
+/// keyslot's id (a token's too), LUKS1 `keyslots_numbers`; None where the
+/// dump doesn't have them (a LUKS1 dump older than that field).
+pub(crate) fn luks_source_slots(c: &Value) -> Option<Vec<u64>> {
+    let ids: Vec<u64> = if s(c, "version").as_deref() == Some("1") {
+        c.get("keyslots_numbers")?
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_u64)
+            .collect()
+    } else {
+        c.get("keyslots")?
+            .as_array()?
+            .iter()
+            .filter_map(|k| s(k, "id")?.parse().ok())
+            .collect()
+    };
+    Some(ids)
+}
+
+/// The keyslot numbers load's own keys take in a LUKS container it makes
+/// anew, before the restored key file's (`own_slots`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OwnSlots {
+    /// luksFormat's key's keyslot, and whether luksFormat names it
+    /// (`--key-slot`; else cryptsetup's own, 0).
+    pub(crate) format: u64,
+    pub(crate) format_arg: bool,
+    /// The passphrase's keyslot assemble adds beside a temporary key (GRUB
+    /// cryptodisk, mkinitcpio's encrypt hook), and whether its luksAddKey
+    /// names it (else cryptsetup's own: the lowest free one).
+    pub(crate) ask: Option<u64>,
+    pub(crate) ask_arg: bool,
+}
+
+/// Where load's own keys go in the LUKS content C it makes anew, so that
+/// the restored container's keyslots have the source's numbers: a
+/// temporary key (TEMP) goes in the lowest keyslot the source doesn't use
+/// (LUKS1 has 8, LUKS2 32), and is removed once the restored key file has
+/// its own; the passphrase assemble asks for beside it (ASK) takes the
+/// source passphrase's number (`luks_passphrase_keyslot`'s id; LUKS1 the
+/// first active slot).  With --key-file (not TEMP) luksFormat's keyslot is
+/// 0, as the source's passphrase's is in every installer's layout.  Where
+/// the dump has no numbers, cryptsetup's own choice, as before.
+pub(crate) fn own_slots(c: &Value, temp: bool, ask: bool) -> OwnSlots {
+    let v1 = s(c, "version").as_deref() == Some("1");
+    let src = luks_source_slots(c).filter(|v| !v.is_empty());
+    let max: u64 = if v1 { 8 } else { 32 };
+    let free = match (&src, temp) {
+        (Some(v), true) => (0..max).find(|n| !v.contains(n)),
+        _ => None,
+    };
+    let (format, format_arg) = free.map_or((0, false), |m| (m, true));
+    let pass = if v1 {
+        src.as_ref().and_then(|v| v.first().copied())
+    } else {
+        src.as_ref()
+            .and_then(|_| s(&luks_passphrase_keyslot(c), "id")?.parse().ok())
+    };
+    let (ask, ask_arg) = if ask {
+        match pass.filter(|p| *p != format && *p < max) {
+            Some(p) => (Some(p), true),
+            None => (Some(u64::from(format == 0)), false),
+        }
+    } else {
+        (None, false)
+    };
+    OwnSlots {
+        format,
+        format_arg,
+        ask,
+        ask_arg,
+    }
+}
+
 /// What the keyslot load adds for a restored key file (`restored_key_files`)
 /// takes from the source's: luksAddKey's options.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11158,7 +11254,8 @@ pub(crate) struct KeyFileSlotCost {
     /// luksFormat's for the passphrase's keyslot (`Builder::luks`); LUKS1's
     /// the iterations alone (its PBKDF and hash are the header's).
     pub(crate) args: Vec<String>,
-    /// The source keyslot's number (LUKS2: the dump records it).
+    /// The source keyslot's number (LUKS2's id; LUKS1's from
+    /// `keyslots_numbers`, None in a dump older than it).
     pub(crate) slot: Option<u64>,
     /// Its argon2 memory cost, KiB.
     pub(crate) memory: Option<u64>,
@@ -11185,6 +11282,18 @@ pub(crate) fn key_file_keyslot_cost(c: &Value) -> Result<KeyFileSlotCost, String
             .flatten()
             .filter_map(Value::as_u64)
             .collect();
+        let numbers: Vec<u64> = c
+            .get("keyslots_numbers")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .collect();
+        // The key file's slot number: the same place in `keyslots_numbers`
+        // (a dump older than it: none).
+        let slot = (numbers.len() == its.len())
+            .then(|| numbers.last().copied())
+            .flatten();
         let t = match its.as_slice() {
             [only] | [_, only] => Some(*only),
             [] if num(c, "keyslots_active") == Some(1) => num(c, "keyslot_iterations"),
@@ -11201,7 +11310,7 @@ pub(crate) fn key_file_keyslot_cost(c: &Value) -> Result<KeyFileSlotCost, String
             .ok_or("the dump has no PBKDF2 iterations for it")?;
         return Ok(KeyFileSlotCost {
             args: vec![format!("--pbkdf-force-iterations={t}")],
-            slot: None,
+            slot,
             memory: None,
         });
     }

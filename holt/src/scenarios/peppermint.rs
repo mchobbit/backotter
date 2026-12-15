@@ -242,12 +242,12 @@ fn peppermint_guest() {
     let asm = plan_text_of(b.stage(Stage::Assemble));
     let tmp = format!("{RUN_DIR}/keys/{}", open_as());
     assert!(
-        asm.contains(&format!("cryptsetup luksFormat --batch-mode --type=luks1 --volume-key-file={RUN_DIR}/keys/{}.volume-key --cipher=aes-xts-plain64 --key-size=512 --hash=sha256 --offset=4096 --pbkdf-force-iterations=7598376 --uuid={LUKS} --key-file={tmp} /dev/vdb2\n", open_as())),
+        asm.contains(&format!("cryptsetup luksFormat --batch-mode --type=luks1 --volume-key-file={RUN_DIR}/keys/{}.volume-key --cipher=aes-xts-plain64 --key-size=512 --hash=sha256 --offset=4096 --pbkdf-force-iterations=7598376 --uuid={LUKS} --key-slot=2 --key-file={tmp} /dev/vdb2\n", open_as())),
         "{asm}"
     );
     assert!(
         asm.contains(&format!(
-            "cryptsetup luksAddKey --key-file={tmp} --pbkdf-force-iterations=7598376 /dev/vdb2\n"
+            "cryptsetup luksAddKey --key-file={tmp} --pbkdf-force-iterations=7598376 --key-slot=0 /dev/vdb2\n"
         )),
         "GRUB's prompt gets a passphrase: {asm}"
     );
@@ -261,6 +261,12 @@ fn peppermint_guest() {
     let add = bt
         .find("sh -c 'cryptsetup open --test-passphrase --key-file=/mnt/bko-target/crypto_keyfile.bin /dev/vdb2 2>/dev/null;")
         .expect(&bt);
+    // The keyslots end as the source's: the temporary key in 2 (removed),
+    // the passphrase GRUB asks for in 0, the key file in 1 at its own cost.
+    assert!(
+        bt.contains(&format!("then cryptsetup luksAddKey --key-file={tmp} --pbkdf-force-iterations=1000000 --key-slot=1 /dev/vdb2 /mnt/bko-target/crypto_keyfile.bin; else cryptsetup luksAddKey --pbkdf-force-iterations=1000000 --key-slot=1 /dev/vdb2 /mnt/bko-target/crypto_keyfile.bin; fi")),
+        "{bt}"
+    );
     // No swap, so no resume= to keep: plain update-initramfs.
     let i = bt
         .find("chroot /mnt/bko-target update-initramfs -u -k all\n")
@@ -318,7 +324,7 @@ fn peppermint_guest() {
         "{asm}"
     );
     let bt = plan_text_of(b.stage(Stage::Boot));
-    assert!(bt.contains("cryptsetup luksAddKey --key-file=/root/disk-passphrase --pbkdf-force-iterations=1000000 /dev/vdb2 /mnt/bko-target/crypto_keyfile.bin") && bt.contains(INSTALL), "{bt}");
+    assert!(bt.contains("cryptsetup luksAddKey --key-file=/root/disk-passphrase --pbkdf-force-iterations=1000000 --key-slot=1 /dev/vdb2 /mnt/bko-target/crypto_keyfile.bin") && bt.contains(INSTALL), "{bt}");
 }
 
 /// What the removable-only step doesn't take: an EFI/ID directory with

@@ -281,5 +281,30 @@ class AliasDirTimesTest(unittest.TestCase):
         self.assertEqual(list(sj.ALIAS_DIRS), ["leap16"])
 
 
+class NewDumpFieldsTest(unittest.TestCase):
+    """A LUKS1 header's keyslots_iterations and keyslots_numbers (2026-12-15): NEW's dump has
+    them, OLD's not, so the source as OLD dumped it lacks them in the oldopen/newopen pair alone.
+    Excused there when OLD's side is absent, never a value that differs."""
+
+    PRE = "DIFF storage.disks.0.partitions.1.content."
+
+    def test_absent_on_olds_side(self):
+        for f in ("keyslots_iterations.0", "keyslots_iterations.1", "keyslots_numbers.1", "keyslots_numbers"):
+            ln = f'{self.PRE}{f}: "<absent>" -> 1000000'
+            self.assertIsNotNone(sj.intended_open("debian13-stack", [ln])[0][1], ln)
+
+    def test_a_value_that_differs(self):
+        for ln in (f"{self.PRE}keyslots_iterations.1: 1000000 -> 2000000",
+                   f'{self.PRE}keyslots_numbers.1: 1 -> "<absent>"',
+                   f"{self.PRE}keyslot_iterations: 1000000 -> 2000000",
+                   f'{self.PRE}keyslots_active: "<absent>" -> 2'):
+            self.assertIsNone(sj.intended_open("debian13-stack", [ln])[0][1], ln)
+
+    def test_the_guests_own_still_apply(self):
+        ln = 'DIFF storage.mounts.3.super_options: "rw,fmask=0077,dmask=0077" -> "rw,fmask=0177,dmask=0077"'
+        self.assertIsNotNone(sj.intended_open("arch-gptauto", [ln])[0][1])
+        self.assertIsNone(sj.intended_open("debian13-stack", [ln])[0][1])
+
+
 if __name__ == "__main__":
     unittest.main()

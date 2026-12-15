@@ -38,7 +38,7 @@ mkdir -p -m 700 /run/bko-holt/keys
 # cryptroot unlocks with the key file /etc/cryptsetup-keys.d/keyfile1.key on the restored system; until that's restored, a temporary key
 dd if=/dev/urandom of=/run/bko-holt/keys/cryptroot bs=64 count=1 status=none
 # LUKS2 on /dev/sdq2
-cryptsetup luksFormat --batch-mode --type=luks2 --cipher=aes-xts-plain64 --key-size=512 --sector-size=512 --offset=32768 --pbkdf=argon2id --pbkdf-memory=1048576 --pbkdf-parallel=4 --pbkdf-force-iterations=8 --hash=sha256 --luks2-metadata-size=16384 --luks2-keyslots-size=16744448 --uuid=bc000000-0000-4000-8000-000000000004 --key-file=/run/bko-holt/keys/cryptroot /dev/sdq2
+cryptsetup luksFormat --batch-mode --type=luks2 --cipher=aes-xts-plain64 --key-size=512 --sector-size=512 --offset=32768 --pbkdf=argon2id --pbkdf-memory=1048576 --pbkdf-parallel=4 --pbkdf-force-iterations=8 --hash=sha256 --luks2-metadata-size=16384 --luks2-keyslots-size=16744448 --uuid=bc000000-0000-4000-8000-000000000004 --key-slot=1 --key-file=/run/bko-holt/keys/cryptroot /dev/sdq2
 cryptsetup open --key-file=/run/bko-holt/keys/cryptroot /dev/sdq2 cryptroot
 mkdir -p -m 700 /run/bko-holt/lvm
 # volume group vg0: its metadata, for pvcreate and vgcfgrestore
@@ -139,7 +139,7 @@ sh -c 'mkdir -p -m 700 /run/bko-holt && find /mnt/bko-target \( -path /mnt/bko-t
 # ---- boot ----
 # refuses to start unless /mnt/bko-target/etc/fstab is the restored system's (its / matches the layout's)
 # cryptroot: the restored key file /etc/cryptsetup-keys.d/keyfile1.key, unless it opens /dev/sdq2 already
-sh -c 'cryptsetup open --test-passphrase --key-file=/mnt/bko-target/etc/cryptsetup-keys.d/keyfile1.key /dev/sdq2 2>/dev/null; s=$?; case $s in 0) : ;; 2) cryptsetup luksAddKey --key-file=/run/bko-holt/keys/cryptroot --pbkdf=argon2id --pbkdf-memory=1048576 --pbkdf-parallel=4 --pbkdf-force-iterations=8 /dev/sdq2 /mnt/bko-target/etc/cryptsetup-keys.d/keyfile1.key ;; *) echo "cryptsetup open --test-passphrase on /dev/sdq2: exit $s" >&2; exit $s ;; esac'
+sh -c 'cryptsetup open --test-passphrase --key-file=/mnt/bko-target/etc/cryptsetup-keys.d/keyfile1.key /dev/sdq2 2>/dev/null; s=$?; case $s in 0) : ;; 2) cryptsetup luksAddKey --key-file=/run/bko-holt/keys/cryptroot --pbkdf=argon2id --pbkdf-memory=1048576 --pbkdf-parallel=4 --pbkdf-force-iterations=8 --key-slot=0 /dev/sdq2 /mnt/bko-target/etc/cryptsetup-keys.d/keyfile1.key ;; *) echo "cryptsetup open --test-passphrase on /dev/sdq2: exit $s" >&2; exit $s ;; esac'
 # cryptroot: the temporary key, removed while it still opens /dev/sdq2
 sh -c '[ ! -e /run/bko-holt/keys/cryptroot ] || { cryptsetup open --test-passphrase --key-file=/run/bko-holt/keys/cryptroot /dev/sdq2 2>/dev/null; s=$?; case $s in 0) cryptsetup luksRemoveKey /dev/sdq2 /run/bko-holt/keys/cryptroot ;; 2) : ;; *) echo "cryptsetup open --test-passphrase on /dev/sdq2: exit $s" >&2; exit $s ;; esac; }'
 # the key steps are done: bko-holt's own keys go before anything runs from the restored system, each file zeroed first, by bko-holt itself (under --json, bko-rescue wipes its own on keys_done)

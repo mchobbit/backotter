@@ -1430,22 +1430,42 @@ swapped; only a dump-time key test could tell it apart.
 kdf_iterations) and, for PBKDF2, `--hash` (argon2 has none: luksAddKey's
 default AF hash, as the source's luksAddKey had), each shell-quoted; and
 `--key-slot=N` (without `--new-key-slot`, cryptsetup's backward-compatible
-meaning: the new keyslot's number) unless a keyslot load made earlier has
-N: luksFormat's 0 (the --key-file key or the temporary key), and in the
-GRUB-cryptodisk and encrypt-hook branch assemble's passphrase keyslot 1
-too. Nitrux with --key-file: `--key-slot=1`, as the source. LUKS1:
-`--pbkdf-force-iterations` alone (its PBKDF and hash are the header's). All
-three branches that add a keyslot (--key-file's, the temporary key's, and
-the GRUB/hook passphrase branch, both its luksAddKeys) take the same
-options.
+meaning: the new keyslot's number), the source keyslot's number. LUKS1:
+`--pbkdf-force-iterations` and the number alone (its PBKDF and hash are
+the header's). All three branches that add a keyslot (--key-file's, the
+temporary key's, and the GRUB/hook passphrase branch, both its
+luksAddKeys) take the same options.
+
+**Slot numbers** (the review's item 1, 2026-12-15; `own_slots`). The
+restored keyslots have the source's numbers, since judge.py compares
+keyslot ids. A temporary key goes in the lowest keyslot the source
+doesn't use (luksFormat `--key-slot=M`, within LUKS1's 8 and LUKS2's 32;
+a token's keyslot counts as used), and is removed once the key file has
+its own; the passphrase assemble asks for beside it (GRUB cryptodisk,
+the encrypt hook) gets the source passphrase's number
+(`luks_passphrase_keyslot`'s id; LUKS1 the first active slot); the key
+file's luksAddKey its own. So: a key-file-only container (chimera-uefi,
+gentoo-systemd) ends with the key file in 0 (before: 1); a Calamares
+pair restored without --key-file through cryptodisk or the hook ends 0
+passphrase, 1 key file (before: 1, 2); with --key-file (ht1, BackShot1)
+luksFormat is unchanged (slot 0) and the key file goes in 1, as before.
+Where a number can't be kept (the source had one keyslot, the key file's,
+and --key-file's key took 0) the key file's keyslot gets cryptsetup's
+lowest free one and the plan says so (a note); where the dump has no
+numbers (a LUKS1 dump older than `keyslots_numbers`) every keyslot gets
+cryptsetup's choice, as before. Nothing fails on an occupied keyslot: the
+numbers are chosen at plan time from what load itself made, and a boot
+stage run again adds nothing (the key test).
 
 **LUKS1's dump.** It recorded only the first active slot's iterations, so
 the probe (holt/src/probe/luks.rs) now records `keyslots_iterations`, every
-active slot's PBKDF2 iterations in slot order (no slot numbers: a restore
-whose keyslots sit beside a temporary one has the same order, not the same
-numbers, so judge.py compares them as they should match). Older dumps
-without it fall back as above (debian13-hostile's and pearos2611's corpus
-dumps: their golden plans gain the note, their luksAddKey is unchanged).
+active slot's PBKDF2 iterations in slot order, and `keyslots_numbers`,
+their numbers; judge.py compares both. Older dumps without them fall back
+as above (debian13-hostile's and pearos2611's corpus dumps: their golden
+plans gain the note, their luksAddKey is unchanged).
+testvm/realworld/stacks-judge.py excuses the two fields where OLD's dump
+lacks them, in the "dump src oldopen newopen" pair alone
+(`NEW_DUMP_FIELDS`).
 
 **cryptsetup's limits, tried** (cryptsetup 2.7.5 on chopin, a file
 container, CPUs faked to 2 through /sys/devices/system/cpu/online in a
@@ -1455,7 +1475,10 @@ sysconf): with `--pbkdf-force-iterations`, luksFormat and luksAddKey keep
 Threads 4, Memory 1048576); only a benchmarked keyslot is lowered ("Only 2
 active CPUs detected, PBKDF threads decreased", "Not enough physical
 memory detected, PBKDF max memory decreased", debug lines only). nx1
-agrees: keyslot 0 (forced) kept 4 threads on the 2-CPU rescue VM. So
+agrees: keyslot 0 (forced) kept 4 threads on the 2-CPU rescue VM. The
+rescue image's cryptsetup is 2.8.4, whose lib/utils_pbkdf.c (read by the
+review) skips the CPU and memory clamps for forced values too; only the
+library's 4 GiB maximum applies. So
 nothing is capped silently; a parallel cost above the CPUs only makes the
 unlock slower. What can fail is computing argon2 with more memory than the
 machine has ("Not enough available memory to open a keyslot"): the plan
@@ -1472,9 +1495,14 @@ pearOS, Peppermint, KaOS when it has a key file; debian13-hostile: slot
 1's iterations), and LUKS2 key-file-only containers (chimera-uefi,
 gentoo-systemd: the key file's keyslot as their one source keyslot, where
 the given key isn't the key file itself). A LUKS1 dump also gains
-`keyslots_iterations`. Golden plans re-blessed: chimera-uefi and
-gentoo-systemd (the luksAddKey line gains the cost), debian13-hostile and
-pearos2611 (a `luks_pbkdf` note; old dumps). Scenario tests: the LUKS1
+`keyslots_iterations` and `keyslots_numbers`. Golden plans re-blessed:
+chimera-uefi and gentoo-systemd (the luksAddKey line gains the cost and
+`--key-slot=0`, luksFormat's temporary key `--key-slot=1`),
+debian13-hostile and pearos2611 (a `luks_pbkdf` note, "if one is added";
+old dumps, so no numbers and the luksAddKey as before). Scenario
+`luks2_grub_cryptodisk_keyslots_keep_the_source_numbers` and unit test
+`restored_keyslots_keep_the_source_numbers` hold every branch's final
+keyslot numbers to the source's. Scenario tests: the LUKS1
 ones (OG4 C-LOAD, pearOS, Peppermint) give slot 1's 1000000 iterations;
 `nitrux_plan` checks the cost and `--key-slot=1` in both branches and the
 benchmark-and-note fallback with a third keyslot.

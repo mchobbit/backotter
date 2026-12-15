@@ -8151,3 +8151,87 @@ fn key_file_keyslot_cost_by_elimination() {
     let l1three = j(r#"{"version": "1", "keyslots_active": 3, "keyslots_iterations": [1, 2, 3]}"#);
     assert!(key_file_keyslot_cost(&l1three).is_err());
 }
+
+/// The restored container's keyslot numbers (`own_slots`,
+/// `key_file_keyslot_cost`) as the boot stage leaves them: load's own
+/// keys' (luksFormat's, assemble's passphrase), the key file's (its
+/// source number unless one of those has it, else cryptsetup's lowest
+/// free one), the temporary key's removed.  GIVEN: --key-file; ASK: GRUB's
+/// cryptodisk or the encrypt hook (only without --key-file).
+fn restored_slots(c: &Value, given: bool, ask: bool) -> Vec<u64> {
+    let own = own_slots(c, !given, ask && !given);
+    let mut held: Vec<u64> = std::iter::once(own.format).chain(own.ask).collect();
+    let k = key_file_keyslot_cost(c)
+        .ok()
+        .and_then(|x| x.slot)
+        .filter(|n| !held.contains(n))
+        .unwrap_or_else(|| (0..).find(|n| !held.contains(n)).unwrap());
+    held.push(k);
+    if !given {
+        held.retain(|&n| n != own.format);
+    }
+    held.sort_unstable();
+    held
+}
+
+/// Every branch keeps the source's keyslot numbers (the reviewer's item
+/// 1, 2026-12-15): a temporary key goes in a keyslot the source doesn't
+/// use, so the key file and the passphrase take their own numbers.
+#[test]
+fn restored_keyslots_keep_the_source_numbers() {
+    let j = |t: &str| crate::json::parse(t).unwrap();
+    let slot = |id: u32| format!(r#"{{"id": "{id}", "kdf": "argon2id", "kdf_time": 5, "kdf_memory": 1048576, "kdf_cpus": 4}}"#);
+    // Calamares' pair, LUKS2 (Nitrux, a Manjaro on LUKS2): 0 the passphrase, 1 the key file.
+    let pair = j(&format!(r#"{{"version": "2", "keyslots": [{}, {}], "tokens": []}}"#, slot(0), slot(1)));
+    // --key-file (ht1, BackShot1): luksFormat's 0, the key file's 1.
+    assert_eq!(
+        own_slots(&pair, false, false),
+        OwnSlots { format: 0, format_arg: false, ask: None, ask_arg: false }
+    );
+    assert_eq!(restored_slots(&pair, true, false), [0, 1]);
+    assert_eq!(restored_slots(&pair, true, true), [0, 1]);
+    // GRUB's cryptodisk or the encrypt hook, no --key-file: the temporary
+    // key in 2, the passphrase asked for in 0, the key file in 1.
+    assert_eq!(
+        own_slots(&pair, true, true),
+        OwnSlots { format: 2, format_arg: true, ask: Some(0), ask_arg: true }
+    );
+    assert_eq!(restored_slots(&pair, false, true), [0, 1]);
+    // The temporary key alone (no passphrase asked for): the key file's 1.
+    assert_eq!(restored_slots(&pair, false, false), [1]);
+    // A key-file-only container (chimera-uefi, gentoo-systemd): the
+    // temporary key in 1, the key file in 0, as the source.
+    let one = j(&format!(r#"{{"version": "2", "keyslots": [{}], "tokens": []}}"#, slot(0)));
+    assert_eq!(
+        own_slots(&one, true, false),
+        OwnSlots { format: 1, format_arg: true, ask: None, ask_arg: false }
+    );
+    assert_eq!(restored_slots(&one, false, false), [0]);
+    // A token's keyslot (2) is the source's too: the temporary key goes past it.
+    let tok = j(&format!(
+        r#"{{"version": "2", "keyslots": [{}, {}, {}], "tokens": [{{"id": "0", "type": "systemd-tpm2", "keyslots": ["1"]}}]}}"#,
+        slot(0),
+        slot(1),
+        slot(2)
+    ));
+    assert_eq!(own_slots(&tok, true, true).format, 3);
+    assert_eq!(restored_slots(&tok, false, true), [0, 2]);
+    // LUKS1 (Peppermint, pearOS, Manjaro on LUKS1): its numbers.
+    let l1 = j(r#"{"version": "1", "keyslots_active": 2, "keyslot_iterations": 7598376, "keyslots_iterations": [7598376, 1000000], "keyslots_numbers": [0, 1]}"#);
+    assert_eq!(
+        own_slots(&l1, true, true),
+        OwnSlots { format: 2, format_arg: true, ask: Some(0), ask_arg: true }
+    );
+    assert_eq!(key_file_keyslot_cost(&l1).unwrap().slot, Some(1));
+    assert_eq!(restored_slots(&l1, false, true), [0, 1]);
+    assert_eq!(restored_slots(&l1, true, false), [0, 1]);
+    // Every LUKS1 slot taken: no number for the temporary key, cryptsetup's own.
+    let full = j(r#"{"version": "1", "keyslots_iterations": [1, 2, 3, 4, 5, 6, 7, 8], "keyslots_numbers": [0, 1, 2, 3, 4, 5, 6, 7]}"#);
+    assert!(!own_slots(&full, true, true).format_arg && !own_slots(&full, true, true).ask_arg);
+    // A LUKS1 dump older than keyslots_numbers: cryptsetup's choices, as before.
+    let old = j(r#"{"version": "1", "keyslots_active": 2, "keyslot_iterations": 7598376}"#);
+    assert_eq!(
+        own_slots(&old, true, true),
+        OwnSlots { format: 0, format_arg: false, ask: Some(1), ask_arg: false }
+    );
+}

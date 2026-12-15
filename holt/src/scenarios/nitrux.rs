@@ -582,10 +582,16 @@ fn nitrux_plan() {
     assert!(b.pbkdf_memory.iter().all(|(_, m)| *m == 1_048_576) && !b.pbkdf_memory.is_empty());
     // --key-file (the typed passphrase): luksFormat's keyslot 0 is its; the
     // key file's is added beside it, keyslot 1, at that cost.
-    let given = stage(
-        &plan(&v, &["--key-file", &format!("luks-{ROOT_LUKS}=/root/disk-passphrase")]),
-        Stage::Boot,
-    );
+    // Without --key-file the temporary key goes in keyslot 2, which the
+    // source doesn't use, so the key file takes its own 1.
+    let asm = stage(&b, Stage::Assemble);
+    for u in [ROOT_LUKS, HOME_LUKS, VARLIB_LUKS] {
+        assert!(asm.contains(&format!("--uuid={u} --key-slot=2 --key-file=/run/bko-holt/keys/luks-{u} ")), "{u}: {asm}");
+    }
+    let gb = plan(&v, &["--key-file", &format!("luks-{ROOT_LUKS}=/root/disk-passphrase")]);
+    // With it, luksFormat's keyslot is cryptsetup's 0, its key's.
+    assert!(stage(&gb, Stage::Assemble).contains(&format!("--uuid={ROOT_LUKS} --key-file=/root/disk-passphrase ")));
+    let given = stage(&gb, Stage::Boot);
     assert!(
         given.contains(&format!("cryptsetup luksAddKey --key-file=/root/disk-passphrase {cost} ")),
         "{given}"
@@ -607,13 +613,15 @@ fn nitrux_plan() {
         }
     }
     let b3 = plan(&three, &[]);
+    // The temporary key past the source's three keyslots.
+    assert!(stage(&b3, Stage::Assemble).contains(&format!("--key-slot=3 --key-file=/run/bko-holt/keys/luks-{ROOT_LUKS} ")));
     let boot3 = stage(&b3, Stage::Boot);
     assert!(boot3.contains(&format!("cryptsetup luksAddKey --key-file=/run/bko-holt/keys/luks-{ROOT_LUKS} /dev/")), "{boot3}");
     assert!(boot3.contains(&format!("cryptsetup luksAddKey --key-file=/run/bko-holt/keys/luks-{HOME_LUKS} {cost} ")), "{boot3}");
     let n = b3
         .note_codes
         .iter()
-        .find(|n| n.text.contains("the keyslot of the restored key file /crypto_keyfile.bin gets cryptsetup's default PBKDF, benchmarked here"))
+        .find(|n| n.text.contains("the keyslot of the restored key file /crypto_keyfile.bin, if one is added (none is when the key given opens the container already), gets cryptsetup's default PBKDF, benchmarked here"))
         .expect("a note");
     assert_eq!(n.code, crate::load::codes::NoteCode::LuksPbkdf);
     assert!(n.text.ends_with("2 could be the key file's (1, 2), and the dump doesn't say which it opens"), "{}", n.text);

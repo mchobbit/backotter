@@ -95,6 +95,23 @@ INTENDED_OPEN: dict[str, list[tuple[str, str]]] = {
 }
 
 
+# What NEW's dump records and OLD's doesn't, so the source as OLD dumped it (src-oldopen) lacks
+# it beside the source as NEW dumped it: DIFF line regexes, for every guest, in that pair alone
+# (absent on OLD's side only; every other pair is two NEW dumps).
+NEW_DUMP_FIELDS: list[tuple[str, str]] = [
+    (r'^DIFF \S+\.keyslots_(iterations|numbers)(\.\d+)?: "<absent>" -> ',
+     "a LUKS1 header's iterations and number of each active keyslot, which bko-holt records since "
+     "2026-12-15 (docs/design/nitrux.md, Key-file keyslot cost) and OLD's dump doesn't"),
+]
+
+
+def intended_open(g: str, lines: list[str]) -> list[tuple[str, str | None]]:
+    """Each DIFF line of the "dump src oldopen newopen" pair with why it is intended
+    (INTENDED_OPEN's for guest G, or NEW_DUMP_FIELDS'), else None."""
+    rx = [(re.compile(r), why) for r, why in INTENDED_OPEN.get(g, []) + NEW_DUMP_FIELDS]
+    return [(ln, next((why for r, why in rx if r.search(ln)), None)) for ln in lines]
+
+
 # The mount points a snapper root shows bare in its own slot (leap16's E4, the alias of /).
 # Checked by themselves (alias_dir_times): judge.py excuses the times of any directory with
 # nothing below it there, and step 2 puts a path where both restores are wrong in a bucket of
@@ -562,9 +579,9 @@ def compare(a: argparse.Namespace) -> int:
             for ln in same[:20]:
                 print(f"     pre-existing (the old restore's too) {ln[:250]}")
         if name == "dump src oldopen newopen":
-            # The opener's own change (INTENDED_OPEN): the source's mounts as each opener mounted them.
-            rx = [(re.compile(r), why) for r, why in INTENDED_OPEN.get(g, [])]
-            meant = [(ln, next((why for r, why in rx if r.search(ln)), None)) for ln in lines]
+            # The opener's own change (INTENDED_OPEN): the source's mounts as each opener mounted
+            # them; and what OLD's dump doesn't record (NEW_DUMP_FIELDS).
+            meant = intended_open(g, lines)
             res["dumps"][name]["intended"] = [ln for ln, why in meant if why]
             for ln, why in meant:
                 if why:

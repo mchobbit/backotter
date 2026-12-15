@@ -5,7 +5,7 @@
 #   vda (32 GiB) -> /dev/sdq
 #
 # Notes:
-#   - LUKS1 on /dev/sdq2: the keyslot of the restored key file /crypto_keyfile.bin gets cryptsetup's default PBKDF, benchmarked here, not the source's cost: the dump records the PBKDF2 iterations of its first keyslot only (made before bko-holt recorded each one's), and it has 2
+#   - LUKS1 on /dev/sdq2: the keyslot of the restored key file /crypto_keyfile.bin, if one is added (none is when the key given opens the container already), gets cryptsetup's default PBKDF, benchmarked here, not the source's cost: the dump records the PBKDF2 iterations of its first keyslot only (made before bko-holt recorded each one's), and it has 2
 
 # ---- partition ----
 # vda -> /dev/sdq: clear the old table and signatures

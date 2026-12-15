@@ -34,10 +34,13 @@ fn luks1(b: &[u8]) -> Content {
     // PBKDF2 iterations, salt, key material offset, stripes.
     let mut active = 0;
     let mut iterations = Vec::new();
-    for i in 0..8 {
-        if be32(b, 208 + 48 * i) == 0x00ac_71f3 {
+    let mut numbers: Vec<u64> = Vec::new();
+    for i in 0..8u32 {
+        let at = 208 + 48 * i as usize;
+        if be32(b, at) == 0x00ac_71f3 {
             active += 1;
-            iterations.push(u64::from(be32(b, 212 + 48 * i)));
+            iterations.push(u64::from(be32(b, at + 4)));
+            numbers.push(u64::from(i));
         }
     }
     let first_iterations = iterations.first().copied();
@@ -60,13 +63,14 @@ fn luks1(b: &[u8]) -> Content {
     // try, and what GRUB's cryptomount spends opening it (Guix's installer
     // makes LUKS1 that GRUB opens, docs/design/guix.md "guix15-luks").
     d.put_some("keyslot_iterations", first_iterations);
-    // Every active slot's, in slot order (no slot numbers: a restore that
-    // adds its keyslots beside a temporary one has the same order, not the
-    // same numbers): load gives the key file's keyslot, the second of a
-    // Calamares pair (the passphrase, then /crypto_keyfile.bin), its own
-    // count (`key_file_keyslot_cost`).
+    // Every active slot's, in slot order, and their numbers: load gives
+    // the key file's keyslot, the second of a Calamares pair (the
+    // passphrase, then /crypto_keyfile.bin), its own count and number, and
+    // keeps a temporary key out of the source's numbers
+    // (`key_file_keyslot_cost`, `own_slots`).
     if !iterations.is_empty() {
         d.put("keyslots_iterations", iterations);
+        d.put("keyslots_numbers", numbers);
     }
     Content {
         kind: "crypto_LUKS".into(),
@@ -420,10 +424,14 @@ mod tests {
             d.get("keyslot_iterations").and_then(Value::as_u64),
             Some(6_297_752)
         );
-        // Each active slot's, in slot order (0 and 3).
+        // Each active slot's, in slot order (0 and 3), and their numbers.
         assert_eq!(
             d.get("keyslots_iterations").map(Value::compact).as_deref(),
             Some("[6297752,2000000]")
+        );
+        assert_eq!(
+            d.get("keyslots_numbers").map(Value::compact).as_deref(),
+            Some("[0,3]")
         );
         let mut later = b.clone();
         later[208..212].copy_from_slice(&0u32.to_be_bytes());

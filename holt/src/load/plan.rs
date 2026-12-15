@@ -76,18 +76,16 @@ fn missing_tools(sys: &Sys, built: &Built) -> Vec<Problem> {
     out
 }
 
-/// load's LVM commands take --devices and --devicesfile, which lvm2 has had
-/// since 2.03.12: an older one is a problem for a layout with volume groups.
-/// (An lvm that won't say its version is left to `missing_tools`.)
 /// The keyslots load makes with the source's argon2 memory cost
 /// (`Built::pbkdf_memory`: luksFormat's, a restored key file's luksAddKey)
 /// whose cost is more than this machine has available now (/proc/meminfo's
 /// MemAvailable): a coded note each, once a device and cost.  cryptsetup
-/// (2.7.5, tried) keeps a forced cost as given, above the machine's memory
-/// or CPUs too, and lowers it only where it benchmarks; computing it is what
-/// may then fail ("Not enough available memory to open a keyslot"), and
-/// bko-holt never lowers the source's cost to avoid that.  Not for
-/// --sysroot (a plan made elsewhere).
+/// (2.7.5, tried; 2.8.4's lib/utils_pbkdf.c, the rescue image's, read)
+/// keeps a forced cost as given, above the machine's memory or CPUs too
+/// (only its 4 GiB maximum applies), and lowers it only where it
+/// benchmarks; computing it is what may then fail ("Not enough available
+/// memory to open a keyslot"), and bko-holt never lowers the source's cost
+/// to avoid that.  Not for --sysroot (a plan made elsewhere).
 fn pbkdf_memory_notes(sys: &Sys, opts: &Options, built: &Built, notes: &mut Notes) {
     if opts.sysroot.is_some() || built.pbkdf_memory.is_empty() {
         return;
@@ -112,6 +110,9 @@ fn pbkdf_memory_notes(sys: &Sys, opts: &Options, built: &Built, notes: &mut Note
     }
 }
 
+/// load's LVM commands take --devices and --devicesfile, which lvm2 has had
+/// since 2.03.12: an older one is a problem for a layout with volume groups.
+/// (An lvm that won't say its version is left to `missing_tools`.)
 fn lvm_problem(sys: &Sys, layout: &Layout) -> Option<Problem> {
     if layout
         .v

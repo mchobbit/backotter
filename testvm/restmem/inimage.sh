@@ -6,7 +6,7 @@
 #
 #   cd ~/backotter-work/restmem-wt
 #   WEAR_TAG=RESTMEM:RUN ~/backotter-work/cmp-run.sh --reserve-ssd D M \
-#       testvm/restmem/inimage.sh WORK SRC_DISK MEM_MIB [--cpus N] [--no-toram] [--through STAGE] [--run-size SIZE] [--holt FILE] [--port P]
+#       testvm/restmem/inimage.sh WORK SRC_DISK MEM_MIB [--cpus N] [--no-toram | --lowmem] [--through STAGE] [--run-size SIZE] [--holt FILE] [--port P]
 #
 # WORK is restmem.sh fetch's (WORK/disk.img, its repo/ and pw, WORK/repo.json's
 # snapshot_path) with the machine's layout.json at WORK/layout.json.  The image
@@ -22,7 +22,7 @@
 # img-boot.py picks Shell at the console and starts sshd with a key made for
 # this run; inimage-inner.sh (copied onto the repository disk) then runs load
 # and samples memory inside the guest.  Its records are copied to
-# RECORDS/inimage-MEM-cN-{toram|stick}-STAMP (RECORDS: restmem.sh's records_of WORK),
+# RECORDS/inimage-MEM-cN-{toram|stick|lowmem}-STAMP (RECORDS: restmem.sh's records_of WORK),
 # one line goes to RECORDS/inimage.tsv, and the guest is powered off.  WORK/disk
 # is unmounted for the run (the guest has the disk) and mounted again after.
 # --run-size SIZE remounts the guest's /run that size (tmpfs size=, 1024M)
@@ -31,6 +31,18 @@
 # copied onto the repository disk as bko-holt, and inimage-inner.sh runs it
 # from there (read-only, outside the tree load restores); without --holt an
 # earlier run's copy is removed, so the image's own runs.
+# --lowmem (docs/design/boot-menu.md, "Other Options and the low-RAM entries";
+# implies --no-toram): the image's low-RAM mode, as Other Options > "Restore
+# this PC (low RAM)" boots it, from the stick with bko.lowmem on the kernel's
+# command line.  That entry has no serial console (img-boot.py needs one) and
+# its bko.restore starts the console's restore, so the overlay's menu default
+# is the --test image's serial entry (boot-test.py's TEST_DEFAULT) and that
+# entry's "console=tty0 " becomes "bko.lowmem   " (the same length, so every
+# copy of the menu is patched in place; the kernel's console is then the
+# serial port alone).  The image then sizes zram0 for low RAM itself
+# (lowmem-zram), and inimage-inner.sh runs load under the image's own
+# lowmem_cap (bko-stick-lib), as bko-stick-restore does on that boot.
+# inimage.tsv's last column is the archiver's largest thread count sampled.
 # Exit: load's exit status inside the guest; 3 the guest never answered SSH.
 set -euo pipefail
 HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
@@ -41,12 +53,13 @@ export LC_ALL
 die() { echo "inimage: $*" >&2; exit 2; }
 say() { echo "inimage: $(date -u +%H:%M:%S) $*" >&2; }
 
-(($# >= 3)) || die "usage: inimage.sh WORK SRC_DISK MEM_MIB [--cpus N] [--no-toram] [--through STAGE] [--run-size SIZE] [--holt FILE] [--port P]"
+(($# >= 3)) || die "usage: inimage.sh WORK SRC_DISK MEM_MIB [--cpus N] [--no-toram | --lowmem] [--through STAGE] [--run-size SIZE] [--holt FILE] [--port P]"
 W=$1 SRC=$2 MEM=$3; shift 3
-TORAM=1 THROUGH=close PORT=2796 CPUS=2 RUNSIZE='' HOLT=''
+TORAM=1 LOWMEM='' THROUGH=close PORT=2796 CPUS=2 RUNSIZE='' HOLT=''
 while (($#)); do
     case $1 in
         --no-toram) TORAM=''; shift ;;
+        --lowmem) TORAM='' LOWMEM=1; shift ;;
         --cpus) CPUS=$2; shift 2 ;;
         --run-size) RUNSIZE=$2; shift 2 ;;
         --holt) HOLT=$2; shift 2 ;;
@@ -65,12 +78,12 @@ PIN=${T2_HOST_ROOT:-/bkoscratch/test2}/img-pin/linux
 if ss -ltn "sport = :$PORT" | grep -q LISTEN; then die "port $PORT is taken: give --port"; fi
 REC=${RESTMEM_RECORDS:-$HOME/backotter-work/restmem/$(basename "$W")}
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-BOOT=stick; [[ -z $TORAM ]] || BOOT=toram
+BOOT=stick; [[ -z $TORAM ]] || BOOT=toram; [[ -z $LOWMEM ]] || BOOT=lowmem
 NAME=inimage-$MEM-c$CPUS-$BOOT${RUNSIZE:+-run$RUNSIZE}${HOLT:+-holt}-$STAMP
 V=$W/$NAME          # the run's disks and key (deleted at the end)
 OUT=$REC/$NAME      # its records
 mkdir -p "$V" "$OUT"
-[[ -s $REC/inimage.tsv ]] || printf '%s\n' $'host\trun\tmachine\tfiles\tsnap_mib\trepo_mib\tmem_mib\tcpus\tboot\tcdrom_fs\tcdrom_mib\tmemtotal_mib\tavail_before_mib\tswap_total_mib\tthrough\trc\toom_kill_scope\toom_kernel\twall_s\tpeak_mib\tanon_max_mib\tfile_max_mib\tcurrent_max_mib\tholt_rss_max_mib\tholt_hwm_mib\tarch_rss_max_mib\ttree_rss_max_mib\tavail_min_mib\tswap_used_max_mib\tzram_orig_max_mib\tzram_used_max_mib\tcomms_at_anon_peak\trun_used_max_mib' >"$REC/inimage.tsv"
+[[ -s $REC/inimage.tsv ]] || printf '%s\n' $'host\trun\tmachine\tfiles\tsnap_mib\trepo_mib\tmem_mib\tcpus\tboot\tcdrom_fs\tcdrom_mib\tmemtotal_mib\tavail_before_mib\tswap_total_mib\tthrough\trc\toom_kill_scope\toom_kernel\twall_s\tpeak_mib\tanon_max_mib\tfile_max_mib\tcurrent_max_mib\tholt_rss_max_mib\tholt_hwm_mib\tarch_rss_max_mib\ttree_rss_max_mib\tavail_min_mib\tswap_used_max_mib\tzram_orig_max_mib\tzram_used_max_mib\tcomms_at_anon_peak\trun_used_max_mib\tarch_threads_max' >"$REC/inimage.tsv"
 
 SNAP=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["snapshot_path"])' "$W/repo.json")
 SIZE=$(python3 -I -c 'import json, sys
@@ -124,12 +137,56 @@ for off, data in bt.toram_patches(img, tmp):
     bt.write_overlay(qcow, img, off, data, tmp)
 print("toram default:", bt.TORAM_PATH)
 PY
+elif [[ -n $LOWMEM ]]; then
+    python3 -I - "$STICK" "$PIN/rescuer.img" "$V/stick.qcow2" "$V" <<'PY'
+import importlib.util, mmap, os, sys
+stick, img, qcow, tmp = sys.argv[1:5]
+spec = importlib.util.spec_from_file_location("boot_test", os.path.join(stick, "boot-test.py"))
+bt = importlib.util.module_from_spec(spec)
+sys.path.insert(0, stick)
+spec.loader.exec_module(bt)
+text = bt.menu_cfg(img, tmp)
+# The serial entry the --test image boots by default, made the default whatever the
+# image's says, with bko.lowmem in place of console=tty0 (the same length).
+m = bt.DEFAULT_FIELD.search(text)
+if not m:
+    sys.exit(f"{img}: its menu has no default field (an image from before boot-menu.md B2)")
+new = bytearray(text)
+field = f'set default="{bt.TEST_DEFAULT}"'.encode().ljust(m.end() - m.start())
+if len(field) != m.end() - m.start():
+    sys.exit(f"{img}: its default field is too short for {bt.TEST_DEFAULT}")
+new[m.start():m.end()] = field
+leaf = bt.TEST_DEFAULT.rsplit(">", 1)[-1].encode()
+head = new.find(b" --id " + leaf + b" {")
+if head < 0:
+    sys.exit(f"{img}: its menu has no entry {bt.TEST_DEFAULT}")
+end = new.find(b"\n}", head)
+at = new.find(b" console=tty0 ", head, end)
+if at < 0:
+    sys.exit(f"{img}: {bt.TEST_DEFAULT}'s linux line has no console=tty0")
+new[at + 1:at + 14] = b"bko.lowmem   "
+assert len(new) == len(text)
+# Every copy of the whole menu in the image gets the new bytes; GRUB reads one of them.
+found = []
+with open(img, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+    i = mm.find(text)
+    while i >= 0:
+        found.append(i)
+        i = mm.find(text, i + 1)
+heads = len(bt.default_patches(img, tmp, bt.TEST_DEFAULT, text))
+if not found or len(found) != heads:
+    sys.exit(f"{img}: {len(found)} whole copies of its menu, {heads} of its head: not patched")
+for off in found:
+    bt.write_overlay(qcow, img, off, bytes(new), tmp)
+line = new[new.rfind(b"\n", 0, at) + 1:new.find(b"\n", at)].decode().strip()
+print(f"lowmem: default {bt.TEST_DEFAULT}, {len(found)} copies: {line}")
+PY
 fi
 qemu-img create -q -f qcow2 "$V/target.qcow2" "$SIZE"
 ssh-keygen -q -t ed25519 -N '' -C restmem -f "$V/key"
 SSHO=(-i "$V/key" -p "$PORT" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5 root@127.0.0.1)
 
-say "booting $(basename "$(readlink -f "$PIN/rescuer.img")") with ${MEM} MiB, $CPUS CPUs${TORAM:+, run from RAM}; target $SRC ($SIZE bytes)${HOLT:+; bko-holt $HOLT}"
+say "booting $(basename "$(readlink -f "$PIN/rescuer.img")") with ${MEM} MiB, $CPUS CPUs${TORAM:+, run from RAM}${LOWMEM:+, low-RAM mode (bko.lowmem)}; target $SRC ($SIZE bytes)${HOLT:+; bko-holt $HOLT}"
 SSH_PORT=$PORT python3 -B "$TESTVM/holttest1d/img-boot.py" "$V/serial.log" linux "$V/key.pub" -- \
     "$TESTVM/vm-run" --uefi --memory "$MEM" --cpus "$CPUS" --disk-serials bkostick,bkotgt0,bkorepo \
     --disk "$V/target.qcow2" --disk "$W/disk.img" "$V/stick.qcow2" </dev/null >/dev/null 2>"$V/serial.log.vm-run" &
@@ -150,9 +207,9 @@ t1=$(date +%s)
 timeout 120 ssh "${SSHO[@]}" 'tar -C /dev/shm/restmem -cf - .' | tar -C "$OUT" -xf - || say "copying the records out failed"
 lrc=$(cat "$OUT/rc" 2>/dev/null || echo "?")
 say "load exit $lrc (ssh $rc), $((t1 - t0)) s"
-python3 -I - "$OUT" "$W/repo.json" "$MEM" "${TORAM:+toram}" "$lrc" "$((t1 - t0))" "$(hostname -s)" "$THROUGH" "$CPUS" <<'PY' | tee -a "$REC/inimage.tsv"
+python3 -I - "$OUT" "$W/repo.json" "$MEM" "$BOOT" "$lrc" "$((t1 - t0))" "$(hostname -s)" "$THROUGH" "$CPUS" <<'PY' | tee -a "$REC/inimage.tsv"
 import json, os, sys
-out, repo_json, mem, toram, rc, wall, host, through, cpus = sys.argv[1:10]
+out, repo_json, mem, boot, rc, wall, host, through, cpus = sys.argv[1:10]
 repo = json.load(open(repo_json))
 def rd(n):
     p = os.path.join(out, n)
@@ -171,13 +228,14 @@ ev = dict(l.split() for l in rd("memory.events").splitlines() if l.strip())
 top = max(rows, key=lambda r: int(r[1]), default=None)
 cols = [host, os.path.basename(out), "+".join(repo.get("guests", [])), repo.get("files"),
         round((repo.get("bytes") or 0) / MiB), round(repo["repo_bytes"] / MiB), mem, cpus,
-        toram or "stick", (cdrom[1] if len(cdrom) > 1 else "?"), rd("cdrom-du.txt").split("\t")[0].strip() or "?",
+        boot, (cdrom[1] if len(cdrom) > 1 else "?"), rd("cdrom-du.txt").split("\t")[0].strip() or "?",
         round(mi.get("MemTotal", 0) / KiB), round(mi.get("MemAvailable", 0) / KiB), round(mi.get("SwapTotal", 0) / KiB),
         through, rc, ev.get("oom_kill", "?"), "yes" if rd("oom.txt").strip() else "no", wall,
         round(peak / MiB), mx(1, MiB), mx(2, MiB), mx(4, MiB),
         mx(5, KiB), mx(6, KiB), mx(7, KiB), mx(8, KiB),
         mn(9, KiB), mx(12, KiB), mx(13, MiB), mx(15, MiB),
-        top[16] if top else "-", (max((int(r[17]) for r in rows if len(r) > 17 and r[17].isdigit()), default=0) // 1024) if rows else 0]
+        top[16] if top else "-", (max((int(r[17]) for r in rows if len(r) > 17 and r[17].isdigit()), default=0) // 1024) if rows else 0,
+        max((int(r[18]) for r in rows if len(r) > 18 and r[18].isdigit()), default=0)]
 print("\t".join(str(c) for c in cols))
 PY
 exit "$( [[ $lrc =~ ^[0-9]+$ ]] && echo "$lrc" || echo 1 )"

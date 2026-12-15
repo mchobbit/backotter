@@ -526,6 +526,8 @@ it); the tree's peak is the archiver's plus that.
 | 1.5 GiB | 2 | toram | 10 % | 186 MiB | FAIL: OOM kill (restore) | 472 s | 178 MiB | 184 MiB | 0 | 683, 678 MiB |
 | 3 GiB | 2 | toram | 10 % | 1,508 MiB | PASS (fixed bko-holt; /run peak 22 MiB) | 517 s | 663 MiB | 682 MiB | 626 MiB | 1,053, 979 MiB |
 | 2 GiB | 2 | toram | 10 % | 679 MiB | PASS, barely (fixed bko-holt; /run peak 22 MiB) | 665 s | 594 MiB | 596 MiB | 1 MiB | 936, 908 MiB |
+| 2 GiB | 2 | stick, low RAM (`bko.lowmem`) | 10 % | 1,529 MiB | PASS (LR6; Clementi; /run peak 22 MiB) | 277 s | 769 MiB | 730 MiB | 600 MiB | 194, 127 MiB |
+| 1.5 GiB | 2 | stick, low RAM (`bko.lowmem`) | 10 % | 1,026 MiB | PASS (LR6; Clementi; /run peak 22 MiB) | 291 s | 545 MiB | 630 MiB | 215 MiB | 225, 141 MiB |
 
 ("/run 1 GiB": remounted that size before load, to see what memory alone allows. RAM is
 QEMU's `-m`; the kernel's MemTotal is 170-310 MiB less. "Fixed bko-holt", the last two
@@ -534,7 +536,17 @@ the repository disk instead of the image's own (`inimage.sh --holt`), the image 
 everything else unchanged; its plan's restore and boot stages ran the new gzipped list
 and the piped comparison. `atimes.before.gz` was 23,082,824 bytes, 9.4 times smaller
 than the old `atimes.before` (216,963,389), about 20 bytes a restored file; /run (282 and
-188 MiB) peaked at 22 MiB in both runs, and nothing was OOM-killed.)
+188 MiB) peaked at 22 MiB in both runs, and nothing was OOM-killed. "Low RAM", the
+last two rows (2026-12-15, boot-menu.md LR6): the image's low-RAM mode, as Other Options
+> "Restore this PC (low RAM)" boots it (`inimage.sh --lowmem`: from the stick,
+`bko.lowmem` on the serial entry's command line), in a `--test` image built from main
+91b6ac3d (`backotter-live-linux-dev.20261215.91b6ac3-amd64.img`, its own bko-holt built
+from the same commit, not promoted), on Clementi (Ryzen 7 255, so the walls are not
+Chopin's). zram0 was all of MemTotal (1,875 and 1,371 MiB, against half before);
+load ran under the image's own `lowmem_cap`, as bko-stick-restore runs it:
+`BKO_ARCHIVER_THREADS`, `GOMAXPROCS` and `RAYON_NUM_THREADS` 2, CPUs 0-1 (with 2 CPUs
+nothing to pin), and rustic-bko had at most 13 OS threads. Nothing was OOM-killed;
+1.5 GiB, OOM-killed under toram, restores from the stick with 215 MiB to spare.)
 
 What the runs show:
 
@@ -589,7 +601,13 @@ What the runs show:
   with `--holt FILE` that one, copied onto the repository disk) in a systemd scope and
   samples every 0.5 s: the scope's anon, file and shmem, each process's VmRSS and
   VmHWM, MemAvailable, swap and zram0's mm_stat, and /run's use.
-- All on Chopin and Cinqcent under `cmp-run.sh --reserve-ssd`; records in
+- `inimage.sh --lowmem` (2026-12-15): the low-RAM entry's boot, from the stick with
+  `bko.lowmem` (the serial entry's `console=tty0` patched to it in the overlay, since the
+  low-RAM entry itself has no serial console); inimage-inner.sh then runs load under the
+  image's `lowmem_cap` and records what it applied (lowmem.log), the archiver's
+  environment and CPUs (archiver-env.txt) and its thread count in each sample
+  (inimage.tsv's `arch_threads_max`).
+- All on Chopin and Cinqcent (LR6's low-RAM rows: Clementi) under `cmp-run.sh --reserve-ssd`; records in
   `~/backotter-work/restmem/<run>/` on each host (results.tsv, bisect.tsv, inimage.tsv
   and every run's samples).
 
@@ -634,7 +652,10 @@ take their size off the last two columns.
   OOM-killed; at 2 GiB a large backup only just survives, even with /run big enough. A machine under 2.5 GiB should
   restore booted from the stick (no toram) and keep the stick in; booted from the stick
   a large backup restores in 2 GiB with 600 MiB to spare (measured with /run at 1 GiB;
-  since fix 1 the stock /run holds the list).
+  since fix 1 the stock /run holds the list). The menu's low-RAM entries (boot-menu.md,
+  "Other Options and the low-RAM entries": from the stick, 2 archiver threads, zram all
+  of RAM) restore Bazzite with the stock /run at 2 GiB (600 MiB to spare) and at 1.5 GiB
+  (215 MiB), measured 2026-12-15 (LR6, the table's last two rows).
 
 Fixes worth making (not made here: bko-holt and the image's menu, for the user):
 

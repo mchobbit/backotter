@@ -29,6 +29,13 @@
 # the kernel's OOM lines; df of /run, /tmp, / and /dev/shm before and
 # after, and of /run in each sample (load keeps its list of every restored
 # path, atimes.before.gz, in /run/bko-holt, a tmpfs).
+# On a bko.lowmem boot (inimage.sh --lowmem) load runs as bko-stick-restore
+# runs it there: under the image's own lowmem_cap (bko-stick-lib, sourced by
+# a bash wrapper that then execs load), which exports BKO_ARCHIVER_THREADS,
+# GOMAXPROCS and RAYON_NUM_THREADS and pins the run to that many CPUs; what it
+# applied is in lowmem.log.  Each sample also has the archiver's thread count
+# (Threads in its status), and the first archiver seen leaves its
+# Cpus_allowed_list and those three variables in archiver-env.txt.
 # Everything is in /dev/shm/restmem (a tmpfs of its own, so that a full
 # /run can't cut the records short; it costs well under a MiB of the RAM it
 # measures), which inimage.sh copies out.
@@ -67,29 +74,49 @@ echo $? >"$O/plan.rc"
 CG=/sys/fs/cgroup/system.slice/restmem-load.scope
 sample() {
     while [ ! -d "$CG" ]; do sleep 0.05; done
-    printf 'time\tanon\tfile\tshmem\tcurrent\tholt_rss_kib\tholt_hwm_kib\tarch_rss_kib\ttree_rss_kib\tmem_avail_kib\tmem_free_kib\tsys_shmem_kib\tswap_used_kib\tzram_orig\tzram_compr\tzram_used\tcomms\trun_used_kib\n' >"$O/samples.tsv"
+    printf 'time\tanon\tfile\tshmem\tcurrent\tholt_rss_kib\tholt_hwm_kib\tarch_rss_kib\ttree_rss_kib\tmem_avail_kib\tmem_free_kib\tsys_shmem_kib\tswap_used_kib\tzram_orig\tzram_compr\tzram_used\tcomms\trun_used_kib\tarch_threads\n' >"$O/samples.tsv"
     while [ -d "$CG" ]; do
         st=$(awk '$1 == "anon" {a = $2} $1 == "file" {f = $2} $1 == "shmem" {s = $2} END {printf "%d\t%d\t%d", a, f, s}' "$CG/memory.stat" 2>/dev/null) || break
         cur=$(cat "$CG/memory.current" 2>/dev/null) || break
-        hr=0 hh=0 ar=0 tr=0 comms=""
+        hr=0 hh=0 ar=0 at=0 tr=0 comms=""
         for p in $(cat "$CG/cgroup.procs" 2>/dev/null); do
             [ -r "/proc/$p/status" ] || continue
-            set -- $(awk '$1 == "Name:" {n = $2} $1 == "VmRSS:" {r = $2} $1 == "VmHWM:" {h = $2} END {print n, r + 0, h + 0}' "/proc/$p/status" 2>/dev/null)
-            [ $# -eq 3 ] || continue
+            set -- $(awk '$1 == "Name:" {n = $2} $1 == "VmRSS:" {r = $2} $1 == "VmHWM:" {h = $2} $1 == "Threads:" {t = $2} END {print n, r + 0, h + 0, t + 0}' "/proc/$p/status" 2>/dev/null)
+            [ $# -eq 4 ] || continue
             tr=$((tr + $2))
             case $1 in
                 bko-holt) hr=$((hr + $2)); [ "$3" -gt "$hh" ] && hh=$3 ;;
-                rustic-bko | restic-bko | bs1-rustic) ar=$((ar + $2)) ;;
+                rustic-bko | restic-bko | bs1-rustic)
+                    ar=$((ar + $2)) at=$((at + $4))
+                    if [ ! -e "$O/archiver-env.txt" ]; then
+                        { echo "pid $p $1"; grep '^Cpus_allowed_list:' "/proc/$p/status"
+                          tr '\0' '\n' <"/proc/$p/environ" | grep -E '^(BKO_ARCHIVER_THREADS|GOMAXPROCS|RAYON_NUM_THREADS)='
+                        } >"$O/archiver-env.txt" 2>/dev/null
+                    fi ;;
             esac
             case ",$comms," in *",$1,"*) ;; *) comms=${comms:+$comms,}$1 ;; esac
         done
         sys=$(awk '$1 == "MemAvailable:" {a = $2} $1 == "MemFree:" {f = $2} $1 == "Shmem:" {s = $2} $1 == "SwapTotal:" {t = $2} $1 == "SwapFree:" {u = $2} END {printf "%d\t%d\t%d\t%d", a, f, s, t - u}' /proc/meminfo)
         z=$(awk '{printf "%d\t%d\t%d", $1, $2, $3}' /sys/block/zram0/mm_stat 2>/dev/null || printf '0\t0\t0')
         ru=$(df -k /run | awk 'NR == 2 {print $3}')
-        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date +%s.%N)" "$st" "$cur" "$hr" "$hh" "$ar" "$tr" "$sys" "$z" "${comms:--}" "$ru" >>"$O/samples.tsv"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date +%s.%N)" "$st" "$cur" "$hr" "$hh" "$ar" "$tr" "$sys" "$z" "${comms:--}" "$ru" "$at" >>"$O/samples.tsv"
         sleep 0.5
     done
 }
+# The low-RAM wrapper, on a bko.lowmem boot: the image's lowmem_cap, then load.
+set --
+case " $(cat /proc/cmdline) " in
+    *" bko.lowmem "*)
+        cat >"$O/lowmem-run" <<'EOF'
+#!/bin/bash
+LOG=/dev/shm/restmem/lowmem.log
+. /usr/local/bin/bko-stick-lib || exit 2
+lowmem_cap >/dev/null
+exec "$@"
+EOF
+        chmod 755 "$O/lowmem-run"
+        set -- "$O/lowmem-run" ;;
+esac
 sample &
 SPID=$!
 date +%s >"$O/start"
@@ -99,7 +126,7 @@ systemd-run --scope --quiet --unit=restmem-load -p MemoryAccounting=yes -p OOMPo
            "$@" --commit >"$o/load.log" 2>&1; rc=$?
            cat "$cg/memory.peak" >"$o/memory.peak"; cat "$cg/memory.events" >"$o/memory.events"
            echo "$rc" >"$o/rc"; exit "$rc"' \
-    sh "$O" "$HOLT" load "$R/layout.json" --map "$SRC=$T" --erase "$T" --only-disk "$TN" \
+    sh "$O" "$@" "$HOLT" load "$R/layout.json" --map "$SRC=$T" --erase "$T" --only-disk "$TN" \
     --repo "$R/repo" --password-file "$O/pw" --snapshot "latest:$SNAP" --no-nvram --through "$THROUGH"
 date +%s >"$O/end"
 wait "$SPID"

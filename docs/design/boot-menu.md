@@ -1,6 +1,6 @@
 # A shorter boot menu for the Linux rescue image
 
-Status: spec, approved by the user 2026-12-11 with every recommendation (OQ1-OQ4); B2 built (f8bba166) and later steps since. 2026-12-15: "Other Options and the low-RAM entries" approved by the user with every recommendation (LO1-LO4); the user said "proceed" 2026-12-15: LR1-LR5 built, LR6 and LR7 not yet.
+Status: spec, approved by the user 2026-12-11 with every recommendation (OQ1-OQ4); B2 built (f8bba166) and later steps since. 2026-12-15: "Other Options and the low-RAM entries" approved by the user with every recommendation (LO1-LO4); the user said "proceed" 2026-12-15: LR1-LR6 built and tested (LR6: a `--test` image from main 91b6ac3d passed all 21 Linux boot modes, and Bazzite restored in the low-RAM mode at 2 and 1.5 GiB); LR7 (the image round from Bigfoot, the A100) is left for the user.
 The user proposed this on 2026-12-11 "for discussion"; their answers so far are
 under Decisions. Linux image only (amd64 and arm64, both from `stick/make-img.sh`).
 The other six platforms keep their own loaders and menus.
@@ -219,7 +219,7 @@ only) keeps working for scripts and tests; no GRUB entry uses it.
 
 ## Other Options and the low-RAM entries (proposed 2026-12-15)
 
-Status: approved by the user 2026-12-15 with every recommendation (LO1-LO4); LR1-LR5 built 2026-12-15 (below), LR6 and LR7 not yet. Follows rescue-ram.md's
+Status: approved by the user 2026-12-15 with every recommendation (LO1-LO4); LR1-LR6 built and tested 2026-12-15 (below; LR6 in "LR6 results"), LR7 left for the user. Follows rescue-ram.md's
 "Decided: minimum RAM 3 GiB" (the user, 2026-12-15). The user's sketch: the
 top level's third item becomes **Other Options**, which holds the low-RAM
 twins of the top two and today's Advanced.
@@ -296,8 +296,45 @@ Enter to try anyway." Nothing switches by itself.
   official minimum stays 3 GiB, and "needs 3 GiB" still means installed.
 
 **Support.** Below 3 GiB nothing is promised. The low-RAM entries are what to
-try; measured so far: Bazzite (1.1 M files) from the stick at 2 GiB with about
-600 MiB to spare (before the thread cap). 1.5 GiB is to be measured with them.
+try; measured (LR6, below): Bazzite (1.1 M files) in low-RAM mode at 2 GiB with
+600 MiB to spare and at 1.5 GiB with 215 MiB.
+
+**LR6 results (2026-12-15).** A `--test` image built on Cinqcent from main
+91b6ac3d (LR1-LR5 and the merge after them),
+`backotter-live-linux-dev.20261215.91b6ac3-amd64.img` (sha256 3667e71d...), with
+a bko-holt built from the same commit by `build-holt.sh linux` (not promoted;
+rustic-bko 0.12.0+backotter.8 and bko-rescue from Cinqcent's bko-bin and
+rescue-bin). Its menu passed menu-top, menu-timeout, menu-restore, menu-lowmem
+and menu-paths. Not an image round: nothing promoted, published or pinned.
+LR6 tested the menu and low-RAM mode as committed at 91b6ac3d; the 3.5 GiB
+minimum (rescue-ram.md, set later the same day) and any change made for it
+came after.
+
+- **Boot modes** (`stick/boot-modes.sh`, width 1 on Czerny and Cage, the zoo
+  attached to all but uefi-backup-ram and uefi-restore-ram-otherdisk, which
+  never have it): all 21 Linux modes PASS, 0 failed checks, ro-boot-zoo ok: bios,
+  uefi, uefi-secureboot, cdrom, cdrom-uefi, bios-2stick, uefi-2stick,
+  uefi-secureboot-2stick, uefi-2stick-oldmenu, the three toram, the three
+  toram-lowmem, the three toram-repo, uefi-backup-ram,
+  uefi-restore-ram-otherdisk and uefi-boot-env (LR5's alias boot). LR5 added no
+  mode; menu-lowmem is checked on every Linux mode.
+- **Bazzite in low-RAM mode** (`testvm/restmem/inimage.sh --lowmem`, added for
+  this: the serial entry booted from the stick with `bko.lowmem`, load under
+  the image's own `lowmem_cap`; the A100's backup read from the REST server
+  read-only; Clementi, 2 CPUs; rescue-ram.md's measured table):
+
+  | RAM | result | wall | tree anon peak | tree RSS peak | lowest available | zram: stored, held | zram0 | archiver |
+  |---|---|---|---|---|---|---|---|---|
+  | 2 GiB | PASS | 277 s | 769 MiB | 730 MiB | 600 MiB | 194, 127 MiB | 1,875 MiB (all of MemTotal) | 2 threads by the cap, CPUs 0-1, at most 13 OS threads |
+  | 1.5 GiB | PASS | 291 s | 545 MiB | 630 MiB | 215 MiB | 225, 141 MiB | 1,371 MiB (all of MemTotal) | the same |
+
+  With 2 CPUs the cap pins nothing (lowmem_cap: "no more than 2 CPU(s)"), so
+  these rows show the stick boot and the bigger zram; the cap's own saving
+  (982 MiB anon with 8 CPUs against 660 with 2, rescue-ram.md) shows only on
+  machines with more CPUs.
+- **Not covered by LR6:** the under-3-GiB hint (LR4) on a toram boot, which no
+  boot mode starts (the toram modes boot the serial menu entry, not
+  `bko.restore`); and real hardware (LR7).
 
 ### Ids
 
@@ -400,8 +437,8 @@ Other Options...                    other
 | LR3 | The menu: Other Options, the two low-RAM entries, Advanced moved (and LO2) (built 2026-12-15, "Ids as built") | `make-img.sh` |
 | LR4 | The under-3-GiB hint on the toram entries (built 2026-12-15; edge `MemTotal` < 2.5 GiB, LO4) | `bko-stick-lib`, `console` |
 | LR5 | Paths and aliases: `boot.env`, `--boot-default`, harness `bko_entry` (built 2026-12-15, "Ids as built") | `holt/src/stick`, `boot-test.py`, `stick-backup-qemu.py`, `test_arm64_image.py` |
-| LR6 | A `--test` image: all Linux boot modes, plus Bazzite low-RAM at 2 GiB and 1.5 GiB (`testvm/restmem/inimage.sh`) | farm |
-| LR7 | The next image round (Bigfoot) and the A100 by hand | Bigfoot, the user |
+| LR6 | A `--test` image: all Linux boot modes, plus Bazzite low-RAM at 2 GiB and 1.5 GiB (`testvm/restmem/inimage.sh`) (done 2026-12-15: 21/21 modes PASS, both Bazzite restores PASS, "LR6 results") | farm |
+| LR7 | The next image round (Bigfoot) and the A100 by hand (left for the user) | Bigfoot, the user |
 
 ## Decisions (the user, 2026-12-11)
 

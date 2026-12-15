@@ -206,8 +206,11 @@ after the review fixes 1864 passed, 0 failed (the same, on cinqcent).
   mkinitcpio's FILES= key file (`Layout::encrypt_hook_key`), so the
   restored container has the passphrase slot only. The plan says so
   (`Builder::openmamba_key_file_note`, from `Builder::luks`; os id
-  openmamba, generator dracut, no crypttab key file, the source's header
-  with two keyslots or more, not a kept header): it names
+  openmamba, generator dracut, no crypttab key file, the container under
+  / (luksbootkeyfile keys the root's only: another container's second
+  keyslot is the user's), the source's header with two keyslots or more,
+  not a kept header; the dump doesn't record whether /crypto_keyfile.bin
+  was there, dracut's install_items aren't read on this branch): it names
   /crypto_keyfile.bin, says the restored container opens with the new
   passphrase alone and that the restored file and its copy in the remade
   initramfs open nothing until the keyslot is added again, and gives the
@@ -287,6 +290,18 @@ commit after 7e4d75c9:
    scenario's `false`: the fixture is right (the installed system's,
    written by grubcfg); the doc now says which file has which
    ("Boot loader" above).
+
+A second review, of d6a5b9df, found three; all fixed in the commit after
+it: (bug) `Builder::luks` called the note through a let chain, stable only
+from Rust 1.88, while holt's rust-version is 1.85 (gate:holt's msrv step):
+now a nested `if let`, and nothing else in this branch's holt/src diff is
+newer than 1.85 (holt-warm on Rust 1.85.1, `--no-run --lib --bins`:
+library and binaries build, their unit tests too); (nit) the note fired for any container with two keyslots,
+now only for the one under / (`reaches`, as `encrypt_hook_key`), with
+`openmamba_key_file_note_only_for_the_root` (a second LUKS1 container on
+sda, ext4 at /data, two keyslots: no note for it); (test gap) the dracut
+gate is held by `openmamba_key_file_note_only_with_dracut` (mkinitcpio,
+initramfs-tools: no note).
 
 ## HoltTest guest (not built: needs the user's OK)
 

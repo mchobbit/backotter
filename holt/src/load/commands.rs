@@ -2852,10 +2852,16 @@ impl Builder<'_> {
     /// no key file.  The dump records only mkinitcpio's key file
     /// (`Layout::encrypt_hook_key`), so load makes only the new
     /// passphrase's keyslot, and this note says so, for the container NAME
-    /// (opened as `open_as`, its LUKS UUID `uuid`) when the source's header
-    /// had two keyslots or more (`source_open_keyslots`).  None on any
-    /// other system.  os/mocaccino's `boot.initramfs.dracut_key` re-adds
-    /// that keyslot; this goes when main has it.
+    /// (opened as `open_as`, its LUKS UUID `uuid`) when it's the one under
+    /// / (`reaches`, as `encrypt_hook_key` finds the hook's: luksbootkeyfile
+    /// keys the root's container only) and the source's header had two
+    /// keyslots or more (`source_open_keyslots`).  Another container's
+    /// second keyslot is a passphrase or key of the user's own, not the
+    /// installer's file: no note.  The dump doesn't record whether
+    /// `/crypto_keyfile.bin` was there (only mkinitcpio's FILES= key file has
+    /// a `present`), so the note goes by the keyslots.  None on any other
+    /// system.  os/mocaccino's `boot.initramfs.dracut_key` re-adds that
+    /// keyslot; this goes when main has it.
     fn openmamba_key_file_note(
         &self,
         name: &str,
@@ -2865,6 +2871,15 @@ impl Builder<'_> {
         if self.layout.str_at(&["os", "id"]) != Some("openmamba")
             || self.layout.str_at(&["boot", "initramfs", "generator"]) != Some("dracut")
         {
+            return None;
+        }
+        let root = self
+            .layout
+            .arr(&["storage", "mounts"])
+            .iter()
+            .find(|m| m.get("target").and_then(Value::as_str) == Some("/"))
+            .and_then(|m| s(m, "device"))?;
+        if !self.reaches(root, name) {
             return None;
         }
         let n = self.source_open_keyslots(name).filter(|n| *n >= 2)?;
@@ -3536,12 +3551,11 @@ impl Builder<'_> {
         };
         // openmamba's /crypto_keyfile.bin: a keyslot load doesn't make
         // again, said in the plan (`openmamba_key_file_note`).
-        if tab_key.is_none()
-            && !keyctl
-            && hook_key.is_none()
-            && let Some(n) = self.openmamba_key_file_note(&name, &open_as, s(&c, "uuid").as_deref())
-        {
-            self.notes.push(n);
+        if tab_key.is_none() && !keyctl && hook_key.is_none() {
+            let uuid = s(&c, "uuid");
+            if let Some(n) = self.openmamba_key_file_note(&name, &open_as, uuid.as_deref()) {
+                self.notes.push(n);
+            }
         }
         let unlock = match &tab_key {
             None => "passphrase",

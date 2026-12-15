@@ -218,6 +218,11 @@ fn openmamba_plan() -> (Value, Built) {
 
 /// The plan of the dump V, nvme0n1 going to nvme1n1.
 fn plan_of(v: Value) -> (Value, Built) {
+    plan_to(v, &[("nvme0n1", "nvme1n1")])
+}
+
+/// The plan of the dump V, each source disk going to its pair's target.
+fn plan_to(v: Value, pairs: &[(&str, &str)]) -> (Value, Built) {
     use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
     let l = Layout::from_json(v.clone()).unwrap();
     let Ok(Parsed::Run(o)) = crate::load::parse_args(&["l.json", "--repo", "/srv/repo", "--password-file", "/run/pw"].map(String::from)) else {
@@ -227,7 +232,7 @@ fn plan_of(v: Value) -> (Value, Built) {
         &l,
         &o,
         &Mapping {
-            pairs: vec![("nvme0n1".into(), "nvme1n1".into())],
+            pairs: pairs.iter().map(|(a, b)| ((*a).to_string(), (*b).to_string())).collect(),
             ..Mapping::default()
         },
     );
@@ -479,4 +484,91 @@ fn openmamba_dracut_only_for_openmamba() {
     assert_eq!(d.len(), 1, "{:?}", b.problems);
     assert_eq!(d[0].argv, ["chroot", "/mnt/bko-target", "sh", "-c", OPENMAMBA_DRACUT_EACH_KERNEL]);
     assert!(!d[0].warns);
+}
+
+/// The plan's notes on openmamba's key file (`openmamba_key_file_note`),
+/// for the tests of its gates below: the generator dracut, and the
+/// container under / (luksbootkeyfile keys the root's container only).
+fn key_file_notes(b: &Built) -> Vec<&String> {
+    b.notes.iter().filter(|n| n.contains("/crypto_keyfile.bin")).collect()
+}
+
+/// The note is dracut's: the same layout with mkinitcpio or
+/// initramfs-tools as its generator has no such note (and no
+/// `boot.initramfs.encrypt_key`, so no hook key either).
+#[test]
+fn openmamba_key_file_note_only_with_dracut() {
+    let (v, b) = openmamba_plan();
+    assert_eq!(key_file_notes(&b).len(), 1, "{:?}", b.notes);
+    for g in ["mkinitcpio", "initramfs-tools"] {
+        let mut other = v.clone();
+        super::set_at(&mut other, &["boot", "initramfs", "generator"], Value::from(g));
+        let (o, b) = plan_of(other);
+        assert_eq!(s(&o, &["boot", "initramfs", "generator"]), g);
+        assert!(key_file_notes(&b).is_empty(), "{g}: {:?}", b.notes);
+    }
+}
+
+/// A second LUKS1 container beside the root's, on another disk (sda1,
+/// mapped `luks-DATA`, ext4 at /data, crypttab with no key file), whose
+/// header also had two keyslots (a second passphrase of the user's):
+/// openmamba's installer's key file isn't its, so only the root's
+/// container gets the note.
+#[test]
+fn openmamba_key_file_note_only_for_the_root() {
+    const DATA: &str = "3a3bdada-1c2d-4e3f-8a9b-0c1d2e3f4a5b";
+    const DATA_PARTUUID: &str = "3a3ba0ba-0000-4000-8000-0000000000d1";
+    let t = openmamba();
+    let dm = format!("luks-{DATA}");
+    let mut img = vec![0u8; 32 * MIB];
+    write_gpt(
+        &mut img,
+        512,
+        &GptSpec {
+            disk_guid: "3a3ba0ba-0000-4000-8000-00000000da7a",
+            parts: vec![(LINUX, DATA_PARTUUID, 2048, 65502, 0, "data")],
+        },
+    );
+    put(&mut img, 2048, &luks1_header(DATA));
+    let read = |p: &str| std::fs::read_to_string(t.p(p)).unwrap();
+    let mi = read("/proc/self/mountinfo") + &format!("42 26 253:1 / /data rw,relatime shared:11 - ext4 /dev/mapper/{dm} rw\n");
+    let tab = read("/etc/crypttab") + &format!("{dm} UUID={DATA} none luks\n");
+    let fstab = read("/etc/fstab") + &format!("/dev/mapper/{dm} /data ext4 defaults 0 2\n");
+    t.disk("sda", "8:0", &img, 512)
+        .partition("sda", "sda1", "8:1", 1, 2048, 63455, &img)
+        .file("/sys/block/sda/device/model", "QEMU HARDDISK\n")
+        .file("/sys/block/sda/queue/rotational", "0\n")
+        .file("/sys/block/sda/sda1/holders/dm-1", "")
+        .disk("dm-1", "253:1", &crate::probe::ext::sample::image(0x4, 0x2 | 0x40, 0x1, "data"), 512)
+        .file("/sys/block/dm-1/dm/name", format!("{dm}\n"))
+        .file("/sys/block/dm-1/dm/uuid", format!("CRYPT-LUKS1-{}-{dm}\n", DATA.replace('-', "")))
+        .file("/sys/block/dm-1/slaves/sda1", "")
+        .symlink(&format!("/dev/mapper/{dm}"), "../dm-1")
+        .symlink(&format!("/dev/disk/by-partuuid/{DATA_PARTUUID}"), "../../sda1")
+        .file("/proc/self/mountinfo", mi)
+        .file("/etc/crypttab", tab)
+        .file("/etc/fstab", fstab);
+    let (v, b) = plan_to(run(&t, true, openmamba_runner()), &[("nvme0n1", "nvme1n1"), ("sda", "sdb")]);
+    // Both containers read back, each with two keyslots, neither with a
+    // crypttab key file; both made again, each asking for a passphrase.
+    let c = |d: &str| {
+        arr(&v, &["storage", "disks"])
+            .iter()
+            .find(|x| s(x, &["name"]) == d)
+            .map(|x| arr(x, &["partitions"]).last().unwrap().get("content").unwrap().clone())
+            .unwrap()
+    };
+    assert_eq!((s(&c("sda"), &["uuid"]), u(&c("sda"), &["keyslots_active"])), (DATA, 2));
+    assert_eq!((s(&c("nvme0n1"), &["uuid"]), u(&c("nvme0n1"), &["keyslots_active"])), (LUKS, 2));
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let mut keys: Vec<(String, &str)> = b.keys.iter().map(|k| (k.names[0].clone(), k.unlock)).collect();
+    keys.sort();
+    let mut want = vec![(mapper(), "passphrase"), (dm.clone(), "passphrase")];
+    want.sort();
+    assert_eq!(keys, want);
+    // The note: the root's container's, once; none for luks-DATA.
+    let kf = key_file_notes(&b);
+    assert_eq!(kf.len(), 1, "{:?}", b.notes);
+    assert!(kf[0].starts_with(&format!("{}: the source's LUKS header had 2 keyslots", mapper())), "{}", kf[0]);
+    assert!(!b.notes.iter().any(|n| n.contains(&dm) || n.contains(DATA)), "{:?}", b.notes);
 }

@@ -4544,6 +4544,24 @@ fn mount_restore_boot_close() {
     let sb = built(&["--repo", "sftp://bko@nas.local:2222/srv/bko/l", "--password-file", "/run/pw", "--ssh-key", "/run/k"]);
     let sr = text(sb.stage(Stage::Restore));
     assert!(sr.contains(&format!("RUSTIC_STRICT_EXIT=true OPENDAL_ENDPOINT=ssh://nas.local:2222 OPENDAL_ROOT=/srv/bko/l OPENDAL_KNOWN_HOSTS_STRATEGY=strict OPENDAL_USER=bko OPENDAL_KEY=/run/k rustic-bko -P {} --repository opendal:sftp --password-file /run/pw --no-progress restore ", crate::load::archprofile::path())), "{sr}");
+    // The archiver's thread cap (archcap.rs): its variables in every
+    // archiver step's, after the sftp ones; none without it, nor with 0.
+    assert!(!r.contains("BKO_ARCHIVER_THREADS") && !r.contains("GOMAXPROCS"), "{r}");
+    let cb = built(&["--repo", "/srv/repo", "--password-file", "/run/pw", "--archiver-threads", "2"]);
+    let cr = text(cb.stage(Stage::Restore));
+    assert!(cr.contains(&format!("RUSTIC_STRICT_EXIT=true BKO_ARCHIVER_THREADS=2 GOMAXPROCS=2 RAYON_NUM_THREADS=2 rustic-bko -P {} --repository /srv/repo --password-file /run/pw --no-progress restore --numeric-id ", crate::load::archprofile::path())), "{cr}");
+    let rc = cb.stage(Stage::Restore);
+    let archivers: Vec<_> = rc.iter().filter(|c| c.archiver).collect();
+    assert!(!archivers.is_empty());
+    for c in archivers {
+        assert_eq!(crate::load::archcap::of_env(&c.env), Some(2), "{}", c.shell());
+    }
+    assert!(rc.iter().filter(|c| !c.archiver).all(|c| crate::load::archcap::of_env(&c.env).is_none()));
+    let zero = built(&["--repo", "/srv/repo", "--password-file", "/run/pw", "--archiver-threads", "0"]);
+    assert_eq!(text(zero.stage(Stage::Restore)), r);
+    let scb = built(&["--repo", "sftp://bko@nas.local:2222/srv/bko/l", "--password-file", "/run/pw", "--ssh-key", "/run/k", "--archiver-threads", "1"]);
+    let scr = text(scb.stage(Stage::Restore));
+    assert!(scr.contains(" OPENDAL_KEY=/run/k BKO_ARCHIVER_THREADS=1 GOMAXPROCS=1 RAYON_NUM_THREADS=1 rustic-bko -P "), "{scr}");
     let bt = text(b.stage(Stage::Boot));
     assert!(
         bt.contains("chroot /mnt/bko-target grub-install --target=i386-pc /dev/vdb\n"),

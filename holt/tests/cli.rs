@@ -12,7 +12,9 @@ fn bin(args: &[&str], env: &[(&str, &str)]) -> Output {
     let exe = std::env::var("BKO_HOLT_BIN")
         .unwrap_or_else(|_| env!("CARGO_BIN_EXE_bko-holt").to_string());
     let mut c = Command::new(exe);
-    c.args(args);
+    // The archiver thread cap (load/archcap.rs) a shell may export changes
+    // the plans; ENV gives it when a test wants one.
+    c.args(args).env_remove("BKO_ARCHIVER_THREADS");
     for (k, v) in env {
         c.env(k, v);
     }

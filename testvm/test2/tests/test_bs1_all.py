@@ -5,7 +5,8 @@ The driver against a fake backshot1 (BS1ALL_BACKSHOT1), a fake ssh
 a hosts.json of its own (BS1ALL_HOSTS): lanes in parallel, park and keep
 going, requeue, resume after a kill (a read-only step runs again, a changing
 one parks), the attended path (NEED-PASSPHRASE), WAIT-USER and its continue
-file, the mybig512 relabel, a bootstrap row, stop, the journal's format, and
+file, the mybig512 relabel, a bootstrap row, one whose installer is started by
+kexec (bootstrap --kexec, wait-install), stop, the journal's format, and
 dry-run (prints, runs nothing, keeps no state).  The controller: Bigfoot's
 (Linux: systemd-inhibit present, refused or absent, the REST store df'd here)
 and the Mac's (caffeinate), and `check`'s one list of missing tools and keys.
@@ -174,6 +175,13 @@ def boot(rid, lane, **kw):
     return r
 
 
+def kboot(rid, lane, **kw):
+    """A bootstrap row whose script boots its installer by kexec."""
+    r = boot(rid, lane, **kw)
+    r["bootstrap"].update(script="centos-bootstrap.sh", ok="BKO-K-KEXEC", kexec_result="BKO-K-INSTALL-OK")
+    return r
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="bs1all-"))
@@ -325,9 +333,41 @@ class TestDryRun(Base):
         p = self.bs1all("dry-run", check=0)
         for l in ("x13", "a100", "g3"):
             self.assertIn(f"== lane {l}", p.stdout)
-        self.assertIn("== skipped (12)", p.stdout)
+        self.assertIn("== skipped (11)", p.stdout)
         self.assertFalse((self.fake / "calls.jsonl").exists())
         self.assertFalse(self.home.exists())
+
+    def test_dry_run_of_the_two_kexec_rows(self):
+        out = self.bs1all("dry-run", "--lanes", "g3", "--only", "bs-alma", "bs-centos", check=0).stdout
+        self.assertRegex(out, r"lane g3 .*: 2 rows, est. 125 min")
+        self.assertIn("== skipped (0)", out)
+        for rid, os_, words in (("bs-alma", "ALMA", ""), ("bs-centos", "CENTOS", "--keep-screen-on HDMI-A-1,HDMI-A-2 ")):
+            block = out[out.index(f"  {rid}: "):]
+            lines = [l.strip() for l in block[:block.index("    R.hold")].splitlines()]
+            i, = [n for n, l in enumerate(lines) if l.startswith("I.bootstrap:")]
+            self.assertIn(f" --ok BKO-{os_}-KEXEC --kexec --limit 90 -- {words}{{SERIAL}} ", lines[i])
+            self.assertEqual(lines[i + 1], f"I.wait-install: backshot1 --on g3 wait-install {rid} --result BKO-{os_}-INSTALL-OK "
+                                           f"--limit 180   # typed boot: NEED-PASSPHRASE after 360 s")
+            self.assertTrue(lines[i + 2].startswith("I.stage:"), lines)
+
+    def test_kexec_result_goes_with_a_script_that_kexecs(self):
+        """A row like bs-alma's first one would erase the disk, then wait for a stick that is gone."""
+        def broken(**b):
+            r = kboot("bs-c", "g3")
+            for k, v in b.items():
+                r["bootstrap"].pop(k) if v is None else r["bootstrap"].__setitem__(k, v)
+            return r
+        for row, says in ((broken(kexec_result=None, ok="BKO-K-INSTALL-OK"), "goes with a script that boots its installer by kexec"),
+                          (broken(script="kubuntu-bootstrap.sh"), "goes with a script that boots its installer by kexec"),
+                          (broken(ok="BKO-K-INSTALL-OK"), "bootstrap.ok is kexec_result"),
+                          (broken(kexec_result=1), "kexec_result isn't the RESULT line"),
+                          (broken(kexec_result=""), "kexec_result isn't the RESULT line")):
+            with self.subTest(says=says):
+                p = self.bs1all("dry-run", "--rows", str(self.rows([row], lanes=("g3",))), check=1)
+                self.assertIn(says, p.stderr)
+        waiting = dict(broken(kexec_result=None, ok=""), waiting="not yet")
+        for row in (broken(), waiting):
+            self.bs1all("dry-run", "--rows", str(self.rows([row], lanes=("g3",))), check=0)
 
     def test_invalid_rows_refused(self):
         rows = self.rows([lib("lib-x", "x13", "x-1", X13), lib("lib-x", "a100", "bad name", A100)])
@@ -649,6 +689,7 @@ class TestRun(Base):
         self.assertEqual(b["args"][:4], ["bs-k", "kubuntu-bootstrap.sh", "--erase-serial", G3])
         self.assertIn("m@chopin.local:/bkoscratch/rebuild-inputs/k/k.iso", b["args"])
         self.assertEqual(b["args"][-5:], ["--", "{SERIAL}", "{INPUT:k.iso}", "{KEYS}", "{HOST}"])
+        self.assertNotIn("--kexec", b["args"])
         self.assertNotIn("to-stick", steps[:steps.index("bootstrap")])
         i = steps.index("bootstrap")
         self.assertEqual(steps[i:i + 7], ["bootstrap", "reboot", "wait-host", "stage", "adopt", "restart", "unlock"])
@@ -662,6 +703,114 @@ class TestRun(Base):
         self.assertTrue(any("m@chopin.local" in s and "df" in s for s in ssh))   # the REST probe, through Chopin
         self.assertEqual(self.state("g3")["done"]["bs-k"]["halves"], ["I", "R", "B"])
         self.assert_no_driver_errors()
+
+    def kill(self, step):
+        """Kill the driver and its running step."""
+        os.killpg(int((self.rundir / "pid").read_text()), signal.SIGKILL)
+        for c in self.calls("g3", step, ends=False):
+            try:
+                os.kill(c["pid"], signal.SIGKILL)
+            except OSError:
+                pass
+        time.sleep(0.3)
+
+    def test_kexec_row(self):
+        rows = self.rows([kboot("bs-c", "g3")], lanes=("g3",))
+        self.rules([{"step": "bootstrap", "out": "KEXEC=unseen"},      # nobody's failure: wait-install judges
+                    {"step": "wait-install", "sleep": 1.5, "out": "RESULT=BKO-K-INSTALL-OK"}])
+        self.env["BS1ALL_KEXEC_GRACE"] = "0.8"
+        self.env["BS1ALL_TYPED_GRACE"] = "0.1"
+        self.start(rows)
+        self.assertIn("passed=1", self.wait_done())
+        calls = self.calls("g3")
+        steps = [c["step"] for c in calls]
+        i = steps.index("bootstrap")
+        self.assertEqual(steps[i:i + 6], ["bootstrap", "wait-install", "stage", "adopt", "restart", "unlock"])
+        self.assertNotIn("reboot", steps)
+        self.assertNotIn("wait-host", steps)
+        self.assertEqual(calls[i]["args"][-10:], ["--ok", "BKO-K-KEXEC", "--kexec", "--limit", "30", "--",
+                                                  "{SERIAL}", "{INPUT:k.iso}", "{KEYS}", "{HOST}"])
+        self.assertEqual(calls[i + 1]["args"], ["bs-c", "--result", "BKO-K-INSTALL-OK", "--limit", "120"])
+        lines = self.jlines()
+        need, = [l for l in lines if l[3] == "NEED-PASSPHRASE"]
+        self.assertEqual(need[2], "I.wait-install")
+        for words in ("g3's installer runs first", "When the screen then asks", "g3's own keys/disk-passphrase"):
+            self.assertIn(words, need[4])
+        self.assertTrue(any(l[2] == "I.bootstrap" and l[3] == "OK" and "KEXEC=unseen" in l[4] for l in lines))
+        self.assertTrue(any(l[2] == "I.wait-install" and l[3] == "OK" and "RESULT=BKO-K-INSTALL-OK" in l[4] for l in lines))
+        self.assert_no_driver_errors()
+
+    def test_kexec_row_not_typed_or_quick(self):
+        """No notice before its time, nor for a first boot nobody types at."""
+        rows = self.rows([kboot("bs-c", "g3"), kboot("bs-d", "g3", first_boot_typed=False)], lanes=("g3",))
+        self.env["BS1ALL_TYPED_GRACE"] = "0.1"
+        self.rules([{"step": "wait-install", "sleep": 0.6}])
+        self.start(rows)
+        self.assertIn("passed=2", self.wait_done())
+        self.assertFalse([l for l in self.jlines() if l[3] == "NEED-PASSPHRASE"])
+        self.assertEqual([c["args"][-1] for c in self.calls("g3", "wait-install")], ["120", "40"])
+
+    def test_kexec_row_failures_park(self):
+        rows = self.rows([kboot("bs-c", "g3"), kboot("bs-d", "g3"), lib("lib-g", "g3", "g-1", G3)], lanes=("g3",))
+        self.rules([{"step": "bootstrap", "has": "bs-c", "rc": 1, "out": "centos-bootstrap.sh exited 1"},
+                    {"step": "wait-install", "has": "bs-d", "rc": 1, "out": "its RESULT is \"FAILED\""}])
+        self.start(rows)
+        self.assertIn("passed=1 parked=2", self.wait_done())
+        parked = self.state("g3")["parked"]
+        self.assertEqual(parked["bs-c"]["step"], "I.bootstrap")
+        self.assertEqual(parked["bs-d"]["step"], "I.wait-install")
+        self.assertIn('RESULT is "FAILED"', parked["bs-d"]["reason"])
+        self.assertEqual(len(self.calls("g3", "bootstrap")), 2)
+        self.assertEqual(len(self.calls("g3", "wait-install")), 1)
+        self.assertNotIn("adopt", [c["step"] for c in self.calls("g3")])
+
+    def test_resume_in_a_kexec_bootstrap(self):
+        """Parked, never run again by itself; and nobody is sent to boot the stick under a running installer."""
+        rows = self.rows([kboot("bs-c", "g3"), lib("lib-g", "g3", "g-1", G3)], lanes=("g3",))
+        self.rules([{"step": "bootstrap", "sleep": 30}])
+        rid = self.start(rows)
+        self.wait_for(lambda: self.calls("g3", "bootstrap", ends=False), what="bootstrap to start")
+        self.kill("bootstrap")
+        self.rules([{"step": "where", "out": "WHERE=none", "times": 1}])
+        self.bs1all("resume", rid, check=0)
+        wait = self.rundir / "g3" / "WAIT-USER"
+        self.wait_for(wait.exists, what="WAIT-USER")
+        self.assertIn("bs-c's installer may still be running there: let it end", wait.read_text())
+        self.bs1all("continue", "g3", "go", check=0)
+        self.assertIn("passed=1 parked=1", self.wait_done())
+        p = self.state("g3")["parked"]["bs-c"]
+        self.assertTrue(p["reason"].startswith("interrupted at I.bootstrap; its installer may be running"), p)
+        self.assertEqual(len(self.calls("g3", "bootstrap", ends=False)), 1)
+        self.assert_no_driver_errors()
+
+    def test_resume_in_wait_install(self):
+        """Waited for again; nothing erased twice, and no question though no system shows meanwhile."""
+        rows = self.rows([kboot("bs-c", "g3")], lanes=("g3",))
+        self.rules([{"step": "wait-install", "sleep": 30}])
+        rid = self.start(rows)
+        self.wait_for(lambda: self.calls("g3", "wait-install", ends=False), what="wait-install to start")
+        self.kill("wait-install")
+        self.rules([{"step": "where", "out": "WHERE=none"}])
+        self.bs1all("resume", rid, check=0)
+        self.assertIn("passed=1 parked=0", self.wait_done())
+        self.assertEqual(len(self.calls("g3", "bootstrap", ends=False)), 1)
+        self.assertEqual(len(self.calls("g3", "wait-install", ends=False)), 2)
+        self.assertFalse([l for l in self.jlines() if l[3] == "WAIT-USER"])
+        self.assert_no_driver_errors()
+
+    def test_stopped_between_the_bootstrap_and_wait_install(self):
+        rows = self.rows([kboot("bs-c", "g3")], lanes=("g3",))
+        self.rules([{"step": "bootstrap", "sleep": 1}])
+        rid = self.start(rows)
+        self.wait_for(lambda: self.calls("g3", "bootstrap", ends=False), what="bootstrap to start")
+        self.bs1all("stop", check=0)
+        self.wait_for(lambda: not (self.rundir / "pid").exists(), what="the driver to stop")
+        self.assertFalse(self.calls("g3", "wait-install"))
+        self.rules([{"step": "where", "out": "WHERE=none"}])
+        self.bs1all("resume", rid, check=0)
+        self.assertIn("passed=1 parked=0", self.wait_done())
+        self.assertEqual(len(self.calls("g3", "bootstrap")), 1)
+        self.assertFalse([l for l in self.jlines() if l[3] == "WAIT-USER"])
 
     def test_bootstrap_input_missing_parks_before_anything_is_erased(self):
         rows = self.rows([boot("bs-k", "g3"), lib("lib-g", "g3", "g-1", G3)], lanes=("g3",))

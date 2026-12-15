@@ -7,7 +7,14 @@ use std::process::{Command, Output};
 fn bin(args: &[&str]) -> Output {
     let exe = std::env::var("BKO_HOLT_BIN")
         .unwrap_or_else(|_| env!("CARGO_BIN_EXE_bko-holt").to_string());
-    Command::new(exe).arg("load").args(args).output().unwrap()
+    // The archiver thread cap (load/archcap.rs) a shell may export changes
+    // the plans.
+    Command::new(exe)
+        .arg("load")
+        .args(args)
+        .env_remove("BKO_ARCHIVER_THREADS")
+        .output()
+        .unwrap()
 }
 
 fn out(o: &Output) -> String {

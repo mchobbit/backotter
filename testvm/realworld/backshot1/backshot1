@@ -77,10 +77,17 @@
 #   backshot1 put-run --if-missing NAME
 #                                 put-run, unless the drive has the run already
 #   backshot1 bootstrap ROWID SCRIPT --erase-serial SERIAL [--with PATH]...
-#             [--input SRC]... [--ok MARKER] [--limit MIN] -- ARGS...
+#             [--input SRC]... [--ok MARKER] [--kexec] [--limit MIN] -- ARGS...
 #                                 on the stick: put testvm/realworld/SCRIPT and
 #                                 its inputs on the drive and run it detached:
-#                                 it ERASES the internal disk and installs
+#                                 it ERASES the internal disk and installs.
+#                                 --kexec: SCRIPT ends by booting an installer
+#                                 in the stick's place (then wait-install, not
+#                                 reboot and wait-host)
+#   backshot1 wait-install ROWID --result MARKER [--limit MIN]
+#                                 after bootstrap --kexec: wait for the installed
+#                                 system (or the stick), and check that the
+#                                 installer's RESULT on the drive is MARKER
 #   backshot1 check-boot NAME     ostree: check the deployment this boot started;
 #                                 ABRoot: the root this boot started;
 #                                 SteamOS: the slot this boot started
@@ -114,7 +121,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 die() { echo "backshot1: $*" >&2; exit 1; }
 
-usage() { sed -n '3,111p' "$0"; exit 2; }
+usage() { sed -n '3,117p' "$0"; exit 2; }
 if [[ ${1:-} == --on ]]; then
     [[ -n ${2:-} ]] || die "--on wants a testbed: a100, x13 or g3"
     export BS1_CONF=$2    # exported: this script's calls of itself need it
@@ -878,6 +885,74 @@ testbed_at() {
     machine_check rescue
     echo rescue
 }
+# A bootstrap whose script boots its installer by kexec (README.md,
+# "Installers started by kexec"): the stick's system, its /run and its sshd
+# are gone 3 s after the script's last line, and the installer restarts the
+# machine by itself.
+#
+# kexec_ready ROWID RDIR: before such a script starts: the stick's switch to
+# "internal" (STICK_SWITCH), as `reboot` sets it, since no step of ours comes
+# before the installer's restart; a BootNext still pending deleted, as it
+# would go before the entry the installer puts first in BootOrder; and
+# STATE/kexec-ROWID for wait-install: this boot's id (BOOT=) and the install
+# logs there already (DIR=).  Dies with nothing erased.
+kexec_ready() {
+    local rec=$STATE/kexec-$1 rdir=$2 out
+    rm -f "$rec"
+    [[ -z $STICK_SWITCH ]] || stick_switch rescue ||
+        die "the stick's switch isn't set to \"internal\" (above), so the installer's restart would end on the stick: not started, nothing erased"
+    # printf: dash's echo would cut an entry at the \c of \EFI\centos.
+    out=$(as_root rescue "b=\$(efibootmgr) || exit 1; n=\$(printf \"%s\\n\" \"\$b\" | sed -n \"s/^BootNext: *//p\"); [ -n \"\$n\" ] || exit 0
+        efibootmgr -q -N || exit 1; a=\$(efibootmgr) || exit 1; ! printf \"%s\\n\" \"\$a\" | grep -q \"^BootNext\" || exit 1
+        printf \"%s\\n\" \"\$b\" | grep \"^Boot\$n\" || echo \"Boot\$n\"" </dev/null) ||
+        die "can't read the firmware's BootNext, or delete it (efibootmgr on the stick, above): not started, nothing erased"
+    [[ -z $out ]] || echo "backshot1: deleted a BootNext still pending, which would go before the installed system: $out" >&2
+    out=$(as_root rescue "echo BOOT=\$(cat /proc/sys/kernel/random/boot_id); cd $rdir || exit 1; for i in install-*; do [ ! -d ./\$i ] || echo DIR=\$i; done" </dev/null) &&
+        [[ $out =~ ^BOOT=[0-9a-f-]+ ]] && printf '%s\n' "$out" >"$rec.new" && mv -f "$rec.new" "$rec" ||
+        die "can't record the stick's boot id and $rdir's install logs in $rec: not started, nothing erased"
+}
+# kexec_follow ROWID LOG LIMIT: wait for such a script's end and set status to
+# its exit status, its output in LOG; status is "unseen" when the stick went
+# before it could be read.  One remote command waits for the exit file and
+# answers with the status and the log at once, so the 3 s before the kexec are
+# enough; each call lasts a minute at most, and gives the log so far.  Exit 5
+# at LIMIT minutes.
+kexec_follow() {
+    local row=$1 log=$2 limit=$3 boot cmd got=$STATE/kexec-follow misses=0 end
+    boot=$(sed -n 's/^BOOT=//p' "$STATE/kexec-$row")
+    end=$(( $(date +%s) + limit * 60 ))
+    cmd="echo BOOT=\$(cat /proc/sys/kernel/random/boot_id); n=0; cd /run/bs1-bootstrap || n=120
+        while [ ! -s ./$row.exit ] && [ \$n -lt 120 ]; do sleep 0.5; n=\$((n + 1)); done
+        echo EXIT=\$(cat ./$row.exit 2>/dev/null); cat ./$row.log 2>/dev/null; echo; echo BS1-LOG-END"
+    status=''
+    while :; do
+        # Whole, or it doesn't count: the last line says so.
+        if as_root rescue "$cmd" </dev/null >"$got" 2>/dev/null && [[ $(tail -n 1 "$got") == BS1-LOG-END ]]; then
+            misses=0
+            if [[ $(sed -n '1s/^BOOT=//p' "$got") != "$boot" ]]; then status=unseen; return 0; fi
+            LC_ALL=C sed -e '1,2d' -e '$d' "$got" >"$log"
+            status=$(sed -n '2s/^EXIT=//p' "$got")
+            [[ -z $status ]] || return 0
+        elif (( ++misses >= 9 )); then
+            status=unseen
+            return 0
+        else
+            sleep $((misses < 3 ? 1 : 10))
+        fi
+        if [[ $(date +%s) -ge $end ]]; then
+            echo "backshot1: no $row.exit from the stick within $limit min (--limit); $script may still be running there: /run/bs1-bootstrap/$row.log" >&2
+            exit 5
+        fi
+    done
+}
+# install_results WHERE ROWID: each of the row's install-* directories on the
+# drive, "DIR RESULT" (RESULT's first line; the directory alone when there is
+# none), read on the installed system (WHERE host) or the stick (rescue).
+install_results() {
+    local cmd="$DRIVE; $STAGED; cd \"\$d/backshot1/bootstrap/$2\" || exit 1
+        for i in install-*; do [ ! -d \"./\$i\" ] || echo \"\$i \$(head -n 1 \"./\$i/RESULT\" 2>/dev/null | tr -cd \"[:print:]\")\"; done"
+    if [[ $1 == host ]]; then on_host "$cmd" </dev/null; else on_rescue "sudo -n bash -c '$cmd'" </dev/null; fi
+}
 # as_root_sh WHERE ARGS: the script on stdin, by sh -s -- ARGS, as root on the
 # installed system (WHERE host) or the stick (rescue).  ARGS: plain words.
 as_root_sh() {
@@ -1061,11 +1136,12 @@ xcheck_id() {
 # only look, so a testbed that isn't ready has them; list, plan, preflight,
 # unlock, entries, drive-info, xcheck and the status words of hold and
 # drive-label read the drive or the system, but change nothing a second driver
-# would mind.  reboot and bootstrap are the stick's alone, and find-rescue
-# wants the installed system only for a network nobody saved: no tries as root
-# there (machine_check says why), nor a sweep for the installed system.
+# would mind.  reboot and bootstrap are the stick's alone, wait-install looks
+# for both by itself, and find-rescue wants the installed system only for a
+# network nobody saved: no tries as root there (machine_check says why), nor a
+# sweep for the installed system.
 case ${1:-} in
-stage|adopt|tools|format-lane|phase1|save-run|put-run|to-stick|release-drive|phase2|reboot|cycle|verify|check-boot|reboot-other|restart|bootstrap|hold|drive-label)
+stage|adopt|tools|format-lane|phase1|save-run|put-run|to-stick|release-drive|phase2|reboot|cycle|verify|check-boot|reboot-other|restart|bootstrap|wait-install|hold|drive-label)
     if [[ ( $1 == hold || $1 == drive-label ) && ${2:-} == status ]]; then
         ready_check
         find_host
@@ -1073,7 +1149,7 @@ stage|adopt|tools|format-lane|phase1|save-run|put-run|to-stick|release-drive|pha
         ready_check
         echo "backshot1: testbed $SOURCE_HOST, internal disk $INTERNAL_SERIAL (${conf##*/}): $1" >&2
         take_lock "$@"
-        [[ $1 == reboot || $1 == bootstrap ]] || find_host
+        [[ $1 == reboot || $1 == bootstrap || $1 == wait-install ]] || find_host
     fi ;;
 list|plan|preflight|unlock|entries|drive-info|xcheck) ready_check; find_host ;;
 where|find-host) find_host ;;
@@ -1683,11 +1759,11 @@ bootstrap)
     # An install by testvm/realworld/SCRIPT, from the stick (bs1-all.md,
     # "Bootstrap row, I"): the script and its inputs onto the drive, then
     # run detached there, as root, polled.  It ERASES the internal disk.
-    usage="usage: backshot1 bootstrap ROWID SCRIPT --erase-serial SERIAL [--with PATH]... [--input SRC]... [--ok MARKER] [--limit MIN] -- ARGS..."
+    usage="usage: backshot1 bootstrap ROWID SCRIPT --erase-serial SERIAL [--with PATH]... [--input SRC]... [--ok MARKER] [--kexec] [--limit MIN] -- ARGS..."
     [[ $# -ge 3 ]] || usage_err "$usage"
     rowid=$2 script=$3
     shift 3
-    erase= ok= limit=120 withs=() inputs=() dashes=
+    erase= ok= limit=120 withs=() inputs=() dashes='' kexec=''
     while [[ $# -gt 0 ]]; do
         case $1 in
             --erase-serial) [[ $# -ge 2 ]] || usage_err "$usage"; erase=$2; shift 2 ;;
@@ -1695,11 +1771,13 @@ bootstrap)
             --input) [[ -n ${2:-} ]] || usage_err "$usage"; inputs+=("$2"); shift 2 ;;
             --ok) [[ -n ${2:-} ]] || usage_err "$usage"; ok=$2; shift 2 ;;
             --limit) [[ -n ${2:-} ]] || usage_err "$usage"; limit=$2; shift 2 ;;
+            --kexec) kexec=yes; shift ;;
             --) dashes=yes; shift; break ;;
             *) usage_err "$usage" ;;
         esac
     done
     [[ -n $dashes ]] || usage_err "$usage"
+    [[ -z $kexec || -n $ok ]] || usage_err "--kexec wants --ok: the script's last line before the kexec"
     name_re='^[A-Za-z0-9][A-Za-z0-9._+-]*$'
     [[ $rowid =~ $name_re ]] || usage_err "\"$rowid\" isn't a row's id"
     [[ $script =~ $name_re && -f $here/../$script ]] || usage_err "no testvm/realworld/$script"
@@ -1827,10 +1905,35 @@ sys.stdout.write("".join(re.sub(r"\{([A-Z]+(?::[^{}]*)?)\}", sub, x) + "\0" for 
     on_rescue "sudo -n sh -c 'mkdir -p /run/bs1-bootstrap && cd /run/bs1-bootstrap || exit 1; [ -s ./$rowid.pid ] && kill -0 \$(cat ./$rowid.pid) 2>/dev/null && exit 7; rm -f ./$rowid.exit ./$rowid.log && cat >./$rowid.run'" <"$bt/run" || rc=$?
     [[ $rc -ne 7 ]] || die "$script for $rowid is running on the stick already (/run/bs1-bootstrap/$rowid.log)"
     [[ $rc -eq 0 ]] || die "can't write /run/bs1-bootstrap/$rowid.run on the stick"
+    [[ -z $kexec ]] || kexec_ready "$rowid" "$rdir"
     echo "backshot1: $script starts on the stick: it ERASES disk $INTERNAL_SERIAL; its output: /run/bs1-bootstrap/$rowid.log there" >&2
     on_rescue "sudo -n sh -c 'setsid bash /run/bs1-bootstrap/$rowid.run </dev/null >/dev/null 2>&1 &'" </dev/null || die "$script didn't start (above)"
     end=$(( $(date +%s) + limit * 60 ))
     status='' misses=0
+    if [[ -n $kexec ]]; then
+        blog=$STATE/bootstrap-$rowid.log
+        rm -f "$blog"
+        kexec_follow "$rowid" "$blog" "$limit"    # sets status
+        if [[ $status == unseen ]]; then
+            : >"$STATE/rescue-gone" || true
+            [[ ! -s $blog ]] || tail -n 30 "$blog"
+            echo "KEXEC=unseen"
+            echo "backshot1: the stick went before $script's end was read: whether the installer started wasn't seen; wait-install $rowid finds out (the log so far: $blog)" >&2
+            exit 0
+        fi
+        if [[ $status == 0 ]]; then
+            # Not to the drive: the installer is about to have it.
+            tail -n 30 "$blog"
+            last=$(awk '/[^[:space:]]/ { l = $0 } END { print l }' "$blog" | tr -d '\r')
+            [[ $last == "$ok" ]] || die "$script exited 0, but its last line isn't $ok (log: $blog)"
+            # The stick's address may be the installed system's next (host_sweep).
+            : >"$STATE/rescue-gone" || true
+            echo "KEXEC=seen"
+            echo "backshot1: $script handed over to its installer for $rowid (log: $blog): wait-install $rowid next" >&2
+            exit 0
+        fi
+        # A failure: the stick is still up, and the rest is as without --kexec.
+    fi
     until [[ -n $status ]]; do
         sleep 20
         # The remote side always succeeds, so a failure here is ssh's.
@@ -1850,9 +1953,106 @@ sys.stdout.write("".join(re.sub(r"\{([A-Z]+(?::[^{}]*)?)\}", sub, x) + "\0" for 
     on_rescue "sudo -n sh -c 'cp /run/bs1-bootstrap/$rowid.log $rdir/ && sync'" </dev/null || echo "backshot1: couldn't copy /run/bs1-bootstrap/$rowid.log to the drive" >&2
     tail -n 30 "$STATE/bootstrap-$rowid.log"
     last=$(awk '/[^[:space:]]/ { l = $0 } END { print l }' "$STATE/bootstrap-$rowid.log" | tr -d '\r')
+    [[ $status -eq 0 || -z $kexec ]] || die "$script exited $status (log: $STATE/bootstrap-$rowid.log), so its installer wasn't started"
     [[ $status -eq 0 ]] || die "$script exited $status (log: $STATE/bootstrap-$rowid.log); the disk may be wiped"
     [[ -z $ok || $last == "$ok" ]] || die "$script exited 0, but its last line isn't $ok (log: $STATE/bootstrap-$rowid.log)"
     echo "backshot1: $script passed for $rowid (log: $STATE/bootstrap-$rowid.log)" >&2
+    ;;
+wait-install)
+    # After bootstrap --kexec: the installer runs, with nobody to ask, and
+    # restarts the machine.  Waits for the installed system, or for the stick
+    # again, and judges by the installer's RESULT.  Changes nothing, so it can
+    # be run again.
+    usage="usage: backshot1 wait-install ROWID --result MARKER [--limit MIN]"
+    [[ $# -ge 2 ]] || usage_err "$usage"
+    rowid=$2 want='' limit=180
+    shift 2
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --result) [[ -n ${2:-} ]] || usage_err "$usage"; want=$2; shift 2 ;;
+            --limit) [[ -n ${2:-} ]] || usage_err "$usage"; limit=$2; shift 2 ;;
+            *) usage_err "$usage" ;;
+        esac
+    done
+    [[ -n $want ]] || usage_err "$usage"
+    [[ $rowid =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || usage_err "\"$rowid\" isn't a row's id"
+    [[ $limit =~ ^[1-9][0-9]*$ ]] || usage_err "--limit is minutes, not \"$limit\""
+    [[ -z $BSD ]] || die "wait-install is the Linux lanes'"
+    rec=$STATE/kexec-$rowid
+    boot=$(sed -n 's/^BOOT=//p' "$rec" 2>/dev/null) && [[ -n $boot ]] ||
+        die "no bootstrap --kexec of $rowid recorded here ($rec)"
+    err=$STATE/wait-install.err
+    : >"$err"
+    end=$(( $(date +%s) + limit * 60 )) at='' still='' sweep=0
+    # The row's script on the stick: running, its exit status, or "none".
+    look="echo \$(cat /proc/sys/kernel/random/boot_id); echo \$(cat /sys/kernel/kexec_loaded 2>/dev/null); cd /run/bs1-bootstrap 2>/dev/null || { echo none; exit 0; }
+        if [ -s ./$rowid.exit ]; then cat ./$rowid.exit; elif [ -s ./$rowid.pid ] && kill -0 \$(cat ./$rowid.pid) 2>/dev/null; then echo running; else echo none; fi"
+    while [[ -z $at ]]; do
+        sleep 20
+        now=$(date +%s)
+        # The stick first, and no try as root while it answers: that would
+        # make it refuse this controller for a while (machine_check).
+        if [[ -s $STATE/rescue-ip ]] && has_disk rescue 2>/dev/null && out=$(as_root rescue "$look" 2>/dev/null </dev/null) && [[ -n $out ]]; then
+            rm -f "$STATE/rescue-gone"
+            if [[ $(sed -n 1p <<<"$out") != "$boot" ]]; then at=rescue; break; fi
+            state=$(sed -n 3p <<<"$out")
+            case $state in
+            running) still='' ;;    # the hand-over is still to come
+            0|none)
+                # Up to 3 s from the script's end to the kexec, and a margin.
+                still=${still:-$now}
+                if (( now - still >= 120 )); then
+                    [[ $(sed -n 2p <<<"$out") != 1 ]] ||
+                        die "the kexec never happened: the stick is in the same boot as before. An installer's kernel is STILL LOADED there: a reboot of the stick may start it, and ERASE the disk; power the machine off instead"
+                    die "the kexec never happened: the stick is in the same boot as before, and $rowid's script $([[ $state == 0 ]] && echo "has ended with 0" || echo "isn't running there"); the installer didn't run"
+                fi ;;
+            *) die "$rowid's script ended with \"$state\" on the stick, which is in the same boot as before: the installer didn't run" ;;
+            esac
+        else
+            # The stick's address may be the installed system's now (host_sweep).
+            : >"$STATE/rescue-gone" || true
+            if host_up 2>"$err"; then at=host; break; fi
+            # The stick again, at another address maybe.
+            if (( now >= sweep )); then
+                rescue_up >/dev/null 2>&1 || true
+                sweep=$((now + 120))
+            fi
+        fi
+        (( now < end )) ||
+            die "neither the installed system nor a new boot of the stick answered within $limit min: look at the screen (the installer may have stopped, or the system waits for its passphrase)$( [[ -s $err ]] && printf '; last: %s' "$(tail -n 1 "$err")")"
+    done
+    machine_check "$at"
+    # The connection, or the stick's partition, may need a moment at a boot.
+    tries=0
+    until out=$(install_results "$at" "$rowid"); do
+        (( ++tries < 4 )) || die "the machine is up (WHERE=$at), but the drive's backshot1/bootstrap/$rowid can't be read there (above): the installer's RESULT isn't known"
+        sleep 10
+    done
+    dirs=() results=()
+    while read -r i r; do
+        [[ -n $i ]] || continue
+        ! grep -qxF "DIR=$i" "$rec" || continue
+        dirs+=("$i") results+=("$r")
+    done <<<"$out"
+    if [[ ${#dirs[@]} -eq 1 ]]; then
+        result=${results[0]}
+        echo "INSTALL_DIR=backshot1/bootstrap/$rowid/${dirs[0]}"
+        echo "RESULT=$result"
+        says="its RESULT is \"$result\", in the drive's backshot1/bootstrap/$rowid/${dirs[0]}"
+        [[ -n $result ]] || says="it left no RESULT in the drive's backshot1/bootstrap/$rowid/${dirs[0]}"
+    elif [[ ${#dirs[@]} -eq 0 ]]; then
+        result='' says="it left no new install-* directory in the drive's backshot1/bootstrap/$rowid"
+    else
+        result='' says="there are ${#dirs[@]} new directories in the drive's backshot1/bootstrap/$rowid, not one: ${dirs[*]}"
+    fi
+    if [[ $at == rescue ]]; then
+        [[ $result != "$want" ]] ||
+            die "the installer passed ($says), but the machine came up on its stick again, not in the installed system: backshot1 reboot starts that"
+        die "the machine is back on its stick and the installer didn't pass: $says"
+    fi
+    [[ $result == "$want" ]] || die "a system answers at $HOST, but the installer didn't pass: $says, not \"$want\""
+    on_host 'cat /proc/sys/kernel/hostname; sed -n "s/^PRETTY_NAME=//p" /etc/os-release | tr -d "\""' </dev/null || true
+    echo "backshot1: the installer passed for $rowid, and its system is up at $HOST" >&2
     ;;
 *)
     usage

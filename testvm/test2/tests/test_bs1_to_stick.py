@@ -51,10 +51,12 @@ def switch_text(name):
 
 
 def boot_rs():
-    """holt/src/stick/boot.rs's BOOT_DEFAULTS, ENV_HEADER and ENV_BLOCK_BYTES, read from it, so
-    bs1-to-stick's boot.env is checked against what `bko-holt stick --boot-default` writes."""
+    """holt/src/stick/boot.rs's BOOT_DEFAULTS and BOOT_ALIASES (the ids `bko-holt stick
+    --boot-default` takes), ENV_HEADER and ENV_BLOCK_BYTES, read from it, so bs1-to-stick's
+    boot.env is checked against what that writes."""
     text = (REPO / "holt" / "src" / "stick" / "boot.rs").read_text()
-    ids = re.search(r"pub const BOOT_DEFAULTS: &\[&str\] = &\[(.*?)\];", text, re.S).group(1)
+    ids = "".join(re.search(rf"pub const {n}: &\[&str\] = &\[(.*?)\];", text, re.S).group(1)
+                  for n in ("BOOT_DEFAULTS", "BOOT_ALIASES"))
     header = re.search(r'pub const ENV_HEADER: &str = "(.*?)";', text).group(1).replace("\\n", "\n")
     size = int(re.search(r"pub const ENV_BLOCK_BYTES: usize = (\d+);", text).group(1))
     return re.findall(r'"([^"]+)"', ids), header, size
@@ -352,8 +354,9 @@ class ToStick(StickFakes):
     # image's menu waits for a key, and to-stick's 7-min wait needs it to boot
     # the rescue menu by itself, as entry 0 did after 10 s before 2026-12-11.
     def test_boot_env_is_what_bko_holt_writes(self):
-        """The id is one GRUB takes (boot.rs and make-img.sh's regexp agree), the timeout in
-        1..3600, and the bytes boot.rs's env_block gives for them."""
+        """The id is one GRUB takes (boot.rs and make-img.sh's regexps agree: a harmless id, or
+        an old path the menu makes one, boot-menu.md's "Ids as built"), the timeout in 1..3600,
+        and the bytes boot.rs's env_block gives for them."""
         ids, header, size = boot_rs()
         self.stick_keys()
         r = self.run_it()
@@ -362,7 +365,15 @@ class ToStick(StickFakes):
         env = grub_envblk(b)
         self.assertIn(env["bko_default"], ids)
         mk = (REPO / "stick" / "make-img.sh").read_text()
-        self.assertIn("|" + env["bko_default"] + "|", "|" + re.search(r"regexp '\^\((.*?)\)\$'", mk).group(1) + "|")
+        v = env["bko_default"]
+        for pat, pre in re.findall(r"""regexp --set=1:bko_leaf '([^']*)' "\$bko_default"; then\n\s*"""
+                                   r'set bko_default="([^"$]*)\$bko_leaf"', mk):
+            leaf = re.search(pat, v)
+            if leaf:
+                v = pre + leaf[1]
+                break
+        harmless = re.search(r"""^if regexp '([^']*)' "\$bko_default"; then$""", mk, re.M).group(1)
+        self.assertRegex(v, harmless)
         self.assertTrue(1 <= int(env["bko_timeout"]) <= 3600)
         want = f"{header}bko_default={env['bko_default']}\nbko_timeout={env['bko_timeout']}\n".encode()
         self.assertEqual(b, want.ljust(size, b"#"))

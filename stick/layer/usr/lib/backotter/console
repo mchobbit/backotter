@@ -16,11 +16,17 @@
 # still starts bko-stick-restore without it, for scripts and tests.  One run
 # per boot: a command line naming more than one starts only the first named.
 # A boot with toram (the top two GRUB items) says whether it runs from RAM or,
-# short of RAM, from the stick.
+# short of RAM, from the stick; on a PC with less than 3 GiB (MemTotal) a
+# backup or restore it starts first says so and waits for Enter (LR4).  A boot
+# with bko.lowmem (Other Options > the "(low RAM)" entries, boot-menu.md LR2)
+# runs from the stick and says so; bko-stick-backup and bko-stick-restore cap
+# their own threads then (bko-stick-lib's lowmem_cap).
 
 BACKUP_ARG=bko.stick-backup
 RESTORE_ARG=bko.stick-restore
 RESTORE_ANY_ARG=bko.restore
+LOWMEM_ARG=bko.lowmem                    # the low-RAM entries (boot-menu.md, LR2)
+MIN_RAM_KIB=$((3 * 1024 * 1024))         # the official minimum, 3 GiB (rescue-ram.md), as MemTotal (LO4)
 BOOT_MARK=/run/backotter/boot-backup     # made by the one console that starts the boot's run
 BACKUP=/usr/local/bin/bko-stick-backup
 RESTORE=/usr/local/bin/bko-stick-restore
@@ -42,22 +48,65 @@ boot_run_asked() {
     return 1
 }
 
-# ram_line: on a boot with toram (boot-menu.md's top items, or Advanced >
-# Something else > run from RAM), whether casper copied the stick into RAM
-# (/cdrom a tmpfs) or, short of RAM, fell back to running from the stick.
-# The RAM line too when /cdrom is a tmpfs without toram; nothing else.
+# ram_line [backup|restore]: on a boot with toram (boot-menu.md's top items,
+# or Other Options > Advanced > run from RAM), whether casper copied the
+# stick into RAM (/cdrom a tmpfs) or, short of RAM, fell back to running from
+# the stick.  The RAM line too when /cdrom is a tmpfs without toram.  On a
+# boot with bko.lowmem (no toram) the low-RAM line instead, naming the run it
+# is for (the status screen: none); nothing else.
 ram_line() {
-    local words w toram=no fs
+    local words w toram=no lowmem=no fs
     read -r -a words 2>/dev/null </proc/cmdline
     for w in "${words[@]}"; do
-        case $w in toram | toram=*) toram=yes ;; esac
+        case $w in
+            toram | toram=*) toram=yes ;;
+            "$LOWMEM_ARG") lowmem=yes ;;
+        esac
     done
     fs=$(findmnt -nro FSTYPE /cdrom 2>/dev/null)
     if [[ $fs == tmpfs ]]; then
         echo "Running from RAM: you may unplug the stick once it says so"
+    elif [[ $lowmem == yes ]]; then
+        case ${1:-} in
+            restore | backup) echo "Low-RAM mode: running from this stick; leave it plugged in until the $1 ends." ;;
+            *) echo "Low-RAM mode: running from this stick; leave it plugged in." ;;
+        esac
     elif [[ $toram == yes && -n $fs ]]; then
         echo "Not enough RAM to copy the stick: running from it; leave it plugged in"
     fi
+}
+
+# low_ram_hint backup|restore: on a boot with toram (the top two GRUB items)
+# and less than 3 GiB of MemTotal (boot-menu.md LO4: MemTotal, not what is
+# available, so it says the same on every boot), the hint (LR4), before the
+# run starts and so before anything is written.  Enter tries anyway; r
+# reboots, m goes back to the menu (false then).  Nothing switches by itself.
+# True, saying nothing, on any other boot.  Bash builtins only (run from RAM).
+low_ram_hint() {
+    local words w toram=no k v kib= tenths entry="Restore this PC"
+    [[ $1 != backup ]] || entry="Back up this PC"
+    read -r -a words 2>/dev/null </proc/cmdline
+    for w in "${words[@]}"; do
+        case $w in toram | toram=*) toram=yes ;; esac
+    done
+    [[ $toram == yes ]] || return 0
+    while read -r k v _; do
+        [[ $k == MemTotal: ]] && kib=$v
+    done 2>/dev/null </proc/meminfo
+    [[ $kib =~ ^[0-9]+$ && $kib -lt $MIN_RAM_KIB ]] || return 0
+    # Rounded down, so a PC just short of 3 GiB never reads "3.0".
+    tenths=$((kib * 10 / 1048576))
+    echo "This PC has $((tenths / 10)).$((tenths % 10)) GiB of RAM; BackOtter needs 3 GiB to run from RAM."
+    echo "Reboot and choose Other Options > $entry (low RAM),"
+    echo "or press Enter to try anyway."
+    while :; do
+        read -r -p "Enter: try anyway   r: reboot   m: menu " k || exit 0
+        case $k in
+            "") echo; return 0 ;;
+            r | R) systemctl reboot; return 1 ;;
+            m | M) return 1 ;;
+        esac
+    done
 }
 
 # The kernel's primary console (/dev/console): the last name in
@@ -89,9 +138,13 @@ run_backup() {
     local rc ram
     clear 2>/dev/null
     echo "BackOtter: backing this PC up to this stick."
-    ram=$(ram_line)
+    ram=$(ram_line backup)
     [[ -z $ram ]] || echo "$ram"
     echo
+    if ! low_ram_hint backup; then
+        [[ ${1:-} != boot ]] || : >"$BOOT_MARK/ended"
+        return
+    fi
     "$BACKUP"
     rc=$?
     [[ ${1:-} != boot ]] || : >"$BOOT_MARK/ended"
@@ -137,9 +190,13 @@ run_restore() {
     else
         echo "BackOtter: restoring this PC from this stick."
     fi
-    ram=$(ram_line)
+    ram=$(ram_line restore)
     [[ -z $ram ]] || echo "$ram"
     echo
+    if ! low_ram_hint restore; then
+        [[ ${2:-} != boot ]] || : >"$BOOT_MARK/ended"
+        return
+    fi
     "$RESTORE" "${args[@]}"
     rc=$?
     [[ ${2:-} != boot ]] || : >"$BOOT_MARK/ended"

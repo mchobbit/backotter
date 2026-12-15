@@ -1,0 +1,31 @@
+#!/bin/sh
+# BackOtter rescue stick: zram0's size on a low-RAM boot (docs/design/
+# boot-menu.md, "Other Options and the low-RAM entries", LR2).
+#
+# Run by systemd-zram-setup@zram0.service (its drop-in, ExecStartPre) just
+# before zram-generator --setup-device reads its configuration.  With
+# bko.lowmem on the kernel's command line it writes a drop-in in /run that
+# makes zram0 about all of RAM (at most 8 GiB, rescue-ram.md's Q2 cap) in
+# place of /etc/systemd/zram-generator.conf's half: the archiver's memory
+# compresses about 2.5:1, so more of it fits.  The drop-in overrides only
+# zram-size; the algorithm and priority stay the main file's.  On any other
+# boot it removes nothing and writes nothing.  POSIX sh.
+#
+# Usage: lowmem-zram [CMDLINE [DIR]]   (for tests: the files to read and write)
+
+cmdline=${1:-/proc/cmdline}
+dir=${2:-/run/systemd/zram-generator.conf.d}
+
+set -f      # the words as they are, never globbed
+lowmem=no
+for w in $(cat "$cmdline" 2>/dev/null); do
+    [ "$w" = bko.lowmem ] && lowmem=yes
+done
+[ "$lowmem" = yes ] || exit 0
+
+mkdir -p "$dir" || exit 1
+printf '%s\n' \
+    '# Written at boot by /usr/lib/backotter/lowmem-zram: bko.lowmem (boot-menu.md LR2).' \
+    '[zram0]' \
+    'zram-size = min(ram, 8192)' >"$dir/90-backotter-lowmem.conf.tmp" &&
+    mv -f "$dir/90-backotter-lowmem.conf.tmp" "$dir/90-backotter-lowmem.conf"

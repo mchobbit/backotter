@@ -9,6 +9,15 @@ S5 (2026-12-07): bko-holt 8c288a63 (3bf42c7) promoted to the 7 amd64 hosts; imag
 The Ubuntu-based Linux rescue image should be able to run entirely from RAM, so the stick
 can be pulled after boot. It should also compress the memory it uses while it runs.
 
+## Decided: minimum RAM 3 GiB
+
+The official minimum RAM for a BackOtter restore with the Linux rescue image is
+**3 GiB** (user, 2026-12-15). Measured 2026-12-15 with bko-holt beb46402: a
+1.1-million-file machine (Bazzite, 59 GiB) restores from RAM (toram) with the stock
+/run in 3 GiB with 626 MiB to spare ("Restore memory (measured 2026-12-14/15)" below).
+2 GiB also passed, but with 1 MiB to spare and is not supported. Below 3 GiB nothing is
+promised; ways to go lower are listed but not planned.
+
 ## Decided: keep all firmware and drivers
 
 On 2026-12-06 the user decided that the image keeps all firmware and loads every driver as
@@ -608,7 +617,7 @@ others are estimates from the archiver's host figures, the image's own use and t
 lists' size. Lists kept on the target's disk would
 take their size off the last two columns.
 
-- **Minimum RAM for a toram restore:** 2 GiB for a small backup, 2.5 GiB for a medium
+- **Minimum RAM for a toram restore** (official minimum: 3 GiB, "Decided" above): 2 GiB for a small backup, 2.5 GiB for a medium
   one, and 2.5 GiB for a 1.1-million-file machine since fix 1 (before it 4.5 GiB,
   because of the /run lists): 3 GiB restores Bazzite with the stock /run with 626 MiB to
   spare; 2 GiB does too, but with 1-3 MiB to spare and over twice as slow.

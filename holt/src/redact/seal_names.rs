@@ -141,13 +141,6 @@ impl Sealer {
                 .split(' ')
                 .filter(|w| !w.is_empty())
                 .collect::<Vec<_>>();
-            if orig.contains(' ') {
-                // As udev's by-id link has it: each run of spaces as one _
-                // (udev_replace_whitespace), and each space as one.
-                for f in [collapsed.join("_"), trimmed.replace(' ', "_")] {
-                    self.sub(f, pseudo.replace(' ', "_"), Edge::Word);
-                }
-            }
             // In a blob as a firmware writes it: trimmed, its runs of
             // spaces as one (EDK2's BmEliminateExtraSpaces, in the
             // description of a disk's own boot entry), and as udev's
@@ -160,6 +153,23 @@ impl Sealer {
             ] {
                 if f != orig {
                     self.name_bin(&f, &pseudo);
+                }
+            }
+            if orig.contains(' ') {
+                // In text as udev's by-id link has it: each run of spaces
+                // as one _ (udev_replace_whitespace), and each space as
+                // one.  As its stand-in in a blob (`name_bin` above), not
+                // the pseudonym: that maps back to the serial with its
+                // spaces, so the redacted dump wouldn't map back to the
+                // link (`bugreport::check_plan`).
+                for f in [collapsed.join("_"), trimmed.replace(' ', "_")] {
+                    let t = self
+                        .r
+                        .bin_text
+                        .iter()
+                        .find(|(x, _)| *x == f)
+                        .map_or_else(|| pseudo.replace(' ', "_"), |(_, t)| t.clone());
+                    self.sub(f, t, Edge::Word);
                 }
             }
         }

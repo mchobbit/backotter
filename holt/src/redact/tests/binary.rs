@@ -499,6 +499,72 @@ fn serial_with_spaces_in_a_by_id_link() {
     assert!(!spec.contains("WX12"), "{spec}");
 }
 
+/// report-bug's proof (`bugreport::check_plan`) on a dump whose disk's
+/// serial has a space (one, and two in a row) and whose by-id link of it
+/// (each run of spaces as one _) is in the disk's and a partition's
+/// links, in fstab and in a load option's kernel command line: the
+/// link's form of the serial has a stand-in of its own (of its length,
+/// as in the load option), which maps back to that form, not to the
+/// serial with its spaces.  debian13-arm64's corpus dump.
+#[test]
+fn serial_with_spaces_by_id_link_passes_report_bugs_proof() {
+    let src = std::fs::read_to_string(format!(
+        "{}/tests/corpus/debian13-arm64/src.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    for serial in ["WD-WX12 AB34CD", "WD-WX12  AB34CD"] {
+        let link = "/dev/disk/by-id/virtio-WD-WX12_AB34CD";
+        let mut d = parse(&src).unwrap();
+        let disk = d.at_mut(&["storage", "disks", "0"]).unwrap();
+        disk.put("serial", serial);
+        let mut links = disk.get("links").and_then(Value::as_array).unwrap().clone();
+        links.push(Value::from(link));
+        disk.put("links", links);
+        let part = d
+            .at_mut(&["storage", "disks", "0", "partitions", "3"])
+            .unwrap();
+        let mut links = part.get("links").and_then(Value::as_array).unwrap().clone();
+        links.push(Value::from(format!("{link}-part4")));
+        part.put("links", links);
+        d.at_mut(&["storage", "fstab", "0"])
+            .unwrap()
+            .put("spec", format!("{link}-part4"));
+        for opt in [
+            format!("root={link}-part4 ro"),
+            format!("root={link}-part4 rw "),
+        ] {
+            let mut d = d.clone();
+            let e = d.at_mut(&["boot", "efi", "entries", "3"]).unwrap();
+            let mut lo =
+                spans::hex_bytes(e.get("load_option_hex").and_then(Value::as_str).unwrap());
+            lo.extend_from_slice(opt.as_bytes());
+            e.put("load_option_hex", crate::bytes::hex(&lo));
+            e.put("optional_data_bytes", opt.len() as u64);
+            let r = crate::bugreport::check_plan(&d.pretty());
+            assert!(
+                r.is_ok(),
+                "{serial:?} {opt:?}: {:?}",
+                r.err().map(|e| e.to_string())
+            );
+            let (red, _) = redact(&d);
+            let text = red.pretty();
+            for s in ["WX12", "AB34CD"] {
+                assert!(!text.contains(s), "{serial:?}: {s} left in the dump");
+            }
+            // The link's stand-in: of the link's form's length.
+            let spec = red
+                .at(&["storage", "fstab", "0", "spec"])
+                .and_then(Value::as_str)
+                .unwrap();
+            assert_eq!(spec.len(), link.len() + "-part4".len(), "{spec}");
+            let out = blob(&red, &["boot", "efi", "entries", "3", "load_option_hex"]);
+            assert_eq!(out.len(), lo.len());
+            assert!(!crate::bytes::contains(&out, b"WX12"), "{serial:?} {opt:?}");
+        }
+    }
+}
+
 /// `Redactor::unredact_optional_data`: a stand-in in printf's octal
 /// escapes and in --unicode text made of ASCII pairs maps back; other
 /// escapes and text stay as they are.

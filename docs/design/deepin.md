@@ -694,8 +694,8 @@ ISO) and `rebuild-inputs/deepin25-rescue/rescue-test.img`
 Registered in classes.json (Obscure, holt.uefi), holt/spec.json,
 estimates.tsv and ram-sizes.tsv (both estimates: D 27, MEM 5, so Chopin or
 Cinqcent only), holttest1all.batch's 1Obscure; held in holds.json until its
-first HoltTest2 PASS gives holt/tests/corpus its dump (golden_plans.rs fails
-on a source without one). Its first run, the owner's, from the Mac:
+first HoltTest2 PASS gave holt/tests/corpus its dump (golden_plans.rs fails
+on a source without one; released 2026-12-15, below). Its first run, the owner's, from the Mac:
 `T2_UNHOLD=deepin25 testvm/test2/t2 HoltTest2 deepin25 --hosts cinqcent`.
 Then the corpus dump (corpus README, "Adding a source"), the measured peak in
 ram-sizes.tsv, the hold's line out. Not yet known for HoltTest: whether the
@@ -719,9 +719,24 @@ PASSED: fsmeta 0 differences (78026 excused as the boot stage's: load's log
 and its directory, and 78023 hardlinked ostree symlinks restored as separate
 symlinks), the dumps 0 differences (32 ignored, of 1128 fields), the restored
 disk booted through deepin's NVRAM entry; disk peak 22.8 GiB, now in
-ram-sizes.tsv (D 26, MEM 6). The hold stays: the corpus dump fails
-`collect-dumps.sh --scan` (the guest's NVMe serial left in the UTF-16 bytes of
-OVMF's NVMe boot entry, `load_option_hex`), which needs a redact fix first.
+ram-sizes.tsv (D 26, MEM 6). Its corpus dump first failed
+`collect-dumps.sh --scan` on Cinqcent (the guest's NVMe serial left in the
+UTF-16 bytes of OVMF's NVMe boot entry, `load_option_hex`), so the hold
+stayed until redact gave names in blobs stand-ins of the same length
+(`9897f63a`).
+
+The corpus dump went in on 2026-12-15, from the same PASS (corpus README,
+"Adding a source"): collected and built twice on Cinqcent in a private
+directory (the same sha256, 29 identifiers, a plan of 256 lines, check_plan
+ok), `--scan` 0 findings on all six farm hosts and leakscan 0 on the Mac;
+golden_plans' report differed in deepin25 only (new, no invariant broken),
+plan.txt and plan.json blessed, no other guest's files changed, and
+`holt-warm test` passed. Its plan puts the source's LUKS2 header back
+(`luksHeaderRestore`, no luksFormat), restores the VG with `vgcfgrestore`,
+restores /boot, the ESP and the deployments verbatim and makes the `deepin`
+NVRAM entry: no chroot, no update-initramfs, no update-grub, no grub-install.
+The hold's line is out of holds.json, so HoltTest2 runs deepin25 without
+`T2_UNHOLD`. Still open: the publish (above).
 
 ## Unknowns that need a run
 

@@ -78,7 +78,8 @@ esac
 MORE = r"""
 *kernel/hostname*) cat "$M/hostname" 2>/dev/null ;;
 *random/boot_id*) cat "$M/boot_id" ;;
-*'systemctl reboot || reboot'*) [ -e "$T/no-reboot" ] || echo 2 >"$M/boot_id" ;;
+*'systemctl reboot || reboot'*|*' --reboot-other'*) [ -e "$T/no-reboot" ] || echo 2 >"$M/boot_id"
+    [ ! -e "$T/drop-once" ] || echo 1 >"$M/drops" ;;
 """
 
 
@@ -689,6 +690,39 @@ class Restart(Case):
         r, _ = self.go("restart")
         self.assertEqual(r.returncode, 1)
         self.assertIn("still in the same boot", r.stderr)
+
+    def test_reboot_other(self):
+        """As restart: the drive let go by bs1-release, then the next boot."""
+        self.machine("a100.local", A100)
+        (self.t / "m/a100.local/boot_id").write_text("1\n")
+        (self.t / "m/a100.local/hostname").write_text("a100\n")
+        r, log = self.go("reboot-other")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        release = min(i for i, ln in enumerate(log) if "sh -s -- 'bs1-a100'" in ln)
+        boot = min(i for i, ln in enumerate(log) if " --reboot-other" in ln)
+        self.assertLess(release, boot)
+        self.assertFalse([ln for ln in log if "umount" in ln])
+
+    def test_reboot_other_that_never_was(self):
+        self.machine("a100.local", A100)
+        (self.t / "m/a100.local/boot_id").write_text("1\n")
+        (self.t / "no-reboot").touch()
+        exe(self.t / "bin/date", '#!/bin/sh\necho x >>"$T/looks"; echo $(($(wc -l <"$T/looks") * 60))\n')
+        r, _ = self.go("reboot-other")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("still in the same boot 5 min", r.stderr)
+
+    def test_ssh_failed_once_but_no_reboot(self):
+        """One refused connection isn't a reboot: wait-host's is checked too."""
+        self.machine("a100.local", A100)
+        for step in ("restart", "reboot-other"):
+            with self.subTest(step=step):
+                (self.t / "m/a100.local/boot_id").write_text("1\n")
+                (self.t / "no-reboot").touch()
+                (self.t / "drop-once").touch()
+                r, _ = self.go(step)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("it never restarted", r.stderr)
 
 
 BOOTSTRAP = """#!/bin/bash

@@ -222,8 +222,10 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   (fscrypt) policies, two rootfs of one fsid, a dump taken while an update
   was written, BIOS boot, `--new-uuids`, `--fit`, `--fit-largest` and
   `--new-machine`, and another used disk unless `--leave-out-disk` names
-  it.  Not yet farm-tested: its guest `steamos3` has no SticTest1 check or
-  HoltTest1 run yet (docs/design/steamos.md, S6-S8);
+  it.  Tested: SticTest1 and HoltTest1 on its guest `steamos3` (Chopin
+  and Cinqcent, 2026-12-14), and BackShot1 on real hardware (x13,
+  2026-12-15: 3.8.14 in A, 3.9.8 in B, both slots booted); no HoltTest2 or
+  GuestTest2 run yet (docs/design/steamos.md, S6-S10);
 - FreeBSD 14 and 15, HardenedBSD 15, GhostBSD 26 (`src/other/freebsd.rs`),
   NetBSD 11, AlpineBSD 1 and OpenBSD 8 (`labelled.rs`), DragonFly 6
   (`dfly.rs`), OmniOS and OpenIndiana Hipster (illumos, `illumos.rs`;

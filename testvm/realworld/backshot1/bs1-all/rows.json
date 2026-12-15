@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "updated": "2026-12-14",
+ "updated": "2026-12-15",
  "about": "BackShot1All's queue (docs/design/bs1-all.md, 'rows.json'). Order within a lane is run order. Rows with 'waiting' are skipped.",
  "lanes": {
   "x13": {
@@ -974,6 +974,28 @@
    "import": "none"
   },
   {
+   "id": "lib-steamos-x13",
+   "os": "SteamOS 3.9.8",
+   "stack": "Valve's 3.8.14 system image (20260707.10) in slot A, updated once into B (3.9.8, 20261208.2): eight GPT partitions by partlabel, steamcl+GRUB per slot, read-only btrfs roots, /etc overlays on each var; no LUKS",
+   "kind": "library",
+   "run": "steamos-3.9.8-20261215-064141",
+   "origin_serial": "214532A60C34",
+   "lane": "x13",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [
+    "check-boot"
+   ],
+   "est_min": 46,
+   "notes": "Not in the old table (x13 pass 2026-12-15; steamos.md, \"What S10 found\"). Already on the REST server; its record is on the x13's drive (and Bigfoot's controller): the lane's save-run copies it here. Installed by steamos-bootstrap.sh, then one update into B by hand (README, \"SteamOS 3\"), which no driver does; no bootstrap row (decision 1). Its verify needs 6debb248 (the Wi-Fi backend drop-in's new mtime). check-boot of the default slot only; the other slot's visit (backshot1 reboot-other, twice) needs nobody but is no step of the driver's, so it isn't part of the row. est., from that run: A 15 (stick 2, plan 2, restore 8, boot and verify 3) + B 31 (preflight and phase 1 14, its backup 81 s, then as A).",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "import": "none"
+  },
+  {
    "id": "lib-nixos-luks",
    "os": "NixOS 26.05",
    "stack": "Calamares: LUKS2 xfs root, LUKS2 swap, systemd-boot, systemd stage 1; family N",
@@ -1851,34 +1873,6 @@
    ],
    "first_boot_typed": false,
    "waiting": "bko-holt on main doesn't support RHEL, the bootstrap was never rehearsed, and its DVD ISO needs the user's Red Hat download"
-  },
-  {
-   "id": "bs-steamos",
-   "os": "SteamOS 3",
-   "stack": "Valve's image, two A/B slots",
-   "kind": "bootstrap",
-   "bootstrap": {
-    "script": "steamos-bootstrap.sh",
-    "args": [],
-    "inputs": [],
-    "ok": "",
-    "limit_min": 90
-   },
-   "origin_serial": null,
-   "lane": "a100",
-   "attended": true,
-   "unlock": "none",
-   "extra_checks": [],
-   "est_min": 0,
-   "notes": "",
-   "mode": "cycle",
-   "halves": [
-    "I",
-    "R",
-    "B"
-   ],
-   "first_boot_typed": false,
-   "waiting": "its first boot (the OOBE) and the update step need a person at the screen beyond a passphrase (steamos-bootstrap.sh; steamos.md S10 waits for the user)"
   },
   {
    "id": "bs-freebsd",

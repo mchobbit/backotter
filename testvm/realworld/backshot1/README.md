@@ -327,7 +327,8 @@ copied from Bigfoot's copy to the testbed's drive first.
   (under elogind `/etc/elogind/sleep.conf.d/`), `AllowSuspend=no` and the
   rest: logind refuses every desktop's suspend from then on, between the
   steps too, and the restored system has the same file.  `backshot1 adopt
-  --sleep-on` (`bs1-adopt --sleep-on`) removes it.  The preflight, phase 1,
+  --sleep-on` (`bs1-adopt --sleep-on`) removes it (on SteamOS there are two:
+  its section, below).  The preflight, phase 1,
   verify and check-boot also hold a logind block inhibitor (sleep, idle,
   the lid switch; `systemd-inhibit --list` shows BackShot1's) while they
   run, which needs no adopt; without logind (no elogind under runit,
@@ -1642,16 +1643,35 @@ minute idle; home's offload (`/home/.steamos/offload/X`) is bound at `/X`
 `var/lib/overlays/etc/upper` in S's var.  steamcl on the ESP picks the slot
 from the boot records `SteamOS/conf/A.conf` and `B.conf`.  BackShot1 knows it
 by os-release's `ID=steamos` and `/` on a partition named `rootfs-A` or
-`rootfs-B` (`is_steamos` in bs1-common).  Plumbed on 2026-12-08 (S9); no run
-yet, and `steamos-bootstrap-qemu.sh` not yet run.
+`rootfs-B` (`is_steamos` in bs1-common).  Plumbed on 2026-12-08 (S9).  The
+rehearsal, `steamos-bootstrap-qemu.sh`, passes on Chopin and Cinqcent, last
+on 2026-12-14 with the final code (runs r15 and c6).  **On hardware it
+PASSes**: x13, 2026-12-15, run `steamos-3.9.8-20261215-064141` (3.8.14 in A,
+3.9.8 in B; its repository on Bigfoot's REST server): plan, phase2, verify
+and both slots' boots (docs/design/steamos.md, "What S10 found").  bs1-all's
+row for it is that run's library row, `lib-steamos-x13`.
 
-**Installing it (Decision 9).**  The drive's `backshot1/steamos/` holds
-`steamos-bootstrap.sh` (`testvm/realworld/`) and Valve's system image
-`steamdeck-oobe-system-image-20260707.10-3.8.14.img.zst`, copied from Chopin's
-`/bkoscratch/rebuild-inputs/steamos3/` (the script pins its SHA-256).  On the
-stick, with Secure Boot off in the firmware (steamcl isn't signed):
+**Installing it (Decision 9).**  With Secure Boot off in the firmware
+(steamcl isn't signed) and the testbed on its stick, `backshot1 bootstrap`
+puts `testvm/realworld/steamos-bootstrap.sh` and Valve's system image (the
+script pins its SHA-256) into the drive's `backshot1/bootstrap/bs-steamos/`
+and runs the script there (rows.json had it as the row `bs-steamos` until
+the library row took its place).  For x13, whose
+`INTERNAL_SERIAL` is 214532A60C34, this ERASES the internal disk:
 
-    sudo bash /mnt/bs1-backup/backshot1/steamos/steamos-bootstrap.sh --detach S7XMNF0Y787118 a100
+    backshot1 --on x13 bootstrap bs-steamos steamos-bootstrap.sh --erase-serial 214532A60C34 \
+        --input chopin:/bkoscratch/rebuild-inputs/steamos3/steamdeck-oobe-system-image-20260707.10-3.8.14.img.zst \
+        --ok BKO-STEAMOS-INSTALL-OK --limit 90 -- --keys {KEYS} {SERIAL} {HOST}
+
+The drive needs `backshot1/keys/` first: with no system staged from yet,
+"Putting a bootstrap on the drive", above.  On a testbed whose network may drop
+under a long copy (x13's USB adapter did, on the stick, during the 3.3 GB
+image), copy the image onto the drive's `backshot1/bootstrap/bs-steamos/`
+beforehand, from the system the testbed runs: `bootstrap` skips an input
+whose sha256 is already the same there.  By hand on the stick it is
+`steamos-bootstrap.sh --detach [--inputs DIR] [--keys DIR] SERIAL HOSTNAME`,
+the image beside the script and the keys in `../keys` unless those say
+otherwise.
 
 It refuses a serial that isn't exactly one internal disk (or is the drive's
 or the stick's), a stick not booted by UEFI or with Secure Boot on, and an
@@ -1659,41 +1679,114 @@ image whose SHA-256 differs.  It wipes the disk's old signatures, writes the
 image onto the disk by its `/dev/disk/by-id` name, moves the backup GPT to
 the disk's end (`sgdisk -e`, so home grows at the first boot), and seeds
 var-A's `/etc` upper offline: sshd on, root by key (`sshd_config.d/50-bko.conf`
-and `/etc/ssh/bko_authorized_keys/root` from `backshot1/keys/authorized_keys`:
+and `/etc/ssh/bko_authorized_keys/root` from the keys' `authorized_keys`:
 root's home is an offload bind made at the first boot), the fixed host key,
 the hostname, the image user's password if `keys/deck-password-hash` is there
-(`openssl passwd -6`), the keep file `atomic-update.conf.d/bko.conf` (so the
-seed survives updates) and `/etc/bko-slot` `a`.  Then A.conf's
+(`openssl passwd -6`), the two files below, the keep file
+`atomic-update.conf.d/bko.conf` (so the seed survives updates) and
+`/etc/bko-slot` `a`.  Then A.conf's
 `boot-requested-at`, so the first boot is A, and steamcl's NVRAM entry
 (`efibootmgr -c -d DISK -p 1 -L SteamOS -l '\EFI\steamos\steamcl.efi'`,
 first in BootOrder, after deleting entries labelled SteamOS or naming the
-old partitions).  The log is `/run/bko-steamos/install.log`, copied to
-`backshot1/steamos/install-DATE-exitRC.log`; the last line is
-`BKO-STEAMOS-INSTALL-OK`.  The system image's rootfs-B has no filesystem: no
-backup before the first update.
+old partitions).  The log is `bootstrap-bs-steamos.log` in the controller's
+state directory and `bs-steamos.log` beside the script on the drive (with
+`--detach`, `/run/bko-steamos/install.log`, copied beside the image as
+`install-DATE-exitRC.log`); the last line is `BKO-STEAMOS-INSTALL-OK`.  The
+system image's rootfs-B has no filesystem: no backup before the first update.
 
-**Then, in this order:**
+Two of the seed's files are for a testbed with Steam on it; `adopt` writes
+them too, and both are on the keep list:
 
-1. **The first boot, attended** (it goes first: [Attended runs go first, in
-   one block](#attended-runs-go-first-in-one-block)).  The OOBE may ask for
-   the language, the network and a Steam login, and may update by itself;
-   switch to desktop mode if it lets you.  A Steam login is the user's call.
-2. `backshot1 wait-host`: the seed has sshd on.
-3. **One update into B**, over SSH from desktop mode: `steamos-update check`,
-   then `steamos-update` (`holo-update` on 3.9), and a reboot: B comes up on
-   3.9.x with its own rootfs fsid and its own GRUB.  Then `echo b
-   >/etc/bko-slot` in B (an update gives the new slot a fresh upper, without
-   the mark; the mark is never on the keep list).
+- **It never sleeps**: `sleep.conf.d/90-backshot1.conf`, as on every testbed,
+  and the same text as `zz-backshot1.conf`.  3.9's own
+  `steamos-suspend-then-hibernate.conf` allows hibernation, sorts after
+  `90-`, and the last file wins.
+- **SteamOS's automounter keeps off the drive**: `udev/rules.d/98-backshot1.rules`.
+  udev's `99-steamos-automount.rules` (3.9: `99-holo-automount.rules`) runs
+  `fsck.ext4 -y` on every ext4 on an `sd*` disk at boot, mounts it under
+  `/run/media`, and makes its root mode 777 if the user can't write there:
+  x13's drive is one.  Ours takes `ID_FS_USAGE` away from partitions labelled
+  `bs1-*`, which both rules then pass over.
+
+**Then, in this order.**  No person is planned: SSH is on from the first boot,
+and nothing has to be typed or clicked on the screen.
+
+1. `backshot1 reboot`, then `backshot1 wait-host` (the first boot grows home
+   and is slow: `BS1_WAIT_HOST=900`).  The screen shows Game Mode's
+   first-time setup (the OOBE); leave it there.  No Steam login: that is the
+   user's call.
+2. **One update into B**, over SSH as root, **in one session that stays open
+   until the update has ended**: the update is detached from it by
+   `systemd-run` (it outlives a dropped connection that way), and the polling
+   runs inside it, never as new logins.  ADDRESS is what `backshot1 --on x13
+   find-host` prints as `HOST=`:
+
+       K=~/.ssh/backshot1
+       ssh -i $K/id_ed25519 -o IdentitiesOnly=yes -o HostKeyAlias=bs1-thinkpad \
+           -o UserKnownHostsFile=$K/known_hosts -o BatchMode=yes \
+           -o ServerAliveInterval=30 -o ServerAliveCountMax=20 root@ADDRESS bash -s <<"EOF"
+       mountpoint /run/user/0 && systemctl is-active user@0.service || exit 1
+       cat >/run/bko-update.sh <<"EOS"
+       u=$(command -v holo-update || command -v steamos-update)
+       "$u" </dev/null >/run/bko-update.log 2>&1
+       echo $? >/run/bko-update.exit
+       EOS
+       rm -f /run/bko-update.exit
+       systemd-run --quiet --collect --unit=bko-update /bin/sh /run/bko-update.sh </dev/null || exit 1
+       for i in $(seq 180); do
+           [ ! -e /run/bko-update.exit ] || break
+           sleep 20
+           tail -c 400 /run/bko-update.log | tr "\r" "\n" | grep -a % | tail -n 1
+       done
+       echo "update: exit $(cat /run/bko-update.exit || echo none after an hour)"
+       ls /run/steamos-atomupd/reboot_for_update
+       EOF
+
+   Why one session: with no other root session open, each root login mounts
+   `/run/user/0` and the logout unmounts it.  rauc's post-install has `/run`
+   bound in a temporary chroot, and a login just as it unmounts that puts the
+   new mount in there: `umount: /tmp/tmp.X/run: target is busy`, and the
+   update fails (the rehearsal's r14 on Chopin, 2026-12-14, which polled by a
+   new login every 20 s).  So no `backshot1` step and no other root login on
+   the testbed meanwhile either.  If the session drops, don't log in again
+   until an hour after the start, when the update has ended; then read
+   `/run/bko-update.exit` in one login.  `steamos-bootstrap-qemu.sh` holds a
+   root session over its update for the same reason.
+
+   **On a flaky network, instead of the held session** (x13, 2026-12-15):
+   x13's USB network adapter went silent under the update's long download,
+   with no kernel message, and the update failed (a casync GET error).  What
+   passed: `loginctl enable-linger root` first, so that `/run/user/0` stays
+   mounted and a new root login neither mounts nor unmounts it (no race, so
+   the polling may log in anew each time and a dropped session costs
+   nothing); a watchdog on the testbed that resets the adapter's USB device
+   when the gateway stops answering; the update tried up to 4 times; and
+   `loginctl disable-linger root` once it has ended.  It passed on its first
+   try there, with no reset needed.  Use it as an option where the network
+   is unreliable; the held session above is the default.
+
+   An hour at most; it downloads 1-2 GB.
+   It must say 0, and `/run/steamos-atomupd/reboot_for_update` must be there.
+   The setup on the screen may have started an update of its own:
+   `atomupd-manager get-update-status` says `in-progress`, or `successful`
+   once it is written; then wait for that one instead.
+3. `backshot1 restart`: B comes up on 3.9.x with its own rootfs fsid and its
+   own GRUB.  Then `echo b >/etc/bko-slot` in B (an update gives the new slot
+   a fresh upper, without the mark; the mark is never on the keep list), and
+   `backshot1 stage TOOLS_DIR`.
 4. **`adopt`, after the update, not before**: an update keeps only the keep
    list's `/etc` files, so bs1-adopt adds its own (its sshd drop-in, avahi's
-   links, firewalld's zones, the sleep drop-in) to `bko.conf`.  It installs
-   nothing: on an image system (`image_system`) a missing tool stops it with
-   its Arch name.  A's upper keeps only the seed, which is enough for SSH on
-   the other-slot boots.
+   links, firewalld's zones, the sleep drop-ins, the udev rule) to
+   `bko.conf`.  It installs nothing: on an image system (`image_system`) a
+   missing tool stops it with its Arch name.  A's upper keeps only the seed,
+   which is enough for SSH on the other-slot boots.
 5. **The run** as on any system.  The drive mounts at `/mnt/bs1-backup`, which
    is `/var/mnt/bs1-backup` (`/mnt` is a link to `var/mnt` on SteamOS), on
    the running slot's var and out of the tree.  **No Steam login in Game Mode
-   during a run**: Steam's update check could start an update.
+   during a run**: the client could start an update of its own.  That it runs
+   at all is fine: each start of it starts atomupd, which the preflight and
+   phase 1 stop and mask when no update is under way (below).  After a
+   preflight, then, the machine can't update until it has rebooted.
 
 - **The tree is the layout's eight paths** (`storage.backup_sources`): `/`
   (S's rootfs, raw: its image's `/etc`), `/efi`, `/esp`, `/home` and `/var` as
@@ -1711,13 +1804,20 @@ backup before the first update.
   without all eight partitions, a rootfs without a filesystem or both with one
   fsid, an update written and waiting for its reboot
   (`/run/steamos-atomupd/reboot_for_update`) or the shutdown's `/etc` sync
-  (`holo-booted-slot-sync-trigger`), atomupd or rauc running, steamcl
-  choosing another slot than the running one next, a factory reset
-  requested, dm-verity partitions or roothashes, dirlock, a writable rootfs
+  (`holo-booted-slot-sync-trigger`), steamcl choosing another slot than the
+  running one next, a factory reset requested, dm-verity partitions or roothashes, dirlock, a writable rootfs
   (`holo-readonly status` not enabled), and a `backup_sources` without the
-  eight paths or a hint.  Phase 1 and `verify` mask `atomupd.service` and
-  `rauc.service` for their boot (`systemctl mask --runtime`: nothing written
-  to `/etc`).  Phase 1 fails if the running or chosen slot, the boot
+  eight paths or a hint.
+- **An update under way stops it** (`bs1-steamos busy`, in the preflight and
+  phase 1): `rauc.service` not inactive, either update mark, or atomupd's own
+  status (`atomupd-manager get-update-status`, its D-Bus `UpdateStatus`,
+  asked only while the daemon runs) anything but `idle`: `in-progress` from
+  an update's first moment, before rauc runs; `paused`; `successful` until
+  the reboot; `failed` and `cancelled`, as the other slot may then be half
+  written.  atomupd merely active isn't one.  With none under way, the
+  preflight, phase 1 and `verify` stop `atomupd.service` and `rauc.service`
+  and mask them for their boot (`systemctl mask --runtime`: in `/run`,
+  nothing written to `/etc`), and the first two ask again after it.  Phase 1 fails if the running or chosen slot, the boot
   records' choosing keys or the update marks moved while it ran
   (`bs1-steamos state`, before and after).
 - **The baseline gains `slots.txt`** (`bs1-steamos record`): S and O, the slot
@@ -1732,8 +1832,15 @@ backup before the first update.
   `/etc` and home's offload as the paths it is bound at, gives O's var only
   its own boot's churn, holds each slot's GRUB and partsets and steamcl (its
   fallback copy, version and flag files) byte for byte without regard to
-  case, and lets the boot records change only in their per-boot keys.  Then
-  `slots.txt` again against the baseline's, and `bs1-steamos boot-check`:
+  case, and lets the boot records change only in their per-boot keys.
+  `~/.steampath` and `~/.steampid`, two links steam.sh makes again at every
+  start of the client, may have a new mtime, but the same target, owner and
+  mode.  So may the booted slot's upper copy of
+  `/etc/NetworkManager/conf.d/99-valve-wifi-backend.conf`, which
+  `steamos-wifi-set-backend` writes again at every boot with a Wi-Fi device
+  (x13, 2026-12-15), with the same bytes, size, owner, mode and flags; its
+  twin under `upper/previous/` and the other slot's copy get no exception.
+  Then `slots.txt` again against the baseline's, and `bs1-steamos boot-check`:
   the default slot booted, `this-image`, its PARTUUID, build and mark, `/`
   read-only, `holo-boot` (3.8: `steamos-boot`) marked the boot good and
   `boot-attempts` is 0, the command line, GRUB, partsets and steamcl as
@@ -1774,8 +1881,9 @@ backup before the first update.
   (`lower -> unknown`).  bs1-backup stops (`bs1-steamos preflight`) when
   the dump has a slot's `etc_handle` but no `etc_origins` (a walk or
   pairing that failed: the message names what to look at; a var without
-  the upper is an empty walk, not this), or when a slot's walk counted
-  errors.
+  the upper is an empty walk, not this), when it read a slot's rootfs but
+  has no `etc_handle` for it and the var isn't without an upper (load would
+  leave that upper's origin), or when a slot's walk counted errors.
   load has no proof to rewrite it, so it comes back
   byte for byte, and `verify` accepts it only when, as restored, it names
   no inode (`lower-unpaired -> unknown`, likewise from `other`, a value
@@ -1792,8 +1900,9 @@ backup before the first update.
   on those rows (`bko.overlay-origin: ... -> ...`): record the baseline
   again.
 - **The other slot boots too** (Decision 7).  After `verify` passes,
-  `backshot1 reboot-other` (the host's own `holo-reboot --reboot-other`; it
-  lets the drive go first and waits for the host), then `backshot1
+  `backshot1 reboot-other` (the host's own `holo-reboot --reboot-other`; as
+  `restart` does, it lets the drive go first, waits for the next boot and
+  fails if the boot id never changed), then `backshot1
   check-boot NAME`: `BOOT: other`.  The flag is sticky, so the way back is a
   second `backshot1 reboot-other`, then `check-boot` again: `BOOT: default`.
   `bs1-qemu.py` does both on a guest.  `backshot1 cycle` works as for any
@@ -1801,11 +1910,11 @@ backup before the first update.
 
 `testvm/realworld/steamos-bootstrap-qemu.sh TEST_IMG SYSTEM_IMAGE TOOLS_DIR
 WORK_DIR` rehearses all of it in QEMU: the bootstrap (`--detach`, plus
-`--desktop-session`, since Game Mode's screen is black under QEMU) onto a
-blank NVMe with the A100's serial, the first boot into A, the update into B,
+`--desktop-session`, since Game Mode's screen is black under QEMU; a testbed
+gets no `--desktop-session`) onto a blank NVMe with the A100's serial, the first boot into A, the update into B,
 then `bs1-qemu.py` on that disk (adopt, the run, both other-slot boots).
-It needs Valve's update servers (~1-2 GB).  Written 2026-12-08, not yet run;
-S9 is done when it passes on two hosts.
+It needs Valve's update servers (~1-2 GB).  It passed on both hosts, Chopin
+and Cinqcent, again on 2026-12-14 with the final code (r15, c6).
 
 ## GNOME OS (a systemd-sysupdate image): raw /usr slots and a TPM-sealed root
 
@@ -2802,12 +2911,12 @@ machine.  By hand, once, before the import:
 
 | lane | rows | est. | what |
 |---|---|---|---|
-| x13 | 13 | 513 min | 11 library (Vanilla and KaOS attended), Kubuntu and pearOS bootstraps |
+| x13 | 14 | 559 min | 12 library (Vanilla and KaOS attended), Kubuntu and pearOS bootstraps |
 | a100 | 35 | 955 min | all library, the old runs from mybig512 (3 attended first) |
 | g3 | 10 | 575 min | TUXEDO's library run and 9 bootstraps |
 
-12 rows are `waiting` and skipped: 9 whose OS branch isn't merged, RHEL,
-SteamOS (its OOBE) and FreeBSD (its own lane).  Typed waits aren't in the
+11 rows are `waiting` and skipped: 9 whose OS branch isn't merged, RHEL
+and FreeBSD (its own lane).  Typed waits aren't in the
 minutes.  Attended rows come first in each lane ("Attended runs go first").
 
 **Before a start.**

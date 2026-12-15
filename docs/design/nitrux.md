@@ -1361,3 +1361,39 @@ An OS branch publishes and registers nothing. As for Peppermint
 - `testvm/test2/batches/holttest1all.batch`.
 - `testvm/test2/holds.json`, until its corpus dump is added.
 - `testvm/janitor-rules.tsv` for `/bkoscratch/nitrux-wt`.
+
+## HoltTest run nx1 (czerny, 2026-12-15): FAIL on one cause
+
+Guest `nitrux7` built by `make-nitrux.sh` on czerny (install 630 s, check
+boot ok, SSH at 140 s; `/bkoscratch/nitrux-wt/vms/nitrux7`), this branch's
+bko-holt 0.2.6 built from 9abbc8d5 + aa44d6ea (`build-holt.sh linux`, Rust
+1.94.1), ht1.sh under `cmp-run.sh --reserve 0 5` with `HT_RAM=0` (no host
+had 15 GiB of RAM disk free), `HT_PORT=2698`. Records:
+`czerny:/bkoscratch/holttest1d/nx1/nitrux7/`; Test2 ledger row
+`czerny-20261215T172434Z-e0d8fde9`. Peak: disk 9.6 GiB, memory 4.0 GiB anon.
+
+- PASS: source boot through its NVRAM entry, dump, rustic-bko backup
+  (2.7G), the three refusals, the dry run, every load stage (partition,
+  assemble, format, mount, restore, boot, close), the restored disk booting
+  alone through the source's NVRAM entry `\EFI\Nitrux\grubx64.efi`, boot
+  state as the source's (openrc), crypttab's key files and the passphrase
+  opening all four containers, health (5 fstab mounts, swap, 4 LUKS open).
+- **fsmeta: 0 differences**, 3 from the boot stage (`var/log`,
+  `var/log/bko-holt`, `var/log/bko-holt/load.log`): Nitrux's boot stage
+  regenerates nothing, as designed.
+- **lsattr** (the build's `lsattr.txt`): no file with f2fs's `c` on /home,
+  /var/lib or the XFS root; the only flags are f2fs's own `N` (inline
+  data) and `I` (indexed directory), which a user can't set and the
+  filesystem makes itself. Open question 1 of N3 doesn't arise on a stock
+  install.
+- **FAIL: the dumps differ in 12 fields**, all the same: in each of the
+  four containers, keyslot 1 (the `/crypto_keyfile.bin` slot load adds
+  with `luksAddKey`, the header not being kept) has cryptsetup's benchmarked
+  argon2id cost on the rescue VM instead of the source's: `kdf_cpus` 4 → 2,
+  `kdf_memory` 1048576 → 903636..1008661, `kdf_time` 5 → 4. Keyslot 0 (the
+  passphrase, made by `luksFormat`) already has the source's cost
+  (`--pbkdf-memory`, `--pbkdf-parallel`, `--pbkdf-force-iterations`,
+  holt/src/load/commands.rs:3362-3373). `restored_key_files`
+  (commands.rs:8836) passes no cost to `luksAddKey`. This is generic: every
+  restore that adds a key-file keyslot to a container it made anew does it.
+  Fixing it changes restore output, so it waits for the user's decision.

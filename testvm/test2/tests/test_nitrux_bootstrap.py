@@ -59,7 +59,8 @@ CONSTANTS += "".join(f'{n}="{quoted(n)}"\n' for n in ("LAYOUT", "KERNEL_PARAMS")
 FUNCTIONS = ["die", "check_passphrase", "bytes_to_sectors", "align_end_4k", "swap_suggestion", "layout_plan",
              "fstab_module_disk", "disk_ssd", "fstab_line", "crypttab_line", "fstab_text", "crypttab_text",
              "dmcrypt_append", "grub_cmdline", "grub_default_params", "grub_default_rewrite", "exec_sequence",
-             "status_version", "zone_allows_ssh", "zone_add_port22", "shellprocess_script", "deb_ok"]
+             "status_version", "zone_allows_ssh", "zone_add_port22", "shellprocess_script", "deb_ok",
+             "deb_package_version", "apt_sim_installs", "apt_show_size_sha"]
 
 
 def layout_py(lss, total, mem):
@@ -292,6 +293,63 @@ script:
 
 
 class Firewall(Base):
+    # A dpkg-deb as the real one prints: -f with one field its value, with
+    # more "Field: value" lines; --show/-W its --showformat.
+    DPKG_DEB = r"""#!/bin/bash
+declare -A v=([Package]=openssh-client [Version]=1:10.3p1-5 [Architecture]=amd64)
+case $1 in
+-f|--field)
+    shift 2
+    if (( $# == 1 )); then echo "${v[$1]}"; else for f in "$@"; do echo "$f: ${v[$f]}"; done; fi ;;
+-W|--show)
+    shift; fmt='${Package}\t${Version}\n'
+    case $1 in --showformat=*) fmt=${1#--showformat=}; shift ;; --showformat) fmt=$2; shift 2 ;; esac
+    for f in "${!v[@]}"; do fmt=${fmt//"\${$f}"/${v[$f]}}; done
+    printf '%b' "$fmt" ;;
+*) exit 2 ;;
+esac
+"""
+
+    def stub_bin(self, name, text):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        Path(d, name).write_text(text)
+        os.chmod(Path(d, name), 0o755)
+        return d
+
+    def test_deb_package_version(self):
+        # Rehearsal 2 died here: dpkg-deb -f FILE Package Version prints the
+        # field names, so "Package: openssh-client Version: ..." never equals
+        # "openssh-client 1:10.3p1-5".
+        d = self.stub_bin("dpkg-deb", self.DPKG_DEB)
+        pre = f'in_root() {{ "$@"; }}\nPATH={d}:$PATH\n'
+        self.assertEqual(self.out(pre + "dpkg-deb -f /x.deb Package Version | paste -sd ' ' -\n"),
+                         "Package: openssh-client Version: 1:10.3p1-5\n")
+        self.assertEqual(self.out(pre + "deb_package_version /x.deb\n"), "openssh-client 1:10.3p1-5\n")
+        self.assertIn('got=$(deb_package_version "${f#"$T"}")', CODE)
+        self.assertNotRegex(CODE, r"dpkg-deb -f[^\n]* Package Version")
+
+    def test_apt_sim_installs(self):
+        # apt-get -s's lines as apt 3.0 prints them (the image's status,
+        # the snapshot's lists), and an upgrade's.
+        sim = self.tmpfile("NOTE: This is only a simulation!\n"
+                           "Inst openssh-client (1:10.3p1-5 Debian:testing [amd64])\n"
+                           "Inst libavahi-core7 (0.8-18 Debian:testing [amd64])\n"
+                           "Inst libdaemon0 (0.14-7.1+b4 Debian:testing [amd64])\n"
+                           "Inst zlib1g [1:1.3.dfsg-3] (1:1.3.dfsg+really1.3.1-1 Debian:testing [amd64])\n"
+                           "Conf openssh-client (1:10.3p1-5 Debian:testing [amd64])\n")
+        self.assertEqual(self.out(f"apt_sim_installs {sim}\n"),
+                         "openssh-client 1:10.3p1-5\nlibavahi-core7 0.8-18\nlibdaemon0 0.14-7.1+b4\n"
+                         "zlib1g 1:1.3.dfsg+really1.3.1-1\n")
+
+    def test_apt_show_size_sha(self):
+        rec = "Package: openssh-server\nVersion: 1:10.3p1-5\nSize: {s}\nSHA256: {h}\nDescription: x\n"
+        text = rec.format(s=111, h="a" * 64) + "\n" + rec.format(s=222, h="b" * 64) + "\n"
+        # Under pipefail, from a producer that writes it all.
+        self.assertEqual(self.out("cat | apt_show_size_sha\n", stdin=text), f"111 {'a' * 64}\n")
+        self.assertEqual(self.out("printf 'Size: 9\\nSHA256: cc\\n' | apt_show_size_sha\n"), "9 cc\n")
+        self.assertEqual(self.out("printf 'Package: x\\n' | apt_show_size_sha\n"), "")
+
     def test_zone(self):
         z = self.tmpfile('<?xml version="1.0"?>\n<zone>\n  <short>Public</short>\n  <service name="dhcpv6-client"/>\n</zone>\n')
         rc, _, _ = self.sh(f"zone_allows_ssh {z}\n")

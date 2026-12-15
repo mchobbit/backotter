@@ -197,6 +197,10 @@
 #   - welcome.conf's requiredRam 4.00 is a required check: now checked
 #     before the erase (95 % of it, as the welcome page's checkEnoughRam)
 #   - /etc/init.d/dmcrypt is Nitrux's own (above)
+# Rehearsal 2 (2026-12-15) stopped in the SSH step: dpkg-deb -f FILE
+# Package Version prints "Package: x" lines.  deb_package_version uses
+# dpkg-deb --show; the SSH step's other parses are functions with unit
+# tests (apt_sim_installs, apt_show_size_sha, which reads all its input).
 
 set -euo pipefail
 USAGE="usage: nitrux-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME"
@@ -702,6 +706,24 @@ shellprocess_script() {
              }
              gsub(/\$\{ROOT\}/, "/", out); print out
          }' "$1"
+}
+
+# deb_package_version FILE: a .deb's "Package Version", one line, by the
+# target's dpkg-deb (FILE as the target sees it).  dpkg-deb --show, not -f:
+# -f with two fields prints them as "Package: x" and "Version: y" lines.
+deb_package_version() {
+    in_root dpkg-deb --show --showformat='${Package} ${Version}\n' "$1"
+}
+# apt_sim_installs FILE: "PACKAGE VERSION" for each Inst line of apt-get
+# -s's output FILE ("Inst P (V ARCHIVE [ARCH])", "Inst P [OLD] (V ...)").
+apt_sim_installs() {
+    awk '/^Inst / { v = $0; sub(/^[^(]*\(/, "", v); sub(/ .*$/, "", v); print $2, v }' "$1"
+}
+# apt_show_size_sha: "SIZE SHA256" of the first record of apt-cache show's
+# output on stdin (all of it read: no early exit for pipefail to catch).
+apt_show_size_sha() {
+    awk -F': ' '!done && /^Size: / { s = $2 } !done && /^SHA256: / { h = $2 } /^$/ && s != "" { done = 1 }
+                END { if (s != "") print s, h }'
 }
 
 # deb_ok FILE BYTES SHA256: FILE is that size and has that SHA-256.
@@ -1431,15 +1453,15 @@ debs=()
 while read -r pkg ver; do
     f=$(find "$T$A/cache/archives" -maxdepth 1 -name "${pkg}_*.deb" | head -n 1)
     [[ -n $f ]] || die "apt downloaded no .deb for $pkg $ver"
-    got=$(in_root dpkg-deb -f "${f#"$T"}" Package Version | paste -sd ' ' -)
+    got=$(deb_package_version "${f#"$T"}")
     [[ $got == "$pkg $ver" ]] || die "${f##*/} is \"$got\", not $pkg $ver"
-    meta=$(in_root apt-cache "${APT_OPTS[@]}" show "$pkg=$ver" | awk -F': ' '/^Size: / { s = $2 } /^SHA256: / { h = $2 } /^$/ { if (s != "") { print s, h; exit } } END { if (s != "") print s, h }' | head -n 1)
+    meta=$(in_root apt-cache "${APT_OPTS[@]}" show "$pkg=$ver" | apt_show_size_sha)
     read -r size sha <<<"$meta"
     [[ -n $size && -n $sha ]] || die "the snapshot's lists give no Size and SHA256 for $pkg $ver"
     deb_ok "$f" "$size" "$sha" || die "${f##*/} isn't the snapshot's ($size bytes, sha256 $sha)"
     echo "    ${f##*/}: $size bytes, sha256 $sha (the signed lists')"
     debs+=("${f#"$T"}")
-done < <(awk '/^Inst / { v = $0; sub(/^[^(]*\(/, "", v); sub(/ .*$/, "", v); print $2, v }' "$W/apt-sim.txt")
+done < <(apt_sim_installs "$W/apt-sim.txt")
 ((${#debs[@]})) || die "apt would install nothing"
 no_daemons
 in_root dpkg -i "${debs[@]}" >"$W/dpkg-i.log" 2>&1 || { tail -n 15 "$W/dpkg-i.log"; die "dpkg -i of the snapshot's .debs failed"; }

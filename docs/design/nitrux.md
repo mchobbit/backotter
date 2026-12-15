@@ -489,6 +489,12 @@ was then checked against the ISO's `casper/filesystem.squashfs`:
 - The RAM check is new (above).
 - `/etc/init.d/dmcrypt` is Nitrux's own (below, Unlock path).
 
+Rehearsal 2 got past the disk, unpackfs and GRUB. It stopped in the SSH
+step: `dpkg-deb -f FILE Package Version` prints `Package:` and `Version:`
+lines, so the .deb check never matched. The script now uses `dpkg-deb
+--show`. That step's parses of apt's and dpkg-deb's output are now
+functions with unit tests.
+
 The shellprocess steps run the commands read from their own confs, and the
 image's own `linker` and `undebianize` (their SHA-256 is printed). Header
 facts derived from the Calamares 3.4.2 and kpmcore 26.04 source:

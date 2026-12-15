@@ -10,9 +10,11 @@ not on the install (Rehearsal, below). bko-holt's `ultramarine 45` row is in
 (2afa61a5), with a scenario test (b2d391a4, 8233846c). HoltTest1 `um1`
 PASSed on Cinqcent on 2026-12-14: fsmeta 0 differences, judge 0 of 819
 fields ("The farm guest (ultramarine45)"); the user approved that restore
-output on 2026-12-15. The gate in docs/os-branches.md is met; left: merging
-origin/main in (a conflict in testvm/test2/classes.json and its golden,
-waiting for the user's word), then the Mac merges. Open:
+output on 2026-12-15. The gate in docs/os-branches.md is met; the Mac merged the branch
+into main on 2026-12-15 (548c86c6, not pushed; the branch is not deleted yet).
+The farm guest is registered (7ab746b2, held until its first HoltTest2 PASS)
+and published (`i26f8171149163b18`, 2026-12-15; "The farm guest
+(ultramarine45)"). Open:
 bs1-adopt's `no_sleep()` leaves /etc/systemd/sleep.conf.d labelled etc_t,
 not systemd_conf_t (Fourth run); the user decides.
 
@@ -597,3 +599,13 @@ bko-holt was built from 78305652 (sha256 `e273c82bfa5a...`), rustic-bko is
   which fails on any denial, wasn't run.
 - Nobody logged in at the desktop between the backup and verify: a login
   adds files under /home/tester, which verify would call unexpected.
+
+**Published (2026-12-15).** Chopin's copy (`~/backotter-work/vms/ultramarine45`,
+the qcow2's sha256 `5fe0ce51…` equal to Cinqcent's) went in with
+`VM_STORE_FLOOR_REFLINK=1 testvm/vm-store publish ultramarine45 --no-relink`
+(the user's choice): the plain publish was refused by the floor (6.11 GiB more
+would have left 162.76 GiB on /bkoscratch/bko-store, under 200 GiB), the
+reflinked copy takes 0.00 GiB new. Version `i26f8171149163b18`, the first.
+Cinqcent still has its copy (parked in janitor-rules.tsv); after the user's OK
+to delete it: remove it and `/bkoscratch/ultramarine-wt`'s guest folder, then
+`vm-store link ultramarine45` there and `vm-store relink-caches ultramarine45`.

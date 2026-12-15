@@ -327,7 +327,9 @@ serial `BKOMAMBATEST`), with these differences:
   controller's must be there; a name the kernel doesn't know, as a PCIe
   root port's `pcieportdrv`, is dropped and said), with `dm_crypt` and
   `btrfs`; after `dracut -H`, that the initramfs holds each of them that
-  isn't built in (kaos-bootstrap.sh's functions). The rehearsal checks the
+  isn't built in (kaos-bootstrap.sh's functions; a driver the stick has
+  built in with no module link is named by the device's modalias in the
+  image's kernel's aliases: guest build 1, below). The rehearsal checks the
   log's line names `virtio_blk` (`nvme` on NVMe).
 - **The firmware is vm-run's `--uefi --no-secure-boot`:** `OVMF_CODE_4M.fd`
   on a plain q35 (no SMM), with `OVMF_VARS_4M.fd`'s store, so
@@ -465,6 +467,29 @@ Chopin's Test2 ledger; no Test2 cell plans it, since the guest isn't in
 classes.json. Its first passes' peaks replace the ram-sizes.tsv estimate.
 Its fsmeta/judge comparison is what the user approves the restore's
 host-only dracut change on.
+
+**Guest build 1 (2026-12-15, Cinqcent, from 1c5356bd): FAIL, the driver
+discovery.** The install finished (`BKO-OPENMAMBA-INSTALL-OK`), but the
+bootstrap named the disk's drivers `virtio_pci` only (`disk drivers, all in
+kernel 6.18.67-1mamba-x86_64: btrfs dm_crypt virtio_pci`), so the qemu
+script's check for `virtio_blk` on that log line failed; every other check
+passed. The cause: the stick's Ubuntu kernel (7.3.0-11-generic) has
+`virtio_blk` built in (its dmesg binds vda at 1.07 s, before `Run /init`
+at 1.27 s), and a built-in driver of the virtio bus (as SCSI's `sd`) registers
+no module name, so `virtio1/driver` has no `module` link, and
+kaos-bootstrap.sh's walk read only those links. `virtio_pci`, a PCI
+driver, has the link built in or not. The initramfs itself was right:
+read-only through vm-mount, `/boot/initramfs-6.18.67-1mamba-x86_64.img`
+holds `kernel/drivers/block/virtio_blk.ko` (a module in openmamba's kernel,
+as `virtio_pci.ko`); the image has the other virtio drivers too
+(`virtio_scsi`, `virtio_console`, ...), which dracut's qemu module adds in
+a VM. The fix: `device_modules` names a bound driver with no module link by
+the device's modalias, looked up in the image's kernel's `modules.alias`
+and `modules.builtin.alias` (`alias_modules`), as modprobe and dracut -H
+resolve it; failing that, by the driver's name. So vda's own drivers are
+`virtio_blk virtio_pci`, and the initramfs check asks for `virtio_blk`.
+KaOS's functions have the same gap (its guest build never checked for
+`virtio_blk`); they are left as they are on this branch.
 
 ## How the script replays the installer
 

@@ -271,16 +271,49 @@ has_module() {
     builtin_module "$1/modules.builtin" "$2" && return 0
     [[ -n $(find "$1/" \( -name "$g.ko" -o -name "$g.ko.*" \) -print -quit) ]]
 }
-# disk_modules SYS_DEVICE [own]: the kernel modules bound to SYS_DEVICE (a
-# /sys/block/DISK/device, resolved) and each device above it: what a
-# host-only initramfs needs to see the disk.  "own": no further up than
-# the first PCI device, the disk's controller (above it are bridges).
+# alias_modules DIR MODALIAS: the modules of the kernel whose modules
+# directory is DIR that claim MODALIAS (a device's sysfs modalias), by its
+# modules.alias and modules.builtin.alias (fnmatch patterns: * and ?), as
+# modprobe and dracut -H's module search resolve it.
+alias_modules() {
+    local f
+    for f in "$1/modules.alias" "$1/modules.builtin.alias"; do
+        [[ -f $f ]] || continue
+        awk -v s="$2" '$1 == "alias" && NF >= 3 {
+            re = $2; gsub(/[.+^$(){}|\\]/, "\\\\&", re); gsub(/\*/, ".*", re); gsub(/\?/, ".", re)
+            if (s ~ ("^" re "$")) print $3 }' "$f"
+    done | sort -u
+}
+# device_modules SYS_DEV DIR: the module of the driver bound to the sysfs
+# device SYS_DEV (resolved), nothing if none is.  Its driver's module link
+# names it when the stick has the driver as a module, or built in on a bus
+# that registers built-in drivers under their module's name (PCI: nvme,
+# virtio_pci, pcieportdrv).  A built-in driver of another bus has no link
+# (the stick's Ubuntu kernel has virtio_blk built in: its virtio1 has a
+# driver, virtio_blk, and no driver/module; SCSI's sd likewise), so
+# SYS_DEV's modalias names it in the kernel of DIR (alias_modules); failing
+# that, the driver's own name.
+device_modules() {
+    local m
+    [[ -e $1/driver ]] || return 0
+    if [[ -e $1/driver/module ]]; then basename "$(cd -P "$1/driver/module" && pwd)"; return 0; fi
+    if [[ -r $1/modalias ]]; then
+        m=$(alias_modules "$2" "$(<"$1/modalias")")
+        if [[ -n $m ]]; then printf '%s\n' "$m"; return 0; fi
+    fi
+    basename "$(cd -P "$1/driver" && pwd)"
+}
+# disk_modules SYS_DEVICE DIR [own]: the kernel modules bound to SYS_DEVICE
+# (a /sys/block/DISK/device, resolved) and each device above it
+# (device_modules, against the kernel of DIR): what a host-only initramfs
+# needs to see the disk.  "own": no further up than the first PCI device,
+# the disk's controller (above it are bridges).
 disk_modules() {
     local p
     p=$(cd -P "$1" && pwd)
     while [[ $p == /*/* ]]; do
-        if [[ -e $p/driver/module ]]; then basename "$(cd -P "$p/driver/module" && pwd)"; fi
-        if [[ ${2:-} == own && $(readlink "$p/subsystem" 2>/dev/null) == */pci ]]; then break; fi
+        device_modules "$p" "$2"
+        if [[ ${3:-} == own && $(readlink "$p/subsystem" 2>/dev/null) == */pci ]]; then break; fi
         p=${p%/*}
     done
 }
@@ -292,8 +325,8 @@ disk_modules() {
 # never are.
 disk_need() {
     local all own m need=""
-    all=$(disk_modules "$1" | sort -u)
-    own=$(disk_modules "$1" own)
+    all=$(disk_modules "$1" "$2" | sort -u)
+    own=$(disk_modules "$1" "$2" own)
     for m in $all; do
         if has_module "$2" "$m"; then
             need+="$m "

@@ -245,7 +245,7 @@ FUNCTIONS = ["die", "check_passphrase", "urandom_pool_size", "align_end_4k", "la
              "grub_default_rewrite", "locale_gen_rewrite", "locale_conf_text", "vconsole_rewrite", "x11_keyboard_text",
              "default_keyboard_text", "hosts_text", "exec_sequence", "default_groups", "remove_list",
              "snapper_config_text", "snapper_sysconfig_text", "ufw_allow_ssh", "stale_entries",
-             "builtin_module", "has_module", "disk_modules", "disk_need", "initramfs_lacks_modules"]
+             "builtin_module", "has_module", "alias_modules", "device_modules", "disk_modules", "disk_need", "initramfs_lacks_modules"]
 
 
 def fstab_py(device, mountpoint, fs, options, check):
@@ -1179,23 +1179,30 @@ class Drivers(Base):
         self.addCleanup(shutil.rmtree, t, True)
         return t
 
-    def bind(self, t, dev, module, bus):
-        (t / "module" / module).mkdir(parents=True, exist_ok=True)
+    def bind(self, t, dev, module, bus, linked=True):
+        """DEV bound to the driver MODULE of BUS; linked: the driver has a
+        module link (a module, or a built-in PCI driver), else none (a
+        built-in driver of another bus)."""
         drv = t / "bus" / bus / "drivers" / module
         if not drv.exists():
             drv.mkdir(parents=True)
-            os.symlink(t / "module" / module, drv / "module")
+            if linked:
+                (t / "module" / module).mkdir(parents=True, exist_ok=True)
+                os.symlink(t / "module" / module, drv / "module")
         dev.mkdir(parents=True, exist_ok=True)
         os.symlink(drv, dev / "driver")
         os.symlink(t / "bus" / bus, dev / "subsystem")
 
-    def virtio_disk(self):
+    def virtio_disk(self, blk_linked=True):
         """/sys/block/vda/device: virtio1 (virtio_blk) on a PCI function
-        (virtio_pci), as QEMU's virtio-blk-pci on q35."""
+        (virtio_pci), as QEMU's virtio-blk-pci on q35.  blk_linked False:
+        the stick's Ubuntu kernel, virtio_blk built in (no module link)."""
         t = self.tmp("mamba-sys-")
         fn = t / "devices/pci0000:00/0000:00:05.0"
         self.bind(t, fn, "virtio_pci", "pci")
-        self.bind(t, fn / "virtio1", "virtio_blk", "virtio")
+        (fn / "modalias").write_text("pci:v00001AF4d00001001sv00001AF4sd00000002bc01sc00i00\n")
+        self.bind(t, fn / "virtio1", "virtio_blk", "virtio", linked=blk_linked)
+        (fn / "virtio1/modalias").write_text("virtio:d00000002v00001AF4\n")
         (fn / "virtio1/block/vda").mkdir(parents=True)
         (t / "block/vda").mkdir(parents=True)
         os.symlink(fn / "virtio1", t / "block/vda/device")
@@ -1212,9 +1219,13 @@ class Drivers(Base):
         os.symlink(fn / "nvme/nvme0", t / "block/nvme0n1/device")
         return f"{t}/block/nvme0n1/device"
 
-    def kernel(self, *kos, builtin=""):
+    def kernel(self, *kos, builtin="", alias=None, builtin_alias=None):
         t = self.tmp("mamba-mod-")
         (t / "modules.builtin").write_text(builtin)
+        if alias is not None:
+            (t / "modules.alias").write_text(alias)
+        if builtin_alias is not None:
+            (t / "modules.builtin.alias").write_text(builtin_alias)
         for k in kos:
             (t / "kernel" / k).parent.mkdir(parents=True, exist_ok=True)
             (t / "kernel" / k).write_text("")
@@ -1222,18 +1233,51 @@ class Drivers(Base):
 
     def test_virtio(self):
         d = self.virtio_disk()
-        self.assertEqual(self.out(f"disk_modules {d}").split(), ["virtio_blk", "virtio_pci"])
-        self.assertEqual(self.out(f"disk_modules {d} own").split(), ["virtio_blk", "virtio_pci"])
         k = self.kernel("drivers/block/virtio_blk.ko.zst", builtin="kernel/drivers/virtio/virtio_pci.ko\n")
+        self.assertEqual(self.out(f"disk_modules {d} {k}").split(), ["virtio_blk", "virtio_pci"])
+        self.assertEqual(self.out(f"disk_modules {d} {k} own").split(), ["virtio_blk", "virtio_pci"])
         self.assertEqual(self.out(f"disk_need {d} {k}").split(), ["virtio_blk", "virtio_pci"])
         # Without virtio_blk the installed system couldn't read its disk.
         rc, out, err = self.sh(f"need=$(disk_need {d} {self.kernel(builtin='kernel/drivers/virtio/virtio_pci.ko')}); echo went on")
         self.assertEqual((rc, out), (1, ""), err)
         self.assertIn("has no virtio_blk, the disk's own driver", err)
 
+    # The image's kernel's aliases for the virtio-blk disk (openmamba's:
+    # both modules; the lines as depmod writes them).
+    ALIAS = ("alias virtio:d00000008v* virtio_scsi\nalias virtio:d00000002v* virtio_blk\n"
+             "alias pci:v00001AF4d*sv*sd*bc*sc*i* virtio_pci\n")
+
+    def test_virtio_blk_built_in_on_the_stick(self):
+        # Guest build 1 (2026-12-15): the stick's kernel has virtio_blk built
+        # in, so virtio1's driver has no module link; its modalias names the
+        # image's module, so the disk's own driver is still asked for.
+        d = self.virtio_disk(blk_linked=False)
+        k = self.kernel("drivers/block/virtio_blk.ko.zst", "drivers/virtio/virtio_pci.ko.zst", alias=self.ALIAS)
+        self.assertEqual(self.out(f"disk_modules {d} {k} own").split(), ["virtio_blk", "virtio_pci"])
+        self.assertEqual(self.out(f"disk_need {d} {k}").split(), ["virtio_blk", "virtio_pci"])
+        # The image's kernel with virtio_blk built in: modules.builtin.alias.
+        k = self.kernel("drivers/virtio/virtio_pci.ko.zst", builtin="kernel/drivers/block/virtio_blk.ko\n",
+                        alias=self.ALIAS.replace("alias virtio:d00000002v* virtio_blk\n", ""),
+                        builtin_alias="alias virtio:d00000002v* virtio_blk\n")
+        self.assertEqual(self.out(f"disk_need {d} {k}").split(), ["virtio_blk", "virtio_pci"])
+        # No alias claims it: the driver's name, and still the disk's own.
+        k = self.kernel("drivers/virtio/virtio_pci.ko.zst", alias="alias pci:v00001AF4d*sv*sd*bc*sc*i* virtio_pci\n")
+        self.assertEqual(self.out(f"disk_modules {d} {k} own").split(), ["virtio_blk", "virtio_pci"])
+        rc, out, err = self.sh(f"need=$(disk_need {d} {k}); echo went on")
+        self.assertEqual((rc, out), (1, ""), err)
+        self.assertIn("has no virtio_blk, the disk's own driver", err)
+
+    def test_alias_modules(self):
+        k = self.kernel(alias=self.ALIAS + "alias of:N*T*Cfoo.b?r dotty\n", builtin_alias="alias scsi:t-0x00* sd_mod\n")
+        for ma, want in (("virtio:d00000002v00001AF4", "virtio_blk\n"), ("virtio:d00000008v00001AF4", "virtio_scsi\n"),
+                         ("scsi:t-0x00", "sd_mod\n"), ("of:NxTyCfoo.bar", "dotty\n"), ("of:NxTyCfooxbar", ""),
+                         ("virtio:d00000002", "")):
+            self.assertEqual(self.out(f"alias_modules {k} '{ma}'"), want, ma)
+        self.assertEqual(self.out(f"alias_modules {self.kernel()} virtio:d00000002v00001AF4"), "")
+
     def test_nvme(self):
         d = self.nvme_disk()
-        self.assertEqual(self.out(f"disk_modules {d}").split(), ["nvme"])
+        self.assertEqual(self.out(f"disk_modules {d} {self.kernel()}").split(), ["nvme"])
         self.assertEqual(self.out(f"disk_need {d} {self.kernel('drivers/nvme/host/nvme.ko.xz')}"), "nvme\n")
         self.assertEqual(self.out(f"disk_need {d} {self.kernel(builtin='kernel/drivers/nvme/host/nvme.ko')}"), "nvme\n")
 

@@ -143,7 +143,8 @@ sleep_on() {
 # adopt writes under / (not /home or /var/lib) is gone at the next boot.
 # There, adopt runs as anywhere (services see the live overlay), and on its
 # way out (EXIT, any path) what it changed under OVL_PREFIXES is written
-# into the real root too: /media/root-ro remounted rw, then ro again.
+# into the real root too, from the overlay's upper: /media/root-ro
+# remounted rw, then ro again (left rw if busy, till the next boot).
 OVL_CMDLINE=/proc/cmdline
 OVL_ROOT=/
 OVL_RO=/media/root-ro
@@ -160,36 +161,67 @@ is_overlayroot() {
 ovl_upper() { findmnt -no OPTIONS "$OVL_ROOT" | tr , '\n' | sed -n 's/^upperdir=//p' | head -n 1; }
 # ovl_whiteout PATH: an overlayfs whiteout (a 0:0 character device).
 ovl_whiteout() { [[ -c $1 && $(stat -c %t:%T "$1") == 0:0 ]]; }
+# ovl_same A B: B is A as ovl_apply writes it: a link to the same target,
+# or a regular file with the same bytes, mode and owner.
+ovl_same() {
+    if [[ -L $1 ]]; then
+        [[ -L $2 && $(readlink -- "$1") == "$(readlink -- "$2")" ]]
+    else
+        [[ -f $1 && -f $2 && ! -L $2 ]] && cmp -s -- "$1" "$2" &&
+            [[ $(stat -c %a:%u:%g -- "$1") == "$(stat -c %a:%u:%g -- "$2")" ]]
+    fi
+}
 # ovl_apply UPPER STAMP: each entry under UPPER's OVL_PREFIXES made or
 # changed since STAMP (mtime or ctime: a copy-up keeps the mtime) put into
-# OVL_RO as the live overlay (OVL_ROOT) has it: a whiteout removes it, a
-# directory is made with its mode and owner, a file or link copied from the
-# live view (never the upper's own copy: a metacopy has no data) with its
-# mode, owner and times.  Prints what it wrote; false if anything failed.
+# OVL_RO from UPPER itself (the bytes and metadata adopt wrote; never the
+# merged view, whose inode numbers are the lower's: rehearsal 6's cp
+# skipped /etc/hostname "as it was replaced while being copied").  A
+# whiteout removes it; a directory is made with its mode and owner; a file
+# or link is copied with its mode, owner and times, unless the lower has
+# it the same already (a second adopt changes nothing).  Each is checked
+# after (cmp, mode, owner; a whiteout's gone).  Prints what it wrote; false
+# if anything didn't reach OVL_RO.
 ovl_apply() {
-    local up=${1%/} stamp=$2 p e r src dst bad=0
+    local up=${1%/} stamp=$2 p e r dst bad=0
     for p in $OVL_PREFIXES; do
         [[ -e $up/$p ]] || continue
         while IFS= read -r -d '' e; do
             r=${e#"$up"/}
             [[ " $OVL_SKIP " != *" $r "* ]] || continue
-            src=${OVL_ROOT%/}/$r dst=${OVL_RO%/}/$r
+            dst=${OVL_RO%/}/$r
             if ovl_whiteout "$e"; then
                 [[ -e $dst || -L $dst ]] || continue
-                rm -rf -- "$dst" && echo "overlayroot: removed /$r from $OVL_RO" || bad=1
-            elif [[ -d $src && ! -L $src ]]; then
+                rm -rf -- "$dst" || true
+                if [[ -e $dst || -L $dst ]]; then
+                    echo "overlayroot: couldn't remove /$r from $OVL_RO" >&2; bad=1
+                else
+                    echo "overlayroot: removed /$r from $OVL_RO"
+                fi
+            elif [[ -d $e && ! -L $e ]]; then
                 { [[ -d $dst && ! -L $dst ]] || { rm -f -- "$dst" && mkdir -p -- "$dst"; }; } &&
-                    chown --reference="$src" -- "$dst" && chmod --reference="$src" -- "$dst" || bad=1
-            elif [[ -e $src || -L $src ]]; then
+                    chown --reference="$e" -- "$dst" && chmod --reference="$e" -- "$dst" ||
+                    { echo "overlayroot: couldn't make /$r in $OVL_RO" >&2; bad=1; }
+            elif [[ -L $e || -f $e ]]; then
+                ! ovl_same "$e" "$dst" || continue
                 { [[ ! -d $dst || -L $dst ]] || rm -rf -- "$dst"; } && mkdir -p -- "${dst%/*}" &&
-                    cp -P --preserve=mode,ownership,timestamps --remove-destination -- "$src" "$dst" &&
-                    echo "overlayroot: /$r into $OVL_RO" || bad=1
+                    cp -P --preserve=mode,ownership,timestamps --remove-destination -- "$e" "$dst" || true
+                if ovl_same "$e" "$dst"; then
+                    echo "overlayroot: /$r into $OVL_RO"
+                else
+                    echo "overlayroot: /$r didn't reach $OVL_RO" >&2; bad=1
+                fi
+            else
+                echo "overlayroot: /$r is no file, link or directory: not written into $OVL_RO" >&2; bad=1
             fi
         done < <(find "$up/$p" \( -newer "$stamp" -o -cnewer "$stamp" \) -print0)
     done
     return $bad
 }
-# overlayroot_persist STAMP: ovl_apply into the real root, rw for that only.
+# overlayroot_persist STAMP: ovl_apply into the real root, rw for that
+# only.  False if adopt's changes didn't all reach it.  Remounting it ro
+# again can fail (busy): then it stays rw until the next boot mounts it ro,
+# a warning only, as Nitrux's own overlayroot-chroot leaves it.  An overlay
+# with metacopy=on is refused: its upper's files may hold no data.
 overlayroot_persist() {
     local up rc=0
     up=$(ovl_upper)
@@ -197,11 +229,16 @@ overlayroot_persist() {
         echo "bs1-adopt: no upperdir for the overlay at /: adopt's changes last this boot only" >&2
         return 1
     fi
+    if findmnt -no OPTIONS "$OVL_ROOT" | tr , '\n' | grep -qx 'metacopy=on'; then
+        echo "bs1-adopt: the overlay at / has metacopy=on (its upper's files may hold no data): adopt's changes last this boot only" >&2
+        return 1
+    fi
     mount -o remount,rw "$OVL_RO" || { echo "bs1-adopt: couldn't remount $OVL_RO rw: adopt's changes last this boot only" >&2; return 1; }
     echo "== overlayroot: adopt's changes into the real root ($OVL_RO)"
     ovl_apply "$up" "$1" || { rc=1; echo "bs1-adopt: some of adopt's changes didn't reach $OVL_RO (above)" >&2; }
     sync
-    mount -o remount,ro "$OVL_RO" || { rc=1; echo "bs1-adopt: couldn't remount $OVL_RO ro again" >&2; }
+    mount -o remount,ro "$OVL_RO" ||
+        echo "bs1-adopt: warning: $OVL_RO is still mounted read/write (busy); the next boot mounts it read-only again" >&2
     rm -f "$1"
     return $rc
 }

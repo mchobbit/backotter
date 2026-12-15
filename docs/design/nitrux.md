@@ -662,7 +662,8 @@ Settled only by the rehearsal:
 
 - whether GRUB's rescue entry finds NX_ROOT by its label once it has run
   `cryptomount` on the root's LUKS container (the restore table, above);
-- whether bs1-adopt's write-through lasts a reboot (fix 3).
+- whether bs1-adopt's write-through lasts a reboot (rehearsal 4's fix 3,
+  rehearsal 6's fix 2).
 
 Settled from the image on 2026-12-15 (the pins list above): the module
 files are upstream's, `GRUB_CMDLINE_LINUX_DEFAULT` is `quiet splash`,
@@ -751,8 +752,9 @@ Three causes made its four FAILs:
      remounts `/media/root-ro` rw and copies everything under `etc`,
      `root` and `boot` in the overlay's upper that is newer than the stamp
      into the real root, then remounts it ro.
-   - Files come from the live view, with mode, owner and times; a whiteout
-     removes the file; NetworkManager's resolv.conf is skipped.
+   - Files came from the live view, with mode, owner and times (from the
+     overlay's upper since rehearsal 6, below); a whiteout removes the
+     file; NetworkManager's resolv.conf is skipped.
    - Services keep using the live overlay, which already has the same
      files.
 
@@ -827,3 +829,60 @@ drop-in would put dnscrypt-proxy back on 5353 and stop avahi again.
   - `getent hosts <hostname>.local`;
   - dnscrypt-proxy's listen line, dnsmasq's server lines, and the
     dnscrypt-proxy service's status.
+
+## What rehearsal 6 showed (2026-12-15)
+
+Moving dnscrypt-proxy worked: avahi-daemon starts, and every install and
+boot check passes. Only bs1-adopt failed, for two reasons.
+
+1. **The wrong LUKS family.** adopt recorded `family=own` ("every LUKS
+   volume unlocks with no one typing"). But GRUB asks for the passphrase:
+   `GRUB_ENABLE_CRYPTODISK=y`, and `/boot` is inside the LUKS root. The
+   right record is family A, initramfs-tools, GRUB's reason first, as on
+   Peppermint, which has the same layout.
+
+   bs1-common's `grub_luks_boot` decides this. It runs `findmnt -T
+   /boot/grub` and walks that source down with `lsblk -s` to a LUKS
+   mapping. On Nitrux, `/` is the overlay, and its source is the word
+   `overlayroot`, not a device, so nothing was found.
+
+   The fix: when that source isn't a device, `/boot/grub` is on an overlay
+   whose lowerdir is `/media/root-ro` (`GRUB_OVERLAYROOT_LOWER`), and the
+   lower has a `grub.cfg` there, the source is taken from
+   `/media/root-ro/boot/grub` instead: `luks-<NX_ROOT>`, on nvme0n1p2.
+   GRUB reads the real root, not the overlay. Both users of the function
+   get the fix: adopt's `lk_grub_luks` (family A, GRUB's reason first) and
+   `unlock_mode` (bs1-verify, the backup's evidence: attended).
+2. **The write-through.**
+   - `cp` skipped `/etc/hostname` and `/root/.ssh/authorized_keys` "as it
+     was replaced while being copied". It was copying from the merged
+     view, which reports the lower's inode numbers, into that same lower.
+   - Remounting `/media/root-ro` ro failed: "mount point is busy".
+
+   So adopt exited 1, and the second run did too. Now:
+   - `ovl_apply` copies from the overlay's upper
+     (`/media/root-rw/overlay/<path>`), the bytes and metadata adopt
+     wrote, and never reads the merged view.
+   - A file the lower already has with the same bytes, mode and owner is
+     left alone. A second adopt rewrites its files with the same content,
+     so its write-through prints and changes nothing.
+   - After each copy, `ovl_same` checks that the lower's file matches the
+     upper's (cmp, mode, owner; a link's target), and that a whiteout's
+     file is gone. adopt's status depends only on that.
+   - A failed ro remount is a warning. `/media/root-ro` then stays rw
+     until the next boot, which mounts it ro again. Nitrux's own
+     `overlayroot-chroot` leaves it the same way. Nothing is killed to
+     free it.
+   - An overlay with `metacopy=on` is refused, because its upper's files
+     may hold no data. Nitrux's has no metacopy (its options:
+     `lowerdir=/media/root-ro,upperdir=/media/root-rw//overlay,...,uuid=on`).
+
+The unit tests are in `testvm/test2/tests/test_bs1_nitrux.py`:
+- `GrubOverlayroot`: the lower's LUKS root is found; the lowerdir may have
+  a trailing slash; another overlay, no overlay, an unencrypted lower or
+  no grub.cfg in the lower finds nothing; `lk_grub_luks` puts GRUB's
+  reason first.
+- `WriteThrough`: the upper's bytes are copied, not the merged view's;
+  identical files are left alone; a second run prints and changes
+  nothing; a skipped copy fails; a busy ro remount only warns; metacopy
+  is refused.

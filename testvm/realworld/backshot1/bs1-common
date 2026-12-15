@@ -2155,9 +2155,11 @@ GRUB_LOADER_INFO=/sys/firmware/efi/efivars/LoaderInfo-4a67b082-0a4c-41cf-b6c7-44
 # that boots this system opens to read /boot: the file system holding its
 # grub.cfg is on them.  Nothing when this boot's LoaderInfo names another
 # boot loader (a grub.cfg left behind by an install that boots by
-# systemd-boot), or when that file system isn't on a device (ZFS).
+# systemd-boot), or when that file system isn't on a device (ZFS).  On
+# overlayroot (Nitrux: / an overlay, source "overlayroot", whose lowerdir
+# is the real root at GRUB_OVERLAYROOT_LOWER) GRUB reads the lower's device.
 grub_luks_boot() {
-    local d src info
+    local d src info lower=${GRUB_OVERLAYROOT_LOWER:-/media/root-ro}
     [[ $# -gt 0 ]] || return 0
     if [[ -r $GRUB_LOADER_INFO ]]; then
         # 4 bytes of attributes, then UTF-16LE.
@@ -2168,6 +2170,12 @@ grub_luks_boot() {
         [[ -f $d/grub.cfg ]] || continue
         src=$(findmnt -nro SOURCE -T "$d" 2>/dev/null | head -n 1)
         src=${src%%\[*}
+        if [[ $src != /dev/* && -f ${lower%/}$d/grub.cfg ]] &&
+            [[ $(findmnt -nro FSTYPE -T "$d" 2>/dev/null | head -n 1) == overlay ]] &&
+            findmnt -nro OPTIONS -T "$d" 2>/dev/null | head -n 1 | tr , '\n' | grep -qxE "lowerdir=${lower%/}/?"; then
+            src=$(findmnt -nro SOURCE -T "${lower%/}$d" 2>/dev/null | head -n 1)
+            src=${src%%\[*}
+        fi
         [[ $src == /dev/* ]] || continue
         lsblk -snlo NAME "$src" 2>/dev/null | awk -v names=" $* " 'index(names, " " $1 " ")'
     done | LC_ALL=C sort -u

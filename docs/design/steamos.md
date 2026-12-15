@@ -20,7 +20,11 @@ booted; "What S10 found") and S11 (the docs). S8 (the golden plan
 `holt/tests/corpus/steamos3` and Test2's registration) is committed, with no
 HoltTest2 or GuestTest2 run yet ("What the runs of 2026-12-14 found"). The
 guest is in Chopin's and Cinqcent's caches, not in the vm-store
-(Decision 13).
+(Decision 13). **The user approved the restore output on 2026-12-15**
+(HoltTest1 s7b/s7c: 0 unexplained differences in 309126 paths; x13's
+verify: 0 unexpected), so the gate in docs/os-branches.md is met: ready
+to merge, on the Mac, `--no-ff`. SticTest1's provisional LIMIT entries
+still await the user's OK.
 
 **Conventions.** est. marks an estimate. *Check* marks a fact the sources
 don't settle. Each one is settled on the first guest (S1) or on the A100

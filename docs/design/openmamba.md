@@ -1,8 +1,10 @@
 # openmamba (rolling) support
 
-2026-12-15. Status: design doc only (gate step 1, docs/os-branches.md).
+2026-12-15. Status: the bootstrap and its QEMU rehearsal are written
+(`testvm/realworld/openmamba-bootstrap.sh`, `-qemu.sh`, unit tests in
+`testvm/test2/tests/test_openmamba_bootstrap.py`); not rehearsed yet.
 Branch `os/openmamba`, worktree `~/git/backotter-os-openmamba`, cut from
-origin/main 7e83c4a7. Nothing rehearsed yet.
+origin/main 7e83c4a7.
 
 openmamba is an independent rolling distribution (not a Fedora or Mandriva
 derivative) packaged as RPM, installed and updated with dnf5, with systemd,
@@ -34,11 +36,18 @@ snapshot) and `OPENMAMBA_MILESTONE="rolling"`.
   `/usr/bin/sb-setup`, `/usr/bin/update-grub`, `/etc/default/grub`,
   `/etc/sysconfig/snapper`, `/etc/dnf/libdnf5-plugins/actions.d/snapper.actions`,
   os-release.
-- **Not yet read:** openmamba's calamares package source
-  (`src.openmamba.org/rpms/calamares`: which upstream Calamares release and
-  which patches), the Calamares C++ modules' exact commands (partition,
-  luksbootkeyfile, dracutlukscfg, bootloader), grub-btrfs's config, the
-  dracut config the kernel package installs, and kernel-install hooks.
+- **The image's Calamares:** `libcalamares.so.3.4.3` and
+  `libkpmcore.so.26.08.3`; the Python modules' `main.py` compared with
+  upstream Calamares 3.4.3 (Codeberg): identical but for displaymanager
+  (one line: LXQt's session path), which this install doesn't reach. The
+  C++ modules (partition, users, machineid, locale, keyboard,
+  luksbootkeyfile, dracutlukscfg, luksopenswaphookcfg) and kpmcore's
+  commands read from upstream 3.4.3's and 26.08.3's sources; openmamba's
+  patches to those, if any, are not read (its package source wasn't), but
+  the script checks kpmcore's LUKS strings and the rehearsal checks the
+  result.
+- **The image's rpmdb** (`/var/lib/rpm/rpmdb.sqlite`): the kernel package's
+  scriptlets, live-user-environment's `%postun`, the installed packages.
 
 ## What the installer does (from the ISO's config)
 
@@ -58,9 +67,13 @@ label `EFI`, mounted `defaults,umask=0077`. Default file system btrfs;
 offered btrfs, ext4, f2fs, nilfs2 (no XFS). Swap choice default `file`
 (a swap file in `@swap`). `luksGeneration: luks1`: "Encrypt system" makes
 **LUKS1**, not LUKS2. /boot is not a separate partition, so it is inside the
-encrypted root: GRUB unlocks LUKS1 itself (cryptodisk), and
-`luksbootkeyfile` adds a keyfile so the initramfs opens the root without a
-second prompt (*check* the keyfile's path and the crypttab line).
+encrypted root: GRUB unlocks LUKS1 itself (cryptodisk). `luksbootkeyfile`
+adds `/crypto_keyfile.bin` in a second key slot and dracutlukscfg puts it
+in the initramfs, but it does **not** spare the second prompt: the fstab
+module runs before luksbootkeyfile and writes crypttab's password field
+only when `/crypto_keyfile.bin` already exists, so crypttab says `none`,
+and the initramfs's systemd-cryptsetup asks again (Plymouth's prompt). A
+stock install asks twice at every boot: GRUB, then the initramfs.
 
 **Btrfs subvolumes** (`mount.conf`), all top-level, mounted
 `defaults,compress=zstd:1`:
@@ -102,7 +115,11 @@ and every `/boot/vmlinuz-*`, and copies shim and MokManager into
 **Kernel and initramfs:** `/boot/vmlinuz-6.18.67-1mamba-x86_64`,
 `/boot/intel-ucode.img`, modules in `/usr/lib/modules/6.18.67-1mamba-x86_64`.
 dracut (`70crypt`, `70btrfs`, systemd modules) with `-H`, host-only; the
-image name is dracut's default `/boot/initramfs-<kver>.img` (*check*).
+image is dracut's default `/boot/initramfs-<kver>.img`. Kernel updates
+rebuild it from the kernel package's `%posttrans` (`dracut -H -f -q
+/boot/initramfs-K.img K`, then `update-grub` and `grub-set-default 0`), not
+through kernel-install (whose `50-dracut.install` is installed, but nothing
+calls it).
 
 **Package store:** the RPM database is at `/var/lib/rpm` (not
 `/usr/lib/sysimage/rpm`); dnf5.
@@ -128,27 +145,223 @@ default Europe/London.
 - The swap file in `@swap` (NOCOW, no compression) remade, not copied.
 - The rpmdb at `/var/lib/rpm`.
 
+## How the script replays the installer
+
+`testvm/realworld/openmamba-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME`, as
+root on the rescue stick, replays the exec sequence with every choice at
+its default: "Erase disk", "Encrypt system" (the passphrase from
+`KEYS_DIR/disk-passphrase`), btrfs, the swap file, en_US.UTF-8, the US
+keyboard, Europe/London, user `tester` (a random password in
+`/root/tester-password`, root's the same), Secure Boot off. The live
+system is the ISO's `LiveOS/squashfs.img` under a tmpfs overlay, chrooted
+into, with the ISO at its `/run/initramfs/live` (unpackfs.conf's source);
+the commands the installer runs on the live system are the live system's
+own, those it runs in the target are run there (`chroot`, with
+`LANG=en_US.UTF-8 LC_ALL=C`: the live session's LANG and Calamares's
+runner's LC_ALL). It needs no network. Before writing to the disk it
+checks the ISO's sha256, the exec sequence, the branding, the 14 replayed
+Python modules' `main.py` and 8 of the image's files by sha256,
+libcalamares 3.4.3, libkpmcore 26.08.3 and its luks1 strings, and every
+setting below in the confs (each mismatch stops the run with the reason).
+
+**Disk** (doAutopartition, kpmcore's sfdisk backend; GPT):
+
+| | start | size | GPT name | type | content |
+|---|---|---|---|---|---|
+| p1 | 2 MiB | 300 MiB | `EFI` | EFI System | FAT32 (`mkfs.fat -F32 -I -v`), no label, `/boot/efi` |
+| p2 | after p1 | to the disk's last sector less 67, its end on a 4 KiB boundary | `root` | Linux filesystem | LUKS1 (`cryptsetup -s 512 --batch-mode --force-password --type luks1 luksFormat`: aes-xts-plain64, sha256, pbkdf2), opened as `luks-<LUKS UUID>`, btrfs (`mkfs.btrfs --force`), no label |
+
+The script refuses a disk under partition.conf's `requiredStorage` (10 GiB).
+Key slot 0 is the passphrase; slot 1 `/crypto_keyfile.bin` (2048 random
+bytes, mode 600, luksbootkeyfile).
+
+**Mounts** (mount module): the whole btrfs mounted
+`defaults,compress=zstd:1`; subvolumes `@`, `@home`, `@cache`, `@log`,
+`@snapshots`, then `@swap` (the swap choice is a file) made; unmounted;
+each mounted at its place (`subvol=/@X,defaults,compress=zstd:1`, `@swap`
+at `/swap` with `defaults,noatime`); the ESP `defaults,umask=0077`; then
+mount.conf's extraMounts (`/dev`, `/proc`, `/run`, `/run/udev`, `/sys`,
+efivarfs).
+
+**fstab** (the fstab module, its own column format):
+
+```
+UUID=<ESP>                                /boot/efi      vfat    defaults,umask=0077 0 2
+/dev/mapper/luks-<U>                      /              btrfs   subvol=/@,defaults,compress=zstd:1 0 0
+/dev/mapper/luks-<U>                      /home          btrfs   subvol=/@home,defaults,compress=zstd:1 0 0
+/dev/mapper/luks-<U>                      /var/cache     btrfs   subvol=/@cache,defaults,compress=zstd:1 0 0
+/dev/mapper/luks-<U>                      /var/log       btrfs   subvol=/@log,defaults,compress=zstd:1 0 0
+/dev/mapper/luks-<U>                      /.snapshots    btrfs   subvol=/@snapshots,defaults,compress=zstd:1 0 0
+/dev/mapper/luks-<U>                      /swap          btrfs   subvol=/@swap,defaults,noatime 0 0
+/swap/swapfile                            swap           swap    defaults   0 0
+tmpfs                                     /tmp           tmpfs   defaults,noatime,mode=1777 0 0
+```
+
+The `/tmp` line only when the root's disk is an SSD (fstab.conf's
+tmpOptions). Before fstab, the swap file: `/swap/swapfile`, `chattr +C +m`,
+512 MiB of zeros, mode 600, `mkswap`. No zram-generator in the image, so
+the swap file is the only swap.
+
+**crypttab:** `luks-<U> UUID=<U> none luks` (the header as Calamares writes
+it). `none`, because `/crypto_keyfile.bin` doesn't exist yet when the fstab
+module runs.
+
+**The other modules**, in order:
+
+- machineid: the random-seed files anew (`/var/lib/urandom/random-seed`,
+  `/var/lib/systemd/random-seed`, 512 bytes, mode 644),
+  `systemd-machine-id-setup --root`, `/var/lib/dbus/machine-id` a link.
+- locale: `/etc/localtime` to `Europe/London`, `/etc/timezone`.
+- keyboard: `/etc/vconsole.conf` (its KEYMAP=us line, so unchanged),
+  `/etc/X11/xorg.conf.d/00-keyboard.conf`, `/etc/default/keyboard` (pc105,
+  us).
+- localecfg: `/etc/locale.gen` with Calamares's block appended (nothing
+  uncommented: en_US.UTF-8 is on already), `locale-gen`; `/etc/locale.conf`
+  and `/etc/default/locale` (every key en_US.UTF-8; the image's
+  `LC_COLLATE=C` goes).
+- luksbootkeyfile: the key file and its slot. luksopenswaphookcfg: nothing
+  (no swap partition). dracutlukscfg:
+  `/etc/dracut.conf.d/calamares-luks.conf`
+  (`install_items+=" /etc/crypttab /crypto_keyfile.bin "`). plymouthcfg:
+  nothing (no theme set).
+- users: every group exists in the image; `useradd -m -U -s /bin/bash -c
+  tester -K UMASK=077 tester`, `usermod -aG users,lp,video,filesharing,
+  sysadmin,lpadmin,audio,systemd-journal`; the password hashed by the live
+  system's libxcrypt (`crypt_gensalt`'s default method) for tester and,
+  salted apart, root; `/etc/hostname`, `/etc/hosts`. No sudoers file.
+- displaymanager: sddm only; `/etc/sddm.conf` becomes `[Autologin]
+  User=tester Session=plasma` (configparser, as the module writes it).
+- networkcfg: no live connections to copy; `/etc/resolv.conf` the link to
+  systemd-resolved's stub. hwclock: `hwclock --systohc --utc`.
+- services-systemd: no units. dracut: `dracut -f -H --kver K` makes
+  `/boot/initramfs-K.img`, checked with the target's `lsinitrd` for the key
+  file, crypttab (`none`), and the systemd and cryptsetup modules.
+- packages: `dnf5 --disablerepo=* -C -y remove livecd-tools
+  live-user-environment calamares` (offline, exit ignored).
+  live-user-environment's `%postun` removes the live user `liveuser` and
+  its home, resets sddm.conf's `User=liveuser` (already tester) and
+  removes `/etc/ssh/ssh_host_*`. The script then stops if any of the three
+  packages or the live user is left.
+- grubcfg (overwrite false: the image's file edited in place):
+  `GRUB_SAVEDEFAULT=false` (btrfs root), `GRUB_CMDLINE_LINUX_DEFAULT='quiet
+  rd.luks.uuid=<U> splash'`, `GRUB_DISTRIBUTOR='openmamba'`,
+  `GRUB_ENABLE_CRYPTODISK=y` appended; `GRUB_DEFAULT=saved` stays.
+- bootloader: `grub-install --target=x86_64-efi --efi-directory=/boot/efi
+  --bootloader-id=openmamba --force` (NVRAM entry `openmamba`,
+  `\EFI\openmamba\grubx64.efi`, no shim), its copy as
+  `EFI/boot/bootx64.efi` (installEFIFallback), `grub-mkconfig -o
+  /boot/grub/grub.cfg`.
+- openmamba-postinstall: `chmod 0755 /`; two `rm -f` whose globs are
+  passed literally (no shell), so they remove nothing; `sb-setup` (Secure
+  Boot off: it does nothing); tester's home again (`cp -r /etc/skel/.`,
+  mode 711, `.config/autostart/mambabase.desktop` a link to
+  `/usr/share/mambabase/mambabase-autostart.desktop`, which the image
+  doesn't have, so it dangles; owner `tester:users`); snapper:
+  `/etc/snapper/configs/root` from the template (the three keys it sets
+  already have those values there), mode 640, `SNAPPER_CONFIGS="root"`,
+  `/.snapshots` 750, `snapper-cleanup.timer` enabled, snapshot 1 "after
+  installation" (`important=yes`), `update-grub`.
+- umount: the script unmounts, checks nothing of the target is mounted in
+  any mount namespace, closes the volume and prints
+  `BKO-OPENMAMBA-INSTALL-OK`.
+
+**BackShot1's additions** (after snapshot 1, so the snapshot is the
+installer's system):
+
+- `/root/.ssh/authorized_keys` from `KEYS_DIR`.
+- `# BackShot1` and `PermitRootLogin prohibit-password` at the top of
+  `/etc/ssh/sshd_config` (no `Include` there: the script checks; bs1-adopt
+  then sees its mark and leaves it).
+- The fixed host key `ssh_host_ed25519_key{,.pub}`; the other host keys are
+  made by `sshdgenkeys.service` at the first boot.
+- ufw is on in the image (input policy DROP; mDNS allowed by
+  `before.rules`): the rule `ufw allow 22/tcp` writes is put in
+  `/etc/ufw/user.rules` and `user6.rules` (its `### tuple ###` line and
+  its `-A ufw-user-input` line), without running ufw.
+- `sshd.socket`, `avahi-daemon` and `NetworkManager` stay enabled, as the
+  image has them (the script checks).
+
+The stock install, so: two prompts at every boot (GRUB's on the serial or
+EFI console, then Plymouth's on the screen), no BackShot1 hook. bs1-adopt
+records family A (`generator=dracut`, no volume, no `own`, GRUB's reason:
+"/boot is inside LUKS (GRUB_ENABLE_CRYPTODISK=y in /etc/default/grub)"),
+and `bs1-verify --unlock` says `UNLOCK=attended`.
+
+**Where the script differs from the installer:**
+
+- dracut runs with `--kver`, because the running kernel is the stick's.
+- os-prober is a no-op from `grub-mkconfig` through
+  openmamba-postinstall's `update-grub` (a script bind-mounted over the
+  target's `/usr/bin/os-prober`, unmounted after): the image's
+  `GRUB_DISABLE_OS_PROBER=false` would list the rescue stick's and the
+  backup drive's systems. The installed system's own later `update-grub`
+  runs os-prober as stock.
+- Before `grub-install`, NVRAM entries labelled exactly `openmamba` or
+  naming one of the erased disk's old partitions are deleted.
+- The mount module's `chcon --reference` on each mount point is skipped
+  (no SELinux: the image's config says disabled; the module ignores its
+  failure anyway).
+- Parts of the live session are stood in for: no GeoIP (the time zone is
+  locale.conf's default, Europe/London), the live session's LANG
+  (en_US.UTF-8; see Unverified), the keyboard model pc105 (the keyboard
+  page's default).
+- The sfdisk commands are one script (kpmcore runs one per partition).
+- The passphrase goes to cryptsetup as `--key-file=-` (kpmcore writes it
+  with a newline to an interactive prompt: the same key).
+
+## Rehearsal (QEMU, on a KVM host)
+
+`testvm/realworld/openmamba-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR
+[PORT]` (PORT 3027; disk serial `BKOMAMBATEST`, 40 GiB NVMe; host name
+`mambatest`; a fake `mybig512`, USB, 12 GiB XFS; OVMF's Secure Boot build
+with an empty store; 8 GiB of RAM), under `cmp-run.sh --reserve 8 12`
+with `WEAR_TAG=openmamba:rehearse`, WORK_DIR in `/mnt/bko-ram/openmamba-wt`
+and `DISK_DIR=/bkoscratch/openmamba-wt`. Three boots: the rescue (the
+install and its teardown), `mamba` (the disk and the drive, the passphrase
+typed at GRUB by console-boot.py on the serial console and at the
+initramfs by `type-luks-passphrase.py` through QEMU's monitor once GRUB has
+printed "Slot 0 opened"; the layout and every file above checked;
+bs1-adopt twice), `mamba-nodrive` (the disk alone; `UNLOCK=attended`).
+
 ## Unverified (each is checked against the ISO or the rehearsal)
 
-1. The Calamares version and openmamba's patches to it.
-2. luksbootkeyfile's keyfile path (`/crypto_keyfile.bin`?) and how it gets
-   into the initramfs (dracutlukscfg's `install_items`?), and the crypttab
-   line (`crypttabOptions: luks`).
-3. Whether `GRUB_ENABLE_CRYPTODISK=y` is written by grubcfg, and the PBKDF
-   Calamares asks of cryptsetup for LUKS1 (pbkdf2, which GRUB opens).
-4. The initramfs file name and whether a kernel-install or dnf hook rebuilds
-   it on kernel updates.
-5. Whether the ESP is mounted at `/boot/efi` with `/boot` on the root (yes by
-   `partition.conf`; *check* the fstab the module writes).
-6. The swap file's size and how it is set up (`btrfsSwapSubvol`).
-7. grub-btrfs: whether `grub-btrfsd` runs, and what its menu entries name.
-8. SELinux: the live boot passes `selinux=0`; *check* the installed state.
-9. That XFS and LUKS2 are not offered (read from `partition.conf`;
-   availableFileSystemTypes has no xfs, luksGeneration is luks1).
+Resolved by reading the ISO (2026-12-15):
+
+1. Calamares 3.4.3, kpmcore 26.08.3; the Python modules are upstream's but
+   one line of displaymanager (above). The C++ modules are not compared
+   with openmamba's package (its source wasn't read); the script checks
+   kpmcore's luks1 strings, and the rehearsal checks the layout.
+2. The key file is `/crypto_keyfile.bin` (luksbootkeyfile), put in the
+   initramfs by dracutlukscfg's `install_items`; crypttab says `none`
+   (fstab module, above), so the key file opens nothing at boot.
+3. grubcfg writes `GRUB_ENABLE_CRYPTODISK=y` (the root is LUKS); LUKS1 is
+   always pbkdf2 (kpmcore passes no `--pbkdf`), which GRUB opens.
+4. `/boot/initramfs-K.img`; the kernel package's `%posttrans` rebuilds it
+   and runs `update-grub` (no kernel-install).
+5. The ESP at `/boot/efi`, `/boot` on the root (the fstab above).
+6. The swap file: 512 MiB in `@swap` at `/swap/swapfile` (the fstab
+   module's create_swapfile).
+8. SELinux is disabled in the image's `/etc/selinux/config`.
+9. No XFS (availableFileSystemTypes btrfs, ext4, f2fs, nilfs2), LUKS1 only.
+
+Still open:
+
+7. grub-btrfs: `grub-btrfsd.service` is enabled (with openmamba's drop-in,
+   `ConditionPathIsDirectory=/.snapshots` and a menu refresh at start);
+   what its submenu names, and whether `41_snapshots-btrfs` runs cleanly in
+   the installer's chroot, the rehearsal shows.
+10. Whether pkexec passes the live session's `LANG` to Calamares (the
+    launcher's `pkexec env ...` names only DISPLAY, XAUTHORITY and XDG
+    variables). The script assumes it does (`en_US.UTF-8`); if not,
+    grub-mkconfig's `00_header` writes no `set lang=en_US` line into
+    `grub.cfg` (the rehearsal's facts show which one the script made).
+11. Whether the typed second prompt is reliable in QEMU (Plymouth's prompt
+    on the screen, keys through the monitor).
 
 ## Next
 
-The QEMU rehearsal of the bootstrap (`testvm/realworld/openmamba-bootstrap.sh`
-and its `-qemu.sh`), replaying the exec sequence above as kaos-bootstrap.sh
-does for KaOS, on a host from `testvm/pick-host` under `cmp-run.sh --reserve`
-in `/mnt/bko-ram`, from `~/backotter-work/openmamba-wt`.
+Rehearse in QEMU (above), on a host from `testvm/pick-host --reserve 8 12`,
+from `~/backotter-work/openmamba-wt`. Then bko-holt's `SUPPORTED` row and
+restore work ("What bko-holt needs"), and the BackShot1 row `bs-openmamba`
+in `bs1-all/rows.json` (lane g3, attended, two prompts per typed boot),
+which waits for this branch's merge.

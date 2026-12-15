@@ -334,10 +334,6 @@ echo "  obarun-bootstrap.sh: exit $rc after $((SECONDS - t0)) s (bootstrap.log)"
 grep -E '^(== |obinstall-cli took|kernel |/boot/initramfs|sshd -T|66 status sshd|disk driver |obarun-bootstrap: )' "$W/bootstrap.log" | tail -n 40 || true
 tail -n 3 "$W/bootstrap.log"
 check "obarun-bootstrap.sh ran to the end" grep -qx BKO-OBARUN-INSTALL-OK "$W/bootstrap.log"
-# The image check's list of the disk's drivers (from the stick's sysfs),
-# which every image had to hold: on virtio, virtio_blk among them.
-[[ $TARGET_BUS != virtio ]] ||
-    check "the images were checked for the virtio disk's driver (virtio_blk)" grep -qE '^kernel .*; disk drivers (.* )?virtio_blk( |$)' "$W/bootstrap.log"
 check "the passphrase is in neither log" sh -c "! grep -qaF -f '$PASS' '$W/bootstrap.log' '$W/console-rescue.log'"
 check "nothing of the target is still mounted" on backotter "! findmnt -rn -o SOURCE | grep -qE '$TDEV|/dev/mapper/cryptroot'"
 check "no LUKS mapping is left open" on backotter "! test -e /dev/mapper/cryptroot"
@@ -417,6 +413,16 @@ if ((${#fails[@]} == 0)); then
         check "fstab: / xfs and /boot vfat by UUID (genfstab -U); crypttab has no line" \
             on root 'grep -qE "^UUID=\S+\s+/\s+xfs\s" /etc/fstab && grep -qE "^UUID=\S+\s+/boot\s+vfat\s" /etc/fstab &&
                      ! grep -qvE "^\s*(#|$)" /etc/crypttab'
+        # On virtio, the image must hold virtio_blk.  obarun-bootstrap.sh's
+        # own image check can't ask for it: its list is the drivers whose
+        # module the stick's sysfs names, and the stick's kernel has
+        # virtio_blk built in (no module link: its list is "virtio_pci").
+        # mkinitcpio's autodetect resolves the stick's modaliases against
+        # the target's kernel, where virtio_blk is a module.
+        [[ $TARGET_BUS != virtio ]] ||
+            check "the image has virtio_blk and virtio_pci (or the kernel has them built in)" \
+                on root 'for m in virtio_blk virtio_pci; do lsinitcpio /boot/initramfs-linux.img | grep -qE "(^|/)$m\.ko(\.[a-z0-9]+)?$" ||
+                             grep -qE "(^|/)$m\.ko$" "/usr/lib/modules/$(uname -r)/modules.builtin" || exit 1; done'
         check "mkinitcpio.conf: encrypt just before filesystems, keymap before it; the image has the encrypt hook" \
             on root 'grep -E "^[[:space:]]*HOOKS=" /etc/mkinitcpio.conf | grep -qE "keymap.* encrypt filesystems" &&
                      lsinitcpio /boot/initramfs-linux.img | grep -qE "^(\./)?hooks/encrypt$"'

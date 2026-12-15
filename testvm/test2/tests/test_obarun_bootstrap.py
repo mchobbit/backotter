@@ -593,20 +593,20 @@ class GuestOut(unittest.TestCase):
         self.assertIn("file=$OVMF/OVMF_CODE_4M.secboot.fd", vm)
 
     def test_virtio_drivers_in_the_images(self):
-        # obarun-bootstrap.sh checks every image for the disk's drivers that
-        # the stick's sysfs names (mkinitcpio's autodetect keeps only those);
-        # on virtio the rehearsal wants virtio_blk in that list.
-        self.assertIn('need=$(disk_need "/sys/block/${DISK##*/}/device" "$KM")', TEXT)
-        self.assertIn('lacks=$(initramfs_lacks "$list" "$KM/modules.builtin" dm_crypt xfs $need)', TEXT)
-        self.assertIn('echo "kernel $kver; disk drivers $(paste -sd \' \' - <<<"$need") (and dm_crypt, xfs)"', TEXT)
-        line = re.search(r"grep -qE '(\^kernel [^']*)' \"\$W/bootstrap.log\"", QTEXT).group(1)
-        for good in ("kernel 7.3.8-arch1-1; disk drivers virtio_blk virtio_pci (and dm_crypt, xfs)",
-                     "kernel 7.3.8-arch1-1; disk drivers virtio_pci virtio_blk (and dm_crypt, xfs)"):
-            self.assertTrue(re.search(line, good), good)
-        for bad in ("kernel 7.3.8-arch1-1; disk drivers nvme (and dm_crypt, xfs)",
-                    "kernel 7.3.8-arch1-1; disk drivers virtio_blkx (and dm_crypt, xfs)"):
-            self.assertFalse(re.search(line, bad), bad)
-        self.assertIn("[[ $TARGET_BUS != virtio ]] ||\n    check \"the images were checked for the virtio disk's driver", QTEXT)
+        # mkinitcpio's autodetect keeps the drivers of the devices the stick
+        # sees; obarun-bootstrap.sh's check asks only for those whose module
+        # the stick's sysfs names, and the stick has virtio_blk built in
+        # (guest build 1: "disk drivers virtio_pci").  So the booted guest's
+        # image is checked for both, on virtio only.
+        g = QTEXT[QTEXT.index("        [[ $TARGET_BUS != virtio ]] ||\n            check \"the image has virtio_blk"):]
+        g = g[:g.index("        check \"mkinitcpio.conf")]
+        self.assertIn("for m in virtio_blk virtio_pci; do lsinitcpio /boot/initramfs-linux.img", g)
+        self.assertIn('modules.builtin" || exit 1; done', g)
+        listing = "./usr/lib/modules/7.3.8-arch1-1/kernel/drivers/block/virtio_blk.ko.zst\nhooks/encrypt\n"
+        pat = re.search(r'grep -qE "(\(\^\|/\)\$m[^"]*)"', g).group(1).replace("$m", "virtio_blk").replace("\\\\", "\\")
+        self.assertTrue(re.search(pat, listing, re.M))
+        self.assertFalse(re.search(pat, listing.replace("virtio_blk", "virtio_blkx"), re.M))
+        self.assertNotIn("disk drivers (.* )?virtio_blk", QTEXT)
 
     def test_boots(self):
         # The guest's boot is the disk alone, once; obarun-again is the

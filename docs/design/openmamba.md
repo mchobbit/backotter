@@ -605,7 +605,8 @@ loaders, the host-only initramfs, 30 Samba sockets, bko-holt's load log,
 /tmp and /var/tmp, the swap file's btrfs no-compress flag). Records:
 Cinqcent `/bkoscratch/holttest1d/openmamba2/openmamba/`. cd130531 (a plan
 note for dumps without `dracut_key`) changes no command for this dump.
-The restore output waits on the user's approval.
+**The user approved this restore output on 2026-12-15** (host-only
+dracut to `/boot/initramfs-K.img`, the key file's slot re-added).
 
 ## How the script replays the installer
 

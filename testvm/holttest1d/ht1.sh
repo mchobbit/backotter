@@ -995,6 +995,11 @@ rf_health() {
 # KaOS's dinit makes that directory (its rcboot.sh) with no systemctl there,
 # so run kaos1 compared nothing with nothing ("as the source's ()").  Where
 # neither tells (a PID 1 that is only "init"), systemctl decides.
+# OpenRC shows a supervise-daemon service up as "[ started 00:00:04 (0) ]"
+# (its uptime and restarts; Nitrux 7's dbus, NetworkManager, elogind ...):
+# started, as a plain "[ started ]" (before: "down" on both sides); and a
+# "Stacked Runlevel: NAME" line (Nitrux's async, stacked on default) is no
+# service: its services count in the runlevel it is stacked on.
 BOOTSTATE='if grep -qs "^DISTRO_NAME_NORMAL=.EasyOS" /etc/DISTRO_SPECS; then
     # EasyOS (BusyBox init): /etc/rc.d/rc[.]services starts each executable
     # /etc/init.d script; until it ends (300 s at most), then the daemons of
@@ -1014,7 +1019,7 @@ elif [ -d /run/systemd/system ] && { p=$(cat /proc/1/comm 2>/dev/null); [ "$p" =
 elif command -v rc-status >/dev/null; then
     echo openrc
     i=0; while [ $i -lt 300 ] && { grep -qsxE "openrc|rc" /proc/[0-9]*/comm || rc-status -a 2>/dev/null | grep -q "\[ *starting"; }; do sleep 1; i=$((i + 1)); done; [ $i = 0 ] || echo "bootstate: waited ${i} s for openrc" >&2
-    { rc-status -a | awk "/^Runlevel: / {lv=\$2; next} /^Dynamic Runlevel: / {lv=\$3; next} (lv == \"sysinit\" || lv == \"boot\" || lv == \"default\" || lv == \"needed/wanted\") && !/\\[ *started *\\]/ {print \"down \" \$1}"
+    { rc-status -a | awk "/^Runlevel: / {lv=\$2; next} /^Dynamic Runlevel: / {lv=\$3; next} /^Stacked Runlevel: / {next} (lv == \"sysinit\" || lv == \"boot\" || lv == \"default\" || lv == \"needed/wanted\") && !/\\[ *started( [^]]*)?\\]/ {print \"down \" \$1}"
       rc-status --crashed | sed "s/^/crashed /"; } | sort
 elif command -v dinitctl >/dev/null; then
     echo dinit

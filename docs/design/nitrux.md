@@ -1119,3 +1119,245 @@ disk (mode `offline`), and a plain (unencrypted) install.
 Results: `testvm/holt-warm test osnitrux` (chopin, Rust 1.94.1), every
 target green: the library's 1771 tests, golden_plans, plan_json,
 redact_dumps, readme and the rest.
+
+## HoltTest (N4)
+
+HoltTest1 (`ht1.sh`) of a Nitrux 7 guest, run by hand from the -wt copy,
+with its fsmeta/judge comparison, for the user's approval. Prepared
+2026-12-15. Nothing is run by the session that wrote this: the user runs
+the commands below. The NUTS rescue-entry check of Decision 3 (the rollback
+dump in `/home/.nuts/xfs` still restores) isn't part of this run and is
+still open.
+
+### What was added
+
+- **`testvm/make-nitrux.sh NAME ISO TEST_IMG OUT_DIR`** builds the guest
+  `nitrux7`. It runs the rehearsal (`realworld/nitrux-bootstrap-qemu.sh`,
+  the whole N2 cycle: install from the rescue stick, first boot, bs1-adopt
+  twice, the drive-less boot, PASS). As with deepin25, the guest is the
+  NVMe disk as that last boot left it, so it is the system BackShot1 backs
+  up on a testbed. OUT_DIR gets:
+  - `nitrux7.qcow2`, the 40 GiB NVMe disk, serial BKONXTEST. A qcow2
+    snapshot `fresh-install` is taken after the check boot.
+  - `console-passphrase`, the rehearsal's LUKS passphrase. GRUB asks for
+    it, and `ht1.sh`/`console-boot.py` type it.
+  - `uefi-vars.fd`, the rehearsal's OVMF store with grub-install's entry
+    `Nitrux`. There is no EFI/BOOT fallback, so the disk boots only this
+    way, as on a testbed.
+  - `vm-run-options`: `--uefi --no-secure-boot --guest-vars uefi-vars.fd
+    --disk-bus nvme --disk-serials BKONXTEST --memory 4096`.
+  - `id_ed25519` (root's key) and the logs and records.
+
+  It then does one check boot the way `ht1.sh` boots the guest
+  (`--snapshot`, the passphrase typed at GRUB) and writes
+  `check-boot.txt`. It notes whether efivarfs is mounted at boot:
+  `ht1.sh`'s NVBOOT runs efibootmgr without mounting it, so without it
+  that check compares nothing. The boot must show:
+  - BootCurrent on the `Nitrux` HD() entry;
+  - OpenRC in the default runlevel;
+  - the overlay `/` over the XFS NX_ROOT, f2fs NX_HOME and NX_VAR_LIB, the
+    ESP and swap;
+  - all four crypttab volumes open;
+  - scp working;
+  - GRUB asking for the passphrase once;
+  - every tool `ht1.sh`'s checks run.
+
+  The check boot also records root's login shell and
+  `compare/boot-state.sh`'s view (`check-bootstate.txt`). **`lsattr.txt`**
+  holds `lsattr -R -a` over `/home`, `/var/lib` (f2fs) and
+  `/media/root-ro` (XFS): every entry with a flag other than `e`, and a
+  summary per tree (entries, flagged entries, entries with `c`). This is
+  the f2fs `+c` check that "Restore output" above asks for; a `c` there
+  is also echoed into `check-boot.txt` as a note.
+- **`testvm/vm-mount`** had a real break: Nitrux's fstab names `/`,
+  `/home` and `/var/lib` by Calamares' `/dev/mapper/luks-UUID`, which are
+  the guest's names, not the host's. Only `/` was mounted (by the root
+  fallback). `/home` and `/var/lib` were skipped with a message, so
+  `ht1.sh`'s backup, its fsmeta records and the restored side's mount
+  would all have missed them. The fix applies only on `ID=nitrux`. A
+  `/dev/mapper/NAME` is taken as the volume `--key` opened for the
+  guest's crypttab line NAME, whose source is resolved among the image's
+  partitions. vm-mount then requires `/home`, `/var/lib` and `/boot/efi`
+  to be mounted (as for deepin) and prints a Nitrux line. NX_ROOT is at
+  `/` as it is on disk, which is what bko-holt's dump backs up as `/`
+  (`/media/root-ro` on the running system).
+- **`ht1.sh`'s BOOTSTATE** on OpenRC had two bugs that are fixed for every
+  OpenRC guest:
+  - A supervise-daemon service shows `[  started 00:00:27 (0) ]` (uptime,
+    restarts). That did not match `\[ *started *\]`, so it printed as
+    "down" on both sides. Nitrux 7 runs most of its services that way
+    (dbus, NetworkManager, elogind, greetd, agetty...), and those lines
+    hid any real failure among them.
+  - A `Stacked Runlevel: async` line was read as a service ("down
+    Stacked"). It is now skipped; its services count in the runlevel they
+    are stacked on.
+
+  Neither change alters a guest whose services all show a plain
+  `[ started ]`. Elsewhere, a supervised service that was "down" on both
+  sides now shows as started.
+- Tests: `testvm/test2/tests/test_nitrux_ht1.py` covers vm-mount's Nitrux
+  branch over stubs (the mapped volumes; another ID as before; a volume
+  not opened fails; a mapping name not in crypttab), BOOTSTATE on
+  Nitrux's rc-status, and the lsattr filter. `test_deepin_tree.py`'s
+  wiring test now stubs `guest_file`.
+
+**Harness re-key.** `vm-mount` and `ht1.sh` are inputs of the holt spec's
+`harness` (testvm/test2/holt/spec.json). When this branch merges, every
+linux HoltTest cell is re-keyed and is due again. That is the main
+machine's call at merge time.
+
+### Room
+
+The guest holds about 7.6 GB: / 6.9G, /home 431M, /var/lib 313M (run 7).
+
+- **Build:** `--reserve 9 10`, the rehearsal's own figure. Its work dir
+  (the stick's copy, the fake mybig512 with the 2.8 GB ISO) is in TMPDIR
+  in the RAM disk. The install VM has 8 GiB. The NVMe disk (about 9 GiB
+  written, incompressible LUKS data) goes to OUT_DIR on /bkoscratch.
+  Takes about 25-30 minutes.
+- **HoltTest:** `--reserve 15 5`. The run's dir R is in the RAM disk and
+  holds:
+  - the rustic-bko repo, about 3.5-4 GB;
+  - the restored `dst-0.qcow2`, about 8-8.5 GB of LUKS data that doesn't
+    compress;
+  - the source's and the rescuer's overlays, under 1 GB;
+  - the records.
+
+  Memory: the guest's QEMU is 4 GiB plus overhead, the rescuer's 3 GiB
+  (not at the same time), and the host's cryptsetup opens take 1 GiB of
+  argon2id each, briefly. Only the big hosts fit this with
+  `--needs rescuer-uefi --needs debs` (chopin, cinqcent on 2026-12-15).
+  `HT_RAM=0` under `cmp-run.sh --reserve 0 5` puts R on /bkoscratch
+  instead, for any host with about 25 GB free there.
+  For the main machine's `ram-sizes.tsv` row, measure the run (pep1's
+  formula: ceil(1.10 x peak + 0.25)).
+
+### Commands, in order
+
+From Bigfoot, in `~/git/backotter-os-nitrux` at this branch's head (clean).
+One host does all of it, because the guest dir is local to it.
+
+```
+# 1. A host with room for the run (and so for the build); check the port is free there.
+H=$(testvm/pick-host --reserve 15 5 --needs rescuer-uefi --needs debs) && echo "$H"
+ssh "$H" 'ss -ltn | grep -E ":2698\b" || echo port-free; ls -d /bkoscratch/holttest1d/nx1 2>/dev/null'
+
+# 2. The inputs, from czerny (through Bigfoot: the hosts needn't reach each other).
+ssh "$H" 'mkdir -p /bkoscratch/nitrux-wt/inputs /bkoscratch/nitrux-wt/vms'
+scp -3 m@czerny.local:/bkoscratch/rebuild-inputs/nitrux7/nitrux-contemporary-cachy-mesa-5dbf2755-amd64.iso \
+    m@czerny.local:/bkoscratch/rebuild-inputs/nitrux-rescue/rescue-test.img "$H":/bkoscratch/nitrux-wt/inputs/
+
+# 3. The -wt copy.
+rsync -a --delete --exclude .git --exclude target ./ "$H":backotter-work/nitrux-wt/
+
+# 4. bko-holt from the -wt copy (a few minutes).
+ssh "$H" 'mkdir -p /mnt/bko-ram/nitrux-holt && cd ~/backotter-work && WEAR_TAG=ht1:nx1:build-linux ./cmp-run.sh --reserve 3 4 env TMPDIR=/mnt/bko-ram/nitrux-holt HOLT_SRC=$HOME/backotter-work/nitrux-wt/holt HOLT_OUT=/bkoscratch/nitrux-wt/holt-bin HOLT_LOGS=/bkoscratch/nitrux-wt/holt-logs ~/backotter-work/nitrux-wt/testvm/holttest1d/build-holt.sh linux; rm -rf /mnt/bko-ram/nitrux-holt'
+
+# 5. The guest (25-30 min); wait for "Done:" in the log.
+ssh "$H" 'cd ~/backotter-work && WEAR_TAG=nitrux:guest setsid -f ./cmp-run.sh --reserve 9 10 env TMPDIR=/mnt/bko-ram ~/backotter-work/nitrux-wt/testvm/make-nitrux.sh nitrux7 /bkoscratch/nitrux-wt/inputs/nitrux-contemporary-cachy-mesa-5dbf2755-amd64.iso /bkoscratch/nitrux-wt/inputs/rescue-test.img /bkoscratch/nitrux-wt/vms/nitrux7 >/bkoscratch/nitrux-wt/make-nitrux.log 2>&1 </dev/null'
+ssh "$H" 'tail -n 25 /bkoscratch/nitrux-wt/make-nitrux.log'
+ssh "$H" 'cat /bkoscratch/nitrux-wt/vms/nitrux7/check-boot.txt | grep -E "^(ok|FAIL|note)"; grep -E "^summary" /bkoscratch/nitrux-wt/vms/nitrux7/lsattr.txt'
+
+# 6. HoltTest1, run nx1 (about an hour).
+ssh "$H" 'test -e ~/backotter-work/vms/nitrux7 || ln -sn /bkoscratch/nitrux-wt/vms/nitrux7 ~/backotter-work/vms/nitrux7; cd ~/backotter-work && WEAR_TAG=ht1:nx1:nitrux7 HT_PORT=2698 HT_HOLT_BIN=/bkoscratch/nitrux-wt/holt-bin setsid -f ./cmp-run.sh --reserve 15 5 sudo -E ~/backotter-work/nitrux-wt/testvm/holttest1d/ht1.sh nitrux7 nx1 >/bkoscratch/nitrux-wt/ht1-nx1.log 2>&1 </dev/null'
+ssh "$H" 'tail -n 5 /bkoscratch/nitrux-wt/ht1-nx1.log'
+```
+
+- **Step 1.** If no big host is free, use `pick-host --reserve 0 5
+  --needs rescuer-uefi --needs debs` and add `HT_RAM=0` to step 6's
+  environment, with `--reserve 0 5`. The build (step 5) still needs its
+  `--reserve 9 10`.
+- **Ports.** 2698 is the by-hand port no doc uses (2690-2697 are taken
+  in other OS docs). A run with `RUN=debug` also takes 2699.
+- **Step 4.** build-holt.sh puts the binary at `HOLT_OUT/bko-holt`, which
+  `HT_HOLT_BIN=DIR` takes for linux (ht1-lib.sh's `ht_holt_pick`).
+  `HT_HOLT=/bkoscratch/nitrux-wt/holt-bin/bko-holt` is the same file
+  (Peppermint's pep1 used it).
+- **A failed guest build** leaves `OUT_DIR/failed-<time>/` and
+  `internal.qcow2`. Move both away before building again.
+- **Afterwards,** remove the `vms/nitrux7` link unless the main machine
+  takes the guest, and `/bkoscratch/nitrux-wt` on `$H` once it is
+  approved. A by-hand run writes a HoltTest1 row (rule test1) to that
+  host's ledger. No cell reads it.
+
+### What to look at
+
+The records are in `/bkoscratch/holttest1d/nx1/nitrux7/` on `$H`:
+- `report.txt`: every phase ok.
+- `logs/fsjudge.txt`: `judge.py fs` over fsmeta's records.
+- `logs/judge.txt`: the dumps.
+- `logs/fsmeta-compare.txt`: the raw comparison.
+- `dumps/`, and `logs/backup-mount.log` (vm-mount's Nitrux line must be
+  there, with no "skipping /home" or "skipping /var/lib").
+
+To run the judges again:
+
+```
+K=/bkoscratch/holttest1d/nx1/nitrux7
+python3 testvm/holttest1d/judge.py fs testvm/compare/fsmeta.py $K/src-meta.json.zst $K/dst-meta.json.zst
+python3 testvm/holttest1d/judge.py $K/dumps/src.json $K/dumps/dst.json
+```
+
+**What a pass should look like:**
+
+- **fsjudge:** no DIFF. The only `boot stage` line is
+  `^var/log/bko-holt(/|$)` (load's log). Nitrux's boot stage regenerates
+  nothing: no initramfs, no grub-mkconfig, no grub-install. A `boot
+  stage` line for `boot/`, `boot/grub`, the ESP's `EFI/` or
+  `var/lib/initramfs-tools` would be unexpected, even though BOOT_STAGE
+  excuses it, and must be explained.
+  - The tree compared is NX_ROOT at `/`, `/home`, `/var/lib` and the ESP.
+    `/home` and `/var/lib` were missing before the vm-mount fix.
+  - Inode flags are compared. A file that lsattr.txt shows with `c` would
+    come back without it (see "Restore output"): a DIFF on its flags, and
+    a warning in `logs/restore.log`. That is the archiver change to ask
+    the user about, not a judge rule.
+- **judge (dumps):** like pep1's. The LUKS containers are new (same UUID,
+  the passphrase and `/crypto_keyfile.bin` slots, the source's argon2id
+  costs). Their headers aren't kept, as in BackShot1 (only sysupdate and
+  deepin keep them), and bko-holt's header note says so. Nothing else
+  may differ.
+- **The restored boot:** same as the source's:
+  - GRUB asks once, and `console-boot.py` types the passphrase.
+  - The initramfs opens `/` and swap by the key file, and OpenRC's
+    dmcrypt opens `/home` and `/var/lib`.
+  - NVBOOT boots the same `Nitrux` entry from the source's store copy.
+    load ran with `--no-nvram`; the restored ESP keeps the source's
+    PARTUUID.
+  - `bootstate same`, with OpenRC's services now read as started, including
+    supervised ones.
+  - The keyfiles check passes for all four crypttab lines.
+  - HEALTH passes: findmnt `--verify`, fstab's mounts, swap, crypttab
+    open, `/var/log/bko-holt/load.log`.
+
+**Known weak spots:**
+
+- The serial "Please unlock disk" check is vacuous: Nitrux's kernel line
+  has no serial console, so the initramfs never prints there.
+- console-boot.py presses Enter after 30 s of quiet (up to 3 times) while
+  GRUB derives its key. An Enter at GRUB's prompt after a wrong derivation
+  would be a second try, which the logs would show as a second "Enter
+  passphrase".
+- `ht1.sh`'s guest wait is 600 s against GRUB's 141-146 s in run 7.
+- `check-boot.txt` records root's login shell. If it isn't a POSIX sh or
+  bash (the tester's is zsh), `ht1.sh`'s ssh snippets could misbehave, and
+  the first run will show it.
+
+### What only the main machine can do
+
+An OS branch publishes and registers nothing. As for Peppermint
+(docs/design/peppermint.md):
+
+- `vm-store publish nitrux7` through Chopin.
+- `testvm/rebuild-one.sh`'s recipe (`make-nitrux.sh nitrux7 ISO IMG W`,
+  reserve 9 10).
+- `testvm/test2/classes.json` (the holt family, the UEFI list).
+- `testvm/test2/holt/spec.json`, an entry with kind linux, firmware uefi,
+  harness `nvboot-efivars.sh` and `console-boot.py`.
+- `testvm/test2/guest/spec.json`.
+- `testvm/test2/estimates.tsv`.
+- `testvm/holttest1d/ram-sizes.tsv`, a row of D 15 and M 5 until measured.
+- The holttest1d README row.
+- `testvm/test2/batches/holttest1all.batch`.
+- `testvm/test2/holds.json`, until its corpus dump is added.
+- `testvm/janitor-rules.tsv` for `/bkoscratch/nitrux-wt`.

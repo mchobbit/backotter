@@ -3,7 +3,6 @@
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 use bko_holt::load::jsonout;
-use bko_holt::sys::Sys;
 use std::io::Write;
 use std::process::ExitCode;
 
@@ -356,91 +355,31 @@ fn dump(args: &[String]) -> ExitCode {
             }
         }
     }
-    if keyboard_desktop && !disks.is_empty() {
-        // The systems --disk describes get no keyboard section.
-        eprintln!("bko-holt dump: --keyboard-desktop doesn't go with --disk\n\n{DUMP_USAGE}");
-        return ExitCode::from(2);
-    }
-    let sys = match sysroot {
-        Some(d) => {
-            if !std::path::Path::new(&d).is_dir() {
-                eprintln!("bko-holt dump: --sysroot {d}: not a directory");
-                return ExitCode::from(2);
+    let req = bko_holt::DumpRequest {
+        compact,
+        sysroot,
+        disks,
+        only,
+        exclude,
+        luks,
+        keyboard_desktop,
+    };
+    // The whole dump but the parsing above and the write below
+    // (bko_holt::dump_layout, which bko-backup runs in-process too).
+    let text = match bko_holt::dump_layout(&req) {
+        Ok(t) => t,
+        Err(e) => {
+            if e.usage {
+                eprintln!("bko-holt dump: {}\n\n{DUMP_USAGE}", e.message);
+            } else {
+                eprintln!("bko-holt dump: {}", e.message);
             }
-            Sys::sysroot(d, bko_holt::sys::euid() == 0)
-        }
-        // Chrooted into a system `bko-holt source open` mounted (the
-        // stick's dump), the dump reads from the disks what the stick's own
-        // boot would show; on the running system this is None.
-        None => {
-            let source = bko_holt::source::chrooted_source();
-            if source.is_some() {
-                if let Err(e) = bko_holt::source::enter_source_view() {
-                    eprintln!(
-                        "bko-holt dump: the opened system's own mounts (its /usr, /etc and /opt are layers) can't be made for the dump: {e}"
-                    );
-                    return ExitCode::from(3);
-                }
-            }
-            Sys::host().with_source(source)
-        }
-    }
-    .with_keyboard_desktop(keyboard_desktop);
-    if !disks.is_empty() {
-        for (flag, l) in [("--only-disk", &only), ("--exclude-disk", &exclude)] {
-            if !l.is_empty() {
-                eprintln!("bko-holt dump: {flag} and --disk don't go together\n\n{DUMP_USAGE}");
-                return ExitCode::from(2);
-            }
-        }
-    }
-    // Every form of a disk's name as its kernel name, the exclusions as
-    // what's kept, and a disk the system needs refused (bko_holt::choose_disks).
-    let chosen = match bko_holt::choose_disks(&sys, &only, &exclude) {
-        Ok(o) => o,
-        Err((code, e)) => {
-            eprintln!("bko-holt dump: {e}");
-            if code == 3 {
+            if e.report_hint {
                 eprint!("{}", report_hint());
             }
-            return ExitCode::from(code);
+            return ExitCode::from(e.code);
         }
     };
-    if !disks.is_empty() && (!luks.keep.is_empty() || luks.dir.is_some()) {
-        eprintln!(
-            "bko-holt dump: --keep-luks-header and --luks-header-dir don't go with --disk\n\n{DUMP_USAGE}"
-        );
-        return ExitCode::from(2);
-    }
-    let result = if disks.is_empty() {
-        bko_holt::dump_with(&sys, &chosen, &luks)
-    } else {
-        bko_holt::other::offline::report(&sys, &disks, &bko_holt::timestamp())
-    };
-    let report = match result {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("bko-holt dump: {e}");
-            eprint!("{}", report_hint());
-            return ExitCode::from(3);
-        }
-    };
-    let text = if compact {
-        report.compact() + "\n"
-    } else {
-        report.pretty()
-    };
-    // Never a recovery key, whatever a file the dump read held.
-    let text = bko_holt::redact::scrub_recovery_keys(&text);
-    if text.len() as u64 > bko_holt::LAYOUT_MAX {
-        eprintln!(
-            "bko-holt dump: the layout is {} bytes, more than load reads ({}): not written",
-            text.len(),
-            bko_holt::LAYOUT_MAX
-        );
-        eprint!("{}", report_hint());
-        return ExitCode::from(3);
-    }
     let mut out = std::io::stdout().lock();
     if out
         .write_all(text.as_bytes())

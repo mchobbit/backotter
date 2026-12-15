@@ -202,3 +202,280 @@ pub fn dump_with(
         None => Ok(v),
     }
 }
+
+/// What `bko-holt dump` is asked for: its flags, parsed (`dump_layout`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DumpRequest {
+    /// --compact: one line of JSON instead of an indented document.
+    pub compact: bool,
+    /// --sysroot DIR: the tree under DIR instead of this system.
+    pub sysroot: Option<String>,
+    /// --disk DEV...: the system on these disks instead (`other::offline`).
+    pub disks: Vec<String>,
+    /// --only-disk DISK...: as given (`choose_disks` resolves them).
+    pub only: Vec<String>,
+    /// --exclude-disk DISK...: as given.
+    pub exclude: Vec<String>,
+    /// --keep-luks-header and --luks-header-dir.
+    pub luks: luksheader::Options,
+    /// --keyboard-desktop: the users' own desktop layouts too
+    /// (`sys::Sys::with_keyboard_desktop`).
+    pub keyboard_desktop: bool,
+}
+
+/// Why `dump_layout` wrote no layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DumpError {
+    /// `bko-holt dump`'s exit status: 2 for bad arguments, 3 for a system
+    /// it can't dump (or a layout it won't write).
+    pub code: u8,
+    /// Why, without `bko-holt dump`'s "bko-holt dump: " before it.
+    pub message: String,
+    /// A misuse of the flags: `bko-holt dump` prints its usage after.
+    pub usage: bool,
+    /// A failure that may be a bug: `bko-holt dump` says how to report it.
+    pub report_hint: bool,
+}
+
+impl DumpError {
+    fn new(code: u8, message: impl Into<String>, usage: bool, report_hint: bool) -> Self {
+        DumpError {
+            code,
+            message: message.into(),
+            usage,
+            report_hint,
+        }
+    }
+}
+
+/// The whole of `bko-holt dump` but its argument parsing and its write to
+/// standard output: the system to describe (`--sysroot`, this one, or the
+/// installed system `bko-holt source open` mounted when run chrooted into
+/// it), the keyboard flag on it, the disks kept (`choose_disks`), the dump
+/// (`dump_with`, or `other::offline::report` for `--disk`), the JSON text
+/// (indented, or one line and a newline with `compact`), every recovery key
+/// scrubbed out of it, and the `LAYOUT_MAX` check.  Ok: the bytes
+/// `bko-holt dump` writes.
+///
+/// # Errors
+///
+/// As `bko-holt dump` refuses: the exit status, the message, and whether
+/// it prints its usage or how to report a bug after (`DumpError`).
+pub fn dump_layout(req: &DumpRequest) -> Result<String, DumpError> {
+    if req.keyboard_desktop && !req.disks.is_empty() {
+        // The systems --disk describes get no keyboard section.
+        return Err(DumpError::new(
+            2,
+            "--keyboard-desktop doesn't go with --disk",
+            true,
+            false,
+        ));
+    }
+    let sys = match &req.sysroot {
+        Some(d) => {
+            if !std::path::Path::new(d).is_dir() {
+                return Err(DumpError::new(
+                    2,
+                    format!("--sysroot {d}: not a directory"),
+                    false,
+                    false,
+                ));
+            }
+            sys::Sys::sysroot(d.clone(), sys::euid() == 0)
+        }
+        // Chrooted into a system `bko-holt source open` mounted (the
+        // stick's dump), the dump reads from the disks what the stick's own
+        // boot would show; on the running system this is None.
+        None => {
+            let source = source::chrooted_source();
+            if source.is_some() {
+                if let Err(e) = source::enter_source_view() {
+                    return Err(DumpError::new(
+                        3,
+                        format!(
+                            "the opened system's own mounts (its /usr, /etc and /opt are layers) can't be made for the dump: {e}"
+                        ),
+                        false,
+                        false,
+                    ));
+                }
+            }
+            sys::Sys::host().with_source(source)
+        }
+    }
+    .with_keyboard_desktop(req.keyboard_desktop);
+    if !req.disks.is_empty() {
+        for (flag, l) in [("--only-disk", &req.only), ("--exclude-disk", &req.exclude)] {
+            if !l.is_empty() {
+                return Err(DumpError::new(
+                    2,
+                    format!("{flag} and --disk don't go together"),
+                    true,
+                    false,
+                ));
+            }
+        }
+    }
+    // Every form of a disk's name as its kernel name, the exclusions as
+    // what's kept, and a disk the system needs refused (choose_disks).
+    let chosen = choose_disks(&sys, &req.only, &req.exclude)
+        .map_err(|(code, e)| DumpError::new(code, e, false, code == 3))?;
+    if !req.disks.is_empty() && (!req.luks.keep.is_empty() || req.luks.dir.is_some()) {
+        return Err(DumpError::new(
+            2,
+            "--keep-luks-header and --luks-header-dir don't go with --disk",
+            true,
+            false,
+        ));
+    }
+    let report = if req.disks.is_empty() {
+        dump_with(&sys, &chosen, &req.luks)
+    } else {
+        other::offline::report(&sys, &req.disks, &timestamp())
+    }
+    .map_err(|e| DumpError::new(3, e, false, true))?;
+    let text = if req.compact {
+        report.compact() + "\n"
+    } else {
+        report.pretty()
+    };
+    // Never a recovery key, whatever a file the dump read held.  (Unchanged
+    // text comes back borrowed: keep it rather than copy it.)
+    let text = if let std::borrow::Cow::Owned(s) = redact::scrub_recovery_keys(&text) {
+        s
+    } else {
+        text
+    };
+    if text.len() as u64 > LAYOUT_MAX {
+        return Err(DumpError::new(
+            3,
+            format!(
+                "the layout is {} bytes, more than load reads ({}): not written",
+                text.len(),
+                LAYOUT_MAX
+            ),
+            false,
+            true,
+        ));
+    }
+    Ok(text)
+}
+
+#[cfg(test)]
+mod dump_layout_tests {
+    use super::{DumpError, DumpRequest, dump_layout};
+    use crate::testutil::Tree;
+
+    fn err(req: &DumpRequest) -> DumpError {
+        match dump_layout(req) {
+            Ok(_) => panic!("dumped: {req:?}"),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn keyboard_desktop_with_disk_is_bad_usage() {
+        let e = err(&DumpRequest {
+            disks: vec!["vdb".into()],
+            keyboard_desktop: true,
+            ..DumpRequest::default()
+        });
+        assert_eq!(
+            e,
+            DumpError::new(2, "--keyboard-desktop doesn't go with --disk", true, false)
+        );
+    }
+
+    #[test]
+    fn sysroot_not_a_directory() {
+        let e = err(&DumpRequest {
+            sysroot: Some("/no/such/dir".into()),
+            ..DumpRequest::default()
+        });
+        assert_eq!(
+            e,
+            DumpError::new(2, "--sysroot /no/such/dir: not a directory", false, false)
+        );
+    }
+
+    #[test]
+    fn disk_flags_that_dont_go_together() {
+        let t = Tree::new("dl-flags");
+        t.debian13();
+        let root = t.root().to_str().unwrap().to_string();
+        let base = DumpRequest {
+            sysroot: Some(root),
+            disks: vec!["vdb".into()],
+            ..DumpRequest::default()
+        };
+        // --only-disk is named first when both are given, as the CLI did.
+        let e = err(&DumpRequest {
+            only: vec!["vda".into()],
+            exclude: vec!["vdc".into()],
+            ..base.clone()
+        });
+        assert_eq!(
+            e,
+            DumpError::new(2, "--only-disk and --disk don't go together", true, false)
+        );
+        let e = err(&DumpRequest {
+            exclude: vec!["vdc".into()],
+            ..base.clone()
+        });
+        assert_eq!(e.message, "--exclude-disk and --disk don't go together");
+        let mut luks = base.clone();
+        luks.luks.dir = Some("/run/x".into());
+        assert_eq!(
+            err(&luks),
+            DumpError::new(
+                2,
+                "--keep-luks-header and --luks-header-dir don't go with --disk",
+                true,
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn unsupported_system_is_3_with_the_hint() {
+        let t = Tree::new("dl-buster");
+        t.file(
+            "/etc/os-release",
+            "PRETTY_NAME=\"Debian GNU/Linux 10 (buster)\"\nID=debian\nVERSION_ID=\"10\"\n",
+        );
+        let e = err(&DumpRequest {
+            sysroot: Some(t.root().to_str().unwrap().to_string()),
+            ..DumpRequest::default()
+        });
+        assert_eq!((e.code, e.usage, e.report_hint), (3, false, true));
+        assert!(e.message.contains("Debian GNU/Linux 10 (buster)"), "{e:?}");
+    }
+
+    #[test]
+    fn sysroot_dump_is_the_report_text() {
+        let t = Tree::new("dl-sysroot");
+        t.debian13().disk("vda", "254:0", &vec![0u8; 1 << 20], 512);
+        let req = DumpRequest {
+            sysroot: Some(t.root().to_str().unwrap().to_string()),
+            ..DumpRequest::default()
+        };
+        let pretty = dump_layout(&req).unwrap();
+        assert!(pretty.starts_with("{\n  \"format\": \"bko-holt\",\n  \"schema\": 1,\n"));
+        let compact = dump_layout(&DumpRequest {
+            compact: true,
+            ..req.clone()
+        })
+        .unwrap();
+        assert!(compact.ends_with('\n'));
+        assert_eq!(compact.lines().count(), 1);
+        // The same report either way (the timestamp may move between them).
+        let drop_ts = |s: &str| {
+            let mut v = crate::json::parse(s).unwrap();
+            if let crate::json::Value::Obj(m) = &mut v {
+                m.retain(|(k, _)| k != "generated");
+            }
+            v.compact()
+        };
+        assert_eq!(drop_ts(&pretty), drop_ts(&compact));
+    }
+}

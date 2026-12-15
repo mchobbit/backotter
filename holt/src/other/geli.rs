@@ -978,11 +978,13 @@ impl Builder<'_> {
     }
 
     /// After the restore: the restored key files put in for the temporary
-    /// ones, and /var/backups' metadata backup written again for the new
-    /// provider (D5).
+    /// ones, and /var/backups' and /boot's metadata backups written again
+    /// for the new providers (D5), all providers' at once (`backup_script`).
     pub(crate) fn geli_boot(&mut self) -> Vec<Cmd> {
         let t = self.opts.target.clone();
+        let q = crate::load::shell_quote;
         let mut out = Vec::new();
+        let mut backs = Vec::new();
         for p in providers(self.layout) {
             let (Some(dev), Some(m)) = (self.names.dev(&p.src), p.meta.clone()) else {
                 continue;
@@ -1056,20 +1058,27 @@ impl Builder<'_> {
             if !cands.contains(&base) {
                 cands.push(base);
             }
-            // Each word shell-quoted; $n too, when a name needs it (a plain
-            // name's script stays as it was).
-            let q = crate::load::shell_quote;
-            let n = if cands.iter().all(|c| q(c) == *c) {
-                "$n"
-            } else {
-                "\"$n\""
-            };
-            let list = cands.iter().map(|c| q(c)).collect::<Vec<_>>().join(" ");
-            let b = q(&format!("{t}/var/backups"));
-            let (qd, qb) = (q(&dev), q(&format!("{t}/var/backups/{tgt}.eli")));
+            backs.push(Backup {
+                src: p.src.clone(),
+                dev,
+                tgt,
+                cands,
+            });
+        }
+        if !backs.is_empty() {
+            let srcs = backs
+                .iter()
+                .map(|b| b.src.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let one = backs.len() == 1;
             out.push(
-                Cmd::new(&["sh", "-c", &format!("f=; for n in {list}; do [ ! -f {b}/{n}.eli ] || f=1; done; [ -z \"$f\" ] || {{ (umask 077; geli backup {qd} {qb}) && for n in {list}; do [ {n} = {} ] || rm -f {b}/{n}.eli; done; }}", q(&tgt))])
-                    .why(format!("{}: /var/backups' GELI metadata backup, written again for the new provider (the restored one is the old provider's)", p.src)),
+                Cmd::new(&["sh", "-c", &format!("b={}; {}", q(&format!("{t}/var/backups")), backup_script(&backs))])
+                    .why(if one {
+                        format!("{srcs}: /var/backups' GELI metadata backup, written again for the new provider (the restored one is the old provider's)")
+                    } else {
+                        format!("{srcs}: /var/backups' GELI metadata backups, written again for the new providers (the restored ones are the old providers'), every one before any old name goes")
+                    }),
             );
             // The same for /boot's (geli.md load step 5): bsdinstall's
             // boot-pool layout makes its provider with `geli init -B
@@ -1078,12 +1087,72 @@ impl Builder<'_> {
             // stays in the target; never one outside it (the rescuer's).
             let qt = q(&t);
             out.push(
-                Cmd::new(&["sh", "-c", &format!("b=$(realpath {bt} 2>/dev/null) || exit 0; case $b in {qt}/*) ;; *) echo \"/boot leads outside the target ($b): its GELI metadata backups are left as they are\" >&2; exit 0 ;; esac; f=; for n in {list}; do [ ! -f \"$b\"/{n}.eli ] || f=1; done; [ -z \"$f\" ] || {{ (umask 077; geli backup {qd} \"$b\"/{qtg}.eli) && for n in {list}; do [ {n} = {qtg} ] || rm -f \"$b\"/{n}.eli; done; }}", bt = q(&format!("{t}/boot")), qtg = q(&tgt))])
-                    .why(format!("{}: /boot's GELI metadata backup (geli init -B, the boot-pool layout's), written again for the new provider (the restored one is the old provider's)", p.src)),
+                Cmd::new(&["sh", "-c", &format!("b=$(realpath {bt} 2>/dev/null) || exit 0; case $b in {qt}/*) ;; *) echo \"/boot leads outside the target ($b): its GELI metadata backups are left as they are\" >&2; exit 0 ;; esac; {}", backup_script(&backs), bt = q(&format!("{t}/boot")))])
+                    .why(if one {
+                        format!("{srcs}: /boot's GELI metadata backup (geli init -B, the boot-pool layout's), written again for the new provider (the restored one is the old provider's)")
+                    } else {
+                        format!("{srcs}: /boot's GELI metadata backups (geli init -B, the boot-pool layout's), written again for the new providers (the restored ones are the old providers'), every one before any old name goes")
+                    }),
             );
         }
         out
     }
+}
+
+/// One provider's metadata backup, to be written again (`geli_boot`): the
+/// new provider's device, the backup's name for it (`geli init -B`'s
+/// default, the device's), and the names the source's backup may have.
+struct Backup {
+    src: String,
+    dev: String,
+    tgt: String,
+    cands: Vec<String>,
+}
+
+/// The script that writes the backups again in the directory `$b`: first
+/// which providers had one there, all of them before anything is written;
+/// then each one's new backup; then each written one's old names removed,
+/// never a name some provider's backup was just written under.  One
+/// provider's new name can be another's old one (a mirror restored with
+/// its disks' names shifted or swapped): pool by pool, a later provider
+/// took an earlier one's new backup for its own, and removed it.  A
+/// provider whose backup fails keeps its old names; the script then fails.
+fn backup_script(bs: &[Backup]) -> String {
+    let q = crate::load::shell_quote;
+    let lists: Vec<(String, &str)> = bs
+        .iter()
+        .map(|b| {
+            // Each word shell-quoted; $n too, when a name needs it.
+            let n = if b.cands.iter().all(|c| q(c) == *c) {
+                "$n"
+            } else {
+                "\"$n\""
+            };
+            (
+                b.cands.iter().map(|c| q(c)).collect::<Vec<_>>().join(" "),
+                n,
+            )
+        })
+        .collect();
+    let mut s = String::new();
+    for (i, (list, n)) in lists.iter().enumerate() {
+        s += &format!("f{i}=; for n in {list}; do [ ! -f \"$b\"/{n}.eli ] || f{i}=1; done; ");
+    }
+    s += "w=/; e=0; ";
+    for (i, b) in bs.iter().enumerate() {
+        let tg = q(&b.tgt);
+        s += &format!(
+            "[ -z \"$f{i}\" ] || {{ (umask 077; geli backup {} \"$b\"/{tg}.eli) && w=\"$w\"{tg}/ || {{ e=1; f{i}=; }}; }}; ",
+            q(&b.dev)
+        );
+    }
+    for (i, (list, n)) in lists.iter().enumerate() {
+        s += &format!(
+            "[ -z \"$f{i}\" ] || for n in {list}; do case $w in *\"/$n/\"*) ;; *) rm -f \"$b\"/{n}.eli ;; esac; done; "
+        );
+    }
+    s += "exit $e";
+    s
 }
 
 #[cfg(test)]
@@ -2019,11 +2088,14 @@ mod tests {
         let bk = bt.iter().find(|x| x.contains("geli backup")).unwrap();
         assert!(
             bk.contains(
-                "for n in vtbd0p3; do [ ! -f /mnt/bko-target/var/backups/$n.eli ] || f=1; done"
+                "b=/mnt/bko-target/var/backups; f0=; for n in vtbd0p3; do [ ! -f \"$b\"/$n.eli ] || f0=1; done"
             ),
             "{bk}"
         );
-        assert!(bk.contains("geli backup /dev/vtbd1p3 /mnt/bko-target/var/backups/vtbd1p3.eli) && for n in vtbd0p3; do [ $n = vtbd1p3 ] || rm -f"), "{bk}");
+        assert!(
+            bk.contains("geli backup /dev/vtbd1p3 \"$b\"/vtbd1p3.eli) && w=\"$w\"vtbd1p3/"),
+            "{bk}"
+        );
         assert!(!bt.iter().any(|x| x.contains("setkey")));
     }
 
@@ -2560,6 +2632,106 @@ mod tests {
         assert!(String::from_utf8_lossy(&o.stderr).contains("/boot leads outside the target"), "{o:?}");
         assert_eq!(std::fs::read_to_string(outside.join("vtbd0p3.eli")).unwrap(), "rescuer's");
         assert!(!outside.join("vtbd1p3.eli").exists());
+    }
+
+    /// A mirror's backups, written again together: one provider's new
+    /// name another's old one (names shifted by the rescuer's disk, or
+    /// swapped), each provider still ends with its own fresh backup and
+    /// no old one is left; a provider with none on the source gets none;
+    /// one whose backup fails keeps its old one, and the script fails.
+    #[test]
+    fn a_mirrors_backups_survive_shifted_and_swapped_names() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = crate::testutil::TempDir::new("geli-mirror-backup");
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // A geli that writes its device into the backup, failing for /dev/bad.
+        std::fs::write(
+            bin.join("geli"),
+            "#!/bin/sh\n[ \"$2\" != /dev/bad ] || exit 1\necho \"$2\" >\"$3\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(bin.join("geli"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let bk = |src: &str, dev: &str| Backup {
+            src: src.into(),
+            dev: format!("/dev/{dev}"),
+            tgt: dev.into(),
+            cands: vec![src.into()],
+        };
+        let run = |name: &str, bs: &[Backup], have: &[&str]| {
+            let d = tmp.path().join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            // As geli init -B leaves them (a backup written over one
+            // keeps its mode).
+            for h in have {
+                let x = d.join(format!("{h}.eli"));
+                std::fs::write(&x, "old").unwrap();
+                std::fs::set_permissions(&x, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let o = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("b={}; {}", d.display(), backup_script(bs)))
+                .env("PATH", &path)
+                .output()
+                .unwrap();
+            let mut l: Vec<(String, String)> = std::fs::read_dir(&d)
+                .unwrap()
+                .map(|e| {
+                    let e = e.unwrap();
+                    let m = e.metadata().unwrap().permissions().mode() & 0o777;
+                    let c = std::fs::read_to_string(e.path()).unwrap();
+                    (
+                        e.file_name().to_string_lossy().to_string(),
+                        format!("{} {m:o}", c.trim()),
+                    )
+                })
+                .collect();
+            l.sort();
+            (o.status.success(), l)
+        };
+        let f = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+            v.iter().map(|(a, b)| ((*a).to_string(), (*b).to_string())).collect()
+        };
+        // Shifted: the rescuer is vtbd0, so vtbd0p4 -> vtbd1p4 -> vtbd2p4.
+        let shift = [bk("vtbd0p4", "vtbd1p4"), bk("vtbd1p4", "vtbd2p4")];
+        assert_eq!(
+            run("shift", &shift, &["vtbd0p4", "vtbd1p4", "other"]),
+            (
+                true,
+                f(&[
+                    ("other.eli", "old 600"),
+                    ("vtbd1p4.eli", "/dev/vtbd1p4 600"),
+                    ("vtbd2p4.eli", "/dev/vtbd2p4 600")
+                ])
+            )
+        );
+        // Swapped: ada0p4 <-> ada1p4.
+        let swap = [bk("ada0p4", "ada1p4"), bk("ada1p4", "ada0p4")];
+        assert_eq!(
+            run("swap", &swap, &["ada0p4", "ada1p4"]),
+            (
+                true,
+                f(&[("ada0p4.eli", "/dev/ada0p4 600"), ("ada1p4.eli", "/dev/ada1p4 600")])
+            )
+        );
+        // The second provider had no backup on the source: still none.
+        assert_eq!(
+            run("one", &shift, &["vtbd0p4"]),
+            (true, f(&[("vtbd1p4.eli", "/dev/vtbd1p4 600")]))
+        );
+        // No backups there at all: nothing written.
+        assert_eq!(run("none", &shift, &[]), (true, vec![]));
+        // One provider's backup fails: its old name stays, the other's
+        // is done, and the script fails.
+        let bad = [bk("vtbd0p4", "bad"), bk("vtbd1p4", "vtbd2p4")];
+        assert_eq!(
+            run("bad", &bad, &["vtbd0p4", "vtbd1p4"]),
+            (
+                false,
+                f(&[("vtbd0p4.eli", "old 600"), ("vtbd2p4.eli", "/dev/vtbd2p4 600")])
+            )
+        );
     }
 
     /// The boot-pool layout's ESP (F11): fstab says /boot/efi, /boot being

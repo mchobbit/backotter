@@ -158,11 +158,18 @@ impl Sealer {
             if orig.contains(' ') {
                 // In text as udev's by-id link has it: each run of spaces
                 // as one _ (udev_replace_whitespace), and each space as
-                // one.  As its stand-in in a blob (`name_bin` above), not
-                // the pseudonym: that maps back to the serial with its
+                // one; and with each run as one space, as a firmware's
+                // boot entry has it (the dump's `description` of the
+                // entry, beside its UTF-16 in the load option).  As its
+                // stand-in in a blob (`name_bin` above), not the
+                // pseudonym: that maps back to the serial with its
                 // spaces, so the redacted dump wouldn't map back to the
-                // link (`bugreport::check_plan`).
-                for f in [collapsed.join("_"), trimmed.replace(' ', "_")] {
+                // form (`bugreport::check_plan`).
+                let mut text_forms = vec![collapsed.join("_"), trimmed.replace(' ', "_")];
+                if collapsed.join(" ") != trimmed {
+                    text_forms.push(collapsed.join(" "));
+                }
+                for f in text_forms {
                     let t = self
                         .r
                         .bin_text

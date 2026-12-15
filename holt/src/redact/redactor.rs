@@ -159,7 +159,8 @@ impl Redactor {
     /// writes that data as other than text (`load::commands`, the UEFI
     /// entries): as printf's octal escapes (`\162\157...`), or as
     /// efibootmgr's --unicode text from even-length bytes that aren't
-    /// UTF-16 text (ASCII by pairs, as characters past U+00FF).  For
+    /// UTF-16 text (ASCII by pairs: characters past U+00FF, and at or
+    /// below it where a pair's high byte is 0, a NUL after a name).  For
     /// checking (`bugreport::check_plan`), as `unredact`; the rest of the
     /// line stays.
     pub fn unredact_optional_data(&self, line: &str) -> String {
@@ -194,31 +195,29 @@ impl Redactor {
                 out.extend(back.iter().map(|c| format!("\\{c:03o}")));
             }
         }
-        // Runs of characters past U+00FF, as their UTF-16LE bytes.
+        // Each --unicode argument whole, as its UTF-16LE bytes: ASCII by
+        // pairs is characters past U+00FF and at or below it alike (a
+        // name's last byte and a NUL after it).
         let mut res = String::with_capacity(out.len());
-        let mut run: Vec<char> = Vec::new();
-        let flush = |run: &mut Vec<char>, res: &mut String| {
-            let text: String = run.drain(..).collect();
-            let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut rest = out.as_str();
+        const FLAG: &str = " --unicode ";
+        while let Some(at) = rest.find(FLAG) {
+            let (head, tail) = rest.split_at(at + FLAG.len());
+            res.push_str(head);
+            let (word, len) = crate::load::shell_word(tail);
+            let bytes: Vec<u8> = word.encode_utf16().flat_map(u16::to_le_bytes).collect();
             let back = self.unbytes(&bytes, true);
             let units: Vec<u16> = back
                 .chunks_exact(2)
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             match String::from_utf16(&units) {
-                Ok(t) if back != bytes => res.push_str(&t),
-                _ => res.push_str(&text),
+                Ok(t) if back != bytes => res.push_str(&crate::load::shell_quote(&t)),
+                _ => res.push_str(&tail[..len]),
             }
-        };
-        for ch in out.chars() {
-            if u32::from(ch) > 0xff {
-                run.push(ch);
-            } else {
-                flush(&mut run, &mut res);
-                res.push(ch);
-            }
+            rest = &tail[len..];
         }
-        flush(&mut run, &mut res);
+        res.push_str(rest);
         res
     }
 

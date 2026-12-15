@@ -1134,6 +1134,34 @@ pub fn shell_quote(s: &str) -> String {
     }
 }
 
+/// The shell word at the start of S as `shell_quote` writes one
+/// (bare, or in single quotes with `'\''` for a quote), and how many
+/// bytes of S it takes.
+pub(crate) fn shell_word(s: &str) -> (String, usize) {
+    let mut word = String::new();
+    let mut chars = s.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            ' ' | '\n' => return (word, i),
+            '\'' => {
+                for (_, q) in chars.by_ref() {
+                    if q == '\'' {
+                        break;
+                    }
+                    word.push(q);
+                }
+            }
+            '\\' => {
+                if let Some((_, e)) = chars.next() {
+                    word.push(e);
+                }
+            }
+            _ => word.push(c),
+        }
+    }
+    (word, s.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1666,5 +1694,16 @@ mod tests {
             shell_quote("\\EFI\\DEBIAN\\SHIMX64.EFI"),
             "'\\EFI\\DEBIAN\\SHIMX64.EFI'"
         );
+    }
+
+    /// `shell_word` reads back what `shell_quote` writes, and says where
+    /// the word ends.
+    #[test]
+    fn shell_word_reads_shell_quote() {
+        for s in ["/dev/sda1", "EFI System", "it's", "", "\\EFI\\X", "潲瑯 ' x"] {
+            let q = shell_quote(s);
+            assert_eq!(shell_word(&format!("{q} rest")), (s.to_string(), q.len()));
+            assert_eq!(shell_word(&q), (s.to_string(), q.len()));
+        }
     }
 }

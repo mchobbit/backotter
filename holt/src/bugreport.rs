@@ -1386,25 +1386,54 @@ pub fn check_plan(layout_text: &str) -> Result<(usize, usize), CheckPlanError> {
     // original's, redacted, is the redacted dump's.  A load option's
     // optional data as load writes it (printf's octal escapes, or bytes as
     // --unicode text) holds a name's stand-in in that form: the line is
-    // the same when its stand-ins map back there.
+    // the same when its stand-ins map back there.  A stand-in can change
+    // which of the two load writes (`efi_optional_data_as_bytes`): the
+    // plans are the same when they are with both as bytes.
+    let line_ok =
+        |x: &str, b: &str, o: &str| b == o || r.text(o) == x || r.unredact_optional_data(b) == o;
+    let lines_ok = |red: &str, back: &str, orig: &str| {
+        red.lines().count() == orig.lines().count()
+            && back.lines().count() == orig.lines().count()
+            && red
+                .lines()
+                .zip(back.lines())
+                .zip(orig.lines())
+                .all(|((x, b), o)| line_ok(x, b, o))
+    };
     let same = |red: &str, back: &str, orig: &str| {
         back == orig
-            || (red.lines().count() == orig.lines().count()
-                && red
-                    .lines()
-                    .zip(back.lines())
-                    .zip(orig.lines())
-                    .all(|((x, b), o)| {
-                        b == o || r.text(o) == x || r.unredact_optional_data(b) == o
-                    }))
+            || lines_ok(red, back, orig)
+            || lines_ok(
+                &efi_optional_data_as_bytes(red),
+                &efi_optional_data_as_bytes(back),
+                &efi_optional_data_as_bytes(orig),
+            )
+    };
+    // The first line none of that makes the same (not the first that
+    // differs: an escaped name's line differs and is the same).
+    let what = |red: &str, back: &str, orig: &str| {
+        red.lines()
+            .zip(back.lines())
+            .zip(orig.lines())
+            .enumerate()
+            .find(|(_, ((x, b), o))| !line_ok(x, b, o))
+            .map_or_else(
+                || first_diff(back, orig),
+                |(i, ((_, b), o))| {
+                    format!(
+                        "line {}: {b:?} (redacted, mapped back) vs {o:?} (original)",
+                        i + 1
+                    )
+                },
+            )
     };
     if back.0 != orig.0 || !same(&red.1, &back.1, &orig.1) || !same(&red.2, &back.2, &orig.2) {
         let what = if back.0 != orig.0 {
             format!("exit {} vs {}", back.0, orig.0)
-        } else if back.1 != orig.1 {
-            first_diff(&back.1, &orig.1)
+        } else if !same(&red.1, &back.1, &orig.1) {
+            what(&red.1, &back.1, &orig.1)
         } else {
-            first_diff(&back.2, &orig.2)
+            what(&red.2, &back.2, &orig.2)
         };
         return fail(
             F::PlanDiffers,
@@ -1471,6 +1500,99 @@ fn sorted_lines(s: &str) -> Vec<&str> {
     let mut v: Vec<&str> = s.lines().collect();
     v.sort_unstable();
     v
+}
+
+/// PLAN with each UEFI entry's optional data as bytes, whichever way
+/// load writes it (`load::commands`, the UEFI entries): efibootmgr's
+/// `--unicode TEXT` (TEXT's UTF-16LE), or `--append-binary-args FILE`
+/// with the comment and the printf line that write FILE before it, each
+/// as `--optional-data 'OCTAL'` on the efibootmgr line (printf's octal
+/// escapes, which `Redactor::unredact_optional_data` maps back).  For
+/// `check_plan`: a name's stand-in (ASCII) can make the redacted dump's
+/// data UTF-16 text where the original's isn't (an Arabic name's UTF-8
+/// puts a lone surrogate in a pair), so load writes it the other way.
+/// --unicode text has no final NUL, so bytes go without their trailing
+/// NUL pairs.
+fn efi_optional_data_as_bytes(plan: &str) -> String {
+    let octal = |mut b: Vec<u8>| -> String {
+        if b.len() % 2 == 0 {
+            while b.len() >= 2 && b[b.len() - 2..] == [0, 0] {
+                b.truncate(b.len() - 2);
+            }
+        }
+        let o: String = b.iter().map(|c| format!("\\{c:03o}")).collect();
+        format!("--optional-data '{o}'")
+    };
+    let lines: Vec<&str> = plan.lines().collect();
+    // (file, its bytes) of each printf line, and the lines to leave out.
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut drop = vec![false; lines.len()];
+    for (i, l) in lines.iter().enumerate() {
+        let Some(cmd) = l.strip_prefix("sh -c ") else {
+            continue;
+        };
+        let (cmd, _) = load::shell_word(cmd);
+        let Some((data, file)) = cmd
+            .strip_prefix("printf '")
+            .and_then(|c| c.split_once("' > "))
+            .filter(|(_, f)| f.contains("efi-optional-data-"))
+        else {
+            continue;
+        };
+        let d = data.as_bytes();
+        if d.len() % 4 != 0 {
+            continue;
+        }
+        let byte = |c: &[u8]| {
+            if c[0] != b'\\' || !c[1..].iter().all(|x| (b'0'..=b'7').contains(x)) {
+                return None;
+            }
+            u8::try_from(c[1..].iter().fold(0u32, |n, x| n * 8 + u32::from(x - b'0'))).ok()
+        };
+        let bytes: Option<Vec<u8>> = d.chunks(4).map(byte).collect();
+        let Some(bytes) = bytes else {
+            continue;
+        };
+        files.push((file.trim_matches('\'').to_string(), bytes));
+        drop[i] = true;
+        if i > 0 && lines[i - 1].starts_with("# UEFI entry ") {
+            drop[i - 1] = true;
+        }
+    }
+    let mut out = String::with_capacity(plan.len());
+    for (i, l) in lines.iter().enumerate() {
+        if drop[i] {
+            continue;
+        }
+        let mut line = l.to_string();
+        if l.starts_with("efibootmgr ") {
+            for flag in [" --unicode ", " --append-binary-args "] {
+                let Some(at) = line.find(flag) else {
+                    continue;
+                };
+                let (word, len) = load::shell_word(&line[at + flag.len()..]);
+                let bytes = if flag == " --unicode " {
+                    Some(word.encode_utf16().flat_map(u16::to_le_bytes).collect())
+                } else {
+                    files
+                        .iter()
+                        .find(|(f, _)| *f == word)
+                        .map(|(_, b)| b.clone())
+                };
+                if let Some(b) = bytes {
+                    line = format!(
+                        "{} {}{}",
+                        &line[..at],
+                        octal(b),
+                        &line[at + flag.len() + len..]
+                    );
+                }
+            }
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
 }
 
 fn first_diff(a: &str, b: &str) -> String {

@@ -611,3 +611,130 @@ fn optional_data_in_a_plan_line_maps_back() {
         assert_eq!(red.unredact_optional_data(keep), keep);
     }
 }
+
+/// debian13-arm64's corpus dump, as JSON.
+fn debian13_arm64() -> Value {
+    parse(
+        &std::fs::read_to_string(format!(
+            "{}/tests/corpus/debian13-arm64/src.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+/// Entry I's load option with OPT as its optional data.
+fn with_optional_data(d: &mut Value, i: usize, opt: &[u8]) {
+    let e = d
+        .at_mut(&["boot", "efi", "entries", &i.to_string()])
+        .unwrap();
+    let mut lo = spans::hex_bytes(e.get("load_option_hex").and_then(Value::as_str).unwrap());
+    let n = e
+        .get("optional_data_bytes")
+        .and_then(Value::as_u64)
+        .unwrap() as usize;
+    lo.truncate(lo.len() - n);
+    lo.extend_from_slice(opt);
+    e.put("load_option_hex", crate::bytes::hex(&lo));
+    e.put("optional_data_bytes", opt.len() as u64);
+}
+
+/// A serial with a run of spaces in a disk's own boot entry, whose
+/// description the firmware builds with each run as one space (EDK2's
+/// BmEliminateExtraSpaces): gone from the description's text as from its
+/// UTF-16 in the load option, and report-bug's proof holds.
+#[test]
+fn serial_with_a_run_of_spaces_in_a_boot_entrys_description() {
+    let serial = "WD-WX12  AB34CD";
+    let desc = "UEFI QEMU HARDDISK WD-WX12 AB34CD";
+    let mut d = debian13_arm64();
+    d.at_mut(&["storage", "disks", "0"])
+        .unwrap()
+        .put("serial", serial);
+    let e = d.at_mut(&["boot", "efi", "entries", "1"]).unwrap();
+    let lo = spans::hex_bytes(e.get("load_option_hex").and_then(Value::as_str).unwrap());
+    // Attributes and the path's length, the description up to its NUL, the rest.
+    let end = (6..lo.len())
+        .step_by(2)
+        .find(|&i| lo[i] == 0 && lo[i + 1] == 0)
+        .unwrap();
+    let mut new = lo[..6].to_vec();
+    new.extend_from_slice(&utf16(desc));
+    new.extend_from_slice(&lo[end..]);
+    e.put("load_option_hex", crate::bytes::hex(&new));
+    e.put("description", desc);
+    let r = crate::bugreport::check_plan(&d.pretty());
+    assert!(r.is_ok(), "{:?}", r.err().map(|e| e.to_string()));
+    let (red, r) = redact(&d);
+    let got = red
+        .at(&["boot", "efi", "entries", "1", "description"])
+        .and_then(Value::as_str)
+        .unwrap();
+    assert!(!got.contains("WX12"), "{got}");
+    assert_eq!(got.len(), desc.len(), "{got}");
+    assert!(!red.pretty().contains("WX12"));
+    let out = blob(&red, &["boot", "efi", "entries", "1", "load_option_hex"]);
+    assert!(!crate::bytes::contains(&out, &utf16("WX12")));
+    // The stand-in in the text and in the load option is one.
+    assert!(crate::bytes::contains(&out, &utf16(got)));
+    assert_eq!(r.unredact_value(&red).compact(), d.compact());
+}
+
+/// report-bug's proof on a load option whose optional data is ASCII of
+/// even length, which load writes as --unicode text (ASCII by pairs), and
+/// which ends in a NUL right after a label: the pair of the label's last
+/// byte and the NUL is a character at or below U+00FF.
+#[test]
+fn optional_data_ending_in_a_nul_after_a_name_passes_report_bugs_proof() {
+    for (label, opt) in [
+        ("Holidays2026", "root=LABEL=Holidays2026\0"),
+        ("Fotos", "ro root=LABEL=Fotos\0"),
+    ] {
+        let mut d = debian13_arm64();
+        d.at_mut(&["storage", "disks", "0", "partitions", "3", "content"])
+            .unwrap()
+            .put("label", label);
+        with_optional_data(&mut d, 3, opt.as_bytes());
+        let e = d.at(&["boot", "efi", "entries", "3"]).unwrap();
+        assert!(matches!(efi_optional_data(e), Some(OptionalData::Text(_))));
+        let r = crate::bugreport::check_plan(&d.pretty());
+        assert!(r.is_ok(), "{label}: {:?}", r.err().map(|e| e.to_string()));
+        let (red, _) = redact(&d);
+        let out = blob(&red, &["boot", "efi", "entries", "3", "load_option_hex"]);
+        assert!(!crate::bytes::contains(&out, label.as_bytes()), "{label}");
+    }
+}
+
+/// report-bug's proof where the stand-in of a name that isn't ASCII
+/// changes how load writes a load option's optional data: Arabic's UTF-8
+/// puts 0xD8 in a pair's high byte, a lone surrogate, so the original's
+/// data is bytes (printf), the redacted dump's ASCII stand-in makes it
+/// --unicode text.  The data, mapped back, is the same, so the proof holds.
+#[test]
+fn optional_data_whose_encoding_a_stand_in_changes_passes_report_bugs_proof() {
+    let name = "بيانات";
+    for (hostname, label) in [(name, "data"), ("host1", name)] {
+        let opt = format!("hostname={name} ro");
+        assert_eq!(opt.len() % 2, 0);
+        let mut d = debian13_arm64();
+        d.at_mut(&["host"]).unwrap().put("hostname", hostname);
+        if label != "data" {
+            d.at_mut(&["storage", "disks", "0", "partitions", "3", "content"])
+                .unwrap()
+                .put("label", label);
+        }
+        with_optional_data(&mut d, 3, opt.as_bytes());
+        let e = d.at(&["boot", "efi", "entries", "3"]).unwrap();
+        assert!(matches!(efi_optional_data(e), Some(OptionalData::Bytes(_))));
+        let (red, _) = redact(&d);
+        let out = blob(&red, &["boot", "efi", "entries", "3", "load_option_hex"]);
+        assert!(!crate::bytes::contains(&out, name.as_bytes()));
+        let r = crate::bugreport::check_plan(&d.pretty());
+        assert!(
+            r.is_ok(),
+            "{hostname} {label}: {:?}",
+            r.err().map(|e| e.to_string())
+        );
+    }
+}

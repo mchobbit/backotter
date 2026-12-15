@@ -41,9 +41,14 @@ compare (anywhere with python3; testvm/compare/fsmeta.py and testvm/holttest1d/j
                   source's metadata (no difference between SRC and NEW there);
        boot stage a rule of BOOT_STAGE for that kind and path (each restore's own time);
        unexpected anything else;
+     and, on leap16, NEW's atime and mtime of the mount points the root shows bare in its
+     own slot (ALIAS_DIRS) are the source's: no rule excuses those;
   3. the ESP copies (esp_copy, E2) of SRC and NEW, fsmeta compare;
   4. the dumps: judge.py SRC NEW and OLD NEW (layout: md members and slots, E1), and
-     judge.py on the source as OLD opened it and as NEW opened it.
+     judge.py on the source as OLD opened it and as NEW opened it.  There alone, excused:
+     the ESP copies OLD left out when it was opened with --allow-uncovered
+     (excuse_uncovered_esps), and "discard" lost by an md NEW assembled from snapshots and by
+     the LVs on it (excuse_md_discard).
 Exit 0 when NEW's fsjudge passes, nothing unexpected is between OLD and NEW and the dumps
 agree; 1 otherwise.
 """
@@ -88,6 +93,32 @@ INTENDED_OPEN: dict[str, list[tuple[str, str]]] = {
     "arch-gptauto": [(r"^DIFF storage\.mounts\.\d+\.super_options: \"[^\"]*\bfmask=0077,dmask=0077\b[^\"]*\" -> "
                       r"\"[^\"]*\bfmask=0177,dmask=0077\b", "H3: the gpt-auto ESP mounted with systemd 262's masks")],
 }
+
+
+# The mount points a snapper root shows bare in its own slot (leap16's E4, the alias of /).
+# Checked by themselves (alias_dir_times): judge.py excuses the times of any directory with
+# nothing below it there, and step 2 puts a path where both restores are wrong in a bucket of
+# its own, so a wrong atime passed until load put these back (the user's B1, 2026-12-14).
+ALIAS_DIRS = {"leap16": tuple(f".snapshots/1/snapshot/{d}" for d in (
+    ".snapshots", "home", "var", "opt", "root", "srv", "usr/local", "boot/efi", "boot/grub2/i386-pc",
+    "boot/grub2/x86_64-efi"))}
+
+
+def alias_dir_times(dirs: tuple[str, ...], src: dict, new: dict) -> tuple[bool, str]:
+    """Whether each of DIRS is a directory with an atime and an mtime in both records, SRC (the
+    source's) and NEW (the restore's), and those are the same: a record without one fails."""
+    bad = []
+    for p in dirs:
+        s, n = src.get(p) or {}, new.get(p) or {}
+        for who, e in (("the source's", s), ("the restore's", n)):
+            if e.get("type") != "dir":
+                bad.append(f"{p}: no directory in {who} record")
+            else:
+                bad += [f"{p}: no {k} in {who} record" for k in ("atime", "mtime") if e.get(k) is None]
+        if s.get("type") == n.get("type") == "dir":
+            bad += [f"{k} {p}" for k in ("atime", "mtime") if s.get(k) != n.get(k)]
+    return not bad, (f"{len(dirs)} mount points the root shows bare in its slot, {len(bad)} difference(s) of atime or mtime"
+                     + (f": {', '.join(bad[:12])}" if bad else ""))
 
 
 def log(msg: str) -> None:
@@ -468,6 +499,8 @@ def compare(a: argparse.Namespace) -> int:
         new_bad = sorted({p for p in sn_paths if rx.search(p)})
         res.setdefault("intended_paths", {})[why] = {"in_source": in_src[:40], "new_differs": new_bad[:40]}
         print(f"info {why}: {len(in_src)} source path(s); NEW differs from the source at {len(new_bad)}: {new_bad[:8]}")
+    if g in ALIAS_DIRS:
+        check("alias dirs' times", *alias_dir_times(ALIAS_DIRS[g], S, N))
     # 3. The ESP copies.
     for p in sorted(glob.glob(os.path.join(out, "fsmeta-src-esp-*.json.gz"))):
         key = p.split("fsmeta-src-esp-")[1].removesuffix(".json.gz")
@@ -501,12 +534,23 @@ def compare(a: argparse.Namespace) -> int:
             continue
         nx, ny = os.path.join(tmp, f"{x}.json"), os.path.join(tmp, f"{y}.json")
         dx, dy = normalized_dump(px), normalized_dump(py)
+        excused: list[str] = []
+        if name == "dump src oldopen newopen":
+            # What the two openers alone make differ: OLD's --allow-uncovered, E1's snapshots.
+            o, n = open_doc(out, "src-oldopen"), open_doc(out, "src")
+            if res.get("oldopen_allow_uncovered"):
+                excused += excuse_uncovered_esps(dx, dy, o, n)
+            excused += excuse_md_discard(dx, dy, o, n)
+            for e in excused:
+                print(f"     excused {e}")
         json.dump(dx, open(nx, "w"), indent=1)
         json.dump(dy, open(ny, "w"), indent=1)
         r = subprocess.run([sys.executable, JUDGE, nx, ny], capture_output=True, text=True)
         lines = [ln for ln in r.stdout.splitlines() if ln.startswith("DIFF")]
         md = md_members(dx), md_members(dy)
         res.setdefault("dumps", {})[name] = {"rc": r.returncode, "diffs": lines[:100], "md": {"a": md[0], "b": md[1]}}
+        if excused:
+            res["dumps"][name]["excused"] = excused
         if name == "dump src old":
             pre = set(lines)
             print(f"info {name}: {len(lines)} DIFF line(s) (the old restore's, against which the new one's are held)")
@@ -567,21 +611,99 @@ def vfat_modes(out: str, recs: dict, res: dict) -> None:
         res.setdefault("vfat_modes", {})["/" + t] = {"options": opts, "paths": rows}
 
 
+def canonical_names(text: str, disks: list | None) -> dict:
+    """The JSON document TEXT with each NVMe disk's kernel name taken from its serial in DISKS."""
+    canon = {}
+    for x in disks or []:
+        m = re.match(r"^BKOS1D(\d+)$", str(x.get("serial") or ""))
+        k = re.match(r"^nvme(\d+)n1$", str(x.get("name") or ""))
+        if m and k:
+            canon[k.group(1)] = m.group(1)
+    return json.loads(re.sub(r"nvme(\d+)n1", lambda m: f"nvme{canon.get(m.group(1), 'X' + m.group(1))}n1", text))
+
+
+def open_doc(out: str, label: str) -> dict:
+    """`source open`'s document open-LABEL.json, its disks named as normalized_dump names
+    them; {} when there is none (then nothing is excused by it)."""
+    try:
+        with open(os.path.join(out, f"open-{label}.json")) as f:
+            text = f.read()
+        return canonical_names(text, json.loads(text).get("disks"))
+    except (OSError, ValueError):
+        return {}
+
+
+def excuse_uncovered_esps(dx: dict, dy: dict, o: dict, n: dict) -> list[str]:
+    """Take out of DY (the source as NEW opened it) the ESP copies OLD's --allow-uncovered left
+    out of DX, and say which.  Only a vfat partition OLD's open document (O) lists as not
+    mounted and NEW's (N) as an esp_copy, at that copy's own path, and only its boot.esps and
+    storage.backup_sources entries, when DX has none for it.  The copies themselves are held
+    by "esp copy KEY" and by the src, old and new dumps."""
+    left = {os.path.basename(str(u.get("name"))) for u in o.get("unmounted") or []
+            if u.get("kind") == "filesystem" and u.get("fstype") == "vfat"
+            and str(u.get("why") or "").startswith("the installed system doesn't mount it")}
+    copies = {os.path.basename(str(e.get("dev"))): e.get("target") for e in n.get("extra") or []
+              if e.get("kind") == "esp_copy" and str(e.get("target") or "").startswith("/run/bko-esp/")}
+    gone = {dev: at for dev, at in copies.items() if dev in left}
+    said = []
+    for sect, key, at_key in (("boot", "esps", "mounted_at"), ("storage", "backup_sources", "path")):
+        have = {x.get("device") for x in (dx.get(sect) or {}).get(key) or []}
+        rows = (dy.get(sect) or {}).get(key)
+        if not isinstance(rows, list):
+            continue
+        out = [x for x in rows if x.get("device") in gone and x.get("device") not in have
+               and x.get(at_key) == gone[x["device"]]]
+        dy[sect][key] = [x for x in rows if not any(x is y for y in out)]
+        said += [f"(OLD's --allow-uncovered left the ESP copy out) {sect}.{key}: {x['device']} at {x[at_key]}" for x in out]
+    return said
+
+
+def excuse_md_discard(dx: dict, dy: dict, o: dict, n: dict) -> list[str]:
+    """Set "discard" in DX to DY's false, and say where, for what E1 changes: NEW assembles
+    each md array from device-mapper snapshots of its members, which pass no discard on, so the
+    array and the device-mapper devices on it say false where OLD's, on the members themselves,
+    said true.  Only true -> false, only an array both open documents (O, N) assembled, and
+    only device-mapper devices with nothing but such arrays under them.  A member disk's own
+    "discard" is still compared."""
+    def uuid(v) -> str:
+        return str(v or "").replace(":", "").lower()
+
+    def lost(a: dict, b: dict | None) -> bool:
+        return b is not None and a.get("discard") is True and b.get("discard") is False
+
+    sx, sy = dx.get("storage") or {}, dy.get("storage") or {}
+    opened = [{uuid(s.get("uuid")) for s in d.get("opened") or [] if s.get("kind") == "md"} - {""} for d in (o, n)]
+    mds = {uuid((m.get("md") or {}).get("uuid")): m for m in sy.get("md_arrays") or []}
+    said, under = [], set()
+    for m in sx.get("md_arrays") or []:
+        u = uuid((m.get("md") or {}).get("uuid"))
+        if u in opened[0] & opened[1] and lost(m, mds.get(u)):
+            m["discard"] = False
+            under.add(m.get("name"))
+            said.append(f"(E1: md on snapshots of its members) storage.md_arrays {m.get('name')} ({u}) discard: true -> false")
+    dms = {(m.get("dm") or {}).get("dm_name"): m for m in sy.get("dm_devices") or []}
+    todo = list(sx.get("dm_devices") or [])
+    while under:
+        on = [m for m in todo if m.get("slaves") and set(m["slaves"]) <= under]
+        if not on:
+            break
+        todo = [m for m in todo if not any(m is x for x in on)]
+        for m in on:
+            dm_name = (m.get("dm") or {}).get("dm_name")
+            if dm_name and lost(m, dms.get(dm_name)):
+                m["discard"] = False
+                under.add(m.get("name"))
+                said.append(f"(E1: on such an md) storage.dm_devices {dm_name} discard: true -> false")
+    return said
+
+
 def normalized_dump(path: str) -> dict:
     """A dump with each NVMe disk's kernel name taken from its serial (BKOS1D<J>: nvme<J>n1,
     partitions too), the disks sorted by serial, and what the recording boot alone decides
     left out: device numbers, udev links (by-path, by-id of the controller), host.dmi,
     the stick's kernel command line, generated."""
     text = open(path).read()
-    d = json.loads(text)
-    canon = {}
-    for x in (d.get("storage") or {}).get("disks") or []:
-        m = re.match(r"^BKOS1D(\d+)$", str(x.get("serial") or ""))
-        k = re.match(r"^nvme(\d+)n1$", str(x.get("name") or ""))
-        if m and k:
-            canon[k.group(1)] = m.group(1)
-    text = re.sub(r"nvme(\d+)n1", lambda m: f"nvme{canon.get(m.group(1), 'X' + m.group(1))}n1", text)
-    d = json.loads(text)
+    d = canonical_names(text, (json.loads(text).get("storage") or {}).get("disks"))
 
     def strip(v):
         if isinstance(v, dict):

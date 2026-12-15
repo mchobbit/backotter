@@ -1174,7 +1174,7 @@ fn tinyhat_load_plan() {
     ));
     let areas = pos(" boot-areas /run/x/l.json vda /dev/vdb");
     let log = pos(" log-copy /mnt/bko-target/persist /mnt/bko-target/persist/state/bko-holt\n");
-    let back = pos("atimes.after");
+    let back = pos("atimes-back");
     assert!(check < areas && areas < log && log < back, "{bt}");
     // Close: nothing is mounted at the target itself.
     assert!(stage_text(&b, Stage::Close).contains(" umount-tree /mnt/bko-target"));

@@ -32,7 +32,8 @@
   "omnios58": "OmniOS r151058: every family moved to omnios60 (r151060, illumos 18322's vioblk fix) on 2026-11-27, HoltTest2 too (e712424f, corpus 1cf4eb38); it stays as the illumos Rust build image's base, in vm-store and on the caches",
   "omnios58-mirror": "OmniOS r151058: every family moved to omnios60-mirror on 2026-11-27, HoltTest2 too (e712424f, corpus 1cf4eb38); it stays in vm-store and on the caches",
   "debian13-hostile": "a HoltTest2 source only (OtterGrind1 r4 C-GUESTS, 2026-12-04): a host-built Debian 13 for bko-holt's hostile names and LUKS1 key file; testvm/make-debian-hostile.sh rebuilds it, no vm-update",
-  "debian13-4kn": "a HoltTest2 source only (OtterGrind1 r4 C-GUESTS, 2026-12-04): a host-built Debian 13 on a 4096-byte-sector disk; testvm/make-debian-hostile.sh --4kn rebuilds it, no vm-update"
+  "debian13-4kn": "a HoltTest2 source only (OtterGrind1 r4 C-GUESTS, 2026-12-04): a host-built Debian 13 on a 4096-byte-sector disk; testvm/make-debian-hostile.sh --4kn rebuilds it, no vm-update",
+  "deepin25": "a HoltTest2 source only (2026-12-14, docs/design/deepin.md \"The farm guest\"): immutable deepin 25.3.0 on LUKS2, its /usr a read-only deployment (deepin-immutable-ctl), which in-guest.sh has no section for and whose upgrade is untested (deepin.md, Unknowns), so no vm-update and no GuestTest2 cell; testvm/make-deepin.sh rebuilds it"
  },
  "kinds": {
   "ssh": {
@@ -1836,6 +1837,41 @@
    },
    "notes": "TUXEDO OS 24.04 (TUXEDO-OS-202610191505.iso, Ubuntu noble base, KDE Plasma) as tux-install.sh lays out the encrypted whole-disk install (make-tuxedo.sh around realworld/tuxedo-bootstrap.sh, BackShot1's installer replay): ext3 /boot, ESP at /boot/efi, LUKS2 crypt_dev_vda3 holding LVM system/root, ext4 /; shim and GRUB from grub-install's NVRAM entry \"TUXEDO OS\" (vm-run-options --uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOTUXTEST --memory 4096: the install disk's serial and the installer's variable store, with its iPXE WebFAI entry last); the passphrase typed on ttyS0 (console-passphrase); TUXEDO's own apt archive beside Ubuntu's; the harness lists bs1-common, bs1-verify and ostree_paths.py, which only the rehearsal's adopt and drive paths use (TUXEDO_GUEST stops before them), because check-manifests --spec follows tuxedo-bootstrap-qemu.sh's references and fails without them; established false until its first GuestTest2 run"
   },
+  "ultramarine45": {
+   "kind": "ssh",
+   "plat": "linux",
+   "memory": 4096,
+   "harness": [
+    "testvm/make-ultramarine.sh",
+    "testvm/realworld/ultramarine-bootstrap.sh",
+    "testvm/realworld/ultramarine-bootstrap-qemu.sh",
+    "testvm/omarchy/type-luks-passphrase.py",
+    "stick/add-ssh-key.sh",
+    "testvm/realworld/backshot1/bs1-common",
+    "testvm/realworld/backshot1/bs1-verify",
+    "testvm/ostree_paths.py",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.dnf",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#dnf"
+   ],
+   "checks": {
+    "pm": "dnf",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-bls",
+     "kernel": "K-fed",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "Ultramarine Linux 45 (ultramarine-45-live-anaconda-x86_64.iso, KDE edition, a Fedora 45 remix with Terra and RPM Fusion) as Anaconda 45.30's Web UI lays out Use entire disk + Encrypt (make-ultramarine.sh around realworld/ultramarine-bootstrap.sh, BackShot1's install): ESP at /boot/efi, ext4 /boot, LUKS2 luks-<UUID> holding btrfs root and home, swap on zram; shim and GRUB with BLS entries from the installer's NVRAM entry Ultramarine (vm-run-options --uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOUMTEST --memory 4096); SELinux enforcing; the passphrase typed on ttyS0 (console-passphrase); a mutable dnf system, so vm-update's Linux.dnf updates it (/etc/fedora-release is a link to ultramarine-release, so it removes mcelog, which fails on the AMD hosts); source S-none: S-dnf reads /etc/yum.repos.d/fedora-updates.repo, and Fedora 45's repository files (fedora-repos 45, Terra's, RPM Fusion's, ultramarine.repo) are in /usr/share/dnf5/repos.d, with /etc/yum.repos.d empty (um1's fsmeta), until S-dnf reads that directory too; the harness lists bs1-common, bs1-verify and ostree_paths.py, which only the rehearsal's adopt and drive paths use (ULTRAMARINE_GUEST stops before them), because check-manifests --spec follows ultramarine-bootstrap-qemu.sh's references and fails without them; established false until its first GuestTest2 run"
+  },
   "leap16": {
    "kind": "ssh",
    "plat": "linux",
@@ -2802,6 +2838,35 @@
    },
    "update": false,
    "notes": "docs/design/truenas.md: TrueNAS CE 25.10, BIOS: boot-pool a two-disk mirror plus data pool tank on a third disk (vm-run-options --disk truenas25-mirror-b.qcow2 --disk truenas25-mirror-data.qcow2 --disk-serials BKOTN0,BKOTN1,BKOTN2); a probe boot only, as truenas25's (its notes say why); in the vm-store since 2026-11-27 (docs/design/img-speed.md F5), so copland, cage and czerny hold it beside Chopin and Cinqcent (choubox does not)"
+  },
+  "steamos3": {
+   "kind": "ssh",
+   "plat": "linux",
+   "memory": 4096,
+   "update": false,
+   "harness": [
+    "testvm/make-steamos.sh",
+    "testvm/steamos/**",
+    "testvm/update/in-guest.sh#Linux.steamos",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#steamos"
+   ],
+   "checks": {
+    "pm": "steamos",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-none",
+     "kernel": "K-steamos",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "SteamOS 3 (docs/design/steamos.md S5 and S8): UEFI without Secure Boot (vm-run-options --uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-bus nvme --memory 4096), steamcl and a GRUB a slot, two slots. vm-update's Linux.steamos: steamos-update writes the other slot's image, the reboot must come up in it (K-steamos: one kernel a slot in each rootfs's /boot). No package source (S-none). update false: only a --try, on an overlay, never an update round, because a merge writes image-state and vm-store publish --changed would then take the guest, which Valve's EULA keeps out of the vm-store (Decision 13); it is rebuilt by make-steamos.sh instead. The guest is only in Chopin's and Cinqcent's vms/. established false until its first GuestTest2 run"
   },
   "tinyhat64": {
    "kind": "probe",

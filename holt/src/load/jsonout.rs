@@ -16,7 +16,7 @@
 //! variable.
 
 use super::Options;
-use super::commands::{Cmd, KeyAsk};
+use super::commands::{Cmd, GRUB_KEEP_FALLBACK, KeyAsk};
 use super::layout::{Disk, Layout};
 use super::plan::Planned;
 use super::target::{self, Mapping, System, TargetDisk};
@@ -128,10 +128,14 @@ pub enum ErrorCode {
     /// written or removed, or what was read back isn't what was written
     /// (exit 1; boot-menu.md).
     BootWriteFailed,
+    /// `stick --boot-default ID`: the stick's image has a boot menu from
+    /// before it read `backotter/boot.env`, so nothing is written (exit 1;
+    /// boot-menu.md).
+    BootEnvUnread,
 }
 
 impl ErrorCode {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::BadArgs,
         Self::NoCommit,
         Self::LayoutUnreadable,
@@ -154,6 +158,7 @@ impl ErrorCode {
         Self::SystemRefused,
         Self::NotRoot,
         Self::BootWriteFailed,
+        Self::BootEnvUnread,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -180,6 +185,7 @@ impl ErrorCode {
             Self::SystemRefused => "system_refused",
             Self::NotRoot => "not_root",
             Self::BootWriteFailed => "boot_write_failed",
+            Self::BootEnvUnread => "boot_env_unread",
         }
     }
 }
@@ -1425,7 +1431,8 @@ pub fn failed_event(
 
 /// The program step C runs, by its file name: past a leading `chroot DIR`
 /// and `env NAME=VALUE...` (`chroot /mnt/bko-target grub-install ...` is
-/// grub-install's).  None for a step that runs nothing.
+/// grub-install's), and past `sh -c GRUB_KEEP_FALLBACK sh`, which runs
+/// grub-install as its arguments say.  None for a step that runs nothing.
 pub fn program_of(c: &Cmd) -> Option<String> {
     let base = |a: &str| a.rsplit('/').next().unwrap_or(a).to_string();
     let mut i = 0;
@@ -1442,6 +1449,7 @@ pub fn program_of(c: &Cmd) -> Option<String> {
                     i += 1;
                 }
             }
+            "sh" if c.argv.get(i + 2).map(String::as_str) == Some(GRUB_KEEP_FALLBACK) => i += 4,
             p => return Some(p.to_string()),
         }
     }
@@ -1660,7 +1668,8 @@ mod tests {
                 "system_fetch_failed",
                 "system_refused",
                 "not_root",
-                "boot_write_failed"
+                "boot_write_failed",
+                "boot_env_unread"
             ]
         );
         let d = error_doc(

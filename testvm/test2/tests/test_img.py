@@ -1424,6 +1424,9 @@ class ImgOne(unittest.TestCase):
         wr(self.holt, "holt\n", 0o755)
         self.commit = "ab" * 20
         wr(os.path.join(self.w, "holt-bin", "netbsd", "COMMIT"), self.commit + "\n")
+        # (every image carries bko-rescue: img-one.sh refuses a rescue-bin without it)
+        wr(os.path.join(self.w, "rescue-bin", "netbsd", "bko-rescue"), "rescue\n", 0o755)
+        wr(os.path.join(self.w, "rescue-bin", "netbsd", "COMMIT"), self.commit + "\n")
         wr(os.path.join(self.s, "make-img-bsd.sh"),
            '#!/bin/sh\nif [ "$1" = --test ]; then d=$3; else d=$2; fi\necho image >"$d/x.img"\necho "Wrote $d/x.img"\n', 0o755)
         wr(os.path.join(self.s, "boot-test.py"), "print('  ok   tools  all')\n")
@@ -2122,7 +2125,7 @@ class LanesSize(unittest.TestCase):
         wr(os.path.join(self.path, "stat"), '#!/bin/sh\nfor a; do f=$a; done\nwc -c <"$f" | tr -d " "\n', 0o755)
 
     def size(self, p):
-        fns = subprocess.run(["sed", "-n", "/^MEM=/p;/^WIDTH=/p;/^twostick() {/,/^}/p;/^size() {/,/^}/p",
+        fns = subprocess.run(["sed", "-n", "/^MEM=/p;/^WIDTH=/p;/^twostick() {/,/^}/p;/^modetmp() {/,/^}/p;/^size() {/,/^}/p",
                               os.path.join(WT, "stick", "img-lanes.sh")], capture_output=True, text=True, check=True).stdout
         self.assertIn("size() {", fns)
         r = subprocess.run([BASH, "-c", f'set -uo pipefail; HERE={self.here}; I={self.i}\n{fns}\nsize {p}'],
@@ -2139,12 +2142,14 @@ class LanesSize(unittest.TestCase):
         wr(os.path.join(self.here, "img-one.sh"), re.sub(r'(?m)^MODES_linux="[^"]*"', f'MODES_linux="{line}"', self.one))
 
     def test_the_round_tests_the_two_stick_modes(self):
-        self.assertRegex(self.one, r'(?m)^MODES_linux="bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick uefi-toram uefi-toram-repo uefi-backup-ram"$')
+        self.assertRegex(self.one, r'(?m)^MODES_linux="bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick uefi-toram uefi-toram-repo uefi-backup-ram uefi-restore-ram-otherdisk"$')
         self.assertRegex(self.one, r'(?m)^MODES_other="bios uefi"$')
 
     def test_two_stick_copies_on_the_current_numbers(self):
         self.image("linux", 1278279680)
         wr(os.path.join(self.i, "linux", "peak-kib"), "1021400\n")
+        self.assertEqual(self.size("linux"), "9.6")      # 3 x 1.19 + 0.5 + 5.5 (uefi-restore-ram-otherdisk) = 9.57
+        self.modes("bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick uefi-toram uefi-toram-repo uefi-backup-ram")
         self.assertEqual(self.size("linux"), "4.1")      # 3 x 1.19 + 0.5 = 4.07; the peak's 1.32
         self.modes("bios uefi uefi-secureboot cdrom")
         self.assertEqual(self.size("linux"), "1.7")      # the image + 0.5, as before
@@ -2156,7 +2161,11 @@ class LanesSize(unittest.TestCase):
         self.assertEqual(self.size("linux"), "4.7")      # a peak that measured them is larger
 
     def test_no_peak_and_no_image(self):
-        self.assertEqual(self.size("linux"), "5.0")      # 1.6 GB counted: 3 x 1.49 + 0.5 = 4.97
+        self.assertEqual(self.size("linux"), "10.5")     # 1.6 GB counted: 3 x 1.49 + 0.5 + 5.5 = 10.47
+        self.modes("bios uefi uefi-2stick bios-2stick")
+        self.assertEqual(self.size("linux"), "5.0")      # 3 x 1.49 + 0.5 = 4.97
+        self.modes("bios uefi-restore-ram-otherdisk")
+        self.assertEqual(self.size("linux"), "6.0")      # no test image, no 2-stick mode: 0.5 + 5.5
         self.modes("bios uefi")
         self.assertEqual(self.size("linux"), "1.0")
         self.assertEqual(self.size("netbsd"), "6.0")
@@ -2237,6 +2246,9 @@ class BootPlan(unittest.TestCase):
         self.assertEqual(img.boot_reserve(1374389535, 4), (1.8, 18.0))   # Linux's 1.28 GB + 0.5, up to a tenth
         self.assertEqual(img.boot_reserve(536870912, 2), (1.0, 9.0))
         self.assertEqual(img.boot_reserve(None, 1), (2.0, 4.5))           # 1.6 GB, the largest
+        # uefi-restore-ram-otherdisk's guest in the RAM disk (MODE_TMP_GIB); other modes add nothing.
+        self.assertEqual(img.boot_reserve(1374389535, 2, ("bios", "uefi-restore-ram-otherdisk")), (7.3, 9.0))
+        self.assertEqual(img.boot_reserve(1374389535, 2, ("bios", "uefi-backup-ram")), (1.8, 9.0))
         for ceil, n in (((29.0, 23.2), 4), ((9.0, 10.1), 4), ((3.0, 6.0), 4), ((9.0, 10.1), 2)):
             w = img.boot_width(ceil, n)
             self.assertLessEqual(img.boot_reserve(1374389535, w)[1], ceil[1], ceil)
@@ -2253,6 +2265,16 @@ class BootPlan(unittest.TestCase):
         self.assertEqual(r.boot_plan("netbsd", "chopin"), (2, (2.0, 9.0)))
         self.assertEqual(r.boot_plan("netbsd", "cage"), (2, (1.0, 9.0)))
         self.assertEqual(r.boot_plan("linux", "choubox"), (1, (2.0, 4.5)))
+        r.modes = lambda plat: ("bios", "uefi", "uefi-restore-ram-otherdisk")
+        self.assertEqual(r.boot_plan("linux", "chopin"), (3, (7.3, 13.5)))
+        # The spec's own list, through modes_of.
+        r = img.Runner.__new__(img.Runner)
+        r.ctx = type("C", (), {"facts": {"chopin": {"preflight": {"ram": {"ceiling": [29.0, 23.2]}},
+                                                    "images": {"linux": {"test": {"size": 1374389535}}}}}})()
+        r.sf = type("S", (), {"entry": lambda self, p: {"modes": json.load(open(os.path.join(T2, "img", "spec.json")))
+                                                                  ["entries"][p]["modes"]}})()
+        self.assertEqual(r.boot_plan("linux", "chopin"), (4, (7.3, 18.0)))
+        self.assertEqual(img.modes_of(None, "linux"), img.DEFAULT_MODES)
 
 
 class ImgBoot(unittest.TestCase):
@@ -2305,7 +2327,7 @@ class Spec(unittest.TestCase):
             d = json.load(f)
         self.assertEqual(sorted(d["entries"]), sorted(tool_img.PLATFORMS))
         self.assertEqual(d["entries"]["linux"]["modes"], ["bios", "uefi", "uefi-secureboot", "cdrom", "uefi-toram", "uefi-toram-repo",
-                                                          "uefi-backup-ram"])
+                                                          "uefi-backup-ram", "uefi-restore-ram-otherdisk"])
         self.assertEqual(d["entries"]["netbsd"]["modes"], ["bios", "uefi"])
         self.assertEqual(d["soft"], ["qemu", "ovmf"])
         self.assertTrue(d["kinds"]["image"]["bins_from_image"])

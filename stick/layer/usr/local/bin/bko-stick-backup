@@ -80,6 +80,10 @@
 # top-level folder of / or a /home/<user>, never one the system can't boot
 # without.  What's left out is said in the snapshot's tags (excluded:PATH),
 # README.txt, the log, and the last line it prints.
+#
+# On a low-RAM boot ("Back up this PC" on a PC with under 3.0 GiB of RAM, or
+# bko.lowmem: docs/design/boot-menu.md) the whole run is pinned to 2 CPUs and
+# the archiver capped at 2 threads (bko-stick-lib's lowmem_cap); the backup is the same.
 
 set -uo pipefail
 export LC_ALL=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -661,6 +665,9 @@ PROFILE=$WORK/archiver-profile.toml
 (umask 077 && : >"$PROFILE") || die "can't write $PROFILE"
 rm -f "$RUN"/log/{init,open,backup,backup-esp,merge,snapshots,check,tag,tag-q46,tag-partial}.log
 [[ $DRY == yes ]] && say "dry run: nothing will be written"
+# Low-RAM mode (boot-menu.md, LR2 and "Automatic low-RAM mode"): the archiver's thread cap,
+# before anything runs one (bko-stick-lib).
+lowmem_cap
 
 if [[ -n $PW ]]; then
     [[ -s $PW ]] || die "--password-file $PW is empty or missing"
@@ -1629,9 +1636,10 @@ fi
     [[ ! -d $MDIR/layouts ]] || echo "Backups made before 2026-12 carry none: layouts/ has theirs, by the run's time."
     echo
     echo "To restore this machine (it ERASES the disks it restores onto):"
-    echo "  1. Boot the machine from this stick and choose 'Restore this PC from this"
-    echo "     stick' (in the boot menu, or item 6 of the stick's menu).  Or, by hand,"
-    echo "     from the stick's shell:"
+    echo "  1. Boot the machine from this stick and choose 'Restore this PC': at the"
+    echo "     top of the boot menu (it runs from RAM; on a PC with less than 3.0 GiB"
+    echo "     of RAM from the stick, by itself: leave it plugged in then), or item 6"
+    echo "     of the stick's console menu.  Or, by hand, from the stick's shell:"
     echo "  2. mkdir -p /mnt/bko-stick-backup; mount -o ro LABEL=$NAME /mnt/bko-stick-backup"
     echo "     (the stick's partition $PARTNO; unplug any other disk labelled $NAME first)"
     echo "  3. M=/mnt/bko-stick-backup/backotter/machines/$mid"

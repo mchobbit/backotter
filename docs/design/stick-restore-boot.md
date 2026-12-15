@@ -225,9 +225,8 @@ their next backup.
 
 - **Backups and their format:** partition 4's layout, the repository, the
   tags, `bko-stick-backup`'s checks.
-- **Scope:** what v1 backs up (plain partitions) is what this restores.
-  When backups widen (LUKS, LVM, btrfs...), the restore follows, since
-  `bko-holt load` already does those stacks.
+- **Scope:** what the backup takes is what this restores: plain partitions
+  (v1), and since 2026-12-09 stacked disks ("Stacked backups" below).
 - **The rescue TUI (rescue-tui.md):** it can call `bko-stick-restore` later,
   or replace it once BACKOTTER carries a system.json for partition 4's
   backups (stick-backup.md, "Later").
@@ -413,5 +412,34 @@ The stick-stacks.md "S5 built" section has the details.
 - **Unchanged:** the GRUB and console entries still show only when the stick
   holds a finished backup (until boot-menu.md, 2026-12-11: always shown).
 
-QEMU cases written, not yet run: Q37's dry run, Q40 (round trips), Q41
-(degraded), Q42 (TPM2 re-enrol).
+- **Built degraded without fstab's ESP disk (A1, the user, 2026-12-14).**
+  When the disk holding the ESP fstab mounts at `/boot/efi` is the one
+  missing, a surviving ESP copy that holds this system's loader (or
+  `EFI/BOOT`), preferably on a disk of the degraded array or pool, takes
+  the vfat UUID fstab names, and load's boot stage mounts it at `/boot/efi`
+  (after the D8 compare).  fstab is not edited.  The confirm and result
+  screens name that disk and say never to connect the old disk again (two
+  filesystems with one UUID), and say when no UEFI boot entry could be made
+  for it.  When fstab mounts another ESP (debian13-stack's `/boot/efi2`) and
+  no copy qualifies, nothing moves: the boot loader goes there, and the
+  screens say the first boot may stop for `/boot/efi` without `nofail`.
+  With no usable ESP left at all, the restore refuses before ERASE,
+  whatever the boot loader; a loader that is only restored, never installed
+  (shim, rEFInd, Limine), needs a copy that holds it.  A BIOS system backed
+  up from a stick started by UEFI, its only GRUB disk missing, is refused
+  with that reason: make the backup again from a stick started by BIOS.
+- **Alpine onto NVMe or SD (C1, the user, 2026-12-14).** When a target disk
+  is NVMe (or mmcblk) and the restored `/etc/mkinitfs/mkinitfs.conf`'s
+  features lack `nvme` (or `mmc`), load adds that word, in place (inode,
+  mode, owner, label kept; mtime the edit's), remakes the initramfs and
+  says so.  Any other restore leaves the file byte for byte.  The kernel
+  command line is not touched; Q40 showed it isn't needed.
+- **Atimes of btrfs alias mount points (B1, the user, 2026-12-14).** The
+  mount-point directories a btrfs root shows bare inside itself (leap16's
+  `/.snapshots/1/snapshot/home` and the like) get the source's atimes back,
+  as every other path does.
+
+QEMU (stick-stacks.md has the cells): Q37's dry run, Q40 (round trips),
+Q41 (degraded, disk 0 missing included) and Q42 (TPM2 re-enrol) PASS,
+on chopin and cinqcent, 2026-12-10 to 2026-12-15 (stick-stacks.md,
+"Finish (20261214og1)").

@@ -81,6 +81,8 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
         .envs(c.env.iter().map(|(k, v)| (k, v)))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // The archiver's thread cap, when the step has one (archcap.rs).
+    super::archcap::pin(&mut cmd, &c.env);
     // No stdin given: the terminal's, so cryptsetup can ask for a passphrase.
     cmd.stdin(if c.stdin.is_some() {
         Stdio::piped()
@@ -517,6 +519,8 @@ fn run_cmd_json_out(
         .envs(c.env.iter().map(|(k, v)| (k, v)))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // The archiver's thread cap, when the step has one (archcap.rs).
+    super::archcap::pin(&mut cmd, &c.env);
     // No prompt can be answered: nothing reads a terminal's input.
     cmd.stdin(if c.stdin.is_some() {
         Stdio::piped()
@@ -4958,6 +4962,23 @@ mod tests {
             ]),
             FailureCode::CmdFailed
         );
+        // Ubuntu's, its fallback path kept (GRUB_KEEP_FALLBACK): as the
+        // bare command, with and without --no-nvram.
+        let keep = |last: &str| {
+            code(&[
+                "chroot",
+                "/mnt/bko-target",
+                "sh",
+                "-c",
+                crate::load::commands::GRUB_KEEP_FALLBACK,
+                "sh",
+                "grub-install",
+                "--target=x86_64-efi",
+                last,
+            ])
+        };
+        assert_eq!(keep("--no-nvram"), FailureCode::CmdFailed);
+        assert_eq!(keep("--recheck"), FailureCode::EfiVars);
         assert_eq!(
             code(&["chroot", "/mnt/bko-target", "update-grub"]),
             FailureCode::CmdFailed

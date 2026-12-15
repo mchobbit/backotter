@@ -419,7 +419,9 @@ efivarfs bound in):
      GRUB, by eos-dracut, and Garuda, by garuda-dracut-support, name each
      image after its kernel's package: their own `dracut-rebuild`);
    - mkinitcpio (Arch and its family): `mkinitcpio -P`; mkinitfs (Alpine):
-     `mkinitfs K` for each kernel;
+     `mkinitfs K` for each kernel, after adding `nvme` or `mmc` to
+     mkinitfs.conf's features when a disk restored onto needs it and they
+     lack it (`load/mkinitfs.rs`);
    - Gentoo (docs/design/gentoo.md, docs/design/gentoo-finish.md):
      installkernel's `install.conf` names the generator and the layout.
      With the `grub` or `compat` layout, dracut makes each kernel's image

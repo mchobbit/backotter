@@ -978,11 +978,13 @@ impl Builder<'_> {
     }
 
     /// After the restore: the restored key files put in for the temporary
-    /// ones, and /var/backups' metadata backup written again for the new
-    /// provider (D5).
+    /// ones, and /var/backups' and /boot's metadata backups written again
+    /// for the new providers (D5), all providers' at once (`backup_script`).
     pub(crate) fn geli_boot(&mut self) -> Vec<Cmd> {
         let t = self.opts.target.clone();
+        let q = crate::load::shell_quote;
         let mut out = Vec::new();
+        let mut backs = Vec::new();
         for p in providers(self.layout) {
             let (Some(dev), Some(m)) = (self.names.dev(&p.src), p.meta.clone()) else {
                 continue;
@@ -1056,24 +1058,171 @@ impl Builder<'_> {
             if !cands.contains(&base) {
                 cands.push(base);
             }
-            // Each word shell-quoted; $n too, when a name needs it (a plain
-            // name's script stays as it was).
-            let q = crate::load::shell_quote;
-            let n = if cands.iter().all(|c| q(c) == *c) {
-                "$n"
-            } else {
-                "\"$n\""
-            };
-            let list = cands.iter().map(|c| q(c)).collect::<Vec<_>>().join(" ");
-            let b = q(&format!("{t}/var/backups"));
-            let (qd, qb) = (q(&dev), q(&format!("{t}/var/backups/{tgt}.eli")));
+            backs.push(Backup {
+                src: p.src.clone(),
+                dev,
+                tgt,
+                cands,
+            });
+        }
+        if !backs.is_empty() {
+            let srcs = backs
+                .iter()
+                .map(|b| b.src.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let one = backs.len() == 1;
+            let meta = format!("{RUN_DIR}/geli-meta");
             out.push(
-                Cmd::new(&["sh", "-c", &format!("f=; for n in {list}; do [ ! -f {b}/{n}.eli ] || f=1; done; [ -z \"$f\" ] || {{ (umask 077; geli backup {qd} {qb}) && for n in {list}; do [ {n} = {} ] || rm -f {b}/{n}.eli; done; }}", q(&tgt))])
-                    .why(format!("{}: /var/backups' GELI metadata backup, written again for the new provider (the restored one is the old provider's)", p.src)),
+                Cmd::new(&["sh", "-c", &format!("b={}; {}", q(&format!("{t}/var/backups")), backup_script(&backs, &meta))])
+                    .why(if one {
+                        format!("{srcs}: /var/backups' GELI metadata backup, written again for the new provider (the restored one is the old provider's)")
+                    } else {
+                        format!("{srcs}: /var/backups' GELI metadata backups, written again for the new providers (the restored ones are the old providers'), every one before any old name goes")
+                    }),
+            );
+            // The same for /boot's (geli.md load step 5): bsdinstall's
+            // boot-pool layout makes its provider with `geli init -B
+            // /boot/PROV.eli`, and its /boot is a link into the boot pool
+            // (bootpool/boot), so the directory is the link's, when that
+            // stays in the target; never one outside it (the rescuer's).
+            let qt = q(&t);
+            out.push(
+                Cmd::new(&["sh", "-c", &format!("b=$(realpath {bt} 2>/dev/null) || exit 0; case $b in {qt}/*) ;; *) echo \"/boot leads outside the target ($b): its GELI metadata backups are left as they are\" >&2; exit 0 ;; esac; {}", backup_script(&backs, &meta), bt = q(&format!("{t}/boot")))])
+                    .why(if one {
+                        format!("{srcs}: /boot's GELI metadata backup (geli init -B, the boot-pool layout's), written again for the new provider (the restored one is the old provider's)")
+                    } else {
+                        format!("{srcs}: /boot's GELI metadata backups (geli init -B, the boot-pool layout's), written again for the new providers (the restored ones are the old providers'), every one before any old name goes")
+                    }),
             );
         }
         out
     }
+}
+
+/// One provider's metadata backup, to be written again (`geli_boot`): the
+/// new provider's device, the backup's name for it (`geli init -B`'s
+/// default, the device's), and the names the source's backup may have.
+struct Backup {
+    src: String,
+    dev: String,
+    tgt: String,
+    cands: Vec<String>,
+}
+
+/// The script that writes the backups again in the directory `$b`, using
+/// the directory `meta` (load's, in RAM) for the new providers' metadata
+/// as read now.  First which providers had a backup there, all of them
+/// before anything is written; then every new backup read into `meta`, and
+/// only when all are read each put in place; then each written one's old
+/// names removed, never a name some provider's new backup now holds.  One
+/// provider's new name can be another's old one (a mirror restored with its
+/// disks' names shifted or swapped).  Nothing but the backups' own names is
+/// written in `$b` when no name is shared so, so a name kept (the source's
+/// device and the new one the same) is written over in place and the
+/// directory keeps the times the restore gave it.
+///
+/// The boot stage runs again (after a rescue reboot, or a retry after a
+/// failed step), so the script must too: a name that is another
+/// provider's new name counts as this provider's old backup only while it
+/// isn't that provider's metadata as it is now (an old backup describes a
+/// master key and salt that no longer exist), and a provider's own new name
+/// holding its own metadata means it had one.  Once one provider's new
+/// backup goes over another's old name, the names alone can no longer tell
+/// (a write stopped part-way leaves a name holding neither), so when names
+/// are shared, which providers had one is kept in `$b/.bko-had`, written
+/// and synced before the first name is written over and removed only when
+/// all is done; a run that finds it takes it as it is.  A provider whose
+/// backup can't be read fails the script with every name as it was.
+fn backup_script(bs: &[Backup], meta: &str) -> String {
+    let q = crate::load::shell_quote;
+    let at = |n: &str| format!("\"$b\"/{}", q(&format!("{n}.eli")));
+    let owner = |n: &str| bs.iter().position(|b| b.tgt == n);
+    let shared = bs
+        .iter()
+        .enumerate()
+        .any(|(i, b)| b.cands.iter().any(|n| owner(n).is_some_and(|j| j != i)));
+    let had = "\"$b\"/.bko-had";
+    let mut s = format!(
+        "umask 077; d={}; rm -rf \"$d\"; mkdir -p \"$d\" || exit 1; trap 'rm -rf \"$d\"' EXIT; m() {{ [ -f \"$d\"/$1 ] || geli backup \"$2\" \"$d\"/$1 || exit 1; }}; ",
+        q(meta)
+    );
+    let mut find = String::new();
+    for (i, b) in bs.iter().enumerate() {
+        s += &format!("f{i}=; ");
+        for n in &b.cands {
+            match owner(n) {
+                Some(j) if j != i => {
+                    find += &format!(
+                        "[ ! -f {f} ] || {{ m {j} {dev}; cmp -s {f} \"$d\"/{j}; }} || f{i}=1; ",
+                        f = at(n),
+                        dev = q(&bs[j].dev)
+                    );
+                }
+                _ => find += &format!("[ ! -f {} ] || f{i}=1; ", at(n)),
+            }
+        }
+        if !b.cands.contains(&b.tgt) {
+            find += &format!(
+                "[ ! -f {f} ] || {{ m {i} {dev}; ! cmp -s {f} \"$d\"/{i}; }} || f{i}=1; ",
+                f = at(&b.tgt),
+                dev = q(&b.dev)
+            );
+        }
+    }
+    if shared {
+        let arms: String = bs
+            .iter()
+            .enumerate()
+            .map(|(i, b)| format!("{}) f{i}=1 ;; ", q(&b.tgt)))
+            .collect();
+        s += &format!(
+            "if [ -f {had} ]; then while read -r n; do case $n in {arms}esac; done < {had}; else {find}fi; "
+        );
+    } else {
+        s += &find;
+    }
+    // Every new backup read before any name is written: one that can't be
+    // leaves them all as they were.
+    for (i, b) in bs.iter().enumerate() {
+        s += &format!("[ -z \"$f{i}\" ] || m {i} {}; ", q(&b.dev));
+    }
+    if shared {
+        let any: String = (0..bs.len()).map(|i| format!("$f{i}")).collect();
+        let lines: String = bs
+            .iter()
+            .enumerate()
+            .map(|(i, b)| format!("[ -z \"$f{i}\" ] || echo {}; ", q(&b.tgt)))
+            .collect();
+        s += &format!(
+            "[ -z \"{any}\" ] || [ -f {had} ] || {{ {{ {lines}}} > {had}.new && mv {had}.new {had} && sync; }} || exit 1; "
+        );
+    }
+    // Written over an existing name, a backup keeps that file's inode,
+    // owner and mode, as geli backup's own write did.
+    for (i, b) in bs.iter().enumerate() {
+        s += &format!(
+            "[ -z \"$f{i}\" ] || cat \"$d\"/{i} > {} || exit 1; ",
+            at(&b.tgt)
+        );
+    }
+    for (i, b) in bs.iter().enumerate() {
+        let mut rm = String::new();
+        for n in b.cands.iter().filter(|n| **n != b.tgt) {
+            match owner(n) {
+                Some(j) => rm += &format!("[ -n \"$f{j}\" ] || rm -f {}; ", at(n)),
+                None => rm += &format!("rm -f {}; ", at(n)),
+            }
+        }
+        if !rm.is_empty() {
+            s += &format!("[ -z \"$f{i}\" ] || {{ {rm}}}; ");
+        }
+    }
+    if shared {
+        s += &format!("rm -f {had} || exit 1; ");
+    }
+    s += "exit 0";
+    s
 }
 
 #[cfg(test)]
@@ -2007,13 +2156,17 @@ mod tests {
         // Boot: the metadata backup again for the new provider (D5).
         let bt = stage(&b, Stage::Boot);
         let bk = bt.iter().find(|x| x.contains("geli backup")).unwrap();
-        assert!(
-            bk.contains(
-                "for n in vtbd0p3; do [ ! -f /mnt/bko-target/var/backups/$n.eli ] || f=1; done"
-            ),
-            "{bk}"
-        );
-        assert!(bk.contains("geli backup /dev/vtbd1p3 /mnt/bko-target/var/backups/vtbd1p3.eli) && for n in vtbd0p3; do [ $n = vtbd1p3 ] || rm -f"), "{bk}");
+        for want in [
+            "b=/mnt/bko-target/var/backups; ",
+            "f0=; [ ! -f \"$b\"/vtbd0p3.eli ] || f0=1; ",
+            "[ -z \"$f0\" ] || m 0 /dev/vtbd1p3; ",
+            "[ -z \"$f0\" ] || cat \"$d\"/0 > \"$b\"/vtbd1p3.eli || exit 1; ",
+            "[ -z \"$f0\" ] || { rm -f \"$b\"/vtbd0p3.eli; }; ",
+        ] {
+            assert!(bk.contains(want), "{want}: {bk}");
+        }
+        // One provider, no name shared: nothing else written in $b.
+        assert!(!bk.contains(".bko-had"), "{bk}");
         assert!(!bt.iter().any(|x| x.contains("setkey")));
     }
 
@@ -2456,6 +2609,463 @@ mod tests {
                 "geli setkey -n 0 -K /mnt/bko-target/boot/geli.key -i 3031038 -J {RUN_DIR}/keys/vtbd0p3.pass /dev/vtbd1p3"
             )
         );
+    }
+
+    /// geli.md load step 5 for bsdinstall's boot-pool layout (F11): the
+    /// provider made with `geli init -B /boot/PROV.eli` and keyed by both,
+    /// /boot a link into the boot pool.  The boot stage writes /boot's
+    /// metadata backup again for the new provider, after setkey (the backup
+    /// holds the key slots), through the link, removes the stale one, and
+    /// never writes where /boot leads outside the target.
+    #[test]
+    fn boot_pool_layouts_boot_backup_is_written_again_after_setkey() {
+        use crate::load::Stage;
+        use std::os::unix::fs::PermissionsExt;
+        let b = plan(
+            zfs_on_geli(|r| {
+                put(r, "keyed_by", Value::from("both"));
+                put(r, "keyfiles", Value::from(vec!["/boot/encryption.key"]));
+            }),
+            &["--key-file", "vtbd0p3=/k/geli.pass"],
+        );
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let bt = stage(&b, Stage::Boot);
+        let setkey = bt
+            .iter()
+            .position(|x| x.starts_with("geli setkey"))
+            .unwrap_or_else(|| panic!("{bt:?}"));
+        assert_eq!(
+            bt[setkey],
+            "geli setkey -n 0 -K /mnt/bko-target/boot/encryption.key -i 3031038 -J /k/geli.pass /dev/vtbd1p3"
+        );
+        let var = bt
+            .iter()
+            .position(|x| x.contains("/var/backups"))
+            .unwrap_or_else(|| panic!("{bt:?}"));
+        let boot = bt
+            .iter()
+            .position(|x| x.contains("realpath /mnt/bko-target/boot"))
+            .unwrap_or_else(|| panic!("{bt:?}"));
+        assert!(setkey < var && var < boot, "{bt:?}");
+        // The script itself, run with a geli that writes its arguments.
+        let script = b
+            .stage(Stage::Boot)
+            .iter()
+            .find(|c| c.argv.get(2).is_some_and(|a| a.contains("realpath")))
+            .map(|c| c.argv[2].clone())
+            .unwrap();
+        let tmp = crate::testutil::TempDir::new("geli-boot-backup");
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("geli"), "#!/bin/sh\necho \"$*\" >\"$3\"\n").unwrap();
+        std::fs::set_permissions(bin.join("geli"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let meta = tmp.path().join("run").display().to_string();
+        let run = |t: &std::path::Path| {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(
+                    script
+                        .replace("/mnt/bko-target", &t.display().to_string())
+                        .replace(RUN_DIR, &meta),
+                )
+                .env("PATH", &path)
+                .output()
+                .unwrap()
+        };
+        // /boot a relative link into the boot pool, the stale backup there.
+        let t = tmp.path().join("t");
+        std::fs::create_dir_all(t.join("bootpool/boot")).unwrap();
+        std::os::unix::fs::symlink("bootpool/boot", t.join("boot")).unwrap();
+        std::fs::write(t.join("bootpool/boot/vtbd0p3.eli"), "old").unwrap();
+        std::fs::write(t.join("bootpool/boot/other.eli"), "kept").unwrap();
+        let o = run(&t);
+        assert!(o.status.success(), "{o:?}");
+        assert!(!t.join("bootpool/boot/vtbd0p3.eli").exists());
+        let new = t.join("bootpool/boot/vtbd1p3.eli");
+        assert_eq!(
+            std::fs::read_to_string(&new).unwrap(),
+            format!("backup /dev/vtbd1p3 {meta}/geli-meta/0\n")
+        );
+        assert_eq!(std::fs::metadata(&new).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(t.join("bootpool/boot/other.eli")).unwrap(), "kept");
+        assert_eq!(std::fs::read_dir(t.join("bootpool/boot")).unwrap().count(), 2);
+        // No backup of the source's there: nothing written.
+        let t2 = tmp.path().join("t2");
+        std::fs::create_dir_all(t2.join("boot")).unwrap();
+        let o = run(&t2);
+        assert!(o.status.success(), "{o:?}");
+        assert_eq!(std::fs::read_dir(t2.join("boot")).unwrap().count(), 0);
+        // /boot leading outside the target: left alone, said so.
+        let t3 = tmp.path().join("t3");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&t3).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("vtbd0p3.eli"), "rescuer's").unwrap();
+        std::os::unix::fs::symlink(&outside, t3.join("boot")).unwrap();
+        let o = run(&t3);
+        assert!(o.status.success(), "{o:?}");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("/boot leads outside the target"), "{o:?}");
+        assert_eq!(std::fs::read_to_string(outside.join("vtbd0p3.eli")).unwrap(), "rescuer's");
+        assert!(!outside.join("vtbd1p3.eli").exists());
+    }
+
+    /// A mirror's backups, written again together: one provider's new
+    /// name another's old one (names shifted by the rescuer's disk, or
+    /// swapped), each provider still ends with its own fresh backup and
+    /// no old one is left; a provider with none on the source gets none;
+    /// when one provider's backup fails, every name stays as it was and
+    /// the script fails.  The boot stage runs again (a rescue reboot, a
+    /// retry): every case ends the same after a second run, and a failed
+    /// run's retry ends as a run that never failed, also one stopped while
+    /// writing a name over another provider's old one, or a failed run
+    /// after that; a name kept leaves the directory's times alone.
+    #[test]
+    fn a_mirrors_backups_survive_shifted_and_swapped_names() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = crate::testutil::TempDir::new("geli-mirror-backup");
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // A geli that writes its device into the backup (a provider's
+        // metadata as it is now), failing for the device $FAIL names.
+        std::fs::write(
+            bin.join("geli"),
+            "#!/bin/sh\n[ \"$2\" != \"$FAIL\" ] || exit 1\necho \"$2\" >\"$3\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(bin.join("geli"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A cat that fails with $FAIL "cat", its target already truncated
+        // by the shell (a write stopped part-way, or a full disk).
+        std::fs::write(
+            bin.join("cat"),
+            "#!/bin/sh\n[ \"$FAIL\" != cat ] || exit 1\nexec /bin/cat \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(bin.join("cat"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let meta = tmp.path().join("meta").display().to_string();
+        let bk = |src: &str, dev: &str| Backup {
+            src: src.into(),
+            dev: format!("/dev/{dev}"),
+            tgt: dev.into(),
+            cands: vec![src.into()],
+        };
+        // The script run once per entry of `fails` (each the device whose
+        // backup fails in that run, or ""), in one directory.
+        let runs = |name: &str, bs: &[Backup], have: &[&str], fails: &[&str]| {
+            let d = tmp.path().join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            // As geli init -B leaves them (a backup written over one
+            // keeps its mode).
+            for h in have {
+                let x = d.join(format!("{h}.eli"));
+                std::fs::write(&x, "old").unwrap();
+                std::fs::set_permissions(&x, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let mut ok = Vec::new();
+            for fail in fails {
+                let o = std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(format!("b={}; {}", d.display(), backup_script(bs, &meta)))
+                    .env("PATH", &path)
+                    .env("FAIL", fail)
+                    .output()
+                    .unwrap();
+                ok.push(o.status.success());
+                // load's scratch directory never outlives a run.
+                assert!(!std::path::Path::new(&meta).exists(), "{name}");
+            }
+            let mut l: Vec<(String, String)> = std::fs::read_dir(&d)
+                .unwrap()
+                .map(|e| {
+                    let e = e.unwrap();
+                    let m = e.metadata().unwrap().permissions().mode() & 0o777;
+                    let c = std::fs::read_to_string(e.path()).unwrap();
+                    (
+                        e.file_name().to_string_lossy().to_string(),
+                        format!("{} {m:o}", c.trim()),
+                    )
+                })
+                .collect();
+            l.sort();
+            (ok, l)
+        };
+        let f = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+            v.iter().map(|(a, b)| ((*a).to_string(), (*b).to_string())).collect()
+        };
+        // Shifted: the rescuer is vtbd0, so vtbd0p4 -> vtbd1p4 -> vtbd2p4.
+        let shift = [bk("vtbd0p4", "vtbd1p4"), bk("vtbd1p4", "vtbd2p4")];
+        let both = f(&[
+            ("other.eli", "old 600"),
+            ("vtbd1p4.eli", "/dev/vtbd1p4 600"),
+            ("vtbd2p4.eli", "/dev/vtbd2p4 600"),
+        ]);
+        let have = ["vtbd0p4", "vtbd1p4", "other"];
+        assert_eq!(runs("shift", &shift, &have, &[""]), (vec![true], both.clone()));
+        // Run again: vtbd1p4.eli is the first provider's new backup now,
+        // not the second's old one.
+        assert_eq!(runs("shift2", &shift, &have, &["", ""]), (vec![true, true], both.clone()));
+        // The second provider's backup fails: nothing changes; the retry
+        // ends as one run would have.
+        assert_eq!(
+            runs("shiftbad", &shift, &have, &["/dev/vtbd2p4"]),
+            (
+                vec![false],
+                f(&[("other.eli", "old 600"), ("vtbd0p4.eli", "old 600"), ("vtbd1p4.eli", "old 600")])
+            )
+        );
+        assert_eq!(
+            runs("shiftretry", &shift, &have, &["/dev/vtbd2p4", "", ""]),
+            (vec![false, true, true], both)
+        );
+        // Swapped: ada0p4 <-> ada1p4.
+        let swap = [bk("ada0p4", "ada1p4"), bk("ada1p4", "ada0p4")];
+        let swapped = f(&[("ada0p4.eli", "/dev/ada0p4 600"), ("ada1p4.eli", "/dev/ada1p4 600")]);
+        assert_eq!(
+            runs("swap", &swap, &["ada0p4", "ada1p4"], &["", ""]),
+            (vec![true, true], swapped)
+        );
+        // The second provider had no backup on the source: still none,
+        // also after a second run.
+        assert_eq!(
+            runs("one", &shift, &["vtbd0p4"], &["", ""]),
+            (vec![true, true], f(&[("vtbd1p4.eli", "/dev/vtbd1p4 600")]))
+        );
+        // Only the second had one: vtbd1p4.eli is its old backup, the
+        // first provider's new name.
+        assert_eq!(
+            runs("second", &shift, &["vtbd1p4"], &["", ""]),
+            (vec![true, true], f(&[("vtbd2p4.eli", "/dev/vtbd2p4 600")]))
+        );
+        // No backups there at all: nothing written.
+        assert_eq!(runs("none", &shift, &[], &["", ""]), (vec![true, true], vec![]));
+        // A name kept (the source's device and the new one the same).
+        let same = [bk("vtbd0p4", "vtbd0p4")];
+        assert_eq!(
+            runs("same", &same, &["vtbd0p4"], &["", ""]),
+            (vec![true, true], f(&[("vtbd0p4.eli", "/dev/vtbd0p4 600")]))
+        );
+        // A run stopped between its writes (power lost): the first
+        // provider's backup in place over the second's old one, the
+        // second's not yet written.  The next run still knows the second
+        // had one.
+        let d = tmp.path().join("stopped");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("vtbd0p4.eli"), "old").unwrap();
+        std::fs::write(d.join("vtbd1p4.eli"), "/dev/vtbd1p4\n").unwrap();
+        std::fs::write(d.join(".bko-had"), "vtbd1p4\nvtbd2p4\n").unwrap();
+        for p in std::fs::read_dir(&d).unwrap() {
+            std::fs::set_permissions(p.unwrap().path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_eq!(
+            runs("stopped", &shift, &[], &[""]),
+            (
+                vec![true],
+                f(&[("vtbd1p4.eli", "/dev/vtbd1p4 600"), ("vtbd2p4.eli", "/dev/vtbd2p4 600")])
+            )
+        );
+        // The first write stopped part-way over a name the second provider
+        // never had (vtbd1p4.eli left empty): the retry still gives it none.
+        let one = f(&[("vtbd1p4.eli", "/dev/vtbd1p4 600")]);
+        assert_eq!(runs("cutone", &shift, &["vtbd0p4"], &["cat", ""]), (vec![false, true], one.clone()));
+        assert_eq!(runs("cutone2", &shift, &["vtbd0p4"], &["cat", "", ""]), (vec![false, true, true], one));
+        // The same over the second's old backup, then a run whose backup
+        // fails, then the retry: the second keeps its backup.
+        let both = f(&[("vtbd1p4.eli", "/dev/vtbd1p4 600"), ("vtbd2p4.eli", "/dev/vtbd2p4 600")]);
+        assert_eq!(
+            runs("cutbad", &shift, &["vtbd0p4", "vtbd1p4"], &["cat", "/dev/vtbd2p4", ""]),
+            (vec![false, false, true], both)
+        );
+        assert_eq!(
+            runs("cutswap", &swap, &["ada0p4", "ada1p4"], &["cat", "/dev/ada0p4", "", ""]),
+            (
+                vec![false, false, true, true],
+                f(&[("ada0p4.eli", "/dev/ada0p4 600"), ("ada1p4.eli", "/dev/ada1p4 600")])
+            )
+        );
+        // A name kept: written over in place, the directory's times as the
+        // restore set them.
+        let d = tmp.path().join("kept");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("vtbd0p4.eli"), "old").unwrap();
+        let st = std::process::Command::new("touch")
+            .args(["-t", "200101010000"])
+            .arg(&d)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let before = std::fs::metadata(&d).unwrap().modified().unwrap();
+        let o = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("b={}; {}", d.display(), backup_script(&same, &meta)))
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        assert_eq!(std::fs::read_to_string(d.join("vtbd0p4.eli")).unwrap(), "/dev/vtbd0p4\n");
+        assert_eq!(std::fs::metadata(&d).unwrap().modified().unwrap(), before);
+    }
+
+    /// The boot-pool layout's ESP (F11): fstab says /boot/efi, /boot being
+    /// a link to bootpool/boot, and the source had it mounted at
+    /// /bootpool/boot/efi (`mount -p`, resolved).  The mount stage mounts it
+    /// there, so its directory doesn't stand where the restore makes the
+    /// link, and the restore spares that msdosfs root's errors; a source
+    /// whose mount is fstab's own path is mounted there as before.
+    #[test]
+    fn an_esp_below_a_link_is_mounted_where_the_source_had_it() {
+        use crate::load::Stage;
+        let text = std::fs::read_to_string(format!(
+            "{}/tests/corpus/freebsd15-geli/src.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let k = [
+            "--key-file",
+            "vtbd0p3=/k/geli.pass",
+            "--repo",
+            "/root/repo",
+            "--password-file",
+            "/root/pw",
+            "--archiver",
+            "/root/rustic-bko",
+        ];
+        let moved = text.replace("\"target\": \"/boot/efi\"", "\"target\": \"/bootpool/boot/efi\"");
+        assert_ne!(moved, text);
+        let b = plan(j(&moved), &k);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let m = stage(&b, Stage::Mount);
+        assert!(
+            m.contains(&"mkdir -p /mnt/bko-target/bootpool/boot/efi".to_string()),
+            "{m:?}"
+        );
+        assert!(
+            m.iter().any(|x| x.starts_with("mount -t msdosfs") && x.ends_with(" /mnt/bko-target/bootpool/boot/efi")),
+            "{m:?}"
+        );
+        assert!(!m.iter().any(|x| x.contains("/mnt/bko-target/boot/efi")), "{m:?}");
+        let fat: String = b
+            .stage(Stage::Restore)
+            .iter()
+            .filter_map(|c| c.stdin.clone())
+            .collect();
+        assert!(fat.contains("[WARN] restore bootpool/boot/efi: chmod failed."), "{fat}");
+        assert!(!fat.contains("[WARN] restore boot/efi: chmod failed."), "{fat}");
+        let r = stage(&b, Stage::Restore).join("\n");
+        assert!(r.contains("the root of /bootpool/boot/efi: msdosfs"), "{r}");
+        // As fstab says, where the source had it there.
+        let b = plan(j(&text), &k);
+        let m = stage(&b, Stage::Mount);
+        assert!(m.contains(&"mkdir -p /mnt/bko-target/boot/efi".to_string()), "{m:?}");
+        assert!(!m.iter().any(|x| x.contains("bootpool")), "{m:?}");
+        // A mount elsewhere whose last component isn't fstab's: fstab's.
+        let other = text.replace("\"target\": \"/boot/efi\"", "\"target\": \"/mnt/esp\"");
+        let m = stage(&plan(j(&other), &k), Stage::Mount);
+        assert!(m.contains(&"mkdir -p /mnt/bko-target/boot/efi".to_string()), "{m:?}");
+    }
+
+    /// The restored zpool.cache files: every pool's cachefile set to the
+    /// first (/etc/zfs's), the others given its contents, each where it
+    /// really is (/boot a relative link into bootpool); one leading outside
+    /// the target is left; two paths to one file are one.
+    #[test]
+    fn every_zpool_cache_names_the_new_pools() {
+        use crate::load::Stage;
+        use std::os::unix::fs::PermissionsExt;
+        let text = std::fs::read_to_string(format!(
+            "{}/tests/corpus/freebsd15-geli/src.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let b = plan(j(&text), &["--key-file", "vtbd0p3=/k/geli.pass"]);
+        let script = b
+            .stage(Stage::Boot)
+            .iter()
+            .find(|c| c.argv.get(2).is_some_and(|a| a.contains("zpool set cachefile")))
+            .map(|c| c.argv[2].clone())
+            .unwrap_or_else(|| panic!("{:?}", stage(&b, Stage::Boot)));
+        assert!(script.contains("for p in zroot; do"), "{script}");
+        let tmp = crate::testutil::TempDir::new("zpool-cache");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = root.join("zpool.log");
+        std::fs::write(
+            bin.join("zpool"),
+            format!(
+                "#!/bin/sh\n[ \"$1\" = set ] || exit 1\necho \"$*\" >>{}\necho \"$3\" >\"${{2#cachefile=}}\"\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(bin.join("zpool"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let run = |t: &std::path::Path| {
+            let _ = std::fs::remove_file(&log);
+            let o = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(script.replace("/mnt/bko-target", &t.display().to_string()))
+                .env("PATH", &path)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{o:?}");
+            (
+                std::fs::read_to_string(&log).unwrap_or_default(),
+                String::from_utf8_lossy(&o.stderr).to_string(),
+            )
+        };
+        // Both, /boot a relative link into the boot pool.
+        let t = root.join("t");
+        std::fs::create_dir_all(t.join("etc/zfs")).unwrap();
+        std::fs::create_dir_all(t.join("bootpool/boot/zfs")).unwrap();
+        std::os::unix::fs::symlink("bootpool/boot", t.join("boot")).unwrap();
+        std::fs::write(t.join("etc/zfs/zpool.cache"), "old").unwrap();
+        std::fs::write(t.join("bootpool/boot/zfs/zpool.cache"), "old").unwrap();
+        std::fs::set_permissions(
+            t.join("bootpool/boot/zfs/zpool.cache"),
+            std::fs::Permissions::from_mode(0o640),
+        )
+        .unwrap();
+        let (l, _) = run(&t);
+        assert_eq!(l, format!("set cachefile={}/etc/zfs/zpool.cache zroot\n", t.display()));
+        assert_eq!(std::fs::read_to_string(t.join("etc/zfs/zpool.cache")).unwrap(), "zroot\n");
+        assert_eq!(
+            std::fs::read_to_string(t.join("bootpool/boot/zfs/zpool.cache")).unwrap(),
+            "zroot\n"
+        );
+        let m = std::fs::metadata(t.join("bootpool/boot/zfs/zpool.cache")).unwrap();
+        assert_eq!(m.permissions().mode() & 0o777, 0o640);
+        // /boot/zfs's alone.
+        let t2 = root.join("t2");
+        std::fs::create_dir_all(t2.join("boot/zfs")).unwrap();
+        std::fs::write(t2.join("boot/zfs/zpool.cache"), "old").unwrap();
+        let (l, _) = run(&t2);
+        assert_eq!(l, format!("set cachefile={}/boot/zfs/zpool.cache zroot\n", t2.display()));
+        assert!(!t2.join("etc/zfs/zpool.cache").exists());
+        // /boot leading outside the target: left as it is.
+        let t3 = root.join("t3");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(outside.join("zfs")).unwrap();
+        std::fs::write(outside.join("zfs/zpool.cache"), "theirs").unwrap();
+        std::fs::create_dir_all(t3.join("etc/zfs")).unwrap();
+        std::fs::write(t3.join("etc/zfs/zpool.cache"), "old").unwrap();
+        std::os::unix::fs::symlink(&outside, t3.join("boot")).unwrap();
+        let (l, e) = run(&t3);
+        assert_eq!(l, format!("set cachefile={}/etc/zfs/zpool.cache zroot\n", t3.display()));
+        assert_eq!(std::fs::read_to_string(outside.join("zfs/zpool.cache")).unwrap(), "theirs");
+        assert!(e.contains("/boot/zfs/zpool.cache leads outside the target"), "{e}");
+        // Two paths to one file: one.
+        let t4 = root.join("t4");
+        std::fs::create_dir_all(t4.join("etc/zfs")).unwrap();
+        std::fs::create_dir_all(t4.join("boot")).unwrap();
+        std::fs::write(t4.join("etc/zfs/zpool.cache"), "old").unwrap();
+        std::os::unix::fs::symlink("../etc/zfs", t4.join("boot/zfs")).unwrap();
+        let (l, _) = run(&t4);
+        assert_eq!(l, format!("set cachefile={}/etc/zfs/zpool.cache zroot\n", t4.display()));
+        // None: nothing set.
+        let t5 = root.join("t5");
+        std::fs::create_dir_all(&t5).unwrap();
+        assert_eq!(run(&t5).0, "");
     }
 
     #[test]

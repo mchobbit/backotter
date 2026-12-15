@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # img-refresh-rescue.sh COMMIT [PLATFORM...]: the bko-rescue the next images
 # are built with (docs/design/rescue-tui.md, "The set and the images", RT9).
+# Every image carries it, as bko-holt (since 2026-12-14): an image build
+# without the platform's bko-rescue here is refused, so refresh it from the
+# same COMMIT as holt-bin's (img-refresh-holt.sh), or a later one.
 # Copies build-holt.sh's HOLT_CRATE=rescue builds, RESCUE_BUILD/PLATFORM/
 # bko-rescue (default /bkoscratch/rescue-build/bin, build-holt.sh's default
 # HOLT_OUT), to RESCUE_BIN/PLATFORM/bko-rescue (default BKO_WORK/rescue-bin)

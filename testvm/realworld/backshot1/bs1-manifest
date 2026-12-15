@@ -392,6 +392,36 @@ CLOUD_INIT_FIRST = [
 # mldsa44_ed25519).  Only with no host key in the baseline: a key it has
 # stays held (EXPECTED's rsa, ecdsa and dsa aside).
 SSH_HOST_KEYS = "etc/ssh/ssh_host_*"
+# systemd's: a system that has never finished a boot has neither .updated
+# stamp, and systemd-update-done.service writes both at the end of its first
+# (rocky10-raid5, Q40 20261210b on chopin and cinqcent; the first round's
+# restore, which didn't boot, had both paths below exactly as the source).
+# Only with both stamps missing in the baseline and both there after:
+#   etc/udev/hwdb.bin  systemd-hwdb-update.service (ConditionNeedsUpdate=/etc)
+#     compiles it again, from the same hwdb.d: a new mtime, the same
+#     otherwise.  Other bytes, mode, owner or label stay unexpected.
+#   tmp  systemd-tmpfiles (tmp.conf's /tmp) gives it the policy's label; the
+#     installer had left the root_t it was made with.  That one change of
+#     label and nothing else: a mode or owner is "changed", another label or
+#     attribute stays in "xattrs".
+UPDATE_STAMPS = ["etc/.updated", "var/.updated"]
+HWDB_UPDATE_UNIT = "usr/lib/systemd/system/systemd-hwdb-update.service"
+HWDB_REMADE = ["etc/udev/hwdb.bin"]
+TMPFILES_TMP = "usr/lib/tmpfiles.d/tmp.conf"
+TMP_LABELS = (b"system_u:object_r:root_t:s0\x00", b"system_u:object_r:tmp_t:s0\x00")
+
+# Alpine restored onto an NVMe disk or an SD card: load adds that disk's word
+# to mkinitfs.conf's features when they lack it (holt/src/load/mkinitfs.rs; the
+# user's decision, 2026-12-14).  The list of the restored system has what the
+# file would hash to without the words load adds for the disks its root is on
+# (root_disks: nvme, mmc or both), at the end of the value as it adds them
+# (mkinitfs_without), so the change is expected only when the baseline's file
+# is that, byte for byte, with the same mode and owner: its mtime is load's.
+# Any other change of it, or of its attributes, is unexpected; so is the word
+# where the root's disk is another kind.
+MKINITFS_CONF = "etc/mkinitfs/mkinitfs.conf"
+MKINITFS_WITHOUT = "/mkinitfs-without"
+MKINITFS_ADDS = ("nvme", "mmc", "nvme mmc")
 
 # Proxmox VE (a baseline with pvebanner: docs/design/proxmox.md).  These are
 # written again with the same bytes: pvebanner.service writes etc/issue at
@@ -493,6 +523,15 @@ PCLINUXOS_EXPECTED = ["etc/adjtime", ".dbus/session-bus/*"]
 RUNIT_SOURCE = "usr/share/runit/sv.now"
 RUNIT_CHANGED = ["usr/share/runit/sv.now/*/.meta/wtime", "etc/runit/override-sysv.d/*.pkgrunit"]
 RUNIT_ADDED = ["etc/runit/override-sysv.d/*.pkgrunit"]
+# Void's runit (void-runit; a baseline with the script itself): every
+# shutdown sources etc/runit/shutdown.d/40-hwclock.sh, whose "hwclock
+# --systohc --utc" (rc.conf's HARDWARECLOCK) writes the time into
+# etc/adjtime (void-zbm-enc, Q40 20261214og1; the first round's restore,
+# which didn't boot, had it exactly as the source).  Other bytes and mtime,
+# with the same size (only its two 10-digit times move), mode, owner and
+# attributes; made anew or gone, it is held.
+VOID_HWCLOCK = "etc/runit/shutdown.d/40-hwclock.sh"
+VOID_CHANGED = ["etc/adjtime"]
 
 # pearOS NiceC0re 2026.11 (docs/design/pearos.md, "Real run" and "Second
 # restore"; a baseline with its first-login setup's usr/local/bin/post_setup).
@@ -1536,6 +1575,20 @@ STEAMOS_EXPECTED = ["etc/steamos-atomupd", "etc/steamos-atomupd/remote-info.conf
                     "var/mnt/var/lib/systemd/random-seed", "var/mnt/var/lib/systemd/timesync/clock",
                     "var/mnt/var/lib/systemd/timers/*", "var/mnt/var/lib/NetworkManager/*",
                     "var/mnt/var/lib/bluetooth/*", "var/mnt/var/lib/sddm/*", "var/mnt/var/lib/iwd/*"]
+# steam.sh makes these two links of the user's home again at every start of
+# the Steam client (rm -f, ln -s), so Game Mode does at every boot: a new
+# mtime is right for them, and nothing else (steam_link_remade).
+STEAMOS_STEAM_LINK = re.compile(r"home/[^/]+/\.steam(?:path|pid)")
+# /usr/bin/steamos-wifi-set-backend (and steamos-polkit-helpers/
+# steamos-wifi-set-backend-privileged) writes NetworkManager's Wi-Fi backend
+# drop-in again at every boot with a Wi-Fi device, so the baseline's mtime is
+# the source's last boot and the after one is the restored system's (x13,
+# steamos-3.9.8-20261215-064141: 9 s into its first boot; the QEMU rehearsal
+# has no Wi-Fi device).  Only the booted slot's upper copy: its twin under
+# upper/previous/ and the other slot's stayed as they were, and the rootfs's
+# /etc is strict.  A new mtime alone, the bytes, owner, mode, size and flags
+# the same (steamos_boot_written).
+STEAMOS_WIFI_BACKEND = STEAMOS_UPPER + "NetworkManager/conf.d/99-valve-wifi-backend.conf"
 # Added by the restore: load's log, in home's offload (as var/log/bko-holt).
 STEAMOS_ADDED = ["home/.steamos/offload/var/log/bko-holt", "home/.steamos/offload/var/log/bko-holt/*"]
 # Each slot's /etc upper root and its overlay's lower (the slot's rootfs's
@@ -2212,6 +2265,27 @@ FREEBSD_REMADE = ["etc/zfs/exports"]
 FREEBSD_EXPECTED = ["entropy", "boot/entropy", "var/db/entropy/*", "var/run/*", "var/db/dhclient.leases.*", "root/.sh_history",
                     "home/*/.sh_history", "var/db/mounttab", "boot/zfs/zpool.cache", "var/db/ntpd.drift",
                     "var/db/pkg/local.sqlite-shm", ".sujournal", "*/.sujournal"]
+# The boot-pool layout (15.x's ZFSBOOT_BOOT_POOL, BackShot1's zfs-bootpool-geli,
+# family F): /boot is a link into the boot pool's boot/, mounted at
+# /bootpool, so the kernel is at bootpool/boot/kernel/kernel and a boot's
+# own files in /boot are matched there.  And bko-holt load writes the GELI
+# provider's metadata backup /boot/PROV.eli again for the new provider
+# (docs/design/geli.md load step 5, keyed_by: both), so its bytes differ
+# after every restore (seen at F11's first round, 2026-12-15:
+# bootpool/boot/nda0p4.eli).
+FREEBSD_BOOTPOOL = "bootpool/"
+FREEBSD_BOOTPOOL_EXPECTED = [FREEBSD_BOOTPOOL + p for p in FREEBSD_EXPECTED if p.startswith("boot/")] + [FREEBSD_BOOTPOOL + "boot/*.eli"]
+
+
+def freebsd_lists(old):
+    """A baseline's FreeBSD lists, (EXPECTED, REMADE): none unless it has
+    FreeBSD's kernel at boot/kernel/kernel, or at bootpool/boot/kernel/kernel
+    (the boot-pool layout, which takes FREEBSD_BOOTPOOL_EXPECTED too)."""
+    if FREEBSD_SOURCE in old:
+        return FREEBSD_EXPECTED, FREEBSD_REMADE
+    if FREEBSD_BOOTPOOL + FREEBSD_SOURCE in old:
+        return FREEBSD_EXPECTED + FREEBSD_BOOTPOOL_EXPECTED, FREEBSD_REMADE
+    return [], []
 
 # A store system's lists, by what compare() finds in the baseline.
 STORE_EXPECTED = {"nixos": NIXOS_EXPECTED, "guix": GUIX_EXPECTED}
@@ -2472,6 +2546,9 @@ def write(root, out, layout=None):
         present = abroot_present(root)
         if present:
             f.write(f"{ABROOT_PRESENT}\t{present}\n")
+        mkinitfs = mkinitfs_without(root)
+        if mkinitfs:
+            f.write(f"{MKINITFS_WITHOUT}\t{json.dumps(mkinitfs, sort_keys=True)}\n")
         steamos = os.path.isfile(os.path.join(root, STEAMOS_SOURCE))
         ovl = OvlCtx(ovl_layout_pairs(layout), ovl_layout_seen(layout)) if steamos else None
         if steamos:
@@ -2540,7 +2617,7 @@ def read(path):
             if rel == OSTREE_DEFAULT:
                 default = rest[0]
                 continue
-            if rel in (ABROOT_PRESENT, STEAMOS_CONF):
+            if rel in (ABROOT_PRESENT, STEAMOS_CONF, MKINITFS_WITHOUT):
                 continue
             # A socket belongs to the process that made it, and isn't backed up.
             if not stat.S_ISSOCK(int(rest[0], 8)):
@@ -2598,6 +2675,21 @@ def linked(row):
     return len(row) > 8 and row[7] != "-"
 
 
+def steam_link_remade(rel, a, b):
+    """Whether REL is ~/.steampath or ~/.steampid, a symlink in both, with
+    the same target, owner and mode: only its mtime may differ."""
+    return (STEAMOS_STEAM_LINK.fullmatch(rel) is not None and stat.S_ISLNK(int(a[0], 8)) and stat.S_ISLNK(int(b[0], 8))
+            and a[:4] + a[5:6] == b[:4] + b[5:6] and links_same(a, b))
+
+
+def steamos_boot_written(rel, a, b):
+    """Whether REL is the booted slot's Wi-Fi backend drop-in in its /etc
+    upper, a regular file in both, with the same bytes, size, owner, mode and
+    flags: only its mtime may differ."""
+    return (rel == STEAMOS_WIFI_BACKEND and stat.S_ISREG(int(a[0], 8)) and stat.S_ISREG(int(b[0], 8))
+            and a[:4] + a[5:6] == b[:4] + b[5:6] and len(a) > 8 and len(b) > 8 and a[7:9] == b[7:9])
+
+
 def same(rel, a, b, store, ostree=None, abroot=None, remade_also=(), steamos=False, puppy=(), deepin=None):
     # A directory's size only says how big it has ever been, and its mtime
     # moves whenever something inside it does.
@@ -2609,6 +2701,8 @@ def same(rel, a, b, store, ostree=None, abroot=None, remade_also=(), steamos=Fal
     if not (steamos and steamos_strict(rel)) and any(fnmatch.fnmatch(logical(rel, ostree, abroot, steamos, puppy, deepin), pat) for pat in remade):
         # Written again by the running system, so its flags are its kernel's.
         return a[:4] + a[5:6] == b[:4] + b[5:6] and links_same(a, b, flags=False)
+    if steamos and (steam_link_remade(rel, a, b) or steamos_boot_written(rel, a, b)):
+        return True
     return a[:6] == b[:6] and links_same(a, b)
 
 
@@ -2678,6 +2772,88 @@ def relabeled_boot(rel, a, b):
         return False
     x, y = parse_xattrs(a[6]), parse_xattrs(b[6])
     return {k for k in set(x) | set(y) if x.get(k) != y.get(k)} == {"security.selinux"}
+
+
+def tmp_relabeled(rel, a, b):
+    """Whether REL is the root's /tmp, its extended attributes differing only
+    in the SELinux label, from the one to the other of TMP_LABELS."""
+    if rel != "tmp" or not (stat.S_ISDIR(int(a[0], 8)) and stat.S_ISDIR(int(b[0], 8))):
+        return False
+    x, y = parse_xattrs(a[6]), parse_xattrs(b[6])
+    if {k for k in set(x) | set(y) if x.get(k) != y.get(k)} != {"security.selinux"}:
+        return False
+    return tuple(base64.b64decode(v.get("security.selinux") or "") for v in (x, y)) == TMP_LABELS
+
+
+def root_disks(root, sys_dev="/sys/dev/block"):
+    """The kernel names of the disks and partitions ROOT's filesystem is on,
+    through md, LUKS and LVM; none where it can't be told (ZFS)."""
+    dev = os.stat(root).st_dev
+    at = f"{os.major(dev)}:{os.minor(dev)}"
+    if not os.path.exists(f"{sys_dev}/{at}"):
+        # btrfs has a device number of its own: the mount's source.
+        at = None
+        try:
+            with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
+                for line in f:
+                    left, _, right = line.partition(" - ")
+                    if left.split()[2] == f"{os.major(dev)}:{os.minor(dev)}" and right.split()[1].startswith("/dev/"):
+                        rdev = os.stat(right.split()[1]).st_rdev
+                        at = f"{os.major(rdev)}:{os.minor(rdev)}"
+                        break
+        except (OSError, IndexError):
+            pass
+    out, todo = set(), [os.path.realpath(f"{sys_dev}/{at}")] if at else []
+    while todo:
+        d = todo.pop()
+        try:
+            below = sorted(os.listdir(f"{d}/slaves"))
+        except OSError:
+            below = []
+        todo += [os.path.realpath(f"{d}/slaves/{x}") for x in below]
+        if not below:
+            out.add(os.path.basename(d))
+    return out
+
+
+def mkinitfs_without(root):
+    """{WORDS: [size, SHA-256]} of ROOT's mkinitfs.conf without each of
+    MKINITFS_ADDS its disks need, at the end of its one features="..." (or
+    '...') line; {} for none."""
+    try:
+        with open(os.path.join(root, MKINITFS_CONF), "rb") as f:
+            b = f.read()
+    except OSError:
+        return {}
+    disks = root_disks(root)
+    kinds = {w for w, name in (("nvme", "nvme"), ("mmc", "mmcblk")) if any(d.startswith(name) for d in disks)}
+    out = {}
+    for words in MKINITFS_ADDS:
+        if not set(words.split()) <= kinds:
+            continue
+        was, n = re.subn(rb"""^([ \t]*(?:export[ \t]+)?features=(["'])(?:(?!\2)[^\n])*) """ + words.encode() + rb"\2", rb"\1\2", b, flags=re.M)
+        if n == 1:
+            out[words] = [str(len(was)), hashlib.sha256(was).hexdigest()]
+    return out
+
+
+def read_mkinitfs(path):
+    """The manifest's mkinitfs_without, {} where it has none."""
+    with open(path, encoding="utf-8", errors="surrogateescape") as f:
+        for _, line in zip(range(8), f):
+            rel, _, rest = line.rstrip("\n").partition("\t")
+            if rel == MKINITFS_WITHOUT:
+                return json.loads(rest)
+    return {}
+
+
+def mkinitfs_added(old, new, without):
+    """The words load added to mkinitfs.conf (MKINITFS_WITHOUT), or None:
+    nothing but them and the mtime differs."""
+    a, b = old.get(MKINITFS_CONF), new.get(MKINITFS_CONF)
+    if a is None or b is None or a[:3] != b[:3] or not stat.S_ISREG(int(a[0], 8)) or not links_same(a, b):
+        return None
+    return next((w for w, row in without.items() if w in MKINITFS_ADDS and [a[3], a[5]] == row and a[5] != b[5]), None)
 
 
 def compress_property(a, b):
@@ -2864,6 +3040,19 @@ def compare(old_path, new_path, reformatted=False):
               f"snapd's seeding and multipathd's and LVM's first starts are expected: {' '.join(CLOUD_INIT_FIRST)}")
     if keys_first:
         print(f"first boot: the baseline has no SSH host key, so those sshd's first start made are expected: {SSH_HOST_KEYS}")
+    updated_first = all(p not in old and p in new for p in UPDATE_STAMPS)
+    hwdb_remade = HWDB_REMADE if updated_first and HWDB_UPDATE_UNIT in old else []
+    tmp_first = updated_first and TMPFILES_TMP in old
+    if hwdb_remade:
+        print(f"first boot: the baseline has no {' or '.join(UPDATE_STAMPS)}, so systemd-hwdb-update's first run is expected, "
+              f"with a new mtime, but the same otherwise: {' '.join(hwdb_remade)}")
+    if tmp_first:
+        print(f"first boot: the baseline has no {' or '.join(UPDATE_STAMPS)}, so systemd-tmpfiles' label on /tmp is expected "
+              "(root_t to tmp_t alone)")
+    mkinitfs = mkinitfs_added(old, new, read_mkinitfs(new_path))
+    if mkinitfs:
+        print(f"Alpine: load added {mkinitfs!r} to {MKINITFS_CONF}'s features for the disk restored onto: expected, with a new mtime; "
+              "nothing else in it changed")
     pve = PROXMOX_REMADE if PROXMOX_SOURCE in old else []
     if pve:
         print(f"Proxmox VE: written again by a boot or the restore, so with new mtimes, but the same otherwise: {' '.join(p for p in pve if p in old)}")
@@ -2890,6 +3079,9 @@ def compare(old_path, new_path, reformatted=False):
     if runit:
         print(f"runit-services: other bytes expected, same mode and owner: {' '.join(RUNIT_CHANGED)}; "
               f"added as a regular file: {' '.join(RUNIT_ADDED)}")
+    void = VOID_HWCLOCK in old
+    if void:
+        print(f"Void: other bytes expected, same size, mode and owner: {' '.join(VOID_CHANGED)} ({VOID_HWCLOCK}, at every shutdown)")
     pear = PEAROS_SOURCE in old
     pear_remade, pear_expected = (PEAROS_REMADE, PEAROS_EXPECTED) if pear else ([], [])
     if pear:
@@ -2907,7 +3099,7 @@ def compare(old_path, new_path, reformatted=False):
         print(f"TrueNAS: written again from the middleware's database at every boot, so with new mtimes, but the same otherwise: "
               f"{' '.join(tn_remade)}; other bytes expected: {' '.join(tn_changed)} (the database compared by its rows, "
               f"bs1-verify), and the running system's {' '.join(tn_expected)}")
-    bsd, bsd_remade = (FREEBSD_EXPECTED, FREEBSD_REMADE) if FREEBSD_SOURCE in old else ([], [])
+    bsd, bsd_remade = freebsd_lists(old)
     if bsd:
         print(f"FreeBSD: changed, made or gone at a boot: {' '.join(bsd)}; with a new mtime alone: {' '.join(bsd_remade)}")
     pup = puppy_uppers(old)
@@ -2926,7 +3118,7 @@ def compare(old_path, new_path, reformatted=False):
               f"copies, with their source's bytes: etc/{{asound.conf,asound.state,pulse/default.pa}}.CARD+pci+VVVV:DDDD, "
               f"etc/modprobe.d.VVVV:DDDD+.../NAME, root/Choices/ROX-Filer/PuppyPinBACKUP")
         pup, pup_expected, pup_added = pup + eos, pup_expected + eos_expected, pup_added + eos_added
-    changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + slk_remade + mga_remade + pclos_remade + tn_remade + bsd_remade + eos_remade,
+    changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + slk_remade + mga_remade + pclos_remade + tn_remade + bsd_remade + eos_remade + hwdb_remade,
                                                                 steamos, puppy=pup, deepin=dpre))
     if pear_remade:
         changed = [p for p in changed if not same(p, old[p], new[p], store, odef, apre, pear_remade, steamos, puppy=pup)]
@@ -2962,6 +3154,8 @@ def compare(old_path, new_path, reformatted=False):
                        and not any(fnmatch.fnmatch(p, pat) for pat in slk_expected + mga_expected + pclos_expected + tn_expected + bsd + su_expected + first_boot)
                        and not (pclos and pclos_run_ok(label, p, old))
                        and not (runit and runit_ok(label, p, old, new))
+                       and not (void and label == "changed" and old[p][3] == new[p][3] and tn_changed_ok(p, old[p], new[p], VOID_CHANGED))
+                       and not (mkinitfs and label == "changed" and p == MKINITFS_CONF)
                        and not (eos and easyos_copy_ok(label, p, eos, old, new))
                        and not any(fnmatch.fnmatch(p, pat) for pat in pear_expected)
                        and not (label == "changed" and tn_changed_ok(p, old[p], new[p], tn_changed))
@@ -2970,6 +3164,7 @@ def compare(old_path, new_path, reformatted=False):
                        and not (label in ("added", "changed") and SNAPPER_FILELIST.fullmatch(p))
                        and not (reformatted and any(fnmatch.fnmatch(p, pat) for pat in REFORMAT_EXPECTED))
                        and not (label == "xattrs" and (relabeled_boot(p, old[p], new[p]) or p in compressed
+                                                         or (tmp_first and tmp_relabeled(p, old[p], new[p]))
                                                          or (steamos and steamos_origin_rewritten(p, old[p], new[p]))))]
         print(f"{label}: {len(paths)}, of which unexpected: {len(unexpected)}")
         bad += [f"{label}: {p}" + (f" ({xattr_diff(old[p], new[p])})" if label == "xattrs" else "") for p in unexpected]

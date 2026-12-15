@@ -632,7 +632,7 @@ impl Builder<'_> {
             "refuses to start unless {t}/{} is there: the restored working directory",
             marker(&self.layout.v)
         ))];
-        out.push(Cmd::new(&["sh", "-c", &self.atimes(&t, "if-missing")]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
+        out.push(self.atimes_cmd(&t, "if-missing"));
         let what = "EasyOS: the FAT and the working partition are restored as they were (Limine and limine.conf, the kernel, the initrd, the sfs files, releases, containers, files, the session with its overlay upper, .session/tempwork empty); no fstab, no initramfs, no loader install, no NVRAM entry, no chroot (there is no root to chroot into: / is easy.sfs under the session)";
         self.notes.push(what.into());
         out.push(Cmd::note(what));
@@ -780,6 +780,28 @@ mod tests {
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     }
 
+    /// Sets the directory P's mtime to SECS.123456789 and its atime to a
+    /// day from now, .987654321: times a read of P never moves under
+    /// relatime (the kernel moves an atime at a read only when it is no
+    /// later than the mtime or the ctime, or a day old), so the tests see
+    /// only what the script does to them.  `set_times`' atime, the mtime's
+    /// and older than the ctime its touch leaves, moves at any `readdir`,
+    /// the script's or another process's: gate:holt's RAM sampler (`du -sk`
+    /// every 0.2 s over the tests' TMPDIR, holt-test.sh) moved the working
+    /// directory's between the script and the check (t2h-20261214T1604-b6ac
+    /// on cinqcent).  The files keep `set_times`: nothing else reads their
+    /// bytes, so the script's own reads of them must be undone.
+    #[cfg(target_os = "linux")]
+    fn set_dir_times(p: &std::path::Path, secs: u64) {
+        let day = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 86_400;
+        for (which, at) in [("-a", format!("@{day}.987654321")), ("-m", format!("@{secs}.123456789"))] {
+            let o = std::process::Command::new("touch").args(["-h", which, "-d", &at]).arg(p).output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        }
+        let (a, an, m, mn, _) = times(p);
+        assert!((a, an) > (m, mn), "{}: atime {a}.{an} not after mtime {m}.{mn}", p.display());
+    }
+
     /// A running EasyOS's snapshot: rc.sysinit's .fsckme.flg removed,
     /// xwin's .XLOADED true written false in place (the same inode and
     /// mode, its times kept), the working directory's times kept; a second
@@ -798,7 +820,7 @@ mod tests {
         std::fs::set_permissions(t.p("/wkg/easyos/.XLOADED"), std::fs::Permissions::from_mode(0o644)).unwrap();
         let x = t.p("/wkg/easyos/.XLOADED");
         set_times(&x, 1_797_083_567);
-        set_times(&d, 1_797_083_529);
+        set_dir_times(&d, 1_797_083_529);
         let (xb, db) = (times(&x), times(&d));
         let (ok, out, err) = run(&sh());
         assert!(ok && err.is_empty(), "{err}");
@@ -868,7 +890,7 @@ mod tests {
         t.file("/wkg/.XLOADED", "true").dir("/run");
         let x = t.p("/wkg/.XLOADED");
         set_times(&x, 1_797_083_567);
-        set_times(&d, 1_797_083_529);
+        set_dir_times(&d, 1_797_083_529);
         let (xb, db) = (times(&x), times(&d));
         // The first run stopped after .fsckme.flg's removal and after
         // .XLOADED's write, before either's times were put back.
@@ -907,7 +929,7 @@ mod tests {
             assert_eq!(std::fs::read(t.p(&format!("{w}/.fsckme.flg"))).unwrap(), c.as_bytes());
         }
         t.file("/r/.fsckme.flg", "vda2,ext4,REQUEST");
-        set_times(&t.p("/r"), 1_797_083_529);
+        set_dir_times(&t.p("/r"), 1_797_083_529);
         let before = times(&t.p("/r"));
         let (ok, out, err) = run(&flags_in(&t, "/r", ""));
         assert!(ok && err.is_empty() && out.contains("asks for a file system check") && !out.contains("before the reset"), "{out}{err}");

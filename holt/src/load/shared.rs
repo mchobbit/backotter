@@ -163,28 +163,54 @@ impl Plan {
     /// (no other mount between) is one.  A glob without `!` means every
     /// path must be let through by one: the caller puts `**` first.
     pub fn alias_mount_point_globs(&self, mount_points: &[String]) -> Vec<String> {
-        let mut out = BTreeSet::new();
-        for (alias, at) in &self.alias_mounts {
-            for p in mount_points {
-                if p == at || !under_dir(p, at) {
-                    continue;
-                }
-                let between = mount_points
-                    .iter()
-                    .any(|n| n != at && n != p && under_dir(n, at) && under_dir(p, n));
-                if between {
-                    continue;
-                }
-                let rest = if at == "/" {
-                    p.trim_start_matches('/')
-                } else {
-                    p[at.len()..].trim_start_matches('/')
-                };
-                out.insert(glob_literal(&join(alias, rest)));
-            }
-        }
-        out.into_iter().collect()
+        bare_mount_points(self.alias_mounts.iter(), mount_points)
+            .iter()
+            .map(|p| glob_literal(p))
+            .collect()
     }
+
+    /// The same directories, as plain paths, of the aliases that lie below
+    /// their own subvolume's mount (openSUSE's `/.snapshots/1/snapshot`, the
+    /// root again below `/`): a filesystem loop, which `find` doesn't go
+    /// into, so a listing of the tree has to name them (`atimes_cmd_in`).
+    /// Any other alias `find` walks like the rest of the tree.
+    pub fn looped_mount_points(&self, mount_points: &[String]) -> Vec<String> {
+        bare_mount_points(
+            self.alias_mounts.iter().filter(|(a, at)| under_dir(a, at)),
+            mount_points,
+        )
+        .into_iter()
+        .collect()
+    }
+}
+
+/// The mount-point directories each of ALIASES (with its subvolume's mount)
+/// shows bare: `Plan::alias_mount_point_globs`.
+fn bare_mount_points<'a>(
+    aliases: impl Iterator<Item = &'a (String, String)>,
+    mount_points: &[String],
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for (alias, at) in aliases {
+        for p in mount_points {
+            if p == at || !under_dir(p, at) {
+                continue;
+            }
+            let between = mount_points
+                .iter()
+                .any(|n| n != at && n != p && under_dir(n, at) && under_dir(p, n));
+            if between {
+                continue;
+            }
+            let rest = if at == "/" {
+                p.trim_start_matches('/')
+            } else {
+                p[at.len()..].trim_start_matches('/')
+            };
+            out.insert(join(alias, rest));
+        }
+    }
+    out
 }
 
 /// PATH as a `--glob-file` pattern that matches only itself.  rustic-bko
@@ -240,7 +266,7 @@ fn covered(mounts: &[Mount], at: &str, path: &str) -> bool {
 }
 
 /// The directory `p` is `dir` or below it.
-fn under_dir(p: &str, dir: &str) -> bool {
+pub(crate) fn under_dir(p: &str, dir: &str) -> bool {
     dir == "/" || p == dir || p.starts_with(&format!("{}/", dir.trim_end_matches('/')))
 }
 
@@ -1083,9 +1109,16 @@ mod tests {
                 "/.snapshots/1/snapshot/var",
             ]
         );
+        // The slot is / again below /, a loop find won't go into: the
+        // atimes' listing names the same directories.
+        assert_eq!(
+            p.looped_mount_points(&mps),
+            p.alias_mount_point_globs(&mps)
+        );
         // No alias, nothing let through.
         let flat = plan(&suse(&[]), &[m("/", "@"), m("/home", "@/home")]);
         assert!(flat.alias_mount_point_globs(&mps).is_empty());
+        assert!(flat.looped_mount_points(&mps).is_empty());
         // The top level mounted: / and /home show again under it; each
         // alias's own mount points, escaped.
         let ms = vec![m("/", "@"), m("/home", "@home"), m("/mnt/top", "")];
@@ -1096,6 +1129,12 @@ mod tests {
         assert_eq!(
             p.alias_mount_point_globs(&mps),
             ["/mnt/top/@/home", "/mnt/top/@/mnt/top", "/mnt/top/@home/a\\[1\\]"]
+        );
+        // Of those only @ is a loop (/mnt/top/@ is below /, its own
+        // mount); @home isn't below /home, so find lists it by itself.
+        assert_eq!(
+            p.looped_mount_points(&mps),
+            ["/mnt/top/@/home", "/mnt/top/@/mnt/top"]
         );
     }
 

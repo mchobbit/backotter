@@ -144,16 +144,17 @@ class Drive(unittest.TestCase):
         self.assertEqual(calls[2:], [f"mount -o remount,rw {k}" for k in self.KEY] + ["modprobe -q xfs", f"mount -t xfs LABEL={LABEL} /mnt/bs1-backup"])
 
     def test_reboot_other_lets_go_of_every_mount(self):
-        """A key mount listed first must not keep the drive's own mounted."""
+        """A key mount listed first must not keep the drive's own mounted: by
+        bs1-release, as restart (test_bs1_release.py has its mounts), and
+        before the reboot."""
         src = (BS1 / "backshot1").read_text()
-        m = re.search(r"^ +(findmnt -nro TARGET -S LABEL=.*umount.*)$", src, re.M)
-        self.assertTrue(m)
-        exe = self.bin / "umount"
-        exe.write_text('#!/bin/sh\necho "umount $*" >>"$FAKE_LOG"\n')
-        exe.chmod(0o755)
-        rc, _, err, calls = self.drive(m.group(1).replace("'\"$BACKUP_LABEL\"'", LABEL), FAKE_MOUNTED=self.KEY[0] + "\n/mnt/bs1-backup")
-        self.assertEqual((rc, err), (0, ""))
-        self.assertEqual(calls, [f"findmnt -nro TARGET -S LABEL={LABEL}", f"umount {self.KEY[0]}", "umount /mnt/bs1-backup"])
+        arm = src[src.index("\nreboot-other)\n"):]
+        arm = arm[:arm.index("\n    ;;\n")]
+        self.assertRegex(arm, r"(?m)^    reboot_host '.*--reboot-other")
+        self.assertNotIn("umount", arm)
+        fn = src[src.index("\nreboot_host() {"):]
+        fn = fn[:fn.index("\n}\n")]
+        self.assertLess(fn.index('<"$here/bs1-release" || die'), fn.index('on_host "$1"'))
 
     def test_mount_fails(self):
         for ro, at in (("", "/mnt/bs1-backup"), ("/mnt", "/run/bs1-backup")):

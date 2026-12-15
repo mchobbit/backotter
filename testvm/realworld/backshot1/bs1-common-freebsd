@@ -428,15 +428,48 @@ geli_providers() {
     done < <(bsd_parts "$1")
 }
 
+# geli_keyfiles NAME: the key files the loader loads for the boot provider
+# NAME (nda0p4), one path a line in key-file order: loader.conf(5)'s
+# geli_NAME_keyfileN_name whose geli_NAME_keyfileN_load is YES, from
+# /boot/loader.conf, loader.conf.d/*.conf and loader.conf.local (the later
+# setting wins, as the loader reads them).  The installer's boot-pool layout
+# (zfs-bootpool-geli: geli init -b -K /boot/encryption.key) writes them; the
+# paths are the loader's, on its boot pool, which is /boot here too.
+BSD_LOADER_CONFS=${BSD_LOADER_CONFS:-/boot/loader.conf /boot/loader.conf.d/*.conf /boot/loader.conf.local}
+geli_keyfiles() {
+    local f files=()
+    # shellcheck disable=SC2086  # the glob in the list
+    for f in $BSD_LOADER_CONFS; do [[ -f $f ]] && files+=("$f"); done
+    [[ ${#files[@]} -gt 0 ]] || return 0
+    awk -v p="geli_$1_keyfile" '
+        { sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, "") }
+        index($0, p) == 1 && match($0, /^[^=]+=/) {
+            k = substr($0, 1, RLENGTH - 1); v = substr($0, RLENGTH + 1)
+            gsub(/[[:space:]]/, "", k); gsub(/^[[:space:]]*"?|"?[[:space:]]*$/, "", v)
+            r = substr(k, length(p) + 1)
+            if (r ~ /^[0-9]+_load$/) { sub(/_load$/, "", r); load[r] = (toupper(v) == "YES") }
+            else if (r ~ /^[0-9]+_name$/) { sub(/_name$/, "", r); name[r] = v }
+        }
+        END { for (n = 0; n < 100; n++) if ((n "") in name && load[n ""] && name[n ""] != "") print name[n ""] }' "${files[@]}"
+}
+
 # geli_key_test DISK KEY: KEY's passphrase opens every GELI provider on DISK
 # that asks for one: geli attach -C, a dry run that attaches nothing.  A
-# provider keyed by key files as well needs them: those come back with the
-# restore, so only the passphrase is tested where they are absent here.
+# provider keyed by the loader's key files as well (geli_keyfiles: the
+# boot-pool layout's keyed_by both) is tested with them, as the kernel
+# attaches it; one named in loader.conf but missing here fails the test.
 geli_key_test() {
-    local name flags it bad=0
+    local name flags it bad=0 kf args
     while read -r name flags it; do
         [[ -n $name && $it != -1 ]] || continue
-        geli attach -C -j "$2" "/dev/$name" >/dev/null 2>&1 || { echo "the drive's key doesn't open the GELI provider $name"; bad=1; }
+        args=()
+        while read -r kf; do
+            [[ -n $kf ]] || continue
+            if [[ ! -r $kf ]]; then echo "the GELI provider $name's key file $kf (loader.conf) isn't here"; bad=1; continue 2; fi
+            args+=(-k "$kf")
+        done < <(geli_keyfiles "$name")
+        geli attach -C ${args[@]+"${args[@]}"} -j "$2" "/dev/$name" >/dev/null 2>&1 ||
+            { echo "the drive's key doesn't open the GELI provider $name${args[*]:+ (with its key files ${args[*]})}"; bad=1; }
     done < <(geli_providers "$1")
     return $bad
 }
@@ -461,7 +494,9 @@ unlock_mode() {
             how=typed mode=attended why="the loader asks for the passphrase of the GELIBOOT provider $name"
         elif [[ $it == -1 ]]; then
             how=own
-        elif [[ $kv == drive* && -r $GELI_REC ]]; then
+        # (G_ELI_FLAG_BOOT 0x2: the kernel attaches it at boot, with the
+        # passphrase local.lua cached for it; rc.d/geli's would ask.)
+        elif [[ $kv == drive* && -r $GELI_REC ]] && (( flags & 0x2 )); then
             how=drive
             [[ $mode == attended ]] || mode=drive why="the lane drive's key opened every GELI provider that asks at this boot ($kv)"
         else

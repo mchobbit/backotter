@@ -645,6 +645,99 @@ guests are on cinqcent, `/bkoscratch/deepin-rehearse/guest/deepin25` (LUKS2,
 its `luks-passphrase` beside it) and `deepin25-plain`; a new rescue image is
 needed before a stick knows deepin.
 
+## The farm guest (2026-12-14, main)
+
+`deepin25`, the encrypted guest above (run 7's GUEST_OUT, the disk as its
+third boot left it), is a HoltTest2 source, family Obscure (HoltTest1's
+1Obscure), and a HoltTest2 source only: immutable deepin has no vm-update path
+(in-guest.sh has no section for `deepin-immutable-ctl`, whose upgrade is
+untested, below), so guest/spec.json lists it as excluded and GuestTest2 has
+no cell for it. The unencrypted `deepin25-plain` isn't registered: the LUKS
+guest covers more of bko-holt, and the harness unlocks it as it does Omarchy's
+(below). Its folder:
+
+- `deepin25.qcow2`, the 80 GiB NVMe disk (17.7 GiB allocated: 7.0 GiB used
+  in Roota, 7.2 GiB in _dde_data, 0.5 GiB in /boot), with a `fresh-install`
+  snapshot; `uefi-vars.fd`, the install's store (BootOrder first: `deepin`,
+  `\EFI\deepin\shimx64.efi`); `id_ed25519` (root); `luks-passphrase`, typed on
+  the keyboard through QEMU's monitor (`omarchy/type-luks-passphrase.py`:
+  usec-askpass asks through Plymouth), as ht1.sh, compare.py and vm-update do
+  for a guest whose first passphrase file is that one.
+- `vm-run-options`: `--uefi --no-secure-boot --guest-vars uefi-vars.fd
+  --disk-bus nvme --disk-serials BKODEEPINTEST --vga virtio --memory 4096`.
+  `--no-secure-boot`: the install's firmware was OVMF's Secure Boot build with
+  an empty store (Secure Boot off), and ht1.sh boots a guest on copies of its
+  own store (GVARS: through deepin's NVRAM entry, as x13) only with it. The
+  install's NVMe disk and serial. `--vga virtio`, new in vm-run for this guest:
+  the card it was installed on, as bs1-qemu.py's guest_vga gives it (run c3).
+
+A check boot of that folder on Cinqcent (vm-run with those options,
+`--snapshot`, the passphrase typed as ht1.sh types it): SSH after 41 s,
+"running" with no failed unit, booted by Boot0002 (deepin's entry), the
+virtio GPU, the layout above. Not published yet: Chopin has the folder as
+`vms/deepin25` (sha256 of the disk the stage's), but `vm-store publish deepin25
+--no-relink --dry-run` refuses it, as a raw copy of 17.73 GiB would leave
+183 GiB on the mirror, under its 200 GiB floor (store README, "The floor":
+`VM_STORE_FLOOR_REFLINK=1`, the copy being a reflink on Chopin's XFS, or a
+lower floor, is the user's call). Until then Cinqcent has it behind the by-hand
+link `~/backotter-work/vms/deepin25` -> `/bkoscratch/deepin25-stage/deepin25`
+(janitor-rules.tsv parks it 30 days). Once published (state-less: an `i`
+version), remove that link and the stage folder, run `vm-store link deepin25`
+on Cinqcent (link refuses to replace a link to somewhere else), and
+`vm-store relink-caches deepin25` for the other cache hosts.
+`testvm/make-deepin.sh` (rebuild-one.sh's recipe) builds it again: the
+rehearsal with no experiments and GUEST_OUT, then the options and the
+snapshot; not run yet. Its inputs on Chopin: `rebuild-inputs/deepin25` (the
+ISO) and `rebuild-inputs/deepin25-rescue/rescue-test.img`
+(backotter-live-linux-dev.20261212.cf9c247-amd64.img, the image run 7 used).
+
+Registered in classes.json (Obscure, holt.uefi), holt/spec.json,
+estimates.tsv and ram-sizes.tsv (both estimates: D 27, MEM 5, so Chopin or
+Cinqcent only), holttest1all.batch's 1Obscure; held in holds.json until its
+first HoltTest2 PASS gave holt/tests/corpus its dump (golden_plans.rs fails
+on a source without one; released 2026-12-15, below). Its first run, the owner's, from the Mac:
+`T2_UNHOLD=deepin25 testvm/test2/t2 HoltTest2 deepin25 --hosts cinqcent`.
+Then the corpus dump (corpus README, "Adding a source"), the measured peak in
+ram-sizes.tsv, the hold's line out. Not yet known for HoltTest: whether the
+source's boot must wait out deepin-immutable-cleanup.service (5 minutes after
+the kernel starts) before ht1.sh powers it off, as BackShot1's tools do (plan
+item 8); the run will say.
+
+The first run (`t2h-20261214T1941-c179`, at `23e3e6bf`) FAILED on the
+harness's side only: ht1.sh dumped without the LUKS2 header, so load made a
+new container (no `usec-full-crypt` token, `sequence_id` 3, not 5), and
+judge.py fs knew no deepin rule for load's log in
+`/persistent/var/log/bko-holt`. ht1.sh now keeps the header for a deepin
+source (`dump --keep-luks-header`, as BackShot1 and the stick do; aeon's
+path), and judge.py fs's `DEEPIN_STAGE` excuses that log and
+`persistent/var/log`'s times only, in place of the generic boot-stage rules:
+the stage regenerates nothing, so `/boot` and the ESP are held to the
+source's.
+
+The run after those fixes (`t2h-20261215T0027-33f7`, at `b8ad3c63`, cinqcent)
+PASSED: fsmeta 0 differences (78026 excused as the boot stage's: load's log
+and its directory, and 78023 hardlinked ostree symlinks restored as separate
+symlinks), the dumps 0 differences (32 ignored, of 1128 fields), the restored
+disk booted through deepin's NVRAM entry; disk peak 22.8 GiB, now in
+ram-sizes.tsv (D 26, MEM 6). Its corpus dump first failed
+`collect-dumps.sh --scan` on Cinqcent (the guest's NVMe serial left in the
+UTF-16 bytes of OVMF's NVMe boot entry, `load_option_hex`), so the hold
+stayed until redact gave names in blobs stand-ins of the same length
+(`9897f63a`).
+
+The corpus dump went in on 2026-12-15, from the same PASS (corpus README,
+"Adding a source"): collected and built twice on Cinqcent in a private
+directory (the same sha256, 29 identifiers, a plan of 256 lines, check_plan
+ok), `--scan` 0 findings on all six farm hosts and leakscan 0 on the Mac;
+golden_plans' report differed in deepin25 only (new, no invariant broken),
+plan.txt and plan.json blessed, no other guest's files changed, and
+`holt-warm test` passed. Its plan puts the source's LUKS2 header back
+(`luksHeaderRestore`, no luksFormat), restores the VG with `vgcfgrestore`,
+restores /boot, the ESP and the deployments verbatim and makes the `deepin`
+NVRAM entry: no chroot, no update-initramfs, no update-grub, no grub-install.
+The hold's line is out of holds.json, so HoltTest2 runs deepin25 without
+`T2_UNHOLD`. Still open: the publish (above).
+
 ## Unknowns that need a run
 
 - A real `deepin-immutable-ctl upgrade`, and whether it keeps an
@@ -718,3 +811,11 @@ stage, or after it. Without the stage, load's generic path finds Roota's raw
 13. x13: a real cycle. **Erasing it needs the user's OK**, as does the A100.
 14. The user approves the restore's output on the fsmeta/judge comparison.
     The HoltTest guest is added on the main machine, not from this branch.
+
+The user approved that run's restore comparison on 2026-12-15, the 78023
+hardlinked ostree symlinks restored as separate symlinks included. The gate
+(docs/os-branches.md) names an A100 run for its real-hardware step; deepin's
+BackShot1 PASS was on x13 ("The run on x13"), and its bs1-all row is in
+rows.json (`lib-deepin-x13`).
+The user ruled on 2026-12-15 that the x13 run counts in place of the A100 run:
+deepin has passed the gate and is supported.

@@ -335,6 +335,118 @@ The typer types the passphrase blind several times; rounds after the
 unlock land on tty1 (echoed on screen, so the screenshots hold the test
 passphrase); the obarun-again boot found it in no file of `/var/log`.
 
+## HoltTest guest
+
+**The exception (user, 2026-12-15).** An OS branch adds no farm guests
+(docs/os-branches.md). For Obarun the user allowed one, as for KaOS: an
+`obarun` guest for HoltTest1, built on ONE big farm host and kept there,
+never put in the vm-store (no `vm-store publish`, no other host's copy). It
+is the rehearsal's install as `obarun-bootstrap.sh` leaves it, booted once.
+
+**Where.** Cinqcent (`pick-host --reserve 11 4 --needs rescuer --needs
+debs`: the small hosts' ceilings are 9 GiB, and the estimate was D 11),
+`~/backotter-work/vms/obarun` (5.1 GiB). The ISO and the rescue image
+(`peppermint-rescue/rescue-test.img`, the rehearsal's) were copied from
+Clementi to Cinqcent's `/bkoscratch/rebuild-inputs/obarun/` (the ISO's
+sha256 checked there).
+
+**How it is built.** `GUEST_OUT=DIR obarun-bootstrap-qemu.sh TEST_IMG ISO
+WORK_DIR [PORT]` (9ff40725, a55767c7), from `~/backotter-work/obarun-wt`
+under `cmp-run.sh --reserve 8 12`, `WEAR_TAG=obarun:holttest`, DISK_DIR
+on /bkoscratch. The rehearsal's install with these differences:
+
+- **The disk is virtio-blk** (`TARGET_BUS=virtio`, `/dev/vda`, serial
+  BKOOBARUNTEST, on the root bus). mkinitcpio's `autodetect` keeps the
+  modules of the devices the install saw (the stick's modaliases resolved
+  against the target's kernel), so an NVMe install's image has no
+  `virtio_blk`, and ht1.sh boots every guest on virtio. The guest's boot
+  checks its image with `lsinitcpio` for `virtio_blk` and `virtio_pci`
+  (or modules.builtin). `obarun-bootstrap.sh`'s own image check can't ask
+  for `virtio_blk`: its list is the drivers whose module the stick's sysfs
+  names, and the rescue stick's kernel has `virtio_blk` built in (no module
+  link), so its list was `virtio_pci` alone. Guest build 1 failed on a
+  check that read that list; the install was fine. (On the testbeds the
+  stick names `nvme`, a module: rehearsal 2's list.)
+- **The firmware is vm-run's `--uefi --no-secure-boot`:** `OVMF_CODE_4M.fd`
+  on a plain q35 (no SMM; `hpet=off` stays), with `OVMF_VARS_4M.fd`'s
+  store, so grub-install's `obarun` entry is in the store HoltTest boots.
+- **The boots:** rescue, as in the rehearsal; then `obarun`, the disk
+  alone, the passphrase typed, with the rehearsal's checks; no
+  `obarun-again`. Then a clean power-off, the store read back
+  (virt-fw-vars: `obarun` for `\EFI\obarun\grubx64.efi` on a partition,
+  ht1.sh's `GV_ENTRY`), and DIR made as `DIR.part` and renamed.
+
+| file | what |
+|---|---|
+| `obarun.qcow2` | the installed disk after the clean power-off (`qemu-img convert`) |
+| `uefi-vars.fd` | the store, with the `obarun` entry (EFI/BOOT/BOOTX64.EFI is there too) |
+| `vm-run-options` | `--uefi --no-secure-boot` |
+| `id_ed25519`, `.pub` | root's login key |
+| `luks-passphrase` | the volume's passphrase, as typed (24 lower-case letters and digits, no final newline) |
+
+Guest build 2 PASSed (2026-12-15, Cinqcent): bootstrap 454 s; root's SSH
+27 s after power-on; 66: 52 services enabled, 19 up, 33 done. Logs:
+Cinqcent `/bkoscratch/obarun-wt/guest2.log`, `guest2/state/`.
+
+ht1.sh types `luks-passphrase` on the keyboard through QEMU's monitor
+(every 30 s from 25 s until SSH answers), as for KaOS, and gives it to
+`vm-mount --key` and load's `--key-file`. Its boot-state check (`BOOTSTATE`)
+has a 66 branch (9ff40725): PID 1 `66-scandir` and a `66` command; each
+service `66 status` lists as enabled is asked `66 status NAME` for its
+Status line, waited for (300 s at most) while one is starting, stopping,
+finishing or restarting, then `down NAME` for each neither up nor done
+(test_holt.py `Ht1BootState66`). Root's login shell is zsh: what ht1.sh
+sends runs under it. Checked on the guest: zsh splits command
+substitutions as sh does, and a pattern with no match is an error for that
+command only (HEALTH's `ls /mnt/*/bko-holt/load.log` on the source, a line
+ht1.sh filters out), so nothing else needed changing.
+
+**bko-holt.** holt-bin's promoted Linux build has no Obarun row, so the run
+takes `HT_HOLT=/bkoscratch/obarun-wt/holt-9ff40725/bko-holt`, built on
+Cinqcent from this branch at 9ff40725 (holt/ as da717f27) by
+`build-holt.sh linux` (Rust 1.94.1, static glibc; sha256 a6685a05a6be...,
+`info.json` beside it).
+
+## HoltTest1 result
+
+Host Cinqcent; guest `~/backotter-work/vms/obarun`; run `obarun2`
+(2026-12-15), `ht1.sh obarun obarun2` from `~/backotter-work/obarun-wt`
+(a81fa5ba) under `cmp-run.sh --reserve 11 4`, `WEAR_TAG=obarun:holttest`,
+`HT_PORT=2694`, `HT_HOLT` as above; rustic-bko the shipped set's (round
+rel18). **`RESULT: PASS`**: the source booted through its own NVRAM entry
+and was dumped; the backup (1.7G); the refusals and the dry run wrote
+nothing; partition, assemble (LUKS2), format, mount, restore, boot and
+close passed; the restored disk unlocked at the encrypt hook's prompt and
+booted alone through the source's `obarun` entry; boot state `66` on both
+sides (no service down); health as the source's (`no swap` on both: the
+install has none).
+
+- **fsmeta: 0 differences, 407 from the boot stage**: `var/log/bko-holt`
+  and its `load.log` (load's log), `var/log` and `tmp` (directory times),
+  `boot/initramfs-linux.img` (`mkinitcpio -P`), 399 under `boot/grub`
+  (grub-install and grub-mkconfig), `boot/EFI/obarun/grubx64.efi`
+  (grub-install again: the same bytes, a new mtime) and
+  `boot/EFI/BOOT/BOOTX64.EFI` (load renews GRUB's fallback copy; judge.py
+  excuses it by its rule for an ESP at /boot).
+- **judge: 0 differences of 558 fields, 10 ignored**: the rebuilt
+  initramfs's size; the dumps' times (`generated`, `time.measured_at`);
+  usage (the XFS's free blocks and inodes, the two mounts' used and
+  available bytes); XFS's allocated-inode count.
+- RAM-disk peak 5.77 GiB, memory 2.5 GiB anon (ram-sizes.tsv's row: D 7,
+  M 4, measured).
+- Records: Cinqcent `/bkoscratch/holttest1d/obarun2/obarun` (report.txt,
+  logs/, dumps/, the fsmeta records); console log
+  `/bkoscratch/obarun-wt/obarun2.log`.
+
+The first run, `obarun1` (the same binaries), FAILed on one fsmeta
+difference only: `boot/EFI/obarun/grubx64.efi`'s mtime. judge.py had no
+rule for grub-install's directory in an ESP at /boot for Obarun (Gentoo's
+`boot/EFI/gentoo` is one); a81fa5ba adds `boot/EFI/obarun` (judge-test.py
+`FsObarun`). Its judge figures were obarun2's. Its kept state is
+`/bkoscratch/holttest1d/obarun1/obarun` (5.7 GiB).
+
+The restore output is **awaiting the user's approval**.
+
 ## Gate
 
 | Step | State |
@@ -343,6 +455,6 @@ passphrase); the obarun-again boot found it in no file of `/var/log`.
 | QEMU rehearsal | PASS 2026-12-15 (run 2, Clementi) |
 | bko-holt support | done 2026-12-15: osrel row, scenario, 66 arm in BackShot1's scripts (no restore output change) |
 | Adversarial review | not started |
-| HoltTest + fsmeta/judge, user approval | not started |
+| HoltTest + fsmeta/judge, user approval | HoltTest1 `obarun2` PASS 2026-12-15 (Cinqcent; fsmeta 0 differences, judge 0 of 558): awaiting the user's approval |
 | BackShot1 (testbed the user names) | not started |
 | bs1-all.md row, memory note | not started |

@@ -1072,8 +1072,9 @@ impl Builder<'_> {
                 .collect::<Vec<_>>()
                 .join(", ");
             let one = backs.len() == 1;
+            let meta = format!("{RUN_DIR}/geli-meta");
             out.push(
-                Cmd::new(&["sh", "-c", &format!("b={}; {}", q(&format!("{t}/var/backups")), backup_script(&backs))])
+                Cmd::new(&["sh", "-c", &format!("b={}; {}", q(&format!("{t}/var/backups")), backup_script(&backs, &meta))])
                     .why(if one {
                         format!("{srcs}: /var/backups' GELI metadata backup, written again for the new provider (the restored one is the old provider's)")
                     } else {
@@ -1087,7 +1088,7 @@ impl Builder<'_> {
             // stays in the target; never one outside it (the rescuer's).
             let qt = q(&t);
             out.push(
-                Cmd::new(&["sh", "-c", &format!("b=$(realpath {bt} 2>/dev/null) || exit 0; case $b in {qt}/*) ;; *) echo \"/boot leads outside the target ($b): its GELI metadata backups are left as they are\" >&2; exit 0 ;; esac; {}", backup_script(&backs), bt = q(&format!("{t}/boot")))])
+                Cmd::new(&["sh", "-c", &format!("b=$(realpath {bt} 2>/dev/null) || exit 0; case $b in {qt}/*) ;; *) echo \"/boot leads outside the target ($b): its GELI metadata backups are left as they are\" >&2; exit 0 ;; esac; {}", backup_script(&backs, &meta), bt = q(&format!("{t}/boot")))])
                     .why(if one {
                         format!("{srcs}: /boot's GELI metadata backup (geli init -B, the boot-pool layout's), written again for the new provider (the restored one is the old provider's)")
                     } else {
@@ -1109,49 +1110,89 @@ struct Backup {
     cands: Vec<String>,
 }
 
-/// The script that writes the backups again in the directory `$b`: first
-/// which providers had one there, all of them before anything is written;
-/// then each one's new backup; then each written one's old names removed,
-/// never a name some provider's backup was just written under.  One
-/// provider's new name can be another's old one (a mirror restored with
-/// its disks' names shifted or swapped): pool by pool, a later provider
-/// took an earlier one's new backup for its own, and removed it.  A
-/// provider whose backup fails keeps its old names; the script then fails.
-fn backup_script(bs: &[Backup]) -> String {
+/// The script that writes the backups again in the directory `$b`, using
+/// the directory `meta` (load's, in RAM) for the new providers' metadata
+/// as read now.  First which providers had a backup there, all of them
+/// before anything is written; then every new backup, under a temporary
+/// name, and only when all are written each put in place; then each
+/// written one's old names removed, never a name some provider's new
+/// backup now holds.  One provider's new name can be another's old one (a
+/// mirror restored with its disks' names shifted or swapped).
+///
+/// The boot stage runs again (after a rescue reboot, or a retry after a
+/// failed step), so the script must too: a name that is another
+/// provider's new name counts as this provider's old backup only while it
+/// isn't that provider's metadata as it is now (an old backup describes a
+/// master key and salt that no longer exist); a provider's own new name
+/// holding its own metadata means it had one; and a temporary name left
+/// by a run stopped in the middle means the same.  A provider whose
+/// backup can't be written fails the script with every name as it was.
+fn backup_script(bs: &[Backup], meta: &str) -> String {
     let q = crate::load::shell_quote;
-    let lists: Vec<(String, &str)> = bs
-        .iter()
-        .map(|b| {
-            // Each word shell-quoted; $n too, when a name needs it.
-            let n = if b.cands.iter().all(|c| q(c) == *c) {
-                "$n"
-            } else {
-                "\"$n\""
-            };
-            (
-                b.cands.iter().map(|c| q(c)).collect::<Vec<_>>().join(" "),
-                n,
-            )
-        })
-        .collect();
-    let mut s = String::new();
-    for (i, (list, n)) in lists.iter().enumerate() {
-        s += &format!("f{i}=; for n in {list}; do [ ! -f \"$b\"/{n}.eli ] || f{i}=1; done; ");
-    }
-    s += "w=/; e=0; ";
+    let at = |n: &str| format!("\"$b\"/{}", q(&format!("{n}.eli")));
+    let tmp = |b: &Backup| at(&format!(".bko-new.{}", b.tgt));
+    let owner = |n: &str| bs.iter().position(|b| b.tgt == n);
+    let mut s = format!(
+        "umask 077; d={}; rm -rf \"$d\"; mkdir -p \"$d\" || exit 1; trap 'rm -rf \"$d\"' EXIT; m() {{ [ -f \"$d\"/$1 ] || geli backup \"$2\" \"$d\"/$1 || exit 1; }}; ",
+        q(meta)
+    );
     for (i, b) in bs.iter().enumerate() {
-        let tg = q(&b.tgt);
+        s += &format!("f{i}=; ");
+        for n in &b.cands {
+            match owner(n) {
+                Some(j) if j != i => {
+                    s += &format!(
+                        "[ ! -f {f} ] || {{ m {j} {dev}; cmp -s {f} \"$d\"/{j}; }} || f{i}=1; ",
+                        f = at(n),
+                        dev = q(&bs[j].dev)
+                    );
+                }
+                _ => s += &format!("[ ! -f {} ] || f{i}=1; ", at(n)),
+            }
+        }
+        if !b.cands.contains(&b.tgt) {
+            s += &format!(
+                "[ ! -f {f} ] || {{ m {i} {dev}; ! cmp -s {f} \"$d\"/{i}; }} || f{i}=1; ",
+                f = at(&b.tgt),
+                dev = q(&b.dev)
+            );
+        }
+        s += &format!("[ ! -f {} ] || f{i}=1; ", tmp(b));
+    }
+    s += "e=0; ";
+    for (i, b) in bs.iter().enumerate() {
         s += &format!(
-            "[ -z \"$f{i}\" ] || {{ (umask 077; geli backup {} \"$b\"/{tg}.eli) && w=\"$w\"{tg}/ || {{ e=1; f{i}=; }}; }}; ",
-            q(&b.dev)
+            "[ -z \"$f{i}\" ] || geli backup {} {} || e=1; ",
+            q(&b.dev),
+            tmp(b)
         );
     }
-    for (i, (list, n)) in lists.iter().enumerate() {
+    s += &format!(
+        "[ $e = 0 ] || {{ rm -f {}; exit 1; }}; ",
+        bs.iter().map(tmp).collect::<Vec<_>>().join(" ")
+    );
+    // Written over an existing name, a backup keeps that file's inode,
+    // owner and mode, as geli backup's own write did.
+    for (i, b) in bs.iter().enumerate() {
         s += &format!(
-            "[ -z \"$f{i}\" ] || for n in {list}; do case $w in *\"/$n/\"*) ;; *) rm -f \"$b\"/{n}.eli ;; esac; done; "
+            "[ -z \"$f{i}\" ] || {{ cat {t} > {f} && rm -f {t}; }} || exit 1; ",
+            t = tmp(b),
+            f = at(&b.tgt)
         );
     }
-    s += "exit $e";
+    for (i, b) in bs.iter().enumerate() {
+        let mut rm = String::new();
+        for n in b.cands.iter().filter(|n| **n != b.tgt) {
+            match owner(n) {
+                Some(j) => rm += &format!("[ -n \"$f{j}\" ] || rm -f {}; ", at(n)),
+                None => rm += &format!("rm -f {}; ", at(n)),
+            }
+        }
+        if !rm.is_empty() {
+            s += &format!("[ -z \"$f{i}\" ] || {{ {rm}}}; ");
+        }
+    }
+    s += "exit 0";
     s
 }
 
@@ -2086,16 +2127,15 @@ mod tests {
         // Boot: the metadata backup again for the new provider (D5).
         let bt = stage(&b, Stage::Boot);
         let bk = bt.iter().find(|x| x.contains("geli backup")).unwrap();
-        assert!(
-            bk.contains(
-                "b=/mnt/bko-target/var/backups; f0=; for n in vtbd0p3; do [ ! -f \"$b\"/$n.eli ] || f0=1; done"
-            ),
-            "{bk}"
-        );
-        assert!(
-            bk.contains("geli backup /dev/vtbd1p3 \"$b\"/vtbd1p3.eli) && w=\"$w\"vtbd1p3/"),
-            "{bk}"
-        );
+        for want in [
+            "b=/mnt/bko-target/var/backups; ",
+            "f0=; [ ! -f \"$b\"/vtbd0p3.eli ] || f0=1; ",
+            "[ -z \"$f0\" ] || geli backup /dev/vtbd1p3 \"$b\"/.bko-new.vtbd1p3.eli || e=1; ",
+            "cat \"$b\"/.bko-new.vtbd1p3.eli > \"$b\"/vtbd1p3.eli && ",
+            "[ -z \"$f0\" ] || { rm -f \"$b\"/vtbd0p3.eli; }; ",
+        ] {
+            assert!(bk.contains(want), "{want}: {bk}");
+        }
         assert!(!bt.iter().any(|x| x.contains("setkey")));
     }
 
@@ -2589,10 +2629,15 @@ mod tests {
         std::fs::write(bin.join("geli"), "#!/bin/sh\necho \"$*\" >\"$3\"\n").unwrap();
         std::fs::set_permissions(bin.join("geli"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let meta = tmp.path().join("run").display().to_string();
         let run = |t: &std::path::Path| {
             std::process::Command::new("sh")
                 .arg("-c")
-                .arg(script.replace("/mnt/bko-target", &t.display().to_string()))
+                .arg(
+                    script
+                        .replace("/mnt/bko-target", &t.display().to_string())
+                        .replace(RUN_DIR, &meta),
+                )
                 .env("PATH", &path)
                 .output()
                 .unwrap()
@@ -2610,10 +2655,11 @@ mod tests {
         let tr = std::fs::canonicalize(&t).unwrap();
         assert_eq!(
             std::fs::read_to_string(&new).unwrap(),
-            format!("backup /dev/vtbd1p3 {}/bootpool/boot/vtbd1p3.eli\n", tr.display())
+            format!("backup /dev/vtbd1p3 {}/bootpool/boot/.bko-new.vtbd1p3.eli\n", tr.display())
         );
         assert_eq!(std::fs::metadata(&new).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::read_to_string(t.join("bootpool/boot/other.eli")).unwrap(), "kept");
+        assert_eq!(std::fs::read_dir(t.join("bootpool/boot")).unwrap().count(), 2);
         // No backup of the source's there: nothing written.
         let t2 = tmp.path().join("t2");
         std::fs::create_dir_all(t2.join("boot")).unwrap();
@@ -2638,28 +2684,35 @@ mod tests {
     /// name another's old one (names shifted by the rescuer's disk, or
     /// swapped), each provider still ends with its own fresh backup and
     /// no old one is left; a provider with none on the source gets none;
-    /// one whose backup fails keeps its old one, and the script fails.
+    /// when one provider's backup fails, every name stays as it was and
+    /// the script fails.  The boot stage runs again (a rescue reboot, a
+    /// retry): every case ends the same after a second run, and a failed
+    /// run's retry ends as a run that never failed.
     #[test]
     fn a_mirrors_backups_survive_shifted_and_swapped_names() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = crate::testutil::TempDir::new("geli-mirror-backup");
         let bin = tmp.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        // A geli that writes its device into the backup, failing for /dev/bad.
+        // A geli that writes its device into the backup (a provider's
+        // metadata as it is now), failing for the device $FAIL names.
         std::fs::write(
             bin.join("geli"),
-            "#!/bin/sh\n[ \"$2\" != /dev/bad ] || exit 1\necho \"$2\" >\"$3\"\n",
+            "#!/bin/sh\n[ \"$2\" != \"$FAIL\" ] || exit 1\necho \"$2\" >\"$3\"\n",
         )
         .unwrap();
         std::fs::set_permissions(bin.join("geli"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let meta = tmp.path().join("meta").display().to_string();
         let bk = |src: &str, dev: &str| Backup {
             src: src.into(),
             dev: format!("/dev/{dev}"),
             tgt: dev.into(),
             cands: vec![src.into()],
         };
-        let run = |name: &str, bs: &[Backup], have: &[&str]| {
+        // The script run once per entry of `fails` (each the device whose
+        // backup fails in that run, or ""), in one directory.
+        let runs = |name: &str, bs: &[Backup], have: &[&str], fails: &[&str]| {
             let d = tmp.path().join(name);
             std::fs::create_dir_all(&d).unwrap();
             // As geli init -B leaves them (a backup written over one
@@ -2669,12 +2722,19 @@ mod tests {
                 std::fs::write(&x, "old").unwrap();
                 std::fs::set_permissions(&x, std::fs::Permissions::from_mode(0o600)).unwrap();
             }
-            let o = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(format!("b={}; {}", d.display(), backup_script(bs)))
-                .env("PATH", &path)
-                .output()
-                .unwrap();
+            let mut ok = Vec::new();
+            for fail in fails {
+                let o = std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(format!("b={}; {}", d.display(), backup_script(bs, &meta)))
+                    .env("PATH", &path)
+                    .env("FAIL", fail)
+                    .output()
+                    .unwrap();
+                ok.push(o.status.success());
+                // load's scratch directory never outlives a run.
+                assert!(!std::path::Path::new(&meta).exists(), "{name}");
+            }
             let mut l: Vec<(String, String)> = std::fs::read_dir(&d)
                 .unwrap()
                 .map(|e| {
@@ -2688,48 +2748,80 @@ mod tests {
                 })
                 .collect();
             l.sort();
-            (o.status.success(), l)
+            (ok, l)
         };
         let f = |v: &[(&str, &str)]| -> Vec<(String, String)> {
             v.iter().map(|(a, b)| ((*a).to_string(), (*b).to_string())).collect()
         };
         // Shifted: the rescuer is vtbd0, so vtbd0p4 -> vtbd1p4 -> vtbd2p4.
         let shift = [bk("vtbd0p4", "vtbd1p4"), bk("vtbd1p4", "vtbd2p4")];
+        let both = f(&[
+            ("other.eli", "old 600"),
+            ("vtbd1p4.eli", "/dev/vtbd1p4 600"),
+            ("vtbd2p4.eli", "/dev/vtbd2p4 600"),
+        ]);
+        let have = ["vtbd0p4", "vtbd1p4", "other"];
+        assert_eq!(runs("shift", &shift, &have, &[""]), (vec![true], both.clone()));
+        // Run again: vtbd1p4.eli is the first provider's new backup now,
+        // not the second's old one.
+        assert_eq!(runs("shift2", &shift, &have, &["", ""]), (vec![true, true], both.clone()));
+        // The second provider's backup fails: nothing changes; the retry
+        // ends as one run would have.
         assert_eq!(
-            run("shift", &shift, &["vtbd0p4", "vtbd1p4", "other"]),
+            runs("shiftbad", &shift, &have, &["/dev/vtbd2p4"]),
             (
-                true,
-                f(&[
-                    ("other.eli", "old 600"),
-                    ("vtbd1p4.eli", "/dev/vtbd1p4 600"),
-                    ("vtbd2p4.eli", "/dev/vtbd2p4 600")
-                ])
+                vec![false],
+                f(&[("other.eli", "old 600"), ("vtbd0p4.eli", "old 600"), ("vtbd1p4.eli", "old 600")])
             )
+        );
+        assert_eq!(
+            runs("shiftretry", &shift, &have, &["/dev/vtbd2p4", "", ""]),
+            (vec![false, true, true], both)
         );
         // Swapped: ada0p4 <-> ada1p4.
         let swap = [bk("ada0p4", "ada1p4"), bk("ada1p4", "ada0p4")];
+        let swapped = f(&[("ada0p4.eli", "/dev/ada0p4 600"), ("ada1p4.eli", "/dev/ada1p4 600")]);
         assert_eq!(
-            run("swap", &swap, &["ada0p4", "ada1p4"]),
-            (
-                true,
-                f(&[("ada0p4.eli", "/dev/ada0p4 600"), ("ada1p4.eli", "/dev/ada1p4 600")])
-            )
+            runs("swap", &swap, &["ada0p4", "ada1p4"], &["", ""]),
+            (vec![true, true], swapped)
         );
-        // The second provider had no backup on the source: still none.
+        // The second provider had no backup on the source: still none,
+        // also after a second run.
         assert_eq!(
-            run("one", &shift, &["vtbd0p4"]),
-            (true, f(&[("vtbd1p4.eli", "/dev/vtbd1p4 600")]))
+            runs("one", &shift, &["vtbd0p4"], &["", ""]),
+            (vec![true, true], f(&[("vtbd1p4.eli", "/dev/vtbd1p4 600")]))
+        );
+        // Only the second had one: vtbd1p4.eli is its old backup, the
+        // first provider's new name.
+        assert_eq!(
+            runs("second", &shift, &["vtbd1p4"], &["", ""]),
+            (vec![true, true], f(&[("vtbd2p4.eli", "/dev/vtbd2p4 600")]))
         );
         // No backups there at all: nothing written.
-        assert_eq!(run("none", &shift, &[]), (true, vec![]));
-        // One provider's backup fails: its old name stays, the other's
-        // is done, and the script fails.
-        let bad = [bk("vtbd0p4", "bad"), bk("vtbd1p4", "vtbd2p4")];
+        assert_eq!(runs("none", &shift, &[], &["", ""]), (vec![true, true], vec![]));
+        // A name kept (the source's device and the new one the same).
+        let same = [bk("vtbd0p4", "vtbd0p4")];
         assert_eq!(
-            run("bad", &bad, &["vtbd0p4", "vtbd1p4"]),
+            runs("same", &same, &["vtbd0p4"], &["", ""]),
+            (vec![true, true], f(&[("vtbd0p4.eli", "/dev/vtbd0p4 600")]))
+        );
+        // A run stopped between its writes (power lost): the first
+        // provider's backup in place over the second's old one, the
+        // second's still under its temporary name.  The next run still
+        // knows the second had one.
+        let d = tmp.path().join("stopped");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("vtbd0p4.eli"), "old").unwrap();
+        std::fs::write(d.join("vtbd1p4.eli"), "/dev/vtbd1p4\n").unwrap();
+        std::fs::write(d.join(".bko-new.vtbd2p4.eli"), "/dev/vtbd2p4\n").unwrap();
+        for p in std::fs::read_dir(&d).unwrap() {
+            std::fs::set_permissions(p.unwrap().path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_eq!(
+            runs("stopped", &shift, &[], &[""]),
             (
-                false,
-                f(&[("vtbd0p4.eli", "old 600"), ("vtbd2p4.eli", "/dev/vtbd2p4 600")])
+                vec![true],
+                f(&[("vtbd1p4.eli", "/dev/vtbd1p4 600"), ("vtbd2p4.eli", "/dev/vtbd2p4 600")])
             )
         );
     }

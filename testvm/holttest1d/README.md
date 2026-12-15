@@ -638,6 +638,38 @@ it:
   that `geli status` shows the key-file provider attached, that `/data` is
   mounted from it, and that its files match the source's.
 
+`freebsd15-geli-bootpool` (`make-freebsd.sh --bootpool-geli`; F11 of
+docs/design/freebsd-bs1.md, BackShot1's family F in QEMU) is the installer's
+boot-pool layout: UEFI, a plain pool `bootpool` holding `/boot` (`/boot` a
+link to `bootpool/boot`), onetime swap, and `zroot` on `vtbd0p4.eli`, made
+with `-b` (no GELIBOOT) and keyed by both the passphrase and
+`/boot/encryption.key` (`keyed_by: both`), which the loader preloads.  The
+loader asks `GELI Passphrase:` itself (loader.conf's
+`geom_eli_passphrase_prompt`), which console-boot.py answers.  For it:
+- The rescuer can't read the key file before the attach (it is in bootpool,
+  behind a link in the pool on the provider, and no fstab entry names it),
+  so the source phase copies each such key file from the live source into
+  `R/geli-keys` (mode 600; `geli_keycopy` says which), and the mount
+  scripts attach with the copy (`geli attach -r -j PASS -k
+  /tmp/ht1-geli/kf-vtbd0p4-0`), put in the rescuer's tmpfs beside the
+  passphrase and gone with it.  A pass deletes `R/geli-keys`.
+- The rebuild gives load `--key-file vtbd0p4=...`; load makes the provider
+  with a temporary key and `setkey`s it with the restored key file, then
+  writes `/boot/vtbd0p4.eli` (the installer's `geli init -B` backup) again
+  for the new provider (geli.md load step 5), and both zpool.cache files
+  (`/etc/zfs`'s, which imports bootpool at boot, and bootpool's) name the
+  new pools, so mtree may see `bootpool/boot/*.eli`, `bootpool/boot/zfs`
+  and the zpool.cache files change.
+- Load mounts the ESP where the source had it, `/bootpool/boot/efi`
+  (fstab says `/boot/efi`, through the link).
+- No listing of the provider's own files and no fstab mount on it: it holds
+  a pool, whose files are the tree's.  Verify checks that the restored
+  system's kernel attached it at boot.
+The guest isn't published and has no Test2 cell (2026-12-15): it was built
+on cinqcent and on chopin, each in `/bkoscratch/freebsd15-geli-bootpool-build`
+behind a link `~/backotter-work/vms/freebsd15-geli-bootpool`.  HoltTest1
+run c1p3 PASS on both (2026-12-15).
+
 `ht1-bsd-test.sh` (run by ht1-lib-test.sh) tests these readers and script
 writers on synthetic layouts, and ht1-illumos-be.sh's functions (below).
 

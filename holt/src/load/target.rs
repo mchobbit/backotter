@@ -1589,9 +1589,15 @@ fn used_bytes(kind: &str, j: &crate::json::Value) -> Option<u64> {
 /// Whether the mount at `MOUNT_POINT` is of something on T: one of its
 /// devices or what's stacked on them (LUKS, LVM, md), as scan reads mounts.
 fn holds_mount(sys: &Sys, system: &System, t: &TargetDisk, mount_point: &str) -> bool {
-    let Some(m) = system.mounts.iter().find(|m| m.target == mount_point) else {
-        return false;
-    };
+    system
+        .mounts
+        .iter()
+        .find(|m| m.target == mount_point)
+        .is_some_and(|m| holds(sys, system, t, m))
+}
+
+/// Whether the mount M is of something on T (`holds_mount`'s test).
+fn holds(sys: &Sys, system: &System, t: &TargetDisk, m: &Mount) -> bool {
     let mut names: Vec<String> = std::iter::once(t.b.name.clone())
         .chain(t.parts.iter().map(|p| p.name.clone()))
         .collect();
@@ -1604,6 +1610,35 @@ fn holds_mount(sys: &Sys, system: &System, t: &TargetDisk, mount_point: &str) ->
     }) || std::iter::once(&t.b)
         .chain(t.parts.iter())
         .any(|b| b.devno == m.devno)
+}
+
+/// The disk scanned here that the mount M is on, when none of TARGETS (the
+/// run's target disks, by kernel name) holds it: another restore's tree
+/// left mounted under --target, a disk mounted there by hand (audit
+/// exec-2).  None when a target holds it, when there are no targets, and
+/// when nothing here can be named for it (a ZFS dataset, a device that
+/// isn't here, a tmpfs): taken as the run's own, as before.  Linux only
+/// (`devs` is empty elsewhere).
+pub(crate) fn foreign_disk(
+    sys: &Sys,
+    system: &System,
+    targets: &[String],
+    m: &Mount,
+) -> Option<String> {
+    if targets.is_empty() || crate::other::Family::current().is_some() {
+        return None;
+    }
+    let (ours, others): (Vec<&TargetDisk>, Vec<&TargetDisk>) = system
+        .disks
+        .iter()
+        .partition(|d| targets.contains(&d.b.name));
+    if ours.iter().any(|t| holds(sys, system, t, m)) {
+        return None;
+    }
+    others
+        .into_iter()
+        .find(|t| holds(sys, system, t, m))
+        .map(|t| t.b.name.clone())
 }
 
 /// The mount point a local --repo is under: the longest mount here that

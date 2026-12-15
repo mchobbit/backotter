@@ -195,14 +195,17 @@ pub struct FstabEntry {
 }
 
 /// fstab(5): six white-space-separated fields, the last two optional.
+/// White space is ASCII's, as for libmount and getmntent (spaces and tabs;
+/// a CR is taken too): a no-break or ideographic space is a character of
+/// the label or mount point it is in (audit r2names-1).
 pub fn parse_fstab(text: &str) -> Vec<FstabEntry> {
     let mut out = Vec::new();
     for line in text.lines() {
-        let line = line.trim();
+        let line = line.trim_ascii();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let f: Vec<&str> = line.split_whitespace().collect();
+        let f: Vec<&str> = line.split_ascii_whitespace().collect();
         if f.len() < 3 {
             continue;
         }
@@ -240,15 +243,16 @@ pub struct CrypttabEntry {
     pub options: String,
 }
 
-/// crypttab(5): name, device, key file ("none" or "-": ask), options.
+/// crypttab(5): name, device, key file ("none" or "-": ask), options;
+/// separated by ASCII white space, as fstab's (`parse_fstab`).
 pub fn parse_crypttab(text: &str) -> Vec<CrypttabEntry> {
     let mut out = Vec::new();
     for line in text.lines() {
-        let line = line.trim();
+        let line = line.trim_ascii();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let f: Vec<&str> = line.split_whitespace().collect();
+        let f: Vec<&str> = line.split_ascii_whitespace().collect();
         if f.len() < 2 {
             continue;
         }
@@ -693,6 +697,17 @@ short line
                 ("LABEL=Mes\u{a0}photos", "/data", "ext4"),
                 ("UUID=x", "/mnt/a\u{3000}b", "ext4"),
             ]
+        );
+    }
+
+    /// crypttab's fields too: a no-break space is the name's.
+    #[test]
+    fn crypttab_splits_on_ascii_white_space_only() {
+        let c = parse_crypttab("data\u{a0}2 UUID=abcd none luks\r\n");
+        assert_eq!(c.len(), 1);
+        assert_eq!(
+            (c[0].name.as_str(), c[0].device.as_str(), c[0].options.as_str()),
+            ("data\u{a0}2", "UUID=abcd", "luks")
         );
     }
 

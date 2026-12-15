@@ -71,7 +71,8 @@ pub fn fstab(text: &str, c: &Change) -> Result<String, String> {
     let (mut kept, mut gone) = (false, Vec::new());
     for line in text.split_inclusive('\n') {
         let body = line.trim_end_matches('\n');
-        let f: Vec<&str> = body.split_whitespace().collect();
+        // Fields as mounts::parse_fstab splits them (ASCII white space).
+        let f: Vec<&str> = body.split_ascii_whitespace().collect();
         if f.len() >= 3 && !f[0].starts_with('#') && f[2] == c.from {
             // fstab(5)'s octal escapes (\040, \011, \012, \134, any \NNN)
             // decoded for the match; the line keeps its own spelling.
@@ -98,7 +99,7 @@ pub fn fstab(text: &str, c: &Change) -> Result<String, String> {
         // it stopped): this fstab was rewritten the first time, so its
         // mount has the new type's line and none of the old type's is left.
         let done = text.lines().any(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
+            let f: Vec<&str> = l.split_ascii_whitespace().collect();
             f.len() >= 3
                 && !f[0].starts_with('#')
                 && mounts::unescape(f[1]) == c.mount

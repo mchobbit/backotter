@@ -3621,7 +3621,16 @@ mod tests {
         for json in [false, true] {
             let (t, s) = blank_rescue("load-exec-other-disk", 50_331_648);
             // vdb: an earlier restore of the same layout, still mounted.
+            // Its partitions are in sysfs, as the kernel shows a disk's.
             t.file("/dev/vdb", written_gpt(&l, "vda"));
+            for p in &l.disk("vda").unwrap().parts {
+                let b = format!("/sys/block/vdb/vdb{}", p.number);
+                t.file(&format!("{b}/dev"), format!("253:{}\n", 16 + p.number))
+                    .file(&format!("{b}/partition"), format!("{}\n", p.number))
+                    .file(&format!("{b}/start"), format!("{}\n", p.start_lba))
+                    .file(&format!("{b}/size"), format!("{}\n", p.sectors))
+                    .dir(&format!("{b}/holders"));
+            }
             for dev in ["/dev/vdb1", "/dev/vdb2"] {
                 let tool = if dev.ends_with('1') {
                     "mkfs.fat"
@@ -3669,11 +3678,25 @@ mod tests {
                     t.file("/dev/vdc", written_gpt(&l, "vda"));
                 }
                 mkfs_leaves(&t, &l, c);
+                let mounts = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
                 if tool == Some("umount") {
                     t.file("/proc/self/mountinfo", "");
                 }
-                let mounts = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
-                if c.archiver && mounts.contains("/mnt/bko-target rw - ext4 /dev/vdb2 ") {
+                // A mount goes over what is there (the kernel's stacking):
+                // the archiver writes into the last one mounted at the root.
+                if let ["mount", "-t", ty, "-o", _, dev, dir] =
+                    c.argv.iter().map(String::as_str).collect::<Vec<_>>()[..]
+                {
+                    t.file(
+                        "/proc/self/mountinfo",
+                        format!("{mounts}90 36 0:90 / {dir} rw - {ty} {dev} rw\n"),
+                    );
+                }
+                let top = mounts
+                    .lines()
+                    .rfind(|m| m.split(' ').nth(4) == Some("/mnt/bko-target"))
+                    .unwrap_or_default();
+                if c.archiver && top.ends_with(" - ext4 /dev/vdb2 rw") {
                     into_vdb.set(true);
                 }
                 Ok(Vec::new())

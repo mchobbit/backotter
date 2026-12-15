@@ -969,6 +969,14 @@ impl Builder<'_> {
         };
         let dm = |k: &str| d.at(&["dm", k]).and_then(Value::as_str);
         let (Some("lvm"), Some(vg), Some(lv)) = (dm("target"), dm("vg"), dm("lv")) else {
+            // A closed LUKS container on a partition, a whole disk or an md
+            // array (crypttab's noauto, one opened by hand) loses as much
+            // (crypto-1): its partition is made anew, its ends zeroed, so
+            // not even its header comes back.  A note, as for an LV's.
+            if ty == "crypto_LUKS" && self.names.dev(src).is_some() && !self.is_raw_volume(src)
+            {
+                self.closed_luks_note(src);
+            }
             return;
         };
         if !self.names.made.contains_key(src) || self.is_raw_volume(src) || self.volatile(vg, lv) {
@@ -978,6 +986,34 @@ impl Builder<'_> {
             "{vg}/{lv}: it holds {what}, so load makes nothing on it and its content doesn't come back: the dump couldn't see inside it, and no backup of files has what is in it; back that up another way"
         );
         self.notes.push(note);
+    }
+
+    /// `closed_lv_note`'s note for SRC, a partition, whole disk or md array
+    /// load makes that holds a LUKS container no crypt device was open on
+    /// when the dump was made.
+    fn closed_luks_note(&mut self, src: &str) {
+        let uuid = self.layout.content(src).and_then(|c| s(c, "uuid"));
+        let tab = self
+            .layout
+            .arr(&["storage", "crypttab"])
+            .iter()
+            .find(|e| {
+                s(e, "resolves_to").as_deref() == Some(src)
+                    || uuid.as_ref().is_some_and(|u| {
+                        s(e, "device").is_some_and(|d| d.eq_ignore_ascii_case(&format!("UUID={u}")))
+                    })
+            })
+            .and_then(|e| s(e, "name"));
+        let (named, line) = match &tab {
+            Some(n) => (
+                format!(" (crypttab's {n})"),
+                format!("; the restored crypttab's line {n} names a LUKS UUID nothing has then"),
+            ),
+            None => (String::new(), String::new()),
+        };
+        self.notes.push(format!(
+            "{src}: it holds a LUKS container{named} that was closed when the dump was made, so the dump couldn't see inside it and no backup of files has what is in it: load makes {src} anew with nothing on it, not even the LUKS header, so the container and its content don't come back{line}; open it (cryptsetup open), then dump and back up again, or back it up another way"
+        ));
     }
 
     /// Every thin snapshot must come back from a raw image: one whose

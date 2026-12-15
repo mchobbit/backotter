@@ -325,6 +325,49 @@ pub(crate) fn luks_key_test(key: &str, u: &str, opens: &str, not: &str) -> Strin
     )
 }
 
+/// `luks_key_test` asking keyslot SLOT alone (crypttab's `key-slot=`):
+/// cryptsetup exits 1 ("No usable keyslot is available") when that keyslot
+/// is empty and 2 when it holds another key, and either runs NOT: a key
+/// that opens only another keyslot still gets one in SLOT.
+pub(crate) fn luks_key_test_slot(key: &str, slot: u64, u: &str, opens: &str, not: &str) -> String {
+    format!(
+        "cryptsetup open --test-passphrase --key-slot={slot} --key-file={key} {u} 2>/dev/null; s=$?; case $s in 0) {opens} ;; 1|2) {not} ;; *) echo \"cryptsetup open --test-passphrase --key-slot={slot} on {}: exit $s\" >&2; exit $s ;; esac",
+        u.replace(['"', '\\', '`', '$', '\''], "")
+    )
+}
+
+/// crypttab's `key-slot=N` (or Debian's spelling, `keyslot=N`) in the line
+/// E: cryptsetup then tries keyslot N alone at boot, so the key crypttab
+/// opens the container with must be made in that keyslot (crypto-5).
+/// Ok(None) when E has none; Err(N) when N isn't a keyslot a LUKS VERSION
+/// header has (8 in LUKS1, 32 in LUKS2), which load leaves as it was.
+pub(crate) fn crypttab_key_slot(e: &Value, version: &str) -> Result<Option<u64>, String> {
+    let opts: Vec<&str> = match e.get("options") {
+        Some(Value::Arr(a)) => a.iter().filter_map(Value::as_str).collect(),
+        Some(Value::Str(o)) => o.split(',').collect(),
+        _ => Vec::new(),
+    };
+    let Some(v) = opts.iter().find_map(|o| {
+        o.trim()
+            .split_once('=')
+            .filter(|(n, _)| matches!(*n, "key-slot" | "keyslot"))
+            .map(|(_, v)| v)
+    }) else {
+        return Ok(None);
+    };
+    let max = if version == "1" { 8 } else { 32 };
+    match v.parse::<u64>() {
+        Ok(n) if n < max => Ok(Some(n)),
+        _ => Err(v.to_string()),
+    }
+}
+
+/// The keyslots other than PINNED, lowest first: where the keys go that
+/// aren't the one crypttab's `key-slot=` names.
+fn other_keyslots(pinned: u64) -> impl Iterator<Item = u64> {
+    (0..).filter(move |&s| s != pinned)
+}
+
 /// What load does with the key file mkinitcpio's encrypt hook opens a
 /// container with (`Builder::encrypt_hook_key`).
 pub(crate) enum HookKey {
@@ -3412,6 +3455,19 @@ impl Builder<'_> {
             Some(_) => "temporary",
         };
         let given = self.opts.key_file(&open_as).is_some();
+        // Made with the temporary key, which the boot stage swaps for the
+        // restored key file: that is the one keyslot it gets.  The
+        // source's header had more (the install's passphrase beside the
+        // key file, the usual way): said, with the way to keep one
+        // (crypto-2).
+        if unlock == "temporary" && !given {
+            if let Some(n) = self.source_open_keyslots(&name).filter(|&n| n >= 2) {
+                self.notes.push(format!(
+                    "{open_as}: the source's LUKS header had {n} keyslots a passphrase or key file opens, but only crypttab's key file {} gets one again (the boot stage adds it, then removes the temporary key {dev} is made with): any other way in, such as a passphrase typed when the key file isn't at hand, doesn't come back; to keep a passphrase beside the key file, give it with --key-file {open_as}=FILE",
+                    tab_key.as_deref().unwrap_or_default()
+                ));
+            }
+        }
         self.key_asks.push(KeyAsk {
             kind: "luks",
             group: group.clone(),
@@ -3498,11 +3554,51 @@ impl Builder<'_> {
                 tmp
             }),
         };
-        let why = if key.is_none() {
+        let mut why = if key.is_none() {
             format!("LUKS{version} on {dev}: asks for the new passphrase")
         } else {
             format!("LUKS{version} on {dev}")
         };
+        // crypttab's key-slot=N (crypto-5): cryptsetup tries keyslot N
+        // alone at boot, so crypttab's key is made in it.  The restored key
+        // file's is added in boot (restored_key_files, luksAddKey's
+        // --key-slot, which names the new key's keyslot when there is no
+        // --new-key-slot: cryptsetup before 2.5 has none):
+        // luksFormat's key (the temporary one, or --key-file's) and a new
+        // passphrase take other keyslots, so N is free for it.  Else the
+        // passphrase crypttab asks for is luksFormat's (typed, or
+        // --key-file's), or with mkinitcpio's encrypt hook the new one
+        // asked for beside the temporary key.
+        let (mut format_slot, mut ask_slot) = (None, None);
+        let tab_entry = self
+            .layout
+            .crypttab_entry(&open_as, s(&c, "uuid").as_deref())
+            .cloned();
+        match tab_entry.as_ref().map(|e| crypttab_key_slot(e, &version)) {
+            Some(Ok(Some(n))) => {
+                let file_added = tab_key.as_deref().is_some_and(restorable_key_file)
+                    && (given || temp_key_name(&open_as).is_some());
+                let mut others = other_keyslots(n);
+                if file_added {
+                    format_slot = others.next();
+                    ask_slot = others.next();
+                    why = format!(
+                        "{why}; keyslot {n} is left for the restored key file {}, as crypttab's key-slot={n} asks",
+                        tab_key.as_deref().unwrap_or_default()
+                    );
+                } else if hook_key.is_some() && !given {
+                    format_slot = others.next();
+                    ask_slot = Some(n);
+                } else {
+                    format_slot = Some(n);
+                    why = format!("{why}, in keyslot {n}, as crypttab's key-slot={n} asks");
+                }
+            }
+            Some(Err(v)) => self.notes.push(format!(
+                "{open_as}: crypttab's key-slot={v} isn't a keyslot a LUKS{version} header has: left as it is, and keys take the keyslots cryptsetup gives them"
+            )),
+            _ => {}
+        }
         // The new passphrase's keyslot, at the cost luksFormat gave the
         // temporary key's (the source's first keyslot's): cryptsetup asks
         // for it on the terminal, twice.  The temporary key opens the
@@ -3524,6 +3620,9 @@ impl Builder<'_> {
                         })
                         .cloned(),
                 );
+                if let Some(n) = ask_slot {
+                    add.push(format!("--key-slot={n}"));
+                }
                 add.push(dev.clone());
                 let why = match &hook_key {
                     Some(k) => format!(
@@ -3540,6 +3639,9 @@ impl Builder<'_> {
                     ..Cmd::default()
                 }
             });
+        if let Some(n) = format_slot {
+            a.push(format!("--key-slot={n}"));
+        }
         if let Some(k) = &key {
             a.push(format!("--key-file={k}"));
         }
@@ -8833,10 +8935,29 @@ impl Builder<'_> {
                 .filter(|(n, _)| matches!(*n, "keyfile-offset" | "keyfile-size"))
                 .map(|(n, v)| (n, v.to_string()))
                 .collect();
-            let new_slice: String = slice
+            let mut new_slice: String = slice
                 .iter()
                 .map(|(n, v)| format!(" --new-{n}={}", shell_quote(v)))
                 .collect();
+            // crypttab's key-slot=N names the key file's keyslot (luks left
+            // it free): made there, and tested there alone, since one in
+            // another keyslot doesn't open it at boot.  Not the encrypt
+            // hook's file, which crypttab doesn't name.
+            let version = self
+                .layout
+                .slaves(&name)
+                .first()
+                .and_then(|u| self.layout.content(u))
+                .and_then(|c| s(c, "version"))
+                .unwrap_or_else(|| "2".into());
+            let pin = crypttab_key_slot(&e, &version).ok().flatten().filter(|_| !hook);
+            if let Some(n) = pin {
+                new_slice.push_str(&format!(" --key-slot={n}"));
+            }
+            let key_test = |key: &str, u: &str, opens: &str, not: &str| match pin {
+                Some(n) => luks_key_test_slot(key, n, u, opens, not),
+                None => luks_key_test(key, u, opens, not),
+            };
             let test_slice: String = slice
                 .iter()
                 .map(|(n, v)| format!(" --{n}={}", shell_quote(v)))
@@ -8870,7 +8991,7 @@ impl Builder<'_> {
                     shell_quote(&under),
                 );
                 out.push(
-                    Cmd::new(&["sh", "-c", &luks_key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={g}{new_slice} {u} {r}"))])
+                    Cmd::new(&["sh", "-c", &key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={g}{new_slice} {u} {r}"))])
                         .why(format!("{open_as}: the restored key file {k}{of_hook}, a keyslot beside --key-file's, unless it opens {under} already"))
                         .key_step(),
                 );
@@ -8911,7 +9032,7 @@ impl Builder<'_> {
                 out.push(
                     Cmd::new(&["sh", "-c", &format!(
                         "{}; [ ! -e {x} ] || {{ {}; }}",
-                        luks_key_test(&format!("{r}{test_slice}"), &u, ":", &format!("if [ -e {x} ]; then cryptsetup luksAddKey --key-file={x}{new_slice} {u} {r}; else cryptsetup luksAddKey{new_slice} {u} {r}; fi || exit")),
+                        key_test(&format!("{r}{test_slice}"), &u, ":", &format!("if [ -e {x} ]; then cryptsetup luksAddKey --key-file={x}{new_slice} {u} {r}; else cryptsetup luksAddKey{new_slice} {u} {r}; fi || exit")),
                         luks_key_test(&x, &u, &format!("cryptsetup luksRemoveKey {u} {x}"), ":"),
                     )])
                         .why(format!("{open_as}: the restored key file {k}{of_hook}, a keyslot beside {beside} (unless it opens {under} already), added with the temporary key, which is then removed (or, with it gone, with that passphrase, asked for)"))
@@ -8928,7 +9049,7 @@ impl Builder<'_> {
                 shell_quote(&under),
             );
             out.push(
-                Cmd::new(&["sh", "-c", &luks_key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={x}{new_slice} {u} {r}"))])
+                Cmd::new(&["sh", "-c", &key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={x}{new_slice} {u} {r}"))])
                     .why(format!("{open_as}: the restored key file {k}, unless it opens {under} already"))
                     .key_step(),
             );

@@ -1321,6 +1321,7 @@ left=$(in_root rpm -q $REMOVE 2>/dev/null | grep -v 'is not installed' || true)
     die "the live user $LIVE_USER or its home is still there (live-user-environment's scriptlet)"
 grep -qx "User=$USERNAME" "$T/etc/sddm.conf" && grep -qx "Session=$SESSION" "$T/etc/sddm.conf" ||
     die "/etc/sddm.conf isn't [Autologin] User=$USERNAME Session=$SESSION"
+# 755 until the first boot, whose systemd-tmpfiles (root.conf: z / 555) makes it 555.
 [[ $(stat -c %a "$T") == 755 ]] || die "/ isn't mode 755 (openmamba-postinstall's chmod)"
 [[ $(stat -c %a.%s "$T/swap/swapfile") == 600.$((SWAP_MIB * 1048576)) ]] || die "/swap/swapfile isn't mode 600, $SWAP_MIB MiB"
 snaps=$(in_root snapper --no-dbus -c root list) || die "snapper can't list root's snapshots"

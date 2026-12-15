@@ -3,7 +3,9 @@
 2026-12-15. Status: the bootstrap and its QEMU rehearsal are written
 (`testvm/realworld/openmamba-bootstrap.sh`, `-qemu.sh`, unit tests in
 `testvm/test2/tests/test_openmamba_bootstrap.py`); rehearsals 1 and 2
-stopped at the bootstrap's own checks, both fixed ("Rehearsal", below).
+stopped at the bootstrap's own checks, rehearsal 3 at one wrong expectation
+of the installed system's (/ is 555 at boot); all fixed ("Rehearsal",
+below).
 Branch `os/openmamba`, worktree `~/git/backotter-os-openmamba`, cut from
 origin/main 7e83c4a7.
 
@@ -154,6 +156,18 @@ default Europe/London.
   and crypttab, then re-run dracut and `grub-install` / `grub-mkconfig`
   under the plain names.
 - The swap file in `@swap` (NOCOW, no compression) remade, not copied.
+- Restore fidelity covers two things a stock install has (rehearsal 3):
+  `/.snapshots` carries a POSIX ACL, `user::rwx,group::r-x,
+  group:sysadmin:r-x,mask::r-x,other::---` (mode 750, shown as
+  `drwxr-x---+`): openmamba's snapper template has `ALLOW_GROUPS="sysadmin"`
+  and `SYNC_ACL="yes"` (upstream's default has neither), and snapper 0.13's
+  `Snapper::Snapper` calls `syncAcl()` whenever SYNC_ACL is yes, so the
+  installer's `snapper create` set it (each allowed group r-x, the mask
+  recalculated) and every snapper or snapperd start re-syncs it. The
+  restore must write the ACL as the source had it (the `system.posix_acl_access`
+  xattr), not rely on snapper's re-sync. And `/` is 555 on the running
+  system (systemd's `tmpfiles.d/root.conf`, `z / 555`, at every boot), so
+  that is what a backup of a running system records and a restore writes.
 - The rpmdb at `/var/lib/rpm`.
 
 ## How the script replays the installer
@@ -285,7 +299,10 @@ by-uuid path) and `/crypto_keyfile.bin`, which nothing uses.
   `/etc/snapper/configs/root` from the template (the three keys it sets
   already have those values there), mode 640, `SNAPPER_CONFIGS="root"`,
   `/.snapshots` 750, `snapper-cleanup.timer` enabled, snapshot 1 "after
-  installation" (`important=yes`), `update-grub`.
+  installation" (`important=yes`; this snapper run also gives `/.snapshots`
+  its ACL, "What bko-holt needs"), `update-grub`. The 755 of `/` lasts
+  until the first boot: systemd-tmpfiles' `root.conf` (`z / 555`, owned by
+  the systemd package) sets it back to 555 at every boot.
 - umount: the script unmounts, checks nothing of the target is mounted in
   any mount namespace, closes the volume and prints
   `BKO-OPENMAMBA-INSTALL-OK`.
@@ -389,6 +406,35 @@ check changed. The passphrase prompts stay two: the initramfs's crypttab
 keeps `none`. Its other FAILs (the NVRAM entry, the log's initramfs line)
 followed from the stop.
 
+**Rehearsal 3 (2026-12-15, Chopin, from c9cdb7dd)** installed
+(`BKO-OPENMAMBA-INSTALL-OK`, the bootstrap's own checks all passed, / 755
+at the install's end among them), and `mamba` booted with both typed
+prompts (root's SSH 57 s after power-on). 42 `ok` lines: the layout,
+fstab, crypttab, the swap file, GRUB (`set lang=en_US` in grub.cfg, the
+grub-btrfs submenu `openmamba snapshots`), the ESP, the initramfs, the
+user, ufw, no leak, bs1-adopt twice. One FAILed: "openmamba-postinstall: /
+755, snapper's config root (640) and snapshot 1, /.snapshots 750", one
+check that ANDed five conditions. The facts settle which: `ls -la /` shows
+`dr-xr-xr-x` (555); the snapper list (`1 │ single │ │ ... │ root │ │ after
+installation │ important=yes`) and `/.snapshots` (`drwxr-x---+`, stat's
+750: the group bits are the ACL's mask) were as expected. The cause was the
+check's expectation, not the replay: openmamba-postinstall's `chmod 0755 /`
+(main.py) is undone at every boot by systemd 262's
+`/usr/lib/tmpfiles.d/root.conf` (`z / 555 - - -`, upstream systemd's file;
+`systemd-tmpfiles-setup.service`), so a stock openmamba runs with / 555.
+The check is now eight, one condition each: / 555 root:root at boot;
+root.conf's `z / 555`; `configs/root` 640 root:root; its `SYNC_ACL="yes"`
+and `ALLOW_GROUPS="sysadmin"`; `SNAPPER_CONFIGS="root"`; `/.snapshots` 750
+root:root; `/.snapshots`' ACL exactly
+`user::rwx,group::r-x,group:sysadmin:r-x,mask::r-x,other::---` (read by
+the guest's python3 from the xattr: the image has no getfacl); snapshot 1's
+whole row (type single, user root, no cleanup, the description,
+`important=yes`; `│` or `|` between columns). The bootstrap keeps its
+install-time 755 check. The `mamba-nodrive` boot, which the stop skipped,
+was read against the tools: `bs1-verify --unlock` prints `UNLOCK=attended`
+for GRUB cryptodisk (as on the other Calamares rehearsals), and its
+`no_leak` is the same as `mamba`'s; nothing changed there.
+
 ## Unverified (each is checked against the ISO or the rehearsal)
 
 Resolved by reading the ISO (2026-12-15):
@@ -415,7 +461,9 @@ Resolved by reading the ISO (2026-12-15):
 
 Still open:
 
-7. grub-btrfs: `grub-btrfsd.service` is enabled (with openmamba's drop-in,
+7. (Rehearsal 3: `41_snapshots-btrfs` ran cleanly in the chroot, "Found 1
+   snapshot(s)", and grub.cfg has `submenu 'openmamba snapshots'`.)
+   grub-btrfs: `grub-btrfsd.service` is enabled (with openmamba's drop-in,
    `ConditionPathIsDirectory=/.snapshots` and a menu refresh at start);
    what its submenu names, and whether `41_snapshots-btrfs` runs cleanly in
    the installer's chroot, the rehearsal shows.
@@ -423,9 +471,11 @@ Still open:
     launcher's `pkexec env ...` names only DISPLAY, XAUTHORITY and XDG
     variables). The script assumes it does (`en_US.UTF-8`); if not,
     grub-mkconfig's `00_header` writes no `set lang=en_US` line into
-    `grub.cfg` (the rehearsal's facts show which one the script made).
+    `grub.cfg` (the rehearsal's facts show which one the script made;
+    rehearsal 3's grub.cfg has `set lang=en_US`, as the script assumes).
 11. Whether the typed second prompt is reliable in QEMU (Plymouth's prompt
-    on the screen, keys through the monitor).
+    on the screen, keys through the monitor). Rehearsal 3's `mamba` boot
+    took it once.
 
 ## Next
 

@@ -56,7 +56,8 @@
 #              (/boot/initramfs-K.img) with the key file and dracut -H's
 #              crypttab (luks-<R> /dev/disk/by-uuid/<R> none luks); no
 #              installer or live user left; the user tester (sddm logs it
-#              in); snapper's config and snapshot 1; / mode 755; ufw on with
+#              in); snapper's config, snapshot 1 and /.snapshots' ACL; / mode 555
+#              (systemd-tmpfiles undoes postinstall's 755); ufw on with
 #              22/tcp allowed; sshd.socket, avahi-daemon and NetworkManager
 #              enabled.  Then BackShot1's scripts staged on the drive as
 #              `backshot1 stage` does (bs1.conf: mambatest, BKOMAMBATEST,
@@ -116,6 +117,18 @@ NV_RE='EFI.openmamba.grubx64.efi'   # efibootmgr's path, as a pattern
 export PATH=$PATH:/usr/sbin:/sbin
 fails=()
 die() { echo "openmamba-bootstrap-qemu: $*" >&2; exit 1; }
+# ACL_PY, run by the guest's python3 with a path (the image has no getfacl):
+# the path's access ACL as getfacl -c's lines joined by commas (named entries
+# by name), from its system.posix_acl_access xattr (a 4-byte version, then
+# 8-byte entries: tag, perm, id); no ACL raises, so it prints nothing.
+ACL_PY='import grp, os, pwd, struct, sys
+b = os.getxattr(sys.argv[1], "system.posix_acl_access")
+tag = {1: "user", 2: "user", 4: "group", 8: "group", 16: "mask", 32: "other"}
+out = []
+for t, p, i in struct.iter_unpack("<HHI", b[4:]):
+    q = pwd.getpwuid(i).pw_name if t == 2 else grp.getgrgid(i).gr_name if t == 8 else ""
+    out.append("%s:%s:%s" % (tag[t], q, "".join(c if p & m else "-" for c, m in (("r", 4), ("w", 2), ("x", 1)))))
+print(",".join(out))'
 check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
 # What `backshot1 stage` copies of BackShot1's onto the drive (its scp line,
 # but the binaries: bs1-adopt and bs1-verify --unlock need none).
@@ -508,10 +521,23 @@ if ((${#fails[@]} == 0)); then
                      test "$(stat -c %a.%U.%G /home/tester)" = 711.tester.users && test "$(stat -c %a /root/tester-password)" = 600 &&
                      a=$(getent shadow tester | cut -d: -f2) && b=$(getent shadow root | cut -d: -f2) &&
                      case $a in "\$"?*"\$"*) ;; *) exit 1 ;; esac && test "$a" != "$b" && test "$(cut -d"\$" -f2 <<<"$a")" = "$(cut -d"\$" -f2 <<<"$b")"'
-        check "openmamba-postinstall: / 755, snapper's config root (640) and snapshot 1, /.snapshots 750" \
-            on root 'test "$(stat -c %a /)" = 755 && test "$(stat -c %a /etc/snapper/configs/root)" = 640 &&
-                     grep -qx "SNAPPER_CONFIGS=\"root\"" /etc/sysconfig/snapper && test "$(stat -c %a /.snapshots)" = 750 &&
-                     snapper --no-dbus -c root list | grep -qE "^ *1[^0-9].*after installation"'
+        # openmamba-postinstall's chmod 0755 / holds only until the first
+        # boot: systemd's tmpfiles.d/root.conf (z / 555) sets / back to 555
+        # at every boot (the bootstrap checks the 755 at the install's end).
+        check "/ is 555 at boot (openmamba-postinstall's 755 undone by systemd-tmpfiles)" on root 'test "$(stat -c %a.%U.%G /)" = 555.root.root'
+        check "systemd's tmpfiles.d/root.conf: z / 555" on root 'grep -qxE "z +/ +555 +- +- +-" /usr/lib/tmpfiles.d/root.conf'
+        check "snapper's config root: 640 root:root" on root 'test "$(stat -c %a.%U.%G /etc/snapper/configs/root)" = 640.root.root'
+        check "snapper's config root: SYNC_ACL yes, ALLOW_GROUPS sysadmin (the template's)" \
+            on root 'grep -qx "SYNC_ACL=\"yes\"" /etc/snapper/configs/root && grep -qx "ALLOW_GROUPS=\"sysadmin\"" /etc/snapper/configs/root'
+        check "/etc/sysconfig/snapper: SNAPPER_CONFIGS=\"root\"" on root 'grep -qx "SNAPPER_CONFIGS=\"root\"" /etc/sysconfig/snapper'
+        check "/.snapshots 750 root:root" on root 'test "$(stat -c %a.%U.%G /.snapshots)" = 750.root.root'
+        # snapper syncs it (SYNC_ACL): the group sysadmin r-x, the mask r-x.
+        check "/.snapshots' ACL: snapper's, group:sysadmin r-x" \
+            test "$(on root 'python3 -I - /.snapshots' <<<"$ACL_PY")" = "user::rwx,group::r-x,group:sysadmin:r-x,mask::r-x,other::---"
+        # snapper 0.13's --no-dbus table: │ between the columns (| in a
+        # locale that isn't UTF-8); # Type Pre# Date User Cleanup Description Userdata.
+        check "snapper's snapshot 1: single, by root, no cleanup, \"after installation\", important=yes" \
+            on root 'snapper --no-dbus -c root list | grep -qE "^1 +(│|\|) single +(│|\|) +(│|\|) .+ (│|\|) root +(│|\|) +(│|\|) after installation +(│|\|) important=yes\$"'
         check "ufw is on and lets in 22/tcp" on root 'ufw status | grep -q "^Status: active" && ufw status | grep -qE "^22/tcp +ALLOW"'
         check "the passphrase is in no file of /etc, /root or /boot" no_leak /etc /root /boot
         echo "== mamba: BackShot1's bs1-adopt, twice"

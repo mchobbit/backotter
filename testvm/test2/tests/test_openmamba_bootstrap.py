@@ -226,8 +226,8 @@ def quoted(name, text=TEXT):
     return m.group(1)
 
 
-def single_quoted(name):
-    m = re.search(rf"^{name}='(.*?)'\n", TEXT, re.M | re.S)
+def single_quoted(name, text=TEXT):
+    m = re.search(rf"^{name}='(.*?)'\n", text, re.M | re.S)
     assert m, f"no {name}='...' in the script"
     return m.group(1)
 
@@ -1023,6 +1023,73 @@ class RehearsalBs1(unittest.TestCase):
         self.assertEqual(len(re.findall(r"^\s*vm \S+", QTEXT, re.M)), 3)
         self.assertTrue((TESTVM / "console-boot.py").is_file())
         self.assertTrue((TESTVM / "omarchy" / "type-luks-passphrase.py").is_file())
+
+    # Rehearsal 3: the booted / is 555 (systemd's tmpfiles.d/root.conf,
+    # z / 555, undoes openmamba-postinstall's chmod 0755 at every boot); the
+    # bootstrap still checks the 755 at the install's end.
+    def test_root_mode_at_boot_and_at_install(self):
+        self.assertIn("""on root 'test "$(stat -c %a.%U.%G /)" = 555.root.root'""", QTEXT)
+        self.assertIn('grep -qxE "z +/ +555 +- +- +-" /usr/lib/tmpfiles.d/root.conf', QTEXT)
+        self.assertNotIn('stat -c %a /)" = 755', QTEXT)
+        self.assertIn('[[ $(stat -c %a "$T") == 755 ]]', TEXT)
+
+    def test_postinstall_checks_one_condition_each(self):
+        lines = [ln for ln in QTEXT.splitlines() if re.match(r'\s*check "', ln)]
+        for want in ("/ is 555 at boot", "systemd's tmpfiles.d/root.conf", "snapper's config root: 640",
+                     "snapper's config root: SYNC_ACL", "/etc/sysconfig/snapper", "/.snapshots 750",
+                     "/.snapshots' ACL", "snapper's snapshot 1"):
+            self.assertEqual(sum(f'check "{want}' in ln for ln in lines), 1, want)
+        self.assertNotIn("openmamba-postinstall: / 755", QTEXT)
+
+    def acl_py(self, xattr):
+        # ACL_PY with os.getxattr replaced: returns XATTR (or raises ENODATA if None).
+        code = (f"import errno, os, sys\nsys.argv = ['x', '/.snapshots']\nx = {xattr!r}\n"
+                "def g(p, n):\n    assert (p, n) == ('/.snapshots', 'system.posix_acl_access')\n"
+                "    if x is None: raise OSError(errno.ENODATA, 'No data available')\n    return x\n"
+                f"os.getxattr = g\nexec({single_quoted('ACL_PY', QTEXT)!r})\n")
+        return subprocess.run(["python3", "-I", "-c", code], capture_output=True, text=True, timeout=30)
+
+    def test_acl_py(self):
+        import grp
+        import struct
+        g = grp.getgrall()[0]
+        none = 0xFFFFFFFF
+        entries = [(1, 7, none), (4, 5, none), (8, 5, g.gr_gid), (16, 5, none), (32, 0, none)]
+        x = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *e) for e in entries)
+        r = self.acl_py(x)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, f"user::rwx,group::r-x,group:{g.gr_name}:r-x,mask::r-x,other::---\n")
+        r = self.acl_py(None)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(r.stdout, "")
+        self.assertIn('test "$(on root \'python3 -I - /.snapshots\' <<<"$ACL_PY")" = '
+                      '"user::rwx,group::r-x,group:sysadmin:r-x,mask::r-x,other::---"', QTEXT)
+
+    def test_snapper_list_pattern(self):
+        # snapper 0.13.2's `--no-dbus -c root list` in rehearsal 3 (UTF-8),
+        # and the same table in ASCII (a locale that isn't UTF-8).
+        table = ("# │ Type   │ Pre # │ Date                            │ User │ Cleanup │ Description        │ Userdata\n"
+                 "──┼────────┼───────┼─────────────────────────────────┼──────┼─────────┼────────────────────┼──────────────\n"
+                 "0 │ single │       │                                 │ root │         │ current            │\n"
+                 "1 │ single │       │ Tue 15 Dec 2026 08:11:20 AM GMT │ root │         │ after installation │ important=yes\n")
+        cmd = re.search(r"snapper --no-dbus -c root list \| (grep -qE \"[^']*\")'", QTEXT).group(1)
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+
+        def matches(text, loc="C.UTF-8"):
+            f = d / "list.txt"
+            f.write_text(text, encoding="utf-8")
+            env = dict(os.environ, LC_ALL=loc)
+            return subprocess.run([BASH, "-c", f"{cmd} <'{f}'"], env=env, timeout=30).returncode == 0
+
+        self.assertTrue(matches(table))
+        self.assertTrue(matches(table, "C"))
+        self.assertTrue(matches(table.replace("│", "|").replace("┼", "+").replace("─", "-"), "C"))
+        for bad in (table.replace("after installation", "after install     "),
+                    table.replace("important=yes", "important=no "),
+                    table.replace("│ root │         │ after", "│ root │ number  │ after"),
+                    table.replace("1 │ single", "11 │ single"), table.splitlines(True)[2]):
+            self.assertFalse(matches(bad), bad)
 
     def test_typer_waits_for_grubs_unlock(self):
         typer = function("typer", QTEXT)

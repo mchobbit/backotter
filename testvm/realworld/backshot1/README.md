@@ -1815,7 +1815,12 @@ and nothing has to be typed or clicked on the screen.
   case, and lets the boot records change only in their per-boot keys.
   `~/.steampath` and `~/.steampid`, two links steam.sh makes again at every
   start of the client, may have a new mtime, but the same target, owner and
-  mode.  Then `slots.txt` again against the baseline's, and `bs1-steamos boot-check`:
+  mode.  So may the booted slot's upper copy of
+  `/etc/NetworkManager/conf.d/99-valve-wifi-backend.conf`, which
+  `steamos-wifi-set-backend` writes again at every boot with a Wi-Fi device
+  (x13, 2026-12-15), with the same bytes, size, owner, mode and flags; its
+  twin under `upper/previous/` and the other slot's copy get no exception.
+  Then `slots.txt` again against the baseline's, and `bs1-steamos boot-check`:
   the default slot booted, `this-image`, its PARTUUID, build and mark, `/`
   read-only, `holo-boot` (3.8: `steamos-boot`) marked the boot good and
   `boot-attempts` is 0, the command line, GRUB, partsets and steamcl as

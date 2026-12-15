@@ -706,6 +706,50 @@ class TestManifest(unittest.TestCase):
             for i, v in ((0, "120755"), (1, "0"), (2, "0"), (5, "/u")):
                 self.assertFalse(M.same(rel, row, row[:i] + [v] + row[i + 1:], None, steamos=True), i)
 
+    def test_wifi_backend(self):
+        """steamos-wifi-set-backend's drop-in, written again at each boot with
+        Wi-Fi (x13, 2026-12-15): in the booted slot's upper a new mtime, no
+        more; its twins elsewhere nothing."""
+        conf = "NetworkManager/conf.d/99-valve-wifi-backend.conf"
+        rel = M.STEAMOS_UPPER + conf
+        self.assertEqual(rel, M.STEAMOS_WIFI_BACKEND)
+        twins = (M.STEAMOS_UPPER + "previous/" + conf, "var/mnt/" + M.STEAMOS_UPPER + conf, "etc/" + conf)
+        body = "[device]\nwifi.backend=iwd\n"
+        for r in (rel,) + twins:
+            p = self.root / r
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body)
+            os.utime(p, (1000, 1000))
+        rc, out = self.after(rel)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.unexpected(out), [])
+        for r in twins:
+            with self.subTest(rel=r):
+                rc, out = self.after(r)
+                self.assertEqual(rc, 1, out)
+                self.assertEqual(self.unexpected(out), [f"changed: {r}"])
+        # Other bytes (the same size), or another mode.
+        rc, out = self.after((rel, body.replace("iwd", "wpa")))
+        self.assertEqual(self.unexpected(out), [f"changed: {rel}"])
+        (self.root / rel).write_text(body)
+        a = self.manifest("a.tsv")
+        os.chmod(self.root / rel, 0o600)
+        self.touch(rel)
+        rc, out = self.compare(a, self.manifest("b.tsv"))
+        self.assertEqual(self.unexpected(out), [f"changed: {rel}"])
+        # By rows: owner, size, flags; a link; off SteamOS.
+        row = ["100644", "0", "0", "67", "1", "d2b8", "-", "-", "0x80000"]
+        later = row[:4] + ["2"] + row[5:]
+        self.assertTrue(M.same(rel, row, later, None, steamos=True))
+        self.assertFalse(M.same(rel, row, later, None))
+        for r in twins:
+            self.assertFalse(M.same(r, row, later, None, steamos=True), r)
+        for i, v in ((0, "100600"), (1, "1000"), (2, "1000"), (3, "68"), (5, "e3c9"), (8, "0x0")):
+            self.assertFalse(M.same(rel, row, later[:i] + [v] + later[i + 1:], None, steamos=True), i)
+        self.assertFalse(M.same(rel, row, later[:8], None, steamos=True))
+        link = ["120777"] + row[1:5] + ["/x"] + row[6:]
+        self.assertFalse(M.same(rel, link, link[:4] + ["2"] + link[5:], None, steamos=True))
+
     def test_boot_records(self):
         conf = self.root / "esp/SteamOS/conf/B.conf"
         t = conf.read_text()

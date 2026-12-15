@@ -1397,3 +1397,98 @@ had 15 GiB of RAM disk free), `HT_PORT=2698`. Records:
   (commands.rs:8836) passes no cost to `luksAddKey`. This is generic: every
   restore that adds a key-file keyslot to a container it made anew does it.
   Fixing it changes restore output, so it waits for the user's decision.
+
+## Key-file keyslot cost (user-approved 2026-12-15)
+
+The user's decision on nx1's one cause ("Yes, fix for all"): when load adds
+a restored key file's keyslot (`restored_key_files`) to a LUKS container it
+made anew (header not kept), the keyslot gets the source's cost for that
+key, as luksFormat's passphrase keyslot already did, and the source's
+keyslot number where it is free. A restore-output change, for every OS.
+
+**Which source keyslot is the key file's.** The dump records each keyslot's
+cost but not which key opens which (it never tries a key; doing so at dump
+time would cost seconds and a GiB of memory per argon2id keyslot on the
+live system and touch key material, and older dumps would still need a
+fallback). So load tells it by elimination (`key_file_keyslot_cost`,
+holt/src/load/commands.rs): of the keyslots no token names, the one that
+isn't the passphrase's luksFormat copied (`luks_passphrase_keyslot`; LUKS1:
+the first active one), or the only one there is. That is exact for the
+installers' layouts: Calamares' passphrase in slot 0 and
+`/crypto_keyfile.bin` in slot 1 (Nitrux, Manjaro, pearOS, Peppermint,
+KaOS, debian13-hostile's pattern), and a container opened by its key file
+alone (chimera-uefi, gentoo-systemd). Where it can't be told (three
+unbound keyslots or more, every keyslot a token's, a LUKS1 dump made
+before this change with two keyslots, a cost the dump lacks) the keyslot
+gets cryptsetup's benchmark, as before, and a coded note says so
+(`luks_pbkdf`, fields `dev`, `key_file`). A manual layout with the key
+file in slot 0 and the passphrase in slot 1 would get the two costs
+swapped; only a dump-time key test could tell it apart.
+
+**What luksAddKey gets.** LUKS2: `--pbkdf`, `--pbkdf-memory`,
+`--pbkdf-parallel`, `--pbkdf-force-iterations` (kdf_time, else
+kdf_iterations) and, for PBKDF2, `--hash` (argon2 has none: luksAddKey's
+default AF hash, as the source's luksAddKey had), each shell-quoted; and
+`--key-slot=N` (without `--new-key-slot`, cryptsetup's backward-compatible
+meaning: the new keyslot's number) unless a keyslot load made earlier has
+N: luksFormat's 0 (the --key-file key or the temporary key), and in the
+GRUB-cryptodisk and encrypt-hook branch assemble's passphrase keyslot 1
+too. Nitrux with --key-file: `--key-slot=1`, as the source. LUKS1:
+`--pbkdf-force-iterations` alone (its PBKDF and hash are the header's). All
+three branches that add a keyslot (--key-file's, the temporary key's, and
+the GRUB/hook passphrase branch, both its luksAddKeys) take the same
+options.
+
+**LUKS1's dump.** It recorded only the first active slot's iterations, so
+the probe (holt/src/probe/luks.rs) now records `keyslots_iterations`, every
+active slot's PBKDF2 iterations in slot order (no slot numbers: a restore
+whose keyslots sit beside a temporary one has the same order, not the same
+numbers, so judge.py compares them as they should match). Older dumps
+without it fall back as above (debian13-hostile's and pearos2611's corpus
+dumps: their golden plans gain the note, their luksAddKey is unchanged).
+
+**cryptsetup's limits, tried** (cryptsetup 2.7.5 on chopin, a file
+container, CPUs faked to 2 through /sys/devices/system/cpu/online in a
+user namespace, physical memory faked to 1 GiB with an LD_PRELOAD
+sysconf): with `--pbkdf-force-iterations`, luksFormat and luksAddKey keep
+`--pbkdf-parallel=4` and `--pbkdf-memory=1048576` as given (luksDump:
+Threads 4, Memory 1048576); only a benchmarked keyslot is lowered ("Only 2
+active CPUs detected, PBKDF threads decreased", "Not enough physical
+memory detected, PBKDF max memory decreased", debug lines only). nx1
+agrees: keyslot 0 (forced) kept 4 threads on the 2-CPU rescue VM. So
+nothing is capped silently; a parallel cost above the CPUs only makes the
+unlock slower. What can fail is computing argon2 with more memory than the
+machine has ("Not enough available memory to open a keyslot"): the plan
+says so ahead (plan.rs `pbkdf_memory_notes`: a `luks_pbkdf` note with
+`memory_kib` and `available_kib` when a keyslot's source memory cost,
+luksFormat's or a key file's, is above /proc/meminfo's MemAvailable; not
+under --sysroot). bko-holt never lowers the cost.
+
+**Restore output that changes.** Every restore that adds a key-file
+keyslot to a re-made container whose key-file slot can be told: Nitrux's
+four containers (keyslot 1: argon2id 4 threads, 1 GiB, time 5, as the
+source), the Calamares LUKS1 systems restored with a new dump (Manjaro,
+pearOS, Peppermint, KaOS when it has a key file; debian13-hostile: slot
+1's iterations), and LUKS2 key-file-only containers (chimera-uefi,
+gentoo-systemd: the key file's keyslot as their one source keyslot, where
+the given key isn't the key file itself). A LUKS1 dump also gains
+`keyslots_iterations`. Golden plans re-blessed: chimera-uefi and
+gentoo-systemd (the luksAddKey line gains the cost), debian13-hostile and
+pearos2611 (a `luks_pbkdf` note; old dumps). Scenario tests: the LUKS1
+ones (OG4 C-LOAD, pearOS, Peppermint) give slot 1's 1000000 iterations;
+`nitrux_plan` checks the cost and `--key-slot=1` in both branches and the
+benchmark-and-note fallback with a third keyslot.
+
+**HoltTest guests that exercise it** (a key-file keyslot added to a
+re-made container at run time: ht1 gives each container the guest's
+passphrase file with --key-file): nitrux7 (czerny), debian13-hostile
+(LUKS1, `/keyfile1.bin` beside the passphrase; on chopin, cinqcent,
+copland, cage, czerny and clementi; `--reserve 2 4`, ram-sizes.tsv) and
+pearos2611 (LUKS1, the encrypt hook's `/crypto_keyfile.bin`; on chopin,
+cinqcent, cage, czerny, clementi; `--reserve 19 4`, an estimate).
+chimera-uefi and gentoo-systemd don't: their passphrase file is the key
+file itself (vms/GUEST/luks-keyfile), so the key test finds it opens
+already and adds nothing. The non-Nitrux rerun to pick: debian13-hostile
+(small, every host, a typed console passphrase: run it first in a
+series); the judge then compares the new `keyslots_iterations`, which
+fails without this change.

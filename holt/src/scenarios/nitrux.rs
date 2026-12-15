@@ -568,6 +568,55 @@ fn nitrux_plan() {
     }
     assert!(boot.contains("Nitrux: $n kernels"), "{boot}");
     assert!(boot.contains("luksAddKey --key-file=/run/bko-holt/keys/luks-"), "{boot}");
+    // The key file's keyslot costs what the source's keyslot 1 did and
+    // keeps its number (the user's decision, 2026-12-15; HoltTest nx1 had
+    // cryptsetup's benchmark there): the temporary key's keyslot is 0.
+    let cost = "--pbkdf=argon2id --pbkdf-memory=1048576 --pbkdf-parallel=4 --pbkdf-force-iterations=5 --key-slot=1";
+    for u in [ROOT_LUKS, HOME_LUKS, VARLIB_LUKS] {
+        assert!(
+            boot.contains(&format!("cryptsetup luksAddKey --key-file=/run/bko-holt/keys/luks-{u} {cost} ")),
+            "{u}: {boot}"
+        );
+    }
+    assert!(!b.notes.iter().any(|n| n.contains("benchmarked")), "{:?}", b.notes);
+    assert!(b.pbkdf_memory.iter().all(|(_, m)| *m == 1_048_576) && !b.pbkdf_memory.is_empty());
+    // --key-file (the typed passphrase): luksFormat's keyslot 0 is its; the
+    // key file's is added beside it, keyslot 1, at that cost.
+    let given = stage(
+        &plan(&v, &["--key-file", &format!("luks-{ROOT_LUKS}=/root/disk-passphrase")]),
+        Stage::Boot,
+    );
+    assert!(
+        given.contains(&format!("cryptsetup luksAddKey --key-file=/root/disk-passphrase {cost} ")),
+        "{given}"
+    );
+    // A third keyslot no token names: which one the key file opens can't
+    // be told, so cryptsetup's benchmark, and a coded note says so.
+    let mut three = v.clone();
+    for p in three
+        .at_mut(&["storage", "disks", "0", "partitions"])
+        .and_then(Value::as_array_mut)
+        .unwrap()
+        .iter_mut()
+    {
+        if p.at(&["content", "uuid"]).and_then(Value::as_str) == Some(ROOT_LUKS) {
+            let ks = p.at_mut(&["content", "keyslots"]).and_then(Value::as_array_mut).unwrap();
+            let mut k = ks[1].clone();
+            k.put("id", "2");
+            ks.push(k);
+        }
+    }
+    let b3 = plan(&three, &[]);
+    let boot3 = stage(&b3, Stage::Boot);
+    assert!(boot3.contains(&format!("cryptsetup luksAddKey --key-file=/run/bko-holt/keys/luks-{ROOT_LUKS} /dev/")), "{boot3}");
+    assert!(boot3.contains(&format!("cryptsetup luksAddKey --key-file=/run/bko-holt/keys/luks-{HOME_LUKS} {cost} ")), "{boot3}");
+    let n = b3
+        .note_codes
+        .iter()
+        .find(|n| n.text.contains("the keyslot of the restored key file /crypto_keyfile.bin gets cryptsetup's default PBKDF, benchmarked here"))
+        .expect("a note");
+    assert_eq!(n.code, crate::load::codes::NoteCode::LuksPbkdf);
+    assert!(n.text.ends_with("2 could be the key file's (1, 2), and the dump doesn't say which it opens"), "{}", n.text);
     assert!(boot.contains(" /mnt/bko-target/crypto_keyfile.bin"), "{boot}");
     assert!(
         boot.contains("efibootmgr --quiet --create --disk /dev/nvme1n1 --part 1 --label Nitrux --loader '\\EFI\\Nitrux\\grubx64.efi'"),

@@ -318,7 +318,7 @@ fn peppermint_guest() {
         "{asm}"
     );
     let bt = plan_text_of(b.stage(Stage::Boot));
-    assert!(bt.contains("cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb2 /mnt/bko-target/crypto_keyfile.bin") && bt.contains(INSTALL), "{bt}");
+    assert!(bt.contains("cryptsetup luksAddKey --key-file=/root/disk-passphrase --pbkdf-force-iterations=1000000 /dev/vdb2 /mnt/bko-target/crypto_keyfile.bin") && bt.contains(INSTALL), "{bt}");
 }
 
 /// What the removable-only step doesn't take: an EFI/ID directory with

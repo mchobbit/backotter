@@ -1906,7 +1906,10 @@ writes it, as since RT10n each disk has its own `--fit` and a shrink
 never grows another disk), `pool_renamed` (`pool`, `as`),
 `partition_runs` (`--erase` and no record: the disk is let go of and
 wiped), `release` (what holds a target is stopped first), `source_empty`
-(`disk`), `luks_pbkdf`, `reformat` (`mount`, `from`, `to`), `token`
+(`disk`), `luks_pbkdf` (`dev`; a restored key file's keyslot whose source
+cost can't be told: `key_file`; a keyslot whose source argon2 memory cost
+is more than the machine has available: `memory_kib`, `available_kib`),
+`reformat` (`mount`, `from`, `to`), `token`
 (a token not restored), `stays_attached` (softraid),
 `zfs_features_unchecked` (`pools`: `zpool upgrade -v` answered with no
 feature table bko-holt can read, so `zfs_feature_unknown` wasn't checked),

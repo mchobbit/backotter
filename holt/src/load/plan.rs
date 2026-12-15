@@ -79,6 +79,39 @@ fn missing_tools(sys: &Sys, built: &Built) -> Vec<Problem> {
 /// load's LVM commands take --devices and --devicesfile, which lvm2 has had
 /// since 2.03.12: an older one is a problem for a layout with volume groups.
 /// (An lvm that won't say its version is left to `missing_tools`.)
+/// The keyslots load makes with the source's argon2 memory cost
+/// (`Built::pbkdf_memory`: luksFormat's, a restored key file's luksAddKey)
+/// whose cost is more than this machine has available now (/proc/meminfo's
+/// MemAvailable): a coded note each, once a device and cost.  cryptsetup
+/// (2.7.5, tried) keeps a forced cost as given, above the machine's memory
+/// or CPUs too, and lowers it only where it benchmarks; computing it is what
+/// may then fail ("Not enough available memory to open a keyslot"), and
+/// bko-holt never lowers the source's cost to avoid that.  Not for
+/// --sysroot (a plan made elsewhere).
+fn pbkdf_memory_notes(sys: &Sys, opts: &Options, built: &Built, notes: &mut Notes) {
+    if opts.sysroot.is_some() || built.pbkdf_memory.is_empty() {
+        return;
+    }
+    let Some(avail) = sys.read("/proc/meminfo").and_then(|t| {
+        t.lines()
+            .find_map(|l| l.strip_prefix("MemAvailable:"))
+            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+    }) else {
+        return;
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for (dev, m) in &built.pbkdf_memory {
+        if *m > avail && seen.insert((dev.as_str(), *m)) {
+            notes.push(
+                Note::new(NoteCode::LuksPbkdf, format!("LUKS2 on {dev}: a keyslot load makes there costs the source's {m} KiB of argon2 memory, more than this machine has available now ({avail} KiB): cryptsetup keeps the cost (bko-holt never lowers it) and may fail with \"Not enough available memory\"; free memory, or restore on a machine with more"))
+                    .with("dev", dev.as_str())
+                    .with("memory_kib", *m)
+                    .with("available_kib", avail),
+            );
+        }
+    }
+}
+
 fn lvm_problem(sys: &Sys, layout: &Layout) -> Option<Problem> {
     if layout
         .v
@@ -931,6 +964,7 @@ fn check_listed(
     problems.extend(super::kernelfs::problems(
         sys, opts, layout, &built, &mut notes,
     ));
+    pbkdf_memory_notes(sys, opts, &built, &mut notes);
     if super::has_omitted(&layout.v) {
         problems.push(Problem::new(
             ProblemCode::FromBugReport,
@@ -1388,6 +1422,32 @@ mod tests {
 
     fn layout() -> Layout {
         Layout::from_json(crate::json::parse(&sample::bios_mbr()).unwrap()).unwrap()
+    }
+
+    /// A keyslot whose source argon2 memory cost is more than this machine
+    /// has available: a coded note, once a device and cost; none without
+    /// /proc/meminfo, under it, or for a plan made elsewhere (--sysroot).
+    #[test]
+    fn pbkdf_memory_above_available() {
+        let l = layout();
+        let o = opts(&[]);
+        let mut built = commands::build(&l, &o, &Mapping::default());
+        built.pbkdf_memory = vec![
+            ("/dev/vdb3".into(), 1_048_576),
+            ("/dev/vdb3".into(), 1_048_576),
+            ("/dev/vdb4".into(), 65536),
+        ];
+        let t = Tree::new("load-plan-pbkdf");
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let mut n = Notes::new();
+        pbkdf_memory_notes(&s, &o, &built, &mut n);
+        assert!(n.texts().is_empty());
+        t.file("/proc/meminfo", "MemTotal:        3057464 kB\nMemAvailable:     901000 kB\n");
+        pbkdf_memory_notes(&s, &o, &built, &mut n);
+        assert_eq!(n.texts(), vec!["LUKS2 on /dev/vdb3: a keyslot load makes there costs the source's 1048576 KiB of argon2 memory, more than this machine has available now (901000 KiB): cryptsetup keeps the cost (bko-holt never lowers it) and may fail with \"Not enough available memory\"; free memory, or restore on a machine with more"]);
+        let mut n = Notes::new();
+        pbkdf_memory_notes(&s, &opts(&["--sysroot", "/mnt/x"]), &built, &mut n);
+        assert!(n.texts().is_empty());
     }
 
     #[test]

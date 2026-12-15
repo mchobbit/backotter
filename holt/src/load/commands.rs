@@ -487,6 +487,10 @@ pub struct Built {
     /// The containers assemble clears before it writes their kept headers
     /// back (load/keptwipe.rs).
     pub kept: Vec<super::keptwipe::KeptWipe>,
+    /// Each keyslot load makes with the source's argon2 memory cost: (the
+    /// LUKS device, KiB).  The plan holds them to this machine's available
+    /// memory (plan.rs, `pbkdf_memory_notes`).
+    pub pbkdf_memory: Vec<(String, u64)>,
 }
 
 impl Built {
@@ -669,6 +673,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         closers: vec![],
         openers: vec![],
         kept: vec![],
+        pbkdf_memory: vec![],
         pools: vec![],
         filesystems: vec![],
         datasets: vec![],
@@ -785,6 +790,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         keys: b.key_asks,
         open: b.openers,
         kept: b.kept,
+        pbkdf_memory: b.pbkdf_memory,
     }
 }
 
@@ -804,6 +810,8 @@ pub(crate) struct Builder<'a> {
     pub(crate) openers: Vec<Cmd>,
     /// Built's `kept`.
     pub(crate) kept: Vec<super::keptwipe::KeptWipe>,
+    /// Built's `pbkdf_memory`.
+    pub(crate) pbkdf_memory: Vec<(String, u64)>,
     pub(crate) pools: Vec<String>,
     pub(crate) filesystems: Vec<(String, String, Option<String>)>,
     pub(crate) datasets: Vec<String>,
@@ -3364,6 +3372,7 @@ impl Builder<'_> {
             // unlock takes what it took there.
             if let Some(m) = num(&ks, "kdf_memory") {
                 a.push(format!("--pbkdf-memory={m}"));
+                self.pbkdf_memory.push((dev.clone(), m));
             }
             if let Some(c) = num(&ks, "kdf_cpus") {
                 a.push(format!("--pbkdf-parallel={c}"));
@@ -8831,8 +8840,46 @@ impl Builder<'_> {
         Some(Cmd::new(&["chroot", &self.opts.target, "sh", "-c", &script]).why("SELinux labels for the mount points load made, which the mounts hide from the restore"))
     }
 
+    /// The cost options of the keyslot `restored_key_files` adds for the key
+    /// file K to the LUKS device UNDER (the source's content C), each
+    /// shell-quoted with a space before it: the source's keyslot's cost
+    /// (`key_file_keyslot_cost`), and its number (`--key-slot`, which
+    /// without `--new-key-slot` is the new keyslot's) unless one of TAKEN,
+    /// the keyslots load made before it, has that number.  Where the cost
+    /// can't be told, none (cryptsetup's benchmark) and a coded note.
+    fn key_file_cost(&mut self, c: &Value, under: &str, k: &str, taken: &[u64]) -> String {
+        let luks = if s(c, "version").as_deref() == Some("1") {
+            "LUKS1"
+        } else {
+            "LUKS2"
+        };
+        match key_file_keyslot_cost(c) {
+            Ok(cost) => {
+                if let Some(m) = cost.memory {
+                    self.pbkdf_memory.push((under.to_string(), m));
+                }
+                let mut args = cost.args;
+                if let Some(n) = cost.slot.filter(|n| !taken.contains(n)) {
+                    args.push(format!("--key-slot={n}"));
+                }
+                args.iter().map(|a| format!(" {}", shell_quote(a))).collect()
+            }
+            Err(why) => {
+                self.coded_note(
+                    Note::new(NoteCode::LuksPbkdf, format!("{luks} on {under}: the keyslot of the restored key file {k} gets cryptsetup's default PBKDF, benchmarked here, not the source's cost: {why}"))
+                        .with("dev", under)
+                        .with("key_file", k),
+                );
+                String::new()
+            }
+        }
+    }
+
     /// Keys: the restored key files (crypttab's) replace the temporary ones
-    /// LUKS was made with, or join the key --key-file gave.
+    /// LUKS was made with, or join the key --key-file gave.  Each new
+    /// keyslot costs what the source's keyslot of that key file did, and
+    /// keeps its number where it can (`key_file_cost`; the user's decision,
+    /// 2026-12-15, docs/design/nitrux.md "Key-file keyslot cost").
     pub(crate) fn restored_key_files(&mut self, t: &str) -> Vec<Cmd> {
         let mut out = Vec::new();
         for dm in self.layout.arr(&["storage", "dm_devices"]).to_vec() {
@@ -8898,6 +8945,13 @@ impl Builder<'_> {
                 .first()
                 .and_then(|u| self.names.dev(u))
                 .unwrap_or_default();
+            let content = self
+                .layout
+                .slaves(&name)
+                .first()
+                .and_then(|u| self.layout.content(u))
+                .cloned()
+                .unwrap_or(Value::Null);
             // Made with --key-file's key: that keyslot stays (it's how the
             // restore was opened, and BackShot1's typed passphrase), and the
             // restored key file gets one beside it, as the source had (Manjaro's
@@ -8956,8 +9010,10 @@ impl Builder<'_> {
                     shell_quote(given),
                     shell_quote(&under),
                 );
+                // luksFormat's keyslot (0) is --key-file's.
+                let cost = self.key_file_cost(&content, &under, &k, &[0]);
                 out.push(
-                    Cmd::new(&["sh", "-c", &luks_key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={g}{new_slice} {u} {r}"))])
+                    Cmd::new(&["sh", "-c", &luks_key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={g}{new_slice}{cost} {u} {r}"))])
                         .why(format!("{open_as}: the restored key file {k}{of_hook}, a keyslot beside --key-file's, unless it opens {under} already"))
                         .key_step(),
                 );
@@ -8992,13 +9048,16 @@ impl Builder<'_> {
                     shell_quote(&tmp),
                     shell_quote(&under),
                 );
+                // luksFormat's keyslot (0) is the temporary key's, assemble's
+                // luksAddKey's (1) the passphrase's.
+                let cost = self.key_file_cost(&content, &under, &k, &[0, 1]);
                 // Run again (a boot stage tried again before its key
                 // steps all ran) it adds no second keyslot of the same key
                 // and removes the temporary one only while it still opens.
                 out.push(
                     Cmd::new(&["sh", "-c", &format!(
                         "{}; [ ! -e {x} ] || {{ {}; }}",
-                        luks_key_test(&format!("{r}{test_slice}"), &u, ":", &format!("if [ -e {x} ]; then cryptsetup luksAddKey --key-file={x}{new_slice} {u} {r}; else cryptsetup luksAddKey{new_slice} {u} {r}; fi || exit")),
+                        luks_key_test(&format!("{r}{test_slice}"), &u, ":", &format!("if [ -e {x} ]; then cryptsetup luksAddKey --key-file={x}{new_slice}{cost} {u} {r}; else cryptsetup luksAddKey{new_slice}{cost} {u} {r}; fi || exit")),
                         luks_key_test(&x, &u, &format!("cryptsetup luksRemoveKey {u} {x}"), ":"),
                     )])
                         .why(format!("{open_as}: the restored key file {k}{of_hook}, a keyslot beside {beside} (unless it opens {under} already), added with the temporary key, which is then removed (or, with it gone, with that passphrase, asked for)"))
@@ -9014,8 +9073,10 @@ impl Builder<'_> {
                 shell_quote(&tmp),
                 shell_quote(&under),
             );
+            // luksFormat's keyslot (0) is the temporary key's.
+            let cost = self.key_file_cost(&content, &under, &k, &[0]);
             out.push(
-                Cmd::new(&["sh", "-c", &luks_key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={x}{new_slice} {u} {r}"))])
+                Cmd::new(&["sh", "-c", &luks_key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={x}{new_slice}{cost} {u} {r}"))])
                     .why(format!("{open_as}: the restored key file {k}, unless it opens {under} already"))
                     .key_step(),
             );
@@ -11086,6 +11147,130 @@ pub(crate) enum OptionalData {
     /// UCS-2 text, as `efibootmgr --unicode` writes it (no final NUL).
     Text(String),
     Bytes(Vec<u8>),
+}
+
+/// What the keyslot load adds for a restored key file (`restored_key_files`)
+/// takes from the source's: luksAddKey's options.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KeyFileSlotCost {
+    /// `--pbkdf=`, `--pbkdf-memory=`, `--pbkdf-parallel=`,
+    /// `--pbkdf-force-iterations=` and (LUKS2 PBKDF2) `--hash=`, as
+    /// luksFormat's for the passphrase's keyslot (`Builder::luks`); LUKS1's
+    /// the iterations alone (its PBKDF and hash are the header's).
+    pub(crate) args: Vec<String>,
+    /// The source keyslot's number (LUKS2: the dump records it).
+    pub(crate) slot: Option<u64>,
+    /// Its argon2 memory cost, KiB.
+    pub(crate) memory: Option<u64>,
+}
+
+/// The source's cost of the keyslot its key file opens, in the LUKS
+/// content C a restore makes anew (header not kept).  The dump records
+/// each keyslot's cost, not which key opens which (it never tries a key),
+/// so the key file's is told by elimination: of the keyslots no token
+/// names, the one that isn't the passphrase's luksFormat copied
+/// (`luks_passphrase_keyslot`; LUKS1: the first active one), or the only
+/// one there is.  Exact for the installers' layouts (Calamares: the
+/// passphrase in slot 0, then /crypto_keyfile.bin in slot 1; Nitrux,
+/// Manjaro, pearOS, Peppermint, KaOS; a container with the key file's
+/// keyslot alone).  Err with why when it can't be told (three keyslots or
+/// more, a LUKS1 dump older than `keyslots_iterations` with two, a cost
+/// the dump doesn't have): the keyslot then gets cryptsetup's benchmark.
+pub(crate) fn key_file_keyslot_cost(c: &Value) -> Result<KeyFileSlotCost, String> {
+    if s(c, "version").as_deref() == Some("1") {
+        let its: Vec<u64> = c
+            .get("keyslots_iterations")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .collect();
+        let t = match its.as_slice() {
+            [only] | [_, only] => Some(*only),
+            [] if num(c, "keyslots_active") == Some(1) => num(c, "keyslot_iterations"),
+            [] => {
+                return Err(format!(
+                    "the dump records the PBKDF2 iterations of its first keyslot only (made before bko-holt recorded each one's), and it has {}",
+                    num(c, "keyslots_active").map_or("more than one".into(), |n| n.to_string())
+                ))
+            }
+            v => return Err(format!("it has {} keyslots, so which one the key file opens can't be told", v.len())),
+        };
+        let t = t
+            .filter(|&t| t > 0)
+            .ok_or("the dump has no PBKDF2 iterations for it")?;
+        return Ok(KeyFileSlotCost {
+            args: vec![format!("--pbkdf-force-iterations={t}")],
+            slot: None,
+            memory: None,
+        });
+    }
+    let bound: BTreeSet<String> = c
+        .get("tokens")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(|t| {
+            t.get("keyslots")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|k| {
+                    k.as_str()
+                        .map(str::to_string)
+                        .or_else(|| k.as_u64().map(|n| n.to_string()))
+                })
+        })
+        .collect();
+    let unbound: Vec<&Value> = c
+        .get("keyslots")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|k| s(k, "id").is_none_or(|id| !bound.contains(&id)))
+        .collect();
+    let pass = s(&luks_passphrase_keyslot(c), "id");
+    let others: Vec<&Value> = unbound
+        .iter()
+        .copied()
+        .filter(|k| pass.is_none() || s(k, "id") != pass)
+        .collect();
+    let ks = match (others.as_slice(), unbound.as_slice()) {
+        ([k], _) | ([], [k]) => *k,
+        ([], []) => return Err("the dump records no keyslot no token names".into()),
+        (o, _) => {
+            return Err(format!(
+                "of its keyslots no token names, {} could be the key file's ({}), and the dump doesn't say which it opens",
+                o.len(),
+                o.iter().filter_map(|k| s(k, "id")).collect::<Vec<_>>().join(", ")
+            ))
+        }
+    };
+    let id = s(ks, "id").unwrap_or_else(|| "?".into());
+    let kdf = s(ks, "kdf").ok_or_else(|| format!("its keyslot {id}'s PBKDF isn't in the dump"))?;
+    let t = num(ks, "kdf_time")
+        .or_else(|| num(ks, "kdf_iterations"))
+        .filter(|&t| t > 0)
+        .ok_or_else(|| format!("its keyslot {id}'s PBKDF cost isn't in the dump"))?;
+    let mut args = vec![format!("--pbkdf={kdf}")];
+    let memory = num(ks, "kdf_memory");
+    if let Some(m) = memory {
+        args.push(format!("--pbkdf-memory={m}"));
+    }
+    if let Some(p) = num(ks, "kdf_cpus") {
+        args.push(format!("--pbkdf-parallel={p}"));
+    }
+    args.push(format!("--pbkdf-force-iterations={t}"));
+    // PBKDF2's hash (argon2 has none of its own: luksAddKey's default AF
+    // hash, as the source's luksAddKey had).
+    if let Some(h) = s(ks, "kdf_hash") {
+        args.push(format!("--hash={h}"));
+    }
+    Ok(KeyFileSlotCost {
+        args,
+        slot: s(ks, "id").and_then(|i| i.parse().ok()),
+        memory,
+    })
 }
 
 /// The LUKS2 content C's only keyslot that deepin's `TOKEN` and no other

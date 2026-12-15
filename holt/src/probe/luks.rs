@@ -33,13 +33,14 @@ fn luks1(b: &[u8]) -> Content {
     // Eight key slots of 48 bytes from offset 208: active (0x00ac71f3),
     // PBKDF2 iterations, salt, key material offset, stripes.
     let mut active = 0;
-    let mut first_iterations = None;
+    let mut iterations = Vec::new();
     for i in 0..8 {
         if be32(b, 208 + 48 * i) == 0x00ac_71f3 {
             active += 1;
-            first_iterations.get_or_insert(u64::from(be32(b, 212 + 48 * i)));
+            iterations.push(u64::from(be32(b, 212 + 48 * i)));
         }
     }
+    let first_iterations = iterations.first().copied();
     let payload_sectors = u64::from(be32(b, 104));
     let mut d = Obj::new()
         .set(
@@ -59,6 +60,14 @@ fn luks1(b: &[u8]) -> Content {
     // try, and what GRUB's cryptomount spends opening it (Guix's installer
     // makes LUKS1 that GRUB opens, docs/design/guix.md "guix15-luks").
     d.put_some("keyslot_iterations", first_iterations);
+    // Every active slot's, in slot order (no slot numbers: a restore that
+    // adds its keyslots beside a temporary one has the same order, not the
+    // same numbers): load gives the key file's keyslot, the second of a
+    // Calamares pair (the passphrase, then /crypto_keyfile.bin), its own
+    // count (`key_file_keyslot_cost`).
+    if !iterations.is_empty() {
+        d.put("keyslots_iterations", iterations);
+    }
     Content {
         kind: "crypto_LUKS".into(),
         usage: "crypto",
@@ -411,6 +420,11 @@ mod tests {
             d.get("keyslot_iterations").and_then(Value::as_u64),
             Some(6_297_752)
         );
+        // Each active slot's, in slot order (0 and 3).
+        assert_eq!(
+            d.get("keyslots_iterations").map(Value::compact).as_deref(),
+            Some("[6297752,2000000]")
+        );
         let mut later = b.clone();
         later[208..212].copy_from_slice(&0u32.to_be_bytes());
         assert_eq!(
@@ -428,11 +442,19 @@ mod tests {
             none[208 + 48 * i..212 + 48 * i].copy_from_slice(&0u32.to_be_bytes());
         }
         assert_eq!(
-            probe(&MemSource(none))
+            probe(&MemSource(none.clone()))
                 .unwrap()
                 .details
                 .build()
                 .get("keyslot_iterations"),
+            None
+        );
+        assert_eq!(
+            probe(&MemSource(none))
+                .unwrap()
+                .details
+                .build()
+                .get("keyslots_iterations"),
             None
         );
         b[7] = 3;

@@ -4638,6 +4638,7 @@ fn leap16_uefi_grub_through_shim() {
         closers: vec![],
         openers: vec![],
         kept: vec![],
+        pbkdf_memory: vec![],
         pools: vec![],
         filesystems: vec![],
         datasets: vec![],
@@ -5732,6 +5733,7 @@ fn zfs_create_time_properties() {
         closers: vec![],
         openers: vec![],
         kept: vec![],
+        pbkdf_memory: vec![],
         pools: vec![],
         filesystems: vec![],
         datasets: vec![],
@@ -6491,6 +6493,7 @@ fn vg_text() {
             closers: vec![],
             openers: vec![],
             kept: vec![],
+            pbkdf_memory: vec![],
             pools: vec![],
             filesystems: vec![],
             datasets: vec![],
@@ -8065,4 +8068,86 @@ fn mkinitfs_feature_only_for_the_target_disk() {
     let b = boot(&alpine, "mmcblk0");
     assert!(b.contains("add mmc; for k in") && !b.contains("add nvme"), "{b}");
     assert!(!boot(&sample::bios_mbr(), "nvme0n1").contains("mkinitfs"));
+}
+
+/// The key file's keyslot's cost (`key_file_keyslot_cost`, the user's
+/// decision of 2026-12-15): Nitrux's Calamares pair (argon2id, the
+/// passphrase in keyslot 0, /crypto_keyfile.bin in 1) gives keyslot 1's
+/// cost and number; a LUKS1 pair its second slot's iterations; one
+/// keyslot alone is the key file's; three, or an older LUKS1 dump with two,
+/// can't be told.
+#[test]
+fn key_file_keyslot_cost_by_elimination() {
+    let j = |t: &str| crate::json::parse(t).unwrap();
+    let argon = |id: u32, cpus: u32, mem: u32, time: u32| {
+        format!(r#"{{"id": "{id}", "type": "luks2", "key_bits": 512, "kdf": "argon2id", "kdf_hash": null, "kdf_time": {time}, "kdf_memory": {mem}, "kdf_cpus": {cpus}, "kdf_iterations": null}}"#)
+    };
+    // Nitrux: keyslot 0 the passphrase (luksFormat copies it), 1 the key file.
+    let nx = j(&format!(
+        r#"{{"type": "crypto_LUKS", "version": "2", "keyslots": [{}, {}], "tokens": []}}"#,
+        argon(0, 4, 1_048_576, 6),
+        argon(1, 4, 1_048_576, 5)
+    ));
+    let c = key_file_keyslot_cost(&nx).unwrap();
+    assert_eq!(
+        c.args,
+        [
+            "--pbkdf=argon2id",
+            "--pbkdf-memory=1048576",
+            "--pbkdf-parallel=4",
+            "--pbkdf-force-iterations=5"
+        ]
+    );
+    assert_eq!((c.slot, c.memory), (Some(1), Some(1_048_576)));
+    // PBKDF2: its iterations and hash.
+    let p2 = j(r#"{"version": "2", "keyslots": [
+        {"id": "0", "kdf": "pbkdf2", "kdf_hash": "sha256", "kdf_iterations": 2000000},
+        {"id": "3", "kdf": "pbkdf2", "kdf_hash": "sha512", "kdf_iterations": 1234567}], "tokens": []}"#);
+    let c = key_file_keyslot_cost(&p2).unwrap();
+    assert_eq!(
+        c.args,
+        ["--pbkdf=pbkdf2", "--pbkdf-force-iterations=1234567", "--hash=sha512"]
+    );
+    assert_eq!((c.slot, c.memory), (Some(3), None));
+    // One keyslot: the key file's, whatever luksFormat copied.
+    let one = j(&format!(
+        r#"{{"version": "2", "keyslots": [{}], "tokens": []}}"#,
+        argon(0, 2, 65536, 4)
+    ));
+    assert_eq!(key_file_keyslot_cost(&one).unwrap().slot, Some(0));
+    // A token's keyslot (systemd-tpm2) is never the key file's.
+    let tpm = j(&format!(
+        r#"{{"version": "2", "keyslots": [{}, {}, {}], "tokens": [{{"id": "0", "type": "systemd-tpm2", "keyslots": ["2"]}}]}}"#,
+        argon(0, 4, 1_048_576, 6),
+        argon(1, 2, 524_288, 7),
+        argon(2, 4, 1_048_576, 4)
+    ));
+    let c = key_file_keyslot_cost(&tpm).unwrap();
+    assert_eq!((c.slot, c.args[3].as_str()), (Some(1), "--pbkdf-force-iterations=7"));
+    // Three unbound keyslots: which is the key file's can't be told.
+    let three = j(&format!(
+        r#"{{"version": "2", "keyslots": [{}, {}, {}], "tokens": []}}"#,
+        argon(0, 4, 1_048_576, 6),
+        argon(1, 4, 1_048_576, 5),
+        argon(2, 4, 1_048_576, 5)
+    ));
+    let e = key_file_keyslot_cost(&three).unwrap_err();
+    assert!(e.contains("2 could be the key file's (1, 2)"), "{e}");
+    assert!(key_file_keyslot_cost(&j(r#"{"version": "2", "keyslots": [], "tokens": []}"#)).is_err());
+    // LUKS1: the second active slot's iterations (Calamares), or the only one's.
+    let l1 = j(r#"{"version": "1", "keyslots_active": 2, "keyslot_iterations": 7598376, "keyslots_iterations": [7598376, 1000000]}"#);
+    let c = key_file_keyslot_cost(&l1).unwrap();
+    assert_eq!(c.args, ["--pbkdf-force-iterations=1000000"]);
+    assert_eq!((c.slot, c.memory), (None, None));
+    let l1one = j(r#"{"version": "1", "keyslots_active": 1, "keyslot_iterations": 6297752}"#);
+    assert_eq!(
+        key_file_keyslot_cost(&l1one).unwrap().args,
+        ["--pbkdf-force-iterations=6297752"]
+    );
+    // A dump older than keyslots_iterations, with two slots: unknown.
+    let old = j(r#"{"version": "1", "keyslots_active": 2, "keyslot_iterations": 7598376}"#);
+    let e = key_file_keyslot_cost(&old).unwrap_err();
+    assert!(e.contains("first keyslot only") && e.contains("it has 2"), "{e}");
+    let l1three = j(r#"{"version": "1", "keyslots_active": 3, "keyslots_iterations": [1, 2, 3]}"#);
+    assert!(key_file_keyslot_cost(&l1three).is_err());
 }

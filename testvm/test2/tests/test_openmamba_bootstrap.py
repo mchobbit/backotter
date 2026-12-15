@@ -17,8 +17,10 @@ configparser, as the module does), the passphrase file's shape.  The
 image's files used here are its own (their sha256 the script's pins).  The
 rehearsal: what it stages, its three boots, the typed initramfs prompt,
 family A (attended) as bs1-luks writes it for this install (run on a fake
-root, with bash 4 or later).  No root, no disk: the script stops at its
-root check."""
+root, with bash 4 or later).  The disk's drivers, from a fake sysfs (NVMe
+and virtio-blk), against the image's kernel and the initramfs.  GUEST_OUT:
+HoltTest1's openmamba guest folder from a virtio install, as ht1.sh reads
+one.  No root, no disk: the script stops at its root check."""
 
 import configparser
 import ctypes
@@ -28,6 +30,7 @@ import io
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import textwrap
@@ -241,7 +244,8 @@ FUNCTIONS = ["die", "check_passphrase", "urandom_pool_size", "align_end_4k", "la
              "fstab_text", "crypttab_text", "initrd_crypttab_text", "dracut_luks_text", "grub_cmdline", "grub_default_params",
              "grub_default_rewrite", "locale_gen_rewrite", "locale_conf_text", "vconsole_rewrite", "x11_keyboard_text",
              "default_keyboard_text", "hosts_text", "exec_sequence", "default_groups", "remove_list",
-             "snapper_config_text", "snapper_sysconfig_text", "ufw_allow_ssh", "stale_entries"]
+             "snapper_config_text", "snapper_sysconfig_text", "ufw_allow_ssh", "stale_entries",
+             "builtin_module", "has_module", "disk_modules", "disk_need", "initramfs_lacks_modules"]
 
 
 def fstab_py(device, mountpoint, fs, options, check):
@@ -1020,7 +1024,10 @@ class RehearsalBs1(unittest.TestCase):
                      "no_leak /etc /root /var/log /boot", "BIG=mybig512", 'mkfs.xfs -q -L "$BIG"'):
             self.assertIn(want, QTEXT)
         self.assertNotIn("UNLOCK=drive", QTEXT)
-        self.assertEqual(len(re.findall(r"^\s*vm \S+", QTEXT, re.M)), 3)
+        # The rehearsal's three, and GUEST_OUT's mamba boot without the
+        # drive (its rescue boot is the rehearsal's).
+        self.assertEqual(len(re.findall(r"^\s*vm \S+", QTEXT, re.M)), 4)
+        self.assertIn("        vm mamba - typed\n    else\n", QTEXT)
         self.assertTrue((TESTVM / "console-boot.py").is_file())
         self.assertTrue((TESTVM / "omarchy" / "type-luks-passphrase.py").is_file())
 
@@ -1160,6 +1167,362 @@ class RehearsalBs1(unittest.TestCase):
                 self.assertIn("nvme,drive=internal,serial=BKOMAMBATEST", drives)
                 self.assertIn("OVMF_CODE_4M.secboot.fd", drives)
                 self.assertIn(f"unix:{t}/monitor-{name}.sock,server,nowait", drives)
+
+
+class Drivers(Base):
+    """The disk's drivers, by the stick's sysfs, against the image's kernel
+    (before the erase) and the initramfs dracut -H made (after it): NVMe as
+    on the testbeds and the rehearsal, virtio-blk as on HoltTest's guest."""
+
+    def tmp(self, prefix):
+        t = Path(tempfile.mkdtemp(prefix=prefix))
+        self.addCleanup(shutil.rmtree, t, True)
+        return t
+
+    def bind(self, t, dev, module, bus):
+        (t / "module" / module).mkdir(parents=True, exist_ok=True)
+        drv = t / "bus" / bus / "drivers" / module
+        if not drv.exists():
+            drv.mkdir(parents=True)
+            os.symlink(t / "module" / module, drv / "module")
+        dev.mkdir(parents=True, exist_ok=True)
+        os.symlink(drv, dev / "driver")
+        os.symlink(t / "bus" / bus, dev / "subsystem")
+
+    def virtio_disk(self):
+        """/sys/block/vda/device: virtio1 (virtio_blk) on a PCI function
+        (virtio_pci), as QEMU's virtio-blk-pci on q35."""
+        t = self.tmp("mamba-sys-")
+        fn = t / "devices/pci0000:00/0000:00:05.0"
+        self.bind(t, fn, "virtio_pci", "pci")
+        self.bind(t, fn / "virtio1", "virtio_blk", "virtio")
+        (fn / "virtio1/block/vda").mkdir(parents=True)
+        (t / "block/vda").mkdir(parents=True)
+        os.symlink(fn / "virtio1", t / "block/vda/device")
+        return f"{t}/block/vda/device"
+
+    def nvme_disk(self):
+        """/sys/block/nvme0n1/device: nvme0 (no driver) under the PCI
+        function nvme binds, on pcie.0 as the rehearsal's."""
+        t = self.tmp("mamba-sys-")
+        fn = t / "devices/pci0000:00/0000:00:04.0"
+        self.bind(t, fn, "nvme", "pci")
+        (fn / "nvme/nvme0").mkdir(parents=True)
+        (t / "block/nvme0n1").mkdir(parents=True)
+        os.symlink(fn / "nvme/nvme0", t / "block/nvme0n1/device")
+        return f"{t}/block/nvme0n1/device"
+
+    def kernel(self, *kos, builtin=""):
+        t = self.tmp("mamba-mod-")
+        (t / "modules.builtin").write_text(builtin)
+        for k in kos:
+            (t / "kernel" / k).parent.mkdir(parents=True, exist_ok=True)
+            (t / "kernel" / k).write_text("")
+        return t
+
+    def test_virtio(self):
+        d = self.virtio_disk()
+        self.assertEqual(self.out(f"disk_modules {d}").split(), ["virtio_blk", "virtio_pci"])
+        self.assertEqual(self.out(f"disk_modules {d} own").split(), ["virtio_blk", "virtio_pci"])
+        k = self.kernel("drivers/block/virtio_blk.ko.zst", builtin="kernel/drivers/virtio/virtio_pci.ko\n")
+        self.assertEqual(self.out(f"disk_need {d} {k}").split(), ["virtio_blk", "virtio_pci"])
+        # Without virtio_blk the installed system couldn't read its disk.
+        rc, out, err = self.sh(f"need=$(disk_need {d} {self.kernel(builtin='kernel/drivers/virtio/virtio_pci.ko')}); echo went on")
+        self.assertEqual((rc, out), (1, ""), err)
+        self.assertIn("has no virtio_blk, the disk's own driver", err)
+
+    def test_nvme(self):
+        d = self.nvme_disk()
+        self.assertEqual(self.out(f"disk_modules {d}").split(), ["nvme"])
+        self.assertEqual(self.out(f"disk_need {d} {self.kernel('drivers/nvme/host/nvme.ko.xz')}"), "nvme\n")
+        self.assertEqual(self.out(f"disk_need {d} {self.kernel(builtin='kernel/drivers/nvme/host/nvme.ko')}"), "nvme\n")
+
+    def test_initramfs_lacks_modules(self):
+        k = self.kernel(builtin="kernel/drivers/virtio/virtio_pci.ko\nkernel/drivers/md/dm-crypt.ko\n")
+        # lsinitrd's paths, as the script cuts them (an NVMe install's image).
+        nvme_image = (f"usr/lib/modules/{KVER}/kernel/drivers/nvme/host/nvme.ko.xz\n"
+                      f"usr/lib/modules/{KVER}/kernel/fs/btrfs/btrfs.ko.xz\netc/crypttab\n")
+        need = "btrfs dm_crypt virtio_blk virtio_pci"
+        self.assertEqual(self.out(f"initramfs_lacks_modules '{nvme_image}' {k}/modules.builtin {need}").split(),
+                         ["virtio_blk.ko"])
+        virtio_image = nvme_image + f"usr/lib/modules/{KVER}/kernel/drivers/block/virtio_blk.ko.xz\n"
+        self.assertEqual(self.out(f"initramfs_lacks_modules '{virtio_image}' {k}/modules.builtin {need}"), "")
+        # A name is matched whole, - and _ alike.
+        self.assertEqual(self.out(f"initramfs_lacks_modules 'x/virtio-blk.ko' {k}/modules.builtin virtio_blk"), "")
+        self.assertEqual(self.out(f"initramfs_lacks_modules 'x/virtio_blk2.ko' {k}/modules.builtin virtio_blk"),
+                         "virtio_blk.ko\n")
+
+    def test_script_uses_them(self):
+        # Before the erase: the image's kernel has the disk's drivers,
+        # dm_crypt and btrfs; after dracut -H: its image has them.
+        first_write = TEXT.index('lsblk -lnpo NAME "$DISK" | sort -r | xargs wipefs -aq')
+        pre = TEXT.index('need=$(disk_need "/sys/block/${DISK##*/}/device" "$IMODS")')
+        self.assertLess(pre, first_write)
+        self.assertIn("IMODS=$SQ/usr/lib/modules/$KVER\n", TEXT)
+        self.assertIn("for m in dm_crypt btrfs; do", TEXT)
+        post = TEXT.index('drv_missing=$(initramfs_lacks_modules "$initrd_list" "$T/usr/lib/modules/$KVER/modules.builtin" $need)')
+        self.assertLess(TEXT.index('in_root dracut -f -H --kver "$KVER"'), post)
+        self.assertLess(post, TEXT.index('step "packages (remove: $REMOVE)"'))
+        self.assertIn('[[ -z $drv_missing ]] || die', TEXT)
+
+    def test_log_line_is_what_the_rehearsal_reads(self):
+        line = re.search(r'^echo "initramfs: \$IMG has the drivers .*$', TEXT, re.M).group(0)
+        for bus, need, drv in (("virtio", "btrfs\ndm_crypt\nvirtio_blk\nvirtio_pci", "virtio_blk"),
+                               ("nvme", "btrfs\ndm_crypt\nnvme", "nvme")):
+            r = subprocess.run([BASH, "-c", f'IMG=/boot/initramfs-{KVER}.img need="$1"; {line}', "x", need],
+                               capture_output=True, text=True, timeout=30)
+            got = r.stdout.strip()
+            self.assertTrue(got.endswith(" " + need.replace("\n", " ")), got)
+            pat = re.search(r'grep -qE "(\^initramfs: [^"]*)" "\$W/bootstrap.log"', QTEXT).group(1)
+            r2 = subprocess.run([BASH, "-c", f'drv={drv}; printf "%s\\n" "$1" | grep -qE "{pat}"', "x", got],
+                                capture_output=True, text=True, timeout=30)
+            self.assertEqual(r2.returncode, 0, (bus, got, pat))
+            r3 = subprocess.run([BASH, "-c", f'drv=virtio_blk2; printf "%s\\n" "$1" | grep -qE "{pat}"', "x", got],
+                                capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r3.returncode, 0, got)
+
+
+HT1 = TESTVM / "holttest1d" / "ht1.sh"
+VMRUN = TESTVM / "vm-run"
+
+
+class GuestOut(unittest.TestCase):
+    """GUEST_OUT=DIR: the rehearsal's install on a virtio disk, made into
+    HoltTest1's guest folder (docs/design/openmamba.md "HoltTest guest")."""
+
+    def qsh(self, body, env=None):
+        script = ("set -euo pipefail\n"
+                  + "".join(function(f, QTEXT) for f in ("die", "target_dev", "guest_out_ok", "guest_dir")) + body)
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30,
+                           env={**os.environ, **(env or {})})
+        return r.returncode, r.stdout, r.stderr
+
+    def tmp(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        return Path(d)
+
+    def test_target_dev(self):
+        self.assertEqual(self.qsh("target_dev nvme")[1], "nvme0n1 nvme0n1p\n")
+        self.assertEqual(self.qsh("target_dev virtio")[1], "vda vda\n")
+        self.assertEqual(self.qsh("target_dev sata")[0], 1)
+        self.assertIn("\nROOTP=/dev/${PART}2\n", QTEXT)
+        # No disk named but through TDEV, PART and ROOTP.
+        code = "\n".join(ln for ln in QTEXT.splitlines() if not ln.lstrip().startswith("#"))
+        self.assertEqual(re.findall(r"nvme0n1\S*", code), ["nvme0n1", "nvme0n1p\""])
+        self.assertIn('volumes() { uuid=$(on root "cryptsetup luksUUID $ROOTP" || true); }', QTEXT)
+        self.assertIn('on root "k=$TDEV p=$PART; "\'test "$(findmnt -no FSTYPE /boot/efi)" = vfat', QTEXT)
+
+    def test_guest_out_ok(self):
+        d = self.tmp()
+        self.assertEqual(self.qsh(f"guest_out_ok {d}/openmamba")[0], 0)
+        for bad in ("OpenMamba", "-openmamba", "open mamba"):
+            rc, _, err = self.qsh(f"guest_out_ok '{d}/{bad}'")
+            self.assertEqual(rc, 1, bad)
+            self.assertIn("plain guest name", err)
+        (d / "openmamba").mkdir()
+        rc, _, err = self.qsh(f"guest_out_ok {d}/openmamba")
+        self.assertEqual(rc, 1)
+        self.assertIn("exists already", err)
+        (d / "openmamba").rmdir()
+        (d / "openmamba").symlink_to(d / "nowhere")
+        rc, _, err = self.qsh(f"guest_out_ok {d}/openmamba")
+        self.assertEqual(rc, 1)
+        self.assertIn("exists already", err)
+        (d / "openmamba").unlink()
+        (d / "openmamba.part").mkdir()
+        rc, _, err = self.qsh(f"guest_out_ok {d}/openmamba")
+        self.assertEqual(rc, 1)
+        self.assertIn("openmamba.part is left", err)
+
+    def test_guest_dir(self):
+        d = self.tmp()
+        bin_ = d / "bin"
+        bin_.mkdir()
+        # qemu-img convert -O qcow2 SRC DST, as a copy that says it ran.
+        exe(bin_ / "qemu-img", '#!/bin/sh\n[ "$1 $2 $3" = "convert -O qcow2" ] || exit 9\ncp "$4" "$5" && echo converted >>"$5"\n')
+        (d / "internal.qcow2").write_text("disk\n")
+        (d / "vars.fd").write_bytes(b"\0vars")
+        keys = d / "keys"
+        keys.mkdir()
+        (keys / "id_ed25519").write_text("private\n")
+        (keys / "id_ed25519.pub").write_text("ssh-ed25519 AAAA openmamba\n")
+        (keys / "disk-passphrase").write_bytes(b"abc123def456ghi789jkl012")
+        out = d / "vms" / "openmamba"
+        body = f"guest_dir {d}/internal.qcow2 {d}/vars.fd {keys} {keys}/disk-passphrase {out}"
+        env = {"PATH": f"{bin_}:{os.environ['PATH']}"}
+        rc, _, err = self.qsh(body, env)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(sorted(p.name for p in out.iterdir()),
+                         ["id_ed25519", "id_ed25519.pub", "luks-passphrase", "openmamba.qcow2", "uefi-vars.fd", "vm-run-options"])
+        self.assertFalse((d / "vms" / "openmamba.part").exists())
+        self.assertEqual((out / "openmamba.qcow2").read_text(), "disk\nconverted\n")
+        self.assertEqual((out / "uefi-vars.fd").read_bytes(), b"\0vars")
+        self.assertEqual((out / "vm-run-options").read_text(), "--uefi --no-secure-boot\n")
+        self.assertEqual((out / "luks-passphrase").read_bytes(), b"abc123def456ghi789jkl012")
+        self.assertEqual((out / "id_ed25519").read_text(), "private\n")
+        for f, mode in (("luks-passphrase", 0o600), ("id_ed25519", 0o600), ("id_ed25519.pub", 0o644), ("uefi-vars.fd", 0o644)):
+            self.assertEqual(stat.S_IMODE((out / f).stat().st_mode), mode, f)
+        self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o755)
+        # Never over a guest that is there.
+        rc, _, err = self.qsh(body, env)
+        self.assertEqual(rc, 1)
+        self.assertIn("exists already", err)
+
+    def test_guest_dir_failure_leaves_no_guest(self):
+        d = self.tmp()
+        bin_ = d / "bin"
+        bin_.mkdir()
+        exe(bin_ / "qemu-img", "#!/bin/sh\nexit 1\n")
+        rc, _, _ = self.qsh(f"guest_dir {d}/none {d}/none {d} {d}/none {d}/openmamba", {"PATH": f"{bin_}:{os.environ['PATH']}"})
+        self.assertNotEqual(rc, 0)
+        self.assertFalse((d / "openmamba").exists())
+
+    def run_qemu(self, env, w, img="/nonexistent.img", iso="/nonexistent.iso"):
+        return subprocess.run([BASH, str(QEMU), img, iso, str(w)], capture_output=True, text=True, timeout=30,
+                              env={**os.environ, **env})
+
+    def test_script_refuses_before_making_anything(self):
+        d = self.tmp()
+        w = d / "w"
+        for env, want in (({"GUEST_OUT": str(d / "openmamba"), "TARGET_BUS": "nvme"}, "GUEST_OUT needs TARGET_BUS=virtio"),
+                          ({"TARGET_BUS": "sata"}, "TARGET_BUS=sata: nvme or virtio"),
+                          ({"GUEST_OUT": str(d / "OpenMamba")}, "plain guest name")):
+            r = self.run_qemu(env, w)
+            self.assertEqual(r.returncode, 1, env)
+            self.assertIn(want, r.stderr)
+            self.assertFalse(w.exists(), "WORK_DIR made before the arguments were checked")
+        (d / "openmamba").mkdir()
+        r = self.run_qemu({"GUEST_OUT": str(d / "openmamba")}, w)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("exists already", r.stderr)
+        self.assertFalse(w.exists())
+        # Past those checks it stops at the missing image, nothing of the guest made.
+        r = self.run_qemu({"GUEST_OUT": str(d / "openmamba2")}, w)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no /nonexistent.img or /nonexistent.iso", r.stderr)
+        self.assertFalse((d / "openmamba2").exists())
+
+    def vm_argv(self, args, env):
+        with tempfile.TemporaryDirectory() as t:
+            b = Path(t, "bin")
+            b.mkdir()
+            log = Path(t, "argv")
+            exe(b / "python3", f"#!/bin/sh\ncase $2 in *socket*) exit 0 ;; esac\nprintf '%s\\n' \"$@\" >{log}\n")
+            exe(b / "qemu-system-x86_64", f"#!/bin/sh\nprintf '%s\\n' qemu \"$@\" >{log}\n")
+            head = re.search(r"^SERIAL=BKOMAMBATEST.*?^KD=.*?\n", QTEXT, re.M | re.S).group(0)
+            r = subprocess.run([BASH, "-c", f"set -euo pipefail\nW={t} OVMF=/o PORT=3027 INTERNAL=/i.qcow2 HERE=/h PASS=/p\n"
+                                f"die() {{ echo \"$*\" >&2; exit 1; }}\n{head}{function('vm', QTEXT)}vm {args}\nwait\n"],
+                               capture_output=True, text=True, timeout=30,
+                               env={"PATH": f"{b}:/usr/bin:/bin", "LC_ALL": "C", **env})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return log.read_text().splitlines()
+
+    def test_bus_and_firmware(self):
+        self.assertIn("TARGET_BUS=${TARGET_BUS:-$([[ -n $GUEST_OUT ]] && echo virtio || echo nvme)}", QTEXT)
+        argv = self.vm_argv("mamba - typed", {"GUEST_OUT": "/x/openmamba"})
+        self.assertEqual(argv[:4], ["/h/../console-boot.py", f"{argv[1].rsplit('/', 1)[0]}/console-mamba.log", "/p", "--"])
+        a = " ".join(argv)
+        self.assertIn("virtio-blk-pci,drive=internal,serial=BKOMAMBATEST", a)
+        self.assertNotIn("nvme,drive", a)
+        self.assertNotIn("usb-storage,bus=usb.0,drive=big", a)
+        # vm-run --uefi --no-secure-boot's firmware: OVMF_CODE_4M.fd on a
+        # plain q35 (no SMM, no secure flash; its HPET as vm-run has it).
+        i = argv.index("-machine")
+        self.assertEqual(argv[i + 1], "q35")
+        self.assertIn("if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.fd", argv)
+        self.assertNotIn("secboot", a)
+        self.assertNotIn("cfi.pflash01", a)
+        self.assertIn("if=pflash,format=raw,unit=1,file=" + argv[1].rsplit("/", 1)[0] + "/vars.fd", argv)
+        # TARGET_BUS=virtio alone: the rehearsal's firmware on a virtio disk.
+        a = " ".join(self.vm_argv("rescue rescue", {"TARGET_BUS": "virtio"}))
+        self.assertIn("virtio-blk-pci,drive=internal,serial=BKOMAMBATEST", a)
+        self.assertIn("OVMF_CODE_4M.secboot.fd", a)
+        self.assertIn("q35,smm=on", a)
+        # vm-run's own: the guest is booted so.
+        vr = VMRUN.read_text()
+        self.assertIn("        code=OVMF_CODE_4M.fd vars=OVMF_VARS_4M.fd\n", vr)
+        self.assertIn("        args+=(-machine q35)\n", vr)
+        self.assertIn('cp "$OVMF/OVMF_VARS_4M.fd" "$W/vars.fd"', QTEXT)
+        # A serial openmamba-bootstrap.sh takes, within virtio-blk's 20 bytes.
+        self.assertRegex("BKOMAMBATEST", r"^[A-Za-z0-9._-]{1,20}$")
+
+    def test_boots(self):
+        # The guest's boot: no drive, no BackShot1, no mamba-nodrive; the
+        # folder only after every check, from the disk and store that boot
+        # powered off with.
+        self.assertIn('        if [[ -z $GUEST_OUT ]]; then\n            echo "== mamba: BackShot1\'s bs1-adopt, twice"\n'
+                      '            adopt mamba\n', QTEXT)
+        self.assertIn('if ((${#fails[@]} == 0)) && [[ -z $GUEST_OUT ]]; then\n    echo "== mamba-nodrive', QTEXT)
+        g = QTEXT[QTEXT.index('    echo "== guest: $GUEST_OUT"'):QTEXT.index('    echo "== mamba-nodrive')]
+        self.assertIn('((${#fails[@]})) ||\n', g)
+        self.assertIn('check "the installed system powered itself off (a clean disk to copy)" test "$off_clean" = 1', g)
+        self.assertIn('kill -0 "$qemu_pid" 2>/dev/null || { off_clean=1; break; }', function("vm_off", QTEXT))
+        self.assertIn('guest_dir "$INTERNAL" "$W/vars.fd" "$K" "$PASS" "$GUEST_OUT"', g)
+        self.assertLess(QTEXT.index("        vm_off root 'systemctl poweroff'"), QTEXT.index('guest_dir "$INTERNAL"'))
+        # Both prompts typed as in the rehearsal: GRUB's on the serial,
+        # the initramfs's once GRUB has opened the volume.
+        mamba = QTEXT[QTEXT.index('    if [[ -n $GUEST_OUT ]]; then\n        echo "== mamba: the disk alone'):
+                      QTEXT.index('    echo "== guest: $GUEST_OUT"')]
+        self.assertIn("        vm mamba - typed\n", mamba)
+        self.assertIn("    typer mamba\n", mamba)
+        self.assertIn("booted mamba\n", mamba)
+        # A pass removes the internal disk: the folder has its copy.
+        tail = QTEXT[QTEXT.rindex('if ((${#fails[@]})); then echo "FAILED'):]
+        self.assertIn('"$INTERNAL"', tail)
+
+    def test_tmp_follows_the_ssd_flag(self):
+        sed = re.search(r'^ssd=\$\(sed -n "([^"]*)" "\$W/bootstrap.log" \| tail -n 1\)$', QTEXT, re.M).group(1)
+        for tdev, line, want in (("vda", "mount module: btrfs x, @swap y, /boot/efi z; fstab module: vda ssd=no", "no"),
+                                 ("vda", "mount module: btrfs x, @swap y, /boot/efi z; fstab module: vda ssd=yes", "yes"),
+                                 ("nvme0n1", "mount module: btrfs x; fstab module: nvme0n1 ssd=yes", "yes"),
+                                 ("vda", "mount module: btrfs x; fstab module: nvme0n1 ssd=yes", ""),
+                                 ("vda", "mount module: btrfs x; fstab module: vda ssd=maybe", "")):
+            r = subprocess.run([BASH, "-c", f'TDEV={tdev}; printf "%s\\n" "$1" | sed -n "{sed}"', "x", line],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.stdout.strip(), want, line)
+        self.assertIn('        if [[ $ssd == yes ]]; then\n            check "/tmp a tmpfs"', QTEXT)
+        self.assertIn("tmp_lines=8 tmp_test=\"! grep -qE '^\\S+ +/tmp ' /etc/fstab\"", QTEXT)
+
+    def test_entry_check_reads_virt_fw_vars(self):
+        # The store check's pipeline on virt-fw-vars' --print lines: an
+        # entry ht1.sh counts as GV_ENTRY, titled openmamba, for its GRUB.
+        g = QTEXT[QTEXT.index('    echo "== guest: $GUEST_OUT"'):QTEXT.index('    echo "== mamba-nodrive')]
+        m = re.search(r'sh -c "(virt-fw-vars .*?)"\n', g)
+        self.assertIsNotNone(m)
+        d = self.tmp()
+        bin_ = d / "bin"
+        bin_.mkdir()
+        good = ('Boot0004 : title="openmamba" devpath=Partition(nr=1,uuid=0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0)'
+                '/FilePath(\\EFI\\openmamba\\grubx64.efi)\n')
+        shell = 'Boot0002 : title="EFI Internal Shell" devpath=FvName(7cb8bdc9-f8eb-4f34-aaea-3ee4af6516a1)/FvFileName(...)\n'
+        full = good.replace("devpath=Partition", "devpath=PciRoot(0x0)/Pci(dev=05:0)/Partition")
+        for lines, ok in ((shell + good, True), (shell, False), (full, False),
+                          (good.replace('"openmamba"', '"UEFI Misc Device"'), False),
+                          (good.replace("openmamba\\grubx64", "boot\\bootx64"), False)):
+            exe(bin_ / "virt-fw-vars", "#!/bin/sh\ncat <<'X'\n" + lines + "X\n")
+            cmd = (m.group(1).replace('\\"', '"').replace("'$W/vars.fd'", "/dev/null")
+                   .replace("$EFI_ID", "openmamba").replace("$NV_RE", re.search(r"^NV_RE='([^']*)'", QTEXT, re.M).group(1)))
+            r = subprocess.run([BASH, "-c", cmd], capture_output=True, text=True, timeout=30,
+                               env={**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}"})
+            self.assertEqual(r.returncode == 0, ok, lines)
+
+    def test_ht1_reads_this_folder(self):
+        # ht1.sh's guest folder, W/vms/GUEST: the files guest_dir makes.
+        ht1 = HT1.read_text()
+        for want in ('imgs=("$W/vms/$G/$G.qcow2")', "gkey=$W/vms/$G/id_ed25519", 'read -ra o < "$W/vms/$G/vm-run-options"',
+                     "GVARS=${GVFROM:-$W/vms/$G/uefi-vars.fd}",
+                     "grep -qE '^Boot[0-9A-F]{4} .*devpath=Partition\\(' && GV_ENTRY=1"):
+            self.assertIn(want, ht1)
+        gpass = re.search(r"^gpass=\"\"; for f in ([^;]*); do", ht1, re.M)
+        self.assertTrue(gpass)
+        names = gpass.group(1).split()
+        self.assertIn("luks-passphrase", names)
+        # Plymouth asks on the screen: a luks-passphrase is typed on the
+        # guest's keyboard, every 30 s from 25 s until SSH answers; GRUB's
+        # prompt, on OVMF's console, reads the same keyboard (ConIn).
+        self.assertIn("elif [[ ${CONSOLE_KEY:-} == */luks-passphrase ]]; then", ht1)
+        self.assertIn('"$T/omarchy/type-luks-passphrase.py" "$log.monitor" "$CONSOLE_KEY" $(seq 25 30 295)', ht1)
 
 
 @unittest.skipUnless(BASH4, "bs1-luks needs bash 4 or later")

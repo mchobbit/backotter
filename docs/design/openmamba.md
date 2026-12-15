@@ -7,7 +7,8 @@ stopped at the bootstrap's own checks, rehearsal 3 at one wrong expectation
 of the installed system's (/ is 555 at boot); all fixed ("Rehearsal",
 below). Rehearsal 4 (Chopin, 5d94bcb3) PASSed: 59 checks, 0 FAIL, all three
 boots. Gate step 2 met. Gate step 3: bko-holt's support (46179224, "What
-bko-holt has"); its HoltTest guest waits for the user's OK.
+bko-holt has"); its HoltTest guest is approved (2026-12-15), written
+(`GUEST_OUT`, "HoltTest guest"), not yet built.
 Branch `os/openmamba`, worktree `~/git/backotter-os-openmamba`, cut from
 origin/main 7e83c4a7.
 
@@ -303,35 +304,166 @@ sda, ext4 at /data, two keyslots: no note for it); (test gap) the dracut
 gate is held by `openmamba_key_file_note_only_with_dracut` (mkinitcpio,
 initramfs-tools: no note).
 
-## HoltTest guest (not built: needs the user's OK)
+## HoltTest guest (approved 2026-12-15; not built yet)
 
-An OS branch adds no guests; as for KaOS ("HoltTest guest" in
-docs/design/kaos.md), one `openmamba` guest for HoltTest1 needs the user's
-exception, built on one big host and kept there, never published.
-`openmamba-bootstrap-qemu.sh` would take `GUEST_OUT=DIR` and then:
+**The exception (user, 2026-12-15).** An OS branch adds no farm guests
+(docs/os-branches.md). For openmamba the user allowed one, as for KaOS
+("HoltTest guest" in docs/design/kaos.md): an `openmamba` guest for
+HoltTest1, built on ONE big farm host and kept there, never put in the
+vm-store (no `vm-store publish`, no other host's copy). It is the
+installer's system as `openmamba-bootstrap.sh` leaves it, booted once.
 
-- install on a **virtio-blk** disk (`/dev/vda`, the serial on the device),
-  since host-only dracut leaves `virtio_blk` out of an NVMe install's image
-  and ht1.sh boots guests on virtio; the bootstrap's image check then wants
-  the virtio drivers;
-- boot with vm-run's **`--uefi --no-secure-boot`** firmware and store, so
-  the bootloader module's `openmamba` entry is in the store HoltTest boots;
-- after the rescue boot, boot `mamba` once from the disk with the
-  rehearsal's checks, typing the passphrase for **both prompts** (GRUB's
-  cryptodisk, then the initramfs's) through the monitor, then power off
-  cleanly; no BackShot steps;
-- read the store back (the `openmamba` entry for
-  `\EFI\openmamba\grubx64.efi`, ht1.sh's `GV_ENTRY`) and write DIR
-  (made as `DIR.part`, renamed; an existing one refused): `openmamba.qcow2`,
-  `uefi-vars.fd`, `vm-run-options` (`--uefi --no-secure-boot`),
-  `id_ed25519` and `.pub` (root's key), `luks-passphrase` (no newline).
+**How it is built.** `GUEST_OUT=DIR openmamba-bootstrap-qemu.sh TEST_IMG
+ISO WORK_DIR [PORT]`, DIR `~/backotter-work/vms/openmamba` on that host.
+It is the rehearsal's install (the same `openmamba-bootstrap.sh`, the same
+serial `BKOMAMBATEST`), with these differences:
 
-ht1.sh types `luks-passphrase` every 30 s until SSH answers, which covers
-both prompts if GRUB's prompt reads the same keyboard (open question 11
-says the rehearsal's typed boot took it). holt-bin's build has no openmamba
-yet, so until this branch is in main and promoted ht1.sh needs `HT_HOLT`
-set to a build of this branch. ram-sizes.tsv gets an `openmamba` row once
-measured. The run's fsmeta/judge comparison is what the user approves the
+- **The disk is virtio-blk** (`TARGET_BUS=virtio`, its default with
+  GUEST_OUT; `/dev/vda`, the serial on the device). dracut is host-only, so
+  an NVMe install's initramfs has no `virtio_blk`, and ht1.sh boots every
+  guest on virtio. `openmamba-bootstrap.sh` takes any bus, and now checks
+  the drivers on every install: before the erase, that the image's kernel
+  has those the stick's sysfs names for the disk (its own driver and its
+  controller's must be there; a name the kernel doesn't know, as a PCIe
+  root port's `pcieportdrv`, is dropped and said), with `dm_crypt` and
+  `btrfs`; after `dracut -H`, that the initramfs holds each of them that
+  isn't built in (kaos-bootstrap.sh's functions). The rehearsal checks the
+  log's line names `virtio_blk` (`nvme` on NVMe).
+- **The firmware is vm-run's `--uefi --no-secure-boot`:** `OVMF_CODE_4M.fd`
+  on a plain q35 (no SMM), with `OVMF_VARS_4M.fd`'s store, so
+  grub-install's `openmamba` NVRAM entry is made in the store HoltTest
+  boots from. QEMU's HPET stays, as vm-run has it (KaOS's `hpet=off` was
+  for dinit's hwclock service; systemd has none, and the rehearsals' boots
+  had the HPET with no unit failed).
+- **The boots:** rescue, as in the rehearsal; then `mamba` without the
+  drive, the passphrase typed at both prompts as in the rehearsal (GRUB's
+  on the serial console by console-boot.py, the initramfs's Plymouth
+  prompt on the keyboard through QEMU's monitor once GRUB has printed
+  "Slot 0 opened"), with the rehearsal's checks. `/tmp` is checked as the
+  installer decides it: a tmpfs (fstab's ninth line) only when the stick
+  saw the disk as an SSD (the bootstrap log's `fstab module: vda ssd=...`;
+  a virtio disk may be rotational, and then fstab has no `/tmp` line). No
+  bs1-adopt and no `mamba-nodrive`: BackShot1 changes the system, and
+  HoltTest restores the installer's. Then the installed system powers
+  itself off (systemd's poweroff, checked: a clean disk to copy).
+
+When every check passes, it reads the store back (virt-fw-vars, where the
+host has it: an entry titled `openmamba` for `\EFI\openmamba\grubx64.efi`
+whose device path starts with `Partition(`, which is what ht1.sh counts as
+`GV_ENTRY`). It then makes DIR as `DIR.part` and renames it. It refuses a
+DIR or `DIR.part` that exists, before it makes anything. DIR holds what
+ht1.sh reads of a guest's folder:
+
+| file | what |
+|---|---|
+| `openmamba.qcow2` | the installed disk after the clean power-off (`qemu-img convert`) |
+| `uefi-vars.fd` | the store, with grub-install's `openmamba` entry (`EFI/boot/bootx64.efi`, installEFIFallback's copy, is on the ESP too) |
+| `vm-run-options` | `--uefi --no-secure-boot` |
+| `id_ed25519`, `.pub` | root's login key (the rehearsal's `authorized_keys`; `PermitRootLogin prohibit-password`) |
+| `luks-passphrase` | the volume's passphrase, as typed (24 lower-case letters and digits, no final newline) |
+
+The guest keeps the host name `mambatest` and the rehearsal's fixed host
+key. vm-run gives it 2 CPUs and 2 GiB, as KaOS's (its build boots with 8).
+
+**Two prompts under ht1.sh.** ht1.sh boots the source and the restored
+disk each on a copy of `uefi-vars.fd`. With a `luks-passphrase` it types it
+and Enter on the keyboard through QEMU's monitor (type-luks-passphrase.py)
+at 25 s after power-on and every 30 s after, to 295 s, blind; it gives it to
+`vm-mount --key` and load's `--key-file`. openmamba asks twice: GRUB's
+cryptodisk prompt (on OVMF's console; OVMF's ConIn includes the PS/2
+keyboard, so a typed key reaches it, though the rehearsals typed it on the
+serial), then the initramfs's (Plymouth, on the screen). In the rehearsals
+GRUB asked 4-5 s after power-on and took about 10 s to open the volume
+(LUKS1's PBKDF2 in GRUB); its menu then counts down 5 s (the image's
+`GRUB_TIMEOUT` is commented out: grub-mkconfig's 5). Under ht1.sh, then:
+the 25 s round answers GRUB, which opens the volume by about 37 s and
+leaves its menu by about 43 s; the 55 s round (or the 85 s one, if Plymouth
+isn't asking yet; keys typed while GRUB loads the kernel are lost when
+Linux starts) answers the initramfs. That holds with about 12 s to spare,
+and nothing in ht1.sh makes sure of it: a round that lands while GRUB
+works out the key or shows its menu is read by the menu (the firmware
+keeps the keys), stops its countdown, and an `e` or `c` in the passphrase
+(three boots in four, for 24 random letters and digits) opens GRUB's editor
+or command line, where the boot stays until the run's SSH wait gives up (a
+FAIL with the screen at GRUB). A round that comes early to GRUB's prompt,
+in part, makes GRUB fail to open the volume. The two prompts would be
+safe with ht1.sh typing GRUB's on the serial console (console-boot.py, as
+a `console-passphrase` guest has it) and the keyboard rounds only from
+GRUB's "Slot N opened" on, as the rehearsal does: a mode for a guest
+folder with both kinds of prompt. That is a change to the shared ht1.sh,
+not made; the first runs show whether the timing holds.
+
+**Where.** ram-sizes.tsv's `openmamba` row is an estimate, D 16 M 4: as
+kaos's measured peak (14.0 GiB, KDE Plasma, LUKS1); openmamba's install is
+6.5 GiB in / (du, rehearsal 4), btrfs zstd:1 inside LUKS1. D 16 is over the
+small hosts' 10 GiB RAM disks, so the guest belongs on a big host: Chopin,
+which ran the rehearsals and has the ISO
+(`/bkoscratch/rebuild-inputs/openmamba/`, its sha256 checked by the
+bootstrap) and the rehearsals' rescue test image
+(`backotter-live-linux-dev.20261214.846a1f2-amd64.img`, now in
+`~/backotter-work/images/linux/prev-x20261215-161542/`: copied to
+`/bkoscratch/openmamba-wt/inputs/` first, as that folder is a rotated
+one). From Bigfoot, in this worktree:
+
+```
+testvm/pick-host --reserve 16 4 --needs rescuer-uefi --needs debs --hosts chopin
+H=m@chopin.local
+rsync -a --delete --exclude .git --exclude target ./ "$H":backotter-work/openmamba-wt/
+ssh "$H" 'test ! -e ~/backotter-work/vms/openmamba && mkdir -p /mnt/bko-ram/openmamba-wt/guest /bkoscratch/openmamba-wt/guest /bkoscratch/openmamba-wt/inputs &&
+  cp -n ~/backotter-work/images/linux/prev-x20261215-161542/backotter-live-linux-dev.20261214.846a1f2-amd64.img /bkoscratch/openmamba-wt/inputs/rescue-test.img &&
+  cd ~/backotter-work && WEAR_TAG=openmamba:guest setsid -f ./cmp-run.sh --reserve 8 12 \
+    env GUEST_OUT=/home/m/backotter-work/vms/openmamba DISK_DIR=/bkoscratch/openmamba-wt/guest \
+    /home/m/backotter-work/openmamba-wt/testvm/realworld/openmamba-bootstrap-qemu.sh \
+    /bkoscratch/openmamba-wt/inputs/rescue-test.img \
+    /bkoscratch/rebuild-inputs/openmamba/openmamba-livecd-en-snapshot-20261210.x86_64.iso \
+    /mnt/bko-ram/openmamba-wt/guest >/bkoscratch/openmamba-wt/guest-build.log 2>&1 </dev/null'
+```
+
+- `--reserve 8 12` is the rehearsal's: QEMU's 8 GiB in memory; the stick's
+  copy and the fake mybig512 (the ISO, 2.5 GB) in WORK_DIR; the 40 GiB
+  disk on `/bkoscratch` (DISK_DIR, the guest's own folder there: never
+  `/bkoscratch/openmamba-wt` itself, where the rehearsals' logs are). The
+  guest folder's qcow2 (the installed disk, about as big as what LUKS
+  holds) goes to Chopin's `~/backotter-work/vms`.
+- cmp-run.sh runs from `~/backotter-work`, so every path is absolute, and
+  the script's variables go through `env`, inside the reservation.
+- It ends with `PASS` (the folder made), or `FAILED:` and the checks. On a
+  PASS remove `/mnt/bko-ram/openmamba-wt/guest` and
+  `/bkoscratch/openmamba-wt/guest` (the pass deletes the bulk; logs,
+  screens and keys stay); on a failure move them to
+  `/bkoscratch/openmamba-wt/fail-guest-N`.
+- PORT is the rehearsal's 3027 unless given, so one build or rehearsal per
+  host at a time.
+
+**bko-holt.** holt-bin's promoted build (`COMMIT` 7e83c4a7, the branch's
+base) has no openmamba (46179224 is on this branch only), so until this
+branch is in main and promoted ht1.sh needs `HT_HOLT`, a Linux build of
+this branch (static, `build-holt.sh linux`), as Alma's and CentOS's runs
+had:
+
+```
+ssh "$H" 'mkdir -p /mnt/bko-ram/openmamba-holt && cd ~/backotter-work &&
+  WEAR_TAG=ht1:openmamba1:build-linux ./cmp-run.sh --reserve 3 4 env TMPDIR=/mnt/bko-ram/openmamba-holt \
+    HOLT_SRC=/home/m/backotter-work/openmamba-wt/holt HOLT_OUT=/bkoscratch/openmamba-wt/holt-bin \
+    HOLT_LOGS=/bkoscratch/openmamba-wt/holt-logs /home/m/backotter-work/openmamba-wt/testvm/holttest1d/build-holt.sh linux;
+  rm -rf /mnt/bko-ram/openmamba-holt; ls -l /bkoscratch/openmamba-wt/holt-bin/bko-holt'
+```
+
+**The run**, all four phases (`HT_PORT` a free by-hand port from 2690 to
+2699; `openmamba1` the run's name):
+
+```
+ssh "$H" 'cd ~/backotter-work && WEAR_TAG=ht1:openmamba1:openmamba HT_PORT=2697 HT_HOLT=/bkoscratch/openmamba-wt/holt-bin/bko-holt \
+    setsid -f ./cmp-run.sh --reserve 16 4 sudo -E /home/m/backotter-work/openmamba-wt/testvm/holttest1d/ht1.sh openmamba openmamba1 \
+    >/bkoscratch/openmamba-wt/ht1-openmamba1.log 2>&1 </dev/null'
+```
+
+The records end up in `/bkoscratch/holttest1d/openmamba1/openmamba/`
+(`report.txt`, whose last line is `RESULT:`; `logs/fsjudge.txt`;
+`logs/judge.txt`). Like any by-hand ht1.sh run it writes a HoltTest1 row to
+Chopin's Test2 ledger; no Test2 cell plans it, since the guest isn't in
+classes.json. Its first passes' peaks replace the ram-sizes.tsv estimate.
+Its fsmeta/judge comparison is what the user approves the restore's
 host-only dracut change on.
 
 ## How the script replays the installer
@@ -658,8 +790,9 @@ Still open:
 ## Next
 
 bko-holt's support is in (46179224, "What bko-holt has"). Next: the
-user's OK for a HoltTest guest ("HoltTest guest"), its HoltTest1 run and
-the approval of its restore comparison (the host-only dracut change); the
+HoltTest guest's build on Chopin and its HoltTest1 run `openmamba1`
+("HoltTest guest", approved 2026-12-15), and the approval of its restore
+comparison (the host-only dracut change); the
 key file's keyslot once os/mocaccino is merged; and the BackShot1 row
 `bs-openmamba` in `bs1-all/rows.json` (lane g3, attended, two prompts per
 typed boot), which waits for this branch's merge.

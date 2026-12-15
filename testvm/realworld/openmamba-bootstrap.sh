@@ -18,7 +18,11 @@
 #
 #   SERIAL    the one disk to ERASE, by serial number (lsblk -dno SERIAL):
 #             not a USB disk, not the one holding ISO or KEYS_DIR, not the
-#             stick's
+#             stick's; any bus (NVMe on the testbeds, virtio-blk for
+#             HoltTest's guest): dracut -H's initramfs has only that disk's
+#             drivers, so the image's kernel must have them (checked before
+#             the erase, as the stick's sysfs names them, with dm_crypt and
+#             btrfs) and the initramfs must hold those not built in
 #   ISO       openmamba-livecd-en-snapshot-20261210.x86_64.iso (openmamba
 #             publishes no signature for it); its sha256 is checked here
 #   KEYS_DIR  BackShot1's keys/ on the backup drive: authorized_keys (root's
@@ -246,6 +250,75 @@ fstab_module_disk() {
 # disk_ssd SYS_BLOCK DISK: yes when SYS_BLOCK/DISK/queue/rotational says 0.
 disk_ssd() {
     if [[ -f $1/$2/queue/rotational && $(cat "$1/$2/queue/rotational") == 0 ]]; then echo yes; else echo no; fi
+}
+
+# The disk's drivers (kaos-bootstrap.sh's functions).  dracut -H puts in
+# the initramfs only the drivers of the disks it runs on, so an install on
+# NVMe has no virtio_blk and one on virtio-blk no nvme: each image is
+# checked for the drivers of the disk it was made on, as the stick's sysfs
+# names them.
+# builtin_module MODULES_BUILTIN NAME: true when the kernel has NAME built
+# in (its modules.builtin, - and _ alike).
+builtin_module() {
+    local re=${2//[-_]/[-_]}
+    grep -qE "(^|/)$re\.ko$" "$1"
+}
+# has_module DIR NAME: true when the kernel whose modules directory is DIR
+# has NAME, built in or as a .ko (any compression, - and _ alike).
+has_module() {
+    local g=${2//[-_]/[-_]}
+    [[ -f $1/modules.builtin ]] || die "no $1/modules.builtin"
+    builtin_module "$1/modules.builtin" "$2" && return 0
+    [[ -n $(find "$1/" \( -name "$g.ko" -o -name "$g.ko.*" \) -print -quit) ]]
+}
+# disk_modules SYS_DEVICE [own]: the kernel modules bound to SYS_DEVICE (a
+# /sys/block/DISK/device, resolved) and each device above it: what a
+# host-only initramfs needs to see the disk.  "own": no further up than
+# the first PCI device, the disk's controller (above it are bridges).
+disk_modules() {
+    local p
+    p=$(cd -P "$1" && pwd)
+    while [[ $p == /*/* ]]; do
+        if [[ -e $p/driver/module ]]; then basename "$(cd -P "$p/driver/module" && pwd)"; fi
+        if [[ ${2:-} == own && $(readlink "$p/subsystem" 2>/dev/null) == */pci ]]; then break; fi
+        p=${p%/*}
+    done
+}
+# disk_need SYS_DEVICE DIR: the disk's modules (disk_modules) that the
+# kernel of DIR has under that name.  The names come from the stick's
+# kernel, and some built-in drivers have neither a .ko nor a modules.builtin
+# line (pcieport, a PCIe root port's: module pcieportdrv): those are
+# dropped, and said on stderr.  The disk's own driver and its controller's
+# never are.
+disk_need() {
+    local all own m need=""
+    all=$(disk_modules "$1" | sort -u)
+    own=$(disk_modules "$1" own)
+    for m in $all; do
+        if has_module "$2" "$m"; then
+            need+="$m "
+        elif grep -qxF -- "$m" <<<"$own"; then
+            die "the kernel of $2 has no $m, the disk's own driver: the installed system could not read its disk"
+        else
+            echo "disk driver $m: its kernel has no module of that name, so the image isn't asked for it" >&2
+        fi
+    done
+    [[ -n $need ]] || die "no driver is known for the disk ($1) that the kernel of $2 has"
+    # shellcheck disable=SC2086  # need's words
+    printf '%s\n' $need
+}
+# initramfs_lacks_modules LIST MODULES_BUILTIN MODULE...: each MODULE that
+# is neither built in nor a .ko (any compression, - and _ alike) in LIST,
+# an initramfs's file list (lsinitrd's paths), as "MODULE.ko".
+initramfs_lacks_modules() {
+    local list=$1 builtin=$2 m re
+    shift 2
+    for m in "$@"; do
+        builtin_module "$builtin" "$m" && continue
+        re=${m//[-_]/[-_]}
+        grep -qE "(^|/)$re\.ko(\.[a-z]+)?$" <<<"$list" || echo "$m.ko"
+    done
+    return 0
 }
 
 # mount_options_of FILE FS: mount.conf's mountOptions entry for FS, as
@@ -900,6 +973,18 @@ lacks bootloader.conf '^(efiBootloaderId|efiBootLoaderVar):'
 [[ -f $L/etc/locale.gen ]] || die "the live root has no /etc/locale.gen: localecfg would run no locale-gen"
 [[ ! -e $L/usr/share/X11/xkb/us.map && ! -e $L/usr/share/X11/xkb/us.map.gz ]] || die "the live root has a converted keymap us.map: the keyboard module would take it"
 grep -qE '^SELINUX=disabled' "$L/etc/selinux/config" 2>/dev/null || die "the live root's SELinux isn't disabled: the mount module's chcon would label the mount points"
+# The disk's drivers (the stick's sysfs names them: nvme, virtio_blk, ...),
+# dm_crypt and btrfs, in the image's kernel; the initramfs is checked for
+# them after dracut -H.
+IMODS=$SQ/usr/lib/modules/$KVER
+[[ -f $IMODS/modules.builtin ]] || die "the image has no /usr/lib/modules/$KVER/modules.builtin (which disk drivers are built in)"
+need=$(disk_need "/sys/block/${DISK##*/}/device" "$IMODS")
+for m in dm_crypt btrfs; do
+    has_module "$IMODS" "$m" || die "the image's kernel $KVER has no $m, which its root needs"
+done
+# shellcheck disable=SC2086  # need's words
+need=$(printf '%s\n' $need dm_crypt btrfs | sort -u)
+echo "disk drivers, all in kernel $KVER: $(paste -sd ' ' - <<<"$need")"
 
 # --- partition: erase, the table, LUKS1, the file systems ------------------------------
 # The erased partitions' PARTUUIDs, for the NVRAM's stale entries.
@@ -1190,6 +1275,10 @@ ict_want=$(initrd_crypttab_text "$MAP" "$LUKS_UUID")
 [[ $ict == "$ict_want" ]] ||
     die "the initramfs's etc/crypttab isn't dracut -H's rewrite of the fstab module's line ($ict_want): $(paste -sd '|' - <<<"$ict")"
 echo "initramfs: $IMG has $ict_want: the initramfs asks for the passphrase ($(stat -c %a "$T$IMG"))"
+# shellcheck disable=SC2086  # need's words
+drv_missing=$(initramfs_lacks_modules "$initrd_list" "$T/usr/lib/modules/$KVER/modules.builtin" $need)
+[[ -z $drv_missing ]] || die "$IMG lacks drivers a boot from $DISK needs: $(paste -sd ' ' - <<<"$drv_missing") (dracut -H run on another disk?)"
+echo "initramfs: $IMG has the drivers (or the kernel has them built in): $(paste -sd ' ' - <<<"$need")"
 
 # --- packages ---------------------------------------------------------------------------
 step "packages (remove: $REMOVE)"

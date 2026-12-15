@@ -73,7 +73,7 @@
 # attended run; the restore is done by hand, as OpenMandriva's and Parrot's
 # GRUB cryptodisk installs are).
 #
-# DISK_DIR=DIR (the run's own) puts the NVMe disk's image in DIR instead: a
+# DISK_DIR=DIR (the run's own) puts the internal disk's image in DIR instead: a
 # cool disk, as cmp-run.sh's "!" does, where a small host's RAM disk can't
 # hold the install.  ADD_SSH_KEY=FILE is stick/add-ssh-key.sh, where it
 # isn't ../../stick's.  PORT (default 3027, which no other bootstrap
@@ -93,9 +93,42 @@
 # the 40G qcow2 on DISK_DIR).  This script can't tell whether it runs under
 # a reservation.
 #
+# TARGET_BUS=virtio puts the internal disk on virtio-blk (serial
+# BKOMAMBATEST still, /dev/vda) instead of NVMe; the install is the same,
+# but for the fstab module's /tmp, which follows the disk's rotational flag.
+#
+# GUEST_OUT=DIR (TARGET_BUS virtio, its default then) builds HoltTest1's
+# guest instead: DIR is ~/backotter-work/vms/openmamba on the one host that
+# has it (the user's OS-branch exception, 2026-12-15, as KaOS's: not in the
+# vm-store; docs/design/openmamba.md "HoltTest guest").  On virtio because
+# dracut is host-only: an NVMe install's initramfs has no virtio_blk, and
+# ht1.sh's boots are virtio (openmamba-bootstrap.sh checks the image for
+# the drivers of the disk it was made on).  The firmware is vm-run
+# --uefi --no-secure-boot's (OVMF_CODE_4M.fd on a plain q35, no SMM; with
+# QEMU's HPET, as vm-run has it: systemd needs no hwclock service, and the
+# rehearsals' boots had the HPET too), so grub-install's NVRAM entry is
+# made in the variable store ht1.sh boots the guest on.  The boots: rescue
+# as above; mamba without the drive, both prompts typed as above, with the
+# same checks (/tmp a tmpfs only if the stick saw the disk as an SSD: the
+# installer's rule); no BackShot1 (bs1-adopt changes the system, and
+# HoltTest restores the installer's), no mamba-nodrive; then the installed
+# system powers itself off.  On a PASS DIR gets, as ht1.sh reads a guest's
+# folder (DIR's name is the guest's):
+#   NAME.qcow2       the installed disk, after that one clean power-off
+#   uefi-vars.fd     OVMF's variables, with grub-install's "openmamba" entry
+#                    for \EFI\openmamba\grubx64.efi on a partition (ht1.sh's
+#                    GV_ENTRY; EFI/boot/bootx64.efi, installEFIFallback's
+#                    copy, is on the ESP too)
+#   vm-run-options   --uefi --no-secure-boot
+#   id_ed25519{,.pub}  root's login key
+#   luks-passphrase  the volume's passphrase, as typed (no final newline);
+#                    ht1.sh types it on the keyboard, through QEMU's monitor
+# DIR must not exist, nor DIR.part; it is made as DIR.part and renamed at
+# the end.
+#
 # Prints PASS and exits 0 if all of that held, after deleting the bulk (the
-# stick's copy and overlay, the fake mybig512, the NVMe disk; logs, screens
-# and keys stay).  On a failure all of it stays: move WORK_DIR to
+# stick's copy and overlay, the fake mybig512, the internal disk; logs,
+# screens and keys stay).  On a failure all of it stays: move WORK_DIR to
 # /bkoscratch (DISK_DIR is there already).
 
 # shellcheck disable=SC2016,SC2029  # strings expanded on the guest, by design
@@ -107,7 +140,9 @@ PORT=${4:-3027}                  # a default no other bootstrap rehearsal uses (
 HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKOMAMBATEST HOST=mambatest
-TDEV=nvme0n1 SIZE=40G           # the target disk
+SIZE=40G                        # the target disk
+GUEST_OUT=${GUEST_OUT:-}
+TARGET_BUS=${TARGET_BUS:-$([[ -n $GUEST_OUT ]] && echo virtio || echo nvme)}
 BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the A100's was
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/openmamba
@@ -130,6 +165,48 @@ for t, p, i in struct.iter_unpack("<HHI", b[4:]):
     out.append("%s:%s:%s" % (tag[t], q, "".join(c if p & m else "-" for c, m in (("r", 4), ("w", 2), ("x", 1)))))
 print(",".join(out))'
 check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
+# target_dev BUS: "TDEV PART" for the internal disk on BUS, as the stick and
+# the installed system both name it (the stick's own disks are USB): the
+# disk, and its partitions' names less their number.
+target_dev() {
+    case $1 in
+    nvme) echo "nvme0n1 nvme0n1p" ;;
+    virtio) echo "vda vda" ;;
+    *) return 1 ;;
+    esac
+}
+# guest_out_ok DIR: DIR can be made a guest's folder: a plain guest name,
+# and neither DIR nor DIR.part there yet.
+guest_out_ok() {
+    [[ $(basename "$1") =~ ^[a-z0-9][a-z0-9._-]*$ ]] || { echo "GUEST_OUT $1: its name isn't a plain guest name" >&2; return 1; }
+    [[ ! -e $1 && ! -L $1 ]] || { echo "GUEST_OUT $1 exists already: move it away first" >&2; return 1; }
+    [[ ! -e $1.part && ! -L $1.part ]] || { echo "GUEST_OUT: $1.part is left from an earlier run: remove it first" >&2; return 1; }
+}
+# guest_dir DISK VARS KEYS PASS DIR: ht1.sh's guest folder DIR (NAME, DIR's
+# name): NAME.qcow2 from DISK, uefi-vars.fd from VARS, vm-run-options, root's
+# key KEYS/id_ed25519{,.pub}, luks-passphrase from PASS; made in DIR.part,
+# then renamed.
+guest_dir() {
+    local disk=$1 vars=$2 keys=$3 pass=$4 out=$5 tmp name
+    name=$(basename "$out") tmp=$out.part
+    guest_out_ok "$out" || return 1
+    mkdir -p "$(dirname "$out")" && mkdir -m 755 "$tmp" || return 1
+    qemu-img convert -O qcow2 "$disk" "$tmp/$name.qcow2" &&
+        install -m 644 "$vars" "$tmp/uefi-vars.fd" &&
+        echo "--uefi --no-secure-boot" >"$tmp/vm-run-options" &&
+        install -m 600 "$keys/id_ed25519" "$tmp/id_ed25519" &&
+        install -m 644 "$keys/id_ed25519.pub" "$tmp/id_ed25519.pub" &&
+        install -m 600 "$pass" "$tmp/luks-passphrase" &&
+        mv "$tmp" "$out"
+}
+tdev=$(target_dev "$TARGET_BUS") || die "TARGET_BUS=$TARGET_BUS: nvme or virtio"
+read -r TDEV PART <<<"$tdev"
+ROOTP=/dev/${PART}2
+if [[ -n $GUEST_OUT ]]; then
+    [[ $TARGET_BUS == virtio ]] || die "GUEST_OUT needs TARGET_BUS=virtio: dracut is host-only, so an NVMe install boots on NVMe only"
+    [[ $GUEST_OUT == /* ]] || GUEST_OUT=$PWD/$GUEST_OUT
+    guest_out_ok "$GUEST_OUT" || exit 1
+fi
 # What `backshot1 stage` copies of BackShot1's onto the drive (its scp line,
 # but the binaries: bs1-adopt and bs1-verify --unlock need none).
 BS1_SCRIPTS="common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi hold xcheck"
@@ -196,13 +273,21 @@ put() { ON_TIMEOUT=3600 on backotter "sudo -n sh -c 'umask 077 && mkdir -p \"\$(
 
 qemu_pid=
 vm() {      # vm NAME [rescue|drive|-] [typed]: starts QEMU in the background
-    local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
+    local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL")
+    case $TARGET_BUS in
+    nvme) d+=(-device "nvme,drive=internal,serial=$SERIAL") ;;
+    virtio) d+=(-device "virtio-blk-pci,drive=internal,serial=$SERIAL") ;;
+    esac
     local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
     # Secure Boot's firmware with an empty store (off, but supported, as on
     # the A100).
     # shellcheck disable=SC2054  # QEMU's own commas
     local fw=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
               -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")
+    # The guest's: vm-run --uefi --no-secure-boot's firmware, whose store
+    # uefi-vars.fd is (OVMF_CODE_4M.fd: no SMM, so no secure flash).
+    # shellcheck disable=SC2054
+    [[ -z $GUEST_OUT ]] || fw=(-machine q35 -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd")
     case ${2:-} in
     rescue) d+=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1" "${big[@]}") ;;
     drive) d+=("${big[@]}") ;;
@@ -240,10 +325,12 @@ wait_ssh() {     # wait_ssh USER SECONDS
     done
     return 1
 }
-vm_off() {      # vm_off USER CMD: CMD powers it off; then waits, and kills only this QEMU
+off_clean=0
+vm_off() {      # vm_off USER CMD: CMD powers it off; then waits, and kills only this QEMU (off_clean=1: it went by itself)
     typer_stop
     ON_TIMEOUT=60 on "$1" "$2" >/dev/null 2>&1 || true
-    for _ in $(seq 120); do kill -0 "$qemu_pid" 2>/dev/null || break; sleep 1; done
+    off_clean=0
+    for _ in $(seq 120); do kill -0 "$qemu_pid" 2>/dev/null || { off_clean=1; break; }; sleep 1; done
     vm_kill
 }
 # vm_kill: this QEMU (or console-boot.py, which passes TERM on to it) surely
@@ -366,11 +453,24 @@ ON_TIMEOUT=7200 on backotter "sudo -n bash -c 'cd / && bash $P/openmamba-bootstr
 rc=$?
 set -e
 echo "  openmamba-bootstrap.sh: exit $rc after $((SECONDS - t0)) s (bootstrap.log)"
-grep -E '^copy took|^mount module: |^initramfs: |^note: ' "$W/bootstrap.log" || true
+grep -E '^copy took|^mount module: |^initramfs: |^note: |^disk drivers' "$W/bootstrap.log" || true
 tail -n 3 "$W/bootstrap.log"
 check "openmamba-bootstrap.sh ran to the end" grep -qx BKO-OPENMAMBA-INSTALL-OK "$W/bootstrap.log"
 check "the initramfs has dracut -H's crypttab, none: it asks for the passphrase" grep -qE '^initramfs: /boot/initramfs-[^ ]+\.img has luks-[0-9a-f-]+ /dev/disk/by-uuid/[0-9a-f-]+ none luks: the initramfs asks for the passphrase \([0-7]+\)$' "$W/bootstrap.log"
-check "the fstab module took the NVMe disk for an SSD (/tmp a tmpfs)" grep -qE '^mount module: .*; fstab module: nvme0n1 ssd=yes$' "$W/bootstrap.log"
+# The installer's /tmp rule (fstab.conf's tmpOptions ssd): an SSD's root
+# gets /tmp on a tmpfs.  NVMe always is one; a virtio disk may not be.
+ssd=$(sed -n "s/^mount module: .*; fstab module: $TDEV ssd=\(yes\|no\)\$/\1/p" "$W/bootstrap.log" | tail -n 1)
+if [[ $TARGET_BUS == nvme ]]; then
+    check "the fstab module took the NVMe disk for an SSD (/tmp a tmpfs)" test "$ssd" = yes
+else
+    check "the fstab module read $TDEV's rotational flag (ssd=${ssd:-none})" test -n "$ssd"
+    [[ $ssd != no ]] || echo "  note  the stick sees $TDEV as rotational: no /tmp line in fstab, as the installer does"
+fi
+# dracut -H: the initramfs has the drivers of the disk it was made on
+# (openmamba-bootstrap.sh's check), virtio_blk on virtio.
+drv=$([[ $TARGET_BUS == nvme ]] && echo nvme || echo virtio_blk)
+check "the initramfs has $TDEV's driver $drv (or the kernel has it built in)" \
+    grep -qE "^initramfs: /boot/initramfs-[^ ]+\.img has the drivers \(or the kernel has them built in\): (.* )?$drv( |\$)" "$W/bootstrap.log"
 check "the passphrase is in neither log" sh -c "! grep -qaF -f '$PASS' '$W/bootstrap.log' '$W/console-rescue.log'"
 check "nothing of the target is still mounted" on backotter "! findmnt -rn -o SOURCE | grep -qE '$TDEV|/dev/mapper/luks-'"
 check "no LUKS mapping is left open" on backotter "! ls /dev/mapper | grep -q '^luks-'"
@@ -387,7 +487,7 @@ MOUNT_BIG="mkdir -p $B; for i in \$(seq 15); do mount LABEL=$BIG $B 2>/dev/null 
 ADOPT_FILES='sha256sum /etc/hostname /etc/crypttab /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* /etc/systemd/sleep.conf.d/* /root/.ssh/authorized_keys /etc/backshot1/luks-unlock /boot/initramfs-*.img 2>&1'
 uuid=''
 # volumes: uuid, the root's LUKS UUID.
-volumes() { uuid=$(on root 'cryptsetup luksUUID /dev/nvme0n1p2' || true); }
+volumes() { uuid=$(on root "cryptsetup luksUUID $ROOTP" || true); }
 # adopt NAME: BackShot1 staged on the drive, as `backshot1 stage` does on
 # mybig512 (the keys are there already, from the rescue boot), then
 # bs1-adopt twice.
@@ -447,8 +547,13 @@ booted() {
 
 if ((${#fails[@]} == 0)); then
     t0=$SECONDS
-    echo "== mamba: the disk and $BIG, from NVRAM, the passphrase typed at GRUB and at the initramfs"
-    vm mamba drive typed
+    if [[ -n $GUEST_OUT ]]; then
+        echo "== mamba: the disk alone (HoltTest's guest), from NVRAM, the passphrase typed at GRUB and at the initramfs"
+        vm mamba - typed
+    else
+        echo "== mamba: the disk and $BIG, from NVRAM, the passphrase typed at GRUB and at the initramfs"
+        vm mamba drive typed
+    fi
     typer mamba
     shots mamba 30 60 90 150 300
     if wait_ssh root 900; then
@@ -456,9 +561,9 @@ if ((${#fails[@]} == 0)); then
         echo "  ok    root's SSH, with the fixed host key, $((SECONDS - t0)) s after power-on"
         volumes
         booted mamba
-        on root 'cat /etc/os-release; hostname; systemctl is-enabled sshd.socket avahi-daemon.service NetworkManager.service ufw.service snapper-cleanup.timer;
+        on root "R=$ROOTP; "'cat /etc/os-release; hostname; systemctl is-enabled sshd.socket avahi-daemon.service NetworkManager.service ufw.service snapper-cleanup.timer;
                  findmnt -R /; lsblk -o NAME,SIZE,FSTYPE,FSVER,LABEL,PARTLABEL,PARTTYPE; cat /etc/fstab /etc/crypttab;
-                 cryptsetup luksDump /dev/nvme0n1p2 | grep -E "^(Version|Cipher|Hash|MK bits|Payload)|^Key Slot";
+                 cryptsetup luksDump $R | grep -E "^(Version|Cipher|Hash|MK bits|Payload)|^Key Slot";
                  ls -la / /boot /crypto_keyfile.bin /swap; find /boot/efi -type f | sort; grep -E "^GRUB_" /etc/default/grub;
                  grep -E "^\s*(menuentry|submenu|cryptomount|set lang)" /boot/grub/grub.cfg; cat /proc/cmdline;
                  lsinitrd /boot/initramfs-$(uname -r).img | grep -E "crypto_keyfile|crypttab"; lsinitrd -f etc/crypttab /boot/initramfs-$(uname -r).img;
@@ -472,7 +577,7 @@ if ((${#fails[@]} == 0)); then
         check "sshd.socket, avahi-daemon, NetworkManager, ufw and snapper-cleanup.timer are enabled" \
             on root 'for u in sshd.socket avahi-daemon.service NetworkManager.service ufw.service snapper-cleanup.timer; do systemctl is-enabled -q $u || exit 1; done'
         check "btrfs on luks-<R>: LUKS1, GPT name root, two key slots, the key file opens it" \
-            on root 'test "$(findmnt -no FSTYPE /)" = btrfs && d=/dev/nvme0n1p2 && test "$(lsblk -dno PARTLABEL $d)" = root &&
+            on root "d=$ROOTP; "'test "$(findmnt -no FSTYPE /)" = btrfs && test "$(lsblk -dno PARTLABEL $d)" = root &&
                      test -z "$(blkid -s LABEL -o value /dev/mapper/luks-$(cryptsetup luksUUID $d))" &&
                      test "$(cryptsetup luksDump $d | sed -n "s/^Version:\s*//p")" = 1 &&
                      test "$(cryptsetup luksDump $d | grep -c "^Key Slot [0-7]: ENABLED")" = 2 &&
@@ -480,20 +585,27 @@ if ((${#fails[@]} == 0)); then
         check "the subvolumes: / @, /home @home, /var/cache @cache, /var/log @log, /.snapshots @snapshots, /swap @swap" \
             on root 'for e in /:/@ /home:/@home /var/cache:/@cache /var/log:/@log /.snapshots:/@snapshots /swap:/@swap; do
                          findmnt -no SOURCE "${e%%:*}" | grep -q "\[${e#*:}\]\$" || exit 1; done'
-        check "the ESP is vfat at /boot/efi (GPT p1, name EFI, 300 MiB at 2 MiB); p2 at 618496 ends at the 4 KiB boundary at or before the end less 67 sectors; two partitions; /tmp a tmpfs" \
-            on root 'test "$(findmnt -no FSTYPE /boot/efi)" = vfat && test "$(findmnt -no SOURCE /boot/efi)" = /dev/nvme0n1p1 &&
-                     test "$(lsblk -dno PARTLABEL /dev/nvme0n1p1)" = EFI && test ! -e /sys/class/block/nvme0n1p3 &&
-                     test "$(cat /sys/class/block/nvme0n1p1/start)" = 4096 && test "$(cat /sys/class/block/nvme0n1p1/size)" = 614400 &&
-                     n=$(cat /sys/class/block/nvme0n1/size) && s=$(cat /sys/class/block/nvme0n1p2/start) && z=$(cat /sys/class/block/nvme0n1p2/size) &&
-                     e=$((n - 67)) && e=$((e - (e + 1) % 8)) && test $((s + z - 1)) = $e && test "$s" = 618496 &&
-                     test "$(findmnt -no FSTYPE /tmp)" = tmpfs'
-        check "fstab: the ESP check 2, six btrfs subvolume lines, the swap file, /tmp tmpfs" \
-            on root "test \"\$(grep -cv '^#' /etc/fstab)\" = 9 &&
+        check "the ESP is vfat at /boot/efi (GPT p1, name EFI, 300 MiB at 2 MiB); p2 at 618496 ends at the 4 KiB boundary at or before the end less 67 sectors; two partitions" \
+            on root "k=$TDEV p=$PART; "'test "$(findmnt -no FSTYPE /boot/efi)" = vfat && test "$(findmnt -no SOURCE /boot/efi)" = /dev/${p}1 &&
+                     test "$(lsblk -dno PARTLABEL /dev/${p}1)" = EFI && test ! -e /sys/class/block/${p}3 &&
+                     test "$(cat /sys/class/block/${p}1/start)" = 4096 && test "$(cat /sys/class/block/${p}1/size)" = 614400 &&
+                     n=$(cat /sys/class/block/$k/size) && s=$(cat /sys/class/block/${p}2/start) && z=$(cat /sys/class/block/${p}2/size) &&
+                     e=$((n - 67)) && e=$((e - (e + 1) % 8)) && test $((s + z - 1)) = $e && test "$s" = 618496'
+        # /tmp: fstab's line, a tmpfs, only when the stick saw an SSD (the
+        # fstab module's rule; NVMe always is one).
+        if [[ $ssd == yes ]]; then
+            check "/tmp a tmpfs" on root 'test "$(findmnt -no FSTYPE /tmp)" = tmpfs'
+            tmp_lines=9 tmp_test="grep -qE '^tmpfs +/tmp +tmpfs +defaults,noatime,mode=1777 +0 0$' /etc/fstab" tmp_said="/tmp tmpfs"
+        else
+            tmp_lines=8 tmp_test="! grep -qE '^\S+ +/tmp ' /etc/fstab" tmp_said="no /tmp (not an SSD)"
+        fi
+        check "fstab: the ESP check 2, six btrfs subvolume lines, the swap file, $tmp_said" \
+            on root "test \"\$(grep -cv '^#' /etc/fstab)\" = $tmp_lines &&
                      grep -qE '^UUID=\S+ +/boot/efi +vfat +defaults,umask=0077 +0 2$' /etc/fstab &&
                      grep -qE '^/dev/mapper/luks-$uuid +/ +btrfs +subvol=/@,defaults,compress=zstd:1 +0 0$' /etc/fstab &&
                      grep -qE '^/dev/mapper/luks-$uuid +/swap +btrfs +subvol=/@swap,defaults,noatime +0 0$' /etc/fstab &&
                      grep -qE '^/swap/swapfile +swap +swap +defaults +0 0$' /etc/fstab &&
-                     grep -qE '^tmpfs +/tmp +tmpfs +defaults,noatime,mode=1777 +0 0$' /etc/fstab"
+                     $tmp_test"
         check "the swap file: 512 MiB, 600, no copy-on-write, no compression" \
             on root 'test "$(stat -c %a.%s /swap/swapfile)" = 600.536870912 && lsattr /swap/swapfile | cut -d" " -f1 | grep -q C &&
                      lsattr /swap/swapfile | cut -d" " -f1 | grep -q m'
@@ -540,9 +652,11 @@ if ((${#fails[@]} == 0)); then
             on root 'snapper --no-dbus -c root list | grep -qE "^1 +(│|\|) single +(│|\|) +(│|\|) .+ (│|\|) root +(│|\|) +(│|\|) after installation +(│|\|) important=yes\$"'
         check "ufw is on and lets in 22/tcp" on root 'ufw status | grep -q "^Status: active" && ufw status | grep -qE "^22/tcp +ALLOW"'
         check "the passphrase is in no file of /etc, /root or /boot" no_leak /etc /root /boot
-        echo "== mamba: BackShot1's bs1-adopt, twice"
-        adopt mamba
-        on root "umount $B" || true
+        if [[ -z $GUEST_OUT ]]; then
+            echo "== mamba: BackShot1's bs1-adopt, twice"
+            adopt mamba
+            on root "umount $B" || true
+        fi
         vm_off root 'systemctl poweroff'
     else
         echo "  FAIL  the installed disk never answered on SSH (console-mamba.log, typer-mamba.log, screen-mamba-*.png)"
@@ -552,7 +666,23 @@ if ((${#fails[@]} == 0)); then
     unpass
 fi
 
-if ((${#fails[@]} == 0)); then
+if ((${#fails[@]} == 0)) && [[ -n $GUEST_OUT ]]; then
+    # HoltTest's guest: the disk as that boot left it (powered off by
+    # systemd), and the store it booted from.
+    echo "== guest: $GUEST_OUT"
+    check "the installed system powered itself off (a clean disk to copy)" test "$off_clean" = 1
+    if command -v virt-fw-vars >/dev/null; then
+        check "the store has \"$EFI_ID\" for \\EFI\\$EFI_ID\\grubx64.efi on a partition (ht1.sh's GV_ENTRY)" \
+            sh -c "virt-fw-vars -i '$W/vars.fd' --print 2>/dev/null | grep -E '^Boot[0-9A-F]{4} .*devpath=Partition\(' | grep -F 'title=\"$EFI_ID\"' | grep -qi 'devpath=Partition(.*$NV_RE'"
+    else
+        echo "  note  no virt-fw-vars here: the store's entry not read back (the boot above came through it)"
+    fi
+    ((${#fails[@]})) ||
+        check "the guest's folder is made (NAME.qcow2, uefi-vars.fd, vm-run-options, id_ed25519, luks-passphrase)" \
+            guest_dir "$INTERNAL" "$W/vars.fd" "$K" "$PASS" "$GUEST_OUT"
+fi
+
+if ((${#fails[@]} == 0)) && [[ -z $GUEST_OUT ]]; then
     echo "== mamba-nodrive: the disk alone, the passphrase typed at GRUB and at the initramfs"
     t0=$SECONDS
     vm mamba-nodrive - typed
@@ -580,6 +710,7 @@ fi
 
 if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
 # A pass deletes the bulk (and the copies of the keys and the ISO on the fake
-# drive): the stick's copy and its overlay, the fake mybig512, the NVMe disk.
+# drive): the stick's copy and its overlay, the fake mybig512, the internal
+# disk (GUEST_OUT's folder has its copy).
 rm -f "$W/$BIG.raw" "$INTERNAL" "$W/stick.qcow2" "$W/stick.img"
 echo PASS

@@ -711,7 +711,32 @@ Ubuntu's entry. With Ubuntu's entry first the same disk boots. OLD would start
 Ubuntu there (not booted), its GRUB being in `EFI/debian`. Load warned of
 it; since 2026-12-15 (the user: "Yes, put it first") it puts this system's
 entry first then ("This system's entry first", under "Another system's boot
-entry" below). **That change's own comparison is not run yet.**
+entry" below). Its comparison follows.
+
+### This system's entry first: the comparison (2026-12-15)
+
+Run on Chopin, 2026-12-15; **waiting for the user's approval.** OLD is
+80d95f5a (bko-holt b678f24bdced), NEW 5016c1d5 (069ddeba367c). Guests from
+`make-foreign-fallback.sh --case lost`: as `other`, but `EFI/debian/grub.cfg`
+searches a filesystem on no disk (Debian not in the backup), BootOrder Debian,
+Ubuntu, and BootNext Ubuntu, so the source started Ubuntu. HoltTest1 with
+`HT_NVRAM=1` (load writes the rescuer's NVRAM), then
+`holttest1d/boot-on-load-nvram.sh` booted each restored disk on the entries
+load wrote, in their order.
+
+| Guest | OLD: first entry | OLD boot | NEW: first entry | NEW boot | judge, both |
+|---|---|---|---|---|---|
+| `ubuntu24-ffb-lost` | debian | `grub>` | Ubuntu | `login:` | 0 of 576 |
+| `ubuntu26-ffb-lost` | debian | `grub>` | Ubuntu | `login:` | 0 |
+
+fsmeta gave 0 differences in all four. The only command that differs is the
+order of the two `efibootmgr --create` steps (OLD made Ubuntu's, then
+Debian's; NEW Debian's, then Ubuntu's, so Ubuntu's is first). NEW then ran
+the comparison above again (`ubuntu2{4,6}-ffb-other`, `ubuntu2{4,6}-uefi`):
+all PASS, 0 differences, `EFI/debian` untouched, the same per-file result.
+Records: `chopin:/bkoscratch/holttest1d/god-{lost-old,lost-ff,ff}/` (the
+lost runs' disks deleted), boot logs `/bkoscratch/god-wt/lost-boot*`, the
+per-file list `/bkoscratch/god-wt/esp-compare-ff.txt`.
 
 ## Other repo changes Sparky support needs
 
@@ -987,7 +1012,7 @@ entry" below). **That change's own comparison is not run yet.**
       A flag to override the problem (say, "the fallback is not mine")
       is the user's call; not done.
     - **Another system's boot entry (done 2026-12-14, asked for by the
-      user; the comparison is run, not yet approved).** `bootloader_id()` takes the
+      user; compared 2026-12-14 and 2026-12-15, not yet approved).** `bootloader_id()` takes the
       entry that started the source, then `BootOrder`. When Ubuntu was
       started from Debian's GRUB menu that is `\EFI\debian\shimx64.efi`,
       and load wrote Ubuntu's GRUB over Debian's. Now the generic GRUB
@@ -1071,7 +1096,7 @@ entry" below). **That change's own comparison is not run yet.**
       puts this system's entry first (next item).
 
     - **This system's entry first (done 2026-12-15, the user's decision:
-      "Yes, put it first"; its comparison is not run yet).** In the
+      "Yes, put it first"; compared 2026-12-15, not yet approved).** In the
       generic GRUB step on UEFI, of every distribution, whether or not an
       entry was passed over above (Ubuntu started by its own entry from the
       firmware's menu, Debian's still first in `BootOrder`, is the same
@@ -1119,7 +1144,7 @@ entry" below). **That change's own comparison is not run yet.**
       (systemd-boot, the store layouts, Peppermint, NixOS, Guix) keep the
       source's order. **The comparison** (HoltTest1 with
       `make-foreign-fallback.sh --case other` and its Debian stub given
-      another UUID, then a boot) **is not run yet.** No golden plan
+      another UUID, then a boot): run 2026-12-15, above. No golden plan
       changed: no corpus dump has another system's entry first.
 
       With `--removable` and a grub-install that isn't Debian's, the copy

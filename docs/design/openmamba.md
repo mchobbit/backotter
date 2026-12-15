@@ -590,6 +590,23 @@ keyslot difference and approval of the restore output. The user chose
 "Done: the key file's keyslot" (above) fixes; a new HoltTest1 run checks
 it.
 
+### HoltTest1 openmamba2 (2026-12-15, Cinqcent): PASS
+
+The same guest, `HT_HOLT` = this branch's static bko-holt from e5d6dfc8
+(474121f6's key-file slot; `build-holt.sh linux`), HT_PORT 2697,
+`cmp-run.sh --reserve 10 4`: `RESULT: PASS`. Every load step passed; the
+restored disk booted alone through the source's NVRAM entry `openmamba`,
+both prompts typed; @snapshots/1/snapshot read-only with shared extents;
+health ok. judge: 0 differences of 986 fields, 33 ignored (dump times,
+btrfs generations and UUIDs, usage, a creation time, the rebuilt
+initramfs's size); `keyslots_active` 2 as on the source. fsmeta: 0
+differences, 374 from the boot stage (333 under /boot/grub, the ESP's two
+loaders, the host-only initramfs, 30 Samba sockets, bko-holt's load log,
+/tmp and /var/tmp, the swap file's btrfs no-compress flag). Records:
+Cinqcent `/bkoscratch/holttest1d/openmamba2/openmamba/`. cd130531 (a plan
+note for dumps without `dracut_key`) changes no command for this dump.
+The restore output waits on the user's approval.
+
 ## How the script replays the installer
 
 `testvm/realworld/openmamba-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME`, as

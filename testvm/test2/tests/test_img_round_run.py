@@ -333,7 +333,8 @@ class Farm(unittest.TestCase):
         for h in DESTS:
             self.host(h)
         self.sets = {"bko-bin": sha(rd(self.p("chopin", "work/bko-bin/SHA256SUMS"))),
-                     "holt-bin": sha(rd(self.p("chopin", "work/holt-bin/SHA256SUMS")))}
+                     "holt-bin": sha(rd(self.p("chopin", "work/holt-bin/SHA256SUMS"))),
+                     "rescue-bin": sha(rd(self.p("chopin", "work/rescue-bin/SHA256SUMS")))}
         self.old_path = os.environ["PATH"]
         os.environ["PATH"] = os.path.join(self.t, "bin") + ":" + self.old_path
         os.environ["FARM"] = self.farm
@@ -358,6 +359,11 @@ class Farm(unittest.TestCase):
             hsums += f"{sha(f'{holt} {p}' + chr(10))}  {p}/bko-holt\n"
         wr(os.path.join(b, "SHA256SUMS"), sums)
         wr(os.path.join(hb, "SHA256SUMS"), hsums)
+        rb, rsums = self.p(h, "work/rescue-bin"), ""   # (every image carries bko-rescue)
+        for p in PLATS:
+            wr(os.path.join(rb, p, "bko-rescue"), f"rescue {p}\n", 0o755)
+            rsums += f"{sha(f'rescue {p}' + chr(10))}  {p}/bko-rescue\n"
+        wr(os.path.join(rb, "SHA256SUMS"), rsums)
         os.makedirs(self.p(h, "work/images"), exist_ok=True)
 
     def facts(self, hs):
@@ -576,6 +582,9 @@ class PlanSets(unittest.TestCase):
         wr(os.path.join(self.w, "holt-bin", "netbsd", "bko-holt"), "holt\n", 0o755)
         wr(os.path.join(self.w, "holt-bin", "netbsd", "COMMIT"), "ab" * 20 + "\n")
         wr(os.path.join(self.w, "holt-bin", "SHA256SUMS"), "sums of holt-bin\n")
+        wr(os.path.join(self.w, "rescue-bin", "netbsd", "bko-rescue"), "rescue\n", 0o755)
+        wr(os.path.join(self.w, "rescue-bin", "netbsd", "COMMIT"), "ab" * 20 + "\n")
+        wr(os.path.join(self.w, "rescue-bin", "SHA256SUMS"), "sums of rescue-bin\n")
         wr(os.path.join(self.s, "make-img-bsd.sh"),
            '#!/bin/sh\nif [ "$1" = --test ]; then d=$3; else d=$2; fi\necho image >"$d/x.img"\necho "Wrote $d/x.img"\n', 0o755)
         wr(os.path.join(self.s, "boot-test.py"), "print('  ok   tools  all')\n")

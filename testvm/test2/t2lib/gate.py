@@ -722,7 +722,9 @@ def run_bin(env, check, host, attempt):
     holt = f"{env.host_root.rstrip('/')}/holt-bin/{code}"
     sf = (((env.facts.get(host) or {}).get("sets") or {}).get(env.set_name)) or {}
     commits = sf.get("commits") or {}
-    # (bko-rescue's set on this host, RT9: optional until RT13, so a missing one is a SKIP.)
+    # (bko-rescue's set on this host, RT9: a missing one is a SKIP.  Every image carries bko-rescue
+    # since 2026-12-14, but this checks a host's set, not an image; a FAIL here would re-key the
+    # gate:bin cells, the user's call.)
     rbf = (env.facts.get(host) or {}).get("rescue_bin") or {}
     rescue = rbf.get("path") or "~/backotter-work/rescue-bin"
     rexp = {}

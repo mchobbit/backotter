@@ -27,8 +27,11 @@
 # bko-holt) comes from BKO_RESCUE_BIN/linux/ (linux-arm64/), by default
 # rescue-bin beside BKO_HOLT_BIN (~/backotter-work/rescue-bin, written only by
 # img-refresh-rescue.sh),
-# with the same ELF-machine check: optional until docs/design/rescue-tui.md's
-# RT13, so a layer without it is built, with a warning.
+# with the same ELF-machine check.  Every image carries it, as bko-holt (the
+# user, 2026-12-14; it is a tool on the image, not yet the console: that is
+# docs/design/rescue-tui.md's RT13), so a layer without it is refused, for
+# BKO_ARCH=arm64 too (build-holt.sh linux-arm64 with HOLT_CRATE=rescue on an
+# arm64 host, then img-refresh-rescue.sh COMMIT linux-arm64, fill it).
 # OUT_DIR receives:
 #   ubuntu-server-minimal.backotter.squashfs   the layer
 #   ubuntu-server-minimal.backotter.manifest   package list of base + layer
@@ -44,7 +47,8 @@
 # its provenance.json must say so, BKO_PARENT_PROVENANCE, by default the one
 # beside PARENT_IMG, or above it for a test/ copy), unpacked as root (owners,
 # xattrs and the overlay whiteouts kept), with only the three binaries
-# replaced, and nothing from the network.  The binaries get the same checks
+# replaced (and bko-rescue, which a parent from before 2026-12-14 lacks,
+# added), and nothing from the network.  The binaries get the same checks
 # as in a full build, by the same code, run in the image's root (the layer
 # read-only on the base, as casper stacks them); the manifest is the parent's,
 # and report.txt keeps the parent's package and module sections
@@ -69,8 +73,7 @@
 #     so it loads only with Secure Boot off.  Its build (compiler, kernel
 #     headers, DKMS) happens in a throwaway overlay; only the module lands
 #     in the layer.
-#   - adds restic-bko, rustic-bko and bko-holt in /usr/local/bin, and
-#     bko-rescue when BKO_RESCUE_BIN has it
+#   - adds restic-bko, rustic-bko, bko-holt and bko-rescue in /usr/local/bin
 #   - swap in compressed RAM only: systemd-zram-generator's zram0, half of
 #     RAM at most 8 GiB (docs/design/rescue-ram.md, R4); never a disk's
 #   - tty1 and serial consoles run /usr/lib/backotter/console as root;
@@ -198,11 +201,10 @@ OUT=$3
 [[ -d $here/layer ]] || die "missing $here/layer"
 [[ -f $here/$BCACHEFS_KEY ]] || die "missing $here/$BCACHEFS_KEY"
 command -v mksquashfs >/dev/null || die "missing mksquashfs"
-# The three binaries, for a full build and a refresh alike: each there, and an
+# The four binaries, for a full build and a refresh alike: each there, and an
 # ELF of BKO_ARCH's machine (that each is static shows when it runs in the
-# image's root, check_bins_run).  bko-rescue the same when it is there; its
-# absence is a warning until RT13 (RESCUE=no).
-RESCUE=yes
+# image's root, check_bins_run).  Checked before anything is made, so a
+# missing one (no rescue-bin set yet, say) refuses the build at once.
 check_bin_files() {
     local f
     for f in "${ARCHIVERS[@]/#/$BKO_BIN/$BIN_OS/}" "$BKO_HOLT_BIN/$BIN_OS/bko-holt"; do
@@ -212,12 +214,8 @@ check_bin_files() {
     f=$BKO_RESCUE_BIN/$BIN_OS/bko-rescue
     # (-f, as img-one.sh's bko-bin.sha256 and img_inputs.py take it: there is there, its mode
     # aside; install_bins gives it 755, and the ELF check or --version fails a bad one loudly)
-    if [[ -f $f ]]; then
-        [[ $(elf_machine "$f") == "$ELF_MACHINE" ]] || die "$f is no $BKO_ARCH binary (BKO_ARCH=$BKO_ARCH)"
-    else
-        echo "build-backotter-layer: warning: no $f; the layer will have no bko-rescue (optional until RT13)" >&2
-        RESCUE=no
-    fi
+    [[ -f $f ]] || die "no $f: every image carries bko-rescue (fill rescue-bin with stick/img-refresh-rescue.sh COMMIT $BIN_OS from build-holt.sh's HOLT_CRATE=rescue build)"
+    [[ $(elf_machine "$f") == "$ELF_MACHINE" ]] || die "$f is no $BKO_ARCH binary (BKO_ARCH=$BKO_ARCH)"
 }
 check_bin_files
 [[ ! -f $SLIM/rootfs/usr/bin/dash || $(elf_machine "$SLIM/rootfs/usr/bin/dash") == "$ELF_MACHINE" ]] ||
@@ -292,20 +290,15 @@ uri_host() { local h=${1#*://}; echo "${h%%/*}"; }
 in_root() { chroot "$root" "$@"; }
 
 # --- What a full build and a refresh share -------------------------------------------
-# install_bins DIR: the three binaries into DIR/usr/local/bin, as root, mode 755,
-# and bko-rescue when there is one; without one, a bko-rescue already in DIR
-# (a refreshed parent's) is removed, as a full build would have none.
+# install_bins DIR: the four binaries into DIR/usr/local/bin, as root, mode 755
+# (bko-rescue new to a refreshed parent that had none gets the same).
 install_bins() {
     local a
     for a in "${ARCHIVERS[@]}"; do
         install -D -o root -g root -m 755 "$BKO_BIN/$BIN_OS/$a" "$1/usr/local/bin/$a"
     done
     install -D -o root -g root -m 755 "$BKO_HOLT_BIN/$BIN_OS/bko-holt" "$1/usr/local/bin/bko-holt"
-    if [[ $RESCUE == yes ]]; then
-        install -D -o root -g root -m 755 "$BKO_RESCUE_BIN/$BIN_OS/bko-rescue" "$1/usr/local/bin/bko-rescue"
-    else
-        rm -f "$1/usr/local/bin/bko-rescue"
-    fi
+    install -D -o root -g root -m 755 "$BKO_RESCUE_BIN/$BIN_OS/bko-rescue" "$1/usr/local/bin/bko-rescue"
 }
 # Run in the image's root: a binary that needs the build host's libraries
 # (not static after all) fails here, not on a stick.
@@ -316,13 +309,10 @@ check_bins_run() {
         die "rustic-bko isn't BackOtter's rustic: $rustic_v"
     holt_v=$(in_root bko-holt --version) && [[ $holt_v == "bko-holt "[0-9]* ]] ||
         die "bko-holt --version says: $holt_v"
-    rescue_v="(no bko-rescue: optional until RT13)"
-    if [[ $RESCUE == yes ]]; then
-        rescue_v=$(in_root bko-rescue --version) && [[ $rescue_v == "bko-rescue "[0-9]* ]] ||
-            die "bko-rescue --version says: $rescue_v"
-    fi
+    rescue_v=$(in_root bko-rescue --version) && [[ $rescue_v == "bko-rescue "[0-9]* ]] ||
+        die "bko-rescue --version says: $rescue_v"
     log ""
-    log "== Archivers, and bko-holt"
+    log "== Archivers, bko-holt and bko-rescue"
     log "  $restic_v"
     log "  $rustic_v"
     log "  $holt_v"

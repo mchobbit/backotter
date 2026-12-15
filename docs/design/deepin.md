@@ -811,3 +811,11 @@ stage, or after it. Without the stage, load's generic path finds Roota's raw
 13. x13: a real cycle. **Erasing it needs the user's OK**, as does the A100.
 14. The user approves the restore's output on the fsmeta/judge comparison.
     The HoltTest guest is added on the main machine, not from this branch.
+
+The user approved that run's restore comparison on 2026-12-15, the 78023
+hardlinked ostree symlinks restored as separate symlinks included. The gate
+(docs/os-branches.md) names an A100 run for its real-hardware step; deepin's
+BackShot1 PASS was on x13 ("The run on x13"), and its bs1-all row is in
+rows.json (`lib-deepin-x13`).
+The user ruled on 2026-12-15 that the x13 run counts in place of the A100 run:
+deepin has passed the gate and is supported.

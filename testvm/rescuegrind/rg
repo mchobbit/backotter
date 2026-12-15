@@ -34,7 +34,8 @@ FARM_CLAIM_OWNER; the -wt copy or synced tree T, default ~/backotter-work):
     ~/backotter-work/rg-L/images/P/     the grind set (BKO_IMG_DIR); a real directory
     ~/backotter-work/rg-L/holt-bin/     the head's bko-holt (img-refresh-holt.sh, from
                                         HoltTest2's per-code build)
-    ~/backotter-work/rg-L/rescue-bin/   bko-rescue (img-refresh-rescue.sh), or empty
+    ~/backotter-work/rg-L/rescue-bin/   bko-rescue (img-refresh-rescue.sh; every image
+                                        needs it: empty, img-one.sh builds nothing)
     ~/backotter-work/rg-L/{bko-bin,vms,server,img-media} -> ~/backotter-work/...
                                         links to the read-only inputs img-one.sh reads
     ~/backotter-work/rg-L/out/builds.jsonl   one line per grind build
@@ -752,8 +753,8 @@ def world_init(w, commit=None, code=None, holt_src="auto", rescue_build=None, dr
                      RESCUE_BIN=w.rescue_bin)
             rc = run_cmd([os.path.join(w.stick, "img-refresh-rescue.sh"), commit] + list(PLATS), e, dry, out) or rc
         else:
-            out(f"rescue-bin: none ({w.rescue_bin} stays empty; the images go without bko-rescue, optional until "
-                f"RT13): --rescue-build DIR fills it")
+            out(f"rescue-bin: none ({w.rescue_bin} stays empty, and img-one.sh refuses to build an image without "
+                f"bko-rescue, which every image carries): --rescue-build DIR fills it")
     elif rescue_build:
         raise Refused("--rescue-build goes with --commit (the commit it was built from)")
     if not dry:

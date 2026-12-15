@@ -311,8 +311,10 @@ for set in $sets; do
         if [[ $trc != 0 && $trc != 3 ]]; then
             log "$h $set: FAILED: can't read $t:$W/$set (exit $trc)"; failed+=" $set@$h"; continue
         fi
-        todo=$(comm -23 <(printf '%s\n' "$man" | LC_ALL=C sort) <(printf '%s\n' "$tman" | LC_ALL=C sort) | grep -v '^$')
-        extra=$(comm -13 <(printf '%s\n' "$man" | paths | LC_ALL=C sort -u) \
+        # comm in C's order too, as the lists are sorted: under the caller's locale
+        # (en_US.UTF-8: ./SHA256SUMS after ./dragonfly/) it called them unsorted.
+        todo=$(LC_ALL=C comm -23 <(printf '%s\n' "$man" | LC_ALL=C sort) <(printf '%s\n' "$tman" | LC_ALL=C sort) | grep -v '^$')
+        extra=$(LC_ALL=C comm -13 <(printf '%s\n' "$man" | paths | LC_ALL=C sort -u) \
             <(printf '%s\n' "$tman" | grep -v '^$' | paths | LC_ALL=C sort -u))
         nextra=$(printf '%s' "$extra" | grep -c . || true)
         xnote=""

@@ -4615,6 +4615,84 @@ fn close_without_a_root_mount() {
     assert!(!c.contains("umount --recursive /mnt/bko-target\n"), "{c}");
 }
 
+/// Close's other-namespaces script over a fake /proc, as on an ImgTest2
+/// ubuntu24+img close (2026-12-15): the first process found in udevd's
+/// namespace was a udev worker, gone before nsenter opened its
+/// namespace; the namespace must still be done, by the next process in
+/// it (udevd itself), or its copy of the target keeps the pool busy.
+/// Each namespace is still done once (udevadm, a second live process in
+/// udevd's, isn't entered again), and our own never (bash, in ours, has
+/// the target too).
+#[test]
+fn close_namespaces_survive_a_process_gone() {
+    use std::os::unix::fs::symlink;
+    let j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/uc24/src.json"
+    ))
+    .unwrap();
+    // (built, the target, the mount point under it the fake shows)
+    let cases = [
+        (built(&[]), "/mnt/bko-target", "/mnt/bko-target"),
+        (built_from(&j, &[]), "/mnt/bko-target", "/mnt/bko-target/run/mnt/data"),
+        (built(&["--target", "/mnt/bko.t"]), "/mnt/bko.t", "/mnt/bko.t"),
+    ];
+    let t = crate::testutil::TempDir::new("close-ns");
+    for (n, (b, target, m)) in cases.iter().enumerate() {
+        let close = b.stage(Stage::Close);
+        let script = &close
+            .iter()
+            .find(|c| c.argv.len() == 3 && c.argv[0] == "sh" && c.argv[2].contains("nsenter -t"))
+            .expect("the namespaces script")
+            .argv[2];
+        assert!(script.contains(target), "{script}");
+        for (i, sh) in shells().into_iter().enumerate() {
+            let d = t.path().join(format!("{n}-{i}"));
+            let proc_ = d.join("proc");
+            let log = d.join("log");
+            let mi = format!("22 1 0:40 / {m} rw,relatime shared:9 - zfs rpool/ROOT/ubuntu rw\n");
+            for (pid, ns, comm, info) in [
+                ("self", "mnt:[1]", "sh", "21 1 0:20 / / rw - ext4 /dev/vda1 rw\n".to_string()),
+                ("27677", "mnt:[2]", "(udev-worker)", mi.clone()),
+                ("464", "mnt:[3]", "systemd-resolve", mi.clone()),
+                ("468", "mnt:[2]", "systemd-udevd", mi.clone()),
+                ("500", "mnt:[1]", "bash", "21 1 0:20 / / rw - ext4 /dev/vda1 rw\n".to_string()),
+                ("510", "mnt:[2]", "udevadm", mi.clone()),
+                ("520", "mnt:[1]", "bash", mi.clone()),
+            ] {
+                let p = proc_.join(pid);
+                std::fs::create_dir_all(p.join("ns")).unwrap();
+                symlink(ns, p.join("ns/mnt")).unwrap();
+                std::fs::write(p.join("comm"), format!("{comm}\n")).unwrap();
+                std::fs::write(p.join("mountinfo"), info).unwrap();
+            }
+            // nsenter -t PID -m umount --recursive M: the worker is gone
+            // by the time nsenter opens its namespace.
+            let bin = fakes(
+                &d,
+                &[(
+                    "nsenter",
+                    format!(
+                        "if [ \"$2\" = 27677 ]; then rm -r {p}/27677; echo \"nsenter: cannot open /proc/$2/ns/mnt: No such file or directory\" >&2; exit 1; fi\necho \"$2 $6\" >> {l}",
+                        p = proc_.display(),
+                        l = log.display()
+                    ),
+                )],
+            );
+            let s = script.replace("/proc/", &format!("{}/", proc_.display()));
+            let o = run_script_in(&sh, &s, &bin, &d, &d.join("tmp"), None);
+            let done = std::fs::read_to_string(&log).unwrap_or_default();
+            assert_eq!(
+                done,
+                format!("464 {m}\n468 {m}\n"),
+                "{sh:?} {target}: {}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+        }
+    }
+}
+
 #[test]
 fn bios_grub_device_from_the_mbr() {
     // Mint leaves grub-pc/install_devices empty: the disk whose MBR holds

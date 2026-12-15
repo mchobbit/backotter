@@ -97,7 +97,15 @@
 # refresh script writes), by any path, test or not (exit 2).  Exit 3: built
 # and landed, but the header test failed.  HOLT_INFO's JSON adds "crate" and
 # "abi" (ok or FAIL).  --reserved's WEAR_TAG is rescue:RUN:build-PLATFORM.
+#
+# Its stdin is never read: /dev/null from the start.  vm_ssh is an ssh
+# without -n, so a guest command would otherwise take whatever the caller's
+# stdin holds; under `ssh HOST bash -s <<EOS` that is the rest of the
+# caller's script (2026-12-15, the first bko-rescue round: the seven builds
+# ran and the img-refresh-rescue.sh after them never did, the ssh exit 0).
+# What a guest is meant to read goes to it by a pipe or a file, as below.
 set -euo pipefail
+exec </dev/null
 
 WORK=/home/m/backotter-work
 HERE=$(dirname "$(realpath "$0")")

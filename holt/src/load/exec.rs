@@ -3272,18 +3272,27 @@ mod tests {
                 .map(str::to_string)
                 .collect::<Vec<_>>()
         };
-        // Without --erase the old XFS was taken for format's; now the
-        // disk, which carries the layout's UUID with no record, needs
-        // --erase (the erase gate, in text mode since audit mut-1).
+        // Without --erase, as before: the old XFS is taken for format's.
+        // Nothing would be wiped, so text mode's erase gate (audit mut-1)
+        // doesn't refuse it: it is how a resume after a reboot looks.
+        assert_eq!(
+            heads(&["--map", "vdx=vdb", "--through", "format"]),
+            vec![
+                "# ---- partition: nothing to do already",
+                "# ---- assemble: nothing to do already",
+                "# ---- format: done already"
+            ]
+        );
+        // --only format would make it anew over what may be the old
+        // system: that needs --erase.
         let (code, out, err) = run(
             &l,
-            &opts_of(&["--map", "vdx=vdb", "--through", "format"]),
+            &opts_of(&["--map", "vdx=vdb", "--only", "format"]),
             &s,
-            &stages,
+            &[Stage::Format],
         );
         assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}{err}");
         assert!(err.contains("give --erase /dev/vdb to wipe it"), "{err}");
-        assert!(!out.contains("already"), "{out}");
         let erase = [
             "--map",
             "vdx=vdb",
@@ -6881,15 +6890,13 @@ mod tests {
         assert!(wrong.is_empty(), "nothing was restored: {wrong:#?}");
     }
 
-    /// Audit mut-10's text-mode run with no --erase at all, and mut-1's
-    /// gate: the source's own disk as found, unchanged (its table and
-    /// filesystems the layout's, the old system's /etc), `--through close
-    /// --commit` in text mode.  It used to skip partition, format and
-    /// restore as done and end 0 with nothing restored; now it is refused
-    /// before any command runs.  With this session's partition record for
-    /// the disk the gate lets it through.
+    /// Audit mut-1's gate in text mode, on the source's own disk as found,
+    /// unchanged (its table and filesystems the layout's, the old system's
+    /// /etc): a run that would wipe it, `--only partition --commit` with no
+    /// --erase, is refused before any command runs.  With this session's
+    /// partition record for the disk the gate lets it through.
     #[test]
-    fn through_close_onto_the_own_disk_without_erase_is_refused_in_text_mode() {
+    fn only_partition_onto_the_own_disk_without_erase_is_refused_in_text_mode() {
         use crate::load::layout::sample;
         let l = Layout::from_json(crate::json::parse(&sample::bios_mbr()).unwrap()).unwrap();
         let (t, s) = blank_rescue("load-exec-own-disk-no-erase", 33_554_432);
@@ -6917,8 +6924,8 @@ mod tests {
             "/srv/r",
             "--password-file",
             "/k/pw",
-            "--through",
-            "close",
+            "--only",
+            "partition",
             "--commit",
         ]);
         let ran = RefCell::new(Vec::new());
@@ -6934,7 +6941,6 @@ mod tests {
             "{err}"
         );
         assert!(ran.borrow().is_empty(), "{:?}", ran.borrow());
-        assert!(!out.contains("already"), "{out}");
         // This session's record: load wrote that table, so no gate.
         let m = crate::load::target::prepare(&l, &o, &s).mapping;
         let (path, text) = &m.records[0];
@@ -6945,6 +6951,120 @@ mod tests {
             "{:?}",
             p.problems
         );
+    }
+
+    /// The VM re-check of audit mut-1's text-mode gate (recheck-erase.md,
+    /// R1, R3 and the loader repair): a rescue reboot forgets this
+    /// session's partition records, and text mode's `--only open` adopts
+    /// no disk it can't tell from the source's own, so the gate refused
+    /// every later stage of a legitimate resume ("give --erase") and
+    /// `--only close` could never end 0.  The restore's disks hold the
+    /// layout's table and filesystems: `--only mount`, `restore`, `boot`,
+    /// `close`, an `--only open` then `--only boot` repair, and `--through
+    /// close` wipe nothing and go on without --erase, as before the gate.
+    /// A stage that would make something anew there (`--only partition`,
+    /// `--only format`) still needs --erase.  On a disk with no serial or
+    /// WWID on either side (virtio), after `--through format` (R3); on the
+    /// source's own disk (its WWID the dump's), after `--through format`
+    /// (R1) and after a finished restore (the repair).
+    #[test]
+    fn a_text_resume_after_a_reboot_needs_no_erase() {
+        use crate::load::codes::ProblemCode;
+        use crate::load::layout::sample;
+        use crate::load::target::{self, NotResumable};
+        let wwid = r#""model": null, "serial": null, "wwid": "naa.5000c500a1b2c3d4","#;
+        for (own, restored) in [(false, false), (true, false), (true, true)] {
+            let j = if own {
+                sample::bios_mbr().replacen(r#""model": null, "serial": null, "wwid": null,"#, wwid, 1)
+            } else {
+                sample::bios_mbr()
+            };
+            let l = Layout::from_json(crate::json::parse(&j).unwrap()).unwrap();
+            let (t, s) = blank_rescue("load-exec-resume-no-erase", 33_554_432);
+            if own {
+                t.file("/sys/block/vdb/device/wwid", "naa.5000c500a1b2c3d4\n");
+            }
+            t.file(
+                "/dev/vdb",
+                own_mbr(&[
+                    (0, 2048, 1_953_792),
+                    (1, 1_955_840, 3_905_536),
+                    (2, 5_861_376, 27_693_056),
+                ]),
+            );
+            for (tool, dev) in [
+                ("mke2fs", "/dev/vdb1"),
+                ("mkswap", "/dev/vdb2"),
+                ("mkfs.btrfs", "/dev/vdb3"),
+            ] {
+                mkfs_leaves(&t, &l, &Cmd::new(&[tool, dev]));
+            }
+            if restored {
+                t.file("/mnt/bko-target/etc/fstab", "")
+                    .file("/mnt/bko-target/etc/os-release", "ID=debian\n");
+            }
+            let case = format!("own {own}, restored {restored}");
+            let a = |extra: &[&str]| {
+                let mut v = vec![
+                    "--map",
+                    "vda=vdb",
+                    "--repo",
+                    "/srv/r",
+                    "--password-file",
+                    "/k/pw",
+                ];
+                v.extend_from_slice(extra);
+                opts_of(&v)
+            };
+            // What the VM saw: no record, and not a disk open adopts.
+            let p = target::prepare(&l, &a(&[]), &s);
+            let tgt = p.system.disk("vdb").unwrap();
+            let src = l.disk("vda").unwrap();
+            assert!(!target::load_wrote(&l, src, tgt, &s), "{case}");
+            let why = if own {
+                NotResumable::SameIdentity
+            } else {
+                NotResumable::UnknownIdentity
+            };
+            assert_eq!(target::resumable(&l, src, tgt), Err(why), "{case}");
+            let gated = |extra: &[&str]| {
+                plan::check(&l, &a(extra), &s)
+                    .problems
+                    .iter()
+                    .any(|x| x.code == ProblemCode::EraseRequired)
+            };
+            for stage in ["mount", "restore", "boot", "close"] {
+                assert!(!gated(&["--only", stage]), "{case}: --only {stage}");
+            }
+            assert!(!gated(&["--through", "close"]), "{case}: --through close");
+            assert!(!gated(&[]), "{case}: the plan");
+            for stage in ["partition", "format"] {
+                assert!(gated(&["--only", stage]), "{case}: --only {stage}");
+            }
+            // The runs themselves: none refused, nothing wiped or made.
+            let ran = RefCell::new(Vec::new());
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                ran.borrow_mut().push(c.argv.join(" "));
+                Ok(Vec::new())
+            };
+            for stage in ["open", "mount", "boot", "close"] {
+                let o = a(&["--only", stage, "--commit"]);
+                let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
+                assert_ne!(code, EXIT_PLAN_PROBLEMS, "{case}: --only {stage}: {out}{err}");
+                assert!(!err.contains("--erase"), "{case}: --only {stage}: {err}");
+            }
+            let made: Vec<String> = ran
+                .borrow()
+                .iter()
+                .filter(|c| {
+                    ["wipefs", "sfdisk", "mke2fs", "mkswap", "mkfs"]
+                        .iter()
+                        .any(|w| c.starts_with(w))
+                })
+                .cloned()
+                .collect();
+            assert!(made.is_empty(), "{case}: {made:?}");
+        }
     }
 
     /// Audit mut-1, the multi-disk way in: nothing changed on the target of

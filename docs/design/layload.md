@@ -996,18 +996,21 @@ The tool erases disks.  So:
    `--erase`, `--through` skips no stage after it as done (a stage the
    layout needs nothing from is still skipped): before the wipe (and in a
    dry run), status would read the old system's filesystems, `/etc/fstab`
-   and `/etc/os-release` as done.  Without `--erase`, such a target with
-   no record is refused (`erase_required`, the gate holt-json.md's J19
-   describes, in text mode too since audit mut-1): taken as found, it was
-   wiped whenever the partition stage ran, or `--through` skipped every
-   stage up to `boot` over the old system and restored nothing.  Load's
+   and `/etc/os-release` as done.  Without `--erase`, a run that would
+   wipe such a target with no record, or make something anew on it (the
+   partition stage, or assemble's or format's creating commands, runs) is
+   refused (`erase_required`, the gate holt-json.md's J19 describes, in
+   text mode too since audit mut-1): taken as found, it was wiped whenever
+   the partition stage ran.  A run that wipes nothing (later stages, as a
+   resume after a reboot runs them) takes it as found, as before.  Load's
    own is anything in the disk's stack mounted under `--target`, or a pool of the layout's imported there, from an
    earlier partial run: never let go of; when the partition stage won't
    run, nothing is refused either, and when it will (`--only partition`,
    say), the plan refuses a disk named with `--erase` that has it ("load's
    own is on it ... `--only close` first lets go of it"), rather than
    wipefs failing on it.  Without `--erase` such a target is taken as it
-   is when it has a record, and refused without one.  `plan` works the
+   is when it has a record or the run wipes nothing, and refused
+   otherwise.  `plan` works the
    chain out from `/sys/block/*/holders` and `slaves`, the mount table, the swaps, the PVs
    and `zpool status`, and prints each step; nothing runs without
    `--commit`.  The whole plan is refused, naming the device and the other

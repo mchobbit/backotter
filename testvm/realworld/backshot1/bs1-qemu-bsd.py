@@ -210,8 +210,7 @@ def churn(mf, old, new):
     FREEBSD_EXPECTED or "remade:" one of FREEBSD_REMADE (the mtime alone),
     "general" (the general lists: EXPECTED, ADDED), or "unexpected"."""
     out = {}
-    bsd = mf.FREEBSD_EXPECTED if mf.FREEBSD_SOURCE in old else []
-    remade = mf.FREEBSD_REMADE if bsd else []
+    bsd, remade = mf.freebsd_lists(old)
 
     def put(key, p):
         out.setdefault(key, []).append(p)
@@ -239,10 +238,12 @@ def churn(mf, old, new):
 
 
 def churn_lines(seen, mf):
-    """The churn report: each FREEBSD_EXPECTED pattern with how many
+    """The churn report: each FREEBSD_EXPECTED pattern (the boot-pool
+    layout's FREEBSD_BOOTPOOL_EXPECTED too) with how many
     paths it took in how many verifies, those it never took, and the rest."""
     lines = []
-    for pat in list(mf.FREEBSD_EXPECTED) + [f"remade:{p}" for p in mf.FREEBSD_REMADE] + ["general", "unexpected"]:
+    for pat in (list(mf.FREEBSD_EXPECTED) + list(mf.FREEBSD_BOOTPOOL_EXPECTED) + [f"remade:{p}" for p in mf.FREEBSD_REMADE]
+                + ["general", "unexpected"]):
         hits = seen.get(pat, [])
         paths = sorted({p for _, ps in hits for p in ps})
         n = sum(1 for _, ps in hits if ps)

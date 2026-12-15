@@ -138,6 +138,24 @@ class Churn(unittest.TestCase):
         self.assertEqual(got.get("unexpected"), ["etc/rc.conf"])
         self.assertNotIn("usr/bin/true", sum(got.values(), []))
 
+    def test_the_boot_pool_layout(self):
+        # F11's first round: the kernel and /boot's files under bootpool/,
+        # the GELI metadata backup written again by load.
+        k = MF.FREEBSD_BOOTPOOL + MF.FREEBSD_SOURCE
+        old = {k: row(), "bootpool/boot/entropy": row(digest="1"), "bootpool/boot/nda0p4.eli": row(digest="1"),
+               "bootpool/boot/zfs/zpool.cache": row(digest="1"), "bootpool/boot/loader.conf": row(digest="1"),
+               "var/run/dmesg.boot": row(digest="1")}
+        new = {p: row(digest="2") for p in old}
+        new[k] = row()
+        got = Q.churn(MF, old, new)
+        self.assertEqual(got.get("bootpool/boot/entropy"), ["bootpool/boot/entropy"])
+        self.assertEqual(got.get("bootpool/boot/*.eli"), ["bootpool/boot/nda0p4.eli"])
+        self.assertEqual(got.get("bootpool/boot/zfs/zpool.cache"), ["bootpool/boot/zfs/zpool.cache"])
+        self.assertEqual(got.get("var/run/*"), ["var/run/dmesg.boot"])
+        self.assertEqual(got.get("unexpected"), ["bootpool/boot/loader.conf"])
+        pats = [ln.split("\t")[0] for ln in Q.churn_lines({}, MF)]
+        self.assertIn("bootpool/boot/*.eli", pats)
+
     def test_not_freebsd_no_bsd_list(self):
         old = {"boot/entropy": row(digest="1")}
         new = {"boot/entropy": row(digest="2")}

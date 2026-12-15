@@ -281,6 +281,66 @@ pub fn for_each_device_mut(v: &mut Value, mut f: impl FnMut(&mut Value)) {
     }
 }
 
+/// A dump from before `r2stacks-1`'s fix may give an LVM physical volume on
+/// an md array with metadata 1.0 or 0.90 (whose data starts at its members'
+/// start) as one of the array's members: LVM refuses an md member, so the
+/// array is the PV.  Each such `device` becomes the array that has it as a
+/// member and shows the same PV's label itself.
+fn pv_on_md_member(v: &mut Value) {
+    // (member, array, the PV id the array shows)
+    let mut array_of: Vec<(String, String, String)> = Vec::new();
+    for a in v
+        .at(&["storage", "md_arrays"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let (Some(name), Some(pv)) = (s(a, "name"), a.get("content")) else {
+            continue;
+        };
+        let Some(id) = s(pv, "uuid").filter(|_| s(pv, "type").as_deref() == Some("LVM2_member"))
+        else {
+            continue;
+        };
+        for m in a
+            .at(&["md", "members"])
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(dev) = s(m, "device") {
+                array_of.push((dev, name.clone(), id.clone()));
+            }
+        }
+    }
+    if array_of.is_empty() {
+        return;
+    }
+    for vg in v
+        .at_mut(&["storage", "lvm", "volume_groups"])
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        for pv in vg
+            .get_mut("physical_volumes")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let (Some(dev), Some(id)) = (s(pv, "device"), s(pv, "id")) else {
+                continue;
+            };
+            let Some((_, md, _)) = array_of.iter().find(|(m, _, i)| *m == dev && *i == id) else {
+                continue;
+            };
+            if let Some(d) = pv.get_mut("device") {
+                *d = Value::from(md.clone());
+            }
+        }
+    }
+}
+
 impl Layout {
     /// Checks the document is a dump `load` can read, and reads its disks.
     pub fn from_json(v: Value) -> Result<Self, String> {
@@ -385,6 +445,8 @@ impl Layout {
                 content,
             });
         }
+        let mut v = v;
+        pv_on_md_member(&mut v);
         Ok(Self { v, disks })
     }
 

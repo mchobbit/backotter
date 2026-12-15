@@ -1,0 +1,270 @@
+// ---- audit 2026-12-14, group "md-probe": the setups next to its fixes ----
+//
+// probe-1, probe-2 and probe-3 (scenarios/audit_probe.rs) on the same
+// Debian 13 BIOS machine: what each fix must leave as it was.
+
+use super::audit_probe::{SECTORS, START, ext4, machine, mbr_disk, planned, uuid};
+use super::{MIB, put, run};
+use crate::json::Value;
+use crate::load::codes::ProblemCode;
+use crate::load::commands::Built;
+use crate::load::{Stage, layout::Layout};
+use crate::probe::md;
+use crate::sys::FakeRunner;
+
+fn lines(b: &Built, stage: Stage) -> String {
+    b.stage(stage).iter().map(|c| c.shell() + "\n").collect()
+}
+
+/// The disk entry NAME of dump V, to change.
+fn disk_mut<'a>(v: &'a mut Value, name: &str) -> &'a mut Value {
+    v.at_mut(&["storage", "disks"])
+        .and_then(Value::as_array_mut)
+        .unwrap()
+        .iter_mut()
+        .find(|d| d.get("name").and_then(Value::as_str) == Some(name))
+        .unwrap_or_else(|| panic!("no disk {name}"))
+}
+
+/// probe-1's machine: sdb's partition 1 at /srv, the whole of sdb once
+/// formatted "OLDWHOLE" (STALE).
+fn stale_whole(stale: bool) -> Value {
+    let fstab = format!("UUID={} /srv ext4 defaults 0 2\n", uuid(0x33));
+    let t = machine(
+        "audit-mdp-stale",
+        &fstab,
+        "23 22 8:17 / /srv rw - ext4 /dev/sdb1 rw\n",
+    );
+    let mut img = mbr_disk(&ext4(0x33, "part"));
+    if stale {
+        img[1024..2048].copy_from_slice(&ext4(0x22, "OLDWHOLE")[1024..2048]);
+    }
+    t.disk("sdb", "8:16", &img, 512)
+        .partition("sdb", "sdb1", "8:17", 1, START, SECTORS, &img);
+    run(&t, true, FakeRunner::default())
+}
+
+/// Whether the plan makes a filesystem on the whole of sdb's target, sdr.
+fn whole_mkfs(b: &Built) -> bool {
+    b.stage(Stage::Format).iter().any(|c| {
+        c.argv.iter().any(|a| a.starts_with("mk")) && c.argv.iter().any(|a| a == "/dev/sdr")
+    })
+}
+
+/// The leftover is said, and the partition is still made.
+#[test]
+fn probe_1_the_leftover_is_noted() {
+    let b = planned(&stale_whole(true));
+    assert!(!whole_mkfs(&b));
+    assert!(lines(&b, Stage::Format).contains("/dev/sdr1"));
+    assert!(
+        b.notes.iter().any(|n| n
+            .starts_with("sdb: the ext4 \"OLDWHOLE\" signature on the whole disk is a leftover")),
+        "{:?}",
+        b.notes
+    );
+    // No note with no leftover.
+    let b = planned(&stale_whole(false));
+    assert!(
+        !b.notes.iter().any(|n| n.contains("leftover")),
+        "{:?}",
+        b.notes
+    );
+}
+
+/// What the dump says the whole disk is used for keeps its content made, as
+/// before; so does a disk whose table has no partitions (a FAT on the whole
+/// disk reads as one), and a GPT disk is never probed whole.
+#[test]
+fn probe_1_a_whole_disk_something_names_is_still_made() {
+    for (list, key) in [
+        ("mounts", "device"),
+        ("backup_sources", "device"),
+        ("fstab", "resolves_to"),
+    ] {
+        let mut v = stale_whole(true);
+        let entry = v
+            .at_mut(&["storage", list])
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .iter_mut()
+            .find(|e| {
+                e.get(key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|d| d == "sdb1")
+            })
+            .unwrap_or_else(|| panic!("no {list} entry for sdb1"));
+        *entry.get_mut(key).unwrap() = Value::from("sdb");
+        let b = planned(&v);
+        assert!(whole_mkfs(&b), "{list}: {}", lines(&b, Stage::Format));
+        assert!(!b.notes.iter().any(|n| n.contains("leftover")), "{list}");
+    }
+    // A table with no partitions.
+    let mut v = stale_whole(true);
+    if let Value::Obj(o) = disk_mut(&mut v, "sdb") {
+        for (k, x) in o.iter_mut() {
+            if k == "partitions" {
+                *x = Value::Arr(vec![]);
+            }
+        }
+    }
+    let l = Layout::from_json(v.clone()).unwrap();
+    assert!(l.disk("sdb").unwrap().parts.is_empty());
+    assert!(whole_mkfs(&planned(&v)));
+}
+
+/// probe-2's array, partitioned, with md0p1 at /data when MOUNTED, else
+/// in neither fstab nor the mounts.
+fn partitioned_md(mounted: bool) -> Value {
+    let (fstab, mounts) = if mounted {
+        (
+            "/dev/md0p1 /data ext4 defaults 0 2\n",
+            "23 22 259:0 / /data rw - ext4 /dev/md0p1 rw\n",
+        )
+    } else {
+        ("", "")
+    };
+    let t = machine("audit-mdp-md", fstab, mounts);
+    for (n, d, i) in [("sdb", "8:16", 0u16), ("sdc", "8:32", 1)] {
+        let m = md::sample::v1(73 * MIB, 4096, "deb13:0", 1, u32::from(i), i);
+        t.disk(n, d, &m, 512)
+            .file(&format!("/sys/block/{n}/holders/md0"), "");
+    }
+    let array = mbr_disk(&ext4(0x44, "data"));
+    t.disk("md0", "9:0", &array, 512)
+        .file("/sys/block/md0/slaves/sdb", "")
+        .file("/sys/block/md0/slaves/sdc", "")
+        .file("/sys/block/md0/md/level", "raid1\n")
+        .file("/sys/block/md0/md/raid_disks", "2\n")
+        .file("/sys/block/md0/md/metadata_version", "1.2\n")
+        .file("/sys/block/md0/md/array_state", "clean\n")
+        .file("/sys/block/md0/md/dev-sdb/slot", "0\n")
+        .file("/sys/block/md0/md/dev-sdc/slot", "1\n")
+        .partition("md0", "md0p1", "259:0", 1, START, SECTORS, &array);
+    run(&t, true, FakeRunner::default())
+}
+
+/// The refusal names the partition and where it is mounted.
+#[test]
+fn probe_2_a_used_md_partition_is_refused_by_name() {
+    let b = planned(&partitioned_md(true));
+    assert!(
+        b.problems
+            .iter()
+            .any(|p| p.starts_with("md array md0 has a partition table")
+                && p.contains("md0p1 (ext4, /data)")),
+        "{:?}",
+        b.problems
+    );
+}
+
+/// A partition of the array that nothing uses isn't in the backup: the
+/// restore goes on as before, and a note says it won't come back.
+#[test]
+fn probe_2_an_unused_md_partition_is_a_note() {
+    let v = partitioned_md(false);
+    let b = planned(&v);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(
+        b.notes
+            .iter()
+            .any(|n| n.starts_with("md array md0 has a partition table")
+                && n.contains("md0p1 (ext4)")),
+        "{:?}",
+        b.notes
+    );
+    assert!(lines(&b, Stage::Assemble).contains("mdadm --create"));
+}
+
+/// probe-3's ReiserFS on the whole of sdb at /data: fstab's OPTIONS, and
+/// whether it is MOUNTED; SECTOR0 written over its first sector.
+fn whole_reiserfs(options: &str, mounted: bool, sector0: Option<&[u8]>) -> Value {
+    let t = machine(
+        "audit-mdp-whole",
+        &format!("/dev/sdb /data reiserfs {options} 0 2\n"),
+        if mounted {
+            "23 22 8:16 / /data rw - reiserfs /dev/sdb rw\n"
+        } else {
+            ""
+        },
+    );
+    let mut img = vec![0u8; MIB];
+    img[65536 + 52..65536 + 61].copy_from_slice(b"ReIsEr2Fs");
+    if let Some(b) = sector0 {
+        put(&mut img, 0, b);
+    }
+    t.disk("sdb", "8:16", &img, 512);
+    run(&t, true, FakeRunner::default())
+}
+
+fn refused(b: &Built) -> bool {
+    b.coded_problems()
+        .0
+        .iter()
+        .any(|p| p.code == ProblemCode::FsUnrecognised)
+}
+
+/// A loader's code in the whole disk's first sector (it ends in 55AA, so it
+/// reads as an MBR table with no partitions) doesn't hide it either.
+#[test]
+fn probe_3_a_whole_disk_with_code_in_sector_0_is_refused() {
+    let mut s0 = vec![0u8; 512];
+    s0[..440].copy_from_slice(&crate::bootcode::samples::grub2_boot_img(1)[..440]);
+    s0[510] = 0x55;
+    s0[511] = 0xaa;
+    let v = whole_reiserfs("defaults", true, Some(&s0));
+    let d = v
+        .at(&["storage", "disks"])
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .find(|d| d.get("name").and_then(Value::as_str) == Some("sdb"))
+        .unwrap();
+    assert!(
+        d.get("partition_table").is_some_and(|t| !t.is_null()),
+        "{}",
+        d.compact()
+    );
+    assert!(refused(&planned(&v)));
+}
+
+/// A nofail line for a whole disk nothing mounted (a removable drive): boot
+/// goes on without it, so it isn't named, as a noauto one isn't.  Mounted,
+/// it is.
+#[test]
+fn probe_3_a_nofail_whole_disk_is_named_only_when_mounted() {
+    let v = whole_reiserfs("defaults,nofail", false, None);
+    let b = planned(&v);
+    assert!(!refused(&b), "{:?}", b.problems);
+    assert!(
+        !v.get("warnings")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|w| w.as_str().is_some_and(|w| w.starts_with("sdb: "))),
+        "{:?}",
+        v.get("warnings").map(Value::compact)
+    );
+    assert!(refused(&planned(&whole_reiserfs(
+        "defaults,nofail",
+        true,
+        None
+    ))));
+    // Not mounted, with no nofail: its fstab line would fail at boot.
+    assert!(refused(&planned(&whole_reiserfs("defaults", false, None))));
+}
+
+/// The dump reads no filesystem on a whole GPT disk, so one with no
+/// partitions isn't said to have nothing recognised: it stays as it was.
+#[test]
+fn probe_3_a_whole_gpt_disk_is_left_as_it_was() {
+    let mut v = whole_reiserfs("defaults", true, None);
+    if let Value::Obj(o) = disk_mut(&mut v, "sdb") {
+        o.retain(|(k, _)| k != "partition_table");
+        o.push((
+            "partition_table".into(),
+            crate::json::parse(r#"{"type": "gpt"}"#).unwrap(),
+        ));
+    }
+    assert!(!refused(&planned(&v)));
+}

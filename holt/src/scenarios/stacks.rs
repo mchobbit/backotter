@@ -244,67 +244,95 @@ fn md_create(b: &Built) -> &Cmd {
 /// Metadata 1.2 is the control.
 #[test]
 fn r2stacks_1_pv_on_md_1_0_or_0_90_is_the_array() {
-    let pv = lvm::sample::pv(512, 1 << 20);
     let mut wrong = Vec::new();
     for meta in ["1.2", "1.0", "0.90"] {
-        let t = base();
-        add_md0(&t, meta, &["sdb", "sdc"], &pv);
-        t.disk("dm-0", "253:0", &data_ext4(), 512)
-            .file("/sys/block/dm-0/dm/name", "vg0-root\n")
-            .file(
-                "/sys/block/dm-0/dm/uuid",
-                "LVM-Yb3kFa0Pz1AbCdEfGhIjKlMnOpQrStUvr00t00aaaabbbbccccddddeeeeffffff\n",
-            )
-            .file("/sys/block/dm-0/slaves/md0", "")
-            .file("/sys/block/md0/holders/dm-0", "")
-            .symlink("/dev/mapper/vg0-root", "../dm-0")
-            .disk("dm-1", "253:1", &misc::sample::swap(1024, ""), 512)
-            .file("/sys/block/dm-1/dm/name", "vg0-swap_1\n")
-            .file(
-                "/sys/block/dm-1/dm/uuid",
-                "LVM-Yb3kFa0Pz1AbCdEfGhIjKlMnOpQrStUvsw4p00aaaabbbbccccddddeeeeffffff\n",
-            )
-            .file("/sys/block/dm-1/slaves/md0", "")
-            .file("/sys/block/md0/holders/dm-1", "")
-            .symlink("/dev/mapper/vg0-swap_1", "../dm-1");
-        also(
-            &t,
-            "28 26 253:0 / /srv rw,relatime shared:3 - ext4 /dev/mapper/vg0-root rw\n",
-            "/dev/mapper/vg0-root /srv ext4 defaults 0 2\n/dev/mapper/vg0-swap_1 none swap sw 0 0\n",
-        );
-        let v = run(&t, true, FakeRunner::default());
+        let v = pv_on_md0(meta);
         // The members really do show what they're meant to.
         for part in ["sdb1", "sdc1"] {
             assert_eq!(content_type(&v, part), "linux_raid_member", "{meta}");
         }
-        let recorded = s(
-            &v,
-            &[
-                "storage",
-                "lvm",
-                "volume_groups",
-                "0",
-                "physical_volumes",
-                "0",
-                "device",
-            ],
-        );
-        let b = plan(
-            &v,
-            &[("nvme1n1", "nvme9n1"), ("sdb", "sdx"), ("sdc", "sdy")],
-        );
-        let array = md_create(&b).argv[2].clone();
-        let pvcreate: Vec<&str> = cmds(&b, Stage::Assemble, "pvcreate")
-            .filter_map(|c| c.argv.last().map(String::as_str))
-            .collect();
-        if pvcreate != [array.as_str()] {
+        let recorded = s(&v, PV_DEVICE);
+        if let Some(w) = pvcreate_wrong(&v) {
             wrong.push(format!(
-                "metadata {meta}: the dump's PV is on {recorded}; mdadm creates {array}, then pvcreate runs on {pvcreate:?} (problems {:?})",
-                b.problems
+                "metadata {meta}: the dump's PV is on {recorded}; {w}"
             ));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Where the dump records the first PV's device.
+const PV_DEVICE: &[&str] = &[
+    "storage",
+    "lvm",
+    "volume_groups",
+    "0",
+    "physical_volumes",
+    "0",
+    "device",
+];
+
+/// The dump of `base` with VG vg0 (/srv and swap) on md0, a RAID1 of
+/// metadata META over sdb1 and sdc1.
+fn pv_on_md0(meta: &str) -> Value {
+    let pv = lvm::sample::pv(512, 1 << 20);
+    let t = base();
+    add_md0(&t, meta, &["sdb", "sdc"], &pv);
+    t.disk("dm-0", "253:0", &data_ext4(), 512)
+        .file("/sys/block/dm-0/dm/name", "vg0-root\n")
+        .file(
+            "/sys/block/dm-0/dm/uuid",
+            "LVM-Yb3kFa0Pz1AbCdEfGhIjKlMnOpQrStUvr00t00aaaabbbbccccddddeeeeffffff\n",
+        )
+        .file("/sys/block/dm-0/slaves/md0", "")
+        .file("/sys/block/md0/holders/dm-0", "")
+        .symlink("/dev/mapper/vg0-root", "../dm-0")
+        .disk("dm-1", "253:1", &misc::sample::swap(1024, ""), 512)
+        .file("/sys/block/dm-1/dm/name", "vg0-swap_1\n")
+        .file(
+            "/sys/block/dm-1/dm/uuid",
+            "LVM-Yb3kFa0Pz1AbCdEfGhIjKlMnOpQrStUvsw4p00aaaabbbbccccddddeeeeffffff\n",
+        )
+        .file("/sys/block/dm-1/slaves/md0", "")
+        .file("/sys/block/md0/holders/dm-1", "")
+        .symlink("/dev/mapper/vg0-swap_1", "../dm-1");
+    also(
+        &t,
+        "28 26 253:0 / /srv rw,relatime shared:3 - ext4 /dev/mapper/vg0-root rw\n",
+        "/dev/mapper/vg0-root /srv ext4 defaults 0 2\n/dev/mapper/vg0-swap_1 none swap sw 0 0\n",
+    );
+    run(&t, true, FakeRunner::default())
+}
+
+/// What is wrong with the plan of V's pvcreate: None when it runs on the
+/// array mdadm creates, and on nothing else.
+fn pvcreate_wrong(v: &Value) -> Option<String> {
+    let b = plan(v, &[("nvme1n1", "nvme9n1"), ("sdb", "sdx"), ("sdc", "sdy")]);
+    let array = md_create(&b).argv[2].clone();
+    let pvcreate: Vec<&str> = cmds(&b, Stage::Assemble, "pvcreate")
+        .filter_map(|c| c.argv.last().map(String::as_str))
+        .collect();
+    (pvcreate != [array.as_str()]).then(|| {
+        format!(
+            "mdadm creates {array}, then pvcreate runs on {pvcreate:?} (problems {:?})",
+            b.problems
+        )
+    })
+}
+
+/// A dump made before the fix gives the PV as a member of the array (the
+/// last one the scan saw): load takes the array for it, so that dump can
+/// be restored as it is.
+#[test]
+fn r2stacks_1_a_dump_naming_a_member_as_the_pv_is_restored_onto_the_array() {
+    for member in ["sdb1", "sdc1"] {
+        let mut v = pv_on_md0("1.0");
+        assert_eq!(s(&v, PV_DEVICE), "md0");
+        *v.at_mut(PV_DEVICE).unwrap() = Value::from(member);
+        assert_eq!(pvcreate_wrong(&v), None, "{member}");
+        let l = Layout::from_json(v).unwrap();
+        assert_eq!(l.str_at(PV_DEVICE), Some("md0"));
+    }
 }
 
 // r2stacks-2
@@ -575,5 +603,53 @@ fn r2stacks_5_md_array_of_one_disk_is_created_with_force() {
         "`{}`\nmdadm: {mdadm:?}\nplan problems {:?}",
         create.argv.join(" "),
         b.problems
+    );
+}
+
+/// Only an array of one device gets --force: mdadm's other checks (a
+/// RAID5 made degraded, devices in use) stay on for every other array.
+#[test]
+fn r2stacks_5_an_array_of_two_disks_is_created_without_force() {
+    let t = base();
+    add_md0(&t, "1.2", &["sdb", "sdc"], &data_ext4());
+    also(
+        &t,
+        "28 26 9:0 / /srv rw,relatime shared:3 - ext4 /dev/md0 rw\n",
+        &format!("UUID={DATA_UUID} /srv ext4 defaults 0 2\n"),
+    );
+    let v = run(&t, true, FakeRunner::default());
+    let b = plan(
+        &v,
+        &[("nvme1n1", "nvme9n1"), ("sdb", "sdx"), ("sdc", "sdy")],
+    );
+    let create = md_create(&b);
+    assert!(
+        create.argv.iter().any(|a| a == "--raid-devices=2")
+            && !create.argv.iter().any(|a| a == "--force"),
+        "{:?}",
+        create.argv
+    );
+}
+
+/// mdadm reads --force only before the number of devices ("specify --force
+/// before setting the number of drives").
+#[test]
+fn r2stacks_5_force_comes_before_the_number_of_devices() {
+    let t = base();
+    add_md0(&t, "1.0", &["sdb"], &data_ext4());
+    also(
+        &t,
+        "28 26 9:0 / /srv rw,relatime shared:3 - ext4 /dev/md0 rw\n",
+        &format!("UUID={DATA_UUID} /srv ext4 defaults 0 2\n"),
+    );
+    let v = run(&t, true, FakeRunner::default());
+    let b = plan(&v, &[("nvme1n1", "nvme9n1"), ("sdb", "sdz")]);
+    let a = &md_create(&b).argv;
+    let at = |w: &str| a.iter().position(|x| x == w);
+    assert!(
+        at("--force")
+            .zip(at("--raid-devices=1"))
+            .is_some_and(|(f, n)| f < n),
+        "{a:?}"
     );
 }

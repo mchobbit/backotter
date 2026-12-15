@@ -11,7 +11,7 @@ use crate::osrel::OsRelease;
 use crate::parttable::{self, Table};
 use crate::probe::{self, Content};
 use crate::sys::Sys;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 mod btrfs;
@@ -1124,7 +1124,13 @@ fn lvm_json(ctx: &Ctx<'_>) -> Value {
     // Each VG from the PV with the newest metadata.
     let mut vgs: BTreeMap<String, (u64, Value)> = BTreeMap::new();
     let mut pv_dev: BTreeMap<String, String> = BTreeMap::new();
+    // The PVs recorded on a device that is no md member.  With md metadata
+    // 1.0 or 0.90 an array's data starts at its members' start, so each
+    // member shows the array's PV label too: the array is the PV
+    // (`r2stacks-1`), whichever order the scan gives.
+    let mut not_member: BTreeSet<String> = BTreeSet::new();
     for d in ctx.devs {
+        let member = d.contents.iter().any(|c| c.kind == "linux_raid_member");
         for c in &d.contents {
             if c.kind != "LVM2_member" {
                 continue;
@@ -1136,8 +1142,13 @@ fn lvm_json(ctx: &Ctx<'_>) -> Value {
                     .as_deref()
                     .is_some_and(|u| u.starts_with("LVM-") && u[4..].contains('-'));
             if let Some(u) = &c.uuid {
-                if !layer || !pv_dev.contains_key(u) {
+                if (!layer || !pv_dev.contains_key(u)) && !(member && not_member.contains(u)) {
                     pv_dev.insert(u.clone(), d.b.name.clone());
+                    if member {
+                        not_member.remove(u);
+                    } else {
+                        not_member.insert(u.clone());
+                    }
                 }
             }
             if let Some(vg) = &c.extra {

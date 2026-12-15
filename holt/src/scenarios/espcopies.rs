@@ -229,6 +229,128 @@ fn grub_never_installs_onto_a_tree_esp() {
     );
 }
 
+/// `with_copy`'s dump as `bko-stick-stacks heal` writes the DEGRADED layout
+/// of a backup whose /boot/efi was on a missing disk: fstab's line (by UUID,
+/// C92A-80C8, as Subiquity writes it) resolves to nothing, that ESP is gone,
+/// and the copy has UUID.
+fn stand_in(uuid: &str) -> Value {
+    let mut v = dump(&with_copy());
+    let esps = v.at_mut(&["boot", "esps"]).and_then(Value::as_array_mut).unwrap();
+    esps.remove(0);
+    for (sect, key) in [("mounts", "target"), ("backup_sources", "path")] {
+        if let Some(a) = v.at_mut(&["storage", sect]).and_then(Value::as_array_mut) {
+            a.retain(|m| m.get(key).and_then(Value::as_str) != Some("/boot/efi"));
+        }
+    }
+    for e in v.at_mut(&["storage", "fstab"]).and_then(Value::as_array_mut).unwrap() {
+        if e.get("file").and_then(Value::as_str) == Some("/boot/efi") {
+            *e.at_mut(&["resolves_to"]).unwrap() = Value::Null;
+            *e.at_mut(&["spec"]).unwrap() = "/dev/disk/by-uuid/C92A-80C8".into();
+        }
+    }
+    for d in v.at_mut(&["storage", "disks"]).and_then(Value::as_array_mut).unwrap() {
+        for p in d.at_mut(&["partitions"]).and_then(Value::as_array_mut).into_iter().flatten() {
+            let name = p.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+            if name == "nvme2n1p1" {
+                *p.at_mut(&["content", "uuid"]).unwrap() = uuid.into();
+            }
+        }
+    }
+    v
+}
+
+/// The ESP fstab mounts was on a missing disk, and a copy has its UUID: the
+/// mount stage mounts the copy only where the backup has its files, the boot
+/// stage at /boot/efi, once, after the copies are unmounted and before
+/// grub-install; with any other UUID on it, or fstab's line resolved, the
+/// plan is as it was.
+#[test]
+fn a_degraded_builds_esp_copy_is_boot_efi_in_the_boot_stage_only() {
+    use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
+    let plan_of = |v: Value| {
+        let layout = Layout::from_json(v).unwrap();
+        let Ok(Parsed::Run(opts)) = crate::load::parse_args(&["l.json".to_string()]) else {
+            unreachable!()
+        };
+        let plan = commands::build(
+            &layout,
+            &opts,
+            &Mapping {
+                pairs: vec![
+                    ("nvme1n1".into(), "vda".into()),
+                    ("nvme2n1".into(), "vdb".into()),
+                ],
+                ..Mapping::default()
+            },
+        );
+        let stage = |s| -> Vec<String> {
+            plan.stage(s).iter().map(|c| c.argv.join(" ")).collect()
+        };
+        let (m, b) = (stage(Stage::Mount), stage(Stage::Boot));
+        (m, b, plan, opts.target.clone())
+    };
+    let whole = dump(&with_copy());
+    let (mount, boot, plan, tgt) = plan_of(stand_in("c92a-80c8"));
+    let at = format!("{tgt}/boot/efi");
+    assert!(!mount.iter().any(|c| c.ends_with(&at)), "{mount:#?}");
+    assert!(
+        mount.iter().any(|c| c.contains("/dev/vdb1") && c.ends_with(&format!("{tgt}/run/bko-esp/{COPY_PU}"))),
+        "{mount:#?}"
+    );
+    let is_mount = |c: &String| c.starts_with(&format!("sh -c mountpoint -q {at} || mount -t vfat -o "));
+    assert_eq!(boot.iter().filter(|c| is_mount(c)).count(), 1, "{boot:#?}");
+    let m = boot.iter().position(is_mount).unwrap();
+    assert!(
+        boot[m].ends_with(&format!(" /dev/vdb1 {at}")) && boot[m].contains("noatime"),
+        "{}",
+        boot[m]
+    );
+    let rm = boot.iter().position(|c| c.contains("rmdir")).unwrap();
+    let grub = boot.iter().position(|c| c.contains("grub-install")).unwrap();
+    assert!(rm < m && m < grub, "{boot:#?}");
+    assert!(boot[grub].contains("--efi-directory=/boot/efi"), "{}", boot[grub]);
+    // The plan says why the mount has the options it has.
+    let why = plan.stage(Stage::Boot)[m].why.clone().unwrap_or_default();
+    assert!(why.contains("an ESP copy the backup has") && (why.contains("local-time stamps") || !boot[m].contains("tz=")), "{why}");
+    assert!(plan.notes.iter().any(|n| n.contains("the ESP copy nvme2n1p1 has its UUID now")), "{:?}", plan.notes);
+    assert!(!plan.notes.iter().any(|n| n.contains("/boot/efi (vfat) isn't on the layout's disks")), "{:?}", plan.notes);
+    assert!(
+        plan.notes.iter().filter(|n| n.contains("no UEFI boot entry is made for /dev/vdb1, the ESP copy nvme2n1p1")).count() == 1,
+        "{:?}",
+        plan.notes
+    );
+    // Type auto, as vfat.  A second /boot/efi line: nothing, if it resolves.
+    let with = |f: &dyn Fn(&mut Vec<Value>)| {
+        let mut v = stand_in("C92A-80C8");
+        f(v.at_mut(&["storage", "fstab"]).and_then(Value::as_array_mut).unwrap());
+        plan_of(v).1
+    };
+    let efi = |a: &Vec<Value>| a.iter().position(|e| e.get("file").and_then(Value::as_str) == Some("/boot/efi")).unwrap();
+    let boot = with(&|a| {
+        let i = efi(a);
+        *a[i].at_mut(&["type"]).unwrap() = "auto".into();
+    });
+    assert_eq!(boot.iter().filter(|c| is_mount(c)).count(), 1, "{boot:#?}");
+    for (resolves, want) in [(Value::Null, 1), ("nvme2n1p1".into(), 0)] {
+        let boot = with(&|a| {
+            let i = efi(a);
+            let mut e = a[i].clone();
+            *e.at_mut(&["spec"]).unwrap() = "UUID=1111-2222".into();
+            *e.at_mut(&["resolves_to"]).unwrap() = resolves.clone();
+            a.insert(i, e);
+        });
+        assert_eq!(boot.iter().filter(|c| is_mount(c)).count(), want, "{boot:#?}");
+    }
+    // A copy with its own UUID: no mount, and the note as before.
+    let (_, boot, plan, _) = plan_of(stand_in("5678-ABCD"));
+    assert!(!boot.iter().any(|c| c.contains("mountpoint -q /mnt/bko-target/boot/efi")), "{boot:#?}");
+    assert!(plan.notes.iter().any(|n| n.contains("/boot/efi (vfat) isn't on the layout's disks; not mounted")), "{:?}", plan.notes);
+    // Fstab's own ESP there: mounted by the mount stage, once.
+    let (mount, boot, _, _) = plan_of(whole);
+    assert_eq!(mount.iter().filter(|c| c.starts_with("mount ") && c.ends_with(&at)).count(), 1, "{mount:#?}");
+    assert!(!boot.iter().any(|c| c.contains(&format!("mountpoint -q {at}"))), "{boot:#?}");
+}
+
 /// gpt-auto: an ESP at /efi that no fstab line mounts, which the backup
 /// has there, is mounted there for the restore when source open put it
 /// there (a dump in an opened source marks it `gpt_auto`); a running

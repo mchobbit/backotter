@@ -134,7 +134,7 @@ btrfs qgroup assign --no-rescan 0/265 1/0 /run/bko-holt/btrfs/bc000000-0000-4000
 btrfs quota rescan -w /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
 umount /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
 # the atimes the restore set, for boot to put back after its reads
-sh -c 'mkdir -p -m 700 /run/bko-holt && find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run -o -path /mnt/bko-target/.snapshots/2/snapshot \) -prune -o -printf '\''%A@\t%p\0'\'' | LC_ALL=C sort -z > /run/bko-holt/atimes.before'
+sh -c 'mkdir -p -m 700 /run/bko-holt && { find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run -o -path /mnt/bko-target/.snapshots/2/snapshot \) -prune -o -printf '\''%A@\t%p\0'\''; find /mnt/bko-target/.snapshots/1/snapshot/.snapshots /mnt/bko-target/.snapshots/1/snapshot/boot /mnt/bko-target/.snapshots/1/snapshot/home /mnt/bko-target/.snapshots/1/snapshot/opt /mnt/bko-target/.snapshots/1/snapshot/root /mnt/bko-target/.snapshots/1/snapshot/srv /mnt/bko-target/.snapshots/1/snapshot/usr/local /mnt/bko-target/.snapshots/1/snapshot/var -maxdepth 0 -printf '\''%A@\t%p\0'\''; } | LC_ALL=C sort -z > /run/bko-holt/atimes.before'
 
 # ---- boot ----
 # refuses to start unless /mnt/bko-target/etc/fstab is the restored system's (its / matches the layout's)
@@ -143,7 +143,7 @@ rm -rf /run/bko-holt/keys
 # / with the source's atime options (rw,relatime), for host-only dracut's rootflags=
 mount -o remount,atime,relatime /mnt/bko-target
 # the restored atimes (the restore stage lists them), to put back after this stage's reads
-sh -c '[ -s /run/bko-holt/atimes.before ] || { mkdir -p -m 700 /run/bko-holt && find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run -o -path /mnt/bko-target/.snapshots/2/snapshot \) -prune -o -printf '\''%A@\t%p\0'\'' | LC_ALL=C sort -z > /run/bko-holt/atimes.before; }'
+sh -c '[ -s /run/bko-holt/atimes.before ] || { mkdir -p -m 700 /run/bko-holt && { find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run -o -path /mnt/bko-target/.snapshots/2/snapshot \) -prune -o -printf '\''%A@\t%p\0'\''; find /mnt/bko-target/.snapshots/1/snapshot/.snapshots /mnt/bko-target/.snapshots/1/snapshot/boot /mnt/bko-target/.snapshots/1/snapshot/home /mnt/bko-target/.snapshots/1/snapshot/opt /mnt/bko-target/.snapshots/1/snapshot/root /mnt/bko-target/.snapshots/1/snapshot/srv /mnt/bko-target/.snapshots/1/snapshot/usr/local /mnt/bko-target/.snapshots/1/snapshot/var -maxdepth 0 -printf '\''%A@\t%p\0'\''; } | LC_ALL=C sort -z > /run/bko-holt/atimes.before; }'
 # the restored LVM devices file, kept
 sh -c 'rm -rf /run/bko-holt/lvm-devices; [ ! -d /mnt/bko-target/etc/lvm/devices ] || { cp -a /mnt/bko-target/etc/lvm/devices /run/bko-holt/lvm-devices && touch -r /mnt/bko-target/etc/lvm /run/bko-holt/lvm-devices.parent; }'
 mount --rbind --make-rslave /dev /mnt/bko-target/dev
@@ -169,7 +169,7 @@ umount --recursive /mnt/bko-target/dev
 # the restored LVM devices file, put back
 sh -c '[ ! -d /run/bko-holt/lvm-devices ] || { rm -rf /mnt/bko-target/etc/lvm/devices && cp -a /run/bko-holt/lvm-devices /mnt/bko-target/etc/lvm/devices && touch -r /run/bko-holt/lvm-devices.parent /mnt/bko-target/etc/lvm; }'
 # the atimes this stage's reads changed, put back
-bash -c 'find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run -o -path /mnt/bko-target/.snapshots/2/snapshot \) -prune -o -printf '\''%A@\t%p\0'\'' | LC_ALL=C sort -z > /run/bko-holt/atimes.after && LC_ALL=C comm -z -23 /run/bko-holt/atimes.before /run/bko-holt/atimes.after | bko-holt atimes-back'
+bash -c '{ find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run -o -path /mnt/bko-target/.snapshots/2/snapshot \) -prune -o -printf '\''%A@\t%p\0'\''; find /mnt/bko-target/.snapshots/1/snapshot/.snapshots /mnt/bko-target/.snapshots/1/snapshot/boot /mnt/bko-target/.snapshots/1/snapshot/home /mnt/bko-target/.snapshots/1/snapshot/opt /mnt/bko-target/.snapshots/1/snapshot/root /mnt/bko-target/.snapshots/1/snapshot/srv /mnt/bko-target/.snapshots/1/snapshot/usr/local /mnt/bko-target/.snapshots/1/snapshot/var -maxdepth 0 -printf '\''%A@\t%p\0'\''; } | LC_ALL=C sort -z > /run/bko-holt/atimes.after && LC_ALL=C comm -z -23 /run/bko-holt/atimes.before /run/bko-holt/atimes.after | bko-holt atimes-back'
 
 # ---- close ----
 umount --recursive /mnt/bko-target

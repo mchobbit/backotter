@@ -18,7 +18,7 @@
 //! start, in a chroot with no `/usr`.
 
 use super::codes::{Problem, ProblemCode};
-use super::commands::{Builder, Cmd, atimes_cmd, log_copy, restorable_key_file};
+use super::commands::{Builder, Cmd, log_copy, restorable_key_file};
 use crate::deepin::{BASES, OS_ID, safe_id};
 use crate::json::Value;
 
@@ -291,7 +291,7 @@ impl Builder<'_> {
         let mut out = vec![Cmd::note(format!(
             "refuses to start unless {t}/{MARKER} is there: the restored /persistent, with deepin's deployments"
         ))];
-        out.push(Cmd::new(&["sh", "-c", &atimes_cmd(&t, "if-missing", &self.ro_shared())]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
+        out.push(Cmd::new(&["sh", "-c", &self.atimes(&t, "if-missing")]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
         let what = "deepin: /boot (every GRUB entry, with its kernel and initramfs), the ESP, the deployments and their layers are restored verbatim; no update-initramfs, no update-grub, no grub-install, no chroot";
         self.notes.push(what.into());
         out.push(Cmd::note(what));

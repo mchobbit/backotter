@@ -35,6 +35,7 @@ pub mod keptwipe;
 pub mod layout;
 pub mod logcopy;
 pub mod luks1digest;
+pub mod mkinitfs;
 pub mod mkinitrd_rh;
 pub mod open;
 pub mod ostree;

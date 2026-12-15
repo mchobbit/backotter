@@ -7965,3 +7965,104 @@ fn lv_ends_by_segment_and_stripe() {
     assert_eq!(dd(M + 4096, M), "bs=4096 seek=257 count=256");
     assert_eq!(dd(M + 512, M), "bs=512 seek=2049 count=2048");
 }
+
+/// The atimes' listing names the directories find won't come to (an
+/// openSUSE root's mount points in /.snapshots/1/snapshot), in every list of
+/// it alike, so that the boot stage's `comm` sees one whose atime moved;
+/// with none it's as it was.  Run for real: the slot is pruned here, as a
+/// loop can't be made without root.
+#[test]
+#[cfg(target_os = "linux")]
+fn atimes_list_names_the_dirs_find_leaves_out() {
+    use crate::load::RUN_DIR;
+    let t = crate::testutil::Tree::new("atimes-dirs");
+    let root = t.root().to_string_lossy().into_owned();
+    let slot = format!("{root}/.snapshots/1/snapshot");
+    std::fs::create_dir_all(format!("{slot}/home")).unwrap();
+    std::fs::create_dir_all(format!("{slot}/a b")).unwrap();
+    std::fs::create_dir_all(format!("{root}/etc")).unwrap();
+    let dirs = [format!("{slot}/a b"), format!("{slot}/home")];
+    let list = |dirs: &[String]| -> Vec<String> {
+        let cmd = atimes_cmd_in(&root, "before", std::slice::from_ref(&slot), dirs, None)
+            .replace(&format!("mkdir -p -m 700 {RUN_DIR} && "), "")
+            .replace(&format!("> {RUN_DIR}/atimes.before"), "");
+        let o = std::process::Command::new("sh").args(["-c", &cmd]).output().unwrap();
+        assert!(o.status.success() && o.stderr.is_empty(), "{cmd}: {o:?}");
+        o.stdout
+            .split(|&b| b == 0)
+            .filter(|e| !e.is_empty())
+            .map(|e| String::from_utf8_lossy(e).into_owned())
+            .collect()
+    };
+    let names = |l: &[String]| -> Vec<String> {
+        let mut n: Vec<String> = l
+            .iter()
+            .map(|e| e.split_once('\t').unwrap().1[root.len()..].to_string())
+            .collect();
+        n.sort();
+        n
+    };
+    assert_eq!(names(&list(&[])), ["", "/.snapshots", "/.snapshots/1", "/etc"]);
+    let l = list(&dirs);
+    assert_eq!(
+        names(&l),
+        [
+            "",
+            "/.snapshots",
+            "/.snapshots/1",
+            "/.snapshots/1/snapshot/a b",
+            "/.snapshots/1/snapshot/home",
+            "/etc"
+        ]
+    );
+    let mut sorted = l.clone();
+    sorted.sort();
+    assert_eq!(l, sorted, "comm needs one sorted list");
+    for what in ["before", "if-missing", "restore"] {
+        let with = atimes_cmd_in("/t", what, &[], &["/t/.snapshots/1/snapshot/home".into()], None);
+        assert!(
+            with.contains("; find /t/.snapshots/1/snapshot/home -maxdepth 0 -printf '%A@\\t%p\\0'; } | LC_ALL=C sort -z"),
+            "{with}"
+        );
+        assert!(!atimes_cmd_in("/t", what, &[], &[], None).contains("-maxdepth"));
+    }
+}
+
+/// Alpine onto NVMe or an SD card: the boot stage adds the disk's mkinitfs
+/// feature (load/mkinitfs.rs), on the disks restored onto, not the source's;
+/// any other target keeps the step as it was, and no other distribution has
+/// it.
+#[test]
+fn mkinitfs_feature_only_for_the_target_disk() {
+    let alpine = sample::bios_mbr()
+        .replace(
+            r#""id": "debian", "version_id": "13""#,
+            r#""id": "alpine", "version_id": "3.24.3""#,
+        )
+        .replace(
+            r#""efi": null,"#,
+            r#""efi": null, "initramfs": {"generator": "mkinitfs"},"#,
+        );
+    let boot = |json: &str, target: &str| {
+        let l = Layout::from_json(crate::json::parse(json).unwrap()).unwrap();
+        let o = match crate::load::parse_args(&["l.json".to_string()]).unwrap() {
+            crate::load::Parsed::Run(o) => o,
+            _ => unreachable!(),
+        };
+        let m = Mapping {
+            pairs: vec![("vda".into(), target.into())],
+            ..Mapping::default()
+        };
+        text(build(&l, &o, &m).stage(Stage::Boot))
+    };
+    let plain = "chroot /mnt/bko-target sh -c 'for k in /lib/modules/*; do mkinitfs \"${k##*/}\" || exit; done'\n";
+    for t in ["vdb", "sda"] {
+        let b = boot(&alpine, t);
+        assert!(b.contains(plain) && !b.contains("add nvme") && !b.contains("add mmc"), "{b}");
+    }
+    let b = boot(&alpine, "nvme0n1");
+    assert!(b.contains("add nvme; for k in") && !b.contains(plain) && !b.contains("add mmc"), "{b}");
+    let b = boot(&alpine, "mmcblk0");
+    assert!(b.contains("add mmc; for k in") && !b.contains("add nvme"), "{b}");
+    assert!(!boot(&sample::bios_mbr(), "nvme0n1").contains("mkinitfs"));
+}

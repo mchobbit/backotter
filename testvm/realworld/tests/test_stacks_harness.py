@@ -4,15 +4,18 @@
 """
 
 import argparse
+import gzip
 import importlib.machinery
 import importlib.util
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import types
 import unittest
+import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(os.path.dirname(HERE), "stick-backup-qemu.py")
@@ -72,6 +75,9 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
         self.seen = []          # (step, the WORK_DIR files then)
         self.fail_at = None     # a restore's ONTO+DROP that fails
         self.orders = {}        # a restore's ONTO+DROP: both_orders asked for
+        self.booted = {}        # a restore's ONTO+DROP: its check of the booted guest
+        self.esps = {}          # a restore's ONTO+DROP: (ESPS, STAND_IN, STOPS)
+        self.asked = {}         # a restore's ONTO+DROP: (the answers, the words wanted, UNITS)
         for name, fake in (("rt_backup", self.rt_backup), ("rt_restore", self.rt_restore),
                            ("spike", lambda: types.SimpleNamespace(guest_disks=lambda gdir, g: ["d0", "d1"]))):
             self.addCleanup(setattr, sbq, name, getattr(sbq, name))
@@ -92,7 +98,7 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
         with open(os.path.join(self.work, name), "wb") as f:
             f.write(b"x" * 4096)
 
-    def rt_backup(self, a, res, case, g, drop=(), baseline=False):
+    def rt_backup(self, a, res, case, g, drop=(), baseline=False, esps=None):
         who = sbq.stack_who(g, drop)
         self.seen.append((f"backup {who}", self.files()))
         for n in ("stick", "d0", "d0-run"):
@@ -100,12 +106,16 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
         return {"id": "abc"}, ""
 
     def rt_restore(self, a, res, case, g, *, drop=(), onto=None, pre="", want=(), booted=None,
-                   before_tsv=None, before_root=None, both_orders=False):
+                   before_tsv=None, before_root=None, both_orders=False, units=False, esps=None, stand_in=True,
+                   stops=False):
         who = sbq.stack_who(g, drop)
         onto = (0, 1) if onto is None else onto
         rtag = f"{case.lower()}-{who}-onto{''.join(map(str, onto))}"
         self.seen.append((f"restore {rtag}", self.files()))
         self.orders[rtag] = both_orders
+        self.booted[rtag] = booted
+        self.asked[rtag] = (pre, want, units)
+        self.esps[rtag] = (esps, stand_in, stops)
         for n in [f"r{i}.qcow2" for i in onto] + ["stick.qcow2", "dstick.qcow2", "vars.fd"]:
             self.touch(f"{rtag}-{n}")
         if self.fail_at == rtag:
@@ -114,7 +124,7 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
 
     def run_guest(self, a):
         m = sbq.JANITOR.mark("Q41")
-        sbq.q41_guest(a, self.res, "Q41", "zm", (), ())
+        sbq.q41_guest(a, self.res, "Q41", "zm", (), (), ())
         sbq.JANITOR.done(("Q41",), "q41-zm-*.qcow2", "q41-zm-*.fd", since=m)
 
     def test_one_backup_and_one_restore_at_most(self):
@@ -131,7 +141,237 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
         # Q41 zfsmirror (2026-12-11): each whole restore boots with either disk first.
         self.run_guest(self.janitor())
         self.assertEqual(self.orders, {"q41-zm-drop1-onto01": True, "q41-zm-drop1-onto0": False,
-                                       "q41-zm-drop0-onto01": True})
+                                       "q41-zm-drop0-onto01": True, "q41-zm-drop0-onto1": False})
+
+    def test_disk_0_left_out_built_degraded(self):
+        # A1 (2026-12-14): onto the disks the backup has, DEGRADED typed, the booted guest's
+        # failed units listed; a UEFI guest's ESP note is wanted too.
+        gdir = os.path.join(self.work, "zm")
+        os.mkdir(gdir)
+        note = "Don't connect the old missing disk to this PC again"
+        for opts, uefi in (("--uefi", True), ("", False)):
+            with open(os.path.join(gdir, "vm-run-options"), "w") as f:
+                f.write(opts + "\n")
+            self.run_guest(self.janitor())
+            pre, want, units = self.asked["q41-zm-drop0-onto1"]
+            self.assertEqual((pre, units), ("DEGRADED\n", True))
+            self.assertEqual(note in want, uefi)
+            self.assertEqual(self.esps["q41-zm-drop0-onto1"], ({} if uefi else None, True, False))
+            self.assertEqual(self.esps["q41-zm-drop0-onto01"][0], None)
+            self.assertFalse(any(u for k, (_, _, u) in self.asked.items() if k != "q41-zm-drop0-onto1"))
+            efi = "sda1 part vfat /boot/efi\n"
+            for text, bad in ((efi + sbq.UNITS_LISTED, 0), (efi, 1),
+                              (efi + "failed unit: boot-efi.mount loaded failed failed /boot/efi\n" + sbq.UNITS_LISTED, 1)):
+                with self.subTest(opts=opts, text=text):
+                    said = []
+                    self.res.check = lambda case, ok, what: ok or said.append(what)
+                    self.booted["q41-zm-drop0-onto1"](text)
+                    del self.res.check
+                    self.assertEqual(len(said), bad, said)
+
+    def test_the_other_esp_takes_no_uuid(self):
+        # debian13-stack, whose fstab mounts the second ESP too: no stand-in, and the boot stops.
+        a = self.janitor()
+        sbq.q41_other_esp(a, self.res, "Q41", "ds")
+        self.assertEqual([s for s, _ in self.seen], ["backup ds-drop0", "restore q41-ds-drop0-onto1"])
+        pre, want, _ = self.asked["q41-ds-drop0-onto1"]
+        self.assertEqual(pre, "DEGRADED\n")
+        self.assertIn("the boot loader is on the other one, /boot/efi2", want)
+        self.assertEqual(self.esps["q41-ds-drop0-onto1"], ({}, False, True))
+        self.assertEqual(self.files(), [])
+
+    def test_esp_problems(self):
+        src = sbq.esp_facts("open=0\nfstab aa\nspec /dev/disk/by-uuid/C92A-80C8\nclose=0\n"
+                            "esp BKOS1D2 C94B-0001\nesp BKOS1D1 C94A-2B66\n")
+        self.assertEqual(src, {"fstab": "aa", "spec": "/dev/disk/by-uuid/C92A-80C8",
+                               "esps": {"BKOS1D1": "C94A-2B66", "BKOS1D2": "C94B-0001"}})
+        good = "fstab aa\nesp BKOS1D1 C92A-80C8\nesp BKOS1D2 C94B-0001\n"
+        for text, stand_in, words in (
+                (good, True, None), (good + "bootefi BKOS1D1 C92A-80C8\n", True, None),
+                (good + "bootefi BKOS1D2 C94B-0001\n", True, "/boot/efi is mounted from BKOS1D2"),
+                (good.replace("aa", "bb"), True, "/etc/fstab's hash"),
+                (good.replace("C94B-0001", "C92A-80C8"), True, "BKOS1D2's ESP has the UUID C92A-80C8"),
+                (good, False, "BKOS1D1's ESP has the UUID C92A-80C8"),
+                (good.replace("C92A-80C8", "C94A-2B66"), False, None),
+                (good.replace("C92A-80C8", "C94A-2B66"), True, "BKOS1D1's ESP has the UUID C94A-2B66"),
+                ("", True, "/etc/fstab's hash")):
+            with self.subTest(text=text, stand_in=stand_in):
+                bad = sbq.esp_problems(src, sbq.esp_facts(text), stand_in)
+                self.assertTrue(any(words in b for b in bad) if words else not bad, bad)
+        self.assertTrue(sbq.esp_problems({}, {"esps": {}}, True), "nothing read is no pass")
+
+    # A stand-in lsblk that takes its options as util-linux's does: -l, -r, -P and -J
+    # are mutually exclusive (Q41 on cinqcent, 2026-12-15, ran "lsblk -lnro FSTYPE,UUID",
+    # got "lsblk: options --list and --raw cannot be combined" on the stick and
+    # "lsblk: mutually exclusive arguments: --pairs --tree --list --raw" on the booted
+    # guest, and read 0 ESPs).  Its output is -r's: a space between columns, an empty
+    # column empty (a disk's line with neither FSTYPE nor UUID is one space).
+    FAKE_LSBLK = """lsblk() {
+            o=${1#-}; n=0; for f in l r P J; do case "$o" in *"$f"*) n=$((n + 1)) ;; esac; done
+            [ "$n" -le 1 ] || { echo "lsblk: mutually exclusive arguments: --pairs --tree --list --raw" >&2; return 1; }
+            case "$*" in
+            "-dnro NAME,SERIAL") printf 'sda OTHER\\nnvme0n1 BKOS1D1\\nnvme1n1 BKOS1D2\\n' ;;
+            "-nro FSTYPE,UUID /dev/nvme0n1") printf ' \\nvfat C92A-80C8\\nlinux_raid_member 5d1c0bd1-8f2a-b0b2-3a3c-6d4f20e1a7c4\\nLVM2_member QW0d6m-3Rnc-oZ2d-yv3c-zP2N-0gdY-1i8nD3\\next4 6a6f2c1e-3d10-4e3b-9c8a-2f6b1c0e9d77\\n' ;;
+            "-nro FSTYPE,UUID /dev/nvme1n1") printf ' \\nvfat C94B-0001\\nlinux_raid_member 5d1c0bd1-8f2a-b0b2-3a3c-6d4f20e1a7c4\\n' ;;
+            "-dno PKNAME /dev/nvme0n1p1") echo nvme0n1 ;;
+            "-dno SERIAL /dev/nvme0n1") echo BKOS1D1 ;;
+            "-dno UUID /dev/nvme0n1p1") echo C92A-80C8 ;;
+            *) echo "lsblk $*?" ;; esac; }
+            findmnt() { echo /dev/nvme0n1p1; }; true"""
+
+    def test_esp_scripts(self):
+        # With stand-in tools: what the scripts print is what esp_facts reads.
+        r = subprocess.run(["sh", "-c", self.FAKE_LSBLK + sbq.BOOTED_ESPS], capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        got = sbq.esp_facts(r.stdout)
+        self.assertRegex(got.pop("fstab"), "^[0-9a-f]{64}$")
+        self.assertEqual(got, {"esps": {"BKOS1D1": "C92A-80C8", "BKOS1D2": "C94B-0001"}, "bootefi": ["BKOS1D1", "C92A-80C8"]})
+        self.assertEqual(subprocess.run(["sh", "-n", "-c", sbq.ESPS]).returncode, 0)
+
+    def test_esp_record_on_the_stick(self):
+        # ESPS as the stick runs it (bko-holt and the mounted fstab stood in), through
+        # esp_record: its check passes with both ESPs read, and fails with none.
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "src", "etc"))
+            with open(os.path.join(d, "src", "etc", "fstab"), "w") as f:
+                # Its ESP is on the disk left out (BKOS1D0, not among the disks).
+                f.write("# /boot/efi was on /dev/nvme0n1p1 during curtin installation\n"
+                        "/dev/disk/by-uuid/C90D-0000 /boot/efi vfat defaults 0 1\n")
+            os.makedirs(os.path.join(d, "bin"))
+            with open(os.path.join(d, "bin", "bko-holt"), "w") as f:
+                f.write("#!/bin/sh\necho '{}'\n")
+            os.chmod(os.path.join(d, "bin", "bko-holt"), 0o755)
+            env = dict(os.environ, PATH=os.path.join(d, "bin") + os.pathsep + os.environ["PATH"])
+
+            class VM:
+                a = None
+
+                def __init__(self, change):
+                    self.change = change
+
+                def root(self, command, timeout=300, check=False):
+                    script = self.change(command).replace("/mnt/bko-src", os.path.join(d, "src"))
+                    script = script.replace("/run/bs1m", os.path.join(d, "run"))
+                    return subprocess.run(["sh", "-c", fake + "\n" + script], capture_output=True, text=True,
+                                          timeout=30, env=env)
+
+            fake = self.FAKE_LSBLK
+            # The fixed script, and the one Q41 ran (-l with -r).
+            for change, ok, n in ((lambda c: c, True, 2),
+                                  (lambda c: c.replace("lsblk -nro FSTYPE", "lsblk -lnro FSTYPE"), False, 0)):
+                with self.subTest(ok=ok):
+                    seen = []
+                    res = types.SimpleNamespace(check=lambda case, good, what: seen.append((good, what)) or good)
+                    with unittest.mock.patch.object(sbq, "save_out"):
+                        got = sbq.esp_record(VM(change), res, "Q41", "rd (the source)")
+                    self.assertEqual(seen, [(ok, f"rd (the source): its ESPs' UUIDs and its fstab read ({n} ESPs)")])
+                    self.assertEqual(got.get("spec"), "/dev/disk/by-uuid/C90D-0000")
+                    if ok:
+                        self.assertEqual(got["esps"], {"BKOS1D1": "C92A-80C8", "BKOS1D2": "C94B-0001"})
+                        self.assertEqual(sbq.esp_problems(got, got, False), [])
+                    else:
+                        self.assertIn("no ESP read from the source", sbq.esp_problems(got, got, False))
+
+    @unittest.skipUnless(shutil.which("lsblk"), "no util-linux lsblk here")
+    def test_esp_lsblk_options_real(self):
+        # This host's own lsblk takes every option set the ESP scripts give it (a missing
+        # device is its only complaint).
+        sets = set(re.findall(r"lsblk (-[a-zA-Z]+) ([A-Z,]+)", sbq.ESP_LINES + sbq.BOOTED_ESPS))
+        self.assertIn(("-nro", "FSTYPE,UUID"), sets)
+        for opts, cols in sorted(sets):
+            r = subprocess.run(["lsblk", opts, cols, "/dev/bko-no-such-disk"], capture_output=True, text=True, timeout=30)
+            with self.subTest(opts=opts):
+                self.assertNotRegex(r.stderr, "exclusive|cannot be combined|invalid option|unknown column")
+
+    def test_stopped_for_boot_efi_alone(self):
+        # systemd's own lines (colours, \\x2d, a long one's middle cut).
+        dev = ("[\x1b[0;1;31m TIME \x1b[0m] Timed out waiting for device \x1b[0;1;39mdev-d…\x1b[0m"
+               "x2duuid-C92A\\x2d80C8.device - /dev/disk/by-uuid/C92A-80C8.\r\n")
+        dep = "[\x1b[0;1;38;5;185mDEPEND\x1b[0m] Dependency failed for \x1b[0;1;39m{}\x1b[0m.\r\n"
+        efi, lfs = dep.format("boot-efi.mount\x1b[0m - /boot/efi"), dep.format("local-fs.target\x1b[0m - Local File Systems")
+        end = "You are in emergency mode. After logging in, type\r\n"
+        for text, words in (
+                (dev + efi + lfs + end, None), (dev + lfs + end, None), (efi + end, None),
+                (dev + dep.format("/boot/efi") + lfs + end, None),
+                (dev + efi + lfs, "no emergency mode"),
+                (lfs + end, "/boot/efi isn't among"),
+                (dep.format("boot-efi2.mount - /boot/efi2") + lfs + end, "/boot/efi isn't among"),
+                (dev + efi + dep.format("boot-efi2.mount - /boot/efi2") + lfs + end, "another mount failed: Dependency failed for boot-efi2"),
+                (efi + dep.format("srv.mount - /srv") + end, "another mount failed"),
+                (efi + dep.format("/srv") + end, "another mount failed"),
+                (efi + "[FAILED] Failed to mount boot.mount - /boot.\r\n" + end, "another mount failed"),
+                ("debian login:", "no emergency mode")):
+            with self.subTest(text=text):
+                bad = sbq.stopped_problems(text, "UUID=C92A-80C8")
+                self.assertTrue(any(words in b for b in bad) if words else not bad, bad)
+
+    def test_wait_console(self):
+        log = os.path.join(self.work, "console.log")
+        vm = types.SimpleNamespace(proc=types.SimpleNamespace(poll=lambda: 0))
+        self.assertEqual(sbq.wait_console(vm, log, sbq.EMERGENCY, 0), "")
+        with open(log, "w") as f:
+            f.write(sbq.EMERGENCY)
+        self.assertEqual(sbq.wait_console(vm, log, sbq.EMERGENCY, 0), sbq.EMERGENCY)
+
+    def test_add_nofail_script(self):
+        # Its sed and awk, on an fstab; the rest of the script parses.
+        self.assertEqual(subprocess.run(["sh", "-n", "-c", sbq.ADD_NOFAIL]).returncode, 0)
+        f = os.path.join(self.work, "fstab")
+        keep = "# UUID=1 /boot/efi vfat umask=0077 0 1\nUUID=BC00-0002 /boot/efi2 vfat umask=0077,nofail 0 1\n"
+        with open(f, "w") as o:
+            o.write(keep + "UUID=BC00-0001 /boot/efi vfat umask=0077 0 1\n")
+        lines = [x.strip() for x in sbq.ADD_NOFAIL.splitlines() if x.strip().startswith(("sed -i", "awk '$2 == \"/boot/efi\""))]
+        self.assertEqual(len(lines), 2)
+        r = subprocess.run(["sh", "-c", f"f={f}\n" + "\n".join(lines)], capture_output=True, text=True)
+        line = "UUID=BC00-0001 /boot/efi vfat umask=0077,nofail 0 1\n"
+        self.assertEqual((r.stdout, r.stderr), ("nofail: " + line, ""))
+        with open(f) as o:
+            self.assertEqual(o.read(), keep + line)
+
+    def test_manifests_of_a_failed_compare_stay(self):
+        a = self.janitor()
+        m = sbq.JANITOR.mark("Q40")
+        paths = [os.path.join(self.work, f"q40-zm-{x}.tsv") for x in ("before", "onto01-after")]
+        for p in paths:
+            with open(p, "w") as f:
+                f.write(f"{p}\t0o100644\n")
+        sbq.keep_manifests(*paths)
+        sbq.JANITOR.done(("Q40",), "q40-zm-*.tsv", since=m)
+        for p in paths:
+            self.assertFalse(os.path.exists(p))
+            with gzip.open(p + ".gz", "rt") as f:
+                self.assertEqual(f.read(), f"{p}\t0o100644\n")
+
+    def test_failed_units_script(self):
+        # Run by sh with a stand-in systemctl: each failed unit a line, the marker last, and
+        # no marker when systemctl can't answer.
+        for fake, want in (('echo "a.service loaded failed failed A"; echo "b.mount loaded failed failed B"',
+                            "failed unit: a.service loaded failed failed A\nfailed unit: b.mount loaded failed failed B\n"
+                            + sbq.UNITS_LISTED + "\n"),
+                           ("true", sbq.UNITS_LISTED + "\n"), ("false", "")):
+            r = subprocess.run(["sh", "-c", "systemctl() { " + fake + "; }; timeout() { :; }; true" + sbq.FAILED_UNITS],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, want, ""))
+
+    def test_boot_efi_only_where_the_guest_has_an_esp(self):
+        # Q41 zfsmirror drop0 (2026-12-11): a SeaBIOS guest, without an ESP, failed for no
+        # /boot/efi.  A UEFI one (raid: vm-run-options --uefi) must have it mounted.
+        gdir = os.path.join(self.work, "zm")
+        os.mkdir(gdir)
+        for opts, missing in (("--uefi --disk zm-b.qcow2", ["/boot/efi"]), ("--disk zm-b.qcow2", [])):
+            with open(os.path.join(gdir, "vm-run-options"), "w") as f:
+                f.write(opts + "\n")
+            self.run_guest(self.janitor())
+            for rtag, want in (("q41-zm-drop0-onto01", missing), ("q41-zm-drop0-onto1", missing),
+                               ("q41-zm-drop1-onto01", []), ("q41-zm-drop1-onto0", [])):
+                for text, failed in ((f"sda1 part vfat\n{sbq.UNITS_LISTED}", want),
+                                     (f"sda1 part vfat /boot/efi\n{sbq.UNITS_LISTED}", [])):
+                    with self.subTest(opts=opts, rtag=rtag, text=text):
+                        said = []
+                        self.res.check = lambda case, ok, what: ok or said.append(what)
+                        self.booted[rtag](text)
+                        del self.res.check
+                        self.assertEqual([w.rsplit("shows ", 1)[-1].strip("'") for w in said], failed)
 
     def test_failed_restore_kept_with_its_backup(self):
         a = self.janitor(keep_failed=True)
@@ -408,11 +648,11 @@ class BiosBootMemoryTest(unittest.TestCase):
 
 
 class BootCBusTest(unittest.TestCase):
-    """HN2/Q2-H2 (2026-12-10): boot C attached the restored disks as NVMe, and
-    alpine324-luks's and alpine324-lvm's initramfs (mkinitfs features without nvme, as
-    testvm/bootstrap/alpine.sh builds them) found no root.  Boot C boots the Alpine guests on
-    their own bus (vm-run-options' --disk-bus, vm-run's default virtio-blk), the same
-    serials; every other guest on NVMe, as before."""
+    """Boot C boots every guest's restored disks on NVMe, as the stick sees them.  The Alpine
+    guests were on their own bus from HN2/Q2-H2 (2026-12-10: their mkinitfs features have no
+    nvme, and their initramfs found no root) until load adds that feature (the user's
+    decision, 2026-12-14).  A prefix in OWN_BUS_BOOT_PREFIXES still boots its guests on their
+    own bus (vm-run-options' --disk-bus, vm-run's default virtio-blk), the same serials."""
 
     def setUp(self):
         self.gdir = tempfile.mkdtemp(prefix="sbq-bus-")
@@ -431,15 +671,16 @@ class BootCBusTest(unittest.TestCase):
         self.opts("--uefi --disk-bus nvme --disk b.qcow2\n")
         self.assertEqual(sbq.guest_disk_bus(self.gdir), "nvme")
 
-    def test_alpine_guests_on_their_own_bus(self):
+    def test_every_guest_on_nvme(self):
         self.opts("--uefi --no-secure-boot\n")
-        for g in ("alpine324-luks", "alpine324-lvm"):
-            self.assertEqual(sbq.boot_c_bus(self.gdir, g), "virtio")
-
-    def test_others_on_nvme(self):
-        self.opts("--uefi\n")
-        for g in ("ubuntu26-luks", "rocky10-lvm", "leap16"):
+        for g in ("alpine324-luks", "alpine324-lvm", "ubuntu26-luks", "rocky10-lvm", "leap16"):
             self.assertEqual(sbq.boot_c_bus(self.gdir, g), "nvme")
+
+    def test_a_prefix_boots_on_its_own_bus(self):
+        self.addCleanup(setattr, sbq, "OWN_BUS_BOOT_PREFIXES", sbq.OWN_BUS_BOOT_PREFIXES)
+        sbq.OWN_BUS_BOOT_PREFIXES = ("alpine",)
+        self.assertEqual(sbq.boot_c_bus(self.gdir, "alpine324-luks"), "virtio")
+        self.assertEqual(sbq.boot_c_bus(self.gdir, "leap16"), "nvme")
 
     def test_virtio_device(self):
         d = sbq.bkos_boot(1, "/w/r1.qcow2", "virtio")

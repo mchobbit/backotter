@@ -19,7 +19,7 @@
 //! `SELinux` label; and ends as every Linux boot stage does, the read-only
 //! flags last.
 
-use super::commands::{Builder, Cmd, atimes_cmd, btrfs_top, log_copy};
+use super::commands::{Builder, Cmd, btrfs_top, log_copy};
 use super::layout::all_devices;
 use super::{RUN_DIR, shell_quote};
 use crate::json::Value;
@@ -767,7 +767,7 @@ impl Builder<'_> {
             "refuses to start unless {t}/etc/fstab is the restored system's (its / matches the layout's)"
         ))];
         out.extend(self.restored_key_files(&t));
-        out.push(Cmd::new(&["sh", "-c", &atimes_cmd(&t, "if-missing", &self.ro_shared())]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
+        out.push(Cmd::new(&["sh", "-c", &self.atimes(&t, "if-missing")]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
         out.push(Cmd::note("transactional-update: no initramfs, grub2-mkconfig, grub2-install, shim-install, sdbootutil or relabel of the root, and no chroot"));
         let fs = self
             .layout

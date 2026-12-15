@@ -8,6 +8,14 @@
 //!   from the backup; the boot stage unmounts them first and removes the
 //!   directories, and puts the restored /run's times back as the backup
 //!   had them, as `crate::load::zfs_be` does /run/bko-be.
+//! - A degraded array built as it was (`bko-stick-stacks heal`'s DEGRADED
+//!   layout) when the ESP fstab mounts at /boot/efi was on the missing disk:
+//!   one of those copies has the UUID fstab names.  It is filled at its path
+//!   under `TREE_ESP_DIR` like the others, and once they are unmounted the
+//!   boot stage mounts it at /boot/efi, for GRUB to be installed on it (the
+//!   user's decision, 2026-12-14).  Not before: the backup's /boot/efi is an
+//!   empty directory, and the restored tree is compared with the backup
+//!   before the boot stage.
 //! - An ESP that no fstab line mounts but a dump made in an opened source
 //!   has at /efi or /boot, marked `gpt_auto` in boot.esps (source open put
 //!   it where systemd's gpt-auto would), with a backup source there:
@@ -71,6 +79,77 @@ impl Builder<'_> {
             .filter(|(_, d, _)| !self.unmade.contains(d))
             .filter_map(|(p, d, _)| self.names.dev(&d).map(|x| (p, x)))
             .collect()
+    }
+
+    /// The ESP copy that stands in for fstab's /boot/efi, whose own disk the
+    /// backup lacks: (the dump's device, the target's, fstab's options).
+    /// Only where no vfat (or auto) /boot/efi line of fstab resolves to
+    /// anything in the dump, a restored tree ESP has exactly the UUID one
+    /// names, and the mount stage mounts nothing there.  No dump is like that by itself (its fstab line
+    /// would resolve): `bko-stick-stacks heal` makes it so.
+    pub(crate) fn tree_esp_for_boot_efi(&self) -> Option<(String, String, String)> {
+        if self.fam.is_some()
+            || self
+                .mount_points
+                .contains(&format!("{}/boot/efi", self.opts.target))
+        {
+            return None;
+        }
+        let lines: Vec<&Value> = self
+            .layout
+            .arr(&["storage", "fstab"])
+            .iter()
+            .filter(|e| {
+                matches!(s(e, "type").as_deref(), Some("vfat" | "auto"))
+                    && s(e, "file").is_some_and(|f| f.trim_end_matches('/') == "/boot/efi")
+            })
+            .collect();
+        if lines.iter().any(|e| s(e, "resolves_to").is_some()) {
+            return None;
+        }
+        let copies = self.tree_esp_sources();
+        lines.into_iter().find_map(|e| {
+            let spec = s(e, "spec")?;
+            let uuid = spec
+                .strip_prefix("UUID=")
+                .or_else(|| spec.strip_prefix("/dev/disk/by-uuid/"))?
+                .trim_matches('"');
+            let (_, dev, _) = copies.iter().find(|(_, d, _)| {
+                !self.unmade.contains(d)
+                    && self
+                        .layout
+                        .content(d)
+                        .and_then(|c| s(c, "uuid"))
+                        .is_some_and(|u| u.eq_ignore_ascii_case(uuid))
+            })?;
+            let to = self.names.dev(dev)?;
+            Some((dev.clone(), to, s(e, "options").unwrap_or_default()))
+        })
+    }
+
+    /// The boot stage's mount of it, after `tree_esp_unmount_cmds`; the close
+    /// stage unmounts the whole target.  `noatime`: the atimes the boot stage
+    /// puts back were listed with nothing mounted there, so what it reads of
+    /// the copy's files mustn't change theirs.  A second run of the stage
+    /// finds it mounted.
+    pub(crate) fn tree_esp_boot_efi_mount(&self) -> Option<Cmd> {
+        let (dev, to, opts) = self.tree_esp_for_boot_efi()?;
+        let d = format!("{}/boot/efi", self.opts.target);
+        let o = format!("{},noatime", mount_options(&opts));
+        let mut m = Cmd::new(&["mount", "-t", "vfat", "-o", &o, &to, &d]);
+        self.fat_time("/boot/efi", &mut m);
+        let tz = m.why.take().map(|w| format!("; {w}")).unwrap_or_default();
+        let words: Vec<String> = m.argv.iter().map(|a| shell_quote(a)).collect();
+        Some(
+            Cmd::new(&[
+                "sh",
+                "-c",
+                &format!("mountpoint -q {} || {}", shell_quote(&d), words.join(" ")),
+            ])
+            .why(format!(
+                "{dev}, an ESP copy the backup has, with the UUID fstab names for /boot/efi: the ESP that had it was on a disk missing from the backup{tz}"
+            )),
+        )
     }
 
     /// The mount stage's mounts of the ESPs under `TREE_ESP_DIR`.

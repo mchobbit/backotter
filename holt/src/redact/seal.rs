@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::collect::Collector;
 use super::redactor::Redactor;
@@ -13,6 +13,13 @@ pub(super) struct Sealer {
     corpus_hex: String,
     pub(super) r: Redactor,
     counters: HashMap<&'static str, u64>,
+    /// (pseudonym, form, length) -> the core of a name's form's stand-in
+    /// in blobs (`standin`), lower case, which every prefix, case and
+    /// encoding of that form shares; `bin_used`: the (pad, number) of
+    /// every core so taken, whatever its length, so no core is another's
+    /// tail (`xx1` and `xxx1`), as when one counter numbered them all.
+    bin_cores: HashMap<(String, String, usize), String>,
+    bin_used: HashSet<(char, u64)>,
     /// A label's FreeBSD GEOM node subs (from, to, the label), added by
     /// `run` after every label: one whose node is another label's plain
     /// gpt/, label/ or ufs/ name, or an earlier label's node (GEOM trims
@@ -31,6 +38,8 @@ impl Sealer {
             corpus_hex,
             r: Redactor::default(),
             counters: HashMap::new(),
+            bin_cores: HashMap::new(),
+            bin_used: HashSet::new(),
             nodes: Vec::new(),
         }
     }
@@ -207,11 +216,13 @@ impl Sealer {
     /// N ASCII characters to stand for FORM (one of a name's forms, whose
     /// pseudonym is PSEUDO) after PRE in a blob: the pseudonym padded with
     /// x's (`serial1xxxxxx`), or where it is longer than N (or not ASCII),
-    /// x's and a number (`xxx1`); in FORM's case (lower, upper, or the
-    /// first letter upper for mixed case), so a name's forms have
-    /// stand-ins of their own.  Not one (after PRE) a blob, the text, or
-    /// another name's stand-in has already: `unbytes` and `unredact` take
-    /// it back to FORM only.  `wide`: the stand-in goes in as UTF-16LE.
+    /// x's and a number (`xxx1`, `bin_core`), the same for all of the
+    /// name's forms of that length (`bin_cores`); in FORM's case (lower,
+    /// upper, or the first letter upper for mixed case), so a name's
+    /// forms have stand-ins of their own.  Not one (after PRE) a blob,
+    /// the text, or another name's stand-in has already: `unbytes` and
+    /// `unredact` take it back to FORM only.  `wide`: the stand-in goes in
+    /// as UTF-16LE.
     fn standin(
         &mut self,
         pre: &str,
@@ -252,15 +263,42 @@ impl Sealer {
                 return Some(t);
             }
         }
-        loop {
-            let c = self.counters.entry("bin").or_insert(0);
-            *c += 1;
-            let num = c.to_string();
-            if num.len() >= n {
-                return None;
+        // The name's own core, after another prefix or in another case
+        // or encoding: one number for all of a name's forms of N
+        // characters, not one each (one 3-letter label had some 70).  A
+        // form whose case can't show in it (`x10` is X10 for Bcd and for
+        // BCD) has one of its own, kept under the form as it is.
+        let keys = [
+            (pseudo.to_ascii_lowercase(), form.to_ascii_lowercase(), n),
+            (pseudo.to_ascii_lowercase(), form.to_string(), n),
+        ];
+        for key in &keys {
+            if let Some(c) = self.bin_cores.get(key) {
+                let t = shape(c);
+                if !taken(self, &t) {
+                    return Some(t);
+                }
             }
-            let t = shape(&format!("{}{num}", "x".repeat(n - num.len())));
+        }
+        // Else the first core of N characters whose pad and number no
+        // other core has.
+        let mut k = 0;
+        loop {
+            let (c, id) = bin_core(n, k)?;
+            k += 1;
+            if self.bin_used.contains(&id) {
+                continue;
+            }
+            let t = shape(&c);
             if !taken(self, &t) {
+                self.bin_used.insert(id);
+                let [lc, exact] = keys;
+                let key = if self.bin_cores.contains_key(&lc) {
+                    exact
+                } else {
+                    lc
+                };
+                self.bin_cores.insert(key, c);
                 return Some(t);
             }
         }
@@ -387,4 +425,32 @@ impl Sealer {
 /// S as UTF-16LE: how EFI load options hold text.
 pub(super) fn utf16le(s: &str) -> Vec<u8> {
     s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+/// The Kth lower-case core of N characters for a name's stand-in in a
+/// blob, with its (pad, number): a pad letter and a number (`xx1` ..
+/// `x99`, then `qq1` .. and six more pads), or for one character, a pad
+/// letter alone (number 0).  None past the last: 8 cores of one
+/// character, 72 of two, 792 of three.
+fn bin_core(n: usize, k: u64) -> Option<(String, (char, u64))> {
+    const PADS: &[u8] = b"xqzjkvwy";
+    if n == 0 {
+        return None;
+    }
+    if n == 1 {
+        let p = *PADS.get(usize::try_from(k).ok()?)? as char;
+        return Some((p.to_string(), (p, 0)));
+    }
+    // Numbers of up to N-1 digits: 10^(N-1) - 1 of them for each pad.
+    let per = u32::try_from(n - 1)
+        .ok()
+        .and_then(|d| 10u64.checked_pow(d))
+        .map_or(u64::MAX, |p| p - 1);
+    let pad = *PADS.get(usize::try_from(k / per).ok()?)? as char;
+    let num = k % per + 1;
+    let digits = num.to_string();
+    Some((
+        format!("{}{digits}", pad.to_string().repeat(n - digits.len())),
+        (pad, num),
+    ))
 }

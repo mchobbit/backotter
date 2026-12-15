@@ -1383,7 +1383,10 @@ pub fn check_plan(layout_text: &str) -> Result<(usize, usize), CheckPlanError> {
     // A pseudonym maps back to the name as it is, so a line that holds a
     // name in an escaped form (sfdisk's name="a \"b\"", a shell-quoted
     // 'it'\''s') maps back to another line: that line is the same when the
-    // original's, redacted, is the redacted dump's.
+    // original's, redacted, is the redacted dump's.  A load option's
+    // optional data as load writes it (printf's octal escapes, or bytes as
+    // --unicode text) holds a name's stand-in in that form: the line is
+    // the same when its stand-ins map back there.
     let same = |red: &str, back: &str, orig: &str| {
         back == orig
             || (red.lines().count() == orig.lines().count()
@@ -1391,7 +1394,9 @@ pub fn check_plan(layout_text: &str) -> Result<(usize, usize), CheckPlanError> {
                     .lines()
                     .zip(back.lines())
                     .zip(orig.lines())
-                    .all(|((x, b), o)| b == o || r.text(o) == x))
+                    .all(|((x, b), o)| {
+                        b == o || r.text(o) == x || r.unredact_optional_data(b) == o
+                    }))
     };
     if back.0 != orig.0 || !same(&red.1, &back.1, &orig.1) || !same(&red.2, &back.2, &orig.2) {
         let what = if back.0 != orig.0 {

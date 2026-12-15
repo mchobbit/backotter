@@ -154,6 +154,74 @@ impl Redactor {
         String::from_utf8_lossy(&out).into_owned()
     }
 
+    /// A plan's line with the stand-ins in a load option's optional data
+    /// back to the names (`unbytes`, as in the load option), where load
+    /// writes that data as other than text (`load::commands`, the UEFI
+    /// entries): as printf's octal escapes (`\162\157...`), or as
+    /// efibootmgr's --unicode text from even-length bytes that aren't
+    /// UTF-16 text (ASCII by pairs, as characters past U+00FF).  For
+    /// checking (`bugreport::check_plan`), as `unredact`; the rest of the
+    /// line stays.
+    pub fn unredact_optional_data(&self, line: &str) -> String {
+        // Octal escapes, each run as one blob.
+        let b = line.as_bytes();
+        let esc = |i: usize| -> Option<u8> {
+            let d = b.get(i + 1..i + 4)?;
+            if b[i] != b'\\' || !d.iter().all(|c| (b'0'..=b'7').contains(c)) {
+                return None;
+            }
+            u8::try_from(d.iter().fold(0u32, |n, c| n * 8 + u32::from(c - b'0'))).ok()
+        };
+        let mut out = String::with_capacity(line.len());
+        let mut i = 0;
+        while i < b.len() {
+            let start = i;
+            let mut run = Vec::new();
+            while let Some(c) = esc(i) {
+                run.push(c);
+                i += 4;
+            }
+            if run.is_empty() {
+                let ch = line[i..].chars().next().unwrap_or_default();
+                out.push(ch);
+                i += ch.len_utf8().max(1);
+                continue;
+            }
+            let back = self.unbytes(&run, true);
+            if back == run {
+                out.push_str(&line[start..i]);
+            } else {
+                out.extend(back.iter().map(|c| format!("\\{c:03o}")));
+            }
+        }
+        // Runs of characters past U+00FF, as their UTF-16LE bytes.
+        let mut res = String::with_capacity(out.len());
+        let mut run: Vec<char> = Vec::new();
+        let flush = |run: &mut Vec<char>, res: &mut String| {
+            let text: String = run.drain(..).collect();
+            let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let back = self.unbytes(&bytes, true);
+            let units: Vec<u16> = back
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            match String::from_utf16(&units) {
+                Ok(t) if back != bytes => res.push_str(&t),
+                _ => res.push_str(&text),
+            }
+        };
+        for ch in out.chars() {
+            if u32::from(ch) > 0xff {
+                run.push(ch);
+            } else {
+                flush(&mut run, &mut res);
+                res.push(ch);
+            }
+        }
+        flush(&mut run, &mut res);
+        res
+    }
+
     /// A redacted copy of a dump (or any JSON).  A dump's `os` section
     /// (os-release) stays as it is: it identifies no one, and `load` checks
     /// it.
@@ -232,18 +300,27 @@ impl Redactor {
         }
     }
 
+    /// `bytes` undone.  The longest stand-in where several fit (`xx12`,
+    /// not `xx1` and a 2; `/home/xx1`, not `/home/x` and x1), as
+    /// `unredact` takes the longest pseudonym.
     fn unbytes(&self, b: &[u8], short: bool) -> Vec<u8> {
         let mut out = b.to_vec();
         let mut i = 0;
-        'outer: while i < out.len() {
-            for (f, t, s) in &self.bin {
-                if (!*s || short) && out[i..].starts_with(t) {
+        while i < out.len() {
+            // `rev`: of two as long, the first (max_by_key takes the last).
+            let hit = self
+                .bin
+                .iter()
+                .rev()
+                .filter(|(_, t, s)| (!*s || short) && out[i..].starts_with(t))
+                .max_by_key(|(_, t, _)| t.len());
+            match hit {
+                Some((f, t, _)) => {
                     out[i..i + t.len()].copy_from_slice(f);
                     i += t.len();
-                    continue 'outer;
                 }
+                None => i += 1,
             }
-            i += 1;
         }
         if !short {
             self.fat_serials(&mut out, false);

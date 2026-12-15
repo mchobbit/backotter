@@ -339,3 +339,209 @@ fn names_with_nothing_around_them() {
     assert_eq!(b("e_hex"), b"QM00001 Photos 2026");
     assert_eq!(red.unredact_value(&r).compact(), d.compact());
 }
+
+/// report-bug's proof (`bugreport::check_plan`) on a load option whose
+/// ASCII optional data names a label: load writes that data into the
+/// plan as printf's octal escapes (an odd length) or as efibootmgr's
+/// --unicode text (an even one: ASCII by pairs, as characters past
+/// U+00FF), where the label's stand-in maps back too.  A label too short
+/// to be a word (3 and 5 letters, given a stand-in only after LABEL=)
+/// and a long one, in debian13-arm64's corpus dump; and the label is
+/// gone from the redacted load option.
+#[test]
+fn names_in_optional_data_pass_report_bugs_proof() {
+    let src = std::fs::read_to_string(format!(
+        "{}/tests/corpus/debian13-arm64/src.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    for (label, opt) in [
+        ("Fotos", "root=LABEL=Fotos ro"),
+        ("Fotos", "root=LABEL=Fotos rw "),
+        ("Pix", "root=LABEL=Pix ro"),
+        ("Pix", "root=LABEL=Pix rw "),
+        ("Holidays2026", "root=LABEL=Holidays2026 r"),
+        ("Holidays2026", "root=LABEL=Holidays2026 ro"),
+    ] {
+        let mut d = parse(&src).unwrap();
+        d.at_mut(&["storage", "disks", "0", "partitions", "1", "content"])
+            .unwrap()
+            .put("label", label);
+        let e = d.at_mut(&["boot", "efi", "entries", "3"]).unwrap();
+        assert_eq!(e.get("number").and_then(Value::as_str), Some("0003"));
+        let mut lo = spans::hex_bytes(e.get("load_option_hex").and_then(Value::as_str).unwrap());
+        lo.extend_from_slice(opt.as_bytes());
+        e.put("load_option_hex", crate::bytes::hex(&lo));
+        e.put("optional_data_bytes", opt.len() as u64);
+        let text_form = matches!(efi_optional_data(e), Some(OptionalData::Text(_)));
+        assert_eq!(text_form, opt.len() % 2 == 0, "{opt:?}");
+        let r = crate::bugreport::check_plan(&d.pretty());
+        assert!(r.is_ok(), "{opt:?}: {:?}", r.err().map(|e| e.to_string()));
+        let (red, _) = redact(&d);
+        let out = blob(&red, &["boot", "efi", "entries", "3", "load_option_hex"]);
+        assert_eq!(out.len(), lo.len());
+        assert!(
+            !crate::bytes::contains(&out, format!("LABEL={label} ").as_bytes()),
+            "{opt:?}: {}",
+            String::from_utf8_lossy(&out[lo.len() - opt.len()..])
+        );
+    }
+}
+
+/// Many names too short to be words, each in every form a load option
+/// can hold after a prefix, in ASCII and in UTF-16: each still gets a
+/// stand-in.  A name's stand-in after one prefix, in one case or
+/// encoding, is the one it has after the others (one core a name), so
+/// the stand-ins of one length (99 of 3 characters a pad letter, 9 of
+/// 2) aren't used up by the first name; past them, other pad letters.
+#[test]
+fn many_short_names_in_a_load_option() {
+    let three = [
+        "Abc", "Def", "Ghi", "Jkl", "Mno", "Pqr", "Stu", "Vwx", "Yza", "Bcd", "Efg", "Pix",
+    ];
+    let two = [
+        "A1", "B2", "C3", "D4", "E5", "F6", "G7", "H8", "I9", "J1", "Pi",
+    ];
+    // A 1-letter label too: a pad letter alone, its stand-in after LABEL=
+    // (LABEL=X) the start of another's (LABEL=Xx1); each maps back as
+    // itself (`Redactor::unbytes` takes the longest).
+    let labels: Vec<&str> = ["P"].iter().chain(&three).chain(&two).copied().collect();
+    let forms = |l: &str| {
+        format!(
+            "a=LABEL={l} b=PARTLABEL={l} c=label={l} d=/dev/disk/by-partlabel/{l} \
+             e=LABEL=\"{l}\" f=/dev/disk/by-label/{l} g=LABEL={} h=label={} ",
+            l.to_ascii_uppercase(),
+            l.to_ascii_lowercase()
+        )
+    };
+    let opt: String = labels.iter().map(|l| forms(l)).collect();
+    let parts: Vec<String> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            format!(
+                r#"{{"name": "sda{}", "content": {{"type": "ext4", "label": "{l}"}}}}"#,
+                i + 1
+            )
+        })
+        .collect();
+    let d = parse(&format!(
+        r#"{{"os": {{"id": "debian"}}, "storage": {{"disks": [{{"name": "sda", "partitions": [{}]}}]}},
+            "x": {{"o_hex": "{}", "w_hex": "{}"}}}}"#,
+        parts.join(", "),
+        crate::bytes::hex(opt.as_bytes()),
+        crate::bytes::hex(&utf16(&opt)),
+    ))
+    .unwrap();
+    let (r, red) = redact(&d);
+    let ascii = blob(&r, &["x", "o_hex"]);
+    assert_eq!(ascii.len(), opt.len());
+    let wide: Vec<u16> = blob(&r, &["x", "w_hex"])
+        .chunks(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    for got in [
+        String::from_utf8(ascii).unwrap(),
+        String::from_utf16(&wide).unwrap(),
+    ] {
+        for l in &labels {
+            for f in [
+                l.to_string(),
+                l.to_ascii_uppercase(),
+                l.to_ascii_lowercase(),
+                format!("\"{l}\""),
+            ] {
+                for pre in ["=", "/"] {
+                    let s = format!("{pre}{f} ");
+                    assert!(!got.contains(&s), "{s:?} left in {got}");
+                }
+            }
+        }
+    }
+    assert_eq!(red.unredact_value(&r).compact(), d.compact());
+}
+
+/// A serial with a run of spaces in udev's by-id link, which has each run
+/// as one _ (`udev_replace_whitespace`): gone from a load option's kernel
+/// command line and from the text.
+#[test]
+fn serial_with_spaces_in_a_by_id_link() {
+    let serial = "WD-WX12  AB34CD";
+    let link = "/dev/disk/by-id/ata-WDC_WD40EFRX_WD-WX12_AB34CD-part2";
+    let opt = format!("root={link} ro");
+    let d = parse(&format!(
+        r#"{{"os": {{"id": "debian"}}, "storage": {{"disks": [{{"name": "sda", "serial": "{serial}", "partitions": []}}]}},
+            "fstab": [{{"spec": "{link}", "file": "/"}}],
+            "x": {{"o_hex": "{}", "w_hex": "{}"}}}}"#,
+        crate::bytes::hex(opt.as_bytes()),
+        crate::bytes::hex(&utf16(&opt)),
+    ))
+    .unwrap();
+    let (r, _) = redact(&d);
+    let o = blob(&r, &["x", "o_hex"]);
+    assert_eq!(o.len(), opt.len());
+    assert!(
+        !crate::bytes::contains(&o, b"WX12"),
+        "{}",
+        String::from_utf8_lossy(&o)
+    );
+    assert!(crate::bytes::contains(
+        &o,
+        b"root=/dev/disk/by-id/ata-WDC_WD40EFRX_"
+    ));
+    assert!(o.ends_with(b"-part2 ro"));
+    let w = blob(&r, &["x", "w_hex"]);
+    assert!(!crate::bytes::contains(&w, &utf16("WX12")));
+    let spec = r
+        .at(&["fstab", "0", "spec"])
+        .and_then(Value::as_str)
+        .unwrap();
+    assert!(!spec.contains("WX12"), "{spec}");
+}
+
+/// `Redactor::unredact_optional_data`: a stand-in in printf's octal
+/// escapes and in --unicode text made of ASCII pairs maps back; other
+/// escapes and text stay as they are.
+#[test]
+fn optional_data_in_a_plan_line_maps_back() {
+    let opt = "root=LABEL=Fotos ro";
+    let d = parse(&format!(
+        r#"{{"os": {{"id": "debian"}}, "storage": {{"disks": [{{"name": "sda", "partitions": [
+              {{"name": "sda1", "content": {{"type": "ext4", "label": "Fotos"}}}}]}}]}},
+            "x": {{"o_hex": "{}"}}}}"#,
+        crate::bytes::hex(opt.as_bytes()),
+    ))
+    .unwrap();
+    let (r, red) = redact(&d);
+    let got = blob(&r, &["x", "o_hex"]);
+    assert_ne!(got, opt.as_bytes());
+    let octal = |b: &[u8]| {
+        let mut s = String::new();
+        s.extend(b.iter().map(|c| format!("\\{c:03o}")));
+        s
+    };
+    let line = |b: &[u8]| format!("sh -c 'printf '\\''{}'\\'' > /run/x' \\101", octal(b));
+    assert_eq!(
+        red.unredact_optional_data(&line(&got)),
+        line(opt.as_bytes())
+    );
+    let pairs = |b: &[u8]| {
+        let units: Vec<u16> = b
+            .chunks(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16(&units).unwrap()
+    };
+    let even = |b: &[u8]| format!("efibootmgr --unicode '{}' x", pairs(&b[..b.len() - 1]));
+    assert_eq!(
+        red.unredact_optional_data(&even(&got)),
+        even(opt.as_bytes())
+    );
+    for keep in [
+        "printf '\\200' | dd",
+        "efibootmgr --unicode 'quiet ró 中文'",
+        "",
+    ] {
+        assert_eq!(red.unredact_optional_data(keep), keep);
+    }
+}

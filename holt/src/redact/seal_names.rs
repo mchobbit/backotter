@@ -137,24 +137,25 @@ impl Sealer {
             let trimmed = orig.trim();
             self.sub(trimmed, &pseudo, Edge::Word);
             self.sub(trimmed, &pseudo, Edge::Left);
+            let collapsed = trimmed
+                .split(' ')
+                .filter(|w| !w.is_empty())
+                .collect::<Vec<_>>();
             if orig.contains(' ') {
-                self.sub(
-                    orig.trim().replace(' ', "_"),
-                    pseudo.replace(' ', "_"),
-                    Edge::Word,
-                );
+                // As udev's by-id link has it: each run of spaces as one _
+                // (udev_replace_whitespace), and each space as one.
+                for f in [collapsed.join("_"), trimmed.replace(' ', "_")] {
+                    self.sub(f, pseudo.replace(' ', "_"), Edge::Word);
+                }
             }
             // In a blob as a firmware writes it: trimmed, its runs of
             // spaces as one (EDK2's BmEliminateExtraSpaces, in the
             // description of a disk's own boot entry), and as udev's
             // by-id link has it (a kernel command line in optional data).
-            let collapsed = trimmed
-                .split(' ')
-                .filter(|w| !w.is_empty())
-                .collect::<Vec<_>>();
             for f in [
                 trimmed.to_string(),
                 collapsed.join(" "),
+                collapsed.join("_"),
                 trimmed.replace(' ', "_"),
             ] {
                 if f != orig {

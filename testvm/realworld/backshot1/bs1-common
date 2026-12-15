@@ -1734,14 +1734,21 @@ is_66() { command -v 66 >/dev/null && [[ $(pid1_name) == 66-scandir ]]; }
 # (Its callers ask `command -v 66` first, so that a caller's copy of one of
 # them without is_66 beside it, as the tests take them, never reaches it.)
 # s66_services changing|failed: the enabled services in that state (failed:
-# neither up nor done, nor changing).  False when 66 lists none.
+# neither up nor done, nor changing).  False when 66 lists none.  `66
+# status`'s tree has each one's pid or done but not what it is doing, and
+# `66 status` takes one service (its usage, 0.9.2.0), so one call each.
+# Every call is bounded: one that doesn't answer in time counts as changing
+# (and failed), and ends the pass, as the next ones would hang as well.
 s66_services() {
-    local names n st
-    names=$(66 status 2>/dev/null | awk '{ gsub(/\033\[[0-9;]*m/, "") }
+    local names n st rc
+    names=$(timeout -k 5 10 66 status 2>/dev/null | awk '{ gsub(/\033\[[0-9;]*m/, "") }
         /^[|`]-[^ ]+ \(pid=.*state=Enabled/ { sub(/^[|`]-/, ""); sub(/ .*$/, ""); print }') || true
     [[ -n $names ]] || return 1
     for n in $names; do
-        st=$(66 status "$n" 2>/dev/null | awk '{ gsub(/\033\[[0-9;]*m/, "") } sub(/^Status *: */, "") { print; exit }') || true
+        rc=0
+        st=$(timeout -k 5 10 66 status "$n" 2>/dev/null) || rc=$?
+        if [[ $rc -eq 124 || $rc -eq 137 ]]; then echo "$n"; return 0; fi
+        st=$(awk '{ gsub(/\033\[[0-9;]*m/, "") } sub(/^Status *: */, "") { print; exit }' <<<"$st")
         if [[ $st =~ (^|[^a-z])(starting|stopping|finishing|restarting)([^a-z]|$) ]]; then
             [[ $1 != changing ]] || echo "$n"
         elif [[ $1 == failed && ! $st =~ ^enabled,\ (up\ \(pid\ [0-9]+\)|done)( |$) ]]; then
@@ -1750,13 +1757,16 @@ s66_services() {
     done
 }
 system_settled() {
-    local s=''
+    local s='' end
     if command -v 66 >/dev/null && is_66; then
+        # At most 60 passes 5 s apart, and 5 minutes all told.
+        end=$((SECONDS + 300))
         for _ in $(seq 60); do
             if ! s=$(s66_services changing); then s=unknown
             elif [[ -z $s ]]; then echo 66-finished; return 0
             else s="66: ${s//$'\n'/ } changing"
             fi
+            (( SECONDS + 5 < end )) || break
             sleep 5
         done
         echo "$s"

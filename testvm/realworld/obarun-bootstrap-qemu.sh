@@ -50,8 +50,9 @@
 #   obarun-again  the disk alone again, typed again: root's SSH, 66 settled,
 #            sshd up, the same command line
 #
-# No BackShot1 boot: bs1-adopt knows no 66 yet (docs/design/obarun.md,
-# "What bko-holt needs").  PORT (default 3031, which no other bootstrap
+# No BackShot1 boot: this checks the install and its boots, not adopt
+# (bs1-adopt's 66 arm has its own tests, test_bs1_obarun.py; docs/design/
+# obarun.md, "BackShot1 under 66").  PORT (default 3031, which no other bootstrap
 # rehearsal takes) must be free on 127.0.0.1; vm() checks it.  ADD_SSH_KEY=FILE
 # is stick/add-ssh-key.sh, where it isn't ../../stick's.
 #

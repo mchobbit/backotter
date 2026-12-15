@@ -271,7 +271,8 @@ has_disk() {
 # that has it (host_sweep); else the first of HOSTS that answers, for
 # machine_check to refuse; else the first.  BS1_HOST is HOSTS alone, and no
 # sweep.  Every old run comes up as thinkpad, on the X13 and the A100 at
-# once, and EasyOS and Puppy have no mDNS at all (bs1-all.md, "Host names").
+# once, and EasyOS, Puppy and Obarun (no avahi frontend for 66, bs1-adopt's
+# start_mdns) have no mDNS at all (bs1-all.md, "Host names").
 find_host() {
     local h rc up=
     [[ -z ${BS1_HOST:-} ]] || return 0

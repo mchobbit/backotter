@@ -397,8 +397,8 @@ class Console(Tmp):
 @unittest.skipUnless(SH, "needs sh")
 class InitrdAuto(Tmp):
     """make-img.sh's copy_live_to patch (ours_size, the RAM branch): with bko.lowmem=auto on a
-    PC under 2.5 GiB of MemTotal no copy (return 1, casper's fall-back) and the mark; else
-    the copy's size as before.  Run in sh with cat and awk of the test's own."""
+    PC under 2.5 GiB of MemTotal no copy (return 1, casper's fall-back) and the mark; with
+    bko.lowmem no copy and no mark; else the copy's size as before.  Run in sh with cat and awk of the test's own."""
 
     def ours_size(self):
         m = re.search(r"^    IFS= read -r -d '' ours_size <<'EOF' \|\| true\n(.*?)^EOF\n", MAKE_IMG.read_text(), re.S | re.M)
@@ -430,7 +430,6 @@ class InitrdAuto(Tmp):
         for cmdline, kib in (("toram bko.lowmem=auto bko.restore", EDGE_KIB),
                              ("toram bko.lowmem=auto bko.restore", 16 * GIB_KIB),
                              ("toram bko.restore", GIB_KIB),                 # Other Options > run from RAM
-                             ("toram bko.lowmem bko.restore", GIB_KIB),
                              ("toram bko.lowmem=autox", GIB_KIB),
                              ("toram bko.lowmem=auto", "x")):                 # MemTotal unreadable
             with self.subTest(cmdline=cmdline, kib=kib):
@@ -438,9 +437,24 @@ class InitrdAuto(Tmp):
                 self.assertEqual(out, "size=1050\nrc=0\n")   # du's 1000 and 5%
                 self.assertIsNone(mark)
 
+    def test_bko_lowmem_never_copies_and_leaves_no_mark(self):
+        # bko.lowmem itself (GRUB's e on a top entry, scripts) means from the stick (LR2), whatever
+        # the RAM and beside toram or bko.lowmem=auto, in either order: no copy, no mark (the
+        # system reads the argument).
+        for cmdline, kib in (("toram bko.lowmem bko.restore", GIB_KIB),
+                             ("toram bko.lowmem bko.restore", 16 * GIB_KIB),
+                             ("toram bko.lowmem=auto bko.restore bko.lowmem", 16 * GIB_KIB),
+                             ("bko.lowmem toram bko.lowmem=auto bko.restore", EDGE_KIB - 1)):
+            with self.subTest(cmdline=cmdline, kib=kib):
+                out, mark = self.run_it(cmdline, kib)
+                self.assertEqual(out, "WARN BackOtter: bko.lowmem: low-RAM mode, running from the stick "
+                                      "(no copy to RAM)\nrc=1\n")
+                self.assertIsNone(mark)
+
     def test_the_build_checks_the_patch(self):
         t = MAKE_IMG.read_text()
         self.assertIn('''$(grep -cF '[ "${bko_kib}" -lt 2621440 ]' "$stage/scripts/casper") -eq 1''', t)
+        self.assertIn('''$(grep -cF 'BackOtter: bko.lowmem: low-RAM mode' "$stage/scripts/casper") -eq 1''', t)
         self.assertEqual(EDGE_KIB, 5 * 1024 * 1024 // 2)
 
 

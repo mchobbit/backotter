@@ -31,17 +31,20 @@
 # copied onto the repository disk as bko-holt, and inimage-inner.sh runs it
 # from there (read-only, outside the tree load restores); without --holt an
 # earlier run's copy is removed, so the image's own runs.
-# --lowmem (docs/design/boot-menu.md, "Other Options and the low-RAM entries";
-# implies --no-toram): the image's low-RAM mode, as Other Options > "Restore
-# this PC (low RAM)" boots it, from the stick with bko.lowmem on the kernel's
-# command line.  That entry has no serial console (img-boot.py needs one) and
-# its bko.restore starts the console's restore, so the overlay's menu default
-# is the --test image's serial entry (boot-test.py's TEST_DEFAULT) and that
-# entry's "console=tty0 " becomes "bko.lowmem   " (the same length, so every
-# copy of the menu is patched in place; the kernel's console is then the
-# serial port alone).  The image then sizes zram0 for low RAM itself
-# (lowmem-zram), and inimage-inner.sh runs load under the image's own
-# lowmem_cap (bko-stick-lib), as bko-stick-restore does on that boot.
+# --lowmem (docs/design/boot-menu.md, LR2 and "Automatic low-RAM mode";
+# implies --no-toram): the image's low-RAM mode, from the stick with
+# bko.lowmem on the kernel's command line (no menu entry has it since
+# 579325bc; the older images' "Restore this PC (low RAM)" did).  The top
+# entries' bko.restore starts the console's restore, so the overlay's menu
+# default is the --test image's serial BackOtter menu entry (boot-test.py's
+# TEST_DEFAULT) and that entry's "console=tty0 " becomes "bko.lowmem   " (the
+# same length, so every copy of the menu is patched in place; the kernel's
+# console is then the serial port alone).  TEST_DEFAULT and TORAM_PATH are
+# the menu's paths since 579325bc; an image with an older menu gets the same
+# entry by its own path (boot-test.py's BOOT_ENV_ALIASES).  The image then
+# sizes zram0 for low RAM itself (lowmem-zram), and inimage-inner.sh runs
+# load under the image's own lowmem_cap (bko-stick-lib), as
+# bko-stick-restore does on that boot.
 # inimage.tsv's last column is the archiver's largest thread count sampled.
 # Exit: load's exit status inside the guest; 3 the guest never answered SSH.
 set -euo pipefail
@@ -133,9 +136,15 @@ spec = importlib.util.spec_from_file_location("boot_test", os.path.join(stick, "
 bt = importlib.util.module_from_spec(spec)
 sys.path.insert(0, stick)
 spec.loader.exec_module(bt)
-for off, data in bt.toram_patches(img, tmp):
+# The image's own path for PATH: PATH, else its older menu's (BOOT_ENV_ALIASES).
+paths = {i["path"] for i in bt.menu_items(bt.menu_cfg(img, tmp).decode(errors="replace"))}
+def own(path):
+    return path if path in paths else next(
+        (a for a, p in bt.BOOT_ENV_ALIASES.items() if p == path and a in paths), path)
+toram = own(bt.TORAM_PATH)
+for off, data in bt.default_patches(img, tmp, toram):
     bt.write_overlay(qcow, img, off, data, tmp)
-print("toram default:", bt.TORAM_PATH)
+print("toram default:", toram)
 PY
 elif [[ -n $LOWMEM ]]; then
     python3 -I - "$STICK" "$PIN/rescuer.img" "$V/stick.qcow2" "$V" <<'PY'
@@ -145,6 +154,12 @@ spec = importlib.util.spec_from_file_location("boot_test", os.path.join(stick, "
 bt = importlib.util.module_from_spec(spec)
 sys.path.insert(0, stick)
 spec.loader.exec_module(bt)
+# The image's own path for PATH: PATH, else its older menu's (BOOT_ENV_ALIASES).
+paths = {i["path"] for i in bt.menu_items(bt.menu_cfg(img, tmp).decode(errors="replace"))}
+def own(path):
+    return path if path in paths else next(
+        (a for a, p in bt.BOOT_ENV_ALIASES.items() if p == path and a in paths), path)
+default = own(bt.TEST_DEFAULT)
 text = bt.menu_cfg(img, tmp)
 # The serial entry the --test image boots by default, made the default whatever the
 # image's says, with bko.lowmem in place of console=tty0 (the same length).
@@ -152,18 +167,18 @@ m = bt.DEFAULT_FIELD.search(text)
 if not m:
     sys.exit(f"{img}: its menu has no default field (an image from before boot-menu.md B2)")
 new = bytearray(text)
-field = f'set default="{bt.TEST_DEFAULT}"'.encode().ljust(m.end() - m.start())
+field = f'set default="{default}"'.encode().ljust(m.end() - m.start())
 if len(field) != m.end() - m.start():
-    sys.exit(f"{img}: its default field is too short for {bt.TEST_DEFAULT}")
+    sys.exit(f"{img}: its default field is too short for {default}")
 new[m.start():m.end()] = field
-leaf = bt.TEST_DEFAULT.rsplit(">", 1)[-1].encode()
+leaf = default.rsplit(">", 1)[-1].encode()
 head = new.find(b" --id " + leaf + b" {")
 if head < 0:
-    sys.exit(f"{img}: its menu has no entry {bt.TEST_DEFAULT}")
+    sys.exit(f"{img}: its menu has no entry {default}")
 end = new.find(b"\n}", head)
 at = new.find(b" console=tty0 ", head, end)
 if at < 0:
-    sys.exit(f"{img}: {bt.TEST_DEFAULT}'s linux line has no console=tty0")
+    sys.exit(f"{img}: {default}'s linux line has no console=tty0")
 new[at + 1:at + 14] = b"bko.lowmem   "
 assert len(new) == len(text)
 # Every copy of the whole menu in the image gets the new bytes; GRUB reads one of them.
@@ -173,13 +188,13 @@ with open(img, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as 
     while i >= 0:
         found.append(i)
         i = mm.find(text, i + 1)
-heads = len(bt.default_patches(img, tmp, bt.TEST_DEFAULT, text))
+heads = len(bt.default_patches(img, tmp, default, text))
 if not found or len(found) != heads:
     sys.exit(f"{img}: {len(found)} whole copies of its menu, {heads} of its head: not patched")
 for off in found:
     bt.write_overlay(qcow, img, off, bytes(new), tmp)
 line = new[new.rfind(b"\n", 0, at) + 1:new.find(b"\n", at)].decode().strip()
-print(f"lowmem: default {bt.TEST_DEFAULT}, {len(found)} copies: {line}")
+print(f"lowmem: default {default}, {len(found)} copies: {line}")
 PY
 fi
 qemu-img create -q -f qcow2 "$V/target.qcow2" "$SIZE"

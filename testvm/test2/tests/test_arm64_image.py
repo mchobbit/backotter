@@ -1260,7 +1260,7 @@ class MakeImgMenu(unittest.TestCase):
         # boot-menu.md, "Automatic low-RAM mode": the top entries' bko.lowmem=auto on a PC with
         # under 2.5 GiB of MemTotal: copy_live_to copies nothing, leaves the mark and returns
         # as when the copy doesn't fit (casper goes on from the stick); at the edge or without
-        # bko.lowmem=auto it copies as before.
+        # bko.lowmem=auto it copies as before; bko.lowmem itself never copies.
         tmp, out, r = self.make("amd64")
         self.assertEqual(r.returncode, 0, r.stderr)
         (img,) = os.listdir(out)
@@ -1299,6 +1299,16 @@ class MakeImgMenu(unittest.TestCase):
         self.assertFalse(os.path.exists(medium + "_swap"))
         with open(mark) as f:
             self.assertEqual(f.read(), "2097152\n")
+        # bko.lowmem itself (GRUB's e on a top entry, scripts): from the stick whatever the
+        # RAM, so no copy beside toram either, and no mark (the system reads the argument).
+        for cmdline in ("toram bko.lowmem=auto bko.restore bko.lowmem", "toram bko.lowmem",
+                        "bko.lowmem toram bko.lowmem=auto bko.restore"):
+            with self.subTest(cmdline=cmdline):
+                got = run(cmdline, 8388608)
+                self.assertIn("rc=1", got)
+                self.assertIn("WARN BackOtter: bko.lowmem: low-RAM mode, running from the stick", got)
+                self.assertFalse(os.path.exists(medium + "_swap"))
+                self.assertFalse(os.path.exists(mark))
         for cmdline, total in (("toram bko.lowmem=auto bko.restore", 2621440),
                                ("toram bko.lowmem=auto bko.restore", 8388608),
                                ("toram", 2097152)):

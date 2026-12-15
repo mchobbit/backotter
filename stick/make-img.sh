@@ -48,7 +48,8 @@
 #     (bko-rescue-toram-serial), GRUB's reboot (bko-reboot), GRUB's fwsetup
 #     under UEFI (bko-fwsetup) and the stock menu's firmware entries (the
 #     old Advanced and Something else submenus, folded in).  bko.lowmem,
-#     low-RAM mode whatever the RAM, is on no entry: a kernel argument for
+#     low-RAM mode whatever the RAM (from the stick: the initrd skips the
+#     copy for it even beside toram), is on no entry: a kernel argument for
 #     scripts, tests and GRUB's e.  The restore entries are always shown:
 #     bko.restore looks on every disk (restorable.json only puts this stick's
 #     backup first).  GRUB waits for a key (no timeout, no default); on amd64
@@ -633,7 +634,9 @@ mapfile -t init_script < <(find "$work/initrd.x" -maxdepth 2 -name init -type f)
 # automatic low-RAM mode (docs/design/boot-menu.md): with bko.lowmem=auto (the
 # top entries) on a PC with under 2.5 GiB (2,621,440 KiB) of MemTotal it
 # copies nothing, leaves /run/backotter-lowmem (MemTotal in KiB), and returns
-# as when the copy doesn't fit, so casper goes on from the stick.  The stock
+# as when the copy doesn't fit, so casper goes on from the stick; with
+# bko.lowmem (low-RAM mode whatever the RAM) it copies nothing either, and
+# leaves no mark.  The stock
 # function, whole and whitespace-exact (casper 26.10.2), and its toram
 # caller, once each; anything else stops the build.
 IFS= read -r -d '' stock_copy <<'EOF' || true
@@ -693,15 +696,24 @@ EOF
         # top entries' bko.lowmem=auto on a PC with under 2.5 GiB of MemTotal:
         # no copy.  casper goes on from the stick, as when the copy doesn't
         # fit, and the mark in /run (moved into the system's /run) says the
-        # system runs in low-RAM mode.
+        # system runs in low-RAM mode.  bko.lowmem itself (GRUB's e, scripts:
+        # low-RAM mode whatever the RAM, LR2) means from the stick too: no
+        # copy, and no mark (the system reads the argument).
         for bko_w in $(cat /proc/cmdline); do
-            [ "${bko_w}" = "bko.lowmem=auto" ] || continue
-            bko_kib=$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)
-            if [ -n "${bko_kib}" ] && [ "${bko_kib}" -lt 2621440 ] 2>/dev/null; then
-                { echo "${bko_kib}" >/run/backotter-lowmem; } 2>/dev/null
-                log_warning_msg "BackOtter: ${bko_kib}k of RAM, under 2.5 GiB: low-RAM mode, running from the stick (no copy to RAM)"
-                return 1
-            fi
+            case "${bko_w}" in
+                bko.lowmem)
+                    log_warning_msg "BackOtter: bko.lowmem: low-RAM mode, running from the stick (no copy to RAM)"
+                    return 1
+                    ;;
+                bko.lowmem=auto)
+                    bko_kib=$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)
+                    if [ -n "${bko_kib}" ] && [ "${bko_kib}" -lt 2621440 ] 2>/dev/null; then
+                        { echo "${bko_kib}" >/run/backotter-lowmem; } 2>/dev/null
+                        log_warning_msg "BackOtter: ${bko_kib}k of RAM, under 2.5 GiB: low-RAM mode, running from the stick (no copy to RAM)"
+                        return 1
+                    fi
+                    ;;
+            esac
         done
         # BackOtter (docs/design/rescue-ram.md, R3b): what the RAM copy holds.
         size=$(du -ks "${copyfrom}/${LIVE_MEDIA_PATH}"/*.squashfs "${copyfrom}/.disk" | awk '{ s += $1 } END { print s + int(s / 20) }')
@@ -741,7 +753,8 @@ printf '%s' "${casper_text/"$stock_copy"/"$ours_copy"}" >"$stage/scripts/casper"
 # shellcheck disable=SC2016  # casper's text, not ours
 [[ $(grep -cF 'size=$(du -ks "${copyfrom}/${LIVE_MEDIA_PATH}"/*.squashfs' "$stage/scripts/casper") -eq 1 &&
     $(grep -cF 'cp -a "${copyfrom}/${LIVE_MEDIA_PATH}"/*.squashfs' "$stage/scripts/casper") -eq 1 &&
-    $(grep -cF '[ "${bko_kib}" -lt 2621440 ]' "$stage/scripts/casper") -eq 1 ]] ||
+    $(grep -cF '[ "${bko_kib}" -lt 2621440 ]' "$stage/scripts/casper") -eq 1 &&
+    $(grep -cF 'BackOtter: bko.lowmem: low-RAM mode' "$stage/scripts/casper") -eq 1 ]] ||
     die "couldn't patch scripts/casper's copy_live_to"
 cp -p "$uuid_conf" "$stage/conf/uuid.conf"
 echo "$image_id" >"$stage/conf/uuid.conf"

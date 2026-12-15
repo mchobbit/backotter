@@ -482,8 +482,12 @@ The mark switches on all of `bko.lowmem`'s settings (LR2):
 from RAM)" entries keep plain `toram`: chosen by hand, they copy whenever the
 copy fits (and the `*-toram-lowmem` boot modes keep testing casper's own
 fall-back through them). `bko.lowmem` stays a kernel argument and is on no
-entry: low-RAM mode on a bigger PC is GRUB's `e` with `bko.lowmem` added to the
-`linux` line, or a serial twin (from the stick already) edited the same way.
+entry: low-RAM mode on a bigger PC is GRUB's `e` on "Restore this PC" or "Back
+up this PC" with `bko.lowmem` added to the `linux` line. `bko.lowmem` means from
+the stick (LR2), so the initrd's `copy_live_to` skips the RAM copy for it too,
+`toram` or not, and leaves no mark (the system reads the argument; the console
+shows `bko.lowmem`'s own line). A serial twin edited the same way runs from the
+stick as well, but on the serial console, not the screen.
 
 **The menu now.**
 
@@ -511,8 +515,9 @@ boot them; a release image's top two have no `console=`.)
 backup (about 3.2 M files) on a PC of 2.5-3.5 GiB, where the toram copy plus
 the restore may not fit (rescue-ram.md estimates about 3.5 GiB toram for 3 M
 files) and the automatic switch, at 2.5 GiB, doesn't happen. That is a rare
-case, and GRUB's `e` plus `bko.lowmem` (or a serial twin) still covers it, so
-the user's choice stands: the entries are removed.
+case, and GRUB's `e` on a top entry plus `bko.lowmem` (no RAM copy, 2
+archiver threads, zram all of RAM) still covers it, so the user's choice
+stands: the entries are removed.
 
 **Ids.**
 

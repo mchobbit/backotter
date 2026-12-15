@@ -2220,7 +2220,7 @@ fn vanilla_guest() {
         "efibootmgr --quiet --create --disk /dev/vdb --part 2 --label vanilla --loader '\\EFI\\vanilla\\shimx64.efi'\n",
     );
     let log = pos(" log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt\n");
-    let back = pos("atimes.after");
+    let back = pos("atimes-back");
     assert!(!bt.contains("cp -a"), "{bt}");
     assert!(
         listed < check && check < nvram && nvram < log && log < back,

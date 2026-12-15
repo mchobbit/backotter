@@ -632,7 +632,7 @@ impl Builder<'_> {
             "refuses to start unless {t}/{} is there: the restored working directory",
             marker(&self.layout.v)
         ))];
-        out.push(Cmd::new(&["sh", "-c", &self.atimes(&t, "if-missing")]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
+        out.push(self.atimes_cmd(&t, "if-missing"));
         let what = "EasyOS: the FAT and the working partition are restored as they were (Limine and limine.conf, the kernel, the initrd, the sfs files, releases, containers, files, the session with its overlay upper, .session/tempwork empty); no fstab, no initramfs, no loader install, no NVRAM entry, no chroot (there is no root to chroot into: / is easy.sfs under the session)";
         self.notes.push(what.into());
         out.push(Cmd::note(what));

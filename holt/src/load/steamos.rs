@@ -852,7 +852,7 @@ impl Builder<'_> {
         let mut out = vec![Cmd::note(format!(
             "refuses to start unless {t}/{MARKER} is there: the restored rootfs"
         ))];
-        out.push(Cmd::new(&["sh", "-c", &self.atimes(&t, "if-missing")]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
+        out.push(self.atimes_cmd(&t, "if-missing"));
         let what = "SteamOS: the ESP (steamcl, the boot records), both efi partitions (GRUB, the partsets) and both rootfs are restored as they were; no mkinitcpio, no grub-install, no update-grub, no steamcl-install, no chroot: every PARTUUID and fsid they name is kept";
         self.notes.push(what.into());
         out.push(Cmd::note(what));

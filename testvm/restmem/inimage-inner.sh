@@ -5,9 +5,10 @@
 #   inimage-inner.sh SRC_DISK SNAPSHOT_PATH [THROUGH [RUN_SIZE]]
 #
 # RUN_SIZE (tmpfs's size=, 1024M say) remounts /run that size first: the
-# image's /run is 10 % of RAM, and load's lists of every restored path
-# (atimes.before and atimes.after, in /run/bko-holt) outgrow it on a small
-# machine with a big backup; a larger /run shows what memory alone allows.
+# image's /run is 10 % of RAM, and load's list of every restored path
+# (atimes.before.gz in /run/bko-holt; before 2026-12-15 atimes.before and
+# atimes.after, uncompressed) outgrew it on a small machine with a big
+# backup; a larger /run shows what memory alone allows.
 #
 # The repository disk (label BKOREPO: restmem.sh fetch's) is mounted
 # read-only at /mnt/repo: its repo/, pw and layout.json.  The target is the
@@ -25,8 +26,8 @@
 # source and size (toram or not), the image's bko-holt version, load's plan.
 # After it: load's exit status, the scope's memory.peak and memory.events,
 # the kernel's OOM lines; df of /run, /tmp, / and /dev/shm before and
-# after, and of /run in each sample (load keeps its lists of every restored
-# path, atimes.before and atimes.after, in /run/bko-holt, a tmpfs).
+# after, and of /run in each sample (load keeps its list of every restored
+# path, atimes.before.gz, in /run/bko-holt, a tmpfs).
 # Everything is in /dev/shm/restmem (a tmpfs of its own, so that a full
 # /run can't cut the records short; it costs well under a MiB of the RAM it
 # measures), which inimage.sh copies out.

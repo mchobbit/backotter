@@ -767,7 +767,7 @@ impl Builder<'_> {
             "refuses to start unless {t}/etc/fstab is the restored system's (its / matches the layout's)"
         ))];
         out.extend(self.restored_key_files(&t));
-        out.push(Cmd::new(&["sh", "-c", &self.atimes(&t, "if-missing")]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
+        out.push(self.atimes_cmd(&t, "if-missing"));
         out.push(Cmd::note("transactional-update: no initramfs, grub2-mkconfig, grub2-install, shim-install, sdbootutil or relabel of the root, and no chroot"));
         let fs = self
             .layout
@@ -1061,6 +1061,7 @@ mod tests {
         ] {
             assert!(!run.contains(no), "{no}: {bt}");
         }
+        crate::load::commands::assert_atimes_by_bash(&bt);
         let t = top();
         let listed = pos(&bt, "atimes.before");
         let mount = pos(
@@ -1089,7 +1090,7 @@ mod tests {
             &bt,
             "security.selinux /mnt/bko-target/var/log /mnt/bko-target/var/log/bko-holt /mnt/bko-target\n",
         );
-        let back = pos(&bt, "atimes.after");
+        let back = pos(&bt, "atimes-back");
         let ro = pos(
             &bt,
             &format!("btrfs property set -ts {t}/@/.snapshots/2/snapshot ro true\n"),
@@ -1337,7 +1338,7 @@ mod tests {
         // Read-only on both slots, last, in boot.
         let bt = text(b.stage(Stage::Boot));
         let r1 = pos(&bt, &format!("{t}/@/.snapshots/1/snapshot ro true"));
-        assert!(pos(&bt, "atimes.after") < r1, "{bt}");
+        assert!(pos(&bt, "atimes-back") < r1, "{bt}");
     }
 
     /// A pending update: slot 3 the default, 2 booted.  / is still 2 (what

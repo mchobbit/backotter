@@ -4550,9 +4550,16 @@ fn mount_restore_boot_close() {
         "{bt}"
     );
     assert!(bt.contains("chroot /mnt/bko-target update-initramfs -u -k all\n"));
+    assert_atimes_by_bash(&r);
+    assert_atimes_by_bash(&bt);
     let before = bt.find("atimes.before").expect(&bt);
     assert!(before < bt.find("update-initramfs").unwrap());
-    assert!(bt.contains("/run/bko-holt/atimes.after | ") && bt.contains(" atimes-back'\n"), "{bt}");
+    assert!(
+        bt.contains("gzip -dc /run/bko-holt/atimes.before.gz | LC_ALL=C comm -z -23 - <(")
+            && bt.contains(" atimes-back'\n")
+            && !bt.contains("> /run/bko-holt/atimes.after"),
+        "{bt}"
+    );
     assert!(
         bt.contains("chroot /mnt/bko-target env LANG=C update-grub\n"),
         "{bt}"
@@ -9562,7 +9569,7 @@ fn shell_heredoc_and_hostile_targets_are_quoted() {
                 st.name()
             );
             assert!(
-                std::process::Command::new("sh")
+                std::process::Command::new(&cmd.argv[0])
                     .args(["-n", "-c", script])
                     .status()
                     .unwrap()
@@ -9966,7 +9973,6 @@ fn lv_ends_by_segment_and_stripe() {
 #[test]
 #[cfg(target_os = "linux")]
 fn atimes_list_names_the_dirs_find_leaves_out() {
-    use crate::load::RUN_DIR;
     let t = crate::testutil::Tree::new("atimes-dirs");
     let root = t.root().to_string_lossy().into_owned();
     let slot = format!("{root}/.snapshots/1/snapshot");
@@ -9975,9 +9981,7 @@ fn atimes_list_names_the_dirs_find_leaves_out() {
     std::fs::create_dir_all(format!("{root}/etc")).unwrap();
     let dirs = [format!("{slot}/a b"), format!("{slot}/home")];
     let list = |dirs: &[String]| -> Vec<String> {
-        let cmd = atimes_cmd_in(&root, "before", std::slice::from_ref(&slot), dirs, None)
-            .replace(&format!("mkdir -p -m 700 {RUN_DIR} && "), "")
-            .replace(&format!("> {RUN_DIR}/atimes.before"), "");
+        let cmd = atimes_list(&root, std::slice::from_ref(&slot), dirs, None);
         let o = std::process::Command::new("sh").args(["-c", &cmd]).output().unwrap();
         assert!(o.status.success() && o.stderr.is_empty(), "{cmd}: {o:?}");
         o.stdout
@@ -10013,11 +10017,118 @@ fn atimes_list_names_the_dirs_find_leaves_out() {
     for what in ["before", "if-missing", "restore"] {
         let with = atimes_cmd_in("/t", what, &[], &["/t/.snapshots/1/snapshot/home".into()], None);
         assert!(
-            with.contains("; find /t/.snapshots/1/snapshot/home -maxdepth 0 -printf '%A@\\t%p\\0'; } | LC_ALL=C sort -z"),
+            with.contains("; find /t/.snapshots/1/snapshot/home -maxdepth 0 -printf '%A@\\t%p\\0'; }")
+                && with.contains(" | LC_ALL=C sort -z"),
             "{with}"
         );
         assert!(!atimes_cmd_in("/t", what, &[], &[], None).contains("-maxdepth"));
     }
+}
+
+/// The atimes lists' round trip, run for real (`atimes_script`, bash, a run
+/// directory of the test's own, a stand-in for atimes-back that keeps what
+/// it reads): "before" keeps one sorted list, gzipped, and no `.part`;
+/// "if-missing" leaves it as it is; "restore" hands on the before record of
+/// the path whose atime moved and not of the one that didn't.  A list cut
+/// short fails "restore"; a `sort` that fails part-way fails "before" and
+/// leaves no list; an after list that comes out empty sends every record
+/// (each set to what it was).
+#[test]
+#[cfg(target_os = "linux")]
+fn atimes_round_trip_compressed() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Output};
+    let t = crate::testutil::Tree::new("atimes-gz");
+    t.file("/etc/x", "x").file("/etc/y", "y").file("/run/z", "z");
+    let root = t.root().to_string_lossy().into_owned();
+    let d = crate::testutil::TempDir::new("atimes-gz-run");
+    let p = |n: &str| d.path().join(n).to_string_lossy().into_owned();
+    let (run, out) = (p("run"), p("out"));
+    let b = format!("{run}/atimes.before.gz");
+    let part = format!("{b}.part");
+    let exe = p("back");
+    let script = |path: &str, body: &str| {
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    script(&exe, &format!("cat > {}", shell_quote(&out)));
+    std::fs::create_dir(p("bad")).unwrap();
+    std::fs::create_dir(p("none")).unwrap();
+    script(&p("bad/sort"), "printf 'cut short\\0'; exit 1");
+    script(&p("none/sort"), "cat > /dev/null");
+    let sh = |what: &str, stub: Option<&str>| -> Output {
+        let s = atimes_script(&run, &exe, &root, what, &[], &[], None);
+        let mut c = Command::new("bash");
+        c.args(["-c", &s]);
+        if let Some(dir) = stub {
+            c.env("PATH", format!("{}:{}", p(dir), std::env::var("PATH").unwrap()));
+        }
+        c.output().unwrap()
+    };
+    let records = |bytes: &[u8]| -> Vec<String> {
+        bytes
+            .split(|&c| c == 0)
+            .filter(|e| !e.is_empty())
+            .map(|e| String::from_utf8_lossy(e).into_owned())
+            .collect()
+    };
+    let unzipped = || {
+        let o = Command::new("gzip").args(["-dc", &b]).output().unwrap();
+        assert!(o.status.success(), "{o:?}");
+        records(&o.stdout)
+    };
+    let touch = |when: &str, f: &str| {
+        let s = Command::new("touch")
+            .args(["-a", "-d", when, &t.p(f).to_string_lossy()])
+            .status()
+            .unwrap();
+        assert!(s.success());
+    };
+    let rec = |l: &[String], f: &str| -> Option<String> {
+        let path = t.p(f).to_string_lossy().into_owned();
+        l.iter().find(|e| e.ends_with(&format!("\t{path}"))).cloned()
+    };
+    touch("@1000000000", "/etc/x");
+    touch("@1000000000", "/etc/y");
+
+    let o = sh("before", None);
+    assert!(o.status.success() && o.stderr.is_empty(), "{o:?}");
+    assert!(!std::path::Path::new(&part).exists());
+    let before = unzipped();
+    let mut sorted = before.clone();
+    sorted.sort();
+    assert_eq!(before, sorted, "comm needs one sorted list");
+    assert!(rec(&before, "/etc/x").is_some() && rec(&before, "/etc/y").is_some(), "{before:?}");
+    assert!(!before.iter().any(|e| e.contains("/run/z")), "{before:?}");
+
+    touch("@2000000000", "/etc/x");
+    let meta = |f: &str| std::fs::metadata(f).unwrap().modified().unwrap();
+    let (bytes, when) = (std::fs::read(&b).unwrap(), meta(&b));
+    let o = sh("if-missing", None);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!((std::fs::read(&b).unwrap(), meta(&b)), (bytes.clone(), when));
+
+    let o = sh("restore", None);
+    assert!(o.status.success() && o.stderr.is_empty(), "{o:?}");
+    let back = records(&std::fs::read(&out).unwrap());
+    assert!(back.contains(&rec(&before, "/etc/x").unwrap()), "{back:?}");
+    assert!(rec(&back, "/etc/y").is_none(), "{back:?}");
+    assert!(back.iter().all(|e| before.contains(e)), "{back:?}");
+
+    // Cut short: gzip finds it so, and the step fails.
+    std::fs::write(&b, &bytes[..bytes.len() / 2]).unwrap();
+    assert!(!sh("restore", None).status.success());
+    // A sort that fails part-way: no list, and no part of one.
+    let o = sh("before", Some("bad"));
+    assert!(!o.status.success(), "{o:?}");
+    assert!(!std::path::Path::new(&b).exists() && !std::path::Path::new(&part).exists());
+    // "if-missing" makes it again; an after list that comes out empty
+    // sends every record.
+    assert!(sh("if-missing", None).status.success());
+    let before = unzipped();
+    std::fs::remove_file(&out).unwrap();
+    assert!(sh("restore", Some("none")).status.success());
+    assert_eq!(records(&std::fs::read(&out).unwrap()), before);
 }
 
 /// Alpine onto NVMe or an SD card: the boot stage adds the disk's mkinitfs

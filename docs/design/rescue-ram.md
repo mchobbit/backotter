@@ -532,7 +532,10 @@ What the runs show:
   414 MiB together, so the boot stage fails ("sort: write failed ... No space left on
   device") below about 4.3 GiB of RAM, after a complete restore stage (at 2 GiB the
   full /run cut the run's own records short too). The lists stay in /run after load
-  ends. /tmp and the overlay root are 50 % of RAM.
+  ends. /tmp and the overlay root are 50 % of RAM. *Fixed in bko-holt 2026-12-15 (fix 1
+  below): one list, `atimes.before.gz` (`gzip -1`, about 12 times smaller on a real
+  root, 4.4 times at worst), and the after list only in a pipe; not yet measured in
+  the image.*
 - **zram helps the archiver, not the RAM copy.** Without toram, zram held 360 MiB of
   swapped memory (the archiver's anon, the /run lists) in 139 MiB (2.6:1; sampler.py's
   probe of rustic-bko's anon estimated 2.3:1 on garuda and on Bazzite). With
@@ -572,15 +575,18 @@ What the runs show:
 The image takes about 1.3 GiB of a toram machine before the restore starts (the 854 MiB
 copy and about 450 MiB of system), about 350 MiB booted from the stick. Then the restore
 needs the archiver's anon (above), page cache to write through (the kernel takes what is
-left), and, today, /run room for load's two path lists: about 390 bytes a restored file,
-in a /run of 10 % of RAM, so RAM of at least 3.9 KB a file, toram or not.
+left), and, before 2026-12-15, /run room for load's two path lists: about 390 bytes a
+restored file, in a /run of 10 % of RAM, so RAM of at least 3.9 KB a file, toram or not.
+Since then load keeps one gzipped list (fix 1): about 16 bytes a file at the 12:1
+measured on a real root, 45 at the worst case's 4.4:1, so /run should stop being the
+limit and the "/run big enough" columns should hold as they are (to be measured).
 
-| backup | archiver anon | path lists | today (toram or stick) | /run big enough: toram | /run big enough: stick |
-|---|---|---|---|---|---|
-| small (30 k files, 1 GB) | 230-430 MiB | 12 MiB | 2 GiB toram, 1.5 GiB stick | same | same |
-| medium (0.5 M files, 7 GB) | 420-650 MiB | about 190 MiB | 2.5 GiB (a 2 GiB /run is just too small) | 2.5 GiB | 2 GiB |
-| large (1.1 M files, 60 GB: Bazzite) | 540-980 MiB | 414 MiB | **4.5 GiB** (4 GiB fails) | **2.5 GiB** (2 GiB barely) | **2 GiB** |
-| very large (3.2 M files: garuda) | 370-810 MiB | about 1.2 GiB | about 12 GiB | 3.5 GiB | 3 GiB |
+| backup | archiver anon | path lists (before the fix) | path list since 2026-12-15 (estimate) | before the fix (toram or stick) | /run big enough: toram | /run big enough: stick |
+|---|---|---|---|---|---|---|
+| small (30 k files, 1 GB) | 230-430 MiB | 12 MiB | about 0.5-1.5 MiB | 2 GiB toram, 1.5 GiB stick | same | same |
+| medium (0.5 M files, 7 GB) | 420-650 MiB | about 190 MiB | about 8-22 MiB | 2.5 GiB (a 2 GiB /run is just too small) | 2.5 GiB | 2 GiB |
+| large (1.1 M files, 60 GB: Bazzite) | 540-980 MiB | 414 MiB | about 17-47 MiB | **4.5 GiB** (4 GiB fails) | **2.5 GiB** (2 GiB barely) | **2 GiB** |
+| very large (3.2 M files: garuda) | 370-810 MiB | about 1.2 GiB | about 50-140 MiB | about 12 GiB | 3.5 GiB | 3 GiB |
 
 The bold figures are measured end to end in the image ("/run big enough": remounted at
 1 GiB, the lists still in RAM); the others are estimates from the archiver's host
@@ -609,6 +615,14 @@ Fixes worth making (not made here: bko-holt and the image's menu, for the user):
    a 4 GiB machine's /run, so the boot stage fails after a complete restore; they also
    stay in /run after load ends. Kept on the target's own disk (or compared as a stream)
    they would cost no RAM; on /tmp (50 % of RAM) they would at least fit.
+   **Done 2026-12-15** (commands.rs `atimes_cmd_in`): the before list is kept
+   `gzip -1`ed in /run (`atimes.before.gz`, written to a `.part` and renamed under
+   pipefail), and the after list goes from `sort` to `comm` through a pipe, never a
+   file. The target's disk was ruled out (restore fidelity), /tmp or a tmpfs of
+   bko-holt's own only moves the wall, and the stick's partition isn't always there.
+   gzip's ratio on cinqcent's Debian root (4.79 M paths, 525 MB): 12.1:1 at -1 (2.5 s),
+   14:1 at -6, 15:1 for zstd -3 (not on every host); random atimes, the worst case,
+   4.4:1. Left: the in-image rerun at 2 and 3 GiB toram with the stock /run.
 2. **The toram entries' threshold:** fall back to the stick under about 2.5 GiB (the
    copy plus about 1.5 GiB), not only when the copy doesn't fit.
 3. **The archiver's threads on a small machine:** rustic-bko's anon grew from 660 MiB

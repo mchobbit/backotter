@@ -7802,10 +7802,7 @@ impl Builder<'_> {
         if let Some(c) = self.easyos_flags_clear() {
             out.push(c);
         }
-        out.push(
-            Cmd::new(&["sh", "-c", &self.atimes(&self.opts.target, "before")])
-                .why("the atimes the restore set, for boot to put back after its reads"),
-        );
+        out.push(self.atimes_cmd(&self.opts.target, "before"));
         with_repo_env(out, &repo_env)
     }
 
@@ -8149,14 +8146,34 @@ fn snapshot_path(snapshot: &str, path: &str) -> (String, String) {
 }
 
 /// Every path's atime under the target (not the bind-mounted /dev, /proc,
-/// /sys, /run): "before" lists them to `RUN_DIR/atimes.before` (the restore
-/// stage, right after the archiver: nothing has read the tree yet);
-/// "if-missing" does so unless it's done (boot, after a restore made some
-/// other way); "restore" lists them again and puts back each that changed
-/// with `bko-holt atimes-back` (atimesback.rs: one utimensat a path, a
-/// symlink's own atime, what is gone skipped, an immutable or append-only
-/// one's flags off for the moment), which reads `comm`'s records of the
-/// paths whose atime moved.  What PRUNE names is left out, with all below it.
+/// /sys, /run): "before" lists them, compressed, to
+/// `RUN_DIR/atimes.before.gz` (the restore stage, right after the archiver:
+/// nothing has read the tree yet); "if-missing" does so unless it's done
+/// (boot, after a restore made some other way); "restore" lists them again
+/// and puts back each that changed with `bko-holt atimes-back`
+/// (atimesback.rs: one utimensat a path, a symlink's own atime, what is gone
+/// skipped, an immutable or append-only one's flags off for the moment),
+/// which reads `comm`'s records of the paths whose atime moved.  What PRUNE
+/// names is left out, with all below it.
+///
+/// The lists are in RAM (`RUN_DIR`, a tmpfs that is 10 % of RAM on the Linux
+/// rescue image) and a million-file tree's is some 200 MiB, so the before
+/// list is kept `gzip -1`ed (some 12 times smaller; gzip is on every Linux
+/// load runs on, busybox's too), and the after list is never a file: it goes
+/// from `sort` straight into `comm` (bash's process substitution).  The
+/// order of the reads is as with a file: `sort` writes nothing until `find`
+/// is done, so every read of the after listing (its readdirs move directory
+/// atimes) is over before `comm` has a record for atimes-back.
+///
+/// The before list is written to a `.part` file and renamed, under
+/// `pipefail`, so a `sort` or `gzip` that fails (ENOSPC) fails the step and
+/// leaves no list for "if-missing" to take as done (`find`'s own status is
+/// ignored, as it always was: a btrfs loop it won't go into is an error to
+/// it).  "restore" fails on a list missing, cut short or damaged (gzip's
+/// CRC); an after list cut short only sends atimes-back more records, each
+/// set to the atime the restore gave it.  "before" also removes the
+/// uncompressed lists an older bko-holt left in `RUN_DIR`.  Every form needs
+/// bash (`Builder::atimes_cmd`).
 ///
 /// DIRS are directories listed by name, beside what `find` comes to from T:
 /// the mount points a btrfs subvolume shows bare where it appears again
@@ -8175,6 +8192,14 @@ pub(crate) fn atimes_cmd_in(
     dirs: &[String],
     run_keep: Option<&str>,
 ) -> String {
+    let exe = std::env::current_exe()
+        .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
+    atimes_script(RUN_DIR, &exe, t, what, prune, dirs, run_keep)
+}
+
+/// The `find` of `atimes_cmd_in`'s listing (one, or a group of two with
+/// DIRS), unsorted.
+fn atimes_find(t: &str, prune: &[String], dirs: &[String], run_keep: Option<&str>) -> String {
     let more: String = prune
         .iter()
         .map(|p| format!(" -o -path {}", shell_quote(p)))
@@ -8203,19 +8228,64 @@ pub(crate) fn atimes_cmd_in(
             dirs.join(" ")
         );
     }
-    let list = format!("{find} | LC_ALL=C sort -z");
-    let b = format!("{RUN_DIR}/atimes.before");
+    find
+}
+
+/// `atimes_cmd_in`'s listing: every record, sorted for `comm`, on stdout.
+pub(crate) fn atimes_list(
+    t: &str,
+    prune: &[String],
+    dirs: &[String],
+    run_keep: Option<&str>,
+) -> String {
+    format!("{} | LC_ALL=C sort -z", atimes_find(t, prune, dirs, run_keep))
+}
+
+/// `atimes_cmd_in` with the list in RUN (a directory of the tests' own) and
+/// EXE run as atimes-back's command (a stand-in in the tests).
+pub(crate) fn atimes_script(
+    run: &str,
+    exe: &str,
+    t: &str,
+    what: &str,
+    prune: &[String],
+    dirs: &[String],
+    run_keep: Option<&str>,
+) -> String {
+    let r = shell_quote(run);
+    let b = shell_quote(&format!("{run}/atimes.before.gz"));
+    let part = shell_quote(&format!("{run}/atimes.before.gz.part"));
+    let find = atimes_find(t, prune, dirs, run_keep);
+    let write = format!(
+        "mkdir -p -m 700 {r} && rm -f {old} {oldafter} {b} {part} && {{ {{ {find}; true; }} | LC_ALL=C sort -z | gzip -1 > {part} && mv -f {part} {b} || {{ rm -f {part}; false; }}; }}",
+        old = shell_quote(&format!("{run}/atimes.before")),
+        oldafter = shell_quote(&format!("{run}/atimes.after")),
+    );
     if what == "before" {
-        format!("mkdir -p -m 700 {RUN_DIR} && {list} > {b}")
+        format!("set -o pipefail; {write}")
     } else if what == "if-missing" {
-        format!("[ -s {b} ] || {{ mkdir -p -m 700 {RUN_DIR} && {list} > {b}; }}")
+        format!("set -o pipefail; [ -s {b} ] || {{ {write}; }}")
     } else {
-        let exe = std::env::current_exe()
-            .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
         format!(
-            "{list} > {RUN_DIR}/atimes.after && LC_ALL=C comm -z -23 {b} {RUN_DIR}/atimes.after | {} atimes-back",
-            shell_quote(&exe)
+            "set -o pipefail; gzip -dc {b} | LC_ALL=C comm -z -23 - <({}) | {} atimes-back",
+            atimes_list(t, prune, dirs, run_keep),
+            shell_quote(exe)
         )
+    }
+}
+
+/// For tests: every step of TEXT (`Cmd::shell`s) that names the atimes list
+/// is run by bash (`Builder::atimes_cmd`: pipefail and the process
+/// substitution are bash's), and there is one.
+#[cfg(test)]
+pub(crate) fn assert_atimes_by_bash(text: &str) {
+    let steps: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.starts_with('#') && l.contains("atimes.before"))
+        .collect();
+    assert!(!steps.is_empty(), "no atimes step: {text}");
+    for l in steps {
+        assert!(l.starts_with("bash -c "), "{l}");
     }
 }
 
@@ -8349,7 +8419,7 @@ impl Builder<'_> {
         // reads gets its atime bumped: each file's atime, as the restore
         // set it, is kept here and put back at the end.
         out.extend(self.root_atime_remount(&t));
-        out.push(Cmd::new(&["sh", "-c", &self.atimes(&t, "if-missing")]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
+        out.push(self.atimes_cmd(&t, "if-missing"));
         out.extend(self.rewrite_cmd(false));
         // LVM's devices file (RHEL, Fedora): LVM run in the chroot (by dracut)
         // would record the rescue system's names for the PVs in it; it's
@@ -9372,6 +9442,17 @@ impl Builder<'_> {
         atimes_cmd_in(t, what, &self.ro_shared(), &self.atime_dirs(), keep)
     }
 
+    /// The step of `atimes` WHAT ("before", "if-missing" or "restore"), run
+    /// with bash (pipefail, and the after list's process substitution).
+    pub(crate) fn atimes_cmd(&self, t: &str, what: &str) -> Cmd {
+        let why = match what {
+            "before" => "the atimes the restore set, for boot to put back after its reads",
+            "if-missing" => "the restored atimes (the restore stage lists them), to put back after this stage's reads",
+            _ => "the atimes this stage's reads changed, put back",
+        };
+        Cmd::new(&["bash", "-c", &self.atimes(t, what)]).why(why)
+    }
+
     /// The dump's `storage.btrfs` entry of the filesystem on source device
     /// DEV.
     pub(crate) fn btrfs_fs_on(&self, dev: &str) -> Option<Value> {
@@ -9571,10 +9652,7 @@ impl Builder<'_> {
     pub(crate) fn boot_tail(&mut self, t: &str) -> Vec<Cmd> {
         let mut out = Vec::new();
         // Last but for read-only flags: nothing may read the tree after this.
-        out.push(
-            Cmd::new(&["bash", "-c", &self.atimes(t, "restore")])
-                .why("the atimes this stage's reads changed, put back"),
-        );
+        out.push(self.atimes_cmd(t, "restore"));
         // Read-only btrfs subvolumes: set now that the restore filled them,
         // and after the atimes are put back (touch can't on a read-only one).
         for fs in self.layout.arr(&["storage", "btrfs"]).to_vec() {

@@ -1026,11 +1026,13 @@ pub(crate) mod tests {
         );
     }
 
-    /// An Ultramarine 45 /usr/lib/os-release: ID, VERSION_ID (which
-    /// ultramarine-bootstrap.sh checks in the image) and ID_LIKE as
-    /// docs/design/ultramarine.md records them; the other fields in Fedora's
+    /// An Ultramarine 45 /usr/lib/os-release: ID, VERSION_ID,
+    /// VERSION_CODENAME and PRETTY_NAME as the dump of the system installed
+    /// on g3 has them (BackShot1 run ultramarine-45-20261214-183514), NAME
+    /// and VERSION as its BLS entries' titles, ID_LIKE as
+    /// docs/design/ultramarine.md records it; the other fields in Fedora's
     /// shape, not copied from an installed system.
-    const ULTRAMARINE45: &str = "NAME=\"Ultramarine Linux\"\nVERSION=\"45 (Cyberdyne)\"\nID=ultramarine\nID_LIKE=fedora\nVERSION_ID=45\nVERSION_CODENAME=\"cyberdyne\"\nPLATFORM_ID=\"platform:f45\"\nPRETTY_NAME=\"Ultramarine Linux 45 (Cyberdyne)\"\nANSI_COLOR=\"0;38;2;60;110;180\"\nLOGO=fedora-logo-icon\nCPE_NAME=\"cpe:/o:fyralabs:ultramarine:45\"\nDEFAULT_HOSTNAME=\"ultramarine\"\nHOME_URL=\"https://ultramarine-linux.org/\"\nSUPPORT_URL=\"https://ultramarine-linux.org/community\"\nBUG_REPORT_URL=\"https://github.com/Ultramarine-Linux/issues/issues\"\nVARIANT=\"KDE Plasma Edition\"\nVARIANT_ID=kde\n";
+    const ULTRAMARINE45: &str = "NAME=\"Ultramarine\"\nVERSION=\"45 (Cyberdyne)\"\nID=ultramarine\nID_LIKE=fedora\nVERSION_ID=45\nVERSION_CODENAME=\"cyberdyne\"\nPLATFORM_ID=\"platform:f45\"\nPRETTY_NAME=\"Ultramarine 45\"\nANSI_COLOR=\"0;38;2;60;110;180\"\nLOGO=fedora-logo-icon\nCPE_NAME=\"cpe:/o:fyralabs:ultramarine:45\"\nDEFAULT_HOSTNAME=\"ultramarine\"\nHOME_URL=\"https://ultramarine-linux.org/\"\nSUPPORT_URL=\"https://ultramarine-linux.org/community\"\nBUG_REPORT_URL=\"https://github.com/Ultramarine-Linux/issues/issues\"\nVARIANT=\"KDE Plasma Edition\"\nVARIANT_ID=kde\n";
 
     #[test]
     fn ultramarine45() {

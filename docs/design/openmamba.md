@@ -6,7 +6,8 @@
 stopped at the bootstrap's own checks, rehearsal 3 at one wrong expectation
 of the installed system's (/ is 555 at boot); all fixed ("Rehearsal",
 below). Rehearsal 4 (Chopin, 5d94bcb3) PASSed: 59 checks, 0 FAIL, all three
-boots. Gate step 2 met; next, bko-holt's support.
+boots. Gate step 2 met. Gate step 3: bko-holt's support (46179224, "What
+bko-holt has"); its HoltTest guest waits for the user's OK.
 Branch `os/openmamba`, worktree `~/git/backotter-os-openmamba`, cut from
 origin/main 7e83c4a7.
 
@@ -144,32 +145,126 @@ lp, video, filesharing, sysadmin, lpadmin, audio, systemd-journal; home 0700
 then chmod 0711 by postinstall; hostname `${first}-${product}`. Time zone
 default Europe/London.
 
-## What bko-holt needs (expected)
+## What bko-holt has
 
-- A `SUPPORTED` row in `holt/src/osrel.rs`: `("openmamba", "*", "openmamba")`
-  (rolling; VERSION_ID moves with every snapshot).
-- Restore of the Arch-style btrfs subvolumes, `@snapshots` included, with
-  snapper's `root` config and its snapshots (as for CachyOS: *check* that the
-  existing "Arch's @snapshots" path in `load/shared.rs` covers it).
-- LUKS1 with GRUB cryptodisk and a keyfile in the initramfs: the restore
-  must recreate LUKS1 (not upgrade to LUKS2, which GRUB's cryptodisk of this
-  vintage may not open with argon2), `GRUB_ENABLE_CRYPTODISK`, the keyfile
-  and crypttab, then re-run dracut and `grub-install` / `grub-mkconfig`
-  under the plain names.
-- The swap file in `@swap` (NOCOW, no compression) remade, not copied.
-- Restore fidelity covers two things a stock install has (rehearsal 3):
-  `/.snapshots` carries a POSIX ACL, `user::rwx,group::r-x,
-  group:sysadmin:r-x,mask::r-x,other::---` (mode 750, shown as
-  `drwxr-x---+`): openmamba's snapper template has `ALLOW_GROUPS="sysadmin"`
-  and `SYNC_ACL="yes"` (upstream's default has neither), and snapper 0.13's
-  `Snapper::Snapper` calls `syncAcl()` whenever SYNC_ACL is yes, so the
-  installer's `snapper create` set it (each allowed group r-x, the mask
-  recalculated) and every snapper or snapperd start re-syncs it. The
-  restore must write the ACL as the source had it (the `system.posix_acl_access`
-  xattr), not rely on snapper's re-sync. And `/` is 555 on the running
-  system (systemd's `tmpfiles.d/root.conf`, `z / 555`, at every boot), so
-  that is what a backup of a running system records and a restore writes.
-- The rpmdb at `/var/lib/rpm`.
+Gate step 3 (46179224, 2026-12-15). One row and one gated initramfs arm;
+the rest of openmamba's install goes through paths that exist. Holt's
+tests: 1863 passed, 0 failed (`testvm/holt-warm test linux-og-openmamba`,
+on cinqcent).
+
+- **Done: the `SUPPORTED` row** (`holt/src/osrel.rs`):
+  `("openmamba", "*", "openmamba")`, any VERSION_ID (each snapshot's
+  month), and `osrel::tests::OPENMAMBA`, its os-release, with the test
+  `openmamba` (no ID_LIKE; a look-alike ID refused).
+- **Done: host-only dracut** (`holt/src/load/commands.rs`,
+  `OPENMAMBA_DRACUT_EACH_KERNEL` and `_TAB`, the arm in
+  `Builder::initramfs` after KaOS's). openmamba's dracut 113 has no
+  host-only default: /etc/dracut.conf only comments, and the subdirectories
+  of /usr/lib/dracut/dracut.conf.d it ships aren't read (the ISO's
+  squashfs, read on Clementi). Its installer (`dracut -f -H`) and kernel
+  %posttrans (`dracut -H -f -q`) pass `-H` themselves. Without the arm,
+  load's generic `DRACUT_EACH_KERNEL_TAB` would make a generic image, every
+  module and firmware in it, that GRUB reads through LUKS1 at each boot.
+  The scripts are the generic ones with `--hostonly` (the test
+  `openmamba_dracut_is_the_loop_host_only` holds them to that); the image
+  goes to /boot/initramfs-K.img, dracut's own choice with /boot/vmlinuz-K
+  there. The arm is gated on `os.id == "openmamba"`, so no other system's
+  plan changes (`openmamba_dracut_only_for_openmamba`: the same dump under
+  another ID gets `DRACUT_EACH_KERNEL_TAB`, as before). This changes
+  openmamba's restore output only; it needs the user's approval with the
+  HoltTest's fsmeta/judge comparison (below).
+- **Worked unchanged: LUKS1.** `Builder::luks` keeps version 1:
+  `luksFormat --type=luks1` with the source's UUID, cipher, key size, hash,
+  payload offset and slot 0's iterations, the volume key kept
+  (`luks1-digest` with the source's MK iterations), so GRUB 2.16's
+  cryptodisk opens it as before. crypttab's key `none` gives a passphrase
+  key; luksFormat asks for the new one.
+- **Not yet: the key file's keyslot.** The source has /crypto_keyfile.bin
+  in slot 1, carried into the initramfs by calamares-luks.conf's
+  `install_items`. On this branch load records only mkinitcpio's FILES= key
+  file (`Layout::encrypt_hook_key`), so the restored container has the
+  passphrase slot only. Boot is the same as the source's (two prompts,
+  GRUB's and the initramfs's: crypttab names no key, so the key file opens
+  nothing at boot there either), but the restored /crypto_keyfile.bin opens
+  no slot. os/mocaccino (user-approved 2026-12-12, not merged yet) adds a
+  generic `boot.initramfs.dracut_key` for exactly this (dracut's
+  install_items key file, the `rd.luks.uuid=` containers, proved with
+  `--test-passphrase`) and re-adds that slot. It is not copied here, so the
+  two branches don't conflict: once os/mocaccino is in main and main is
+  merged in, openmamba gets the slot back with no change of its own (check
+  it then, and update `openmamba_restore`'s keys assertion).
+- **Worked unchanged: GRUB.** The `("grub", true)` arm of the boot stage:
+  `grub-install --target=x86_64-efi --efi-directory=/boot/efi
+  --bootloader-id=openmamba --no-nvram` under the plain names (`grub_tool`,
+  `grub_dir` = /boot/grub from the dump), the id from the NVRAM entry's
+  `\EFI\openmamba\grubx64.efi` (`bootloader_id`), EFI/BOOT/BOOTX64.EFI
+  renewed as a copy since it was one on the source (`fallback_is_grub_copy`,
+  the ESP inventory's `same_as`), os-prober bound to `true`
+  (`qubes::os_prober_off`), `grub-mkconfig -o /boot/grub/grub.cfg` with the
+  source's LANG, and the NVRAM entry made again (`efi_entries`).
+  `GRUB_ENABLE_CRYPTODISK` and `rd.luks.uuid=` stay in the restored
+  /etc/default/grub. SELinux is disabled, so no setfiles.
+- **Worked unchanged: the subvolumes and snapper** (`load/shared.rs`, the
+  "Arch's @snapshots" case, as for CachyOS). @, @home, @cache, @log,
+  @snapshots and @swap are made in the top level and mounted with fstab's
+  options; snapshot 1 (`@snapshots/1/snapshot`, parent @) is left out of
+  the main restore, made a snapshot of @, restored `--exact --clone-from`
+  from the backup's /.snapshots/1/snapshot, and set read-only again.
+- **Not needed: remaking the swap file.** rustic-bko sets FS_NOCOW_FL on a
+  fresh file before writing its data (rustic_core's
+  `osattrs/linux.rs`, `FLAGS_BEFORE_DATA`) and writes a swap file whole,
+  not sparse, so the restored /swap/swapfile is a valid swap file with
+  `C` (and `m`) as on the source. Kubuntu 26.04's identical Calamares @swap
+  swap file passed BackShot1 that way (docs/design/kubuntu.md).
+- **Worked unchanged: `/` 555 and the /.snapshots ACL.** `/`'s mode,
+  owner, xattrs and times come from the layout's `snapshot_root`
+  (`load/rootmeta.rs`, `root-meta`). /.snapshots is @snapshots' root,
+  backed up through its mount; its `system.posix_acl_access` is an xattr
+  rustic-bko restores like any other (the mode after it), not left to
+  snapper's re-sync. HoltTest's fsmeta comparison checks both (its `acl`
+  kind, `testvm/compare/fsmeta.py`).
+- **Worked unchanged: the rpmdb.** Dump reads packages with `rpm -qa` from
+  /var/lib/rpm (`boot/packages.rs`); the generator is `dracut` by its
+  package.
+- **Scenario** (`holt/src/scenarios/openmamba.rs`): the "Encrypt system"
+  install as the bootstrap replays it (GPT, ESP, LUKS1 with two slots, the
+  six subvolumes and snapshot 1, the swap file, GRUB and its fallback copy,
+  the NVRAM entry). `openmamba_dump` checks what dump reads (no warnings);
+  `openmamba_restore` the plan: LUKS1's luksFormat line, the subvolumes and
+  mounts, the shared snapshot, the host-only dracut before grub-install,
+  the fallback copy, grub-mkconfig and efibootmgr, in that order, and no
+  `grub2-*`.
+
+## HoltTest guest (not built: needs the user's OK)
+
+An OS branch adds no guests; as for KaOS ("HoltTest guest" in
+docs/design/kaos.md), one `openmamba` guest for HoltTest1 needs the user's
+exception, built on one big host and kept there, never published.
+`openmamba-bootstrap-qemu.sh` would take `GUEST_OUT=DIR` and then:
+
+- install on a **virtio-blk** disk (`/dev/vda`, the serial on the device),
+  since host-only dracut leaves `virtio_blk` out of an NVMe install's image
+  and ht1.sh boots guests on virtio; the bootstrap's image check then wants
+  the virtio drivers;
+- boot with vm-run's **`--uefi --no-secure-boot`** firmware and store, so
+  the bootloader module's `openmamba` entry is in the store HoltTest boots;
+- after the rescue boot, boot `mamba` once from the disk with the
+  rehearsal's checks, typing the passphrase for **both prompts** (GRUB's
+  cryptodisk, then the initramfs's) through the monitor, then power off
+  cleanly; no BackShot steps;
+- read the store back (the `openmamba` entry for
+  `\EFI\openmamba\grubx64.efi`, ht1.sh's `GV_ENTRY`) and write DIR
+  (made as `DIR.part`, renamed; an existing one refused): `openmamba.qcow2`,
+  `uefi-vars.fd`, `vm-run-options` (`--uefi --no-secure-boot`),
+  `id_ed25519` and `.pub` (root's key), `luks-passphrase` (no newline).
+
+ht1.sh types `luks-passphrase` every 30 s until SSH answers, which covers
+both prompts if GRUB's prompt reads the same keyboard (open question 11
+says the rehearsal's typed boot took it). holt-bin's build has no openmamba
+yet, so until this branch is in main and promoted ht1.sh needs `HT_HOLT`
+set to a build of this branch. ram-sizes.tsv gets an `openmamba` row once
+measured. The run's fsmeta/judge comparison is what the user approves the
+host-only dracut change on.
 
 ## How the script replays the installer
 
@@ -494,7 +589,9 @@ Still open:
 
 ## Next
 
-The rehearsal passed (rehearsal 4). Next, bko-holt's `SUPPORTED` row and
-restore work ("What bko-holt needs"), and the BackShot1 row `bs-openmamba`
-in `bs1-all/rows.json` (lane g3, attended, two prompts per typed boot),
-which waits for this branch's merge.
+bko-holt's support is in (46179224, "What bko-holt has"). Next: the
+user's OK for a HoltTest guest ("HoltTest guest"), its HoltTest1 run and
+the approval of its restore comparison (the host-only dracut change); the
+key file's keyslot once os/mocaccino is merged; and the BackShot1 row
+`bs-openmamba` in `bs1-all/rows.json` (lane g3, attended, two prompts per
+typed boot), which waits for this branch's merge.

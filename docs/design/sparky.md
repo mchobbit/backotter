@@ -687,7 +687,7 @@ Asked for by the user, 2026-12-14, after the comparison above: the system's own
 directory goes before another system's boot entry ("Another system's boot
 entry", below). It changes where a restore writes GRUB, so it needs its own
 fsmeta/judge comparison. **Run on Chopin, 2026-12-14;
-waiting for the user's approval.** HoltTest1 with guests from
+approved by the user 2026-12-15.** HoltTest1 with guests from
 `make-foreign-fallback.sh --case other` (Ubuntu started through Debian's entry,
 the first of two). OLD is afd4ff7e (bko-holt ab156ba45e14), NEW 80d95f5a
 (b678f24bdced).
@@ -715,7 +715,7 @@ entry" below). Its comparison follows.
 
 ### This system's entry first: the comparison (2026-12-15)
 
-Run on Chopin, 2026-12-15; **waiting for the user's approval.** OLD is
+Run on Chopin, 2026-12-15; **approved by the user 2026-12-15.** OLD is
 80d95f5a (bko-holt b678f24bdced), NEW 5016c1d5 (069ddeba367c). Guests from
 `make-foreign-fallback.sh --case lost`: as `other`, but `EFI/debian/grub.cfg`
 searches a filesystem on no disk (Debian not in the backup), BootOrder Debian,
@@ -1012,7 +1012,7 @@ per-file list `/bkoscratch/god-wt/esp-compare-ff.txt`.
       A flag to override the problem (say, "the fallback is not mine")
       is the user's call; not done.
     - **Another system's boot entry (done 2026-12-14, asked for by the
-      user; compared 2026-12-14 and 2026-12-15, not yet approved).** `bootloader_id()` takes the
+      user; compared 2026-12-14 and 2026-12-15, approved by the user 2026-12-15).** `bootloader_id()` takes the
       entry that started the source, then `BootOrder`. When Ubuntu was
       started from Debian's GRUB menu that is `\EFI\debian\shimx64.efi`,
       and load wrote Ubuntu's GRUB over Debian's. Now the generic GRUB
@@ -1096,7 +1096,7 @@ per-file list `/bkoscratch/god-wt/esp-compare-ff.txt`.
       puts this system's entry first (next item).
 
     - **This system's entry first (done 2026-12-15, the user's decision:
-      "Yes, put it first"; compared 2026-12-15, not yet approved).** In the
+      "Yes, put it first"; compared 2026-12-15, approved by the user 2026-12-15).** In the
       generic GRUB step on UEFI, of every distribution, whether or not an
       entry was passed over above (Ubuntu started by its own entry from the
       firmware's menu, Debian's still first in `BootOrder`, is the same

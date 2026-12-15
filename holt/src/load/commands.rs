@@ -6198,6 +6198,16 @@ impl Builder<'_> {
                     mounts.push(Mount { target, subvol });
                 }
             }
+            // The subvolumes the source had mounted with no fstab line,
+            // which the mount stage mounts too (load/unlisted.rs).
+            for (target, sv, dev) in self.unlisted_btrfs() {
+                if devs.contains(&dev) && !mounts.iter().any(|m: &Mount| m.target == target) {
+                    mounts.push(Mount {
+                        target,
+                        subvol: strip(&sv),
+                    });
+                }
+            }
             // KDE Linux: its tree is the top level at / (load/kdelinux.rs),
             // whatever fstab says.  A line the user added (the same btrfs's
             // subvol=/ at /mnt/top) would plan the shared snapshots from
@@ -6764,6 +6774,11 @@ impl Builder<'_> {
                 ));
                 continue;
             }
+            // A noauto line the source hadn't mounted: not in the backup
+            // (load/unlisted.rs).
+            if self.noauto_unmounted(e, &file, &src) {
+                continue;
+            }
             if fell_back {
                 self.notes.push(format!(
                     "fstab's {file} ({}, {ty}) names no device the dump could resolve; mounted from {src}, which the source had mounted there when it was dumped, so that the backup's files under {file} go back on it",
@@ -7026,6 +7041,13 @@ impl Builder<'_> {
             let extra = self.gpt_auto_esp_mounts(&have);
             ms.extend(extra);
         }
+        // The filesystems the source had mounted with no fstab line (a
+        // .mount unit, gpt-auto's /home): at their backup sources' paths
+        // (load/unlisted.rs).  On generic Linux: the systems with a tree of
+        // their own, ABRoot and the BSDs mount theirs above.
+        let have: Vec<String> = ms.iter().map(|(p, _)| p.clone()).collect();
+        let extra = self.unlisted_mounts(&have);
+        ms.extend(extra);
         ms.sort_by(|a, b| {
             let depth = |p: &str| if p == "/" { 0 } else { p.matches('/').count() };
             depth(&a.0).cmp(&depth(&b.0)).then(a.0.cmp(&b.0))

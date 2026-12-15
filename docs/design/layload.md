@@ -356,6 +356,28 @@ there resolves: the backup's files under it are that file system's, and
 restored into the one below they'd be hidden by the restored system's own
 mount.  A Note says so.  Otherwise the line isn't mounted, with a Note.
 
+The tree is the backup's (`storage.backup_sources`), which fstab need not
+cover (audit cmds2-1, cmds2-7; load/unlisted.rs):
+
+- A filesystem the source had mounted with no fstab line (a systemd
+  `.mount` unit, Proxmox VE's directory storage, gpt-auto's /home, one
+  mounted by hand) is mounted at its backup source's path, as the source
+  had it (its root, or the btrfs subvolume; vfat with the source's
+  options, btrfs with its `subvol=` and compression), on generic Linux
+  (not the systems with a tree of their own, `ABRoot` or the BSDs).  A
+  Note says so.  One load can't mount so (not a filesystem load makes, a
+  directory of one bound there, not restored, an ostree system's) is said
+  in a Note: its files go into the filesystem below.  The ESP a running
+  system's dump has at /efi or /boot with no fstab line (gpt-auto's) is
+  left as before, with a Note (stick-stacks.md D9).
+- A `noauto` line (without `x-systemd.automount`) that the source hadn't
+  mounted when it was dumped (no mount and no backup source at its path)
+  has none of its files in the backup: what the backup has there is the
+  filesystem below's.  It isn't mounted, with a Note.  /boot, what is
+  below it, /efi and an ESP are mounted all the same, since the boot stage
+  writes there, with a Note that the backup has none of their files.  A
+  dump without backup sources can't tell, and mounts it.
+
 A btrfs whose superblock has `compress_zstd` while no compression property
 and no fstab `compress` option says so is mounted with
 `compress-force=zstd` added, so its files come back compressed as they

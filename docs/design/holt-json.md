@@ -1879,7 +1879,7 @@ lists every one.
 | `key_file_unsafe` | new, `--json` only, among the plan's checks | `name`, `path`, `check` | internal (bko-rescue's files) |
 | `password_needed` | new, `--json` only (`--repo` without `--password-file`) | | Repository |
 | `repo_has_password` | new, `--json` only | | internal |
-| `erase_required` | new (J19; in text mode too since audit mut-1, where the run would wipe it): a target that isn't blank, not in `--erase`, no record of this session | `disk`, `target`, `ours`, `same_identity` | Review with the disk in the ERASED list, or Start again |
+| `erase_required` | new (J19; in text mode too since audit mut-1, where the run would wipe it, or where this session's records put its source disk on another disk): a target that isn't blank, not in `--erase`, no record of this session | `disk`, `target`, `ours`, `same_identity`; `recorded_on` (text mode only, the other disks) | Review with the disk in the ERASED list, or Start again |
 | `remake_after_restore` | new, `--json` only (J19): `assemble` or `format` would run again on a target this session's restore has begun on, with no `partition` in the same run wiping it first | `disk`, `target`, `stage` | Resume's Start again, or `--only open` |
 | `open_refused` | new, `--json` `--only open` (J14, RT10o): a target this session has no partition record of isn't an earlier restore's (`target::resumable`): its table isn't the layout's, it doesn't carry the layout's identifiers, it is the source machine's own disk (`same_identity`), or it can't be told from it (no WWID or serial on either side to compare; RT10o's review) | `disk`, `target`, `why` (`table`, `not_ours`, `same_identity`, `unknown_identity`) | Resume's Start again |
 | `key_lost` | new, `--only open` (J14, RT10o): a container whose only key was load's temporary one (no `--key-file` for it) can't be opened: the key's file is gone (a reboot), or, for LUKS and GELI, this session's boot replaced it with the restored key file | `name`, `kind`, `path` | Start again, or `--key-file NAME=FILE` with a key it opens with |
@@ -2411,6 +2411,28 @@ mut-1, for a run that would wipe (below):
   disk unchanged, which restores nothing, as it always did.  The way on
   for a run that would wipe is `--erase` the disk, or `--only open` after
   a reboot onto a `resumable` disk.
+- Two residuals of that, closed in text mode (audit mut-1, residuals 1
+  and 2).  A run that wipes nothing is still refused on a target with no
+  record when this session's records put the same source disk on another
+  disk (`target::recorded_elsewhere`: a partition record of this layout
+  and source disk in `RUN_DIR/partitioned`, or `restore.started` of this
+  layout naming another target for it).  Without `--map` the mapping takes
+  the source's own disk by its identity, so a resume of a restore onto
+  another disk (`--only restore`) went on over the old system in place,
+  writing the backup's older files over it.  The `erase_required` text
+  names the disks the records name and says to give `--map SRC=DISK`, or
+  `--erase` to restore onto this one instead; its fields gain
+  `recorded_on`.  A reboot clears the records, and then the run goes on as
+  before.  And a `--through` run that skips partition, assemble, format
+  and restore as done already, with no partition record of this session
+  on its targets and no `restore.started` of this layout onto them (the
+  source's own disk unchanged, with no `--erase`), still ends 0 but
+  prints a WARNING on standard error (and in load.log) that nothing was
+  restored, because the plan found nothing to do, and that `--erase`
+  wipes and restores.  `--json` is unchanged: its gate already refuses
+  both, and its restore row is done only with this session's
+  `restore.done`, written with `restore.started`, so the warning has no
+  `--json` path and no event.
 
 ### Resume after a reboot: the `open` stage (J14)
 

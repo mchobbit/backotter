@@ -1002,7 +1002,16 @@ The tool erases disks.  So:
    refused (`erase_required`, the gate holt-json.md's J19 describes, in
    text mode too since audit mut-1): taken as found, it was wiped whenever
    the partition stage ran.  A run that wipes nothing (later stages, as a
-   resume after a reboot runs them) takes it as found, as before.  Load's
+   resume after a reboot runs them) takes it as found, as before, unless
+   this session's records (a partition record, `restore.started`) put the
+   same source disk on another disk: then the run is still refused,
+   naming that disk and `--map SRC=DISK` (without `--map` the mapping takes
+   the source's own disk by its identity, and `--only restore` would write
+   the backup's older files over the old system in place).  A `--through`
+   run that skips partition, format and restore as done on such a disk
+   (the source's own disk unchanged, with no `--erase`) still ends 0, but
+   with a WARNING that nothing was restored and that `--erase` wipes and
+   restores.  Load's
    own is anything in the disk's stack mounted under `--target`, or a pool of the layout's imported there, from an
    earlier partial run: never let go of; when the partition stage won't
    run, nothing is refused either, and when it will (`--only partition`,

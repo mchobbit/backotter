@@ -983,7 +983,34 @@ fn check_listed(
                     .iter()
                     .any(|(t, w)| !w.is_empty() && p.str_field("target") == Some(t.as_str()))
             };
-            problems.extend(gate.into_iter().filter(wiped));
+            for p in gate {
+                if wiped(&p) {
+                    problems.push(p);
+                    continue;
+                }
+                // A run that wipes nothing, but this session's records
+                // (a partition record, restore.started) put the source
+                // disk on another disk than this target: without --map the
+                // mapping takes the source's own disk, and a resume would
+                // go on over the old system in place (`--only restore`
+                // writing the backup's older files over it).  Still
+                // refused, saying which disk and what to pass.  With no
+                // record (a reboot cleared them), as before.
+                let (Some(src), Some(tgt)) = (p.str_field("disk"), p.str_field("target")) else {
+                    continue;
+                };
+                let (Some(d), Some(t)) = (layout.disk(src), system.disk(tgt)) else {
+                    continue;
+                };
+                let elsewhere = target::recorded_elsewhere(layout, d, tgt, sys);
+                if !elsewhere.is_empty() {
+                    let by_map = opts.maps.iter().any(|(s, _)| s == src);
+                    let src = src.to_string();
+                    problems.push(target::elsewhere_problem(
+                        p, &src, t, &elsewhere, &system, by_map,
+                    ));
+                }
+            }
         }
     }
     let json = opts.json.then(|| {
@@ -2386,6 +2413,92 @@ mod tests {
             }
         }
         assert!(seen > 100, "{seen}");
+    }
+
+    /// Audit mut-1, residual 3 of its text-mode gate: text mode refuses
+    /// a run without --erase only on a target `would_run`'s `writes` names,
+    /// so a creating step's `Cmd::on` (from `disks_under`, `pool_disks`)
+    /// is now a safety input: a step that makes something on several disks
+    /// must name each of them, or a run that remakes it over the source's
+    /// own disks would be let by on all but one.  Pinned for a btrfs
+    /// filesystem made on two disks' partitions (fedora44-raid: vda3 and
+    /// vdb3, `mkfs.btrfs` in format) and a pool on two disks
+    /// (ubuntu26-zfsmirror: `zpool create` in assemble), each disk mapped:
+    /// the step is on both, and `--only format` or `--only assemble` writes
+    /// both targets.
+    #[test]
+    fn a_step_making_one_thing_on_two_disks_writes_both_targets() {
+        let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("corpus");
+        let t = tree();
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let system = target::System {
+            disks: vec![],
+            mounts: vec![],
+            pools: vec![],
+            pvs: vec![],
+            devs: vec![],
+            swaps: vec![],
+        };
+        for (dir, stage, what) in [
+            ("fedora44-raid", Stage::Format, "mkfs.btrfs"),
+            ("ubuntu26-zfsmirror", Stage::Assemble, "zpool create"),
+        ] {
+            let l = Layout::from_json(
+                crate::json::parse(
+                    &std::fs::read_to_string(corpus.join(dir).join("src.json")).unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let pairs: Vec<(String, String)> = l
+                .disks
+                .iter()
+                .filter(|d| d.used)
+                .enumerate()
+                .map(|(i, d)| (d.name.clone(), format!("sd{}", (b'q' + i as u8) as char)))
+                .collect();
+            let targets: Vec<&str> = pairs
+                .iter()
+                .filter(|(s, _)| s == "vda" || s == "vdb")
+                .map(|(_, t)| t.as_str())
+                .collect();
+            assert_eq!(targets.len(), 2, "{dir}: {pairs:?}");
+            let m = Mapping {
+                pairs: pairs.clone(),
+                ..Mapping::default()
+            };
+            let o = opts(&["--repo", "/srv/r", "--only", stage.name()]);
+            let b = commands::build(&l, &o, &m);
+            let steps: Vec<&commands::Cmd> = b
+                .stage(stage)
+                .iter()
+                .filter(|c| !c.is_note() && c.check.is_none() && c.shell().contains(what))
+                .collect();
+            assert_eq!(steps.len(), 1, "{dir}: {what}: {:?}", b.stage(stage));
+            let c = steps[0];
+            for d in ["vda", "vdb"] {
+                assert!(
+                    c.on.iter().any(|x| x == d),
+                    "{dir}: {what} not on {d}: {:?}: {}",
+                    c.on,
+                    c.shell()
+                );
+            }
+            let would = would_run(&l, &o, &sys, &system, &m, &b, || {
+                unreachable!("--only reads no rows")
+            });
+            for tgt in &targets {
+                let w = would.writes.iter().find(|(t, _)| t == tgt).map(|(_, w)| w);
+                assert_eq!(
+                    w,
+                    Some(&vec![stage.name()]),
+                    "{dir}: {tgt}: {:?}",
+                    would.writes
+                );
+            }
+        }
     }
 
     /// A password in --repo's URL: refused, and replaced wherever the

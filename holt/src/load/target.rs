@@ -1758,6 +1758,103 @@ pub fn erase_gate(
     out
 }
 
+/// The disks other than TGT this session's records put LAYOUT's disk D on,
+/// each with the record that says so: a partition record of D (one in
+/// `RUN_DIR/partitioned` whose layout and source lines are this layout's
+/// and D's), and restore.started of this layout naming D's target.  Text
+/// mode's erase gate keeps refusing a run that wipes nothing on a target
+/// with no record when they name another disk: without --map, the mapping
+/// takes the source's own disk (`same_identity`), so a resume would go on
+/// over the old system in place (audit mut-1, residual 1).  A reboot
+/// clears both, and then nothing is found.
+pub fn recorded_elsewhere(
+    layout: &Layout,
+    d: &Disk,
+    tgt: &str,
+    sys: &Sys,
+) -> Vec<(String, &'static str)> {
+    let head = format!(
+        "layout {} {}",
+        layout.hostname(),
+        layout.str_at(&["generated"]).unwrap_or("-")
+    );
+    let source = format!("source {}", d.name);
+    let mut out: Vec<(String, &'static str)> = Vec::new();
+    for name in sys.list(&format!("{RUN_DIR}/partitioned")) {
+        if name == tgt {
+            continue;
+        }
+        let Some(r) = sys.read(&table_record(&name)) else {
+            continue;
+        };
+        let mut lines = r.lines();
+        if lines.next() == Some(head.as_str()) && lines.next() == Some(source.as_str()) {
+            out.push((name, "its partition record"));
+        }
+    }
+    if let Some(r) = sys.read(&super::status::restore_started_marker()) {
+        let mut lines = r.lines();
+        if lines.next() == Some(head.as_str()) {
+            for l in lines {
+                let mut w = l.split_whitespace();
+                if let (Some("target"), Some(s), Some(t)) = (w.next(), w.next(), w.next()) {
+                    if s == d.name && t != tgt {
+                        out.push((t.to_string(), "restore.started"));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The erase gate's refusal P (`erase_required`) of SRC's target T,
+/// reworded for when this session's records put SRC on other disks
+/// (`recorded_elsewhere`, ELSEWHERE): which disks, and what to pass
+/// (BY_MAP: --map named T).  Its fields stay, with `recorded_on` (those disks) added.
+pub fn elsewhere_problem(
+    mut p: Problem,
+    src: &str,
+    t: &TargetDisk,
+    elsewhere: &[(String, &'static str)],
+    system: &System,
+    by_map: bool,
+) -> Problem {
+    let path_of = |n: &str| system.disk(n).map_or_else(|| format!("/dev/{n}"), TargetDisk::path);
+    let mut disks: Vec<&str> = Vec::new();
+    for (n, _) in elsewhere {
+        if !disks.contains(&n.as_str()) {
+            disks.push(n);
+        }
+    }
+    let named = disks
+        .iter()
+        .map(|n| {
+            let what: Vec<&str> = elsewhere
+                .iter()
+                .filter(|(m, _)| m == n)
+                .map(|(_, w)| *w)
+                .collect();
+            format!("{} ({})", path_of(n), what.join(", "))
+        })
+        .collect::<Vec<_>>()
+        .join(" and ");
+    let first = disks.first().copied().unwrap_or_default();
+    let here = t.path();
+    let why = if by_map {
+        ""
+    } else {
+        " (with no --map, it is the disk with the dump's identity: the source's own)"
+    };
+    p.text = format!(
+        "{src} -> {here}: this session's records put {src} on {named}, not on {here}, which isn't blank and has no record that load wrote it{why}; give --map {src}={first} to go on with the restore there, or, to restore onto {here} instead, give --erase {here} (the partition stage then wipes it)"
+    );
+    p.with(
+        "recorded_on",
+        disks.iter().map(|n| (*n).to_string()).collect::<Vec<_>>(),
+    )
+}
+
 /// Why a target with no record of this session can't be opened and taken
 /// as load's own by the open stage (J14): `resumable`'s refusal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1219,9 +1219,35 @@ class Drivers(Base):
         os.symlink(fn / "nvme/nvme0", t / "block/nvme0n1/device")
         return f"{t}/block/nvme0n1/device"
 
-    def kernel(self, *kos, builtin="", alias=None, builtin_alias=None):
+    def sata_disk(self, sd_linked=False):
+        """/sys/block/sda/device: g3's SATA disk as its rescue stick showed
+        it (2026-12-15): the scsi_device 0:0:0:0 (driver sd, modalias
+        scsi:t-0x00) under target0:0:0, host0 and ata1 (no drivers), under
+        the AHCI function ahci binds (a module).  sd_linked False: the
+        stick's Ubuntu kernel, sd_mod built in (no module link)."""
+        t = self.tmp("mamba-sys-")
+        fn = t / "devices/pci0000:00/0000:00:17.0"
+        self.bind(t, fn, "ahci", "pci")
+        (fn / "modalias").write_text("pci:v00008086d000002D3sv00008086sd00007270bc01sc06i01\n")
+        host = fn / "ata1/host0"
+        for d in (host, host / "target0:0:0"):
+            d.mkdir(parents=True)
+            os.symlink(t / "bus/scsi", d / "subsystem")
+        dev = host / "target0:0:0/0:0:0:0"
+        self.bind(t, dev, "sd_mod" if sd_linked else "sd", "scsi", linked=sd_linked)
+        (dev / "modalias").write_text("scsi:t-0x00\n")
+        (t / "block/sda").mkdir(parents=True)
+        os.symlink(dev, t / "block/sda/device")
+        return f"{t}/block/sda/device"
+
+    def kernel(self, *kos, builtin="", alias=None, builtin_alias=None, modinfo=None):
+        """An image kernel's modules directory; modinfo: its
+        modules.builtin.modinfo, as (MODULE, KEY, VALUE) entries."""
         t = self.tmp("mamba-mod-")
         (t / "modules.builtin").write_text(builtin)
+        if modinfo is not None:
+            (t / "modules.builtin.modinfo").write_bytes(b"".join(f"{m}.{k}={v}".encode() + b"\0"
+                                                                for m, k, v in modinfo))
         if alias is not None:
             (t / "modules.alias").write_text(alias)
         if builtin_alias is not None:
@@ -1274,12 +1300,75 @@ class Drivers(Base):
                          ("virtio:d00000002", "")):
             self.assertEqual(self.out(f"alias_modules {k} '{ma}'"), want, ma)
         self.assertEqual(self.out(f"alias_modules {self.kernel()} virtio:d00000002v00001AF4"), "")
+        # modules.builtin.modinfo's aliases (only its "alias" keys), and
+        # fnmatch's [!...].
+        k = self.kernel(modinfo=self.SD_MODINFO + (("odd", "alias", "x:[!a]*"), ("odd", "aliasx", "scsi:*")))
+        for ma, want in (("scsi:t-0x00", "sd_mod\n"), ("scsi:t-0x0e", "sd_mod\n"), ("scsi:t-0x01", ""),
+                         ("SCSI core", ""), ("x:b1", "odd\n"), ("x:a1", "")):
+            self.assertEqual(self.out(f"alias_modules {k} '{ma}'"), want, ma)
 
     def test_nvme(self):
         d = self.nvme_disk()
         self.assertEqual(self.out(f"disk_modules {d} {self.kernel()}").split(), ["nvme"])
         self.assertEqual(self.out(f"disk_need {d} {self.kernel('drivers/nvme/host/nvme.ko.xz')}"), "nvme\n")
         self.assertEqual(self.out(f"disk_need {d} {self.kernel(builtin='kernel/drivers/nvme/host/nvme.ko')}"), "nvme\n")
+
+    # openmamba 6.18.67's own lines (its modules.builtin.modinfo; it ships
+    # no text modules.builtin.alias) and its AHCI alias.
+    SD_MODINFO = (("scsi_mod", "description", "SCSI core"), ("sd_mod", "description", "SCSI disk (sd) driver"),
+                  ("sd_mod", "alias", "scsi:t-0x14*"), ("sd_mod", "alias", "scsi:t-0x0e*"),
+                  ("sd_mod", "alias", "scsi:t-0x07*"), ("sd_mod", "alias", "scsi:t-0x00*"),
+                  ("sd_mod", "alias", "block-major-8-*"), ("sd_mod", "license", "GPL"))
+    SD_BUILTIN = "kernel/drivers/scsi/scsi_mod.ko\nkernel/drivers/scsi/sd_mod.ko\n"
+    AHCI_ALIAS = "alias pci:v*d*sv*sd*bc01sc06i01* ahci\nalias pci:v00008086d000002D3sv*sd*bc*sc*i* ahci\n"
+    AHCI_KOS = ("drivers/ata/ahci.ko.xz", "drivers/ata/libahci.ko.xz", "drivers/ata/libata.ko.xz")
+
+    def test_sata_sd_built_in(self):
+        # BackShot1 on g3, first try (2026-12-15): the stick has sd built in
+        # (sd's driver has no module link) and so has the image, whose
+        # aliases for it are only in modules.builtin.modinfo: sd_mod, not
+        # "sd", which no module is called.
+        d = self.sata_disk()
+        k = self.kernel(*self.AHCI_KOS, builtin=self.SD_BUILTIN, alias=self.AHCI_ALIAS, modinfo=self.SD_MODINFO)
+        self.assertEqual(self.out(f"alias_modules {k} scsi:t-0x00"), "sd_mod\n")
+        self.assertEqual(self.out(f"disk_modules {d} {k}").split(), ["sd_mod", "ahci"])
+        self.assertEqual(self.out(f"disk_modules {d} {k} own").split(), ["sd_mod", "ahci"])
+        need = self.out(f"disk_need {d} {k}").split()
+        self.assertEqual(need, ["ahci", "sd_mod"])
+        # After dracut -H: sd_mod is built in, ahci must be in the image.
+        ahci = f"usr/lib/modules/{KVER}/kernel/drivers/ata/ahci.ko.xz"
+        self.assertEqual(self.out(f"initramfs_lacks_modules '{ahci}' {k}/modules.builtin {' '.join(need)}"), "")
+        self.assertEqual(self.out(f"initramfs_lacks_modules 'x/libata.ko.xz' {k}/modules.builtin {' '.join(need)}"),
+                         "ahci.ko\n")
+        # The stick with sd_mod a module: its link names it.
+        self.assertEqual(self.out(f"disk_modules {self.sata_disk(sd_linked=True)} {k} own").split(), ["sd_mod", "ahci"])
+
+    def test_sata_sd_a_module_in_the_image(self):
+        d = self.sata_disk()
+        k = self.kernel("drivers/scsi/sd_mod.ko.xz", *self.AHCI_KOS,
+                        alias="alias scsi:t-0x00* sd_mod\nalias scsi:t-0x0e* sd_mod\n" + self.AHCI_ALIAS)
+        need = self.out(f"disk_need {d} {k}").split()
+        self.assertEqual(need, ["ahci", "sd_mod"])
+        ahci = f"usr/lib/modules/{KVER}/kernel/drivers/ata/ahci.ko.xz"
+        self.assertEqual(self.out(f"initramfs_lacks_modules '{ahci}' {k}/modules.builtin {' '.join(need)}"),
+                         "sd_mod.ko\n")
+        self.assertEqual(self.out(f"initramfs_lacks_modules '{ahci}\nx/sd_mod.ko.xz' {k}/modules.builtin "
+                                  f"{' '.join(need)}"), "")
+
+    def test_sata_image_lacks_the_driver(self):
+        # Without sd_mod (no alias claims scsi:t-0x00, no sd): refused
+        # before the erase; likewise without ahci.
+        d = self.sata_disk()
+        k = self.kernel(*self.AHCI_KOS, alias=self.AHCI_ALIAS,
+                        modinfo=[e for e in self.SD_MODINFO if e[0] != "sd_mod"])
+        self.assertEqual(self.out(f"disk_modules {d} {k} own").split(), ["sd", "ahci"])
+        rc, out, err = self.sh(f"need=$(disk_need {d} {k}); echo went on")
+        self.assertEqual((rc, out), (1, ""), err)
+        self.assertIn("has no sd, the disk's own driver", err)
+        k = self.kernel("drivers/ata/libata.ko.xz", builtin=self.SD_BUILTIN, modinfo=self.SD_MODINFO)
+        rc, out, err = self.sh(f"need=$(disk_need {d} {k}); echo went on")
+        self.assertEqual((rc, out), (1, ""), err)
+        self.assertIn("has no ahci, the disk's own driver", err)
 
     def test_initramfs_lacks_modules(self):
         k = self.kernel(builtin="kernel/drivers/virtio/virtio_pci.ko\nkernel/drivers/md/dm-crypt.ko\n")

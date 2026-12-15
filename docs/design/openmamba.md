@@ -887,6 +887,27 @@ deleted the bulk; the logs of runs 1-4 are in Chopin
 `/bkoscratch/openmamba-wt/` (`rehearsalN.log`, `runN-workdir/`,
 `run4-logs/`; the failed runs' disk images were deleted after the pass).
 
+### g3 run, first try (BackShot1, 2026-12-15): stopped before the erase
+
+The bootstrap on g3's rescue stick (Ubuntu kernel 7.3.0-11-generic; the
+internal disk SATA, `sda` on AHCI `0000:00:17.0`) stopped at the disk
+driver check, before anything was written: "the kernel of ... has no sd,
+the disk's own driver". The disk's scsi_device `0:0:0:0` is bound to
+`sd` with no `driver/module` link (the stick has `sd_mod` built in) and
+has modalias `scsi:t-0x00`; ed72f56b resolves that through the image
+kernel's `modules.alias` and `modules.builtin.alias`. openmamba's 6.18.67
+has `sd_mod` (and `scsi_mod`) built in, so `scsi:t-0x00*` isn't in
+`modules.alias`, and the image ships `modules.builtin.alias.bin` but no
+text `modules.builtin.alias`: no alias matched, and the fallback name `sd`
+is no module. Fix: `alias_modules` also reads `modules.builtin.modinfo`
+(the kernel build's `sd_mod.alias=scsi:t-0x00*` lines, which depmod's
+builtin alias file is made from). On g3's sysfs and the image's own
+files the disk's drivers are now `sd_mod ahci` (`ahci` by its PCI
+driver's module link; ata1, host0 and target0:0:0 have no driver), both
+in the image (`sd_mod` built in, `ahci.ko.xz`); after dracut -H only
+`ahci` is looked for in the initramfs. An image without `sd_mod` still
+stops on `sd`.
+
 ## Unverified (each is checked against the ISO or the rehearsal)
 
 Resolved by reading the ISO (2026-12-15):

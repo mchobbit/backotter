@@ -273,16 +273,26 @@ has_module() {
 }
 # alias_modules DIR MODALIAS: the modules of the kernel whose modules
 # directory is DIR that claim MODALIAS (a device's sysfs modalias), by its
-# modules.alias and modules.builtin.alias (fnmatch patterns: * and ?), as
-# modprobe and dracut -H's module search resolve it.
+# modules.alias, modules.builtin.alias and modules.builtin.modinfo (fnmatch
+# patterns: * and ?), as modprobe and dracut -H's module search resolve it.
+# A built-in driver's aliases are in modules.builtin.modinfo (NUL-separated
+# "MODULE.alias=PATTERN", the kernel build's own file); depmod's text
+# modules.builtin.alias is made from it, and openmamba's 6.18.67 ships only
+# its .bin (g3, 2026-12-15: sd_mod is built in there, so its
+# scsi:t-0x00* is in neither text file but modinfo).
 alias_modules() {
     local f
-    for f in "$1/modules.alias" "$1/modules.builtin.alias"; do
-        [[ -f $f ]] || continue
-        awk -v s="$2" '$1 == "alias" && NF >= 3 {
-            re = $2; gsub(/[.+^$(){}|\\]/, "\\\\&", re); gsub(/\*/, ".*", re); gsub(/\?/, ".", re)
-            if (s ~ ("^" re "$")) print $3 }' "$f"
-    done | sort -u
+    {
+        for f in "$1/modules.alias" "$1/modules.builtin.alias"; do
+            [[ -f $f ]] && cat -- "$f"
+        done
+        if [[ -f $1/modules.builtin.modinfo ]]; then
+            tr '\0' '\n' <"$1/modules.builtin.modinfo" |
+                sed -n 's/^\([^.=[:space:]]*\)\.alias=\([^[:space:]]*\)$/alias \2 \1/p'
+        fi
+    } | awk -v s="$2" '$1 == "alias" && NF >= 3 {
+            re = $2; gsub(/[.+^$(){}|\\]/, "\\\\&", re); gsub(/\*/, ".*", re); gsub(/\?/, ".", re); gsub(/\[!/, "[^", re)
+            if (s ~ ("^" re "$")) print $3 }' | sort -u
 }
 # device_modules SYS_DEV DIR: the module of the driver bound to the sysfs
 # device SYS_DEV (resolved), nothing if none is.  Its driver's module link

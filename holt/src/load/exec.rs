@@ -1343,6 +1343,8 @@ fn run_core(
     let disks: Vec<String> = p.mapping.pairs.iter().map(|(_, t)| t.clone()).collect();
     let mut tree_opts = opts.clone();
     tree_opts.json = false;
+    // The stages --through skipped, with what status read.
+    let mut skipped: Vec<(Stage, State)> = Vec::new();
     for &s in stages {
         if ev.stop_asked() {
             return stopped(ev, &mut log, out, err);
@@ -1351,6 +1353,7 @@ fn run_core(
         if opts.through.is_some() {
             let (st, why) = state_of(layout, opts, sys, s);
             if st == State::Nothing || (st == State::Done && !wiped) {
+                skipped.push((s, st));
                 out += &format!("# ---- {}: {} already\n", s.name(), st_word(st));
                 ev.emit(
                     jsonout::event("skip")
@@ -1837,11 +1840,90 @@ fn run_core(
                 .build(),
         );
     }
+    if let Some(w) = restored_nothing(layout, opts, sys, &p, stages, &skipped, &mark) {
+        log_line(&mut log, &format!("WARNING: {w}"));
+        err += &format!("bko-holt load: WARNING: {w}\n");
+    }
     if !opts.commit {
         out += "\n# Nothing was written: add --commit to run these.\n";
     }
     ev.end(EXIT_OK, false, t0);
     (EXIT_OK, out, err)
+}
+
+/// A --through run that restored nothing, though its stages reach the
+/// restore (audit mut-10b, residual 2 of mut-1's text-mode gate): every
+/// stage that makes or fills the disks (partition, assemble, format,
+/// restore) was skipped as done already (SKIPPED, of STAGES), and this
+/// session has no record of a restore onto these targets (no partition
+/// record, restore.started not this layout's MARK).  That is the source's
+/// own disk as found, unchanged, with no --erase, which text mode takes as
+/// it is, as it always did (it wipes nothing, so the erase gate lets it
+/// by); or an earlier session's restore after a reboot.  Either way the
+/// run ends 0 and nothing was restored: what to say, once.  Under --json it
+/// can't come about: the erase gate refuses every target with no record
+/// and no --erase, and the restore row is done only with this session's
+/// restore.done (J10), written with restore.started.
+fn restored_nothing(
+    layout: &Layout,
+    opts: &Options,
+    sys: &Sys,
+    p: &plan::Planned,
+    stages: &[Stage],
+    skipped: &[(Stage, State)],
+    mark: &str,
+) -> Option<String> {
+    opts.through?;
+    let making = [Stage::Partition, Stage::Assemble, Stage::Format, Stage::Restore];
+    if !stages.contains(&Stage::Restore)
+        || making
+            .iter()
+            .any(|m| stages.contains(m) && !skipped.iter().any(|(s, _)| s == m))
+    {
+        return None;
+    }
+    if sys.read(&status::restore_started_marker()).as_deref() == Some(mark) {
+        return None;
+    }
+    // (Against the layout as fitted: the records are of the tables the
+    // partition stage wrote.)
+    let r = super::target::prepare(layout, opts, sys);
+    let recorded = r.mapping.pairs.iter().any(|(s, t)| {
+        matches!(
+            (r.layout.disk(s), r.system.disk(t)),
+            (Some(d), Some(t)) if super::target::load_wrote(&r.layout, d, t, sys)
+        )
+    });
+    if recorded {
+        return None;
+    }
+    let done: Vec<&str> = skipped
+        .iter()
+        .filter(|(s, st)| making.contains(s) && *st == State::Done)
+        .map(|(s, _)| s.name())
+        .collect();
+    let paths: Vec<String> = p
+        .mapping
+        .pairs
+        .iter()
+        .map(|(_, t)| {
+            p.system
+                .disk(t)
+                .map_or_else(|| format!("/dev/{t}"), super::target::TargetDisk::path)
+        })
+        .collect();
+    let erase: Vec<String> = paths.iter().map(|x| format!("--erase {x}")).collect();
+    let (was, restored) = if opts.commit {
+        ("were", "nothing was restored")
+    } else {
+        ("would be", "this run would restore nothing")
+    };
+    Some(format!(
+        "{restored}: no stage made or restored anything, because the plan found nothing to do ({} {was} skipped as done already), and this session has no record of a restore onto {}.  They hold what they held before: an earlier session's restore, or the old system as found (the source's own disk, taken as it is without --erase).  To restore onto them anyway, run again with {}, which wipes them first.",
+        done.join(", "),
+        paths.join(", "),
+        erase.join(" ")
+    ))
 }
 
 /// How a dry run's stage ended (`dry_stage`): done; stopped on request;
@@ -7065,6 +7147,263 @@ mod tests {
                 .collect();
             assert!(made.is_empty(), "{case}: {made:?}");
         }
+    }
+
+    /// Audit mut-1, residual 1 of its text-mode gate: a run that wipes
+    /// nothing (`--only mount`, `restore`, `boot`, `close`, `--through`
+    /// over stages read as done) goes on without --erase onto a target with
+    /// no record, as a resume after a reboot must.  But when this session's
+    /// records (a partition record, restore.started) put the source disk on
+    /// another disk, a run with no --map lands on the source's own disk
+    /// (mapped by its WWID) and would restore over the old system in place:
+    /// still refused, naming the disk the records name and what to pass.
+    /// With no record (a reboot cleared them), as before; under --json the
+    /// gate's own text, unchanged.
+    #[test]
+    fn a_text_resume_onto_another_disk_than_the_records_is_refused() {
+        use crate::load::codes::ProblemCode;
+        use crate::load::layout::sample;
+        use crate::load::target;
+        let wwid = r#""model": null, "serial": null, "wwid": "naa.5000c500a1b2c3d4","#;
+        let j = sample::bios_mbr().replacen(
+            r#""model": null, "serial": null, "wwid": null,"#,
+            wwid,
+            1,
+        );
+        let l = Layout::from_json(crate::json::parse(&j).unwrap()).unwrap();
+        let (t, s) = blank_rescue("load-exec-resume-elsewhere", 33_554_432);
+        // The source's own disk as found: the layout's table, filesystems
+        // and the old system's /etc.
+        t.file("/sys/block/vdb/device/wwid", "naa.5000c500a1b2c3d4\n");
+        t.file(
+            "/dev/vdb",
+            own_mbr(&[
+                (0, 2048, 1_953_792),
+                (1, 1_955_840, 3_905_536),
+                (2, 5_861_376, 27_693_056),
+            ]),
+        );
+        for (tool, dev) in [
+            ("mke2fs", "/dev/vdb1"),
+            ("mkswap", "/dev/vdb2"),
+            ("mkfs.btrfs", "/dev/vdb3"),
+        ] {
+            mkfs_leaves(&t, &l, &Cmd::new(&[tool, dev]));
+        }
+        t.file("/mnt/bko-target/etc/fstab", "")
+            .file("/mnt/bko-target/etc/os-release", "ID=debian\n");
+        // The disk this session's restore went to (--map vda=vdc).
+        t.disk("vdc", "253:32", &[], 512)
+            .file("/sys/block/vdc/size", "33554432\n");
+        let a = |extra: &[&str]| {
+            let mut v = vec!["--repo", "/srv/r", "--password-file", "/k/pw"];
+            v.extend_from_slice(extra);
+            opts_of(&v)
+        };
+        // With no --map, vda goes to its own disk, by its WWID.
+        assert_eq!(
+            target::prepare(&l, &a(&[]), &s).mapping.pairs,
+            vec![("vda".to_string(), "vdb".to_string())]
+        );
+        let gate = |extra: &[&str]| -> Vec<String> {
+            plan::check(&l, &a(extra), &s)
+                .problems
+                .iter()
+                .filter(|x| x.code == ProblemCode::EraseRequired)
+                .map(|x| x.text.clone())
+                .collect()
+        };
+        let resumes: [&[&str]; 5] = [
+            &["--only", "mount"],
+            &["--only", "restore"],
+            &["--only", "boot"],
+            &["--only", "close"],
+            &["--through", "close"],
+        ];
+        // No record (a reboot cleared them): not refused, as on origin/main.
+        for r in resumes {
+            assert!(gate(r).is_empty(), "{r:?}: {:?}", gate(r));
+        }
+        // This session's partition record of vda, on vdc.
+        let other = target::prepare(&l, &a(&["--map", "vda=vdc"]), &s).mapping;
+        let (path, text) = other.records[0].clone();
+        assert!(path.ends_with("/partitioned/vdc"), "{path}");
+        t.file(&path, text.as_str());
+        for r in resumes {
+            let g = gate(r);
+            assert_eq!(g.len(), 1, "{r:?}: {g:?}");
+            assert!(
+                g[0].contains("this session's records put vda on /dev/vdc (its partition record), not on /dev/vdb"),
+                "{r:?}: {}",
+                g[0]
+            );
+            assert!(g[0].contains("give --map vda=vdc"), "{r:?}: {}", g[0]);
+            assert!(g[0].contains("give --erase /dev/vdb"), "{r:?}: {}", g[0]);
+            assert!(g[0].contains("with no --map"), "{r:?}: {}", g[0]);
+        }
+        // Given as --map vda=vdb, the same, without what no --map does.
+        let g = gate(&["--map", "vda=vdb", "--only", "restore"]);
+        assert_eq!(g.len(), 1, "{g:?}");
+        assert!(!g[0].contains("with no --map"), "{}", g[0]);
+        // The run itself: refused before any command, exit 4.
+        let ran = RefCell::new(Vec::new());
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            ran.borrow_mut().push(c.argv.join(" "));
+            Ok(Vec::new())
+        };
+        let o = a(&["--only", "restore", "--commit"]);
+        let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}{err}");
+        assert!(err.contains("--map vda=vdc"), "{err}");
+        assert!(ran.borrow().is_empty(), "{:?}", ran.borrow());
+        // What the message says to pass: the records' disk, not refused.
+        assert!(gate(&["--map", "vda=vdc", "--only", "restore"]).is_empty());
+        // A run that wipes is refused as it was, by the gate's own text.
+        let g = gate(&["--only", "partition"]);
+        assert_eq!(g.len(), 1, "{g:?}");
+        assert!(g[0].contains("this session has no record that load wrote it; give --erase /dev/vdb to wipe it"), "{}", g[0]);
+        // --json: unchanged, the gate's own text.
+        let g = gate(&["--json", "--only", "restore"]);
+        assert_eq!(g.len(), 1, "{g:?}");
+        assert!(!g[0].contains("records put"), "{}", g[0]);
+        // A record of another dump's: none of this layout's.
+        let first = text.lines().next().unwrap();
+        t.file(&path, text.replacen(first, "layout otherhost 2020-01-01T00:00:00Z", 1));
+        for r in resumes {
+            assert!(gate(r).is_empty(), "{r:?}: {:?}", gate(r));
+        }
+        std::fs::remove_file(t.p(&path)).unwrap();
+        // restore.started of this layout, onto vdc.
+        t.file(
+            &status::restore_started_marker(),
+            status::restore_mark_text(&l, &other),
+        );
+        for r in resumes {
+            let g = gate(r);
+            assert_eq!(g.len(), 1, "{r:?}: {g:?}");
+            assert!(
+                g[0].contains("put vda on /dev/vdc (restore.started)"),
+                "{r:?}: {}",
+                g[0]
+            );
+        }
+        // restore.started onto vdb itself: this target's, not refused.
+        let own = target::prepare(&l, &a(&[]), &s).mapping;
+        t.file(
+            &status::restore_started_marker(),
+            status::restore_mark_text(&l, &own),
+        );
+        for r in resumes {
+            assert!(gate(r).is_empty(), "{r:?}: {:?}", gate(r));
+        }
+    }
+
+    /// Audit mut-1, residual 2 of its text-mode gate (mut-10b with no
+    /// --erase): `--through close --commit` onto the source's own disk as
+    /// found, unchanged, wipes nothing, so the gate lets it by, and it
+    /// skips partition, format and restore as done already and ends 0, as
+    /// on origin/main.  It now says, as a WARNING, that nothing was
+    /// restored and why; the exit stays 0.  A run after this session's own
+    /// restore (restore.started) says nothing of it; under --json the gate
+    /// refuses the run, so it can't come about there.
+    #[test]
+    fn through_close_onto_the_own_disk_without_erase_says_nothing_was_restored() {
+        use crate::load::codes::ProblemCode;
+        use crate::load::layout::sample;
+        let l = Layout::from_json(crate::json::parse(&sample::bios_mbr()).unwrap()).unwrap();
+        let (t, s) = blank_rescue("load-exec-own-disk-restored-nothing", 33_554_432);
+        t.file(
+            "/dev/vdb",
+            own_mbr(&[
+                (0, 2048, 1_953_792),
+                (1, 1_955_840, 3_905_536),
+                (2, 5_861_376, 27_693_056),
+            ]),
+        );
+        for (tool, dev) in [
+            ("mke2fs", "/dev/vdb1"),
+            ("mkswap", "/dev/vdb2"),
+            ("mkfs.btrfs", "/dev/vdb3"),
+        ] {
+            mkfs_leaves(&t, &l, &Cmd::new(&[tool, dev]));
+        }
+        t.file("/mnt/bko-target/etc/fstab", "")
+            .file("/mnt/bko-target/etc/os-release", "ID=debian\n");
+        let a = |extra: &[&str]| {
+            let mut v = vec![
+                "--map",
+                "vda=vdb",
+                "--repo",
+                "/srv/r",
+                "--password-file",
+                "/k/pw",
+                "--through",
+                "close",
+            ];
+            v.extend_from_slice(extra);
+            opts_of(&v)
+        };
+        let archived = Cell::new(false);
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            if c.argv.first().map(String::as_str) == Some("mount") {
+                t.file("/proc/self/mountinfo", "36 35 0:50 / /mnt/bko-target rw - btrfs /dev/vdb3 rw\n37 36 253:17 / /mnt/bko-target/boot rw - ext4 /dev/vdb1 rw\n");
+            }
+            if c.argv == ["umount", "--recursive", "/mnt/bko-target"] {
+                t.file("/proc/self/mountinfo", "");
+            }
+            if c.archiver {
+                archived.set(true);
+            }
+            Ok(Vec::new())
+        };
+        let o = a(&["--commit"]);
+        let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert!(!archived.get(), "{out}");
+        let h = heads(&out);
+        for st in ["partition", "format", "restore"] {
+            assert!(h.contains(&format!("# ---- {st}: done already")), "{h:?}");
+        }
+        let warns: Vec<&str> = err.lines().filter(|l| l.contains("WARNING")).collect();
+        assert_eq!(warns.len(), 1, "{err}");
+        let w = warns[0];
+        assert!(
+            w.starts_with("bko-holt load: WARNING: nothing was restored: no stage made or restored anything, because the plan found nothing to do (partition, format, restore were skipped as done already)"),
+            "{w}"
+        );
+        assert!(w.contains("run again with --erase /dev/vdb"), "{w}");
+        assert!(
+            std::fs::read_to_string(t.p(&format!("{RUN_DIR}/log/load.log")))
+                .unwrap()
+                .contains("WARNING: nothing was restored"),
+        );
+        // Without --commit, the disks mounted (by an `--only mount`): what
+        // the run would do.
+        t.file("/proc/self/mountinfo", "36 35 0:50 / /mnt/bko-target rw - btrfs /dev/vdb3 rw\n37 36 253:17 / /mnt/bko-target/boot rw - ext4 /dev/vdb1 rw\n");
+        let o = a(&[]);
+        let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert!(
+            err.contains("WARNING: this run would restore nothing: "),
+            "{out}{err}"
+        );
+        // After this session's restore onto the disk: a resume, nothing said.
+        let m = crate::load::target::prepare(&l, &o, &s).mapping;
+        t.file(
+            &status::restore_started_marker(),
+            status::restore_mark_text(&l, &m),
+        );
+        let o = a(&["--commit"]);
+        let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert!(!err.contains("WARNING"), "{err}");
+        // Under --json the gate refuses it before any stage.
+        let p = plan::check(&l, &a(&["--json", "--commit"]), &s);
+        assert!(
+            p.problems.iter().any(|x| x.code == ProblemCode::EraseRequired),
+            "{:?}",
+            p.problems
+        );
     }
 
     /// Audit mut-1, the multi-disk way in: nothing changed on the target of

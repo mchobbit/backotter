@@ -915,3 +915,133 @@ and NetworkManager's dnsmasq drop-in), so avahi can bind 5353. A Nitrux
 update that replaces either file puts dnscrypt-proxy back on 5353 and
 avahi stops starting; BackShot1 then needs the address instead of
 `nxtest.local`.
+
+## bko-holt support (N3, gate item 3, 2026-12-15, commit f3f285c4)
+
+`crate::nitrux` (dump), `load/nitrux.rs` (the boot stage), the scenario
+`holt/src/scenarios/nitrux.rs` (rehearsal 7's machine in small: its GPT,
+LUKS2 headers, XFS and f2fs superblocks, mountinfo, fstab, crypttab,
+grub.cfg and NVRAM entry).
+
+### What dump records
+
+- **Detection:** `ID=nitrux`. Under NX Overlayroot (`/` an overlay whose one
+  lowerdir is `/media/root-ro`, that mounted, `overlayroot=tmpfs...` the
+  last `overlayroot=` on `/proc/cmdline`) `boot.nitrux.mode` is
+  `overlayroot`. Booted with `overlayroot=disabled` (or no overlay at `/`)
+  it is `plain`, read as any system; opened by `source open`, `offline`.
+  An overlay `/` that isn't overlayroot's tmpfs over `/media/root-ro` is
+  refused.
+- **The tree:** `backup_sources` is `/` (read from `/media/root-ro`, its
+  `from`; its note says the merged `/` and the tmpfs upper are never read
+  and this boot's unsaved changes aren't in the backup, Decision 4),
+  `/boot/efi`, `/home`, `/var/lib`. mountbinds' `/Users` and `/System/*`
+  are dropped (a bind of a filesystem outside those four is refused: the
+  generic code took `/Users`, a bind of `/home` with root `/`, for a source
+  of its own). Each of the four missing is a refusal, and so is a `/` that
+  isn't XFS. `/home/.nuts` is in `/home` and kept whole (Decision 3).
+- **fstab, crypttab, `/etc/conf.d/dmcrypt`** are read from
+  `/media/root-ro/etc/` under overlayroot (`nitrux::real_path`, three
+  one-line hunks in report.rs), so `storage.fstab` is the installer's.
+- **NUTS:** `/run/nuts-cpp.lock` or `/var/run/nuts-cpp.lock` present, or a
+  `nuts-agent` process, is a refusal (nuts-cpp's `applyUpdate` holds the
+  lock from start to end on every path out; `/run` is a tmpfs, so a crash
+  leaves it only until the next start). `/run/nuts-cpp-pending-reboot` is a
+  warning. Only live, not on `source open`.
+- **No dpkg database** (undebianize): `boot.packages` is empty and nothing
+  is said of it; no dump or load code takes an empty package list for
+  damage (`boot::installed_packages` falls through; reformat's package use
+  isn't reached, `--reformat` is refused for Nitrux).
+- **`boot.nitrux`:** `mode`, `overlayroot` (the kernel line's value),
+  `lower`, `root_uuid`, `root_label`, `root_luks_uuid`, `home_uuid`,
+  `var_lib_uuid`, `esp_uuid`, `grub_efi` (`EFI/Nitrux/grubx64.efi` on the
+  ESP), `nuts` (what of NUTS was seen) and `refusals`.
+- A warning when the LUKS2 headers aren't kept (`--keep-luks-header`),
+  as for deepin: load then makes each container anew with the same UUID,
+  the given passphrase and a keyslot for `/crypto_keyfile.bin`.
+
+### What load does
+
+- Partition, LUKS2 (`--uuid` and the source's cipher, sector size, offset,
+  argon2id costs), mkfs and mount: the generic paths, unchanged. The plan
+  for rehearsal 7's dump: `mkfs.xfs ... uuid=<NX_ROOT's> ... -L NX_ROOT`,
+  `mkfs.f2fs -U <uuid> -l NX_HOME -O
+  encrypt,extra_attr,inode_checksum,sb_checksum,compression` (every on-disk
+  feature run 7's superblocks list; `pin_file` in
+  `/sys/fs/f2fs/*/features` is the kernel's, not an on-disk bit), the ESP
+  with its volume id, mounts with fstab's options.
+- **Boot stage** (`nitrux_boot`): no chroot, no `update-initramfs`, no
+  `update-grub`, no `grub-install`, no `--rbind` mounts. The restored
+  `/crypto_keyfile.bin` gets its keyslot in each container load made anew
+  (`restored_key_files`: `cryptsetup luksAddKey` from the rescue system,
+  then the temporary key removed; nothing with kept headers). A check
+  script (`check_script`, warns) fails the stage when: `/`, `/home`,
+  `/var/lib` don't have the dump's UUIDs; `grub.cfg` is missing, has no
+  `linux` line with `root=UUID=<root>`, or (encrypted root) no `cryptomount
+  -u` of the root's container (dashed or GRUB's dashless form); a `linux`
+  or `initrd` path of any entry isn't a non-empty file on the restored `/`;
+  `EFI/Nitrux/grubx64.efi` isn't on the ESP. A `search --fs-uuid` for
+  a filesystem other than the root or the ESP is a warning. Then the
+  source's NVRAM entry (`Nitrux`, `\EFI\Nitrux\grubx64.efi`, unless
+  `--no-nvram`), the log to `/var/log/bko-holt`, and the common tail.
+- **Refused in the plan:** the dump's refusals, BIOS boot, `--new-uuids`
+  (Decision 5), a dump without `boot.nitrux`, fstab's `/`, `/home`,
+  `/var/lib` on a filesystem whose UUID isn't the one in `boot.nitrux`, and
+  any of the four missing from `backup_sources`.
+
+### Shared files changed (each a small hunk)
+
+- `holt/src/osrel.rs`: the `SUPPORTED` row (after Void Linux: the tests
+  pin the order of some neighbours) and an os-release test.
+- `holt/src/lib.rs`: `mod nitrux`, `nitrux::refusal` in dump's refusal
+  chain.
+- `holt/src/report.rs`: fstab, crypttab and dmcrypt read through
+  `nitrux::real_path`; `nitrux::read` after deepin's; the LUKS header
+  warning; `nitrux::add_to_boot`.
+- `holt/src/load/mod.rs`, `holt/src/load/commands.rs` (`boot_stage`
+  dispatch), `holt/src/load/reformat.rs` (`--reformat` refused for Nitrux,
+  like deepin).
+- `holt/src/scenarios.rs`: `mod nitrux` and the `nitrux` dump in `DUMPS`
+  (fit tests over every dump).
+- `holt/README.md`: Nitrux 7 in the list of supported systems (its test
+  holds the list to `SUPPORTED`).
+
+### Restore output
+
+None changed for any existing system: every hunk is behind `ID=nitrux`.
+For Nitrux, nothing differs from the generic path except that nothing is
+regenerated. One open item that affects Nitrux's restore output and is
+not changed here:
+
+- **f2fs per-file compression flag (`chattr +c`, `FS_COMPR_FL`).** /home
+  and /var/lib are mounted with `compress_algorithm=zstd:6` and no
+  `compress_extension`, so only files and directories flagged `+c` are
+  compressed. Both archivers record the flag (restic-bko's
+  `flags_linux.go`, rustic_core's `osattrs/linux.rs`) and set it after the
+  data (rustic's late flags); f2fs refuses `+c` on a regular file that
+  already has data (EINVAL), so such a file would come back with its
+  contents intact but without the flag (and uncompressed), with an archiver
+  warning. Whether a stock Nitrux has any `+c` file is unverified (run 7
+  has no `lsattr` output): N4 should run `lsattr -R /home /var/lib` on the
+  testbed before and after. If any appear, fixing it is an archiver change
+  (set `FS_COMPR_FL` on an empty file before its data on f2fs) that needs
+  the user's approval and an fsmeta/judge comparison.
+
+### Tests
+
+`holt/src/nitrux.rs` (kernel line, which root, binds), `osrel::tests::nitrux`,
+and six scenario tests: the dump's tree and records (and the real root's
+crypttab read when the merged one differs), the refusals (lock by both
+paths, nuts-agent, another overlay, no `overlayroot=`, `/var/lib`
+unmounted; pending reboot only warns), overlayroot=disabled, the plan
+(LUKS UUIDs, mkfs lines, mounts, a boot stage with no chroot or
+regeneration, the key file's keyslots, the NVRAM entry, `--no-nvram`), the
+plan's refusals (`--new-uuids`, no `boot.nitrux`), and the check script
+run on restored trees (whole; each of kernel, initramfs, GRUB, grub.cfg
+missing; another root UUID; another container; GRUB's dashless UUID;
+a foreign `search` only warns). Not tested: `source open` of a Nitrux
+disk (mode `offline`), and a plain (unencrypted) install.
+
+Results: `testvm/holt-warm test osnitrux` (chopin, Rust 1.94.1), every
+target green: the library's 1771 tests, golden_plans, plan_json,
+redact_dumps, readme and the rest.

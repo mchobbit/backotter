@@ -304,7 +304,7 @@ sda, ext4 at /data, two keyslots: no note for it); (test gap) the dracut
 gate is held by `openmamba_key_file_note_only_with_dracut` (mkinitcpio,
 initramfs-tools: no note).
 
-## HoltTest guest (approved 2026-12-15; not built yet)
+## HoltTest guest (approved 2026-12-15; built on Cinqcent)
 
 **The exception (user, 2026-12-15).** An OS branch adds no farm guests
 (docs/os-branches.md). For openmamba the user allowed one, as for KaOS
@@ -490,6 +490,34 @@ resolve it; failing that, by the driver's name. So vda's own drivers are
 `virtio_blk virtio_pci`, and the initramfs check asks for `virtio_blk`.
 KaOS's functions have the same gap (its guest build never checked for
 `virtio_blk`); they are left as they are on this branch.
+
+### Guest build 2 and HoltTest1 openmamba1 (2026-12-15, Cinqcent)
+
+Guest build 2 (from ed72f56b, rescue test image 20261215.7e83c4a) PASSed,
+46 checks; the guest is Cinqcent `~/backotter-work/vms/openmamba`
+(`openmamba.qcow2` 4.7 GB, `uefi-vars.fd`, `vm-run-options`, key,
+`luks-passphrase`), not in the vm-store. Logs: Cinqcent
+`/bkoscratch/openmamba-wt/guest-build2-logs/`.
+
+HoltTest1 run `openmamba1` (`HT_HOLT` = this branch's static bko-holt
+b702fa5777e4, built from ed72f56b by `build-holt.sh linux`; HT_PORT 2697;
+`cmp-run.sh --reserve 16 4`): `RESULT: FAIL (1)`. Every load step passed
+(the refusals and the dry run wrote nothing; partition, assemble, format,
+mount, restore, boot, close). ht1.sh's blind typing every 30 s got through
+both prompts (GRUB's, then the initramfs's) on the source's and the
+restored boots. The restored disk booted alone through the source's NVRAM
+entry `openmamba`; boot state running; @snapshots/1/snapshot kept
+read-only with shared extents; health (fstab, 7 mounts, swap on, LUKS
+open). fsmeta: 0 differences, 374 from the boot stage. judge: 1 difference
+of 982 fields, 34 ignored:
+`storage.disks.16.partitions.1.content.keyslots_active: 2 -> 1`, the
+key file's slot (`/crypto_keyfile.bin`) that load doesn't make again
+(the plan's `openmamba_key_file_note`; os/mocaccino's `dracut_key`, not in
+origin/main 69fd1b31, would). Measured RAM disk peak 8.0 GiB (the
+provisional ram-sizes row says 16), memory peak 2.5 GiB. Records: Cinqcent
+`/bkoscratch/holttest1d/openmamba1/openmamba/` (report.txt,
+logs/judge.txt, logs/fsjudge.txt). Waits on the user's decision on the
+keyslot difference and approval of the restore output.
 
 ## How the script replays the installer
 

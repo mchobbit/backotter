@@ -1701,9 +1701,9 @@ pub fn recorded_for_any(layout: &Layout, t: &TargetDisk, sys: &Sys) -> bool {
         .any(|d| load_wrote(layout, d, t, sys))
 }
 
-/// Never over the old system (holt-json.md, J19; under --json only): every
-/// target that isn't blank must be named with --erase, or have this
-/// session's partition record.  `TargetDisk::is_ours` is no exception: the
+/// Never over the old system (holt-json.md, J19; in text mode too since
+/// audit mut-1): every target that isn't blank must be named with --erase,
+/// or have this session's partition record.  `TargetDisk::is_ours` is no exception: the
 /// source machine's own disk as found carries the layout's identifiers
 /// too.  A target the mapping refused already (`not_blank`, held, `in_use`)
 /// isn't refused twice.

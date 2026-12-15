@@ -940,9 +940,8 @@ fn check_listed(
     if !sys.privileged {
         problems.push(Problem::new(ProblemCode::NotRoot, "not running as root: the target disks' tables and signatures can't be read, so blank disks can't be told from used ones"));
     }
-    // Under --json (holt-json.md, J19, J20 and "Secrets"): the erase gate,
-    // the run's own arguments, and the plan's hash.  Text mode never comes
-    // here.
+    // Under --json (holt-json.md, J20 and "Secrets"): the run's own
+    // arguments and the plan's hash, below; text mode never comes there.
     // open (J14): a container whose only key was load's temporary one can't
     // be opened once that key is gone (a reboot), or once boot replaced it
     // with the restored key file, which is inside it.
@@ -958,13 +957,19 @@ fn check_listed(
     if keys_done_late(layout, opts, sys, &system, &mapping) {
         problems.retain(|p| !KEY_STEP_CODES.contains(&p.code));
     }
+    // The erase gate (J19), in both modes: text mode without it took the
+    // source's own disk as found for load's own, so the partition stage
+    // wiped it with no --erase (run for its changed table, or for another
+    // target's sake), or `--through` skipped every stage up to boot over
+    // the old system and ended 0 with nothing restored (audit mut-1,
+    // mut-10).  open wipes nothing: under --json its gate takes an earlier
+    // restore's disks (J14) in place of --erase's.
+    if !only_open {
+        problems.extend(target::erase_gate(layout, opts, &system, sys, &mapping));
+    }
     let json = opts.json.then(|| {
-        // open wipes nothing: its gate takes an earlier restore's disks
-        // (J14) in place of --erase's.
         if only_open {
             problems.extend(target::open_gate(layout, &system, sys, &mapping));
-        } else {
-            problems.extend(target::erase_gate(layout, opts, &system, sys, &mapping));
         }
         problems.extend(json_problems(layout, opts, sys, &built));
         let plan_sha256 = super::jsonout::plan_sha256(&built, &mapping, &system, sys);

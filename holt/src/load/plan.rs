@@ -957,15 +957,34 @@ fn check_listed(
     if keys_done_late(layout, opts, sys, &system, &mapping) {
         problems.retain(|p| !KEY_STEP_CODES.contains(&p.code));
     }
-    // The erase gate (J19), in both modes: text mode without it took the
-    // source's own disk as found for load's own, so the partition stage
-    // wiped it with no --erase (run for its changed table, or for another
-    // target's sake), or `--through` skipped every stage up to boot over
-    // the old system and ended 0 with nothing restored (audit mut-1,
-    // mut-10).  open wipes nothing: under --json its gate takes an earlier
-    // restore's disks (J14) in place of --erase's.
+    // The erase gate (J19).  Under --json, on every target of every run
+    // but open's.  In text mode (since audit mut-1), only on a target this
+    // run would make something anew on (`would_run`'s writes: partition,
+    // or assemble's or format's creating commands): without it the
+    // partition stage wiped the source's own disk as found with no --erase
+    // (run for its changed table, or for another target's sake).  A text
+    // run of later stages on disks that already hold the layout's table
+    // and filesystems (a resume after a reboot, which forgets the records:
+    // `--only mount`, restore, boot, close, an `--only boot` repair) wipes
+    // nothing and goes on without --erase, as it always did.  open wipes
+    // nothing: under --json its gate takes an earlier restore's disks
+    // (J14) in place of --erase's.
     if !only_open {
-        problems.extend(target::erase_gate(layout, opts, &system, sys, &mapping));
+        let gate = target::erase_gate(layout, opts, &system, sys, &mapping);
+        if opts.json || gate.is_empty() {
+            problems.extend(gate);
+        } else {
+            let would = would_run(layout, opts, sys, &system, &mapping, &built, || {
+                super::status::rows(given, opts, sys).0
+            });
+            let wiped = |p: &Problem| {
+                would
+                    .writes
+                    .iter()
+                    .any(|(t, w)| !w.is_empty() && p.str_field("target") == Some(t.as_str()))
+            };
+            problems.extend(gate.into_iter().filter(wiped));
+        }
     }
     let json = opts.json.then(|| {
         if only_open {

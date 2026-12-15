@@ -1176,7 +1176,8 @@
       ]
      }
     ],
-    "ok": "BKO-ALMA-INSTALL-OK",
+    "ok": "BKO-ALMA-KEXEC",
+    "kexec_result": "BKO-ALMA-INSTALL-OK",
     "limit_min": 90
    },
    "origin_serial": null,
@@ -1188,7 +1189,52 @@
     "selinux"
    ],
    "est_min": 75,
-   "notes": "Its library run almalinux-10.3-20261212-143523 is newer than the copy. Typed once at the first boot. kexec from the g3 stick is new (it ran on the A100). est: install 20 (default) + 10 + R 10+10 (row 51) + B 23.",
+   "notes": "Its library run almalinux-10.3-20261212-143523 is newer than the copy. Typed once at the first boot. AlmaLinux hasn't run on g3: its passes are the A100's; kexec from g3's stick has worked for CentOS (2026-12-14). BKO-ALMA-KEXEC is the script's last line, before the installer runs; the installer writes kexec_result to the drive's install-<time>/RESULT. est: install 20 (default) + 10 + R 10+10 (row 51) + B 23.",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": true
+  },
+  {
+   "id": "bs-centos",
+   "os": "CentOS Stream 10",
+   "stack": "Anaconda kexec'd from the stick with a kickstart: Standard Partition autopart encrypted, no LVM: 600M ESP, 2G XFS /boot, three LUKS2 partitions (XFS /, XFS /home, swap), shim+GRUB, SELinux enforcing; family S",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "centos-bootstrap.sh",
+    "args": [
+     "--keep-screen-on",
+     "HDMI-A-1,HDMI-A-2",
+     "{SERIAL}",
+     "{INPUT:CentOS-Stream-10-20261207.0-x86_64-dvd1.iso}",
+     "{KEYS}",
+     "{HOST}"
+    ],
+    "inputs": [
+     {
+      "name": "CentOS-Stream-10-20261207.0-x86_64-dvd1.iso",
+      "dirs": [
+       "/bkoscratch/rebuild-inputs/centos10"
+      ]
+     }
+    ],
+    "ok": "BKO-CENTOS-KEXEC",
+    "kexec_result": "BKO-CENTOS-INSTALL-OK",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "g3",
+   "attended": true,
+   "unlock": "drive",
+   "extra_checks": [
+    "luks-uuid",
+    "selinux"
+   ],
+   "est_min": 50,
+   "notes": "Passed on g3 on 2026-12-14: run centos-10-20261214-103720 on the REST server (125,313 files compared, 0 unexpected, UNLOCK=drive); centos.md, \"The run on g3\". ISO sha256 108b8940f2dd2fb307237b74da3f27e293714c3a1147f41728fad9f6a334640c (10,988,158,976 bytes), pinned in the script; on Copland. Typed once at the first boot (one prompt opens all three volumes). BKO-CENTOS-KEXEC is the script's last line, before the installer runs; the installer writes kexec_result to the drive's install-<time>/RESULT. That run was driven by hand: the driver's --kexec and wait-install steps haven't run on a machine yet. --keep-screen-on with both of g3's connectors, as that run had. est., from that run: install 10 + 10 + R 5+7 + B 15 (2R+3).",
    "mode": "cycle",
    "halves": [
     "I",
@@ -1511,51 +1557,6 @@
     "B"
    ],
    "first_boot_typed": false
-  },
-  {
-   "id": "bs-centos",
-   "os": "CentOS Stream 10",
-   "stack": "Anaconda kexec'd from the stick with a kickstart: Standard Partition autopart encrypted, no LVM: 600M ESP, 2G XFS /boot, three LUKS2 partitions (XFS /, XFS /home, swap), shim+GRUB, SELinux enforcing; family S",
-   "kind": "bootstrap",
-   "bootstrap": {
-    "script": "centos-bootstrap.sh",
-    "args": [
-     "--keep-screen-on",
-     "HDMI-A-1,HDMI-A-2",
-     "{SERIAL}",
-     "{INPUT:CentOS-Stream-10-20261207.0-x86_64-dvd1.iso}",
-     "{KEYS}",
-     "{HOST}"
-    ],
-    "inputs": [
-     {
-      "name": "CentOS-Stream-10-20261207.0-x86_64-dvd1.iso",
-      "dirs": [
-       "/bkoscratch/rebuild-inputs/centos10"
-      ]
-     }
-    ],
-    "ok": "BKO-CENTOS-KEXEC",
-    "limit_min": 90
-   },
-   "origin_serial": null,
-   "lane": "g3",
-   "attended": true,
-   "unlock": "drive",
-   "extra_checks": [
-    "luks-uuid",
-    "selinux"
-   ],
-   "est_min": 50,
-   "notes": "Passed on g3 on 2026-12-14: run centos-10-20261214-103720 on the REST server (125,313 files compared, 0 unexpected, UNLOCK=drive); centos.md, \"The run on g3\". ISO sha256 108b8940f2dd2fb307237b74da3f27e293714c3a1147f41728fad9f6a334640c (10,988,158,976 bytes), pinned in the script; on Copland. Typed once at the first boot (one prompt opens all three volumes). BKO-CENTOS-KEXEC is the script's last line, before the installer runs; the install's own result, BKO-CENTOS-INSTALL-OK, is in the drive's install-<time>/RESULT. --keep-screen-on with both of g3's connectors, as that run had. est., from that run: install 10 + 10 + R 5+7 + B 15 (2R+3).",
-   "mode": "cycle",
-   "halves": [
-    "I",
-    "R",
-    "B"
-   ],
-   "first_boot_typed": true,
-   "waiting": "its installer is kexec'd: the stick's rescue system is gone about 3 s after the script's last line, and backshot1's bootstrap step, which polls the stick for the script's exit, and the reboot step after it can't follow the installer's own restart (nor is g3's stick switch set to internal before the kexec); the row runs once they can"
   },
   {
    "id": "bs-linuxlite",

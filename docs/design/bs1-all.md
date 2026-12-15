@@ -113,8 +113,8 @@ Decided 2026-12-14 (decision 5). What it means:
 
 Show that today's `bko-holt` and `rustic-bko` (one build of each, staged on
 all three drives) do a full bare-metal round trip on real machines for every
-row of `testvm/realworld/backshot1/bs1-all/rows.json`: 47 library rows and 10
-bootstrap rows, 13 more set aside (rows.json `waiting`, below).
+row of `testvm/realworld/backshot1/bs1-all/rows.json`: 47 library rows and 11
+bootstrap rows, 12 more set aside (rows.json `waiting`, below).
 
 ## Testbeds and lanes
 
@@ -122,7 +122,7 @@ bootstrap rows, 13 more set aside (rows.json `waiting`, below).
 |---|---|---|---|---|
 | a100 | `a100.conf` | Samsung 512 GB `S7XMNF0Y787118` | Secure Boot off (since 2026-12-01); its own runs from mybig512 | 35 library (955) |
 | x13 | `x13.conf` | Micron 256 GB `214532A60C34` | 256 GB disk; stick in a laptop port, never a hub; USB Ethernet only | 11 library, 2 bootstrap (513) |
-| g3 | `g3.conf` | TWSC 512 GB SATA `TTSMA259LX00914` | the stick's switch (README, "g3's switch"); one full run so far (TUXEDO, 2026-12-13) | 1 library, 8 bootstrap (525) |
+| g3 | `g3.conf` | TWSC 512 GB SATA `TTSMA259LX00914` | the stick's switch (README, "g3's switch"); full runs so far: TUXEDO, ZimaOS, CentOS | 1 library, 9 bootstrap (575) |
 
 The minutes are rows.json's `est_min` summed. A library row's figure is the
 old table's A+B est. (its round on mybig512, A about R+1, B about 2R+3); a
@@ -155,7 +155,9 @@ from one testbed (README, "The server on Bigfoot") will be slower with three.
   the drive and it runs detached (`backshot1 bootstrap`); then `reboot`,
   the first boot (typed for every LUKS install: nothing unlocks it before
   adopt), `stage`, `adopt`, `restart` (a boot the drive's key opens, where
-  the family allows), `unlock` (it must say the row's `unlock`).
+  the family allows), `unlock` (it must say the row's `unlock`). Where the
+  script boots its installer by kexec (`kexec_result`), `bootstrap --kexec`
+  and `wait-install` stand in for `bootstrap`, `reboot` and `wait-host`.
 - **Bootstrap row, R:** `hold on`, `preflight`, `phase1 --detach`, `cycle R
   1 --erase-serial SERIAL --hold` (the script's own wipe, as every BackShot1
   run so far).
@@ -246,7 +248,7 @@ NAME, "serial": SERIAL}}, "rows": [ROW...]}`. A row:
 | `os`, `stack` | string | what it is |
 | `kind` | `library` \| `bootstrap` | |
 | `run` | string (library) | the full run name |
-| `bootstrap` | object (bootstrap) | `script` (in `testvm/realworld/`), `args` (list; placeholders `{SERIAL}`, `{KEYS}`, `{HOST}`, `{DIR}`, `{INPUT:NAME}`), `inputs` (list of `{"name", "dirs": [absolute dirs on farm hosts]}`), `with` (repo paths copied beside the script), `ok` (the last line a good run prints), `limit_min` |
+| `bootstrap` | object (bootstrap) | `script` (in `testvm/realworld/`), `args` (list; placeholders `{SERIAL}`, `{KEYS}`, `{HOST}`, `{DIR}`, `{INPUT:NAME}`), `inputs` (list of `{"name", "dirs": [absolute dirs on farm hosts]}`), `with` (repo paths copied beside the script), `ok` (the last line a good run prints), `kexec_result` (only, and always, for a script that boots its installer by kexec: the line that installer writes in `RESULT` when it passed; `ok` is then the script's last line before the kexec), `limit_min` |
 | `origin_serial` | string or null | the disk the run was taken on (library) |
 | `lane` | `x13` \| `a100` \| `g3` | default: the lane whose serial is `origin_serial`; bootstraps dealt |
 | `attended` | bool | a person types a passphrase at some boot of the row |
@@ -272,17 +274,15 @@ testbed has sets it aside with `waiting`:
 
 - 10 are covered by a library row (no reinstall): deepin, gentoo (two runs),
   guix, kaos, mageia, neon, pika, slackware, tuxedo, void-zbm.
-- 10 are bootstrap rows: alma, anduinos, easyos, kubuntu, nobara, pclinuxos,
+- 11 are bootstrap rows: alma, anduinos, centos, easyos, kubuntu, nobara, pclinuxos,
   pearos, peppermint, puppy, ultramarine. Six of them have a passing library
   run (Kubuntu, EasyOS, Puppy, pearOS, AlmaLinux, Peppermint), but on
   mybig512 alone: they are newer than the 2026-12-06 copy. If that later
   part of mybig512 is copied too, each can become a library row (Open
   points).
-- 13 wait: linuxlite, lubuntu, mocaccino, openmandriva,
+- 12 wait: linuxlite, lubuntu, mocaccino, openmandriva,
   parrot, q4os, sparky, xubuntu and zimaos have their support on an OS
-  branch not merged into main; centos (it passed on g3 on 2026-12-14, driven
-  by hand) has an installer started by kexec, which the `bootstrap` step
-  can't follow; rhel needs bko-holt support, a rehearsal and
+  branch not merged into main; rhel needs bko-holt support, a rehearsal and
   the user's DVD; steamos's first boot (the OOBE) and update step need a
   person; **FreeBSD is out**: the a100-bsd lane has its own stick, UFS drive
   and driver path, not trivially in.
@@ -336,7 +336,7 @@ layouts, then the rest; and ends on a row that needs nobody.
   boot); then deepin (its own run, drive unlock; its rollback entry, typed
   and then a question to leave alone, isn't booted), NixOS LUKS, Debian 13,
   CachyOS ZFS, Fedora 44, Ubuntu 24.04, Zorin, BigLinux; Alpine ext4 last.
-- **g3:** AlmaLinux, Ultramarine, Nobara (each typed at its first boot
+- **g3:** AlmaLinux, CentOS, Ultramarine, Nobara (each typed at its first boot
   only), Peppermint (every boot); then TUXEDO (its own run, drive unlock),
   AnduinOS, PCLinuxOS, EasyOS, Puppy.
 
@@ -535,6 +535,34 @@ mybig512 conf). New and changed:
     Then the log goes to the drive's row directory and to
     `$STATE/bootstrap-ROWID.log` on the controller, and the last 30 lines
     are printed. Exit 0; any other end, exit 1 (the disk may be wiped).
+  - **`--kexec`** (needs `--ok`): SCRIPT's last act is to boot an installer
+    by kexec, 3 s after its last line, so the stick's system and its `/run`
+    go, and the installer restarts the machine by itself. Before SCRIPT
+    starts (a failure: exit 1, nothing erased): the stick's switch to
+    "internal" where the conf has `STICK_SWITCH`; a BootNext still pending
+    deleted, and said; the stick's boot id and the row's `install-*`
+    directories so far in `$STATE/kexec-ROWID`. Then, not a 20 s poll: a
+    remote command that waits for the exit file (a minute a call, again and
+    again up to `--limit`) and answers with the status and the log at once.
+    Status 0 and `--ok`: `KEXEC=seen`, exit 0, the log on the controller
+    alone (the drive is the installer's now), `$STATE/rescue-gone` as
+    `reboot` sets it. The stick gone with no status read (9 tries, 1.5 to 3
+    min, or a new boot id): `KEXEC=unseen`, exit 0, for `wait-install` to
+    judge. A failure is as without `--kexec`.
+- **`wait-install ROWID --result MARKER [--limit MIN]`** (default 180): after
+  `bootstrap --kexec`, in place of `reboot` and `wait-host`. Changes nothing,
+  so it can be run again. Every 20 s it asks the stick (by its login; never
+  root there while it answers), then the installed system (`host_up`), then,
+  every 2 min, looks for the stick at another address.
+  - The stick in the recorded boot: SCRIPT still running, it waits; ended
+    with 0 for 120 s, the kexec never happened; ended otherwise, it failed.
+    Exit 1.
+  - The stick in a new boot: exit 1 with the installer's RESULT; if that is
+    MARKER, only the boot order is wrong, and `reboot` starts the system.
+  - The installed system: exit 0 when the one `install-*` directory that
+    wasn't there before has MARKER in `RESULT`, printed as `RESULT=`. A
+    different or missing RESULT, no new directory (an old system may be what
+    answers) or two: exit 1, saying which.
 - **`xcheck RUN [--half A|B|R] ID...`** (read-only on the system, no lock
   needed): runs the drive's `bs1-xcheck` on the installed system, which
   reads `runs/RUN/layout.json`, `baseline/` and, for the `plan-*` ids, the
@@ -607,7 +635,10 @@ found something missing; 2 usage.
   changes something (bootstrap, phase1, to-stick, phase2, reboot, restart,
   adopt, stage, drive-label, put-run) is parked "interrupted at STEP"; one in
   a read-only step (where, drive-info, entries, plan, preflight, unlock,
-  wait-host, verify, check-boot, xcheck, hold) runs that step again.
+  wait-host, wait-install, verify, check-boot, xcheck, hold) runs that step
+  again. Between `bootstrap --kexec` and the installed system no system
+  answers, so there `resume` goes straight on, with no `where` and no
+  question that would send someone to boot the stick under the installer.
 - `requeue`: the parked row goes to the front of its lane's queue, from its
   first half or `--from`; `--restage`: the lane runs `stage` (or `stage
   --rescue`) with the run's `tools/` before it, for a fix that changed a
@@ -672,7 +703,11 @@ refused; env `BS1_STATE`, `BS1_RESTORE_LIMIT=90`):
      attended row's restored boot, a bootstrap's first boot), the driver runs
      `wait-host` with `BS1_WAIT_HOST=5400` and, if the system hasn't
      answered 90 s after the reboot, writes `NEED-PASSPHRASE` ("type
-     keys/disk-passphrase at LANE: N prompts").
+     keys/disk-passphrase at LANE: N prompts"). `wait-install` gets the
+     row's `limit_min` plus those 90 min (plus 10 when nobody types), and
+     its line comes after 360 s (`BS1ALL_KEXEC_GRACE`; the installers took
+     about 6 min in QEMU). It says that the installer runs first and that
+     the screen will ask: the driver can't see which of the two it is.
    - Before each `phase1` and `bootstrap`: `drive-info` FREE_MIB at least
      4096 (plus the inputs' size for a bootstrap), else WAIT-USER; the REST
      store's free space at least 200 GiB, else WAIT-USER: on Bigfoot
@@ -834,8 +869,8 @@ succeeds. Now per row, not per run:
   on its UPS, and the Mac driving none of the three testbeds.
 - **At the start:** type the disk passphrase when a push asks: an old
   library run's is mybig512's, a bootstrap's the testbed's own
-  `keys/disk-passphrase`; the push says which. About 7 prompts on a100, 7 on
-  x13 and 5 on g3 (rows.json's `prompts` per typed boot, counted over each
+  `keys/disk-passphrase`; the push says which. About 7 prompts on a100, 8 on
+  x13 and 7 on g3 (rows.json's `prompts` per typed boot, counted over each
   row's typed boots).
 - **Any time:** a push that a testbed shows no system: boot its stick (F12;
   on g3 press Esc while the stick says it is leaving).

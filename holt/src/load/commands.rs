@@ -1865,26 +1865,45 @@ pub fn md_layout_name(level: &str, n: u64) -> Option<String> {
     }
 }
 
-/// The devices a pool's vdev tree names, and its `zpool create` vdev words.
+/// The devices a pool's vdev tree names, and its vdev words: the first
+/// run for `zpool create`, each later one for a `zpool add` after it.  A
+/// single disk that follows a mirror or raidz (`zpool add -f` onto such a
+/// pool) starts a new run: zpool reads a bare path after `mirror a b` as a
+/// third member of that mirror (audit cmds-2), so the source's vdevs, in
+/// its order, need the add.
 fn vdev_words(
     names: &Names<'_>,
     tree: &Value,
     class: &str,
-    words: &mut Vec<String>,
+    runs: &mut Vec<Vec<String>>,
     leaves: &mut Vec<String>,
     problems: &mut Vec<String>,
 ) {
     let Some(kids) = tree.as_object() else { return };
+    if runs.is_empty() {
+        runs.push(Vec::new());
+    }
     let mut first = true;
+    let mut after_group = false;
     for (name, v) in kids {
         let ty = v.get("vdev_type").and_then(Value::as_str).unwrap_or("disk");
         if first && !class.is_empty() {
-            words.push(class.to_string());
+            runs.last_mut().unwrap().push(class.to_string());
         }
         first = false;
+        if after_group && matches!(ty, "disk" | "file") {
+            runs.push(if class.is_empty() {
+                Vec::new()
+            } else {
+                vec![class.to_string()]
+            });
+            after_group = false;
+        }
+        let words = runs.last_mut().unwrap();
         match ty {
             "disk" | "file" => leaf(names, v, name, words, leaves, problems),
             "mirror" | "raidz" | "replacing" | "spare" => {
+                after_group = true;
                 let word = name.split('-').next().unwrap_or(ty);
                 words.push(if word == "raidz" {
                     "raidz1".to_string()
@@ -4141,18 +4160,32 @@ impl Builder<'_> {
         a.push("-R".into());
         a.push(self.opts.target.clone());
         a.push(name.clone());
-        a.extend(words);
+        let mut runs = words.into_iter();
+        a.extend(runs.next().unwrap_or_default());
+        // A single disk after a mirror or raidz (vdev_words): added after
+        // the create, in the source's order, -f as zpool create's (zpool
+        // add refuses a mismatched replication level without it).
+        let adds: Vec<Vec<String>> = runs
+            .map(|r| {
+                let mut add = vec!["zpool".to_string(), "add".into(), "-f".into(), here.clone()];
+                add.extend(r);
+                add
+            })
+            .collect();
         let why = match legacy {
             Some(v) => format!("ZFS pool {name}, at the source's version {v} (no feature flags)"),
             None => format!("ZFS pool {name}, with the source's feature flags only"),
         };
+        let add_why = format!(
+            "ZFS pool {name}: a single-disk vdev after a mirror or raidz, as the source's (in zpool create it would join that group)"
+        );
         match min_ashift {
             Some(n) => {
-                let create = a
-                    .iter()
-                    .map(|w| shell_quote(w))
+                let create = std::iter::once(&a)
+                    .chain(&adds)
+                    .map(|c| c.iter().map(|w| shell_quote(w)).collect::<Vec<_>>().join(" "))
                     .collect::<Vec<_>>()
-                    .join(" ");
+                    .join(" && ");
                 let p = "/sys/module/zfs/parameters/zfs_vdev_min_auto_ashift";
                 let script = if self.fam == Some(crate::other::Family::FreeBsd) {
                     format!(
@@ -4163,16 +4196,26 @@ impl Builder<'_> {
                         "old=$(cat {p}); echo {n} > {p}; {create}; s=$?; echo $old > {p}; exit $s"
                     )
                 };
+                let added = if adds.is_empty() { String::new() } else { format!("; {add_why}") };
                 out.push(
                     Cmd::new(&["sh", "-c", &script])
-                        .why(format!("{why}; its vdevs' ashift {n}, as the source's")),
+                        .why(format!("{why}; its vdevs' ashift {n}, as the source's{added}")),
                 );
             }
-            None => out.push(Cmd {
-                argv: a,
-                why: Some(why),
-                ..Cmd::default()
-            }),
+            None => {
+                out.push(Cmd {
+                    argv: a,
+                    why: Some(why),
+                    ..Cmd::default()
+                });
+                for add in adds {
+                    out.push(Cmd {
+                        argv: add,
+                        why: Some(add_why.clone()),
+                        ..Cmd::default()
+                    });
+                }
+            }
         }
         let guid = self
             .layout

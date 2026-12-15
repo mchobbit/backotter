@@ -10880,3 +10880,65 @@ fn md_create_gives_a_journal_and_leaves_out_a_faulty_member() {
     assert!(assemble.contains("/dev/vde2"), "{assemble}");
     assert!(!assemble.contains("/dev/vdf2"), "{assemble}");
 }
+
+/// cmds-2: the single disk after a mirror is a `zpool add -f` right after
+/// the create, by the pool's name here; under the source's ashift (the
+/// pool's own property 0, the labels' 12) both run inside the one script
+/// that sets zfs_vdev_min_auto_ashift, so that the added vdev gets it too.
+/// A disk before the mirror needs no add.
+#[test]
+fn a_disk_after_a_mirror_is_added_after_the_create() {
+    let disk = |d: &str| {
+        format!(r#""/dev/{d}3": {{"name": "/dev/{d}3", "vdev_type": "disk", "path": "/dev/{d}3"}}"#)
+    };
+    let mirror = format!(
+        r#""mirror-0": {{"name": "mirror-0", "vdev_type": "mirror", "vdevs": {{{}, {}}}}}"#,
+        disk("vda"),
+        disk("vdb")
+    );
+    let build = |root: String, auto_ashift: bool| {
+        let mut v = corpus_value("proxmox9-mirror");
+        add_disk_like(&mut v, "vdb", "vdc");
+        let pool = at_mut(&mut v, &["storage", "zfs", "tools", "imported_pools", "0"]);
+        *at_mut(pool, &["vdevs", "vdevs", "rpool", "vdevs"]) =
+            crate::json::parse(&format!("{{{root}}}")).unwrap();
+        if auto_ashift {
+            if let Value::Obj(o) = at_mut(pool, &["local_properties"]) {
+                o.retain(|(k, _)| k != "ashift");
+            }
+            *at_mut(pool, &["properties", "ashift"]) = "0".into();
+        }
+        let b = zfsmirror_built(&v.compact(), &[("vda", "vda"), ("vdb", "vdb"), ("vdc", "vdc")]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        b
+    };
+    // Plain: the create, then the add.
+    let b = build(format!("{mirror}, {}", disk("vdc")), false);
+    let a = b.stage(Stage::Assemble);
+    let create = a
+        .iter()
+        .position(|c| c.argv.starts_with(&["zpool".to_string(), "create".into()]))
+        .expect("zpool create");
+    assert!(a[create].argv.ends_with(&["rpool".into(), "mirror".into(), "/dev/vda3".into(), "/dev/vdb3".into()]), "{:?}", a[create].argv);
+    assert_eq!(a[create + 1].argv, ["zpool", "add", "-f", "rpool", "/dev/vdc3"]);
+    // Under the labels' ashift: both in the script.
+    let b = build(format!("{mirror}, {}", disk("vdc")), true);
+    let script = text(b.stage(Stage::Assemble));
+    let line = script
+        .lines()
+        .find(|l| l.contains("zfs_vdev_min_auto_ashift"))
+        .expect("the ashift script");
+    assert!(
+        line.contains("mirror /dev/vda3 /dev/vdb3 && zpool add -f rpool /dev/vdc3; s=$?"),
+        "{line}"
+    );
+    // The disk first: one create, no add.
+    let b = build(format!("{}, {mirror}", disk("vdc")), false);
+    assert!(
+        !b.stage(Stage::Assemble)
+            .iter()
+            .any(|c| c.argv.starts_with(&["zpool".to_string(), "add".into()])),
+        "{}",
+        text(b.stage(Stage::Assemble))
+    );
+}

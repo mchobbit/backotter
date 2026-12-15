@@ -24,10 +24,11 @@ sys.path.insert(0, HERE)
 from bs2lib import room as RM, slim as SL, sources as S, space as SP  # noqa: E402
 
 # The user's list of 2026-11-25 (every source over the small hosts' ceiling but the three
-# full-fat ones), plus slackware15 and slackware15-uefi, which the same rule takes (D 16).
+# full-fat ones), plus slackware15 and slackware15-uefi, which the same rule takes (D 16),
+# and deepin25 (D 26, ram-sizes.tsv's row of 2026-12-15).
 WANT = {"vanilla3", "anduinos2", "biglinux", "elementary8", "elementary8-luks", "endeavouros", "endeavouros-grub",
         "manjaro", "mint22", "mx25", "neon24", "omarchy", "pikaos4", "pikaos4-luks", "pop24", "solus49",
-        "ubuntu26-uefi", "zorin18", "slackware15", "slackware15-uefi"}
+        "ubuntu26-uefi", "zorin18", "slackware15", "slackware15-uefi", "deepin25"}
 
 
 class Which(unittest.TestCase):

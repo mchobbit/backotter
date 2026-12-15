@@ -441,5 +441,5 @@ The stick-stacks.md "S5 built" section has the details.
 
 QEMU (stick-stacks.md has the cells): Q37's dry run, Q40 (round trips),
 Q41 (degraded, disk 0 missing included) and Q42 (TPM2 re-enrol) PASS,
-2026-12-10 to 2026-12-15; Q41 with the final code on cinqcent only
-(stick-stacks.md, "Finish (20261214og1)").
+on chopin and cinqcent, 2026-12-10 to 2026-12-15 (stick-stacks.md,
+"Finish (20261214og1)").

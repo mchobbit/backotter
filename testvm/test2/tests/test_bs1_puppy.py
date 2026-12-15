@@ -267,7 +267,7 @@ class Scripts(unittest.TestCase):
 
     def test_common_gates(self):
         t = COMMON.read_text()
-        self.assertIn("if is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy || is_easyos; then", t)
+        self.assertIn("if is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy || is_easyos || is_overlayroot; then", t)
         self.assertRegex(t, r'(?m)^PUPSTATE=/etc/rc\.d/PUPSTATE$')
         self.assertRegex(t, r'(?m)^PUPPY_SAVE_AT=/initrd/mnt/dev_save$')
 

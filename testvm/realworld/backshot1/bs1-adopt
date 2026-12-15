@@ -145,19 +145,13 @@ sleep_on() {
 # way out (EXIT, any path) what it changed under OVL_PREFIXES is written
 # into the real root too, from the overlay's upper: /media/root-ro
 # remounted rw, then ro again (left rw if busy, till the next boot).
+# Whether it is so is bs1-common's is_overlayroot, with these.
 OVL_CMDLINE=/proc/cmdline
 OVL_ROOT=/
 OVL_RO=/media/root-ro
 OVL_PREFIXES="etc root boot"
 # NetworkManager's, not adopt's, if it rewrites it meanwhile.
 OVL_SKIP="etc/resolv.conf"
-# is_overlayroot: overlayroot= on the kernel line, and / an overlay whose
-# lowerdir is OVL_RO.
-is_overlayroot() {
-    grep -qE '(^|[[:space:]])overlayroot=' "$OVL_CMDLINE" 2>/dev/null || return 1
-    [[ $(findmnt -no FSTYPE "$OVL_ROOT" 2>/dev/null) == overlay ]] || return 1
-    findmnt -no OPTIONS "$OVL_ROOT" | tr , '\n' | grep -qxE "lowerdir=${OVL_RO%/}/?"
-}
 ovl_upper() { findmnt -no OPTIONS "$OVL_ROOT" | tr , '\n' | sed -n 's/^upperdir=//p' | head -n 1; }
 # ovl_whiteout PATH: an overlayfs whiteout (a 0:0 character device).
 ovl_whiteout() { [[ -c $1 && $(stat -c %t:%T "$1") == 0:0 ]]; }
@@ -248,7 +242,7 @@ ovl_exit() {
     overlayroot_persist "$OVL_STAMP" || rc=1
     exit "$rc"
 }
-if is_overlayroot; then
+if (. "$here/bs1-common" && is_overlayroot); then
     OVL_STAMP=$(mktemp /run/bs1-adopt-overlayroot.XXXXXX)
     trap ovl_exit EXIT
 fi

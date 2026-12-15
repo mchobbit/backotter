@@ -104,6 +104,16 @@
 # say so (an older bko-holt; a flag asking for a check, REQUEST) may have
 # e2fsck's lost+found from that boot.
 #
+# On Nitrux's NX Overlayroot (docs/design/nitrux.md; bs1-common's
+# is_overlayroot) the files' tree is the layout's, the real root (read-only
+# at /media/root-ro) as /, the ESP, /home and /var/lib, never the merged /
+# nor its tmpfs upper, which differs from boot to boot; the root-on-disk
+# check is of /media/root-ro and the restore's log is looked for there.  It
+# fails while NUTS is at work or an update it installed waits for its
+# reboot (nuts_busy), and, where the baseline has overlayroot.txt, unless
+# this boot is NX Overlayroot's again with the same overlayroot= and the
+# real root's filesystem (type and UUID).
+#
 # When the baseline's unlock.txt says drive, each LUKS volume it lists as
 # opened by the backup drive's key must have been opened that way at this
 # boot too, not typed (unlock_mode in bs1-common); each it lists as own by a
@@ -544,6 +554,14 @@ elif is_deepin; then
     check "deepin's cleanup job ran in this boot and is done" deepin_settle
     check "no package or deployment job is at work (bs1-deepin busy)" python3 "$DEEPIN_TOOL" busy
     hold_updates
+elif is_overlayroot; then
+    # NUTS has nothing to hold (bs1-common): not at work, nothing waiting.
+    check "NUTS isn't at work, and no update of its waits for a reboot (nuts_busy)" nuts_busy
+fi
+# NX Overlayroot's boot again, over the restored real root.
+overlayroot_same() { is_overlayroot && overlayroot_record | same_as "$RUN/baseline/overlayroot.txt"; }
+if [[ -s $RUN/baseline/overlayroot.txt ]]; then
+    check "/ is NX Overlayroot's overlay again, with the baseline's overlayroot= and real root (overlayroot.txt): $(paste -sd ' ' "$RUN/baseline/overlayroot.txt")" overlayroot_same
 fi
 # The backup's own name, even where the testbed has been renamed since; a run
 # from before phase 1 recorded it: any name the testbed has had.
@@ -601,6 +619,8 @@ if is_easyos; then
     fi
 elif is_puppy; then
     check "the restore's log is on the restored frugal install's partition" test -d "$PUPPY_SAVE_AT/bko-holt"
+elif is_overlayroot; then
+    check "the restore's log is on the restored real root (${OVL_RO%/}/var/log/bko-holt)" test -d "${OVL_RO%/}/var/log/bko-holt"
 else
     check "the restore's log is on the restored system" test -d /var/log/bko-holt
 fi

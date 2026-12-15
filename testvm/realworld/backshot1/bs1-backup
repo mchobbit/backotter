@@ -90,6 +90,21 @@
 # (/etc/apt/apt.conf.d/99lastore-token.conf) is in no record: the manifest
 # has its entry without a hash.
 #
+# On Nitrux's NX Overlayroot (docs/design/nitrux.md; bs1-common's
+# is_overlayroot) / is an overlay whose lower, the real root (XFS on LUKS),
+# is mounted read-only at /media/root-ro and whose upper is a tmpfs.  The
+# tree is the layout's: the real root at / from /media/root-ro, the ESP,
+# /home and /var/lib; never the merged / nor the upper, whose changes the
+# next boot drops.  The root-on-disk check is of /media/root-ro, and the
+# baseline's fstab is the real root's (the running /etc/fstab is
+# overlayroot's rewrite).  NUTS, Nitrux's updater, has no service or timer
+# to hold: only a person starts it.  So both the preflight and phase 1 stop
+# while it is at work or an update it installed waits for its reboot
+# (nuts_busy), and phase 1 fails if it ran during the backup (nuts_state
+# before and after: its lock and reboot mark, its writers, the real root's
+# ro, /home/.nuts/xfs).  The baseline gains overlayroot.txt (the kernel
+# line's overlayroot= and the real root's filesystem), for bs1-verify.
+#
 # Raw volumes (Nobara's nobara_reserve: docs/design/nobara.md G7; bs1-common's
 # rawvol_stream) are LVs the dump lists as their bytes (fstype raw, from null,
 # at /.bko-holt/raw/VG/LV.img).  Phase 1 makes /.bko-holt/raw in the running
@@ -425,6 +440,11 @@ if is_ostree || is_abroot || is_steamos || is_sysupdate; then
         ! systemctl is-active -q "$u.service" || die "$u.service is running: an update may be under way; wait for it to finish"
     done
 fi
+# Nitrux: NUTS has nothing to stop for a boot; not while it is at work.
+if is_overlayroot; then
+    why=$(nuts_busy) || die "$why"
+    [[ -z $why ]] || say "$why"
+fi
 # unlock_check LAYOUT: unlock_mode's lines, after checking the drive's key
 # against every LUKS volume and the record's initramfs generator against
 # the dump's (not for family N: bko-holt's dump names no generator on
@@ -689,6 +709,9 @@ if [[ ${1:-} == --preflight ]]; then
         h=$(cd "$hdr" && ls 2>/dev/null | tr '\n' ' ')
         [[ -z $h ]] || say "LUKS2 headers the dump keeps (beside phase 1's layout, for load): $h"
     fi
+    if is_overlayroot; then
+        say "NX Overlayroot (overlayroot=$(sed -n 's/^overlayroot=//p' <(overlayroot_record))): the tree is the real root at $OVL_RO (as /), the ESP, /home and /var/lib, never the merged / nor its tmpfs upper; this boot's changes under / that aren't in the real root aren't backed up, as the next boot drops them"
+    fi
     if is_deepin; then
         why=$(deepin_preflight "$tmp") || { rm -f "$tmp"; die "$why"; }
         say "deepin's immutable system: phase 1 stops and masks its cleanup job and updaters for this boot (--runtime), and checks its three ostree repositories"
@@ -764,6 +787,8 @@ if is_deepin; then
     deepin_hold_updates
     deepin_moved >"$RUN/baseline/deepin-before.txt" 2>&1 || die "bs1-deepin state failed: $(tail -n 2 "$RUN/baseline/deepin-before.txt")"
 fi
+# Nitrux: what a NUTS run would change, now; again after the backup.
+is_overlayroot && nuts_state >"$RUN/baseline/nuts-before.txt"
 hold_snapshotters
 
 # Before the tree is mounted, so the layout doesn't list its binds.
@@ -916,7 +941,12 @@ else
     lsblk -o NAME,SIZE,TYPE,TRAN,FSTYPE,LABEL,UUID,PARTUUID,MOUNTPOINTS,MODEL,SERIAL >"$B/lsblk.txt" 2>&1
     sfdisk -d "/dev/$disk" >"$B/sfdisk.txt" 2>&1
 fi
-cp /etc/fstab "$B/fstab" 2>/dev/null
+# overlayroot's /etc/fstab is its rewrite: the real one is the real root's.
+if is_overlayroot; then cp "${OVL_RO%/}/etc/fstab" "$B/fstab" 2>/dev/null; else cp /etc/fstab "$B/fstab" 2>/dev/null; fi
+if is_overlayroot; then
+    overlayroot_record >"$B/overlayroot.txt"
+    say "NX Overlayroot: $(paste -sd ' ' "$B/overlayroot.txt") (baseline/overlayroot.txt, for verify)"
+fi
 swap_names >"$B/swap-names.txt"
 lvmid_record >"$B/lvmid.txt" 2>&1
 grep -q '^EMBED ' "$B/lvmid.txt" && say "GRUB embeds an lvmid: $(awk '$1 == "EMBED" { print $2 " " $3 }' "$B/lvmid.txt" | tr '\n' ' ')"
@@ -1062,6 +1092,13 @@ if is_deepin; then
     cmp -s "$RUN/baseline/deepin-before.txt" "$RUN/baseline/deepin-after.txt" ||
         die "a deployment, a kernel or grub.cfg moved during the backup, or a package job ran: $(diff "$RUN/baseline/deepin-before.txt" "$RUN/baseline/deepin-after.txt" | grep '^[<>]' | head -n 4 | tr '\n' ' ')"
     say "deepin: the deployments, grub.cfg and the kernels on /boot didn't move during the backup"
+fi
+if is_overlayroot; then
+    nuts_state >"$RUN/baseline/nuts-after.txt"
+    cmp -s "$RUN/baseline/nuts-before.txt" "$RUN/baseline/nuts-after.txt" ||
+        die "NUTS ran during the backup (its lock, reboot mark, writers, the real root's ro or /home/.nuts/xfs moved): $(diff "$RUN/baseline/nuts-before.txt" "$RUN/baseline/nuts-after.txt" | grep '^[<>]' | head -n 4 | tr '\n' ' ')"
+    why=$(nuts_busy) || die "$why"
+    say "Nitrux: NUTS didn't run during the backup"
 fi
 
 step "checking the backup (reading all of its data)"

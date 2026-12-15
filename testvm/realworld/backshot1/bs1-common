@@ -618,7 +618,98 @@ easyos_fsck_said() {
     printf 'lost+found %s, block size %s' "$(stat -c '%a %u:%g %s' "$1/lost+found" 2>/dev/null || echo none)" "$(stat -f -c %S "$1" 2>/dev/null || echo ?)"
     [[ -z $dev ]] || printf '; %s' "$(dumpe2fs -h "$dev" 2>/dev/null | sed -n 's/^\(Last checked\|Mount count\): *\(.*\)/\1 \2/p' | paste -sd ';' -)"
 }
-root_mount() { if is_ostree; then echo /sysroot; elif is_easyos; then easyos_wkg_at; elif is_puppy; then echo "$PUPPY_SAVE_AT"; else echo /; fi; }
+# NX Overlayroot (Nitrux: docs/design/nitrux.md): / is an overlay, source
+# "overlayroot", its lower the real root (XFS on LUKS) read-only at OVL_RO,
+# its upper a tmpfs (/media/root-rw), whose changes are gone at the next
+# boot.  So the real root is OVL_RO: the root-on-disk checks ask for it
+# (root_mount), the tree is the layout's (internal_mounts: bko-holt dump
+# records OVL_RO as /), and GRUB reads /boot from it (grub_luks_boot).  The
+# merged / and the upper are never read.  The one test of it, here and in
+# bs1-adopt (whose write-through sets the three first, for the tests too).
+: "${OVL_CMDLINE:=/proc/cmdline}" "${OVL_ROOT:=/}" "${OVL_RO:=/media/root-ro}"
+# is_overlayroot: overlayroot= on the kernel line, and / an overlay whose
+# lowerdir is OVL_RO.  (overlayroot=disabled leaves / a plain XFS: false.)
+# (The defaults again: a test may take this function alone.)
+is_overlayroot() {
+    local root=${OVL_ROOT:-/} ro=${OVL_RO:-/media/root-ro}
+    grep -qE '(^|[[:space:]])overlayroot=' "${OVL_CMDLINE:-/proc/cmdline}" 2>/dev/null || return 1
+    [[ $(findmnt -no FSTYPE "$root" 2>/dev/null) == overlay ]] || return 1
+    findmnt -no OPTIONS "$root" | tr , '\n' | grep -qxE "lowerdir=${ro%/}/?"
+}
+# overlayroot_record: what a boot of the restored system must have again:
+# the kernel line's (last) overlayroot= and the real root's filesystem at
+# OVL_RO, type and UUID.  bs1-backup writes it to baseline/overlayroot.txt,
+# bs1-verify compares.
+overlayroot_record() {
+    echo "overlayroot=$(tr -s '[:space:]' '\n' <"$OVL_CMDLINE" | sed -n 's/^overlayroot=//p' | tail -n 1)"
+    echo "lower ${OVL_RO%/} $(findmnt -nro FSTYPE,UUID -M "$OVL_RO" 2>/dev/null | head -n 1)"
+}
+# Nitrux's updater, NUTS (nuts-cpp a96f222d: docs/design/nitrux.md, "Updates
+# (NUTS)").  No OpenRC service or timer starts it: only a person, through
+# its D-Bus helper (nuts-helper), which xfsdumps the real root into
+# NUTS_XFS, then takes NUTS_LOCK and runs nuts-agent in overlayroot-chroot
+# (the real root rw) to install the update, and leaves NUTS_PENDING for the
+# reboot.  So there is nothing to stop or mask for a boot, as UPDATERS are:
+# bs1-backup and bs1-verify refuse while it is at work (nuts_busy), and
+# phase 1 fails if it ran during the backup (nuts_state before and after).
+# NX_PROC moves for the unit tests.
+NUTS_LOCK=/run/nuts-cpp.lock
+NUTS_PENDING=/run/nuts-cpp-pending-reboot
+NUTS_XFS=/home/.nuts/xfs
+NX_PROC=/proc
+# nuts_procs: which of NUTS's programs run, one a line: by the name of a
+# process's program or, for a script (overlayroot-chroot is sh's), of its
+# first argument.
+nuts_procs() {
+    local f a b n
+    for f in "$NX_PROC"/[0-9]*/cmdline; do
+        a='' b=''
+        # A kernel thread's is empty; a process gone meanwhile has none.
+        { IFS= read -r -d '' a && IFS= read -r -d '' b; } 2>/dev/null <"$f" || true
+        [[ -n $a ]] || continue
+        for n in "${a##*/}" "${b##*/}"; do
+            case $n in nuts-agent|nuts-helper|overlayroot-chroot|xfsdump|xfsrestore) echo "$n"; break ;; esac
+        done
+    done | LC_ALL=C sort -u
+}
+# nuts_busy: why NUTS is at work, or has an update waiting for its reboot,
+# and false; or true, with what's only worth a warning (a stale lock, the
+# real root left read/write), or nothing.
+nuts_busy() {
+    local p why=() warn=()
+    p=" $(nuts_procs | tr '\n' ' ') "
+    [[ $p != *" nuts-agent "* ]] || why+=("NUTS's agent is running: it writes the real root and /var/lib (an update)")
+    [[ $p != *" overlayroot-chroot "* ]] || why+=("an overlayroot-chroot session is open: the real root is writable through it (NUTS's update, or a person's)")
+    [[ $p != *" xfsdump "* && $p != *" xfsrestore "* ]] || why+=("xfsdump or xfsrestore runs: NUTS's backup of the real root into $NUTS_XFS, which is in /home")
+    if [[ -e $NUTS_LOCK ]]; then
+        if [[ $p == *" nuts-helper "* ]]; then why+=("NUTS is updating ($NUTS_LOCK, nuts-helper running)")
+        else warn+=("$NUTS_LOCK is there with no NUTS program running: stale (a helper killed part-way), and NUTS won't update until a reboot")
+        fi
+    fi
+    [[ ! -e $NUTS_PENDING ]] || why+=("NUTS installed an update that waits for its reboot ($NUTS_PENDING): reboot first")
+    if findmnt -nro OPTIONS -M "$OVL_RO" 2>/dev/null | head -n 1 | tr , '\n' | grep -qx rw; then
+        warn+=("the real root $OVL_RO is mounted read/write (bs1-adopt's write-through, or an overlayroot-chroot, couldn't remount it read-only: the next boot does)")
+    fi
+    if [[ ${#why[@]} -gt 0 ]]; then
+        p=$(printf '%s; ' "${why[@]}")
+        echo "Nitrux: ${p%; }"
+        return 1
+    fi
+    [[ ${#warn[@]} -eq 0 ]] || printf 'WARNING: Nitrux: %s\n' "${warn[@]}"
+}
+# nuts_state: what a NUTS run changes, for a before and after: its lock and
+# its reboot mark, the programs that write (nuts-helper alone writes nothing:
+# a check for updates starts it), whether the real root is mounted ro or rw,
+# and NUTS_XFS's files, by size and time.
+nuts_state() {
+    echo "lock $([[ -e $NUTS_LOCK ]] && echo yes || echo no)"
+    echo "pending $([[ -e $NUTS_PENDING ]] && echo yes || echo no)"
+    echo "running $(nuts_procs | grep -vx nuts-helper | paste -sd ' ' -)"
+    echo "lower $(findmnt -nro OPTIONS -M "$OVL_RO" 2>/dev/null | head -n 1 | tr , '\n' | grep -xE 'ro|rw' | head -n 1)"
+    [[ ! -d $NUTS_XFS ]] || find "$NUTS_XFS" -xdev -printf 'xfs %P %s %T@\n' 2>/dev/null | LC_ALL=C sort
+}
+
+root_mount() { if is_ostree; then echo /sysroot; elif is_easyos; then easyos_wkg_at; elif is_puppy; then echo "$PUPPY_SAVE_AT"; elif is_overlayroot; then echo "${OVL_RO%/}"; else echo /; fi; }
 root_source() { findmnt -nro SOURCE "$(root_mount)"; }
 # The updaters an ostree system may have: uupd is Bazzite's (ublue's), the
 # others Fedora's own; and an ABRoot one: Vanilla OS's vanilla-updates (vso
@@ -762,13 +853,16 @@ btrfs_subvols() {
 # ext4 at /initrd/mnt/dev_save as mounted, and the ESP at /run/puppy/esp
 # from RO_MOUNTS; no /.  EasyOS's too (is_easyos): the working partition
 # at /mnt/NAME as mounted, the FAT at /run/easyos/esp from RO_MOUNTS; no /.
+# NX Overlayroot's too (is_overlayroot, Nitrux): the real root at / from
+# OVL_RO, the ESP, /home and /var/lib as mounted; never the merged / nor its
+# tmpfs upper.
 # A raw partition's source
 # (fstype raw: GNOME OS's /usr slots, an image at /.bko-holt/rawpart/) is no
 # mount: rawpart_stage stages it, and the tree binds the stage there.
 internal_mounts() {
     local disk=$1 layout=${2:-} target src fs root
-    if is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy || is_easyos; then
-        [[ -s $layout ]] || { echo "internal_mounts: on ostree, ABRoot and SteamOS the tree is read from a layout (on a sysupdate system and Puppy too), and there is none" >&2; return 1; }
+    if is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy || is_easyos || is_overlayroot; then
+        [[ -s $layout ]] || { echo "internal_mounts: on ostree, ABRoot and SteamOS the tree is read from a layout (on a sysupdate system, Puppy, EasyOS and overlayroot too), and there is none" >&2; return 1; }
         python3 - "$layout" "$RO_MOUNTS" <<'PY' | while IFS=$'\t' read -r target root fs src; do
 import json, sys
 for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []:
@@ -2156,10 +2250,10 @@ GRUB_LOADER_INFO=/sys/firmware/efi/efivars/LoaderInfo-4a67b082-0a4c-41cf-b6c7-44
 # grub.cfg is on them.  Nothing when this boot's LoaderInfo names another
 # boot loader (a grub.cfg left behind by an install that boots by
 # systemd-boot), or when that file system isn't on a device (ZFS).  On
-# overlayroot (Nitrux: / an overlay, source "overlayroot", whose lowerdir
-# is the real root at GRUB_OVERLAYROOT_LOWER) GRUB reads the lower's device.
+# overlayroot (is_overlayroot: Nitrux's / an overlay, source "overlayroot",
+# whose lowerdir is the real root at OVL_RO) GRUB reads the lower's device.
 grub_luks_boot() {
-    local d src info lower=${GRUB_OVERLAYROOT_LOWER:-/media/root-ro}
+    local d src info lower=${OVL_RO:-/media/root-ro}
     [[ $# -gt 0 ]] || return 0
     if [[ -r $GRUB_LOADER_INFO ]]; then
         # 4 bytes of attributes, then UTF-16LE.
@@ -2170,9 +2264,7 @@ grub_luks_boot() {
         [[ -f $d/grub.cfg ]] || continue
         src=$(findmnt -nro SOURCE -T "$d" 2>/dev/null | head -n 1)
         src=${src%%\[*}
-        if [[ $src != /dev/* && -f ${lower%/}$d/grub.cfg ]] &&
-            [[ $(findmnt -nro FSTYPE -T "$d" 2>/dev/null | head -n 1) == overlay ]] &&
-            findmnt -nro OPTIONS -T "$d" 2>/dev/null | head -n 1 | tr , '\n' | grep -qxE "lowerdir=${lower%/}/?"; then
+        if [[ $src != /dev/* && -f ${lower%/}$d/grub.cfg ]] && is_overlayroot; then
             src=$(findmnt -nro SOURCE -T "${lower%/}$d" 2>/dev/null | head -n 1)
             src=${src%%\[*}
         fi

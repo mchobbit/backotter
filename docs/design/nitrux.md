@@ -1553,3 +1553,43 @@ slot-number fix (2c1d0ad5, 47e2c3c4). Gate item 4 met.
   (`TESTER_PASSWORD=feedbeefdude`, the user's rule of 2026-12-14) and writes
   it to no file. On x13, tester's password was set to the fixed one from the
   rescue before phase 1; the install is otherwise as the bootstrap made it.
+
+**Phase 1's preflight stopped: `/ isn't on nvme0n1`** (bs1-backup's
+root-on-disk check: `root_mount` was `/`, whose source is the word
+`overlayroot`). Every BackShot1 step now asks bs1-common's
+`is_overlayroot` (moved there from bs1-adopt: the one test of it; adopt
+and `grub_luks_boot` use it, and `GRUB_OVERLAYROOT_LOWER` is gone for its
+`OVL_RO`), and on overlayroot:
+- *preflight and phase 1*: `root_mount` is `/media/root-ro`, so the
+  root-on-disk checks see `luks-<NX_ROOT>` on nvme0n1p2; the coverage check
+  needed nothing (the lower's mapper is mounted). The tree is the layout's
+  (`internal_mounts`, as for ostree and Puppy): dump's `/` from
+  `/media/root-ro`, `/boot/efi`, `/home`, `/var/lib`; before, the generic
+  findmnt walk would have put the real root at `/media/root-ro` in the
+  tree and nothing at `/`. The room count reads the same list. The
+  baseline's `fstab` is `/media/root-ro/etc/fstab`, and
+  `baseline/overlayroot.txt` records the kernel line's `overlayroot=` and
+  the real root's filesystem (type, UUID).
+- *the updater hold*: NUTS has no OpenRC service or timer (nuts-cpp: a
+  person starts it through the D-Bus helper), so it isn't in `UPDATERS`
+  or bs1-hold's list (both systemd units). Instead `nuts_busy` stops the
+  preflight, phase 1 and verify while nuts-agent, an overlayroot-chroot,
+  xfsdump/xfsrestore or the lock with nuts-helper runs, or
+  `/run/nuts-cpp-pending-reboot` is there (a stale lock and a read/write
+  `/media/root-ro` only warn), and phase 1 fails if `nuts_state` (lock,
+  reboot mark, the writing programs, the lower's ro/rw, `/home/.nuts/xfs`)
+  moved between before the layout and after the backup.
+- *bs1-verify*: the same root-on-disk and tree; the restore's log at
+  `/media/root-ro/var/log/bko-holt`; `nuts_busy`; and, where the baseline
+  has `overlayroot.txt`, this boot must be NX Overlayroot's again with the
+  same record. The tmpfs upper is in no record.
+- *bs1-restore, check-boot, bs1-xcheck, bs1-manifest*: nothing to change.
+  The restore runs from the stick against the dump's tree (its diff is of
+  the snapshot's `/`, the real root, against the restored target);
+  check-boot (`bs1-verify --boot`) is for systems with a second
+  deployment or slot; xcheck reads the layout and the running system's
+  LUKS, NVRAM and efibootmgr; the manifest reads only the tree.
+Tests: `test_bs1_nitrux.py` (root_mount, the tree from the layout and its
+refusal without one, overlayroot.txt, nuts_procs, nuts_busy, nuts_state,
+the scripts' wiring). Not yet seen on x13: the boot churn the restored
+`/home` and `/var/lib` show against the manifest's lists.

@@ -9,11 +9,17 @@ what the lower has the same already is left; each checked after), and
 overlayroot_persist remounts the lower rw around that (a busy ro remount
 only warns).  And bs1-common's grub_luks_boot: GRUB reads /boot from the
 lower's device (the LUKS root), so adopt's family is A, GRUB's reason
-first (rehearsal 6 recorded own).  No root, no Nitrux: each function runs
+first (rehearsal 6 recorded own).  And the rest of a run on it (the x13
+preflight stopped at "/ isn't on nvme0n1"): bs1-common's is_overlayroot,
+the one test of it, makes root_mount the real root and the tree the
+layout's; nuts_busy and nuts_state stand in for an updater hold, which
+NUTS (no service, no timer) has nothing for; bs1-backup and bs1-verify
+use them, the real root's fstab and overlayroot.txt.  No root, no Nitrux: each function runs
 from bs1-adopt's or bs1-common's own text, against fakes for findmnt,
 lsblk and mount and temporary directories for the three layers (a fifo
 stands in for a whiteout, which only root can make)."""
 
+import json
 import os
 import shlex
 import sys
@@ -38,8 +44,8 @@ def lib(**over):
     v = {"OVL_CMDLINE": "/proc/cmdline", "OVL_ROOT": "/", "OVL_RO": "/media/root-ro",
          "OVL_PREFIXES": "etc root boot", "OVL_SKIP": "etc/resolv.conf"}
     v.update(over)
-    return ("".join(f"{k}={shlex.quote(str(x))}\n" for k, x in v.items())
-            + "".join(function(ADOPT, f) for f in ("is_overlayroot", "ovl_upper", "ovl_same", "ovl_apply", "overlayroot_persist")))
+    return ("".join(f"{k}={shlex.quote(str(x))}\n" for k, x in v.items()) + function(COMMON, "is_overlayroot")
+            + "".join(function(ADOPT, f) for f in ("ovl_upper", "ovl_same", "ovl_apply", "overlayroot_persist")))
 
 
 @unittest.skipUnless(BASH, "needs bash")
@@ -81,8 +87,11 @@ class Detect(Base):
         self.assertIn("    trap ovl_exit EXIT\n", text)
         # Set before the argument's case (--sleep-on and --luks-off write too)
         # and before no_sleep, adopt's first write.
-        self.assertLess(text.index("if is_overlayroot; then"), text.index("case ${1:-} in"))
-        self.assertLess(text.index("if is_overlayroot; then"), text.index("\nno_sleep\n"))
+        wired = 'if (. "$here/bs1-common" && is_overlayroot); then'
+        self.assertLess(text.index(wired), text.index("case ${1:-} in"))
+        self.assertLess(text.index(wired), text.index("\nno_sleep\n"))
+        # bs1-common's, the one test of it: adopt has none of its own.
+        self.assertNotIn("\nis_overlayroot() {", text)
 
 
 @unittest.skipUnless(BASH, "needs bash")
@@ -282,12 +291,15 @@ class GrubOverlayroot(Base):
             f"case \"$4\" in {shlex.quote(str(self.lower))}/*) [ \"$2\" = SOURCE ] && echo {lower_source}; exit 0 ;; esac\n"
             f"case \"$2\" in SOURCE) echo overlayroot ;; FSTYPE) echo {fstype} ;; OPTIONS) echo {shlex.quote(opts)} ;; esac\n")
 
-    def vars(self):
+    def vars(self, cmdline=CMDLINE):
+        (self.t / "cmdline").write_text(cmdline)
         return (f"GRUB_DIRS={shlex.quote(str(self.grub))} GRUB_LOADER_INFO=/nonexistent "
-                f"GRUB_DEFAULTS={shlex.quote(str(self.t / 'default-grub'))} GRUB_OVERLAYROOT_LOWER={shlex.quote(str(self.lower))}\n")
+                f"GRUB_DEFAULTS={shlex.quote(str(self.t / 'default-grub'))}\n"
+                f"OVL_CMDLINE={shlex.quote(str(self.t / 'cmdline'))} OVL_ROOT=/ OVL_RO={shlex.quote(str(self.lower))}\n"
+                + function(COMMON, "is_overlayroot"))
 
-    def boot(self):
-        r = self.bash(self.vars() + function(COMMON, "grub_luks_boot") + f"grub_luks_boot {self.ROOT} {self.SWAP}\n")
+    def boot(self, cmdline=CMDLINE):
+        r = self.bash(self.vars(cmdline) + function(COMMON, "grub_luks_boot") + f"grub_luks_boot {self.ROOT} {self.SWAP}\n")
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
 
@@ -303,6 +315,11 @@ class GrubOverlayroot(Base):
         self.assertEqual(self.boot(), "")
         self.fake(fstype="xfs")
         self.assertEqual(self.boot(), "")
+
+    def test_not_booted_with_overlayroot_disabled(self):
+        # overlayroot=disabled: no overlay at / (is_overlayroot's kernel-line
+        # test alone fails here, the fake still says overlay).
+        self.assertEqual(self.boot(CMDLINE.replace("overlayroot=tmpfs:swap=1,recurse=0", "")), "")
 
     def test_not_an_unencrypted_lower(self):
         self.fake(lower_source="/dev/nvme0n1p2")
@@ -322,6 +339,215 @@ class GrubOverlayroot(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout, f"GRUB asks for the passphrase of {self.ROOT} before Linux: /boot is inside LUKS "
                                    f"(GRUB_ENABLE_CRYPTODISK=y in {self.t / 'default-grub'})\n")
+
+
+def nx_findmnt(lower="/media/root-ro", root_fs="overlay", lower_opts="ro,relatime,inode64", uuid="a91b0c2d-1111-4222-8333-944455556666"):
+    """findmnt as a Nitrux under NX Overlayroot answers bs1-common: / the
+    overlay over LOWER, LOWER the XFS (LOWER_OPTS)."""
+    opts = NITRUX_OPTS.replace("/media/root-ro", lower)
+    return ("#!/bin/sh\ncase \"$*\" in\n"
+            f"  '-no FSTYPE /') echo {root_fs} ;;\n"
+            f"  '-no OPTIONS /') echo {shlex.quote(opts)} ;;\n"
+            f"  '-nro OPTIONS -M {lower}') echo {lower_opts} ;;\n"
+            f"  '-nro FSTYPE,UUID -M {lower}') echo xfs {uuid} ;;\n"
+            f"  '-nro SOURCE {lower}') echo /dev/mapper/luks-56f6 ;;\n"
+            "  *) exit 1 ;;\nesac\n")
+
+
+class Common(Base):
+    """bs1-common's overlayroot names, under set -euo pipefail, with the
+    other systems' tests false."""
+
+    def setUp(self):
+        super().setUp()
+        self.cmdline = self.t / "cmdline"
+        self.cmdline.write_text(CMDLINE)
+        exe(self.bin / "findmnt", nx_findmnt())
+
+    def common(self, *names, pre=""):
+        return (f"OVL_CMDLINE={shlex.quote(str(self.cmdline))} OVL_ROOT=/ OVL_RO=/media/root-ro\n"
+                f"NUTS_LOCK={self.t}/nuts-cpp.lock NUTS_PENDING={self.t}/nuts-cpp-pending-reboot "
+                f"NUTS_XFS={self.t}/home/.nuts/xfs NX_PROC={self.t}/proc\n"
+                "PUPPY_SAVE_AT=/initrd/mnt/dev_save\n"
+                'die() { echo "DIE: $*" >&2; exit 1; }\nsay() { echo "SAY: $*"; }\n'
+                "is_ostree() { return 1; }\nis_easyos() { return 1; }\nis_puppy() { return 1; }\n"
+                "is_abroot() { return 1; }\nis_steamos() { return 1; }\nis_sysupdate() { return 1; }\n"
+                + pre + "\n" + "".join(function(COMMON, n) for n in ("is_overlayroot",) + names))
+
+    def proc(self, pid, *argv):
+        d = self.t / "proc" / str(pid)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "cmdline").write_bytes(b"".join(a.encode() + b"\0" for a in argv))
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class RootAndTree(Common):
+    """The real root is /media/root-ro: the root-on-disk checks ask for it,
+    and the tree is the layout's (bko-holt dump records it as /)."""
+
+    def layout(self):
+        p = self.t / "layout.json"
+        src = lambda path, frm, fs, dev: {"path": path, "from": frm, "fstype": fs, "source": dev, "device": dev}
+        p.write_text(json.dumps({"storage": {"backup_sources": [
+            src("/", "/media/root-ro", "xfs", "/dev/mapper/luks-56f6"),
+            src("/boot/efi", "/boot/efi", "vfat", "/dev/nvme0n1p1"),
+            src("/home", "/home", "f2fs", "/dev/mapper/luks-77aa"),
+            src("/var/lib", "/var/lib", "f2fs", "/dev/mapper/luks-88bb")]}}))
+        return p
+
+    def test_root_mount_is_the_real_root(self):
+        r = self.bash(self.common("root_mount", "root_source") + "root_mount; root_source\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "/media/root-ro\n/dev/mapper/luks-56f6\n")
+
+    def test_root_mount_plain(self):
+        # overlayroot=disabled: / is the XFS itself.
+        self.cmdline.write_text(CMDLINE.replace("overlayroot=tmpfs:swap=1,recurse=0", "overlayroot=disabled"))
+        exe(self.bin / "findmnt", nx_findmnt(root_fs="xfs"))
+        r = self.bash(self.common("root_mount") + "root_mount\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "/\n")
+
+    def test_internal_mounts_from_the_layout(self):
+        pre = 'REAL_FS="ext4|xfs|vfat|f2fs"\nRO_MOUNTS=/run/bs1-ro\non_disk() { [[ $1 == /dev/nvme0n1* || $1 == /dev/mapper/luks-* ]]; }'
+        r = self.bash(self.common("internal_mounts", pre=pre) + f"internal_mounts nvme0n1 {shlex.quote(str(self.layout()))}\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["/\t/media/root-ro\txfs", "/boot/efi\t/boot/efi\tvfat",
+                                                 "/home\t/home\tf2fs", "/var/lib\t/var/lib\tf2fs"])
+
+    def test_internal_mounts_wants_the_layout(self):
+        # Never the generic findmnt walk, which would put the real root at
+        # /media/root-ro in the tree and nothing at /.
+        pre = 'REAL_FS="ext4|xfs|vfat|f2fs"\nRO_MOUNTS=/run/bs1-ro\non_disk() { return 0; }'
+        r = self.bash(self.common("internal_mounts", pre=pre) + "internal_mounts nvme0n1 || echo refused\n")
+        self.assertEqual(r.stdout, "refused\n")
+        self.assertIn("there is none", r.stderr)
+
+    def test_overlayroot_record(self):
+        r = self.bash(self.common("overlayroot_record") + "overlayroot_record\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "overlayroot=tmpfs:swap=1,recurse=0\nlower /media/root-ro xfs a91b0c2d-1111-4222-8333-944455556666\n")
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class Nuts(Common):
+    """NUTS has no service to hold: nuts_busy refuses while it is at work,
+    nuts_state is phase 1's before and after."""
+
+    def setUp(self):
+        super().setUp()
+        self.proc(1, "/sbin/openrc-init")
+        self.proc(2)                       # a kernel thread: empty
+        self.proc(812, "/usr/bin/plasmashell", "--no-respawn")
+
+    def busy(self):
+        return self.bash(self.common("nuts_procs", "nuts_busy") + "nuts_busy\n")
+
+    def test_idle(self):
+        r = self.busy()
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+
+    def test_procs(self):
+        self.proc(900, "/usr/lib/x86_64-linux-gnu/libexec/nuts-helper")
+        self.proc(901, "/bin/sh", "/usr/sbin/overlayroot-chroot", "/usr/sbin/nuts-agent", "/run/nuts-agent-params.ini")
+        self.proc(902, "/usr/sbin/nuts-agent", "/run/nuts-agent-params.ini")
+        self.proc(903, "less", "/var/log/nuts-cpp.log")
+        r = self.bash(self.common("nuts_procs") + "nuts_procs\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.split(), ["nuts-agent", "nuts-helper", "overlayroot-chroot"])
+
+    def test_an_update_refuses(self):
+        self.proc(900, "/usr/lib/x86_64-linux-gnu/libexec/nuts-helper")
+        (self.t / "nuts-cpp.lock").write_text("")
+        r = self.busy()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("NUTS is updating", r.stdout)
+        self.proc(902, "/usr/sbin/nuts-agent", "/run/nuts-agent-params.ini")
+        r = self.busy()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("NUTS's agent is running", r.stdout)
+        self.assertIn("; NUTS is updating", r.stdout)
+
+    def test_a_chroot_or_xfsdump_refuses(self):
+        self.proc(901, "/bin/sh", "/usr/sbin/overlayroot-chroot")
+        self.assertIn("overlayroot-chroot session", self.busy().stdout)
+        (self.t / "proc" / "901" / "cmdline").write_bytes(b"xfsdump\0-l0\0")
+        r = self.busy()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("xfsdump or xfsrestore runs", r.stdout)
+
+    def test_a_pending_reboot_refuses(self):
+        (self.t / "nuts-cpp-pending-reboot").write_text("")
+        r = self.busy()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("waits for its reboot", r.stdout)
+
+    def test_a_stale_lock_and_a_rw_lower_warn(self):
+        (self.t / "nuts-cpp.lock").write_text("")
+        exe(self.bin / "findmnt", nx_findmnt(lower_opts="rw,relatime,inode64"))
+        r = self.busy()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("WARNING: Nitrux: ", r.stdout)
+        self.assertIn("stale", r.stdout)
+        self.assertIn("mounted read/write", r.stdout)
+
+    def state(self):
+        r = self.bash(self.common("nuts_procs", "nuts_state") + "nuts_state\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_state(self):
+        before = self.state()
+        self.assertEqual(before, "lock no\npending no\nrunning \nlower ro\n")
+        # A check for updates starts the helper: that writes nothing.
+        self.proc(900, "/usr/lib/x86_64-linux-gnu/libexec/nuts-helper")
+        self.assertEqual(self.state(), before)
+        # Its backup, then its update: each moves it.
+        x = self.t / "home" / ".nuts" / "xfs"
+        x.mkdir(parents=True)
+        (x / "xfs-backup.xfs.zst").write_bytes(b"x" * 10)
+        self.assertIn("xfs xfs-backup.xfs.zst 10 ", self.state())
+        (self.t / "nuts-cpp-pending-reboot").write_text("")
+        self.assertIn("pending yes\n", self.state())
+
+
+class Scripts(unittest.TestCase):
+    """bs1-backup's and bs1-verify's overlayroot arms, as written."""
+
+    BACKUP, VERIFY = ADOPT.parent / "bs1-backup", ADOPT.parent / "bs1-verify"
+
+    def test_backup(self):
+        t = self.BACKUP.read_text()
+        gate = 'if is_overlayroot; then\n    why=$(nuts_busy) || die "$why"'
+        # In the preflight and phase 1 both, after the root-on-disk check.
+        self.assertLess(t.index('on_disk "$(root_source)" "$disk"'), t.index(gate))
+        self.assertLess(t.index(gate), t.index("if [[ ${1:-} == --preflight ]]; then"))
+        before = 'is_overlayroot && nuts_state >"$RUN/baseline/nuts-before.txt"'
+        self.assertLess(t.index(before), t.index('step "the layout"'))
+        self.assertLess(t.index('step "backing up"'), t.index('nuts_state >"$RUN/baseline/nuts-after.txt"'))
+        self.assertLess(t.index('nuts_state >"$RUN/baseline/nuts-after.txt"'), t.index('step "checking the backup'))
+        self.assertIn('cp "${OVL_RO%/}/etc/fstab" "$B/fstab"', t)
+        self.assertIn('overlayroot_record >"$B/overlayroot.txt"', t)
+
+    def test_verify(self):
+        t = self.VERIFY.read_text()
+        self.assertIn('elif is_overlayroot; then\n    # NUTS has nothing to hold (bs1-common): not at work, nothing waiting.\n'
+                      '    check "NUTS isn\'t at work', t)
+        self.assertIn('overlayroot_same() { is_overlayroot && overlayroot_record | same_as "$RUN/baseline/overlayroot.txt"; }', t)
+        self.assertIn('test -d "${OVL_RO%/}/var/log/bko-holt"', t)
+        # Before the tree: the files are compared from the layout's tree.
+        self.assertLess(t.index("overlayroot_same() {"), t.index('make_tree "$disk" "$tree_layout"'))
+
+    def test_one_test_of_it(self):
+        # bs1-common's is_overlayroot is the only one; root_mount, the tree
+        # and grub_luks_boot all ask it.
+        common = COMMON.read_text()
+        self.assertEqual(common.count("\nis_overlayroot() {"), 1)
+        for p in (ADOPT, self.BACKUP, self.VERIFY, LUKS):
+            self.assertNotIn("\nis_overlayroot() {", p.read_text(), p.name)
+        self.assertIn("elif is_overlayroot; then echo \"${OVL_RO%/}\"", common)
+        self.assertIn("is_puppy || is_easyos || is_overlayroot; then", common)
+        self.assertNotIn("GRUB_OVERLAYROOT_LOWER", common)
 
 
 if __name__ == "__main__":

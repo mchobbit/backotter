@@ -301,8 +301,9 @@ package is installed; nothing boots it).
 
 ## Still unverified
 
-- Real hardware: the testbed's NVMe and NIC drivers (the script checks
-  them against the installed kernel and stops if one is missing).
+- Real hardware: an NVMe testbed (the A100, the x13). g3's SATA (`ahci`)
+  and NIC (`igc`) held on 2026-12-15 ("Real run (g3)"); the script checks
+  the drivers against the installed kernel and stops if one is missing.
 
 ## Rehearsal
 
@@ -447,6 +448,58 @@ rule for grub-install's directory in an ESP at /boot for Obarun (Gentoo's
 
 The user approved this restore output on 2026-12-15.
 
+## Real run (g3)
+
+**BackShot1 on g3, 2026-12-15: PASS** (the user: "Run BackShot1 on g3";
+the erase of serial `TTSMA259LX00914` confirmed for this run). g3 is the
+GMKtec NucBox G3 Pro, i3-10110U, SATA disk TWSC TSC10N512-H6Q10S
+`TTSMA259LX00914` behind Intel's AHCI controller, NIC Intel I226-V (`igc`),
+UEFI, Secure Boot off (read on the stick: `SecureBoot` 0). Driven from
+Bigfoot (`linux-og`) with this branch's `backshot1` (66 arm), state and logs
+in Bigfoot `~/backotter-work/obarun-g3/`; the run's record in
+`~/backotter-work/backshot1-runs/TTSMA259LX00914/obarun-20261215-175515`.
+Times UTC (local is an hour later). bko-holt is this branch's
+(`/bkoscratch/obarun-wt/holt-9ff40725/bko-holt` from Cinqcent, sha256
+a6685a05a6be...; `holt/` unchanged since 9ff40725), rustic-bko the promoted
+7098bc27ea65....
+
+Before the erase: g3 ran the Ultramarine test install restored on
+2026-12-14, no other login, Bigfoot's g3 lock stale (its pid gone).  The
+disk drivers on paper, as KaOS's for the x13: the stick's sysfs names only
+`ahci` for the disk (its kernel has sd built in, no module link), and Arch's
+kernel on the ISO (7.3.6) has `ahci`, `libahci`, `libata`, `sd_mod` and
+`scsi_mod` built in (modules.builtin) and `igc` as a module, so
+`obarun-bootstrap.sh`'s checks hold for g3 with no change.
+
+| Step | |
+|---|---|
+| Install | `backshot1 --on g3 bootstrap bs-obarun obarun-bootstrap.sh --erase-serial TTSMA259LX00914 --input clementi:/bkoscratch/rebuild-inputs/obarun/obarun-JWM-2026.12.01-x86_64.iso --ok BKO-OBARUN-INSTALL-OK -- {SERIAL} {INPUT:...} {KEYS} {HOST}`: 16:32 to 16:42, `BKO-OBARUN-INSTALL-OK` (the ISO's sha256 on the stick 4.5 min, the erase 16:37, obinstall-cli 5 min). Kernel 7.3.8-arch1-1; `disk drivers ahci (and dm_crypt, xfs)`; `enp1s0's driver igc is in the installed system's kernel`; the image has the encrypt hook, cryptsetup, dmsetup, dm_crypt, xfs |
+| First boot | `backshot1 reboot` (the stick's switch to "internal"); the passphrase typed by the user at the encrypt hook's prompt (pushed for at 16:43; the first `wait-host` gave up after 60 min with nothing typed, the second found it); `Obarun Linux`, the firmware's `obarun` entry |
+| Adopt | 66 arm: `obarun, under 66`, hostname g3, `no avahi frontend for 66 ... mDNS skipped`; family E (`cryptroot:...:E`), the bs1key hook and mkinitcpio -P; the second adopt changed nothing |
+| Unlock | `restart`: back in 78 s with nothing typed, `UNLOCK=drive` (family E) |
+| Backup | `hold on` (`HOLD=none`: no logind under 66), `preflight` OK, `phase1 --detach`: run `obarun-20261215-175515`, 128,195 files, 3.5 GiB, 1.6 GiB added to Bigfoot's REST store, `check` with all data read: no error (17:55 to 17:57) |
+| Restore | `cycle obarun-20261215-175515 1 --erase-serial TTSMA259LX00914 --hold`: plan PASS; phase 2 17:59:48 to 18:01:50, `RESULT: PASS`, the plan wrote to sda alone, the restore stage 50 s, rustic-bko's diff 0 differences (113,208 files, 9,679 dirs, 14,987 symlinks); the boot stage: mkinitcpio -P, grub-install, grub-mkconfig, the `obarun` and `UEFI OS` entries |
+| Verify | restored boot unlocked by the drive's key, up by 18:02:50. First verify: FAIL on 2 files only (below); after the fix, `bs1-verify`: **`RESULT: PASS`** (18:07:47): 137,874 files compared, 0 missing, 9 added, 410 changed, 0 xattrs, none unexpected; hostname, the restored sda, the boot finished (`66-finished`), no service failing, swap, the firmware booted the restored ESP's entry, package list unchanged, LUKS opened by the drive's key, `bko-holt dump` works |
+
+**The two files the first verify held** (`changed: 412, of which
+unexpected: 2`): `etc/hostname` and `etc/localtime`, the same bytes (and
+link target), mode and owner, with the restored boot's mtime.  66's
+boot@system runs `local-sethostname` (writes `/etc/hostname` from
+`HOSTNAME`) and `local-time` (`s6-ln -nsf /usr/share/zoneinfo/${TZ}
+/etc/localtime`) at every boot; the baseline's mtimes were the boot before
+the backup's.  A boot change, not the restore's: bs1-manifest's
+`BOOT66_REMADE` (723b75db, test `Boot66Churn`) lets each through with a new
+mtime only, when the baseline has its writer; verify was run again on the
+same boot after `stage`.  The expected differences, by directory: 398 under
+`boot/grub` and 2 under `boot/EFI` (grub-install, grub-mkconfig), the
+initramfs (mkinitcpio -P), `var/log` (17 changed, 9 added: the boots' and
+load's logs), 3 under `var/lib`, `etc/resolv.conf` (connman), `tmp`, and
+the two above.  Restore output is unchanged: nothing in `holt/src`.
+
+Notes for a rerun: g3 is reached through Bigfoot's `/etc/hosts` line for
+`g3.local` (or by its MACs' ARP entries), not mDNS; no sleep hold exists
+under 66, and nothing suspended g3 during the run.
+
 ## Gate
 
 | Step | State |
@@ -456,5 +509,5 @@ The user approved this restore output on 2026-12-15.
 | bko-holt support | done 2026-12-15: osrel row, scenario, 66 arm in BackShot1's scripts (no restore output change) |
 | Adversarial review | done 2026-12-15 (High, Opus): nothing serious in a6e7f5d1; its script findings fixed in a274bac5 |
 | HoltTest + fsmeta/judge, user approval | HoltTest1 `obarun2` PASS 2026-12-15 (Cinqcent; fsmeta 0 differences, judge 0 of 558): approved by the user 2026-12-15 |
-| BackShot1 (testbed the user names) | not started |
-| bs1-all.md row, memory note | not started |
+| BackShot1 (testbed the user names) | PASS on g3 2026-12-15 (run `obarun-20261215-175515`; "Real run (g3)"; the user: any testbed counts) |
+| bs1-all.md row, memory note | rows.json `lib-obarun-g3` and bs1-all.md's g3 lane, 2026-12-15; memory note: the parent session's |

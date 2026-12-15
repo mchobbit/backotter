@@ -122,7 +122,7 @@ bootstrap rows, 13 more set aside (rows.json `waiting`, below).
 |---|---|---|---|---|
 | a100 | `a100.conf` | Samsung 512 GB `S7XMNF0Y787118` | Secure Boot off (since 2026-12-01); its own runs from mybig512 | 35 library (955) |
 | x13 | `x13.conf` | Micron 256 GB `214532A60C34` | 256 GB disk; stick in a laptop port, never a hub; USB Ethernet only | 11 library, 2 bootstrap (513) |
-| g3 | `g3.conf` | TWSC 512 GB SATA `TTSMA259LX00914` | the stick's switch (README, "g3's switch"); one full run so far (TUXEDO, 2026-12-13) | 1 library, 8 bootstrap (525) |
+| g3 | `g3.conf` | TWSC 512 GB SATA `TTSMA259LX00914` | the stick's switch (README, "g3's switch"); one full run so far (TUXEDO, 2026-12-13) | 2 library, 8 bootstrap (555): Obarun's run (`lib-obarun-g3`, os/obarun, 2026-12-15) added |
 
 The minutes are rows.json's `est_min` summed. A library row's figure is the
 old table's A+B est. (its round on mybig512, A about R+1, B about 2R+3); a
@@ -198,7 +198,7 @@ Per row, rows.json's `unlock` says which way:
   doesn't matter; it stays the testbed's own. Ubuntu 26.10's row adopts after A
   (Q8), so its B is hands-free on the testbed's own label.
 - `drive`: a run or install adopted to this testbed's own drive (KaOS has
-  none, TUXEDO on g3 and deepin on the x13 do, every bootstrap after its
+  none, TUXEDO and Obarun on g3 and deepin on the x13 do, every bootstrap after its
   adopt).
 - `none`: no LUKS.
 
@@ -336,8 +336,8 @@ layouts, then the rest; and ends on a row that needs nobody.
   and then a question to leave alone, isn't booted), NixOS LUKS, Debian 13,
   CachyOS ZFS, Fedora 44, Ubuntu 24.04, Zorin, BigLinux; Alpine ext4 last.
 - **g3:** AlmaLinux, Ultramarine, Nobara (each typed at its first boot
-  only), Peppermint (every boot); then TUXEDO (its own run, drive unlock),
-  AnduinOS, PCLinuxOS, EasyOS, Puppy.
+  only), Peppermint (every boot); then TUXEDO and Obarun (their own runs,
+  drive unlock), AnduinOS, PCLinuxOS, EasyOS, Puppy.
 
 The person's part of each lane is over once its last attended row has passed
 its last typed boot: x13's and g3's take longer, since a bootstrap's first
@@ -855,7 +855,7 @@ succeeds. Now per row, not per run:
   carries every lane's backups and restores, so no sync-hosts or image work
   there meanwhile ("The controller: Bigfoot").
 - **g3 and the bootstraps:** they were written for the A100's NVMe; g3's disk
-  is SATA. TUXEDO, ZimaOS and CentOS have run there; the others haven't.
+  is SATA. TUXEDO, ZimaOS, CentOS and Obarun have run there; the others haven't.
 - **Firmware boot entries:** counted after every half (the lane loop).
 - **NVMe wear:** about 120 restores of a few to about 20 GiB each, spread over
   three disks: under 1 TB in all (est.).

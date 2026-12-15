@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "updated": "2026-12-14",
+ "updated": "2026-12-15",
  "about": "BackShot1All's queue (docs/design/bs1-all.md, 'rows.json'). Order within a lane is run order. Rows with 'waiting' are skipped.",
  "lanes": {
   "x13": {
@@ -1337,6 +1337,28 @@
    ],
    "est_min": 30,
    "notes": "Already on the REST server, adopted to bs1-g3 (its own label: no relabel). Record from g3's drive by save-run. Before a second bootstrap on g3 nothing here: no reinstall. tccd: don't reboot before verify. est. default.",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "import": "none"
+  },
+  {
+   "id": "lib-obarun-g3",
+   "os": "Obarun (JWM, 2026.12.01 ISO)",
+   "stack": "obinstall-cli replay (obarun-bootstrap.sh): 1G ESP at /boot, LUKS2 -> XFS /, GRUB, mkinitcpio busybox encrypt (BINARIES=(dmsetup)), 66 init; family E",
+   "kind": "library",
+   "run": "obarun-20261215-175515",
+   "origin_serial": "TTSMA259LX00914",
+   "lane": "g3",
+   "attended": false,
+   "unlock": "drive",
+   "extra_checks": [
+    "luks-uuid"
+   ],
+   "est_min": 30,
+   "notes": "os/obarun's BackShot1 on g3 (2026-12-15, docs/design/obarun.md \"Real run (g3)\"). Already on the REST server, adopted to bs1-g3 (its own label: no relabel). Record from g3's drive by save-run. Needs bko-holt with the obarun osrel row (os/obarun merged). No mDNS under 66: g3 is reached by its address. est. default.",
    "mode": "cycle",
    "halves": [
     "A",

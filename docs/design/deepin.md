@@ -811,3 +811,7 @@ stage, or after it. Without the stage, load's generic path finds Roota's raw
 13. x13: a real cycle. **Erasing it needs the user's OK**, as does the A100.
 14. The user approves the restore's output on the fsmeta/judge comparison.
     The HoltTest guest is added on the main machine, not from this branch.
+
+The user approved that run's restore comparison on 2026-12-15, the 78023
+hardlinked ostree symlinks restored as separate symlinks included. Left of the
+gate (docs/os-branches.md): the A100 run and the bs1-all row.

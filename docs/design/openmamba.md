@@ -23,7 +23,7 @@ snapshot) and `OPENMAMBA_MILESTONE="rolling"`.
 | Copy | Clementi `/bkoscratch/rebuild-inputs/openmamba/` (ISO, `.MD5.txt`, `.sha256`); the extracted config read below is in `inspect/` there |
 | Newer snapshot? | None on 2026-12-15: 20261210 was the newest, and the undated `openmamba-livecd-en-snapshot.x86_64.iso` is the same file (size and date) |
 | Signature | None published |
-| Layout chosen | UEFI, Calamares "Erase disk", default btrfs + Snapper, with "Encrypt system" (LUKS1, see below), Secure Boot off |
+| Layout chosen | UEFI, Calamares "Erase disk", default btrfs + Snapper, with "Encrypt system" (LUKS1, see below), Secure Boot off. The prompt asked for LUKS2 if Calamares offers it; it offers only LUKS1 (`luksGeneration: luks1`), and the user chose LUKS1 over plain btrfs (2026-12-15) |
 
 ## Sources
 

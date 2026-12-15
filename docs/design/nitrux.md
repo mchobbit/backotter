@@ -886,3 +886,32 @@ The unit tests are in `testvm/test2/tests/test_bs1_nitrux.py`:
   identical files are left alone; a second run prints and changes
   nothing; a skipped copy fails; a busy ro remount only warns; metacopy
   is refused.
+
+## Rehearsal PASS (gate item 2, 2026-12-15)
+
+Rehearsal 7, commit c51b7e33, on czerny under `cmp-run.sh --reserve 9 10`
+(`WEAR_TAG=nitrux:rehearse`, the disk on `/bkoscratch/nitrux-wt`), the
+rescue image a copy of the 2026-12-11 `make-img.sh --test` image
+(`/bkoscratch/rebuild-inputs/nitrux-rescue/rescue-test.img`): **PASS**, 59
+checks. Logs: czerny `/bkoscratch/nitrux-wt/run7/` (runs 1-6 beside it).
+
+| run | commit | result |
+|---|---|---|
+| 1 | b5ac25f2 | stopped before the erase: the kpmcore pin named `libkpmcore12` (the image has `libkpmcore13`) |
+| 2 | 677397a7 | installed to the bootloader; stopped at the `.deb` identity check (`dpkg-deb -f` prints field names for two fields) |
+| 3 | 88e756b1 | installed; the last self-check took 42_nx_rescue's entry (no overlayroot, by design) for a fault |
+| 4 | a053d450 | **first boot**: GRUB opens the argon2id root (one prompt, SSH at 146 s), the initramfs asks nothing, dmcrypt opens /home and /var/lib; FAILs: the fstab check read overlayroot's rewrite, avahi didn't start, bs1-adopt's writes were in the tmpfs |
+| 5 | 69d7e381 | fstab ok; avahi: UDP 5353 already bound |
+| 6 | b5d983b7 | avahi ok (dnscrypt-proxy moved to 5335); bs1-adopt: family "own" (GRUB's prompt missed under the overlay), write-through skipped two files |
+| 7 | c51b7e33 | **PASS**: install, first boot, bs1-adopt twice (family A, initramfs-tools, GRUB's reason first; the second run changes nothing), the drive-less boot (UNLOCK=attended; adopt's record and files still there after the reboot, and in `/media/root-ro`) |
+
+What BackShot1's install changes in a stock Nitrux (the bootstrap's
+deviations, all for BackShot1's access): openssh-server (+ client,
+sftp-server, libwtmpdb0) and avahi-daemon (+ libavahi-core7, libdaemon0)
+from the image's own Debian snapshot, installed before `undebianize`; an
+OpenRC `ssh` and `avahi-daemon` service; root's key and the fixed host key;
+**dnscrypt-proxy moved from 127.0.0.1/::1 port 5353 to 5335** (its toml
+and NetworkManager's dnsmasq drop-in), so avahi can bind 5353. A Nitrux
+update that replaces either file puts dnscrypt-proxy back on 5353 and
+avahi stops starting; BackShot1 then needs the address instead of
+`nxtest.local`.

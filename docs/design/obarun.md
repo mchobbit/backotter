@@ -279,15 +279,22 @@ package is installed; nothing boots it).
 - Tests: `testvm/test2/tests/test_bs1_obarun.py` (the rehearsal's `66
   status` outputs; its zsh case runs where zsh is installed).
 
+- Bounds (a274bac5, after the adversarial review): every 66 call is under
+  `timeout` (status 10 s; enable/restart/start 60 s); `system_settled` is at
+  most 60 passes and 300 s; a hung `66 status NAME` counts as changing and
+  ends the pass. An enabled-but-down service gets `66 start NAME` after
+  `66 enable --start`. The hostname check reads only
+  `/etc/66/conf/boot@system/version/boot@system` (fallbacks: the installed
+  66's version dir, then the newest), `grep -xF`.
+
 ## Open items for the user
 
-1. **mDNS.** Obarun has avahi (installed by the JWM theme) but no 66
-   frontend for it (obextra has no `avahi-66serv`), so bs1-adopt's
-   `start_mdns` ends with "couldn't start any of: avahi-daemon avahidaemon"
-   and adopt stops there, before its LUKS step.  Not invented here: a
-   frontend of BackShot1's own, skipping mDNS on Obarun (the testbed
-   reached by its address, as for an image system without avahi), or
-   another way is the user's call.
+1. **mDNS: decided (user, 2026-12-15): skip it.** BackShot1 skips mDNS on
+   Obarun. bs1-adopt's `start_mdns` returns at once under 66 when no
+   `avahi-daemon`/`avahidaemon` frontend exists ("mDNS skipped, reach HOST
+   by its address"); no frontend is added. backshot1's `find_host` reaches
+   the testbed by its MACs' ARP entries (every conf has `ONBOARD_MACS`), or
+   `BS1_HOST=ADDRESS` (a274bac5).
 2. The hostname under 66: adopt doesn't run `66 configure` on boot@system
    (a live `66 reconfigure boot@system` brings the boot services down and
    up); it relies on obarun-bootstrap.sh's `HOSTNAME`, and warns otherwise.

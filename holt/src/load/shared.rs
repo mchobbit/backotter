@@ -194,14 +194,47 @@ impl Plan {
     }
 }
 
+/// LET (`Plan::alias_mount_point_globs`) with `excluded_again`'s lines,
+/// to go after EXCLUDED (`Plan::globs`), in path order: each glob after
+/// those of the paths it is below, and at one path `DIR` and `DIR/**`
+/// before `!DIR/**`.  The last glob a path matches decides, so the deepest
+/// rule over a path wins: an alias's or shared snapshot's exclusion below
+/// a let-through directory keeps its contents out, and a mount-point
+/// directory below such an alias (another alias's own: `/home/alice` on
+/// `@alice` below `/home` on `@/home`, both shown again under the top
+/// level) still comes through (review of ec7baa39).  A path's escaped
+/// form (`glob_literal`) starts with its parent's, so sorting the strings
+/// puts a parent first.
+pub fn let_through_in_order(excluded: &[String], let_through: Vec<String>) -> Vec<String> {
+    let again = excluded_again(excluded, &let_through);
+    let mut all: Vec<(String, bool, String)> = let_through
+        .into_iter()
+        .map(|g| (glob_path(&g).to_string(), false, g))
+        .chain(
+            again
+                .into_iter()
+                .map(|g| (glob_path(&g).to_string(), true, g)),
+        )
+        .collect();
+    // Stable: `DIR` stays before `DIR/**`.
+    all.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    all.into_iter().map(|(_, _, g)| g).collect()
+}
+
+/// The path a glob line names: without its `!` and its `/**`.
+fn glob_path(g: &str) -> &str {
+    let p = g.strip_prefix('!').unwrap_or(g);
+    p.strip_suffix("/**").unwrap_or(p)
+}
+
 /// Of EXCLUDED (`Plan::globs`' `!PATH/**` lines), those at or below a
 /// directory whose contents LET (`Plan::alias_mount_point_globs`) lets
-/// through again (`DIR/**`), to go after LET, so that they stay out: the
-/// last glob a path matches decides.  An alias or shared snapshot nested
-/// where a mount point is (a subvolume mounted there that shows again in
-/// the aliased one, or one made after the restore) keeps its own way back.
-/// The paths are escaped alike (`glob_literal`), so they compare as they
-/// are.
+/// through again (`DIR/**`), to go after LET's line for that directory,
+/// so that they stay out (`let_through_in_order`).  An alias or shared
+/// snapshot nested where a mount point is (a subvolume mounted there that
+/// shows again in the aliased one, or one made after the restore) keeps
+/// its own way back.  The paths are escaped alike (`glob_literal`), so
+/// they compare as they are.
 pub fn excluded_again(excluded: &[String], let_through: &[String]) -> Vec<String> {
     let dirs: Vec<&str> = let_through
         .iter()
@@ -1225,6 +1258,70 @@ mod tests {
             .to_vec();
         let lets: Vec<String> = ["/a/b", "/a/b/**"].map(String::from).to_vec();
         assert_eq!(excluded_again(&ex, &lets), ["!/a/b/c/**", "!/a/b/**"]);
+        // A mount point below an alias that a let-through directory puts
+        // out again (review of ec7baa39): @alice on /home/alice below
+        // @/home on /home, nested in @, all shown again under the top
+        // level.  /mnt/top/@/home/alice is @/home's own directory there,
+        // with what @/home holds under @alice's mount: it comes through,
+        // though @/home's alias, below @'s let-through /home, is left out.
+        let ms = vec![
+            m("/", "@"),
+            m("/home", "@/home"),
+            m("/home/alice", "@alice"),
+            m("/mnt/top", ""),
+        ];
+        let p = plan(&[], &ms);
+        let mps: Vec<String> = ["/", "/home", "/home/alice", "/mnt/top"]
+            .map(String::from)
+            .to_vec();
+        let mut globs = vec!["**".to_string()];
+        globs.extend(p.globs());
+        let ordered = let_through_in_order(&globs, p.alias_mount_point_globs(&mps));
+        assert_eq!(
+            ordered,
+            [
+                "/mnt/top/@/home",
+                "/mnt/top/@/home/**",
+                "!/mnt/top/@/home/**",
+                "/mnt/top/@/home/alice",
+                "/mnt/top/@/home/alice/**",
+                "/mnt/top/@/mnt/top",
+                "/mnt/top/@/mnt/top/**",
+            ]
+        );
+        globs.extend(ordered);
+        // The glob file's rule for these literal globs: the last match
+        // decides; `P/**` matches what is below P, not P.
+        let kept = |path: &str| -> bool {
+            let mut keep = false;
+            for g in &globs {
+                let (neg, g) = g
+                    .strip_prefix('!')
+                    .map_or((false, g.as_str()), |g| (true, g));
+                let hit = g == "**"
+                    || g == path
+                    || g.strip_suffix("/**")
+                        .is_some_and(|d| path.starts_with(&format!("{d}/")));
+                if hit {
+                    keep = !neg;
+                }
+            }
+            keep
+        };
+        for (path, want) in [
+            ("/etc", true),
+            ("/mnt/top/@", true),
+            ("/mnt/top/@/etc", false),
+            ("/mnt/top/@/home", true),
+            ("/mnt/top/@/home/bob", false),
+            ("/mnt/top/@/home/alice", true),
+            ("/mnt/top/@/home/alice/x", true),
+            ("/mnt/top/@/mnt/top", true),
+            ("/mnt/top/@alice", true),
+            ("/mnt/top/@alice/x", false),
+        ] {
+            assert_eq!(kept(path), want, "{path}");
+        }
     }
 
     #[test]

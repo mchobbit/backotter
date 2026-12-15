@@ -7556,8 +7556,9 @@ impl Builder<'_> {
         // under the mounts, let through again (stick-stacks.md E4: the
         // source's times on openSUSE's /home, /var, ... under / rather than
         // the mount stage's mkdir's; MicroOS's slot's own /var and
-        // /usr/local, which only the alias shows), right after the aliases' exclusions, so that what --pools,
-        // --reformat and the rest leave out after them stays out.
+        // /usr/local, which only the alias shows), right after the
+        // aliases' exclusions, so that what --pools, --reformat and the
+        // rest leave out after them stays out.
         let mount_points = self.tree_mount_points();
         let alias_mps: Vec<String> = self
             .btrfs
@@ -7566,10 +7567,10 @@ impl Builder<'_> {
             .collect();
         let alias_mps_any = !alias_mps.is_empty();
         // What the aliases' and shared snapshots' exclusions leave out below
-        // those directories stays out, after them.
-        let again = super::shared::excluded_again(&globs, &alias_mps);
-        globs.extend(alias_mps);
-        globs.extend(again);
+        // those directories stays out, and a directory below that comes
+        // through again: each glob after those of the paths above it.
+        let ordered = super::shared::let_through_in_order(&globs, alias_mps);
+        globs.extend(ordered);
         let pool_globs = self.left_out_pool_globs();
         let reformat_globs: Vec<String> = self
             .layout

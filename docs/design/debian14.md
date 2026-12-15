@@ -1,12 +1,15 @@
 # Debian 14 "forky" (testing): bootstrap and BackShot1
 
-Status 2026-12-15: the bootstrap (`testvm/realworld/debian14-bootstrap.sh`,
-`debian14-bootstrap-qemu.sh`) has been rehearsed in QEMU, and forky's
-os-release was read there (assumption 1). bko-holt's support is in
+Status 2026-12-15: the QEMU rehearsal of the bootstrap
+(`testvm/realworld/debian14-bootstrap.sh`, `debian14-bootstrap-qemu.sh`)
+PASSED on cinqcent at its third run (install and teardown, typed boot,
+bs1-adopt twice, drive and no-drive unlock; the first two runs failed on the
+rescue's missing wget and on the missing systemd-cryptsetup package).
+forky's os-release was read there (assumption 1). bko-holt's support is in
 (`holt/src/osrel.rs` row and `debian_forky`, load's layout check, the
-`debian14` scenario). Branch `os/debian14`. Next on the gate
-(docs/os-branches.md): the adversarial review of the `holt/src` change,
-then HoltTest and the fsmeta/judge comparison.
+`debian14` scenario), and its adversarial review (High, Opus) found nothing
+blocking (its fixes: 2d03f9a2). Branch `os/debian14`. Next on the gate
+(docs/os-branches.md): HoltTest and the fsmeta/judge comparison.
 
 ## Source
 

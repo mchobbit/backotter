@@ -1032,13 +1032,20 @@ first, so the shipped bko-rescue has every bko-holt it needs
     C=$1 B=/bkoscratch/rescue-build/bin
     for p in linux freebsd netbsd openbsd dragonfly illumos haiku; do
         rm -f "$B/$p/bko-rescue" "$B/$p/bko-rescue.abi.txt"    # no older build can pass for C's
-        HOLT_CRATE=rescue ~/backotter-work/testvm/holttest1d/build-holt.sh --reserved "rescue-${C:0:8}" "$p"
+        HOLT_CRATE=rescue ~/backotter-work/testvm/holttest1d/build-holt.sh --reserved "rescue-${C:0:8}" "$p" </dev/null
     done
-    ~/backotter-work/stick/img-refresh-rescue.sh "$C" linux freebsd netbsd openbsd dragonfly illumos haiku
+    ~/backotter-work/stick/img-refresh-rescue.sh "$C" linux freebsd netbsd openbsd dragonfly illumos haiku </dev/null
     EOS
 
     # 5. both sets from N to every other enabled amd64 host (all: chopin included when N isn't it)
     testvm/promote-bins.sh --from "$N" --sets holt-bin,rescue-bin all
+
+Step 4's script comes on bash's stdin, so every command in it takes
+`</dev/null`: one that reads stdin would eat the script's later lines.  On
+2026-12-15 the builds' guest ssh (vm_ssh, no `-n`) took the
+img-refresh-rescue.sh line, which never ran, and the ssh exited 0.
+build-holt.sh now reads no stdin at all; the redirections stay for any
+other command put there.
 
 The old builds in `/bkoscratch/rescue-build/bin` (2026-11-24, each with an
 "abi: ok" file) are why step 4 clears each platform's before its build:

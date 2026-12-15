@@ -95,7 +95,7 @@ SLK_PKGS=/var/lib/pkgtools/packages
 SLEEP_DROPINS="/etc/systemd/sleep.conf.d/90-backshot1.conf /etc/elogind/sleep.conf.d/90-backshot1.conf"
 SLEEP_HEAD="# BackShot1 (bs1-adopt): this testbed never sleeps"
 no_sleep() {
-    local sd=${SLEEP_DROPINS%% *} el=${SLEEP_DROPINS##* } f content
+    local sd=${SLEEP_DROPINS%% *} el=${SLEEP_DROPINS##* } f content d
     # FreeBSD's base system suspends only when asked (acpiconf, zzz).
     if [[ $init == bsd ]]; then echo "FreeBSD: nothing here suspends by itself; nothing set"; return 0; fi
     if [[ $init == systemd ]]; then f=$sd
@@ -111,12 +111,27 @@ AllowSuspend=no
 AllowHibernation=no
 AllowSuspendThenHibernate=no
 AllowHybridSleep=no"
-    if [[ -f $f && $(cat "$f") == "$content" ]]; then echo "unchanged: $f"; return 0; fi
-    if mkdir -p "${f%/*}" && printf '%s\n' "$content" >"$f"; then
+    if [[ -f $f && $(cat "$f") == "$content" ]]; then echo "unchanged: $f"
+    elif mkdir -p "${f%/*}" && printf '%s\n' "$content" >"$f"; then
         echo "wrote $f"
     else
         echo "bs1-adopt: couldn't write $f: an idle desktop could suspend the machine" >&2
+        return 0
     fi
+    # SELinux: what mkdir and printf make here is etc_t, its parent's type, and
+    # the policy wants systemd_conf_t (Ultramarine, docs/design/ultramarine.md,
+    # "Fourth run").  restorecon gives the policy's labels to the drop-in, and
+    # to its directory when that holds nothing else (BackShot1's own); also
+    # when unchanged, for a machine adopted before this.  Never -R.  -v says
+    # what it changed, and only that; with SELinux off restorecon does
+    # nothing; a failure is only a note.
+    if command -v restorecon >/dev/null; then
+        d=
+        [ "$(ls -A "${f%/*}" 2>/dev/null)" != "${f##*/}" ] || d=${f%/*}
+        restorecon -v -- ${d:+"$d"} "$f" ||
+            echo "bs1-adopt: restorecon failed on ${d:+$d }$f: its SELinux labels may not be the policy's" >&2
+    fi
+    return 0
 }
 sleep_on() {
     local f found=0

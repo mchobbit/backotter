@@ -7,9 +7,10 @@ boot with the passphrase typed, bs1-adopt twice, the drive unlock, the
 typed unlock without the drive), with the 2026-12-09 `make-img.sh --test`
 image. Runs 1-4 failed on the rehearsal's or the bootstrap's own checks,
 not on the install (Rehearsal, below). bko-holt's `ultramarine 45` row is in
-(2afa61a5); the A100 needs a bko-holt built with it. Open: bs1-adopt's
-`no_sleep()` leaves /etc/systemd/sleep.conf.d labelled etc_t, not
-systemd_conf_t (Fourth run); the user decides.
+(2afa61a5); the A100 needs a bko-holt built with it. bs1-adopt's
+`no_sleep()` left /etc/systemd/sleep.conf.d labelled etc_t, not
+systemd_conf_t (Fourth run); fixed on `fix/bs1-sleep-label` (restorecon
+after the write, and on an unchanged drop-in), for the user's approval.
 
 Ultramarine Linux 45 "Cyberdyne", KDE Plasma edition (FyraLabs, based on
 Fedora 45). It is installed on the Lenovo A100 from the BackOtter rescue
@@ -366,7 +367,11 @@ so the drive and nodrive boots did not run:
   the shipped `system.conf.d` has. `no_sleep` creates them with
   `mkdir -p` and `printf >`, and no restorecon follows. etc_t is readable
   by logind, so nothing breaks, but `restorecon -R /etc` would relabel
-  them. This waits for the user's call.
+  them. Fixed on `fix/bs1-sleep-label` (2026-12-15): `no_sleep` now runs
+  `restorecon -v` on the drop-in, and on its directory when that holds
+  nothing else, after writing it and also when it is unchanged (machines
+  adopted before the fix); never `-R`, and a failure is only a note. The
+  rehearsal's `labels adopt` check doesn't cover the path yet.
 - Also on the disk, not seen by the check: two AVC denials at boot
   (`nnp_transition` and `connectto` for `udevadm settle` in
   `ultramarine-dgpu-detect.service`). They are in the journal only,

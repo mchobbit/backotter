@@ -2720,6 +2720,28 @@ pub fn build_with(
     let mut snapcore = (os.and_then(|o| o.get("ID")) == Some(crate::snapcore::OS_ID))
         .then(|| crate::snapcore::read(sys, &disks, &dm));
     if let Some(sc) = &snapcore {
+        // Every other filesystem on a block device (a data disk, a .mount
+        // unit's), as the other own-tree systems say it: not the base and
+        // gadget snaps (loop devices), nor the binds of the four's.
+        let tree: Vec<&str> = sc
+            .sources
+            .iter()
+            .filter_map(|s| s.device.as_deref())
+            .collect();
+        let mut said: Vec<&str> = Vec::new();
+        for s in &sources {
+            let Some(d) = s.device.as_deref() else {
+                continue;
+            };
+            if tree.contains(&d) || d.starts_with("loop") || said.contains(&d) {
+                continue;
+            }
+            said.push(d);
+            sys.warn(format!(
+                "Ubuntu Core: {} ({d}) is not in the backup tree, which is the gadget's four partitions only (docs/design/ubuntu-core.md); its files are not backed up, and a restore would make it anew, empty",
+                s.path
+            ));
+        }
         sources = sc.sources.clone();
     }
     // Tiny Hat (crate::tinyhat): the backup's tree is its three partitions

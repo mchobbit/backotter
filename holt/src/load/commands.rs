@@ -740,6 +740,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
             .push("--no-inactive-bes is for an illumos layout's boot environments; this layout isn't illumos'".into());
     }
     b.steamos_unrecognised();
+    b.other_disk_problems();
     let partition = b.partition();
     let assemble = b.assemble();
     b.unrecognised_problems();

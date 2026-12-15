@@ -854,10 +854,13 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   (inactive then, and not activated for the dump) comes back empty rather
   than being a problem; `plan` says as what (see `assemble`).  One LV each
   time; a name that isn't such an LV is a problem.
-- `--leave-out-disk SRC`: SteamOS only (steamos.md): the source disk SRC,
-  not the system's and not in the backup (an SD card), gets no target and
-  isn't made; a target that is that disk is refused.  Without it such a disk
-  is a plan problem, which names the flag.  Each stage needs the same.
+- `--leave-out-disk SRC`: a backup that is the system's own tree only:
+  SteamOS (steamos.md), and since 2026-12-15 (audit r2bugreport-1, -2;
+  load/unbacked.rs) KDE Linux, Tiny Hat, Puppy, EasyOS and Ubuntu Core.
+  The source disk SRC, which holds none of the tree and so is not in the
+  backup (an SD card, a data disk), gets no target and isn't made; a target
+  that is that disk is refused.  Without it such a disk is a plan problem,
+  which names the flag.  Each stage needs the same.
 - `--only-disk DISK` and `--exclude-disk DISK` (2026-12-05) name disks
   attached here, unlike `--leave-out-disk`, which names one in the layout:
   `--only-disk` the disks load may use, `--exclude-disk` one to leave alone

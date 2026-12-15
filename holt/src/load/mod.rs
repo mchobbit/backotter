@@ -481,12 +481,14 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     layout's other pools and the disks they're on are left
                     untouched, and a target holding one is refused
   --leave-out-disk SRC
-                    SteamOS: the source disk SRC (a disk in the layout, not
-                    one attached here), which isn't the system's (a Steam
-                    Deck's SD card) and whose files aren't in the backup,
-                    gets no target and isn't made; a target that is that
-                    disk is refused.  Without it, a layout with such a disk
-                    is a problem; give every stage the same
+                    a backup that is the system's own tree (SteamOS, KDE
+                    Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core): the
+                    source disk SRC (a disk in the layout, not one attached
+                    here), which holds none of that tree (a Steam Deck's SD
+                    card, a data disk) and whose files aren't in the
+                    backup, gets no target and isn't made; a target that is
+                    that disk is refused.  Without it, a layout with such a
+                    disk is a problem; give every stage the same
   --only-disk DISK  a disk attached here that load may use (repeat for
                     more); every other disk here is left alone: never a
                     target, never written.  --only-disk nvme0n1

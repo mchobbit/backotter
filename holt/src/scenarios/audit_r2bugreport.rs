@@ -19,7 +19,7 @@ use crate::testutil::Tree;
 const DATA_AT: &str = "/var/mnt/data";
 
 /// A second disk, sdk: an MBR table and an ext4 on sdk1, mounted at AT.
-fn add_data_disk(t: &Tree, at: &str) {
+pub(super) fn add_data_disk(t: &Tree, at: &str) {
     let img = mbr_disk(&ext4(0x33, "data"));
     t.disk("sdk", "8:160", &img, 512)
         .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &img)
@@ -39,7 +39,7 @@ fn backed_up(v: &Value, at: &str) -> bool {
 }
 
 /// load's plan for V: the system's disk SYSTEM onto vdb, sdk onto vdc.
-fn planned_on(v: &Value, system: &str) -> Built {
+pub(super) fn planned_on(v: &Value, system: &str) -> Built {
     for d in [system, "sdk"] {
         assert!(
             arr(v, &["storage", "disks"])

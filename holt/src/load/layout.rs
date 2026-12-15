@@ -612,7 +612,7 @@ pub struct LeftOut {
 impl Layout {
     /// Whether DEV is on one of DISKS: a disk of them, a partition of one, or
     /// what sits on one (md, device-mapper: its slaves).
-    fn on_disks(&self, dev: &str, disks: &[String], depth: usize) -> bool {
+    pub(crate) fn on_disks(&self, dev: &str, disks: &[String], depth: usize) -> bool {
         if disks.iter().any(|d| d == dev)
             || self
                 .disks
@@ -729,35 +729,65 @@ impl Layout {
 
     /// The layout without the source disks NAMES (--leave-out-disk,
     /// docs/design/steamos.md): `SteamOS`'s only, whose backup is its eight
-    /// partitions, and only a disk that holds none of those.
+    /// partitions, and only a disk that holds none of those; likewise the
+    /// other systems whose backup is their own tree (load/unbacked.rs), a
+    /// disk that holds none of `backup_sources`.
     pub fn leave_out_disks(&self, names: &[String]) -> LeftOut {
         let mut v = self.v.clone();
         let mut notes = Vec::new();
         let mut problems = Vec::new();
         let mut left: Vec<Disk> = Vec::new();
         let st = super::steamos::of(&self.v);
+        // The other systems whose backup is their own tree (load/unbacked.rs):
+        // a disk none of the tree is on, likewise.
+        let own = super::unbacked::own_tree(&self.v);
+        let tree_devs = super::unbacked::source_devices(self);
         for n in names {
             let Some(d) = self.disk(n) else {
                 problems.push(format!("--leave-out-disk {n}: the layout has no disk {n}"));
                 continue;
             };
-            let Some(st) = st else {
-                problems.push(format!("--leave-out-disk {n}: only SteamOS's backup, which is its eight partitions, leaves a disk out; dump this system again with --only-disk naming the disks to restore"));
-                continue;
+            let os = match (st, own) {
+                (Some(st), _) => {
+                    let holds = super::steamos::roles_on(st, d);
+                    if !holds.is_empty() {
+                        problems.push(format!(
+                            "--leave-out-disk {n}: it holds SteamOS's own {}",
+                            holds.join(", ")
+                        ));
+                        continue;
+                    }
+                    "SteamOS"
+                }
+                (None, Some((os, _))) => {
+                    if !super::unbacked::holds_no_source(self, &tree_devs, n) {
+                        let on: Vec<String> = self
+                            .arr(&["storage", "backup_sources"])
+                            .iter()
+                            .filter(|b| {
+                                s(b, "device")
+                                    .is_some_and(|x| self.on_disks(&x, std::slice::from_ref(n), 0))
+                            })
+                            .filter_map(|b| s(b, "path"))
+                            .collect();
+                        problems.push(format!(
+                            "--leave-out-disk {n}: it holds {os}'s backup tree ({})",
+                            on.join(", ")
+                        ));
+                        continue;
+                    }
+                    os
+                }
+                (None, None) => {
+                    problems.push(format!("--leave-out-disk {n}: only SteamOS's backup, which is its eight partitions, and the others that are the system's own tree (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core) leave a disk out; dump this system again with --only-disk naming the disks to restore"));
+                    continue;
+                }
             };
-            let holds = super::steamos::roles_on(st, d);
-            if !holds.is_empty() {
-                problems.push(format!(
-                    "--leave-out-disk {n}: it holds SteamOS's own {}",
-                    holds.join(", ")
-                ));
-                continue;
-            }
             if std::iter::once(&d.content)
                 .chain(d.parts.iter().map(|p| &p.content))
                 .any(|c| s(c, "type").as_deref() == Some("zfs_member"))
             {
-                problems.push(format!("--leave-out-disk {n}: it holds a ZFS pool's vdev, which load can't leave out on SteamOS; dump again with --only-disk naming the system's disk"));
+                problems.push(format!("--leave-out-disk {n}: it holds a ZFS pool's vdev, which load can't leave out on {os}; dump again with --only-disk naming the system's disk"));
                 continue;
             }
             notes.push(format!(

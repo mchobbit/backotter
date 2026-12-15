@@ -1,6 +1,6 @@
 # A shorter boot menu for the Linux rescue image
 
-Status: spec, approved by the user 2026-12-11 with every recommendation (OQ1-OQ4); B2 built (f8bba166) and later steps since. 2026-12-15: "Other Options and the low-RAM entries" proposed, waiting for the user.
+Status: spec, approved by the user 2026-12-11 with every recommendation (OQ1-OQ4); B2 built (f8bba166) and later steps since. 2026-12-15: "Other Options and the low-RAM entries" approved by the user with every recommendation (LO1-LO4); nothing of it built, the build waits for the user's "proceed".
 The user proposed this on 2026-12-11 "for discussion"; their answers so far are
 under Decisions. Linux image only (amd64 and arm64, both from `stick/make-img.sh`).
 The other six platforms keep their own loaders and menus.
@@ -211,7 +211,7 @@ only) keeps working for scripts and tests; no GRUB entry uses it.
 
 ## Other Options and the low-RAM entries (proposed 2026-12-15)
 
-Status: proposal for the user's approval; nothing built. Follows rescue-ram.md's
+Status: approved by the user 2026-12-15 with every recommendation (LO1-LO4); nothing built. Follows rescue-ram.md's
 "Decided: minimum RAM 3 GiB" (the user, 2026-12-15). The user's sketch: the
 top level's third item becomes **Other Options**, which holds the low-RAM
 twins of the top two and today's Advanced.
@@ -265,7 +265,7 @@ the harness's `bko_entry` paths take the new paths. The old `advanced>...` paths
 stay accepted as aliases in `boot.env` (a stick written before keeps booting its
 default).
 
-### Open questions (recommendations first)
+### Open questions (all answered as recommended, the user 2026-12-15)
 
 - **LO1. Order of the top two.** The user's sketch lists Back up first; D1 put
   Restore first. Recommendation: keep Restore first (the person who boots a

@@ -44,8 +44,14 @@ snapshot) and `OPENMAMBA_MILESTONE="rolling"`.
   luksbootkeyfile, dracutlukscfg, luksopenswaphookcfg) and kpmcore's
   commands read from upstream 3.4.3's and 26.08.3's sources; openmamba's
   patches to those, if any, are not read (its package source wasn't), but
-  the script checks kpmcore's LUKS strings and the rehearsal checks the
-  result.
+  the image's `libkpmcore.so.26.08.3` was disassembled (2026-12-15):
+  `FS::luks::create` (LUKS1) passes `cryptsetup -s 512 --batch-mode
+  --force-password --type luks1 luksFormat DEVICE`, then `cryptsetup open
+  DEVICE luks-<UUID>`, the passphrase and a newline on stdin each time,
+  as upstream's `luks.cpp`; `--use-random --sector-size 4096 --key-size
+  512 --hash sha512` and `--pbkdf` are `FS::luks2::create`'s only. The
+  script pins the library's sha256 and checks its LUKS strings; the
+  rehearsal checks the result.
 - **The image's rpmdb** (`/var/lib/rpm/rpmdb.sqlite`): the kernel package's
   scriptlets, live-user-environment's `%postun`, the installed packages.
 
@@ -160,8 +166,9 @@ own, those it runs in the target are run there (`chroot`, with
 `LANG=en_US.UTF-8 LC_ALL=C`: the live session's LANG and Calamares's
 runner's LC_ALL). It needs no network. Before writing to the disk it
 checks the ISO's sha256, the exec sequence, the branding, the 14 replayed
-Python modules' `main.py` and 8 of the image's files by sha256,
-libcalamares 3.4.3, libkpmcore 26.08.3 and its luks1 strings, and every
+Python modules' `main.py` and 9 of the image's files by sha256,
+libcalamares 3.4.3, libkpmcore 26.08.3 (pinned by sha256) and its LUKS
+strings (`--batch-mode` to `--pbkdf`, exactly as read), and every
 setting below in the confs (each mismatch stops the run with the reason).
 
 **Disk** (doAutopartition, kpmcore's sfdisk backend; GPT):
@@ -169,7 +176,7 @@ setting below in the confs (each mismatch stops the run with the reason).
 | | start | size | GPT name | type | content |
 |---|---|---|---|---|---|
 | p1 | 2 MiB | 300 MiB | `EFI` | EFI System | FAT32 (`mkfs.fat -F32 -I -v`), no label, `/boot/efi` |
-| p2 | after p1 | to the disk's last sector less 67, its end on a 4 KiB boundary | `root` | Linux filesystem | LUKS1 (`cryptsetup -s 512 --batch-mode --force-password --type luks1 luksFormat`: aes-xts-plain64, sha256, pbkdf2), opened as `luks-<LUKS UUID>`, btrfs (`mkfs.btrfs --force`), no label |
+| p2 | after p1 | to the disk's last sector less 67, its end on a 4 KiB boundary | `root` | Linux filesystem | LUKS1 (`cryptsetup -s 512 --batch-mode --force-password --type luks1 luksFormat DEVICE`, kpmcore's `FS::luks::create` as disassembled: no `--use-random`, cipher, hash or pbkdf flag, so cryptsetup 2.8.6's defaults, aes-xts-plain64, sha256, pbkdf2), opened as `luks-<LUKS UUID>`, btrfs (`mkfs.btrfs --force`), no label |
 
 The script refuses a disk under partition.conf's `requiredStorage` (10 GiB).
 Key slot 0 is the passphrase; slot 1 `/crypto_keyfile.bin` (2048 random
@@ -323,14 +330,31 @@ initramfs by `type-luks-passphrase.py` through QEMU's monitor once GRUB has
 printed "Slot 0 opened"; the layout and every file above checked;
 bs1-adopt twice), `mamba-nodrive` (the disk alone; `UNLOCK=attended`).
 
+**Rehearsal 1 (2026-12-15, Chopin, from d2d5f675)** stopped 4 s into
+`openmamba-bootstrap.sh`, before touching the disk, at its check of
+kpmcore's strings: it took the 10 strings before `luks1` and the 2 after
+and refused any of `--use-random --key-size --hash --pbkdf`, but kpmcore's
+UTF-16 strings are pooled (each once, whichever functions use it), and
+the 2 after `luks1` were `luksFormat` and `FS::luks2::create`'s
+`--use-random`. The replayed luksFormat was already kpmcore's: a
+disassembly of the image's `FS::luks::create` shows `-s 512 --batch-mode
+--force-password --type luks1 luksFormat` and nothing of luks2's. The
+check now pins the library's sha256 (`IMAGE_SUMS`) and compares its
+strings from `--batch-mode` to `--pbkdf` with the sequence read from it
+(`KPM_LUKS_STRINGS`); every other check before the erase was then run on
+the image's own files (extracted from the ISO's squashfs on Clementi) and
+passed. Its other FAILs (the initramfs's crypttab, the `/tmp` tmpfs, the
+NVRAM entry) followed from the install not running.
+
 ## Unverified (each is checked against the ISO or the rehearsal)
 
 Resolved by reading the ISO (2026-12-15):
 
 1. Calamares 3.4.3, kpmcore 26.08.3; the Python modules are upstream's but
    one line of displaymanager (above). The C++ modules are not compared
-   with openmamba's package (its source wasn't read); the script checks
-   kpmcore's luks1 strings, and the rehearsal checks the layout.
+   with openmamba's package (its source wasn't read); kpmcore's LUKS1
+   create was disassembled from the image's library (above), whose sha256
+   the script pins, and the rehearsal checks the layout.
 2. The key file is `/crypto_keyfile.bin` (luksbootkeyfile), put in the
    initramfs by dracutlukscfg's `install_items`; crypttab says `none`
    (fstab module, above), so the key file opens nothing at boot.

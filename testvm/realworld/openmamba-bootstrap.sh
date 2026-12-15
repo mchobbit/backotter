@@ -117,7 +117,8 @@ grubcfg:612ea6295ff8ef486aae0cc8d137960d738c92cfb1f134155f0575f4c5707b12
 bootloader:c3dc7f67c48efb6745caee9f5146fda1dc46f6b08520e5e9e34c6ac38f30b8a5
 openmamba-postinstall:13c2c6dafa0d351210b5cc7e6223087c6416a89719eb9b756dcf28b9a39cf429"
 # The image's files this script's replay depends on, as read: the scripts
-# openmamba-postinstall runs, and the files it edits or BackShot1 adds to.
+# openmamba-postinstall runs, the files it edits or BackShot1 adds to, and
+# libkpmcore, whose LUKS1 commands are replayed below.
 IMAGE_SUMS="usr/bin/sb-setup:98e729d6eac19d804291981f9feb2930705b03c4b20a86f0846342172d5850a5
 usr/bin/update-grub:984164dc118df1a354891337d84a3953fe1e595962719d40080a6279917b2924
 etc/default/grub:6161eb2fbdc5396bc18b105ee574656ac94662e1cc6c07ac66dc55ddc83005cd
@@ -125,7 +126,11 @@ etc/sddm.conf:89dc15bbad33515b0b1c3525fbc72236e3e313dd3da038970a921ecd311a7da7
 etc/ssh/sshd_config:fcedd2eb406e442ec604482fbb0788cc75b6d2ee8c0be5915d22b33e4e73df81
 etc/ufw/ufw.conf:0017389c2ea1b4e6774165dea25515c4ba00ebc9b85f9f559c588f569b773149
 etc/ufw/user.rules:320f53e1ee90a7fd92f17b67f50b06b51cb20998cd52f01dbcb52e24160618bf
-etc/ufw/user6.rules:f6696cd7741aada36ab2055dd1a9d098e23e0290ca3a67dafbbad2920e5fdf60"
+etc/ufw/user6.rules:f6696cd7741aada36ab2055dd1a9d098e23e0290ca3a67dafbbad2920e5fdf60
+usr/lib64/libkpmcore.so.26.08.3:d9b2ca85b6b5ad9fe531e2828e0bbaf77a5fb60658b7f99459d1b229800d7e8d"
+# libkpmcore's UTF-16 strings from --batch-mode to --pbkdf, as read from
+# the image's library (the LUKS check below).
+KPM_LUKS_STRINGS="--batch-mode luks1 luksFormat --use-random --sector-size 4096 --key-size --hash sha512 luks2 --pbkdf"
 # The installer's layout: Calamares's 2 MiB gap before the ESP on UEFI,
 # partition.conf's efi recommendedSize and label, the root's default GPT
 # name; doAutopartition's last sector on GPT (the disk's sectors less
@@ -785,13 +790,21 @@ done <<<"$IMAGE_SUMS"
 [[ -f $SQ/usr/lib64/libcalamares.so.3.4.3 ]] || die "the live root's libcalamares isn't 3.4.3"
 kpm=$(cd "$L" && find usr/lib64 -maxdepth 1 -name 'libkpmcore.so.*.*.*' -type f 2>/dev/null | head -n 1 || true)
 [[ $kpm == usr/lib64/libkpmcore.so.26.08.3 ]] || die "the live root's libkpmcore is \"${kpm:-none}\", not 26.08.3"
-# kpmcore's LUKS arguments: its strings (QStringLiteral, UTF-16).
+# kpmcore's LUKS arguments.  The library's sha256 (IMAGE_SUMS) pins the
+# build whose FS::luks::create (LUKS1) was disassembled: its QStringLiterals
+# are cryptsetup -s 512 --batch-mode --force-password --type luks1
+# luksFormat DEVICE, then cryptsetup open DEVICE luks-<UUID>, both with
+# the passphrase and a newline on stdin; --use-random, --sector-size 4096,
+# --key-size 512, --hash sha512 and --pbkdf are FS::luks2::create's only.
+# Its strings (UTF-16, each kept once however many functions use it) can't
+# tell which class uses which, so they are only checked to be the ones
+# verified, in the same order: luks.cpp's luksFormat strings, then
+# luks2.cpp's (-s, 512 and --force-password are pooled elsewhere).
 kstr=$(live strings -a -el "/$kpm")
-grep -qx 'luks1' <<<"$kstr" && grep -qx -- '--force-password' <<<"$kstr" || die "/$kpm has no luks1 or --force-password: its luks class isn't what this script replays"
-kluks=$(grep -B 10 -A 2 -x 'luks1' <<<"$kstr" | paste -sd ' ' -)
-echo "kpmcore's strings by luks1: $kluks"
-! grep -qwE -- '--use-random|--key-size|--hash|--pbkdf' <<<"$kluks" ||
-    die "kpmcore's strings by luks1 have --use-random, --key-size, --hash or --pbkdf: read its luks (LUKS1) class again"
+kluks=$(awk '$0 == "--batch-mode" { on = 1 } on { print } on && $0 == "--pbkdf" { exit }' <<<"$kstr" | paste -sd ' ' -)
+echo "kpmcore's LUKS strings: $kluks"
+[[ $kluks == "$KPM_LUKS_STRINGS" ]] ||
+    die "kpmcore's LUKS strings are \"$kluks\", not \"$KPM_LUKS_STRINGS\": read its luks (LUKS1) class again"
 for m in luksbootkeyfile.conf dracutlukscfg.conf localecfg.conf networkcfg.conf hwclock.conf plymouthcfg.conf; do
     [[ ! -e $MODS/$m ]] || die "the live root has /etc/calamares/modules/$m: its settings aren't the defaults this script replays"
 done

@@ -453,6 +453,59 @@ class Pins(unittest.TestCase):
         self.assertNotRegex(TEXT, r"in_root ufw ")
 
 
+# libkpmcore.so.26.08.3's UTF-16 strings around its LUKS classes, as
+# strings -a -el prints them from the image's library (lines 112 to 136).
+KPM_STRINGS_IMAGE = ["--list", "--noheadings", "--paths", "--json", "--output", "type,name", "open", "--tries",
+                     "luksDump", "\\d+ (\\d+)", "dmsetup", "table", "--batch-mode", "luks1", "luksFormat",
+                     "--use-random", "--sector-size", "4096", "--key-size", "--hash", "sha512", "luks2", "--pbkdf",
+                     "keyring", "dm-crypt"]
+
+
+class Kpmcore(Base):
+    """The pre-erase check of libkpmcore's LUKS strings (rehearsal 1 stopped
+    there: its window took luks2's --use-random for luks1's)."""
+
+    def check(self, strings):
+        block = TEXT[TEXT.index('kstr=$(live strings -a -el "/$kpm")'):]
+        block = block[:block.index("read its luks (LUKS1) class again\"\n") + len("read its luks (LUKS1) class again\"\n")]
+        f = self.tmpfile("".join(x + "\n" for x in strings))
+        return self.sh(f'KPM_LUKS_STRINGS="{quoted("KPM_LUKS_STRINGS")}"\nkpm=x\nlive() {{ cat {f}; }}\n' + block)
+
+    def test_pins(self):
+        self.assertEqual(quoted("KPM_LUKS_STRINGS"),
+                         "--batch-mode luks1 luksFormat --use-random --sector-size 4096 --key-size --hash sha512 luks2 --pbkdf")
+        sums = dict(line.split(":") for line in quoted("IMAGE_SUMS").splitlines())
+        self.assertEqual(sums["usr/lib64/libkpmcore.so.26.08.3"],
+                         "d9b2ca85b6b5ad9fe531e2828e0bbaf77a5fb60658b7f99459d1b229800d7e8d")
+
+    def test_image_strings_pass(self):
+        rc, out, err = self.check(KPM_STRINGS_IMAGE)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("kpmcore's LUKS strings: --batch-mode luks1 luksFormat --use-random", out)
+
+    def test_any_change_stops(self):
+        i = KPM_STRINGS_IMAGE.index
+        for changed in (KPM_STRINGS_IMAGE[:i("luksFormat")] + ["--use-random"] + KPM_STRINGS_IMAGE[i("luksFormat"):],
+                        [x for x in KPM_STRINGS_IMAGE if x != "--key-size"],
+                        [x for x in KPM_STRINGS_IMAGE if x != "luks1"],
+                        [x for x in KPM_STRINGS_IMAGE if x != "--pbkdf"],
+                        [x for x in KPM_STRINGS_IMAGE if x != "--batch-mode"],
+                        KPM_STRINGS_IMAGE[:i("luks2")] + ["--cipher"] + KPM_STRINGS_IMAGE[i("luks2"):],
+                        [x.replace("sha512", "sha256") for x in KPM_STRINGS_IMAGE]):
+            rc, _, err = self.check(changed)
+            self.assertNotEqual(rc, 0, changed)
+            self.assertIn("read its luks (LUKS1) class again", err)
+
+    def test_luks1_commands_are_kpmcores(self):
+        # FS::luks::create's argv (the passphrase on stdin; see the design
+        # doc for --key-file=-), and nothing of luks2's.
+        self.assertIn('live cryptsetup -s 512 --batch-mode --force-password --type luks1 luksFormat --key-file=- "$ROOTP" <"$KEY"',
+                      TEXT)
+        self.assertIn('live cryptsetup open --key-file=- "$ROOTP" "$MAP" <"$KEY"', TEXT)
+        for flag in ("--use-random", "--sector-size", "--key-size", "--hash", "--pbkdf"):
+            self.assertNotRegex(TEXT, rf"live cryptsetup [^\n]*{flag}")
+
+
 class Layout(Base):
     def sfdisk(self, lss, n):
         return self.out(f"layout_sfdisk {lss} {n}\n").splitlines()

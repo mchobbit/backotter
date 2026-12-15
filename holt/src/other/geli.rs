@@ -2562,6 +2562,64 @@ mod tests {
         assert!(!outside.join("vtbd1p3.eli").exists());
     }
 
+    /// The boot-pool layout's ESP (F11): fstab says /boot/efi, /boot being
+    /// a link to bootpool/boot, and the source had it mounted at
+    /// /bootpool/boot/efi (`mount -p`, resolved).  The mount stage mounts it
+    /// there, so its directory doesn't stand where the restore makes the
+    /// link, and the restore spares that msdosfs root's errors; a source
+    /// whose mount is fstab's own path is mounted there as before.
+    #[test]
+    fn an_esp_below_a_link_is_mounted_where_the_source_had_it() {
+        use crate::load::Stage;
+        let text = std::fs::read_to_string(format!(
+            "{}/tests/corpus/freebsd15-geli/src.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let k = [
+            "--key-file",
+            "vtbd0p3=/k/geli.pass",
+            "--repo",
+            "/root/repo",
+            "--password-file",
+            "/root/pw",
+            "--archiver",
+            "/root/rustic-bko",
+        ];
+        let moved = text.replace("\"target\": \"/boot/efi\"", "\"target\": \"/bootpool/boot/efi\"");
+        assert_ne!(moved, text);
+        let b = plan(j(&moved), &k);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let m = stage(&b, Stage::Mount);
+        assert!(
+            m.contains(&"mkdir -p /mnt/bko-target/bootpool/boot/efi".to_string()),
+            "{m:?}"
+        );
+        assert!(
+            m.iter().any(|x| x.starts_with("mount -t msdosfs") && x.ends_with(" /mnt/bko-target/bootpool/boot/efi")),
+            "{m:?}"
+        );
+        assert!(!m.iter().any(|x| x.contains("/mnt/bko-target/boot/efi")), "{m:?}");
+        let fat: String = b
+            .stage(Stage::Restore)
+            .iter()
+            .filter_map(|c| c.stdin.clone())
+            .collect();
+        assert!(fat.contains("[WARN] restore bootpool/boot/efi: chmod failed."), "{fat}");
+        assert!(!fat.contains("[WARN] restore boot/efi: chmod failed."), "{fat}");
+        let r = stage(&b, Stage::Restore).join("\n");
+        assert!(r.contains("the root of /bootpool/boot/efi: msdosfs"), "{r}");
+        // As fstab says, where the source had it there.
+        let b = plan(j(&text), &k);
+        let m = stage(&b, Stage::Mount);
+        assert!(m.contains(&"mkdir -p /mnt/bko-target/boot/efi".to_string()), "{m:?}");
+        assert!(!m.iter().any(|x| x.contains("bootpool")), "{m:?}");
+        // A mount elsewhere whose last component isn't fstab's: fstab's.
+        let other = text.replace("\"target\": \"/boot/efi\"", "\"target\": \"/mnt/esp\"");
+        let m = stage(&plan(j(&other), &k), Stage::Mount);
+        assert!(m.contains(&"mkdir -p /mnt/bko-target/boot/efi".to_string()), "{m:?}");
+    }
+
     #[test]
     fn ufs_root_on_geli_and_onetime_swap() {
         use crate::load::Stage;

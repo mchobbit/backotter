@@ -6859,6 +6859,40 @@ impl Builder<'_> {
     /// FILE resolves (a stale or alternate line beside the one the source
     /// mounted: that one is mounted), or when E names its subvolume by
     /// `subvolid=` only (no id the dump's mounts show).
+    /// FreeBSD: where the source had fstab's line E (FILE) mounted, when
+    /// that is another path: a mount point below a link, which mount(8)
+    /// resolved and `mount -p` shows resolved.  bsdinstall's boot-pool
+    /// layout has fstab's /boot/efi, /boot being a link to bootpool/boot,
+    /// so the ESP is mounted at /bootpool/boot/efi; mounted at /boot/efi
+    /// here, the mount stage's directory would stand where the restore
+    /// makes the link (and fail there), and the ESP's files would go
+    /// nowhere the restored system has them.  Only the one mount of E's
+    /// spec, of its type, a safe path that ends in FILE's last component.
+    fn fstab_real_mount_point(&self, e: &Value, file: &str) -> Option<String> {
+        if self.fam != Some(crate::other::Family::FreeBsd) {
+            return None;
+        }
+        let (spec, ty) = (s(e, "spec")?, s(e, "type")?);
+        let mut at = self
+            .layout
+            .arr(&["storage", "mounts"])
+            .iter()
+            .filter(|m| m.get("alias_of").is_none())
+            .filter(|m| {
+                s(m, "source").as_deref() == Some(spec.as_str())
+                    && s(m, "fstype").as_deref() == Some(ty.as_str())
+            })
+            .filter_map(|m| s(m, "target"));
+        let t = at.next()?;
+        let last = |p: &str| p.trim_end_matches('/').rsplit('/').next().map(str::to_string);
+        (at.next().is_none()
+            && t != file
+            && safe_target_subpath(&t)
+            && t != "/"
+            && last(&t) == last(file))
+        .then_some(t)
+    }
+
     fn mounted_device_at(
         &self,
         fstab: &[Value],
@@ -6959,6 +6993,9 @@ impl Builder<'_> {
                 ));
                 continue;
             }
+            // FreeBSD: mounted where the source had it, below a link's
+            // target (fstab_real_mount_point).
+            let file = self.fstab_real_mount_point(e, &file).unwrap_or(file);
             // A spec the dump couldn't resolve (a dump before OG4 H-2's fix
             // took PARTLABEL=data,\040"x" as `data, "x`), for a mount point
             // the source had a device mounted on when it was dumped: that
@@ -7661,7 +7698,10 @@ impl Builder<'_> {
             .arr(&["storage", "fstab"])
             .iter()
             .filter(|e| s(e, "type").as_deref() == Some("msdosfs") && s(e, "resolves_to").is_some())
-            .filter_map(|e| s(e, "file"))
+            .filter_map(|e| {
+                let f = s(e, "file")?;
+                Some(self.fstab_real_mount_point(e, &f).unwrap_or(f))
+            })
             .filter(|f| f.starts_with('/') && f != "/")
             .map(|f| f.trim_matches('/').to_string())
             .collect();

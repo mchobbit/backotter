@@ -2786,7 +2786,20 @@ impl Builder<'_> {
     /// header had two keyslots or more that no token holds (LUKS1's active
     /// ones): the passphrase's and the key file's, as pearOS's Calamares
     /// makes them; with one, the key file had none of its own there.
+    ///
+    /// dracut's the same way (`boot.initramfs.dracut_key`, `MocaccinoOS`'s
+    /// Calamares: crypttab's key field `none`, /crypto_keyfile.bin in
+    /// `install_items` and in the LUKS1 root's second keyslot), but for
+    /// which containers and on what evidence: each container under / an
+    /// `rd.luks.uuid=` names (dracut opens them all, so no one-container
+    /// rule), and only one the key file opened when the dump tried it
+    /// (`dracut_key.opens`), never by a keyslot count; a dump that didn't
+    /// try (older, or without root) gives a note and no keyslot.
     pub(crate) fn encrypt_hook_key(&self, name: &str, open_as: &str) -> Option<HookKey> {
+        // dracut's key file: only on the systems approved for it (`dracut_key_restored`).
+        if !self.dracut_key_restored() {
+            return None;
+        }
         let dm = self
             .layout
             .arr(&["storage", "dm_devices"])
@@ -2807,7 +2820,7 @@ impl Builder<'_> {
         {
             return None;
         }
-        let (file, present, values) = self.layout.encrypt_hook_key()?;
+        let (file, present, values, dracut) = self.layout.encrypt_hook_key()?;
         let root = self
             .layout
             .arr(&["storage", "mounts"])
@@ -2824,16 +2837,34 @@ impl Builder<'_> {
         }
         named.sort();
         named.dedup_by(|a, b| a.0 == b.0);
-        if named.len() > 1 {
+        // dracut opens every rd.luks.uuid= container, and the dump says of
+        // each whether the key file opens it: no one-container rule there.
+        if named.len() > 1 && !dracut {
             let mut list: Vec<String> = named.iter().map(|(_, c)| format!("cryptdevice={c}")).collect();
             list.sort();
             return Some(HookKey::Note(format!("{open_as}: the boot entries name more than one container under / ({}), and mkinitcpio's encrypt hook opens one: no keyslot of its key file {file} (FILES=) is added", list.join(", "))));
         }
         if !present {
+            if dracut {
+                return Some(HookKey::Note(format!("{open_as}: dracut's install_items names {file}, but there was no such file when the dump was made: no keyslot of it is added")));
+            }
             return Some(HookKey::Note(format!("{open_as}: mkinitcpio's FILES= names {file} for its encrypt hook, but there was no such file when the dump was made: no keyslot of it is added, and the restored initramfs asks for the passphrase, as the source's did")));
         }
         if !restorable_key_file(&file) {
+            if dracut {
+                return Some(HookKey::Note(format!("{open_as}: dracut's install_items carries {file:?}, which isn't a file the restore brings back: no keyslot of it is added")));
+            }
             return Some(HookKey::Note(format!("{open_as}: mkinitcpio's encrypt hook opens it with {file:?} (FILES=), which isn't a file the restore brings back: no keyslot of it is added, and the restored initramfs asks for the passphrase")));
+        }
+        if dracut {
+            // Evidence, not a keyslot count: the dump tried the key file
+            // on the source's container (`dracut_key.opens`).
+            let uuid = named.iter().find(|(n, _)| n == name).map(|(_, c)| c.trim_start_matches("UUID=").to_string())?;
+            return Some(match self.layout.dracut_key_opens(&uuid) {
+                Some(true) => HookKey::Add(file),
+                Some(false) => HookKey::Note(format!("{open_as}: dracut's install_items carries {file}, but it didn't open the source's container when the dump tried it (cryptsetup open --test-passphrase), so the key file had no keyslot there: no keyslot of it is added")),
+                None => HookKey::Note(format!("{open_as}: dracut's install_items carries {file}, but the dump didn't try whether it opens the source's container (a dump made before it did, or without root or cryptsetup): no keyslot of it is added, as the source may have had none")),
+            });
         }
         match self.source_open_keyslots(name) {
             Some(n) if n >= 2 => Some(HookKey::Add(file)),
@@ -2845,51 +2876,11 @@ impl Builder<'_> {
         }
     }
 
-    /// openmamba's key file (docs/design/openmamba.md, "What bko-holt
-    /// has"): its Calamares puts `/crypto_keyfile.bin` in a second keyslot of
-    /// the root's LUKS1 container (luksbootkeyfile) and into the initramfs
-    /// (dracut's calamares-luks.conf `install_items`), while crypttab names
-    /// no key file.  The dump records only mkinitcpio's key file
-    /// (`Layout::encrypt_hook_key`), so load makes only the new
-    /// passphrase's keyslot, and this note says so, for the container NAME
-    /// (opened as `open_as`, its LUKS UUID `uuid`) when it's the one under
-    /// / (`reaches`, as `encrypt_hook_key` finds the hook's: luksbootkeyfile
-    /// keys the root's container only) and the source's header had two
-    /// keyslots or more (`source_open_keyslots`).  Another container's
-    /// second keyslot is a passphrase or key of the user's own, not the
-    /// installer's file: no note.  The dump doesn't record whether
-    /// `/crypto_keyfile.bin` was there (only mkinitcpio's FILES= key file has
-    /// a `present`), so the note goes by the keyslots.  None on any other
-    /// system.  os/mocaccino's `boot.initramfs.dracut_key` re-adds that
-    /// keyslot; this goes when main has it.
-    fn openmamba_key_file_note(
-        &self,
-        name: &str,
-        open_as: &str,
-        uuid: Option<&str>,
-    ) -> Option<String> {
-        if self.layout.str_at(&["os", "id"]) != Some("openmamba")
-            || self.layout.str_at(&["boot", "initramfs", "generator"]) != Some("dracut")
-        {
-            return None;
-        }
-        let root = self
-            .layout
-            .arr(&["storage", "mounts"])
-            .iter()
-            .find(|m| m.get("target").and_then(Value::as_str) == Some("/"))
-            .and_then(|m| s(m, "device"))?;
-        if !self.reaches(root, name) {
-            return None;
-        }
-        let n = self.source_open_keyslots(name).filter(|n| *n >= 2)?;
-        let dev = uuid.map_or_else(
-            || "DEVICE".to_string(),
-            |u| format!("/dev/disk/by-uuid/{u}"),
-        );
-        Some(format!(
-            "{open_as}: the source's LUKS header had {n} keyslots, one of them openmamba's installer's key file /crypto_keyfile.bin (Calamares's luksbootkeyfile; dracut's calamares-luks.conf puts it into the initramfs), and bko-holt load makes only the new passphrase's: the restored container opens with that passphrase alone, and the restored /crypto_keyfile.bin, and its copy in the remade initramfs, open nothing until its keyslot is added again (on the restored system: cryptsetup luksAddKey {dev} /crypto_keyfile.bin).  The boot asks as the source's did: GRUB's prompt, then the initramfs's (crypttab names no key file)"
-        ))
+    /// Whether a hook key file (`encrypt_hook_key`) is dracut's
+    /// `install_items`' (`MocaccinoOS`), not mkinitcpio's FILES=: the plan's
+    /// words for it.
+    fn hook_by_dracut(&self) -> bool {
+        self.layout.str_at(&["boot", "initramfs", "generator"]) == Some("dracut")
     }
 
     /// The LUKS UUID of the container dm device NAME: its header's, else
@@ -2909,6 +2900,20 @@ impl Builder<'_> {
                     .and_then(Value::as_str)
                     .map(str::to_string)
             })
+    }
+
+    /// Whether `encrypt_hook_key` may give dracut's `install_items` key
+    /// file (`boot.initramfs.dracut_key`) its keyslot back: on openmamba
+    /// (docs/design/openmamba.md, "What bko-holt has") and `MocaccinoOS`
+    /// (os/mocaccino's, docs/design/mocaccino.md), the systems whose
+    /// restore output the user approved it for, whose Calamares puts
+    /// `/crypto_keyfile.bin` into the LUKS1 root's second keyslot and
+    /// calamares-luks.conf's `install_items`.  Any other dracut system gets
+    /// no keyslot of it and no note, as before the field: its plan is
+    /// unchanged.  mkinitcpio's key file (pearOS) isn't gated here.
+    fn dracut_key_restored(&self) -> bool {
+        self.layout.str_at(&["boot", "initramfs", "generator"]) != Some("dracut")
+            || matches!(self.layout.str_at(&["os", "id"]), Some("openmamba" | "mocaccinoos"))
     }
 
     /// The keyslots of the source's LUKS header under the container NAME
@@ -3549,14 +3554,6 @@ impl Builder<'_> {
         } else {
             None
         };
-        // openmamba's /crypto_keyfile.bin: a keyslot load doesn't make
-        // again, said in the plan (`openmamba_key_file_note`).
-        if tab_key.is_none() && !keyctl && hook_key.is_none() {
-            let uuid = s(&c, "uuid");
-            if let Some(n) = self.openmamba_key_file_note(&name, &open_as, uuid.as_deref()) {
-                self.notes.push(n);
-            }
-        }
         let unlock = match &tab_key {
             None => "passphrase",
             Some(_) if keyctl => "passphrase",
@@ -3647,9 +3644,11 @@ impl Builder<'_> {
                     "700",
                     &format!("{RUN_DIR}/keys"),
                 ]));
-                out.push(Cmd::new(&["dd", "if=/dev/urandom", &format!("of={tmp}"), "bs=64", "count=1", "status=none"]).why(format!(
-                    "{open_as}: mkinitcpio's encrypt hook unlocks it with the key file {k} (FILES=) on the restored system; until that's restored, a temporary key, and a new passphrase beside it"
-                )));
+                out.push(Cmd::new(&["dd", "if=/dev/urandom", &format!("of={tmp}"), "bs=64", "count=1", "status=none"]).why(if self.hook_by_dracut() {
+                    format!("{open_as}: the source had a keyslot of the key file {k}, which dracut's install_items carries into the initramfs; until that's restored, a temporary key, and a new passphrase beside it")
+                } else {
+                    format!("{open_as}: mkinitcpio's encrypt hook unlocks it with the key file {k} (FILES=) on the restored system; until that's restored, a temporary key, and a new passphrase beside it")
+                }));
                 tmp
             }),
         };
@@ -3681,6 +3680,9 @@ impl Builder<'_> {
                 );
                 add.push(dev.clone());
                 let why = match &hook_key {
+                    Some(k) if self.hook_by_dracut() => format!(
+                        "{open_as}: crypttab gives it no key file, and dracut's install_items carries {k}, whose keyslot the source had: asks for the new passphrase, a keyslot beside the key file's, as the source had"
+                    ),
                     Some(k) => format!(
                         "{open_as}: crypttab gives it no key file, and mkinitcpio's encrypt hook opens it with {k} (FILES=): asks for the new passphrase, a keyslot beside the key file's, as the source had"
                     ),
@@ -9027,7 +9029,9 @@ impl Builder<'_> {
                 .iter()
                 .map(|(n, v)| format!(" --{n}={}", shell_quote(v)))
                 .collect();
-            let of_hook = if hook {
+            let of_hook = if hook && self.hook_by_dracut() {
+                " (dracut's install_items, which carries it into the initramfs)"
+            } else if hook {
                 " (mkinitcpio's FILES=, which its encrypt hook opens it with)"
             } else {
                 ""

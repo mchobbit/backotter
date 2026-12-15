@@ -154,7 +154,8 @@ default Europe/London.
 ## What bko-holt has
 
 Gate step 3 (46179224, 2026-12-15; review fixes below). One row with a
-milestone check, one gated initramfs arm and one gated plan note; the rest
+milestone check, one gated initramfs arm and the key file's keyslot
+(os/mocaccino's, gated; it replaced a gated plan note); the rest
 of openmamba's install goes through paths that exist. Holt's tests: 1863
 passed, 0 failed (`testvm/holt-warm test linux-og-openmamba`, on cinqcent);
 after the review fixes 1864 passed, 0 failed (the same, on cinqcent).
@@ -201,35 +202,71 @@ after the review fixes 1864 passed, 0 failed (the same, on cinqcent).
   (`luks1-digest` with the source's MK iterations), so GRUB 2.16's
   cryptodisk opens it as before. crypttab's key `none` gives a passphrase
   key; luksFormat asks for the new one.
-- **Not yet: the key file's keyslot (a plan note says so).** The source
-  has /crypto_keyfile.bin in slot 1, carried into the initramfs by
-  calamares-luks.conf's `install_items`. On this branch load records only
-  mkinitcpio's FILES= key file (`Layout::encrypt_hook_key`), so the
-  restored container has the passphrase slot only. The plan says so
-  (`Builder::openmamba_key_file_note`, from `Builder::luks`; os id
-  openmamba, generator dracut, no crypttab key file, the container under
-  / (luksbootkeyfile keys the root's only: another container's second
-  keyslot is the user's), the source's header with two keyslots or more,
-  not a kept header; the dump doesn't record whether /crypto_keyfile.bin
-  was there, dracut's install_items aren't read on this branch): it names
-  /crypto_keyfile.bin, says the restored container opens with the new
-  passphrase alone and that the restored file and its copy in the remade
-  initramfs open nothing until the keyslot is added again, and gives the
-  command (`cryptsetup luksAddKey /dev/disk/by-uuid/<U>
-  /crypto_keyfile.bin`). A note isn't restore output; no other system's
-  plan changes. `openmamba_restore` asserts the note (once) and still no
-  luksAddKey. Boot is the same as the source's (two prompts,
-  GRUB's and the initramfs's: crypttab names no key, so the key file opens
-  nothing at boot there either), but the restored /crypto_keyfile.bin opens
-  no slot. os/mocaccino (user-approved 2026-12-12, not merged yet) adds a
-  generic `boot.initramfs.dracut_key` for exactly this (dracut's
-  install_items key file, the `rd.luks.uuid=` containers, proved with
-  `--test-passphrase`) and re-adds that slot. It is not copied here, so the
-  two branches don't conflict: once os/mocaccino is in main and main is
-  merged in, openmamba gets the slot back with no change of its own (check
-  it then, and update `openmamba_restore`'s keys assertion). Then
-  os/mocaccino's `dracut_key` replaces the note: remove
-  `openmamba_key_file_note` and its call, and the note's assertions.
+- **Done: the key file's keyslot** (user, 2026-12-15: "Re-add it now";
+  replaces the plan note `Builder::openmamba_key_file_note`, removed with
+  its tests). The source has /crypto_keyfile.bin (2048 bytes, 600) in slot
+  1 of the root's LUKS1 container, carried into the initramfs by
+  calamares-luks.conf's `install_items`; crypttab names no key. This is
+  os/mocaccino's mechanism (e6e10581, 74b09983, user-approved 2026-12-12,
+  not merged yet), brought here hunk for hunk:
+  - Dump: `boot.initramfs.dracut_key` `{file, present, luks_uuid, opens}`
+    (`holt/src/keyboard.rs` `dracut_key`, `dracut_install_items`,
+    `dracut_conf`, `dracut_key_opens`, `luks_device_of` and their test:
+    the file byte-identical to os/mocaccino's; `holt/src/boot.rs` its
+    `dracut_key` lines): the key file dracut's configuration (read as
+    dracut reads it) puts in `install_items`, the boot entries'
+    `rd.luks.uuid=` containers, and, as root, whether the file opens each
+    one (`cryptsetup open --test-passphrase --key-file FILE DEV`, nothing
+    mapped). Recorded on every dracut system, as on os/mocaccino: a dump
+    field isn't restore output.
+  - Load: os/mocaccino's hunks of `Layout::encrypt_hook_key` (its dracut
+    arm), `Layout::dracut_key_opens`, `Builder::encrypt_hook_key` (its
+    dracut branch and notes), `hook_by_dracut` and the plan's words in
+    `luks` and `restored_key_files`, verbatim. The keyslot comes back only
+    for a container under / that an `rd.luks.uuid=` names and that the
+    file opened when the dump tried it (`opens`), never from the keyslot
+    count; otherwise a note (the file didn't open it, the dump didn't try,
+    no file at the dump, a path the restore doesn't bring back) and the
+    passphrase alone.
+  - Gated here, unlike os/mocaccino: `Builder::dracut_key_restored`, the
+    first test in `Builder::encrypt_hook_key`, lets dracut's key file
+    through only for os id `openmamba` or `mocaccinoos`; any other dracut
+    system gets no keyslot and no note, its plan as before. mkinitcpio's
+    key file (pearOS) isn't affected.
+  - How the slot is made (pearOS's FILES= path): without `--key-file`,
+    luksFormat with a temporary key (`RUN_DIR/keys/luks-<U>`), then the
+    new passphrase asked for into a keyslot of its own (`cryptsetup
+    luksAddKey --key-file=TMP --pbkdf-force-iterations=<slot 0's> DEV`);
+    in the boot stage, before dracut, `cryptsetup luksAddKey
+    --key-file=TMP DEV /mnt/bko-target/crypto_keyfile.bin` (the restored
+    file: the source's bytes) unless the file opens DEV already, then
+    `luksRemoveKey DEV TMP` while it still opens. That leaves slots 1
+    (passphrase) and 2 (key file): `keyslots_active` 2 as on the source,
+    not slot for slot (docs/design/layload.md). With `--key-file`
+    (HoltTest, BackShot1): luksFormat with the given passphrase (slot 0),
+    and the boot stage's `cryptsetup luksAddKey --key-file=GIVEN DEV
+    /mnt/bko-target/crypto_keyfile.bin` (slot 1): the source's order. The
+    key file's slot takes cryptsetup's LUKS1 defaults (PBKDF2 with the
+    header's hash, iterations for 2 s), as luksbootkeyfile's own
+    `luksAddKey` made it.
+  - Boot is unchanged: two prompts, GRUB's and the initramfs's (crypttab
+    names no key, so the initramfs's copy of the file opens nothing by
+    itself, on the source too). The restored /crypto_keyfile.bin opens the
+    container again.
+  - Tests (`holt/src/scenarios/openmamba.rs`): `openmamba_dump` (the
+    field, `opens` true), `openmamba_restore` (the temporary key, the
+    asked passphrase's luksAddKey after luksFormat, the boot stage's
+    key-file step before dracut, the temporary key removed, no note),
+    `openmamba_key_file_slot_with_key_file`, `_only_on_evidence` (opens
+    false, no `opens`, no file: a note each and no keyslot; mkinitcpio,
+    initramfs-tools, a dump without the field: nothing),
+    `_only_for_the_root` (a second LUKS1 container no `rd.luks.uuid=`
+    names: none for it) and `_only_for_openmamba` (the same dump as
+    Fedora: nothing). Holt's tests: 1869 passed, 0 failed
+    (`testvm/holt-warm test linux-og-openmamba`, on cinqcent); Rust 1.85.1
+    `--no-run --lib --bins` builds. This changes openmamba's restore
+    output; it needs a HoltTest1 run and the user's approval of its judge
+    comparison.
 - **Worked unchanged: GRUB.** The `("grub", true)` arm of the boot stage:
   `grub-install --target=x86_64-efi --efi-directory=/boot/efi
   --bootloader-id=openmamba --no-nvram` under the plain names (`grub_tool`,
@@ -278,9 +315,9 @@ An adversarial review of 46179224 found five things; all fixed in the
 commit after 7e4d75c9:
 
 1. (medium) The key file's keyslot was lost without a word: mkinitcpio's
-   FILES= paths give a note, dracut's install_items didn't. Now a plan
-   note, openmamba's only (above); the keyslot itself stays
-   os/mocaccino's `dracut_key`, not duplicated here.
+   FILES= paths give a note, dracut's install_items didn't. Then a plan
+   note, openmamba's only; the keyslot itself was left to os/mocaccino's
+   `dracut_key`. Since superseded: the keyslot is re-added (above).
 2. (low) The initramfs path was dracut's guess (`--kver K`). Now named,
    `/boot/initramfs-K.img`, and lsinitrd reads that file (above).
 3. (nit) Any VERSION_ID and milestone were accepted. Now
@@ -302,7 +339,9 @@ now only for the one under / (`reaches`, as `encrypt_hook_key`), with
 `openmamba_key_file_note_only_for_the_root` (a second LUKS1 container on
 sda, ext4 at /data, two keyslots: no note for it); (test gap) the dracut
 gate is held by `openmamba_key_file_note_only_with_dracut` (mkinitcpio,
-initramfs-tools: no note).
+initramfs-tools: no note). The note and both tests have since gone with
+the keyslot's return (`_only_for_the_root` and the generator cases live
+on in `openmamba_key_file_slot_only_for_the_root` and `_only_on_evidence`).
 
 ## HoltTest guest (approved 2026-12-15; built on Cinqcent)
 
@@ -517,7 +556,10 @@ origin/main 69fd1b31, would). Measured RAM disk peak 8.0 GiB (the
 provisional ram-sizes row says 16), memory peak 2.5 GiB. Records: Cinqcent
 `/bkoscratch/holttest1d/openmamba1/openmamba/` (report.txt,
 logs/judge.txt, logs/fsjudge.txt). Waits on the user's decision on the
-keyslot difference and approval of the restore output.
+keyslot difference and approval of the restore output. The user chose
+(2026-12-15) to re-add the keyslot now: that one difference is what
+"Done: the key file's keyslot" (above) fixes; a new HoltTest1 run checks
+it.
 
 ## How the script replays the installer
 
@@ -846,6 +888,7 @@ bko-holt's support is in (46179224, "What bko-holt has"). Next: the
 HoltTest guest's build on Chopin and its HoltTest1 run `openmamba1`
 ("HoltTest guest", approved 2026-12-15), and the approval of its restore
 comparison (the host-only dracut change); the
-key file's keyslot once os/mocaccino is merged; and the BackShot1 row
+key file's keyslot re-added (judge: `keyslots_active` 2 again) in a new
+HoltTest1 run, and its approval; and the BackShot1 row
 `bs-openmamba` in `bs1-all/rows.json` (lane g3, attended, two prompts per
 typed boot), which waits for this branch's merge.

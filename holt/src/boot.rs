@@ -1178,6 +1178,11 @@ fn initramfs_json_esps(
     if generator == Some("mkinitcpio") {
         o.put_some("encrypt_key", crate::keyboard::encrypt_hook_key(sys));
     }
+    // dracut's install_items carrying a key file crypttab doesn't name
+    // (MocaccinoOS's Calamares): likewise only where there is one.
+    if generator == Some("dracut") {
+        o.put_some("dracut_key", crate::keyboard::dracut_key(sys));
+    }
     o.build()
 }
 

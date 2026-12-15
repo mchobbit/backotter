@@ -4,8 +4,8 @@
 # Calamares 3.4.3 does "Erase disk" with "Encrypt system", from the ISO on a
 # fake mybig512; then that disk boots GRUB (no shim) by the NVRAM entry
 # grub-install made, the passphrase typed twice: at GRUB's prompt, then at
-# the initramfs's (crypttab says none, so systemd-cryptsetup asks, through
-# Plymouth on the screen); then BackShot1's bs1-adopt, which can only record
+# the initramfs's (its crypttab, dracut -H's rewrite of the installer's,
+# says none, so systemd-cryptsetup asks, through Plymouth on the screen); then BackShot1's bs1-adopt, which can only record
 # this install as attended (family A, for GRUB opening /boot inside LUKS1:
 # bs1-luks's reason is grub_luks_reason's; docs/design/openmamba.md).  On a
 # KVM host, through QEMU's user network (the install needs none: everything
@@ -53,7 +53,8 @@
 #              GRUB_ENABLE_CRYPTODISK=y, GRUB_SAVEDEFAULT=false,
 #              GRUB_DISTRIBUTOR 'openmamba'; EFI/openmamba/grubx64.efi and
 #              its copy as EFI/boot/bootx64.efi; the initramfs
-#              (/boot/initramfs-K.img) with the key file and crypttab; no
+#              (/boot/initramfs-K.img) with the key file and dracut -H's
+#              crypttab (luks-<R> /dev/disk/by-uuid/<R> none luks); no
 #              installer or live user left; the user tester (sddm logs it
 #              in); snapper's config and snapshot 1; / mode 755; ufw on with
 #              22/tcp allowed; sshd.socket, avahi-daemon and NetworkManager
@@ -132,6 +133,10 @@ want_family_a() {
 # want_crypttab UUID: the crypttab line as the installer wrote it, which
 # family A leaves alone.
 want_crypttab() { printf '^luks-%s +UUID=%s +none +luks$\n' "$1" "$1"; }
+# want_initrd_crypttab UUID: the initramfs's etc/crypttab, exactly: dracut
+# -H's crypt module rewrites the installer's line (openmamba-bootstrap.sh's
+# initrd_crypttab_text).
+want_initrd_crypttab() { printf 'luks-%s /dev/disk/by-uuid/%s none luks\n' "$1" "$1"; }
 
 mkdir -p "$W"
 W=$(cd "$W" && pwd)
@@ -351,7 +356,7 @@ echo "  openmamba-bootstrap.sh: exit $rc after $((SECONDS - t0)) s (bootstrap.lo
 grep -E '^copy took|^mount module: |^initramfs: |^note: ' "$W/bootstrap.log" || true
 tail -n 3 "$W/bootstrap.log"
 check "openmamba-bootstrap.sh ran to the end" grep -qx BKO-OPENMAMBA-INSTALL-OK "$W/bootstrap.log"
-check "the initramfs has crypttab's none: it asks for the passphrase" grep -qE '^initramfs: /boot/initramfs-[^ ]+\.img has luks-[0-9a-f-]+ with none: the initramfs asks for the passphrase \([0-7]+\)$' "$W/bootstrap.log"
+check "the initramfs has dracut -H's crypttab, none: it asks for the passphrase" grep -qE '^initramfs: /boot/initramfs-[^ ]+\.img has luks-[0-9a-f-]+ /dev/disk/by-uuid/[0-9a-f-]+ none luks: the initramfs asks for the passphrase \([0-7]+\)$' "$W/bootstrap.log"
 check "the fstab module took the NVMe disk for an SSD (/tmp a tmpfs)" grep -qE '^mount module: .*; fstab module: nvme0n1 ssd=yes$' "$W/bootstrap.log"
 check "the passphrase is in neither log" sh -c "! grep -qaF -f '$PASS' '$W/bootstrap.log' '$W/console-rescue.log'"
 check "nothing of the target is still mounted" on backotter "! findmnt -rn -o SOURCE | grep -qE '$TDEV|/dev/mapper/luks-'"
@@ -491,9 +496,9 @@ if ((${#fails[@]} == 0)); then
             on root "e='/boot/efi/EFI/$EFI_ID' && test -s \"\$e/grubx64.efi\" &&
                      test \"\$(sha256sum <\"\$e/grubx64.efi\")\" = \"\$(sha256sum </boot/efi/EFI/boot/bootx64.efi)\" &&
                      test -z \"\$(find /boot/efi -iname 'shim*' -o -iname 'mm*.efi')\""
-        check "the initramfs /boot/initramfs-K.img: the key file, crypttab with none" \
+        check "the initramfs /boot/initramfs-K.img: the key file, dracut -H's crypttab: $(want_initrd_crypttab "$uuid")" \
             on root 'i=/boot/initramfs-$(uname -r).img && l=$(lsinitrd "$i") && grep -qE "(^|\s)crypto_keyfile\.bin$" <<<"$l" &&
-                     grep -qE "(^|\s)etc/crypttab$" <<<"$l" && lsinitrd -f etc/crypttab "$i" | grep -qE "^luks-\S+ +UUID=\S+ +none"'
+                     grep -qE "(^|\s)etc/crypttab$" <<<"$l" && test "$(lsinitrd -f etc/crypttab "$i")" = "'"$(want_initrd_crypttab "$uuid")"'"'
         check "no installer or live user left: no calamares, livecd-tools, live-user-environment, liveuser; sddm logs tester in (plasma)" \
             on root '! rpm -q calamares >/dev/null && ! rpm -q livecd-tools >/dev/null && ! rpm -q live-user-environment >/dev/null &&
                      ! getent passwd liveuser >/dev/null && test ! -e /home/liveuser &&

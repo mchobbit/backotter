@@ -238,7 +238,7 @@ CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in
 CONSTANTS += f'SUBVOLS="{quoted("SUBVOLS")}"\n'
 FUNCTIONS = ["die", "check_passphrase", "urandom_pool_size", "align_end_4k", "layout_sfdisk", "fstab_module_disk",
              "disk_ssd", "mount_options_of", "btrfs_subvolumes", "extra_mounts", "fstab_line", "crypttab_line",
-             "fstab_text", "crypttab_text", "dracut_luks_text", "grub_cmdline", "grub_default_params",
+             "fstab_text", "crypttab_text", "initrd_crypttab_text", "dracut_luks_text", "grub_cmdline", "grub_default_params",
              "grub_default_rewrite", "locale_gen_rewrite", "locale_conf_text", "vconsole_rewrite", "x11_keyboard_text",
              "default_keyboard_text", "hosts_text", "exec_sequence", "default_groups", "remove_list",
              "snapper_config_text", "snapper_sysconfig_text", "ufw_allow_ssh", "stale_entries"]
@@ -252,6 +252,28 @@ def fstab_py(device, mountpoint, fs, options, check):
 def crypttab_py(name, device, password, options):
     """The fstab module's print_crypttab_line."""
     return "{:21} {:<45} {} {}".format(name, device, password, options)
+
+
+def dracut_hostonly_crypttab(text, luks_devices):
+    """dracut 113's 70crypt/module-setup.sh, host-only: each /etc/crypttab
+    line (read -r _mapper _dev _luksfile _luksoptions) but comments and
+    lines without a device; PARTUUID=, UUID=, ID= as /dev/disk/by-*/ paths;
+    kept when an option is force or x-initrd.attach, or the device is one
+    of the host's crypto_LUKS devices; written with single spaces.  No line
+    kept: no file (None)."""
+    out = []
+    for line in text.splitlines():
+        f = line.split(None, 3)
+        if not f or f[0].startswith("#") or len(f) < 2:
+            continue
+        f += [""] * (4 - len(f))
+        m, d, k, o = f[0], f[1], f[2], f[3].rstrip()
+        for pre, path in (("PARTUUID=", "/dev/disk/by-partuuid/"), ("UUID=", "/dev/disk/by-uuid/"), ("ID=", "/dev/disk/by-id/")):
+            if d.startswith(pre):
+                d = path + d[len(pre):]
+        if {"force", "x-initrd.attach"} & set(o.split(",")) or d in luks_devices:
+            out.append(f"{m} {d} {k} {o}")
+    return "\n".join(out) + "\n" if out else None
 
 
 def align_py(lss, sector):
@@ -601,13 +623,34 @@ class Tabs(Base):
         self.assertRegex(crypttab_py(MAP, "UUID=" + UUID, "none", "luks"), pat)
         self.assertNotRegex(crypttab_py(MAP, "UUID=" + UUID, "/crypto_keyfile.bin", "luks"), pat)
 
-    def test_initramfs_crypttab_check(self):
-        # dracut host-only rewrites the line with single spaces; either way.
-        pat = re.search(r'grep -qE "(\^\$MAP \+UUID=\$LUKS_UUID \+none\( \|\$\))"', TEXT).group(1)
-        pat = pat.replace("$MAP", MAP).replace("$LUKS_UUID", UUID)
-        self.assertRegex(crypttab_py(MAP, "UUID=" + UUID, "none", "luks"), pat)
-        self.assertRegex(f"{MAP} UUID={UUID} none luks", pat)
-        self.assertNotRegex(f"{MAP} UUID={UUID} /crypto_keyfile.bin luks", pat)
+    def test_initramfs_crypttab_is_dracut_hostonly_rewrite(self):
+        # Rehearsal 2: dracut -H's crypt module overwrites install_items'
+        # verbatim copy (installed before the modules) with its filtered
+        # rewrite: by-uuid, single spaces, the comments gone; still none.
+        tab = self.out(f"crypttab_text {MAP} {UUID}\n")
+        want = dracut_hostonly_crypttab(tab, {f"/dev/disk/by-uuid/{UUID}"})
+        self.assertEqual(want, f"{MAP} /dev/disk/by-uuid/{UUID} none luks\n")
+        self.assertEqual(self.out(f"initrd_crypttab_text {MAP} {UUID}\n"), want)
+        # The root's device not matched (no by-uuid link): no line, no file.
+        self.assertIsNone(dracut_hostonly_crypttab(tab, set()))
+
+    def test_initramfs_crypttab_check_is_exact(self):
+        self.assertIn('ict_want=$(initrd_crypttab_text "$MAP" "$LUKS_UUID")', TEXT)
+        self.assertIn('[[ $ict == "$ict_want" ]] ||', TEXT)
+        self.assertNotIn("as the fstab module wrote it (none)", TEXT)
+        self.assertIn('echo "initramfs: $IMG has $ict_want: the initramfs asks for the passphrase', TEXT)
+
+    def test_rehearsal_initramfs_crypttab(self):
+        r = subprocess.run([BASH, "-c", function("want_initrd_crypttab", QTEXT) + f"want_initrd_crypttab {UUID}"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.stdout, self.out(f"initrd_crypttab_text {MAP} {UUID}\n"))
+        self.assertIn('test "$(lsinitrd -f etc/crypttab "$i")" = "\'"$(want_initrd_crypttab "$uuid")"\'"', QTEXT)
+        self.assertNotIn("+UUID=\\S+ +none", QTEXT)
+        # The bootstrap's log line, as the rehearsal greps it.
+        pat = re.search(r"grep -qE '(\^initramfs: [^']*)' \"\$W/bootstrap.log\"", QTEXT).group(1)
+        line = f"initramfs: /boot/initramfs-{KVER}.img has " + self.out(f"initrd_crypttab_text {MAP} {UUID}\n").strip()
+        self.assertRegex(line + ": the initramfs asks for the passphrase (600)", pat)
+        self.assertNotRegex(f"initramfs: /boot/initramfs-{KVER}.img has {MAP} with none: the initramfs asks for the passphrase (600)", pat)
 
 
 class Grub(Base):
@@ -1056,7 +1099,8 @@ class RehearsalBs1(unittest.TestCase):
 class AdoptFamilyA(unittest.TestCase):
     """bs1-luks's luks_adopt on a fake openmamba 2026.11 as
     openmamba-bootstrap.sh leaves it: systemd, dracut -H with its systemd
-    module, its etc/crypttab the installer's (none) and the unused key
+    module, its etc/crypttab dracut -H's rewrite of the installer's (none,
+    by-uuid) and the unused key
     file (calamares-luks.conf's install_items), the root's LUKS1 volume,
     /boot/initramfs-K.img, GRUB opening the volume.  Family A: no volume
     own (crypttab's none), GRUB's reason alone; crypttab and the initramfs
@@ -1098,12 +1142,12 @@ class AdoptFamilyA(unittest.TestCase):
         exe(self.bin / "modinfo", "#!/bin/sh\nexit 0\n")
         exe(self.bin / "sleep", "#!/bin/sh\nexit 0\n")
         exe(self.bin / "cpio", GNU_CPIO)
-        # dracut -H's crypt module writes the volume's line with single spaces.
+        # dracut -H's crypt module rewrites the volume's line (by-uuid, single spaces).
         exe(self.bin / "lsinitrd", textwrap.dedent(f"""\
             #!/bin/sh
             case "$1" in
             -m) printf 'dracut modules:\\nsystemd\\nsystemd-initrd\\ncrypt\\nsystemd-cryptsetup\\ndm\\nplymouth\\ndracut-systemd\\n' ;;
-            -f) echo "{MAP} UUID={UUID} none luks" ;;
+            -f) echo "{MAP} /dev/disk/by-uuid/{UUID} none luks" ;;
             *) printf '%s\\n' "-rw-------   1 root root 2048 Jan  1 00:00 crypto_keyfile.bin" \\
                    "-rw-r--r--   1 root root  100 Jan  1 00:00 etc/crypttab" \\
                    "-rw-r--r--   1 root root 1234 Jan  1 00:00 usr/lib/modules/{KVER}/kernel/drivers/usb/storage/usb-storage.ko.xz" ;;

@@ -47,9 +47,11 @@
 # crypttab's luks-<U> UUID=<U> none luks: "none", because the key file
 # doesn't exist yet when the fstab module runs (it runs before
 # luksbootkeyfile).  luksbootkeyfile: /crypto_keyfile.bin (2048 random
-# bytes, mode 600) in a second key slot; dracutlukscfg puts it and crypttab
-# in the initramfs, but crypttab says none, so the initramfs asks for the
-# passphrase again.  dracut -f -H.  The packages module removes livecd-tools,
+# bytes, mode 600) in a second key slot; dracutlukscfg's install_items puts
+# it and crypttab in the initramfs.  dracut -f -H: its crypt module
+# (host-only) then rewrites the initramfs's crypttab to the root's line,
+# UUID= turned into /dev/disk/by-uuid/, still none, so the initramfs asks
+# for the passphrase again.  The packages module removes livecd-tools,
 # live-user-environment (whose scriptlet removes the live user) and calamares
 # (dnf5, offline).  grubcfg (overwrite false: the image's /etc/default/grub
 # edited in place): GRUB_SAVEDEFAULT=false (btrfs root),
@@ -66,7 +68,7 @@
 #
 # A stock installer-made system: GRUB asks for the passphrase at every boot
 # (GRUB cryptodisk, /boot inside LUKS1), then the initramfs asks again
-# (crypttab's none; Plymouth's prompt on the screen).  No BackShot1 hook:
+# (its crypttab's none; no rd.luks.key; Plymouth's prompt on the screen).  No BackShot1 hook:
 # bs1-adopt can only record it attended (family A, bs1-luks's lk_grub_luks),
 # as OpenMandriva's and Parrot's GRUB cryptodisk installs.  The user "tester"
 # in users.conf's defaultGroups, a random password in /root/tester-password
@@ -345,6 +347,17 @@ crypttab_text() {
 EOF
     crypttab_line "$1" "UUID=$2" none luks
 }
+
+# initrd_crypttab_text ROOT_MAPPER ROOT_UUID: the initramfs's etc/crypttab,
+# as dracut 113 makes it with -H.  It installs install_items (calamares-
+# luks.conf's /etc/crypttab, verbatim) before its modules; then the crypt
+# module (70crypt/module-setup.sh, host-only) overwrites it with each
+# /etc/crypttab line whose device is one of the host's crypto_LUKS devices
+# (-ef), comments dropped, PARTUUID=/UUID=/ID= turned into /dev/disk/by-*/
+# paths, written as "$_mapper $_dev $_luksfile $_luksoptions" (single
+# spaces); no line left, it removes the file.  So: the root's line alone,
+# by-uuid, none.
+initrd_crypttab_text() { printf '%s /dev/disk/by-uuid/%s none luks\n' "$1" "$2"; }
 
 # dracut_luks_text: dracutlukscfg's /etc/dracut.conf.d/calamares-luks.conf
 # (/ encrypted, /boot not apart: the key file line; no encrypted swap).
@@ -1167,14 +1180,16 @@ IMG=/boot/initramfs-$KVER.img
 [[ -s $T$IMG ]] || die "dracut made no $IMG"
 initrd_list=$(in_root lsinitrd "$IMG" | sed -E 's/ -> .*//; s/.* //; s|^\./||') || die "the target's lsinitrd can't list $IMG"
 grep -qx 'crypto_keyfile.bin' <<<"$initrd_list" || die "the initramfs has no crypto_keyfile.bin (calamares-luks.conf)"
-grep -qx 'etc/crypttab' <<<"$initrd_list" || die "the initramfs has no etc/crypttab (calamares-luks.conf)"
+grep -qx 'etc/crypttab' <<<"$initrd_list" ||
+    die "the initramfs has no etc/crypttab: dracut's crypt module matched no /etc/crypttab line to the root's LUKS device (/dev/disk/by-uuid/$LUKS_UUID missing?) and removed calamares-luks.conf's copy"
 initrd_mods=$(in_root lsinitrd -m "$IMG") || die "the target's lsinitrd can't read $IMG's dracut modules"
 grep -qx systemd <<<"$initrd_mods" || die "the initramfs has no systemd module"
 grep -qxE 'crypt|systemd-cryptsetup' <<<"$initrd_mods" || die "the initramfs has no crypt or systemd-cryptsetup module"
 ict=$(in_root lsinitrd -f etc/crypttab "$IMG") || die "the target's lsinitrd can't read etc/crypttab from $IMG"
-grep -qE "^$MAP +UUID=$LUKS_UUID +none( |$)" <<<"$ict" ||
-    die "the initramfs's etc/crypttab doesn't have $MAP as the fstab module wrote it (none)"
-echo "initramfs: $IMG has $MAP with none: the initramfs asks for the passphrase ($(stat -c %a "$T$IMG"))"
+ict_want=$(initrd_crypttab_text "$MAP" "$LUKS_UUID")
+[[ $ict == "$ict_want" ]] ||
+    die "the initramfs's etc/crypttab isn't dracut -H's rewrite of the fstab module's line ($ict_want): $(paste -sd '|' - <<<"$ict")"
+echo "initramfs: $IMG has $ict_want: the initramfs asks for the passphrase ($(stat -c %a "$T$IMG"))"
 
 # --- packages ---------------------------------------------------------------------------
 step "packages (remove: $REMOVE)"

@@ -2,7 +2,8 @@
 
 2026-12-15. Status: the bootstrap and its QEMU rehearsal are written
 (`testvm/realworld/openmamba-bootstrap.sh`, `-qemu.sh`, unit tests in
-`testvm/test2/tests/test_openmamba_bootstrap.py`); not rehearsed yet.
+`testvm/test2/tests/test_openmamba_bootstrap.py`); rehearsals 1 and 2
+stopped at the bootstrap's own checks, both fixed ("Rehearsal", below).
 Branch `os/openmamba`, worktree `~/git/backotter-os-openmamba`, cut from
 origin/main 7e83c4a7.
 
@@ -77,9 +78,13 @@ encrypted root: GRUB unlocks LUKS1 itself (cryptodisk). `luksbootkeyfile`
 adds `/crypto_keyfile.bin` in a second key slot and dracutlukscfg puts it
 in the initramfs, but it does **not** spare the second prompt: the fstab
 module runs before luksbootkeyfile and writes crypttab's password field
-only when `/crypto_keyfile.bin` already exists, so crypttab says `none`,
-and the initramfs's systemd-cryptsetup asks again (Plymouth's prompt). A
-stock install asks twice at every boot: GRUB, then the initramfs.
+only when `/crypto_keyfile.bin` already exists, so crypttab says `none`;
+dracut -H's crypt module rewrites the initramfs's copy but keeps `none`
+(below), grubcfg adds no `rd.luks.key` (only with a systemd mkinitcpio
+hook; the image has no mkinitcpio.conf), and no
+`/etc/cryptsetup-keys.d/luks-<U>.key` exists, so the initramfs's
+systemd-cryptsetup asks again (Plymouth's prompt). A stock install asks
+twice at every boot: GRUB, then the initramfs.
 
 **Btrfs subvolumes** (`mount.conf`), all top-level, mounted
 `defaults,compress=zstd:1`:
@@ -213,6 +218,18 @@ the swap file is the only swap.
 it). `none`, because `/crypto_keyfile.bin` doesn't exist yet when the fstab
 module runs.
 
+**The initramfs's crypttab** is not that file. dracut 113 (the image's,
+`dracut -f -H`) installs `install_items` (calamares-luks.conf's
+`/etc/crypttab /crypto_keyfile.bin`, verbatim) before its modules; then
+`70crypt/module-setup.sh`, host-only, overwrites `etc/crypttab` with each
+`/etc/crypttab` line whose device is one of the host's `crypto_LUKS`
+devices (`-ef`; or an option `force` / `x-initrd.attach`), comments
+dropped, `UUID=` turned into `/dev/disk/by-uuid/`, written as `"$_mapper
+$_dev $_luksfile $_luksoptions"`; with no line left it removes the file.
+So the initramfs has exactly `luks-<U> /dev/disk/by-uuid/<U> none luks`
+(systemd's cryptsetup-generator matches it to `rd.luks.uuid=<U>` by the
+by-uuid path) and `/crypto_keyfile.bin`, which nothing uses.
+
 **The other modules**, in order:
 
 - machineid: the random-seed files anew (`/var/lib/urandom/random-seed`,
@@ -242,7 +259,8 @@ module runs.
   systemd-resolved's stub. hwclock: `hwclock --systohc --utc`.
 - services-systemd: no units. dracut: `dracut -f -H --kver K` makes
   `/boot/initramfs-K.img`, checked with the target's `lsinitrd` for the key
-  file, crypttab (`none`), and the systemd and cryptsetup modules.
+  file, crypttab (exactly `luks-<U> /dev/disk/by-uuid/<U> none luks`,
+  dracut -H's rewrite, above), and the systemd and cryptsetup modules.
 - packages: `dnf5 --disablerepo=* -C -y remove livecd-tools
   live-user-environment calamares` (offline, exit ignored).
   live-user-environment's `%postun` removes the live user `liveuser` and
@@ -346,6 +364,31 @@ the image's own files (extracted from the ISO's squashfs on Clementi) and
 passed. Its other FAILs (the initramfs's crypttab, the `/tmp` tmpfs, the
 NVRAM entry) followed from the install not running.
 
+**Rehearsal 2 (2026-12-15, Chopin, from 7350d5c3)** got through the
+partitioning, LUKS1, unpackfs, the fstab module (crypttab `luks-<U>
+UUID=<U> none luks`), luksbootkeyfile, dracutlukscfg and `dracut -f -H
+--kver 6.18.67-1mamba-x86_64` (the key file, `etc/crypttab`, the systemd
+and crypt modules all in the image), then stopped at the script's own
+check of the initramfs's crypttab: it wanted the fstab module's line
+verbatim (`UUID=<U>`), but dracut 113's crypt module, host-only,
+overwrites install_items' copy with its rewrite, `luks-<U>
+/dev/disk/by-uuid/<U> none luks` ("The initramfs's crypttab", above; the
+file being there at all rules out the other outcomes, since with no line
+matched the module removes it). The check now wants exactly that line
+(`initrd_crypttab_text`), and so do the rehearsal's log check and its
+installed-system check (`want_initrd_crypttab`); the unit tests model
+70crypt's filter. The rest of the later checks were read against the
+image's tools: GRUB 2.16's grub-install writes `cryptomount -u %s` into
+the EFI image's load.cfg and grub-mkconfig_lib writes `cryptomount -u
+$uuid` (the checks take the UUID with or without dashes); `update-grub` is
+`grub-mkconfig > /boot/grub/grub.cfg` (after a copy to `grub.cfg.old`);
+grubcfg's `which dracut`/`which plymouth` find both (`/usr/bin/which` is
+in the image), and its `rd.luks.key=/crypto_keyfile.bin` needs a systemd
+mkinitcpio hook (the script already stops on any mkinitcpio.conf). No other
+check changed. The passphrase prompts stay two: the initramfs's crypttab
+keeps `none`. Its other FAILs (the NVRAM entry, the log's initramfs line)
+followed from the stop.
+
 ## Unverified (each is checked against the ISO or the rehearsal)
 
 Resolved by reading the ISO (2026-12-15):
@@ -357,7 +400,9 @@ Resolved by reading the ISO (2026-12-15):
    the script pins, and the rehearsal checks the layout.
 2. The key file is `/crypto_keyfile.bin` (luksbootkeyfile), put in the
    initramfs by dracutlukscfg's `install_items`; crypttab says `none`
-   (fstab module, above), so the key file opens nothing at boot.
+   (fstab module, above), and so does dracut -H's rewrite of it in the
+   initramfs (by-uuid; dracut 113's 70crypt, read 2026-12-15 after
+   rehearsal 2), so the key file opens nothing at boot.
 3. grubcfg writes `GRUB_ENABLE_CRYPTODISK=y` (the root is LUKS); LUKS1 is
    always pbkdf2 (kpmcore passes no `--pbkdf`), which GRUB opens.
 4. `/boot/initramfs-K.img`; the kernel package's `%posttrans` rebuilds it

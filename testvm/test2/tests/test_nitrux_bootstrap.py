@@ -154,6 +154,29 @@ class Pins(unittest.TestCase):
         # Every mismatch listed before the run stops.
         self.assertIn('bad+=("/$f: sha256 $got")', CODE)
 
+    def test_packages_as_the_image_has_them(self):
+        # The image's dpkg status, read 2026-12-15: kpmcore 26.04 is
+        # libkpmcore13 (the first rehearsal stopped at libkpmcore12).
+        self.assertEqual((pinned("CALAMARES_VERSION"), pinned("KPMCORE_PKG"), pinned("KPMCORE_UPSTREAM"),
+                          pinned("CRYPTSETUP_VERSION"), pinned("KVER"), pinned("SNAPSHOT")),
+                         ("3.4.2-1.1+b1", "libkpmcore13", "26.04.0", "2:2.8.6-2", "7.2.6-nitrux", "20260725T202958Z"))
+        self.assertNotIn("libkpmcore12", CODE)
+
+    def test_ssh_keygen_only_after_openssh(self):
+        # The image has no openssh-client: ssh-keygen isn't one of the
+        # image's tools, it is checked after openssh-server's install.
+        tools = re.search(r"^for t in cryptsetup update-initramfs .*?; do$", CODE, re.M | re.S).group(0)
+        self.assertNotIn("ssh-keygen", tools)
+        self.assertLess(CODE.index("dpkg -i of the snapshot's .debs failed"), CODE.index("command -v ssh-keygen"))
+        self.assertLess(CODE.index("command -v ssh-keygen"), CODE.index("in_root ssh-keygen -A"))
+
+    def test_required_ram_before_the_erase(self):
+        # welcome.conf's requiredRam 4.00 (checkEnoughRam: 95 % of it),
+        # checked before anything is erased.
+        self.assertEqual(pinned("REQUIRED_RAM_B"), str(4 * GIB))
+        self.assertIn("(( mem * 20 >= REQUIRED_RAM_B * 19 ))", CODE)
+        self.assertLess(CODE.index("REQUIRED_RAM_B * 19"), CODE.index('step "erasing'))
+
     def test_luks_and_pbkdf(self):
         # kpmcore's luksFormat (no --pbkdf: argon2id by default) and
         # luksbootkeyfile's --pbkdf argon2id; the passphrase on stdin only.

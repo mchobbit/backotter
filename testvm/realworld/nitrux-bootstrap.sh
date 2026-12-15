@@ -97,6 +97,14 @@
 # and overwrite is false, so grubcfg.conf's "defaults" (GRUB_DEFAULT=saved,
 # GRUB_TIMEOUT=0 ...) are not written.
 #
+# OpenRC's dmcrypt is Nitrux's own /etc/init.d/dmcrypt (boot runlevel): it
+# reads /etc/crypttab, not /etc/conf.d/dmcrypt (openrc-run only sources that
+# as variables the script doesn't use), and runs "cryptsetup open --key-file
+# KEY --try-empty-password OPTIONS SOURCE TARGET" for each line not open yet:
+# crypttab's options field "luks" lands before the device.  Whether that
+# opens /home and /var/lib is for the boot to show; the replay writes what
+# the installer writes.
+#
 # Then (the rest of the sequence): the user "tester" (zsh, users.conf's
 # defaultGroups, those missing made with groupadd), no autologin, a random
 # password in /root/tester-password (mode 600, printed nowhere), yescrypt;
@@ -111,14 +119,15 @@
 # python3-toml (--purge, then autoremove); undebianize (dpkg and apt gone,
 # update-grub).  machineid does nothing (systemd, dbus, symlink all false):
 # the image's IDs stay.  A stock installer-made system: GRUB asks for the
-# passphrase before Linux, the initramfs and OpenRC's dmcrypt open the rest
-# with the key file, so that is the only prompt (BackShot1 family A, as
-# Peppermint's).
+# passphrase before Linux, the initramfs opens / and the swap with the key
+# file and OpenRC's dmcrypt /home and /var/lib (above), so that is the only
+# prompt expected (BackShot1 family A, as Peppermint's).
 #
 # For BackShot1 only, before undebianize (after it there is no dpkg):
 # openssh-server (Nitrux has none, nor an OpenRC service for it) from
 # Debian's snapshot archive at the image's own snapshot (SNAPSHOT: iso-tool's
-# debian.sources when the ISO was built), through the target's apt with
+# debian.sources when the ISO was built; the image's /var/lib/apt/lists are
+# that snapshot's testing), through the target's apt with
 # lists of its own in the target's /run, signed-by the image's
 # debian-archive-keyring: the InRelease's signature is checked by apt, each
 # .deb's size and SHA-256 by this script against those signed lists, then
@@ -163,8 +172,31 @@
 # as calamares-settings-nitrux 2.5.3 has them, Calamares 3.4.2's module
 # files as upstream's v3.4.2; every mismatch is listed before the run
 # stops), the exec sequence, the versions of calamares, kpmcore and
-# cryptsetup, the kernel, the branding's bootloaderEntryName.  The image's
-# linker and undebianize are run as they are, their SHA-256 printed.
+# cryptsetup, the kernel, the branding's bootloaderEntryName; and, as the
+# welcome page requires, welcome.conf's requiredRam.  The image's linker and
+# undebianize are run as they are, their SHA-256 printed.
+#
+# Pins checked against the image (the ISO's casper/filesystem.squashfs),
+# 2026-12-15, after the first rehearsal stopped at KPMCORE_PKG:
+#   - kpmcore's package is libkpmcore13 26.04.0-1 (libkpmcore.so.13), not
+#     libkpmcore12: KPMCORE_PKG changed
+#   - all 37 INSTALLER_SUMS match: Debian's module files are upstream
+#     v3.4.2's, the confs calamares-settings-nitrux 2.5.3's (no replay change)
+#   - as pinned: calamares 3.4.2-1.1+b1, cryptsetup and cryptsetup-initramfs
+#     2:2.8.6-2, os-release 7.0.0, the exec sequence, kernel_params,
+#     bootloaderEntryName, no localecfg/networkcfg/hwclock/initramfscfg conf
+#     and no /usr/lib/calamares or /usr/share/calamares/modules, the one
+#     kernel 7.2.6-nitrux, /etc/default/grub, linker's /opt/7 and
+#     undebianize's update-grub, the shellprocess confs, the live root's and
+#     the target's tools, greetd, Hyprland, gpu-vendor-check, firewalld's
+#     zone public (it lets ssh in), the keyring, SNAPSHOT (openssh-server
+#     and avahi-daemon install there as new packages only)
+#   - the image has no ssh-keygen (no openssh-client): it is checked after
+#     openssh-server's install, no longer among the image's tools (that
+#     check would have stopped the run after the erase)
+#   - welcome.conf's requiredRam 4.00 is a required check: now checked
+#     before the erase (95 % of it, as the welcome page's checkEnoughRam)
+#   - /etc/init.d/dmcrypt is Nitrux's own (above)
 
 set -euo pipefail
 USAGE="usage: nitrux-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME"
@@ -178,6 +210,9 @@ ESP_GAP_BYTES=2097152
 ESP_BYTES=104857600
 GPT_OVERHEAD=67
 REQUIRED_B=16331613143
+# welcome.conf's requiredRam (4.00 GiB, a required check): GiBtoBytes(4.00);
+# checkEnoughRam passes when the total memory is at least 95 % of it.
+REQUIRED_RAM_B=4294967296
 ESP_NAME=ESP
 SWAP_NAME=SWAP
 SWAP_LABEL=swap
@@ -218,7 +253,8 @@ PKG_REMOVE="calamares calamares-settings-nitrux casper nitrux-live-user rsync py
 LIVE_USER=nitrux
 # The installer's package versions in the live root (its dpkg status).
 CALAMARES_VERSION=3.4.2-1.1+b1
-KPMCORE_PKG=libkpmcore12
+# kpmcore 26.04's package is libkpmcore13 (libkpmcore.so.13).
+KPMCORE_PKG=libkpmcore13
 KPMCORE_UPSTREAM=26.04.0
 CRYPTSETUP_VERSION=2:2.8.6-2
 # BackShot1's openssh-server: Debian's snapshot archive at the image's own
@@ -866,6 +902,12 @@ echo "    calamares $CALAMARES_VERSION, $KPMCORE_PKG $kv, cryptsetup $CRYPTSETUP
 [[ -f $L/usr/lib/grub/x86_64-efi/argon2.mod ]] && a2=yes || a2=no
 echo "    GRUB's x86_64-efi/argon2.mod: $a2 (both key slots are argon2id: GRUB must derive it)"
 
+# The welcome page's RAM check (required): the installer stops below 95 %
+# of requiredRam.
+mem=$(awk '/^MemTotal:/ { print $2 * 1024 }' /proc/meminfo)
+[[ $mem =~ ^[0-9]+$ ]] || die "can't read MemTotal"
+(( mem * 20 >= REQUIRED_RAM_B * 19 )) || die "this machine has $mem bytes of RAM: the installer wants at least 95 % of $REQUIRED_RAM_B (4.00 GiB)"
+
 # --- partition: erase, the table, LUKS2, the file systems ------------------------------
 step "erasing $DISK ($SERIAL, $(lsblk -dno SIZE,MODEL "$DISK" | tr -s ' '))"
 lsblk -o NAME,SIZE,FSTYPE,LABEL "$DISK"
@@ -905,8 +947,6 @@ lss=$(blockdev --getss "$DISK")
 total=$(( $(blockdev --getsize64 "$DISK") / lss ))
 # The welcome page's storage check: the disk holds requiredStorage.
 (( total * lss > REQUIRED_B )) || die "$DISK is $((total * lss)) bytes: the installer wants more than $REQUIRED_B (15.21 GiB)"
-mem=$(awk '/^MemTotal:/ { print $2 * 1024 }' /proc/meminfo)
-[[ $mem =~ ^[0-9]+$ ]] || die "can't read MemTotal"
 layout_plan "$lss" "$total" "$mem" >"$W/plan"
 step "partitioning: doAutopartition's layout ($total sectors of $lss bytes, MemTotal $mem bytes)"
 while read -r n s z name; do echo "layout: p$n start=$s size=$z name=$name"; done <"$W/plan"
@@ -1075,8 +1115,10 @@ shellprocess_run() {
     done < <(shellprocess_script "$conf")
     (( n > 0 )) || die "shellprocess_$1.conf has no script"
 }
+# (No ssh-keygen: the image has no openssh-client; it comes with
+# BackShot1's openssh-server, and is checked there.)
 for t in cryptsetup update-initramfs lsinitramfs grub-install grub-mkconfig update-grub locale-gen groupadd useradd usermod \
-    chpasswd chown getent rc-update ssh-keygen which bash; do
+    chpasswd chown getent rc-update which bash; do
     in_root sh -c "command -v $t" >/dev/null || die "the image has no $t"
 done
 [[ -f $T/boot/vmlinuz-$KVER && -d $T/usr/lib/modules/$KVER ]] || die "the image has no /boot/vmlinuz-$KVER and its modules"
@@ -1421,6 +1463,7 @@ printf '# BackShot1: root by key only (nitrux-bootstrap.sh)\nPermitRootLogin pro
 rm -f "$T"/etc/ssh/ssh_host_*
 install -m 600 -o 0 -g 0 "$KEYS/ssh_host_ed25519_key" "$T/etc/ssh/ssh_host_ed25519_key"
 install -m 644 -o 0 -g 0 "$KEYS/ssh_host_ed25519_key.pub" "$T/etc/ssh/ssh_host_ed25519_key.pub"
+in_root sh -c 'command -v ssh-keygen' >/dev/null || die "the system has no ssh-keygen after openssh-server's install"
 in_root ssh-keygen -A >/dev/null
 in_root mkdir -p -m 755 /run/sshd
 in_root /usr/sbin/sshd -t || die "sshd -t refuses the configuration"

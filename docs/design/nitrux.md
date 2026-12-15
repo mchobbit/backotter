@@ -454,7 +454,40 @@ ISO bound at `/cdrom`. Before it touches the disk it checks:
 - grubcfg.conf's kernel_params;
 - the branding's `bootloaderEntryName`;
 - the calamares, kpmcore and cryptsetup versions;
-- that the image has a single kernel.
+- that the image has a single kernel;
+- welcome.conf's `requiredRam` (4.00 GiB, a required check; the welcome
+  page passes 95 % of it).
+
+**Pins checked against the image, 2026-12-15.** The first rehearsal
+(b5ac25f2) stopped after 6 s at the kpmcore pin. Every pin and assumption
+was then checked against the ISO's `casper/filesystem.squashfs`:
+
+- kpmcore's package is `libkpmcore13` 26.04.0-1 (`libkpmcore.so.13`), not
+  `libkpmcore12`. `KPMCORE_PKG` changed.
+- All 37 `INSTALLER_SUMS` match. Debian's module files are upstream
+  v3.4.2's, and the confs are calamares-settings-nitrux 2.5.3's, so the
+  replay doesn't change.
+- These are as pinned:
+  - calamares 3.4.2-1.1+b1, and cryptsetup and cryptsetup-initramfs
+    2:2.8.6-2;
+  - os-release 7.0.0, the exec sequence, kernel_params and
+    `bootloaderEntryName`;
+  - no default-taking module conf, and no `/usr/lib/calamares` or
+    `/usr/share/calamares/modules`;
+  - the single kernel 7.2.6-nitrux, `/etc/default/grub`
+    (`GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"`), linker and undebianize;
+  - the shellprocess confs, and the live root's and the target's tools;
+  - greetd, Hyprland's session and gpu-vendor-check;
+  - firewalld's zone public, which already lets ssh in;
+  - the keyring and `SNAPSHOT`. A simulated install there, against the
+    image's dpkg status, adds openssh-server, openssh-client,
+    openssh-sftp-server, libwtmpdb0, avahi-daemon, libavahi-core7 and
+    libdaemon0, all new, with no upgrade and no removal.
+- The image has no `ssh-keygen` (no openssh-client). It was among the
+  image's tools checked after the erase, which would have stopped the run.
+  It is now checked after openssh-server's install.
+- The RAM check is new (above).
+- `/etc/init.d/dmcrypt` is Nitrux's own (below, Unlock path).
 
 The shellprocess steps run the commands read from their own confs, and the
 image's own `linker` and `undebianize` (their SHA-256 is printed). Header
@@ -501,15 +534,23 @@ facts derived from the Calamares 3.4.2 and kpmcore 26.04 source:
 - **Unlock path**: one prompt is expected, at GRUB.
   - cryptsetup-initramfs, with encrypt_hook's key file, opens `/` and the
     swap.
-  - OpenRC's dmcrypt opens `/home` and `/var/lib`: openrcdmcryptcfg's
-    `target=`, `source=/dev/disk/by-uuid/`, `key=/crypto_keyfile.bin`.
+  - OpenRC's dmcrypt opens `/home` and `/var/lib`. It is Nitrux's own
+    `/etc/init.d/dmcrypt` (boot runlevel), which reads `/etc/crypttab`, not
+    openrcdmcryptcfg's `/etc/conf.d/dmcrypt` (openrc-run sources that only
+    as variables the script ignores).
+  - For each line not yet open it runs `cryptsetup open --key-file KEY
+    --try-empty-password OPTIONS SOURCE TARGET`, so crypttab's options
+    field `luks` lands before the device. Whether that opens `/home` and
+    `/var/lib` is for the rehearsal's boot to show. The replay writes what
+    the installer writes.
 
 For BackShot1 only, before undebianize (after it there is no dpkg):
 
 - openssh-server, and avahi-daemon, efibootmgr and python3 if the image
   lacks them, from Debian's snapshot archive at the image's own snapshot.
-  - The snapshot is `20260725T202958Z` testing, from the image's
-    `debian.sources`; the 2026-11-05 snapshot is not the image's.
+  - The snapshot is `20260725T202958Z` testing, from iso-tool's
+    `debian.sources` for this build; the image's `/var/lib/apt/lists` are
+    that snapshot's. The 2026-11-05 snapshot is not the image's.
   - They come through the target's apt, with private lists in the target's
     `/run`, `signed-by` the image's debian-archive-keyring.
   - Each `.deb`'s size and SHA-256 are checked against the signed lists,
@@ -570,14 +611,16 @@ cd /mnt/bko-ram && WEAR_TAG=nitrux:rehearse DISK_DIR=/bkoscratch/nitrux-wt \
 
 Settled only by the rehearsal:
 
-- whether every pinned module file is upstream's (Debian may patch them; the
-  run lists any that differ);
-- whether GRUB 2.14 unlocks argon2id here, and how long it takes;
-- whether shim or plain GRUB lands in `EFI/Nitrux`;
-- the image's `GRUB_CMDLINE_LINUX_DEFAULT`;
+- whether GRUB 2.14 unlocks argon2id here, and how long it takes
+  (`x86_64-efi/argon2.mod` is in the image);
+- whether shim or plain GRUB lands in `EFI/Nitrux` (shim-signed is
+  installed, grub-efi-amd64-signed is not);
 - whether the initramfs asks again;
-- openssh-server's dependencies at that snapshot;
-- whether avahi-daemon is in the image;
-- the firewalld zone;
+- whether dmcrypt opens `/home` and `/var/lib` (Unlock path, above);
 - how bs1-adopt fares without apt (`pkg_install`) and with `/etc` on the
   overlay.
+
+Settled from the image on 2026-12-15 (the pins list above): the module
+files are upstream's, `GRUB_CMDLINE_LINUX_DEFAULT` is `quiet splash`,
+openssh-server's dependencies at the snapshot are all new packages,
+avahi-daemon is not in the image, and zone public lets ssh in.

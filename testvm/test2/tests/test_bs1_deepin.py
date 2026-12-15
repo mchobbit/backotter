@@ -21,9 +21,13 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import sys
 import unittest
 from pathlib import Path
 from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
 
 if os.geteuid() == 0:
     raise unittest.SkipTest("BackShot1's tests don't run as root")
@@ -1235,7 +1239,7 @@ class Wiring(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "kinds").write_text("".join(k + "\n" for k in kinds))
             script = f"""
-                python3() {{ head -n 1 {d}/kinds; sed -i 1d {d}/kinds; echo WHY; }}
+                python3() {{ head -n 1 {d}/kinds; tail -n +2 {d}/kinds >{d}/rest; mv {d}/rest {d}/kinds; echo WHY; }}
                 say() {{ echo "$*"; }}
                 check() {{ shift; if "$@"; then echo ok; else echo bad; fi; }}
                 is_deepin() {{ true; }}
@@ -1268,6 +1272,10 @@ class Wiring(unittest.TestCase):
         """visit_before, the hold, visit_units: what they say, and visit_bad.
         `systemctl --failed` gives BEFORE until something is stopped."""
         with tempfile.TemporaryDirectory() as d:
+            # visit_before reads paste's stdin with no file: GNU paste.
+            (Path(d) / "bin").mkdir()
+            if not shtools.gnu_bin(Path(d) / "bin", "paste"):
+                self.skipTest("bs1-verify's visit_before needs GNU paste (stdin with no file) (on a Mac, Homebrew's coreutils)")
             (Path(d) / "run/baseline").mkdir(parents=True)
             (Path(d) / "run/baseline/failed-units.txt").write_text("".join(u + "\n" for u in baseline))
             script = f"""
@@ -1290,7 +1298,8 @@ class Wiring(unittest.TestCase):
                 systemctl stop x
                 visit_units
                 echo "bad: $visit_bad" """
-            r = subprocess.run(["bash", "-uc", script], capture_output=True, text=True, timeout=30)
+            r = subprocess.run(["bash", "-uc", script], capture_output=True, text=True, timeout=30,
+                               env={**os.environ, "PATH": f"{d}/bin:{os.environ['PATH']}"})
             self.assertEqual(r.stderr, "")
             *said, bad = r.stdout.splitlines()
             return said, bad[len("bad: "):]

@@ -1551,12 +1551,13 @@ fn a_degraded_encrypted_pool_is_imported_read_only_and_mounted() {
     assert_eq!(d.get_arr("vdevs").unwrap().len(), 2);
     // The root by mountpoint / (no bootfs), ZBM's inactive one passed over.
     assert_eq!(v.str_at(&["root", "dataset"]), Some("rpool/ROOT/void"));
+    // Datasets and fstab's lines in one list, in path order (audit open-4).
     assert_eq!(
         f.mounted(),
         [
             ALT.to_string(),
-            format!("{ALT}/home"),
-            format!("{ALT}/boot/efi")
+            format!("{ALT}/boot/efi"),
+            format!("{ALT}/home")
         ]
     );
     let un: Vec<&str> = v
@@ -3368,6 +3369,71 @@ fn a_legacy_or_none_zfs_dataset_fstab_doesnt_name_isnt_passed_over_in_silence() 
         .filter(|ds| !doc.contains(ds))
         .collect();
     assert_eq!(unnamed, Vec::<&str>::new(), "exit {c}: {}", v.pretty());
+}
+
+#[test]
+fn legacy_and_none_datasets_are_looked_into_and_those_with_files_listed() {
+    let f = zfs_fake("ONLINE")
+        .text(
+            &["zfs", "list", "-r", "-H", "-o", "name,canmount,mountpoint,keystatus,mounted", "-t", "filesystem", "rpool"],
+            &format!(
+                "rpool\toff\tnone\t-\tno\nrpool/ROOT/void\tnoauto\t{ALT}\tavailable\tyes\nrpool/ROOT/old\tnoauto\t{ALT}\tavailable\tno\n\
+                 rpool/home\ton\t{ALT}/home\tavailable\tno\nrpool/varlog\ton\tlegacy\t-\tno\nrpool/lxd\tnoauto\tlegacy\t-\tno\nrpool/empty\ton\tnone\t-\tno\n\
+                 rpool/locked\ton\tlegacy\tunavailable\tno\nrpool/bad\ton\tnone\t-\tno\nrpool/lf\ton\tlegacy\t-\tno\nrpool/gone\toff\tlegacy\t-\tno\n"
+            ),
+        )
+        .content(
+            "rpool/ROOT/void",
+            &[
+                ("etc/fstab", "UUID=EF /boot/efi vfat defaults 0 0\nrpool/lf /opt/lf zfs defaults 0 0\n"),
+                ("opt/lf/.k", ""),
+            ],
+        )
+        .content("rpool/varlog", &[("syslog", "")])
+        .content("rpool/lxd", &[("c1/rootfs/etc/hostname", "")])
+        .content("rpool/lf", &[("x", "")])
+        .words(&["mount", "-t", "zfs", "rpool/bad"], Out::fail(1, "cannot mount"));
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    let un: Vec<(String, String)> = v
+        .get_arr("unmounted")
+        .unwrap()
+        .iter()
+        .map(|u| {
+            (
+                u.get_str("name").unwrap_or_default().to_string(),
+                u.get_str("why").unwrap_or_default().to_string(),
+            )
+        })
+        .filter(|u| u.0 != "rpool/ROOT/old")
+        .collect();
+    let names: Vec<&str> = un.iter().map(|u| u.0.as_str()).collect();
+    // The fstab line's is mounted; canmount=off is never mounted (the
+    // container datasets), as before.
+    assert_eq!(names, ["rpool/varlog", "rpool/lxd", "rpool/locked", "rpool/bad"], "{un:?}");
+    assert!(un[0].1.contains("mountpoint=legacy") && un[0].1.contains("holds files"), "{un:?}");
+    assert!(un[2].1.contains("key isn't loaded"), "{un:?}");
+    assert!(un[3].1.contains("mountpoint=none") && un[3].1.contains("won't mount"), "{un:?}");
+    let notes = v.get_arr("notes").unwrap();
+    assert!(
+        notes.iter().any(|n| n.compact().contains("rpool/empty") && n.compact().contains("no files")),
+        "{}",
+        v.pretty()
+    );
+    assert!(f.called("mount -t zfs -o ro,zfsutil rpool/empty"));
+    assert!(f.called("mount -t zfs -o ro rpool/varlog"));
+    assert_eq!(
+        f.mounted(),
+        [
+            ALT.to_string(),
+            format!("{ALT}/boot/efi"),
+            format!("{ALT}/home"),
+            format!("{ALT}/opt/lf")
+        ]
+    );
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
 }
 
 /// `zfs_fake` with /home an ext4 of its own (vda4) and, for rpool/home,

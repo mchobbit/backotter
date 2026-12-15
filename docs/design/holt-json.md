@@ -1518,8 +1518,12 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   that a dump sees what the system sees.  Then the rest by fstab (devices
   that resolve outside the named disks refused; only ext2/3/4, XFS,
   btrfs and vfat, the types with a write-free read-only mount S1 proved)
-  and the pools' datasets, parents first (another boot environment's
-  children left out).
+  and the pools' datasets, in one list in path order, so that a parent
+  is mounted first whichever kind each is (another boot environment's
+  children left out).  A dataset with mountpoint `legacy` that no fstab
+  line mounts, or `none` (canmount on or noauto), is mounted read-only
+  at the probe directory to look into: empty, a note; holding files,
+  listed in `unmounted`; then unmounted.
 - `extra` (stick-stacks D9): the boot filesystems the installed system
   never mounts, mounted read-only after fstab's so the backup holds them
   (`src/source/extra.rs`).  `target` is the path the backup has each at.
@@ -1567,7 +1571,9 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   Open goes on; the caller warns.
 - `unmounted`: what isn't backed up (D8): `subvolume` (btrfs subvolumes
   outside the mounted trees: snapshots, other roots), `dataset`
-  (canmount off or noauto, other boot environments and their children),
+  (canmount off or noauto, other boot environments and their children;
+  mountpoint `legacy` with no fstab line or `none`, holding files, its
+  key not loaded or not mountable to look),
   `lv` (`VG/LV` LVM skips at activation, such as a thin snapshot),
   `swap`, `missing` (a nofail or noauto fstab entry whose device isn't
   here), `filesystem` (ABRoot's other root; with `--allow-uncovered`, a

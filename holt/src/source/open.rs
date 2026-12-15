@@ -114,6 +114,13 @@ const NOT_MOUNTED: &[&str] = &[
     "pstore",
 ];
 
+/// One of `mount_rest`'s mounts: a dataset (its name and mount point
+/// under the altroot) or an fstab line.
+enum Item {
+    Dataset(String, String),
+    Line(crate::mounts::FstabEntry),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RootAt {
     Dev {
@@ -2381,9 +2388,8 @@ impl<'a> Opener<'a> {
                     .into_iter()
                     .find(|e| e.file == "/" && e.vfstype == "btrfs")
                     .filter(|e| {
-                        !self
-                            .resolve_spec(&e.spec)
-                            .is_some_and(|d| !d.uuid.eq_ignore_ascii_case(uuid))
+                        self.resolve_spec(&e.spec)
+                            .is_none_or(|d| d.uuid.eq_ignore_ascii_case(uuid))
                     });
                 if let Some(e) = line {
                     let fs = parse::cmdline_root_subvols(&format!("rootflags={}", e.options));
@@ -2939,10 +2945,21 @@ impl<'a> Opener<'a> {
         true
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn mount_datasets(&mut self, root: &Root) -> R<()> {
+    /// The pools' datasets to mount (dataset, its mount point under the
+    /// altroot, the path in the installed system) and those with
+    /// mountpoint `legacy` or `none` (dataset, mountpoint, key status) to
+    /// look into when nothing mounts them (`look_into_unmounted`); what
+    /// isn't backed up is listed in `unmounted` here.  Mounted by
+    /// `mount_rest`, in one list with fstab's lines.
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    fn dataset_plan(
+        &mut self,
+        root: &Root,
+    ) -> R<(Vec<(String, String, String)>, Vec<(String, String, String)>)> {
+        let mut plan = Vec::new();
+        let mut looks = Vec::new();
         if self.pools.is_empty() {
-            return Ok(());
+            return Ok((plan, looks));
         }
         let alt = self.o.altroot.clone();
         let root_ds = match &root.at {
@@ -3015,7 +3032,9 @@ impl<'a> Opener<'a> {
                 }
                 continue;
             }
-            if cm == "off" || cm == "noauto" {
+            // canmount=noauto with a legacy or none mountpoint is looked
+            // into below like canmount=on (mount(8) takes it either way).
+            if cm == "off" || (cm == "noauto" && real_mp) {
                 if real_mp {
                     let why = if cm == "noauto" && *mp == alt {
                         format!(
@@ -3034,7 +3053,15 @@ impl<'a> Opener<'a> {
                 }
                 continue;
             }
-            if !real_mp || mounted == "yes" {
+            if !real_mp {
+                // legacy: mounted by fstab, else by whatever mounts it
+                // (a .mount unit, a script, Docker); none: by nothing.
+                if matches!(mp.as_str(), "legacy" | "none") {
+                    looks.push((ds.clone(), mp.clone(), ks.clone()));
+                }
+                continue;
+            }
+            if mounted == "yes" {
                 continue;
             }
             if ks == "unavailable" {
@@ -3046,41 +3073,132 @@ impl<'a> Opener<'a> {
                 ));
                 continue;
             };
-            if is_mounted(self.h, mp) {
-                self.note(format!(
-                    "ZFS {ds}: {rel} is mounted already, not mounted again"
-                ));
+            plan.push((ds.clone(), mp.clone(), rel.to_string()));
+        }
+        Ok((plan, looks))
+    }
+
+    /// The dataset DS mounted at MP (REL in the installed system), once
+    /// its parents are.
+    fn mount_dataset(&mut self, ds: &str, mp: &str, rel: &str) -> R<()> {
+        if is_mounted(self.h, mp) {
+            self.note(format!(
+                "ZFS {ds}: {rel} is mounted already, not mounted again"
+            ));
+            return Ok(());
+        }
+        if !self.safe_target(rel) {
+            return refuse_dev(
+                "target_unsafe",
+                ds,
+                format!(
+                    "ZFS {ds}'s mount point {rel} isn't a directory in the installed system (or goes through a link)"
+                ),
+            );
+        }
+        self.mount_at("mount_failed", ds, mp, &["zfs", "mount", ds], "zfs", "ro")
+    }
+
+    /// The datasets with mountpoint `legacy` or `none` (canmount on or
+    /// noauto) that no fstab line mounted: nothing here knows where the
+    /// installed system has them (a .mount unit, a script, Docker's or
+    /// LXD's own), so they aren't backed up.  Each is looked into
+    /// read-only at the probe directory: one holding files is listed in
+    /// `unmounted`, so the run doesn't pass over it in silence (load makes
+    /// it empty); an empty one gets a note.
+    fn look_into_unmounted(&mut self, looks: &[(String, String, String)]) -> R<()> {
+        let probe = self.probe_dir();
+        for (ds, mp, ks) in looks {
+            if self
+                .mounts
+                .iter()
+                .any(|m| m.get_str("source") == Some(ds.as_str()))
+            {
                 continue;
             }
-            if !self.safe_target(rel) {
-                return refuse_dev(
-                    "target_unsafe",
-                    ds,
-                    format!(
-                        "ZFS {ds}'s mount point {rel} isn't a directory in the installed system (or goes through a link)"
-                    ),
+            let what = if mp == "legacy" {
+                "mountpoint=legacy and no fstab line (a .mount unit or a script mounts it?)"
+            } else {
+                "mountpoint=none"
+            };
+            let unmounted = |s: &mut Self, why: String| {
+                s.unmounted.push(
+                    Obj::new()
+                        .set("kind", "dataset")
+                        .set("name", ds.as_str())
+                        .set("why", why)
+                        .build(),
                 );
+            };
+            if ks == "unavailable" {
+                unmounted(
+                    self,
+                    format!("{what}, and its key isn't loaded: not mounted, not backed up"),
+                );
+                continue;
             }
-            let mp = mp.clone();
-            self.mount_at("mount_failed", ds, &mp, &["zfs", "mount", ds], "zfs", "ro")?;
+            self.h.mkdir(&probe).map_err(|e| Refusal {
+                code: "mount_failed",
+                text: format!("can't make {e}"),
+                dev: None,
+            })?;
+            let opts = if mp == "legacy" { "ro" } else { "ro,zfsutil" };
+            let got = self.probe(
+                &["mount", "-t", "zfs", "-o", opts, ds, &probe],
+                &probe,
+                |s| s.h.list(&probe).is_empty(),
+            )?;
+            match got {
+                Some(true) => self.note(format!(
+                    "ZFS {ds} ({what}) isn't mounted and holds no files: nothing to back up"
+                )),
+                Some(false) => unmounted(
+                    self,
+                    format!("{what}: not mounted, not backed up; it holds files"),
+                ),
+                None => unmounted(
+                    self,
+                    format!("{what}: won't mount to look into, not mounted, not backed up"),
+                ),
+            }
         }
         Ok(())
     }
 
     #[allow(clippy::too_many_lines)]
     fn mount_rest(&mut self, root: &Root) -> R<()> {
-        self.mount_datasets(root)?;
+        let (datasets, looks) = self.dataset_plan(root)?;
         let alt = self.o.altroot.clone();
         self.etc_upper(root)?;
         let fstab_rel = self.fstab_path(root);
         let text = self.read_in(&alt, &fstab_rel).unwrap_or_default();
-        let mut lines = crate::mounts::parse_fstab(&text);
-        lines.sort_by(|a, b| a.file.cmp(&b.file));
         let root_dev = match &root.at {
             RootAt::Dev { dev, .. } => dev.clone(),
             _ => String::new(),
         };
-        for e in lines {
+        // The datasets and fstab's lines in one list, in path order, so
+        // that a parent is mounted before what is below it, whichever
+        // kind each is (a dataset at /home/media below an fstab /home is
+        // mounted over /home's filesystem, not hidden under it).  At the
+        // same path the dataset is mounted, the line passed over.
+        let mut items: Vec<(String, Item)> = datasets
+            .into_iter()
+            .map(|(ds, mp, rel)| (rel, Item::Dataset(ds, mp)))
+            .collect();
+        items.extend(
+            crate::mounts::parse_fstab(&text)
+                .into_iter()
+                .map(|e| (e.file.clone(), Item::Line(e))),
+        );
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        for (rel, item) in items {
+            let e = match item {
+                Item::Dataset(ds, mp) => {
+                    self.mount_dataset(&ds, &mp, &rel)?;
+                    continue;
+                }
+                Item::Line(e) => e,
+            };
             let opts: Vec<&str> = e.options.split(',').collect();
             if e.file == "/" || e.file == "none" || !e.file.starts_with('/') {
                 continue;
@@ -3226,7 +3344,7 @@ impl<'a> Opener<'a> {
             let o = parse::fs_options_fat(&fstype, &e.options, fat.as_ref());
             self.mount_with_fstab(&d.name, &target, &fstype, &o)?;
         }
-        Ok(())
+        self.look_into_unmounted(&looks)
     }
 
     /// The installed kernel's vfat defaults (`parse::fat_defaults`), from

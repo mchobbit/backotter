@@ -4118,6 +4118,9 @@ fn close_without_a_root_mount() {
 /// namespace was a udev worker, gone before nsenter opened its
 /// namespace; the namespace must still be done, by the next process in
 /// it (udevd itself), or its copy of the target keeps the pool busy.
+/// Each namespace is still done once (udevadm, a second live process in
+/// udevd's, isn't entered again), and our own never (bash, in ours, has
+/// the target too).
 #[test]
 fn close_namespaces_survive_a_process_gone() {
     use std::os::unix::fs::symlink;
@@ -4152,6 +4155,8 @@ fn close_namespaces_survive_a_process_gone() {
                 ("464", "mnt:[3]", "systemd-resolve", mi.clone()),
                 ("468", "mnt:[2]", "systemd-udevd", mi.clone()),
                 ("500", "mnt:[1]", "bash", "21 1 0:20 / / rw - ext4 /dev/vda1 rw\n".to_string()),
+                ("510", "mnt:[2]", "udevadm", mi.clone()),
+                ("520", "mnt:[1]", "bash", mi.clone()),
             ] {
                 let p = proc_.join(pid);
                 std::fs::create_dir_all(p.join("ns")).unwrap();

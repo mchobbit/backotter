@@ -3128,7 +3128,9 @@ fn an_easyos_working_partition_is_refused_with_the_way_to_read_it() {
 
 /// `close::release` over a fake /proc: the first process found in a
 /// namespace (a udev worker) is gone before nsenter opens it; the next
-/// process in that namespace (udevd) takes the tree out instead.
+/// process in that namespace (udevd) takes the tree out instead.  Each
+/// namespace is still done once (500, a second live process in udevd's,
+/// isn't entered again), and our own never (600, in ours, has the tree).
 #[test]
 fn release_survives_a_process_gone() {
     struct P {
@@ -3171,7 +3173,7 @@ fn release_survives_a_process_gone() {
         }
         fn list(&self, path: &str) -> Vec<String> {
             assert_eq!(path, "/proc");
-            vec!["27677".into(), "464".into(), "468".into(), "self".into()]
+            ["27677", "464", "468", "500", "600", "self"].map(String::from).to_vec()
         }
         fn mkdir(&self, _: &str) -> Result<(), String> {
             Ok(())
@@ -3191,7 +3193,13 @@ fn release_survives_a_process_gone() {
     }
     let h = P {
         procs: RefCell::new(
-            [("27677", "mnt:[2]"), ("464", "mnt:[3]"), ("468", "mnt:[2]")]
+            [
+                ("27677", "mnt:[2]"),
+                ("464", "mnt:[3]"),
+                ("468", "mnt:[2]"),
+                ("500", "mnt:[2]"),
+                ("600", "mnt:[1]"),
+            ]
                 .map(|(p, n)| (p.to_string(), n.to_string()))
                 .into(),
         ),

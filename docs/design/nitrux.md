@@ -579,8 +579,8 @@ facts derived from the Calamares 3.4.2 and kpmcore 26.04 source:
   - For each line not yet open it runs `cryptsetup open --key-file KEY
     --try-empty-password OPTIONS SOURCE TARGET`, so crypttab's options
     field `luks` lands before the device. Whether that opens `/home` and
-    `/var/lib` is for the rehearsal's boot to show. The replay writes what
-    the installer writes.
+    `/var/lib` was for the rehearsal's boot to show: rehearsal 4's did
+    (below). The replay writes what the installer writes.
 
 For BackShot1 only, before undebianize (after it there is no dpkg):
 
@@ -625,18 +625,22 @@ nitrux-nodrive. It runs with OVMF's Secure Boot build (Secure Boot off),
   - the LUKS2 slots and PBKDFs;
   - the file systems and their labels;
   - the overlay root over `/media/root-ro`;
-  - fstab, crypttab and dmcrypt;
+  - the installer's fstab (`/media/root-ro/etc/fstab`) and overlayroot's
+    rewrite of it (`/etc/fstab`), crypttab and dmcrypt;
   - grub.cfg and `/proc/cmdline` (overlayroot, no `ro`);
   - one GRUB prompt and none from the initramfs;
   - BootCurrent `\EFI\Nitrux\`;
-  - ssh and avahi under OpenRC;
+  - ssh and avahi under OpenRC (rc-status of both when either is down,
+    and `NAME-avahi.txt`'s diagnostic of avahi-daemon at each boot);
   - no passphrase leak;
   - bs1-adopt twice (family A);
-  - `UNLOCK=attended` on the nodrive boot.
+  - `UNLOCK=attended` on the nodrive boot;
+  - on the nodrive boot, that bs1-adopt's record and files outlived the
+    reboot and are in the real root.
 - It prints the "Unverified" items above with what the boot shows of each
   (`unverified.txt`).
-- bs1-adopt's changes to `/` live only in the overlay's tmpfs, so they are
-  gone at the next boot.
+- bs1-adopt writes its changes to `/` through into the real root (What
+  rehearsal 4 showed, fix 3).
 
 On the host `testvm/pick-host --reserve 9 10` gives (czerny holds the ISO),
 from a `~/backotter-work/nitrux-wt` copy:
@@ -649,18 +653,103 @@ cd /mnt/bko-ram && WEAR_TAG=nitrux:rehearse DISK_DIR=/bkoscratch/nitrux-wt \
 
 Settled only by the rehearsal:
 
-- whether GRUB 2.14 unlocks argon2id here, and how long it takes
-  (`x86_64-efi/argon2.mod` is in the image);
-- whether shim or plain GRUB lands in `EFI/Nitrux` (shim-signed is
-  installed, grub-efi-amd64-signed is not);
-- whether the initramfs asks again;
-- whether dmcrypt opens `/home` and `/var/lib` (Unlock path, above);
 - whether GRUB's rescue entry finds NX_ROOT by its label once it has run
   `cryptomount` on the root's LUKS container (the restore table, above);
-- how bs1-adopt fares without apt (`pkg_install`) and with `/etc` on the
-  overlay.
+- why avahi-daemon doesn't start (What rehearsal 4 showed, fix 2);
+- whether bs1-adopt's write-through lasts a reboot (fix 3).
 
 Settled from the image on 2026-12-15 (the pins list above): the module
 files are upstream's, `GRUB_CMDLINE_LINUX_DEFAULT` is `quiet splash`,
 openssh-server's dependencies at the snapshot are all new packages,
 avahi-daemon is not in the image, and zone public lets ssh in.
+
+## What rehearsal 4 showed (2026-12-15)
+
+Rehearsal 4 (a053d450) installed Nitrux and booted it. Root's SSH answered
+146 s after power-on. The layout, LUKS, crypttab, dmcrypt, grub.cfg,
+`/proc/cmdline`, initramfs, users, greetd and firewalld checks all passed.
+It settles these items:
+
+- **LUKS2 and GRUB**:
+  - All 8 key slots (two on each of p2 to p5) are argon2id, time cost 4
+    or 5, 1 GiB of memory, 4 threads.
+  - GRUB 2.14 opens NX_ROOT's slot after one prompt. The initramfs asks for
+    nothing: the key file opens `/` and the swap.
+  - Nitrux's dmcrypt opens `/home` and `/var/lib`, so the `luks` option in
+    front of the device does no harm.
+- **The swap** is LUKS2 like the rest.
+- **The ESP** is 100 MiB vfat with no label.
+- **f2fs** (`/home` and `/var/lib`): the features are encryption,
+  extra_attr, inode_checksum, sb_checksum, compression and pin_file.
+- **Boot loader**: `EFI\Nitrux\grubx64.efi` is plain GRUB, with no shim.
+  The NVRAM entry is "Nitrux", and the firmware booted it.
+- **The root**:
+  - `/media/root-ro` is the XFS in luks-<NX_ROOT>, read-only.
+  - `/media/root-rw` is a tmpfs holding the overlay's upper.
+  - `/` is the overlay.
+  - Nitrux's `/System/*` binds are overlay views of `/boot`, `/etc`,
+    `/usr/sbin`, `/usr/bin`, `/opt`, `/mnt`, `/media`, `/usr/lib`,
+    `/usr/share` and `/var`. `/Users` is NX_HOME's f2fs.
+- **NUTS**: a fresh install has no `/home/.nuts`.
+
+Three causes made its four FAILs:
+
+1. **fstab.** `/etc/fstab` on the booted system is overlayroot's rewrite.
+   The installer's file is `/media/root-ro/etc/fstab`. The rewrite:
+   - comments out `/`'s line as `#/dev/mapper/luks-<root> /media/root-ro/
+     xfs ro,defaults,inode64,discard,noauto 0 1`;
+   - adds `/media/root-ro/ / overlay
+     lowerdir=/media/root-ro/,upperdir=/media/root-rw/overlay/ 0 1`;
+   - tags the ESP's line `# overlayroot:fs-unsupported` and `/tmp`'s
+     `# overlayroot:fs-virtual`.
+
+   The rehearsal now checks the installer's lines in
+   `/media/root-ro/etc/fstab` and the rewrite's shape in `/etc/fstab`
+   separately.
+2. **avahi-daemon doesn't start**, at boot or at bs1-adopt's restart.
+   OpenRC's start-stop-daemon reports "failed to start", so `avahi-daemon
+   -D` exited non-zero. `/var/log` is on the overlay's tmpfs, so no log
+   survived. Nothing in the files shows the cause:
+   - avahi-daemon 0.8-18 depends on adduser, and its postinst makes the
+     `avahi` user and group under the bootstrap's `dpkg -i`;
+   - its package has had no init script since 0.8-8 (the bootstrap writes
+     the OpenRC one);
+   - `dbus-openrc` provides `dbus` for its `need dbus`;
+   - the image's dbus reads `/usr/share/dbus-1/system.d`;
+   - the image has AppArmor 4.1 with apparmor=1 on the kernel line, and
+     avahi is built with chroot.
+
+   So the rehearsal now writes `NAME-avahi.txt` at each boot and prints it
+   when avahi-daemon isn't started: `id avahi`, `/run/avahi-daemon` and
+   `/run/dbus`, `avahi-daemon --check`, a foreground `--debug` start as the
+   service runs it and one with `--no-drop-root --no-chroot` (each under
+   `timeout 8`), the D-Bus name and policy, the AppArmor profile, the conf,
+   rc.log and messages. The "OpenRC started ssh and avahi-daemon" check
+   prints both services' `rc-service status` when it fails.
+3. **bs1-adopt on the overlay root.** What adopt wrote under `/` landed in
+   the overlay's tmpfs, gone at the next boot. Its avahi failure then
+   stopped it before its LUKS record was written. Against what the
+   bootstrap already put in the real root, adopt's new writes are:
+   - the elogind sleep drop-in;
+   - `sshd_config.d/00-backshot1.conf`;
+   - removing the rsa and ecdsa host keys that `ssh-keygen -A` made;
+   - firewalld's mdns service in zone public;
+   - `/etc/backshot1/luks-unlock`.
+
+   The hostname, `authorized_keys`, the ed25519 key and the runlevel links
+   are the same as the bootstrap's. The fix is in bs1-adopt:
+   - `is_overlayroot` detects the overlay root: `overlayroot=` on
+     `/proc/cmdline`, and `/` an overlay whose lowerdir is
+     `/media/root-ro`.
+   - On such a root, adopt stamps its start. On exit (any path), it
+     remounts `/media/root-ro` rw and copies everything under `etc`,
+     `root` and `boot` in the overlay's upper that is newer than the stamp
+     into the real root, then remounts it ro.
+   - Files come from the live view, with mode, owner and times; a whiteout
+     removes the file; NetworkManager's resolv.conf is skipped.
+   - Services keep using the live overlay, which already has the same
+     files.
+
+   The nodrive boot now checks that the record and files are still there
+   after the reboot, and are in `/media/root-ro`. The unit tests are in
+   `testvm/test2/tests/test_bs1_nitrux.py`.

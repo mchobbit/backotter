@@ -101,9 +101,9 @@
 # reads /etc/crypttab, not /etc/conf.d/dmcrypt (openrc-run only sources that
 # as variables the script doesn't use), and runs "cryptsetup open --key-file
 # KEY --try-empty-password OPTIONS SOURCE TARGET" for each line not open yet:
-# crypttab's options field "luks" lands before the device.  Whether that
-# opens /home and /var/lib is for the boot to show; the replay writes what
-# the installer writes.
+# crypttab's options field "luks" lands before the device.  Rehearsal 4's
+# boot showed it opens /home and /var/lib all the same; the replay writes
+# what the installer writes.
 #
 # Then (the rest of the sequence): the user "tester" (zsh, users.conf's
 # defaultGroups, those missing made with groupadd), no autologin, a random

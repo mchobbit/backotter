@@ -473,6 +473,27 @@ class Rehearsal(unittest.TestCase):
             self.assertIn(s, QTEXT)
         self.assertIn("family=A generator=initramfs-tools", function("want_family_a", QTEXT))
 
+    def test_rehearsal_4_fixes(self):
+        # 1. The installer's fstab is the real root's; / has overlayroot's
+        # rewrite, checked apart.
+        self.assertIn("grep -v '^#' /media/root-ro/etc/fstab", QTEXT)
+        self.assertIn("/media/root-ro/ / overlay lowerdir=/media/root-ro/,upperdir=/media/root-rw/overlay/ 0 1", QTEXT)
+        self.assertIn("# overlayroot:fs-unsupported", QTEXT)
+        self.assertIn("# overlayroot:fs-virtual", QTEXT)
+        # 2. rc-status of both on failure; avahi's diagnostic at each boot.
+        self.assertIn('check "OpenRC started ssh and avahi-daemon" services_up', QTEXT)
+        diag = function("avahi_diag", QTEXT)
+        for s in ("id avahi", "ls -ld /run/avahi-daemon /run/dbus", "avahi-daemon --check",
+                  "timeout 8 avahi-daemon --no-drop-root --no-chroot --debug", "rc-service avahi-daemon status",
+                  "/var/log/rc.log", "/var/log/messages"):
+            self.assertIn(s, diag)
+        self.assertNotIn("PIPESTATUS", diag)
+        # 3. The nodrive boot: adopt's record and files outlived the reboot.
+        nodrive = QTEXT[QTEXT.index('echo "== nitrux-nodrive'):]
+        self.assertIn('cmp -s "$W/adopt-files-2.txt" "$W/adopt-files-nodrive.txt"', nodrive)
+        self.assertIn('grep -qE "$(want_family_a)" "$W/luks-record-nodrive.txt"', nodrive)
+        self.assertIn("/media/root-ro/etc/backshot1/luks-unlock", nodrive)
+
 
 if __name__ == "__main__":
     unittest.main()

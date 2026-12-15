@@ -60,12 +60,16 @@
 #              crypttab as the installer left it); bs1-adopt again (nothing
 #              changed); the passphrase in neither log
 #   nitrux-nodrive  the disk alone, typed at GRUB as above: it answers, and
-#              bs1-verify --unlock says UNLOCK=attended; the passphrase in
-#              no file of /etc, /root, /var/log or /boot
+#              bs1-verify --unlock says UNLOCK=attended; bs1-adopt's record
+#              and files still there after the reboot (adopt-files-2.txt
+#              against adopt-files-nodrive.txt); the passphrase in no file
+#              of /etc, /root, /var/log or /boot
 #
 # bs1-adopt writes through the overlay: what it changes in / (not /home or
-# /var/lib) is in the overlay's tmpfs only and gone at the next boot, so the
-# nodrive boot's checks are the system's own (docs/design/nitrux.md).
+# /var/lib) would be in the overlay's tmpfs only, so on overlayroot it also
+# writes those changes into the real root (/media/root-ro, remounted rw for
+# that); the nodrive boot checks that its record and files lasted the
+# reboot (docs/design/nitrux.md).
 #
 # This proves the install and bs1-adopt only, never a backup.
 #
@@ -340,7 +344,7 @@ vm_off backotter 'sudo -n systemctl poweroff'
 
 BS1=$B/backshot1
 MOUNT_BIG="mkdir -p $B; for i in \$(seq 15); do mount LABEL=$BIG $B 2>/dev/null && break; sleep 2; done; mountpoint -q $B"
-ADOPT_FILES='sha256sum /etc/hostname /etc/crypttab /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* /root/.ssh/authorized_keys /etc/backshot1/luks-unlock /boot/initrd.img-* 2>&1; ls -l /etc/runlevels/default/ 2>&1'
+ADOPT_FILES='sha256sum /etc/hostname /etc/crypttab /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* /etc/ssh/ssh_host_* /root/.ssh/authorized_keys /etc/backshot1/luks-unlock /etc/elogind/sleep.conf.d/* /etc/firewalld/zones/public.xml /boot/initrd.img-* 2>&1; ls -l /etc/runlevels/default/ 2>&1'
 uuid=
 # adopt NAME: BackShot1 staged on the drive, as `backshot1 stage` does on
 # mybig512 (the keys are there already, from the rescue boot), then
@@ -395,7 +399,42 @@ booted() {
     check "the initramfs asked for nothing (the key file opened / and the swap)" sh -c "! grep -aqiE 'please unlock disk' '$W/console-$n.log'"
     cur=$(on root "$EFIVARS; efibootmgr | sed -n 's/^BootCurrent: //p'" || true)
     check "the firmware booted Boot$cur, \\EFI\\Nitrux\\" sh -c "test -n '$cur' && grep -E '^Boot$cur' '$W/$n-facts.txt' | grep -qiE 'EFI.Nitrux.(grubx64|shimx64)\.efi'"
-    check "OpenRC started ssh and avahi-daemon" on root 'rc-service ssh status >/dev/null 2>&1 && rc-service avahi-daemon status >/dev/null 2>&1'
+    check "OpenRC started ssh and avahi-daemon" services_up
+    avahi_diag "$n"
+}
+# services_up: ssh's and avahi-daemon's rc-service status; both printed
+# when either isn't started.
+services_up() {
+    on root 'rc-service ssh status >/dev/null 2>&1 && rc-service avahi-daemon status >/dev/null 2>&1' && return 0
+    on root 'for s in ssh avahi-daemon; do echo "rc-service $s status:"; rc-service $s status 2>&1; done' 2>&1 | sed 's/^/    /' || true
+    return 1
+}
+# avahi_diag NAME: why avahi-daemon does or doesn't run (WORK_DIR/NAME-avahi.txt,
+# and the log when it doesn't): its user, its runtime and D-Bus's
+# directories, its configuration's check, a foreground start as its service
+# runs it and one as root without its chroot (each under timeout: only that
+# process is stopped), its D-Bus policy and AppArmor profile, rc.log and
+# messages.
+avahi_diag() {
+    on root 'q() { echo "--- $*"; }
+        q id avahi; id avahi; getent group avahi netdev
+        q ls -ld /run/avahi-daemon /run/dbus; ls -ld /run/avahi-daemon /run/dbus /run/dbus/system_bus_socket 2>&1
+        q rc-service avahi-daemon status; rc-service avahi-daemon status 2>&1
+        q avahi-daemon --check; avahi-daemon --check; echo "exit $?"
+        o=/run/bko-avahi-diag.txt
+        q avahi-daemon --debug, as the service runs it; timeout 8 avahi-daemon --debug >$o 2>&1; echo "exit $? (124: still running after 8 s)"; head -n 40 $o
+        q avahi-daemon --no-drop-root --no-chroot --debug; timeout 8 avahi-daemon --no-drop-root --no-chroot --debug >$o 2>&1; echo "exit $?"; head -n 40 $o; rm -f $o
+        q its D-Bus name, policy and AppArmor profile
+        dbus-send --system --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.ListNames 2>&1 | grep -iE "avahi|error" || echo "(no Avahi name on the system bus)"
+        ls -l /usr/share/dbus-1/system.d/avahi-dbus.conf /etc/dbus-1/system.d/avahi-dbus.conf /etc/apparmor.d/usr.sbin.avahi-daemon 2>&1
+        aa-status 2>/dev/null | grep -i avahi || echo "(aa-status names no avahi profile)"
+        grep -vE "^[[:space:]]*(#|$)" /etc/avahi/avahi-daemon.conf 2>&1
+        head -n 3 /etc/init.d/avahi-daemon
+        q /var/log/rc.log, messages; tail -n 25 /var/log/rc.log 2>&1; grep -iE "avahi|dbus" /var/log/messages 2>&1 | tail -n 25' >"$W/$1-avahi.txt" 2>&1 || true
+    if ! on root 'rc-service avahi-daemon status >/dev/null 2>&1'; then
+        echo "  avahi-daemon isn't started: what $1-avahi.txt shows"
+        sed 's/^/    /' "$W/$1-avahi.txt"
+    fi
 }
 # no_ssh NAME: why a boot's SSH never answered, as far as the serial console
 # tells.
@@ -481,14 +520,26 @@ if ((${#fails[@]} == 0)); then
                      findmnt -no OPTIONS /home | grep -q compress_algorithm=zstd &&
                      test \"\$(findmnt -no SOURCE,FSTYPE /boot/efi | tr -s ' ')\" = '/dev/$ESPP vfat' &&
                      test \"\$(swapon --show=NAME --noheadings | xargs -r readlink -f)\" = \"\$(readlink -f \$(m $SWAPP))\""
-        check "fstab: the ESP (umask=0077, 2), / xfs (defaults,inode64,discard, 1), /home and /var/lib f2fs (2), the swap, /tmp a tmpfs (NVMe: an SSD), its only lines" \
-            on root "m() { echo /dev/mapper/luks-\$(cryptsetup luksUUID /dev/\$1); }; f=\$(grep -v '^#' /etc/fstab | tr -s ' ');
+        # The installer's /etc/fstab is the real root's (/media/root-ro);
+        # / has overlayroot's rewrite of it.
+        check "the installer's fstab (/media/root-ro/etc/fstab): the ESP (umask=0077, 2), / xfs (defaults,inode64,discard, 1), /home and /var/lib f2fs (2), the swap, /tmp a tmpfs (NVMe: an SSD), its only lines" \
+            on root "m() { echo /dev/mapper/luks-\$(cryptsetup luksUUID /dev/\$1); }; f=\$(grep -v '^#' /media/root-ro/etc/fstab | tr -s ' ');
                      test \"\$f\" = \"UUID=\$(blkid -s UUID -o value /dev/$ESPP) /boot/efi vfat umask=0077 0 2
 \$(m $ROOTP) / xfs defaults,inode64,discard 0 1
 \$(m $HOMEP) /home f2fs defaults,$F2FS_OPTS 0 2
 \$(m $VARP) /var/lib f2fs defaults,$F2FS_OPTS 0 2
 \$(m $SWAPP) swap swap defaults 0 0
 tmpfs /tmp tmpfs defaults,noatime,mode=1777 0 0\""
+        check "overlayroot's /etc/fstab: / the overlay over /media/root-ro (its xfs line commented, ro,noauto), the ESP fs-unsupported, /tmp fs-virtual, the rest as installed" \
+            on root "m() { echo /dev/mapper/luks-\$(cryptsetup luksUUID /dev/\$1); }; f=\$(grep -v '^#' /etc/fstab | tr -s ' ');
+                     grep -qx \"#\$(m $ROOTP) /media/root-ro/ xfs ro,defaults,inode64,discard,noauto 0 1\" /etc/fstab &&
+                     grep -q '^# *This fstab is for overlayroot' /etc/fstab &&
+                     test \"\$f\" = \"UUID=\$(blkid -s UUID -o value /dev/$ESPP) /boot/efi vfat umask=0077 0 2 # overlayroot:fs-unsupported
+/media/root-ro/ / overlay lowerdir=/media/root-ro/,upperdir=/media/root-rw/overlay/ 0 1
+\$(m $HOMEP) /home f2fs defaults,$F2FS_OPTS 0 2
+\$(m $VARP) /var/lib f2fs defaults,$F2FS_OPTS 0 2
+\$(m $SWAPP) swap swap defaults 0 0
+tmpfs /tmp tmpfs defaults,noatime,mode=1777 0 0 # overlayroot:fs-virtual\""
         check "crypttab: luks-<UUID> UUID=<UUID> /crypto_keyfile.bin luks for /, /home, /var/lib and the swap, in that order; the key file 600, 2048 bytes" \
             on root "test \"\$(grep -v '^#' /etc/crypttab | awk '{ print \$1, \$2, \$3, \$4 }')\" = \"\$(for p in $ROOTP $HOMEP $VARP $SWAPP; do u=\$(cryptsetup luksUUID /dev/\$p); echo luks-\$u UUID=\$u /crypto_keyfile.bin luks; done)\" &&
                      test \"\$(stat -c %a.%s /media/root-ro/crypto_keyfile.bin)\" = 600.2048"
@@ -556,6 +607,19 @@ if ((${#fails[@]} == 0)); then
         on root 'bash /run/bs1-check/bs1-verify --unlock' >"$W/unlock-nodrive.txt" 2>&1 || true
         cat "$W/unlock-nodrive.txt"
         check "bs1-verify --unlock: UNLOCK=attended" grep -qx UNLOCK=attended "$W/unlock-nodrive.txt"
+        # bs1-adopt wrote through the overlay into the real root: after this
+        # reboot (a fresh tmpfs upper) its record and files are still there,
+        # as they were after its second run, and in the real root itself.
+        on root ". /etc/backshot1/luks-unlock && $REC_FIELDS" >"$W/luks-record-nodrive.txt" 2>&1 || true
+        cat "$W/luks-record-nodrive.txt"
+        check "after the reboot, bs1-adopt's record is still there: family A (attended), initramfs-tools, GRUB's reason first" \
+            grep -qE "$(want_family_a)" "$W/luks-record-nodrive.txt"
+        on root "$ADOPT_FILES" >"$W/adopt-files-nodrive.txt" || true
+        check "after the reboot, bs1-adopt's files are as it left them (adopt-files-2.txt, adopt-files-nodrive.txt)" \
+            cmp -s "$W/adopt-files-2.txt" "$W/adopt-files-nodrive.txt"
+        check "bs1-adopt's record and sleep drop-in are in the real root (/media/root-ro)" \
+            on root 'test -s /media/root-ro/etc/backshot1/luks-unlock && test -s /media/root-ro/etc/elogind/sleep.conf.d/90-backshot1.conf'
+        diff "$W/adopt-files-2.txt" "$W/adopt-files-nodrive.txt" | sed 's/^/    /' || true
         check "the passphrase is in no file of /etc, /root, /var/log or /boot" no_leak /etc /root /var/log /boot
         vm_off root 'poweroff'
     else

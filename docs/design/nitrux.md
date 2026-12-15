@@ -1520,3 +1520,24 @@ already and adds nothing. The non-Nitrux rerun to pick: debian13-hostile
 (small, every host, a typed console passphrase: run it first in a
 series); the judge then compares the new `keyslots_iterations`, which
 fails without this change.
+
+## HoltTest runs nx2 and dh1 (czerny, 2026-12-15): PASS
+
+bko-holt built from 47e2c3c4 (`/bkoscratch/nitrux-wt/holt-bin2`), both runs
+with that binary from the `nitrux-wt` copy, `HT_PORT=2698`.
+
+- **nx2, nitrux7** (`--reserve 0 5`, `HT_RAM=0`): RESULT PASS. fsmeta 0
+  differences (3 from the boot stage, as nx1); **the dumps agree: 0
+  differences, 13 ignored, of 1034 fields**. Keyslot 1 of all four
+  containers is now as the source's: id 1, argon2id, 4 threads, 1048576
+  KiB, time 5. Same NVRAM entry, boot state openrc, key files and
+  passphrase open every container, health ok.
+  Records: `czerny:/bkoscratch/holttest1d/nx2/nitrux7/`.
+- **dh1, debian13-hostile** (LUKS1 with `/crypto_keyfile.bin`,
+  `--reserve 2 4`): RESULT PASS. fsmeta 0 differences (342 from the boot
+  stage, its usual initramfs rebuild); the dumps agree: 0 differences, 12
+  ignored, of 910 fields; `keyslots_iterations` [1075462, 1075462] and
+  `keyslots_numbers` [0, 1] on both sides. Its two slots have the same
+  count, so this run shows the numbers and counts are kept, not that the
+  elimination picks slot 1 over slot 0 (the unit and scenario tests do).
+  Records: `czerny:/bkoscratch/holttest1d/dh1/debian13-hostile/`.

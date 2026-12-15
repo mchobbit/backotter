@@ -463,7 +463,8 @@ pub fn generic_options(o: &str) -> (String, Vec<String>) {
 fn mounted_subvolume(options: &str, fs: &Value) -> String {
     for o in options.split(',') {
         if let Some(p) = o.strip_prefix("subvol=") {
-            return p.trim_matches('/').to_string();
+            // fstab's \040 decoded, as libmount does (audit records-2).
+            return crate::mounts::unescape(p).trim_matches('/').to_string();
         }
         if let Some(id) = o
             .strip_prefix("subvolid=")
@@ -1367,6 +1368,27 @@ pub fn edited(
 mod tests {
     use super::*;
     use crate::load::layout::sample;
+
+    /// fstab's `subvol=` names the subvolume as libmount gives it to the
+    /// kernel, its \040 a space (audit records-2); the recorded options,
+    /// which the rewritten fstab keeps (`generic_options`), stay escaped.
+    #[test]
+    fn mounted_subvolume_decodes_fstab_escapes() {
+        assert_eq!(
+            mounted_subvolume("defaults,subvol=/@VirtualBox\\040VMs", &Value::Null),
+            "@VirtualBox VMs"
+        );
+        assert_eq!(mounted_subvolume("subvol=@home", &Value::Null), "@home");
+        let e = crate::mounts::parse_fstab(
+            "UUID=x /a\\040b btrfs subvol=@a\\040b,comment=my\\040disk 0 0\n",
+        );
+        assert_eq!(e[0].file, "/a b");
+        assert_eq!(e[0].options, "subvol=@a\\040b,comment=my\\040disk");
+        assert_eq!(
+            generic_options(&e[0].options).0,
+            "comment=my\\040disk"
+        );
+    }
 
     fn eos() -> Value {
         crate::json::parse(

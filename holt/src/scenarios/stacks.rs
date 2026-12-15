@@ -378,6 +378,53 @@ fn r2stacks_2_fstab_ntfs_or_exfat_partition_left_blank_is_not_mounted() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// What the plan says of such a line: not mounted, its files into the
+/// filesystem below; a WARNING when no `nofail` (or `noauto`) keeps the
+/// restored system's boot from waiting for the empty partition.  The other
+/// filesystems are still mounted.
+#[test]
+fn r2stacks_2_left_empty_line_is_said_and_warned_without_nofail() {
+    for (opts, warned) in [
+        ("defaults,nofail", false),
+        ("noauto,x-systemd.automount", false),
+        ("defaults", true),
+    ] {
+        let t = base();
+        add_disk(&t, "sdb", 16, PART_TYPE_DATA, &windows_volume("ntfs"));
+        also(
+            &t,
+            "28 26 8:17 / /mnt/windows rw,relatime shared:3 - ntfs3 /dev/sdb1 rw\n",
+            &format!("UUID=0123456789ABCDEF /mnt/windows ntfs3 {opts} 0 0\n"),
+        );
+        let v = run(&t, true, FakeRunner::default());
+        let b = plan(&v, &[("nvme1n1", "nvme9n1"), ("sdb", "sdz")]);
+        let notes: Vec<&String> = b
+            .notes
+            .iter()
+            .filter(|n| n.contains("fstab's /mnt/windows (ntfs3) is on sdb1"))
+            .collect();
+        assert_eq!(notes.len(), 1, "{opts}: {:#?}", b.notes);
+        assert!(
+            notes[0].contains("the format stage leaves empty: not mounted for the restore")
+                && notes[0].contains("restored into the filesystem below"),
+            "{opts}: {}",
+            notes[0]
+        );
+        assert_eq!(notes[0].starts_with("WARNING: "), warned, "{opts}: {}", notes[0]);
+        assert_eq!(notes[0].contains("no nofail"), warned, "{opts}: {}", notes[0]);
+        // / and the ESP are mounted as before; nothing at /mnt/windows.
+        let dirs: Vec<&str> = cmds(&b, Stage::Mount, "mount")
+            .filter_map(|c| c.argv.last().map(String::as_str))
+            .collect();
+        assert!(
+            dirs.contains(&"/mnt/bko-target") && dirs.contains(&"/mnt/bko-target/boot/efi"),
+            "{dirs:?}"
+        );
+        assert!(!dirs.iter().any(|d| d.contains("windows")), "{dirs:?}");
+        assert!(b.problems.is_empty(), "{opts}: {:?}", b.problems);
+    }
+}
+
 // r2stacks-3
 
 /// An ext4 on a partition, and one on an md array, that nothing had mounted

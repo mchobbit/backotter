@@ -478,8 +478,22 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
         },
     ));
 
-    // mount: the tree under --target.
-    let mounted: Vec<&str> = system.mounts.iter().map(|m| m.target.as_str()).collect();
+    // mount: the tree under --target.  A mount at one of its mount points
+    // that is on a disk here but on none of the targets (another restore's
+    // tree left mounted, a disk mounted there by hand) isn't the stage
+    // done for them: the stage mounts theirs over it (audit exec-2).
+    let targets: Vec<String> = mapping.pairs.iter().map(|(_, t)| t.clone()).collect();
+    let mut mounted: Vec<&str> = Vec::new();
+    let mut foreign: Vec<String> = Vec::new();
+    for m in &system.mounts {
+        if built.mount_points.contains(&m.target) {
+            if let Some(d) = target::foreign_disk(sys, &system, &targets, m) {
+                foreign.push(format!("{} is {d}'s", m.target));
+                continue;
+            }
+        }
+        mounted.push(m.target.as_str());
+    }
     let unmounted_all: Vec<String> = built
         .mount_points
         .iter()
@@ -508,8 +522,14 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
         tally(total - unmounted.len(), total),
         if unmounted.is_empty() {
             String::new()
-        } else {
+        } else if foreign.is_empty() {
             format!("not mounted: {}", unmounted.join(", "))
+        } else {
+            format!(
+                "not mounted: {}; {}, which is no target",
+                unmounted.join(", "),
+                foreign.join(", ")
+            )
         },
     ));
     let tree_up = total > 0 && unmounted.is_empty();
@@ -645,6 +665,11 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
             if kind_at(sys, fam, &node).as_deref() != ty {
                 unsigned.push(node);
             }
+            return;
+        }
+        // NTFS and exFAT: the format stage leaves them empty (BackOtter
+        // makes neither), so they carry no UUID after it (audit r2stacks-2).
+        if matches!(ty, Some("ntfs" | "exfat")) {
             return;
         }
         if illumos && ty == Some("zfs_member") {
@@ -2717,6 +2742,116 @@ mod tests {
         t.file("/proc/self/mountinfo", "37 36 253:17 / /mnt/bko-target/boot rw,relatime - ext4 /dev/vdb1 rw\n");
         assert_eq!(resume(&s), r#"{"go_on":true,"why":[],"stages":["close"]}"#);
         assert_eq!(doc_of(&l, &a, &s).1.get_str("next"), Some("close"));
+    }
+
+    /// NTFS and exFAT: the format stage leaves them empty (BackOtter makes
+    /// neither), so close's row doesn't want their UUID there: a dual-boot
+    /// restore that went through every stage reads closed, not "not made"
+    /// (audit r2stacks-2; the VM's restore booted and still ended exit 1).
+    #[test]
+    fn close_wants_no_uuid_on_a_partition_format_leaves_empty() {
+        let t = rescue_j("status-close-ntfs", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let l = sample::bios_mbr()
+            .replacen(
+                r#""content": {"type": "swap", "usage": "other", "uuid": "5e5e5e5e-0000-4000-8000-000000000002", "label": null, "page_size": 4096}"#,
+                r#""content": {"type": "ntfs", "usage": "filesystem", "uuid": "0123456789ABCDEF", "label": "winc"}"#,
+                1,
+            )
+            .replacen(
+                r#",
+      {"spec": "UUID=5e5e5e5e-0000-4000-8000-000000000002", "file": "none", "type": "swap", "options": "sw", "freq": 0, "passno": 0, "resolves_to": "vda2"}"#,
+                "",
+                1,
+            );
+        assert!(l.contains(r#""type": "ntfs""#) && !l.contains(r#""type": "swap""#));
+        record(&t, &l, &s);
+        formatted(&t);
+        // Left empty: the partition stage zeroed its ends.
+        t.file("/dev/vdb2", vec![0u8; 65536]);
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let close = || {
+            rows(&lay, &opts_j(&["--map", "vda=vdb"]), &s)
+                .0
+                .into_iter()
+                .find(|r| r.0 == Stage::Close)
+                .unwrap()
+        };
+        let r = close();
+        assert_eq!((r.1, r.2.as_str()), (State::Done, ""), "{r:?}");
+        // The ext4 not made is still seen.
+        t.file("/dev/vdb1", vec![0u8; 65536]);
+        let r = close();
+        assert_eq!((r.1, r.2.as_str()), (State::NotDone, "not made: /dev/vdb1"), "{r:?}");
+    }
+
+    /// The mount row reads the tree's mount points as mounted only from
+    /// the targets: another disk's tree there (an earlier restore's, left
+    /// mounted by --through restore) isn't the stage done for them, or
+    /// --through would skip it and restore and boot into that disk's (audit
+    /// exec-2).  What nothing here can name is taken as before.
+    #[test]
+    fn another_disks_tree_is_not_the_targets_mounted() {
+        let t = rescue_j("status-other-disks-tree", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let l = sample::bios_mbr();
+        record(&t, &l, &s);
+        formatted(&t);
+        mounted(&t);
+        // The partitions in sysfs, as the kernel lists them; vdc another
+        // disk with the same layout's table.
+        let part = |disk: &str, n: u32, devno: &str| {
+            let b = format!("/sys/block/{disk}/{disk}{n}");
+            t.file(&format!("{b}/dev"), format!("{devno}\n"))
+                .file(&format!("{b}/partition"), format!("{n}\n"))
+                .file(&format!("{b}/start"), "2048\n")
+                .file(&format!("{b}/size"), "2048\n")
+                .dir(&format!("{b}/holders"));
+        };
+        part("vdb", 1, "253:17");
+        part("vdb", 3, "253:19");
+        t.disk("vdc", "253:32", &source_mbr(), 512)
+            .file("/sys/block/vdc/size", "33554432\n");
+        part("vdc", 1, "253:33");
+        part("vdc", 3, "253:35");
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let mount = || {
+            rows(&lay, &opts_j(&["--map", "vda=vdb"]), &s)
+                .0
+                .into_iter()
+                .find(|r| r.0 == Stage::Mount)
+                .unwrap()
+        };
+        let vdb = "36 35 253:19 / /mnt/bko-target rw,relatime - btrfs /dev/vdb3 rw\n37 36 253:17 / /mnt/bko-target/boot rw,relatime - ext4 /dev/vdb1 rw\n";
+        let vdc = "40 35 253:35 / /mnt/bko-target rw,relatime - btrfs /dev/vdc3 rw\n41 40 253:33 / /mnt/bko-target/boot rw,relatime - ext4 /dev/vdc1 rw\n";
+        // The target's own tree: done, as before.
+        assert_eq!(mount().1, State::Done, "{:?}", mount());
+        // vdc's: not done, and said whose it is.
+        t.file("/proc/self/mountinfo", vdc);
+        let r = mount();
+        assert_eq!(r.1, State::NotDone, "{r:?}");
+        assert!(
+            r.2.contains("/mnt/bko-target is vdc's, /mnt/bko-target/boot is vdc's, which is no target"),
+            "{r:?}"
+        );
+        // The target's mounted over vdc's (the mount stage's): done.
+        t.file("/proc/self/mountinfo", format!("{vdc}{}", vdb.replace("36 35", "42 40").replace("37 36", "43 42")));
+        assert_eq!(mount().1, State::Done, "{:?}", mount());
+        // Nothing here names it (a device that is gone, an anonymous one):
+        // taken as the run's own, as before.
+        t.file(
+            "/proc/self/mountinfo",
+            "36 35 0:45 / /mnt/bko-target rw,relatime - btrfs /dev/vdx3 rw\n37 36 0:46 / /mnt/bko-target/boot rw,relatime - ext4 /dev/vdx1 rw\n",
+        );
+        assert_eq!(mount().1, State::Done, "{:?}", mount());
+        // Close reads the same: vdc's tree left there isn't the run's open.
+        t.file("/proc/self/mountinfo", vdc);
+        let close = rows(&lay, &opts_j(&["--map", "vda=vdb"]), &s)
+            .0
+            .into_iter()
+            .find(|r| r.0 == Stage::Close)
+            .unwrap();
+        assert_ne!(close.2, "still open", "{close:?}");
     }
 
     // ---- restore fidelity: what a mutation run found no test held ----------

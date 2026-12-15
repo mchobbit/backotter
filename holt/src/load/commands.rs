@@ -5858,7 +5858,8 @@ impl Builder<'_> {
             {
                 continue;
             }
-            let o = s(e, "options").unwrap_or_default();
+            // fstab's \040 decoded, as libmount does (audit records-2).
+            let o = crate::mounts::unescape(&s(e, "options").unwrap_or_default());
             names.extend(
                 o.split(',')
                     .filter_map(|x| x.strip_prefix("subvol="))
@@ -6323,7 +6324,8 @@ impl Builder<'_> {
                 let Some(target) = s(e, "file").filter(|f| f.starts_with('/')) else {
                     continue;
                 };
-                let o = s(e, "options").unwrap_or_default();
+                // fstab's \040 decoded, as libmount does (audit records-2).
+                let o = crate::mounts::unescape(&s(e, "options").unwrap_or_default());
                 let opt = |k: &str| {
                     o.split(',')
                         .find_map(|x| x.strip_prefix(k).map(str::to_string))
@@ -6783,7 +6785,7 @@ impl Builder<'_> {
         }) {
             return None;
         }
-        let opts = s(e, "options").unwrap_or_default();
+        let opts = crate::mounts::unescape(&s(e, "options").unwrap_or_default());
         let subvol = opts.split(',').find_map(|o| o.strip_prefix("subvol="));
         let root = match subvol {
             Some(v) => format!("/{}", v.trim_start_matches('/')),
@@ -6802,6 +6804,35 @@ impl Builder<'_> {
             // The last one mounted there is the one seen.
             .rfind(|m| s(m, "root").as_deref() == Some(root.as_str()))
             .and_then(|m| s(m, "device"))
+    }
+
+    /// SRC's filesystem type when the format stage leaves it empty
+    /// (`format`'s ntfs and exfat arm: BackOtter makes neither).
+    fn left_empty(&self, src: &str) -> Option<String> {
+        self.layout
+            .content(src)
+            .and_then(|c| s(c, "type"))
+            .filter(|t| matches!(t.as_str(), "ntfs" | "exfat"))
+    }
+
+    /// The mount stage's note for fstab line E (at FILE, of type TY) on
+    /// SRC, whose FS `left_empty` gives: not mounted, what the backup has
+    /// under FILE goes into the filesystem below; a WARNING when the line
+    /// would make the restored system's boot wait for it.
+    fn left_empty_note(&mut self, e: &Value, file: &str, ty: &str, src: &str, fs: &str) {
+        let opts = s(e, "options").unwrap_or_default();
+        let waits = !opts
+            .split(',')
+            .any(|o| matches!(o, "nofail" | "noauto" | "x-systemd.automount"));
+        let mut n = format!(
+            "fstab's {file} ({ty}) is on {src}, whose {fs} the format stage leaves empty: not mounted for the restore, so what the backup has under {file} is restored into the filesystem below, under that directory, and takes its space"
+        );
+        if waits {
+            n = format!(
+                "WARNING: {n}; the line has no nofail, so the restored system's boot can wait for that {fs} and stop (systemd's emergency mode) until the partition is formatted or the line gets nofail"
+            );
+        }
+        self.notes.push(n);
     }
 
     fn mount(&mut self) -> Vec<Cmd> {
@@ -6910,6 +6941,13 @@ impl Builder<'_> {
                     .push(format!("fstab's {file} is on {src}, which isn't restored"));
                 continue;
             };
+            // NTFS and exFAT: format leaves the partition empty, so there is
+            // nothing to mount, and a mount of it would fail after the
+            // disks were written, before the restore (audit r2stacks-2).
+            if let Some(fs) = self.left_empty(&src) {
+                self.left_empty_note(e, &file, &ty, &src, &fs);
+                continue;
+            }
             // A raw partition (crate::rawpart) has no filesystem until the
             // restore stage writes its image, and is written unmounted.
             if self.is_raw_volume(&src) && !self.is_raw_partition(&src) {
@@ -6935,7 +6973,14 @@ impl Builder<'_> {
                     s(e, "spec").unwrap_or_default()
                 ));
             }
-            let mut opts = mount_options(&s(e, "options").unwrap_or_default());
+            // The options as libmount gives them to the kernel on the
+            // source: fstab(5)'s octal escapes decoded (`subvol=@VirtualBox\040VMs`
+            // is the subvolume `@VirtualBox VMs`); `mount -o` on a command
+            // line decodes nothing (audit records-2).  The dump keeps
+            // fstab's spelling, which --reformat writes back.
+            let mut opts = mount_options(&crate::mounts::unescape(
+                &s(e, "options").unwrap_or_default(),
+            ));
             // A transactional-update root names no subvolume: the default,
             // which during a pending update isn't the slot the backup's /
             // holds (load/transactional.rs).

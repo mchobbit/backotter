@@ -171,7 +171,10 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   Slackware 15 (and -current, by its VERSION_CODENAME, at VERSION_ID 15.0 or
   16.0 and on x86_64 only; any other development tree refused,
   docs/design/slackware.md), Qubes OS 4.3 (dom0, `src/qubes.rs`; 4.2 and
-  older refused), Ubuntu Core 24 (`src/snapcore.rs`), Tiny Hat 1 (1.0.7
+  older refused),
+  openmamba (rolling, any snapshot: its Calamares install, LUKS1 root with
+  /boot, btrfs @ subvolumes and snapper, host-only dracut; docs/design/openmamba.md),
+  Ubuntu Core 24 (`src/snapcore.rs`), Tiny Hat 1 (1.0.7
   and later, x86_64, and the 32-bit i686 image offline only, restored from
   the 64-bit rescue image: a written image whose backup is its three partitions,
   TINYHAT, the ESP and THDATA, `src/tinyhat.rs`; live, or offline by `dump

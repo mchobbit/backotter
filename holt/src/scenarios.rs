@@ -25,6 +25,7 @@ mod gnomeos;
 mod kaos;
 mod mageia;
 mod openindiana;
+mod openmamba;
 mod pclinuxos;
 mod peppermint;
 mod puppy;

@@ -313,6 +313,14 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // (crate::qubes).  VERSION_ID="4.3": by the major here, and 4.2 or older
     // refused by its minor in check_supported (docs/design/qubes.md).
     ("qubes", "4", "Qubes OS 4.3"),
+    // openmamba (an independent RPM distribution, dnf5, rpmdb in
+    // /var/lib/rpm; no ID_LIKE): Calamares's install, a LUKS1 root holding
+    // /boot (GRUB cryptodisk, its plain grub-* names, no shim) with
+    // btrfs's @ subvolumes and snapper, host-only dracut
+    // (docs/design/openmamba.md).  Rolling: VERSION_ID is the snapshot's
+    // month (2026.11), so "*".  Load remakes its initramfs with dracut -H
+    // (OPENMAMBA_DRACUT_EACH_KERNEL), as its kernel package does.
+    ("openmamba", "*", "openmamba"),
     // Arch-based, rolling.
     ("omarchy", "*", "Omarchy"),
     // KaOS (its own repositories, not Arch's; dinit, dracut without its
@@ -705,6 +713,7 @@ pub(crate) mod tests {
         assert!(supported("mageia", "10"));
         assert!(supported("pclinuxos", "2026"));
         assert!(supported("qubes", "4.3"));
+        assert!(supported("openmamba", "2026.11"));
         assert!(supported("omarchy", "3.1"));
         assert!(supported("kaos", "2026.11"));
         assert!(supported("endeavouros", ""));
@@ -880,6 +889,29 @@ pub(crate) mod tests {
         assert!(supported_names().contains("Omarchy, KaOS, EndeavourOS"));
         // Not by its likeness.
         assert!(check_supported(Some(&parse("ID=kaos-ish\nID_LIKE=kaos\n"))).is_err());
+    }
+
+    /// openmamba's /usr/lib/os-release (/etc/os-release links to it), as
+    /// `openmamba-livecd-en-snapshot-20261210.x86_64.iso`'s squashfs has it
+    /// (read 2026-12-15): `VERSION_ID` the snapshot's month, no `ID_LIKE`
+    /// (docs/design/openmamba.md).
+    pub(crate) const OPENMAMBA: &str = "NAME=openmamba\nVERSION=\"2026.11 (rolling)\"\nID=openmamba\nVERSION_ID=\"2026.11\"\nPRETTY_NAME=\"openmamba Linux 2026.11 for x86_64 (rolling)\"\nANSI_COLOR=\"0;32\"\nCPE_NAME=\"cpe:/o:openmamba:openmamba:2026.11\"\nHOME_URL=\"https://openmamba.org/\"\nBUG_REPORT_URL=\"https://forum.openmamba.org/\"\nOPENMAMBA_MILESTONE=\"rolling\"\nOPENMAMBA_CODENAME=\"rolling\"\nOPENMAMBA_FORUM_URL=\"https://forum.openmamba.org/\"\nOPENMAMBA_GIT_URL=\"https://git.openmamba.org/openmamba\"\n";
+
+    #[test]
+    fn openmamba() {
+        let o = parse(OPENMAMBA);
+        assert_eq!(o.get("ID"), Some("openmamba"));
+        assert_eq!(o.get("VERSION_ID"), Some("2026.11"));
+        assert_eq!(o.get("ID_LIKE"), None);
+        assert_eq!(o.get("OPENMAMBA_MILESTONE"), Some("rolling"));
+        assert!(check_supported(Some(&o)).is_ok());
+        // Rolling: every snapshot's VERSION_ID, and none.
+        for v in ["2026.11", "2026.12", "2027.01", ""] {
+            assert!(supported("openmamba", v), "{v}");
+        }
+        assert!(supported_names().contains("Qubes OS 4.3, openmamba, Omarchy"));
+        // Not by its likeness.
+        assert!(check_supported(Some(&parse("ID=openmamba-ish\nID_LIKE=openmamba\nVERSION_ID=2026.11\n"))).is_err());
     }
 
     /// Peppermint OS's Devuan edition, /usr/lib/os-release as

@@ -1374,6 +1374,54 @@ pub(crate) const DRACUT_EACH_KERNEL_TAB: &str = concat!(
     "[ \"$s\" -eq 0 ] || exit \"$s\"; n=$((n + 1)); done; [ \"$n\" -gt 0 ]"
 );
 
+/// openmamba's (docs/design/openmamba.md, "Kernel and initramfs"):
+/// `DRACUT_EACH_KERNEL` with `--hostonly` (dracut's -H) on its dracut.
+/// openmamba's dracut (113) has no host-only default (no configuration
+/// file sets `hostonly`: the subdirectories of
+/// /usr/lib/dracut/dracut.conf.d it ships aren't read), and every image the
+/// system makes is host-only by its command line: the installer's
+/// (Calamares's dracut module, `dracut -f -H`) and each kernel package's
+/// %posttrans (`dracut -H -f -q /boot/initramfs-K.img K`).  Without it the
+/// boot stage would make a generic image, every module and firmware in it,
+/// which GRUB then reads through the LUKS1 root at every boot.  The image
+/// goes where those put it, /boot/initramfs-K.img (dracut's own choice,
+/// with /boot/vmlinuz-K there), and keeps the restored image's modules and
+/// resume, as `DRACUT_EACH_KERNEL`'s do.  Only the option differs (a unit
+/// test holds it to that).
+pub(crate) const OPENMAMBA_DRACUT_EACH_KERNEL: &str = concat!(
+    "n=0; for k in /lib/modules/*; do [ -d \"$k/kernel\" ] || continue; ",
+    dracut_keep_read!(
+        "-k \"${k##*/}\"",
+        "-k \"${k##*/}\" -f etc/cmdline.d/95resume.conf"
+    ),
+    "dracut --force --hostonly --kver \"${k##*/}\" ",
+    dracut_keep_args!(),
+    "; ",
+    dracut_keep_done!(),
+    "[ \"$s\" -eq 0 ] || exit \"$s\"; n=$((n + 1)); done; [ \"$n\" -gt 0 ]"
+);
+
+/// `OPENMAMBA_DRACUT_EACH_KERNEL` for a source with a crypttab (its
+/// "Encrypt system" install): `DRACUT_EACH_KERNEL_TAB` with `--hostonly`
+/// on each of its dracut runs.
+pub(crate) const OPENMAMBA_DRACUT_EACH_KERNEL_TAB: &str = concat!(
+    dracut_tab_fns!(),
+    "n=0; for k in /lib/modules/*; do [ -d \"$k/kernel\" ] || continue; ",
+    dracut_keep_read!(
+        "-k \"${k##*/}\"",
+        "-k \"${k##*/}\" -f etc/cmdline.d/95resume.conf"
+    ),
+    dracut_tab_read!("-k \"${k##*/}\" -f etc/crypttab"),
+    dracut_keep_tab!(
+        "--hostonly --kver \"${k##*/}\" ",
+        "",
+        "-k \"${k##*/}\" -f etc/crypttab"
+    ),
+    dracut_keep_done!(),
+    dracut_tab_warn!("of kernel ${k##*/}"),
+    "[ \"$s\" -eq 0 ] || exit \"$s\"; n=$((n + 1)); done; [ \"$n\" -gt 0 ]"
+);
+
 /// `DRACUT_ONE_IMAGE`'s script, with PRE before what it reads and POST
 /// after dracut (`s` its status), before its exit.  With `tab`, for a source
 /// with a crypttab: the crypttab lines kept too (`dracut_keep_tab`!), so PRE
@@ -9695,6 +9743,15 @@ impl Builder<'_> {
                     if self.layout.str_at(&["os", "id"]) == Some("kaos") =>
                 {
                     Cmd::new(&["chroot", t, "sh", "-c", KAOS_DRACUT])
+                }
+                // openmamba: host-only, as its installer and kernel package
+                // run dracut (OPENMAMBA_DRACUT_EACH_KERNEL).
+                Some("dracut") if self.layout.str_at(&["os", "id"]) == Some("openmamba") => {
+                    if self.has_crypttab() {
+                        Cmd::new(&["chroot", t, "sh", "-c", OPENMAMBA_DRACUT_EACH_KERNEL_TAB]).warns()
+                    } else {
+                        Cmd::new(&["chroot", t, "sh", "-c", OPENMAMBA_DRACUT_EACH_KERNEL])
+                    }
                 }
                 Some("mkinitcpio") => Cmd::new(&["chroot", t, "mkinitcpio", "-P"]),
                 // EndeavourOS with GRUB (eos-dracut) and Garuda

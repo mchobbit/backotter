@@ -2916,6 +2916,42 @@ impl Builder<'_> {
             || matches!(self.layout.str_at(&["os", "id"]), Some("openmamba" | "mocaccinoos"))
     }
 
+    /// The plan's note for the root's container on a system
+    /// `dracut_key_restored` approves (openmamba, `MocaccinoOS`) whose
+    /// dracut dump has no `boot.initramfs.dracut_key` (made by a build
+    /// before the field, or whose dump found no key file in
+    /// `install_items`): `encrypt_hook_key` then has nothing to go by, and
+    /// load makes the new passphrase's keyslot alone.  For the container
+    /// NAME (opened as `open_as`, its LUKS UUID `uuid`) when crypttab gives it
+    /// no key file (the caller's test), it's under / (`reaches`: the
+    /// installer's luksbootkeyfile keys the root's container only), and
+    /// the source's header had two keyslots or more no token holds
+    /// (`source_open_keyslots`): the other may have been the installer's
+    /// `/crypto_keyfile.bin`.  None elsewhere, and wherever the dump has the
+    /// field (`encrypt_hook_key` adds the keyslot or says why not).
+    fn dracut_key_unrecorded_note(&self, name: &str, open_as: &str, uuid: Option<&str>) -> Option<String> {
+        if !self.hook_by_dracut()
+            || !self.dracut_key_restored()
+            || self.layout.v.at(&["boot", "initramfs", "dracut_key"]).is_some()
+        {
+            return None;
+        }
+        let root = self
+            .layout
+            .arr(&["storage", "mounts"])
+            .iter()
+            .find(|m| m.get("target").and_then(Value::as_str) == Some("/"))
+            .and_then(|m| s(m, "device"))?;
+        if !self.reaches(root, name) {
+            return None;
+        }
+        let n = self.source_open_keyslots(name).filter(|n| *n >= 2)?;
+        let dev = uuid.map_or_else(|| "DEVICE".to_string(), |u| format!("/dev/disk/by-uuid/{u}"));
+        Some(format!(
+            "{open_as}: the source's LUKS header had {n} keyslots, and the dump recorded no key file for them (no boot.initramfs.dracut_key: a dump from an older bko-holt, or none found in dracut's install_items), so load makes only the new passphrase's: a key file the source opened it with, such as the installer's /crypto_keyfile.bin, opens nothing until its keyslot is added again (on the restored system: cryptsetup luksAddKey {dev} /crypto_keyfile.bin)"
+        ))
+    }
+
     /// The keyslots of the source's LUKS header under the container NAME
     /// that a passphrase or key file opens: LUKS1's active ones, LUKS2's
     /// that no token holds (systemd-tpm2's, -fido2's, -recovery's are
@@ -3554,6 +3590,14 @@ impl Builder<'_> {
         } else {
             None
         };
+        // A dracut dump with no record of its key file, on the systems
+        // that would get its keyslot back (`dracut_key_unrecorded_note`).
+        if tab_key.is_none() && !keyctl && hook_key.is_none() {
+            let uuid = s(&c, "uuid");
+            if let Some(n) = self.dracut_key_unrecorded_note(&name, &open_as, uuid.as_deref()) {
+                self.notes.push(n);
+            }
+        }
         let unlock = match &tab_key {
             None => "passphrase",
             Some(_) if keyctl => "passphrase",

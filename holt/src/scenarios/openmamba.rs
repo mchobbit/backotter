@@ -563,8 +563,9 @@ fn openmamba_key_file_slot_with_key_file() {
 /// (no `opens`: made before the field, or without root), or there was no
 /// key file (no `opens` either); each gets a note and the passphrase
 /// alone, whatever the header's keyslot count (2 in each).  Nor where it isn't dracut's
-/// (mkinitcpio, initramfs-tools: no `encrypt_key`, no hook key, no note),
-/// or the dump has no `dracut_key` (an older one: as before, nothing).
+/// (mkinitcpio, initramfs-tools: no `encrypt_key`, no hook key, no note);
+/// a dump with no `dracut_key` (an older one) gets no keyslot either, and
+/// a note (`openmamba_key_file_unrecorded_note`).
 #[test]
 fn openmamba_key_file_slot_only_on_evidence() {
     let m = mapper();
@@ -605,7 +606,7 @@ fn openmamba_key_file_slot_only_on_evidence() {
     assert_eq!(v.at(&["boot", "initramfs", "dracut_key", "present"]), Some(&Value::Bool(false)));
     let (_, b) = plan_of(v);
     assert_eq!(note(&b), format!("{m}: dracut's install_items names /crypto_keyfile.bin, but there was no such file when the dump was made: no keyslot of it is added"));
-    // Not dracut's, or no field: nothing, no note.
+    // Not dracut's: nothing, no note.
     let (v, _) = openmamba_plan();
     for g in ["mkinitcpio", "initramfs-tools"] {
         let mut other = v.clone();
@@ -614,19 +615,82 @@ fn openmamba_key_file_slot_only_on_evidence() {
         assert!(b.problems.is_empty(), "{g}: {:?}", b.problems);
         assert_eq!(key_file_slots(&b), (Vec::new(), Vec::new()), "{g}");
     }
-    let mut old = v;
-    if let Some(Value::Obj(x)) = old.at_mut(&["boot", "initramfs"]) {
+    // No field: no keyslot, and the note on the source's two keyslots.
+    let (_, b) = plan_of(without_dracut_key(v));
+    assert_eq!(note(&b), unrecorded_note());
+}
+
+/// The dump V without `boot.initramfs.dracut_key`, as a build before the
+/// field made it.
+fn without_dracut_key(mut v: Value) -> Value {
+    if let Some(Value::Obj(x)) = v.at_mut(&["boot", "initramfs"]) {
         x.retain(|(k, _)| k != "dracut_key");
     }
-    let (_, b) = plan_of(old);
+    assert!(v.at(&["boot", "initramfs", "dracut_key"]).is_none());
+    v
+}
+
+/// `Builder::dracut_key_unrecorded_note`'s words for the root's container.
+fn unrecorded_note() -> String {
+    format!(
+        "{}: the source's LUKS header had 2 keyslots, and the dump recorded no key file for them (no boot.initramfs.dracut_key: a dump from an older bko-holt, or none found in dracut's install_items), so load makes only the new passphrase's: a key file the source opened it with, such as the installer's /crypto_keyfile.bin, opens nothing until its keyslot is added again (on the restored system: cryptsetup luksAddKey /dev/disk/by-uuid/{LUKS} /crypto_keyfile.bin)",
+        mapper()
+    )
+}
+
+/// A dump without `dracut_key` (an older build's, or one whose dump found
+/// no key file in `install_items`): no keyslot of the key file, the
+/// passphrase's alone, and a note that the source's header had two, on
+/// openmamba (`dracut_key_restored`'s set; its other member, `MocaccinoOS`,
+/// is os/mocaccino's, and load refuses it on this branch).  No note
+/// under another ID, where the header had one keyslot, where crypttab
+/// names a key file, or for a container not under / (a second container
+/// beside the root's, its header with two keyslots too).
+#[test]
+fn openmamba_key_file_unrecorded_note() {
+    let (v, _) = openmamba_plan();
+    let old = without_dracut_key(v);
+    let plan = |v: Value| {
+        let (_, b) = plan_of(v);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let asm = plan_text_of(b.stage(Stage::Assemble));
+        assert!(!asm.contains("luksAddKey") && !asm.contains(" --key-file="), "{asm}");
+        assert!(key_file_slots(&b).0.is_empty(), "{asm}");
+        b
+    };
+    let notes = |b: &Built| -> Vec<String> { b.notes.iter().filter(|n| n.contains("keyslot")).cloned().collect() };
+    assert_eq!(notes(&plan(old.clone())), [unrecorded_note()]);
+    let mut fedora = old.clone();
+    super::set_at(&mut fedora, &["os", "id"], Value::from("fedora"));
+    super::set_at(&mut fedora, &["os", "version_id"], Value::from("44"));
+    assert_eq!(notes(&plan(fedora)), Vec::<String>::new());
+    let mut one = old.clone();
+    *one.at_mut(&["storage", "disks", "0", "partitions", "1", "content", "keyslots_active"]).unwrap() = Value::from(1u64);
+    assert_eq!(notes(&plan(one)), Vec::<String>::new());
+    // crypttab's key file: crypttab's keyslot (`restored_key_files`), no note.
+    let mut tab = old.clone();
+    *tab.at_mut(&["storage", "crypttab", "0", "key_file"]).unwrap() = Value::from("/crypto_keyfile.bin");
+    let (_, b) = plan_of(tab);
+    assert!(!b.notes.iter().any(|n| n.contains("dracut_key")), "{:?}", b.notes);
+    // Not for a container not under /: the root's own note only, none
+    // naming the other.
+    let t = openmamba();
+    let dm = second_container(&t);
+    let (v, b) = plan_to(without_dracut_key(run(&t, true, openmamba_runner(&t))), &[("nvme0n1", "nvme1n1"), ("sda", "sdb")]);
+    let sda = arr(&v, &["storage", "disks"]).iter().find(|x| s(x, &["name"]) == "sda").unwrap().clone();
+    assert_eq!(u(&sda, &["partitions", "0", "content", "keyslots_active"]), 2);
     assert!(b.problems.is_empty(), "{:?}", b.problems);
-    assert_eq!(key_file_slots(&b), (Vec::new(), Vec::new()));
+    assert_eq!(notes(&b), [unrecorded_note()]);
+    assert!(!b.notes.iter().any(|n| n.contains(&dm)), "{:?}", b.notes);
+    assert!(key_file_slots(&b).0.is_empty());
 }
 
 /// The keyslot is openmamba's (and `MocaccinoOS`'s) alone, by os.id
 /// (`Builder::dracut_key_restored`): the same dump, its `dracut_key`
 /// and `opens` the same, under another ID gets no keyslot and no note,
-/// the plan it had before the field.
+/// the plan it had before the field: the whole plan (every stage's steps,
+/// the open stage's, the notes, problems and keys) the same as for that
+/// dump without `dracut_key`.
 #[test]
 fn openmamba_key_file_slot_only_for_openmamba() {
     let (v, b) = openmamba_plan();
@@ -635,11 +699,15 @@ fn openmamba_key_file_slot_only_for_openmamba() {
     super::set_at(&mut other, &["os", "id"], Value::from("fedora"));
     super::set_at(&mut other, &["os", "version_id"], Value::from("44"));
     assert!(other.at(&["boot", "initramfs", "dracut_key", "opens"]).is_some());
-    let (_, b) = plan_of(other);
+    let (_, b) = plan_of(other.clone());
     assert!(b.problems.is_empty(), "{:?}", b.problems);
     assert_eq!(key_file_slots(&b), (Vec::new(), Vec::new()));
     let asm = plan_text_of(b.stage(Stage::Assemble));
     assert!(!asm.contains(&format!("of={RUN_DIR}/keys/{} ", mapper())) && !asm.contains(" --key-file="), "{asm}");
+    let (_, a) = plan_of(without_dracut_key(other));
+    assert_eq!(super::plan_text(&a), super::plan_text(&b));
+    assert_eq!((&a.stages, &a.open, &a.keys), (&b.stages, &b.open, &b.keys));
+    assert_eq!((&a.notes, &a.problems, &a.codes, &a.note_codes), (&b.notes, &b.problems, &b.codes, &b.note_codes));
 }
 
 /// A second LUKS1 container beside the root's, on another disk (sda1,
@@ -650,9 +718,45 @@ fn openmamba_key_file_slot_only_for_openmamba() {
 /// the key file's keyslot back.
 #[test]
 fn openmamba_key_file_slot_only_for_the_root() {
-    const DATA: &str = "3a3bdada-1c2d-4e3f-8a9b-0c1d2e3f4a5b";
-    const DATA_PARTUUID: &str = "3a3ba0ba-0000-4000-8000-0000000000d1";
     let t = openmamba();
+    let dm = second_container(&t);
+    let (v, b) = plan_to(run(&t, true, openmamba_runner(&t)), &[("nvme0n1", "nvme1n1"), ("sda", "sdb")]);
+    // Both containers read back, each with two keyslots, neither with a
+    // crypttab key file; both made again, each asking for a passphrase.
+    let c = |d: &str| {
+        arr(&v, &["storage", "disks"])
+            .iter()
+            .find(|x| s(x, &["name"]) == d)
+            .map(|x| arr(x, &["partitions"]).last().unwrap().get("content").unwrap().clone())
+            .unwrap()
+    };
+    assert_eq!((s(&c("sda"), &["uuid"]), u(&c("sda"), &["keyslots_active"])), (DATA, 2));
+    assert_eq!((s(&c("nvme0n1"), &["uuid"]), u(&c("nvme0n1"), &["keyslots_active"])), (LUKS, 2));
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let mut keys: Vec<(String, &str)> = b.keys.iter().map(|k| (k.names[0].clone(), k.unlock)).collect();
+    keys.sort();
+    let mut want = vec![(mapper(), "passphrase"), (dm.clone(), "passphrase")];
+    want.sort();
+    assert_eq!(keys, want);
+    assert_eq!(v.at(&["boot", "initramfs", "dracut_key", "opens"]).map(Value::compact), Some(format!(r#"{{"{LUKS}":true}}"#)));
+    // The key file's keyslot: the root's container's (nvme1n1p2), once in
+    // each of its two steps; none for luks-DATA (sdb1), and no note.
+    let (adds, notes) = key_file_slots(&b);
+    assert_eq!(adds.len(), 2, "{adds:?}");
+    assert!(adds.iter().all(|c| c.contains("/dev/nvme1n1p2") && !c.contains("sdb")), "{adds:?}");
+    assert!(notes.is_empty(), "{:?}", b.notes);
+    assert!(!b.notes.iter().any(|n| n.contains(&dm) || n.contains(DATA)), "{:?}", b.notes);
+}
+
+/// The second container's LUKS UUID and its partition's (`second_container`).
+const DATA: &str = "3a3bdada-1c2d-4e3f-8a9b-0c1d2e3f4a5b";
+const DATA_PARTUUID: &str = "3a3ba0ba-0000-4000-8000-0000000000d1";
+
+/// `openmamba_key_file_slot_only_for_the_root`'s second container, added
+/// to T: a LUKS1 container on sda1 (two keyslots, mapped `luks-DATA`),
+/// ext4 at /data, crypttab with no key file, no `rd.luks.uuid=` naming it.
+/// Its dm name.
+fn second_container(t: &Tree) -> String {
     let dm = format!("luks-{DATA}");
     let mut img = vec![0u8; 32 * MIB];
     write_gpt(
@@ -682,30 +786,5 @@ fn openmamba_key_file_slot_only_for_the_root() {
         .file("/proc/self/mountinfo", mi)
         .file("/etc/crypttab", tab)
         .file("/etc/fstab", fstab);
-    let (v, b) = plan_to(run(&t, true, openmamba_runner(&t)), &[("nvme0n1", "nvme1n1"), ("sda", "sdb")]);
-    // Both containers read back, each with two keyslots, neither with a
-    // crypttab key file; both made again, each asking for a passphrase.
-    let c = |d: &str| {
-        arr(&v, &["storage", "disks"])
-            .iter()
-            .find(|x| s(x, &["name"]) == d)
-            .map(|x| arr(x, &["partitions"]).last().unwrap().get("content").unwrap().clone())
-            .unwrap()
-    };
-    assert_eq!((s(&c("sda"), &["uuid"]), u(&c("sda"), &["keyslots_active"])), (DATA, 2));
-    assert_eq!((s(&c("nvme0n1"), &["uuid"]), u(&c("nvme0n1"), &["keyslots_active"])), (LUKS, 2));
-    assert!(b.problems.is_empty(), "{:?}", b.problems);
-    let mut keys: Vec<(String, &str)> = b.keys.iter().map(|k| (k.names[0].clone(), k.unlock)).collect();
-    keys.sort();
-    let mut want = vec![(mapper(), "passphrase"), (dm.clone(), "passphrase")];
-    want.sort();
-    assert_eq!(keys, want);
-    assert_eq!(v.at(&["boot", "initramfs", "dracut_key", "opens"]).map(Value::compact), Some(format!(r#"{{"{LUKS}":true}}"#)));
-    // The key file's keyslot: the root's container's (nvme1n1p2), once in
-    // each of its two steps; none for luks-DATA (sdb1), and no note.
-    let (adds, notes) = key_file_slots(&b);
-    assert_eq!(adds.len(), 2, "{adds:?}");
-    assert!(adds.iter().all(|c| c.contains("/dev/nvme1n1p2") && !c.contains("sdb")), "{adds:?}");
-    assert!(notes.is_empty(), "{:?}", b.notes);
-    assert!(!b.notes.iter().any(|n| n.contains(&dm) || n.contains(DATA)), "{:?}", b.notes);
+    dm
 }

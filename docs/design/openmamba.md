@@ -249,6 +249,15 @@ after the review fixes 1864 passed, 0 failed (the same, on cinqcent).
     key file's slot takes cryptsetup's LUKS1 defaults (PBKDF2 with the
     header's hash, iterations for 2 s), as luksbootkeyfile's own
     `luksAddKey` made it.
+  - A dump without the field (an older build's, or one whose dump found no
+    key file in `install_items`): no keyslot, and on the gated systems a
+    note when the root's container (`reaches`, crypttab naming no key file)
+    had two keyslots or more (`source_open_keyslots`): the source had N,
+    the dump recorded no key file, load makes the passphrase's alone, and
+    /crypto_keyfile.bin opens nothing until `cryptsetup luksAddKey
+    /dev/disk/by-uuid/U /crypto_keyfile.bin` (`Builder::dracut_key_unrecorded_note`,
+    a function and call of this branch's own, so os/mocaccino's code stays
+    as it is).
   - Boot is unchanged: two prompts, GRUB's and the initramfs's (crypttab
     names no key, so the initramfs's copy of the file opens nothing by
     itself, on the source too). The restored /crypto_keyfile.bin opens the
@@ -259,10 +268,12 @@ after the review fixes 1864 passed, 0 failed (the same, on cinqcent).
     key-file step before dracut, the temporary key removed, no note),
     `openmamba_key_file_slot_with_key_file`, `_only_on_evidence` (opens
     false, no `opens`, no file: a note each and no keyslot; mkinitcpio,
-    initramfs-tools, a dump without the field: nothing),
+    initramfs-tools: nothing; a dump without the field: the note),
+    `openmamba_key_file_unrecorded_note` (that note; none as Fedora, with one
+    keyslot, with crypttab's key file, or for a second container),
     `_only_for_the_root` (a second LUKS1 container no `rd.luks.uuid=`
     names: none for it) and `_only_for_openmamba` (the same dump as
-    Fedora: nothing). Holt's tests: 1869 passed, 0 failed
+    Fedora: nothing, the whole plan the same as without the field). Holt's tests: 1869 passed, 0 failed
     (`testvm/holt-warm test linux-og-openmamba`, on cinqcent); Rust 1.85.1
     `--no-run --lib --bins` builds. This changes openmamba's restore
     output; it needs a HoltTest1 run and the user's approval of its judge
@@ -342,6 +353,24 @@ gate is held by `openmamba_key_file_note_only_with_dracut` (mkinitcpio,
 initramfs-tools: no note). The note and both tests have since gone with
 the keyslot's return (`_only_for_the_root` and the generator cases live
 on in `openmamba_key_file_slot_only_for_the_root` and `_only_on_evidence`).
+
+A third review, of 474121f6 (os/mocaccino's `dracut_key` brought over),
+found three; fixed in the commit after e5d6dfc8: (low) a gated dump without
+`dracut_key` restored to one keyslot with no note, which the removed
+`openmamba_key_file_note` had covered: now `dracut_key_unrecorded_note`
+(above), its own function and call, os/mocaccino's hunks untouched; (nit)
+`_only_for_openmamba` now holds the whole plan as Fedora the same with and
+without the field; (docs) os/mocaccino's text on `dracut_key` in
+docs/design/holt-json.md and layload.md, byte for byte.
+
+Known, inherited from os/mocaccino (left as they are here, to be fixed on
+both branches together): a key file that is an absolute symlink is
+followed on the host running the dump (the rescue system, for a mounted
+source root), not inside the source's root (`holt/src/keyboard.rs`:
+`present` by `sys.is_file`, `dracut_key_opens`' `cryptsetup --key-file`
+on `sys.p(file)`); and the keyslot's only evidence is `opens` (the file
+opened the container at dump time), with no check of the header's keyslot
+count beside it.
 
 ## HoltTest guest (approved 2026-12-15; built on Cinqcent)
 

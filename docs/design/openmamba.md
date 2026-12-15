@@ -436,6 +436,20 @@ was read against the tools: `bs1-verify --unlock` prints `UNLOCK=attended`
 for GRUB cryptodisk (as on the other Calamares rehearsals), and its
 `no_leak` is the same as `mamba`'s; nothing changed there.
 
+### Rehearsal 4 (2026-12-15, Chopin, from 5d94bcb3): PASS
+
+`cmp-run.sh --reserve 8 12`, WORK_DIR `/mnt/bko-ram/openmamba-wt`, rescue
+test image `backotter-live-linux-dev.20261214.846a1f2-amd64.img`. 59 checks
+ok, 0 FAIL: the install (`BKO-OPENMAMBA-INSTALL-OK`) and its teardown; the
+`mamba` boot (both typed prompts, the layout, LUKS1, the subvolumes, the
+swap file, GRUB, the ESP, the initramfs, the eight postinstall checks,
+`/.snapshots`' ACL, ufw, no leak) and two bs1-adopt runs (family A,
+attended); the `mamba-nodrive` boot, `bs1-verify --unlock` printing
+`UNLOCK=attended`, and no leak in /etc, /root, /var/log or /boot. The pass
+deleted the bulk; the logs of runs 1-4 are in Chopin
+`/bkoscratch/openmamba-wt/` (`rehearsalN.log`, `runN-workdir/`,
+`run4-logs/`; the failed runs' disk images were deleted after the pass).
+
 ## Unverified (each is checked against the ISO or the rehearsal)
 
 Resolved by reading the ISO (2026-12-15):

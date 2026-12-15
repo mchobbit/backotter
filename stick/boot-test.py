@@ -5,7 +5,7 @@ Usage: boot-test.py IMG {uefi-secureboot,uefi,bios} [--media {usb,cdrom}]
                      [--log FILE] [--timeout S] [--manifest FILE] [--arch {amd64,arm64}]
                      [--other-stick IMG2 [--no-esp-menu] [--tmp-gib G]] [--zoo DIR]
                      [--toram [--repo-disk] | --low-memory] [--swap-disk]
-                     [--backup-ram | --restore-otherdisk GUEST_DIR | --boot-env]
+                     [--backup-ram | --restore-otherdisk GUEST_DIR | --boot-env | --default-restore MIB]
 
 Watches the first serial port (an image from "make-img.sh --test" boots with a
 console there), picks "Shell" in BackOtter's console menu, runs the checks,
@@ -60,7 +60,7 @@ write QEMU was given is in the overlay by then (writethrough); a write the guest
 still held in its own cache when QEMU was killed is not seen.
 
 The Linux menu (docs/design/boot-menu.md) has submenus, and GRUB names an entry
-in one by its id path: other>advanced>bko-rescue-serial.  make-img.sh writes the
+in one by its id path: other>bko-rescue-serial.  make-img.sh writes the
 default as a fixed-width field, 'set default="..."' padded with spaces, and
 boot-test makes another path the default by writing it into that field in the
 stick's overlay, the image untouched (default_patches; an older image's
@@ -69,14 +69,15 @@ checks made here, printed beside the guest's: menu-top, menu-timeout,
 menu-restore, menu-lowmem and menu-paths (the image's /boot/grub/grub.cfg, read with
 xorriso: the top items Restore this PC and Back up this PC, both run from RAM, and
 Other Options...; set timeout=-1 and no default on a release image, 3 and
-other>advanced>bko-rescue-serial on a --test one; the restore entries always
-shown, never behind restorable.json; bko.lowmem on the two low-RAM entries in Other
-Options, from the stick, and on no other; every path the harness boots), and
+other>bko-rescue-serial on a --test one, whose top two also put the console on the
+serial line; the restore entries always shown, never behind restorable.json;
+bko.lowmem=auto on the top two and on no other, bko.lowmem on none; every path the
+harness boots), and
 grub-serial: GRUB's menu text on the serial log before the kernel's first line
 (GRUB's own serial terminal, or the firmware's copy of its console).
 
 --toram (Linux, USB; docs/design/rescue-ram.md) boots the "run from RAM" serial
-entry, other>advanced>bko-rescue-toram-serial, made the default in the stick's
+entry, other>bko-rescue-toram-serial, made the default in the stick's
 overlay (above): its serial console is what boot-test reads; the top items run
 from RAM through the same casper toram, on the screen.  linux/toram-checks.sh then checks that casper copied only the
 squashfs files and .disk/ into a tmpfs at /cdrom and let go of the stick, that
@@ -140,14 +141,30 @@ about 5 GiB with ubuntu26-uefi.  The first boot's serial log is LOG with
 
 --boot-env (Linux, USB; uefi-boot-env) boots twice with /backotter/boot.env on
 the config partition (GRUB's 1024-byte environment block, written in the
-stick's overlay).  First it names advanced>more>bko-rescue-serial, the old path
-of other>advanced>bko-rescue-serial (an alias since Other Options), with
-bko_timeout=5, over a default made other>advanced>bko-rescue (no serial console):
+stick's overlay).  First it names advanced>more>bko-rescue-serial, the oldest
+path of other>bko-rescue-serial (an alias since Other Options), with
+bko_timeout=5, over a default made other>bko-rescue (no serial console):
 GRUB must take the alias, count down from 5 and the console come up on the serial
 line, and the usual checks run.  Then it names bko-restore-ram, which isn't harmless, with
 bko_timeout=1: GRUB must ignore both, count down from the menu's own timeout
 and boot its own default (the serial entry), which starts no restore.  That
 boot's serial log is LOG with ".ignored" before its suffix.
+
+--default-restore MIB (Linux, USB; boot-menu.md, "Automatic low-RAM mode") boots the
+top item "Restore this PC" (bko-restore-ram: toram bko.lowmem=auto bko.restore), made
+the default in the stick's overlay, in a guest of MIB MiB.  A --test image's top items
+put the console on the serial line too (a release image's don't: this needs a --test
+image), so the console starts the any-disk restore there, which finds no backup:
+boot-test reads what it printed before "No backups found ...", answers m (the menu) and
+opens the shell.  With MIB under AUTO_EDGE_KIB's 2.5 GiB (MemTotal is a little less
+than MIB) the initrd must have skipped the RAM copy: host checks auto-message (the
+console's "This PC has N GiB of RAM: running from this stick in low-RAM mode; leave it
+plugged in until the restore ends.") and auto-thread-cap (bko-stick-restore's low-RAM
+log line: 2 threads), and linux/auto-lowmem-checks.sh (no RAM copy, the initrd's
+/run/backotter-lowmem, lowmem_mode, lowmem_cap's 2 threads, zram0 all of RAM).  With a
+MemTotal of 2.5 GiB or more (3072: a 3 GiB PC) the copy must happen as before: the RAM
+line, no low-RAM line, and linux/toram-checks.sh and linux/auto-toram-checks.sh (no mark,
+no cap, zram0 half of RAM), less TORAM_DROPS.  The stick stays in.
 
 --manifest FILE also types PLATFORM/manifest.sh after the checks, and writes
 its "BKO-MF KEY VALUE" lines to FILE as a JSON object (ImgTest2's image
@@ -273,27 +290,39 @@ DONE_LINE = "echo BKO-$((6 * 7))-DONE"
 # squashfs files and .disk/ (docs/design/rescue-ram.md).
 TORAM_ENTRY = b"bko-rescue-toram-serial"
 TORAM_DROPS = {"ro-boot-initrd", "casper-identity", "marker", "live-media"}
+# --default-restore's boot starts a restore (bko.restore): the checks that a normal boot
+# starts none (no bko.restore, no /run/backotter/boot-backup, the mark of any run the boot
+# starts) are left out; auto-*-checks.sh's auto-cmdline and auto-boot-run check that one.
+AUTO_DROPS = {"no-boot-restore", "no-boot-backup"}
 # The Linux menu (docs/design/boot-menu.md): entries by their id paths, as GRUB names an
 # entry inside a submenu.  TORAM_PATH is TORAM_ENTRY's; TEST_DEFAULT the --test image's
 # default; HARMLESS the ids a boot.env may name; BOOT_ENV_ALIASES the same entries' paths in
-# the menu before Other Options, which a boot.env may name too ("Other Options and the
-# low-RAM entries"); LOWMEM the low-RAM entries, the only ones with bko.lowmem;
-# HARNESS_PATHS every path this harness and testvm/realworld/stick-backup-qemu.py boot
-# (menu-paths).
-TORAM_PATH = "other>advanced>bko-rescue-toram-serial"
-TEST_DEFAULT = "other>advanced>bko-rescue-serial"
+# the older menus, which a boot.env may name too: the menu before Other Options ("Other
+# Options and the low-RAM entries") and the one with Advanced inside Other Options
+# ("Automatic low-RAM mode"); AUTO_LOWMEM the top entries, the only ones with
+# bko.lowmem=auto (and no entry has bko.lowmem); HARNESS_PATHS every path this harness and
+# testvm/realworld/stick-backup-qemu.py boot (menu-paths).
+TORAM_PATH = "other>bko-rescue-toram-serial"
+TEST_DEFAULT = "other>bko-rescue-serial"
 TOP_ITEMS = (("bko-restore-ram", "Restore this PC"), ("bko-backup-ram", "Back up this PC"),
              ("other", "Other Options..."))
-HARMLESS = ("other>advanced>bko-rescue", "other>advanced>bko-rescue-nomodeset", "other>advanced>bko-rescue-serial",
-            "other>advanced>bko-rescue-toram", "other>advanced>bko-rescue-toram-serial")
-BOOT_ENV_ALIASES = {"advanced>bko-rescue": "other>advanced>bko-rescue",
-                    "advanced>bko-rescue-nomodeset": "other>advanced>bko-rescue-nomodeset",
-                    "advanced>more>bko-rescue-serial": "other>advanced>bko-rescue-serial",
-                    "advanced>more>bko-rescue-toram": "other>advanced>bko-rescue-toram",
-                    "advanced>more>bko-rescue-toram-serial": "other>advanced>bko-rescue-toram-serial"}
-LOWMEM = {"other>bko-restore": "bko.restore", "other>bko-backup": "bko.stick-backup"}
-HARNESS_PATHS = ("bko-restore-ram", "bko-backup-ram", "other>bko-restore", "other>bko-backup",
-                 "other>advanced>bko-restore-serial", "other>advanced>bko-backup-serial") + HARMLESS
+HARMLESS = ("other>bko-rescue", "other>bko-rescue-nomodeset", "other>bko-rescue-serial",
+            "other>bko-rescue-toram", "other>bko-rescue-toram-serial")
+BOOT_ENV_ALIASES = {"advanced>bko-rescue": "other>bko-rescue",
+                    "advanced>bko-rescue-nomodeset": "other>bko-rescue-nomodeset",
+                    "advanced>more>bko-rescue-serial": "other>bko-rescue-serial",
+                    "advanced>more>bko-rescue-toram": "other>bko-rescue-toram",
+                    "advanced>more>bko-rescue-toram-serial": "other>bko-rescue-toram-serial",
+                    "other>advanced>bko-rescue": "other>bko-rescue",
+                    "other>advanced>bko-rescue-nomodeset": "other>bko-rescue-nomodeset",
+                    "other>advanced>bko-rescue-serial": "other>bko-rescue-serial",
+                    "other>advanced>bko-rescue-toram": "other>bko-rescue-toram",
+                    "other>advanced>bko-rescue-toram-serial": "other>bko-rescue-toram-serial"}
+AUTO_LOWMEM = {"bko-restore-ram": "bko.restore", "bko-backup-ram": "bko.stick-backup"}
+HARNESS_PATHS = ("bko-restore-ram", "bko-backup-ram", "other>bko-restore-serial",
+                 "other>bko-backup-serial") + HARMLESS
+# The automatic low-RAM mode's edge (boot-menu.md): MemTotal under 2.5 GiB, in KiB.
+AUTO_EDGE_KIB = 2621440
 # make-img.sh's default line: a fixed-width field, the value padded with spaces after its
 # closing quote (GRUB ignores them); an older image's numbered default.
 DEFAULT_FIELD = re.compile(rb'^set default="([^"$]*)"( *)$', re.M)
@@ -707,25 +736,33 @@ def menu_timeout(text: str) -> str | None:
 
 def menu_shape_checks(text: bytes) -> list[tuple[str, bool, str]]:
     """The Linux menu's shape (docs/design/boot-menu.md), as (name, ok, detail): menu-top (Restore
-    this PC, Back up this PC, both toram, and the Other Options... submenu, first), menu-timeout
-    (-1 and no default on a release image; 3 and TEST_DEFAULT on a --test one, its field wide
-    enough for any of HARNESS_PATHS), menu-restore (the restore entries bko.restore, never
-    inside a restorable.json test), menu-lowmem (LOWMEM's entries bko.lowmem and their own
-    word, not toram; no other entry bko.lowmem) and menu-paths (every one of HARNESS_PATHS
-    there)."""
+    this PC, Back up this PC, both toram, and the Other Options... submenu, first; on a --test
+    image the top two's console on the serial line too, on a release image no console=),
+    menu-timeout (-1 and no default on a release image; 3 and TEST_DEFAULT on a --test one, its
+    field wide enough for any of HARNESS_PATHS), menu-restore (the restore entries bko.restore,
+    never inside a restorable.json test), menu-lowmem (AUTO_LOWMEM's entries toram,
+    bko.lowmem=auto and their own word; no other entry bko.lowmem=auto, and none bko.lowmem)
+    and menu-paths (every one of HARNESS_PATHS there)."""
     t = text.decode(errors="replace")
     items = menu_items(t)
     by = {i["path"]: i for i in items}
     out = []
     top = [i for i in items if i["depth"] == 0]
     words = lambda p: (by.get(p) or {}).get("linux") or []
+    timeout = menu_timeout(t)
+    consoles = lambda p: [w for w in words(p) if w.startswith("console=")]
+    if timeout == "3":
+        cons_ok = all(len(consoles(p)) == 2 and consoles(p)[0] == "console=tty0"
+                      and re.fullmatch(r"console=tty(S0|AMA0),115200n8", consoles(p)[1]) for p in AUTO_LOWMEM)
+    else:
+        cons_ok = not any(consoles(p) for p in AUTO_LOWMEM)
     ok = (tuple((i["id"], i["title"]) for i in top[:3]) == TOP_ITEMS and top[2]["kind"] == "submenu"
           and {"toram", "bko.restore"} <= set(words("bko-restore-ram"))
-          and {"toram", "bko.stick-backup"} <= set(words("bko-backup-ram")))
+          and {"toram", "bko.stick-backup"} <= set(words("bko-backup-ram")) and cons_ok)
     out.append(("menu-top", ok, "top: " + "; ".join(f"{i['title']} ({i['id']})" for i in top)
                 + f"; bko-restore-ram: {' '.join(words('bko-restore-ram')[-3:])}"
-                + f"; bko-backup-ram: {' '.join(words('bko-backup-ram')[-3:])}"))
-    timeout = menu_timeout(t)
+                + f"; bko-backup-ram: {' '.join(words('bko-backup-ram')[-3:])}"
+                + f"; their consoles: {' '.join(consoles('bko-restore-ram')) or 'none'}"))
     m = DEFAULT_FIELD.search(text)
     default = m[1].decode() if m else None
     width = len(m[0]) if m else 0
@@ -740,19 +777,22 @@ def menu_shape_checks(text: bytes) -> list[tuple[str, bool, str]]:
                                     f"its field {width} bytes (needs {need})"))
     live = [ln.strip() for ln in t.splitlines() if not ln.strip().startswith("#")]
     hidden = [ln for ln in live if "restorable.json" in ln]
-    restores = ("bko-restore-ram", "other>bko-restore", "other>advanced>bko-restore-serial")
+    restores = ("bko-restore-ram", "other>bko-restore-serial")
     bad = [p for p in restores if "bko.restore" not in words(p) or "bko.stick-restore" in words(p)]
     out.append(("menu-restore", not hidden and not bad,
                 f"restore entries {', '.join(restores)}: "
                 + (f"not bko.restore: {', '.join(bad)}; " if bad else "bko.restore; ")
                 + (f"behind {hidden[0]}" if hidden else "no restorable.json test")))
-    low = [p for p, w in LOWMEM.items() if "bko.lowmem" not in words(p) or w not in words(p) or "toram" in words(p)]
-    others = [i["path"] for i in items if i["path"] not in LOWMEM and "bko.lowmem" in (i["linux"] or [])]
-    out.append(("menu-lowmem", not low and not others,
-                f"low-RAM entries {', '.join(LOWMEM)}: "
-                + (f"not bko.lowmem and their own word, from the stick: {', '.join(low)}" if low
-                   else "bko.lowmem, from the stick")
-                + (f"; bko.lowmem on others too: {', '.join(others)}" if others else "; on no other entry")))
+    low = [p for p, w in AUTO_LOWMEM.items()
+           if not {"toram", "bko.lowmem=auto", w} <= set(words(p))]
+    others = [i["path"] for i in items if i["path"] not in AUTO_LOWMEM and "bko.lowmem=auto" in (i["linux"] or [])]
+    forced = [i["path"] for i in items if "bko.lowmem" in (i["linux"] or [])]
+    out.append(("menu-lowmem", not low and not others and not forced,
+                f"automatic low-RAM entries {', '.join(AUTO_LOWMEM)}: "
+                + (f"not toram, bko.lowmem=auto and their own word: {', '.join(low)}" if low
+                   else "toram bko.lowmem=auto")
+                + (f"; bko.lowmem=auto on others too: {', '.join(others)}" if others else "; on no other entry")
+                + (f"; bko.lowmem on {', '.join(forced)}" if forced else "; bko.lowmem on none")))
     missing = [p for p in HARNESS_PATHS if p not in by]
     out.append(("menu-paths", not missing, "missing: " + ", ".join(missing) if missing
                 else f"all {len(HARNESS_PATHS)} the harness boots"))
@@ -1131,16 +1171,18 @@ def run(img: str, platform: str, mode: str, media: str, log_path: str, timeout: 
         user: str, manifest: str | None = None, arch: str = "amd64",
         other: str | None = None, no_esp_menu: bool = False, tmp_gib: float | None = None,
         zoo: str | None = None, ram: str | None = None, swap: bool = False, repo: bool = False,
-        job: str | None = None, guest: str | None = None) -> bool:
+        job: str | None = None, guest: str | None = None, auto_mib: int | None = None) -> bool:
     """boot(), with --zoo's disks (stick/zoo_guard.py) attached, each behind its own overlay
     in a TMPDIR folder of their own; once QEMU has exited, their verdict.  JOB: "backup"
     (--backup-ram), "restore" (--restore-otherdisk, GUEST its folder) or "boot-env"
-    (--boot-env): run_job's boots instead."""
+    (--boot-env): run_job's boots instead.  AUTO_MIB: --default-restore's guest, booting
+    bko-restore-ram."""
     def boots(extra: list[str]) -> bool:
         if job:
             return run_job(img, platform, mode, media, log_path, timeout, user, manifest, arch, extra, job, guest)
         return boot(img, platform, mode, media, log_path, timeout, user, manifest, arch, other, no_esp_menu, tmp_gib,
-                    extra, ram=ram, swap=swap, repo=repo)
+                    extra, ram=ram, swap=swap, repo=repo, auto_mib=auto_mib,
+                    default="bko-restore-ram" if auto_mib else None)
     if not zoo:
         return boots([])
     with tempfile.TemporaryDirectory() as ztmp:
@@ -1177,7 +1219,7 @@ def run_job(img: str, platform: str, mode: str, media: str, log_path: str, timeo
                 # The old path of TEST_DEFAULT: the alias must boot the same entry.
                 alias = next(a for a, p in BOOT_ENV_ALIASES.items() if p == TEST_DEFAULT)
                 ok = boot(img, platform, mode, media, log_path, timeout, user, manifest, arch, extra=extra,
-                          default="other>advanced>bko-rescue", job="env-applied", countdown=("boot-env-countdown", 5),
+                          default="other>bko-rescue", job="env-applied", countdown=("boot-env-countdown", 5),
                           files={env: grub_env_block({"bko_default": alias, "bko_timeout": "5"})})
                 print(f"{mode}: boot.env naming bko-restore-ram, a second boot "
                       f"(serial log {side_log(log_path, 'ignored')})")
@@ -1310,13 +1352,69 @@ def restore_any_disk(con: Console, sock: str, disk: str) -> tuple[list[tuple[str
     return checks, True
 
 
+# --default-restore's screens (boot-menu.md, "Automatic low-RAM mode"): the console's line
+# before the boot's restore, and bko-stick-restore's low-RAM log line (bko-stick-lib's
+# lowmem_cap, its say: a time first).
+AUTO_LOW_LINE = re.compile(r"This PC has (\d+)\.(\d) GiB of RAM: running from this stick in low-RAM mode; "
+                           r"leave it plugged in until the restore ends\.")
+AUTO_RAM_LINE = "Running from RAM: you may unplug the stick once it says so"
+AUTO_CAP_LINE = re.compile(r"low-RAM mode \(automatic: under 2\.5 GiB of RAM\): the archiver runs with 2 thread\(s\)")
+
+
+def auto_kind(mib: int) -> str:
+    """What --default-restore's guest of MIB MiB must do: "lowmem" (from the stick, the
+    automatic low-RAM mode) under 2.5 GiB, else "toram".  A guest's MemTotal is a little
+    under its MiB (the kernel's own), so a guest of 2.5 GiB or a little more is neither:
+    refused (main)."""
+    return "lowmem" if mib * 1024 < AUTO_EDGE_KIB else "toram"
+
+
+def default_restore_screen(con: "Console", log_path: str, kind: str) -> list[tuple[str, bool, str]]:
+    """--default-restore's boot run: the any-disk restore the console started on the serial
+    line must find no backup ("No backups found ..."); what the console and the restore
+    printed before it is checked (auto-message, auto-thread-cap: KIND's, auto_kind's), then
+    m goes to the console's menu, which this leaves on screen.  Raises EOFError when it
+    can't get there."""
+    i = con.expect(NO_BACKUPS, RESTORE_FAIL_SCREEN, MENU, timeout=900, nudge="")
+    con.log.flush()
+    text = ESCAPES.sub(b"", log_contents(log_path)).decode(errors="replace")
+    checks: list[tuple[str, bool, str]] = []
+    checks.append(("auto-restore-ran", i == 0,
+                   "the boot's restore ran on the serial line: \"No backups found ...\"" if i == 0 else
+                   "the boot's restore " + ("failed" if i == 1 else "never ran: the console's menu came first")))
+    low = AUTO_LOW_LINE.search(text)
+    cap = AUTO_CAP_LINE.search(text)
+    if kind == "lowmem":
+        n = int(low[1]) * 10 + int(low[2]) if low else None
+        checks.append(("auto-message", low is not None and n < 25 and AUTO_RAM_LINE not in text,
+                       low[0] if low else "no \"This PC has N GiB of RAM: running from this stick in low-RAM mode ...\" line"
+                       + ("; the RAM line instead" if AUTO_RAM_LINE in text else "")))
+        checks.append(("auto-thread-cap", cap is not None,
+                       cap[0] if cap else "bko-stick-restore printed no low-RAM line (lowmem_cap)"))
+    else:
+        checks.append(("auto-message", AUTO_RAM_LINE in text and low is None and "low-RAM mode" not in text,
+                       AUTO_RAM_LINE if AUTO_RAM_LINE in text and low is None else
+                       f"not the RAM line alone: {low[0] if low else 'no RAM line'}"))
+        checks.append(("auto-thread-cap", cap is None and "low-RAM mode (" not in text,
+                       "no low-RAM line: no cap" if cap is None and "low-RAM mode (" not in text else
+                       "bko-stick-restore capped its threads on a run from RAM"))
+    if i == 0:
+        con.expect(LOOK_AGAIN, timeout=60, nudge="")
+        con.send("m\n")      # back to the console's menu (bko-stick-restore exits 4)
+        con.expect(MENU, timeout=120, nudge="")
+    elif i == 1:
+        con.send("\n")       # the fail screen's Enter: the menu
+        con.expect(MENU, timeout=120, nudge="")
+    return checks
+
+
 def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout: float,
          user: str, manifest: str | None = None, arch: str = "amd64",
          other: str | None = None, no_esp_menu: bool = False, tmp_gib: float | None = None,
          extra: list[str] = (), ram: str | None = None, swap: bool = False, repo: bool = False,
          default: str | None = None, files: dict[str, bytes] | None = None, job: str | None = None,
          keep_stick: str | None = None, other_disk: str | None = None,
-         countdown: tuple[str, int] | None = None) -> bool:
+         countdown: tuple[str, int] | None = None, auto_mib: int | None = None) -> bool:
     """One boot, its checks and its power-off; EXTRA goes on QEMU's command line.  QEMU has
     exited when it returns.  RAM: "toram" (--toram) or "lowmem" (--low-memory); SWAP:
     --swap-disk; REPO: --repo-disk (with "toram").  DEFAULT: an id path made the menu's
@@ -1326,8 +1424,10 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
     exited), "restore" (after the pulled checks, restore_any_disk with OTHER_DISK, then
     RESTORED_TARGET), "env-applied" (ENV_APPLIED after the checks) or "env-ignored" (only
     ENV_IGNORED).  COUNTDOWN: (check name, the seconds GRUB's countdown must start from).
-    A Linux boot also gets menu_shape_checks and grub_serial_check, but "setup" and
-    "env-ignored", which are a mode's second boots."""
+    AUTO_MIB (--default-restore): the guest's MiB; DEFAULT is then bko-restore-ram, whose
+    restore the console starts at boot (default_restore_screen), and the checks are
+    auto_kind's.  A Linux boot also gets menu_shape_checks and grub_serial_check, but
+    "setup" and "env-ignored", which are a mode's second boots."""
     with tempfile.TemporaryDirectory() as tmp, open(log_path, "wb") as log:
         booted_id = image_id(img, tmp) if other else None
         try:
@@ -1371,6 +1471,10 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
                 mib = low_memory_mib(img)
                 cmd[cmd.index("-m") + 1] = str(mib)
                 print(f"{mode}: low memory: a {mib} MiB guest, casper's copy {squashfs_bytes(img) >> 20} MiB")
+            if auto_mib:
+                cmd[cmd.index("-m") + 1] = str(auto_mib)
+                print(f"{mode}: Restore this PC (bko-restore-ram) in a {auto_mib} MiB guest: "
+                      f"{'low-RAM mode, from the stick' if auto_kind(auto_mib) == 'lowmem' else 'run from RAM'} expected")
         except (RuntimeError, OSError, ValueError, subprocess.CalledProcessError) as e:
             print(f"{mode}: can't set the guest up: {e} (see {log_path})")
             return False
@@ -1392,6 +1496,10 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
                 host.append((countdown[0], n == countdown[1],
                              f"GRUB counted down from {n if n is not None else '(none seen)'} s, "
                              f"{'as' if n == countdown[1] else 'not'} {countdown[1]}"))
+            if auto_mib:
+                # The boot's restore, on the serial line: what it said, then the menu.
+                host += default_restore_screen(con, log_path, auto_kind(auto_mib))
+                got = 0
             if got == 1:
                 # Either agetty's "login: root (automatic login)" on the way
                 # to BackOtter's menu or a root shell, or a real login prompt.
@@ -1436,7 +1544,8 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
             else:
                 script = CHECK_FUNCTION + check_script(platform, media, arch, booted_id,
                                                        old_menu=no_esp_menu and mode != "bios", ram=ram,
-                                                       swap=swap, repo=repo)
+                                                       swap=swap, repo=repo,
+                                                       auto=auto_kind(auto_mib) if auto_mib else None)
                 if job == "env-applied":
                     script += ENV_APPLIED
                 if manifest:
@@ -1539,7 +1648,8 @@ def repo_vars(text: str, sha: str = "") -> str:
 
 
 def check_script(platform: str, media: str, arch: str = "amd64", booted_id: str | None = None,
-                 old_menu: bool = False, ram: str | None = None, swap: bool = False, repo: bool = False) -> str:
+                 old_menu: bool = False, ram: str | None = None, swap: bool = False, repo: bool = False,
+                 auto: str | None = None) -> str:
     """PLATFORM/checks.sh, and PLATFORM/config-checks.sh on a USB stick,
     without their leading comments (not every shell takes typed comments).
     A line that starts "[ARCH] " is one architecture's: typed without that
@@ -1550,7 +1660,9 @@ def check_script(platform: str, media: str, arch: str = "amd64", booted_id: str 
     none of OLD_MENU_DROPS.  RAM "toram": PLATFORM/toram-checks.sh too, and none of
     TORAM_DROPS; "lowmem": PLATFORM/lowmem-checks.sh too.  REPO (with "toram"):
     PLATFORM/ramcopy-checks.sh after toram-checks.sh.  SWAP: PLATFORM/swapdisk-checks.sh
-    too."""
+    too.  AUTO (--default-restore, auto_kind's): "lowmem", PLATFORM/auto-lowmem-checks.sh
+    too; "toram", PLATFORM/toram-checks.sh and auto-toram-checks.sh too, and none of
+    TORAM_DROPS; either, none of AUTO_DROPS."""
     names = ["checks.sh"] + (["config-checks.sh"] if media == "usb" else [])
     if old_menu:
         names += ["oldmenu-checks.sh"]
@@ -1558,6 +1670,8 @@ def check_script(platform: str, media: str, arch: str = "amd64", booted_id: str 
         names += ["two-stick-checks.sh"]
     if ram:
         names += [{"toram": "toram-checks.sh", "lowmem": "lowmem-checks.sh"}[ram]]
+    if auto:
+        names += {"lowmem": ["auto-lowmem-checks.sh"], "toram": ["toram-checks.sh", "auto-toram-checks.sh"]}[auto]
     if repo:
         names += ["ramcopy-checks.sh"]
     if swap:
@@ -1576,7 +1690,9 @@ def check_script(platform: str, media: str, arch: str = "amd64", booted_id: str 
             c = re.match(r"(?:\[\w+\] )?check (\S+) ", line)
             if old_menu and c and c[1] in OLD_MENU_DROPS and name != "oldmenu-checks.sh":
                 continue
-            if ram == "toram" and c and c[1] in TORAM_DROPS and name in ("checks.sh", "config-checks.sh"):
+            if (ram == "toram" or auto == "toram") and c and c[1] in TORAM_DROPS and name in ("checks.sh", "config-checks.sh"):
+                continue
+            if auto and c and c[1] in AUTO_DROPS and name == "checks.sh":
                 continue
             kept.append(line[m.end():] if m else line)
         parts.append("\n".join(kept))
@@ -1666,6 +1782,10 @@ def main() -> int:
     job.add_argument("--boot-env", action="store_true",
                      help="boot with a boot.env naming a harmless entry (it boots after its timeout), then one "
                           "naming bko-restore-ram (ignored) (Linux, USB)")
+    job.add_argument("--default-restore", type=int, metavar="MIB",
+                     help="boot the top \"Restore this PC\" (a --test image's: its console on the serial line) in "
+                          "a guest of MIB MiB, and check the automatic low-RAM mode (under 2.5 GiB: from the stick, "
+                          "the thread cap, zram, the console's line) or the run from RAM (Linux, USB)")
     ap.add_argument("--tmp-gib", type=float, metavar="G",
                     help="with --other-stick: make its copies only when they fit in what TMPDIR has left "
                          "of G GiB, else fail the mode before QEMU starts")
@@ -1709,6 +1829,16 @@ def main() -> int:
     if job in ("backup", "restore") and args.zoo:
         # bko-stick-backup stops at more than one installed system: the zoo's would be more.
         ap.error("--backup-ram and --restore-otherdisk boot without --zoo (its disks would be more installed systems)")
+    if args.default_restore is not None:
+        if (args.platform != "linux" or args.media != "usb" or args.other_stick or args.toram
+                or args.low_memory or args.swap_disk or job):
+            ap.error("--default-restore is for the Linux image as one USB stick, without --toram, --low-memory, "
+                     "--swap-disk, --backup-ram, --restore-otherdisk or --boot-env")
+        # MemTotal is under the guest's memory by the kernel's own: a guest just over the edge
+        # could land on either side of it.
+        if not (512 <= args.default_restore <= 2304 or args.default_restore >= 3072):
+            ap.error(f"--default-restore {args.default_restore}: 512 to 2304 MiB (low-RAM mode) or 3072 and more "
+                     f"(run from RAM), not near the 2.5 GiB edge")
     if job == "restore" and not os.path.isdir(args.restore_otherdisk):
         ap.error(f"--restore-otherdisk: no folder {args.restore_otherdisk}")
     ok = run(args.img, args.platform, args.mode, args.media,
@@ -1716,7 +1846,7 @@ def main() -> int:
              args.manifest, args.arch, other=args.other_stick, no_esp_menu=args.no_esp_menu,
              tmp_gib=args.tmp_gib, zoo=args.zoo,
              ram="toram" if args.toram else "lowmem" if args.low_memory else None, swap=args.swap_disk,
-             repo=args.repo_disk, job=job, guest=args.restore_otherdisk)
+             repo=args.repo_disk, job=job, guest=args.restore_otherdisk, auto_mib=args.default_restore)
     return 0 if ok else 1
 
 

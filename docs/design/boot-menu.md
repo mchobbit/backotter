@@ -1,6 +1,6 @@
 # A shorter boot menu for the Linux rescue image
 
-Status: spec, approved by the user 2026-12-11 with every recommendation (OQ1-OQ4); B2 built (f8bba166) and later steps since. 2026-12-15: "Other Options and the low-RAM entries" approved by the user with every recommendation (LO1-LO4); the user said "proceed" 2026-12-15: LR1-LR6 built and tested (LR6: a `--test` image from main 91b6ac3d passed all 21 Linux boot modes, and Bazzite restored in the low-RAM mode at 2 and 1.5 GiB); LR7 (the image round from Bigfoot, the A100) is left for the user.
+Status: spec, approved by the user 2026-12-11 with every recommendation (OQ1-OQ4); B2 built (f8bba166) and later steps since. 2026-12-15: "Other Options and the low-RAM entries" approved by the user with every recommendation (LO1-LO4); the user said "proceed" 2026-12-15: LR1-LR6 built and tested (LR6: a `--test` image from main 91b6ac3d passed all 21 Linux boot modes, and Bazzite restored in the low-RAM mode at 2 and 1.5 GiB); LR7 (the image round from Bigfoot, the A100) is left for the user. Later on 2026-12-15, "Automatic low-RAM mode" (the user): the top two switch to low-RAM mode by themselves under 2.5 GiB, the low-RAM entries, the hint and Advanced are gone, and Other Options holds Advanced's entries; built (AL1-AL4), its boot modes (AL5) not yet run.
 The user proposed this on 2026-12-11 "for discussion"; their answers so far are
 under Decisions. Linux image only (amd64 and arm64, both from `stick/make-img.sh`).
 The other six platforms keep their own loaders and menus.
@@ -219,7 +219,7 @@ only) keeps working for scripts and tests; no GRUB entry uses it.
 
 ## Other Options and the low-RAM entries (proposed 2026-12-15)
 
-Status: approved by the user 2026-12-15 with every recommendation (LO1-LO4); LR1-LR6 built and tested 2026-12-15 (below; LR6 in "LR6 results"), LR7 left for the user. Follows rescue-ram.md's
+Status: approved by the user 2026-12-15 with every recommendation (LO1-LO4); LR1-LR6 built and tested 2026-12-15 (below; LR6 in "LR6 results"), LR7 left for the user. **Superseded in part** the same day by "Automatic low-RAM mode" below: no low-RAM entries, no Advanced, no hint (LR4); what `bko.lowmem` does (LR1, LR2) stays. Follows rescue-ram.md's
 "Decided: minimum RAM 3 GiB" (the user, 2026-12-15). The user's sketch: the
 top level's third item becomes **Other Options**, which holds the low-RAM
 twins of the top two and today's Advanced.
@@ -334,7 +334,9 @@ came after.
   machines with more CPUs.
 - **Not covered by LR6:** the under-3-GiB hint (LR4) on a toram boot, which no
   boot mode starts (the toram modes boot the serial menu entry, not
-  `bko.restore`); and real hardware (LR7).
+  `bko.restore`); and real hardware (LR7). (The hint is gone since "Automatic
+  low-RAM mode"; its boot modes, uefi-default-restore-2g and -3g, boot the top
+  entry itself.)
 
 ### Ids
 
@@ -439,6 +441,126 @@ Other Options...                    other
 | LR5 | Paths and aliases: `boot.env`, `--boot-default`, harness `bko_entry` (built 2026-12-15, "Ids as built") | `holt/src/stick`, `boot-test.py`, `stick-backup-qemu.py`, `test_arm64_image.py` |
 | LR6 | A `--test` image: all Linux boot modes, plus Bazzite low-RAM at 2 GiB and 1.5 GiB (`testvm/restmem/inimage.sh`) (done 2026-12-15: 21/21 modes PASS, both Bazzite restores PASS, "LR6 results") | farm |
 | LR7 | The next image round (Bigfoot) and the A100 by hand (left for the user) | Bigfoot, the user |
+
+## Automatic low-RAM mode (the user, 2026-12-15)
+
+Status: asked for by the user 2026-12-15, after LR6, and built the same day
+(AL1-AL4 below); its boot modes (AL5: uefi-default-restore-2g and -3g) not yet
+run on the farm. It replaces the low-RAM entries, the hint (LR4) and Advanced,
+above. The user: "The default entry should switch to low-RAM is <2.5 GiB.
+Please remove the 'low RAM' entries from the GRUB submenu, unless you can
+think of a compelling reason to keep them."
+
+**What happens.** "Restore this PC" and "Back up this PC" boot with
+`toram bko.lowmem=auto`. In the initrd, before the RAM copy, casper's
+`copy_live_to` (make-img.sh's patch, the `ours_size` part) reads `MemTotal`:
+under 2,621,440 KiB (2.5 GiB, LO4's edge) it copies nothing, writes the
+`MemTotal` in KiB to `/run/backotter-lowmem` (initramfs-tools moves /run into
+the running system), logs "BackOtter: Nk of RAM, under 2.5 GiB: low-RAM mode,
+running from the stick (no copy to RAM)" and returns as when the copy doesn't
+fit, so casper goes on from the stick. At 2.5 GiB or more it copies as before,
+and casper's own "doesn't fit" fall-back stays (it leaves no mark, so no
+low-RAM mode: the old "Not enough RAM to copy the stick" line).
+
+The mark switches on all of `bko.lowmem`'s settings (LR2):
+- bko-stick-lib's `lowmem_mode` (one function, used by `lowmem_cap`) answers
+  `bko.lowmem` when that is on the command line, else "automatic: under 2.5
+  GiB of RAM" when the mark exists; bko-stick-backup and bko-stick-restore
+  then cap the archiver at 2 threads and pin the run to 2 CPUs, the log naming
+  the reason.
+- `lowmem-zram` (zram0 `min(ram, 8192)` MiB) takes the mark as it takes
+  `bko.lowmem`; checks.sh's zram0 check expects all of RAM for either.
+- The console's line: "This PC has N GiB of RAM: running from this stick in
+  low-RAM mode; leave it plugged in until the restore ends." ("until the
+  backup ends" for a backup; on the status screen, "leave it plugged in."),
+  N being `MemTotal` rounded down to a tenth, so at most 2.4. `bko.lowmem`
+  given by hand keeps its own line ("Low-RAM mode: running from this stick;
+  ...").
+- No hint, and nothing waits for Enter: the run starts straight after the line.
+
+`bko.lowmem=auto` is on the top two only. Other Options' "BackOtter menu (run
+from RAM)" entries keep plain `toram`: chosen by hand, they copy whenever the
+copy fits (and the `*-toram-lowmem` boot modes keep testing casper's own
+fall-back through them). `bko.lowmem` stays a kernel argument and is on no
+entry: low-RAM mode on a bigger PC is GRUB's `e` with `bko.lowmem` added to the
+`linux` line, or a serial twin (from the stick already) edited the same way.
+
+**The menu now.**
+
+```
+Restore this PC                     bko-restore-ram     toram bko.lowmem=auto bko.restore
+Back up this PC                     bko-backup-ram      toram bko.lowmem=auto bko.stick-backup
+Other Options...                    other
+    Restore this PC (serial console ttyS0)            other>bko-restore-serial        bko.restore
+    Back up this PC (serial console ttyS0)            other>bko-backup-serial         bko.stick-backup
+    BackOtter menu                                    other>bko-rescue
+    BackOtter menu (safe graphics)                    other>bko-rescue-nomodeset      nomodeset
+    BackOtter menu (serial console ttyS0)             other>bko-rescue-serial
+    BackOtter menu (run from RAM)                     other>bko-rescue-toram          toram
+    BackOtter menu (run from RAM, serial console)     other>bko-rescue-toram-serial   toram
+    Reboot                                            other>bko-reboot                (GRUB reboot)
+    UEFI firmware settings                            other>bko-fwsetup               (UEFI only)
+    the stock firmware entries
+```
+
+(ttyAMA0 on arm64. On a `--test` image the top two also carry
+`console=tty0 console=ttyS0,115200n8` (ttyAMA0 on arm64), so boot-test can
+boot them; a release image's top two have no `console=`.)
+
+**Why not keep a from-the-stick entry.** One reason was weighed: a very large
+backup (about 3.2 M files) on a PC of 2.5-3.5 GiB, where the toram copy plus
+the restore may not fit (rescue-ram.md estimates about 3.5 GiB toram for 3 M
+files) and the automatic switch, at 2.5 GiB, doesn't happen. That is a rare
+case, and GRUB's `e` plus `bko.lowmem` (or a serial twin) still covers it, so
+the user's choice stands: the entries are removed.
+
+**Ids.**
+
+| id | Where | Change |
+|----|-------|--------|
+| `bko-restore-ram`, `bko-backup-ram` | top | kernel extras gain `bko.lowmem=auto` |
+| `other>bko-restore`, `other>bko-backup` | (gone) | the low-RAM entries, removed |
+| `other>advanced` | (gone) | its entries now directly in `other` |
+| `other>advanced>X` | `other>X` | shorter path, same id |
+
+- **`boot.env`**: GRUB takes `other>bko-rescue`, `-nomodeset`, `-serial`,
+  `-toram` and `-toram-serial`. Aliases (`regexp --set=1:bko_leaf`, each made
+  `other>` plus its id): B2's five (`advanced>bko-rescue`,
+  `advanced>bko-rescue-nomodeset`, `advanced>more>bko-rescue-serial`,
+  `advanced>more>bko-rescue-toram`, `advanced>more>bko-rescue-toram-serial`)
+  and LR3's five (`other>advanced>bko-rescue`, ... `-toram-serial`). Restore
+  and backup paths (`other>bko-restore`, `other>bko-backup`, the top two, the
+  serial twins) stay refused.
+- **`bko-holt stick --boot-default`** (holt/src/stick/boot.rs): takes the five
+  new paths, B2's five and LR3's five (`LR3_PATHS`), and writes the id as
+  given. B2's boot on every menu that reads `boot.env`, an LR3 path on a menu
+  from LR3 on, a new path only on this menu; with the stick's grub.cfg on
+  /cdrom an id its menu doesn't know is refused (exit 1) with the ones to give
+  instead. bs1-to-stick keeps `advanced>bko-rescue`.
+- **`--test` default**: `other>bko-rescue-serial`, in the same 64-byte field.
+
+**Harness.** boot-test.py: `TORAM_PATH` is `other>bko-rescue-toram-serial`,
+`TEST_DEFAULT` `other>bko-rescue-serial`; `menu-lowmem` now wants `toram
+bko.lowmem=auto` on the top two, `bko.lowmem=auto` on no other entry and
+`bko.lowmem` on none; `menu-top` wants the top two's serial console on a
+`--test` image only. New `--default-restore MIB` boots `bko-restore-ram` (made
+the default in the overlay) in a guest of MIB MiB, reads the console's line and
+the restore's "No backups found" screen on the serial line, and runs
+`stick/linux/auto-lowmem-checks.sh` (under 2.5 GiB: no RAM copy, the mark, the
+cap, zram all of RAM) or `auto-toram-checks.sh` with toram-checks.sh (2.5 GiB
+or more: copied, no mark, no cap, zram half). Boot modes (stick/boot-modes.sh):
+`uefi-default-restore-2g` (2048 MiB) and `uefi-default-restore-3g` (3072 MiB).
+stick-backup-qemu.py's `bko_entry` paths are `other>bko-*-serial`.
+testvm/restmem/inimage.sh takes boot-test's `TEST_DEFAULT`, so it needs an
+image with this menu.
+
+| Step | What | Where |
+|------|------|-------|
+| AL1 | The initrd's switch and mark; the menu (no low-RAM entries, Advanced flattened, `bko.lowmem=auto`) | `make-img.sh` |
+| AL2 | `lowmem_mode`, the mark in `lowmem-zram` and checks.sh, the console's line, the hint removed | `stick/layer`, `stick/linux` |
+| AL3 | Paths and aliases: `boot.env`, `--boot-default` (LR3's paths as aliases), `bko_entry` | `holt/src/stick`, `boot-test.py`, `stick-backup-qemu.py` |
+| AL4 | `--default-restore` and the two boot modes; unit tests | `boot-test.py`, `boot-modes.sh`, `testvm/test2/tests` |
+| AL5 | A `--test` image from this commit: uefi-default-restore-2g and -3g, and the Linux boot modes | farm |
 
 ## Decisions (the user, 2026-12-11)
 

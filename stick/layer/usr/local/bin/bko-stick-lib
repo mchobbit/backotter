@@ -71,21 +71,26 @@ save_rustic_log() {     # save_rustic_log NAME
 }
 
 # ---- Low-RAM mode (docs/design/boot-menu.md, "Other Options and the low-RAM
-# entries", LR2) --------------------------------------------------------------
-# The GRUB entries Other Options > "Restore this PC (low RAM)" and "Back up
-# this PC (low RAM)" run from the stick (no toram) with bko.lowmem on the
-# kernel's command line.  /usr/lib/backotter/lowmem-zram makes zram0 about
-# all of RAM then, instead of half.  lowmem_cap, run by bko-stick-backup and
-# bko-stick-restore once their log is open, caps the archiver: LOWMEM_THREADS
-# threads (bko-holt load's BKO_ARCHIVER_THREADS, LR1, and GOMAXPROCS and
-# RAYON_NUM_THREADS for the archivers this script runs itself), and the whole
-# run pinned to that many CPUs, which rustic-bko's restore readers (4 a CPU)
-# and backup maps count (they read none of the variables).  2, not 1: rustic-
-# bko's restore peaked at 660 MiB with 2 CPUs and 982 MiB with 8
-# (rescue-ram.md, measured), so 2 is the measured point; 1 is unmeasured and
-# halves the speed again.  BKO_ARCHIVER_THREADS already in the environment
-# wins (0: no cap).  Only threads and CPUs change: nothing written differs.
-LOWMEM_ARG=bko.lowmem LOWMEM_THREADS=2 LOWMEM=no
+# entries", LR2, and "Automatic low-RAM mode") ---------------------------------
+# A boot runs in low-RAM mode from the stick (no RAM copy) in two ways: the
+# top GRUB entries, "Restore this PC" and "Back up this PC" (toram
+# bko.lowmem=auto), on a PC with under 2.5 GiB of MemTotal, where the
+# initrd's copy_live_to (make-img.sh) skips the copy and leaves
+# LOWMEM_MARK; or bko.lowmem on the kernel's command line, whatever the RAM
+# (no menu entry has it since the user's 2026-12-15 decision; scripts, tests
+# and GRUB's e can still give it).  lowmem_mode says which.
+# /usr/lib/backotter/lowmem-zram makes zram0 about all of RAM then, instead
+# of half.  lowmem_cap, run by bko-stick-backup and bko-stick-restore once
+# their log is open, caps the archiver: LOWMEM_THREADS threads (bko-holt
+# load's BKO_ARCHIVER_THREADS, LR1, and GOMAXPROCS and RAYON_NUM_THREADS for
+# the archivers this script runs itself), and the whole run pinned to that
+# many CPUs, which rustic-bko's restore readers (4 a CPU) and backup maps
+# count (they read none of the variables).  2, not 1: rustic-bko's restore
+# peaked at 660 MiB with 2 CPUs and 982 MiB with 8 (rescue-ram.md,
+# measured), so 2 is the measured point; 1 is unmeasured and halves the
+# speed again.  BKO_ARCHIVER_THREADS already in the environment wins (0: no
+# cap).  Only threads and CPUs change: nothing written differs.
+LOWMEM_ARG=bko.lowmem LOWMEM_MARK=/run/backotter-lowmem LOWMEM_THREADS=2 LOWMEM=no
 
 # cmdline_has WORD: whether WORD is one of the kernel command line's words.
 cmdline_has() {
@@ -120,20 +125,34 @@ first_cpus() {
     echo "$out"
 }
 
-# lowmem_cap: on a bko.lowmem boot, the cap above, said in the log; LOWMEM=yes.
-# Nothing on any other boot.
+# lowmem_mode: true on a low-RAM boot, printing why: "bko.lowmem" (the
+# kernel argument) or "automatic: under 2.5 GiB of RAM" (LOWMEM_MARK, the
+# initrd's).  False, printing nothing, on any other boot.
+lowmem_mode() {
+    if cmdline_has "$LOWMEM_ARG"; then
+        echo "$LOWMEM_ARG"
+    elif [[ -e $LOWMEM_MARK ]]; then
+        echo "automatic: under 2.5 GiB of RAM"
+    else
+        return 1
+    fi
+}
+
+# lowmem_cap: on a low-RAM boot (lowmem_mode), the cap above, said in the
+# log; LOWMEM=yes.  Nothing on any other boot.
 lowmem_cap() {
-    cmdline_has "$LOWMEM_ARG" || return 0
+    local why
+    why=$(lowmem_mode) || return 0
     LOWMEM=yes
     local n=$LOWMEM_THREADS cpus rc where zram=
     if [[ -n ${BKO_ARCHIVER_THREADS:-} ]]; then
         if [[ $BKO_ARCHIVER_THREADS == 0 ]]; then
-            say "low-RAM mode ($LOWMEM_ARG): BKO_ARCHIVER_THREADS=0 in the environment, so no thread cap"
+            say "low-RAM mode ($why): BKO_ARCHIVER_THREADS=0 in the environment, so no thread cap"
             return 0
         elif [[ $BKO_ARCHIVER_THREADS =~ ^[1-9][0-9]{0,3}$ && $BKO_ARCHIVER_THREADS -le 1024 ]]; then
             n=$BKO_ARCHIVER_THREADS
         else
-            say "low-RAM mode ($LOWMEM_ARG): BKO_ARCHIVER_THREADS=$BKO_ARCHIVER_THREADS in the environment isn't a number from 1 to 1024: $n instead"
+            say "low-RAM mode ($why): BKO_ARCHIVER_THREADS=$BKO_ARCHIVER_THREADS in the environment isn't a number from 1 to 1024: $n instead"
         fi
     fi
     export BKO_ARCHIVER_THREADS=$n GOMAXPROCS=$n RAYON_NUM_THREADS=$n
@@ -150,7 +169,7 @@ lowmem_cap() {
     fi
     [[ ! -r /sys/block/zram0/disksize ]] ||
         zram="; zram0 $(($(</sys/block/zram0/disksize) / 1048576)) MiB"
-    say "low-RAM mode ($LOWMEM_ARG): the archiver runs with $n thread(s) (BKO_ARCHIVER_THREADS, GOMAXPROCS, RAYON_NUM_THREADS), this run $where$zram"
+    say "low-RAM mode ($why): the archiver runs with $n thread(s) (BKO_ARCHIVER_THREADS, GOMAXPROCS, RAYON_NUM_THREADS), this run $where$zram"
 }
 
 # unbind: chroot_dump's binds of /dev, /proc, /sys and /run off $SRC again.

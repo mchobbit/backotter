@@ -655,7 +655,9 @@ take their size off the last two columns.
   since fix 1 the stock /run holds the list). The menu's low-RAM entries (boot-menu.md,
   "Other Options and the low-RAM entries": from the stick, 2 archiver threads, zram all
   of RAM) restore Bazzite with the stock /run at 2 GiB (600 MiB to spare) and at 1.5 GiB
-  (215 MiB), measured 2026-12-15 (LR6, the table's last two rows).
+  (215 MiB), measured 2026-12-15 (LR6, the table's last two rows). Since then those
+  entries are gone: the top two switch to that mode by themselves under 2.5 GiB of
+  `MemTotal` (boot-menu.md, "Automatic low-RAM mode").
 
 Fixes worth making (not made here: bko-holt and the image's menu, for the user):
 
@@ -676,9 +678,16 @@ Fixes worth making (not made here: bko-holt and the image's menu, for the user):
    the list 22 MiB (9.4:1) (the table's last two rows).
 2. **The toram entries' threshold:** fall back to the stick under about 2.5 GiB (the
    copy plus about 1.5 GiB), not only when the copy doesn't fit.
+   **Done 2026-12-15** (boot-menu.md, "Automatic low-RAM mode"; the user): the top
+   two entries carry `bko.lowmem=auto`; under 2,621,440 KiB of `MemTotal` the initrd
+   copies nothing, marks `/run/backotter-lowmem` and casper runs from the stick, in
+   low-RAM mode (2 archiver threads, zram all of RAM, the console says so). The
+   low-RAM menu entries and the hint are gone.
 3. **The archiver's threads on a small machine:** rustic-bko's anon grew from 660 MiB
    with 2 CPUs to 982 MiB with 8 (about 50 MiB a CPU); fewer restore threads when RAM is
-   short would lower the peak.
+   short would lower the peak. **Done** in low-RAM mode (boot-menu.md, LR1 and LR2:
+   2 threads, the run pinned to 2 CPUs), which the top entries switch on by themselves
+   under 2.5 GiB since fix 2.
 
 ## Open questions (recommendations first)
 
@@ -688,6 +697,8 @@ Fixes worth making (not made here: bko-holt and the image's menu, for the user):
   "Restore this PC" and "Back up this PC" boot with `toram`; casper falls back to the
   stick when the copy doesn't fit, and the console says which happened. Advanced runs
   from the stick, and "BackOtter menu (run from RAM)" moves to Advanced > Something else.
+  Since 2026-12-15 Advanced's entries are right in Other Options, and the top two run
+  from the stick by themselves under 2.5 GiB (boot-menu.md, "Automatic low-RAM mode").
 - **Q2.** zram size cap. **Half of RAM, at most 8 GB.**
 
 ## Not covered

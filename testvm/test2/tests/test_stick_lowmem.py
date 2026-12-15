@@ -1,7 +1,9 @@
 """The rescue stick's low-RAM mode (docs/design/boot-menu.md, "Other Options and the
-low-RAM entries", LR2 and LR4): bko-stick-lib's lowmem_cap (the archiver's thread cap
-and the run's CPU pinning on a bko.lowmem boot), lowmem-zram (zram0 about all of RAM
-then), the console's low-RAM line and its hint on a toram boot (MemTotal under 2.5 GiB), and
+low-RAM entries", LR2, and "Automatic low-RAM mode"): make-img.sh's copy_live_to patch
+(the top entries' bko.lowmem=auto: no RAM copy under 2.5 GiB of MemTotal, and the mark
+/run/backotter-lowmem), bko-stick-lib's lowmem_mode and lowmem_cap (the archiver's thread
+cap and the run's CPU pinning on a low-RAM boot: bko.lowmem or the mark), lowmem-zram
+(zram0 about all of RAM then), the console's low-RAM lines (no hint, nothing waits), and
 checks.sh's zram0 check.
 
 Each function runs alone in bash with /proc and /sys swapped for files of the test's
@@ -30,6 +32,9 @@ ZRAM_DROPIN = LAYER / "etc" / "systemd" / "system" / "systemd-zram-setup@zram0.s
 ZRAM_CONF = LAYER / "etc" / "systemd" / "zram-generator.conf"
 CHECKS = REPO / "stick" / "linux" / "checks.sh"
 BUILD = REPO / "stick" / "build-backotter-layer.sh"
+MAKE_IMG = REPO / "stick" / "make-img.sh"
+MARK = "/run/backotter-lowmem"
+EDGE_KIB = 2621440
 BASH = shutil.which("bash")
 SH = shutil.which("sh")
 
@@ -79,8 +84,8 @@ class LowmemCap(Tmp):
     def lib(self):
         t = LIB.read_text()
         body = "\n".join([assignment(t, "LOWMEM_ARG")] +
-                         [function(t, n) for n in ("cmdline_has", "first_cpus", "lowmem_cap")])
-        return (body.replace("/proc/cmdline", str(self.t / "cmdline"))
+                         [function(t, n) for n in ("cmdline_has", "first_cpus", "lowmem_mode", "lowmem_cap")])
+        return (body.replace("/proc/cmdline", str(self.t / "cmdline")).replace(MARK, str(self.t / "mark"))
                 .replace("/proc/self/status", str(self.t / "status"))
                 .replace("/sys/block/zram0/disksize", str(self.t / "disksize")))
 
@@ -141,7 +146,40 @@ class LowmemCap(Tmp):
                       r.stdout)
 
     def test_the_lib_chooses_two(self):
-        self.assertIn("LOWMEM_ARG=bko.lowmem LOWMEM_THREADS=2 LOWMEM=no", LIB.read_text())
+        self.assertIn(f"LOWMEM_ARG=bko.lowmem LOWMEM_MARK={MARK} LOWMEM_THREADS=2 LOWMEM=no", LIB.read_text())
+
+    def test_lowmem_mode(self):
+        for cmdline, mark, out, rc in (("toram bko.lowmem=auto bko.restore", False, "", 1),
+                                       ("toram bko.lowmem=auto bko.restore", True, "automatic: under 2.5 GiB of RAM", 0),
+                                       ("bko.lowmem bko.restore", False, "bko.lowmem", 0),
+                                       ("bko.lowmem bko.restore", True, "bko.lowmem", 0),
+                                       ("bko.restore", False, "", 1)):
+            with self.subTest(cmdline=cmdline, mark=mark):
+                self.cmdline(cmdline)
+                if mark:
+                    (self.t / "mark").write_text("2000000\n")
+                elif (self.t / "mark").exists():
+                    (self.t / "mark").unlink()
+                r = self.run_bash("lowmem_mode; echo rc=$?")
+                self.assertEqual(r.stdout, (out + "\n" if out else "") + f"rc={rc}\n")
+
+    def test_the_automatic_mode_caps_too(self):
+        # The top entries on a PC under 2.5 GiB: the initrd's mark, no bko.lowmem.
+        self.cmdline("BOOT_IMAGE=/casper/vmlinuz toram bko.lowmem=auto bko.restore")
+        (self.t / "mark").write_text("1980000\n")
+        r = self.run_bash("LOWMEM_THREADS=2 LOWMEM=no\n" + self.show())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        m = re.search(r"LOWMEM=yes T=2 G=2 R=2 PID=(\d+)", r.stdout)
+        self.assertTrue(m, r.stdout)
+        self.assertEqual(self.taskset_calls(), [f"-p -c 0,1 {m.group(1)}"])
+        self.assertIn("SAY low-RAM mode (automatic: under 2.5 GiB of RAM): the archiver runs with 2 thread(s) ",
+                      r.stdout)
+        # bko.lowmem=auto without the mark (a PC with 2.5 GiB or more, run from RAM): no cap.
+        (self.t / "mark").unlink()
+        (self.t / "taskset").unlink()
+        r = self.run_bash("LOWMEM=no\n" + self.show())
+        self.assertIn("LOWMEM=no T=unset G=unset R=unset", r.stdout)
+        self.assertEqual(self.taskset_calls(), [])
 
     def test_few_cpus_nothing_to_pin(self):
         self.cmdline("bko.lowmem")
@@ -214,13 +252,27 @@ class LowmemCapCalled(unittest.TestCase):
 class LowmemZram(Tmp):
     """lowmem-zram, the drop-in that runs it, and zram-generator's main file."""
 
-    def run_it(self, cmdline):
+    def run_it(self, cmdline, mark=False):
         self.cmdline(cmdline)
         d = self.t / "conf.d"
-        r = subprocess.run([SH, str(LOWMEM_ZRAM), str(self.t / "cmdline"), str(d)],
+        shutil.rmtree(d, ignore_errors=True)
+        m = self.t / "mark"
+        if mark:
+            m.write_text("1980000\n")
+        elif m.exists():
+            m.unlink()
+        r = subprocess.run([SH, str(LOWMEM_ZRAM), str(self.t / "cmdline"), str(d), str(m)],
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         return d
+
+    def test_the_automatic_mode_writes_the_drop_in(self):
+        # The top entries on a PC under 2.5 GiB: the initrd's mark, no bko.lowmem.
+        d = self.run_it("BOOT_IMAGE=/casper/vmlinuz toram bko.lowmem=auto bko.restore", mark=True)
+        lines = [ln for ln in (d / "90-backotter-lowmem.conf").read_text().splitlines() if not ln.startswith("#")]
+        self.assertEqual(lines, ["[zram0]", "zram-size = min(ram, 8192)"])
+        # bko.lowmem=auto without the mark (copied to RAM): half, as ever.
+        self.assertFalse(self.run_it("BOOT_IMAGE=/casper/vmlinuz toram bko.lowmem=auto bko.restore").exists())
 
     def test_lowmem_writes_the_drop_in(self):
         d = self.run_it("BOOT_IMAGE=/casper/vmlinuz bko.lowmem bko.restore")
@@ -230,7 +282,8 @@ class LowmemZram(Tmp):
         self.assertEqual(lines, ["[zram0]", "zram-size = min(ram, 8192)"])
 
     def test_other_boots_write_nothing(self):
-        for c in ("BOOT_IMAGE=/casper/vmlinuz toram bko.restore", "bko.lowmemx", "xbko.lowmem", "bko.lowmem=0", "*"):
+        for c in ("BOOT_IMAGE=/casper/vmlinuz toram bko.restore", "bko.lowmemx", "xbko.lowmem", "bko.lowmem=0",
+                  "toram bko.lowmem=auto", "*"):
             with self.subTest(cmdline=c):
                 d = self.run_it(c)
                 self.assertFalse(d.exists())
@@ -242,6 +295,7 @@ class LowmemZram(Tmp):
         # A drop-in in /run's conf.d: merged over /etc's main file key by key.  A main file
         # in /run would replace /etc's whole (zram-generator reads the first of /run, /etc).
         self.assertIn("dir=${2:-/run/systemd/zram-generator.conf.d}", t)
+        self.assertIn(f"mark=${{3:-{MARK}}}", t)
         self.assertTrue(os.access(LOWMEM_ZRAM, os.X_OK), "lowmem-zram must be executable (the layer installs it 755)")
 
     def test_the_setup_unit_runs_it_first_and_ignores_a_failure(self):
@@ -257,28 +311,62 @@ class LowmemZram(Tmp):
 
 @unittest.skipUnless(BASH, "needs bash")
 class Console(Tmp):
-    """The console's low-RAM line and its hint under 2.5 GiB of MemTotal (under 3 GiB installed)."""
+    """The console's low-RAM lines: the automatic mode's (the initrd's mark), bko.lowmem's, and
+    no hint: nothing waits for a key."""
 
     def meminfo(self, kib):
         (self.t / "meminfo").write_text(f"MemTotal:       {kib} kB\nMemFree:         1000 kB\nMemAvailable:    9999999 kB\n")
 
-    def run_console(self, call, stdin="", cdrom_fs="iso9660"):
+    def run_console(self, call, stdin="", cdrom_fs="iso9660", mark=False):
         exe(self.t / "bin" / "findmnt", f"#!/bin/sh\n[ -n '{cdrom_fs}' ] && echo '{cdrom_fs}'\n")
-        exe(self.t / "bin" / "systemctl", f'#!/bin/sh\necho "$@" >>"{self.t}/systemctl"\n')
+        m = self.t / "mark"
+        if mark:
+            m.write_text("1980000\n")
+        elif m.exists():
+            m.unlink()
         c = CONSOLE.read_text()
-        body = "\n".join([assignment(c, "LOWMEM_ARG"), assignment(c, "MIN_RAM_KIB"),
-                          function(c, "ram_line"), function(c, "low_ram_hint")])
-        body = body.replace("/proc/cmdline", str(self.t / "cmdline")).replace("/proc/meminfo", str(self.t / "meminfo"))
+        body = "\n".join([assignment(c, "LOWMEM_ARG"), assignment(c, "LOWMEM_MARK"), function(c, "ram_line")])
+        body = (body.replace("/proc/cmdline", str(self.t / "cmdline")).replace("/proc/meminfo", str(self.t / "meminfo"))
+                .replace(MARK, str(m)))
         return subprocess.run([BASH, "-c", f'export PATH="{self.t}/bin:$PATH"\n{body}\n{call}'],
                               input=stdin, capture_output=True, text=True, timeout=30)
 
-    def test_the_low_ram_line(self):
+    AUTO = "This PC has {n} of RAM: running from this stick in low-RAM mode; leave it plugged in{until}\n"
+
+    def test_the_automatic_line(self):
+        self.cmdline("BOOT_IMAGE=/casper/vmlinuz toram bko.lowmem=auto bko.restore")
+        self.meminfo(2 * GIB_KIB - 200 * 1024)     # a 2 GiB PC: MemTotal a little under
+        self.assertEqual(self.run_console("ram_line restore", mark=True).stdout,
+                         self.AUTO.format(n="1.8 GiB", until=" until the restore ends."))
+        self.assertEqual(self.run_console("ram_line backup", mark=True).stdout,
+                         self.AUTO.format(n="1.8 GiB", until=" until the backup ends."))
+        self.assertEqual(self.run_console("ram_line", mark=True).stdout, self.AUTO.format(n="1.8 GiB", until="."))
+        # Just under the edge never reads "2.5"; an unreadable MemTotal says "under 2.5 GiB".
+        self.meminfo(EDGE_KIB - 1)
+        self.assertIn("This PC has 2.4 GiB of RAM:", self.run_console("ram_line restore", mark=True).stdout)
+        (self.t / "meminfo").unlink()
+        self.assertEqual(self.run_console("ram_line restore", mark=True).stdout,
+                         self.AUTO.format(n="under 2.5 GiB", until=" until the restore ends."))
+
+    def test_without_the_mark_the_toram_lines(self):
+        # bko.lowmem=auto on a PC with 2.5 GiB or more: copied, or casper's own fall-back.
+        self.cmdline("BOOT_IMAGE=/casper/vmlinuz toram bko.lowmem=auto bko.restore")
+        self.meminfo(3 * GIB_KIB - 200 * 1024)
+        self.assertEqual(self.run_console("ram_line restore", cdrom_fs="tmpfs").stdout,
+                         "Running from RAM: you may unplug the stick once it says so\n")
+        self.assertEqual(self.run_console("ram_line restore").stdout,
+                         "Not enough RAM to copy the stick: running from it; leave it plugged in\n")
+
+    def test_the_forced_line(self):
         self.cmdline("BOOT_IMAGE=/casper/vmlinuz bko.lowmem bko.restore")
         self.assertEqual(self.run_console("ram_line restore").stdout,
                          "Low-RAM mode: running from this stick; leave it plugged in until the restore ends.\n")
         self.assertEqual(self.run_console("ram_line backup").stdout,
                          "Low-RAM mode: running from this stick; leave it plugged in until the backup ends.\n")
         self.assertEqual(self.run_console("ram_line").stdout,
+                         "Low-RAM mode: running from this stick; leave it plugged in.\n")
+        # bko.lowmem wins over the mark: the same line.
+        self.assertEqual(self.run_console("ram_line", mark=True).stdout,
                          "Low-RAM mode: running from this stick; leave it plugged in.\n")
         # Copied to RAM after all: the RAM line is the true one.
         self.assertEqual(self.run_console("ram_line restore", cdrom_fs="tmpfs").stdout,
@@ -293,78 +381,67 @@ class Console(Tmp):
         self.cmdline("BOOT_IMAGE=/casper/vmlinuz bko.restore")
         self.assertEqual(self.run_console("ram_line restore").stdout, "")
 
-    HINT = ("This PC has {n} GiB of RAM; BackOtter needs 3 GiB to run from RAM.\n"
-            "Reboot and choose Other Options > {entry} (low RAM),\n"
-            "or press Enter to try anyway.\n")
-
-    def hint(self, what, stdin):
-        r = self.run_console(f"low_ram_hint {what}; echo rc=$?", stdin=stdin)
-        return r.stdout, (self.t / "systemctl").read_text() if (self.t / "systemctl").exists() else ""
-
-    def test_the_hint_under_the_edge_enter_tries_anyway(self):
-        self.cmdline("BOOT_IMAGE=/casper/vmlinuz toram bko.restore")
-        self.meminfo(2 * GIB_KIB - 200 * 1024)     # a 2 GiB PC: MemTotal a little under
-        out, sc = self.hint("restore", "\n")
-        self.assertTrue(out.startswith(self.HINT.format(n="1.8", entry="Restore this PC")), out)
-        self.assertTrue(out.endswith("rc=0\n"), out)
-        self.assertEqual(sc, "")
-
-    def test_the_hint_for_a_backup_names_its_low_ram_entry(self):
-        self.cmdline("BOOT_IMAGE=/casper/vmlinuz toram bko.stick-backup")
-        self.meminfo(1536 * 1024)
-        out, _ = self.hint("backup", "\n")
-        self.assertTrue(out.startswith(self.HINT.format(n="1.5", entry="Back up this PC")), out)
-
-    def test_nothing_switches_by_itself(self):
-        self.cmdline("BOOT_IMAGE=/casper/vmlinuz toram bko.restore")
-        self.meminfo(GIB_KIB)
-        # Other keys ask again (read's prompt goes to a terminal only); m goes back to
-        # the menu, r reboots.
-        out, sc = self.hint("restore", "x\ny\nm\n")
-        self.assertTrue(out.endswith("rc=1\n"), out)
-        self.assertEqual(sc, "")
-        out, sc = self.hint("restore", "r\n")
-        self.assertTrue(out.endswith("rc=1\n"), out)
-        self.assertEqual(sc, "reboot\n")
-
-    def test_just_under_2_5_gib_never_reads_2_5(self):
-        self.cmdline("toram bko.restore")
-        self.meminfo(5 * GIB_KIB // 2 - 1)
-        out, _ = self.hint("restore", "\n")
-        self.assertIn("This PC has 2.4 GiB of RAM;", out)
-        self.assertTrue(out.endswith("rc=0\n"), out)
-
-    def test_no_hint_at_2_5_gib_or_without_toram(self):
-        self.cmdline("BOOT_IMAGE=/casper/vmlinuz toram bko.restore")
-        # 2.5 GiB of MemTotal is the edge; a 3 GiB PC reports 170-310 MiB less
-        # than 3 GiB (rescue-ram.md) and gets no hint either.
-        for kib in (5 * GIB_KIB // 2, 3 * GIB_KIB - 310 * 1024, 3 * GIB_KIB - 170 * 1024,
-                    3 * GIB_KIB, 16 * GIB_KIB):
-            with self.subTest(kib=kib):
-                self.meminfo(kib)
-                self.assertEqual(self.hint("restore", "")[0], "rc=0\n")
-        self.meminfo(GIB_KIB)
-        for c in ("BOOT_IMAGE=/casper/vmlinuz bko.lowmem bko.restore", "BOOT_IMAGE=/casper/vmlinuz bko.restore"):
-            with self.subTest(cmdline=c):
-                self.cmdline(c)
-                self.assertEqual(self.hint("restore", "")[0], "rc=0\n")
-
-    def test_an_unreadable_meminfo_says_nothing(self):
-        self.cmdline("toram bko.restore")
-        self.assertEqual(self.hint("restore", "")[0], "rc=0\n")
-
-    def test_the_runs_ask_before_starting(self):
+    def test_no_hint_nothing_waits(self):
+        # The hint (LR4: "Reboot and choose ...", Enter to try anyway) is gone: the runs start
+        # straight after the line.
         c = CONSOLE.read_text()
+        self.assertNotIn("low_ram_hint", c)
+        self.assertNotIn("MIN_RAM_KIB", c)
+        self.assertNotIn("(low RAM)", c)
         rb = function(c, "run_backup")
-        self.assertLess(rb.index("low_ram_hint backup"), rb.index('"$BACKUP"'))
-        self.assertIn("ram=$(ram_line backup)", rb)
+        self.assertIn('ram=$(ram_line backup)\n    [[ -z $ram ]] || echo "$ram"\n    echo\n    "$BACKUP"\n', rb)
         rr = function(c, "run_restore")
-        self.assertLess(rr.index("low_ram_hint restore"), rr.index('"$RESTORE" "${args[@]}"'))
-        self.assertIn("ram=$(ram_line restore)", rr)
-        # The boot's run, given up at the hint, is ended for the other consoles.
-        self.assertIn('[[ ${1:-} != boot ]] || : >"$BOOT_MARK/ended"\n        return\n', rb)
-        self.assertIn('[[ ${2:-} != boot ]] || : >"$BOOT_MARK/ended"\n        return\n', rr)
-        self.assertIn("MIN_RAM_KIB=$((5 * 1024 * 1024 / 2))\n", c)
+        self.assertIn('ram=$(ram_line restore)\n    [[ -z $ram ]] || echo "$ram"\n    echo\n    "$RESTORE" "${args[@]}"\n', rr)
+
+
+@unittest.skipUnless(SH, "needs sh")
+class InitrdAuto(Tmp):
+    """make-img.sh's copy_live_to patch (ours_size, the RAM branch): with bko.lowmem=auto on a
+    PC under 2.5 GiB of MemTotal no copy (return 1, casper's fall-back) and the mark; else
+    the copy's size as before.  Run in sh with cat and awk of the test's own."""
+
+    def ours_size(self):
+        m = re.search(r"^    IFS= read -r -d '' ours_size <<'EOF' \|\| true\n(.*?)^EOF\n", MAKE_IMG.read_text(), re.S | re.M)
+        self.assertTrue(m, "no ours_size in make-img.sh")
+        return m.group(1)
+
+    def run_it(self, cmdline, kib):
+        mark = self.t / "mark"
+        if mark.exists():
+            mark.unlink()
+        body = self.ours_size().replace(MARK, str(mark))
+        stubs = (f'cat() {{ case "$1" in /proc/cmdline) echo "{cmdline}" ;; *) command cat "$@" ;; esac; }}\n'
+                 f'awk() {{ case "$*" in *MemTotal*) echo "{kib}" ;; *) command awk "$@" ;; esac; }}\n'
+                 'du() { echo "1000 x"; }\nfs_size() { echo 999; }\nlog_warning_msg() { echo "WARN $*"; }\n'
+                 'LIVE_MEDIA_PATH=casper\n')
+        script = stubs + "f() {\n    copytodev=ram\n    copyfrom=/x\n" + body + '    echo "size=$size"\n}\nf; echo "rc=$?"\n'
+        r = subprocess.run([SH, "-c", script], capture_output=True, text=True, timeout=30)
+        return r.stdout, mark.read_text() if mark.exists() else None
+
+    def test_under_the_edge_no_copy_and_the_mark(self):
+        out, mark = self.run_it("BOOT_IMAGE=/casper/vmlinuz toram bko.lowmem=auto bko.restore", EDGE_KIB - 1)
+        self.assertIn(f"WARN BackOtter: {EDGE_KIB - 1}k of RAM, under 2.5 GiB: low-RAM mode, running from the stick "
+                      "(no copy to RAM)", out)
+        self.assertTrue(out.endswith("rc=1\n"), out)
+        self.assertNotIn("size=", out)
+        self.assertEqual(mark, f"{EDGE_KIB - 1}\n")
+
+    def test_at_the_edge_or_without_auto_the_copy(self):
+        for cmdline, kib in (("toram bko.lowmem=auto bko.restore", EDGE_KIB),
+                             ("toram bko.lowmem=auto bko.restore", 16 * GIB_KIB),
+                             ("toram bko.restore", GIB_KIB),                 # Other Options > run from RAM
+                             ("toram bko.lowmem bko.restore", GIB_KIB),
+                             ("toram bko.lowmem=autox", GIB_KIB),
+                             ("toram bko.lowmem=auto", "x")):                 # MemTotal unreadable
+            with self.subTest(cmdline=cmdline, kib=kib):
+                out, mark = self.run_it(cmdline, kib)
+                self.assertEqual(out, "size=1050\nrc=0\n")   # du's 1000 and 5%
+                self.assertIsNone(mark)
+
+    def test_the_build_checks_the_patch(self):
+        t = MAKE_IMG.read_text()
+        self.assertIn('''$(grep -cF '[ "${bko_kib}" -lt 2621440 ]' "$stage/scripts/casper") -eq 1''', t)
+        self.assertEqual(EDGE_KIB, 5 * 1024 * 1024 // 2)
 
 
 @unittest.skipUnless(SH, "needs sh")
@@ -379,6 +456,7 @@ class ChecksZram(Tmp):
         (self.t / "disksize").write_text(f"{zram_mib * 1048576}\n")
         (self.t / "comp").write_text("lzo lz4 [zstd]\n")
         cmd = (cmd.replace("/proc/cmdline", str(self.t / "cmdline")).replace("/proc/meminfo", str(self.t / "meminfo"))
+               .replace(MARK, str(self.t / "mark"))
                .replace("/sys/block/zram0/disksize", str(self.t / "disksize"))
                .replace("/sys/block/zram0/comp_algorithm", str(self.t / "comp")))
         r = subprocess.run([SH, "-c", cmd], capture_output=True, text=True, timeout=30)
@@ -392,6 +470,11 @@ class ChecksZram(Tmp):
         self.assertEqual(self.run_check("bko.lowmem", 1800, 900)[0], 1)
         self.assertEqual(self.run_check("bko.lowmem", 32000, 8192)[0], 0)
         self.assertEqual(self.run_check("", 32000, 8192)[0], 0)
+        # The automatic mode: the initrd's mark, no bko.lowmem.
+        (self.t / "mark").write_text("1900000\n")
+        self.assertEqual(self.run_check("toram bko.lowmem=auto bko.restore", 1800, 1800),
+                         (0, "zram0 1800 MiB [zstd], RAM 1800 MiB, all (automatic low-RAM mode)"))
+        self.assertEqual(self.run_check("toram bko.lowmem=auto bko.restore", 1800, 900)[0], 1)
 
 
 if __name__ == "__main__":

@@ -51,12 +51,12 @@ def switch_text(name):
 
 
 def boot_rs():
-    """holt/src/stick/boot.rs's BOOT_DEFAULTS and BOOT_ALIASES (the ids `bko-holt stick
-    --boot-default` takes), ENV_HEADER and ENV_BLOCK_BYTES, read from it, so bs1-to-stick's
-    boot.env is checked against what that writes."""
+    """holt/src/stick/boot.rs's BOOT_DEFAULTS, BOOT_ALIASES and LR3_PATHS (the ids `bko-holt
+    stick --boot-default` takes), ENV_HEADER and ENV_BLOCK_BYTES, read from it, so
+    bs1-to-stick's boot.env is checked against what that writes."""
     text = (REPO / "holt" / "src" / "stick" / "boot.rs").read_text()
     ids = "".join(re.search(rf"pub const {n}: &\[&str\] = &\[(.*?)\];", text, re.S).group(1)
-                  for n in ("BOOT_DEFAULTS", "BOOT_ALIASES"))
+                  for n in ("BOOT_DEFAULTS", "BOOT_ALIASES", "LR3_PATHS"))
     header = re.search(r'pub const ENV_HEADER: &str = "(.*?)";', text).group(1).replace("\\n", "\n")
     size = int(re.search(r"pub const ENV_BLOCK_BYTES: usize = (\d+);", text).group(1))
     return re.findall(r'"([^"]+)"', ids), header, size

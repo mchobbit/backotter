@@ -10942,3 +10942,61 @@ fn a_disk_after_a_mirror_is_added_after_the_create() {
         text(b.stage(Stage::Assemble))
     );
 }
+/// cmds-3: a bigalloc ext4's mke2fs gets its cluster size (-C), and -g and
+/// -E resize= in clusters a group, as mke2fs counts them (a 512 MiB ext4
+/// made with -C 16384: 131072 blocks a group, 32768 clusters, 15 reserved
+/// GDT blocks, which resize=33554432 gives back).  Without bigalloc the
+/// words are as before.
+#[test]
+fn bigalloc_ext4_is_made_with_its_cluster_size() {
+    let c = crate::json::parse(
+        r#"{"type": "ext4", "block_size": 4096, "cluster_size": 16384, "blocks": 131072, "blocks_per_group": 131072, "reserved_gdt_blocks": 15, "descriptor_size": 64, "inodes": 32768, "features": ["has_journal", "resize_inode", "extent", "64bit", "flex_bg", "bigalloc"]}"#,
+    )
+    .unwrap();
+    assert_eq!(ext_cluster_ratio(&c), 4);
+    assert_eq!(ext_bigalloc_problem(&c), None);
+    assert_eq!(resize_for(&c), Some(33_554_432));
+    let a = mke2fs("/dev/x", &c).join(" ");
+    assert!(a.contains(" -C 16384 "), "{a}");
+    assert!(a.contains(" -g 32768 "), "{a}");
+    assert!(a.contains("resize=33554432"), "{a}");
+    // No bigalloc: no -C, -g in blocks, though a cluster_size is there.
+    let plain = crate::json::parse(
+        r#"{"type": "ext4", "block_size": 4096, "cluster_size": 16384, "blocks": 131072, "blocks_per_group": 32768, "features": ["extent"]}"#,
+    )
+    .unwrap();
+    assert_eq!(ext_cluster_ratio(&plain), 1);
+    let a = mke2fs("/dev/x", &plain).join(" ");
+    assert!(!a.contains(" -C "), "{a}");
+    assert!(a.contains(" -g 32768 "), "{a}");
+    assert_eq!(ext_bigalloc_problem(&plain), None);
+    // bigalloc without the cluster size, or with one that isn't whole
+    // blocks: refused in the plan, not left to mke2fs after partitioning.
+    for bad in [
+        r#"{"type": "ext4", "block_size": 4096, "blocks_per_group": 131072, "features": ["bigalloc"]}"#,
+        r#"{"type": "ext4", "block_size": 4096, "cluster_size": 2048, "blocks_per_group": 131072, "features": ["bigalloc"]}"#,
+        r#"{"type": "ext4", "block_size": 4096, "cluster_size": 16384, "blocks_per_group": 131070, "features": ["bigalloc"]}"#,
+    ] {
+        let c = crate::json::parse(bad).unwrap();
+        assert!(ext_bigalloc_problem(&c).is_some(), "{bad}");
+    }
+}
+
+/// cmds-3: format's read-back holds a bigalloc ext4 to its cluster size.
+#[test]
+fn readback_holds_an_ext4_to_its_cluster_size() {
+    let want = crate::json::parse(
+        r#"{"type": "ext4", "uuid": "e4e4e4e4-0000-4000-8000-000000000004", "block_size": 4096, "cluster_size": 16384, "features": ["bigalloc"]}"#,
+    )
+    .unwrap();
+    let got = crate::json::parse(
+        r#"{"type": "ext4", "uuid": "e4e4e4e4-0000-4000-8000-000000000004", "block_size": 4096, "cluster_size": 65536, "features": ["bigalloc"]}"#,
+    )
+    .unwrap();
+    let d = crate::load::readback::differences("/dev/vdb1", &want, &got);
+    assert!(
+        d.iter().any(|x| x.contains("cluster_size") && x.contains("16384")),
+        "{d:?}"
+    );
+    assert!(crate::load::readback::differences("/dev/vdb1", &want, &want).is_empty());
+}

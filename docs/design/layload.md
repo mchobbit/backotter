@@ -1217,7 +1217,8 @@ Never the stick's defaults: every feature on or off as the source had it.
 - **ext2/3/4**: `mke2fs -t TYPE -O none,F1,F2,...` from dump's
   `features`, minus the ones that record state rather than design
   (`needs_recovery`, `orphan_present`).  Plus block size (`-b`), inode size
-  (`-I`), inode count (`-N`), cluster size (`-C`, with bigalloc), flex group
+  (`-I`), inode count (`-N`), cluster size (`-C`, with bigalloc, whose `-g`
+  and `-E resize=` then count clusters a group), flex group
   size (`-G`), reserved blocks (`-m`/`-r`), casefold encoding (`-E
   encoding=`), and the hash seed and default hash (`-E hash_seed=`, through
   `tune2fs` if mke2fs can't).

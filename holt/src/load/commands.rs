@@ -4579,6 +4579,8 @@ pub(crate) fn resize_for(c: &Value) -> Option<u64> {
         num(c, "blocks")?,
         num(c, "blocks_per_group")?,
     );
+    // mke2fs works it out from its -g, which with bigalloc counts clusters.
+    let bpg = bpg / ext_cluster_ratio(c);
     let desc = num(c, "descriptor_size").filter(|&d| d >= 32).unwrap_or(32);
     let gdpb = bs / desc;
     if r == 0 || gdpb == 0 || bpg == 0 {
@@ -4586,6 +4588,49 @@ pub(crate) fn resize_for(c: &Value) -> Option<u64> {
     }
     let d = n.div_ceil(bpg).div_ceil(gdpb);
     d.checked_add(r)?.checked_mul(gdpb)?.checked_mul(bpg)
+}
+
+/// Blocks a cluster of the ext content C: its cluster size over its block
+/// size with bigalloc (each a power of two, the cluster no smaller), else 1.
+/// A bigalloc dump without both is refused by the plan (`ext_bigalloc_problem`).
+pub(crate) fn ext_cluster_ratio(c: &Value) -> u64 {
+    let bigalloc = c
+        .get("features")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("bigalloc")));
+    match (num(c, "cluster_size"), num(c, "block_size")) {
+        (Some(cs), Some(bs)) if bigalloc && bs > 0 && cs >= bs && cs % bs == 0 => cs / bs,
+        _ => 1,
+    }
+}
+
+/// Why load can't make the bigalloc ext content C again: mke2fs needs its
+/// cluster size (-C), and -g in clusters, which the dump gives only as its
+/// cluster and block sizes.  None for one it can make, and for no bigalloc.
+pub(crate) fn ext_bigalloc_problem(c: &Value) -> Option<String> {
+    let bigalloc = c
+        .get("features")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("bigalloc")));
+    if !bigalloc {
+        return None;
+    }
+    match (num(c, "cluster_size"), num(c, "block_size")) {
+        (Some(cs), Some(bs)) if bs > 0 && cs >= bs && cs % bs == 0 => {
+            let ratio = cs / bs;
+            match num(c, "blocks_per_group") {
+                Some(g) if g % ratio != 0 => Some(format!(
+                    "its bigalloc ext's {g} blocks a group aren't a whole number of its {cs}-byte clusters"
+                )),
+                _ => None,
+            }
+        }
+        (cs, bs) => Some(format!(
+            "its ext has bigalloc, but the dump gives its cluster size as {} and its block size as {}: mke2fs needs both (-C, and -g in clusters)",
+            cs.map_or_else(|| "nothing".to_string(), |x| x.to_string()),
+            bs.map_or_else(|| "nothing".to_string(), |x| x.to_string())
+        )),
+    }
 }
 
 pub fn mke2fs(dev: &str, c: &Value) -> Vec<String> {
@@ -4623,8 +4668,16 @@ pub fn mke2fs(dev: &str, c: &Value) -> Vec<String> {
     if let Some(n) = num(c, "inodes") {
         a.extend(["-N".into(), n.to_string()]);
     }
+    // bigalloc: the cluster size, and -g in clusters a group, not blocks
+    // (layload.md, "Feature sets"); mke2fs refuses the blocks' count.
+    let ratio = ext_cluster_ratio(c);
+    if feats.iter().any(|f| f == "bigalloc") {
+        if let Some(cs) = num(c, "cluster_size") {
+            a.extend(["-C".into(), cs.to_string()]);
+        }
+    }
     if let Some(g) = num(c, "blocks_per_group") {
-        a.extend(["-g".into(), g.to_string()]);
+        a.extend(["-g".into(), (g / ratio).to_string()]);
     }
     if let Some(g) = num(c, "flex_bg_size") {
         a.extend(["-G".into(), g.to_string()]);
@@ -5384,6 +5437,9 @@ impl Builder<'_> {
             }
             match ty.as_str() {
                 "ext2" | "ext3" | "ext4" => {
+                    if let Some(p) = ext_bigalloc_problem(&c) {
+                        self.problems.push(format!("{src}: {p}"));
+                    }
                     out.push(Cmd {
                         argv: mke2fs(&dev, &c),
                         why: Some(why),

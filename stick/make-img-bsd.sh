@@ -54,9 +54,8 @@
 #                   sshd_config.backotter (from stick/bsd/), BUILD_FILES,
 #                   restic-bko (unless RESTIC_REQUIRED=no and there is none)
 #                   and rustic-bko (if there is one for this platform, and
-#                   always with RUSTIC_REQUIRED=yes), bko-holt, bko-rescue
-#                   (if there is one for this platform: optional until
-#                   RT13), and for
+#                   always with RUSTIC_REQUIRED=yes), bko-holt, bko-rescue,
+#                   and for
 #                   assemble also backotter.json and config.img (marker.py's),
 #                   and refresh-lib.sh (from stick/bsd/), which room and
 #                   refresh source.  TEST=1 in its environment for --test
@@ -72,9 +71,10 @@
 # testvm/holttest1d/build-holt.sh makes them, each PLATFORM/ with the COMMIT
 # it was built from, and SHA256SUMS).  bko-rescue comes from
 # $BKO_RESCUE_BIN/PLATFORM/ (default ~/backotter-work/rescue-bin, the same
-# shape, written only by stick/img-refresh-rescue.sh): optional until
-# docs/design/rescue-tui.md's RT13, so an image without it is built, with a
-# warning (as rustic-bko is where RUSTIC_REQUIRED=no).
+# shape, written only by stick/img-refresh-rescue.sh): every image carries
+# it, as bko-holt (the user, 2026-12-14), so a build without it is refused
+# before the builder starts (a tool on the image; the console is still the old
+# menu until docs/design/rescue-tui.md's RT13).
 #
 # The builder (docs/design/img-speed.md C7): a snapshot builder's
 # vms/BUILD_VM/.vm-update.lock is held from before its VM boots until this
@@ -147,6 +147,9 @@ vm=$WORK/vms/$BUILD_VM
 [[ -x $BKO_BIN/$PLATFORM/restic-bko || -x $BKO_BIN/$PLATFORM/rustic-bko ]] ||
     die "neither restic-bko nor rustic-bko in $BKO_BIN/$PLATFORM"
 [[ -x $BKO_HOLT_BIN/$PLATFORM/bko-holt ]] || die "no $BKO_HOLT_BIN/$PLATFORM/bko-holt"
+# (-f, as img-one.sh's bko-bin.sha256 takes it; build.sh installs it at the full build's mode)
+[[ -f $BKO_RESCUE_BIN/$PLATFORM/bko-rescue ]] ||
+    die "no $BKO_RESCUE_BIN/$PLATFORM/bko-rescue: every image carries bko-rescue (fill rescue-bin with stick/img-refresh-rescue.sh COMMIT $PLATFORM from build-holt.sh's HOLT_CRATE=rescue build)"
 
 if [[ -d $OUT_IMG ]]; then
     version=dev.$(date -u +%Y%m%d)
@@ -250,12 +253,7 @@ else
     echo "make-img-bsd: no rustic-bko for $PLATFORM; the image will have restic-bko only" >&2
 fi
 cp "$BKO_HOLT_BIN/$PLATFORM/bko-holt" "$work/in/"
-# (-f, as img-one.sh's bko-bin.sha256 takes it; build.sh installs it at the full build's mode)
-if [[ -f $BKO_RESCUE_BIN/$PLATFORM/bko-rescue ]]; then
-    cp "$BKO_RESCUE_BIN/$PLATFORM/bko-rescue" "$work/in/"
-else
-    echo "make-img-bsd: warning: no $BKO_RESCUE_BIN/$PLATFORM/bko-rescue; the image will have no bko-rescue (optional until RT13)" >&2
-fi
+cp "$BKO_RESCUE_BIN/$PLATFORM/bko-rescue" "$work/in/"
 for m in "${MEDIA[@]}"; do ln -s "$media_dir/$m" "$work/in/${m##*/}"; done
 [[ -z $parent ]] || ln -s "$parent" "$work/in/parent.img"
 echo "Copying $(du -shL "$work/in" | cut -f1) into $BUILD_VM"

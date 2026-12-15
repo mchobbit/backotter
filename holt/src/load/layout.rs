@@ -311,7 +311,10 @@ impl Layout {
             .unwrap_or("");
         // Slackware -current by its codename (osrel::check_supported).
         let codename = v.at(&["os", "version_codename"]).and_then(Value::as_str);
-        if !crate::osrel::supported(id, ver) && !crate::osrel::slackware_current(id, ver, codename)
+        // Debian 14 forky while testing by its codename too (osrel::debian_forky).
+        if !crate::osrel::supported(id, ver)
+            && !crate::osrel::slackware_current(id, ver, codename)
+            && !crate::osrel::debian_forky(id, ver, codename)
         {
             return Err(format!(
                 "the source system is {id} {ver}; bko-holt load supports only {}",
@@ -1293,6 +1296,22 @@ mod tests {
             "\"id\": \"linuxmint\", \"version_id\": \"22.3\"",
         );
         assert!(parse(&mint).is_ok());
+        // Debian 14 forky: released ("14"), or testing by its codename with
+        // no VERSION_ID; not sid's or another codename's empty VERSION_ID.
+        let deb = |os: &str| good.replace("\"id\": \"debian\", \"version_id\": \"13\"", os);
+        assert!(parse(&deb("\"id\": \"debian\", \"version_id\": \"14\"")).is_ok());
+        assert!(parse(&deb("\"id\": \"debian\", \"version_id\": null, \"version_codename\": \"forky\"")).is_ok());
+        assert!(parse(&deb("\"id\": \"debian\", \"version_codename\": \"forky\"")).is_ok());
+        for os in [
+            "\"id\": \"debian\", \"version_id\": null, \"version_codename\": \"sid\"",
+            "\"id\": \"debian\", \"version_id\": null, \"version_codename\": \"duke\"",
+            "\"id\": \"debian\", \"version_id\": null",
+            "\"id\": \"debian\", \"version_id\": \"15\", \"version_codename\": \"forky\"",
+            "\"id\": \"devuan\", \"version_id\": null, \"version_codename\": \"forky\"",
+        ] {
+            let e = parse(&deb(os)).map(|_| ()).unwrap_err();
+            assert!(e.contains("Debian 14"), "{os}: {e}");
+        }
         assert!(
             parse(&good.replace("\"privileged\": true", "\"privileged\": false"))
                 .unwrap_err()

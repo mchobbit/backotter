@@ -1393,6 +1393,73 @@ on purpose); md discard false (F3, informational).
 - S7: docs, an image round, then the Thinkpad runs (D7), each wipe only
   after the user's yes.
 
+## Finish (20261214og1)
+
+Branch og1/20261214 (Bigfoot, cut from origin/main 35faa58d), not pushed.
+Bins: round rel18 (rustic cae6e55 with rustic_core 47d8ccc5,
++backotter.8), already sealed on every host; no new bin build was needed.
+Image: backotter-live-linux-dev.20261212.cf9c247-amd64.img.  bko-holt
+1153a8c6 (holt/ unchanged since).
+
+### Harness fixes
+
+- Q38 ubuntu26-raid-ownesp: the refusal names several vfat ESPs (d54a9e71).
+- Q41: /boot/efi checked only on UEFI guests (8a505965); zfsmirror PASS.
+- Rocky 10 first boot: hwdb.bin mtime and /tmp's relabel excused only when
+  the .updated stamps appear (403df503).
+- Void: etc/adjtime excused when runit's hwclock shutdown script is in the
+  baseline (eb41882e).  void-zbm-enc boots through ZFSBootMenu.
+- stacks-judge: uncovered ESPs and md discard excused only where the old
+  opener can't see them (d6352ae1).
+- Q41 drop0 cases restore DEGRADED onto the remaining disks (b3fd3850 ...);
+  the ESP read uses `lsblk -nro` (ba054d6c; `-l` with `-r` read nothing).
+
+### Restore-output changes (approved by the user, 2026-12-14)
+
+- A1: a degraded restore with disk 0 missing uses a surviving ESP copy,
+  mounts it at /boot/efi, and refuses before ERASE when no ESP or no
+  loader survives.  Warns not to reconnect the missing disk.
+- B1: load restores atimes on the btrfs alias directories (leap16).
+- C1: load adds nvme/mmc to Alpine's mkinitfs features when the target is
+  nvme*/mmcblk*; 'alpine' left OWN_BUS_BOOT_PREFIXES.
+
+### Results
+
+| check | code | host | result |
+|---|---|---|---|
+| Q38 | 35faa58d / d6352ae1 | cinqcent / chopin | PASS, 117 each |
+| Q40 rocky10-raid5 | d6352ae1 / 2e3a3665 | chopin / cinqcent | PASS |
+| Q40 void-zbm-enc | eb41882e manifest | cinqcent | PASS (chopin: FAIL only on adjtime, before eb41882e) |
+| Q40 alpine324-luks, -lvm (NVMe) | 1153a8c6 / 2e3a3665 | chopin / cinqcent | PASS |
+| Q40 leap16 | 1153a8c6 / 2e3a3665 | chopin / cinqcent | PASS |
+| Q41 (drop0 incl.) | ba054d6c | cinqcent | PASS, 272 checks |
+| Q41 | 2e3a3665 | chopin | 267 ok; FAILs only the broken ESP read fixed in ba054d6c |
+| judge leap16 | 35faa58d vs 1153a8c6 | chopin | PASS; 10 alias-dir atimes now equal the source |
+| judge ubuntu26-raid | 35faa58d vs 1153a8c6 | chopin | only F4 (5 symlink atimes, same in old) |
+
+Unit: holt 1851 pass; stick and realworld tests pass.  t2 self-test:
+two test_gentoo_bootstrap tests failed once under load, pass 5/5 alone
+(file unchanged by this branch).
+
+### For the user
+
+- On chopin the drop0 stand-in /boot/efi came from disk 2, on cinqcent
+  from disk 1; both are valid copies, but Q41's "first disk" check may
+  then fail on chopin.  Not rerun on chopin with ba054d6c.
+- A1 makes no UEFI boot entry for the stand-in ESP (a note says so).
+- Optional: run the plan ESP check on whole (non-degraded) restores too.
+- F4 symlink atimes: excuse in the judge, or fix (restore output).
+- origin/main moved (bko-stick-restore --any-disk): one conflict in
+  bko-stick-restore (the degraded-ESP refusal vs HOLD_DISKS); keep both.
+- arch-gptauto publish and Q40 sizing, as above.
+
+### Still owed
+
+- Merge origin/main, rebuild bko-holt, rerun Q41 on two hosts.
+- Judge on void-zbm-enc.
+- An image round (the user's yes; Bigfoot, under the claim), then a
+  testbed run on x13, g3 or a100 (the user's yes before each wipe).
+
 ## Steps
 
 | | What | Done when | est. |

@@ -3180,21 +3180,26 @@ impl<'a> Opener<'a> {
         // that a parent is mounted before what is below it, whichever
         // kind each is (a dataset at /home/media below an fstab /home is
         // mounted over /home's filesystem, not hidden under it).  At the
-        // same path the dataset is mounted, the line passed over.
+        // same path the dataset is mounted, the line passed over.  A
+        // dataset whose mount point the line's filesystem hasn't is
+        // mounted before it instead (`mount_hidden_first`).
+        let lines = crate::mounts::parse_fstab(&text);
+        let mut all_ds = datasets.clone();
+        all_ds.sort_by(|a, b| a.2.cmp(&b.2));
+        let line_files: Vec<String> = lines.iter().map(|e| e.file.clone()).collect();
+        let mut early: BTreeSet<String> = BTreeSet::new();
         let mut items: Vec<(String, Item)> = datasets
             .into_iter()
             .map(|(ds, mp, rel)| (rel, Item::Dataset(ds, mp)))
             .collect();
-        items.extend(
-            crate::mounts::parse_fstab(&text)
-                .into_iter()
-                .map(|e| (e.file.clone(), Item::Line(e))),
-        );
+        items.extend(lines.into_iter().map(|e| (e.file.clone(), Item::Line(e))));
         items.sort_by(|a, b| a.0.cmp(&b.0));
         for (rel, item) in items {
             let e = match item {
                 Item::Dataset(ds, mp) => {
-                    self.mount_dataset(&ds, &mp, &rel)?;
+                    if !early.contains(&ds) {
+                        self.mount_dataset(&ds, &mp, &rel)?;
+                    }
                     continue;
                 }
                 Item::Line(e) => e,
@@ -3253,6 +3258,12 @@ impl<'a> Opener<'a> {
                     "zfs",
                     "ro",
                 )?;
+                early.extend(self.mount_hidden_first(
+                    &e.file,
+                    (e.spec.as_str(), "zfs", "ro"),
+                    &all_ds,
+                    &line_files,
+                )?);
                 continue;
             }
             let Some(d) = self.resolve_spec(&e.spec) else {
@@ -3342,9 +3353,96 @@ impl<'a> Opener<'a> {
                 None
             };
             let o = parse::fs_options_fat(&fstype, &e.options, fat.as_ref());
-            self.mount_with_fstab(&d.name, &target, &fstype, &o)?;
+            let used = self.mount_with_fstab(&d.name, &target, &fstype, &o)?;
+            early.extend(self.mount_hidden_first(
+                &e.file,
+                (d.name.as_str(), fstype.as_str(), used.as_str()),
+                &all_ds,
+                &line_files,
+            )?);
         }
         self.look_into_unmounted(&looks)
+    }
+
+    /// After fstab's line at FILE was mounted from SRC (its type and the
+    /// options it was mounted with): the datasets right below it whose
+    /// mount point isn't a directory on its filesystem, and those below
+    /// them.  `zfs mount` makes a missing mount point, so the installed
+    /// system mounted those before FILE, which hides them there (a
+    /// dataset mounted by zfs-mount.service, then an ext4 at its parent).
+    /// They are mounted the same way here: FILE's mount undone, they
+    /// mounted (refused, as ever, where the filesystem below has no
+    /// directory either), FILE mounted again over them, and a note.  The
+    /// backup then holds what the installed system shows at their path,
+    /// as before audit open-4, instead of a refusal of the whole open.
+    /// Their names, for `mount_rest` to pass over.
+    fn mount_hidden_first(
+        &mut self,
+        file: &str,
+        (src, fstype, opts): (&str, &str, &str),
+        datasets: &[(String, String, String)],
+        lines: &[String],
+    ) -> R<Vec<String>> {
+        let below = |r: &str, p: &str| r.starts_with(&format!("{}/", p.trim_end_matches('/')));
+        let mut hidden: Vec<&(String, String, String)> = Vec::new();
+        for d in datasets.iter().filter(|d| below(&d.2, file)) {
+            if hidden.iter().any(|h| below(&d.2, &h.2)) {
+                hidden.push(d);
+                continue;
+            }
+            // Below another mount below FILE: on that one's filesystem.
+            let between = datasets
+                .iter()
+                .map(|o| &o.2)
+                .chain(lines)
+                .any(|o| below(&d.2, o) && below(o, file));
+            if !between && !is_mounted(self.h, &d.1) && !self.safe_target(&d.2) {
+                hidden.push(d);
+            }
+        }
+        if hidden.is_empty() {
+            return Ok(Vec::new());
+        }
+        let target = format!("{}{file}", self.o.altroot);
+        let step = Step::Mount {
+            target: target.clone(),
+        };
+        if let Err(e) = close::undo(self.h, &step) {
+            return refuse("close_failed", e);
+        }
+        self.unrecord(&step);
+        if let Some(i) = self
+            .mounts
+            .iter()
+            .rposition(|m| m.get_str("target") == Some(file))
+        {
+            self.mounts.remove(i);
+        }
+        for (ds, mp, rel) in &hidden {
+            self.mount_dataset(ds, mp, rel)?;
+            if hidden.iter().any(|h| below(rel, &h.2)) {
+                continue;
+            }
+            let files = !self.h.list(mp).is_empty();
+            self.note(format!(
+                "{}ZFS {ds}'s mount point {rel} isn't a directory on fstab's {file} ({src}), so the installed system mounts {file} over it: mounted before {file}, as there, its files are hidden under {file}{}",
+                if files { "WARNING: " } else { "" },
+                if files {
+                    " and not backed up"
+                } else {
+                    " (it holds none)"
+                }
+            ));
+        }
+        self.mount_at(
+            "mount_failed",
+            src,
+            &target,
+            &["mount", "-t", fstype, "-o", opts, src, &target],
+            fstype,
+            opts,
+        )?;
+        Ok(hidden.iter().map(|h| h.0.clone()).collect())
     }
 
     /// The installed kernel's vfat defaults (`parse::fat_defaults`), from

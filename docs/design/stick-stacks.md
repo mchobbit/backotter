@@ -84,7 +84,9 @@ writing, and records what it opened in `/run/bko-holt/source.json` for
   a typed passphrase, then each `canmount=on` dataset mounted by its
   `mountpoint`, parents first, in one path-ordered list with fstab's
   lines (an fstab mount over a dataset's parent would hide it; audit
-  open-4).  A dataset with mountpoint `legacy` (no fstab line) or `none`
+  open-4); one the fstab filesystem has no directory for is hidden on
+  the installed system too, so it is mounted before that line, with a
+  note.  A dataset with mountpoint `legacy` (no fstab line) or `none`
   is looked into read-only: one holding files is named in `unmounted`
   (nothing says where the installed system has it), an empty one noted
   (audit open-3).  The root dataset is the pool's `bootfs`,

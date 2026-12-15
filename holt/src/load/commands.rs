@@ -5251,6 +5251,7 @@ impl Builder<'_> {
                 continue;
             };
             self.unmounted_lv_note(&src, &c);
+            self.unbacked_note(&src, &c);
             let why = format!(
                 "{src}: {ty}{}",
                 s(&c, "label")

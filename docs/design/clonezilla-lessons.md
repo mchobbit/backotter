@@ -116,7 +116,13 @@ CL8 first.
     no BitLocker probe anywhere (`-FVE-FS-` is in no file).
   - A filesystem load can make but that wasn't mounted: not a backup source
     (`report/sources.rs:71-133` takes mounts only), so it is made empty.
-    *Check* that no note says so; none was found in load/.
+    *Check* that no note says so; none was found in load/.  Said since
+    2026-12-15 (audit r2stacks-3, r2bugreport-5): dump warns of each one
+    (report.rs `warn_unmounted`), lists an idle fstab automount of a
+    device here so it is mounted and backed up (`trigger_automounts`), and
+    load's plan has a `not_restored` WARNING note (load/unbacked.rs).  ESPs
+    and LVs are left out of that note (the boot stage refills an ESP; an LV
+    has its own).
   - zvols: "made empty; archivers back up files, not zvols", a note
     (`load/commands.rs:5016-5030`, `make_dataset`).
   - LVs: already raw when unmounted and holding nothing load makes

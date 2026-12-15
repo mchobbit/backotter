@@ -1911,7 +1911,11 @@ the source, the dump's `ambiguous`; the text says which of them the
 mapped disks restore and, where two or more keep the name, suggests
 renaming one), `bystanders` (`disks`: the disks attached here that
 `--only-disk` and `--exclude-disk` leave alone, never a target and never
-written; plan and status list them), and `other`.  Done's
+written; plan and status list them), `not_restored` (`device`, `what`:
+`unmounted_fs`, a filesystem the dump saw mounted nowhere; `mount`,
+fstab's mount point, where it has a line: format makes it anew and the restore puts
+nothing in it, since no backup of files has its files; an LV's is still
+`other`; load/unbacked.rs), and `other`.  Done's
 "after the first start" lines come from `token`, `pool_renamed`,
 `reformat` and the `tokens` list.
 

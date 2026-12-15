@@ -436,3 +436,148 @@ hostname=live`.
 **Versions** in the image: calamares 3.4.2-1.1+b1, cryptsetup 2:2.8.6-2,
 f2fs-tools 1.16.0-2+b2, xfsprogs 6.19.0-1, xfsdump 3.2.0-2, openrc 0.63.3-1,
 nuts-cpp 3.0.3-1, nx-overlayroot 0.50.3.
+
+## Bootstrap (N2)
+
+`testvm/realworld/nitrux-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME` installs
+7.0.0 from the rescue stick by replaying Calamares' exec sequence (Decision
+2), as peppermint-bootstrap.sh does. The tools are the live root's own:
+`casper/filesystem.squashfs` under a tmpfs overlay, chrooted into, with the
+ISO bound at `/cdrom`. Before it touches the disk it checks:
+
+- the ISO's size and SHA-512;
+- the SHA-256 of every installer file the replay was written from
+  (`INSTALLER_SUMS`). That is the confs of calamares-settings-nitrux 2.5.3
+  (7b36f00d) and the module files of Calamares v3.4.2; every mismatch is
+  listed before it stops;
+- the exec sequence;
+- grubcfg.conf's kernel_params;
+- the branding's `bootloaderEntryName`;
+- the calamares, kpmcore and cryptsetup versions;
+- that the image has a single kernel.
+
+The shellprocess steps run the commands read from their own confs, and the
+image's own `linker` and `undebianize` (their SHA-256 is printed). Header
+facts derived from the Calamares 3.4.2 and kpmcore 26.04 source:
+
+- **Layout** (doAutopartition, swap "small"):
+  - p1 is the ESP: 100 MiB at 2 MiB, GPT name `ESP`, FAT32 with no label.
+  - p2 to p4 are NX_ROOT (xfs, 23%), NX_HOME (f2fs, 67%) and NX_VAR_LIB
+    (f2fs, 10%), of the space between the ESP and the swap. Each size is
+    rounded down to whole sectors, with no alignment.
+  - p5 is `SWAP`: min(RAM rule, 8 GiB) × 1.1, capped at a tenth of the
+    space after the ESP. It exists only when that space exceeds
+    15.21 GiB + 600 MiB + swap.
+  - Every LUKS partition has GPT type Linux filesystem.
+  - kpmcore's mkfs.f2fs gets no `-O`, so partition.conf's f2fs features set
+    nothing. The mount options (`compress_algorithm=zstd:6,...`) still ask
+    for compression.
+- **The swap is encrypted**: LUKS2 with the same passphrase. Its line is in
+  crypttab, and the kernel line has `resume=/dev/mapper/luks-<swap>`.
+  `luksopenswaphookcfg` is not in the exec sequence, so nothing writes
+  `/etc/openswap.conf` (this corrects N1a's initramfs paragraph).
+- **PBKDF**:
+  - kpmcore's luksFormat passes no `--pbkdf`, so the passphrase slot gets
+    cryptsetup 2.8.6's LUKS2 default, argon2id, at its benchmarked cost.
+  - luksbootkeyfile adds `/crypto_keyfile.bin` with `--pbkdf argon2id`.
+  - So every container has two argon2id slots.
+  - GRUB must derive argon2id to open NX_ROOT (`/boot` is there). The
+    script does exactly what Calamares does: it only prints whether
+    `x86_64-efi/argon2.mod` is in the image. The rehearsal shows whether
+    GRUB unlocks, and how long it takes.
+- **grubcfg**:
+  - The image has `/etc/default/grub`, and `overwrite` and
+    `always_use_defaults` are false. So grubcfg.conf's `defaults`
+    (`GRUB_DEFAULT=saved`, `GRUB_TIMEOUT=0`, `GRUB_DISABLE_SUBMENU`, ...)
+    are **not** written; N1a's "Boot" paragraph is wrong there.
+  - It writes only `GRUB_CMDLINE_LINUX_DEFAULT` (kernel_params, cryptdevice=,
+    root=, splash with Plymouth, resume=, then the image's own parameters
+    whose names aren't there yet), `GRUB_DISTRIBUTOR='Nitrux'` and
+    `GRUB_ENABLE_CRYPTODISK=y`.
+- **Boot loader**: `grub-install --target=x86_64-efi --bootloader-id=Nitrux
+  --force` makes the NVRAM entry Nitrux. No fallback copy is made (only an
+  empty `EFI/boot`). Then grub-mkconfig, then undebianize's `update-grub`,
+  which removes `ro`.
+- **Unlock path**: one prompt is expected, at GRUB.
+  - cryptsetup-initramfs, with encrypt_hook's key file, opens `/` and the
+    swap.
+  - OpenRC's dmcrypt opens `/home` and `/var/lib`: openrcdmcryptcfg's
+    `target=`, `source=/dev/disk/by-uuid/`, `key=/crypto_keyfile.bin`.
+
+For BackShot1 only, before undebianize (after it there is no dpkg):
+
+- openssh-server, and avahi-daemon, efibootmgr and python3 if the image
+  lacks them, from Debian's snapshot archive at the image's own snapshot.
+  - The snapshot is `20260725T202958Z` testing, from the image's
+    `debian.sources`; the 2026-11-05 snapshot is not the image's.
+  - They come through the target's apt, with private lists in the target's
+    `/run`, `signed-by` the image's debian-archive-keyring.
+  - Each `.deb`'s size and SHA-256 are checked against the signed lists,
+    then `dpkg -i` installs them. Only new packages are allowed;
+    openssh-client may be upgraded.
+- An OpenRC service `ssh` (openrc-run, `sshd -t` first) in the default
+  runlevel, and avahi-daemon's if the image has none.
+- Port 22/tcp in firewalld's zone public (`/etc/firewalld/zones/public.xml`),
+  unless that zone lets ssh in already.
+- Root logs in by key only, with the fixed host key.
+
+**Where it is not the installer:**
+
+- It erases the disk first (as the other bootstraps do).
+- It never swaps on the new swap on the rescue (the mount module's swapon).
+- A mount the mount module would only warn about stops the run.
+- networkcfg's resolv.conf is the rescue's.
+- os-prober is off (a `grub.d` drop-in, removed afterwards) during
+  grub-mkconfig and undebianize's update-grub.
+- A policy-rc.d is in place while dpkg runs.
+- The users page's values are login tester, the host name HOSTNAME
+  (Calamares would suggest `<login>-Nitrux`) and a random password in
+  `/root/tester-password`.
+- Europe/Paris, en_US.UTF-8, us.
+- The swap's size comes from the rescue's MemTotal.
+
+**Rehearsal.** `testvm/realworld/nitrux-bootstrap-qemu.sh` runs three boots:
+rescue, nitrux (the passphrase typed at GRUB, from NVRAM) and
+nitrux-nodrive. It runs with OVMF's Secure Boot build (Secure Boot off),
+`-cpu host` with KVM, 8 GiB, a 40 GiB NVMe (`BKONXTEST`), SSH port 3043.
+
+- It checks:
+  - the layout against `EXPECT_LAYOUT`;
+  - the LUKS2 slots and PBKDFs;
+  - the file systems and their labels;
+  - the overlay root over `/media/root-ro`;
+  - fstab, crypttab and dmcrypt;
+  - grub.cfg and `/proc/cmdline` (overlayroot, no `ro`);
+  - one GRUB prompt and none from the initramfs;
+  - BootCurrent `\EFI\Nitrux\`;
+  - ssh and avahi under OpenRC;
+  - no passphrase leak;
+  - bs1-adopt twice (family A);
+  - `UNLOCK=attended` on the nodrive boot.
+- It prints the "Unverified" items above with what the boot shows of each
+  (`unverified.txt`).
+- bs1-adopt's changes to `/` live only in the overlay's tmpfs, so they are
+  gone at the next boot.
+
+On the host `testvm/pick-host --reserve 9 10` gives (czerny holds the ISO),
+from a `~/backotter-work/nitrux-wt` copy:
+
+```
+cd /mnt/bko-ram && WEAR_TAG=nitrux:rehearse DISK_DIR=/bkoscratch/nitrux-wt \
+  ~/backotter-work/cmp-run.sh --reserve 9 10 ~/backotter-work/nitrux-wt/testvm/realworld/nitrux-bootstrap-qemu.sh \
+  <rescue test img> /bkoscratch/rebuild-inputs/nitrux7/nitrux-contemporary-cachy-mesa-5dbf2755-amd64.iso /mnt/bko-ram/nitrux-wt
+```
+
+Settled only by the rehearsal:
+
+- whether every pinned module file is upstream's (Debian may patch them; the
+  run lists any that differ);
+- whether GRUB 2.14 unlocks argon2id here, and how long it takes;
+- whether shim or plain GRUB lands in `EFI/Nitrux`;
+- the image's `GRUB_CMDLINE_LINUX_DEFAULT`;
+- whether the initramfs asks again;
+- openssh-server's dependencies at that snapshot;
+- whether avahi-daemon is in the image;
+- the firewalld zone;
+- how bs1-adopt fares without apt (`pkg_install`) and with `/etc` on the
+  overlay.

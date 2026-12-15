@@ -1,0 +1,318 @@
+"""nitrux-bootstrap.sh (testvm/realworld: Nitrux 7.0.0, OpenRC, from the
+rescue stick, laid out as its Calamares 3.4.2 with kpmcore 26.04 does "Erase
+disk" with "Encrypt system") and its QEMU rehearsal: the arguments, the
+pins, and the installer's rules as the script's own functions run them from
+its text: doAutopartition's layout (against the same arithmetic in Python,
+and the rehearsal's EXPECT_LAYOUT), /etc/fstab and /etc/crypttab to the byte
+as the fstab module's Python formats them, openrcdmcryptcfg's lines,
+grubcfg's kernel parameters and /etc/default/grub, the shellprocess
+configurations' commands, settings.conf's exec sequence, firewalld's zone.
+No root, no disk: the script stops at its root check."""
+
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+if os.geteuid() == 0:
+    # A run past the root check erases a disk.
+    raise unittest.SkipTest("nitrux-bootstrap.sh's tests don't run as root")
+
+TESTVM = Path(__file__).resolve().parents[2]
+SCRIPT = TESTVM / "realworld" / "nitrux-bootstrap.sh"
+QEMU = TESTVM / "realworld" / "nitrux-bootstrap-qemu.sh"
+BASH = shutil.which("bash")
+TEXT = SCRIPT.read_text()
+QTEXT = QEMU.read_text()
+CODE = TEXT[TEXT.index("# --- Arguments"):]
+GIB = 1 << 30
+
+
+def function(name, text=TEXT):
+    """NAME's text from a bash file: one line `NAME() { ...; }`, or from
+    `NAME() {` to the first `}` alone on a line."""
+    m = (re.search(rf"^{re.escape(name)}\(\) {{ .*; }}\n", text, re.M)
+         or re.search(rf"^{re.escape(name)}\(\) {{[^\n]*\n.*?^}}\n", text, re.M | re.S))
+    assert m, f"no function {name}"
+    return m.group(0)
+
+
+def pinned(name):
+    m = re.search(rf"^{name}=(\S+)$", TEXT, re.M)
+    assert m, f"no {name}= in nitrux-bootstrap.sh"
+    return m.group(1)
+
+
+def quoted(name):
+    m = re.search(rf'^{name}="([^"]*)"$', TEXT, re.M | re.S)
+    assert m, f"no {name}=\"...\" in nitrux-bootstrap.sh"
+    return m.group(1)
+
+
+CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in
+                    ("ESP_GAP_BYTES", "ESP_BYTES", "GPT_OVERHEAD", "REQUIRED_B", "ESP_NAME", "SWAP_NAME", "CRYPTTAB_OPTIONS",
+                     "OPT_EFI", "OPT_F2FS"))
+CONSTANTS += "".join(f'{n}="{quoted(n)}"\n' for n in ("LAYOUT", "KERNEL_PARAMS"))
+FUNCTIONS = ["die", "check_passphrase", "bytes_to_sectors", "align_end_4k", "swap_suggestion", "layout_plan",
+             "fstab_module_disk", "disk_ssd", "fstab_line", "crypttab_line", "fstab_text", "crypttab_text",
+             "dmcrypt_append", "grub_cmdline", "grub_default_params", "grub_default_rewrite", "exec_sequence",
+             "status_version", "zone_allows_ssh", "zone_add_port22", "shellprocess_script", "deb_ok"]
+
+
+def layout_py(lss, total, mem):
+    """doAutopartition (UEFI, swap "small", encryption on), in Python."""
+    def to_sectors(b):
+        b = -(-b // lss) * lss
+        return -(-b // (1 << 20)) * (1 << 20) // lss
+
+    def align(s):
+        return s - (s + 1) % 8 if lss == 512 else s
+    first = to_sectors(2 << 20)
+    efi = to_sectors(100 << 20)
+    last = align(total - 67)
+    out = [(1, first, efi, "ESP")]
+    first += efi
+    avail = (last - first + 1) * lss
+    swap = 2 * mem if mem <= 4 * GIB else (8 * GIB if mem <= 8 * GIB else mem)
+    swap = min(swap, 8 * GIB)
+    swap = int(swap * 1.1 + 0.5)
+    swap = min(swap, avail // 10)
+    root_last = last
+    if avail > int(15.21 * GIB) + (600 << 20) + swap:
+        root_last = align(last - (swap // lss + 1))
+    else:
+        swap = 0
+    t = root_last - first + 1
+    cur, n = first, 2
+    for name, pct in (("NX_ROOT", 23), ("NX_HOME", 67), ("NX_VAR_LIB", 10)):
+        s = t * pct // 100
+        out.append((n, cur, s, name))
+        cur += s
+        n += 1
+    if swap:
+        out.append((n, root_last + 1, last - root_last, "SWAP"))
+    return "\n".join(" ".join(map(str, r)) for r in out) + "\n"
+
+
+class Base(unittest.TestCase):
+    def sh(self, body, stdin=None):
+        script = "set -euo pipefail\n" + CONSTANTS + "".join(function(f) for f in FUNCTIONS) + body
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, input=stdin, timeout=30)
+        return r.returncode, r.stdout, r.stderr
+
+    def out(self, body, stdin=None):
+        rc, out, err = self.sh(body, stdin)
+        self.assertEqual(rc, 0, err)
+        return out
+
+    def tmpfile(self, text):
+        with tempfile.NamedTemporaryFile("w", delete=False) as f:
+            f.write(text)
+        self.addCleanup(os.unlink, f.name)
+        return f.name
+
+
+class Arguments(unittest.TestCase):
+    def run_script(self, *args):
+        r = subprocess.run([BASH, str(SCRIPT), *args], capture_output=True, text=True, timeout=30)
+        return r.returncode, r.stdout + r.stderr
+
+    def test_command_lines(self):
+        iso = "/mnt/bs1-backup/backshot1/nitrux/nitrux-contemporary-cachy-mesa-5dbf2755-amd64.iso"
+        rc, out = self.run_script("BKONXTEST", iso, "/mnt/bs1-backup/backshot1/keys", "nxtest")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("run it as root", out)
+        for want, args in (("usage:", ()), ("isn't a plain serial number", ("S7X;rm", iso, "/k", "a100")),
+                           ("isn't a plain host name", ("S7X", iso, "/k", "A100")),
+                           ("absolute paths", ("S7X", "n.iso", "/k", "a100"))):
+            rc, out = self.run_script(*args)
+            self.assertEqual(rc, 1, out)
+            self.assertNotIn("run it as root", out)
+            self.assertIn(want, out)
+
+
+class Pins(unittest.TestCase):
+    def test_iso(self):
+        self.assertEqual(pinned("ISO_SHA512"), "1959bc456778c8bd93834bd4248ed42c97b48be06c7b329e144e200607941b62"
+                                               "e4db8e42e906d4e2b7fbbce4baabb1d9319d1bb8af6e90fd9c0d4a764b1f7439")
+        self.assertEqual(pinned("ISO_BYTES"), "2793234432")
+        self.assertIn("/casper/filesystem.squashfs", CODE)
+
+    def test_installer_sums(self):
+        sums = [l.split() for l in quoted("INSTALLER_SUMS").strip().splitlines()]
+        self.assertEqual(len(sums), 37)
+        for h, f in sums:
+            self.assertRegex(h, r"^[0-9a-f]{64}$")
+        files = {f for _, f in sums}
+        for m in ("settings", "partition", "grubcfg", "bootloader", "packages", "users", "fstab", "luksbootkeyfile",
+                  "shellprocess_nx-SP#03rdpkg"):
+            self.assertIn(f"etc/calamares/modules/{m}.conf" if m != "settings" else "etc/calamares/settings.conf", files)
+        self.assertIn("$MODDIR/initramfscfg/encrypt_hook", files)
+        # Every mismatch listed before the run stops.
+        self.assertIn('bad+=("/$f: sha256 $got")', CODE)
+
+    def test_luks_and_pbkdf(self):
+        # kpmcore's luksFormat (no --pbkdf: argon2id by default) and
+        # luksbootkeyfile's --pbkdf argon2id; the passphrase on stdin only.
+        self.assertIn("luksFormat", CODE)
+        self.assertNotRegex(CODE, r"luksFormat[^\n]*--pbkdf")
+        self.assertIn('luksAddKey --pbkdf "$LUKS2_HASH"', CODE)
+        self.assertEqual(pinned("LUKS2_HASH"), "argon2id")
+        self.assertNotRegex(CODE, r'cryptsetup[^\n]*"\$\(cat')
+
+
+class Layout(Base):
+    def plan(self, lss, total, mem):
+        return self.out(f"layout_plan {lss} {total} {mem}\n")
+
+    def test_against_python(self):
+        for total, mem in ((40 * GIB // 512, 8 * GIB), (40 * GIB // 512, 2 * GIB), (16 * GIB // 512, 8 * GIB),
+                           (1953525168, 64 * GIB), (500118192, 16 * GIB), (31 * GIB // 512 + 7, 3 * GIB)):
+            self.assertEqual(self.plan(512, total, mem), layout_py(512, total, mem), (total, mem))
+        self.assertEqual(self.plan(4096, 40 * GIB // 4096, 8 * GIB), layout_py(4096, 40 * GIB // 4096, 8 * GIB))
+
+    def test_rehearsal_expects_the_plan(self):
+        want = re.search(r'^EXPECT_LAYOUT="([^"]*)"', QTEXT, re.M).group(1) + "\n"
+        self.assertEqual(self.plan(512, 40 * GIB // 512, 8 * GIB), want)
+        # Any RAM over 4 GiB gives the same plan on this disk (a tenth).
+        self.assertEqual(self.plan(512, 40 * GIB // 512, 7 * GIB + 900 * (1 << 20)), want)
+
+    def test_small_disk_no_swap(self):
+        p = self.plan(512, 16 * GIB // 512, 8 * GIB)
+        self.assertNotIn("SWAP", p)
+        self.assertEqual(len(p.splitlines()), 4)
+
+
+class Files(Base):
+    U = ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222",
+         "33333333-3333-4333-8333-333333333333", "44444444-4444-4444-8444-444444444444"]
+
+    def test_fstab(self):
+        m = ["luks-" + u for u in self.U]
+        out = self.out(f'fstab_text ABCD-1234 {m[0]} {m[1]} {m[2]} {m[3]} defaults,inode64,discard yes\n')
+        f2 = pinned("OPT_F2FS")
+        line = "{:41} {:<14} {:<7} {:<10} 0 {}".format
+        want = [line("UUID=ABCD-1234", "/boot/efi", "vfat", "umask=0077", 2),
+                line("/dev/mapper/" + m[0], "/", "xfs", "defaults,inode64,discard", 1),
+                line("/dev/mapper/" + m[1], "/home", "f2fs", f2, 2),
+                line("/dev/mapper/" + m[2], "/var/lib", "f2fs", f2, 2),
+                line("/dev/mapper/" + m[3], "swap", "swap", "defaults", 0),
+                line("tmpfs", "/tmp", "tmpfs", "defaults,noatime,mode=1777", 0)]
+        self.assertEqual(out.splitlines()[7:], want)
+        self.assertTrue(out.startswith("# /etc/fstab: static file system information.\n"))
+        out = self.out(f'fstab_text ABCD-1234 {m[0]} {m[1]} {m[2]} "" defaults,inode64 no\n')
+        self.assertEqual(len(out.splitlines()), 11)
+
+    def test_crypttab_and_dmcrypt(self):
+        args = " ".join(f"luks-{u} {u}" for u in self.U)
+        out = self.out(f"crypttab_text /crypto_keyfile.bin {args}\n")
+        want = ["{:21} {:<45} {} {}".format("luks-" + u, "UUID=" + u, "/crypto_keyfile.bin", "luks") for u in self.U]
+        self.assertEqual(out.splitlines()[13:], want)
+        out = self.out(f"dmcrypt_append luks-{self.U[1]} {self.U[1]}\n")
+        self.assertEqual(out, f"\ntarget=luks-{self.U[1]}\nsource=/dev/disk/by-uuid/{self.U[1]}\nkey=/crypto_keyfile.bin\n")
+
+
+class Grub(Base):
+    def test_cmdline(self):
+        out = self.out("grub_cmdline RU luks-RU yes luks-S quiet splash resume=x amd_prefcore=disabled loglevel=3 foo=1\n").split()
+        kp = quoted("KERNEL_PARAMS").split()
+        self.assertEqual(out[:len(kp)], kp)
+        self.assertIn("overlayroot=tmpfs:swap=1,recurse=0", kp)
+        self.assertEqual(out[len(kp):], ["cryptdevice=UUID=RU:luks-RU", "root=/dev/mapper/luks-RU", "splash",
+                                         "resume=/dev/mapper/luks-S", "loglevel=3", "foo=1"])
+        out = self.out("grub_cmdline RU luks-RU no '' \n").split()
+        self.assertNotIn("splash", out)
+        self.assertFalse(any(w.startswith("resume=") for w in out))
+
+    def test_default_rewrite(self):
+        f = self.tmpfile('GRUB_DEFAULT=0\nGRUB_DISTRIBUTOR="Nitrux"\n  GRUB_CMDLINE_LINUX_DEFAULT="quiet a=1"  \n'
+                         'GRUB_ENABLE_CRYPTODISK=y\nGRUB_DISABLE_OS_PROBER=false\n')
+        self.assertEqual(self.out(f"grub_default_params {f}\n"), "quiet\na=1\n")
+        out = self.out(f"grub_default_rewrite {f} 'x y' Nitrux\n")
+        self.assertEqual(out, "GRUB_DEFAULT=0\nGRUB_DISTRIBUTOR='Nitrux'\nGRUB_CMDLINE_LINUX_DEFAULT='x y'\n"
+                              "GRUB_ENABLE_CRYPTODISK=y\nGRUB_DISABLE_OS_PROBER=false\n")
+
+
+class Sequence(Base):
+    SP04 = r'''---
+dontChroot: false
+timeout: 120
+script:
+  - "sed -i '/^\\[terminal\\]/,/^\\[/ s|^\\( *vt *= *\\).*|\\17|' ${ROOT}/etc/greetd/config.toml"
+  - "rm -f ${ROOT}/usr/bin/linker"
+'''
+
+    def test_shellprocess_script(self):
+        f = self.tmpfile(self.SP04)
+        self.assertEqual(self.out(f"shellprocess_script {f}\n"),
+                         "sed -i '/^\\[terminal\\]/,/^\\[/ s|^\\( *vt *= *\\).*|\\17|' //etc/greetd/config.toml\n"
+                         "rm -f //usr/bin/linker\n")
+
+    def test_shellprocess_sed_runs(self):
+        f = self.tmpfile(self.SP04)
+        cmd = self.out(f"shellprocess_script {f}\n").splitlines()[0].replace("//etc/greetd/config.toml", "$1")
+        toml = self.tmpfile('[terminal]\nvt = "next"\n\n[default_session]\nuser = "_greetd"\n')
+        subprocess.run([BASH, "-c", cmd, "sh", toml], check=True)
+        self.assertIn("vt = 7\n", Path(toml).read_text())
+
+    def test_exec_sequence(self):
+        seq = quoted("EXEC_SEQUENCE").split()
+        conf = ("---\nsequence:\n- show:\n  - welcome\n\n- exec:\n" + "".join(f"  - {m}\n" for m in seq)
+                + "\n- show:\n  - finished\n")
+        self.assertEqual(self.out(f"exec_sequence {self.tmpfile(conf)}\n").split(), seq)
+        self.assertNotIn("luksopenswaphookcfg", seq)
+        self.assertEqual(seq[0], "partition")
+        self.assertEqual(seq[-1], "umount")
+
+
+class Firewall(Base):
+    def test_zone(self):
+        z = self.tmpfile('<?xml version="1.0"?>\n<zone>\n  <short>Public</short>\n  <service name="dhcpv6-client"/>\n</zone>\n')
+        rc, _, _ = self.sh(f"zone_allows_ssh {z}\n")
+        self.assertNotEqual(rc, 0)
+        z2 = self.tmpfile(self.out(f"zone_add_port22 {z}\n"))
+        self.assertIn('<port port="22" protocol="tcp"/>\n</zone>', Path(z2).read_text())
+        self.out(f"zone_allows_ssh {z2}\n")
+        self.out(f"zone_allows_ssh {self.tmpfile('<zone><service name=\"ssh\"/></zone>')}\n")
+
+
+class Rehearsal(unittest.TestCase):
+    def test_bash_n(self):
+        for s in (SCRIPT, QEMU):
+            r = subprocess.run([BASH, "-n", str(s)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f"{s.name}: {r.stderr}")
+
+    def test_shellcheck(self):
+        sc = shutil.which("shellcheck")
+        if not sc:
+            self.skipTest("no shellcheck")
+        r = subprocess.run([sc, "-S", "warning", str(SCRIPT), str(QEMU)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_qemu_usage_and_paths(self):
+        r = subprocess.run([BASH, str(QEMU)], capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("usage: nitrux-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]", r.stderr)
+        with tempfile.TemporaryDirectory() as t:
+            r = subprocess.run([BASH, str(QEMU), "test.img", "/x/n.iso", t], capture_output=True, text=True, timeout=30)
+            self.assertIn("take absolute paths", r.stderr)
+            self.assertEqual(os.listdir(t), [])
+
+    def test_port_is_its_own(self):
+        port = re.search(r"^PORT=\$\{4:-(\d+)\}", QTEXT, re.M).group(1)
+        for other in (TESTVM / "realworld").glob("*-bootstrap-qemu.sh"):
+            if other != QEMU:
+                self.assertNotRegex(other.read_text(), rf"(?m)^PORT=\$\{{\d:-{port}\}}", other.name)
+
+    def test_boots_and_checks(self):
+        for s in ("vm rescue rescue", "vm nitrux drive typed", "vm nitrux-nodrive - typed", "OVMF_CODE_4M.secboot.fd",
+                  "-cpu host", "BKO-NITRUX-INSTALL-OK", "UNLOCK=attended", "lowerdir=/media/root-ro", "unverified\n"):
+            self.assertIn(s, QTEXT)
+        self.assertIn("family=A generator=initramfs-tools", function("want_family_a", QTEXT))
+
+
+if __name__ == "__main__":
+    unittest.main()

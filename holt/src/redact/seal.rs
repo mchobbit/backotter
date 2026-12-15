@@ -123,17 +123,112 @@ impl Sealer {
             .any(|s| s.from == from && s.edge == Edge::Word)
     }
 
-    pub(super) fn bin(&mut self, from: Vec<u8>, to: Vec<u8>, short: bool) {
+    pub(super) fn bin(&mut self, from: Vec<u8>, to: Vec<u8>, short: bool) -> bool {
         if from != to && !self.r.bin.iter().any(|(f, _, _)| *f == from) {
             self.r.bin.push((from, to, short));
+            return true;
+        }
+        false
+    }
+
+    /// A name's bytes in a blob: an EFI load option's UTF-16 description
+    /// (OVMF's "UEFI QEMU NVMe Ctrl SERIAL 1", a firmware's USB or SATA
+    /// entry with its disk's serial), its optional data, an overlay path's
+    /// bytes, boot code's embedded config (GRUB's search.fs_label).  A blob
+    /// keeps its length and every offset in it, so the name's stand-in has
+    /// the name's length (`standin`), which the pseudonym seldom has
+    /// (serial1 for a 13-character serial: deepin25's HoltTest2 dump).
+    /// The name as it is, in lower and in upper case, each as UTF-8 and as
+    /// UTF-16LE, where that is 8 bytes or more (as `ascii_bin`).  Each
+    /// stand-in maps back in text too: load writes a load option's
+    /// optional data into its plan as text.
+    pub(super) fn name_bin(&mut self, orig: &str, pseudo: &str) {
+        let mut forms: Vec<String> = vec![orig.to_string()];
+        for f in [orig.to_ascii_lowercase(), orig.to_ascii_uppercase()] {
+            if !forms.contains(&f) {
+                forms.push(f);
+            }
+        }
+        for f in forms {
+            let wide = utf16le(&f);
+            let units = wide.len() / 2;
+            for (from, n, is_wide) in [(f.as_bytes().to_vec(), f.len(), false), (wide, units, true)]
+            {
+                if from.len() < 8 || self.r.bin.iter().any(|(x, _, _)| *x == from) {
+                    continue;
+                }
+                let Some(t) = self.standin(&f, pseudo, n, is_wide) else {
+                    continue;
+                };
+                let to = if is_wide {
+                    utf16le(&t)
+                } else {
+                    t.as_bytes().to_vec()
+                };
+                if self.bin(from, to, false) && !self.r.bin_text.iter().any(|(_, x)| *x == t) {
+                    self.r.bin_text.push((f.clone(), t));
+                }
+            }
+        }
+    }
+
+    /// N ASCII characters to stand for FORM (one of a name's forms, whose
+    /// pseudonym is PSEUDO) in a blob: the pseudonym padded with x's
+    /// (`serial1xxxxxx`), or where it is longer than N (or not ASCII), x's
+    /// and a number (`xxx1`); in FORM's case (lower, upper, or the first
+    /// letter upper for mixed case), so a name's forms have stand-ins of
+    /// their own.  Not one a blob, the text, or another name's stand-in
+    /// has already: `unbytes` and `unredact` take it back to FORM only.
+    /// `wide`: the stand-in goes in as UTF-16LE.
+    fn standin(&mut self, form: &str, pseudo: &str, n: usize, wide: bool) -> Option<String> {
+        let up = form.bytes().any(|c| c.is_ascii_uppercase());
+        let low = form.bytes().any(|c| c.is_ascii_lowercase());
+        let shape = |s: &str| -> String {
+            let l = s.to_ascii_lowercase();
+            if up && !low {
+                l.to_ascii_uppercase()
+            } else if up {
+                l[..1].to_ascii_uppercase() + &l[1..]
+            } else {
+                l
+            }
+        };
+        let pad = if up && !low { "X" } else { "x" };
+        let taken = |s: &Self, t: &str| {
+            let b = if wide {
+                utf16le(t)
+            } else {
+                t.as_bytes().to_vec()
+            };
+            s.r.bin.iter().any(|(f, x, _)| *f == b || *x == b)
+                || s.r.bin_text.iter().any(|(f, x)| x == t && f != form)
+                || s.c.blobs.iter().any(|h| crate::bytes::contains(h, &b))
+                || s.corpus_lc.contains(&t.to_ascii_lowercase())
+        };
+        if pseudo.is_ascii() && !pseudo.is_empty() && pseudo.len() <= n {
+            let t = shape(&format!("{pseudo}{}", pad.repeat(n - pseudo.len())));
+            if !taken(self, &t) {
+                return Some(t);
+            }
+        }
+        loop {
+            let c = self.counters.entry("bin").or_insert(0);
+            *c += 1;
+            let num = c.to_string();
+            if num.len() >= n {
+                return None;
+            }
+            let t = shape(&format!("{}{num}", "x".repeat(n - num.len())));
+            if !taken(self, &t) {
+                return Some(t);
+            }
         }
     }
 
     pub(super) fn ascii_bin(&mut self, from: &str, to: &str) {
         if from.len() == to.len() && from.len() >= 8 {
             self.bin(from.as_bytes().to_vec(), to.as_bytes().to_vec(), false);
-            let u16 = |s: &str| s.bytes().flat_map(|c| [c, 0]).collect::<Vec<u8>>();
-            self.bin(u16(from), u16(to), false);
+            self.bin(utf16le(from), utf16le(to), false);
         }
     }
 
@@ -245,4 +340,9 @@ impl Sealer {
             || self.c.os_words.contains(&l)
             || l.starts_with("localhost")
     }
+}
+
+/// S as UTF-16LE: how EFI load options hold text.
+pub(super) fn utf16le(s: &str) -> Vec<u8> {
+    s.encode_utf16().flat_map(u16::to_le_bytes).collect()
 }

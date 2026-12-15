@@ -6,6 +6,7 @@ use super::spans::{
 };
 use super::tables::{generic_qube, is_mbr_partuuid, release_label};
 
+mod binary;
 mod collect;
 mod forms;
 mod inverse;

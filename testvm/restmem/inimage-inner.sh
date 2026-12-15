@@ -29,7 +29,8 @@
 # the kernel's OOM lines; df of /run, /tmp, / and /dev/shm before and
 # after, and of /run in each sample (load keeps its list of every restored
 # path, atimes.before.gz, in /run/bko-holt, a tmpfs).
-# On a bko.lowmem boot (inimage.sh --lowmem) load runs as bko-stick-restore
+# On a low-RAM boot (inimage.sh --lowmem's bko.lowmem, or --default's
+# automatic mode under 3.0 GiB) load runs as bko-stick-restore
 # runs it there: under the image's own lowmem_cap (bko-stick-lib, sourced by
 # a bash wrapper that then execs load), which exports BKO_ARCHIVER_THREADS,
 # GOMAXPROCS and RAYON_NUM_THREADS and pins the run to that many CPUs; what it
@@ -54,6 +55,7 @@ cat /sys/block/zram0/disksize >"$O/zram-disksize" 2>/dev/null
 findmnt -no SOURCE,FSTYPE,SIZE /cdrom >"$O/cdrom.txt" 2>&1
 du -sm /cdrom >"$O/cdrom-du.txt" 2>/dev/null
 cat /proc/cmdline >"$O/cmdline"
+cat /run/backotter-lowmem >"$O/lowmem-mark" 2>/dev/null || true
 if [ -n "$RUNSIZE" ]; then mount -o remount,size="$RUNSIZE" /run || { echo "can't remount /run size=$RUNSIZE" >"$O/error"; exit 2; }; fi
 df -k /run /tmp / /dev/shm >"$O/df.before" 2>&1
 if [ -x "$R/bko-holt" ]; then HOLT=$R/bko-holt
@@ -103,9 +105,14 @@ sample() {
         sleep 0.5
     done
 }
-# The low-RAM wrapper, on a bko.lowmem boot: the image's lowmem_cap, then load.
+# The low-RAM wrapper, on a low-RAM boot (bko.lowmem, or the initrd's mark of
+# the automatic low-RAM mode, /run/backotter-lowmem: inimage.sh --default under
+# 3.0 GiB; bko-stick-lib's lowmem_mode takes the same two): the image's
+# lowmem_cap, then load.
 set --
-case " $(cat /proc/cmdline) " in
+lowmem=" $(cat /proc/cmdline) "
+[ ! -e /run/backotter-lowmem ] || lowmem=" bko.lowmem "
+case $lowmem in
     *" bko.lowmem "*)
         cat >"$O/lowmem-run" <<'EOF'
 #!/bin/bash

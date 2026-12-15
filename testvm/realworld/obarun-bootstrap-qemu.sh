@@ -56,6 +56,33 @@
 # rehearsal takes) must be free on 127.0.0.1; vm() checks it.  ADD_SSH_KEY=FILE
 # is stick/add-ssh-key.sh, where it isn't ../../stick's.
 #
+# TARGET_BUS=virtio puts the internal disk on virtio-blk (serial
+# BKOOBARUNTEST still, /dev/vda, on the root bus) instead of NVMe behind a
+# root port; the install is the same.
+#
+# GUEST_OUT=DIR (TARGET_BUS virtio, its default then) builds HoltTest1's
+# guest instead: DIR is ~/backotter-work/vms/obarun on the one host that has
+# it (the user's OS-branch exception, 2026-12-15: not in the vm-store,
+# docs/design/obarun.md "HoltTest guest").  On virtio because mkinitcpio's
+# autodetect keeps only the modules of the devices the install saw (the
+# stick's sysfs): an NVMe install's image has no virtio_blk, and ht1.sh's
+# boots are virtio.  obarun-bootstrap.sh's image check then wants the
+# virtio disk's drivers (virtio_blk and its controller's) in every image;
+# the boot below proves them.  The firmware is vm-run --uefi
+# --no-secure-boot's (OVMF_CODE_4M.fd on a plain q35, no SMM), so
+# grub-install's NVRAM entry is made in the variable store that ht1.sh
+# boots the guest on.  The boots: rescue as above; obarun, the disk alone,
+# the passphrase typed, with the same checks; no obarun-again (the guest is
+# booted once).  On a PASS DIR gets, as ht1.sh reads a guest's folder
+# (DIR's name is the guest's):
+#   NAME.qcow2       the installed disk, after one clean power-off
+#   uefi-vars.fd     OVMF's variables, with the "obarun" entry for
+#                    \EFI\obarun\grubx64.efi (EFI/BOOT/BOOTX64.EFI is there too)
+#   vm-run-options   --uefi --no-secure-boot
+#   id_ed25519{,.pub}  root's login key
+#   luks-passphrase  the volume's passphrase, as typed (no final newline)
+# DIR must not exist; it is made as DIR.part and renamed at the end.
+#
 # Run it under `cmp-run.sh --reserve 8 12` with WEAR_TAG=obarun:rehearse and
 # DISK_DIR on /bkoscratch, on a host `pick-host --reserve 8 12` gives
 # (QEMU's 8 GiB and its overhead; in WORK_DIR the stick's copy and the fake
@@ -73,7 +100,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKOOBARUNTEST HOST=obaruntest
 SIZE=40G
-TDEV=nvme0n1 ROOTP=/dev/nvme0n1p2 ESPP=/dev/nvme0n1p1
+GUEST_OUT=${GUEST_OUT:-}
+TARGET_BUS=${TARGET_BUS:-$([[ -n $GUEST_OUT ]] && echo virtio || echo nvme)}
 LOADER='EFI.obarun.grubx64.efi'   # \EFI\obarun\grubx64.efi, as efibootmgr -v prints it (grep -i)
 BIG=mybig512                       # as bs1.conf's BACKUP_LABEL
 B=/mnt/bs1-backup                  # where the stick has it, as backshot1's $DRIVE
@@ -85,6 +113,46 @@ die() { echo "obarun-bootstrap-qemu: $*" >&2; exit 1; }
 check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
 # The installed system's power-off.
 OFF='poweroff || 66 poweroff'
+# target_dev BUS: "TDEV ROOTP ESPP" for the internal disk on BUS (as the
+# stick and the installed system both name it: the stick's own disks are USB).
+target_dev() {
+    case $1 in
+    nvme) echo "nvme0n1 /dev/nvme0n1p2 /dev/nvme0n1p1" ;;
+    virtio) echo "vda /dev/vda2 /dev/vda1" ;;
+    *) return 1 ;;
+    esac
+}
+# guest_out_ok DIR: DIR can be made a guest's folder: a plain guest name,
+# and neither DIR nor DIR.part there yet.
+guest_out_ok() {
+    [[ $(basename "$1") =~ ^[a-z0-9][a-z0-9._-]*$ ]] || { echo "GUEST_OUT $1: its name isn't a plain guest name" >&2; return 1; }
+    [[ ! -e $1 && ! -L $1 ]] || { echo "GUEST_OUT $1 exists already: move it away first" >&2; return 1; }
+    [[ ! -e $1.part && ! -L $1.part ]] || { echo "GUEST_OUT: $1.part is left from an earlier run: remove it first" >&2; return 1; }
+}
+# guest_dir DISK VARS KEYS PASS DIR: ht1.sh's guest folder DIR (NAME, DIR's
+# name): NAME.qcow2 from DISK, uefi-vars.fd from VARS, vm-run-options, root's
+# key KEYS/id_ed25519{,.pub}, luks-passphrase from PASS; made in DIR.part,
+# then renamed.
+guest_dir() {
+    local disk=$1 vars=$2 keys=$3 pass=$4 out=$5 tmp name
+    name=$(basename "$out") tmp=$out.part
+    guest_out_ok "$out" || return 1
+    mkdir -p "$(dirname "$out")" && mkdir -m 755 "$tmp" || return 1
+    qemu-img convert -O qcow2 "$disk" "$tmp/$name.qcow2" &&
+        install -m 644 "$vars" "$tmp/uefi-vars.fd" &&
+        echo "--uefi --no-secure-boot" >"$tmp/vm-run-options" &&
+        install -m 600 "$keys/id_ed25519" "$tmp/id_ed25519" &&
+        install -m 644 "$keys/id_ed25519.pub" "$tmp/id_ed25519.pub" &&
+        install -m 600 "$pass" "$tmp/luks-passphrase" &&
+        mv "$tmp" "$out"
+}
+tdev=$(target_dev "$TARGET_BUS") || die "TARGET_BUS=$TARGET_BUS: nvme or virtio"
+read -r TDEV ROOTP ESPP <<<"$tdev"
+if [[ -n $GUEST_OUT ]]; then
+    [[ $TARGET_BUS == virtio ]] || die "GUEST_OUT needs TARGET_BUS=virtio: mkinitcpio's autodetect keeps the install's disk drivers only, so an NVMe install boots on NVMe only"
+    [[ $GUEST_OUT == /* ]] || GUEST_OUT=$PWD/$GUEST_OUT
+    guest_out_ok "$GUEST_OUT" || exit 1
+fi
 
 [[ $IMG == /* && $ISO == /* ]] || die "TEST_IMG and ISO take absolute paths (cmp-run.sh runs this from ~/backotter-work)"
 mkdir -p "$W"
@@ -137,15 +205,22 @@ put() { ON_TIMEOUT=3600 on backotter "sudo -n sh -c 'umask 077 && mkdir -p \"\$(
 
 qemu_pid=
 vm() {      # vm NAME [rescue]: starts QEMU in the background
-    local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL"
-             -device "pcie-root-port,id=diskport,bus=pcie.0,addr=0x10,chassis=1,slot=1"
-             -device "nvme,drive=internal,serial=$SERIAL,bus=diskport,addr=0x0")
+    local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL")
+    case $TARGET_BUS in
+    nvme) d+=(-device "pcie-root-port,id=diskport,bus=pcie.0,addr=0x10,chassis=1,slot=1"
+              -device "nvme,drive=internal,serial=$SERIAL,bus=diskport,addr=0x0") ;;
+    virtio) d+=(-device "virtio-blk-pci,drive=internal,serial=$SERIAL") ;;
+    esac
     local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
     # hpet=off: with QEMU's HPET the CMOS RTC's update interrupt never
     # arrives and hwclock --hctosys fails (docs/design/kaos.md, rehearsal 6).
     # shellcheck disable=SC2054  # QEMU's own commas
     local fw=(-machine q35,smm=on,hpet=off -global driver=cfi.pflash01,property=secure,value=on
               -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")
+    # The guest's: vm-run --uefi --no-secure-boot's firmware, whose store
+    # uefi-vars.fd is (OVMF_CODE_4M.fd: no SMM, so no secure flash).
+    # shellcheck disable=SC2054
+    [[ -z $GUEST_OUT ]] || fw=(-machine q35,hpet=off -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd")
     case ${2:-} in
     rescue) d+=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1" "${big[@]}") ;;
     esac
@@ -170,9 +245,11 @@ wait_ssh() {     # wait_ssh USER SECONDS
     done
     return 1
 }
-vm_off() {      # vm_off USER CMD: CMD powers it off; then waits, and kills only this QEMU
+off_clean=0
+vm_off() {      # vm_off USER CMD: CMD powers it off; then waits, and kills only this QEMU (off_clean=1: it went by itself)
     ON_TIMEOUT=60 on "$1" "$2" >/dev/null 2>&1 || true
-    for _ in $(seq 120); do kill -0 "$qemu_pid" 2>/dev/null || break; sleep 1; done
+    off_clean=0
+    for _ in $(seq 120); do kill -0 "$qemu_pid" 2>/dev/null || { off_clean=1; break; }; sleep 1; done
     vm_kill
 }
 vm_kill() {
@@ -257,6 +334,10 @@ echo "  obarun-bootstrap.sh: exit $rc after $((SECONDS - t0)) s (bootstrap.log)"
 grep -E '^(== |obinstall-cli took|kernel |/boot/initramfs|sshd -T|66 status sshd|disk driver |obarun-bootstrap: )' "$W/bootstrap.log" | tail -n 40 || true
 tail -n 3 "$W/bootstrap.log"
 check "obarun-bootstrap.sh ran to the end" grep -qx BKO-OBARUN-INSTALL-OK "$W/bootstrap.log"
+# The image check's list of the disk's drivers (from the stick's sysfs),
+# which every image had to hold: on virtio, virtio_blk among them.
+[[ $TARGET_BUS != virtio ]] ||
+    check "the images were checked for the virtio disk's driver (virtio_blk)" grep -qE '^kernel .*; disk drivers (.* )?virtio_blk( |$)' "$W/bootstrap.log"
 check "the passphrase is in neither log" sh -c "! grep -qaF -f '$PASS' '$W/bootstrap.log' '$W/console-rescue.log'"
 check "nothing of the target is still mounted" on backotter "! findmnt -rn -o SOURCE | grep -qE '$TDEV|/dev/mapper/cryptroot'"
 check "no LUKS mapping is left open" on backotter "! test -e /dev/mapper/cryptroot"
@@ -306,7 +387,11 @@ booted() {
 }
 
 if ((${#fails[@]} == 0)); then
-    echo "== obarun: the disk alone, from NVRAM, the passphrase typed at the encrypt hook's prompt"
+    if [[ -n $GUEST_OUT ]]; then
+        echo "== obarun: the disk alone (HoltTest's guest), from NVRAM, the passphrase typed at the encrypt hook's prompt"
+    else
+        echo "== obarun: the disk alone, from NVRAM, the passphrase typed at the encrypt hook's prompt"
+    fi
     t0=$SECONDS
     vm obarun
     typer obarun 20 30 45 60 80 100 130 160 200 240
@@ -356,7 +441,23 @@ if ((${#fails[@]} == 0)); then
     vm_kill
 fi
 
-if ((${#fails[@]} == 0)); then
+if ((${#fails[@]} == 0)) && [[ -n $GUEST_OUT ]]; then
+    # HoltTest's guest: the disk as that boot left it (powered off by 66),
+    # and the store it booted from.
+    echo "== guest: $GUEST_OUT"
+    check "the installed system powered itself off (a clean disk to copy)" test "$off_clean" = 1
+    if command -v virt-fw-vars >/dev/null; then
+        check "the store has \"obarun\" for \\EFI\\obarun\\grubx64.efi on a partition (ht1.sh's GV_ENTRY)" \
+            sh -c "virt-fw-vars -i '$W/vars.fd' --print 2>/dev/null | grep -E '^Boot[0-9A-F]{4} ' | grep -F 'title=\"obarun\"' | grep -qi 'devpath=Partition(.*$LOADER'"
+    else
+        echo "  note  no virt-fw-vars here: the store's entry not read back (the boot above came through it)"
+    fi
+    ((${#fails[@]})) ||
+        check "the guest's folder is made (NAME.qcow2, uefi-vars.fd, vm-run-options, id_ed25519, luks-passphrase)" \
+            guest_dir "$INTERNAL" "$W/vars.fd" "$K" "$PASS" "$GUEST_OUT"
+fi
+
+if ((${#fails[@]} == 0)) && [[ -z $GUEST_OUT ]]; then
     echo "== obarun-again: the disk alone, typed again"
     t0=$SECONDS
     vm obarun-again

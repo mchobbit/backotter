@@ -2366,5 +2366,107 @@ class Ht1BootStatePid1(unittest.TestCase):
         self.assertEqual(self.run_it("runit", "/usr/bin/runit", (), rundir=False), ["unknown init"])
 
 
+class Ht1BootState66(unittest.TestCase):
+    """ht1.sh's BOOTSTATE under 66 (Obarun: PID 1 66-scandir, docs/design/obarun.md): every
+    service `66 status`'s tree lists as enabled, by its own `66 status NAME` Status line,
+    waited for while one is changing, then "down NAME" for each neither up nor done.  Over a
+    stand-in /proc, a stub 66 (coloured, as 66 colours its words) and the few tools BOOTSTATE
+    calls; by every POSIX shell here, and by zsh (root's login shell on Obarun) where it is."""
+
+    HT1 = open(os.path.join(WT, "testvm", "holttest1d", "ht1.sh"), encoding="utf-8").read()
+    TOOLS = ("awk", "cat", "grep", "readlink", "rm", "sed", "sort")
+    TREE = ("Name        : global\nIn tree: global\n\\\n"
+            "|-sshd-log (pid=765, state=Enabled, type=classic, tree=global)\n"
+            "|-sshd (pid=767, state=Enabled, type=classic, tree=global)\n"
+            "|-old (pid=0, state=Disabled, type=classic, tree=global)\n"
+            "`-66-userd (pid=773, state=Enabled, type=classic, tree=global)\n\n"
+            "In tree: boot\n\\\n"
+            "|-boot@system:mount-proc (pid=done, state=Enabled, type=oneshot, tree=boot)\n"
+            "|-boot@system:hwclock (pid=down, state=Enabled, type=oneshot, tree=boot)\n"
+            "`-boot@system (pid=done, state=Enabled, type=module, tree=boot)\n")
+    # (66's own tree drawing has \033 colours around the names too.)
+    STUB66 = """#!/bin/sh
+if [ $# -eq 1 ]; then printf '\\033[1m'; cat "$S/tree"; printf '\\033[0m'; exit 0; fi
+f="$S/st-$2"
+[ -f "$f" ] || exit 1
+if [ -f "$f.first" ]; then st=$(cat "$f.first"); rm -f "$f.first"; else st=$(cat "$f"); fi
+[ -n "$st" ] || exit 0
+printf 'Name        : %s\\nVersion     : 0.9.2.0\\nStatus      : \\033[1;32m%s\\033[0m\\nType        : classic\\n' "$2" "$st"
+"""
+    UP = {"sshd-log": "enabled, up (pid 765) since 2s by boot", "sshd": "enabled, up (pid 767) since 2s by boot",
+          "66-userd": "enabled, up (pid 773) since 2s by boot", "boot@system:mount-proc": "enabled, done since 4s by boot",
+          "boot@system:hwclock": "enabled, done since 4s by boot", "boot@system": "enabled, done since 4s by boot",
+          "old": "disabled, down"}
+
+    def run_it(self, status, first=None, comm="66-scandir", shell="/bin/sh"):
+        """BOOTSTATE's (stdout lines, stderr): PID 1 COMM, `66 status NAME`'s Status STATUS[NAME]
+        (FIRST[NAME] on the first call), under SHELL."""
+        text = re.search(r"^BOOTSTATE='(.*?)'$", self.HT1, re.M | re.S)[1]
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            for x in ("bin", "proc/1", "run", "s"):
+                os.makedirs(os.path.join(d, x))
+            with open(os.path.join(d, "proc/1/comm"), "w") as f:
+                f.write(comm + "\n")
+            os.symlink("/usr/bin/66-scandir", os.path.join(d, "proc/1/exe"))
+            with open(os.path.join(d, "s", "tree"), "w") as f:
+                f.write(self.TREE)
+            for n, st in status.items():
+                with open(os.path.join(d, "s", "st-" + n), "w") as f:
+                    f.write(st)
+            for n, st in (first or {}).items():
+                with open(os.path.join(d, "s", f"st-{n}.first"), "w") as f:
+                    f.write(st)
+            for n in self.TOOLS:
+                os.symlink(shutil.which(n), os.path.join(d, "bin", n))
+            # A clock that sleep moves: date +%s says the seconds slept so far.
+            with open(os.path.join(d, "s", "clock"), "w") as f:
+                f.write("1000\n")
+            for n, body in (("66", self.STUB66), ("timeout", 'shift; exec "$@"'), ("date", 'cat "$S/clock"'),
+                            ("sleep", 'c=$(cat "$S/clock"); echo $((c + $1)) >"$S/clock"')):
+                with open(os.path.join(d, "bin", n), "w") as f:
+                    f.write(body if body.startswith("#!") else "#!/bin/sh\n" + body + "\n")
+                os.chmod(os.path.join(d, "bin", n), 0o755)
+            text = text.replace("/proc/", f"{d}/proc/").replace("/run/systemd/", f"{d}/run/systemd/")
+            r = subprocess.run([shell, "-c", text], capture_output=True, text=True, timeout=60,
+                               env={"PATH": f"{d}/bin", "S": f"{d}/s"})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.splitlines(), r.stderr
+
+    def shells(self):
+        return [s for s in (shutil.which("sh"), shutil.which("bash"), shutil.which("dash"), shutil.which("zsh")) if s]
+
+    def test_settled(self):
+        for sh in self.shells():
+            with self.subTest(shell=sh):
+                self.assertEqual(self.run_it(self.UP, shell=sh), (["66"], ""))
+
+    def test_down_and_failed(self):
+        st = {**self.UP, "boot@system:hwclock": "enabled, down (exitcode 1) since 4s by boot", "66-userd": "enabled, failed"}
+        for sh in self.shells():
+            with self.subTest(shell=sh):
+                out, _ = self.run_it(st, shell=sh)
+                self.assertEqual(out, ["66", "down 66-userd", "down boot@system:hwclock"])
+
+    def test_waits_while_one_changes(self):
+        for word in ("starting", "stopping", "finishing", "restarting"):
+            for sh in self.shells():
+                with self.subTest(word=word, shell=sh):
+                    out, err = self.run_it(self.UP, first={"sshd": f"enabled, {word} since 1s by boot"}, shell=sh)
+                    self.assertEqual(out, ["66"])
+                    self.assertEqual(err, "bootstate: waited 2 s for 66\n")
+
+    def test_one_with_no_status_is_waited_for_then_down(self):
+        st = {**self.UP, "sshd": ""}
+        out, err = self.run_it(st)
+        self.assertEqual(out, ["66", "down sshd"])
+        self.assertIn("bootstate: waited 300 s for 66", err)
+
+    def test_not_66(self):
+        # Another PID 1 with a 66 command beside it: not this branch.
+        out, _ = self.run_it(self.UP, comm="init")
+        self.assertNotEqual(out[:1], ["66"])
+
+
 if __name__ == "__main__":
     unittest.main()

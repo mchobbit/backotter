@@ -1197,6 +1197,15 @@ case "$*" in "-no SOURCE /") echo "/dev/mapper/{MAP}[/root]" ;; "-no FSTYPE,SOUR
                   "DISK_DIR=$wdir", "realworld/ultramarine-bootstrap-qemu.sh", "== INSTALLED"):
             self.assertIn(f, text)
 
+    def test_rebuild_one(self):
+        one = TESTVM / "rebuild-one.sh"
+        r = subprocess.run([BASH, str(one), "--inputs", "ultramarine45"], capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stdout.split("\n")[:-1]), (0, ["own ultramarine45", "uses kubuntu2604-rescue"]), r.stderr)
+        text = one.read_text()
+        self.assertRegex(text, r"\nultramarine45\) cmd=\(asm \$T/make-ultramarine\.sh ultramarine45 "
+                               r"\"\$SRC/ultramarine-45-live-anaconda-x86_64\.iso\" \$IN/kubuntu2604-rescue/rescue-test\.img \"\$W\"\) ;;\n")
+        self.assertRegex(text, r"\ncase \$G in [^\n]*\|ultramarine45[|)]")
+
 
 if __name__ == "__main__":
     unittest.main()

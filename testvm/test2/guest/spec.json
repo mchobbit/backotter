@@ -1837,6 +1837,41 @@
    },
    "notes": "TUXEDO OS 24.04 (TUXEDO-OS-202610191505.iso, Ubuntu noble base, KDE Plasma) as tux-install.sh lays out the encrypted whole-disk install (make-tuxedo.sh around realworld/tuxedo-bootstrap.sh, BackShot1's installer replay): ext3 /boot, ESP at /boot/efi, LUKS2 crypt_dev_vda3 holding LVM system/root, ext4 /; shim and GRUB from grub-install's NVRAM entry \"TUXEDO OS\" (vm-run-options --uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOTUXTEST --memory 4096: the install disk's serial and the installer's variable store, with its iPXE WebFAI entry last); the passphrase typed on ttyS0 (console-passphrase); TUXEDO's own apt archive beside Ubuntu's; the harness lists bs1-common, bs1-verify and ostree_paths.py, which only the rehearsal's adopt and drive paths use (TUXEDO_GUEST stops before them), because check-manifests --spec follows tuxedo-bootstrap-qemu.sh's references and fails without them; established false until its first GuestTest2 run"
   },
+  "ultramarine45": {
+   "kind": "ssh",
+   "plat": "linux",
+   "memory": 4096,
+   "harness": [
+    "testvm/make-ultramarine.sh",
+    "testvm/realworld/ultramarine-bootstrap.sh",
+    "testvm/realworld/ultramarine-bootstrap-qemu.sh",
+    "testvm/omarchy/type-luks-passphrase.py",
+    "stick/add-ssh-key.sh",
+    "testvm/realworld/backshot1/bs1-common",
+    "testvm/realworld/backshot1/bs1-verify",
+    "testvm/ostree_paths.py",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.dnf",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#dnf"
+   ],
+   "checks": {
+    "pm": "dnf",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-bls",
+     "kernel": "K-fed",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "Ultramarine Linux 45 (ultramarine-45-live-anaconda-x86_64.iso, KDE edition, a Fedora 45 remix with Terra and RPM Fusion) as Anaconda 45.30's Web UI lays out Use entire disk + Encrypt (make-ultramarine.sh around realworld/ultramarine-bootstrap.sh, BackShot1's install): ESP at /boot/efi, ext4 /boot, LUKS2 luks-<UUID> holding btrfs root and home, swap on zram; shim and GRUB with BLS entries from the installer's NVRAM entry Ultramarine (vm-run-options --uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOUMTEST --memory 4096); SELinux enforcing; the passphrase typed on ttyS0 (console-passphrase); a mutable dnf system, so vm-update's Linux.dnf updates it (/etc/fedora-release is a link to ultramarine-release, so it removes mcelog, which fails on the AMD hosts); source S-none: S-dnf reads /etc/yum.repos.d/fedora-updates.repo, and Fedora 45's repository files (fedora-repos 45, Terra's, RPM Fusion's, ultramarine.repo) are in /usr/share/dnf5/repos.d, with /etc/yum.repos.d empty (um1's fsmeta), until S-dnf reads that directory too; the harness lists bs1-common, bs1-verify and ostree_paths.py, which only the rehearsal's adopt and drive paths use (ULTRAMARINE_GUEST stops before them), because check-manifests --spec follows ultramarine-bootstrap-qemu.sh's references and fails without them; established false until its first GuestTest2 run"
+  },
   "leap16": {
    "kind": "ssh",
    "plat": "linux",

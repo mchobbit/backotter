@@ -208,6 +208,13 @@ UEFI.add("deepin25")
 NEW_GUESTS.add("deepin25")
 PM["apt"] += " deepin25"
 PM_OF["deepin25"] = "apt"
+# ultramarine45 (2026-12-15, docs/design/ultramarine.md "The farm guest (ultramarine45)"): GuestTest2's
+# and a HoltTest2 source (family F), UEFI, held until its corpus dump; no SticTest2 check.
+GUESTS.append("ultramarine45")
+UEFI.add("ultramarine45")
+NEW_GUESTS.add("ultramarine45")
+PM["dnf"] += " ultramarine45"
+PM_OF["ultramarine45"] = "dnf"
 T0 = 1793491200        # 2026-11-01T00:00:00Z
 ENV = {"GIT_AUTHOR_NAME": "t2", "GIT_AUTHOR_EMAIL": "t2", "GIT_COMMITTER_NAME": "t2", "GIT_COMMITTER_EMAIL": "t2",
        "GIT_AUTHOR_DATE": "2026-11-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-11-01T00:00:00Z",

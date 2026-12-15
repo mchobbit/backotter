@@ -154,6 +154,7 @@ holt	holt:kdelinux	24.30	1458	30.15	30.15	kde-linux.md K7: chopin k7e PASS 2026-
 holt	holt:kubuntu2604	6.32	379	0.00	-	as holt:neon24 (Plasma on Ubuntu; pikaos4-luks's LUKS2 Btrfs took 376 s), until measured
 holt	holt:tuxedo	5.63	338	0.00	-	cinqcent tux1 PASS 2026-12-12, all four phases in 338 s (peaks.tsv wall_s; ht1.sh in RAM; RAM-disk peak 15.3 GiB; os/tuxedo's bko-holt; docs/design/tuxedo.md HoltTest), until Test2's own runs
 holt	holt:deepin25	20.00	1200	0.00	-	est. (no run yet): above holt:omarchy (LUKS, 15.4 GiB left, 561 s): deepin.md's c10 cycle backed up 642,135 files, 14.8 GiB in use (6.4 GiB into the repository), so ~2.3x omarchy's files, and a source boot that waits out usec-askpass's typed passphrase; until Test2's own runs
+holt	holt:ultramarine45	6.45	387	0.00	-	cinqcent um1 PASS 2026-12-14, all four phases in 387 s (peaks.tsv wall_s; ht1.sh in RAM; RAM-disk peak 10.2 GiB; os/ultramarine's bko-holt; docs/design/ultramarine.md "The farm guest"), until Test2's own runs
 holt	holt:neon24	6.32	379	0.00	-	chopin ht1u PASS 2026-11-14, 02:07:09Z to 02:13:28Z (ht1.sh, in RAM; cinqcent's ht1u PASS in 436 s)
 holt	holt:elementary8	9.03	542	0.00	-	chopin elem6c2 2026-11-14, 18:06:47Z to its ledger row at 18:15:49Z, all four phases (ht1.sh, in RAM; it FAILed only on the dumps' grub.cfg, os-prober's leak, since fixed: elementary.md E6), until a PASS (est.)
 holt	holt:elementary8-luks	9.03	542	0.00	-	as holt:elementary8, until measured (est.)
@@ -254,6 +255,7 @@ guest	guest:mx25	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for check
 guest	guest:kdelinux	25.00	1500	0.00	-	kde-linux.md K4: vm-update --try 23 min on chopin 2026-12-03 (a whole ~8 GB version) + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
 guest	guest:kubuntu2604	13.98	839	0.00	-	as guest:pikaos4-luks (a Plasma desktop on LUKS2 Btrfs, apt: its vm-update --try 719 s + checks + a new guest's smoke backup), until measured
 guest	guest:tuxedo	13.98	839	0.00	-	as guest:kubuntu2604 (a Plasma desktop on LUKS2, apt, on Ubuntu's base and TUXEDO's archive: kubuntu2604's figure, itself pikaos4-luks's vm-update --try + checks + a new guest's smoke backup), until measured
+guest	guest:ultramarine45	13.98	839	0.00	-	as guest:kubuntu2604 (a Plasma desktop on LUKS2 Btrfs, here Fedora 45's dnf with Terra and RPM Fusion: kubuntu2604's figure, itself pikaos4-luks's vm-update --try + checks + a new guest's smoke backup), until measured
 guest	guest:neon24	3.30	198	0.00	-	test2.md 1.8 + 1.5 for a new guest's smoke backup
 guest	guest:elementary8	18.27	1096	0.00	-	elementary.md E1: vm-update --try 976 s on chopin (16.27, 543 packages) + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
 guest	guest:elementary8-luks	18.27	1096	0.00	-	as guest:elementary8 (the 16G build's --try ran out of room; the 20G rebuild unmeasured) (est.)

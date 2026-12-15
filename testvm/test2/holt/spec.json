@@ -129,6 +129,8 @@
     "fedora44-uefi": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh"]},
     "fedora44-raid": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh"]},
     "kinoite44": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh"]},
+    "ultramarine45": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh", "testvm/console-boot.py"],
+                      "notes": "Ultramarine Linux 45 (KDE edition, a Fedora 45 remix; os-release ID=ultramarine) as Anaconda 45.30's Web UI lays out Use entire disk + Encrypt (make-ultramarine.sh around realworld/ultramarine-bootstrap.sh, BackShot1's install): ESP at /boot/efi, ext4 /boot, LUKS2 luks-<UUID> holding btrfs (label ultramarine) with the subvolumes root and home, compress=zstd:1, swap on zram only; shim and GRUB with BLS entries in EFI/fedora through the installer's NVRAM entry Ultramarine; SELinux enforcing; systemd-cryptsetup in dracut asks on ttyS0 and console-boot.py types vms/ultramarine45/console-passphrase; source and restored disk boot on copies of uefi-vars.fd (ht1.sh GVARS); mcelog.service fails on the AMD hosts, so both are degraded alike; HoltTest1 um1 PASS on cinqcent 2026-12-14 with os/ultramarine's bko-holt, approved by the user 2026-12-15 (docs/design/ultramarine.md)"},
     "rocky10": {"kind": "linux"},
     "rocky10-lvm": {"kind": "linux"},
     "rocky10-raid5": {"kind": "linux"},

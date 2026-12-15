@@ -288,9 +288,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261030T160206Z-0000007e",
+    "id": "chopin-20261030T160207Z-0000007f",
     "key": "03e493621f62bf43578f9223993faf11062674a7daa5789279face237eb5d590",
-    "t": "2026-10-30T16:02:06Z"
+    "t": "2026-10-30T16:02:07Z"
    },
    "part": null,
    "reasons": [
@@ -3213,6 +3213,36 @@
    "via": null
   },
   {
+   "cell": "guest:ultramarine45",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "daf05510f7d7f1a23e86cbd07cdfba76fb4e316cfb37b9bafef273df5cbd79c8",
+   "keys": {
+    "chopin": "daf05510f7d7f1a23e86cbd07cdfba76fb4e316cfb37b9bafef273df5cbd79c8",
+    "cinqcent": "daf05510f7d7f1a23e86cbd07cdfba76fb4e316cfb37b9bafef273df5cbd79c8"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000201Z-00000079",
+    "key": "daf05510f7d7f1a23e86cbd07cdfba76fb4e316cfb37b9bafef273df5cbd79c8",
+    "t": "2026-11-07T00:02:01Z"
+   },
+   "part": null,
+   "reasons": [],
+   "rep": null,
+   "rule": null,
+   "running": null,
+   "status": "current",
+   "via": null
+  },
+  {
    "cell": "guest:vanilla3",
    "differ": [],
    "est": {
@@ -3230,9 +3260,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000201Z-00000079",
+    "id": "chopin-20261107T000202Z-0000007a",
     "key": "1f5c071591352b6749788f76898c22e2f893e497d79d624ae7f7d81b6120fd02",
-    "t": "2026-11-07T00:02:01Z"
+    "t": "2026-11-07T00:02:02Z"
    },
    "part": null,
    "reasons": [],
@@ -3260,9 +3290,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000202Z-0000007a",
+    "id": "chopin-20261107T000203Z-0000007b",
     "key": "b0c180bfd2e41384dfcfa57959f297d330d614ed95515d9a5b6f4e2bc4fffce0",
-    "t": "2026-11-07T00:02:02Z"
+    "t": "2026-11-07T00:02:03Z"
    },
    "part": null,
    "reasons": [],
@@ -3290,9 +3320,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000203Z-0000007b",
+    "id": "chopin-20261107T000204Z-0000007c",
     "key": "4adc6d5a5601c82d15b2d00b0c18c0a674c5689897e39c94a8aa8bacca09c066",
-    "t": "2026-11-07T00:02:03Z"
+    "t": "2026-11-07T00:02:04Z"
    },
    "part": null,
    "reasons": [],
@@ -3320,9 +3350,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000204Z-0000007c",
+    "id": "chopin-20261107T000205Z-0000007d",
     "key": "79da5661e39a3a0d66f5f0db988886bb7224fb0f6957875e0632200b05517d4c",
-    "t": "2026-11-07T00:02:04Z"
+    "t": "2026-11-07T00:02:05Z"
    },
    "part": null,
    "reasons": [],
@@ -3350,9 +3380,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000205Z-0000007d",
+    "id": "chopin-20261107T000206Z-0000007e",
     "key": "57b9ce7bcbe4f1344bc0df4be493cb21e94640f6a4cdaa11c3c7a7455c26d69b",
-    "t": "2026-11-07T00:02:05Z"
+    "t": "2026-11-07T00:02:06Z"
    },
    "part": null,
    "reasons": [],
@@ -3372,7 +3402,7 @@
    "chopin": "2026-11-08T05:00:00Z",
    "cinqcent": "2026-11-08T05:00:00Z"
   },
-  "ledger_rows": 112,
+  "ledger_rows": 113,
   "pulled": {
    "chopin": null,
    "cinqcent": null
@@ -3386,13 +3416,13 @@
  ],
  "set": null,
  "totals": {
-  "cells": 112,
+  "cells": 113,
   "counts": {
    "awaiting-canaries": 0,
    "canary-verified": 0,
    "carried": 0,
    "class-pending": 0,
-   "current": 111,
+   "current": 112,
    "due": 1,
    "not-runnable": 0,
    "soft-stale": 0,

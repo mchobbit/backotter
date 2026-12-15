@@ -430,8 +430,49 @@ its state the source's, `degraded`. Records: Cinqcent
 `/bkoscratch/ultramarine-wt/vms/ultramarine45` there, its `vms/` link and
 the ISO's copy removed.
 
-**HoltTest from this branch.** The guest is not registered in Test2: that is
-adding a farm guest, which an OS branch doesn't do (docs/design/nobara.md,
+**Registered in Test2 (2026-12-15, on main after the merge)**, the way
+main registered tuxedo (b89ae639, ef745b5a) and deepin25 (aa44d14d):
+
+- `testvm/test2/classes.json`: holt family F (Fedora's, beside fedora44 and
+  kinoite44: a Fedora 45 remix with LUKS2, btrfs, shim and GRUB with BLS
+  entries) and `holt.uefi` (108 HoltTest2 sources); make-ultramarine.sh
+  left `policy.unmapped_ignore`, since guest/spec.json's harness names it.
+- `holt/spec.json`: `ultramarine45`, UEFI, nvboot-efivars.sh and
+  console-boot.py (systemd-cryptsetup asks on ttyS0 for console-passphrase).
+- `guest/spec.json`: `ultramarine45` for GuestTest2 (113 guests): a mutable
+  dnf system, so vm-update's Linux.dnf updates it, and the committed
+  vm-update types console-passphrase at systemd's prompt. /etc/fedora-release
+  links to ultramarine-release, so in-guest.sh removes mcelog, which fails on
+  the AMD hosts. Its source rule is S-none, not S-dnf: S-dnf reads
+  /etc/yum.repos.d/fedora-updates.repo, and Fedora 45 keeps its repository
+  files (fedora-repos 45's, Terra's, RPM Fusion's, ultramarine.repo) in
+  /usr/share/dnf5/repos.d, with /etc/yum.repos.d empty (um1's fsmeta). Until
+  S-dnf reads that directory too (a guest_judge.py and check-image.sh change,
+  which re-keys every GuestTest2 cell), the source check is off for it.
+  `established` is false until its first GuestTest2 run.
+- `estimates.tsv`: holt 6.45 gm (um1's 387 s), guest 13.98 gm (as
+  kubuntu2604's, until measured). `holttest1d/ram-sizes.tsv`: D 14 / MEM 5
+  (um1's peaks 10.2 GiB and 2.7 GiB; the peak rule alone gives 12 and 4).
+- `holttest1all.batch`'s 1F line, the holttest1d README's 1F row, plan.py's
+  source count (108), `rebuild-one.sh`'s `ultramarine45` recipe (the ISO in
+  rebuild-inputs/ultramarine45, czerny's; the rescue test image
+  kubuntu2604-rescue's, cinqcent's; reserve 8 10), with a test.
+- The p2 world has the guest; the goldens were re-blessed (`T2_GOLDEN=bless`:
+  the new cells, totals, shifted row ids and gate:selftest's spec digest).
+- `holds.json` holds it until its first HoltTest2 PASS gives
+  holt/tests/corpus its dump. The first run is the owner's, under the farm
+  claim, on Chopin, which has the folder in `vms/ultramarine45`:
+  `T2_UNHOLD=ultramarine45 testvm/test2/t2 HoltTest2 ultramarine45 --hosts chopin`.
+  After a PASS: its dump (holt/tests/corpus/README.md, Adding a source), its
+  measured peak in ram-sizes.tsv, then the hold goes.
+- `janitor-rules.tsv` parks Cinqcent's `/bkoscratch/ultramarine-wt` (the
+  guest's first copy, um1's bko-holt and logs) for 30 days, above
+  `/bkoscratch/*-wt`'s 21: once Chopin's copy is published, and with the
+  user's OK, it goes, and `vm-store link ultramarine45` runs there.
+
+**HoltTest from this branch.** On os/ultramarine the guest was not
+registered in Test2: that is adding a farm guest, which an OS branch doesn't
+do (docs/design/nobara.md,
 "The farm guest (nobara44)"). The gate's HoltTest is a by-hand HoltTest1 run
 (`ht1.sh`) from `~/backotter-work/ultramarine-wt`, with a bko-holt built from
 this branch. ht1.sh reads the guest only from
@@ -497,7 +538,7 @@ ssh "$H" 'rm ~/backotter-work/vms/ultramarine45'      # once it is done
   the fsmeta/judge comparison: the user approves `report.txt`,
   `logs/fsjudge.txt` and `logs/judge.txt`.
 - Registration, a vm-store publish and the corpus dump go to the main
-  machine after the merge.
+  machine after the merge (registration: above, 2026-12-15).
 
 ## Real run
 

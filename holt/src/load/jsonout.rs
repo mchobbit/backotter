@@ -1106,7 +1106,7 @@ pub fn plan_doc(
                                 .set("contents", target::contents(sys, t))
                                 .set("ours", t.is_ours(d, &uuids))
                                 .set("recorded", recorded(node))
-                                .set("erase", target::is_erased(opts, t))
+                                .set("erase", target::is_erased(opts, t, sys))
                                 .set("will_erase", facts.is_some_and(|f| f.partition_runs))
                                 .set("writes", writes)
                                 .set(
@@ -2581,9 +2581,9 @@ mod tests {
         (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
     }
 
-    /// The erase gate (J19) under --json: the source's own disk as found
-    /// (its table the layout's, so `is_ours`) needs --erase or this
-    /// session's record; text mode takes it as before.
+    /// The erase gate (J19): the source's own disk as found (its table the
+    /// layout's, so `is_ours`) needs --erase or this session's record, under
+    /// --json and, since audit mut-1, in text mode too.
     #[test]
     fn erase_gate() {
         let t = rescue("json-plan-gate");
@@ -2649,11 +2649,12 @@ mod tests {
                 .and_then(|c| c.get_bool("erase_needed")),
             Some(true)
         );
-        // Text mode: no gate, as before.
-        let (tcode, out, _) = crate::load::run(&opts(&a[..6]), &l, &s);
+        // Text mode: the same gate (audit mut-1; it had none, and took the
+        // source's own disk as found for load's own).
+        let (tcode, out, err) = crate::load::run(&opts(&a[..6]), &l, &s);
         assert!(
-            !out.contains("--erase /dev/vdb to wipe it"),
-            "{tcode}: {out}"
+            tcode == 4 && format!("{out}{err}").contains("--erase /dev/vdb to wipe it"),
+            "{tcode}: {out}{err}"
         );
         // --erase passes it, and the plan wipes.
         let mut erase = a.to_vec();

@@ -3272,15 +3272,18 @@ mod tests {
                 .map(str::to_string)
                 .collect::<Vec<_>>()
         };
-        // Without --erase, as before: the old XFS is taken for format's.
-        assert_eq!(
-            heads(&["--map", "vdx=vdb", "--through", "format"]),
-            vec![
-                "# ---- partition: nothing to do already",
-                "# ---- assemble: nothing to do already",
-                "# ---- format: done already"
-            ]
+        // Without --erase the old XFS was taken for format's; now the
+        // disk, which carries the layout's UUID with no record, needs
+        // --erase (the erase gate, in text mode since audit mut-1).
+        let (code, out, err) = run(
+            &l,
+            &opts_of(&["--map", "vdx=vdb", "--through", "format"]),
+            &s,
+            &stages,
         );
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}{err}");
+        assert!(err.contains("give --erase /dev/vdb to wipe it"), "{err}");
+        assert!(!out.contains("already"), "{out}");
         let erase = [
             "--map",
             "vdx=vdb",
@@ -6298,6 +6301,11 @@ mod tests {
             "async_destroy\nempty_bpobj\n",
         );
         let o = opts_of(&["--map", "vda=vdb", "--only", "boot", "--commit"]);
+        // This session's partition record, as the partition stage leaves
+        // it: without it the erase gate refuses the disk (audit mut-1).
+        for (path, text) in crate::load::target::prepare(&l, &o, &s).mapping.records {
+            t.file(&path, text);
+        }
         // The tree as the mount stage leaves it, and a system restored in it.
         let built = plan::check(&l, &o, &s).built;
         let mounted = RefCell::new(built.mount_points.clone());
@@ -6871,6 +6879,72 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "nothing was restored: {wrong:#?}");
+    }
+
+    /// Audit mut-10's text-mode run with no --erase at all, and mut-1's
+    /// gate: the source's own disk as found, unchanged (its table and
+    /// filesystems the layout's, the old system's /etc), `--through close
+    /// --commit` in text mode.  It used to skip partition, format and
+    /// restore as done and end 0 with nothing restored; now it is refused
+    /// before any command runs.  With this session's partition record for
+    /// the disk the gate lets it through.
+    #[test]
+    fn through_close_onto_the_own_disk_without_erase_is_refused_in_text_mode() {
+        use crate::load::layout::sample;
+        let l = Layout::from_json(crate::json::parse(&sample::bios_mbr()).unwrap()).unwrap();
+        let (t, s) = blank_rescue("load-exec-own-disk-no-erase", 33_554_432);
+        t.file(
+            "/dev/vdb",
+            own_mbr(&[
+                (0, 2048, 1_953_792),
+                (1, 1_955_840, 3_905_536),
+                (2, 5_861_376, 27_693_056),
+            ]),
+        );
+        for (tool, dev) in [
+            ("mke2fs", "/dev/vdb1"),
+            ("mkswap", "/dev/vdb2"),
+            ("mkfs.btrfs", "/dev/vdb3"),
+        ] {
+            mkfs_leaves(&t, &l, &Cmd::new(&[tool, dev]));
+        }
+        t.file("/mnt/bko-target/etc/fstab", "")
+            .file("/mnt/bko-target/etc/os-release", "ID=debian\n");
+        let o = opts_of(&[
+            "--map",
+            "vda=vdb",
+            "--repo",
+            "/srv/r",
+            "--password-file",
+            "/k/pw",
+            "--through",
+            "close",
+            "--commit",
+        ]);
+        let ran = RefCell::new(Vec::new());
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            ran.borrow_mut().push(c.argv.join(" "));
+            Ok(Vec::new())
+        };
+        let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
+        assert!(!err.contains("isn't installed here"), "{err}");
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}{err}");
+        assert!(
+            err.contains("this session has no record that load wrote it; give --erase /dev/vdb to wipe it"),
+            "{err}"
+        );
+        assert!(ran.borrow().is_empty(), "{:?}", ran.borrow());
+        assert!(!out.contains("already"), "{out}");
+        // This session's record: load wrote that table, so no gate.
+        let m = crate::load::target::prepare(&l, &o, &s).mapping;
+        let (path, text) = &m.records[0];
+        t.file(path, text.as_str());
+        let p = plan::check(&l, &o, &s);
+        assert!(
+            !p.problems.iter().any(|x| x.code == crate::load::codes::ProblemCode::EraseRequired),
+            "{:?}",
+            p.problems
+        );
     }
 
     /// Audit mut-1, the multi-disk way in: nothing changed on the target of

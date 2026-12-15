@@ -212,8 +212,9 @@ Read from the code, so the protocol is built on what's there.
   skips `format` (the UUIDs match) and `restore` (the old `/etc/fstab` is
   there) and runs `boot` on the old system.  The test
   `the_sources_own_disk_is_let_go_of_too` asserts the "neither refused
-  nor let go of" half.  Text mode keeps it (Principle 1); under `--json`
-  J19 closes it.
+  nor let go of" half.  Under `--json` J19 closes it; text mode kept it
+  (Principle 1) until audit mut-1 (2026-12-15) found it wiping the
+  source's own changed disk without `--erase`, and now has the same gate.
 - **Found: `--through` would skip a half-done copy.**  The restore row is
   done once `/etc/fstab` and `/etc/os-release` exist, and `--through` skips
   a done stage, so after a stop or an archiver failure a "Go on" or "Try
@@ -1860,7 +1861,7 @@ lists every one.
 | `key_file_unsafe` | new, `--json` only, among the plan's checks | `name`, `path`, `check` | internal (bko-rescue's files) |
 | `password_needed` | new, `--json` only (`--repo` without `--password-file`) | | Repository |
 | `repo_has_password` | new, `--json` only | | internal |
-| `erase_required` | new, `--json` only (J19): a target that isn't blank, not in `--erase`, no record of this session | `disk`, `target`, `ours`, `same_identity` | Review with the disk in the ERASED list, or Start again |
+| `erase_required` | new (J19; in text mode too since audit mut-1): a target that isn't blank, not in `--erase`, no record of this session | `disk`, `target`, `ours`, `same_identity` | Review with the disk in the ERASED list, or Start again |
 | `remake_after_restore` | new, `--json` only (J19): `assemble` or `format` would run again on a target this session's restore has begun on, with no `partition` in the same run wiping it first | `disk`, `target`, `stage` | Resume's Start again, or `--only open` |
 | `open_refused` | new, `--json` `--only open` (J14, RT10o): a target this session has no partition record of isn't an earlier restore's (`target::resumable`): its table isn't the layout's, it doesn't carry the layout's identifiers, it is the source machine's own disk (`same_identity`), or it can't be told from it (no WWID or serial on either side to compare; RT10o's review) | `disk`, `target`, `why` (`table`, `not_ours`, `same_identity`, `unknown_identity`) | Resume's Start again |
 | `key_lost` | new, `--only open` (J14, RT10o): a container whose only key was load's temporary one (no `--key-file` for it) can't be opened: the key's file is gone (a reboot), or, for LUKS and GELI, this session's boot replaced it with the restored key file | `name`, `kind`, `path` | Start again, or `--key-file NAME=FILE` with a key it opens with |
@@ -2345,7 +2346,8 @@ the rigs see nothing new.
 
 Under `--json`, as plan problems: in the plan, and in every writing run,
 with `--commit` or without (so the plan and a dry run show what the real
-run would refuse):
+run would refuse).  The erase gate holds in text mode too, since audit
+mut-1 (below):
 
 - **The erase gate:** every target that isn't blank must be named in
   `--erase`, or have this session's partition record
@@ -2366,9 +2368,14 @@ run would refuse):
   `--through`), which wipes first.
 - The plan shows both ahead (`will_erase`, `writes`, and the problems), so
   Review's ERASED list is bko-holt's.
-- Text mode is unchanged now: an administrator's `--commit` without
-  `--erase` onto the source's own disk behaves as today.  J19 says when
-  text mode gets the gate.
+- Text mode got the erase gate (not `remake_after_restore`) after audit
+  mut-1 and mut-10 (2026-12-15): without it a `--commit` with no
+  `--erase` onto the source's own disk wiped it when the partition stage
+  ran (its table changed since the dump, or for another target's sake),
+  and `--through close` over it unchanged skipped partition, format and
+  restore as done and ended 0 with nothing restored.  The way on is the
+  same as under `--json`: `--erase` the disk, or `--only open` after a
+  reboot, which takes the disks as this session's.
 
 ### Resume after a reboot: the `open` stage (J14)
 
@@ -2719,9 +2726,9 @@ Unchanged, by construction:
   (RT10l, RT10m): new keys only; judge.py's `IGNORED` takes the time and
   pool fields that vary.  That is the one RT10 change a text-mode test
   sees, and it lands after OtterGrind1's freeze.
-- The text-mode exposure J19 closes under `--json` (`--commit` without
-  `--erase` onto the source's own disk) stays in text mode until the user
-  decides otherwise (J19).
+- The text-mode exposure J19 closed under `--json` (`--commit` without
+  `--erase` onto the source's own disk) is closed in text mode too since
+  audit mut-1: the text plan and run refuse it (`erase_required`'s text).
 
 ### demo.rs and the fake
 

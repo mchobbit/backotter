@@ -825,7 +825,8 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
 - `--map SRC=DST` maps a source disk (its kernel name in the JSON, e.g. `vda`)
   to a target disk (`/dev/nvme0n1`, or a `/dev/disk/by-id` link).
 - `--erase DEV` allows a target disk that isn't blank to be wiped.  It names
-  the whole disk, once per disk.  There's no "erase everything" flag.
+  the whole disk, once per disk, in any form `--map` takes (`/dev/sdb`,
+  `sdb`, or a `/dev/disk/by-id` link).  There's no "erase everything" flag.
 - `--fit-largest PCT`: a target disk a little smaller or bigger than its
   source may be used, by contracting or expanding each disk's largest
   partition by at most PCT percent (1 to 50).  Linux layouts only; `plan`
@@ -970,16 +971,19 @@ The tool erases disks.  So:
    `--erase`, `--through` skips no stage after it as done (a stage the
    layout needs nothing from is still skipped): before the wipe (and in a
    dry run), status would read the old system's filesystems, `/etc/fstab`
-   and `/etc/os-release` as done.  Without `--erase`, `--through` skips as
-   it always did.  Load's own is anything in the disk's stack mounted
-   under `--target`, or a pool of the layout's imported there, from an
+   and `/etc/os-release` as done.  Without `--erase`, such a target with
+   no record is refused (`erase_required`, the gate holt-json.md's J19
+   describes, in text mode too since audit mut-1): taken as found, it was
+   wiped whenever the partition stage ran, or `--through` skipped every
+   stage up to `boot` over the old system and restored nothing.  Load's
+   own is anything in the disk's stack mounted under `--target`, or a pool of the layout's imported there, from an
    earlier partial run: never let go of; when the partition stage won't
    run, nothing is refused either, and when it will (`--only partition`,
    say), the plan refuses a disk named with `--erase` that has it ("load's
    own is on it ... `--only close` first lets go of it"), rather than
    wipefs failing on it.  Without `--erase` such a target is taken as it
-   is, with or without a record.  `plan` works the chain out from
-   `/sys/block/*/holders` and `slaves`, the mount table, the swaps, the PVs
+   is when it has a record, and refused without one.  `plan` works the
+   chain out from `/sys/block/*/holders` and `slaves`, the mount table, the swaps, the PVs
    and `zpool status`, and prints each step; nothing runs without
    `--commit`.  The whole plan is refused, naming the device and the other
    disk, if any device in the chain (every LV of a volume group in it, too):

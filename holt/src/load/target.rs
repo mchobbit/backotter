@@ -705,7 +705,7 @@ fn map_disks(layout: &Layout, opts: &Options, system: &System, sys: &Sys) -> Map
             );
             continue;
         }
-        check_target(d, t, opts, &ours, &mut m);
+        check_target(d, t, opts, &ours, &mut m, sys);
         m.pairs.push((d.name.clone(), t.b.name.clone()));
     }
     // A pool of the layout's name imported here, but not from the targets
@@ -1281,14 +1281,14 @@ pub fn partition_counts_done(
     opts: &Options,
     sys: &Sys,
 ) -> bool {
-    partition_done(d, t) && (!is_erased(opts, t) || load_wrote(layout, d, t, sys))
+    partition_done(d, t) && (!is_erased(opts, t, sys) || load_wrote(layout, d, t, sys))
 }
 
 /// A target named with --erase that passes `partition_done` (the source's
 /// table there, or the source disk has none), with no record that load
 /// wrote it: the partition stage runs.
 pub fn unrecorded(layout: &Layout, d: &Disk, t: &TargetDisk, opts: &Options, sys: &Sys) -> bool {
-    partition_done(d, t) && is_erased(opts, t) && !load_wrote(layout, d, t, sys)
+    partition_done(d, t) && is_erased(opts, t, sys) && !load_wrote(layout, d, t, sys)
 }
 
 /// Whether this run's partition stage wipes the targets: --only partition
@@ -1437,7 +1437,7 @@ fn release_holders(layout: &Layout, opts: &Options, system: &System, sys: &Sys, 
             .pairs
             .iter()
             .filter_map(|(_, t)| system.disk(t))
-            .filter(|t| is_erased(opts, t) && !t.boot_medium && !t.holds_root)
+            .filter(|t| is_erased(opts, t, sys) && !t.boot_medium && !t.holds_root)
             .map(|t| t.b.name.clone())
             .collect();
         let r = super::release::plan(sys, system, &m.held, &erased);
@@ -1477,10 +1477,19 @@ fn release_holders(layout: &Layout, opts: &Options, system: &System, sys: &Sys, 
     }
 }
 
-pub fn is_erased(opts: &Options, t: &TargetDisk) -> bool {
-    opts.erase
-        .iter()
-        .any(|e| e == &t.path() || e == &t.b.name || resolve_tail(e) == t.b.name)
+/// Whether --erase names T: by its kernel name or /dev path, or by any
+/// other path to it (a /dev/disk/by-id link, as bko-rescue names every
+/// target: holt-json.md "by_id"), resolved as --map's and the
+/// `erase_not_target` check's are (`resolve_name`).  Matching fewer forms
+/// than those do left a disk --map took and --erase named unerased: a used
+/// target refused, and the source's own disk taken as found (audit mut-10).
+pub fn is_erased(opts: &Options, t: &TargetDisk, sys: &Sys) -> bool {
+    opts.erase.iter().any(|e| {
+        e == &t.path()
+            || e == &t.b.name
+            || resolve_tail(e) == t.b.name
+            || resolve_name(sys, e) == t.b.name
+    })
 }
 
 /// A disk's most stable /dev/disk/by-id link (holt-json.md, the plan's
@@ -1692,9 +1701,9 @@ pub fn recorded_for_any(layout: &Layout, t: &TargetDisk, sys: &Sys) -> bool {
         .any(|d| load_wrote(layout, d, t, sys))
 }
 
-/// Never over the old system (holt-json.md, J19; under --json only): every
-/// target that isn't blank must be named with --erase, or have this
-/// session's partition record.  `TargetDisk::is_ours` is no exception: the
+/// Never over the old system (holt-json.md, J19; in text mode too since
+/// audit mut-1): every target that isn't blank must be named with --erase,
+/// or have this session's partition record.  `TargetDisk::is_ours` is no exception: the
 /// source machine's own disk as found carries the layout's identifiers
 /// too.  A target the mapping refused already (`not_blank`, held, `in_use`)
 /// isn't refused twice.
@@ -1711,7 +1720,7 @@ pub fn erase_gate(
         let (Some(d), Some(t)) = (layout.disk(src), system.disk(tgt)) else {
             continue;
         };
-        if t.blank() || is_erased(opts, t) || load_wrote(layout, d, t, sys) {
+        if t.blank() || is_erased(opts, t, sys) || load_wrote(layout, d, t, sys) {
             continue;
         }
         let refused = m.problems.iter().any(|p| {
@@ -1868,7 +1877,14 @@ pub fn layout_uuids(layout: &Layout) -> Vec<String> {
     out
 }
 
-fn check_target(src: &Disk, t: &TargetDisk, opts: &Options, ours: &[String], m: &mut Mapping) {
+fn check_target(
+    src: &Disk,
+    t: &TargetDisk,
+    opts: &Options,
+    ours: &[String],
+    m: &mut Mapping,
+    sys: &Sys,
+) {
     let who = format!("{} -> {}", src.name, t.path());
     // A problem about this pair: its source disk and target node.
     let about = |code: ProblemCode, text: String| {
@@ -1928,7 +1944,7 @@ fn check_target(src: &Disk, t: &TargetDisk, opts: &Options, ours: &[String], m: 
     // Busy or written on by an earlier stage of this same layout is fine:
     // that's what status and the later stages expect to find.
     let is_ours = t.is_ours(src, ours);
-    let erase = is_erased(opts, t);
+    let erase = is_erased(opts, t, sys);
     if !t.in_use.is_empty() && is_ours && erase {
         // An earlier stage's, or the old system's on the source's own disk:
         // release_holders says which.
@@ -2248,7 +2264,7 @@ fn fitted_already(
             continue;
         };
         // --erase wipes the table, which is what the message below asks for.
-        if is_erased(opts, t) {
+        if is_erased(opts, t, sys) {
             continue;
         }
         let (Some(want), Some(have)) = (
@@ -4949,6 +4965,46 @@ mod tests {
                 assert_eq!(m.pairs, [("vda".to_string(), "vdb".to_string())]);
                 assert!(m.problems.is_empty(), "{a:?}: {:?}", m.problems);
             }
+        }
+    }
+
+    /// Audit mut-10, the source's own disk as found: --erase by a link is
+    /// the whole disk the link resolves to, as --map's is, so the partition
+    /// stage doesn't count done there without this session's record (it
+    /// did, and `--through` then skipped partition, format and restore over
+    /// the old system).  A link to one of its partitions, or to another
+    /// disk, names nothing to erase.
+    #[test]
+    fn erase_by_a_link_is_the_disk_it_resolves_to() {
+        let t = tree();
+        t.file(
+            "/dev/vdb",
+            mbr(&[
+                (0, 2048, 1_953_792),
+                (1, 1_955_840, 3_905_536),
+                (2, 5_861_376, 27_693_056),
+            ]),
+        );
+        t.partition("vdb", "vdb1", "253:17", 1, 2048, 1_953_792, &[])
+            .symlink("/dev/disk/by-id/virtio-tgt-part1", "../../vdb1")
+            .symlink("/dev/disk/by-id/virtio-other", "../../vdc");
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let l = layout();
+        let d = l.disk("vda").unwrap();
+        let system = scan(&s, &opts(&["--map", "vda=vdb"]), &[]);
+        let vdb = system.disk("vdb").unwrap();
+        assert!(partition_done(d, vdb) && vdb.is_ours(d, &layout_uuids(&l)));
+        for (erase, named) in [
+            ("/dev/vdb", true),
+            ("vdb", true),
+            ("/dev/disk/by-id/virtio-tgt", true),
+            ("/dev/disk/by-id/virtio-tgt-part1", false),
+            ("/dev/disk/by-id/virtio-other", false),
+        ] {
+            let o = opts(&["--map", "vda=vdb", "--erase", erase]);
+            assert_eq!(is_erased(&o, vdb, &s), named, "{erase}");
+            assert_eq!(partition_counts_done(&l, d, vdb, &o, &s), !named, "{erase}");
+            assert_eq!(unrecorded(&l, d, vdb, &o, &s), named, "{erase}");
         }
     }
 }

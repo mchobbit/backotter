@@ -264,10 +264,104 @@ removable_loader() {
     return 1
 }
 
+# deepin 25 in its immutable mode (docs/design/deepin.md): os-release's
+# ID=deepin, and deepin-immutable-ctl's list of deployments, whose first line
+# is the default one.  It keeps its systems in ostree repositories, and its
+# initramfs writes /run/ostree-booted, but it is no ostree system as
+# is_ostree means it: / is an ordinary ext4 (Roota), a second one (_dde_data)
+# is at /persistent, and /usr, /etc and /opt are overlays whose layers are in
+# those two; every other mount of them is a bind of a subdirectory.  So the
+# tree is the plain one, /, /persistent, /boot and /boot/efi.  bs1-deepin has
+# its records and checks.  DEEPIN_STATUS moves for the unit tests.
+DEEPIN_STATUS=/persistent/ostree/data/status.list
+is_deepin() {
+    local id
+    [[ -e $DEEPIN_STATUS ]] || return 1
+    id=$(. /etc/os-release 2>/dev/null && echo "${ID:-}") || return 1
+    [[ $id == deepin ]]
+}
+# deepin's jobs, for a BackShot1 run (docs/design/deepin.md).  The cleanup
+# job (DEEPIN_CLEAN: `deepin-immutable-ctl admin deploy --auto-refresh`, a
+# timer 5 min after the kernel starts) removes what a merge at boot left and
+# can make a new deployment, so deepin_settle lets it run once, to its end,
+# before the dump and before any comparison; then deepin_hold_updates stops
+# and masks it and the updaters for this boot (--runtime: in /run): lastore
+# (D-Bus starts lastore-daemon; it makes the lastoreAuto* timers with
+# systemd-run), apt's, the app store's and dpkg's database backup.
+DEEPIN_CLEAN=deepin-immutable-cleanup
+DEEPIN_TIMERS="$DEEPIN_CLEAN.timer lastoreAutoCheck.timer lastoreAutoClean.timer lastoreAutoUpdateToken.timer lastoreRetryPostMsg.timer lastore-auto-download.timer lastore-abort-auto-download.timer apt-daily.timer apt-daily-upgrade.timer deepin-appstore-checkappupgrade.timer dpkg-db-backup.timer"
+DEEPIN_SERVICES="$DEEPIN_CLEAN.service lastore-daemon.service lastore-smartmirror-daemon.service lastore-auto-download.service lastore-abort-auto-download.service lastore-after-upgrade-check.service lastore-build-system-info.service lastoreAutoCheck.service lastoreAutoClean.service lastoreAutoUpdateToken.service lastoreRetryPostMsg.service watchOsVersion.path watchOsVersion.service apt-daily.service apt-daily-upgrade.service deepin-appstore-checkappupgrade.service"
+# Which says this boot's cleanup job is done: a masked unit that is done is
+# forgotten by systemd, and its times with it.
+DEEPIN_SETTLED=/run/bs1-deepin-settled
+DEEPIN_WAIT=1500 DEEPIN_POLL=5
+# deepin_settle: on deepin, waits until the cleanup job has run in this boot
+# and is done.  Says what it waited for; false, and why, if the job failed,
+# can't come any more in this boot, or took longer than DEEPIN_WAIT s.
+# Changes nothing.  Nothing elsewhere.
+deepin_settle() {
+    local waited=0 state ended status timer
+    is_deepin || return 0
+    if [[ -e $DEEPIN_SETTLED ]]; then cat "$DEEPIN_SETTLED"; return 0; fi
+    while :; do
+        state=$(systemctl show -P ActiveState "$DEEPIN_CLEAN.service" 2>/dev/null) || state=
+        ended=$(systemctl show -P ExecMainExitTimestampMonotonic "$DEEPIN_CLEAN.service" 2>/dev/null) || ended=
+        status=$(systemctl show -P ExecMainStatus "$DEEPIN_CLEAN.service" 2>/dev/null) || status=
+        timer=$(systemctl show -P ActiveState "$DEEPIN_CLEAN.timer" 2>/dev/null) || timer=
+        case $state in
+        failed) echo "deepin's cleanup job ($DEEPIN_CLEAN.service) failed in this boot (status ${status:-?}): its journal says why; a merge may be half done"; return 1 ;;
+        inactive)
+            if [[ $ended =~ ^[0-9]+$ && $ended -gt 0 ]]; then
+                [[ ${status:-0} == 0 ]] || { echo "deepin's cleanup job ($DEEPIN_CLEAN.service) ended with status $status in this boot"; return 1; }
+                echo "deepin's cleanup job ran in this boot and is done" | tee "$DEEPIN_SETTLED"
+                return 0
+            fi
+            [[ $timer == active ]] || { echo "deepin's cleanup job ($DEEPIN_CLEAN.service) hasn't run in this boot, and its timer is ${timer:-unknown}, so it won't (deepin masks it itself in the boot that makes the first backup deployment): reboot, then run this again"; return 1; }
+            ;;
+        '') echo "systemctl doesn't say whether deepin's cleanup job ($DEEPIN_CLEAN.service) ran"; return 1 ;;
+        esac
+        [[ $waited -lt $DEEPIN_WAIT ]] || { echo "deepin's cleanup job ($DEEPIN_CLEAN.service) isn't done after $DEEPIN_WAIT s ($state)"; return 1; }
+        [[ $waited -gt 0 ]] || echo "waiting for deepin's cleanup job ($DEEPIN_CLEAN.timer: 5 min after the boot)" >&2
+        sleep "$DEEPIN_POLL"
+        waited=$((waited + DEEPIN_POLL))
+    done
+}
+# deepin_hold_updates: the jobs above stopped and masked for this boot only.
+# After deepin_settle, and once bs1-deepin busy says none is at work.
+deepin_hold_updates() {
+    local u
+    is_deepin || return 0
+    for u in $DEEPIN_TIMERS lastore-daemon.service lastore-smartmirror-daemon.service watchOsVersion.path; do
+        if systemctl is-active -q "$u"; then systemctl stop "$u"; say "stopped $u for this boot"; fi
+    done
+    # shellcheck disable=SC2086
+    if systemctl mask --runtime $DEEPIN_TIMERS $DEEPIN_SERVICES >/dev/null 2>&1; then
+        say "masked for this boot (--runtime, in /run): $DEEPIN_TIMERS $DEEPIN_SERVICES"
+    else
+        say "WARNING: couldn't mask deepin's update jobs ($DEEPIN_TIMERS $DEEPIN_SERVICES): one could start under this"
+    fi
+}
+# deepin_hold_rollback CHECK...: in a rollback entry's boot, nothing can confirm
+# the rollback any more, in this boot only.  deepin shows a question there in
+# place of the login screen (/usr/bin/dde-rollback), whose focused Confirm has
+# lastore-daemon run `deepin-immutable-ctl admin rollback -w` and reboot;
+# with that daemon stopped and masked (--runtime, in /run) an Enter there
+# fails and changes nothing.  Nor can "Cancel and Reboot": reboot by SSH or the
+# power button; the next boot is the default again.  The cleanup job's timer
+# goes too: it would come 5 min after the boot, and the visit doesn't wait.
+# CHECK is asked between the mask and the stop, and false leaves the daemon
+# alone: stopped under a running confirmation, it would take that with it.
+deepin_hold_rollback() {
+    is_deepin || return 0
+    systemctl mask --runtime lastore-daemon.service "$DEEPIN_CLEAN.timer" >/dev/null 2>&1 || { echo "couldn't mask lastore-daemon.service and $DEEPIN_CLEAN.timer"; return 1; }
+    "$@" || return 1
+    systemctl stop lastore-daemon.service "$DEEPIN_CLEAN.timer"
+    ! systemctl is-active -q lastore-daemon.service || { echo "lastore-daemon.service is still active"; return 1; }
+}
 # An ostree system (Bazzite, Silverblue, Kinoite): its / is a composefs
 # overlay, and the physical root, fstab's /, is at /sysroot
-# (docs/design/bazzite.md).
-is_ostree() { [[ -e /run/ostree-booted ]]; }
+# (docs/design/bazzite.md).  deepin isn't one (is_deepin, above).
+is_ostree() { [[ -e /run/ostree-booted ]] && ! is_deepin; }
 # An ABRoot system (Vanilla OS: docs/design/vanillaos.md), by ABRoot's own
 # marker as bko-holt dump finds it: two roots, / the present one, read-only,
 # with an overlay on /etc whose upper is in /var/lib/abroot/etc/LABEL; the

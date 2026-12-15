@@ -1,7 +1,10 @@
 # Backing up to the stick itself (`bko-stick-backup`)
 
 Status: approved 2026-12-05 and built (v1, plain partitions); "Leaving a
-folder out" added by the user the same day.  Scope chosen by the user:
+folder out" added by the user the same day.  Stacked disks (LUKS, LVM, md,
+btrfs, ZFS) added by stick-stacks.md and run on the farm 2026-12-10 to
+2026-12-15: see "Stacked disks" below; step 2's "Plain ... only" is v1's
+plain path, which such disks no longer take.  Scope chosen by the user:
 plain partitions first ("Plain only, first").  The other three choices were
 left open; this takes the recommendations (password typed at the
 stick, a script before any bko-rescue screen, a restore to prove the backup).
@@ -91,8 +94,9 @@ machine leaves the stick and the disks byte-for-byte as they were.
    it can't be named exactly, stop.
 2. **Find the source**, as `bko-realworld-1a` does: internal disks are
    those that aren't the stick and aren't on USB or SD; other USB drives
-   are listed and left alone.  Plain ext2/3/4, XFS, vfat and swap only;
-   LUKS, LVM, md, btrfs, ZFS or anything else stops it, naming the
+   are listed and left alone.  Plain ext2/3/4, XFS, vfat and swap take
+   this path; LUKS, LVM, md, btrfs and ZFS go through `bko-holt source
+   open` ("Stacked disks" below), and anything else stops it, naming the
    partition.  Exactly one installed system.  An ext3/4 journal that needs
    replaying stops it ("boot it and shut it down properly first"); every
    ext3/4 is checked (`dumpe2fs -h`, `needs_recovery`) just before it is
@@ -523,7 +527,8 @@ updated; in short:
 
 ## Stacked disks (2026-12-09, stick-stacks.md S4)
 
-Built on the Mac, unit-tested there; nothing has run on the farm yet.
+Built on the Mac 2026-12-09; run in QEMU on two farm hosts 2026-12-10 to
+2026-12-15 (stick-stacks.md, "Finish (20261214og1)", has the results).
 
 - **Which path.** Disks holding LUKS, LVM, md RAID, btrfs or ZFS
   (`stacked_disks`, from lsblk's FSTYPEs) go through `bko-holt source
@@ -574,6 +579,33 @@ Built on the Mac, unit-tested there; nothing has run on the farm yet.
   close that fails says so and asks for a reboot of the stick.
 - The machine's folder: by install-id as before, else `root-UUID` of the
   root filesystem (a ZFS root: its dataset's GUID).
+- **md arrays (E1, 2026-12-10).** Each array `source open` assembles is
+  built from throwaway dm snapshots of its members, so md's bitmap writes
+  go to a COW file in RAM and the members are never written.
+- **ESP copies (E2, 2026-12-10).** ESPs the installed system doesn't mount
+  (a RAID's copies on the other disks) are mounted read-only on the stick
+  and backed up as `/run/bko-esp/<PARTUUID>`, merged into the snapshot.
+
+## deepin 25 (2026-12-14)
+
+deepin 25's root partition has no os-release: `/usr` and `/etc` are layers
+on it and on a second filesystem, `/persistent` (deepin.md).  Since
+`85841928`, `find_roots` tells such a root by its fstab, its deployments and
+`/persistent` (`DEEPIN_ROOTS`), and `bko-stick-backup` opens it with
+`bko-holt source open` even on plain partitions; the hostname, os-release and
+install-id are read through the layers.  `bko-stick-restore` names the deepin
+on a disk it is about to erase the same way, without `source open`: it mounts
+`/persistent`'s filesystem, looked for on that disk only, read-only and
+through a read-only loop device, and works the default deployment's layers
+out itself (`deepin_view`).  Anything missing or damaged there gives "deepin
+(version unreadable)", never a failed restore; an encrypted deepin shows as
+any locked LUKS partition does.  `bko-realworld-1a` still doesn't take a
+deepin, which would need `source open` and its close around the test's own
+mounts and wipe; it now says so instead of "no installed system".  The loop
+device is there because ext4's orphan cleanup writes to an uncleanly stopped
+filesystem even under `ro,noload` (seen 2026-12-14 on a test image); the first
+look at each partition, the same for every system, still mounts it that way.
+No stick has been booted with any of this.
 
 ## Tests
 

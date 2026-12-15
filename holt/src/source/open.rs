@@ -13,6 +13,8 @@ use crate::sys::safe_dev_name;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+#[path = "deepin.rs"]
+mod deepin;
 #[path = "extra.rs"]
 mod extra;
 #[cfg(test)]
@@ -137,6 +139,8 @@ pub struct Root {
     pub at: RootAt,
     /// `ABRoot`'s present root's label (`vos-a` or `vos-b`).
     pub abroot: Option<String>,
+    /// deepin's Roota (`deepin`).
+    pub deepin: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -198,6 +202,7 @@ impl<'a> Opener<'a> {
                 altroot: o.altroot.clone(),
                 etc_upper: None,
                 tree_esps: Vec::new(),
+                view: Vec::new(),
                 steps: Vec::new(),
             },
             disks: Vec::new(),
@@ -625,6 +630,7 @@ impl<'a> Opener<'a> {
         self.degraded.clear();
         self.unmounted.clear();
         self.mounts.clear();
+        self.state.view.clear();
         self.opened.retain(|v| v.get_str("kind") == Some("set_ro"));
         self.open_layers()
     }
@@ -1931,7 +1937,14 @@ impl<'a> Opener<'a> {
         Some(format!("{root}/{}", parts.join("/")))
     }
 
+    /// The file REL under ROOT; the mounted installed system's, through its
+    /// own layers where it has them (`deepin`).
     fn read_in(&self, root: &str, rel: &str) -> Option<String> {
+        if root == self.o.altroot {
+            if let Some(p) = self.view_path(rel) {
+                return self.h.read(&p?);
+            }
+        }
         self.h.read(&self.in_root(root, rel)?)
     }
 
@@ -2075,6 +2088,7 @@ impl<'a> Opener<'a> {
                             legacy,
                         },
                         abroot: None,
+                        deepin: false,
                     },
                     String::new(),
                 )),
@@ -2154,6 +2168,7 @@ impl<'a> Opener<'a> {
                             path: p,
                         },
                         abroot: None,
+                        deepin: false,
                     },
                     label.clone(),
                 ));
@@ -2180,6 +2195,7 @@ impl<'a> Opener<'a> {
                             path: s.path.clone(),
                         },
                         abroot: None,
+                        deepin: false,
                     },
                     label.clone(),
                 ));
@@ -2208,13 +2224,14 @@ impl<'a> Opener<'a> {
                 &probe,
                 |s| {
                     (
-                        s.is_root(&probe),
+                        s.is_root(&probe) || s.is_deepin_root(&probe),
+                        s.is_deepin_root(&probe),
                         s.puppy_dirs(&probe),
                         crate::easyos::is_wkg_dir(&s.h.list(&format!("{probe}/easyos"))),
                     )
                 },
             )? {
-                Some((false, dirs, wkg)) => {
+                Some((false, _, dirs, wkg)) => {
                     frugal.extend(
                         dirs.into_iter()
                             .map(|x| format!("{}:{}", d.name, if x.is_empty() { "/" } else { &x })),
@@ -2223,13 +2240,14 @@ impl<'a> Opener<'a> {
                         easyos.push(format!("{}:/easyos", d.name));
                     }
                 }
-                Some((true, _, _)) => cands.push((
+                Some((true, deepin, _, _)) => cands.push((
                     Root {
                         at: RootAt::Dev {
                             dev: d.name.clone(),
                             fstype: d.fstype.clone(),
                         },
                         abroot: None,
+                        deepin,
                     },
                     d.label.clone(),
                 )),
@@ -2466,6 +2484,9 @@ impl<'a> Opener<'a> {
                     )?;
                 }
             }
+        }
+        if root.deepin {
+            self.deepin_view()?;
         }
         self.root = Some(root_json(root, &self.os_of(&alt)));
         if let Some(l) = root.abroot.clone() {

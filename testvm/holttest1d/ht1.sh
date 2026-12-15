@@ -3661,7 +3661,14 @@ phase_source() {
     rm -f "$R/logs/source-gnomeos"* "$R/logs/source-tpm-policy.txt"
     # And a SteamOS source its other slot, then its default again (steamos_source).
     rm -f "$R/logs/source-steamos"*
-    case $(sshk "$gkey" 'if [ -e /run/ostree-booted ]; then echo ostree; elif [ -f /usr/share/abroot/abroot.json ] && command -v abroot >/dev/null; then echo abroot; elif [ -d /var/guix/profiles ] && command -v guix >/dev/null; then echo guix; elif command -v tukit >/dev/null && findmnt -no OPTIONS / | tr , "\n" | grep -qx ro; then echo tu; elif [ -f /data/freenas-v1.db ] && command -v midclt >/dev/null; then echo truenas; elif grep -qxE "ID=\"?org[.]gnome[.]os\"?" /usr/lib/os-release 2>/dev/null && lsblk -no PARTLABEL | grep -q "^gnomeos_usr_"; then echo gnomeos; elif [ -d /system/etc.mstack.v ] && ls /system/kde-linux_*.erofs >/dev/null 2>&1; then echo kdelinux; elif [ -f /usr/lib/steamos-atomupd/client.conf ] && { command -v holo-bootconf || command -v steamos-bootconf; } >/dev/null; then echo steamos; else echo plain; fi') in
+    # deepin 25's immutable system (deepin25; docs/design/deepin.md) comes
+    # first: its initramfs writes /run/ostree-booted, but it has no BLS
+    # entries and no ostree deployments that boot as ostree_source wants
+    # (holt/src/deepin.rs, bs1-common is_deepin).  Its source is the plain
+    # one: /, /persistent, /boot and /boot/efi, dumped as they are, with
+    # its LUKS2 header kept (dflags, below).
+    local deepin=0
+    case $(sshk "$gkey" 'if [ -f /persistent/ostree/data/status.list ] && grep -sqxE "ID=\"?deepin\"?" /etc/os-release /usr/lib/os-release; then echo deepin; elif [ -e /run/ostree-booted ]; then echo ostree; elif [ -f /usr/share/abroot/abroot.json ] && command -v abroot >/dev/null; then echo abroot; elif [ -d /var/guix/profiles ] && command -v guix >/dev/null; then echo guix; elif command -v tukit >/dev/null && findmnt -no OPTIONS / | tr , "\n" | grep -qx ro; then echo tu; elif [ -f /data/freenas-v1.db ] && command -v midclt >/dev/null; then echo truenas; elif grep -qxE "ID=\"?org[.]gnome[.]os\"?" /usr/lib/os-release 2>/dev/null && lsblk -no PARTLABEL | grep -q "^gnomeos_usr_"; then echo gnomeos; elif [ -d /system/etc.mstack.v ] && ls /system/kde-linux_*.erofs >/dev/null 2>&1; then echo kdelinux; elif [ -f /usr/lib/steamos-atomupd/client.conf ] && { command -v holo-bootconf || command -v steamos-bootconf; } >/dev/null; then echo steamos; else echo plain; fi') in
         ostree) ostree_source || { vm_down "$gkey"; return; } ;;
         abroot) abroot_source || { vm_down "$gkey"; return; } ;;
         guix) guix_source || { vm_down "$gkey"; return; } ;;
@@ -3670,6 +3677,7 @@ phase_source() {
         kdelinux) kdelinux_source || { vm_down "$gkey"; return; } ;;
         gnomeos) gnomeos_source || { vm_down "$gkey"; return; } ;;
         steamos) steamos_source || { vm_down "$gkey"; return; } ;;
+        deepin) deepin=1 ;;
         plain) ;;
         *) bad "source: no answer over SSH to whether it is ostree"; vm_down "$gkey"; return ;;
     esac
@@ -3710,8 +3718,14 @@ phase_source() {
     # RAM, never in the backup): load restores them, so the recovery key
     # and the TPM2 token come back (docs/design/aeon.md, A2).  The files go
     # beside the layout in the share, where load looks for them.
+    # deepin keeps its header too, as BackShot1 and the stick do
+    # (docs/design/deepin.md, plan item 3): its installer's usec-full-crypt
+    # token, the volume key and the salts come back only with it, and judge
+    # compares the restored container's tokens and sequence_id to the
+    # source's (t2h-20261214T1941-c179).  load opens it with the passphrase
+    # (--key-file luks_crypt0=/mnt/share/passphrase).
     local dflags=()
-    if [[ -n $GTPM ]]; then
+    if [[ -n $GTPM ]] || ((deepin)); then
         read -ra dflags <<<"$(sshk "$gkey" 'for d in $(blkid -t TYPE=crypto_LUKS -o device); do printf -- "--keep-luks-header %s " "$d"; done')"
     fi
 # t2-only: rolog
@@ -4445,7 +4459,18 @@ phase_verify() {
     gput "$gkey" "$S/bko-holt" /root/bko-holt
     ! gnomeos_is || gnomeos_check
     solus_mount_boot restored "$gkey"
-    sshk "$gkey" '/root/bko-holt dump; rm -f /root/bko-holt' > "$R/dumps/dst.json" 2> "$R/logs/restored-dump.err" || bad "dump of the restored system"
+    # A deepin source's dump kept its LUKS2 header (phase_source's dflags),
+    # and dump's deepin note (a warning) depends on that: the restored
+    # system's is made with the same flags, so the notes compare
+    # (t2h-20261214T2127-a64c).  The header goes to /run/bko-holt/luks-headers
+    # (RAM); storage.luks_headers is judge.py's to ignore.
+    local rflags=()
+    if python3 -I -c 'import json, sys
+d = json.load(open(sys.argv[1]))
+sys.exit(0 if (d.get("boot") or {}).get("deepin") and (d.get("storage") or {}).get("luks_headers") else 1)' "$R/dumps/src.json" 2>/dev/null; then
+        read -ra rflags <<<"$(sshk "$gkey" 'for d in $(blkid -t TYPE=crypto_LUKS -o device); do printf -- "--keep-luks-header %s " "$d"; done')"
+    fi
+    sshk "$gkey" "/root/bko-holt dump${rflags[*]:+ ${rflags[*]}}; rm -f /root/bko-holt" > "$R/dumps/dst.json" 2> "$R/logs/restored-dump.err" || bad "dump of the restored system"
     fi
     # An ostree source's baseline (its source phase): the rollback boots too,
     # after the dump, which is of the default boot as the source's was.

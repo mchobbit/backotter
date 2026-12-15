@@ -116,6 +116,23 @@ then `mdadm --assemble`, `cryptsetup open`, `vgchange --activate y`,
 is open already.  It takes the disks as this session's (their partition
 records), so the stages after it run as they would have.
 
+With a kept LUKS2 header (below, "Encryption") `assemble` also clears the
+container first, and the header that then goes back opens what was there
+before, so run over a finished restore it would lose it.  So there, in text
+mode too, a run or a plan in which `assemble` would run is refused before
+anything is written (`load/keptwipe.rs`), unless the disk is blank; or is
+named with `--erase` and the partition stage runs in the same run; or this
+session's partition stage wiped it (its record) and nothing has gone on to
+`mount` since (`RUN_DIR/emptied`, written at that stage's end, removed once
+`mount`, `restore` or `boot` is reached, or `close` with the tree mounted)
+and no such container is still open.  So an `assemble` that failed runs
+again; a restore that began, finished or failed, or one from before a
+reboot, is opened with `--only open` or started again with `--only
+partition` and `--erase`.  `assemble`'s first command looks at all of these
+containers once more before any is cleared: each closed, and with no LUKS
+header unless `RUN_DIR/emptied` is there (the partition stage zeroes each
+partition's first 4 MiB).
+
 So a lost state file (a reboot in the middle) costs nothing, and the state
 file mainly helps `status` explain what happened.
 
@@ -402,7 +419,9 @@ efivarfs bound in):
      GRUB, by eos-dracut, and Garuda, by garuda-dracut-support, name each
      image after its kernel's package: their own `dracut-rebuild`);
    - mkinitcpio (Arch and its family): `mkinitcpio -P`; mkinitfs (Alpine):
-     `mkinitfs K` for each kernel;
+     `mkinitfs K` for each kernel, after adding `nvme` or `mmc` to
+     mkinitfs.conf's features when a disk restored onto needs it and they
+     lack it (`load/mkinitfs.rs`);
    - Gentoo (docs/design/gentoo.md, docs/design/gentoo-finish.md):
      installkernel's `install.conf` names the generator and the layout.
      With the `grub` or `compat` layout, dracut makes each kernel's image
@@ -1464,9 +1483,12 @@ The JSON records how each container was made but never a key.
 
 - LUKS: `cryptsetup luksFormat` with the recorded type (1 or 2), cipher, key
   size, sector size, data offset (`--offset`), header and keyslot area sizes,
-  label, subsystem and UUID, and the recorded KDF type (argon2id, argon2i or
-  pbkdf2).  The KDF's cost is benchmarked anew on this machine rather than
-  copied.  The keys follow how the original system unlocked itself (below).
+  label, subsystem and UUID, and the KDF (argon2id, argon2i or pbkdf2) and
+  cost of the source's passphrase keyslot: on deepin the one its own
+  `usec-full-crypt` token names, else the first that no token names.  With
+  none, a token's slots being made for machine keys, the KDF is cryptsetup's
+  default, benchmarked on this machine.  The keys follow how the original system
+  unlocked itself (below).
 - Tokens (systemd-tpm2, systemd-fido2, clevis) can't be restored: they're
   bound to hardware or to keys the backup doesn't hold.  `plan` lists them,
   and `status` reminds the administrator to enroll them again after the

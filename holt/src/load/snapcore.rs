@@ -744,6 +744,7 @@ mod tests {
                 &root,
                 "before",
                 &[],
+                &[],
                 run_mnt.then_some("mnt"),
             )
             .replace(&format!("{RUN_DIR}/atimes.before"), &format!("{root}/list"))

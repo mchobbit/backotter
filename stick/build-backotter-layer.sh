@@ -27,8 +27,11 @@
 # bko-holt) comes from BKO_RESCUE_BIN/linux/ (linux-arm64/), by default
 # rescue-bin beside BKO_HOLT_BIN (~/backotter-work/rescue-bin, written only by
 # img-refresh-rescue.sh),
-# with the same ELF-machine check: optional until docs/design/rescue-tui.md's
-# RT13, so a layer without it is built, with a warning.
+# with the same ELF-machine check.  Every image carries it, as bko-holt (the
+# user, 2026-12-14; it is a tool on the image, not yet the console: that is
+# docs/design/rescue-tui.md's RT13), so a layer without it is refused, for
+# BKO_ARCH=arm64 too (build-holt.sh linux-arm64 with HOLT_CRATE=rescue on an
+# arm64 host, then img-refresh-rescue.sh COMMIT linux-arm64, fill it).
 # OUT_DIR receives:
 #   ubuntu-server-minimal.backotter.squashfs   the layer
 #   ubuntu-server-minimal.backotter.manifest   package list of base + layer
@@ -44,7 +47,8 @@
 # its provenance.json must say so, BKO_PARENT_PROVENANCE, by default the one
 # beside PARENT_IMG, or above it for a test/ copy), unpacked as root (owners,
 # xattrs and the overlay whiteouts kept), with only the three binaries
-# replaced, and nothing from the network.  The binaries get the same checks
+# replaced (and bko-rescue, which a parent from before 2026-12-14 lacks,
+# added), and nothing from the network.  The binaries get the same checks
 # as in a full build, by the same code, run in the image's root (the layer
 # read-only on the base, as casper stacks them); the manifest is the parent's,
 # and report.txt keeps the parent's package and module sections
@@ -69,8 +73,7 @@
 #     so it loads only with Secure Boot off.  Its build (compiler, kernel
 #     headers, DKMS) happens in a throwaway overlay; only the module lands
 #     in the layer.
-#   - adds restic-bko, rustic-bko and bko-holt in /usr/local/bin, and
-#     bko-rescue when BKO_RESCUE_BIN has it
+#   - adds restic-bko, rustic-bko, bko-holt and bko-rescue in /usr/local/bin
 #   - swap in compressed RAM only: systemd-zram-generator's zram0, half of
 #     RAM at most 8 GiB (docs/design/rescue-ram.md, R4); never a disk's
 #   - tty1 and serial consoles run /usr/lib/backotter/console as root;
@@ -108,16 +111,19 @@ ARCHIVE_PACKAGES=(dosfstools nilfs-tools f2fs-tools systemd-zram-generator)
 # layer must be too.  Through another host of Ubuntu's, which serves the same
 # archive, so that apt's preferences can tell it from the release pocket.
 UPDATES=http://security.ubuntu.com/ubuntu/
-ARCHIVE_DEPENDENCIES=(libsodium23 libsodium26)   # bcachefs-tools needs one: 23 (26.04's), 26 (26.10's)
 # bcachefs, from its own repository: the tools into the layer, and the DKMS
 # source of the same version to build the module from.  Pinned to the version
 # boot-tested; the repository keeps only its latest, so a new release there
-# fails the build until this is bumped.
+# fails the build until this is bumped (1.39.7 -> 1.40.1 on 2026-12-14, when
+# 1.39.7 was gone).  Since 1.40, bcachefs-tools also needs the repository's
+# bcachefs-archive-keyring of the same version (a keyring file, inert on the
+# image, which has no apt.bcachefs.org source), and no longer libsodium.
 # apt.bcachefs.org builds for some Debian and Ubuntu releases, by codename,
 # and the Ubuntu release takes the one built against its libraries.  26.10
-# (stonking) has none of its own (checked 2026-11-20): Debian forky's is the
-# same 1.39.7, linked against libsodium26 as stonking is (resolute's and
-# questing's want libsodium23, which stonking no longer has).
+# (stonking) has none of its own (checked 2026-12-14): Debian forky's is the
+# same 1.40.1, with the same dependencies as resolute's (in 1.39.7, forky's
+# was linked against libsodium26 as stonking is, and resolute's and
+# questing's wanted libsodium23, which stonking no longer has).
 # RELEASE=DIST words, not an associative array: --settings runs under the
 # Mac's bash 3.2 too (testvm/test2/tests/test_arm64_image.py).
 BCACHEFS_DIST=(resolute=resolute stonking=forky)
@@ -125,7 +131,7 @@ BCACHEFS_REPO=""                             # https://apt.bcachefs.org/DIST/, o
 BCACHEFS_SUITE=bcachefs-tools-release
 BCACHEFS_KEY=keys/apt.bcachefs.org.asc       # from https://apt.bcachefs.org/apt.bcachefs.org.asc
 BCACHEFS_KEY_FPR=64DA57BD19CDE340D3B2DA48F7578FFBB284AA61
-BCACHEFS_VERSION=1.39.7
+BCACHEFS_VERSION=1.40.1
 BCACHEFS_DEB_VERSION=1:$BCACHEFS_VERSION
 # The stick must never import or mount the pools of the machine it rescues on
 # its own; BackOtter imports them explicitly when restoring.
@@ -195,11 +201,10 @@ OUT=$3
 [[ -d $here/layer ]] || die "missing $here/layer"
 [[ -f $here/$BCACHEFS_KEY ]] || die "missing $here/$BCACHEFS_KEY"
 command -v mksquashfs >/dev/null || die "missing mksquashfs"
-# The three binaries, for a full build and a refresh alike: each there, and an
+# The four binaries, for a full build and a refresh alike: each there, and an
 # ELF of BKO_ARCH's machine (that each is static shows when it runs in the
-# image's root, check_bins_run).  bko-rescue the same when it is there; its
-# absence is a warning until RT13 (RESCUE=no).
-RESCUE=yes
+# image's root, check_bins_run).  Checked before anything is made, so a
+# missing one (no rescue-bin set yet, say) refuses the build at once.
 check_bin_files() {
     local f
     for f in "${ARCHIVERS[@]/#/$BKO_BIN/$BIN_OS/}" "$BKO_HOLT_BIN/$BIN_OS/bko-holt"; do
@@ -209,12 +214,8 @@ check_bin_files() {
     f=$BKO_RESCUE_BIN/$BIN_OS/bko-rescue
     # (-f, as img-one.sh's bko-bin.sha256 and img_inputs.py take it: there is there, its mode
     # aside; install_bins gives it 755, and the ELF check or --version fails a bad one loudly)
-    if [[ -f $f ]]; then
-        [[ $(elf_machine "$f") == "$ELF_MACHINE" ]] || die "$f is no $BKO_ARCH binary (BKO_ARCH=$BKO_ARCH)"
-    else
-        echo "build-backotter-layer: warning: no $f; the layer will have no bko-rescue (optional until RT13)" >&2
-        RESCUE=no
-    fi
+    [[ -f $f ]] || die "no $f: every image carries bko-rescue (fill rescue-bin with stick/img-refresh-rescue.sh COMMIT $BIN_OS from build-holt.sh's HOLT_CRATE=rescue build)"
+    [[ $(elf_machine "$f") == "$ELF_MACHINE" ]] || die "$f is no $BKO_ARCH binary (BKO_ARCH=$BKO_ARCH)"
 }
 check_bin_files
 [[ ! -f $SLIM/rootfs/usr/bin/dash || $(elf_machine "$SLIM/rootfs/usr/bin/dash") == "$ELF_MACHINE" ]] ||
@@ -289,20 +290,15 @@ uri_host() { local h=${1#*://}; echo "${h%%/*}"; }
 in_root() { chroot "$root" "$@"; }
 
 # --- What a full build and a refresh share -------------------------------------------
-# install_bins DIR: the three binaries into DIR/usr/local/bin, as root, mode 755,
-# and bko-rescue when there is one; without one, a bko-rescue already in DIR
-# (a refreshed parent's) is removed, as a full build would have none.
+# install_bins DIR: the four binaries into DIR/usr/local/bin, as root, mode 755
+# (bko-rescue new to a refreshed parent that had none gets the same).
 install_bins() {
     local a
     for a in "${ARCHIVERS[@]}"; do
         install -D -o root -g root -m 755 "$BKO_BIN/$BIN_OS/$a" "$1/usr/local/bin/$a"
     done
     install -D -o root -g root -m 755 "$BKO_HOLT_BIN/$BIN_OS/bko-holt" "$1/usr/local/bin/bko-holt"
-    if [[ $RESCUE == yes ]]; then
-        install -D -o root -g root -m 755 "$BKO_RESCUE_BIN/$BIN_OS/bko-rescue" "$1/usr/local/bin/bko-rescue"
-    else
-        rm -f "$1/usr/local/bin/bko-rescue"
-    fi
+    install -D -o root -g root -m 755 "$BKO_RESCUE_BIN/$BIN_OS/bko-rescue" "$1/usr/local/bin/bko-rescue"
 }
 # Run in the image's root: a binary that needs the build host's libraries
 # (not static after all) fails here, not on a stick.
@@ -313,13 +309,10 @@ check_bins_run() {
         die "rustic-bko isn't BackOtter's rustic: $rustic_v"
     holt_v=$(in_root bko-holt --version) && [[ $holt_v == "bko-holt "[0-9]* ]] ||
         die "bko-holt --version says: $holt_v"
-    rescue_v="(no bko-rescue: optional until RT13)"
-    if [[ $RESCUE == yes ]]; then
-        rescue_v=$(in_root bko-rescue --version) && [[ $rescue_v == "bko-rescue "[0-9]* ]] ||
-            die "bko-rescue --version says: $rescue_v"
-    fi
+    rescue_v=$(in_root bko-rescue --version) && [[ $rescue_v == "bko-rescue "[0-9]* ]] ||
+        die "bko-rescue --version says: $rescue_v"
     log ""
-    log "== Archivers, and bko-holt"
+    log "== Archivers, bko-holt and bko-rescue"
     log "  $restic_v"
     log "  $rustic_v"
     log "  $holt_v"
@@ -455,7 +448,7 @@ Package: *
 Pin: origin "$(uri_host "$ARCHIVE")"
 Pin-Priority: -1
 
-Package: ${ARCHIVE_PACKAGES[*]} ${ARCHIVE_DEPENDENCIES[*]}
+Package: ${ARCHIVE_PACKAGES[*]}
 Pin: origin "$(uri_host "$ARCHIVE")"
 Pin-Priority: 500
 
@@ -463,7 +456,7 @@ Package: *
 Pin: origin "$(uri_host "$BCACHEFS_REPO")"
 Pin-Priority: -1
 
-Package: bcachefs-tools
+Package: bcachefs-tools bcachefs-archive-keyring
 Pin: origin "$(uri_host "$BCACHEFS_REPO")"
 Pin-Priority: 500
 EOF
@@ -502,8 +495,9 @@ in_kb() { chroot "$kb_root" "$@"; }
 kb_apt=/tmp/backotter-kmod-apt
 mkdir -p "$kb_root$kb_apt"/{sources,preferences,lists/partial}
 cp "$here/$BCACHEFS_KEY" "$kb_root$kb_apt/bcachefs.asc"
+# universe for rust-src and bindgen (below).
 write_source "$kb_root$kb_apt/sources" ubuntu "$ARCHIVE" "$suite $suite-updates $suite-security" \
-    /usr/share/keyrings/ubuntu-archive-keyring.gpg
+    /usr/share/keyrings/ubuntu-archive-keyring.gpg "main universe"
 write_source "$kb_root$kb_apt/sources" bcachefs "$BCACHEFS_REPO" "$BCACHEFS_SUITE" "$kb_apt/bcachefs.asc"
 kb_apt_opts=(-o "Dir::Etc::SourceList=/dev/null" -o "Dir::Etc::SourceParts=$kb_apt/sources"
              -o "Dir::Etc::Preferences=/dev/null" -o "Dir::Etc::PreferencesParts=$kb_apt/preferences"
@@ -512,8 +506,12 @@ in_kb apt-get "${kb_apt_opts[@]}" -q --error-on=any update >/dev/null
 # -updates lists a kernel's headers only while that kernel is recent.
 in_kb apt-cache "${kb_apt_opts[@]}" show "linux-headers-$KVER" >/dev/null 2>&1 ||
     die "$suite-updates no longer has linux-headers-$KVER: rebuild the base from a newer ISO"
+# Since 1.40 the module is mostly Rust, with no C-only build.  It uses the
+# kernel's own Rust only from kernel 7.4; on older ones (the image's 7.0)
+# it builds its vendored copy of the kernel's Rust crates, with the release's
+# rustc (1.89 or later) and its matching rust-src, and bindgen (libclang).
 in_kb apt-get "${kb_apt_opts[@]}" -y -q --no-install-recommends install \
-    dkms gcc make "linux-headers-$KVER" >/dev/null
+    dkms gcc make "linux-headers-$KVER" rustc rust-src bindgen >/dev/null
 mkdir "$kb_root$kb_apt/deb"
 in_kb chown _apt "$kb_apt/deb"     # apt downloads as _apt
 in_kb sh -c "cd $kb_apt/deb && apt-get ${kb_apt_opts[*]} -q download bcachefs-kernel-dkms=$BCACHEFS_DEB_VERSION" >/dev/null
@@ -522,10 +520,9 @@ in_kb sh -c "dpkg-deb -x $kb_apt/deb/bcachefs-kernel-dkms_*.deb /"
 echo 'sign_file=/nonexistent' >"$kb_root/etc/dkms/framework.conf.d/backotter-unsigned.conf"
 in_kb dkms add -m bcachefs -v "$BCACHEFS_VERSION" >/dev/null
 # Build it here: the module's build would first fetch a prebuilt one from
-# module.bcachefs.org (given a URL that fails, it doesn't), and leave out
-# the parts written in Rust.
+# module.bcachefs.org (given a URL that fails, it doesn't).
 kb_dkms=/var/lib/dkms/bcachefs/$BCACHEFS_VERSION/$KVER/$KERNEL_MACHINE
-in_kb env BCACHEFS_MODULE_URL=file:///nonexistent BCACHEFS_RUST=0 \
+in_kb env BCACHEFS_MODULE_URL=file:///nonexistent \
     dkms build -m bcachefs -v "$BCACHEFS_VERSION" -k "$KVER" >/dev/null ||
     { tail -n 20 "$kb_root$kb_dkms/log/make.log" >&2; die "the bcachefs module didn't build"; }
 # DKMS keeps the module's debug info (bcachefs's dkms.conf says STRIP=no, to

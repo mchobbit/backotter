@@ -523,6 +523,11 @@ class PromoteBins(unittest.TestCase):
         self.w.put("chopin", f"{w}/cmp-bin/restic-bko.digest", "d1\n")
         self.w.put("chopin", f"{w}/holt-bin/linux/bko-holt", "holt linux\n", 0o755)
         self.w.put("chopin", f"{w}/holt-bin/linux/COMMIT", "c" * 40 + "\n")
+        # (every image carries bko-rescue: a source without a rescue-bin fails that set)
+        self.w.put("chopin", f"{w}/rescue-bin/linux/bko-rescue", "rescue linux\n", 0o755)
+        self.w.put("chopin", f"{w}/rescue-bin/linux/COMMIT", "c" * 40 + "\n")
+        self.w.put("chopin", f"{w}/rescue-bin/SHA256SUMS",   # (as img-refresh-rescue.sh writes it)
+                   hashlib.sha256(b"rescue linux\n").hexdigest() + "  linux/bko-rescue\n")
         os.makedirs(os.path.join(self.w.home("chopin"), w, "images"))
         os.makedirs(os.path.join(self.w.home("cage"), w))
 
@@ -538,9 +543,9 @@ class PromoteBins(unittest.TestCase):
         self.assertEqual(os.listdir(os.path.join(self.w.home("cage"), "backotter-work")), [])
 
     def test_promote_then_up_to_date(self):
-        r = self.pb("--sets", "bko-bin,cmp-bin,holt-bin", "cage")
+        r = self.pb("--sets", "bko-bin,cmp-bin,holt-bin,rescue-bin", "cage")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        for s in ("bko-bin", "cmp-bin", "holt-bin"):
+        for s in ("bko-bin", "cmp-bin", "holt-bin", "rescue-bin"):
             self.assertEqual(self.w.files("cage", "backotter-work/" + s), self.w.files("chopin", "backotter-work/" + s))
         self.assertIn("cage bko-bin: 4 of 4 files copied from chopin, all 4 checked by sha256", r.stdout)
         self.assertEqual([n for n in os.listdir(os.path.join(self.w.home("cage"), "backotter-work"))
@@ -629,7 +634,7 @@ class PromoteBins(unittest.TestCase):
     def test_a_small_build_host_is_a_source(self):
         """img-speed F20: any amd64 build host is a source, its sets checked there first."""
         w = "backotter-work"
-        for s in ("bko-bin", "cmp-bin", "holt-bin"):   # copland holds chopin's sets, as every build host does
+        for s in ("bko-bin", "cmp-bin", "holt-bin", "rescue-bin"):   # copland holds chopin's sets, as every build host does
             shutil.copytree(os.path.join(self.w.home("chopin"), w, s), os.path.join(self.w.home("copland"), w, s))
         r = self.pb("--from", "copland", "cage", "chopin")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

@@ -23,6 +23,7 @@ debian13-4kn	cage	cg3	PASS	2026-12-04T07:45:44Z	2026-12-04T07:45:41Z	0.2.6	-	sam
 debian13-hostile	chopin	t2h-20261204T1100-740f	PASS	2026-12-04T11:10:43Z	2026-12-04T11:08:38Z	0.2.6	-	same	28	ok:28:157	0	0	0	same	ok:28	-
 debian13-stack	cinqcent	r4all	PASS	2026-11-08T02:30:36Z	2026-11-08T02:27:52Z	0.2.4	7e0364d7d0b090976efaeb01af0bb4339fc04d5be9136e3c11108a2e09dda471	same	35	ok:35:216	0	0	0	same	ok:35	-
 debian13-zfs	cinqcent	r4all	PASS	2026-11-08T02:36:52Z	2026-11-08T02:34:17Z	0.2.4	9c180ee07447c14d9878b8821c864e577746238c8787812d84d20566f3cbd823	changed	10	ok:10:111	0	0	0	same	ok:10	-
+deepin25	cinqcent	t2h-20261215T0027-33f7	PASS	2026-12-15T01:02:11Z	2026-12-15T00:34:25Z	0.2.6	-	same	29	ok:29:256	0	0	0	same	ok:29	-
 devuan6	chopin	r4all	PASS	2026-11-08T02:40:03Z	2026-11-08T02:37:51Z	0.2.4	38ad968a09162abcad3ae83ce7a3aadd395425f64ecfaece9d81f2b16f6a3c88	changed	8	ok:8:88	0	0	0	same	ok:8	-
 dragonfly6	cinqcent	r4all	PASS	2026-11-08T02:55:47Z	2026-11-08T02:42:45Z	0.2.4	c49b7388dc01e18ddb975bd40b4efa7d90478cbaf33877baab1eb9ae54e71cf5	changed	7	ok:7:77	1	1	440	same	ok:7	storage.disks.0.boot_code.code_b64=440/1ec39679
 elementary8	chopin	e4	dump	-	2026-11-15T03:04:56Z	0.2.6	-	same	18	ok:18:171	8	0	0	same	ok:18	-

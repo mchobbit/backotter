@@ -1944,8 +1944,10 @@ mod tests {
             "#!/bin/sh\n# restore SNAP TARGET: the tree, its root as the restore leaves it\nt=$3\nmkdir -p \"$t/etc\" && echo x > \"$t/etc/hostname\" && chmod 0775 \"$t\"\n",
         )
         .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let st = std::process::Command::new(&fake)
+        // Read by sh, not executed: another test's fork can hold the file
+        // open for writing for a moment, and execve then says ETXTBSY.
+        let st = std::process::Command::new("/bin/sh")
+            .arg(&fake)
             .args(["restore", "1a2b3c4d", tgt.to_str().unwrap()])
             .status()
             .unwrap();

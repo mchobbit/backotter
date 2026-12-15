@@ -238,7 +238,7 @@ IGNORED = [
     (r"^boot\.kernels\.installed\.\d+\.initrd_bytes$", "load's boot stage rebuilds every initramfs (update-initramfs -k all)"),
     (r"^boot\.truenas\.bes\.\d+\.(origin|clones)(\.|$)", "TrueNAS: a boot environment's clones come back as plain datasets, their origin snapshots not being backed up (the spec's Decision 4; judge.py bes holds the rest)"),
     (r"^boot\.zfsbootmenu\.bes\.\d+\.origin$", "ZFSBootMenu: a clone boot environment comes back as a plain dataset, its origin snapshot not being backed up (docs/design/zfsbootmenu.md, Decision 3a; judge.py zbm holds the rest)"),
-    (r"^storage\.luks_headers(\.|$)", "the LUKS2 headers the source's dump was asked to keep (--keep-luks-header: aeon's, for load to restore); the restored system's dump isn't asked: the containers themselves (UUID, keyslots, tokens) are compared"),
+    (r"^storage\.luks_headers(\.|$)", "the LUKS2 headers the source's dump was asked to keep (--keep-luks-header: aeon's and deepin's, for load to restore); the restored system's dump isn't asked (deepin's is, so its note in the warnings compares), and the header files are the run's: the containers themselves (UUID, keyslots, tokens) are compared"),
     (r"^boot\.easyos\.session\.(upper_entries|whiteouts|other_devices|tempwork_entries(\.\d+)?)$", "EasyOS: the session's counts are the running system's overlay upper and work directory, which change as it runs (judge.py fs holds the restored session's files to the source's)"),
 ]
 
@@ -290,6 +290,38 @@ def drop_removable(d):
             for f in e["contents"]["files"]:
                 if str(f.get("same_as", "")).upper().startswith("EFI/BOOT/"):
                     f.pop("same_as")
+
+
+def floppy_one_side(src, dst):
+    """An empty floppy drive (fdN: QEMU's i440fx floppy controller) in one
+    dump's storage.other_devices and not the other's, left out of that dump,
+    with a note; None when there is none. Whether the guest's floppy module
+    gets the controller is a race at boot: udev loads parport_pc at the same
+    time, and its Super-I/O probe holds 0x3f0-0x3f2 for a moment, so floppy's
+    request_region(0x3f2) can fail ("floppy0: Floppy io-port 0x03f2 in use")
+    and no fd0 appears (t2h-20261214T1638-d6b1 pclinuxos-bios+reformat-ext4's
+    source boot; 2 of the guest's 5 logged boots). Nothing a restore writes
+    makes a floppy drive. A floppy in both dumps is compared; one that holds
+    anything (content, partitions, a mount, a holder) is never left out."""
+    def floppies(d):
+        devs = (d.get("storage") or {}).get("other_devices")
+        return devs if isinstance(devs, list) else []
+
+    def empty_floppy(e):
+        return (isinstance(e, dict) and e.get("kind") == "floppy" and re.fullmatch(r"fd\d+", str(e.get("name")))
+                and e.get("content") is None and not e.get("partitions") and not e.get("mounted_at") and not e.get("holders"))
+
+    notes = []
+    for d, o, side in ((src, dst, "the source"), (dst, src, "the restored system")):
+        others = {e.get("name") for e in floppies(o) if isinstance(e, dict)}
+        gone = [e for e in floppies(d) if empty_floppy(e) and e.get("name") not in others]
+        if gone:
+            d["storage"]["other_devices"] = [e for e in floppies(d) if not any(e is g for g in gone)]
+            notes.append(f"{', '.join(e['name'] for e in gone)} on {side} only")
+    if not notes:
+        return None
+    return ("an empty floppy drive one boot's floppy module didn't get (its request for the controller's ports races "
+            "parport_pc's Super-I/O probe), left out: " + "; ".join(notes))
 
 
 # --disk-ports: a by-path link's leading PCI address, and what follows it.
@@ -862,6 +894,42 @@ def gnomeos_swap_why(k, a, b):
         return None
     return ("GNOME OS remakes its swap file at every boot, sized from that boot's RAM (/swap/default-swap on a loop device: "
             "gnome-os.md, GN6), so its size is each boot's own; judge.py fs holds the restored file to the source's bytes")
+
+
+# OpenRC's udev-trigger (Gentoo's; Artix carries it to dinit as
+# /usr/lib/dinit/udev-trigger) writes /run/udev/rules.d/61-dev-root-link.rules
+# at each boot, a SYMLINK+="root" for the device / is on, after udevd has
+# started, and then runs `udevadm trigger` with no `udevadm control --reload`.
+# udevd (systemd 262's udev-manager.c, manager_reload) looks for changed rules
+# at most every 3 s, when it starts on queued events: an event that reached it
+# less than 3 s before the file was written leaves the trigger's events on
+# the old rules, and that boot has no /dev/root.  HoltTest2 artix-dinit
+# t2h-20261214T1426-4f5b clementi: the source's boot had it, the restored
+# boot (the same files: fsmeta 0 differences) lacked it; both boots of the
+# cell's two earlier runs had it.  load writes nothing under /run, and what
+# / is mounted from is compared in storage.mounts.
+DEV_ROOT_LINKS = re.compile(r"^(storage\..+)\.links\.\d+$")
+
+
+def dev_root_link_why(k, a, b):
+    """The dumps' form: why field K of the flattened dumps A (source) and B
+    (restored) may differ, when it is a links entry of the device mounted at
+    / in both and the two link lists differ by /dev/root alone, which one
+    boot's udev made and the other's didn't (DEV_ROOT_LINKS's comment); None
+    otherwise."""
+    m = DEV_ROOT_LINKS.match(k)
+    if not m:
+        return None
+    p = m.group(1)
+    if not all("/" in [v for x, v in d.items() if re.fullmatch(re.escape(p) + r"\.mounted_at\.\d+", x)] for d in (a, b)):
+        return None
+    la, lb = ([v for x, v in d.items() if re.fullmatch(re.escape(p) + r"\.links\.\d+", x)] for d in (a, b))
+    if ("/dev/root" in la) == ("/dev/root" in lb):
+        return None
+    if sorted(x for x in la if x != "/dev/root") != sorted(x for x in lb if x != "/dev/root"):
+        return None
+    return ("/dev/root is udev's link from a rule OpenRC's udev-trigger (Artix's dinit too) writes under /run at each boot, "
+            "racing udevd's 3-second rules check: one boot of the same files had it, the other didn't; nothing load restores")
 
 
 # A GNOME OS boot's state, as ht1.sh's GNOMEOS_STATE prints it: one "KEY
@@ -1891,6 +1959,17 @@ SNAPCORE_STAGE = [
     (r"^run/mnt/data/system-data/var/log/bko-holt(/|$)", _WRITTEN, "load's own log, copied in by the snapcore boot stage (Ubuntu Core's /var/log is ubuntu-data's system-data/var/log)"),
     (r"^run/mnt/data/system-data/var/log$", {"mtime (dirs)", "atime (dirs)"}, "system-data/var/log/bko-holt made"),
 ]
+# A deepin 25 source (docs/design/deepin.md; load's deepin boot stage,
+# holt/src/load/deepin.rs): the stage regenerates nothing (kernels,
+# initramfs, grub.cfg, shim and GRUB come back as dumped) and writes only its
+# log, to /persistent/var/log/bko-holt (the running system's /var/log/bko-holt:
+# /var is /persistent/var bound there).  So no generic boot-stage rule
+# applies: what load writes is that log and the directory it is made in.
+DEEPIN_SOURCE = "persistent/ostree/data/status.list"   # (load's deepin::MARKER)
+DEEPIN_STAGE = [
+    (r"^persistent/var/log/bko-holt(/|$)", _WRITTEN, "load's own log, copied in by the deepin boot stage (deepin's /var is /persistent/var)"),
+    (r"^persistent/var/log$", {"mtime (dirs)", "atime (dirs)"}, "persistent/var/log/bko-holt made"),
+]
 SNAPCORE_HELD = r"^run/mnt/(ubuntu-seed|ubuntu-boot)(/|$)|\.snap$|^run/mnt/data/system-data/var/lib/snapd/(modeenv|state\.json)$"
 SNAPCORE_REQUIRED = (SNAPCORE_SOURCE, "run/mnt/data/system-data/var/lib/snapd/state.json",
                      "run/mnt/ubuntu-seed/EFI/ubuntu/grubenv", "run/mnt/ubuntu-seed/EFI/boot/bootx64.efi",
@@ -2876,6 +2955,7 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     solus = any(re.search(SOLUS_SOURCE, p) for p in before)
     tu = any(re.search(TU_SOURCE, p) for p in before)
     snapcore = before.get(SNAPCORE_SOURCE, {}).get("type") == "file"
+    deepin = before.get(DEEPIN_SOURCE, {}).get("type") == "file"
     tinyhat = before.get(TINYHAT_SOURCE, {}).get("type") == "file"
     if (th_booted or th_grow) and not tinyhat:
         sys.exit(f"judge.py fs: --tinyhat-booted and --tinyhat-grow are for a Tiny Hat source, and {src_path} has no {TINYHAT_SOURCE}")
@@ -3001,7 +3081,7 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
             or (mageia and ((re.search(MAGEIA_KEPT, q) and q not in renewed) or (q == MAGEIA_GRUBENV and kind in MAGEIA_GRUBENV_HELD)))
 
     def stage_why(kind, q):
-        return next((w for r, kinds, w in own_stage + (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else [] if own_only else BOOT_STAGE)
+        return next((w for r, kinds, w in own_stage + (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else DEEPIN_STAGE if deepin else [] if own_only else BOOT_STAGE)
                      if kind in kinds and re.search(r, q)), None)
     alias_slots = set() if tu else root_alias_slots(before, after)
     for kind, paths in diff.items():
@@ -3015,7 +3095,7 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
                 # Load's cp and touch -r of the remade initrd; its bytes are judged above.
                 why = "load copies the remade /boot/initrd.gz over the ESP's (as eliloconfig does)" if kind in ("content", "mtime", "atime") else None
             elif not why and not kept:
-                why = next((w for r, kinds, w in (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else [] if own_only else BOOT_STAGE) if kind in kinds and re.search(r, p)), None)
+                why = next((w for r, kinds, w in (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else DEEPIN_STAGE if deepin else [] if own_only else BOOT_STAGE) if kind in kinds and re.search(r, p)), None)
             if not why and not kept and not tu:
                 # The booted root seen again through its snapper slot
                 # (openSUSE's / is the subvolume .snapshots/N/snapshot, and
@@ -3135,6 +3215,8 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     if snapcore:
         held = [p for p in before if re.search(SNAPCORE_HELD, p)]
         print(f"Ubuntu Core: no boot-stage excuse but load's log: {len(held)} paths of ubuntu-seed, ubuntu-boot, the .snaps, modeenv and state.json held to the source's")
+    if deepin:
+        print("deepin: no boot-stage excuse but load's log in /persistent/var/log/bko-holt: /boot, the ESP and the layers held to the source's")
     n = sum(len(v) for v in real.values())
     print(f"{n} differences, {sum(len(v) for v in allowed.values())} from the boot stage")
     sys.exit(1 if n else 0)
@@ -5018,6 +5100,9 @@ def main():
             drop_removable(d)
         if "--nvram-kept" in flags:
             nvram_kept(d)
+    fl = floppy_one_side(src, dst)
+    if fl:
+        print(fl)
     fb = fallback_boot(src, dst)
     if fb:
         print(fb)
@@ -5132,6 +5217,8 @@ def main():
             why = "a swap file's usable pages: about one fewer for each extent the restored file lies in (its blocks' layout, not restored)"
         if not why:
             why = gnomeos_swap_why(k, a, b)
+        if not why:
+            why = dev_root_link_why(k, a, b)
         if not why and k == "time.rtc_from" and (va, vb) == ("default", "/etc/adjtime") and a.get("time.rtc") == b.get("time.rtc") == "utc":
             why = ("the source was dumped running, before a first shutdown whose script's hwclock made /etc/adjtime (slackware15's); "
                    "the backup, read after it, holds the file (judge.py fs holds it to the source's); the clock stays UTC")

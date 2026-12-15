@@ -148,6 +148,8 @@
     "cachyos": {"kind": "linux"},
     "cachyos-zfs": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh"]},
     "omarchy": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh", "testvm/omarchy/type-luks-passphrase.py"]},
+    "deepin25": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh", "testvm/omarchy/type-luks-passphrase.py"],
+                 "notes": "deepin 25.3.0, immutable (docs/design/deepin.md): deepin's installer's full disk encryption (make-deepin.sh around realworld/deepin-bootstrap-qemu.sh's GUEST_OUT, BackShot1's install): ESP, ext4 /boot, LUKS2 System (usec-full-crypt token) holding one VG with SWAP, Roota (/: the raw root, the deployments under ostree/deploy/deepin) and _dde_data (/persistent: the layers and status.list); dump's sources /, /persistent, /boot and /boot/efi; usec-askpass asks through Plymouth, so type-luks-passphrase.py types vms/deepin25/luks-passphrase on the keyboard; an NVMe disk (--disk-bus nvme, serial BKODEEPINTEST) and virtio-vga (vm-run --vga virtio), as installed; source and restored disk boot on copies of uefi-vars.fd (ht1.sh GVARS) through deepin's NVRAM entry; vm-mount puts Roota at / and _dde_data at /persistent, and fsmeta records them raw. A HoltTest2 source only (no GuestTest2 cell: guest/spec.json excluded); held until its first PASS gives the corpus its dump"},
     "alpine324": {"kind": "linux"},
     "alpine325": {"kind": "linux"},
     "aerynos": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh"]},

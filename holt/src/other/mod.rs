@@ -330,8 +330,13 @@ pub fn node_path(sys: &Sys, node: &str) -> String {
 /// (load/gnomeos.rs), or on `SteamOS` the image's manifest.json
 /// (load/steamos.rs), or on Tiny Hat TINYHAT's squashfs (load/tinyhat.rs),
 /// or on Puppy the frugal install's initrd.gz (load/puppy.rs), or on
-/// EasyOS the working directory's initrd (load/easyos.rs).
+/// EasyOS the working directory's initrd (load/easyos.rs), or on deepin
+/// status.list on `/persistent` (load/deepin.rs: its raw `/` has the
+/// etc/fstab, but not the rest).
 pub fn restored_marker(layout: &Value) -> &'static str {
+    if crate::load::deepin::of(layout).is_some() {
+        return crate::load::deepin::MARKER;
+    }
     if crate::load::ostree::of(layout).is_some() {
         return crate::load::ostree::MARKER;
     }

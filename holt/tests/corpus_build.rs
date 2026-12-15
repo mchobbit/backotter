@@ -18,9 +18,10 @@
 //!      (`boot.sysupdate.transfers[].source.match_pattern[]`, and target's)
 //!      whose every '@' is a specifier (`gnomeos_@v.efi`) is no address and
 //!      stays; a disk's serial in an EFI load option's bytes (the
-//!      firmware's own NVMe or SATA entry holds it in UTF-16), which
-//!      redact.rs replaces in the entry's description only, becomes its
-//!      pseudonym, at the same length;
+//!      firmware's own NVMe or SATA entry holds it in UTF-16) becomes its
+//!      pseudonym, at the same length: a backstop since redact.rs gives
+//!      such names same-length stand-ins itself (9897f63a), so it finds
+//!      nothing in a build with that redact.rs;
 //!   4. third-party boot code (`esp_image[].b64`, `boot_code.image_b64`,
 //!      `boot_code.code_b64`, `boot_code.gap_b64`, and Ubuntu Core's
 //!      `boot_areas.mbr_code_b64` and `bios_boot.image_b64`) is replaced by a fixed
@@ -156,11 +157,13 @@ fn scrub_kernel_hosts(v: &Value, r: &bko_holt::redact::Redactor, n: &mut usize) 
 }
 
 /// Firmware names a disk's own boot entry after its model and serial ("UEFI
-/// QEMU NVMe Ctrl SERIAL 1"): redact.rs replaces the serial in the entry's
-/// `description`, but not in its `load_option_hex`, which holds the same text
-/// in UTF-16.  The serial's pseudonym there too, filled with '_' or cut to the
-/// serial's length, so that every offset in the load option stays; adds the
-/// count to N.
+/// QEMU NVMe Ctrl SERIAL 1"), in its `description` and, in UTF-16, in its
+/// `load_option_hex`.  redact.rs replaces both since 9897f63a (the blob's
+/// with a stand-in of the serial's length); before it, only the
+/// description (steamos3's first build).  A backstop: a serial still in a
+/// load option becomes its pseudonym, filled with '_' or cut to the
+/// serial's length, so that every offset in the load option stays; adds
+/// the count to N.
 fn scrub_option_serials(v: &Value, r: &bko_holt::redact::Redactor, n: &mut usize) -> Value {
     let utf16 = |s: &str| {
         s.encode_utf16()
@@ -870,18 +873,27 @@ fn a_disks_serial_in_an_efi_load_option() {
     ))
     .unwrap();
     let (red, r) = bko_holt::redact::redact(&d);
-    let mut n = 0;
-    let v = scrub_option_serials(&red, &r, &mut n);
-    let s = |i: &str, k: &str| {
+    let s = |v: &Value, i: &str, k: &str| {
         v.at(&["boot", "efi", "entries", i, k])
             .and_then(Value::as_str)
             .unwrap()
             .to_string()
     };
+    // redact.rs's own stand-in, of the serial's length (9897f63a): the
+    // backstop finds nothing left.
+    assert_eq!(s(&red, "0", "description"), "UEFI QEMU NVMe Ctrl serial1 1");
+    assert_eq!(s(&red, "0", "load_option_hex"), option("serial1xxx"));
+    assert_eq!(s(&red, "1", "load_option_hex"), option("other"));
+    let mut n = 0;
+    assert_eq!(scrub_option_serials(&red, &r, &mut n).pretty(), red.pretty());
+    assert_eq!(n, 0);
+    // A serial a redaction left in a load option (as one before 9897f63a
+    // did: steamos3's first build) becomes its pseudonym.
+    let mut n = 0;
+    let v = scrub_option_serials(&d, &r, &mut n);
     assert_eq!(n, 1);
-    assert_eq!(s("0", "description"), "UEFI QEMU NVMe Ctrl serial1 1");
-    assert_eq!(s("0", "load_option_hex"), option("serial1___"));
-    assert_eq!(s("1", "load_option_hex"), option("other"));
+    assert_eq!(s(&v, "0", "load_option_hex"), option("serial1___"));
+    assert_eq!(s(&v, "1", "load_option_hex"), option("other"));
     let mut n = 0;
     assert_eq!(scrub_option_serials(&v, &r, &mut n).pretty(), v.pretty());
     assert_eq!(n, 0);

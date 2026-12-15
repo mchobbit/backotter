@@ -854,6 +854,22 @@ that the two agree), restores the boot chain as it was, checks the partsets,
 boot records and each slot's GRUB against the new GPT, puts the /etc overlays'
 origins back, makes the `SteamOS` NVRAM entry for steamcl.efi and, last, makes
 both rootfs read-only again: no chroot, no mkinitcpio, no grub-install.
+deepin25 (deepin 25's deepin-immutable, ostree-based, as deepin's installer
+makes it with full-disk encryption; UEFI on an NVMe disk, GPT with a FAT32
+ESP at /boot/efi, an ext4 /boot, and a LUKS2 volume holding LVM with Roota
+at / and _dde_data at /persistent, both ext4; docs/design/deepin.md) was
+added on 2026-12-15 from its first HoltTest2 PASS, `t2h-20261215T0027-33f7`
+on cinqcent, dumped by bko-holt 0.2.6 with the source's LUKS2 header kept,
+the image the same as the run recorded (generation `-`).  It is the first
+dump whose binary data held a disk serial: OVMF's NVMe boot entry
+(`boot.efi.entries[1]`, "UEFI QEMU NVMe Ctrl SERIAL 1") carries it in the
+UTF-16 description inside `load_option_hex`, which redact.rs now replaces
+with a stand-in of the same length (9897f63a), while the parsed description
+takes the usual `SERIAL1`.  Its golden plan puts the source's LUKS2 header
+back with `luksHeaderRestore` (no luksFormat), restores the VG with
+`vgcfgrestore`, restores /boot, the ESP, the deployments and their layers
+verbatim, and makes the `deepin` NVRAM entry for `\EFI\deepin\shimx64.efi`:
+no chroot, no update-initramfs, no update-grub, no grub-install.
 The others weren't collected again ("Adding a source", below).  index.tsv's `host`, `run`, `result`,
 `report_time` (report.txt's mtime), `generated` (the dump's own time),
 `tool_version` and `generation` (the guest's image-state generation at
@@ -892,7 +908,12 @@ raw dumps are), for each dump:
    pseudonym (dragonfly6's build signature, debian13's release tag).
    A disk's serial in a `load_option_hex` becomes its pseudonym too, at the
    same length (steamos3's: OVMF's own entry for an NVMe disk holds the
-   serial in UTF-16, and redact.rs replaces it in `description` only).
+   serial in UTF-16, and redact.rs replaced it in `description` only).
+   Since 9897f63a redact.rs gives it a stand-in of its own length itself
+   (deepin25's), so this backstop finds nothing in a build with that
+   redact.rs: steamos3's src.json, built before it, has step 3's form
+   (the pseudonym filled with `_`), and a build of its raw dump today
+   would have redact.rs's (filled with `x`).
    index.tsv's `scrubbed` counts all three.
 4. Third-party boot code (FreeBSD's and NetBSD's boot blocks, illumos's and
    Sculpt's ESP images, MBR boot code) is replaced by a fixed filler of the
@@ -1222,6 +1243,20 @@ Tiny Hat arm checks).  Its golden plan has `+bigger` (1 GiB, as every
 `/ mounted` invariant (holt/tests/common/invariants.rs) knows Tiny Hat: no
 `/` of its own, THDATA at /persist, TINYHAT at /run/tinyhat/boot, the ESP at
 /run/tinyhat/esp.
+
+So did deepin25 (2026-12-15), collected and built twice from a private
+directory on cinqcent (~/backotter-work/deepin-corpus, mode 0700, the holt
+build in its RAM disk, all deleted after the build): chopin with 144 of its
+149 strings, cinqcent with 143 of its 148 and the raw dump's identifiers,
+copland with 127 of its 132, cage and czerny with 129 of their 134,
+clementi with 131 of its 136, the Mac with the git e-mail, 0 findings (its
+plans scanned on the Mac too); the same sha256 from both builds (src.json
+`f50ab926...`, index.tsv `3fbf4ecc...`), 29 identifiers, a plan of 256
+lines, check_plan ok, nothing scrubbed or filled.  Its first collection, on
+2026-12-15 before 9897f63a, failed the scan on cinqcent only: the serial
+in `load_option_hex` (above).  `golden_plans` report: only deepin25
+differs (new), no invariant broken; plan.txt and plan.json blessed on
+cinqcent, no other guest's files changed.
 
 ## The golden plans
 

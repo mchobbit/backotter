@@ -553,17 +553,36 @@ def guest_path(root: Path, path: str) -> Path | None:
     return None
 
 
+def ostree_paths():
+    """testvm/ostree_paths.py."""
+    if str(TESTVM) not in sys.path:
+        sys.path.insert(0, str(TESTVM))
+    import ostree_paths as m
+    return m
+
+
+def deepin(root: Path) -> bool:
+    """Whether vm-mount mounted an immutable deepin 25 at root (docs/design/deepin.md): Roota, its
+    raw /etc only fstab and its /usr empty, with _dde_data at /persistent."""
+    return (root / "persistent/ostree/data/status.list").is_file() and (root / "ostree/deploy/deepin/deploy").is_dir()
+
+
 def tools_root(root: Path) -> Path:
     """The system mounted at root, as a root to chroot into: root itself, or
     on ostree, where vm-mount mounted the physical root (ostree/repo and the
     deployments, but no /etc, /usr or /bin) at root, its default deployment
-    (testvm/ostree_paths.py), whose /etc is the system's."""
+    (testvm/ostree_paths.py), whose /etc is the system's.  On deepin the base
+    deployment under the default one: a whole system by itself, with
+    mkfs.ext4 (not mkfs.vfat, which is in a layer over it), and nothing needs
+    to be mounted over the tree that is compared."""
+    if deepin(root):
+        try:
+            return root / ostree_paths().deepin_layers(str(root))["base"]
+        except ValueError as e:
+            raise SystemExit(f"{root} is deepin, but {e}")
     if (root / "etc").exists() or not (root / "ostree" / "deploy").is_dir():
         return root
-    if str(TESTVM) not in sys.path:
-        sys.path.insert(0, str(TESTVM))
-    import ostree_paths
-    d = ostree_paths.default_deployment(str(root))
+    d = ostree_paths().default_deployment(str(root))
     if d is None:
         raise SystemExit(f"{root} holds ostree deployments, but no default one")
     return root / d
@@ -993,7 +1012,8 @@ def torture_root(root: Path) -> Path:
 def fstab_options(root: Path) -> dict[str, list[str]]:
     """The guest's fstab: each mount point's options (on ABRoot the live
     one, in the present root's /etc upper: the lower lists both roots at /)."""
-    f = guest_path(tools_root(root), "/etc/fstab")
+    # (deepin's is Roota's own: a deployment has none.)
+    f = guest_path(root if deepin(root) else tools_root(root), "/etc/fstab")
     up = abroot_upper(root)
     if up is not None and (up / "fstab").is_file():
         f = up / "fstab"
@@ -1515,6 +1535,8 @@ def recreate(layout: Layout, dst: Dst, cfg: GuestConfig) -> None:
                 run(cmd)
             elif steamos(SRC_MP) and (cmd := steamos_mkfs_cmd(src, f, dev)):
                 run(cmd)
+            elif deepin(SRC_MP) and (cmd := snapcore_mkfs_cmd(src, f, dev)):
+                run(cmd)                # mkfs.vfat isn't in the base deployment; ext4 with src's features
             elif cmd := mkfs_cmd(f, dev):
                 mkfs(cmd)
             else:

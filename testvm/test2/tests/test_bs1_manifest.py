@@ -486,6 +486,98 @@ class RunitServicesChurn(unittest.TestCase):
         self.assertIn(f"changed: {self.PKGRUNIT}", out)
 
 
+class VoidAdjtime(unittest.TestCase):
+    """Void's runit: each shutdown's 40-hwclock.sh writes etc/adjtime
+    (stick-stacks Q40 void-zbm-enc, 20261214og1); only its times, only with
+    that script in the baseline."""
+
+    BEFORE = "0.000000 1794820556 0.000000\n1794820556\nUTC\n"
+    AFTER = "0.000000 1797279285 0.000000\n1797279285\nUTC\n"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, M.VOID_HWCLOCK, "hwclock --systohc\n")
+        put(self.root, "etc/adjtime", self.BEFORE)
+        put(self.root, "etc/rc.conf", 'HARDWARECLOCK="UTC"\n')
+
+    compare = SlackwareChurn.compare
+    touch = SlackwareChurn.touch
+
+    def shutdown(self):
+        self.touch("etc/adjtime", self.AFTER)
+
+    def held(self, change, *lines):
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(out.split("files compared: ")[1].splitlines()[1:], list(lines), out)
+
+    def test_a_shutdown(self):
+        rc, out = self.compare(self.shutdown)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("changed: 1, of which unexpected: 0", out)
+        self.assertIn("Void: other bytes expected, same size, mode and owner: etc/adjtime", out)
+
+    def test_another_mode(self):
+        self.held(lambda: (self.shutdown(), os.chmod(self.root / "etc/adjtime", 0o600)), "changed: etc/adjtime")
+
+    def test_another_owner(self):
+        rc, out = self.compare(self.shutdown)
+        self.assertEqual(rc, 0, out)
+        a, b = self.t / "a.tsv", self.t / "b.tsv"
+        rows = [ln.split("\t") for ln in b.read_text().splitlines()]
+        for col in (2, 3):
+            with self.subTest(col=col):
+                b.write_text("".join("\t".join([*r[:col], "12345", *r[col + 1:]] if r[0] == "etc/adjtime" else r) + "\n" for r in rows))
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    self.assertEqual(M.compare(str(a), str(b)), 1)
+                self.assertIn("\nchanged: etc/adjtime\n", buf.getvalue())
+
+    def test_another_label(self):
+        label = [b"system_u:object_r:adjtime_t:s0\x00"]
+
+        def field(p):
+            return "security.selinux=" + base64.b64encode(label[0]).decode() if str(p).endswith("/etc/adjtime") else "-"
+        a, b = self.t / "a.tsv", self.t / "b.tsv"
+        with mock.patch.object(M, "xattrs", field):
+            M.write(str(self.root), str(a))
+            self.shutdown()
+            label[0] = b"system_u:object_r:etc_t:s0\x00"
+            M.write(str(self.root), str(b))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(M.compare(str(a), str(b)), 1)
+        self.assertIn("\nxattrs: etc/adjtime (", buf.getvalue())
+        self.assertNotIn("\nchanged: etc/adjtime", buf.getvalue())
+
+    def test_another_size(self):
+        self.held(lambda: self.touch("etc/adjtime", ""), "changed: etc/adjtime")
+
+    def test_a_link_in_its_place(self):
+        def change():
+            (self.root / "etc/adjtime").unlink()
+            (self.root / "etc/adjtime").symlink_to("x" * len(self.BEFORE))
+        self.held(change, "changed: etc/adjtime")
+
+    def test_gone(self):
+        self.held((self.root / "etc/adjtime").unlink, "missing: etc/adjtime")
+
+    def test_new(self):
+        (self.root / "etc/adjtime").unlink()
+        self.held(lambda: put(self.root, "etc/adjtime", self.AFTER), "added: etc/adjtime")
+
+    def test_the_rest_is_held(self):
+        self.held(lambda: (self.shutdown(), self.touch(M.VOID_HWCLOCK, "hwclock --hctosys\n"),
+                           self.touch("etc/rc.conf", 'HARDWARECLOCK="XYZ"\n')),
+                  "changed: etc/rc.conf", f"changed: {M.VOID_HWCLOCK}")
+
+    def test_without_the_script(self):
+        (self.root / M.VOID_HWCLOCK).unlink()
+        self.held(self.shutdown, "changed: etc/adjtime")
+
+
 class PearosChurn(unittest.TestCase):
     """pearOS NiceC0re 2026.11's restored boot (the A100, 2026-12-11 and -12):
     its first-login setup cp's usr/local/bin/post_setup again (a new mtime
@@ -893,6 +985,239 @@ class SnapperFilelist(unittest.TestCase):
         for p in (".snapshots/3/info.xml.bak", "etc/filelist-2.txt.gz", ".snapshots/3/snapshot/filelist-2.txt.gz",
                   ".snapshots/3/filelist-x.txt.gz"):
             self.assertIn(f"added: {p}", out)
+
+
+class AlpineMkinitfs(unittest.TestCase):
+    """Alpine restored onto NVMe: load adds nvme to mkinitfs.conf's features
+    (2026-12-14).  Only that word (or mmc), there, and nothing else of the
+    file but its mtime."""
+
+    WAS = 'features="ata base ide scsi usb virtio ext4 lvm"\n'
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, M.MKINITFS_CONF, self.WAS)
+        put(self.root, "etc/alpine-release", "3.24.3\n")
+        self.disks = {"nvme0n1p3", "mmcblk0p2"}
+        self.addCleanup(setattr, M, "root_disks", M.root_disks)
+        M.root_disks = lambda root: self.disks
+
+    def compare(self, text, also=lambda: None):
+        a, b = self.t / "a.tsv", self.t / "b.tsv"
+        p = self.root / M.MKINITFS_CONF
+        M.write(str(self.root), str(a))
+        p.write_text(text)
+        t = time.time() + 100
+        os.utime(p, (t, t))
+        also()
+        M.write(str(self.root), str(b))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b))
+        return rc, buf.getvalue()
+
+    def test_the_added_word(self):
+        for words in ("nvme", "mmc", "nvme mmc"):
+            put(self.root, M.MKINITFS_CONF, self.WAS)
+            rc, out = self.compare(self.WAS.replace('lvm"', f'lvm {words}"'))
+            self.assertEqual(rc, 0, out)
+            self.assertIn("changed: 1, of which unexpected: 0", out)
+            self.assertIn(f"load added {words!r} to etc/mkinitfs/mkinitfs.conf's features", out)
+
+    def test_the_lines_load_edits(self):
+        for was in ("features='ata lvm'\n", "\texport features=\"ata lvm\" # mine\n"):
+            put(self.root, M.MKINITFS_CONF, was)
+            rc, out = self.compare(was.replace("lvm", "lvm nvme"))
+            self.assertEqual(rc, 0, out)
+
+    def test_only_the_word_of_the_roots_disks(self):
+        # load adds nvme for an NVMe target alone: on another disk it is a change.
+        for disks, words, rc in (({"vda3"}, "nvme", 1), (set(), "nvme", 1), ({"nvme0n1p3"}, "mmc", 1),
+                                 ({"nvme0n1p3"}, "nvme mmc", 1), ({"mmcblk0p2"}, "mmc", 0), ({"sda1", "nvme1n1"}, "nvme", 0)):
+            with self.subTest(disks=disks, words=words):
+                self.disks = disks
+                put(self.root, M.MKINITFS_CONF, self.WAS)
+                got, out = self.compare(self.WAS.replace('lvm"', f'lvm {words}"'))
+                self.assertEqual(got, rc, out)
+
+    def test_root_disks_through_the_stack(self):
+        # ROOT on LVM on LUKS on two disks' partitions, as /sys has them.
+        sysd = self.t / "sys"
+        st = os.stat(self.root).st_dev
+        for d in ("dm-1/slaves", "dm-0/slaves", "nvme0n1/nvme0n1p3", "sda/sda2", "by"):
+            (sysd / d).mkdir(parents=True)
+        (sysd / "dm-1/slaves/dm-0").symlink_to(sysd / "dm-0")
+        (sysd / "dm-0/slaves/nvme0n1p3").symlink_to(sysd / "nvme0n1/nvme0n1p3")
+        (sysd / "dm-0/slaves/sda2").symlink_to(sysd / "sda/sda2")
+        (sysd / "by" / f"{os.major(st)}:{os.minor(st)}").symlink_to(sysd / "dm-1")
+        real = self._cleanups[-1][1][2]
+        self.assertEqual(real(str(self.root), str(sysd / "by")), {"nvme0n1p3", "sda2"})
+
+    def test_anything_else_is_unexpected(self):
+        for text in (self.WAS,                                       # only its mtime
+                     self.WAS.replace('lvm"', 'lvm raid"'),          # another word
+                     self.WAS.replace('"ata', '"nvme ata'),          # not where load adds it
+                     self.WAS.replace(' lvm"', ' nvme"'),            # a word lost
+                     self.WAS.replace('lvm"', 'lvm nvme"') + "#\n",  # more than the word
+                     self.WAS.replace('lvm"', "lvm  nvme\"")):
+            with self.subTest(text=text):
+                put(self.root, M.MKINITFS_CONF, self.WAS)
+                rc, out = self.compare(text)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("\nchanged: etc/mkinitfs/mkinitfs.conf", out)
+                self.assertNotIn("load added", out)
+
+    def test_mode_and_attributes_are_held(self):
+        new = self.WAS.replace('lvm"', 'lvm nvme"')
+        rc, out = self.compare(new, lambda: (self.root / M.MKINITFS_CONF).chmod(0o600))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("\nchanged: etc/mkinitfs/mkinitfs.conf", out)
+        # A word the baseline had already isn't an addition of load's.
+        put(self.root, M.MKINITFS_CONF, new)
+        rc, out = self.compare(new)
+        self.assertEqual(rc, 1, out)
+
+    def test_a_list_without_the_row(self):
+        # An older list of the restored system: nothing is excused.
+        (self.t / "old.tsv").write_text("etc\t0o40755\t0\t0\t0\t0\t-\t-\n")
+        self.assertEqual(M.read_mkinitfs(str(self.t / "old.tsv")), {})
+
+
+class SystemdFirstBoot(unittest.TestCase):
+    """A system backed up before it ever finished a boot (no .updated stamp):
+    the restored copy's first boot compiles etc/udev/hwdb.bin again and gives
+    /tmp the policy's SELinux label (stick-stacks Q40 rocky10-raid5,
+    20261210b).  Only those, only that, only then."""
+
+    ROOT_T = b"system_u:object_r:root_t:s0\x00"
+    TMP_T = b"system_u:object_r:tmp_t:s0\x00"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, M.HWDB_UPDATE_UNIT, "[Service]\n")
+        put(self.root, M.TMPFILES_TMP, "q /tmp 1777 root root 10d\n")
+        put(self.root, "etc/udev/hwdb.bin", "KSLPHHRH compiled")
+        for d in ("tmp", "var/tmp", "srv"):
+            (self.root / d).mkdir(parents=True)
+        (self.root / "tmp").chmod(0o1777)
+        self.labels = {"tmp": {"security.selinux": self.ROOT_T}}
+
+    def compare(self, change):
+        def field(p):
+            x = self.labels.get(os.path.relpath(p, self.root), {"security.selinux": b"system_u:object_r:etc_t:s0\x00"})
+            return ",".join(f"{k}={base64.b64encode(v).decode()}" for k, v in sorted(x.items())) or "-"
+        a, b = self.t / "a.tsv", self.t / "b.tsv"
+        with mock.patch.object(M, "xattrs", field):
+            M.write(str(self.root), str(a))
+            change()
+            M.write(str(self.root), str(b))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b))
+        return rc, buf.getvalue()
+
+    def rewrite(self, rel, content=None):
+        p = self.root / rel
+        if content is not None:
+            p.write_text(content)
+        t = time.time() + 100
+        os.utime(p, (t, t))
+
+    def boot(self):
+        for stamp in M.UPDATE_STAMPS:
+            put(self.root, stamp, "# This file was created by systemd-update-done.\n")
+        self.rewrite("etc/udev/hwdb.bin")
+        self.labels["tmp"] = {"security.selinux": self.TMP_T}
+
+    def fails(self, also, *lines):
+        def change():
+            self.boot()
+            also()
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        bad = out.split("files compared: ")[1].splitlines()[1:]
+        self.assertEqual([ln.split(" (")[0] for ln in bad], list(lines), out)
+
+    def test_a_first_boot(self):
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("xattrs: 1, of which unexpected: 0", out)
+        self.assertIn("systemd-hwdb-update's first run is expected", out)
+        self.assertIn("systemd-tmpfiles' label on /tmp is expected", out)
+
+    def test_hwdb_other_bytes(self):
+        self.fails(lambda: self.rewrite("etc/udev/hwdb.bin", "KSLPHHRH other..."), "changed: etc/udev/hwdb.bin")
+
+    def test_hwdb_other_mode(self):
+        self.fails(lambda: (self.root / "etc/udev/hwdb.bin").chmod(0o600), "changed: etc/udev/hwdb.bin")
+
+    def test_hwdb_other_label(self):
+        self.fails(lambda: self.labels.update({"etc/udev/hwdb.bin": {"security.selinux": self.TMP_T}}), "xattrs: etc/udev/hwdb.bin")
+
+    def test_hwdb_gone(self):
+        self.fails((self.root / "etc/udev/hwdb.bin").unlink, "missing: etc/udev/hwdb.bin")
+
+    def test_tmp_other_mode(self):
+        self.fails(lambda: (self.root / "tmp").chmod(0o755), "changed: tmp")
+
+    def test_tmp_other_owner(self):
+        root = self.t / "b.tsv"
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 0, out)
+        rows = root.read_text().splitlines()
+        for col in (2, 3):
+            with self.subTest(col=col):
+                def owned(ln):
+                    f = ln.split("\t")
+                    if f[0] == "tmp":
+                        f[col] = "12345"
+                    return "\t".join(f)
+                root.write_text("".join(owned(ln) + "\n" for ln in rows))
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    self.assertEqual(M.compare(str(self.t / "a.tsv"), str(root)), 1)
+                self.assertIn("\nchanged: tmp\n", buf.getvalue())
+
+    def test_tmp_other_labels(self):
+        for label in (b"system_u:object_r:unlabeled_t:s0\x00", b"unconfined_u:object_r:tmp_t:s0\x00", b"system_u:object_r:tmp_t:s0:c1\x00"):
+            with self.subTest(label=label):
+                self.setUp()
+                self.fails(lambda: self.labels.update(tmp={"security.selinux": label}), "xattrs: tmp")
+
+    def test_tmp_label_lost(self):
+        self.fails(lambda: self.labels.update(tmp={}), "xattrs: tmp")
+
+    def test_tmp_another_attribute_too(self):
+        self.fails(lambda: self.labels["tmp"].update({"system.posix_acl_default": b"x"}), "xattrs: tmp")
+
+    def test_tmp_from_another_label(self):
+        self.labels["tmp"] = {"security.selinux": b"system_u:object_r:default_t:s0\x00"}
+        self.fails(lambda: None, "xattrs: tmp")
+
+    def test_only_tmp(self):
+        self.labels["srv"] = self.labels["var/tmp"] = {"security.selinux": self.ROOT_T}
+        self.fails(lambda: self.labels.update({d: {"security.selinux": self.TMP_T} for d in ("srv", "var/tmp")}), "xattrs: srv", "xattrs: var/tmp")
+
+    def test_booted_before_the_backup(self):
+        # Either stamp in the baseline: no first boot, both are held.
+        for stamp in M.UPDATE_STAMPS:
+            with self.subTest(stamp=stamp):
+                self.setUp()
+                put(self.root, stamp, "x")
+                self.fails(lambda: None, "changed: etc/udev/hwdb.bin", "xattrs: tmp")
+
+    def test_not_booted_since(self):
+        # No stamp after either: the restore's own doing.
+        self.fails(lambda: [(self.root / s).unlink() for s in M.UPDATE_STAMPS], "changed: etc/udev/hwdb.bin", "xattrs: tmp")
+
+    def test_each_by_its_writer(self):
+        (self.root / M.HWDB_UPDATE_UNIT).unlink()
+        (self.root / M.TMPFILES_TMP).unlink()
+        self.fails(lambda: None, "changed: etc/udev/hwdb.bin", "xattrs: tmp")
 
 
 SELINUX = {"security.selinux": b"system_u:object_r:usr_t:s0\x00"}

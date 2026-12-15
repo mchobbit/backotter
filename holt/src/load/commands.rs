@@ -484,6 +484,9 @@ pub struct Built {
     /// again.  Not among `stages`, so neither the text plan nor
     /// `plan_sha256` has them.
     pub open: Vec<Cmd>,
+    /// The containers assemble clears before it writes their kept headers
+    /// back (load/keptwipe.rs).
+    pub kept: Vec<super::keptwipe::KeptWipe>,
 }
 
 impl Built {
@@ -665,6 +668,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         note_codes: vec![],
         closers: vec![],
         openers: vec![],
+        kept: vec![],
         pools: vec![],
         filesystems: vec![],
         datasets: vec![],
@@ -780,6 +784,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         mount_points: b.mount_points,
         keys: b.key_asks,
         open: b.openers,
+        kept: b.kept,
     }
 }
 
@@ -797,6 +802,8 @@ pub(crate) struct Builder<'a> {
     /// What the open stage runs, in the order assemble made it
     /// (load/open.rs).
     pub(crate) openers: Vec<Cmd>,
+    /// Built's `kept`.
+    pub(crate) kept: Vec<super::keptwipe::KeptWipe>,
     pub(crate) pools: Vec<String>,
     pub(crate) filesystems: Vec<(String, String, Option<String>)>,
     pub(crate) datasets: Vec<String>,
@@ -1146,6 +1153,10 @@ pub fn sfdisk_script(d: &Disk, target: &str, same_size: bool) -> Result<String, 
 /// end, ZFS's two labels at each end, filesystem superblocks.
 pub const ZERO_HEAD: u64 = 4 << 20;
 pub const ZERO_TAIL: u64 = 1 << 20;
+/// As `ZERO_HEAD`, for what a kept LUKS2 header brings back (`kept_wipe`):
+/// past 4 MiB, the furthest from its start that a LUKS2 container's second
+/// header can be.
+const KEPT_HEAD: u64 = 8 << 20;
 
 /// `dracut_keep_read`!'s first part: `l` and `m`.
 macro_rules! dracut_keep_mods {
@@ -1645,6 +1656,94 @@ pub(crate) fn zero_disk(dev: &str) -> Vec<Cmd> {
         Cmd::new(&["dd", "if=/dev/zero", &format!("of={dev}"), "bs=1M", &format!("count={}", ZERO_HEAD >> 20), "conv=fsync"]).why(format!("{dev}: its first {} MiB zeroed, and its last {} MiB (a GPT's backup, md 0.90/1.0 superblocks, ZFS's end labels)", ZERO_HEAD >> 20, ZERO_TAIL >> 20)),
         Cmd::new(&["sh", "-c", &format!("n=$(blockdev --getsz {q}) && dd if=/dev/zero of={q} bs=512 seek=$((n - {tail})) count={tail} conv=fsync")]),
     ]
+}
+
+/// LEN zero bytes at byte OFFSET of DEV (both whole 512-byte sectors), in
+/// the largest blocks they are whole numbers of.
+fn zero_at(dev: &str, offset: u64, len: u64) -> Cmd {
+    let bs = [1 << 20, 4096]
+        .into_iter()
+        .find(|bs| offset % bs == 0 && len % bs == 0)
+        .unwrap_or(512);
+    zero(dev, bs, offset / bs, len / bs)
+}
+
+/// The data segment of a LUKS2 container on DEV that starts at byte OFFSET
+/// and has SIZE bytes (None: `dynamic`, to DEV's end, read when it runs):
+/// its first 8 MiB and its last 1 MiB, or all of it when it's smaller.
+fn zero_segment(dev: &str, offset: u64, size: Option<u64>) -> Cmd {
+    let end = size.map_or_else(
+        || "e=$n".to_string(),
+        |s| format!("e={}", offset.saturating_add(s) / 512),
+    );
+    let (o, head, tail) = (offset / 512, KEPT_HEAD / 512, ZERO_TAIL / 512);
+    Cmd::new(&[
+        "sh",
+        "-c",
+        &format!(
+            "d={}; o={o}; n=$(blockdev --getsz \"$d\") || exit; {end}; \
+[ \"$o\" -lt \"$e\" ] && [ \"$e\" -le \"$n\" ] || {{ echo \"$d has $n sectors: the data segment ($o to $e) isn't in it\" >&2; exit 1; }}; \
+h=$((o + {head})); [ \"$h\" -le \"$e\" ] || h=$e; t=$((e - {tail})); [ \"$t\" -ge \"$h\" ] || t=$h; \
+z() {{ [ \"$1\" -ge \"$2\" ] || dd if=/dev/zero of=\"$d\" bs=512 seek=\"$1\" count=$(($2 - $1)) conv=notrunc,fsync; }}; z \"$o\" \"$h\" && z \"$t\" \"$e\"",
+            shell_quote(dev)
+        ),
+    ])
+}
+
+/// Where the LVs of VG start and end on its physical volume PV, in bytes
+/// of PV: (LV, offset, length), the first 8 MiB and the last 1 MiB of each
+/// (of each of its stripes).  Any number the dump lacks, or that overflows,
+/// leaves that LV out.
+fn lv_ends(vg: &Value, pv: &Value) -> Vec<(String, u64, u64)> {
+    let mut out = Vec::new();
+    let (Some(pv_name), Some(start), Some(ext)) = (
+        s(pv, "name"),
+        num(pv, "pe_start_bytes"),
+        num(vg, "extent_size_bytes"),
+    ) else {
+        return out;
+    };
+    for lv in vg
+        .get("logical_volumes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let name = s(lv, "name").unwrap_or_default();
+        let segs = lv.get("segments").and_then(Value::as_array);
+        let segs = segs.map_or(&[][..], |a| a);
+        for (i, seg) in segs.iter().enumerate() {
+            let (first, last) = (i == 0, i + 1 == segs.len());
+            let stripes = seg.get("stripes").and_then(Value::as_array);
+            let stripes = stripes.map_or(&[][..], |a| a);
+            let n = (stripes.len() / 2) as u64;
+            let Some(len) = num(seg, "extent_count")
+                .and_then(|c| c.checked_div(n))
+                .and_then(|c| c.checked_mul(ext))
+                .filter(|&l| l > 0)
+            else {
+                continue;
+            };
+            for st in stripes.chunks_exact(2) {
+                let at = st[1]
+                    .as_u64()
+                    .and_then(|e| e.checked_mul(ext))
+                    .and_then(|b| b.checked_add(start))
+                    .filter(|b| b.checked_add(len).is_some());
+                let Some(at) = at.filter(|_| st[0].as_str() == Some(pv_name.as_str())) else {
+                    continue;
+                };
+                let head = if first { len.min(KEPT_HEAD) } else { 0 };
+                let tail = if last { (len - head).min(ZERO_TAIL) } else { 0 };
+                for (o, l) in [(at, head), (at + len - tail, tail)] {
+                    if l > 0 {
+                        out.push((name.clone(), o, l));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Each partition the table will have: its first 4 MiB (all of it when
@@ -3019,6 +3118,20 @@ impl Builder<'_> {
                 missing.join(", ")
             ));
         }
+        // Before any command of the stage: all the containers it clears.
+        if !self.kept.is_empty() {
+            let mut c = super::keptwipe::guard(
+                &self.kept,
+                "/sys",
+                &super::keptwipe::emptied_marker(),
+            );
+            for d in self.kept.iter().flat_map(|k| &k.disks) {
+                if !c.on.contains(d) {
+                    c.on.push(d.clone());
+                }
+            }
+            out.insert(0, c);
+        }
         out
     }
 
@@ -3128,7 +3241,7 @@ impl Builder<'_> {
         // The dump kept this header (crate::luksheader): written back, not
         // made anew.
         if let Some(h) = crate::luksheader::kept(&self.layout.v, &under).cloned() {
-            self.luks_keep_header(&under, &dev, &open_as, &c, &h, out);
+            self.luks_keep_header(&name, &under, &dev, &open_as, &c, &h, out);
             return;
         }
         let version = s(&c, "version").unwrap_or("2".into());
@@ -3213,11 +3326,15 @@ impl Builder<'_> {
         } else {
             let seg = c.at(&["segments", "0"]).cloned().unwrap_or(Value::Null);
             // The PBKDF the new passphrase's keyslot takes: the first source
-            // keyslot no token names.  A token's (systemd-cryptenroll's
-            // TPM2, FIDO2 or recovery key: Aeon's two) has its minimal PBKDF
+            // keyslot no token names (deepin: below).  A token's
+            // (systemd-cryptenroll's TPM2, FIDO2 or recovery key: Aeon's
+            // two) has its minimal PBKDF
             // (PBKDF2, 1000 iterations), meant for a high-entropy key, which
             // on a typed passphrase would cost an attacker nothing; with no
-            // other, cryptsetup's own (benchmarked) instead.
+            // other, cryptsetup's own (benchmarked) instead.  deepin's
+            // usec-full-crypt token marks its typed passphrase's slot, so
+            // that slot's is copied, before any other's (the user's
+            // decision, 2026-12-14).
             let ks = luks_passphrase_keyslot(&c);
             if ks.is_null()
                 && c.get("keyslots")
@@ -3601,9 +3718,12 @@ impl Builder<'_> {
     /// with --key-file (by the container's name, its LUKS label or the
     /// device): the source's volume key, keyslots and tokens, so whatever
     /// opened it there (a TPM-sealed key, a recovery key) opens it here.  No
-    /// luksFormat, no luksAddKey, no token change.
+    /// luksFormat, no luksAddKey, no token change.  NAME is the opened
+    /// container's source device.
+    #[allow(clippy::too_many_arguments)]
     fn luks_keep_header(
         &mut self,
+        name: &str,
         under: &str,
         dev: &str,
         open_as: &str,
@@ -3643,6 +3763,7 @@ impl Builder<'_> {
                 _ => {}
             }
         }
+        let wipe = self.kept_wipe(name, under, dev, c);
         let key = self
             .opts
             .key_file(open_as)
@@ -3681,6 +3802,8 @@ impl Builder<'_> {
             let name = label.clone().unwrap_or_else(|| open_as.to_string());
             let how = if super::gnomeos::of(&self.layout.v).is_some() {
                 "GNOME OS: its recovery key as text, the dashed groups exactly with no newline, as `printf %s KEY > FILE` writes them"
+            } else if super::deepin::of(&self.layout.v).is_some() {
+                super::deepin::KEY_HOW
             } else {
                 "Ubuntu Core: its recovery key, made into FILE by `bko-holt recovery-key-file FILE`"
             };
@@ -3690,6 +3813,14 @@ impl Builder<'_> {
             self.coded(Problem::new(ProblemCode::KeptHeaderKeyNeeded, text).with("name", &name));
             return;
         };
+        if !wipe.is_empty() {
+            self.kept.push(super::keptwipe::KeptWipe {
+                under: under.to_string(),
+                dev: dev.to_string(),
+                disks: self.disks_under(under),
+            });
+        }
+        out.extend(wipe);
         out.push(Cmd::new(&["cryptsetup", "luksHeaderRestore", "--batch-mode", dev, "--header-backup-file", &file]).why(format!(
             "LUKS2 on {dev}: the source's header{}, kept byte for byte (its volume key, keyslots and tokens); no luksFormat, no luksAddKey",
             label.map(|l| format!(" ({l})")).unwrap_or_default()
@@ -3704,6 +3835,103 @@ impl Builder<'_> {
         self.closers
             .push(settled(&["cryptsetup", "close", open_as]));
         self.open_luks(under, dev, open_as, Some(&key));
+    }
+
+    /// What a kept header would bring back with it, zeroed on DEV before
+    /// the header is written there.  The header has the source's volume key,
+    /// so on the source's own disk (or one restored to before) the old
+    /// ciphertext, which the partition stage left beyond the partition's
+    /// ends, decrypts to the old contents: pvcreate refuses a physical volume
+    /// that is in a group ("without -ff", deepin's first real cycle), LVM,
+    /// md or udev may take the old layers up as soon as the container is
+    /// open, and an LV load leaves empty (NTFS, a closed LUKS container)
+    /// would have its old filesystem.  A container luksFormat makes has a
+    /// new volume key, and none of this.  So, on the raw device, where
+    /// nothing sees the old signatures even for a moment: both ends of each
+    /// data segment, and of each LV of the group on the container, which
+    /// vgcfgrestore puts back at the same extents.
+    ///
+    /// Only the assemble stage has this, and it would clear a finished
+    /// restore just as well: `--through` runs assemble again once close has
+    /// taken the containers' nodes away, the partition stage skipped by its
+    /// record (or by the table alone, without --erase).  So such a run is
+    /// refused before it writes anything, unless this session's partition
+    /// stage has just emptied the disk, and the stage's first command looks
+    /// at every container once more (load/keptwipe.rs).  wipefs goes first,
+    /// for its `O_EXCL` open: a container still open stops there, with
+    /// nothing of it written.  And the header goes on last, so no offset here
+    /// can harm it.
+    fn kept_wipe(&mut self, name: &str, under: &str, dev: &str, c: &Value) -> Vec<Cmd> {
+        let segs = c.get("segments").and_then(Value::as_array);
+        let segs: Vec<(Option<u64>, Option<u64>, bool)> = segs
+            .into_iter()
+            .flatten()
+            .map(|g| {
+                (
+                    num(g, "offset").filter(|o| o % 512 == 0),
+                    num(g, "size"),
+                    g.get("integrity").is_some_and(|i| !i.is_null()),
+                )
+            })
+            .collect();
+        if segs.is_empty() || segs.iter().any(|(o, _, _)| o.is_none()) {
+            self.problems.push(format!("{under}: the dump doesn't say where its kept LUKS2 header's data segment starts, so what the source's volume key would bring back there can't be cleared"));
+            return vec![];
+        }
+        if segs.iter().any(|(_, _, integrity)| *integrity) {
+            self.problems.push(format!("{under}: its kept LUKS2 header has dm-integrity under the data segment, whose superblock and tags aren't in the header: load can't make them again"));
+            return vec![];
+        }
+        let mut out = vec![Cmd::new(&["wipefs", "--all", dev]).why(format!(
+            "{dev}: what the source's volume key would bring back of its old contents, cleared before its header is there (wipefs first: it refuses a container still open)"
+        ))];
+        for (offset, size, _) in &segs {
+            out.push(zero_segment(dev, offset.unwrap_or(0), *size).why(format!(
+                "{under}: its data segment's first {} MiB and last {} MiB",
+                KEPT_HEAD >> 20,
+                ZERO_TAIL >> 20
+            )));
+        }
+        // With one segment, a byte of the container is that byte of the
+        // segment; with more (a reencryption under way) the LVs aren't
+        // worked out.
+        let [(Some(offset), size, _)] = segs[..] else {
+            return out;
+        };
+        let have = self.layout.device(under).and_then(|v| num(v, "size_bytes"));
+        let end = size.map_or(have, |s| offset.checked_add(s));
+        let mut lvs: Vec<(String, u64, u64)> = Vec::new();
+        for vg in self.layout.arr(&["storage", "lvm", "volume_groups"]) {
+            let pvs = vg.get("physical_volumes").and_then(Value::as_array);
+            for pv in pvs.into_iter().flatten() {
+                if s(pv, "device").as_deref() == Some(name) {
+                    let vn = s(vg, "name").unwrap_or_default();
+                    lvs.extend(
+                        lv_ends(vg, pv)
+                            .into_iter()
+                            .map(|(l, o, n)| (format!("{vn}/{l}"), o, n)),
+                    );
+                }
+            }
+        }
+        let mut last = String::new();
+        for (lv, o, len) in lvs {
+            let Some(at) = offset.checked_add(o).filter(|a| {
+                a % 512 == 0
+                    && len % 512 == 0
+                    && a.checked_add(len)
+                        .is_some_and(|e| end.is_some_and(|end| e <= end))
+            }) else {
+                continue;
+            };
+            let mut z = zero_at(dev, at, len);
+            if lv != last {
+                z = z.why(format!("{lv}: where it starts and ends in the container"));
+                last = lv;
+            }
+            out.push(z);
+        }
+        out
     }
 
     fn vg(&mut self, vg: &Value, out: &mut Vec<Cmd>) {
@@ -6283,6 +6511,31 @@ impl Builder<'_> {
             .collect()
     }
 
+    /// Every mount the mount stage makes, as a path of the restored system
+    /// (`/` for the root).
+    fn tree_mount_points(&self) -> Vec<String> {
+        self.mount_points
+            .iter()
+            .filter_map(|d| d.strip_prefix(self.opts.target.as_str()))
+            .map(|r| if r.is_empty() { "/".to_string() } else { r.to_string() })
+            .collect()
+    }
+
+    /// The directories, as paths in the target, that the atimes' listing has
+    /// to name because `find` won't come to them (`looped_mount_points`);
+    /// those in a read-only shared snapshot are left out with it
+    /// (`ro_shared`: no atime can be put back there).
+    fn atime_dirs(&self) -> Vec<String> {
+        let (t, ro) = (&self.opts.target, self.ro_shared());
+        let mount_points = self.tree_mount_points();
+        self.btrfs
+            .values()
+            .flat_map(|p| p.looped_mount_points(&mount_points))
+            .map(|p| format!("{t}{p}"))
+            .filter(|p| !ro.iter().any(|r| super::shared::under_dir(p, r)))
+            .collect()
+    }
+
     /// `v`, a subvolume of the btrfs `fs`, is one of its Timeshift
     /// snapshots (`btrfs_plans`), which aren't made.
     fn is_timeshift(&self, fs: &Value, v: &Value) -> bool {
@@ -6531,7 +6784,7 @@ impl Builder<'_> {
     /// DEV DIR`, at `at` in the restored system; an fstab `auto` one too
     /// when the source had a vfat/msdos filesystem mounted there) with
     /// `fat_time_option`'s option added, and the plan saying why.
-    fn fat_time(&self, at: &str, c: &mut Cmd) {
+    pub(crate) fn fat_time(&self, at: &str, c: &mut Cmd) {
         if self.fam.is_some()
             || c.argv.len() != 7
             || c.argv[0] != "mount"
@@ -6732,7 +6985,14 @@ impl Builder<'_> {
                             s(b, "path").as_deref() == Some(file.as_str())
                                 && s(b, "source") == s(e, "spec")
                         });
-                if !legacy_source {
+                let stand_in = (file.trim_end_matches('/') == "/boot/efi")
+                    .then(|| self.tree_esp_for_boot_efi())
+                    .flatten();
+                if let Some((dev, _, _)) = stand_in {
+                    self.notes.push(format!(
+                        "fstab's {file} ({ty}) was on a disk missing from the backup: the ESP copy {dev} has its UUID now, and the boot stage mounts it there, with its own files (the missing disk's aren't in the backup)"
+                    ));
+                } else if !legacy_source {
                     self.notes.push(format!(
                         "fstab's {file} ({ty}) isn't on the layout's disks; not mounted"
                     ));
@@ -7133,13 +7393,7 @@ impl Builder<'_> {
         // /home, /var, ... under / rather than the mount stage's mkdir's),
         // right after the aliases' exclusions, so that what --pools,
         // --reformat and the rest leave out after them stays out.
-        let target = self.opts.target.as_str();
-        let mount_points: Vec<String> = self
-            .mount_points
-            .iter()
-            .filter_map(|d| d.strip_prefix(target))
-            .map(|r| if r.is_empty() { "/".to_string() } else { r.to_string() })
-            .collect();
+        let mount_points = self.tree_mount_points();
         let alias_mps: Vec<String> = self
             .btrfs
             .values()
@@ -7738,12 +7992,15 @@ fn snapshot_path(snapshot: &str, path: &str) -> (String, String) {
 /// with `bko-holt atimes-back` (atimesback.rs: one utimensat a path, a
 /// symlink's own atime, what is gone skipped, an immutable or append-only
 /// one's flags off for the moment), which reads `comm`'s records of the
-/// paths whose atime moved.
-pub(crate) fn atimes_cmd(t: &str, what: &str, prune: &[String]) -> String {
-    atimes_cmd_in(t, what, prune, None)
-}
-
-/// `atimes_cmd`; with `RUN_KEEP` (a directory of T/run), that directory is
+/// paths whose atime moved.  What PRUNE names is left out, with all below it.
+///
+/// DIRS are directories listed by name, beside what `find` comes to from T:
+/// the mount points a btrfs subvolume shows bare where it appears again
+/// below itself (`Builder::atime_dirs`).  `find` doesn't go into such a
+/// loop, but openSUSE's setfiles and grub2-mkconfig do, in this stage (Q40
+/// leap16; the user's decision, 2026-12-14).
+///
+/// With `RUN_KEEP` (a directory of T/run), that directory is
 /// listed, not pruned with the rest of T/run: Ubuntu Core's whole tree is
 /// in run/mnt (load/snapcore.rs), Tiny Hat's ESP and TINYHAT in run/tinyhat
 /// (load/tinyhat.rs).
@@ -7751,6 +8008,7 @@ pub(crate) fn atimes_cmd_in(
     t: &str,
     what: &str,
     prune: &[String],
+    dirs: &[String],
     run_keep: Option<&str>,
 ) -> String {
     let more: String = prune
@@ -7768,12 +8026,20 @@ pub(crate) fn atimes_cmd_in(
     } else {
         format!("-path {}", shell_quote(&format!("{t}/run")))
     };
-    let list = format!(
-        "find {qt} \\( -path {} -o -path {} -o -path {} -o {run}{more} \\) -prune -o -printf '%A@\\t%p\\0' | LC_ALL=C sort -z",
+    let mut find = format!(
+        "find {qt} \\( -path {} -o -path {} -o -path {} -o {run}{more} \\) -prune -o -printf '%A@\\t%p\\0'",
         shell_quote(&format!("{t}/dev")),
         shell_quote(&format!("{t}/proc")),
         shell_quote(&format!("{t}/sys"))
     );
+    if !dirs.is_empty() {
+        let dirs: Vec<String> = dirs.iter().map(|d| shell_quote(d)).collect();
+        find = format!(
+            "{{ {find}; find {} -maxdepth 0 -printf '%A@\\t%p\\0'; }}",
+            dirs.join(" ")
+        );
+    }
+    let list = format!("{find} | LC_ALL=C sort -z");
     let b = format!("{RUN_DIR}/atimes.before");
     if what == "before" {
         format!("mkdir -p -m 700 {RUN_DIR} && {list} > {b}")
@@ -7808,6 +8074,7 @@ impl Builder<'_> {
         first.extend(self.be_activate_cmds());
         first.extend(self.be_unmount_cmds());
         first.extend(self.tree_esp_unmount_cmds());
+        first.extend(self.tree_esp_boot_efi_mount());
         out.splice(at..at, first);
         out.extend(self.readonly_sets());
         out
@@ -7816,6 +8083,9 @@ impl Builder<'_> {
     fn boot_stage(&mut self) -> Vec<Cmd> {
         if let Some(fam) = self.fam {
             return self.other_boot(fam);
+        }
+        if let Some(d) = super::deepin::of(&self.layout.v) {
+            return self.deepin_boot(&d.clone());
         }
         if let Some(o) = super::ostree::of(&self.layout.v) {
             return self.ostree_boot(&o.clone());
@@ -7915,7 +8185,7 @@ impl Builder<'_> {
         // reads gets its atime bumped: each file's atime, as the restore
         // set it, is kept here and put back at the end.
         out.extend(self.root_atime_remount(&t));
-        out.push(Cmd::new(&["sh", "-c", &atimes_cmd(&t, "if-missing", &self.ro_shared())]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
+        out.push(Cmd::new(&["sh", "-c", &self.atimes(&t, "if-missing")]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
         out.extend(self.rewrite_cmd(false));
         // LVM's devices file (RHEL, Fedora): LVM run in the chroot (by dracut)
         // would record the rescue system's names for the PVs in it; it's
@@ -8790,7 +9060,7 @@ impl Builder<'_> {
         })
     }
 
-    /// `atimes_cmd` for this layout (Ubuntu Core's tree is under T/run/mnt,
+    /// `atimes_cmd_in` for this layout (Ubuntu Core's tree is under T/run/mnt,
     /// Tiny Hat's ESP and TINYHAT under T/run/tinyhat, Puppy's ESP under
     /// T/run/puppy).
     pub(crate) fn atimes(&self, t: &str, what: &str) -> String {
@@ -8805,7 +9075,7 @@ impl Builder<'_> {
         } else {
             None
         };
-        atimes_cmd_in(t, what, &self.ro_shared(), keep)
+        atimes_cmd_in(t, what, &self.ro_shared(), &self.atime_dirs(), keep)
     }
 
     /// The dump's `storage.btrfs` entry of the filesystem on source device
@@ -9402,6 +9672,16 @@ impl Builder<'_> {
         })
     }
 
+    /// The mkinitfs features the disks restored onto need (load/mkinitfs.rs).
+    fn mkinitfs_features(&self) -> Vec<&'static str> {
+        super::mkinitfs::features_of(
+            self.layout
+                .disks
+                .iter()
+                .filter_map(|d| self.names.mapping.target_of(&d.name)),
+        )
+    }
+
     /// Every initramfs remade by the source's own generator; None for one
     /// that came prebuilt with its kernel (`AerynOS`).
     fn initramfs(&self, t: &str) -> Option<Cmd> {
@@ -9437,14 +9717,8 @@ impl Builder<'_> {
                     Cmd::new(&["chroot", t, "sh", "-c", DRACUT_EACH_KERNEL_TAB]).warns()
                 }
                 Some("dracut") => Cmd::new(&["chroot", t, "sh", "-c", DRACUT_EACH_KERNEL]),
-                // Alpine: mkinitfs KVER writes /boot/initramfs-FLAVOR.
-                Some("mkinitfs") => Cmd::new(&[
-                    "chroot",
-                    t,
-                    "sh",
-                    "-c",
-                    "for k in /lib/modules/*; do mkinitfs \"${k##*/}\" || exit; done",
-                ]),
+                // Alpine (load/mkinitfs.rs): with the disk driver a target needs.
+                Some("mkinitfs") => super::mkinitfs::initramfs(t, &self.mkinitfs_features()),
                 // PikaOS: what booster's own update-initramfs runs for each
                 // kernel, without its dpkg-trigger and backup paths; host-only
                 // as booster.yaml says, from the chroot's /sys (this machine's).
@@ -10370,6 +10644,8 @@ impl Builder<'_> {
         // already: a second source entry for the same loader (another
         // kernel command line) mustn't delete the first one made.
         let mut deduped: Vec<(String, u32, String)> = Vec::new();
+        // The dump's partitions an entry is made for.
+        let mut made: Vec<String> = Vec::new();
         for e in picked.into_iter().rev() {
             let desc = s(e, "description").unwrap_or_default();
             let (Some(file), Some(part)) = (
@@ -10446,10 +10722,18 @@ impl Builder<'_> {
                 }
                 None => {}
             }
+            made.push(part.to_string());
             out.push(Cmd {
                 argv: a,
                 ..Cmd::default()
             });
+        }
+        // The source's entry for its /boot/efi named the missing disk's
+        // partition, which the dump can't place (load/espdir.rs).
+        if let Some((dev, to, _)) = self.tree_esp_for_boot_efi() {
+            if !made.contains(&dev) {
+                self.notes.push(format!("no UEFI boot entry is made for {to}, the ESP copy {dev} that takes the place of the missing disk's: the source has none for it. If the firmware doesn't start the restored system by itself, choose that disk in its boot menu"));
+            }
         }
         out
     }
@@ -10801,10 +11085,13 @@ pub(crate) enum OptionalData {
     Bytes(Vec<u8>),
 }
 
-/// The LUKS2 content C's first keyslot that no token names (a passphrase's
-/// or a key file's), or Null when every one is a token's.
+/// The LUKS2 content C's only keyslot that deepin's `TOKEN` and no other
+/// token names, its typed passphrase's; else the first that no token names
+/// (a passphrase's or a key file's, which on deepin its owner added); else
+/// Null: every one is a token's, or which is the passphrase's can't be told.
 pub(crate) fn luks_passphrase_keyslot(c: &Value) -> Value {
-    let bound: Vec<String> = c
+    // (keyslot, the type of a token that names it)
+    let bound: Vec<(String, Option<String>)> = c
         .get("tokens")
         .and_then(Value::as_array)
         .into_iter()
@@ -10812,20 +11099,40 @@ pub(crate) fn luks_passphrase_keyslot(c: &Value) -> Value {
         .flat_map(|t| {
             t.get("keyslots")
                 .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default()
-        })
-        .filter_map(|k| {
-            k.as_str()
-                .map(str::to_string)
-                .or_else(|| k.as_u64().map(|n| n.to_string()))
+                .into_iter()
+                .flatten()
+                .filter_map(|k| {
+                    k.as_str()
+                        .map(str::to_string)
+                        .or_else(|| k.as_u64().map(|n| n.to_string()))
+                })
+                .map(|k| (k, s(t, "type")))
         })
         .collect();
-    c.get("keyslots")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|k| s(k, "id").is_none_or(|id| !bound.contains(&id)))
+    let slots = || {
+        c.get("keyslots")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+    };
+    // The types of the tokens that name the keyslot K.
+    let named_by = |k: &Value| -> Vec<Option<&str>> {
+        let id = s(k, "id");
+        bound
+            .iter()
+            .filter(|(b, _)| Some(b) == id.as_ref())
+            .map(|(_, t)| t.as_deref())
+            .collect()
+    };
+    let mut typed = slots().filter(|k| {
+        let by = named_by(k);
+        !by.is_empty() && by.iter().all(|t| *t == Some(crate::deepin::TOKEN))
+    });
+    if let (Some(k), None) = (typed.next(), typed.next()) {
+        return k.clone();
+    }
+    slots()
+        .find(|k| named_by(k).is_empty())
         .cloned()
         .unwrap_or(Value::Null)
 }
@@ -10979,6 +11286,49 @@ const LILO_COPY_SUFFIX: &str = ".bko-holt";
 /// 512, less its NUL): a longer append= it refuses, a longer line it cuts.
 const LILO_CMDLINE_MAX: usize = 511;
 
+/// Whether H is a number as lilo writes root= into the kernel's command
+/// line (bsect_common's `root=%x`): 1 to 8 hex digits.
+fn lilo_hex(h: &str) -> bool {
+    (1..=8).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The block majors a driver that asks for any gets: register_blkdev(0,
+/// ..) takes the first free one from 254 down (block/genhd.c), within
+/// devices.txt's 240-254 for local use.  `virtio_blk`'s is one, 254 under
+/// one kernel and 253 under another, as other such drivers load first.
+const DYNAMIC_BLOCK_MAJORS: std::ops::RangeInclusive<u64> = 240..=254;
+
+/// BLOCK_EXT_MAJOR (include/linux/major.h): the extended block major,
+/// whose minors the kernel hands out in discovery order (NVMe partitions,
+/// sd partitions past 15, mmcblk past 7), so a number in it may name
+/// another device on the restored hardware (a second NVMe found first).
+const BLOCK_EXT_MAJOR: u64 = 259;
+
+/// Whether lilo's `root=HEX` (glibc's makedev of the device's st_rdev where
+/// lilo ran) is the device the source's kernel numbers DEVNO
+/// (major, minor), so the map's number alone finds the same / on the
+/// restored machine: the same minor, and the same major, or two dynamic
+/// majors (`DYNAMIC_BLOCK_MAJORS`) when no other device in the dump
+/// (OTHERS, every device's devno, DEVNO's included or not) has HEX's own
+/// major:minor, since lilo may have run under another kernel than the one
+/// dumped (Slackware's installer: virtio_blk 254 there, 253 under the huge
+/// kernel).  The minor is the device's place on its driver's disks (vda2
+/// 2, vdb2 18), which a renumbered major keeps.  Never for
+/// `BLOCK_EXT_MAJOR`, on either side: its minors are discovery order.
+fn lilo_hex_is(h: &str, (ma, mi): (u64, u64), others: &[(u64, u64)]) -> bool {
+    let Some(n) = lilo_hex(h).then(|| u64::from_str_radix(h, 16).ok()).flatten() else {
+        return false;
+    };
+    let (hma, hmi) = ((n >> 8) & 0xfff, (n & 0xff) | ((n >> 12) & 0xf_ff00));
+    if hma == BLOCK_EXT_MAJOR || ma == BLOCK_EXT_MAJOR || hmi != mi {
+        return false;
+    }
+    hma == ma
+        || (DYNAMIC_BLOCK_MAJORS.contains(&hma)
+            && DYNAMIC_BLOCK_MAJORS.contains(&ma)
+            && !others.contains(&(hma, hmi)))
+}
+
 /// Whether lilo writes this root= as a device number (bsect.c's
 /// `bsect_common)`: any but `current`, /dev/mapper/..., LABEL= and UUID=,
 /// which go through as text.  Only /dev/ paths are rewritten here.
@@ -11013,7 +11363,14 @@ fn lilo_dump_items(v: &Value) -> Option<Vec<crate::boot::LiloItem>> {
 /// one it has, else the global one it inherits (an image's append= replaces
 /// the global one in lilo), so other images, which may have other roots,
 /// keep theirs.  Images with literal=, or a root= already in append= or
-/// addappend=, are left as they are.
+/// addappend=, are left as they are.  So is STOCK, the image the source
+/// booted when its command line is the one lilo makes from a stock
+/// lilo.conf, with root= only as the number (`lilo_stock_image`), and its
+/// root= has the source's number (NUMBER, below): the map then gives its
+/// kernel the source's line, byte for byte, and the source's number, which
+/// the restored kernel gives the same device.  A source whose line also
+/// has a root= by name (Slackware's installer as the test guests' bootstrap
+/// runs it, or a map from an earlier bko-holt load) gets it again.
 ///
 /// lilo also opens the devices boot=, disk=, root=, table=,
 /// raid-extra-boot= and other= name when it runs, in the rescue, where the
@@ -11041,6 +11398,7 @@ fn lilo_root_copy(
     lilo: &Value,
     rescue: &dyn Fn(&str) -> Option<String>,
     number: &dyn Fn(&str) -> Option<String>,
+    stock: Option<&Value>,
 ) -> Result<Option<LiloCopy>, String> {
     use crate::boot::lilo_get;
     let conf = s(lilo, "conf").unwrap_or_else(|| crate::boot::LILO_CONF.into());
@@ -11057,6 +11415,7 @@ fn lilo_root_copy(
     let mut added: Vec<String> = Vec::new();
     let mut renamed: Vec<String> = Vec::new();
     let mut numbered: Vec<String> = Vec::new();
+    let mut unnamed: Vec<String> = Vec::new();
     for img in lilo
         .get("images")
         .and_then(Value::as_array)
@@ -11086,7 +11445,16 @@ fn lilo_root_copy(
                 Some(i) => its[i].1.clone(),
                 None => g("append"),
             };
-            if !has_root(append.as_deref()) && !has_root(lilo_get(&its, "addappend")) {
+            // The source booted it with lilo's line from a stock lilo.conf
+            // (root= only as the number), and the copy gives lilo that
+            // number: the map gets the source's line as it was.
+            let as_source = stock == Some(img)
+                && kernel_dev_path(root.trim())
+                && number(root.trim()).is_some();
+            if as_source && !has_root(append.as_deref()) && !has_root(lilo_get(&its, "addappend")) {
+                let label = lilo_get(&its, "label").unwrap_or(&path).to_string();
+                unnamed.push(format!("{label}: root={}", md_name(&root)));
+            } else if !has_root(append.as_deref()) && !has_root(lilo_get(&its, "addappend")) {
                 let dev = md_name(&root);
                 let new = match append.as_deref() {
                     Some(a) if !a.trim().is_empty() => format!("{a} root={dev}"),
@@ -11217,7 +11585,7 @@ fn lilo_root_copy(
         );
     }
     rename("", &mut global, None);
-    if added.is_empty() && renamed.is_empty() && numbered.is_empty() {
+    if added.is_empty() && renamed.is_empty() && numbered.is_empty() && unnamed.is_empty() {
         return Ok(None);
     }
     // lilo_items reads no escapes or variables, so an item with a quote, a
@@ -11259,6 +11627,7 @@ fn lilo_root_copy(
         added,
         renamed,
         numbered,
+        unnamed,
     };
     let mut text = format!(
         "# bko-holt load: {conf} {}; lilo is run on this copy, then it is removed\n",
@@ -11274,14 +11643,16 @@ fn lilo_root_copy(
 
 /// `lilo_root_copy`'s copy of lilo.conf: its text, each `LABEL: root=DEV`
 /// added to an append=, each device named as the rescue names it
-/// (`boot=/dev/vda as /dev/vdb`), and each root= given as the source's
-/// device number (`Linux's root=/dev/vda2 as 0xfe02`).
+/// (`boot=/dev/vda as /dev/vdb`), each root= given as the source's
+/// device number (`Linux's root=/dev/vda2 as 0xfe02`), and each
+/// `LABEL: root=DEV` not added, as the source's command line has none.
 #[derive(Debug, PartialEq)]
 struct LiloCopy {
     text: String,
     added: Vec<String>,
     renamed: Vec<String>,
     numbered: Vec<String>,
+    unnamed: Vec<String>,
 }
 
 impl LiloCopy {
@@ -11306,6 +11677,12 @@ impl LiloCopy {
                 self.numbered.join(", ")
             ));
         }
+        if !self.unnamed.is_empty() {
+            w.push(format!(
+                "with no root= by name added to append= where the source's command line has none ({})",
+                self.unnamed.join(", ")
+            ));
+        }
         w.join(" and ")
     }
 }
@@ -11327,6 +11704,77 @@ impl Builder<'_> {
         self.names.dev(&src).filter(|t| md_name(t) != md_name(p))
     }
 
+    /// The source's kernel command line as the dump recorded it, word by
+    /// word (boot.cmdline.words; none in a dump that has no boot.cmdline).
+    fn cmdline_words(&self) -> Vec<&str> {
+        self.layout
+            .arr(&["boot", "cmdline", "words"])
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .collect()
+    }
+
+    /// The image of the dump's boot.lilo the source booted: LILO is the
+    /// loader, and the image's label (else its file's name) is the command
+    /// line's BOOT_IMAGE=.  None when the dump says neither.
+    fn lilo_booted(&self) -> Option<&Value> {
+        let words = self.cmdline_words();
+        let booted = words
+            .iter()
+            .find_map(|w| w.strip_prefix("BOOT_IMAGE="))
+            .filter(|_| self.layout.str_at(&["boot", "loader", "name"]) == Some("lilo"))?;
+        self.layout
+            .v
+            .at(&["boot", "lilo", "images"])
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|i| {
+                s(i, "kind").as_deref() != Some("other")
+                    && s(i, "label")
+                        .or_else(|| s(i, "path").and_then(|p| p.rsplit('/').next().map(str::to_string)))
+                        .as_deref()
+                        == Some(booted)
+            })
+    }
+
+    /// The image the source booted (`lilo_booted`) when its command line
+    /// is the one lilo makes from a stock lilo.conf: one root=, lilo's
+    /// `root=HEX` (bsect_common's), and no root= by name after it, as
+    /// Slackware's own lilo writes it after a kernel update.  For
+    /// `lilo_root_copy`, which then adds no root= by name to its append=,
+    /// so the map's number alone finds /.  So HEX must be the device the
+    /// image's root= names now (`lilo_hex_is`): lilo.conf's root= changed
+    /// and lilo run again, with the dump taken before the reboot, the line
+    /// still has the old device's number, which the copy would keep.
+    /// None when the dump has no command line (an older dump, or one with
+    /// no boot.cmdline), the line has a root= by name, or HEX can't be
+    /// checked against the dump's devno, isn't that device, or is in major
+    /// 259, whose minors are discovery order: root= by name is added as
+    /// before.
+    fn lilo_stock_image(&self) -> Option<&Value> {
+        let roots: Vec<&str> = self
+            .cmdline_words()
+            .into_iter()
+            .filter_map(|w| w.strip_prefix("root="))
+            .collect();
+        let [h] = roots.as_slice() else {
+            return None;
+        };
+        let image = self.lilo_booted()?;
+        let root = s(image, "root").or_else(|| self.layout.str_at(&["boot", "lilo", "root"]).map(str::to_string))?;
+        let root = root.trim();
+        (kernel_dev_path(root) && lilo_numbers_root(root))
+            .then(|| self.source_devno(root))
+            .flatten()
+            .filter(|&d| {
+                let all: Vec<(u64, u64)> = self.dump_devnos().into_iter().map(|(_, d)| d).collect();
+                lilo_hex_is(h, d, &all)
+            })
+            .map(|_| image)
+    }
+
     /// The device number the source's /boot/map has for lilo.conf's root=
     /// source device P, as lilo.conf takes a number (`0xfe02`), for
     /// `lilo_root_copy`.  The source's lilo wrote it where it ran, which may
@@ -11338,51 +11786,45 @@ impl Builder<'_> {
     /// the source's kernel gave it (the dump's devno), what the source's
     /// lilo would write when run there.  None when the dump has neither.
     fn lilo_root_number(&self, p: &str) -> Option<String> {
-        let words: Vec<&str> = self
-            .layout
-            .arr(&["boot", "cmdline", "words"])
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .collect();
+        let words = self.cmdline_words();
         let lilo = self.layout.v.at(&["boot", "lilo"])?;
-        let booted = words
-            .iter()
-            .find_map(|w| w.strip_prefix("BOOT_IMAGE="))
-            .filter(|_| self.layout.str_at(&["boot", "loader", "name"]) == Some("lilo"));
-        let image = booted.and_then(|b| {
-            lilo.get("images")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .find(|i| {
-                    s(i, "kind").as_deref() != Some("other")
-                        && s(i, "label")
-                            .or_else(|| {
-                                s(i, "path").and_then(|p| p.rsplit('/').next().map(str::to_string))
-                            })
-                            .as_deref()
-                            == Some(b)
-                })
-        });
-        let root = image.and_then(|i| s(i, "root").or_else(|| s(lilo, "root")));
+        let root = self
+            .lilo_booted()
+            .and_then(|i| s(i, "root").or_else(|| s(lilo, "root")));
         // bsect_common's `root=%x`, the first root= on the line: after it
         // only the append= the user gave.
         let hex = words
             .iter()
             .find_map(|w| w.strip_prefix("root="))
-            .filter(|h| (1..=8).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_hexdigit()));
+            .filter(|h| lilo_hex(h));
         if let (Some(r), Some(h)) = (root, hex) {
             if md_name(&r) == md_name(p) {
                 return Some(format!("0x{}", h.to_ascii_lowercase()));
             }
         }
+        let (ma, mi) = self.source_devno(p)?;
+        // glibc's makedev, as lilo's int st_rdev holds it.
+        (ma <= 0xfff && mi <= 0xf_ffff)
+            .then(|| format!("0x{:x}", ((mi & 0xf_ff00) << 12) | (ma << 8) | (mi & 0xff)))
+    }
+
+    /// The major:minor the source's kernel gave source device P (a kernel
+    /// name), from the dump's devno; None when the dump has none for it.
+    fn source_devno(&self, p: &str) -> Option<(u64, u64)> {
         let src = self
             .names
             .src_of_path(&md_name(p))
             .or_else(|| self.names.src_of_path(p))?;
-        let devno = self
-            .layout
+        self.dump_devnos()
+            .into_iter()
+            .find(|(n, _)| *n == src)
+            .map(|(_, d)| d)
+    }
+
+    /// Every disk's and partition's name and major:minor in the dump
+    /// (storage.disks' devno), those with a devno that reads.
+    fn dump_devnos(&self) -> Vec<(String, (u64, u64))> {
+        self.layout
             .arr(&["storage", "disks"])
             .iter()
             .flat_map(|d| {
@@ -11393,13 +11835,12 @@ impl Builder<'_> {
                         .flatten(),
                 )
             })
-            .find(|d| s(d, "name").as_deref() == Some(src.as_str()))
-            .and_then(|d| s(d, "devno"))?;
-        let (ma, mi) = devno.split_once(':')?;
-        let (ma, mi): (u64, u64) = (ma.parse().ok()?, mi.parse().ok()?);
-        // glibc's makedev, as lilo's int st_rdev holds it.
-        (ma <= 0xfff && mi <= 0xf_ffff)
-            .then(|| format!("0x{:x}", ((mi & 0xf_ff00) << 12) | (ma << 8) | (mi & 0xff)))
+            .filter_map(|d| {
+                let devno = s(d, "devno")?;
+                let (ma, mi) = devno.split_once(':')?;
+                Some((s(d, "name")?, (ma.parse().ok()?, mi.parse().ok()?)))
+            })
+            .collect()
     }
 
     /// Whether source device P (a kernel name) is the name its target has
@@ -12237,8 +12678,10 @@ impl Builder<'_> {
     /// number, or a device lilo opens (boot=, disk=, root=, other=, ...) is
     /// one the rescue names otherwise (`lilo_root_copy`), both run with -C on
     /// a copy of lilo.conf
-    /// that gives the kernel root= by name too and lilo the rescue's names,
-    /// removed after; the user's lilo.conf stays as restored.
+    /// that gives lilo root= as the source's number and the rescue's names,
+    /// and the kernel root= by name too unless the source booted that image
+    /// with lilo's stock line (`lilo_stock_image`), removed after; the
+    /// user's lilo.conf stays as restored.
     fn lilo_cmds(&mut self, t: &str) -> Vec<Cmd> {
         let Some(lilo) = self
             .layout
@@ -12301,6 +12744,7 @@ impl Builder<'_> {
         // lilo opens boot=, disk=, root= and other= here, not at boot.
         let rescue = |p: &str| self.rescue_name(p);
         let number = |p: &str| self.lilo_root_number(p);
+        let stock = self.lilo_stock_image();
         // lilo keeps the boot sector it overwrites in /boot/boot.NNNN, NNNN
         // boot='s device number here (the rescue's vdb, FE10), a file the
         // source doesn't have; the source's own backup came back with
@@ -12308,7 +12752,7 @@ impl Builder<'_> {
         // backup= or force-backup= in the config (lilo.c, raid.c), and
         // make_backup writes nothing to /dev/null (a 1:3 character device).
         let nb = "-S /dev/null: no backup of the boot sector it overwrites, which lilo would name /boot/boot.NNNN after boot='s device number in the rescue, a file the source never had (its own came back with /boot)";
-        match lilo_root_copy(&lilo, &rescue, &number) {
+        match lilo_root_copy(&lilo, &rescue, &number, stock) {
             Err(p) => {
                 self.problems.push(format!("LILO: {p}"));
                 Vec::new()
@@ -12336,6 +12780,12 @@ impl Builder<'_> {
                     why.push(format!(
                         "with root= as the device number the source's map has ({}): lilo writes a root=/dev/... into the map as the number the rescue kernel gives that device, here the target's, and a number as it is",
                         c.numbered.join(", ")
+                    ));
+                }
+                if !c.unnamed.is_empty() {
+                    why.push(format!(
+                        "with no root= by name added to append= ({}): the source booted it with lilo's line from {conf} as it is, root= only as that number, which the restored kernel gives the same device, so the map gives it the source's line",
+                        c.unnamed.join(", ")
                     ));
                 }
                 vec![

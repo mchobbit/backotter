@@ -4637,6 +4637,7 @@ fn leap16_uefi_grub_through_shim() {
         note_codes: vec![],
         closers: vec![],
         openers: vec![],
+        kept: vec![],
         pools: vec![],
         filesystems: vec![],
         datasets: vec![],
@@ -5730,6 +5731,7 @@ fn zfs_create_time_properties() {
         note_codes: vec![],
         closers: vec![],
         openers: vec![],
+        kept: vec![],
         pools: vec![],
         filesystems: vec![],
         datasets: vec![],
@@ -6488,6 +6490,7 @@ fn vg_text() {
             note_codes: vec![],
             closers: vec![],
             openers: vec![],
+            kept: vec![],
             pools: vec![],
             filesystems: vec![],
             datasets: vec![],
@@ -6992,7 +6995,7 @@ fn lilo_dump(text: &str) -> Value {
 
 /// `lilo_root_copy` where the rescue names every device as the source did.
 fn copy_of(lilo: &Value) -> Result<Option<LiloCopy>, String> {
-    lilo_root_copy(lilo, &|_| None, &|_| None)
+    lilo_root_copy(lilo, &|_| None, &|_| None, None)
 }
 
 /// The copy's sections, parsed as the dump parses lilo.conf.
@@ -7229,7 +7232,7 @@ fn lilo_copy_renames_for_the_rescue() {
     use crate::boot::lilo_get;
     let rescue = |p: &str| p.strip_prefix("/dev/vda").map(|n| format!("/dev/vdb{n}"));
     let conf = "boot=/dev/vda\ndisk=/dev/vda\n  bios=0x80\nimage=/boot/vmlinuz\n  root=/dev/vda2\n  label=Linux\n  read-only\n";
-    let c = lilo_root_copy(&lilo_dump(conf), &rescue, &|_| None)
+    let c = lilo_root_copy(&lilo_dump(conf), &rescue, &|_| None, None)
         .unwrap()
         .unwrap();
     let p = crate::boot::LiloConf::parse(&c.text);
@@ -7262,6 +7265,7 @@ fn lilo_copy_renames_for_the_rescue() {
         &lilo_dump("boot=/dev/vda\nimage=/boot/vmlinuz\n  root=\"UUID=1234\"\n  label=Linux\n"),
         &rescue,
         &|_| None,
+        None,
     )
     .unwrap()
     .unwrap();
@@ -7278,6 +7282,7 @@ fn lilo_copy_renames_for_the_rescue() {
         &lilo_dump("boot=/dev/vda\nmessage=$HOME/m\nimage=/boot/vmlinuz\n  root=UUID=1234\n"),
         &rescue,
         &|_| None,
+        None,
     )
     .unwrap_err();
     assert!(
@@ -7289,7 +7294,8 @@ fn lilo_copy_renames_for_the_rescue() {
         lilo_root_copy(
             &lilo_dump("boot=/dev/vda\nimage=/boot/vmlinuz\n  root=UUID=1234\n"),
             &|_| None,
-            &|_| None
+            &|_| None,
+            None
         ),
         Ok(None)
     );
@@ -7298,7 +7304,7 @@ fn lilo_copy_renames_for_the_rescue() {
     // root= already, the global root= an image inherits, an other=
     // section's device and its table=, raid-extra-boot='s disks.
     let conf = "boot=/dev/vda\nroot=/dev/vda2\nraid-extra-boot=/dev/vda,/dev/sdc\nimage=/boot/vmlinuz\n  label=Linux\n  append=\"root=/dev/vda5 ro\"\n  root=/dev/vda5\nimage=/boot/vmlinuz-old\n  label=Old\n  addappend=\"root=/dev/vda2\"\nother=/dev/vda1\n  label=Windows\n  table=/dev/vda\n";
-    let c = lilo_root_copy(&lilo_dump(conf), &rescue, &|_| None)
+    let c = lilo_root_copy(&lilo_dump(conf), &rescue, &|_| None, None)
         .unwrap()
         .unwrap();
     assert!(c.added.is_empty(), "{c:?}");
@@ -7353,10 +7359,10 @@ fn lilo_copy_renames_for_the_rescue() {
             "boot=/dev/vda\nimage=/boot/vmlinuz\n  label=Linux\n  root=/dev/vda2\n  literal=\"{l}\"\n"
         ))
     };
-    let e = lilo_root_copy(&lit("ro quiet"), &rescue, &|_| None).unwrap_err();
+    let e = lilo_root_copy(&lit("ro quiet"), &rescue, &|_| None, None).unwrap_err();
     assert!(e.starts_with("/etc/lilo.conf's image Linux has literal= with no root= in it, so its kernel finds / by the device number lilo writes for root=/dev/vda2"), "{e}");
     assert_eq!(copy_of(&lit("ro quiet")), Ok(None));
-    let c = lilo_root_copy(&lit("root=/dev/vda2 ro"), &rescue, &|_| None)
+    let c = lilo_root_copy(&lit("root=/dev/vda2 ro"), &rescue, &|_| None, None)
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -7373,7 +7379,7 @@ fn lilo_copy_renames_for_the_rescue() {
     // then keeps the source's number, so it isn't refused.
     let number = |p: &str| (p == "/dev/vda2").then(|| "0xfe02".to_string());
     let conf = "boot=/dev/vda\nimage=/boot/vmlinuz\n  root=/dev/vda2\n  label=Linux\n  read-only\n";
-    let c = lilo_root_copy(&lilo_dump(conf), &rescue, &number)
+    let c = lilo_root_copy(&lilo_dump(conf), &rescue, &number, None)
         .unwrap()
         .unwrap();
     let p = crate::boot::LiloConf::parse(&c.text);
@@ -7397,7 +7403,7 @@ fn lilo_copy_renames_for_the_rescue() {
         )
     );
     assert!(c.text.contains(" and with root= as the device number the source's map has (Linux's root=/dev/vda2 as 0xfe02);"), "{}", c.text);
-    let c = lilo_root_copy(&lilo_dump("boot=/dev/vda\nroot=/dev/vda2\nimage=/boot/vmlinuz\n  label=Linux\n  append=\"root=/dev/vda2\"\n"), &|_| None, &number).unwrap().unwrap();
+    let c = lilo_root_copy(&lilo_dump("boot=/dev/vda\nroot=/dev/vda2\nimage=/boot/vmlinuz\n  label=Linux\n  append=\"root=/dev/vda2\"\n"), &|_| None, &number, None).unwrap().unwrap();
     assert_eq!(
         lilo_get(&crate::boot::LiloConf::parse(&c.text).global, "root"),
         Some("0xfe02"),
@@ -7408,7 +7414,7 @@ fn lilo_copy_renames_for_the_rescue() {
         c.added.is_empty() && c.renamed.is_empty() && c.numbered == ["root=/dev/vda2 as 0xfe02"],
         "{c:?}"
     );
-    let c = lilo_root_copy(&lit("ro quiet"), &rescue, &number)
+    let c = lilo_root_copy(&lit("ro quiet"), &rescue, &number, None)
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -7422,6 +7428,7 @@ fn lilo_copy_renames_for_the_rescue() {
         &lilo_dump("boot=/dev/vda\nimage=/boot/vmlinuz\n  root=/dev/vda5\n  label=Linux\n"),
         &rescue,
         &number,
+        None,
     )
     .unwrap()
     .unwrap();
@@ -7431,6 +7438,91 @@ fn lilo_copy_renames_for_the_rescue() {
                 .contains(&"Linux's root=/dev/vda5 as /dev/vdb5".to_string()),
         "{c:?}"
     );
+}
+
+/// `lilo_root_copy` with STOCK, the image the source booted with lilo's
+/// line from a stock lilo.conf (`lilo_stock_image`): no root= by name is
+/// added to its append= when its root= has the source's number, so the
+/// map gets the source's line; every other image, and STOCK with no
+/// number, gets root= by name as before.
+#[test]
+fn lilo_root_copy_stock_image() {
+    use crate::boot::lilo_get;
+    let number = |p: &str| (p == "/dev/vda2").then(|| "0xfd02".to_string());
+    let conf = "boot=/dev/vda\nappend=\" console=ttyS0\"\nimage=/boot/vmlinuz\n  root=/dev/vda2\n  label=Linux\n  read-only\nimage=/boot/vmlinuz-old\n  root=/dev/vda2\n  label=Old\n  read-only\n";
+    let lilo = lilo_dump(conf);
+    let img = |n: &str| lilo.at(&["images", n]).unwrap();
+    let c = lilo_root_copy(&lilo, &|_| None, &number, Some(img("0")))
+        .unwrap()
+        .unwrap();
+    let p = crate::boot::LiloConf::parse(&c.text);
+    // Linux: the source's number, and the global append= it inherits.
+    assert_eq!(lilo_get(&p.sections[0].2, "root"), Some("0xfd02"), "{}", c.text);
+    assert_eq!(lilo_get(&p.sections[0].2, "append"), None, "{}", c.text);
+    assert_eq!(lilo_get(&p.global, "append"), Some(" console=ttyS0"), "{}", c.text);
+    // Old, not the booted image: root= by name as before.
+    assert_eq!(
+        lilo_get(&p.sections[1].2, "append"),
+        Some(" console=ttyS0 root=/dev/vda2"),
+        "{}",
+        c.text
+    );
+    assert_eq!(c.added, ["Old: root=/dev/vda2"]);
+    assert_eq!(c.unnamed, ["Linux: root=/dev/vda2"]);
+    assert_eq!(
+        c.numbered,
+        ["Linux's root=/dev/vda2 as 0xfd02", "Old's root=/dev/vda2 as 0xfd02"]
+    );
+    assert!(c.text.contains(" and with no root= by name added to append= where the source's command line has none (Linux: root=/dev/vda2);"), "{}", c.text);
+    // With no number for its root=, lilo would write the rescue's: root=
+    // by name, as before.
+    let c = lilo_root_copy(&lilo, &|_| None, &|_| None, Some(img("0")))
+        .unwrap()
+        .unwrap();
+    assert!(c.unnamed.is_empty() && c.added == ["Linux: root=/dev/vda2", "Old: root=/dev/vda2"], "{c:?}");
+    // A root= already in its append=: nothing added, nothing to say.
+    let lilo = lilo_dump("boot=/dev/vda\nimage=/boot/vmlinuz\n  root=/dev/vda2\n  label=Linux\n  append=\"root=/dev/vda2\"\n");
+    let c = lilo_root_copy(&lilo, &|_| None, &number, lilo.at(&["images", "0"]))
+        .unwrap()
+        .unwrap();
+    assert!(c.added.is_empty() && c.unnamed.is_empty() && c.numbered == ["Linux's root=/dev/vda2 as 0xfd02"], "{c:?}");
+}
+
+/// `lilo_hex_is`: lilo's root=HEX against the dump's major:minor, the
+/// minor exactly, the major exactly or both dynamic (virtio_blk's 254
+/// where Slackware's installer ran lilo, 253 under the huge kernel) when
+/// no other device of the dump is HEX's own; never in major 259.
+#[test]
+fn lilo_hex_is_the_devices_number() {
+    let none: &[(u64, u64)] = &[];
+    for (h, d, want) in [
+        ("fd02", (253, 2), true),
+        ("fe02", (253, 2), true),
+        ("FD02", (253, 2), true),
+        ("802", (8, 2), true),
+        ("fd12", (253, 18), true),
+        ("11032c", (259, 300), false),
+        ("10302", (259, 2), false),
+        ("fd02", (259, 2), false),
+        ("10302", (253, 2), false),
+        ("fd02", (253, 3), false),
+        ("fe01", (253, 2), false),
+        ("fd02", (8, 2), false),
+        ("802", (253, 2), false),
+        ("fd12", (253, 2), false),
+        ("/dev/vda2", (253, 2), false),
+        ("", (253, 2), false),
+    ] {
+        assert_eq!(lilo_hex_is(h, d, none), want, "{h} {d:?}");
+    }
+    // The dump's devices: the root's own, and another's.
+    let vda = [(253, 0), (253, 1), (253, 2)];
+    assert!(lilo_hex_is("fd02", (253, 2), &vda));
+    assert!(lilo_hex_is("fe02", (253, 2), &vda));
+    // fe02 is a device of the dump too (another dynamic-major driver's):
+    // it may be that one.
+    assert!(!lilo_hex_is("fe02", (253, 2), &[(253, 2), (254, 0), (254, 2)]));
+    assert!(lilo_hex_is("fd02", (253, 2), &[(253, 2), (254, 2)]));
 }
 
 #[test]
@@ -7748,4 +7840,229 @@ fn luks2_open_gives_back_persistent_flags() {
     assert!(b.problems.is_empty() || before.is_empty(), "{:?}", b.problems);
     assert_eq!(text(b.stage(Stage::Assemble)), before);
     assert!(before.contains("cryptsetup open "), "{before}");
+}
+
+/// `zero_segment`'s script, run on an image file (a `blockdev` of the
+/// test's gives its sectors): the segment's two ends, nothing outside it,
+/// a small segment whole, and nothing at all where it doesn't fit.
+#[cfg(target_os = "linux")]
+#[test]
+fn zero_segment_stays_in_the_segment() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = crate::testutil::Tree::new("zero-segment");
+    t.file(
+        "/bin/blockdev",
+        "#!/bin/sh\n[ \"$1\" = --getsz ] && echo $(($(stat -c %s \"$2\") / 512))\n",
+    );
+    std::fs::set_permissions(t.p("/bin/blockdev"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let img = t.p("/it's an image");
+    let path = format!(
+        "{}:{}",
+        t.p("/bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    const M: u64 = 1 << 20;
+    // (file bytes, offset, size, what is zero after, or None for a refusal)
+    type Case = (u64, u64, Option<u64>, Option<Vec<(u64, u64)>>);
+    let cases: [Case; 8] = [
+        (
+            40 * M,
+            16 * M,
+            None,
+            Some(vec![(16 * M, 24 * M), (39 * M, 40 * M)]),
+        ),
+        // Fixed: what follows the segment isn't the container's.
+        (
+            40 * M,
+            16 * M,
+            Some(20 * M),
+            Some(vec![(16 * M, 24 * M), (35 * M, 36 * M)]),
+        ),
+        // The ends meet, and smaller than one.
+        (
+            16 * M + 8 * M + 4096,
+            16 * M,
+            None,
+            Some(vec![(16 * M, 24 * M + 4096)]),
+        ),
+        (
+            16 * M + 3 * 512,
+            16 * M,
+            None,
+            Some(vec![(16 * M, 16 * M + 3 * 512)]),
+        ),
+        (
+            20 * M,
+            16 * M,
+            Some(512),
+            Some(vec![(16 * M, 16 * M + 512)]),
+        ),
+        // Not in the partition: refused, nothing written.
+        (16 * M, 16 * M, None, None),
+        (10 * M, 16 * M, None, None),
+        (20 * M, 16 * M, Some(5 * M), None),
+    ];
+    for (bytes, offset, size, want) in cases {
+        std::fs::write(&img, vec![0xa5u8; bytes as usize]).unwrap();
+        let c = zero_segment(&img.to_string_lossy(), offset, size);
+        let o = std::process::Command::new(&c.argv[0])
+            .args(&c.argv[1..])
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert_eq!(
+            o.status.success(),
+            want.is_some(),
+            "{bytes} {offset}: {said}"
+        );
+        let got = std::fs::read(&img).unwrap();
+        assert_eq!(got.len() as u64, bytes);
+        let want = want.unwrap_or_default();
+        let wrong = got.iter().enumerate().find(|(i, b)| {
+            let zero = want.iter().any(|(a, e)| (*a..*e).contains(&(*i as u64)));
+            **b != if zero { 0 } else { 0xa5 }
+        });
+        assert_eq!(wrong, None, "{bytes} {offset} {size:?}");
+    }
+}
+
+/// An LV's ends on one of its group's PVs: by segment and stripe, the
+/// other PV's left out, a small one whole, damaged numbers passed over.
+#[test]
+fn lv_ends_by_segment_and_stripe() {
+    const M: u64 = 1 << 20;
+    let vg = crate::json::parse(
+        r#"{"name": "vg", "extent_size_bytes": 4194304, "logical_volumes": [
+          {"name": "two", "segments": [
+            {"extent_count": 10, "stripes": ["pv0", 0]},
+            {"extent_count": 5, "stripes": ["pv0", 20]}]},
+          {"name": "striped", "segments": [{"extent_count": 8, "stripes": ["pv0", 30, "pv1", 0]}]},
+          {"name": "small", "segments": [{"extent_count": 1, "stripes": ["pv0", 40]}]},
+          {"name": "elsewhere", "segments": [{"extent_count": 8, "stripes": ["pv1", 9]}]},
+          {"name": "damaged", "segments": [
+            {"extent_count": 8, "stripes": ["pv0", 18446744073709551615]},
+            {"extent_count": 8, "stripes": []}, {}]},
+          {"name": "none"}]}"#,
+    )
+    .unwrap();
+    let pv = crate::json::parse(r#"{"name": "pv0", "pe_start_bytes": 1048576}"#).unwrap();
+    let e = |n: &str, o: u64, l: u64| (n.to_string(), o * M, l * M);
+    assert_eq!(
+        lv_ends(&vg, &pv),
+        [
+            e("two", 1, 8),
+            e("two", 1 + 25 * 4 - 1, 1),
+            e("striped", 1 + 30 * 4, 8),
+            e("striped", 1 + 34 * 4 - 1, 1),
+            e("small", 1 + 40 * 4, 4),
+        ]
+    );
+    let no_start = crate::json::parse(r#"{"name": "pv0"}"#).unwrap();
+    assert!(lv_ends(&vg, &no_start).is_empty());
+    let dd = |o, l| zero_at("/dev/x", o, l).argv[3..6].join(" ");
+    assert_eq!(dd(17 * M, 8 * M), "bs=1048576 seek=17 count=8");
+    assert_eq!(dd(M + 4096, M), "bs=4096 seek=257 count=256");
+    assert_eq!(dd(M + 512, M), "bs=512 seek=2049 count=2048");
+}
+
+/// The atimes' listing names the directories find won't come to (an
+/// openSUSE root's mount points in /.snapshots/1/snapshot), in every list of
+/// it alike, so that the boot stage's `comm` sees one whose atime moved;
+/// with none it's as it was.  Run for real: the slot is pruned here, as a
+/// loop can't be made without root.
+#[test]
+#[cfg(target_os = "linux")]
+fn atimes_list_names_the_dirs_find_leaves_out() {
+    use crate::load::RUN_DIR;
+    let t = crate::testutil::Tree::new("atimes-dirs");
+    let root = t.root().to_string_lossy().into_owned();
+    let slot = format!("{root}/.snapshots/1/snapshot");
+    std::fs::create_dir_all(format!("{slot}/home")).unwrap();
+    std::fs::create_dir_all(format!("{slot}/a b")).unwrap();
+    std::fs::create_dir_all(format!("{root}/etc")).unwrap();
+    let dirs = [format!("{slot}/a b"), format!("{slot}/home")];
+    let list = |dirs: &[String]| -> Vec<String> {
+        let cmd = atimes_cmd_in(&root, "before", std::slice::from_ref(&slot), dirs, None)
+            .replace(&format!("mkdir -p -m 700 {RUN_DIR} && "), "")
+            .replace(&format!("> {RUN_DIR}/atimes.before"), "");
+        let o = std::process::Command::new("sh").args(["-c", &cmd]).output().unwrap();
+        assert!(o.status.success() && o.stderr.is_empty(), "{cmd}: {o:?}");
+        o.stdout
+            .split(|&b| b == 0)
+            .filter(|e| !e.is_empty())
+            .map(|e| String::from_utf8_lossy(e).into_owned())
+            .collect()
+    };
+    let names = |l: &[String]| -> Vec<String> {
+        let mut n: Vec<String> = l
+            .iter()
+            .map(|e| e.split_once('\t').unwrap().1[root.len()..].to_string())
+            .collect();
+        n.sort();
+        n
+    };
+    assert_eq!(names(&list(&[])), ["", "/.snapshots", "/.snapshots/1", "/etc"]);
+    let l = list(&dirs);
+    assert_eq!(
+        names(&l),
+        [
+            "",
+            "/.snapshots",
+            "/.snapshots/1",
+            "/.snapshots/1/snapshot/a b",
+            "/.snapshots/1/snapshot/home",
+            "/etc"
+        ]
+    );
+    let mut sorted = l.clone();
+    sorted.sort();
+    assert_eq!(l, sorted, "comm needs one sorted list");
+    for what in ["before", "if-missing", "restore"] {
+        let with = atimes_cmd_in("/t", what, &[], &["/t/.snapshots/1/snapshot/home".into()], None);
+        assert!(
+            with.contains("; find /t/.snapshots/1/snapshot/home -maxdepth 0 -printf '%A@\\t%p\\0'; } | LC_ALL=C sort -z"),
+            "{with}"
+        );
+        assert!(!atimes_cmd_in("/t", what, &[], &[], None).contains("-maxdepth"));
+    }
+}
+
+/// Alpine onto NVMe or an SD card: the boot stage adds the disk's mkinitfs
+/// feature (load/mkinitfs.rs), on the disks restored onto, not the source's;
+/// any other target keeps the step as it was, and no other distribution has
+/// it.
+#[test]
+fn mkinitfs_feature_only_for_the_target_disk() {
+    let alpine = sample::bios_mbr()
+        .replace(
+            r#""id": "debian", "version_id": "13""#,
+            r#""id": "alpine", "version_id": "3.24.3""#,
+        )
+        .replace(
+            r#""efi": null,"#,
+            r#""efi": null, "initramfs": {"generator": "mkinitfs"},"#,
+        );
+    let boot = |json: &str, target: &str| {
+        let l = Layout::from_json(crate::json::parse(json).unwrap()).unwrap();
+        let o = match crate::load::parse_args(&["l.json".to_string()]).unwrap() {
+            crate::load::Parsed::Run(o) => o,
+            _ => unreachable!(),
+        };
+        let m = Mapping {
+            pairs: vec![("vda".into(), target.into())],
+            ..Mapping::default()
+        };
+        text(build(&l, &o, &m).stage(Stage::Boot))
+    };
+    let plain = "chroot /mnt/bko-target sh -c 'for k in /lib/modules/*; do mkinitfs \"${k##*/}\" || exit; done'\n";
+    for t in ["vdb", "sda"] {
+        let b = boot(&alpine, t);
+        assert!(b.contains(plain) && !b.contains("add nvme") && !b.contains("add mmc"), "{b}");
+    }
+    let b = boot(&alpine, "nvme0n1");
+    assert!(b.contains("add nvme; for k in") && !b.contains(plain) && !b.contains("add mmc"), "{b}");
+    let b = boot(&alpine, "mmcblk0");
+    assert!(b.contains("add mmc; for k in") && !b.contains("add nvme"), "{b}");
+    assert!(!boot(&sample::bios_mbr(), "nvme0n1").contains("mkinitfs"));
 }

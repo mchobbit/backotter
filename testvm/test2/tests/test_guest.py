@@ -57,8 +57,8 @@ class Spec(unittest.TestCase):
     def test_ninety_four_guests_and_the_exclusion(self):
         self.assertEqual(len(self.sf.names()), 118)   # 113 (tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo, steamos3), and A6's five arm64 guests
         self.assertNotIn("freebsd15-builder", self.sf.names())
-        # (debian13-hostile and debian13-4kn: HoltTest2 sources only, OtterGrind1 r4 C-GUESTS)
-        self.assertEqual(sorted(self.sf.data["excluded"]), ["debian13-4kn", "debian13-hostile", "freebsd15-builder",
+        # (debian13-hostile and debian13-4kn: HoltTest2 sources only, OtterGrind1 r4 C-GUESTS; deepin25 too, 2026-12-14)
+        self.assertEqual(sorted(self.sf.data["excluded"]), ["debian13-4kn", "debian13-hostile", "deepin25", "freebsd15-builder",
                                                             "omnios58", "omnios58-mirror"])
         self.assertEqual(self.sf.data["excluded"]["freebsd15-builder"], "a build helper")
         # OmniOS r151058's two: GuestTest2 moved to omnios60 and omnios60-mirror (2026-11-27)

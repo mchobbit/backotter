@@ -31,7 +31,13 @@
 #
 #   sudo sh /PATH/TO/DRIVE/backshot1/bs1-adopt --luks-off
 #
-# undoes it, and does nothing else.
+# undoes it, and does nothing else.  On deepin that step replaces deepin's own
+# keyscript, in the default entry's initrd alone: the rollback entry still asks
+# (docs/design/deepin.md; bs1-luks, "deepin").
+#
+#   sudo BS1_DEEPIN_UNLOCK=no sh /PATH/TO/DRIVE/backshot1/bs1-adopt
+#
+# leaves it, and the runs attended.
 #
 # First of all it stops the testbed from ever suspending or hibernating, by a
 # sleep.conf drop-in of BackShot1's own (no_sleep, below), under systemd or
@@ -252,7 +258,9 @@ pkg_install() {     # pkg_install DEBIAN FEDORA SUSE ARCH ALPINE VOID AERYNOS CH
     # stops and names it (Fedora's names: Bazzite, Silverblue and Kinoite
     # are Fedora's), and leaves layering it, and the reboot, to the person.
     # Kinoite 44 has it all (docs/design/bazzite.md, B1).
-    if [[ -e /run/ostree-booted ]]; then
+    # deepin's immutable system has that file too, but its apt-get (a wrapper)
+    # installs into the booted deployment's layer, by Debian's names below.
+    if [[ -e /run/ostree-booted ]] && ! (. "$here/bs1-common" && is_deepin); then
         echo "bs1-adopt: this image-mode (ostree) system lacks $2, and its /usr is read-only." >&2
         echo "bs1-adopt: layer it with \"rpm-ostree install $2\", reboot, and run bs1-adopt again." >&2
         return 1

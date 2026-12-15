@@ -520,6 +520,8 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
     // On ostree, the physical root has no etc: the repository's config.  On
     // ABRoot, the present root's abimage.abr (its raw etc is the image's).
     // On Ubuntu Core, ubuntu-data's modeenv (it has no `/` of its own).
+    // On deepin, status.list on /persistent (the raw / has an etc/fstab but
+    // no os-release; load/deepin.rs).
     // On KDE Linux, @system/etc/machine-id (/ is the btrfs top level;
     // load/kdelinux.rs's MARKER, a file format doesn't make).
     // On GNOME OS, the root's etc/machine-id (no fstab; load/gnomeos.rs).
@@ -528,7 +530,8 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
     // On Puppy, the frugal install's initrd.gz (load/puppy.rs).
     let restored = tree_up
         && match Family::of_layout(&layout.v) {
-            None if crate::load::ostree::of(&layout.v).is_none()
+            None if crate::load::deepin::of(&layout.v).is_none()
+                && crate::load::ostree::of(&layout.v).is_none()
                 && crate::load::abroot::of(&layout.v).is_none()
                 && crate::load::snapcore::of(&layout.v).is_none()
                 && crate::load::kdelinux::of(&layout.v).is_none()
@@ -1089,9 +1092,13 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
             &r.built,
             || r.rows.clone(),
         );
-        for p in remake_problems(&r.mapping, &r.system, &would, sys) {
-            why.push(p.text);
-        }
+        let remake = remake_problems(&r.mapping, &r.system, &would, sys);
+        let kept = if remake.is_empty() {
+            super::keptwipe::problems(layout, &through, &r.system, sys, &r.mapping, &r.built, &would)
+        } else {
+            Vec::new()
+        };
+        why.extend(remake.into_iter().chain(kept).map(|p| p.text));
     }
     let go_on = why.is_empty();
     let runs: Vec<&str> = if !go_on {

@@ -76,5 +76,210 @@ class OldOpenUncoveredTest(unittest.TestCase):
             self.assertNotIn("FSMETA", s)
 
 
+MD = "24b2aa25:e05b0ac0:53ee3191:3f7e6f2f"
+WHY = "the installed system doesn't mount it: not backed up"
+ESP = {1: "/run/bko-esp/1526518b-d4db-4872-83ec-7f72a6d4e1fa", 2: "/run/bko-esp/fc8525aa-5799-4aa9-adaa-5cec39aff187"}
+
+
+def dump(new: bool) -> dict:
+    """ubuntu26-raid's dump, cut to three disks, as OLD opened the source (--allow-uncovered,
+    md on its members) or as NEW did (the ESP copies in the tree, md on snapshots)."""
+    def esp(j, at):
+        return {"device": f"nvme{j}n1p1", "mounted_at": at, "contents": {"files": [{"path": "EFI/BOOT/BOOTX64.EFI"}]}}
+
+    def src(j, at):
+        return {"device": f"nvme{j}n1p1", "path": at, "fstype": "vfat", "from": None}
+    copies = sorted(ESP.items()) if new else []
+    return {
+        "boot": {"esps": [esp(0, "/boot/efi")] + [esp(j, at) for j, at in copies]},
+        "storage": {
+            "disks": [{"name": f"nvme{j}n1", "serial": f"BKOS1D{j}", "discard": True} for j in range(3)],
+            "md_arrays": [{"name": "md0", "discard": not new, "read_only": True, "slaves": [f"nvme{j}n1p2" for j in range(3)],
+                           "md": {"uuid": MD, "level": "raid10", "members": [
+                               {"device": f"nvme{j}n1p2", "slot": str(j), "state": "in_sync"} for j in range(3)]}}],
+            "dm_devices": [{"name": f"dm-{i + (3 if new else 0)}", "discard": not new, "slaves": ["md0"], "dm": {"dm_name": n}}
+                           for i, n in enumerate(("vg-swap", "vg-root"))],
+            "backup_sources": [src(0, "/boot/efi")] + [src(j, at) for j, at in copies]}}
+
+
+def opened(new: bool) -> dict:
+    d = {"opened": [{"kind": "md", "dev": "/dev/md0", "uuid": MD.replace(":", "")}], "extra": [], "unmounted": [
+        {"kind": "swap", "name": "/dev/mapper/vg-swap", "why": "swap: nothing to back up"}]}
+    for j, at in ESP.items():
+        if new:
+            d["extra"].append({"kind": "esp_copy", "dev": f"/dev/nvme{j}n1p1", "target": at})
+        else:
+            d["unmounted"].append({"kind": "filesystem", "name": f"/dev/nvme{j}n1p1", "fstype": "vfat", "why": WHY})
+    return d
+
+
+class OldOpenExcusedTest(unittest.TestCase):
+    """20261210b's ubuntu26-raid: "dump src oldopen newopen" had 78 DIFF lines, all from the
+    three ESP copies --allow-uncovered left out of OLD's dump and from the discard E1's
+    snapshots take from the md and the LVs on it.  Those are excused, nothing else is."""
+
+    def setUp(self):
+        self.x, self.y, self.o, self.n = dump(False), dump(True), opened(False), opened(True)
+
+    def diffs(self, allow_uncovered=True) -> list:
+        """What is left, as compare's check sees it: judge.py's DIFF lines and the md members'."""
+        self.said = sj.excuse_uncovered_esps(self.x, self.y, self.o, self.n) if allow_uncovered else []
+        self.said += sj.excuse_md_discard(self.x, self.y, self.o, self.n)
+        d = tempfile.mkdtemp(prefix="sj-")
+        self.addCleanup(shutil.rmtree, d, True)
+        for k, v in (("x", self.x), ("y", self.y)):
+            with open(os.path.join(d, k), "w") as f:
+                json.dump(v, f)
+        r = subprocess.run(["python3", sj.JUDGE, os.path.join(d, "x"), os.path.join(d, "y")], capture_output=True, text=True)
+        self.assertIn(r.returncode, (0, 1), r.stderr)
+        lines = [ln for ln in r.stdout.splitlines() if ln.startswith("DIFF")]
+        self.assertEqual(bool(lines), r.returncode == 1, r.stdout)
+        return lines + (["md members"] if sj.md_members(self.x) != sj.md_members(self.y) else [])
+
+    def left(self, *want, **kw):
+        got = self.diffs(**kw)
+        self.assertTrue(got)
+        for w in want:
+            self.assertTrue(any(w in ln for ln in got), (w, got))
+        for ln in got:
+            self.assertTrue(any(w in ln for w in want), ln)
+
+    def test_both_excused(self):
+        self.assertEqual(self.diffs(), [])
+        self.assertEqual(len(self.said), 4 + 3, self.said)
+
+    def test_without_allow_uncovered_the_copies_count(self):
+        self.left("boot.esps", "storage.backup_sources", allow_uncovered=False)
+
+    def test_a_copy_old_did_not_list(self):
+        self.o["unmounted"] = [u for u in self.o["unmounted"] if u["name"] != "/dev/nvme2n1p1"]
+        self.left("boot.esps", "storage.backup_sources")
+
+    def test_a_copy_left_out_for_another_reason(self):
+        for u in self.o["unmounted"]:
+            u["why"] = "couldn't be mounted"
+        self.left("boot.esps", "storage.backup_sources")
+
+    def test_a_copy_at_another_path(self):
+        self.y["boot"]["esps"][1]["mounted_at"] = "/boot/efi2"
+        self.left("boot.esps")
+
+    def test_not_an_esp_copy(self):
+        self.n["extra"][0]["kind"] = "zfs"
+        self.left("boot.esps", "storage.backup_sources")
+
+    def test_the_mounted_esp_still_counts(self):
+        self.y["boot"]["esps"][0]["contents"]["files"][0]["path"] = "EFI/BOOT/other.efi"
+        self.left("boot.esps.0.contents")
+
+    def test_another_backup_source(self):
+        self.y["storage"]["backup_sources"].append({"device": "dm-9", "path": "/srv", "fstype": "ext4", "from": None})
+        self.left("storage.backup_sources")
+
+    def test_changed_md_slot(self):
+        m = self.y["storage"]["md_arrays"][0]["md"]["members"]
+        m[0]["slot"], m[1]["slot"] = m[1]["slot"], m[0]["slot"]
+        self.left("storage.md_arrays", "md members")
+
+    def test_lost_md_member(self):
+        self.y["storage"]["md_arrays"][0]["md"]["members"].pop()
+        self.left("storage.md_arrays", "md members")
+
+    def test_other_md_field(self):
+        self.y["storage"]["md_arrays"][0]["md"]["level"] = "raid1"
+        self.left("level")
+
+    def test_discard_the_other_way(self):
+        # dm_devices follow their md: not excused either.
+        for s, v in ((self.x, False), (self.y, True)):
+            for d in s["storage"]["md_arrays"] + s["storage"]["dm_devices"]:
+                d["discard"] = v
+        self.left("discard")
+        self.assertFalse([e for e in self.said if "discard" in e])
+
+    def test_discard_unknown(self):
+        self.y["storage"]["md_arrays"][0]["discard"] = None
+        self.left("discard")
+
+    def test_discard_of_a_disk(self):
+        self.y["storage"]["disks"][1]["discard"] = False
+        self.left("storage.disks.1.discard")
+
+    def test_discard_of_an_md_the_opener_did_not_assemble(self):
+        for doc in ("o", "n"):
+            with self.subTest(doc=doc):
+                self.setUp()
+                getattr(self, doc)["opened"] = []
+                self.left("discard")
+
+    def test_discard_of_a_dm_not_on_the_md_alone(self):
+        for slaves in (["nvme0n1p3"], ["md0", "nvme0n1p3"], []):
+            with self.subTest(slaves=slaves):
+                self.setUp()
+                for d in (self.x, self.y):
+                    d["storage"]["dm_devices"][1]["slaves"] = slaves
+                self.left("storage.dm_devices")
+
+    def test_discard_of_a_dm_on_a_dm_on_the_md(self):
+        for d, n in ((self.x, 0), (self.y, 3)):
+            d["storage"]["dm_devices"][1]["slaves"] = [f"dm-{n}"]
+        self.assertEqual([ln for ln in self.diffs() if "discard" in ln], [])
+
+    def test_open_documents(self):
+        # Named as the dumps are, by serial; none: nothing to excuse by.
+        d = tempfile.mkdtemp(prefix="sj-")
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(d, "open-src.json"), "w") as f:
+            json.dump({"disks": [{"name": "nvme0n1", "serial": "BKOS1D3"}], "extra": [{"dev": "/dev/nvme0n1p1"}]}, f)
+        self.assertEqual(sj.open_doc(d, "src")["extra"], [{"dev": "/dev/nvme3n1p1"}])
+        self.assertEqual(sj.open_doc(d, "src-oldopen"), {})
+        self.o = self.n = {}
+        self.left("boot.esps", "storage.backup_sources", "discard")
+
+
+class AliasDirTimesTest(unittest.TestCase):
+    """leap16's mount points in /.snapshots/1/snapshot (2026-12-14): their times must be the
+    source's, though judge.py excuses them and both restores may be wrong alike."""
+
+    def setUp(self):
+        self.dirs = sj.ALIAS_DIRS["leap16"]
+        self.src = {p: {"type": "dir", "atime": 5, "mtime": 7} for p in (*self.dirs, "home", ".snapshots/1/snapshot/usr")}
+        self.new = {p: dict(e) for p, e in self.src.items()}
+
+    def times(self):
+        return sj.alias_dir_times(self.dirs, self.src, self.new)
+
+    def test_all_the_same(self):
+        self.new["home"]["atime"] = 6               # not one of them
+        self.new[self.dirs[0]]["selinux"] = "x"     # not a time
+        ok, what = self.times()
+        self.assertTrue(ok, what)
+        self.assertIn("10 mount points", what)
+
+    def test_a_wrong_time(self):
+        for k in ("atime", "mtime"):
+            self.setUp()
+            self.new[self.dirs[1]][k] = 6
+            ok, what = self.times()
+            self.assertFalse(ok)
+            self.assertIn(f"1 difference(s) of atime or mtime: {k} .snapshots/1/snapshot/home", what)
+
+    def test_every_one_with_its_atime_in_both_records(self):
+        # One left out, or recorded without its atime, is no pass: nothing was tested.
+        for rec, who in (("src", "the source's"), ("new", "the restore's")):
+            for change, say in ((lambda r: r.pop(self.dirs[3]), "no directory in"),
+                                (lambda r: r[self.dirs[3]].pop("atime"), "no atime in"),
+                                (lambda r: r[self.dirs[3]].update(type="file"), "no directory in")):
+                self.setUp()
+                change(getattr(self, rec))
+                ok, what = self.times()
+                self.assertFalse(ok)
+                self.assertIn(f"{self.dirs[3]}: {say} {who} record", what)
+        self.assertFalse(sj.alias_dir_times(self.dirs, {}, {})[0])
+
+    def test_only_leap16(self):
+        self.assertEqual(list(sj.ALIAS_DIRS), ["leap16"])
+
+
 if __name__ == "__main__":
     unittest.main()

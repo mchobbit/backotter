@@ -436,8 +436,9 @@ def modes_of(root):
 
 def bin_paths(platform):
     """((name, path)...) of the binaries an image of PLATFORM is built with: bko-bin's two archivers,
-    holt-bin's bko-holt and rescue-bin's bko-rescue (BKO_RESCUE_BIN; optional until
-    docs/design/rescue-tui.md's RT13: absent, it is left out, as an absent rustic-bko is)."""
+    holt-bin's bko-holt and rescue-bin's bko-rescue (BKO_RESCUE_BIN).  An absent one is left
+    out, as Haiku's absent restic-bko is: the builders refuse a missing bko-holt or bko-rescue
+    (every image carries both since 2026-12-14), and the digest only records what is there."""
     b = env("BKO_BIN", os.path.join(work(), "bko-bin"))
     h = env("BKO_HOLT_BIN", os.path.join(work(), "holt-bin"))
     r = env("BKO_RESCUE_BIN", os.path.join(work(), "rescue-bin"))
@@ -1077,7 +1078,7 @@ def provenance(a):
     except OSError:
         pass
     hbuild, hcode = holt_build_of(a.platform, now["bins"].get("bko-holt"))
-    # bko-rescue's commit, when the image has one (rescue-bin/P/COMMIT; optional until RT13).
+    # bko-rescue's commit (rescue-bin/P/COMMIT; img-one.sh refuses a build without either).
     rescue = {}
     if "bko-rescue" in now["bins"]:
         rescue["rescue_commit"] = None

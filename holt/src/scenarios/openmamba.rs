@@ -313,7 +313,8 @@ fn openmamba_restore() {
     // passphrase.  The key file's keyslot isn't made here: crypttab names
     // none, and only mkinitcpio's FILES= key file is the dump's to record
     // on this branch (dracut's install_items' comes with
-    // `boot.initramfs.dracut_key`, docs/design/openmamba.md).
+    // `boot.initramfs.dracut_key`, docs/design/openmamba.md); a note says
+    // so, naming the file, once.
     let asm = plan_text_of(b.stage(Stage::Assemble));
     let vk = format!("{RUN_DIR}/keys/{m}.volume-key");
     let fl: Vec<&str> = asm.lines().filter(|l| l.starts_with("cryptsetup luksFormat")).collect();
@@ -325,6 +326,11 @@ fn openmamba_restore() {
     assert!(asm.contains(&format!(" luks1-digest /dev/nvme1n1p2 {vk} 452753\n")), "{asm}");
     assert!(asm.contains(&format!("cryptsetup open /dev/nvme1n1p2 {m}\n")), "{asm}");
     assert!(!asm.contains("luksAddKey") && !asm.contains("--type=luks2"), "{asm}");
+    let kf: Vec<&String> = b.notes.iter().filter(|n| n.contains("/crypto_keyfile.bin")).collect();
+    assert_eq!(kf.len(), 1, "{:?}", b.notes);
+    assert!(kf[0].starts_with(&format!("{m}: the source's LUKS header had 2 keyslots, one of them openmamba's installer's key file /crypto_keyfile.bin ")), "{}", kf[0]);
+    assert!(kf[0].contains("opens with that passphrase alone") && kf[0].contains("open nothing until its keyslot is added again"), "{}", kf[0]);
+    assert!(kf[0].contains(&format!("cryptsetup luksAddKey /dev/disk/by-uuid/{LUKS} /crypto_keyfile.bin")), "{}", kf[0]);
     // The six subvolumes in the top level; the snapshot waits for the restore.
     let top = format!("{RUN_DIR}/btrfs/{ROOT}");
     let fmt = plan_text_of(b.stage(Stage::Format));
@@ -368,21 +374,90 @@ fn openmamba_restore() {
 }
 
 /// openmamba's dracut is `DRACUT_EACH_KERNEL`'s (and its crypttab
-/// variant's) with `--hostonly` on each dracut run, and nothing else
+/// variant's) with `--hostonly` on each dracut run and each kernel's image
+/// named, /boot/initramfs-K.img (`i`), where its kernel package's
+/// %posttrans puts it, in place of `--kver K` (dracut's own choice of path);
+/// lsinitrd reads that same file, never `-k K`'s guess.  Nothing else
 /// changed.
 #[test]
 fn openmamba_dracut_is_the_loop_host_only() {
-    let host_only = |s: &str| s.replace("dracut --force ", "dracut --force --hostonly ");
-    assert_eq!(OPENMAMBA_DRACUT_EACH_KERNEL, host_only(DRACUT_EACH_KERNEL));
-    assert_eq!(OPENMAMBA_DRACUT_EACH_KERNEL_TAB, host_only(DRACUT_EACH_KERNEL_TAB));
-    for (s, runs) in [(OPENMAMBA_DRACUT_EACH_KERNEL, 1), (OPENMAMBA_DRACUT_EACH_KERNEL_TAB, 3)] {
+    const KEEP: &str = "${m:+--add-drivers \"$m\"} ${a:+--add \"$a\"} ${f:+--include \"$f\" /etc/cmdline.d/95resume.conf}";
+    let named = |s: &str| {
+        s.replace("|| continue; ", "|| continue; i=\"/boot/initramfs-${k##*/}.img\"; ")
+            .replace("-k \"${k##*/}\" -f etc/cmdline.d/95resume.conf", "-f etc/cmdline.d/95resume.conf \"$i\"")
+            .replace("-k \"${k##*/}\" -f etc/crypttab", "-f etc/crypttab \"$i\"")
+            .replace("lsinitrd -k \"${k##*/}\"", "lsinitrd \"$i\"")
+            .replace("dracut --force --kver \"${k##*/}\" ", "dracut --force --hostonly ")
+            .replace(&format!("{KEEP} $x"), "\u{1}")
+            .replace(KEEP, &format!("{KEEP} \"$i\" \"${{k##*/}}\""))
+            .replace('\u{1}', &format!("{KEEP} $x \"$i\" \"${{k##*/}}\""))
+    };
+    assert_eq!(OPENMAMBA_DRACUT_EACH_KERNEL, named(DRACUT_EACH_KERNEL));
+    assert_eq!(OPENMAMBA_DRACUT_EACH_KERNEL_TAB, named(DRACUT_EACH_KERNEL_TAB));
+    for (s, runs, reads) in [(OPENMAMBA_DRACUT_EACH_KERNEL, 1, 2), (OPENMAMBA_DRACUT_EACH_KERNEL_TAB, 3, 4)] {
+        assert_eq!(s.matches("i=\"/boot/initramfs-${k##*/}.img\"; ").count(), 1, "{s}");
         assert_eq!(s.matches("dracut --force ").count(), runs, "{s}");
-        assert_eq!(s.matches("dracut --force --hostonly --kver \"${k##*/}\" ").count(), runs, "{s}");
+        assert_eq!(s.matches("dracut --force --hostonly ${m:+").count(), runs, "{s}");
+        assert_eq!(s.matches(" \"$i\" \"${k##*/}\"").count(), runs, "{s}");
+        assert!(!s.contains("--kver") && !s.contains("-k \""), "{s}");
+        // Every lsinitrd reads the image dracut writes.
+        let args: Vec<&str> = s.split("lsinitrd ").skip(1).map(|a| a.split(" 2>/dev/null").next().unwrap()).collect();
+        assert_eq!(args.len(), reads, "{s}");
+        assert!(args.iter().all(|a| a.ends_with("\"$i\"")), "{args:?}");
+    }
+}
+
+/// Both scripts run by sh over a fake tree (`$R` for the chroot's /), with
+/// a lsinitrd that answers only for /boot/initramfs-K.img (a host-only
+/// listing with btrfs and the resume module) and a dracut that prints its
+/// arguments: dracut writes the image lsinitrd read, by name, host-only,
+/// with the modules and resume= it had.
+#[test]
+fn openmamba_dracut_names_the_image_it_reads() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = crate::testutil::TempDir::new("openmamba-dracut");
+    let (r, bin, tmp) = (t.path().join("root"), t.path().join("bin"), t.path().join("tmp"));
+    for d in [r.join(format!("usr/lib/modules/{KV}/kernel/fs/btrfs")), bin.clone(), tmp.clone()] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::os::unix::fs::symlink("usr/lib", r.join("lib")).unwrap();
+    std::fs::write(r.join(format!("usr/lib/modules/{KV}/kernel/fs/btrfs/btrfs.ko.zst")), "m").unwrap();
+    let img = format!("/boot/initramfs-{KV}.img");
+    let lsinitrd = format!(
+        "case \"$*\" in\n\
+         '{img}') printf 'Image: {img}: 30M\\ndracut modules:\\nsystemd\\nresume\\nbtrfs\\n========\\n-rw-r--r--   1 root root 1 Dec 15 10:00 usr/lib/modules/{KV}/kernel/fs/btrfs/btrfs.ko.zst\\n========\\n' ;;\n\
+         '-f etc/cmdline.d/95resume.conf {img}') echo ' resume=UUID=r' ;;\n\
+         *) echo \"lsinitrd $*\" >&2; exit 1 ;;\nesac\n"
+    );
+    for (name, body) in [("lsinitrd", lsinitrd.as_str()), ("dracut", "printf '[%s]' \"$@\"; echo")] {
+        let f = bin.join(name);
+        std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for script in [OPENMAMBA_DRACUT_EACH_KERNEL, OPENMAMBA_DRACUT_EACH_KERNEL_TAB] {
+        let script = script.replace("/lib/modules/*", "$R/lib/modules/*").replace("\"/$p\"", "\"$R/$p\"");
+        let o = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .env("R", &r)
+            .env("TMPDIR", &tmp)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap();
+        let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert!(o.status.success() && err.is_empty(), "{out}{err}");
+        let inc = out.split("[--include][").nth(1).and_then(|x| x.split(']').next()).unwrap_or_else(|| panic!("{out}"));
+        assert!(inc.starts_with(&*tmp.display().to_string()), "{out}");
+        assert_eq!(
+            out,
+            format!("[--force][--hostonly][--add-drivers][ btrfs][--add][resume][--include][{inc}][/etc/cmdline.d/95resume.conf][{img}][{KV}]\n")
+        );
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
     }
 }
 
 /// The host-only remake is openmamba's alone, by its os-release ID: the
-/// same layout under another ID gets `DRACUT_EACH_KERNEL_TAB`, as before;
+/// same layout under another ID gets `DRACUT_EACH_KERNEL_TAB`, as before,
+/// and no note on the key file's keyslot;
 /// and openmamba without a crypttab (a plain btrfs install) gets the loop
 /// without the crypttab keeping, host-only too.
 #[test]
@@ -396,6 +471,7 @@ fn openmamba_dracut_only_for_openmamba() {
     let d = boot(&b);
     assert_eq!(d.len(), 1, "{:?}", b.problems);
     assert_eq!(d[0].argv, ["chroot", "/mnt/bko-target", "sh", "-c", DRACUT_EACH_KERNEL_TAB]);
+    assert!(!b.notes.iter().any(|n| n.contains("/crypto_keyfile.bin")), "{:?}", b.notes);
     let mut plain = v;
     super::set_at(&mut plain, &["storage", "crypttab"], Value::Arr(Vec::new()));
     let (_, b) = plan_of(plain);

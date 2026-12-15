@@ -119,9 +119,14 @@ the live image.
 
 **Boot loader:** `bootloader.conf` GRUB (`grub-install`, `grub-mkconfig`,
 `/boot/grub/grub.cfg`: no `grub2-` names), `installEFIFallback: true` (so
-`EFI/BOOT/bootx64.efi` is written too). `/etc/default/grub`:
-`GRUB_DISTRIBUTOR="openmamba"`, `GRUB_DEFAULT=saved`, `GRUB_SAVEDEFAULT=true`,
-`GRUB_DISABLE_OS_PROBER=false`, cmdline `quiet splash`. `sb-setup` (in
+`EFI/BOOT/bootx64.efi` is written too). The live image's `/etc/default/grub`
+(which unpackfs copies): `GRUB_DISTRIBUTOR="openmamba"`, `GRUB_DEFAULT=saved`,
+`GRUB_SAVEDEFAULT=true`, `GRUB_DISABLE_OS_PROBER=false`, cmdline `quiet
+splash`. The installed system's differs: Calamares's grubcfg edits it in
+place and, the root being btrfs, writes `GRUB_SAVEDEFAULT=false` (with the
+`rd.luks.uuid=` cmdline and `GRUB_ENABLE_CRYPTODISK=y`; "How the script
+replays the installer", grubcfg, checked by rehearsal 4). The scenario's
+fixture has `false`, as the installed system does. `sb-setup` (in
 postinstall) does nothing when Secure Boot is off; with it on it makes a MOK,
 re-runs `grub-install --bootloader-id=openmamba --no-nvram`, signs grubx64.efi
 and every `/boot/vmlinuz-*`, and copies shim and MokManager into
@@ -147,15 +152,23 @@ default Europe/London.
 
 ## What bko-holt has
 
-Gate step 3 (46179224, 2026-12-15). One row and one gated initramfs arm;
-the rest of openmamba's install goes through paths that exist. Holt's
-tests: 1863 passed, 0 failed (`testvm/holt-warm test linux-og-openmamba`,
-on cinqcent).
+Gate step 3 (46179224, 2026-12-15; review fixes below). One row with a
+milestone check, one gated initramfs arm and one gated plan note; the rest
+of openmamba's install goes through paths that exist. Holt's tests: 1863
+passed, 0 failed (`testvm/holt-warm test linux-og-openmamba`, on cinqcent);
+after the review fixes 1864 passed, 0 failed (the same, on cinqcent).
 
 - **Done: the `SUPPORTED` row** (`holt/src/osrel.rs`):
   `("openmamba", "*", "openmamba")`, any VERSION_ID (each snapshot's
   month), and `osrel::tests::OPENMAMBA`, its os-release, with the test
   `openmamba` (no ID_LIKE; a look-alike ID refused).
+- **Done: rolling only** (`check_supported`, as Qubes' and Slackware's
+  per-ID checks): `OPENMAMBA_MILESTONE=rolling` is required. openmamba's
+  older fixed releases (another milestone) were never tested, and an
+  os-release without the field isn't the one read here; dump refuses both
+  by name ("supports only openmamba's rolling distribution"). The test
+  `openmamba` holds rolling accepted, a `2.5` milestone and a missing one
+  refused.
 - **Done: host-only dracut** (`holt/src/load/commands.rs`,
   `OPENMAMBA_DRACUT_EACH_KERNEL` and `_TAB`, the arm in
   `Builder::initramfs` after KaOS's). openmamba's dracut 113 has no
@@ -165,10 +178,18 @@ on cinqcent).
   %posttrans (`dracut -H -f -q`) pass `-H` themselves. Without the arm,
   load's generic `DRACUT_EACH_KERNEL_TAB` would make a generic image, every
   module and firmware in it, that GRUB reads through LUKS1 at each boot.
-  The scripts are the generic ones with `--hostonly` (the test
-  `openmamba_dracut_is_the_loop_host_only` holds them to that); the image
-  goes to /boot/initramfs-K.img, dracut's own choice with /boot/vmlinuz-K
-  there. The arm is gated on `os.id == "openmamba"`, so no other system's
+  The scripts are the generic ones with `--hostonly` and each kernel's
+  image named on the command line, `/boot/initramfs-K.img`, as the kernel
+  %posttrans names it (`dracut -H -f -q /boot/initramfs-K.img K`) and
+  grub.cfg loads it; left to itself (`--kver K`), dracut could choose
+  `/boot/efi/<machine-id>/K/initrd` or `/lib/modules/K/initrd` (as the
+  Gentoo arm notes) and GRUB would keep loading the restored image. lsinitrd
+  reads that same file (`lsinitrd /boot/initramfs-K.img`, never `-k K`'s
+  guess), so the modules and resume kept are that image's. The test
+  `openmamba_dracut_is_the_loop_host_only` holds the scripts to exactly
+  that difference from `DRACUT_EACH_KERNEL(_TAB)`, and
+  `openmamba_dracut_names_the_image_it_reads` runs both under sh with a
+  fake lsinitrd and dracut. The arm is gated on `os.id == "openmamba"`, so no other system's
   plan changes (`openmamba_dracut_only_for_openmamba`: the same dump under
   another ID gets `DRACUT_EACH_KERNEL_TAB`, as before). This changes
   openmamba's restore output only; it needs the user's approval with the
@@ -179,11 +200,21 @@ on cinqcent).
   (`luks1-digest` with the source's MK iterations), so GRUB 2.16's
   cryptodisk opens it as before. crypttab's key `none` gives a passphrase
   key; luksFormat asks for the new one.
-- **Not yet: the key file's keyslot.** The source has /crypto_keyfile.bin
-  in slot 1, carried into the initramfs by calamares-luks.conf's
-  `install_items`. On this branch load records only mkinitcpio's FILES= key
-  file (`Layout::encrypt_hook_key`), so the restored container has the
-  passphrase slot only. Boot is the same as the source's (two prompts,
+- **Not yet: the key file's keyslot (a plan note says so).** The source
+  has /crypto_keyfile.bin in slot 1, carried into the initramfs by
+  calamares-luks.conf's `install_items`. On this branch load records only
+  mkinitcpio's FILES= key file (`Layout::encrypt_hook_key`), so the
+  restored container has the passphrase slot only. The plan says so
+  (`Builder::openmamba_key_file_note`, from `Builder::luks`; os id
+  openmamba, generator dracut, no crypttab key file, the source's header
+  with two keyslots or more, not a kept header): it names
+  /crypto_keyfile.bin, says the restored container opens with the new
+  passphrase alone and that the restored file and its copy in the remade
+  initramfs open nothing until the keyslot is added again, and gives the
+  command (`cryptsetup luksAddKey /dev/disk/by-uuid/<U>
+  /crypto_keyfile.bin`). A note isn't restore output; no other system's
+  plan changes. `openmamba_restore` asserts the note (once) and still no
+  luksAddKey. Boot is the same as the source's (two prompts,
   GRUB's and the initramfs's: crypttab names no key, so the key file opens
   nothing at boot there either), but the restored /crypto_keyfile.bin opens
   no slot. os/mocaccino (user-approved 2026-12-12, not merged yet) adds a
@@ -192,7 +223,9 @@ on cinqcent).
   `--test-passphrase`) and re-adds that slot. It is not copied here, so the
   two branches don't conflict: once os/mocaccino is in main and main is
   merged in, openmamba gets the slot back with no change of its own (check
-  it then, and update `openmamba_restore`'s keys assertion).
+  it then, and update `openmamba_restore`'s keys assertion). Then
+  os/mocaccino's `dracut_key` replaces the note: remove
+  `openmamba_key_file_note` and its call, and the note's assertions.
 - **Worked unchanged: GRUB.** The `("grub", true)` arm of the boot stage:
   `grub-install --target=x86_64-efi --efi-directory=/boot/efi
   --bootloader-id=openmamba --no-nvram` under the plain names (`grub_tool`,
@@ -234,6 +267,26 @@ on cinqcent).
   mounts, the shared snapshot, the host-only dracut before grub-install,
   the fallback copy, grub-mkconfig and efibootmgr, in that order, and no
   `grub2-*`.
+
+### Review (2026-12-15)
+
+An adversarial review of 46179224 found five things; all fixed in the
+commit after 7e4d75c9:
+
+1. (medium) The key file's keyslot was lost without a word: mkinitcpio's
+   FILES= paths give a note, dracut's install_items didn't. Now a plan
+   note, openmamba's only (above); the keyslot itself stays
+   os/mocaccino's `dracut_key`, not duplicated here.
+2. (low) The initramfs path was dracut's guess (`--kver K`). Now named,
+   `/boot/initramfs-K.img`, and lsinitrd reads that file (above).
+3. (nit) Any VERSION_ID and milestone were accepted. Now
+   `OPENMAMBA_MILESTONE=rolling` only (above).
+4. (nit) A 102-column line in the `initramfs` arm: formatted as rustfmt
+   does.
+5. (nit) The doc's `GRUB_SAVEDEFAULT=true` seemed to contradict the
+   scenario's `false`: the fixture is right (the installed system's,
+   written by grubcfg); the doc now says which file has which
+   ("Boot loader" above).
 
 ## HoltTest guest (not built: needs the user's OK)
 

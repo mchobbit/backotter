@@ -1375,47 +1375,46 @@ pub(crate) const DRACUT_EACH_KERNEL_TAB: &str = concat!(
 );
 
 /// openmamba's (docs/design/openmamba.md, "Kernel and initramfs"):
-/// `DRACUT_EACH_KERNEL` with `--hostonly` (dracut's -H) on its dracut.
-/// openmamba's dracut (113) has no host-only default (no configuration
-/// file sets `hostonly`: the subdirectories of
-/// /usr/lib/dracut/dracut.conf.d it ships aren't read), and every image the
-/// system makes is host-only by its command line: the installer's
-/// (Calamares's dracut module, `dracut -f -H`) and each kernel package's
-/// %posttrans (`dracut -H -f -q /boot/initramfs-K.img K`).  Without it the
-/// boot stage would make a generic image, every module and firmware in it,
-/// which GRUB then reads through the LUKS1 root at every boot.  The image
-/// goes where those put it, /boot/initramfs-K.img (dracut's own choice,
-/// with /boot/vmlinuz-K there), and keeps the restored image's modules and
-/// resume, as `DRACUT_EACH_KERNEL`'s do.  Only the option differs (a unit
-/// test holds it to that).
+/// `DRACUT_EACH_KERNEL` with `--hostonly` (dracut's -H) and each kernel's
+/// image named, /boot/initramfs-K.img (`i`).  openmamba's dracut (113) has
+/// no host-only default (no configuration file sets `hostonly`: the
+/// subdirectories of /usr/lib/dracut/dracut.conf.d it ships aren't read),
+/// and every image the system makes is host-only by its command line: the
+/// installer's (Calamares's dracut module, `dracut -f -H`) and each kernel
+/// package's %posttrans (`dracut -H -f -q /boot/initramfs-K.img K`).
+/// Without it the boot stage would make a generic image, every module and
+/// firmware in it, which GRUB then reads through the LUKS1 root at every
+/// boot.  The image is named as %posttrans names it, where grub.cfg loads
+/// it: left to itself, dracut could pick /boot/efi/MACHINE-ID/K/initrd or
+/// /lib/modules/K/initrd (as for Gentoo, `DRACUT_ONE_IMAGE`), and GRUB would
+/// go on loading the restored image, not the remade one.  lsinitrd
+/// reads that same file, so the remade image keeps the restored one's
+/// modules and resume, as `DRACUT_EACH_KERNEL`'s do.  Only the option and
+/// the image's name differ (a unit test holds it to that).
 pub(crate) const OPENMAMBA_DRACUT_EACH_KERNEL: &str = concat!(
     "n=0; for k in /lib/modules/*; do [ -d \"$k/kernel\" ] || continue; ",
-    dracut_keep_read!(
-        "-k \"${k##*/}\"",
-        "-k \"${k##*/}\" -f etc/cmdline.d/95resume.conf"
-    ),
-    "dracut --force --hostonly --kver \"${k##*/}\" ",
+    "i=\"/boot/initramfs-${k##*/}.img\"; ",
+    dracut_keep_read!("\"$i\"", "-f etc/cmdline.d/95resume.conf \"$i\""),
+    "dracut --force --hostonly ",
     dracut_keep_args!(),
-    "; ",
+    " \"$i\" \"${k##*/}\"; ",
     dracut_keep_done!(),
     "[ \"$s\" -eq 0 ] || exit \"$s\"; n=$((n + 1)); done; [ \"$n\" -gt 0 ]"
 );
 
 /// `OPENMAMBA_DRACUT_EACH_KERNEL` for a source with a crypttab (its
 /// "Encrypt system" install): `DRACUT_EACH_KERNEL_TAB` with `--hostonly`
-/// on each of its dracut runs.
+/// on each of its dracut runs, each kernel's image named and read as there.
 pub(crate) const OPENMAMBA_DRACUT_EACH_KERNEL_TAB: &str = concat!(
     dracut_tab_fns!(),
     "n=0; for k in /lib/modules/*; do [ -d \"$k/kernel\" ] || continue; ",
-    dracut_keep_read!(
-        "-k \"${k##*/}\"",
-        "-k \"${k##*/}\" -f etc/cmdline.d/95resume.conf"
-    ),
-    dracut_tab_read!("-k \"${k##*/}\" -f etc/crypttab"),
+    "i=\"/boot/initramfs-${k##*/}.img\"; ",
+    dracut_keep_read!("\"$i\"", "-f etc/cmdline.d/95resume.conf \"$i\""),
+    dracut_tab_read!("-f etc/crypttab \"$i\""),
     dracut_keep_tab!(
-        "--hostonly --kver \"${k##*/}\" ",
-        "",
-        "-k \"${k##*/}\" -f etc/crypttab"
+        "--hostonly ",
+        " \"$i\" \"${k##*/}\"",
+        "-f etc/crypttab \"$i\""
     ),
     dracut_keep_done!(),
     dracut_tab_warn!("of kernel ${k##*/}"),
@@ -2846,6 +2845,38 @@ impl Builder<'_> {
         }
     }
 
+    /// openmamba's key file (docs/design/openmamba.md, "What bko-holt
+    /// has"): its Calamares puts `/crypto_keyfile.bin` in a second keyslot of
+    /// the root's LUKS1 container (luksbootkeyfile) and into the initramfs
+    /// (dracut's calamares-luks.conf `install_items`), while crypttab names
+    /// no key file.  The dump records only mkinitcpio's key file
+    /// (`Layout::encrypt_hook_key`), so load makes only the new
+    /// passphrase's keyslot, and this note says so, for the container NAME
+    /// (opened as `open_as`, its LUKS UUID `uuid`) when the source's header
+    /// had two keyslots or more (`source_open_keyslots`).  None on any
+    /// other system.  os/mocaccino's `boot.initramfs.dracut_key` re-adds
+    /// that keyslot; this goes when main has it.
+    fn openmamba_key_file_note(
+        &self,
+        name: &str,
+        open_as: &str,
+        uuid: Option<&str>,
+    ) -> Option<String> {
+        if self.layout.str_at(&["os", "id"]) != Some("openmamba")
+            || self.layout.str_at(&["boot", "initramfs", "generator"]) != Some("dracut")
+        {
+            return None;
+        }
+        let n = self.source_open_keyslots(name).filter(|n| *n >= 2)?;
+        let dev = uuid.map_or_else(
+            || "DEVICE".to_string(),
+            |u| format!("/dev/disk/by-uuid/{u}"),
+        );
+        Some(format!(
+            "{open_as}: the source's LUKS header had {n} keyslots, one of them openmamba's installer's key file /crypto_keyfile.bin (Calamares's luksbootkeyfile; dracut's calamares-luks.conf puts it into the initramfs), and bko-holt load makes only the new passphrase's: the restored container opens with that passphrase alone, and the restored /crypto_keyfile.bin, and its copy in the remade initramfs, open nothing until its keyslot is added again (on the restored system: cryptsetup luksAddKey {dev} /crypto_keyfile.bin).  The boot asks as the source's did: GRUB's prompt, then the initramfs's (crypttab names no key file)"
+        ))
+    }
+
     /// The LUKS UUID of the container dm device NAME: its header's, else
     /// the dm's.
     fn luks_uuid_of(&self, name: &str) -> Option<String> {
@@ -3503,6 +3534,15 @@ impl Builder<'_> {
         } else {
             None
         };
+        // openmamba's /crypto_keyfile.bin: a keyslot load doesn't make
+        // again, said in the plan (`openmamba_key_file_note`).
+        if tab_key.is_none()
+            && !keyctl
+            && hook_key.is_none()
+            && let Some(n) = self.openmamba_key_file_note(&name, &open_as, s(&c, "uuid").as_deref())
+        {
+            self.notes.push(n);
+        }
         let unlock = match &tab_key {
             None => "passphrase",
             Some(_) if keyctl => "passphrase",
@@ -9744,11 +9784,13 @@ impl Builder<'_> {
                 {
                     Cmd::new(&["chroot", t, "sh", "-c", KAOS_DRACUT])
                 }
-                // openmamba: host-only, as its installer and kernel package
-                // run dracut (OPENMAMBA_DRACUT_EACH_KERNEL).
+                // openmamba: host-only, each kernel's image named, as its
+                // installer and kernel package run dracut
+                // (OPENMAMBA_DRACUT_EACH_KERNEL).
                 Some("dracut") if self.layout.str_at(&["os", "id"]) == Some("openmamba") => {
                     if self.has_crypttab() {
-                        Cmd::new(&["chroot", t, "sh", "-c", OPENMAMBA_DRACUT_EACH_KERNEL_TAB]).warns()
+                        Cmd::new(&["chroot", t, "sh", "-c", OPENMAMBA_DRACUT_EACH_KERNEL_TAB])
+                            .warns()
                     } else {
                         Cmd::new(&["chroot", t, "sh", "-c", OPENMAMBA_DRACUT_EACH_KERNEL])
                     }

@@ -5,7 +5,8 @@
 `testvm/test2/tests/test_openmamba_bootstrap.py`); rehearsals 1 and 2
 stopped at the bootstrap's own checks, rehearsal 3 at one wrong expectation
 of the installed system's (/ is 555 at boot); all fixed ("Rehearsal",
-below).
+below). Rehearsal 4 (Chopin, 5d94bcb3) PASSed: 59 checks, 0 FAIL, all three
+boots. Gate step 2 met; next, bko-holt's support.
 Branch `os/openmamba`, worktree `~/git/backotter-os-openmamba`, cut from
 origin/main 7e83c4a7.
 
@@ -479,8 +480,7 @@ Still open:
 
 ## Next
 
-Rehearse in QEMU (above), on a host from `testvm/pick-host --reserve 8 12`,
-from `~/backotter-work/openmamba-wt`. Then bko-holt's `SUPPORTED` row and
+The rehearsal passed (rehearsal 4). Next, bko-holt's `SUPPORTED` row and
 restore work ("What bko-holt needs"), and the BackShot1 row `bs-openmamba`
 in `bs1-all/rows.json` (lane g3, attended, two prompts per typed boot),
 which waits for this branch's merge.

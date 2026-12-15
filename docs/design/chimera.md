@@ -39,6 +39,11 @@ All of C1-C7 are done, with the fixes after them:
   from 78305652, rustic 0.12.0+backotter.8.
 - **Test2:** every cell of the three guests PASS on 2026-11-18 and
   2026-11-19 (stic, holt, guest), but for that one HARNESS row.
+  Rerun 2026-12-15 on os/chimera with main at 0951267f merged in: the
+  three guests PASS GuestTest2 and SticTest2 (81cfed48) and HoltTest2
+  (6d9775d5).  Two fixes on the way: chimera-zfs's two host-mount log lines
+  accepted (a PID length, not a guest change), and five let chains in
+  deepin's code nested, so holt builds on Rust 1.85 again.
 - **GuestTest2's `S-apk`** reads apk v3's `repositories.d/*.list` too
   (f7812544: `/etc/apk` and `/lib/apk`, the directories apk reads; Chimera's
   `/usr/lib/apk` list is read through its `/lib -> usr/lib` link), with `set`

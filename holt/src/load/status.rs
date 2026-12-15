@@ -243,6 +243,20 @@ pub(crate) fn kind_at(sys: &Sys, fam: Option<Family>, node: &str) -> Option<Stri
         .map(|c| c.kind)
 }
 
+/// Whether a crypt dm device of LAYOUT sits on the source device SRC,
+/// straight or through others (dm-integrity under LUKS2's).
+pub(crate) fn crypt_over(layout: &Layout, src: &str, depth: usize) -> bool {
+    layout.arr(&["storage", "dm_devices"]).iter().any(|d| {
+        let Some(n) = d.get("name").and_then(Value::as_str) else {
+            return false;
+        };
+        let under = layout.slaves(n);
+        under.iter().any(|x| x == src)
+            && (d.at(&["dm", "target"]).and_then(Value::as_str) == Some("crypt")
+                || (depth < 8 && crypt_over(layout, n, depth + 1)))
+    })
+}
+
 /// The UUID of what's on a device node, read from the device.
 fn uuid_at(sys: &Sys, fam: Option<Family>, node: &str) -> Option<String> {
     let src = sys.open_dev(&read_path(sys, fam, node))?;
@@ -697,7 +711,15 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
         };
         checked += 1;
         if uuid_at(sys, fam, &node) != Some(want.to_ascii_lowercase()) {
-            unsigned.push(node);
+            // A LUKS container closed when the dump was made: load makes
+            // nothing on it (the plan's note, rawvol.rs `closed_luks_note`).
+            if ty == Some("crypto_LUKS") && !crypt_over(layout, name, 0) {
+                unsigned.push(format!(
+                    "{node} ({name}'s LUKS container was closed when the dump was made: load doesn't make it, and its content isn't in the backup)"
+                ));
+            } else {
+                unsigned.push(node);
+            }
         }
     };
     for (src, tgt) in &mapping.pairs {

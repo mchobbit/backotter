@@ -9753,6 +9753,179 @@ fn crypttab_key_slot_is_the_slot_the_key_gets() {
     assert!(wrong.is_empty(), "key-slot= isn't honoured: {wrong:#?}");
 }
 
+/// The luksFormat of the LUKS container on /dev/vdb2, as argv words.
+fn luks_format_of(b: &Built) -> Vec<String> {
+    b.stages
+        .iter()
+        .flat_map(|(_, c)| c)
+        .find(|c| c.argv.get(1).is_some_and(|a| a == "luksFormat"))
+        .map(|c| c.argv.clone())
+        .unwrap_or_default()
+}
+
+/// The boot stage's scripts that add a keyslot.
+fn boot_key_adds(b: &Built) -> Vec<String> {
+    b.stage(Stage::Boot)
+        .iter()
+        .filter(|c| c.argv.first().is_some_and(|a| a == "sh"))
+        .filter_map(|c| c.argv.last())
+        .filter(|s| s.contains("luksAddKey"))
+        .cloned()
+        .collect()
+}
+
+/// crypto-5, what each key gets: with a key file, the key file's
+/// luksAddKey takes keyslot N (and its test asks that keyslot alone),
+/// while luksFormat's key, temporary or --key-file's, takes another; a
+/// typed passphrase is luksFormat's, in N.  Both spellings; a keyslot the
+/// header can't have, or none at all, leaves the steps as they were.
+#[test]
+fn crypttab_key_slot_goes_to_the_key_crypttab_opens_with() {
+    let key = Some("/etc/keys/data.key");
+    let slot_args = |v: &[String]| -> Vec<String> {
+        v.iter().filter(|a| a.starts_with("--key-slot")).cloned().collect()
+    };
+    // The key file, temporary key: keyslot 0 is the key file's.
+    for (option, n, other) in [("key-slot=0", 0, 1), ("keyslot=2", 2, 0), ("key-slot=1", 1, 0)] {
+        let b = built_from(&data_luks("", key, &["luks", option]), &[]);
+        assert!(b.problems.is_empty(), "{option}: {:?}", b.problems);
+        let f = luks_format_of(&b);
+        assert_eq!(slot_args(&f), [format!("--key-slot={other}")], "{option}: {f:?}");
+        let adds = boot_key_adds(&b);
+        assert_eq!(adds.len(), 1, "{option}: {adds:#?}");
+        assert!(
+            adds[0].contains(&format!(
+                "cryptsetup open --test-passphrase --key-slot={n} --key-file="
+            )) && adds[0].contains(&format!(
+                "cryptsetup luksAddKey --key-file={RUN_DIR}/keys/data --key-slot={n} /dev/vdb2 "
+            )),
+            "{option}: {}",
+            adds[0]
+        );
+    }
+    // --key-file given: its key takes another keyslot, the key file's is
+    // added in N beside it.
+    let b = built_from(
+        &data_luks("", key, &["luks", "key-slot=0"]),
+        &["--key-file", "data=/root/pass"],
+    );
+    assert_eq!(slot_args(&luks_format_of(&b)), ["--key-slot=1"]);
+    let adds = boot_key_adds(&b);
+    assert_eq!(adds.len(), 1, "{adds:#?}");
+    assert!(
+        adds[0].contains("--test-passphrase --key-slot=0 ")
+            && adds[0].contains("luksAddKey --key-file=/root/pass --key-slot=0 /dev/vdb2 "),
+        "{}",
+        adds[0]
+    );
+    // A typed passphrase (no key file): luksFormat's, in N; nothing in boot.
+    let b = built_from(&data_luks("", None, &["luks", "key-slot=3"]), &[]);
+    assert_eq!(slot_args(&luks_format_of(&b)), ["--key-slot=3"]);
+    assert!(boot_key_adds(&b).is_empty());
+    // As before: no key-slot=, or one LUKS2 hasn't (a note says so).
+    for (opts, noted) in [(&["luks"][..], false), (&["luks", "key-slot=32"][..], true)] {
+        for k in [key, None] {
+            let b = built_from(&data_luks("", k, opts), &[]);
+            let all = every_command(&b);
+            assert!(!all.contains("key-slot"), "{opts:?} {k:?}: {all}");
+            assert_eq!(
+                b.notes.iter().any(|n| n.contains("key-slot=32")),
+                noted,
+                "{opts:?}: {:?}",
+                b.notes
+            );
+        }
+    }
+}
+
+/// The boot key step's test of one keyslot (`luks_key_test_slot`), run by
+/// sh with a `cryptsetup` that exits CODE: 0 runs "opens"; 1 (that keyslot
+/// is empty) and 2 (it holds another key) run "not"; anything else fails
+/// with that status, saying so.
+#[test]
+fn a_luks_key_test_of_one_keyslot_takes_an_empty_one_as_not_opening() {
+    let run = |code: u8| {
+        let script = luks_key_test_slot("/k", 0, "/dev/vdb3", "echo opens", "echo not");
+        assert!(script.contains("--key-slot=0 --key-file=/k /dev/vdb3"), "{script}");
+        let out = std::process::Command::new("sh")
+            .args(["-c", &format!("cryptsetup() {{ return {code}; }}; {script}")])
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    assert_eq!(run(0), (Some(0), "opens\n".into(), String::new()));
+    assert_eq!(run(1), (Some(0), "not\n".into(), String::new()));
+    assert_eq!(run(2), (Some(0), "not\n".into(), String::new()));
+    for code in [3, 5] {
+        let (st, out, err) = run(code);
+        assert_eq!((st, out.as_str()), (Some(i32::from(code)), ""), "{code}");
+        assert!(err.contains(&format!("on /dev/vdb3: exit {code}")), "{err}");
+    }
+}
+
+/// crypto-2's note is for a header with more keyslots than the key
+/// file's: not with one, nor when --key-file gives the passphrase (which
+/// keeps its keyslot), nor for a passphrase crypttab asks for.
+#[test]
+fn the_dropped_keyslot_note_is_only_where_one_is_dropped() {
+    let one = format!(r#", "keyslots": [{ARGON2_SLOT0}], "tokens": []"#);
+    let two = format!(
+        r#", "keyslots": [{ARGON2_SLOT0}, {}], "tokens": []"#,
+        ARGON2_SLOT0.replace(r#""id": "0""#, r#""id": "1""#)
+    );
+    let key = Some("/etc/keys/data.key");
+    let said = |b: &Built| b.notes.iter().any(|n| n.contains("only crypttab's key file"));
+    let b = built_from(&data_luks(&two, key, &["luks"]), &[]);
+    let n: Vec<&String> = b.notes.iter().filter(|n| n.contains("only crypttab's key file")).collect();
+    assert_eq!(n.len(), 1, "{:?}", b.notes);
+    assert!(
+        n[0].starts_with("data: the source's LUKS header had 2 keyslots")
+            && n[0].contains("/etc/keys/data.key")
+            && n[0].contains("--key-file data=FILE"),
+        "{}",
+        n[0]
+    );
+    assert!(!said(&built_from(&data_luks(&one, key, &["luks"]), &[])));
+    assert!(!said(&built_from(
+        &data_luks(&two, key, &["luks"]),
+        &["--key-file", "data=/root/pass"]
+    )));
+    assert!(!said(&built_from(&data_luks(&two, None, &["luks"]), &[])));
+}
+
+/// crypto-1's note names the container's crypttab line, and none is given
+/// for a container that was open (data_luks).  The close check's own
+/// test of it (`status::crypt_over`) agrees.
+#[test]
+fn a_closed_luks_container_note_names_its_crypttab_line() {
+    let base = swapped(&sample::bios_mbr(), BIOS_SWAP_FSTAB, "");
+    let closed = swapped(&base, BIOS_SWAP, &data_content(""));
+    let closed = swapped(
+        &closed,
+        r#""crypttab": null"#,
+        &data_crypttab("vda2", None, &["luks", "noauto"]),
+    );
+    let b = built_from(&closed, &[]);
+    let n: Vec<&String> = b.notes.iter().filter(|n| n.contains("was closed")).collect();
+    assert_eq!(n.len(), 1, "{:?}", b.notes);
+    assert!(
+        n[0].starts_with("vda2: it holds a LUKS container (crypttab's data) that was closed")
+            && n[0].contains("the restored crypttab's line data"),
+        "{}",
+        n[0]
+    );
+    let open = data_luks("", None, &["luks"]);
+    let b = built_from(&open, &[]);
+    assert!(!b.notes.iter().any(|n| n.contains("was closed")), "{:?}", b.notes);
+    let l = |j: &str| Layout::from_json(crate::json::parse(j).unwrap()).unwrap();
+    assert!(!crate::load::status::crypt_over(&l(&closed), "vda2", 0));
+    assert!(crate::load::status::crypt_over(&l(&open), "vda2", 0));
+}
+
 /// crypto-6: KDE Linux and GNOME OS with a second disk, a LUKS2 data
 /// container that crypttab opens with a key file.  It is made with a
 /// temporary key, which the boot stage wipes: the key file's keyslot must

@@ -908,6 +908,33 @@ in the image (`sd_mod` built in, `ahci.ko.xz`); after dracut -H only
 `ahci` is looked for in the initramfs. An image without `sd_mod` still
 stops on `sd`.
 
+### g3 run, second try (2026-12-15): installed, first boot dark; on hold
+
+With cd9202bc the bootstrap ran to `BKO-OPENMAMBA-INSTALL-OK` in 4 min
+(19:54 to 19:58 UTC): disk drivers `ahci btrfs dm_crypt sd_mod`, all in the
+initramfs or built in; NVRAM entry `openmamba` (`\EFI\openmamba\grubx64.efi`);
+sda1 EFI 300 MiB, sda2 LUKS1 476.6 GiB. Log: Bigfoot
+`~/backotter-work/openmamba-g3/bootstrap.log` (try 1's: `bootstrap-try1.log`).
+
+The first boot, twice (20:00 and 21:21 local): GRUB's passphrase prompt shows
+and takes the passphrase; then, as the kernel starts, the screen goes blank,
+the keyboard's light goes out and Caps Lock stops answering. Typing the
+passphrase blind at the second prompt brought nothing up: g3 never came onto
+the network ("No route to host" at 21:25). Read from the stick between the
+two boots (the volume opened read-only): the initramfs (`dracut -H`, 830
+modules) has `xhci-pci`, `xhci-hcd`, `usbhid`, `hid-generic`, `hid` and
+`i915`, and plymouth. g3's connectors read `disconnected`, EDID empty (as in
+CentOS's "The screen"). Not told apart: a dark screen with a keyboard the
+initramfs doesn't drive, or the kernel stopping early. Next, when taken up:
+one boot with `quiet splash` replaced by `plymouth.enable=0 nomodeset` at
+GRUB's menu (`e`), to see where it stops; then CentOS's `--keep-screen-on`
+if it is only the screen.
+
+**On hold (the user, 2026-12-15).** g3 released: no process of this branch
+holds its lock; its internal disk holds this openmamba install (the
+Obarun session's system on it was erased with the user's OK). g3 was left
+at the dark first boot; it needs a power-off by hand.
+
 ## Unverified (each is checked against the ISO or the rehearsal)
 
 Resolved by reading the ISO (2026-12-15):

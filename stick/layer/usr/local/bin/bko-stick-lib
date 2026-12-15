@@ -500,6 +500,10 @@ src_used_bytes() {
 
 # A service started while a tree was mounted has its own copy of the mounts,
 # in its own namespace, and that keeps the partitions busy after our umount.
+# The process a namespace is entered by may be a short-lived one (a udev
+# worker) gone before nsenter opens its namespace: the namespace counts as
+# done only if that process is still in it afterwards, else the next process
+# in it (udevd itself) does it again (bko-holt's close, 2026-12-15).
 release_src() { release_mnt "$SRC"; }
 release_mnt() {     # release_mnt DIR
     local me f p ns seen=
@@ -510,9 +514,9 @@ release_mnt() {     # release_mnt DIR
         p=${p%/mountinfo}
         ns=$(readlink "/proc/$p/ns/mnt") || continue
         [[ $ns != "$me" && " $seen " != *" $ns "* ]] || continue
-        seen+=" $ns"
         say "unmounting $1 in $ns (pid $p, $(cat "/proc/$p/comm"))"
         nsenter -t "$p" -m umount --recursive "$1" 2>&1 | tee -a "$LOG"
+        [[ $(readlink "/proc/$p/ns/mnt" 2>/dev/null) != "$ns" ]] || seen+=" $ns"
     done
 }
 

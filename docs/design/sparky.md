@@ -708,8 +708,10 @@ rewrites `EFI/ubuntu` with the same bytes. Records:
 not there (`ubuntu24-ffb-other`, its Debian stub given another UUID), the
 firmware starts Debian's GRUB, which stops at `grub>`; it does not go on to
 Ubuntu's entry. With Ubuntu's entry first the same disk boots. OLD would start
-Ubuntu there (not booted), its GRUB being in `EFI/debian`. Load only warns of it: whether
-to put this system's entry first then is the user's decision, open.
+Ubuntu there (not booted), its GRUB being in `EFI/debian`. Load warned of
+it; since 2026-12-15 (the user: "Yes, put it first") it puts this system's
+entry first then ("This system's entry first", under "Another system's boot
+entry" below). **That change's own comparison is not run yet.**
 
 ## Other repo changes Sparky support needs
 
@@ -1058,27 +1060,62 @@ to put this system's entry first then is the user's decision, open.
       (`peppermint_grub()`) and NixOS's and Guix's GRUB still go by
       `bootloader_id()`, which is unchanged.
 
-      **The cost, and a warning for it:** with D's entry first, D's loader
-      starts first on the restored machine. If D's system was mounted
-      nowhere on the source (the usual dual boot), its root is not in the
-      backup and load makes it empty: D's GRUB finds no `grub.cfg` and
-      should stop at its prompt, and the firmware does not go on to O's
-      entry, since a loader did start. Before this change Ubuntu's GRUB was
-      in D's place, and started. So the plan then has a second note,
-      "WARNING: EFI/debian's loader is the first in the source's boot order
-      that starts anything ...".
-      The first entry that starts something decides, and the loader named is
-      that one's, also when the fallback's entry leads to it. When it isn't
-      known what the first one starts, and D's menu is lost, the note says
-      that, without the WARNING. It says which filesystem is empty
-      (`menu_not_restored()`: the one that `EFI/debian/grub.cfg` searches for,
-      where the dump has it; for any other loader, every filesystem made empty
-      "may have been" it, a closed LUKS container too), and what to do (choose
-      O's entry and put it first, or make one). Inferred from how Debian's
-      GRUB works, not booted; `make-foreign-fallback.sh`'s case `other` cannot
-      show it, since its `EFI/debian/grub.cfg` leads to Ubuntu. **Open, for
-      the user:** whether load should then put O's entry first, or make one;
-      today it keeps the source's order.
+      **The cost:** with D's entry first, D's loader starts first on the
+      restored machine. If D's system was mounted nowhere on the source
+      (the usual dual boot), its root is not in the backup and load makes
+      it empty: D's GRUB finds no `grub.cfg` and stops at its prompt, and
+      the firmware does not go on to O's entry, since a loader did start
+      (booted on Chopin, `ubuntu24-ffb-other` with its Debian stub given
+      another UUID, 2026-12-14). Before this change Ubuntu's GRUB was in
+      D's place, and started. Load warned of it until 2026-12-15; now it
+      puts this system's entry first (next item).
+
+    - **This system's entry first (done 2026-12-15, the user's decision:
+      "Yes, put it first"; its comparison is not run yet).** In the
+      generic GRUB step on UEFI, of every distribution, whether or not an
+      entry was passed over above (Ubuntu started by its own entry from the
+      firmware's menu, Debian's still first in `BootOrder`, is the same
+      case), `put_own_first()` looks at the first entry in `BootOrder` that
+      starts anything (`loader_of()`, as above; an entry whose file isn't
+      there is skipped, as the firmware does). When that is another
+      system's loader whose menu or system is not in the backup
+      (`menu_not_restored()`: the filesystem `EFI/debian/grub.cfg` searches
+      for, where the dump has it, is made empty or not made at all; for any
+      other loader, a filesystem made empty "may have been" it), this
+      system's own entry is made first:
+      - the source's first entry that starts this system's loader
+        (`Loader::Own`: its directory, by one of its names, or the
+        fallback where load writes it), in `BootOrder`, else one outside
+        it, made again with its label and optional data;
+      - else a new one, for `EFI/<id>`'s loader (where GRUB is written):
+        its shim when the ESP has one there, else GRUB, on GRUB's ESP,
+        labelled `<id>`, as grub-install labels its own.
+      `efi_entries()` makes it last, so it is first; the source's others
+      are made again after it, in their order, D's included, and D's files
+      are left as restored. The step's comment in the plan says why. The
+      plan's note is no longer a WARNING but says what was done: "EFI/debian's
+      loader is the first in the source's boot order that starts anything,
+      by the entry for ..., and its menu was on ...: it can stop there with
+      nothing to start, and not go on to this system's, so this system's
+      entry for ... is made first, the source's others after it in their
+      order, EFI/debian's files left as they are". The passed-over note
+      then leaves out "no entry for EFI/<own>, and none is made".
+      With `--no-nvram` nothing is made: the note says what load would
+      make first and how (`efibootmgr --bootorder` for an entry the source
+      has, or the `efibootmgr --create --disk ... --part ... --label ...
+      --loader ...` that makes the new one, which goes first).
+      Nothing changes when the first entry's loader is this system's or
+      isn't known (the note above for a passed-over entry says that, as
+      before), when D's menu is restored, or while a disk that holds
+      something has no target (`loader_of()` is then None). With GRUB's
+      ESP no partition of the layout's disks (an md array), no new entry
+      can be made: the plan keeps the old WARNING and its advice. Not
+      covered by a test: that md case. The other loaders' arms
+      (systemd-boot, the store layouts, Peppermint, NixOS, Guix) keep the
+      source's order. **The comparison** (HoltTest1 with
+      `make-foreign-fallback.sh --case other` and its Debian stub given
+      another UUID, then a boot) **is not run yet.** No golden plan
+      changed: no corpus dump has another system's entry first.
 
       With `--removable` and a grub-install that isn't Debian's, the copy
       to the fallback path takes O's shim only if the ESP has one:
@@ -1096,11 +1133,19 @@ to put this system's entry first then is the user's decision, open.
       `a_passed_over_entry_and_a_fallback_left_as_restored` (one ESP and
       two), `a_passed_over_entry_with_a_disk_not_mapped`,
       `a_passed_over_entry_and_a_reformat_elsewhere`,
+      `own_entry_first_where_anothers_has_nothing_to_start` (this system's
+      entry first: started by its own entry, one outside `BootOrder`, a new
+      one for GRUB with no shim, `--no-nvram`, a restored menu and an
+      unknown first loader left alone),
       `removable_copies_what_the_own_directory_has`,
       `ubuntu_grub_fallback_when_the_entry_is_anothers`
       (`holt/src/load/commands/tests.rs`; the last pinned `EFI/debian`
       before), and the scenarios `tuxedo_started_from_another_systems_entry`
-      and `sparky_started_from_another_directory`. No golden plan changed.
+      and `sparky_started_from_another_directory`, and for this system's
+      entry first `tuxedo_first_where_debians_entry_has_nothing_to_start`
+      (`holt/src/scenarios/tuxedo.rs`: TUXEDO started by its own entry,
+      Debian's first, Debian's root on a disk not dumped). No golden plan
+      changed.
     - **Open, for the user (S4, not done):** with no boot entry, an Ubuntu
       derivative in `EFI/ubuntu` (Linux Mint: ID `linuxmint`,
       `GRUB_DISTRIBUTOR` by

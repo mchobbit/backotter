@@ -595,6 +595,11 @@ fn dir_has(files: &[Value], dir: &str, end: &str) -> bool {
     })
 }
 
+/// What to do when this system, its directory EFI/OWN, doesn't start.
+fn own_first_fix(own: &str) -> String {
+    format!("choose EFI/{own}'s entry in the firmware's boot menu and put it first (efibootmgr --bootorder), or make one (efibootmgr --create --loader)")
+}
+
 /// Whose loader a boot entry starts (`Builder::loader_of`).
 enum Loader<'a> {
     /// This system's.
@@ -784,6 +789,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         under: BTreeMap::new(),
         accepted: BTreeSet::new(),
         unmade: BTreeSet::new(),
+        own_first: None,
     };
     b.be_mounts = b.find_be_mounts();
     b.be_restored = b.find_restored_bes();
@@ -931,6 +937,10 @@ pub(crate) struct Builder<'a> {
     /// Those devices (source names), which nothing mounts
     /// (load/unrecognised.rs).
     pub(crate) unmade: BTreeSet<String>,
+    /// The boot entry `efi_entries` makes first, and why: this system's,
+    /// where the source's first one starts another system's loader that
+    /// has nothing to start (`put_own_first`).
+    pub(crate) own_first: Option<(Value, String)>,
 }
 
 /// Marks the steps OUT[FROM..] that nothing marked yet as made on DISKS
@@ -8363,6 +8373,12 @@ impl Builder<'_> {
                     && self.entry_bootloader_id().is_some()
                     && self.others_vendor_dir(&picked);
                 let id = if passed_over { owns[0].clone() } else { picked.clone() };
+                // For `put_own_first`: ID, where GRUB is written, first.
+                let first_owns: Vec<String> = if owns[0].eq_ignore_ascii_case(&id) {
+                    owns.clone()
+                } else {
+                    std::iter::once(id.clone()).chain(owns.iter().cloned()).collect()
+                };
                 let n = self.boot_names();
                 // Mageia's GRUB 2 (no shim; its grubx64.efi is grub2-install's
                 // own image, whose prefix names /boot's partition by number,
@@ -8450,12 +8466,14 @@ impl Builder<'_> {
                     && !self.opts.removable
                     && others.is_none()
                     && !copy;
+                let written = self.opts.removable
+                    || copy
+                    || (others.is_none() && self.grub_install_writes_fallback());
+                let first = self.put_own_first(&first_owns, written);
                 if passed_over {
-                    let written = self.opts.removable
-                        || copy
-                        || (others.is_none() && self.grub_install_writes_fallback());
                     self.note_entry_passed_over(&picked, written);
                 }
+                self.notes.extend(first);
                 // A booting fallback that is a copy of another directory's
                 // loader (no boot entry, GRUB's directory not the one it
                 // copies: the stale-directory cost, docs/design/sparky.md)
@@ -10346,7 +10364,10 @@ impl Builder<'_> {
         if others_esp.is_some() {
             note += ", whose loader is left as restored";
         }
-        if !order.iter().any(|e| efi_dir_of(&file(e)).is_some_and(|d| d.eq_ignore_ascii_case(own))) {
+        // (With an entry put first, `put_own_first`'s note says which.)
+        if self.own_first.is_none()
+            && !order.iter().any(|e| efi_dir_of(&file(e)).is_some_and(|d| d.eq_ignore_ascii_case(own)))
+        {
             let again = started.filter(|e| {
                 !self.opts.no_nvram
                     && !reformat_grub
@@ -10375,15 +10396,82 @@ impl Builder<'_> {
             note += &format!("; --reformat: EFI/{d}'s loader and menu were made for the old filesystem type, so if this system doesn't start from there, start EFI/{own}'s loader");
         }
 
-        let fix = format!("choose EFI/{own}'s entry in the firmware's boot menu and put it first (efibootmgr --bootorder), or make one (efibootmgr --create --loader)");
+        // (Another system's loader first is `put_own_first`'s.)
         let first = order.iter().find_map(|e| Some((file(e), loader(e)?)));
-        let warning = first.and_then(|(f, l)| match l {
-            Loader::Own => None,
-            Loader::Other(d, esp) => self.menu_not_restored(&d, esp).map(|why| format!("WARNING: EFI/{d}'s loader is the first in the source's boot order that starts anything, by the entry for {f}, and {why}: it can stop there with nothing to start, and not go on to this system's: {fix}")),
-            Loader::Unknown => self.menu_not_restored(other, others_esp?).map(|why| format!("the entry for {f} is the first in the source's boot order that starts anything, and what it starts isn't known; EFI/{other}'s loader may have nothing to start: {why}; if this system doesn't start, {fix}")),
+        let unknown = first.and_then(|(f, l)| match l {
+            Loader::Unknown => self.menu_not_restored(other, others_esp?).map(|why| format!("the entry for {f} is the first in the source's boot order that starts anything, and what it starts isn't known; EFI/{other}'s loader may have nothing to start: {why}; if this system doesn't start, {}", own_first_fix(own))),
+            _ => None,
         });
         self.notes.push(note);
-        self.notes.extend(warning);
+        self.notes.extend(unknown);
+    }
+
+    /// Where the first boot entry in the source's `BootOrder` that starts
+    /// anything (`loader_of`, OWNS and WRITTEN as there) starts another
+    /// system's loader whose menu or system isn't in the backup
+    /// (`menu_not_restored`), the restored machine stops there: Debian's
+    /// GRUB at its prompt, its root made empty, not going on to the next
+    /// entry (booted on Chopin, docs/design/sparky.md).  Then this system's
+    /// own entry is made first (user, 2026-12-15): the source's first one
+    /// that starts this system's loader, in `BootOrder` or not, else a new
+    /// one for EFI/OWNS[0]'s shim (GRUB with no shim there) on GRUB's ESP,
+    /// labelled OWNS[0], as grub-install labels it.  The source's others
+    /// are made again after it, in their order, the other system's files
+    /// left as they are (`efi_entries`).  The note that says so, returned;
+    /// with --no-nvram nothing is made, and it says what would be first and
+    /// how to make it so.  Nothing changes, and nothing is said, when the
+    /// first one's loader isn't known or is this system's, or a disk that
+    /// holds something has no target (`loader_of`).  With nowhere to make
+    /// a new entry (GRUB's ESP no partition of the layout's disks: an md
+    /// array), only a WARNING.
+    fn put_own_first(&mut self, owns: &[String], written: bool) -> Option<String> {
+        let own = &owns[0];
+        let entries = self.layout_entries();
+        let numbered = |n: &str| entries.iter().copied().find(|e| s(e, "number").as_deref() == Some(n));
+        let order: Vec<&Value> = self.boot_order().iter().filter_map(|n| numbered(n)).collect();
+        let file = |e: &Value| s(e, "file").unwrap_or_default();
+        let loader = |e: &Value| self.loader_of(e, owns, written);
+        let (by, other, why) = order.iter().find_map(|e| Some((file(e), loader(e)?))).and_then(|(by, l)| match l {
+            Loader::Other(d, esp) => Some((by, d.clone(), self.menu_not_restored(&d, esp)?)),
+            _ => None,
+        })?;
+        let head = format!("EFI/{other}'s loader is the first in the source's boot order that starts anything, by the entry for {by}, and {why}: it can stop there with nothing to start, and not go on to this system's");
+        let is_own = |e: &&Value| matches!(loader(e), Some(Loader::Own));
+        let mine = order.iter().copied().find(is_own).or_else(|| entries.iter().copied().find(is_own));
+        let (entry, what, how) = if let Some(e) = mine {
+            let what = format!("this system's entry for {} ({:?})", file(e), s(e, "description").unwrap_or_default());
+            (e.clone(), what, "put it first (efibootmgr --bootorder)".to_string())
+        } else {
+            let esps = self.layout.arr(&["boot", "esps"]);
+            let esp = self.grub_esp().parse().ok().and_then(|i: usize| esps.get(i));
+            let Some((part, disk, num)) = esp.and_then(|e| s(e, "device")).and_then(|dev| {
+                self.layout.disks.iter().find_map(|k| {
+                    let p = k.parts.iter().find(|p| p.name == dev)?;
+                    Some((dev.clone(), k.name.clone(), p.number))
+                })
+            }) else {
+                return Some(format!("WARNING: {head}: {}", own_first_fix(own)));
+            };
+            let names = self.boot_names();
+            let shim = dir_has(self.grub_esp_files(), own, &format!("/{}", names.shim));
+            let img = if shim { names.shim } else { names.grub };
+            let path = format!("\\EFI\\{own}\\{img}");
+            let str = |x: &str| Value::Str(x.to_string());
+            let made = Value::Obj(vec![
+                ("description".into(), str(own)),
+                ("file".into(), str(&path)),
+                ("partition".into(), Value::Obj(vec![("device".into(), str(&part))])),
+            ]);
+            let target = self.names.mapping.target_of(&disk).unwrap_or(&disk);
+            let how = format!("make one, which goes first (efibootmgr --create --disk /dev/{target} --part {num} --label {own} --loader {})", shell_quote(&path));
+            (made, format!("a new entry for EFI/{own}'s loader, {path}, labelled {own:?}"), how)
+        };
+        if self.opts.no_nvram {
+            return Some(format!("--no-nvram: no boot entry is made. With the source's: {head}; load would make {what} first, the source's others after it in their order: {how}"));
+        }
+        let note = format!("{head}, so {what} is made first, the source's others after it in their order, EFI/{other}'s files left as they are");
+        self.own_first = Some((entry, format!("{what}, first: {head}")));
+        Some(note)
     }
 
     /// Why EFI/OTHER's loader on ESP, another system's, may find no menu or
@@ -11185,6 +11273,15 @@ impl Builder<'_> {
                 picked.push(e);
             }
         }
+        // This system's entry first, where the source's first one starts
+        // another system's loader with nothing to start (`put_own_first`):
+        // made last, so it goes first.
+        let first = self.own_first.clone();
+        if let Some((e, _)) = &first {
+            let n = s(e, "number");
+            picked.retain(|p| n.is_none() || s(p, "number") != n);
+            picked.insert(0, e);
+        }
         let mut out = Vec::new();
         let proxmox_sd = self.proxmox_systemd_boot_esps();
         // The (disk, partition, loader)s NVRAM's old copies were deleted for
@@ -11267,10 +11364,16 @@ impl Builder<'_> {
                 }
                 None => {}
             }
-            out.push(Cmd {
+            let mut c = Cmd {
                 argv: a,
                 ..Cmd::default()
-            });
+            };
+            if let Some((f, why)) = &first {
+                if std::ptr::eq(e, f) {
+                    c = c.why(why.clone());
+                }
+            }
+            out.push(c);
         }
         out
     }

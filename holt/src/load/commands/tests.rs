@@ -5128,6 +5128,7 @@ fn leap16_uefi_grub_through_shim() {
         under: BTreeMap::new(),
         accepted: BTreeSet::new(),
         unmade: BTreeSet::new(),
+        own_first: None,
     };
     assert_eq!(b.bootloader_id(), "opensuse");
     assert_eq!(
@@ -6136,14 +6137,48 @@ fn stub_of(uuid: &str) -> Value {
     .unwrap()
 }
 
-/// What the warning tells the user to do.
-const FIX: &str = "choose EFI/ubuntu's entry in the firmware's boot menu and put it first (efibootmgr --bootorder), or make one (efibootmgr --create --loader)";
+/// What the plan says where EFI/D's loader, by the entry for F, is the
+/// first that starts anything and WHY its menu is lost (`put_own_first`):
+/// MINE, this system's entry, is made first, or with --no-nvram, HOW, said.
+fn put_first(d: &str, f: &str, why: &str, mine: &str, how: Option<&str>) -> String {
+    let head = format!("EFI/{d}'s loader is the first in the source's boot order that starts anything, by the entry for {f}, and {why}: it can stop there with nothing to start, and not go on to this system's");
+    match how {
+        None => format!("{head}, so {mine} is made first, the source's others after it in their order, EFI/{d}'s files left as they are"),
+        Some(how) => format!("--no-nvram: no boot entry is made. With the source's: {head}; load would make {mine} first, the source's others after it in their order: {how}"),
+    }
+}
+
+/// Ubuntu's own entry, 0006 in its dump, as `put_first` names it.
+const UBUNTUS: &str = "this system's entry for \\EFI\\ubuntu\\shimx64.efi (\"Ubuntu\")";
+
+/// A new entry for Ubuntu's shim on vda1 (vdb1 restored), as `put_first`
+/// names it.
+const NEW_UBUNTU: &str = "a new entry for EFI/ubuntu's loader, \\EFI\\ubuntu\\shimx64.efi, labelled \"ubuntu\"";
+
+/// The notes `put_first` makes, of B.
+fn put_first_notes(b: &Built) -> Vec<String> {
+    let mut n = notes_of(b, "EFI/");
+    n.retain(|n| n.contains(FIRST));
+    n.extend(notes_of(b, "--no-nvram: no boot entry is made. With the source's: "));
+    n
+}
+
+/// The loaders of BT's efibootmgr --create, in the order made (so the last
+/// is first).
+fn created(bt: &str) -> Vec<String> {
+    bt.lines()
+        .filter(|l| l.contains("efibootmgr --quiet --create"))
+        .filter_map(|l| l.split("--loader '").nth(1)?.split('\'').next().map(str::to_string))
+        .collect()
+}
 
 /// Another system's loader left first in the boot order, and what it
 /// starts not in the backup: its filesystem was mounted nowhere, so load
 /// makes it empty, and GRUB stops at its prompt where it once had Ubuntu's
-/// loader in its place.  The plan warns, by EFI/debian's grub.cfg where
-/// the dump has it, and names no way that leads there.
+/// loader in its place (booted on Chopin).  This system's entry is made
+/// first, a new one where the source has none (user, 2026-12-15); with
+/// --no-nvram the plan says so.  By EFI/debian's grub.cfg where the dump
+/// has it; no way that leads through Debian's menu is named.
 #[test]
 fn a_passed_over_entry_whose_system_is_not_in_the_backup() {
     let (own, boot) = ("\\EFI\\ubuntu\\shimx64.efi", "\\EFI\\BOOT\\BOOTX64.EFI");
@@ -6185,22 +6220,40 @@ fn a_passed_over_entry_whose_system_is_not_in_the_backup() {
         // The fallback is this system's, its entry before Debian's.
         (boot, &["0006", "0007"], Some(other), Some("ext4"), &["--removable"], None),
     ];
+    let deb = "\\EFI\\debian\\shimx64.efi";
     for (file, order, stub, empty, extra, want) in cases {
         let b = built_from(&dump(file, order, stub, empty), extra);
         let what = format!("{file} {order:?} {stub:?} {empty:?} {extra:?}");
         assert!(b.problems.is_empty(), "{what}: {:?}", b.problems);
         assert_eq!(id_written(&b), "ubuntu");
-        let want: Vec<String> = want
-            .iter()
-            .map(|why| format!("WARNING: EFI/debian's loader is the first in the source's boot order that starts anything, by the entry for \\EFI\\debian\\shimx64.efi, and {why}: it can stop there with nothing to start, and not go on to this system's: {FIX}"))
-            .collect();
-        assert_eq!(notes_of(&b, "WARNING"), want, "{what}");
-        // Debian's menu is no way to start it then.
+        let (mine, how) = if file == own {
+            (UBUNTUS, "put it first (efibootmgr --bootorder)")
+        } else {
+            (NEW_UBUNTU, "make one, which goes first (efibootmgr --create --disk /dev/vdb --part 1 --label ubuntu --loader '\\EFI\\ubuntu\\shimx64.efi')")
+        };
+        let how = (extra == no).then_some(how);
+        let want: Vec<String> = want.iter().map(|why| put_first("debian", deb, why, mine, how)).collect();
+        assert_eq!(put_first_notes(&b), want, "{what}");
+        assert!(notes_of(&b, "WARNING").is_empty(), "{what}: {:?}", b.notes);
+        // Debian's menu is no way to start it then; the entry made first
+        // is, so no other way is asked for.
         let n = notes_of(&b, "GRUB is written to").join("\n");
         assert!(n.contains(PASSED_OVER) && !n.contains("as the source did"), "{n}");
-        // The entries are made again in the source's order all the same.
+        assert_eq!(n.contains("and none is made"), (want.is_empty() || how.is_some()) && file == boot, "{what}: {n}");
+        // The source's entries are made again in their order all the same,
+        // after this system's.
         let bt = text(b.stage(Stage::Boot));
-        assert_eq!(bt.matches("efibootmgr --quiet --create").count(), if extra == no { 0 } else { 2 }, "{bt}");
+        let made = match (extra == no, &want[..], file == own) {
+            (true, ..) => vec![],
+            (false, [], _) if order == first => vec![own, deb],
+            (false, [], _) => vec![deb, file],
+            (false, [_], true) => vec![deb, own],
+            (false, [_], false) => vec![file, deb, own],
+            _ => unreachable!(),
+        };
+        assert_eq!(created(&bt), made, "{what}: {bt}");
+        // The other system's files are left as they are.
+        assert!(!bt.lines().any(|l| !l.starts_with('#') && l.contains("EFI/debian")), "{bt}");
     }
 }
 
@@ -6208,9 +6261,10 @@ fn a_passed_over_entry_whose_system_is_not_in_the_backup() {
 /// leaves it as restored: whose it is says the file list of the ESP its
 /// entry is on (`loader_of`), here GRUB's, vda1, or a second one, vda4.
 /// The first entry that starts something decides: another system's loader
-/// whose menu is gone, by its directory or as the fallback, is warned of by
-/// its own name; this system's isn't; of one that nothing in the dump
-/// tells, only that is said.  "As the source did" is said of no such one.
+/// whose menu is gone, by its directory or as the fallback, is named, and
+/// this system's entry made first (`put_own_first`); this system's isn't;
+/// of one that nothing in the dump tells, only that is said, and the order
+/// is the source's.  "As the source did" is said of no such one.
 #[test]
 fn a_passed_over_entry_and_a_fallback_left_as_restored() {
     const GONE: &str = "bc000000-0000-4000-8000-0000000000d4";
@@ -6218,7 +6272,8 @@ fn a_passed_over_entry_and_a_fallback_left_as_restored() {
     #[derive(Clone, Copy, PartialEq)]
     enum Says {
         Nothing,
-        /// A WARNING that names this directory's loader.
+        /// That this directory's loader is first, and this system's entry
+        /// is put before it.
         Warns(&'static str),
         /// That what it starts isn't known.
         Unknown,
@@ -6346,19 +6401,25 @@ fn a_passed_over_entry_and_a_fallback_left_as_restored() {
         } else {
             String::new()
         };
+        // (Unless this system's entry is made first.)
+        let put = matches!(says, Warns(_)) && extra != no;
         assert_eq!(
             n.contains(&format!("and none is made: {}to start it from EFI/ubuntu, make one", starts(&ways))),
-            !order.contains(&"ubu1"),
+            !order.contains(&"ubu1") && !put,
             "{what}: {n}"
         );
-        let first = notes_of(&b, "WARNING: ");
+        assert!(notes_of(&b, "WARNING").is_empty(), "{what}: {:?}", b.notes);
+        let first = put_first_notes(&b);
         let unknown: Vec<&String> =
             b.notes.iter().filter(|n| n.contains("what it starts isn't known")).collect();
         match says {
             Nothing => assert!(first.is_empty() && unknown.is_empty(), "{what}: {first:?} {unknown:?}"),
             Warns(d) => {
                 assert!(unknown.is_empty() && first.len() == 1, "{what}: {first:?} {unknown:?}");
-                assert!(first[0].starts_with(&format!("WARNING: EFI/{d}'s loader is the first in the source's boot order that starts anything, by the entry for ")), "{what}: {first:?}");
+                let head = format!("EFI/{d}'s loader is the first in the source's boot order that starts anything, by the entry for ");
+                let no_nvram = "--no-nvram: no boot entry is made. With the source's: ";
+                let start = if put { head } else { format!("{no_nvram}{head}") };
+                assert!(first[0].starts_with(&start), "{what}: {first:?}");
             }
             Unknown => {
                 assert!(first.is_empty() && unknown.len() == 1, "{what}: {first:?} {unknown:?}");
@@ -6368,6 +6429,13 @@ fn a_passed_over_entry_and_a_fallback_left_as_restored() {
         // Left as restored (--reformat compares the two first).
         let bt = text(b.stage(Stage::Boot));
         assert!(!bt.contains("\ncp "), "{bt}");
+        // Made last, so first: this system's own entry, where it is put.
+        let last = created(&bt).pop();
+        let own = last.as_deref().is_some_and(|l| l.contains("ubuntu") || l.contains("BOOT"));
+        assert!(!put || own, "{what}: {bt}");
+        if put && !order.iter().any(|e| ["ubu1", "fb1", "fb4"].contains(e)) {
+            assert!(bt.contains("--label ubuntu --loader '\\EFI\\ubuntu\\shimx64.efi'"), "{what}: {bt}");
+        }
     }
 }
 
@@ -6469,7 +6537,13 @@ fn a_passed_over_entry_with_a_disk_not_mapped() {
         let n = b.notes.join("\n");
         assert_eq!(notes_of(&b, "GRUB is written to").len(), 1, "{what}: {n}");
         assert_eq!(n.contains(FIRST), says, "{what}: {n}");
-        assert_eq!(n.contains("WARNING: EFI/debian"), says && !what.contains("unknown"), "{what}: {n}");
+        // This system's entry made first, or no change.
+        let put = says && !what.contains("unknown");
+        assert_eq!(n.contains("EFI/debian's loader is the first"), put, "{what}: {n}");
+        assert!(!n.contains("WARNING"), "{what}: {n}");
+        let bt = text(b.stage(Stage::Boot));
+        let ubuntus = "\\EFI\\ubuntu\\shimx64.efi".to_string();
+        assert_eq!(created(&bt).last() == Some(&ubuntus), put, "{what}: {bt}");
         // Nor that Debian's menu starts this system.
         assert!(pairs.len() == 2 || !n.contains("as the source did"), "{what}: {n}");
     }
@@ -6500,6 +6574,82 @@ fn a_passed_over_entry_and_a_reformat_elsewhere() {
         assert_eq!(n.contains("this system starts as the source did, by its entry for "), did, "{what}: {n}");
         // (GRUB's own filesystem keeps its type.)
         assert!(!n.contains("--reformat"), "{what}: {n}");
+    }
+}
+
+/// Not only where an entry is passed over (user, 2026-12-15): Ubuntu
+/// started by its own entry from the firmware's menu, Debian's first in
+/// `BootOrder` and Debian's root made empty, gets its entry made first,
+/// also one outside `BootOrder`; with no entry of its own, a new one for
+/// its shim, or for its GRUB where EFI/ubuntu has no shim.  Not where
+/// Debian's menu is restored, nor where what the first entry starts isn't
+/// known.  With --no-nvram only said.
+#[test]
+fn own_entry_first_where_anothers_has_nothing_to_start() {
+    const OTHER: &str = "bc000000-0000-4000-8000-0000000000d4";
+    const ROOT: &str = "bc000000-0000-4000-8000-000000000004";
+    let (own, deb, boot) = (
+        "\\EFI\\ubuntu\\shimx64.efi",
+        "\\EFI\\debian\\shimx64.efi",
+        "\\EFI\\BOOT\\BOOTX64.EFI",
+    );
+    let grub = "\\EFI\\ubuntu\\grubx64.efi";
+    let debians = r#", "same_as": "EFI/debian/shimx64.efi""#;
+    let why = "its menu was on vda3 (ext4), made empty: not mounted when the dump was made, so not in the backup";
+    let new_grub = format!("a new entry for EFI/ubuntu's loader, {grub}, labelled \"ubuntu\"");
+    let bootorder = "put it first (efibootmgr --bootorder)";
+    // BootCurrent; entry 0006's file; BootOrder; what EFI/debian/grub.cfg
+    // searches for; whether EFI/ubuntu has a shim;
+    // load's options; the note; the loaders made, in order.
+    #[rustfmt::skip]
+    let cases: Vec<(&str, &str, &[&str], &str, bool, &[&str], Option<String>, Vec<&str>)> = vec![
+        ("0006", own, &["0007", "0006"], OTHER, true, &[], Some(put_first("debian", deb, why, UBUNTUS, None)), vec![deb, own]),
+        ("0006", own, &["0007", "0006"], OTHER, true, &["--no-nvram"], Some(put_first("debian", deb, why, UBUNTUS, Some(bootorder))), vec![]),
+        // Outside BootOrder: made again, first.
+        ("0006", own, &["0007"], OTHER, true, &[], Some(put_first("debian", deb, why, UBUNTUS, None)), vec![deb, own]),
+        // No entry of its own: a new one, for GRUB with no shim there.
+        ("0007", boot, &["0007", "0006"], OTHER, false, &[], Some(put_first("debian", deb, why, &new_grub, None)), vec![boot, deb, grub]),
+        // Debian's menu is on this system's root, restored.
+        ("0006", own, &["0007", "0006"], ROOT, true, &[], None, vec![own, deb]),
+        // The first one's loader isn't known (the fallback, a copy of
+        // nothing, which Ubuntu's 2.06 leaves): the source's order.
+        ("0006", own, &["0008", "0007", "0006"], OTHER, true, &[], None, vec![own, deb, boot]),
+    ];
+    for (current, file, order, stub, shim, extra, want, made) in cases {
+        let what = format!("{current} {file} {order:?} {stub} {shim} {extra:?}");
+        let mut v = from_debian(file, order, debians);
+        let unknown = order.contains(&"0008");
+        let fb = if unknown { "" } else { debians };
+        let mut files = esp_of(&["debian", "ubuntu"], fb);
+        if unknown {
+            let mut e = at_mut(&mut v, &["boot", "efi", "entries", "7"]).clone();
+            *at_mut(&mut e, &["number"]) = Value::Str("0008".into());
+            *at_mut(&mut e, &["file"]) = Value::Str(boot.into());
+            match at_mut(&mut v, &["boot", "efi", "entries"]) {
+                Value::Arr(a) => a.push(e),
+                _ => panic!(),
+            }
+        }
+        if !shim {
+            files = files.replace(r#", {"path": "EFI/ubuntu/shimx64.efi"}"#, "");
+        }
+        *at_mut(&mut v, &["boot", "esps", "0", "contents", "files"]) = crate::json::parse(&files).unwrap();
+        *at_mut(&mut v, &["boot", "efi", "boot_current"]) = Value::Str(current.into());
+        add_unmounted(&mut v, 3, HALF, "ext4", OTHER);
+        *at_mut(&mut v, &["boot", "esps", "0", "contents", "debian_grub_stub"]) = stub_of(stub);
+        let j = v.compact();
+        let j = if unknown { j.replace("2.12-1ubuntu7.3", "2.06-2ubuntu7.2") } else { j };
+        let b = built_from(&j, extra);
+        assert!(b.problems.is_empty(), "{what}: {:?}", b.problems);
+        assert_eq!(id_written(&b), "ubuntu", "{what}");
+        assert_eq!(put_first_notes(&b), Vec::from_iter(want), "{what}");
+        assert!(notes_of(&b, "WARNING").is_empty(), "{what}: {:?}", b.notes);
+        // Passed over only when started by Debian's entry.
+        let over = notes_of(&b, "GRUB is written to");
+        assert_eq!(over.len(), usize::from(current == "0007"), "{what}: {over:?}");
+        let bt = text(b.stage(Stage::Boot));
+        assert_eq!(created(&bt), made, "{what}: {bt}");
+        assert!(!bt.lines().any(|l| !l.starts_with('#') && l.contains("EFI/debian")), "{bt}");
     }
 }
 
@@ -7536,6 +7686,7 @@ fn zfs_create_time_properties() {
         under: BTreeMap::new(),
         accepted: BTreeSet::new(),
         unmade: BTreeSet::new(),
+        own_first: None,
     };
     let props = b.ds_props(&ds, false);
     assert!(
@@ -8294,6 +8445,7 @@ fn vg_text() {
             under: BTreeMap::new(),
             accepted: BTreeSet::new(),
             unmade: BTreeSet::new(),
+            own_first: None,
         };
         let mut out = vec![];
         b.vg(vg, &mut out);

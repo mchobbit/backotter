@@ -463,6 +463,99 @@ fn tuxedo_fallback_of_another_system() {
     }
 }
 
+/// Another system's shim and GRUB in EFI/DIR on the ESP, its boot entry
+/// first in `BootOrder`, and TUXEDO OS started from its GRUB menu
+/// (`BootCurrent` is that entry).  Debian's: GRUB goes to EFI/tuxedo, the
+/// other's loader is left as restored, the plan says so, and both entries
+/// are made again, the other's first (user, 2026-12-14;
+/// docs/design/sparky.md).  Ubuntu's, TUXEDO's parent: a derivative's own
+/// directory can be that one, so GRUB goes where the entry says, as ever.
+#[test]
+fn tuxedo_started_from_another_systems_entry() {
+    use crate::efi::GLOBAL;
+    let var = |n: &str| format!("/sys/firmware/efi/efivars/{n}-{GLOBAL}");
+    for (dir, want) in [("debian", "tuxedo"), ("ubuntu", "ubuntu")] {
+        let t = tuxedo(Kind::Stock);
+        let file = format!("\\EFI\\{dir}\\shimx64.efi");
+        let entry = efi_load_option(dir, 2, 34816, 71680, ESP_PART, &file);
+        t.file(&var("Boot0004"), entry)
+            .file(&var("BootOrder"), [7u8, 0, 0, 0, 4, 0, 2, 0, 3, 0])
+            .file(&var("BootCurrent"), [6u8, 0, 0, 0, 4, 0])
+            .file(&format!("/boot/efi/EFI/{dir}/shimx64.efi"), vec![7u8; 300])
+            .file(&format!("/boot/efi/EFI/{dir}/grubx64.efi"), vec![8u8; 400]);
+        let b = plan_of(&run(&t, true, FakeRunner::default()), &[]).unwrap();
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let bt = text(&b, Stage::Boot);
+        // Plain grub-install: the fallback is a copy of EFI/tuxedo's shim.
+        let install = INSTALL.replace("=tuxedo", &format!("={want}"));
+        assert!(bt.contains(&format!("\n{install}\n")), "{bt}");
+        assert_eq!(bt.matches("--bootloader-id=").count(), 1, "{bt}");
+        assert!(!bt.contains(&format!("EFI/{dir}")), "{bt}");
+        let at = |l: &str| bt.find(&format!("--loader '{l}'\n")).expect(&bt);
+        assert!(at("\\EFI\\tuxedo\\shimx64.efi") < at(&file), "{bt}");
+        let n = b.notes.join("\n");
+        assert_eq!(
+            n.contains("GRUB is written to EFI/tuxedo, this system's own directory: the boot entry that started the source names EFI/debian, another system's, whose loader is left as restored"),
+            want == "tuxedo",
+            "{n}"
+        );
+        assert!(!n.contains("boot order"), "{n}");
+    }
+}
+
+/// TUXEDO OS started by its own entry from the firmware's boot menu, with
+/// Debian's entry first in `BootOrder` and Debian's root on a disk that
+/// isn't the source's (its EFI/debian/grub.cfg searches for a filesystem
+/// load doesn't make): Debian's GRUB would stop at its prompt on the
+/// restored machine, so TUXEDO's entry is made first, Debian's after it,
+/// its files left as they are (user, 2026-12-15; docs/design/sparky.md).
+/// With --no-nvram the plan says so.  With Debian's grub.cfg not read
+/// (no menu to lose that the dump shows), the source's order.
+#[test]
+fn tuxedo_first_where_debians_entry_has_nothing_to_start() {
+    use crate::efi::GLOBAL;
+    const GONE: &str = "d1a0d1a0-0000-4000-8000-00000000dead";
+    let var = |n: &str| format!("/sys/firmware/efi/efivars/{n}-{GLOBAL}");
+    let (deb, own) = ("\\EFI\\debian\\shimx64.efi", "\\EFI\\tuxedo\\shimx64.efi");
+    for (cfg, extra) in [(true, &[][..]), (true, &["--no-nvram"]), (false, &[])] {
+        let t = tuxedo(Kind::Stock);
+        let entry = efi_load_option("debian", 2, 34816, 71680, ESP_PART, deb);
+        t.file(&var("Boot0004"), entry)
+            .file(&var("BootOrder"), [7u8, 0, 0, 0, 4, 0, 2, 0, 3, 0])
+            .file("/boot/efi/EFI/debian/shimx64.efi", vec![7u8; 300])
+            .file("/boot/efi/EFI/debian/grubx64.efi", vec![8u8; 400]);
+        if cfg {
+            t.file(
+                "/boot/efi/EFI/debian/grub.cfg",
+                format!("search.fs_uuid {GONE} root hd0,gpt2\nset prefix=($root)'/boot/grub'\nconfigfile $prefix/grub.cfg\n").into_bytes(),
+            );
+        }
+        let b = plan_of(&run(&t, true, FakeRunner::default()), extra).unwrap();
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let bt = text(&b, Stage::Boot);
+        // GRUB to TUXEDO's own directory, as ever; Debian's untouched.
+        assert!(bt.contains(&format!("\n{INSTALL}\n")), "{bt}");
+        assert!(!bt.lines().any(|l| !l.starts_with('#') && l.contains("EFI/debian")), "{bt}");
+        let n = b.notes.join("\n");
+        assert!(!n.contains("GRUB is written to") && !n.contains("WARNING"), "{n}");
+        let head = format!("EFI/debian's loader is the first in the source's boot order that starts anything, by the entry for {deb}, and its menu is on the filesystem {GONE}, which load doesn't make: it can stop there with nothing to start, and not go on to this system's");
+        let mine = format!("this system's entry for {own} (\"TUXEDO OS\")");
+        let at = |l: &str| bt.find(&format!("--loader '{l}'\n"));
+        if !cfg {
+            assert!(!n.contains("EFI/debian's loader"), "{n}");
+            assert!(at(own).expect(&bt) < at(deb).expect(&bt), "{bt}");
+        } else if extra.is_empty() {
+            assert!(n.contains(&format!("{head}, so {mine} is made first, the source's others after it in their order, EFI/debian's files left as they are")), "{n}");
+            // Made last, so first in the restored BootOrder.
+            assert!(at(deb).expect(&bt) < at(own).expect(&bt), "{bt}");
+            assert!(bt.contains(&format!("# {mine}, first: {head}\n")), "{bt}");
+        } else {
+            assert!(n.contains(&format!("--no-nvram: no boot entry is made. With the source's: {head}; load would make {mine} first, the source's others after it in their order: put it first (efibootmgr --bootorder)")), "{n}");
+            assert!(!bt.contains("efibootmgr"), "{bt}");
+        }
+    }
+}
+
 /// Refused: a TUXEDO OS that isn't 24.04 (22.04's TUXEDO OS 2/3, a 26.04),
 /// at dump and at load, and another system calling itself Ubuntu-like.
 #[test]

@@ -527,3 +527,48 @@ fn sparky_no_nvram_debian_only() {
         "{bt}"
     );
 }
+
+/// Started by a boot entry for another directory, with EFI/sparky there.
+/// Ubuntu's: GRUB goes to EFI/sparky, with its fallback, not over Ubuntu's
+/// loader, and with no entry for EFI/sparky the plan says what starts it.
+/// EFI/debian: securebootfix's copy of EFI/sparky, or a real Debian's,
+/// Sparky's parent, which the dump doesn't tell apart: GRUB goes there, as
+/// the entry says and as ever, so what started the source is renewed.
+#[test]
+fn sparky_started_from_another_directory() {
+    for (dir, want) in [("ubuntu", "sparky"), ("debian", "debian")] {
+        let t = tree(true);
+        t.file(
+            &format!("/sys/firmware/efi/efivars/Boot0001-{}", crate::efi::GLOBAL),
+            efi_load_option(
+                dir,
+                1,
+                ESP_START,
+                ESP_SECTORS,
+                ESP_PARTUUID,
+                &format!("\\EFI\\{dir}\\shimx64.efi"),
+            ),
+        );
+        if dir == "ubuntu" {
+            t.file("/boot/efi/EFI/ubuntu/shimx64.efi", vec![5u8; 300])
+                .file("/boot/efi/EFI/ubuntu/grubx64.efi", vec![6u8; 400]);
+        }
+        let b = plan(&run(&t, true, FakeRunner::default()), &[]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let bt = plan_text_of(b.stage(Stage::Boot));
+        assert!(
+            bt.contains(&INSTALL.replace("=Sparky", &format!("={want}")))
+                && bt.contains(&format!("cp /mnt/bko-target/boot/efi/EFI/{want}/grubx64.efi /mnt/bko-target/boot/efi/EFI/BOOT/BOOTX64.EFI\n"))
+                && bt.contains(&format!("--label {dir} --loader '\\EFI\\{dir}\\shimx64.efi'\n"))
+                && !bt.contains("EFI/ubuntu"),
+            "{bt}"
+        );
+        assert_eq!(bt.matches("--bootloader-id=").count(), 1, "{bt}");
+        let n = b.notes.join("\n");
+        assert_eq!(
+            n.contains("names EFI/ubuntu, another system's, whose loader is left as restored; the source's boot order has no entry for EFI/sparky, and none is made: this system starts as the source did, by its entry for \\EFI\\ubuntu\\shimx64.efi, made again, or by the fallback EFI/BOOT/BOOTX64.EFI, written with this system's loader; to start it from EFI/sparky, make one "),
+            dir == "ubuntu",
+            "{n}"
+        );
+    }
+}

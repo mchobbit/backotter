@@ -1101,13 +1101,7 @@ impl Builder<'_> {
         if cache.is_none_or(Value::is_null) || self.pools.is_empty() {
             return None;
         }
-        let named: Vec<String> = self
-            .pools
-            .iter()
-            .filter(|p| cache.and_then(|c| c.get(p.as_str())).is_some())
-            .cloned()
-            .collect();
-        let pools = if named.is_empty() { self.pools.clone() } else { named };
+        let pools = cache_pools(&self.pools, &self.names.mapping.pool_names, cache);
         let t = &self.opts.target;
         let qt = q(t);
         let ps = pools.iter().map(|p| q(p)).collect::<Vec<_>>().join(" ");
@@ -1337,6 +1331,35 @@ impl Builder<'_> {
         let _ = mps;
         out.extend(self.closers.iter().rev().cloned());
         out
+    }
+}
+
+/// The pools whose cachefile `cache_rewrite` sets: those of the made pools
+/// (`made`, each by its name here, as zpool knows it now) the source's
+/// zpool.cache named, or all made when it named none.  The cache's names
+/// are the source's: a pool renamed here (`pool_names`, a pool of its name
+/// imported on the rescuer) is looked up by its source name, or it would
+/// drop out of the cache whenever some other pool is in it.
+fn cache_pools(
+    made: &[String],
+    pool_names: &[(String, String)],
+    cache: Option<&Value>,
+) -> Vec<String> {
+    let named: Vec<String> = made
+        .iter()
+        .filter(|h| {
+            let src = pool_names
+                .iter()
+                .find(|(_, here)| here == *h)
+                .map_or(h.as_str(), |(s, _)| s.as_str());
+            cache.and_then(|c| c.get(src)).is_some()
+        })
+        .cloned()
+        .collect();
+    if named.is_empty() {
+        made.to_vec()
+    } else {
+        named
     }
 }
 
@@ -2686,5 +2709,35 @@ mod tests {
             let raw: Vec<&str> = bad.split_whitespace().collect();
             assert!(!valid_newfs_words(&raw), "{bad}");
         }
+    }
+
+    /// The source's zpool.cache names pools by their source names; a pool
+    /// renamed here (tank as tank_bko) is still one it named.
+    #[test]
+    fn cache_pools_maps_renamed_pools_back() {
+        let v = |x: &[&str]| x.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let cache = crate::json::parse(r#"{"zroot":{},"tank":{}}"#).unwrap();
+        let renamed = vec![("tank".to_string(), "tank_bko".to_string())];
+        assert_eq!(
+            cache_pools(&v(&["zroot", "tank_bko"]), &renamed, Some(&cache)),
+            v(&["zroot", "tank_bko"])
+        );
+        // A pool the cache didn't name stays out of it, renamed or not.
+        let only = crate::json::parse(r#"{"zroot":{}}"#).unwrap();
+        assert_eq!(
+            cache_pools(&v(&["zroot", "tank_bko"]), &renamed, Some(&only)),
+            v(&["zroot"])
+        );
+        let zr = vec![("zroot".to_string(), "zroot_bko".to_string())];
+        assert_eq!(
+            cache_pools(&v(&["zroot_bko", "tank"]), &zr, Some(&only)),
+            v(&["zroot_bko"])
+        );
+        // A cache naming none of them: all of them.
+        let none = crate::json::parse(r#"{"other":{}}"#).unwrap();
+        assert_eq!(
+            cache_pools(&v(&["zroot", "tank_bko"]), &renamed, Some(&none)),
+            v(&["zroot", "tank_bko"])
+        );
     }
 }

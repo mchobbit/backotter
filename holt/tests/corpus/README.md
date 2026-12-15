@@ -860,12 +860,13 @@ ESP at /boot/efi, an ext4 /boot, and a LUKS2 volume holding LVM with Roota
 at / and _dde_data at /persistent, both ext4; docs/design/deepin.md) was
 added on 2026-12-15 from its first HoltTest2 PASS, `t2h-20261215T0027-33f7`
 on cinqcent, dumped by bko-holt 0.2.6 with the source's LUKS2 header kept,
-the image the same as the run recorded (generation `-`).  It is the first
-dump whose binary data held a disk serial: OVMF's NVMe boot entry
+the image the same as the run recorded (generation `-`).  Like steamos3's
+(step 3 below), its binary data held a disk serial: OVMF's NVMe boot entry
 (`boot.efi.entries[1]`, "UEFI QEMU NVMe Ctrl SERIAL 1") carries it in the
-UTF-16 description inside `load_option_hex`, which redact.rs now replaces
-with a stand-in of the same length (9897f63a), while the parsed description
-takes the usual `SERIAL1`.  Its golden plan puts the source's LUKS2 header
+UTF-16 description inside `load_option_hex`.  It is the first dump whose
+serial redact.rs replaces there itself, with a stand-in of the same length
+(9897f63a), where steamos3's was left to corpus_build's step 3; the parsed
+description takes the usual `SERIAL1`.  Its golden plan puts the source's LUKS2 header
 back with `luksHeaderRestore` (no luksFormat), restores the VG with
 `vgcfgrestore`, restores /boot, the ESP, the deployments and their layers
 verbatim, and makes the `deepin` NVRAM entry for `\EFI\deepin\shimx64.efi`:

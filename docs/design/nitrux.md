@@ -1541,3 +1541,7 @@ with that binary from the `nitrux-wt` copy, `HT_PORT=2698`.
   count, so this run shows the numbers and counts are kept, not that the
   elimination picks slot 1 over slot 0 (the unit and scenario tests do).
   Records: `czerny:/bkoscratch/holttest1d/dh1/debian13-hostile/`.
+
+**Restore output approved by the user, 2026-12-15** ("Approve"), on nx2's
+and dh1's fsmeta/judge comparison, with the key-file keyslot cost and
+slot-number fix (2c1d0ad5, 47e2c3c4). Gate item 4 met.

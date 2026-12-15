@@ -6141,11 +6141,16 @@ fn stub_of(uuid: &str) -> Value {
 /// first that starts anything and WHY its menu is lost (`put_own_first`):
 /// MINE, this system's entry, is made first, or with --no-nvram, HOW, said.
 fn put_first(d: &str, f: &str, why: &str, mine: &str, how: Option<&str>) -> String {
-    let head = format!("EFI/{d}'s loader is the first in the source's boot order that starts anything, by the entry for {f}, and {why}: it can stop there with nothing to start, and not go on to this system's");
+    let head = first_head(d, f, why);
     match how {
         None => format!("{head}, so {mine} is made first, the source's others after it in their order, EFI/{d}'s files left as they are"),
         Some(how) => format!("--no-nvram: no boot entry is made. With the source's: {head}; load would make {mine} first, the source's others after it in their order: {how}"),
     }
+}
+
+/// What `put_first` and the WARNING of a "may" say first.
+fn first_head(d: &str, f: &str, why: &str) -> String {
+    format!("EFI/{d}'s loader is the first in the source's boot order that starts anything, by the entry for {f}, and {why}: it can stop there with nothing to start, and not go on to this system's")
 }
 
 /// Ubuntu's own entry, 0006 in its dump, as `put_first` names it.
@@ -6178,7 +6183,9 @@ fn created(bt: &str) -> Vec<String> {
 /// loader in its place (booted on Chopin).  This system's entry is made
 /// first, a new one where the source has none (user, 2026-12-15); with
 /// --no-nvram the plan says so.  By EFI/debian's grub.cfg where the dump
-/// has it; no way that leads through Debian's menu is named.
+/// has it; no way that leads through Debian's menu is named.  With no such
+/// grub.cfg a filesystem made empty only "may" be its: the source's order,
+/// and a WARNING says what to do, as before 2026-12-15.
 #[test]
 fn a_passed_over_entry_whose_system_is_not_in_the_backup() {
     let (own, boot) = ("\\EFI\\ubuntu\\shimx64.efi", "\\EFI\\BOOT\\BOOTX64.EFI");
@@ -6232,9 +6239,11 @@ fn a_passed_over_entry_whose_system_is_not_in_the_backup() {
             (NEW_UBUNTU, "make one, which goes first (efibootmgr --create --disk /dev/vdb --part 1 --label ubuntu --loader '\\EFI\\ubuntu\\shimx64.efi')")
         };
         let how = (extra == no).then_some(how);
-        let want: Vec<String> = want.iter().map(|why| put_first("debian", deb, why, mine, how)).collect();
+        let may = stub.is_none();
+        let warn: Vec<String> = want.iter().filter(|_| may).map(|why| format!("WARNING: {}: {}", first_head("debian", deb, why), own_first_fix("ubuntu"))).collect();
+        let want: Vec<String> = want.iter().filter(|_| !may).map(|why| put_first("debian", deb, why, mine, how)).collect();
         assert_eq!(put_first_notes(&b), want, "{what}");
-        assert!(notes_of(&b, "WARNING").is_empty(), "{what}: {:?}", b.notes);
+        assert_eq!(notes_of(&b, "WARNING"), warn, "{what}: {:?}", b.notes);
         // Debian's menu is no way to start it then; the entry made first
         // is, so no other way is asked for.
         let n = notes_of(&b, "GRUB is written to").join("\n");
@@ -6275,10 +6284,14 @@ fn a_passed_over_entry_and_a_fallback_left_as_restored() {
         /// That this directory's loader is first, and this system's entry
         /// is put before it.
         Warns(&'static str),
+        /// That this directory's loader is first and its menu "may" be
+        /// gone (no grub.cfg of Debian's says where it is): a WARNING, the
+        /// source's order kept.
+        May(&'static str),
         /// That what it starts isn't known.
         Unknown,
     }
-    use Says::{Nothing, Unknown, Warns};
+    use Says::{May, Nothing, Unknown, Warns};
     // Boot entries: the fallback's and Debian's on vda1 and on vda4,
     // Ubuntu's, and one for a directory that isn't there.
     let entries = [
@@ -6328,9 +6341,9 @@ fn a_passed_over_entry_and_a_fallback_left_as_restored() {
         ("deb1", &["fb1", "ubu1"], esp1(deb), None, &[], false, Warns("debian")),
         ("deb1", &["fb1", "ubu1", "deb1"], esp1(deb), None, &[], false, Warns("debian")),
         ("deb1", &["fb1"], esp1(deb), None, &[], false, Warns("debian")),
-        ("deb1", &["fb1", "win1"], esp1(win), None, &[], false, Warns("Microsoft")),
+        ("deb1", &["fb1", "win1"], esp1(win), None, &[], false, May("Microsoft")),
         // A third system's: its loader is named, not Debian's.
-        ("deb1", &["fb1", "deb1"], esp1(arch), None, &[], false, Warns("arch")),
+        ("deb1", &["fb1", "deb1"], esp1(arch), None, &[], false, May("arch")),
         // Nobody's that the dump shows: a copy of nothing, of a directory
         // by no system's name, or of two systems' loader.
         ("deb1", &["fb1", "deb1"], esp1(""), None, &[], false, Unknown),
@@ -6408,12 +6421,16 @@ fn a_passed_over_entry_and_a_fallback_left_as_restored() {
             !order.contains(&"ubu1") && !put,
             "{what}: {n}"
         );
-        assert!(notes_of(&b, "WARNING").is_empty(), "{what}: {:?}", b.notes);
+        let warn = notes_of(&b, "WARNING");
+        match says {
+            May(d) => assert!(warn.len() == 1 && warn[0].starts_with(&format!("WARNING: EFI/{d}'s loader is the first in the source's boot order that starts anything, by the entry for {}, and its menu or system may have been on ", file(order[0]))), "{what}: {warn:?}"),
+            _ => assert!(warn.is_empty(), "{what}: {:?}", b.notes),
+        }
         let first = put_first_notes(&b);
         let unknown: Vec<&String> =
             b.notes.iter().filter(|n| n.contains("what it starts isn't known")).collect();
         match says {
-            Nothing => assert!(first.is_empty() && unknown.is_empty(), "{what}: {first:?} {unknown:?}"),
+            Nothing | May(_) => assert!(first.is_empty() && unknown.is_empty(), "{what}: {first:?} {unknown:?}"),
             Warns(d) => {
                 assert!(unknown.is_empty() && first.len() == 1, "{what}: {first:?} {unknown:?}");
                 let head = format!("EFI/{d}'s loader is the first in the source's boot order that starts anything, by the entry for ");
@@ -6546,6 +6563,37 @@ fn a_passed_over_entry_with_a_disk_not_mapped() {
         assert_eq!(created(&bt).last() == Some(&ubuntus), put, "{what}: {bt}");
         // Nor that Debian's menu starts this system.
         assert!(pairs.len() == 2 || !n.contains("as the source did"), "{what}: {n}");
+    }
+}
+
+/// Debian's root restored (on vdb, mounted at /mnt/debian), and an
+/// unrelated data partition mounted nowhere, made empty.  With no grub.cfg
+/// of Debian's that says where its menu is, that filesystem only "may" be
+/// it: the source's order is kept, Debian's first (review of 4c0d96e9).
+/// Where Debian's entry started the source (passed over), a WARNING says
+/// what to do, as before; where Ubuntu's did, nothing is said.
+#[test]
+fn a_may_keeps_the_sources_order() {
+    let both = &[("vda", "vdc"), ("vdb", "vdd")][..];
+    let (own, deb) = ("\\EFI\\ubuntu\\shimx64.efi", "\\EFI\\debian\\shimx64.efi");
+    for current in ["0007", "0006"] {
+        let mut v = debian_on_vdb(&["0007", "0006"], "");
+        *at_mut(&mut v, &["boot", "esps", "0", "contents", "debian_grub_stub"]) = Value::Null;
+        add_unmounted(&mut v, 3, HALF, "ext4", "bc000000-0000-4000-8000-0000000000e3");
+        *at_mut(&mut v, &["boot", "efi", "boot_current"]) = Value::Str(current.into());
+        let b = built_on(&v, both, &[]);
+        let n = b.notes.join("\n");
+        assert!(b.problems.is_empty(), "{current}: {:?}", b.problems);
+        assert!(!n.contains("is made first"), "{current}: {n}");
+        let warn = notes_of(&b, "WARNING");
+        if current == "0007" {
+            let why = "its menu or system may have been on vda3 (ext4), made empty: not mounted when the dump was made, so not in the backup";
+            assert_eq!(warn, [format!("WARNING: {}: {}", first_head("debian", deb, why), own_first_fix("ubuntu"))], "{n}");
+        } else {
+            assert!(warn.is_empty(), "{n}");
+        }
+        let bt = text(b.stage(Stage::Boot));
+        assert_eq!(created(&bt), [own, deb], "{current}: {bt}");
     }
 }
 

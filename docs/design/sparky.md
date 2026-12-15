@@ -1080,9 +1080,14 @@ entry" below). **That change's own comparison is not run yet.**
       there is skipped, as the firmware does). When that is another
       system's loader whose menu or system is not in the backup
       (`menu_not_restored()`: the filesystem `EFI/debian/grub.cfg` searches
-      for, where the dump has it, is made empty or not made at all; for any
-      other loader, a filesystem made empty "may have been" it), this
-      system's own entry is made first:
+      for, where the dump has it, is made empty or not made at all), this
+      system's own entry is made first. Not on a "may": for any other
+      loader (Windows Boot Manager, a third GRUB), or Debian's with no
+      grub.cfg in the dump, any filesystem made empty "may have been" its,
+      even an unrelated data partition while that system is restored; then
+      the source's order is kept and, where an entry was passed over, the
+      old WARNING and its advice stay (review of 4c0d96e9; test
+      `a_may_keeps_the_sources_order`). Otherwise:
       - the source's first entry that starts this system's loader
         (`Loader::Own`: its directory, by one of its names, or the
         fallback where load writes it), in `BootOrder`, else one outside

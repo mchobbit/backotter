@@ -8469,7 +8469,7 @@ impl Builder<'_> {
                 let written = self.opts.removable
                     || copy
                     || (others.is_none() && self.grub_install_writes_fallback());
-                let first = self.put_own_first(&first_owns, written);
+                let first = self.put_own_first(&first_owns, written, passed_over);
                 if passed_over {
                     self.note_entry_passed_over(&picked, written);
                 }
@@ -10399,7 +10399,7 @@ impl Builder<'_> {
         // (Another system's loader first is `put_own_first`'s.)
         let first = order.iter().find_map(|e| Some((file(e), loader(e)?)));
         let unknown = first.and_then(|(f, l)| match l {
-            Loader::Unknown => self.menu_not_restored(other, others_esp?).map(|why| format!("the entry for {f} is the first in the source's boot order that starts anything, and what it starts isn't known; EFI/{other}'s loader may have nothing to start: {why}; if this system doesn't start, {}", own_first_fix(own))),
+            Loader::Unknown => self.menu_not_restored(other, others_esp?).map(|(why, _)| format!("the entry for {f} is the first in the source's boot order that starts anything, and what it starts isn't known; EFI/{other}'s loader may have nothing to start: {why}; if this system doesn't start, {}", own_first_fix(own))),
             _ => None,
         });
         self.notes.push(note);
@@ -10423,19 +10423,25 @@ impl Builder<'_> {
     /// first one's loader isn't known or is this system's, or a disk that
     /// holds something has no target (`loader_of`).  With nowhere to make
     /// a new entry (GRUB's ESP no partition of the layout's disks: an md
-    /// array), only a WARNING.
-    fn put_own_first(&mut self, owns: &[String], written: bool) -> Option<String> {
+    /// array), only a WARNING.  Nor where it is only a "may" (no grub.cfg
+    /// of Debian's that says which filesystem its menu is on): the order is
+    /// the source's, and where an entry was passed over for GRUB's
+    /// directory (PASSED_OVER) a WARNING says what to do, as before.
+    fn put_own_first(&mut self, owns: &[String], written: bool, passed_over: bool) -> Option<String> {
         let own = &owns[0];
         let entries = self.layout_entries();
         let numbered = |n: &str| entries.iter().copied().find(|e| s(e, "number").as_deref() == Some(n));
         let order: Vec<&Value> = self.boot_order().iter().filter_map(|n| numbered(n)).collect();
         let file = |e: &Value| s(e, "file").unwrap_or_default();
         let loader = |e: &Value| self.loader_of(e, owns, written);
-        let (by, other, why) = order.iter().find_map(|e| Some((file(e), loader(e)?))).and_then(|(by, l)| match l {
+        let (by, other, (why, known)) = order.iter().find_map(|e| Some((file(e), loader(e)?))).and_then(|(by, l)| match l {
             Loader::Other(d, esp) => Some((by, d.clone(), self.menu_not_restored(&d, esp)?)),
             _ => None,
         })?;
         let head = format!("EFI/{other}'s loader is the first in the source's boot order that starts anything, by the entry for {by}, and {why}: it can stop there with nothing to start, and not go on to this system's");
+        if !known {
+            return passed_over.then(|| format!("WARNING: {head}: {}", own_first_fix(own)));
+        }
         let is_own = |e: &&Value| matches!(loader(e), Some(Loader::Own));
         let mine = order.iter().copied().find(is_own).or_else(|| entries.iter().copied().find(is_own));
         let (entry, what, how) = if let Some(e) = mine {
@@ -10479,8 +10485,8 @@ impl Builder<'_> {
     /// the other system having been mounted nowhere, so not in the backup.
     /// EFI/debian's grub.cfg says which one (`debian_grub_stub`); of any
     /// other loader, each one made empty (or LUKS container that was closed)
-    /// may be it.
-    fn menu_not_restored(&self, other: &str, esp: &Value) -> Option<String> {
+    /// may be it.  With whether it is known (by that grub.cfg) or a "may".
+    fn menu_not_restored(&self, other: &str, esp: &Value) -> Option<(String, bool)> {
         let leaves = self.leaves();
         let ty = |c: &Value| s(c, "type").unwrap_or_default();
         let stub: Vec<&str> = esp
@@ -10496,7 +10502,7 @@ impl Builder<'_> {
         };
         // (A pool's UUID is written another way in grub.cfg.)
         if !stub.is_empty() && !leaves.iter().any(|(_, c)| searched(c) || ty(c) == "zfs_member") {
-            return Some(format!("its menu is on the filesystem {}, which load doesn't make", stub.join(", ")));
+            return Some((format!("its menu is on the filesystem {}, which load doesn't make", stub.join(", ")), true));
         }
         let empty: Vec<String> = leaves
             .iter()
@@ -10522,7 +10528,7 @@ impl Builder<'_> {
         } else {
             "its menu was on"
         };
-        Some(format!("{what} {}, made empty: not mounted when the dump was made, so not in the backup", empty.join(", ")))
+        Some((format!("{what} {}, made empty: not mounted when the dump was made, so not in the backup", empty.join(", ")), !stub.is_empty()))
     }
 
     /// Ubuntu's grub-install (`a`, its argv: chroot T grub-install ...

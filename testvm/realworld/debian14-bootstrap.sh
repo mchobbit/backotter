@@ -616,9 +616,16 @@ case $(awk -F': ' '/^vendor_id/ { print $2; exit }' /proc/cpuinfo) in
     AuthenticAMD) ucode=(amd64-microcode) ;;
 esac
 step "the kernel, cryptsetup-initramfs, GRUB with shim (${ucode[*]:-no microcode})"
+# systemd-cryptsetup: since trixie its own package (systemd neither depends
+# on nor recommends it, nor does cryptsetup).  Without its generator nothing
+# reads /etc/crypttab after the initramfs: /home's and tank's volumes stay
+# shut, /home's mount times out and the boot ends in emergency mode.
 apt_install apt-kernel.log linux-image-amd64 linux-headers-amd64 initramfs-tools zstd cryptsetup cryptsetup-initramfs \
+    systemd-cryptsetup \
     xfsprogs btrfs-progs dosfstools efibootmgr grub-efi-amd64 grub-efi-amd64-signed shim-signed os-prober- \
     locales tzdata keyboard-configuration console-setup ifupdown "$dhcp" sudo ${ucode[@]+"${ucode[@]}"}
+[[ -x $T/usr/lib/systemd/system-generators/systemd-cryptsetup-generator ]] ||
+    die "the target has no systemd-cryptsetup-generator: /etc/crypttab's key-file volumes wouldn't open at boot"
 [[ -e $T/usr/share/zoneinfo/$TZONE ]] || die "the target has no zoneinfo for $TZONE"
 kvers=("$T"/usr/lib/modules/*/)
 [[ ${#kvers[@]} -eq 1 && -d ${kvers[0]} ]] || die "the target has ${#kvers[@]} kernels in /usr/lib/modules, not one"
@@ -762,7 +769,7 @@ in_root efibootmgr -v | grep -Ev '^ +(dp|data):' || true
 echo "os-release: $(grep -E '^(ID|VERSION_ID|VERSION_CODENAME|PRETTY_NAME)=' "$T/usr/lib/os-release" | paste -sd ' ' -)"
 grep -q '^VERSION_ID=' "$T/usr/lib/os-release" || echo "os-release: no VERSION_ID (testing)"
 # shellcheck disable=SC2016  # dpkg-query's format, not the shell's
-echo "kernel: $kver; $(in_root dpkg-query -W -f '${Package} ${Version}\n' zfs-dkms cryptsetup grub-efi-amd64 shim-signed | paste -sd ',' -)"
+echo "kernel: $kver; $(in_root dpkg-query -W -f '${Package} ${Version}\n' zfs-dkms cryptsetup systemd-cryptsetup grub-efi-amd64 shim-signed | paste -sd ',' -)"
 for u in ssh avahi-daemon zfs-import-cache zfs-import-scan zfs-mount zfs.target networking; do
     echo "$u: $(in_root systemctl is-enabled "$u" 2>&1 || true)"
 done

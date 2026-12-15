@@ -46,11 +46,15 @@ initramfs-tools' `conf.d/resume` says `RESUME=UUID=<swap>`.
 - **Packages.** debootstrap's base from the ISO, then from deb.debian.org
   forky (main, contrib, non-free-firmware; `forky-security` and
   `forky-updates` when the mirror has them): linux-image-amd64 and its
-  headers, cryptsetup-initramfs, xfsprogs, btrfs-progs, grub-efi-amd64,
-  grub-efi-amd64-signed, shim-signed, zfs-dkms, zfsutils-linux, the CPU's
-  microcode, locales, console-setup, ifupdown with a DHCP client, sudo,
-  task-ssh-server, and every `Priority: standard` package (tasksel's
-  standard task). avahi-daemon and libnss-mdns for `HOSTNAME.local`.
+  headers, cryptsetup-initramfs, systemd-cryptsetup (its own package
+  since trixie, and nothing pulls it in: without its generator crypttab's
+  key-file volumes never open, `/home` times out and the boot stops in
+  emergency mode; rehearsal 2 found this), xfsprogs, btrfs-progs,
+  grub-efi-amd64, grub-efi-amd64-signed, shim-signed, zfs-dkms,
+  zfsutils-linux, the CPU's microcode, locales, console-setup, ifupdown
+  with a DHCP client, sudo, task-ssh-server, and every `Priority:
+  standard` package (tasksel's standard task). avahi-daemon and
+  libnss-mdns for `HOSTNAME.local`.
 - **GRUB.** `grub-install --target=x86_64-efi --efi-directory=/boot/efi
   --bootloader-id=debian`, then `update-grub`. shim, the signed GRUB, mm and
   the stub are in `EFI/debian`, and the NVRAM entry `debian` names

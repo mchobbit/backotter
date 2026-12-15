@@ -32,6 +32,7 @@ mod qubes;
 mod rawpart;
 mod rawvol;
 mod slackware;
+mod sparky;
 mod steamos;
 mod tinyhat;
 mod truenas;

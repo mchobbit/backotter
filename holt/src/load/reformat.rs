@@ -250,7 +250,7 @@ pub fn kernel_version(v: &str) -> Option<(u32, u32)> {
 }
 
 /// "1.47.4-1" -> (1, 47).
-fn package_version(v: &str) -> Option<(u32, u32)> {
+pub(crate) fn package_version(v: &str) -> Option<(u32, u32)> {
     let v = v.split_once(':').map_or(v, |(_, r)| r);
     kernel_version(v)
 }

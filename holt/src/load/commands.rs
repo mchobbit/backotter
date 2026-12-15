@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The os-release ids whose GRUB is Debian's (update-grub, and grub-install
 /// with Debian's --force-extra-removable).
-const DEBIAN_GRUB_IDS: [&str; 10] = [
+const DEBIAN_GRUB_IDS: [&str; 11] = [
     "debian",
     "ubuntu",
     "linuxmint",
@@ -25,6 +25,9 @@ const DEBIAN_GRUB_IDS: [&str; 10] = [
     "elementary",
     "anduinos",
     "kali",
+    // SparkyLinux 8: Debian 13's grub-efi-amd64 (and shim-signed with
+    // grub-efi-amd64-signed when its installer put them in).
+    "sparky",
     "peppermint",
     // TUXEDO OS 24.04 (docs/design/tuxedo.md): Ubuntu 24.04's GRUB 2.12.
     "tuxedo",
@@ -532,6 +535,66 @@ impl Built {
 
 fn s(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::to_string)
+}
+
+/// Whether two entries of a dump's ESP file list (`esp_inventory`) are byte
+/// copies of each other, as its `same_as` says (the first copy found):
+/// either names the other, or both name a third; paths matched without
+/// case, as FAT does.
+fn esp_entries_same(a: &Value, b: &Value) -> bool {
+    let names = |x: &Value, y: &Value| {
+        s(x, "same_as")
+            .zip(s(y, "path"))
+            .is_some_and(|(x, y)| x.eq_ignore_ascii_case(&y))
+    };
+    names(a, b)
+        || names(b, a)
+        || s(a, "same_as")
+            .zip(s(b, "same_as"))
+            .is_some_and(|(x, y)| x.eq_ignore_ascii_case(&y))
+}
+
+/// The directory under EFI/ (not EFI/BOOT) a loader's path F names
+/// ("debian" of `\EFI\debian\shimx64.efi`), as the source spells it
+/// (BigLinux's EFI/BigLinux): FAT ignores case, but the plan says what
+/// the installer did.
+fn efi_dir_of(f: &str) -> Option<String> {
+    let parts: Vec<&str> = f.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
+    (parts.len() >= 3
+        && parts[0].eq_ignore_ascii_case("EFI")
+        && !parts[1].eq_ignore_ascii_case("BOOT"))
+    .then(|| parts[1].to_string())
+}
+
+/// Of FOUND (directories under EFI/, each with its shim or GRUB files, as
+/// `Builder::esp_loader_dirs` gives them), those whose files the fallback
+/// loader FALLBACK is a byte copy of one of (`esp_entries_same`).
+fn copied_by_fallback<'a, 'v>(
+    found: &'a [(String, Vec<&'v Value>)],
+    fallback: Option<&Value>,
+) -> Vec<&'a (String, Vec<&'v Value>)> {
+    found
+        .iter()
+        .filter(|(_, fs)| fallback.is_some_and(|fb| fs.iter().any(|f| esp_entries_same(f, fb))))
+        .collect()
+}
+
+/// `Builder::esp_loader_dirs`'s answer: the directories under EFI/ holding
+/// the shim or GRUB image, each with those files; the fallback loader; and
+/// the file list of the ESP they are on.
+type EspLoaders<'v> = (Vec<(String, Vec<&'v Value>)>, Option<&'v Value>, Vec<&'v Value>);
+
+/// Calamares's bootloader module's `efi_label`: the --bootloader-id it
+/// makes of a name, space, '/', '(' and ')' each made '_', '-', '_' and
+/// '_', char by char (docs/design/openmandriva.md).
+fn calamares_efi_label(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            ' ' | '(' | ')' => '_',
+            '/' => '-',
+            c => c,
+        })
+        .collect()
 }
 
 /// K's number in V as load reads a dump's numbers: `Value::get_u64_lenient`
@@ -8603,6 +8666,51 @@ impl Builder<'_> {
                 let (qfb, qld) = (shell_quote(&fallback), shell_quote(&loader));
                 let copy = !self.opts.removable && self.fallback_is_grub_copy(&id);
                 let renew = !self.opts.reformats.is_empty() && !self.opts.removable && !copy;
+                // A booting fallback that is a copy of another directory's
+                // loader (no boot entry, GRUB's directory not the one it
+                // copies: the stale-directory cost, docs/design/sparky.md)
+                // is left as restored, `renew` finding it unlike EFI/ID's
+                // GRUB: on a shared ESP it can be the other system's.
+                // Said; and when --reformat makes /boot's filesystem again,
+                // a problem, since if it is this system's old GRUB it reads
+                // only the old type.
+                //
+                // The problem only when the fallback is a copy of that
+                // directory's GRUB image, as grub-install or an installer's
+                // fallback copy makes it: a copy of its shim (Zorin's
+                // beside a Debian) is that system's, which --reformat of
+                // this one's filesystem doesn't break, and --removable
+                // would overwrite.  Even a GRUB copy can be another
+                // system's (the open item in docs/design/sparky.md).
+                //
+                // A fallback that is a copy of no found directory's loader
+                // (nor Windows's) is left as restored too: a source whose
+                // GRUB lived only there (grub-install --removable), its
+                // pick a stale directory or none.  Under such a
+                // --reformat, said.
+                let reformat_grub = !self.opts.reformats.is_empty() && self.reformat_reaches_grub();
+                if !self.opts.removable {
+                    let fb = n.fallback;
+                    // Ubuntu's own grub-install writes the fallback too,
+                    // without being asked: nothing is left as restored.
+                    // The --reformat problem stays (that the fallback may
+                    // be another system's is still worth a stop), saying so.
+                    let by_default = self.grub_install_writes_fallback();
+                    if let Some((other, grub_copy)) = self.unrenewed_fallback(&id) {
+                        self.notes.push(if by_default {
+                            format!("the booting fallback {fb} is a copy of EFI/{other}'s loader, and is overwritten: GRUB is written to EFI/{id}, and this system's grub-install (Ubuntu's) writes EFI/{id}'s loader to the fallback path too, by default (on a shared ESP the old one can be another system's)")
+                        } else {
+                            format!("the booting fallback {fb} is a copy of EFI/{other}'s loader, not renewed: GRUB is written to EFI/{id}, and with no boot entry the firmware boots the fallback as restored (on a shared ESP it can be another system's)")
+                        });
+                        if grub_copy && reformat_grub && by_default {
+                            self.problems.push(format!("--reformat: the booting fallback {fb} is a copy of EFI/{other}'s GRUB, which this system's grub-install (Ubuntu's) overwrites with EFI/{id}'s loader by default: give --removable to say that it may (this system's loader at the fallback path, over EFI/{other}'s copy, then checked)"));
+                        } else if grub_copy && reformat_grub {
+                            self.problems.push(format!("--reformat: the booting fallback {fb} is a copy of EFI/{other}'s GRUB, not renewed; if it is this system's GRUB as it was, it reads /boot only as the old filesystem type and the firmware stops in grub rescue: give --removable (this system's GRUB at the fallback path, over EFI/{other}'s copy) or leave out --reformat"));
+                        }
+                    } else if reformat_grub && !by_default && self.fallback_left_alone() {
+                        self.notes.push(format!("--reformat: the booting fallback {fb} is no copy of EFI/{id}'s loader and is left as restored; if it is this system's GRUB it reads /boot only as the old filesystem type: give --removable to put this system's GRUB there"));
+                    }
+                }
                 if renew {
                     out.push(Cmd::new(&["sh", "-c", &format!("rm -f {RUN_DIR}/fallback-is-grub; [ ! -f {qfb} ] || ! cmp -s {qfb} {qld} || touch {RUN_DIR}/fallback-is-grub")]).why("--reformat: is the fallback loader a copy of GRUB?"));
                 }
@@ -10177,6 +10285,21 @@ impl Builder<'_> {
             || matches!(self.layout.str_at(&["os", "id"]), Some(id) if DEBIAN_GRUB_IDS.contains(&id))
     }
 
+    /// Whether the source's grub-install writes the fallback path by default
+    /// (shim, or GRUB without it; `debian_grub_removable`): Ubuntu's since
+    /// 2.12, by the version of the package it comes in, grub2-common
+    /// ("2.12-1ubuntu7.3", also on TUXEDO OS, Mint, elementary, Zorin).
+    /// For the plan's messages only: what is run doesn't depend on it.
+    fn grub_install_writes_fallback(&self) -> bool {
+        ["grub2-common", "grub-common"]
+            .iter()
+            .find_map(|p| self.layout.str_at(&["boot", "packages", p]))
+            .is_some_and(|v| {
+                v.contains("ubuntu")
+                    && super::reformat::package_version(v).is_some_and(|n| n >= (2, 12))
+            })
+    }
+
     /// Whether the source's ESP had its fallback loader (EFI/BOOT/BOOTX64.EFI,
     /// BOOTAA64.EFI) as a byte copy of GRUB's image in EFI/ID, as the
     /// dump's ESP inventory says (its `same_as`, which names the first copy
@@ -10201,16 +10324,7 @@ impl Builder<'_> {
         let (Some(fa), Some(fb)) = (find(a), find(b)) else {
             return false;
         };
-        let names = |x: &Value, y: &Value| {
-            s(x, "same_as")
-                .zip(s(y, "path"))
-                .is_some_and(|(x, y)| x.eq_ignore_ascii_case(&y))
-        };
-        names(fa, fb)
-            || names(fb, fa)
-            || s(fa, "same_as")
-                .zip(s(fb, "same_as"))
-                .is_some_and(|(x, y)| x.eq_ignore_ascii_case(&y))
+        esp_entries_same(fa, fb)
     }
 
     /// --removable for upstream GRUB, whose grub-install has no
@@ -10568,22 +10682,20 @@ impl Builder<'_> {
         out
     }
 
-    /// The directory under EFI/ the source's loader lives in ("debian").  Only
-    /// an entry on the layout's own disks can say: NVRAM outlives reinstalls,
-    /// and can list other disks' loaders and long-gone systems'.  The entry
-    /// that booted comes first, then `BootOrder`, then the rest; with none of
-    /// those, what's on the ESPs, GRUB's own (`grub_esp`, the one
-    /// --efi-directory names) first.
+    /// The directory under EFI/ the source's loader lives in ("debian"):
+    /// the one a boot entry names (`entry_bootloader_id`), else the ESP
+    /// scan's (`esp_bootloader_id`).
     pub(crate) fn bootloader_id(&self) -> String {
-        let dir_of = |f: &str| {
-            let parts: Vec<&str> = f.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
-            // As the source spells it (BigLinux's EFI/BigLinux): FAT ignores
-            // case, but the plan says what the installer did.
-            (parts.len() >= 3
-                && parts[0].eq_ignore_ascii_case("EFI")
-                && !parts[1].eq_ignore_ascii_case("BOOT"))
-            .then(|| parts[1].to_string())
-        };
+        self.entry_bootloader_id()
+            .unwrap_or_else(|| self.esp_bootloader_id())
+    }
+
+    /// The directory under EFI/ a boot entry names.  Only an entry on the
+    /// layout's own disks can say: NVRAM outlives reinstalls, and can list
+    /// other disks' loaders and long-gone systems'.  The entry that booted
+    /// comes first, then `BootOrder`, then the rest.  Spelled as the entry
+    /// spells it.
+    fn entry_bootloader_id(&self) -> Option<String> {
         let mut wanted: Vec<String> = self
             .layout
             .str_at(&["boot", "efi", "boot_current"])
@@ -10621,12 +10733,19 @@ impl Builder<'_> {
             .filter(|e| on_layout(e))
             .collect();
         entries.sort_by_key(|e| rank(e));
-        if let Some(id) = entries
+        entries
             .iter()
-            .find_map(|e| e.get("file").and_then(Value::as_str).and_then(dir_of))
-        {
-            return id;
-        }
+            .find_map(|e| e.get("file").and_then(Value::as_str).and_then(efi_dir_of))
+    }
+
+    /// The directories under EFI/ holding the shim or GRUB image, in the
+    /// dump's order, each with those files, on the first ESP that has any,
+    /// GRUB's own (`grub_esp`, the one --efi-directory names) first; that
+    /// ESP's fallback loader (EFI/BOOT/BOOTX64.EFI), when it has one; and
+    /// its file list.  With none on any ESP, GRUB's own ESP's fallback and
+    /// file list.  A directory is spelled as the dump first lists it, and
+    /// matched without case (FAT's EFI/debian and EFI/Debian are one).
+    fn esp_loader_dirs(&self) -> EspLoaders<'_> {
         let n = self.boot_names();
         let (shim, grub) = (format!("/{}", n.shim), format!("/{}", n.grub));
         let esps = self.layout.arr(&["boot", "esps"]);
@@ -10637,22 +10756,250 @@ impl Builder<'_> {
                 .filter(|&(i, _)| i != first)
                 .map(|(_, e)| e),
         );
-        for esp in ordered {
-            let files = esp
-                .at(&["contents", "files"])
+        fn files_of(esp: Option<&Value>) -> Vec<&Value> {
+            esp.and_then(|e| e.at(&["contents", "files"]))
                 .and_then(Value::as_array)
                 .into_iter()
-                .flatten();
-            for path in files.filter_map(|f| f.get("path").and_then(Value::as_str)) {
+                .flatten()
+                .collect()
+        }
+        fn fallback_in<'v>(on_esp: &[&'v Value], fallback: &str) -> Option<&'v Value> {
+            on_esp
+                .iter()
+                .find(|f| s(f, "path").is_some_and(|p| p.eq_ignore_ascii_case(fallback)))
+                .copied()
+        }
+        let mut found: Vec<(String, Vec<&Value>)> = Vec::new();
+        for esp in ordered {
+            let on_esp = files_of(Some(esp));
+            for &f in &on_esp {
+                let Some(path) = f.get("path").and_then(Value::as_str) else {
+                    continue;
+                };
                 let low = path.to_ascii_lowercase();
-                if low.ends_with(&shim) || low.ends_with(&grub) {
-                    if let Some(id) = dir_of(path) {
-                        return id;
+                if !(low.ends_with(&shim) || low.ends_with(&grub)) {
+                    continue;
+                }
+                if let Some(id) = efi_dir_of(path) {
+                    match found.iter_mut().find(|(d, _)| d.eq_ignore_ascii_case(&id)) {
+                        Some((_, fs)) => fs.push(f),
+                        None => found.push((id, vec![f])),
                     }
                 }
             }
+            if !found.is_empty() {
+                let fallback = fallback_in(&on_esp, n.fallback);
+                return (found, fallback, on_esp);
+            }
         }
-        "debian".into()
+        let on_esp = files_of(esps.get(first));
+        (found, fallback_in(&on_esp, n.fallback), on_esp)
+    }
+
+    /// With no boot entry (`entry_bootloader_id`), the directory the ESP
+    /// says (`esp_loader_dirs`): the one holding the shim or GRUB image; of
+    /// several, by the steps below, never another system's directory when
+    /// the source's is named (user, 2026-12-13).  Spelled as the ESP
+    /// spells it.
+    fn esp_bootloader_id(&self) -> String {
+        let (found, fallback, _) = self.esp_loader_dirs();
+        let Some((first_found, _)) = found.first() else {
+            return "debian".into();
+        };
+        if found.len() == 1 {
+            return first_found.clone();
+        }
+        // Several: SparkyLinux's Calamares-made EFI/sparky and
+        // securebootfix's copy of it in EFI/debian (Debian's signed GRUB
+        // reads EFI/debian/grub.cfg), the dump listing EFI/debian first
+        // (Sys::list is case-sensitive); a stale directory beside the live
+        // one; or another system's loader on a shared ESP.  Nothing on the
+        // ESP says which is the source's for certain.  The rule (user,
+        // 2026-12-13): never another system's directory, even at the cost
+        // of a stale one of the source's own.  In this order:
+        let named = |among: &[&(String, Vec<&Value>)], name: &str| {
+            among
+                .iter()
+                .find(|(id, _)| id.eq_ignore_ascii_case(name))
+                .map(|(id, _)| id.clone())
+        };
+        let all: Vec<&(String, Vec<&Value>)> = found.iter().collect();
+        // GRUB_DISTRIBUTOR, when it is literal (no $ or backtick: Debian's
+        // own is `lsb_release ...`, Kali's and Fedora's run the shell, not
+        // known without running them).
+        let distributor = self
+            .layout
+            .str_at(&["boot", "grub", "default_grub", "GRUB_DISTRIBUTOR"])
+            .filter(|d| !d.contains(['$', '`']));
+        // 1. Calamares's: its grubcfg module writes its branding name
+        //    (bootloaderEntryName) as GRUB_DISTRIBUTOR, and its bootloader
+        //    module, unless its efiBootloaderId says another (KDE neon's
+        //    "neon", OpenMandriva's), passes the same name through
+        //    efi_label (`calamares_efi_label`: space, '/', '(' and ')'
+        //    made '_', '-', '_', '_', char by char) as --bootloader-id
+        //    (pearOS NiceC0re's 'pearOS NiceC0re' and EFI/pearOS_NiceC0re,
+        //    docs/design/pearos.md), so the directory spelled so is the
+        //    source's own, ahead of the one the os-release ID names
+        //    (pearOS's ID is "arch", and a real Arch's EFI/arch beside it
+        //    is another system's).  Matched without case.  Only a value
+        //    with one of those characters in it: a one-word value
+        //    (EndeavourOS's 'Arch') is step 4's.  A miss (an
+        //    efiBootloaderId of its own, a value grubcfg changed) falls
+        //    through to the steps below.  The os-release PRETTY_NAME is
+        //    not matched: where it would name the directory (pearOS's),
+        //    GRUB_DISTRIBUTOR does too.
+        if let Some(id) = distributor
+            .filter(|d| d.contains([' ', '/', '(', ')']))
+            .and_then(|d| named(&all, &calamares_efi_label(d)))
+        {
+            return id;
+        }
+        // 2. The one the os-release ID names (sparky, debian, kali, arch,
+        //    endeavouros), matched without case, of all of them: installers
+        //    name the directory after the system, so it is the source's
+        //    own.  A Debian's EFI/debian is never passed over for a
+        //    derivative's beside it holding Debian's signed shim (Kali's),
+        //    whatever the fallback loader is a copy of; nor for
+        //    GRUB_DISTRIBUTOR's first word, which can be the parent
+        //    distribution's (EndeavourOS's is 'Arch', its directory
+        //    EFI/endeavouros).  The cost: Arch installed with
+        //    --bootloader-id=GRUB, its GRUB also copied to EFI/BOOT, beside
+        //    a leftover EFI/arch gets the stale "arch", and its booting
+        //    fallback, a copy of EFI/GRUB's image, is not renewed: the
+        //    plan says so (`unrenewed_fallback`).
+        if let Some(id) = self
+            .layout
+            .str_at(&["os", "id"])
+            .and_then(|i| named(&all, i))
+        {
+            return id;
+        }
+        // 3. With no NVRAM entry, the firmware boots the fallback loader
+        //    (EFI/BOOT/BOOTX64.EFI): when it is a byte copy (esp_inventory's
+        //    same_as) of some directories' shim or GRUB, only those are
+        //    considered by steps 5 and 6.  That says what booted, not whose
+        //    it is (on a shared ESP it can be the other system's), so it
+        //    does not hide the directory step 4 names.
+        let mut cands = copied_by_fallback(&found, fallback);
+        if cands.is_empty() {
+            cands = all.clone();
+        }
+        // 4. The one GRUB_DISTRIBUTOR's first word names (of a value
+        //    without $ or backtick), of all of them: grub-install's default
+        //    bootloader id is its first word, lower-cased, so it is the
+        //    source's own too.
+        if let Some(id) = distributor
+            .and_then(|d| d.split_whitespace().next())
+            .and_then(|d| named(&all, d))
+        {
+            return id;
+        }
+        // Nothing names the source's directory from here on, and steps 5
+        // and 6 are guesses that can be another system's on a shared ESP
+        // (docs/design/sparky.md says which).
+        //
+        // 5. Not "debian" when another directory holds the same image as
+        //    EFI/debian (a copy of the installer's, as securebootfix's is).
+        //    Never reached by a source whose ID is "debian" while there is
+        //    an EFI/debian: step 2 took it.
+        if let Some((_, deb)) = cands
+            .iter()
+            .find(|(id, _)| id.eq_ignore_ascii_case("debian"))
+        {
+            if let Some((id, _)) = cands.iter().find(|(id, fs)| {
+                !id.eq_ignore_ascii_case("debian")
+                    && fs
+                        .iter()
+                        .any(|f| deb.iter().any(|g| esp_entries_same(f, g)))
+            }) {
+                return id.clone();
+            }
+        }
+        // 6. The first, in the dump's (case-sensitive) order.
+        //
+        // Spelled, as with one directory, as the ESP spells it, not as
+        // GRUB_DISTRIBUTOR or the os-release ID does: it is the name
+        // already on the disk.  FAT ignores case, so grub-install
+        // --bootloader-id and the fallback copy reach the same directory
+        // either way (Sparky's \EFI\Sparky\ entry and its EFI/sparky).
+        cands[0].0.clone()
+    }
+
+    /// With no boot entry (`entry_bootloader_id`), the directory, as the
+    /// ESP spells it, whose shim or GRUB the fallback loader (which is what
+    /// boots) is a byte copy of, when that is another of `esp_loader_dirs`
+    /// than ID's, and whether what it copies there is the GRUB image (not
+    /// only the shim; a directory whose GRUB it copies first): load writes
+    /// GRUB into EFI/ID and leaves the fallback as restored, since on a
+    /// shared ESP it can be another system's (docs/design/sparky.md);
+    /// Ubuntu's grub-install overwrites it (`grub_install_writes_fallback`).
+    fn unrenewed_fallback(&self, id: &str) -> Option<(String, bool)> {
+        if self.entry_bootloader_id().is_some() {
+            return None;
+        }
+        let (found, fallback, _) = self.esp_loader_dirs();
+        let fb = fallback?;
+        let copies = copied_by_fallback(&found, Some(fb));
+        if copies.iter().any(|(d, _)| d.eq_ignore_ascii_case(id)) {
+            return None;
+        }
+        let grub = format!("/{}", self.boot_names().grub);
+        let copies_grub = |fs: &[&Value]| {
+            fs.iter().any(|f| {
+                esp_entries_same(f, fb)
+                    && s(f, "path").is_some_and(|p| p.to_ascii_lowercase().ends_with(&grub))
+            })
+        };
+        copies
+            .iter()
+            .find(|(_, fs)| copies_grub(fs))
+            .or_else(|| copies.first())
+            .map(|(d, fs)| (d.clone(), copies_grub(fs)))
+    }
+
+    /// With no boot entry (`entry_bootloader_id`), whether the ESP's
+    /// fallback loader is there and a byte copy of no shim or GRUB under
+    /// EFI/ (`esp_loader_dirs`, EFI/ID's among them when it has one) nor
+    /// of anything under EFI/Microsoft (Windows's bootmgfw.efi): a source
+    /// whose GRUB lived only at the fallback path (grub-install
+    /// --removable), beside a stale directory or none.  Neither
+    /// `fallback_is_grub_copy` nor `renew`'s compare finds it a copy of
+    /// EFI/ID's GRUB, so it is left as restored.
+    fn fallback_left_alone(&self) -> bool {
+        if self.entry_bootloader_id().is_some() {
+            return false;
+        }
+        let (found, fallback, files) = self.esp_loader_dirs();
+        let Some(fb) = fallback else {
+            return false;
+        };
+        let windows = |p: &str| p.to_ascii_lowercase().starts_with("efi/microsoft/");
+        copied_by_fallback(&found, Some(fb)).is_empty()
+            && !s(fb, "same_as").is_some_and(|p| windows(&p))
+            && !files.iter().any(|f| {
+                s(f, "path").is_some_and(|p| windows(&p)) && esp_entries_same(f, fb)
+            })
+    }
+
+    /// Whether --reformat makes again the filesystem GRUB reads /boot from:
+    /// fstab's /boot, else its /, by the device each resolves to.  Yes when
+    /// the layout doesn't say.
+    fn reformat_reaches_grub(&self) -> bool {
+        let fstab = self.layout.arr(&["storage", "fstab"]);
+        let on = |m: &str| {
+            fstab
+                .iter()
+                .find(|e| s(e, "file").as_deref() == Some(m))
+                .and_then(|e| s(e, "resolves_to"))
+        };
+        let grub = on("/boot").or_else(|| on("/"));
+        self.opts
+            .reformats
+            .iter()
+            .any(|(m, _)| match (&grub, on(m)) {
+                (Some(g), Some(d)) => *g == d,
+                _ => true,
+            })
     }
 
     /// The source's boot entries on the restored disks, created in reverse

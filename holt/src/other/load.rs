@@ -1014,7 +1014,6 @@ impl Builder<'_> {
     /// is each pool's zpool.cache where the source kept it, and load's log.
     pub(crate) fn other_boot(&mut self, fam: Family) -> Vec<Cmd> {
         let t = self.opts.target.clone();
-        let qt = q(&t);
         let mut out = vec![Cmd::note(
             "the boot code (MBR, freebsd-boot) was written with the partition table".to_string(),
         )];
@@ -1041,18 +1040,8 @@ impl Builder<'_> {
                 out.push(Cmd::new(&["sh", "-c", &format!("[ ! -d {snap} ] || {{ touch -r {top} {r} && rmdir {snap} && touch -r {r} {top}; }}")]).why(format!("{file} had no .snap on the source (its directory's times kept)")));
             }
         }
-        let cache = self
-            .layout
-            .v
-            .at(&["storage", "zfs", "zpool_cache"])
-            .is_some_and(|c| !c.is_null());
-        for p in self.pools.clone() {
-            if cache {
-                out.push(
-                    Cmd::new(&["sh", "-c", &format!("for c in /etc/zfs/zpool.cache /boot/zfs/zpool.cache; do [ -f {qt}$c ] && zpool set cachefile={qt}$c {}; done; true", q(&p))])
-                        .why("the restored system's zpool.cache names the new pool"),
-                );
-            }
+        if let Some(c) = self.cache_rewrite() {
+            out.push(c);
         }
         if matches!(fam, Family::NetBsd | Family::OpenBsd) {
             out.extend(self.labelled_boot(fam));
@@ -1091,6 +1080,47 @@ impl Builder<'_> {
                 .why("this restore's log, on the restored system"),
         );
         out
+    }
+
+    /// The restored system's zpool.cache files (/etc/zfs's, /boot/zfs's,
+    /// each where the restore put the source's), written again to name the
+    /// new pools: the pools the source's cache named (all made, when it
+    /// named none of them).  ZFS keeps one cache file per pool, and moving
+    /// a pool's cachefile rewrites the file it leaves, without the pool
+    /// (removed when no pool is left in it); so every pool's cachefile is
+    /// set to the first of those files, and the others get its contents
+    /// (each keeps its own owner, mode and inode).  Pool by pool and file
+    /// by file, both files of a source with both ended with /boot/zfs's
+    /// alone, and the boot-pool layout (/boot a link into bootpool, which
+    /// only /etc/zfs's names at boot) restored without its bootpool
+    /// imported.  A file that leads outside the target (an absolute link
+    /// on the way) is left as it is.  (`cd -P`, not realpath(1), which
+    /// illumos lacks.)
+    fn cache_rewrite(&self) -> Option<Cmd> {
+        let cache = self.layout.v.at(&["storage", "zfs", "zpool_cache"]);
+        if cache.is_none_or(Value::is_null) || self.pools.is_empty() {
+            return None;
+        }
+        let named: Vec<String> = self
+            .pools
+            .iter()
+            .filter(|p| cache.and_then(|c| c.get(p.as_str())).is_some())
+            .cloned()
+            .collect();
+        let pools = if named.is_empty() { self.pools.clone() } else { named };
+        let t = &self.opts.target;
+        let qt = q(t);
+        let ps = pools.iter().map(|p| q(p)).collect::<Vec<_>>().join(" ");
+        Some(
+            Cmd::new(&["sh", "-c", &format!(
+                "set --; for c in /etc/zfs/zpool.cache /boot/zfs/zpool.cache; do [ -f {qt}$c ] && [ ! -L {qt}$c ] || continue; r=$(cd -P {qt}${{c%/*}} 2>/dev/null && pwd -P) || continue; r=$r/zpool.cache; case $r in {qt}/*) ;; *) echo \"$c leads outside the target ($r): left as it is\" >&2; continue ;; esac; for o; do [ \"$o\" != \"$r\" ] || continue 2; done; set -- \"$@\" \"$r\"; done; [ $# -gt 0 ] || exit 0; for p in {ps}; do zpool set cachefile=\"$1\" \"$p\" || exit 1; done; f=$1; shift; for c; do cat \"$f\" > \"$c\" || exit 1; done"
+            )])
+            .why(format!(
+                "the restored system's zpool.cache {} the new {}",
+                if pools.len() == 1 { "names" } else { "name" },
+                if pools.len() == 1 { "pool" } else { "pools" }
+            )),
+        )
     }
 
     /// illumos: the boot archive remade (it holds zpool.cache, now the new

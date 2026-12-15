@@ -2620,6 +2620,110 @@ mod tests {
         assert!(m.contains(&"mkdir -p /mnt/bko-target/boot/efi".to_string()), "{m:?}");
     }
 
+    /// The restored zpool.cache files: every pool's cachefile set to the
+    /// first (/etc/zfs's), the others given its contents, each where it
+    /// really is (/boot a relative link into bootpool); one leading outside
+    /// the target is left; two paths to one file are one.
+    #[test]
+    fn every_zpool_cache_names_the_new_pools() {
+        use crate::load::Stage;
+        use std::os::unix::fs::PermissionsExt;
+        let text = std::fs::read_to_string(format!(
+            "{}/tests/corpus/freebsd15-geli/src.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let b = plan(j(&text), &["--key-file", "vtbd0p3=/k/geli.pass"]);
+        let script = b
+            .stage(Stage::Boot)
+            .iter()
+            .find(|c| c.argv.get(2).is_some_and(|a| a.contains("zpool set cachefile")))
+            .map(|c| c.argv[2].clone())
+            .unwrap_or_else(|| panic!("{:?}", stage(&b, Stage::Boot)));
+        assert!(script.contains("for p in zroot; do"), "{script}");
+        let tmp = crate::testutil::TempDir::new("zpool-cache");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = root.join("zpool.log");
+        std::fs::write(
+            bin.join("zpool"),
+            format!(
+                "#!/bin/sh\n[ \"$1\" = set ] || exit 1\necho \"$*\" >>{}\necho \"$3\" >\"${{2#cachefile=}}\"\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(bin.join("zpool"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let run = |t: &std::path::Path| {
+            let _ = std::fs::remove_file(&log);
+            let o = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(script.replace("/mnt/bko-target", &t.display().to_string()))
+                .env("PATH", &path)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{o:?}");
+            (
+                std::fs::read_to_string(&log).unwrap_or_default(),
+                String::from_utf8_lossy(&o.stderr).to_string(),
+            )
+        };
+        // Both, /boot a relative link into the boot pool.
+        let t = root.join("t");
+        std::fs::create_dir_all(t.join("etc/zfs")).unwrap();
+        std::fs::create_dir_all(t.join("bootpool/boot/zfs")).unwrap();
+        std::os::unix::fs::symlink("bootpool/boot", t.join("boot")).unwrap();
+        std::fs::write(t.join("etc/zfs/zpool.cache"), "old").unwrap();
+        std::fs::write(t.join("bootpool/boot/zfs/zpool.cache"), "old").unwrap();
+        std::fs::set_permissions(
+            t.join("bootpool/boot/zfs/zpool.cache"),
+            std::fs::Permissions::from_mode(0o640),
+        )
+        .unwrap();
+        let (l, _) = run(&t);
+        assert_eq!(l, format!("set cachefile={}/etc/zfs/zpool.cache zroot\n", t.display()));
+        assert_eq!(std::fs::read_to_string(t.join("etc/zfs/zpool.cache")).unwrap(), "zroot\n");
+        assert_eq!(
+            std::fs::read_to_string(t.join("bootpool/boot/zfs/zpool.cache")).unwrap(),
+            "zroot\n"
+        );
+        let m = std::fs::metadata(t.join("bootpool/boot/zfs/zpool.cache")).unwrap();
+        assert_eq!(m.permissions().mode() & 0o777, 0o640);
+        // /boot/zfs's alone.
+        let t2 = root.join("t2");
+        std::fs::create_dir_all(t2.join("boot/zfs")).unwrap();
+        std::fs::write(t2.join("boot/zfs/zpool.cache"), "old").unwrap();
+        let (l, _) = run(&t2);
+        assert_eq!(l, format!("set cachefile={}/boot/zfs/zpool.cache zroot\n", t2.display()));
+        assert!(!t2.join("etc/zfs/zpool.cache").exists());
+        // /boot leading outside the target: left as it is.
+        let t3 = root.join("t3");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(outside.join("zfs")).unwrap();
+        std::fs::write(outside.join("zfs/zpool.cache"), "theirs").unwrap();
+        std::fs::create_dir_all(t3.join("etc/zfs")).unwrap();
+        std::fs::write(t3.join("etc/zfs/zpool.cache"), "old").unwrap();
+        std::os::unix::fs::symlink(&outside, t3.join("boot")).unwrap();
+        let (l, e) = run(&t3);
+        assert_eq!(l, format!("set cachefile={}/etc/zfs/zpool.cache zroot\n", t3.display()));
+        assert_eq!(std::fs::read_to_string(outside.join("zfs/zpool.cache")).unwrap(), "theirs");
+        assert!(e.contains("/boot/zfs/zpool.cache leads outside the target"), "{e}");
+        // Two paths to one file: one.
+        let t4 = root.join("t4");
+        std::fs::create_dir_all(t4.join("etc/zfs")).unwrap();
+        std::fs::create_dir_all(t4.join("boot")).unwrap();
+        std::fs::write(t4.join("etc/zfs/zpool.cache"), "old").unwrap();
+        std::os::unix::fs::symlink("../etc/zfs", t4.join("boot/zfs")).unwrap();
+        let (l, _) = run(&t4);
+        assert_eq!(l, format!("set cachefile={}/etc/zfs/zpool.cache zroot\n", t4.display()));
+        // None: nothing set.
+        let t5 = root.join("t5");
+        std::fs::create_dir_all(&t5).unwrap();
+        assert_eq!(run(&t5).0, "");
+    }
+
     #[test]
     fn ufs_root_on_geli_and_onetime_swap() {
         use crate::load::Stage;

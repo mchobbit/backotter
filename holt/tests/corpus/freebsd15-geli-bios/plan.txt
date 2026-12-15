@@ -74,7 +74,7 @@ sh -c 'f=; for n in vtbd0p3; do [ ! -f /mnt/bko-target/var/backups/$n.eli ] || f
 # vtbd0p3: /boot's GELI metadata backup (geli init -B, the boot-pool layout's), written again for the new provider (the restored one is the old provider's)
 sh -c 'b=$(realpath /mnt/bko-target/boot 2>/dev/null) || exit 0; case $b in /mnt/bko-target/*) ;; *) echo "/boot leads outside the target ($b): its GELI metadata backups are left as they are" >&2; exit 0 ;; esac; f=; for n in vtbd0p3; do [ ! -f "$b"/$n.eli ] || f=1; done; [ -z "$f" ] || { (umask 077; geli backup /dev/sdqp3 "$b"/sdqp3.eli) && for n in vtbd0p3; do [ $n = sdqp3 ] || rm -f "$b"/$n.eli; done; }'
 # the restored system's zpool.cache names the new pool
-sh -c 'for c in /etc/zfs/zpool.cache /boot/zfs/zpool.cache; do [ -f /mnt/bko-target$c ] && zpool set cachefile=/mnt/bko-target$c zroot; done; true'
+sh -c 'set --; for c in /etc/zfs/zpool.cache /boot/zfs/zpool.cache; do [ -f /mnt/bko-target$c ] && [ ! -L /mnt/bko-target$c ] || continue; r=$(cd -P /mnt/bko-target${c%/*} 2>/dev/null && pwd -P) || continue; r=$r/zpool.cache; case $r in /mnt/bko-target/*) ;; *) echo "$c leads outside the target ($r): left as it is" >&2; continue ;; esac; for o; do [ "$o" != "$r" ] || continue 2; done; set -- "$@" "$r"; done; [ $# -gt 0 ] || exit 0; for p in zroot; do zpool set cachefile="$1" "$p" || exit 1; done; f=$1; shift; for c; do cat "$f" > "$c" || exit 1; done'
 # this restore's log, on the restored system
 bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt
 

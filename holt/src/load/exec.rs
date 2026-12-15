@@ -4958,6 +4958,23 @@ mod tests {
             ]),
             FailureCode::CmdFailed
         );
+        // Ubuntu's, its fallback path kept (GRUB_KEEP_FALLBACK): as the
+        // bare command, with and without --no-nvram.
+        let keep = |last: &str| {
+            code(&[
+                "chroot",
+                "/mnt/bko-target",
+                "sh",
+                "-c",
+                crate::load::commands::GRUB_KEEP_FALLBACK,
+                "sh",
+                "grub-install",
+                "--target=x86_64-efi",
+                last,
+            ])
+        };
+        assert_eq!(keep("--no-nvram"), FailureCode::CmdFailed);
+        assert_eq!(keep("--recheck"), FailureCode::EfiVars);
         assert_eq!(
             code(&["chroot", "/mnt/bko-target", "update-grub"]),
             FailureCode::CmdFailed

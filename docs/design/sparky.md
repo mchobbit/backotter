@@ -653,6 +653,34 @@ for every LUKS cryptodisk restore that adds a key file (Manjaro's and
 Parrot's as well as Sparky's). It needs the user's approval and an
 fsmeta/judge comparison.
 
+## Another system's fallback on Ubuntu's GRUB: the comparison (2026-12-14)
+
+The user asked for the change and approved this comparison on 2026-12-14.
+HoltTest1 on Chopin with guests from `testvm/make-foreign-fallback.sh`
+(an Ubuntu guest whose ESP also has Debian's `EFI/debian`, and Debian's shim and
+GRUB at the fallback path). OLD is e05504a1 (bko-holt 33303178e4d8), NEW is
+afd4ff7e (ab156ba45e14). Ubuntu 24.04 has GRUB 2.12, 26.04 has 2.14, and both
+grub-installs list `--no-extra-removable`.
+
+| Guest | OLD: EFI/BOOT | OLD judge | NEW: EFI/BOOT | NEW judge |
+|---|---|---|---|---|
+| `ubuntu24-ffb-nvram` | BOOTX64, fbx64, mmx64 replaced | 8 differences | untouched | 0 of 559 |
+| `ubuntu24-ffb-fallback` (no entry) | BOOTX64, mmx64 replaced, fbx64 added | 71 | untouched | 0 of 537 |
+| `ubuntu26-ffb-nvram` | BOOTX64, fbx64, mmx64 replaced | 8 | untouched | 0 of 615 |
+| `ubuntu26-ffb-fallback` (no entry) | BOOTX64, mmx64 replaced, fbx64 added | 71 | untouched | 0 of 594 |
+| `ubuntu24-uefi` (its own fallback) | not run | | renewed, same bytes | 0 of 527 |
+| `ubuntu26-uefi` (its own fallback) | not run | | renewed, same bytes | 0 of 584 |
+
+"Untouched" is the same bytes and the same time. `EFI/debian` was untouched in
+all runs, and `EFI/ubuntu` rewritten with the same bytes. fsmeta gave 0
+differences in all ten, and every restored disk booted by itself. Records:
+`chopin:/bkoscratch/holttest1d/gfb-{old,new}/`, with the per-file list in
+`gfb-old/esp-compare.txt`; the OLD runs' disks were deleted.
+
+Not run: Windows's loader as the fallback, arm64, a derivative (elementary,
+Mint, Zorin), and `EFI/debian` picked as GRUB's directory. Unit tests cover
+them.
+
 ## Other repo changes Sparky support needs
 
 - **bs1-adopt**: its package install goes by `apt-get`, which Sparky has; no
@@ -802,18 +830,80 @@ fsmeta/judge comparison.
       `--reformat` of this one does not break, and `--removable` would
       overwrite it: the note only. Both are uncoded (code `other` in
       `--json`), as the boot stage's other notes and problems.
-    - Ubuntu's grub-install (2.12 and later, by grub2-common's version:
-      `grub_install_writes_fallback()`; Ubuntu, TUXEDO OS, Mint,
-      elementary, Zorin, KDE neon) writes the fallback path by default,
-      so there the fallback is overwritten with `EFI/<id>`'s loader,
-      another system's or not, with or without `--removable`. Only the
-      words differ: the note says "and is overwritten", the `--reformat`
-      problem says the same and asks for `--removable`, and the
-      pure-removable note below is not given. 2.12's default was seen
-      (docs/design/tuxedo.md); 2.14's is assumed the same. **Open, for
-      the user:** whether to keep another system's fallback there
-      (`--no-extra-removable`), and whether the `--reformat` problem
-      should go for these systems, since the fallback is renewed.
+    - Ubuntu's grub-install (Ubuntu, TUXEDO OS, Mint, elementary, Zorin,
+      KDE neon) writes the fallback path by default: shim as
+      `BOOTX64.EFI`, with `fbx64.efi` and `mmx64.efi`. **Decided (user,
+      2026-12-14):** load keeps it from doing so over another system's
+      fallback, with a boot entry (the usual dual boot) or without.
+      `others_fallback()` says it is another's only when the dump's ESP
+      inventory does: the fallback is a byte copy of no shim or GRUB in
+      `EFI/<id>` or another directory by one of this system's names, and
+      of an EFI binary in some other directory under `EFI/`
+      (`EFI/debian`, `EFI/fedora`, `EFI/systemd`, Windows's
+      `EFI/Microsoft/Boot/bootmgfw.efi`). Then the step is
+      `chroot T sh -c GRUB_KEEP_FALLBACK sh grub-install ...`, which gives
+      it `--no-extra-removable` when its own `--help` lists that option
+      (asked at load time, as `debian_grub_removable()` does), and `EFI/BOOT`
+      stays as restored. Whose grub-install it is comes from
+      grub2-common's version (`grub_install_is_ubuntus()`; the os-release
+      ID when the dump has none); Debian's and all others' commands are
+      unchanged. The rest is as it was:
+      - the system's own fallback (a copy of the shim or GRUB in
+        `EFI/<id>` or a second directory by one of its names, below;
+        also when another system's directory holds the same signed shim):
+        plain `grub-install`, which renews it;
+      - a copy of nothing found, so nobody's for certain (an old shim of
+        the system's own, after an update): plain `grub-install`, which
+        overwrites it, and the plan does not say so;
+      - no fallback: plain `grub-install`, which writes one;
+      - `--removable`: the user asked for it, `debian_grub_removable()`.
+
+      `EFI/<id>`, where GRUB is written, can itself be the other
+      system's: Ubuntu started from Debian's GRUB menu (`BootCurrent` is
+      Debian's entry), or elementary beside Debian with no entry and
+      Debian's fallback (S4 below). So whose the fallback is goes by
+      `own_efi_dirs()`: `<id>` when it is one of this system's names
+      (Calamares's label, the os-release ID, `GRUB_DISTRIBUTOR`'s first
+      word, `ubuntu` for Mint and elementary), else the directory of one
+      of those names, when the ESP has it with a shim or GRUB; else
+      `<id>`. Debian's fallback is then kept there too, and Ubuntu's own
+      is still renewed. **GRUB still goes to `EFI/debian`**, over Debian's
+      loader in it, which the plan says in a note when the fallback is
+      kept; which directory is picked is S4, the user's. The cost: a
+      system in a directory of a name of its own (`--bootloader-id=foo`),
+      beside another Ubuntu's `EFI/ubuntu` with another shim, has its own
+      fallback taken for another's: left as restored, and the note.
+
+      A system can also have two directories: the installer's, and the one
+      grub-install makes of `GRUB_DISTRIBUTOR` when it is run without
+      `--bootloader-id` (elementary's `EFI/ubuntu` and `EFI/elementary`,
+      Linux Lite's `EFI/Linux_Lite` and `EFI/linux`). So a copy of the
+      shim or GRUB in any directory by one of its names is not positively
+      another system's: plain `grub-install`, which renews it. The cost:
+      elementary, or Linux Lite (whose os-release ID is `ubuntu`), in a
+      directory of its own beside a real Ubuntu whose loader is the
+      fallback still overwrites it, as before; with no boot entry the
+      plan says so (the note "... and is overwritten", and the
+      `--reformat` problem for a GRUB copy, both as before).
+
+      The note and the `--reformat` problem above are Debian's, word for
+      word ("not renewed"), for a fallback that is kept; with a boot entry
+      there is neither, and the step's own comment in the plan says what
+      is kept and why. The problem is not raised where `<id>` is the
+      other system's directory and the fallback a copy of its GRUB
+      (elementary beside Debian, no entry): it was not before, and that
+      GRUB does not read the filesystem made again; the notes say it.
+      With a boot entry and `--no-nvram` a note says that no entry is
+      made and the fallback is the other system's, so the firmware does
+      not start this one by itself (before the change Ubuntu's loader was
+      there).
+      The pure-removable note below is not given for a fallback that
+      Ubuntu's 2.12 or later writes (`grub_install_writes_fallback()`).
+      2.12's default was seen (docs/design/tuxedo.md); 2.14's is assumed
+      the same. Not covered: the restored system's own later GRUB updates,
+      whose package scripts run grub-install with its default, as they did
+      on the source. No dump in the corpus has another system's fallback,
+      so no golden plan changed.
     - A pure-removable source: its GRUB only at the fallback path
       (`grub-install --removable`), no copy in any `EFI/<id>`, beside a
       stale directory (a leftover `EFI/arch`, the single candidate) or
@@ -873,6 +963,9 @@ fsmeta/judge comparison.
       change) and match it, the first word first, as the ID is; or (b)
       prefer `EFI/ubuntu` when the source's GRUB package version
       contains `ubuntu` (Ubuntu's builds carry it, Debian's do not).
+      The same wrong directory comes with entries, when the source was
+      started from the other system's GRUB menu: `BootCurrent` goes
+      before the system's own entry.
     Tests: the scenarios `sparky_no_nvram` (no longer ignored),
     `sparky_no_nvram_unnamed_dir` (step 5 on the dump's own `same_as`:
     `GRUB_DISTRIBUTOR` by `lsb_release`, the installer's directory

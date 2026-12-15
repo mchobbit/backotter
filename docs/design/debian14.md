@@ -197,3 +197,110 @@ WORK_DIR `/mnt/bko-ram/debian14-rehearse` and
 11. bko-holt has not been checked yet on LUKS2 under ZFS, or on restoring
     the key slots that hold `/home`'s and tank's key files. Both belong to
     the gate's bko-holt step.
+
+## The farm guest (debian14)
+
+`testvm/make-debian14.sh NAME ISO TEST_IMG WORK_DIR` builds the QEMU farm
+guest `debian14` from the bootstrap's own install, as `make-kubuntu.sh`
+builds kubuntu2604 and `make-peppermint.sh` builds peppermint. It runs the
+rehearsal in its guest mode: `DEBIAN14_GUEST=NAME` and
+`DEBIAN14_GUEST_SETUP=FILE` (the farm's setup script). A rehearsal never
+sets them, and its QEMU line, checks and boots are unchanged.
+
+- **The install** goes onto a 32 GiB virtio disk (vda, serial
+  `BKODEB14TEST`) with OVMF without Secure Boot (vm-run `--no-secure-boot`'s
+  firmware) and the host name NAME. The layout is the rehearsal's; the
+  mappings are `vda3_crypt`, `vda4_crypt` and `vda5_crypt`. The rescue boot
+  and its checks are the rehearsal's.
+- **The network card** sits first, in vm-run's PCI slot 2. The bootstrap
+  writes the rescue's name for the interface in `/etc/network/interfaces`
+  (ifupdown), so that name must be the one every farm boot has (`enp0s2`,
+  as mageia's guest).
+- **Its first boot** is the disk alone, on the rescue boot's variable
+  store, as kubuntu2604's. grub-install's `debian` entry is the only way to
+  `EFI/debian`: d-i makes no `EFI/BOOT` copy, so a fresh store would not
+  boot it. The passphrase is typed blind, as in the rehearsal, and the
+  rehearsal's checks run.
+- **The setup script** then runs in bs1-adopt's place:
+  - root and `tester` get one password (SHA-512), and
+    `/root/tester-password` goes;
+  - `console=tty0 console=ttyS0,115200n8` goes after d-i's
+    `GRUB_CMDLINE_LINUX_DEFAULT="quiet"`, then update-grub. It stops if
+    Plymouth is installed.
+
+  The initramfs, crypttab and the key files are unchanged. The run prints
+  `INSTALLED`.
+- **The check boot** boots the guest as `vm-run-options` says, with
+  `--snapshot`. The last `console=` is `/dev/console`, where cryptroot's
+  askpass asks, so `Please unlock disk vda3_crypt:` shows on ttyS0 and
+  `console-boot.py` types `console-passphrase` there. The keyboard no
+  longer reaches that prompt: askpass reads `/dev/console`. The boot must
+  show that prompt and ttyS0's `debian14 login:`, and the checks run over
+  SSH (`check-boot.txt`): no failed unit, the host name, the command line,
+  `/`, `/home` and tank on their mappings, crypttab's three lines,
+  BootCurrent `\EFI\debian\shimx64.efi`, zfs-dkms's module, sshd, both
+  passwords, no `/root/tester-password`. Then the qcow2 snapshot
+  `fresh-install` is taken.
+
+The guest dir holds `debian14.qcow2`, `console-passphrase`, `uefi-vars.fd`,
+`root-password`, `id_ed25519` (root's key) and `vm-run-options`:
+`--uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials
+BKODEB14TEST --memory 4096`.
+
+**ht1.sh and the guest.** ht1.sh takes the first of `console-passphrase`,
+`zfs-passphrase`, `luks-passphrase`, `luks-keyfile` and `recovery-key`.
+`console-passphrase` makes its boots go through `console-boot.py`, which
+types at the serial prompt. `luks-passphrase` would mean blind typing
+through the monitor, which this guest no longer needs. The same file is
+vm-mount's and load's key for all three volumes.
+
+- ht1.sh's key-file check (`keyfiles_record`) finds crypttab's two key
+  files. It then writes `FAIL initramfs: asked for a passphrase` into
+  `logs/source-keyfiles.txt` and `logs/restored-keyfiles.txt`, because the
+  root's prompt is in the serial log. The check compares only the `ok`
+  lines, so this fails nothing. The line is expected for this layout: the
+  root is typed by design.
+
+**The build** uses the rehearsal's reservation, `--reserve 10 16`. The
+stick's copy and the fake mybig512 with the ISO go in `TMPDIR`, inside the
+reservation (cmp-run.sh's `sudo -E` drops `TMPDIR`). The disk goes on
+`/bkoscratch` (`/bkoscratch/*-wt` is in janitor-rules.tsv). From the
+worktree, with the ISO and the rescue image that the rehearsal used
+copied to `/bkoscratch/debian14-wt/inputs/` on the host:
+
+```
+H=$(testvm/pick-host --reserve 10 16 --needs rescuer-uefi --needs debs) &&
+  rsync -a --delete --exclude .git --exclude target ./ "$H":backotter-work/debian14-wt/ &&
+  ssh "$H" 'mkdir -p /bkoscratch/debian14-wt/vms && cd ~/backotter-work &&
+    WEAR_TAG=debian14:guest setsid -f ./cmp-run.sh --reserve 10 16 env TMPDIR=/mnt/bko-ram \
+      ~/backotter-work/debian14-wt/testvm/make-debian14.sh debian14 \
+      /bkoscratch/debian14-wt/inputs/debian-testing-amd64-netinst.iso \
+      /bkoscratch/debian14-wt/inputs/rescue-test.img \
+      /bkoscratch/debian14-wt/vms/debian14 \
+      >/bkoscratch/debian14-wt/make-debian14.log 2>&1 </dev/null'
+```
+
+It ends with `Done: .../debian14.qcow2`, or with `make-debian14:` and the
+log to read. The guest is not published and not registered.
+
+**HoltTest1** runs on the same host, with this branch's bko-holt. Build it
+first with `build-holt.sh linux` from the copy's `holt/`, as for
+peppermint, into `/bkoscratch/debian14-wt/holt-bin`. Then link the guest
+and run it:
+
+```
+ssh "$H" 'test -e ~/backotter-work/vms/debian14 || ln -sn /bkoscratch/debian14-wt/vms/debian14 ~/backotter-work/vms/debian14
+  cd ~/backotter-work && WEAR_TAG=ht1:deb14a:debian14 HT_PORT=2695 HT_HOLT=/bkoscratch/debian14-wt/holt-bin/bko-holt \
+    setsid -f ./cmp-run.sh --reserve 12 4 sudo -E ~/backotter-work/debian14-wt/testvm/holttest1d/ht1.sh debian14 deb14a \
+    >/bkoscratch/debian14-wt/ht1-deb14a.log 2>&1 </dev/null'
+```
+
+- `HT_PORT` is a free by-hand port.
+- ram-sizes.tsv has no row for the guest. `--reserve 12 4` is an
+  estimate, not a measurement. A server install with zfs-dkms's toolchain
+  makes an image of perhaps 4 GiB; peaks run about 2.5 times the image
+  (guix15-luks). That gives a peak of about 10.5 GiB, and ceil(1.10 x
+  10.5 + 0.25) = 12. MEM is 4, as for every guest. The run's peak
+  replaces the estimate.
+- Records go to `/bkoscratch/holttest1d/deb14a/debian14/`. Remove the
+  `vms/debian14` link when done.

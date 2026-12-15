@@ -73,6 +73,22 @@
 # isn't ../../stick's.  PORT (default 3047, which no other bootstrap
 # rehearsal takes) must be free on 127.0.0.1; vm() checks it.
 #
+# DEBIAN14_GUEST=NAME, for testvm/make-debian14.sh (a rehearsal never sets
+# it), installs the test guest NAME: the rescue boot as above, its checks
+# made, with the host name NAME, a 32 GiB virtio disk (vda, the same
+# serial: the farm's bus; the mappings vda3_crypt, vda4_crypt, vda5_crypt),
+# OVMF without Secure Boot (vm-run --no-secure-boot's firmware, on the same
+# variable store: grub-install's NVRAM entry is the only way to EFI/debian)
+# and the network card first, in vm-run's PCI slot (2), so the interface
+# the bootstrap writes in /etc/network/interfaces is the farm's; then the
+# debian14 boot alone (the disk only, the passphrase typed blind as above),
+# its checks made, and, in BackShot1's adopt's place, the script
+# DEBIAN14_GUEST_SETUP=FILE run as root on it (bash -s, its output in
+# WORK_DIR/guest-setup.log), which makes the later boots ask for the
+# passphrase on the serial console.  No drive or nodrive boot.  Prints
+# INSTALLED in PASS's place; WORK_DIR/keys (id_ed25519, disk-passphrase),
+# WORK_DIR/vars.fd and DISK_DIR/internal.qcow2 are then the guest's.
+#
 # Run it under `cmp-run.sh --reserve 10 16` with WEAR_TAG=debian14:rehearse,
 # WORK_DIR /mnt/bko-ram/debian14-rehearse and
 # DISK_DIR=/bkoscratch/debian14-rehearse, on a host `testvm/pick-host
@@ -96,8 +112,17 @@ PORT=${4:-3047}
 HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKODEB14TEST HOST=deb14test
+GUEST=${DEBIAN14_GUEST:-}       # a guest's install (above)
 TDEV=nvme0n1 SIZE=40G           # the target disk
-RMAP=${TDEV}p3_crypt HMAP=${TDEV}p4_crypt TMAP=${TDEV}p5_crypt   # partman-crypto's names
+if [[ -n $GUEST ]]; then
+    [[ -n ${DEBIAN14_GUEST_SETUP:-} && -s $DEBIAN14_GUEST_SETUP ]] ||
+        { echo "debian14-bootstrap-qemu: DEBIAN14_GUEST needs DEBIAN14_GUEST_SETUP, the guest's setup script" >&2; exit 2; }
+    HOST=$GUEST TDEV=vda SIZE=32G
+fi
+# PP: the target's partitions' prefix, as the bootstrap's part() names them
+# (nvme0n1p3, vda3).
+case $TDEV in *[0-9]) PP=${TDEV}p ;; *) PP=$TDEV ;; esac
+RMAP=${PP}3_crypt HMAP=${PP}4_crypt TMAP=${PP}5_crypt   # partman-crypto's names
 BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the A100's was
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/debian14
@@ -126,7 +151,7 @@ mkdir -p "$W"
 W=$(cd "$W" && pwd)
 [[ -s $IMG && -s $ISO ]] || die "no $IMG or $ISO"
 K=$W/keys
-rm -rf "$K"; mkdir -p -m 700 "$K"
+rm -rf "$K"; mkdir -m 700 "$K"
 ssh-keygen -q -t ed25519 -N '' -C debian14-bootstrap-qemu -f "$K/id_ed25519"
 ssh-keygen -q -t ed25519 -N '' -C root@debian14-bootstrap-qemu -f "$K/ssh_host_ed25519_key"
 cp "$K/id_ed25519.pub" "$K/authorized_keys"
@@ -170,10 +195,20 @@ vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
     local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
     local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
     # Secure Boot's firmware with an empty store (off, but supported, as on
-    # the A100).
+    # the A100); a guest's: vm-run --no-secure-boot's, on a virtio disk.
     # shellcheck disable=SC2054  # QEMU's own commas
     local fw=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
               -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")
+    # shellcheck disable=SC2054  # QEMU's own commas
+    local nic=(-netdev "user,id=n,hostfwd=tcp:127.0.0.1:$PORT-:22" -device virtio-net-pci,netdev=n) first=()
+    if [[ -n $GUEST ]]; then
+        d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "virtio-blk-pci,drive=internal,serial=$SERIAL")
+        fw=(-machine q35 -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd")
+        # The card first, in vm-run's slot (its -nic's, after the VGA's):
+        # enp0s2, the name the bootstrap writes in /etc/network/interfaces
+        # (the rescue's), as mageia-bootstrap-qemu.sh's guest has it.
+        nic[3]+=,addr=0x2; first=("${nic[@]}"); nic=()
+    fi
     case ${2:-} in
     rescue) d+=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1" "${big[@]}") ;;
     drive) d+=("${big[@]}") ;;
@@ -187,8 +222,8 @@ vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
     qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 8192 -display none \
         -monitor "unix:$W/monitor-$1.sock,server,nowait" -qmp "unix:$W/qmp-$1.sock,server,nowait" \
         "${fw[@]}" -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd" \
-        -device qemu-xhci,id=usb -device virtio-rng-pci "${d[@]}" \
-        -netdev "user,id=n,hostfwd=tcp:127.0.0.1:$PORT-:22" -device virtio-net-pci,netdev=n \
+        ${first[@]+"${first[@]}"} -device qemu-xhci,id=usb -device virtio-rng-pci "${d[@]}" \
+        ${nic[@]+"${nic[@]}"} \
         -serial "file:$W/console-$1.log" </dev/null >"$W/qemu-$1.log" 2>&1 &
     qemu_pid=$!
 }
@@ -321,9 +356,9 @@ LUKS_FILES='sha256sum /etc/crypttab /etc/initramfs-tools/hooks/backshot1 /boot/i
 uuid='' huuid='' tuuid=''
 # volumes: the LUKS UUIDs of the root's, /home's and tank's volumes.
 volumes() {
-    uuid=$(on root "cryptsetup luksUUID /dev/${TDEV}p3" || true)
-    huuid=$(on root "cryptsetup luksUUID /dev/${TDEV}p4" || true)
-    tuuid=$(on root "cryptsetup luksUUID /dev/${TDEV}p5" || true)
+    uuid=$(on root "cryptsetup luksUUID /dev/${PP}3" || true)
+    huuid=$(on root "cryptsetup luksUUID /dev/${PP}4" || true)
+    tuuid=$(on root "cryptsetup luksUUID /dev/${PP}5" || true)
 }
 # adopt NAME: BackShot1 staged on the drive, as `backshot1 stage` does on
 # mybig512 (the keys are there already, from the rescue boot), then
@@ -403,8 +438,15 @@ booted() {
 
 if ((${#fails[@]} == 0)); then
     t0=$SECONDS
-    echo "== debian14: the disk and $BIG, from NVRAM, the passphrase typed at the initramfs's prompt"
-    vm debian14 drive
+    if [[ -n $GUEST ]]; then
+        # On the rescue boot's store, as kubuntu's guest: grub-install's
+        # NVRAM entry is the only way to EFI/debian (no EFI/BOOT copy).
+        echo "== debian14: the guest's disk alone, from NVRAM, the passphrase typed at the initramfs's prompt"
+        vm debian14
+    else
+        echo "== debian14: the disk and $BIG, from NVRAM, the passphrase typed at the initramfs's prompt"
+        vm debian14 drive
+    fi
     typer debian14 25 40 55 75 100 130 170 210
     shots debian14 15 30 45 70 120
     if wait_ssh root 500; then
@@ -414,7 +456,7 @@ if ((${#fails[@]} == 0)); then
         booted debian14
         on root 'cat /usr/lib/os-release; hostname; systemctl is-enabled ssh.service avahi-daemon.service zfs-import-cache.service;
                  findmnt -R /; lsblk -o NAME,SIZE,FSTYPE,FSVER,UUID,PARTTYPE; swapon --show; cat /etc/fstab /etc/crypttab;
-                 for d in /dev/nvme0n1p3 /dev/nvme0n1p4 /dev/nvme0n1p5; do cryptsetup luksDump $d | grep -E "^Version|^\s+[0-9]+: luks2|cipher:"; done;
+                 for d in /dev/'"$PP"'3 /dev/'"$PP"'4 /dev/'"$PP"'5; do cryptsetup luksDump $d | grep -E "^Version|^\s+[0-9]+: luks2|cipher:"; done;
                  ls -la /boot /etc/cryptsetup-keys.d; find /boot/efi -type f | sort; grep -E "^GRUB_" /etc/default/grub;
                  grep -E "^\s*(menuentry|submenu|linux) " /boot/grub/grub.cfg; cat /proc/cmdline; cat /sys/power/resume;
                  zpool status -P tank; zpool get -H compatibility,cachefile tank; zfs version; modinfo -n zfs; id tester; uname -r' \
@@ -425,16 +467,16 @@ if ((${#fails[@]} == 0)); then
         check "ssh and avahi are enabled" on root 'systemctl is-enabled -q ssh.service && systemctl is-enabled -q avahi-daemon.service'
         check "/ XFS, /home btrfs, tank on LUKS2 volumes p3, p4, p5" \
             on root "test \"\$(findmnt -no FSTYPE /)\" = xfs && test \"\$(findmnt -no FSTYPE /home)\" = btrfs &&
-                     for d in /dev/${TDEV}p3 /dev/${TDEV}p4 /dev/${TDEV}p5; do
+                     for d in /dev/${PP}3 /dev/${PP}4 /dev/${PP}5; do
                          test \"\$(cryptsetup luksDump \$d | sed -n 's/^Version:\\s*//p')\" = 2 || exit 1
                      done"
         check "the ESP vfat at /boot/efi (p1, 512 MiB at 1 MiB), /boot ext4 on p2, the swap p6 plain (4 GiB) and on, the resume device" \
-            on root "test \"\$(findmnt -no FSTYPE,SOURCE /boot/efi | tr -s ' ')\" = 'vfat /dev/${TDEV}p1' &&
-                     test \"\$(cat /sys/class/block/${TDEV}p1/start)\" = 2048 && test \"\$(cat /sys/class/block/${TDEV}p1/size)\" = 1048576 &&
-                     test \"\$(findmnt -no FSTYPE,SOURCE /boot | tr -s ' ')\" = 'ext4 /dev/${TDEV}p2' &&
-                     test \"\$(swapon --show=NAME --noheadings --raw)\" = /dev/${TDEV}p6 &&
-                     test \"\$(cat /sys/class/block/${TDEV}p6/size)\" = 8388608 &&
-                     test \"\$(cat /sys/power/resume)\" = \"\$(lsblk -dno MAJ:MIN /dev/${TDEV}p6 | tr -d ' ')\""
+            on root "test \"\$(findmnt -no FSTYPE,SOURCE /boot/efi | tr -s ' ')\" = 'vfat /dev/${PP}1' &&
+                     test \"\$(cat /sys/class/block/${PP}1/start)\" = 2048 && test \"\$(cat /sys/class/block/${PP}1/size)\" = 1048576 &&
+                     test \"\$(findmnt -no FSTYPE,SOURCE /boot | tr -s ' ')\" = 'ext4 /dev/${PP}2' &&
+                     test \"\$(swapon --show=NAME --noheadings --raw)\" = /dev/${PP}6 &&
+                     test \"\$(cat /sys/class/block/${PP}6/size)\" = 8388608 &&
+                     test \"\$(cat /sys/power/resume)\" = \"\$(lsblk -dno MAJ:MIN /dev/${PP}6 | tr -d ' ')\""
         check "fstab by UUID with d-i's options; crypttab: the root none, /home and tank their key files" \
             on root "grep -qE '^UUID=\\S+ +/ +xfs +defaults +0 +0$' /etc/fstab && grep -qE '^UUID=\\S+ +/boot +ext4 +defaults +0 +2$' /etc/fstab &&
                      grep -qE '^UUID=\\S+ +/boot/efi +vfat +umask=0077 +0 +1$' /etc/fstab && grep -qE '^UUID=\\S+ +/home +btrfs +defaults +0 +0$' /etc/fstab &&
@@ -445,8 +487,8 @@ if ((${#fails[@]} == 0)); then
                      grep -qx '$TMAP UUID=$tuuid /etc/cryptsetup-keys.d/$TMAP.key luks,discard' /etc/crypttab"
         check "the key files (400, 512 bytes) open p4 and p5; the root's volume has one key slot" \
             on root "for m in $HMAP:4 $TMAP:5; do f=/etc/cryptsetup-keys.d/\${m%:*}.key;
-                         test \"\$(stat -c %a.%s \$f)\" = 400.512 && cryptsetup open --test-passphrase --key-file=\$f /dev/${TDEV}p\${m#*:} || exit 1
-                     done; test \"\$(cryptsetup luksDump /dev/${TDEV}p3 | grep -cE '^\\s+[0-9]+: luks2')\" = 1"
+                         test \"\$(stat -c %a.%s \$f)\" = 400.512 && cryptsetup open --test-passphrase --key-file=\$f /dev/${PP}\${m#*:} || exit 1
+                     done; test \"\$(cryptsetup luksDump /dev/${PP}3 | grep -cE '^\\s+[0-9]+: luks2')\" = 1"
         check "the pool: zfs-dkms's module, imported from /etc/zfs/zpool.cache, mounted at /tank" \
             on root 'modinfo -n zfs | grep -q /updates/dkms/ && test -s /etc/zfs/zpool.cache && systemctl is-active -q zfs-import-cache.service &&
                      test "$(zfs get -H -o value mountpoint tank)" = /tank && test "$(zfs get -H -o value mounted tank)" = yes'
@@ -463,9 +505,21 @@ if ((${#fails[@]} == 0)); then
                      case $(getent shadow root | cut -d: -f2) in "!"*|"*"*) ;; *) exit 1 ;; esac'
         check "ifupdown brings the network up (networking.service), DHCP" on root 'systemctl is-active -q networking.service && grep -q "inet dhcp" /etc/network/interfaces'
         check "the passphrase is in no file of /etc, /root, /boot or /home" no_leak /etc /root /boot /home
-        echo "== debian14: BackShot1's bs1-adopt, twice"
-        adopt debian14
-        on root "umount $B" || true
+        if [[ -n $GUEST ]]; then
+            echo "== $GUEST: the guest's setup (guest-setup.log)"
+            if ((${#fails[@]} == 0)); then
+                set +e
+                ON_TIMEOUT=1800 on root 'bash -s' <"$DEBIAN14_GUEST_SETUP" >"$W/guest-setup.log" 2>&1
+                rc=$?
+                set -e
+                check "the guest's setup ran (exit $rc)" test "$rc" = 0
+                check "the passphrase is not in guest-setup.log" sh -c "! grep -qaF -f '$PASS' '$W/guest-setup.log'"
+            fi
+        else
+            echo "== debian14: BackShot1's bs1-adopt, twice"
+            adopt debian14
+            on root "umount $B" || true
+        fi
         vm_off root 'systemctl poweroff'
     else
         typer_stop
@@ -473,6 +527,11 @@ if ((${#fails[@]} == 0)); then
         fails+=(debian14-boot)
     fi
     vm_kill
+fi
+if [[ -n $GUEST ]]; then
+    if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
+    echo INSTALLED
+    exit 0
 fi
 
 if ((${#fails[@]} == 0)); then

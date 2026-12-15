@@ -445,7 +445,7 @@ rule for grub-install's directory in an ESP at /boot for Obarun (Gentoo's
 `FsObarun`). Its judge figures were obarun2's. Its kept state is
 `/bkoscratch/holttest1d/obarun1/obarun` (5.7 GiB).
 
-The restore output is **awaiting the user's approval**.
+The user approved this restore output on 2026-12-15.
 
 ## Gate
 
@@ -455,6 +455,6 @@ The restore output is **awaiting the user's approval**.
 | QEMU rehearsal | PASS 2026-12-15 (run 2, Clementi) |
 | bko-holt support | done 2026-12-15: osrel row, scenario, 66 arm in BackShot1's scripts (no restore output change) |
 | Adversarial review | done 2026-12-15 (High, Opus): nothing serious in a6e7f5d1; its script findings fixed in a274bac5 |
-| HoltTest + fsmeta/judge, user approval | HoltTest1 `obarun2` PASS 2026-12-15 (Cinqcent; fsmeta 0 differences, judge 0 of 558): awaiting the user's approval |
+| HoltTest + fsmeta/judge, user approval | HoltTest1 `obarun2` PASS 2026-12-15 (Cinqcent; fsmeta 0 differences, judge 0 of 558): approved by the user 2026-12-15 |
 | BackShot1 (testbed the user names) | not started |
 | bs1-all.md row, memory note | not started |

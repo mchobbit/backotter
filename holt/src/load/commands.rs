@@ -3029,7 +3029,16 @@ impl Builder<'_> {
         let level = s(&md, "level").unwrap_or_default();
         let n = num(&md, "raid_disks").unwrap_or(0) as usize;
         let mut slots: Vec<String> = vec!["missing".into(); n];
+        // Members outside the array's slots (sysfs slot `none` or
+        // `journal`): hot spares, counted with --spare-devices, and the
+        // RAID4/5/6 write journal, given with --write-journal; mdadm
+        // refuses more devices than --raid-devices without them.  A member
+        // the kernel had marked faulty and taken out of its slot is left
+        // out, with a note: it held nothing of the array's.
+        let mut spares: Vec<String> = Vec::new();
+        let mut journals: Vec<String> = Vec::new();
         let mut first_member = None;
+        let mut first_active = None;
         // (source device, node here) of each member, for open.
         let mut members: Vec<(String, String)> = Vec::new();
         for m in md
@@ -3039,15 +3048,39 @@ impl Builder<'_> {
             .flatten()
         {
             let dev = s(m, "device").unwrap_or_default();
-            first_member.get_or_insert(dev.clone());
             let node = self.names.dev(&dev).unwrap_or_else(|| format!("<{dev}>"));
-            members.push((dev.clone(), node.clone()));
-            match s(m, "slot").and_then(|x| x.parse::<usize>().ok()) {
-                Some(i) if i < n => slots[i] = node,
-                _ => slots.push(node), // a spare
+            let slot = s(m, "slot").unwrap_or_default();
+            let state = s(m, "state").unwrap_or_default();
+            let has = |w: &str| state.split(',').any(|x| x.trim() == w);
+            match slot.parse::<usize>().ok() {
+                Some(i) if i < n => {
+                    first_active.get_or_insert(dev.clone());
+                    slots[i] = node.clone();
+                }
+                _ if slot == "journal" || has("journal") => journals.push(node.clone()),
+                _ if has("faulty") => {
+                    self.notes.push(format!(
+                        "md array {name}: its member {dev} was marked faulty and out of the array (slot {}): it is left out, as the source's array ran without it; {node} gets only its partition",
+                        if slot.is_empty() { "not recorded" } else { slot.as_str() }
+                    ));
+                    continue;
+                }
+                _ => spares.push(node.clone()), // a hot spare
             }
+            first_member.get_or_insert(dev.clone());
+            members.push((dev, node));
         }
-        let sb = first_member
+        if journals.len() > 1 {
+            self.problems.push(format!(
+                "md array {name}: the dump gives it {} write journals ({}); md takes one",
+                journals.len(),
+                journals.join(", ")
+            ));
+        }
+        // The superblock's figures (version, data offset, bitmap) from a
+        // member in a slot: a spare's or journal's may differ.
+        let sb = first_active
+            .or(first_member)
             .and_then(|m| self.layout.content(&m).cloned())
             .unwrap_or(Value::Null);
         let meta = s(&md, "metadata_version")
@@ -3063,6 +3096,12 @@ impl Builder<'_> {
             format!("--level={level}"),
             format!("--raid-devices={n}"),
         ];
+        if !spares.is_empty() {
+            a.push(format!("--spare-devices={}", spares.len()));
+        }
+        if let Some(j) = journals.first() {
+            a.push(format!("--write-journal={j}"));
+        }
         if let Some(c) = num(&md, "chunk_size").filter(|&c| c > 0 && level != "raid1") {
             a.push(format!("--chunk={}K", c / 1024));
         }
@@ -3097,6 +3136,7 @@ impl Builder<'_> {
             if bitmap { "internal" } else { "none" }
         ));
         a.extend(slots);
+        a.extend(spares);
         out.push(Cmd {
             argv: a,
             why: Some(format!("md array {name} ({level})")),

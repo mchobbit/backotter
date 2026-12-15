@@ -10809,3 +10809,74 @@ fn a_gap_in_btrfs_devids_is_made_or_said() {
         b.notes
     );
 }
+
+/// cmds-1, the members md_create_counts_a_hot_spare leaves out: a RAID5
+/// write journal (sysfs slot `journal`) is given with --write-journal, not
+/// counted as a raid or spare device, and is assembled with the rest; a
+/// member the kernel marked faulty and took out of its slot (slot `none`)
+/// is left out of both, with a note.
+#[test]
+fn md_create_gives_a_journal_and_leaves_out_a_faulty_member() {
+    let mut v = corpus_value("ubuntu26-raid");
+    add_disk_like(&mut v, "vdd", "vde");
+    add_disk_like(&mut v, "vdd", "vdf");
+    let md = at_mut(&mut v, &["storage", "md_arrays", "0"]);
+    let slaves = at_mut(md, &["slaves"]).as_array_mut().unwrap();
+    slaves.push("vde2".into());
+    slaves.push("vdf2".into());
+    *at_mut(md, &["md", "level"]) = "raid5".into();
+    *at_mut(md, &["md", "layout"]) = "2".into();
+    let members = at_mut(md, &["md", "members"]).as_array_mut().unwrap();
+    members.push(
+        crate::json::parse(r#"{"device": "vde2", "slot": "journal", "state": "journal"}"#).unwrap(),
+    );
+    members.push(
+        crate::json::parse(r#"{"device": "vdf2", "slot": "none", "state": "faulty"}"#).unwrap(),
+    );
+    let b = zfsmirror_built(
+        &v.compact(),
+        &[
+            ("vda", "vda"),
+            ("vdb", "vdb"),
+            ("vdc", "vdc"),
+            ("vdd", "vdd"),
+            ("vde", "vde"),
+            ("vdf", "vdf"),
+        ],
+    );
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let a = &b
+        .stage(Stage::Assemble)
+        .iter()
+        .find(|c| {
+            c.argv
+                .starts_with(&["mdadm".to_string(), "--create".to_string()])
+        })
+        .expect("an mdadm --create")
+        .argv;
+    assert!(a.contains(&"--raid-devices=4".to_string()), "{a:?}");
+    assert!(a.contains(&"--write-journal=/dev/vde2".to_string()), "{a:?}");
+    assert!(!a.iter().any(|x| x.starts_with("--spare-devices")), "{a:?}");
+    let devices: Vec<&String> = a[3..].iter().filter(|x| !x.starts_with("--")).collect();
+    assert_eq!(
+        devices,
+        ["/dev/vda2", "/dev/vdb2", "/dev/vdc2", "/dev/vdd2"],
+        "{a:?}"
+    );
+    assert!(!a.iter().any(|x| x.contains("vdf2")), "{a:?}");
+    assert!(
+        b.notes
+            .iter()
+            .any(|n| n.contains("vdf2") && n.contains("faulty")),
+        "{:?}",
+        b.notes
+    );
+    // open assembles the journal with the members, not the faulty one.
+    let all = text(b.stage(Stage::Open));
+    let assemble = all
+        .lines()
+        .find(|l| l.contains("mdadm --assemble"))
+        .expect("open's mdadm --assemble");
+    assert!(assemble.contains("/dev/vde2"), "{assemble}");
+    assert!(!assemble.contains("/dev/vdf2"), "{assemble}");
+}

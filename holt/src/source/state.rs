@@ -113,7 +113,50 @@ pub struct State {
     /// `crate::boot::TREE_ESP_DIR` (D9, E2): what a dump chrooted into the
     /// altroot lists there (`crate::sys::SourceChroot::tree_esps`).
     pub tree_esps: Vec<crate::sys::TreeEsp>,
+    /// What the installed system mounts over its own root from directories
+    /// of it (deepin 25's layers, `open`'s `deepin`): a dump chrooted into
+    /// the altroot mounts them for itself (`super::view::enter`).  Empty on
+    /// every other system.
+    pub view: Vec<View>,
     pub steps: Vec<Step>,
+}
+
+/// One mount the installed system makes over its root from directories
+/// already in it: at AT, DIRS as an overlay's read-only layers, the upper
+/// first, or a bind mount when there is one.  Paths are from its root, with
+/// no `/` at either end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct View {
+    pub at: String,
+    pub dirs: Vec<String>,
+}
+
+/// A state document's `view`; empty when there is none, or when any path in
+/// it isn't a plain one of the bytes deepin's names have (an overlay's
+/// options are a list by `,` and `:`).
+pub fn view_of(v: &Value) -> Vec<View> {
+    let ok = |p: &str| {
+        p.split('/').all(|c| {
+            !matches!(c, "" | "." | "..")
+                && c.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        })
+    };
+    v.get_arr("view")
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|x| {
+            let at = x.get_str("at").filter(|p| ok(p))?.to_string();
+            let dirs = x
+                .get_arr("dirs")?
+                .iter()
+                .map(|d| d.as_str().filter(|p| ok(p)).map(str::to_string))
+                .collect::<Option<Vec<String>>>()?;
+            (!dirs.is_empty()).then_some(View { at, dirs })
+        })
+        .collect::<Option<Vec<View>>>()
+        .unwrap_or_default()
 }
 
 /// The state's `tree_esps` as JSON.
@@ -176,6 +219,20 @@ impl State {
                 "tree_esps",
                 (!self.tree_esps.is_empty()).then(|| tree_esps_json(&self.tree_esps)),
             )
+            .set_some(
+                "view",
+                (!self.view.is_empty()).then(|| {
+                    self.view
+                        .iter()
+                        .map(|v| {
+                            Obj::new()
+                                .set("at", v.at.as_str())
+                                .set("dirs", v.dirs.clone())
+                                .build()
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
             .set(
                 "steps",
                 self.steps.iter().map(Step::to_json).collect::<Vec<_>>(),
@@ -218,6 +275,7 @@ impl State {
             altroot,
             etc_upper: v.get_str("etc_upper").map(str::to_string),
             tree_esps: tree_esps_of(&v),
+            view: view_of(&v),
             steps,
         }))
     }

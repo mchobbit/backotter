@@ -7,6 +7,7 @@ import argparse
 import importlib.machinery
 import importlib.util
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -313,7 +314,7 @@ class BootAVarsTest(unittest.TestCase):
 
         class VM:
             def __init__(self, a, name, disks, **kw):
-                seen.update(kw, name=name)
+                seen.update(kw, name=name, disks=disks)
 
             def wait_ssh(self):
                 return False        # boot A stops here: nothing else runs
@@ -322,7 +323,7 @@ class BootAVarsTest(unittest.TestCase):
                 pass
         for name, fake in (("VM", VM), ("overlay", lambda path, backing, size=None: path),
                            ("own_data", lambda p: 0),
-                           ("spike", lambda: types.SimpleNamespace(guest_disks=lambda gdir, g: ["d0"]))):
+                           ("spike", lambda: types.SimpleNamespace(guest_disks=lambda gdir, g: ["d0", "d1"]))):
             self.addCleanup(setattr, sbq, name, getattr(sbq, name))
             setattr(sbq, name, fake)
         a = argparse.Namespace(work=self.work, vms=self.root)
@@ -330,6 +331,27 @@ class BootAVarsTest(unittest.TestCase):
         self.assertEqual(seen["vars_file"], os.path.join(self.work, "q40-void-zbm-enc-vars.fd"))
         with open(seen["vars_file"], "rb") as f:
             self.assertEqual(f.read(), b"GUEST-NVRAM")
+        # The stick boots first, and every disk has a bootindex: OVMF deletes the entries
+        # of the disks QEMU's boot order doesn't name (Q40 void-zbm-enc, deepin's A and B).
+        index = [re.search(r"serial=(\w+),bootindex=(\d+)", " ".join(d)) for d in seen["disks"]]
+        self.assertEqual([m and m.groups() for m in index], [("BKOSTICK", "1"), ("BKOS1D0", "2"), ("BKOS1D1", "3")])
+        # A guest without a store of its own has nothing to lose: its disks as ever.
+        self.guest("--uefi")
+        sbq.stack_run(a, sbq.Results(self.work), "Q40", "void-zbm-enc")
+        self.assertIsNone(seen["vars_file"])
+        self.assertEqual(["bootindex" in " ".join(d) for d in seen["disks"]], [True, False, False])
+
+    def test_the_backups_layout_has_the_guests_entries(self):
+        usb = {"number": "0003", "description": "UEFI QEMU USB", "file": None}
+        own = {"number": "0002", "description": "ZFSBootMenu", "file": r"\EFI\ZBM\VMLINUZ.EFI", "partition": {"number": 1, "device": "nvme0n1p1"}}
+        for efi, want in (({"entries": [usb, own]}, []), ({"entries": [usb]}, ["Q"]), ({"entries": []}, ["Q"]), (None, ["Q"]),
+                          # an entry on a partition of no disk of the guest's
+                          ({"entries": [own | {"partition": {"number": 1, "device": None}}]}, ["Q"])):
+            with self.subTest(efi):
+                failed = []
+                res = types.SimpleNamespace(check=lambda c, ok, what: ok or failed.append(c))
+                sbq.nvram_check(res, "Q", "g", {"efi": efi})
+                self.assertEqual(failed, want)
 
     def test_restore_starts_fresh(self):
         # Boot B is a new machine's: rt_restore copies OVMF's own store, never the guest's.

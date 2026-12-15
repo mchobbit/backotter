@@ -123,8 +123,13 @@ the BackOtter menu and never back up or restore:
 menu waits as usual.  Remote access then needs `authorized_keys` as well.
 
 `bko-holt stick --boot-default ID [--boot-timeout N]` writes the file;
-`--boot-default none` removes it.  No image ships one, so a stick boots
-nothing by itself unless someone asked.
+`--boot-default none` removes it.  It runs only on Linux started off that
+very stick (holt/src/stick/boot.rs): it finds the partition through the
+disk the running system was started from (`/cdrom`, or `live-media=`), so
+it can't write a stick that is merely plugged in, nor from another
+computer; README.txt says so for someone who finds the partition in a file
+manager.  No image ships one, so a stick boots nothing by itself unless
+someone asked.
 
 ## The image marker, inside the image
 

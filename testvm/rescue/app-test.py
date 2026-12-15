@@ -16,7 +16,9 @@ with its directory, once bko-rescue ends, SIGTERM included; a repository
 that isn't the stick's, its help screen, and a bug report kept in RAM when
 the stick's partition can't be mounted; Type a location with no stick;
 the dry-run lock (BKO_HOLT_NO_COMMIT=1 in every bko-holt call, and a stop
-when bko-holt doesn't confirm it); and the Network screen.  Every screen
+when bko-holt doesn't confirm it); a bko-holt older than a flag bko-rescue
+passes (holt-json.md's open question 50), and the fake's refusal of a flag
+its api doesn't list; and the Network screen.  Every screen
 goes through screen.py's interpreter, which fails on any sequence the
 profile may not send; the screens named are compared with golden files in
 testvm/rescue/screens/app-*.txt as BKO_RESCUE_GOLDEN says (check, report,
@@ -29,6 +31,7 @@ import os
 import shutil
 import signal
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -422,6 +425,71 @@ def test_dry_run():
     calls = r.secrets_checked(2)
     holt = [c for c in calls if c["argv"][:1] in (["--version"], ["stick"])]
     check(len(holt) == 2 and all(c["no_commit_env"] == "1" for c in holt), "dry run: every bko-holt call under the lock")
+
+
+def older_holt(name, scen, drop):
+    """A copy of scenario SCEN in TMP whose api document lists none of
+    DROP: a bko-holt from before them (holt-json.md's open question 50)."""
+    d = os.path.join(TMP, "scen-" + name)
+    shutil.copytree(os.path.join(HERE, "scenarios", scen), d)
+    p = os.path.join(d, "01-version", "stdout")
+    with open(p) as f:
+        doc = json.load(f)
+    doc["features"] = [f for f in doc["features"] if f not in drop]
+    with open(p, "w") as f:
+        f.write(json.dumps(doc, separators=(",", ":")) + "\n")
+    return d
+
+
+def test_older_holt():
+    """Open question 50: a bko-holt without a flag every restore passes
+    stops at the start; one without ssh_key stops an sftp address on
+    Repository, before the host key or a password; and fake-bko-holt
+    refuses a flag its api doesn't list, as an older bko-holt does."""
+    r = Run("older-holt-only-disk", holt=older_holt("only-disk", "app-three", ("only_disk", "wipe_secret", "ssh_key")))
+    r.d.wait("Problem: this stick's bko-holt")
+    check(r.says("older than this bko-rescue") and r.says("(--only-disk)"), "older bko-holt: no --only-disk, said at the start")
+    r.d.signal(signal.SIGTERM)
+    r.finish(143)
+    calls = [c for c in r.calls() if "argv" in c]
+    check([c["argv"] for c in calls] == [["--version", "--json"]], "older bko-holt: only --version asked (%s)" % [c["argv"][:2] for c in calls])
+    # Without wipe_secret alone: refused at the start in a run that may
+    # write; a dry run, which never passes --wipe-secret, goes on.
+    r = Run("older-holt-wipe-secret", holt=older_holt("wipe-secret", "app-three", ("wipe_secret",)))
+    r.d.wait("Problem: this stick's bko-holt")
+    check(r.says("older than this bko-rescue") and r.says("(--wipe-secret)") and not r.says("(--only-disk)"),
+          "older bko-holt: no --wipe-secret, said at the start")
+    r.d.signal(signal.SIGTERM)
+    r.finish(143)
+    calls = [c for c in r.calls() if "argv" in c]
+    check([c["argv"] for c in calls] == [["--version", "--json"]], "older bko-holt: only --version asked (%s)" % [c["argv"][:2] for c in calls])
+    r = Run("older-holt-wipe-secret-dry", args=["--dry-run"], holt=older_holt("wipe-secret-dry", "app-dry", ("wipe_secret",)))
+    r.d.wait("Which machine is this?")
+    check(not r.says("older than this bko-rescue"), "older bko-holt: a dry run without --wipe-secret goes on")
+    r.d.signal(signal.SIGTERM)
+    r.finish(143)
+    r = Run("older-holt-sftp", holt=older_holt("sftp", "app-three", ("ssh_key",)))
+    d = r.d
+    d.wait("Which machine is this?")
+    d.keys("Down", "Enter")
+    d.wait("Problem: this stick can't restore from an sftp server")
+    check(r.says("lovelace's backups are at sftp://nas.local/backotter/lovelace") and r.says("(--ssh-key)"), "older bko-holt: an sftp address stopped on Repository")
+    d.keys("Esc")
+    d.wait("Which machine is this?")
+    d.signal(signal.SIGTERM)
+    r.finish(143)
+    calls = r.secrets_checked(0)
+    check([c["argv"][:1] for c in calls] == [["--version"], ["stick"]], "older bko-holt: nothing run for the sftp address (%s)" % [c["argv"][:2] for c in calls])
+    # The fake itself: --ssh-key to a bko-holt whose api doesn't list it.
+    scen = older_holt("fake", "app-lovelace", ("ssh_key",))
+    log = os.path.join(TMP, "fake-refuses.log")
+    env = dict(os.environ, FAKE_BKO_HOLT_SCENARIO=scen, FAKE_BKO_HOLT_LOG=log)
+    p = subprocess.run([HOLT, "load", "/nonexistent/layout.json", "--json", "--through", "plan", "--repo", "sftp://nas.local/backotter/lovelace",
+                        "--ssh-key", "/nonexistent/ssh-key"], env=env, capture_output=True, text=True, timeout=30)
+    doc = json.loads(p.stdout) if p.stdout.strip() else {}
+    check(p.returncode == 2 and doc.get("code") == "bad_args" and '"--ssh-key"' in doc.get("text", ""), "fake: an unlisted --ssh-key refused as bad arguments (%s %r)" % (p.returncode, p.stdout[:200]))
+    with open(log) as f:
+        check(any(json.loads(l).get("refused") == "--ssh-key" for l in f), "fake: the refusal logged")
 
 
 def disks_to_review(r, dry=False):
@@ -992,7 +1060,7 @@ def test_restore_plain():
 
 
 TESTS = [test_shell_and_back, test_full_utf8_colour, test_machine_no_layout, test_full_ascii_vt220, test_recovery_key, test_plain, test_plain_signals,
-         test_mismatch_and_report, test_location_with_no_stick, test_dry_run, test_network, test_disks_to_review, test_disks_dry_run, test_disks_fill_lv, test_disks_kept_headers, test_disks_older_backup, test_disks_unchecked, test_disks_nosince,
+         test_mismatch_and_report, test_location_with_no_stick, test_dry_run, test_older_holt, test_network, test_disks_to_review, test_disks_dry_run, test_disks_fill_lv, test_disks_kept_headers, test_disks_older_backup, test_disks_unchecked, test_disks_nosince,
          test_snapshot_newest_unchecked, test_snapshot_lone_unchecked,
          test_restore_to_done, test_restore_dry_run, test_go_on_commands, test_restore_fail_help_try_again, test_restore_wiped_try_again, test_restore_stop, test_restore_plain]
 

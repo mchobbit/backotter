@@ -1320,7 +1320,10 @@ Still failing:
 - Q40 void-zbm-enc (harness): HN3 not enough.  OVMF deletes the guest's
   ZFSBootMenu entries in boot A, because only the stick has a bootindex.
   Fix: give the source disks a bootindex too, or boot the stick by
-  BootNext.
+  BootNext.  2026-12-14: the disks have one now (after the stick's) when
+  boot A runs on the guest's own NVRAM, and a check wants the guest's entry
+  in the backup's layout.  deepin-stick-qemu.py's first run failed the same
+  way; not yet rerun for either guest.
 - Q38 ubuntu26-raid-ownesp (harness): bko-holt refuses as intended; the
   regex allows one device, the guest has three.
 - Q41 zfsmirror drop0 (harness): the /boot/efi check is applied to a BIOS

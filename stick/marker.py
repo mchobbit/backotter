@@ -67,9 +67,14 @@ REQUIRED_FEATURES = {
 # (holt-json.md's open question 32).  A bko-holt from 26a79e4a passes the
 # time on without listing it, and an image build shouldn't stop for that;
 # the backup tool warns of such a stick at every write (layouts_since_missing).
+# ssh_key, so the image's bko-rescue restores from an sftp server: without it
+# bko-rescue stops an sftp address at Repository (holt-json.md's open question
+# 50).  The image round refuses a holt-bin older than its rescue-bin needs
+# (img_round.py's RESCUE_HOLT_FLOORS); this says it of any marker's bko-holt.
 WANTED_FEATURES = {
-    "layouts_since": ("tell a backup whose check failed from an older one (holt-json.md's open question 32)",
-                      "385dda00"),
+    "layouts_since": ("tell a backup whose check failed from an older one (holt-json.md's open question 32; "
+                      "the backup tool warns at each write to such a stick)", "385dda00"),
+    "ssh_key": ("restore from an sftp server with bko-rescue (holt-json.md's open question 50)", "dd49f613"),
 }
 PLATFORMS = ("linux", "freebsd", "netbsd", "openbsd", "dragonfly", "illumos", "haiku")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -158,8 +163,8 @@ def holt_api(path: str, unnamed_ok: bool = False) -> tuple[list[int], list[str] 
     for f, (what, since) in WANTED_FEATURES.items():
         if isinstance(have, list) and f not in have:
             print(f"marker: warning: bko-holt {doc.get('version')} lists no {f} in its features, so its image "
-                  f"may not {what}; the backup tool warns at each write to such a stick; refresh holt-bin "
-                  f"(img-refresh-holt.sh) to a bko-holt at or after {since}", file=sys.stderr)
+                  f"may not {what}; refresh holt-bin (img-refresh-holt.sh) to a bko-holt at or after {since}",
+                  file=sys.stderr)
     return s, features(doc, path, unnamed_ok)
 
 

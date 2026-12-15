@@ -900,6 +900,36 @@ class PromoteRescue(unittest.TestCase):
         r = self.pb("--sets", "rescue-bin", "cage")
         self.assertIn("cage rescue-bin: up to date (7 files)", r.stdout)
 
+    def test_under_a_locale_that_sorts_otherwise(self):
+        # 2026-12-15 (promote-bins.sh --sets holt-bin,rescue-bin all, on Bigfoot): the lists are
+        # sorted in C's order, ./SHA256SUMS before ./freebsd/; comm under en_US.UTF-8 called them
+        # unsorted ("comm: file 1 is not in sorted order") and could have miscounted.  A copy of
+        # one file, and a file there that the source hasn't (README: C puts it before ./freebsd/).
+        loc = next((n for n in subprocess.run(["locale", "-a"], capture_output=True, text=True).stdout.split()
+                    if n.lower().replace("-", "") == "en_us.utf8"), None) if shutil.which("locale") else None
+        if not loc:
+            self.skipTest("no en_US.UTF-8 locale here")
+        env = {"LC_ALL": loc, "LANG": loc}
+        r = self.w.run([RD.PROMOTE, "--sets", "rescue-bin", "cage"], env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("cage rescue-bin: 7 of 7 files copied from chopin, all 7 checked by sha256", r.stdout)
+        self.assertNotIn("sorted order", r.stderr)
+        self.w.put("cage", f"{self.rb}/linux/COMMIT", H40 + "\n")
+        self.w.put("cage", f"{self.rb}/README", "a file only cage has\n")
+        r = self.w.run([RD.PROMOTE, "--dry-run", "--sets", "rescue-bin", "cage"], env=env)
+        self.assertIn("cage rescue-bin: would copy 1 of 7 files (./linux/COMMIT); "
+                      "1 there that chopin hasn't (./README), kept", r.stdout)
+        self.assertNotIn("sorted order", r.stderr)
+        r = self.w.run([RD.PROMOTE, "--sets", "rescue-bin", "cage"], env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("cage rescue-bin: 1 of 7 files copied from chopin, all 7 checked by sha256; "
+                      "1 there that chopin hasn't (./README), kept", r.stdout)
+        self.assertNotIn("sorted order", r.stderr)
+        self.assertEqual(self.w.read("cage", f"{self.rb}/linux/COMMIT"), R40 + "\n")
+        r = self.w.run([RD.PROMOTE, "--sets", "rescue-bin", "cage"], env=env)
+        self.assertIn("cage rescue-bin: up to date (7 files; 1 there that chopin hasn't (./README), kept)", r.stdout)
+        self.assertNotIn("sorted order", r.stderr)
+
     def test_a_default_promotion_takes_it(self):
         r = self.pb("--dry-run", "cage")
         self.assertIn("promoting bko-bin, cmp-bin, holt-bin, rescue-bin from chopin", r.stdout)

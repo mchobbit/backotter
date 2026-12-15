@@ -1,0 +1,341 @@
+# Nitrux support (NX Overlayroot over XFS, NUTS updates, OpenRC)
+
+2026-12-15. Asked for by the user: add Nitrux 7.x (the latest release) to
+bko-holt's supported Linux OSes, on the branch `os/nitrux` (CLAUDE.md "OS
+branches", docs/os-branches.md). This is the gate's first item: sources, the
+installer's layout, what is read-only, how updates are applied, what a
+restore must recreate, and the unverified assumptions. **Not yet approved;
+nothing is built.** The decisions are in the last section.
+
+It is written against the other immutable systems bko-holt supports:
+Vanilla OS (docs/design/vanillaos.md, ABRoot's A/B roots), Aeon/MicroOS
+(docs/design/aeon.md, transactional btrfs snapshots), the ostree systems
+(docs/design/bazzite.md, docs/design/gnome-os.md) and deepin 25
+(docs/design/deepin.md, overlays mounted by the initramfs over filesystems
+read as they are on disk). Puppy (docs/design/puppy.md) is the precedent for
+an overlay whose upper and lower are read from their partitions, never
+through the merged `/`.
+
+**Conventions.** est. marks an estimate. Every Nitrux fact carries where it
+comes from:
+
+- **[src]**: a file in a `Nitrux/*` GitHub repository, read 2026-12-15 at
+  these commits: `calamares-settings-nitrux` 93d5075e (package 2.6.2),
+  `overlayroot` 2e61d351 (nx-overlayroot 0.50.3), `nuts-cpp` a96f222d,
+  `nuts-cpp-settings` 979dcafc, `nuts-cpp-components` 7e097fc5,
+  `nitrux-base-files` b20df75e, `nitrux-rescue-mode` 9c352007, `iso-tool`
+  d05974be, `openrc-config` bd084d32. Copies were kept in the session's
+  scratchpad, not in the repo.
+- **[doc]**: nxos.org (the 7.0.0 announcement, the changelog feed, the
+  documentation pages "immutable-architecture" and
+  "automated-partitioning-options"), and the SourceForge project
+  `nitruxos` (file listings, `Release/SHA512/*.sha512`,
+  `Release/GPG_SIG/*.asc`).
+- *check*: not seen in any source, or the sources disagree; settled on the
+  first install (N1) before code that depends on it.
+
+Nothing was downloaded beyond those text files, and nothing was installed.
+When the image (once installed) and the sources disagree, the image wins.
+Code references to this repo are to `origin/main` at 7e83c4a7.
+
+## Summary
+
+- **Release.** Nitrux 7.0.0 (2026-10-01, [doc]) is the newest. The ISOs
+  on SourceForge are a re-spin dated 2026-10-08. 7.1.0 is in development
+  (`nitrux-base-files` and Calamares' `branding.desc` already say 7.1.0,
+  [src]), with no ISO yet. The target is the **mesa** ISO (for AMD and
+  Intel GPUs, [doc]; "nvopen" is the NVIDIA one).
+- **The disk** (Calamares' automated layout, [src] `partition.conf`):
+  GPT; ESP at `/boot/efi`; **`NX_ROOT` XFS at `/`** (23%, holding
+  `/boot`); **`NX_HOME` f2fs at `/home`** (67%); **`NX_VAR_LIB` f2fs at
+  `/var/lib`** (10%); a swap partition `SWAP`. With encryption, each is
+  its own LUKS2 container (*check*), and GRUB unlocks the root
+  (`GRUB_ENABLE_CRYPTODISK=true`; `/boot` isn't separate).
+- **What is read-only.** NX Overlayroot (a fork of Ubuntu's overlayroot,
+  "tmpfs" mode only) runs in the initramfs from `overlayroot=tmpfs:swap=1,recurse=0`
+  on the kernel line. It moves the real XFS root to **`/media/root-ro`**
+  (read-only), puts a **tmpfs** upper at `/media/root-rw`, and mounts the
+  overlay as `/`. With `recurse=0`, `/home` and `/var/lib` stay ordinary
+  read-write mounts. Every other write under `/`, `/etc` included, is gone
+  at the next boot.
+- **How updates are applied.** NUTS (`nuts-cpp` 3.0.3) has no A/B scheme.
+  It `xfsdump`s NX_ROOT into `/home/.nuts/xfs/`, downloads a signed OTA
+  squashfs, and inside `overlayroot-chroot` (the real root, made writable)
+  unpacks `.deb`s with dpkg, then runs `update-initramfs -c -k all` and
+  `update-grub`. Rollback is a GRUB entry that boots a rescue mode, which
+  runs `xfsrestore` from that dump onto NX_ROOT.
+- **The backup is the real filesystems, as for deepin and Puppy.** The
+  tree is NX_ROOT read at `/media/root-ro` (the real `/`), `/home`,
+  `/var/lib` and the ESP at `/boot/efi`. It never includes the merged `/`
+  or the tmpfs upper: they hold only this boot's changes, which Nitrux
+  itself throws away.
+- **The restore recreates the disk as it was and regenerates nothing.**
+  Partitions, filesystem labels and UUIDs (NUTS and the rescue mode find
+  NX_ROOT, NX_HOME and NX_VAR_LIB **by label**), the LUKS2 headers,
+  `/boot`'s kernels and initramfs (which carry the crypttab and key file),
+  GRUB on the ESP and in `/boot/grub`, and the NVRAM entry. Nothing is
+  run in a chroot of the restored system unless UUIDs change.
+- **bko-holt has most of the pieces:** XFS and f2fs in `load`
+  (`holt/src/load/kernelfs.rs:290`, `commands::mkfs_f2fs`), OpenRC's
+  dmcrypt (`holt/src/load/dmcrypt.rs`), kept LUKS headers, GRUB on
+  Debian. New: detecting Nitrux and taking `/media/root-ro` as `/` for the
+  backup, a `SUPPORTED` row, and whatever N1 finds in the installed
+  system.
+- ~5 d (est.) to "ready to merge", without waiting for the user.
+
+## What Nitrux is (as far as bko cares)
+
+| | Nitrux 7.0.0 | Nearest supported system |
+|---|---|---|
+| Release | 7.0.0, 2026-10-01; ISOs re-spun 2026-10-08. 7.1.0 in development, no ISO ([doc], [src] `nitrux-base-files`) | |
+| ISO | `nitrux-contemporary-cachy-mesa-5dbf2755-amd64.iso`, 2,793,234,432 bytes, SHA-512 `1959bc45...5f7439` (`Release/SHA512/`), detached signature `Release/GPG_SIG/<iso>.asc`, key `4B9AC6E0DC32598D1352A2269BADD780C10AA9DB` (the one the announcement names). No official SHA-256. From `https://nxos.org/ftp_up/<name>` or SourceForge ([doc]) | |
+| Base | Debian testing (forky) from snapshot.debian.org 20261105T143010Z, plus Nitrux's own repositories (suite `duke`) ([src] `iso-tool`) | Debian, Devuan |
+| os-release | `NAME="Nitrux"`, `ID=nitrux`, `ID_LIKE=linux`, `VERSION_ID="7.1.0"`, `VERSION_CODENAME=nitrux` at the repo's head; 7.0.0's values are presumed the same but for the version (*check*) | |
+| Kernel | `linux-nitrux-amd64` 7.2.6 with CachyOS patches; Calamares' `select-kernel` installs the znver4 build on an AVX-512 AMD CPU, else the x86-64-v3 one ([src]). `/boot/vmlinuz-*` and `/boot/initrd.img-*` on NX_ROOT. **x86-64-v3 means the guest's CPU model must offer AVX2** (*check* the farm hosts' `-cpu`) | |
+| Init | OpenRC, through `/sbin/openrc-init` (`openrc-config`'s postinst links `/sbin/init` to it); systemd-sysv and sysvinit-core pinned away ([src]). agetty on tty2-6; no serial console configured | Gentoo (OpenRC), Devuan |
+| Initramfs | initramfs-tools, `MODULES=dep`, `COMPRESS=zstd`, `FSTYPE=xfs,f2fs` ([src] `nx-SP#03initrd`); an `iso-tool` hook copies `/etc/crypttab` into it (`cryptroot/crypttab`) | Debian |
+| Boot | GRUB by `grub-install`, `installEFIFallback: false`, **no shim** (tried and dropped in 2.6.0); GRUB and the kernel are unsigned, so Secure Boot is off ([doc] 7.0.0 notes). `GRUB_DISTRIBUTOR="Nitrux"`, so presumably `\EFI\Nitrux\grubx64.efi` and an NVRAM entry "Nitrux" (*check* the case). `GRUB_DEFAULT=saved`, `GRUB_TIMEOUT=0`, os-prober on, a long kernel line with `overlayroot=tmpfs:swap=1,recurse=0` ([src] `grubcfg.conf`). Nitrux's own `/usr/sbin/update-grub` removes `ro` from `grub.cfg` | Debian GRUB without shim |
+| Installer | Calamares (settings 2.6.2): unpackfs from `/cdrom/casper/filesystem.squashfs`, then the shell steps `linker`, `select-kernel`, `undebianize`, `greetd`; removes calamares, casper, nitrux-live-user and rsync. `oem-setup: false`; no unattended mode found ([src]) | Peppermint, Nobara (Calamares) |
+| Live session | casper, `username=nitrux hostname=live`; password presumed empty (*check*); sshd in the live system or the installed one not found in the sources (*check*) | |
+| Apps | AppBox, Flatpak, Distrobox, NX AppHub ([doc]); they live under `/home` and `/var/lib`, so they are ordinary data to the backup | |
+| Snapshots | no Timeshift, no btrfs; the only rollback is NUTS' xfsdump | |
+
+## The installer's layout
+
+From [src] `partition.conf`, `mount.conf` and `fstab.conf`. The docs page
+gives other numbers (22%/68%/10%, a 300 MB ESP, swap from the rest), so the
+real sizes are a *check* for N1. bko-holt doesn't care about the
+percentages: it recreates what the source has.
+
+| | plain | "Encrypt system" (the target) |
+|---|---|---|
+| ESP | FAT32, label `ESP`, `/boot/efi`, `umask=0077`, ~100-300 MiB | same, not encrypted |
+| `NX_ROOT` | XFS, `/`, `defaults,inode64` (`discard` on SSD); holds `/boot` | LUKS2 → XFS (*check* the LUKS label and the mapper name, `luks-<UUID>` in Calamares) |
+| `NX_HOME` | f2fs, `/home`, features `compression` and `encryption`; `compress_algorithm=zstd:6,compress_chksum,atgc,gc_merge,lazytime` | LUKS2 → f2fs, opened by a key file from the initramfs (*check*) |
+| `NX_VAR_LIB` | f2fs, `/var/lib`, as `NX_HOME` | as `NX_HOME` |
+| `SWAP` | swap ("small"), used by overlayroot's `swap=1` | LUKS2 or plain (*check*) |
+
+`NX_ROOT`, `NX_HOME` and `NX_VAR_LIB` are GPT partition names, and NUTS
+mounts NX_HOME and NX_VAR_LIB by **filesystem label** and demands that
+NX_ROOT's label be unique and its filesystem XFS ([src] `nuts-cpp`
+`SystemInterface.cpp`). So both the partition names and the filesystem
+labels must come back.
+
+**LUKS.** `luksGeneration: luks2`; `luksbootkeyfile` adds a key file
+(`/crypto_keyfile.bin` in the root, *check*) to the containers with
+`luks2Hash: argon2id`; `crypttabOptions: luks`; `openrcdmcryptcfg` writes
+`/etc/conf.d/dmcrypt`. Upstream GRUB 2.12 can't derive an Argon2id key, so
+how GRUB unlocks a root holding `/boot` is open: Debian's GRUB may carry the
+Argon2 patches, or the passphrase slot may use PBKDF2 (the Calamares
+changelog lists both "Use LUKS2 with Argon2id" and "Use luks1 because GRUB
+doesn't support argon2id"). *Check* on N1 with `cryptsetup luksDump`: the
+slots, their PBKDFs, and the tokens. bko-holt keeps the header as it is
+either way, but the rehearsal must type the passphrase at GRUB **and** see
+whether it is asked again by the initramfs (the key file should spare that).
+
+## What is read-only, how it is updated, what a restore must recreate
+
+### Read-only
+
+| Path | Where it lives | At reboot |
+|---|---|---|
+| `/` (merged) | overlay: lower `/media/root-ro` (NX_ROOT, mounted `ro`), upper the tmpfs `/media/root-rw/overlay` | upper lost |
+| `/etc`, `/usr`, `/opt`, `/var` (but `/var/lib`), `/root`, `/boot` | the overlay | changes lost |
+| `/media/root-ro` | NX_ROOT itself, read-only | kept (it *is* the system) |
+| `/home` | NX_HOME, read-write | kept |
+| `/var/lib` | NX_VAR_LIB, read-write | kept |
+| `/boot/efi` | the ESP, read-write (*check*: under the overlay, mounted on the merged tree) | kept |
+
+The running `/etc/fstab` is overlayroot's rewrite; the real one is
+`/media/root-ro/etc/fstab` ([src] `scripts/init-bottom/overlayroot`,
+`overlayrootify_fstab`). Anything that reads fstab or `/proc/self/mountinfo`
+from the running system sees the rewritten one, with `/media/root-ro` as
+`ro,noauto`.
+
+An administrator changes the system only through `overlayroot-chroot`,
+which remounts `/media/root-ro` read-write and chroots into it ([src]).
+There is no `chattr +i`, no image file and no second root: NX_ROOT is an
+ordinary Debian tree.
+
+### Updates (NUTS)
+
+From [src] `nuts-cpp` and `nuts-cpp-settings` (`/etc/nuts-cpp.conf`:
+`NUTS_DIR_DLS=/home/.nuts/downloads`, `NUTS_DIR_SQS=/home/.nuts/squashfs`,
+`NUTS_DIR_BAK=/home/.nuts/backup`, `NUTS_DIR_XFS=/home/.nuts/xfs`):
+
+1. Backup: `xfsdump -l0 -L Nitrux_Update_Tool_System-XFS_Backup -M NX_BAK-Vol-1`
+   of NX_ROOT, zstd'd to `/home/.nuts/xfs/xfs-backup.xfs.zst`, with
+   `xfs-backup.md5sum`.
+2. Download the OTA (`Updates/ota-<date>-amd64.squashfs`, 1.6 GB so far,
+   `MINTARGET=7.0.0`), checked by GPG and SHA-256, and mount it.
+3. In `overlayroot-chroot`: mount NX_HOME and NX_VAR_LIB by label, unpack
+   `var-lib-dpkg-<ver>.tar.xz` (dpkg's database), install the `.deb`s with a
+   dpkg AppImage.
+4. `nuts-cpp-ccu`: `update-initramfs -c -k all`, `update-grub`.
+
+Rollback ([src] `nitrux-rescue-mode`): `/etc/grub.d/42_nx_rescue` adds
+"Enter Rescue Mode (Restore NUTS Backup)", which boots with `nx_rescue=1`;
+the initramfs's `local-top/nx-rescue-mode` runs `xfsrestore` from that file
+onto NX_ROOT. So **`/home/.nuts/xfs/` is the system's only rollback**, and it
+lives on NX_HOME.
+
+**dpkg's database is on `/var/lib`**, a different filesystem from the
+packages it describes (NX_ROOT). A backup taken while NUTS runs could pair a
+new `/var/lib/dpkg` with an old root. Dump must refuse a system with a NUTS
+run in progress (*check* how to tell: its lock or its log, `/var/log/nuts-cpp.log`
+is on the tmpfs).
+
+### What a restore must recreate
+
+| Item | How | Regenerated? |
+|---|---|---|
+| GPT, partition names (`NX_ROOT`...), types, sizes, order | from the dump's layout | no |
+| LUKS2 headers (UUIDs, key slots, the Argon2id key file slot) | kept header, as deepin and Peppermint | no |
+| XFS on NX_ROOT: UUID, label `NX_ROOT`, `inode64` | `mkfs.xfs -m uuid=` (`commands::mkfs_xfs`) | no |
+| f2fs on NX_HOME and NX_VAR_LIB: UUID, labels, features `extra_attr,compression,encrypt` (+ whatever `mkfs.f2fs` set) | `commands::mkfs_f2fs` with the source's features | no |
+| Per-file f2fs compression flags (`FS_COMPR_FL`, `chattr +c`) and any fscrypt policies | *check* N1: whether any file carries them; bko-holt's archiver keeps inode flags (*check* that it keeps `c` on f2fs) | — |
+| Swap: UUID, label `SWAP` | `mkswap -U -L` | no |
+| The real root's files, `/boot` (kernels, initramfs with crypttab and key file), `/boot/grub` | from `/media/root-ro` | no, if every UUID is kept |
+| ESP: `\EFI\Nitrux\grubx64.efi` (*check*), no fallback | from the backup | no |
+| NVRAM entry "Nitrux" | load's boot stage | made again |
+| `/home` (with `.nuts/`), `/var/lib` | from their filesystems | no |
+
+If a UUID must change (a restore onto a new layout), the boot stage would
+have to run `update-initramfs` and `update-grub` in a chroot of the real
+root, as NUTS's `ccu` does. That isn't in scope for v1 (Decision 5).
+
+## The design
+
+### Detection
+
+Nitrux is told by `ID=nitrux` in the real root's os-release
+(`/media/root-ro/etc/os-release`, the same file as the merged one unless the
+upper changed it), and its immutable layout by an overlay `/` whose lower
+is `/media/root-ro`, with `overlayroot=` on `/proc/cmdline`. A Nitrux with
+`overlayroot=disabled` (overlayroot's own switch) is an ordinary Debian-like
+system and is read as one.
+
+### dump
+
+- The backup tree is the real filesystems at their own mount points:
+  NX_ROOT at `/media/root-ro` (recorded as `/`), NX_HOME at `/home`,
+  NX_VAR_LIB at `/var/lib`, the ESP at `/boot/efi`. The merged `/` and
+  `/media/root-rw` are never read: the plan says in a note that this boot's
+  unsaved changes under `/` are not in the backup, which is what Nitrux
+  itself does at the next boot.
+- fstab and crypttab are read from `/media/root-ro/etc/`, never the
+  rewritten `/etc/fstab`.
+- A switched-off Nitrux, opened from the rescue stick (`source open`), has no
+  overlay: the same four filesystems are mounted at their places in a plain
+  tree, as for deepin (`crate::source::view`).
+- `/home/.nuts` stays in the backup (Decision 3).
+
+### load
+
+- Layout, LUKS, mkfs and the restore through the existing paths. Nothing new
+  is expected beyond the f2fs features and any per-file flags N1 turns up.
+- Boot stage: check that `/boot/grub/grub.cfg` names the restored root's
+  UUID and an existing kernel and initramfs, make the NVRAM entry for
+  `\EFI\Nitrux\grubx64.efi`, write its log. No chroot, no `update-grub`
+  (Nitrux's own one would also rewrite `ro`).
+- `SUPPORTED`: `("nitrux", "7", "Nitrux 7")`, taken by the major, so 7.1.0
+  is claimed once a guest shows it (Decision 1).
+
+## Guests and tests
+
+- **N1, install and read** (QEMU, on a host from `testvm/pick-host`, under
+  `cmp-run.sh --reserve` in `/mnt/bko-ram`, from `~/backotter-work/nitrux-wt`):
+  install from the mesa ISO with Calamares' "Erase disk" plus "Encrypt
+  system", UEFI (OVMF), Secure Boot off; then read every *check* above from
+  the installed disk.
+- **N2, the bootstrap** (Decision 2): a script that installs Nitrux the way
+  Calamares does, so the guest and the BackShot1 install can be rebuilt;
+  its QEMU rehearsal is the gate's second item.
+- **N3, bko-holt support:** detection, dump's tree, the `SUPPORTED` row, a
+  scenario in `holt/src/scenarios.rs` (a Nitrux tree with overlayroot's
+  mounts and the encrypted layout), unit tests. By a High-effort Opus
+  subagent, with an adversarial review.
+- **N4, HoltTest and the fsmeta/judge comparison** of a restore of the
+  guest, both boots (the passphrase at GRUB; the initramfs unlocking the
+  rest by the key file), plus a NUTS-rescue-entry check that the rollback
+  dump in `/home/.nuts/xfs` still restores (Decision 3). For the user's
+  approval.
+- **N5, BackShot1** on the testbed the user names (a100, x13 or g3), on the
+  disk serial the user confirms.
+- **N6,** the row in docs/design/bs1-all.md and the memory note; "ready to
+  merge".
+
+## Risks
+
+- **AVX2.** The x86-64-v3 kernel won't boot on a CPU without AVX2. QEMU
+  guests need `-cpu host` or a v3 model, and the BackShot1 testbed must
+  have AVX2 (all three do, *check*).
+- **Argon2id and GRUB.** If the installed root can't be unlocked by GRUB,
+  the installer's encrypted default doesn't boot at all; we report it
+  upstream and the gate's LUKS layout becomes the user's call.
+- **The tmpfs `/`.** A user who changed `/etc` without `overlayroot-chroot`
+  loses it at every reboot; our restore keeps that behaviour. Users may
+  expect otherwise; the plan's note says so.
+- **Moving target.** 7.1.0 may change the layout (the docs and config
+  already disagree on sizes); the row claims 7 by its major only after a
+  7.1 guest is checked.
+- **Unsigned boot.** Secure Boot must be off on the testbed; we never
+  change that ourselves.
+
+## Unverified (settled on N1)
+
+1. The real partition sizes, whether swap is encrypted, the ESP's size.
+2. LUKS: the slots and PBKDFs, whether GRUB unlocks Argon2id, the key file's
+   path, the mapper names, `/etc/conf.d/dmcrypt` versus `/etc/crypttab`.
+3. The EFI directory and NVRAM entry name and case.
+4. Whether the installed root's kernel line still has `ro` (Nitrux's
+   `update-grub` removes it) and how overlayroot mounts the lower then.
+5. The live user's password and whether sshd exists in the live system and
+   the installed one (the bootstrap needs one of them).
+6. 7.0.0's os-release values.
+7. f2fs: the features `mkfs.f2fs` actually set, per-file compression flags,
+   fscrypt policies.
+8. Where the ESP is mounted under the overlay, and whether anything else
+   (`/var/cache`, `/var/log`) is bound to a real filesystem.
+9. How to tell a NUTS run in progress.
+10. Whether a Calamares install can be driven non-interactively.
+
+## Pieces to build (ordered, est.)
+
+| | Piece | est. |
+|---|---|---|
+| N0 | this spec, the user's decisions | 0.5 d |
+| N1 | ISO (after the user's OK), install in QEMU, read the unverified list | 0.5 d |
+| N2 | `nitrux-bootstrap.sh` and its QEMU rehearsal | 1 d |
+| N3 | holt: detection, dump's tree, row, scenario, tests; review | 1.5 d |
+| N4 | HoltTest restore, fsmeta/judge comparison | 1 d |
+| N5 | BackShot1 on the named testbed | 0.5 d |
+| N6 | bs1-all row, memory note, report | 0.1 d |
+
+## Out of scope
+
+- The nvopen ISO and NVIDIA hardware.
+- Restoring onto different UUIDs (re-running `update-initramfs` and
+  `update-grub` in the real root).
+- Secure Boot (Nitrux doesn't sign its GRUB or kernel).
+- A farm guest in the vm-store (an OS branch adds none; the report asks the
+  main machine).
+
+## Decisions for the user
+
+1. **What is supported:** `nitrux` `7` by the major, Nitrux's encrypted
+   and plain Calamares layouts with overlayroot on (recommended); or 7.0.0
+   only, by the full version.
+2. **How the guest is installed:** a bootstrap script that replays
+   Calamares' steps from the live ISO or the rescue stick (recommended:
+   rebuildable, and it installs the BackShot1 testbed without console work),
+   with one Calamares GUI install read for comparison; or Calamares' GUI
+   alone, driven by QMP keys and screenshots (brittle).
+3. **`/home/.nuts`:** kept whole (recommended: it is the system's only
+   rollback, and restore fidelity comes first); or its `downloads` and
+   `squashfs` left out (smaller; the `xfs` dump kept).
+4. **The tmpfs upper:** left out, with a note in the plan (recommended:
+   Nitrux discards it at every boot); or refused while it holds changes
+   (stricter, but every running system has some).
+5. **Changed UUIDs:** refused in v1 (recommended); or regenerate the
+   initramfs and grub.cfg in a chroot (+1 d).

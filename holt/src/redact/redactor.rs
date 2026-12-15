@@ -16,6 +16,12 @@ pub struct Redactor {
     /// (name's form, stand-in): a name's same-length stand-ins in blobs
     /// (`Sealer::name_bin`), which `unredact` maps back in text too.
     pub(super) bin_text: Vec<(String, String)>,
+    /// (edge, wide) of a `bin` pattern that matches only where the edge
+    /// fits, as its text sub does: a name's short forms (4 to 7 bytes)
+    /// and the forms of one text has only after a prefix ("LABEL=abc"),
+    /// `Sealer::name_bin_after`.  `wide`: the pattern is UTF-16LE, so its
+    /// neighbours are UTF-16 code units.
+    pub(super) bin_edges: HashMap<Vec<u8>, (Edge, bool)>,
     pub(super) nums: Vec<(u64, u64)>,
     pub entries: Vec<Entry>,
     /// (kind, value, why it was kept)
@@ -290,16 +296,23 @@ impl Redactor {
     }
 
     /// Identifiers in binary: EFI load options (`short`: their 4-byte MBR
-    /// signatures and 6-byte MACs too), boot code, every other blob.  Same
-    /// lengths, so every offset stays: a name's stand-in is as long as the
-    /// name (`Sealer::name_bin`).
+    /// signatures and 6-byte MACs too, and a name's 4- to 7-byte forms),
+    /// boot code, every other blob.  Same lengths, so every offset stays:
+    /// a name's stand-in is as long as the name (`Sealer::name_bin`).  A
+    /// pattern in `bin_edges` only where its edge fits in B.
     fn bytes(&self, b: &[u8], short: bool) -> Vec<u8> {
         let mut out = b.to_vec();
         let mut i = 0;
         'outer: while i < out.len() {
             for &k in self.bin_first.get(&out[i]).map_or(&[][..], Vec::as_slice) {
                 let (f, t, s) = &self.bin[k];
-                if (!*s || short) && out[i..].starts_with(f) {
+                if (!*s || short)
+                    && out[i..].starts_with(f)
+                    && self
+                        .bin_edges
+                        .get(f)
+                        .is_none_or(|&(edge, wide)| bin_fits(edge, wide, b, i, f.len()))
+                {
                     out[i..i + f.len()].copy_from_slice(t);
                     i += f.len();
                     continue 'outer;
@@ -419,4 +432,20 @@ impl Redactor {
         s += "  as plain bytes: compressed parts of it may still hold a filesystem UUID\n";
         s
     }
+}
+
+/// Whether EDGE fits a match of LEN bytes at I in B (the blob as it was,
+/// before any replacement): `Edge::fits` on the characters around it,
+/// which are UTF-16LE code units where WIDE (a character that isn't ASCII
+/// is no letter or digit to an edge).
+fn bin_fits(edge: Edge, wide: bool, b: &[u8], i: usize, len: usize) -> bool {
+    if !wide {
+        return edge.fits(b, i, len);
+    }
+    // A neighbour that isn't there, or isn't an ASCII character, as NUL.
+    let unit = |at: Option<usize>| match at.map(|a| (b.get(a), b.get(a + 1))) {
+        Some((Some(&c), Some(0))) => c,
+        _ => 0,
+    };
+    edge.fits(&[unit(i.checked_sub(2)), b'x', unit(Some(i + len))], 1, 1)
 }

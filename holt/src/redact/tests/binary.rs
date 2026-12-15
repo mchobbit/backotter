@@ -163,3 +163,179 @@ fn label_and_decimal_id_in_boot_code() {
     );
     assert_eq!(red.unredact_value(&r).compact(), d.compact());
 }
+
+/// OVMF's own boot entry for an NVMe disk, byte for byte as it writes it
+/// (deepin25's, with a made-up serial): attributes, the device path's
+/// length, "UEFI QEMU NVMe Ctrl SERIAL 1" in UTF-16, PciRoot(0x0)/
+/// Pci(0x3,0x0)/NVMe(0x1,...), the end node, and OVMF's 16 bytes of
+/// optional data.  The serial goes from the description's bytes at its
+/// length; the device path, the optional data and every length stay, so
+/// the load option parses as before.
+#[test]
+fn ovmf_nvme_entry_keeps_its_structure() {
+    let serial = "ZX9QK2M7T4PL";
+    let desc = format!("UEFI QEMU NVMe Ctrl {serial} 1");
+    let path = spans::hex_bytes(
+        "02010c00d041030a00000000010106000003031710000100000000000000000000007fff0400",
+    );
+    let optional = spans::hex_bytes("4eac0881119f594d850ee21a522c59b2");
+    let mut lo = vec![1u8, 0, 0, 0];
+    lo.extend_from_slice(&(path.len() as u16).to_le_bytes());
+    lo.extend_from_slice(&utf16(&desc));
+    lo.extend_from_slice(&[0, 0]);
+    let path_at = lo.len();
+    lo.extend_from_slice(&path);
+    lo.extend_from_slice(&optional);
+    let d = parse(&format!(
+        r#"{{"os": {{"id": "debian"}}, "storage": {{"disks": [{{"name": "nvme0n1", "model": "QEMU NVMe Ctrl", "serial": "{serial}",
+              "links": ["/dev/disk/by-id/nvme-QEMU_NVMe_Ctrl_{serial}"]}}]}},
+            "boot": {{"efi": {{"entries": [{{"number": "0001", "description": "{desc}", "load_option_hex": "{}", "optional_data_bytes": 16}}]}}}}}}"#,
+        crate::bytes::hex(&lo).to_ascii_uppercase()
+    ))
+    .unwrap();
+    let (r, red) = redact(&d);
+    let hex = r
+        .at(&["boot", "efi", "entries", "0", "load_option_hex"])
+        .and_then(Value::as_str)
+        .unwrap();
+    assert!(
+        !hex.bytes().any(|c| c.is_ascii_lowercase()),
+        "keeps its case"
+    );
+    let out = blob(&r, &["boot", "efi", "entries", "0", "load_option_hex"]);
+    assert_eq!(out.len(), lo.len());
+    assert_eq!(&out[..6], &lo[..6]);
+    assert_eq!(
+        &out[path_at - 2..],
+        &lo[path_at - 2..],
+        "path, optional data"
+    );
+    let (a, b) = (
+        crate::efi::parse_load_option(&lo).unwrap(),
+        crate::efi::parse_load_option(&out).unwrap(),
+    );
+    assert_eq!(
+        (a.attributes, &a.paths, a.optional_data),
+        (b.attributes, &b.paths, b.optional_data)
+    );
+    assert_eq!(b.description, "UEFI QEMU NVMe Ctrl SERIAL1XXXXX 1");
+    for s in [serial, &serial.to_ascii_lowercase()] {
+        assert!(!crate::bytes::contains(&out, &utf16(s)), "{s} in UTF-16");
+        assert!(!crate::bytes::contains(&out, s.as_bytes()), "{s}");
+    }
+    assert_eq!(red.unredact_value(&r).compact(), d.compact());
+    let text = r.pretty();
+    assert!(!text.contains(serial));
+    assert!(red.leaks(&text).is_empty(), "{:?}", red.leaks(&text));
+}
+
+/// A loader's optional data in ASCII (a kernel command line): every name
+/// text replaces goes there too, at its length, the short ones (a 5-letter
+/// label) only as words, the ones text has only after LABEL= or /home/
+/// (a 3-letter label, a 3-letter user) only there, and a dm name's
+/// doubled dashes.  Nothing else in it moves: not a longer word that holds
+/// a short name, not /home/bobby, not a short name in boot code, where
+/// 4 to 7 bytes match by chance.
+#[test]
+fn names_in_ascii_optional_data() {
+    let serial = "ZX9QK2M7T4PL";
+    let opt = format!(
+        "root=/dev/disk/by-id/nvme-QEMU_NVMe_Ctrl_{serial}-part2 data=LABEL=Fotos \
+         swap=LABEL=\"Pix\" rd=/dev/mapper/kitchen--pc--vg-root home=/home/bob \
+         keep=Fotoshop,/home/bobby,PixLABEL=Pixel"
+    );
+    let (lo, path_at) = load_option("debian", opt.as_bytes());
+    let mut code = vec![0xeb, 0x63, 0x90];
+    code.extend_from_slice(b"\0Fotos\0");
+    let d = parse(&format!(
+        r#"{{"os": {{"id": "debian"}}, "host": {{"hostname": "kitchen-pc"}},
+            "storage": {{"disks": [{{"name": "nvme0n1", "serial": "{serial}", "partitions": [
+              {{"name": "nvme0n1p1", "content": {{"type": "ext4", "label": "Fotos"}}, "boot_code": {{"code_b64": "{}"}}}},
+              {{"name": "nvme0n1p2", "content": {{"type": "swap", "label": "Pix"}}}}]}}],
+              "lvm": {{"volume_groups": [{{"name": "kitchen-pc-vg"}}]}}}},
+            "fstab": [{{"spec": "LABEL=Fotos", "file": "/home/bob"}}],
+            "boot": {{"efi": {{"entries": [{{"description": "debian", "load_option_hex": "{}", "optional_data_bytes": {}}}]}}}}}}"#,
+        crate::bytes::base64(&code),
+        crate::bytes::hex(&lo),
+        opt.len()
+    ))
+    .unwrap();
+    let (r, red) = redact(&d);
+    let out = blob(&r, &["boot", "efi", "entries", "0", "load_option_hex"]);
+    assert_eq!(out.len(), lo.len());
+    assert_eq!(&out[..path_at + 20], &lo[..path_at + 20]);
+    let got = String::from_utf8(out[path_at + 20..].to_vec()).unwrap();
+    let fields: Vec<&str> = got.split(' ').collect();
+    assert_eq!(fields.len(), 6, "{got}");
+    for (f, gone) in fields
+        .iter()
+        .zip([serial, "Fotos", "\"Pix\"", "kitchen--pc", "/home/bob"])
+    {
+        assert!(!f.contains(gone), "{gone} in {f} ({got})");
+    }
+    assert!(fields[0].starts_with("root=/dev/disk/by-id/nvme-QEMU_NVMe_Ctrl_"));
+    assert!(fields[0].ends_with("-part2"), "{got}");
+    assert!(fields[1].starts_with("data=LABEL="), "{got}");
+    assert!(fields[2].starts_with("swap=LABEL=\""), "{got}");
+    assert!(fields[3].starts_with("rd=/dev/mapper/") && fields[3].ends_with("--vg-root"));
+    assert!(fields[4].starts_with("home=/home/"), "{got}");
+    assert_eq!(fields[5], "keep=Fotoshop,/home/bobby,PixLABEL=Pixel");
+    assert_eq!(
+        blob(
+            &r,
+            &[
+                "storage",
+                "disks",
+                "0",
+                "partitions",
+                "0",
+                "boot_code",
+                "code_b64"
+            ]
+        ),
+        code
+    );
+    let e = r.at(&["boot", "efi", "entries", "0"]).cloned().unwrap();
+    let Some(OptionalData::Bytes(b)) = efi_optional_data(&e) else {
+        panic!("ASCII optional data is bytes to load");
+    };
+    assert_eq!(b, out[path_at + 20..]);
+    assert_eq!(red.unredact(&got), opt);
+    assert_eq!(red.unredact_value(&r).compact(), d.compact());
+}
+
+/// A name that is a whole blob, with nothing on either side (the edges
+/// of a short form fit at a blob's ends), in ASCII and in UTF-16; a
+/// firmware's description of a SATA disk with the serial's runs of
+/// spaces as one (EDK2's) and the trimmed serial; and a value that is no
+/// identifier, which stays.
+#[test]
+fn names_with_nothing_around_them() {
+    let serial = "WD-WX12  AB34CD";
+    let firmware = "UEFI WDC WD40EFRX WD-WX12 AB34CD";
+    let d = parse(&format!(
+        r#"{{"os": {{"id": "debian"}}, "storage": {{"disks": [{{"name": "sda", "serial": "{serial}",
+              "partitions": [{{"name": "sda1", "content": {{"type": "ext4", "label": "Fotos"}}}}]}}]}},
+            "x": {{"a_hex": "{}", "b_hex": "{}", "c_hex": "{}", "d_hex": "{}", "e_hex": "{}"}}}}"#,
+        crate::bytes::hex(b"Fotos"),
+        crate::bytes::hex(&utf16("Fotos")),
+        crate::bytes::hex(serial.as_bytes()),
+        crate::bytes::hex(&utf16(firmware)),
+        crate::bytes::hex(b"QM00001 Photos 2026"),
+    ))
+    .unwrap();
+    let (r, red) = redact(&d);
+    let b = |k: &str| blob(&r, &["x", k]);
+    assert_eq!(b("a_hex").len(), 5);
+    assert_ne!(b("a_hex"), b"Fotos");
+    assert_ne!(b("b_hex"), utf16("Fotos"));
+    assert_eq!(b("b_hex").len(), 10);
+    assert_eq!(b("c_hex").len(), serial.len());
+    assert!(!crate::bytes::contains(&b("c_hex"), b"WX12"));
+    let fw = b("d_hex");
+    assert_eq!(fw.len(), utf16(firmware).len());
+    assert!(!crate::bytes::contains(&fw, &utf16("WX12")), "{fw:?}");
+    assert!(crate::bytes::contains(&fw, &utf16("UEFI WDC WD40EFRX ")));
+    assert_eq!(b("e_hex"), b"QM00001 Photos 2026");
+    assert_eq!(red.unredact_value(&r).compact(), d.compact());
+}

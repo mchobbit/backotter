@@ -144,6 +144,23 @@ impl Sealer {
                     Edge::Word,
                 );
             }
+            // In a blob as a firmware writes it: trimmed, its runs of
+            // spaces as one (EDK2's BmEliminateExtraSpaces, in the
+            // description of a disk's own boot entry), and as udev's
+            // by-id link has it (a kernel command line in optional data).
+            let collapsed = trimmed
+                .split(' ')
+                .filter(|w| !w.is_empty())
+                .collect::<Vec<_>>();
+            for f in [
+                trimmed.to_string(),
+                collapsed.join(" "),
+                trimmed.replace(' ', "_"),
+            ] {
+                if f != orig {
+                    self.name_bin(&f, &pseudo);
+                }
+            }
         }
         if dash && wordy {
             // device-mapper doubles a name's dashes: vg-name--x becomes vg--name--x.
@@ -152,6 +169,8 @@ impl Sealer {
                 pseudo.replace('-', "--"),
                 Edge::Word,
             );
+            // A kernel command line's /dev/mapper/ path in a load option.
+            self.name_bin(&orig.replace('-', "--"), &pseudo.replace('-', "--"));
         }
         match kind {
             Kind::Label => {
@@ -182,7 +201,18 @@ impl Sealer {
                     for (f, t) in forms {
                         self.sub(format!("{pre}{f}"), format!("{pre}{t}"), Edge::Word);
                         self.sub(format!("{pre}\"{f}\""), format!("{pre}\"{t}\""), Edge::Any);
+                        // In a blob (root=LABEL= in a load option's
+                        // optional data): a wordy name's own forms have
+                        // it there (`name_bin`, and the udev form below),
+                        // a short one has it only here.
+                        if !wordy {
+                            self.name_bin_after(pre, &f, &t, Some(Edge::Word));
+                            self.name_bin_after(&format!("{pre}\""), &f, &t, Some(Edge::Right));
+                        }
                     }
+                }
+                if wordy && udev_encode(orig) != orig {
+                    self.name_bin(&udev_encode(orig), &udev_encode(&pseudo));
                 }
                 // FreeBSD's /dev/gpt/, /dev/label/ and /dev/ufs/ nodes of
                 // it, as GEOM mangles it (my%20disk): fstab's specs and
@@ -241,6 +271,9 @@ impl Sealer {
                     format!("/home/{pseudo}"),
                     Edge::Right,
                 );
+                if !wordy {
+                    self.name_bin_after("/home/", orig, &pseudo, Some(Edge::Right));
+                }
                 self.sub(
                     format!("USERDATA/{orig}_"),
                     format!("USERDATA/{pseudo}_"),

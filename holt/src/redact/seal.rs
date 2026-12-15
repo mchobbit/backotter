@@ -139,10 +139,28 @@ impl Sealer {
     /// the name's length (`standin`), which the pseudonym seldom has
     /// (serial1 for a 13-character serial: deepin25's HoltTest2 dump).
     /// The name as it is, in lower and in upper case, each as UTF-8 and as
-    /// UTF-16LE, where that is 8 bytes or more (as `ascii_bin`).  Each
-    /// stand-in maps back in text too: load writes a load option's
-    /// optional data into its plan as text.
+    /// UTF-16LE.  Where that is 8 bytes or more (as `ascii_bin`), anywhere
+    /// in any blob; 4 to 7 bytes (a 5-letter label in a load option's
+    /// ASCII optional data, a 3-letter hostname in UTF-16), only in EFI
+    /// load options and only as a word (`Redactor::bin_edges`), as text
+    /// has it.  Each stand-in maps back in text too: load writes a load
+    /// option's optional data into its plan as text.
     pub(super) fn name_bin(&mut self, orig: &str, pseudo: &str) {
+        self.name_bin_after("", orig, pseudo, None);
+    }
+
+    /// `name_bin` of ORIG after PRE ("LABEL=", "/home/"), where text has
+    /// the name only there (one too short to be a word): PRE stays, the
+    /// name gets a stand-in of its length, and the form matches only
+    /// where EDGE fits, as its text sub does.  EDGE None: anywhere, or as
+    /// a word where the form is shorter than 8 bytes.
+    pub(super) fn name_bin_after(
+        &mut self,
+        pre: &str,
+        orig: &str,
+        pseudo: &str,
+        edge: Option<Edge>,
+    ) {
         let mut forms: Vec<String> = vec![orig.to_string()];
         for f in [orig.to_ascii_lowercase(), orig.to_ascii_uppercase()] {
             if !forms.contains(&f) {
@@ -150,37 +168,58 @@ impl Sealer {
             }
         }
         for f in forms {
-            let wide = utf16le(&f);
-            let units = wide.len() / 2;
-            for (from, n, is_wide) in [(f.as_bytes().to_vec(), f.len(), false), (wide, units, true)]
-            {
-                if from.len() < 8 || self.r.bin.iter().any(|(x, _, _)| *x == from) {
+            let full = format!("{pre}{f}");
+            for wide in [false, true] {
+                let enc = |s: &str| {
+                    if wide {
+                        utf16le(s)
+                    } else {
+                        s.as_bytes().to_vec()
+                    }
+                };
+                let from = enc(&full);
+                if from.len() < 4 || self.r.bin.iter().any(|(x, _, _)| *x == from) {
                     continue;
                 }
-                let Some(t) = self.standin(&f, pseudo, n, is_wide) else {
+                let short = from.len() < 8;
+                let edge = edge.or(short.then_some(Edge::Word));
+                let n = if wide {
+                    f.encode_utf16().count()
+                } else {
+                    f.len()
+                };
+                let Some(t) = self.standin(pre, &f, pseudo, n, wide) else {
                     continue;
                 };
-                let to = if is_wide {
-                    utf16le(&t)
-                } else {
-                    t.as_bytes().to_vec()
-                };
-                if self.bin(from, to, false) && !self.r.bin_text.iter().any(|(_, x)| *x == t) {
-                    self.r.bin_text.push((f.clone(), t));
+                let t = format!("{pre}{t}");
+                if self.bin(from.clone(), enc(&t), short) {
+                    if let Some(e) = edge {
+                        self.r.bin_edges.insert(from, (e, wide));
+                    }
+                    if !self.r.bin_text.iter().any(|(_, x)| *x == t) {
+                        self.r.bin_text.push((full.clone(), t));
+                    }
                 }
             }
         }
     }
 
     /// N ASCII characters to stand for FORM (one of a name's forms, whose
-    /// pseudonym is PSEUDO) in a blob: the pseudonym padded with x's
-    /// (`serial1xxxxxx`), or where it is longer than N (or not ASCII), x's
-    /// and a number (`xxx1`); in FORM's case (lower, upper, or the first
-    /// letter upper for mixed case), so a name's forms have stand-ins of
-    /// their own.  Not one a blob, the text, or another name's stand-in
-    /// has already: `unbytes` and `unredact` take it back to FORM only.
-    /// `wide`: the stand-in goes in as UTF-16LE.
-    fn standin(&mut self, form: &str, pseudo: &str, n: usize, wide: bool) -> Option<String> {
+    /// pseudonym is PSEUDO) after PRE in a blob: the pseudonym padded with
+    /// x's (`serial1xxxxxx`), or where it is longer than N (or not ASCII),
+    /// x's and a number (`xxx1`); in FORM's case (lower, upper, or the
+    /// first letter upper for mixed case), so a name's forms have
+    /// stand-ins of their own.  Not one (after PRE) a blob, the text, or
+    /// another name's stand-in has already: `unbytes` and `unredact` take
+    /// it back to FORM only.  `wide`: the stand-in goes in as UTF-16LE.
+    fn standin(
+        &mut self,
+        pre: &str,
+        form: &str,
+        pseudo: &str,
+        n: usize,
+        wide: bool,
+    ) -> Option<String> {
         let up = form.bytes().any(|c| c.is_ascii_uppercase());
         let low = form.bytes().any(|c| c.is_ascii_lowercase());
         let shape = |s: &str| -> String {
@@ -194,14 +233,16 @@ impl Sealer {
             }
         };
         let pad = if up && !low { "X" } else { "x" };
+        let full_form = format!("{pre}{form}");
         let taken = |s: &Self, t: &str| {
+            let t = format!("{pre}{t}");
             let b = if wide {
-                utf16le(t)
+                utf16le(&t)
             } else {
                 t.as_bytes().to_vec()
             };
             s.r.bin.iter().any(|(f, x, _)| *f == b || *x == b)
-                || s.r.bin_text.iter().any(|(f, x)| x == t && f != form)
+                || s.r.bin_text.iter().any(|(f, x)| *x == t && *f != full_form)
                 || s.c.blobs.iter().any(|h| crate::bytes::contains(h, &b))
                 || s.corpus_lc.contains(&t.to_ascii_lowercase())
         };
@@ -279,8 +320,9 @@ impl Sealer {
         }
         // A keyed value last: one also learned whole (a path) keeps that
         // pseudonym, and the path's own replacement is still made.
-        let (keyed, idents): (Vec<Ident>, Vec<Ident>) =
-            idents.into_iter().partition(|i| matches!(i, Ident::Keyed(..)));
+        let (keyed, idents): (Vec<Ident>, Vec<Ident>) = idents
+            .into_iter()
+            .partition(|i| matches!(i, Ident::Keyed(..)));
         for id in idents.into_iter().chain(keyed) {
             match id {
                 Ident::Name(Kind::Hostname, _) | Ident::Dec(..) => {}

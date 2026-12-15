@@ -328,8 +328,10 @@ on the hosts; full commands in each script's header):
 - Set every internal disk read-only first (above).  Covers bko-holt's
   own cryptsetup in the chroot (`--keep-luks-header`, untested under it).
 - Use `ro,rescue=nologreplay`; `btrfs device scan --forget` first; find
-  the root from a private top-level mount (the default subvolume, or the
-  non-snapshot one with /etc/fstab and os-release), released and
+  the root from a private top-level mount (the subvolume the kernel
+  command line's `rootflags=subvol=`/`subvolid=` names, snapshot or not:
+  a rolled-back root is one; else the default subvolume, or the
+  non-snapshot one with /etc/fstab and os-release; audit open-1, open-2), released and
   unmounted before the dump; keep fstab's options; keep `degraded` once
   multi-device btrfs is in scope (D2).
 - Take LUKS names from crypttab, else `cryptdm=`, `rd.luks.name=`,

@@ -1501,9 +1501,16 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   --forget`, then the internal devices only).  The one root: the
   filesystem with `/etc/fstab` and an os-release (a pool's `bootfs`, ZFS
   Boot Menu's active one or the dataset at `/`, the canmount=on one when
-  several are; ABRoot's present root by `vos-boot`'s grub.cfg; a btrfs
-  root inside another, such as an nspawn machine, is its content); two
-  are `two_roots`.  The names are read from the root, and from the
+  several are; ABRoot's present root by `vos-boot`'s grub.cfg; on btrfs
+  the subvolume the kernel command lines' `rootflags=subvol=` or
+  `subvolid=` name (grub.cfg, loader entries, /etc/kernel/cmdline,
+  grub's defaults, in the root and on its /boot, /efi and /boot/efi; a
+  rolled-back root is a snapshot), the default among several named
+  unless two are not snapshots, else with none named the default
+  subvolume or the non-snapshot one, refused when that one's fstab
+  mounts / from another subvolume holding a root; a btrfs root inside
+  another, such as an nspawn machine, is its content); two are
+  `two_roots`.  The names are read from the root, and from the
   installed system's /boot, /efi and /boot/efi (loader entries,
   grub.cfg) when the root doesn't name a mapping.  When the installed
   system's crypttab, mdadm.conf or kernel command line names a mapping or array

@@ -10,7 +10,7 @@ use super::parse::{self, Dev, norm_uuid};
 use super::state::{State, Step};
 use crate::json::{Obj, Value};
 use crate::sys::safe_dev_name;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 #[path = "extra.rs"]
@@ -2132,52 +2132,14 @@ impl<'a> Opener<'a> {
                 parse::subvol_list(&self.cmd(&["btrfs", "subvolume", "list", "-q", &top]).stdout);
             self.btrfs[i].top = Some(top.clone());
             self.btrfs[i].subvols.clone_from(&list);
-            let def_path = if def == 5 {
-                Some(String::new())
-            } else {
-                list.iter().find(|s| s.id == def).map(|s| s.path.clone())
-            };
-            let at = |p: &str| {
-                if p.is_empty() {
-                    top.clone()
-                } else {
-                    format!("{top}/{p}")
-                }
-            };
-            if let Some(p) = def_path.filter(|p| self.is_root(&at(p))) {
+            for (id, path) in self.btrfs_root_subvols(&uuid, &top, def, &list)? {
                 cands.push((
                     Root {
                         at: RootAt::Btrfs {
                             dev: dev.clone(),
                             uuid: uuid.clone(),
-                            id: def,
-                            path: p,
-                        },
-                        abroot: None,
-                    },
-                    label.clone(),
-                ));
-                continue;
-            }
-            let found: Vec<&parse::Subvol> = list
-                .iter()
-                .filter(|s| s.parent_uuid == "-" && self.is_root(&at(&s.path)))
-                .collect();
-            // A root inside another (an nspawn machine under
-            // @/var/lib/machines, a container's base layer) is that
-            // system's content, not a second installed system.
-            for s in found.iter().filter(|s| {
-                !found
-                    .iter()
-                    .any(|o| o.path != s.path && s.path.starts_with(&format!("{}/", o.path)))
-            }) {
-                cands.push((
-                    Root {
-                        at: RootAt::Btrfs {
-                            dev: dev.clone(),
-                            uuid: uuid.clone(),
-                            id: s.id,
-                            path: s.path.clone(),
+                            id,
+                            path,
                         },
                         abroot: None,
                     },
@@ -2291,6 +2253,226 @@ impl<'a> Opener<'a> {
                 ),
             ),
         }
+    }
+
+    /// The subvolumes (ID, path) of the btrfs UUID, its top level mounted
+    /// at TOP, that hold the installed root.  What boots is the subvolume
+    /// the kernel command line's `rootflags=subvol=` or `subvolid=` names,
+    /// else the default subvolume (btrfs(5): `subvol=` overrides the
+    /// default).  A rolled-back root (Timeshift's restore, `mv @ @.old;
+    /// btrfs subvolume snapshot SNAP @`, `snapper rollback`) is a snapshot,
+    /// and the default may be one that doesn't boot, so:
+    /// - the root-holding subvolumes the boot entries name (grub.cfg and
+    ///   loader entries on the root and its /boot, /efi, /boot/efi,
+    ///   /etc/kernel/cmdline, grub's defaults; a line whose `root=` is
+    ///   another filesystem left out): one is the root; several are two
+    ///   installed systems when two of them aren't snapshots, else the
+    ///   default among them (openSUSE's loader entries, one a snapshot),
+    ///   else refused;
+    /// - none named: the default subvolume when it holds a root, else
+    ///   each non-snapshot one (a root inside another being its content),
+    ///   refused when the one's fstab mounts / from another root-holding
+    ///   subvolume (which of the two boots can't be told).
+    ///
+    /// The command lines are read from that pick, else (no pick: an
+    /// old root deleted after a rollback) from every root-holding one.
+    #[allow(clippy::too_many_lines)]
+    fn btrfs_root_subvols(
+        &mut self,
+        uuid: &str,
+        top: &str,
+        def: u64,
+        list: &[parse::Subvol],
+    ) -> R<Vec<(u64, String)>> {
+        let at = |p: &str| {
+            if p.is_empty() {
+                top.to_string()
+            } else {
+                format!("{top}/{p}")
+            }
+        };
+        // (ID, path, a snapshot) of each subvolume holding a root, the top
+        // level's own (5, "") included.
+        let mut roots: Vec<(u64, String, bool)> = Vec::new();
+        if self.is_root(top) {
+            roots.push((5, String::new(), false));
+        }
+        for s in list {
+            if self.is_root(&at(&s.path)) {
+                roots.push((s.id, s.path.clone(), s.parent_uuid != "-"));
+            }
+        }
+        let words = |p: &str| {
+            if p.is_empty() {
+                "the top level".to_string()
+            } else {
+                p.to_string()
+            }
+        };
+        let pick: Vec<(u64, String)> = if let Some(d) = roots.iter().find(|r| r.0 == def) {
+            vec![(d.0, d.1.clone())]
+        } else {
+            let found: Vec<&(u64, String, bool)> =
+                roots.iter().filter(|r| r.0 != 5 && !r.2).collect();
+            // A root inside another (an nspawn machine under
+            // @/var/lib/machines, a container's base layer) is that
+            // system's content, not a second installed system.
+            found
+                .iter()
+                .filter(|s| {
+                    !found
+                        .iter()
+                        .any(|o| o.1 != s.1 && s.1.starts_with(&format!("{}/", o.1)))
+                })
+                .map(|s| (s.0, s.1.clone()))
+                .collect()
+        };
+        let from: Vec<String> = if pick.is_empty() {
+            roots.iter().map(|r| r.1.clone()).collect()
+        } else {
+            pick.iter().map(|r| r.1.clone()).collect()
+        };
+        let mut texts = Vec::new();
+        let mut seen = BTreeSet::new();
+        for p in &from {
+            let dir = at(p);
+            texts.extend(self.own_boot_texts(&dir));
+            texts.extend(self.boot_texts_in(&dir, &mut seen)?);
+        }
+        let mut named: Vec<(u64, String, bool)> = Vec::new();
+        let mut rootless: BTreeSet<String> = BTreeSet::new();
+        for b in texts.iter().flat_map(|t| parse::cmdline_root_subvols(t)) {
+            // root= on another filesystem: that line boots another system.
+            if b.root
+                .as_deref()
+                .and_then(|r| self.resolve_spec(r))
+                .is_some_and(|d| !d.uuid.eq_ignore_ascii_case(uuid))
+            {
+                continue;
+            }
+            let hit = roots.iter().find(|r| match (b.subvolid, &b.subvol) {
+                (Some(id), _) => r.0 == id,
+                (None, Some(p)) => r.1 == *p,
+                (None, None) => false,
+            });
+            match hit {
+                Some(r) => {
+                    if !named.iter().any(|n| n.0 == r.0) {
+                        named.push(r.clone());
+                    }
+                }
+                None => {
+                    rootless.insert(b.subvolid.map_or_else(
+                        || words(b.subvol.as_deref().unwrap_or_default()),
+                        |id| format!("ID {id}"),
+                    ));
+                }
+            }
+        }
+        for r in rootless {
+            self.note(format!(
+                "btrfs {uuid}: a kernel command line boots subvolume {r}, which holds no /etc/fstab and os-release: passed over"
+            ));
+        }
+        if named.is_empty() {
+            if let [(id, p)] = pick.as_slice() {
+                let fstab = self.read_in(&at(p), "etc/fstab").unwrap_or_default();
+                let line = crate::mounts::parse_fstab(&fstab)
+                    .into_iter()
+                    .find(|e| e.file == "/" && e.vfstype == "btrfs")
+                    .filter(|e| {
+                        !self
+                            .resolve_spec(&e.spec)
+                            .is_some_and(|d| !d.uuid.eq_ignore_ascii_case(uuid))
+                    });
+                if let Some(e) = line {
+                    let fs = parse::cmdline_root_subvols(&format!("rootflags={}", e.options));
+                    let other = fs.first().and_then(|b| {
+                        roots.iter().find(|r| {
+                            r.0 != *id
+                                && match (b.subvolid, &b.subvol) {
+                                    (Some(i), _) => r.0 == i,
+                                    (None, Some(s)) => r.1 == *s,
+                                    (None, None) => false,
+                                }
+                        })
+                    });
+                    if let Some(o) = other {
+                        return refuse(
+                            "two_roots",
+                            format!(
+                                "btrfs {uuid}: {} (ID {id}) holds an installed system{}, and its fstab mounts / from {} (ID {}), which holds one too; no kernel command line here names either (rootflags=subvol=), so which of the two boots can't be told",
+                                words(p),
+                                if *id == def {
+                                    " and is the default subvolume"
+                                } else {
+                                    ""
+                                },
+                                words(&o.1),
+                                o.0
+                            ),
+                        );
+                    }
+                }
+            }
+            return Ok(pick);
+        }
+        if named.len() == 1 {
+            return Ok(named.into_iter().map(|n| (n.0, n.1)).collect());
+        }
+        let mains: Vec<&(u64, String, bool)> = named.iter().filter(|n| !n.2).collect();
+        let mains: Vec<(u64, String)> = mains
+            .iter()
+            .filter(|s| {
+                !mains
+                    .iter()
+                    .any(|o| o.1 != s.1 && s.1.starts_with(&format!("{}/", o.1)))
+            })
+            .map(|s| (s.0, s.1.clone()))
+            .collect();
+        if mains.len() >= 2 {
+            return Ok(mains);
+        }
+        if let Some(d) = named.iter().find(|n| n.0 == def) {
+            return Ok(vec![(d.0, d.1.clone())]);
+        }
+        refuse(
+            "two_roots",
+            format!(
+                "btrfs {uuid}: the kernel command lines boot several subvolumes that hold an installed system ({}), none of them the default subvolume: which one boots can't be told",
+                named
+                    .iter()
+                    .map(|n| words(&n.1))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )
+    }
+
+    /// The kernel command lines the installed system at DIR keeps in
+    /// itself: grub's defaults, /etc/kernel/cmdline, and a /boot of its
+    /// own (loader entries, grub.cfg).
+    fn own_boot_texts(&self, dir: &str) -> Vec<String> {
+        let mut files: Vec<String> = [
+            "etc/default/grub",
+            "etc/kernel/cmdline",
+            "boot/grub/grub.cfg",
+            "boot/grub2/grub.cfg",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        if let Some(d) = self.in_root(dir, "boot/loader/entries") {
+            for f in self.h.list(&d) {
+                if std::path::Path::new(&f)
+                    .extension()
+                    .is_some_and(|e| e == "conf")
+                {
+                    files.push(format!("boot/loader/entries/{f}"));
+                }
+            }
+        }
+        files.iter().filter_map(|f| self.read_in(dir, f)).collect()
     }
 
     /// `ABRoot` (Vanilla OS): the present root's label from `vos-boot`'s
@@ -2573,26 +2755,7 @@ impl<'a> Opener<'a> {
                 ));
             }
         }
-        let mut files: Vec<String> = [
-            "etc/default/grub",
-            "etc/kernel/cmdline",
-            "boot/grub/grub.cfg",
-            "boot/grub2/grub.cfg",
-        ]
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-        if let Some(dir) = self.in_root(&alt, "boot/loader/entries") {
-            for f in self.h.list(&dir) {
-                if std::path::Path::new(&f)
-                    .extension()
-                    .is_some_and(|e| e == "conf")
-                {
-                    files.push(format!("boot/loader/entries/{f}"));
-                }
-            }
-        }
-        let mut texts: Vec<String> = files.iter().filter_map(|f| self.read_in(&alt, f)).collect();
+        let mut texts: Vec<String> = self.own_boot_texts(&alt);
         let unnamed = |s: &Self| {
             s.luks_open
                 .iter()
@@ -2635,7 +2798,14 @@ impl<'a> Opener<'a> {
     /// read-only at the probe directory for the look.
     fn boot_texts(&mut self) -> R<Vec<String>> {
         let alt = self.o.altroot.clone();
-        let fstab = self.read_in(&alt, "etc/fstab").unwrap_or_default();
+        self.boot_texts_in(&alt, &mut BTreeSet::new())
+    }
+
+    /// `boot_texts` for the installed system at DIR (its fstab names the
+    /// filesystems), each device once: those in SEEN are passed over, and
+    /// those looked at are added.
+    fn boot_texts_in(&mut self, dir: &str, seen: &mut BTreeSet<String>) -> R<Vec<String>> {
+        let fstab = self.read_in(dir, "etc/fstab").unwrap_or_default();
         let probe = self.probe_dir();
         let mut out = Vec::new();
         for e in crate::mounts::parse_fstab(&fstab) {
@@ -2649,7 +2819,10 @@ impl<'a> Opener<'a> {
                 .mounts
                 .iter()
                 .any(|m| m.get_str("source") == Some(&d.name));
-            if mounted || !matches!(d.fstype.as_str(), "vfat" | "ext2" | "ext3" | "ext4" | "xfs") {
+            if mounted
+                || !matches!(d.fstype.as_str(), "vfat" | "ext2" | "ext3" | "ext4" | "xfs")
+                || !seen.insert(d.name.clone())
+            {
                 continue;
             }
             self.h.mkdir(&probe).map_err(|e| Refusal {

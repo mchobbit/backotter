@@ -151,7 +151,8 @@ pub fn openindiana_release(text: &str) -> Option<OsRelease> {
 /// `kali` in `HoltTest1Obscure`.  Debian 14 forky boots as Debian 13 does
 /// (initramfs-tools, GRUB through shim in EFI/debian, update-grub); while it
 /// is testing its os-release has no `VERSION_ID`, so `VERSION_CODENAME=forky`
-/// says which it is (`debian_forky`, docs/design/debian14.md).  GNU Guix System is a store system, as
+/// says which it is (`debian_forky`, docs/design/debian14.md); sid in forky's
+/// cycle has the same os-release and is taken as Debian 14 too.  GNU Guix System is a store system, as
 /// NixOS is (`crate::store)`: each generation's kernel and initrd are store
 /// items that GRUB reads from /, so nothing is rebuilt, and on BIOS the
 /// source's own boot.img and core.img are written to the new disk by the
@@ -247,7 +248,7 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // in EFI/debian, update-grub (docs/design/debian14.md).  Released, its
     // os-release says VERSION_ID="14" and this row takes it; while it is
     // testing it has none, and check_supported takes it by
-    // VERSION_CODENAME=forky (debian_forky).
+    // VERSION_CODENAME=forky (debian_forky), sid in forky's cycle with it.
     ("debian", "14", "Debian 14"),
     ("devuan", "6", "Devuan 6"),
     // Peppermint OS's Devuan edition (Devuan 6 excalibur underneath, runit
@@ -480,9 +481,13 @@ pub fn check_slackware_current_machine(
 
 /// Whether ID, `VERSION_ID` and `VERSION_CODENAME` are Debian 14 forky while
 /// it is testing: ID=debian, no `VERSION_ID`, `VERSION_CODENAME=forky`
-/// (base-files' "forky/sid"; docs/design/debian14.md).  Not another
-/// codename with no `VERSION_ID` (a later testing), nor one with none at all
-/// (`check_supported`; load's layout check too).
+/// (base-files' "forky/sid"; docs/design/debian14.md).  Unstable (sid)
+/// ships the same base-files during forky's cycle, so its os-release is
+/// identical and it is taken as Debian 14 too: nothing in os-release tells
+/// them apart (Debian never writes `VERSION_CODENAME=sid`), and sid boots as
+/// forky does.  Not another codename with no `VERSION_ID` (a later testing,
+/// and sid after forky's release), nor none at all (`check_supported`;
+/// load's layout check too).
 pub fn debian_forky(id: &str, version_id: &str, codename: Option<&str>) -> bool {
     id == "debian" && version_id.is_empty() && codename == Some("forky")
 }
@@ -840,10 +845,10 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&parse("ID=fedora\nVERSION_ID=44\n"))).is_ok());
         assert!(check_supported(Some(&parse("ID=fedora\nVERSION_ID=43\n"))).is_err());
         assert!(check_supported(Some(&parse("ID=fedora\nVERSION_ID=46\n"))).is_err());
-        // Debian testing/sid has no VERSION_ID; without VERSION_CODENAME=forky
-        // it isn't Debian 14 (debian_forky).
-        let sid = parse("ID=debian\nPRETTY_NAME=\"Debian GNU/Linux forky/sid\"\n");
-        assert!(check_supported(Some(&sid)).is_err());
+        // Debian testing/sid has no VERSION_ID; with no VERSION_CODENAME
+        // either it isn't known to be Debian 14 (debian_forky).
+        let nocode = parse("ID=debian\nPRETTY_NAME=\"Debian GNU/Linux forky/sid\"\n");
+        assert!(check_supported(Some(&nocode)).is_err());
         // A derivative that claims VERSION_ID 13 isn't Debian.
         let devuan = parse("ID=devuan\nID_LIKE=debian\nVERSION_ID=13\n");
         assert!(check_supported(Some(&devuan)).is_err());
@@ -852,18 +857,22 @@ pub(crate) mod tests {
 
     /// The installed forky system's /etc/os-release (base-files, Debian
     /// testing; the debian14 rehearsal, docs/design/debian14.md): no
-    /// `VERSION_ID`, `VERSION_CODENAME=forky`.
+    /// `VERSION_ID`, `VERSION_CODENAME=forky`.  Unstable's is the same file
+    /// during forky's cycle.
     pub(crate) const FORKY: &str = "PRETTY_NAME=\"Debian GNU/Linux forky/sid\"\nNAME=\"Debian GNU/Linux\"\nVERSION_CODENAME=forky\nID=debian\nHOME_URL=\"https://www.debian.org/\"\nSUPPORT_URL=\"https://www.debian.org/support\"\nBUG_REPORT_URL=\"https://bugs.debian.org/\"\n";
 
-    /// Debian 14: forky while testing (by its codename, no `VERSION_ID`) and
-    /// released (`VERSION_ID="14"`, its row); not another testing or sid's
-    /// codename, not an empty one, not a derivative that says forky.
+    /// Debian 14: forky while testing (by its codename, no `VERSION_ID`;
+    /// sid in forky's cycle, whose os-release is the same, with it) and
+    /// released (`VERSION_ID="14"`, its row); not another release's codename
+    /// with no `VERSION_ID`, not an empty one, not a derivative that says
+    /// forky.
     #[test]
     fn debian14() {
         let o = parse(FORKY);
         assert_eq!(o.get("ID"), Some("debian"));
         assert_eq!(o.get("VERSION_ID"), None);
         assert_eq!(o.get("VERSION_CODENAME"), Some("forky"));
+        // Testing, or sid in forky's cycle: the same os-release, taken alike.
         assert!(check_supported(Some(&o)).is_ok());
         assert!(debian_forky("debian", "", Some("forky")));
         // Released: VERSION_ID 14 (and a point release by its major).
@@ -873,9 +882,10 @@ pub(crate) mod tests {
         assert!(supported("debian", "14.1"));
         assert!(supported_names().contains("Debian 12, Debian 14, Devuan 6"));
         // Not by the codename alone where there is a VERSION_ID that isn't
-        // a supported one, nor any other codename (or none) without one.
+        // a supported one, nor any other codename (or none) without one:
+        // a later testing (duke, or sid in its cycle, which says duke too)
+        // or an older release's codename with its VERSION_ID gone.
         for (from, to) in [
-            ("VERSION_CODENAME=forky\n", "VERSION_CODENAME=sid\n"),
             ("VERSION_CODENAME=forky\n", "VERSION_CODENAME=duke\n"),
             ("VERSION_CODENAME=forky\n", "VERSION_CODENAME=trixie\n"),
             ("VERSION_CODENAME=forky\n", "VERSION_CODENAME=\n"),

@@ -1,9 +1,12 @@
 # Debian 14 "forky" (testing): bootstrap and BackShot1
 
-Status 2026-12-15: scripts written, syntax- and shellcheck-clean, not yet
-rehearsed (`testvm/realworld/debian14-bootstrap.sh`,
-`debian14-bootstrap-qemu.sh`). Branch `os/debian14`. Next on the gate
-(docs/os-branches.md): the QEMU rehearsal, then bko-holt's support.
+Status 2026-12-15: the bootstrap (`testvm/realworld/debian14-bootstrap.sh`,
+`debian14-bootstrap-qemu.sh`) has been rehearsed in QEMU, and forky's
+os-release was read there (assumption 1). bko-holt's support is in
+(`holt/src/osrel.rs` row and `debian_forky`, load's layout check, the
+`debian14` scenario). Branch `os/debian14`. Next on the gate
+(docs/os-branches.md): the adversarial review of the `holt/src` change,
+then HoltTest and the fsmeta/judge comparison.
 
 ## Source
 
@@ -103,6 +106,24 @@ initramfs-tools' `conf.d/resume` says `RESUME=UUID=<swap>`.
   and popcon. `policy-rc.d` stops services from starting in the chroot; it
   is removed at the end.
 
+## Which os-release is Debian 14
+
+bko-holt (`holt/src/osrel.rs`) takes Debian 14 two ways:
+
+- **Released:** `ID=debian`, `VERSION_ID="14"` (a point release by its
+  major), by the `SUPPORTED` row.
+- **Testing:** `ID=debian`, no `VERSION_ID`, `VERSION_CODENAME=forky`
+  (`debian_forky`), at dump and in load's layout check.
+
+Testing and unstable share base-files, so during forky's cycle sid's
+os-release is the same file, "forky/sid" included; Debian never writes
+`VERSION_CODENAME=sid`. Nothing in os-release tells them apart, so a sid
+machine in forky's cycle is taken as Debian 14 too. Its boot path is the
+same (initramfs-tools, GRUB through shim in `EFI/debian`, update-grub).
+After forky's release sid says the next codename (duke) and is refused,
+as is a Debian with no `VERSION_ID` and no codename, or another
+release's codename with no `VERSION_ID`.
+
 ## How BackShot1 unlocks it
 
 bs1-adopt should record **family D** (initramfs-tools' cryptroot). The
@@ -142,9 +163,10 @@ WORK_DIR `/mnt/bko-ram/debian14-rehearse` and
 
 ## Unverified assumptions
 
-1. forky's os-release has `VERSION_CODENAME=forky` and no `VERSION_ID`
-   (testing). bko-holt's `osrel.rs` row needs to match it. The bootstrap
-   prints what it finds.
+1. Verified in the rehearsal: forky's os-release says `ID=debian`,
+   `VERSION_CODENAME=forky`, `PRETTY_NAME="Debian GNU/Linux forky/sid"`
+   and has no `VERSION_ID`. bko-holt matches it (see "Which os-release is
+   Debian 14").
 2. The weekly netinst carries `debootstrap-udeb` in its pool, and its
    `forky` script works with the rescue's perl and dpkg-deb. The rescue is
    Ubuntu-based and has no debootstrap of its own.

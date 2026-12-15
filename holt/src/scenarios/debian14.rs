@@ -10,7 +10,8 @@
 //! slot).  initramfs-tools (cryptroot, `RESUME=UUID=` in conf.d/resume),
 //! Debian's shim and signed GRUB in EFI/debian, the NVRAM entry `debian`
 //! to shimx64.efi, no EFI/BOOT, Secure Boot off.  Its os-release is
-//! testing's: no `VERSION_ID`, `VERSION_CODENAME=forky`.  Package versions
+//! testing's: no `VERSION_ID`, `VERSION_CODENAME=forky` (sid's too in
+//! forky's cycle, so sid is read as Debian 14 alike).  Package versions
 //! are shaped like forky's, not recorded.  `BackShot1`'s bs1-adopt (family
 //! D) appends its keyscript to the root's crypttab line.
 
@@ -304,8 +305,9 @@ fn debian14_plan() {
 
 /// Debian 14 is planned exactly as Debian 13 is: the same dump read as
 /// trixie (`VERSION_ID` 13) and as a released forky (`VERSION_ID` 14) plans
-/// word for word what testing's forky does.  With no codename, or sid's,
-/// load refuses it.
+/// word for word what testing's forky does (sid in forky's cycle dumps the
+/// same os-release and plans the same).  With no codename, or a later
+/// testing's (duke), load refuses it.
 #[test]
 fn debian14_plans_as_debian13() {
     let v = dump(Kind::Stock);
@@ -318,7 +320,7 @@ fn debian14_plans_as_debian13() {
         assert!(b.problems.is_empty(), "{ver}: {:?}", b.problems);
         assert_eq!(plan_text(&b), forky, "{ver}");
     }
-    for code in [Value::Null, Value::Str("sid".into())] {
+    for code in [Value::Null, Value::Str("duke".into())] {
         let mut o = v.clone();
         set_at(&mut o, &["os", "version_codename"], code);
         let e = plan_of(&o, &[]).map(|_| ()).unwrap_err();

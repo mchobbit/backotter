@@ -21,6 +21,12 @@
 # disk's own stack alone.  That needs a bko-holt whose load has --only-disk;
 # with an older one, and on FreeBSD (D3, below), the three-disk guard.
 #
+# A backup from another testbed (the A100's onto g3) may name its disk
+# otherwise (nvme0n1, where the internal disk is sda): load maps the
+# layout's disk onto the internal disk only when it is the layout's one disk,
+# or its one disk that holds anything (SOURCE_DISK_PY); else it refuses before
+# anything is erased.  The target is the internal disk, by the serial, always.
+#
 # --detach starts the restore apart from this session, so a dropped connection
 # can't stop it halfway: output in /run/backotter/restore.out, and its exit status
 # in /run/backotter/restore.exit once it ends.
@@ -214,6 +220,39 @@ for d in mine:
 print("the partition stage wipes /dev/%s (the plan: %s)" % (disk, ", ".join("%s -> /dev/%s will_erase" % ((d.get("source") or {}).get("name") or "?", disk) for d in mine)))
 '
 
+# SOURCE_DISK_PY LAYOUT DISK: the layout's disk that load restores onto the
+# internal disk DISK (--map SRC=/dev/DISK).  DISK itself when the layout has
+# a disk of that name, or none at all (as before: load says what is wrong).
+# Otherwise, a backup from another testbed (the A100's nvme0n1 onto g3's
+# sda), only where that is unambiguous: the layout's one disk, else its one
+# disk that holds anything (a partition table or content, as load's
+# Disk::used; a RAM disk or a ZFS volume, which load maps to no disk, isn't
+# one).  Else exit 1, saying why.  It names the source alone: the target is
+# DISK, by the serial, whatever this prints.
+# shellcheck disable=SC2016
+SOURCE_DISK_PY='import json, sys
+path, disk = sys.argv[1], sys.argv[2]
+try:
+    with open(path) as f:
+        doc = json.load(f)
+except (OSError, ValueError) as e:
+    sys.exit("can not read the layout %s: %s" % (path, e))
+disks = [d for d in ((doc.get("storage") or {}).get("disks") or []) if isinstance(d, dict)] if isinstance(doc, dict) else []
+if not disks or disk in [d.get("name") for d in disks]:
+    print(disk)
+    sys.exit(0)
+def unmapped(d):
+    return d.get("kind") == "ram" or any(isinstance(l, str) and l.startswith("/dev/zvol/") for l in d.get("links") or [])
+real = [d for d in disks if not unmapped(d) and isinstance(d.get("name"), str) and d["name"]]
+used = [d for d in real if d.get("partition_table") is not None or d.get("content") is not None]
+pick = real if len(real) == 1 else used if len(used) == 1 else []
+if len(pick) != 1:
+    sys.exit("the layout has no disk %s, and which of its disks (%s) is to go onto /dev/%s can not be told: %s" % (
+        disk, ", ".join(str(d.get("name")) for d in disks) or "none", disk,
+        "none holds anything" if not used else "%d hold something (%s)" % (len(used), ", ".join(d["name"] for d in used))))
+print(pick[0]["name"])
+'
+
 # FreeBSD: each disk with its ident, for the logs.
 bsd_disk_list() {
     local d
@@ -391,9 +430,14 @@ elif [[ -d /sys/firmware/efi ]]; then efi=yes; else efi=no; fi
 if layout_is_uefi "$RUN/layout.json" && [[ $efi == no ]]; then
     die "the system is UEFI but the stick booted BIOS, so it can't write boot entries; boot the stick in UEFI mode"
 fi
+# The layout's disk for the internal disk: its own name, or, for a backup
+# from another testbed, the layout's one disk (SOURCE_DISK_PY).  The target
+# and --erase stay the internal disk, by its serial; --only-disk too.
+src_disk=$(python3 -c "$SOURCE_DISK_PY" "$RUN/layout.json" "$disk" 2>&1) || die "$src_disk; nothing has been erased"
+[[ $src_disk == "$disk" ]] || say "the layout's disk is $src_disk, not $disk (a backup from another machine): load restores it onto the internal disk, --map $src_disk=/dev/$disk"
 # A network repository's archiver is bs1-rustic: load names the URL with
 # the user alone, in --repo, and bs1-rustic gives rustic-bko the password.
-LOAD=("$BIN/bko-holt" load "$RUN/layout.json" --map "$disk=/dev/$disk" --erase "/dev/$disk"
+LOAD=("$BIN/bko-holt" load "$RUN/layout.json" --map "$src_disk=/dev/$disk" --erase "/dev/$disk"
       --repo "$REPO" --password-file "$RUN/repo-password"
       --snapshot "latest:$SNAP" --archiver "$(archiver_for "$REPO")")
 # Linux: load may use and write the internal disk alone; every other disk

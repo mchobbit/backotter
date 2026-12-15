@@ -33,7 +33,7 @@
 #     "Back up this PC" (bko-backup-ram: toram bko.lowmem=auto
 #     bko.stick-backup, on which the console starts bko-stick-backup,
 #     docs/design/stick-backup-boot.md), both run from RAM
-#     (docs/design/rescue-ram.md), except on a PC with under 2.5 GiB of
+#     (docs/design/rescue-ram.md), except on a PC with under 3.0 GiB of
 #     MemTotal, where bko.lowmem=auto makes the initrd skip the copy and the
 #     system runs from the stick in low-RAM mode (boot-menu.md, "Automatic
 #     low-RAM mode"); on a --test image they put the console on the serial
@@ -451,7 +451,7 @@ if [ -n "$bko_entry" ]; then set default="$bko_entry"; set timeout=1; fi
 EOF
     # The top two run from RAM (casper's toram: the squashfs files copied
     # to RAM, or the stick when they don't fit; docs/design/rescue-ram.md),
-    # but not on a PC with under 2.5 GiB of MemTotal: bko.lowmem=auto makes
+    # but not on a PC with under 3.0 GiB of MemTotal: bko.lowmem=auto makes
     # the initrd's copy_live_to skip the copy there, and the system runs from
     # the stick in low-RAM mode (boot-menu.md, "Automatic low-RAM mode").
     # The console starts the any-disk restore on bko.restore and
@@ -632,7 +632,7 @@ mapfile -t init_script < <(find "$work/initrd.x" -maxdepth 2 -name init -type f)
 # tmpfs, and its test of MemFree + Cached (too little, and it warns and stays
 # on the stick), to that, with fs_size's 5% on top.  And before the copy, the
 # automatic low-RAM mode (docs/design/boot-menu.md): with bko.lowmem=auto (the
-# top entries) on a PC with under 2.5 GiB (2,621,440 KiB) of MemTotal it
+# top entries) on a PC with under 3.0 GiB (3,145,728 KiB) of MemTotal it
 # copies nothing, leaves /run/backotter-lowmem (MemTotal in KiB), and returns
 # as when the copy doesn't fit, so casper goes on from the stick; with
 # bko.lowmem (low-RAM mode whatever the RAM) it copies nothing either, and
@@ -693,7 +693,7 @@ EOF
     IFS= read -r -d '' ours_size <<'EOF' || true
     if [ "${copytodev}" = "ram" ]; then
         # BackOtter (docs/design/boot-menu.md, "Automatic low-RAM mode"): the
-        # top entries' bko.lowmem=auto on a PC with under 2.5 GiB of MemTotal:
+        # top entries' bko.lowmem=auto on a PC with under 3.0 GiB of MemTotal:
         # no copy.  casper goes on from the stick, as when the copy doesn't
         # fit, and the mark in /run (moved into the system's /run) says the
         # system runs in low-RAM mode.  bko.lowmem itself (GRUB's e, scripts:
@@ -707,9 +707,9 @@ EOF
                     ;;
                 bko.lowmem=auto)
                     bko_kib=$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)
-                    if [ -n "${bko_kib}" ] && [ "${bko_kib}" -lt 2621440 ] 2>/dev/null; then
+                    if [ -n "${bko_kib}" ] && [ "${bko_kib}" -lt 3145728 ] 2>/dev/null; then
                         { echo "${bko_kib}" >/run/backotter-lowmem; } 2>/dev/null
-                        log_warning_msg "BackOtter: ${bko_kib}k of RAM, under 2.5 GiB: low-RAM mode, running from the stick (no copy to RAM)"
+                        log_warning_msg "BackOtter: ${bko_kib}k of RAM, under 3.0 GiB: low-RAM mode, running from the stick (no copy to RAM)"
                         return 1
                     fi
                     ;;
@@ -753,7 +753,7 @@ printf '%s' "${casper_text/"$stock_copy"/"$ours_copy"}" >"$stage/scripts/casper"
 # shellcheck disable=SC2016  # casper's text, not ours
 [[ $(grep -cF 'size=$(du -ks "${copyfrom}/${LIVE_MEDIA_PATH}"/*.squashfs' "$stage/scripts/casper") -eq 1 &&
     $(grep -cF 'cp -a "${copyfrom}/${LIVE_MEDIA_PATH}"/*.squashfs' "$stage/scripts/casper") -eq 1 &&
-    $(grep -cF '[ "${bko_kib}" -lt 2621440 ]' "$stage/scripts/casper") -eq 1 &&
+    $(grep -cF '[ "${bko_kib}" -lt 3145728 ]' "$stage/scripts/casper") -eq 1 &&
     $(grep -cF 'BackOtter: bko.lowmem: low-RAM mode' "$stage/scripts/casper") -eq 1 ]] ||
     die "couldn't patch scripts/casper's copy_live_to"
 cp -p "$uuid_conf" "$stage/conf/uuid.conf"

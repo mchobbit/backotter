@@ -1,6 +1,6 @@
 # A shorter boot menu for the Linux rescue image
 
-Status: spec, approved by the user 2026-12-11 with every recommendation (OQ1-OQ4); B2 built (f8bba166) and later steps since. 2026-12-15: "Other Options and the low-RAM entries" approved by the user with every recommendation (LO1-LO4); the user said "proceed" 2026-12-15: LR1-LR6 built and tested (LR6: a `--test` image from main 91b6ac3d passed all 21 Linux boot modes, and Bazzite restored in the low-RAM mode at 2 and 1.5 GiB); LR7 (the image round from Bigfoot, the A100) is left for the user. Later on 2026-12-15, "Automatic low-RAM mode" (the user): the top two switch to low-RAM mode by themselves under 2.5 GiB, the low-RAM entries, the hint and Advanced are gone, and Other Options holds Advanced's entries; built (AL1-AL4), its boot modes (AL5) not yet run.
+Status: spec, approved by the user 2026-12-11 with every recommendation (OQ1-OQ4); B2 built (f8bba166) and later steps since. 2026-12-15: "Other Options and the low-RAM entries" approved by the user with every recommendation (LO1-LO4); the user said "proceed" 2026-12-15: LR1-LR6 built and tested (LR6: a `--test` image from main 91b6ac3d passed all 21 Linux boot modes, and Bazzite restored in the low-RAM mode at 2 and 1.5 GiB); LR7 (the image round from Bigfoot, the A100) is left for the user. Later on 2026-12-15, "Automatic low-RAM mode" (the user): the top two switch to low-RAM mode by themselves under 2.5 GiB, the low-RAM entries, the hint and Advanced are gone, and Other Options holds Advanced's entries; built (AL1-AL4), its boot modes (AL5) not yet run. Later on 2026-12-15 the user moved the edge to 3.0 GiB of `MemTotal`, with the official minimum of 3.5 GiB installed (rescue-ram.md): "The edge" in that section.
 The user proposed this on 2026-12-11 "for discussion"; their answers so far are
 under Decisions. Linux image only (amd64 and arm64, both from `stick/make-img.sh`).
 The other six platforms keep their own loaders and menus.
@@ -294,6 +294,9 @@ Enter to try anyway." Nothing switches by itself.
   `MemTotal` is 170-310 MiB less, rescue-ram.md); the user resolved it
   2026-12-15: 2.5 GiB of `MemTotal` (LO4; `MIN_RAM_KIB` in the console). The
   official minimum stays 3 GiB, and "needs 3 GiB" still means installed.
+  (Superseded: the hint is gone, and the automatic low-RAM mode's edge is
+  3.0 GiB of `MemTotal`, the official minimum 3.5 GiB installed; "Automatic
+  low-RAM mode", "The edge".)
 
 **Support.** Below 3 GiB nothing is promised. The low-RAM entries are what to
 try; measured (LR6, below): Bazzite (1.1 M files) in low-RAM mode at 2 GiB with
@@ -335,7 +338,7 @@ came after.
 - **Not covered by LR6:** the under-3-GiB hint (LR4) on a toram boot, which no
   boot mode starts (the toram modes boot the serial menu entry, not
   `bko.restore`); and real hardware (LR7). (The hint is gone since "Automatic
-  low-RAM mode"; its boot modes, uefi-default-restore-2g and -3g, boot the top
+  low-RAM mode"; its boot modes, uefi-default-restore-2g and -4g, boot the top
   entry itself.)
 
 ### Ids
@@ -428,7 +431,10 @@ Other Options...                    other
   minimum), not "available", so it is the same on every boot. Answer (the
   user, 2026-12-15): `MemTotal`, but 2.5 GiB (2,621,440 KiB), so a PC with
   3 GiB installed (`MemTotal` 170-310 MiB less) gets no hint; the official
-  minimum stays 3 GiB.
+  minimum stays 3 GiB. Later the same day (the user): the official minimum is
+  3.5 GiB installed (rescue-ram.md), and the edge, now the automatic low-RAM
+  mode's, is 3.0 GiB of `MemTotal` (3,145,728 KiB), so a 3 GiB PC runs from
+  the stick ("Automatic low-RAM mode", "The edge").
 
 ### Order of work (after approval; source changes by High-effort Opus subagents)
 
@@ -445,26 +451,34 @@ Other Options...                    other
 ## Automatic low-RAM mode (the user, 2026-12-15)
 
 Status: asked for by the user 2026-12-15, after LR6, and built the same day
-(AL1-AL4 below); its boot modes (AL5: uefi-default-restore-2g and -3g) not yet
+(AL1-AL4 below); its boot modes (AL5: uefi-default-restore-2g and -4g) not yet
 run on the farm. It replaces the low-RAM entries, the hint (LR4) and Advanced,
 above. The user: "The default entry should switch to low-RAM is <2.5 GiB.
 Please remove the 'low RAM' entries from the GRUB submenu, unless you can
 think of a compelling reason to keep them."
 
+**The edge (the user, later on 2026-12-15).** 3.0 GiB of `MemTotal`
+(3,145,728 KiB), first built at 2.5 GiB (2,621,440 KiB, LO4's), with the
+official minimum of 3.5 GiB installed (rescue-ram.md, "Decided"). A PC with
+3 GiB installed reports about 2.7-2.85 GiB of `MemTotal` and switches to
+low-RAM mode; one with 4 GiB reports about 3.3 GiB or more, even with 512 MiB
+taken by integrated graphics, and still copies to RAM. (Below the 3.5 GiB
+minimum nothing is promised; low-RAM mode is what there is to try.)
+
 **What happens.** "Restore this PC" and "Back up this PC" boot with
 `toram bko.lowmem=auto`. In the initrd, before the RAM copy, casper's
 `copy_live_to` (make-img.sh's patch, the `ours_size` part) reads `MemTotal`:
-under 2,621,440 KiB (2.5 GiB, LO4's edge) it copies nothing, writes the
+under 3,145,728 KiB (3.0 GiB, "The edge") it copies nothing, writes the
 `MemTotal` in KiB to `/run/backotter-lowmem` (initramfs-tools moves /run into
-the running system), logs "BackOtter: Nk of RAM, under 2.5 GiB: low-RAM mode,
+the running system), logs "BackOtter: Nk of RAM, under 3.0 GiB: low-RAM mode,
 running from the stick (no copy to RAM)" and returns as when the copy doesn't
-fit, so casper goes on from the stick. At 2.5 GiB or more it copies as before,
+fit, so casper goes on from the stick. At 3.0 GiB or more it copies as before,
 and casper's own "doesn't fit" fall-back stays (it leaves no mark, so no
 low-RAM mode: the old "Not enough RAM to copy the stick" line).
 
 The mark switches on all of `bko.lowmem`'s settings (LR2):
 - bko-stick-lib's `lowmem_mode` (one function, used by `lowmem_cap`) answers
-  `bko.lowmem` when that is on the command line, else "automatic: under 2.5
+  `bko.lowmem` when that is on the command line, else "automatic: under 3.0
   GiB of RAM" when the mark exists; bko-stick-backup and bko-stick-restore
   then cap the archiver at 2 threads and pin the run to 2 CPUs, the log naming
   the reason.
@@ -473,7 +487,7 @@ The mark switches on all of `bko.lowmem`'s settings (LR2):
 - The console's line: "This PC has N GiB of RAM: running from this stick in
   low-RAM mode; leave it plugged in until the restore ends." ("until the
   backup ends" for a backup; on the status screen, "leave it plugged in."),
-  N being `MemTotal` rounded down to a tenth, so at most 2.4. `bko.lowmem`
+  N being `MemTotal` rounded down to a tenth, so at most 2.9. `bko.lowmem`
   given by hand keeps its own line ("Low-RAM mode: running from this stick;
   ...").
 - No hint, and nothing waits for Enter: the run starts straight after the line.
@@ -512,9 +526,10 @@ Other Options...                    other
 boot them; a release image's top two have no `console=`.)
 
 **Why not keep a from-the-stick entry.** One reason was weighed: a very large
-backup (about 3.2 M files) on a PC of 2.5-3.5 GiB, where the toram copy plus
-the restore may not fit (rescue-ram.md estimates about 3.5 GiB toram for 3 M
-files) and the automatic switch, at 2.5 GiB, doesn't happen. That is a rare
+backup (about 3.2 M files) on a PC of 3.0-3.5 GiB of `MemTotal`, where the
+toram copy plus the restore may not fit (rescue-ram.md estimates about 3.5 GiB
+toram for 3 M files) and the automatic switch, at 3.0 GiB (first 2.5), doesn't
+happen. That is a rare
 case, and GRUB's `e` on a top entry plus `bko.lowmem` (no RAM copy, 2
 archiver threads, zram all of RAM) still covers it, so the user's choice
 stands: the entries are removed.
@@ -551,10 +566,13 @@ bko.lowmem=auto` on the top two, `bko.lowmem=auto` on no other entry and
 `--test` image only. New `--default-restore MIB` boots `bko-restore-ram` (made
 the default in the overlay) in a guest of MIB MiB, reads the console's line and
 the restore's "No backups found" screen on the serial line, and runs
-`stick/linux/auto-lowmem-checks.sh` (under 2.5 GiB: no RAM copy, the mark, the
-cap, zram all of RAM) or `auto-toram-checks.sh` with toram-checks.sh (2.5 GiB
-or more: copied, no mark, no cap, zram half). Boot modes (stick/boot-modes.sh):
-`uefi-default-restore-2g` (2048 MiB) and `uefi-default-restore-3g` (3072 MiB).
+`stick/linux/auto-lowmem-checks.sh` (under 3.0 GiB: no RAM copy, the mark, the
+cap, zram all of RAM) or `auto-toram-checks.sh` with toram-checks.sh (3.0 GiB
+or more: copied, no mark, no cap, zram half). MIB must be 512-2816 or 3584 and
+more (a guest's `MemTotal` is a little under its MiB, so none near the edge).
+Boot modes (stick/boot-modes.sh): `uefi-default-restore-2g` (2048 MiB) and
+`uefi-default-restore-4g` (4096 MiB; it was `-3g`, 3072 MiB, before the edge
+moved to 3.0 GiB, where a 3 GiB guest switches).
 stick-backup-qemu.py's `bko_entry` paths are `other>bko-*-serial`.
 testvm/restmem/inimage.sh takes boot-test's `TEST_DEFAULT`, so it needs an
 image with this menu.
@@ -565,7 +583,7 @@ image with this menu.
 | AL2 | `lowmem_mode`, the mark in `lowmem-zram` and checks.sh, the console's line, the hint removed | `stick/layer`, `stick/linux` |
 | AL3 | Paths and aliases: `boot.env`, `--boot-default` (LR3's paths as aliases), `bko_entry` | `holt/src/stick`, `boot-test.py`, `stick-backup-qemu.py` |
 | AL4 | `--default-restore` and the two boot modes; unit tests | `boot-test.py`, `boot-modes.sh`, `testvm/test2/tests` |
-| AL5 | A `--test` image from this commit: uefi-default-restore-2g and -3g, and the Linux boot modes | farm |
+| AL5 | A `--test` image from this commit: uefi-default-restore-2g and -4g, and the Linux boot modes | farm |
 
 ## Decisions (the user, 2026-12-11)
 

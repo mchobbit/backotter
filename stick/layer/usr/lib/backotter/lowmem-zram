@@ -7,7 +7,7 @@
 # before zram-generator --setup-device reads its configuration.  On a
 # low-RAM boot, bko.lowmem on the kernel's command line or the mark the
 # initrd leaves when a top entry's bko.lowmem=auto skipped the RAM copy on a
-# PC with under 2.5 GiB of MemTotal (/run/backotter-lowmem: make-img.sh's
+# PC with under 3.0 GiB of MemTotal (/run/backotter-lowmem: make-img.sh's
 # copy_live_to; bko-stick-lib's lowmem_mode takes the same two), it writes a
 # drop-in in /run that makes zram0 about all of RAM (at most 8 GiB,
 # rescue-ram.md's Q2 cap) in place of /etc/systemd/zram-generator.conf's

@@ -1,6 +1,6 @@
 """The rescue stick's low-RAM mode (docs/design/boot-menu.md, "Other Options and the
 low-RAM entries", LR2, and "Automatic low-RAM mode"): make-img.sh's copy_live_to patch
-(the top entries' bko.lowmem=auto: no RAM copy under 2.5 GiB of MemTotal, and the mark
+(the top entries' bko.lowmem=auto: no RAM copy under 3.0 GiB of MemTotal, and the mark
 /run/backotter-lowmem), bko-stick-lib's lowmem_mode and lowmem_cap (the archiver's thread
 cap and the run's CPU pinning on a low-RAM boot: bko.lowmem or the mark), lowmem-zram
 (zram0 about all of RAM then), the console's low-RAM lines (no hint, nothing waits), and
@@ -34,11 +34,16 @@ CHECKS = REPO / "stick" / "linux" / "checks.sh"
 BUILD = REPO / "stick" / "build-backotter-layer.sh"
 MAKE_IMG = REPO / "stick" / "make-img.sh"
 MARK = "/run/backotter-lowmem"
-EDGE_KIB = 2621440
+EDGE_KIB = 3145728
 BASH = shutil.which("bash")
 SH = shutil.which("sh")
 
 GIB_KIB = 1024 * 1024
+# The edge's two sides on real PCs (the user, 2026-12-15): a 3 GiB PC reports about 2.7-2.85 GiB
+# of MemTotal (low-RAM mode); a 4 GiB PC, even with 512 MiB taken by integrated graphics, about
+# 3.4 GiB (run from RAM).
+THREE_GIB_PC_KIB = 2936013          # 2.8 GiB (rounded up: the console reads 2.8)
+FOUR_GIB_PC_KIB = 3565158           # 3.4 GiB
 
 
 def exe(path, text):
@@ -150,7 +155,7 @@ class LowmemCap(Tmp):
 
     def test_lowmem_mode(self):
         for cmdline, mark, out, rc in (("toram bko.lowmem=auto bko.restore", False, "", 1),
-                                       ("toram bko.lowmem=auto bko.restore", True, "automatic: under 2.5 GiB of RAM", 0),
+                                       ("toram bko.lowmem=auto bko.restore", True, "automatic: under 3.0 GiB of RAM", 0),
                                        ("bko.lowmem bko.restore", False, "bko.lowmem", 0),
                                        ("bko.lowmem bko.restore", True, "bko.lowmem", 0),
                                        ("bko.restore", False, "", 1)):
@@ -164,7 +169,7 @@ class LowmemCap(Tmp):
                 self.assertEqual(r.stdout, (out + "\n" if out else "") + f"rc={rc}\n")
 
     def test_the_automatic_mode_caps_too(self):
-        # The top entries on a PC under 2.5 GiB: the initrd's mark, no bko.lowmem.
+        # The top entries on a PC under 3.0 GiB: the initrd's mark, no bko.lowmem.
         self.cmdline("BOOT_IMAGE=/casper/vmlinuz toram bko.lowmem=auto bko.restore")
         (self.t / "mark").write_text("1980000\n")
         r = self.run_bash("LOWMEM_THREADS=2 LOWMEM=no\n" + self.show())
@@ -172,9 +177,9 @@ class LowmemCap(Tmp):
         m = re.search(r"LOWMEM=yes T=2 G=2 R=2 PID=(\d+)", r.stdout)
         self.assertTrue(m, r.stdout)
         self.assertEqual(self.taskset_calls(), [f"-p -c 0,1 {m.group(1)}"])
-        self.assertIn("SAY low-RAM mode (automatic: under 2.5 GiB of RAM): the archiver runs with 2 thread(s) ",
+        self.assertIn("SAY low-RAM mode (automatic: under 3.0 GiB of RAM): the archiver runs with 2 thread(s) ",
                       r.stdout)
-        # bko.lowmem=auto without the mark (a PC with 2.5 GiB or more, run from RAM): no cap.
+        # bko.lowmem=auto without the mark (a PC with 3.0 GiB or more, run from RAM): no cap.
         (self.t / "mark").unlink()
         (self.t / "taskset").unlink()
         r = self.run_bash("LOWMEM=no\n" + self.show())
@@ -267,7 +272,7 @@ class LowmemZram(Tmp):
         return d
 
     def test_the_automatic_mode_writes_the_drop_in(self):
-        # The top entries on a PC under 2.5 GiB: the initrd's mark, no bko.lowmem.
+        # The top entries on a PC under 3.0 GiB: the initrd's mark, no bko.lowmem.
         d = self.run_it("BOOT_IMAGE=/casper/vmlinuz toram bko.lowmem=auto bko.restore", mark=True)
         lines = [ln for ln in (d / "90-backotter-lowmem.conf").read_text().splitlines() if not ln.startswith("#")]
         self.assertEqual(lines, ["[zram0]", "zram-size = min(ram, 8192)"])
@@ -341,17 +346,20 @@ class Console(Tmp):
         self.assertEqual(self.run_console("ram_line backup", mark=True).stdout,
                          self.AUTO.format(n="1.8 GiB", until=" until the backup ends."))
         self.assertEqual(self.run_console("ram_line", mark=True).stdout, self.AUTO.format(n="1.8 GiB", until="."))
-        # Just under the edge never reads "2.5"; an unreadable MemTotal says "under 2.5 GiB".
+        # Just under the edge never reads "3.0"; an unreadable MemTotal says "under 3.0 GiB".
         self.meminfo(EDGE_KIB - 1)
-        self.assertIn("This PC has 2.4 GiB of RAM:", self.run_console("ram_line restore", mark=True).stdout)
+        self.assertIn("This PC has 2.9 GiB of RAM:", self.run_console("ram_line restore", mark=True).stdout)
+        # A real 3 GiB PC: MemTotal about 2.8 GiB (the user, 2026-12-15).
+        self.meminfo(THREE_GIB_PC_KIB)
+        self.assertIn("This PC has 2.8 GiB of RAM:", self.run_console("ram_line restore", mark=True).stdout)
         (self.t / "meminfo").unlink()
         self.assertEqual(self.run_console("ram_line restore", mark=True).stdout,
-                         self.AUTO.format(n="under 2.5 GiB", until=" until the restore ends."))
+                         self.AUTO.format(n="under 3.0 GiB", until=" until the restore ends."))
 
     def test_without_the_mark_the_toram_lines(self):
-        # bko.lowmem=auto on a PC with 2.5 GiB or more: copied, or casper's own fall-back.
+        # bko.lowmem=auto on a PC with 3.0 GiB or more: copied, or casper's own fall-back.
         self.cmdline("BOOT_IMAGE=/casper/vmlinuz toram bko.lowmem=auto bko.restore")
-        self.meminfo(3 * GIB_KIB - 200 * 1024)
+        self.meminfo(FOUR_GIB_PC_KIB)
         self.assertEqual(self.run_console("ram_line restore", cdrom_fs="tmpfs").stdout,
                          "Running from RAM: you may unplug the stick once it says so\n")
         self.assertEqual(self.run_console("ram_line restore").stdout,
@@ -397,7 +405,7 @@ class Console(Tmp):
 @unittest.skipUnless(SH, "needs sh")
 class InitrdAuto(Tmp):
     """make-img.sh's copy_live_to patch (ours_size, the RAM branch): with bko.lowmem=auto on a
-    PC under 2.5 GiB of MemTotal no copy (return 1, casper's fall-back) and the mark; with
+    PC under 3.0 GiB of MemTotal no copy (return 1, casper's fall-back) and the mark; with
     bko.lowmem no copy and no mark; else the copy's size as before.  Run in sh with cat and awk of the test's own."""
 
     def ours_size(self):
@@ -420,14 +428,21 @@ class InitrdAuto(Tmp):
 
     def test_under_the_edge_no_copy_and_the_mark(self):
         out, mark = self.run_it("BOOT_IMAGE=/casper/vmlinuz toram bko.lowmem=auto bko.restore", EDGE_KIB - 1)
-        self.assertIn(f"WARN BackOtter: {EDGE_KIB - 1}k of RAM, under 2.5 GiB: low-RAM mode, running from the stick "
+        self.assertIn(f"WARN BackOtter: {EDGE_KIB - 1}k of RAM, under 3.0 GiB: low-RAM mode, running from the stick "
                       "(no copy to RAM)", out)
         self.assertTrue(out.endswith("rc=1\n"), out)
         self.assertNotIn("size=", out)
         self.assertEqual(mark, f"{EDGE_KIB - 1}\n")
 
+    def test_a_3_gib_pc_no_copy(self):
+        out, mark = self.run_it("BOOT_IMAGE=/casper/vmlinuz toram bko.lowmem=auto bko.restore", THREE_GIB_PC_KIB)
+        self.assertIn(f"WARN BackOtter: {THREE_GIB_PC_KIB}k of RAM, under 3.0 GiB: low-RAM mode", out)
+        self.assertTrue(out.endswith("rc=1\n"), out)
+        self.assertEqual(mark, f"{THREE_GIB_PC_KIB}\n")
+
     def test_at_the_edge_or_without_auto_the_copy(self):
         for cmdline, kib in (("toram bko.lowmem=auto bko.restore", EDGE_KIB),
+                             ("toram bko.lowmem=auto bko.restore", FOUR_GIB_PC_KIB),   # 4 GiB, 512 MiB stolen
                              ("toram bko.lowmem=auto bko.restore", 16 * GIB_KIB),
                              ("toram bko.restore", GIB_KIB),                 # Other Options > run from RAM
                              ("toram bko.lowmem=autox", GIB_KIB),
@@ -453,9 +468,9 @@ class InitrdAuto(Tmp):
 
     def test_the_build_checks_the_patch(self):
         t = MAKE_IMG.read_text()
-        self.assertIn('''$(grep -cF '[ "${bko_kib}" -lt 2621440 ]' "$stage/scripts/casper") -eq 1''', t)
+        self.assertIn('''$(grep -cF '[ "${bko_kib}" -lt 3145728 ]' "$stage/scripts/casper") -eq 1''', t)
         self.assertIn('''$(grep -cF 'BackOtter: bko.lowmem: low-RAM mode' "$stage/scripts/casper") -eq 1''', t)
-        self.assertEqual(EDGE_KIB, 5 * 1024 * 1024 // 2)
+        self.assertEqual(EDGE_KIB, 3 * 1024 * 1024)
 
 
 @unittest.skipUnless(SH, "needs sh")

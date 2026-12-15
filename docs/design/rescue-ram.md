@@ -19,7 +19,10 @@ means a 4 GiB PC: very few PCs have 3 GiB, and 3.5 GiB leaves room for a very la
 from RAM (toram) with the stock /run in 3 GiB with 626 MiB to spare ("Restore memory
 (measured 2026-12-14/15)" below). 2 GiB also passed, but with 1 MiB to spare. Below the
 minimum nothing is promised; the automatic low-RAM mode (boot-menu.md) is what such a PC
-gets.
+gets. Its edge is 3.0 GiB of `MemTotal` (3,145,728 KiB; the user, 2026-12-15, first built
+at 2.5 GiB): a 3 GiB PC (`MemTotal` about 2.7-2.85 GiB) runs from the stick in low-RAM
+mode, a 4 GiB PC (about 3.3 GiB or more, even with 512 MiB taken by integrated graphics)
+from RAM.
 
 ## Decided: keep all firmware and drivers
 
@@ -656,8 +659,9 @@ take their size off the last two columns.
   "Other Options and the low-RAM entries": from the stick, 2 archiver threads, zram all
   of RAM) restore Bazzite with the stock /run at 2 GiB (600 MiB to spare) and at 1.5 GiB
   (215 MiB), measured 2026-12-15 (LR6, the table's last two rows). Since then those
-  entries are gone: the top two switch to that mode by themselves under 2.5 GiB of
-  `MemTotal` (boot-menu.md, "Automatic low-RAM mode").
+  entries are gone: the top two switch to that mode by themselves under 3.0 GiB of
+  `MemTotal` (first 2.5 GiB; the user moved it, with the 3.5 GiB minimum; boot-menu.md,
+  "Automatic low-RAM mode").
 
 Fixes worth making (not made here: bko-holt and the image's menu, for the user):
 
@@ -679,7 +683,8 @@ Fixes worth making (not made here: bko-holt and the image's menu, for the user):
 2. **The toram entries' threshold:** fall back to the stick under about 2.5 GiB (the
    copy plus about 1.5 GiB), not only when the copy doesn't fit.
    **Done 2026-12-15** (boot-menu.md, "Automatic low-RAM mode"; the user): the top
-   two entries carry `bko.lowmem=auto`; under 2,621,440 KiB of `MemTotal` the initrd
+   two entries carry `bko.lowmem=auto`; under 3,145,728 KiB (3.0 GiB; first built at
+   2,621,440 KiB, moved by the user the same day with the 3.5 GiB minimum) of `MemTotal` the initrd
    copies nothing, marks `/run/backotter-lowmem` and casper runs from the stick, in
    low-RAM mode (2 archiver threads, zram all of RAM, the console says so). The
    low-RAM menu entries and the hint are gone.
@@ -687,7 +692,7 @@ Fixes worth making (not made here: bko-holt and the image's menu, for the user):
    with 2 CPUs to 982 MiB with 8 (about 50 MiB a CPU); fewer restore threads when RAM is
    short would lower the peak. **Done** in low-RAM mode (boot-menu.md, LR1 and LR2:
    2 threads, the run pinned to 2 CPUs), which the top entries switch on by themselves
-   under 2.5 GiB since fix 2.
+   under 3.0 GiB of `MemTotal` since fix 2.
 
 ## Open questions (recommendations first)
 
@@ -698,7 +703,7 @@ Fixes worth making (not made here: bko-holt and the image's menu, for the user):
   stick when the copy doesn't fit, and the console says which happened. Advanced runs
   from the stick, and "BackOtter menu (run from RAM)" moves to Advanced > Something else.
   Since 2026-12-15 Advanced's entries are right in Other Options, and the top two run
-  from the stick by themselves under 2.5 GiB (boot-menu.md, "Automatic low-RAM mode").
+  from the stick by themselves under 3.0 GiB of `MemTotal` (boot-menu.md, "Automatic low-RAM mode").
 - **Q2.** zram size cap. **Half of RAM, at most 8 GB.**
 
 ## Not covered

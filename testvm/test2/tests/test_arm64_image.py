@@ -393,9 +393,9 @@ class BootMenuHarness(unittest.TestCase):
     def test_default_restore(self):
         # --default-restore (boot-menu.md, "Automatic low-RAM mode"): which side of the edge,
         # and the checks each side runs.
-        self.assertEqual(BT.AUTO_EDGE_KIB, 2621440)
-        self.assertEqual([BT.auto_kind(m) for m in (512, 2048, 2304, 3072, 8192)],
-                         ["lowmem", "lowmem", "lowmem", "toram", "toram"])
+        self.assertEqual(BT.AUTO_EDGE_KIB, 3 * 1024 * 1024)
+        self.assertEqual([BT.auto_kind(m) for m in (512, 2048, 2816, 3584, 4096, 8192)],
+                         ["lowmem", "lowmem", "lowmem", "toram", "toram", "toram"])
         names = lambda s: [l.split()[1] for l in s.splitlines() if l.startswith("check ")]
         base = names(BT.check_script("linux", "usb"))
         low = names(BT.check_script("linux", "usb", auto="lowmem"))
@@ -412,11 +412,12 @@ class BootMenuHarness(unittest.TestCase):
         m = BT.AUTO_LOW_LINE.search("This PC has 1.8 GiB of RAM: running from this stick in low-RAM mode; "
                                     "leave it plugged in until the restore ends.")
         self.assertTrue(m)
-        self.assertTrue(BT.AUTO_CAP_LINE.search("SAY low-RAM mode (automatic: under 2.5 GiB of RAM): the archiver "
+        self.assertTrue(BT.AUTO_CAP_LINE.search("SAY low-RAM mode (automatic: under 3.0 GiB of RAM): the archiver "
                                                 "runs with 2 thread(s) (BKO_ARCHIVER_THREADS, ...)"))
         # The command line: near the edge (MemTotal a little under the guest's MiB), with
         # another job or another RAM mode, refused.
-        for bad in (["--default-restore", "2560"], ["--default-restore", "3000"], ["--default-restore", "256"],
+        for bad in (["--default-restore", "2900"], ["--default-restore", "3072"], ["--default-restore", "3500"],
+                    ["--default-restore", "256"],
                     ["--default-restore", "2048", "--toram"], ["--default-restore", "2048", "--low-memory"],
                     ["--default-restore", "2048", "--boot-env"]):
             with self.subTest(bad=bad):
@@ -1256,9 +1257,9 @@ class MakeImgMenu(unittest.TestCase):
         self.assertFalse(os.path.exists(medium + "_swap"))
 
     @unittest.skipUnless(shutil.which("busybox"), "needs busybox, whose ash is the initrd's shell")
-    def test_toram_under_2_5_gib_is_low_ram_mode(self):
+    def test_toram_under_3_gib_is_low_ram_mode(self):
         # boot-menu.md, "Automatic low-RAM mode": the top entries' bko.lowmem=auto on a PC with
-        # under 2.5 GiB of MemTotal: copy_live_to copies nothing, leaves the mark and returns
+        # under 3.0 GiB of MemTotal (the user, 2026-12-15): copy_live_to copies nothing, leaves the mark and returns
         # as when the copy doesn't fit (casper goes on from the stick); at the edge or without
         # bko.lowmem=auto it copies as before; bko.lowmem itself never copies.
         tmp, out, r = self.make("amd64")
@@ -1293,12 +1294,15 @@ class MakeImgMenu(unittest.TestCase):
                 os.remove(mark)
             return subprocess.run(["busybox", "sh", "-c", ours + stubs], capture_output=True, text=True,
                                   env=dict(os.environ, MEDIUM=medium, CMDLINE=cmdline, TOTAL=str(total))).stdout
-        got = run("BOOT_IMAGE=/casper/vmlinuz toram bko.lowmem=auto bko.restore", 2097152)
-        self.assertIn("rc=1", got)
-        self.assertIn("WARN BackOtter: 2097152k of RAM, under 2.5 GiB: low-RAM mode", got)
-        self.assertFalse(os.path.exists(medium + "_swap"))
-        with open(mark) as f:
-            self.assertEqual(f.read(), "2097152\n")
+        # Just under the edge, and a real 3 GiB PC (MemTotal about 2.8 GiB).
+        for total in (3145727, 2936013):
+            with self.subTest(total=total):
+                got = run("BOOT_IMAGE=/casper/vmlinuz toram bko.lowmem=auto bko.restore", total)
+                self.assertIn("rc=1", got)
+                self.assertIn(f"WARN BackOtter: {total}k of RAM, under 3.0 GiB: low-RAM mode", got)
+                self.assertFalse(os.path.exists(medium + "_swap"))
+                with open(mark) as f:
+                    self.assertEqual(f.read(), f"{total}\n")
         # bko.lowmem itself (GRUB's e on a top entry, scripts): from the stick whatever the
         # RAM, so no copy beside toram either, and no mark (the system reads the argument).
         for cmdline in ("toram bko.lowmem=auto bko.restore bko.lowmem", "toram bko.lowmem",
@@ -1309,7 +1313,10 @@ class MakeImgMenu(unittest.TestCase):
                 self.assertIn("WARN BackOtter: bko.lowmem: low-RAM mode, running from the stick", got)
                 self.assertFalse(os.path.exists(medium + "_swap"))
                 self.assertFalse(os.path.exists(mark))
-        for cmdline, total in (("toram bko.lowmem=auto bko.restore", 2621440),
+        # At the edge, a 4 GiB PC with 512 MiB taken by graphics (about 3.4 GiB), more, and
+        # Other Options' run from RAM on a small PC.
+        for cmdline, total in (("toram bko.lowmem=auto bko.restore", 3145728),
+                               ("toram bko.lowmem=auto bko.restore", 3565158),
                                ("toram bko.lowmem=auto bko.restore", 8388608),
                                ("toram", 2097152)):
             with self.subTest(cmdline=cmdline, total=total):

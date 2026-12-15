@@ -17,7 +17,7 @@
 # per boot: a command line naming more than one starts only the first named.
 # A boot with toram (the top two GRUB items) says whether it runs from RAM or,
 # short of RAM, from the stick.  A low-RAM boot runs from the stick and says
-# so: the top two on a PC with under 2.5 GiB of MemTotal, where the initrd
+# so: the top two on a PC with under 3.0 GiB of MemTotal, where the initrd
 # skipped the RAM copy and left LOWMEM_MARK (boot-menu.md, "Automatic low-RAM
 # mode"), or bko.lowmem on the command line (LR2); bko-stick-backup and
 # bko-stick-restore cap their own threads then (bko-stick-lib's lowmem_mode
@@ -54,12 +54,12 @@ boot_run_asked() {
 # (/cdrom a tmpfs) or, short of RAM, fell back to running from the stick.
 # The RAM line too when /cdrom is a tmpfs without toram.  On a low-RAM boot
 # the low-RAM line instead, naming the run it is for (the status screen:
-# none): the automatic one (LOWMEM_MARK, the top items under 2.5 GiB of
+# none): the automatic one (LOWMEM_MARK, the top items under 3.0 GiB of
 # MemTotal) with the PC's RAM, its MemTotal rounded down to a tenth of a GiB
-# (so at most 2.4), and bko.lowmem's as before.  Nothing else.  Bash
+# (so at most 2.9), and bko.lowmem's as before.  Nothing else.  Bash
 # builtins and findmnt only.
 ram_line() {
-    local words w toram=no lowmem=no fs k v kib= tenths have="under 2.5 GiB" until=.
+    local words w toram=no lowmem=no fs k v kib= tenths have="under 3.0 GiB" until=.
     read -r -a words 2>/dev/null </proc/cmdline
     for w in "${words[@]}"; do
         case $w in

@@ -81,7 +81,7 @@
 # without.  What's left out is said in the snapshot's tags (excluded:PATH),
 # README.txt, the log, and the last line it prints.
 #
-# On a low-RAM boot ("Back up this PC" on a PC with under 2.5 GiB of RAM, or
+# On a low-RAM boot ("Back up this PC" on a PC with under 3.0 GiB of RAM, or
 # bko.lowmem: docs/design/boot-menu.md) the whole run is pinned to 2 CPUs and
 # the archiver capped at 2 threads (bko-stick-lib's lowmem_cap); the backup is the same.
 
@@ -1637,7 +1637,7 @@ fi
     echo
     echo "To restore this machine (it ERASES the disks it restores onto):"
     echo "  1. Boot the machine from this stick and choose 'Restore this PC': at the"
-    echo "     top of the boot menu (it runs from RAM; on a PC with less than 2.5 GiB"
+    echo "     top of the boot menu (it runs from RAM; on a PC with less than 3.0 GiB"
     echo "     of RAM from the stick, by itself: leave it plugged in then), or item 6"
     echo "     of the stick's console menu.  Or, by hand, from the stick's shell:"
     echo "  2. mkdir -p /mnt/bko-stick-backup; mount -o ro LABEL=$NAME /mnt/bko-stick-backup"

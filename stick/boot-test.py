@@ -156,13 +156,13 @@ the default in the stick's overlay, in a guest of MIB MiB.  A --test image's top
 put the console on the serial line too (a release image's don't: this needs a --test
 image), so the console starts the any-disk restore there, which finds no backup:
 boot-test reads what it printed before "No backups found ...", answers m (the menu) and
-opens the shell.  With MIB under AUTO_EDGE_KIB's 2.5 GiB (MemTotal is a little less
+opens the shell.  With MIB under AUTO_EDGE_KIB's 3.0 GiB (MemTotal is a little less
 than MIB) the initrd must have skipped the RAM copy: host checks auto-message (the
 console's "This PC has N GiB of RAM: running from this stick in low-RAM mode; leave it
 plugged in until the restore ends.") and auto-thread-cap (bko-stick-restore's low-RAM
 log line: 2 threads), and linux/auto-lowmem-checks.sh (no RAM copy, the initrd's
 /run/backotter-lowmem, lowmem_mode, lowmem_cap's 2 threads, zram0 all of RAM).  With a
-MemTotal of 2.5 GiB or more (3072: a 3 GiB PC) the copy must happen as before: the RAM
+MemTotal of 3.0 GiB or more (4096: a 4 GiB PC) the copy must happen as before: the RAM
 line, no low-RAM line, and linux/toram-checks.sh and linux/auto-toram-checks.sh (no mark,
 no cap, zram0 half of RAM), less TORAM_DROPS.  The stick stays in.
 
@@ -321,8 +321,8 @@ BOOT_ENV_ALIASES = {"advanced>bko-rescue": "other>bko-rescue",
 AUTO_LOWMEM = {"bko-restore-ram": "bko.restore", "bko-backup-ram": "bko.stick-backup"}
 HARNESS_PATHS = ("bko-restore-ram", "bko-backup-ram", "other>bko-restore-serial",
                  "other>bko-backup-serial") + HARMLESS
-# The automatic low-RAM mode's edge (boot-menu.md): MemTotal under 2.5 GiB, in KiB.
-AUTO_EDGE_KIB = 2621440
+# The automatic low-RAM mode's edge (boot-menu.md): MemTotal under 3.0 GiB, in KiB.
+AUTO_EDGE_KIB = 3145728
 # make-img.sh's default line: a fixed-width field, the value padded with spaces after its
 # closing quote (GRUB ignores them); an older image's numbered default.
 DEFAULT_FIELD = re.compile(rb'^set default="([^"$]*)"( *)$', re.M)
@@ -1358,13 +1358,13 @@ def restore_any_disk(con: Console, sock: str, disk: str) -> tuple[list[tuple[str
 AUTO_LOW_LINE = re.compile(r"This PC has (\d+)\.(\d) GiB of RAM: running from this stick in low-RAM mode; "
                            r"leave it plugged in until the restore ends\.")
 AUTO_RAM_LINE = "Running from RAM: you may unplug the stick once it says so"
-AUTO_CAP_LINE = re.compile(r"low-RAM mode \(automatic: under 2\.5 GiB of RAM\): the archiver runs with 2 thread\(s\)")
+AUTO_CAP_LINE = re.compile(r"low-RAM mode \(automatic: under 3\.0 GiB of RAM\): the archiver runs with 2 thread\(s\)")
 
 
 def auto_kind(mib: int) -> str:
     """What --default-restore's guest of MIB MiB must do: "lowmem" (from the stick, the
-    automatic low-RAM mode) under 2.5 GiB, else "toram".  A guest's MemTotal is a little
-    under its MiB (the kernel's own), so a guest of 2.5 GiB or a little more is neither:
+    automatic low-RAM mode) under 3.0 GiB, else "toram".  A guest's MemTotal is a little
+    under its MiB (the kernel's own), so a guest of 3.0 GiB or a little more is neither:
     refused (main)."""
     return "lowmem" if mib * 1024 < AUTO_EDGE_KIB else "toram"
 
@@ -1784,7 +1784,7 @@ def main() -> int:
                           "naming bko-restore-ram (ignored) (Linux, USB)")
     job.add_argument("--default-restore", type=int, metavar="MIB",
                      help="boot the top \"Restore this PC\" (a --test image's: its console on the serial line) in "
-                          "a guest of MIB MiB, and check the automatic low-RAM mode (under 2.5 GiB: from the stick, "
+                          "a guest of MIB MiB, and check the automatic low-RAM mode (under 3.0 GiB: from the stick, "
                           "the thread cap, zram, the console's line) or the run from RAM (Linux, USB)")
     ap.add_argument("--tmp-gib", type=float, metavar="G",
                     help="with --other-stick: make its copies only when they fit in what TMPDIR has left "
@@ -1836,9 +1836,9 @@ def main() -> int:
                      "--swap-disk, --backup-ram, --restore-otherdisk or --boot-env")
         # MemTotal is under the guest's memory by the kernel's own: a guest just over the edge
         # could land on either side of it.
-        if not (512 <= args.default_restore <= 2304 or args.default_restore >= 3072):
-            ap.error(f"--default-restore {args.default_restore}: 512 to 2304 MiB (low-RAM mode) or 3072 and more "
-                     f"(run from RAM), not near the 2.5 GiB edge")
+        if not (512 <= args.default_restore <= 2816 or args.default_restore >= 3584):
+            ap.error(f"--default-restore {args.default_restore}: 512 to 2816 MiB (low-RAM mode) or 3584 and more "
+                     f"(run from RAM), not near the 3.0 GiB edge")
     if job == "restore" and not os.path.isdir(args.restore_otherdisk):
         ap.error(f"--restore-otherdisk: no folder {args.restore_otherdisk}")
     ok = run(args.img, args.platform, args.mode, args.media,

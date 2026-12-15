@@ -74,7 +74,7 @@ save_rustic_log() {     # save_rustic_log NAME
 # entries", LR2, and "Automatic low-RAM mode") ---------------------------------
 # A boot runs in low-RAM mode from the stick (no RAM copy) in two ways: the
 # top GRUB entries, "Restore this PC" and "Back up this PC" (toram
-# bko.lowmem=auto), on a PC with under 2.5 GiB of MemTotal, where the
+# bko.lowmem=auto), on a PC with under 3.0 GiB of MemTotal, where the
 # initrd's copy_live_to (make-img.sh) skips the copy and leaves
 # LOWMEM_MARK; or bko.lowmem on the kernel's command line, whatever the RAM
 # (no menu entry has it since the user's 2026-12-15 decision; scripts, tests
@@ -126,13 +126,13 @@ first_cpus() {
 }
 
 # lowmem_mode: true on a low-RAM boot, printing why: "bko.lowmem" (the
-# kernel argument) or "automatic: under 2.5 GiB of RAM" (LOWMEM_MARK, the
+# kernel argument) or "automatic: under 3.0 GiB of RAM" (LOWMEM_MARK, the
 # initrd's).  False, printing nothing, on any other boot.
 lowmem_mode() {
     if cmdline_has "$LOWMEM_ARG"; then
         echo "$LOWMEM_ARG"
     elif [[ -e $LOWMEM_MARK ]]; then
-        echo "automatic: under 2.5 GiB of RAM"
+        echo "automatic: under 3.0 GiB of RAM"
     else
         return 1
     fi

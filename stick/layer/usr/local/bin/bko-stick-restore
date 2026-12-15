@@ -86,7 +86,7 @@
 # is read as before: README.txt says which snapshot was checked, layouts/
 # holds each run's layout.
 #
-# On a low-RAM boot ("Restore this PC" on a PC with under 2.5 GiB of RAM, or
+# On a low-RAM boot ("Restore this PC" on a PC with under 3.0 GiB of RAM, or
 # bko.lowmem: docs/design/boot-menu.md) the whole run is pinned to 2 CPUs and
 # the archiver capped at 2 threads (bko-stick-lib's lowmem_cap; bko-holt load
 # reads BKO_ARCHIVER_THREADS); what the restore writes is the same.

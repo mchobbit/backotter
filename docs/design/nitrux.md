@@ -612,8 +612,8 @@ For BackShot1 only, before undebianize (after it there is no dpkg):
   grub-mkconfig and undebianize's update-grub.
 - A policy-rc.d is in place while dpkg runs.
 - The users page's values are login tester, the host name HOSTNAME
-  (Calamares would suggest `<login>-Nitrux`) and a random password in
-  `/root/tester-password`.
+  (Calamares would suggest `<login>-Nitrux`) and the fixed BackShot test
+  password (`TESTER_PASSWORD`, in no file of the new system).
 - Europe/Paris, en_US.UTF-8, us.
 - The swap's size comes from the rescue's MemTotal.
 - dnscrypt-proxy listens on 127.0.0.1 and `[::1]` port 5335, not 5353, so
@@ -1545,3 +1545,11 @@ with that binary from the `nitrux-wt` copy, `HT_PORT=2698`.
 **Restore output approved by the user, 2026-12-15** ("Approve"), on nx2's
 and dh1's fsmeta/judge comparison, with the key-file keyslot cost and
 slot-number fix (2c1d0ad5, 47e2c3c4). Gate item 4 met.
+
+## BackShot1 on x13 (2026-12-15)
+
+- The bootstrap gave `tester` a random password (in `/root/tester-password`),
+  and the user couldn't log in. It now sets the fixed BackShot test password
+  (`TESTER_PASSWORD=feedbeefdude`, the user's rule of 2026-12-14) and writes
+  it to no file. On x13, tester's password was set to the fixed one from the
+  rescue before phase 1; the install is otherwise as the bootstrap made it.

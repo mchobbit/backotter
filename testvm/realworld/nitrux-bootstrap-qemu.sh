@@ -604,9 +604,9 @@ tmpfs /tmp tmpfs defaults,noatime,mode=1777 0 0 # overlayroot:fs-virtual\""
         check "no installer left: no calamares, no casper, no live user nitrux, no dpkg database (undebianize)" \
             on root '! command -v calamares >/dev/null && ! getent passwd nitrux >/dev/null && test ! -e /var/lib/dpkg/status &&
                      test ! -e /usr/share/calamares/settings.conf && test ! -e /etc/calamares/settings.conf'
-        check "the user tester (sudo, zsh); its password in /root/tester-password (600), yescrypt; root locked" \
+        check "the user tester (sudo, zsh); a yescrypt password (the fixed test one), in no file; root locked" \
             on root 'id -nG tester | tr " " "\n" | grep -qx sudo && test "$(getent passwd tester | cut -d: -f7)" = /bin/zsh &&
-                     test "$(stat -c %a /root/tester-password)" = 600 &&
+                     test ! -e /root/tester-password &&
                      case $(getent shadow tester | cut -d: -f2) in "\$y\$"*) ;; *) exit 1 ;; esac &&
                      case $(getent shadow root | cut -d: -f2) in "*"|"!"*) ;; *) exit 1 ;; esac'
         check "greetd: vt 7, the greeter user _greetd, greetd-hyprland" \

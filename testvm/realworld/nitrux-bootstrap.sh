@@ -106,11 +106,12 @@
 # what the installer writes.
 #
 # Then (the rest of the sequence): the user "tester" (zsh, users.conf's
-# defaultGroups, those missing made with groupadd), no autologin, a random
-# password in /root/tester-password (mode 600, printed nowhere), yescrypt;
-# root locked (usermod -p '!': setRootPassword false); %sudo in
-# /etc/sudoers.d/10-installer; the host name HOSTNAME (the users page's
-# field) in /etc/hostname and /etc/hosts; the locale en_US.UTF-8, the time
+# defaultGroups, those missing made with groupadd), no autologin, the
+# fixed BackShot test password TESTER_PASSWORD (the user's, 2026-12-14: one
+# password for every BackShot test, fine to log; in no file of the new
+# system), yescrypt; root locked (usermod -p '!': setRootPassword false);
+# %sudo in /etc/sudoers.d/10-installer; the host name HOSTNAME (the users
+# page's field) in /etc/hostname and /etc/hosts; the locale en_US.UTF-8, the time
 # zone Europe/Paris, the US keyboard; greetd for Hyprland (the
 # displaymanager module's toml rewrite, then nx-SP#04greetd's seds);
 # gpu-vendor-check out of the default runlevel; linker; MODULES=dep;
@@ -162,7 +163,7 @@
 #   - a policy-rc.d while dpkg runs in the chroot (no daemon started), gone
 #     after; the .debs and apt lists live in the target's /run only
 #   - the users page's values: login and full name tester, HOSTNAME as the
-#     host name, a random password; the locale page's Europe/Paris and
+#     host name, the fixed test password; the locale page's Europe/Paris and
 #     en_US.UTF-8; the keyboard page's pc105 us
 #   - the swap's size comes from the rescue kernel's MemTotal, which can
 #     differ from the live kernel's by a few MiB: it changes S only on a
@@ -296,6 +297,8 @@ LOCALE=en_US.UTF-8
 KEYMAP=us
 KBMODEL=pc105
 USERNAME=tester
+# tester's: every BackShot test's one password (the user, 2026-12-14)
+TESTER_PASSWORD=feedbeefdude
 W=/run/bko-nitrux
 umask 022    # the installer's: the files written below get its modes
 
@@ -1210,7 +1213,7 @@ TR=$(realpath "$T")
 WRITE_FILES="etc/fstab etc/crypttab etc/conf.d/dmcrypt etc/locale.gen etc/locale.conf etc/default/locale etc/timezone
     etc/hostname etc/hosts etc/vconsole.conf etc/X11/xorg.conf.d/00-keyboard.conf etc/default/keyboard
     etc/default/grub etc/sudoers.d/10-installer etc/greetd/config.toml etc/greetd/environments
-    root/tester-password usr/sbin/policy-rc.d crypto_keyfile.bin
+    usr/sbin/policy-rc.d crypto_keyfile.bin
     etc/initramfs-tools/conf.d/calamares-safe-initramfs.conf usr/share/initramfs-tools/hooks/encrypt_hook
     etc/init.d/ssh etc/init.d/avahi-daemon etc/firewalld/zones/public.xml $DNSCRYPT_TOML $DNSCRYPT_DNSMASQ
     root/.ssh/authorized_keys etc/ssh/sshd_config.d/10-backshot1.conf"
@@ -1366,15 +1369,11 @@ in_root usermod -aG "$(tr ' ' ',' <<<"$GROUPS_WANTED")" "$USERNAME"
 in_root chown -R "$USERNAME:$USERNAME" "/home/$USERNAME"
 # The password, hashed by libxcrypt's default method as SetPasswordJob's
 # crypt_gensalt(NULL, ...) gives it (yescrypt); root's: usermod -p '!'
-# (setRootPassword false: an empty root password disables root).
-umask 077
-pw=$(head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | cut -c 1-20)
-printf '%s\n' "$pw" >"$T/root/tester-password"
-umask 022
-chmod 600 "$T/root/tester-password"
-printf '%s:%s\n' "$USERNAME" "$pw" | chroot "$T" /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin chpasswd -c YESCRYPT ||
+# (setRootPassword false: an empty root password disables root).  The
+# password is the fixed test one, written to no file: the disk passphrase
+# may be the same bytes, and the leak check below would find it.
+printf '%s:%s\n' "$USERNAME" "$TESTER_PASSWORD" | chroot "$T" /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin chpasswd -c YESCRYPT ||
     die "chpasswd -c YESCRYPT failed: the image's shadow can't make the installer's yescrypt hash"
-unset pw
 [[ $(in_root getent shadow "$USERNAME" | cut -d: -f2) == '$y$'* ]] || die "$USERNAME's password isn't a yescrypt hash"
 in_root usermod -p '!' root
 echo "$HOST" >"$T/etc/hostname"
@@ -1696,7 +1695,7 @@ grep -E '^GRUB_' "$GRUB_DEFAULTS"
 grep -m 3 -E '^\s*(cryptomount|linux|initrd)\s' "$cfg"
 ls -l "$T/etc/init.d/ssh" "$T/etc/runlevels/default/" | sed 's/^/    /'
 in_root id "$USERNAME"
-ls -l "$T/crypto_keyfile.bin" "$T/etc/crypttab" "$T/root/tester-password" "$T$INITRD"
+ls -l "$T/crypto_keyfile.bin" "$T/etc/crypttab" "$T$INITRD"
 ssh-keygen -lf "$T/etc/ssh/ssh_host_ed25519_key.pub" 2>/dev/null || cat "$T/etc/ssh/ssh_host_ed25519_key.pub"
 df -h "$T" "$T/home" "$T/var/lib" "$T/boot/efi"
 

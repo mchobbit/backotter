@@ -525,6 +525,21 @@ class Dnscrypt(Base):
         self.assertIn("$DNSCRYPT_TOML $DNSCRYPT_DNSMASQ", quoted("WRITE_FILES"))
 
 
+class Users(unittest.TestCase):
+    def test_fixed_test_password(self):
+        # Every BackShot test's password (the user, 2026-12-14), not a
+        # random one; in no file of the new system (the disk passphrase may
+        # be the same bytes: the leak check would stop the run).
+        self.assertEqual(pinned("TESTER_PASSWORD"), "feedbeefdude")
+        self.assertIn('printf \'%s:%s\\n\' "$USERNAME" "$TESTER_PASSWORD" | chroot "$T" '
+                      "/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin chpasswd -c YESCRYPT", CODE)
+        self.assertNotIn("tester-password", TEXT)
+        self.assertNotIn("tester-password", quoted("WRITE_FILES"))
+        self.assertIn("test ! -e /root/tester-password", QTEXT)
+        users = CODE[CODE.index("# --- users"):CODE.index('echo "$HOST" >"$T/etc/hostname"')]
+        self.assertNotIn("urandom", users)
+
+
 class Rehearsal(unittest.TestCase):
     def test_bash_n(self):
         for s in (SCRIPT, QEMU):

@@ -206,7 +206,7 @@ IGNORED = [
     (r"^boot\.kernels\.installed\.\d+\.initrd_bytes$", "load's boot stage rebuilds every initramfs (update-initramfs -k all)"),
     (r"^boot\.truenas\.bes\.\d+\.(origin|clones)(\.|$)", "TrueNAS: a boot environment's clones come back as plain datasets, their origin snapshots not being backed up (the spec's Decision 4; judge.py bes holds the rest)"),
     (r"^boot\.zfsbootmenu\.bes\.\d+\.origin$", "ZFSBootMenu: a clone boot environment comes back as a plain dataset, its origin snapshot not being backed up (docs/design/zfsbootmenu.md, Decision 3a; judge.py zbm holds the rest)"),
-    (r"^storage\.luks_headers(\.|$)", "the LUKS2 headers the source's dump was asked to keep (--keep-luks-header: aeon's, for load to restore); the restored system's dump isn't asked: the containers themselves (UUID, keyslots, tokens) are compared"),
+    (r"^storage\.luks_headers(\.|$)", "the LUKS2 headers the source's dump was asked to keep (--keep-luks-header: aeon's and deepin's, for load to restore); the restored system's dump isn't asked (deepin's is, so its note in the warnings compares), and the header files are the run's: the containers themselves (UUID, keyslots, tokens) are compared"),
     (r"^boot\.easyos\.session\.(upper_entries|whiteouts|other_devices|tempwork_entries(\.\d+)?)$", "EasyOS: the session's counts are the running system's overlay upper and work directory, which change as it runs (judge.py fs holds the restored session's files to the source's)"),
 ]
 

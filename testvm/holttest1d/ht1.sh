@@ -4326,7 +4326,18 @@ phase_verify() {
     gput "$gkey" "$S/bko-holt" /root/bko-holt
     ! gnomeos_is || gnomeos_check
     solus_mount_boot restored "$gkey"
-    sshk "$gkey" '/root/bko-holt dump; rm -f /root/bko-holt' > "$R/dumps/dst.json" 2> "$R/logs/restored-dump.err" || bad "dump of the restored system"
+    # A deepin source's dump kept its LUKS2 header (phase_source's dflags),
+    # and dump's deepin note (a warning) depends on that: the restored
+    # system's is made with the same flags, so the notes compare
+    # (t2h-20261214T2127-a64c).  The header goes to /run/bko-holt/luks-headers
+    # (RAM); storage.luks_headers is judge.py's to ignore.
+    local rflags=()
+    if python3 -I -c 'import json, sys
+d = json.load(open(sys.argv[1]))
+sys.exit(0 if (d.get("boot") or {}).get("deepin") and (d.get("storage") or {}).get("luks_headers") else 1)' "$R/dumps/src.json" 2>/dev/null; then
+        read -ra rflags <<<"$(sshk "$gkey" 'for d in $(blkid -t TYPE=crypto_LUKS -o device); do printf -- "--keep-luks-header %s " "$d"; done')"
+    fi
+    sshk "$gkey" "/root/bko-holt dump${rflags[*]:+ ${rflags[*]}}; rm -f /root/bko-holt" > "$R/dumps/dst.json" 2> "$R/logs/restored-dump.err" || bad "dump of the restored system"
     fi
     # An ostree source's baseline (its source phase): the rollback boots too,
     # after the dump, which is of the default boot as the source's was.

@@ -255,7 +255,8 @@ by name, rather than make a backup that would restore wrong.
     (0600), `rest-url` (0600, only with a REST login), `sticks.json`;
     and while a read is owed, `read-all` or `read-packs` (Run step 14;
     they hold only while a snapshot in the repository carries
-    `bko-read-owed`, so a restored older state can't lose an owed read).
+    `bko-read-owed`, so a restored older state can't lose an owed read;
+    the tag approved by the user 2026-12-16).
 
 ## CLI
 
@@ -516,7 +517,8 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
        giving a shorter list);
     2. `read-all` set in state; then `tag --add bko-read-owed` on C (its
        new ID found as step 12 finds it): the repository's own record
-       that a read is owed, which an older state can't lose (below);
+       that a read is owed, which an older state can't lose (below; the
+       tag approved by the user 2026-12-16);
     3. `prune`;
     4. `list packs` again: the packs it has that the before-list hasn't
        (`parse::added_packs`) are the packs the prune wrote (another
@@ -719,6 +721,34 @@ listed in the test (`machine.dmi`, `os.secure_boot`,
 
 The snapshot's copy always has `layout`; only the stick's may have
 `layout_left_out`, as `without_layout` makes it.
+
+*Built (BB3, backup/src/system.rs, rootmeta.rs; the proof
+backup/tests/bko_store.rs runs bko-store itself, its clock fixed, on five
+corpus dumps and one made up, and compares key for key, in order).*  Where
+this spec left it open:
+- `machine.hostname`, `os` (`id`, `version_id`, `pretty_name`, `kernel`
+  from `kernel_release`, `boot_mode` from `firmware.mode`,
+  `secure_boot` from `firmware.secure_boot`) and `machine.dmi`
+  (`system_uuid`, `vendor`, `product` from `host.dmi`'s `product_uuid`,
+  `sys_vendor`, `product_name`) are the dump's own, not read again;
+  `requirements.zfs_features` from `storage.zfs.tools.imported_pools`,
+  sorted, each once; `backup.capture` always present (empty until BB8);
+  `password_hint` only when not empty; a REST URL with a password is
+  refused; a system.json bigger than `snapshot-layout` reads
+  (`SNAPSHOT_SYSTEM_MAX`) is refused; `snapshot_root` treats a file
+  system without extended attributes (EOPNOTSUPP) as having none.
+- `layouts_since`: `snapshot_since` is bko-store's rule for one snapshot's
+  own system.json; `earliest` takes the earliest of the candidates above;
+  `since_after_pass` gives the state's value after Run step 12.
+- Differences from bko-store besides the six above, each in the test:
+  `password_hint` (bko-store writes none); os-release values with shell
+  escapes (the dump's parser undoes them, bko-store keeps the
+  backslashes); `keyboard` and `time` measured against `SECTION_MAX` as
+  bko-holt's stick reader measures them (UTF-8), not as Python's
+  ASCII-escaped text (a non-ASCII section between the two sizes is kept
+  here, left out there); times without a zone or with `+HHMM`, which
+  bko-store takes and this refuses; the file's bytes (bko-holt's
+  `pretty()`, not Python's `indent=2`).
 
 ## Secrets
 

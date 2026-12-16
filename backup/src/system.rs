@@ -1,0 +1,871 @@
+//! The machine's system.json, as each snapshot carries it at
+//! `/.bko-holt/system.json` and the stick's copy is written from it
+//! (docs/design/bko-backup.md, "system.json"; stick-config.md's envelope):
+//! a port of bko-store's `system-json` (stick/layer/usr/local/bin/bko-store),
+//! with its `system_id` and `layouts_since`, and the `sequence` rule.
+//! `snapshot_root` (bko-store's `root_meta`) is rootmeta.rs.
+//!
+//! Built in RAM; the run writes it (BB6).  The fields both write are
+//! bko-store's, value for value and key for key in the same order
+//! (`tests/bko_store.rs` runs bko-store on the same inputs).  What bko-store
+//! doesn't write, or writes otherwise, on purpose:
+//!
+//! - `machine.dmi` (the dump's `host.dmi`: `system_uuid`, `vendor`,
+//!   `product`), `os.secure_boot` (the dump's `firmware.secure_boot`),
+//!   `backup.capture` (the capture table), `password_hint`: bko-store has
+//!   none of them;
+//! - `requirements.zfs_features`: every feature enabled or active on the
+//!   dump's imported pools, where bko-store always writes `[]`;
+//! - `backup.repository.kind`: `rest` for a REST target, where bko-store
+//!   always writes `local`;
+//! - `keyboard.at_setup`: setup's answer, where bko-store always writes
+//!   null (it keeps one the dump had; so does this, given none);
+//! - `os`'s `id`, `version_id` and `pretty_name` are the dump's own (the
+//!   dump read os-release with bko-holt's parser, shell quoting undone);
+//!   bko-store reads the file again and only strips one pair of quotes, so
+//!   a value with a backslash escape in it differs;
+//! - `keyboard` and `time` are measured against `SECTION_MAX` as bko-holt's
+//!   stick reader measures them (`Value::compact`, UTF-8 as it is), where
+//!   bko-store counts Python's ASCII-escaped form, longer for non-ASCII
+//!   text: a section between the two sizes is kept here and left out
+//!   there;
+//! - `sequence` and `layouts_since` follow this tool's rules (`next_sequence`,
+//!   `earliest`), not bko-stick-backup's (a snapshot count, one source);
+//! - a time bko-store takes without a zone or with `+HHMM` is refused here
+//!   (`rustic::parse::utc`): every writer writes `Z` or `+HH:MM`;
+//! - the text is bko-holt's `pretty()` (arrays of scalars on one line,
+//!   UTF-8 as it is), not Python's `indent=2`: the same JSON, other bytes.
+
+use crate::config::Keyboard;
+use crate::installid::InstallId;
+use crate::rustic::parse::{Snapshot, utc};
+use bko_holt::json::{Obj, Value};
+use std::fmt::Write as _;
+
+/// system.json's `format` and the one `schema` written.
+pub const FORMAT: &str = "backotter-system";
+pub const SCHEMA: u64 = 1;
+
+/// The dump's `format`.
+pub const DUMP_FORMAT: &str = "bko-holt";
+
+/// The layout's key for the root directory's own metadata.
+pub const ROOT_KEY: &str = bko_holt::load::rootmeta::KEY;
+
+/// What `written_by` says: this program and its version.
+pub fn written_by() -> String {
+    format!("bko-backup {}", crate::api::VERSION)
+}
+
+/// How a file system was captured (docs/design/bko-backup.md,
+/// "Consistency model"): system.json's `backup.capture`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    /// Every file as it was at one moment (a btrfs, ZFS or LVM snapshot).
+    Snapshot,
+    /// Mounted read-only by the system, or not mounted: nothing wrote it.
+    Quiescent,
+    /// Read live, and its listing the same before and after.
+    LiveUnchanged,
+    /// Read live: files read at different moments.
+    Live,
+}
+
+impl How {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            How::Snapshot => "snapshot",
+            How::Quiescent => "quiescent",
+            How::LiveUnchanged => "live-unchanged",
+            How::Live => "live",
+        }
+    }
+}
+
+/// One row of the capture table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Capture {
+    /// Where it is in the tree (`/`, `/boot/efi`).
+    pub path: String,
+    pub fstype: String,
+    pub how: How,
+}
+
+/// The repository as system.json names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Repository {
+    /// A local drive: the repository's path.
+    Local { url: String },
+    /// A rest-server: `rest:http[s]://[USER@]HOST[:PORT]/PATH`, never with a
+    /// password.
+    Rest { url: String },
+}
+
+/// What one system.json is made of, besides the dump's own facts.
+#[derive(Debug, Clone)]
+pub struct Inputs<'a> {
+    /// The dump (`bko_holt::dump_layout`'s text, parsed).
+    pub layout: &'a Value,
+    pub install_id: &'a InstallId,
+    /// `next_sequence`'s.
+    pub sequence: u64,
+    /// When it is written: seconds since 1970.
+    pub written: u64,
+    /// `written_by()`, but in tests.
+    pub written_by: String,
+    pub repository: Repository,
+    /// The repository's `config` id.
+    pub repository_id: String,
+    /// The root directory's own metadata (rootmeta.rs), put in the layout
+    /// as `snapshot_root`; None leaves the layout's as it is.
+    pub snapshot_root: Option<Value>,
+    pub capture: Vec<Capture>,
+    /// Setup's answer: `keyboard.at_setup`.
+    pub at_setup: Option<&'a Keyboard>,
+    /// `earliest`'s; None leaves the key out.
+    pub layouts_since: Option<String>,
+    pub password_hint: Option<String>,
+}
+
+/// The system.json of INPUTS (bko-store's `system_json`).
+///
+/// # Errors
+///
+/// The layout isn't a bko-holt dump, `layouts_since` isn't a time, or a
+/// REST URL holds a password.
+pub fn build(i: &Inputs<'_>) -> Result<Value, String> {
+    let lay = i.layout;
+    if lay.as_object().is_none() || lay.get_str("format") != Some(DUMP_FORMAT) {
+        return Err("the layout isn't a bko-holt dump".into());
+    }
+    let mut layout = lay.clone();
+    if let (Some(root), Value::Obj(kv)) = (&i.snapshot_root, &mut layout) {
+        put(kv, ROOT_KEY, root.clone());
+    }
+    let text = |p: &[&str]| -> Value {
+        match lay.str_at(p) {
+            Some(s) if !s.is_empty() => Value::from(s),
+            _ => Value::Null,
+        }
+    };
+    let machine = Obj::new()
+        .set("install_id", system_id(i.install_id))
+        .set("folder", i.install_id.as_str())
+        .set("hostname", text(&["host", "hostname"]))
+        .set("dmi", dmi(lay));
+    let os = Obj::new()
+        .set("id", text(&["os", "id"]))
+        .set("version_id", text(&["os", "version_id"]))
+        .set("pretty_name", text(&["os", "pretty_name"]))
+        .set("kernel", text(&["os", "kernel_release"]))
+        .set("boot_mode", text(&["firmware", "mode"]))
+        .set(
+            "secure_boot",
+            lay.bool_at(&["firmware", "secure_boot"])
+                .map_or(Value::Null, Value::Bool),
+        );
+    let (kind, url) = match &i.repository {
+        Repository::Local { url } => ("local", url),
+        Repository::Rest { url } => {
+            if crate::state::without_password(url) != *url {
+                return Err("the REST URL holds a password: system.json never does".into());
+            }
+            ("rest", url)
+        }
+    };
+    let capture: Vec<Value> = i
+        .capture
+        .iter()
+        .map(|c| {
+            Obj::new()
+                .set("path", c.path.as_str())
+                .set("fstype", c.fstype.as_str())
+                .set("how", c.how.as_str())
+                .build()
+        })
+        .collect();
+    let backup = Obj::new()
+        .set("engine", "rustic")
+        .set(
+            "repository",
+            Obj::new().set("kind", kind).set("url", url.as_str()),
+        )
+        .set(
+            "repository_id",
+            Some(i.repository_id.as_str()).filter(|s| !s.is_empty()),
+        )
+        .set("credential", Obj::new().set("kind", "prompt"))
+        .set("capture", Value::Arr(capture));
+    let requirements = Obj::new()
+        .set("zfs_features", zfs_features(lay))
+        .set("kernel_modules", Value::Arr(Vec::new()));
+    let mut doc = Obj::new()
+        .set("format", FORMAT)
+        .set("schema", SCHEMA)
+        .set("sequence", i.sequence)
+        .set("written", bko_holt::report::rfc3339(i.written))
+        .set("written_by", i.written_by.as_str())
+        .set("machine", machine)
+        .set("os", os)
+        .set("backup", backup)
+        .set("requirements", requirements)
+        .set("layout", layout);
+    for k in ["keyboard", "time"] {
+        if let Some(s) = section(lay, k, i.at_setup) {
+            doc.put(k, s);
+        }
+    }
+    if let Some(t) = &i.layouts_since {
+        let s = stamp(t).ok_or_else(|| format!("layouts_since {t:?} isn't a time"))?;
+        doc.put(bko_holt::stick::LAYOUTS_SINCE_KEY, s);
+    }
+    if let Some(h) = i.password_hint.as_deref().filter(|h| !h.is_empty()) {
+        doc.put(bko_holt::stick::HINT_KEY, h);
+    }
+    Ok(doc.build())
+}
+
+/// DOC as the snapshot's file holds it: bko-holt's `pretty()`.
+///
+/// # Errors
+///
+/// It is bigger than `bko-holt snapshot-layout` reads.
+pub fn render(doc: &Value) -> Result<String, String> {
+    let text = doc.pretty();
+    let max = bko_holt::snaplayout::SNAPSHOT_SYSTEM_MAX;
+    if text.len() as u64 > max {
+        return Err(format!(
+            "system.json is {} bytes, more than bko-holt snapshot-layout reads ({max})",
+            text.len()
+        ));
+    }
+    Ok(text)
+}
+
+/// KEY's value in the object KV made V, in its place, or added last (as a
+/// Python dict's item assignment).
+fn put(kv: &mut Vec<(String, Value)>, key: &str, v: Value) {
+    if let Some(slot) = kv.iter_mut().find(|(k, _)| k == key) {
+        slot.1 = v;
+    } else {
+        kv.push((key.to_string(), v));
+    }
+}
+
+/// `machine.dmi` from the dump's `host.dmi`; null without one.
+fn dmi(lay: &Value) -> Value {
+    let Some(d) = lay.at(&["host", "dmi"]).filter(|d| d.as_object().is_some()) else {
+        return Value::Null;
+    };
+    let s = |k: &str| d.get_str(k).filter(|s| !s.is_empty()).map(str::to_string);
+    Obj::new()
+        .set("system_uuid", s("product_uuid"))
+        .set("vendor", s("sys_vendor"))
+        .set("product", s("product_name"))
+        .build()
+}
+
+/// Every feature enabled or active on the dump's imported pools, sorted,
+/// each once.
+pub fn zfs_features(lay: &Value) -> Value {
+    let mut out: Vec<String> = Vec::new();
+    for pool in lay.arr_at(&["storage", "zfs", "tools", "imported_pools"]) {
+        for (name, state) in pool
+            .get("features")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            if matches!(state.as_str(), Some("enabled" | "active")) {
+                out.push(name.clone());
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    Value::from(out)
+}
+
+/// The dump's KEY section as system.json's top level carries it, `keyboard`
+/// with `at_setup` (setup's answer; else the dump's own, else null); None
+/// when the dump has none or it is over `SECTION_MAX` as bko-holt's stick
+/// reader measures it (bko-store's `section`).
+fn section(lay: &Value, key: &str, at_setup: Option<&Keyboard>) -> Option<Value> {
+    let Some(Value::Obj(kv)) = lay.get(key) else {
+        return None;
+    };
+    let mut kv = kv.clone();
+    if key == "keyboard" {
+        match at_setup {
+            Some(k) => put(&mut kv, "at_setup", keyboard_value(k)),
+            None if !kv.iter().any(|(k, _)| k == "at_setup") => {
+                kv.push(("at_setup".into(), Value::Null));
+            }
+            None => {}
+        }
+    }
+    let v = Value::Obj(kv);
+    (v.compact().len() <= bko_holt::stick::SECTION_MAX).then_some(v)
+}
+
+/// `keyboard.at_setup`: `{"layout": L, "variant": V}` or `"ssh"`.
+pub fn keyboard_value(k: &Keyboard) -> Value {
+    match k {
+        Keyboard::Xkb { layout, variant } => Obj::new()
+            .set("layout", layout.as_str())
+            .set("variant", variant.as_str())
+            .build(),
+        Keyboard::Ssh => Value::from("ssh"),
+    }
+}
+
+// ---- machine.install_id ---------------------------------------------------
+
+/// The namespace bko-store derives a machine's UUID in from a folder name
+/// that holds none.
+const NAMESPACE: [u8; 16] = [
+    0x5f, 0x0e, 0x6b, 0x9c, 0x7d, 0x0a, 0x4a, 0x52, 0x9b, 0x38, 0x6b, 0x6f, 0x74, 0x74, 0x65, 0x72,
+];
+
+/// The UUID system.json names a machine by (bko-store's `system_id`): its
+/// install ID when that is a UUID; for `root-<UUID>`, that UUID; else a
+/// version 5 UUID of the name in bko-store's namespace (always the same
+/// for the same name).  Lowercase.
+pub fn system_id(id: &InstallId) -> String {
+    id.uuid()
+        .unwrap_or_else(|| uuid5(&NAMESPACE, id.as_str().as_bytes()))
+}
+
+/// RFC 4122's version 5 UUID of NAME in namespace NS (Python's
+/// `uuid.uuid5`).
+pub fn uuid5(ns: &[u8; 16], name: &[u8]) -> String {
+    let mut data = ns.to_vec();
+    data.extend_from_slice(name);
+    let h = sha1(&data);
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&h[..16]);
+    b[6] = (b[6] & 0x0f) | 0x50;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let mut x = String::with_capacity(32);
+    for c in b {
+        let _ = write!(x, "{c:02x}");
+    }
+    format!(
+        "{}-{}-{}-{}-{}",
+        &x[0..8],
+        &x[8..12],
+        &x[12..16],
+        &x[16..20],
+        &x[20..32]
+    )
+}
+
+/// SHA-1 of DATA (FIPS 180-4), for `uuid5` alone.
+#[allow(clippy::many_single_char_names, reason = "FIPS 180-4's names")]
+pub fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+    let mut msg = data.to_vec();
+    let bits = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bits.to_be_bytes());
+    for block in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for (t, word) in block.chunks_exact(4).enumerate() {
+            w[t] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for t in 16..80 {
+            w[t] = (w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (t, wt) in w.iter().enumerate() {
+            let (f, k) = match t {
+                0..=19 => ((b & c) | (!b & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let tmp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*wt);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = tmp;
+        }
+        for (x, y) in h.iter_mut().zip([a, b, c, d, e]) {
+            *x = x.wrapping_add(y);
+        }
+    }
+    let mut out = [0u8; 20];
+    for (o, x) in out.chunks_exact_mut(4).zip(h) {
+        o.copy_from_slice(&x.to_be_bytes());
+    }
+    out
+}
+
+// ---- sequence ---------------------------------------------------------------
+
+/// The new system.json's `sequence`: one more than the larger of the state
+/// file's (0 before the first) and the newest snapshot's own system.json's
+/// (None where it has none).  Never a snapshot count, which a forget
+/// lowers.
+///
+/// # Errors
+///
+/// It would pass the largest number.
+pub fn next_sequence(state: u64, newest_own: Option<u64>) -> Result<u64, String> {
+    state
+        .max(newest_own.unwrap_or(0))
+        .checked_add(1)
+        .ok_or_else(|| "sequence can't go higher".to_string())
+}
+
+/// A system.json's `sequence`, when it is one of this format.
+pub fn sequence_of(system: &Value) -> Option<u64> {
+    (system.get_str("format") == Some(FORMAT))
+        .then(|| system.get_u64("sequence"))
+        .flatten()
+}
+
+// ---- layouts_since ----------------------------------------------------------
+
+/// T, an RFC 3339 time, as `layouts_since` is written: UTC, whole seconds
+/// rounded down, `YYYY-MM-DDTHH:MM:SSZ`.  None when it isn't a time, or is
+/// before 1970.
+pub fn stamp(t: &str) -> Option<String> {
+    let (secs, _) = utc(t)?;
+    u64::try_from(secs).ok().map(bko_holt::report::rfc3339)
+}
+
+/// The `layouts_since` a snapshot's own system.json gives (bko-store's
+/// `layouts_since`): its own, when it has one that is a time; else, when it
+/// is a system.json at all, the time of SNAPSHOT, the one it was read from
+/// (the first whose read-back passed); else none.  SYSTEM None: the
+/// snapshot holds none (bko-store's `-`).
+pub fn snapshot_since(system: Option<&Value>, snapshot: Option<&Snapshot>) -> Option<String> {
+    let doc = system?;
+    if let Some(t) = doc
+        .get_str(bko_holt::stick::LAYOUTS_SINCE_KEY)
+        .and_then(stamp)
+    {
+        return Some(t);
+    }
+    if doc.as_object().is_none() || doc.get_str("format") != Some(FORMAT) {
+        return None;
+    }
+    let (secs, _) = snapshot?.utc;
+    u64::try_from(secs).ok().map(bko_holt::report::rfc3339)
+}
+
+/// The stick's copy's `layouts_since`, when that copy is for `REPOSITORY_ID`
+/// (it belongs to the repository: stick-config.md, "A snapshot whose
+/// read-back failed", step 4).
+pub fn stick_since(stick: &Value, repository_id: &str) -> Option<String> {
+    (stick.str_at(&["backup", "repository_id"]) == Some(repository_id))
+        .then(|| {
+            stick
+                .get_str(bko_holt::stick::LAYOUTS_SINCE_KEY)
+                .and_then(stamp)
+        })
+        .flatten()
+}
+
+/// The earliest of CANDIDATES that is a time (the state file's for this
+/// repository, the stick's copy's, `snapshot_since` of the newest own
+/// system.json), as `stamp` writes it; None when none is.
+pub fn earliest<I, S>(candidates: I) -> Option<String>
+where
+    I: IntoIterator<Item = Option<S>>,
+    S: AsRef<str>,
+{
+    candidates
+        .into_iter()
+        .flatten()
+        .filter_map(|t| utc(t.as_ref()).map(|(s, _)| s))
+        .filter_map(|s| u64::try_from(s).ok())
+        .min()
+        .map(bko_holt::report::rfc3339)
+}
+
+/// The state's `layouts_since` after a run whose read-back passed (Run step
+/// 12): KNOWN, the one the run's system.json carried, when there was one;
+/// else the time of SNAPSHOT, the run's own, the first whose read-back
+/// passed.
+pub fn since_after_pass(known: Option<&str>, snapshot: &Snapshot) -> Option<String> {
+    known.and_then(stamp).or_else(|| {
+        u64::try_from(snapshot.utc.0)
+            .ok()
+            .map(bko_holt::report::rfc3339)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bko_holt::json::parse;
+
+    const UUID: &str = "0b7e2a1c-4d5e-4f60-8a71-92b3c4d5e6f7";
+    const REPO: &str = "a3f9000000000000000000000000000000000000000000000000000000000001";
+
+    fn dump() -> Value {
+        parse(
+            r#"{"format": "bko-holt", "schema": 1,
+                "host": {"hostname": "lovelace", "machine_id": "x",
+                         "dmi": {"sys_vendor": "LENOVO", "product_name": "21CB",
+                                 "product_uuid": "4C4C4544-0000-1111-2222-333344445555"}},
+                "os": {"id": "ubuntu", "version_id": "26.04", "pretty_name": "Ubuntu 26.04 LTS",
+                       "kernel_release": "7.0.0-30-generic"},
+                "firmware": {"mode": "uefi", "secure_boot": true},
+                "storage": {"zfs": {"tools": {"imported_pools": [
+                    {"name": "bpool", "features": {"lz4_compress": "active", "encryption": "disabled",
+                                                   "async_destroy": "enabled"}},
+                    {"name": "rpool", "features": {"encryption": "active", "lz4_compress": "active"}}]}}},
+                "keyboard": {"canonical": {"layout": "de", "variant": ""}},
+                "time": {"zone": "Europe/Berlin"}}"#,
+        )
+        .unwrap()
+    }
+
+    fn inputs<'a>(lay: &'a Value, id: &'a InstallId) -> Inputs<'a> {
+        Inputs {
+            layout: lay,
+            install_id: id,
+            sequence: 3,
+            written: 1_796_000_000,
+            written_by: "bko-backup 0.1.0".into(),
+            repository: Repository::Local {
+                url: "/run/bko-backup/target/backotter/machines/x/repo".into(),
+            },
+            repository_id: REPO.into(),
+            snapshot_root: None,
+            capture: vec![Capture {
+                path: "/".into(),
+                fstype: "btrfs".into(),
+                how: How::Snapshot,
+            }],
+            at_setup: None,
+            layouts_since: None,
+            password_hint: None,
+        }
+    }
+
+    fn keys(v: &Value) -> Vec<&str> {
+        v.as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn envelope() {
+        let lay = dump();
+        let id = InstallId::parse(UUID).unwrap();
+        let doc = build(&inputs(&lay, &id)).unwrap();
+        assert_eq!(
+            keys(&doc),
+            [
+                "format",
+                "schema",
+                "sequence",
+                "written",
+                "written_by",
+                "machine",
+                "os",
+                "backup",
+                "requirements",
+                "layout",
+                "keyboard",
+                "time"
+            ]
+        );
+        assert_eq!(doc.get_str("written"), Some("2026-11-30T00:53:20Z"));
+        assert_eq!(doc.str_at(&["machine", "install_id"]), Some(UUID));
+        assert_eq!(
+            doc.str_at(&["machine", "dmi", "system_uuid"]),
+            Some("4C4C4544-0000-1111-2222-333344445555")
+        );
+        assert_eq!(doc.bool_at(&["os", "secure_boot"]), Some(true));
+        assert_eq!(doc.str_at(&["os", "boot_mode"]), Some("uefi"));
+        assert_eq!(doc.str_at(&["os", "kernel"]), Some("7.0.0-30-generic"));
+        assert_eq!(
+            doc.at(&["requirements", "zfs_features"]).unwrap().compact(),
+            r#"["async_destroy","encryption","lz4_compress"]"#
+        );
+        assert_eq!(
+            doc.at(&["backup", "capture"]).unwrap().compact(),
+            r#"[{"path":"/","fstype":"btrfs","how":"snapshot"}]"#
+        );
+        assert!(doc.at(&["keyboard", "at_setup"]).unwrap().is_null());
+        assert_eq!(doc.at(&["layout"]), Some(&lay));
+        // What bko-holt reads of it takes it.
+        let text = render(&doc).unwrap();
+        assert!(text.ends_with("}\n"));
+        assert_eq!(parse(&text).unwrap(), doc);
+    }
+
+    #[test]
+    fn root_hint_since_at_setup_and_rest() {
+        let lay = dump();
+        let id = InstallId::parse("root-0B7E2A1C-4D5E-4F60-8A71-92B3C4D5E6F7").unwrap();
+        let kb = Keyboard::Xkb {
+            layout: "fr".into(),
+            variant: "bepo".into(),
+        };
+        let mut i = inputs(&lay, &id);
+        i.snapshot_root = Some(parse(r#"{"schema": 1, "mode": 493}"#).unwrap());
+        i.layouts_since = Some("2026-12-01T03:00:03.9+01:00".into());
+        i.password_hint = Some("the blue one".into());
+        i.at_setup = Some(&kb);
+        i.repository = Repository::Rest {
+            url: "rest:https://bko@nas:8000/x".into(),
+        };
+        let doc = build(&i).unwrap();
+        assert_eq!(doc.str_at(&["machine", "install_id"]), Some(UUID));
+        assert_eq!(
+            doc.str_at(&["machine", "folder"]),
+            Some("root-0B7E2A1C-4D5E-4F60-8A71-92B3C4D5E6F7")
+        );
+        assert_eq!(doc.get_str("layouts_since"), Some("2026-12-01T02:00:03Z"));
+        assert_eq!(doc.get_str("password_hint"), Some("the blue one"));
+        assert_eq!(
+            doc.at(&["keyboard", "at_setup"]).unwrap().compact(),
+            r#"{"layout":"fr","variant":"bepo"}"#
+        );
+        assert_eq!(doc.str_at(&["backup", "repository", "kind"]), Some("rest"));
+        assert_eq!(doc.u64_at(&["layout", "snapshot_root", "mode"]), Some(493));
+        assert_eq!(
+            keys(doc.get("layout").unwrap()).last(),
+            Some(&"snapshot_root")
+        );
+        // The dump itself is left as it was.
+        assert!(lay.get("snapshot_root").is_none());
+        let ssh = Keyboard::Ssh;
+        i.at_setup = Some(&ssh);
+        assert_eq!(
+            build(&i).unwrap().str_at(&["keyboard", "at_setup"]),
+            Some("ssh")
+        );
+
+        i.repository = Repository::Rest {
+            url: "rest:https://bko:secret@nas:8000/x".into(),
+        };
+        assert!(build(&i).unwrap_err().contains("password"));
+        i.repository = Repository::Local { url: "/r".into() };
+        i.layouts_since = Some("yesterday".into());
+        assert!(build(&i).is_err());
+    }
+
+    #[test]
+    fn not_a_dump() {
+        let id = InstallId::parse(UUID).unwrap();
+        for bad in [r#"{"format": "bko-store-scan"}"#, "[]", r#"{"schema": 1}"#] {
+            let v = parse(bad).unwrap();
+            assert!(build(&inputs(&v, &id)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn sections_left_out_and_bare() {
+        let id = InstallId::parse(UUID).unwrap();
+        // Over SECTION_MAX: left out; not an object: left out; a bare
+        // dump: no keyboard, time, dmi, features.
+        let big = "x".repeat(bko_holt::stick::SECTION_MAX);
+        let lay = parse(&format!(
+            r#"{{"format": "bko-holt", "keyboard": {{"canonical": "{big}"}}, "time": null,
+                "firmware": {{"mode": "bios"}}}}"#
+        ))
+        .unwrap();
+        let doc = build(&inputs(&lay, &id)).unwrap();
+        assert!(doc.get("keyboard").is_none() && doc.get("time").is_none());
+        assert!(doc.at(&["machine", "dmi"]).unwrap().is_null());
+        assert!(doc.at(&["os", "secure_boot"]).unwrap().is_null());
+        assert!(doc.at(&["machine", "hostname"]).unwrap().is_null());
+        assert_eq!(
+            doc.at(&["requirements", "zfs_features"]).unwrap().compact(),
+            "[]"
+        );
+        // A dump's own at_setup is kept when setup gave none.
+        let lay =
+            parse(r#"{"format": "bko-holt", "keyboard": {"at_setup": "ssh", "canonical": null}}"#)
+                .unwrap();
+        let doc = build(&inputs(&lay, &id)).unwrap();
+        assert_eq!(
+            doc.at(&["keyboard"]).unwrap().compact(),
+            r#"{"at_setup":"ssh","canonical":null}"#
+        );
+        // Exactly SECTION_MAX bytes stays.
+        let pad = bko_holt::stick::SECTION_MAX - r#"{"a":"","at_setup":null}"#.len();
+        let lay = parse(&format!(
+            r#"{{"format": "bko-holt", "keyboard": {{"a": "{}"}}}}"#,
+            "y".repeat(pad)
+        ))
+        .unwrap();
+        let doc = build(&inputs(&lay, &id)).unwrap();
+        assert_eq!(
+            doc.get("keyboard").unwrap().compact().len(),
+            bko_holt::stick::SECTION_MAX
+        );
+    }
+
+    #[test]
+    fn system_ids() {
+        const DNS: [u8; 16] = [
+            0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4,
+            0x30, 0xc8,
+        ];
+        let id = |s: &str| system_id(&InstallId::parse(s).unwrap());
+        assert_eq!(id(UUID), UUID);
+        assert_eq!(id(&UUID.to_uppercase()), UUID);
+        assert_eq!(id(&format!("root-{UUID}")), UUID);
+        // bko-store's namespace: tests/bko_store.rs compares with it; here
+        // Python's own vector for the algorithm.
+        assert_eq!(
+            uuid5(&DNS, b"python.org"),
+            "886313e1-3b8a-5372-9b90-0c9aee199e5d"
+        );
+        let derived = id("root-12345678901234567890");
+        assert!(crate::installid::is_uuid(&derived) && derived.as_bytes()[14] == b'5');
+        assert_eq!(derived, id("root-12345678901234567890"));
+        assert_ne!(derived, id("root-12345678901234567891"));
+    }
+
+    #[test]
+    fn sha1_vectors() {
+        let hex = |b: [u8; 20]| {
+            b.iter().fold(String::new(), |mut s, x| {
+                let _ = write!(s, "{x:02x}");
+                s
+            })
+        };
+        assert_eq!(hex(sha1(b"")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(
+            hex(sha1(b"abc")),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            hex(sha1(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+        );
+        assert_eq!(
+            hex(sha1(&vec![b'a'; 1_000_000])),
+            "34aa973cd4c4daa4f61eeb2bdbad27316534016f"
+        );
+    }
+
+    #[test]
+    fn sequence_rule() {
+        assert_eq!(next_sequence(0, None).unwrap(), 1);
+        assert_eq!(next_sequence(41, None).unwrap(), 42);
+        // A restored older state: the snapshot's own is larger.
+        assert_eq!(next_sequence(5, Some(9)).unwrap(), 10);
+        // A lost snapshot (forgotten): the state's is larger.
+        assert_eq!(next_sequence(9, Some(5)).unwrap(), 10);
+        assert!(next_sequence(u64::MAX, None).is_err());
+        let sys = parse(r#"{"format": "backotter-system", "sequence": 7}"#).unwrap();
+        assert_eq!(sequence_of(&sys), Some(7));
+        let other = parse(r#"{"format": "bko-holt", "sequence": 7}"#).unwrap();
+        assert_eq!(sequence_of(&other), None);
+    }
+
+    fn snap(time: &str) -> Snapshot {
+        crate::rustic::parse::snapshot(
+            &parse(&format!(
+                r#"{{"id": "{}", "time": "{time}", "tree": "t", "paths": ["/"], "tags": []}}"#,
+                "ab".repeat(32)
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn layouts_since_rules() {
+        let s = snap("2026-12-01T03:00:03.999999+01:00");
+        let own =
+            parse(r#"{"format": "backotter-system", "layouts_since": "2026-11-20T10:00:00Z"}"#)
+                .unwrap();
+        let none = parse(r#"{"format": "backotter-system"}"#).unwrap();
+        let other =
+            parse(r#"{"format": "something", "layouts_since": "2026-11-20T10:00:00Z"}"#).unwrap();
+        let junk = parse(r#"{"format": "backotter-system", "layouts_since": "soon"}"#).unwrap();
+        assert_eq!(
+            snapshot_since(Some(&own), Some(&s)).as_deref(),
+            Some("2026-11-20T10:00:00Z")
+        );
+        assert_eq!(
+            snapshot_since(Some(&none), Some(&s)).as_deref(),
+            Some("2026-12-01T02:00:03Z")
+        );
+        assert_eq!(
+            snapshot_since(Some(&junk), Some(&s)).as_deref(),
+            Some("2026-12-01T02:00:03Z")
+        );
+        // bko-store reads any document's own time, then wants a system.json.
+        assert_eq!(
+            snapshot_since(Some(&other), Some(&s)).as_deref(),
+            Some("2026-11-20T10:00:00Z")
+        );
+        let other = parse(r#"{"format": "something"}"#).unwrap();
+        assert_eq!(snapshot_since(Some(&other), Some(&s)), None);
+        assert_eq!(snapshot_since(None, Some(&s)), None);
+        assert_eq!(snapshot_since(Some(&none), None), None);
+
+        let stick = parse(&format!(
+            r#"{{"backup": {{"repository_id": "{REPO}"}}, "layouts_since": "2026-11-01T00:00:00Z"}}"#
+        ))
+        .unwrap();
+        assert_eq!(
+            stick_since(&stick, REPO).as_deref(),
+            Some("2026-11-01T00:00:00Z")
+        );
+        assert_eq!(stick_since(&stick, "other"), None);
+
+        assert_eq!(
+            earliest([
+                Some("2026-11-20T10:00:00Z"),
+                None,
+                Some("2026-11-20T10:00:00+01:00"),
+                Some("bad")
+            ])
+            .as_deref(),
+            Some("2026-11-20T09:00:00Z")
+        );
+        assert_eq!(earliest::<_, &str>([None, None]), None);
+
+        assert_eq!(
+            since_after_pass(None, &s).as_deref(),
+            Some("2026-12-01T02:00:03Z")
+        );
+        assert_eq!(
+            since_after_pass(Some("2026-11-20T10:00:00Z"), &s).as_deref(),
+            Some("2026-11-20T10:00:00Z")
+        );
+        assert_eq!(stamp("1969-12-31T23:59:59Z"), None);
+        assert_eq!(
+            stamp("2026-12-01T02:00:03Z").as_deref(),
+            Some("2026-12-01T02:00:03Z")
+        );
+    }
+
+    #[test]
+    fn written_by_names_the_tool() {
+        assert!(written_by().starts_with("bko-backup "));
+        assert_eq!(How::LiveUnchanged.as_str(), "live-unchanged");
+    }
+}

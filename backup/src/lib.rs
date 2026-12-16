@@ -4,9 +4,11 @@
 //!
 //! Built so far: the command line, the exit statuses, config and state
 //! files, the install ID, the run lock, the private mount namespace, and
-//! `--version --json` (BB1); the rustic-bko driver (BB2, rustic/), which
-//! no command calls yet.  Every other command, and a run past its first
-//! checks, exits 1 "not built yet": nothing pretends to back up.
+//! `--version --json` (BB1); the rustic-bko driver (BB2, rustic/);
+//! system.json, `snapshot_root`, `sequence` and `layouts_since` (BB3,
+//! system.rs and rootmeta.rs).  No command calls the last two yet.  Every
+//! other command, and a run past its first checks, exits 1 "not built
+//! yet": nothing pretends to back up.
 
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
@@ -17,15 +19,25 @@ pub mod exit;
 pub mod installid;
 pub mod lock;
 pub mod ns;
+pub mod rootmeta;
 pub mod run;
 pub mod rustic;
 pub mod state;
+pub mod system;
 
 use cli::Command;
 use exit::{Exit, Stop};
 
 /// The program: ARGS without its name; the exit status.
 pub fn main(args: &[String]) -> u8 {
+    // bko-holt's dump of a ZimaOS system's disks (`dump --disk`, which
+    // `bko_holt::dump_layout` runs in-process here too) reads each disk's
+    // table in a process of its own: this program again, by
+    // /proc/self/exe, as `zimaos-read-gpt DEVICE SS` (holt/src/zimaos.rs
+    // `read_command`).  Not a command of bko-backup's: not in the usage.
+    if args.first().map(String::as_str) == Some(bko_holt::zimaos::READ_GPT) {
+        return bko_holt::zimaos::read_gpt_main(&args[1..]);
+    }
     let json_asked = args.iter().any(|a| api::is_json_flag(a));
     let cmd = match cli::parse(args) {
         Ok(c) => c,
@@ -102,6 +114,15 @@ mod tests {
         assert_eq!(main(&args("")), 2);
         assert_eq!(main(&args("run --bogus")), 2);
         assert_eq!(main(&args("status --json=9")), 2);
+    }
+
+    /// The table reader bko-holt's `ZimaOS` dump runs as this program again
+    /// answers as `bko-holt zimaos-read-gpt` does.
+    #[test]
+    fn zimaos_read_gpt_is_bko_holts() {
+        assert_eq!(main(&args("zimaos-read-gpt")), 2);
+        assert_eq!(main(&args("zimaos-read-gpt /dev/null 513")), 2);
+        assert_eq!(main(&args("zimaos-read-gpt /nonexistent/disk 512")), 0);
     }
 
     #[test]

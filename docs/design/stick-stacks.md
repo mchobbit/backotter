@@ -1506,15 +1506,8 @@ and test_bs2_slim lacked deepin25 (main fails it too, 536d3aa3).
   not yet installed on the hosts (`janitor farm install` after the Mac's
   merge).
 
-### Still owed
+### 2026-12-16, the Still-owed pass (Bigfoot)
 
-- The linux image from 3f9d9346 or later, then ImgTest2All, then
-  img-publish (the user).
-- D7 on g3 (wipes approved 2026-12-16): LVM-on-LUKS, Fedora btrfs, ZFS,
-  with the new linux image.  Not started.
-- arch-gptauto publish: a vm-store publish, which the second controller
-  doesn't do; for the Mac.
-- zorin18 stored dump: not confirmed.
 - F5: built (the user's decision of 2026-12-16): `fat_geometry` tells an
   NVMe target (`/dev/nvmeN…`) `-g H/63` for a FAT of whole 63-sector
   tracks, so the restored FAT has the source's sector count instead of
@@ -1555,13 +1548,57 @@ and test_bs2_slim lacked deepin25 (main fails it too, 536d3aa3).
   can read back (`state::tree_be_kept`), the rest as before with a note;
   bko-stick-lib's `be_copies_dir` refuses `.`/`..` components, not names
   with `..` in them.  Left as reported: BE paths nesting, illumos'
-  min-ashift, the pool label's hostname (the stick's).  Owed: re-blessed golden plans (the Linux
-  ZFS corpus guests' create lines), HoltTest2 reruns of those guests,
-  the judge comparison (Q40: void-zbm-enc's BE contents and every ZFS
-  guest's label hostid), Q40 with `zfs_be` expected for void-zbm-enc.
-- t2 self-test on b40936c2 (timed out, no result) and the full holt suite
-  on 077b1394: not run to the end.
-- Possibly flaky: atimesback.rs ~553, rootmeta.rs ~1992.
+  min-ashift, the pool label's hostname (the stick's).  Golden plans
+  re-blessed: the 12 Linux ZFS corpus guests' create and import lines.
+- F5/F6 judge, 20261216og1c (chopin, `stacks-judge.py run
+  --backup-by-each`; OLD bko-holt 4a669920 sha256 686625cf, NEW 92e60dbd
+  e0b0f166; judge from 0c2da53c): PASS for void-zbm-enc, ubuntu26-zfs and
+  ubuntu26-luks.  fsjudge src new 0 differences; old vs new 0
+  unexpected; dump src new 0 DIFF lines; dump old new only the intended
+  lines (F5: the ESP's clusters, heads, sectors_per_track, size_bytes,
+  total_sectors, where OLD filled the partition; F6: the pools' label
+  hostid; void-zbm-enc's inactive BE void-6.18 kernels and initramfs,
+  its restored copy the source's, atimes aside).  stacks-judge's
+  DUMP_INTENDED and OLD's backup not held to `zfs_be` (0c2da53c).
+- Q40 with NEW (bko-holt 92e60dbd, chopin, 20261216og1c/qemu):
+  void-zbm-enc, ubuntu26-zfs, ubuntu26-luks PASS, first boots included
+  (void-zbm-enc's passphrase typed, `zfs_be` expected).
+- Flakes: atimesback.rs's `sets_atimes_exactly_on_a_tree` and rootmeta's
+  root-meta restore test failed under a du of their TMPDIR (95 and 14 of
+  2000 with a tight du loop), as 077b1394's; Tree::hidden (c088e462),
+  then 0 of 2000 each.
+- holt suite (holt-warm linux-og-e13e, cinqcent, e13e44a1): 1892 lib
+  tests and every integration binary PASS; after F5/F6 and their review
+  (linux-og-f56): 1905 lib PASS.
+- t2 self-test: all ok on f7a617a0 after origin/main was merged in
+  (4a669920) and 7448bea4 (test_bs1_unlisted held the word 'unlisted'
+  against the self-test's temp dir name; test_host_caps lacked
+  debian14).
+- zorin18's stored dump: there, on Chopin
+  (/bkoscratch/test2/guest-dumps/zorin18/d3c88002….json and .pkgset,
+  2026-12-16 10:11), for the generation `vm-update --reproject` asked
+  for.  The reproject itself is the Mac's (Chopin's vm-update).
+- arch-gptauto: Chopin's /bkoscratch has 381 GiB free now (the floor
+  200), so `vm-store publish arch-gptauto` (from /bkoscratch/vms/
+  arch-gptauto, built 2026-12-10) should go through; for the Mac.
+- `janitor farm install` (48129d21's rules, with origin/main's): done on
+  all six hosts after the Mac's merge (4894ba60).
+
+### Still owed
+
+- The linux image from 3f9d9346 or later (now better from 0c2da53c or
+  later, so that it carries F5/F6's bko-holt), then ImgTest2All, then
+  img-publish (the user).  The "Update BKO recovery images" session owns
+  it; paused until the user says to go on.
+- D7 on g3 (wipes approved 2026-12-16): LVM-on-LUKS, Fedora btrfs, ZFS,
+  with the new linux image.  Not started: waits on that image.
+- arch-gptauto publish: for the Mac (see above).
+- HoltTest2 of the 12 Linux ZFS corpus guests (and every HoltTest cell:
+  bko-holt and judge.py changed, so all are re-keyed); the next image
+  round's HoltTest2 covers it.
+- Left from F6's review: BE paths nesting (the naming scheme), illumos'
+  min-ashift (pre-existing: plan writes the Linux /sys path), the pool
+  label's hostname (the stick's).
 - deepin25: on hold.
 
 ## Steps

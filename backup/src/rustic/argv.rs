@@ -303,25 +303,36 @@ pub fn check(ids: &[String], read: ReadData) -> Result<Vec<String>, String> {
     Ok(a)
 }
 
-/// `check --read-data --read-data-packs-from=FILE`: every snapshot's
-/// trees checked, and in full exactly the packs FILE names (whole IDs, one
-/// a line), no other (Run step 14: the packs a prune wrote).  rustic-bko
-/// 0.12.0+backotter.10 or later; a named pack the index or the
-/// repository lacks is a finding, never skipped.  The IDs go in a file,
-/// not on argv, so thousands fit.
+/// `check --read-data --read-data-packs-from=FILE ID...`: the trees of the
+/// snapshots IDS checked, and in full exactly the packs FILE names (whole
+/// IDs, one a line), no other (Run step 14: the packs a prune wrote).
+/// Which packs are read doesn't depend on IDS.  IDS may not be empty: no
+/// ID would check every snapshot's trees, a `bko-damaged` one's missing
+/// blobs included, so the read would fail for as long as it is kept.
+/// rustic-bko 0.12.0+backotter.10 or later; a named pack the index or the
+/// repository lacks is a finding, never skipped.  The pack IDs go in a
+/// file, not on argv, so thousands fit.
 ///
 /// # Errors
 ///
-/// FILE isn't absolute.
-pub fn check_packs(file: &Path) -> Result<Vec<String>, String> {
-    Ok(vec![
+/// No snapshot ID, one that isn't whole, or FILE isn't absolute.
+pub fn check_packs(ids: &[String], file: &Path) -> Result<Vec<String>, String> {
+    if ids.is_empty() {
+        return Err(
+            "check of named packs: no snapshot ID (none would check every snapshot)".into(),
+        );
+    }
+    ids_ok(ids)?;
+    let mut a = vec![
         "check".into(),
         "--read-data".into(),
         format!(
             "--read-data-packs-from={}",
             path_arg(file, "the list of packs to read")?
         ),
-    ])
+    ];
+    a.extend(ids.iter().cloned());
+    Ok(a)
 }
 
 /// A tag change; rustic-bko can't add and remove in one call.
@@ -583,14 +594,21 @@ mod tests {
         assert!(check(&id, ReadData::Subset { n: 8, m: 7 }).is_err());
         assert!(check(&["latest".into()], ReadData::All).is_err());
         assert_eq!(
-            check_packs(Path::new("/var/lib/backotter/read-packs")).unwrap(),
+            check_packs(&id, Path::new("/var/lib/backotter/read-packs")).unwrap(),
             [
                 "check",
                 "--read-data",
-                "--read-data-packs-from=/var/lib/backotter/read-packs"
+                "--read-data-packs-from=/var/lib/backotter/read-packs",
+                A
             ]
         );
-        assert!(check_packs(Path::new("read-packs")).is_err());
+        assert!(check_packs(&id, Path::new("read-packs")).is_err());
+        assert!(
+            check_packs(&[], Path::new("/r"))
+                .unwrap_err()
+                .contains("no snapshot ID")
+        );
+        assert!(check_packs(&["latest".into()], Path::new("/r")).is_err());
         assert_eq!(
             tag(A, &TagChange::Remove(vec![UNCHECKED.into()])).unwrap(),
             ["tag", "--remove=bko-unchecked", A]
@@ -632,7 +650,7 @@ mod tests {
             globals().args().unwrap(),
             backup().args().unwrap(),
             check(&id, ReadData::All).unwrap(),
-            check_packs(Path::new("/r")).unwrap(),
+            check_packs(&id, Path::new("/r")).unwrap(),
             tag(A, &TagChange::Add(vec!["x".into()])).unwrap(),
             forget(&id).unwrap(),
             key_add(Path::new("/r")).unwrap(),

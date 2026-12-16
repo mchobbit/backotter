@@ -180,17 +180,25 @@ pub fn repo_config(out: &str) -> Result<RepoConfig, String> {
 }
 
 /// `list packs`: one `PackId(HEX)` (or bare HEX) a line; every whole ID.
-pub fn pack_ids(out: &str) -> Vec<String> {
-    out.lines()
-        .filter_map(|l| {
-            let l = l.trim();
-            let l = l
-                .strip_prefix("PackId(")
-                .and_then(|r| r.strip_suffix(')'))
-                .unwrap_or(l);
-            is_id(l).then(|| l.to_string())
-        })
-        .collect()
+///
+/// # Errors
+///
+/// A line that isn't blank and isn't a whole pack ID: an output of
+/// another form must fail, never give a shorter list (Run step 14 would
+/// read fewer packs).
+pub fn pack_ids(out: &str) -> Result<Vec<String>, String> {
+    let mut ids = Vec::new();
+    for l in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let id = l
+            .strip_prefix("PackId(")
+            .and_then(|r| r.strip_suffix(')'))
+            .unwrap_or(l);
+        if !is_id(id) {
+            return Err(format!("list packs: {l:?} isn't a whole pack ID"));
+        }
+        ids.push(id.to_string());
+    }
+    Ok(ids)
 }
 
 /// The packs in AFTER that BEFORE hasn't (Run step 14: the packs a prune
@@ -223,9 +231,17 @@ pub enum PackTrouble {
     Unreadable,
     /// The index names it and the backend hasn't it (`... is referenced
     /// by the index ... but not present!`); or a pack `check_packs` was
-    /// told to read is in neither, or only in the index (`pack ID: named
-    /// to be read, but ...`, by its whole ID).
+    /// told to read is only in the index (`pack ID: named to be read, but
+    /// it is not in the repository, only in the index`, by its whole ID).
     Missing,
+    /// A pack `check_packs` was told to read that the index hasn't (`pack
+    /// ID: named to be read, but the index has no such pack`, by its whole
+    /// ID), whether the backend has it or not: no blob the index gives is
+    /// in it, so nothing later reuses it, and it isn't damage; but the
+    /// named read didn't happen (the list is stale: a pack a later prune
+    /// marked for deletion or deleted, or one not yet indexed), so Run
+    /// step 14 owes a whole read (`read-all`) instead.
+    NotIndexed,
     /// The pack read intact but the index's entry for it is wrong
     /// (header, blob type or offset): `repair index` mends it.
     IndexOnly,
@@ -323,6 +339,23 @@ impl Findings {
         ids
     }
 
+    /// The named packs the index hasn't (`PackTrouble::NotIndexed`, whole
+    /// IDs), each once, in order: a `check_packs` that found these owes a
+    /// whole read (Run step 14), not damage.
+    pub fn not_indexed(&self) -> Vec<&str> {
+        let mut ids: Vec<&str> = Vec::new();
+        for p in self
+            .packs
+            .iter()
+            .filter(|p| p.kind == PackTrouble::NotIndexed)
+        {
+            if !ids.contains(&p.id.as_str()) {
+                ids.push(&p.id);
+            }
+        }
+        ids
+    }
+
     /// The findings of packs that couldn't be read.
     pub fn unreadable(&self) -> impl Iterator<Item = &PackFinding> {
         self.packs
@@ -360,6 +393,8 @@ fn pack_trouble(rest: &str) -> PackTrouble {
         T::Unreadable
     } else if rest.starts_with("error checking pack ") {
         T::Corrupt
+    } else if rest.contains(": named to be read, but the index has no such pack") {
+        T::NotIndexed
     } else if (rest.contains("is referenced by the index") && rest.contains("but not present"))
         || rest.contains(": named to be read, but ")
     {
@@ -708,8 +743,17 @@ mod tests {
 
     #[test]
     fn packs_listed() {
-        let out = format!("PackId({A})\n{B}\nPackId(short)\n\n");
-        assert_eq!(pack_ids(&out), [A, B]);
+        let out = format!("PackId({A})\n {B}\n\n");
+        assert_eq!(pack_ids(&out).unwrap(), [A, B]);
+        assert_eq!(pack_ids("").unwrap(), Vec::<String>::new());
+        // A line of another form fails the list, never shortens it.
+        for bad in [
+            format!("PackId({A})\nPackId(short)\n"),
+            format!("{A}\nPackId({B}) mark\n"),
+            format!("Pack {A}\n"),
+        ] {
+            assert!(pack_ids(&bad).is_err(), "{bad:?}");
+        }
     }
 
     fn lines(s: &str) -> Vec<String> {
@@ -797,9 +841,19 @@ mod tests {
                 .iter()
                 .map(|p| (p.id.as_str(), p.kind))
                 .collect::<Vec<_>>(),
-            [(A, T::Missing), ("12345678", T::Missing), (B, T::Missing)]
+            [
+                (A, T::NotIndexed),
+                ("12345678", T::Missing),
+                (B, T::Missing)
+            ]
         );
-        assert_eq!(f.damaged(), [A, "12345678", B]);
+        // Not in the index: stale, a whole read owed, not damage.
+        assert_eq!(f.damaged(), ["12345678", B]);
+        assert_eq!(f.not_indexed(), [A]);
+        assert_eq!(
+            findings(&lines("[INFO] x\n")).not_indexed(),
+            Vec::<&str>::new()
+        );
     }
 
     #[test]

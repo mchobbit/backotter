@@ -618,10 +618,12 @@ fn prune_then_read_its_packs() {
     assert_eq!(ids.len(), 2);
     assert!(ids.contains(&s0.id) && ids.contains(&s2.id));
 
-    // Clean: the packs it wrote pass.
+    // Clean: the packs it wrote pass.  Only the run's snapshot's trees
+    // are checked (a kept `bko-damaged` one's would fail every read).
+    let trees = vec![s2.id.clone()];
     let list = tp.join("state/read-packs");
     pack_list(&list, &new);
-    let c = r.check_packs(&list).unwrap();
+    let c = r.check_packs(&trees, &list).unwrap();
     assert!(c.passed, "{:?}", c.findings);
 
     // Only those are read: the base's pack (there before the prune and
@@ -633,7 +635,7 @@ fn prune_then_read_its_packs() {
         .unwrap()
         .clone();
     let good = damage(&pack_file(&repo, &kept));
-    let c = r.check_packs(&list).unwrap();
+    let c = r.check_packs(&trees, &list).unwrap();
     assert!(c.passed, "the kept pack was read: {:?}", c.findings);
     let c = r.check(&[], ReadData::All).unwrap();
     assert!(!c.passed);
@@ -643,7 +645,7 @@ fn prune_then_read_its_packs() {
     // Each pack the prune wrote, damaged in turn, fails, and is named.
     for id in &new {
         let good = damage(&pack_file(&repo, id));
-        let c = r.check_packs(&list).unwrap();
+        let c = r.check_packs(&trees, &list).unwrap();
         assert!(!c.passed, "{id}");
         assert!(
             c.findings.damaged().iter().any(|p| id.starts_with(p)),
@@ -652,28 +654,47 @@ fn prune_then_read_its_packs() {
         );
         std::fs::write(pack_file(&repo, id), good).unwrap();
     }
-    assert!(r.check_packs(&list).unwrap().passed);
+    assert!(r.check_packs(&trees, &list).unwrap().passed);
 
-    // A named pack that isn't there fails by its whole ID; so does one
-    // the index has and the repository lost.
+    // A named pack the index hasn't fails by its whole ID, as
+    // `NotIndexed` (a stale list: a whole read owed), not damage; one the
+    // index has and the repository lost fails as damage.
     let ghost = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
     let mut with_ghost = new.clone();
     with_ghost.push(ghost.clone());
     pack_list(&list, &with_ghost);
-    let c = r.check_packs(&list).unwrap();
+    let c = r.check_packs(&trees, &list).unwrap();
     assert!(!c.passed);
     assert!(
         c.findings
             .packs
             .iter()
-            .any(|p| p.id == ghost && p.kind == PackTrouble::Missing),
+            .any(|p| p.id == ghost && p.kind == PackTrouble::NotIndexed),
         "{:?}",
         c.findings
     );
+    assert_eq!(c.findings.not_indexed(), [ghost.as_str()]);
+    assert!(c.findings.damaged().is_empty(), "{:?}", c.findings);
+    // The packs there before the prune: one it repacked is only marked
+    // for deletion (still listed, no longer indexed), so a state older
+    // than the prune naming it is stale, never damage.
+    pack_list(&list, &before);
+    let c = r.check_packs(&trees, &list).unwrap();
+    assert!(c.findings.damaged().is_empty(), "{:?}", c.findings);
+    assert!(
+        c.findings
+            .not_indexed()
+            .iter()
+            .all(|p| before.iter().any(|b| b == p))
+    );
+    if before.iter().all(|p| after.contains(p)) {
+        assert!(!c.passed);
+        assert!(!c.findings.not_indexed().is_empty(), "{:?}", c.findings);
+    }
     pack_list(&list, &new);
     let lost = pack_file(&repo, &new[0]);
     std::fs::rename(&lost, tp.join("lost-pack")).unwrap();
-    let c = r.check_packs(&list).unwrap();
+    let c = r.check_packs(&trees, &list).unwrap();
     assert!(!c.passed);
     assert!(
         c.findings.damaged().contains(&new[0].as_str()),
@@ -685,10 +706,12 @@ fn prune_then_read_its_packs() {
     // A list naming nothing, or a word that isn't a whole ID: refused,
     // not passed.
     private(&list, b"\n");
-    assert!(r.check_packs(&list).is_err());
+    assert!(r.check_packs(&trees, &list).is_err());
     private(&list, &new[0].as_bytes()[..8]);
-    assert!(r.check_packs(&list).is_err());
-    assert!(r.check_packs(Path::new("read-packs")).is_err());
+    assert!(r.check_packs(&trees, &list).is_err());
+    assert!(r.check_packs(&trees, Path::new("read-packs")).is_err());
+    pack_list(&list, &new);
+    assert!(r.check_packs(&[], &list).is_err());
 
     // The repository restores as it was: every snapshot reads in full.
     let c = r.check(&[], ReadData::All).unwrap();

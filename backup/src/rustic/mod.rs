@@ -597,20 +597,22 @@ impl Rustic {
         self.check_with(argv::check(ids, read))
     }
 
-    /// `check --read-data --read-data-packs-from=FILE` (Run step 14):
-    /// every snapshot's trees, and in full exactly the packs FILE names
-    /// (whole IDs, white space between them), no other.  A named pack the
-    /// index or the repository lacks is a finding (`PackTrouble::Missing`,
-    /// by its whole ID).  FILE is the caller's own record of the packs (a
-    /// file in state): it must name at least one pack, else rustic-bko
-    /// refuses (`Failed`).
+    /// `check --read-data --read-data-packs-from=FILE ID...` (Run step
+    /// 14): the trees of the snapshots IDS (at least one; which packs are
+    /// read doesn't depend on them), and in full exactly the packs FILE
+    /// names (whole IDs, white space between them), no other.  A named
+    /// pack the repository has only in the index is a finding
+    /// (`PackTrouble::Missing`); one the index hasn't is
+    /// `PackTrouble::NotIndexed`, not damage (both by the whole ID).  FILE
+    /// is the caller's own record of the packs (a file in state): it must
+    /// name at least one pack, else rustic-bko refuses (`Failed`).
     ///
     /// # Errors
     ///
-    /// As `check`; FILE isn't absolute, or names no pack or a word that
-    /// isn't a whole pack ID.
-    pub fn check_packs(&self, file: &Path) -> Result<Checked, Failed> {
-        self.check_with(argv::check_packs(file))
+    /// As `check`; no snapshot ID, one that isn't whole, FILE isn't
+    /// absolute, or names no pack or a word that isn't a whole pack ID.
+    pub fn check_packs(&self, ids: &[String], file: &Path) -> Result<Checked, Failed> {
+        self.check_with(argv::check_packs(ids, file))
     }
 
     /// Runs a `check` of ARGS.
@@ -722,18 +724,24 @@ impl Rustic {
     }
 
     /// `list packs`: every pack's whole ID (open question 19: a pack a
-    /// check names by its first 8 hex digits, found).
+    /// check names by its first 8 hex digits, found; Run step 14: the
+    /// packs before and after a prune).
     ///
     /// # Errors
     ///
-    /// rustic-bko's.
+    /// rustic-bko's; a line of its output that isn't a pack ID (a changed
+    /// output must fail, never give a shorter list: step 14 would read
+    /// fewer packs).
     pub fn list_packs(&self) -> Result<Vec<String>, Failed> {
         let ran = self.ok(
             "list packs",
             Ok(vec!["list".into(), "packs".into()]),
             256 * MIB,
         )?;
-        Ok(parse::pack_ids(&String::from_utf8_lossy(&ran.stdout)))
+        parse::pack_ids(&String::from_utf8_lossy(&ran.stdout)).map_err(|why| Failed {
+            said: why,
+            ..Failed::of("list packs", &ran)
+        })
     }
 
     /// `repair index`: the index made to match the packs there (open

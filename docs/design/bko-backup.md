@@ -253,7 +253,9 @@ by name, rather than make a backup that would restore wrong.
     with the system, so a restore brings back the tool's setup:
     `install-id`, `layouts-since`, `sequence`, `config.json`, `password`
     (0600), `rest-url` (0600, only with a REST login), `sticks.json`;
-    and while a read is owed, `read-all` or `read-packs` (Run step 14).
+    and while a read is owed, `read-all` or `read-packs` (Run step 14;
+    they hold only while a snapshot in the repository carries
+    `bko-read-owed`, so a restored older state can't lose an owed read).
 
 ## CLI
 
@@ -460,16 +462,23 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
     check ID --read-data --read-data-new --read-data-parent C
     --read-data-subset N/7`, C the group's newest checked snapshot and N
     the ISO weekday (no checked snapshot: `check ID --read-data`; open
-    question 4).  A read step 14 left owed comes first: state's `read-all`
-    set, `check --read-data` of the whole repository instead of the
-    snapshot's own check (it reads the snapshot's packs too), whose pass
-    removes `read-all` and `read-packs`; else state's `read-packs` there,
-    `list packs`, then the driver's `check_packs` of that file (the packs
-    a prune wrote, step 14), whose pass removes it, and then the
-    snapshot's own check; a pack `read-packs` names that the list no
-    longer has, or a `read-packs` that doesn't parse, makes it a whole
-    read as `read-all` (step 14).  The tag goes only when every read of
-    the run passed.  `dump
+    question 4).  A read step 14 left owed comes first.  It is owed while
+    a snapshot carries `bko-read-owed` (step 14), whatever state says;
+    with none carrying it, state's `read-all` and `read-packs` are stale
+    and removed.  Owed, and state's `read-packs` parses and names only
+    packs `list packs` has: the driver's `check_packs` of that file and
+    the tagged snapshot (its trees; exactly the packs the prune wrote
+    read in full), then the snapshot's own check.  Owed otherwise
+    (`read-all`, no `read-packs`, one that doesn't parse or names a pack
+    the list no longer has, or a `check_packs` that found a named pack
+    the index hasn't, `PackTrouble::NotIndexed`): the whole read, in
+    this run, instead of the snapshot's own check (it reads the
+    snapshot's packs too): `check --read-data` naming every snapshot not
+    tagged `bko-damaged` (open question 19), never none, which would
+    check a damaged one's trees too and fail on its missing blobs for as
+    long as it is kept.  The owed read's pass removes `bko-read-owed`,
+    then `read-all` and `read-packs`.  The tag goes only when every read
+    of the run passed.  `dump
     ID:/.bko-holt/system.json` compared byte for byte with FILE, the same
     for each header; `bko-holt snapshot-layout OUT --repo REPO
     --password-file PW --snapshot ID --install-id ID --json`; `bko-holt
@@ -489,55 +498,78 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
     later backup would otherwise reuse the bad pack's blobs through the
     index, and every read-back after it fail.
 14. **Forget** (open question 5): the keep policy applied by the tool to
-    the checked snapshots alone, never to unchecked ones; then `prune` per
-    the policy, but never while state's `read-all` or `read-packs` is set:
-    a read still owed comes first, so that run skips the prune (said in
-    the log) and a later run, its step 11 passed, prunes.  A prune can
-    write packs (rustic repacks partly used and small packs, each daily
-    backup's last pack among them) holding blobs that C and the next
-    snapshot share, of which step 11's `--read-data-new` would read only
-    N/7.  So the packs it wrote are read in full before anything relies
-    on them, in this order, each state change written as every state file
-    is (a new file synced, renamed over the old, the directory synced):
+    the checked snapshots alone, never to unchecked ones, and never
+    forgetting one tagged `bko-read-owed`; then `prune` per the policy,
+    but never while a read is owed (a snapshot tagged `bko-read-owed`, or
+    state's `read-all` or `read-packs` set), nor with no checked
+    snapshot: a read still owed comes first, so that run skips the prune
+    (said in the log) and a later run, its step 11 passed, prunes.  A
+    prune can write packs (rustic repacks partly used and small packs,
+    each daily backup's last pack among them) holding blobs that C and
+    the next snapshot share, of which step 11's `--read-data-new` would
+    read only N/7.  So the packs it wrote are read in full before
+    anything relies on them, in this order, C the group's newest checked
+    snapshot, each state change written as every state file is (a new
+    file synced, renamed over the old, the directory synced):
     1. `list packs`: the before-list, kept in the run's private directory
-       only;
-    2. `read-all` set in state;
+       only (`list packs` fails on a line that isn't a pack ID, never
+       giving a shorter list);
+    2. `read-all` set in state; then `tag --add bko-read-owed` on C (its
+       new ID found as step 12 finds it): the repository's own record
+       that a read is owed, which an older state can't lose (below);
     3. `prune`;
     4. `list packs` again: the packs it has that the before-list hasn't
        (`parse::added_packs`) are the packs the prune wrote (another
        writer's too, if there were one: more read, never fewer);
-    5. none: `read-all` removed, nothing to read.  Else their whole IDs,
-       one a line, written to state's `read-packs`, and only once that
-       file is on disk is `read-all` removed;
-    6. the driver's `check_packs` of `read-packs` (`rustic-bko check
-       --read-data --read-data-packs-from=FILE`, open question 4: exactly
-       those packs read in full, and every snapshot's trees checked);
-       its pass removes `read-packs`.  A failing pack: step 13.  A check
-       that couldn't run, or failed with no damaged pack: the run fails,
-       and `read-packs` stays for the next run's step 11.
+    5. none: `bko-read-owed` removed from C, then `read-all` removed,
+       nothing to read.  Else their whole IDs, one a line, written to
+       state's `read-packs`, and only once that file is on disk is
+       `read-all` removed;
+    6. the driver's `check_packs` of `read-packs` and C (`rustic-bko check
+       --read-data --read-data-packs-from=FILE C`, open question 4:
+       exactly those packs read in full, C's trees checked; never every
+       snapshot's trees, since a kept `bko-damaged` snapshot's missing
+       blobs would fail every such read); its pass removes `bko-read-owed`
+       from C, then `read-packs`.  A failing pack (`Findings::damaged`):
+       step 13.  A named pack the index hasn't (`Findings::not_indexed`:
+       another writer's, not yet indexed): not damage, but its read
+       didn't happen, so step 11's whole read, in this run.  A check that
+       couldn't run, or failed otherwise: the run fails, and the tag and
+       `read-packs` stay for the next run's step 11.
 
-    Interrupted or failed anywhere: before 2 nothing has changed.  From 2
-    until `read-packs` is on disk, `read-all` is set, so the next run's
-    step 11 reads the whole repository: the before-list went with the
-    run (and a state file holding one would do no better), and without it
-    no later list can tell the prune's packs from the others; nor is it
-    rebuilt from the index, since a stopped prune can leave packs written
-    but never indexed, which a read of named packs would call missing.
-    From 5 on, `read-packs` holds them until a read of them passes, the
-    next run's step 11 first.  A `read-packs` that doesn't parse counts
-    as `read-all`; so does one naming a pack `list packs` no longer has
-    (state older than the repository: a restored machine's
-    `/var/lib/backotter` from before a later prune), rather than that
-    pack being called missing: the whole read still finds any blob the
-    index places in a pack that is gone.
+    Interrupted or failed anywhere: before 2 nothing has changed; a
+    `read-all` or tag left by 2 alone costs one whole read.  From 3
+    until `read-packs` is on disk, `read-all` and the tag are set, so the
+    next run's step 11 reads the whole repository: the before-list went
+    with the run (and a state file holding one would do no better), and
+    without it no later list can tell the prune's packs from the others;
+    nor is it rebuilt from the index, since a stopped prune can leave
+    packs written but never indexed, which a read of named packs can't
+    read.  From 5 on, `read-packs` holds them until a read of them
+    passes, the next run's step 11 first.
+
+    A restore brings `/var/lib/backotter` back as its snapshot saved it,
+    at step 9, before that run's step 14: so it can lack a read that
+    run's prune or a later one still owes, or name one done since.  The
+    tag, in the repository, settles both: a prune runs only under it and
+    it goes only once the prune's read passed.  Tagged, and the state
+    has no usable `read-packs`: the whole read (step 11).  Untagged: the
+    state's `read-all` and `read-packs` are stale and removed.  A
+    `read-packs` that doesn't parse, or names a pack `list packs` no
+    longer has or the index no longer holds (`NotIndexed`: one a later
+    prune marked for deletion), counts as `read-all`, never as that pack
+    missing: the whole read still finds any blob the index places in a
+    pack that is gone.
 
     `check --repair` (open question 19) reads the whole repository
-    first; once its repair is done, that read stands for the whole read
-    (every pack left was read, the failing ones taken out), so it removes
-    `read-all` and `read-packs`.  Its `repair index` writes index files
-    only, no pack, so nothing more is read after it; it is wrapped in 1-6
-    all the same (`list packs` before and after it), so a pack a repair
-    ever wrote would be read as a prune's is, and never the whole
+    first.  Once that read is done (every pack left read, the failing
+    ones then taken out of the index), it stands for any read owed:
+    `bko-read-owed` is removed from every snapshot carrying it, then
+    `read-all` and `read-packs`, all before item 1.  Its `repair index`
+    writes index files only, no pack, so nothing more is read after it;
+    it is wrapped in 1-6 all the same (`list packs` before and after
+    it), and what 1-6 record is left as they leave it, so a pack a
+    repair ever wrote would be read as a prune's is, and never the whole
     repository again.
 15. **Store files** on a local store: backups.txt rewritten from the
     repository, README.txt.
@@ -883,7 +915,7 @@ Estimates are a High-effort agent's working days, review included.
 | BB1 | crate `backup/`, `[[bin]] bko-backup`, config and state files, install ID, lock, namespace, `--version --json`, exit codes | unit tests; clippy clean | 0.5 |
 | BB2 | rustic-bko driver: init, `cat config`, snapshots, backup (add-file, as-path, tags, globs, strict exit), check, tag, forget by ID, prune, key add, dump; empty `-P`; repository by env; REST probe; stderr redaction | unit tests on argv and parsing; a local round trip against the bundled rustic-bko | 1 |
 | BB2b | rustic-bko fork (open question 4): read in full the packs a snapshot adds over its parent, a subset of the rest; `+backotter.N`, `cargo update -p rustic_core` | fork tests; a round trip | 1.5 |
-| BB2c | rustic-bko fork (open question 4, approved 2026-12-16): `check --read-data-pack` / `--read-data-packs-from`, exactly the named packs read, an absent one an error; driver `check_packs`, `added_packs` | fork tests; a round trip with a real prune that repacks, a damaged written pack planted | 0.5 |
+| BB2c | rustic-bko fork (open question 4, approved 2026-12-16): `check --read-data-pack` / `--read-data-packs-from`, exactly the named packs read, an absent one an error; driver `check_packs` (the snapshots whose trees are checked named, never none), `added_packs`, `PackTrouble::NotIndexed` (not damage), `list_packs` failing on a line it can't read | fork tests; a round trip with a real prune that repacks, a damaged written pack planted, a pack the prune only marked for deletion named (`NotIndexed`) | 0.5 |
 | BB3 | system.json, `snapshot_root`, `sequence`, `layouts_since` (port of bko-store `system-json`, `root_meta`, `layouts_since`) | shared fields equal to bko-store's on fixtures, differences listed | 1 |
 | BB4 | local store files (store.json, README.txt, backups.txt, logs) | bko-store `scan --json` and bko-rescue's scan find the store | 0.5 |
 | BB5 | the live tree: binds from `backup_sources`, hint mounts, coverage (file systems, ZFS datasets, left-out list), unhinted checks, automounts, Solus, sweep | QEMU plain, LUKS, LVM, btrfs, ZFS guests restored, judge 0 unexpected (all `live`); F7, F15, F16 | 2.5 |
@@ -894,14 +926,14 @@ Estimates are a High-effort agent's working days, review included.
 | BB8a | a thin-LVM QEMU guest built and published (Chopin publishes) | GuestTest2 PASS | 1 |
 | BB9 | hooks (`covers`, post on every exit path, pending posts), database warning | F9, F17; a PostgreSQL guest with a `pg_dumpall` hook | 1 |
 | BB10 | stick: find, `stick_write`, `write_steps`, checks, `bko-backup stick`, `stick repair` | QEMU stick cases; bko-rescue reads the written system.json | 2 |
-| BB11 | forget and prune: the keep policy computed over checked snapshots, forget by ID; `read-all` and `read-packs` around a prune, no prune while a read is owed (Run step 14) | unit series of mixed days; unchecked snapshots survive every forget (QEMU); a run stopped at each point of step 14, the next run's read as step 14 says | 1 |
+| BB11 | forget and prune: the keep policy computed over checked snapshots, forget by ID; `read-all`, `read-packs` and the `bko-read-owed` tag around a prune, no prune while a read is owed, the whole read naming every snapshot not `bko-damaged` (Run steps 11 and 14) | unit series of mixed days; unchecked and `bko-read-owed` snapshots survive every forget (QEMU); a run stopped at each point of step 14, the next run's read as step 14 says; a kept `bko-damaged` snapshot and a prune after it, the reads pass; a restore of the state from before and from after the prune's read, the owed read kept and a done one dropped | 1.25 |
 | BB12 | REST login end to end: bko-holt `--repo-file FILE` (the URL, login included, to the archiver by env, never argv) for load, snapshot-layout and luks-headers; bko-rescue's REST password screen | unit tests; a QEMU restore from a rest-server with a login through bko-rescue | 2.5 |
 | BB13 | build and ship: the crate built static on both arches; the `backup-bin` set from one round's holt-bin and bko-bin; img-refresh, promote-bins.sh and the image round's checks taught the set; the release tarball; HoltTest2's one rerun for BB0 and BB12 (holt:code) | built on both arches; HoltTest2 PASS; refresh and promotion on Bigfoot under its claim, with the user's say-so | 2 |
 | BB14 | the full QEMU suite and planted-fault table, then one hardware run on a testbed the user names | all cases PASS; the testbed restored by bko-rescue | 1.5 |
 | BB15 | BackShot1 phase 1 on bko-backup (after BB12) | one testbed PASS, then BackShot1All | 1.5 |
 | BB16+ | one step per refused system (table above) | its guest's QEMU case and BackShot1 | 1 each |
 
-v1 is BB0-BB14 (about 25.5 days; BB2b drops out if open question 4 goes
+v1 is BB0-BB14 (about 25.75 days; BB2b drops out if open question 4 goes
 the other way); BB15 follows on the user's go.
 
 ## Open questions (all approved as recommended, 2026-12-14)
@@ -1004,11 +1036,17 @@ the other way); BB15 follows on the user's go.
      passed over.  A file that can't be read, names no pack, or holds a
      word that isn't a whole ID is refused before anything is read
      (exit 1, not "check found errors!").
-   - The driver: `Rustic::check_packs(FILE)` gives `check --read-data
-     --read-data-packs-from=FILE` (every snapshot's trees; the file is
-     state's `read-packs`, one ID a line); its findings are `check`'s,
-     the two new lines `PackTrouble::Missing`; `parse::added_packs(before,
-     after)` is step 14's difference of two `list packs`.
+   - The driver: `Rustic::check_packs(IDS, FILE)` gives `check
+     --read-data --read-data-packs-from=FILE ID...` (the trees of IDS,
+     at least one: none would check every snapshot's, a kept
+     `bko-damaged` one's missing blobs included; the file is state's
+     `read-packs`, one ID a line); its findings are `check`'s, a named
+     pack only in the index `PackTrouble::Missing` (damage), one the
+     index hasn't `PackTrouble::NotIndexed` (`Findings::not_indexed`: a
+     stale list, not damage; Run step 14 reads the whole repository
+     instead); `parse::added_packs(before, after)` is step 14's
+     difference of two `list packs`, and `list_packs` fails on a line
+     it can't read rather than give a shorter list.
    - Nothing else changes: without the options `check` is as in .9, and
      the repository format, nodes and restore output are unchanged.
 5. **Forget policy.**  stick-config.md leaves it undesigned except for the
@@ -1021,7 +1059,8 @@ the other way); BB15 follows on the user's go.
    are never in that list (stick-config.md's rule; open question 14 for
    their number).  `prune` weekly, then a read in full of the packs it
    wrote (Run step 14; the whole repository only when they can't be
-   told).  Settable in `config.json`.
+   told), C tagged `bko-read-owed` until that read passes, and never
+   forgotten while tagged.  Settable in `config.json`.
 6. **Install-ID tag.**  rescue-screens.md filters snapshots "by hostname
    (and its install ID tag)"; no tag is written.  *Recommendation:* no tag:
    one repository per machine, checked at setup and every run (decision

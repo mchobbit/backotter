@@ -3,6 +3,7 @@
     python3 -m unittest discover -s testvm/realworld/tests
 """
 
+import argparse
 import importlib.machinery
 import importlib.util
 import json
@@ -10,6 +11,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import types
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -279,6 +281,108 @@ class AliasDirTimesTest(unittest.TestCase):
 
     def test_only_leap16(self):
         self.assertEqual(list(sj.ALIAS_DIRS), ["leap16"])
+
+
+class BootONvramTest(unittest.TestCase):
+    """Boot O boots on the NVRAM store boot A boots on (20261216og1a void-zbm-enc: on the
+    shared fresh vars.fd, src-oldopen's dump had no ZFSBootMenu entries, src's had)."""
+
+    @classmethod
+    def setUpClass(cls):
+        loader = importlib.machinery.SourceFileLoader("sbq_t", sj.SBQ)
+        spec = importlib.util.spec_from_loader("sbq_t", loader)
+        cls.sbq = importlib.util.module_from_spec(spec)
+        loader.exec_module(cls.sbq)
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d)
+        self.gdir = os.path.join(self.d, "g")
+        os.mkdir(self.gdir)
+        made = self.made = []
+
+        class VM:
+            def __init__(self, a, name, disks, uefi=True, vars_file=None, **kw):
+                made.append({"name": name, "disks": disks, "vars_file": vars_file})
+        s = self.sbq
+        self.q = types.SimpleNamespace(VM=VM, overlay=lambda path, base: path, usb=s.usb, bkos=s.bkos,
+                                       bkos_boot=s.bkos_boot, boot_a_vars=s.boot_a_vars)
+
+    def boot_o(self, opts: str | None):
+        if opts is not None:
+            with open(os.path.join(self.gdir, "vm-run-options"), "w") as f:
+                f.write(opts)
+            with open(os.path.join(self.gdir, "uefi-vars.fd"), "wb") as f:
+                f.write(b"the guest's own store")
+        tag = os.path.join(self.d, "j-g")
+        return sj.boot_o_vm(self.q, argparse.Namespace(vars="fresh.fd"), "g", self.gdir, tag,
+                            ["d0.qcow2", "d1.qcow2"], "stick.qcow2")
+
+    def test_own_store(self):
+        vm, ov, own = self.boot_o("--uefi --no-secure-boot --guest-vars uefi-vars.fd")
+        self.assertEqual(own, os.path.join(self.d, "j-g-o-vars.fd"))
+        self.assertEqual(open(own, "rb").read(), b"the guest's own store")
+        m = self.made[0]
+        self.assertEqual(m["vars_file"], own)
+        devs = [x[-1] for x in m["disks"]]
+        self.assertIn("bootindex=1", devs[0])            # the stick first, as in boot A
+        self.assertTrue(devs[1].endswith("serial=BKOS1D0,bootindex=2"), devs[1])
+        self.assertTrue(devs[2].endswith("serial=BKOS1D1,bootindex=3"), devs[2])
+        self.assertEqual(sorted(ov), [0, 1])
+
+    def test_no_own_store(self):
+        for opts in (None, "--uefi --disk g-b.qcow2", "--uefi --guest-vars uefi-vars.fd"):  # Secure Boot on: none
+            self.setUp()
+            vm, ov, own = self.boot_o(opts)
+            self.assertIsNone(own, opts)
+            m = self.made[0]
+            self.assertIsNone(m["vars_file"])            # VM's default, ns.vars
+            self.assertFalse(any("bootindex" in x[-1] for x in m["disks"][1:]), opts)
+
+
+class OldNewF4Test(unittest.TestCase):
+    """F4 (load puts back the atimes under T/dev and T/run): OLD against NEW, a symlink atime
+    under dev/ is intended only where NEW has the source's (20261216og1a ubuntu26-raid)."""
+
+    DEV = ("dev/fd", "dev/stderr", "dev/stdin", "dev/stdout")
+
+    def sort(self, g, on, sn=(), so=()):
+        return sj.sort_old_new(g, on, set(sn), set(so), [])
+
+    def test_new_as_the_source(self):
+        on = {"atime (symlinks)": [*self.DEV, "run/shm"]}
+        by, whys = self.sort("ubuntu26-raid", on, so=[("atime (symlinks)", p) for p in on["atime (symlinks)"]])
+        self.assertEqual(by["intended"], on)
+        self.assertEqual(by["unexpected"], {})
+        # run/shm stays E2's, as before.
+        self.assertEqual(whys, {sj.F4[1]: 4, "E2: the root's own /run": 1})
+
+    def test_every_guest(self):
+        for g in sj.INTENDED:
+            by, _ = self.sort(g, {"atime (symlinks)": ["dev/fd"], "atime (dirs)": ["run/user"]})
+            self.assertEqual(by["unexpected"], {}, g)
+        by, _ = self.sort("leap16", {"atime (symlinks)": [".snapshots/1/snapshot/dev/fd"]})
+        self.assertEqual(by["unexpected"], {})
+
+    def test_new_differs_from_the_source(self):
+        # OLD as the source, NEW not: unexpected.  Both off the source: not intended either
+        # (and fsjudge src new fails NEW there).
+        by, whys = self.sort("ubuntu26-raid", {"atime (symlinks)": ["dev/fd"]}, sn=[("atime (symlinks)", "dev/fd")])
+        self.assertEqual(by["unexpected"], {"atime (symlinks)": ["dev/fd"]})
+        self.assertEqual(whys, {})
+        by, _ = self.sort("ubuntu26-raid", {"atime (symlinks)": ["dev/fd"]}, sn=[("atime (symlinks)", "dev/fd")],
+                          so=[("atime (symlinks)", "dev/fd")])
+        self.assertEqual(by["intended"], {})
+        self.assertEqual(by["both differ from the source"], {"atime (symlinks)": ["dev/fd"]})
+
+    def test_atimes_only(self):
+        for kind in ("mtime", "mtime (symlinks)", "mode", "owner", "content", "missing", "extra"):
+            by, _ = self.sort("rocky10-raid5", {kind: ["dev/fd"]})
+            self.assertEqual(by["unexpected"], {kind: ["dev/fd"]}, kind)
+
+    def test_not_dev_or_run_themselves_or_elsewhere(self):
+        by, _ = self.sort("rocky10-raid5", {"atime (dirs)": ["dev", "run", "var/dev/x", "devices/x"]})
+        self.assertEqual(by["unexpected"], {"atime (dirs)": ["dev", "run", "var/dev/x", "devices/x"]})
 
 
 if __name__ == "__main__":

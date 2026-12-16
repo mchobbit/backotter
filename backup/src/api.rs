@@ -13,13 +13,13 @@ pub const SCHEMA: u64 = 1;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The documents this bko-backup writes, each with the schemas it writes.
-/// `run --json`'s result document joins when the run is built (BB6).
-pub const DOCUMENTS: &[(&str, &[u64])] = &[("error", &[SCHEMA])];
+/// `run --json`'s result is `bko-backup-run` (run/report.rs).
+pub const DOCUMENTS: &[(&str, &[u64])] = &[("error", &[SCHEMA]), ("run", &[SCHEMA])];
 
 /// The commands that do their job in this build.  Every other command
 /// exits 1, "not built yet", so a caller (`BackShot1`, a test) can tell
 /// before it runs one.
-pub const BUILT: &[&str] = &["version", "help"];
+pub const BUILT: &[&str] = &["version", "help", "run", "check"];
 
 /// Whether A is `--json` or `--json=N`.
 pub fn is_json_flag(a: &str) -> bool {

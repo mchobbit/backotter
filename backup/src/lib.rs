@@ -9,10 +9,10 @@
 //! system.rs and rootmeta.rs); the local store's files and the runs' log
 //! folders (BB4, store.rs); the live tree, its coverage checks, the
 //! systems refused in v1 and the sweep of a killed run's snapshots (BB5,
-//! tree/, special.rs, sweep.rs, tool.rs).  No command calls BB3-BB5 yet
-//! (the `proof` feature's test binary does, for the QEMU proof).  Every
-//! other command, and a run past its first checks, exits 1 "not built
-//! yet": nothing pretends to back up.
+//! tree/, special.rs, sweep.rs, tool.rs); the run sequence, `check` and
+//! `check --repair` (BB6, run/).  Every other command (setup, status,
+//! stick: BB7, BB10) exits 1 "not built yet", and a run refuses what later
+//! steps build (hooks, a REST login) rather than pretend.
 
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
@@ -73,15 +73,17 @@ pub fn main(args: &[String]) -> u8 {
             return 0;
         }
         Command::Setup { .. } => (false, Err(Stop::not_built("bko-backup setup", "BB7"))),
-        Command::Run { json, .. } => {
-            let mut say = |l: &str| eprintln!("bko-backup: {l}");
-            let done = run::start(&mut say).and_then(|_started| {
-                Err(Stop::not_built(
-                    "the backup after the run's first checks",
-                    "BB2 to BB11",
-                ))
-            });
-            (json, done)
+        Command::Run {
+            json,
+            dry_run,
+            no_stick,
+        } => {
+            let mut rep = run::report::Report::default();
+            let done = run::on_this_machine(&run::Options { dry_run, no_stick }, &mut rep);
+            if json {
+                api::write_stdout(&api::line(&run::report::run_doc(&rep, &done)));
+            }
+            return run::decide::exit_of(&done).code();
         }
         Command::Status { json } => (json, Err(Stop::not_built("bko-backup status", "BB7"))),
         Command::Stick { .. } => (false, Err(Stop::not_built("bko-backup stick", "BB10"))),
@@ -89,7 +91,11 @@ pub fn main(args: &[String]) -> u8 {
             false,
             Err(Stop::not_built("bko-backup stick repair", "BB10")),
         ),
-        Command::Check { .. } => (false, Err(Stop::not_built("bko-backup check", "BB6"))),
+        Command::Check { full, repair } => {
+            let mut rep = run::report::Report::default();
+            let done = run::check_this_machine(full, repair, &mut rep);
+            (false, done)
+        }
     };
     match done {
         Ok(()) => 0,
@@ -113,7 +119,7 @@ mod tests {
 
     #[test]
     fn unbuilt_commands_fail() {
-        for line in ["setup", "status", "stick", "stick repair", "check --full"] {
+        for line in ["setup", "status", "stick", "stick repair"] {
             assert_eq!(main(&args(line)), 1, "{line}");
         }
     }
@@ -149,5 +155,7 @@ mod tests {
             return;
         }
         assert_eq!(main(&args("run --dry-run")), 3);
+        assert_eq!(main(&args("run --json")), 3);
+        assert_eq!(main(&args("check --repair")), 3);
     }
 }

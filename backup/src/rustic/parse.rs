@@ -451,6 +451,28 @@ fn named_pack(line: &str) -> Option<String> {
     None
 }
 
+/// Whether a backup's `[WARN]` line (W, its level taken off) is about its
+/// parent snapshot, not about the system's files: `rustic_core`'s archiver
+/// (archiver/parent.rs) gives these when the index lacks blobs the parent
+/// used (a damaged pack taken out, open question 19) and reads the file
+/// again whole, or when a parent tree can't be loaded and reads that
+/// folder without a parent.  Nothing is left out of the snapshot, but
+/// rustic-bko 0.12.0+backotter.10 counts each as incomplete, so the backup
+/// exits 3 under strict exit.
+pub fn is_parent_warning(w: &str) -> bool {
+    (w.starts_with("missing blobs in index for unchanged file ")
+        && w.ends_with("; re-reading file"))
+        || w.starts_with("ignoring error when loading parent tree ")
+}
+
+/// Whether a backup that saved its snapshot is partial (Run step 9): it
+/// exited 3 (EXIT3), and not only for its parent: UNREADABLE warnings
+/// other than the PARENT ones, or source errors (`summary.error_count`).
+/// An exit 3 with no warning at all is partial: nothing says it isn't.
+pub fn partial(exit3: bool, unreadable: usize, parent: usize, error_count: u64) -> bool {
+    exit3 && (unreadable > 0 || error_count > 0 || parent == 0)
+}
+
 /// Whether `backup --help` (HELP) offers `--add-file`, which every
 /// backup needs to carry its own layout (decision 3; bko-stick-backup's
 /// check).
@@ -913,5 +935,28 @@ mod tests {
         assert_eq!(last_word(&[]), "");
         assert!(has_add_file("      --add-file <PATH=FILE>\n"));
         assert!(!has_add_file("      --as-path <PATH>\n"));
+    }
+
+    /// After a damaged pack is taken out, the next backup's parent
+    /// warnings make rustic-bko exit 3 with nothing left out: not partial.
+    #[test]
+    fn parent_warnings_are_not_partial() {
+        assert!(is_parent_warning(
+            "missing blobs in index for unchanged file /run/bko-backup/tree/etc/a b; re-reading file"
+        ));
+        assert!(is_parent_warning(
+            "ignoring error when loading parent tree 1234abcd: blob not found"
+        ));
+        assert!(!is_parent_warning(
+            "- error: archival /etc/shadow: Permission denied (os error 13)"
+        ));
+        assert!(!is_parent_warning(
+            "missing blobs in index for unchanged file /x"
+        ));
+        assert!(!partial(false, 3, 0, 1));
+        assert!(!partial(true, 0, 2, 0));
+        assert!(partial(true, 1, 2, 0));
+        assert!(partial(true, 0, 2, 1));
+        assert!(partial(true, 0, 0, 0));
     }
 }

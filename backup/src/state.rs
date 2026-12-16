@@ -33,6 +33,14 @@ pub const REST_URL: &str = "rest-url";
 pub const SEQUENCE: &str = "sequence";
 pub const LAYOUTS_SINCE: &str = "layouts-since";
 pub const STICKS: &str = "sticks.json";
+/// While the repository is marked damaged (Run step 13): `{"repository_id",
+/// "packs": [whole IDs], "found"}`; runs exit 6 until `check --repair`.
+pub const DAMAGED: &str = "damaged";
+/// While a whole read of the repository is owed (Run step 14, 2).
+pub const READ_ALL: &str = "read-all";
+/// The packs a prune or a repair wrote, one whole ID a line, while their
+/// read in full is owed (Run step 14, 5).
+pub const READ_PACKS: &str = "read-packs";
 
 pub const STICKS_FORMAT: &str = "bko-backup-sticks";
 
@@ -449,6 +457,32 @@ pub fn write_sticks(dir: &Path, sticks: &[StickWrite]) -> Result<(), String> {
         .set("sticks", list)
         .build();
     write_file(dir, STICKS, v.pretty().as_bytes())
+}
+
+/// NAME in DIR, a file of the tool's own (as `read_own` reads it), as
+/// text; None when it isn't there.
+///
+/// # Errors
+///
+/// It is there but isn't such a file, or is over 64 MiB.
+pub fn read_state_file(dir: &Path, name: &str) -> Result<Option<String>, String> {
+    read_own(dir, name, 64 << 20)
+}
+
+/// Removes NAME from DIR, then syncs DIR; nothing when it isn't there.
+///
+/// # Errors
+///
+/// It is there and couldn't be removed.
+pub fn remove_file(dir: &Path, name: &str) -> Result<(), String> {
+    let p = dir.join(name);
+    match std::fs::remove_file(&p) {
+        Ok(()) => std::fs::File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| format!("{}: {e}", dir.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("can't remove {}: {e}", p.display())),
+    }
 }
 
 #[cfg(test)]

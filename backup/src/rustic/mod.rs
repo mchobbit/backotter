@@ -199,14 +199,28 @@ impl Failed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Saved {
     pub snapshot: Snapshot,
-    /// rustic-bko exited 3: files, directories or metadata it couldn't
-    /// read were left out (Run step 9: listed, the run partial).
+    /// rustic-bko exited 3 for files, directories or metadata it couldn't
+    /// read, left out (Run step 9: listed, the run partial).  Not when
+    /// every warning it gave was about its parent (`parse::is_parent_
+    /// warning`: blobs a damaged pack took out of the index, the file read
+    /// again whole), which rustic-bko 0.12.0+backotter.10 counts as
+    /// incomplete too though nothing is missing.
     pub partial: bool,
-    /// Its `[WARN]` lines: what it couldn't read (bko-stick-backup's
-    /// `unreadable_list` reads these), the first `parse::MAX_LISTED`.
+    /// Its `[WARN]` lines but the parent's: what it couldn't read
+    /// (bko-stick-backup's `unreadable_list` reads these), the first
+    /// `parse::MAX_LISTED`.
     pub warnings: Vec<String>,
-    /// `[WARN]` lines counted but not listed.
+    /// Such `[WARN]` lines counted but not listed.
     pub warnings_left_out: usize,
+    /// `[WARN]` lines about the parent (counted, each in the log).
+    pub parent_warnings: usize,
+}
+
+impl Saved {
+    /// How many entries it said it couldn't read (`partial:N`).
+    pub fn unreadable(&self) -> usize {
+        self.warnings.len() + self.warnings_left_out
+    }
 }
 
 /// A check's result.
@@ -554,16 +568,19 @@ impl Rustic {
     pub fn backup(&self, b: &Backup) -> Result<Saved, Failed> {
         let mut warnings = Vec::new();
         let mut warnings_left_out = 0;
+        let mut parent_warnings = 0;
         let ran = self.run_with("backup", b.args(), false, 4 * MIB, None, &mut |l| {
             if let Some(w) = l.strip_prefix("[WARN] ") {
-                if warnings.len() < parse::MAX_LISTED {
+                if parse::is_parent_warning(w) {
+                    parent_warnings += 1;
+                } else if warnings.len() < parse::MAX_LISTED {
                     warnings.push(w.to_string());
                 } else {
                     warnings_left_out += 1;
                 }
             }
         })?;
-        let partial = match ran.end {
+        let exit3 = match ran.end {
             End::Exit(0) => false,
             End::Exit(3) => true,
             _ => return Err(Failed::of("backup", &ran)),
@@ -576,11 +593,18 @@ impl Rustic {
                 said: e,
                 ..Failed::of("backup", &ran)
             })?;
+        let partial = parse::partial(
+            exit3,
+            warnings.len() + warnings_left_out,
+            parent_warnings,
+            snapshot.error_count,
+        );
         Ok(Saved {
             snapshot,
             partial,
             warnings,
             warnings_left_out,
+            parent_warnings,
         })
     }
 

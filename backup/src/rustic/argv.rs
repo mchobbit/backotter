@@ -268,7 +268,7 @@ fn ids_ok(ids: &[String]) -> Result<(), String> {
 }
 
 /// How much of the data a check reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadData {
     /// The index and trees only (`check`).
     None,
@@ -277,6 +277,12 @@ pub enum ReadData {
     All,
     /// Pack IDs equal to N mod M (`--read-data-subset N/M`).
     Subset { n: u32, m: u32 },
+    /// Run step 11's read (open question 4, rustic-bko 0.12.0+backotter.9
+    /// or later): in full the packs the snapshot adds over PARENT (`--read-
+    /// data-new --read-data-parent=PARENT`, a whole ID: the group's newest
+    /// checked snapshot), and of its other packs those `--read-data-subset
+    /// N/M` chooses.
+    New { parent: String, n: u32, m: u32 },
 }
 
 /// `check [--read-data[-subset N/M]] [ID]...`: IDS empty checks every
@@ -296,6 +302,21 @@ pub fn check(ids: &[String], read: ReadData) -> Result<Vec<String>, String> {
                 return Err(format!("--read-data-subset {n}/{m}: N from 1 to M"));
             }
             a.push("--read-data".into());
+            a.push(format!("--read-data-subset={n}/{m}"));
+        }
+        ReadData::New { parent, n, m } => {
+            if m == 0 || n == 0 || n > m {
+                return Err(format!("--read-data-subset {n}/{m}: N from 1 to M"));
+            }
+            if !is_id(&parent) {
+                return Err(format!("--read-data-parent {parent:?}: not a whole ID"));
+            }
+            if ids.is_empty() {
+                return Err("--read-data-new with no snapshot ID".into());
+            }
+            a.push("--read-data".into());
+            a.push("--read-data-new".into());
+            a.push(format!("--read-data-parent={parent}"));
             a.push(format!("--read-data-subset={n}/{m}"));
         }
     }
@@ -592,6 +613,25 @@ mod tests {
         );
         assert!(check(&id, ReadData::Subset { n: 0, m: 7 }).is_err());
         assert!(check(&id, ReadData::Subset { n: 8, m: 7 }).is_err());
+        let new = |parent: &str, n| ReadData::New {
+            parent: parent.into(),
+            n,
+            m: 7,
+        };
+        assert_eq!(
+            check(&id, new(A, 3)).unwrap(),
+            [
+                "check",
+                "--read-data",
+                "--read-data-new",
+                &format!("--read-data-parent={A}"),
+                "--read-data-subset=3/7",
+                A
+            ]
+        );
+        assert!(check(&id, new("latest", 3)).is_err());
+        assert!(check(&id, new(A, 0)).is_err());
+        assert!(check(&[], new(A, 3)).is_err());
         assert!(check(&["latest".into()], ReadData::All).is_err());
         assert_eq!(
             check_packs(&id, Path::new("/var/lib/backotter/read-packs")).unwrap(),

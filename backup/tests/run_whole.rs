@@ -1,0 +1,498 @@
+//! BB6's whole run (docs/design/bko-backup.md, "Run sequence"): the run
+//! sequence and `check` over a test `Host` (a corpus dump, a tree in a
+//! temporary folder, a local store) with the real rustic-bko and bko-holt,
+//! named by `BKO_BACKUP_TEST_RUSTIC` and `BKO_BACKUP_TEST_HOLT`; without
+//! them the test says so and passes.  No root needed (as root, the
+//! partial case is skipped: root reads every file).
+//!
+//! In order: a dry run (nothing written); a run that passes (checked,
+//! system.json and a LUKS2 header in the snapshot and read back by
+//! bko-holt, the store's files, the logs, the state's sequence); the busy
+//! system and the absent drive (exit 4); a second run (its read the new
+//! packs); a partial run (exit 5, `partial:N`); damage found by `check
+//! --full` (exit 6, the mark), the next run stopped by it (6), `check
+//! --repair` (the pack moved out, the snapshots that lost blobs tagged
+//! bko-damaged), then a run that passes (the parent's missing blobs read
+//! again: not partial); another machine's repository (exit 3); config the
+//! later build steps make (hooks: refused loudly).
+
+#![allow(
+    clippy::too_many_lines,
+    clippy::many_single_char_names,
+    reason = "one run after another, as a machine makes them"
+)]
+
+use bko_backup::exit::{Exit, Stop};
+use bko_backup::installid::InstallId;
+use bko_backup::run::report::Report;
+use bko_backup::run::{self, Host, Options, Paths, Start, check};
+use bko_backup::rustic::{Cache, Repo, Rustic};
+use bko_backup::store::{Machine, Store};
+use bko_backup::tree::{Plan, Setup};
+use bko_holt::json::Value;
+use bko_holt::testutil::TempDir;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+const PW: &str = "correct horse battery";
+const UUID: &str = "1b2c3d4e-0000-4000-8000-000000000001";
+const ID_A: &str = "0f1e2d3c-4b5a-4987-8a1b-2c3d4e5f6a7b";
+const ID_B: &str = "1f1e2d3c-4b5a-4987-8a1b-2c3d4e5f6a7b";
+
+fn tool(var: &str) -> Option<PathBuf> {
+    let p = std::env::var_os(var).map(PathBuf::from);
+    if p.is_none() {
+        eprintln!("{var} is not set: the whole run isn't tested");
+    }
+    p
+}
+
+fn write(p: &Path, bytes: &[u8]) {
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(p, bytes).unwrap();
+}
+
+fn private_dir(p: &Path) {
+    std::fs::create_dir_all(p).unwrap();
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn private(p: &Path, bytes: &[u8]) {
+    write(p, bytes);
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+struct Test {
+    paths: Paths,
+    drive: PathBuf,
+    /// The repository every run is given (as `Machine::pin` would).
+    repo: PathBuf,
+    plugged: bool,
+    busy: Vec<String>,
+    layout: String,
+    header: Vec<u8>,
+    tree: PathBuf,
+}
+
+impl Host for Test {
+    fn paths(&self) -> &Paths {
+        &self.paths
+    }
+
+    fn start(&mut self, _how: Start, _say: &mut dyn FnMut(&str)) -> Result<(), Stop> {
+        Ok(())
+    }
+
+    fn stop_flag(&self) -> Option<&'static std::sync::atomic::AtomicBool> {
+        None
+    }
+
+    fn now(&self) -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap())
+    }
+
+    fn mount_target(
+        &mut self,
+        uuid: &str,
+        _dry: bool,
+        _say: &mut dyn FnMut(&str),
+    ) -> Result<Option<PathBuf>, Stop> {
+        assert_eq!(uuid, UUID);
+        Ok(self.plugged.then(|| self.drive.clone()))
+    }
+
+    fn pin(&mut self, _m: &Machine) -> Result<PathBuf, String> {
+        Ok(self.repo.clone())
+    }
+
+    fn busy(&mut self) -> Vec<String> {
+        self.busy.clone()
+    }
+
+    fn hold_awake(&mut self, _say: &mut dyn FnMut(&str)) {}
+
+    fn dump(&mut self, req: &bko_holt::DumpRequest) -> Result<String, bko_holt::DumpError> {
+        // As dump --keep-luks-header=all: one header kept in the run's
+        // folder, named in storage.luks_headers.
+        let dir = PathBuf::from(req.luks.dir.clone().unwrap());
+        std::fs::write(dir.join("luks-vdb1.img"), &self.header).unwrap();
+        let mut v = bko_holt::json::parse(&self.layout).unwrap();
+        let entry = bko_holt::json::parse(&format!(
+            r#"{{"device": "/dev/vdb1", "file": "luks-vdb1.img", "bytes": {}, "sha256": "{}"}}"#,
+            self.header.len(),
+            bko_holt::bytes::sha256_hex(&self.header)
+        ))
+        .unwrap();
+        if let Value::Obj(top) = &mut v {
+            if let Some((_, Value::Obj(storage))) = top.iter_mut().find(|(k, _)| k == "storage") {
+                storage.retain(|(k, _)| k != "luks_headers");
+                storage.push(("luks_headers".into(), Value::Arr(vec![entry])));
+            }
+        }
+        Ok(v.compact())
+    }
+
+    fn special(&self) -> bko_backup::special::Live {
+        bko_backup::special::Live::default()
+    }
+
+    fn others(&mut self, _layout: &Value, _setup: &Setup<'_>) -> Result<Vec<String>, Stop> {
+        Ok(Vec::new())
+    }
+
+    fn root_meta(&self) -> Result<Value, String> {
+        bko_backup::rootmeta::root_meta(&self.tree)
+    }
+
+    fn build_tree(&mut self, _plan: &Plan, _say: &mut dyn FnMut(&str)) -> Result<PathBuf, Stop> {
+        Ok(self.tree.clone())
+    }
+
+    fn release_tree(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+fn run(t: &mut Test, dry: bool) -> (Result<usize, Stop>, Report) {
+    let mut rep = Report::default();
+    let done = run::run(
+        t,
+        &Options {
+            dry_run: dry,
+            no_stick: false,
+        },
+        &mut rep,
+    );
+    eprintln!(
+        "== run: {:?}",
+        done.as_ref().map_err(|s| (s.exit, s.code, &s.text))
+    );
+    (done, rep)
+}
+
+fn check(t: &mut Test, full: bool, repair: bool) -> Result<(), Stop> {
+    let mut rep = Report::default();
+    let done = check::check(t, full, repair, &mut rep);
+    eprintln!(
+        "== check full={full} repair={repair}: {:?}",
+        done.as_ref().map_err(|s| (s.exit, s.code, &s.text))
+    );
+    done
+}
+
+fn code(d: &Result<usize, Stop>) -> Exit {
+    run::decide::exit_of(d)
+}
+
+fn rustic(t: &Test) -> Rustic {
+    Rustic::new(
+        t.paths.rustic(),
+        &t.paths.work.join("t"),
+        t.paths.state.join("password"),
+        Repo::local(&t.repo).unwrap(),
+        Cache::None,
+    )
+    .unwrap()
+}
+
+fn config(repo_id: &str, extra: &str) -> String {
+    format!(
+        r#"{{"format": "bko-backup-config", "schema": 1,
+            "target": {{"kind": "local", "uuid": "{UUID}"}},
+            "repository_id": "{repo_id}", "disks": ["QM00001"],
+            "excludes": ["/srv/skip"]{extra}}}"#
+    )
+}
+
+/// Flips bytes in the middle of P.
+fn damage(p: &Path) {
+    let mut b = std::fs::read(p).unwrap();
+    let mid = b.len() / 2;
+    for x in &mut b[mid..mid + 16] {
+        *x ^= 0x55;
+    }
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(p, b).unwrap();
+}
+
+fn biggest(dir: &Path) -> PathBuf {
+    let mut best: Option<(u64, PathBuf)> = None;
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let e = e.unwrap();
+            let m = e.metadata().unwrap();
+            if m.is_dir() {
+                todo.push(e.path());
+            } else if best.as_ref().is_none_or(|(n, _)| m.len() > *n) {
+                best = Some((m.len(), e.path()));
+            }
+        }
+    }
+    best.unwrap().1
+}
+
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x.to_le_bytes()[3]
+        })
+        .collect()
+}
+
+#[test]
+fn whole_runs() {
+    let (Some(rustic_bko), Some(holt)) =
+        (tool("BKO_BACKUP_TEST_RUSTIC"), tool("BKO_BACKUP_TEST_HOLT"))
+    else {
+        return;
+    };
+    let tmp = TempDir::new("bkob-bb6");
+    let tp = tmp.path();
+    let paths = Paths {
+        state: tp.join("state"),
+        logs: tp.join("logs"),
+        bundle: tp.join("bundle"),
+        cache: tp.join("cache/rustic"),
+        work: tp.join("run/work"),
+        pin: tp.join("run/machine"),
+    };
+    private_dir(&tp.join("run"));
+    // The bundle, with its sums.
+    std::fs::create_dir_all(&paths.bundle).unwrap();
+    let mut sums = String::new();
+    for (from, name) in [
+        (&rustic_bko, run::bundle::RUSTIC),
+        (&holt, run::bundle::HOLT),
+    ] {
+        let to = paths.bundle.join(name);
+        std::fs::copy(from, &to).unwrap();
+        let b = std::fs::read(&to).unwrap();
+        sums = format!(
+            "{sums}{}  linux-amd64/{name}\n",
+            bko_holt::bytes::sha256_hex(&b)
+        );
+    }
+    write(&paths.bundle.join(run::bundle::SUMS), sums.as_bytes());
+
+    // The drive, its store and the machine's repository (setup: BB7).
+    let drive = tp.join("drive");
+    std::fs::create_dir_all(&drive).unwrap();
+    let id_a = InstallId::parse(ID_A).unwrap();
+    let store = Store::open(&drive, "2026-12-16T00:00:00Z").unwrap();
+    let m = store.machine(&id_a).unwrap();
+    let repo = m.path().join("repo");
+    private_dir(&paths.state);
+    private(&paths.state.join("password"), PW.as_bytes());
+    private(
+        &paths.state.join("install-id"),
+        format!("{ID_A}\n").as_bytes(),
+    );
+    let layout = std::fs::read_to_string(format!(
+        "{}/../holt/tests/corpus/debian13-4kn/src.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let mut t = Test {
+        paths: paths.clone(),
+        drive: drive.clone(),
+        repo: repo.clone(),
+        plugged: true,
+        busy: Vec::new(),
+        layout,
+        header: {
+            let mut h = b"LUKS\xba\xbe\x00\x02".to_vec();
+            h.extend(noise(7, 16384 - 8));
+            h
+        },
+        tree: tp.join("tree"),
+    };
+    private_dir(&paths.work);
+    let r = rustic(&t);
+    let cfg = r.init().unwrap();
+    private(
+        &paths.state.join("config.json"),
+        config(&cfg.id, "").as_bytes(),
+    );
+
+    // The tree.
+    let tree = t.tree.clone();
+    write(&tree.join("etc/hostname"), b"debian13\n");
+    write(&tree.join("srv/data/a"), &noise(1, 300_000));
+    write(&tree.join("srv/skip/big"), &noise(2, 100_000));
+    write(&tree.join(".bko-backup-snap/1/x"), b"a snapshot's\n");
+
+    // A dry run: nothing written.
+    let (d, rep) = run(&mut t, true);
+    assert_eq!(code(&d), Exit::Checked, "{d:?}");
+    assert!(rep.dry_run && rep.id.is_none());
+    assert!(r.snapshots().unwrap().is_empty());
+    assert!(!paths.logs.exists() || std::fs::read_dir(&paths.logs).unwrap().next().is_none());
+
+    // The first run.
+    let (d, rep) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
+    let snaps = r.snapshots().unwrap();
+    assert_eq!(snaps.len(), 1);
+    let s = &snaps[0];
+    assert_eq!(Some(&s.id), rep.id.as_ref());
+    assert!(!s.tags.iter().any(|t| t == "bko-unchecked"), "{:?}", s.tags);
+    assert!(
+        s.tags.iter().any(|t| t == "excluded:/srv/skip"),
+        "{:?}",
+        s.tags
+    );
+    assert_eq!(s.hostname, "host-1");
+    match r
+        .dump(&s.id, "/.bko-holt/luks-headers/luks-vdb1.img", 1 << 20)
+        .unwrap()
+    {
+        bko_backup::rustic::Dumped::Bytes(b) => assert_eq!(b, t.header),
+        bko_backup::rustic::Dumped::NotInTree => panic!("no header in the snapshot"),
+    }
+    match r.dump(&s.id, "/srv/skip/big", 1 << 20).unwrap() {
+        bko_backup::rustic::Dumped::NotInTree => {}
+        bko_backup::rustic::Dumped::Bytes(_) => panic!("an excluded folder's contents backed up"),
+    }
+    assert_eq!(
+        std::fs::read_to_string(paths.state.join("sequence"))
+            .unwrap()
+            .trim(),
+        "1"
+    );
+    assert!(paths.state.join("layouts-since").exists());
+    assert!(m.path().join("backups.txt").exists());
+    assert!(m.path().join("README.txt").exists());
+    let log = rep.log.clone().unwrap();
+    let result = std::fs::read_to_string(log.join("result.json")).unwrap();
+    assert!(result.contains("\"exit\": 0"), "{result}");
+    assert!(
+        std::fs::read_to_string(log.join("run.log"))
+            .unwrap()
+            .contains("read back")
+    );
+    assert!(!paths.work.join("system.json").exists());
+    assert!(!paths.work.join("luks-headers").exists());
+    assert!(
+        rep.said.iter().any(|l| l.contains("BB11")),
+        "{:?}",
+        rep.said
+    );
+    assert!(
+        rep.said.iter().any(|l| l.contains("BB10")),
+        "{:?}",
+        rep.said
+    );
+
+    // Busy, and the drive away: deferred.
+    t.busy = vec!["dpkg holds /var/lib/dpkg/lock".into()];
+    let (d, _) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Deferred);
+    assert_eq!(d.unwrap_err().code, "busy");
+    t.busy.clear();
+    t.plugged = false;
+    let (d, _) = run(&mut t, false);
+    assert_eq!(d.unwrap_err().code, "target_absent");
+    t.plugged = true;
+
+    // A second run: new data, checked against the first.
+    write(&tree.join("srv/data/b"), &noise(3, 200_000));
+    let (d, rep) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
+    assert_eq!(
+        std::fs::read_to_string(paths.state.join("sequence"))
+            .unwrap()
+            .trim(),
+        "2"
+    );
+
+    // Partial: a file it can't read (not as root).
+    if bko_holt::sys::euid() != 0 {
+        let p = tree.join("srv/data/secret");
+        write(&p, b"no one reads this\n");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let (d, rep) = run(&mut t, false);
+        assert_eq!(code(&d), Exit::Partial, "{d:?} {:?}", rep.said);
+        assert_eq!(d.unwrap(), 1);
+        let s = r.snapshots().unwrap().pop().unwrap();
+        assert!(s.tags.iter().any(|t| t == "partial:1"), "{:?}", s.tags);
+        assert!(!s.tags.iter().any(|t| t == "bko-unchecked"), "{:?}", s.tags);
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    // Damage: a pack broken, found by check --full.
+    assert!(check(&mut t, false, false).is_ok());
+    let pack = biggest(&repo.join("data"));
+    damage(&pack);
+    let e = check(&mut t, true, false).unwrap_err();
+    assert_eq!((e.exit, e.code), (Exit::Damaged, "damaged"), "{e:?}");
+    assert!(paths.state.join("damaged").exists());
+    let (d, _) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Damaged);
+    // The way out.
+    check(&mut t, false, true).unwrap();
+    assert!(!paths.state.join("damaged").exists());
+    assert!(!pack.exists());
+    let pack_id = pack.file_name().unwrap().to_str().unwrap().to_string();
+    assert!(m.path().join("damaged-packs").join(&pack_id).exists());
+    let snaps = r.snapshots().unwrap();
+    assert!(
+        snaps
+            .iter()
+            .any(|s| s.tags.iter().any(|t| t == "bko-damaged")),
+        "{:?}",
+        snaps.iter().map(|s| &s.tags).collect::<Vec<_>>()
+    );
+    // The next run uploads the lost blobs again: checked, not partial.
+    let (d, rep) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
+    // rustic-bko warned of the parent's blobs missing from the index (its
+    // strict exit 3): read again whole, so not partial.
+    assert!(
+        rep.said.iter().any(|l| l.contains("read again whole")),
+        "{:?}",
+        rep.said
+    );
+    check(&mut t, false, false).unwrap();
+
+    // Another machine's repository: refused.
+    private(
+        &paths.state.join("install-id"),
+        format!("{ID_B}\n").as_bytes(),
+    );
+    let mb = store.machine(&InstallId::parse(ID_B).unwrap()).unwrap();
+    private_dir(&mb.path().join("repo"));
+    let (d, _) = run(&mut t, false);
+    let e = d.unwrap_err();
+    assert_eq!(
+        (e.exit, e.code),
+        (Exit::Refused, "another_machine"),
+        "{e:?}"
+    );
+    private(
+        &paths.state.join("install-id"),
+        format!("{ID_A}\n").as_bytes(),
+    );
+
+    // What later build steps make: refused loudly.
+    private(
+        &paths.state.join("config.json"),
+        config(
+            &cfg.id,
+            r#", "hooks": [{"name": "pg", "pre": ["/usr/bin/pg_dumpall"], "on_fail": "warn"}]"#,
+        )
+        .as_bytes(),
+    );
+    let (d, _) = run(&mut t, false);
+    let e = d.unwrap_err();
+    assert_eq!(e.exit, Exit::Failed);
+    assert!(e.text.contains("BB9"), "{e:?}");
+}

@@ -577,6 +577,66 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
     repository, README.txt.
 16. **Stick**, only after a pass (see "Stick update").
 
+*Built (BB6, backup/src/run/ (mod.rs the sequence over a `Host`,
+live.rs the machine's, decide.rs the decisions, owed.rs steps 11, 13
+and 14's state, check.rs `check` and `check --repair`, busy.rs,
+bundle.rs, report.rs the result); `bko-backup run [--dry-run] [--json]
+[--no-stick]`, `check [--full] [--repair]`; whole-run test
+tests/run_whole.rs with rustic-bko .10 and bko-holt, no root).*  Where
+this spec left it open, and what later steps fill in:
+- Not built, said or refused, never silent: hooks (5, 7: BB9) refuse a
+  config that has any (exit 1, "not built yet"), and
+  `/run/backotter/hooks-pending` stops a run (exit 1); snapshots and the
+  layout comparisons (6, 10: BB8): every file system is read live, said
+  in every result and in system.json's capture table (`live`, a hint's
+  or an unmounted dataset `quiescent`); forget and prune (14: BB11):
+  none run, said in every result; the stick (16: BB10): none written,
+  said unless `--no-stick`; a REST login (BB12): refused (exit 1);
+  open question 14's inconsistent tag: BB8.  Setup (BB7) records
+  whether recovery words exist: README.txt says none until then.
+- After `check --repair` takes a pack out, the next backup's parent
+  has files whose blobs the index lacks: rustic_core warns ("missing
+  blobs in index for unchanged file ...; re-reading file", "ignoring
+  error when loading parent tree ...") and counts them as incomplete,
+  so `RUSTIC_STRICT_EXIT` gives exit 3 though nothing is missing.  The
+  driver counts those warnings apart (`parse::is_parent_warning`): a
+  run is partial only when another warning, an `error_count`, or an
+  exit 3 with no parent warning says so.  No fork change.
+- A REST server that answers "no config" may mean no repository, a
+  refused login or a server error (rustic-bko can't tell them): exit
+  1, the message naming all three.  An unreachable target exits 4.
+- `check --repair` on a REST target with a failing pack refuses
+  (exit 1): taking a pack out needs a rustic-bko command that drops
+  named packs from the index and the server (a fork change, the
+  user's call).  On a local store the pack's file moves to the
+  machine's `damaged-packs/ID` (kept), then `repair index`, inside
+  step 14's items 1-6.  A whole read whose only errors are blobs the
+  index lacks (a repair stopped after its move) continues to item 5.
+- The damage mark is a state file `damaged` (its repository ID, packs,
+  when, by what); one for another repository is ignored.  `check`
+  marks too, never untags.
+- The target drive: found by `/dev/disk/by-uuid`, used where the
+  system mounted it (read-write, at its root), else mounted
+  `nosuid,nodev,noexec` at `/run/bko-backup/target` in the run's
+  namespace (a dry run: read-only, and no store file is written).
+  Absent: exit 4.
+- Busy (exit 4): dpkg, rpm, xbps and apk locks held (fcntl or flock,
+  through /proc/locks), pacman's lock file, zypper's pid, an `emerge`
+  process, an active updater unit (bs1-common's list).
+- Sleep: `systemd-inhibit` or `elogind-inhibit` blocks sleep, idle and
+  the lid switch while the run lives; neither there, it is said.
+- The read-back (11): the owed read first, then the run's own check
+  (`--read-data-new` against the newest checked snapshot of this host,
+  a seventh of the rest by weekday; the whole data with no such
+  snapshot), system.json and every kept header byte for byte, then
+  `bko-holt snapshot-layout` and `luks-headers` as a restore runs them.
+  Every LUKS2 volume of the dump must have its header kept (exit 1
+  otherwise).
+- Open question 11 reads older snapshots' system.json only when the
+  newest one's DMI UUID differs from this machine's.
+- The bundle's SHA256SUMS (`/usr/local/lib/backotter`) is checked each
+  run; a mismatch stops it (exit 1).
+
 ## Consistency model
 
 Per file system the run records one of:

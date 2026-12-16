@@ -2143,8 +2143,42 @@ impl One<'_> {
                         least
                     };
                     let rem = blocks % ag;
+                    let mut ag = ag;
                     if blocks > ag && rem != 0 && rem < least {
-                        blocks -= rem;
+                        // That leaves one group, which mkfs.xfs refuses
+                        // ("at least 2 superblocks") unless it runs under
+                        // fstests' variables (`mkfs_xfs`: a filesystem under
+                        // 300 MiB or an internal log under 64 MiB).  Where
+                        // it doesn't, the whole size is kept as two groups
+                        // of about half each (a whole number of stripe
+                        // units), the last still holding the log; where it
+                        // does, the one group is made as before.
+                        let bytes = |k: &str| u(c, k).map(|n| n * bs);
+                        let internal = c.get("log_internal").and_then(Value::as_bool) != Some(false);
+                        let env = (blocks - rem) * bs < crate::load::commands::XFS_FS_MIN
+                            || (internal
+                                && bytes("log_blocks")
+                                    .is_some_and(|l| l < crate::load::commands::XFS_LOG_MIN));
+                        let su = u(c, "stripe_unit").filter(|&s| s > 0).unwrap_or(1);
+                        let half = blocks.div_ceil(2).div_ceil(su) * su;
+                        let min = (XFS_AG_MIN_BYTES / bs).max(1);
+                        if blocks - rem == ag
+                            && !env
+                            && half >= min
+                            && half < blocks
+                            && blocks - half >= least
+                        {
+                            self.notes.push(format!(
+                                "{dev}: the XFS's allocation groups are made {} each (the source's are {}), so that its {} is two groups: one alone mkfs.xfs refuses",
+                                human(half * bs),
+                                human(ag * bs),
+                                human(blocks * bs)
+                            ));
+                            ag = half;
+                            self.put(c, at, "ag_blocks", ag);
+                        } else {
+                            blocks -= rem;
+                        }
                     }
                     self.put(c, at, "ag_count", blocks.div_ceil(ag));
                 }
@@ -4776,6 +4810,74 @@ mod tests {
         // 40 MiB of it holds the log and its own headers.
         let (out, _) = fitted(&v, (total - 4056 * M) * 512, 50);
         assert_eq!((blocks(&out), groups(&out)), (ag + 10240, 2));
+    }
+
+    /// mut-5's fix: an XFS whose stub would leave it one group, which
+    /// mkfs.xfs makes only under fstests' variables (a log under 64 MiB, as
+    /// above), keeps its whole size as two groups of half each instead.
+    /// Every other size is fitted as before.
+    #[test]
+    fn a_one_group_xfs_with_a_full_log_is_two_half_groups() {
+        let ag = 4 * GIB / 4096;
+        let root = 16 * G;
+        let total = 2048 + root + 34;
+        let src = |su: u64| {
+            D::gpt(total)
+                .part(
+                    1,
+                    2048,
+                    root,
+                    &xfs(4 * ag, ag)
+                        .replace(r#""log_blocks": 2560"#, r#""log_blocks": 16384"#)
+                        .replace(
+                            r#""features""#,
+                            &format!(r#""stripe_unit": {su}, "stripe_width": {}, "features""#, su * 2),
+                        ),
+                    "",
+                )
+                .mount("vda1", 16 * GIB, GIB)
+                .build()
+        };
+        let c = |out: &Value, k: &str| {
+            at(
+                out,
+                &["storage", "disks", "0", "partitions", "0", "content", k],
+            )
+        };
+        // One group and 40 MiB: short of the 16 MiB minimum plus the 64 MiB
+        // log, so that stub would go (mut-5's x5).
+        let (out, f) = fitted(&src(0), (total - (root - 4 * G - 40 * M)) * 512, 90);
+        let blocks = c(&out, "blocks");
+        assert!(blocks > ag && blocks < ag + 80 * M / 8, "{blocks}");
+        assert_eq!(
+            (c(&out, "ag_blocks"), c(&out, "ag_count")),
+            (blocks.div_ceil(2), 2)
+        );
+        assert!(
+            f.disks[0].notes.iter().any(|n| n.contains("allocation groups are made")),
+            "{:?}",
+            f.disks[0].notes
+        );
+        let cmd = crate::load::commands::mkfs_xfs("/dev/vdb1", out.at(&["storage", "disks", "0", "partitions", "0", "content"]).unwrap(), None).join(" ");
+        assert!(
+            cmd.starts_with("mkfs.xfs ")
+                && cmd.contains(&format!(
+                    "-d size={},agsize={}",
+                    blocks * 4096,
+                    blocks.div_ceil(2) * 4096
+                )),
+            "{cmd}"
+        );
+        // With a stripe unit, the group is a whole number of them.
+        let (out, _) = fitted(&src(64), (total - (root - 4 * G - 40 * M)) * 512, 90);
+        let (b, a) = (c(&out, "blocks"), c(&out, "ag_blocks"));
+        assert!(a % 64 == 0 && a >= b.div_ceil(2) && a < b, "{a} {b}");
+        assert_eq!(c(&out, "ag_count"), 2);
+        // Control (x5c): one group and 400 MiB is two groups of the source's
+        // size, as before.
+        let (out, f) = fitted(&src(0), (total - (root - 4 * G - 400 * M)) * 512, 90);
+        assert_eq!((c(&out, "ag_blocks"), c(&out, "ag_count")), (ag, 2));
+        assert!(!f.disks[0].notes.iter().any(|n| n.contains("allocation groups are made")));
     }
 
     #[test]

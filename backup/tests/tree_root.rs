@@ -269,6 +269,36 @@ mod linux {
             "nothing mounted there: failed",
             refused(gone, "tree") == Exit::Failed,
         );
+        let over_files = Plan {
+            entries: vec![
+                live("/", &root, "rootsrc"),
+                Entry {
+                    path: "/opt".into(),
+                    fstype: "tmpfs".into(),
+                    source: "hintsrc".into(),
+                    device: None,
+                    subvol: None,
+                    origin: Origin::Hint(hint.clone()),
+                },
+            ],
+            said: Vec::new(),
+        };
+        check(
+            "a hint over the files above: refused",
+            refused(over_files, "tree_hidden") == Exit::Refused,
+        );
+        let live_over = Plan {
+            entries: vec![live("/", &root, "rootsrc"), live("/opt", &home, "homesrc")],
+            said: Vec::new(),
+        };
+        let mut said = Vec::new();
+        let mut t = Tree::build(&live_over, &opts(), &mut |s| said.push(s.to_string())).unwrap();
+        check(
+            "a live mount over files: built, the files said",
+            said.iter()
+                .any(|s| s.starts_with("tree: /opt: 1 entry the file system above has")),
+        );
+        t.release();
         let bad_hint = Plan {
             entries: vec![
                 live("/", &root, "rootsrc"),

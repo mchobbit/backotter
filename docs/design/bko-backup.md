@@ -969,17 +969,41 @@ tests/tree_root.rs).*  Where this spec left it open:
   needs a dump and load change (holt, the user's call).  The dump's own
   hints (an inactive ZFS boot environment's) are read as before; a
   `canmount=on` dataset nothing mounts, its key loaded, is mounted
-  read-only for the run and said.
+  read-only for the run and said.  While that mount lasts the system
+  can't mount the dataset read-write (one superblock per dataset: EBUSY),
+  so BB8 reads it from its snapshot (`DS@bko-backup-<stamp>`) instead, as
+  this spec says.
+- A `mountpoint=legacy` dataset nothing mounts (fstab's `noauto` or
+  `nofail`, a stopped unit, Docker's zfs driver's layers) is said, not in
+  the backup (grouped, five named), not refused: refusing it would refuse
+  every machine with Docker on ZFS (the user's call).
 - Coverage counts every device the dump probed as a file system (not
   bs1-common's list of types), through every stack; a file system another
-  device of which is covered (a multi-device btrfs) is covered; setup's
-  left-out list is honoured on the recorded disks too (by UUID, or a
-  dataset and those under it), said in the result.
+  device of which is covered is covered only for a multi-device btrfs or
+  bcachefs, each device its own (a copy with the same UUID, a mirrored
+  ESP or a cloned ext4, isn't); a mounted file system every mount of which
+  is under another file system's at the same path is refused; a LUKS
+  container, md member or LVM physical volume nothing is open on is
+  refused (its file systems were never probed); a btrfs subvolume no mount
+  reaches is refused (`uncovered_subvol`), except one holding subvolumes
+  that are reached (openSUSE's `@`), Timeshift's snapshots (load doesn't
+  make them) and `/.bko-backup-snap`.  Setup's left-out list is honoured
+  on the recorded disks too (by UUID, or a dataset and those under it):
+  a mounted one is taken out of the tree, every one said in the result.
 - Other disks: USB and SD disks count as removable; a disk fstab names
-  without `nofail` (or `noauto`) is internal whatever sysfs says.
+  without `nofail` (or `noauto`) is internal whatever sysfs says; a mounted
+  file system on a removable disk is said, not in the backup.
 - Automounts are walked into before the namespace is entered (a private
-  namespace never sees a mount an automount makes later); Solus's ESP is
-  mounted by `clr-boot-manager mount-boot` inside it.
+  namespace never sees a mount an automount makes later): `/boot`, `/efi`,
+  `/boot/efi` and fstab's `x-systemd.automount` entries of local disk
+  types (never network ones or `_netdev`), each by a child stopped after
+  120 s.  Solus's ESP is mounted by `clr-boot-manager mount-boot` inside
+  the namespace, then remounted read-only (a FAT mounted read-write is
+  marked dirty on disk while it is).
+- A mount point that is there and isn't empty: for a hint's source or a
+  dataset nothing mounts (whose directory the running system shows) it is
+  refused (`tree_hidden`); for a live source (whose mount hides them on the
+  running system too) the entries are said.
 - A source whose mount point the tree hasn't (`/run/bko-be/NAME` under
   the root file system's empty `/run`) gets the deepest existing
   directory staged: it must be empty on its source (else refused), a
@@ -995,7 +1019,14 @@ tests/tree_root.rs).*  Where this spec left it open:
 - The sweep's names: ZFS `@bko-backup-<stamp>`, LVs `bko-backup-<stamp>`
   tagged `bko-backup` with an origin, btrfs
   `/.bko-backup-snap/<stamp>/<subvolid>` subvolumes; `<stamp>` a run's
-  log stamp (`YYYYMMDD-HHMMSS[-N]`); BB8 makes them with `sweep::snap_name`.
+  log stamp (`YYYYMMDD-HHMMSS[-N]`); BB8 makes them with `sweep::snap_name`,
+  and makes `/.bko-backup-snap` and each `<stamp>` root's, not writable by
+  group or others: the sweep leaves any other alone, walks them by held
+  descriptors and deletes each subvolume by its name in its held folder
+  (`BTRFS_IOC_SNAP_DESTROY`).  It also removes what a killed `bko-holt
+  ro-mount` left (a hint's timeout, the run killed): a device-mapper
+  snapshot `bko-holt-<pid>-<tag>` whose bko-holt is gone and that nothing
+  has open, a loop device on its `/run/bko-holt/...cow`, the file.
 
 ## Testing
 

@@ -9,13 +9,24 @@
 //! - btrfs: `/.bko-backup-snap/<stamp>/<subvolid>` at a file system's top
 //!   level (subvolid 5, mounted read-only in the namespace for the sweep,
 //!   writable only where there is something to sweep), each a
-//!   subvolume (`btrfs subvolume delete`), then the empty folders.
+//!   subvolume, then the empty folders.  `/.bko-backup-snap` and each
+//!   `<stamp>` must be root's, not writable by group or others (BB8 makes
+//!   them so), and no link: nobody else can change them while they are
+//!   walked.  They are walked by held descriptors, and each subvolume is
+//!   deleted by its name in its held folder (`BTRFS_IOC_SNAP_DESTROY`),
+//!   never by a path a link could lead elsewhere.
+//! - A hint's throwaway snapshot: `bko-holt ro-mount` makes a
+//!   device-mapper snapshot `bko-holt-<pid>-<tag>` over a loop device on
+//!   `/run/bko-holt/bko-holt-<pid>-<tag>.cow`, and lets the kernel remove
+//!   it (deferred remove) once its mount is made; a bko-holt killed in
+//!   between (the hint's timeout, the run killed) leaves it on the system,
+//!   holding its origin open.  One whose bko-holt is gone, that nothing
+//!   has open and whose table is a snapshot's is removed (`dmsetup
+//!   remove`), then a loop device on such a file, then the file.
 //!
 //! `<stamp>` is a run's (`store::log_stamp`, `YYYYMMDD-HHMMSS`, maybe
 //! `-N`); a name that isn't exactly so is never touched, so nothing the
-//! user made is.  The mounts `bko-holt ro-mount` makes for a hint go with
-//! the namespace, and their device-mapper snapshots are removed by the
-//! kernel when the last user goes (deferred remove): nothing to sweep.
+//! user made is.
 
 use crate::store::is_log_name;
 
@@ -75,6 +86,69 @@ pub fn lv_leftovers(out: &str) -> Vec<String> {
         .collect()
 }
 
+/// The pid in a name `bko-holt-<pid>-<tag>` (a device-mapper device's,
+/// or with `.cow`, a file's), when it is one.
+pub fn holt_pid(name: &str) -> Option<u32> {
+    let (pid, tag) = name.strip_prefix("bko-holt-")?.split_once('-')?;
+    (!pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && !tag.is_empty())
+        .then(|| pid.parse().ok())
+        .flatten()
+}
+
+/// `dmsetup info`'s arguments for `stale_dm`.
+pub const DM_INFO_ARGS: &[&str] = &[
+    "info",
+    "-c",
+    "--noheadings",
+    "--separator",
+    "|",
+    "-o",
+    "name,open",
+];
+
+/// The devices in `dmsetup info DM_INFO_ARGS`'s OUT that a killed
+/// `bko-holt ro-mount` left: named `bko-holt-<pid>-<tag>`, open nowhere,
+/// their pid not ALIVE.
+pub fn stale_dm(out: &str, alive: &dyn Fn(u32) -> bool) -> Vec<String> {
+    out.lines()
+        .filter_map(|l| {
+            let (name, open) = l.trim().split_once('|')?;
+            let pid = holt_pid(name)?;
+            (open.trim() == "0" && !alive(pid)).then(|| name.to_string())
+        })
+        .collect()
+}
+
+/// Whether `dmsetup table`'s OUT is one snapshot target's.
+pub fn is_snapshot_table(out: &str) -> bool {
+    let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
+    matches!(lines.as_slice(), [l] if l.split_whitespace().nth(2) == Some("snapshot"))
+}
+
+/// Where bko-holt keeps a throwaway snapshot's file (holt's `RUN_DIR`).
+pub const HOLT_RUN_DIR: &str = "/run/bko-holt";
+
+/// `losetup`'s arguments for `stale_loops`.
+pub const LOSETUP_ARGS: &[&str] = &["-n", "-l", "--raw", "-O", "NAME,BACK-FILE"];
+
+/// The loop devices in `losetup LOSETUP_ARGS`'s OUT on a file
+/// `HOLT_RUN_DIR/bko-holt-<pid>-<tag>.cow` (maybe deleted) whose pid isn't
+/// ALIVE.
+pub fn stale_loops(out: &str, alive: &dyn Fn(u32) -> bool) -> Vec<String> {
+    out.lines()
+        .filter_map(|l| {
+            let (dev, file) = l.trim().split_once(' ')?;
+            let file = file.trim().trim_end_matches(" (deleted)");
+            let name = file
+                .strip_prefix(HOLT_RUN_DIR)?
+                .strip_prefix('/')?
+                .strip_suffix(".cow")?;
+            let pid = holt_pid(name).filter(|_| !name.contains('/'))?;
+            (dev.starts_with("/dev/loop") && !alive(pid)).then(|| dev.to_string())
+        })
+        .collect()
+}
+
 /// What a sweep did, each line said and logged; and what it couldn't.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Swept {
@@ -87,16 +161,29 @@ pub use linux::sweep;
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{BTRFS_DIR, LVS_ARGS, Swept, lv_leftovers, zfs_leftovers};
+    use super::{
+        BTRFS_DIR, DM_INFO_ARGS, HOLT_RUN_DIR, LOSETUP_ARGS, LVS_ARGS, Swept, holt_pid,
+        is_snapshot_table, lv_leftovers, stale_dm, stale_loops, zfs_leftovers,
+    };
     use crate::ns::sys;
     use crate::store::is_log_name;
     use crate::tool;
     use std::collections::BTreeSet;
-    use std::os::unix::fs::MetadataExt;
+    use std::fs::File;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::Path;
     use std::time::Duration;
 
     const T: Duration = Duration::from_secs(300);
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    const O_NOFOLLOW: i32 = 0o100_000;
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+    const O_NOFOLLOW: i32 = 0o400_000;
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    const O_DIRECTORY: i32 = 0o40_000;
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+    const O_DIRECTORY: i32 = 0o200_000;
 
     /// Removes every leftover, in this process's namespace (call
     /// `ns::enter` first: the btrfs top levels are mounted there, under
@@ -106,6 +193,7 @@ mod linux {
         zfs(&mut s);
         lvm(&mut s);
         btrfs(&mut s);
+        holt_snapshots(&mut s);
         s
     }
 
@@ -189,7 +277,7 @@ mod linux {
             ];
             match tool::system("mount", &args, T) {
                 Ok(o) if o.ok() => {
-                    top_level(&dir, &m.source, s);
+                    top_level(&d, &m.source, s);
                     if let Err(e) = sys::umount2(&d, sys::MNT_DETACH) {
                         s.failed.push(format!("{d}: {e}"));
                     }
@@ -202,24 +290,70 @@ mod linux {
         let _ = std::fs::remove_dir(base);
     }
 
-    /// TOP's `.bko-backup-snap/<stamp>/<subvolid>` subvolumes deleted
-    /// (TOP mounted read-only, made writable only when there is one),
-    /// then the folders, when nothing else is in them.
-    fn top_level(top: &Path, source: &str, s: &mut Swept) {
-        let snaps = top.join(BTRFS_DIR);
-        let Ok(meta) = std::fs::symlink_metadata(&snaps) else {
-            return;
-        };
-        if !meta.is_dir() {
-            s.failed.push(format!(
-                "{source}: /{BTRFS_DIR} isn't a directory: left alone"
-            ));
-            return;
+    fn fd_path(f: &File) -> String {
+        format!("/proc/self/fd/{}", f.as_raw_fd())
+    }
+
+    /// NAME in the folder DIR holds, opened as a directory, never through a
+    /// link; None when it isn't there.
+    fn open_in(dir: &File, name: &str) -> std::io::Result<Option<File>> {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_DIRECTORY | O_NOFOLLOW)
+            .open(format!("{}/{name}", fd_path(dir)))
+        {
+            Ok(f) => Ok(Some(f)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         }
-        let t = top.to_string_lossy();
+    }
+
+    /// Whether F is a directory of root's that only root can change.
+    fn roots_alone(f: &File) -> bool {
+        f.metadata()
+            .is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)
+    }
+
+    /// The names in the folder F holds.
+    fn names(f: &File) -> Vec<String> {
+        std::fs::read_dir(fd_path(f))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// TOP's `.bko-backup-snap/<stamp>/<subvolid>` subvolumes deleted
+    /// (TOP mounted read-only, made writable only when there is one, and
+    /// the folders are root's alone), then the folders, when nothing else
+    /// is in them.
+    fn top_level(top: &str, source: &str, s: &mut Swept) {
+        let top_dir = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_DIRECTORY | O_NOFOLLOW)
+            .open(top)
+        {
+            Ok(f) => f,
+            Err(e) => return s.failed.push(format!("{source}: its top level: {e}")),
+        };
+        let snaps = match open_in(&top_dir, BTRFS_DIR) {
+            Ok(Some(f)) => f,
+            Ok(None) => return,
+            Err(e) => {
+                return s.failed.push(format!(
+                    "{source}: /{BTRFS_DIR} isn't a directory ({e}): left alone"
+                ));
+            }
+        };
+        if !roots_alone(&snaps) {
+            return s.failed.push(format!(
+                "{source}: /{BTRFS_DIR} isn't root's alone (owned by root, not writable by group or others): left alone"
+            ));
+        }
         if let Err(e) = sys::mount(
             None,
-            &t,
+            top,
             None,
             sys::MS_REMOUNT | sys::MS_BIND | sys::MS_NOSUID | sys::MS_NODEV | sys::MS_NOEXEC,
             None,
@@ -229,39 +363,104 @@ mod linux {
             ));
             return;
         }
-        for run in std::fs::read_dir(&snaps).into_iter().flatten().flatten() {
-            let name = run.file_name().to_string_lossy().into_owned();
-            let rp = run.path();
-            if !is_log_name(&name) || !std::fs::symlink_metadata(&rp).is_ok_and(|m| m.is_dir()) {
-                s.failed.push(format!(
-                    "{source}: /{BTRFS_DIR}/{name} isn't a run's: left alone"
-                ));
-                continue;
-            }
-            for sub in std::fs::read_dir(&rp).into_iter().flatten().flatten() {
-                let id = sub.file_name().to_string_lossy().into_owned();
-                let sp = sub.path();
-                let subvol =
-                    std::fs::symlink_metadata(&sp).is_ok_and(|m| m.is_dir() && m.ino() == 256);
-                if !(subvol && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())) {
+        for name in names(&snaps) {
+            let run = match open_in(&snaps, &name) {
+                Ok(Some(f)) if is_log_name(&name) && roots_alone(&f) => f,
+                _ => {
+                    s.failed.push(format!(
+                        "{source}: /{BTRFS_DIR}/{name} isn't a run's (a folder of root's alone): left alone"
+                    ));
+                    continue;
+                }
+            };
+            for id in names(&run) {
+                let subvol = !id.is_empty()
+                    && id.bytes().all(|b| b.is_ascii_digit())
+                    && matches!(open_in(&run, &id), Ok(Some(f)) if f.metadata().is_ok_and(|m| m.ino() == 256));
+                if !subvol {
                     s.failed.push(format!(
                         "{source}: /{BTRFS_DIR}/{name}/{id} isn't a run's snapshot: left alone"
                     ));
                     continue;
                 }
-                let p = sp.to_string_lossy().into_owned();
-                match tool::system("btrfs", &["subvolume", "delete", "--", &p], T) {
-                    Ok(o) if o.ok() => s.removed.push(format!(
+                match sys::snap_destroy(run.as_raw_fd(), &id) {
+                    Ok(()) => s.removed.push(format!(
                         "btrfs snapshot /{BTRFS_DIR}/{name}/{id} on {source}"
                     )),
-                    Ok(o) => s.failed.push(o.why(&format!("btrfs subvolume delete {p}"))),
-                    Err(e) => s.failed.push(e),
+                    Err(e) => s.failed.push(format!(
+                        "{source}: /{BTRFS_DIR}/{name}/{id} can't be deleted: {e}"
+                    )),
                 }
             }
-            let _ = std::fs::remove_dir(&rp);
+            drop(run);
+            let _ = std::fs::remove_dir(format!("{}/{name}", fd_path(&snaps)));
         }
-        if std::fs::remove_dir(&snaps).is_ok() {
+        drop(snaps);
+        if std::fs::remove_dir(format!("{}/{BTRFS_DIR}", fd_path(&top_dir))).is_ok() {
             s.removed.push(format!("/{BTRFS_DIR} on {source}"));
+        }
+    }
+
+    /// Whether process PID is there.
+    fn alive(pid: u32) -> bool {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    /// A killed `bko-holt ro-mount`'s device-mapper snapshots, loop devices
+    /// and files.
+    fn holt_snapshots(s: &mut Swept) {
+        if tool::which("dmsetup").is_some() {
+            match tool::system("dmsetup", DM_INFO_ARGS, T) {
+                Ok(o) if o.ok() => {
+                    for name in stale_dm(&o.stdout, &alive) {
+                        let snapshot = tool::system("dmsetup", &["table", &name], T)
+                            .is_ok_and(|t| t.ok() && is_snapshot_table(&t.stdout));
+                        if !snapshot {
+                            continue;
+                        }
+                        match tool::system("dmsetup", &["remove", &name], T) {
+                            Ok(o) if o.ok() => s.removed.push(format!(
+                                "device-mapper snapshot {name} (a killed bko-holt ro-mount's)"
+                            )),
+                            Ok(o) => s.failed.push(o.why(&format!("dmsetup remove {name}"))),
+                            Err(e) => s.failed.push(e),
+                        }
+                    }
+                }
+                // No device-mapper (no dm module loaded): nothing to sweep.
+                Ok(_) | Err(_) => {}
+            }
+        }
+        if tool::which("losetup").is_some() {
+            if let Ok(o) = tool::system("losetup", LOSETUP_ARGS, T) {
+                for dev in stale_loops(&o.stdout, &alive) {
+                    match tool::system("losetup", &["-d", &dev], T) {
+                        Ok(o) if o.ok() => s
+                            .removed
+                            .push(format!("loop device {dev} (a killed bko-holt ro-mount's)")),
+                        Ok(o) => s.failed.push(o.why(&format!("losetup -d {dev}"))),
+                        Err(e) => s.failed.push(e),
+                    }
+                }
+            }
+        }
+        let Ok(dir) = std::fs::read_dir(HOLT_RUN_DIR) else {
+            return;
+        };
+        for e in dir.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let stale = name
+                .strip_suffix(".cow")
+                .and_then(holt_pid)
+                .is_some_and(|p| !alive(p));
+            if stale && e.file_type().is_ok_and(|t| t.is_file()) {
+                match std::fs::remove_file(e.path()) {
+                    Ok(()) => s.removed.push(format!(
+                        "{HOLT_RUN_DIR}/{name} (a killed bko-holt ro-mount's)"
+                    )),
+                    Err(x) => s.failed.push(format!("{HOLT_RUN_DIR}/{name}: {x}")),
+                }
+            }
         }
     }
 }
@@ -300,6 +499,32 @@ mod tests {
                 "rpool/home@bko-backup-20261216-101500"
             ]
         );
+    }
+
+    #[test]
+    fn holt_leftovers() {
+        assert_eq!(holt_pid("bko-holt-1234-xfs-home"), Some(1234));
+        for n in [
+            "bko-holt-",
+            "bko-holt-12",
+            "bko-holt-x-y",
+            "bko-holt-12-",
+            "luks-x",
+        ] {
+            assert_eq!(holt_pid(n), None, "{n}");
+        }
+        let alive = |p: u32| p == 7;
+        let info =
+            "bko-holt-5-xfs|0\nbko-holt-6-ext4|1\nbko-holt-7-xfs|0\nluks-abc|0\nbko-holt-x-y|0\n";
+        assert_eq!(stale_dm(info, &alive), ["bko-holt-5-xfs"]);
+        assert!(is_snapshot_table("0 16384 snapshot 253:0 7:7 N 8\n"));
+        assert!(!is_snapshot_table("0 16384 linear 8:1 0\n"));
+        assert!(!is_snapshot_table(""));
+        let lo = "/dev/loop7 /run/bko-holt/bko-holt-5-xfs.cow (deleted)\n\
+                  /dev/loop8 /run/bko-holt/bko-holt-7-xfs.cow\n\
+                  /dev/loop9 /var/lib/x.img\n\
+                  /dev/loop10 /run/bko-holt/sub/bko-holt-5-x.cow\n";
+        assert_eq!(stale_loops(lo, &alive), ["/dev/loop7"]);
     }
 
     #[test]

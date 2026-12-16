@@ -8,6 +8,8 @@
 //! system of it without `nofail` (the restored system would wait for it at
 //! boot).  The target's own file system and the tool's own mounts are
 //! never judged; nor are file systems with no block device (network ones).
+//! A mounted file system on a removable disk isn't judged either, but
+//! said: not in the backup.
 //!
 //! Pure: the machine's facts are gathered by `facts.rs`.
 
@@ -158,15 +160,22 @@ impl Judge<'_> {
             return;
         }
         let inner: Vec<&String> = disks.iter().filter(|d| self.internal(d)).collect();
-        if inner.is_empty() {
-            return;
-        }
         let key = if fstype == "zfs" {
             source.to_string()
         } else {
             devs.join(",")
         };
         if !self.judged.insert(key) {
+            return;
+        }
+        if inner.is_empty() {
+            // A removable, USB or SD disk's: not judged, but said, so every
+            // file system left out of the backup is named.
+            let on: Vec<String> = disks.iter().map(|d| self.facts.disk_shown(d)).collect();
+            self.said.push(format!(
+                "{what} on {} (removable): not in the backup",
+                on.join(", ")
+            ));
             return;
         }
         let left = if fstype == "zfs" {
@@ -318,6 +327,7 @@ mod tests {
             target_uuid: Some("U-SDC1"),
         };
         let (said, refused) = check(&recorded, &setup, &facts());
+        // /media/usb: the target, not said.
         assert!(said.is_empty(), "{said:?}");
         // /srv, the zfs dataset, the LV by its device number, fstab's /data;
         // never /, /media/usb (USB, and the target), /run/bko-backup, /proc,
@@ -360,7 +370,12 @@ mod tests {
         };
         let (said, refused) = check(&recorded, &setup, &facts());
         assert!(refused.is_empty(), "{refused:#?}");
-        assert_eq!(said.len(), 4, "{said:#?}");
+        // The four left out, and /media/usb (USB): not in the backup.
+        assert_eq!(said.len(), 5, "{said:#?}");
+        assert!(
+            said[1].starts_with("/media/usb (ext4 /dev/sdc1) on sdc (M, 1 GiB, serial S) (removable): not in the backup"),
+            "{said:?}"
+        );
         // vdb recorded: nothing about it is judged.
         let recorded: BTreeSet<String> = ["vda".to_string(), "vdb".to_string()].into();
         let (said, refused) = check(
@@ -372,7 +387,7 @@ mod tests {
             &facts(),
         );
         assert!(
-            said.is_empty() && refused.is_empty(),
+            said.len() == 1 && refused.is_empty(),
             "{said:?} {refused:?}"
         );
     }

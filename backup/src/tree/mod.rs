@@ -201,17 +201,68 @@ pub fn plan(layout: &Value, setup: &Setup<'_>) -> Result<Plan, Stop> {
         );
     }
     let devs = coverage::devices(layout);
+    let dropped = drop_left_out(&mut entries, &devs, setup, &mut said);
     coverage::target(&devs, setup, &mut r);
     coverage::filesystems(&devs, &entries, setup, &mut said, &mut r);
+    coverage::subvolumes(layout, setup, &mut r);
     coverage::zfs(
         &coverage::datasets(layout),
         &mut entries,
         setup,
+        &dropped,
         &mut said,
         &mut r,
     );
     r.result()?;
     Ok(Plan { entries, said })
+}
+
+/// The entries setup left out (by their file system's UUID, or their
+/// dataset or one it is under) taken out of ENTRIES, each said: they
+/// aren't backed up, as the result's left-out lines say.  `/` stays (it
+/// can't be left out; setup records its disk).  Returns the datasets taken
+/// out, which `coverage::zfs` doesn't say again.
+fn drop_left_out(
+    entries: &mut Vec<Entry>,
+    devs: &[coverage::Dev],
+    setup: &Setup<'_>,
+    said: &mut Vec<String>,
+) -> std::collections::BTreeSet<String> {
+    let mut dropped = std::collections::BTreeSet::new();
+    entries.retain(|e| {
+        if e.path == "/" {
+            return true;
+        }
+        let out = if e.fstype == "zfs" {
+            setup.left_out_dataset(&e.source)
+        } else {
+            let dev = e.device.as_deref().or(match &e.origin {
+                Origin::Hint(h) | Origin::Unmounted(h) => Some(h.device.as_str()),
+                Origin::Live { .. } => None,
+            });
+            dev.and_then(|n| {
+                devs.iter().find(|d| {
+                    d.name == n
+                        || n.strip_prefix("/dev/") == Some(d.name.as_str())
+                        || d.path.as_deref() == Some(n)
+                        || d.links.iter().any(|l| l == n)
+                })
+            })
+            .and_then(|d| d.uuid.as_deref())
+            .is_some_and(|u| setup.left_out_uuid(u))
+        };
+        if out {
+            said.push(format!(
+                "{} ({} {}): left out by setup: not in the backup, and a restore doesn't bring it back",
+                e.path, e.fstype, e.source
+            ));
+            if e.fstype == "zfs" {
+                dropped.insert(e.source.clone());
+            }
+        }
+        !out
+    });
+    dropped
 }
 
 /// Whether P is a plain absolute path: `/`, or `/` and components that
@@ -395,6 +446,89 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(s.code, "target_recorded");
+    }
+
+    /// What setup left out isn't in the tree, mounted or not, and is said
+    /// once; `/` stays.
+    #[test]
+    fn left_out_not_in_the_tree() {
+        let l = corpus("void-zbm-enc");
+        let esp = coverage::devices(&l)
+            .into_iter()
+            .find(|d| d.name == "vda1")
+            .and_then(|d| d.uuid)
+            .unwrap();
+        let lo = [
+            LeftOut {
+                id: LeftOutId::Dataset("zroot/home".into()),
+                path: None,
+            },
+            LeftOut {
+                id: LeftOutId::Uuid(esp.to_lowercase()),
+                path: Some("/boot/efi".into()),
+            },
+            LeftOut {
+                id: LeftOutId::Dataset("zroot/ROOT/void".into()),
+                path: None,
+            },
+        ];
+        let p = plan(
+            &l,
+            &Setup {
+                left_out: &lo,
+                target_uuid: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            shown(&p),
+            [
+                "/ zroot/ROOT/void live",
+                "/run/bko-be/void-6.18 zroot/ROOT/void-6.18 hint"
+            ]
+        );
+        assert_eq!(p.said.len(), 2, "{:?}", p.said);
+        assert!(
+            p.said[0]
+                .starts_with("/boot/efi (vfat /dev/vda1): left out by setup: not in the backup")
+        );
+        assert!(p.said[1].starts_with("/home (zfs zroot/home): left out by setup"));
+    }
+
+    /// Every Linux system of the corpus that isn't refused in v1 plans.
+    #[test]
+    fn corpus_linux_plans() {
+        let dir = format!("{}/../holt/tests/corpus", env!("CARGO_MANIFEST_DIR"));
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        for name in names {
+            let p = format!("{dir}/{name}/src.json");
+            let Ok(t) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            let l = bko_holt::json::parse(&t).unwrap();
+            if l.at(&["storage", "backup_sources"]).is_none() {
+                continue;
+            }
+            // Refused in v1 before the plan (special.rs), or not Linux.
+            let refused = match name.as_str() {
+                "gnomeos51" | "gnomeos51-tpm" => Some("raw_source"),
+                "oi2610" | "omnios60" | "omnios60-mirror" => Some("layout"),
+                "proxmox9" | "proxmox9-mirror" | "truenas25" => Some("uncovered"),
+                "tinyhat64" | "uc24" | "uc24-fde" => Some("no_root"),
+                _ => None,
+            };
+            match (plan(&l, &NONE), refused) {
+                (Ok(p), None) => assert!(p.said.is_empty(), "{name}: {:?}", p.said),
+                (Err(s), Some(code)) => assert_eq!(s.code, code, "{name}: {}", s.text),
+                (Ok(_), Some(code)) => panic!("{name}: planned, not refused ({code})"),
+                (Err(s), None) => panic!("{name}: {} {}", s.code, s.text),
+            }
+        }
     }
 
     #[test]

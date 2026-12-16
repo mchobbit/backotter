@@ -3,15 +3,20 @@
 //! and the tree have them.
 //!
 //! - Automounts (`/boot`, `/efi`, `/boot/efi`, and every fstab entry with
-//!   `x-systemd.automount`), walked into *before* the tool's namespace is
+//!   `x-systemd.automount` of a local disk file system: never a network
+//!   one, nor `_netdev`, which the tree leaves out anyway and whose server
+//!   could hang the walk), walked into *before* the tool's namespace is
 //!   entered: an automount's daemon mounts in the system's namespace, and a
 //!   private namespace made before that never sees the mount (a walk from
 //!   inside it waits, then finds nothing).  The copy the namespace takes
-//!   keeps the mount even when the system's expires.
+//!   keeps the mount even when the system's expires.  Each walk is a child
+//!   (`ls`), stopped after `AUTOMOUNT_TIMEOUT`: a device that never comes
+//!   doesn't hold the run.
 //! - Solus's ESP (docs/design/solus.md): out of fstab, mounted at `/boot`
 //!   only while clr-boot-manager works.  `clr-boot-manager mount-boot`, the
 //!   user's own step, run *in* the namespace, so the system never sees the
-//!   mount and nothing has to undo it.
+//!   mount and nothing has to undo it; then made read-only (a FAT mounted
+//!   read-write is marked dirty on disk while it is).
 
 use crate::exit::{Exit, Stop};
 use bko_holt::mounts::Mount;
@@ -20,6 +25,15 @@ use std::time::Duration;
 /// The automount points always walked into.
 pub const AUTOMOUNTS: &[&str] = &["/boot", "/efi", "/boot/efi"];
 
+/// The file system types of fstab's other automounts that are walked into:
+/// local disk ones.
+pub const LOCAL_TYPES: &[&str] = &[
+    "vfat", "msdos", "exfat", "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "bcachefs", "jfs",
+];
+
+/// How long one walk into an automount may take.
+pub const AUTOMOUNT_TIMEOUT: Duration = Duration::from_secs(120);
+
 fn table() -> Vec<Mount> {
     std::fs::read_to_string("/proc/thread-self/mountinfo")
         .map(|t| bko_holt::mounts::parse_mountinfo(&t))
@@ -27,12 +41,16 @@ fn table() -> Vec<Mount> {
 }
 
 /// The automount points: `AUTOMOUNTS`, then fstab's `x-systemd.automount`
-/// file systems, each once, those an autofs is mounted at in TABLE only.
+/// file systems of `LOCAL_TYPES` (not `_netdev`), each once, those an
+/// autofs is mounted at in TABLE only.
 pub fn automount_points(table: &[Mount], fstab: &[bko_holt::mounts::FstabEntry]) -> Vec<String> {
     let mut want: Vec<String> = AUTOMOUNTS.iter().map(|s| (*s).to_string()).collect();
     for e in fstab {
+        let opt = |o: &str| e.options.split(',').any(|x| x == o);
         if e.file.starts_with('/')
-            && e.options.split(',').any(|o| o == "x-systemd.automount")
+            && opt("x-systemd.automount")
+            && !opt("_netdev")
+            && LOCAL_TYPES.contains(&e.vfstype.as_str())
             && !want.contains(&e.file)
         {
             want.push(e.file.clone());
@@ -45,14 +63,21 @@ pub fn automount_points(table: &[Mount], fstab: &[bko_holt::mounts::FstabEntry])
 
 /// Walks into each automount point, so its file system is mounted when
 /// the namespace is entered; says each, and each that stayed empty.  Call
-/// it before `ns::enter`, with one thread: it starts none.
+/// it before `ns::enter`: the threads it starts (a child's output read) are
+/// gone when it returns.
 pub fn walk_automounts(say: &mut dyn FnMut(&str)) {
     let fstab = std::fs::read_to_string("/etc/fstab")
         .map(|t| bko_holt::mounts::parse_fstab(&t))
         .unwrap_or_default();
     for p in automount_points(&table(), &fstab) {
-        // Opening the directory crosses the automount, as `ls` does.
-        let _ = std::fs::read_dir(&p).map(|mut d| d.next());
+        // Opening the directory crosses the automount; a child does it, so
+        // one that never answers is left behind.
+        let at = format!("{p}/");
+        match crate::tool::system("ls", &["-a", "--", &at], AUTOMOUNT_TIMEOUT) {
+            Ok(o) if !o.ok() => say(&format!("{p}: {}", o.why(&format!("ls -a -- {at}")))),
+            Ok(_) => {}
+            Err(e) => say(&format!("{p}: {e}")),
+        }
         let after = table();
         match after.iter().rev().find(|m| m.target == p) {
             Some(m) if m.fstype != "autofs" => {
@@ -112,7 +137,34 @@ pub fn solus_esp(say: &mut dyn FnMut(&str)) -> Result<Option<String>, Stop> {
     say(&format!(
         "Solus's ESP, out of fstab: mounted at /boot by clr-boot-manager mount-boot, in the tool's own namespace ({m})"
     ));
+    read_only_boot(say);
     Ok(Some(m))
+}
+
+/// mount-boot mounts the ESP read-write, and a FAT mounted read-write is
+/// marked dirty on disk until it is unmounted: so the mount at `/boot` is
+/// made read-only (which clears the mark), when it is that file system's
+/// only one here (one the system has mounted elsewhere is read-write
+/// there, and stays so).  Said when it can't be.
+fn read_only_boot(say: &mut dyn FnMut(&str)) {
+    let t = table();
+    let Some(m) = t.iter().rev().find(|m| m.target == "/boot") else {
+        return;
+    };
+    if m.options.split(',').any(|o| o == "ro")
+        || t.iter().filter(|x| x.devno == m.devno).count() > 1
+    {
+        return;
+    }
+    let args = ["-o", "remount,ro", "--", "/boot"];
+    match crate::tool::system("mount", &args, Duration::from_secs(60)) {
+        Ok(o) if o.ok() => {}
+        Ok(o) => say(&format!(
+            "Solus's ESP stays read-write for the run: {}",
+            o.why(&crate::tool::shown("mount", &args))
+        )),
+        Err(e) => say(&format!("Solus's ESP stays read-write for the run: {e}")),
+    }
 }
 
 #[cfg(test)]
@@ -128,8 +180,15 @@ mod tests {
              33 1 0:42 / /media/x rw - autofs systemd-1 rw\n",
         );
         let f = bko_holt::mounts::parse_fstab(
-            "UUID=a /data ext4 defaults,x-systemd.automount 0 2\nUUID=b /home ext4 defaults 0 2\n",
+            "UUID=a /data ext4 defaults,x-systemd.automount 0 2\nUUID=b /home ext4 defaults 0 2\n\
+             srv:/x /media/x nfs4 x-systemd.automount 0 0\n\
+             UUID=c /media/y ext4 x-systemd.automount,_netdev 0 0\n",
         );
         assert_eq!(automount_points(&t, &f), ["/efi", "/data"]);
+        let t = bko_holt::mounts::parse_mountinfo(
+            "30 1 0:40 / /media/x rw - autofs systemd-1 rw\n\
+             31 1 0:41 / /media/y rw - autofs systemd-1 rw\n",
+        );
+        assert!(automount_points(&t, &f).is_empty());
     }
 }

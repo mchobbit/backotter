@@ -247,7 +247,8 @@ pub fn nearest_existing(path: &Path) -> Result<(PathBuf, Vec<PathBuf>), String> 
     Err(format!("none of {} is there", path.display()))
 }
 
-/// mount(2), umount2(2) and unshare(2).
+/// mount(2), umount2(2), unshare(2), and the ioctl that deletes a btrfs
+/// subvolume.
 #[cfg(target_os = "linux")]
 pub(crate) mod sys {
     use std::ffi::{CString, c_char, c_int, c_ulong, c_void};
@@ -279,6 +280,42 @@ pub(crate) mod sys {
         ) -> c_int;
         #[link_name = "umount2"]
         fn umount2_2(target: *const c_char, flags: c_int) -> c_int;
+        fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+    }
+
+    /// `BTRFS_IOC_SNAP_DESTROY`: `_IOW(0x94, 15, struct btrfs_ioctl_vol_args)`,
+    /// the struct 4096 bytes.
+    const BTRFS_IOC_SNAP_DESTROY: c_ulong = 0x5000_940f;
+
+    /// `struct btrfs_ioctl_vol_args`.
+    #[repr(C)]
+    struct VolArgs {
+        fd: i64,
+        name: [u8; 4088],
+    }
+
+    /// Deletes the btrfs subvolume NAME in the directory held by PARENT
+    /// (a name in it, never a path: nothing on the way is followed), as
+    /// `btrfs subvolume delete` does once it has found its parent.
+    pub(crate) fn snap_destroy(parent: c_int, name: &str) -> Result<(), Error> {
+        let b = name.as_bytes();
+        if b.is_empty() || b.len() >= 4088 || b.contains(&0) || b.contains(&b'/') {
+            return Err(Error::other(format!("{name:?}: not a name in a directory")));
+        }
+        let mut a = VolArgs {
+            fd: 0,
+            name: [0; 4088],
+        };
+        a.name[..b.len()].copy_from_slice(b);
+        // SAFETY: the request takes a pointer to a btrfs_ioctl_vol_args,
+        // which A is (repr(C), its size the kernel's 4096 bytes), alive to
+        // the end of this function; its name is NUL-terminated.
+        let rc = unsafe { ioctl(parent, BTRFS_IOC_SNAP_DESTROY, std::ptr::from_mut(&mut a)) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(Error::last_os_error())
+        }
     }
 
     /// This thread (the process's only one) in a copy of its mount

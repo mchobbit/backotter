@@ -26,6 +26,12 @@
 //! once the tree is whole (`load/rootmeta.rs`'s `apply`, as a restore puts a
 //! snapshot's root back), so the snapshot's node for it is the source's.
 //! A staged directory that isn't empty is refused (exit 3).
+//!
+//! A mount point that is there in the file system above and isn't empty:
+//! for a live source, the running system's mount hides those entries too,
+//! and they are said; for a hint's or a dataset nothing mounts, the
+//! running system shows them and the mount would hide them, so it is
+//! refused (exit 3, `tree_hidden`).
 
 use super::{Entry, HINT_DIR, Origin, Plan, TREE_DIR};
 use crate::exit::{Exit, Stop};
@@ -249,7 +255,16 @@ impl Tree {
                 )));
             };
             check_source(e, &src, how)?;
-            self.bind(e, &src, &tree)?;
+            let hidden = self.bind(e, &src, &tree)?;
+            if hidden > 0 {
+                say(&format!(
+                    "tree: {}: {} the file system above has in its own {}, under the mount the running system has there too, {} in the backup",
+                    e.path,
+                    entries(hidden),
+                    e.path,
+                    if hidden == 1 { "isn't" } else { "aren't" }
+                ));
+            }
             say(&format!(
                 "tree: {} ({} {}) {}",
                 e.path,
@@ -271,15 +286,41 @@ impl Tree {
         self.finish_stages(say)
     }
 
-    /// E bound from SRC's mount (its top at its target) at TREE/PATH.
-    fn bind(&mut self, e: &Entry, src: &Mount, tree: &str) -> Result<(), Stop> {
+    /// E bound from SRC's mount (its top at its target) at TREE/PATH; how
+    /// many entries the file system above has in its directory there,
+    /// which the bind hides (as the running system's mount hides them).
+    ///
+    /// # Errors
+    ///
+    /// Refused (`tree_hidden`) when E is a hint's or a dataset nothing
+    /// mounts and that directory isn't empty: the running system shows
+    /// those files, and the bind would leave them out.
+    fn bind(&mut self, e: &Entry, src: &Mount, tree: &str) -> Result<usize, Stop> {
         let comps = super::components(&e.path);
         let top = hold(tree, O_DIRECTORY)
             .map_err(|x| failed(format!("{tree}: {x}")))?
             .ok_or_else(|| failed(format!("{tree} isn't there")))?;
         let (mut at, found) = walk(top, &comps, &e.path)?;
+        let mut hidden = 0;
         if found < comps.len() {
             at = self.stage(at, &comps, found, &e.path, tree)?;
+        } else if !comps.is_empty() {
+            hidden = std::fs::read_dir(fd_path(&at))
+                .map_err(|x| failed(format!("{}: {x}", e.path)))?
+                .count();
+            if hidden > 0 && !matches!(e.origin, Origin::Live { .. }) {
+                return Err(refused(
+                    "tree_hidden",
+                    format!(
+                        "{} ({} {}): the running system doesn't mount it, and the file system above has {} in its own {}, which the running system shows: mounted there for the backup, it would leave them out (move them, or mount it where the system does)",
+                        e.path,
+                        e.fstype,
+                        e.source,
+                        entries(hidden),
+                        e.path
+                    ),
+                ));
+            }
         }
         let from = hold(&src.target, O_DIRECTORY)
             .map_err(|x| failed(format!("{}: {x}", src.target)))?
@@ -323,7 +364,7 @@ impl Tree {
         let table = mount_table()?;
         match top_at(&table, &want) {
             Some(m) if m.devno == src.devno && m.root == src.root && has_opt(&m.options, "ro") => {
-                Ok(())
+                Ok(hidden)
             }
             Some(m) => Err(failed(format!(
                 "{want}: the bind is of {} (device {}, root {}, {}), not of {} (device {}, root {})",
@@ -514,6 +555,15 @@ fn apply(p: &str, _: &bko_holt::load::rootmeta::RootMeta) -> bko_holt::load::roo
     }
 }
 
+/// `1 entry`, `N entries`.
+fn entries(n: usize) -> String {
+    if n == 1 {
+        "1 entry".into()
+    } else {
+        format!("{n} entries")
+    }
+}
+
 fn path_str(p: &Path) -> Result<String, Stop> {
     p.to_str()
         .map(str::to_string)
@@ -538,7 +588,7 @@ fn make_dir_700(d: &Path) -> Result<(), Stop> {
 }
 
 /// The live mount SRC is the whole of E's file system: its root, a btrfs
-/// subvolume's own root (the dump's `subvol`), a ZFS dataset.  Its type and
+/// subvolume's own root (the dump's `subvol`), a ZFS dataset's root.  Its type and
 /// source are the dump's.
 fn check_source(e: &Entry, src: &Mount, how: &str) -> Result<(), Stop> {
     if src.fstype != e.fstype {
@@ -561,7 +611,7 @@ fn check_source(e: &Entry, src: &Mount, how: &str) -> Result<(), Stop> {
                     _ => true,
                 }
         }
-        "zfs" => true,
+        // A dataset's own mount shows its root, `/`, as any other's.
         _ => src.root == "/",
     };
     if !whole {

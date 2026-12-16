@@ -1918,7 +1918,7 @@
     "B"
    ],
    "first_boot_typed": false,
-   "waiting": "its OS branch os/zimaos isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
+   "waiting": "os/zimaos is merged (2026-12-16), but BackShot1 backs ZimaOS up offline only (backshot1 cycle-offline, README \"ZimaOS\"), which bs1-all doesn't drive; the row isn't filled in yet (script args, inputs, ok marker, est.)"
   },
   {
    "id": "bs-rhel",

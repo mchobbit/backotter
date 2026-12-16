@@ -11,9 +11,12 @@ bs1-efi oneshot LABEL PARTITION LOADER
     BootOrder, for LOADER (\\EFI\\BOOT\\BOOTX64.EFI) on PARTITION
     (/dev/sdb2), at the lowest free number, and point BootNext at it.  The
     bytes are efibootmgr --create's: HD(N,GPT|MBR,SIG,START,SIZE)/File(LOADER).
-bs1-efi delete LABEL
+bs1-efi delete LABEL [PARTITION]
     Delete every entry described LABEL, and its number from BootOrder (as
-    efibootmgr -B does) and from BootNext.
+    efibootmgr -B does) and from BootNext.  With PARTITION (/dev/sdb2), only
+    those whose device path has an HD() node for it: its number, GPT GUID or
+    MBR signature, and signature type, as hd_node makes it.  Another entry of
+    that description is kept, and said ("kept Boot0007 ...").
 
 BootNext, BootOrder and Boot#### are in the kernel's list of known variables
 (fs/efivarfs/vars.c, variable_validate), so efivarfs neither marks their
@@ -191,8 +194,36 @@ def load_option(label, part, loader):
     return struct.pack("<IH", LOAD_OPTION_ACTIVE, len(dp)) + (label + "\0").encode("utf-16-le") + dp
 
 
-def delete_label(label):
-    gone = [n for n, (_, desc, _) in entries() if desc == label]
+def hd_id(body):
+    """(partition number, signature, signature type) of an HD() node's body,
+    the bytes after its four-byte header: what names the partition, the
+    disk's place for it aside."""
+    return struct.unpack_from("<I", body)[0], body[20:36], body[37]
+
+
+def names_partition(dp, want):
+    """Whether device path DP has an HD() node whose hd_id is WANT, wherever
+    it is in the path (a firmware may put the disk's own nodes ahead)."""
+    i = 0
+    while i + 4 <= len(dp):
+        t, s, n = struct.unpack_from("<BBH", dp, i)
+        if n < 4 or t == 0x7F:
+            break
+        body = dp[i + 4:i + n]
+        if (t, s) == (4, 1) and len(body) >= 38 and hd_id(body) == want:
+            return True
+        i += n
+    return False
+
+
+def delete_label(label, part=None):
+    want = None if part is None else hd_id(hd_node(part)[4:])
+    gone, kept = [], []
+    for n, (_, desc, dp) in entries():
+        if desc == label:
+            (gone if want is None or names_partition(dp, want) else kept).append(n)
+    for n in kept:
+        print(f"kept Boot{n:04X} ({label}): it names another partition than {part}")
     for n in gone:
         delete(f"Boot{n:04X}")
         print(f"deleted Boot{n:04X} ({label})")
@@ -240,9 +271,9 @@ def main(argv):
     elif argv[:1] == ["oneshot"] and len(argv) == 4:
         ensure_mounted()
         cmd_oneshot(*argv[1:])
-    elif argv[:1] == ["delete"] and len(argv) == 2:
+    elif argv[:1] == ["delete"] and len(argv) in (2, 3):
         ensure_mounted()
-        delete_label(argv[1])
+        delete_label(*argv[1:])
     else:
         sys.exit(__doc__)
 

@@ -75,7 +75,8 @@ BootNext and have none.  `bs1-stick-switch` sets it:
   drive is mounted, and restarts only if that worked.  It also deletes
   `to-stick`'s "BKO rescue" entry, with BootNext if it still names that, as
   the firmware would follow it back to the stick.  The restore's BootNext
-  stays.
+  stays.  (On the X13 and the A100 `reboot` deletes that entry too, by
+  `bs1-rescue-entry`: "The run", `reboot`.)
 
 It rests at "internal", so a system under test that restarts itself comes
 back to itself.  Three things follow:
@@ -465,10 +466,29 @@ This is what was done by hand on 2026-12-07.
     backshot1 --on x13 find-rescue           by the testbed's MAC addresses; hostname is backotter
     backshot1 --on x13 plan NAME             reads the whole backup, plans; erases nothing
     backshot1 --on x13 phase2 NAME           wipes, restores, compares, redoes the boot loader
-    backshot1 --on x13 reboot                BootNext is the restored system (g3: the
-                                             stick's switch first)
+    backshot1 --on x13 reboot                BootNext is the restored system; the stick's
+                                             "BKO rescue" entry deleted first (g3: the
+                                             stick's switch first, which deletes it)
     backshot1 --on x13 wait-host             until `x13.local` answers (10 min); its
                                              hostname and PRETTY_NAME
+
+`reboot` leaves no "BKO rescue" entry in the firmware, on any testbed (the
+user, 2026-12-16).  By then that entry has done its one job: BootNext named
+it once, the firmware used that up starting the stick, and the restore has
+pointed BootNext at the restored system since, so the next boots are the
+internal disk's either way.  On the X13 and the A100 it deletes it from the
+stick, before the restart: `bs1-rescue-entry` (this checkout's, over SSH, as
+the switch's script goes) finds the stick as `bs1-to-stick` does and runs
+`bs1-efi delete "BKO rescue" ESP`, which deletes only an entry described
+exactly so whose `HD()` node names the stick's ESP (its partition number, GPT
+GUID or MBR signature), and its number in BootOrder or BootNext should either
+have it.  Another entry of that description is kept, and said.  The FreeBSD
+lane's stick has neither bash nor python3 without the drive, so there it is
+`bs1-lane rescue-entry`: base `efibootmgr -B` for each such entry whose
+`HD()` matches gpart's `efimedia` for the stick's slice 1.  g3's switch
+deletes it as it always has (above, "g3's switch").  If the deletion fails,
+`reboot` warns and restarts anyway: the entry is out of BootOrder, and the
+next `to-stick` deletes every "BKO rescue" entry before it makes its own.
 
 Once `x13.local` answers again:
 
@@ -537,7 +557,8 @@ a new backup first, with `phase1 --detach`, and the rounds restore that run
 disk's serial number from the conf, is the authorization that
 clicking Done gives by hand: this erases that disk, COUNT times.  The boot
 entry is `bs1-to-stick`'s "BKO rescue", made again each round (it deletes
-the last one), and the restore leaves BootNext on the restored system.  But
+any left over) and deleted again by each round's `reboot`, and the restore
+leaves BootNext on the restored system.  But
 the restore's boot stage makes the source's own entries again (`efibootmgr
 --create`, at the front of `BootOrder`), first deleting any entry for the
 same partition and loader, so the count stays the same from round to round.
@@ -553,8 +574,9 @@ restore deletes the last round's first, so it stays one entry.
 As a safety net the cycle still counts the entries after every round, in
 efivarfs (the `Boot####` variables, so AerynOS's too), and stops once there
 are more than `BS1_ENTRY_GROWTH` (8) more than after round 1; then delete the
-copies (`efibootmgr -b XXXX -B`, or without it `bs1-efi delete LABEL`)
-before the next cycle.
+copies (`efibootmgr -b XXXX -B`, or without it `bs1-efi delete LABEL`,
+which `bs1-efi delete LABEL PARTITION` narrows to the entries that name
+PARTITION) before the next cycle.
 
 Before anything changes, the cycle refuses a run that needs a person each
 round: one whose baseline's `unlock.txt` says `attended`, or that has no

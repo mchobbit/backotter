@@ -1722,13 +1722,15 @@ fn healed_restore_makes_the_lost_esps_entries_on_its_stand_in() {
     assert!(!b.contains("which no disk of the backup has"), "{b}");
 
     // Not a loader grub-install doesn't write there: the fallback
-    // ("UEFI OS"), Windows's, another system's (its shim too), even
-    // where the dump would list it.
+    // ("UEFI OS"), Windows's, another system's (its shim too), one below
+    // EFI/ubuntu's own directory, even where the dump would list it.
     for f in [
         "\\EFI\\BOOT\\BOOTX64.EFI",
         "\\EFI\\Microsoft\\Boot\\bootmgfw.efi",
         "\\EFI\\debian\\shimx64.efi",
         "\\EFI\\debian\\grubx64.efi",
+        "\\EFI\\ubuntu\\x\\grubx64.efi",
+        "\\EFI\\ubuntu\\x\\shimx64.efi",
     ] {
         let b = boot(&healed(f, true));
         assert_eq!(creates(&b), 0, "{f}: {b}");

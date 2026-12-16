@@ -11995,8 +11995,14 @@ impl Builder<'_> {
             return None;
         }
         let path = norm(&s(e, "file")?);
-        let dir = efi_dir_of(&path)?;
-        let name = path.rsplit('\\').next().unwrap_or_default();
+        // EFI\ID\NAME exactly: grub-install writes nothing deeper.
+        let parts: Vec<&str> = path.split('\\').collect();
+        let [efi, dir, name] = parts[..] else {
+            return None;
+        };
+        if efi != "efi" || dir == "boot" {
+            return None;
+        }
         let n = self.boot_names();
         let (_, id, shim) = self.grub_efi_written.as_ref()?;
         (dir.eq_ignore_ascii_case(id)

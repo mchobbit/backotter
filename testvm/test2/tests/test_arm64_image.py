@@ -202,7 +202,8 @@ def spec_menu(test=True, serial="ttyS0", hide_restore=False, timeout=None, lowme
             '    set bko_default="other>$bko_leaf"\n'
             "fi\n"
             f"if regexp '^other>({harmless})$' \"$bko_default\"; then\n"
-            '    set default="$bko_default"\n    set timeout="$bko_timeout"\nfi\n'
+            '    set default="$bko_default"\n    set timeout="$bko_timeout"\n'
+            + ("    terminal_input console\n" if serial == "ttyS0" else "") + "fi\n"
             "# An entry by its id path, for the QEMU tests.\n"
             'if [ -n "$bko_entry" ]; then set default="$bko_entry"; set timeout=1; fi\n\n'
             + entry("Restore this PC", "bko-restore-ram", top + "toram bko.lowmem=auto bko.restore", "")
@@ -241,6 +242,23 @@ def boot_env_default(head, value):
     tests = [re.search(r"""^\s*if regexp '([^']*)' "\$bko_default"; then$""", line) for line in head]
     (harmless,) = [m[1] for m in tests if m]
     return v if re.search(harmless, v) else None
+
+
+def applied_branch(head):
+    """The lines inside the head's branch that takes boot.env's default (BOOT_ENV_CFG's "if regexp
+    '^other>(...)$' "$bko_default"; then" up to its own fi), comments left out."""
+    (start,) = [n for n, line in enumerate(head) if re.match(r"""\s*if regexp '\^other>\(""", line)]
+    depth, out = 0, []
+    for line in head[start + 1:]:
+        if re.match(r"\s*if\b", line):
+            depth += 1
+        elif re.match(r"\s*fi\b", line):
+            if not depth:
+                return out
+            depth -= 1
+        if not line.strip().startswith("#"):
+            out.append(line.strip())
+    raise AssertionError("the branch has no fi")
 
 
 class BootMenuHarness(unittest.TestCase):
@@ -389,6 +407,157 @@ class BootMenuHarness(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("Restore this PC", detail)
         self.assertIsNone(BT.grub_countdown(late))
+
+    def test_menu_spec_keys_from_the_console(self):
+        # spec_menu, as make-img.sh writes the head: a boot.env default taken reads keys from the
+        # console alone (amd64), its timeout first; arm64's menu has no such line.
+        self.assertEqual(applied_branch(head_lines(spec_menu())),
+                         ['set default="$bko_default"', 'set timeout="$bko_timeout"', "terminal_input console"])
+        self.assertEqual(applied_branch(head_lines(spec_menu(serial="ttyAMA0"))),
+                         ['set default="$bko_default"', 'set timeout="$bko_timeout"'])
+
+    def test_make_img_boot_env_takes_serial_keys_off(self):
+        # make-img.sh's BOOT_ENV_CFG: its @SERIAL_KEYS@ marker last in the branch that takes the
+        # default, and SERIAL_KEYS put there only with SERIAL_CFG (amd64).
+        cfg = make_img_cfg("BOOT_ENV_CFG")
+        branch = applied_branch(cfg.splitlines())
+        self.assertEqual(branch[0], 'set default="$bko_default"')
+        self.assertEqual(branch[-1], "@SERIAL_KEYS@")
+        self.assertEqual(cfg.count("@SERIAL_KEYS@"), 1)
+        bash = shutil.which("bash")
+        if not bash or subprocess.run([bash, "-c", "((BASH_VERSINFO[0] >= 4))"]).returncode:
+            self.skipTest("needs bash 4, as make-img.sh does")
+        with open(MAKE_IMG) as f:
+            text = f.read()
+        start = text.index("IFS= read -r -d '' BOOT_ENV_CFG <<'EOF'")
+        end = text.index("\n", text.index("BOOT_ENV_CFG=${BOOT_ENV_CFG//$'@SERIAL_KEYS@\\n'/$SERIAL_KEYS}")) + 1
+        for arch, want in (("amd64", ["terminal_input console"]), ("arm64", [])):
+            with self.subTest(arch=arch):
+                r = subprocess.run([bash, "-c", f"arch={arch} CONFIG_PART=3 BOOT_ENV_TIMEOUT=10\n"
+                                    + text[start:end] + 'printf "%s" "$BOOT_ENV_CFG"'],
+                                   capture_output=True, text=True, check=True)
+                self.assertNotIn("@", r.stdout)
+                got = applied_branch(r.stdout.splitlines())
+                self.assertEqual(got[:1], ['set default="$bko_default"'])
+                self.assertEqual([ln for ln in got if ln.startswith("terminal_")], want)
+                if want:
+                    self.assertEqual(got[-1], "terminal_input console")
+
+    def test_countdown_tick(self):
+        raw = (b"\x1b[48;01H   The highlighted entry will be executed automatically in 5s.                 \x1b[07;78H"
+               b"\x1b[48;01H   The highlighted entry will be executed automatically in 4s.    ")
+        self.assertEqual(BT.countdown_tick().search(raw)[1], b"5")
+        self.assertEqual(BT.countdown_tick(5).search(raw)[1], b"4")
+        self.assertIsNone(BT.countdown_tick(4).search(raw))
+        self.assertEqual(BT.countdown_tick().search(b"executed \x1b[0mautomatically in\x1b[1m 12 s")[1], b"12")
+        # "in 14s" is no tick under 5.
+        self.assertIsNone(BT.countdown_tick(5).search(b"executed automatically in 14s"))
+        # The noise: no key that does anything in GRUB's menu, but a key (the space).
+        self.assertEqual(BT.SERIAL_NOISE, "\x00 ")
+        self.assertFalse(set(BT.SERIAL_NOISE) & set("ec\r\n\x1b0123456789^v"))
+        self.assertEqual(BT.NOISE_MODES, ("bios",))
+
+    def noisy_console(self, serial, after=b""):
+        """A Console on a pipe that holds SERIAL (what the guest printed), its log in a temporary
+        file, AFTER put on the pipe once something is sent to the guest (what it printed after the
+        noise); returns it, the log's path and what was sent to the guest."""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        r, w = os.pipe()
+        os.write(w, serial)
+        self.addCleanup(os.close, w)
+        sent = io.BytesIO()
+
+        class Guest:
+            def write(self, data):
+                nonlocal after
+                sent.write(data)
+                if after:
+                    os.write(w, after)
+                    after = b""
+
+            def flush(self):
+                pass
+        proc = mock.Mock(stdout=os.fdopen(r, "rb", buffering=0), stdin=Guest())
+        self.addCleanup(proc.stdout.close)
+        log_path = os.path.join(tmp, "serial.log")
+        log = open(log_path, "wb")
+        self.addCleanup(log.close)
+        return BT.Console(proc, log), log_path, sent
+
+    def grub_ticks(self, *secs):
+        return b"".join(b"\x1b[48;01H   The highlighted entry will be executed automatically in %ds.   " % n
+                        for n in secs)
+
+    def test_serial_noise_and_the_countdown_goes_on(self):
+        # A default from boot.env that reads no serial keys: the ticks go on after the noise,
+        # down to the kernel and the console.  Two ticks came in one read before the noise: it
+        # went in at the later one.
+        con, log_path, sent = self.noisy_console(
+            self.grub_ticks(5, 4), self.grub_ticks(3, 2, 1) + b"\x1b[2J[    0.000000] Linux version 7.2\r\nChoose [1-6]: ")
+        host = []
+        said, got = BT.serial_noise(con, log_path, host, "boot-env-serial-noise", timeout=5)
+        self.assertEqual((host, got), ([], None))
+        self.assertIn("at 4 s of GRUB's countdown, which went on", said)
+        self.assertNotIn("kernel", said)
+        self.assertEqual(sent.getvalue(), b"\x00 ")
+        # The console's menu is still there for boot()'s wait.
+        self.assertEqual(con.expect(BT.MENU, BT.LOGIN, BT.FAILURE, timeout=1), 0)
+
+    def test_serial_noise_at_the_last_tick(self):
+        # The noise at 1 s: GRUB prints no 0 s tick, the kernel's start says the countdown went on.
+        con, log_path, sent = self.noisy_console(self.grub_ticks(5, 4, 3, 2, 1),
+                                                 b"\x1b[2J[    0.000000] Linux version 7.2\r\nChoose [1-6]: ")
+        host = []
+        said, got = BT.serial_noise(con, log_path, host, "boot-env-serial-noise", timeout=5)
+        self.assertEqual((host, got), ([], None))
+        self.assertIn("at 1 s of GRUB's countdown, which went on (the kernel started)", said)
+        self.assertEqual(con.expect(BT.MENU, BT.LOGIN, BT.FAILURE, timeout=1), 0)
+
+    def test_serial_noise_and_a_tick_read_before_it(self):
+        # Ticks 5 and 4 in one read, then the noise, and GRUB stops: the 4 tick, printed before
+        # the noise, proves nothing.
+        con, log_path, sent = self.noisy_console(self.grub_ticks(5, 4))
+        host = []
+        with mock.patch.object(BT, "NOISE_WAIT_S", 0.3), self.assertRaises(TimeoutError) as e:
+            BT.serial_noise(con, log_path, host, "boot-env-serial-noise", timeout=5)
+        self.assertIn("countdown stopped at 4 s", str(e.exception))
+        self.assertEqual([(n, ok) for n, ok, _ in host], [("boot-env-serial-noise", False)])
+
+    def test_serial_noise_and_the_countdown_stops(self):
+        # An image from before the fix: GRUB reads the space, clears the countdown and waits.
+        con, log_path, sent = self.noisy_console(self.grub_ticks(5) + b"\x1b[48;01H" + b" " * 70)
+        host = []
+        with mock.patch.object(BT, "NOISE_WAIT_S", 0.3), self.assertRaises(TimeoutError) as e:
+            BT.serial_noise(con, log_path, host, "boot-env-serial-noise", timeout=5)
+        self.assertIn("countdown stopped at 5 s", str(e.exception))
+        self.assertEqual(sent.getvalue(), b"\x00 ")
+        ((name, ok, detail),) = host
+        self.assertEqual((name, ok), ("boot-env-serial-noise", False))
+        self.assertIn("which stopped: no tick and no kernel in 0.3 s", detail)
+
+    def test_serial_noise_without_a_countdown(self):
+        # The console came first (no countdown seen): FAIL, no noise, and boot() gets the match.
+        con, log_path, sent = self.noisy_console(b"[    0.000000] Linux version 7.2\r\nChoose [1-6]: ")
+        host = []
+        said, got = BT.serial_noise(con, log_path, host, "boot-env-serial-noise", timeout=5)
+        self.assertEqual((said, got), (None, 0))
+        self.assertEqual([(n, ok) for n, ok, _ in host], [("boot-env-serial-noise", False)])
+        self.assertEqual(sent.getvalue(), b"")
+
+    def test_boot_env_noise_only_under_bios(self):
+        # --boot-env: the noise on its first boot (the boot.env default) under BIOS only; never
+        # on the second, whose boot.env is ignored (serial keys kept, its countdown may stop).
+        for mode, noise in (("bios", "boot-env-serial-noise"), ("uefi", None), ("uefi-secureboot", None)):
+            with self.subTest(mode=mode), mock.patch.object(BT, "menu_cfg", return_value=b"set timeout=3\n"), \
+                    mock.patch.object(BT, "boot", return_value=True) as boot, mock.patch("builtins.print"):
+                self.assertTrue(BT.run_job("i.img", "linux", mode, "usb", "/o/b.log", 300, "u", None, "amd64",
+                                           [], "boot-env", None))
+            first, second = boot.call_args_list
+            self.assertEqual((first.kwargs["job"], first.kwargs["noise"]), ("env-applied", noise))
+            self.assertEqual(first.kwargs["countdown"], ("boot-env-countdown", 5))
+            self.assertEqual(second.kwargs["job"], "env-ignored")
+            self.assertIsNone(second.kwargs.get("noise"))
 
     def test_default_restore(self):
         # --default-restore (boot-menu.md, "Automatic low-RAM mode"): which side of the edge,
@@ -1146,6 +1315,16 @@ class MakeImgMenu(unittest.TestCase):
         if arch == "amd64":
             for w in ("serial --unit=0 --speed=115200", "terminal_input console serial", "terminal_output console serial"):
                 self.assertIn(w, text)
+        # A boot.env default taken reads keys from the console alone (amd64, with the serial
+        # terminal; boot-menu.md, "Headless boxes"): the branch that takes it ends so; arm64's
+        # menu has no such line.
+        branch = applied_branch(head)
+        self.assertEqual(branch[0], 'set default="$bko_default"')
+        self.assertEqual(branch.count("terminal_input console"), 1 if arch == "amd64" else 0, branch)
+        if arch == "amd64":
+            self.assertEqual(branch[-1], "terminal_input console", branch)
+        self.assertEqual([ln.strip() for ln in head if ln.strip() == "terminal_input console"],
+                         ["terminal_input console"] if arch == "amd64" else [])
         self.assertRegex(text, r'load_env --skip-sig --file "?\(\$bko_disk,gpt3\)/backotter/boot\.env"? '
                                r'bko_default bko_timeout\n')
         for h in BT.HARMLESS:

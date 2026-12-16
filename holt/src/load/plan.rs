@@ -913,6 +913,8 @@ fn check_listed(
         sys,
         &built.made,
     ));
+    // ZimaOS: its fixed PARTUUIDs on a disk here that isn't a target.
+    problems.extend(super::zimaos::host_problems(layout, &system, &mapping));
     problems.extend(built.coded_problems());
     problems.extend(no_archiver);
     problems.extend(raw_problems);

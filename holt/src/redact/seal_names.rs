@@ -137,12 +137,47 @@ impl Sealer {
             let trimmed = orig.trim();
             self.sub(trimmed, &pseudo, Edge::Word);
             self.sub(trimmed, &pseudo, Edge::Left);
+            let collapsed = trimmed
+                .split(' ')
+                .filter(|w| !w.is_empty())
+                .collect::<Vec<_>>();
+            // In a blob as a firmware writes it: trimmed, its runs of
+            // spaces as one (EDK2's BmEliminateExtraSpaces, in the
+            // description of a disk's own boot entry), and as udev's
+            // by-id link has it (a kernel command line in optional data).
+            for f in [
+                trimmed.to_string(),
+                collapsed.join(" "),
+                collapsed.join("_"),
+                trimmed.replace(' ', "_"),
+            ] {
+                if f != orig {
+                    self.name_bin(&f, &pseudo);
+                }
+            }
             if orig.contains(' ') {
-                self.sub(
-                    orig.trim().replace(' ', "_"),
-                    pseudo.replace(' ', "_"),
-                    Edge::Word,
-                );
+                // In text as udev's by-id link has it: each run of spaces
+                // as one _ (udev_replace_whitespace), and each space as
+                // one; and with each run as one space, as a firmware's
+                // boot entry has it (the dump's `description` of the
+                // entry, beside its UTF-16 in the load option).  As its
+                // stand-in in a blob (`name_bin` above), not the
+                // pseudonym: that maps back to the serial with its
+                // spaces, so the redacted dump wouldn't map back to the
+                // form (`bugreport::check_plan`).
+                let mut text_forms = vec![collapsed.join("_"), trimmed.replace(' ', "_")];
+                if collapsed.join(" ") != trimmed {
+                    text_forms.push(collapsed.join(" "));
+                }
+                for f in text_forms {
+                    let t = self
+                        .r
+                        .bin_text
+                        .iter()
+                        .find(|(x, _)| *x == f)
+                        .map_or_else(|| pseudo.replace(' ', "_"), |(_, t)| t.clone());
+                    self.sub(f, t, Edge::Word);
+                }
             }
         }
         if dash && wordy {
@@ -152,6 +187,8 @@ impl Sealer {
                 pseudo.replace('-', "--"),
                 Edge::Word,
             );
+            // A kernel command line's /dev/mapper/ path in a load option.
+            self.name_bin(&orig.replace('-', "--"), &pseudo.replace('-', "--"));
         }
         match kind {
             Kind::Label => {
@@ -182,7 +219,18 @@ impl Sealer {
                     for (f, t) in forms {
                         self.sub(format!("{pre}{f}"), format!("{pre}{t}"), Edge::Word);
                         self.sub(format!("{pre}\"{f}\""), format!("{pre}\"{t}\""), Edge::Any);
+                        // In a blob (root=LABEL= in a load option's
+                        // optional data): a wordy name's own forms have
+                        // it there (`name_bin`, and the udev form below),
+                        // a short one has it only here.
+                        if !wordy {
+                            self.name_bin_after(pre, &f, &t, Some(Edge::Word));
+                            self.name_bin_after(&format!("{pre}\""), &f, &t, Some(Edge::Right));
+                        }
                     }
+                }
+                if wordy && udev_encode(orig) != orig {
+                    self.name_bin(&udev_encode(orig), &udev_encode(&pseudo));
                 }
                 // FreeBSD's /dev/gpt/, /dev/label/ and /dev/ufs/ nodes of
                 // it, as GEOM mangles it (my%20disk): fstab's specs and
@@ -241,6 +289,9 @@ impl Sealer {
                     format!("/home/{pseudo}"),
                     Edge::Right,
                 );
+                if !wordy {
+                    self.name_bin_after("/home/", orig, &pseudo, Some(Edge::Right));
+                }
                 self.sub(
                     format!("USERDATA/{orig}_"),
                     format!("USERDATA/{pseudo}_"),

@@ -23,10 +23,14 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
 
 if os.geteuid() == 0:
     # A run past the root check kexecs an installer that erases a disk.
@@ -36,7 +40,12 @@ TESTVM = Path(__file__).resolve().parents[2]
 SCRIPT = TESTVM / "realworld" / "centos-bootstrap.sh"
 QEMU = TESTVM / "realworld" / "centos-bootstrap-qemu.sh"
 BS1 = TESTVM / "realworld" / "backshot1"
-BASH = shutil.which("bash")
+# The scripts are bash 4.4's (mapfile -d, ...), as CentOS and the farm's hosts
+# have it; the Mac's /bin/bash is 3.2, which reads only some of their lines.
+BASH44 = shtools.bash(4, 4)
+BASH = BASH44 or shutil.which("bash")
+NEW_BASH = unittest.skipUnless(BASH44, "centos-bootstrap.sh and centos-bootstrap-qemu.sh need bash 4.4 or newer "
+                                       "(on a Mac, Homebrew's bash)")
 TEXT = SCRIPT.read_text()
 QTEXT = QEMU.read_text()
 UUIDS = {"/": "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0", "/home": "1a2b3c4d-5e6f-4a8b-9c0d-e1f2a3b4c5d6",
@@ -82,6 +91,7 @@ def exe(path, text):
     os.chmod(path, 0o755)
 
 
+@NEW_BASH
 class Base(unittest.TestCase):
     def sh(self, body, env=None):
         script = "set -euo pipefail\n" + CONSTANTS + "".join(function(f) for f in FUNCTIONS) + body
@@ -98,6 +108,7 @@ class Base(unittest.TestCase):
         return self.out(f"kickstart_text {serial} {host} {keys} {out} '{KEY}' {size} {sshd} '{screen}'")
 
 
+@NEW_BASH
 class Arguments(unittest.TestCase):
     """Everything before the root check: a good command line gets as far as
     "run it as root", a bad one stops with its reason first."""
@@ -690,6 +701,7 @@ def qfunction(name):
 
 
 class Rehearsal(unittest.TestCase):
+    @NEW_BASH
     def test_syntax(self):
         for f in (SCRIPT, QEMU):
             r = subprocess.run([BASH, "-n", str(f)], capture_output=True, text=True)
@@ -783,6 +795,7 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout)
         return [x for x in r.stdout.splitlines() if x.startswith("  FAIL")], r.stdout
 
+    @NEW_BASH
     def test_keep_screen_on_checks(self):
         good = "root=x ro consoleblank=0 video=HDMI-A-1:1920x1080@60e rhgb quiet"
         fails, out = self.screen("BOOT_IMAGE=y " + good, good)
@@ -936,8 +949,7 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual((out, list(d.iterdir())), ("rc=0\n", []))
 
     def test_hmp_through_qmp(self):
-        d = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, d, True)
+        d = shtools.sock_dir(self)     # (TMPDIR's is too long a socket path on a Mac)
         sock = d / "qmp-centos.sock"
         server = textwrap.dedent("""\
             import json, socket, sys

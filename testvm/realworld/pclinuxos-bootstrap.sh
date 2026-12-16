@@ -12,8 +12,9 @@
 #             not a USB disk, not the stick's, not the one ISO or KEYS_DIR
 #             is on
 #   ISO       pclinuxos64-kde-2026.11.iso (pinned by SHA-256 below), in a
-#             directory that also holds rpms/ with the pinned openssh-server
-#             RPM (the ISO has no sshd) and, beside the ISO or beside this
+#             directory that also holds the pinned openssh-server RPM (the ISO
+#             has no sshd), in rpms/ or beside the ISO (where backshot1
+#             bootstrap --input puts every input) and, beside the ISO or beside this
 #             script, install.sh (testvm/pclinuxos/install.sh); each run's
 #             log is kept there as install-DATE-exitRC.log, and the wiped
 #             disk's partition GUIDs in old-partuuids until a run gets as far
@@ -49,8 +50,10 @@
 # password in /root/tester-password (mode 600, printed nowhere).
 #
 # Checked before it says it is done: the NVRAM entry names this disk's ESP
-# and is first in BootOrder; the kernel has nvme and nvme_core built in, or
-# its image holds them; the image's init makes the root device from / 's
+# and is first in BootOrder; the kernel has the disk's drivers built in, or
+# its image holds them (nvme and nvme_core for an NVMe disk, ahci and sd_mod
+# for a SATA one); it has the driver of one of the wired interfaces the stick
+# sees (igc, e1000e, ...); the image's init makes the root device from / 's
 # UUID; grub.cfg boots a kernel and names no other disk's system; the host
 # key, by cmp.  Prints BKO-PCLINUXOS-INSTALL-OK.
 # pclinuxos-bootstrap-qemu.sh rehearses it in QEMU.
@@ -100,6 +103,37 @@ wired_ifaces() {
         [[ -e $i/device && $(cat "$i/type" 2>/dev/null) == 1 && ! -e $i/wireless && ! -e $i/phy80211 ]] || continue
         echo "${i##*/}"
     done
+}
+# nic_driver IFACE [SYS]: the kernel module (else the driver) behind IFACE.
+nic_driver() {
+    local d=${2:-/sys/class/net}/$1/device/driver m
+    if m=$(readlink -f "$d/module") && [[ -n $m && -e $m ]]; then echo "${m##*/}"; return 0; fi
+    m=$(readlink -f "$d") && [[ -n $m && -e $m ]] || return 1
+    echo "${m##*/}"
+}
+# disk_modules TRAN: the drivers a root disk on that transport (lsblk's TRAN)
+# needs, by module file name.
+disk_modules() {
+    case $1 in
+        nvme) echo nvme nvme-core ;;
+        sata) echo ahci sd_mod ;;
+        *) return 1 ;;
+    esac
+}
+# has_module MODDIR NAME: kernel MODDIR (/lib/modules/K) has module NAME
+# built in or as a file (- and _ alike, as modprobe takes them).
+has_module() {
+    local re=${2//[-_]/[-_]}
+    grep -qE "/$re\.ko" "$1/modules.builtin" 2>/dev/null ||
+        [[ -n $(find "$1" \( -name "${2//-/_}.ko*" -o -name "${2//_/-}.ko*" \) -print -quit 2>/dev/null) ]]
+}
+# find_rpm DIR: the pinned openssh-server RPM, in DIR/rpms/ or in DIR.
+find_rpm() {
+    local f
+    for f in "$1/rpms/$SSH_RPM" "$1/$SSH_RPM"; do
+        [[ -s $f ]] && { echo "$f"; return 0; }
+    done
+    return 1
 }
 # find_installer ISO SELF: install.sh, beside the ISO (the drive's
 # backshot1/pclinuxos/), beside this script, or in the repository.
@@ -296,16 +330,20 @@ grep -qw squashfs /proc/filesystems || modprobe squashfs || die "this stick has 
 say "stick: kernel $(uname -r)"
 for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub; do [[ -s $KEYS/$f ]] || die "no $KEYS/$f"; done
 [[ -s $ISO ]] || die "no $ISO"
-[[ -s $INPUTS/rpms/$SSH_RPM ]] || die "no $INPUTS/rpms/$SSH_RPM"
+RPM=$(find_rpm "$INPUTS") || die "no $SSH_RPM in $INPUTS/rpms/ or $INPUTS"
 INSTALLER=$(find_installer "$ISO" "$FROM") || die "no install.sh beside $ISO or $FROM (testvm/pclinuxos/install.sh)"
 mapfile -t IFACES < <(wired_ifaces /sys/class/net)
 [[ ${#IFACES[@]} -gt 0 ]] || die "the stick sees no wired network interface, so the installed system would have none configured"
+NICS=()
+for i in "${IFACES[@]}"; do NICS+=("$(nic_driver "$i" || echo unknown)"); done
 say "checking the RPM and the ISO"
-[[ $(sha256sum <"$INPUTS/rpms/$SSH_RPM" | cut -d' ' -f1) == "$SSH_RPM_SHA256" ]] || die "$INPUTS/rpms/$SSH_RPM doesn't match its pinned SHA-256"
+[[ $(sha256sum <"$RPM" | cut -d' ' -f1) == "$SSH_RPM_SHA256" ]] || die "$RPM doesn't match its pinned SHA-256"
 sum=$(sha256sum <"$ISO" | cut -d' ' -f1)
 [[ $sum == "$ISO_SHA256" ]] || die "$ISO's SHA-256 is $sum, not the pinned $ISO_SHA256"
 DISK=$(find_disk "$SERIAL" "$INPUTS" "$KEYS") || exit 1
-say "target: $DISK ($SERIAL, $(lsblk -dno SIZE,MODEL "$DISK" | tr -s ' ')), host name $HOSTNAME_, wired: ${IFACES[*]}, install.sh $(sha256sum <"$INSTALLER" | cut -c1-12)"
+TRAN=$(lsblk -dno TRAN "$DISK" | tr -d ' ')
+DISK_MODS=$(disk_modules "$TRAN") || die "$DISK's transport is \"${TRAN:-none}\": the checks know NVMe's and SATA's drivers only"
+say "target: $DISK ($SERIAL, $TRAN, $(lsblk -dno SIZE,MODEL "$DISK" | tr -s ' ')), host name $HOSTNAME_, wired: ${IFACES[*]} (${NICS[*]}), install.sh $(sha256sum <"$INSTALLER" | cut -c1-12)"
 
 # --- Wipe --------------------------------------------------------------------------------
 unmount_all
@@ -331,7 +369,7 @@ udevadm settle
 say "install.sh"
 t0=$SECONDS
 run_installer --firmware uefi --hostname "$HOSTNAME_" --user tester --no-os-prober \
-    --rpm "$INPUTS/rpms/$SSH_RPM" "$SSH_RPM_SHA256" "$DISK" auto "$ISO"
+    --rpm "$RPM" "$SSH_RPM_SHA256" "$DISK" auto "$ISO"
 say "install.sh took $((SECONDS - t0)) s"
 
 # --- The target again (install.sh has unmounted it): identity, then the checks -----------
@@ -382,12 +420,20 @@ for k in "${KVERS[@]}"; do
     init=$(in_t sh -c "zcat $img | cpio -i --quiet --to-stdout init")
     [[ $(head -n 1 <<<"$init") == '#!/bin/nash' ]] || die "$img's init isn't nash's"
     grep -qE "^mkrootdev .*UUID=$root_uuid" <<<"$init" || die "$img's init doesn't make the root device from UUID=$root_uuid: $(grep '^mkrootdev' <<<"$init" || echo 'no mkrootdev')"
-    for m in nvme nvme-core; do
-        if grep -qE "/$m\.ko" "$T/lib/modules/$k/modules.builtin"; then echo "$k: $m is built into the kernel"
-        elif grep -qE "(^|/)$m\.ko" <<<"$files"; then echo "$k: $m is in $img"
-        else die "$k: $m is neither built in nor in $img"
+    for m in $DISK_MODS; do
+        re=${m//[-_]/[-_]}
+        if grep -qE "/$re\.ko" "$T/lib/modules/$k/modules.builtin"; then echo "$k: $m is built into the kernel"
+        elif grep -qE "(^|/)$re\.ko" <<<"$files"; then echo "$k: $m is in $img"
+        else die "$k: $m ($TRAN disk) is neither built in nor in $img"
         fi
     done
+    # The network BackShot1 reaches it by: one wired interface's driver.
+    nic=""
+    for n in "${NICS[@]}"; do
+        if has_module "$T/lib/modules/$k" "$n"; then nic=$n; break; fi
+    done
+    [[ -n $nic ]] || die "$k has no driver for the wired interfaces ${IFACES[*]} (${NICS[*]}): the installed system would have no network"
+    echo "$k: $nic, the driver of a wired interface, is there"
     echo "$img: $(grep '^mkrootdev' <<<"$init")"
 done
 cfg=$T/boot/grub2/grub.cfg

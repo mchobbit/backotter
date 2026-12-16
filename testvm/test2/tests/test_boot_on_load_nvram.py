@@ -14,6 +14,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
+
 TESTVM = Path(__file__).resolve().parents[2]
 SCRIPT = TESTVM / "holttest1d" / "boot-on-load-nvram.sh"
 CORPUS = TESTVM.parent / "holt" / "tests" / "corpus" / "ubuntu24-uefi" / "src.json"
@@ -184,6 +187,10 @@ class Refusals(Fake):
         self.assertEqual(self.out.exists(), mine)
 
     def test_refusals(self):
+        # A refusal after OUT_DIR is made removes it with GNU rm's --one-file-system.
+        if not shtools.gnu_bin(self.d / "testvm" / "bin", "rm"):
+            self.skipTest("the script's refusals remove what they made with GNU rm (--one-file-system): "
+                          "needs it (on a Mac, Homebrew's coreutils)")
         self.refused(self.run_it(self.run_dir), "usage:")
         self.refused(self.run_it("--port", "22", self.run_dir, self.out), "--port 22")
         self.refused(self.run_it(self.run_dir, self.out, nvram=False), "HT_NVRAM=1")

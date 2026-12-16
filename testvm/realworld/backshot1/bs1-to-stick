@@ -319,12 +319,13 @@ esp=$(lsblk -lnpo NAME,FSTYPE,LABEL "/dev/$disk" | awk '$2 == "vfat" && $3 == "E
 [[ -n $esp ]] || die "/dev/$disk has no vfat partition labelled ESP"
 part=$(cat "/sys/class/block/${esp##*/}/partition")
 
-# With the switch, read where it is mounted already, as bs1-stick-switch wrote
-# it there: Linux won't mount it read-only beside a read-write mount.
-m=''
-[[ -z ${STICK_SWITCH:-} ]] || m=$(findmnt -rno TARGET -S "$esp" 2>/dev/null | head -n 1)
+# Read where it is mounted already, and never unmounted there: ZimaOS mounts
+# every USB FAT partition read-write (/media/ESP), as a desktop may, and Linux
+# won't mount it read-only beside that.  There bs1-stick-switch wrote it too.
+m=$(findmnt -rno TARGET -S "$esp" 2>/dev/null | head -n 1)
 if [[ -n $m ]]; then
     tmp=$(printf '%b' "$m")
+    say "the stick's ESP ($esp) is mounted at $tmp already: reading it there"
 else
     tmp=$(mktemp -d)
     mount -o ro "$esp" "$tmp" || die "can't mount $esp"

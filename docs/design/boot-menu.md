@@ -1,6 +1,6 @@
 # A shorter boot menu for the Linux rescue image
 
-Status: spec, approved by the user 2026-12-11 with every recommendation (OQ1-OQ4); B2 built (f8bba166) and later steps since. 2026-12-15: "Other Options and the low-RAM entries" approved by the user with every recommendation (LO1-LO4); the user said "proceed" 2026-12-15: LR1-LR6 built and tested (LR6: a `--test` image from main 91b6ac3d passed all 21 Linux boot modes, and Bazzite restored in the low-RAM mode at 2 and 1.5 GiB); LR7 (the image round from Bigfoot, the A100) is left for the user. Later on 2026-12-15, "Automatic low-RAM mode" (the user): the top two switch to low-RAM mode by themselves under 2.5 GiB, the low-RAM entries, the hint and Advanced are gone, and Other Options holds Advanced's entries; built (AL1-AL4), its boot modes (AL5) not yet run. Later on 2026-12-15 the user moved the edge to 3.0 GiB of `MemTotal`, with the official minimum of 3.5 GiB installed (rescue-ram.md): "The edge" in that section.
+Status: spec, approved by the user 2026-12-11 with every recommendation (OQ1-OQ4); B2 built (f8bba166) and later steps since. 2026-12-15: "Other Options and the low-RAM entries" approved by the user with every recommendation (LO1-LO4); the user said "proceed" 2026-12-15: LR1-LR6 built and tested (LR6: a `--test` image from main 91b6ac3d passed all 21 Linux boot modes, and Bazzite restored in the low-RAM mode at 2 and 1.5 GiB); LR7 (the image round from Bigfoot, the A100) is left for the user. Later on 2026-12-15, "Automatic low-RAM mode" (the user): the top two switch to low-RAM mode by themselves under 2.5 GiB, the low-RAM entries, the hint and Advanced are gone, and Other Options holds Advanced's entries; built (AL1-AL4) and tested (AL5, "AL5 results": a `--test` image from main 0e8ceca3, at the 3.0 GiB edge, passed all 23 Linux boot modes, uefi-default-restore-2g and -4g among them, and Bazzite restored from the top "Restore this PC" at 2 GiB, which switched to low-RAM mode by itself). Later on 2026-12-15 the user moved the edge to 3.0 GiB of `MemTotal`, with the official minimum of 3.5 GiB installed (rescue-ram.md): "The edge" in that section.
 The user proposed this on 2026-12-11 "for discussion"; their answers so far are
 under Decisions. Linux image only (amd64 and arm64, both from `stick/make-img.sh`).
 The other six platforms keep their own loaders and menus.
@@ -451,8 +451,8 @@ Other Options...                    other
 ## Automatic low-RAM mode (the user, 2026-12-15)
 
 Status: asked for by the user 2026-12-15, after LR6, and built the same day
-(AL1-AL4 below); its boot modes (AL5: uefi-default-restore-2g and -4g) not yet
-run on the farm. It replaces the low-RAM entries, the hint (LR4) and Advanced,
+(AL1-AL4 below), and tested on the farm the same day at the 3.0 GiB edge (AL5:
+"AL5 results"). It replaces the low-RAM entries, the hint (LR4) and Advanced,
 above. The user: "The default entry should switch to low-RAM is <2.5 GiB.
 Please remove the 'low RAM' entries from the GRUB submenu, unless you can
 think of a compelling reason to keep them."
@@ -574,8 +574,57 @@ Boot modes (stick/boot-modes.sh): `uefi-default-restore-2g` (2048 MiB) and
 `uefi-default-restore-4g` (4096 MiB; it was `-3g`, 3072 MiB, before the edge
 moved to 3.0 GiB, where a 3 GiB guest switches).
 stick-backup-qemu.py's `bko_entry` paths are `other>bko-*-serial`.
-testvm/restmem/inimage.sh takes boot-test's `TEST_DEFAULT`, so it needs an
-image with this menu.
+testvm/restmem/inimage.sh takes boot-test's `TEST_DEFAULT` (or an older menu's
+alias); its `--default` (AL5) boots the top "Restore this PC" itself, made the
+overlay's default with its command line as built but for `bko.restore`, blanked
+in place so that the console shows its menu for img-boot.py: the initrd then
+decides as on a real PC of that size, and inimage-inner.sh runs load under
+`lowmem_cap` whenever the image is in low-RAM mode (`bko.lowmem` or the mark).
+
+**AL5 results (2026-12-15).** A `--test` image built on Chopin from main
+0e8ceca3 (the edge at 3.0 GiB), `backotter-live-linux-dev.20261215.0e8ceca-amd64.img`
+(sha256 9fc18de3...), with a bko-holt built by `build-holt.sh linux` from
+d4a2e470 (holt/ is the same at 0e8ceca3; not promoted; rustic-bko
+0.12.0+backotter.8 and bko-rescue 0.1.0 from Chopin's bko-bin and rescue-bin).
+Not an image round: nothing promoted, published or pinned (the Bazzite run's
+pin was a T2_HOST_ROOT of its own, deleted after).
+
+- **Boot modes** (`stick/boot-modes.sh`, width 1, on Czerny, Cage, Copland and
+  Chopin; the zoo attached to all but uefi-backup-ram and
+  uefi-restore-ram-otherdisk): all 23 Linux modes PASS, 0 failed checks,
+  ro-boot-zoo ok on all 21 with it: bios, uefi, uefi-secureboot, cdrom,
+  cdrom-uefi, bios-2stick, uefi-2stick, uefi-secureboot-2stick,
+  uefi-2stick-oldmenu, the three toram, the three toram-lowmem (casper's own
+  fall-back through `other>bko-rescue-toram-serial`), the three toram-repo,
+  uefi-backup-ram, uefi-restore-ram-otherdisk, uefi-boot-env (the aliases), and
+  the two new ones. menu-top, menu-timeout, menu-restore, menu-lowmem and
+  menu-paths (all 9 paths the harness boots) passed on every mode.
+  - uefi-default-restore-2g (2048 MiB, `MemTotal` 2,001,964 kB): no RAM copy
+    (/cdrom iso9660 on the stick), the mark 2001964, lowmem_mode "automatic:
+    under 3.0 GiB of RAM", the cap line (2 threads), zram0 1,955 MiB (all of
+    RAM, the drop-in `min(ram, 8192)`), the console's "This PC has 1.9 GiB of
+    RAM: running from this stick in low-RAM mode; leave it plugged in until the
+    restore ends.", the any-disk restore's "No backups found ..." over the zoo
+    (no prompt), m at its question.
+  - uefi-default-restore-4g (4096 MiB, `MemTotal` 3,996,964 kB): copied to RAM
+    (854 MiB in a tmpfs of 897), no mark, lowmem_mode off, no cap, zram0 half
+    (1,951 MiB), "Running from RAM: you may unplug the stick once it says so".
+- **Bazzite from the top "Restore this PC"** (`testvm/restmem/inimage.sh
+  --default`, 2048 MiB, 2 CPUs, Clementi; the A100's backup read from the REST
+  server read-only): PASS (load exit 0, no OOM kill) in 254 s. The initrd
+  logged "BackOtter: 1920248k of RAM, under 3.0 GiB: low-RAM mode, running
+  from the stick (no copy to RAM)", the console "This PC has 1.8 GiB of RAM:
+  running from this stick in low-RAM mode; leave it plugged in.", and load ran
+  under lowmem_cap ("low-RAM mode (automatic: under 3.0 GiB of RAM): the
+  archiver runs with 2 thread(s) ..."): tree anon peak 620 MiB, tree RSS peak
+  640 MiB, lowest available 741 MiB, zram 189 MiB stored in 132, zram0 1,875
+  MiB (all of `MemTotal`), the archiver at 2 threads by the cap (CPUs 0-1,
+  at most 13 OS threads), /run peak 22 MiB (rescue-ram.md's measured table).
+  LR6's `bko.lowmem` boot on the same host and backup: 277 s, 769 / 730 MiB,
+  600 MiB lowest.
+- Records: `~/backotter-work/al5-records/` on each of the five hosts (Clementi:
+  `~/backotter-work/restmem/al5-bazzite/`); the image, the bko-holt build, the
+  trees and the fetched repository deleted.
 
 | Step | What | Where |
 |------|------|-------|
@@ -583,7 +632,7 @@ image with this menu.
 | AL2 | `lowmem_mode`, the mark in `lowmem-zram` and checks.sh, the console's line, the hint removed | `stick/layer`, `stick/linux` |
 | AL3 | Paths and aliases: `boot.env`, `--boot-default` (LR3's paths as aliases), `bko_entry` | `holt/src/stick`, `boot-test.py`, `stick-backup-qemu.py` |
 | AL4 | `--default-restore` and the two boot modes; unit tests | `boot-test.py`, `boot-modes.sh`, `testvm/test2/tests` |
-| AL5 | A `--test` image from this commit: uefi-default-restore-2g and -4g, and the Linux boot modes | farm |
+| AL5 | A `--test` image from this commit: uefi-default-restore-2g and -4g, and the Linux boot modes; Bazzite from the top entry at 2 GiB (`inimage.sh --default`) (done 2026-12-15 from 0e8ceca3: 23/23 modes PASS, Bazzite PASS, "AL5 results") | farm |
 
 ## Decisions (the user, 2026-12-11)
 

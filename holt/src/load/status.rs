@@ -528,6 +528,7 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
     // On SteamOS, the image's manifest.json on the rootfs at /.
     // On Tiny Hat, TINYHAT's squashfs (it has no `/` of its own).
     // On Puppy, the frugal install's initrd.gz (load/puppy.rs).
+    // On ZimaOS, p7's upper_etc (live) or p8's .log (load/zimaos.rs).
     let restored = tree_up
         && match Family::of_layout(&layout.v) {
             None if crate::load::deepin::of(&layout.v).is_none()
@@ -539,6 +540,7 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
                 && crate::load::steamos::of(&layout.v).is_none()
                 && crate::load::tinyhat::of(&layout.v).is_none()
                 && crate::load::puppy::of(&layout.v).is_none()
+                && crate::load::zimaos::of(&layout.v).is_none()
                 && crate::load::easyos::of(&layout.v).is_none() =>
             {
                 sys.exists(&format!("{t}/etc/fstab")) && sys.exists(&format!("{t}/etc/os-release"))

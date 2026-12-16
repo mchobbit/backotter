@@ -21,10 +21,14 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
 
 if os.geteuid() == 0:
     # A run past the root check erases a disk.
@@ -745,6 +749,10 @@ class Guards(unittest.TestCase):
         LINKS {path: link target}; its status and output."""
         files, place, dirs = self.write_lists()
         with tempfile.TemporaryDirectory() as t:
+            # check_writes resolves with GNU realpath -m.
+            Path(t, "bin").mkdir()
+            if not shtools.gnu_bin(Path(t, "bin"), "realpath"):
+                self.skipTest("check_writes needs GNU realpath (-m) (on a Mac, Homebrew's coreutils)")
             root = Path(t, "target")
             for d in ("etc/default", "etc/ssh", "var/lib/dbus", "usr/sbin", "usr/share/zoneinfo/Etc"):
                 (root / d).mkdir(parents=True, exist_ok=True)
@@ -759,7 +767,8 @@ class Guards(unittest.TestCase):
                       f"WRITE_FILES='{' '.join(files)}'\nPLACE_FILES='{' '.join(place)}'\n"
                       f"WRITE_DIRS='{' '.join(dirs).replace('$USERNAME', 'tester')}'\n"
                       + function("check_writes") + "check_writes\necho fine\n")
-            r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30)
+            r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30,
+                               env={**os.environ, "PATH": f"{t}/bin:{os.environ['PATH']}"})
             return r.returncode, r.stdout
 
     def test_check_writes_on_a_fake_target(self):

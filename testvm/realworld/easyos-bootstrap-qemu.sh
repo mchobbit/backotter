@@ -101,7 +101,7 @@ fails=()
 die() { echo "easyos-bootstrap-qemu: $*" >&2; exit 1; }
 check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
 # What `backshot1 stage` copies of BackShot1's onto the drive (its scp line).
-BS1_SCRIPTS="common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi hold xcheck"
+BS1_SCRIPTS="common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi hold xcheck zimaos"
 
 mkdir -p "$W"
 W=$(cd "$W" && pwd)

@@ -6,7 +6,7 @@
 #
 #   cd ~/backotter-work/restmem-wt
 #   WEAR_TAG=RESTMEM:RUN ~/backotter-work/cmp-run.sh --reserve-ssd D M \
-#       testvm/restmem/inimage.sh WORK SRC_DISK MEM_MIB [--cpus N] [--no-toram | --lowmem] [--through STAGE] [--run-size SIZE] [--holt FILE] [--port P]
+#       testvm/restmem/inimage.sh WORK SRC_DISK MEM_MIB [--cpus N] [--no-toram | --lowmem | --default] [--through STAGE] [--run-size SIZE] [--holt FILE] [--port P]
 #
 # WORK is restmem.sh fetch's (WORK/disk.img, its repo/ and pw, WORK/repo.json's
 # snapshot_path) with the machine's layout.json at WORK/layout.json.  The image
@@ -22,7 +22,7 @@
 # img-boot.py picks Shell at the console and starts sshd with a key made for
 # this run; inimage-inner.sh (copied onto the repository disk) then runs load
 # and samples memory inside the guest.  Its records are copied to
-# RECORDS/inimage-MEM-cN-{toram|stick|lowmem}-STAMP (RECORDS: restmem.sh's records_of WORK),
+# RECORDS/inimage-MEM-cN-{toram|stick|lowmem|default}-STAMP (RECORDS: restmem.sh's records_of WORK),
 # one line goes to RECORDS/inimage.tsv, and the guest is powered off.  WORK/disk
 # is unmounted for the run (the guest has the disk) and mounted again after.
 # --run-size SIZE remounts the guest's /run that size (tmpfs size=, 1024M)
@@ -45,6 +45,16 @@
 # sizes zram0 for low RAM itself (lowmem-zram), and inimage-inner.sh runs
 # load under the image's own lowmem_cap (bko-stick-lib), as
 # bko-stick-restore does on that boot.
+# --default (boot-menu.md, "Automatic low-RAM mode"; implies --no-toram): the
+# top "Restore this PC" entry (bko-restore-ram) itself, made the overlay's
+# menu default, with its command line as built (a --test image's: the serial
+# console, toram bko.lowmem=auto), but for bko.restore, blanked in place (11
+# spaces, every copy of the menu), so that the console shows its menu for
+# img-boot.py rather than starting its own restore.  The initrd then decides
+# as on a real PC of MEM_MIB: under 3.0 GiB of MemTotal no RAM copy and the
+# mark /run/backotter-lowmem (low-RAM mode), else the copy; inimage-inner.sh
+# runs load under lowmem_cap whenever the image is in low-RAM mode
+# (bko.lowmem or the mark).
 # inimage.tsv's last column is the archiver's largest thread count sampled.
 # Exit: load's exit status inside the guest; 3 the guest never answered SSH.
 set -euo pipefail
@@ -56,13 +66,14 @@ export LC_ALL
 die() { echo "inimage: $*" >&2; exit 2; }
 say() { echo "inimage: $(date -u +%H:%M:%S) $*" >&2; }
 
-(($# >= 3)) || die "usage: inimage.sh WORK SRC_DISK MEM_MIB [--cpus N] [--no-toram | --lowmem] [--through STAGE] [--run-size SIZE] [--holt FILE] [--port P]"
+(($# >= 3)) || die "usage: inimage.sh WORK SRC_DISK MEM_MIB [--cpus N] [--no-toram | --lowmem | --default] [--through STAGE] [--run-size SIZE] [--holt FILE] [--port P]"
 W=$1 SRC=$2 MEM=$3; shift 3
-TORAM=1 LOWMEM='' THROUGH=close PORT=2796 CPUS=2 RUNSIZE='' HOLT=''
+TORAM=1 LOWMEM='' DEFAULT='' THROUGH=close PORT=2796 CPUS=2 RUNSIZE='' HOLT=''
 while (($#)); do
     case $1 in
         --no-toram) TORAM=''; shift ;;
-        --lowmem) TORAM='' LOWMEM=1; shift ;;
+        --lowmem) TORAM='' LOWMEM=1 DEFAULT=''; shift ;;
+        --default) TORAM='' DEFAULT=1 LOWMEM=''; shift ;;
         --cpus) CPUS=$2; shift 2 ;;
         --run-size) RUNSIZE=$2; shift 2 ;;
         --holt) HOLT=$2; shift 2 ;;
@@ -81,7 +92,7 @@ PIN=${T2_HOST_ROOT:-/bkoscratch/test2}/img-pin/linux
 if ss -ltn "sport = :$PORT" | grep -q LISTEN; then die "port $PORT is taken: give --port"; fi
 REC=${RESTMEM_RECORDS:-$HOME/backotter-work/restmem/$(basename "$W")}
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-BOOT=stick; [[ -z $TORAM ]] || BOOT=toram; [[ -z $LOWMEM ]] || BOOT=lowmem
+BOOT=stick; [[ -z $TORAM ]] || BOOT=toram; [[ -z $LOWMEM ]] || BOOT=lowmem; [[ -z $DEFAULT ]] || BOOT=default
 NAME=inimage-$MEM-c$CPUS-$BOOT${RUNSIZE:+-run$RUNSIZE}${HOLT:+-holt}-$STAMP
 V=$W/$NAME          # the run's disks and key (deleted at the end)
 OUT=$REC/$NAME      # its records
@@ -146,10 +157,10 @@ for off, data in bt.default_patches(img, tmp, toram):
     bt.write_overlay(qcow, img, off, data, tmp)
 print("toram default:", toram)
 PY
-elif [[ -n $LOWMEM ]]; then
-    python3 -I - "$STICK" "$PIN/rescuer.img" "$V/stick.qcow2" "$V" <<'PY'
+elif [[ -n $LOWMEM || -n $DEFAULT ]]; then
+    python3 -I - "$STICK" "$PIN/rescuer.img" "$V/stick.qcow2" "$V" "${DEFAULT:+default}" <<'PY'
 import importlib.util, mmap, os, sys
-stick, img, qcow, tmp = sys.argv[1:5]
+stick, img, qcow, tmp, mode = sys.argv[1:6]
 spec = importlib.util.spec_from_file_location("boot_test", os.path.join(stick, "boot-test.py"))
 bt = importlib.util.module_from_spec(spec)
 sys.path.insert(0, stick)
@@ -159,10 +170,11 @@ paths = {i["path"] for i in bt.menu_items(bt.menu_cfg(img, tmp).decode(errors="r
 def own(path):
     return path if path in paths else next(
         (a for a, p in bt.BOOT_ENV_ALIASES.items() if p == path and a in paths), path)
-default = own(bt.TEST_DEFAULT)
+default = "bko-restore-ram" if mode else own(bt.TEST_DEFAULT)
 text = bt.menu_cfg(img, tmp)
-# The serial entry the --test image boots by default, made the default whatever the
-# image's says, with bko.lowmem in place of console=tty0 (the same length).
+# --lowmem: the serial entry the --test image boots by default, made the default whatever
+# the image's says, with bko.lowmem in place of console=tty0 (the same length).
+# --default: the top "Restore this PC", made the default, bko.restore blanked.
 m = bt.DEFAULT_FIELD.search(text)
 if not m:
     sys.exit(f"{img}: its menu has no default field (an image from before boot-menu.md B2)")
@@ -176,10 +188,20 @@ head = new.find(b" --id " + leaf + b" {")
 if head < 0:
     sys.exit(f"{img}: its menu has no entry {default}")
 end = new.find(b"\n}", head)
-at = new.find(b" console=tty0 ", head, end)
-if at < 0:
-    sys.exit(f"{img}: {default}'s linux line has no console=tty0")
-new[at + 1:at + 14] = b"bko.lowmem   "
+if mode:
+    at = new.find(b" bko.lowmem=auto bko.restore", head, end)
+    if at < 0 or new.find(b" console=ttyS0", head, end) < 0:
+        sys.exit(f"{img}: {default}'s linux line has no bko.lowmem=auto bko.restore or no serial console"
+                 " (an image from before 579325bc, or not --test)")
+    at += len(b" bko.lowmem=auto")
+    if new[at + 12:at + 13] not in (b" ", b"\n"):
+        sys.exit(f"{img}: {default}'s bko.restore is not a word of its own")
+    new[at + 1:at + 12] = b" " * 11
+else:
+    at = new.find(b" console=tty0 ", head, end)
+    if at < 0:
+        sys.exit(f"{img}: {default}'s linux line has no console=tty0")
+    new[at + 1:at + 14] = b"bko.lowmem   "
 assert len(new) == len(text)
 # Every copy of the whole menu in the image gets the new bytes; GRUB reads one of them.
 found = []
@@ -194,14 +216,14 @@ if not found or len(found) != heads:
 for off in found:
     bt.write_overlay(qcow, img, off, bytes(new), tmp)
 line = new[new.rfind(b"\n", 0, at) + 1:new.find(b"\n", at)].decode().strip()
-print(f"lowmem: default {default}, {len(found)} copies: {line}")
+print(f"{mode or 'lowmem'}: default {default}, {len(found)} copies: {line}")
 PY
 fi
 qemu-img create -q -f qcow2 "$V/target.qcow2" "$SIZE"
 ssh-keygen -q -t ed25519 -N '' -C restmem -f "$V/key"
 SSHO=(-i "$V/key" -p "$PORT" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5 root@127.0.0.1)
 
-say "booting $(basename "$(readlink -f "$PIN/rescuer.img")") with ${MEM} MiB, $CPUS CPUs${TORAM:+, run from RAM}${LOWMEM:+, low-RAM mode (bko.lowmem)}; target $SRC ($SIZE bytes)${HOLT:+; bko-holt $HOLT}"
+say "booting $(basename "$(readlink -f "$PIN/rescuer.img")") with ${MEM} MiB, $CPUS CPUs${TORAM:+, run from RAM}${LOWMEM:+, low-RAM mode (bko.lowmem)}${DEFAULT:+, the top Restore entry (toram bko.lowmem=auto)}; target $SRC ($SIZE bytes)${HOLT:+; bko-holt $HOLT}"
 SSH_PORT=$PORT python3 -B "$TESTVM/holttest1d/img-boot.py" "$V/serial.log" linux "$V/key.pub" -- \
     "$TESTVM/vm-run" --uefi --memory "$MEM" --cpus "$CPUS" --disk-serials bkostick,bkotgt0,bkorepo \
     --disk "$V/target.qcow2" --disk "$W/disk.img" "$V/stick.qcow2" </dev/null >/dev/null 2>"$V/serial.log.vm-run" &

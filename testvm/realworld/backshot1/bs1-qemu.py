@@ -2,7 +2,7 @@
 """Rehearse BackShot1 in QEMU: the real scripts, the way the laptop will run them.
 
 Usage: bs1-qemu.py TEST_IMG GUEST_DIR TOOLS_DIR WORK_DIR [--port N] [--nic-slot2] [--reformat MOUNT=TYPE]... [--load-wipes] [--bystander] [--rolog DIR]
-                   [--rest-repo URL [--rest-password FILE]] [--detach [--ssh-drop]]
+                   [--rest-repo URL [--rest-password FILE]] [--detach [--ssh-drop]] [--adopted]
 
 TEST_IMG is an image from "make-img.sh --test".  GUEST_DIR is a UEFI test guest
 (vms/ubuntu26-uefi), attached as NVMe with its writes in WORK_DIR.  TOOLS_DIR has
@@ -35,7 +35,9 @@ repository there (URL/RUN) that nothing deletes.
 
 The internal disk is the guest's own size.  The backup is checked to be named
 /mnt/bs1-src (the tree is mounted elsewhere: --as-path) and to keep a file's
-real access time.  An ostree guest (kinoite44: docs/design/bazzite.md) then
+real access time (a probe in /var/tmp, looked for where the preflight's
+"would back up" lines put it in the tree: KDE Linux's /var/tmp is
+/@system/var/tmp there).  An ostree guest (kinoite44: docs/design/bazzite.md) then
 boots its restored rollback and its default again, each checked by
 "bs1-verify --boot": GRUB is pointed at the rollback by a `default` in
 grubenv, since bootupd's grub.cfg never reads next_entry (grub2-reboot), and
@@ -107,13 +109,29 @@ checks the unlock too; after the last restore it boots once without the
 drive, which must again reach the prompt.  --luks-typed answers the source's
 own first boot (and an attended run's restored boots) on the serial console
 (console-boot.py), or with --luks-monitor through QEMU's monitor
-(omarchy/type-luks-passphrase.py: Plymouth asks on the screen).
+(omarchy/type-luks-passphrase.py: Plymouth asks on the screen), at 25, 50
+and 80 s or --luks-type-at's seconds (KDE Linux's rehearsal: none during
+systemd-boot's menu, whose keys are hot keys).
 --strip-embedded-key first takes a guest's own key file out of crypttab and
 the initramfs (gentoo-systemd, chimera-uefi), so it asks like the A100.
 --luks-delays S,S,... are the seconds after power-on at which --luks-monitor
 types (default 25,50,80), until the guest's sshd answers.
 --luks-off runs "bs1-adopt --luks-off" once after (a): the files must be as
 before bs1-adopt, then it adopts again.
+Family U (KDE Linux's global addon: kdelinux-bootstrap-qemu.sh, with
+--luks-typed --luks-monitor) goes through (a)-(d) as the others; a second
+bs1-adopt finds the addon with its command line already.  An attended
+run's restored sysupdate boots (the other version by set-oneshot, then the
+default) are each a new QEMU that types the passphrase.
+--adopted: GUEST_DIR's system was adopted already, from a drive labelled
+as this run's (BKOBACKUPA) with the same keys/disk-passphrase, as the
+A100's KDE Linux run adopts right after V1's first boot
+(kdelinux-bootstrap-qemu.sh).  The drive is made with
+backshot1/keys/disk-passphrase on it, so the source's first boot opens
+from it with nothing typed (--luks-typed then answers only (c) and an
+attended run's restored boots); this run's first bs1-adopt is a second
+one, which must change none of the LUKS files, and the source's boot must
+say UNLOCK=drive.
 
 --nic-slot2 puts the network card in PCI slot 2, ahead of the USB controller,
 where vm-run puts it (enp0s2, not enp0s4), for a guest whose firewall names
@@ -190,6 +208,20 @@ spec.loader.exec_module(rw1a)
 # BusyBox's mount (EasyOS) guesses a type from the first bytes it reads
 # (the A100's hybrid-ISO drive came up as iso9660, 2026-12-12).
 SERIAL, LABEL = "BKOINTERNAL", "BKOBACKUPA"
+
+
+def mount_drive_cmd(label=LABEL, at="/mnt/bs1-backup"):
+    """The guest's shell command that has the drive at AT: mounted, tried
+    for up to 30 s (a USB drive shows late), only if nothing is mounted
+    there yet.  A second mount would stack on the first (the --adopted
+    path's unlock() mounted it in the boot where it was mounted already,
+    and bs1-luks's findmnt --target then gave two sources: KDE rehearsal,
+    2026-12-13), and one umount would leave the other."""
+    return (f"mkdir -p {at}; mountpoint -q {at} || "
+            f"for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do mount -t ext4 LABEL={label} {at} 2>/dev/null && break; sleep 2; done; "
+            f"mountpoint -q {at}")
+
+
 # vm-run's Secure Boot code (secure_boot).
 SECBOOT_CODE = "OVMF_CODE_4M.secboot.fd"
 # Guix System (Shepherd) has neither systemctl nor poweroff: its own reboot,
@@ -213,6 +245,48 @@ PROBE_ALT = ('{ t=$(findmnt -no TARGET --target "$d"); s=$(findmnt -vno SOURCE -
              '[ -n "$m" ] || { o=$(findmnt -rno FSTYPE,OPTIONS --target "$d" | awk \'$1 == "overlay" { n = split($2, a, ","); '
              'for (i = 1; i <= n; i++) if (a[i] ~ /^upperdir=/) print substr(a[i], 10) }\'); '
              '[ -z "$o" ] || echo "PROBE_ALT=${o%/}${d#"${t%/}"}"; }; true; }')
+# bs1-backup --preflight's "would back up (path in the backup, from):" lines
+# (internal_mounts): "  TREE  <-  FROM (FSTYPE)".  The tree isn't always the
+# running system's paths: KDE Linux's / is its btrfs top level, mounted at
+# /system (docs/design/kde-linux.md, "One tree convention"), so its
+# /var/tmp, a subvolume in @system, is /@system/var/tmp in the backup, and
+# PROBE_ALT finds it at /system/@system/var/tmp.
+TREE_LINE = re.compile(r"^  (/.*?)  <-  (/.*) \([^()]*\)$")
+
+
+def tree_map(preflight):
+    """[(path in the backup, where the running system has it)] from bs1-backup
+    --preflight's output."""
+    return [m.groups() for m in map(TREE_LINE.match, preflight.splitlines()) if m]
+
+
+def tree_path(d, pairs):
+    """D, a directory on the running system (no leading slash), as a path in
+    the backup's tree (no leading slash), by the longest FROM in PAIRS that
+    holds it; None if none does."""
+    best = None
+    for to, frm in pairs:
+        f = frm.rstrip("/")
+        if f"/{d}/".startswith(f + "/"):
+            if best is None or len(f) > len(best[1]):
+                best = (to.rstrip("/"), f)
+    if best is None:
+        return None
+    rest = ("/" + d)[len(best[1]):]
+    return (best[0] + rest).strip("/")
+
+
+def probe_places(dirs, pairs):
+    """Where in the snapshot to look for the probe, in order: each of DIRS
+    (the probe's directory, then PROBE_ALT's) as the tree has it
+    (tree_path), then as it is (the tree's paths are the running system's
+    but on KDE Linux and ostree)."""
+    out = []
+    for d in dirs:
+        for c in (tree_path(d, pairs), d):
+            if c is not None and c not in out:
+                out.append(c)
+    return out
 # EasyOS (docs/design/easyos.md; bs1-common's is_easyos): prints
 # easyos-system.  Its image has no avahi-daemon (BackShot1 reaches it by its
 # address, BS1_HOST), and its / is an overlay (easy.sfs under the session),
@@ -235,6 +309,10 @@ DEEPIN_IDLE = "for i in $(seq 120); do systemctl is-active -q deepin-immutable-c
 DEEPIN_ROLLBACK = r"""awk 'BEGIN { n = -1 } /^submenu / { exit }
 /^menuentry / { n++; r = (index($0, "Rollback to ") > 0) }
 r && /^[ \t]*linux[ \t]/ { split($2, a, "/"); if (a[3] == "immutable") print n, a[4]; exit }' /boot/grub/grub.cfg"""
+# A systemd-sysupdate image (GNOME OS, KDE Linux) with no avahi-daemon,
+# which bs1-adopt can't install there: prints no-avahi.
+NO_AVAHI_PROBE = ("ls /usr/lib/sysupdate.d/*.transfer >/dev/null 2>&1 && ! command -v avahi-daemon >/dev/null && "
+                  "! test -x /usr/sbin/avahi-daemon && echo no-avahi")
 # Points GRUB at the one BLS entry whose ostree= leads to a deployment other
 # than the booted one, by grubenv's `default`, and prints the entry's ID
 # (ht1.sh's OSTREE_OTHER, docs/design/bazzite.md B6).
@@ -320,6 +398,14 @@ DRIVE_FAMILIES = ("S", "D", "E", "B", "Z", "G", "P", "R")
 # tree has each of its ABRoot targets.
 MAKE_DIRTY = os.path.join(HERE, "..", "..", "rolog", "make-dirty")
 ROLOG_AT = {"future": "part-future", "init": "boot/init"}
+# Family U (KDE Linux: kdelinux-bootstrap-qemu.sh) unlocks from the drive
+# too, by bs1-luks's global addon on the ESP, which is what a second
+# bs1-adopt must leave as it is; with no initramfs to remake, it says so
+# with U_UNCHANGED.
+DRIVE_FAMILIES += ("U",)
+U_ADDON = "/boot/loader/addons/bs1-luks.addon.efi"
+LUKS_FILES = LUKS_FILES.replace(" -type f ", f" {U_ADDON} -type f ", 1)
+U_UNCHANGED = "has the command line already"
 # In the running guest, a line per filesystem UUID: "STATE UUID DEVICE
 # MOUNTED-AT LOG SHA256", the sha256 over the whole device, as make-dirty's.
 ROLOG_STATE = r'''for u in %s; do
@@ -736,30 +822,38 @@ def steamos_boots(root, vm, run, restores):
     return True
 
 
-def sysupdate_boots(root, vm, run, restores):
+def sysupdate_boots(root, vm, run, restores, fresh=None):
     """The restored sysupdate image's other /usr slot booted once, by
     `bootctl set-oneshot` of its UKI (the baseline's other uki line), then
     its default again by a plain reboot (the one-shot is spent), each
     checked by bs1-verify --boot against the baseline's sysupdate.txt.
-    False if the guest stopped answering."""
+    FRESH(vm, command, name) -> (vm, up), for a restored system whose
+    passphrase is typed (an attended run: KDE Linux's when family U can't
+    be had): COMMAND, its reboot a power-off, and a new QEMU NAME that
+    types it, since nobody types at a reboot inside the same QEMU (the
+    one-shot is an EFI variable: the NVRAM file keeps it).  (vm, False if
+    the guest stopped answering)."""
     drive = f"mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL={LABEL} /mnt/bs1-backup"
     rec = f"/mnt/bs1-backup/backshot1/runs/{run}/baseline/sysupdate.txt"
     _, out = root.run(f"awk '$1 == \"uki\" && / selected=no/ {{ for (i = 3; i <= NF; i++) if ($i ~ /^base=/) print substr($i, 6) }}' {rec}", 60)
     other = [x for x in out.split() if x.endswith(".efi")]
     check(len(other) == 1, f"the baseline names one other slot's UKI: {other}")
     if len(other) != 1:
-        return True
+        return vm, True
     for which, said, cmd in (("other", f"the restored other slot ({other[0]}, by bootctl set-oneshot)", f"bootctl set-oneshot {other[0]} && {REBOOT}"),
                              ("default", "then the restored default slot", REBOOT)):
         root.run("umount /mnt/bs1-backup", 60)
-        up = root.reboot(vm.proc, command=cmd)
+        if fresh:
+            vm, up = fresh(vm, cmd.replace(REBOOT, POWEROFF), f"restored-{which}")
+        else:
+            up = root.reboot(vm.proc, command=cmd)
         check(up, f"{said} boots and answers")
         if not up:
-            return False
+            return vm, False
         rc, out = root.show(f"{drive} && bash /mnt/bs1-backup/backshot1/bs1-verify --boot {run}"
                             + (f"; cat $(ls -d {restores}/*[0-9] | tail -n 1)/BOOTS" if which == "default" else ""))
         check(rc == 0 and f"BOOT: {which}: PASS" in out, f"bs1-verify --boot: {said} is the source's")
-    return True
+    return vm, True
 
 
 def deepin_boots(root, vm, run, restores, off, boot, typed, pinned=None, luks=True):
@@ -970,6 +1064,18 @@ def secure_boot(guest_dir):
     return "--uefi" in opts and "--no-secure-boot" not in opts and option(opts, "--guest-vars") is not None
 
 
+def guest_passphrase(guest_dir):
+    """A LUKS guest's passphrase, as the person writes theirs (no final
+    newline): the first of GUEST_DIR's luks-keyfile, console-passphrase,
+    luks-passphrase, zfs-passphrase and recovery-key; None without one."""
+    for n in ("luks-keyfile", "console-passphrase", "luks-passphrase", "zfs-passphrase", "recovery-key"):
+        src = os.path.join(guest_dir, n)
+        if os.path.isfile(src):
+            with open(src, "rb") as f:
+                return f.read().rstrip(b"\n")
+    return None
+
+
 def own_nvram(guest_dir):
     """The store the source starts on: the guest's own (uefi-vars.fd, or
     --guest-vars' FILE) when it has one and boots with Secure Boot off
@@ -1000,6 +1106,9 @@ def main():
     ap.add_argument("--luks-monitor", action="store_true", help="with --luks-typed: type it on the keyboard through QEMU's monitor (Plymouth: omarchy)")
     ap.add_argument("--luks-delays", metavar="S,S,...", default="25,50,80", help="with --luks-monitor: when to type, in seconds after power-on (default 25,50,80)")
     ap.add_argument("--deepin-unlock", action="store_true", help="deepin: bs1-adopt as by default, so that the drive's key unlocks it (hands-free), not with BS1_DEEPIN_UNLOCK=no; needs --luks-typed --luks-monitor too")
+    ap.add_argument("--luks-type-at", type=lambda s: tuple(float(x) for x in s.replace(",", " ").split()), metavar="'S S ...'",
+                    help="with --luks-monitor: the seconds after power-on to type it at, for a boot that asks at the first prompt "
+                         "(over --luks-delays when given): KDE Linux's, after systemd-boot's menu, whose keys are hot keys")
     ap.add_argument("--strip-embedded-key", action="store_true", help="first take the guest's own LUKS key file out of crypttab and its initramfs, so it asks")
     ap.add_argument("--luks-off", action="store_true", help="also check bs1-adopt --luks-off, once")
     ap.add_argument("--reformat", action="append", default=[], metavar="MOUNT=TYPE", help="restore the filesystem at MOUNT as TYPE (bko-holt load --reformat)")
@@ -1011,7 +1120,13 @@ def main():
     ap.add_argument("--rest-repo", metavar="URL", help="the repository on a REST server: bs1.conf's BACKUP_REPO (rest:http(s)://USER@HOST:PORT/PATH)")
     ap.add_argument("--rest-password", metavar="FILE", default=os.path.expanduser("~/.ssh/backshot1/rest-password"),
                     help="with --rest-repo: the REST login's password, staged as keys/rest-password")
+    ap.add_argument("--adopted", action="store_true",
+                    help="the guest was adopted already from a drive like this run's (kdelinux-bootstrap-qemu.sh): "
+                         "the drive starts with its keys/disk-passphrase, the source boots with nothing typed, "
+                         "and this run's first bs1-adopt must change no LUKS file")
     a = ap.parse_args()
+    if a.adopted and a.strip_embedded_key:
+        ap.error("--adopted and --strip-embedded-key: an adopted guest has had its key file taken out already")
     if a.rest_repo and not (re.match(r"^rest:https?://[^/@:]+@[^/@\s]+/\S*[^/\s]$", a.rest_repo) and os.path.isfile(a.rest_password) and os.path.getsize(a.rest_password) > 0):
         sys.exit("--rest-repo: rest:http(s)://USER@HOST[:PORT]/PATH, no password and no / at its end, with the password in --rest-password FILE")
     if a.ssh_drop and not a.detach:
@@ -1135,7 +1250,26 @@ def main():
     env = {**os.environ, "PATH": os.environ["PATH"] + ":/usr/sbin:/sbin"}
     subprocess.run(["truncate", "-s", "40G", drive_raw], check=True)
     subprocess.run(["sfdisk", "-q", "--label", "gpt", drive_raw], input=",,L\n", text=True, check=True, env=env)
-    subprocess.run(["mkfs.ext4", "-q", "-F", "-L", LABEL, "-E", "offset=1048576", drive_raw, "39G"], check=True, env=env)
+    # --adopted: the drive the guest was adopted from had its passphrase at
+    # backshot1/keys/disk-passphrase (family U's addon names that path and
+    # LABEL): this one has it too from the start, as the A100's drive keeps it.
+    populate = []
+    if a.adopted:
+        pw = guest_passphrase(a.guest_dir)
+        if pw is not None:
+            tree = f"{w}/drive.d"
+            shutil.rmtree(tree, ignore_errors=True)
+            os.makedirs(f"{tree}/backshot1/keys")
+            os.chmod(tree, 0o755)
+            os.chmod(f"{tree}/backshot1", 0o755)
+            os.chmod(f"{tree}/backshot1/keys", 0o700)
+            fd = os.open(f"{tree}/backshot1/keys/disk-passphrase", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as out:
+                out.write(pw)
+            populate = ["-d", tree]
+    subprocess.run(["mkfs.ext4", "-q", "-F", "-L", LABEL, "-E", "offset=1048576", *populate, drive_raw, "39G"], check=True, env=env)
+    if populate:
+        shutil.rmtree(populate[1])
     rw1a.overlay(drive, drive_raw, "40G", "raw")
     # Raw and attached as it is, no overlay: any write the rescue makes to it
     # changes the file.  Made first, so a host without mkfs.btrfs fails now.
@@ -1161,21 +1295,20 @@ def main():
 
     # The guest's LUKS passphrase, as the person writes theirs: no final newline.
     passfile = None
-    for n in ("luks-keyfile", "console-passphrase", "luks-passphrase", "zfs-passphrase", "recovery-key"):
-        src = os.path.join(a.guest_dir, n)
-        if os.path.isfile(src):
-            passfile = f"{w}/disk-passphrase"
-            with open(src, "rb") as f, open(passfile, "wb") as out:
-                out.write(f.read().rstrip(b"\n"))
-            os.chmod(passfile, 0o600)
-            break
+    pw = guest_passphrase(a.guest_dir)
+    if pw is not None:
+        passfile = f"{w}/disk-passphrase"
+        with open(passfile, "wb") as out:
+            out.write(pw)
+        os.chmod(passfile, 0o600)
     if (a.luks_typed or a.strip_embedded_key) and not passfile:
         sys.exit(f"{a.guest_dir} has no luks-keyfile, console-passphrase, luks-passphrase, zfs-passphrase or recovery-key")
-    mount_drive = f"mkdir -p /mnt/bs1-backup; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do mount -t ext4 LABEL={LABEL} /mnt/bs1-backup 2>/dev/null && break; sleep 2; done; mountpoint -q /mnt/bs1-backup"
+    mount_drive = mount_drive_cmd()
 
-    def boot(name, disks, typed=False, delays=typed_at, pick=None, stay=False):
+    def boot(name, disks, typed=False, delays=None, pick=None, stay=False):
         """A QEMU of the guest; typed: its LUKS prompt is answered, on the
-        serial console or (--luks-monitor) on the keyboard after DELAYS s.
+        serial console or (--luks-monitor) on the keyboard after DELAYS s
+        (--luks-type-at's, else --luks-delays').
         pick: (PATTERN, KEYS), typed on the serial console when PATTERN shows
         (console-keys.py: an ABRoot guest's other GRUB entry).
         stay: QEMU ends at the guest's reboot, and has its monitor at
@@ -1193,6 +1326,7 @@ def main():
             return Vm(cmd, log)
         print(f"  ({name}: the passphrase is typed when asked)", flush=True)
         if a.luks_monitor:
+            delays = delays or a.luks_type_at or typed_at
             return Vm(cmd, log, [sys.executable, TYPE_LUKS, sock, passfile, *map(str, delays)], lambda: ssh_banner(a.port))
         return Vm([sys.executable, CONSOLE_BOOT, log, passfile, "--", *cmd], f"{w}/console-{name}.wrapper.log")
 
@@ -1219,6 +1353,15 @@ def main():
         except OSError:
             return False
         return re.search(r"Please enter (recovery key|passphrase) for disk", t) is not None
+
+    def typed_boot(vm, command, name):
+        """COMMAND (which powers the restored system off), then NAME booted
+        anew from the disk and the drive, its passphrase typed: (vm, up)
+        (sysupdate_boots' FRESH)."""
+        root.run(command, 60)
+        vm.wait_off()
+        vm = boot(name, [internal_disk(internal, a.bios or by_firmware), usb_drive], True)
+        return vm, root.up(vm.proc)
 
     def abroot_boots(vm, disks, run, restores, typed):
         """The restored ABRoot system's other root, its master grub.cfg
@@ -1265,7 +1408,8 @@ def main():
         return vm, True
 
     print("== source: the running guest", flush=True)
-    vm = boot("source", [internal_disk(internal, True), usb_drive], a.luks_typed)
+    # --adopted: the drive opens it, nothing typed (checked below: UNLOCK=drive).
+    vm = boot("source", [internal_disk(internal, True), usb_drive], a.luks_typed and not a.adopted)
     root = Ssh(key, a.port, "root")
     if not root.up(vm.proc):
         vm.stop()
@@ -1300,6 +1444,7 @@ def main():
     names = [os.path.join(HERE, f"bs1-{n}") for n in ("common", "backup", "restore", "verify", "manifest", "ostree", "abroot", "steamos", "sysupdate", "adopt", "luks", "unlock-key", "list", "efi", "rustic")]
     names.append(os.path.join(HERE, "bs1-deepin"))
     names.append(os.path.join(HERE, "..", "..", "ostree_paths.py"))      # bs1-manifest's and bs1-ostree's
+    names.append(os.path.join(HERE, "..", "..", "holttest1d", "judge.py"))  # bs1-manifest's, on KDE Linux
     subprocess.run([*scp, *names, conf, f"root@127.0.0.1:/mnt/bs1-backup/backshot1/"], check=True)
     subprocess.run([*scp, f"{a.tools}/bko-holt", f"{a.tools}/rustic-bko", "root@127.0.0.1:/mnt/bs1-backup/backshot1/bin/"], check=True)
     root.run("mkdir -m 700 /mnt/bs1-backup/backshot1/keys; chmod 755 /mnt/bs1-backup/backshot1/bs1-* /mnt/bs1-backup/backshot1/bin/*")
@@ -1319,8 +1464,9 @@ def main():
         check(r_.returncode == 0, "the REST login's password is on the drive (keys/rest-password)")
     adopt = ("BS1_DEEPIN_UNLOCK=no " if deepin and not a.deepin_unlock else "") + "sh /mnt/bs1-backup/backshot1/bs1-adopt"
     _, luks_before = root.run(LUKS_FILES, 60)
-    rc, _ = root.show(adopt, 3600)
+    rc, adopt_out = root.show(adopt, 3600)
     check(rc == 0, "bs1-adopt passes")
+    _, luks_after_first = root.run(LUKS_FILES, 60)
     check(host_key_is_pinned(), "the installed system presents the fixed host key")
     root = Ssh(client, a.port, "root")
     check(root.run("true", 30)[0] == 0, "the BackShot1 key logs in as root")
@@ -1347,12 +1493,29 @@ def main():
             return sh.show("bash /run/bs1-check/bs1-verify --unlock", 120)
         return sh.show(f"{mount_drive} && bash /mnt/bs1-backup/backshot1/bs1-verify --unlock", 120)
 
+    if a.adopted and passfile:
+        # Adopted before this run (kdelinux-bootstrap-qemu.sh, on V1, before
+        # the update): this boot's /etc (V2's layer, there by the update)
+        # has the record, the ESP the addon, so the bs1-adopt above was a
+        # second one, and the drive opened this boot.
+        print("== adopted before: this run's bs1-adopt was a second one", flush=True)
+        unchanged = "unchanged; the initramfs isn't remade" in adopt_out or (family == "U" and U_UNCHANGED in adopt_out)
+        check(family in DRIVE_FAMILIES and unchanged and luks_after_first == luks_before,
+              f"bs1-adopt found the guest adopted (family {family or 'none'}) and changed no LUKS file")
+        if luks_after_first != luks_before:
+            print(f"  before:\n{luks_before}\n  after:\n{luks_after_first}", flush=True)
+        rc, out = unlock(root)
+        check(rc == 0 and "UNLOCK=drive" in out, "the source's boot, nothing typed: bs1-verify --unlock says UNLOCK=drive")
+        if fails:
+            return failed(vm)
+
     if family in DRIVE_FAMILIES:
         print("== LUKS (a): bs1-adopt again changes nothing", flush=True)
         _, sums = root.run(LUKS_FILES, 60)
         rc, out = root.show(adopt, 3600)
         _, sums2 = root.run(LUKS_FILES, 60)
-        check(rc == 0 and "unchanged; the initramfs isn't remade" in out and sums == sums2, "a second bs1-adopt changes nothing and remakes nothing")
+        unchanged = "unchanged; the initramfs isn't remade" in out or (family == "U" and U_UNCHANGED in out)
+        check(rc == 0 and unchanged and sums == sums2, "a second bs1-adopt changes nothing and remakes nothing")
         if a.luks_off:
             rc, _ = root.show("sh /mnt/bs1-backup/backshot1/bs1-adopt --luks-off", 3600)
             _, now = root.run(LUKS_FILES, 60)
@@ -1407,8 +1570,15 @@ def main():
 
     _, easyos = root.run(EASYOS_PROBE, 30)
     easyos = "easyos-system" in easyos
+    # A sysupdate image with no avahi-daemon (bs1-adopt: "mDNS skipped"):
+    # reached by its address, as EasyOS.  KDE Linux's image has avahi-daemon,
+    # enabled by its preset (00-kde-linux.preset): it is checked as elsewhere.
+    _, no_avahi = root.run(NO_AVAHI_PROBE, 30)
+    no_avahi = "no-avahi" in no_avahi
     if easyos:
         print("  (no mDNS: EasyOS has no avahi-daemon; BackShot1 reaches it by its address, BS1_HOST, as this run does by 127.0.0.1)", flush=True)
+    elif no_avahi:
+        print("  (no mDNS: this sysupdate image has no avahi-daemon; BackShot1 reaches it by its address, as this run does by 127.0.0.1)", flush=True)
     else:
         check(mdns_up(), "avahi-daemon is running")
     if fails:
@@ -1456,6 +1626,7 @@ def main():
         rolog_state(root, dirty, "after the preflight")
         rolog_left(root, loops)
     mode = next((ln[7:].strip() for ln in out.splitlines() if ln.startswith("UNLOCK=")), None)
+    tree = tree_map(out)
     if family in DRIVE_FAMILIES:
         check(mode == "drive", f"the preflight says UNLOCK=drive: {mode}")
     elif family == "own":
@@ -1495,17 +1666,19 @@ def main():
         check(paths[:1] == ["/mnt/bs1-src"] and all(p.startswith("/mnt/bs1-src/.bko-holt/raw/") for p in paths[1:]),
               f"the snapshot is named /mnt/bs1-src, not where the tree is mounted: {paths}")
         if probe:
-            where = ""
-            for d in [probe_dir] + ([probe_alt] if probe_alt and probe_alt != probe_dir else []):
+            where, missed = "", []
+            places = probe_places([probe_dir] + ([probe_alt] if probe_alt else []), tree)
+            for d in places:
                 rc, out = root.run(f"{rustic} cat tree latest:/mnt/bs1-src/{d} 2>/dev/null", 300)
                 try:
                     node = next(n for n in json.loads(out)["nodes"] if n["name"] == os.path.basename(PROBE))
                     atime = node.get("atime") or ""
                     if d != probe_dir:
-                        where = f" (at /{d}: /{probe_dir} is bound from there)"
+                        where = f" (at /{d} in the backup: /{probe_dir} here)"
                     break
                 except (ValueError, StopIteration, KeyError, TypeError):
-                    atime = f"(no node at /{d}: {out.strip()[-200:]})"
+                    missed.append(f"/{d}: {out.strip()[-120:] or 'nothing'}")
+                    atime = f"(no node at {'; '.join(missed)})"
             want = datetime.datetime.fromisoformat(PROBE_ATIME).replace(tzinfo=datetime.timezone.utc)
             try:
                 # Whole seconds: the fraction may have more digits than Python reads.
@@ -1628,8 +1801,8 @@ def main():
         if up:
             check(host_key_is_pinned(), "the restored system presents the fixed host key")
             # Started by its boot this time, so it's enabled, not just running.
-            if easyos:
-                print("  (no mDNS on EasyOS: reached by its address, as the source was)", flush=True)
+            if easyos or no_avahi:
+                print("  (no mDNS here: reached by its address, as the source was)", flush=True)
             else:
                 check(mdns_up(), "avahi-daemon comes up at boot")
             rc, out = root.show(f"mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL={LABEL} /mnt/bs1-backup && bash /mnt/bs1-backup/backshot1/bs1-verify {run}; rc=$?; a=$(ls -d {restores}/*[0-9] | tail -n 1); head -n 40 $a/compare.txt; grep -h . $a/lvmid-after.txt 2>/dev/null; exit $rc")
@@ -1655,7 +1828,7 @@ def main():
             if rc == 0 and steamos and attempt == a.restores:
                 up = steamos_boots(root, vm, run, restores)
             if rc == 0 and sysupdate and attempt == a.restores:
-                up = sysupdate_boots(root, vm, run, restores)
+                vm, up = sysupdate_boots(root, vm, run, restores, typed_boot if typed_restore else None)
             if rc == 0 and deepin and attempt == a.restores:
                 vm, up = deepin_boots(root, vm, run, restores, off,
                                       lambda name, typed: boot(name, [internal_disk(internal, a.bios or by_firmware), usb_drive], typed),

@@ -340,6 +340,11 @@ class Farm(unittest.TestCase):
         os.environ["FARM"] = self.farm
         self.addCleanup(self.restore)
         self.said = []
+        # Every fake host's images/ is under this temp dir, so DEST_PY's free space is the
+        # controller's /tmp (a tmpfs, often under 10 GiB free): no floor here, or D12 refuses
+        # every copy.  test_a_dest_without_room_is_not_copied_to sets its own.
+        self.addCleanup(setattr, R, "FANOUT_FLOOR_GIB", R.FANOUT_FLOOR_GIB)
+        R.FANOUT_FLOOR_GIB = 0
 
     def restore(self):
         os.environ["PATH"] = self.old_path

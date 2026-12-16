@@ -796,6 +796,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         own_first: None,
         unlisted_btrfs_ways: vec![],
         unlisted_globs: vec![],
+        grub_efi_written: None,
     };
     b.be_mounts = b.find_be_mounts();
     b.be_restored = b.find_restored_bes();
@@ -956,6 +957,11 @@ pub(crate) struct Builder<'a> {
     /// The restore's exclusions of a filesystem's second mount point
     /// (unlisted.rs): its files are restored at its first.
     pub(crate) unlisted_globs: Vec<String>,
+    /// Where the boot stage's grub-install writes this system's EFI loader:
+    /// (the ESP's directory in the tree, `--efi-directory`; its
+    /// `--bootloader-id`; whether shim goes there with GRUB).  For
+    /// `efi_entries`' entries of a lost disk's ESP (`lost_esp_entry`).
+    pub(crate) grub_efi_written: Option<(String, String, bool)>,
 }
 
 /// Marks the steps OUT[FROM..] that nothing marked yet as made on DISKS
@@ -7082,6 +7088,8 @@ impl Builder<'_> {
             Some(("GNOME OS", "the root's btrfs top level and the ESP"))
         } else if super::steamos::of(&self.layout.v).is_some() {
             Some(("SteamOS", "its eight partitions"))
+        } else if super::zimaos::of(&self.layout.v).is_some() {
+            Some(("ZimaOS", "p7 and p8 where ZimaOS mounts them"))
         } else {
             None
         };
@@ -7432,6 +7440,12 @@ impl Builder<'_> {
             let extra = self.puppy_mounts(pp);
             ms.extend(extra);
         }
+        // ZimaOS (load/zimaos.rs): p7 (live) and p8 at the backup's tree;
+        // no fstab of its own here, and no `/` (a slot's squashfs, raw).
+        if let Some(z) = super::zimaos::of(&self.layout.v).cloned() {
+            let extra = self.zimaos_mounts(&z);
+            ms.extend(extra);
+        }
         // EasyOS (load/easyos.rs): the working partition and the FAT at the
         // backup's tree; no fstab of its own and no `/`.
         let easyos = super::easyos::of(&self.layout.v).cloned();
@@ -7473,6 +7487,7 @@ impl Builder<'_> {
             && snapcore.is_none()
             && tinyhat.is_none()
             && puppy.is_none()
+            && super::zimaos::of(&self.layout.v).is_none()
             && easyos.is_none()
         {
             self.problems
@@ -7519,6 +7534,12 @@ impl Builder<'_> {
                     .iter()
                     .map(|g| Cmd::note(format!("Puppy: leave out {} too (its save folder's work/ restored empty: overlayfs's scratch)", g.trim_start_matches('!')))),
             );
+            v.extend(self.zimaos_restore_globs().iter().map(|g| {
+                Cmd::note(format!(
+                    "ZimaOS: leave out {} too (p7's work_etc restored empty: overlayfs's scratch)",
+                    g.trim_start_matches('!')
+                ))
+            }));
             v.extend(
                 self.easyos_restore_globs()
                     .iter()
@@ -7577,11 +7598,13 @@ impl Builder<'_> {
             .values()
             .flat_map(super::shared::Plan::globs)
             .collect();
-        // The mount-point directories the aliases show bare, let through
-        // again (stick-stacks.md E4: the source's times on openSUSE's
-        // /home, /var, ... under / rather than the mount stage's mkdir's),
-        // right after the aliases' exclusions, so that what --pools,
-        // --reformat and the rest leave out after them stays out.
+        // The mount-point directories the aliases show, and what they hold
+        // under the mounts, let through again (stick-stacks.md E4: the
+        // source's times on openSUSE's /home, /var, ... under / rather than
+        // the mount stage's mkdir's; MicroOS's slot's own /var and
+        // /usr/local, which only the alias shows), right after the
+        // aliases' exclusions, so that what --pools, --reformat and the
+        // rest leave out after them stays out.
         let mount_points = self.tree_mount_points();
         let alias_mps: Vec<String> = self
             .btrfs
@@ -7589,7 +7612,11 @@ impl Builder<'_> {
             .flat_map(|p| p.alias_mount_point_globs(&mount_points))
             .collect();
         let alias_mps_any = !alias_mps.is_empty();
-        globs.extend(alias_mps);
+        // What the aliases' and shared snapshots' exclusions leave out below
+        // those directories stays out, and a directory below that comes
+        // through again: each glob after those of the paths above it.
+        let ordered = super::shared::let_through_in_order(&globs, alias_mps);
+        globs.extend(ordered);
         let pool_globs = self.left_out_pool_globs();
         let reformat_globs: Vec<String> = self
             .layout
@@ -7670,6 +7697,10 @@ impl Builder<'_> {
         globs.extend(twice_globs);
         globs.extend(raw_globs);
         globs.extend(puppy_globs);
+        // ZimaOS (load/zimaos.rs), live: p7's work_etc restored empty.
+        let zimaos_globs = self.zimaos_restore_globs();
+        let zimaos_any = !zimaos_globs.is_empty();
+        globs.extend(zimaos_globs);
         globs.extend(bko_globs);
         globs.splice(0..0, be_globs);
         // A glob without `!` lets only what some glob lets through: `**`
@@ -7781,7 +7812,7 @@ impl Builder<'_> {
                 } else if only_reformat {
                     "left out of the restore (--reformat): btrfs subvolumes mounted elsewhere, seen again (aliases), and btrfs snapshots, which the new type can't hold as snapshots"
                 } else if alias_mps_any {
-                    "left out of the restore: btrfs subvolumes mounted elsewhere, seen again (aliases), but for the mount-point directories they show bare (whose own metadata the backup holds only there), and the contents of the shared snapshots, made after it"
+                    "left out of the restore: btrfs subvolumes mounted elsewhere, seen again (aliases), but for the mount-point directories they show, with what those hold under the mounts (which the backup holds only there), and the contents of the shared snapshots, made after it"
                 } else {
                     "left out of the restore: btrfs subvolumes mounted elsewhere, seen again (aliases), and the contents of the shared snapshots, made after it"
                 };
@@ -7790,6 +7821,13 @@ impl Builder<'_> {
                 } else {
                     format!("{base}; and {bko_why}")
                 }
+            };
+            let why = if zimaos_any {
+                format!(
+                    "{why}; and on ZimaOS what p7's work_etc has (overlayfs's scratch, which it wants empty at mount; the directory itself restored)"
+                )
+            } else {
+                why
             };
             pre.push(
                 Cmd::write_file(&file, globs.iter().map(|g| format!("{g}\n")).collect()).why(why),
@@ -8191,8 +8229,8 @@ fn snapshot_path(snapshot: &str, path: &str) -> (String, String) {
     }
 }
 
-/// Every path's atime under the target (not the bind-mounted /dev, /proc,
-/// /sys, /run): "before" lists them, compressed, to
+/// Every path's atime under the target, T/dev and T/run listed apart (see
+/// below), T/proc and T/sys left out: "before" lists them, compressed, to
 /// `RUN_DIR/atimes.before.gz` (the restore stage, right after the archiver:
 /// nothing has read the tree yet); "if-missing" does so unless it's done
 /// (boot, after a restore made some other way); "restore" lists them again
@@ -8201,6 +8239,28 @@ fn snapshot_path(snapshot: &str, path: &str) -> (String, String) {
 /// skipped, an immutable or append-only one's flags off for the moment),
 /// which reads `comm`'s records of the paths whose atime moved.  What PRUNE
 /// names is left out, with all below it.
+///
+/// The restored T/dev and T/run (the source's own, under the devtmpfs and
+/// tmpfs a running system mounts there: Debian's dev/fd and dev/std*
+/// symlinks, run/shm; F4, docs/design/stick-stacks.md) are listed apart,
+/// each to its own `RUN_DIR/atimes.before.NAME.gz` (`atimes_apart`), and
+/// only where the directory is on T's own file system (`find`'s `%D`, the
+/// st_dev): never the boot stage's binds of the rescue system's /dev and
+/// /run over them, nor a mount below them (`-xdev`, and no record of a
+/// mount point itself: load's tree ESPs at run/bko-esp, `TrueNAS`'s boot
+/// environments at run/bko-be).  "restore" puts one back only when its
+/// list was made and its directory is T's again (a list made by an older
+/// bko-holt, or while it wasn't, is no list, and the directory is then left
+/// unread, as before); a list made whose directory isn't T's own now
+/// (mounted over, or gone) is said on stderr, one line, and left.  T/proc
+/// and T/sys are left out as they were.
+///
+/// The order of the reads: "before" lists the main tree first, then the
+/// apart ones (T/run itself, with `RUN_KEEP`, is the main list's, recorded
+/// before T/run's apart listing reads it); "restore" lists the apart ones
+/// first, so that atimes-back sets none of T/run's records before every
+/// listing that reads T/run is done (the main one's records go to
+/// atimes-back only once its `sort` has all of them).
 ///
 /// The lists are in RAM (`RUN_DIR`, a tmpfs that is 10 % of RAM on the Linux
 /// rescue image) and a million-file tree's is some 200 MiB, so the before
@@ -8215,11 +8275,13 @@ fn snapshot_path(snapshot: &str, path: &str) -> (String, String) {
 /// `pipefail`, so a `sort` or `gzip` that fails (ENOSPC) fails the step and
 /// leaves no list for "if-missing" to take as done (`find`'s own status is
 /// ignored, as it always was: a btrfs loop it won't go into is an error to
-/// it).  "restore" fails on a list missing, cut short or damaged (gzip's
-/// CRC); an after list cut short only sends atimes-back more records, each
-/// set to the atime the restore gave it.  "before" also removes the
-/// uncompressed lists an older bko-holt left in `RUN_DIR`.  Every form needs
-/// bash (`Builder::atimes_cmd`).
+/// it).  The apart lists are written before the main list is renamed, each
+/// the same way, so the main list's being there says they are done too.
+/// "restore" fails on a list missing, cut short or damaged (gzip's CRC); an
+/// after list cut short only sends atimes-back more records, each set to
+/// the atime the restore gave it.  "before" also removes the uncompressed
+/// lists an older bko-holt left in `RUN_DIR`.  Every form needs bash
+/// (`Builder::atimes_cmd`).
 ///
 /// DIRS are directories listed by name, beside what `find` comes to from T:
 /// the mount points a btrfs subvolume shows bare where it appears again
@@ -8230,7 +8292,9 @@ fn snapshot_path(snapshot: &str, path: &str) -> (String, String) {
 /// With `RUN_KEEP` (a directory of T/run), that directory is
 /// listed, not pruned with the rest of T/run: Ubuntu Core's whole tree is
 /// in run/mnt (load/snapcore.rs), Tiny Hat's ESP and TINYHAT in run/tinyhat
-/// (load/tinyhat.rs).
+/// (load/tinyhat.rs).  The rest of T/run is listed apart, as without
+/// (`-mindepth 1`: T/run itself and RUN_KEEP's directory are the main
+/// list's).
 pub(crate) fn atimes_cmd_in(
     t: &str,
     what: &str,
@@ -8287,6 +8351,36 @@ pub(crate) fn atimes_list(
     format!("{} | LC_ALL=C sort -z", atimes_find(t, prune, dirs, run_keep))
 }
 
+/// The directories of T that `atimes_cmd_in` lists apart (F4), each as
+/// (NAME, its path, what of it the main list has): dev, and run; with
+/// RUN_KEEP, T/run/RUN_KEEP (and T/run itself) is the main list's.
+fn atimes_apart(t: &str, run_keep: Option<&str>) -> Vec<(&'static str, String, Option<String>)> {
+    vec![
+        ("dev", format!("{t}/dev"), None),
+        ("run", format!("{t}/run"), run_keep.map(|k| format!("{t}/run/{k}"))),
+    ]
+}
+
+/// bash: whether the directory D (quoted) is on T's own file system, the
+/// `$tdev` the script set: what the restore put there, not a mount over it.
+fn atimes_apart_here(qd: &str) -> String {
+    format!("{{ [ -n \"$tdev\" ] && [ \"$(find {qd} -maxdepth 0 -printf %D 2>/dev/null)\" = \"$tdev\" ]; }}")
+}
+
+/// bash: the records of D (quoted) and of all below it on T's file system,
+/// unsorted: `-xdev` doesn't go into a mount, and the loop drops the record
+/// of the mount point itself (its st_dev is the mount's).  With MAIN (what
+/// of D the main list has), neither D itself nor MAIN and what is below it.
+/// `find`'s status is ignored, as the main listing's is.
+fn atimes_apart_find(qd: &str, main: Option<&str>) -> String {
+    let skip = main.map_or_else(String::new, |m| {
+        format!(" -mindepth 1 -path {} -prune -o", shell_quote(m))
+    });
+    format!(
+        "{{ find {qd} -xdev{skip} -printf '%D\\t%A@\\t%p\\0'; true; }} | ( LC_ALL=C; while IFS= read -r -d '' r; do if [ \"${{r%%$'\\t'*}}\" = \"$tdev\" ]; then printf '%s\\0' \"${{r#*$'\\t'}}\"; fi; done )"
+    )
+}
+
 /// `atimes_cmd_in` with the list in RUN (a directory of the tests' own) and
 /// EXE run as atimes-back's command (a stand-in in the tests).
 pub(crate) fn atimes_script(
@@ -8302,18 +8396,52 @@ pub(crate) fn atimes_script(
     let b = shell_quote(&format!("{run}/atimes.before.gz"));
     let part = shell_quote(&format!("{run}/atimes.before.gz.part"));
     let find = atimes_find(t, prune, dirs, run_keep);
+    // T's st_dev, which an apart directory must be on to be listed.
+    let tdev = format!(
+        "tdev=$(find {} -maxdepth 0 -printf %D 2>/dev/null); ",
+        shell_quote(t)
+    );
+    let apart = atimes_apart(t, run_keep);
+    // Every apart list a "before" may find, RUN_KEEP or not.
+    let mut gone = String::new();
+    for name in ["dev", "run"] {
+        gone.push_str(&format!(
+            " {} {}",
+            shell_quote(&format!("{run}/atimes.before.{name}.gz")),
+            shell_quote(&format!("{run}/atimes.before.{name}.gz.part"))
+        ));
+    }
+    let mut write_apart = String::new();
+    let mut back_apart = String::new();
+    for (name, d, main) in &apart {
+        let qd = shell_quote(d);
+        let (bd, pd) = (
+            shell_quote(&format!("{run}/atimes.before.{name}.gz")),
+            shell_quote(&format!("{run}/atimes.before.{name}.gz.part")),
+        );
+        let (here, list) = (atimes_apart_here(&qd), atimes_apart_find(&qd, main.as_deref()));
+        let said = shell_quote(&format!(
+            "atimes: {d}: its atimes not put back: it is not on the restored file system now"
+        ));
+        write_apart.push_str(&format!(
+            "{{ ! {here} || {{ {list} | LC_ALL=C sort -z | gzip -1 > {pd} && mv -f {pd} {bd} || {{ rm -f {pd}; false; }}; }}; }} && "
+        ));
+        back_apart.push_str(&format!(
+            "if [ ! -f {bd} ]; then :; elif {here}; then gzip -dc {bd} | LC_ALL=C comm -z -23 - <({list} | LC_ALL=C sort -z); else printf '%s\\n' {said} >&2; fi && "
+        ));
+    }
     let write = format!(
-        "mkdir -p -m 700 {r} && rm -f {old} {oldafter} {b} {part} && {{ {{ {find}; true; }} | LC_ALL=C sort -z | gzip -1 > {part} && mv -f {part} {b} || {{ rm -f {part}; false; }}; }}",
+        "mkdir -p -m 700 {r} && rm -f {old} {oldafter} {b} {part}{gone} && {{ {{ {find}; true; }} | LC_ALL=C sort -z | gzip -1 > {part} && {write_apart}mv -f {part} {b} || {{ rm -f {part}; false; }}; }}",
         old = shell_quote(&format!("{run}/atimes.before")),
         oldafter = shell_quote(&format!("{run}/atimes.after")),
     );
     if what == "before" {
-        format!("set -o pipefail; {write}")
+        format!("set -o pipefail; {tdev}{write}")
     } else if what == "if-missing" {
-        format!("set -o pipefail; [ -s {b} ] || {{ {write}; }}")
+        format!("set -o pipefail; {tdev}[ -s {b} ] || {{ {write}; }}")
     } else {
         format!(
-            "set -o pipefail; gzip -dc {b} | LC_ALL=C comm -z -23 - <({}) | {} atimes-back",
+            "set -o pipefail; {tdev}{{ {back_apart}gzip -dc {b} | LC_ALL=C comm -z -23 - <({}); }} | {} atimes-back",
             atimes_list(t, prune, dirs, run_keep),
             shell_quote(exe)
         )
@@ -8396,6 +8524,9 @@ impl Builder<'_> {
         }
         if let Some(st) = super::steamos::of(&self.layout.v) {
             return self.steamos_boot(&st.clone());
+        }
+        if let Some(z) = super::zimaos::of(&self.layout.v) {
+            return self.zimaos_boot(&z.clone());
         }
         let t = self.opts.target.clone();
         let mut out = Vec::new();
@@ -8840,6 +8971,17 @@ impl Builder<'_> {
                     format!("--bootloader-id={id}"),
                     "--no-nvram".into(),
                 ];
+                // Debian's and Ubuntu's grub-install put shim (the signed
+                // one shim-signed installs) beside the signed GRUB, by
+                // default, where the source booted through it.  Only into
+                // a directory of this system's own (`own_efi_dirs`).
+                if owns.iter().any(|o| o.eq_ignore_ascii_case(&id)) {
+                    self.grub_efi_written = Some((
+                        esp.clone(),
+                        id.clone(),
+                        via_shim && self.grub_install_is_debians(),
+                    ));
+                }
                 // --removable: Debian's grub-install writes the fallback
                 // path itself (--force-extra-removable, a Debian patch), and
                 // Ubuntu's 2.12 by default (its option is the opposite,
@@ -11726,6 +11868,22 @@ impl Builder<'_> {
             picked.retain(|p| n.is_none() || s(p, "number") != n);
             picked.insert(0, e);
         }
+        // A healed restore (bko-stick-restore: a new disk in place of one
+        // the backup's machine had lost): the source's entries name the
+        // lost disk's ESP, which no disk of the layout has, and the ESP
+        // fstab mounts in its place has none of them.  Each such entry
+        // whose loader that ESP holds is made on it (`lost_esp_entry`);
+        // never where the source has an entry for it already.
+        let lost_to = self.lost_esp_target(&picked);
+        // Of one lost ESP only: the PARTUUID of the first such entry in the
+        // boot order (the lost disk's entries share it).
+        let lost_uuid: Option<String> = lost_to.as_ref().and_then(|to| {
+            picked
+                .iter()
+                .find(|e| self.lost_esp_entry(e, to).is_some())
+                .and_then(|e| e.at(&["partition", "uuid"]).and_then(Value::as_str))
+                .map(str::to_ascii_lowercase)
+        });
         let mut out = Vec::new();
         let proxmox_sd = self.proxmox_systemd_boot_esps();
         // The (disk, partition, loader)s NVRAM's old copies were deleted for
@@ -11736,12 +11894,30 @@ impl Builder<'_> {
         let mut made: Vec<String> = Vec::new();
         for e in picked.into_iter().rev() {
             let desc = s(e, "description").unwrap_or_default();
+            let mut lost = lost_to.as_ref().and_then(|to| self.lost_esp_entry(e, to));
+            let uuid = e
+                .at(&["partition", "uuid"])
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if let (Some(to), Some(first)) = (&lost, &lost_uuid) {
+                if !uuid.eq_ignore_ascii_case(first) {
+                    let file = s(e, "file").unwrap_or_default();
+                    self.notes.push(format!("UEFI entry {desc:?} ({file}) names the ESP {uuid}, which no disk of the backup has: not recreated (only the entries of {first}, the first such ESP in the boot order, are made on {to})"));
+                    lost = None;
+                }
+            }
             let (Some(file), Some(part)) = (
                 s(e, "file"),
-                e.at(&["partition", "device"]).and_then(Value::as_str),
+                e.at(&["partition", "device"])
+                    .and_then(Value::as_str)
+                    .or(lost.as_deref()),
             ) else {
                 continue;
             };
+            if let Some(to) = &lost {
+                self.notes.push(format!("UEFI entry {desc:?} ({file}) names the ESP {uuid}, which no disk of the backup has: made on {to}, the ESP the stick's heal put on the disk it added (fstab's {}), where grub-install writes that loader", self.grub_efi_written.as_ref().map_or("/boot/efi", |w| w.0.as_str())));
+            }
             // proxmox-boot-tool init's bootctl install makes this one (the
             // same partition and file) itself: not made twice.
             if proxmox_sd.iter().any(|d| d == part)
@@ -11830,6 +12006,81 @@ impl Builder<'_> {
             }
         }
         out
+    }
+
+    /// The ESP (a partition of the layout's, by its source name) that takes
+    /// a lost disk's in a healed restore: the vfat partition fstab mounts
+    /// where the boot stage's grub-install writes (`grub_efi_written`), by
+    /// a line bko-stick-stacks' healer re-pointed to the disk it added
+    /// (`"added_by_heal": true`, beside its `resolves_to`), on a disk
+    /// restored onto, when none of PICKED (the source's entries
+    /// `efi_entries` makes) names it.  Nothing without that marker: a whole
+    /// restore's device-null entries (old installs, other disks, firmware's
+    /// "UEFI OS") are left as ever.  Not on a degraded build, whose
+    /// /boot/efi resolves to nothing (`tree_esp_for_boot_efi`;
+    /// bko-stick-restore makes its entries).  Only where load's boot stage
+    /// runs grub-install into a directory of this system's own: a healed
+    /// restore of a system load keeps the ESP's loader for (Fedora's and
+    /// RHEL's shim, NixOS and Guix, systemd-boot) gets no entry here.
+    fn lost_esp_target(&self, picked: &[&Value]) -> Option<String> {
+        let (dir, _, _) = self.grub_efi_written.as_ref()?;
+        let dir = dir.trim_end_matches('/');
+        let part = self.layout.arr(&["storage", "fstab"]).iter().find_map(|e| {
+            (matches!(s(e, "type").as_deref(), Some("vfat"))
+                && s(e, "file").is_some_and(|f| f.trim_end_matches('/') == dir)
+                && e.get("added_by_heal").and_then(Value::as_bool) == Some(true))
+            .then(|| s(e, "resolves_to"))
+            .flatten()
+        })?;
+        let disk = self
+            .layout
+            .disks
+            .iter()
+            .find(|d| d.parts.iter().any(|p| p.name == part))?;
+        self.names.mapping.target_of(&disk.name)?;
+        let named = picked.iter().any(|e| {
+            e.at(&["partition", "device"]).and_then(Value::as_str) == Some(part.as_str())
+        });
+        (!named).then_some(part)
+    }
+
+    /// The partition TO (`lost_esp_target`) when E, a source entry, names a
+    /// GPT partition on no disk of the layout (its device null, its
+    /// PARTUUID none of the layout's) and a loader the boot stage's
+    /// grub-install writes on TO: EFI/ID's GRUB, and its shim where that
+    /// goes too, ID being this system's own directory.  (So never
+    /// Windows's, nor a fallback or another system's loader.)
+    fn lost_esp_entry(&self, e: &Value, to: &str) -> Option<String> {
+        let norm = super::efidedupe::norm_path;
+        if e.at(&["partition", "device"]).is_some_and(|d| !d.is_null())
+            || e.at(&["partition", "table"]).and_then(Value::as_str) != Some("gpt")
+        {
+            return None;
+        }
+        let uuid = e.at(&["partition", "uuid"]).and_then(Value::as_str)?;
+        let on_layout = self.layout.disks.iter().any(|d| {
+            d.parts
+                .iter()
+                .any(|p| p.uuid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(uuid)))
+        });
+        if on_layout {
+            return None;
+        }
+        let path = norm(&s(e, "file")?);
+        // EFI\ID\NAME exactly: grub-install writes nothing deeper.
+        let parts: Vec<&str> = path.split('\\').collect();
+        let [efi, dir, name] = parts[..] else {
+            return None;
+        };
+        if efi != "efi" || dir == "boot" {
+            return None;
+        }
+        let n = self.boot_names();
+        let (_, id, shim) = self.grub_efi_written.as_ref()?;
+        (dir.eq_ignore_ascii_case(id)
+            && !dir.eq_ignore_ascii_case("microsoft")
+            && (name.eq_ignore_ascii_case(n.grub) || (*shim && name.eq_ignore_ascii_case(n.shim))))
+        .then(|| to.to_string())
     }
 
     /// `refind_linux.conf` (`boot.refind.linux_conf`) is kept as restored, so

@@ -92,24 +92,19 @@
 set -euo pipefail
 export PATH=$PATH:/usr/sbin:/sbin
 
-V1=202611240254 V2=202611270255
-declare -A PIN=(
-    [kde-linux_${V1}.efi]=e57847777a1743d8c864a88dff32e8b8c6ba624cbca02e259e3b0d277e038405
-    [kde-linux_${V1}_root-x86-64.erofs]=58b8f40bbd775c2d131d9b8d691a97022964f5e8ec11373f18178646d56f14e3
-    [kde-linux_${V1}_root-x86-64.caibx]=315b81a33dff861e86f9f8f99e9ed23fd32834fd9949fc9bf684d0d9730b8fb8
-    [kde-linux_${V2}.efi]=e0450fd98483103b1edc424bfbd88792a813104ba50acd5fe689659db0c549c6
-    [kde-linux_${V2}_root-x86-64.erofs]=ef8ad47da56c78a0a84abce7c906cbf7ed3d2fe1631352824c59b2ed20c50902
-    [kde-linux_${V2}_root-x86-64.caibx]=367273c8c9c42143c21625b1fe18f11e433190f86edcbc1d7af3ede060663335
-)
-ISO=kde-linux_${V2}.iso
-ISO_SHA256=f3e253ae84c141aa6b2f07129b34d41b3715a17be3ba66254f0060d5b9332baa
+here=$(dirname "$(realpath "$0")")
+# V1, V2, PIN (every file's SHA-256), ISO and ISO_SHA256: shared with
+# realworld/kdelinux-bootstrap.sh, BackShot1's install of the same builds.
+# shellcheck source=kdelinux/pins.sh
+. "$here/kdelinux/pins.sh"
 DISK_SIZE=64G
 MEMORY=4096
 OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
 OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd
 INSTALL_TIMEOUT=3600
-
-here=$(dirname "$(realpath "$0")")
+# The steps on the booted guest (the first boot's, the transfers, the
+# update), shared with BackShot1's A100 run: read over SSH.
+STEPS=$here/kdelinux/steps.sh
 die() { echo "make-kdelinux: $*" >&2; exit 1; }
 say() { echo "== $(date +%T) $*"; }
 
@@ -355,19 +350,10 @@ if [[ -n $luks ]]; then
 fi
 # The tester's snapper config (as its first login would make it) and one
 # snapshot; the version's /etc/bko-version.
-on root "set -e; echo $FIRST >/etc/bko-version
-    systemctl enable sshd.service; systemctl set-default multi-user.target
-    rm /etc/systemd/system/multi-user.target.d/bko-sshd.conf; rmdir /etc/systemd/system/multi-user.target.d
-    useradd -m -G wheel -s /bin/zsh tester; usermod -p '$(openssl passwd -6 -stdin <tester-password)' tester
-    touch /home/tester/.zshrc; chown tester: /home/tester/.zshrc
-    systemctl start kde-linux-snapper-home-config@\$(id -u tester).service
-    snapper -c home_\$(id -u tester) create -d 'make-kdelinux: first boot'; snapper -c home_\$(id -u tester) list
-    btrfs subvolume show /home/tester | head -n 3" </dev/null >>first-boot.txt 2>&1 ||
-    die "tester's snapper config or snapshot failed; see first-boot.txt"
+on root "bash -s -- first-boot --by make-kdelinux --password-hash '$(openssl passwd -6 -stdin <tester-password)' $FIRST" \
+    <"$STEPS" >>first-boot.txt 2>&1 || die "tester's snapper config or snapshot failed; see first-boot.txt"
 # The guest's own sysupdate transfers: the image's three, InstancesMax=2.
-on root 'set -e; mkdir -p /etc/sysupdate.d; for f in /usr/lib/sysupdate.d/*.transfer; do
-        sed "s/^InstancesMax=.*/InstancesMax=2/" "$f" >/etc/sysupdate.d/"${f##*/}"; done
-    grep -H InstancesMax /etc/sysupdate.d/*.transfer' </dev/null >>first-boot.txt 2>&1
+on root "bash -s -- transfers" <"$STEPS" >>first-boot.txt 2>&1
 # Let the first boot bless itself, if it does (display-manager up).
 sleep 30
 facts first-boot.txt "first boot, 30 s on"
@@ -389,15 +375,7 @@ python3 -m http.server --bind 127.0.0.1 --directory "$work/mirror" "$hport" >"$w
 http_pid=$!
 say "V2 ($V2) by systemd-sysupdate from the mirror at 10.0.2.2:$hport; its output in update.log"
 boot_disk update-boot-serial.log
-on root "set -x; systemctl stop kde-linux-sysupdated.socket kde-linux-sysupdated.service
-    for t in 50-root-x86-64-erofs 50-root-x86-64-caibx 60-esp; do
-        mkdir -p /run/sysupdate.d/\$t.transfer.d
-        printf '[Source]\nPath=http://10.0.2.2:$hport/\n' >/run/sysupdate.d/\$t.transfer.d/90-bko-mirror.conf
-    done
-    /usr/lib/systemd/systemd-sysupdate list
-    time updatectl update </dev/null
-    /usr/lib/systemd/systemd-sysupdate list; ls -la /system /boot/EFI/Linux; ls /system/etc.mstack.v
-    rm -rf /run/sysupdate.d" </dev/null >update.log 2>&1 || true
+on root "bash -s -- update http://10.0.2.2:$hport/" <"$STEPS" >update.log 2>&1 || true
 kill "$http_pid" 2>/dev/null || true; http_pid=""
 on root "ls /boot/EFI/Linux; ls /system" </dev/null >"$work/after" 2>&1 || true
 grep -q "kde-linux_${V2}" "$work/after" && grep -q "kde-linux_${V2}.erofs" "$work/after" ||

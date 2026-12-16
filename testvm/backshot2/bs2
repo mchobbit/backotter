@@ -612,9 +612,12 @@ REUSE_VARS = ("BS2_REUSE_SOURCE", "BS2_REUSE_BACKUP", "BS2_REPO_BIND", "BS2_RESC
 # default is /bkoscratch/backshot2/bin/bko-holt), so a fix can be run before it is in bin/;
 # and BS2_WORD, the word of the run (main() sets it), which each case's ledger rows name
 # (bs2lib/ledger.py word_of(): through light()'s draws and sweeps, the queue's cmp-run.sh and
-# sudo -E, to bs2-host tier1 and tier0's write_rows); and BS2_LEDGER, =1 to write the rows of
-# cases no word runs (replay, soak: ledger.py recording()).
-PASS_VARS = REUSE_VARS + ("BS2_HOLT", "BS2_WORD", "BS2_LEDGER")
+# sudo -E, to bs2-host tier1 and tier0's write_rows); BS2_LEDGER, =1 to write the rows of
+# cases no word runs (replay, soak: ledger.py recording()); and BS2_PLANNER, the bs2_plan
+# tier 0 plans with (a path on the hosts; bs2-host's default /bkoscratch/backshot2/bin/
+# bs2_plan), as BS2_HOLT: bs2a-20261216-0516 set it here, the hosts never saw it, and bin/'s
+# planner of 2026-12-01 refused deepin25's every tier 0 case.
+PASS_VARS = REUSE_VARS + ("BS2_HOLT", "BS2_PLANNER", "BS2_WORD", "BS2_LEDGER")
 
 
 def reuse_env():
@@ -1783,7 +1786,7 @@ def main():
         sync([h])
         run = time.strftime("lo-%Y%m%d-%H%M")
         if plan:
-            ssh(h, f"cd ~/backotter-work && {HOST_BS2} leftovers {name} --plan --run {run}-plan")
+            ssh(h, f"cd ~/backotter-work && {reuse_env()}{HOST_BS2} leftovers {name} --plan --run {run}-plan")
             return
         leftovers_start(h, name, run)
     elif w in ("replay", "shrink", "soak"):
@@ -1807,7 +1810,7 @@ def main():
             if tier == 0:
                 ssh(h, root(f"{HOST_BS2} shrink {rp} --tier 0"))
             else:
-                ssh(h, f"cd ~/backotter-work && {HOST_BS2} shrink {rp} --tier {tier}")
+                ssh(h, f"cd ~/backotter-work && {reuse_env()}{HOST_BS2} shrink {rp} --tier {tier}")
         else:
             n = int(a[2])
             ok = 0

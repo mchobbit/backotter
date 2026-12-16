@@ -7,8 +7,10 @@ MEM, testvm/holttest1d/ram-sizes.tsv: room.full_of()) is over SMALL_CEILING, the
 hosts' cmp-run.sh --ceiling (copland, cage and czerny: 9.0 GiB of RAM disk, 10.1 GiB of
 memory), i.e. one room.py's ceiling rule keeps off them, unless it is one of FULL_FAT:
 ubuntu26-luks, kinoite44 and garuda stay as they are (the user's choice, 2026-11-25;
-HoltTest1 and BackShot1 still cover full guests).  Alpine's four keep bs2's own room
-and are never slimmed.
+HoltTest1 and BackShot1 still cover full guests).  Nor one of WHOLE: a source whose bulk
+is a read-only system tree the step can't slim without changing what its backup holds
+(deepin25), so it stays whole and runs on the big hosts only.  Alpine's four keep bs2's
+own room and are never slimmed.
 
 How.  script(SOURCE) is a POSIX sh script that ht1.sh runs as root in the booted
 source, in the preparation's own overlay (HT_SOURCE_PREP: the shared base guests in
@@ -19,7 +21,10 @@ tools copied from the overlay, every case drawn from the dump) is the slimmed
 source's.  It prefers the distro's own tools (apt-get clean, pacman -Scc, eopkg
 delete-cache, journalctl --vacuum-time, flatpak uninstall, snap remove), and deletes
 paths only where no tool fits.  Each step prints "SLIM step NAME ROOT FREED_KIB HOW",
-measured with du before and after over the paths it touches; parse() reads them back
+measured with du before and after over the paths it touches (a per-root step whose
+paths are all on read-only filesystems is skipped, "SLIM note NAME ROOT skipped:
+read-only MOUNT...", and a path that rm can't remove because its filesystem is mounted
+read-only is kept with a note, never an error: READ_ONLY); parse() reads them back
 into the preparation's slim.json.  "SLIM used before|after KIB" is the real filesystems'
 df used, each device once, but the du of the mount on one in DU_FS (nilfs2), whose df
 isn't its live data ("SLIM usedby du DEVICE FSTYPE MOUNT": slim.json's used_du, and a
@@ -68,6 +73,20 @@ ROOM_RECIPES = (1, 2)
 # each runs a job within a minute of every boot that a case's content can fail.
 MASKED = ("xfs_scrub_all.timer",)
 FULL_FAT = ("ubuntu26-luks", "kinoite44", "garuda")
+# Sources over the ceiling that the step can't bring under it, left whole (never slimmed,
+# so room.py's ceiling rule keeps them on the big hosts), with why.
+WHOLE = {
+    "deepin25": "deepin 25's /usr is an overlay that its initramfs (deepin-immutable-mount-root) mounts read-only, "
+                "its lowers ostree checkouts on Roota and _dde_data (docs/design/deepin.md); deleting through it, "
+                "made writable, frees nothing (the lowers keep every byte) and only writes whiteouts into its upper "
+                "layer on /persistent, which the backup holds; what the step can slim (package cache 4.4 MiB, logs "
+                "90 MiB, preparation p-20261216-032458-192186 on chopin, 2026-12-16) leaves it at ram-sizes.tsv's "
+                "D 26, over the small hosts' 9.0",
+}
+# Read-only trees: a per-root step whose paths are all on read-only filesystems is skipped,
+# and a path rm can't remove because its filesystem is read-only is kept; each a SLIM note.
+READ_ONLY = ("a read-only filesystem is never remounted for the step (but ABRoot's root, put back at the "
+             "reboot): what is on it is kept, with a note, not an error")
 # copland's, cage's and czerny's cmp-run.sh --ceiling (DISK MEM, GiB) on 2026-11-24/25.
 SMALL_CEILING = (9.0, 10.1)
 EPS = 1e-9
@@ -158,9 +177,31 @@ never() {
     esac
     return 1
 }
+# The mount point (findmnt's raw TARGET) of the filesystem PATH is on when it is mounted
+# read-only (status 0), else nothing (status 1; also when findmnt can't tell).
+rofs() {
+    local rt
+    set -- $(findmnt -rn -o TARGET,OPTIONS -T "$1" 2>/dev/null | head -n 1)
+    rt=${1:-}
+    case ",${2:-}," in *,ro,*) echo "$rt"; return 0 ;; esac
+    return 1
+}
+# PATH...: the read-only mounts they are on (status 0) when every one that exists is on
+# a read-only filesystem, else status 1 (one is writable, or none exists).
+rotree() {
+    local tp tm seen=""
+    for tp in "$@"; do
+        [ -e "$tp" ] || [ -L "$tp" ] || continue
+        tm=$(rofs "$tp") || return 1
+        case " $seen " in *" $tm "*) ;; *) seen="$seen $tm" ;; esac
+    done
+    [ -n "$seen" ] || return 1
+    echo $seen
+}
 RMOPT=--one-file-system; rm -rf --one-file-system /nonexistent-bko-slim 2>/dev/null || RMOPT=""
+ROSEEN=""
 gone() {  # PATH...: removed, unless never() says no
-    local gp
+    local gp gm
     for gp in "$@"; do
         [ -e "$gp" ] || [ -L "$gp" ] || continue
         if never "$gp"; then say "refused $gp"; continue; fi
@@ -169,6 +210,9 @@ gone() {  # PATH...: removed, unless never() says no
         # running system's own, e.g. containers storage's graph/overlay: kept, empty.)
         if findmnt -rn -o TARGET 2>/dev/null | awk -v p="$gp" '$0 == p || index($0, p "/") == 1 { f = 1 } END { exit !f }'; then
             say "note kept the mount points under $gp"
+        elif gm=$(rofs "$gp"); then
+            # (A read-only filesystem is never made writable for the step: READ_ONLY.)
+            case " $ROSEEN " in *" $gm "*) ;; *) ROSEEN="$ROSEEN $gm"; say "note read-only $gm: what is on it kept" ;; esac
         else
             err "rm $gp"
         fi
@@ -188,10 +232,17 @@ emptied() {
     done
 }
 # A step: NAME and its function, over MEASURE's paths (under R), measured before and after.
+# A per-root step (TREE=1) whose paths are all on read-only filesystems is skipped (READ_ONLY).
+TREE=0
 run() {
-    local name body b a mp
+    local name body b a mp ro
     name=$1 body=$2
     set --; for mp in $MEASURE; do set -- "$@" "$R$mp"; done
+    if [ "$TREE" = 1 ] && ro=$(rotree "$@"); then
+        say "note $name ${R:-/} skipped: read-only $ro"
+        say "step $name ${R:-/} 0 skipped: read-only $ro"
+        return 0
+    fi
     b=$(kib "$@"); HOW=""
     $body
     a=$(kib "$@")
@@ -436,6 +487,7 @@ MEASURE="/var/log /var/lib/systemd/coredump /var/crash"; run logs logs
 MEASURE="/var/lib/flatpak"; run flatpak flatpak_
 MEASURE="/var/lib/snapd /snap"; run snap snap_
 MEASURE="/var/lib/abroot/storage"; run abroot abroot_
+TREE=1
 for R in "" ${OTHER:+"$OTHER"}; do
     MEASURE="/usr/share/locale /usr/share/locale-langpack /usr/share/qt5/translations /usr/share/qt6/translations /usr/share/qt/translations /usr/lib/locale"; run locale locale
     MEASURE="/usr/share/doc /usr/share/man /usr/share/info /usr/share/help /usr/share/help-langpack /usr/share/gtk-doc /usr/doc /usr/man /usr/info"; run docs docs
@@ -443,7 +495,7 @@ for R in "" ${OTHER:+"$OTHER"}; do
     MEASURE="/usr/share/fonts"; run fonts fonts
     FWDONE=""; MEASURE="/usr/lib/firmware /lib/firmware"; run firmware firmware
 done
-R=""
+R="" TREE=0
 MASKED="@MASKED@"; masked
 sync
 rm -f "$PICKS"
@@ -479,9 +531,9 @@ def full_over_small(source, path=None):
 
 def slimmed(source, path=None):
     """Whether bs2 slims SOURCE: its full room is over the small hosts' ceiling, and it is
-    neither one of FULL_FAT nor one of Alpine's four (bs2's own room) nor a BackShot1 run."""
+    none of FULL_FAT, WHOLE, Alpine's four (bs2's own room) or a BackShot1 run."""
     from . import room as RM
-    if source in FULL_FAT or source in RM.KEEP or source.startswith("run:"):
+    if source in FULL_FAT or source in WHOLE or source in RM.KEEP or source.startswith("run:"):
         return False
     return full_over_small(source, path)
 
@@ -552,6 +604,8 @@ def record(text, bootstate_after, source):
         raise ValueError(f"the slimmed source boots {r['state_after'] or 'to no state'}, not running as before it was slimmed")
     r["never"] = list(NEVER)
     r["old_kernels"] = OLD_KERNELS
+    if any(n.startswith("read-only ") or " skipped: read-only " in n for n in r["notes"]):
+        r["read_only"] = READ_ONLY
     return r
 
 

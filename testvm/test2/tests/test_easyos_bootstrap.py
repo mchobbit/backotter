@@ -15,9 +15,13 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
 
 if os.geteuid() == 0:
     # A run past the root check erases a disk.
@@ -196,16 +200,25 @@ class Keyboard(Base):
         self.assertIn("ls -1 -d /sys/class/input/*/*::capslock 2>/dev/null | cut -f 1-5 -d '/' | xargs -I XXX cat XXX/name",
                       TEXT)
 
+    def gnu_out(self, body):
+        """out() with GNU cut first on PATH: kb_hw_profile's output ends in a
+        newline as GNU cut ends its last line (BSD's leaves it off)."""
+        b = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, b)
+        if not shtools.gnu_bin(b, "cut"):
+            self.skipTest("kb_hw_profile's last newline is GNU cut's: needs it (on a Mac, Homebrew's coreutils)")
+        return self.out(f'PATH="{b}:$PATH"\n{body}')
+
     def test_one_keyboard(self):
         d = self.tree({"input3": ("AT Translated Set 2 keyboard", ["capslock", "numlock"]),
                        "input5": ("ThinkPad Extra Buttons", []), "input1": ("Power Button", [])})
-        self.assertEqual(self.out(f'kb_hw_profile "{d}"'), "ATTranslatedSet2keyboard\n")
+        self.assertEqual(self.gnu_out(f'kb_hw_profile "{d}"'), "ATTranslatedSet2keyboard\n")
 
     def test_order_is_ls_order(self):
         d = self.tree({"input3": ("AT Translated Set 2 keyboard", ["capslock"]),
                        "input12": ("Logitech USB Keyboard", ["capslock"])})
         # C order: input12 before input3.
-        self.assertEqual(self.out(f'kb_hw_profile "{d}"'), "LogitechUSBKeyboardATTranslatedSet2keyboard\n")
+        self.assertEqual(self.gnu_out(f'kb_hw_profile "{d}"'), "LogitechUSBKeyboardATTranslatedSet2keyboard\n")
 
     def test_sixty_characters(self):
         d = self.tree({"input3": ("A" * 50 + " keyboard-x", ["capslock"]), "input4": ("Second keyboard", ["capslock"])})

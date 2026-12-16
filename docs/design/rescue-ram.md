@@ -531,6 +531,7 @@ it); the tree's peak is the archiver's plus that.
 | 2 GiB | 2 | toram | 10 % | 679 MiB | PASS, barely (fixed bko-holt; /run peak 22 MiB) | 665 s | 594 MiB | 596 MiB | 1 MiB | 936, 908 MiB |
 | 2 GiB | 2 | stick, low RAM (`bko.lowmem`) | 10 % | 1,529 MiB | PASS (LR6; Clementi; /run peak 22 MiB) | 277 s | 769 MiB | 730 MiB | 600 MiB | 194, 127 MiB |
 | 1.5 GiB | 2 | stick, low RAM (`bko.lowmem`) | 10 % | 1,026 MiB | PASS (LR6; Clementi; /run peak 22 MiB) | 291 s | 545 MiB | 630 MiB | 215 MiB | 225, 141 MiB |
+| 2 GiB | 2 | stick, automatic low RAM (the top "Restore this PC", `bko.lowmem=auto`) | 10 % | 1,527 MiB | PASS (AL5; Clementi; /run peak 22 MiB) | 254 s | 620 MiB | 640 MiB | 741 MiB | 189, 132 MiB |
 
 ("/run 1 GiB": remounted that size before load, to see what memory alone allows. RAM is
 QEMU's `-m`; the kernel's MemTotal is 170-310 MiB less. "Fixed bko-holt", the last two
@@ -549,7 +550,18 @@ Chopin's). zram0 was all of MemTotal (1,875 and 1,371 MiB, against half before);
 load ran under the image's own `lowmem_cap`, as bko-stick-restore runs it:
 `BKO_ARCHIVER_THREADS`, `GOMAXPROCS` and `RAYON_NUM_THREADS` 2, CPUs 0-1 (with 2 CPUs
 nothing to pin), and rustic-bko had at most 13 OS threads. Nothing was OOM-killed;
-1.5 GiB, OOM-killed under toram, restores from the stick with 215 MiB to spare.)
+1.5 GiB, OOM-killed under toram, restores from the stick with 215 MiB to spare.
+"Automatic low RAM", the last row (2026-12-15, boot-menu.md AL5): the top "Restore this
+PC" itself (`inimage.sh --default`: its command line as built, `toram bko.lowmem=auto`,
+with `bko.restore` blanked so that load is run by hand), in a `--test` image built from
+main 0e8ceca3 (the edge at 3.0 GiB of MemTotal; `backotter-live-linux-dev.20261215.0e8ceca-amd64.img`,
+its bko-holt built from d4a2e470, holt/ the same, not promoted), on Clementi. The initrd
+saw 1,920,248 KiB of MemTotal, skipped the RAM copy and left the mark (/cdrom iso9660 on
+the stick); zram0 1,875 MiB (all of MemTotal), load under `lowmem_cap` ("automatic: under
+3.0 GiB of RAM": 2 threads, CPUs 0-1, at most 13 OS threads), no OOM kill. The same
+backup and host as LR6's 2 GiB row, which booted `bko.lowmem` by hand: 23 s faster, 149
+MiB less anon at the peak and 141 MiB more available at the lowest, run-to-run noise as
+much as anything, since the two boots end in the same mode.)
 
 What the runs show:
 
@@ -610,7 +622,13 @@ What the runs show:
   image's `lowmem_cap` and records what it applied (lowmem.log), the archiver's
   environment and CPUs (archiver-env.txt) and its thread count in each sample
   (inimage.tsv's `arch_threads_max`).
-- All on Chopin and Cinqcent (LR6's low-RAM rows: Clementi) under `cmp-run.sh --reserve-ssd`; records in
+- `inimage.sh --default` (2026-12-15, boot-menu.md AL5): the top "Restore this PC"
+  itself, its command line as built (`toram bko.lowmem=auto` and a `--test` image's
+  serial console) but for `bko.restore`, blanked in place so that the console shows its
+  menu; the initrd decides as on a real PC of that size, and inimage-inner.sh runs load
+  under `lowmem_cap` when the image is in low-RAM mode by either way (`bko.lowmem` or
+  the mark, which it records as lowmem-mark).
+- All on Chopin and Cinqcent (LR6's and AL5's low-RAM rows: Clementi) under `cmp-run.sh --reserve-ssd`; records in
   `~/backotter-work/restmem/<run>/` on each host (results.tsv, bisect.tsv, inimage.tsv
   and every run's samples).
 
@@ -661,7 +679,9 @@ take their size off the last two columns.
   (215 MiB), measured 2026-12-15 (LR6, the table's last two rows). Since then those
   entries are gone: the top two switch to that mode by themselves under 3.0 GiB of
   `MemTotal` (first 2.5 GiB; the user moved it, with the 3.5 GiB minimum; boot-menu.md,
-  "Automatic low-RAM mode").
+  "Automatic low-RAM mode"): measured 2026-12-15 (AL5, the table's last row), the top
+  "Restore this PC" at 2 GiB switched by itself and restored Bazzite with 741 MiB to
+  spare.
 
 Fixes worth making (not made here: bko-holt and the image's menu, for the user):
 
@@ -687,7 +707,9 @@ Fixes worth making (not made here: bko-holt and the image's menu, for the user):
    2,621,440 KiB, moved by the user the same day with the 3.5 GiB minimum) of `MemTotal` the initrd
    copies nothing, marks `/run/backotter-lowmem` and casper runs from the stick, in
    low-RAM mode (2 archiver threads, zram all of RAM, the console says so). The
-   low-RAM menu entries and the hint are gone.
+   low-RAM menu entries and the hint are gone. **Tested 2026-12-15** (boot-menu.md,
+   AL5): uefi-default-restore-2g and -4g PASS, and Bazzite from the top entry at 2 GiB
+   PASS in low-RAM mode (the table's last row).
 3. **The archiver's threads on a small machine:** rustic-bko's anon grew from 660 MiB
    with 2 CPUs to 982 MiB with 8 (about 50 MiB a CPU); fewer restore threads when RAM is
    short would lower the peak. **Done** in low-RAM mode (boot-menu.md, LR1 and LR2:

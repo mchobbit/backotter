@@ -578,6 +578,90 @@ class VoidAdjtime(unittest.TestCase):
         self.held(self.shutdown, "changed: etc/adjtime")
 
 
+class Boot66Churn(unittest.TestCase):
+    """66's boot@system (Obarun 0.9.2.0, g3 obarun-20261215-175515): its
+    local-sethostname writes etc/hostname and its local-time links
+    etc/localtime again at every boot, the same bytes and target with a new
+    mtime; each only with its writer in the baseline."""
+
+    SETHOSTNAME = "usr/share/66/service/boot/frontend/local/local-sethostname"
+    LOCALTIME = "usr/share/66/service/boot/frontend/local/local-time"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, self.SETHOSTNAME, "[Main]\nType = oneshot\n")
+        put(self.root, self.LOCALTIME, "[Main]\nType = oneshot\n")
+        put(self.root, "etc/hostname", "g3\n")
+        put(self.root, "usr/share/zoneinfo/UTC", "TZif2")
+        os.symlink("/usr/share/zoneinfo/UTC", self.root / "etc/localtime")
+        os.utime(self.root / "etc/localtime", (1, 1), follow_symlinks=False)
+
+    compare = SlackwareChurn.compare
+    touch = SlackwareChurn.touch
+
+    def relink(self, target="/usr/share/zoneinfo/UTC"):
+        link = self.root / "etc/localtime"
+        link.unlink()
+        os.symlink(target, link)
+        t = time.time() + 100
+        os.utime(link, (t, t), follow_symlinks=False)
+
+    def boot(self):
+        self.touch("etc/hostname", "g3\n")
+        self.relink()
+
+    def test_a_boot(self):
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("66 boot@system: written again at every boot, so with new mtimes, but the same otherwise: "
+                      "etc/hostname etc/localtime", out)
+        self.assertIn("changed: 0, of which unexpected: 0", out)
+
+    def test_other_bytes_or_target_are_held(self):
+        rc, out = self.compare(lambda: (self.touch("etc/hostname", "g4\n"), self.relink("/usr/share/zoneinfo/Etc/UTC")))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("\nchanged: etc/hostname\n", out)
+        self.assertIn("\nchanged: etc/localtime\n", out)
+
+    def test_another_mode_is_held(self):
+        rc, out = self.compare(lambda: (self.boot(), os.chmod(self.root / "etc/hostname", 0o600)))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("\nchanged: etc/hostname\n", out)
+        self.assertNotIn("changed: etc/localtime", out)
+
+    def test_gone_or_new_is_held(self):
+        rc, out = self.compare(lambda: (self.root / "etc/hostname").unlink())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("\nmissing: etc/hostname\n", out)
+        rc, out = self.compare(lambda: put(self.root, "etc/hostname", "g3\n"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("\nadded: etc/hostname\n", out)
+
+    def test_each_by_its_writer(self):
+        (self.root / self.SETHOSTNAME).unlink()
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("\nchanged: etc/hostname\n", out)
+        self.assertNotIn("changed: etc/localtime", out)
+        put(self.root, self.SETHOSTNAME, "[Main]\nType = oneshot\n")
+        (self.root / self.LOCALTIME).unlink()
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("changed: etc/hostname", out)
+        self.assertIn("\nchanged: etc/localtime\n", out)
+
+    def test_not_66(self):
+        for rel in (self.SETHOSTNAME, self.LOCALTIME):
+            (self.root / rel).unlink()
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("66 boot@system", out)
+        self.assertIn("\nchanged: etc/hostname\n", out)
+        self.assertIn("\nchanged: etc/localtime\n", out)
+
+
 class PearosChurn(unittest.TestCase):
     """pearOS NiceC0re 2026.11's restored boot (the A100, 2026-12-11 and -12):
     its first-login setup cp's usr/local/bin/post_setup again (a new mtime
@@ -1031,6 +1115,13 @@ class AlpineMkinitfs(unittest.TestCase):
         put(self.root, M.MKINITFS_CONF, self.WAS)
         put(self.root, "etc/alpine-release", "3.24.3\n")
         self.disks = {"nvme0n1p3", "mmcblk0p2"}
+        if not hasattr(os, "listxattr"):
+            # macOS: no os.listxattr (Linux's and FreeBSD's rescue reads them); the
+            # word in mkinitfs.conf is what this class checks, not the xattrs column.
+            # (Before root_disks' cleanup: test_root_disks_through_the_stack reads it last.)
+            p = mock.patch.object(M, "xattrs", lambda p: "-")
+            p.start()
+            self.addCleanup(p.stop)
         self.addCleanup(setattr, M, "root_disks", M.root_disks)
         M.root_disks = lambda root: self.disks
 

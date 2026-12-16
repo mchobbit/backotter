@@ -1447,6 +1447,39 @@ Logs: Chopin's `/bkoscratch/pclos-pc8fix`.
 backup and the restore; `install.sh`'s guests' recipe again after the new
 option (its default path is unchanged, by a test).
 
+**PC8's rehearsals rechecked, 2026-12-14** (from `os/pclinuxos`; rescue
+image dev.20261212.cf9c247 `--test`, bko-holt 0b642f72, the promoted
+holt-bin's, built from 25848b09; rustic-bko 7098bc27):
+
+- `pclinuxos-bootstrap-qemu.sh` PASS on Cinqcent, RAM disk, `--reserve 23 9`,
+  to-stick included.
+- `bs1-qemu.py` on the disk that run installed PASS on Cinqcent, SSD,
+  `--reserve-ssd 30 6`: 237,389 files, 0 unexpected.  `bs1-qemu.py` on the
+  plain `pclinuxos` guest was not repeated.
+- HoltTest1: `pclinuxos` PASS (Cinqcent, run `pcl1`, 2026-12-13);
+  `pclinuxos-bios` PASS (Chopin, run `pcl2`, 2026-12-14).  Its `pcl1` run
+  FAILed on 31 `storage.other_devices` fields alone: QEMU's empty floppy
+  drive was listed on the source's boot and not on the restored one.
+  judge.py now leaves such a drive on one side only out, with a note
+  (6d09bf09); `pcl2` listed it on both, so it did not exercise that.
+- Not run: the A100.
+
+**BackShot1 on g3, 2026-12-14: PASS** (the user: "Run BackShot1 on g3,
+testing PCLinuxOS"; g3 in place of the A100: SATA disk TTSMA259LX00914,
+UEFI, Secure Boot off).  `bs1-all` run 20261214-140824, row bs-pclinuxos,
+halves I, R and B, from `os/pclinuxos`, bko-holt 0b642f72, rustic-bko
+7098bc27:
+
+- I: `pclinuxos-bootstrap.sh` installed from the stick.  The first try parked
+  before the wipe: the row didn't copy the openssh-server RPM (3f69b4d3, which
+  also checks a SATA disk's drivers and the NIC's).
+- R (run pclinuxos-2026-20261214-142607): 237,405 files, 0 unexpected.
+- B, `--load-wipes` (run pclinuxos-2026-20261214-144756): 237,408 files, 0
+  unexpected.
+- The user: a run on any testbed counts for the gate (2026-12-14).
+- One check not applicable in both: failed units (init).  The restored system
+  runs from `/dev/sda3` (kernel 6.18.64-pclos1).
+
 ## Risks
 
 - **No signatures anywhere.**

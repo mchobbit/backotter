@@ -16,6 +16,7 @@ use crate::testutil::Tree;
 
 mod bystanders;
 mod centos;
+mod debian14;
 mod deepin;
 mod dmcrypt;
 mod easyos;
@@ -24,6 +25,7 @@ mod gentoo_bls;
 mod gnomeos;
 mod kaos;
 mod mageia;
+mod obarun;
 mod openindiana;
 mod pclinuxos;
 mod peppermint;
@@ -41,6 +43,7 @@ mod ubuntu_core;
 mod ugrd;
 mod ultramarine;
 mod zfsbootmenu;
+mod zimaos;
 
 const MIB: usize = 1 << 20;
 const LINUX: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";

@@ -231,9 +231,25 @@ BSDCPIO = "#!/bin/sh\necho 'bsdcpio 3.8.9 - libarchive 3.8.9 zlib/1.3.1.zlib-ng 
 GNU_CPIO = "#!/bin/sh\necho 'cpio (GNU cpio) 2.15'\n"
 
 
+def working_bsdtar():
+    """The first bsdtar here that runs (PATH's, else macOS's own /usr/bin/bsdtar), or None.  A
+    MacPorts bsdtar can be first on a Mac's PATH and not start (a library of an older ICU
+    gone)."""
+    for t in (shutil.which("bsdtar"), "/usr/bin/bsdtar"):
+        if not t or not os.access(t, os.X_OK):
+            continue
+        try:
+            r = subprocess.run([t, "--version"], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if r.returncode == 0 and r.stdout.startswith("bsdtar "):
+            return t
+    return None
+
+
 def bsdtar_into(bin_dir):
-    """bin_dir/bsdtar: the real one if there is one (macOS), else the stand-in."""
-    real = shutil.which("bsdtar")
+    """bin_dir/bsdtar: a real one that runs if there is one (macOS), else the stand-in."""
+    real = working_bsdtar()
     if real:
         os.symlink(real, bin_dir / "bsdtar")
     else:
@@ -1178,7 +1194,11 @@ class InitrdRead(unittest.TestCase):
         script = ("set -euo pipefail\n" + f'T="{self.root}" BIN="{self.bin}" KVER={KVER} MAP={MAP} LUKS_UUID={UUID}\n'
                   + function("die") + fake_in_root
                   + "".join(function(f) for f in ("initrd_lsinitrd", "initrd_skip", "initrd_main", "initrd_read")) + body)
-        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=60)
+        # LC_ALL=C: initrd_skip reads an image's first bytes with tr, which is GNU's on the target
+        # (bytes in any locale); a Mac's BSD tr says "Illegal byte sequence" at a gzip header
+        # in a UTF-8 locale (Python sets LC_CTYPE to one for its children).
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=60,
+                           env={**os.environ, "LC_ALL": "C"})
         return r.returncode, r.stdout, r.stderr
 
     def read(self, *args):

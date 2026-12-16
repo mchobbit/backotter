@@ -172,6 +172,29 @@ class Drive(unittest.TestCase):
             self.assertIn(f"modprobe -q {fs} 2>/dev/null; mount -t {fs} LABEL={LABEL} $d", text)
             self.assertNotRegex(text, r"mount LABEL=")
 
+    def test_never_on_zimaos(self):
+        """ZimaOS's services could read the drive's keys: refused before
+        anything is looked for, mounted already or not; other systems go on."""
+        rel = self.t / "os-release"
+        text = drive_text("ext4")
+        self.assertEqual(text.count("/etc/os-release"), 1)
+        text = text.replace("/etc/os-release", str(rel))
+        for zid in ("ID=zimaos\n", 'NAME="ZimaOS"\nID="zimaos"\nVERSION_ID=1.8.1\n'):
+            rel.write_text(zid)
+            for env in ({}, {"FAKE_MOUNTED": "/media/bs1-g3"}):
+                rc, out, err, calls = self.drive(text, **env)
+                self.assertEqual((rc, out, calls), (1, "", []))
+                self.assertIn("this is ZimaOS, which must not mount the drive", err)
+        for other in ("ID=debian\nID_LIKE=zimaos\n", "NAME=x\n"):
+            rel.write_text(other)
+            self.log.write_text("")
+            rc, out, err, calls = self.drive(text)
+            self.assertEqual((rc, out, err), (0, "d=/mnt/bs1-backup\n", ""))
+            self.assertEqual(calls[-1], f"mount -t ext4 LABEL={LABEL} /mnt/bs1-backup")
+        # The driver mounts the drive by DRIVE alone.
+        src = (BS1 / "backshot1").read_text()
+        self.assertEqual([l[:6] for l in src.splitlines() if "LABEL=$BACKUP_LABEL \\$d" in l], ["DRIVE="])
+
     def test_staged_check(self):
         """STAGED, after DRIVE before a staged script: a drive without
         backshot1/ is named, not sh's 127; stage itself goes without it."""

@@ -55,6 +55,11 @@ def layout(extra=()):
 class Common(Base):
     def setUp(self):
         super().setUp()
+        # mount_unlisted (and the fake blkid) take readlink -f of each device,
+        # and a Mac's TMPDIR is under /var, a link to /private/var: on_disk's
+        # fake and blkid's table must name the resolved paths.
+        self.t = self.t.resolve()
+        self.bin, self.log = self.t / "bin", self.t / "log"
         self.ro = self.t / "run/bs1-ro"
         self.by_partuuid = self.t / "by-partuuid"
         self.by_partuuid.mkdir()

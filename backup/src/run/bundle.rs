@@ -4,7 +4,10 @@
 //! run checks every file the sums name still has its sum, and that the
 //! two it runs are named.  The sums' form is the `backup-bin` set's
 //! (`HASH  linux-<arch>/NAME`, BB13), or the installed one (`HASH  NAME`):
-//! the `linux-<arch>/` before a name is taken off.
+//! the `linux-<arch>/` before a name is taken off.  The folder, the folders
+//! above it, the sums and each file must be root's and closed to other
+//! users' writes (lock.rs and state.rs hold their own files so): what is
+//! checked here is what root then runs.
 
 use crate::exit::{Exit, Stop};
 use std::path::Path;
@@ -50,22 +53,116 @@ pub fn parse(text: &str) -> Result<Vec<(String, String)>, String> {
     Ok(out)
 }
 
-/// Run step 1's check of the bundle in DIR.
+/// Whether M (of P, for messages) may be trusted as root runs it: the
+/// tool's user's or root's, no one else can write it (a folder above the
+/// bundle's that is root's and sticky, such as /tmp, is closed to others'
+/// renames all the same: `sticky_ok`).
+fn closed(p: &Path, m: &std::fs::Metadata, sticky_ok: bool) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let me = bko_holt::sys::euid();
+    if m.uid() != 0 && m.uid() != me {
+        return Err(format!(
+            "{} belongs to user {}: only root may own what bko-backup runs",
+            p.display(),
+            m.uid()
+        ));
+    }
+    let sticky = m.mode() & 0o1000 != 0 && m.uid() == 0;
+    if m.mode() & 0o022 != 0 && !(sticky_ok && sticky) {
+        return Err(format!(
+            "{} can be written by other users (mode {:04o}): one could replace what bko-backup runs as root",
+            p.display(),
+            m.mode() & 0o7777
+        ));
+    }
+    Ok(())
+}
+
+/// The bundle's folder DIR and every folder above it (links resolved,
+/// each folder they lead through checked): `closed`.
+fn closed_dir(dir: &Path) -> Result<(), String> {
+    let real = std::fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut p = Some(real.as_path());
+    let mut first = true;
+    while let Some(d) = p {
+        let m = std::fs::symlink_metadata(d).map_err(|e| format!("{}: {e}", d.display()))?;
+        if !m.is_dir() {
+            return Err(format!("{} isn't a directory", d.display()));
+        }
+        closed(d, &m, !first)?;
+        first = false;
+        p = d.parent();
+    }
+    Ok(())
+}
+
+/// The plain file NAME in DIR (never through a link), `closed`, read.
+fn read_closed(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let p = dir.join(name);
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(&p)
+        .map_err(|e| format!("{}: {e}", p.display()))?;
+    let m = f.metadata().map_err(|e| format!("{}: {e}", p.display()))?;
+    if !m.is_file() {
+        return Err(format!("{} isn't a plain file", p.display()));
+    }
+    closed(&p, &m, false)?;
+    let mut b = Vec::new();
+    f.read_to_end(&mut b)
+        .map_err(|e| format!("{}: {e}", p.display()))?;
+    Ok(b)
+}
+
+#[cfg(target_os = "linux")]
+const O_NOFOLLOW: i32 = if cfg!(any(
+    target_arch = "aarch64",
+    target_arch = "arm",
+    target_arch = "powerpc",
+    target_arch = "powerpc64"
+)) {
+    0o100_000
+} else {
+    0o400_000
+};
+#[cfg(target_os = "linux")]
+const O_NONBLOCK: i32 = 0o4000;
+#[cfg(not(target_os = "linux"))]
+const O_NOFOLLOW: i32 = 0x100;
+#[cfg(not(target_os = "linux"))]
+const O_NONBLOCK: i32 = 0x4;
+
+/// Run step 1's check of the bundle in DIR: the folder and the folders
+/// above it, SHA256SUMS and every file it names root's (or the tool's
+/// user's) and closed to others' writes, plain files reached without
+/// following a link, each with its sum.  Then no one but root can change
+/// what is run between this check and its run.
 ///
 /// # Errors
 ///
 /// Exit 1: no sums (the bundle isn't installed: setup, BB7), the sums
-/// don't name rustic-bko and bko-holt, or a file isn't there or has
-/// another sum.
+/// don't name rustic-bko and bko-holt, a file isn't there or has another
+/// sum, or the folder or a file isn't closed to other users.
 pub fn verify(dir: &Path) -> Result<(), Stop> {
     let fail = |t: String| Stop::new(Exit::Failed, "bundle", t);
     let sums = dir.join(SUMS);
-    let text = std::fs::read_to_string(&sums).map_err(|e| {
-        fail(format!(
-            "the bundle's {}: {e}: install the bundle (`bko-backup setup`)",
+    if !sums.exists() && !dir.is_dir() {
+        return Err(fail(format!(
+            "the bundle's {}: not there: install the bundle (`bko-backup setup`)",
             sums.display()
+        )));
+    }
+    closed_dir(dir).map_err(|e| fail(format!("the bundle: {e}")))?;
+    let text = read_closed(dir, SUMS).map_err(|e| {
+        fail(format!(
+            "the bundle's {e}: install the bundle (`bko-backup setup`)"
         ))
     })?;
+    let text =
+        String::from_utf8(text).map_err(|_| fail(format!("{} isn't text", sums.display())))?;
     let list = parse(&text).map_err(|e| fail(format!("{}: {e}", sums.display())))?;
     for need in [RUSTIC, HOLT] {
         if !list.iter().any(|(n, _)| n == need) {
@@ -74,8 +171,7 @@ pub fn verify(dir: &Path) -> Result<(), Stop> {
     }
     for (name, want) in &list {
         let p = dir.join(name);
-        let bytes =
-            std::fs::read(&p).map_err(|e| fail(format!("the bundle's {}: {e}", p.display())))?;
+        let bytes = read_closed(dir, name).map_err(|e| fail(format!("the bundle's {e}")))?;
         let got = bko_holt::bytes::sha256_hex(&bytes);
         if got != *want {
             return Err(fail(format!(
@@ -141,5 +237,46 @@ mod tests {
                 .text
                 .contains("isn't the one installed")
         );
+    }
+
+    /// What root runs must be closed to other users' writes, and is never
+    /// reached through a link.
+    #[test]
+    fn bundle_closed_to_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = bko_holt::testutil::TempDir::new("bkob-bundle-closed");
+        let d = t.path().join("bundle");
+        std::fs::create_dir(&d).unwrap();
+        let mode = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        mode(&d, 0o755);
+        let sum = |b: &[u8]| bko_holt::bytes::sha256_hex(b);
+        std::fs::write(d.join(RUSTIC), b"r").unwrap();
+        std::fs::write(d.join(HOLT), b"h").unwrap();
+        std::fs::write(
+            d.join(SUMS),
+            format!("{}  rustic-bko\n{}  bko-holt\n", sum(b"r"), sum(b"h")),
+        )
+        .unwrap();
+        for f in [RUSTIC, HOLT, SUMS] {
+            mode(&d.join(f), 0o644);
+        }
+        verify(&d).unwrap();
+        mode(&d.join(HOLT), 0o666);
+        let e = verify(&d).unwrap_err();
+        assert!(e.text.contains("can be written by other users"), "{e:?}");
+        mode(&d.join(HOLT), 0o755);
+        mode(&d.join(SUMS), 0o664);
+        assert!(verify(&d).is_err());
+        mode(&d.join(SUMS), 0o644);
+        mode(&d, 0o775);
+        assert!(verify(&d).is_err());
+        mode(&d, 0o755);
+        verify(&d).unwrap();
+        // A link in a file's place: refused, never followed.
+        std::fs::rename(d.join(HOLT), t.path().join("holt")).unwrap();
+        std::os::unix::fs::symlink(t.path().join("holt"), d.join(HOLT)).unwrap();
+        assert!(verify(&d).is_err());
     }
 }

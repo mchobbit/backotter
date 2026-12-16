@@ -13,8 +13,11 @@
 //! --full` (exit 6, the mark), the next run stopped by it (6), `check
 //! --repair` (the pack moved out, the snapshots that lost blobs tagged
 //! bko-damaged), then a run that passes (the parent's missing blobs read
-//! again: not partial); another machine's repository (exit 3); config the
-//! later build steps make (hooks: refused loudly).
+//! again: not partial); a pack deleted from the drive, a repair stopped
+//! between its take-out and `repair index`, and a damaged tree pack (the
+//! newest snapshot's root tree), each repaired and a run after it
+//! checked; another machine's repository (exit 3); config the later build
+//! steps make (hooks: refused loudly).
 
 #![allow(
     clippy::too_many_lines,
@@ -26,7 +29,7 @@ use bko_backup::exit::{Exit, Stop};
 use bko_backup::installid::InstallId;
 use bko_backup::run::report::Report;
 use bko_backup::run::{self, Host, Options, Paths, Start, check};
-use bko_backup::rustic::{Cache, Repo, Rustic};
+use bko_backup::rustic::{Cache, Repo, Rustic, TagChange};
 use bko_backup::store::{Machine, Store};
 use bko_backup::tree::{Plan, Setup};
 use bko_holt::json::Value;
@@ -234,6 +237,51 @@ fn biggest(dir: &Path) -> PathBuf {
         }
     }
     best.unwrap().1
+}
+
+/// The packs in AFTER that BEFORE hasn't.
+fn added(before: &[String], after: &[String]) -> Vec<String> {
+    after
+        .iter()
+        .filter(|p| !before.contains(p))
+        .cloned()
+        .collect()
+}
+
+/// The biggest file of the packs IDS in REPO.
+fn biggest_of(repo: &Path, ids: &[String]) -> PathBuf {
+    ids.iter()
+        .map(|id| repo.join("data").join(&id[..2]).join(id))
+        .max_by_key(|p| std::fs::metadata(p).unwrap().len())
+        .unwrap()
+}
+
+/// The tree packs the index names (`list indexpacks`, its type first).
+fn tree_packs(t: &Test) -> Vec<String> {
+    let r = rustic(t);
+    let argv = r
+        .argv(&["list".to_string(), "indexpacks".to_string()])
+        .unwrap();
+    let out = std::process::Command::new(r.exe())
+        .args(&argv)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("RUSTIC_REPOSITORY", &t.repo)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| l.starts_with("Tree "))
+        .filter_map(|l| l.split_whitespace().nth(1))
+        .map(|w| {
+            w.strip_prefix("PackId(")
+                .and_then(|r| r.strip_suffix(')'))
+                .unwrap_or(w)
+                .to_string()
+        })
+        .collect()
 }
 
 fn noise(seed: u64, len: usize) -> Vec<u8> {
@@ -461,6 +509,149 @@ fn whole_runs() {
         "{:?}",
         rep.said
     );
+    check(&mut t, false, false).unwrap();
+
+    // A pack lost from the drive (deleted, not damaged): check --repair
+    // finds it by the index, which only drops it.  The pack is one a run
+    // wrote; a later run writes the newest snapshot's own pack.
+    let before = r.list_packs().unwrap();
+    write(&tree.join("srv/data/c"), &noise(4, 400_000));
+    let (d, rep) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
+    let lost = biggest_of(&repo, &added(&before, &r.list_packs().unwrap()));
+    write(&tree.join("etc/hostname"), b"debian13b\n");
+    let (d, rep) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
+    std::fs::remove_file(&lost).unwrap();
+    let e = check(&mut t, true, false).unwrap_err();
+    assert_eq!((e.exit, e.code), (Exit::Damaged, "damaged"), "{e:?}");
+    let lost_id = lost.file_name().unwrap().to_str().unwrap().to_string();
+    assert!(
+        std::fs::read_to_string(paths.state.join("damaged"))
+            .unwrap()
+            .contains(&lost_id),
+        "the mark names the lost pack by its whole ID"
+    );
+    check(&mut t, false, true).unwrap();
+    assert!(!paths.state.join("damaged").exists());
+    assert!(!m.path().join("damaged-packs").join(&lost_id).exists());
+    assert!(!r.list_index_packs().unwrap().contains(&lost_id));
+    let (d, rep) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
+    check(&mut t, false, false).unwrap();
+
+    // A repair stopped between the take-out and `repair index` (killed):
+    // read-all written, C tagged bko-read-owed, the pack moved out.  The
+    // next check --repair finishes it.
+    let before = r.list_packs().unwrap();
+    write(&tree.join("srv/data/d"), &noise(5, 400_000));
+    let (d, rep) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
+    let broken = biggest_of(&repo, &added(&before, &r.list_packs().unwrap()));
+    write(&tree.join("etc/hostname"), b"debian13c\n");
+    let (d, rep) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
+    damage(&broken);
+    let e = check(&mut t, true, false).unwrap_err();
+    assert_eq!((e.exit, e.code), (Exit::Damaged, "damaged"), "{e:?}");
+    let broken_id = broken.file_name().unwrap().to_str().unwrap().to_string();
+    bko_backup::state::write_file(&paths.state, bko_backup::state::READ_ALL, b"").unwrap();
+    let c = r
+        .snapshots()
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find(|s| !s.has_tag("bko-unchecked"))
+        .unwrap();
+    r.tag(&c.id, &TagChange::Add(vec!["bko-read-owed".into()]))
+        .unwrap();
+    assert!(matches!(
+        m.take_out_pack(&broken_id).unwrap(),
+        bko_backup::store::TakenOut::Moved(_)
+    ));
+    check(&mut t, false, true).unwrap();
+    assert!(!paths.state.join("damaged").exists());
+    assert!(!paths.state.join(bko_backup::state::READ_ALL).exists());
+    assert!(
+        !r.snapshots()
+            .unwrap()
+            .iter()
+            .any(|s| s.has_tag("bko-read-owed"))
+    );
+    assert!(m.path().join("damaged-packs").join(&broken_id).exists());
+    let (d, rep) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
+    check(&mut t, false, false).unwrap();
+
+    // A tree pack damaged: the newest snapshot's root tree with it.  Its
+    // check after the take-out says the tree isn't in the index (no blob
+    // line): tagged bko-damaged all the same, and the next run passes.
+    let trees_before = tree_packs(&t);
+    write(&tree.join("srv/data/e"), b"a small new file\n");
+    let (d, rep) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
+    let new_trees: Vec<String> = tree_packs(&t)
+        .into_iter()
+        .filter(|p| !trees_before.contains(p))
+        .collect();
+    assert!(!new_trees.is_empty());
+    for id in &new_trees {
+        damage(&repo.join("data").join(&id[..2]).join(id));
+    }
+    let newest = r.snapshots().unwrap().pop().unwrap();
+    let e = check(&mut t, true, false).unwrap_err();
+    assert_eq!((e.exit, e.code), (Exit::Damaged, "damaged"), "{e:?}");
+    let (d, _) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Damaged);
+    check(&mut t, false, true).unwrap();
+    assert!(!paths.state.join("damaged").exists());
+    let now = r
+        .snapshots()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.first_id() == newest.first_id())
+        .unwrap();
+    assert!(
+        now.has_tag("bko-damaged") && now.has_tag("bko-unchecked"),
+        "{:?}",
+        now.tags
+    );
+    let (d, rep) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
+    check(&mut t, false, false).unwrap();
+
+    // The same, the repair stopped after its `repair index` (before any
+    // tag): the next whole read stops at the lost root tree, so the
+    // snapshot is tagged first and the repository read again.
+    let trees_before = tree_packs(&t);
+    write(&tree.join("srv/data/f"), b"another small file\n");
+    let (d, rep) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
+    let newest = r.snapshots().unwrap().pop().unwrap();
+    let new_trees: Vec<String> = tree_packs(&t)
+        .into_iter()
+        .filter(|p| !trees_before.contains(p))
+        .collect();
+    for id in &new_trees {
+        damage(&repo.join("data").join(&id[..2]).join(id));
+    }
+    let e = check(&mut t, true, false).unwrap_err();
+    assert_eq!((e.exit, e.code), (Exit::Damaged, "damaged"), "{e:?}");
+    for id in &new_trees {
+        m.take_out_pack(id).unwrap();
+    }
+    r.repair_index().unwrap();
+    check(&mut t, false, true).unwrap();
+    assert!(!paths.state.join("damaged").exists());
+    let now = r
+        .snapshots()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.first_id() == newest.first_id())
+        .unwrap();
+    assert!(now.has_tag("bko-damaged"), "{:?}", now.tags);
+    let (d, rep) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
     check(&mut t, false, false).unwrap();
 
     // Another machine's repository: refused.

@@ -182,6 +182,13 @@ pub trait Host {
     fn build_tree(&mut self, plan: &Plan, say: &mut dyn FnMut(&str)) -> Result<PathBuf, Stop>;
     /// Step 10: the tree taken away; what is said.
     fn release_tree(&mut self) -> Vec<String>;
+    /// The exit path: the local target's file system synced (`syncfs`),
+    /// so a drive pulled once the run says it is done keeps what it
+    /// wrote; why not, when that failed.  Nothing for a REST target or
+    /// when no drive was found.
+    fn sync_target(&self) -> Option<String> {
+        None
+    }
 }
 
 /// What the run holds for its end: the machine's folder on a local store,
@@ -190,6 +197,9 @@ pub trait Host {
 struct Ctx {
     machine: Option<Machine>,
     logs: Option<(store::Logs, String)>,
+    /// `Host::start` returned: the run is in its own namespace, so the
+    /// work folder is the run's own (none to clean up otherwise).
+    started: bool,
 }
 
 fn stopped(h: &dyn Host) -> Result<(), Stop> {
@@ -207,6 +217,21 @@ fn failed(code: &'static str, e: impl std::fmt::Display) -> Stop {
     Stop::new(Exit::Failed, code, e.to_string())
 }
 
+/// Linux's `O_NOFOLLOW` (store.rs's table); elsewhere nothing is run.
+#[cfg(target_os = "linux")]
+const O_NOFOLLOW: i32 = if cfg!(any(
+    target_arch = "aarch64",
+    target_arch = "arm",
+    target_arch = "powerpc",
+    target_arch = "powerpc64"
+)) {
+    0o100_000
+} else {
+    0o400_000
+};
+#[cfg(not(target_os = "linux"))]
+const O_NOFOLLOW: i32 = 0;
+
 /// `bko-backup run` over H: Ok(N) when the snapshot was saved and read
 /// back, N entries unreadable (exit 5 when N > 0).  REP gathers what the
 /// result tells.
@@ -217,7 +242,18 @@ fn failed(code: &'static str, e: impl std::fmt::Display) -> Stop {
 pub fn run(h: &mut dyn Host, o: &Options, rep: &mut Report) -> Result<usize, Stop> {
     rep.dry_run = o.dry_run;
     let mut ctx = Ctx::default();
-    let done = steps(h, *o, rep, &mut ctx);
+    // A panic in a step still takes the exit path: the secrets in RAM
+    // zeroed, result.json written, the log copied.
+    let done =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| steps(h, *o, rep, &mut ctx)))
+            .unwrap_or_else(|p| {
+                let why = p
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_string())
+                    .or_else(|| p.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "?".into());
+                Err(failed("panic", format!("bko-backup panicked: {why}")))
+            });
     finish(h, rep, &mut ctx, &done);
     done
 }
@@ -263,8 +299,12 @@ pub(crate) struct Opened {
     pub r: Rustic,
     pub repository_id: String,
     pub snaps: Vec<Snapshot>,
-    /// The newest snapshot's own system.json, when it has one.
+    /// The newest snapshot's own system.json, when it has one: the newest
+    /// not tagged `bko-damaged` (`newest_doc_of`), whose system.json can
+    /// still be read.
     pub newest_doc: Option<Value>,
+    /// The snapshot `newest_doc` is of.
+    pub newest_doc_of: Option<String>,
     /// The target's file system UUID (a local one).
     pub fs_uuid: Option<String>,
     /// The repository as bko-holt is given it.
@@ -303,21 +343,36 @@ pub(crate) fn open_repository(
                 ));
             };
             let path = if dry {
-                let p = top
+                // Nothing made or written, but the machine's folder held
+                // and checked as a run holds it, and rustic-bko given the
+                // pinned path, never one a link on the drive could
+                // redirect.
+                let on_drive = top
                     .join(store::STORE)
                     .join(store::MACHINES)
                     .join(st.install_id.as_str())
                     .join(store::REPO);
-                if !p.is_dir() {
-                    return Err(failed(
+                let none = || {
+                    failed(
                         "no_repository",
                         format!(
                             "no repository at {}: run `bko-backup setup` again",
-                            p.display()
+                            on_drive.display()
                         ),
-                    ));
+                    )
+                };
+                let s = Store::open_existing(&top)
+                    .map_err(|e| failed("store", e))?
+                    .ok_or_else(none)?;
+                let m = s
+                    .machine_existing(&st.install_id)
+                    .map_err(|e| failed("store", e))?
+                    .ok_or_else(none)?;
+                if m.repo().is_err() || !m.path().join(store::REPO).is_dir() {
+                    return Err(none());
                 }
-                (p.clone(), p)
+                let p = h.pin(&m).map_err(|e| failed("store", e))?;
+                (p, on_drive)
             } else {
                 let now = bko_holt::report::rfc3339(u64::try_from(h.now()).unwrap_or(0));
                 let s = Store::open(&top, &now).map_err(|e| failed("store", e))?;
@@ -378,34 +433,69 @@ pub(crate) fn open_repository(
     decide::repository_id_check(&cfg.id, &st.config.repository_id, &shown)?;
     say(&format!("repository {shown} ({})", cfg.id));
     let snaps = r.snapshots().map_err(|e| failed("snapshots", e))?;
-    let (newest, newest_doc) = match snaps.last() {
-        None => (NewestSystem::NoSnapshot, None),
-        Some(s) => match r.dump(
+    // The newest snapshot's system.json: of the newest not tagged
+    // bko-damaged (`check --repair`: its root tree may have gone with a
+    // damaged pack, and its system.json with it), then older ones, then
+    // the damaged ones.  One whose tree is no longer in the index (a
+    // repair stopped before it tagged it) is passed over, said; any other
+    // failure to read it stops the run.
+    let order: Vec<&Snapshot> = snaps
+        .iter()
+        .rev()
+        .filter(|s| !s.has_tag(decide::DAMAGED_TAG))
+        .chain(
+            snaps
+                .iter()
+                .rev()
+                .filter(|s| s.has_tag(decide::DAMAGED_TAG)),
+        )
+        .collect();
+    let mut newest = NewestSystem::NoSnapshot;
+    let mut newest_doc = None;
+    let mut newest_doc_of = None;
+    for s in order.iter().take(64) {
+        match r.dump(
             &s.id,
             SYSTEM_JSON_AT,
             bko_holt::snaplayout::SNAPSHOT_SYSTEM_MAX,
         ) {
-            Ok(Dumped::NotInTree) => (NewestSystem::Missing(s.id.clone()), None),
+            Ok(Dumped::NotInTree) => newest = NewestSystem::Missing(s.id.clone()),
             Ok(Dumped::Bytes(b)) => {
                 let parsed = String::from_utf8(b)
                     .map_err(|_| "not UTF-8".to_string())
                     .and_then(|t| bko_holt::json::parse(&t).map_err(|e| format!("{e:?}")));
-                let doc = parsed.as_ref().ok().cloned();
-                (NewestSystem::Doc(s.id.clone(), parsed), doc)
+                newest_doc = parsed.as_ref().ok().cloned();
+                newest = NewestSystem::Doc(s.id.clone(), parsed);
+            }
+            Err(e) if parse_lost_from_index(&e) => {
+                say(&format!(
+                    "snapshot {}'s tree is no longer in the index (a damaged pack was taken out): its system.json can't be read, an older snapshot's is",
+                    s.id
+                ));
+                continue;
             }
             Err(e) => return Err(failed("snapshot_read", e)),
-        },
-    };
+        }
+        newest_doc_of = Some(s.id.clone());
+        break;
+    }
     decide::install_id_check(&newest, &st.install_id)?;
     Ok(Opened {
         r,
         repository_id: cfg.id,
         snaps,
         newest_doc,
+        newest_doc_of,
         fs_uuid,
         repo_arg,
         system_url,
     })
+}
+
+/// Whether a failed `dump` says a tree or blob it needed is no longer in
+/// the index (`... not found in index`): a damaged pack taken out.
+fn parse_lost_from_index(e: &crate::rustic::Failed) -> bool {
+    e.said.contains("not found in index") || e.tail.iter().any(|l| l.contains("not found in index"))
 }
 
 /// `/var/cache/backotter/rustic` and its parent, made 0700 when missing.
@@ -450,6 +540,7 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     let dry = o.dry_run;
     // 0, and the system's part of 1.
     h.start(Start::Run { dry_run: dry }, &mut |l| rep.say(l))?;
+    ctx.started = true;
     let paths = h.paths().clone();
     // 1. Preflight.
     let st = state::load(&paths.state)?;
@@ -631,6 +722,24 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     Ok(rep.partial)
 }
 
+/// Bytes zeroed when dropped (LUKS2 headers read for a comparison: no
+/// copy left in freed memory, whichever way the comparison ends).
+struct Zeroed(Vec<u8>);
+
+impl std::ops::Deref for Zeroed {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Vec<u8> {
+        &self.0
+    }
+}
+
+impl Drop for Zeroed {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        std::hint::black_box(&self.0);
+    }
+}
+
 /// A new, empty folder P (0700): what was there removed (a killed run's
 /// leftovers in RAM), its files zeroed first.
 fn fresh_dir(p: &Path) -> Result<(), String> {
@@ -659,7 +768,12 @@ fn zero_tree(p: &Path) {
 
 fn zero_file(p: &Path, len: u64) {
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(p) {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(p)
+    {
         let block = vec![0u8; 1 << 16];
         let mut left = len;
         while left > 0 {
@@ -697,8 +811,10 @@ pub fn kept_headers(layout: &Value, dir: &Path) -> Result<Vec<String>, Stop> {
             return Err(bad(format!("the dump keeps a LUKS2 header named {file:?}")));
         }
         let p = dir.join(file);
-        let bytes = std::fs::read(&p)
-            .map_err(|e| bad(format!("the kept LUKS2 header {}: {e}", p.display())))?;
+        let bytes = Zeroed(
+            std::fs::read(&p)
+                .map_err(|e| bad(format!("the kept LUKS2 header {}: {e}", p.display())))?,
+        );
         let sum_ok = h.get_str("sha256") == Some(bko_holt::bytes::sha256_hex(&bytes).as_str());
         if bytes.is_empty() || h.get_u64("bytes") != Some(bytes.len() as u64) || !sum_ok {
             return Err(bad(format!(
@@ -748,8 +864,11 @@ fn hardware_check(o: &Opened, layout: &Value, now: i64, rep: &mut Report) -> Res
         doc.str_at(&["machine", "dmi", "system_uuid"])
             .map(str::to_string)
     };
-    let (Some(this), Some(newest), Some(doc)) = (this, o.snaps.last(), o.newest_doc.as_ref())
-    else {
+    let newest = o
+        .newest_doc_of
+        .as_ref()
+        .and_then(|id| o.snaps.iter().find(|s| &s.id == id));
+    let (Some(this), Some(newest), Some(doc)) = (this, newest, o.newest_doc.as_ref()) else {
         return Ok(());
     };
     let theirs = dmi_of(doc);
@@ -766,7 +885,7 @@ fn hardware_check(o: &Opened, layout: &Value, now: i64, rep: &mut Report) -> Res
         time: u64::try_from(newest.utc.0).unwrap_or(0),
         dmi_uuid: theirs,
     }];
-    for s in o.snaps.iter().rev().skip(1).take(64) {
+    for s in o.snaps.iter().rev().filter(|s| s.id != newest.id).take(64) {
         let t = u64::try_from(s.utc.0).unwrap_or(0);
         if t < since {
             break;
@@ -873,7 +992,7 @@ fn backup_step(
     let host = host_of(layout, &st.install_id);
     let checked = decide::newest_checked(&o.snaps, &host, None).cloned();
     let checked_doc = match &checked {
-        Some(c) if Some(&c.id) == o.snaps.last().map(|s| &s.id) => o.newest_doc.clone(),
+        Some(c) if Some(&c.id) == o.newest_doc_of.as_ref() => o.newest_doc.clone(),
         Some(c) => match o.r.dump(
             &c.id,
             SYSTEM_JSON_AT,
@@ -1013,6 +1132,7 @@ fn readback(
     rep: &mut Report,
 ) -> Result<(), Stop> {
     let paths = h.paths().clone();
+    let stop = h.stop_flag();
     let id = rep
         .id
         .clone()
@@ -1069,12 +1189,13 @@ fn readback(
         Err(e) => return Err(unchecked(rep, "readback_failed", e)),
     }
     for f in headers {
-        let want =
-            std::fs::read(hdr_dir.join(f)).map_err(|e| unchecked(rep, "readback_failed", e))?;
+        let want = Zeroed(
+            std::fs::read(hdr_dir.join(f)).map_err(|e| unchecked(rep, "readback_failed", e))?,
+        );
         match o.r.dump(&id, &format!("{HEADERS_AT}/{f}"), HEADER_MAX) {
-            Ok(Dumped::Bytes(mut b)) => {
-                let same = b == want;
-                b.fill(0);
+            Ok(Dumped::Bytes(b)) => {
+                let b = Zeroed(b);
+                let same = *b == *want;
                 if !same {
                     return Err(unchecked(
                         rep,
@@ -1126,7 +1247,7 @@ fn readback(
     args.extend(common());
     args.push("--install-id".into());
     args.push(sysid);
-    holt_call(&holt, &args, rep)?;
+    holt_call(&holt, &args, stop, rep)?;
     if !headers.is_empty() {
         let fetched = rb.join("luks-headers");
         let mut args = vec![
@@ -1135,13 +1256,15 @@ fn readback(
             fetched.display().to_string(),
         ];
         args.extend(common());
-        holt_call(&holt, &args, rep)?;
+        holt_call(&holt, &args, stop, rep)?;
         for f in headers {
-            let a =
-                std::fs::read(fetched.join(f)).map_err(|e| unchecked(rep, "header_mismatch", e))?;
-            let b =
-                std::fs::read(hdr_dir.join(f)).map_err(|e| unchecked(rep, "header_mismatch", e))?;
-            if a != b {
+            let a = Zeroed(
+                std::fs::read(fetched.join(f)).map_err(|e| unchecked(rep, "header_mismatch", e))?,
+            );
+            let b = Zeroed(
+                std::fs::read(hdr_dir.join(f)).map_err(|e| unchecked(rep, "header_mismatch", e))?,
+            );
+            if *a != *b {
                 return Err(unchecked(
                     rep,
                     "header_mismatch",
@@ -1155,9 +1278,14 @@ fn readback(
 }
 
 /// One bko-holt read-back call: it must exit 0.
-fn holt_call(holt: &Path, args: &[String], rep: &mut Report) -> Result<(), Stop> {
+fn holt_call(
+    holt: &Path,
+    args: &[String],
+    stop: Option<&AtomicBool>,
+    rep: &mut Report,
+) -> Result<(), Stop> {
     let shown = format!("bko-holt {}", args.first().map_or("", String::as_str));
-    let out = crate::tool::run(holt, args, std::time::Duration::from_secs(3600))
+    let out = crate::tool::run_stoppable(holt, args, std::time::Duration::from_secs(3600), stop)
         .map_err(|e| unchecked(rep, "readback_failed", format!("{shown}: {e}")))?;
     if !out.ok() {
         let mut why = out.why(&shown);
@@ -1235,19 +1363,29 @@ fn store_files(
 /// result in the log, the log copied to the store, both pruned.
 fn finish(h: &dyn Host, rep: &mut Report, ctx: &mut Ctx, done: &Result<usize, Stop>) {
     let work = h.paths().work.clone();
-    for d in ["luks-headers", "readback"] {
-        let p = work.join(d);
-        if p.exists() {
-            zero_tree(&p);
-            let _ = std::fs::remove_dir_all(&p);
+    // Only the run's own work folder, in its namespace: a run that never
+    // started has none (and the host's /run/bko-backup isn't its own).
+    if ctx.started {
+        for d in ["luks-headers", "readback"] {
+            let p = work.join(d);
+            if p.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                zero_tree(&p);
+                let _ = std::fs::remove_dir_all(&p);
+            }
+        }
+        let sj = work.join("system.json");
+        if let Ok(m) = sj.symlink_metadata() {
+            if m.is_file() {
+                zero_file(&sj, m.len());
+            }
+            let _ = std::fs::remove_file(&sj);
         }
     }
-    let sj = work.join("system.json");
-    if let Ok(m) = sj.symlink_metadata() {
-        zero_file(&sj, m.len());
-        let _ = std::fs::remove_file(&sj);
-    }
     let line = report::last_line(rep, done);
+    // What the run wrote is on the drive before it says so.
+    if let Some(e) = h.sync_target() {
+        rep.say(&e);
+    }
     rep.say(&line);
     let Some((logs, name)) = ctx.logs.take() else {
         return;
@@ -1266,6 +1404,10 @@ fn finish(h: &dyn Host, rep: &mut Report, ctx: &mut Ctx, done: &Result<usize, St
         }
     }
     let _ = logs.prune(store::LOGS_KEPT, &name);
+    if ctx.machine.is_some() {
+        // The log just copied.
+        let _ = h.sync_target();
+    }
 }
 
 /// `bko-backup run` on this machine (Linux, as root).

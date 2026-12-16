@@ -768,6 +768,44 @@ impl Rustic {
         })
     }
 
+    /// `list indexpacks`: the whole ID of every pack the index names,
+    /// whether the backend has it or not (`check --repair`: a damaged pack
+    /// that is gone from the backend, or that an interrupted repair
+    /// already moved out, is found here, not in `list_packs`).
+    ///
+    /// # Errors
+    ///
+    /// rustic-bko's; a line of its output of another form.
+    pub fn list_index_packs(&self) -> Result<Vec<String>, Failed> {
+        let ran = self.ok(
+            "list indexpacks",
+            Ok(vec!["list".into(), "indexpacks".into()]),
+            256 * MIB,
+        )?;
+        parse::index_pack_ids(&String::from_utf8_lossy(&ran.stdout)).map_err(|why| Failed {
+            said: why,
+            ..Failed::of("list indexpacks", &ran)
+        })
+    }
+
+    /// The whole IDs of every pack the backend or the index has (`list
+    /// packs`, then `list indexpacks`), each once: where a damaged pack a
+    /// check names by its first 8 hex digits is found.
+    ///
+    /// # Errors
+    ///
+    /// Either list's.
+    pub fn known_packs(&self) -> Result<Vec<String>, Failed> {
+        let mut all = self.list_packs()?;
+        let mut seen: std::collections::HashSet<String> = all.iter().cloned().collect();
+        for p in self.list_index_packs()? {
+            if seen.insert(p.clone()) {
+                all.push(p);
+            }
+        }
+        Ok(all)
+    }
+
     /// `repair index`: the index made to match the packs there (open
     /// question 19: a pack taken out of a local repository leaves the
     /// index with it).

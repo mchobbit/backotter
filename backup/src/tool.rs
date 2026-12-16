@@ -57,6 +57,21 @@ impl Out {
 ///
 /// It couldn't be started.
 pub fn run(exe: &Path, args: &[String], timeout: Duration) -> Result<Out, String> {
+    run_stoppable(exe, args, timeout, None)
+}
+
+/// `run`, stopped too when STOP is set (the run's SIGTERM, SIGINT or
+/// SIGHUP): the child is stopped as a timeout stops it.
+///
+/// # Errors
+///
+/// It couldn't be started.
+pub fn run_stoppable(
+    exe: &Path,
+    args: &[String],
+    timeout: Duration,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Out, String> {
     let env = vec![
         ("PATH".to_string(), PATH.to_string()),
         ("LC_ALL".to_string(), "C".to_string()),
@@ -70,7 +85,7 @@ pub fn run(exe: &Path, args: &[String], timeout: Duration) -> Result<Out, String
             stdout_max: 64 << 20,
             timeout: Some(timeout),
             redactor: &redactor,
-            stop: None,
+            stop,
             log: None,
         },
         &mut |_| {},

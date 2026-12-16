@@ -76,18 +76,19 @@ pub fn damage(dir: &Path, repository_id: &str) -> Result<Option<Damage>, String>
     }))
 }
 
-/// Run step 13: the repository marked damaged in the state (PACKS as the
-/// check named them, made whole by `list packs` where it can), and the
-/// run's Stop (exit 6).
-pub fn mark_damaged(
+/// The repository marked damaged in the state: PACKS as the check named
+/// them, made whole by `Rustic::known_packs` (the backend's packs and the
+/// index's: a pack lost from the backend is only in the index) where it
+/// can.  The packs recorded, and why the mark couldn't be written.
+pub fn record_damage(
     r: &Rustic,
     dir: &Path,
     repository_id: &str,
     short: &[String],
     found_by: &str,
     say: &mut dyn FnMut(&str),
-) -> Stop {
-    let packs = match r.list_packs() {
+) -> (Vec<String>, Result<(), String>) {
+    let packs = match r.known_packs() {
         Ok(list) => decide::whole_packs(short, &list).unwrap_or_else(|e| {
             say(&format!(
                 "the damaged packs can't all be found by their whole IDs ({e}): recorded as named"
@@ -96,7 +97,7 @@ pub fn mark_damaged(
         }),
         Err(e) => {
             say(&format!(
-                "rustic-bko list packs failed ({e}): the damaged packs are recorded as the check named them"
+                "rustic-bko couldn't list the packs ({e}): the damaged packs are recorded as the check named them"
             ));
             short.to_vec()
         }
@@ -110,11 +111,26 @@ pub fn mark_damaged(
         .set("found", bko_holt::timestamp())
         .set("found_by", found_by)
         .build();
+    let written = state::write_file(dir, DAMAGED, doc.pretty().as_bytes());
+    (packs, written)
+}
+
+/// Run step 13: the repository marked damaged (`record_damage`), and the
+/// run's Stop (exit 6).
+pub fn mark_damaged(
+    r: &Rustic,
+    dir: &Path,
+    repository_id: &str,
+    short: &[String],
+    found_by: &str,
+    say: &mut dyn FnMut(&str),
+) -> Stop {
+    let (packs, written) = record_damage(r, dir, repository_id, short, found_by, say);
     let mut text = format!(
         "repository damaged: {found_by} found pack(s) {} failing their read; later runs refuse until `bko-backup check --repair`",
         packs.join(", ")
     );
-    if let Err(e) = state::write_file(dir, DAMAGED, doc.pretty().as_bytes()) {
+    if let Err(e) = written {
         text = format!("{text} (and the mark couldn't be written: {e})");
     }
     Stop::new(Exit::Damaged, "damaged", text)

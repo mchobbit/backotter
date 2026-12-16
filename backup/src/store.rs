@@ -446,9 +446,59 @@ impl Store {
         })
     }
 
+    /// The store at TOP as it is, nothing made or written (a dry run): None
+    /// when there is no `backotter/` or `machines/`.
+    ///
+    /// # Errors
+    ///
+    /// As `open`: a link or a folder of the wrong kind, or a store.json
+    /// that isn't a schema 1 `backotter-store` document.
+    pub fn open_existing(top: &Path) -> Result<Option<Self>, String> {
+        let fs = Dir::open(top)?;
+        let Some(store) = fs.sub_existing(STORE)? else {
+            return Ok(None);
+        };
+        if let Some(b) = store.read(STORE_JSON, STORE_JSON_MAX)? {
+            let t = String::from_utf8(b)
+                .map_err(|_| format!("{} isn't text", store.shown(STORE_JSON).display()))?;
+            check_store_json(&t).map_err(|e| {
+                format!(
+                    "{} {e}: not a store this tool writes into",
+                    store.shown(STORE_JSON).display()
+                )
+            })?;
+        }
+        let Some(machines) = store.sub_existing(MACHINES)? else {
+            return Ok(None);
+        };
+        Ok(Some(Store {
+            path: store.shown.clone(),
+            machines,
+        }))
+    }
+
     /// `.../backotter`.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The machine's folder as `machine` checks it, nothing made (a dry
+    /// run); None when it isn't there.
+    ///
+    /// # Errors
+    ///
+    /// As `machine`.
+    pub fn machine_existing(&self, id: &InstallId) -> Result<Option<Machine>, String> {
+        let Some(dir) = self.machines.sub_existing(id.as_str())? else {
+            return Ok(None);
+        };
+        if fs_type(&dir.f).is_none_or(|t| !NO_OWNERS.contains(&t.as_str())) {
+            only_ours(&dir)?;
+        }
+        Ok(Some(Machine {
+            path: dir.shown.clone(),
+            dir,
+        }))
     }
 
     /// The machine's folder (0700 when made): its repository, backups.txt,
@@ -636,6 +686,63 @@ impl Machine {
             dir: self.dir.sub(LOGS, 0o700)?,
         })
     }
+
+    /// `check --repair`'s take-out of the pack ID (a whole ID): its file,
+    /// `repo/data/XX/ID`, moved into `damaged-packs/` in the machine's
+    /// folder (made 0700 less the umask when missing, no `chmod`, which
+    /// FAT and exFAT refuse; kept, never deleted), every name reached
+    /// through the held folders, never by a path a link could redirect.
+    ///
+    /// # Errors
+    ///
+    /// ID isn't whole; something on the way, or the pack's file, is a link
+    /// or of the wrong kind; or the move failed.
+    pub fn take_out_pack(&self, id: &str) -> Result<TakenOut, String> {
+        if !crate::rustic::parse::is_id(id) {
+            return Err(format!("{id:?} isn't a whole pack ID"));
+        }
+        let repo = self
+            .dir
+            .sub_existing(REPO)?
+            .ok_or_else(|| format!("{} isn't there", self.path.join(REPO).display()))?;
+        let Some(data) = repo.sub_existing("data")? else {
+            return Ok(TakenOut::Absent);
+        };
+        let Some(xx) = data.sub_existing(&id[..2])? else {
+            return Ok(TakenOut::Absent);
+        };
+        let shown = xx.shown(id);
+        match std::fs::symlink_metadata(xx.at(id)) {
+            Ok(m) if m.is_file() => {}
+            Ok(m) => return Err(kind_error(&m, &shown, "a plain file")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(TakenOut::Absent),
+            Err(e) => return Err(format!("{}: {e}", shown.display())),
+        }
+        let aside = self.dir.sub(DAMAGED_PACKS, 0o700)?;
+        std::fs::rename(xx.at(id), aside.at(id)).map_err(|e| {
+            format!(
+                "can't move {} to {}: {e}",
+                shown.display(),
+                aside.shown(id).display()
+            )
+        })?;
+        aside.sync()?;
+        xx.sync()?;
+        Ok(TakenOut::Moved(aside.shown(id)))
+    }
+}
+
+/// The folder in a machine's folder that takes the packs `check --repair`
+/// moves out of `repo/`.
+pub const DAMAGED_PACKS: &str = "damaged-packs";
+
+/// What `Machine::take_out_pack` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TakenOut {
+    /// Moved there (as shown).
+    Moved(PathBuf),
+    /// The repository hasn't it: lost, or moved by an earlier repair.
+    Absent,
 }
 
 // ---- logs -----------------------------------------------------------------------
@@ -1493,6 +1600,61 @@ mod tests {
             assert!(s.machine(&id).is_err());
             set(0o755);
             s.machine(&id).unwrap();
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+
+        /// A dry run's store: nothing made, the machine's folder checked.
+        #[test]
+        fn an_existing_store_read_only() {
+            let d = tmp("existing");
+            assert!(Store::open_existing(&d).unwrap().is_none());
+            assert!(!d.join("backotter").exists(), "nothing made");
+            let id = InstallId::parse("root-0b7e2a1c-4d5e-4f60-8a71-92b3c4d5e6f7").unwrap();
+            let s = Store::open(&d, NOW).unwrap();
+            let m = s.machine(&id).unwrap();
+            let s = Store::open_existing(&d).unwrap().unwrap();
+            let other = InstallId::parse("root-1b7e2a1c-4d5e-4f60-8a71-92b3c4d5e6f7").unwrap();
+            assert!(s.machine_existing(&other).unwrap().is_none());
+            assert!(!s.path().join("machines").join(other.as_str()).exists());
+            assert_eq!(s.machine_existing(&id).unwrap().unwrap().path(), m.path());
+            std::fs::set_permissions(m.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(s.machine_existing(&id).is_err());
+            std::fs::set_permissions(m.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            // A link where backotter/ is: refused, not followed.
+            let e = tmp("existing-link");
+            std::os::unix::fs::symlink(d.join("backotter"), e.join("backotter")).unwrap();
+            assert!(Store::open_existing(&e).is_err());
+            std::fs::remove_dir_all(&d).unwrap();
+            std::fs::remove_dir_all(&e).unwrap();
+        }
+
+        /// `check --repair`'s take-out: moved and kept; a pack already gone
+        /// is said absent; links never followed.
+        #[test]
+        fn packs_taken_out() {
+            let d = tmp("takeout");
+            let id = InstallId::parse("root-0b7e2a1c-4d5e-4f60-8a71-92b3c4d5e6f7").unwrap();
+            let m = Store::open(&d, NOW).unwrap().machine(&id).unwrap();
+            let pack = "ab".to_string() + &"0".repeat(62);
+            assert!(m.take_out_pack(&pack).is_err(), "no repo/");
+            let data = m.path().join("repo/data/ab");
+            std::fs::create_dir_all(&data).unwrap();
+            assert_eq!(m.take_out_pack(&pack).unwrap(), TakenOut::Absent);
+            std::fs::write(data.join(&pack), b"pack").unwrap();
+            let to = m.path().join(DAMAGED_PACKS).join(&pack);
+            assert_eq!(m.take_out_pack(&pack).unwrap(), TakenOut::Moved(to.clone()));
+            assert!(!data.join(&pack).exists());
+            assert_eq!(std::fs::read(&to).unwrap(), b"pack");
+            assert_eq!(m.take_out_pack(&pack).unwrap(), TakenOut::Absent);
+            assert!(m.take_out_pack("../x").is_err());
+            // A link in the pack's place, or where data/ is: refused.
+            let other = "ac".to_string() + &"0".repeat(62);
+            std::fs::create_dir_all(m.path().join("repo/data/ac")).unwrap();
+            std::os::unix::fs::symlink(&to, m.path().join("repo/data/ac").join(&other)).unwrap();
+            assert!(m.take_out_pack(&other).is_err());
+            std::fs::remove_dir_all(m.path().join("repo/data")).unwrap();
+            std::os::unix::fs::symlink(d.join("elsewhere"), m.path().join("repo/data")).unwrap();
+            assert!(m.take_out_pack(&pack).is_err());
             std::fs::remove_dir_all(&d).unwrap();
         }
 

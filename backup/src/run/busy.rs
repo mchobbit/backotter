@@ -2,7 +2,9 @@
 //! "Consistency model", decision 9): a package manager holding its lock,
 //! or an updater from bs1-common's `UPDATERS` list active.  Each check only
 //! looks: a lock is asked about (`F_GETLK`, /proc/locks), never taken, so
-//! a package manager starting this instant is never refused by it.
+//! a package manager starting this instant is never refused by it.  Only
+//! root's write locks on the managers' own files count (and only root's
+//! emerge): no other user can hold the backups off.
 
 /// The package managers' locks: (manager, file).  dpkg, rpm and xbps lock
 /// with fcntl; apk with flock; pacman's is a file that is there while it
@@ -24,8 +26,12 @@ pub const PACMAN_LOCK: &str = "/var/lib/pacman/db.lck";
 pub const ZYPP_PID: &str = "/run/zypp.pid";
 
 /// The process names that are a package manager at work: emerge (Gentoo's
-/// portage has no one lock file for the whole run).
+/// portage has no one lock file for the whole run), counted only where
+/// Portage is installed (`PORTAGE`) and only when root runs it.
 pub const BUSY_COMMS: &[&str] = &["emerge"];
+
+/// Portage's own folder: there only on a system that has emerge.
+pub const PORTAGE: &str = "/usr/lib/portage";
 
 /// bs1-common's `UPDATERS`: the units whose activity is an update under way.
 pub const UPDATERS: &[&str] = &[
@@ -40,27 +46,97 @@ pub const UPDATERS: &[&str] = &[
     "kde-linux-sysupdated",
 ];
 
-/// The (major, minor, inode) of each FLOCK and POSIX lock in /proc/locks'
-/// TEXT (`1: FLOCK  ADVISORY  WRITE 1234 08:02:131 0 EOF`; blocked waiters'
-/// `->` lines are the same lock again).
-pub fn proc_locks(text: &str) -> Vec<(u32, u32, u64)> {
+/// A lock /proc/locks lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcLock {
+    /// FLOCK, POSIX or OFDLCK.
+    pub kind: String,
+    /// It is a write (exclusive) lock.
+    pub write: bool,
+    /// Its holder as /proc/locks gives it (-1 for an OFD lock, 0 when it
+    /// is out of this PID namespace).
+    pub pid: i64,
+    pub major: u32,
+    pub minor: u32,
+    pub ino: u64,
+}
+
+/// Each lock in /proc/locks' TEXT (`1: FLOCK  ADVISORY  WRITE 1234
+/// 08:02:131 0 EOF`; blocked waiters' `->` lines are left out: a waiter
+/// holds nothing).
+pub fn proc_locks(text: &str) -> Vec<ProcLock> {
     let mut out = Vec::new();
     for l in text.lines() {
-        let f: Vec<&str> = l.split_whitespace().filter(|w| *w != "->").collect();
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if f.get(1) == Some(&"->") {
+            continue;
+        }
         // id: kind advisory/mandatory mode pid maj:min:ino start end
-        let Some(dev) = f.get(5) else { continue };
+        let (Some(kind), Some(mode), Some(pid), Some(dev)) =
+            (f.get(1), f.get(3), f.get(4), f.get(5))
+        else {
+            continue;
+        };
         let parts: Vec<&str> = dev.split(':').collect();
         if let [maj, min, ino] = parts.as_slice() {
-            if let (Ok(a), Ok(b), Ok(c)) = (
+            if let (Ok(a), Ok(b), Ok(c), Ok(p)) = (
                 u32::from_str_radix(maj, 16),
                 u32::from_str_radix(min, 16),
                 ino.parse::<u64>(),
+                pid.parse::<i64>(),
             ) {
-                out.push((a, b, c));
+                out.push(ProcLock {
+                    kind: (*kind).to_string(),
+                    write: *mode == "WRITE",
+                    pid: p,
+                    major: a,
+                    minor: b,
+                    ino: c,
+                });
             }
         }
     }
     out
+}
+
+/// Whether LOCKS hold a write flock on the file of inode INO on one of
+/// DEVS (its `stat` device, and its mount's, which /proc/locks gives for
+/// btrfs, whose subvolumes stat with devices of their own), held by root
+/// (ROOT says whether a pid is root's).  A read lock, another user's, or
+/// a lock on another file system with that inode number never counts: no
+/// user can hold off the backups by locking a file of their own.
+pub fn flock_held(
+    locks: &[ProcLock],
+    ino: u64,
+    devs: &[(u32, u32)],
+    root: &dyn Fn(i64) -> bool,
+) -> bool {
+    locks.iter().any(|l| {
+        l.kind == "FLOCK"
+            && l.write
+            && l.ino == ino
+            && devs.contains(&(l.major, l.minor))
+            && root(l.pid)
+    })
+}
+
+/// The device (major, minor) of mount `mnt_id` in mountinfo's TEXT.
+pub fn mount_devno(text: &str, mnt_id: u32) -> Option<(u32, u32)> {
+    bko_holt::mounts::parse_mountinfo(text)
+        .into_iter()
+        .find(|m| m.id == mnt_id)
+        .and_then(|m| {
+            let (a, b) = m.devno.split_once(':')?;
+            Some((a.parse().ok()?, b.parse().ok()?))
+        })
+}
+
+/// Whether /proc/PID/status's TEXT gives effective user ID 0.
+pub fn status_root(text: &str) -> bool {
+    text.lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .and_then(|r| r.split_whitespace().nth(1))
+        == Some("0")
 }
 
 /// Whether zypp's pid file TEXT names a live process (ALIVE).
@@ -85,7 +161,8 @@ pub fn active_updaters(out: &str) -> Vec<&'static str> {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{
-        BUSY_COMMS, LOCKS, PACMAN_LOCK, UPDATERS, ZYPP_PID, active_updaters, proc_locks, zypp_busy,
+        BUSY_COMMS, LOCKS, PACMAN_LOCK, PORTAGE, UPDATERS, ZYPP_PID, active_updaters, flock_held,
+        mount_devno, proc_locks, status_root, zypp_busy,
     };
     use std::os::fd::AsRawFd;
     use std::os::raw::{c_int, c_short};
@@ -103,12 +180,15 @@ mod linux {
         l_pid: c_int,
     }
     const F_GETLK: c_int = 5;
-    const F_WRLCK: c_short = 1;
+    const F_RDLCK: c_short = 0;
     const F_UNLCK: c_short = 2;
-    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-    const O_NOFOLLOW: i32 = 0o100_000;
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
-    const O_NOFOLLOW: i32 = 0o400_000;
+    const ARM_FLAGS: bool = cfg!(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ));
+    const O_NOFOLLOW: i32 = if ARM_FLAGS { 0o100_000 } else { 0o400_000 };
     const O_NONBLOCK: i32 = 0o4000;
 
     // SAFETY: fcntl(2) with F_GETLK reads and writes one struct flock
@@ -118,12 +198,14 @@ mod linux {
         fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     }
 
-    /// Who holds an fcntl lock on FILE that would block a write lock: its
-    /// pid (0 when another namespace's); None when no one does or FILE
-    /// isn't there.
+    /// Who holds an fcntl write lock on FILE: its pid (0 when another
+    /// namespace's, -1 for an OFD lock); None when no one does.  Asked as a read lock would
+    /// be, so only a write lock answers (a read lock, which anyone who
+    /// can read the file can take, never does); a write lock needs the
+    /// file open for writing.
     fn fcntl_holder(f: &std::fs::File) -> Option<i32> {
         let mut l = Flock {
-            l_type: F_WRLCK,
+            l_type: F_RDLCK,
             l_whence: 0,
             l_start: 0,
             l_len: 0,
@@ -147,10 +229,31 @@ mod linux {
         Path::new(&format!("/proc/{pid}")).exists()
     }
 
-    /// The locks of LIST (manager, file) someone holds, each said: an
-    /// fcntl lock asked about with `F_GETLK`, an flock found in
-    /// /proc/locks by the file's device and inode.
-    pub fn locks_held(list: &[(&str, &str)]) -> Vec<String> {
+    /// Whether process PID runs as root (effective user ID 0).
+    pub fn pid_root(pid: i64) -> bool {
+        pid > 0
+            && std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|t| status_root(&t))
+    }
+
+    /// The device of the mount the open file F is on (its `mnt_id` in
+    /// /proc/self/fdinfo, found in this thread's mountinfo).
+    fn mount_of(f: &std::fs::File) -> Option<(u32, u32)> {
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", f.as_raw_fd())).ok()?;
+        let id: u32 = info
+            .lines()
+            .find_map(|l| l.strip_prefix("mnt_id:"))?
+            .trim()
+            .parse()
+            .ok()?;
+        let mi = std::fs::read_to_string("/proc/thread-self/mountinfo").ok()?;
+        mount_devno(&mi, id)
+    }
+
+    /// The locks of LIST (manager, file) root holds for writing, each
+    /// said: an fcntl lock asked about with `F_GETLK`, an flock found in
+    /// /proc/locks by the file's device and inode.  ROOT says whether a
+    /// pid is root's (`pid_root`).
+    pub fn locks_held_by(list: &[(&str, &str)], root: &dyn Fn(i64) -> bool) -> Vec<String> {
         let mut out = Vec::new();
         let locks = std::fs::read_to_string("/proc/locks").unwrap_or_default();
         let held = proc_locks(&locks);
@@ -166,13 +269,13 @@ mod linux {
             if !m.is_file() {
                 continue;
             }
-            let pid = fcntl_holder(&f);
-            // btrfs gives stat a subvolume's own device, /proc/locks the
-            // file system's: then the inode alone, on that file system's
-            // major number.
-            let flocked = held.iter().any(|(a, b, i)| {
-                *i == m.ino() && ((*a, *b) == (major(m.dev()), minor(m.dev())) || *a == 0)
-            });
+            // A pid out of this namespace (0), or an OFD lock's (-1),
+            // can't be asked about; a write lock needed the file open for
+            // writing all the same.
+            let pid = fcntl_holder(&f).filter(|p| *p <= 0 || root(i64::from(*p)));
+            let mut devs = vec![(major(m.dev()), minor(m.dev()))];
+            devs.extend(mount_of(&f));
+            let flocked = flock_held(&held, m.ino(), &devs, root);
             if let Some(p) = pid {
                 out.push(format!("{who} holds its lock {file} (pid {p})"));
             } else if flocked {
@@ -180,6 +283,11 @@ mod linux {
             }
         }
         out
+    }
+
+    /// `locks_held_by` root.
+    pub fn locks_held(list: &[(&str, &str)]) -> Vec<String> {
+        locks_held_by(list, &pid_root)
     }
 
     /// Why the system is busy: one line per manager or updater at work.
@@ -193,17 +301,21 @@ mod linux {
                 out.push(format!("zypper runs (pid {p}, {ZYPP_PID})"));
             }
         }
-        if let Ok(rd) = std::fs::read_dir("/proc") {
-            for e in rd.flatten() {
-                let name = e.file_name();
-                let Some(pid) = name
-                    .to_str()
-                    .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
-                else {
-                    continue;
-                };
-                if let Ok(c) = std::fs::read_to_string(e.path().join("comm")) {
-                    if BUSY_COMMS.contains(&c.trim()) {
+        // emerge only where Portage is, and only root's.
+        if Path::new(PORTAGE).exists() {
+            if let Ok(rd) = std::fs::read_dir("/proc") {
+                for e in rd.flatten() {
+                    let name = e.file_name();
+                    let Some(pid) = name
+                        .to_str()
+                        .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+                    else {
+                        continue;
+                    };
+                    let Ok(c) = std::fs::read_to_string(e.path().join("comm")) else {
+                        continue;
+                    };
+                    if BUSY_COMMS.contains(&c.trim()) && pid.parse::<i64>().is_ok_and(pid_root) {
                         out.push(format!("{} runs (pid {pid})", c.trim()));
                     }
                 }
@@ -223,7 +335,7 @@ mod linux {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{busy, locks_held};
+pub use linux::{busy, locks_held, locks_held_by, pid_root};
 
 /// Off Linux nothing is checked (the run refuses before it gets here).
 #[cfg(not(target_os = "linux"))]
@@ -242,10 +354,53 @@ mod tests {
                  2: FLOCK  ADVISORY  WRITE 99 00:2c:7 0 EOF\n\
                  3: OFDLCK ADVISORY  READ  -1 fd:01:5 0 EOF\n\
                  junk\n";
+        let l = proc_locks(t);
+        let got: Vec<(&str, bool, i64, u32, u32, u64)> = l
+            .iter()
+            .map(|l| (l.kind.as_str(), l.write, l.pid, l.major, l.minor, l.ino))
+            .collect();
         assert_eq!(
-            proc_locks(t),
-            [(8, 2, 131), (8, 2, 131), (0, 0x2c, 7), (0xfd, 1, 5)]
+            got,
+            [
+                ("POSIX", true, 1234, 8, 2, 131),
+                ("FLOCK", true, 99, 0, 0x2c, 7),
+                ("OFDLCK", false, -1, 0xfd, 1, 5)
+            ]
         );
+    }
+
+    /// Only root's write flock on that very file counts: not a read lock,
+    /// not another user's, not the same inode number on another file
+    /// system with major 0 (a user's tmpfs or btrfs subvolume).
+    #[test]
+    fn whose_flock_counts() {
+        let t = "1: FLOCK  ADVISORY  WRITE 99 00:2c:7 0 EOF\n\
+                 2: FLOCK  ADVISORY  READ  98 00:2d:7 0 EOF\n\
+                 3: FLOCK  ADVISORY  WRITE 97 00:2e:7 0 EOF\n";
+        let l = proc_locks(t);
+        let root = |p: i64| p == 99 || p == 98;
+        assert!(flock_held(&l, 7, &[(0, 0x2c)], &root));
+        assert!(!flock_held(&l, 8, &[(0, 0x2c)], &root), "another inode");
+        assert!(
+            !flock_held(&l, 7, &[(0, 0x2f)], &root),
+            "another device, major 0"
+        );
+        assert!(!flock_held(&l, 7, &[(0, 0x2d)], &root), "a read lock");
+        assert!(!flock_held(&l, 7, &[(0, 0x2e)], &root), "not root's");
+        // btrfs: stat's device is the subvolume's, /proc/locks the mount's.
+        assert!(flock_held(&l, 7, &[(0, 0x40), (0, 0x2c)], &root));
+    }
+
+    #[test]
+    fn mounts_and_owners() {
+        let mi = "22 1 8:2 / / rw shared:1 - ext4 /dev/sda2 rw\n\
+                  40 22 0:45 /@home /home rw shared:2 - btrfs /dev/sda3 rw\n";
+        assert_eq!(mount_devno(mi, 40), Some((0, 45)));
+        assert_eq!(mount_devno(mi, 22), Some((8, 2)));
+        assert_eq!(mount_devno(mi, 41), None);
+        assert!(status_root("Name:\tx\nUid:\t1000\t0\t0\t0\n"));
+        assert!(!status_root("Name:\tx\nUid:\t0\t1000\t1000\t1000\n"));
+        assert!(!status_root(""));
     }
 
     #[test]
@@ -261,8 +416,10 @@ mod tests {
         assert!(active_updaters("").is_empty());
     }
 
-    /// A lock held by another process is seen, fcntl's and flock's, and
-    /// nothing is taken by looking (python3 holds them; without it, said).
+    /// A write lock held by another process is seen, fcntl's and flock's,
+    /// when its holder counts (here: any pid, as root's would), never a
+    /// read lock or one whose holder isn't root's; nothing is taken by
+    /// looking (python3 holds them; without it, said).
     #[cfg(target_os = "linux")]
     #[test]
     fn held_locks_seen() {
@@ -271,10 +428,14 @@ mod tests {
         let f = t.path().join("lock");
         std::fs::write(&f, b"").unwrap();
         let fs = f.to_str().unwrap();
-        assert!(locks_held(&[("dpkg", fs)]).is_empty());
-        for how in [
-            "fcntl.lockf(f, fcntl.LOCK_EX)",
-            "fcntl.flock(f, fcntl.LOCK_EX)",
+        let anyone = |_: i64| true;
+        let no_one = |_: i64| false;
+        assert!(locks_held_by(&[("dpkg", fs)], &anyone).is_empty());
+        for (how, write) in [
+            ("fcntl.lockf(f, fcntl.LOCK_EX)", true),
+            ("fcntl.flock(f, fcntl.LOCK_EX)", true),
+            ("fcntl.lockf(f, fcntl.LOCK_SH)", false),
+            ("fcntl.flock(f, fcntl.LOCK_SH)", false),
         ] {
             let script = format!(
                 "import fcntl, sys, time\nf = open(sys.argv[1], 'r+')\n{how}\nprint('held', flush=True)\ntime.sleep(30)\n"
@@ -292,13 +453,26 @@ mod tests {
                 .read_line(&mut line)
                 .unwrap();
             assert_eq!(line.trim(), "held");
-            let said = locks_held(&[("dpkg", fs)]);
+            let said = locks_held_by(&[("dpkg", fs)], &anyone);
+            let not_root = locks_held_by(&[("dpkg", fs)], &no_one);
+            let real = locks_held(&[("dpkg", fs)]);
             let _ = child.kill();
             let _ = child.wait();
-            assert_eq!(said.len(), 1, "{how}: {said:?}");
-            assert!(said[0].starts_with("dpkg holds its lock"), "{}", said[0]);
+            if write {
+                assert_eq!(said.len(), 1, "{how}: {said:?}");
+                assert!(said[0].starts_with("dpkg holds its lock"), "{}", said[0]);
+                // As this test's user: counted only when that is root.
+                assert_eq!(
+                    real.len(),
+                    usize::from(bko_holt::sys::euid() == 0),
+                    "{how}: {real:?}"
+                );
+            } else {
+                assert!(said.is_empty(), "{how}: a read lock counted: {said:?}");
+            }
+            assert!(not_root.is_empty(), "{how}: {not_root:?}");
         }
-        assert!(locks_held(&[("dpkg", fs)]).is_empty());
+        assert!(locks_held_by(&[("dpkg", fs)], &anyone).is_empty());
         assert!(locks_held(&[("x", "/nonexistent/lock")]).is_empty());
     }
 }

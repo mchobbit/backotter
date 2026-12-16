@@ -8,10 +8,10 @@ fn main() -> ExitCode {
         match a.into_string() {
             Ok(s) => args.push(s),
             Err(a) => {
-                eprintln!(
-                    "bko-backup: an argument that isn't UTF-8: {}",
+                bko_backup::api::write_stderr(&format!(
+                    "bko-backup: an argument that isn't UTF-8: {}\n",
                     a.to_string_lossy()
-                );
+                ));
                 return ExitCode::from(2);
             }
         }

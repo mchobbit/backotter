@@ -52,7 +52,7 @@ pub fn main(args: &[String]) -> u8 {
         Ok(c) => c,
         Err(e) => {
             let stop = Stop::new(Exit::Usage, "bad_args", e);
-            eprintln!("bko-backup: {}\n\n{}", stop.text, cli::USAGE);
+            api::write_stderr(&format!("bko-backup: {}\n\n{}\n", stop.text, cli::USAGE));
             if json_asked {
                 api::write_stdout(&api::error_doc(&stop));
             }
@@ -100,7 +100,7 @@ pub fn main(args: &[String]) -> u8 {
     match done {
         Ok(()) => 0,
         Err(stop) => {
-            eprintln!("bko-backup: {}", stop.text);
+            api::write_stderr(&format!("bko-backup: {}\n", stop.text));
             if json {
                 api::write_stdout(&api::error_doc(&stop));
             }

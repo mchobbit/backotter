@@ -12,6 +12,7 @@ use crate::tree::{Plan, Setup, build, coverage, facts, others, prepare};
 use crate::{lock, ns, rootmeta, special, sweep, tool};
 use bko_holt::json::Value;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -23,10 +24,15 @@ const SIGHUP: i32 = 1;
 const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
 
+const SIGKILL: i32 = 9;
+
 // SAFETY: signal(2) has this signature on Linux: a handler is
-// pointer-sized (SIG_DFL 0, SIG_ERR all ones).
+// pointer-sized (SIG_DFL 0, SIG_ERR all ones).  kill(2) and syncfs(2)
+// take integers and no pointer.
 unsafe extern "C" {
     fn signal(sig: std::os::raw::c_int, handler: usize) -> usize;
+    safe fn kill(pid: std::os::raw::c_int, sig: std::os::raw::c_int) -> std::os::raw::c_int;
+    safe fn syncfs(fd: std::os::raw::c_int) -> std::os::raw::c_int;
 }
 
 extern "C" fn on_stop(sig: std::os::raw::c_int) {
@@ -56,7 +62,12 @@ pub struct System {
     lock: Option<lock::Lock>,
     namespace: Option<ns::Namespace>,
     tree: Option<build::Tree>,
-    awake: Option<std::process::Child>,
+    /// The inhibitor (step 2), in a process group of its own, and the
+    /// write end of its standard input: it ends at EOF, however this
+    /// process ends (the end is close-on-exec, so no other child holds it).
+    awake: Option<(std::process::Child, std::process::ChildStdin)>,
+    /// Where the local target's file system is mounted (synced at the end).
+    target: Option<PathBuf>,
 }
 
 impl Default for System {
@@ -67,6 +78,7 @@ impl Default for System {
             namespace: None,
             tree: None,
             awake: None,
+            target: None,
         }
     }
 }
@@ -76,8 +88,12 @@ impl Drop for System {
         if let Some(t) = &mut self.tree {
             t.release();
         }
-        if let Some(mut c) = self.awake.take() {
-            let _ = c.kill();
+        if let Some((mut c, stdin)) = self.awake.take() {
+            drop(stdin);
+            // The whole group: systemd-inhibit and the shell it runs.
+            if let Ok(pid) = i32::try_from(c.id()) {
+                kill(-pid, SIGKILL);
+            }
             let _ = c.wait();
         }
     }
@@ -86,17 +102,47 @@ impl Drop for System {
 /// The mount of the file system on device DEV (its node's `rdev`, and
 /// path) at its root, among TABLE: where it is and whether it is
 /// read-write.
+///
+/// The device number is the kernel's own; the source is only what the
+/// mount was given (a FUSE mount's is whatever its user chose, `-o
+/// fsname=/dev/sdb1`), so a match by the source alone, which btrfs needs
+/// (its device number is an anonymous `0:N`), is taken only for a file
+/// system that isn't FUSE.  CLOSED says whether a mount point's folders
+/// above it are closed to other users (`closed_above`): one that isn't
+/// could be moved while the run uses it, so the run mounts the drive
+/// itself instead.
 pub fn mounted_at(
     table: &[bko_holt::mounts::Mount],
     dev: &str,
     rdev: (u32, u32),
+    closed: &dyn Fn(&str) -> bool,
 ) -> Option<(String, bool)> {
     let devno = format!("{}:{}", rdev.0, rdev.1);
+    let fuse = |t: &str| t == "fuse" || t.starts_with("fuse.");
     table
         .iter()
-        .filter(|m| m.root == "/" && (m.devno == devno || m.source == dev))
-        .find(|m| !m.target.starts_with(ns::RUN_DIR) || m.target == TARGET_DIR)
+        .filter(|m| m.root == "/" && (m.devno == devno || (m.source == dev && !fuse(&m.fstype))))
+        .filter(|m| !m.target.starts_with(ns::RUN_DIR) || m.target == TARGET_DIR)
+        .find(|m| m.target == TARGET_DIR || closed(&m.target))
         .map(|m| (m.target.clone(), m.options.split(',').any(|o| o == "rw")))
+}
+
+/// Whether every folder above the mount point AT (not AT itself, which the
+/// mount covers) is root's and no other user can write it: no one else can
+/// move AT.  (A drive mounted below /tmp or a user's folder is mounted
+/// again by the run, in its namespace.)
+pub fn closed_above(at: &Path) -> bool {
+    let mut p = at.parent();
+    while let Some(d) = p {
+        let Ok(m) = std::fs::symlink_metadata(d) else {
+            return false;
+        };
+        if !m.is_dir() || m.uid() != 0 || m.mode() & 0o022 != 0 {
+            return false;
+        }
+        p = d.parent();
+    }
+    true
 }
 
 fn major(dev: u64) -> u32 {
@@ -203,7 +249,10 @@ impl Host for System {
         let info = std::fs::read_to_string("/proc/thread-self/mountinfo")
             .map_err(|e| Stop::new(Exit::Failed, "target", format!("mountinfo: {e}")))?;
         let table = bko_holt::mounts::parse_mountinfo(&info);
-        if let Some((at, rw)) = mounted_at(&table, &dev_s, (major(m.rdev()), minor(m.rdev()))) {
+        let closed = |t: &str| closed_above(Path::new(t));
+        if let Some((at, rw)) =
+            mounted_at(&table, &dev_s, (major(m.rdev()), minor(m.rdev())), &closed)
+        {
             if !rw && !dry {
                 return Err(Stop::new(
                     Exit::Failed,
@@ -212,6 +261,7 @@ impl Host for System {
                 ));
             }
             say(&format!("the backup drive {dev_s} is mounted at {at}"));
+            self.target = Some(PathBuf::from(&at));
             return Ok(Some(PathBuf::from(at)));
         }
         crate::state::ensure_dir(Path::new(TARGET_DIR))
@@ -237,6 +287,7 @@ impl Host for System {
         say(&format!(
             "the backup drive {dev_s} mounted at {TARGET_DIR} (in this run's namespace only)"
         ));
+        self.target = Some(PathBuf::from(TARGET_DIR));
         Ok(Some(PathBuf::from(TARGET_DIR)))
     }
 
@@ -267,7 +318,9 @@ impl Host for System {
                 return;
             }
         }
-        let pid = std::process::id().to_string();
+        // The shell reads its standard input, a pipe whose write end only
+        // this process holds: EOF ends it (and the inhibitor) however this
+        // process ends, a kill -9 included, with no PID to outlive.
         let child = std::process::Command::new(&inh)
             .args([
                 "--what=sleep:idle:handle-lid-switch",
@@ -276,24 +329,29 @@ impl Host for System {
                 "--why=a backup is running",
                 "sh",
                 "-c",
-                "while kill -0 \"$1\" 2>/dev/null; do sleep 5; done",
+                "while read -r _; do :; done",
                 "bko-backup-awake",
-                &pid,
             ])
             .env_clear()
             .env("PATH", tool::PATH)
-            .stdin(std::process::Stdio::null())
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
+            .process_group(0)
             .spawn();
         match child {
-            Ok(c) => {
+            Ok(mut c) => {
                 say(&format!(
                     "holding sleep, idle and the lid switch off while this runs ({}, pid {})",
                     inh.display(),
                     c.id()
                 ));
-                self.awake = Some(c);
+                if let Some(stdin) = c.stdin.take() {
+                    self.awake = Some((c, stdin));
+                } else {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
             }
             Err(e) => say(&format!(
                 "{} didn't start ({e}): nothing holds sleep off",
@@ -341,6 +399,24 @@ impl Host for System {
             .map(|mut t| t.release())
             .unwrap_or_default()
     }
+
+    fn sync_target(&self) -> Option<String> {
+        use std::os::fd::AsRawFd;
+        let at = self.target.as_ref()?;
+        let synced = std::fs::File::open(at).and_then(|f| {
+            if syncfs(f.as_raw_fd()) == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+        synced.err().map(|e| {
+            format!(
+                "the backup drive at {} couldn't be synced: {e}",
+                at.display()
+            )
+        })
+    }
 }
 
 #[cfg(test)]
@@ -356,14 +432,55 @@ mod tests {
 42 22 0:45 / /media/b rw shared:4 - btrfs /dev/sdc1 rw
 ";
         let t = bko_holt::mounts::parse_mountinfo(info);
+        let yes = |_: &str| true;
         assert_eq!(
-            mounted_at(&t, "/dev/sdb1", (8, 17)),
+            mounted_at(&t, "/dev/sdb1", (8, 17), &yes),
             Some(("/media/usb".into(), false))
         );
         assert_eq!(
-            mounted_at(&t, "/dev/sdc1", (8, 33)),
+            mounted_at(&t, "/dev/sdc1", (8, 33), &yes),
             Some(("/media/b".into(), true))
         );
-        assert_eq!(mounted_at(&t, "/dev/sdd1", (8, 49)), None);
+        assert_eq!(mounted_at(&t, "/dev/sdd1", (8, 49), &yes), None);
+        // A mount point under a folder others can write: not taken.
+        assert_eq!(mounted_at(&t, "/dev/sdb1", (8, 17), &|_| false), None);
+    }
+
+    /// A FUSE mount that names the drive as its source isn't the drive;
+    /// fuseblk (ntfs-3g) is, by its device number.
+    #[test]
+    fn a_fuse_mount_named_for_the_drive() {
+        let info = "\
+22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw
+50 22 0:61 / /home/u/fake rw,nosuid,nodev shared:5 - fuse.sshfs /dev/sdb1 rw,user_id=1000
+51 22 0:62 / /home/u/fake2 rw,nosuid,nodev shared:6 - fuse /dev/sdb1 rw,user_id=1000
+";
+        let t = bko_holt::mounts::parse_mountinfo(info);
+        let yes = |_: &str| true;
+        assert_eq!(mounted_at(&t, "/dev/sdb1", (8, 17), &yes), None);
+        let info = "\
+22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw
+52 22 8:17 / /media/ntfs rw shared:7 - fuseblk /dev/sdb1 rw,user_id=0
+";
+        let t = bko_holt::mounts::parse_mountinfo(info);
+        assert_eq!(
+            mounted_at(&t, "/dev/sdb1", (8, 17), &yes),
+            Some(("/media/ntfs".into(), true))
+        );
+    }
+
+    #[test]
+    fn folders_above_a_mount_point() {
+        // / and /proc are root's, closed to others.
+        assert!(closed_above(Path::new("/proc/self")));
+        let t = bko_holt::testutil::TempDir::new("bkob-closed");
+        let d = t.path().join("open");
+        std::fs::create_dir(&d).unwrap();
+        std::fs::set_permissions(
+            &d,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o777),
+        )
+        .unwrap();
+        assert!(!closed_above(&d.join("mnt")));
     }
 }

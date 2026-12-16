@@ -201,6 +201,36 @@ pub fn pack_ids(out: &str) -> Result<Vec<String>, String> {
     Ok(ids)
 }
 
+/// The whole IDs of `list indexpacks`'s OUT, one pack a line (`TYPE ID
+/// SIZE TIME`, the ID bare or as `PackId(ID)`): the packs the index names,
+/// whether the backend has them or not (`check --repair`: a pack lost from
+/// the backend, or one an earlier repair moved out, is in this list and
+/// not in `list packs`').
+///
+/// # Errors
+///
+/// A line that isn't blank and doesn't carry a whole pack ID second: an
+/// output of another form must fail, never give a shorter list.
+pub fn index_pack_ids(out: &str) -> Result<Vec<String>, String> {
+    let mut ids: Vec<String> = Vec::new();
+    for l in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let w = l.split_whitespace().nth(1).unwrap_or("");
+        let id = w
+            .strip_prefix("PackId(")
+            .and_then(|r| r.strip_suffix(')'))
+            .unwrap_or(w);
+        if !is_id(id) {
+            return Err(format!(
+                "list indexpacks: {l:?} doesn't name a whole pack ID"
+            ));
+        }
+        if !ids.iter().any(|x| x == id) {
+            ids.push(id.to_string());
+        }
+    }
+    Ok(ids)
+}
+
 /// The packs in AFTER that BEFORE hasn't (Run step 14: the packs a prune
 /// wrote, `list packs` after it less the list before it), sorted, each
 /// once.
@@ -290,18 +320,41 @@ pub struct Findings {
     /// index`): after a pack is taken out of the index, the snapshots
     /// that used it.
     pub missing_blobs: usize,
+    /// Trees a snapshot needs that the index hasn't, at the top (`error
+    /// checking trees : ...`, whose message, on the lines after it, says
+    /// `Tree ID ... not found in index`): a snapshot whose root tree went
+    /// with a damaged pack.  Its check stops there, so no `is missing in
+    /// index` line is written for it.
+    pub missing_trees: usize,
+    /// The last `[ERROR]` line was `error checking trees` and its message
+    /// hasn't yet been read.
+    in_trees_error: bool,
 }
 
 impl Findings {
     /// Reads one line of `check`'s standard error.
     pub fn add(&mut self, line: &str) {
+        let tree_missing = |l: &str| l.contains("Tree ID") && l.contains("not found in index");
         let (is_err, rest) = if let Some(r) = line.strip_prefix("[ERROR] ") {
             (true, r)
         } else if let Some(r) = line.strip_prefix("[WARN] ") {
             (false, r)
         } else {
+            // A message's later lines: only a tree error's are read.
+            if self.in_trees_error && tree_missing(line) {
+                self.missing_trees += 1;
+                self.in_trees_error = false;
+            }
             return;
         };
+        self.in_trees_error = false;
+        if is_err && rest.starts_with("error checking trees") {
+            if tree_missing(rest) {
+                self.missing_trees += 1;
+            } else {
+                self.in_trees_error = true;
+            }
+        }
         let list = if is_err {
             &mut self.errors
         } else {
@@ -887,6 +940,50 @@ mod tests {
         );
         assert_eq!(added_packs(&s(&[A, B]), &s(&[B])), Vec::<String>::new());
         assert_eq!(added_packs(&[], &s(&[A])), s(&[A]));
+    }
+
+    #[test]
+    fn index_packs_listed() {
+        let out = format!(
+            "Data PackId({A}) 1234 2026-12-16 10:00:00\nTree {B} 99 \n\nData PackId({A}) 1 x\n"
+        );
+        assert_eq!(index_pack_ids(&out).unwrap(), [A, B]);
+        assert_eq!(index_pack_ids("").unwrap(), Vec::<String>::new());
+        for bad in [
+            "Data PackId(short) 1 x\n".to_string(),
+            format!("{A}\n"),
+            "Data\n".to_string(),
+        ] {
+            assert!(index_pack_ids(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// A snapshot whose root tree's pack was taken out: `rustic_core`'s
+    /// `ErrorCheckingTrees`, its message on the lines after.
+    #[test]
+    fn trees_missing_from_the_index() {
+        let f = findings(&lines(
+            "[ERROR] error checking trees : `rustic_core` experienced an error related to `internal operations`.\n\
+             \n\
+             Message:\n\
+             Tree ID `0a5a616e` not found in index\n\
+             [ERROR] check found errors!\n",
+        ));
+        assert_eq!(f.missing_trees, 1);
+        assert_eq!(f.missing_blobs, 0);
+        // Another tree error (a backend failure) isn't one.
+        let f = findings(&lines(
+            "[ERROR] error checking trees : `rustic_core` experienced an error related to `backend`.\n\
+             Message:\n\
+             reading failed\n\
+             [WARN] Tree ID `x` not found in index\n\
+             Tree ID `0a5a616e` not found in index\n",
+        ));
+        assert_eq!(f.missing_trees, 0);
+        let f = findings(&lines(
+            "[ERROR] error checking trees : Tree ID `0a5a616e` not found in index\n",
+        ));
+        assert_eq!(f.missing_trees, 1);
     }
 
     #[test]

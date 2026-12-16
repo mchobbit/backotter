@@ -46,7 +46,7 @@ impl Report {
     /// Says LINE on standard error and in the log.
     pub fn say(&mut self, line: &str) {
         for l in line.lines() {
-            eprintln!("bko-backup: {l}");
+            crate::api::write_stderr(&format!("bko-backup: {l}\n"));
             if let Some(f) = &mut self.log_file {
                 let _ = writeln!(f, "{} {l}", bko_holt::timestamp());
             }

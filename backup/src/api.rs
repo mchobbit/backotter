@@ -93,6 +93,16 @@ pub fn write_stdout(text: &str) {
     let _ = out.flush();
 }
 
+/// TEXT on standard error, errors ignored: `eprintln!` panics when the
+/// write fails (a hung-up terminal after SIGHUP gives EIO, a closed pipe
+/// EPIPE), and a panic there would skip the run's exit path (its secrets
+/// zeroed, result.json, the log copied).
+pub fn write_stderr(text: &str) {
+    let mut err = std::io::stderr().lock();
+    let _ = err.write_all(text.as_bytes());
+    let _ = err.flush();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

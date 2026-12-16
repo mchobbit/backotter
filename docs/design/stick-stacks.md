@@ -1350,6 +1350,7 @@ Still failing:
 | N3 | void-zbm-enc | PASS: /run mtime kept, no /run/bko-be |
 | E6 | solus49 | PASS: fsjudge 0 differences, old vs new only E3 |
 | H3 | arch-gptauto | PASS (H3 section) |
+| F4 | every judged guest | stacks-judge's INTENDED rule F4 (20261216): an atime under the root's own /dev or /run that OLD and NEW differ on is intended only where NEW has the source's; anywhere else it stays unexpected (and fsjudge src new fails NEW) |
 | E5, N1, N2, N4, E7, fork | | no restore-output change; no judge needed |
 
 Pre-existing, seen in old and new alike, left as they are: symlink
@@ -1420,6 +1421,13 @@ Image: backotter-live-linux-dev.20261212.cf9c247-amd64.img.  bko-holt
   baseline (eb41882e).  void-zbm-enc boots through ZFSBootMenu.
 - stacks-judge: uncovered ESPs and md discard excused only where the old
   opener can't see them (d6352ae1).
+- stacks-judge (20261216og1a): F4's rule, as E2's, for the atimes under
+  the root's own /dev and /run (ubuntu26-raid: dev/fd, dev/stdin,
+  dev/stdout, dev/stderr).  Boot O now boots on the NVRAM boot A uses (a
+  copy of the guest's own store, boot_a_vars, its disks with a bootindex):
+  on a fresh store void-zbm-enc's src-oldopen dump had no ZFSBootMenu
+  entries and the src/oldopen check failed on boot.efi alone.  run.json
+  says oldopen_nvram (own or fresh).
 - Q41 drop0 cases restore DEGRADED onto the remaining disks (b3fd3850 ...);
   the ESP read uses `lsblk -nro` (ba054d6c; `-l` with `-r` read nothing).
 
@@ -1460,12 +1468,16 @@ and test_bs2_slim lacked deepin25 (main fails it too, 536d3aa3).
 - Optional: run the plan ESP check on whole (non-degraded) restores too.
   Done 2026-12-16 (the user's yes).
 - F4 symlink atimes: excuse in the judge, or fix (restore output).
+  Fixed in load (705f7ae9, 1397d521); the judge's F4 rule (20261216)
+  takes OLD's old atimes under dev/ and run/ as intended where NEW's are
+  the source's.
 - BackShot2 now slims deepin25 (the ceiling rule); untried on deepin.
 - arch-gptauto publish and Q40 sizing, as above.
 
 ### Still owed
 
-- Judge on void-zbm-enc.
+- Judge on void-zbm-enc: a rerun from after boot O took boot A's NVRAM
+  (20261216og1a's inputs still fail the src/oldopen check on boot.efi).
 - An image round (the user's yes; Bigfoot, under the claim), then a
   testbed run on x13, g3 or a100 (the user's yes before each wipe).
 

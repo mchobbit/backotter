@@ -148,6 +148,37 @@ def source_stale(saved, now, tier=1, prep_dir=None):
     if prep_dir:
         need = list(prep_files(now.get("source"))) + [f"src-{i}.qcow2" for i in range(int(saved.get("disks") or 0))]
         why += [f"the preparation has no {f}" for f in need if not os.path.exists(os.path.join(prep_dir, f))]
+        why += luks_headers_missing(prep_dir)
+    return why
+
+
+# Where a preparation keeps the LUKS2 headers its dump kept (bs2-host prepare_with_ht1).
+LUKS_HEADERS = "luks-headers"
+
+
+def luks_headers_missing(prep_dir):
+    """Why PREP_DIR can't give a case the LUKS2 headers its dump kept (storage.luks_headers:
+    dump --keep-luks-header, deepin's, ht1.sh's phase_source copying them beside the layout,
+    where load looks): [] when each is in PREP_DIR/LUKS_HEADERS with the dump's sha256.  A
+    preparation made before 2026-12-16 dropped them with its share, and every case's load
+    then refused ("the LUKS2 header the dump kept: /mnt/share/luks2-header-...: No such
+    file", bs2a-20261216-0535)."""
+    try:
+        with open(os.path.join(prep_dir, "dumps", "src.json")) as f:
+            heads = (json.load(f).get("storage") or {}).get("luks_headers") or []
+    except (OSError, ValueError, AttributeError):
+        return []
+    why = []
+    for h in heads if isinstance(heads, list) else []:
+        name = (h or {}).get("file") if isinstance(h, dict) else None
+        if not name or "/" in name or name.startswith("."):
+            why.append(f"its dump keeps a LUKS2 header with no file name a preparation can hold: {name!r}")
+            continue
+        p = os.path.join(prep_dir, LUKS_HEADERS, name)
+        if not os.path.isfile(p):
+            why.append(f"the preparation has no {LUKS_HEADERS}/{name} (the LUKS2 header its dump kept)")
+        elif h.get("sha256") and sha256_file(p) != h["sha256"]:
+            why.append(f"{LUKS_HEADERS}/{name} isn't the LUKS2 header its dump kept (sha256)")
     return why
 
 

@@ -409,6 +409,68 @@ def fallback_boot(src, dst):
             f"\"{s.get('description')}\", the entry the source booted, first in the boot order, and started it without a reset "
             "(BootCurrent and the loader's evidence not compared)")
 
+# t2-only: bs2
+
+
+# (BackShot2's only: no Test2 cell passes --no-nvram, so no cell keys this
+# block, and without the flag it does nothing.)
+FALLBACK_EFI = re.compile(r"(?i)efi/boot/(fallback|fb[a-z0-9]+)\.efi")
+
+
+def blank_nvram(src, dst):
+    """--no-nvram (BackShot2's, bs2-host apply): the restored boot's NVRAM held no
+    entry of the machine's (tier 1: each boot a fresh store; a tier 2 case's
+    --no-nvram: load wrote none), so the source's entries on its disks come back
+    only by shim's fallback on the removable path (fallback_boot()).  With no
+    such fallback at EFI/BOOT on a restored ESP (deepin25: fbx64.efi is in
+    EFI/deepin alone, so EFI/BOOT's shim starts GRUB and adds nothing; its source
+    boots the install's store, --guest-vars, through "deepin": bs2a-20261216-0758,
+    46 DIFFs), the source's entries on its disks that the restored NVRAM lacks
+    (by description and file) are left out of the source's dump, and their
+    numbers with them: each dump's entries are compared without number and
+    in_boot_order, its boot order, BootNext and BootCurrent as the entries'
+    descriptions; when the source booted through an entry left out, BootCurrent
+    and the loader evidence's "firmware booted" line (which follows from it) are
+    left out of both.  The other entries, their order, what the evidence
+    decides (name, shim, packages) and the ESPs' files still count.  Returns the
+    note saying so, or None (a fallback there, or nothing missing: as ever)."""
+    es, ed = ((d.get("boot") or {}).get("efi") for d in (src, dst))
+    if not isinstance(es, dict) or not isinstance(ed, dict):
+        return None
+
+    def on_disk(e):   # (nvram_kept()'s: an HD() path, on a partition the dump found)
+        return (any("HD(" in str(p) for p in e.get("device_path") or [])
+                and ((e.get("partition") or {}).get("device") or not isinstance(e.get("partition"), dict)))
+    have = {(e.get("description"), e.get("file")) for e in ed.get("entries") or []}
+    gone = [e for e in es.get("entries") or [] if on_disk(e) and (e.get("description"), e.get("file")) not in have]
+    if not gone:
+        return None
+    files = [str(f.get("path")) for e in dst["boot"].get("esps") or [] for f in (e.get("contents") or {}).get("files") or []]
+    if not files or any(FALLBACK_EFI.fullmatch(f) for f in files):
+        return None
+    nums = {e.get("number") for e in gone}
+    booted = es.get("boot_current") in nums
+    for d, efi, drop in ((src, es, nums), (dst, ed, set())):
+        name = {e.get("number"): e.get("description") for e in efi.get("entries") or []}
+        if isinstance(efi.get("boot_order"), list):
+            efi["boot_order"] = [name.get(n, n) for n in efi["boot_order"] if n not in drop]
+        for k in ("boot_next", "boot_current"):
+            if k not in efi:
+                continue
+            if efi[k] in drop or (k == "boot_current" and booted):
+                efi.pop(k)
+            else:
+                efi[k] = name.get(efi[k], efi[k])
+        efi["entries"] = [{k: v for k, v in e.items() if k not in ("number", "in_boot_order")}
+                          for e in efi.get("entries") or [] if not any(e is g for g in gone)]
+        ld = d["boot"].get("loader")
+        if booted and isinstance(ld, dict) and isinstance(ld.get("evidence"), list):
+            ld["evidence"] = [x for x in ld["evidence"] if not str(x).startswith("firmware booted ")]
+    what = ", ".join(f"\"{e.get('description')}\" ({e.get('file') or 'no file'})" for e in gone)
+    return (f"--no-nvram: the restored boot's NVRAM had no entry of the machine's, and no restored ESP holds shim's "
+            f"fallback at EFI/BOOT to make one: the source's {what} left out, the entries and the boot order compared "
+            "without their numbers" + (", BootCurrent and the loader's \"firmware booted\" not compared" if booted else ""))
+# t2-only-end
 
 
 # GRUB 2.16's 31_efi_bootnext: a top-level menu entry "DESCRIPTION (EFI
@@ -5039,6 +5101,11 @@ def main():
     flags = set()
     reforms = []
     preboot = disk = None
+# t2-only: bs2
+    if "--no-nvram" in sys.argv[1:-2]:   # (blank_nvram(): BackShot2's only)
+        sys.argv.remove("--no-nvram")
+        flags.add("--no-nvram")
+# t2-only-end
     while sys.argv[1] in ("--steamos-preboot", "--steamos-source", "--expect", "--new-uuids", "--removable", "--nvram-kept", "--disk-ports", "--grow", "--fit", "--fit-pct", "--fit-plan", "--reformat", "--fit-lv"):
         if sys.argv[1] in ("--expect", "--new-uuids", "--removable", "--nvram-kept", "--disk-ports", "--fit-lv"):
             flags.add(sys.argv.pop(1))
@@ -5096,6 +5163,11 @@ def main():
         print("btrfs snapshots load made after the main restore, sharing their bases' extents, compared with their IDs here "
               "(a subvolume after each on the source was made first, by format; load's plan notes it): "
               + ", ".join(f"{p} {a} -> {b}" for p, a, b in shared_moved))
+# t2-only: bs2
+    bn = blank_nvram(src, dst) if "--no-nvram" in flags else None
+    if bn:
+        print(bn)
+# t2-only-end
     for d in (src, dst):
         if "--removable" in flags:
             drop_removable(d)

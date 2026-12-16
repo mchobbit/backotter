@@ -674,14 +674,18 @@ def slowest(parts, start):
     return max((wall(js, slots(h), (start or {}).get(h, 0), h) for h, js in parts.items()), default=0)
 
 
-def scratch_words(s, hosts):
-    """SOURCE's place on HOSTS in a plan's words: RAM, SSD, or RAM but SSD on some."""
+def scratch_words(s, hosts, counts=None):
+    """SOURCE's place on HOSTS in a plan's words: RAM, SSD, or RAM but SSD on some; with
+    COUNTS (counts_of()), the hosts where only its largest cases work on the SSD
+    (lane_gib(): their inode tables on LUKS take them over the RAM disk) too."""
     ssd = [h for h in hosts if scratch_on(h, s) == RM.SSD]
+    big = [h for h in hosts if h not in ssd and counts is not None and lane_gib(h, s, counts)]
+    more = f", its largest SSD on {', '.join(big)}" if big else ""
     if not ssd:
-        return "RAM"
+        return "RAM" + more
     if len(ssd) == len(hosts):
         return "SSD"
-    return f"RAM, SSD on {', '.join(ssd)}"
+    return f"RAM, SSD on {', '.join(ssd)}{more}"
 
 
 def plan_words(sources, n, have=None):
@@ -689,6 +693,7 @@ def plan_words(sources, n, have=None):
     its slowest host's seconds."""
     can, lead, parts, start = placement(sources, n, have)
     wide = PER_CASE.get("wide") or {}
+    counts = counts_of(parts)
     w = max([16] + [len(s) + 1 for s in sources])
 
     def sec(s, t):
@@ -705,7 +710,7 @@ def plan_words(sources, n, have=None):
         more = (f"; shared-backup cases also on {', '.join(sh)} ({there} there: {k} of its {n_of(n, s)} tier 1 cases are "
                 f"shared-backup slots, room.py shared_slots())") if sh else ""
         print(f"{s:{w}} {lead[s]:9} {sweep_n(n, s):6} {n_of(n, s):6} {t2:6}  {sec(s, 1):13} {sec(s, 2) if t2 else '-':13} "
-              f"{scratch_words(s, own):8} {', '.join(own)}{more}")
+              f"{scratch_words(s, own, counts):8} {', '.join(own)}{more}")
     longest = 0
     for h, js in parts.items():
         if not js:
@@ -775,10 +780,50 @@ def rooms_of(sources_of):
     return out
 
 
-def ssd_peak(h, js):
-    """The bytes H's SSD lane holds at once: its largest SSD case's (room.py need()'s D:
-    one at a time, bs2-host ssd_token()), 0 with none there."""
-    return max((RM.need(s)[0] * SP.GiB for s in {x[0] for x in js} if scratch_on(h, s) == RM.SSD), default=0)
+def counts_of(parts):
+    """{(source, tier): the run's cases of that source and tier} over every host of PARTS."""
+    out = {}
+    for js in parts.values():
+        for j in js:
+            out[(j[0], j[1])] = out.get((j[0], j[1]), 0) + 1
+    return out
+
+
+def most_of(s, counts):
+    """room.py most() of S over the seeds its lead may try for this run's cases (COUNTS,
+    counts_of(): N cases a tier, N * 40 seeds, room.py draws()): the most disk a case of S
+    reserves, with its inode tables on LUKS (bs2-host case_disk(), unclamped)."""
+    return RM.most(s, RM.draws(counts.get((s, 1), 0)), RM.draws(counts.get((s, 2), 0)))
+
+
+def lane_gib(h, s, counts):
+    """The disk (GiB) a case of S on H's SSD lane may reserve (cmp-run.sh --reserve-ssd D),
+    or 0 when none of S's cases works on H's SSD: most_of() when S works there (scratch_on()
+    "ssd", room.py scratch()), and when it works in H's RAM disk but its largest case is over
+    the disk ceiling (CEILINGS, held()'s) of a host that takes SSD cases (disk_ok()): bs2-host
+    over_ram() sends that case to the SSD (bs2a-20261216-0535: deepin25's D 26 fits chopin's
+    29, a case with 5-6 GiB of inode tables on LUKS asked --reserve-ssd 32 6 there, and with
+    62 GiB free under cmp-run.sh's 80 GiB floor it waited 2h20m, the plan having said RAM)."""
+    if scratch_on(h, s) == RM.SSD:
+        return most_of(s, counts)
+    ceil = CEILINGS.get(h)
+    if not ceil or shared_only(h, s) or not disk_ok(h):
+        return 0
+    d = most_of(s, counts)
+    return d if d > ceil[0] + RM.EPS else 0
+
+
+def ssd_peak(h, js, counts=None):
+    """(the bytes H's SSD lane holds at once: its largest SSD case's, lane_gib(); one at a
+    time, bs2-host ssd_token(); 0 with none there, and the source it is of, or None), of
+    JS, H's jobs; COUNTS: the run's (counts_of()), default JS' own."""
+    counts = counts_of({h: js}) if counts is None else counts
+    best = (0, None)
+    for s in sorted({x[0] for x in js}):
+        b = lane_gib(h, s, counts) * SP.GiB
+        if b > best[0]:
+            best = (b, s)
+    return best
 
 
 def space_of(sources, can, lead, parts, rooms, margin=None):
@@ -788,17 +833,29 @@ def space_of(sources, can, lead, parts, rooms, margin=None):
     cases (its SSD lane, records): bs2lib/space.py need(), from ROOMS (rooms_of()).  A host
     with SSD cases keeps at least its ssd_floor_gib (hosts.json, 80) free at the peak instead
     of MARGIN: cmp-run.sh starts a --reserve-ssd only within the free space less that floor,
-    so under it the lane would wait for ever (img-speed F3: a small host's SSD cases)."""
+    so under it the lane would wait for ever (img-speed F3: a small host's SSD cases).  The
+    lane is its largest case's as bs2-host reserve asks it (lane_gib(): the inode tables on
+    LUKS counted, and a case of a RAM-disk source that they take over the host's RAM disk)."""
     margin = SP.MARGIN_GIB if margin is None else margin
+    counts = counts_of(parts)
     out = {}
     for h in parts:
         mine = [s for s in sources if h in can.get(s, ())]
         led = [s for s in mine if lead.get(s) == h]
         r = rooms.get(h)
-        lane = ssd_peak(h, parts[h])
+        lane, by = ssd_peak(h, parts[h], counts)
         n = SP.need(mine, tools_of(led), (r or {}).get("sources") or {}, lane, len(parts[h]))
+        if by and scratch_on(h, by) != RM.SSD:
+            n.ssd_why = (f"{by}'s largest case, its inode tables on LUKS, over its RAM disk's "
+                         f"{CEILINGS[h][0]:g} GiB: on its SSD, bs2-host over_ram()")
+        elif by:
+            n.ssd_why = f"{by}'s largest case"
         free = r.get("free") if r else None
-        out[h] = (n, free, SP.check(n, free, max(margin, ssd_floor(h)) if lane else margin))
+        why = SP.check(n, free, max(margin, ssd_floor(h)) if lane else margin)
+        if why and lane and free is not None:
+            why += (f" (its SSD lane {lane / SP.GiB:.0f} GiB, {n.ssd_why}; cmp-run.sh admits an SSD case only "
+                    f"within the free space less its ssd_floor_gib, {ssd_floor(h):g}: it would wait for ever)")
+        out[h] = (n, free, why)
     return out
 
 
@@ -831,8 +888,9 @@ def space_words(space, sources):
             why_w = "OK" if not why else "REFUSED: " + why
         top = "; ".join(n.lines[:4]) + (f"; +{len(n.lines) - 4} more" if len(n.lines) > 4 else "")
         est = f"; est. for {len(n.est)} not in space-sizes.tsv" if n.est else ""
+        lw = f" ({n.ssd_why})" if n.ssd and n.ssd_why else ""
         lines.append(f"  {h}: peak +{n.peak / SP.GiB:.0f} GiB (once prepared {n.end / SP.GiB:+.0f}, SSD lane "
-                     f"{n.ssd / SP.GiB:.0f}, records {n.records / SP.GiB:.1f}), {f}: {why_w}"
+                     f"{n.ssd / SP.GiB:.0f}{lw}, records {n.records / SP.GiB:.1f}), {f}: {why_w}"
                      f"{' (' + top + est + ')' if top else ''}")
     return lines
 

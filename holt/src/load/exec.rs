@@ -3720,6 +3720,169 @@ mod tests {
         );
     }
 
+    /// The ways around exec-2's fix (audit exec-2-only): vdc's tree mounted
+    /// by its own mount stage, then vdb's (an earlier restore of the same
+    /// layout) mounted over it ("over"); or vdb's alone, none of vdc's
+    /// mounted ("alone").  vdc's `--through restore` must not take its
+    /// hidden mounts for the stage done, and `--only restore` and `--only
+    /// boot` must refuse: neither the archiver nor the boot stage's chroot
+    /// ever runs into vdb's tree.  With vdc's own tree on top ("own"),
+    /// nothing is refused.
+    #[test]
+    fn another_disks_tree_over_the_targets_is_not_theirs() {
+        // A UEFI source: a vfat ESP (vda1) and an ext4 / (vda2).
+        let l = corpus_layout("neon24");
+        // DISK holds the layout's table and filesystems, its partitions in
+        // sysfs as the kernel shows them (DISKN at 253:MINOR+N).
+        let holds_layout = |t: &Tree, disk: &str, minor: u32| {
+            t.file(&format!("/dev/{disk}"), written_gpt(&l, "vda"));
+            for p in &l.disk("vda").unwrap().parts {
+                let b = format!("/sys/block/{disk}/{disk}{}", p.number);
+                t.file(&format!("{b}/dev"), format!("253:{}\n", minor + p.number))
+                    .file(&format!("{b}/partition"), format!("{}\n", p.number))
+                    .file(&format!("{b}/start"), format!("{}\n", p.start_lba))
+                    .file(&format!("{b}/size"), format!("{}\n", p.sectors))
+                    .dir(&format!("{b}/holders"));
+            }
+            for (tool, n) in [("mkfs.fat", 1), ("mke2fs", 2)] {
+                mkfs_leaves(t, &l, &Cmd::new(&[tool, &format!("/dev/{disk}{n}")]));
+            }
+        };
+        let vdc = "40 22 253:34 / /mnt/bko-target rw - ext4 /dev/vdc2 rw\n41 40 253:33 / /mnt/bko-target/boot/efi rw - vfat /dev/vdc1 rw\n";
+        let vdb_on = |under: u32| {
+            format!(
+                "50 {under} 253:18 / /mnt/bko-target rw - ext4 /dev/vdb2 rw\n51 50 253:17 / /mnt/bko-target/boot/efi rw - vfat /dev/vdb1 rw\n"
+            )
+        };
+        let root = "22 22 253:1 / / rw - ext4 /dev/vda1 rw\n";
+        let mut wrong = Vec::new();
+        for (shape, mounts) in [
+            ("over", format!("{root}{vdc}{}", vdb_on(40))),
+            ("alone", format!("{root}{}", vdb_on(22))),
+            ("own", format!("{root}{vdc}")),
+        ] {
+            for (how, stage, json) in [
+                ("--through", "restore", false),
+                ("--through", "restore", true),
+                ("--only", "restore", false),
+                ("--only", "restore", true),
+                ("--only", "boot", false),
+                ("--only", "boot", true),
+            ] {
+                let what = format!("{shape}: {how} {stage}, json={json}");
+                let (t, s) = blank_rescue("load-exec-tree-over", 50_331_648);
+                holds_layout(&t, "vdb", 16);
+                t.disk("vdc", "253:32", &[], 512)
+                    .file("/sys/block/vdc/size", "50331648\n");
+                holds_layout(&t, "vdc", 32);
+                t.file("/proc/self/mountinfo", &mounts);
+                // The tree on top is a restored one: vdb's, or vdc's own.
+                t.file("/mnt/bko-target/etc/fstab", "")
+                    .file("/mnt/bko-target/etc/os-release", "ID=neon\n");
+                // vdb's restore, done in this session.
+                let mb = crate::load::target::prepare(&l, &opts_of(&["--map", "vda=vdb"]), &s);
+                t.file(
+                    &status::restore_started_marker(),
+                    status::restore_mark_text(&l, &mb.mapping),
+                );
+                t.file(
+                    &status::restore_done_marker(),
+                    status::restore_mark_text(&l, &mb.mapping),
+                );
+                // vdc's table, written in this session (--json's gate).
+                let mc = crate::load::target::prepare(&l, &opts_of(&["--map", "vda=vdc"]), &s);
+                let d = l.disk("vda").unwrap();
+                let tc = mc.system.disk("vdc").unwrap();
+                t.file(
+                    &crate::load::target::table_record("vdc"),
+                    crate::load::target::table_record_text(&l, d, tc, &s),
+                );
+                let mut a = vec![
+                    "--map",
+                    "vda=vdc",
+                    "--repo",
+                    "/srv/r",
+                    "--password-file",
+                    "/k/pw",
+                    how,
+                    stage,
+                    "--commit",
+                ];
+                if json {
+                    a.push("--json");
+                }
+                let into_vdb = Cell::new(Vec::<String>::new());
+                let next_id = Cell::new(90u32);
+                let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                    let mounts = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+                    // Where a write under the tree goes: the last mount at
+                    // --target (this mock mounts in the kernel's order).
+                    let top = mounts
+                        .lines()
+                        .rfind(|m| m.split(' ').nth(4) == Some("/mnt/bko-target"))
+                        .unwrap_or_default();
+                    let line = c.argv.join(" ");
+                    if top.ends_with(" /dev/vdb2 rw")
+                        && (c.archiver || line.contains("chroot") || line.contains("grub-install"))
+                    {
+                        let mut v = into_vdb.take();
+                        v.push(line.clone());
+                        into_vdb.set(v);
+                    }
+                    let argv: Vec<&str> = c.argv.iter().map(String::as_str).collect();
+                    // A mount goes over what is at DIR, on the mount that
+                    // holds DIR now; a fresh filesystem has no /etc.
+                    if let ["mount", "-t", ty, "-o", _, dev, dir] = argv[..] {
+                        let on = mounts
+                            .lines()
+                            .rfind(|m| {
+                                m.split(' ')
+                                    .nth(4)
+                                    .is_some_and(|p| dir == p || dir.starts_with(&format!("{p}/")))
+                            })
+                            .and_then(|m| m.split(' ').next())
+                            .unwrap_or("22")
+                            .to_string();
+                        let id = next_id.get();
+                        next_id.set(id + 1);
+                        t.file(
+                            "/proc/self/mountinfo",
+                            format!("{mounts}{id} {on} 0:{id} / {dir} rw - {ty} {dev} rw\n"),
+                        );
+                        if dir == "/mnt/bko-target" {
+                            let _ = std::fs::remove_dir_all(t.p("/mnt/bko-target/etc"));
+                        }
+                    }
+                    Ok(Vec::new())
+                };
+                let o = opts_of(&a);
+                let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
+                assert!(!err.contains("isn't installed here"), "{what}: {err}");
+                let refused = format!("{out}{err}").contains("vdb's, which is no target: --only");
+                let ran = into_vdb.take();
+                let mounted = heads(&out).contains(&"# ---- mount ----".to_string());
+                let bad = match shape {
+                    "own" => refused,
+                    _ if how == "--only" => {
+                        !ran.is_empty() || !refused || code != EXIT_PLAN_PROBLEMS
+                    }
+                    // The mount stage runs, vdc's tree over vdb's.
+                    _ => !ran.is_empty() || !mounted,
+                };
+                if bad {
+                    wrong.push(format!(
+                        "{what}: exit {code}, refused {refused}, into vdb's tree: {ran:?}, {:?}",
+                        heads(&out)
+                    ));
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "vdc's run writes into vdb's tree: {wrong:#?}"
+        );
+    }
+
     /// What a stage does after its structure is there is the stage's too:
     /// after a run that ended in it, the same --through again must not skip
     /// it (audit exec-3).  The protective MBR's active flag is written

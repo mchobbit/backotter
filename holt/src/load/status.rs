@@ -495,12 +495,17 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
     // mount: the tree under --target.  A mount at one of its mount points
     // that is on a disk here but on none of the targets (another restore's
     // tree left mounted, a disk mounted there by hand) isn't the stage
-    // done for them: the stage mounts theirs over it (audit exec-2).
+    // done for them: the stage mounts theirs over it (audit exec-2).  Nor
+    // is one that another mount hides: theirs with another restore's tree
+    // mounted over it since (audit exec-2-only).
     let targets: Vec<String> = mapping.pairs.iter().map(|(_, t)| t.clone()).collect();
     let mut mounted: Vec<&str> = Vec::new();
     let mut foreign: Vec<String> = Vec::new();
     for m in &system.mounts {
         if built.mount_points.contains(&m.target) {
+            if crate::mounts::hidden(&system.mounts, m) {
+                continue;
+            }
             if let Some(d) = target::foreign_disk(sys, &system, &targets, m) {
                 foreign.push(format!("{} is {d}'s", m.target));
                 continue;

@@ -1,0 +1,99 @@
+# Filesystems mounted at backup time but not in fstab
+
+Branch `fix/nonfstab-mounts`, from origin/main 19814742. The user asked for
+the fix ("Yes, fix it", 2026-12-16). **Awaiting the user's approval of the
+restore-output change.**
+
+## The bug
+
+Found on the A100 (BackShot1 run `neon-24.04-20261215-203231`, 2026-12-15;
+docs/design/sparky.md on `fix/grub-own-dir`, "On the A100"). KDE neon had
+Debian's root, p3, mounted by hand at `/mnt/debian`, not in fstab. The backup
+covered it. load recreated p3 with its UUID but mounted only fstab's
+filesystems. So p3's files went into neon's own `/mnt/debian` directory, p3
+came back empty, and nothing said so. Debian's GRUB then found p3 empty and
+stopped at `grub>`. The old bko-holt plans the same: the bug predates the
+GRUB work.
+
+## The fix
+
+`holt/src/load/unlisted.rs`, called from `load/commands.rs`.
+
+- **What gets mounted.** A backup source the running system had mounted, at
+  a path no fstab line names, on a device the format stage makes a
+  filesystem on, is mounted at that path under `/mnt/bko-target`. This
+  happens read-write, parents first, together with the fstab mounts. The
+  close stage's recursive umount takes it off.
+- **The restored fstab is not changed.**
+- **What is left alone:** the backup drive, network and memory filesystems,
+  unmapped disks, ZFS, raw images, and systems whose own module builds the
+  tree.
+- **Options.** Only those that decide how files are stored or what the
+  mount needs are kept:
+  - FAT: the name and charset options, `uid=`, `gid=`, the masks,
+    `allow_utime=`, `quiet` and `showexec`;
+  - XFS: `nouuid` and `logdev=`;
+  - f2fs: compression;
+  - btrfs: `subvol=`, compression and `nodatacow` (dropped, with a note,
+    where load forces zstd).
+- **Notes in place of silence:** a bind mount of a directory, an unsafe
+  path, a btrfs subvolume the dump doesn't list, and a device load writes
+  but makes no filesystem on (NTFS, exFAT).
+- **A filesystem mounted at two paths** is restored at the first (fstab's,
+  else the first by path). The second path is left out with a `!PATH/**`
+  glob, and a note says so.
+- **btrfs subvolumes** mounted by hand join the shared-snapshot plan.
+- **An unmounted fstab line of the same filesystem** (`noauto`) is handled:
+  the files are restored where the backup has them.
+- **Systems that changed (no golden plan changed):**
+  - The gpt-auto ESP case (`scenarios::espcopies`): an ESP at `/efi` with
+    no fstab line is now mounted for the restore. Before, it came back
+    empty and its files went into the root's `/efi`. `espdir.rs` had
+    marked that case as needing the user's approval.
+
+Commits: a077652e (the fix), 80ac13aa (first review's 8 findings), 0f1ec0ec
+(second review's 4 findings), 9c647283 (the test guest and its check). The
+full holt suite passed after each: 1924 passed, then 1829 lib tests passed,
+with 0 failed.
+
+## The comparison (cinqcent, 2026-12-16)
+
+The guest is `ubuntu24-unlisted`, from `testvm/make-unlisted-mount.sh`:
+`ubuntu24-uefi` plus an ext4 partition (25 entries: modes, owners, ACLs,
+xattrs, links, a sparse file) mounted at `/mnt/data`, and a FAT32 one (6
+entries) mounted at `/media/data` with `fmask=0133,dmask=0022`. Each is
+mounted by a systemd `.mount` unit, and neither is in fstab as the running
+system sees it. HoltTest1 backs up offline through `vm-mount`, which reads
+only fstab. So the on-disk fstab names both, and a boot service hides those
+lines from the running system (and so from the dump). The dump sees them as
+the A100's was. The check is `testvm/holttest1d/check-unlisted-mount.sh`.
+
+OLD is bko-holt from 19814742, NEW from 0f1ec0ec. HoltTest1 ran with
+`HT_RAM=0 HT_CLEAN=0`.
+
+| | OLD | NEW |
+|---|---|---|
+| load stages, boot, health | PASS | PASS |
+| fsmeta/judge fs | **FAIL: 35 differences** (all 31 files of both filesystems missing, roots' times) | **0 differences** (302 from the boot stage, as always) |
+| dump judge | 0 of 679 | 0 of 679 |
+| check-unlisted-mount | **FAIL (4)**: each filesystem empty, its files in the root's directory | **PASS (8)**: every file on its own filesystem, the root's directories empty |
+| HoltTest1 RESULT | FAIL (1) | PASS |
+
+Records: `cinqcent:/bkoscratch/holttest1d/nfm-{old,new}/ubuntu24-unlisted/`
+(report.txt, logs/fsjudge.txt, logs/judge.txt; disks kept),
+`cinqcent:/bkoscratch/nfm-wt/check-{old,new}.txt`.
+
+## Open
+
+- Approval of the restore-output change. That includes the gpt-auto ESP
+  case, and what a filesystem mounted at two paths does: it is restored at
+  one path, and the other comes back as an empty directory.
+- NTFS, exFAT, raw images and `esp_image` ESPs mounted by hand: their files
+  still go into the filesystem below, now with a note. Leaving them out of
+  the restore would be a further restore-output change.
+- The real-hardware check: a BackShot1 rerun of the neon backup on the A100
+  with this bko-holt (p3 should come back with Debian's `/boot`, and the
+  machine should boot through Debian's entry).
+- On merge: add the two test scripts to classes.json `unmapped_ignore` (as
+  55c44d23 did for make-foreign-fallback.sh). Optionally add `load/unlisted.rs`
+  to `holt.plan_visible`.

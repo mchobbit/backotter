@@ -732,6 +732,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         accepted: BTreeSet::new(),
         unmade: BTreeSet::new(),
         zfs_set_aside: vec![],
+        left_empty_paths: vec![],
     };
     b.be_mounts = b.find_be_mounts();
     b.be_restored = b.find_restored_bes();
@@ -883,6 +884,10 @@ pub(crate) struct Builder<'a> {
     pub(crate) unmade: BTreeSet<String>,
     /// Built's `zfs_set_aside`.
     pub(crate) zfs_set_aside: Vec<String>,
+    /// The fstab mount points (as in the restored system) on an NTFS or
+    /// exFAT the format stage leaves empty, not mounted: the restore leaves
+    /// out what the backup has under them (`left_empty_globs`).
+    pub(crate) left_empty_paths: Vec<String>,
 }
 
 /// Marks the steps OUT[FROM..] that nothing marked yet as made on DISKS
@@ -7357,23 +7362,57 @@ impl Builder<'_> {
     }
 
     /// The mount stage's note for fstab line E (at FILE, of type TY) on
-    /// SRC, whose FS `left_empty` gives: not mounted, what the backup has
-    /// under FILE goes into the filesystem below; a WARNING when the line
-    /// would make the restored system's boot wait for it.
-    fn left_empty_note(&mut self, e: &Value, file: &str, ty: &str, src: &str, fs: &str) {
+    /// SRC, whose FS `left_empty` gives: not mounted, and what the backup
+    /// has under FILE left out of the restore (`left_empty_globs`): put into
+    /// the filesystem below, it would be hidden there once the partition
+    /// holds a filesystem again, and took that filesystem's space, a Windows
+    /// volume bigger than its free space ending the restore on ENOSPC (the
+    /// VM's W2); a WARNING when the line would make the restored system's
+    /// boot wait for it.  BELOW: a mount point of the restore under FILE,
+    /// whose files the backup holds there too: then nothing is left out,
+    /// and the files go into the filesystem below, as before.
+    fn left_empty_note(
+        &mut self,
+        e: &Value,
+        file: &str,
+        ty: &str,
+        src: &str,
+        fs: &str,
+        below: bool,
+    ) {
         let opts = s(e, "options").unwrap_or_default();
         let waits = !opts
             .split(',')
             .any(|o| matches!(o, "nofail" | "noauto" | "x-systemd.automount"));
-        let mut n = format!(
-            "fstab's {file} ({ty}) is on {src}, whose {fs} the format stage leaves empty: not mounted for the restore, so what the backup has under {file} is restored into the filesystem below, under that directory, and takes its space"
-        );
+        let mut n = if below {
+            format!(
+                "fstab's {file} ({ty}) is on {src}, whose {fs} the format stage leaves empty: not mounted for the restore, so what the backup has under {file} is restored into the filesystem below, under that directory, and takes its space"
+            )
+        } else {
+            format!(
+                "fstab's {file} ({ty}) is on {src}, whose {fs} the format stage leaves empty: not mounted for the restore, and what the backup has under {file} is left out of the restore (the directory itself restored), so that it neither fills the filesystem below nor lies hidden there; the snapshot keeps it, for a restore by hand once {src} holds a filesystem again"
+            )
+        };
         if waits {
             n = format!(
                 "WARNING: {n}; the line has no nofail, so the restored system's boot can wait for that {fs} and stop (systemd's emergency mode) until the partition is formatted or the line gets nofail"
             );
         }
         self.notes.push(n);
+    }
+
+    /// The restore's exclusions for `left_empty_paths`: what the backup has
+    /// under each, its directory kept.
+    fn left_empty_globs(&self) -> Vec<String> {
+        self.left_empty_paths
+            .iter()
+            .map(|p| {
+                format!(
+                    "!{}/**",
+                    super::shared::glob_literal(p.trim_end_matches('/'))
+                )
+            })
+            .collect()
     }
 
     fn mount(&mut self) -> Vec<Cmd> {
@@ -7426,6 +7465,9 @@ impl Builder<'_> {
         } else {
             self.layout.arr(&["storage", "fstab"])
         };
+        // (fstab line, file, type, source, filesystem) of the lines on an
+        // NTFS or exFAT left empty (`left_empty`), not mounted.
+        let mut left_empty: Vec<(Value, String, String, String, String)> = Vec::new();
         for e in fstab {
             let file = s(e, "file").unwrap_or_default();
             let ty = s(e, "type").unwrap_or_default();
@@ -7485,9 +7527,21 @@ impl Builder<'_> {
             // NTFS and exFAT: format leaves the partition empty, so there is
             // nothing to mount, and a mount of it would fail after the
             // disks were written, before the restore (audit r2stacks-2).
+            // On a disk this run doesn't partition, a node that holds that
+            // filesystem now (the source's own disk in place: a resume, an
+            // `--only mount`) is mounted as found, as it always was, and the
+            // backup's files under it go back into it
+            // (`Mapping::windows_found`).
             if let Some(fs) = self.left_empty(&src) {
-                self.left_empty_note(e, &file, &ty, &src, &fs);
-                continue;
+                if self.names.mapping.windows_found.contains(&src) {
+                    self.notes.push(format!(
+                        "fstab's {file} ({ty}) is on {src}, whose {fs} is on {dev} already, which this run doesn't partition: mounted for the restore as found, so what the backup has under {file} is restored into it"
+                    ));
+                } else {
+                    // Said once the tree's mount points are all known.
+                    left_empty.push((e.clone(), file.clone(), ty.clone(), src.clone(), fs));
+                    continue;
+                }
             }
             // A raw partition (crate::rawpart) has no filesystem until the
             // restore stage writes its image, and is written unmounted.
@@ -7788,6 +7842,17 @@ impl Builder<'_> {
             let depth = |p: &str| if p == "/" { 0 } else { p.matches('/').count() };
             depth(&a.0).cmp(&depth(&b.0)).then(a.0.cmp(&b.0))
         });
+        // The NTFS and exFAT lines not mounted: what the backup has under
+        // them left out of the restore, unless a mount point of the tree is
+        // below one (its files are there in the backup too).
+        for (e, file, ty, src, fs) in left_empty {
+            let under = format!("{}/", file.trim_end_matches('/'));
+            let below = ms.iter().any(|(p, _)| p.starts_with(&under));
+            self.left_empty_note(&e, &file, &ty, &src, &fs, below);
+            if !below {
+                self.left_empty_paths.push(file);
+            }
+        }
         if !ms.iter().any(|(p, _)| p == "/")
             && snapcore.is_none()
             && tinyhat.is_none()
@@ -7914,7 +7979,14 @@ impl Builder<'_> {
                 .filter_map(Value::as_str)
                 .any(|g| !g.starts_with('!'));
         globs.extend(alias_mps);
-        let pool_globs = self.left_out_pool_globs();
+        let mut pool_globs = self.left_out_pool_globs();
+        let pools_left_out = !pool_globs.is_empty();
+        // What the backup has under an NTFS or exFAT left empty and not
+        // mounted (`left_empty_note`): with the pools' exclusions, which it
+        // is like (a path whose filesystem isn't restored).
+        let empty_globs = self.left_empty_globs();
+        let windows_left_out = !empty_globs.is_empty();
+        pool_globs.extend(empty_globs);
         let reformat_globs: Vec<String> = self
             .layout
             .arr(&["load_reformat", "restore_globs"])
@@ -8086,8 +8158,12 @@ impl Builder<'_> {
                             "left out of the restore: the raw partitions' images, written to their partitions after it"
                         }
                     }
-                } else if only_pools {
+                } else if only_pools && !windows_left_out {
                     "left out of the restore: the files of the pools --pools leaves untouched"
+                } else if only_pools && !pools_left_out {
+                    "left out of the restore: the files under the NTFS and exFAT mount points, whose partitions the format stage leaves empty"
+                } else if only_pools {
+                    "left out of the restore: the files of the pools --pools leaves untouched, and those under the NTFS and exFAT mount points, whose partitions the format stage leaves empty"
                 } else if only_reformat {
                     "left out of the restore (--reformat): btrfs subvolumes mounted elsewhere, seen again (aliases), and btrfs snapshots, which the new type can't hold as snapshots"
                 } else if alias_mps_any {
@@ -8100,7 +8176,12 @@ impl Builder<'_> {
                 } else {
                     ""
                 };
-                format!("{base}{below}; and {bko_why}")
+                let windows = if windows_left_out && !only_pools {
+                    "; the files under the NTFS and exFAT mount points, whose partitions the format stage leaves empty"
+                } else {
+                    ""
+                };
+                format!("{base}{below}{windows}; and {bko_why}")
             };
             pre.push(
                 Cmd::write_file(&file, globs.iter().map(|g| format!("{g}\n")).collect()).why(why),

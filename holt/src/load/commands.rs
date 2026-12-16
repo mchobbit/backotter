@@ -7526,6 +7526,13 @@ impl Builder<'_> {
                     .iter()
                     .map(|g| Cmd::note(format!("EasyOS: leave out {} too (its .session/tempwork restored empty: overlayfs's work directory)", g.trim_start_matches('!')))),
             );
+            // A filesystem mounted at two paths (load/unlisted.rs): its
+            // files restored at the one that holds them.
+            v.extend(
+                self.unlisted_globs
+                    .iter()
+                    .map(|g| Cmd::note(format!("leave out {} too (a filesystem mounted at two paths, its files restored at the other: the plan's notes say which)", g.trim_start_matches('!')))),
+            );
             return v;
         };
         // rustic-bko's empty profile (archprofile.rs), in every archiver
@@ -7749,9 +7756,9 @@ impl Builder<'_> {
             let why = if only_bko {
                 format!("left out of the restore: {bko_why}")
             } else {
-                let twice_why = "what a filesystem mounted at two paths has at its second (restored at its first)";
+                let twice_why = "what a filesystem mounted at two paths has at the one that doesn't hold its files (restored at the other)";
                 let base = if only_twice {
-                    "left out of the restore: what a filesystem mounted at two paths has at its second (restored at its first; the second stays an empty directory)"
+                    "left out of the restore: what a filesystem mounted at two paths has at the one that doesn't hold its files (restored at the other; this one stays an empty directory)"
                 } else if only_puppy && easyos_scratch {
                     "left out of the restore: what EasyOS's .session/tempwork has (overlayfs's work directory, which it wants empty at mount; the directory itself restored)"
                 } else if only_puppy {

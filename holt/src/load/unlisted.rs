@@ -19,18 +19,24 @@
 //! filesystem, a raw volume or partition, an ESP the partition stage
 //! writes byte for byte); ZFS datasets (mounted by name, `zfs mount` and
 //! `legacy_mounts`); the systems whose own module builds the tree
-//! (`fstab_tree`).  Where load makes the filesystem but can't put its
-//! files back on it (only a directory of it was mounted, a bind mount
-//! whose filesystem wasn't mounted whole; no btrfs subvolume known), the
-//! plan says so in a note.
+//! (`fstab_tree`).  Where load writes the device but can't put the files
+//! back on it (it makes no filesystem there: NTFS, exFAT, `--accept-empty`,
+//! a raw image; only a directory of it was mounted, a bind mount whose
+//! filesystem wasn't mounted whole; no btrfs subvolume known), the plan
+//! says so in a note: the files go into the filesystem below.
 //!
 //! A filesystem mounted whole at two paths is restored at the first only
 //! (an fstab one before any other, else the first by path): the second's
 //! contents are left out of the restore, as the btrfs aliases' are, and
-//! the restored system mounts it again where it wants it.  A btrfs
-//! subvolume reached at its own path through a mounted parent subvolume
-//! (`MicroOS`'s /etc) needs no mount of its own; one that isn't is added
-//! to the filesystem's shared-snapshot plan (`btrfs_plans`) as one of its
+//! the restored system mounts it again where it wants it.  An fstab line
+//! that mounts it elsewhere but wasn't mounted when backed up (noauto)
+//! holds none of its files: it is mounted at both, and that line's
+//! directory is left out.  A btrfs subvolume reached at its own path
+//! through a mounted parent subvolume (`MicroOS`'s /etc) needs no mount
+//! of its own; one reached at another path through one (a snapper
+//! snapshot) is restored there, as without the mount by hand, and stays
+//! a shared snapshot; one that isn't reached at all is added to the
+//! filesystem's shared-snapshot plan (`btrfs_plans`) as one of its
 //! mounts, so that format makes it and the aliases it shows are left out.
 
 use super::commands::{Builder, Cmd, safe_target_subpath};
@@ -114,6 +120,27 @@ fn shown_at(ms: &[shared::Mount], sv: &str) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// Where the filesystem U is mounted already, by WAY (a btrfs's) or
+/// MOUNTED (`mounted_identities`', and the mount stage's so far), and
+/// whether the backup holds its files there: one that does first.
+fn first_mount(
+    u: &Unlisted,
+    way: Option<&BtrfsWay>,
+    mounted: &[((String, String), String, bool)],
+) -> Option<(String, bool)> {
+    if let Some(BtrfsWay::Twice(at)) = way {
+        return Some((at.clone(), true));
+    }
+    let id = u.identity();
+    let at = |held: bool| {
+        mounted
+            .iter()
+            .find(|(i, _, h)| *i == id && *h == held)
+            .map(|(_, p, _)| (p.clone(), held))
+    };
+    at(true).or_else(|| at(false))
 }
 
 /// What becomes of a btrfs `Unlisted` (`btrfs_plans` decides, the mount
@@ -235,10 +262,16 @@ impl Builder<'_> {
             if ms.iter().any(|m| m.target == u.path) {
                 continue;
             }
-            if shown_at(ms, &sv).contains(&u.path) {
+            let shown = shown_at(ms, &sv);
+            if shown.contains(&u.path) {
                 out.push((u.path.clone(), BtrfsWay::Through));
             } else if let Some(m) = ms.iter().find(|m| m.subvol == sv) {
                 out.push((u.path.clone(), BtrfsWay::Twice(m.target.clone())));
+            } else if let Some(at) = shown.into_iter().next() {
+                // Reached at its own path through a mounted parent (a
+                // snapper snapshot under /.snapshots): restored there, as
+                // without the mount by hand (a shared snapshot stays one).
+                out.push((u.path.clone(), BtrfsWay::Twice(at)));
             } else {
                 ms.push(shared::Mount {
                     target: u.path.clone(),
@@ -264,10 +297,13 @@ impl Builder<'_> {
             if have.contains(&u.path) {
                 continue;
             }
+            let what = format!("the {} on {}", u.fstype, u.device);
             let Some((dev, ty)) = self.unlisted_made(u) else {
+                if let Some(n) = self.unlisted_unmade_note(u, &what) {
+                    self.notes.push(n);
+                }
                 continue;
             };
-            let what = format!("the {} on {}", u.fstype, u.device);
             let empty = |why: &str| {
                 format!(
                     "{what}, mounted at {} when backed up, is made again empty: {why}; what the backup has under {} goes into the filesystem below it",
@@ -312,16 +348,13 @@ impl Builder<'_> {
                 None
             };
             // A second mount of a filesystem mounted already.
-            let first = match &way {
-                Some(BtrfsWay::Twice(at)) => Some(at.clone()),
-                _ => mounted
-                    .iter()
-                    .find(|(id, _)| *id == u.identity())
-                    .map(|(_, p)| p.clone()),
-            };
-            if let Some(first) = first {
-                self.unlisted_twice(u, &what, &first, &all, &have);
-                continue;
+            match first_mount(u, way.as_ref(), &mounted) {
+                Some((first, true)) => {
+                    self.unlisted_twice(u, &what, &first, &all, &have);
+                    continue;
+                }
+                Some((other, false)) => self.unlisted_unheld(u, &what, &other),
+                None => {}
             }
             let opts = self.unlisted_options(u, &ty);
             let ro = if u.read_only() {
@@ -349,16 +382,34 @@ impl Builder<'_> {
                     u.device, u.from
                 )),
             ));
-            mounted.push((u.identity(), u.path.clone()));
+            mounted.push((u.identity(), u.path.clone(), true));
         }
         out
     }
 
-    /// The filesystems the plan mounts already at HAVE, by the backup
-    /// sources at those paths: (`Unlisted::identity`'s, path).
-    fn mounted_identities(&self, have: &[String]) -> Vec<((String, String), String)> {
-        self.layout
-            .arr(&["storage", "backup_sources"])
+    /// U, WHAT the filesystem it is, mounted by an fstab line at OTHER too,
+    /// where it wasn't mounted when backed up (noauto): the backup has its
+    /// files at U's path, and at OTHER only the directory of the
+    /// filesystem below, which isn't its root.  Mounted at both; OTHER's
+    /// directory left out of the restore, so that its metadata isn't put
+    /// on the filesystem's root.
+    fn unlisted_unheld(&mut self, u: &Unlisted, what: &str, other: &str) {
+        self.notes.push(format!(
+            "{what} is mounted at {other} by an fstab line, though it wasn't mounted there when backed up, and was mounted at {} by none: mounted at both for the restore, its files restored at {}; the backup's {other} (the directory of the filesystem below) is left out, so that it doesn't stand for the filesystem's root",
+            u.path, u.path
+        ));
+        self.unlisted_globs
+            .push(format!("!{}", glob_literal(other)));
+    }
+
+    /// The filesystems the plan mounts already at HAVE: (`Unlisted::identity`'s,
+    /// path, whether the backup holds its files there).  By the backup
+    /// sources at those paths (held), and by fstab's lines there that no
+    /// backup source shows mounted (noauto, not mounted when backed up:
+    /// not held), from the device they name; btrfs's are `btrfs_plans`'s.
+    fn mounted_identities(&self, have: &[String]) -> Vec<((String, String), String, bool)> {
+        let sources = self.layout.arr(&["storage", "backup_sources"]);
+        let mut out: Vec<((String, String), String, bool)> = sources
             .iter()
             .filter(|b| b.get("from").is_some_and(|f| !f.is_null()))
             .filter_map(|b| {
@@ -369,9 +420,23 @@ impl Builder<'_> {
                     .flatten()
                     .map(|v| v.trim_matches('/').to_string())
                     .unwrap_or_default();
-                have.contains(&path).then_some(((dev, sv), path))
+                have.contains(&path).then_some(((dev, sv), path, true))
             })
-            .collect()
+            .collect();
+        for e in self.layout.arr(&["storage", "fstab"]) {
+            let (Some(file), Some(dev)) = (s(e, "file"), s(e, "resolves_to")) else {
+                continue;
+            };
+            let file = trim(&file);
+            if !have.contains(&file)
+                || matches!(s(e, "type").as_deref(), Some("btrfs" | "swap" | "zfs"))
+                || out.iter().any(|(_, p, _)| *p == file)
+            {
+                continue;
+            }
+            out.push(((dev, String::new()), file, false));
+        }
+        out
     }
 
     /// U's device here and the type the format stage makes on it, when
@@ -391,6 +456,44 @@ impl Builder<'_> {
             .find(|(d, ty, _)| *d == dev && ty != "swap")
             .map(|(_, ty, _)| ty.clone())?;
         Some((dev, ty))
+    }
+
+    /// What the plan says of U, WHAT the filesystem it is, when the format
+    /// stage makes no filesystem on its device (`unlisted_made`), on a
+    /// device load does write: the backup's files under its path go into
+    /// the filesystem below.  None for a device load doesn't write (the
+    /// backup drive, a disk left alone), which keeps its files.
+    fn unlisted_unmade_note(&self, u: &Unlisted, what: &str) -> Option<String> {
+        self.names.dev(&u.device)?;
+        let below = format!(
+            "what the backup has under {} goes into the filesystem below it",
+            u.path
+        );
+        let not_mounted = |why: &str| {
+            format!(
+                "{what}, mounted at {} when backed up, isn't mounted for the restore: {why}; {below} as well",
+                u.from
+            )
+        };
+        let empty = |why: &str| {
+            format!(
+                "{what}, mounted at {} when backed up, is made again empty: {why}; {below}",
+                u.from
+            )
+        };
+        Some(if self.unmade.contains(&u.device) {
+            empty("nothing load recognised was on it (--accept-empty)")
+        } else if self.is_raw_volume(&u.device) || self.is_raw_partition(&u.device) {
+            not_mounted("it is written from its image by the restore stage")
+        } else if self
+            .layout
+            .device(&u.device)
+            .is_some_and(|v| v.get("esp_image").is_some())
+        {
+            not_mounted("it is written as the source's with the partition table")
+        } else {
+            empty(&format!("load makes no {} there", u.fstype))
+        })
     }
 
     /// U, WHAT the filesystem it is, mounted at FIRST already: left out of
@@ -424,12 +527,17 @@ impl Builder<'_> {
         }
     }
 
-    /// The options of the mount stage's mount of U, made as TY: what
-    /// decides how the files the restore writes are stored, from the
-    /// source's mount when it was of TY: a btrfs's subvolume and
-    /// compression (else `compress-force=zstd` where `btrfs_forces_zstd`
-    /// says so), a FAT's short names and character sets (`fat_time` adds
-    /// its time zone).  Never `ro`.
+    /// The options of the mount stage's mount of U, made as TY: those of
+    /// the source's mount (when it was of TY) that decide how the files
+    /// the restore writes are stored, or that the mount needs, never `ro`.
+    /// A btrfs: its subvolume, compression (else `compress-force=zstd`
+    /// where `btrfs_forces_zstd` says so), nodatacow and nodatasum.  A FAT:
+    /// its short names and character sets, and the owner and masks that
+    /// the restore's chown and chmod must match (vfat refuses a chown to
+    /// another owner than the mount's, and a mode its masks don't show,
+    /// unless `quiet`); `fat_time` adds its time zone.  An XFS: nouuid (a
+    /// clone of another mounted beside it), and logdev= of the external
+    /// log the format stage made it with.  An f2fs: its compression.
     fn unlisted_options(&self, u: &Unlisted, ty: &str) -> String {
         let same = u.fstype == ty;
         let src: Vec<&str> = if same {
@@ -438,6 +546,13 @@ impl Builder<'_> {
             Vec::new()
         };
         let mut o: Vec<String> = Vec::new();
+        let keep = |o: &mut Vec<String>, f: &dyn Fn(&str) -> bool| {
+            for x in &src {
+                if f(x) && !o.iter().any(|y| y == x) {
+                    o.push((*x).to_string());
+                }
+            }
+        };
         match ty {
             "btrfs" => {
                 match u.subvol.as_deref() {
@@ -462,19 +577,34 @@ impl Builder<'_> {
                 {
                     o.push("compress-force=zstd".into());
                 }
+                keep(&mut o, &|x| matches!(x, "nodatacow" | "nodatasum"));
             }
-            "vfat" | "msdos" => {
-                for x in &src {
-                    let keep = x.starts_with("shortname=")
-                        || x.starts_with("iocharset=")
-                        || x.starts_with("codepage=")
-                        || *x == "utf8"
-                        || x.starts_with("utf8=");
-                    if keep && !o.iter().any(|y| y == x) {
-                        o.push((*x).to_string());
-                    }
+            "vfat" | "msdos" => keep(&mut o, &|x| {
+                [
+                    "shortname=",
+                    "iocharset=",
+                    "codepage=",
+                    "utf8=",
+                    "uid=",
+                    "gid=",
+                    "umask=",
+                    "fmask=",
+                    "dmask=",
+                    "allow_utime=",
+                ]
+                .iter()
+                .any(|p| x.starts_with(p))
+                    || matches!(x, "utf8" | "quiet" | "showexec")
+            }),
+            "xfs" => {
+                keep(&mut o, &|x| x == "nouuid");
+                if let Some(l) = self.unlisted_xfs_log(u) {
+                    o.push(format!("logdev={l}"));
                 }
             }
+            "f2fs" => keep(&mut o, &|x| {
+                x.starts_with("compress_") || x.starts_with("nocompress_extension=")
+            }),
             _ => {}
         }
         if o.is_empty() {
@@ -482,6 +612,23 @@ impl Builder<'_> {
         } else {
             o.join(",")
         }
+    }
+
+    /// The external log the format stage makes U's XFS with, here
+    /// (`storage.xfs_external_logs`, as `mkfs_xfs` is given it).
+    fn unlisted_xfs_log(&self, u: &Unlisted) -> Option<String> {
+        let uuid = self
+            .layout
+            .device(&u.device)
+            .and_then(|d| d.get("content"))
+            .and_then(|c| s(c, "uuid"))?;
+        let ld = self
+            .layout
+            .arr(&["storage", "xfs_external_logs"])
+            .iter()
+            .find(|l| s(l, "filesystem_uuid").as_deref() == Some(uuid.as_str()))
+            .and_then(|l| s(l, "log_device"))?;
+        self.names.dev(&ld)
     }
 }
 

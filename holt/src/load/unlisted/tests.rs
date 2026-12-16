@@ -340,7 +340,7 @@ fn mounted_twice_is_restored_once() {
     assert!(r.contains("!/efi/**\n"), "{r}");
     assert!(r.contains("--glob-file /run/bko-holt/restore.globs"), "{r}");
     assert!(
-        r.contains("# left out of the restore: what a filesystem mounted at two paths has at its second (restored at its first; the second stays an empty directory); and the backup tool's own files"),
+        r.contains("# left out of the restore: what a filesystem mounted at two paths has at the one that doesn't hold its files (restored at the other; this one stays an empty directory); and the backup tool's own files"),
         "{r}"
     );
     assert!(
@@ -380,7 +380,7 @@ fn mounted_twice_is_restored_once() {
 }
 
 /// A FAT mounted by hand: the options of its source mount that decide the
-/// names it writes, and `fat_time`'s zone.
+/// names it writes and the modes it shows, and `fat_time`'s zone.
 #[test]
 fn a_fat_keeps_its_name_options() {
     let mut v = neon();
@@ -399,7 +399,7 @@ fn a_fat_keeps_its_name_options() {
     );
     let b = neon_plan(&v);
     assert!(
-        mounts(&b).contains(&"mount -t vfat -o codepage=437,iocharset=iso8859-1,shortname=mixed,tz=UTC /dev/nvme0n1p4 /mnt/bko-target/efi2".to_string()),
+        mounts(&b).contains(&"mount -t vfat -o fmask=0022,dmask=0022,codepage=437,iocharset=iso8859-1,shortname=mixed,tz=UTC /dev/nvme0n1p4 /mnt/bko-target/efi2".to_string()),
         "{:?}",
         mounts(&b)
     );
@@ -554,5 +554,251 @@ fn an_lv_by_hand() {
             && last.ends_with(" /mnt/bko-target/var/lib/x")
             && last.contains("swap"),
         "{ms:?}"
+    );
+}
+
+/// neon's p4 (`with_p4`) holding CONTENT instead of an ext4.
+fn p4_holds(v: &mut Value, content: &str) {
+    with_p4(v);
+    arr(v, &["storage", "disks", "0", "partitions"])[3].put("content", parse(content).unwrap());
+}
+
+/// A FAT udisks mounted (uid=, gid=, masks, showexec): the mount stage's
+/// mount has them too, since vfat refuses the restore's chown to another
+/// owner than the mount's, and a chmod to a mode its masks don't show
+/// (EPERM, which fails the strict restore).
+#[test]
+fn a_fat_by_udisks_keeps_its_owner_and_masks() {
+    let mut v = neon();
+    let c = arr(&mut v, &["storage", "disks", "0", "partitions"])[0]
+        .get("content")
+        .unwrap()
+        .clone();
+    with_p4(&mut v);
+    let mut c = c;
+    c.put("uuid", "2AFB-E886");
+    arr(&mut v, &["storage", "disks", "0", "partitions"])[3].put("content", c);
+    mounted(
+        &mut v,
+        "/media/m/DATA",
+        "nvme0n1p4",
+        "vfat",
+        "/",
+        "rw,nosuid,nodev,relatime,uid=1000,gid=1000,fmask=0177,dmask=0077,allow_utime=0022,codepage=437,iocharset=iso8859-1,shortname=mixed,showexec,utf8,flush,errors=remount-ro",
+    );
+    let b = neon_plan(&v);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(
+        mounts(&b).contains(&"mount -t vfat -o uid=1000,gid=1000,fmask=0177,dmask=0077,allow_utime=0022,codepage=437,iocharset=iso8859-1,shortname=mixed,showexec,utf8,tz=UTC /dev/nvme0n1p4 /mnt/bko-target/media/m/DATA".to_string()),
+        "{:?}",
+        mounts(&b)
+    );
+}
+
+/// A filesystem load makes none of (NTFS), on a partition it writes:
+/// not mounted, and the plan says where its files go.
+#[test]
+fn ntfs_by_hand_is_said() {
+    let mut v = neon();
+    p4_holds(
+        &mut v,
+        r#"{"type": "ntfs", "usage": "filesystem", "uuid": "0123456789ABCDEF", "label": "Win"}"#,
+    );
+    mounted(&mut v, "/mnt/win", "nvme0n1p4", "ntfs3", "/", "rw,relatime");
+    let b = neon_plan(&v);
+    assert!(
+        !mounts(&b).iter().any(|m| m.contains("/mnt/win")),
+        "{:?}",
+        mounts(&b)
+    );
+    assert!(
+        b.notes.iter().any(|n| n
+            == "the ntfs3 on nvme0n1p4, mounted at /mnt/win when backed up, is made again empty: load makes no ntfs3 there; what the backup has under /mnt/win goes into the filesystem below it"),
+        "{:?}",
+        b.notes
+    );
+}
+
+/// XFS: a clone mounted nouuid beside its original keeps nouuid (XFS
+/// refuses a second filesystem of one UUID without it); one made with an
+/// external log is mounted with logdev= of the log the format stage made
+/// it with.
+#[test]
+fn xfs_keeps_nouuid_and_its_log() {
+    let xfs = r#"{"type": "xfs", "usage": "filesystem", "uuid": "bc000000-0000-4000-8000-000000000001", "label": null,
+                 "block_size": 4096, "blocks": 262144, "size_bytes": 1073741824, "ag_blocks": 65536, "ag_count": 4,
+                 "log_blocks": 2560, "free_blocks": 200000, "features": ["crc", "finobt"]}"#;
+    let mut v = neon();
+    arr(&mut v, &["storage", "disks", "0", "partitions"])[2].put("content", parse(xfs).unwrap());
+    p4_holds(&mut v, xfs);
+    for m in arr(&mut v, &["storage", "mounts"]) {
+        if m.get_str("target") == Some("/mnt/debian") {
+            m.put("fstype", "xfs");
+            m.put("super_options", "ro,attr2,inode64,logbufs=8,noquota");
+        }
+    }
+    for b in arr(&mut v, &["storage", "backup_sources"]) {
+        if b.get_str("path") == Some("/mnt/debian") {
+            b.put("fstype", "xfs");
+        }
+    }
+    mounted(
+        &mut v,
+        "/mnt/clone",
+        "nvme0n1p4",
+        "xfs",
+        "/",
+        "rw,relatime,nouuid,attr2,inode64,noquota",
+    );
+    let b = neon_plan(&v);
+    let ms = mounts(&b);
+    assert!(
+        ms.contains(
+            &"mount -t xfs -o defaults /dev/nvme0n1p3 /mnt/bko-target/mnt/debian".to_string()
+        ),
+        "{ms:?}"
+    );
+    assert!(
+        ms.contains(&"mount -t xfs -o nouuid /dev/nvme0n1p4 /mnt/bko-target/mnt/clone".to_string()),
+        "{ms:?}"
+    );
+    // p3's XFS with its log on p4.
+    let mut v = neon();
+    arr(&mut v, &["storage", "disks", "0", "partitions"])[2].put("content", parse(xfs).unwrap());
+    p4_holds(&mut v, r#"{"type": "xfs_external_log", "usage": "other"}"#);
+    for m in arr(&mut v, &["storage", "mounts"]) {
+        if m.get_str("target") == Some("/mnt/debian") {
+            m.put("fstype", "xfs");
+            m.put(
+                "super_options",
+                "ro,attr2,inode64,logdev=/dev/nvme0n1p4,noquota",
+            );
+        }
+    }
+    for b in arr(&mut v, &["storage", "backup_sources"]) {
+        if b.get_str("path") == Some("/mnt/debian") {
+            b.put("fstype", "xfs");
+        }
+    }
+    add(
+        &mut v,
+        &["storage", "xfs_external_logs"],
+        r#"{"filesystem_uuid": "bc000000-0000-4000-8000-000000000001", "log_device": "nvme0n1p4"}"#,
+    );
+    let b = neon_plan(&v);
+    assert!(
+        text(b.stage(Stage::Format)).contains("logdev=/dev/nvme0n1p4"),
+        "{}",
+        text(b.stage(Stage::Format))
+    );
+    assert!(
+        mounts(&b).contains(
+            &"mount -t xfs -o logdev=/dev/nvme0n1p4 /dev/nvme0n1p3 /mnt/bko-target/mnt/debian"
+                .to_string()
+        ),
+        "{:?}",
+        mounts(&b)
+    );
+}
+
+/// An fstab line (noauto) mounts p3 at /srv/zz, where it wasn't mounted
+/// when backed up; it was mounted by hand at /mnt/debian, where the backup
+/// has its files.  Mounted at both, its files restored at /mnt/debian; the
+/// backup's /srv/zz (the root's directory) is left out, so that its
+/// metadata doesn't land on p3's root.
+#[test]
+fn an_fstab_line_not_mounted_when_backed_up() {
+    let mut v = neon();
+    add(
+        &mut v,
+        &["storage", "fstab"],
+        r#"{"spec": "UUID=7c963e60-a9e9-4688-9250-23110ccd5571", "file": "/srv/zz", "type": "ext4", "options": "noauto", "freq": 0, "passno": 0, "resolves_to": "nvme0n1p3"}"#,
+    );
+    let b = neon_plan(&v);
+    let ms = mounts(&b);
+    assert!(
+        ms.contains(
+            &"mount -t ext4 -o defaults /dev/nvme0n1p3 /mnt/bko-target/mnt/debian".to_string()
+        ) && ms.contains(
+            &"mount -t ext4 -o defaults /dev/nvme0n1p3 /mnt/bko-target/srv/zz".to_string()
+        ),
+        "{ms:?}"
+    );
+    let r = text(b.stage(Stage::Restore));
+    assert!(r.contains("!/srv/zz\n"), "{r}");
+    assert!(!r.contains("!/mnt/debian"), "{r}");
+    assert!(
+        b.notes.iter().any(|n| n.starts_with(
+            "the ext4 on nvme0n1p3 is mounted at /srv/zz by an fstab line, though it wasn't mounted there when backed up"
+        )),
+        "{:?}",
+        b.notes
+    );
+}
+
+/// Without --repo, the note on restoring by hand names the second mount
+/// point to leave out.
+#[test]
+fn by_hand_leaves_out_the_second_mount() {
+    let mut v = neon();
+    mounted(&mut v, "/srv/debian", "nvme0n1p3", "ext4", "/", "ro");
+    let l = Layout::from_json(v).unwrap();
+    let crate::load::Parsed::Run(o) = crate::load::parse_args(&["l.json".to_string()]).unwrap()
+    else {
+        unreachable!()
+    };
+    let m = Mapping {
+        pairs: vec![("nvme0n1".into(), "nvme0n1".into())],
+        ..Mapping::default()
+    };
+    let b = build(&l, &o, &m);
+    let r = text(b.stage(Stage::Restore));
+    assert!(r.contains("leave out /srv/debian/** too"), "{r}");
+}
+
+/// A snapper snapshot (read-only, of @rootfs) mounted by hand at
+/// /mnt/snap: reached at its own path through / already, so restored
+/// there as without the mount (a shared snapshot of @rootfs still), and
+/// /mnt/snap left out of the restore.
+#[test]
+fn a_snapshot_by_hand_stays_a_shared_snapshot() {
+    let snap = "@rootfs/.snapshots/1/snapshot";
+    let with_ids = |mut v: Value| {
+        for sv in arr(&mut v, &["storage", "btrfs", "0", "subvolumes"]) {
+            match sv.get_str("path") {
+                Some("<FS_TREE>/@rootfs") => {
+                    sv.put("uuid", "11111111-0000-4000-8000-000000000001");
+                }
+                Some(p) if p.ends_with("/snapshot") => {
+                    sv.put("readonly", true);
+                    sv.put("parent_uuid", "11111111-0000-4000-8000-000000000001");
+                    sv.put("uuid", "11111111-0000-4000-8000-000000000002");
+                }
+                _ => {}
+            }
+        }
+        v
+    };
+    let subs = ["@rootfs/.snapshots", snap];
+    let old = vda_plan(&with_ids(luks_btrfs(&subs, &[])));
+    let b = vda_plan(&with_ids(luks_btrfs(&subs, &[("/mnt/snap", snap)])));
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert_eq!(text(b.stage(Stage::Format)), text(old.stage(Stage::Format)));
+    assert_eq!(mounts(&b), mounts(&old));
+    let r = text(b.stage(Stage::Restore));
+    assert!(r.contains("!/mnt/snap/**\n"), "{r}");
+    let snapshot = "btrfs subvolume snapshot /run/bko-holt/btrfs/b7b7b7b7-0000-4000-8000-000000000003/@rootfs \"$d\"";
+    assert!(
+        text(old.stage(Stage::Restore)).contains(snapshot),
+        "{}",
+        text(old.stage(Stage::Restore))
+    );
+    assert!(r.contains(snapshot), "{r}");
+    assert!(
+        b.notes.iter().any(|n| n.starts_with(
+            "the btrfs on dm-1 was mounted at /.snapshots/1/snapshot and at /mnt/snap when backed up"
+        )),
+        "{:?}",
+        b.notes
     );
 }

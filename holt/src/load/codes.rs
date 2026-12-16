@@ -263,6 +263,7 @@ pub const REFORMAT_REASONS: &[&str] = &[
     "not_linux",
     "own_tools",
     "grub_reads",
+    "refind_reads",
     "not_convertible",
     "same_type",
     "multi_device",

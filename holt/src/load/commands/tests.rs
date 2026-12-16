@@ -9262,6 +9262,126 @@ fn audit_rewrite3_refinds_boot_is_not_reformatted() {
     );
 }
 
+/// rEFInd and --reformat (audit rewrite-3): a type it has a driver for on
+/// the ESP is let through; a filesystem it doesn't read the kernels from
+/// isn't its business; with no ESP inventory, or no driver for the old type
+/// either, a note says what to check, rather than a refusal.
+#[test]
+fn refind_reformats_with_a_driver_or_a_note() {
+    let j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/pikaos4/src.json"
+    ))
+    .unwrap();
+    let v = crate::json::parse(&j).unwrap();
+    let work = |v: &Value, mount: &str, to: &str| {
+        crate::load::reformat::work_out(v, &[(mount.into(), to.into())])
+    };
+    let refind_refused = |r: &crate::load::reformat::Reformat| {
+        r.problems
+            .iter()
+            .any(|p| p.fields.iter().any(|(k, x)| k == "reason" && x.as_str() == Some("refind_reads")))
+    };
+    let said = |r: &crate::load::reformat::Reformat| {
+        r.notes
+            .iter()
+            .map(|n| n.text.clone())
+            .filter(|t| t.contains("rEFInd"))
+            .collect::<Vec<_>>()
+    };
+    // As dumped: xfs and btrfs refused, by the ext4 driver alone.
+    for to in ["xfs", "btrfs"] {
+        let r = work(&v, "/boot", to);
+        assert!(refind_refused(&r), "/boot={to}: {:?}", r.problems);
+        assert!(r.changes.is_empty());
+    }
+    // / is XFS, and rEFInd reads the kernels from /boot: / isn't its.
+    let r = work(&v, "/", "ext4");
+    assert!(!refind_refused(&r) && said(&r).is_empty(), "{:?} {:?}", r.problems, r.notes);
+    // A btrfs driver on the ESP (EFI/refind/drivers_x64/btrfs_x64.efi):
+    // /boot=btrfs goes; xfs still doesn't.
+    let with_btrfs = crate::json::parse(&j.replace(
+        r#""path": "EFI/refind/drivers_x64/ext4_x64.efi""#,
+        r#""path": "EFI/refind/drivers_x64/ext4_x64.efi"}, {"path": "EFI/refind/drivers_x64/btrfs_x64.efi""#,
+    ))
+    .unwrap();
+    let r = work(&with_btrfs, "/boot", "btrfs");
+    assert!(!refind_refused(&r) && r.changes.len() == 1, "{:?}", r.problems);
+    assert!(refind_refused(&work(&with_btrfs, "/boot", "xfs")));
+    // No inventory of the ESP: a note, not a refusal.
+    let mut bare = v.clone();
+    for e in bare
+        .at_mut(&["boot", "esps"])
+        .and_then(Value::as_array_mut)
+        .unwrap()
+    {
+        if let Value::Obj(o) = e {
+            o.retain(|(k, _)| k != "contents");
+        }
+    }
+    let r = work(&bare, "/boot", "xfs");
+    assert!(!refind_refused(&r), "{:?}", r.problems);
+    assert!(
+        said(&r).iter().any(|t| t.contains("doesn't list the ESP's files")),
+        "{:?}",
+        r.notes
+    );
+    // Kernels on the ESP too (a hook's copies): rEFInd may boot those; a note.
+    let esp_kernel = crate::json::parse(&j.replace(
+        r#""path": "EFI/refind/drivers_x64/ext4_x64.efi""#,
+        r#""path": "EFI/refind/drivers_x64/ext4_x64.efi"}, {"path": "EFI/pika/vmlinuz-6.19""#,
+    ))
+    .unwrap();
+    let r = work(&esp_kernel, "/boot", "xfs");
+    assert!(!refind_refused(&r), "{:?}", r.problems);
+    assert!(
+        said(&r).iter().any(|t| t.contains("the ESP holds kernels of its own")),
+        "{:?}",
+        r.notes
+    );
+    // No driver for ext4 either: rEFInd reads it some other way; a note.
+    let no_driver = crate::json::parse(&j.replace("ext4_x64.efi", "hfs_x64.efi")).unwrap();
+    let r = work(&no_driver, "/boot", "xfs");
+    assert!(!refind_refused(&r), "{:?}", r.problems);
+    assert!(
+        said(&r).iter().any(|t| t.contains("the ESP has no ext4 driver and no xfs driver")),
+        "{:?}",
+        r.notes
+    );
+}
+
+/// The hibernation note is for a swap file with resume_offset= only: a
+/// swap file without it (neon24's /swapfile) says nothing (audit rewrite-5).
+#[test]
+fn no_hibernation_note_without_resume_offset() {
+    let j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/neon24/src.json"
+    ))
+    .unwrap();
+    assert!(j.contains(r#""file": "/swapfile""#));
+    let b = built_from(&j, &["--repo", "/r", "--snapshot", "latest:/mnt/src"]);
+    assert!(
+        !b.notes.iter().any(|n| n.contains("resume_offset")),
+        "{:?}",
+        b.notes
+    );
+    let omarchy = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/omarchy/src.json"
+    ))
+    .unwrap();
+    let b = built_from(&omarchy, &["--repo", "/r", "--snapshot", "latest:/mnt/src"]);
+    assert!(
+        b.notes.iter().any(|n| n.starts_with(
+            "hibernation: the source hibernates into its swap file (/swap/swapfile; resume_offset=1625636 on its kernel command line)"
+        ) && n.contains("btrfs inspect-internal map-swapfile -r /swap/swapfile")),
+        "{:?}",
+        b.notes
+    );
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+}
+
 /// Audit rewrite-5: the restore writes the swap file anew, so it is at
 /// another offset, and the restored command line's `resume_offset`= (omarchy
 /// hibernates into /swap/swapfile) points at the old one.  Load must write

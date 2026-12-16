@@ -166,8 +166,16 @@
       "mount": "/boot",
       "type": "ext4",
       "to": {
-        "xfs": null,
-        "btrfs": null
+        "xfs": {
+          "code": "reformat_refused",
+          "reason": "refind_reads",
+          "text": "--reformat /boot=xfs: rEFInd reads the kernels from it with the ESP's ext4 driver, and the ESP has no xfs driver (rEFInd has none for XFS), so it wouldn't find them"
+        },
+        "btrfs": {
+          "code": "reformat_refused",
+          "reason": "refind_reads",
+          "text": "--reformat /boot=btrfs: rEFInd reads the kernels from it with the ESP's ext4 driver, and the ESP has no btrfs driver, so it wouldn't find them"
+        }
       }
     }
   ],

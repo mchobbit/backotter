@@ -773,6 +773,9 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     b.thin_problems();
     b.rawpart_problems();
     b.dmcrypt_problems();
+    if b.fam.is_none() {
+        b.resume_offset_note();
+    }
     // --reformat's findings (reformat.rs), carried in the edited layout
     // with their codes.
     for p in layout
@@ -10588,6 +10591,40 @@ impl Builder<'_> {
             s(e, "type").as_deref() == Some("swap")
                 && s(e, "spec").is_some_and(|sp| !sp.starts_with('/') || sp.starts_with("/dev/"))
         })
+    }
+
+    /// A source that hibernates into a swap file (`resume_offset`= on its
+    /// kernel command line, a swap file in `storage.swaps`): the restore
+    /// writes the file anew, at another physical offset, and the command
+    /// line comes back as it was, so the restored system refuses to
+    /// hibernate (systemd finds no swap at that offset; the kernel neither)
+    /// until it is set to the new one.  Said, not rewritten (audit
+    /// rewrite-5): nothing is lost, hibernation just stops working.
+    fn resume_offset_note(&mut self) {
+        let Some(off) = self
+            .layout
+            .v
+            .at(&["boot", "cmdline", "storage", "resume_offset"])
+            .filter(|x| !x.is_null())
+            .map(|x| x.as_str().map_or_else(|| x.compact(), str::to_string))
+        else {
+            return;
+        };
+        let files: Vec<String> = self
+            .layout
+            .arr(&["storage", "swaps"])
+            .iter()
+            .filter(|sw| s(sw, "type").as_deref() == Some("file"))
+            .filter_map(|sw| s(sw, "file"))
+            .collect();
+        if files.is_empty() {
+            return;
+        }
+        let f = &files[0];
+        self.notes.push(format!(
+            "hibernation: the source hibernates into its swap file ({}; resume_offset={off} on its kernel command line), which the restore writes anew at another offset, so the restored system won't hibernate until resume_offset= is set to the new one: `btrfs inspect-internal map-swapfile -r {f}` on btrfs, or the first physical_offset `filefrag -v {f}` gives on ext4 or XFS, then in the boot loader's command line (and the initramfs's own resume configuration, if it has one)",
+            files.join(", ")
+        ));
     }
 
     /// What Gentoo's support leaves out, said at plan time rather than at

@@ -3564,6 +3564,17 @@ def reformat_expect(src, dst, reforms):
             ss["fstab"] = [e for e in ss["fstab"] if not (e.get("resolves_to") == dev and e.get("file") in folded)]
             entry.update(type=to, options=generic_options(entry.get("options")),
                          passno=(1 if mount == "/" else 2) if to == "ext4" else 0)
+            # A label cut to the new type's limit (reformat.rs new_label):
+            # rewrite.rs names the filesystem by its UUID where the spec
+            # named the old label (audit rewrite-2).
+            old_label = (holder or {}).get("content", {}).get("label")
+            limit = {"xfs": 12, "ext4": 16}.get(to)
+            spec = entry.get("spec") or ""
+            if isinstance(old_label, str) and limit and len(old_label.encode()) > limit and (
+                    spec in (f"LABEL={old_label}", f'LABEL="{old_label}"')
+                    or spec.startswith("/dev/disk/by-label/")):
+                entry["spec"] = f"UUID={uuid}"
+                notes.append(f"--reformat {mount}={to}: fstab names it by UUID={uuid}, its label {old_label!r} cut to {to}'s limit")
         # Slackware's mkinitrd (load's mkinitrd_replay, 8ff49dc): a reformat
         # of / remakes the initrd by the source's command with -f the new
         # type (added when it had none) and the old type's module in -m the

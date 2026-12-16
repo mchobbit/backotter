@@ -7,6 +7,7 @@ here boots anything:
     python3 -m unittest discover -s testvm/backshot2/tests
 """
 
+import hashlib
 import json
 import os
 import shutil
@@ -528,6 +529,57 @@ class TestReuseGlue(PrepFixture):
         r, R = self.run_hooks("bs2_source_reuse || echo BOOT")
         self.assertEqual(r.stdout.splitlines()[-1], "BOOT")
         self.assertIn("a boot of its own, not the prepared one (the preparation has no dumps/src.json)", r.stdout)
+
+
+class TestLuksHeaders(TestReuseGlue):
+    """The LUKS2 headers a preparation's dump kept (deepin25's: dump --keep-luks-header):
+    kept in PREP/luks-headers (bs2-host prepare_with_ht1), checked against the dump
+    (reuse.luks_headers_missing, so an older preparation is made anew), and put beside
+    the case's layout by bs2_source_reuse, where load looks for them.  bs2a-20261216-0535:
+    the preparation dropped them with its share, and its tier 1 and tier 2 cases' load
+    refused ("the LUKS2 header the dump kept: /mnt/share/luks2-header-...: No such file")."""
+
+    HEAD = b"LUKS\xba\xbe header"
+
+    def keep(self, name="luks2-header-u1.img", body=None, sha=None):
+        with open(f"{self.k}/dumps/src.json", "w") as f:
+            json.dump({"storage": {"luks_headers": [{"device": "nvme0n1p3", "file": name, "sha256": sha or
+                                                     hashlib.sha256(self.HEAD).hexdigest()}]}}, f)
+        if body is not None:
+            os.makedirs(f"{self.k}/luks-headers", exist_ok=True)
+            with open(f"{self.k}/luks-headers/{name}", "wb") as f:
+                f.write(body)
+
+    def test_beside_the_layout(self):
+        self.keep(body=self.HEAD)
+        self.assertEqual(RU.luks_headers_missing(self.k), [])
+        os.makedirs(f"{self.t}/R/share", exist_ok=True)
+        open(f"{self.t}/R/share/luks2-header-old.img", "w").close()
+        r, R = self.run_hooks("bs2_source_reuse && echo REUSED")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("REUSED", r.stdout.splitlines())
+        self.assertIn("PASS the source's kept LUKS2 headers copied beside the layout, from its preparation: "
+                      "luks2-header-u1.img", r.stdout)
+        self.assertEqual(sorted(x for x in os.listdir(f"{R}/share") if x.startswith("luks2-header-")), ["luks2-header-u1.img"])
+        with open(f"{R}/share/luks2-header-u1.img", "rb") as f:
+            self.assertEqual(f.read(), self.HEAD)
+
+    def test_none_kept_none_copied(self):
+        r, R = self.run_hooks("bs2_source_reuse && echo REUSED")
+        self.assertIn("REUSED", r.stdout.splitlines())
+        self.assertNotIn("LUKS2", r.stdout)
+
+    def test_a_preparation_without_them_is_stale(self):
+        self.keep()
+        self.assertEqual(RU.luks_headers_missing(self.k),
+                         ["the preparation has no luks-headers/luks2-header-u1.img (the LUKS2 header its dump kept)"])
+        r, R = self.run_hooks("bs2_source_reuse || echo BOOT")
+        self.assertEqual(r.stdout.splitlines()[-1], "BOOT")
+        self.assertIn("the preparation has no luks-headers/luks2-header-u1.img", r.stdout)
+        self.keep(body=b"another")
+        self.assertIn("isn't the LUKS2 header its dump kept", RU.luks_headers_missing(self.k)[0])
+        self.keep(name="../x.img")
+        self.assertIn("no file name", RU.luks_headers_missing(self.k)[0])
 
 
 class TestReuseGlueOldPrep(TestReuseGlue):

@@ -346,6 +346,16 @@ def prepare_with_ht1(src, port, d, gen):
     os.makedirs(f"{k}/backup")
     for x in ("repo", "repo-password"):
         os.replace(f"{k}/share/{x}", f"{k}/backup/{x}")
+    # The LUKS2 headers its dump kept (deepin's: ht1.sh put them beside the layout): each
+    # case's load reads them from its share, where ht1-bs2.sh's bs2_source_reuse puts them.
+    heads = sorted(glob.glob(f"{k}/share/luks2-header-*.img"))
+    if heads:
+        os.makedirs(f"{k}/{RU.LUKS_HEADERS}")
+        for h in heads:
+            os.replace(h, f"{k}/{RU.LUKS_HEADERS}/{os.path.basename(h)}")
+    miss = RU.luks_headers_missing(k)
+    if miss:
+        die(f"preparing {src}: {'; '.join(miss[:2])} (see {k})", 1)
     for x in ("share", "tmp", ".ht"):
         shutil.rmtree(f"{k}/{x}", ignore_errors=True)
     if os.path.exists(f"{k}/rustic-bko"):

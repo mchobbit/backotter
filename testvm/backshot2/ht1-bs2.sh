@@ -139,6 +139,14 @@ bs2_source_reuse() {
     done
     cp "$BS2_PREP_DIR/dumps/src.json" "$R/dumps/src.json" ||
         { say "note: source: a boot of its own (no dump in $BS2_PREP_DIR)"; BS2_PREP_DIR="" BS2_PREP_SNAP=""; return 1; }
+    # The LUKS2 headers its dump kept (deepin's; ht1.sh's phase_source copies a booted
+    # source's), kept with the preparation: beside the layout, where load looks for them.
+    rm -f "$S"/luks2-header-*.img
+    if compgen -G "$BS2_PREP_DIR/luks-headers/luks2-header-*.img" >/dev/null; then
+        cp "$BS2_PREP_DIR"/luks-headers/luks2-header-*.img "$S/" ||
+            { say "note: source: a boot of its own (its kept LUKS2 headers not copied from $BS2_PREP_DIR)"; BS2_PREP_DIR="" BS2_PREP_SNAP=""; return 1; }
+        ok "the source's kept LUKS2 headers copied beside the layout, from its preparation: $(cd "$S" && echo luks2-header-*.img)"
+    fi
     # Its records, as its own boot would have left them (ostree's too, when it has them).
     rm -f "$R/logs/source-ostree"*.txt "$R/logs/source-rollback-bootstate.txt"
     for f in "$BS2_PREP_DIR"/logs/source-*; do [[ ! -f $f ]] || cp "$f" "$R/logs/"; done

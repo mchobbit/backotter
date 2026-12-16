@@ -1,0 +1,906 @@
+//! `/var/lib/backotter/config.json`: what setup recorded and every run
+//! follows (docs/design/bko-backup.md: Setup, Hooks, Targets, open
+//! questions 5 and 17).  Read strictly: an unknown key, a wrong type or a
+//! value out of range is bad config (exit 2), named, never guessed at.
+//!
+//! ```json
+//! {"format": "bko-backup-config", "schema": 1,
+//!  "target": {"kind": "local", "uuid": "..."}
+//!          | {"kind": "rest", "url": "rest:https://[USER@]HOST[:PORT]/PATH"},
+//!  "repository_id": "<64 hex>",
+//!  "disks": ["<serial>", ...],
+//!  "left_out": [{"uuid": "..."} | {"dataset": "pool/ds"}, "path": "/srv"?],
+//!  "excludes": ["/abs/folder", ...],
+//!  "hooks": [{"name", "pre": [ARGV]?, "post": [ARGV]?, "covers": [UNIT],
+//!             "timeout_s", "on_fail": "fail"|"warn"}],
+//!  "keyboard_at_setup": {"layout": L, "variant": V} | "ssh",
+//!  "password_hint": "...",
+//!  "keep": {"daily": 7, "weekly": 5, "monthly": 12, "prune_days": 7},
+//!  "room": {"thin_start_pct": 70, "thin_stop_pct": 90, "btrfs_free_pct": 10,
+//!           "zfs_free_pct": 10, "quota_left_pct": 10}}
+//! ```
+//!
+//! `keyboard_at_setup`, `password_hint`, `keep` and `room` may be left out
+//! (the last two then take the spec's defaults); the lists may be empty
+//! except `disks`.  A REST login's password is never here: it is in the
+//! 0600 file `rest-url` (state.rs).
+
+use bko_holt::json::{Obj, Value};
+
+pub const FORMAT: &str = "bko-backup-config";
+pub const SCHEMA: u64 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    pub target: Target,
+    /// The repository's `config` id (`rustic-bko cat config`).
+    pub repository_id: String,
+    /// The disks recorded, by serial: each run passes one `--only-disk`
+    /// for each.
+    pub disks: Vec<String>,
+    /// File systems on other internal disks that setup left out.
+    pub left_out: Vec<LeftOut>,
+    /// Folders whose contents are left out (the folder kept).
+    pub excludes: Vec<String>,
+    pub hooks: Vec<Hook>,
+    pub keyboard_at_setup: Option<Keyboard>,
+    pub password_hint: Option<String>,
+    pub keep: Keep,
+    pub room: Room,
+}
+
+/// Where the repository is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// A local drive, by its file system's UUID.
+    Local { uuid: String },
+    /// A rest-server URL, without any password.
+    Rest { url: String },
+}
+
+/// What a left-out entry names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeftOutId {
+    /// A file system, by its UUID.
+    Uuid(String),
+    /// A ZFS dataset, by name (it has no file system UUID).
+    Dataset(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOut {
+    pub id: LeftOutId,
+    /// Where setup saw it mounted, for the results to say.
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnFail {
+    Fail,
+    Warn,
+}
+
+/// A database hook (docs/design/bko-backup.md, "Hooks").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hook {
+    pub name: String,
+    pub pre: Option<Vec<String>>,
+    pub post: Option<Vec<String>>,
+    /// The units whose data the hook makes safe to read.
+    pub covers: Vec<String>,
+    pub timeout_s: u64,
+    pub on_fail: OnFail,
+}
+
+/// A hook's timeout when the config gives none.
+pub const HOOK_TIMEOUT_DEFAULT: u64 = 3600;
+
+/// The keyboard the password was typed on at setup (`keyboard.at_setup`),
+/// in XKB names only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Keyboard {
+    Xkb { layout: String, variant: String },
+    Ssh,
+}
+
+/// The forget policy over checked snapshots (open question 5), and how
+/// often `prune` runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Keep {
+    pub daily: u64,
+    pub weekly: u64,
+    pub monthly: u64,
+    pub prune_days: u64,
+}
+
+impl Default for Keep {
+    fn default() -> Self {
+        Keep {
+            daily: 7,
+            weekly: 5,
+            monthly: 12,
+            prune_days: 7,
+        }
+    }
+}
+
+/// The room margins for snapshots (open question 17), in percent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Room {
+    pub thin_start_pct: u64,
+    pub thin_stop_pct: u64,
+    pub btrfs_free_pct: u64,
+    pub zfs_free_pct: u64,
+    pub quota_left_pct: u64,
+}
+
+impl Default for Room {
+    fn default() -> Self {
+        Room {
+            thin_start_pct: 70,
+            thin_stop_pct: 90,
+            btrfs_free_pct: 10,
+            zfs_free_pct: 10,
+            quota_left_pct: 10,
+        }
+    }
+}
+
+/// The longest password hint kept: one short line.
+pub const HINT_MAX: usize = 1024;
+
+impl Config {
+    /// TEXT, config.json's contents.
+    ///
+    /// # Errors
+    ///
+    /// Why it isn't a config this bko-backup reads.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let v = bko_holt::json::parse(text).map_err(|e| format!("not JSON: {e}"))?;
+        Self::from_json(&v)
+    }
+
+    /// # Errors
+    ///
+    /// Why V isn't a config this bko-backup reads.
+    pub fn from_json(v: &Value) -> Result<Self, String> {
+        keys(
+            v,
+            "",
+            &[
+                "format",
+                "schema",
+                "target",
+                "repository_id",
+                "disks",
+                "left_out",
+                "excludes",
+                "hooks",
+                "keyboard_at_setup",
+                "password_hint",
+                "keep",
+                "room",
+            ],
+        )?;
+        if v.get_str("format") != Some(FORMAT) {
+            return Err(format!("format isn't {FORMAT:?}"));
+        }
+        match v.get("schema").and_then(Value::as_u64) {
+            Some(SCHEMA) => {}
+            Some(n) => return Err(format!("schema {n}: this bko-backup reads schema {SCHEMA}")),
+            None => return Err("no schema".into()),
+        }
+        let target = target(need(v, "target")?)?;
+        let repository_id = string(v, "repository_id", "")?;
+        if repository_id.len() != 64
+            || !repository_id
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(format!(
+                "repository_id {repository_id:?}: 64 lowercase hex digits"
+            ));
+        }
+        let disks = strings(need(v, "disks")?, "disks")?;
+        if disks.is_empty() {
+            return Err("disks: no disk recorded".into());
+        }
+        unique(&disks, "disks")?;
+        let left_out = list(v, "left_out")?
+            .iter()
+            .enumerate()
+            .map(|(i, e)| left_out(e, &format!("left_out[{i}]")))
+            .collect::<Result<Vec<_>, _>>()?;
+        let excludes = match v.get("excludes") {
+            None => Vec::new(),
+            Some(e) => strings(e, "excludes")?,
+        };
+        for e in &excludes {
+            exclude_ok(e)?;
+        }
+        unique(&excludes, "excludes")?;
+        let hooks = list(v, "hooks")?
+            .iter()
+            .enumerate()
+            .map(|(i, h)| hook(h, &format!("hooks[{i}]")))
+            .collect::<Result<Vec<_>, _>>()?;
+        let names: Vec<String> = hooks.iter().map(|h| h.name.clone()).collect();
+        unique(&names, "hooks' names")?;
+        let keyboard_at_setup = match v.get("keyboard_at_setup") {
+            None => None,
+            Some(k) => Some(keyboard(k)?),
+        };
+        let password_hint = match v.get("password_hint") {
+            None => None,
+            Some(_) => Some(hint(&string(v, "password_hint", "")?)?),
+        };
+        let keep = match v.get("keep") {
+            None => Keep::default(),
+            Some(k) => keep(k)?,
+        };
+        let room = match v.get("room") {
+            None => Room::default(),
+            Some(r) => room(r)?,
+        };
+        Ok(Config {
+            target,
+            repository_id,
+            disks,
+            left_out,
+            excludes,
+            hooks,
+            keyboard_at_setup,
+            password_hint,
+            keep,
+            room,
+        })
+    }
+
+    /// As config.json holds it: every key written, defaults too.
+    pub fn to_json(&self) -> Value {
+        let target = match &self.target {
+            Target::Local { uuid } => Obj::new().set("kind", "local").set("uuid", uuid.as_str()),
+            Target::Rest { url } => Obj::new().set("kind", "rest").set("url", url.as_str()),
+        };
+        let left_out: Vec<Value> = self
+            .left_out
+            .iter()
+            .map(|l| {
+                let o = match &l.id {
+                    LeftOutId::Uuid(u) => Obj::new().set("uuid", u.as_str()),
+                    LeftOutId::Dataset(d) => Obj::new().set("dataset", d.as_str()),
+                };
+                o.set_some("path", l.path.as_deref()).build()
+            })
+            .collect();
+        let hooks: Vec<Value> = self
+            .hooks
+            .iter()
+            .map(|h| {
+                Obj::new()
+                    .set("name", h.name.as_str())
+                    .set_some("pre", h.pre.clone())
+                    .set_some("post", h.post.clone())
+                    .set("covers", h.covers.clone())
+                    .set("timeout_s", h.timeout_s)
+                    .set(
+                        "on_fail",
+                        match h.on_fail {
+                            OnFail::Fail => "fail",
+                            OnFail::Warn => "warn",
+                        },
+                    )
+                    .build()
+            })
+            .collect();
+        let keyboard = self.keyboard_at_setup.as_ref().map(|k| match k {
+            Keyboard::Ssh => Value::from("ssh"),
+            Keyboard::Xkb { layout, variant } => Obj::new()
+                .set("layout", layout.as_str())
+                .set("variant", variant.as_str())
+                .build(),
+        });
+        let k = &self.keep;
+        let r = &self.room;
+        Obj::new()
+            .set("format", FORMAT)
+            .set("schema", SCHEMA)
+            .set("target", target)
+            .set("repository_id", self.repository_id.as_str())
+            .set("disks", self.disks.clone())
+            .set("left_out", left_out)
+            .set("excludes", self.excludes.clone())
+            .set("hooks", hooks)
+            .set_some("keyboard_at_setup", keyboard)
+            .set_some("password_hint", self.password_hint.as_deref())
+            .set(
+                "keep",
+                Obj::new()
+                    .set("daily", k.daily)
+                    .set("weekly", k.weekly)
+                    .set("monthly", k.monthly)
+                    .set("prune_days", k.prune_days),
+            )
+            .set(
+                "room",
+                Obj::new()
+                    .set("thin_start_pct", r.thin_start_pct)
+                    .set("thin_stop_pct", r.thin_stop_pct)
+                    .set("btrfs_free_pct", r.btrfs_free_pct)
+                    .set("zfs_free_pct", r.zfs_free_pct)
+                    .set("quota_left_pct", r.quota_left_pct),
+            )
+            .build()
+    }
+}
+
+/// V is an object with ALLOWED keys only.
+fn keys(v: &Value, at: &str, allowed: &[&str]) -> Result<(), String> {
+    let Some(o) = v.as_object() else {
+        return Err(format!("{}: not an object", name(at)));
+    };
+    for (k, _) in o {
+        if !allowed.contains(&k.as_str()) {
+            return Err(format!("{}: unknown key {k:?}", name(at)));
+        }
+    }
+    Ok(())
+}
+
+fn name(at: &str) -> &str {
+    if at.is_empty() { "config" } else { at }
+}
+
+fn path(at: &str, key: &str) -> String {
+    if at.is_empty() {
+        key.to_string()
+    } else {
+        format!("{at}.{key}")
+    }
+}
+
+fn need<'a>(v: &'a Value, key: &str) -> Result<&'a Value, String> {
+    v.get(key).ok_or_else(|| format!("no {key}"))
+}
+
+/// V's KEY: a string, not empty, no control characters.
+fn string(v: &Value, key: &str, at: &str) -> Result<String, String> {
+    let p = path(at, key);
+    match v.get(key) {
+        None => Err(format!("no {p}")),
+        Some(s) => text(s, &p),
+    }
+}
+
+fn text(v: &Value, at: &str) -> Result<String, String> {
+    let Some(s) = v.as_str() else {
+        return Err(format!("{at}: not a string"));
+    };
+    if s.is_empty() {
+        return Err(format!("{at}: empty"));
+    }
+    if s.chars().any(char::is_control) {
+        return Err(format!("{at}: a control character in {s:?}"));
+    }
+    Ok(s.to_string())
+}
+
+fn strings(v: &Value, at: &str) -> Result<Vec<String>, String> {
+    let Some(a) = v.as_array() else {
+        return Err(format!("{at}: not a list"));
+    };
+    a.iter()
+        .enumerate()
+        .map(|(i, s)| text(s, &format!("{at}[{i}]")))
+        .collect()
+}
+
+/// V's KEY, a list; none is an empty one.
+fn list<'a>(v: &'a Value, key: &str) -> Result<&'a [Value], String> {
+    match v.get(key) {
+        None => Ok(&[]),
+        Some(l) => l
+            .as_array()
+            .map(Vec::as_slice)
+            .ok_or_else(|| format!("{key}: not a list")),
+    }
+}
+
+fn unique(items: &[String], at: &str) -> Result<(), String> {
+    for (i, s) in items.iter().enumerate() {
+        if items[..i].contains(s) {
+            return Err(format!("{at}: {s:?} twice"));
+        }
+    }
+    Ok(())
+}
+
+fn number(
+    v: &Value,
+    key: &str,
+    at: &str,
+    range: std::ops::RangeInclusive<u64>,
+) -> Result<u64, String> {
+    let p = path(at, key);
+    let n = need(v, key)
+        .map_err(|_| format!("no {p}"))?
+        .as_u64()
+        .ok_or_else(|| format!("{p}: not a whole number"))?;
+    if range.contains(&n) {
+        Ok(n)
+    } else {
+        Err(format!(
+            "{p}: {n} isn't in {}..={}",
+            range.start(),
+            range.end()
+        ))
+    }
+}
+
+fn target(v: &Value) -> Result<Target, String> {
+    let kind = string(v, "kind", "target")?;
+    match kind.as_str() {
+        "local" => {
+            keys(v, "target", &["kind", "uuid"])?;
+            let uuid = string(v, "uuid", "target")?;
+            // ext4's, btrfs's, XFS's UUIDs; FAT's and exFAT's serials.
+            let ok = (4..=36).contains(&uuid.len())
+                && uuid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+            if !ok {
+                return Err(format!("target.uuid {uuid:?}: not a file system UUID"));
+            }
+            Ok(Target::Local { uuid })
+        }
+        "rest" => {
+            keys(v, "target", &["kind", "url"])?;
+            let url = string(v, "url", "target")?;
+            rest_url_ok(&url, false).map_err(|e| format!("target.url: {e}"))?;
+            Ok(Target::Rest { url })
+        }
+        k => Err(format!("target.kind {k:?}: local or rest")),
+    }
+}
+
+/// Whether URL is a rest-server URL, `rest:http[s]://[USER[:PASSWORD]@]
+/// HOST[:PORT]/PATH`, PATH not empty; a password only when `PASSWORD_OK`
+/// (the 0600 `rest-url` file's copy, never config.json's).
+///
+/// # Errors
+///
+/// What is wrong with it (never quoting a password).
+pub fn rest_url_ok(url: &str, password_ok: bool) -> Result<(), String> {
+    let Some(rest) = url
+        .strip_prefix("rest:https://")
+        .or_else(|| url.strip_prefix("rest:http://"))
+    else {
+        return Err("not a rest:http:// or rest:https:// URL".into());
+    };
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("a space or control character in it".into());
+    }
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = match authority.rsplit_once('@') {
+        Some((user, host)) => {
+            if user.contains(':') && !password_ok {
+                return Err(
+                    "a password in it: a login's URL goes in the 0600 file rest-url".into(),
+                );
+            }
+            if user.is_empty() || user.starts_with(':') {
+                return Err("an empty user name".into());
+            }
+            host
+        }
+        None => authority,
+    };
+    if host.is_empty() || host.starts_with(':') {
+        return Err("no host".into());
+    }
+    if path.trim_matches('/').is_empty() {
+        return Err("no path: the URL names the machine's own repository".into());
+    }
+    Ok(())
+}
+
+fn left_out(v: &Value, at: &str) -> Result<LeftOut, String> {
+    keys(v, at, &["uuid", "dataset", "path"])?;
+    let id = match (v.get("uuid"), v.get("dataset")) {
+        (Some(_), None) => LeftOutId::Uuid(string(v, "uuid", at)?),
+        (None, Some(_)) => LeftOutId::Dataset(string(v, "dataset", at)?),
+        _ => return Err(format!("{at}: a uuid or a dataset, one of them")),
+    };
+    let path = match v.get("path") {
+        None => None,
+        Some(_) => Some(string(v, "path", at)?),
+    };
+    Ok(LeftOut { id, path })
+}
+
+/// An exclude: an absolute folder, not `/`, in plain form (no `.`, `..`,
+/// empty component or trailing slash), so it reads the same with T before
+/// it (stick-config.md sub-step 7).
+fn exclude_ok(e: &str) -> Result<(), String> {
+    let plain = e.starts_with('/')
+        && e.len() > 1
+        && e[1..]
+            .split('/')
+            .all(|c| !c.is_empty() && c != "." && c != "..");
+    if plain {
+        Ok(())
+    } else {
+        Err(format!(
+            "excludes: {e:?} isn't an absolute folder in plain form (not /)"
+        ))
+    }
+}
+
+fn hook(v: &Value, at: &str) -> Result<Hook, String> {
+    keys(
+        v,
+        at,
+        &["name", "pre", "post", "covers", "timeout_s", "on_fail"],
+    )?;
+    let name = string(v, "name", at)?;
+    if name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err(format!("{at}.name {name:?}: up to 64 of [A-Za-z0-9._-]"));
+    }
+    let argv = |key: &str| -> Result<Option<Vec<String>>, String> {
+        let p = path(at, key);
+        match v.get(key) {
+            None => Ok(None),
+            Some(a) => {
+                let a = strings(a, &p)?;
+                if a.is_empty() {
+                    return Err(format!("{p}: an empty command"));
+                }
+                Ok(Some(a))
+            }
+        }
+    };
+    let (pre, post) = (argv("pre")?, argv("post")?);
+    if pre.is_none() && post.is_none() {
+        return Err(format!("{at}: neither pre nor post"));
+    }
+    let covers = match v.get("covers") {
+        None => Vec::new(),
+        Some(c) => strings(c, &path(at, "covers"))?,
+    };
+    let timeout_s = match v.get("timeout_s") {
+        None => HOOK_TIMEOUT_DEFAULT,
+        Some(_) => number(v, "timeout_s", at, 1..=86400)?,
+    };
+    let on_fail = match v.get("on_fail") {
+        None => OnFail::Fail,
+        Some(_) => match string(v, "on_fail", at)?.as_str() {
+            "fail" => OnFail::Fail,
+            "warn" => OnFail::Warn,
+            o => return Err(format!("{at}.on_fail {o:?}: fail or warn")),
+        },
+    };
+    Ok(Hook {
+        name,
+        pre,
+        post,
+        covers,
+        timeout_s,
+        on_fail,
+    })
+}
+
+fn keyboard(v: &Value) -> Result<Keyboard, String> {
+    const AT: &str = "keyboard_at_setup";
+    if v.as_str() == Some("ssh") {
+        return Ok(Keyboard::Ssh);
+    }
+    keys(v, AT, &["layout", "variant"])
+        .map_err(|_| format!("{AT}: \"ssh\" or {{\"layout\", \"variant\"}}"))?;
+    let layout = string(v, "layout", AT)?;
+    let variant = match v.get("variant") {
+        None => String::new(),
+        Some(s) => match s.as_str() {
+            Some("") => String::new(),
+            _ => string(v, "variant", AT)?,
+        },
+    };
+    let xkb = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-()".contains(&b))
+    };
+    if !xkb(&layout) || !xkb(&variant) {
+        return Err(format!("{AT}: {layout:?} {variant:?} aren't XKB names"));
+    }
+    Ok(Keyboard::Xkb { layout, variant })
+}
+
+fn hint(h: &str) -> Result<String, String> {
+    if h.len() > HINT_MAX {
+        return Err(format!("password_hint: over {HINT_MAX} bytes"));
+    }
+    Ok(h.to_string())
+}
+
+fn keep(v: &Value) -> Result<Keep, String> {
+    const AT: &str = "keep";
+    keys(v, AT, &["daily", "weekly", "monthly", "prune_days"])?;
+    let k = Keep {
+        daily: number(v, "daily", AT, 0..=3660)?,
+        weekly: number(v, "weekly", AT, 0..=520)?,
+        monthly: number(v, "monthly", AT, 0..=1200)?,
+        prune_days: number(v, "prune_days", AT, 1..=366)?,
+    };
+    Ok(k)
+}
+
+fn room(v: &Value) -> Result<Room, String> {
+    const AT: &str = "room";
+    keys(
+        v,
+        AT,
+        &[
+            "thin_start_pct",
+            "thin_stop_pct",
+            "btrfs_free_pct",
+            "zfs_free_pct",
+            "quota_left_pct",
+        ],
+    )?;
+    let r = Room {
+        thin_start_pct: number(v, "thin_start_pct", AT, 1..=99)?,
+        thin_stop_pct: number(v, "thin_stop_pct", AT, 1..=99)?,
+        btrfs_free_pct: number(v, "btrfs_free_pct", AT, 1..=99)?,
+        zfs_free_pct: number(v, "zfs_free_pct", AT, 1..=99)?,
+        quota_left_pct: number(v, "quota_left_pct", AT, 1..=99)?,
+    };
+    if r.thin_start_pct >= r.thin_stop_pct {
+        return Err("room: thin_start_pct must be below thin_stop_pct".into());
+    }
+    Ok(r)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) const REPO_ID: &str =
+        "5c1f0d3e9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d";
+
+    pub(crate) fn minimal() -> String {
+        format!(
+            r#"{{"format": "bko-backup-config", "schema": 1,
+                "target": {{"kind": "local", "uuid": "1b2c3d4e-0000-4000-8000-000000000001"}},
+                "repository_id": "{REPO_ID}", "disks": ["S4EWNX0R123456"]}}"#
+        )
+    }
+
+    fn full() -> String {
+        format!(
+            r#"{{"format": "bko-backup-config", "schema": 1,
+                "target": {{"kind": "rest", "url": "rest:https://m@backup.lan:8000/0f1e2d3c"}},
+                "repository_id": "{REPO_ID}", "disks": ["S1", "QM00001"],
+                "left_out": [{{"uuid": "ABCD-1234", "path": "/srv"}}, {{"dataset": "tank/scratch"}}],
+                "excludes": ["/var/tmp/big", "/home/m/.cache"],
+                "hooks": [{{"name": "pg", "pre": ["/usr/bin/pg_dumpall", "-f", "/var/backups/pg.sql"],
+                            "covers": ["postgresql.service"], "on_fail": "warn"}},
+                          {{"name": "lock", "pre": ["sh", "-c", "touch /run/x"], "post": ["rm", "/run/x"],
+                            "timeout_s": 60}}],
+                "keyboard_at_setup": {{"layout": "de", "variant": "nodeadkeys"}},
+                "password_hint": "the blue notebook",
+                "keep": {{"daily": 3, "weekly": 2, "monthly": 1, "prune_days": 30}},
+                "room": {{"thin_start_pct": 60, "thin_stop_pct": 80, "btrfs_free_pct": 15,
+                          "zfs_free_pct": 12, "quota_left_pct": 20}}}}"#
+        )
+    }
+
+    #[test]
+    fn minimal_takes_the_defaults() {
+        let c = Config::parse(&minimal()).unwrap();
+        assert_eq!(c.keep, Keep::default());
+        assert_eq!(c.room, Room::default());
+        assert_eq!((c.keep.daily, c.keep.weekly, c.keep.monthly), (7, 5, 12));
+        assert_eq!((c.room.thin_start_pct, c.room.thin_stop_pct), (70, 90));
+        assert!(c.hooks.is_empty() && c.excludes.is_empty() && c.left_out.is_empty());
+        assert_eq!(c.keyboard_at_setup, None);
+        assert_eq!(c.password_hint, None);
+    }
+
+    #[test]
+    fn full_reads_and_round_trips() {
+        let c = Config::parse(&full()).unwrap();
+        assert_eq!(
+            c.target,
+            Target::Rest {
+                url: "rest:https://m@backup.lan:8000/0f1e2d3c".into()
+            }
+        );
+        assert_eq!(c.left_out[1].id, LeftOutId::Dataset("tank/scratch".into()));
+        assert_eq!(c.left_out[0].path.as_deref(), Some("/srv"));
+        assert_eq!(c.hooks[0].timeout_s, HOOK_TIMEOUT_DEFAULT);
+        assert_eq!(c.hooks[0].on_fail, OnFail::Warn);
+        assert_eq!(c.hooks[0].post, None);
+        assert_eq!(c.hooks[1].on_fail, OnFail::Fail);
+        assert_eq!(
+            c.keyboard_at_setup,
+            Some(Keyboard::Xkb {
+                layout: "de".into(),
+                variant: "nodeadkeys".into()
+            })
+        );
+        assert_eq!(c.keep.prune_days, 30);
+        assert_eq!(c.room.quota_left_pct, 20);
+        let again = Config::parse(&c.to_json().pretty()).unwrap();
+        assert_eq!(again, c);
+        let m = Config::parse(&minimal()).unwrap();
+        assert_eq!(Config::parse(&m.to_json().pretty()).unwrap(), m);
+    }
+
+    #[test]
+    fn ssh_keyboard() {
+        let t = minimal().replace(r#""disks""#, r#""keyboard_at_setup": "ssh", "disks""#);
+        assert_eq!(
+            Config::parse(&t).unwrap().keyboard_at_setup,
+            Some(Keyboard::Ssh)
+        );
+        let t = minimal().replace(
+            r#""disks""#,
+            r#""keyboard_at_setup": {"layout": "us", "variant": ""}, "disks""#,
+        );
+        assert_eq!(
+            Config::parse(&t).unwrap().keyboard_at_setup,
+            Some(Keyboard::Xkb {
+                layout: "us".into(),
+                variant: String::new()
+            })
+        );
+    }
+
+    // A table of cases, one per line.
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn refusals() {
+        let m = minimal();
+        let with = |extra: &str| m.replace(r#""disks""#, &format!("{extra}, \"disks\""));
+        let cases: Vec<(String, &str)> = vec![
+            ("[]".into(), "not an object"),
+            ("{".into(), "not JSON"),
+            (m.replace("bko-backup-config", "bko-store"), "format"),
+            (m.replace(r#""schema": 1"#, r#""schema": 2"#), "schema 2"),
+            (with(r#""colour": "blue""#), "unknown key \"colour\""),
+            (m.replace(REPO_ID, "abc"), "64 lowercase hex"),
+            (
+                m.replace(REPO_ID, &REPO_ID.to_uppercase()),
+                "64 lowercase hex",
+            ),
+            (m.replace(r#"["S4EWNX0R123456"]"#, "[]"), "no disk recorded"),
+            (m.replace(r#"["S4EWNX0R123456"]"#, r#"["a", "a"]"#), "twice"),
+            (
+                m.replace(r#""kind": "local""#, r#""kind": "sftp""#),
+                "local or rest",
+            ),
+            (
+                m.replace("1b2c3d4e-0000-4000-8000-000000000001", "/dev/sdb1"),
+                "file system UUID",
+            ),
+            (
+                m.replace(
+                    r#"{"kind": "local", "uuid": "1b2c3d4e-0000-4000-8000-000000000001"}"#,
+                    r#"{"kind": "rest", "url": "rest:https://m:hunter2@h/r"}"#,
+                ),
+                "a password in it",
+            ),
+            (
+                m.replace(
+                    r#"{"kind": "local", "uuid": "1b2c3d4e-0000-4000-8000-000000000001"}"#,
+                    r#"{"kind": "rest", "url": "rest:https://h/"}"#,
+                ),
+                "no path",
+            ),
+            (
+                m.replace(
+                    r#"{"kind": "local", "uuid": "1b2c3d4e-0000-4000-8000-000000000001"}"#,
+                    r#"{"kind": "rest", "url": "https://h/r"}"#,
+                ),
+                "not a rest:",
+            ),
+            (
+                with(r#""left_out": [{"uuid": "a", "dataset": "b"}]"#),
+                "one of them",
+            ),
+            (with(r#""left_out": [{"path": "/srv"}]"#), "one of them"),
+            (with(r#""excludes": ["var/tmp"]"#), "plain form"),
+            (with(r#""excludes": ["/"]"#), "plain form"),
+            (with(r#""excludes": ["/var/../etc"]"#), "plain form"),
+            (with(r#""excludes": ["/var/tmp/"]"#), "plain form"),
+            (with(r#""excludes": ["/a", "/a"]"#), "twice"),
+            (with(r#""hooks": [{"name": "x"}]"#), "neither pre nor post"),
+            (
+                with(r#""hooks": [{"name": "x", "pre": []}]"#),
+                "empty command",
+            ),
+            (
+                with(r#""hooks": [{"name": "a b", "pre": ["true"]}]"#),
+                "[A-Za-z0-9._-]",
+            ),
+            (
+                with(r#""hooks": [{"name": "x", "pre": ["true"], "on_fail": "ignore"}]"#),
+                "fail or warn",
+            ),
+            (
+                with(r#""hooks": [{"name": "x", "pre": ["true"], "timeout_s": 0}]"#),
+                "isn't in",
+            ),
+            (
+                with(r#""hooks": [{"name": "x", "pre": ["true"], "shell": true}]"#),
+                "unknown key",
+            ),
+            (
+                with(
+                    r#""hooks": [{"name": "x", "pre": ["true"]}, {"name": "x", "post": ["true"]}]"#,
+                ),
+                "twice",
+            ),
+            (with(r#""keyboard_at_setup": "console""#), "\"ssh\" or"),
+            (
+                with(r#""keyboard_at_setup": {"layout": "de latin1"}"#),
+                "XKB names",
+            ),
+            (
+                with(r#""password_hint": "two\nlines""#),
+                "control character",
+            ),
+            (
+                with(&format!(
+                    r#""password_hint": "{}""#,
+                    "x".repeat(HINT_MAX + 1)
+                )),
+                "over 1024",
+            ),
+            (with(r#""keep": {"daily": 7}"#), "no keep.weekly"),
+            (
+                with(r#""keep": {"daily": -1, "weekly": 1, "monthly": 1, "prune_days": 7}"#),
+                "whole number",
+            ),
+            (
+                with(
+                    r#""room": {"thin_start_pct": 90, "thin_stop_pct": 70, "btrfs_free_pct": 10, "zfs_free_pct": 10, "quota_left_pct": 10}"#,
+                ),
+                "below thin_stop_pct",
+            ),
+            (
+                with(
+                    r#""room": {"thin_start_pct": 70, "thin_stop_pct": 100, "btrfs_free_pct": 10, "zfs_free_pct": 10, "quota_left_pct": 10}"#,
+                ),
+                "isn't in 1..=99",
+            ),
+        ];
+        for (text, why) in cases {
+            let e = Config::parse(&text).expect_err(&text);
+            assert!(e.contains(why), "{e} (wanted {why}) for {text}");
+        }
+    }
+
+    #[test]
+    fn rest_urls() {
+        for ok in [
+            "rest:http://h/r",
+            "rest:https://h:8000/a/b",
+            "rest:https://user@[::1]:8000/r/",
+        ] {
+            assert_eq!(rest_url_ok(ok, false), Ok(()), "{ok}");
+        }
+        assert!(rest_url_ok("rest:https://u:p%40ss@h/r", true).is_ok());
+        let e = rest_url_ok("rest:https://u:secret@h/r", false).unwrap_err();
+        assert!(!e.contains("secret"), "{e}");
+        for bad in [
+            "rest:https://@h/r",
+            "rest:https:///r",
+            "rest:https://h/ r",
+            "rest:https://:p@h/r",
+        ] {
+            assert!(rest_url_ok(bad, true).is_err(), "{bad}");
+        }
+    }
+}

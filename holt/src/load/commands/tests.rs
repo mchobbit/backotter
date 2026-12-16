@@ -10117,7 +10117,7 @@ fn atimes_list_names_the_dirs_find_leaves_out() {
                 && with.contains(" | LC_ALL=C sort -z"),
             "{with}"
         );
-        assert!(!atimes_cmd_in("/t", what, &[], &[], None).contains("-maxdepth"));
+        assert!(!atimes_cmd_in("/t", what, &[], &[], None).contains("-maxdepth 0 -printf '%A@"));
     }
 }
 
@@ -10209,7 +10209,10 @@ fn atimes_round_trip_compressed() {
     let back = records(&std::fs::read(&out).unwrap());
     assert!(back.contains(&rec(&before, "/etc/x").unwrap()), "{back:?}");
     assert!(rec(&back, "/etc/y").is_none(), "{back:?}");
-    assert!(back.iter().all(|e| before.contains(e)), "{back:?}");
+    // Each a before record: the main list's, or T/run's (F4: listed apart).
+    let o = Command::new("gzip").args(["-dc", &format!("{run}/atimes.before.run.gz")]).output().unwrap();
+    let apart = records(&o.stdout);
+    assert!(back.iter().all(|e| before.contains(e) || apart.contains(e)), "{back:?}");
 
     // Cut short: gzip finds it so, and the step fails.
     std::fs::write(&b, &bytes[..bytes.len() / 2]).unwrap();
@@ -10222,9 +10225,207 @@ fn atimes_round_trip_compressed() {
     // sends every record.
     assert!(sh("if-missing", None).status.success());
     let before = unzipped();
+    // T/run's own list (F4): the tree's /run, listed apart, sent too.
+    let o = Command::new("gzip").args(["-dc", &format!("{run}/atimes.before.run.gz")]).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let run_list = records(&o.stdout);
+    assert!(rec(&run_list, "/run/z").is_some(), "{run_list:?}");
     std::fs::remove_file(&out).unwrap();
     assert!(sh("restore", Some("none")).status.success());
-    assert_eq!(records(&std::fs::read(&out).unwrap()), before);
+    assert_eq!(records(&std::fs::read(&out).unwrap()), [before, run_list].concat());
+}
+
+/// F4 (docs/design/stick-stacks.md): the restored T/dev and T/run (Debian's
+/// dev/fd and dev/std* symlinks, run/shm under the devtmpfs and tmpfs a
+/// running system mounts there) get their atimes back as the other paths
+/// do, run for real through atimes-back's calls (`atimesback::one`, Real):
+/// "before" lists each apart, sorted and gzipped; "restore" sends the
+/// before record of each that moved, a symlink's own atime, and nothing of
+/// one that didn't, nor of T/proc and T/sys (left out as they were).  The
+/// main list is as it was: nothing of T/dev or T/run in it.
+#[test]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn atimes_dev_and_run_put_back() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::process::Command;
+    let t = crate::testutil::Tree::new("atimes-devrun");
+    t.file("/etc/x", "x")
+        .symlink("/dev/fd", "/proc/self/fd")
+        .symlink("/dev/stdin", "/proc/self/fd/0")
+        .symlink("/dev/stdout", "/proc/self/fd/1")
+        .symlink("/run/shm", "/dev/shm")
+        .file("/run/lock/f", "f")
+        .file("/proc/p", "p")
+        .file("/sys/s", "s");
+    let root = t.root().to_string_lossy().into_owned();
+    let d = crate::testutil::TempDir::new("atimes-devrun-run");
+    let p = |n: &str| d.path().join(n).to_string_lossy().into_owned();
+    let (run, out, exe) = (p("run"), p("out"), p("back"));
+    std::fs::write(&exe, format!("#!/bin/sh\ncat > {}\n", shell_quote(&out))).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let sh = |what: &str| {
+        let s = atimes_script(&run, &exe, &root, what, &[], &[], None);
+        let o = Command::new("bash").args(["-c", &s]).output().unwrap();
+        assert!(o.status.success() && o.stderr.is_empty(), "{what}: {o:?}");
+    };
+    let touch = |when: &str, f: &str| {
+        let s = Command::new("touch")
+            .args(["-h", "-a", "-d", when, &t.p(f).to_string_lossy()])
+            .status()
+            .unwrap();
+        assert!(s.success());
+    };
+    let atime = |f: &str| std::fs::symlink_metadata(t.p(f)).unwrap().atime();
+    let files = ["/etc/x", "/dev/fd", "/dev/stdin", "/dev/stdout", "/run/shm", "/run/lock/f", "/proc/p", "/sys/s"];
+    for f in files {
+        touch("@1000000000", f);
+    }
+    sh("before");
+    let gz = |name: &str| -> Vec<String> {
+        let o = Command::new("gzip").args(["-dc", &format!("{run}/{name}")]).output().unwrap();
+        assert!(o.status.success(), "{name}: {o:?}");
+        o.stdout
+            .split(|&c| c == 0)
+            .filter(|e| !e.is_empty())
+            .map(|e| String::from_utf8_lossy(e).into_owned())
+            .collect()
+    };
+    let names = |l: &[String]| -> Vec<String> {
+        l.iter().map(|e| e.split_once('\t').unwrap().1[root.len()..].to_string()).collect()
+    };
+    let main = names(&gz("atimes.before.gz"));
+    assert!(main.contains(&"/etc/x".to_string()), "{main:?}");
+    assert!(
+        !main.iter().any(|n| ["/dev", "/run", "/proc/", "/sys/"].iter().any(|d| n.starts_with(d))),
+        "{main:?}"
+    );
+    let (dev, runl) = (gz("atimes.before.dev.gz"), gz("atimes.before.run.gz"));
+    let mut sorted = dev.clone();
+    sorted.sort();
+    assert_eq!(dev, sorted, "comm needs one sorted list");
+    let mut dn = names(&dev);
+    dn.sort();
+    assert_eq!(dn, ["/dev", "/dev/fd", "/dev/stdin", "/dev/stdout"].map(String::from));
+    let mut rn = names(&runl);
+    rn.sort();
+    assert_eq!(rn, ["/run", "/run/lock", "/run/lock/f", "/run/shm"].map(String::from));
+
+    // What reads the tree after the restore stage (the stick's check of the
+    // restored files reads every link) moves them.
+    for f in files {
+        if f != "/dev/stdin" {
+            touch("@2000000000", f);
+        }
+    }
+    sh("restore");
+    let sent: Vec<Vec<u8>> = std::fs::read(&out)
+        .unwrap()
+        .split(|&c| c == 0)
+        .filter(|e| !e.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect();
+    let sent_names: Vec<String> = sent
+        .iter()
+        .map(|e| String::from_utf8_lossy(e).split_once('\t').unwrap().1[root.len()..].to_string())
+        .collect();
+    for f in ["/etc/x", "/dev/fd", "/dev/stdout", "/run/shm", "/run/lock/f"] {
+        assert!(sent_names.contains(&f.to_string()), "{f}: {sent_names:?}");
+    }
+    for f in ["/dev/stdin", "/proc/p", "/sys/s"] {
+        assert!(!sent_names.contains(&f.to_string()), "{f}: {sent_names:?}");
+    }
+    let mut tally = crate::load::atimesback::Tally::default();
+    for r in &sent {
+        crate::load::atimesback::one(r, &mut crate::load::atimesback::Real, &mut tally);
+    }
+    assert!(tally.failed.is_empty(), "{:?}", tally.failed);
+    for f in ["/etc/x", "/dev/fd", "/dev/stdin", "/dev/stdout", "/run/shm", "/run/lock/f"] {
+        assert_eq!(atime(f), 1_000_000_000, "{f}");
+    }
+    for f in ["/proc/p", "/sys/s"] {
+        assert_eq!(atime(f), 2_000_000_000, "{f}");
+    }
+    // Their links are as they were: a symlink's own atime, not its target's.
+    assert_eq!(std::fs::read_link(t.p("/run/shm")).unwrap(), std::path::Path::new("/dev/shm"));
+}
+
+/// F4's limits, with real mounts (a user and mount namespace of the test's
+/// own: `unshare -rm`; skipped where the system allows none): a mount
+/// below T/run when "before" lists it (load's tree ESPs at run/bko-esp) is
+/// neither listed nor gone into, its mount point's own record left out too;
+/// a mount over T/dev when "restore" runs (the chroot's bind of the rescue
+/// system's /dev) gets nothing of T/dev's list, and isn't listed; T/run's
+/// list, made from T's own file system, still is put back.  With RUN_KEEP,
+/// T/run is the main listing's as it was, and only T/dev is apart.
+#[test]
+#[cfg(target_os = "linux")]
+fn atimes_apart_never_through_a_mount() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    if !Command::new("unshare").args(["-rm", "true"]).status().is_ok_and(|s| s.success()) {
+        eprintln!("atimes_apart_never_through_a_mount: no user namespace (unshare -rm); skipped");
+        return;
+    }
+    let t = crate::testutil::Tree::new("atimes-mnt");
+    t.file("/etc/x", "x")
+        .symlink("/dev/fd", "/proc/self/fd")
+        .symlink("/run/shm", "/dev/shm")
+        .dir("/run/bko-esp/e");
+    let root = t.root().to_string_lossy().into_owned();
+    let d = crate::testutil::TempDir::new("atimes-mnt-run");
+    let p = |n: &str| d.path().join(n).to_string_lossy().into_owned();
+    let (run, out, exe) = (p("run"), p("out"), p("back"));
+    std::fs::write(&exe, format!("#!/bin/sh\ncat > {}\n", shell_quote(&out))).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // WHAT's script, run after MOUNT (a tmpfs at a path of T, with a file in
+    // it), in a namespace of its own: the mount is gone when it ends.
+    let sh = |what: &str, mount: &str| {
+        let s = atimes_script(&run, &exe, &root, what, &[], &[], None);
+        let m = shell_quote(&t.p(mount).to_string_lossy());
+        let full = format!("mount -t tmpfs bko-test {m} && : > {m}/inside && {{ {s}; }}");
+        let o = Command::new("unshare").args(["-rm", "bash", "-c", &full]).output().unwrap();
+        assert!(o.status.success() && o.stderr.is_empty(), "{what}: {o:?}");
+    };
+    // NAME's paths, sorted.
+    let gz = |name: &str| -> Vec<String> {
+        let o = Command::new("gzip").args(["-dc", &format!("{run}/{name}")]).output().unwrap();
+        assert!(o.status.success(), "{name}: {o:?}");
+        let mut v: Vec<String> = o
+            .stdout
+            .split(|&c| c == 0)
+            .filter(|e| !e.is_empty())
+            .map(|e| String::from_utf8_lossy(e).split_once('\t').unwrap().1[root.len()..].to_string())
+            .collect();
+        v.sort();
+        v
+    };
+    sh("before", "/run/bko-esp/e");
+    assert_eq!(gz("atimes.before.run.gz"), ["/run", "/run/bko-esp", "/run/shm"].map(String::from));
+    assert_eq!(gz("atimes.before.dev.gz"), ["/dev", "/dev/fd"].map(String::from));
+    for f in ["/dev/fd", "/run/shm"] {
+        let s = Command::new("touch")
+            .args(["-h", "-a", "-d", "@2000000000", &t.p(f).to_string_lossy()])
+            .status()
+            .unwrap();
+        assert!(s.success());
+    }
+    sh("restore", "/dev");
+    let sent: Vec<String> = std::fs::read(&out)
+        .unwrap()
+        .split(|&c| c == 0)
+        .filter(|e| !e.is_empty())
+        .map(|e| String::from_utf8_lossy(e).split_once('\t').unwrap().1[root.len()..].to_string())
+        .collect();
+    assert!(sent.contains(&"/run/shm".to_string()), "{sent:?}");
+    assert!(!sent.iter().any(|n| n.starts_with("/dev")), "{sent:?}");
+
+    // RUN_KEEP: no list of T/run apart; T/dev's as without.
+    let s = atimes_script(&run, &exe, &root, "before", &[], &[], Some("mnt"));
+    let o = Command::new("bash").args(["-c", &s]).output().unwrap();
+    assert!(o.status.success() && o.stderr.is_empty(), "{o:?}");
+    assert!(!std::path::Path::new(&format!("{run}/atimes.before.run.gz")).exists());
+    assert_eq!(gz("atimes.before.dev.gz"), ["/dev", "/dev/fd"].map(String::from));
+    assert!(!s.contains("/run -xdev") && s.contains("/dev -xdev"), "{s}");
 }
 
 /// Alpine onto NVMe or an SD card: the boot stage adds the disk's mkinitfs

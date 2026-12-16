@@ -8165,6 +8165,20 @@ fn snapshot_path(snapshot: &str, path: &str) -> (String, String) {
 /// which reads `comm`'s records of the paths whose atime moved.  What PRUNE
 /// names is left out, with all below it.
 ///
+/// The restored T/dev and T/run (the source's own, under the devtmpfs and
+/// tmpfs a running system mounts there: Debian's dev/fd and dev/std*
+/// symlinks, run/shm; F4, docs/design/stick-stacks.md) are listed apart,
+/// each to its own `RUN_DIR/atimes.before.NAME.gz` (`atimes_apart`), and
+/// only where the directory is on T's own file system (`find`'s `%D`, the
+/// st_dev): never the boot stage's binds of the rescue system's /dev and
+/// /run over them, nor a mount below them (`-xdev`, and no record of a
+/// mount point itself: load's tree ESPs at run/bko-esp, `TrueNAS`'s boot
+/// environments at run/bko-be).  "restore" puts one back only when its
+/// list was made and its directory is T's again; a list made while it
+/// wasn't (or by an older bko-holt) is no list, and the directory is
+/// then left unread, as before.  T/proc and T/sys are left out as they
+/// were.
+///
 /// The lists are in RAM (`RUN_DIR`, a tmpfs that is 10 % of RAM on the Linux
 /// rescue image) and a million-file tree's is some 200 MiB, so the before
 /// list is kept `gzip -1`ed (some 12 times smaller; gzip is on every Linux
@@ -8172,17 +8186,20 @@ fn snapshot_path(snapshot: &str, path: &str) -> (String, String) {
 /// from `sort` straight into `comm` (bash's process substitution).  The
 /// order of the reads is as with a file: `sort` writes nothing until `find`
 /// is done, so every read of the after listing (its readdirs move directory
-/// atimes) is over before `comm` has a record for atimes-back.
+/// atimes) is over before `comm` has a record for atimes-back.  The main
+/// listing and the apart ones read disjoint trees, and atimes-back sets
+/// nothing an after listing still has to read.
 ///
 /// The before list is written to a `.part` file and renamed, under
 /// `pipefail`, so a `sort` or `gzip` that fails (ENOSPC) fails the step and
 /// leaves no list for "if-missing" to take as done (`find`'s own status is
 /// ignored, as it always was: a btrfs loop it won't go into is an error to
-/// it).  "restore" fails on a list missing, cut short or damaged (gzip's
-/// CRC); an after list cut short only sends atimes-back more records, each
-/// set to the atime the restore gave it.  "before" also removes the
-/// uncompressed lists an older bko-holt left in `RUN_DIR`.  Every form needs
-/// bash (`Builder::atimes_cmd`).
+/// it).  The apart lists are written first, the same way, so the main
+/// list's being there says they are done too.  "restore" fails on a list
+/// missing, cut short or damaged (gzip's CRC); an after list cut short only
+/// sends atimes-back more records, each set to the atime the restore gave
+/// it.  "before" also removes the uncompressed lists an older bko-holt left
+/// in `RUN_DIR`.  Every form needs bash (`Builder::atimes_cmd`).
 ///
 /// DIRS are directories listed by name, beside what `find` comes to from T:
 /// the mount points a btrfs subvolume shows bare where it appears again
@@ -8193,7 +8210,7 @@ fn snapshot_path(snapshot: &str, path: &str) -> (String, String) {
 /// With `RUN_KEEP` (a directory of T/run), that directory is
 /// listed, not pruned with the rest of T/run: Ubuntu Core's whole tree is
 /// in run/mnt (load/snapcore.rs), Tiny Hat's ESP and TINYHAT in run/tinyhat
-/// (load/tinyhat.rs).
+/// (load/tinyhat.rs).  T/run is then not listed apart: only T/dev is.
 pub(crate) fn atimes_cmd_in(
     t: &str,
     what: &str,
@@ -8250,6 +8267,33 @@ pub(crate) fn atimes_list(
     format!("{} | LC_ALL=C sort -z", atimes_find(t, prune, dirs, run_keep))
 }
 
+/// The directories of T that `atimes_cmd_in` lists apart (F4), each as
+/// (NAME, its path): dev, and run unless RUN_KEEP keeps T/run in the main
+/// listing.
+fn atimes_apart(t: &str, run_keep: Option<&str>) -> Vec<(&'static str, String)> {
+    let mut v = vec![("dev", format!("{t}/dev"))];
+    if run_keep.is_none() {
+        v.push(("run", format!("{t}/run")));
+    }
+    v
+}
+
+/// bash: whether the directory D (quoted) is on T's own file system, the
+/// `$tdev` the script set: what the restore put there, not a mount over it.
+fn atimes_apart_here(qd: &str) -> String {
+    format!("{{ [ -n \"$tdev\" ] && [ \"$(find {qd} -maxdepth 0 -printf %D 2>/dev/null)\" = \"$tdev\" ]; }}")
+}
+
+/// bash: the records of D (quoted) and of all below it on T's file system,
+/// unsorted: `-xdev` doesn't go into a mount, and the loop drops the record
+/// of the mount point itself (its st_dev is the mount's).  `find`'s status
+/// is ignored, as the main listing's is.
+fn atimes_apart_find(qd: &str) -> String {
+    format!(
+        "{{ find {qd} -xdev -printf '%D\\t%A@\\t%p\\0'; true; }} | ( LC_ALL=C; while IFS= read -r -d '' r; do if [ \"${{r%%$'\\t'*}}\" = \"$tdev\" ]; then printf '%s\\0' \"${{r#*$'\\t'}}\"; fi; done )"
+    )
+}
+
 /// `atimes_cmd_in` with the list in RUN (a directory of the tests' own) and
 /// EXE run as atimes-back's command (a stand-in in the tests).
 pub(crate) fn atimes_script(
@@ -8265,18 +8309,49 @@ pub(crate) fn atimes_script(
     let b = shell_quote(&format!("{run}/atimes.before.gz"));
     let part = shell_quote(&format!("{run}/atimes.before.gz.part"));
     let find = atimes_find(t, prune, dirs, run_keep);
+    // T's st_dev, which an apart directory must be on to be listed.
+    let tdev = format!(
+        "tdev=$(find {} -maxdepth 0 -printf %D 2>/dev/null); ",
+        shell_quote(t)
+    );
+    let apart = atimes_apart(t, run_keep);
+    // Every apart list a "before" may find, RUN_KEEP or not.
+    let mut gone = String::new();
+    for name in ["dev", "run"] {
+        gone.push_str(&format!(
+            " {} {}",
+            shell_quote(&format!("{run}/atimes.before.{name}.gz")),
+            shell_quote(&format!("{run}/atimes.before.{name}.gz.part"))
+        ));
+    }
+    let mut write_apart = String::new();
+    let mut back_apart = String::new();
+    for (name, d) in &apart {
+        let qd = shell_quote(d);
+        let (bd, pd) = (
+            shell_quote(&format!("{run}/atimes.before.{name}.gz")),
+            shell_quote(&format!("{run}/atimes.before.{name}.gz.part")),
+        );
+        let (here, list) = (atimes_apart_here(&qd), atimes_apart_find(&qd));
+        write_apart.push_str(&format!(
+            "{{ ! {here} || {{ {list} | LC_ALL=C sort -z | gzip -1 > {pd} && mv -f {pd} {bd} || {{ rm -f {pd}; false; }}; }}; }} && "
+        ));
+        back_apart.push_str(&format!(
+            " && {{ [ ! -f {bd} ] || ! {here} || gzip -dc {bd} | LC_ALL=C comm -z -23 - <({list} | LC_ALL=C sort -z); }}"
+        ));
+    }
     let write = format!(
-        "mkdir -p -m 700 {r} && rm -f {old} {oldafter} {b} {part} && {{ {{ {find}; true; }} | LC_ALL=C sort -z | gzip -1 > {part} && mv -f {part} {b} || {{ rm -f {part}; false; }}; }}",
+        "mkdir -p -m 700 {r} && rm -f {old} {oldafter} {b} {part}{gone} && {{ {write_apart}{{ {{ {find}; true; }} | LC_ALL=C sort -z | gzip -1 > {part} && mv -f {part} {b} || {{ rm -f {part}; false; }}; }}; }}",
         old = shell_quote(&format!("{run}/atimes.before")),
         oldafter = shell_quote(&format!("{run}/atimes.after")),
     );
     if what == "before" {
-        format!("set -o pipefail; {write}")
+        format!("set -o pipefail; {tdev}{write}")
     } else if what == "if-missing" {
-        format!("set -o pipefail; [ -s {b} ] || {{ {write}; }}")
+        format!("set -o pipefail; {tdev}[ -s {b} ] || {{ {write}; }}")
     } else {
         format!(
-            "set -o pipefail; gzip -dc {b} | LC_ALL=C comm -z -23 - <({}) | {} atimes-back",
+            "set -o pipefail; {tdev}{{ gzip -dc {b} | LC_ALL=C comm -z -23 - <({}){back_apart}; }} | {} atimes-back",
             atimes_list(t, prune, dirs, run_keep),
             shell_quote(exe)
         )

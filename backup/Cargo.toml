@@ -21,10 +21,26 @@ path = "src/lib.rs"
 name = "bko-backup"
 path = "src/main.rs"
 
+# Test-only (BB5's QEMU proof, before BB6's run exists): never shipped,
+# built only with `--features proof`.
+[[bin]]
+name = "bko-backup-proof"
+path = "src/bin/bko-backup-proof.rs"
+required-features = ["proof"]
+
+[features]
+proof = []
+
 # As root: enter() in a child process of its own.  No test harness: the
 # harness's threads would make enter() refuse (it needs one thread).
 [[test]]
 name = "ns_root"
+harness = false
+
+# As root: the live tree built from tmpfs sources, in a child process
+# that enters its own namespace (one thread, as ns_root).
+[[test]]
+name = "tree_root"
 harness = false
 
 [profile.release]

@@ -247,19 +247,22 @@ pub fn nearest_existing(path: &Path) -> Result<(PathBuf, Vec<PathBuf>), String> 
     Err(format!("none of {} is there", path.display()))
 }
 
-/// mount(2) and unshare(2).
+/// mount(2), umount2(2) and unshare(2).
 #[cfg(target_os = "linux")]
-mod sys {
+pub(crate) mod sys {
     use std::ffi::{CString, c_char, c_int, c_ulong, c_void};
     use std::io::Error;
 
-    pub(super) const MS_NOSUID: c_ulong = 2;
-    pub(super) const MS_NODEV: c_ulong = 4;
-    pub(super) const MS_NOEXEC: c_ulong = 8;
-    pub(super) const MS_REMOUNT: c_ulong = 32;
-    pub(super) const MS_BIND: c_ulong = 4096;
-    pub(super) const MS_REC: c_ulong = 16384;
-    pub(super) const MS_PRIVATE: c_ulong = 1 << 18;
+    pub(crate) const MS_RDONLY: c_ulong = 1;
+    pub(crate) const MS_NOSUID: c_ulong = 2;
+    pub(crate) const MS_NODEV: c_ulong = 4;
+    pub(crate) const MS_NOEXEC: c_ulong = 8;
+    pub(crate) const MS_REMOUNT: c_ulong = 32;
+    pub(crate) const MS_BIND: c_ulong = 4096;
+    pub(crate) const MS_REC: c_ulong = 16384;
+    pub(crate) const MS_PRIVATE: c_ulong = 1 << 18;
+    /// umount2's lazy detach: the mount and every mount under it.
+    pub(crate) const MNT_DETACH: c_int = 2;
     const CLONE_NEWNS: c_int = 0x0002_0000;
 
     // SAFETY: unshare(2) and mount(2) have these signatures in every Linux
@@ -274,11 +277,13 @@ mod sys {
             flags: c_ulong,
             data: *const c_void,
         ) -> c_int;
+        #[link_name = "umount2"]
+        fn umount2_2(target: *const c_char, flags: c_int) -> c_int;
     }
 
     /// This thread (the process's only one) in a copy of its mount
     /// namespace.
-    pub(super) fn unshare_mounts() -> Result<(), Error> {
+    pub(crate) fn unshare_mounts() -> Result<(), Error> {
         if unshare(CLONE_NEWNS) == 0 {
             Ok(())
         } else {
@@ -286,7 +291,7 @@ mod sys {
         }
     }
 
-    pub(super) fn mount(
+    pub(crate) fn mount(
         source: Option<&str>,
         target: &str,
         fstype: Option<&str>,
@@ -300,6 +305,18 @@ mod sys {
         // type or data it doesn't need, or a NUL-terminated string that
         // lives to the end of this function.
         let rc = unsafe { mount_2(ptr(&src), ptr(&dst), ptr(&ty), flags, ptr(&opts).cast()) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(Error::last_os_error())
+        }
+    }
+
+    pub(crate) fn umount2(target: &str, flags: c_int) -> Result<(), Error> {
+        let t = CString::new(target).map_err(Error::other)?;
+        // SAFETY: a NUL-terminated string that lives to the end of this
+        // function.
+        let rc = unsafe { umount2_2(t.as_ptr(), flags) };
         if rc == 0 {
             Ok(())
         } else {

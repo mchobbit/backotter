@@ -7,7 +7,10 @@
 //! `--version --json` (BB1); the rustic-bko driver (BB2, rustic/);
 //! system.json, `snapshot_root`, `sequence` and `layouts_since` (BB3,
 //! system.rs and rootmeta.rs); the local store's files and the runs' log
-//! folders (BB4, store.rs).  No command calls the last three yet.  Every
+//! folders (BB4, store.rs); the live tree, its coverage checks, the
+//! systems refused in v1 and the sweep of a killed run's snapshots (BB5,
+//! tree/, special.rs, sweep.rs, tool.rs).  No command calls BB3-BB5 yet
+//! (the `proof` feature's test binary does, for the QEMU proof).  Every
 //! other command, and a run past its first checks, exits 1 "not built
 //! yet": nothing pretends to back up.
 
@@ -23,9 +26,13 @@ pub mod ns;
 pub mod rootmeta;
 pub mod run;
 pub mod rustic;
+pub mod special;
 pub mod state;
 pub mod store;
+pub mod sweep;
 pub mod system;
+pub mod tool;
+pub mod tree;
 
 use cli::Command;
 use exit::{Exit, Stop};

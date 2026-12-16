@@ -1,0 +1,413 @@
+//! The live tree (docs/design/bko-backup.md, Run steps 4 and 8; build step
+//! BB5): the file systems a backup reads, bound read-only at `T/PATH` (T =
+//! `/run/bko-backup/tree`) in the tool's own mount namespace, from the
+//! dump's `storage.backup_sources`, and the checks that nothing on the
+//! machine's disks is left out of it.  A port of bs1-backup's tree
+//! (bs1-common `internal_mounts`, `mount_hints`, `check_coverage`,
+//! `make_tree`, `drop_tree`; bs1-backup `unhinted_check`), widened:
+//!
+//! - `plan`: which sources make the tree (`sources.rs`), every file system
+//!   and ZFS dataset of the recorded disks covered (`coverage.rs`), the
+//!   target on none of them.  Pure, from the dump and the config.
+//! - `others.rs`: every file system the system mounts, or fstab mounts
+//!   without `nofail`, on an internal disk that isn't recorded is left out
+//!   by setup, or refused (a disk added after setup: setup again).  From
+//!   facts gathered on the machine (`facts.rs`).
+//! - `prepare.rs`: before the dump, automounted ESPs walked into (before
+//!   the namespace: a private namespace sees no mount an automount makes
+//!   after it) and Solus's ESP mounted by `clr-boot-manager mount-boot`
+//!   (in the namespace: the system never sees it).
+//! - `build.rs`: the tree itself, and its release.
+//!
+//! Everything is read live in this step (`live` in the capture table): the
+//! snapshots are BB8's.  Nothing here writes to the machine's disks.
+
+pub mod coverage;
+pub mod others;
+pub mod sources;
+
+#[cfg(target_os = "linux")]
+pub mod build;
+#[cfg(target_os = "linux")]
+pub mod facts;
+#[cfg(target_os = "linux")]
+pub mod prepare;
+
+use crate::config::{Config, LeftOutId, Target};
+use crate::exit::{Exit, Stop};
+use bko_holt::json::Value;
+
+/// Where the tree is built, in the tool's namespace.
+pub const TREE_DIR: &str = "/run/bko-backup/tree";
+/// Where hint mounts and datasets nothing mounts are mounted before they
+/// are bound into the tree (`HINT_DIR/N`).
+pub const HINT_DIR: &str = "/run/bko-backup/hint";
+/// The bundle's bko-holt, which runs a hint's command (decision 4).
+pub const BUNDLE_HOLT: &str = "/usr/local/lib/backotter/bko-holt";
+
+/// A dump's mount hint: `mount -t FSTYPE -o OPTIONS DEVICE DIR`, or
+/// `COMMAND` with its last word DIR.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hint {
+    pub device: String,
+    pub fstype: String,
+    pub options: String,
+    pub command: Option<Vec<String>>,
+}
+
+/// Where an entry's files come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin {
+    /// The running system's mount at FROM, bound.
+    Live { from: String },
+    /// The dump's mount hint, for a file system the system doesn't mount.
+    Hint(Hint),
+    /// A ZFS dataset nothing mounts (`canmount=on`, its key loaded),
+    /// mounted read-only for the run (coverage.rs).
+    Unmounted(Hint),
+}
+
+/// One file system in the tree, at PATH.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub path: String,
+    pub fstype: String,
+    /// A device path or a ZFS dataset.
+    pub source: String,
+    /// Its device's kernel name, where the dump has it.
+    pub device: Option<String>,
+    pub subvol: Option<String>,
+    pub origin: Origin,
+}
+
+/// What setup recorded that the tree's checks follow.
+#[derive(Debug, Clone, Copy)]
+pub struct Setup<'a> {
+    pub left_out: &'a [crate::config::LeftOut],
+    /// The local target's file system UUID.
+    pub target_uuid: Option<&'a str>,
+}
+
+impl<'a> Setup<'a> {
+    pub fn of(c: &'a Config) -> Self {
+        Setup {
+            left_out: &c.left_out,
+            target_uuid: match &c.target {
+                Target::Local { uuid } => Some(uuid.as_str()),
+                Target::Rest { .. } => None,
+            },
+        }
+    }
+
+    /// Whether setup left out the file system with UUID U.
+    pub fn left_out_uuid(&self, u: &str) -> bool {
+        self.left_out
+            .iter()
+            .any(|l| matches!(&l.id, LeftOutId::Uuid(x) if x.eq_ignore_ascii_case(u)))
+    }
+
+    /// Whether setup left out dataset DS, or a dataset it is under.
+    pub fn left_out_dataset(&self, ds: &str) -> bool {
+        self.left_out.iter().any(|l| match &l.id {
+            LeftOutId::Dataset(x) => {
+                ds == x
+                    || ds
+                        .strip_prefix(x.as_str())
+                        .is_some_and(|r| r.starts_with('/'))
+            }
+            LeftOutId::Uuid(_) => false,
+        })
+    }
+
+    /// One line per left-out entry, said in every result (Run step 4).
+    pub fn left_out_lines(&self) -> Vec<String> {
+        self.left_out
+            .iter()
+            .map(|l| {
+                let what = match &l.id {
+                    LeftOutId::Uuid(u) => format!("the file system with UUID {u}"),
+                    LeftOutId::Dataset(d) => format!("ZFS dataset {d}"),
+                };
+                match &l.path {
+                    Some(p) => format!("{what} ({p}) is left out: a restore doesn't bring it back"),
+                    None => format!("{what} is left out: a restore doesn't bring it back"),
+                }
+            })
+            .collect()
+    }
+}
+
+/// The reasons a run is refused (exit 3), each with its code, kept in the
+/// order found so all are said at once.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Refusals {
+    pub list: Vec<(&'static str, String)>,
+}
+
+impl Refusals {
+    pub fn add(&mut self, code: &'static str, text: String) {
+        if !self.list.iter().any(|(_, t)| *t == text) {
+            self.list.push((code, text));
+        }
+    }
+
+    /// Ok when there is none; else one Stop (exit 3) with the first's code
+    /// and every reason.
+    ///
+    /// # Errors
+    ///
+    /// There are reasons.
+    pub fn result(self) -> Result<(), Stop> {
+        match self.list.first() {
+            None => Ok(()),
+            Some((code, _)) => {
+                let texts: Vec<String> = self.list.iter().map(|(_, t)| t.clone()).collect();
+                Err(Stop::new(Exit::Refused, code, texts.join("\n")))
+            }
+        }
+    }
+}
+
+/// The tree a run makes, and what is said of what isn't in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    /// Parents first.
+    pub entries: Vec<Entry>,
+    /// Lines for the run's result: sources not on the recorded disks, file
+    /// systems and datasets left out by setup, datasets mounted for the run.
+    pub said: Vec<String>,
+}
+
+/// The tree for LAYOUT (the dump made with one `--only-disk` per recorded
+/// disk) and SETUP: its entries, and each check of Run step 4 that reads
+/// only the dump.
+///
+/// # Errors
+///
+/// Refused (exit 3), every reason said: a source the backup can't read
+/// (no `/` on the recorded disks, a source nothing mounts and no hint
+/// mounts, a raw one), a file system on a recorded disk nothing mounts, a
+/// dataset whose key isn't loaded or that nothing mounts and load wouldn't
+/// either, the target on a recorded disk.  Bad layout: exit 1.
+pub fn plan(layout: &Value, setup: &Setup<'_>) -> Result<Plan, Stop> {
+    let srcs = sources::parse(layout).map_err(|e| Stop::new(Exit::Failed, "layout", e))?;
+    let pools = sources::layout_pools(layout);
+    let mut r = Refusals::default();
+    let (mut entries, mut said) = sources::select(&srcs, &pools, &mut r);
+    if !entries.iter().any(|e| e.path == "/") {
+        r.add(
+            "no_root",
+            "the dump's backup sources have no / on the recorded disks: the root file system must be on one (a system whose tree has no /, as Tiny Hat's, isn't backed up by this bko-backup)".into(),
+        );
+    }
+    let devs = coverage::devices(layout);
+    coverage::target(&devs, setup, &mut r);
+    coverage::filesystems(&devs, &entries, setup, &mut said, &mut r);
+    coverage::zfs(
+        &coverage::datasets(layout),
+        &mut entries,
+        setup,
+        &mut said,
+        &mut r,
+    );
+    r.result()?;
+    Ok(Plan { entries, said })
+}
+
+/// Whether P is a plain absolute path: `/`, or `/` and components that
+/// are neither empty, `.` nor `..`, with no NUL and no `/` at its end.
+pub fn path_ok(p: &str) -> bool {
+    p == "/"
+        || (p.starts_with('/')
+            && !p.contains('\0')
+            && p[1..]
+                .split('/')
+                .all(|c| !c.is_empty() && c != "." && c != ".."))
+}
+
+/// P's components (none for `/`).
+pub fn components(p: &str) -> Vec<&str> {
+    p.split('/').filter(|c| !c.is_empty()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::LeftOut;
+
+    #[test]
+    fn paths() {
+        for p in ["/", "/a", "/a b/c", "/.bko-holt"] {
+            assert!(path_ok(p), "{p}");
+        }
+        for p in ["", "a", "/a/", "//a", "/a//b", "/a/./b", "/a/..", "/a\0b"] {
+            assert!(!path_ok(p), "{p:?}");
+        }
+        assert!(components("/").is_empty());
+        assert_eq!(components("/a/b"), ["a", "b"]);
+    }
+
+    #[test]
+    fn setup_matches() {
+        let lo = [
+            LeftOut {
+                id: LeftOutId::Uuid("AB-CD".into()),
+                path: Some("/srv".into()),
+            },
+            LeftOut {
+                id: LeftOutId::Dataset("tank/a".into()),
+                path: None,
+            },
+        ];
+        let s = Setup {
+            left_out: &lo,
+            target_uuid: None,
+        };
+        assert!(s.left_out_uuid("ab-cd") && !s.left_out_uuid("ab"));
+        assert!(s.left_out_dataset("tank/a") && s.left_out_dataset("tank/a/b"));
+        assert!(!s.left_out_dataset("tank/ab") && !s.left_out_dataset("tank"));
+        let l = s.left_out_lines();
+        assert_eq!(
+            l[0],
+            "the file system with UUID AB-CD (/srv) is left out: a restore doesn't bring it back"
+        );
+        assert_eq!(
+            l[1],
+            "ZFS dataset tank/a is left out: a restore doesn't bring it back"
+        );
+    }
+
+    fn corpus(name: &str) -> Value {
+        let p = format!(
+            "{}/../holt/tests/corpus/{name}/src.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        bko_holt::json::parse(&std::fs::read_to_string(&p).unwrap()).unwrap()
+    }
+
+    const NONE: Setup<'static> = Setup {
+        left_out: &[],
+        target_uuid: None,
+    };
+
+    fn shown(p: &Plan) -> Vec<String> {
+        p.entries
+            .iter()
+            .map(|e| {
+                let how = match &e.origin {
+                    Origin::Live { from } if *from == e.path => "live",
+                    Origin::Live { .. } => "moved",
+                    Origin::Hint(_) => "hint",
+                    Origin::Unmounted(_) => "unmounted",
+                };
+                format!("{} {} {how}", e.path, e.source)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn corpus_trees() {
+        let p = plan(&corpus("void-zbm-enc"), &NONE).unwrap();
+        assert_eq!(
+            shown(&p),
+            [
+                "/ zroot/ROOT/void live",
+                "/boot/efi /dev/vda1 live",
+                "/home zroot/home live",
+                "/run/bko-be/void-6.18 zroot/ROOT/void-6.18 hint",
+            ]
+        );
+        assert!(p.said.is_empty());
+        let p = plan(&corpus("solus49"), &NONE).unwrap();
+        assert_eq!(p.entries.len(), 2);
+        let p = plan(&corpus("bs1-ubuntu2610-zfsenc"), &NONE).unwrap();
+        assert_eq!(p.entries.len(), 18);
+        // No / (Tiny Hat): refused, as Ubuntu Core is (special.rs first).
+        let s = plan(&corpus("tinyhat64"), &NONE).unwrap_err();
+        assert_eq!((s.exit, s.code), (Exit::Refused, "no_root"));
+        // Proxmox's ESPs, which nothing mounts (special.rs refuses it first).
+        let s = plan(&corpus("proxmox9-mirror"), &NONE).unwrap_err();
+        assert_eq!(s.code, "uncovered");
+        assert_eq!(s.text.lines().count(), 2, "{}", s.text);
+    }
+
+    /// F16: an encrypted dataset with its key unloaded, a canmount=noauto
+    /// one nothing mounts, one canmount=on nothing mounts.
+    #[test]
+    fn corpus_datasets() {
+        let mut l = corpus("void-zbm-enc");
+        let add = bko_holt::json::parse(
+            r#"[{"name": "zroot/locked", "type": "filesystem", "mountpoint": "/locked", "canmount": "on", "mounted": "no", "keystatus": "unavailable", "encryption": "aes-256-gcm", "encryptionroot": "zroot/locked"},
+                {"name": "zroot/noauto", "type": "filesystem", "mountpoint": "/srv/noauto", "canmount": "noauto", "mounted": "no", "keystatus": "available"},
+                {"name": "zroot/data", "type": "filesystem", "mountpoint": "/data", "canmount": "on", "mounted": "no", "keystatus": "available"}]"#,
+        )
+        .unwrap();
+        l.at_mut(&["storage", "zfs", "tools", "datasets"])
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .extend(add.as_array().unwrap().iter().cloned());
+        let s = plan(&l, &NONE).unwrap_err();
+        assert_eq!((s.exit, s.code), (Exit::Refused, "zfs_key"));
+        let lines: Vec<&str> = s.text.lines().collect();
+        assert_eq!(lines.len(), 2, "{}", s.text);
+        assert!(lines[0].starts_with(
+            "ZFS dataset zroot/locked (/locked) is encrypted and its key isn't loaded"
+        ));
+        assert!(lines[1].starts_with(
+            "ZFS dataset zroot/noauto (canmount=noauto, mountpoint /srv/noauto) isn't mounted"
+        ));
+        let lo = [
+            LeftOut {
+                id: LeftOutId::Dataset("zroot/locked".into()),
+                path: Some("/locked".into()),
+            },
+            LeftOut {
+                id: LeftOutId::Dataset("zroot/noauto".into()),
+                path: None,
+            },
+        ];
+        let p = plan(
+            &l,
+            &Setup {
+                left_out: &lo,
+                target_uuid: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            shown(&p).contains(&"/data zroot/data unmounted".to_string()),
+            "{:?}",
+            shown(&p)
+        );
+        assert_eq!(p.said.len(), 3, "{:?}", p.said);
+        // The target on a recorded disk: the ESP's UUID.
+        let esp = coverage::devices(&l)
+            .into_iter()
+            .find(|d| d.name == "vda1")
+            .and_then(|d| d.uuid)
+            .unwrap();
+        let s = plan(
+            &l,
+            &Setup {
+                left_out: &lo,
+                target_uuid: Some(&esp),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(s.code, "target_recorded");
+    }
+
+    #[test]
+    fn refusals_all_said() {
+        let mut r = Refusals::default();
+        assert!(r.clone().result().is_ok());
+        r.add("a", "one".into());
+        r.add("b", "two".into());
+        r.add("c", "one".into());
+        let s = r.result().unwrap_err();
+        assert_eq!(
+            (s.exit, s.code, s.text.as_str()),
+            (Exit::Refused, "a", "one\ntwo")
+        );
+    }
+}

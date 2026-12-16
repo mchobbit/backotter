@@ -957,6 +957,46 @@ Also refused: a file system on an internal disk the tree doesn't cover and
 setup didn't leave out; a ZFS dataset whose key isn't loaded; a token-only
 LUKS volume; a target on a recorded disk; a root not on a recorded disk.
 
+*Built (BB5, backup/src/tree/ (plan, coverage, others, facts, build,
+prepare), special.rs, sweep.rs, tool.rs; nothing calls them until BB6;
+the test-only `bko-backup-proof`, Cargo feature `proof`, never shipped,
+runs them through a real backup for the QEMU proof; root test
+tests/tree_root.rs).*  Where this spec left it open:
+- A `canmount=noauto` dataset nothing mounts (F16's second case) is
+  refused, not read from its snapshot: bko-holt load mounts only the
+  `noauto` datasets the dump saw mounted, so its files would come back
+  into its parent's directory, under a dataset left empty.  Reading it
+  needs a dump and load change (holt, the user's call).  The dump's own
+  hints (an inactive ZFS boot environment's) are read as before; a
+  `canmount=on` dataset nothing mounts, its key loaded, is mounted
+  read-only for the run and said.
+- Coverage counts every device the dump probed as a file system (not
+  bs1-common's list of types), through every stack; a file system another
+  device of which is covered (a multi-device btrfs) is covered; setup's
+  left-out list is honoured on the recorded disks too (by UUID, or a
+  dataset and those under it), said in the result.
+- Other disks: USB and SD disks count as removable; a disk fstab names
+  without `nofail` (or `noauto`) is internal whatever sysfs says.
+- Automounts are walked into before the namespace is entered (a private
+  namespace never sees a mount an automount makes later); Solus's ESP is
+  mounted by `clr-boot-manager mount-boot` inside it.
+- A source whose mount point the tree hasn't (`/run/bko-be/NAME` under
+  the root file system's empty `/run`) gets the deepest existing
+  directory staged: it must be empty on its source (else refused), a
+  read-only tmpfs over it in the tree, the source directory's own metadata
+  put on its root with load's `rootmeta::apply`.
+- A live source must be its file system's root (a btrfs subvolume's own),
+  else refused: a bind of one directory would be backed up as the whole.
+  Each bind is checked in the mount table (device, root, read-only).
+- Hint commands run `bko-holt ro-mount`/`xfs-mount` from the bundle
+  without `--archiver`: those subcommands run no archiver and take none.
+- A system whose tree has no `/` (Tiny Hat, Ubuntu Core) is refused
+  (`no_root`).
+- The sweep's names: ZFS `@bko-backup-<stamp>`, LVs `bko-backup-<stamp>`
+  tagged `bko-backup` with an origin, btrfs
+  `/.bko-backup-snap/<stamp>/<subvolid>` subvolumes; `<stamp>` a run's
+  log stamp (`YYYYMMDD-HHMMSS[-N]`); BB8 makes them with `sweep::snap_name`.
+
 ## Testing
 
 - **Unit** (`testvm/holt-warm test TAG` for the bko-holt side; the

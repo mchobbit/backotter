@@ -1,0 +1,400 @@
+//! File systems on the machine's other disks (docs/design/bko-backup.md,
+//! Run step 4, third rule; Setup step 3): every file system the system
+//! mounts, or fstab mounts without `nofail` (and not `noauto`), on an
+//! internal disk that isn't recorded must be left out by setup (said in
+//! the result), else the run is refused: a disk added after setup needs
+//! setup again (planted fault F15).  A disk is internal when it is neither
+//! removable nor on USB (nor an SD card), or when fstab names a file
+//! system of it without `nofail` (the restored system would wait for it at
+//! boot).  The target's own file system and the tool's own mounts are
+//! never judged; nor are file systems with no block device (network ones).
+//!
+//! Pure: the machine's facts are gathered by `facts.rs`.
+
+use super::Setup;
+use super::sources::pool_of;
+use bko_holt::mounts::{FstabEntry, Mount};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A whole disk.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Disk {
+    pub removable: bool,
+    pub usb: bool,
+    /// An SD card (`mmcblkN` whose device type is `SD`).
+    pub sd: bool,
+    pub model: Option<String>,
+    pub serial: Option<String>,
+    pub size_bytes: u64,
+}
+
+/// What the machine shows, gathered once (`facts::gather`).
+#[derive(Debug, Clone, Default)]
+pub struct Facts {
+    /// The mount table (the tool's own namespace).
+    pub mounts: Vec<Mount>,
+    pub fstab: Vec<FstabEntry>,
+    /// A mount's source, an fstab spec, or a `MAJ:MIN`, to the kernel name
+    /// of its block device.
+    pub resolve: BTreeMap<String, String>,
+    /// Each block device's whole disks, through partitions and stacks.
+    pub disks_of: BTreeMap<String, Vec<String>>,
+    pub disks: BTreeMap<String, Disk>,
+    /// A block device's file system UUID.
+    pub uuid_of: BTreeMap<String, String>,
+    /// Each imported pool's vdevs, by kernel name.
+    pub pools: BTreeMap<String, Vec<String>>,
+}
+
+/// Mounts the tool makes for itself: never judged.
+pub const OWN_MOUNTS: &str = "/run/bko-backup";
+
+fn has_opt(options: &str, o: &str) -> bool {
+    options.split(',').any(|x| x == o)
+}
+
+impl Facts {
+    /// The block devices a mount of FSTYPE from SOURCE (device number
+    /// DEVNO) rests on: a pool's vdevs for ZFS, else its device.
+    fn devices(&self, fstype: &str, source: &str, devno: Option<&str>) -> Vec<String> {
+        if fstype == "zfs" {
+            return self.pools.get(pool_of(source)).cloned().unwrap_or_default();
+        }
+        self.resolve
+            .get(source)
+            .or_else(|| {
+                devno
+                    .filter(|d| !d.starts_with("0:"))
+                    .and_then(|d| self.resolve.get(d))
+            })
+            .cloned()
+            .into_iter()
+            .collect()
+    }
+
+    fn disks_under(&self, devs: &[String]) -> BTreeSet<String> {
+        devs.iter()
+            .flat_map(|d| self.disks_of.get(d).cloned().unwrap_or_default())
+            .collect()
+    }
+
+    fn disk_shown(&self, d: &str) -> String {
+        let Some(x) = self.disks.get(d) else {
+            return d.to_string();
+        };
+        let mut parts = Vec::new();
+        if let Some(m) = &x.model {
+            parts.push(m.clone());
+        }
+        if x.size_bytes > 0 {
+            parts.push(bko_holt::report::human(x.size_bytes));
+        }
+        if let Some(s) = &x.serial {
+            parts.push(format!("serial {s}"));
+        }
+        if parts.is_empty() {
+            d.to_string()
+        } else {
+            format!("{d} ({})", parts.join(", "))
+        }
+    }
+}
+
+/// An fstab entry the restored system mounts at boot and waits for: a
+/// file system at an absolute path, not swap, `noauto`, `nofail`, a bind
+/// or a pseudo file system.
+pub fn waited_for(e: &FstabEntry) -> bool {
+    e.file.starts_with('/')
+        && e.vfstype != "swap"
+        && !matches!(
+            e.vfstype.as_str(),
+            "proc" | "sysfs" | "devpts" | "tmpfs" | "devtmpfs" | "none" | "nfs" | "nfs4" | "cifs"
+        )
+        && !["noauto", "nofail", "bind", "rbind", "_netdev"]
+            .iter()
+            .any(|o| has_opt(&e.options, o))
+}
+
+/// One check's state: what was judged, said and refused.
+struct Judge<'a> {
+    recorded: &'a BTreeSet<String>,
+    setup: &'a Setup<'a>,
+    facts: &'a Facts,
+    /// Disks fstab names without `nofail`: internal, whatever sysfs says.
+    fstab_disks: BTreeSet<String>,
+    judged: BTreeSet<String>,
+    said: Vec<String>,
+    refused: Vec<String>,
+}
+
+impl Judge<'_> {
+    fn internal(&self, d: &str) -> bool {
+        self.fstab_disks.contains(d)
+            || self
+                .facts
+                .disks
+                .get(d)
+                .is_some_and(|x| !(x.removable || x.usb || x.sd))
+    }
+
+    fn is_target(&self, devs: &[String]) -> bool {
+        self.setup.target_uuid.is_some_and(|t| {
+            devs.iter().any(|d| {
+                self.facts
+                    .uuid_of
+                    .get(d)
+                    .is_some_and(|u| u.eq_ignore_ascii_case(t))
+            })
+        })
+    }
+
+    /// WHAT, a file system of FSTYPE from SOURCE on block devices DEVS.
+    fn judge(&mut self, what: &str, fstype: &str, source: &str, devs: &[String]) {
+        if devs.is_empty() || self.is_target(devs) {
+            return;
+        }
+        let disks = self.facts.disks_under(devs);
+        if disks.is_empty() || disks.iter().any(|d| self.recorded.contains(d)) {
+            return;
+        }
+        let inner: Vec<&String> = disks.iter().filter(|d| self.internal(d)).collect();
+        if inner.is_empty() {
+            return;
+        }
+        let key = if fstype == "zfs" {
+            source.to_string()
+        } else {
+            devs.join(",")
+        };
+        if !self.judged.insert(key) {
+            return;
+        }
+        let left = if fstype == "zfs" {
+            self.setup.left_out_dataset(source)
+        } else {
+            devs.iter()
+                .filter_map(|d| self.facts.uuid_of.get(d))
+                .any(|u| self.setup.left_out_uuid(u))
+        };
+        let on: Vec<String> = inner.iter().map(|d| self.facts.disk_shown(d)).collect();
+        if left {
+            self.said.push(format!(
+                "{what} on {}: left out by setup: a restore doesn't bring it back",
+                on.join(", ")
+            ));
+        } else {
+            self.refused.push(format!(
+                "{what} is on {}, an internal disk setup didn't record: run setup again, to record the disk or leave this file system out",
+                on.join(", ")
+            ));
+        }
+    }
+}
+
+/// The third rule of Run step 4 against FACTS: RECORDED the recorded
+/// disks (the dump's `storage.disks`).  Returns what is said (each left-out
+/// file system seen) and the refusals.
+pub fn check(
+    recorded: &BTreeSet<String>,
+    setup: &Setup<'_>,
+    facts: &Facts,
+) -> (Vec<String>, Vec<String>) {
+    let fstab_disks = facts
+        .fstab
+        .iter()
+        .filter(|e| waited_for(e))
+        .flat_map(|e| facts.disks_under(&facts.devices(&e.vfstype, &e.spec, None)))
+        .collect();
+    let mut j = Judge {
+        recorded,
+        setup,
+        facts,
+        fstab_disks,
+        judged: BTreeSet::new(),
+        said: Vec::new(),
+        refused: Vec::new(),
+    };
+    for m in &facts.mounts {
+        if !bko_holt::mounts::is_layout_mount(m)
+            || m.target == OWN_MOUNTS
+            || m.target.starts_with(&format!("{OWN_MOUNTS}/"))
+        {
+            continue;
+        }
+        let devs = facts.devices(&m.fstype, &m.source, Some(&m.devno));
+        let what = format!("{} ({} {})", m.target, m.fstype, m.source);
+        j.judge(&what, &m.fstype, &m.source, &devs);
+    }
+    for e in facts.fstab.iter().filter(|e| waited_for(e)) {
+        let devs = facts.devices(&e.vfstype, &e.spec, None);
+        let what = format!("fstab's {} ({} {})", e.file, e.vfstype, e.spec);
+        j.judge(&what, &e.vfstype, &e.spec, &devs);
+    }
+    (j.said, j.refused)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{LeftOut, LeftOutId};
+
+    fn mount(target: &str, fstype: &str, source: &str, devno: &str) -> Mount {
+        Mount {
+            id: 1,
+            parent: 0,
+            devno: devno.into(),
+            root: "/".into(),
+            target: target.into(),
+            options: "rw".into(),
+            fstype: fstype.into(),
+            source: source.into(),
+            super_options: String::new(),
+        }
+    }
+
+    fn fstab(spec: &str, file: &str, ty: &str, opts: &str) -> FstabEntry {
+        FstabEntry {
+            spec: spec.into(),
+            file: file.into(),
+            vfstype: ty.into(),
+            options: opts.into(),
+            freq: 0,
+            passno: 0,
+        }
+    }
+
+    fn facts() -> Facts {
+        let mut f = Facts::default();
+        let disk = |removable: bool, usb: bool| Disk {
+            removable,
+            usb,
+            model: Some("M".into()),
+            serial: Some("S".into()),
+            size_bytes: 1 << 30,
+            ..Disk::default()
+        };
+        f.disks.insert("vda".into(), disk(false, false));
+        f.disks.insert("vdb".into(), disk(false, false));
+        f.disks.insert("sdc".into(), disk(false, true));
+        f.disks.insert("sdd".into(), disk(true, false));
+        for (dev, d) in [
+            ("vda2", "vda"),
+            ("vdb1", "vdb"),
+            ("vdb2", "vdb"),
+            ("sdc1", "sdc"),
+            ("sdd1", "sdd"),
+            ("dm-0", "vdb"),
+        ] {
+            f.disks_of.insert(dev.into(), vec![d.into()]);
+            f.resolve.insert(format!("/dev/{dev}"), dev.into());
+            f.uuid_of.insert(dev.into(), format!("u-{dev}"));
+        }
+        f.resolve.insert("UUID=u-vdb2".into(), "vdb2".into());
+        f.resolve.insert("UUID=u-sdd1".into(), "sdd1".into());
+        f.resolve.insert("253:0".into(), "dm-0".into());
+        f.pools.insert("tank".into(), vec!["vdb1".into()]);
+        f.mounts = vec![
+            mount("/", "ext4", "/dev/vda2", "254:2"),
+            mount("/srv", "xfs", "/dev/vdb1", "254:17"),
+            mount("/media/usb", "ext4", "/dev/sdc1", "8:33"),
+            mount("/run/bko-backup/target", "ext4", "/dev/vdb2", "254:18"),
+            mount("/proc", "proc", "proc", "0:22"),
+            mount("/nfs", "nfs4", "host:/x", "0:55"),
+            mount("/tank/a", "zfs", "tank/a", "0:60"),
+            mount("/lv", "ext4", "/dev/mapper/vg-lv", "253:0"),
+        ];
+        f.fstab = vec![
+            fstab("UUID=u-vdb2", "/data", "ext4", "defaults"),
+            fstab("UUID=u-sdd1", "/backup", "ext4", "defaults,nofail"),
+        ];
+        f
+    }
+
+    #[test]
+    fn other_internal_disks() {
+        let recorded: BTreeSet<String> = ["vda".to_string()].into();
+        let setup = Setup {
+            left_out: &[],
+            target_uuid: Some("U-SDC1"),
+        };
+        let (said, refused) = check(&recorded, &setup, &facts());
+        assert!(said.is_empty(), "{said:?}");
+        // /srv, the zfs dataset, the LV by its device number, fstab's /data;
+        // never /, /media/usb (USB, and the target), /run/bko-backup, /proc,
+        // /nfs, nor /backup (nofail, removable).
+        assert_eq!(refused.len(), 4, "{refused:#?}");
+        assert!(
+            refused[0].starts_with("/srv (xfs /dev/vdb1) is on vdb (M, 1 GiB, serial S)"),
+            "{}",
+            refused[0]
+        );
+        assert!(refused[1].starts_with("/tank/a (zfs tank/a)"));
+        assert!(refused[2].starts_with("/lv (ext4 /dev/mapper/vg-lv)"));
+        assert!(refused[3].starts_with("fstab's /data (ext4 UUID=u-vdb2)"));
+    }
+
+    #[test]
+    fn left_out_said() {
+        let recorded: BTreeSet<String> = ["vda".to_string()].into();
+        let lo = [
+            LeftOut {
+                id: LeftOutId::Uuid("U-VDB1".into()),
+                path: None,
+            },
+            LeftOut {
+                id: LeftOutId::Uuid("u-vdb2".into()),
+                path: None,
+            },
+            LeftOut {
+                id: LeftOutId::Uuid("u-dm-0".into()),
+                path: None,
+            },
+            LeftOut {
+                id: LeftOutId::Dataset("tank".into()),
+                path: None,
+            },
+        ];
+        let setup = Setup {
+            left_out: &lo,
+            target_uuid: None,
+        };
+        let (said, refused) = check(&recorded, &setup, &facts());
+        assert!(refused.is_empty(), "{refused:#?}");
+        assert_eq!(said.len(), 4, "{said:#?}");
+        // vdb recorded: nothing about it is judged.
+        let recorded: BTreeSet<String> = ["vda".to_string(), "vdb".to_string()].into();
+        let (said, refused) = check(
+            &recorded,
+            &Setup {
+                left_out: &[],
+                target_uuid: None,
+            },
+            &facts(),
+        );
+        assert!(
+            said.is_empty() && refused.is_empty(),
+            "{said:?} {refused:?}"
+        );
+    }
+
+    #[test]
+    fn fstab_makes_internal() {
+        let mut f = facts();
+        f.fstab
+            .push(fstab("UUID=u-sdd1", "/b2", "ext4", "defaults"));
+        let recorded: BTreeSet<String> = ["vda".to_string(), "vdb".to_string()].into();
+        let (_, refused) = check(
+            &recorded,
+            &Setup {
+                left_out: &[],
+                target_uuid: None,
+            },
+            &f,
+        );
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(refused[0].starts_with("fstab's /b2"), "{refused:?}");
+        assert!(!waited_for(&fstab("/dev/x", "/a", "ext4", "noauto,user")));
+        assert!(!waited_for(&fstab("/dev/x", "none", "swap", "sw")));
+        assert!(waited_for(&fstab("/dev/x", "/a", "xfs", "defaults")));
+    }
+}

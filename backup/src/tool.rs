@@ -1,0 +1,132 @@
+//! The system's own tools (mount, zpool, zfs, lvs, btrfs, clr-boot-manager,
+//! systemd-detect-virt) run as children: found in the system's own
+//! directories only (never the caller's PATH), with an environment of
+//! their own (`PATH` those directories, `LC_ALL=C`), standard input empty,
+//! a timeout, and the parent-death signal rustic-bko's calls get
+//! (rustic/exec.rs).  They run in the tool's mount namespace, so a mount
+//! one makes is the tool's alone.
+
+use crate::rustic::exec::{self, Call, End};
+use crate::rustic::redact::Redactor;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Where the system's tools are looked for, in this order.
+pub const DIRS: &[&str] = &["/usr/sbin", "/usr/bin", "/sbin", "/bin"];
+
+/// The children's `PATH`.
+pub const PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// NAME in `DIRS`: the first that is an executable file.
+pub fn which(name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    DIRS.iter().map(|d| Path::new(d).join(name)).find(|p| {
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
+}
+
+/// What a tool gave.
+#[derive(Debug)]
+pub struct Out {
+    pub end: End,
+    pub stdout: String,
+    /// Its standard error, its last lines.
+    pub stderr: String,
+}
+
+impl Out {
+    pub fn ok(&self) -> bool {
+        self.end == End::Exit(0)
+    }
+
+    /// `EXE ARGS ended ...: LAST LINES OF STDERR`.
+    pub fn why(&self, shown: &str) -> String {
+        let tail: Vec<&str> = self.stderr.lines().rev().take(3).collect();
+        let tail: Vec<&str> = tail.into_iter().rev().collect();
+        if tail.is_empty() {
+            format!("`{shown}` {}", self.end)
+        } else {
+            format!("`{shown}` {}: {}", self.end, tail.join(" / "))
+        }
+    }
+}
+
+/// Runs EXE with ARGS, stopped after TIMEOUT.
+///
+/// # Errors
+///
+/// It couldn't be started.
+pub fn run(exe: &Path, args: &[String], timeout: Duration) -> Result<Out, String> {
+    let env = vec![
+        ("PATH".to_string(), PATH.to_string()),
+        ("LC_ALL".to_string(), "C".to_string()),
+    ];
+    let redactor = Redactor::new();
+    let ran = exec::run(
+        &Call {
+            exe,
+            argv: args,
+            env: &env,
+            stdout_max: 64 << 20,
+            timeout: Some(timeout),
+            redactor: &redactor,
+            stop: None,
+            log: None,
+        },
+        &mut |_| {},
+    )
+    .map_err(|e| format!("{}: {e}", exe.display()))?;
+    Ok(Out {
+        end: ran.end,
+        stdout: String::from_utf8_lossy(&ran.stdout).into_owned(),
+        stderr: ran.stderr.join("\n"),
+    })
+}
+
+/// Runs the system's tool NAME (`which`) with ARGS.
+///
+/// # Errors
+///
+/// It isn't installed, or couldn't be started.
+pub fn system(name: &str, args: &[&str], timeout: Duration) -> Result<Out, String> {
+    let exe = which(name).ok_or_else(|| format!("{name} isn't installed (in {PATH})"))?;
+    let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+    run(&exe, &args, timeout)
+}
+
+/// The command line as said: `NAME ARG...`.
+pub fn shown(name: &str, args: &[&str]) -> String {
+    std::iter::once(name)
+        .chain(args.iter().copied())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_and_runs() {
+        let Some(sh) = which("sh") else {
+            return;
+        };
+        let o = run(
+            &sh,
+            &["-c".into(), "echo $PATH; echo oops >&2; exit 3".into()],
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(o.end, End::Exit(3));
+        assert_eq!(o.stdout.trim(), PATH);
+        assert!(!o.ok());
+        assert_eq!(o.why("sh -c x"), "`sh -c x` exited 3: oops");
+        assert!(which("no-such-tool-here").is_none());
+        assert!(
+            system("no-such-tool-here", &[], Duration::from_secs(1))
+                .unwrap_err()
+                .contains("isn't installed")
+        );
+        assert_eq!(shown("mount", &["-t", "zfs"]), "mount -t zfs");
+    }
+}

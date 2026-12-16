@@ -87,7 +87,12 @@ Each host needs, once:
 - `/bkoscratch/backshot2/bin/`: `bko-holt` (the build under test: a static
   build of this tree's holt, `build-holt.sh linux`), `bs2_plan` (`cargo test
   --release --no-run --test bs2_plan`'s binary) and `caps.json` (`bs2-host caps`);
-  the same on every host (`bs2 bin FROM` copies one host's to the others);
+  the same on every host (`bs2 bin FROM` copies one host's to the others).
+  bin/ is copied by hand, so it falls behind: a preparation says so when
+  bin/'s bko-holt (no `BS2_HOLT`) is another build, more than a day older
+  than the host's promoted `~/backotter-work/holt-bin/linux/bko-holt`
+  (`old_holt()`: a warning, never a refusal; bin/'s of 2026-12-01 refused
+  Deepin 25 at its dump, 2026-12-16);
 - ht1.sh's (`/bkoscratch/holttest1d/bin/`'s debs, the rescuers).
 
 Times (`SECS` in bs2): tier 1 measured ~155 s a case (2026-11-11, cinqcent,
@@ -620,6 +625,14 @@ then:
   loop-mounted read-only (2.0 GiB to 0.2).  A copy without `/usr/bin/env`,
   which every dry run runs, is never fresh, so the partitions' copy made
   before that is copied anew.
+  deepin 25 (deepin25) is the same: its Roota's /usr and /etc are empty,
+  overlays of layers on Roota and `_dde_data` at boot, so a raw copy had no
+  /usr/bin/env and took the layers whole (13.9 GiB, never fresh: tier 0
+  died "its tools here aren't its generation", bs2a-20261216-0354).  Its
+  tools are `/usr` and `/etc` as its default deployment boots them
+  (`deepin_view()`: ostree_paths.py's `deepin_layers()`, each a read-only
+  overlay of its layers, as vm-chroot mounts them on a read-only image),
+  without `/persistent`, `/ostree` and `/sysroot`.
 - **Older preparations pruned**: each `bs2-host source` removes every
   preparation but the current that no live work refers to
   (`prune_preps()`: no process has a file or cwd in it, no mount shows a

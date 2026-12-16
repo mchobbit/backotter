@@ -76,7 +76,10 @@
 # same) backs BKO_WORK's vms/ubuntu26-uefi up to a first stick, then restores
 # it from RAM with "Restore this PC", that stick plugged in as another disk
 # (its backup and the restored disks, about 5 GiB, in TMPDIR: img-lanes.sh's
-# floor holds them).
+# floor holds them).  bios-boot-env (the same; since 2026-12-16) boots a
+# boot.env default with noise on the serial line during GRUB's countdown, which
+# must go on (boot-test.py's boot-env-serial-noise), then a boot.env GRUB must
+# ignore: two short boots, nothing beyond the overlays in TMPDIR.
 #
 # Provenance (docs/design/img-speed.md §3, C7): the inputs' digests are taken
 # when the build starts (img_inputs.py digest; for FreeBSD once its builder is
@@ -102,7 +105,7 @@
 # build's own lock); BKO_IMG_RETAIN=0 skips it.
 set -u
 # The boot modes each image is tested in (img_inputs.py's tests digest reads these two lines).
-MODES_linux="bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick uefi-toram uefi-toram-repo uefi-backup-ram uefi-restore-ram-otherdisk"
+MODES_linux="bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick uefi-toram uefi-toram-repo uefi-backup-ram uefi-restore-ram-otherdisk bios-boot-env"
 MODES_other="bios uefi"
 REFRESH=""
 if [[ ${1:-} == --refresh-from ]]; then REFRESH=${2:-}; shift 2 || exit 2; fi

@@ -119,7 +119,8 @@ with no Linux boot. On arm64 the serial name is `ttyAMA0`, as today.
    A firmware that reads the port itself (OVMF's TerminalDxe, a BMC's console
    redirection) still hands its keys to GRUB's console, so QEMU checks this
    under BIOS only (boot mode `bios-boot-env`: boot-test.py `--boot-env`,
-   check `boot-env-serial-noise`).
+   check `boot-env-serial-noise`). Every image round's Linux boot check and
+   ImgTest2's `img:linux` run that mode (user, 2026-12-16).
    `bko-holt stick --boot-default ID [--boot-timeout N]` writes the file (GRUB's
    1024-byte environment block); `--boot-default none` removes it. Absent on
    every image, so a stick never boots anything by itself unless someone asked.
@@ -195,7 +196,8 @@ only) keeps working for scripts and tests; no GRUB entry uses it.
   check the restore entries are hidden without a backup change to "shown,
   and the chooser says no backups found".
 - The image round's Linux boot check and ImgTest2's `img:linux` add
-  `uefi-backup-ram` (about 3 minutes).
+  `uefi-backup-ram` (about 3 minutes), and since 2026-12-16 `bios-boot-env`
+  (two short boots, about 2 minutes; "Headless boxes").
 
 ## Open questions (recommendations first)
 

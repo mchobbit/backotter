@@ -122,7 +122,7 @@ bootstrap rows, 11 more set aside (rows.json `waiting`, below).
 |---|---|---|---|---|
 | a100 | `a100.conf` | Samsung 512 GB `S7XMNF0Y787118` | Secure Boot off (since 2026-12-01); its own runs from mybig512 | 35 library (955) |
 | x13 | `x13.conf` | Micron 256 GB `214532A60C34` | 256 GB disk; stick in a laptop port, never a hub; USB Ethernet only | 12 library, 2 bootstrap (559) |
-| g3 | `g3.conf` | TWSC 512 GB SATA `TTSMA259LX00914` | the stick's switch (README, "g3's switch"); full runs so far: TUXEDO, ZimaOS, CentOS, Debian 14, Obarun | 3 library, 9 bootstrap (635) |
+| g3 | `g3.conf` | TWSC 512 GB SATA `TTSMA259LX00914` | the stick's switch (README, "g3's switch"); full runs so far: TUXEDO, ZimaOS, CentOS, Debian 14, Obarun, PCLinuxOS | 3 library, 9 bootstrap (635) |
 
 The minutes are rows.json's `est_min` summed. A library row's figure is the
 old table's A+B est. (its round on mybig512, A about R+1, B about 2R+3); a
@@ -892,7 +892,8 @@ succeeds. Now per row, not per run:
   carries every lane's backups and restores, so no sync-hosts or image work
   there meanwhile ("The controller: Bigfoot").
 - **g3 and the bootstraps:** they were written for the A100's NVMe; g3's disk
-  is SATA. TUXEDO, ZimaOS, CentOS and Obarun have run there; the others haven't.
+  is SATA. TUXEDO, ZimaOS, CentOS, Obarun and PCLinuxOS have run there; the
+  others haven't.
 - **Firmware boot entries:** counted after every half (the lane loop).
 - **NVMe wear:** about 120 restores of a few to about 20 GiB each, spread over
   three disks: under 1 TB in all (est.).

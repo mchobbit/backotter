@@ -1520,6 +1520,12 @@
       "dirs": [
        "/bkoscratch/rebuild-inputs/pclinuxos"
       ]
+     },
+     {
+      "name": "openssh-server-9.8p1-2pclos2024.x86_64.rpm",
+      "dirs": [
+       "/bkoscratch/rebuild-inputs/pclinuxos"
+      ]
      }
     ],
     "ok": "BKO-PCLINUXOS-INSTALL-OK",

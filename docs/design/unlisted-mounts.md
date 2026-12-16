@@ -88,9 +88,37 @@ Records: `cinqcent:/bkoscratch/holttest1d/nfm-{old,new}/ubuntu24-unlisted/`
 - NTFS, exFAT, raw images and `esp_image` ESPs mounted by hand: their files
   still go into the filesystem below, now with a note. Leaving them out of
   the restore would be a further restore-output change.
-- The real-hardware check: a BackShot1 rerun of the neon backup on the A100
-  with this bko-holt (p3 should come back with Debian's `/boot`, and the
-  machine should boot through Debian's entry).
+- BackShot1's verify compares the trees as the restored system's own mounts
+  show them, and nothing mounts a by-hand mount after a restore. So a by-hand
+  mount's files show as "missing" until it is mounted as on the source (see
+  the A100 rerun below). Verify could mount, read-only, what the baseline had
+  mounted on the internal disk.
 - On merge: add the two test scripts to classes.json `unmapped_ignore` (as
   55c44d23 did for make-foreign-fallback.sh). Optionally add `load/unlisted.rs`
   to `holt.plan_visible`.
+
+## On the A100: BackShot1 rerun (2026-12-16)
+
+At the user's request ("Approve, rerun A100"), the same neon backup
+(`neon-24.04-20261215-203231`, Debian's p3 mounted by hand at `/mnt/debian`,
+Debian's entry first) was restored again. This used bko-holt 55fd003004e6,
+built from this branch, which already has the GRUB directory fix (main had
+merged `fix/grub-own-dir`).
+
+- **Plan.** It formats p3 with its UUID, then
+  `mount -t ext4 -o defaults /dev/nvme0n1p3 /mnt/bko-target/mnt/debian`,
+  with the note. GRUB goes into `EFI/neon`, and Debian's entry stays first.
+- **Restore.** phase2 PASS. p3 holds `/boot/grub/grub.cfg` again, and neon's
+  own `/mnt/debian` is empty.
+- **Boot.** The machine came up by itself through Debian's entry
+  (`BootCurrent` 002D): Debian's GRUB, then p3's `grub.cfg`, then neon. The
+  run before this fix stopped at `grub>` here.
+- **verify.** The first verify FAILED on 4 "missing" files: p3's `boot`,
+  `boot/grub`, `boot/grub/grub.cfg` and `lost+found` under `mnt/debian`. On
+  the restored system nothing mounts p3, as nothing did on the source until
+  it was mounted by hand. After the same by-hand mount (`mount -o ro
+  /dev/nvme0n1p3 /mnt/debian`), verify PASSED with 0 unexpected differences
+  (238k files compared).
+
+Records: `bigfoot:~/backotter-work/nfm-a100/` (plan, phase2, after-restore,
+verify, verify2, restored-boot).

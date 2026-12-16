@@ -1625,3 +1625,17 @@ the scripts' wiring). Not yet seen on x13: the boot churn the restored
   any of x13's MACs. The next boot was fine. The cause is unknown, since
   NX Overlayroot keeps `/var/log` in the tmpfs and the boot's logs are lost.
   The restored boot's network came up.
+
+## Sparky's key slots with the keyslot fix (approved 2026-12-16)
+
+Merging origin/main brought in SparkyLinux (LUKS1 with `/crypto_keyfile.bin`).
+The key-file keyslot fix (2c1d0ad5, 47e2c3c4) changes Sparky's restore, so
+the user asked for a judge run first. HoltTest1 run `sj1` (chopin, bko-holt
+built from the merge 9693f5e1) gave RESULT PASS. fsmeta found 0 differences
+(the same 360 boot-stage paths as main's `spk1`). The judge found 0
+differences, 8 ignored, of 624 fields. The restored key slots now match the
+source: the passphrase in slot 0 with 5295838 iterations, the key file in
+slot 1 with 5229804. On main, the restore had put them in slots 1 and 2, the
+key file with a measured count (the difference approved on 2026-12-14).
+Records: `chopin:/bkoscratch/holttest1d/sj1/sparky/`.
+**The user approved this restore output on 2026-12-16** ("Approve").

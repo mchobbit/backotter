@@ -924,6 +924,30 @@ fn check_listed(
     ));
     problems.extend(lvm_problem(sys, layout));
     problems.extend(thin_problems(sys, layout));
+    // `--only restore` and `--only boot` write into whatever is mounted at
+    // the tree; no stage of theirs mounts the targets' over another disk's
+    // (audit exec-2-only).  --through's mount row counts neither that one
+    // nor one of the targets' it hides, so its mount stage runs.
+    if let Some(stage @ (Stage::Restore | Stage::Boot)) = opts.only {
+        let targets: Vec<String> = mapping.pairs.iter().map(|(_, t)| t.clone()).collect();
+        let places: Vec<String> = std::iter::once(opts.target.clone())
+            .chain(built.mount_points.iter().cloned())
+            .collect();
+        for (path, disk) in target::foreign_tree(sys, &system, &targets, &places) {
+            problems.push(
+                Problem::new(
+                    ProblemCode::TreeNotTargets,
+                    format!(
+                        "{path} is {disk}'s, which is no target: --only {} would write into that disk's tree, not the targets'.  Unmount it (or close that restore), then run the mount stage (--only mount, or --through {})",
+                        stage.name(),
+                        stage.name()
+                    ),
+                )
+                .with("path", path.as_str())
+                .with("disk", disk.as_str()),
+            );
+        }
+    }
     let mut notes = mapping.notes.clone();
     notes.extend(built.coded_notes());
     notes.extend(raw_notes.0);

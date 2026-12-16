@@ -1648,6 +1648,35 @@ pub(crate) fn foreign_disk(
         .map(|t| t.b.name.clone())
 }
 
+/// The places among PLACES (--target and the tree's mount points) where
+/// the mount on top, the one a write there goes to, is on a disk here that
+/// none of TARGETS is (`foreign_disk`): (place, that disk).  Another
+/// restore's tree mounted there, over the targets' or with none of theirs
+/// mounted (audit exec-2-only).  A place with nothing mounted, or whose
+/// mount nothing here can name, isn't listed.
+pub(crate) fn foreign_tree(
+    sys: &Sys,
+    system: &System,
+    targets: &[String],
+    places: &[String],
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for p in places {
+        if out.iter().any(|(q, _)| q == p) {
+            continue;
+        }
+        let top = system
+            .mounts
+            .iter()
+            .filter(|m| m.target == *p && !mounts::hidden(&system.mounts, m))
+            .last();
+        if let Some(d) = top.and_then(|m| foreign_disk(sys, system, targets, m)) {
+            out.push((p.clone(), d));
+        }
+    }
+    out
+}
+
 /// The mount point a local --repo is under: the longest mount here that
 /// holds it.  None for a repository that isn't a local path.
 fn repo_mount(system: &System, opts: &Options) -> Option<String> {

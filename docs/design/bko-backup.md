@@ -458,8 +458,9 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
     call with `--archiver /usr/local/lib/backotter/rustic-bko`: `rustic-bko
     check ID --read-data --read-data-new --read-data-parent C
     --read-data-subset N/7`, C the group's newest checked snapshot and N
-    the ISO weekday (no checked snapshot: `check ID --read-data`; open
-    question 4); `dump
+    the ISO weekday (no checked snapshot: `check ID --read-data`; state's
+    `read-all` set, step 14: `check --read-data` of the whole repository,
+    which clears it on a pass; open question 4); `dump
     ID:/.bko-holt/system.json` compared byte for byte with FILE, the same
     for each header; `bko-holt snapshot-layout OUT --repo REPO
     --password-file PW --snapshot ID --install-id ID --json`; `bko-holt
@@ -480,7 +481,15 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
     index, and every read-back after it fail.
 14. **Forget** (open question 5): the keep policy applied by the tool to
     the checked snapshots alone, never to unchecked ones; `prune` per the
-    policy.
+    policy.  A prune can write packs (rustic repacks partly used and small
+    packs, each daily backup's last pack among them) holding blobs that C
+    and the next snapshot share, of which step 11's `--read-data-new`
+    would read only N/7.  So the tool sets `read-all` in state before the
+    prune; after it, `list packs` against the list taken before: no new
+    pack clears it, else `check --read-data` of the whole repository runs
+    at once, and its pass clears it (a failing pack: step 13).  Left set
+    (the prune or that read interrupted, or failed), the next run's step
+    11 reads the whole repository.  `check --repair` sets it too.
 15. **Store files** on a local store: backups.txt rewritten from the
     repository, README.txt.
 16. **Stick**, only after a pass (see "Stick update").
@@ -835,7 +844,7 @@ Estimates are a High-effort agent's working days, review included.
 | BB8a | a thin-LVM QEMU guest built and published (Chopin publishes) | GuestTest2 PASS | 1 |
 | BB9 | hooks (`covers`, post on every exit path, pending posts), database warning | F9, F17; a PostgreSQL guest with a `pg_dumpall` hook | 1 |
 | BB10 | stick: find, `stick_write`, `write_steps`, checks, `bko-backup stick`, `stick repair` | QEMU stick cases; bko-rescue reads the written system.json | 2 |
-| BB11 | forget and prune: the keep policy computed over checked snapshots, forget by ID | unit series of mixed days; unchecked snapshots survive every forget (QEMU) | 1 |
+| BB11 | forget and prune: the keep policy computed over checked snapshots, forget by ID; `read-all` around a prune (Run step 14) | unit series of mixed days; unchecked snapshots survive every forget (QEMU) | 1 |
 | BB12 | REST login end to end: bko-holt `--repo-file FILE` (the URL, login included, to the archiver by env, never argv) for load, snapshot-layout and luks-headers; bko-rescue's REST password screen | unit tests; a QEMU restore from a rest-server with a login through bko-rescue | 2.5 |
 | BB13 | build and ship: the crate built static on both arches; the `backup-bin` set from one round's holt-bin and bko-bin; img-refresh, promote-bins.sh and the image round's checks taught the set; the release tarball; HoltTest2's one rerun for BB0 and BB12 (holt:code) | built on both arches; HoltTest2 PASS; refresh and promotion on Bigfoot under its claim, with the user's say-so | 2 |
 | BB14 | the full QEMU suite and planted-fault table, then one hardware run on a testbed the user names | all cases PASS; the testbed restored by bko-rescue | 1.5 |
@@ -893,7 +902,13 @@ the other way); BB15 follows on the user's go.
      trees can't be walked counts as none; a snapshot whose own trees
      can't be walked has every pack read (and fails the check anyway).
    - A pack the snapshot shares with its parent counts as read by an
-     earlier run, so the parent must be a checked snapshot.  The backup
+     earlier run: by the parent's own read-back, or by the `N/7`
+     rotation.  That holds for the packs a backup writes, which hold only
+     blobs the index lacked, so none of them holds a blob the parent
+     uses; it fails for packs a prune or a repair writes, which can mix
+     the parent's blobs with the new snapshot's, so after those the tool
+     reads the whole repository (state's `read-all`, Run step 14).  And
+     the parent must be a checked snapshot.  The backup
      (step 9) takes the group's latest snapshot as parent, which may be
      `bko-unchecked`; so step 11 names C itself with
      `--read-data-parent`, whichever parent the backup took, and with no
@@ -919,7 +934,8 @@ the other way); BB15 follows on the user's go.
    checked snapshots only, never forgetting the newest checked one, and
    runs `forget ID...` on the checked ones that fall out; unchecked ones
    are never in that list (stick-config.md's rule; open question 14 for
-   their number).  `prune` weekly.  Settable in `config.json`.
+   their number).  `prune` weekly, then a whole-repository read if it
+   wrote packs (Run step 14).  Settable in `config.json`.
 6. **Install-ID tag.**  rescue-screens.md filters snapshots "by hostname
    (and its install ID tag)"; no tag is written.  *Recommendation:* no tag:
    one repository per machine, checked at setup and every run (decision

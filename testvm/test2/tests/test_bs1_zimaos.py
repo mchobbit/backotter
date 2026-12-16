@@ -54,8 +54,8 @@ class Static(unittest.TestCase):
 
     def test_staged_on_the_drive(self):
         drv = DRIVER.read_text()
-        self.assertIn("to-stick,efi,zimaos,tools,tools-check}", drv)
-        self.assertIn("unlock-key,list,to-stick,efi,zimaos} \"root@$HOST:$d/backshot1/\"", drv)
+        self.assertIn("to-stick,efi,hold,xcheck,zimaos,tools,tools-check}", drv)
+        self.assertIn("unlock-key,list,to-stick,efi,hold,xcheck,zimaos} \"root@$HOST:$d/backshot1/\"", drv)
 
     def test_driver_words(self):
         drv = DRIVER.read_text()

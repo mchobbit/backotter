@@ -445,7 +445,7 @@ stage_adopt() {
     { echo "SOURCE_HOST=$HOST"; echo "INTERNAL_SERIAL=$SERIAL"; echo "BACKUP_LABEL=$LABEL"; echo "BACKUP_FSTYPE=ext4"
       [[ -z $REST_URL ]] || echo "BACKUP_REPO=$REST_URL"; } >"$conf"
     on root "mkdir -p $B && mount -t ext4 LABEL=$LABEL $B && mkdir -p $bs/bin $bs/runs $bs/keys && chmod 700 $bs/keys" &&
-        scp "${SCP_OPTS[@]}" "$BS"/bs1-{common,backup,restore,verify,manifest,ostree,abroot,steamos,sysupdate,adopt,luks,unlock-key,list,to-stick,efi,hold,xcheck} \
+        scp "${SCP_OPTS[@]}" "$BS"/bs1-{common,backup,restore,verify,manifest,ostree,abroot,steamos,sysupdate,adopt,luks,unlock-key,list,to-stick,efi,hold,xcheck,zimaos} \
             "$BS/bs1-rustic" "$HERE/../ostree_paths.py" "$HERE/../holttest1d/judge.py" root@127.0.0.1:$bs/ &&
         scp "${SCP_OPTS[@]}" "$conf" root@127.0.0.1:$bs/bs1.conf &&
         scp "${SCP_OPTS[@]}" "$TOOLS/bko-holt" "$TOOLS/rustic-bko" root@127.0.0.1:$bs/bin/ &&

@@ -633,7 +633,7 @@ class TestLuks(Tmp):
                   f"LK_KEYSPEC=/backshot1/keys/disk-passphrase:LABEL=BKOBACKUPA\nLK_U_ESP={esp}\nLK_U_ADDON_REL=loader/addons/bs1-luks.addon.efi\n"
                   "LK_U_FIRST_REL=loader/addons/bs1-firstboot.addon.efi\n"
                   f"LK_U_STUB={stub}\nLK_SECUREBOOT={sb}\nLK_U_FORM={form}\nLK_MAPPER={mapper}\nLK_PENDING_FOR=\n"
-                  f"UNLOCK_KEY={self.t}/lib/unlock-key\nLK_DRACUT_MODS={self.t}/dracut\nLK_KS_MOD=99backshot1\n"
+                  f"UNLOCK_KEY={self.t}/lib/unlock-key\nLK_DRACUT_MODS={self.t}/dracut\nLK_KS_MOD=99backshot1\nLK_KD_MOD=98backshot1-keydev\n"
                   f"LK_GB_ENTRIES={esp}/loader/entries\nLK_ZBM_DIR=EFI/ZBM\nLK_ZBM_HOOKS=backshot1\n"
                   "LK_ZBM_KEYHOOK=load-key.d/10-bs1-zfskey\nLK_ZBM_MARKHOOK=boot-sel.d/10-bs1-mark\n"
                   "lk_generator() { echo none; }\nlk_remake() { echo REMADE; exit 9; }\n"
@@ -965,9 +965,10 @@ class TestWiring(unittest.TestCase):
         self.assertIn('cp "$here/../../holttest1d/judge.py" "$t/"', t)
         self.assertIn('scp -q "${OPTS[@]}" "$here/../../holttest1d/judge.py" "root@$HOST:$d/backshot1/"', t)
         self.assertIn('names.append(os.path.join(HERE, "..", "..", "holttest1d", "judge.py"))', (BS1 / "bs1-qemu.py").read_text())
-        # judge.py imports only what the staged scripts may (bs1-tools verify's list, and copy).
+        # judge.py imports only what the staged scripts may (bs1-tools verify's list, and copy
+        # and functools, which re itself imports).
         mods = set(re.findall(r"(?m)^import (\w+)", JUDGE.read_text()))
-        self.assertLessEqual(mods, {"copy", "hashlib", "json", "re", "sys"})
+        self.assertLessEqual(mods, {"base64", "copy", "functools", "hashlib", "json", "re", "sys"})
 
 
 class TestAtimeProbe(unittest.TestCase):

@@ -4733,6 +4733,7 @@ fn leap16_uefi_grub_through_shim() {
         md_left_out: vec![],
         unbacked: vec![],
         noauto_btrfs: BTreeMap::new(),
+        left_empty_paths: vec![],
     };
     assert_eq!(b.bootloader_id(), "opensuse");
     assert_eq!(
@@ -5830,6 +5831,7 @@ fn zfs_create_time_properties() {
         md_left_out: vec![],
         unbacked: vec![],
         noauto_btrfs: BTreeMap::new(),
+        left_empty_paths: vec![],
     };
     let props = b.ds_props(&ds, false);
     assert!(
@@ -6592,6 +6594,7 @@ fn vg_text() {
             md_left_out: vec![],
             unbacked: vec![],
             noauto_btrfs: BTreeMap::new(),
+            left_empty_paths: vec![],
         };
         let mut out = vec![];
         b.vg(vg, &mut out);

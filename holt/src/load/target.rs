@@ -501,6 +501,13 @@ pub struct Mapping {
     /// run with --erase tell the table load wrote from the source's own
     /// disk as found.
     pub records: Vec<(String, String)>,
+    /// The layout's NTFS and exFAT devices (which the format stage leaves
+    /// empty) whose target node holds that filesystem now, on a disk this
+    /// run doesn't partition: the source's own disk in place (a resume, an
+    /// `--only mount`), where the mount stage mounts it as found, so the
+    /// backup's files under it go back into it (`windows_found`; audit
+    /// r2stacks-2).
+    pub windows_found: Vec<String>,
 }
 
 /// The in-core name a layout's pool takes when the name is taken here.
@@ -2261,12 +2268,72 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
     }
     release_holders(&out, &o2, &system, sys, &mut mapping);
     mapping.records = records(&out, &system, &mapping, sys, &fit);
+    mapping.windows_found = windows_found(&out, &o2, &system, sys, &mapping);
     Prepared {
         system,
         mapping,
         layout: out,
         fit,
     }
+}
+
+/// `Mapping::windows_found`: the layout's NTFS and exFAT partitions (and
+/// table-less disks) whose target node holds the same filesystem type now,
+/// when this run's partition stage doesn't run (it zeroes every partition's
+/// start).  The source's own disks in place, an `--only mount` or a
+/// `--through` resume over them: the mount stage mounts what is there, as it
+/// always did, rather than leave it out.  On a target the partition stage
+/// writes, or one with nothing there (a blank target, the format stage's
+/// empty partition), none.
+fn windows_found(
+    layout: &Layout,
+    opts: &Options,
+    system: &System,
+    sys: &Sys,
+    m: &Mapping,
+) -> Vec<String> {
+    let windows = |name: &str| {
+        layout
+            .content(name)
+            .and_then(|c| c.get("type"))
+            .and_then(crate::json::Value::as_str)
+            .filter(|t| matches!(*t, "ntfs" | "exfat"))
+            .map(str::to_string)
+    };
+    let any = m.pairs.iter().any(|(s, _)| {
+        layout.disk(s).is_some_and(|d| {
+            windows(&d.name).is_some() || d.parts.iter().any(|p| windows(&p.name).is_some())
+        })
+    });
+    if !any || partition_runs(layout, opts, system, sys, m) {
+        return Vec::new();
+    }
+    let fam = crate::other::Family::of_layout(&layout.v);
+    let illumos = fam == Some(crate::other::Family::Illumos);
+    let mut out = Vec::new();
+    for (src, tgt) in &m.pairs {
+        let Some(d) = layout.disk(src) else { continue };
+        let mut nodes = Vec::new();
+        if d.table.is_none() {
+            let node = if illumos {
+                format!("/dev/dsk/{tgt}")
+            } else {
+                format!("/dev/{tgt}")
+            };
+            nodes.push((d.name.clone(), node));
+        }
+        for p in &d.parts {
+            let node = super::commands::part_node(layout, d, tgt, p.number);
+            nodes.push((p.name.clone(), node));
+        }
+        for (name, node) in nodes {
+            let Some(want) = windows(&name) else { continue };
+            if super::status::kind_at(sys, fam, &node).as_deref() == Some(want.as_str()) {
+                out.push(name);
+            }
+        }
+    }
+    out
 }
 
 /// --pools' refusals: a --map of a disk of a pool it leaves untouched, and

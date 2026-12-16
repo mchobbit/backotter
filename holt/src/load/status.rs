@@ -2776,6 +2776,105 @@ mod tests {
         assert_eq!(doc_of(&l, &a, &s).1.get_str("next"), Some("close"));
     }
 
+    /// An NTFS the source's fstab mounts, on the target as found (the
+    /// source's own disk in place, a resume, `--only mount`): mounted as
+    /// main mounted it, so the backup's files under it go into it, not onto
+    /// the root beneath it (the VM's in-place round).  Blank there, or on a
+    /// disk this run partitions (which zeroes it, --erase with no record):
+    /// not mounted, and the backup's files under it left out (audit
+    /// r2stacks-2).
+    #[test]
+    fn ntfs_found_on_a_target_not_partitioned_is_mounted() {
+        let t = rescue_j("status-ntfs-found", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let l = sample::bios_mbr()
+            .replacen(
+                r#""content": {"type": "swap", "usage": "other", "uuid": "5e5e5e5e-0000-4000-8000-000000000002", "label": null, "page_size": 4096}"#,
+                r#""content": {"type": "ntfs", "usage": "filesystem", "uuid": "0123456789ABCDEF", "label": "winc"}"#,
+                1,
+            )
+            .replacen(
+                r#"{"spec": "UUID=5e5e5e5e-0000-4000-8000-000000000002", "file": "none", "type": "swap", "options": "sw", "freq": 0, "passno": 0, "resolves_to": "vda2"}"#,
+                r#"{"spec": "UUID=0123456789ABCDEF", "file": "/mnt/windows", "type": "ntfs3", "options": "defaults,nofail", "freq": 0, "passno": 0, "resolves_to": "vda2"}"#,
+                1,
+            );
+        assert!(l.contains(r#""type": "ntfs""#) && l.contains(r#""file": "/mnt/windows""#));
+        formatted(&t);
+        let mut ntfs = vec![0u8; 65536];
+        ntfs[3..11].copy_from_slice(b"NTFS    ");
+        ntfs[11..13].copy_from_slice(&512u16.to_le_bytes());
+        ntfs[13] = 8;
+        ntfs[0x28..0x30].copy_from_slice(&3_905_535u64.to_le_bytes());
+        ntfs[0x48..0x50].copy_from_slice(&0x0123_4567_89ab_cdefu64.to_le_bytes());
+        ntfs[510..512].copy_from_slice(&[0x55, 0xaa]);
+        t.file("/dev/vdb2", ntfs.clone());
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let plan = |a: &[&str]| {
+            let mut v = vec!["--map", "vda=vdb", "--repo", "/r"];
+            v.extend(a);
+            let o = opts_j(&v);
+            let m = target::prepare(&lay, &o, &s).mapping;
+            let found = m.windows_found.clone();
+            (found, commands::build(&lay, &o, &m))
+        };
+        let mounted = |b: &commands::Built| {
+            b.stage(Stage::Mount)
+                .iter()
+                .any(|c| c.argv.first().is_some_and(|p| p == "mount") && c.argv.iter().any(|a| a == "/dev/vdb2"))
+        };
+        let left_out = |b: &commands::Built| {
+            b.stage(Stage::Restore).iter().any(|c| {
+                c.stdin.as_deref().is_some_and(|g| g.lines().any(|x| x == "!/mnt/windows/**"))
+                    || c.argv.iter().any(|a| a == "!/mnt/windows/**")
+            })
+        };
+        // In place: --only mount, --only restore, --through (the table is
+        // the layout's, so the partition stage doesn't run).
+        for a in [&["--only", "mount"][..], &["--only", "restore"], &["--through", "close"], &[]] {
+            let (found, b) = plan(a);
+            assert_eq!(found, vec!["vda2".to_string()], "{a:?}");
+            assert!(mounted(&b), "{a:?}: {:#?}", b.stage(Stage::Mount));
+            assert!(!left_out(&b), "{a:?}");
+            assert!(b.notes.iter().any(|n| n.contains("mounted for the restore as found")), "{a:?}: {:#?}", b.notes);
+            assert!(b.problems.is_empty(), "{a:?}: {:?}", b.problems);
+        }
+        // --erase, no record that load wrote the table: the partition stage
+        // runs and zeroes it, so it is as on a blank target.
+        let (found, b) = plan(&["--erase", "vdb"]);
+        assert!(found.is_empty(), "{found:?}");
+        assert!(!mounted(&b) && left_out(&b));
+        // --only partition: nothing found (it zeroes it).
+        assert!(plan(&["--only", "partition"]).0.is_empty());
+        // Blank there (the format stage's empty partition, a resume after a
+        // restore onto blank disks): not mounted, left out.
+        t.file("/dev/vdb2", vec![0u8; 65536]);
+        for a in [&["--only", "mount"][..], &["--only", "restore"], &[]] {
+            let (found, b) = plan(a);
+            assert!(found.is_empty(), "{a:?}: {found:?}");
+            assert!(!mounted(&b) && left_out(&b), "{a:?}");
+        }
+        // An exFAT there for an NTFS of the layout: not the same filesystem.
+        let mut exfat = vec![0u8; 65536];
+        exfat[3..11].copy_from_slice(b"EXFAT   ");
+        exfat[72..80].copy_from_slice(&3_905_536u64.to_le_bytes());
+        exfat[100..104].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        exfat[105] = 1;
+        exfat[108] = 9;
+        exfat[109] = 3;
+        exfat[510..512].copy_from_slice(&[0x55, 0xaa]);
+        t.file("/dev/vdb2", exfat);
+        assert!(plan(&["--only", "mount"]).0.is_empty());
+        // And status's rows read the same tree: with the NTFS there, its
+        // mount point is the tree's.
+        t.file("/dev/vdb2", ntfs);
+        let r = read(&lay, &opts_j(&["--map", "vda=vdb"]), &s);
+        assert!(
+            r.built.mount_points.iter().any(|p| p == "/mnt/bko-target/mnt/windows"),
+            "{:?}",
+            r.built.mount_points
+        );
+    }
+
     /// NTFS and exFAT: the format stage leaves them empty (BackOtter makes
     /// neither), so close's row doesn't want their UUID there: a dual-boot
     /// restore that went through every stage reads closed, not "not made"

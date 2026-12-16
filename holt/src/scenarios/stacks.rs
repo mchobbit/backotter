@@ -434,7 +434,7 @@ fn r2stacks_2_left_empty_line_is_said_and_warned_without_nofail() {
         assert_eq!(notes.len(), 1, "{opts}: {:#?}", b.notes);
         assert!(
             notes[0].contains("the format stage leaves empty: not mounted for the restore")
-                && notes[0].contains("restored into the filesystem below"),
+                && notes[0].contains("is left out of the restore"),
             "{opts}: {}",
             notes[0]
         );
@@ -451,6 +451,176 @@ fn r2stacks_2_left_empty_line_is_said_and_warned_without_nofail() {
         assert!(!dirs.iter().any(|d| d.contains("windows")), "{dirs:?}");
         assert!(b.problems.is_empty(), "{opts}: {:?}", b.problems);
     }
+}
+
+/// The layout V planned onto other disks, PAIRS, with load's arguments ARGS.
+fn plan_args(v: &Value, pairs: &[(&str, &str)], args: &[&str]) -> Built {
+    let l = Layout::from_json(v.clone()).unwrap();
+    let mut a = vec!["l.json".to_string()];
+    a.extend(args.iter().map(ToString::to_string));
+    let Ok(Parsed::Run(o)) = crate::load::parse_args(&a) else {
+        unreachable!()
+    };
+    commands::build(
+        &l,
+        &o,
+        &Mapping {
+            pairs: pairs
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+            ..Mapping::default()
+        },
+    )
+}
+
+/// The restore stage's globs: its glob file's lines, or its `--glob`s.
+fn restore_globs(b: &Built) -> Vec<String> {
+    let mut out = Vec::new();
+    for c in b.stage(Stage::Restore) {
+        if c.write.as_deref().is_some_and(|w| w.ends_with("restore.globs")) {
+            out.extend(c.stdin.iter().flat_map(|t| t.lines().map(str::to_string)));
+        }
+        let mut it = c.argv.iter();
+        while let Some(a) = it.next() {
+            if a == "--glob" {
+                out.extend(it.next().cloned());
+            }
+        }
+    }
+    out
+}
+
+/// A Windows volume bigger than the free space of the filesystem below
+/// (the VM's W2: /data/win, 1 GiB of files over /data's 530 MiB free):
+/// restored into /data, its files ended the restore on ENOSPC after the
+/// wipe, and took /data's own files with them, which a rerun then reported
+/// done, zero-filled.  What the backup has under the path is left out; the
+/// directory itself comes back.  A mount point of the tree below it keeps
+/// it all, as before (its files are there in the backup).
+#[test]
+fn r2stacks_2_left_empty_files_are_left_out_of_the_restore() {
+    let repo = ["--repo", "/r", "--password-file", "/pw"];
+    for volume in ["ntfs", "exfat"] {
+        let t = base();
+        add_disk(&t, "sdb", 16, PART_TYPE_DATA, &windows_volume(volume));
+        let (fstype, uuid) = if volume == "ntfs" {
+            ("ntfs3", "0123456789ABCDEF")
+        } else {
+            ("exfat", "1234-5678")
+        };
+        also(
+            &t,
+            &format!("28 26 8:17 / /data/win rw,relatime shared:3 - {fstype} /dev/sdb1 rw\n"),
+            &format!("UUID={uuid} /data/win {fstype} defaults,nofail 0 0\n"),
+        );
+        let v = run(&t, true, FakeRunner::default());
+        let file = s(&v, &["storage", "fstab", "2", "file"]).to_string();
+        let b = plan_args(&v, &[("nvme1n1", "nvme9n1"), ("sdb", "sdz")], &repo);
+        let globs = restore_globs(&b);
+        let want = format!("!{file}/**");
+        assert!(globs.contains(&want), "{volume}: {want} in {globs:#?}");
+        assert!(!globs.contains(&format!("!{file}")), "{volume}: {globs:#?}");
+        let said = b
+            .notes
+            .iter()
+            .find(|n| n.contains(&format!("fstab's {file} ({fstype})")))
+            .unwrap_or_else(|| panic!("{volume}: {:#?}", b.notes));
+        assert!(said.contains("is left out of the restore"), "{said}");
+        // Its why says so.
+        let why = b
+            .stage(Stage::Restore)
+            .iter()
+            .find(|c| c.write.as_deref().is_some_and(|w| w.ends_with("restore.globs")))
+            .and_then(|c| c.why.clone())
+            .unwrap_or_default();
+        assert!(why.contains("NTFS and exFAT mount points"), "{why}");
+        assert!(b.problems.is_empty(), "{volume}: {:?}", b.problems);
+    }
+
+    // An ext4 mounted below the NTFS's mount point: nothing left out.
+    let t = base();
+    add_disk(&t, "sdb", 16, PART_TYPE_DATA, &windows_volume("ntfs"));
+    add_disk(&t, "sdc", 32, super::LINUX, &data_ext4());
+    also(
+        &t,
+        "28 26 8:17 / /mnt/windows rw,relatime shared:3 - ntfs3 /dev/sdb1 rw\n29 28 8:33 / /mnt/windows/linux rw,relatime shared:4 - ext4 /dev/sdc1 rw\n",
+        &format!("UUID=0123456789ABCDEF /mnt/windows ntfs3 defaults,nofail 0 0\nUUID={DATA_UUID} /mnt/windows/linux ext4 defaults 0 2\n"),
+    );
+    let v = run(&t, true, FakeRunner::default());
+    let b = plan_args(
+        &v,
+        &[("nvme1n1", "nvme9n1"), ("sdb", "sdz"), ("sdc", "sdy")],
+        &repo,
+    );
+    let globs = restore_globs(&b);
+    assert!(
+        !globs.iter().any(|g| g.contains("windows")),
+        "{globs:#?}"
+    );
+    let said = b
+        .notes
+        .iter()
+        .find(|n| n.contains("fstab's /mnt/windows (ntfs3)"))
+        .unwrap_or_else(|| panic!("{:#?}", b.notes));
+    assert!(said.contains("restored into the filesystem below"), "{said}");
+    let dirs: Vec<&str> = cmds(&b, Stage::Mount, "mount")
+        .filter_map(|c| c.argv.last().map(String::as_str))
+        .collect();
+    assert!(dirs.contains(&"/mnt/bko-target/mnt/windows/linux"), "{dirs:?}");
+    assert!(!dirs.contains(&"/mnt/bko-target/mnt/windows"), "{dirs:?}");
+}
+
+/// The source's own disks in place (a resume, `--only mount` then
+/// `--only restore`), the NTFS there intact: the mount stage mounts it as
+/// found, as it always did, and the backup's files under it go back into
+/// it, nothing left out (the VM's in-place round: they went onto the root
+/// beneath it, hidden by it at boot).  `Mapping::windows_found` says which.
+#[test]
+fn r2stacks_2_ntfs_found_in_place_is_mounted() {
+    let t = base();
+    add_disk(&t, "sdb", 16, PART_TYPE_DATA, &windows_volume("ntfs"));
+    also(
+        &t,
+        "28 26 8:17 / /mnt/windows rw,relatime shared:3 - ntfs3 /dev/sdb1 rw\n",
+        "UUID=0123456789ABCDEF /mnt/windows ntfs3 defaults 0 0\n",
+    );
+    let v = run(&t, true, FakeRunner::default());
+    let l = Layout::from_json(v.clone()).unwrap();
+    let Ok(Parsed::Run(o)) = crate::load::parse_args(&[
+        "l.json".to_string(),
+        "--repo".into(),
+        "/r".into(),
+    ]) else {
+        unreachable!()
+    };
+    let b = commands::build(
+        &l,
+        &o,
+        &Mapping {
+            pairs: vec![
+                ("nvme1n1".into(), "nvme1n1".into()),
+                ("sdb".into(), "sdb".into()),
+            ],
+            windows_found: vec!["sdb1".into()],
+            ..Mapping::default()
+        },
+    );
+    let m = cmds(&b, Stage::Mount, "mount")
+        .find(|c| c.argv.iter().any(|a| a == "/dev/sdb1"))
+        .unwrap_or_else(|| panic!("{:#?}", b.stage(Stage::Mount)));
+    assert_eq!(m.argv.last().map(String::as_str), Some("/mnt/bko-target/mnt/windows"));
+    assert!(m.argv.iter().any(|a| a == "ntfs3"), "{:?}", m.argv);
+    assert!(
+        !restore_globs(&b).iter().any(|g| g.contains("windows")),
+        "{:#?}",
+        restore_globs(&b)
+    );
+    let said: Vec<&String> = b.notes.iter().filter(|n| n.contains("/mnt/windows")).collect();
+    assert_eq!(said.len(), 1, "{said:#?}");
+    assert!(said[0].contains("mounted for the restore as found"), "{}", said[0]);
+    assert!(!said[0].starts_with("WARNING"), "{}", said[0]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
 }
 
 // r2stacks-3

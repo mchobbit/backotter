@@ -516,12 +516,17 @@ mod tests {
     /// The kernel's calls on a real tree: a file's, a directory's and a
     /// symlink's own atime set to the nanosecond (the link's target kept),
     /// mtimes kept, a gone path skipped.
+    ///
+    /// The tree is `Tree::hidden`: another reader of d meanwhile (the du -sk
+    /// that HoltTest2's gate:holt runs over its RAM directory every 0.2 s)
+    /// moved its atime between `put_back` and the check (relatime: the -2.5
+    /// set is older than its ctime).
     #[test]
     #[cfg(target_os = "linux")]
     fn sets_atimes_exactly_on_a_tree() {
         use std::os::unix::fs::MetadataExt;
-        let d = crate::testutil::TempDir::new("atimes-back");
-        let r = d.path();
+        let d = crate::testutil::Tree::hidden("atimes-back");
+        let r = d.root();
         std::fs::write(r.join("f"), "f").unwrap();
         std::fs::create_dir(r.join("d")).unwrap();
         std::os::unix::fs::symlink("f", r.join("l")).unwrap();

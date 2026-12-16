@@ -1007,7 +1007,13 @@ The tool erases disks.  So:
    same source disk on another disk: then the run is still refused,
    naming that disk and `--map SRC=DISK` (without `--map` the mapping takes
    the source's own disk by its identity, and `--only restore` would write
-   the backup's older files over the old system in place).  A `--through`
+   the backup's older files over the old system in place).  The same
+   after a reboot, which clears those records: with no `--map` for the
+   source disk, when another attached disk (known by its WWID or serial to
+   be another disk) carries that source disk's identifiers, as an earlier
+   restore onto it leaves them, the run is refused, naming that disk; give
+   `--map SRC=DISK` to go on there, or `--map SRC=OWN` to mean the source's
+   own disk in place.  A `--through`
    run that skips partition, format and restore as done on such a disk
    (the source's own disk unchanged, with no `--erase`) still ends 0, but
    with a WARNING that nothing was restored and that `--erase` wipes and

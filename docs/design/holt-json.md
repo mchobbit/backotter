@@ -1879,7 +1879,7 @@ lists every one.
 | `key_file_unsafe` | new, `--json` only, among the plan's checks | `name`, `path`, `check` | internal (bko-rescue's files) |
 | `password_needed` | new, `--json` only (`--repo` without `--password-file`) | | Repository |
 | `repo_has_password` | new, `--json` only | | internal |
-| `erase_required` | new (J19; in text mode too since audit mut-1, where the run would wipe it, or where this session's records put its source disk on another disk): a target that isn't blank, not in `--erase`, no record of this session | `disk`, `target`, `ours`, `same_identity`; `recorded_on` (text mode only, the other disks) | Review with the disk in the ERASED list, or Start again |
+| `erase_required` | new (J19; in text mode too since audit mut-1, where the run would wipe it, or where this session's records, or with no `--map` another attached disk's identifiers, put its source disk on another disk): a target that isn't blank, not in `--erase`, no record of this session | `disk`, `target`, `ours`, `same_identity`; `recorded_on` or `carried_on` (text mode only, the other disks) | Review with the disk in the ERASED list, or Start again |
 | `remake_after_restore` | new, `--json` only (J19): `assemble` or `format` would run again on a target this session's restore has begun on, with no `partition` in the same run wiping it first | `disk`, `target`, `stage` | Resume's Start again, or `--only open` |
 | `tree_not_targets` | new (audit exec-2-only): `--only restore` or `--only boot`, where the mount on top at `--target` or at a mount point of the tree is on a disk here that is no target (another restore's tree mounted there, over the targets' or with none of theirs mounted): the stage would write into that disk's tree.  A `--through` run isn't refused: its mount row doesn't count such a mount, nor one of the targets' that another mount hides, and its mount stage mounts theirs over it | `path`, `disk` (the disk the mount is on) | Start again (close first), or the mount stage before the stage |
 | `open_refused` | new, `--json` `--only open` (J14, RT10o): a target this session has no partition record of isn't an earlier restore's (`target::resumable`): its table isn't the layout's, it doesn't carry the layout's identifiers, it is the source machine's own disk (`same_identity`), or it can't be told from it (no WWID or serial on either side to compare; RT10o's review) | `disk`, `target`, `why` (`table`, `not_ours`, `same_identity`, `unknown_identity`) | Resume's Start again |
@@ -2435,6 +2435,24 @@ mut-1, for a run that would wipe (below):
   both, and its restore row is done only with this session's
   `restore.done`, written with `restore.started`, so the warning has no
   `--json` path and no event.
+- The same across a reboot, which clears those records (audit
+  resume-no-map-in-place).  After a restore onto another disk and a
+  rescue reboot, a resume with no `--map` (on disks with a WWID, or a
+  serial and a model) lands on the source's own disk by its identity, and
+  nothing on record tells it from a legitimate in-place resume of the own
+  disks.  What does: the partition and format stages give a restore's disk
+  the source's identifiers, so another attached disk carries them.  A run
+  that wipes nothing is still refused on a target with no record when no
+  `--map` names its source disk and another attached disk, not a target,
+  not a bystander, and known to be another disk than the source's own
+  (`target::other_disk`: its WWID or serial differs), carries that source
+  disk's identifiers (its table's, or only the layout's UUIDs, one of them
+  that disk's; `target::carried_elsewhere`).  The `erase_required` text
+  names those disks and says to give `--map SRC=DISK` to go on with the
+  restore there, or `--map SRC=OWN` to mean the source's own disk in place;
+  its fields gain `carried_on`.  An in-place resume with no such disk
+  attached goes on as before; with a spare earlier restore (or a clone)
+  still attached it takes that `--map SRC=OWN`.  `--json` is unchanged.
 
 ### Resume after a reboot: the `open` stage (J14)
 

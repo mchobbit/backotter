@@ -1032,12 +1032,28 @@ fn check_listed(
                     continue;
                 };
                 let elsewhere = target::recorded_elsewhere(layout, d, tgt, sys);
+                let by_map = opts.maps.iter().any(|(s, _)| s == src);
                 if !elsewhere.is_empty() {
-                    let by_map = opts.maps.iter().any(|(s, _)| s == src);
                     let src = src.to_string();
                     problems.push(target::elsewhere_problem(
                         p, &src, t, &elsewhere, &system, by_map,
                     ));
+                    continue;
+                }
+                // The same across a reboot, which clears those records:
+                // with no --map for it, the source disk went to its own
+                // disk, and another attached disk carries its identifiers
+                // (an earlier restore's from this dump).  A resume of that
+                // restore would go on over the old system in place; still
+                // refused, naming that disk, and --map to either disk goes
+                // on (audit resume-no-map-in-place).  With no such disk (an
+                // in-place resume on the own disks), as before.
+                if !by_map {
+                    let others = target::carried_elsewhere(layout, d, opts, &system, &mapping);
+                    if !others.is_empty() {
+                        let src = src.to_string();
+                        problems.push(target::carried_problem(p, &src, t, &others, &system));
+                    }
                 }
             }
         }

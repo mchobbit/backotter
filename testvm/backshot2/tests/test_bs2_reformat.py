@@ -36,13 +36,18 @@ class TestDraw(unittest.TestCase):
             self.assertLess(n, 0.2 * K.SEEDS, g)
 
     def test_never_where_load_refuses_the_layout(self):
-        # ostree, ABRoot, Ubuntu Core, NixOS, Guix: the families' sweep hooks.
-        for g in ("kinoite44", "vanilla3", "uc24", "nixos2605", "guix15", "guix15-bios"):
+        # ostree, ABRoot, Ubuntu Core, NixOS, Guix, deepin: the families' sweep hooks
+        # (deepin25: bs2a-20261216-0535's two tier 0 FAILs, "--reformat isn't built for deepin").
+        for g in ("kinoite44", "vanilla3", "uc24", "nixos2605", "guix15", "guix15-bios", "deepin25"):
             self.assertFalse([c for c in K.cases(g) if "--reformat" in (c.get("load_options") or [])], g)
         # vanilla3's / alone would be taken (initramfs-tools, GRUB not reading it): the abroot trait drops it.
         d = K.dump("vanilla3")
         self.assertIn(("/", "ext4"), sweep.reformat_choices(d, d))
         self.assertEqual(F.hooks("vanilla3", d).sweep(d, ["--reformat", "/=ext4", "--removable"]), ["--removable"])
+        d = K.dump("deepin25")
+        self.assertEqual(F.hooks("deepin25", d).sweep(d, ["--reformat", "/=xfs", "--removable"]), ["--removable"])
+        # load's deepin::of() takes os.id alone too.
+        self.assertEqual(F.hooks("x", {"os": {"id": "deepin"}}).sweep({}, ["--reformat", "/=xfs"]), [])
 
     def test_every_drawn_one_is_another_type_and_alone(self):
         for g in K.linux_guests():

@@ -216,6 +216,56 @@ def holt_bin():
     return os.environ.get("BS2_HOLT") or f"{ROOT}/bin/bko-holt"
 
 
+# A day: bin/'s bko-holt older than the host's promoted holt-bin by more is said (old_holt()).
+OLD_HOLT_S = 86400
+
+
+def old_holt(holt=None, promoted=None, plan=None):
+    """A warning when the bko-holt a case runs is bin/'s (no BS2_HOLT) and the host's
+    promoted holt-bin (WORK/holt-bin/linux/bko-holt) is another build, newer by more than
+    OLD_HOLT_S, or the same of bin/'s planner bs2_plan (no BS2_PLANNER; built from the same
+    tree, it has no promoted copy to compare, so its age alone): bin/ is copied by hand
+    (`bs2 bin FROM`), so it falls behind, and an old one refuses what holt learned since
+    (2026-12-16: bin/'s of 2026-12-01 refused Deepin 25, bko-holt at its dump and bs2_plan
+    at every tier 0 case, "bko-holt load supports only Debian 13, ...").  None when it
+    isn't so; never a refusal (bin/ is the build under test, which may be older on purpose)."""
+    holt = holt or holt_bin()
+    promoted = promoted or f"{WORK}/holt-bin/linux/bko-holt"
+    plan = plan or os.environ.get("BS2_PLANNER") or f"{ROOT}/bin/bs2_plan"
+    try:
+        b = os.stat(promoted)
+    except OSError:
+        return None
+    day = lambda t: time.strftime("%Y-%m-%d", time.localtime(t))   # noqa: E731
+    old = []
+    if not os.environ.get("BS2_HOLT") and holt == f"{ROOT}/bin/bko-holt":
+        try:
+            a = os.stat(holt)
+        except OSError:
+            a = None
+        if a and b.st_mtime - a.st_mtime > OLD_HOLT_S:
+            from bs2lib import reuse as RU
+            if RU.sha256_file(holt) != RU.sha256_file(promoted):
+                old.append(f"{holt} ({day(a.st_mtime)}; BS2_HOLT={promoted} runs the newer one)")
+    if not os.environ.get("BS2_PLANNER") and plan == f"{ROOT}/bin/bs2_plan":
+        try:
+            a = os.stat(plan)
+        except OSError:
+            a = None
+        if a and b.st_mtime - a.st_mtime > OLD_HOLT_S:
+            old.append(f"{plan} ({day(a.st_mtime)}; built from the same tree: cargo test --release --no-run --test bs2_plan, or BS2_PLANNER)")
+    if not old:
+        return None
+    return (f"bs2-host: warning: older than this host's holt-bin {promoted} ({day(b.st_mtime)}): "
+            f"{'; '.join(old)}: a source they don't know yet is refused (or `bs2 bin FROM` after a new bin/ on FROM)")
+
+
+def warn_old_holt():
+    w = old_holt()
+    if w:
+        print(w, file=sys.stderr)
+
+
 def prep_dir(source):
     """The source's current preparation (ROOT/sources/SOURCE/prep, a symlink into preps/), or None."""
     p = f"{source_dir(source)}/prep"
@@ -343,6 +393,7 @@ def cmd_source(a):
             k, note = prep_dir(src), "ready"
         else:
             if why or a.force:
+                warn_old_holt()
                 port = port_claim(a)
                 try:
                     k = prepare_with_ht1(src, port.port, d, gen)
@@ -407,12 +458,47 @@ TOOLS_EXCLUDE = (
 TOOLS_SHARE_KEEP = ("xfsprogs", "e2fsprogs", "util-linux", "defaults", "factory", "misc", "zoneinfo")
 
 
-def tools_rsync_args(src_dir, dest):
+# deepin 25's Roota (deepin_view()): its layers and its other filesystem, never the tools'.
+TOOLS_EXCLUDE_DEEPIN = ("/persistent/*", "/ostree/*", "/sysroot/*")
+
+
+def tools_rsync_args(src_dir, dest, deepin=False):
     """rsync's command for the tools from SRC_DIR (the mounted root, or an ostree source's
-    deployment in it) to DEST."""
+    deployment in it) to DEST; DEEPIN: without Roota's layers and _dde_data (deepin_view())."""
     f = [f"--include=/usr/share/{x}/***" for x in TOOLS_SHARE_KEEP] + ["--exclude=/usr/share/*"]
-    f += [f"--exclude={x}" for x in TOOLS_EXCLUDE]
+    f += [f"--exclude={x}" for x in TOOLS_EXCLUDE + (TOOLS_EXCLUDE_DEEPIN if deepin else ())]
     return ["rsync", "-aH"] + f + [f"{src_dir.rstrip('/')}/", f"{dest.rstrip('/')}/"]
+
+
+def deepin_view(mp):
+    """The mounts that make deepin 25's / at MP (vm-mount's: Roota, _dde_data at persistent)
+    what its default deployment boots, for the tools: [(DIR, mount's argv)], /usr and /etc
+    each a read-only overlay of its layers (ostree_paths.py's deepin_layers(), as vm-chroot
+    on a read-only mount: the upper the topmost lower), or a bind of its one layer; [] for
+    any other source.  Roota's own /usr is empty: copied raw, the tools had no /usr/bin/env
+    and its 13.9 GiB of layers (bs2a-20261216-0354), so tools_fresh() never held.  (/opt
+    is never in the tools: TOOLS_EXCLUDE.)  ValueError when it can't be put together."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ostree_paths", f"{TESTVM}/ostree_paths.py")
+    op = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(op)
+    if not op.is_deepin(mp):
+        return []
+    lay = op.deepin_layers(mp)
+    out = []
+    for d in ("usr", "etc"):
+        dirs = [f"{mp}/{x}" for x in [lay[d]["upper"]] + lay[d]["lower"] if os.path.isdir(f"{mp}/{x}")]
+        if not dirs:
+            raise ValueError(f"deepin: no layer of /{d} is there")
+        if any(c in x for x in dirs for c in ":,"):
+            raise ValueError(f"deepin: a layer's path has a ':' or ',': {' '.join(dirs)}")
+        if len(dirs) == 1:
+            out.append((d, ["mount", "--bind", dirs[0], f"{mp}/{d}"]))
+        else:
+            r = "follow" if lay[d]["redirect"] else "off"
+            out.append((d, ["mount", "-t", "overlay", f"bko-tools-{d}", "-o",
+                            f"ro,lowerdir={':'.join(dirs)},redirect_dir={r}", f"{mp}/{d}"]))
+    return out
 
 
 def tools_wanted(dump):
@@ -522,7 +608,7 @@ def copy_tools(src, k, d, gen, dest=None):
                        stdout=subprocess.PIPE, text=True)
     if r.returncode:
         raise subprocess.CalledProcessError(r.returncode, "vm-mount")
-    base = None
+    base, views = None, []
     try:
         tools = dest or f"{d}/tools"
         if not dest and os.path.exists(f"{d}/tools.json"):
@@ -539,8 +625,21 @@ def copy_tools(src, k, d, gen, dest=None):
             sh(["mount", "-t", "squashfs", "-o", "ro,loop,nodev,nosuid", snap, base])
             print(f"bs2-host: {src}: its tools from its base snap {os.path.relpath(snap, mp)}", file=sys.stderr)
             top = base
-        sh(tools_rsync_args(top, tools))
+        try:
+            view = deepin_view(mp)
+        except ValueError as e:
+            die(f"{src}: deepin: no tools for tier 0: {e}")
+        for vd, argv in view:
+            # (By mount(2), as vm-chroot: the new mount API takes no option of 256 bytes or more.)
+            sh(argv, env=dict(os.environ, LIBMOUNT_FORCE_MOUNT2="always"))
+            views.append(f"{mp}/{vd}")
+        if view:
+            print(f"bs2-host: {src}: its tools from deepin's default deployment ({', '.join('/' + v for v, _ in view)} "
+                  "put together from its layers, read-only)", file=sys.stderr)
+        sh(tools_rsync_args(top, tools, deepin=bool(view)))
     finally:
+        for v in reversed(views):
+            subprocess.run(["umount", v], check=False)
         if base and os.path.ismount(base):
             subprocess.run(["umount", base], check=False)
         subprocess.run([f"{TESTVM}/vm-umount", mp], env=env, stdout=subprocess.DEVNULL)
@@ -931,6 +1030,7 @@ def cmd_tier0(a):
     plan, which BackShot2All's report counts in distinct cases (seeds often draw the same
     one: bs2lib/allrun.py summary())."""
     gen, dump = load_source(a.source)
+    warn_old_holt()
     stats = G.Stats()
     cases = []
     for seed in range(a.start, a.start + a.n):

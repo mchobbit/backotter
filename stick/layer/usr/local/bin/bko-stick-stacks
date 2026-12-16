@@ -44,6 +44,40 @@ for bash's `read`.
       with no vfat mounted there under TARGET (esp_unmounted): none is fine.
   bko-stick-stacks esp-installs PLAN
       yes or no: whether load's text plan installs a boot loader on an ESP.
+  bko-stick-stacks esp-entries LAYOUT PARTITION TARGET PLAN OUTDIR SEEN FILES
+      The UEFI boot entries to make, after load's boot stage, for
+      PARTITION, the ESP copy that a degraded build mounts at /boot/efi in
+      place of a missing disk's (A1; the user, 2026-12-16), restored onto
+      /dev/TARGET:
+      - the source's entries of the missing disk, as the source had them:
+        in BootOrder, their partition not found when the dump was made (no
+        device), on no disk of LAYOUT nor of SEEN (a file of the partition
+        GUIDs and MBR disk signatures on this machine's disks now, but the
+        restore's targets, the stick's among them; "-" for none), of the
+        copy's shape (partition number, start and size: an array's members
+        are partitioned alike), and whose loader the copy holds; only those
+        of the first such partition in BootOrder; one for each loader and
+        optional data;
+      - else one for the system's own loader in EFI/DIR on the copy (shim
+        first, unless the dump says GRUB starts without it), labelled DIR,
+        as grub-install labels its own.  None when the system starts from
+        the fallback path, EFI/BOOT, only, or load's plan says that no boot
+        entry is made (the source keeps none: Peppermint's grub-install
+        --removable, ELILO, --no-nvram).
+      What the copy holds: FILES, a file of its paths as the boot stage
+      left them, one a line; or, with "-", the backup's list of them and
+      what the plan's grub-install puts there.  An entry load's plan makes
+      on that partition for the same loader is left out.  Prints
+        entry NUMBER LABEL LOADER DATA
+                  in the order to make them (efibootmgr puts each new one
+                  first); DATA: a file in OUTDIR with its optional data,
+                  "-" for none
+        at K      then: how many of the entries load's plan makes come
+                  before them in BootOrder, as in the source's (0 where the
+                  plan puts this system's entry first; the system's own
+                  loader's after all of load's)
+      or, when none is to be made,
+        none WHY  WHY: "load" when load's plan makes it
   bko-stick-stacks needs-keys LAYOUT
       Exit 0 when the layout holds a LUKS container or an encrypted ZFS
       dataset (load may need keys), 1 otherwise.
@@ -53,6 +87,7 @@ import copy
 import json
 import random
 import re
+import shlex
 import sys
 import uuid
 
@@ -223,7 +258,9 @@ def fstab_ids(d, clones, notes):
     disk's filesystem of that type, the first not named yet: the restored
     system finds it where its fstab says.  The line resolves to it too, as
     the dump would have it: load mounts it there for the restore, so the boot
-    stage installs on it (grub-install's --efi-directory /boot/efi)."""
+    stage installs on it (grub-install's --efi-directory /boot/efi).  The
+    line says so ("added_by_heal": true): load makes the boot entries of the
+    missing disk's ESP on that one (commands.rs, lost_esp_target)."""
     have = set()
     for k, p in devices(d).values():
         u = ((p if p is not None else k).get("content") or {}).get("uuid")
@@ -241,6 +278,7 @@ def fstab_ids(d, clones, notes):
             p["content"]["uuid"] = u
             p["_bko_fstab"] = True
             e["resolves_to"] = p["name"]
+            e["added_by_heal"] = True
             have.add(u.lower())
             notes.append(f"{p['name']} gets the {t} UUID {u} that fstab names for {e.get('file')}: it was on "
                          f"the disk missing when the backup was made")
@@ -501,8 +539,9 @@ def esp_unmounted(plan_path, target):
     target = target.rstrip("/")
 
     def mounted(at):
-        return any(re.search(r"(^|[\s'\"])mount\s([^;&|]*\s)?-t\s+(vfat|msdos|auto)\s[^;&|]*\s" + re.escape(target + at)
-                             + r"/?['\"]*\s*$", ln) for ln in plan)
+        # The mount ends its line, or its part of an sh -c line (&&, ;, ||).
+        return any(re.search(r"(^|[\s'\"])mount\s([^;&|]*\s)?-t\s+(vfat|msdos|msdosfs|auto)\s[^;&|]*\s['\"]?" + re.escape(target + at)
+                             + r"/?['\"]*\s*([;&|)]|$)", ln) for ln in plan)
 
     want = []
     for ln in plan:
@@ -513,6 +552,233 @@ def esp_unmounted(plan_path, target):
     for at in dict.fromkeys(w for w, any_of in want if not any(mounted(x) for x in any_of)):
         print(one(at))
     return 0
+
+
+# The EFI architecture names in a loader's file name (shimx64.efi), by uname -m
+# (the dump's os.architecture) and by grub-install's --target.
+EFI_ARCH = {"x86_64": "x64", "amd64": "x64", "i386": "ia32", "i686": "ia32", "aarch64": "aa64", "arm64": "aa64",
+            "armv7l": "arm", "riscv64": "riscv64", "loongarch64": "loongarch64"}
+GRUB_EFI_TARGET = {"x86_64-efi": "x64", "i386-efi": "ia32", "arm64-efi": "aa64", "arm-efi": "arm",
+                   "riscv64-efi": "riscv64", "loongarch64-efi": "loongarch64"}
+
+
+# load's notes (plan comments) for a system that keeps no boot entry of its own:
+# --no-nvram's, ELILO at the fallback path, GNOME OS, EasyOS, Ubuntu Core.
+NO_ENTRY_NOTE = (r"--no-nvram: no boot entry is made|so no boot entry is made|no UEFI entry is made|"
+                 r"makes no UEFI entry|and no UEFI entry \(")
+
+
+def efi_key(p):
+    """A path on an ESP, to compare: lower case, / for \\, no leading or trailing /."""
+    return str(p or "").replace("\\", "/").strip("/").lower()
+
+
+def entry_data(e, outdir):
+    """The file with entry E's optional data (the last optional_data_bytes of its
+    load option) for efibootmgr's --append-binary-args, written to OUTDIR; "-" for none."""
+    raw = optional_data(e)
+    if not raw:
+        return "-"
+    f = "%s/esp-entry-data-%s" % (outdir.rstrip("/"), re.sub(r"[^0-9A-Za-z]", "", str(e.get("number"))) or "x")
+    with open(f, "wb") as out:
+        out.write(raw)
+    return f
+
+
+def optional_data(e):
+    """Entry E's optional data, as bytes (empty for none)."""
+    n = e.get("optional_data_bytes") or 0
+    try:
+        raw = bytes.fromhex(str(e.get("load_option_hex") or ""))
+    except ValueError:
+        return b""
+    return raw[-n:] if isinstance(n, int) and 0 < n <= len(raw) else b""
+
+
+def plan_entries(plan_path):
+    """The boot entries load's text plan makes, in the order it makes them:
+    [(DISK, PART, LABEL, LOADER)] (DISK without /dev/; PART a string)."""
+    out = []
+    for ln in plan_commands(plan_path):
+        if not re.search(r"\befibootmgr\b.*\s--create\b", ln):
+            continue
+        try:
+            w = shlex.split(ln)
+        except ValueError:
+            continue
+        arg = {k: w[i + 1] for i, k in enumerate(w[:-1]) if k in ("--disk", "--part", "--label", "--loader")}
+        out.append((str(arg.get("--disk", "")).removeprefix("/dev/"), str(arg.get("--part", "")),
+                    arg.get("--label", ""), arg.get("--loader", "")))
+    return out
+
+
+def esp_entries(layout_path, part, target, plan_path, outdir, seen_path="-", files_path="-"):
+    """The UEFI boot entries to make for the ESP copy PART (the usage's esp-entries)."""
+    d = load(layout_path)
+    devs = devices(d)
+    if devs.get(part, (None, None))[1] is None:
+        raise ValueError(f"{part} is no partition of the layout")
+    copy_part = devs[part][1]
+    number = copy_part.get("number")
+    boot = d.get("boot") or {}
+    plan = plan_commands(plan_path)
+    # What the copy holds, by efi_key: the path as it has it.
+    files, same = {}, {}
+    if files_path != "-":
+        with open(files_path, errors="replace") as f:
+            for ln in f:
+                if ln.strip("\n/"):
+                    files[efi_key(ln.strip("\n"))] = ln.strip("\n").strip("/")
+    # The backup's list of the copy's files: what they are copies of (a Windows loader
+    # under another name stays Windows'), and without FILES, what it holds.
+    for e in boot.get("esps") or []:
+        for f in (e.get("contents") or {}).get("files") or [] if e.get("device") == part else ():
+            if f.get("path"):
+                same[efi_key(f["path"])] = efi_key(f.get("same_as"))
+                if files_path == "-":
+                    files[efi_key(f["path"])] = str(f["path"]).strip("/")
+    # The plan's grub-install at /boot/efi, where the copy is mounted: its directory, and
+    # (without FILES) GRUB's own loader there.
+    ids, removable = [], False
+    for ln in plan:
+        if not re.search(r"\bgrub2?-install\b", ln) or not re.search(
+                r"--efi-directory[= ]['\"]?/boot/efi/?(['\"\s]|$)", ln):
+            continue
+        tgt = re.search(r"--target[= ]['\"]?([a-z0-9_]+-efi)\b", ln)
+        if "--removable" in ln:
+            removable = removable or bool(tgt)
+            continue
+        bid = re.search(r"--bootloader-id[= ]['\"]?([^\s'\"/]+)", ln)
+        if bid and tgt and tgt.group(1) in GRUB_EFI_TARGET:
+            ids.append(efi_key(f"EFI/{bid.group(1)}"))
+            if files_path == "-":
+                f = f"EFI/{bid.group(1)}/grub{GRUB_EFI_TARGET[tgt.group(1)]}.efi"
+                files.setdefault(efi_key(f), f)
+    efi = boot.get("efi") or {}
+    entries = [e for e in efi.get("entries") or [] if isinstance(e, dict)]
+    order = list(efi.get("boot_order") or [])
+    # In BootOrder, as load picks the entries it makes.
+    ordered = [e for n in order for e in [x for x in entries if x.get("number") == n][:1]]
+    # Those load makes on the copy's partition (TARGET, its number): their loaders.
+    made = plan_entries(plan_path)
+    on_copy = {efi_key(x[3]) for x in made if x[0] == target and x[1] == str(number)}
+
+    def windows(path):
+        return efi_key(path).startswith("efi/microsoft/") or same.get(efi_key(path), "").startswith("efi/microsoft/")
+
+    # What names a disk or partition there is: the layout's, and this machine's now (SEEN).
+    present = set()
+    for k in storage(d).get("disks") or []:
+        present.add(str((k.get("partition_table") or {}).get("disk_signature") or "").lower())
+        present.update(str(p.get("uuid") or "").lower() for p in k.get("partitions") or [])
+    if seen_path != "-":
+        with open(seen_path, errors="replace") as f:
+            present.update(w.lower() for ln in f for w in ln.split())
+    present.discard("")
+
+    def missing_disks(e):
+        """Whether entry E is the missing disk's for the copy's partition: its HD node
+        unresolved by the dump, naming nothing there is, of the copy's shape."""
+        hd = e.get("partition")
+        if not isinstance(hd, dict) or hd.get("device") or str(hd.get("uuid") or "").lower() in present:
+            return False
+        return all(hd.get(k) is not None and hd.get(k) == copy_part.get(k) for k in ("number", "start_lba", "sectors"))
+
+    picked, keys, first = [], set(), None
+    for e in ordered:
+        # Not one at the fallback path, EFI/BOOT: firmware makes those of every disk
+        # itself ("UEFI: SanDisk Cruzer"), and a copy holds that path too.
+        if not (e.get("file") and missing_disks(e) and efi_key(e["file"]) in files and not windows(e["file"])
+                and not efi_key(e["file"]).startswith("efi/boot/")):
+            continue
+        # Of one missing ESP only, the first such in BootOrder (the missing disk's entries
+        # share its PARTUUID; as load's lost_esp_target): not a stale one of a disk
+        # removed long ago, of the same shape, whose loader the copy still holds.
+        uuid = str(e["partition"].get("uuid") or "").lower()
+        first = first or uuid
+        if uuid != first:
+            continue
+        # One for each loader and optional data: several HD nodes (an MBR's, mirrors'
+        # disks) come to the one copy.
+        key = (efi_key(e["file"]), optional_data(e))
+        if key not in keys:
+            keys.add(key)
+            picked.append(e)
+    # Where the plan puts this system's entry first (put_own_first): its note.
+    def first_for(path):
+        k = efi_key(path)
+        return any("is made first" in ln and k in efi_key(ln) for ln in plan_lines(plan_path))
+
+    if picked:
+        left = [e for e in picked if efi_key(e["file"]) not in on_copy]
+        if not left:
+            print("none\tload")
+            return 0
+        out = [(number, e.get("description") or files[efi_key(e["file"])].split("/")[-2], e["file"],
+                entry_data(e, outdir)) for e in left]
+        # Load's entries, as BootOrder will have them (it made them last first), each
+        # at its source entry's place, by label and loader (none: one load put first).
+        pos = {n: i for i, n in enumerate(order)}
+        mine = min(pos.get(e.get("number"), len(order)) for e in left)
+        at = 0
+        for i, (_, _, label, loader) in enumerate(reversed(made)):
+            src = next((pos.get(e.get("number"), len(order)) for e in ordered if e.get("description") == label
+                        and efi_key(e.get("file")) == efi_key(loader)), None)
+            if src is None or src < mine:
+                at = i + 1
+        if any(first_for(e["file"]) for e in left):
+            at = 0
+    else:
+        # load's notes for a system that keeps no entry (not A1's own "no UEFI boot entry
+        # is made for ..., the ESP copy").
+        if any(re.search(NO_ENTRY_NOTE, ln) for ln in plan_lines(plan_path) if ln.startswith("#")):
+            print("none\tload's plan makes no boot entry for this system, as the source had none")
+            return 0
+        if removable and not ids:
+            print("none\tthe system starts from the fallback path, EFI/BOOT, with no boot entry of its own")
+            return 0
+        arch = EFI_ARCH.get(str((d.get("os") or {}).get("architecture") or "").lower())
+        arches = [arch] if arch else list(dict.fromkeys(EFI_ARCH.values()))
+        loader = boot.get("loader") or {}
+        ours = system_dirs(d, set())
+        named = LOADER_DIRS.get(loader.get("name"))
+        dirs = list(dict.fromkeys(ids + sorted(
+            {k.rsplit("/", 1)[0] for k in files if re.fullmatch(r"efi/[^/]+/[^/]+\.efi", k)
+             and (ours(k.split("/")[1]) or k.split("/")[1] == named) and k.split("/")[1] not in ("boot", "microsoft")})))
+        # shim (openSUSE's shim.efi has no architecture in its name; any shim*.efi
+        # after those), GRUB (grub.efi too), systemd-boot.
+        shim = [f"shim{a}.efi" for a in arches] + ["shim.efi", "shim*"]
+        grub = [f"grub{a}.efi" for a in arches] + ["grub.efi"]
+        names = (grub + shim if loader.get("via_shim") is False else shim + grub) + [f"systemd-boot{a}.efi" for a in arches]
+        found = None
+        for at_dir in dirs:
+            here = sorted(k for k in files if k.rsplit("/", 1)[0] == at_dir and k.endswith(".efi"))
+            for n in names:
+                found = found or next((k for k in here if k.rsplit("/", 1)[1] == n or (
+                    n == "shim*" and re.fullmatch(r"shim[^/]*\.efi", k.rsplit("/", 1)[1]))), None)
+            found = found or next((k for k in here if not re.match(r"(mm|fb|mokmanager|fallback)[a-z0-9]*\.efi$",
+                                                                     k.rsplit("/", 1)[1])), None)
+            if found:
+                break
+        if not found:
+            print("none\tno boot loader of the system's was found on it, other than at the fallback path, EFI/BOOT")
+            return 0
+        if efi_key(found) in on_copy or any(efi_key(x).rsplit("/", 1)[0] == found.rsplit("/", 1)[0] for x in on_copy):
+            print("none\tload")
+            return 0
+        path = files[found]
+        out = [(number, path.split("/")[-2], "\\" + path.replace("/", "\\"), "-")]
+        at = 0 if first_for(path) else len(made)
+    for n, label, loader, data in reversed(out):
+        print("\t".join(("entry", str(n), " ".join(str(label).replace("\t", " ").splitlines()) or "-", loader, data)))
+    print(f"at\t{at}")
+    return 0
+
+
+def plan_lines(plan_path):
+    """Every line of load's text plan, its notes too."""
+    with open(plan_path, errors="replace") as f:
+        return f.read().splitlines()
 
 
 def md_missing(md):
@@ -858,6 +1124,8 @@ def main(argv):
             return esp_unmounted(*args)
         if cmd == "esp-installs" and len(args) == 1:
             return esp_installs(*args)
+        if cmd == "esp-entries" and len(args) in (5, 7):
+            return esp_entries(*args)
         if cmd == "needs-keys" and len(args) == 1:
             return needs_keys(*args)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:

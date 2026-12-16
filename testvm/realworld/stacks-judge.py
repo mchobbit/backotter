@@ -51,7 +51,9 @@ compare (anywhere with python3; testvm/compare/fsmeta.py and testvm/holttest1d/j
      judge.py on the source as OLD opened it and as NEW opened it.  There alone, excused:
      the ESP copies OLD left out when it was opened with --allow-uncovered
      (excuse_uncovered_esps), and "discard" lost by an md NEW assembled from snapshots and by
-     the LVs on it (excuse_md_discard).
+     the LVs on it (excuse_md_discard).  In OLD NEW, intended: F5's FAT geometry and F6's
+     hostids and inactive boot environments' files (DUMP_INTENDED), each only where NEW has
+     the source's value (SRC NEW has no DIFF at that path).
 Exit 0 when NEW's fsjudge passes, nothing unexpected is between OLD and NEW and the dumps
 agree; 1 otherwise.
 """
@@ -135,6 +137,89 @@ INTENDED_OPEN: dict[str, list[tuple[str, str]]] = {
     "arch-gptauto": [(r"^DIFF storage\.mounts\.\d+\.super_options: \"[^\"]*\bfmask=0077,dmask=0077\b[^\"]*\" -> "
                       r"\"[^\"]*\bfmask=0177,dmask=0077\b", "H3: the gpt-auto ESP mounted with systemd 262's masks")],
 }
+
+# What F5 and F6 (the user, 2026-12-16) change in the restored layout, every guest: "dump old
+# new" DIFF lines (regex, why, test).  A line is intended only where NEW has the source's
+# value there ("dump src new" has no DIFF at that path, nor above or below it) and TEST(path,
+# old, new) holds on the two normalized dumps; any other line stays a FAIL.
+#   F5 (3da3122c, 92e60dbd): a restored FAT keeps the source's geometry and size, where OLD's
+#      filled its partition: the vfat content's geometry fields alone.
+#   F6b (f7a617a0, 71b30bc2): restored pools carry the source's hostid (the pool labels').
+#   F6a (f7a617a0): an inactive ZFS boot environment (bootfs false in NEW's dump) is backed up
+#      and restored, so its kernels and initramfs, absent in OLD's, are there in NEW's.
+F5_FIELDS = r"(clusters|heads|sectors_per_track|size_bytes|total_sectors)"
+
+
+def _vfat(path: str, old: dict, new: dict) -> bool:
+    content = path.rsplit(".", 1)[0]
+    return all((dump_at(d, content) or {}).get("type") == "vfat" for d in (old, new))
+
+
+def _inactive_be(path: str, old: dict, new: dict) -> bool:
+    be = re.match(r"^boot\.zfsbootmenu\.bes\.\d+", path).group(0)
+    return (dump_at(new, be) or {}).get("bootfs") is False
+
+
+DUMP_INTENDED: list[tuple[str, str, object]] = [
+    (rf"^DIFF storage\.disks\.\d+\.partitions\.\d+\.content\.{F5_FIELDS}: ",
+     "F5: the restored FAT's geometry and size are the source's", _vfat),
+    (r"^DIFF storage\.(disks\.\d+\.partitions\.\d+\.content|zfs\.pools_from_labels\.\d+)\.hostid: ",
+     "F6: the restored pool's hostid is the source's", None),
+    (r"^DIFF boot\.zfsbootmenu\.bes\.\d+\.(kernels|initramfs)\.\d+: \"<absent>\" -> ",
+     "F6: the inactive boot environment's kernels and initramfs restored", _inactive_be),
+]
+
+
+# The D9 filesystems stick-backup-qemu.py's STACKS expects that only a bko-holt with a given
+# change mounts: --backup-by-each's OLD backup (label GUEST-oldbk) isn't held to them.  OLD may
+# be older than the change; Q35's and Q40's runs (NEW's) still expect them.
+NEW_ONLY_EXTRA = {"zfs_be": "F6: an inactive ZFS boot environment (f7a617a0)"}
+
+
+def want_extra(stacks, g: str, bk: str) -> tuple[str, ...]:
+    """The D9 kinds boot A's backup by BK ("old" or "new") must mount for guest G: STACKS's,
+    less NEW_ONLY_EXTRA's for OLD."""
+    want = dict(stacks).get(g, ())
+    return want if bk == "new" else tuple(k for k in want if k not in NEW_ONLY_EXTRA)
+
+
+def dump_at(d, path: str):
+    """The value at PATH (judge.py's dotted path, list indexes as numbers) in dump D; None if
+    there is none."""
+    for k in path.split("."):
+        if isinstance(d, list) and k.isdigit() and int(k) < len(d):
+            d = d[int(k)]
+        elif isinstance(d, dict) and k in d:
+            d = d[k]
+        else:
+            return None
+    return d
+
+
+def diff_path(line: str) -> str:
+    """The path of a judge.py "DIFF PATH: A -> B" line."""
+    return line.removeprefix("DIFF ").split(": ", 1)[0]
+
+
+def sort_dump_old_new(lines: list[str], src_new: list[str] | None, old: dict, new: dict
+                      ) -> tuple[list[tuple[str, str]], list[str]]:
+    """LINES ("dump old new"'s DIFF lines) split by DUMP_INTENDED: the intended ones (line,
+    why) and the rest.  SRC_NEW: every DIFF line of "dump src new" (pre-existing ones too);
+    None (no such dump) excuses nothing.  OLD, NEW: the normalized dumps."""
+    if src_new is None:
+        return [], list(lines)
+    bad = {diff_path(ln) for ln in src_new}
+    rules = [(re.compile(r), why, test) for r, why, test in DUMP_INTENDED]
+    meant, rest = [], []
+    for ln in lines:
+        p = diff_path(ln)
+        as_src = not any(b == p or b.startswith(p + ".") or p.startswith(b + ".") for b in bad)
+        why = next((why for r, why, test in rules if r.search(ln) and (test is None or test(p, old, new))), None)
+        if why and as_src:
+            meant.append((ln, why))
+        else:
+            rest.append(ln)
+    return meant, rest
 
 
 # The mount points a snapper root shows bare in its own slot (leap16's E4, the alias of /).
@@ -366,8 +451,10 @@ def run(a: argparse.Namespace) -> int:
             def during(vm, names, label=label, bk=bk):
                 nonlocal ok
                 ok &= record(vm, label, holts[bk], fsmeta=True, uncovered_retry=bk == "old")
+            for k in sorted(set(dict(q.STACKS).get(g, ())) - set(want_extra(q.STACKS, g, bk))):
+                log(f"   {bk.upper()}'s backup not held to D9's {k}: {NEW_ONLY_EXTRA[k]} is NEW's")
             facts, out = q.stack_run(nsk, res, "J", g, during=during, stick_base=bases[bk],
-                                     want_extra=dict(q.STACKS).get(g, ()), label=None if bk == "new" else who)
+                                     want_extra=want_extra(q.STACKS, g, bk), label=None if bk == "new" else who)
             with open(f"{a.out}/backup{'' if bk == 'new' else '-old'}.out", "w") as f:
                 f.write(out)
             summary["backup_facts" + ("" if bk == "new" else "_old")] = {k: facts.get(k) for k in ("id", "tags", "snapshots")}
@@ -562,6 +649,7 @@ def compare(a: argparse.Namespace) -> int:
               "--allow-uncovered: a baseline for the layout, none for the ESP copies")
     tmp = tempfile.mkdtemp(prefix="stacks-judge-")
     pre: set[str] = set()
+    src_new_all: list[str] | None = None
     for name, x, y in (("dump src old", "src", "old"), ("dump src new", "src", "new"), ("dump old new", "old", "new"),
                        ("dump src oldopen newopen", "src-oldopen", "src")):
         px, py = os.path.join(out, f"dump-{x}.json"), os.path.join(out, f"dump-{y}.json")
@@ -592,11 +680,24 @@ def compare(a: argparse.Namespace) -> int:
             print(f"info {name}: {len(lines)} DIFF line(s) (the old restore's, against which the new one's are held)")
             continue
         if name == "dump src new":
+            src_new_all = list(lines)
             same = [ln for ln in lines if ln in pre]
             res["dumps"][name]["pre_existing"] = same
             lines = [ln for ln in lines if ln not in pre]
             for ln in same[:20]:
                 print(f"     pre-existing (the old restore's too) {ln[:250]}")
+        if name == "dump old new":
+            # F5's and F6's changes (DUMP_INTENDED), where NEW has the source's value.
+            meant, lines = sort_dump_old_new(lines, src_new_all, dx, dy)
+            dwhys: dict[str, int] = {}
+            for _, why in meant:
+                dwhys[why] = dwhys.get(why, 0) + 1
+            res["dumps"][name]["intended"] = [ln for ln, _ in meant]
+            res["dumps"][name]["intended_by_change"] = dwhys
+            if meant:
+                print(f"info {name}: {len(meant)} intended DIFF line(s) ({dwhys}), NEW as the source there")
+            for ln, why in meant[:20]:
+                print(f"     intended ({why}) {ln[:250]}")
         if name == "dump src oldopen newopen":
             # The opener's own change (INTENDED_OPEN): the source's mounts as each opener mounted them.
             rx = [(re.compile(r), why) for r, why in INTENDED_OPEN.get(g, [])]
@@ -613,8 +714,9 @@ def compare(a: argparse.Namespace) -> int:
                     and any(ln.startswith("DIFF boot.efi.") for ln in lines)):
                 print("info boot.efi differs: this run's boot O ran on a fresh NVRAM store, before boot O took boot "
                       "A's; for a guest with its own store (vm-run-options --guest-vars), judge a newer run")
+        more = f" (and {len(res['dumps'][name]['intended'])} intended)" if res["dumps"][name].get("intended") else ""
         check(name, not lines and md[0] == md[1], f"judge.py {x} {y} (normalized): exit {r.returncode}, {len(lines)} DIFF "
-              f"line(s); md members and slots {'the same' if md[0] == md[1] else 'DIFFER'} ({len(md[0])} arrays: "
+              f"line(s){more}; md members and slots {'the same' if md[0] == md[1] else 'DIFFER'} ({len(md[0])} arrays: "
               f"{ {k: v for k, v in md[1].items()} })"[:900])
         for ln in lines[:20]:
             print(f"     {ln[:300]}")

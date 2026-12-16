@@ -292,6 +292,50 @@ class TestHt1Bs2(unittest.TestCase):
             r = subprocess.run(["bash", "-n", f], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
 
+    def keep_room(self, free_kib, code="1", **env):
+        """bs2_keep_room on an R of a 4 MiB disk image and a log, K's file system FREE_KIB free (df stood in)."""
+        t = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, t)
+        R, K = f"{t}/ram/R", f"{t}/scratch/run/case"
+        os.makedirs(f"{R}/logs")
+        os.makedirs(f"{t}/scratch/run")
+        with open(f"{R}/dst-0.qcow2", "wb") as f:
+            f.write(os.urandom(4 << 20))
+        with open(f"{R}/logs/run.log", "w") as f:
+            f.write("log\n")
+        os.makedirs(f"{t}/shim")
+        with open(f"{t}/shim/df", "w") as f:
+            f.write(f'#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\necho "/dev/x 100 0 {free_kib} 1% $2" \n')
+        os.chmod(f"{t}/shim/df", 0o755)
+        r = bash(f'R={R}; K={K}; HT_BULK=(share "dst-*.qcow2" rescuer.qcow2); PHASES=(source backup rebuild verify); '
+                 f'code={code}; over=; bs2_keep_room; ls $R',
+                 PATH=f"{t}/shim:{os.environ['PATH']}", **env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r, R
+
+    def test_keep_room_short(self):
+        # bs2a-20261216-0758 (cinqcent): a failed tier 2 case's 22.7 GiB move filled /bkoscratch.
+        r, R = self.keep_room(10 << 20)   # 10 GiB free: R's 4 MiB would leave under 10
+        self.assertNotIn("dst-0.qcow2", r.stdout.split())
+        self.assertIn("logs", r.stdout.split())
+        self.assertIn("its bulk deleted before the move (dst-0.qcow2)", r.stderr)
+        with open(f"{R}/logs/kept-room.txt") as f:
+            self.assertIn("under BS2_KEEP_FREE_GIB 10", f.read())
+
+    def test_keep_room_enough(self):
+        r, R = self.keep_room(11 << 20)
+        self.assertIn("dst-0.qcow2", r.stdout.split())
+        self.assertEqual(r.stderr, "")
+        self.assertFalse(os.path.exists(f"{R}/logs/kept-room.txt"))
+        r, _ = self.keep_room(11 << 20, BS2_KEEP_FREE_GIB="12")
+        self.assertNotIn("dst-0.qcow2", r.stdout.split())
+
+    def test_keep_room_not_for_a_pass(self):
+        # A pass keeps its records only anyway (ht_end deletes HT_BULK itself).
+        r, _ = self.keep_room(1, code="0")
+        self.assertIn("dst-0.qcow2", r.stdout.split())
+        self.assertEqual(r.stderr, "")
+
     def test_extra_args_are_the_same_at_the_save_and_every_resume(self):
         r = bash('rfw=(--uefi --no-secure-boot --uefi-vars /r/vars.fd); bs2_rs_extra SHARE QMP; echo ==; '
                  'rfw=(); bs2_rs_extra /s/share /run/bs2/q.sock')

@@ -1,0 +1,823 @@
+//! The rustic-bko driver (docs/design/bko-backup.md, build step BB2):
+//! every call bko-backup makes to the bundle's rustic-bko, as a child
+//! process (decision 3), never linked.
+//!
+//! - Every call gets the empty `-P` profile (made here, in the run's
+//!   private directory), `--no-progress`, the password file and the
+//!   cache (`--cache-dir`, or `--no-cache`).
+//! - The repository goes in `RUSTIC_REPOSITORY`, never on argv (no `-r`),
+//!   so a REST login's URL, password included, stays out of `ps`; the
+//!   login's password is filtered out of rustic-bko's standard error
+//!   (redact.rs, bs1-rustic's filter ported).
+//! - `RUSTIC_STRICT_EXIT=true` on every call: a backup that couldn't read
+//!   everything exits 3 with its snapshot saved; an interrupt exits 130.
+//! - The environment is only that (and `PATH`, `LC_ALL=C`): the caller's
+//!   `RUSTIC_*` and `RESTIC_*` variables never reach it.
+//! - Version gate: `backup --help` must offer `--add-file`.
+//!
+//! Each call's standard error goes, filtered, to the log the driver is
+//! given, under the command line it ran.
+
+pub mod argv;
+pub mod exec;
+pub mod parse;
+pub mod redact;
+
+pub use argv::{AddFile, Backup, Cache, Glob, ReadData, TagChange, UNCHECKED};
+pub use exec::End;
+pub use parse::{Findings, RepoConfig, Snapshot};
+
+use exec::{Call, Ran};
+use redact::Redactor;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The empty profile's name in the run's private directory (as bko-holt
+/// load's, load/archprofile.rs).
+pub const PROFILE: &str = "archiver-profile.toml";
+
+/// The children's `PATH`.
+pub const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// How long a probe (`cat config`) may take: rustic-bko's REST backend
+/// retries a server it can't reach for about 31 s before it gives up.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(180);
+
+const KIB: u64 = 1024;
+const MIB: u64 = 1024 * KIB;
+
+/// A REST login's URL, password included: held, never shown.
+pub struct Secret(String);
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        bko_holt::recovery::zeroize_string(&mut self.0);
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", crate::state::without_password(&self.0))
+    }
+}
+
+/// Where the repository is.
+#[derive(Debug)]
+pub enum Repo {
+    /// A directory (on the target drive, mounted).
+    Local(PathBuf),
+    /// A rest-server URL with no password (none, or a login whose
+    /// password the server doesn't ask for).
+    Rest(String),
+    /// A rest-server URL with its login's password, read from the 0600
+    /// file `rest-url` (Secrets).
+    RestLogin(Secret),
+}
+
+impl Repo {
+    /// # Errors
+    ///
+    /// PATH isn't absolute and UTF-8.
+    pub fn local(path: impl Into<PathBuf>) -> Result<Self, String> {
+        let path = path.into();
+        match path.to_str() {
+            Some(s) if s.starts_with('/') && !s.chars().any(char::is_control) => {
+                Ok(Repo::Local(path))
+            }
+            _ => Err(format!(
+                "the repository {}: not an absolute path",
+                path.display()
+            )),
+        }
+    }
+
+    /// # Errors
+    ///
+    /// URL isn't a rest-server URL, or holds a password.
+    pub fn rest(url: &str) -> Result<Self, String> {
+        crate::config::rest_url_ok(url, false)?;
+        Ok(Repo::Rest(url.to_string()))
+    }
+
+    /// The URL in FILE (the state's `rest-url`: the tool's own, 0600).
+    ///
+    /// # Errors
+    ///
+    /// FILE isn't such a file, or doesn't hold a rest-server URL.
+    pub fn rest_login(file: &Path) -> Result<Self, String> {
+        let (Some(dir), Some(name)) = (file.parent(), file.file_name().and_then(|n| n.to_str()))
+        else {
+            return Err(format!("{}: not a file's path", file.display()));
+        };
+        let mut text = crate::state::read_own(dir, name, 4096)?
+            .ok_or_else(|| format!("{} isn't there", file.display()))?;
+        let url = Secret(text.trim_end_matches('\n').to_string());
+        bko_holt::recovery::zeroize_string(&mut text);
+        crate::config::rest_url_ok(&url.0, true).map_err(|e| format!("{}: {e}", file.display()))?;
+        Ok(Repo::RestLogin(url))
+    }
+
+    /// As it may be shown (no password).
+    pub fn shown(&self) -> String {
+        match self {
+            Repo::Local(p) => p.display().to_string(),
+            Repo::Rest(u) => u.clone(),
+            Repo::RestLogin(s) => format!("{s:?}"),
+        }
+    }
+
+    fn value(&self) -> String {
+        match self {
+            Repo::Local(p) => p.to_string_lossy().into_owned(),
+            Repo::Rest(u) => u.clone(),
+            Repo::RestLogin(s) => s.0.clone(),
+        }
+    }
+}
+
+/// A call that didn't do its job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failed {
+    /// The command, e.g. `backup`, `cat config`.
+    pub what: String,
+    /// How it ended; None when it wasn't run (its arguments refused, or
+    /// it couldn't be started).
+    pub end: Option<End>,
+    /// What it said about it (its standard error's telling line), or why
+    /// it wasn't run.
+    pub said: String,
+    /// Its standard error's last lines, filtered.
+    pub tail: Vec<String>,
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.end {
+            Some(e) if self.said.is_empty() => write!(f, "rustic-bko {} {e}", self.what),
+            Some(e) => write!(f, "rustic-bko {} {e}: {}", self.what, self.said),
+            None => write!(f, "rustic-bko {}: {}", self.what, self.said),
+        }
+    }
+}
+
+impl Failed {
+    fn refused(what: &str, why: impl Into<String>) -> Self {
+        Failed {
+            what: what.to_string(),
+            end: None,
+            said: why.into(),
+            tail: Vec::new(),
+        }
+    }
+
+    fn of(what: &str, ran: &Ran) -> Self {
+        let n = ran.stderr.len();
+        Failed {
+            what: what.to_string(),
+            end: Some(ran.end),
+            said: parse::last_word(&ran.stderr),
+            tail: ran.stderr[n.saturating_sub(40)..].to_vec(),
+        }
+    }
+
+    /// Whether rustic-bko was interrupted (strict exit's 130, or killed
+    /// by SIGINT or SIGTERM).
+    pub fn interrupted(&self) -> bool {
+        matches!(self.end, Some(End::Exit(130) | End::Signal(2 | 15)))
+    }
+}
+
+/// A backup that saved its snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Saved {
+    pub snapshot: Snapshot,
+    /// rustic-bko exited 3: files, directories or metadata it couldn't
+    /// read were left out (Run step 9: listed, the run partial).
+    pub partial: bool,
+    /// Its `[WARN]` lines: what it couldn't read (bko-stick-backup's
+    /// `unreadable_list` reads these).
+    pub warnings: Vec<String>,
+}
+
+/// A check's result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checked {
+    /// rustic-bko found nothing wrong.
+    pub passed: bool,
+    pub findings: Findings,
+}
+
+/// What `dump` gave.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Dumped {
+    Bytes(Vec<u8>),
+    /// The path isn't in the snapshot.
+    NotInTree,
+}
+
+/// What a probe of the repository (`cat config`) found (Targets: "its
+/// errors sorted").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Probe {
+    /// There, and the password opens it.
+    Opens(RepoConfig),
+    /// There, and the password opens none of its keys.
+    WrongPassword,
+    /// No repository config: nothing there; or, on a REST server, any
+    /// answer to `HEAD config` but a success, a refused login (401, 403)
+    /// and a server error (500) included: rustic-bko
+    /// 0.12.0+backotter.8's REST backend can't tell them apart.
+    NoConfig,
+    /// The server couldn't be reached (refused, no route or name, TLS),
+    /// or the probe took over `PROBE_TIMEOUT`.
+    Unreachable(String),
+    /// Anything else.
+    Failed(Failed),
+}
+
+/// The driver: one rustic-bko, one repository, one password.
+pub struct Rustic {
+    exe: PathBuf,
+    globals: argv::Globals,
+    repo: Repo,
+    redactor: Arc<Redactor>,
+    log: Option<std::fs::File>,
+}
+
+impl std::fmt::Debug for Rustic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Rustic")
+            .field("exe", &self.exe)
+            .field("globals", &self.globals)
+            .field("repo", &self.repo.shown())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Rustic {
+    /// The driver for EXE (the bundle's rustic-bko), its empty profile
+    /// made in `WORK_DIR` (the run's private directory, made 0700 when it
+    /// isn't there; its parent must be), `PASSWORD_FILE` read by rustic-bko
+    /// (never here), REPO and CACHE.
+    ///
+    /// # Errors
+    ///
+    /// A path that can't be given, or the profile can't be made.
+    pub fn new(
+        exe: impl Into<PathBuf>,
+        work_dir: &Path,
+        password_file: impl Into<PathBuf>,
+        repo: Repo,
+        cache: Cache,
+    ) -> Result<Self, String> {
+        let exe = exe.into();
+        if !exe.is_absolute() {
+            return Err(format!(
+                "rustic-bko {}: not an absolute path",
+                exe.display()
+            ));
+        }
+        crate::state::write_file(work_dir, PROFILE, b"")?;
+        let globals = argv::Globals {
+            profile: work_dir.join(PROFILE),
+            password_file: password_file.into(),
+            cache,
+        };
+        globals.args()?;
+        let mut red = Redactor::new();
+        if let Repo::RestLogin(s) = &repo {
+            if let Some(pw) = redact::url_password(&s.0) {
+                red.learn_url_password(pw);
+            }
+        }
+        Ok(Rustic {
+            exe,
+            globals,
+            repo,
+            redactor: Arc::new(red),
+            log: None,
+        })
+    }
+
+    /// Every call's command line and filtered standard error go to LOG
+    /// from now on.
+    pub fn log_to(&mut self, log: std::fs::File) {
+        self.log = Some(log);
+    }
+
+    pub fn repo(&self) -> &Repo {
+        &self.repo
+    }
+
+    pub fn exe(&self) -> &Path {
+        &self.exe
+    }
+
+    fn env(&self, with_repo: bool) -> Vec<(String, String)> {
+        let mut env = vec![
+            ("PATH".to_string(), PATH.to_string()),
+            ("LC_ALL".to_string(), "C".to_string()),
+        ];
+        if with_repo {
+            env.push(("RUSTIC_STRICT_EXIT".to_string(), "true".to_string()));
+            env.push(("RUSTIC_REPOSITORY".to_string(), self.repo.value()));
+        }
+        env
+    }
+
+    /// The argv a call runs with: the globals, then ARGS.
+    ///
+    /// # Errors
+    ///
+    /// The globals can't be given, or the whole holds a word of
+    /// `argv::NEVER`.
+    pub fn argv(&self, args: &[String]) -> Result<Vec<String>, String> {
+        let mut a = self.globals.args()?;
+        a.extend(args.iter().cloned());
+        if let Some(bad) = argv::forbidden(&a) {
+            return Err(format!("{bad:?} never goes on rustic-bko's command line"));
+        }
+        Ok(a)
+    }
+
+    /// Runs ARGS (after the globals, unless BARE: `--help`, `--version`)
+    /// to its end, however it ends.
+    fn run(
+        &self,
+        what: &str,
+        args: Result<Vec<String>, String>,
+        bare: bool,
+        max: u64,
+        timeout: Option<Duration>,
+    ) -> Result<Ran, Failed> {
+        let args = args.map_err(|e| Failed::refused(what, e))?;
+        let argv = if bare {
+            args
+        } else {
+            self.argv(&args).map_err(|e| Failed::refused(what, e))?
+        };
+        let mut env = self.env(!bare);
+        let ran = exec::run(&Call {
+            exe: &self.exe,
+            argv: &argv,
+            env: &env,
+            stdout_max: max,
+            timeout,
+            redactor: &self.redactor,
+            log: self.log.as_ref(),
+        });
+        for (_, v) in &mut env {
+            bko_holt::recovery::zeroize_string(v);
+        }
+        ran.map_err(|e| Failed::refused(what, e))
+    }
+
+    /// `run`, which must exit 0.
+    fn ok(&self, what: &str, args: Result<Vec<String>, String>, max: u64) -> Result<Ran, Failed> {
+        let ran = self.run(what, args, false, max, None)?;
+        if ran.end == End::Exit(0) {
+            Ok(ran)
+        } else {
+            Err(Failed::of(what, &ran))
+        }
+    }
+
+    /// `rustic-bko --version`'s first line.
+    ///
+    /// # Errors
+    ///
+    /// It didn't run, or said nothing.
+    pub fn version(&self) -> Result<String, Failed> {
+        let ran = self.run(
+            "--version",
+            Ok(vec!["--version".into()]),
+            true,
+            64 * KIB,
+            Some(Duration::from_secs(60)),
+        )?;
+        let out = String::from_utf8_lossy(&ran.stdout);
+        match (ran.end, out.lines().next()) {
+            (End::Exit(0), Some(l)) if !l.trim().is_empty() => Ok(l.trim().to_string()),
+            _ => Err(Failed::of("--version", &ran)),
+        }
+    }
+
+    /// The version gate (decision 3): `backup --help` must offer
+    /// `--add-file`.  Its version line.
+    ///
+    /// # Errors
+    ///
+    /// It doesn't, or doesn't run.
+    pub fn gate(&self) -> Result<String, Failed> {
+        let version = self.version()?;
+        let ran = self.run(
+            "backup --help",
+            Ok(vec!["backup".into(), "--help".into()]),
+            true,
+            4 * MIB,
+            Some(Duration::from_secs(60)),
+        )?;
+        if ran.end != End::Exit(0) {
+            return Err(Failed::of("backup --help", &ran));
+        }
+        if !parse::has_add_file(&String::from_utf8_lossy(&ran.stdout)) {
+            return Err(Failed::refused(
+                "backup --help",
+                format!(
+                    "{version} has no --add-file, which every backup needs to carry its own layout"
+                ),
+            ));
+        }
+        Ok(version)
+    }
+
+    /// `init`: a new repository; its config.
+    ///
+    /// # Errors
+    ///
+    /// rustic-bko's.
+    pub fn init(&self) -> Result<RepoConfig, Failed> {
+        self.ok("init", Ok(vec!["init".into()]), MIB)?;
+        self.cat_config()
+    }
+
+    /// `cat config`.
+    ///
+    /// # Errors
+    ///
+    /// rustic-bko's, or a config it can't be read from.
+    pub fn cat_config(&self) -> Result<RepoConfig, Failed> {
+        let ran = self.ok(
+            "cat config",
+            Ok(vec!["cat".into(), "config".into()]),
+            64 * KIB,
+        )?;
+        parse::repo_config(&String::from_utf8_lossy(&ran.stdout))
+            .map_err(|e| Failed::refused("cat config", e))
+    }
+
+    /// Whether the repository is there and opens (Targets: probed at
+    /// setup and each run).
+    pub fn probe(&self) -> Probe {
+        let ran = match self.run(
+            "cat config",
+            Ok(vec!["cat".into(), "config".into()]),
+            false,
+            64 * KIB,
+            Some(PROBE_TIMEOUT),
+        ) {
+            Ok(r) => r,
+            Err(f) => return Probe::Failed(f),
+        };
+        match ran.end {
+            End::Exit(0) => match parse::repo_config(&String::from_utf8_lossy(&ran.stdout)) {
+                Ok(c) => Probe::Opens(c),
+                Err(e) => Probe::Failed(Failed::refused("cat config", e)),
+            },
+            End::TimedOut => {
+                Probe::Unreachable(format!("no answer in {} s", PROBE_TIMEOUT.as_secs()))
+            }
+            _ if parse::says_no_config(&ran.stderr) => Probe::NoConfig,
+            _ if parse::says_wrong_password(&ran.stderr) => Probe::WrongPassword,
+            _ if parse::says_unreachable(&ran.stderr) => {
+                let why = ran
+                    .stderr
+                    .iter()
+                    .rev()
+                    .find(|l| l.contains("error sending request"))
+                    .map_or_else(|| parse::last_word(&ran.stderr), |l| l.trim().to_string());
+                Probe::Unreachable(why)
+            }
+            _ => Probe::Failed(Failed::of("cat config", &ran)),
+        }
+    }
+
+    /// `snapshots --json`: every snapshot, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// rustic-bko's, or a list it can't be read from.
+    pub fn snapshots(&self) -> Result<Vec<Snapshot>, Failed> {
+        let ran = self.ok(
+            "snapshots",
+            Ok(vec!["snapshots".into(), "--json".into()]),
+            256 * MIB,
+        )?;
+        parse::snapshots(&String::from_utf8_lossy(&ran.stdout))
+            .map_err(|e| Failed::refused("snapshots", e))
+    }
+
+    /// Run step 9's backup.  Exit 3 is a snapshot saved less what
+    /// couldn't be read (`partial`).
+    ///
+    /// # Errors
+    ///
+    /// Nothing saved, or no snapshot document to say what was.
+    pub fn backup(&self, b: &Backup) -> Result<Saved, Failed> {
+        let ran = self.run("backup", b.args(), false, 4 * MIB, None)?;
+        let partial = match ran.end {
+            End::Exit(0) => false,
+            End::Exit(3) => true,
+            _ => return Err(Failed::of("backup", &ran)),
+        };
+        let out = String::from_utf8_lossy(&ran.stdout);
+        let snapshot = bko_holt::json::parse(out.trim())
+            .map_err(|e| format!("its --json output: {e:?}"))
+            .and_then(|v| parse::snapshot(&v))
+            .map_err(|e| Failed {
+                said: e,
+                ..Failed::of("backup", &ran)
+            })?;
+        let warnings = ran
+            .stderr
+            .iter()
+            .filter_map(|l| l.strip_prefix("[WARN] ").map(str::to_string))
+            .collect();
+        Ok(Saved {
+            snapshot,
+            partial,
+            warnings,
+        })
+    }
+
+    /// `check`: IDS (none: every snapshot), reading READ.  A check that
+    /// found something is `passed: false`, not an error.
+    ///
+    /// # Errors
+    ///
+    /// It couldn't check (the repository didn't open, it was stopped).
+    pub fn check(&self, ids: &[String], read: ReadData) -> Result<Checked, Failed> {
+        let ran = self.run("check", argv::check(ids, read), false, 4 * MIB, None)?;
+        let findings = parse::findings(&ran.stderr);
+        match ran.end {
+            End::Exit(0) => Ok(Checked {
+                passed: findings.errors.is_empty(),
+                findings,
+            }),
+            End::Exit(1)
+                if ran.stderr.iter().any(|l| l.contains("check found errors!"))
+                    || !findings.errors.is_empty() =>
+            {
+                Ok(Checked {
+                    passed: false,
+                    findings,
+                })
+            }
+            _ => Err(Failed::of("check", &ran)),
+        }
+    }
+
+    /// `tag` ID (a whole ID): the snapshot as it is after the change,
+    /// under its new ID (a tag change saves it anew; found as bko-store's
+    /// `renamed` finds it, by the ID it was first saved with).
+    ///
+    /// # Errors
+    ///
+    /// rustic-bko's, or the snapshot can't be found after, or doesn't
+    /// show the change.
+    pub fn tag(&self, id: &str, change: &TagChange) -> Result<Snapshot, Failed> {
+        let args = argv::tag(id, change);
+        let before = self.snapshots()?;
+        let first = before
+            .iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| Failed::refused("tag", format!("no snapshot {id}")))?
+            .first_id()
+            .to_string();
+        self.ok("tag", args, MIB)?;
+        let after = self.snapshots()?;
+        let now = parse::renamed(&after, &first).ok_or_else(|| {
+            Failed::refused(
+                "tag",
+                format!(
+                    "snapshot {id} (first saved as {first}) can't be found after its tag change"
+                ),
+            )
+        })?;
+        let shows = match change {
+            TagChange::Add(t) => t.iter().all(|t| now.has_tag(t)),
+            TagChange::Remove(t) => !t.iter().any(|t| now.has_tag(t)),
+        };
+        if !shows {
+            return Err(Failed::refused(
+                "tag",
+                format!("snapshot {} doesn't show the tag change", now.id),
+            ));
+        }
+        Ok(now.clone())
+    }
+
+    /// `forget ID...` (by ID only, never by a policy of rustic-bko's).
+    ///
+    /// # Errors
+    ///
+    /// rustic-bko's; no ID.
+    pub fn forget(&self, ids: &[String]) -> Result<(), Failed> {
+        self.ok("forget", argv::forget(ids), MIB).map(drop)
+    }
+
+    /// `prune`, rustic-bko's defaults.
+    ///
+    /// # Errors
+    ///
+    /// rustic-bko's.
+    pub fn prune(&self) -> Result<(), Failed> {
+        self.ok("prune", Ok(vec!["prune".into()]), MIB).map(drop)
+    }
+
+    /// `key add --new-password-file FILE`: a second key (Setup step 8,
+    /// the recovery words' password).
+    ///
+    /// # Errors
+    ///
+    /// rustic-bko's.
+    pub fn key_add(&self, file: &Path) -> Result<(), Failed> {
+        self.ok("key add", argv::key_add(file), MIB).map(drop)
+    }
+
+    /// `dump ID:PATH`, at most MAX bytes.
+    ///
+    /// # Errors
+    ///
+    /// rustic-bko's (more than MAX bytes included), but a path that isn't
+    /// in the snapshot (`NotInTree`).
+    pub fn dump(&self, id: &str, path: &str, max: u64) -> Result<Dumped, Failed> {
+        let ran = self.run("dump", argv::dump(id, path), false, max, None)?;
+        match ran.end {
+            End::Exit(0) => Ok(Dumped::Bytes(ran.stdout)),
+            End::Exit(1) if parse::says_not_in_tree(&ran.stderr) => Ok(Dumped::NotInTree),
+            _ => {
+                let mut out = ran.stdout;
+                out.fill(0);
+                Err(Failed::of("dump", &Ran { stdout: out, ..ran }))
+            }
+        }
+    }
+
+    /// `list packs`: every pack's whole ID (open question 19: a pack a
+    /// check names by its first 8 hex digits, found).
+    ///
+    /// # Errors
+    ///
+    /// rustic-bko's.
+    pub fn list_packs(&self) -> Result<Vec<String>, Failed> {
+        let ran = self.ok(
+            "list packs",
+            Ok(vec!["list".into(), "packs".into()]),
+            256 * MIB,
+        )?;
+        Ok(parse::pack_ids(&String::from_utf8_lossy(&ran.stdout)))
+    }
+
+    /// `repair index`: the index made to match the packs there (open
+    /// question 19: a pack taken out of a local repository leaves the
+    /// index with it).
+    ///
+    /// # Errors
+    ///
+    /// rustic-bko's.
+    pub fn repair_index(&self) -> Result<(), Failed> {
+        self.ok(
+            "repair index",
+            Ok(vec!["repair".into(), "index".into()]),
+            MIB,
+        )
+        .map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn driver(t: &bko_holt::testutil::TempDir, repo: Repo) -> Rustic {
+        let work = t.path().join("run");
+        Rustic::new(
+            "/usr/local/lib/backotter/rustic-bko",
+            &work,
+            "/var/lib/backotter/password",
+            repo,
+            Cache::Dir("/var/cache/backotter/rustic".into()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn profile_made_empty_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = bko_holt::testutil::TempDir::new("bkob-rustic");
+        let r = driver(&t, Repo::local("/mnt/t/repo").unwrap());
+        let p = t.path().join("run").join(PROFILE);
+        let m = std::fs::metadata(&p).unwrap();
+        assert_eq!(m.len(), 0);
+        assert_eq!(m.permissions().mode() & 0o777, 0o600);
+        let argv = r.argv(&["snapshots".into(), "--json".into()]).unwrap();
+        assert_eq!(&argv[..2], ["-P", p.to_str().unwrap()]);
+        assert!(argv.contains(&"--no-progress".to_string()));
+        assert!(!argv.iter().any(|a| a.contains("/mnt/t/repo")));
+        assert!(r.argv(&["-r".into(), "/x".into()]).is_err());
+    }
+
+    #[test]
+    fn repository_by_environment() {
+        let t = bko_holt::testutil::TempDir::new("bkob-rustic");
+        let r = driver(&t, Repo::local("/mnt/t/repo").unwrap());
+        let env = r.env(true);
+        assert!(env.contains(&("RUSTIC_REPOSITORY".into(), "/mnt/t/repo".into())));
+        assert!(env.contains(&("RUSTIC_STRICT_EXIT".into(), "true".into())));
+        assert!(env.contains(&("LC_ALL".into(), "C".into())));
+        assert!(!r.env(false).iter().any(|(k, _)| k.starts_with("RUSTIC_")));
+        assert!(Repo::local("repo").is_err());
+        assert!(Repo::rest("rest:http://u:pw@nas/r").is_err());
+        assert_eq!(
+            Repo::rest("rest:https://bko@nas:8000/m").unwrap().shown(),
+            "rest:https://bko@nas:8000/m"
+        );
+    }
+
+    #[test]
+    fn rest_login_from_its_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = bko_holt::testutil::TempDir::new("bkob-rustic");
+        let dir = t.path().join("state");
+        crate::state::write_file(&dir, "rest-url", b"rest:https://bko:s%40cret@nas:8000/m\n")
+            .unwrap();
+        let repo = Repo::rest_login(&dir.join("rest-url")).unwrap();
+        assert_eq!(repo.shown(), "rest:https://bko@nas:8000/m");
+        assert!(!format!("{repo:?}").contains("cret"));
+        let r = driver(&t, repo);
+        assert!(!format!("{r:?}").contains("cret"));
+        let env = r.env(true);
+        assert!(env.contains(&(
+            "RUSTIC_REPOSITORY".into(),
+            "rest:https://bko:s%40cret@nas:8000/m".into()
+        )));
+        assert_eq!(r.redactor.line("x s@cret s%40cret"), "x *** ***");
+        // Open to others: refused.
+        std::fs::set_permissions(dir.join("rest-url"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        assert!(
+            Repo::rest_login(&dir.join("rest-url"))
+                .unwrap_err()
+                .contains("open to")
+        );
+        assert!(Repo::rest_login(&dir.join("none")).is_err());
+        crate::state::write_file(&dir, "bad", b"/mnt/repo\n").unwrap();
+        assert!(Repo::rest_login(&dir.join("bad")).is_err());
+    }
+
+    #[test]
+    fn refused_before_running() {
+        let t = bko_holt::testutil::TempDir::new("bkob-rustic");
+        let r = driver(&t, Repo::local("/mnt/t/repo").unwrap());
+        let f = r.forget(&[]).unwrap_err();
+        assert_eq!(f.end, None);
+        assert!(f.to_string().starts_with("rustic-bko forget: "), "{f}");
+        assert!(r.dump("latest", "/x", 10).is_err());
+        let f = r
+            .backup(&Backup {
+                tree: "/t".into(),
+                host: "h".into(),
+                tags: vec!["a,b".into()],
+                globs: vec![],
+                add_files: vec![],
+            })
+            .unwrap_err();
+        assert!(f.said.contains("comma"), "{f}");
+        assert!(
+            Rustic::new(
+                "rustic-bko",
+                &t.path().join("run"),
+                "/pw",
+                Repo::local("/r").unwrap(),
+                Cache::None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn failed_said() {
+        let ran = Ran {
+            end: End::Exit(1),
+            stdout: vec![],
+            stderr: vec!["Message:".into(), "Backoff failed".into()],
+            stderr_dropped: 0,
+        };
+        let f = Failed::of("cat config", &ran);
+        assert_eq!(
+            f.to_string(),
+            "rustic-bko cat config exited 1: Backoff failed"
+        );
+        assert!(!f.interrupted());
+        let f = Failed::of(
+            "backup",
+            &Ran {
+                end: End::Exit(130),
+                ..ran
+            },
+        );
+        assert!(f.interrupted());
+    }
+}

@@ -321,7 +321,7 @@ fn secret_meta(dir: &Path, name: &str) -> Result<Option<std::fs::Metadata>, Stri
 
 /// NAME in DIR as text (up to MAX bytes), checked as `secret_meta`; None
 /// when it isn't there.
-fn read_own(dir: &Path, name: &str, max: u64) -> Result<Option<String>, String> {
+pub(crate) fn read_own(dir: &Path, name: &str, max: u64) -> Result<Option<String>, String> {
     use std::io::Read;
     let Some(m) = secret_meta(dir, name)? else {
         return Ok(None);

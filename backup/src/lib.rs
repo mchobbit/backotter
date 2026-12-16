@@ -2,9 +2,10 @@
 //! layout (`bko-holt dump`) in each snapshot, for bko-rescue to restore
 //! (docs/design/bko-backup.md).
 //!
-//! Built so far (BB1): the command line, the exit statuses, config and
-//! state files, the install ID, the run lock, the private mount namespace,
-//! and `--version --json`.  Every other command, and a run past its first
+//! Built so far: the command line, the exit statuses, config and state
+//! files, the install ID, the run lock, the private mount namespace, and
+//! `--version --json` (BB1); the rustic-bko driver (BB2, rustic/), which
+//! no command calls yet.  Every other command, and a run past its first
 //! checks, exits 1 "not built yet": nothing pretends to back up.
 
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
@@ -17,6 +18,7 @@ pub mod installid;
 pub mod lock;
 pub mod ns;
 pub mod run;
+pub mod rustic;
 pub mod state;
 
 use cli::Command;

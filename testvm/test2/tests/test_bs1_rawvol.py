@@ -10,6 +10,7 @@ a Nobara's preflight at /.bko-holt/raw/VG/nobara_reserve.img, a source nothing m
 
 import ast
 import contextlib
+import functools
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -25,6 +26,9 @@ import tempfile
 import tokenize
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
 
 if os.geteuid() == 0:
     raise unittest.SkipTest("BackShot1's tests don't run as root")
@@ -189,6 +193,38 @@ def old_fstrings(src):
     return bad
 
 
+def awk_takes_newlines():
+    """Whether PATH's awk takes a -v value with a newline in it (gawk's and mawk's do; BSD awk
+    says "newline in string")."""
+    try:
+        r = subprocess.run(["awk", "-v", "w=a\nb", "BEGIN { print w }"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0 and r.stdout == "a\nb\n"
+
+
+def lv_tools(*gnu, xattrs=False):
+    """For a test whose bs1-common lines need what a Mac lacks: the GNU builds of GNU (rawvol_size
+    falls back to stat -L -c %s, as blockdev can't size a file standing for the LV; bs1-restore's
+    raw-volume block passes awk -v a value with newlines, which BSD awk refuses, so a GNU awk only
+    when PATH's can't), and with XATTRS Python's os.listxattr and os.setxattr (Linux's: the stage
+    takes the mount point's extended attributes).  The rescue image runs these lines; on Linux
+    nothing skips.  Without one (a Mac), the test skips, saying which."""
+    def deco(test):
+        @functools.wraps(test)
+        def run(self, *a, **k):
+            if xattrs and not hasattr(os, "listxattr"):
+                self.skipTest("bs1-common's raw-volume stage copies xattrs with os.listxattr/os.setxattr, "
+                              "which this OS's Python lacks (Linux's; the rescue image runs these lines)")
+            need = [n for n in gnu if not (n == "awk" and awk_takes_newlines())]
+            if need and not shtools.gnu_bin(self.bin, *need):
+                self.skipTest(f"bs1-common's raw-volume lines need GNU {', '.join(gnu)} "
+                              "(on a Mac, Homebrew's coreutils and gawk)")
+            return test(self, *a, **k)
+        return run
+    return deco
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.t = Path(tempfile.mkdtemp())
@@ -278,6 +314,7 @@ class Common(Base):
         self.assertIn(f"no size of the raw volume {VG}/{LV}", r.stdout)
         self.assertIn("rc 1", r.stdout)
 
+    @lv_tools("stat")
     def test_preflight(self):
         r = self.sh(f'rawvol_preflight {self.layout}; echo "rc $?"')
         self.assertIn(f"phase 1 streams 1 raw volumes (3 MiB at their full size: {VG}/{LV}) from the LV straight into the repository", r.stdout)
@@ -297,6 +334,7 @@ class Common(Base):
         r = self.sh(f'rawvol_preflight {self.layout}; echo "rc $?"')
         self.assertEqual(r.stdout, "rc 0\n")
 
+    @lv_tools("stat", xattrs=True)
     def test_stream_and_unstage(self):
         r = self.sh(self.stage_body() + 'rawvol_unstage\necho "AFTER STAGE=$RAWVOL_STAGE MADE=$RAWVOL_MADE"')
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -323,6 +361,7 @@ class Common(Base):
         self.assertFalse((self.root / ".bko-holt").exists())
         self.assertIn("AFTER STAGE= MADE=\n", r.stdout)
 
+    @lv_tools("stat", xattrs=True)
     def test_stage_holds_checksums_only(self):
         r = self.sh(self.stage_body())
         self.assertIn("OK: 1 raw volumes streamed", r.stdout, r.stdout + r.stderr)
@@ -339,6 +378,7 @@ class Common(Base):
         self.assertEqual(st.st_mtime_ns, mp.st_mtime_ns)
         self.assertIn(f"MADE={self.root}/.bko-holt/raw {self.root}/.bko-holt ", r.stdout)
 
+    @lv_tools("stat", xattrs=True)
     def test_existing_mount_point_stays(self):
         (self.root / ".bko-holt/raw").mkdir(parents=True)
         r = self.sh(self.stage_body() + "rawvol_unstage")
@@ -346,6 +386,7 @@ class Common(Base):
         self.assertTrue((self.root / ".bko-holt/raw").is_dir())
         self.assertFalse((self.run_dir / "rawvol-stage").exists())
 
+    @lv_tools("stat", xattrs=True)
     def test_inactive_lv_is_activated_and_deactivated(self):
         self.dev.unlink()
         exe(self.bin / "lvchange", f'#!/bin/sh\necho "lvchange $*" >>"{self.log}"\n'
@@ -362,6 +403,7 @@ class Common(Base):
         self.assertFalse((self.run_dir / "rawvol-stage.sum").exists())
         self.assertFalse((self.root / ".bko-holt").exists())
 
+    @lv_tools("stat")
     def test_refusals_leave_nothing(self):
         # The repository is on the drive, and it hasn't room for the LV's full size.
         exe(self.bin / "df", "#!/bin/sh\necho 'Filesystem 1024-blocks Used Available Capacity Mounted'\necho 'x 100 98 2 98% /'\n")
@@ -395,6 +437,7 @@ class Common(Base):
         r = self.sh("RUSTIC=()\n" + self.stage_body().split("\n", 1)[1] + "rawvol_unstage")
         self.assertIn("NO: no repository to stream the raw volumes into", r.stdout)
 
+    @lv_tools("stat", xattrs=True)
     def test_network_repository_has_no_room_check(self):
         # The repository on the REST server: the drive's free space isn't the repository's.
         exe(self.bin / "df", "#!/bin/sh\necho 'Filesystem 1024-blocks Used Available Capacity Mounted'\necho 'x 100 98 2 98% /'\n")
@@ -416,6 +459,7 @@ class Common(Base):
     def merge_body(self, keep=""):
         return f'rawvol_unstage\nif rawvol_merge {self.layout} {keep}; then echo "MERGED: $RAWVOL_SAY"; else echo "NO MERGE: $RAWVOL_SAY"; fi\n'
 
+    @lv_tools("stat")
     def test_merge(self):
         keep = self.run_dir / "baseline/snapshots-premerge.json"
         body = self.stage_body() + self.tree_backup() + self.merge_body(keep)
@@ -439,6 +483,7 @@ class Common(Base):
         self.assertEqual(sorted(s["paths"][0] for s in kept), sorted([SNAP, SNAP + IMAGE]))
         self.assertTrue(all(s["summary"]["files_new"] for s in kept))
 
+    @lv_tools("stat")
     def test_merge_refuses_an_incomplete_backup(self):
         # The tree's backup (or a stream's) left something out: its summary says so, and the
         # merged snapshot's new summary wouldn't.  No merge, and the snapshots kept as they were.
@@ -458,6 +503,7 @@ class Common(Base):
                 kept = [s for g in json.loads(keep.read_text()) for s in g["snapshots"]]
                 self.assertEqual({s["summary"][k] for s in kept}, {2})
 
+    @lv_tools("stat", xattrs=True)
     def test_python_failures_say_why(self):
         # Whatever an embedded Python fails on, the reason isn't empty: its last word, or its
         # standard error's (a traceback's exception).
@@ -501,6 +547,7 @@ class Common(Base):
                 ast.parse(src, feature_version=(3, 7))
                 self.assertEqual(old_fstrings(src), [])
 
+    @lv_tools("stat")
     def test_merge_refusals(self):
         # Without the checksum in the tree's snapshot: load would find the image unchecked.
         r = self.sh(self.stage_body() + self.tree_backup(with_sums=False) + 'rawvol_unstage\nrawvol_merge ' + str(self.layout) + ' || echo "NO MERGE: $RAWVOL_SAY"\n')
@@ -518,6 +565,7 @@ class Common(Base):
         r = self.sh(self.stage_body() + 'rawvol_unstage\nrawvol_merge ' + str(self.layout) + ' || echo "NO MERGE: $RAWVOL_SAY"\n')
         self.assertIn(f"0 snapshots of {SNAP}", r.stdout)
 
+    @lv_tools("stat", xattrs=True)
     def test_busy_lv_isnt_streamed(self):
         # Open (mounted, a VM's disk) or held (a dm-crypt on it): its bytes may change while they're
         # read.  Checked before the stream opens it; nothing streamed, nothing left.
@@ -560,6 +608,7 @@ class Common(Base):
         self.assertEqual(self.log.read_text(), "")
         self.assertEqual(self.rlog.read_text(), "")
 
+    @lv_tools("stat")
     def test_same(self):
         rec = self.run_dir / "baseline/rawvol.txt"
         want = hashlib.sha256(content()).hexdigest()
@@ -603,6 +652,7 @@ class Restore(Base):
         (self.run_dir / "layout.json").write_text(self.layout.read_text())
         return self.sh(body)
 
+    @lv_tools("stat", "awk")
     def test_restore_diff(self):
         want = hashlib.sha256(content()).hexdigest()
         (self.run_dir / "baseline/rawvol.txt").write_text(f"{VG}/{LV} {SIZE} {want} /dev/{VG}/{LV}\n")

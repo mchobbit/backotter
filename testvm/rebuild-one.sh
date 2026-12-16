@@ -295,6 +295,21 @@ tuxedo) cmd=(asm $T/make-tuxedo.sh tuxedo "$SRC/TUXEDO-OS-202610191505.iso" $IN/
 # disk and its copy (~36 GiB at the peak) in W: reserve 10 10
 # (make-deepin.sh; docs/design/deepin.md "The farm guest").
 deepin25) cmd=(asm $T/make-deepin.sh deepin25 "$SRC/deepin-desktop-community-25.3.0-amd64.iso" $IN/deepin25-rescue/rescue-test.img "$W") ;;
+# ultramarine45: BackShot1's ultramarine-bootstrap.sh (Anaconda 45.30's Web UI
+# "Use entire disk" + "Encrypt": ESP, ext4 /boot, LUKS2 holding btrfs root and
+# home; replayed from the ISO's own installer) through
+# realworld/ultramarine-bootstrap-qemu.sh's ULTRAMARINE_GUEST mode, from
+# ultramarine-45-live-anaconda-x86_64.iso in
+# /bkoscratch/rebuild-inputs/ultramarine45 (its sha256 pinned in the
+# bootstrap; FyraLabs publish no signature; kept on czerny, with the
+# installer study in reference/), on a rescue image from "make-img.sh --test"
+# in /bkoscratch/rebuild-inputs/kubuntu2604-rescue (cinqcent's, the one the
+# first build used); the ISO's packages only, no network; a new LUKS
+# passphrase, console-passphrase, each build.  It installs in an 8 GiB VM,
+# with ~6 GiB of scratch in /mnt/bko-ram (the stick's copy, the fake mybig512
+# with the 4.3 GB ISO) and the 32 GiB disk (~6 GiB written) in W: reserve 8 10
+# (make-ultramarine.sh; docs/design/ultramarine.md "The farm guest").
+ultramarine45) cmd=(asm $T/make-ultramarine.sh ultramarine45 "$SRC/ultramarine-45-live-anaconda-x86_64.iso" $IN/kubuntu2604-rescue/rescue-test.img "$W") ;;
 # guix15, guix15-bios, guix15-luks, guix15-lvm, guix15-zfs: from Guix's
 # 1.5.0 installation ISO in /bkoscratch/rebuild-inputs/guix15 (its SHA-256
 # pinned in the builder, its .sig checked on download), with 1.5.0's
@@ -393,7 +408,7 @@ IMG=$G; case $G in freebsd15-ufs|freebsd15-geli|freebsd15-geli-bios|freebsd15-ge
 if [ $MODE = build ] && ss -ltnH "sport = :$((2230 + SLOT))" | grep -q .; then echo "port $((2230 + SLOT)) is taken" >&2; exit 2; fi
 # The ISO: the recipe's .iso argument, wherever options put it.
 ISO="" what=ISO
-case $G in mx25|mint22|pop24|zorin18|neon24|elementary8|elementary8-luks|anduinos2|solus49|mageia10|mageia10-luks|kubuntu2604|pearos2611|tuxedo|deepin25)
+case $G in mx25|mint22|pop24|zorin18|neon24|elementary8|elementary8-luks|anduinos2|solus49|mageia10|mageia10-luks|kubuntu2604|pearos2611|tuxedo|deepin25|ultramarine45)
     for a in "${cmd[@]}"; do case $a in *.iso) ISO=$a ;; esac; done ;;
 proxmox9|proxmox9-mirror) ISO=$IN/proxmox9/proxmox-ve_9.2-1.iso ;;
 truenas25|truenas25-mirror) ISO=$IN/truenas25/TrueNAS-SCALE-25.10.6.iso ;;

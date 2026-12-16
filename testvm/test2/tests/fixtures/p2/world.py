@@ -199,6 +199,14 @@ UEFI.add("tuxedo")
 NEW_GUESTS.add("tuxedo")
 PM["apt"] += " tuxedo"
 PM_OF["tuxedo"] = "apt"
+# steamos3 (2026-12-14, docs/design/steamos.md S8): SticTest2's (S6), GuestTest2's and a HoltTest2
+# source (1Obscure), UEFI; steamos-update (in-guest.sh's Linux.steamos).
+GUESTS.append("steamos3")
+UEFI.add("steamos3")
+NEW_GUESTS.add("steamos3")
+LINUX_PMS += ("steamos",)
+PM["steamos"] = "steamos3"
+PM_OF["steamos3"] = "steamos"
 # deepin25 (2026-12-14, docs/design/deepin.md "The farm guest"): a HoltTest2 source only (family
 # Obscure; HOLT_ONLY: immutable deepin has no vm-update path, so no GuestTest2 cell), UEFI, held
 # until its corpus dump; no SticTest2 check.
@@ -208,6 +216,13 @@ UEFI.add("deepin25")
 NEW_GUESTS.add("deepin25")
 PM["apt"] += " deepin25"
 PM_OF["deepin25"] = "apt"
+# ultramarine45 (2026-12-15, docs/design/ultramarine.md "The farm guest (ultramarine45)"): GuestTest2's
+# and a HoltTest2 source (family F), UEFI, held until its corpus dump; no SticTest2 check.
+GUESTS.append("ultramarine45")
+UEFI.add("ultramarine45")
+NEW_GUESTS.add("ultramarine45")
+PM["dnf"] += " ultramarine45"
+PM_OF["ultramarine45"] = "dnf"
 T0 = 1793491200        # 2026-11-01T00:00:00Z
 ENV = {"GIT_AUTHOR_NAME": "t2", "GIT_AUTHOR_EMAIL": "t2", "GIT_COMMITTER_NAME": "t2", "GIT_COMMITTER_EMAIL": "t2",
        "GIT_AUTHOR_DATE": "2026-11-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-11-01T00:00:00Z",

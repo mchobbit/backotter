@@ -61,7 +61,7 @@ RUSTIC_STRICT_EXIT=true rustic-bko -P /run/bko-holt/archiver-profile.toml --repo
 # the key steps are done: bko-holt's own keys go before anything runs from the restored system, each file zeroed first, by bko-holt itself (under --json, bko-rescue wipes its own on keys_done)
 rm -rf /run/bko-holt/keys
 # the restored system's zpool.cache names the new pool
-sh -c 'for c in /etc/zfs/zpool.cache /boot/zfs/zpool.cache; do [ -f /mnt/bko-target$c ] && zpool set cachefile=/mnt/bko-target$c zroot; done; true'
+sh -c 'set --; for c in /etc/zfs/zpool.cache /boot/zfs/zpool.cache; do [ -f /mnt/bko-target$c ] && [ ! -L /mnt/bko-target$c ] || continue; r=$(cd -P /mnt/bko-target${c%/*} 2>/dev/null && pwd -P) || continue; r=$r/zpool.cache; case $r in /mnt/bko-target/*) ;; *) echo "$c leads outside the target ($r): left as it is" >&2; continue ;; esac; for o; do [ "$o" != "$r" ] || continue 2; done; set -- "$@" "$r"; done; [ $# -gt 0 ] || exit 0; for p in zroot; do zpool set cachefile="$1" "$p" || exit 1; done; f=$1; shift; for c; do cat "$f" > "$c" || exit 1; done'
 # this restore's log, on the restored system
 bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt
 

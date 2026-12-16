@@ -5,7 +5,8 @@ token_words, run alone against fakes.
 
 cryptsetup is a fake (a key opens a "header" when its bytes are the ones in
 HEADER.pass); nothing here can reach a disk.  Runs anywhere with bash (3.2
-too) and python3."""
+too) and python3; the degraded build's lines (an associative array, ${x^})
+want bash 4.4 or newer, as the rescue image has, and skip without it."""
 
 import copy
 import json
@@ -14,9 +15,13 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
 
 if os.geteuid() == 0:
     raise unittest.SkipTest("bko-stick-restore's tests don't run as root")
@@ -29,6 +34,7 @@ LIB = BIN / "bko-stick-lib"
 STACKS = BIN / "bko-stick-stacks"
 CORPUS = REPO / "holt" / "tests" / "corpus"
 BASH = shutil.which("bash")
+BASH44 = shtools.bash(4, 4)
 OLD = "old horse 7"
 NEW = "new battery staple"
 
@@ -1024,6 +1030,8 @@ class Script(unittest.TestCase):
 
     def degraded(self, heal_txt, internal, typed="DEGRADED\n", plan=MOUNT + GRUB):
         """bko-stick-restore's reading of heal's lines, run by bash: (exit, output)."""
+        if not BASH44:
+            self.skipTest("needs bash 4.4 or newer, as the rescue image has (on a Mac, Homebrew's bash)")
         t = self.t
         case = t[t.index("case $hrc in\n"):]
         case = case[:case.index("\nesac\n") + 6]
@@ -1051,7 +1059,7 @@ TGT=/mnt/bko-target LOG=/dev/null STACKSPY={STACKS}
 [[ $BUILT_DEGRADED == no ]] || esp_words
 """
         (tmp / "plan.txt").write_text(plan)
-        r = subprocess.run([BASH, "-c", script], input=typed, capture_output=True, text=True, timeout=30)
+        r = subprocess.run([BASH44, "-c", script], input=typed, capture_output=True, text=True, timeout=30)
         self.assertEqual(r.stderr, "")
         return r.returncode, r.stdout
 

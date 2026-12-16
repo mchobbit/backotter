@@ -148,7 +148,11 @@ pub fn openindiana_release(text: &str) -> Option<OsRelease> {
 /// `anduinos2` in `HoltTest1U`.  Kali Linux (Debian testing with its own
 /// archive) boots as Debian 13 does on UEFI without shim: initramfs-tools,
 /// GRUB in EFI/kali and update-grub (docs/design/kali.md); its test is
-/// `kali` in `HoltTest1Obscure`.  GNU Guix System is a store system, as
+/// `kali` in `HoltTest1Obscure`.  Debian 14 forky boots as Debian 13 does
+/// (initramfs-tools, GRUB through shim in EFI/debian, update-grub); while it
+/// is testing its os-release has no `VERSION_ID`, so `VERSION_CODENAME=forky`
+/// says which it is (`debian_forky`, docs/design/debian14.md); sid in forky's
+/// cycle has the same os-release and is taken as Debian 14 too.  GNU Guix System is a store system, as
 /// NixOS is (`crate::store)`: each generation's kernel and initrd are store
 /// items that GRUB reads from /, so nothing is rebuilt, and on BIOS the
 /// source's own boot.img and core.img are written to the new disk by the
@@ -240,6 +244,12 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // the major, so a 5 is checked before it's claimed.
     ("solus", "4", "Solus 4"),
     ("debian", "12", "Debian 12"),
+    // Debian 14 forky boots as 13 does: initramfs-tools, GRUB through shim
+    // in EFI/debian, update-grub (docs/design/debian14.md).  Released, its
+    // os-release says VERSION_ID="14" and this row takes it; while it is
+    // testing it has none, and check_supported takes it by
+    // VERSION_CODENAME=forky (debian_forky), sid in forky's cycle with it.
+    ("debian", "14", "Debian 14"),
     ("devuan", "6", "Devuan 6"),
     // Peppermint OS's Devuan edition (Devuan 6 excalibur underneath, runit
     // or sysvinit, initramfs-tools; Calamares's encrypted install: a LUKS1
@@ -252,6 +262,14 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // (docs/design/peppermint.md).
     ("peppermint", "", "Peppermint OS (Devuan excalibur)"),
     ("pop", "24", "Pop!_OS 24.04"),
+    // SparkyLinux 8 (Debian 13 trixie underneath, ID=sparky, ID_LIKE=debian,
+    // so the Debian rows don't take it): VERSION_ID="8.4", taken by its major,
+    // so every 8.x point release; a 9 is checked before it's claimed.
+    // Calamares 3.3.14's encrypted install: an ESP and one LUKS1 ext4 root
+    // holding /boot, its key file in crypttab and the initramfs,
+    // GRUB_ENABLE_CRYPTODISK=y, initramfs-tools, GRUB in EFI/Sparky with
+    // securebootfix's copy in EFI/debian (docs/design/sparky.md).
+    ("sparky", "8", "SparkyLinux 8"),
     // Debian sid underneath, ABRoot v2 (crate::abroot): VERSION_ID="3.0",
     // taken by its major.  Not 2 (Orchid) until a guest shows it.
     ("vanilla", "3", "Vanilla OS 3"),
@@ -470,6 +488,19 @@ pub fn check_slackware_current_machine(
     Ok(())
 }
 
+/// Whether ID, `VERSION_ID` and `VERSION_CODENAME` are Debian 14 forky while
+/// it is testing: ID=debian, no `VERSION_ID`, `VERSION_CODENAME=forky`
+/// (base-files' "forky/sid"; docs/design/debian14.md).  Unstable (sid)
+/// ships the same base-files during forky's cycle, so its os-release is
+/// identical and it is taken as Debian 14 too: nothing in os-release tells
+/// them apart (Debian never writes `VERSION_CODENAME=sid`), and sid boots as
+/// forky does.  Not another codename with no `VERSION_ID` (a later testing,
+/// and sid after forky's release), nor none at all (`check_supported`;
+/// load's layout check too).
+pub fn debian_forky(id: &str, version_id: &str, codename: Option<&str>) -> bool {
+    id == "debian" && version_id.is_empty() && codename == Some("forky")
+}
+
 /// The `VERSION_CODENAME`s of Peppermint OS bko-holt supports: its
 /// os-release has no `VERSION_ID`, so the codename alone says which edition
 /// it is (excalibur: the Devuan 6 edition; trixie, the Debian edition, isn't
@@ -573,7 +604,7 @@ pub fn check_supported(os: Option<&OsRelease>) -> Result<(), String> {
             os.get("VERSION_CODENAME").unwrap_or("")
         ));
     }
-    if supported(id, ver) {
+    if supported(id, ver) || debian_forky(id, ver, os.get("VERSION_CODENAME")) {
         return Ok(());
     }
     let name = os
@@ -696,9 +727,11 @@ pub(crate) mod tests {
         assert!(supported("aerynos", "2026.11"));
         assert!(supported("solus", "4.8"));
         assert!(supported("debian", "12"));
+        assert!(supported("debian", "14"));
         assert!(supported("devuan", "6"));
         assert!(supported("peppermint", ""));
         assert!(supported("pop", "24.04"));
+        assert!(supported("sparky", "8.4"));
         assert!(supported("vanilla", "3"));
         assert!(supported("cachyos", ""));
         assert!(supported("void", ""));
@@ -822,13 +855,65 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&parse("ID=fedora\nVERSION_ID=44\n"))).is_ok());
         assert!(check_supported(Some(&parse("ID=fedora\nVERSION_ID=43\n"))).is_err());
         assert!(check_supported(Some(&parse("ID=fedora\nVERSION_ID=46\n"))).is_err());
-        // Debian testing/sid has no VERSION_ID.
-        let sid = parse("ID=debian\nPRETTY_NAME=\"Debian GNU/Linux forky/sid\"\n");
-        assert!(check_supported(Some(&sid)).is_err());
+        // Debian testing/sid has no VERSION_ID; with no VERSION_CODENAME
+        // either it isn't known to be Debian 14 (debian_forky).
+        let nocode = parse("ID=debian\nPRETTY_NAME=\"Debian GNU/Linux forky/sid\"\n");
+        assert!(check_supported(Some(&nocode)).is_err());
         // A derivative that claims VERSION_ID 13 isn't Debian.
         let devuan = parse("ID=devuan\nID_LIKE=debian\nVERSION_ID=13\n");
         assert!(check_supported(Some(&devuan)).is_err());
         assert!(check_supported(None).unwrap_err().contains("os-release"));
+    }
+
+    /// The installed forky system's /etc/os-release (base-files, Debian
+    /// testing; the debian14 rehearsal, docs/design/debian14.md): no
+    /// `VERSION_ID`, `VERSION_CODENAME=forky`.  Unstable's is the same file
+    /// during forky's cycle.
+    pub(crate) const FORKY: &str = "PRETTY_NAME=\"Debian GNU/Linux forky/sid\"\nNAME=\"Debian GNU/Linux\"\nVERSION_CODENAME=forky\nID=debian\nHOME_URL=\"https://www.debian.org/\"\nSUPPORT_URL=\"https://www.debian.org/support\"\nBUG_REPORT_URL=\"https://bugs.debian.org/\"\n";
+
+    /// Debian 14: forky while testing (by its codename, no `VERSION_ID`;
+    /// sid in forky's cycle, whose os-release is the same, with it) and
+    /// released (`VERSION_ID="14"`, its row); not another release's codename
+    /// with no `VERSION_ID`, not an empty one, not a derivative that says
+    /// forky.
+    #[test]
+    fn debian14() {
+        let o = parse(FORKY);
+        assert_eq!(o.get("ID"), Some("debian"));
+        assert_eq!(o.get("VERSION_ID"), None);
+        assert_eq!(o.get("VERSION_CODENAME"), Some("forky"));
+        // Testing, or sid in forky's cycle: the same os-release, taken alike.
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(debian_forky("debian", "", Some("forky")));
+        // Released: VERSION_ID 14 (and a point release by its major).
+        let released = "PRETTY_NAME=\"Debian GNU/Linux 14 (forky)\"\nNAME=\"Debian GNU/Linux\"\nVERSION_ID=\"14\"\nVERSION=\"14 (forky)\"\nVERSION_CODENAME=forky\nID=debian\n";
+        assert!(check_supported(Some(&parse(released))).is_ok());
+        assert!(supported("debian", "14"));
+        assert!(supported("debian", "14.1"));
+        assert!(supported_names().contains("Debian 12, Debian 14, Devuan 6"));
+        // Not by the codename alone where there is a VERSION_ID that isn't
+        // a supported one, nor any other codename (or none) without one:
+        // a later testing (duke, or sid in its cycle, which says duke too)
+        // or an older release's codename with its VERSION_ID gone.
+        for (from, to) in [
+            ("VERSION_CODENAME=forky\n", "VERSION_CODENAME=duke\n"),
+            ("VERSION_CODENAME=forky\n", "VERSION_CODENAME=trixie\n"),
+            ("VERSION_CODENAME=forky\n", "VERSION_CODENAME=\n"),
+            ("VERSION_CODENAME=forky\n", ""),
+            ("VERSION_CODENAME=forky\n", "VERSION_CODENAME=forky\nVERSION_ID=\"15\"\n"),
+            ("ID=debian\n", "ID=devuan\nID_LIKE=debian\n"),
+            ("ID=debian\n", "ID=forky-remix\nID_LIKE=debian\n"),
+        ] {
+            let e = check_supported(Some(&parse(&FORKY.replace(from, to)))).unwrap_err();
+            assert!(
+                e.starts_with("this is Debian GNU/Linux forky/sid (ID=")
+                    && e.contains(", Debian 14, "),
+                "{to}: {e}"
+            );
+        }
+        assert!(!debian_forky("debian", "14", Some("forky")));
+        assert!(!debian_forky("debian", "", None));
+        assert!(!debian_forky("devuan", "", Some("forky")));
     }
 
     /// The chimera guest's /etc/os-release (snapshot 20261103): ID quoted,
@@ -1055,11 +1140,13 @@ pub(crate) mod tests {
         );
     }
 
-    /// An Ultramarine 45 /usr/lib/os-release: ID, VERSION_ID (which
-    /// ultramarine-bootstrap.sh checks in the image) and ID_LIKE as
-    /// docs/design/ultramarine.md records them; the other fields in Fedora's
+    /// An Ultramarine 45 /usr/lib/os-release: ID, VERSION_ID,
+    /// VERSION_CODENAME and PRETTY_NAME as the dump of the system installed
+    /// on g3 has them (BackShot1 run ultramarine-45-20261214-183514), NAME
+    /// and VERSION as its BLS entries' titles, ID_LIKE as
+    /// docs/design/ultramarine.md records it; the other fields in Fedora's
     /// shape, not copied from an installed system.
-    const ULTRAMARINE45: &str = "NAME=\"Ultramarine Linux\"\nVERSION=\"45 (Cyberdyne)\"\nID=ultramarine\nID_LIKE=fedora\nVERSION_ID=45\nVERSION_CODENAME=\"cyberdyne\"\nPLATFORM_ID=\"platform:f45\"\nPRETTY_NAME=\"Ultramarine Linux 45 (Cyberdyne)\"\nANSI_COLOR=\"0;38;2;60;110;180\"\nLOGO=fedora-logo-icon\nCPE_NAME=\"cpe:/o:fyralabs:ultramarine:45\"\nDEFAULT_HOSTNAME=\"ultramarine\"\nHOME_URL=\"https://ultramarine-linux.org/\"\nSUPPORT_URL=\"https://ultramarine-linux.org/community\"\nBUG_REPORT_URL=\"https://github.com/Ultramarine-Linux/issues/issues\"\nVARIANT=\"KDE Plasma Edition\"\nVARIANT_ID=kde\n";
+    const ULTRAMARINE45: &str = "NAME=\"Ultramarine\"\nVERSION=\"45 (Cyberdyne)\"\nID=ultramarine\nID_LIKE=fedora\nVERSION_ID=45\nVERSION_CODENAME=\"cyberdyne\"\nPLATFORM_ID=\"platform:f45\"\nPRETTY_NAME=\"Ultramarine 45\"\nANSI_COLOR=\"0;38;2;60;110;180\"\nLOGO=fedora-logo-icon\nCPE_NAME=\"cpe:/o:fyralabs:ultramarine:45\"\nDEFAULT_HOSTNAME=\"ultramarine\"\nHOME_URL=\"https://ultramarine-linux.org/\"\nSUPPORT_URL=\"https://ultramarine-linux.org/community\"\nBUG_REPORT_URL=\"https://github.com/Ultramarine-Linux/issues/issues\"\nVARIANT=\"KDE Plasma Edition\"\nVARIANT_ID=kde\n";
 
     #[test]
     fn ultramarine45() {
@@ -1473,7 +1560,7 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&o)).is_ok());
         // 3.0 is taken by its major, as Alpine's 3.22 is; 3.1 too.
         assert!(supported("vanilla", "3.1"));
-        assert!(supported_names().contains("Pop!_OS 24.04, Vanilla OS 3, "));
+        assert!(supported_names().contains("SparkyLinux 8, Vanilla OS 3, "));
         // Not Orchid (2.0) until a guest shows it, nor a 4.
         for v in ["2.0", "4.0"] {
             let e = check_supported(Some(&parse(&VANILLA.replace("3.0", v)))).unwrap_err();
@@ -1489,6 +1576,39 @@ pub(crate) mod tests {
             )))
             .is_err()
         );
+    }
+
+    /// SparkyLinux 8.4's os-release.  ID, VERSION_ID and PRETTY_NAME are the
+    /// ones recorded from the ISO's image (docs/design/sparky.md, "Release,
+    /// checksum, signature", the Image row); NAME, VERSION, ID_LIKE=debian
+    /// and VERSION_CODENAME are shaped like Debian's own file, not recorded.
+    pub(crate) const SPARKY: &str = "PRETTY_NAME=\"SparkyLinux 8.4 (Seven-Sisters)\"\nNAME=\"SparkyLinux\"\nVERSION_ID=\"8.4\"\nVERSION=\"8.4 (Seven-Sisters)\"\nVERSION_CODENAME=trixie\nID=sparky\nID_LIKE=debian\n";
+
+    #[test]
+    fn sparky8() {
+        let o = parse(SPARKY);
+        assert_eq!(o.get("ID"), Some("sparky"));
+        assert_eq!(o.get("VERSION_ID"), Some("8.4"));
+        assert_eq!(
+            o.get("PRETTY_NAME"),
+            Some("SparkyLinux 8.4 (Seven-Sisters)")
+        );
+        assert!(check_supported(Some(&o)).is_ok());
+        // Taken by its major: the next 8.x point release too.
+        assert!(check_supported(Some(&parse(&SPARKY.replace("8.4", "8.5")))).is_ok());
+        assert!(supported_names().contains("Pop!_OS 24.04, SparkyLinux 8, Vanilla OS 3"));
+        // Not a 9 until one is checked, nor 7 (Debian 12 underneath).
+        for v in ["9.0", "7.9"] {
+            let e = check_supported(Some(&parse(&SPARKY.replace("8.4", v)))).unwrap_err();
+            assert!(
+                e.contains(&format!("(ID=sparky, VERSION_ID={v})")) && e.contains("SparkyLinux 8,"),
+                "{e}"
+            );
+        }
+        // Not by its likeness: with ID_LIKE=debian and Debian 13's
+        // VERSION_ID, a Sparky still isn't taken by the Debian 13 row (it
+        // would be if supported() fell back to ID_LIKE).
+        assert!(check_supported(Some(&parse(&SPARKY.replace("\"8.4\"", "\"13\"")))).is_err());
     }
 
     /// The microos guest's /usr/lib/os-release (openSUSE's

@@ -4,6 +4,7 @@ touches anything, and the driver's `stage --rescue`, which puts the bootstrap
 and its shim in the lane drive's backshot1/freebsd/.  Fakes only, no root."""
 
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -196,3 +197,58 @@ esac
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BootPoolLayout(unittest.TestCase):
+    """zfs-bootpool-geli (F11, family F): the installerconfig asks for the
+    boot pool and GELI; the new root exists before bsdinstall (zfsboot
+    mounts a tmpfs on it before it makes it, and a failed mount in a script
+    starts the partitioning over, for good); a boot pool left imported is
+    exported before the providers are detached."""
+
+    text = (RW / "freebsd-bootstrap.sh").read_text()
+
+    def test_installerconfig(self):
+        i = self.text.index("zfs | zfs-geli | zfs-bootpool-geli)\n")
+        block = self.text[i:self.text.index(";;", i)]
+        for line in ("ZFSBOOT_GELI_ENCRYPTION=1", "ZFSBOOT_SWAP_ENCRYPTION=1", "ZFSBOOT_BOOT_POOL=1", "ZFSBOOT_BOOT_POOL_SIZE=2g"):
+            self.assertIn(line, block)
+        self.assertIn('case $LAYOUT in *-geli) GELI=1 ;; esac', self.text)
+
+    def test_new_root_made_before_the_install(self):
+        run = self.text[self.text.index('if [ "${1:-}" = --run ]; then'):]
+        self.assertLess(run.index('mkdir -p "$CHROOT"'), run.index('bsdinstall script "$W/installerconfig"'))
+
+    def test_pools_exported_before_detach(self):
+        run = self.text[self.text.index('if [ "${1:-}" = --run ]; then'):]
+        self.assertLess(run.index('zpool export "$p"'), run.index('geli detach "$g"'))
+
+    def test_boot_pool_unmounted_not_exported_in_the_umount_step(self):
+        # The installer's "zpool export zroot" follows the umount step; the
+        # boot pool mounted inside zroot's tree made it busy.  Exported, it
+        # left its own zpool.cache, and the installed system came up
+        # without it.
+        w = self.text[self.text.index("bsdinstall() {"):]
+        w = w[:w.index("\n}\n")]
+        umount = w[w.index('if [ "\\$1" = umount ]'):w.index("elif")]
+        self.assertIn('zfs unmount "\\$ds"', umount)
+        self.assertNotIn("zpool export", umount)
+        # 15.1's rc.d/zpool reads /etc/zfs/zpool.cache; the kernel imports
+        # only the root pool.  Copied before the boot pool is unmounted.
+        cp = umount.index('"\\$BSDINSTALL_CHROOT/etc/zfs/zpool.cache"')
+        self.assertIn('cp -p "\\$BSDINSTALL_CHROOT/boot/zfs/zpool.cache"', umount)
+        self.assertLess(cp, umount.index("zfs unmount"))
+
+    def test_esp_mounted_late(self):
+        # rc's mountcritlocal ran before rc.d/zfs mounted the boot pool, and
+        # /boot/efi resolves through /boot -> bootpool/boot.
+        i = self.text.index('if [ "$LAYOUT" = zfs-bootpool-geli ]; then\n        # 15.1\'s zfsboot on UEFI')
+        block = self.text[i:self.text.index("    fi\n", i)]
+        awk = re.search(r"^awk -v OFS='\\t' '(.*)' /etc/fstab", block, re.M).group(1)
+        fstab = ("# Device\tMountpoint\tFStype\tOptions\tDump\tPass#\n"
+                 "/dev/gpt/efiboot0\t/boot/efi\tmsdosfs\trw\t2\t2\n"
+                 "/dev/nda0p3.eli\tnone\tswap\tsw\t0\t0\n")
+        r = subprocess.run(["awk", "-v", "OFS=\t", awk], input=fstab, capture_output=True, text=True)
+        self.assertEqual(r.stdout, fstab.replace("msdosfs\trw\t", "msdosfs\trw,late\t"))
+        again = subprocess.run(["awk", "-v", "OFS=\t", awk], input=r.stdout, capture_output=True, text=True)
+        self.assertEqual(again.stdout, r.stdout)

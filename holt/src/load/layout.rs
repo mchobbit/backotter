@@ -311,10 +311,15 @@ impl Layout {
             .unwrap_or("");
         // Slackware -current by its codename (osrel::check_supported).
         let codename = v.at(&["os", "version_codename"]).and_then(Value::as_str);
-        if !crate::osrel::supported(id, ver) && !crate::osrel::slackware_current(id, ver, codename)
+        // Debian 14 forky while testing by its codename too, sid in forky's
+        // cycle with it (osrel::debian_forky).
+        if !crate::osrel::supported(id, ver)
+            && !crate::osrel::slackware_current(id, ver, codename)
+            && !crate::osrel::debian_forky(id, ver, codename)
         {
+            let what = if ver.is_empty() { id.to_string() } else { format!("{id} {ver}") };
             return Err(format!(
-                "the source system is {id} {ver}; bko-holt load supports only {}",
+                "the source system is {what}; bko-holt load supports only {}",
                 crate::osrel::supported_names()
             ));
         }
@@ -1293,6 +1298,26 @@ mod tests {
             "\"id\": \"linuxmint\", \"version_id\": \"22.3\"",
         );
         assert!(parse(&mint).is_ok());
+        // Debian 14 forky: released ("14"), or testing by its codename with
+        // no VERSION_ID (sid in forky's cycle says the same and is taken
+        // too; osrel::debian_forky).  Not another codename's empty
+        // VERSION_ID, nor an empty one.
+        let deb = |os: &str| good.replace("\"id\": \"debian\", \"version_id\": \"13\"", os);
+        assert!(parse(&deb("\"id\": \"debian\", \"version_id\": \"14\"")).is_ok());
+        assert!(parse(&deb("\"id\": \"debian\", \"version_id\": null, \"version_codename\": \"forky\"")).is_ok());
+        assert!(parse(&deb("\"id\": \"debian\", \"version_codename\": \"forky\"")).is_ok());
+        let e = parse(&deb("\"id\": \"debian\", \"version_id\": null")).map(|_| ()).unwrap_err();
+        assert!(e.starts_with("the source system is debian; bko-holt load supports only"), "{e}");
+        for os in [
+            "\"id\": \"debian\", \"version_id\": null, \"version_codename\": \"duke\"",
+            "\"id\": \"debian\", \"version_id\": null, \"version_codename\": \"trixie\"",
+            "\"id\": \"debian\", \"version_id\": null",
+            "\"id\": \"debian\", \"version_id\": \"15\", \"version_codename\": \"forky\"",
+            "\"id\": \"devuan\", \"version_id\": null, \"version_codename\": \"forky\"",
+        ] {
+            let e = parse(&deb(os)).map(|_| ()).unwrap_err();
+            assert!(e.contains("Debian 14"), "{os}: {e}");
+        }
         assert!(
             parse(&good.replace("\"privileged\": true", "\"privileged\": false"))
                 .unwrap_err()

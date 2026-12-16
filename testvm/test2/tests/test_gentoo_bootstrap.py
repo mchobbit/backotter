@@ -454,7 +454,10 @@ bsdtar() {
         printf '%s\n' ${STUB_UGRD_FILES:-etc/cryptsetup-keys.d/cryptroot.key usr/bin/cryptsetup usr/lib/modules/k/kernel/fs/btrfs/btrfs.ko.xz}
     else stage3; fi
 }
-cryptsetup() { log cryptsetup "$@"; }
+# cryptsetup --key-file - reads its key from stdin, as the real one does:
+# a stand-in that left it unread could exit before printf wrote the key,
+# and printf's SIGPIPE (141) failed the pipe under pipefail.
+cryptsetup() { log cryptsetup "$@"; [[ " $* " != *" --key-file - "* ]] || command cat >/dev/null; }
 mkfs.ext4() { log mkfs.ext4 "$@"; }
 head() { if [[ $* == "-c 64 /dev/urandom" ]]; then printf 'r4nd0m'; else command head "$@"; fi; }
 tar() { log tar "$@"; stage3; }

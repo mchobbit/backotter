@@ -10,7 +10,9 @@
 # guests' (docs/design/geli.md, docs/design/geli2.md), small by hand:
 # freebsd15-geli-bios (ZFS root on GELI, onetime swap) and
 # freebsd15-geli-ufs (UFS root on GELI with key slot 1, and /data on a
-# provider a key file alone opens, that key file on the encrypted root).
+# provider a key file alone opens, that key file on the encrypted root), and
+# freebsd15-geli-bootpool (the installer's boot-pool layout: zroot on a
+# provider keyed by both, its key file /boot/encryption.key in bootpool).
 # ht1-illumos-be.sh, its part for illumos' inactive boot environments, is a
 # file of functions and is sourced; its layouts are at the end.
 # One "ok" or "FAIL" line a case; exit 1 if any case FAILs.
@@ -21,7 +23,7 @@ BSD=$HERE/ht1-bsd.sh
 
 # The functions under test, by name: each from its "name() {" to the next
 # line that is a "}" of its own (none of their heredocs has one).
-want=(geli_provs sr_vols geli_fstab_mp onetime_swaps geli_files_list geli_slot1_script mount_script umount_script log_panicked wait_why vm_wait resc_up backup_failed put list_tree list_tree_watched list_poll_sh list_diag_sh rescuer_kernel rescuer_fma_sh rescuer_fma)
+want=(geli_provs sr_vols geli_fstab_mp geli_keycopy geli_holds_pool onetime_swaps geli_files_list geli_slot1_script mount_script umount_script log_panicked wait_why vm_wait resc_up backup_failed put list_tree list_tree_watched list_poll_sh list_diag_sh rescuer_kernel rescuer_fma_sh rescuer_fma)
 src=""
 for f in "${want[@]}"; do
     one=$(sed -n "/^$f() {/,/^}$/p" "$BSD")
@@ -121,8 +123,40 @@ json.dump(d, open(sys.argv[1], "w"))
 PY
 }
 
+# freebsd15-geli-bootpool: p1 the ESP, p2 the plain bootpool (/boot a link
+# into it), p3 onetime swap, p4 zroot on GELI keyed by both, its key file
+# /boot/encryption.key (loader.conf's geli_vtbd0p4_keyfile0_*).
+mk_bootpool() { # FILE
+    python3 - "$1" <<'PY'
+import json, sys
+d = {"os": {"family": "freebsd", "id": "freebsd"}, "storage": {
+    "disks": [{"name": "vtbd0", "size_bytes": 16 << 30, "partitions": [
+        {"name": "vtbd0p1", "content": {"type": "vfat"}},
+        {"name": "vtbd0p2", "content": {"type": "zfs_member", "usage": "filesystem", "pool_name": "bootpool"}},
+        {"name": "vtbd0p3", "content": None},
+        {"name": "vtbd0p4", "content": {"type": "geli", "usage": "crypto"},
+         "geli": {"version": 7, "flags": ["BOOT"], "ealgo": "AES-XTS", "keylen": 256,
+                  "aalgo": None, "provsize": 1 << 30, "sectorsize": 4096, "keys": [0],
+                  "iterations": 3031038, "provider": "vtbd0p4.eli", "attached": True,
+                  "onetime": False, "keyed_by": "both", "keyfiles": ["/boot/encryption.key"],
+                  "content": [{"type": "zfs_member", "usage": "filesystem", "pool_name": "zroot"}]}},
+    ]}],
+    "zfs": {"pools_from_labels": [], "zpool_cache": None, "tools": {
+        "imported_pools": [{"name": "bootpool", "properties": {"guid": "5551"}, "vdevs": {}},
+                           {"name": "zroot", "properties": {"guid": "7772", "bootfs": "zroot/ROOT/default"}, "vdevs": {}}],
+        "datasets": [{"name": "bootpool", "mountpoint": "/bootpool", "mounted": "yes", "canmount": "on"},
+                     {"name": "zroot/ROOT/default", "mountpoint": "/", "mounted": "yes", "canmount": "noauto"}]}},
+    "fstab": [{"spec": "/dev/gpt/efiboot0", "file": "/boot/efi", "type": "msdosfs", "options": "rw,late", "resolves_to": "vtbd0p1"},
+              {"spec": "/dev/vtbd0p3.eli", "file": "none", "type": "swap", "options": "sw", "resolves_to": "vtbd0p3", "eli": True}],
+    "swaps": [{"device": "vtbd0p3", "onetime": True, "size_bytes": 2 << 30}],
+}}
+json.dump(d, open(sys.argv[1], "w"))
+PY
+}
+
 mk_ufs "$T/ufs.json"
 mk_bios "$T/bios.json"
+mk_bootpool "$T/bootpool.json"
 
 # ---- geli_provs ------------------------------------------------------
 
@@ -230,6 +264,31 @@ chk "mount_script: the attach comes before the import" \
 chk "mount_script: the onetime swap is not attached or mounted" no "$T/mount-bios.sh" "vtbd1p2"
 chk "umount_script: the attached list is read back for the detach" \
     eval 'umount_script "$T/mount-bios-u" /mnt/src >/dev/null 2>&1; umount_script "$T/bios.json" /mnt/src | grep -qF "geli detach"'
+
+# The boot-pool layout: zroot's provider is keyed by both, its key file in
+# bootpool behind the /boot link, which no fstab entry names and the pool on
+# the provider hides: geli_keycopy names it, the source phase copies it, and
+# the mount script attaches with the copy before any pool is imported.
+chk "geli_keycopy: the boot-pool layout's p4 and its key file" \
+    eval '[[ $(geli_keycopy "$T/bootpool.json") == "vtbd0p4 /boot/encryption.key" ]]'
+chk "geli_keycopy: nothing for the -ufs guest (its key file on the mounted UFS root)" \
+    eval '[[ -z $(geli_keycopy "$T/ufs.json") && -z $(geli_keycopy "$T/both.json") ]]'
+chk "geli_keycopy: nothing for a passphrase provider" eval '[[ -z $(geli_keycopy "$T/bios.json") ]]'
+mount_script "$T/bootpool.json" 1 /mnt/src > "$T/mount-bootpool.sh" 2>&1
+chk "mount_script: the boot-pool layout's p4 attached with the passphrase and the key file's copy" \
+    hasx "$T/mount-bootpool.sh" "[ -c /dev/vtbd1p4.eli ] || geli attach -r -j $GELI_KEY -k $GELI_DIR/kf-vtbd0p4-0 /dev/vtbd1p4"
+chk "mount_script: never the key file's path in the tree it can't read yet" no "$T/mount-bootpool.sh" "/mnt/src/boot/encryption.key"
+chk "mount_script: the attach comes before the first import" \
+    before "$T/mount-bootpool.sh" "geli attach" "zpool import"
+chk "mount_script: both pools imported read-only" \
+    eval 'hasx "$T/mount-bootpool.sh" "zpool import -f -N -o readonly=on -R /mnt/src 5551" &&
+          hasx "$T/mount-bootpool.sh" "zpool import -f -N -o readonly=on -R /mnt/src 7772"'
+chk "mount_script: nothing left waiting for a key file" no "$T/mount-bootpool.sh" "mounts nothing that holds the key file|not on one file system"
+chk "mount_script: the boot-pool script parses" bash -n "$T/mount-bootpool.sh"
+chk "geli_holds_pool: the boot-pool layout's p4 holds zroot" geli_holds_pool "$T/bootpool.json" vtbd0p4
+chk "geli_holds_pool: the -bios guest's p3 (a content object, not a list) too" geli_holds_pool "$T/bios.json" vtbd0p3
+chk "geli_holds_pool: not the -ufs guest's /data provider" eval '! geli_holds_pool "$T/ufs.json" vtbd0p4'
+chk "geli_holds_pool: not a partition with no GELI" eval '! geli_holds_pool "$T/bootpool.json" vtbd0p2'
 
 # ---- geli_slot1_script ------------------------------------------------
 

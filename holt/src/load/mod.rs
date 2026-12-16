@@ -13,6 +13,7 @@
 //! administrator: `--through mount`, restore by hand, then `--only boot`.
 
 pub mod abroot;
+pub mod archcap;
 pub mod archprofile;
 pub mod atimesback;
 pub mod codes;
@@ -220,6 +221,13 @@ pub struct Options {
     pub ssh_key: Option<String>,
     pub snapshot: String,
     pub archiver: String,
+    /// --archiver-threads N (else `BKO_ARCHIVER_THREADS`, `cap_from_env`):
+    /// every archiver step runs on at most N CPUs (archcap.rs).  None: no
+    /// cap.
+    pub archiver_threads: Option<u32>,
+    /// Whether --archiver-threads was given (0 included): then
+    /// `cap_from_env` leaves `archiver_threads` as it is.
+    pub archiver_threads_given: bool,
     /// --btrfs-snapshots copy: btrfs snapshots restored as full copies, as
     /// before shared snapshots (docs/design/btrfs-snapshots.md).
     pub btrfs_copy: bool,
@@ -292,6 +300,8 @@ impl Options {
             ssh_key: None,
             snapshot: DEFAULT_SNAPSHOT.to_string(),
             archiver: DEFAULT_ARCHIVER.to_string(),
+            archiver_threads: None,
+            archiver_threads_given: false,
             btrfs_copy: false,
             pools: vec![],
             accept_empty: vec![],
@@ -380,7 +390,8 @@ pub const USAGE: &str =
                      [--leave-out-disk SRC]... [--no-inactive-bes]
                      [--only-disk DISK]... [--exclude-disk DISK]...
                      [--repo REPO [--password-file FILE] [--ssh-key FILE]
-                      [--snapshot ID] [--archiver PROGRAM]]
+                      [--snapshot ID] [--archiver PROGRAM]
+                      [--archiver-threads N]]
                      [--btrfs-snapshots shared|copy]
                      [--json [--expect-plan SHA256]]
 
@@ -519,6 +530,16 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
   --snapshot ID     the snapshot to restore (default latest)
   --archiver PROGRAM
                     the archiver to run (default rustic-bko)
+  --archiver-threads N
+                    the archiver runs on at most N CPUs (1 to 1024; 0: no
+                    cap, the default): pinned to N of them, with
+                    GOMAXPROCS and RAYON_NUM_THREADS N, so that a restore
+                    needs less RAM (rustic-bko's has 4 readers a CPU it is
+                    pinned to).  The pinning is Linux's; on FreeBSD and
+                    illumos only the variables apply, which leave
+                    rustic-bko's readers as they are.
+                    Without it, the variable BKO_ARCHIVER_THREADS gives N.
+                    It changes how fast the restore goes, not what it writes
   --btrfs-snapshots shared|copy
                     shared (the default): btrfs snapshots in the backup
                     (snapper's) are made as snapshots of the one before
@@ -560,6 +581,7 @@ pub const VALUE_FLAGS: &[&str] = &[
     "--ssh-key",
     "--snapshot",
     "--archiver",
+    "--archiver-threads",
     "--btrfs-snapshots",
     "--pools",
     "--leave-out-disk",
@@ -726,6 +748,12 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             "--ssh-key" => o.ssh_key = Some(value(&mut it, a)?),
             "--snapshot" => o.snapshot = value(&mut it, a)?,
             "--archiver" => o.archiver = value(&mut it, a)?,
+            "--archiver-threads" => {
+                let v = value(&mut it, a)?;
+                o.archiver_threads =
+                    archcap::parse(&v).map_err(|e| format!("--archiver-threads {e}"))?;
+                o.archiver_threads_given = true;
+            }
             "--btrfs-snapshots" => {
                 o.btrfs_copy = match value(&mut it, a)?.as_str() {
                     "shared" => false,
@@ -861,6 +889,18 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
 
 /// `bko-holt load ARGS`: prints the result and returns the exit status.
 /// Each run is recorded in `RUN_DIR` for `bko-holt report-bug`.
+/// Without --archiver-threads, the cap bko-holt's own environment names
+/// (`BKO_ARCHIVER_THREADS`, archcap.rs): a script exports it once for
+/// every run.  Only a run that runs reads it (`main_inner`), not
+/// `parse_args`, so that report-bug's plan of the last run, the scenarios
+/// and the tests never take their own environment's.
+pub fn cap_from_env(o: &mut Options) -> Result<(), String> {
+    if !o.archiver_threads_given {
+        o.archiver_threads = archcap::from_env()?;
+    }
+    Ok(())
+}
+
 pub fn main(args: &[String]) -> u8 {
     let (code, err) = main_inner(args);
     eprint!("{err}");
@@ -917,7 +957,10 @@ fn main_inner(args: &[String]) -> (u8, String) {
             &format!("\n{USAGE}"),
         );
     }
-    let opts = match parsed {
+    let opts = match parsed.and_then(|p| match p {
+        Parsed::Run(mut o) => cap_from_env(&mut o).map(|()| Parsed::Run(o)),
+        help => Ok(help),
+    }) {
         Ok(Parsed::Run(o)) => o,
         Ok(Parsed::Help) => return (EXIT_OK, String::new()),
         Err(e) => {
@@ -1395,6 +1438,30 @@ mod tests {
         assert!(err(&["a", "--repo", "sftp://n"]).contains("names no path"));
         let o = opts(&["a", "--repo", "sftp://bko@n/r", "--ssh-key", "/k"]);
         assert_eq!(o.ssh_key.as_deref(), Some("/k"));
+        // --archiver-threads (archcap.rs): 1 to 1024, 0 no cap; none given:
+        // no cap (parse_args never reads BKO_ARCHIVER_THREADS; a run reads
+        // it, cap_from_env, and only when the flag wasn't given).
+        assert_eq!(opts(&["a"]).archiver_threads, None);
+        assert!(!opts(&["a"]).archiver_threads_given);
+        let mut zero = opts(&["a", "--archiver-threads", "0"]);
+        assert!(zero.archiver_threads_given);
+        zero.archiver_threads = Some(5);
+        cap_from_env(&mut zero).unwrap();
+        assert_eq!(zero.archiver_threads, Some(5), "a given flag isn't overridden");
+        assert_eq!(opts(&["a", "--archiver-threads", "2"]).archiver_threads, Some(2));
+        assert_eq!(opts(&["a", "--archiver-threads", "0"]).archiver_threads, None);
+        assert_eq!(
+            opts(&["a", "--archiver-threads", "3", "--archiver-threads", "1"]).archiver_threads,
+            Some(1)
+        );
+        for bad in ["x", "-1", "1025", ""] {
+            assert!(
+                err(&["a", "--archiver-threads", bad])
+                    .starts_with(&format!("--archiver-threads {bad:?}: give the archiver's threads")),
+                "{bad}"
+            );
+        }
+        assert!(err(&["a", "--archiver-threads"]).contains("needs a value"));
         assert!(err(&["a", "--through", "mount", "--only", "boot"]).contains("don't go together"));
         assert!(err(&["a", "--map", "vda"]).contains("NAME=VALUE"));
         assert!(err(&["a", "--map", "=x"]).contains("NAME=VALUE"));

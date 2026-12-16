@@ -3,7 +3,8 @@ new steps and options"): stage's tree with bs1-hold and bs1-xcheck, stage
 --rescue on a Linux lane, cycle --hold and --load-wipes, wait-host's
 BS1_WAIT_HOST, find_host's sweep by the testbed's MACs (find-host, where),
 entries, hold, xcheck (and bs1-xcheck's checks), drive-info and drive-label
-(LANE_SH), put-run --if-missing, restart, and bootstrap.
+(LANE_SH), put-run --if-missing, restart, bootstrap, and for an installer
+started by kexec bootstrap --kexec and wait-install.
 
 No network, no machine: test_bs1_testbeds's fake ssh (machines are
 directories, T/m/NAME holding the disk serials), with more of the commands
@@ -59,8 +60,12 @@ case $l in
 *'bs1-xcheck" '*) printf '%s\n' "$who xcheck ${l##*bs1-xcheck\" }" >>"$T/log"; [ ! -e "$T/no-xcheck" ] || exit 99
     echo "XCHECK luks-uuid PASS -"; exit "$(cat "$T/xcheck-rc" 2>/dev/null || echo 0)" ;;
 *'; echo "$d"'\') echo "$who bsdrive" >>"$T/log"; echo "$T/drive"; exit 0 ;;
+*'efibootmgr -q -N'*) echo "$who efibootmgr" >>"$T/log"; PATH=$T/drivebin:$PATH bash -c "$l"; exit ;;
 */run/bs1-bootstrap*|*/backshot1/bootstrap/*)
-    l=$(printf '%s' "$l" | sed "s#/run/bs1-bootstrap#$T/runbs#g")
+    [ ! -x "$T/on-remote" ] || "$T/on-remote" "$l"
+    l=$(printf '%s' "$l" | sed "s#/run/bs1-bootstrap#$T/runbs#g; s#/proc/sys/kernel/random/boot_id#$M/boot_id#g; s#/sys/kernel/kexec_loaded#$T/kexec_loaded#g")
+    # The connection lost in the middle of an answer.
+    case $l in *BS1-LOG-END*) [ ! -e "$T/cut-reply" ] || { rm "$T/cut-reply"; bash -c "$l" | head -n 2; exit 0; } ;; esac
     case $l in
     *'setsid bash '*) echo "$who start" >>"$T/log"; [ ! -e "$T/no-start" ] || exit 0
         r=$(printf '%s' "$l" | sed -n 's#.*setsid bash \([^ ]*\) .*#\1#p')
@@ -73,7 +78,8 @@ esac
 MORE = r"""
 *kernel/hostname*) cat "$M/hostname" 2>/dev/null ;;
 *random/boot_id*) cat "$M/boot_id" ;;
-*'systemctl reboot || reboot'*) [ -e "$T/no-reboot" ] || echo 2 >"$M/boot_id" ;;
+*'systemctl reboot || reboot'*|*' --reboot-other'*) [ -e "$T/no-reboot" ] || echo 2 >"$M/boot_id"
+    [ ! -e "$T/drop-once" ] || echo 1 >"$M/drops" ;;
 """
 
 
@@ -82,6 +88,9 @@ def ssh_text():
     s = s.replace("exec 9>&-    # as ssh itself does with every descriptor but 0-2\n",
                   "exec 9>&-    # as ssh itself does with every descriptor but 0-2\n" + FARM, 1)
     s = s.replace("printf '%s\\n' \"$who $l\" >>\"$T/log\"\n", REAL + "printf '%s\\n' \"$who $l\" >>\"$T/log\"\n", 1)
+    # An installed system (M/installed) takes root alone.
+    s = s.replace("# sshd's penalty", '[ ! -e "$M/installed" ] || case $who in backotter@*) echo "$who denied" >>"$T/log"; '
+                  'echo "$who: Permission denied" >&2; exit 255 ;; esac\n# sshd\'s penalty', 1)
     i = s.index('case $l in\n*"bs1-list\\" --resolve"*)') + len("case $l in\n")
     return s[:i] + MORE.lstrip("\n") + s[i:]
 
@@ -682,6 +691,39 @@ class Restart(Case):
         self.assertEqual(r.returncode, 1)
         self.assertIn("still in the same boot", r.stderr)
 
+    def test_reboot_other(self):
+        """As restart: the drive let go by bs1-release, then the next boot."""
+        self.machine("a100.local", A100)
+        (self.t / "m/a100.local/boot_id").write_text("1\n")
+        (self.t / "m/a100.local/hostname").write_text("a100\n")
+        r, log = self.go("reboot-other")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        release = min(i for i, ln in enumerate(log) if "sh -s -- 'bs1-a100'" in ln)
+        boot = min(i for i, ln in enumerate(log) if " --reboot-other" in ln)
+        self.assertLess(release, boot)
+        self.assertFalse([ln for ln in log if "umount" in ln])
+
+    def test_reboot_other_that_never_was(self):
+        self.machine("a100.local", A100)
+        (self.t / "m/a100.local/boot_id").write_text("1\n")
+        (self.t / "no-reboot").touch()
+        exe(self.t / "bin/date", '#!/bin/sh\necho x >>"$T/looks"; echo $(($(wc -l <"$T/looks") * 60))\n')
+        r, _ = self.go("reboot-other")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("still in the same boot 5 min", r.stderr)
+
+    def test_ssh_failed_once_but_no_reboot(self):
+        """One refused connection isn't a reboot: wait-host's is checked too."""
+        self.machine("a100.local", A100)
+        for step in ("restart", "reboot-other"):
+            with self.subTest(step=step):
+                (self.t / "m/a100.local/boot_id").write_text("1\n")
+                (self.t / "no-reboot").touch()
+                (self.t / "drop-once").touch()
+                r, _ = self.go(step)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("it never restarted", r.stderr)
+
 
 BOOTSTRAP = """#!/bin/bash
 echo "args: $*"
@@ -821,6 +863,297 @@ class Bootstrap(Case):
         self.assertEqual(r.returncode, 1)
         self.assertIn(f"--erase-serial {A100}", r.stderr)
         self.assertEqual([ln for ln in log if not ln.endswith(" check")], [])
+
+
+KEXEC = """#!/bin/bash
+echo "args: $*"
+echo started >>"$T/started"
+[ -z "${FAIL:-}" ] || exit 3
+echo "${LAST:-BKO-TEST-KEXEC}"
+[ -z "${GONE:-}" ] || mv "$T/m/192.0.2.54" "$T/gone"
+"""
+EFIBOOTMGR = """#!/bin/sh
+case "$*" in
+"") echo "BootCurrent: 0001"; [ ! -e "$T/bootnext" ] || echo "BootNext: 0007"; echo "BootOrder: 0001,0007"
+    echo 'Boot0001* stick  HD(2)/\\\\EFI\\\\boot'; echo 'Boot0007* CentOS Stream  HD(1)/\\\\EFI\\\\centos\\\\shimx64.efi' ;;
+"-q -N") [ ! -e "$T/efi-fails" ] || exit 5; [ -e "$T/efi-keeps" ] || rm "$T/bootnext" ;;
+*) exit 2 ;;
+esac
+"""
+
+
+class Kexec(Case):
+    """bootstrap --kexec and wait-install, on g3: the installer is booted in
+    the stick's place and restarts the machine by itself."""
+    OLD, NEW = "install-20261201-101010", "install-20261214-112035"
+
+    def setUp(self):
+        super().setUp()
+        exe(self.repo / "testvm/realworld/test-bootstrap.sh", KEXEC)
+        exe(self.t / "drivebin/efibootmgr", EFIBOOTMGR)
+        exe(self.t / "drivebin/sleep", "#!/bin/sh\nexit 0\n")      # the stick's; on-sleep is the controller's
+        (self.here / "bs1-stick-switch").unlink()
+        exe(self.here / "bs1-stick-switch", '#!/bin/bash\necho "switched $*" >>"$T/log"\n[ ! -e "$T/switch-fails" ] || exit 1\n')
+        # A clock of 20 s a look, so that every limit ends.
+        exe(self.t / "bin/date", '#!/bin/sh\necho x >>"$T/looks"; echo $(($(wc -l <"$T/looks") * 20))\n')
+        self.row = self.drive / "bootstrap/bs-test"
+        self.results(self.OLD, "BKO-TEST-INSTALL-OK")       # an earlier install of the row, which passed
+        self.stick("1")
+        (self.state(G3) / "rescue-ip").write_text("192.0.2.54\n")
+        (self.state(G3) / "net").write_text("192.0.2.9/24\n")
+
+    def results(self, name, result):
+        (self.row / name).mkdir(parents=True, exist_ok=True)
+        if result is not None:
+            (self.row / name / "RESULT").write_text(result + "\n")
+
+    def stick(self, boot):
+        self.machine("192.0.2.54", G3)
+        (self.t / "m/192.0.2.54/boot_id").write_text(boot + "\n")
+
+    def boot(self, *extra, **env):
+        return self.go("bootstrap", "bs-test", "test-bootstrap.sh", "--erase-serial", G3, "--ok", "BKO-TEST-KEXEC", "--kexec",
+                       *extra, "--", "{SERIAL}", conf="g3", **env)
+
+    def wait(self, *extra, **env):
+        return self.go("wait-install", "bs-test", "--result", "BKO-TEST-INSTALL-OK", *extra, conf="g3", **env)
+
+    def handed_over(self):
+        r, _ = self.boot()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("KEXEC=seen", r.stdout)
+
+    def later(self, *steps):
+        """What the machine has become at each of wait-install's looks: shell, one per sleep."""
+        (self.t / "sleeps").unlink(missing_ok=True)
+        exe(self.t / "on-sleep", '#!/bin/sh\necho x >>"$T/sleeps"\ncase $(wc -l <"$T/sleeps" | tr -d " ") in\n'
+            + "".join(f"{i}) {s} ;;\n" for i, s in enumerate(steps, 1)) + "esac\n")
+
+    GONE = 'mv "$T/m/192.0.2.54" "$T/gone"'
+
+    def up(self, name="g3.local"):
+        """Shell: the installed system is up as NAME."""
+        return f'mkdir "$T/m/{name}" && echo {G3} >"$T/m/{name}/serials" && echo g3 >"$T/m/{name}/hostname" && touch "$T/m/{name}/installed"'
+
+    def restick(self):
+        """Shell: the stick is up again, in another boot, its /run empty."""
+        return 'rm -rf "$T/runbs"; mv "$T/gone" "$T/m/192.0.2.54"; echo 2 >"$T/m/192.0.2.54/boot_id"'
+
+    def started(self):
+        return (self.t / "started").exists()
+
+    # bootstrap --kexec
+    def test_the_hand_over(self):
+        (self.t / "bootnext").touch()
+        r, log = self.boot()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("KEXEC=seen", r.stdout)
+        self.assertEqual((self.state(G3) / "bootstrap-bs-test.log").read_text().splitlines()[:2], [f"args: {G3}", "BKO-TEST-KEXEC"])
+        self.assertTrue((self.state(G3) / "rescue-gone").exists())
+        # The switch, then BootNext, then the script; nothing of the log on the drive, the installer's now.
+        what = [ln for ln in log if ln.startswith("switched") or ln.endswith((" efibootmgr", " start"))]
+        self.assertEqual(what, ["switched internal", "backotter@192.0.2.54 efibootmgr", "backotter@192.0.2.54 start"])
+        self.assertFalse((self.t / "bootnext").exists())
+        self.assertIn("deleted a BootNext still pending", r.stderr)
+        self.assertIn("Boot0007* CentOS Stream", r.stderr)
+        self.assertFalse((self.row / "bs-test.log").exists())
+        self.assertEqual((self.state(G3) / "kexec-bs-test").read_text(), f"BOOT=1\nDIR={self.OLD}\n")
+        self.assertFalse([ln for ln in log if ln.startswith("root@192.0.2.54")])
+
+    def test_one_remote_call_waits_and_answers(self):
+        """The status and the log come in the call that was waiting: no second one in the 3 s."""
+        r, log = self.boot()
+        after = log[log.index("backotter@192.0.2.54 start") + 1:]
+        self.assertEqual(len([ln for ln in after if ln.startswith("backotter@192.0.2.54 bs ")]), 1, after)
+
+    def test_without_a_switch(self):
+        conf = self.conf("c.conf", SOURCE_HOST="g3", INTERNAL_SERIAL=G3, BACKUP_LABEL="x")
+        r, log = self.go("bootstrap", "bs-test", "test-bootstrap.sh", "--erase-serial", G3, "--ok", "BKO-TEST-KEXEC", "--kexec",
+                         "--", conf=conf)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("switched internal", log)
+        self.assertNotIn("BootNext", r.stderr)
+
+    def test_nothing_starts_unless_all_is_ready(self):
+        for flag, why in (("switch-fails", "the stick's switch isn't set"), ("efi-fails", "BootNext"), ("efi-keeps", "BootNext")):
+            with self.subTest(flag=flag):
+                (self.t / "bootnext").touch()
+                (self.t / flag).touch()
+                r, log = self.boot()
+                (self.t / flag).unlink()
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(why, r.stderr)
+                self.assertIn("not started, nothing erased", r.stderr)
+                self.assertFalse(self.started())
+                self.assertNotIn("backotter@192.0.2.54 start", log)
+                r, _ = self.wait()
+                self.assertIn("no bootstrap --kexec of bs-test recorded", r.stderr)
+
+    def test_the_script_fails_before_the_kexec(self):
+        r, _ = self.boot(FAIL="1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("exited 3", r.stderr)
+        self.assertIn("its installer wasn't started", r.stderr)
+        self.assertNotIn("KEXEC=", r.stdout)
+        self.assertFalse((self.state(G3) / "rescue-gone").exists())
+        self.assertTrue((self.row / "bs-test.log").exists())        # the stick is still up: as without --kexec
+        r, _ = self.boot(LAST="BKO-TEST-KEXEC-DRY")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("its last line isn't BKO-TEST-KEXEC", r.stderr)
+        self.assertFalse((self.state(G3) / "rescue-gone").exists())
+
+    def test_the_hand_over_unseen(self):
+        r, _ = self.boot(GONE="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("KEXEC=unseen", r.stdout)
+        self.assertNotIn("KEXEC=seen", r.stdout)
+        self.assertIn("wasn't seen", r.stderr)
+        self.assertTrue((self.state(G3) / "rescue-gone").exists())
+        # Judged by RESULT.
+        self.later("", self.up())
+        self.results(self.NEW, "BKO-TEST-INSTALL-OK")
+        r, _ = self.wait()
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_a_lost_connection_is_made_again(self):
+        exe(self.t / "on-remote", '#!/bin/sh\ncase $1 in *BS1-LOG-END*) [ -e "$T/cut" ] || { touch "$T/cut"; echo 2 >"$T/m/192.0.2.54/drops"; } ;; esac\n')
+        r, log = self.boot()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("KEXEC=seen", r.stdout)
+
+    def test_half_an_answer_doesnt_count(self):
+        (self.t / "cut-reply").touch()
+        r, _ = self.boot()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("KEXEC=seen", r.stdout)
+        self.assertFalse((self.t / "cut-reply").exists())
+
+    def test_the_limit(self):
+        (self.t / "no-start").touch()
+        r, _ = self.boot("--limit", "2")
+        self.assertEqual(r.returncode, 5)
+        self.assertIn("within 2 min", r.stderr)
+
+    def test_usage(self):
+        for args in (["bootstrap", "bs-test", "test-bootstrap.sh", "--erase-serial", G3, "--kexec", "--"],     # no --ok
+                     ["wait-install"], ["wait-install", "bs-test"], ["wait-install", "bs/x", "--result", "X"],
+                     ["wait-install", "bs-test", "--result", "X", "--limit", "0"]):
+            with self.subTest(args=args):
+                r, log = self.go(*args, conf="g3")
+                self.assertEqual((r.returncode, log), (2, []), r.stderr)
+
+    # wait-install
+    def test_the_installed_system(self):
+        self.handed_over()
+        self.later(self.GONE, "", "", self.up())
+        self.results(self.NEW, "BKO-TEST-INSTALL-OK")
+        r, log = self.wait()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [f"INSTALL_DIR=backshot1/bootstrap/bs-test/{self.NEW}", "RESULT=BKO-TEST-INSTALL-OK", "g3"])
+        # Again, after an interruption: the same answer, nothing started.
+        self.later()
+        r, log = self.wait()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("backotter@192.0.2.54 start", log)
+
+    def test_the_installed_system_at_the_sticks_address(self):
+        """One MAC, one DHCP lease: only the sweep finds it, and backotter is refused."""
+        self.handed_over()
+        (self.t / "arp").write_text("? (192.0.2.54) at e0:51:d8:20:b1:d5 [ether] on eth0\n")
+        (self.state(G3) / "rescue-gone").unlink()      # as a killed bootstrap leaves it
+        self.later(self.GONE, self.up("192.0.2.54"))
+        self.results(self.NEW, "BKO-TEST-INSTALL-OK")
+        r, log = self.wait()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("up at 192.0.2.54", r.stderr)
+
+    def test_the_result_decides(self):
+        for name, result, says in ((self.NEW, "FAILED-LEAK: the passphrase is in a log", 'RESULT is "FAILED-LEAK: the passphrase'),
+                                   (self.NEW, None, "left no RESULT"),
+                                   (self.NEW, "BKO-TEST-INSTALL-OK-NOT", "INSTALL-OK-NOT"),
+                                   (None, None, "left no new install-* directory")):
+            with self.subTest(says=says):
+                shutil.rmtree(self.t / "m/g3.local", ignore_errors=True)
+                shutil.rmtree(self.row / self.NEW, ignore_errors=True)
+                shutil.rmtree(self.t / "gone", ignore_errors=True)
+                if not (self.t / "m/192.0.2.54").exists():
+                    self.stick("1")
+                self.later()
+                self.handed_over()
+                self.later(self.GONE, self.up())
+                if name:
+                    self.results(name, result)
+                r, _ = self.wait()
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("the installer didn't pass", r.stderr)
+                self.assertIn(says, r.stderr)
+
+    def test_two_new_directories(self):
+        self.handed_over()
+        self.later(self.GONE, self.up())
+        self.results(self.NEW, "BKO-TEST-INSTALL-OK")
+        self.results("install-20261214-120000", "BKO-TEST-INSTALL-OK")
+        r, _ = self.wait()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("2 new directories", r.stderr)
+
+    def test_back_on_the_stick(self):
+        for result, says in (("FAILED", 'RESULT is "FAILED"'), (None, "left no new install-* directory"),
+                             ("BKO-TEST-INSTALL-OK", "the installer passed")):
+            with self.subTest(result=result):
+                shutil.rmtree(self.row / self.NEW, ignore_errors=True)
+                shutil.rmtree(self.t / "m/192.0.2.54")
+                self.stick("1")
+                self.later()
+                self.handed_over()
+                self.later(self.GONE, "", self.restick())
+                if result:
+                    self.results(self.NEW, result)
+                r, log = self.wait()
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("on its stick", r.stderr)
+                self.assertIn(says, r.stderr)
+                self.assertFalse((self.state(G3) / "rescue-gone").exists())
+
+    def test_the_kexec_never_happened(self):
+        self.handed_over()
+        (self.t / "m/g3.local").symlink_to(self.t / "m/192.0.2.54")     # the name reaches the stick too
+        r, log = self.wait()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the kexec never happened", r.stderr)
+        self.assertNotIn("STILL LOADED", r.stderr)
+        # No try as root while the stick answers: its sshd would refuse us.
+        self.assertFalse([ln for ln in log if ln.startswith("root@")])
+        (self.t / "kexec_loaded").write_text("1\n")
+        r, _ = self.wait()
+        self.assertIn("STILL LOADED", r.stderr)
+
+    def test_the_script_still_runs(self):
+        """An unseen hand-over of a script that had not ended: waited for, up to the limit."""
+        self.handed_over()
+        (self.t / "runbs/bs-test.exit").unlink()
+        (self.t / "runbs/bs-test.pid").write_text(f"{os.getpid()}\n")
+        r, _ = self.wait("--limit", "10")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("within 10 min", r.stderr)
+        (self.t / "runbs/bs-test.exit").write_text("4\n")
+        r, _ = self.wait()
+        self.assertIn('script ended with "4"', r.stderr)
+
+    def test_nothing_answers(self):
+        self.handed_over()
+        self.later(self.GONE)
+        r, _ = self.wait("--limit", "10")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("within 10 min", r.stderr)
+
+    def test_another_machine_isnt_it(self):
+        self.handed_over()
+        self.later(self.GONE, self.up().replace(G3, X13))
+        self.results(self.NEW, "BKO-TEST-INSTALL-OK")
+        r, _ = self.wait("--limit", "10")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("within 10 min", r.stderr)
 
 
 # bs1-xcheck, run here against a fake system root (BS1_XCHECK_ROOT) and

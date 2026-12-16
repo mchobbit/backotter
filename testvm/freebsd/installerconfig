@@ -13,7 +13,10 @@ if [ @ROOT_FS@ = zfs ]; then
 	# pool on GELI, whose passphrase the loader asks for at boot.  The
 	# installer asks for it in a dialog box: bsddialog-geli, first in PATH,
 	# answers.  --bios-geli: the same on BIOS (gptzfsboot asks), and the
-	# swap onetime-encrypted (ZFSBOOT_SWAP_ENCRYPTION).
+	# swap onetime-encrypted (ZFSBOOT_SWAP_ENCRYPTION).  --bootpool-geli:
+	# UEFI, onetime swap, and /boot on a plain pool "bootpool" of its own
+	# (ZFSBOOT_BOOT_POOL), so the GELI provider is made without GELIBOOT
+	# and keyed by the passphrase and /boot/encryption.key both.
 	export ZFSBOOT_DISKS="@ZFS_DISKS@"
 	export ZFSBOOT_VDEV_TYPE=@ZFS_VDEV_TYPE@
 	export ZFSBOOT_SWAP_MIRROR=
@@ -26,6 +29,8 @@ if [ @ROOT_FS@ = zfs ]; then
 	fi
 	export ZFSBOOT_SWAP_SIZE=2g
 	export ZFSBOOT_SWAP_ENCRYPTION=@ZFS_SWAP_GELI@
+	export ZFSBOOT_BOOT_POOL=@ZFS_BOOT_POOL@
+	export ZFSBOOT_BOOT_POOL_SIZE=2g
 	export ZFSBOOT_CONFIRM_LAYOUT=0
 	# 15.1's "umount" step ends with "umount -F FSTAB -a" over the
 	# installer's fstab entries with a mount point.  On a ZFS root there are
@@ -34,9 +39,19 @@ if [ @ROOT_FS@ = zfs ]; then
 	# ignore that one step's result.  The installer runs its steps as
 	# "bsdinstall STEP" in the shell that sources this preamble, so this
 	# function stands in for the command.
+	# With a boot pool (--bootpool-geli), "bootpool" is mounted at
+	# /mnt/bootpool, inside zroot's /mnt, and the installer's last step,
+	# "zpool export zroot", fails on it ("cannot unmount '/mnt': pool or
+	# dataset is busy") and stops at an error box nobody answers; so the
+	# umount step unmounts bootpool first (unmounted, not exported: the
+	# installed system imports it at boot from the zpool.cache copy the
+	# setup script below makes, and that is the way that was tried).
 	bsdinstall() {
 		if [ "$1" = umount ]; then
 			command bsdinstall "$@" || f_dprintf "BackOtter: ignoring the umount step's failure"
+			if [ -n "$ZFSBOOT_BOOT_POOL" ]; then
+				zfs unmount "${ZFSBOOT_BOOT_POOL_NAME:-bootpool}"
+			fi
 		else
 			command bsdinstall "$@"
 		fi
@@ -82,3 +97,18 @@ boot_multicons="YES"
 console="comconsole,vidconsole"
 autoboot_delay="3"
 EOF
+
+# The boot-pool layout (--bootpool-geli), which 15.1's installer leaves
+# unbootable: rc stops in single-user mode.  /boot is a link into bootpool,
+# and nothing imports bootpool at boot: the installer puts both pools in
+# /boot/zfs/zpool.cache, which is itself in bootpool, and rc.d/zpool reads
+# /etc/zfs/zpool.cache first, or that one; so a copy of it at
+# /etc/zfs/zpool.cache, on the root.  And rc.d/zfs mounts bootpool only
+# after mountcritlocal has mounted fstab's file systems, so the ESP's line
+# (/boot/efi) is mounted late (by mountlate, after zfs).
+if [ -L /boot ]; then
+	mkdir -p /etc/zfs
+	cp -p /boot/zfs/zpool.cache /etc/zfs/zpool.cache
+	sed -i '' -E 's|^([^#[:space:]]+[[:space:]]+/boot/efi[[:space:]]+msdosfs[[:space:]]+)rw([[:space:]])|\1rw,late\2|' /etc/fstab
+	grep -Eq '[[:space:]]/boot/efi[[:space:]]+msdosfs[[:space:]]+rw,late[[:space:]]' /etc/fstab
+fi

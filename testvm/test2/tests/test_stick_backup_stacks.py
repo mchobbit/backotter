@@ -555,6 +555,53 @@ class Open(LibBase):
         self.assertIn("source close --json", (self.t / "calls").read_text())
 
 
+@unittest.skipUnless(BASH, "needs bash")
+class ReleaseMnt(LibBase):
+    """release_mnt over a fake /proc, as on ImgTest2's ubuntu24+img close
+    (2026-12-15, bko-holt's copy of the same walk): the first process found
+    in udevd's namespace was a udev worker, gone before nsenter opened its
+    namespace.  The namespace must still be done, by the next process in it,
+    and each namespace only once; our own is never entered."""
+
+    def test_namespace_done_when_its_first_process_is_gone(self):
+        t = self.t
+        proc_ = t / "proc"
+        d = "/mnt/bko-src"
+        held = f"22 1 0:40 / {d} rw,relatime shared:9 - ext4 /dev/vda2 rw\n"
+        free = "21 1 0:20 / / rw - ext4 /dev/sdz1 rw\n"
+        # Glob order: 27677 464 468 500 600.
+        for pid, ns, comm, info in [("self", "mnt:[1]", "bash", free),
+                                    ("27677", "mnt:[2]", "(udev-worker)", held),
+                                    ("464", "mnt:[3]", "systemd-resolve", held),
+                                    ("468", "mnt:[2]", "systemd-udevd", held),
+                                    ("500", "mnt:[2]", "udevadm", held),
+                                    ("600", "mnt:[1]", "bash", held)]:
+            p = proc_ / pid
+            (p / "ns").mkdir(parents=True)
+            os.symlink(ns, p / "ns" / "mnt")
+            (p / "comm").write_text(comm + "\n")
+            (p / "mountinfo").write_text(info)
+        # nsenter -t PID -m umount --recursive DIR: the worker is gone by the
+        # time nsenter opens its namespace.
+        exe(t / "bin" / "nsenter", textwrap.dedent(f"""\
+            #!/bin/sh
+            if [ "$2" = 27677 ]; then
+                rm -r {proc_}/27677
+                echo "nsenter: cannot open /proc/$2/ns/mnt: No such file or directory" >&2
+                exit 1
+            fi
+            echo "$*" >> {t}/nsenter.log
+            """))
+        fn = function(LIB.read_text(), "release_mnt", "bko-stick-lib")
+        self.assertIn("/proc/", fn)
+        r = self.run_bash(f"release_mnt {d}", extra=fn.replace("/proc/", f"{proc_}/"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        log = t / "nsenter.log"
+        self.assertEqual(log.read_text() if log.exists() else "",
+                         f"-t 464 -m umount --recursive {d}\n-t 468 -m umount --recursive {d}\n",
+                         r.stdout + r.stderr)
+
+
 class Script(unittest.TestCase):
     """What bko-stick-backup says of the stacked path, read off its text."""
 

@@ -507,8 +507,9 @@ impl Sys {
     /// (`crate::ovlorigin::handle_beneath`).  Under a --sysroot, BASE is
     /// looked for there, and only a filesystem really mounted at it (the
     /// host's /proc/self/mountinfo) is asked: a tree copied into a directory
-    /// has handles of the copy's filesystem.  None unprivileged, where the
-    /// kernel can't say, and in a test (unless `with_handle` gave one).
+    /// has handles of the copy's filesystem.  None unprivileged and in a
+    /// test (unless `with_handle` gave one), and, with a warning, where the
+    /// kernel can't say.
     pub fn tree_handle(&self, base: &str, rel: &str) -> Option<crate::ovlorigin::Handle> {
         if self.root != Path::new("/") {
             let abs = format!("{}/{rel}", base.trim_end_matches('/'));
@@ -520,13 +521,30 @@ impl Sys {
             }
             let joined = self.root.join(base.trim_start_matches('/'));
             return mounted_at(&joined)
-                .then(|| crate::ovlorigin::handle_beneath(&joined, rel).ok())
+                .then(|| self.handle_or_warn(&joined, base, rel))
                 .flatten();
         }
         if !self.privileged {
             return None;
         }
-        crate::ovlorigin::handle_beneath(Path::new(base), rel).ok()
+        self.handle_or_warn(Path::new(base), base, rel)
+    }
+
+    /// `crate::ovlorigin::handle_beneath`'s answer for REL in the filesystem
+    /// mounted at AT (BASE as the dump has it); None, with a warning, when
+    /// it fails: the dump then has no `etc_handle` for the slot, and load
+    /// can't tell that its /etc upper root's origin named this directory.
+    fn handle_or_warn(&self, at: &Path, base: &str, rel: &str) -> Option<crate::ovlorigin::Handle> {
+        match crate::ovlorigin::handle_beneath(at, rel) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                self.warn(format!(
+                    "{}/{rel}'s file handle couldn't be read ({e}): none is recorded (etc_handle), so load leaves the trusted.overlay.origin of the /etc upper root over it, if it has one, naming the source's inode, and the restored slot's /etc overlay then may not mount (ESTALE)",
+                    base.trim_end_matches('/')
+                ));
+                None
+            }
+        }
     }
 
     /// As though the file at ABS had the xattr NAME, V (tests: a test
@@ -1831,6 +1849,25 @@ mod tests {
         assert_eq!(sys.tree_handle("/", "etc"), None);
     }
 
+    /// A handle that can't be read on the running system is a warning (no
+    /// `etc_handle` for the slot), not silence.
+    #[test]
+    fn tree_handle_warns_when_it_cant_be_read() {
+        let sys = Sys::new("/", Box::new(FakeRunner::default()), true);
+        assert_eq!(sys.tree_handle("/nonexistent-bko/rootfs", "etc"), None);
+        let w = sys.warnings();
+        assert!(
+            w.len() == 1
+                && w[0].starts_with("/nonexistent-bko/rootfs/etc's file handle couldn't be read")
+                && w[0].contains("etc_handle"),
+            "{w:?}"
+        );
+        // Unprivileged: nothing to say.
+        let un = Sys::new("/", Box::new(FakeRunner::default()), false);
+        assert_eq!(un.tree_handle("/nonexistent-bko/rootfs", "etc"), None);
+        assert!(un.warnings().is_empty());
+    }
+
     /// dump's pairing on the running system: a lower that can't be opened
     /// is a warning (no `etc_origins` for the slot), not silence.
     #[test]
@@ -1843,6 +1880,7 @@ mod tests {
             ],
             metacopy: false,
             kind: crate::ovlorigin::Kind::File,
+            whiteout: false,
             lower: Some("machine-id".into()),
             id: (1, 1),
         };

@@ -185,6 +185,9 @@ pub struct Fetch {
     /// Standard input for the archiver: none under --json (nothing may
     /// ask), the terminal's in text mode.
     pub stdin_null: bool,
+    /// The archiver's thread cap (load/archcap.rs): the command reads it
+    /// from bko-holt's environment (`BKO_ARCHIVER_THREADS`, `env_cap`).
+    pub archiver_threads: Option<u32>,
 }
 
 impl Fetch {
@@ -197,9 +200,19 @@ impl Fetch {
     }
 
     /// The variables the archiver runs with: an sftp repository's
-    /// (crate::sftp), else none.
+    /// (crate::sftp), and the thread cap's (load/archcap.rs), else none.
     pub fn env(&self) -> Vec<(String, String)> {
-        crate::sftp::archiver_repo(&self.archiver, &self.repo, self.ssh_key.as_deref()).1
+        let mut env =
+            crate::sftp::archiver_repo(&self.archiver, &self.repo, self.ssh_key.as_deref()).1;
+        env.extend(crate::load::archcap::env(self.archiver_threads));
+        env
+    }
+
+    /// The cap bko-holt's environment names (`BKO_ARCHIVER_THREADS`,
+    /// load/archcap.rs) for a command's `archiver_threads`: an invalid one
+    /// is no cap here (these dumps are small).
+    pub fn env_cap() -> Option<u32> {
+        crate::load::archcap::from_env().ok().flatten()
     }
 }
 
@@ -389,6 +402,8 @@ pub(crate) fn run_dump(
     let masters = crate::sftp::Masters::for_env(env);
     let mut c = Command::new(prog);
     masters.set(&mut c);
+    // The archiver's thread cap, when ENV names one (load/archcap.rs).
+    crate::load::archcap::pin(&mut c, env);
     c.args(&argv[1..])
         .envs(env.iter().map(|(k, v)| (k, v)))
         .stdout(Stdio::piped())
@@ -708,6 +723,7 @@ pub fn main(args: &[String]) -> u8 {
         snapshot: snapshot.clone(),
         archiver,
         stdin_null: json,
+        archiver_threads: Fetch::env_cap(),
     };
     match fetch(&list, Path::new(dir), &f) {
         Ok(rows) => {
@@ -869,6 +885,7 @@ mod tests {
             snapshot: snapshot.into(),
             archiver: arch.display().to_string(),
             stdin_null: true,
+            archiver_threads: None,
         }
     }
 

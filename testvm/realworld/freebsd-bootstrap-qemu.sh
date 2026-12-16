@@ -8,9 +8,10 @@
 #
 #   freebsd-bootstrap-qemu.sh [LAYOUTS] TEST_IMG MEDIA_DIR WORK_DIR [PORT]
 #
-# LAYOUTS is zfs (the default), ufs, zfs-geli, or several, comma-separated,
-# or all (zfs,ufs,zfs-geli): each installs over the last on the same disk
-# and NVRAM, as on the A100.  TEST_IMG is a FreeBSD rescue image from
+# LAYOUTS is zfs (the default), ufs, zfs-geli, zfs-bootpool-geli (F11: the
+# boot pool, family F's layout), or several, comma-separated, or all
+# (zfs,ufs,zfs-geli; F6's three): each installs over the last on the same
+# disk and NVRAM, as on the A100.  TEST_IMG is a FreeBSD rescue image from
 # "make-img-bsd.sh --test freebsd" (copied, never written); MEDIA_DIR holds
 # FreeBSD-15.1-RELEASE-amd64-memstick.img and announce-15.1.asc (the
 # memstick's SHA-256 is checked against the signed announcement's), as
@@ -43,11 +44,21 @@
 #            host name a100, BootCurrent the bootstrap's entry, FreeBSD
 #            15.1, root's password locked, one host key, the layout's file
 #            systems and swap; zfs-geli: the loader's passphrase prompt typed
-#            by console-boot.py, once
+#            by console-boot.py, once; zfs-bootpool-geli: /boot on the plain
+#            pool bootpool, zroot's provider a boot one without GELIBOOT,
+#            keyed by the passphrase and loader.conf's /boot/encryption.key,
+#            and loader.lua's "GELI Passphrase:" typed once (no local.lua
+#            yet: bs1-adopt's family F comes later, bs1-qemu-bsd.py), the
+#            kernel asking nothing more
 #
 # (a rescue boot again before each further layout).  Every boot runs under
 # testvm/console-boot.py, which types the passphrase at any GELI prompt; the
-# prompts are counted: one at each zfs-geli boot, none elsewhere.  Prints
+# prompts are counted: one at each zfs-geli or zfs-bootpool-geli boot (the
+# stick's loader asks too over zfs-geli's GELIBOOT disk), none elsewhere;
+# "GELI Passphrase for DEV" (GELIBOOT, the loader), "GELI Passphrase:"
+# (loader.lua's geom_eli_passphrase_prompt) and the kernel's "Enter
+# passphrase for DEV" all count.  (console-boot.py must match the second:
+# it does from F11's change to it on.)  Prints
 # PASS and exits 0 if all of that held.
 #
 # `all` on Chopin, 2026-12-08: 7 min, WORK_DIR's peak 4.8 GiB (the stick's
@@ -57,7 +68,7 @@
 set -euo pipefail
 LAYOUTS=zfs
 case ${1:-} in
-zfs | ufs | zfs-geli | *,* ) LAYOUTS=$1; shift ;;
+zfs | ufs | zfs-geli | zfs-bootpool-geli | *,* ) LAYOUTS=$1; shift ;;
 all) LAYOUTS=zfs,ufs,zfs-geli; shift ;;
 esac
 USAGE="usage: freebsd-bootstrap-qemu.sh [LAYOUTS] TEST_IMG MEDIA_DIR WORK_DIR [PORT]"
@@ -78,7 +89,7 @@ die() { echo "freebsd-bootstrap-qemu: $*" >&2; exit 1; }
 check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
 IFS=, read -r -a layouts <<<"$LAYOUTS"
 for l in "${layouts[@]}"; do
-    case $l in zfs | ufs | zfs-geli) ;; *) die "no layout \"$l\" (zfs, ufs, zfs-geli)" ;; esac
+    case $l in zfs | ufs | zfs-geli | zfs-bootpool-geli) ;; *) die "no layout \"$l\" (zfs, ufs, zfs-geli, zfs-bootpool-geli)" ;; esac
 done
 
 mkdir -p "$W"
@@ -190,7 +201,7 @@ vm_off() {      # vm_off USER CMD: CMD powers it off; then waits, and kills only
     kill "$qemu_pid" 2>/dev/null; sleep 5; kill -9 "$qemu_pid" 2>/dev/null || true
     qemu_pid=
 }
-prompts() { { grep -aoi 'GELI Passphrase for' "$W/console-$1.log" 2>/dev/null || true; } | wc -l; }
+prompts() { { sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' "$W/console-$1.log" 2>/dev/null | grep -aoiE "${2:-GELI Passphrase( for|:)|Enter passphrase for}" || true; } | wc -l; }
 trap '[[ -z $qemu_pid ]] || kill "$qemu_pid" 2>/dev/null || true' EXIT
 sha() { sha256sum <"$1" | cut -d' ' -f1; }
 # The first 8 MiB and the last 1 MiB of a disk on the stick, and its
@@ -292,7 +303,7 @@ for L in "${layouts[@]}"; do
     check "$L: the lane drive is still at /mnt/bs1-backup, its media readable" \
         on backotter "mount -p | grep -q '^/dev/ufs/BS1BSD[[:space:]]*/mnt/bs1-backup[[:space:]]' && mdo test -s $B/freebsd/media/offline/packagesite.pkg" </dev/null
     check "$L: the keys and the passphrase are gone from the stick's /tmp" on backotter 'mdo sh -c "test ! -e /tmp/bko-bs1-install/keys -a ! -e /tmp/bko-bs1-install/geli"' </dev/null
-    if [[ $L == zfs-geli ]]; then
+    if [[ $L == *-geli ]]; then
         on backotter "mdo sh -c 'cat >/tmp/bko-pw; grep -laF -f /tmp/bko-pw /var/run/backotter/freebsd-install.out /tmp/bsdinstall_log /tmp/bko-bs1-install/installerconfig; rm -f /tmp/bko-pw'" <"$PASS" >"$W/pw-stick-$L.txt" 2>&1 || true
         check "$L: the passphrase is in no install log or the installerconfig: $(tr '\n' ' ' <"$W/pw-stick-$L.txt")" test ! -s "$W/pw-stick-$L.txt"
     fi
@@ -314,7 +325,8 @@ for L in "${layouts[@]}"; do
         break
     fi
     echo "  ok    root's SSH, with the fixed host key, $((SECONDS - t0)) s after power-on"
-    on root 'hostname; freebsd-version -ku; uname -r; efibootmgr -v; mount -p; swapctl -l; gpart show -l nda0; zpool list -v 2>/dev/null; zfs list 2>/dev/null; bectl list 2>/dev/null; geli status 2>/dev/null; ls /etc/ssh/ssh_host_*; pw usershow root; grep -i "^PermitRootLogin" /etc/ssh/sshd_config; cat /etc/rc.conf' </dev/null >"$W/$L-facts.txt" 2>&1 || true
+    # shellcheck disable=SC2016  # expanded on the installed system
+    on root 'hostname; freebsd-version -ku; uname -r; efibootmgr -v; mount -p; swapctl -l; gpart show -l nda0; zpool list -v 2>/dev/null; zfs list 2>/dev/null; bectl list 2>/dev/null; geli status 2>/dev/null; ls /etc/ssh/ssh_host_*; pw usershow root; grep -i "^PermitRootLogin" /etc/ssh/sshd_config; cat /etc/rc.conf; echo "BOOT-LINK $(readlink /boot)"; grep -E "^(geli_|geom_eli_passphrase_prompt|vfs.root.mountfrom)" /boot/loader.conf; for p in $(geli status -s 2>/dev/null | awk "{ print \$3 }"); do echo "GELI-FLAGS $p $(geli dump /dev/$p 2>/dev/null | awk "\$1 == \"flags:\" { print \$2 }")"; done' </dev/null >"$W/$L-facts.txt" 2>&1 || true
     check "$L: host name a100" test "$(on root 'hostname -s' </dev/null)" = "$HOSTNAME_"
     cur=$(sed -n 's/^BootCurrent: *//p' "$W/$L-facts.txt")
     check "$L: the firmware booted Boot$cur, the bootstrap's Boot$entry" test -n "$entry" -a "$cur" = "$entry"
@@ -323,7 +335,9 @@ for L in "${layouts[@]}"; do
     check "$L: one host key, the fixed one" sh -c "test \"\$(grep -c '^/etc/ssh/ssh_host_.*_key\$' '$W/$L-facts.txt')\" = 1 && grep -q '^/etc/ssh/ssh_host_ed25519_key\$' '$W/$L-facts.txt'"
     check "$L: PermitRootLogin prohibit-password, sshd enabled, DHCP" sh -c "grep -q '^PermitRootLogin prohibit-password' '$W/$L-facts.txt' && grep -q '^sshd_enable=\"YES\"' '$W/$L-facts.txt' && grep -q '^ifconfig_DEFAULT=\"DHCP\"' '$W/$L-facts.txt'"
     # (zfsboot mounts it by its GPT label, /dev/gpt/efiboot0.)
-    check "$L: the ESP at /boot/efi" sh -c "grep -qE '^/dev/(nda0p[0-9]+|gpt/efiboot0)[[:space:]]+/boot/efi[[:space:]]+msdosfs' '$W/$L-facts.txt'"
+    # (zfs-bootpool-geli: /boot is the link to bootpool/boot, so mount -p
+    # shows /bootpool/boot/efi; its fstab entry is late, freebsd-bootstrap.sh.)
+    check "$L: the ESP at /boot/efi" sh -c "grep -qE '^/dev/(nda0p[0-9]+|gpt/efiboot0)[[:space:]]+(/bootpool)?/boot/efi[[:space:]]+msdosfs' '$W/$L-facts.txt'"
     case $L in
     zfs) bes=$(on root 'bectl list -H | wc -l' </dev/null | tr -d ' ' || true)
         check "zfs: / is zroot/ROOT/default, one BE ($bes), swap on nda0p2" \
@@ -332,11 +346,30 @@ for L in "${layouts[@]}"; do
             sh -c "grep -qE '^/dev/nda0p[0-9]+[[:space:]]+/[[:space:]]+ufs' '$W/$L-facts.txt' && grep -qE '^/dev/nda0p[0-9]+[[:space:]]' '$W/$L-facts.txt'" ;;
     zfs-geli) check "zfs-geli: / is zroot/ROOT/default on a GELI provider, the swap onetime (.eli)" \
             sh -c "grep -qE '^zroot/ROOT/default[[:space:]]+/[[:space:]]+zfs' '$W/$L-facts.txt' && grep -qE '^[[:space:]]+nda0p[0-9]+\\.eli' '$W/$L-facts.txt' && grep -qE '^/dev/nda0p2\\.eli[[:space:]]' '$W/$L-facts.txt'"
-        on root "cat >/tmp/bko-pw; grep -rlaF -f /tmp/bko-pw /etc /boot /root /var/log 2>/dev/null; rm -f /tmp/bko-pw" <"$PASS" >"$W/pw-installed.txt" 2>&1 || true
-        check "zfs-geli: the passphrase is in no file of the installed /etc, /boot, /root or /var/log: $(tr '\n' ' ' <"$W/pw-installed.txt")" test ! -s "$W/pw-installed.txt" ;;
+        ;;
+    zfs-bootpool-geli)
+        # zfsboot's boot-pool layout on UEFI: p1 ESP, p2 bootpool, p3 swap,
+        # p4 zroot's provider.
+        check "zfs-bootpool-geli: / is zroot/ROOT/default on nda0p4.eli, the swap onetime (nda0p3.eli)" \
+            sh -c "grep -qE '^zroot/ROOT/default[[:space:]]+/[[:space:]]+zfs' '$W/$L-facts.txt' && grep -qE '^[[:space:]]+nda0p4\\.eli' '$W/$L-facts.txt' && grep -qE '^/dev/nda0p3\\.eli[[:space:]]' '$W/$L-facts.txt'"
+        check "zfs-bootpool-geli: /boot is bootpool/boot, the pool bootpool on nda0p2 at /bootpool" \
+            sh -c "grep -qx 'BOOT-LINK bootpool/boot' '$W/$L-facts.txt' && grep -qE '^bootpool[[:space:]]+/bootpool[[:space:]]+zfs' '$W/$L-facts.txt' && grep -qE '^[[:space:]]+nda0p2[[:space:]]' '$W/$L-facts.txt'"
+        check "zfs-bootpool-geli: loader.conf loads /boot/encryption.key for nda0p4 and asks (geom_eli_passphrase_prompt)" \
+            sh -c "grep -qiE '^geli_nda0p4_keyfile0_load=.*YES' '$W/$L-facts.txt' && grep -qE '^geli_nda0p4_keyfile0_name=\"*/boot/encryption\\.key\"*\$' '$W/$L-facts.txt' && grep -qiE '^geom_eli_passphrase_prompt=\"?YES' '$W/$L-facts.txt'"
+        flags=$(sed -n 's/^GELI-FLAGS nda0p4 //p' "$W/$L-facts.txt")
+        check "zfs-bootpool-geli: nda0p4 is a boot provider (BOOT) without GELIBOOT (flags ${flags:-?})" \
+            test -n "$flags" -a $(( ${flags:-0} & 0x2 )) -ne 0 -a $(( ${flags:-0} & 0x80 )) -eq 0
+        n=$(prompts "$L" 'Enter passphrase for')
+        check "zfs-bootpool-geli: the kernel asked nothing ($n), the loader's passphrase served it" test "$n" -eq 0
+        ;;
+    esac
+    case $L in
+    *-geli)
+        on root "cat >/tmp/bko-pw; grep -rlaF -f /tmp/bko-pw /etc/ /boot/ /root/ /var/log/ 2>/dev/null; rm -f /tmp/bko-pw" <"$PASS" >"$W/pw-installed.txt" 2>&1 || true
+        check "$L: the passphrase is in no file of the installed /etc, /boot, /root or /var/log: $(tr '\n' ' ' <"$W/pw-installed.txt")" test ! -s "$W/pw-installed.txt" ;;
     esac
     n=$(prompts "$L") want=0
-    [[ $L != zfs-geli ]] || want=1
+    [[ $L != *-geli ]] || want=1
     check "$L: $n GELI prompt(s) at the loader (want $want)" test "$n" -eq "$want"
     vm_off root 'shutdown -p now'
 done

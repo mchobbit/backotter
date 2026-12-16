@@ -28,30 +28,40 @@
 #     install-sources.yaml (the installer's list of layers), and the stock
 #     base's manifest.full (slim-base-layer.sh writes a new .manifest)
 #   - gets a GRUB menu with BackOtter entries only (docs/design/boot-menu.md):
-#     at the top "Restore this PC" (bko-restore-ram: toram bko.restore, on
-#     which the console starts the any-disk restore) and "Back up this PC"
-#     (bko-backup-ram: toram bko.stick-backup, on which the console starts
-#     bko-stick-backup, docs/design/stick-backup-boot.md), both run from RAM
-#     (docs/design/rescue-ram.md), and the submenu "Advanced..." (advanced),
+#     at the top "Restore this PC" (bko-restore-ram: toram bko.lowmem=auto
+#     bko.restore, on which the console starts the any-disk restore) and
+#     "Back up this PC" (bko-backup-ram: toram bko.lowmem=auto
+#     bko.stick-backup, on which the console starts bko-stick-backup,
+#     docs/design/stick-backup-boot.md), both run from RAM
+#     (docs/design/rescue-ram.md), except on a PC with under 3.0 GiB of
+#     MemTotal, where bko.lowmem=auto makes the initrd skip the copy and the
+#     system runs from the stick in low-RAM mode (boot-menu.md, "Automatic
+#     low-RAM mode"); on a --test image they put the console on the serial
+#     line too, for boot-test.py; and the submenu "Other Options..." (other),
 #     whose entries run from the stick: Restore and Back up on the serial
 #     console (bko-restore-serial, bko-backup-serial; console=ttyS0, for IPMI
 #     serial-over-LAN and tests; ttyAMA0 on arm64, whose image also keeps the
-#     stock menu's $cmdline) and on the screen (bko-restore, bko-backup), the
-#     plain BackOtter menu (bko-rescue) and in safe graphics
-#     (bko-rescue-nomodeset), GRUB's reboot (bko-reboot), and the submenu
-#     "Something else..." (more): the BackOtter menu on the serial console
-#     (bko-rescue-serial), run from RAM (bko-rescue-toram) and both
-#     (bko-rescue-toram-serial), GRUB's fwsetup under UEFI (bko-fwsetup) and
-#     the stock menu's firmware entries.  The restore entries are always
-#     shown: bko.restore looks on every disk (restorable.json only puts this
-#     stick's backup first).  GRUB waits for a key (no timeout, no default);
-#     on amd64 its menu is on the first serial port too, when there is one.
-#     A stick's config partition may name a harmless default and a timeout in
-#     backotter/boot.env (bko-holt stick --boot-default), and $bko_entry,
-#     which nothing in an image sets, picks any entry by its path, such as
-#     advanced>bko-backup (the QEMU tests set it in their stick copy's EFI
-#     partition grub.cfg).  The default line is a fixed 64-byte field that
-#     boot-test.py patches in place
+#     stock menu's $cmdline), the plain BackOtter menu (bko-rescue), in safe
+#     graphics (bko-rescue-nomodeset), on the serial console
+#     (bko-rescue-serial), run from RAM (bko-rescue-toram, no
+#     bko.lowmem=auto: run from RAM whatever the RAM) and both
+#     (bko-rescue-toram-serial), GRUB's reboot (bko-reboot), GRUB's fwsetup
+#     under UEFI (bko-fwsetup) and the stock menu's firmware entries (the
+#     old Advanced and Something else submenus, folded in).  bko.lowmem,
+#     low-RAM mode whatever the RAM (from the stick: the initrd skips the
+#     copy for it even beside toram), is on no entry: a kernel argument for
+#     scripts, tests and GRUB's e.  The restore entries are always shown:
+#     bko.restore looks on every disk (restorable.json only puts this stick's
+#     backup first).  GRUB waits for a key (no timeout, no default); on amd64
+#     its menu is on the first serial port too, when there is one.  A stick's
+#     config partition may name a harmless default and a timeout in
+#     backotter/boot.env (bko-holt stick --boot-default; the paths of the
+#     older menus, advanced>..., advanced>more>... and other>advanced>...,
+#     are taken as the same entries under other>), and $bko_entry, which
+#     nothing in an image sets, picks any entry by its path, such as
+#     other>bko-backup-serial (the QEMU tests set it in their stick copy's
+#     EFI partition grub.cfg).  The
+#     default line is a fixed 64-byte field that boot-test.py patches in place
 #   - adds /.disk/backotter.json, the image marker, and a third partition:
 #     256 MiB of FAT16 labelled BACKOTTER, the stick's writable config
 #     partition (see docs/design/stick-config.md), holding copies of the
@@ -69,8 +79,9 @@
 # still boot with Secure Boot on.  The EFI partition's only change is that
 # one grub.cfg, which no signature covers.
 #
-# --test makes the serial-console entry (advanced>more>bko-rescue-serial) the
-# default with a 3-second timeout, for boot-test.py.
+# --test makes the serial-console entry (other>bko-rescue-serial) the default
+# with a 3-second timeout, and puts the top two entries' console on the
+# serial line too (console=tty0 console=ttyS0), for boot-test.py.
 #
 # Needs: xorriso 1.5 or later, dosfstools, mtools, squashfs-tools 4.6 or
 # later, python3 3.11 or later, cpio, and initramfs-tools' unmkinitramfs and
@@ -84,6 +95,7 @@ LAYER=$BASE.backotter
 TIMEOUT=-1                      # GRUB waits for a key (boot-menu.md, D3)
 CONFIG_MIB=256                  # marker.py's, every image's: the tools take 30, a real-world run's logs tens more
 DEFAULT=                        # none: GRUB highlights the first entry
+TEST=no                         # --test
 DEFAULT_FIELD=64                # the default line's bytes, padded with spaces, for boot-test.py
 BOOT_ENV_TIMEOUT=10             # boot.env's default without a usable bko_timeout
 CONFIG_PART=3
@@ -94,7 +106,8 @@ die() { echo "make-img: $*" >&2; exit 1; }
 
 if [[ ${1:-} == --test ]]; then
     TIMEOUT=3
-    DEFAULT='advanced>more>bko-rescue-serial'   # the serial-console entry
+    DEFAULT='other>bko-rescue-serial'   # the serial-console entry
+    TEST=yes
     shift
 fi
 [[ $# -eq 3 || $# -eq 4 ]] || die "usage: $0 [--test] SOURCE_ISO SLIM_DIR LAYER_DIR [OUT_IMG]"
@@ -311,20 +324,38 @@ EOF
 # bko_timeout, never code (checked under UEFI, Secure Boot lockdown and BIOS,
 # boot-menu.md B1).  The default is taken only when it is one of the harmless
 # ids, the timeout only with it (BOOT_ENV_TIMEOUT if it isn't a number);
-# anything else, and GRUB waits as usual.  Read only from the stick PIN_CFG
-# pinned (bko_pin): never a CD, never another stick's menu.  The -f test keeps
-# a missing file's error off the screen.  regexp and loadenv are in Ubuntu's
-# signed GRUB; BIOS GRUB loads loadenv and fat from the ISO's i386-pc.
+# anything else, and GRUB waits as usual.  The harmless ids of the older
+# menus are aliases, made the same entry's path first: the menu before Other
+# Options (advanced>bko-rescue, advanced>bko-rescue-nomodeset and
+# advanced>more>bko-rescue-serial, -toram and -toram-serial; boot-menu.md,
+# "Other Options and the low-RAM entries") and the one with Advanced inside
+# Other Options (other>advanced>bko-rescue, -nomodeset, -serial, -toram and
+# -toram-serial; "Automatic low-RAM mode"): a stick given a default then
+# keeps booting it.  other>bko-restore and other>bko-backup, the low-RAM
+# entries that menu had, are no ids now and were never harmless: ignored.  Read
+# only from the stick PIN_CFG pinned (bko_pin): never a CD, never another
+# stick's menu.  The -f test keeps a missing file's error off the screen.
+# regexp and loadenv are in Ubuntu's signed GRUB; BIOS GRUB loads loadenv and
+# fat from the ISO's i386-pc.
 IFS= read -r -d '' BOOT_ENV_CFG <<'EOF' || true
 # A per-stick boot default (docs/design/boot-menu.md): only a harmless id.
 set bko_default=
 set bko_timeout=
+set bko_leaf=
 if [ -n "$bko_pin" ]; then
     if [ -f "($bko_disk,gpt@CONFIG_PART@)/backotter/boot.env" ]; then
         load_env --skip-sig --file "($bko_disk,gpt@CONFIG_PART@)/backotter/boot.env" bko_default bko_timeout
     fi
 fi
-if regexp '^(advanced>bko-rescue|advanced>bko-rescue-nomodeset|advanced>more>bko-rescue-serial|advanced>more>bko-rescue-toram|advanced>more>bko-rescue-toram-serial)$' "$bko_default"; then
+# The older menus' paths: the same entries, now right under other>.
+if regexp --set=1:bko_leaf '^advanced>(bko-rescue|bko-rescue-nomodeset)$' "$bko_default"; then
+    set bko_default="other>$bko_leaf"
+elif regexp --set=1:bko_leaf '^advanced>more>(bko-rescue-serial|bko-rescue-toram|bko-rescue-toram-serial)$' "$bko_default"; then
+    set bko_default="other>$bko_leaf"
+elif regexp --set=1:bko_leaf '^other>advanced>(bko-rescue|bko-rescue-nomodeset|bko-rescue-serial|bko-rescue-toram|bko-rescue-toram-serial)$' "$bko_default"; then
+    set bko_default="other>$bko_leaf"
+fi
+if regexp '^other>(bko-rescue|bko-rescue-nomodeset|bko-rescue-serial|bko-rescue-toram|bko-rescue-toram-serial)$' "$bko_default"; then
     set default="$bko_default"
     if regexp '^[0-9]+$' "$bko_timeout"; then
         set timeout="$bko_timeout"
@@ -367,8 +398,9 @@ else
     stock_firmware=$(sed -n '/^grub_platform/,$p' "$work/grub.cfg.stock")
 fi
 # Its bare "grub_platform" line goes too: no command of that name is in Ubuntu's
-# GRUB, so it only printed "can't find command" (inside "Something else..." now,
-# on the serial line as well) before the $grub_platform test that follows it.
+# GRUB, so it only printed "can't find command" (inside Other Options now,
+# on the serial line as well) before the $grub_platform test
+# that follows it.
 stock_firmware=$(awk '
     /^[[:space:]]*grub_platform[[:space:]]*$/ { next }
     /^[[:space:]]*menuentry[[:space:]]/ && /UEFI Firmware Settings/ { skip = 1 }
@@ -413,47 +445,51 @@ EOF
     # Last, so that it wins over both defaults above.
     cat <<'EOF'
 # An entry by its path, for the QEMU tests (docs/design/stick-backup-boot.md):
-# advanced>bko-backup, advanced>more>bko-rescue-serial and the like.
+# other>bko-backup-serial, other>bko-rescue-serial and the like.
 if [ -n "$bko_entry" ]; then set default="$bko_entry"; set timeout=1; fi
 
 EOF
     # The top two run from RAM (casper's toram: the squashfs files copied
-    # to RAM, or the stick when they don't fit; docs/design/rescue-ram.md).
+    # to RAM, or the stick when they don't fit; docs/design/rescue-ram.md),
+    # but not on a PC with under 3.0 GiB of MemTotal: bko.lowmem=auto makes
+    # the initrd's copy_live_to skip the copy there, and the system runs from
+    # the stick in low-RAM mode (boot-menu.md, "Automatic low-RAM mode").
     # The console starts the any-disk restore on bko.restore and
-    # bko-stick-backup on bko.stick-backup (stick-backup-boot.md).
-    entry "Restore this PC" bko-restore-ram "toram bko.restore"
-    entry "Back up this PC" bko-backup-ram "toram bko.stick-backup"
-    echo 'submenu "Advanced..." --id advanced {'
+    # bko-stick-backup on bko.stick-backup (stick-backup-boot.md).  On a
+    # --test image their console is the serial line too (the last console=
+    # is the primary one, where the console starts the run), so that
+    # boot-test.py can boot them; a release image's stay on the screen.
+    top=
+    [[ $TEST != yes ]] || top="console=tty0 console=$serial,115200n8 "
+    entry "Restore this PC" bko-restore-ram "${top}toram bko.lowmem=auto bko.restore"
+    entry "Back up this PC" bko-backup-ram "${top}toram bko.lowmem=auto bko.stick-backup"
+    echo 'submenu "Other Options..." --id other {'
     {
+        # Everything here runs from the stick, but the two run-from-RAM menus,
+        # which copy whatever the RAM (no bko.lowmem=auto).  No entry has
+        # bko.lowmem (boot-menu.md: the user removed the "(low RAM)" entries,
+        # 2026-12-15); the serial twins never had it (LO3).
         entry "Restore this PC (serial console $serial)" bko-restore-serial \
             "console=tty0 console=$serial,115200n8 bko.restore"
         entry "Back up this PC (serial console $serial)" bko-backup-serial \
             "console=tty0 console=$serial,115200n8 bko.stick-backup"
-        entry "Restore this PC" bko-restore "bko.restore"
-        entry "Back up this PC" bko-backup "bko.stick-backup"
         entry "BackOtter menu" bko-rescue ""
         entry "BackOtter menu (safe graphics)" bko-rescue-nomodeset "nomodeset"
+        entry "BackOtter menu (serial console $serial)" bko-rescue-serial "console=tty0 console=$serial,115200n8"
+        entry "BackOtter menu (run from RAM)" bko-rescue-toram "toram"
+        entry "BackOtter menu (run from RAM, serial console $serial)" bko-rescue-toram-serial \
+            "console=tty0 console=$serial,115200n8 toram"
         cat <<'EOF'
 menuentry "Reboot" --id bko-reboot {
     reboot
 }
-EOF
-        echo 'submenu "Something else..." --id more {'
-        {
-            entry "BackOtter menu (serial console $serial)" bko-rescue-serial "console=tty0 console=$serial,115200n8"
-            entry "BackOtter menu (run from RAM)" bko-rescue-toram "toram"
-            entry "BackOtter menu (run from RAM, serial console $serial)" bko-rescue-toram-serial \
-                "console=tty0 console=$serial,115200n8 toram"
-            cat <<'EOF'
 if [ "$grub_platform" = "efi" ]; then
     menuentry "UEFI firmware settings" --id bko-fwsetup {
         fwsetup
     }
 fi
 EOF
-            [[ -z $stock_firmware ]] || printf '%s\n' "$stock_firmware"
-        } | indent
-        echo '}'
+        [[ -z $stock_firmware ]] || printf '%s\n' "$stock_firmware"
     } | indent
     echo '}'
 } >"$work/grub.cfg"
@@ -594,9 +630,15 @@ mapfile -t init_script < <(find "$work/initrd.x" -maxdepth 2 -name init -type f)
 # layerfs-path= chain and reads nothing beside it), and .disk/ (the marker,
 # the casper UUID, and .disk/info, which casper-bottom reads), and sizes the
 # tmpfs, and its test of MemFree + Cached (too little, and it warns and stays
-# on the stick), to that, with fs_size's 5% on top.  The stock function,
-# whole and whitespace-exact (casper 26.10.2), and its toram caller, once
-# each; anything else stops the build.
+# on the stick), to that, with fs_size's 5% on top.  And before the copy, the
+# automatic low-RAM mode (docs/design/boot-menu.md): with bko.lowmem=auto (the
+# top entries) on a PC with under 3.0 GiB (3,145,728 KiB) of MemTotal it
+# copies nothing, leaves /run/backotter-lowmem (MemTotal in KiB), and returns
+# as when the copy doesn't fit, so casper goes on from the stick; with
+# bko.lowmem (low-RAM mode whatever the RAM) it copies nothing either, and
+# leaves no mark.  The stock
+# function, whole and whitespace-exact (casper 26.10.2), and its toram
+# caller, once each; anything else stops the build.
 IFS= read -r -d '' stock_copy <<'EOF' || true
 copy_live_to() {
     copyfrom="${1}"
@@ -650,6 +692,29 @@ EOF
     stock_cp='    cp -a ${copyfrom}/* ${copyto}'
     IFS= read -r -d '' ours_size <<'EOF' || true
     if [ "${copytodev}" = "ram" ]; then
+        # BackOtter (docs/design/boot-menu.md, "Automatic low-RAM mode"): the
+        # top entries' bko.lowmem=auto on a PC with under 3.0 GiB of MemTotal:
+        # no copy.  casper goes on from the stick, as when the copy doesn't
+        # fit, and the mark in /run (moved into the system's /run) says the
+        # system runs in low-RAM mode.  bko.lowmem itself (GRUB's e, scripts:
+        # low-RAM mode whatever the RAM, LR2) means from the stick too: no
+        # copy, and no mark (the system reads the argument).
+        for bko_w in $(cat /proc/cmdline); do
+            case "${bko_w}" in
+                bko.lowmem)
+                    log_warning_msg "BackOtter: bko.lowmem: low-RAM mode, running from the stick (no copy to RAM)"
+                    return 1
+                    ;;
+                bko.lowmem=auto)
+                    bko_kib=$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)
+                    if [ -n "${bko_kib}" ] && [ "${bko_kib}" -lt 3145728 ] 2>/dev/null; then
+                        { echo "${bko_kib}" >/run/backotter-lowmem; } 2>/dev/null
+                        log_warning_msg "BackOtter: ${bko_kib}k of RAM, under 3.0 GiB: low-RAM mode, running from the stick (no copy to RAM)"
+                        return 1
+                    fi
+                    ;;
+            esac
+        done
         # BackOtter (docs/design/rescue-ram.md, R3b): what the RAM copy holds.
         size=$(du -ks "${copyfrom}/${LIVE_MEDIA_PATH}"/*.squashfs "${copyfrom}/.disk" | awk '{ s += $1 } END { print s + int(s / 20) }')
     else
@@ -687,7 +752,9 @@ printf '%s' "${casper_text/"$stock_copy"/"$ours_copy"}" >"$stage/scripts/casper"
 [[ $(grep -cxF "$ours_lm" "$stage/scripts/casper") -eq 1 ]] || die "couldn't patch scripts/casper's find_livefs"
 # shellcheck disable=SC2016  # casper's text, not ours
 [[ $(grep -cF 'size=$(du -ks "${copyfrom}/${LIVE_MEDIA_PATH}"/*.squashfs' "$stage/scripts/casper") -eq 1 &&
-    $(grep -cF 'cp -a "${copyfrom}/${LIVE_MEDIA_PATH}"/*.squashfs' "$stage/scripts/casper") -eq 1 ]] ||
+    $(grep -cF 'cp -a "${copyfrom}/${LIVE_MEDIA_PATH}"/*.squashfs' "$stage/scripts/casper") -eq 1 &&
+    $(grep -cF '[ "${bko_kib}" -lt 3145728 ]' "$stage/scripts/casper") -eq 1 &&
+    $(grep -cF 'BackOtter: bko.lowmem: low-RAM mode' "$stage/scripts/casper") -eq 1 ]] ||
     die "couldn't patch scripts/casper's copy_live_to"
 cp -p "$uuid_conf" "$stage/conf/uuid.conf"
 echo "$image_id" >"$stage/conf/uuid.conf"

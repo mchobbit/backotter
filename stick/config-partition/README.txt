@@ -73,22 +73,25 @@ bko-holt writes it only from Linux started off this very stick: it finds
 the partition through the disk the running system was started from, so it
 can't do it from your own computer, from another stick, or with this one
 merely plugged in.  Boot the machine from this stick, choose the boot menu's
-Advanced... > BackOtter menu, then 1) Shell, and run as root:
+Other Options... > BackOtter menu, then 1) Shell, and run as
+root:
 
-  bko-holt stick --boot-default 'advanced>bko-rescue' --boot-timeout 10
+  bko-holt stick --boot-default 'other>bko-rescue' --boot-timeout 10
   bko-holt stick --boot-default none        (removes it)
 
 Keep the quotes, or the shell reads > as a redirect.  Only entries that
 start the BackOtter menu are allowed:
 
-  advanced>bko-rescue                     BackOtter menu
-  advanced>bko-rescue-nomodeset           the same, safe graphics
-  advanced>more>bko-rescue-serial         the same, serial console
-  advanced>more>bko-rescue-toram          the same, run from RAM
-  advanced>more>bko-rescue-toram-serial   run from RAM, serial console
+  other>bko-rescue                 BackOtter menu
+  other>bko-rescue-nomodeset       the same, safe graphics
+  other>bko-rescue-serial          the same, serial console
+  other>bko-rescue-toram           the same, run from RAM
+  other>bko-rescue-toram-serial    run from RAM, serial console
 
-The menu ignores any other value, so a stick never backs up or restores on
-its own.  To log in over the network, add backotter/authorized_keys too.
+The same entries' names in older menus (advanced>bko-rescue,
+advanced>more>bko-rescue-serial, other>advanced>bko-rescue and so on)
+still work.  The menu ignores any other value, so a stick never backs up or
+restores on its own.  To log in over the network, add backotter/authorized_keys too.
 
 BackOtter puts no passwords or private keys here.  A host key is here only if
 someone added one on purpose, with stick/add-ssh-key.sh --host-key.

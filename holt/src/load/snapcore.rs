@@ -331,7 +331,7 @@ impl Builder<'_> {
         let mut out = vec![Cmd::note(format!(
             "refuses to start unless {t}/{MARKER} is there: the restored ubuntu-data"
         ))];
-        out.push(Cmd::new(&["sh", "-c", &self.atimes(&t, "if-missing")]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
+        out.push(self.atimes_cmd(&t, "if-missing"));
         let what = "Ubuntu Core: ubuntu-seed, ubuntu-boot, ubuntu-save and ubuntu-data are restored as they were; no grub-install, no update-grub, no initramfs, no chroot, and no UEFI entry (shim's fallback on the restored seed makes it at the first boot)";
         self.notes.push(what.into());
         out.push(Cmd::note(what));
@@ -733,22 +733,16 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn atimes_cover_run_mnt() {
-        use crate::load::RUN_DIR;
         let t = Tree::new("snapcore-atimes");
         t.file("/run/mnt/data/system-data/var/lib/snapd/modeenv", "m")
             .file("/run/other/x", "x")
             .file("/etc/x", "x");
         let root = t.root().to_string_lossy().into_owned();
         let list = |run_mnt: bool| {
-            let cmd = super::super::commands::atimes_cmd_in(
-                &root,
-                "before",
-                &[],
-                &[],
-                run_mnt.then_some("mnt"),
-            )
-            .replace(&format!("{RUN_DIR}/atimes.before"), &format!("{root}/list"))
-            .replace(&format!("mkdir -p -m 700 {RUN_DIR} && "), "");
+            let cmd = format!(
+                "{} > {root}/list",
+                super::super::commands::atimes_list(&root, &[], &[], run_mnt.then_some("mnt"))
+            );
             assert!(run(&cmd).0, "{cmd}");
             std::fs::read(t.p("/list"))
                 .unwrap()

@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "updated": "2026-12-14",
+ "updated": "2026-12-16",
  "about": "BackShot1All's queue (docs/design/bs1-all.md, 'rows.json'). Order within a lane is run order. Rows with 'waiting' are skipped.",
  "lanes": {
   "x13": {
@@ -974,6 +974,28 @@
    "import": "none"
   },
   {
+   "id": "lib-steamos-x13",
+   "os": "SteamOS 3.9.8",
+   "stack": "Valve's 3.8.14 system image (20260707.10) in slot A, updated once into B (3.9.8, 20261208.2): eight GPT partitions by partlabel, steamcl+GRUB per slot, read-only btrfs roots, /etc overlays on each var; no LUKS",
+   "kind": "library",
+   "run": "steamos-3.9.8-20261215-064141",
+   "origin_serial": "214532A60C34",
+   "lane": "x13",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [
+    "check-boot"
+   ],
+   "est_min": 46,
+   "notes": "Not in the old table (x13 pass 2026-12-15; steamos.md, \"What S10 found\"). Already on the REST server; its record is on the x13's drive (and Bigfoot's controller): the lane's save-run copies it here. Installed by steamos-bootstrap.sh, then one update into B by hand (README, \"SteamOS 3\"), which no driver does; no bootstrap row (decision 1). Its verify needs 6debb248 (the Wi-Fi backend drop-in's new mtime). check-boot of the default slot only; the other slot's visit (backshot1 reboot-other, twice) needs nobody but is no step of the driver's, so it isn't part of the row. est., from that run: A 15 (stick 2, plan 2, restore 8, boot and verify 3) + B 31 (preflight and phase 1 14, its backup 81 s, then as A).",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "import": "none"
+  },
+  {
    "id": "lib-nixos-luks",
    "os": "NixOS 26.05",
    "stack": "Calamares: LUKS2 xfs root, LUKS2 swap, systemd-boot, systemd stage 1; family N",
@@ -1176,7 +1198,8 @@
       ]
      }
     ],
-    "ok": "BKO-ALMA-INSTALL-OK",
+    "ok": "BKO-ALMA-KEXEC",
+    "kexec_result": "BKO-ALMA-INSTALL-OK",
     "limit_min": 90
    },
    "origin_serial": null,
@@ -1188,7 +1211,52 @@
     "selinux"
    ],
    "est_min": 75,
-   "notes": "Its library run almalinux-10.3-20261212-143523 is newer than the copy. Typed once at the first boot. kexec from the g3 stick is new (it ran on the A100). est: install 20 (default) + 10 + R 10+10 (row 51) + B 23.",
+   "notes": "Its library run almalinux-10.3-20261212-143523 is newer than the copy. Typed once at the first boot. AlmaLinux hasn't run on g3: its passes are the A100's; kexec from g3's stick has worked for CentOS (2026-12-14). BKO-ALMA-KEXEC is the script's last line, before the installer runs; the installer writes kexec_result to the drive's install-<time>/RESULT. est: install 20 (default) + 10 + R 10+10 (row 51) + B 23.",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": true
+  },
+  {
+   "id": "bs-centos",
+   "os": "CentOS Stream 10",
+   "stack": "Anaconda kexec'd from the stick with a kickstart: Standard Partition autopart encrypted, no LVM: 600M ESP, 2G XFS /boot, three LUKS2 partitions (XFS /, XFS /home, swap), shim+GRUB, SELinux enforcing; family S",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "centos-bootstrap.sh",
+    "args": [
+     "--keep-screen-on",
+     "HDMI-A-1,HDMI-A-2",
+     "{SERIAL}",
+     "{INPUT:CentOS-Stream-10-20261207.0-x86_64-dvd1.iso}",
+     "{KEYS}",
+     "{HOST}"
+    ],
+    "inputs": [
+     {
+      "name": "CentOS-Stream-10-20261207.0-x86_64-dvd1.iso",
+      "dirs": [
+       "/bkoscratch/rebuild-inputs/centos10"
+      ]
+     }
+    ],
+    "ok": "BKO-CENTOS-KEXEC",
+    "kexec_result": "BKO-CENTOS-INSTALL-OK",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "g3",
+   "attended": true,
+   "unlock": "drive",
+   "extra_checks": [
+    "luks-uuid",
+    "selinux"
+   ],
+   "est_min": 50,
+   "notes": "Passed on g3 on 2026-12-14: run centos-10-20261214-103720 on the REST server (125,313 files compared, 0 unexpected, UNLOCK=drive); centos.md, \"The run on g3\". ISO sha256 108b8940f2dd2fb307237b74da3f27e293714c3a1147f41728fad9f6a334640c (10,988,158,976 bytes), pinned in the script; on Copland. Typed once at the first boot (one prompt opens all three volumes). BKO-CENTOS-KEXEC is the script's last line, before the installer runs; the installer writes kexec_result to the drive's install-<time>/RESULT. That run was driven by hand: the driver's --kexec and wait-install steps haven't run on a machine yet. --keep-screen-on with both of g3's connectors, as that run had. est., from that run: install 10 + 10 + R 5+7 + B 15 (2R+3).",
    "mode": "cycle",
    "halves": [
     "I",
@@ -1230,7 +1298,7 @@
     "selinux"
    ],
    "est_min": 75,
-   "notes": "Rehearsed (QEMU PASS 2026-12-12), never on hardware. Typed once at the first boot. est. default.",
+   "notes": "Passed on g3 on 2026-12-14: run ultramarine-45-20261214-183514 on the REST server (231,081 files compared, 0 unexpected, UNLOCK=drive); ultramarine.md, \"The run on g3\". Typed once at the first boot. selinux may report Ultramarine's own two denials (ultramarine-dgpu-detect.service's udevadm settle), there before the backup too. est. default; that run: install 4, R 10 (read-back 1), B 8.",
    "mode": "cycle",
    "halves": [
     "I",
@@ -1337,6 +1405,29 @@
    ],
    "est_min": 30,
    "notes": "Already on the REST server, adopted to bs1-g3 (its own label: no relabel). Record from g3's drive by save-run. Before a second bootstrap on g3 nothing here: no reinstall. tccd: don't reboot before verify. est. default.",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "import": "none"
+  },
+  {
+   "id": "lib-debian14-g3",
+   "os": "Debian 14 forky (testing netinst, weekly 2026-12-14)",
+   "stack": "debian14-bootstrap.sh (debootstrap from the ISO): plain ext4 /boot, ESP, LUKS2 -> XFS /, LUKS2 -> btrfs /home, LUKS2 -> ZFS pool tank, 4G swap, shim+GRUB; family D",
+   "kind": "library",
+   "run": "debian-20261216-020015",
+   "origin_serial": "TTSMA259LX00914",
+   "lane": "g3",
+   "attended": false,
+   "unlock": "drive",
+   "extra_checks": [
+    "zpool",
+    "luks-uuid"
+   ],
+   "est_min": 30,
+   "notes": "os/debian14's BackShot1 on g3 (2026-12-16, docs/design/debian14.md). Already on the REST server, adopted to bs1-g3 (its own label: no relabel). Root's volume is typed at the initramfs on a first boot only; /home and tank open by key files on the root. Needs bko-holt with the debian14 osrel row.",
    "mode": "cycle",
    "halves": [
     "A",
@@ -1513,51 +1604,6 @@
    "first_boot_typed": false
   },
   {
-   "id": "bs-centos",
-   "os": "CentOS Stream 10",
-   "stack": "Anaconda kexec'd from the stick with a kickstart: Standard Partition autopart encrypted, no LVM: 600M ESP, 2G XFS /boot, three LUKS2 partitions (XFS /, XFS /home, swap), shim+GRUB, SELinux enforcing; family S",
-   "kind": "bootstrap",
-   "bootstrap": {
-    "script": "centos-bootstrap.sh",
-    "args": [
-     "--keep-screen-on",
-     "HDMI-A-1,HDMI-A-2",
-     "{SERIAL}",
-     "{INPUT:CentOS-Stream-10-20261207.0-x86_64-dvd1.iso}",
-     "{KEYS}",
-     "{HOST}"
-    ],
-    "inputs": [
-     {
-      "name": "CentOS-Stream-10-20261207.0-x86_64-dvd1.iso",
-      "dirs": [
-       "/bkoscratch/rebuild-inputs/centos10"
-      ]
-     }
-    ],
-    "ok": "BKO-CENTOS-KEXEC",
-    "limit_min": 90
-   },
-   "origin_serial": null,
-   "lane": "g3",
-   "attended": true,
-   "unlock": "drive",
-   "extra_checks": [
-    "luks-uuid",
-    "selinux"
-   ],
-   "est_min": 50,
-   "notes": "Passed on g3 on 2026-12-14: run centos-10-20261214-103720 on the REST server (125,313 files compared, 0 unexpected, UNLOCK=drive); centos.md, \"The run on g3\". ISO sha256 108b8940f2dd2fb307237b74da3f27e293714c3a1147f41728fad9f6a334640c (10,988,158,976 bytes), pinned in the script; on Copland. Typed once at the first boot (one prompt opens all three volumes). BKO-CENTOS-KEXEC is the script's last line, before the installer runs; the install's own result, BKO-CENTOS-INSTALL-OK, is in the drive's install-<time>/RESULT. --keep-screen-on with both of g3's connectors, as that run had. est., from that run: install 10 + 10 + R 5+7 + B 15 (2R+3).",
-   "mode": "cycle",
-   "halves": [
-    "I",
-    "R",
-    "B"
-   ],
-   "first_boot_typed": true,
-   "waiting": "its installer is kexec'd: the stick's rescue system is gone about 3 s after the script's last line, and backshot1's bootstrap step, which polls the stick for the script's exit, and the reboot step after it can't follow the installer's own restart (nor is g3's stick switch set to internal before the kexec); the row runs once they can"
-  },
-  {
    "id": "bs-linuxlite",
    "os": "Linux Lite 8.2",
    "stack": "Calamares replay, LUKS, GRUB cryptodisk; family A",
@@ -1728,30 +1774,44 @@
   {
    "id": "bs-sparky",
    "os": "SparkyLinux 8.4 Xfce",
-   "stack": "Calamares replay, LUKS1 ext4, GRUB cryptodisk; family A",
+   "stack": "Calamares replay: 300M ESP at /boot/efi, LUKS1 ext4 / with /boot inside, GRUB cryptodisk, initramfs-tools with a key file in the image; family A",
    "kind": "bootstrap",
    "bootstrap": {
     "script": "sparky-bootstrap.sh",
-    "args": [],
-    "inputs": [],
-    "ok": "",
+    "args": [
+     "{SERIAL}",
+     "{INPUT:sparkylinux-8.4-x86_64-xfce.iso}",
+     "{KEYS}",
+     "{HOST}"
+    ],
+    "inputs": [
+     {
+      "name": "sparkylinux-8.4-x86_64-xfce.iso",
+      "dirs": [
+       "/bkoscratch/rebuild-inputs/sparky-8.4"
+      ]
+     }
+    ],
+    "ok": "BKO-SPARKY-INSTALL-OK",
     "limit_min": 90
    },
    "origin_serial": null,
    "lane": "g3",
    "attended": true,
    "unlock": "attended",
-   "extra_checks": [],
-   "est_min": 0,
-   "notes": "",
-   "mode": "cycle",
+   "extra_checks": [
+    "luks-uuid"
+   ],
+   "est_min": 31,
+   "notes": "Passed on the A100 (S7XMNF0Y787118) on 2026-12-14: run sparky-8.4-20261214-110145 on the REST server (187,458 files compared, 0 unexpected); sparky.md, \"Real run\". Never on g3. The ISO is on Chopin and Cinqcent. Typed at every boot (GRUB), the install's first boot included. No B. At the merge the row goes up after bs-peppermint (a lane's attended rows run first). est., from that run: install 5 + 10 + R 8+8 (backup 4, restore 2, verify 2); typing waits not counted.",
+   "mode": "steps",
    "halves": [
     "I",
-    "R",
-    "B"
+    "R"
    ],
-   "first_boot_typed": false,
-   "waiting": "its OS branch os/sparky isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
+   "first_boot_typed": true,
+   "prompts": 1,
+   "waiting": "its OS branch os/sparky isn't merged into main: bko-holt (and BackShot1) support for it lives there; its gate's tests passed (2026-12-14), and the main machine drops this field at the merge"
   },
   {
    "id": "bs-xubuntu",
@@ -1836,34 +1896,6 @@
    ],
    "first_boot_typed": false,
    "waiting": "bko-holt on main doesn't support RHEL, the bootstrap was never rehearsed, and its DVD ISO needs the user's Red Hat download"
-  },
-  {
-   "id": "bs-steamos",
-   "os": "SteamOS 3",
-   "stack": "Valve's image, two A/B slots",
-   "kind": "bootstrap",
-   "bootstrap": {
-    "script": "steamos-bootstrap.sh",
-    "args": [],
-    "inputs": [],
-    "ok": "",
-    "limit_min": 90
-   },
-   "origin_serial": null,
-   "lane": "a100",
-   "attended": true,
-   "unlock": "none",
-   "extra_checks": [],
-   "est_min": 0,
-   "notes": "",
-   "mode": "cycle",
-   "halves": [
-    "I",
-    "R",
-    "B"
-   ],
-   "first_boot_typed": false,
-   "waiting": "its first boot (the OOBE) and the update step need a person at the screen beyond a passphrase (steamos-bootstrap.sh; steamos.md S10 waits for the user)"
   },
   {
    "id": "bs-freebsd",

@@ -719,7 +719,7 @@ class SpecJson(unittest.TestCase):
 
     def test_entries_and_kinds(self):
         names = self.sf.names()
-        self.assertEqual(len(names), 112)   # 107 (tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo, deepin25), and A6's five arm64 sources
+        self.assertEqual(len(names), 114)   # 109 (tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo, deepin25, ultramarine45, steamos3), and A6's five arm64 sources
         text = rd(os.path.join(WT, "testvm", "holttest1d", "ht1.sh"))
         m = re.search(r'case \$G in\n(.*?)\nesac', text, re.S)
         bsd = re.search(r"^\s*(\S+)\)\s*\n\s*exec .*ht1-bsd\.sh", m.group(1), re.M).group(1).split("|")
@@ -2185,6 +2185,41 @@ vm_boot() {
     def test_up_at_once(self):
         rc, err, calls, _ = self.run_fn(["up"])
         self.assertEqual((rc, len(calls), err), (0, 1, ""))
+
+
+@unittest.skipUnless(modern_bash(), "needs bash 4 or newer with timeout and realpath (the test hosts')")
+class BuildHoltStdin(unittest.TestCase):
+    """2026-12-15, the first bko-rescue round: `ssh HOST bash -s <<EOS` ran build-holt.sh for
+    the seven and then img-refresh-rescue.sh, and the latter never ran (the ssh exit 0): a build's
+    guest ssh (vm_ssh, no -n) read the rest of the script off bash's stdin.  build-holt.sh reads
+    none: here a cargo that reads its stdin stands for every command under it."""
+
+    BUILD_HOLT = os.path.join(WT, "testvm", "holttest1d", "build-holt.sh")
+
+    def test_a_script_on_stdin_goes_on_after_it(self):
+        d = tempfile.mkdtemp(prefix="t2-bh-stdin-")
+        self.addCleanup(shutil.rmtree, d, True)
+        seen = os.path.join(d, "stdin-seen")
+        cargo = os.path.join(d, "bin", "cargo")
+        os.makedirs(os.path.dirname(cargo))
+        wr(cargo, f'#!/bin/sh\ncat >"{seen}"\necho "no build here" >&2\nexit 1\n')
+        os.chmod(cargo, 0o755)
+        tmp = os.path.join(d, "tmp")
+        os.makedirs(tmp)
+        for crate in ("holt", "rescue"):
+            with self.subTest(crate=crate):
+                e = {k: v for k, v in os.environ.items() if k not in ("T2_HOST_ROOT", "HOLT_CRATE", "HOLT_INFO")}
+                e.update(CARGO=cargo, TMPDIR=tmp, HOLT_CRATE=crate,
+                         HOLT_SRC=os.path.join(WT, "holt") if crate == "holt" else WT,
+                         HOLT_OUT=os.path.join(d, crate, "out"), HOLT_LOGS=os.path.join(d, crate, "logs"))
+                script = f'"{self.BUILD_HOLT}" linux; echo "build rc=$?"\necho "the line after"\n'
+                p = subprocess.run([modern_bash(), "-s"], input=script, capture_output=True, text=True,
+                                   env=e, timeout=120)
+                self.assertIn("build rc=1", p.stdout, p.stdout + p.stderr)
+                self.assertTrue(os.path.exists(seen), p.stdout + p.stderr)   # (the fake cargo ran)
+                self.assertEqual(rd(seen), "")
+                self.assertIn("the line after", p.stdout, p.stdout + p.stderr)
+                os.unlink(seen)
 
 
 class Ht1BootState(unittest.TestCase):

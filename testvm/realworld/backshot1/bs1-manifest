@@ -1575,6 +1575,20 @@ STEAMOS_EXPECTED = ["etc/steamos-atomupd", "etc/steamos-atomupd/remote-info.conf
                     "var/mnt/var/lib/systemd/random-seed", "var/mnt/var/lib/systemd/timesync/clock",
                     "var/mnt/var/lib/systemd/timers/*", "var/mnt/var/lib/NetworkManager/*",
                     "var/mnt/var/lib/bluetooth/*", "var/mnt/var/lib/sddm/*", "var/mnt/var/lib/iwd/*"]
+# steam.sh makes these two links of the user's home again at every start of
+# the Steam client (rm -f, ln -s), so Game Mode does at every boot: a new
+# mtime is right for them, and nothing else (steam_link_remade).
+STEAMOS_STEAM_LINK = re.compile(r"home/[^/]+/\.steam(?:path|pid)")
+# /usr/bin/steamos-wifi-set-backend (and steamos-polkit-helpers/
+# steamos-wifi-set-backend-privileged) writes NetworkManager's Wi-Fi backend
+# drop-in again at every boot with a Wi-Fi device, so the baseline's mtime is
+# the source's last boot and the after one is the restored system's (x13,
+# steamos-3.9.8-20261215-064141: 9 s into its first boot; the QEMU rehearsal
+# has no Wi-Fi device).  Only the booted slot's upper copy: its twin under
+# upper/previous/ and the other slot's stayed as they were, and the rootfs's
+# /etc is strict.  A new mtime alone, the bytes, owner, mode, size and flags
+# the same (steamos_boot_written).
+STEAMOS_WIFI_BACKEND = STEAMOS_UPPER + "NetworkManager/conf.d/99-valve-wifi-backend.conf"
 # Added by the restore: load's log, in home's offload (as var/log/bko-holt).
 STEAMOS_ADDED = ["home/.steamos/offload/var/log/bko-holt", "home/.steamos/offload/var/log/bko-holt/*"]
 # Each slot's /etc upper root and its overlay's lower (the slot's rootfs's
@@ -2251,6 +2265,27 @@ FREEBSD_REMADE = ["etc/zfs/exports"]
 FREEBSD_EXPECTED = ["entropy", "boot/entropy", "var/db/entropy/*", "var/run/*", "var/db/dhclient.leases.*", "root/.sh_history",
                     "home/*/.sh_history", "var/db/mounttab", "boot/zfs/zpool.cache", "var/db/ntpd.drift",
                     "var/db/pkg/local.sqlite-shm", ".sujournal", "*/.sujournal"]
+# The boot-pool layout (15.x's ZFSBOOT_BOOT_POOL, BackShot1's zfs-bootpool-geli,
+# family F): /boot is a link into the boot pool's boot/, mounted at
+# /bootpool, so the kernel is at bootpool/boot/kernel/kernel and a boot's
+# own files in /boot are matched there.  And bko-holt load writes the GELI
+# provider's metadata backup /boot/PROV.eli again for the new provider
+# (docs/design/geli.md load step 5, keyed_by: both), so its bytes differ
+# after every restore (seen at F11's first round, 2026-12-15:
+# bootpool/boot/nda0p4.eli).
+FREEBSD_BOOTPOOL = "bootpool/"
+FREEBSD_BOOTPOOL_EXPECTED = [FREEBSD_BOOTPOOL + p for p in FREEBSD_EXPECTED if p.startswith("boot/")] + [FREEBSD_BOOTPOOL + "boot/*.eli"]
+
+
+def freebsd_lists(old):
+    """A baseline's FreeBSD lists, (EXPECTED, REMADE): none unless it has
+    FreeBSD's kernel at boot/kernel/kernel, or at bootpool/boot/kernel/kernel
+    (the boot-pool layout, which takes FREEBSD_BOOTPOOL_EXPECTED too)."""
+    if FREEBSD_SOURCE in old:
+        return FREEBSD_EXPECTED, FREEBSD_REMADE
+    if FREEBSD_BOOTPOOL + FREEBSD_SOURCE in old:
+        return FREEBSD_EXPECTED + FREEBSD_BOOTPOOL_EXPECTED, FREEBSD_REMADE
+    return [], []
 
 # A store system's lists, by what compare() finds in the baseline.
 STORE_EXPECTED = {"nixos": NIXOS_EXPECTED, "guix": GUIX_EXPECTED}
@@ -2640,6 +2675,21 @@ def linked(row):
     return len(row) > 8 and row[7] != "-"
 
 
+def steam_link_remade(rel, a, b):
+    """Whether REL is ~/.steampath or ~/.steampid, a symlink in both, with
+    the same target, owner and mode: only its mtime may differ."""
+    return (STEAMOS_STEAM_LINK.fullmatch(rel) is not None and stat.S_ISLNK(int(a[0], 8)) and stat.S_ISLNK(int(b[0], 8))
+            and a[:4] + a[5:6] == b[:4] + b[5:6] and links_same(a, b))
+
+
+def steamos_boot_written(rel, a, b):
+    """Whether REL is the booted slot's Wi-Fi backend drop-in in its /etc
+    upper, a regular file in both, with the same bytes, size, owner, mode and
+    flags: only its mtime may differ."""
+    return (rel == STEAMOS_WIFI_BACKEND and stat.S_ISREG(int(a[0], 8)) and stat.S_ISREG(int(b[0], 8))
+            and a[:4] + a[5:6] == b[:4] + b[5:6] and len(a) > 8 and len(b) > 8 and a[7:9] == b[7:9])
+
+
 def same(rel, a, b, store, ostree=None, abroot=None, remade_also=(), steamos=False, puppy=(), deepin=None):
     # A directory's size only says how big it has ever been, and its mtime
     # moves whenever something inside it does.
@@ -2651,6 +2701,8 @@ def same(rel, a, b, store, ostree=None, abroot=None, remade_also=(), steamos=Fal
     if not (steamos and steamos_strict(rel)) and any(fnmatch.fnmatch(logical(rel, ostree, abroot, steamos, puppy, deepin), pat) for pat in remade):
         # Written again by the running system, so its flags are its kernel's.
         return a[:4] + a[5:6] == b[:4] + b[5:6] and links_same(a, b, flags=False)
+    if steamos and (steam_link_remade(rel, a, b) or steamos_boot_written(rel, a, b)):
+        return True
     return a[:6] == b[:6] and links_same(a, b)
 
 
@@ -3047,7 +3099,7 @@ def compare(old_path, new_path, reformatted=False):
         print(f"TrueNAS: written again from the middleware's database at every boot, so with new mtimes, but the same otherwise: "
               f"{' '.join(tn_remade)}; other bytes expected: {' '.join(tn_changed)} (the database compared by its rows, "
               f"bs1-verify), and the running system's {' '.join(tn_expected)}")
-    bsd, bsd_remade = (FREEBSD_EXPECTED, FREEBSD_REMADE) if FREEBSD_SOURCE in old else ([], [])
+    bsd, bsd_remade = freebsd_lists(old)
     if bsd:
         print(f"FreeBSD: changed, made or gone at a boot: {' '.join(bsd)}; with a new mtime alone: {' '.join(bsd_remade)}")
     pup = puppy_uppers(old)

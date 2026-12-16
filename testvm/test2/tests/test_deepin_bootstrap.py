@@ -24,6 +24,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
+
 if os.geteuid() == 0:
     # A run past the root check erases a disk.
     raise unittest.SkipTest("deepin-bootstrap.sh's tests don't run as root")
@@ -32,6 +35,9 @@ TESTVM = Path(__file__).resolve().parents[2]
 SCRIPT = TESTVM / "realworld" / "deepin-bootstrap.sh"
 QEMU = TESTVM / "realworld" / "deepin-bootstrap-qemu.sh"
 BASH = shutil.which("bash")
+# The hooks' ERR trap (BASH_ENV, set -E: BKO-ERR) fires in bash 4.4 and newer
+# (deepin's 5), not in the Mac's 3.2.
+BASH44 = shtools.bash(4, 4)
 TEXT = SCRIPT.read_text()
 QTEXT = QEMU.read_text()
 ISO = "/mnt/bs1-backup/backshot1/deepin/deepin-desktop-community-25.3.0-amd64.iso"
@@ -305,8 +311,11 @@ class Settings(Base):
             self.assertIn("export BASH_ENV=/run/bko-hook-env\n", body)
             body = (body.replace("/usr/share/deepin-installer/tools", str(tools))
                     .replace("/var/log/deepin-installer", f"{d}/log").replace("/run/bko-hook-env", f"{d}/hook-env"))
-            r = subprocess.run([BASH, "-c", body], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                               stdin=subprocess.DEVNULL, timeout=60)
+            # The jobs' bash is PATH's: the newest here, as deepin's is 5.
+            (Path(d) / "bin").mkdir()
+            (Path(d) / "bin" / "bash").symlink_to(BASH44 or BASH)
+            r = subprocess.run([BASH44 or BASH, "-c", body], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                               stdin=subprocess.DEVNULL, timeout=60, env={**os.environ, "PATH": f"{d}/bin:{os.environ['PATH']}"})
             return r.returncode, r.stdout.splitlines()
 
     def test_a_job_that_reads_stdin_skips_none(self):
@@ -323,6 +332,7 @@ class Settings(Base):
         self.assertNotIn("BKO-HOOKS-OK", out)
         self.assertTrue(out[-1].startswith("BKO-HOOK-FAILED "), out)
 
+    @unittest.skipUnless(BASH44, "the ERR trap through BASH_ENV needs bash 4.4 or newer (on a Mac, Homebrew's bash)")
     def test_a_failed_job_says_where(self):
         rc, out = self.run_hooks({"before_chroot/01_a.job": 'secret=hunter2\nf() {\n    local x=1\n    test "$secret" = "$x"\n'
                                                             '    echo not reached\n}\nf\n'})
@@ -333,6 +343,7 @@ class Settings(Base):
         self.assertNotIn("hunter2", "\n".join(out))
         self.assertNotIn("not reached", out)
 
+    @unittest.skipUnless(BASH44, "the ERR trap through BASH_ENV needs bash 4.4 or newer (on a Mac, Homebrew's bash)")
     def test_the_error_trap_leaves_the_rest_alone(self):
         # What the job handles itself, and the scripts it starts.
         rc, out = self.run_hooks({"before_chroot/01_a.job": "false || true\nif false; then :; fi\nx=$(bash -c 'false; echo out' 2>&1)\n"

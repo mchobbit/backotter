@@ -51,6 +51,12 @@ relink nor `vm-store relink-caches` links them there again (reported "skipped");
 to bring one back, take it out of `cache_skip`, then `vm-store relink-caches G
 --hosts choubox` (once its row is enabled).
 
+Since 2026-12-16 (the user's choice) Cage, Copland and Czerny don't link
+qubes43, truenas25, truenas25-mirror or pearos2611 either (`cache_skip`):
+together about 50 GiB a host on their only disk, and each ran 0-3 times a
+month there; Chopin, Cinqcent and Clementi keep them, and t2 places their
+cells there. The same steps bring one back (`--hosts cage` and so on).
+
 Bigfoot, the user's ARM64 machine, is the one arm64 host (since 2026-11-14,
 docs/design/arm64.md): it runs only arm64 guests, in a systemd slice.
 Every script takes the hosts from one table, `testvm/hosts.json`. This page

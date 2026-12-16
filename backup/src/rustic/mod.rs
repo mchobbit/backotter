@@ -25,12 +25,12 @@ pub mod redact;
 
 pub use argv::{AddFile, Backup, Cache, Glob, ReadData, TagChange, UNCHECKED};
 pub use exec::End;
-pub use parse::{Findings, RepoConfig, Snapshot};
+pub use parse::{Findings, PackFinding, PackTrouble, RepoConfig, Snapshot};
 
 use exec::{Call, Ran};
 use redact::Redactor;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 /// The empty profile's name in the run's private directory (as bko-holt
@@ -127,9 +127,13 @@ impl Repo {
         }
     }
 
+    /// `RUSTIC_REPOSITORY`'s value.  A directory goes as `local:PATH`:
+    /// rustic takes what comes before a location's first ':' as its
+    /// backend, so a path with a ':' in it (a drive label's) would
+    /// otherwise name no backend.
     fn value(&self) -> String {
         match self {
-            Repo::Local(p) => p.to_string_lossy().into_owned(),
+            Repo::Local(p) => format!("local:{}", p.to_string_lossy()),
             Repo::Rest(u) => u.clone(),
             Repo::RestLogin(s) => s.0.clone(),
         }
@@ -181,10 +185,13 @@ impl Failed {
         }
     }
 
-    /// Whether rustic-bko was interrupted (strict exit's 130, or killed
-    /// by SIGINT or SIGTERM).
+    /// Whether rustic-bko was interrupted (strict exit's 130, killed by
+    /// SIGINT or SIGTERM, or stopped by the stop flag).
     pub fn interrupted(&self) -> bool {
-        matches!(self.end, Some(End::Exit(130) | End::Signal(2 | 15)))
+        matches!(
+            self.end,
+            Some(End::Exit(130) | End::Signal(2 | 15) | End::Stopped)
+        )
     }
 }
 
@@ -196,8 +203,10 @@ pub struct Saved {
     /// read were left out (Run step 9: listed, the run partial).
     pub partial: bool,
     /// Its `[WARN]` lines: what it couldn't read (bko-stick-backup's
-    /// `unreadable_list` reads these).
+    /// `unreadable_list` reads these), the first `parse::MAX_LISTED`.
     pub warnings: Vec<String>,
+    /// `[WARN]` lines counted but not listed.
+    pub warnings_left_out: usize,
 }
 
 /// A check's result.
@@ -241,8 +250,9 @@ pub struct Rustic {
     exe: PathBuf,
     globals: argv::Globals,
     repo: Repo,
-    redactor: Arc<Redactor>,
+    redactor: Redactor,
     log: Option<std::fs::File>,
+    stop: Option<&'static AtomicBool>,
 }
 
 impl std::fmt::Debug for Rustic {
@@ -295,8 +305,9 @@ impl Rustic {
             exe,
             globals,
             repo,
-            redactor: Arc::new(red),
+            redactor: red,
             log: None,
+            stop: None,
         })
     }
 
@@ -304,6 +315,15 @@ impl Rustic {
     /// from now on.
     pub fn log_to(&mut self, log: std::fs::File) {
         self.log = Some(log);
+    }
+
+    /// Every call from now on is stopped (SIGTERM, then SIGKILL after
+    /// `exec::GRACE`), or not started, once FLAG is set: bko-backup's
+    /// SIGTERM, SIGINT and SIGHUP handlers set it (Run step 0), so the
+    /// exit path finds rustic-bko gone before it unmounts the tree.  The
+    /// call then fails `interrupted`.
+    pub fn stop_on(&mut self, flag: &'static AtomicBool) {
+        self.stop = Some(flag);
     }
 
     pub fn repo(&self) -> &Repo {
@@ -351,6 +371,19 @@ impl Rustic {
         max: u64,
         timeout: Option<Duration>,
     ) -> Result<Ran, Failed> {
+        self.run_with(what, args, bare, max, timeout, &mut |_| {})
+    }
+
+    /// `run`, each filtered standard error line also given to EACH.
+    fn run_with(
+        &self,
+        what: &str,
+        args: Result<Vec<String>, String>,
+        bare: bool,
+        max: u64,
+        timeout: Option<Duration>,
+        each: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<Ran, Failed> {
         let args = args.map_err(|e| Failed::refused(what, e))?;
         let argv = if bare {
             args
@@ -358,15 +391,19 @@ impl Rustic {
             self.argv(&args).map_err(|e| Failed::refused(what, e))?
         };
         let mut env = self.env(!bare);
-        let ran = exec::run(&Call {
-            exe: &self.exe,
-            argv: &argv,
-            env: &env,
-            stdout_max: max,
-            timeout,
-            redactor: &self.redactor,
-            log: self.log.as_ref(),
-        });
+        let ran = exec::run(
+            &Call {
+                exe: &self.exe,
+                argv: &argv,
+                env: &env,
+                stdout_max: max,
+                timeout,
+                redactor: &self.redactor,
+                stop: self.stop,
+                log: self.log.as_ref(),
+            },
+            each,
+        );
         for (_, v) in &mut env {
             bko_holt::recovery::zeroize_string(v);
         }
@@ -515,7 +552,17 @@ impl Rustic {
     ///
     /// Nothing saved, or no snapshot document to say what was.
     pub fn backup(&self, b: &Backup) -> Result<Saved, Failed> {
-        let ran = self.run("backup", b.args(), false, 4 * MIB, None)?;
+        let mut warnings = Vec::new();
+        let mut warnings_left_out = 0;
+        let ran = self.run_with("backup", b.args(), false, 4 * MIB, None, &mut |l| {
+            if let Some(w) = l.strip_prefix("[WARN] ") {
+                if warnings.len() < parse::MAX_LISTED {
+                    warnings.push(w.to_string());
+                } else {
+                    warnings_left_out += 1;
+                }
+            }
+        })?;
         let partial = match ran.end {
             End::Exit(0) => false,
             End::Exit(3) => true,
@@ -529,41 +576,46 @@ impl Rustic {
                 said: e,
                 ..Failed::of("backup", &ran)
             })?;
-        let warnings = ran
-            .stderr
-            .iter()
-            .filter_map(|l| l.strip_prefix("[WARN] ").map(str::to_string))
-            .collect();
         Ok(Saved {
             snapshot,
             partial,
             warnings,
+            warnings_left_out,
         })
     }
 
     /// `check`: IDS (none: every snapshot), reading READ.  A check that
-    /// found something is `passed: false`, not an error.
+    /// found something is `passed: false`, not an error.  Its findings
+    /// are read from every line of its standard error, however many.
     ///
     /// # Errors
     ///
-    /// It couldn't check (the repository didn't open, it was stopped).
+    /// It couldn't check (the repository didn't open, the backend failed
+    /// before the check could end, it was stopped): any end but exit 0,
+    /// or exit 1 with rustic's "check found errors!".
     pub fn check(&self, ids: &[String], read: ReadData) -> Result<Checked, Failed> {
-        let ran = self.run("check", argv::check(ids, read), false, 4 * MIB, None)?;
-        let findings = parse::findings(&ran.stderr);
+        let mut findings = Findings::default();
+        let mut found_errors = false;
+        let ran = self.run_with(
+            "check",
+            argv::check(ids, read),
+            false,
+            4 * MIB,
+            None,
+            &mut |l| {
+                findings.add(l);
+                found_errors |= l.contains("check found errors!");
+            },
+        )?;
         match ran.end {
             End::Exit(0) => Ok(Checked {
                 passed: findings.errors.is_empty(),
                 findings,
             }),
-            End::Exit(1)
-                if ran.stderr.iter().any(|l| l.contains("check found errors!"))
-                    || !findings.errors.is_empty() =>
-            {
-                Ok(Checked {
-                    passed: false,
-                    findings,
-                })
-            }
+            End::Exit(1) if found_errors => Ok(Checked {
+                passed: false,
+                findings,
+            }),
             _ => Err(Failed::of("check", &ran)),
         }
     }
@@ -724,7 +776,11 @@ mod tests {
         let t = bko_holt::testutil::TempDir::new("bkob-rustic");
         let r = driver(&t, Repo::local("/mnt/t/repo").unwrap());
         let env = r.env(true);
-        assert!(env.contains(&("RUSTIC_REPOSITORY".into(), "/mnt/t/repo".into())));
+        assert!(env.contains(&("RUSTIC_REPOSITORY".into(), "local:/mnt/t/repo".into())));
+        // A ':' in the path (a drive label's): still the local backend.
+        let colon = Repo::local("/run/media/m/Backup:2/repo").unwrap();
+        assert_eq!(colon.value(), "local:/run/media/m/Backup:2/repo");
+        assert_eq!(colon.shown(), "/run/media/m/Backup:2/repo");
         assert!(env.contains(&("RUSTIC_STRICT_EXIT".into(), "true".into())));
         assert!(env.contains(&("LC_ALL".into(), "C".into())));
         assert!(!r.env(false).iter().any(|(k, _)| k.starts_with("RUSTIC_")));
@@ -765,6 +821,10 @@ mod tests {
         assert!(Repo::rest_login(&dir.join("none")).is_err());
         crate::state::write_file(&dir, "bad", b"/mnt/repo\n").unwrap();
         assert!(Repo::rest_login(&dir.join("bad")).is_err());
+        // A raw '/' in the password: refused, never quoted.
+        crate::state::write_file(&dir, "raw", b"rest:http://u:pa/ss@nas/m\n").unwrap();
+        let e = Repo::rest_login(&dir.join("raw")).unwrap_err();
+        assert!(!e.contains("pa/ss"), "{e}");
     }
 
     #[test]

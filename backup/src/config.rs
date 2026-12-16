@@ -478,7 +478,16 @@ pub fn rest_url_ok(url: &str, password_ok: bool) -> Result<(), String> {
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("a space or control character in it".into());
     }
+    // A URL parser ends the authority at the first '/', '?', '#' or '\'
+    // (the url crate's, rustic-bko's): a password holding one raw would
+    // be read as a host, and quoted whole in rustic-bko's error.
+    if url.contains(['?', '#', '\\']) {
+        return Err("a '?', '#' or '\\' in it (percent-encode it in a password)".into());
+    }
     let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if path.contains('@') {
+        return Err("an '@' after the host (a '/' in a password goes percent-encoded)".into());
+    }
     let host = match authority.rsplit_once('@') {
         Some((user, host)) => {
             if user.contains(':') && !password_ok {
@@ -489,6 +498,12 @@ pub fn rest_url_ok(url: &str, password_ok: bool) -> Result<(), String> {
             if user.is_empty() || user.starts_with(':') {
                 return Err("an empty user name".into());
             }
+            if !userinfo_ok(user) {
+                return Err(
+                    "a login with a character RFC 3986 doesn't allow raw (percent-encode it)"
+                        .into(),
+                );
+            }
             host
         }
         None => authority,
@@ -496,10 +511,48 @@ pub fn rest_url_ok(url: &str, password_ok: bool) -> Result<(), String> {
     if host.is_empty() || host.starts_with(':') {
         return Err("no host".into());
     }
+    let port = if let Some(v6) = host.strip_prefix('[') {
+        match v6.split_once(']') {
+            Some((_, "")) => None,
+            Some((_, p)) => Some(p.strip_prefix(':').ok_or("not HOST[:PORT]")?),
+            None => return Err("an IPv6 host without its ']'".into()),
+        }
+    } else {
+        host.split_once(':').map(|(_, p)| p)
+    };
+    if port.is_some_and(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return Err("a port that isn't a number".into());
+    }
     if path.trim_matches('/').is_empty() {
         return Err("no path: the URL names the machine's own repository".into());
     }
     Ok(())
+}
+
+/// Whether a URL's userinfo (`USER[:PASSWORD]`) holds only what RFC 3986
+/// allows there raw: unreserved characters, sub-delims, ':' and
+/// well-formed `%XX`.
+fn userinfo_ok(userinfo: &str) -> bool {
+    let b = userinfo.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' => {
+                if !b
+                    .get(i + 1..i + 3)
+                    .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))
+                {
+                    return false;
+                }
+                i += 3;
+            }
+            c if c.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:".contains(&c) => {
+                i += 1;
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn left_out(v: &Value, at: &str) -> Result<LeftOut, String> {
@@ -899,8 +952,21 @@ pub(crate) mod tests {
             "rest:https:///r",
             "rest:https://h/ r",
             "rest:https://:p@h/r",
+            // A password's raw '/', '?', '#' or '@' (the URL would name
+            // another host, and the password would show).
+            "rest:http://u:pa/ss@nas/m",
+            "rest:http://u:pa?ss@nas/m",
+            "rest:http://u:pa#ss@nas/m",
+            "rest:http://u:a@b@nas/r",
+            "rest:http://u:p%4@nas/r",
+            "rest:http://h:80x/r",
+            "rest:http://h:/r",
+            "rest:http://[::1/r",
+            "rest:http://[::1]x/r",
         ] {
-            assert!(rest_url_ok(bad, true).is_err(), "{bad}");
+            let e = rest_url_ok(bad, true).unwrap_err();
+            assert!(!e.contains("u:") && !e.contains("nas"), "{e}");
         }
+        assert!(rest_url_ok("rest:http://u:p%2Fs%3fs!$&'()*+,;=~@nas:8000/m", true).is_ok());
     }
 }

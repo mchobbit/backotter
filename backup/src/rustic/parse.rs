@@ -193,48 +193,177 @@ pub fn pack_ids(out: &str) -> Vec<String> {
         .collect()
 }
 
+/// How many `[ERROR]` or `[WARN]` lines a call's result lists (each
+/// list), beyond which they are only counted (all are in the log).
+pub const MAX_LISTED: usize = 100_000;
+
+/// What a check finding says about a pack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackTrouble {
+    /// Its bytes fail their hash, MAC or length, or the backend's file
+    /// isn't the size the index gives: damaged data (`error checking
+    /// pack`, `Hash mismatch`, `size computed by index`).
+    Corrupt,
+    /// It couldn't be read (`error reading pack`, `Error reading file
+    /// Type: Pack`): a backend or transport failure as well as damage;
+    /// the finding's line says which kind of error it was.
+    Unreadable,
+    /// The index names it and the backend hasn't it (`... is referenced
+    /// by the index ... but not present!`).
+    Missing,
+    /// The pack read intact but the index's entry for it is wrong
+    /// (header, blob type or offset): `repair index` mends it.
+    IndexOnly,
+    /// The local cache's copy differs from the backend's, or couldn't be
+    /// read: the repository's copy may be fine.
+    Cache,
+    /// No damage: a pack the index doesn't name (a stopped backup's
+    /// leftover; `not referenced in index`), a pack with no time set, a
+    /// hot data pack, or a finding of a form not known here.
+    Other,
+}
+
+impl PackTrouble {
+    /// Whether the pack's data in the repository is lost or damaged.
+    pub fn is_damage(self) -> bool {
+        matches!(self, PackTrouble::Corrupt | PackTrouble::Missing)
+    }
+}
+
+/// A check finding that names a pack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackFinding {
+    /// As written: often the first 8 hex digits (`list_packs` gives the
+    /// whole ID).
+    pub id: String,
+    pub kind: PackTrouble,
+    /// The finding (its first line, `[ERROR] ` or `[WARN] ` taken off).
+    pub line: String,
+}
+
 /// What `check` found, from its standard error (each line already
-/// filtered): its `[ERROR]` and `[WARN]` lines, and the packs they name.
+/// filtered), read a line at a time (`add`), so a long run of per-file
+/// findings can't push the pack findings out.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Findings {
+    /// Its `[ERROR]` lines, the first `MAX_LISTED`.
     pub errors: Vec<String>,
+    /// Its `[WARN]` lines, the first `MAX_LISTED`.
     pub warnings: Vec<String>,
-    /// The packs a finding names (as written: often the first 8 hex
-    /// digits), each once, in order: a pack that failed its read or its
-    /// hash, or the index names and the backend hasn't.
-    pub packs: Vec<String>,
+    /// `[ERROR]` and `[WARN]` lines counted but not listed.
+    pub left_out: usize,
+    /// Every finding that names a pack, once for each pack and kind, in
+    /// order.
+    pub packs: Vec<PackFinding>,
     /// Blobs a snapshot needs that the index hasn't (`... is missing in
     /// index`): after a pack is taken out of the index, the snapshots
     /// that used it.
     pub missing_blobs: usize,
 }
 
+impl Findings {
+    /// Reads one line of `check`'s standard error.
+    pub fn add(&mut self, line: &str) {
+        let (is_err, rest) = if let Some(r) = line.strip_prefix("[ERROR] ") {
+            (true, r)
+        } else if let Some(r) = line.strip_prefix("[WARN] ") {
+            (false, r)
+        } else {
+            return;
+        };
+        let list = if is_err {
+            &mut self.errors
+        } else {
+            &mut self.warnings
+        };
+        if list.len() < MAX_LISTED {
+            list.push(rest.to_string());
+        } else {
+            self.left_out += 1;
+        }
+        if rest.contains("is missing in index") {
+            self.missing_blobs += 1;
+        }
+        if let Some(id) = named_pack(rest) {
+            let kind = pack_trouble(rest);
+            if !self.packs.iter().any(|p| p.id == id && p.kind == kind) {
+                self.packs.push(PackFinding {
+                    id,
+                    kind,
+                    line: rest.to_string(),
+                });
+            }
+        }
+    }
+
+    /// The packs whose data is lost or damaged (`PackTrouble::is_damage`),
+    /// each once, in order.
+    pub fn damaged(&self) -> Vec<&str> {
+        let mut ids: Vec<&str> = Vec::new();
+        for p in self.packs.iter().filter(|p| p.kind.is_damage()) {
+            if !ids.contains(&p.id.as_str()) {
+                ids.push(&p.id);
+            }
+        }
+        ids
+    }
+
+    /// The findings of packs that couldn't be read.
+    pub fn unreadable(&self) -> impl Iterator<Item = &PackFinding> {
+        self.packs
+            .iter()
+            .filter(|p| p.kind == PackTrouble::Unreadable)
+    }
+}
+
 /// `check`'s findings in its standard error LINES.
 pub fn findings(lines: &[String]) -> Findings {
     let mut f = Findings::default();
     for l in lines {
-        let (is_err, rest) = if let Some(r) = l.strip_prefix("[ERROR] ") {
-            (true, r)
-        } else if let Some(r) = l.strip_prefix("[WARN] ") {
-            (false, r)
-        } else {
-            continue;
-        };
-        if is_err {
-            f.errors.push(rest.to_string());
-        } else {
-            f.warnings.push(rest.to_string());
-        }
-        if rest.contains("is missing in index") {
-            f.missing_blobs += 1;
-        }
-        if let Some(p) = named_pack(rest) {
-            if !f.packs.contains(&p) {
-                f.packs.push(p);
-            }
-        }
+        f.add(l);
     }
     f
+}
+
+/// What a finding (REST, its level taken off) that names a pack says of
+/// it, by `rustic_core`'s `CheckError` texts (commands/check.rs).
+fn pack_trouble(rest: &str) -> PackTrouble {
+    use PackTrouble as T;
+    if rest.contains("Type: Pack, Id: ") {
+        return if rest.starts_with("Cached file ") || rest.starts_with("Error reading cached file ")
+        {
+            T::Cache
+        } else if rest.starts_with("Error reading file ") {
+            T::Unreadable
+        } else if rest.starts_with("cold file for hot file ") {
+            T::Missing
+        } else {
+            T::Other
+        };
+    }
+    if rest.starts_with("error reading pack ") {
+        T::Unreadable
+    } else if rest.starts_with("error checking pack ") {
+        T::Corrupt
+    } else if rest.contains("is referenced by the index") && rest.contains("but not present") {
+        T::Missing
+    } else if rest.contains("not referenced in index") {
+        T::Other
+    } else if rest.contains("Header length in pack file")
+        || rest.contains("Header from pack file does not match the index")
+        || rest.contains("blob type does not match")
+        || rest.contains("offset in index")
+    {
+        T::IndexOnly
+    } else if rest.contains("Hash mismatch")
+        || rest.contains("data size does not match")
+        || rest.contains("size computed by index")
+        || rest.contains("Actual uncompressed length")
+    {
+        T::Corrupt
+    } else {
+        T::Other
+    }
 }
 
 /// The pack a check finding names: `... pack ID ...`, `hot pack ID`, or
@@ -572,9 +701,10 @@ mod tests {
 
     #[test]
     fn check_findings() {
+        use PackTrouble as T;
         // As rustic-bko 0.12.0+backotter.8 wrote them for a pack whose
         // bytes were changed, then for the same pack taken out of the
-        // index.
+        // index; and rustic_core's other pack findings.
         let err = lines(
             "[INFO] using config /run/bko-backup/archiver-profile.toml\n\
              [ERROR] Cached file Type: Pack, Id: 1d5d6697 is not identical to backend!\n\
@@ -586,19 +716,65 @@ mod tests {
              [ERROR] file \"s\" blob 4c47b3e8 is missing in index\n\
              [WARN] pack 0a5a616e not referenced in index. Can be a parallel backup job. To repair: 'rustic repair index'.\n\
              [ERROR] pack 99aa00bb: Hash mismatch. Computed hash: 0123abcd\n\
+             [ERROR] pack 12345678 mark: None is referenced by the index with size 1234 but not present! To repair: 'rustic repair index'.\n\
+             [ERROR] error reading pack 2222aaaa : `rustic_core` experienced an error related to `the backend`.\n\
+             [ERROR] pack 3333bbbb: Header from pack file does not match the index\n\
+             [ERROR] pack 4444cccc: No time is set! Run prune to correct this!\n\
+             [ERROR] pack 99aa00bb: Hash mismatch. Computed hash: 0123abcd\n\
              error: `rustic_core` experienced an error related to `the repository`.\n",
         );
         let f = findings(&err);
-        assert_eq!(f.packs, ["1d5d6697", "0a5a616e", "99aa00bb"]);
-        assert_eq!(f.errors.len(), 5);
+        assert_eq!(
+            f.packs
+                .iter()
+                .map(|p| (p.id.as_str(), p.kind))
+                .collect::<Vec<_>>(),
+            [
+                ("1d5d6697", T::Cache),
+                ("0a5a616e", T::Corrupt),
+                ("0a5a616e", T::Other),
+                ("99aa00bb", T::Corrupt),
+                ("12345678", T::Missing),
+                ("2222aaaa", T::Unreadable),
+                ("3333bbbb", T::IndexOnly),
+                ("4444cccc", T::Other),
+            ]
+        );
+        assert_eq!(f.damaged(), ["0a5a616e", "99aa00bb", "12345678"]);
+        let u: Vec<_> = f.unreadable().collect();
+        assert_eq!(u.len(), 1);
+        assert!(u[0].line.contains("`the backend`"), "{:?}", u[0]);
+        assert_eq!(f.errors.len(), 10);
         assert_eq!(f.warnings.len(), 1);
+        assert_eq!(f.left_out, 0);
         assert_eq!(f.missing_blobs, 2);
+        // A stopped backup's leftover pack, and a cache that differs: no
+        // damage.
+        let benign = findings(&lines(
+            "[WARN] pack 0a5a616e not referenced in index. Can be a parallel backup job. To repair: 'rustic repair index'.\n\
+             [ERROR] Cached file Type: Pack, Id: 1d5d6697 is not identical to backend!\n",
+        ));
+        assert_eq!(benign.packs.len(), 2);
+        assert_eq!(benign.damaged(), Vec::<&str>::new());
         assert_eq!(findings(&lines("[INFO] all good\n")), Findings::default());
         // Not "pack" as a word, or no ID after it.
         let none = findings(&lines(
             "[ERROR] unpack deadbeef failed\n[ERROR] packs 1234abcd\n[ERROR] pack none\n",
         ));
-        assert_eq!(none.packs, Vec::<String>::new());
+        assert_eq!(none.packs, Vec::<PackFinding>::new());
+    }
+
+    #[test]
+    fn findings_listed_up_to_a_limit() {
+        let mut f = Findings::default();
+        f.add("[ERROR] pack 12345678 mark: None is referenced by the index with size 1 but not present!");
+        for _ in 0..MAX_LISTED + 5 {
+            f.add("[ERROR] file \"x\" blob a189d4ee is missing in index");
+        }
+        assert_eq!(f.errors.len(), MAX_LISTED);
+        assert_eq!(f.left_out, 6);
+        assert_eq!(f.missing_blobs, MAX_LISTED + 5);
+        assert_eq!(f.damaged(), ["12345678"]);
     }
 
     #[test]

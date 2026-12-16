@@ -5,7 +5,11 @@
 //! error read line by line through the `Redactor` into the run's log and
 //! kept (the last `KEEP_LINES` lines), a parent-death signal set (Linux:
 //! SIGTERM, should bko-backup die first), and a timeout when one is given
-//! (SIGTERM, then SIGKILL `GRACE` later).
+//! (SIGTERM, then SIGKILL `GRACE` later).  The same stop when the caller's
+//! stop flag is set (bko-backup's own SIGTERM, SIGINT or SIGHUP: its exit
+//! path waits for the child before it unmounts the tree).  Each standard
+//! error line also goes to the caller's `each`, as it comes, so what must
+//! be read from every line is (the lines kept are only the last).
 //!
 //! Spawn from the thread that waits: the parent-death signal is the
 //! spawning thread's.
@@ -14,7 +18,6 @@ use super::redact::Redactor;
 use std::collections::VecDeque;
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -35,6 +38,8 @@ pub enum End {
     TimedOut,
     /// It wrote more than the limit on standard output: it was stopped.
     TooMuch,
+    /// The caller's stop flag was set: it was stopped, or not started.
+    Stopped,
 }
 
 impl std::fmt::Display for End {
@@ -44,6 +49,7 @@ impl std::fmt::Display for End {
             End::Signal(s) => write!(f, "was killed by signal {s}"),
             End::TimedOut => write!(f, "took too long and was stopped"),
             End::TooMuch => write!(f, "wrote more than it may and was stopped"),
+            End::Stopped => write!(f, "was stopped (bko-backup is stopping)"),
         }
     }
 }
@@ -67,7 +73,9 @@ pub struct Call<'a> {
     pub env: &'a [(String, String)],
     pub stdout_max: u64,
     pub timeout: Option<Duration>,
-    pub redactor: &'a Arc<Redactor>,
+    pub redactor: &'a Redactor,
+    /// Set by the caller to stop the call (as a timeout stops it).
+    pub stop: Option<&'a AtomicBool>,
     /// Where each filtered standard error line goes, with the command
     /// line and its end.
     pub log: Option<&'a std::fs::File>,
@@ -151,6 +159,7 @@ fn read_stderr(
     err: impl Read,
     red: &Redactor,
     mut log: Option<std::fs::File>,
+    each: &mut (dyn FnMut(&str) + Send),
 ) -> (Vec<String>, usize) {
     let mut kept = VecDeque::new();
     let mut dropped = 0usize;
@@ -165,6 +174,7 @@ fn read_stderr(
         let text = String::from_utf8_lossy(&raw);
         let line = red.line(text.trim_end_matches(['\n', '\r']));
         log_line(log.as_mut(), &line);
+        each(&line);
         kept.push_back(line);
         if kept.len() > KEEP_LINES {
             kept.pop_front();
@@ -176,12 +186,13 @@ fn read_stderr(
 }
 
 /// Waits for CHILD (PID), stopping it (SIGTERM, then SIGKILL after
-/// `GRACE`) once OVER is set or TIMEOUT has passed: why it was stopped,
-/// if it was, and its status.
+/// `GRACE`) once OVER or STOP is set or TIMEOUT has passed: why it was
+/// stopped, if it was, and its status.
 fn wait(
     child: &mut std::process::Child,
     pid: i32,
     over: &AtomicBool,
+    stop: Option<&AtomicBool>,
     timeout: Option<Duration>,
 ) -> (Option<End>, std::io::Result<std::process::ExitStatus>) {
     let start = Instant::now();
@@ -198,6 +209,8 @@ fn wait(
             None => {
                 let why = if over.load(Ordering::SeqCst) {
                     Some(End::TooMuch)
+                } else if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+                    Some(End::Stopped)
                 } else if timeout.is_some_and(|t| now.duration_since(start) >= t) {
                     Some(End::TimedOut)
                 } else {
@@ -241,12 +254,14 @@ fn command(call: &Call<'_>) -> std::process::Command {
     c
 }
 
-/// Runs CALL to its end.
+/// Runs CALL to its end, each filtered standard error line also given to
+/// EACH as it comes.  When the stop flag is set already, it isn't started
+/// (`End::Stopped`).
 ///
 /// # Errors
 ///
 /// It couldn't be started, or waited for (the reason).
-pub fn run(call: &Call<'_>) -> Result<Ran, String> {
+pub fn run(call: &Call<'_>, each: &mut (dyn FnMut(&str) + Send)) -> Result<Ran, String> {
     let mut log = call.log.and_then(|f| f.try_clone().ok());
     // The command line holds no secret (the driver's argv never does);
     // filtered all the same.
@@ -256,24 +271,38 @@ pub fn run(call: &Call<'_>) -> Result<Ran, String> {
             .redactor
             .line(&format!("$ {} {}", call.exe.display(), call.argv.join(" "))),
     );
+    if call.stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+        log_line(log.as_mut(), &format!("rustic-bko {}", End::Stopped));
+        return Ok(Ran {
+            end: End::Stopped,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            stderr_dropped: 0,
+        });
+    }
     let mut child = command(call)
         .spawn()
         .map_err(|e| format!("{} couldn't be started: {e}", call.exe.display()))?;
     let pid = i32::try_from(child.id()).unwrap_or(0);
-    let over = Arc::new(AtomicBool::new(false));
-    let out_thread = child.stdout.take().map(|o| {
-        let over = Arc::clone(&over);
-        let max = call.stdout_max;
-        std::thread::spawn(move || read_stdout(o, max, &over))
+    let over = AtomicBool::new(false);
+    let out = child.stdout.take();
+    let err = child.stderr.take();
+    let (stopped, status, mut stdout, (stderr, stderr_dropped)) = std::thread::scope(|s| {
+        let out_thread = out.map(|o| {
+            let over = &over;
+            let max = call.stdout_max;
+            s.spawn(move || read_stdout(o, max, over))
+        });
+        let err_thread = err.map(|e| {
+            let red = call.redactor;
+            let log = log.as_ref().and_then(|f| f.try_clone().ok());
+            s.spawn(move || read_stderr(e, red, log, each))
+        });
+        let (stopped, status) = wait(&mut child, pid, &over, call.stop, call.timeout);
+        let stdout = out_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+        let stderr = err_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+        (stopped, status, stdout, stderr)
     });
-    let err_thread = child.stderr.take().map(|e| {
-        let red = Arc::clone(call.redactor);
-        let log = log.as_ref().and_then(|f| f.try_clone().ok());
-        std::thread::spawn(move || read_stderr(e, &red, log))
-    });
-    let (stopped, status) = wait(&mut child, pid, &over, call.timeout);
-    let mut stdout = out_thread.and_then(|t| t.join().ok()).unwrap_or_default();
-    let (stderr, stderr_dropped) = err_thread.and_then(|t| t.join().ok()).unwrap_or_default();
     // Over the limit is said as that, however it ended (a closed pipe's
     // SIGPIPE, or the SIGTERM sent here).
     let end = match (stopped, status) {
@@ -309,19 +338,32 @@ pub fn run(call: &Call<'_>) -> Result<Ran, String> {
 mod tests {
     use super::*;
 
-    fn sh(script: &str, max: u64, timeout: Option<Duration>, red: Redactor) -> Ran {
+    fn sh(script: &str, max: u64, timeout: Option<Duration>, red: &Redactor) -> Ran {
+        sh_stop(script, max, timeout, red, None)
+    }
+
+    fn sh_stop(
+        script: &str,
+        max: u64,
+        timeout: Option<Duration>,
+        red: &Redactor,
+        stop: Option<&AtomicBool>,
+    ) -> Ran {
         let argv = vec!["-c".to_string(), script.to_string()];
         let env = vec![("PATH".to_string(), "/usr/bin:/bin".to_string())];
-        let red = Arc::new(red);
-        run(&Call {
-            exe: Path::new("/bin/sh"),
-            argv: &argv,
-            env: &env,
-            stdout_max: max,
-            timeout,
-            redactor: &red,
-            log: None,
-        })
+        run(
+            &Call {
+                exe: Path::new("/bin/sh"),
+                argv: &argv,
+                env: &env,
+                stdout_max: max,
+                timeout,
+                redactor: red,
+                stop,
+                log: None,
+            },
+            &mut |_| {},
+        )
         .unwrap()
     }
 
@@ -331,7 +373,7 @@ mod tests {
             "printf out; echo err1 >&2; echo err2 >&2; exit 3",
             100,
             None,
-            Redactor::new(),
+            &Redactor::new(),
         );
         assert_eq!(r.end, End::Exit(3));
         assert_eq!(r.stdout, b"out");
@@ -345,7 +387,7 @@ mod tests {
             "echo \"[${RUSTIC_PASSWORD-unset}] [${HOME-unset}] [$PATH]\"",
             100,
             None,
-            Redactor::new(),
+            &Redactor::new(),
         );
         assert_eq!(
             String::from_utf8_lossy(&r.stdout),
@@ -356,7 +398,7 @@ mod tests {
             "read x; echo \"[${x-none}] $?\"",
             100,
             None,
-            Redactor::new(),
+            &Redactor::new(),
         );
         assert_eq!(String::from_utf8_lossy(&r.stdout), "[] 1\n");
     }
@@ -369,7 +411,7 @@ mod tests {
             "echo 'rest:http://u:s%40cret@h/r s@cret' >&2; printf s@cret",
             100,
             None,
-            red,
+            &red,
         );
         assert_eq!(r.stderr, ["rest:http://u:***@h/r ***"]);
         assert_eq!(r.stdout, b"s@cret");
@@ -377,7 +419,7 @@ mod tests {
 
     #[test]
     fn too_much_is_stopped() {
-        let r = sh("yes 0123456789", 1000, None, Redactor::new());
+        let r = sh("yes 0123456789", 1000, None, &Redactor::new());
         assert_eq!(r.end, End::TooMuch);
         assert_eq!(r.stdout.len(), 0);
     }
@@ -389,15 +431,68 @@ mod tests {
             "exec sleep 30",
             10,
             Some(Duration::from_millis(200)),
-            Redactor::new(),
+            &Redactor::new(),
         );
         assert_eq!(r.end, End::TimedOut);
         assert!(t.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
+    fn stop_flag_stops_it() {
+        let stop = AtomicBool::new(false);
+        let t = Instant::now();
+        let r = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                stop.store(true, Ordering::SeqCst);
+            });
+            sh_stop("exec sleep 30", 10, None, &Redactor::new(), Some(&stop))
+        });
+        assert_eq!(r.end, End::Stopped);
+        assert!(t.elapsed() < Duration::from_secs(5));
+        // Set already: not started.
+        let r = sh_stop("echo ran >&2", 10, None, &Redactor::new(), Some(&stop));
+        assert_eq!(r.end, End::Stopped);
+        assert_eq!(r.stderr, Vec::<String>::new());
+    }
+
+    #[test]
+    fn each_line_seen_past_the_tail() {
+        let argv = vec![
+            "-c".to_string(),
+            format!(
+                "echo first >&2; i=0; while [ $i -lt {} ]; do echo x; i=$((i+1)); done >&2",
+                KEEP_LINES + 2
+            ),
+        ];
+        let mut seen = Vec::new();
+        let r = run(
+            &Call {
+                exe: Path::new("/bin/sh"),
+                argv: &argv,
+                env: &[],
+                stdout_max: 10,
+                timeout: None,
+                redactor: &Redactor::new(),
+                stop: None,
+                log: None,
+            },
+            &mut |l| {
+                if seen.len() < 2 {
+                    seen.push(l.to_string());
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, ["first", "x"]);
+        assert_eq!(r.stderr.len(), KEEP_LINES);
+        assert_eq!(r.stderr_dropped, 3);
+        assert!(!r.stderr.contains(&"first".to_string()));
+    }
+
+    #[test]
     fn killed_by_signal() {
-        let r = sh("kill -9 $$", 10, None, Redactor::new());
+        let r = sh("kill -9 $$", 10, None, &Redactor::new());
         assert_eq!(r.end, End::Signal(9));
     }
 
@@ -407,31 +502,39 @@ mod tests {
         let p = t.path().join("log");
         let f = std::fs::File::create(&p).unwrap();
         let argv = vec!["-c".to_string(), "echo one >&2; echo two >&2".to_string()];
-        let red = Arc::new(Redactor::new());
-        run(&Call {
-            exe: Path::new("/bin/sh"),
-            argv: &argv,
-            env: &[],
-            stdout_max: 10,
-            timeout: None,
-            redactor: &red,
-            log: Some(&f),
-        })
+        let red = Redactor::new();
+        run(
+            &Call {
+                exe: Path::new("/bin/sh"),
+                argv: &argv,
+                env: &[],
+                stdout_max: 10,
+                timeout: None,
+                redactor: &red,
+                stop: None,
+                log: Some(&f),
+            },
+            &mut |_| {},
+        )
         .unwrap();
         let log = std::fs::read_to_string(&p).unwrap();
         assert_eq!(
             log,
             "$ /bin/sh -c echo one >&2; echo two >&2\none\ntwo\nrustic-bko exited 0\n"
         );
-        let missing = run(&Call {
-            exe: Path::new("/nonexistent/rustic-bko"),
-            argv: &[],
-            env: &[],
-            stdout_max: 10,
-            timeout: None,
-            redactor: &red,
-            log: None,
-        });
+        let missing = run(
+            &Call {
+                exe: Path::new("/nonexistent/rustic-bko"),
+                argv: &[],
+                env: &[],
+                stdout_max: 10,
+                timeout: None,
+                redactor: &red,
+                stop: None,
+                log: None,
+            },
+            &mut |_| {},
+        );
         assert!(missing.unwrap_err().contains("couldn't be started"));
     }
 }

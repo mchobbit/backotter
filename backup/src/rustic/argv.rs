@@ -144,10 +144,20 @@ impl Glob {
         } else {
             tree.to_string()
         };
-        Ok(format!(
-            "--glob=!{}{tail}",
-            glob_escape(&format!("{base}{p}"))
-        ))
+        let mut line = format!("!{}{tail}", glob_escape(&format!("{base}{p}")));
+        // rustic reads a glob as a gitignore line, which loses its
+        // trailing white space unless it ends in "\\ ": a path that ends in
+        // a space gets that escape; one that ends in other white space is
+        // refused (only `Whole` ends in the path itself).
+        if line.ends_with(' ') {
+            line.pop();
+            line.push_str("\\ ");
+        } else if line.ends_with(char::is_whitespace) {
+            return Err(format!(
+                "an exclude {p:?}: white space at its end other than a space"
+            ));
+        }
+        Ok(format!("--glob={line}"))
     }
 }
 
@@ -487,6 +497,16 @@ mod tests {
         let a = b.args().unwrap();
         assert_eq!(a.iter().filter(|x| x.contains(UNCHECKED)).count(), 1);
         assert!(a.contains(&"--glob=!/var/cache/backotter/rustic/*".to_string()));
+        // A path that ends in spaces: the last one escaped, so the line
+        // keeps them all.
+        assert_eq!(
+            Glob::Whole("/srv/a  ".into()).arg("/t").unwrap(),
+            "--glob=!/t/srv/a \\ "
+        );
+        assert_eq!(
+            Glob::Contents("/srv/a ".into()).arg("/").unwrap(),
+            "--glob=!/srv/a /*"
+        );
         // A host that starts with - is one argument.
         b.host = "-x".into();
         assert!(b.args().unwrap().contains(&"--host=-x".to_string()));
@@ -507,6 +527,10 @@ mod tests {
             (|b| b.globs = vec![Glob::Contents("srv".into())], "absolute"),
             (|b| b.globs = vec![Glob::Whole("/srv/".into())], "plain"),
             (|b| b.globs = vec![Glob::Whole("/srv/./x".into())], "plain"),
+            (
+                |b| b.globs = vec![Glob::Whole("/srv/a\u{3000}".into())],
+                "white space",
+            ),
             (
                 |b| b.add_files[0].at = "/.bko-holt/a=b".into(),
                 "can't be given",

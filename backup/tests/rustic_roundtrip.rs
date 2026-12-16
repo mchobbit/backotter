@@ -24,8 +24,12 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const PW: &str = "correct horse battery";
+
+/// The round trip's stop flag (bko-backup's signal handlers set one).
+static STOP: AtomicBool = AtomicBool::new(false);
 
 fn rustic_bko() -> Option<PathBuf> {
     let p = std::env::var_os("BKO_BACKUP_TEST_RUSTIC").map(PathBuf::from);
@@ -90,7 +94,8 @@ fn local_round_trip() {
     let tp = t.path();
     let pw = tp.join("password");
     private(&pw, PW.as_bytes());
-    let repo = tp.join("store/repo");
+    // A ':' in the path, as a drive label may put one there.
+    let repo = tp.join("store:2/repo");
     let r = driver(&exe, tp, &pw, Repo::local(&repo).unwrap());
 
     let version = r.gate().unwrap();
@@ -115,6 +120,9 @@ fn local_round_trip() {
     write(&tree.join("home/u/.bashrc"), b"u's\n");
     write(&tree.join(".bko-backup-snap/1/x"), b"a snapshot's\n");
     write(&tree.join("odd [1]*/f"), b"odd\n");
+    // A path that ends in a space, left out whole; its namesake kept.
+    write(&tree.join("srv/a /f"), b"spaced\n");
+    write(&tree.join("srv/a/f"), b"plain\n");
     write(&tree.join("var/cache/backotter/rustic/c"), b"cache\n");
     // Data that doesn't compress, so the biggest pack is a data pack.
     let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -140,6 +148,7 @@ fn local_round_trip() {
             Glob::ContentsOfEach("/home".into()),
             Glob::Whole("/.bko-backup-snap".into()),
             Glob::Contents("/var/cache/backotter/rustic".into()),
+            Glob::Whole("/srv/a ".into()),
         ],
         add_files: vec![
             AddFile {
@@ -180,11 +189,13 @@ fn local_round_trip() {
         b"otter\n"
     );
     assert_eq!(bytes(r.dump(id, "/odd [1]*/f", 1024).unwrap()), b"odd\n");
+    assert_eq!(bytes(r.dump(id, "/srv/a/f", 1024).unwrap()), b"plain\n");
     for gone in [
         "/srv/big/blob",
         "/home/u/.bashrc",
         "/.bko-backup-snap",
         "/var/cache/backotter/rustic/c",
+        "/srv/a /f",
     ] {
         assert_eq!(
             r.dump(id, gone, 1 << 20).unwrap(),
@@ -242,6 +253,14 @@ fn local_round_trip() {
     let by_words = driver(&exe, tp, &words, Repo::local(&repo).unwrap());
     assert_eq!(by_words.cat_config().unwrap(), config);
 
+    // The stop flag set (bko-backup is stopping): no call runs.
+    let mut stopping = driver(&exe, tp, &pw, Repo::local(&repo).unwrap());
+    stopping.stop_on(&STOP);
+    STOP.store(true, Ordering::SeqCst);
+    let f = stopping.backup(&b).unwrap_err();
+    assert!(f.interrupted(), "{f}");
+    assert_eq!(r.snapshots().unwrap(), std::slice::from_ref(&s3));
+
     // A file it can't read: saved, partial (as root everything reads).
     if bko_holt::sys::euid() != 0 {
         let locked = tree.join("etc/shadow");
@@ -273,10 +292,7 @@ fn local_round_trip() {
     let c = r.check(&[], ReadData::All).unwrap();
     assert!(!c.passed);
     assert!(
-        c.findings
-            .packs
-            .iter()
-            .any(|p| name.starts_with(p.as_str())),
+        c.findings.damaged().iter().any(|p| name.starts_with(p)),
         "{:?}",
         c.findings
     );

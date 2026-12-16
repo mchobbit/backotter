@@ -139,16 +139,25 @@ TMPDIR holds the guest's backup twice over (the stick, the restored disks):
 about 5 GiB with ubuntu26-uefi.  The first boot's serial log is LOG with
 ".setup" before its suffix.
 
---boot-env (Linux, USB; uefi-boot-env) boots twice with /backotter/boot.env on
-the config partition (GRUB's 1024-byte environment block, written in the
-stick's overlay).  First it names advanced>more>bko-rescue-serial, the oldest
+--boot-env (Linux, USB; boot-modes.sh's uefi-boot-env and bios-boot-env) boots twice with
+/backotter/boot.env on the config partition (GRUB's 1024-byte environment block,
+written in the stick's overlay).  First it names advanced>more>bko-rescue-serial, the oldest
 path of other>bko-rescue-serial (an alias since Other Options), with
 bko_timeout=5, over a default made other>bko-rescue (no serial console):
 GRUB must take the alias, count down from 5 and the console come up on the serial
-line, and the usual checks run.  Then it names bko-restore-ram, which isn't harmless, with
-bko_timeout=1: GRUB must ignore both, count down from the menu's own timeout
-and boot its own default (the serial entry), which starts no restore.  That
-boot's serial log is LOG with ".ignored" before its suffix.
+line, and the usual checks run.  Under BIOS that boot also gets noise on the serial
+line once GRUB's countdown shows there (SERIAL_NOISE: a NUL and a space, as a COM port
+with nothing on it may bring), and host check boot-env-serial-noise wants the countdown
+to go on (a tick of fewer seconds, or the kernel's start) and the system to come up by itself: a default taken
+from boot.env reads no keys from the serial line (boot-menu.md, "Headless boxes"; the
+A100, 2026-12-16).  On an image from before that, GRUB reads the space, its countdown
+stops and the menu waits: the check FAILs NOISE_WAIT_S s after the noise, and the boot
+ends there.  Not under UEFI: OVMF reads COM1 too and hands its keys to GRUB's console,
+so the noise would stop any image's countdown.  Then it names bko-restore-ram, which
+isn't harmless, with bko_timeout=1: GRUB must ignore both, count down from the menu's
+own timeout and boot its own default (the serial entry), which starts no restore; no
+noise there (a boot.env ignored keeps serial keys).  That boot's serial log is LOG
+with ".ignored" before its suffix.
 
 --default-restore MIB (Linux, USB; boot-menu.md, "Automatic low-RAM mode") boots the
 top item "Restore this PC" (bko-restore-ram: toram bko.lowmem=auto bko.restore), made
@@ -334,6 +343,16 @@ ENTRY_ID = re.compile(r"""--id(?:=|\s+)(?:"([^"]*)"|'([^']*)'|([^\s{}]+))""")
 KERNEL_START = re.compile(rb"EFI stub: |Linux version \d|Decompressing Linux|Booting the kernel")
 ESCAPES = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|[()][0-9A-Za-z]|[=>78DEHMc])")
 COUNTDOWN = re.compile(rb"executed automatically in (\d+) ?s")
+# --boot-env's first boot, under BIOS (NOISE_MODES): what a COM port with nothing on it may bring
+# while GRUB counts down (a break read as a NUL, a stray space).  Never a key that does anything
+# in GRUB's menu (e, c, Enter, digits, arrows), but a key all the same: any key stops a countdown
+# that reads it (GRUB's NUL is no key, the space is).  Not under UEFI: OVMF's TerminalDxe reads
+# COM1 too and puts its keys on GRUB's console (testvm/holttest1d/ht1.sh, guix15), whatever
+# terminal_input says; SeaBIOS reads nothing there.  NOISE_WAIT_S: how long after the noise
+# the countdown's next tick (or the kernel's start) may take.
+SERIAL_NOISE = "\x00 "
+NOISE_MODES = ("bios",)
+NOISE_WAIT_S = 15
 # --backup-ram's internal disk and --restore-otherdisk's run (boot-menu.md): the
 # machine's install-id and hostname, the backup's password, and the console's screens.
 SRC_SERIAL = "BKOSRC"
@@ -821,6 +840,43 @@ def grub_countdown(log: bytes) -> int | None:
     return int(m[1]) if m else None
 
 
+def countdown_tick(below: int | None = None) -> re.Pattern[bytes]:
+    """COUNTDOWN on the raw serial stream (terminal escapes allowed between its words); BELOW:
+    only a tick of fewer seconds."""
+    gap = rb"(?:\s|" + ESCAPES.pattern + rb")+"
+    secs = rb"(\d+)" if below is None else rb"(" + b"|".join(str(i).encode() for i in range(below)) + rb")"
+    return re.compile(gap.join((rb"executed", rb"automatically", rb"in")) + gap + secs + rb" ?s")
+
+
+def serial_noise(con: "Console", log_path: str, host: list[tuple[str, bool, str]], name: str,
+                 timeout: float) -> tuple[str | None, int | None]:
+    """Once GRUB's countdown shows on the serial line, SERIAL_NOISE on it; then the countdown must
+    go on: a tick of fewer seconds than the last one read before the noise, or the kernel's start
+    (GRUB prints no 0 s tick), within NOISE_WAIT_S s.  Only output read after the noise counts:
+    whatever the console held then was printed before GRUB could read it.  Returns what the
+    check NAME says so far (None: no countdown came, and HOST has NAME's FAIL) and, when the
+    console's menu, a login or a failure came instead of a countdown, its index in (MENU, LOGIN,
+    FAILURE), which this wait took.  The countdown stopped: HOST gets NAME's FAIL, and
+    TimeoutError."""
+    got = con.expect(countdown_tick(), MENU, LOGIN, FAILURE, timeout=timeout, nudge="")
+    if got:
+        host.append((name, False, "no countdown on the serial line before the system: no noise sent"))
+        return None, got - 1
+    # The last tick read so far: two may have come in one read, the later one still in con.buf.
+    n = int(list(countdown_tick().finditer(log_contents(log_path)))[-1][1])
+    con.buf = b""
+    con.send(SERIAL_NOISE)
+    try:
+        how = con.expect(countdown_tick(n), KERNEL_START, timeout=NOISE_WAIT_S, nudge="")
+    except TimeoutError:
+        host.append((name, False, f"sent {SERIAL_NOISE!r} to the serial line at {n} s of GRUB's countdown, "
+                                  f"which stopped: no tick and no kernel in {NOISE_WAIT_S} s "
+                                  "(keys read from the serial line)"))
+        raise TimeoutError(f"GRUB's countdown stopped at {n} s after the serial noise") from None
+    return (f"sent {SERIAL_NOISE!r} to the serial line at {n} s of GRUB's countdown, which went on"
+            + (" (the kernel started)" if how else "")), None
+
+
 def grub_env_block(values: dict[str, str]) -> bytes:
     """GRUB's 1024-byte environment block (grub-editenv's format) holding VALUES."""
     body = ("# GRUB Environment Block\n" + "".join(f"{k}={v}\n" for k, v in values.items())).encode()
@@ -1218,9 +1274,12 @@ def run_job(img: str, platform: str, mode: str, media: str, log_path: str, timeo
                 env = "backotter/boot.env"
                 # The old path of TEST_DEFAULT: the alias must boot the same entry.
                 alias = next(a for a, p in BOOT_ENV_ALIASES.items() if p == TEST_DEFAULT)
+                # Under BIOS, noise on the serial line during the countdown (SERIAL_NOISE): the
+                # default must boot all the same.
                 ok = boot(img, platform, mode, media, log_path, timeout, user, manifest, arch, extra=extra,
                           default="other>bko-rescue", job="env-applied", countdown=("boot-env-countdown", 5),
-                          files={env: grub_env_block({"bko_default": alias, "bko_timeout": "5"})})
+                          files={env: grub_env_block({"bko_default": alias, "bko_timeout": "5"})},
+                          noise="boot-env-serial-noise" if mode in NOISE_MODES else None)
                 print(f"{mode}: boot.env naming bko-restore-ram, a second boot "
                       f"(serial log {side_log(log_path, 'ignored')})")
                 ignored = boot(img, platform, mode, media, side_log(log_path, "ignored"), timeout, user, None, arch,
@@ -1414,7 +1473,8 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
          extra: list[str] = (), ram: str | None = None, swap: bool = False, repo: bool = False,
          default: str | None = None, files: dict[str, bytes] | None = None, job: str | None = None,
          keep_stick: str | None = None, other_disk: str | None = None,
-         countdown: tuple[str, int] | None = None, auto_mib: int | None = None) -> bool:
+         countdown: tuple[str, int] | None = None, auto_mib: int | None = None,
+         noise: str | None = None) -> bool:
     """One boot, its checks and its power-off; EXTRA goes on QEMU's command line.  QEMU has
     exited when it returns.  RAM: "toram" (--toram) or "lowmem" (--low-memory); SWAP:
     --swap-disk; REPO: --repo-disk (with "toram").  DEFAULT: an id path made the menu's
@@ -1424,6 +1484,8 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
     exited), "restore" (after the pulled checks, restore_any_disk with OTHER_DISK, then
     RESTORED_TARGET), "env-applied" (ENV_APPLIED after the checks) or "env-ignored" (only
     ENV_IGNORED).  COUNTDOWN: (check name, the seconds GRUB's countdown must start from).
+    NOISE: a check name: SERIAL_NOISE on the serial line during GRUB's countdown, which must go
+    on (serial_noise), and the system come up.
     AUTO_MIB (--default-restore): the guest's MiB; DEFAULT is then bko-restore-ram, whose
     restore the console starts at boot (default_restore_screen), and the checks are
     auto_kind's.  A Linux boot also gets menu_shape_checks and grub_serial_check, but
@@ -1482,7 +1544,14 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
         con = Console(proc, log, TYPING_RATE.get(platform), NUDGE.get(platform))
         start = time.monotonic()
         try:
-            got = con.expect(MENU, LOGIN, FAILURE, timeout=timeout, nudge="")
+            noisy, got = None, None
+            if noise:
+                noisy, got = serial_noise(con, log_path, host, noise, timeout)
+            if got is None:
+                got = con.expect(MENU, LOGIN, FAILURE, timeout=max(1.0, timeout - (time.monotonic() - start)),
+                                 nudge="")
+            if noisy and got != 2:
+                host.append((noise, True, noisy + ", and the system came up"))
             if got == 2:
                 print(f"{mode}: boot FAILED (see {log_path})")
                 return False

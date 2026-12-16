@@ -2033,8 +2033,9 @@ class BootModes(unittest.TestCase):
 
     def test_boot_menu_modes(self):
         # docs/design/boot-menu.md: uefi-backup-ram, uefi-restore-ram-otherdisk (--guest DIR, BKO_WORK's
-        # vms/ubuntu26-uefi by default) and uefi-boot-env; the first two never get the zoo.
-        modes = {"uefi-backup-ram": ["--backup-ram"], "uefi-boot-env": ["--boot-env"],
+        # vms/ubuntu26-uefi by default), uefi-boot-env and bios-boot-env (its serial noise); the first
+        # two never get the zoo.
+        modes = {"uefi-backup-ram": ["--backup-ram"], "uefi-boot-env": ["--boot-env"], "bios-boot-env": ["--boot-env"],
                  "uefi-restore-ram-otherdisk": ["--restore-otherdisk", "/g/ubuntu26-uefi"]}
         r = self.run_modes("--guest", "/g/ubuntu26-uefi", modes=tuple(modes))
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -2042,10 +2043,10 @@ class BootModes(unittest.TestCase):
         zoo = "zoo: ro-boot-zoo@" in notes   # (none on an arm64 host)
         for m, flags in modes.items():
             out = rd(os.path.join(self.out, f"boot-{m}.out")).splitlines()[0].split()
-            self.assertEqual(out[1], "uefi", out)
+            self.assertEqual(out[1], m.split("-")[0], out)
             at = out.index(flags[0])
             self.assertEqual(out[at:at + len(flags)], flags, out)
-            self.assertEqual("--zoo" in out, zoo and m == "uefi-boot-env", out)
+            self.assertEqual("--zoo" in out, zoo and m.endswith("-boot-env"), out)
             self.assertNotIn("--swap-disk", out)
         self.assertIn("zoo: not for uefi-backup-ram", notes)
         self.assertIn("zoo: not for uefi-restore-ram-otherdisk", notes)

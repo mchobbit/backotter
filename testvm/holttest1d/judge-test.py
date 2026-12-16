@@ -1193,6 +1193,22 @@ class PoolFigures(unittest.TestCase):
         self.assertIn("imported_pools.0.properties.size", out)
 
 
+    def test_fat_geometry_from_before_the_review_of_f5(self):
+        # A FAT's heads and sectors per track (2026-12-16): absent from an
+        # older source's dump, nothing to compare; compared where it has them.
+        def esp(d, **geo):
+            d["storage"]["disks"] = [{"dev": "vda", "partitions": [{"dev": "vda1", "content": dict(
+                {"type": "vfat", "total_sectors": 1562589}, **geo)}]}]
+            return d
+        src, dst = esp(self.dump()), esp(self.dump(), heads=255, sectors_per_track=63)
+        rc, out = self.judge(src, dst)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("a field bko-holt began recording after the source's dump was made", out)
+        src = esp(self.dump(), heads=16, sectors_per_track=63)
+        rc, out = self.judge(src, dst)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("storage.disks.0.partitions.0.content.heads", out)
+
 class Fs(unittest.TestCase):
     """judge.py fs over an ostree repository's links (kinoite44, B6)."""
 

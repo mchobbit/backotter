@@ -3306,6 +3306,42 @@
     "established": true
    },
    "ram_gib": 13
+  },
+  "debian14": {
+   "kind": "ssh",
+   "plat": "linux",
+   "memory": 4096,
+   "harness": [
+    "testvm/make-debian14.sh",
+    "testvm/realworld/debian14-bootstrap.sh",
+    "testvm/realworld/debian14-bootstrap-qemu.sh",
+    "testvm/omarchy/type-luks-passphrase.py",
+    "testvm/console-boot.py",
+    "stick/add-ssh-key.sh",
+    "testvm/realworld/backshot1/bs1-common",
+    "testvm/realworld/backshot1/bs1-verify",
+    "testvm/ostree_paths.py",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "Debian 14 forky (testing, from the 2026-12-14 weekly debian-testing-amd64-netinst.iso that debian14-bootstrap.sh pins) as BackShot1's debian14-bootstrap.sh installs it (make-debian14.sh around realworld/debian14-bootstrap-qemu.sh's DEBIAN14_GUEST mode): ESP, plain ext4 /boot, LUKS2 vda3_crypt holding XFS /, LUKS2 vda4_crypt holding btrfs /home, LUKS2 vda5_crypt holding the ZFS data pool tank (zfs-dkms; no zfs-initramfs), swap; shim and GRUB through grub-install's NVRAM entry debian (vm-run-options --uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKODEB14TEST --memory 4096; d-i makes no EFI/BOOT copy); ifupdown names enp0s2; cryptroot's askpass asks for the root on /dev/console (ttyS0) and console-boot.py, or vm-update, types console-passphrase, /home and tank open by their key files in crypttab; apt's sources forky, forky-security and forky-updates, so S-apt; mounts M-lin, not M-zfs: the root is XFS and tank a data pool; vm-update's Linux.apt updates it (testing moves every day, so zfs-dkms must build for each new kernel); the harness lists bs1-common, bs1-verify and ostree_paths.py, which only the rehearsal's adopt and drive paths use (DEBIAN14_GUEST stops before them), because check-manifests --spec follows debian14-bootstrap-qemu.sh's references; established false until its first GuestTest2 run"
   }
  }
 }

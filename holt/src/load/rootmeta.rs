@@ -1928,13 +1928,17 @@ mod tests {
     /// root as `--as-path /`'s restore does (the mode and times the restore
     /// gave it); root-meta then gives it the source's, as load's restore
     /// stage runs them.  Linux only (user.* xattrs, utimensat).
+    ///
+    /// The tree is `Tree::hidden`: another reader of the target meanwhile
+    /// (the du -sk that HoltTest2's gate:holt runs over its RAM directory
+    /// every 0.2 s) moved its atime between root-meta and the check
+    /// (relatime: the 1600000000 set is older than its ctime).
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[test]
     fn after_a_fake_archivers_restore_the_root_is_the_sources() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let base = std::env::temp_dir().join(format!("bko-rootmeta-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
+        let t = crate::testutil::Tree::hidden("rootmeta");
+        let base = t.root();
         let tgt = base.join("target");
         std::fs::create_dir(&tgt).unwrap();
         std::fs::set_permissions(&tgt, std::fs::Permissions::from_mode(0o775)).unwrap();
@@ -2005,6 +2009,5 @@ mod tests {
         // Bad arguments: 2.
         assert_eq!(main(&[tgt.to_string_lossy().into_owned()]), 2);
         assert_eq!(main(&[]), 2);
-        std::fs::remove_dir_all(&base).unwrap();
     }
 }

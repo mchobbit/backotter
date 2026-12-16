@@ -2071,9 +2071,31 @@ fn erofs_view(sys: &Sys, ctx: &Ctx<'_>, m: &Mount, layout: &[&Mount]) -> bool {
 /// dump, shows; or, from an older opener, in the tree under
 /// `crate::boot::TREE_ESP_DIR`.  None of them is a mount of the installed
 /// system: `tree_esps` lists them from the state file instead.
+/// The same for the inactive ZFS boot environments' datasets (F6): mounted
+/// on the stick under one directory of the opener's (each one's `at`, less
+/// its path below `crate::zfs_be::BE_DIR`), none of them the installed
+/// system's mount.
 fn without_tree_esps(sys: &Sys, mountinfo: Vec<Mount>) -> Vec<Mount> {
-    let Some(src) = sys.source().filter(|s| !s.tree_esps.is_empty()) else {
+    let Some(src) = sys
+        .source()
+        .filter(|s| !s.tree_esps.is_empty() || !s.tree_bes.is_empty())
+    else {
         return mountinfo;
+    };
+    let be_dirs: Vec<String> = src
+        .tree_bes
+        .iter()
+        .filter_map(|b| {
+            let rel = b.path.strip_prefix(crate::zfs_be::BE_DIR)?;
+            b.at.strip_suffix(rel)
+                .filter(|d| d.starts_with('/') && d.len() > 1)
+                .map(str::to_string)
+        })
+        .collect();
+    let under_be = |t: &str| {
+        be_dirs
+            .iter()
+            .any(|d| t == d || t.strip_prefix(d.as_str()).is_some_and(|r| r.starts_with('/')))
     };
     let dir = format!("{}/", crate::boot::TREE_ESP_DIR);
     let ours: Vec<&str> = src
@@ -2085,7 +2107,9 @@ fn without_tree_esps(sys: &Sys, mountinfo: Vec<Mount>) -> Vec<Mount> {
         .collect();
     mountinfo
         .into_iter()
-        .filter(|m| !m.target.starts_with(&dir) && !ours.contains(&m.target.as_str()))
+        .filter(|m| {
+            !m.target.starts_with(&dir) && !ours.contains(&m.target.as_str()) && !under_be(&m.target)
+        })
         .collect()
 }
 
@@ -3100,6 +3124,49 @@ mod tests {
         assert_eq!(tree_esp_options("ro,umask=0077,utf8"), "ro,umask=0077,utf8");
         assert_eq!(tree_esp_options("rw,codepage=437,ro"), "ro,codepage=437");
         assert_eq!(tree_esp_options(""), "ro");
+    }
+
+    /// F6: the opener's mounts of the inactive boot environments (under its
+    /// one directory on the stick, which the stick's /run shows in the
+    /// chroot) and of the ESP copies are no mounts of the installed system;
+    /// the others, and anything when the dump runs on the running system,
+    /// are kept.
+    #[test]
+    fn the_openers_stick_mounts_left_out() {
+        let t = crate::testutil::Tree::new("report-tree-bes");
+        let m = |target: &str| Mount {
+            target: target.into(),
+            ..Mount::default()
+        };
+        let mi = || {
+            ["/", "/home", "/run", "/run/bko-holt/source/be", "/run/bko-holt/source/be/old",
+             "/run/bko-holt/source/be/old/var", "/run/bko-holt/source/bex", "/run/bko-holt/source/esp",
+             "/run/bko-holt/source/esp/e1"]
+                .map(m)
+                .to_vec()
+        };
+        let src = crate::sys::SourceChroot {
+            altroot: "/mnt/bko-src".into(),
+            tree_esps: vec![crate::sys::TreeEsp {
+                dev: "vdb1".into(),
+                path: "/run/bko-esp/e1".into(),
+                options: "ro".into(),
+                at: "/run/bko-holt/source/esp/e1".into(),
+            }],
+            tree_bes: vec![crate::sys::TreeBe {
+                dataset: "rpool/ROOT/old".into(),
+                path: "/run/bko-be/old".into(),
+                options: "ro,zfsutil".into(),
+                at: "/run/bko-holt/source/be/old".into(),
+            }],
+            ..Default::default()
+        };
+        let sys = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true)
+            .with_source(Some(src));
+        let left: Vec<String> = without_tree_esps(&sys, mi()).into_iter().map(|x| x.target).collect();
+        assert_eq!(left, ["/", "/home", "/run", "/run/bko-holt/source/bex"]);
+        let running = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        assert_eq!(without_tree_esps(&running, mi()).len(), 9);
     }
 
     /// In a source the stick opened, the hostname is the installed

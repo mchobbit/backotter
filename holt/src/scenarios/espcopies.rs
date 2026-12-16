@@ -62,6 +62,7 @@ fn dump(t: &Tree) -> Value {
             options: "ro,umask=0077,utf8".into(),
             at: COPY_AT.into(),
         }],
+        ..Default::default()
     }));
     let os = crate::osrel::read(&sys);
     let v = crate::report::build(&sys, os.as_ref(), "2026-11-04T00:00:00Z");
@@ -354,7 +355,10 @@ fn a_degraded_builds_esp_copy_is_boot_efi_in_the_boot_stage_only() {
 /// gpt-auto: an ESP at /efi that no fstab line mounts, which the backup
 /// has there, is mounted there for the restore when source open put it
 /// there (a dump in an opened source marks it `gpt_auto`); a running
-/// dump's restore is as before (unapproved otherwise: stick-stacks.md).
+/// dump's too, since the A100's neon (2026-12-15, the user's "fix it"),
+/// as any filesystem mounted where no fstab line mounts it
+/// (load/unlisted.rs): before, its files went into the root's /efi and the
+/// ESP came back empty.
 #[test]
 fn load_mounts_a_gpt_auto_esp_where_the_dump_had_it() {
     use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
@@ -391,14 +395,32 @@ fn load_mounts_a_gpt_auto_esp_where_the_dump_had_it() {
         let data = std::fs::read(t.p(&from)).unwrap();
         t.file(&format!("/efi/EFI/debian/{f}"), data);
     }
-    // The running system's dump: no mark, no mount (as before).
+    // The running system's dump: no mark, but mounted there all the same,
+    // as a mount no fstab line made.
     let v = run(&t, true, FakeRunner::default());
     assert_eq!(s(&v, &["boot", "esps", "0", "mounted_at"]), "/efi");
     assert!(v.at(&["boot", "esps", "0", "gpt_auto"]).is_none());
-    let (_, mount, tgt) = plan_of(v);
-    assert!(
-        !mount.iter().any(|c| c.ends_with(&format!(" {tgt}/efi"))),
+    let (plan, mount, tgt) = plan_of(v);
+    assert_eq!(
+        mount
+            .iter()
+            .filter(|c| c.starts_with("mount -t vfat -o ")
+                && c.ends_with(&format!("/dev/vda1 {tgt}/efi")))
+            .count(),
+        1,
         "{mount:#?}"
+    );
+    assert!(
+        !plan.notes.iter().any(|n| n.contains("gpt-auto")),
+        "{:?}",
+        plan.notes
+    );
+    assert!(
+        plan.notes.iter().any(|n| n.starts_with(
+            "the vfat on nvme1n1p1 was mounted at /efi when backed up, though fstab has no line for it"
+        )),
+        "{:?}",
+        plan.notes
     );
     // The same machine dumped in a source the stick opened.
     let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true).with_source(Some(

@@ -3,6 +3,7 @@
     python3 -m unittest discover -s testvm/realworld/tests
 """
 
+import argparse
 import importlib.machinery
 import importlib.util
 import json
@@ -10,6 +11,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import types
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -279,6 +281,220 @@ class AliasDirTimesTest(unittest.TestCase):
 
     def test_only_leap16(self):
         self.assertEqual(list(sj.ALIAS_DIRS), ["leap16"])
+
+
+class BootONvramTest(unittest.TestCase):
+    """Boot O boots on the NVRAM store boot A boots on (20261216og1a void-zbm-enc: on the
+    shared fresh vars.fd, src-oldopen's dump had no ZFSBootMenu entries, src's had)."""
+
+    @classmethod
+    def setUpClass(cls):
+        loader = importlib.machinery.SourceFileLoader("sbq_t", sj.SBQ)
+        spec = importlib.util.spec_from_loader("sbq_t", loader)
+        cls.sbq = importlib.util.module_from_spec(spec)
+        loader.exec_module(cls.sbq)
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d)
+        self.gdir = os.path.join(self.d, "g")
+        os.mkdir(self.gdir)
+        made = self.made = []
+
+        class VM:
+            def __init__(self, a, name, disks, uefi=True, vars_file=None, **kw):
+                made.append({"name": name, "disks": disks, "vars_file": vars_file})
+        s = self.sbq
+        self.q = types.SimpleNamespace(VM=VM, overlay=lambda path, base: path, usb=s.usb, bkos=s.bkos,
+                                       bkos_boot=s.bkos_boot, boot_a_vars=s.boot_a_vars)
+
+    def boot_o(self, opts: str | None):
+        if opts is not None:
+            with open(os.path.join(self.gdir, "vm-run-options"), "w") as f:
+                f.write(opts)
+            with open(os.path.join(self.gdir, "uefi-vars.fd"), "wb") as f:
+                f.write(b"the guest's own store")
+        tag = os.path.join(self.d, "j-g")
+        return sj.boot_o_vm(self.q, argparse.Namespace(vars="fresh.fd"), "g", self.gdir, tag,
+                            ["d0.qcow2", "d1.qcow2"], "stick.qcow2")
+
+    def test_own_store(self):
+        vm, ov, own = self.boot_o("--uefi --no-secure-boot --guest-vars uefi-vars.fd")
+        self.assertEqual(own, os.path.join(self.d, "j-g-o-vars.fd"))
+        self.assertEqual(open(own, "rb").read(), b"the guest's own store")
+        m = self.made[0]
+        self.assertEqual(m["vars_file"], own)
+        devs = [x[-1] for x in m["disks"]]
+        self.assertIn("bootindex=1", devs[0])            # the stick first, as in boot A
+        self.assertTrue(devs[1].endswith("serial=BKOS1D0,bootindex=2"), devs[1])
+        self.assertTrue(devs[2].endswith("serial=BKOS1D1,bootindex=3"), devs[2])
+        self.assertEqual(sorted(ov), [0, 1])
+
+    def test_no_own_store(self):
+        for opts in (None, "--uefi --disk g-b.qcow2", "--uefi --guest-vars uefi-vars.fd"):  # Secure Boot on: none
+            self.setUp()
+            vm, ov, own = self.boot_o(opts)
+            self.assertIsNone(own, opts)
+            m = self.made[0]
+            self.assertIsNone(m["vars_file"])            # VM's default, ns.vars
+            self.assertFalse(any("bootindex" in x[-1] for x in m["disks"][1:]), opts)
+
+
+class OldNewF4Test(unittest.TestCase):
+    """F4 (load puts back the atimes under T/dev and T/run): OLD against NEW, a symlink atime
+    under dev/ is intended only where NEW has the source's (20261216og1a ubuntu26-raid)."""
+
+    DEV = ("dev/fd", "dev/stderr", "dev/stdin", "dev/stdout")
+
+    def sort(self, g, on, sn=(), so=()):
+        return sj.sort_old_new(g, on, set(sn), set(so), [])
+
+    def test_new_as_the_source(self):
+        on = {"atime (symlinks)": [*self.DEV, "run/shm"]}
+        by, whys = self.sort("ubuntu26-raid", on, so=[("atime (symlinks)", p) for p in on["atime (symlinks)"]])
+        self.assertEqual(by["intended"], on)
+        self.assertEqual(by["unexpected"], {})
+        # run/shm stays E2's, as before.
+        self.assertEqual(whys, {sj.F4[1]: 4, "E2: the root's own /run": 1})
+
+    def test_every_guest(self):
+        for g in sj.INTENDED:
+            by, _ = self.sort(g, {"atime (symlinks)": ["dev/fd"], "atime (dirs)": ["run/user"]})
+            self.assertEqual(by["unexpected"], {}, g)
+        by, _ = self.sort("leap16", {"atime (symlinks)": [".snapshots/1/snapshot/dev/fd"]})
+        self.assertEqual(by["unexpected"], {})
+
+    def test_new_differs_from_the_source(self):
+        # OLD as the source, NEW not: unexpected.  Both off the source: not intended either
+        # (and fsjudge src new fails NEW there).
+        by, whys = self.sort("ubuntu26-raid", {"atime (symlinks)": ["dev/fd"]}, sn=[("atime (symlinks)", "dev/fd")])
+        self.assertEqual(by["unexpected"], {"atime (symlinks)": ["dev/fd"]})
+        self.assertEqual(whys, {})
+        by, _ = self.sort("ubuntu26-raid", {"atime (symlinks)": ["dev/fd"]}, sn=[("atime (symlinks)", "dev/fd")],
+                          so=[("atime (symlinks)", "dev/fd")])
+        self.assertEqual(by["intended"], {})
+        self.assertEqual(by["both differ from the source"], {"atime (symlinks)": ["dev/fd"]})
+
+    def test_atimes_only(self):
+        for kind in ("mtime", "mtime (symlinks)", "mode", "owner", "content", "missing", "extra"):
+            by, _ = self.sort("rocky10-raid5", {kind: ["dev/fd"]})
+            self.assertEqual(by["unexpected"], {kind: ["dev/fd"]}, kind)
+
+    def test_not_dev_or_run_themselves_or_elsewhere(self):
+        by, _ = self.sort("rocky10-raid5", {"atime (dirs)": ["dev", "run", "var/dev/x", "devices/x"]})
+        self.assertEqual(by["unexpected"], {"atime (dirs)": ["dev", "run", "var/dev/x", "devices/x"]})
+
+
+def layout(fat: dict, hostid: int, be_files: bool) -> dict:
+    """A normalized dump: a vfat ESP (FAT's geometry), a ZFS partition and pool label with
+    HOSTID, a ZFSBootMenu active BE and an inactive one (its kernels, initramfs if BE_FILES)."""
+    return {"storage": {"disks": [{"partitions": [
+                {"content": dict({"type": "vfat", "version": "FAT32"}, **fat)},
+                {"content": {"type": "zfs_member", "hostid": hostid}},
+                {"content": {"type": "ext4", "size_bytes": 1 << 30}}]}],
+            "zfs": {"pools_from_labels": [{"name": "zroot", "hostid": hostid}]}},
+            "boot": {"zfsbootmenu": {"bes": [
+                {"name": "void", "bootfs": True, "kernels": ["vmlinuz-7"], "initramfs": ["initramfs-7.img"]},
+                {"name": "void-6.18", "bootfs": False, "kernels": ["vmlinuz-6"] if be_files else [],
+                 "initramfs": ["initramfs-6.img"] if be_files else []}]}}}
+
+
+OLD_FAT = {"clusters": 130812, "heads": 64, "sectors_per_track": 32, "size_bytes": 536870912, "total_sectors": 1048576}
+SRC_FAT = {"clusters": 130811, "heads": 255, "sectors_per_track": 63, "size_bytes": 536868864, "total_sectors": 1048572}
+P0, P1 = "storage.disks.0.partitions.0.content", "storage.disks.0.partitions.1.content"
+# 20261216og1c's void-zbm-enc "dump old new" (OLD 4a669920, NEW 92e60dbd), shortened.
+OLD_NEW = [f"DIFF {P0}.{k}: {OLD_FAT[k]} -> {SRC_FAT[k]}" for k in OLD_FAT] + [
+    'DIFF boot.zfsbootmenu.bes.1.initramfs.0: "<absent>" -> "initramfs-6.img"',
+    'DIFF boot.zfsbootmenu.bes.1.kernels.0: "<absent>" -> "vmlinuz-6"',
+    f"DIFF {P1}.hostid: 1462966676 -> 12235020",
+    "DIFF storage.zfs.pools_from_labels.0.hostid: 1462966676 -> 12235020"]
+
+
+class DumpOldNewF5F6Test(unittest.TestCase):
+    """F5 and F6 (the user, 2026-12-16): "dump old new" differs on the vfat ESP's geometry
+    and size, the pools' hostid and the inactive BE's kernels and initramfs; intended where
+    NEW has the source's value ("dump src new" has no DIFF there), anything else a FAIL."""
+
+    def setUp(self):
+        self.old = layout(OLD_FAT, 1462966676, False)
+        self.new = layout(SRC_FAT, 12235020, True)
+
+    def sort(self, lines, src_new=()):
+        return sj.sort_dump_old_new(list(lines), list(src_new) if src_new is not None else None, self.old, self.new)
+
+    def test_all_intended(self):
+        meant, rest = self.sort(OLD_NEW)
+        self.assertEqual(rest, [])
+        whys = [w for _, w in meant]
+        self.assertEqual(sum(w.startswith("F5") for w in whys), 5)
+        self.assertEqual(sum(w.startswith("F6") for w in whys), 4)
+
+    def test_pre_existing_elsewhere_does_not_matter(self):
+        src_new = ['DIFF storage.zfs.pools_from_labels.0.top_level_vdevs.0.path: "/dev/vda2" -> "/dev/nvme0n1p2"',
+                   'DIFF storage.disks.0.partitions.1.content.pool_state: "active" -> "exported"']
+        self.assertEqual(self.sort(OLD_NEW, src_new)[1], [])
+
+    def test_new_not_as_the_source(self):
+        for ln in OLD_NEW:
+            p = sj.diff_path(ln)
+            meant, rest = self.sort([ln], [f"DIFF {p}: 1 -> 2"])
+            self.assertEqual((meant, rest), ([], [ln]), ln)
+        # A DIFF above the path (the whole content) or below it counts as well.
+        self.assertEqual(self.sort([OLD_NEW[0]], [f"DIFF {P0}: {{}} -> {{}}"])[1], [OLD_NEW[0]])
+        ln = OLD_NEW[5]
+        self.assertEqual(self.sort([ln], ["DIFF boot.zfsbootmenu.bes.1.initramfs.0.x: 1 -> 2"])[1], [ln])
+
+    def test_no_src_new_dump(self):
+        self.assertEqual(self.sort(OLD_NEW, None), ([], OLD_NEW))
+
+    def test_geometry_of_a_filesystem_not_vfat(self):
+        ln = "DIFF storage.disks.0.partitions.2.content.size_bytes: 1073741824 -> 1073741823"
+        self.assertEqual(self.sort([ln])[1], [ln])
+
+    def test_other_vfat_fields(self):
+        for k in ("uuid", "fat_bits", "sectors_per_cluster", "label", "hidden_sectors"):
+            ln = f"DIFF {P0}.{k}: 1 -> 2"
+            self.assertEqual(self.sort([ln])[1], [ln], k)
+
+    def test_be_files_other_ways(self):
+        for ln in ('DIFF boot.zfsbootmenu.bes.1.kernels.0: "vmlinuz-6" -> "<absent>"',
+                   'DIFF boot.zfsbootmenu.bes.1.kernels.0: "vmlinuz-5" -> "vmlinuz-6"',
+                   'DIFF boot.zfsbootmenu.bes.0.kernels.0: "<absent>" -> "vmlinuz-7"',
+                   'DIFF boot.zfsbootmenu.bes.1.commandline: "<absent>" -> "x"'):
+            self.assertEqual(self.sort([ln])[1], [ln], ln)
+
+    def test_other_hostid_or_zfs_fields(self):
+        for ln in (f"DIFF {P1}.guid: 1 -> 2", "DIFF storage.zfs.pools_from_labels.0.name: \"a\" -> \"b\"",
+                   "DIFF host.hostid: 1 -> 2"):
+            self.assertEqual(self.sort([ln])[1], [ln], ln)
+
+    def test_dump_at(self):
+        self.assertEqual(sj.dump_at(self.new, f"{P0}.type"), "vfat")
+        self.assertEqual(sj.dump_at(self.new, "boot.zfsbootmenu.bes.1.kernels.0"), "vmlinuz-6")
+        self.assertIsNone(sj.dump_at(self.new, "storage.disks.3"))
+        self.assertIsNone(sj.dump_at(self.new, "storage.disks.x"))
+
+
+class OldBackupExtraTest(unittest.TestCase):
+    """--backup-by-each: OLD's backup (GUEST-oldbk) isn't held to the D9 kinds only NEW's
+    bko-holt mounts (F6's zfs_be); NEW's is, and so are STACKS's other kinds."""
+    STACKS = (("void-zbm-enc", ("zfs_be",)), ("ubuntu26-raid", ("esp_copy",)), ("fedora44", ()),
+              ("x", ("esp_copy", "zfs_be")))
+
+    def test_new_keeps_every_kind(self):
+        for g, want in self.STACKS:
+            self.assertEqual(sj.want_extra(self.STACKS, g, "new"), want)
+
+    def test_old_without_zfs_be(self):
+        self.assertEqual(sj.want_extra(self.STACKS, "void-zbm-enc", "old"), ())
+        self.assertEqual(sj.want_extra(self.STACKS, "x", "old"), ("esp_copy",))
+        self.assertEqual(sj.want_extra(self.STACKS, "ubuntu26-raid", "old"), ("esp_copy",))
+        self.assertEqual(sj.want_extra(self.STACKS, "unknown", "old"), ())
+
+    def test_stick_backup_qemu_still_expects_zfs_be(self):
+        sbq = sj.load("sbq_t", sj.SBQ)
+        self.assertEqual(dict(sbq.STACKS)["void-zbm-enc"], ("zfs_be",))
+        self.assertEqual(sj.want_extra(sbq.STACKS, "void-zbm-enc", "new"), ("zfs_be",))
 
 
 if __name__ == "__main__":

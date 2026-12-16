@@ -202,9 +202,14 @@ exceptions):
   clr-boot-manager's, proxmox-boot-tool's) are BACKED UP: `source open`
   mounts each read-only in the tree, the dump describes it, the backup
   holds its files and load recreates and fills it, so the restored
-  machine boots from any disk.  Inactive boot environments (ZFS `noauto`
-  ones, ABRoot's other root) and D8's subvolumes keep their treatment
-  (listed, not backed up); swap stays skipped.  Any other filesystem
+  machine boots from any disk.  Inactive ZFS boot environments
+  (`canmount=noauto` roots the boot menu can boot) are BACKED UP too,
+  the user's decision of 2026-12-16 (F6): `source open` mounts each
+  read-only on the stick, the dump describes it, the backup holds its
+  files and load recreates and fills it, as for the ESP copies (see
+  "F6" under "Still owed").  ABRoot's other root and D8's subvolumes
+  keep their treatment (listed, not backed up); swap stays skipped.
+  Any other filesystem
   nothing mounts still stops the run (`uncovered`), or is listed with
   `--allow-uncovered`.
 - **D10. The order of `boot.esps`.** The dump lists first the ESP fstab
@@ -1350,6 +1355,7 @@ Still failing:
 | N3 | void-zbm-enc | PASS: /run mtime kept, no /run/bko-be |
 | E6 | solus49 | PASS: fsjudge 0 differences, old vs new only E3 |
 | H3 | arch-gptauto | PASS (H3 section) |
+| F4 | every judged guest | stacks-judge's INTENDED rule F4 (20261216): an atime under the root's own /dev or /run that OLD and NEW differ on is intended only where NEW has the source's; anywhere else it stays unexpected (and fsjudge src new fails NEW) |
 | E5, N1, N2, N4, E7, fork | | no restore-output change; no judge needed |
 
 Pre-existing, seen in old and new alike, left as they are: symlink
@@ -1404,7 +1410,8 @@ on purpose); md discard false (F3, informational).
 
 ## Finish (20261214og1)
 
-Branch og1/20261214 (Bigfoot, cut from origin/main 35faa58d), not pushed.
+Branch og1/20261214 (Bigfoot, cut from origin/main 35faa58d), pushed
+(head f416d79a on 2026-12-16, origin/main merged in); the Mac merges.
 Bins: round rel18 (rustic cae6e55 with rustic_core 47d8ccc5,
 +backotter.8), already sealed on every host; no new bin build was needed.
 Image: backotter-live-linux-dev.20261212.cf9c247-amd64.img.  bko-holt
@@ -1420,6 +1427,13 @@ Image: backotter-live-linux-dev.20261212.cf9c247-amd64.img.  bko-holt
   baseline (eb41882e).  void-zbm-enc boots through ZFSBootMenu.
 - stacks-judge: uncovered ESPs and md discard excused only where the old
   opener can't see them (d6352ae1).
+- stacks-judge (20261216og1a): F4's rule, as E2's, for the atimes under
+  the root's own /dev and /run (ubuntu26-raid: dev/fd, dev/stdin,
+  dev/stdout, dev/stderr).  Boot O now boots on the NVRAM boot A uses (a
+  copy of the guest's own store, boot_a_vars, its disks with a bootindex):
+  on a fresh store void-zbm-enc's src-oldopen dump had no ZFSBootMenu
+  entries and the src/oldopen check failed on boot.efi alone.  run.json
+  says oldopen_nvram (own or fresh).
 - Q41 drop0 cases restore DEGRADED onto the remaining disks (b3fd3850 ...);
   the ESP read uses `lsblk -nro` (ba054d6c; `-l` with `-r` read nothing).
 
@@ -1460,14 +1474,132 @@ and test_bs2_slim lacked deepin25 (main fails it too, 536d3aa3).
 - Optional: run the plan ESP check on whole (non-degraded) restores too.
   Done 2026-12-16 (the user's yes).
 - F4 symlink atimes: excuse in the judge, or fix (restore output).
+  Fixed in load (705f7ae9, 1397d521); the judge's F4 rule (20261216)
+  takes OLD's old atimes under dev/ and run/ as intended where NEW's are
+  the source's.
 - BackShot2 now slims deepin25 (the ceiling rule); untried on deepin.
 - arch-gptauto publish and Q40 sizing, as above.
 
+### 2026-12-16
+
+- void-zbm-enc judge rerun (20261216og1b, chopin, after 63ff9a37): PASS.
+- Q40 sizes its own room from the guests chosen (59db4cd2).
+- A1's boot entry (3212915f, 90f7c652, 717efd9f) and load's entry for a
+  healed restore's lost ESP (6492b952, 27578d65, be126837).  The healed
+  whole-disk boot entry is untested: it needs `--guest-vars` on a raid
+  guest.
+- deepin25 (BackShot2): slimming left it whole (bea482e8); the run was
+  refused for space twice (chopin: 54 GiB needed, 49 free, even with
+  SSD_FLOOR_GIB=15, b40936c2).  On hold (the user, 2026-12-16).
+- Image round, HoltTest2 t2h-20261216T0952-2df7 from loop-wt at 84d4c019
+  (cage, czerny, copland, clementi): gate:holt PASS, 114 cells PASS, 14
+  skipped; holt, bko and rescue bins refreshed and promoted.  Images built
+  and copied to every host: freebsd, netbsd, openbsd, dragonfly, illumos,
+  haiku (dev.20261216.84d4c01).  linux failed in the layer step
+  (bcachefs-archive-keyring 1.40.2 against tools 1.40.1), fixed in
+  3f9d9346, not rebuilt.  ImgTest2All not run.  The round now belongs to
+  the "Update BKO recovery images" session.
+- Farm room: chopin's OS moved to a 512 GB SK900 (100 GB XFS root, the
+  rest btrfs zstd:1 at /mnt/chopin-cold, holt-warm on it: 209 GB in 78
+  GiB); /bkoscratch 49 -> 300 GB free.  Janitor rules tightened
+  (48129d21: holt-warm days=3, faildays=N for BackShot2 and holttest1d),
+  not yet installed on the hosts (`janitor farm install` after the Mac's
+  merge).
+
+### 2026-12-16, the Still-owed pass (Bigfoot)
+
+- F5: built (the user's decision of 2026-12-16): `fat_geometry` tells an
+  NVMe target (`/dev/nvmeN…`) `-g H/63` for a FAT of whole 63-sector
+  tracks, so the restored FAT has the source's sector count instead of
+  filling its partition (64/32 from the nvme driver); other targets as
+  before.  The BPB's heads are mkfs.fat's for that size (63-sector rows),
+  else 255: the dump doesn't record the source's.  Judge comparison owed
+  (Q40's UEFI guests: their ESPs' `total_sectors` now the source's).
+  Since the review of F5 (2026-12-16) the dump does record it (the vfat
+  content's `heads` and `sectors_per_track`, BPB 0x1A and 0x18), and load
+  gives mkfs.fat the source's `-g` on every Linux target (NVMe, eMMC,
+  virtio, SCSI) where the source's count is whole tracks of it: the FAT's
+  sector count and boot sector are the source's.  Older dumps (the
+  corpus's): as above, so no golden plan changed.
+- F6: built (the user's decision of 2026-12-16).  (a) `source open`
+  mounts each inactive ZFS boot environment the dump lists
+  (`zfs_be::list`, from the same `zfs list`) read-only on the stick,
+  outside the tree, on a tmpfs of ours under its work directory (`be`,
+  each dataset at its path below /run/bko-be), lists them in `extra`
+  (kind `zfs_be`, with `at`) and in the state's `tree_bes`, and no longer
+  in `unmounted`.  The dump, chrooted, gives those datasets back as not
+  mounted (so they stay inactive BEs with their backup sources) and
+  leaves their mounts out.  bko-stick-backup backs the directory up as
+  /run/bko-be and merges it with the tree's snapshot, as the ESP copies;
+  load already mounted the restored BEs at /run/bko-be and restored into
+  them, so they now come back with their files.  None without a real
+  /run in the root, beside a /run/bko-be of its own, for a BE whose key
+  isn't loaded, or a dataset that won't mount (listed as before).
+  (b) On Linux, load creates and imports each pool with spl_hostid set
+  to the source's (its label's, `pools_from_labels[].hostid` in the
+  dump, holt-json.md) and puts it back after, so the restored labels
+  carry the source's hostid, not the stick's; when the parameter can't
+  be set it warns and goes on.  The review of F6 (2026-12-16): the value
+  is put back on a SIGHUP, SIGINT or SIGTERM to the `sh -c` too (a trap,
+  once, a failed put-back a warning), under a lock (`flock
+  /run/bko-holt-spl-hostid.lock`, one load at a time), spl loaded first
+  (`modprobe zfs`); source open mounts a BE's children by path, parents
+  first (as load), and only those whose name, path and place the state
+  can read back (`state::tree_be_kept`), the rest as before with a note;
+  bko-stick-lib's `be_copies_dir` refuses `.`/`..` components, not names
+  with `..` in them.  Left as reported: BE paths nesting, illumos'
+  min-ashift, the pool label's hostname (the stick's).  Golden plans
+  re-blessed: the 12 Linux ZFS corpus guests' create and import lines.
+- F5/F6 judge, 20261216og1c (chopin, `stacks-judge.py run
+  --backup-by-each`; OLD bko-holt 4a669920 sha256 686625cf, NEW 92e60dbd
+  e0b0f166; judge from 0c2da53c): PASS for void-zbm-enc, ubuntu26-zfs and
+  ubuntu26-luks.  fsjudge src new 0 differences; old vs new 0
+  unexpected; dump src new 0 DIFF lines; dump old new only the intended
+  lines (F5: the ESP's clusters, heads, sectors_per_track, size_bytes,
+  total_sectors, where OLD filled the partition; F6: the pools' label
+  hostid; void-zbm-enc's inactive BE void-6.18 kernels and initramfs,
+  its restored copy the source's, atimes aside).  stacks-judge's
+  DUMP_INTENDED and OLD's backup not held to `zfs_be` (0c2da53c).
+- Q40 with NEW (bko-holt 92e60dbd, chopin, 20261216og1c/qemu):
+  void-zbm-enc, ubuntu26-zfs, ubuntu26-luks PASS, first boots included
+  (void-zbm-enc's passphrase typed, `zfs_be` expected).
+- Flakes: atimesback.rs's `sets_atimes_exactly_on_a_tree` and rootmeta's
+  root-meta restore test failed under a du of their TMPDIR (95 and 14 of
+  2000 with a tight du loop), as 077b1394's; Tree::hidden (c088e462),
+  then 0 of 2000 each.
+- holt suite (holt-warm linux-og-e13e, cinqcent, e13e44a1): 1892 lib
+  tests and every integration binary PASS; after F5/F6 and their review
+  (linux-og-f56): 1905 lib PASS.
+- t2 self-test: all ok on f7a617a0 after origin/main was merged in
+  (4a669920) and 7448bea4 (test_bs1_unlisted held the word 'unlisted'
+  against the self-test's temp dir name; test_host_caps lacked
+  debian14).
+- zorin18's stored dump: there, on Chopin
+  (/bkoscratch/test2/guest-dumps/zorin18/d3c88002….json and .pkgset,
+  2026-12-16 10:11), for the generation `vm-update --reproject` asked
+  for.  The reproject itself is the Mac's (Chopin's vm-update).
+- arch-gptauto: Chopin's /bkoscratch has 381 GiB free now (the floor
+  200), so `vm-store publish arch-gptauto` (from /bkoscratch/vms/
+  arch-gptauto, built 2026-12-10) should go through; for the Mac.
+- `janitor farm install` (48129d21's rules, with origin/main's): done on
+  all six hosts after the Mac's merge (4894ba60).
+
 ### Still owed
 
-- Judge on void-zbm-enc.
-- An image round (the user's yes; Bigfoot, under the claim), then a
-  testbed run on x13, g3 or a100 (the user's yes before each wipe).
+- The linux image from 3f9d9346 or later (now better from 0c2da53c or
+  later, so that it carries F5/F6's bko-holt), then ImgTest2All, then
+  img-publish (the user).  The "Update BKO recovery images" session owns
+  it; paused until the user says to go on.
+- D7 on g3 (wipes approved 2026-12-16): LVM-on-LUKS, Fedora btrfs, ZFS,
+  with the new linux image.  Not started: waits on that image.
+- arch-gptauto publish: for the Mac (see above).
+- HoltTest2 of the 12 Linux ZFS corpus guests (and every HoltTest cell:
+  bko-holt and judge.py changed, so all are re-keyed); the next image
+  round's HoltTest2 covers it.
+- Left from F6's review: BE paths nesting (the naming scheme), illumos'
+  min-ashift (pre-existing: plan writes the Linux /sys path), the pool
+  label's hostname (the stick's).
+- deepin25: on hold.
 
 ## Steps
 

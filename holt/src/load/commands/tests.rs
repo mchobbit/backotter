@@ -2056,6 +2056,124 @@ fn mkfs_fat_keeps_a_sector_count_of_part_tracks() {
         assert!(s <= 63 && t % s == 0, "{t}: {s}");
     }
 }
+/// F5 (the user's decision of 2026-12-16): a FAT of whole 63-sector tracks
+/// (made on a QEMU disk) restored onto an NVMe target, which reports 64/32,
+/// is told 63 sectors to a track, so mkfs.fat rounds its partition down to
+/// the source's count instead of filling it; on other targets it is told
+/// nothing, as before.  Its heads are mkfs.fat's own for that size where
+/// those have 63-sector tracks, else 255.  A count of part 63-sector tracks
+/// gets the same -g on NVMe as anywhere.
+#[test]
+fn mkfs_fat_keeps_whole_63_sector_tracks_on_nvme() {
+    let fat = |total: Option<u64>, dev: &str| {
+        let t = total.map_or(String::new(), |t| format!(r#","total_sectors":{t}"#));
+        let c = format!(
+            r#"{{"fat_bits":32,"uuid":"1234-ABCD","bytes_per_sector":512,"sectors_per_cluster":8,"fats":2,"fat_sectors":1024,"reserved_sectors":32,"hidden_sectors":2048,"media":"0xf8"{t}}}"#
+        );
+        mkfs_fat(dev, &crate::json::parse(&c).unwrap()).join(" ")
+    };
+    let g = |t: u64, dev: &str| {
+        let f = fat(Some(t), dev);
+        let w: Vec<&str> = f.split(' ').collect();
+        w.iter().position(|&x| x == "-g").map(|i| w[i + 1].to_string())
+    };
+    assert_eq!(
+        fat(Some(1_048_572), "/dev/nvme0n1p1"),
+        "mkfs.fat -F 32 -i 1234ABCD -S 512 -s 8 -f 2 -R 32 -h 2048 -g 32/63 -M 0xf8 /dev/nvme0n1p1"
+    );
+    // 63-sector tracks on NVMe: mkfs.fat's heads for the size where its
+    // table has 63 sectors to a track (256 MiB to 4032 MiB), else 255.
+    assert_eq!(g(1_048_572, "/dev/nvme1n1p3").as_deref(), Some("32/63")); // 512 MiB
+    assert_eq!(g(614_376, "/dev/nvme0n1p1").as_deref(), Some("16/63")); // 300 MiB
+    assert_eq!(g(32_760, "/dev/nvme0n1p1").as_deref(), Some("255/63")); // 16 MiB
+    assert_eq!(g(16_777_152, "/dev/nvme0n1p1").as_deref(), Some("255/63")); // 8 GiB
+    assert_eq!(g(1_050_624 / 2016 * 2016, "/dev/nvme0n1p1").as_deref(), Some("32/63")); // whole 32- and 63-sector tracks
+    // Elsewhere, as before: no -g, the target's own geometry.
+    for dev in ["/dev/sdq1", "/dev/vdb1", "/dev/md127", "/dev/mapper/nvme0n1p1", "/dev/nvme-fabrics"] {
+        assert_eq!(g(1_048_572, dev), None, "{dev}");
+    }
+    // No count: nothing on any target.
+    assert!(!fat(None, "/dev/nvme0n1p1").contains(" -g "));
+    // Part 63-sector tracks: the same -g on NVMe as on any other target.
+    for t in [32_768_u64, 1_048_576, 1_000_005] {
+        assert_eq!(g(t, "/dev/nvme0n1p1"), g(t, "/dev/sdq1"), "{t}");
+        assert!(g(t, "/dev/nvme0n1p1").is_some(), "{t}");
+    }
+    // What mkfs.fat makes of the partition: whole tracks of the -g's sectors
+    // (or 32, the NVMe's, with none), the source's count when it is told 63.
+    for (t, part) in [(1_048_572_u64, 1_048_576_u64), (614_376, 614_400), (32_760, 32_768)] {
+        let spt: u64 = g(t, "/dev/nvme0n1p1").unwrap().split_once('/').unwrap().1.parse().unwrap();
+        assert_eq!(part / spt * spt, t, "{t}");
+        assert_ne!(part / 32 * 32, t, "{t}: without -g it fills the partition");
+    }
+}
+
+/// The review of F5 (2026-12-16): a dump that has the source FAT's own
+/// geometry (its boot sector's heads and sectors per track) gives mkfs.fat
+/// that, on every target (NVMe, eMMC, virtio, SCSI alike), so the FAT has
+/// the source's sector count and boot sector whatever the target reports.
+/// A count that isn't whole tracks of it (made by another tool) keeps the
+/// count: the source's heads, the sectors per track the older rule picks.
+/// An older dump, without them: as before.
+#[test]
+fn mkfs_fat_takes_the_sources_geometry() {
+    let fat = |total: u64, geo: Option<(u64, u64)>, dev: &str| {
+        let g = geo.map_or(String::new(), |(h, s)| format!(r#","heads":{h},"sectors_per_track":{s}"#));
+        let c = format!(
+            r#"{{"fat_bits":32,"uuid":"1234-ABCD","bytes_per_sector":512,"sectors_per_cluster":8,"fats":2,"fat_sectors":1024,"reserved_sectors":32,"hidden_sectors":2048,"media":"0xf8","total_sectors":{total}{g}}}"#
+        );
+        mkfs_fat(dev, &crate::json::parse(&c).unwrap()).join(" ")
+    };
+    let g = |total: u64, geo: Option<(u64, u64)>, dev: &str| {
+        let f = fat(total, geo, dev);
+        let w: Vec<&str> = f.split(' ').collect();
+        w.iter().position(|&x| x == "-g").map(|i| w[i + 1].to_string())
+    };
+    let targets = ["/dev/nvme0n1p1", "/dev/mmcblk0p1", "/dev/vda1", "/dev/sdq1", "/dev/md127"];
+    assert_eq!(
+        fat(1_562_589, Some((255, 63)), "/dev/mmcblk0p1"),
+        "mkfs.fat -F 32 -i 1234ABCD -S 512 -s 8 -f 2 -R 32 -h 2048 -g 255/63 -M 0xf8 /dev/mmcblk0p1"
+    );
+    for dev in targets {
+        // ubuntu26-luks's ESP (a QEMU disk's, 255/63), on any target.
+        assert_eq!(g(1_562_589, Some((255, 63)), dev).as_deref(), Some("255/63"), "{dev}");
+        // 63-sector tracks with another tool's heads.
+        assert_eq!(g(614_376, Some((16, 63)), dev).as_deref(), Some("16/63"), "{dev}");
+        // Made on an NVMe disk (64/32): whole 32-sector tracks, the
+        // partition's whole MiB, and so on another target too.
+        assert_eq!(g(1_562_624, Some((64, 32)), dev).as_deref(), Some("64/32"), "{dev}");
+        // An eMMC's or an SD card's (4/16).
+        assert_eq!(g(524_288, Some((4, 16)), dev).as_deref(), Some("4/16"), "{dev}");
+        // Not whole tracks of its own geometry (no mkfs.fat's): its count
+        // kept, its heads with the sectors per track the old rule picks.
+        assert_eq!(g(1_000_005, Some((255, 63)), dev).as_deref(), Some("255/15"), "{dev}");
+        assert_eq!(g(1_048_572, Some((128, 32)), dev).as_deref(), Some("128/63"), "{dev}");
+        // A zero geometry is none: as an older dump.
+        assert_eq!(g(1_048_572, Some((0, 0)), dev), g(1_048_572, None, dev), "{dev}");
+        assert_eq!(g(32_768, Some((0, 63)), dev), g(32_768, None, dev), "{dev}");
+    }
+    // What mkfs.fat makes of the partition (whole tracks of the -g's
+    // sectors): the source's count wherever the source's count is whole
+    // tracks of its own geometry.
+    for (t, geo, part) in [
+        (1_562_589_u64, (255, 63), 1_562_624_u64),
+        (1_562_624, (64, 32), 1_562_624),
+        (614_376, (16, 63), 614_400),
+    ] {
+        for dev in targets {
+            let spt: u64 = g(t, Some(geo), dev).unwrap().split_once('/').unwrap().1.parse().unwrap();
+            assert_eq!(part / spt * spt, t, "{t} {dev}");
+        }
+    }
+    // An older dump (no heads, no sectors per track): as before, no -g for
+    // whole 63-sector tracks but on NVMe.
+    assert_eq!(g(1_562_589, None, "/dev/nvme0n1p1").as_deref(), Some("32/63"));
+    for dev in ["/dev/mmcblk0p1", "/dev/vda1", "/dev/sdq1"] {
+        assert_eq!(g(1_562_589, None, dev), None, "{dev}");
+        assert_eq!(g(32_768, None, dev).as_deref(), Some("2/32"), "{dev}");
+    }
+}
+
 /// OG4 C-LOAD (H7-09's -M, Linux): a FAT's media byte other than 0xf8 goes
 /// to mkfs.fat as the source's, in the spellings dump writes (0x-hex text,
 /// as the corpus's three 0xf0 BSD ESPs have it) and as a plain number.
@@ -2423,7 +2541,7 @@ fn legacy_pool_keeps_its_version() {
     let create = |v: &Value| {
         let t = text(built_from(&v.compact(), &[]).stage(Stage::Assemble));
         t.lines()
-            .find(|l| l.starts_with("zpool create "))
+            .find(|l| l.contains("zpool create "))
             .unwrap_or_else(|| panic!("no zpool create in\n{t}"))
             .to_string()
     };
@@ -2461,6 +2579,172 @@ fn legacy_pool_keeps_its_version() {
     let mut v28 = src.clone();
     set(&mut v28, &at(&["properties", "version"]), 28u64.into());
     assert!(create(&v28).contains(" -o version=28 "));
+}
+
+/// F6 (the user's decision of 2026-12-16): the restored pool is made, and
+/// imported again by the open stage, under the source's hostid (its label's
+/// in the dump), spl's put back after, so every label it writes, its
+/// export's too, carries the source's hostid, not the rescue system's.  A
+/// label without one (or with one of more than 32 bits): as before.
+#[test]
+fn zfs_pool_made_and_imported_under_the_source_hostid() {
+    let j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/debian13-zfs/src.json"
+    ))
+    .unwrap();
+    let src = crate::json::parse(&j).unwrap();
+    let h = src
+        .at(&["storage", "zfs", "pools_from_labels", "0", "hostid"])
+        .and_then(Value::as_u64)
+        .unwrap();
+    let param = "/sys/module/spl/parameters/spl_hostid";
+    let set = format!("{{ echo {h} > {param}; }} 2>/dev/null");
+    let back = format!(r#"pb; exit $s"#);
+    let b = built_from(&j, &[]);
+    let asm = text(b.stage(Stage::Assemble));
+    let create = asm.lines().find(|l| l.contains("zpool create ")).expect(&asm);
+    let (i, c, k) = (
+        create.find(&set).expect(create),
+        create.find("zpool create ").unwrap(),
+        create.find(&back).expect(create),
+    );
+    assert!(create.starts_with("sh -c 'ho=; pb() { "), "{create}");
+    assert!(create.contains(&format!(r#"[ -z "$ho" ] || {{ echo "$ho" > {param}; }} 2>/dev/null || echo "warning: spl_hostid can not be put back"#)), "{create}");
+    assert!(i < c && c < k && create.ends_with("; exit $s'"), "{create}");
+    assert!(create.contains(" 9>&-; s=$?; pb; exit $s'"), "{create}");
+    assert!(asm.contains(&format!("under the source's hostid 0x{h:08x}")), "{asm}");
+    let open = text(b.stage(Stage::Open));
+    let import = open.lines().find(|l| l.contains("zpool import ")).expect(&open);
+    let (i, c, k) = (
+        import.find(&set).expect(import),
+        import.find("zpool import ").unwrap(),
+        import.find(&back).expect(import),
+    );
+    assert!(import.contains(">/dev/null 2>&1 && exit 0; ho=; pb() { "), "{import}");
+    assert!(i < c && c < k && import.ends_with(" 9>&-; s=$?; pb; exit $s'"), "{import}");
+    assert!(b.stage(Stage::Assemble).iter().chain(b.stage(Stage::Open)).any(|c| c.warns));
+    // No hostid in the label, or one spl can't hold: no spl_hostid anywhere.
+    for to in [Value::Null, Value::from(1u64 << 32)] {
+        let mut v = src.clone();
+        if let Some(Value::Obj(o)) = v
+            .get_mut("storage")
+            .and_then(|s| s.get_mut("zfs"))
+            .and_then(|z| z.get_mut("pools_from_labels"))
+            .and_then(|p| match p {
+                Value::Arr(a) => a.first_mut(),
+                _ => None,
+            })
+        {
+            o.retain(|(k, _)| k != "hostid");
+            o.push(("hostid".into(), to.clone()));
+        }
+        let b = built_from(&v.compact(), &[]);
+        let all = text(b.stage(Stage::Assemble)) + &text(b.stage(Stage::Open)) + &text(b.stage(Stage::Close));
+        assert!(!all.contains("spl_hostid"), "{to:?}: {all}");
+        assert!(all.lines().any(|l| l.starts_with("zpool create ")), "{all}");
+    }
+}
+
+/// F6's spl_hostid, put back however the shell that set it ends (the
+/// review of 2026-12-16): the script `under_hostid` makes traps SIGHUP,
+/// SIGINT and SIGTERM (load passes its SIGTERM and SIGHUP to the shell
+/// alone; a Ctrl-C reaches the group) and its own exit, puts the value
+/// back once, after the command, keeping the command's status (128 + the
+/// signal's number when one stopped it), warns when the put-back fails,
+/// loads spl first, and holds a lock from the save to the put-back, which
+/// the command doesn't hold.
+#[test]
+fn hostid_script_puts_spl_hostid_back() {
+    let s = under_hostid(0x1234_5678, &["X=1".into()], "zpool create p d", &["Y=2".into()]);
+    let p = "/sys/module/spl/parameters/spl_hostid";
+    let at = |w: &str| s.find(w).unwrap_or_else(|| panic!("{w}: {s}"));
+    // The put-back: the traps cleared and the signals ignored first, then
+    // the value (a warning when it can't be written), then POST's.
+    assert!(s.starts_with(r#"ho=; pb() { trap "" HUP INT TERM; trap - EXIT; [ -z "$ho" ] || { echo "$ho" > "#), "{s}");
+    assert!(at(r#"2>/dev/null || echo "warning: spl_hostid can not be put back to $ho"#) < at("; Y=2; }; "));
+    for w in [r#"trap pb EXIT; "#, r#"trap "pb; exit 129" HUP; "#, r#"trap "pb; exit 130" INT; "#, r#"trap "pb; exit 143" TERM; "#] {
+        assert!(at(w) < at("flock 9"), "{w}: {s}");
+    }
+    // The lock, then spl, then the save and set, PRE, the command without
+    // the lock's descriptor, and the put-back with its status.
+    let order = [
+        "exec 9>>/run/bko-holt-spl-hostid.lock; flock 9; fi; ",
+        &format!("[ -e {p} ] || modprobe -q zfs 2>/dev/null; "),
+        &format!("ho=$(cat {p} 2>/dev/null) && {{ echo 305419896 > {p}; }} 2>/dev/null || {{ ho=; echo \"warning: spl_hostid can not be set to the source hostid 0x12345678"),
+        "; X=1; zpool create p d 9>&-; s=$?; pb; exit $s",
+    ];
+    for w in order.windows(2) {
+        assert!(at(w[0]) < at(w[1]), "{w:?}: {s}");
+    }
+    assert!(s.ends_with("; X=1; zpool create p d 9>&-; s=$?; pb; exit $s"), "{s}");
+}
+
+/// `hostid_script` run by sh, with a parameter file of its own: put back
+/// after the command (its status kept), after a SIGTERM to the shell alone
+/// (143, once the command has ended), with a warning when the file can't be
+/// written; and two at once take turns, so the second saves the first
+/// value, not the first one's hostid.
+#[test]
+fn hostid_script_run_puts_the_value_back() {
+    use std::process::{Command, Stdio};
+    let t = crate::testutil::TempDir::new("hostid-script");
+    let d = t.path();
+    let param = d.join("spl_hostid");
+    let (pp, lock) = (param.to_str().unwrap(), d.join("lock"));
+    let read = || std::fs::read_to_string(&param).unwrap().trim().to_string();
+    let start = |h: u64, cmd: &str| {
+        Command::new("sh")
+            .args(["-c", &hostid_script(pp, lock.to_str().unwrap(), h, &[], cmd, &[])])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let wait_for = |want: &str| {
+        let t0 = std::time::Instant::now();
+        while read() != want {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(20), "{want}: {}", read());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    // Its end: the command saw the source's, then the value before is back.
+    std::fs::write(&param, "7\n").unwrap();
+    let seen = d.join("seen");
+    let o = start(111, &format!("cat {pp} > {}; false", seen.display())).wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!((std::fs::read_to_string(&seen).unwrap().trim(), read().as_str()), ("111", "7"));
+    // A SIGTERM to the shell alone, while the command runs.
+    let c = start(222, "sleep 1");
+    wait_for("222");
+    assert!(crate::sys::send_signal(i32::try_from(c.id()).unwrap(), crate::sys::SIGTERM));
+    let o = c.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(143), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(read(), "7");
+    // A put-back that can't be written: a warning (the command's status).
+    // (A directory in its place: no write there, not even root's.)
+    let o = start(333, &format!("rm {pp} && mkdir {pp}")).wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(0));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("warning: spl_hostid can not be put back to 7, so "), "{err}");
+    std::fs::remove_dir(&param).unwrap();
+    // Two at once, where flock is: the second waits for the first's put-back.
+    let have_flock = Command::new("sh")
+        .args(["-c", "command -v flock"])
+        .stdout(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !have_flock {
+        return;
+    }
+    std::fs::write(&param, "7\n").unwrap();
+    let a = start(444, "sleep 1");
+    wait_for("444");
+    // Without the lock, B would save A's 444 and put it back last.
+    let b = start(555, "sleep 1.5");
+    assert_eq!(a.wait_with_output().unwrap().status.code(), Some(0));
+    assert_eq!(b.wait_with_output().unwrap().status.code(), Some(0));
+    assert_eq!(read(), "7");
 }
 
 #[test]
@@ -5429,6 +5713,8 @@ fn leap16_uefi_grub_through_shim() {
         accepted: BTreeSet::new(),
         unmade: BTreeSet::new(),
         own_first: None,
+        unlisted_btrfs_ways: vec![],
+        unlisted_globs: vec![],
         grub_efi_written: None,
     };
     assert_eq!(b.bootloader_id(), "opensuse");
@@ -8037,6 +8323,8 @@ fn zfs_create_time_properties() {
         accepted: BTreeSet::new(),
         unmade: BTreeSet::new(),
         own_first: None,
+        unlisted_btrfs_ways: vec![],
+        unlisted_globs: vec![],
         grub_efi_written: None,
     };
     let props = b.ds_props(&ds, false);
@@ -8798,6 +9086,8 @@ fn vg_text() {
             accepted: BTreeSet::new(),
             unmade: BTreeSet::new(),
             own_first: None,
+            unlisted_btrfs_ways: vec![],
+            unlisted_globs: vec![],
             grub_efi_written: None,
         };
         let mut out = vec![];
@@ -10640,12 +10930,18 @@ fn atimes_apart_never_through_a_mount() {
 /// twice, and its atimes come back as without RUN_KEEP's, through
 /// atimes-back's calls; T/run's own too, though T/run's apart listing reads
 /// it after "before" recorded it.
+///
+/// The tree is `Tree::hidden`: another reader of its directories meanwhile
+/// (the du -sk that HoltTest2's gate:holt runs over its RAM directory every
+/// 0.2 s) moved T/run's and T/run/other's atimes as a read of the script's
+/// own would (relatime: the 1000000000 set is older than their ctime), and
+/// "before" recorded the read's time.
 #[test]
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn atimes_run_keep_lists_the_rest_apart() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::process::Command;
-    let t = crate::testutil::Tree::new("atimes-keep");
+    let t = crate::testutil::Tree::hidden("atimes-keep");
     t.file("/run/mnt/data/f", "f")
         .symlink("/run/shm", "/dev/shm")
         .file("/run/other/x", "x")
@@ -10694,14 +10990,12 @@ fn atimes_run_keep_lists_the_rest_apart() {
     assert_eq!(gz("atimes.before.run.gz"), ["/run/other", "/run/other/x", "/run/shm"].map(String::from));
     assert_eq!(gz("atimes.before.dev.gz"), ["/dev", "/dev/fd"].map(String::from));
     // T/run as "before" recorded it: what the restore set, not a read's.
-    assert!(
-        std::process::Command::new("bash")
-            .args(["-c", &format!("gzip -dc {}/atimes.before.gz | tr '\\0' '\\n' | grep -qx '1000000000.0000000000\t{root}/run'", shell_quote(&run))])
-            .status()
-            .unwrap()
-            .success(),
-        "T/run's record"
-    );
+    let rec = std::process::Command::new("bash")
+        .args(["-c", &format!("gzip -dc {}/atimes.before.gz | tr '\\0' '\\n' | grep -x '[^\t]*\t{root}/run'", shell_quote(&run))])
+        .output()
+        .unwrap();
+    let rec = String::from_utf8_lossy(&rec.stdout);
+    assert_eq!(rec.trim_end(), format!("1000000000.0000000000\t{root}/run"), "T/run's record");
     for f in all {
         touch("@2000000000", f);
     }

@@ -221,6 +221,39 @@ fn probe_2_a_partition_the_boot_does_without_is_a_warning() {
     );
 }
 
+/// Audit b5 mount-unit-warning-wording: md0p1 mounted at /data by an
+/// enabled systemd data.mount, no fstab line, reads in the dump as a hand
+/// mount does (the dump reads no .mount units).  The restored unit does
+/// mount it at boot: it waited 90 s for the device, and one
+/// local-fs.target requires stopped the boot in emergency mode, on
+/// origin/main as on the fix.  The WARNING said "nothing mounts them at
+/// boot"; it now says what holds, and what such a unit does.  The plan is
+/// as before: no problem, the array made.
+#[test]
+fn audit_b5_the_md_partition_warning_names_a_mount_unit() {
+    for (opts, mounted) in [(None, true), (Some("defaults,nofail"), true)] {
+        let b = planned(&partitioned_md_at(opts, mounted));
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let w: Vec<&str> = b
+            .notes
+            .iter()
+            .map(String::as_str)
+            .filter(|n| n.starts_with("WARNING: md array md0 has a partition table"))
+            .collect();
+        assert_eq!(w.len(), 1, "{:?}", b.notes);
+        let w = w[0];
+        assert!(!w.contains("nothing mounts them at boot"), "{w}");
+        assert!(
+            w.contains("no fstab line the boot waits for names them (theirs, if any, are nofail or noauto)")
+                && w.contains("such as a systemd .mount unit, finds no device")
+                && w.contains("90 s")
+                && w.contains("emergency mode if local-fs.target requires that unit"),
+            "{w}"
+        );
+        assert!(lines(&b, Stage::Assemble).contains("mdadm --create"));
+    }
+}
+
 /// The dump's word on an unmounted md partition matches load's: a restore
 /// doesn't make it (it said "makes it anew, empty", and load refused).
 #[test]

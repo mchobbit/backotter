@@ -3365,9 +3365,14 @@ impl Builder<'_> {
     /// noauto), a crypttab line or a stack on it needs is a problem: its
     /// files would land on the filesystem above and the boot would stop.
     /// One that only nofail or noauto fstab lines, a mount or the backup
-    /// name is a WARNING note: the restored system boots, as it did before
-    /// this was checked, with those files in the filesystem above.  One
-    /// that only swap or nothing uses is a note.
+    /// name is a WARNING note: the restored system boots as it did before
+    /// this was checked, with those files in the filesystem above.  The
+    /// dump reads no systemd .mount units, so one of those is not told
+    /// apart from a mount by hand: its restored unit waits for the device
+    /// at boot (90 s), and one local-fs.target requires stops the boot, as
+    /// on origin/main; the WARNING says so (audit b5
+    /// mount-unit-warning-wording).  One that only swap or nothing uses is
+    /// a note.
     fn md_partitions(&mut self, v: &Value, name: &str) {
         let parts: Vec<(String, String)> = v
             .get("partitions")
@@ -3469,7 +3474,7 @@ impl Builder<'_> {
         }
         if !soft.is_empty() {
             self.notes.push(format!(
-                "WARNING: md array {name} has a partition table, and its partitions {} are in use: bko-holt load makes no partitions inside an md array, so they won't come back; the array is made without them, what the backup has under their mount points is restored into the filesystem above, and nothing mounts them at boot (their fstab lines, if any, are nofail or noauto); to keep them, put the filesystems on the array itself (or on partitions under it), then dump and back up again",
+                "WARNING: md array {name} has a partition table, and its partitions {} are in use: bko-holt load makes no partitions inside an md array, so they won't come back; the array is made without them, what the backup has under their mount points is restored into the filesystem above, and no fstab line the boot waits for names them (theirs, if any, are nofail or noauto); but whatever else mounts them at boot, such as a systemd .mount unit, finds no device: the boot waits for it (90 s by default), and stops in emergency mode if local-fs.target requires that unit, so disable it on the restored system; to keep them, put the filesystems on the array itself (or on partitions under it), then dump and back up again",
                 soft.join(", ")
             ));
         }

@@ -520,7 +520,8 @@ class PolicyBlames(unittest.TestCase):
             raise OSError(errno.ENODATA, "no label")
         stdin = io.TextIOWrapper(io.BytesIO(b"".join(os.fsencode(p) + b"\0" for p in paths)))
         stdout, stderr = io.TextIOWrapper(io.BytesIO()), io.StringIO()
-        with mock.patch.dict(sys.modules, {"selinux": sel}), mock.patch("os.getxattr", getxattr), \
+        # (create: macOS's os has no getxattr; the snippet runs on Linux, and this stands in for it.)
+        with mock.patch.dict(sys.modules, {"selinux": sel}), mock.patch("os.getxattr", getxattr, create=True), \
                 mock.patch.object(sys, "argv", ["-c", str(root), str(image), str(fc)]), \
                 mock.patch.object(sys, "stdin", stdin), mock.patch.object(sys, "stdout", stdout), \
                 mock.patch.object(sys, "stderr", stderr):
@@ -985,8 +986,10 @@ case $1 in /sys/class/block/{p}1/start) echo 2048 ;; /sys/class/block/{p}3/start
         setup script with its paths moved there."""
         self.cmd = self.out(f"kernel_cmdline {BTRFS} {UUID}").strip()
         self.root = root = self.t / "r"
-        for d in ("etc/default", "etc/kernel", "boot/loader/entries", "boot/grub2", "root"):
+        for d in ("etc/default", "etc/kernel", "boot/loader/entries", "boot/grub2", "root", "proc/sys/kernel"):
             (root / d).mkdir(parents=True)
+        # The guest's host name, which the setup prints last (a Mac has no /proc).
+        (root / "proc/sys/kernel/hostname").write_text("ultramarine45\n")
         (root / "etc/default/grub").write_text(self.out(f'grub_defaults_text "$(grub_args {UUID})"'))
         (root / "etc/kernel/cmdline").write_text(self.cmd + " \n")
         os.chmod(root / "etc/kernel/cmdline", 0o640)
@@ -1003,7 +1006,7 @@ case $1 in /sys/class/block/{p}1/start) echo 2048 ;; /sys/class/block/{p}3/start
         self.exe("grub2-mkconfig", f"#!/bin/sh\n[ \"$1 $2\" = \"-o /boot/grub2/grub.cfg\" ] || exit 9\n{mkconfig}\n"
                                    f"echo blscfg >{root}/boot/grub2/grub.cfg\necho done\n")
         s = self.setup_script()
-        for path in ("/etc/default/grub", "/etc/kernel/cmdline", "/boot/loader/entries", "/root/"):
+        for path in ("/etc/default/grub", "/etc/kernel/cmdline", "/boot/loader/entries", "/root/", "/proc/sys/kernel/hostname"):
             s = s.replace(path, f"{root}{path}")
         # (grub2-mkconfig's -o stays as it is: the fake checks it.)
         return s.replace("/boot/grub2/grub.cfg || {", f"{root}/boot/grub2/grub.cfg || {{")

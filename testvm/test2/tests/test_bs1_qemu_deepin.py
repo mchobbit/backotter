@@ -21,6 +21,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
+
 if os.geteuid() == 0:
     raise unittest.SkipTest("BackShot1's tests don't run as root")
 
@@ -199,7 +202,8 @@ class Deepin(unittest.TestCase):
                 t.join()
 
     def test_monitor_key(self):
-        with tempfile.TemporaryDirectory() as d, socket.socket(socket.AF_UNIX) as s, mock.patch.object(time, "sleep"):
+        d = shtools.sock_dir(self)     # (TMPDIR's is too long a socket path on a Mac)
+        with socket.socket(socket.AF_UNIX) as s, mock.patch.object(time, "sleep"):
             s.bind(f"{d}/m")
             s.listen()
             got = []

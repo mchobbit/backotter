@@ -321,9 +321,9 @@ class Script(unittest.TestCase):
 
     def test_events(self):
         """QEMU's own words: a guest's reset is one, the host's another."""
-        (self.t / "w").mkdir()
+        w = shtools.sock_dir(self)     # (TMPDIR's is too long a socket path on a Mac)
         srv = socket.socket(socket.AF_UNIX)
-        srv.bind(str(self.t / "w/events-rescue.sock"))
+        srv.bind(str(w / "events-rescue.sock"))
         srv.listen(1)
         self.addCleanup(srv.close)
 
@@ -342,7 +342,7 @@ class Script(unittest.TestCase):
             c.close()
         th = threading.Thread(target=serve, daemon=True)
         th.start()
-        r = subprocess.run([BASH, "-c", f"set -euo pipefail\nW={self.t}/w\nev_pid=\n" + function("events") + function("resets_n")
+        r = subprocess.run([BASH, "-c", f"set -euo pipefail\nW={w}\nev_pid=\n" + function("events") + function("resets_n")
                             + 'echo "$(resets_n none 2>/dev/null)"; events rescue; wait "$ev_pid"; cat "$W/resets-rescue.log"; resets_n rescue'],
                            capture_output=True, text=True, timeout=60)
         th.join(10)

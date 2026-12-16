@@ -319,7 +319,9 @@ class CalamaresStandIn(unittest.TestCase):
     fake module."""
 
     def setUp(self):
-        self.t = Path(tempfile.mkdtemp(prefix="tux-cala-"))
+        # Resolved: the module asserts its cwd (os.getcwd(), a real path) is its file's
+        # directory, and a Mac's TMPDIR is under /var, a link to /private/var.
+        self.t = Path(tempfile.mkdtemp(prefix="tux-cala-")).resolve()
         self.addCleanup(shutil.rmtree, self.t, True)
         r = subprocess.run([BASH, "-c", function("cala_runner") + "cala_runner"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)

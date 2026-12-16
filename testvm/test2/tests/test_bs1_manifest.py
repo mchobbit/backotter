@@ -1031,6 +1031,13 @@ class AlpineMkinitfs(unittest.TestCase):
         put(self.root, M.MKINITFS_CONF, self.WAS)
         put(self.root, "etc/alpine-release", "3.24.3\n")
         self.disks = {"nvme0n1p3", "mmcblk0p2"}
+        if not hasattr(os, "listxattr"):
+            # macOS: no os.listxattr (Linux's and FreeBSD's rescue reads them); the
+            # word in mkinitfs.conf is what this class checks, not the xattrs column.
+            # (Before root_disks' cleanup: test_root_disks_through_the_stack reads it last.)
+            p = mock.patch.object(M, "xattrs", lambda p: "-")
+            p.start()
+            self.addCleanup(p.stop)
         self.addCleanup(setattr, M, "root_disks", M.root_disks)
         M.root_disks = lambda root: self.disks
 

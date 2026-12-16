@@ -154,6 +154,13 @@ esac
         self.assertEqual(r.returncode, 0, r.stderr)
         return r
 
+    @staticmethod
+    def marked(out):
+        """The tree lines mount_unlisted put in UNLISTED (PATH<tab>MP<tab>FS<tab>unlisted),
+        not the word anywhere: the temp dir in a note's path may hold it
+        (t2 self-test names it after this module)."""
+        return [x for x in out.splitlines() if x.endswith("\tunlisted") and x.count("\t") == 3]
+
     def test_by_partuuid_with_ro_mount(self):
         p3 = self.node("nvme0n1p3")
         (self.by_partuuid / PARTUUID).symlink_to(p3)
@@ -172,13 +179,13 @@ esac
         r = self.mount(layout())
         # Only the one on the internal disk: a copy elsewhere is passed over.
         self.assertIn(f"bko-holt ro-mount -t ext4 {p3} {self.ro}/mnt/debian", self.logged())
-        self.assertIn("\tunlisted", r.stdout)
+        self.assertEqual(len(self.marked(r.stdout)), 1, r.stdout)
 
     def test_two_with_that_uuid_on_the_disk(self):
         a, b = self.node("nvme0n1p3"), self.node("nvme0n1p6")
         self.fakes({a: ("ext4", FSUUID), b: ("ext4", FSUUID)})
         r = self.mount(layout())
-        self.assertNotIn("unlisted", r.stdout)
+        self.assertEqual(self.marked(r.stdout), [], r.stdout)
         self.assertIn(f"no device has its PARTUUID {PARTUUID} or UUID {FSUUID}", r.stdout)
         self.assertFalse([x for x in self.logged() if x.startswith(("mount", "bko-holt"))])
 
@@ -189,7 +196,7 @@ esac
         doc["storage"]["backup_sources"].pop(2)
         r = self.mount(doc)
         self.assertIn("/srv (ext4) was in the backup and isn't mounted now; not mounted for the tree: it is on an encrypted volume", r.stdout)
-        self.assertNotIn("unlisted", r.stdout)
+        self.assertEqual(self.marked(r.stdout), [], r.stdout)
 
     def test_another_filesystem_or_none(self):
         p3 = self.node("nvme0n1p3")
@@ -199,7 +206,7 @@ esac
             self.fakes({p3: got})
             r = self.mount(layout())
             self.assertIn(want, r.stdout)
-            self.assertNotIn("unlisted", r.stdout)
+            self.assertEqual(self.marked(r.stdout), [], r.stdout)
         self.assertFalse([x for x in self.logged() if x.startswith(("mount", "bko-holt"))])
 
     def test_vfat_plain_ro_mount(self):
@@ -223,7 +230,7 @@ esac
         # Not in the kernel: no log replay to be had read-only, so left out.
         r = self.mount(doc, have="/\n/boot/efi\n/mnt/debian")
         self.assertIn("the btrfs subvolume /@data of a filesystem nothing mounts", r.stdout)
-        self.assertNotIn("unlisted", r.stdout)
+        self.assertEqual(self.marked(r.stdout), [], r.stdout)
         # In the kernel (/sys/fs/btrfs/UUID): a second mount, by subvol=.
         (self.sysbtrfs / fsu).mkdir()
         r = self.mount(doc, have="/\n/boot/efi\n/mnt/debian")
@@ -236,7 +243,7 @@ esac
         self.fakes({p3: ("ext4", FSUUID)}, mount_rc=1)
         r = self.mount(layout())
         self.assertIn("the read-only mount of", r.stdout)
-        self.assertNotIn("unlisted", r.stdout)
+        self.assertEqual(self.marked(r.stdout), [], r.stdout)
 
     def test_zfs_said(self):
         self.fakes({})

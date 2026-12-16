@@ -641,7 +641,17 @@ this spec left it open, and what later steps fill in:
   machine's).  A checked snapshot's is never passed over; when every
   snapshot read is such, the newest is judged (refused) as before.
 - The bundle's SHA256SUMS (`/usr/local/lib/backotter`) is checked each
-  run; a mismatch stops it (exit 1).
+  run; a mismatch stops it (exit 1).  Its folder, that folder's parents
+  and each file must be closed to other users' writes (a sticky folder
+  root owns is allowed); no link is followed.
+- Review of BB6: system.json (step 1, the hardware check) is read from
+  the newest snapshot not tagged `bko-damaged` whose tree the index
+  still has; when none of up to 64 can be read, the install-ID check
+  passes (the `repository_id` check still holds).  `check --repair`
+  tags a snapshot whose tree was lost `bko-unchecked` and
+  `bko-damaged`; any other failed check keeps the damage mark (exit 1).
+  A drive mounted under a folder others can write is not used: the run
+  mounts it itself.
 
 ## Consistency model
 

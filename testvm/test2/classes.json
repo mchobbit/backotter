@@ -158,7 +158,8 @@
                         "testvm/make-debian-hostile.sh", "testvm/make-deepin.sh",
                         "testvm/make-midnightbsd.sh", "testvm/make-nobara.sh", "testvm/make-peppermint.sh",
                         "testvm/make-sparky.sh", "testvm/make-foreign-fallback.sh", "testvm/holttest1d/boot-on-load-nvram.sh",
-                        "testvm/make-unlisted-mount.sh", "testvm/holttest1d/check-unlisted-mount.sh"]
+                        "testvm/make-unlisted-mount.sh", "testvm/holttest1d/check-unlisted-mount.sh",
+                        "testvm/make-debian14.sh"]
   },
   "arm64": {
     "about": "docs/design/arm64.md A6: the arm64 guests on Bigfoot. plan.py (arch_classes) merges this block into stic and holt only for a run whose --hosts has an arm64 host, and a cell of an -arm64 guest is in a word's universe only then (Ctx.arch_ok), so an amd64 run's cells, counts and plans are as without it. Bigfoot is no default host until HostTest2 and one representative per family pass on it (testvm/HOSTS.md), and 1ARM stays out of HoltTest2All until then (Decision 7). The +img cells wait for an arm64 image in images/ that ImgTest2 pins (A4's is a private build): testvm/arm64/a6-run.sh runs 1ARM +img by hand.",

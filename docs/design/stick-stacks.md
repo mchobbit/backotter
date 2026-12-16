@@ -1540,7 +1540,16 @@ and test_bs2_slim lacked deepin25 (main fails it too, 536d3aa3).
   to the source's (its label's, `pools_from_labels[].hostid` in the
   dump, holt-json.md) and puts it back after, so the restored labels
   carry the source's hostid, not the stick's; when the parameter can't
-  be set it warns and goes on.  Owed: re-blessed golden plans (the Linux
+  be set it warns and goes on.  The review of F6 (2026-12-16): the value
+  is put back on a SIGHUP, SIGINT or SIGTERM to the `sh -c` too (a trap,
+  once, a failed put-back a warning), under a lock (`flock
+  /run/bko-holt-spl-hostid.lock`, one load at a time), spl loaded first
+  (`modprobe zfs`); source open mounts a BE's children by path, parents
+  first (as load), and only those whose name, path and place the state
+  can read back (`state::tree_be_kept`), the rest as before with a note;
+  bko-stick-lib's `be_copies_dir` refuses `.`/`..` components, not names
+  with `..` in them.  Left as reported: BE paths nesting, illumos'
+  min-ashift, the pool label's hostname (the stick's).  Owed: re-blessed golden plans (the Linux
   ZFS corpus guests' create lines), HoltTest2 reruns of those guests,
   the judge comparison (Q40: void-zbm-enc's BE contents and every ZFS
   guest's label hostid), Q40 with `zfs_be` expected for void-zbm-enc.

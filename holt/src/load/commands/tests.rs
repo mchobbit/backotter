@@ -2533,8 +2533,8 @@ fn zfs_pool_made_and_imported_under_the_source_hostid() {
         .and_then(Value::as_u64)
         .unwrap();
     let param = "/sys/module/spl/parameters/spl_hostid";
-    let set = format!("echo {h} > {param}");
-    let back = format!(r#"[ -z "$ho" ] || echo "$ho" > {param}"#);
+    let set = format!("{{ echo {h} > {param}; }} 2>/dev/null");
+    let back = format!(r#"pb; exit $s"#);
     let b = built_from(&j, &[]);
     let asm = text(b.stage(Stage::Assemble));
     let create = asm.lines().find(|l| l.contains("zpool create ")).expect(&asm);
@@ -2543,8 +2543,10 @@ fn zfs_pool_made_and_imported_under_the_source_hostid() {
         create.find("zpool create ").unwrap(),
         create.find(&back).expect(create),
     );
-    assert!(create.starts_with("sh -c 'ho=$(cat "), "{create}");
+    assert!(create.starts_with("sh -c 'ho=; pb() { "), "{create}");
+    assert!(create.contains(&format!(r#"[ -z "$ho" ] || {{ echo "$ho" > {param}; }} 2>/dev/null || echo "warning: spl_hostid can not be put back"#)), "{create}");
     assert!(i < c && c < k && create.ends_with("; exit $s'"), "{create}");
+    assert!(create.contains(" 9>&-; s=$?; pb; exit $s'"), "{create}");
     assert!(asm.contains(&format!("under the source's hostid 0x{h:08x}")), "{asm}");
     let open = text(b.stage(Stage::Open));
     let import = open.lines().find(|l| l.contains("zpool import ")).expect(&open);
@@ -2553,8 +2555,8 @@ fn zfs_pool_made_and_imported_under_the_source_hostid() {
         import.find("zpool import ").unwrap(),
         import.find(&back).expect(import),
     );
-    assert!(import.contains(">/dev/null 2>&1 || { ho=$(cat "), "{import}");
-    assert!(i < c && c < k && import.ends_with("exit $s; }'"), "{import}");
+    assert!(import.contains(">/dev/null 2>&1 && exit 0; ho=; pb() { "), "{import}");
+    assert!(i < c && c < k && import.ends_with(" 9>&-; s=$?; pb; exit $s'"), "{import}");
     assert!(b.stage(Stage::Assemble).iter().chain(b.stage(Stage::Open)).any(|c| c.warns));
     // No hostid in the label, or one spl can't hold: no spl_hostid anywhere.
     for to in [Value::Null, Value::from(1u64 << 32)] {
@@ -2576,6 +2578,107 @@ fn zfs_pool_made_and_imported_under_the_source_hostid() {
         assert!(!all.contains("spl_hostid"), "{to:?}: {all}");
         assert!(all.lines().any(|l| l.starts_with("zpool create ")), "{all}");
     }
+}
+
+/// F6's spl_hostid, put back however the shell that set it ends (the
+/// review of 2026-12-16): the script `under_hostid` makes traps SIGHUP,
+/// SIGINT and SIGTERM (load passes its SIGTERM and SIGHUP to the shell
+/// alone; a Ctrl-C reaches the group) and its own exit, puts the value
+/// back once, after the command, keeping the command's status (128 + the
+/// signal's number when one stopped it), warns when the put-back fails,
+/// loads spl first, and holds a lock from the save to the put-back, which
+/// the command doesn't hold.
+#[test]
+fn hostid_script_puts_spl_hostid_back() {
+    let s = under_hostid(0x1234_5678, &["X=1".into()], "zpool create p d", &["Y=2".into()]);
+    let p = "/sys/module/spl/parameters/spl_hostid";
+    let at = |w: &str| s.find(w).unwrap_or_else(|| panic!("{w}: {s}"));
+    // The put-back: the traps cleared and the signals ignored first, then
+    // the value (a warning when it can't be written), then POST's.
+    assert!(s.starts_with(r#"ho=; pb() { trap "" HUP INT TERM; trap - EXIT; [ -z "$ho" ] || { echo "$ho" > "#), "{s}");
+    assert!(at(r#"2>/dev/null || echo "warning: spl_hostid can not be put back to $ho"#) < at("; Y=2; }; "));
+    for w in [r#"trap pb EXIT; "#, r#"trap "pb; exit 129" HUP; "#, r#"trap "pb; exit 130" INT; "#, r#"trap "pb; exit 143" TERM; "#] {
+        assert!(at(w) < at("flock 9"), "{w}: {s}");
+    }
+    // The lock, then spl, then the save and set, PRE, the command without
+    // the lock's descriptor, and the put-back with its status.
+    let order = [
+        "exec 9>>/run/bko-holt-spl-hostid.lock; flock 9; fi; ",
+        &format!("[ -e {p} ] || modprobe -q zfs 2>/dev/null; "),
+        &format!("ho=$(cat {p} 2>/dev/null) && {{ echo 305419896 > {p}; }} 2>/dev/null || {{ ho=; echo \"warning: spl_hostid can not be set to the source hostid 0x12345678"),
+        "; X=1; zpool create p d 9>&-; s=$?; pb; exit $s",
+    ];
+    for w in order.windows(2) {
+        assert!(at(w[0]) < at(w[1]), "{w:?}: {s}");
+    }
+    assert!(s.ends_with("; X=1; zpool create p d 9>&-; s=$?; pb; exit $s"), "{s}");
+}
+
+/// `hostid_script` run by sh, with a parameter file of its own: put back
+/// after the command (its status kept), after a SIGTERM to the shell alone
+/// (143, once the command has ended), with a warning when the file can't be
+/// written; and two at once take turns, so the second saves the first
+/// value, not the first one's hostid.
+#[test]
+fn hostid_script_run_puts_the_value_back() {
+    use std::process::{Command, Stdio};
+    let t = crate::testutil::TempDir::new("hostid-script");
+    let d = t.path();
+    let param = d.join("spl_hostid");
+    let (pp, lock) = (param.to_str().unwrap(), d.join("lock"));
+    let read = || std::fs::read_to_string(&param).unwrap().trim().to_string();
+    let start = |h: u64, cmd: &str| {
+        Command::new("sh")
+            .args(["-c", &hostid_script(pp, lock.to_str().unwrap(), h, &[], cmd, &[])])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let wait_for = |want: &str| {
+        let t0 = std::time::Instant::now();
+        while read() != want {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(20), "{want}: {}", read());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    // Its end: the command saw the source's, then the value before is back.
+    std::fs::write(&param, "7\n").unwrap();
+    let seen = d.join("seen");
+    let o = start(111, &format!("cat {pp} > {}; false", seen.display())).wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!((std::fs::read_to_string(&seen).unwrap().trim(), read().as_str()), ("111", "7"));
+    // A SIGTERM to the shell alone, while the command runs.
+    let c = start(222, "sleep 1");
+    wait_for("222");
+    assert!(crate::sys::send_signal(i32::try_from(c.id()).unwrap(), crate::sys::SIGTERM));
+    let o = c.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(143), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(read(), "7");
+    // A put-back that can't be written: a warning (the command's status).
+    // (A directory in its place: no write there, not even root's.)
+    let o = start(333, &format!("rm {pp} && mkdir {pp}")).wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(0));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("warning: spl_hostid can not be put back to 7, so "), "{err}");
+    std::fs::remove_dir(&param).unwrap();
+    // Two at once, where flock is: the second waits for the first's put-back.
+    let have_flock = Command::new("sh")
+        .args(["-c", "command -v flock"])
+        .stdout(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !have_flock {
+        return;
+    }
+    std::fs::write(&param, "7\n").unwrap();
+    let a = start(444, "sleep 1");
+    wait_for("444");
+    // Without the lock, B would save A's 444 and put it back last.
+    let b = start(555, "sleep 1.5");
+    assert_eq!(a.wait_with_output().unwrap().status.code(), Some(0));
+    assert_eq!(b.wait_with_output().unwrap().status.code(), Some(0));
+    assert_eq!(read(), "7");
 }
 
 #[test]

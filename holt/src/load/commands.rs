@@ -80,20 +80,61 @@ fn settled(argv: &[&str]) -> Cmd {
 /// label it writes after carries it, its export's too.
 const SPL_HOSTID: &str = "/sys/module/spl/parameters/spl_hostid";
 
-/// The shell commands that set spl's hostid to HOSTID for the pool made or
-/// imported next, keeping the value before in `$ho` (`HOSTID_PUT_BACK`):
-/// the restored pool's labels then carry the source's hostid, not this
-/// system's (F6, the user's decision of 2026-12-16).  Where it can't be
-/// set, a warning, and the pool takes this system's, as before.
-pub(crate) fn hostid_set(hostid: u64) -> String {
-    format!(
-        "ho=$(cat {SPL_HOSTID} 2>/dev/null) && echo {hostid} > {SPL_HOSTID} 2>/dev/null || {{ ho=; echo \"warning: spl_hostid can not be set to the source hostid 0x{hostid:08x}, so the pool labels carry this system hostid until its first import\" >&2; }}"
-    )
+/// The lock the loads in one kernel take turns at spl's hostid under
+/// (`under_hostid`): two at once would each keep the other's value.
+const SPL_HOSTID_LOCK: &str = "/run/bko-holt-spl-hostid.lock";
+
+/// A `sh -c` script that runs CMD (shell words: the `zpool create` or
+/// `zpool import`) with spl's hostid set to HOSTID, PRE (more settings)
+/// after that and POST (theirs put back) after CMD: the restored pool's
+/// labels then carry the source's hostid, not this system's (F6, the user's
+/// decision of 2026-12-16).  Where it can't be set, a warning, and the pool
+/// takes this system's, as before.  The script exits with CMD's status.
+///
+/// - The value before is put back however the shell ends: by CMD's end, or
+///   by SIGHUP, SIGINT or SIGTERM (load passes its own SIGTERM and SIGHUP to
+///   the shell alone, `exec::wait_passing_term`; a Ctrl-C reaches its whole
+///   process group).  A trapped signal is taken when CMD has ended; the
+///   shell then exits 128 + its number.  The put-back runs once (it clears
+///   the traps first and ignores the signals while it runs), and a failed
+///   write of it is a warning.
+/// - One load at a time, between saving the value and putting it back:
+///   `flock` on `SPL_HOSTID_LOCK` (the stick's util-linux has it; without
+///   it, or without a /run to hold the lock, none), CMD not holding it.
+/// - spl loaded first (`modprobe zfs`, as zpool would load it): before it is,
+///   there is no spl_hostid to read or set, and the first pool made would
+///   carry this system's hostid with a warning.
+pub(crate) fn under_hostid(hostid: u64, pre: &[String], cmd: &str, post: &[String]) -> String {
+    hostid_script(SPL_HOSTID, SPL_HOSTID_LOCK, hostid, pre, cmd, post)
 }
 
-/// spl's hostid put back as `hostid_set` found it.
-pub(crate) const HOSTID_PUT_BACK: &str =
-    "[ -z \"$ho\" ] || echo \"$ho\" > /sys/module/spl/parameters/spl_hostid";
+/// `under_hostid` with the parameter file PARAM and the lock LOCK (a test's).
+fn hostid_script(
+    param: &str,
+    lock: &str,
+    hostid: u64,
+    pre: &[String],
+    cmd: &str,
+    post: &[String],
+) -> String {
+    let (p, l) = (shell_quote(param), shell_quote(lock));
+    let mut back = format!(
+        "[ -z \"$ho\" ] || {{ echo \"$ho\" > {p}; }} 2>/dev/null || echo \"warning: spl_hostid can not be put back to $ho, so a pool made or imported here before a reboot carries the source hostid 0x{hostid:08x}\" >&2"
+    );
+    for c in post {
+        back = format!("{back}; {c}");
+    }
+    let mut s = format!(
+        "ho=; pb() {{ trap \"\" HUP INT TERM; trap - EXIT; {back}; }}; trap pb EXIT; trap \"pb; exit 129\" HUP; trap \"pb; exit 130\" INT; trap \"pb; exit 143\" TERM; \
+         if command -v flock >/dev/null 2>&1 && (exec 9>>{l}) 2>/dev/null; then exec 9>>{l}; flock 9; fi; \
+         [ -e {p} ] || modprobe -q zfs 2>/dev/null; \
+         ho=$(cat {p} 2>/dev/null) && {{ echo {hostid} > {p}; }} 2>/dev/null || {{ ho=; echo \"warning: spl_hostid can not be set to the source hostid 0x{hostid:08x}, so the pool labels carry this system hostid until its first import\" >&2; }}; "
+    );
+    for c in pre {
+        s = format!("{s}{c}; ");
+    }
+    format!("{s}{cmd} 9>&-; s=$?; pb; exit $s")
+}
 
 /// What a pool made or imported under the source's HOSTID is, in a plan's
 /// words.
@@ -4370,7 +4411,7 @@ impl Builder<'_> {
 
     /// The hostid in the source's labels of pool NAME (the dump's
     /// `storage.zfs.pools_from_labels`), where load runs on Linux (spl's
-    /// hostid, `hostid_set`): what the restored pool is made and imported
+    /// hostid, `under_hostid`): what the restored pool is made and imported
     /// under (F6).  None without one, or with one of more than 32 bits.
     pub(crate) fn source_hostid(&self, name: &str) -> Option<u64> {
         if !self.fam.is_none_or(crate::other::Family::on_linux) {
@@ -4530,11 +4571,9 @@ impl Builder<'_> {
             said.push(format!("its vdevs' ashift {n}, as the source's"));
         }
         if let Some(h) = hostid {
-            pre.push(hostid_set(h));
-            post.insert(0, HOSTID_PUT_BACK.to_string());
             said.push(hostid_words(h));
         }
-        if pre.is_empty() {
+        if pre.is_empty() && hostid.is_none() {
             out.push(Cmd {
                 argv: a,
                 why: Some(why),
@@ -4546,7 +4585,10 @@ impl Builder<'_> {
                 .map(|w| shell_quote(w))
                 .collect::<Vec<_>>()
                 .join(" ");
-            let script = format!("{}; {create}; s=$?; {}; exit $s", pre.join("; "), post.join("; "));
+            let script = match hostid {
+                Some(h) => under_hostid(h, &pre, &create, &post),
+                None => format!("{}; {create}; s=$?; {}; exit $s", pre.join("; "), post.join("; ")),
+            };
             let mut c = Cmd::new(&["sh", "-c", &script]).why(format!("{why}; {}", said.join("; ")));
             if hostid.is_some() {
                 c = c.warns();

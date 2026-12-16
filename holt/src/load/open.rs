@@ -312,20 +312,14 @@ impl Builder<'_> {
         // Under the source's hostid, as assemble made it (F6): the labels
         // it writes from here on, the export's too, carry the source's.
         let hostid = self.source_hostid(name);
-        let import = match hostid {
+        let script = match hostid {
             Some(h) => format!(
-                "{{ {}; {import}; s=$?; {}; exit $s; }}",
-                super::commands::hostid_set(h),
-                super::commands::HOSTID_PUT_BACK
+                "zpool list -H -o name {qh} >/dev/null 2>&1 && exit 0; {}",
+                super::commands::under_hostid(h, &[], &import, &[])
             ),
-            None => import,
+            None => format!("zpool list -H -o name {qh} >/dev/null 2>&1 || {import}"),
         };
-        let mut c = Cmd::new(&[
-            "sh",
-            "-c",
-            &format!("zpool list -H -o name {qh} >/dev/null 2>&1 || {import}"),
-        ])
-        .why(format!(
+        let mut c = Cmd::new(&["sh", "-c", &script]).why(format!(
             "ZFS pool {name}: imported from its own disks, nothing made or mounted (unless {here} is imported already){}",
             hostid.map_or_else(String::new, |h| format!(", {}", super::commands::hostid_words(h)))
         ));

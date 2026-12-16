@@ -3199,12 +3199,14 @@ fn chimera_uefi_zfs_thinkpad() {
     // 0x12345678, spl's put back after, so the labels (the export's too)
     // carry the source's.
     let set = create
-        .find("echo 305419896 > /sys/module/spl/parameters/spl_hostid")
+        .find("{ echo 305419896 > /sys/module/spl/parameters/spl_hostid; }")
         .expect(create);
     let made = create.find("zpool create ").expect(create);
-    let back = create
-        .find(r#"[ -z "$ho" ] || echo "$ho" > /sys/module/spl/parameters/spl_hostid"#)
-        .expect(create);
+    let back = create.find(" 9>&-; s=$?; pb; exit $s").expect(create);
+    assert!(
+        create.contains(r#"pb() { trap "" HUP INT TERM; trap - EXIT; [ -z "$ho" ] || { echo "$ho" > /sys/module/spl/parameters/spl_hostid; }"#),
+        "{create}"
+    );
     assert!(set < made && made < back && create.ends_with("exit $s'"), "{create}");
     assert!(asm.contains("under the source's hostid 0x12345678"), "{asm}");
     assert!(asm.contains("zpool reguid -g 888 rpool\n"), "{asm}");

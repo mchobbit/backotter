@@ -781,22 +781,17 @@ impl Opener<'_> {
                 ));
                 continue;
             }
-            let all = std::iter::once((be.dataset.clone(), Some(be.path.clone()), be.legacy()))
-                .chain(be.children.iter().map(|c| (c.dataset.clone(), c.path.clone(), c.legacy())));
+            // Its children by path, parents first, as load mounts them
+            // (`find_be_mounts`): one at /var after one at /var/lib would
+            // hide it.
+            let mut kids: Vec<(String, String, bool)> = be
+                .children
+                .iter()
+                .filter_map(|c| c.path.clone().map(|p| (c.dataset.clone(), p, c.legacy())))
+                .collect();
+            kids.sort_by(|a, b| a.1.cmp(&b.1));
+            let all = std::iter::once((be.dataset.clone(), be.path.clone(), be.legacy())).chain(kids);
             for (i, (ds, path, legacy)) in all.enumerate() {
-                let Some(path) = path else {
-                    continue;
-                };
-                // The state keeps only names it can read back (`tree_bes_of`).
-                if !ds.bytes().all(|b| b.is_ascii_graphic() && b != b',' && b != b'\\') {
-                    self.note(format!(
-                        "ZFS {ds}: a name with a space, comma or backslash, which the backup's state can't keep: not backed up"
-                    ));
-                    if i == 0 {
-                        break;
-                    }
-                    continue;
-                }
                 let Some(rel) = path
                     .strip_prefix(be_dir)
                     .and_then(|r| r.strip_prefix('/'))
@@ -805,6 +800,17 @@ impl Opener<'_> {
                     continue;
                 };
                 let at = format!("{dir}/{rel}");
+                // The state keeps only what it can read back (`tree_bes_of`),
+                // its name, path and place alike.
+                if !crate::source::state::tree_be_kept(&ds, &path, &at) {
+                    self.note(format!(
+                        "ZFS {ds}: its name or mount point ({path}) has a space, comma, backslash or a byte outside printable ASCII, which the backup's state can't keep: not backed up"
+                    ));
+                    if i == 0 {
+                        break;
+                    }
+                    continue;
+                }
                 if i == 0 {
                     self.h.mkdir(&at).map_err(|e| super::Refusal {
                         code: "state_unwritable",

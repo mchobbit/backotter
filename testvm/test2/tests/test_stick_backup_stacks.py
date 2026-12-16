@@ -412,6 +412,11 @@ class BeCopies(LibBase):
         r = self.copies(self.be("rpool/ROOT/old", "old"), self.be("rpool/ROOT/old/var", "old/var"),
                         self.be("zroot/ROOT/b", "zroot/ROOT/b"))
         self.assertIn(f"BE_COPIES=[{self.AT}]", r.stdout, r.stdout + r.stderr)
+        # Names with dots in them, .. too, are names like any other (the
+        # review of F6, 2026-12-16).
+        r = self.copies(self.be("zroot/ROOT/void..old", "void..old"), self.be("zroot/ROOT/void..old/v", "void..old/..v"),
+                        self.be("zroot/ROOT/.x", ".x"), self.be("zroot/ROOT/x..", "x../..."))
+        self.assertIn(f"BE_COPIES=[{self.AT}]", r.stdout, r.stdout + r.stderr)
         r = self.copies({"kind": "esp_copy", "dev": "/dev/vdb1", "target": "/run/bko-esp/0b0b", "at": "/x/0b0b"})
         self.assertIn("BE_COPIES=[]", r.stdout, r.stdout + r.stderr)
 
@@ -425,6 +430,12 @@ class BeCopies(LibBase):
             [self.be("rpool/ROOT/old", "old", f"{self.t}/src/run/old")],
             [dict(self.be("rpool/ROOT/old", "old"), target="/run/elsewhere/old")],
             [self.be("rpool/ROOT/old", "../old")],
+            [self.be("rpool/ROOT/old", "old/..")],
+            [self.be("rpool/ROOT/old", "old/../new")],
+            [self.be("rpool/ROOT/old", "./old")],
+            [self.be("rpool/ROOT/old", "old//var")],
+            [self.be("rpool/ROOT/old", "..")],
+            [self.be("rpool/ROOT/old", "old", f"{self.AT}/../be/old")],
         ]
         for extra in bad:
             r = self.copies(*extra)

@@ -1578,20 +1578,33 @@ fn a_degraded_encrypted_pool_is_imported_read_only_and_mounted() {
 /// inactive boot environment rpool/ROOT/old (no `active=off`) holding a
 /// child at /var; ROOT_FILES more in the root.
 fn be_fake(root_files: &[(&str, &str)], old_key: &str) -> Fake {
-    zfs_fake("ONLINE")
+    be_fake_kids(root_files, old_key, &[("rpool/ROOT/old/var", "/var", &[("log/x", "")])])
+}
+
+/// `be_fake` with KIDS for rpool/ROOT/old's children: each a dataset, its
+/// mount point in the boot environment and its files.
+fn be_fake_kids(root_files: &[(&str, &str)], old_key: &str, kids: &[(&str, &str, &[(&str, &str)])]) -> Fake {
+    let (mut a, mut b) = (String::new(), String::new());
+    for (ds, at, _) in kids {
+        a += &format!("{ds}\ton\t{ALT}{at}\t{old_key}\tno\n");
+        b += &format!("{ds}\t{ALT}{at}\ton\tno\t{old_key}\t-\n");
+    }
+    let mut f = zfs_fake("ONLINE")
         .text(&["zpool", "get", "-H", "-o", "value", "bootfs", "rpool"], "rpool/ROOT/void\n")
         .text(
             &["zfs", "list", "-r", "-H", "-o", "name,canmount,mountpoint,keystatus,mounted", "-t", "filesystem", "rpool"],
-            &format!("rpool\toff\tnone\t-\tno\nrpool/ROOT/void\tnoauto\t{ALT}\tavailable\tyes\nrpool/ROOT/old\tnoauto\t{ALT}\t{old_key}\tno\nrpool/ROOT/old/var\ton\t{ALT}/var\t{old_key}\tno\nrpool/home\ton\t{ALT}/home\tavailable\tno\n"),
+            &format!("rpool\toff\tnone\t-\tno\nrpool/ROOT/void\tnoauto\t{ALT}\tavailable\tyes\nrpool/ROOT/old\tnoauto\t{ALT}\t{old_key}\tno\n{a}rpool/home\ton\t{ALT}/home\tavailable\tno\n"),
         )
         .text(
             &["zfs", "list", "-r", "-H", "-o", "name,mountpoint,canmount,mounted,keystatus,org.zfsbootmenu:active", "-t", "filesystem", "rpool"],
-            &format!("rpool\tnone\toff\tno\t-\t-\nrpool/ROOT\tnone\toff\tno\tavailable\t-\nrpool/ROOT/void\t{ALT}\tnoauto\tyes\tavailable\ton\nrpool/ROOT/old\t{ALT}\tnoauto\tno\t{old_key}\t-\nrpool/ROOT/old/var\t{ALT}/var\ton\tno\t{old_key}\t-\nrpool/home\t{ALT}/home\ton\tyes\tavailable\t-\n"),
+            &format!("rpool\tnone\toff\tno\t-\t-\nrpool/ROOT\tnone\toff\tno\tavailable\t-\nrpool/ROOT/void\t{ALT}\tnoauto\tyes\tavailable\ton\nrpool/ROOT/old\t{ALT}\tnoauto\tno\t{old_key}\t-\n{b}rpool/home\t{ALT}/home\ton\tyes\tavailable\t-\n"),
         )
         .content("rpool/ROOT/void", root_files)
-        .content("rpool/ROOT/old", &[("etc/os-release", "ID=void\n"), ("var/.k", "")])
-        .content("rpool/ROOT/old/var", &[("log/x", "")])
-        .content("bko-be", &[])
+        .content("rpool/ROOT/old", &[("etc/os-release", "ID=void\n"), ("var/.k", "")]);
+    for (ds, _, files) in kids {
+        f = f.content(ds, files);
+    }
+    f.content("bko-be", &[])
 }
 
 /// F6 (the user's decision of 2026-12-16): an inactive ZFS boot environment
@@ -1704,6 +1717,86 @@ fn inactive_boot_environments_left_as_before() {
         assert_eq!(c, 0);
         all_closed(&f, &["/dev/vda"]);
     }
+}
+
+/// The review of F6 (2026-12-16): a boot environment's children are
+/// mounted by path, parents first, as load mounts them: old/a at /var/lib
+/// after old/b at /var, where a's mount point is (in name order, a's went
+/// first, b's hid it, and a's files were lost).
+#[test]
+fn inactive_boot_environment_children_mounted_parents_first() {
+    let f = be_fake_kids(
+        &[("run/.k", "")],
+        "available",
+        &[
+            ("rpool/ROOT/old/a", "/var/lib", &[("x", "")]),
+            ("rpool/ROOT/old/b", "/var", &[("lib/.k", ""), ("log/y", "")]),
+        ],
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    let dir = format!("{WORK}/be");
+    let ro = "ro,zfsutil,nodev,nosuid,noexec";
+    let m = |ds: &str, at: &str| f.index(&format!("mount -t zfs -o {ro} {ds} {dir}/{at}"));
+    let (old, b, a) = (m("rpool/ROOT/old", "old"), m("rpool/ROOT/old/b", "old/var"), m("rpool/ROOT/old/a", "old/var/lib"));
+    assert!(old < b && b < a, "{old} {b} {a}");
+    let st = super::state::State::load(&f, STATE).unwrap().unwrap();
+    assert_eq!(
+        st.tree_bes.iter().map(|b| b.path.as_str()).collect::<Vec<_>>(),
+        ["/run/bko-be/old", "/run/bko-be/old/var", "/run/bko-be/old/var/lib"]
+    );
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
+}
+
+/// The review of F6: source open mounts only what its state can read back
+/// (`state::tree_be_kept`), its dataset name, mount point and place alike,
+/// so the dump's `extra` and the state's `tree_bes` agree.  A child with a
+/// space in its mount point stays in `unmounted`, with a note, as before;
+/// the boot environment's others are taken.
+#[test]
+fn inactive_boot_environment_child_the_state_cant_keep_left_as_before() {
+    let f = be_fake_kids(
+        &[("run/.k", "")],
+        "available",
+        &[
+            ("rpool/ROOT/old/var", "/var", &[("log/x", ""), ("my data/.k", "")]),
+            ("rpool/ROOT/old/data", "/var/my data", &[("z", "")]),
+        ],
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    assert!(!f.called("rpool/ROOT/old/data /"), "{:?}", f.calls.borrow());
+    assert!(
+        v.get_arr("notes").unwrap().iter().any(|n| n
+            .as_str()
+            .is_some_and(|n| n.contains("ZFS rpool/ROOT/old/data: its name or mount point (/run/bko-be/old/var/my data) has a space"))),
+        "{}",
+        v.pretty()
+    );
+    let ex: Vec<&str> = v
+        .get_arr("extra")
+        .unwrap()
+        .iter()
+        .filter_map(|e| e.get_str("dev"))
+        .collect();
+    assert_eq!(ex, ["rpool/ROOT/old", "rpool/ROOT/old/var"]);
+    let st = super::state::State::load(&f, STATE).unwrap().unwrap();
+    assert_eq!(
+        st.tree_bes.iter().map(|b| b.dataset.as_str()).collect::<Vec<_>>(),
+        ex
+    );
+    let un: Vec<&str> = v
+        .get_arr("unmounted")
+        .unwrap()
+        .iter()
+        .filter_map(|u| u.get_str("name"))
+        .collect();
+    assert_eq!(un, ["rpool/ROOT/old/data"]);
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
 }
 
 #[test]

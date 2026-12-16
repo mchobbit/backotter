@@ -1572,8 +1572,11 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
     tree's snapshot; only with a real /run in the root and no
     /run/bko-be of its own (else a note, and they stay in `unmounted`);
     a BE whose key isn't loaded, or a dataset that won't mount, is left
-    out with a note.  The state file lists them as `tree_bes`
-    (`[{"dataset", "path", "options", "at"}]`).  A dump chrooted into
+    out with a note, and so is one whose name, `target` or `at` isn't a
+    path of printable-ASCII components without a comma or backslash
+    (what the state can read back).  A BE's children are mounted by
+    path, parents first, as load mounts them.  The state file lists them
+    as `tree_bes` (`[{"dataset", "path", "options", "at"}]`).  A dump chrooted into
     the tree gives those datasets `mounted` `no` in
     `storage.zfs.tools.datasets`, as the running system has them, so
     they stay inactive BEs with their backup sources, and leaves their
@@ -5995,7 +5998,14 @@ every plan, so every golden plan was blessed again for that one flag.
     with `/sys/module/spl/parameters/spl_hostid` set to it and put back
     after, so the restored labels carry the source's hostid, not the
     rescue system's (stick-stacks F6, the user 2026-12-16); when the
-    parameter can't be set it warns and goes on;
+    parameter can't be set it warns and goes on.  The `sh -c` around it
+    (`under_hostid`) loads spl first (`modprobe zfs`), holds
+    `flock /run/bko-holt-spl-hostid.lock` from the save to the put-back
+    (two loads in one kernel take turns; the zpool doesn't hold it), and
+    puts the value back once however it ends: the zpool's end, or a
+    SIGHUP, SIGINT or SIGTERM to the shell (taken when the zpool has
+    ended; it then exits 128 + the signal's number); a put-back that
+    fails is a warning;
   - GELI: `geli attach` with the key arguments assemble used (none,
     attended: geli asks);
   - softraid: `bioctl -c C -l CHUNK [-p PASS] softraid0`, the passphrase

@@ -980,7 +980,9 @@ be_copies_dir() {
     BE_COPIES=
     while IFS=$'\t' read -r tgt at; do
         rel=${tgt#/run/bko-be/}
-        [[ $tgt == /run/bko-be/?* && $rel != *..* && $at == /* && $at != "$SRC" && $at != "$SRC"/* && $at == */"$rel" ]] ||
+        # No empty, . or .. component in REL, nor a . or .. in AT (a name
+        # with .. in it, as void..old, is a component like any other).
+        [[ $tgt == /run/bko-be/?* && /$rel/ != *//* && /$rel/ != */./* && /$rel/ != */../* && $at == /* && $at/ != */./* && $at/ != */../* && $at != "$SRC" && $at != "$SRC"/* && $at == */"$rel" ]] ||
             die "bko-holt source open put the boot environment $tgt at '$at': not one directory on the stick, outside the tree, that a backup as /run/bko-be puts at $tgt"
         [[ -z $dir || $dir == "${at%/"$rel"}" ]] ||
             die "bko-holt source open put the boot environments in two places (${dir}, ${at%/"$rel"})"

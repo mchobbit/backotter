@@ -1405,7 +1405,8 @@ on purpose); md discard false (F3, informational).
 
 ## Finish (20261214og1)
 
-Branch og1/20261214 (Bigfoot, cut from origin/main 35faa58d), not pushed.
+Branch og1/20261214 (Bigfoot, cut from origin/main 35faa58d), pushed
+(head f416d79a on 2026-12-16, origin/main merged in); the Mac merges.
 Bins: round rel18 (rustic cae6e55 with rustic_core 47d8ccc5,
 +backotter.8), already sealed on every host; no new bin build was needed.
 Image: backotter-live-linux-dev.20261212.cf9c247-amd64.img.  bko-holt
@@ -1474,12 +1475,46 @@ and test_bs2_slim lacked deepin25 (main fails it too, 536d3aa3).
 - BackShot2 now slims deepin25 (the ceiling rule); untried on deepin.
 - arch-gptauto publish and Q40 sizing, as above.
 
+### 2026-12-16
+
+- void-zbm-enc judge rerun (20261216og1b, chopin, after 63ff9a37): PASS.
+- Q40 sizes its own room from the guests chosen (59db4cd2).
+- A1's boot entry (3212915f, 90f7c652, 717efd9f) and load's entry for a
+  healed restore's lost ESP (6492b952, 27578d65, be126837).  The healed
+  whole-disk boot entry is untested: it needs `--guest-vars` on a raid
+  guest.
+- deepin25 (BackShot2): slimming left it whole (bea482e8); the run was
+  refused for space twice (chopin: 54 GiB needed, 49 free, even with
+  SSD_FLOOR_GIB=15, b40936c2).  On hold (the user, 2026-12-16).
+- Image round, HoltTest2 t2h-20261216T0952-2df7 from loop-wt at 84d4c019
+  (cage, czerny, copland, clementi): gate:holt PASS, 114 cells PASS, 14
+  skipped; holt, bko and rescue bins refreshed and promoted.  Images built
+  and copied to every host: freebsd, netbsd, openbsd, dragonfly, illumos,
+  haiku (dev.20261216.84d4c01).  linux failed in the layer step
+  (bcachefs-archive-keyring 1.40.2 against tools 1.40.1), fixed in
+  3f9d9346, not rebuilt.  ImgTest2All not run.  The round now belongs to
+  the "Update BKO recovery images" session.
+- Farm room: chopin's OS moved to a 512 GB SK900 (100 GB XFS root, the
+  rest btrfs zstd:1 at /mnt/chopin-cold, holt-warm on it: 209 GB in 78
+  GiB); /bkoscratch 49 -> 300 GB free.  Janitor rules tightened
+  (48129d21: holt-warm days=3, faildays=N for BackShot2 and holttest1d),
+  not yet installed on the hosts (`janitor farm install` after the Mac's
+  merge).
+
 ### Still owed
 
-- Judge on void-zbm-enc: a rerun from after boot O took boot A's NVRAM
-  (20261216og1a's inputs still fail the src/oldopen check on boot.efi).
-- An image round (the user's yes; Bigfoot, under the claim), then a
-  testbed run on x13, g3 or a100 (the user's yes before each wipe).
+- The linux image from 3f9d9346 or later, then ImgTest2All, then
+  img-publish (the user).
+- D7 on g3 (wipes approved 2026-12-16): LVM-on-LUKS, Fedora btrfs, ZFS,
+  with the new linux image.  Not started.
+- arch-gptauto publish: a vm-store publish, which the second controller
+  doesn't do; for the Mac.
+- zorin18 stored dump: not confirmed.
+- F5, F6: not done.
+- t2 self-test on b40936c2 (timed out, no result) and the full holt suite
+  on 077b1394: not run to the end.
+- Possibly flaky: atimesback.rs ~553, rootmeta.rs ~1992.
+- deepin25: on hold.
 
 ## Steps
 

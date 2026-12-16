@@ -112,8 +112,8 @@ def parse_keep(s):
             keep["fails"] = True
             continue
         k, _, v = part.partition("=")
-        if k not in ("days", "newest", "hours") or not v.isdigit():
-            raise Usage(f"bad keep {part!r}: days=N, hours=N, newest=N or fails")
+        if k not in ("days", "faildays", "newest", "hours") or not v.isdigit():
+            raise Usage(f"bad keep {part!r}: days=N, faildays=N, hours=N, newest=N or fails")
         keep[k] = int(v)
     return keep
 
@@ -306,6 +306,42 @@ def bs2_verdict(unit):
     return v
 
 
+def holt_run_verdict(unit):
+    """A HoltTest1 run dir (holttest1d/RUN: a dir per guest, an earlier attempt's moved
+    to GUEST.N): PASS when it has a guest dir and every one of them (earlier attempts too)
+    has a report.txt whose last RESULT line is "RESULT: PASS" and no logs/kept.txt saying the
+    run was swept (rows_holt's PASS); else why not, naming the first guest that isn't."""
+    try:
+        guests = sorted(e.name for e in os.scandir(unit) if e.is_dir(follow_symlinks=False))
+    except OSError:
+        return "unreadable"
+    if not guests:
+        return "no guest dirs"
+    for g in guests:
+        try:
+            with open(os.path.join(unit, g, "report.txt"), errors="replace") as f:
+                res = [l.rstrip("\n") for l in f if l.startswith("RESULT:")]
+        except OSError:
+            return f"{g}: no report.txt"
+        if not res or res[-1].strip() != "RESULT: PASS":
+            return f"{g}: {res[-1].strip() if res else 'no RESULT line'}"
+        try:
+            with open(os.path.join(unit, g, "logs", "kept.txt"), errors="replace") as f:
+                if f.read(64).startswith("swept:"):
+                    return f"{g}: swept"
+        except OSError:
+            pass
+    return "PASS"
+
+
+def run_verdict(unit):
+    """The verdict of a run record: a BackShot2 case (in a RUN-tN dir) by bs2_verdict, anything
+    else as a HoltTest1 run dir.  "PASS" only for a run that passed."""
+    if re.search(r"-t[0-9]+\Z", os.path.basename(os.path.dirname(unit))):
+        return bs2_verdict(unit) or "no verdict found"
+    return holt_run_verdict(unit)
+
+
 # ---- the plan ----------------------------------------------------------------------------
 
 def plan(rules, host=HOSTNAME, now=None, min_idle_hours=6, sizes=True):
@@ -362,6 +398,9 @@ def plan(rules, host=HOSTNAME, now=None, min_idle_hours=6, sizes=True):
                 why = f"younger than {rule['keep']['days']} days"
             elif "hours" in rule["keep"] and u["changed"] and now - u["changed"] < rule["keep"]["hours"] * 3600:
                 why = f"younger than {rule['keep']['hours']} h"
+            elif ("faildays" in rule["keep"] and u["changed"] and now - u["changed"] < rule["keep"]["faildays"] * 86400
+                  and (v := run_verdict(p)) != "PASS"):
+                why = f"younger than {rule['keep']['faildays']} days and not a passed run ({v})"
             elif rule["keep"].get("fails") and not (os.path.exists(os.path.join(p, ".janitor-release"))
                                                     or any(fnmatch.fnmatch(p, h) for h in releases)):
                 v = bs2_verdict(p)

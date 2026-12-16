@@ -5,9 +5,11 @@
 # kind: record (a run's evidence), cache (rebuildable), leftover (finished work), parked
 #   (paused work), infra (needed, never cleaned: action keep).
 # keep: comma-separated, the unit stays while ANY holds: days=N (changed in the last N days),
-#   hours=N, newest=N (the N most recently changed of this rule's units), fails (a
-#   BackShot2 case whose newest row in its run is not PASS, until a later PASS of the case or
-#   `janitor release`); "-" for none.  Always, whatever the rule: protected paths (the
+#   faildays=N (changed in the last N days and not a passed run's record: a BackShot2 case
+#   whose verdict is not PASS, a HoltTest1 run dir with a guest whose report.txt doesn't end
+#   RESULT: PASS), hours=N, newest=N (the N most recently changed of this rule's units), fails
+#   (a BackShot2 case whose newest row in its run is not PASS, until a later PASS of the case
+#   or `janitor release`); "-" for none.  Always, whatever the rule: protected paths (the
 #   script's PROTECTED), mounts inside, open files, processes naming it, the hold list and
 #   .janitor-hold, anything changed in the last 6 h.
 # action: archive-then-delete (to Bigfoot DEST, the local copy deleted once Bigfoot's copy is
@@ -61,11 +63,11 @@
 {HOME}/backotter-work/test2	infra	-	keep	-
 {HOME}/backotter-work/tmp	infra	-	keep	-
 
-# ---- records: a run's evidence, archived after 7 days, a BackShot2 case kept while it FAILs
-/bkoscratch/backshot2/*-t[0-9]/*	record	days=7,fails	archive-then-delete	results	*	a case's kept dir (disks, logs)
+# ---- records: a run's evidence, archived after 7 days (2 for a passed run's), a BackShot2 case kept while it FAILs
+/bkoscratch/backshot2/*-t[0-9]/*	record	days=2,faildays=7,fails	archive-then-delete	results	*	a case's kept dir (disks, logs); PASS 2 days, FIXED or FAIL 7, a FAIL then on as triage
 /bkoscratch/holttest1d/*-bin	leftover	days=7	archive-then-delete	attic	*	a run's own bko-holt build
 /bkoscratch/holttest1d/build-holt-*	leftover	days=7	archive-then-delete	attic
-/bkoscratch/holttest1d/*	record	days=7	archive-then-delete	results	*	t2h-* and hand runs
+/bkoscratch/holttest1d/*	record	days=2,faildays=7	archive-then-delete	results	*	t2h-* and hand runs: 2 days when every guest dir's report.txt (earlier attempts' GUEST.N too) ends RESULT: PASS, else 7
 /bkoscratch/test2/failed/*	record	days=14	archive-then-delete	results
 /bkoscratch/test2/guest-dumps/*	record	days=7	archive-then-delete	results
 /bkoscratch/test2/diag/*	record	days=7	archive-then-delete	results
@@ -92,7 +94,7 @@
 /mnt/bko-ram/obarun-wt-run*	record	-	report	-	*	obarun-bootstrap-qemu.sh's WORK_DIRs, one a rehearsal (clementi; docs/design/obarun.md); listed only: /mnt/bko-ram is protected (a PASS deletes the bulk; runs' logs and DISK_DIR's NVMe image are kept in /bkoscratch/obarun-wt, which /bkoscratch/*-wt covers)
 
 # ---- rebuildable caches: deleted
-/bkoscratch/holt-warm/*	cache	days=14	delete	-	*	testvm/holt-warm rebuilds a tag cold
+/bkoscratch/holt-warm/*	cache	days=3	delete	-	*	testvm/holt-warm rebuilds a tag cold; a test touches TAG/.last-used and writes target/, so idle = nothing in TAG changed; /bkoscratch/holt-warm itself (a bind mount on chopin) stays
 /bkoscratch/restmem/*	cache	days=3	delete	-	*	testvm/restmem/restmem.sh's WORK and capped restores' targets on the SSD: guest repositories its repo step rebuilds, fetch's read-only copies of a BackShot1 run's REST repository (disk.img), inimage.sh's run disks (`restmem.sh clean WORK` deletes them)
 {HOME}/backotter-work/rg-*/images	cache	days=3	delete	-	*	RescueGrind1's grind images (testvm/rescuegrind/rg; never images/P)
 /bkoscratch/rg-*/t2/img-pin	cache	days=3	delete	-	*	the isolated t2 world's pins of grind images (hard links)

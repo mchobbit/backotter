@@ -97,7 +97,8 @@ with no Linux boot. On arm64 the serial name is `ttyAMA0`, as today.
    `if serial --unit=0 --speed=115200; then terminal_input console serial; terminal_output console serial; fi`.
    A person on a serial cable sees the same menu and arrows into Advanced for
    the serial entries. On a machine with no COM port the test fails and GRUB
-   stays on the screen.
+   stays on the screen. Its keys stop the countdown, as the keyboard's do,
+   except on a stick whose `boot.env` default is taken (item 2).
 2. **A per-stick boot default** for boxes reached only over the network.
    GRUB reads `/backotter/boot.env` on the config partition (p3, FAT) with
    `load_env --skip-sig --file ($bko_disk,gpt3)/backotter/boot.env bko_default bko_timeout`.
@@ -110,6 +111,15 @@ with no Linux boot. On arm64 the serial name is `ttyAMA0`, as today.
    Otherwise it is ignored and GRUB
    waits as usual: GRUB boots entry 0 for a default it can't find, and entry
    0 is now Restore. Remote access then needs `authorized_keys` on p3, as today.
+   A default taken also sets `terminal_input console` (amd64, with item 1's
+   serial terminal): keys from the console only, the menu and countdown still
+   on serial. In GRUB's menu any key stops the countdown, and a COM port with
+   nothing on it can bring a byte: on the A100 (2026-12-16; a 16550A at
+   0x3f8, no cable) the menu sat on the default until someone pressed Enter.
+   A firmware that reads the port itself (OVMF's TerminalDxe, a BMC's console
+   redirection) still hands its keys to GRUB's console, so QEMU checks this
+   under BIOS only (boot mode `bios-boot-env`: boot-test.py `--boot-env`,
+   check `boot-env-serial-noise`).
    `bko-holt stick --boot-default ID [--boot-timeout N]` writes the file (GRUB's
    1024-byte environment block); `--boot-default none` removes it. Absent on
    every image, so a stick never boots anything by itself unless someone asked.

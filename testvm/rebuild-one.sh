@@ -310,6 +310,21 @@ deepin25) cmd=(asm $T/make-deepin.sh deepin25 "$SRC/deepin-desktop-community-25.
 # with the 4.3 GB ISO) and the 32 GiB disk (~6 GiB written) in W: reserve 8 10
 # (make-ultramarine.sh; docs/design/ultramarine.md "The farm guest").
 ultramarine45) cmd=(asm $T/make-ultramarine.sh ultramarine45 "$SRC/ultramarine-45-live-anaconda-x86_64.iso" $IN/kubuntu2604-rescue/rescue-test.img "$W") ;;
+# debian14: BackShot1's debian14-bootstrap.sh (Debian 14 forky: ESP, ext4
+# /boot, LUKS2 XFS /, LUKS2 btrfs /home, LUKS2 ZFS data pool tank, swap; shim
+# and GRUB) through realworld/debian14-bootstrap-qemu.sh's DEBIAN14_GUEST
+# mode, from the weekly debian-testing-amd64-netinst.iso of 2026-12-14 in
+# /bkoscratch/rebuild-inputs/debian14 (its sha256 pinned in the bootstrap;
+# DEBIAN14_ISO_SHA256 takes a later weekly build, checked against Debian's
+# signed SHA256SUMS), on a rescue image from "make-img.sh --test" in
+# /bkoscratch/rebuild-inputs/debian14-rescue (sha256 0c7c028e..., the one the
+# first build used; both first kept on cinqcent in /bkoscratch/debian14-wt/
+# inputs); the rest of forky from deb.debian.org on the day, so a rebuild
+# needs the network and its packages move with testing; zfs-dkms builds the
+# module in the chroot; a new LUKS passphrase, console-passphrase, each
+# build.  Reserve 10 16 (make-debian14.sh; docs/design/debian14.md "The farm
+# guest").
+debian14) cmd=(asm $T/make-debian14.sh debian14 "$SRC/debian-testing-amd64-netinst.iso" $IN/debian14-rescue/rescue-test.img "$W") ;;
 # guix15, guix15-bios, guix15-luks, guix15-lvm, guix15-zfs: from Guix's
 # 1.5.0 installation ISO in /bkoscratch/rebuild-inputs/guix15 (its SHA-256
 # pinned in the builder, its .sig checked on download), with 1.5.0's
@@ -408,7 +423,7 @@ IMG=$G; case $G in freebsd15-ufs|freebsd15-geli|freebsd15-geli-bios|freebsd15-ge
 if [ $MODE = build ] && ss -ltnH "sport = :$((2230 + SLOT))" | grep -q .; then echo "port $((2230 + SLOT)) is taken" >&2; exit 2; fi
 # The ISO: the recipe's .iso argument, wherever options put it.
 ISO="" what=ISO
-case $G in mx25|mint22|pop24|zorin18|neon24|elementary8|elementary8-luks|anduinos2|solus49|mageia10|mageia10-luks|kubuntu2604|pearos2611|tuxedo|deepin25|ultramarine45)
+case $G in mx25|mint22|pop24|zorin18|neon24|elementary8|elementary8-luks|anduinos2|solus49|mageia10|mageia10-luks|kubuntu2604|pearos2611|tuxedo|deepin25|ultramarine45|debian14)
     for a in "${cmd[@]}"; do case $a in *.iso) ISO=$a ;; esac; done ;;
 proxmox9|proxmox9-mirror) ISO=$IN/proxmox9/proxmox-ve_9.2-1.iso ;;
 truenas25|truenas25-mirror) ISO=$IN/truenas25/TrueNAS-SCALE-25.10.6.iso ;;

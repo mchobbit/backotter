@@ -284,7 +284,8 @@ H=$(testvm/pick-host --reserve 10 16 --needs rescuer-uefi --needs debs) &&
 ```
 
 It ends with `Done: .../debian14.qcow2`, or with `make-debian14:` and the
-log to read. The guest is not published and not registered.
+log to read. On os/debian14 the guest was neither published nor registered;
+main did both on 2026-12-16 (below, "Published and registered").
 
 **HoltTest1** runs on the same host, with this branch's bko-holt. Build it
 first with `build-holt.sh linux` from the copy's `holt/`, as for
@@ -307,6 +308,53 @@ ssh "$H" 'test -e ~/backotter-work/vms/debian14 || ln -sn /bkoscratch/debian14-w
   replaces the estimate.
 - Records go to `/bkoscratch/holttest1d/deb14a/debian14/`. Remove the
   `vms/debian14` link when done.
+
+**Published and registered (2026-12-16, on main after the merge)**, the
+way main published and registered ultramarine45 (7ab746b2):
+
+- **vm-store.** Chopin's `vms/debian14` is a sha256-checked copy of
+  Cinqcent's `/bkoscratch/debian14-wt/vms/debian14` (debian14.qcow2
+  `ef52e580…`, every side file the same). `vm-store publish debian14
+  --no-relink` stored it as `i9521afca6f519bc0`, its latest (the first
+  version), with no override: 2.59 GiB against 377 GiB free and the
+  200 GiB floor (a reflinked copy). It is not pushed to Bigfoot yet (the
+  weekly `publish --changed --push`, or `vm-store push`). `--no-relink`
+  because the second controller held the farm claim for a fingerprint
+  round: no cache host links it yet (`vm-store relink-caches debian14`
+  from Chopin, later). Cinqcent's `~/backotter-work/vms/debian14` is still
+  deb14a's by-hand link to the build folder, which `vm-store link` refuses
+  to replace: with the user's OK remove the link only, run
+  `vm-store link debian14` there, and then the folder may go
+  (janitor-rules.tsv parks `/bkoscratch/debian14-wt` for 30 days).
+- `testvm/test2/classes.json`: holt family D (beside debian13), `holt.uefi`
+  and `holt.needs_host_zfs` (vm-mount --ro imports tank on the host: deb14a's
+  backup-mount.log), 110 HoltTest2 sources; make-debian14.sh leaves
+  `policy.unmapped_ignore`, since guest/spec.json's harness names it.
+- `holt/spec.json`: `debian14`, UEFI, nvboot-efivars.sh and console-boot.py.
+- `guest/spec.json`: `debian14` for GuestTest2 (115 guests), pm apt
+  (vm-update's Linux.apt; the committed vm-update types console-passphrase
+  at cryptroot's `Please unlock disk` prompt), rules S-apt (forky,
+  forky-security, forky-updates), L-grub, K-deb, B-lin, M-lin (tank is a
+  data pool, the root XFS). The harness lists bs1-common, bs1-verify and
+  ostree_paths.py because check-manifests --spec follows
+  debian14-bootstrap-qemu.sh's references. `established` is false until
+  its first GuestTest2 run.
+- `estimates.tsv`: holt 4.28 gm (deb14a's 257 s), guest 6.50 gm (1.8 + 1.5
+  for the new guest's smoke backup + 3.2 for zfs-dkms on a new kernel).
+  `holttest1d/ram-sizes.tsv`: D 4 / MEM 4 (deb14a's peaks 2.6 GiB and
+  2.6 GiB anon, the peak rule; one run so far).
+- `holttest1all.batch`'s 1D line, the holttest1d README's 1D row, plan.py's
+  source count (110), `rebuild-one.sh`'s `debian14` recipe (the ISO in
+  rebuild-inputs/debian14, the rescue test image in
+  rebuild-inputs/debian14-rescue; neither folder is seeded yet: both files
+  are in Cinqcent's `/bkoscratch/debian14-wt/inputs`), with a test
+  (testvm/test2/tests/test_debian14_guest.py).
+- `holds.json` holds it until its first HoltTest2 PASS gives
+  holt/tests/corpus its dump. The first run is the owner's, under the farm
+  claim: `T2_UNHOLD=debian14 testvm/test2/t2 HoltTest2 debian14 --hosts chopin`.
+  After a PASS: its dump (holt/tests/corpus/README.md, Adding a source), its
+  measured peak in ram-sizes.tsv, then the hold goes.
+- The p2 world gains the guest; goldens re-blessed with T2_GOLDEN=bless.
 
 ## The run on g3 (2026-12-16): BackShot1 PASS
 

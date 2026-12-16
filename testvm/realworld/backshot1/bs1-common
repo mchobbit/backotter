@@ -1008,6 +1008,133 @@ for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []:
     done <<<"$list"
 }
 
+# Filesystems the backup's tree had that the restored system doesn't mount
+# (bs1-verify's TREE_BASELINE): one mounted by hand when the backup was made,
+# in no fstab (the A100's Debian root at /mnt/debian, 2026-12-16), is
+# restored, but no boot mounts it again, so the tree would show its mount
+# point empty and the compare every file on it missing.  unlisted_sources
+# BASELINE, the paths in the tree on stdin: each of BASELINE's
+# backup_sources (the backup's own dump, laid out as the system mounted
+# them: "from" its "path") whose path isn't in the tree, tab-separated:
+#   PATH FSTYPE SUBVOL PARTUUID UUID CRYPT
+# SUBVOL btrfs's (else -); PARTUUID the partition's, UUID the filesystem's,
+# each - when the dump has none; CRYPT yes when the device rests on a dm
+# crypt volume (LUKS) or a crypto_LUKS member.  Or SKIP PATH WHY for one
+# that can't be mounted here: a ZFS dataset.  Raw sources and mount
+# hints ("from" null or elsewhere: the layout systems') aren't the
+# running system's mounts, and are left out, and so is / (the tree has none
+# without it: make_tree stops).
+unlisted_sources() {
+    python3 -c '
+import json, sys
+st = json.load(open(sys.argv[1]))["storage"]
+have = {l.rstrip("\n") for l in sys.stdin if l.strip()}
+nodes = {}
+def walk(v):
+    if isinstance(v, dict):
+        if isinstance(v.get("name"), str) and v["name"] not in nodes:
+            nodes[v["name"]] = v
+        for x in v.values():
+            walk(x)
+    elif isinstance(v, list):
+        for x in v:
+            walk(x)
+walk({k: v for k, v in st.items() if k != "backup_sources"})
+def crypt(name, seen=()):
+    n = nodes.get(name) or {}
+    if (n.get("dm") or {}).get("target") == "crypt" or (n.get("content") or {}).get("type") == "crypto_LUKS":
+        return True
+    return any(crypt(s, seen + (name,)) for s in n.get("slaves") or [] if s not in seen)
+for s in st.get("backup_sources") or []:
+    path, fs = s.get("path"), s.get("fstype")
+    if not path or s.get("from") != path or fs == "raw" or path in have:
+        continue
+    if path == "/":
+        continue
+    if fs == "zfs":
+        print("SKIP\t%s\ta ZFS dataset (%s), which this does not mount" % (path, s.get("source")))
+        continue
+    n = nodes.get(s.get("device") or "") or {}
+    part = n.get("uuid") if "number" in n else None
+    uuid = (n.get("content") or {}).get("uuid")
+    print("\t".join([path, fs or "-", s.get("subvol") or "-", part or "-", uuid or "-",
+                     "yes" if crypt(s.get("device") or "") else "no"]))' "$1"
+}
+
+# by_uuid DISK UUID: the one device on DISK whose filesystem has UUID.
+by_uuid() {
+    local d found=
+    for d in $(blkid -o device -t "UUID=$2" 2>/dev/null); do
+        on_disk "$d" "$1" || continue
+        [[ -z $found ]] || return 1
+        found=$d
+    done
+    [[ -n $found ]] && printf '%s\n' "$found"
+}
+
+# mount_unlisted DISK BASELINE LIST: each of unlisted_sources' filesystems,
+# found by PARTUUID, else by its filesystem's UUID (never by kernel name,
+# which may change at boot), on DISK, holding the type and UUID the dump
+# recorded, mounted read-only at RO_MOUNTS/PATH, as mount_hints mounts its
+# own (and drop_tree takes them down, the EXIT trap too): bko-holt ro-mount
+# for an XFS, ext3/4 or btrfs (its log read, never replayed into the
+# device), a plain read-only mount for the rest; a btrfs subvolume but the
+# top level by subvol=, only where the kernel has that filesystem already
+# (no log to replay).  UNLISTED: the tree's lines for them, PATH<tab>
+# RO_MOUNTS/PATH<tab>FSTYPE<tab>unlisted.  What can't be mounted (an
+# encrypted volume that isn't open, no such device, no filesystem or another,
+# a mount that fails) is said and left out: the compare then shows its
+# files missing.
+UNLISTED=
+mount_unlisted() {
+    local disk=$1 base=$2 list=$3 path fs sv part uuid crypt dev got mp why
+    UNLISTED=
+    [[ -s $base ]] || { say "  note  no backup layout ($base): only what is mounted now is in the tree"; return 0; }
+    list=$(cut -f1 <<<"$list" | unlisted_sources "$base") || { say "  note  can't read $base's backup_sources: only what is mounted now is in the tree"; return 0; }
+    while IFS=$'\t' read -r path fs sv part uuid crypt; do
+        [[ -n $path ]] || continue
+        if [[ $path == SKIP ]]; then
+            say "  note  $fs was in the backup and isn't mounted now: not mounted for the tree ($sv)"
+            continue
+        fi
+        why='' dev=''
+        if [[ $part != - && -e /dev/disk/by-partuuid/$part ]]; then dev=/dev/disk/by-partuuid/$part
+        elif [[ $uuid != - ]]; then dev=$(by_uuid "$disk" "$uuid") || dev=
+        fi
+        if [[ -z $dev ]]; then
+            if [[ $crypt == yes ]]; then why="it is on an encrypted volume, and no open device has its UUID $uuid"
+            else why="no device has its PARTUUID $part or UUID $uuid"; fi
+        elif ! on_disk "$(readlink -f "$dev")" "$disk"; then why="$dev isn't on $disk"
+        else
+            got=$(blkid -p -o value -s TYPE "$dev" 2>/dev/null) || got=
+            if [[ -z $got ]]; then why="$dev has no filesystem"
+            elif [[ $got != "$fs" ]]; then why="$dev holds $got, not $fs"
+            elif [[ $uuid != - && $(blkid -p -o value -s UUID "$dev" 2>/dev/null) != "$uuid" ]]; then
+                why="$dev's filesystem isn't UUID $uuid"
+            elif [[ $fs == btrfs && $sv != - && $sv != / && ! -d /sys/fs/btrfs/$uuid ]]; then
+                why="the btrfs subvolume $sv of a filesystem nothing mounts (bko-holt ro-mount reads the top level only)"
+            fi
+        fi
+        if [[ -n $why ]]; then
+            say "  note  $path ($fs) was in the backup and isn't mounted now; not mounted for the tree: $why"
+            continue
+        fi
+        mp=$RO_MOUNTS$path
+        if ! findmnt -rn "$mp" >/dev/null 2>&1; then
+            mkdir -p "$mp" || { say "  note  $path: can't make $mp; not mounted for the tree"; continue; }
+            if [[ $fs == btrfs && $sv != - && $sv != / ]]; then
+                run mount -t btrfs -o "ro,nodev,nosuid,noexec,subvol=$sv" "$dev" "$mp"
+            elif [[ $fs =~ ^(xfs|ext3|ext4|btrfs)$ ]]; then
+                run "$BIN/bko-holt" ro-mount -t "$fs" "$dev" "$mp"
+            else
+                run mount -t "$fs" -o ro,nodev,nosuid,noexec "$dev" "$mp"
+            fi || { say "  note  $path: the read-only mount of $dev failed; not in the tree"; continue; }
+        fi
+        say "  $path ($fs) was in the backup and isn't mounted now: $dev mounted read-only at $mp for the tree"
+        UNLISTED+=$path$'\t'$mp$'\t'$fs$'\tunlisted\n'
+    done <<<"$list"
+}
+
 # The read-only tree of DISK's filesystems at $TREE.  Binds of each one alone, so
 # /proc, /sys, /run and the backup drive aren't in it.  LAYOUT: internal_mounts';
 # on ABRoot and SteamOS, its mount hints are mounted first (mount_hints).
@@ -1020,18 +1147,31 @@ for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []:
 # Puppy's tree has no /: TREE and RO_MOUNTS are puppy_scratch's tmpfs, and
 # each bind's mount point (initrd/mnt/dev_save, run/puppy/esp) is made there.
 # EasyOS's the same way (mnt/NAME, run/easyos/esp), NAME the layout's.
+# TREE_BASELINE (bs1-verify: the backup's layout): where the tree is the
+# running system's mounts (not a layout's), what the backup had and nothing
+# mounts now is mounted under RO_MOUNTS and bound in too (mount_unlisted);
+# one whose mount point isn't a directory in the tree is said and left out.
+TREE_BASELINE=
 make_tree() {
-    local path from dst list
+    local path from dst list mark
     findmnt -rn "$TREE" >/dev/null && die "$TREE is already mounted"
     if is_puppy || is_easyos; then puppy_scratch "$RO_MOUNTS"; fi
     if is_abroot || is_steamos || is_puppy || is_easyos; then mount_hints "$@"; fi
     list=$(internal_mounts "$@") || die "can't tell which filesystems to back up"
+    if [[ -n ${TREE_BASELINE:-} ]] && ! { is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy || is_easyos; }; then
+        mount_unlisted "$1" "$TREE_BASELINE" "$list"
+        [[ -z $UNLISTED ]] || list=$(printf '%s\n%s' "$list" "$UNLISTED" | LC_ALL=C sort)
+    fi
     mkdir -p "$TREE"
     if is_puppy || is_easyos; then puppy_scratch "$TREE"; fi
-    while IFS=$'\t' read -r path from _; do
+    while IFS=$'\t' read -r path from _ mark; do
         [[ -n $path ]] || continue
         dst=$TREE${path%/}
         if is_puppy || is_easyos; then must mkdir -p "$dst"; fi
+        if [[ ${mark:-} == unlisted && ! -d $dst ]]; then
+            say "  note  $path: the tree has no directory there to mount it on; left out"
+            continue
+        fi
         must mount --bind "$from" "$dst"
         must mount --make-private "$dst"
         must mount -o remount,bind,ro "$dst"

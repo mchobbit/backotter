@@ -27,10 +27,21 @@
 //!   path in the backup and where it is (`at`); a dump chrooted into the
 //!   tree lists them from the state.
 //!
-//! Every mount is read-only, as fstab's (vfat `ro`, S1).  Inactive boot
-//! environments, `ABRoot`'s other root, D8's subvolumes and swap keep their
-//! treatment (`coverage` lists them); anything else nothing mounts still
-//! stops the run.
+//! - every inactive ZFS boot environment (F6, the user 2026-12-16): the
+//!   ones the dump lists as backup sources at `crate::zfs_be::BE_DIR`
+//!   (`crate::zfs_be::list`, worked out here from the same `zfs list`), each
+//!   dataset of it mounted read-only on the stick, outside the tree,
+//!   `BE_COPIES` under the work directory standing for that directory (a
+//!   tmpfs of ours, as the ESP copies'), and backed up from there as it
+//!   (`--as-path`, merged with the tree's snapshot), so load, which mounts
+//!   the restored BE there, fills it.  The state's `tree_bes` names them,
+//!   so a dump chrooted into the tree takes them for unmounted, as the
+//!   running system has them.
+//!
+//! Every mount is read-only, as fstab's (vfat `ro`, S1).  `ABRoot`'s other
+//! root, D8's subvolumes and swap keep their treatment (`coverage` lists
+//! them), and so does a boot environment that can't be read (its key not
+//! loaded) or mounted; anything else nothing mounts still stops the run.
 
 use super::{MOUNTABLE, Opener, R, Root, RootAt, refuse_dev};
 use crate::json::{Obj, Value};
@@ -43,6 +54,11 @@ const COPIES_TMPFS_OPTS: &str = "size=1m,nr_inodes=4096,mode=0700";
 /// Where the ESP copies are mounted on the stick, under the opener's work
 /// directory (`super::WORK`): one directory per PARTUUID (`esp_key`).
 const ESP_COPIES: &str = "esp";
+
+/// Where the inactive ZFS boot environments are mounted on the stick, under
+/// the opener's work directory: the backup's `crate::zfs_be::BE_DIR`, each
+/// dataset at its path below it (F6).
+const BE_COPIES: &str = "be";
 
 /// systemd's gpt-auto generator, where the root keeps it.
 const GPT_AUTO: [&str; 2] = [
@@ -172,6 +188,7 @@ impl Opener<'_> {
     /// D9's mounts (the module's comment).
     pub(super) fn extra_filesystems(&mut self, root: &Root) -> R<()> {
         self.abroot_init(root)?;
+        self.inactive_bes()?;
         let mut esps = self.unmounted_esps();
         if esps.is_empty() {
             return Ok(());
@@ -616,6 +633,233 @@ impl Opener<'_> {
             });
         }
         self.state.tree_esps = made;
+        self.save()
+    }
+
+    /// The imported pools' filesystems as the dump's `storage.zfs.tools`
+    /// has them, as far as `crate::zfs_be::list` reads them: name,
+    /// mountpoint (the altroot taken off, as the dump does), canmount,
+    /// mounted, keystatus, ZFSBootMenu's `active` property; each pool's
+    /// bootfs.
+    fn zfs_tools(&self) -> Result<Value, String> {
+        let alt = self.o.altroot.trim_end_matches('/').to_string();
+        let mut argv = vec![
+            "zfs",
+            "list",
+            "-r",
+            "-H",
+            "-o",
+            "name,mountpoint,canmount,mounted,keystatus,org.zfsbootmenu:active",
+            "-t",
+            "filesystem",
+        ];
+        let pools = self.pools.clone();
+        argv.extend(pools.iter().map(String::as_str));
+        let o = self.cmd(&argv);
+        if !o.ok() {
+            return Err(format!("{} failed: {}", super::super::shell_words(&argv), o.why()));
+        }
+        let rows = parse::tab_rows(&o.stdout);
+        let mut datasets = Vec::new();
+        for r in &rows {
+            let [name, mp, cm, mounted, ks, active] = r.as_slice() else {
+                continue;
+            };
+            let mp = match mp.strip_prefix(&alt) {
+                Some("") => "/",
+                Some(rest) if rest.starts_with('/') && !alt.is_empty() => rest,
+                _ => mp.as_str(),
+            };
+            let mut props = Obj::new();
+            if active != "-" {
+                props.put(
+                    crate::zfs_be::ZBM_ACTIVE,
+                    Obj::new().set("value", active.as_str()).build(),
+                );
+            }
+            datasets.push(
+                Obj::new()
+                    .set("name", name.as_str())
+                    .set("type", "filesystem")
+                    .set("mountpoint", mp)
+                    .set("canmount", cm.as_str())
+                    .set("mounted", mounted.as_str())
+                    .set("keystatus", ks.as_str())
+                    .set("properties", props.build())
+                    .build(),
+            );
+        }
+        let mut imported = Vec::new();
+        for p in &pools {
+            let o = self.cmd(&["zpool", "get", "-H", "-o", "value", "bootfs", p]);
+            let b = o.stdout.trim();
+            let mut props = Obj::new();
+            if o.ok() && !b.is_empty() && b != "-" {
+                props.put("bootfs", b);
+            }
+            imported.push(
+                Obj::new()
+                    .set("name", p.as_str())
+                    .set("properties", props.build())
+                    .build(),
+            );
+        }
+        Ok(Obj::new()
+            .set("imported_pools", imported)
+            .set("datasets", datasets)
+            .build())
+    }
+
+    /// F6 (the user 2026-12-16): each inactive ZFS boot environment's
+    /// datasets, mounted read-only on the stick under `BE_COPIES` at their
+    /// paths below `crate::zfs_be::BE_DIR` (the backup puts the directory
+    /// there).  Without a /run directory in the root (the backup would make
+    /// one it never had), or with a /run/bko-be of the root's own (they
+    /// would mix with it), none is; nor one that can't be read (its key not
+    /// loaded) or mounted, nor a dataset of one whose mount point isn't a
+    /// directory in it.  Those stay in `unmounted`, as before.
+    #[allow(clippy::too_many_lines)]
+    fn inactive_bes(&mut self) -> R<()> {
+        if self.pools.is_empty() {
+            return Ok(());
+        }
+        let tools = match self.zfs_tools() {
+            Ok(t) => t,
+            Err(e) => {
+                self.note(format!(
+                    "the pools' boot environments can't be listed ({e}): an inactive one isn't backed up"
+                ));
+                return Ok(());
+            }
+        };
+        let bes: Vec<crate::zfs_be::BootEnv> = crate::zfs_be::list(&tools)
+            .into_iter()
+            .filter(crate::zfs_be::BootEnv::inactive)
+            .collect();
+        if bes.is_empty() {
+            return Ok(());
+        }
+        let alt = self.o.altroot.clone();
+        let be_dir = crate::zfs_be::BE_DIR;
+        let names = bes.iter().map(|b| b.dataset.as_str()).collect::<Vec<_>>().join(", ");
+        if !self.safe_target("/run") {
+            self.note(format!(
+                "{names}: no inactive boot environment can be backed up with the tree (the root has no /run that is a real directory to keep them under: the backup would make one it never had)"
+            ));
+            return Ok(());
+        }
+        if self.h.lexists(&format!("{alt}{be_dir}")) {
+            self.note(format!(
+                "{names}: no inactive boot environment can be backed up with the tree (the root has its own {be_dir}, which the backup's would mix with)"
+            ));
+            return Ok(());
+        }
+        let dir = format!("{}/{BE_COPIES}", self.o.work);
+        self.h.mkdir(&dir).map_err(|e| super::Refusal {
+            code: "state_unwritable",
+            text: format!("can't make {dir}: {e}"),
+            dev: None,
+        })?;
+        if let Err(o) = self.act(
+            super::Step::Mount {
+                target: dir.clone(),
+            },
+            &["mount", "-t", "tmpfs", "-o", COPIES_TMPFS_OPTS, "bko-be", &dir],
+        )? {
+            return refuse_dev(
+                "mount_failed",
+                &dir,
+                format!("a tmpfs won't mount at {dir}: {}", o.why()),
+            );
+        }
+        let mut made: Vec<crate::sys::TreeBe> = Vec::new();
+        for be in &bes {
+            if be.locked {
+                self.note(format!(
+                    "ZFS boot environment {}: its key isn't loaded, so it can't be read: not backed up",
+                    be.dataset
+                ));
+                continue;
+            }
+            let all = std::iter::once((be.dataset.clone(), Some(be.path.clone()), be.legacy()))
+                .chain(be.children.iter().map(|c| (c.dataset.clone(), c.path.clone(), c.legacy())));
+            for (i, (ds, path, legacy)) in all.enumerate() {
+                let Some(path) = path else {
+                    continue;
+                };
+                // The state keeps only names it can read back (`tree_bes_of`).
+                if !ds.bytes().all(|b| b.is_ascii_graphic() && b != b',' && b != b'\\') {
+                    self.note(format!(
+                        "ZFS {ds}: a name with a space, comma or backslash, which the backup's state can't keep: not backed up"
+                    ));
+                    if i == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                let Some(rel) = path
+                    .strip_prefix(be_dir)
+                    .and_then(|r| r.strip_prefix('/'))
+                    .filter(|r| r.split('/').all(|c| !matches!(c, "" | "." | "..")))
+                else {
+                    continue;
+                };
+                let at = format!("{dir}/{rel}");
+                if i == 0 {
+                    self.h.mkdir(&at).map_err(|e| super::Refusal {
+                        code: "state_unwritable",
+                        text: format!("can't make {at}: {e}"),
+                        dev: Some(ds.clone()),
+                    })?;
+                } else if !self.h.is_real_dir(&at) {
+                    self.note(format!(
+                        "ZFS {ds}: its mount point {path} isn't a directory in boot environment {}: not backed up",
+                        be.dataset
+                    ));
+                    continue;
+                }
+                let opts = crate::zfs_be::ro_options(legacy);
+                if let Err(o) = self.act(
+                    super::Step::Mount { target: at.clone() },
+                    &["mount", "-t", "zfs", "-o", &opts, &ds, &at],
+                )? {
+                    self.note(format!(
+                        "ZFS {ds} won't mount read-only at {at} ({}): not backed up",
+                        o.why()
+                    ));
+                    if i == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                let why = "an inactive ZFS boot environment (not booted, mounted by nothing), which the boot menu can boot";
+                self.note(format!(
+                    "ZFS {ds}: {why}; mounted at {at} on the stick and backed up as {path} (F6)"
+                ));
+                self.extra.push(
+                    Obj::new()
+                        .set("kind", "zfs_be")
+                        .set("dev", ds.as_str())
+                        .set("target", path.as_str())
+                        .set("at", at.as_str())
+                        .set("fstype", "zfs")
+                        .set("options", opts.as_str())
+                        .set("why", why)
+                        .build(),
+                );
+                made.push(crate::sys::TreeBe {
+                    dataset: ds,
+                    path,
+                    options: opts,
+                    at,
+                });
+            }
+        }
+        self.unmounted.retain(|u| {
+            u.get_str("kind") != Some("dataset")
+                || !made.iter().any(|m| u.get_str("name") == Some(m.dataset.as_str()))
+        });
+        self.state.tree_bes = made;
         self.save()
     }
 

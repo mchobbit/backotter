@@ -104,9 +104,9 @@ pub fn chrooted_source() -> Option<crate::sys::SourceChroot> {
     let id = |p: &str| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
     let text = std::fs::read_to_string(STATE).ok()?;
     let (altroot, etc_upper) = state_source(&text)?;
-    let tree_esps = crate::json::parse(&text)
-        .map(|v| state::tree_esps_of(&v))
-        .unwrap_or_default();
+    let parsed = crate::json::parse(&text).ok();
+    let tree_esps = parsed.as_ref().map(state::tree_esps_of).unwrap_or_default();
+    let tree_bes = parsed.as_ref().map(state::tree_bes_of).unwrap_or_default();
     chroot_source_of(
         id("/")?,
         id("/proc/1/root"),
@@ -114,7 +114,11 @@ pub fn chrooted_source() -> Option<crate::sys::SourceChroot> {
         altroot,
         etc_upper,
     )
-    .map(|s| crate::sys::SourceChroot { tree_esps, ..s })
+    .map(|s| crate::sys::SourceChroot {
+        tree_esps,
+        tree_bes,
+        ..s
+    })
 }
 
 /// What the installed system mounts over its own root (`state::View`: deepin
@@ -169,6 +173,7 @@ fn chroot_source_of(
             altroot,
             etc_upper,
             tree_esps: Vec::new(),
+            tree_bes: Vec::new(),
         })
 }
 

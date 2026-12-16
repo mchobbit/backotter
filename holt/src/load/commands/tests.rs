@@ -2475,7 +2475,7 @@ fn legacy_pool_keeps_its_version() {
     let create = |v: &Value| {
         let t = text(built_from(&v.compact(), &[]).stage(Stage::Assemble));
         t.lines()
-            .find(|l| l.starts_with("zpool create "))
+            .find(|l| l.contains("zpool create "))
             .unwrap_or_else(|| panic!("no zpool create in\n{t}"))
             .to_string()
     };
@@ -2513,6 +2513,69 @@ fn legacy_pool_keeps_its_version() {
     let mut v28 = src.clone();
     set(&mut v28, &at(&["properties", "version"]), 28u64.into());
     assert!(create(&v28).contains(" -o version=28 "));
+}
+
+/// F6 (the user's decision of 2026-12-16): the restored pool is made, and
+/// imported again by the open stage, under the source's hostid (its label's
+/// in the dump), spl's put back after, so every label it writes, its
+/// export's too, carries the source's hostid, not the rescue system's.  A
+/// label without one (or with one of more than 32 bits): as before.
+#[test]
+fn zfs_pool_made_and_imported_under_the_source_hostid() {
+    let j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/debian13-zfs/src.json"
+    ))
+    .unwrap();
+    let src = crate::json::parse(&j).unwrap();
+    let h = src
+        .at(&["storage", "zfs", "pools_from_labels", "0", "hostid"])
+        .and_then(Value::as_u64)
+        .unwrap();
+    let param = "/sys/module/spl/parameters/spl_hostid";
+    let set = format!("echo {h} > {param}");
+    let back = format!(r#"[ -z "$ho" ] || echo "$ho" > {param}"#);
+    let b = built_from(&j, &[]);
+    let asm = text(b.stage(Stage::Assemble));
+    let create = asm.lines().find(|l| l.contains("zpool create ")).expect(&asm);
+    let (i, c, k) = (
+        create.find(&set).expect(create),
+        create.find("zpool create ").unwrap(),
+        create.find(&back).expect(create),
+    );
+    assert!(create.starts_with("sh -c 'ho=$(cat "), "{create}");
+    assert!(i < c && c < k && create.ends_with("; exit $s'"), "{create}");
+    assert!(asm.contains(&format!("under the source's hostid 0x{h:08x}")), "{asm}");
+    let open = text(b.stage(Stage::Open));
+    let import = open.lines().find(|l| l.contains("zpool import ")).expect(&open);
+    let (i, c, k) = (
+        import.find(&set).expect(import),
+        import.find("zpool import ").unwrap(),
+        import.find(&back).expect(import),
+    );
+    assert!(import.contains(">/dev/null 2>&1 || { ho=$(cat "), "{import}");
+    assert!(i < c && c < k && import.ends_with("exit $s; }'"), "{import}");
+    assert!(b.stage(Stage::Assemble).iter().chain(b.stage(Stage::Open)).any(|c| c.warns));
+    // No hostid in the label, or one spl can't hold: no spl_hostid anywhere.
+    for to in [Value::Null, Value::from(1u64 << 32)] {
+        let mut v = src.clone();
+        if let Some(Value::Obj(o)) = v
+            .get_mut("storage")
+            .and_then(|s| s.get_mut("zfs"))
+            .and_then(|z| z.get_mut("pools_from_labels"))
+            .and_then(|p| match p {
+                Value::Arr(a) => a.first_mut(),
+                _ => None,
+            })
+        {
+            o.retain(|(k, _)| k != "hostid");
+            o.push(("hostid".into(), to.clone()));
+        }
+        let b = built_from(&v.compact(), &[]);
+        let all = text(b.stage(Stage::Assemble)) + &text(b.stage(Stage::Open)) + &text(b.stage(Stage::Close));
+        assert!(!all.contains("spl_hostid"), "{to:?}: {all}");
+        assert!(all.lines().any(|l| l.starts_with("zpool create ")), "{all}");
+    }
 }
 
 #[test]

@@ -202,6 +202,7 @@ impl<'a> Opener<'a> {
                 altroot: o.altroot.clone(),
                 etc_upper: None,
                 tree_esps: Vec::new(),
+                tree_bes: Vec::new(),
                 view: Vec::new(),
                 steps: Vec::new(),
             },

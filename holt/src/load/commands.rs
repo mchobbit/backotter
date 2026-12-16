@@ -75,6 +75,32 @@ fn settled(argv: &[&str]) -> Cmd {
     ])
 }
 
+/// spl's hostid (OpenZFS on Linux), which a pool takes when it is created
+/// or imported: `spa_add` keeps `zone_get_hostid()` in the pool, and every
+/// label it writes after carries it, its export's too.
+const SPL_HOSTID: &str = "/sys/module/spl/parameters/spl_hostid";
+
+/// The shell commands that set spl's hostid to HOSTID for the pool made or
+/// imported next, keeping the value before in `$ho` (`HOSTID_PUT_BACK`):
+/// the restored pool's labels then carry the source's hostid, not this
+/// system's (F6, the user's decision of 2026-12-16).  Where it can't be
+/// set, a warning, and the pool takes this system's, as before.
+pub(crate) fn hostid_set(hostid: u64) -> String {
+    format!(
+        "ho=$(cat {SPL_HOSTID} 2>/dev/null) && echo {hostid} > {SPL_HOSTID} 2>/dev/null || {{ ho=; echo \"warning: spl_hostid can not be set to the source hostid 0x{hostid:08x}, so the pool labels carry this system hostid until its first import\" >&2; }}"
+    )
+}
+
+/// spl's hostid put back as `hostid_set` found it.
+pub(crate) const HOSTID_PUT_BACK: &str =
+    "[ -z \"$ho\" ] || echo \"$ho\" > /sys/module/spl/parameters/spl_hostid";
+
+/// What a pool made or imported under the source's HOSTID is, in a plan's
+/// words.
+pub(crate) fn hostid_words(hostid: u64) -> String {
+    format!("under the source's hostid 0x{hostid:08x} (its pool label's), so that the labels carry it, as the source's did, not this system's")
+}
+
 /// A wait for a zvol's /dev/zvol/NAME, which udev's 60-zvol.rules links
 /// after `zfs create -V` returns: what's made on it next (Ubuntu's keystore
 /// LUKS, a swap) fails without it.  Up to 30 s.
@@ -4342,6 +4368,22 @@ impl Builder<'_> {
         self.closers.extend(later);
     }
 
+    /// The hostid in the source's labels of pool NAME (the dump's
+    /// `storage.zfs.pools_from_labels`), where load runs on Linux (spl's
+    /// hostid, `hostid_set`): what the restored pool is made and imported
+    /// under (F6).  None without one, or with one of more than 32 bits.
+    pub(crate) fn source_hostid(&self, name: &str) -> Option<u64> {
+        if !self.fam.is_none_or(crate::other::Family::on_linux) {
+            return None;
+        }
+        self.layout
+            .arr(&["storage", "zfs", "pools_from_labels"])
+            .iter()
+            .find(|l| s(l, "name").as_deref() == Some(name))
+            .and_then(|l| num(l, "hostid"))
+            .filter(|&h| h > 0 && h <= u64::from(u32::MAX))
+    }
+
     fn pool(&mut self, p: &Value, out: &mut Vec<Cmd>) {
         let name = s(p, "name").unwrap_or_default();
         let mut words = vec![];
@@ -4472,33 +4514,44 @@ impl Builder<'_> {
             Some(v) => format!("ZFS pool {name}, at the source's version {v} (no feature flags)"),
             None => format!("ZFS pool {name}, with the source's feature flags only"),
         };
-        match min_ashift {
-            Some(n) => {
-                let create = a
-                    .iter()
-                    .map(|w| shell_quote(w))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let p = "/sys/module/zfs/parameters/zfs_vdev_min_auto_ashift";
-                let script = if self.fam == Some(crate::other::Family::FreeBsd) {
-                    format!(
-                        "old=$(sysctl -n vfs.zfs.min_auto_ashift); sysctl vfs.zfs.min_auto_ashift={n} >/dev/null; {create}; s=$?; sysctl vfs.zfs.min_auto_ashift=$old >/dev/null; exit $s"
-                    )
-                } else {
-                    format!(
-                        "old=$(cat {p}); echo {n} > {p}; {create}; s=$?; echo $old > {p}; exit $s"
-                    )
-                };
-                out.push(
-                    Cmd::new(&["sh", "-c", &script])
-                        .why(format!("{why}; its vdevs' ashift {n}, as the source's")),
-                );
+        // What the create runs under, set before it and put back after:
+        // the vdevs' minimum ashift, and the source's hostid (F6).
+        let hostid = self.source_hostid(&name);
+        let (mut pre, mut post, mut said) = (Vec::new(), Vec::new(), Vec::new());
+        if let Some(n) = min_ashift {
+            let p = "/sys/module/zfs/parameters/zfs_vdev_min_auto_ashift";
+            if self.fam == Some(crate::other::Family::FreeBsd) {
+                pre.push(format!("old=$(sysctl -n vfs.zfs.min_auto_ashift); sysctl vfs.zfs.min_auto_ashift={n} >/dev/null"));
+                post.push("sysctl vfs.zfs.min_auto_ashift=$old >/dev/null".to_string());
+            } else {
+                pre.push(format!("old=$(cat {p}); echo {n} > {p}"));
+                post.push(format!("echo $old > {p}"));
             }
-            None => out.push(Cmd {
+            said.push(format!("its vdevs' ashift {n}, as the source's"));
+        }
+        if let Some(h) = hostid {
+            pre.push(hostid_set(h));
+            post.insert(0, HOSTID_PUT_BACK.to_string());
+            said.push(hostid_words(h));
+        }
+        if pre.is_empty() {
+            out.push(Cmd {
                 argv: a,
                 why: Some(why),
                 ..Cmd::default()
-            }),
+            });
+        } else {
+            let create = a
+                .iter()
+                .map(|w| shell_quote(w))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let script = format!("{}; {create}; s=$?; {}; exit $s", pre.join("; "), post.join("; "));
+            let mut c = Cmd::new(&["sh", "-c", &script]).why(format!("{why}; {}", said.join("; ")));
+            if hostid.is_some() {
+                c = c.warns();
+            }
+            out.push(c);
         }
         let guid = self
             .layout

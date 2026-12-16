@@ -190,7 +190,7 @@ fn zfsbootmenu_guest() {
     let asm = text(Stage::Assemble);
     let create = asm
         .lines()
-        .find(|l| l.starts_with("zpool create "))
+        .find(|l| l.contains("zpool create "))
         .expect(&asm);
     for w in [
         "-o compatibility=openzfs-2.3-linux",
@@ -399,7 +399,7 @@ fn zfsbootmenu_encrypted() {
     let asm = text(Stage::Assemble);
     let create = asm
         .lines()
-        .find(|l| l.starts_with("zpool create "))
+        .find(|l| l.contains("zpool create "))
         .expect(&asm);
     for w in [
         "-O encryption=aes-256-gcm",

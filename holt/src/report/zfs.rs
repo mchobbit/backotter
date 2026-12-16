@@ -238,6 +238,7 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
         .collect();
     if let Some(src) = sys.source() {
         offline_pools(&mut pools, &mut datasets, &src.altroot);
+        unmounted_bes(&mut datasets, &src.tree_bes);
     }
     Obj::new()
         .set("imported_pools", pools)
@@ -319,6 +320,23 @@ fn offline_pools(pools: &mut [Value], datasets: &mut [Value], altroot: &str) {
         if let (Some(used), Some(size)) = (used, p.get("size").and_then(Value::as_u64)) {
             p.put("allocated", used);
             p.put("free", size.saturating_sub(used));
+        }
+    }
+}
+
+/// In a source the rescue stick opened, the inactive boot environments'
+/// datasets the opener mounted on the stick for the backup (BES, the
+/// state's `tree_bes`; F6) are given back as the running system has them,
+/// `mounted` no: so the dump lists them as the inactive BEs they are
+/// (`crate::zfs_be::list`), with their backup sources, which the backup
+/// has.
+fn unmounted_bes(datasets: &mut [Value], bes: &[crate::sys::TreeBe]) {
+    for d in datasets.iter_mut() {
+        let ours = d
+            .get_str("name")
+            .is_some_and(|n| bes.iter().any(|b| b.dataset == n));
+        if ours && d.get("mounted").is_some() {
+            d.put("mounted", "no");
         }
     }
 }
@@ -697,5 +715,48 @@ mod tests {
         let other = tools(runner(Some("/mnt/x"), true), src());
         assert_eq!(mountpoints(&other)[3].1, "/mnt/x/var");
         assert_eq!(pool(&other, "allocated"), Some(0));
+    }
+
+    /// F6 (the user, 2026-12-16): the datasets of an inactive boot
+    /// environment the opener mounted on the stick for the backup (the
+    /// state's `tree_bes`) read as the running system has them, not
+    /// mounted, so the BE is an inactive one with its backup sources; every
+    /// other dataset, and the dump of a running system, as `zfs` says.
+    #[test]
+    fn the_openers_boot_environment_mounts_read_as_unmounted() {
+        let be = |ds: &str, path: &str| crate::sys::TreeBe {
+            dataset: ds.into(),
+            path: path.into(),
+            options: "ro,zfsutil,nodev,nosuid,noexec".into(),
+            at: format!("/run/bko-holt/source/be{}", path.trim_start_matches("/run/bko-be")),
+        };
+        let with_bes = Some(SourceChroot {
+            tree_bes: vec![
+                be("rpool/ROOT/ubuntu", "/run/bko-be/ubuntu"),
+                be("rpool/ROOT/ubuntu/var", "/run/bko-be/ubuntu/var"),
+            ],
+            ..src().unwrap()
+        });
+        let mounted = |v: &Value| -> Vec<(String, String)> {
+            v.get("datasets")
+                .and_then(Value::as_array)
+                .unwrap()
+                .iter()
+                .map(|d| (d.get_str("name").unwrap().into(), d.get_str("mounted").unwrap().into()))
+                .collect()
+        };
+        let off = tools(runner(Some("/mnt/bko-src"), true), with_bes.clone());
+        let m = mounted(&off);
+        assert_eq!(
+            m.iter().map(|(n, y)| format!("{n}={y}")).collect::<Vec<_>>(),
+            ["rpool=yes", "rpool/ROOT=yes", "rpool/ROOT/ubuntu=no", "rpool/ROOT/ubuntu/var=no", "rpool/data=yes"]
+        );
+        let bes = crate::zfs_be::list(&off);
+        assert!(bes.len() == 1 && bes[0].inactive() && bes[0].path == "/run/bko-be/ubuntu", "{bes:?}");
+        assert!(mounted(&tools(runner(Some("/mnt/bko-src"), true), src())).iter().all(|(_, y)| y == "yes"));
+        // Not on the running system, whatever a state file says.
+        let t = crate::testutil::Tree::new("zfs-offline-running");
+        let s = Sys::new(t.root(), Box::new(runner(None, false)), true);
+        assert!(mounted(&zfs_tools_json(&s, true)).iter().all(|(_, y)| y == "yes"));
     }
 }

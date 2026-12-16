@@ -202,9 +202,14 @@ exceptions):
   clr-boot-manager's, proxmox-boot-tool's) are BACKED UP: `source open`
   mounts each read-only in the tree, the dump describes it, the backup
   holds its files and load recreates and fills it, so the restored
-  machine boots from any disk.  Inactive boot environments (ZFS `noauto`
-  ones, ABRoot's other root) and D8's subvolumes keep their treatment
-  (listed, not backed up); swap stays skipped.  Any other filesystem
+  machine boots from any disk.  Inactive ZFS boot environments
+  (`canmount=noauto` roots the boot menu can boot) are BACKED UP too,
+  the user's decision of 2026-12-16 (F6): `source open` mounts each
+  read-only on the stick, the dump describes it, the backup holds its
+  files and load recreates and fills it, as for the ESP copies (see
+  "F6" under "Still owed").  ABRoot's other root and D8's subvolumes
+  keep their treatment (listed, not backed up); swap stays skipped.
+  Any other filesystem
   nothing mounts still stops the run (`uncovered`), or is listed with
   `--allow-uncovered`.
 - **D10. The order of `boot.esps`.** The dump lists first the ESP fstab
@@ -1517,7 +1522,28 @@ and test_bs2_slim lacked deepin25 (main fails it too, 536d3aa3).
   before.  The BPB's heads are mkfs.fat's for that size (63-sector rows),
   else 255: the dump doesn't record the source's.  Judge comparison owed
   (Q40's UEFI guests: their ESPs' `total_sectors` now the source's).
-- F6: not done.
+- F6: built (the user's decision of 2026-12-16).  (a) `source open`
+  mounts each inactive ZFS boot environment the dump lists
+  (`zfs_be::list`, from the same `zfs list`) read-only on the stick,
+  outside the tree, on a tmpfs of ours under its work directory (`be`,
+  each dataset at its path below /run/bko-be), lists them in `extra`
+  (kind `zfs_be`, with `at`) and in the state's `tree_bes`, and no longer
+  in `unmounted`.  The dump, chrooted, gives those datasets back as not
+  mounted (so they stay inactive BEs with their backup sources) and
+  leaves their mounts out.  bko-stick-backup backs the directory up as
+  /run/bko-be and merges it with the tree's snapshot, as the ESP copies;
+  load already mounted the restored BEs at /run/bko-be and restored into
+  them, so they now come back with their files.  None without a real
+  /run in the root, beside a /run/bko-be of its own, for a BE whose key
+  isn't loaded, or a dataset that won't mount (listed as before).
+  (b) On Linux, load creates and imports each pool with spl_hostid set
+  to the source's (its label's, `pools_from_labels[].hostid` in the
+  dump, holt-json.md) and puts it back after, so the restored labels
+  carry the source's hostid, not the stick's; when the parameter can't
+  be set it warns and goes on.  Owed: re-blessed golden plans (the Linux
+  ZFS corpus guests' create lines), HoltTest2 reruns of those guests,
+  the judge comparison (Q40: void-zbm-enc's BE contents and every ZFS
+  guest's label hostid), Q40 with `zfs_be` expected for void-zbm-enc.
 - t2 self-test on b40936c2 (timed out, no result) and the full holt suite
   on 077b1394: not run to the end.
 - Possibly flaky: atimesback.rs ~553, rootmeta.rs ~1992.

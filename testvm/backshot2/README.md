@@ -913,6 +913,15 @@ otherwise finish early (`bs2 BackShot2 mint22 mx25 neon24 ...`) takes them.
    lets a by-path link differ in its leading `pci-`/`virtio-pci-` address
    alone (the rest of the link the source's, one new address for each old
    one); any other link change is a DIFF (bs2a-20261124-1738).
+   Every tier 1 judge of a UEFI source, and a tier 2 one of a `--no-nvram`
+   case, gets `--no-nvram` (bs2-host apply): the restored boot's NVRAM
+   holds no entry of the machine's, so on a source whose ESP has no shim
+   fallback at `EFI/BOOT` (deepin25: `fbx64.efi` in `EFI/deepin` alone) the
+   source's entries on its disks are expected missing, the boot order is
+   compared by entry, and BootCurrent and the evidence's "firmware booted"
+   line when it booted through one (judge.py `blank_nvram()`;
+   bs2a-20261216-0758).  ht1.sh gives load `--no-nvram` itself at tier 1,
+   so apply leaves the case's own out of `BS2_FLAGS` there.
 5. A FAIL is shrunk (`bs2-host shrink`) and copied into `cases/` as
    `fail-NNN-NAME.case`, with its check and excerpt; "finding" says whose.
    Run the shrink itself without `cmp-run.sh --reserve`: each of its

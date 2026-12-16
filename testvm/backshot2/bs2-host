@@ -1105,12 +1105,16 @@ def cmd_apply(a):
     order = [dk["name"] for dk in dumpx.disks(drifted)]
     ex = sweep.expected(c)
     flags, o, i = [], list(c.get("load_options") or []), 0
+    # ht1.sh gives load --no-nvram itself at tier 1 on UEFI (each boot there a fresh NVRAM),
+    # unless HT_NVRAM=1: the case's own once more was load's twice (bs2a-20261216-0758).
+    own_nvram = a.tier == 1 and str(a.uefi) == "1" and os.environ.get("HT_NVRAM") != "1"
     while i < len(o):
         # (--reformat goes in BS2_REFORMAT: ht1.sh's REFORMAT gives it to load and both judges.)
         if o[i] in ("--snapshot", "--reformat"):
             i += 2
             continue
-        flags.append(o[i])
+        if not (o[i] == "--no-nvram" and (own_nvram or "--no-nvram" in flags)):
+            flags.append(o[i])
         i += 1
     judge = ["--expect"]
     delta = targets[order[0]] - dumpx.disk(drifted, order[0])["size_bytes"]
@@ -1127,6 +1131,11 @@ def cmd_apply(a):
     if a.tier == 2:
         # One NVRAM with the rescuer, and the restored boot's disks behind root ports (ht1-bs2.sh's bs2_setup).
         judge += ["--nvram-kept", "--disk-ports"]
+    if (str(a.uefi) == "1" or dumpx.firmware(drifted) == "uefi") and (a.tier == 1 or ex["no_nvram"]):
+        # The restored boot's NVRAM holds no entry of the machine's (tier 1's fresh store; tier 2's
+        # with load's --no-nvram): on a source whose removable path has no shim fallback to make
+        # them again (deepin25), its entries are expected missing (judge.py blank_nvram()).
+        judge.append("--no-nvram")
     snaps = c.get("snapshots") or {}
     print(f"BS2_EDITS={len(c.get('edits') or [])}")
     print("BS2_TARGETS=(" + " ".join(q(targets[n]) for n in order) + ")")

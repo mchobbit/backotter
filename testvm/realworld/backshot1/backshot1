@@ -121,7 +121,8 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 die() { echo "backshot1: $*" >&2; exit 1; }
 
-usage() { sed -n '3,117p' "$0"; exit 2; }
+# (The comment above from its third line on, to its end: no line count to go stale.)
+usage() { awk 'NR < 3 { next } !/^#/ { exit } { print }' "$0"; exit 2; }
 if [[ ${1:-} == --on ]]; then
     [[ -n ${2:-} ]] || die "--on wants a testbed: a100, x13 or g3"
     export BS1_CONF=$2    # exported: this script's calls of itself need it

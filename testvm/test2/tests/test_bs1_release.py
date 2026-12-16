@@ -141,7 +141,7 @@ case "$*" in
     while read -r p; do
         m=$(awk -v d="/dev/$p" '$1 == d { m = $2 } END { print m }' "$T/mounts")
         [ "$(cat "$T/swap" 2>/dev/null)" != "$p" ] || m='[SWAP]'
-        echo "/dev/$p $m"
+        printf '%s %s\n' "/dev/$p" "$m"     # (macOS's sh: echo reads \x20)
     done <"$T/parts" ;;
 *MODEL*) echo "mybig512 bridge" ;;
 *SERIAL*) echo "012345678921" ;;

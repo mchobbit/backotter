@@ -1,0 +1,77 @@
+"""The shell and tools a test needs to run a script's own lines as the rescue
+image and the Linux hosts run them, found on this machine: the Mac's
+/bin/bash is 3.2 and its tee and paste are BSD's; Linux's are bash 5 and GNU's.
+
+Not a test file (no test_ prefix); a test imports it with tests/ on sys.path:
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import shtools
+
+and skips, saying which, when one isn't there (Homebrew's bash and
+coreutils give the Mac both)."""
+
+import shutil
+import subprocess
+from pathlib import Path
+
+# Where a newer bash lives besides PATH's: Homebrew's (Apple silicon, Intel).
+BASH_PLACES = ("/opt/homebrew/bin/bash", "/usr/local/bin/bash", "/usr/bin/bash", "/bin/bash")
+
+
+def _version(bash):
+    try:
+        r = subprocess.run([bash, "-c", 'echo "${BASH_VERSINFO[0]} ${BASH_VERSINFO[1]}"'],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    v = r.stdout.split()
+    if r.returncode != 0 or len(v) != 2 or not all(x.isdigit() for x in v):
+        return None
+    return int(v[0]), int(v[1])
+
+
+def bash(major=4, minor=4):
+    """The newest bash here of at least MAJOR.MINOR (its path), else None.
+    4.4 by default: the rescue image's scripts use associative arrays (4.0)
+    and expand empty arrays under set -u (an unbound variable before 4.4)."""
+    best = None
+    seen = set()
+    for b in (shutil.which("bash"),) + BASH_PLACES:
+        if not b or b in seen:
+            continue
+        seen.add(b)
+        v = _version(b)
+        if v and v >= (major, minor) and (best is None or v > best[0]):
+            best = (v, b)
+    return best and best[1]
+
+
+def gnu(name):
+    """NAME's GNU build here (its path): NAME on PATH when it is GNU's (Linux),
+    else gNAME (Homebrew's coreutils on a Mac), else None.  For the tools whose
+    BSD build differs where a script relies on GNU's: tee -p, paste with no
+    file (stdin)."""
+    for t in (shutil.which(name), shutil.which("g" + name)):
+        if not t:
+            continue
+        try:
+            r = subprocess.run([t, "--version"], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if r.returncode == 0 and "GNU" in r.stdout:
+            return t
+    return None
+
+
+def gnu_bin(d, *names):
+    """Links each of NAMES' GNU build (gnu()) into the directory D by its plain
+    name, for a PATH that has D first; False when one isn't here (then the
+    caller skips).  On Linux, the tools already on PATH."""
+    found = {n: gnu(n) for n in names}
+    if not all(found.values()):
+        return False
+    for n, t in found.items():
+        p = Path(d) / n
+        if not p.exists():
+            p.symlink_to(t)
+    return True

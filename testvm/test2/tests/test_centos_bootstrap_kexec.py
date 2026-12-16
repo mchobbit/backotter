@@ -24,8 +24,13 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import test_bs1_steps as S  # noqa: E402  (its root guard, Case and fakes)
+import shtools  # noqa: E402
 
-BASH = shutil.which("bash")
+# centos-bootstrap-qemu.sh is bash 4.4's (mapfile, an array element's +=), as
+# the farm's hosts have it; the Mac's /bin/bash is 3.2.
+BASH44 = shtools.bash(4, 4)
+BASH = BASH44 or shutil.which("bash")
+NEW_BASH = unittest.skipUnless(BASH44, "centos-bootstrap-qemu.sh needs bash 4.4 or newer (on a Mac, Homebrew's bash)")
 REALWORLD = HERE.parents[1] / "realworld"
 QEMU = REALWORLD / "centos-bootstrap-qemu.sh"
 BS1ALL = REALWORLD / "backshot1/bs1-all/bs1-all"
@@ -161,6 +166,7 @@ echo "failed: ${{#fails[@]}}"
     ALL = ("drv_refusals\n((${#fails[@]})) || drv_install\n((${#fails[@]})) || drv_after\nvm_kill\n"
            "((${#fails[@]})) || drv_stick\nvm_kill\ndrv_clean")
 
+    @NEW_BASH
     def test_the_whole_part(self):
         self.later(self.KEXEC, "", self.RESET, self.UP)
         r = self.script(self.ALL)
@@ -180,6 +186,7 @@ echo "failed: ${{#fails[@]}}"
         calls = set((self.w / "driver/ssh-calls.log").read_text().splitlines())
         self.assertEqual(calls, {"root@127.0.0.1", "backotter@127.0.0.1"})
 
+    @NEW_BASH
     def test_a_failed_install(self):
         self.result("FAILED")
         self.later(self.KEXEC, self.RESET, self.UP)
@@ -190,6 +197,7 @@ echo "failed: ${{#fails[@]}}"
         self.assertNotIn("== stick", r.stdout)
         self.assertIn("failed: 1", r.stdout)
 
+    @NEW_BASH
     def test_the_script_fails(self):
         (self.t / "script-fails").touch()
         self.later()
@@ -198,6 +206,7 @@ echo "failed: ${{#fails[@]}}"
         self.assertIn("evidence of rescue", r.stdout)
         self.assertNotIn("the installer: waiting", r.stdout)
 
+    @NEW_BASH
     def test_an_installer_that_never_restarts_is_bounded(self):
         self.later(self.KEXEC, *["\"$SLEEP\" 1"] * 60)
         r = self.script(self.ALL + '\necho "driver: ${drv_pid:-gone}"', INSTALL_TIMEOUT="3")
@@ -206,6 +215,7 @@ echo "failed: ${{#fails[@]}}"
         self.assertIn("driver: gone", r.stdout)
         self.assertFalse((self.t / "typed").exists())
 
+    @NEW_BASH
     def test_the_drivers_world(self):
         """Nothing of the caller's BS1_*, and no machine but the VM."""
         r = self.script('printf "%s\\n" "${DRV_ENV[@]}"; for x in root@g3.local backotter@192.168.68.54 m@chopin.local "-p 22 root@127.0.0.1"; do\n'
@@ -257,6 +267,7 @@ class Script(unittest.TestCase):
         self.t = Path(tempfile.mkdtemp(prefix="centos-kexec-"))
         self.addCleanup(shutil.rmtree, self.t, True)
 
+    @NEW_BASH
     def test_the_rows_arguments_are_bs1_alls(self):
         out = subprocess.run([sys.executable, "-B", str(BS1ALL), "dry-run", "--lanes", "g3", "--only", "bs-centos"], capture_output=True,
                              text=True, timeout=60, env={**os.environ, "BS1ALL_HOME": str(self.t / "home"), "BS1ALL_RESOLVE": "*"}).stdout
@@ -276,6 +287,7 @@ class Script(unittest.TestCase):
         self.assertEqual(wait.split(), theirs["wait-install"])
         self.assertEqual(rest.split(), ["/b/backshot1/bootstrap/bs-centos", "HDMI-A-1,HDMI-A-2", "BKO-CENTOS-KEXEC", "BKO-CENTOS-INSTALL-OK"])
 
+    @NEW_BASH
     def test_refusals_before_anything_is_made(self):
         iso = f"/nonexistent/{ISO}"
         for env, iso, want in (({"BS1_KEXEC": "yes"}, iso, "BS1_KEXEC=yes: 1 or only"),
@@ -297,6 +309,7 @@ class Script(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return (self.t / "argv").read_text().splitlines()
 
+    @NEW_BASH
     def test_qemu(self):
         rescue, kexec, stick, drive = (self.qemu("n", x) for x in ("rescue", "kexec", "stick", "drive"))
         boot = [[a for a in argv if "bootindex" in a] for argv in (rescue, kexec, stick, drive)]

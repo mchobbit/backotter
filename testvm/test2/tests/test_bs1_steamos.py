@@ -21,11 +21,15 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
 
 if os.geteuid() == 0:
     # These run BackShot1's scripts against fakes.  As root, on a real
@@ -1859,6 +1863,10 @@ esac
     def test_bootstrap_qemu_held_session(self):
         # One root session held over the update, so that no poll's login
         # mounts /run/user/0 under rauc's post-install.
+        bash = shtools.bash(4, 4)
+        if not bash:
+            self.skipTest("steamos-bootstrap-qemu.sh's hold expands an empty OPTS under set -u: needs bash 4.4 or newer "
+                          "(on a Mac, Homebrew's bash)")
         t = (REALWORLD / "steamos-bootstrap-qemu.sh").read_text()
         self.assertLess(t.index("if ! hold_open; then"), t.index('elif ! on root "$UPDATE_START"'))
         self.assertIn("trap 'hold_close; ", t)
@@ -1895,7 +1903,7 @@ update_wait 60 && echo "rc=$update_rc" || echo FAILED
                 for f in flags:
                     (d / f).touch()
                 (d / "console-first.log").write_text(console)
-                r = subprocess.run(["bash", "-c", head + funcs + end], capture_output=True, text=True, timeout=60)
+                r = subprocess.run([bash, "-c", head + funcs + end], capture_output=True, text=True, timeout=60)
                 pids = (d / "pids").read_text().split()
                 for p in pids:      # none outlives the script
                     self.assertFalse(Path("/proc", p).exists(), r.stdout)

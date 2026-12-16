@@ -29,7 +29,7 @@ use bko_backup::exit::{Exit, Stop};
 use bko_backup::installid::InstallId;
 use bko_backup::run::report::Report;
 use bko_backup::run::{self, Host, Options, Paths, Start, check};
-use bko_backup::rustic::{Cache, Repo, Rustic, TagChange};
+use bko_backup::rustic::{AddFile, Backup, Cache, Repo, Rustic, TagChange};
 use bko_backup::store::{Machine, Store};
 use bko_backup::tree::{Plan, Setup};
 use bko_holt::json::Value;
@@ -653,6 +653,53 @@ fn whole_runs() {
     let (d, rep) = run(&mut t, false);
     assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
     check(&mut t, false, false).unwrap();
+
+    // An unchecked snapshot whose system.json doesn't parse (F3: the copy
+    // saved isn't the one built, and the read-back failed on it): the
+    // install-ID check passes over it to an older one, said, and the run
+    // goes on; checked, the same snapshot would refuse.
+    let half = tp.join("half-system.json");
+    write(&half, br#"{"format": "bko-holt-system", "machine": {"#);
+    r.backup(&Backup {
+        tree: t.tree.clone(),
+        host: "host-1".into(),
+        tags: Vec::new(),
+        globs: Vec::new(),
+        add_files: vec![AddFile {
+            at: "/.bko-holt/system.json".into(),
+            file: half.clone(),
+        }],
+    })
+    .unwrap();
+    let (d, rep) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
+    let saved = r
+        .backup(&Backup {
+            tree: t.tree.clone(),
+            host: "host-1".into(),
+            tags: Vec::new(),
+            globs: Vec::new(),
+            add_files: vec![AddFile {
+                at: "/.bko-holt/system.json".into(),
+                file: half,
+            }],
+        })
+        .unwrap();
+    let marked = r
+        .tag(
+            &saved.snapshot.id,
+            &TagChange::Remove(vec!["bko-unchecked".into()]),
+        )
+        .unwrap();
+    let (d, _) = run(&mut t, false);
+    let e = d.unwrap_err();
+    assert_eq!(
+        (e.exit, e.code),
+        (Exit::Refused, "another_machine"),
+        "{e:?}"
+    );
+    assert!(e.text.contains("can't be read"), "{e:?}");
+    r.forget(&[marked.id]).unwrap();
 
     // Another machine's repository: refused.
     private(

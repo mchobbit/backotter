@@ -367,6 +367,21 @@ pub enum NewestSystem {
     Doc(String, Result<Value, String>),
 }
 
+/// Whether the install-ID check passes over snapshot S, whose system.json
+/// read as READ, for an older one: S is `bko-unchecked` (its read-back
+/// failed or never ran) and its system.json isn't there or doesn't parse.
+/// Such a snapshot says nothing of whose repository this is: a read-back
+/// that failed on that very file (F3: the copy saved isn't the one built)
+/// would otherwise refuse every later run as another machine's.  A checked
+/// snapshot's is never passed over.
+pub fn passes_over(s: &Snapshot, read: &NewestSystem) -> bool {
+    s.has_tag(UNCHECKED)
+        && matches!(
+            read,
+            NewestSystem::Missing(_) | NewestSystem::Doc(_, Err(_))
+        )
+}
+
 /// Run step 1's install-ID check: the newest snapshot's system.json names
 /// this install ID (decision 10, open question 11).
 ///
@@ -461,6 +476,21 @@ mod tests {
             tags: tags.iter().map(|s| (*s).to_string()).collect(),
             error_count: 0,
         }
+    }
+
+    #[test]
+    fn passes_over_only_unchecked_unreadable() {
+        let bad = NewestSystem::Doc("x".into(), Err("ParseError".into()));
+        let missing = NewestSystem::Missing("x".into());
+        let good = NewestSystem::Doc("x".into(), Ok(Value::Null));
+        let unchecked = snap(A, 10, "h", &[UNCHECKED]);
+        let checked = snap(A, 10, "h", &[]);
+        assert!(passes_over(&unchecked, &bad));
+        assert!(passes_over(&unchecked, &missing));
+        assert!(!passes_over(&unchecked, &good));
+        assert!(!passes_over(&checked, &bad));
+        assert!(!passes_over(&checked, &missing));
+        assert!(!passes_over(&snap(A, 10, "h", &[DAMAGED_TAG]), &bad));
     }
 
     #[test]

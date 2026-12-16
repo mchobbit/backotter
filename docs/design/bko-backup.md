@@ -634,6 +634,12 @@ this spec left it open, and what later steps fill in:
   otherwise).
 - Open question 11 reads older snapshots' system.json only when the
   newest one's DMI UUID differs from this machine's.
+- The install-ID check (step 1) passes over, said, a `bko-unchecked`
+  snapshot whose system.json isn't there or doesn't parse, for the next
+  older one (BB6's QEMU proof: after F3, whose snapshot holds a system.json
+  that isn't the one built, every later run was refused as another
+  machine's).  A checked snapshot's is never passed over; when every
+  snapshot read is such, the newest is judged (refused) as before.
 - The bundle's SHA256SUMS (`/usr/local/lib/backotter`) is checked each
   run; a mismatch stops it (exit 1).
 

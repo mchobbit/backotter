@@ -437,8 +437,11 @@ pub(crate) fn open_repository(
     // bko-damaged (`check --repair`: its root tree may have gone with a
     // damaged pack, and its system.json with it), then older ones, then
     // the damaged ones.  One whose tree is no longer in the index (a
-    // repair stopped before it tagged it) is passed over, said; any other
-    // failure to read it stops the run.
+    // repair stopped before it tagged it) is passed over, said; so is a
+    // bko-unchecked one whose system.json isn't there or doesn't parse
+    // (`decide::passes_over`), unless every one read is such (then the
+    // newest of them is judged); any other failure to read it stops the
+    // run.
     let order: Vec<&Snapshot> = snaps
         .iter()
         .rev()
@@ -453,19 +456,19 @@ pub(crate) fn open_repository(
     let mut newest = NewestSystem::NoSnapshot;
     let mut newest_doc = None;
     let mut newest_doc_of = None;
+    let mut passed_over: Option<NewestSystem> = None;
     for s in order.iter().take(64) {
-        match r.dump(
+        let read = match r.dump(
             &s.id,
             SYSTEM_JSON_AT,
             bko_holt::snaplayout::SNAPSHOT_SYSTEM_MAX,
         ) {
-            Ok(Dumped::NotInTree) => newest = NewestSystem::Missing(s.id.clone()),
+            Ok(Dumped::NotInTree) => NewestSystem::Missing(s.id.clone()),
             Ok(Dumped::Bytes(b)) => {
                 let parsed = String::from_utf8(b)
                     .map_err(|_| "not UTF-8".to_string())
                     .and_then(|t| bko_holt::json::parse(&t).map_err(|e| format!("{e:?}")));
-                newest_doc = parsed.as_ref().ok().cloned();
-                newest = NewestSystem::Doc(s.id.clone(), parsed);
+                NewestSystem::Doc(s.id.clone(), parsed)
             }
             Err(e) if parse_lost_from_index(&e) => {
                 say(&format!(
@@ -475,9 +478,30 @@ pub(crate) fn open_repository(
                 continue;
             }
             Err(e) => return Err(failed("snapshot_read", e)),
+        };
+        if decide::passes_over(s, &read) {
+            say(&format!(
+                "snapshot {} is bko-unchecked and its system.json {}: an older snapshot's is read",
+                s.id,
+                match &read {
+                    NewestSystem::Doc(_, Err(e)) => format!("can't be read ({e})"),
+                    _ => "isn't there".to_string(),
+                }
+            ));
+            passed_over.get_or_insert(read);
+            continue;
         }
+        if let NewestSystem::Doc(_, Ok(v)) = &read {
+            newest_doc = Some(v.clone());
+        }
+        newest = read;
         newest_doc_of = Some(s.id.clone());
         break;
+    }
+    if newest_doc_of.is_none() {
+        if let Some(p) = passed_over {
+            newest = p;
+        }
     }
     decide::install_id_check(&newest, &st.install_id)?;
     Ok(Opened {

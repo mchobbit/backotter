@@ -7484,6 +7484,183 @@ mod tests {
         }
     }
 
+    /// Audit resume-no-map-in-place (the cross-reboot half of mut-1's
+    /// residual 1; VM b5-resume, case Tm): a restore onto another disk
+    /// (--map vda=vdc --through format), then a rescue reboot, which
+    /// clears this session's records, then a resume with no --map.  The
+    /// mapping takes the source's own disk by its WWID, and `--only
+    /// restore` wrote the backup's older files over the old system in
+    /// place, exit 0.  What tells it from a legitimate in-place resume on
+    /// the own disks (VM Lm, which must still go on): another attached
+    /// disk, known to be another disk (its WWID differs), carries the
+    /// source disk's identifiers (its table's, or its filesystems' UUIDs).
+    /// Such a run is refused, naming that disk, with --map to either disk
+    /// as the way on.  None found (no such disk, one with no identity to
+    /// tell it from the own disk, a second path with the own disk's WWID,
+    /// a bystander, a foreign disk): as before.  A run that wipes keeps the
+    /// gate's own text; --json is unchanged.
+    #[test]
+    fn a_text_resume_with_no_map_beside_an_earlier_restores_disk_is_refused() {
+        use crate::load::codes::ProblemCode;
+        use crate::load::layout::sample;
+        use crate::load::target;
+        let wwid = r#""model": null, "serial": null, "wwid": "naa.5000c500a1b2c3d4","#;
+        let j = sample::bios_mbr().replacen(
+            r#""model": null, "serial": null, "wwid": null,"#,
+            wwid,
+            1,
+        );
+        let l = Layout::from_json(crate::json::parse(&j).unwrap()).unwrap();
+        let (t, s) = blank_rescue("load-exec-resume-carried", 33_554_432);
+        // The source's own disk as found (the machine as it is now).
+        t.file("/sys/block/vdb/device/wwid", "naa.5000c500a1b2c3d4\n");
+        let table = own_mbr(&[
+            (0, 2048, 1_953_792),
+            (1, 1_955_840, 3_905_536),
+            (2, 5_861_376, 27_693_056),
+        ]);
+        t.file("/dev/vdb", table.clone());
+        for (tool, dev) in [
+            ("mke2fs", "/dev/vdb1"),
+            ("mkswap", "/dev/vdb2"),
+            ("mkfs.btrfs", "/dev/vdb3"),
+        ] {
+            mkfs_leaves(&t, &l, &Cmd::new(&[tool, dev]));
+        }
+        t.file("/mnt/bko-target/etc/fstab", "")
+            .file("/mnt/bko-target/etc/os-release", "ID=debian\n");
+        let a = |extra: &[&str]| {
+            let mut v = vec!["--repo", "/srv/r", "--password-file", "/k/pw"];
+            v.extend_from_slice(extra);
+            opts_of(&v)
+        };
+        let gate = |extra: &[&str]| -> Vec<crate::load::codes::Problem> {
+            plan::check(&l, &a(extra), &s)
+                .problems
+                .into_iter()
+                .filter(|x| x.code == ProblemCode::EraseRequired)
+                .collect()
+        };
+        let resumes: [&[&str]; 5] = [
+            &["--only", "mount"],
+            &["--only", "restore"],
+            &["--only", "boot"],
+            &["--only", "close"],
+            &["--through", "close"],
+        ];
+        let not_gated = |case: &str| {
+            for r in resumes {
+                let g = gate(r);
+                assert!(g.is_empty(), "{case}: {r:?}: {g:?}");
+            }
+        };
+        // Lm: the own disk alone, no record: goes on, as on origin/main.
+        assert_eq!(
+            target::prepare(&l, &a(&[]), &s).mapping.pairs,
+            vec![("vda".to_string(), "vdb".to_string())]
+        );
+        not_gated("own disk alone");
+        // A blank disk beside it (a restore that never wrote it).
+        t.disk("vdc", "253:32", &[], 512)
+            .file("/sys/block/vdc/size", "33554432\n")
+            .file("/sys/block/vdc/device/wwid", "naa.5000c500deadbeef\n");
+        not_gated("blank vdc");
+        // Tm: vdc, another disk by its WWID, holds the layout's table, as
+        // the partition stage of a restore onto it left it.
+        t.file("/dev/vdc", table.clone());
+        for r in resumes {
+            let g = gate(r);
+            assert_eq!(g.len(), 1, "{r:?}: {g:?}");
+            let x = &g[0].text;
+            assert!(x.contains("vda -> /dev/vdb: with no --map"), "{r:?}: {x}");
+            assert!(x.contains("/dev/vdc (16 GiB"), "{r:?}: {x}");
+            assert!(x.contains("carries vda's identifiers too"), "{r:?}: {x}");
+            assert!(x.contains("give --map vda=vdc"), "{r:?}: {x}");
+            assert!(x.contains("or --map vda=vdb"), "{r:?}: {x}");
+            assert_eq!(g[0].str_field("target"), Some("vdb"), "{r:?}");
+            assert_eq!(
+                g[0].field("carried_on"),
+                Some(&crate::json::Value::from(vec!["vdc".to_string()])),
+                "{r:?}"
+            );
+        }
+        // The run itself: refused before any command, exit 4.
+        let ran = RefCell::new(Vec::new());
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            ran.borrow_mut().push(c.argv.join(" "));
+            Ok(Vec::new())
+        };
+        for stage in ["mount", "restore", "boot", "close"] {
+            let o = a(&["--only", stage, "--commit"]);
+            let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
+            assert_eq!(code, EXIT_PLAN_PROBLEMS, "--only {stage}: {out}{err}");
+            assert!(err.contains("--map vda=vdc"), "--only {stage}: {err}");
+        }
+        assert!(ran.borrow().is_empty(), "{:?}", ran.borrow());
+        // The ways on: --map to the earlier restore's disk, or to the own
+        // disk, named by hand.  (vdc holds only the table here, so
+        // --through close would format it: the gate's own refusal.)
+        for m in ["vda=vdc", "vda=vdb"] {
+            for r in &resumes[..4] {
+                let mut v = vec!["--map", m];
+                v.extend_from_slice(r);
+                assert!(gate(&v).is_empty(), "--map {m} {r:?}: {:?}", gate(&v));
+            }
+        }
+        // A run that wipes: the gate's own text, as before.
+        let g = gate(&["--only", "partition"]);
+        assert_eq!(g.len(), 1, "{g:?}");
+        assert!(g[0].text.contains("give --erase /dev/vdb to wipe it"), "{}", g[0].text);
+        assert!(!g[0].text.contains("identifiers too"), "{}", g[0].text);
+        // --erase of the own disk: no gate.
+        assert!(gate(&["--erase", "/dev/vdb", "--only", "restore"]).is_empty());
+        // --json: the gate's own text, unchanged.
+        let g = gate(&["--json", "--only", "restore"]);
+        assert_eq!(g.len(), 1, "{g:?}");
+        assert!(!g[0].text.contains("identifiers too"), "{}", g[0].text);
+        // vdc left alone by name: the user knows of it.
+        for by in [&["--exclude-disk", "vdc"][..], &["--only-disk", "vdb"][..]] {
+            for r in resumes {
+                let mut v = by.to_vec();
+                v.extend_from_slice(r);
+                assert!(gate(&v).is_empty(), "{v:?}: {:?}", gate(&v));
+            }
+        }
+        // vdc with the own disk's WWID (a second path to it), or none (it
+        // can't be told from the own disk): not another disk, as before.
+        t.file("/sys/block/vdc/device/wwid", "naa.5000c500a1b2c3d4\n");
+        not_gated("vdc a second path");
+        std::fs::remove_file(t.p("/sys/block/vdc/device/wwid")).unwrap();
+        not_gated("vdc with no WWID");
+        t.file("/sys/block/vdc/device/wwid", "naa.5000c500deadbeef\n");
+        // No table there, only one of vda's filesystems (its /boot's UUID),
+        // as format leaves a disk the table of which was rewritten since.
+        let boot = l
+            .content("vda1")
+            .and_then(|v| v.get("uuid"))
+            .and_then(crate::json::Value::as_str)
+            .unwrap()
+            .to_string();
+        t.file(
+            "/dev/vdc",
+            with_uuid(crate::probe::ext::sample::image(0, 0, 0, ""), 1024 + 104, &boot),
+        );
+        let g = gate(&["--only", "restore"]);
+        assert_eq!(g.len(), 1, "{g:?}");
+        assert!(g[0].text.contains("give --map vda=vdc"), "{}", g[0].text);
+        // A foreign filesystem there: not this layout's, as before.
+        t.file(
+            "/dev/vdc",
+            with_uuid(
+                crate::probe::ext::sample::image(0, 0, 0, ""),
+                1024 + 104,
+                "0badc0de-0000-4000-8000-000000000001",
+            ),
+        );
+        not_gated("a foreign disk");
+        assert!(gate(&["--map", "vda=vdb", "--through", "close"]).is_empty());
+    }
+
     /// Audit mut-1, residual 2 of its text-mode gate (mut-10b with no
     /// --erase): `--through close --commit` onto the source's own disk as
     /// found, unchanged, wipes nothing, so the gate lets it by, and it

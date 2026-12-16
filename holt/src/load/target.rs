@@ -1926,6 +1926,89 @@ pub fn elsewhere_problem(
     )
 }
 
+/// The attached disks, other than this run's targets (M) and the
+/// bystanders, that carry LAYOUT's disk D's own identifiers (its table's
+/// identifier, or only the layout's filesystem and container UUIDs, one of
+/// them D's: `TargetDisk::is_ours`, narrowed to D) and are known to be
+/// other disks than D's own (`other_disk`: their WWID or serial differs
+/// from the dump's; a second path to the same disk is not one).  The
+/// partition and format stages give a restore's disk the source's
+/// identifiers, so such a disk is an earlier restore's from this dump.
+/// Text mode's erase gate keeps refusing a run that wipes nothing, with no
+/// --map for D, on D's own disk with no record when one is found: a resume
+/// after a reboot (which clears the records `recorded_elsewhere` reads) of
+/// a restore onto that disk would otherwise go on over the old system in
+/// place (audit resume-no-map-in-place, the cross-reboot half of mut-1's
+/// residual 1).  An in-place resume on the own disks with no such disk
+/// attached finds none, and goes on as before.
+pub fn carried_elsewhere(
+    layout: &Layout,
+    d: &Disk,
+    opts: &Options,
+    system: &System,
+    m: &Mapping,
+) -> Vec<String> {
+    let ours = layout_uuids(layout);
+    let mut own: Vec<String> = Vec::new();
+    for c in std::iter::once(&d.content).chain(d.parts.iter().map(|p| &p.content)) {
+        if let Some(u) = c.get("uuid").and_then(crate::json::Value::as_str) {
+            own.push(u.to_ascii_lowercase());
+        }
+    }
+    let want = d
+        .table
+        .as_ref()
+        .and_then(|t| t.id.as_ref())
+        .filter(|id| id.as_str() != "0x00000000");
+    system
+        .disks
+        .iter()
+        .filter(|c| !m.pairs.iter().any(|(_, t)| *t == c.b.name))
+        .filter(|c| opts.bystander(&c.b.name).is_none())
+        .filter(|c| other_disk(d, &c.b))
+        .filter(|c| {
+            let table = match (&c.table, want) {
+                (Some(t), Some(id)) => table_id(t).eq_ignore_ascii_case(id),
+                _ => false,
+            };
+            table || (c.is_ours(d, &ours) && c.uuids.iter().any(|u| own.contains(u)))
+        })
+        .map(|c| c.b.name.clone())
+        .collect()
+}
+
+/// The erase gate's refusal P (`erase_required`) of SRC's target T, the
+/// source's own disk (no --map named SRC), reworded for when other attached
+/// disks carry SRC's identifiers (`carried_elsewhere`, OTHERS): an earlier
+/// restore's disks, which a resume after a reboot may mean.  Its fields
+/// stay, with `carried_on` (those disks) added.
+pub fn carried_problem(
+    mut p: Problem,
+    src: &str,
+    t: &TargetDisk,
+    others: &[String],
+    system: &System,
+) -> Problem {
+    let path_of = |n: &str| system.disk(n).map_or_else(|| format!("/dev/{n}"), TargetDisk::describe);
+    let named = others
+        .iter()
+        .map(|n| path_of(n))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    let first = others.first().map(String::as_str).unwrap_or_default();
+    let here = t.path();
+    let tn = &t.b.name;
+    let (carry, that) = if others.len() > 1 {
+        ("carry", "those disks")
+    } else {
+        ("carries", "that disk")
+    };
+    p.text = format!(
+        "{src} -> {here}: with no --map, {src} goes to the disk with the dump's identity, the source's own, which isn't blank and has no record that load wrote it (a reboot clears the records); but {named} {carry} {src}'s identifiers too (an earlier restore's from this dump), so this run may be the resume of a restore onto {that}, and would go on over the old system in place; give --map {src}={first} to go on with the restore there, or --map {src}={tn} if the restore is meant for the source's own disk in place (or --erase {here} to wipe it and restore it anew)"
+    );
+    p.with("carried_on", others.to_vec())
+}
+
 /// Why a target with no record of this session can't be opened and taken
 /// as load's own by the open stage (J14): `resumable`'s refusal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

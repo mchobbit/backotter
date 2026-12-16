@@ -917,17 +917,21 @@ OK; BKO_HOLT is a linux bko-holt built from HEAD, IMG a current image):
    failures; on the Mac 12 tests fail only there, and the lib tests build
    only with ovlorigin's `open_tree_sees_beneath` gated to Linux), then
    `testvm/test2/t2 self-test`.
-2. The QEMU cases, on two hosts (S6):
-   `cmp-run.sh --reserve 17 8 python3
+2. The QEMU cases, on two hosts (S6), sized by the script (`--room`, since
+   2026-12-16; a fixed 17 left solus49 0.7 GiB):
+   `R=$(python3 testvm/realworld/stick-backup-qemu.py --room --cases
+   Q5,Q35,Q36,Q37,Q38,Q39,Q40,Q41,Q42 --keep-failed --keep-max 2)` ("21 8"),
+   hosts by `testvm/pick-host --reserve $R --guest ...`, then on each
+   `cmp-run.sh --reserve $R python3
    $HOME/backotter-work/stickstacks-wt/testvm/realworld/stick-backup-qemu.py IMG
    ~/backotter-work/vms/ubuntu26-uefi ~/backotter-work/vms/ubuntu26-luks
-   /mnt/bko-ram/stacks --holt BKO_HOLT --work-max 17 --keep-failed --keep-max 2
+   /mnt/bko-ram/stacks --holt BKO_HOLT --work-max ${R% *} --keep-failed --keep-max 2
    --cases Q5,Q35,Q36,Q37,Q38,Q39,Q40,Q41,Q42` (the script by its absolute
    path: cmp-run.sh runs CMD in ~/backotter-work; one guest's files peak at
-   up to 16.3 GiB with the bases (Q40 solus49; Q41 13.5, 2026-12-10), and
+   up to 16.3 GiB with the bases (Q40 solus49; Q41 13.8), and
    --keep-failed keeps a failed guest's only, at most --keep-max GiB in
-   all; kept files count inside --work-max, so keep --keep-max at 2-3: the
-   script's docstring).
+   all; kept files count inside --work-max and in --room's D; a --work-max
+   under --room's D is refused at once: the script's docstring).
    Each must PASS; besides each case's own checks, look at:
    - Q35: proxmox9 lists each ESP once in boot.esps; ubuntu26-raid has its
      `esp_copy`; vanilla3 `abroot_init`; solus `esp_cbm` (or v1's refusal on
@@ -1374,7 +1378,12 @@ on purpose); md discard false (F3, informational).
   Options: VM_STORE_FLOOR_REFLINK=1 once, lower the floor, or free space.
   Until then it runs on Chopin only.  It is not registered in Test2.
 - Q40 at 17 GiB is tight (solus49 alone 16.3): reorder ROUNDTRIP or use
-  `--reserve 19 8 --work-max 19 --keep-max 2`.
+  `--reserve 19 8 --work-max 19 --keep-max 2`.  Done 2026-12-16 (both, in
+  the script): each guest's measured peak is in Q40_PEAK_GIB, Q40 runs its
+  guests the largest first, `--room` prints the `--reserve D M` the chosen
+  cases and guests need (peak plus ~10%, --keep-max under every guest but
+  the first; Q40 alone with --keep-max 2: 18 8, the stacks cases together
+  21 8), and a --work-max under it is refused at once.
 - Optional, restore output: F4, F5, F6 (back up inactive boot
   environments, or export under the source's hostid).  F7: leave.
 - Push: the main commits and the fork commits 47d8ccc5 and cae6e55.
@@ -1446,7 +1455,10 @@ and test_bs2_slim lacked deepin25 (main fails it too, 536d3aa3).
 ### For the user
 
 - A1 makes no UEFI boot entry for the stand-in ESP (a note says so).
+  Fixed 2026-12-16 (the user's yes): the restore makes it after load's
+  boot stage (stick-restore-boot.md, A1).
 - Optional: run the plan ESP check on whole (non-degraded) restores too.
+  Done 2026-12-16 (the user's yes).
 - F4 symlink atimes: excuse in the judge, or fix (restore output).
 - BackShot2 now slims deepin25 (the ceiling rule); untried on deepin.
 - arch-gptauto publish and Q40 sizing, as above.

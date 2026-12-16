@@ -87,7 +87,14 @@ Each host needs, once:
 - `/bkoscratch/backshot2/bin/`: `bko-holt` (the build under test: a static
   build of this tree's holt, `build-holt.sh linux`), `bs2_plan` (`cargo test
   --release --no-run --test bs2_plan`'s binary) and `caps.json` (`bs2-host caps`);
-  the same on every host (`bs2 bin FROM` copies one host's to the others);
+  the same on every host (`bs2 bin FROM` copies one host's to the others).
+  bin/ is copied by hand, so it falls behind: a preparation and a tier 0
+  sweep say so when bin/'s bko-holt (no `BS2_HOLT`) is another build, more
+  than a day older than the host's promoted
+  `~/backotter-work/holt-bin/linux/bko-holt`, or bin/'s `bs2_plan` (no
+  `BS2_PLANNER`) is that old (`old_holt()`: a warning, never a refusal;
+  bin/'s of 2026-12-01 refused Deepin 25, bko-holt at its dump and
+  bs2_plan in every tier 0 plan, 2026-12-16);
 - ht1.sh's (`/bkoscratch/holttest1d/bin/`'s debs, the rescuers).
 
 Times (`SECS` in bs2): tier 1 measured ~155 s a case (2026-11-11, cinqcent,
@@ -432,7 +439,8 @@ for the UEFI sources, bs2's `UEFI`; each case reserves its source's room,
 cinqcent (29.0 23.2), copland, cage and czerny (9.0 10.1), not choubox
 (3.0 6.0), which bs2's `held()` leaves out for these sources, saying so,
 though its cache has both guests; `BS2_HOLT=PATH` runs another bko-holt on
-the hosts).  A queued case whose `cmp-run.sh` fails before the case writes
+the hosts, and `BS2_PLANNER=PATH` another bs2_plan for tier 0, both passed
+on to every host command, `bs2`'s `PASS_VARS`).  A queued case whose `cmp-run.sh` fails before the case writes
 its row (a reservation refused) gets a HARNESS row in `tierN-queue.jsonl`
 from the queue, so `bs2 status` counts it rather than losing it.  Its first run,
 bs2a-20261124-1028, found fail-006 (load kept grubx64.efi's "(,gpt3)"
@@ -620,6 +628,14 @@ then:
   loop-mounted read-only (2.0 GiB to 0.2).  A copy without `/usr/bin/env`,
   which every dry run runs, is never fresh, so the partitions' copy made
   before that is copied anew.
+  deepin 25 (deepin25) is the same: its Roota's /usr and /etc are empty,
+  overlays of layers on Roota and `_dde_data` at boot, so a raw copy had no
+  /usr/bin/env and took the layers whole (13.9 GiB, never fresh: tier 0
+  died "its tools here aren't its generation", bs2a-20261216-0354).  Its
+  tools are `/usr` and `/etc` as its default deployment boots them
+  (`deepin_view()`: ostree_paths.py's `deepin_layers()`, each a read-only
+  overlay of its layers, as vm-chroot mounts them on a read-only image),
+  without `/persistent`, `/ostree` and `/sysroot`.
 - **Older preparations pruned**: each `bs2-host source` removes every
   preparation but the current that no live work refers to
   (`prune_preps()`: no process has a file or cwd in it, no mount shows a
@@ -659,6 +675,16 @@ are (`slim.FULL_FAT`), by the user's choice: three full desktop guests (LUKS,
 ostree, snapper) still go through every tier, and HoltTest1 and BackShot1
 still cover every guest whole.
 
+**Left whole**: `deepin25` (D 26) is over the ceiling too, but the step can't
+bring it under (`slim.WHOLE`), so it isn't slimmed and runs on the big hosts
+only, room.py's ceiling rule as for any unslimmed source.  deepin 25's `/usr`
+is an overlay its initramfs mounts read-only, over ostree checkouts on Roota
+and `_dde_data` (docs/design/deepin.md): made writable, a deletion there frees
+nothing (the lower layers keep every byte) and only writes whiteouts into the
+upper layer on `/persistent`, which the backup holds.  What the step could
+take, its package cache and logs, came to 94 MiB of 14.6 GiB used (bs2a-20261216-0323,
+whose preparation on chopin and cinqcent failed on every `/usr` path).
+
 **The step** runs as ht1.sh's `HT_SOURCE_PREP` (`slim.script()`, written to
 `preps/NAME/slim.sh`): as root in the booted source, in the preparation's own
 overlay (the shared guests in `~/backotter-work/vms/` are never written),
@@ -684,7 +710,12 @@ distro's own tools, and deletes paths only where none fits:
 
 The per-root steps (locale to firmware) run on every root the source boots:
 ABRoot's two (vanilla3: the other root is mounted beside for the step, and
-the source phase boots both after it, as ever).  A btrfs snapshot is never
+the source phase boots both after it, as ever).  A read-only filesystem is never made writable for
+the step (`slim.READ_ONLY`; ABRoot's root aside, put back at the reboot): a
+per-root step whose paths are all on read-only filesystems is skipped (`SLIM
+note NAME ROOT skipped: read-only MOUNT`, and its step line says so, 0 freed),
+and a path `rm` can't remove because its filesystem is read-only is kept, a
+note for its mount, not an error; any other `rm` failure is still one.  A btrfs snapshot is never
 slimmed (`slim.SNAPSHOTS`), so anduinos2's read-only deployment of its root
 keeps what the live root lost: slimming it (made writable, the steps, made
 read-only again) left it last written after the snapshot made after it, and

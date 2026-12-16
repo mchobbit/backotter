@@ -5,6 +5,7 @@ Usage: stick-backup-qemu.py TEST_IMG GUEST_DIR LUKS_GUEST_DIR WORK_DIR [--port N
                             [--other-img IMG2] [--old-img OLD_IMG] [--holt BKO_HOLT] [--keep-failed [--keep-max GIB]]
                             [--work-max GIB]
                             [--vms DIR] [--stack-guests G1,G2,...] [--roundtrip-guests G1,G2,...]
+       stick-backup-qemu.py --room [--cases ...] [--roundtrip-guests ...] [--keep-failed [--keep-max GIB]]
 
 TEST_IMG is an image from "make-img.sh --test".  GUEST_DIR is a plain UEFI test
 guest (vms/ubuntu26-uefi), LUKS_GUEST_DIR one with LUKS or LVM
@@ -177,7 +178,8 @@ opens them read-only on the stick again:
       guest (zfsmirror) with GRUB in every disk's MBR and booted again with the last disk
       first; onto the disks the backup has: DEGRADED typed, built degraded, booted; both
       again with disk 0 left out, the one a UEFI guest's fstab has /boot/efi on (raid):
-      /boot/efi mounted each time, and no unit failed after the degraded one; each
+      /boot/efi mounted each time, and no unit failed after the degraded one, whose
+      restore made a boot entry for the stand-in ESP, first in BootOrder; each
       restore's disks deleted when it ends, the backup's after its last restore (N5)
   Q42 LUKS_GUEST_DIR with a stand-in systemd-tpm2 token on a keyslot of its own beside
       the passphrase's (TPM_BESIDE): the backup passes; the restore names the TPM2
@@ -226,18 +228,36 @@ cases (Q5, Q35-Q42) hold one guest's files at a time, and in Q40 and Q41 one
 backup and one restore of it at most: a restore's disks go when it ends, a
 backup's after its last restore (N5).  Each guest's peak is logged when it
 ends ("WORK_DIR's peak since the mark").  Measured with the bases and nothing
-kept (2026-12-10, chopin and cinqcent): Q5/Q35 6.0 GiB, Q36-Q39 4.4 at most,
-Q42 10.0; Q40 solus49 16.3 (on both hosts), ubuntu26-zfsmirror 13.5,
-ubuntu26-raid 12.4, ubuntu26-luks 10.0, every other guest 8.3 at most; Q41
-ubuntu26-zfsmirror 13.5 and ubuntu26-raid 12.6 (19.2 and 18.4 with 5.8 GiB of
-an earlier failure kept).  So run the stacks cases under
-`cmp-run.sh --reserve 17 8` with `--work-max 17`.  --keep-max counts inside
---work-max: kept files stay in WORK_DIR while later guests run, so the largest
-later guest's peak plus what is kept must stay under it, and a STOP deletes
-what was kept too.  Keep --keep-max at 2-3 under 17 (3 fits Q41 and every Q40
-guest but solus49, whose 16.3 leaves under 1 GiB: with it in Q40, give
---keep-max 2 and expect a STOP if a failure was kept before it, or put
-solus49 first, or alone, in --roundtrip-guests), or leave --keep-failed out.
+kept (2026-12-10 to 12-14, chopin and cinqcent): Q5/Q35 6.0 GiB, Q36-Q39 4.4
+at most, Q42 10.0; Q40 solus49 16.3 (on both hosts), ubuntu26-zfsmirror 13.6,
+ubuntu26-raid 12.5, ubuntu26-luks 10.0, every other guest 8.3 at most; Q41
+13.8 (ubuntu26-zfsmirror, ubuntu26-raid 12.6; 15.4 with 1.7 GiB of an earlier
+failure kept).
+These figures are in Q40_PEAK_GIB and CASE_PEAK_GIB, and the run sizes its
+own room from them: `--room` prints the D M of the `cmp-run.sh --reserve` the
+chosen --cases need (with Q40, its --roundtrip-guests; with --keep-failed,
+--keep-max), and how on stderr, and needs no other argument.  D is the
+largest part's peak plus ~10%, up to a whole GiB (room_of: 15.3 -> 17, the
+full run's), with --keep-max GiB kept under every part but the run's first;
+M is 8.  Q40 runs its guests the largest first (q40_order), so a kept failure
+sits only under smaller guests: Q40 alone needs 18 (solus49's 16.3; the
+second, ubuntu26-zfsmirror, 13.6 + 2 kept, 18 too), without solus49 16 with
+--keep-max 2, 15 without --keep-failed; the stacks cases together with
+--keep-max 2 need 21 (solus49 after Q35-Q39, a failure kept before it).
+Give --work-max the same D: a --work-max under what the cases need is
+refused at once, rather than stopped hours in (a fixed `--reserve 17 8` held
+solus49's 16.3 with 0.7 to spare and no room for anything kept).  So:
+
+    R=$(python3 stick-backup-qemu.py --room --cases Q40 --keep-failed --keep-max 2)   # "18 8"
+    H=$(testvm/pick-host --reserve $R --guest solus49,ubuntu26-zfsmirror,...)
+    on H: cmp-run.sh --reserve $R python3 /abs/stick-backup-qemu.py ... --cases Q40
+          --work-max ${R% *} --keep-failed --keep-max 2       (one line)
+
+--keep-max counts inside --work-max: kept files stay in WORK_DIR while later
+guests run, and a STOP deletes what was kept too.  pick-host and cmp-run.sh
+keep the reservation within each host's ceiling (a whole Q40's is over the
+small hosts' 9 GiB RAM disks): a D no host holds is refused there, never
+routed around; choose fewer guests then.
 
 --work-max GIB bounds the run: give it the D of its `cmp-run.sh --reserve D M`
 (cmp-run.sh doesn't pass its figures on).  Once WORK_DIR holds more than that,
@@ -258,6 +278,7 @@ import argparse
 import glob
 import gzip
 import json
+import math
 import os
 import re
 import shlex
@@ -476,6 +497,81 @@ class Janitor:
 
 
 JANITOR: Janitor | None = None
+
+
+# ---- Room: the run's cmp-run.sh --reserve D M (--room) ------------------------------
+# Each Q40 guest's peak use of WORK_DIR in GiB, the stick's bases included and nothing kept:
+# the run.log line "WORK_DIR's peak since the mark" of a Q40 run that had kept nothing, the
+# larger of chopin's and cinqcent's (stickstacks 20261210b, 20261211h3, 20261211zm and
+# 20261214og1*: ubuntu26-zfsmirror 13.5 and 13.6, ubuntu26-raid 12.2-12.5, leap16 7.4-8.1).
+Q40_PEAK_GIB = {
+    "ubuntu26-luks": 10.0, "alpine324-luks": 3.7, "rocky10-lvm": 5.2, "alpine324-lvm": 3.5,
+    "fedora44": 7.0, "leap16": 8.1, "ubuntu26-raid": 12.5, "rocky10-raid5": 5.9,
+    "debian13-stack": 6.0, "ubuntu26-zfs": 8.3, "ubuntu26-zfsmirror": 13.6, "void-zbm-enc": 6.9,
+    "solus49": 16.3, "arch-gptauto": 4.8,
+}
+# The other cases' peaks, the same way (the docstring's figures): Q5 and Q35 6.0, Q36-Q39 4.4,
+# Q41 13.8 (chopin 20261214og1h, its largest part ubuntu26-zfsmirror), Q42 10.0; Q21,Q22 10.0
+# and Q23,Q24 2.9 (2026-12-06).  Any other case: a full run's 15.3 (in Q10, 2026-12-06), the
+# figure the full run's `--reserve 17 8` came from.
+CASE_PEAK_GIB = {"Q5": 6.0, "Q35": 6.0, "Q36": 4.4, "Q37": 4.4, "Q38": 4.4, "Q39": 4.4, "Q41": 13.8,
+                 "Q42": 10.0, "Q21": 10.0, "Q22": 10.0, "Q23": 2.9, "Q24": 2.9}
+OTHER_PEAK_GIB = 15.3
+# Cases of several parts (guests, or Q41's drops) that free each part as it ends: with
+# --keep-failed an earlier part's kept files sit under a later part's peak.
+MULTIPART = ("Q35", "Q36", "Q37", "Q38", "Q39", "Q41")
+# M of the --reserve: a guest at -m 6144 and QEMU's own (every stacks run so far: 8).
+ROOM_MEM_GIB = 8
+
+
+def room_of(peak_gib: float) -> int:
+    """A --reserve's D for a peak: the peak plus ~10%, up to a whole GiB (stick-backup.md's
+    `--reserve 17 8` for the full run's 15.3).  Rounded to a millionth first, so that
+    1.10 x 10.0 is 11, not 12."""
+    return math.ceil(round(1.10 * peak_gib, 6))
+
+
+def q40_order(guests: list[str]) -> list[str]:
+    """Q40's guests, the largest peak first (Q40_PEAK_GIB; an unmeasured guest as the largest),
+    the given order kept among equals: a failure kept by --keep-failed then sits only under
+    smaller guests, so the run needs its largest guest's room, or the second's plus
+    --keep-max, not the largest's plus --keep-max."""
+    top = max(Q40_PEAK_GIB.values())
+    return sorted(guests, key=lambda g: -Q40_PEAK_GIB.get(g, top))
+
+
+def q40_guests(a: argparse.Namespace) -> list[str]:
+    """Q40's guests as it runs them: --roundtrip-guests (else ROUNDTRIP), q40_order's order."""
+    return q40_order(a.roundtrip_guests.split(",") if a.roundtrip_guests else list(ROUNDTRIP))
+
+
+def room_needed(a: argparse.Namespace, cases: list[str]) -> tuple[int, list[str]]:
+    """The D of the cmp-run.sh --reserve D ROOM_MEM_GIB that CASES (and Q40's guests, from A)
+    need, and how: one line per part, "PART: PEAK [+ KEPT] -> D".  Each case frees its own
+    files before the next (Q40 and Q41 each guest's), so D is the largest part's room, with
+    --keep-max GiB kept under every part but the run's first (and under a MULTIPART case's
+    parts).  --keep-failed without --keep-max keeps without a bound: counted as 0, said so.
+    An unmeasured Q40 guest counts as the largest measured one."""
+    keep = (a.keep_max or 0.0) if a.keep_failed else 0.0
+    top = max(Q40_PEAK_GIB.values())
+    parts: list[tuple[str, float, bool]] = []      # (name, peak, may sit over kept files)
+    order = [c for c in ALL if c in cases] + [c for c in cases if c not in ALL]
+    for c in order:
+        if c == "Q40":
+            for g in q40_guests(a):
+                parts.append((f"Q40 {g}" + ("" if g in Q40_PEAK_GIB else " (unmeasured)"),
+                              Q40_PEAK_GIB.get(g, top), bool(parts)))
+        else:
+            parts.append((c, CASE_PEAK_GIB.get(c, OTHER_PEAK_GIB), bool(parts) or c in MULTIPART))
+    d, how = 0, []
+    for name, peak, over_kept in parts:
+        k = keep if over_kept else 0.0
+        need = room_of(peak + k)
+        d = max(d, need)
+        how.append(f"{name}: {peak:g}" + (f" + {k:g} kept" if k else "") + f" -> {need}")
+    if a.keep_failed and a.keep_max is None and len(parts) > 1:
+        how.append("--keep-failed without --keep-max: what is kept has no bound, counted as 0")
+    return d, how
 
 
 class VM:
@@ -922,10 +1018,11 @@ def restored_boot(a: argparse.Namespace, res: Results, case: str, disk: str, ext
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("img")
-    ap.add_argument("guest_dir")
-    ap.add_argument("luks_dir")
-    ap.add_argument("work")
+    # Optional only for --room, which needs none of them.
+    ap.add_argument("img", nargs="?")
+    ap.add_argument("guest_dir", nargs="?")
+    ap.add_argument("luks_dir", nargs="?")
+    ap.add_argument("work", nargs="?")
     ap.add_argument("--port", type=int, default=2691)
     ap.add_argument("--cases")
     ap.add_argument("--other-img", help="another make-img.sh --test build, for Q18")
@@ -943,14 +1040,26 @@ def main() -> int:
     ap.add_argument("--keep-max", type=float, metavar="GIB",
                     help="with --keep-failed, keep no more than GIB of failed files in all (the rest are "
                     "deleted as if passed): bounds WORK_DIR's use under a cmp-run.sh --reserve; "
-                    "kept files count inside --work-max (2-3 under --work-max 17 for the stacks cases)")
+                    "kept files count inside --work-max, and in what --room prints")
     ap.add_argument("--work-max", type=float, metavar="GIB",
                     help="stop the run (every guest killed, every disk image deleted) once WORK_DIR holds "
-                    "more than GIB: the D of its cmp-run.sh --reserve D M")
+                    "more than GIB: the D of its cmp-run.sh --reserve D M; under what the cases "
+                    "need (--room) the run is refused at once")
+    ap.add_argument("--room", action="store_true",
+                    help="print the D M of the cmp-run.sh --reserve these --cases (and --roundtrip-guests, "
+                    "--keep-failed, --keep-max) need, and how on stderr, then exit: no other argument needed")
     a = ap.parse_args()
-    log(f"this checkout: {REPO}")
     if a.keep_max is not None and not a.keep_failed:
         ap.error("--keep-max needs --keep-failed")
+    if a.room:
+        d, how = room_needed(a, a.cases.split(",") if a.cases else list(ALL))
+        for line in how:
+            print(line, file=sys.stderr)
+        print(f"{d} {ROOM_MEM_GIB}")
+        return 0
+    if not a.work:
+        ap.error("TEST_IMG GUEST_DIR LUKS_GUEST_DIR WORK_DIR are needed (all but --room)")
+    log(f"this checkout: {REPO}")
     if a.work_max is not None and a.keep_max is not None and a.keep_max >= a.work_max:
         ap.error("--keep-max must be under --work-max")
     a.holt_only_disk = False
@@ -974,6 +1083,19 @@ def main() -> int:
             if c not in cases:
                 log(f"SKIP {c}: no {opt} given; {c} isn't run")
                 skipped.append(c)
+    # The room these cases need (--room's D): refused at once under --work-max, rather than a
+    # STOP hours in; logged without it.
+    need, how = room_needed(a, cases)
+    if "Q40" in cases:
+        log(f"Q40's guests, the largest first (room): {','.join(q40_guests(a))}")
+    if a.work_max is not None and a.work_max < need:
+        for line in how:
+            log(f"   room: {line}")
+        ap.error(f"--work-max {a.work_max:g} is under the {need} GiB these cases need: run under "
+                 f"cmp-run.sh --reserve {need} {ROOM_MEM_GIB} with --work-max {need} (--room prints it), "
+                 "or with fewer --cases or --roundtrip-guests, or a smaller --keep-max")
+    log(f"room: these cases need cmp-run.sh --reserve {need} {ROOM_MEM_GIB}"
+        + (f", --work-max {a.work_max:g}" if a.work_max is not None else ", no --work-max given"))
     a.work = os.path.abspath(a.work)
     os.makedirs(a.work, exist_ok=True)
 
@@ -3652,6 +3774,37 @@ def esp_problems(src: dict, got: dict, stand_in: bool) -> list[str]:
     return out
 
 
+# The NVRAM entries for the ESP with the vfat UUID @ESPUUID@ on a BKOS disk (A1's stand-in;
+# the user, 2026-12-16), read in the stick after the restore: "partuuid P", "order
+# BootOrder", and efibootmgr -v's lines that name P, each as "entry ...".
+NVRAM_ENTRY = r"""u=@ESPUUID@ p=
+for n in $(lsblk -dnro NAME,SERIAL | awk '$2 ~ /^BKOS1D/ {print $1}'); do
+    [ -n "$p" ] || p=$(lsblk -nro FSTYPE,UUID,PARTUUID "/dev/$n" | awk -v u="$u" '$1 == "vfat" && $2 == u {print $3; exit}')
+done
+echo "partuuid $p"
+efibootmgr | sed -n 's/^BootOrder: */order /p'
+[ -z "$p" ] || efibootmgr -v | grep -i -- "$p" | sed 's/^/entry /'
+"""
+
+
+def nvram_entry_problems(text: str) -> list[str]:
+    """What is wrong with NVRAM_ENTRY's TEXT: the ESP's partition found, a boot entry naming
+    it and a loader (.efi), the first of BootOrder among them."""
+    pu = re.search(r"^partuuid (\S+)$", text, re.M)
+    if not pu:
+        return ["no vfat with fstab's UUID on the restored disks"]
+    entries = re.findall(r"^entry Boot([0-9A-Fa-f]{4})\*? (.*)$", text, re.M)
+    if not entries:
+        return [f"no NVRAM boot entry names its partition {pu.group(1)}"]
+    out = [f"Boot{n} names no loader: {rest}" for n, rest in entries if not re.search(r"\.efi\b", rest, re.I)]
+    order = re.search(r"^order (\S+)$", text, re.M)
+    first = order.group(1).split(",")[0].upper() if order else ""
+    if first not in [n.upper() for n, _ in entries]:
+        out.append(f"BootOrder ({order.group(1) if order else 'none'}) doesn't start with its entry "
+                   f"({', '.join('Boot' + n for n, _ in entries)})")
+    return out
+
+
 def keep_manifests(*paths: str) -> None:
     """A gzip copy of each manifest beside it, PATH.gz: JANITOR's patterns take the .tsv
     files with the case's disks, and a failed compare can't be looked into without them."""
@@ -3849,7 +4002,7 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
                onto: tuple[int, ...] | None = None, pre: str = "", want: tuple[str, ...] = (),
                booted=None, before_tsv: str | None = None, before_root: str | None = None,
                both_orders: bool = False, units: bool = False, esps: dict | None = None,
-               stand_in: bool = True, stops: bool = False) -> str:
+               stand_in: bool = True, stops: bool = False, nvram: bool = False) -> str:
     """Boots B, C and D over the stick stack_run left for (CASE, G, DROP): the restore onto
     blank disks ONTO (indexes of the guest's disks, each of its disk's size and serial;
     default all), a --dry-run first (the blank disks hash the same after it); PRE: the
@@ -3868,7 +4021,10 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
     their first boot, and with STAND_IN in the booted guest too.  STOPS: the guest's fstab
     waits for an ESP that isn't there, so boot C must start the system and end in emergency
     mode for that mount alone (stopped_problems, on the serial console); then, a test-only
-    edit, that line gets nofail (ADD_NOFAIL), and the system must boot and answer over SSH.  Returns the restore's output."""
+    edit, that line gets nofail (ADD_NOFAIL), and the system must boot and answer over SSH.  NVRAM:
+    after the restore, B's NVRAM (the OVMF variables C boots on) has a boot entry for the ESP
+    with the UUID fstab names for /boot/efi (ESPS' spec), first in BootOrder (A1's stand-in
+    ESP; the user, 2026-12-16), read in the stick (NVRAM_ENTRY).  Returns the restore's output."""
     w = a.work
     gdir = os.path.join(a.vms, g)
     who = stack_who(g, drop)
@@ -3936,6 +4092,15 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
             res.check(case, not bad, f"{rwho}: "
                       + ("the first disk's ESP has the UUID fstab names for /boot/efi, each other ESP its own"
                          if stand_in else "each ESP has its own UUID") + ", fstab is the source's" + (f" (FOUND: {'; '.join(bad)})" if bad else ""))
+        if rc == 0 and nvram:
+            u = re.sub(r"^(UUID=|/dev/disk/by-uuid/)", "", (esps or {}).get("spec", "")).strip('"')
+            r = vm.root(NVRAM_ENTRY.replace("@ESPUUID@", shlex.quote(u)), 120)
+            save_out(a, case, f"{rwho}: the boot entry for the stand-in ESP", r.stdout + r.stderr)
+            bad = nvram_entry_problems(r.stdout) if re.fullmatch(r"[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}", u) else [
+                f"fstab's /boot/efi spec {u!r} isn't a vfat UUID"]
+            res.check(case, not bad, f"{rwho}: NVRAM has a boot entry for the ESP with fstab's UUID {u}, its loader, "
+                      "first in BootOrder" + (f" (FOUND: {'; '.join(bad)})" if bad else ""))
+            res.check(case, "No UEFI boot entry is made" not in out, f"{rwho}: no \"No UEFI boot entry is made\" note")
     finally:
         vm.stop()
     if rc != 0:
@@ -4079,7 +4244,7 @@ def q40(a: argparse.Namespace, res: Results) -> None:
     passphrase typed on the serial console) and their files compared with the source's
     (bs1-manifest --compare: nothing unexpected)."""
     case, w = "Q40", a.work
-    for g in (a.roundtrip_guests.split(",") if a.roundtrip_guests else ROUNDTRIP):
+    for g in q40_guests(a):
         if not res.check(case, os.path.isdir(os.path.join(a.vms, g)), f"{g}: the guest is there"):
             continue
         m = JANITOR.mark(case)
@@ -4147,7 +4312,8 @@ def q41_guest(a: argparse.Namespace, res: Results, case: str, g: str, whole: tup
     # added disk's ESP takes the UUID fstab names (bko-stick-stacks heal), so the guest
     # boots with /boot/efi mounted.  Then onto the disks the backup has, built degraded: the
     # ESP copy on the first of them takes that UUID, and load installs GRUB on it (A1, the
-    # user, 2026-12-14).  A SeaBIOS guest (zfsmirror) has no ESP to mount.
+    # user, 2026-12-14), and the restore makes a boot entry for it (2026-12-16).  A SeaBIOS
+    # guest (zfsmirror) has no ESP to mount.
     esp = (r"/boot/efi",) if guest_uefi(gdir) else ()
     m = JANITOR.mark(case)
     try:
@@ -4157,11 +4323,12 @@ def q41_guest(a: argparse.Namespace, res: Results, case: str, g: str, whole: tup
             restore((0,), pre="1\n",
                     want=("degraded source: ", "missing when the backup was made", "restored whole"),
                     booted=checks(whole + esp, False, f"{g} whole, disk 0 left out"), both_orders=True)
+            # The stand-in ESP gets a boot entry (the user, 2026-12-16), in B's NVRAM.
             restore((0,), onto=tuple(range(1, n)), pre="DEGRADED\n",
                     want=("Restored from what the backup has, it is built DEGRADED", "Built DEGRADED")
-                    + (("Don't connect the old missing disk to this PC again",) if esp else ()),
+                    + (("Don't connect the old missing disk to this PC again", " made for it, on /dev/") if esp else ()),
                     booted=checks(part0 + esp, True, f"{g} degraded, disk 0 left out", units=True), units=True,
-                    esps=src)
+                    esps=src, nvram=bool(esp))
     finally:
         backup_done((0,), m)
 

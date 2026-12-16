@@ -271,47 +271,57 @@ class DeepinTools(unittest.TestCase):
 
 
 class OldHolt(unittest.TestCase):
-    """old_holt(): bin/'s bko-holt (no BS2_HOLT) a day or more older than the host's promoted
-    holt-bin, and another build, is said at a preparation (bs2a-20261216-0354: bin/'s of
-    2026-12-01 refused Deepin 25 at its dump); never a refusal."""
+    """old_holt(): bin/'s bko-holt (no BS2_HOLT) more than a day older than the host's
+    promoted holt-bin, and another build, or bin/'s bs2_plan (no BS2_PLANNER) that old, is
+    said at a preparation and a tier 0 sweep (bs2a-20261216-0354 and -0451: bin/'s of
+    2026-12-01 refused Deepin 25 at its dump and in every tier 0 plan); never a refusal."""
 
     def setUp(self):
         self.t = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.t)
         os.makedirs(f"{self.t}/bin")
-        self.bin, self.promoted = f"{self.t}/bin/bko-holt", f"{self.t}/holt-bin"
-        for p, body, age in ((self.bin, b"old", 15 * 86400), (self.promoted, b"new", 0)):
+        self.bin, self.plan, self.promoted = f"{self.t}/bin/bko-holt", f"{self.t}/bin/bs2_plan", f"{self.t}/holt-bin"
+        for p, body, age in ((self.bin, b"old", 15 * 86400), (self.plan, b"plan", 15 * 86400), (self.promoted, b"new", 0)):
             with open(p, "wb") as f:
                 f.write(body)
-            t0 = 1_800_000_000 - age
-            os.utime(p, (t0, t0))
+            self.age(p, age)
         self.env = mock.patch.dict(os.environ)
         self.env.start()
         self.addCleanup(self.env.stop)
         os.environ.pop("BS2_HOLT", None)
+        os.environ.pop("BS2_PLANNER", None)
+
+    @staticmethod
+    def age(p, s):
+        t0 = 1_800_000_000 - s
+        os.utime(p, (t0, t0))
 
     def old(self):
         with mock.patch.object(H, "ROOT", self.t):
-            return H.old_holt(self.bin, self.promoted)
+            return H.old_holt(self.bin, self.promoted, self.plan)
 
     def test_said_when_older_and_another_build(self):
         w = self.old()
         self.assertIn("warning", w)
         self.assertIn(f"BS2_HOLT={self.promoted}", w)
+        self.assertIn(self.plan, w)
 
-    def test_not_with_bs2_holt(self):
+    def test_not_with_bs2_holt_and_bs2_planner(self):
         os.environ["BS2_HOLT"] = self.promoted
+        w = self.old()
+        self.assertNotIn("BS2_HOLT=", w)
+        self.assertIn(self.plan, w)                       # the planner is still bin/'s
+        os.environ["BS2_PLANNER"] = self.plan
         self.assertIsNone(self.old())
 
     def test_not_when_the_same_or_recent(self):
+        self.age(self.plan, 0)
         with open(self.promoted, "wb") as f:
             f.write(b"old")
-        os.utime(self.promoted, (1_800_000_000, 1_800_000_000))
         self.assertIsNone(self.old())                     # the same build, copied later
         with open(self.promoted, "wb") as f:
             f.write(b"new")
-        t0 = 1_800_000_000 - 15 * 86400 + 3600
-        os.utime(self.promoted, (t0, t0))
+        self.age(self.promoted, 15 * 86400 - 3600)
         self.assertIsNone(self.old())                     # within a day
 
     def test_not_without_a_holt_bin(self):

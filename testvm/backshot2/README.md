@@ -88,11 +88,13 @@ Each host needs, once:
   build of this tree's holt, `build-holt.sh linux`), `bs2_plan` (`cargo test
   --release --no-run --test bs2_plan`'s binary) and `caps.json` (`bs2-host caps`);
   the same on every host (`bs2 bin FROM` copies one host's to the others).
-  bin/ is copied by hand, so it falls behind: a preparation says so when
-  bin/'s bko-holt (no `BS2_HOLT`) is another build, more than a day older
-  than the host's promoted `~/backotter-work/holt-bin/linux/bko-holt`
-  (`old_holt()`: a warning, never a refusal; bin/'s of 2026-12-01 refused
-  Deepin 25 at its dump, 2026-12-16);
+  bin/ is copied by hand, so it falls behind: a preparation and a tier 0
+  sweep say so when bin/'s bko-holt (no `BS2_HOLT`) is another build, more
+  than a day older than the host's promoted
+  `~/backotter-work/holt-bin/linux/bko-holt`, or bin/'s `bs2_plan` (no
+  `BS2_PLANNER`) is that old (`old_holt()`: a warning, never a refusal;
+  bin/'s of 2026-12-01 refused Deepin 25, bko-holt at its dump and
+  bs2_plan in every tier 0 plan, 2026-12-16);
 - ht1.sh's (`/bkoscratch/holttest1d/bin/`'s debs, the rescuers).
 
 Times (`SECS` in bs2): tier 1 measured ~155 s a case (2026-11-11, cinqcent,

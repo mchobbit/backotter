@@ -220,30 +220,44 @@ def holt_bin():
 OLD_HOLT_S = 86400
 
 
-def old_holt(holt=None, promoted=None):
+def old_holt(holt=None, promoted=None, plan=None):
     """A warning when the bko-holt a case runs is bin/'s (no BS2_HOLT) and the host's
     promoted holt-bin (WORK/holt-bin/linux/bko-holt) is another build, newer by more than
-    OLD_HOLT_S: bs2 bin/ is copied by hand (`bs2 bin FROM`), so it falls behind, and an old
-    one refuses what holt learned since (2026-12-16: bin/'s of 2026-12-01 refused Deepin 25,
-    "bko-holt dump supports only Debian 13, ...").  None when it isn't so; never a refusal
-    (bin/ is the build under test, which may be older on purpose)."""
+    OLD_HOLT_S, or the same of bin/'s planner bs2_plan (no BS2_PLANNER; built from the same
+    tree, it has no promoted copy to compare, so its age alone): bin/ is copied by hand
+    (`bs2 bin FROM`), so it falls behind, and an old one refuses what holt learned since
+    (2026-12-16: bin/'s of 2026-12-01 refused Deepin 25, bko-holt at its dump and bs2_plan
+    at every tier 0 case, "bko-holt load supports only Debian 13, ...").  None when it
+    isn't so; never a refusal (bin/ is the build under test, which may be older on purpose)."""
     holt = holt or holt_bin()
     promoted = promoted or f"{WORK}/holt-bin/linux/bko-holt"
-    if os.environ.get("BS2_HOLT") or holt != f"{ROOT}/bin/bko-holt":
-        return None
+    plan = plan or os.environ.get("BS2_PLANNER") or f"{ROOT}/bin/bs2_plan"
     try:
-        a, b = os.stat(holt), os.stat(promoted)
+        b = os.stat(promoted)
     except OSError:
         return None
-    if b.st_mtime - a.st_mtime <= OLD_HOLT_S:
-        return None
-    from bs2lib import reuse as RU
-    if RU.sha256_file(holt) == RU.sha256_file(promoted):
-        return None
     day = lambda t: time.strftime("%Y-%m-%d", time.localtime(t))   # noqa: E731
-    return (f"bs2-host: warning: {holt} ({day(a.st_mtime)}) is older than this host's holt-bin {promoted} "
-            f"({day(b.st_mtime)}): a source it doesn't know yet is refused at its dump; BS2_HOLT={promoted} "
-            "runs the newer one (or `bs2 bin FROM` after copying it to FROM's bin/)")
+    old = []
+    if not os.environ.get("BS2_HOLT") and holt == f"{ROOT}/bin/bko-holt":
+        try:
+            a = os.stat(holt)
+        except OSError:
+            a = None
+        if a and b.st_mtime - a.st_mtime > OLD_HOLT_S:
+            from bs2lib import reuse as RU
+            if RU.sha256_file(holt) != RU.sha256_file(promoted):
+                old.append(f"{holt} ({day(a.st_mtime)}; BS2_HOLT={promoted} runs the newer one)")
+    if not os.environ.get("BS2_PLANNER") and plan == f"{ROOT}/bin/bs2_plan":
+        try:
+            a = os.stat(plan)
+        except OSError:
+            a = None
+        if a and b.st_mtime - a.st_mtime > OLD_HOLT_S:
+            old.append(f"{plan} ({day(a.st_mtime)}; built from the same tree: cargo test --release --no-run --test bs2_plan, or BS2_PLANNER)")
+    if not old:
+        return None
+    return (f"bs2-host: warning: older than this host's holt-bin {promoted} ({day(b.st_mtime)}): "
+            f"{'; '.join(old)}: a source they don't know yet is refused (or `bs2 bin FROM` after a new bin/ on FROM)")
 
 
 def warn_old_holt():
@@ -1016,6 +1030,7 @@ def cmd_tier0(a):
     plan, which BackShot2All's report counts in distinct cases (seeds often draw the same
     one: bs2lib/allrun.py summary())."""
     gen, dump = load_source(a.source)
+    warn_old_holt()
     stats = G.Stats()
     cases = []
     for seed in range(a.start, a.start + a.n):

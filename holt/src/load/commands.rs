@@ -794,6 +794,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         accepted: BTreeSet::new(),
         unmade: BTreeSet::new(),
         own_first: None,
+        grub_efi_written: None,
     };
     b.be_mounts = b.find_be_mounts();
     b.be_restored = b.find_restored_bes();
@@ -948,6 +949,11 @@ pub(crate) struct Builder<'a> {
     /// where the source's first one starts another system's loader that
     /// has nothing to start (`put_own_first`).
     pub(crate) own_first: Option<(Value, String)>,
+    /// Where the boot stage's grub-install writes this system's EFI loader:
+    /// (the ESP's directory in the tree, `--efi-directory`; its
+    /// `--bootloader-id`; whether shim goes there with GRUB).  For
+    /// `efi_entries`' entries of a lost disk's ESP (`lost_esp_entry`).
+    pub(crate) grub_efi_written: Option<(String, String, bool)>,
 }
 
 /// Marks the steps OUT[FROM..] that nothing marked yet as made on DISKS
@@ -8176,9 +8182,9 @@ fn snapshot_path(snapshot: &str, path: &str) -> (String, String) {
 /// environments at run/bko-be).  "restore" puts one back only when its
 /// list was made and its directory is T's again (a list made by an older
 /// bko-holt, or while it wasn't, is no list, and the directory is then left
-/// unread, as before); a list made whose directory is mounted over now is
-/// said on stderr, one line, and left.  T/proc and T/sys are left out as
-/// they were.
+/// unread, as before); a list made whose directory isn't T's own now
+/// (mounted over, or gone) is said on stderr, one line, and left.  T/proc
+/// and T/sys are left out as they were.
 ///
 /// The order of the reads: "before" lists the main tree first, then the
 /// apart ones (T/run itself, with `RUN_KEEP`, is the main list's, recorded
@@ -8201,11 +8207,12 @@ fn snapshot_path(snapshot: &str, path: &str) -> (String, String) {
 /// leaves no list for "if-missing" to take as done (`find`'s own status is
 /// ignored, as it always was: a btrfs loop it won't go into is an error to
 /// it).  The apart lists are written before the main list is renamed, each
-/// the same way, so the main list's being there says they are done too.  "restore" fails on a list
-/// missing, cut short or damaged (gzip's CRC); an after list cut short only
-/// sends atimes-back more records, each set to the atime the restore gave
-/// it.  "before" also removes the uncompressed lists an older bko-holt left
-/// in `RUN_DIR`.  Every form needs bash (`Builder::atimes_cmd`).
+/// the same way, so the main list's being there says they are done too.
+/// "restore" fails on a list missing, cut short or damaged (gzip's CRC); an
+/// after list cut short only sends atimes-back more records, each set to
+/// the atime the restore gave it.  "before" also removes the uncompressed
+/// lists an older bko-holt left in `RUN_DIR`.  Every form needs bash
+/// (`Builder::atimes_cmd`).
 ///
 /// DIRS are directories listed by name, beside what `find` comes to from T:
 /// the mount points a btrfs subvolume shows bare where it appears again
@@ -8345,7 +8352,7 @@ pub(crate) fn atimes_script(
         );
         let (here, list) = (atimes_apart_here(&qd), atimes_apart_find(&qd, main.as_deref()));
         let said = shell_quote(&format!(
-            "atimes: {d}: its atimes not put back: it is not on the restored file system now (something is mounted over it)"
+            "atimes: {d}: its atimes not put back: it is not on the restored file system now"
         ));
         write_apart.push_str(&format!(
             "{{ ! {here} || {{ {list} | LC_ALL=C sort -z | gzip -1 > {pd} && mv -f {pd} {bd} || {{ rm -f {pd}; false; }}; }}; }} && "
@@ -8892,6 +8899,14 @@ impl Builder<'_> {
                     format!("--bootloader-id={id}"),
                     "--no-nvram".into(),
                 ];
+                // Debian's and Ubuntu's grub-install put shim (the signed
+                // one shim-signed installs) beside the signed GRUB, by
+                // default, where the source booted through it.
+                self.grub_efi_written = Some((
+                    esp.clone(),
+                    id.clone(),
+                    via_shim && self.grub_install_is_debians(),
+                ));
                 // --removable: Debian's grub-install writes the fallback
                 // path itself (--force-extra-removable, a Debian patch), and
                 // Ubuntu's 2.12 by default (its option is the opposite,
@@ -11778,6 +11793,13 @@ impl Builder<'_> {
             picked.retain(|p| n.is_none() || s(p, "number") != n);
             picked.insert(0, e);
         }
+        // A healed restore (bko-stick-restore: a new disk in place of one
+        // the backup's machine had lost): the source's entries name the
+        // lost disk's ESP, which no disk of the layout has, and the ESP
+        // fstab mounts in its place has none of them.  Each such entry
+        // whose loader that ESP holds is made on it (`lost_esp_entry`);
+        // never where the source has an entry for it already.
+        let lost_to = self.lost_esp_target(&picked);
         let mut out = Vec::new();
         let proxmox_sd = self.proxmox_systemd_boot_esps();
         // The (disk, partition, loader)s NVRAM's old copies were deleted for
@@ -11788,12 +11810,19 @@ impl Builder<'_> {
         let mut made: Vec<String> = Vec::new();
         for e in picked.into_iter().rev() {
             let desc = s(e, "description").unwrap_or_default();
+            let lost = lost_to.as_ref().and_then(|to| self.lost_esp_entry(e, to));
             let (Some(file), Some(part)) = (
                 s(e, "file"),
-                e.at(&["partition", "device"]).and_then(Value::as_str),
+                e.at(&["partition", "device"])
+                    .and_then(Value::as_str)
+                    .or(lost.as_deref()),
             ) else {
                 continue;
             };
+            if let Some(to) = &lost {
+                let uuid = e.at(&["partition", "uuid"]).and_then(Value::as_str).unwrap_or_default();
+                self.notes.push(format!("UEFI entry {desc:?} ({file}) named the ESP {uuid}, on a disk the backup's machine had lost; made on {to}, the ESP fstab mounts in its place, which holds its loader"));
+            }
             // proxmox-boot-tool init's bootctl install makes this one (the
             // same partition and file) itself: not made twice.
             if proxmox_sd.iter().any(|d| d == part)
@@ -11882,6 +11911,75 @@ impl Builder<'_> {
             }
         }
         out
+    }
+
+    /// The ESP (a partition of the layout's, by its source name) that takes
+    /// a lost disk's in a healed restore: the vfat partition fstab mounts
+    /// where the boot stage's grub-install writes (`grub_efi_written`), on
+    /// a disk restored onto, when none of PICKED (the source's entries
+    /// `efi_entries` makes) names it.  Not on a degraded build, whose
+    /// /boot/efi resolves to nothing (`tree_esp_for_boot_efi`;
+    /// bko-stick-restore makes its entries).
+    fn lost_esp_target(&self, picked: &[&Value]) -> Option<String> {
+        let (dir, _, _) = self.grub_efi_written.as_ref()?;
+        let dir = dir.trim_end_matches('/');
+        let part = self.layout.arr(&["storage", "fstab"]).iter().find_map(|e| {
+            (matches!(s(e, "type").as_deref(), Some("vfat"))
+                && s(e, "file").is_some_and(|f| f.trim_end_matches('/') == dir))
+            .then(|| s(e, "resolves_to"))
+            .flatten()
+        })?;
+        let disk = self
+            .layout
+            .disks
+            .iter()
+            .find(|d| d.parts.iter().any(|p| p.name == part))?;
+        self.names.mapping.target_of(&disk.name)?;
+        let named = picked.iter().any(|e| {
+            e.at(&["partition", "device"]).and_then(Value::as_str) == Some(part.as_str())
+        });
+        (!named).then_some(part)
+    }
+
+    /// The partition TO (`lost_esp_target`) when E, a source entry, names a
+    /// GPT partition on no disk of the layout (the lost disk's ESP: its
+    /// device null, its PARTUUID none of the layout's) and a loader TO
+    /// holds: one the dump lists on it, or the one the boot stage's
+    /// grub-install writes there (EFI/ID's GRUB, and its shim where that
+    /// goes too).  Never Windows's (EFI/Microsoft).
+    fn lost_esp_entry(&self, e: &Value, to: &str) -> Option<String> {
+        let norm = super::efidedupe::norm_path;
+        if e.at(&["partition", "device"]).is_some_and(|d| !d.is_null())
+            || e.at(&["partition", "table"]).and_then(Value::as_str) != Some("gpt")
+        {
+            return None;
+        }
+        let uuid = e.at(&["partition", "uuid"]).and_then(Value::as_str)?;
+        let on_layout = self.layout.disks.iter().any(|d| {
+            d.parts
+                .iter()
+                .any(|p| p.uuid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(uuid)))
+        });
+        let path = norm(&s(e, "file")?);
+        let dir = efi_dir_of(&path);
+        if on_layout || dir.as_deref().is_some_and(|d| d.eq_ignore_ascii_case("microsoft")) {
+            return None;
+        }
+        let listed = self
+            .layout
+            .arr(&["boot", "esps"])
+            .iter()
+            .filter(|x| s(x, "device").as_deref() == Some(to))
+            .filter_map(|x| x.at(&["contents", "files"]).and_then(Value::as_array))
+            .flatten()
+            .any(|f| s(f, "path").is_some_and(|p| norm(&p) == path));
+        let n = self.boot_names();
+        let written = self.grub_efi_written.as_ref().is_some_and(|(_, id, shim)| {
+            let name = path.rsplit('\\').next().unwrap_or_default();
+            dir.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(id))
+                && (name.eq_ignore_ascii_case(n.grub) || (*shim && name.eq_ignore_ascii_case(n.shim)))
+        });
+        (listed || written).then(|| to.to_string())
     }
 
     /// `refind_linux.conf` (`boot.refind.linux_conf`) is kept as restored, so

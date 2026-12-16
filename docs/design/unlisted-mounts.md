@@ -1,8 +1,8 @@
 # Filesystems mounted at backup time but not in fstab
 
 Branch `fix/nonfstab-mounts`, from origin/main 19814742. The user asked for
-the fix ("Yes, fix it", 2026-12-16). **Awaiting the user's approval of the
-restore-output change.**
+the fix ("Yes, fix it", 2026-12-16). **The restore-output change is approved by the user, 2026-12-16** ("Approve,
+rerun A100"), including the gpt-auto ESP case and the two-paths rule.
 
 ## The bug
 
@@ -85,9 +85,6 @@ Records: `cinqcent:/bkoscratch/holttest1d/nfm-{old,new}/ubuntu24-unlisted/`
 
 ## Open
 
-- Approval of the restore-output change. That includes the gpt-auto ESP
-  case, and what a filesystem mounted at two paths does: it is restored at
-  one path, and the other comes back as an empty directory.
 - NTFS, exFAT, raw images and `esp_image` ESPs mounted by hand: their files
   still go into the filesystem below, now with a note. Leaving them out of
   the restore would be a further restore-output change.

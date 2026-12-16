@@ -1595,12 +1595,14 @@ fn btrfs_top_stays_under_run_dir() {
 /// backup's machine had lost, the layout whole; Q41 ubuntu26-raid drop0):
 /// the source's boot entry named the lost disk's ESP, by a PARTUUID no
 /// disk of the layout has (its device null), and the ESP fstab mounts at
-/// /boot/efi in its place, where grub-install writes, has no entry of its
-/// own.  The entry is made on that ESP, where its loader is (grub-install's
-/// shim and GRUB, or what the dump lists there), first in the boot order as
-/// on a whole restore; never Windows's, nor one whose loader isn't there,
-/// nor on a degraded build (no /boot/efi to resolve: bko-stick-restore's),
-/// nor beside an entry the source has for that ESP already.
+/// /boot/efi in its place, by a line the stick's healer marked
+/// (`added_by_heal`), has no entry of its own.  The entry is made on that
+/// ESP when grub-install writes its loader there (EFI/ubuntu's shim or
+/// GRUB), first in the boot order as on a whole restore; of one PARTUUID
+/// only, the first such entry's in the boot order.  Never without the
+/// marker (a whole restore's device-null entries are as ever), never a
+/// fallback, Windows's or another system's loader, nor on a degraded
+/// build, nor beside an entry the source has for that ESP already.
 #[test]
 fn healed_restore_makes_the_lost_esps_entries_on_its_stand_in() {
     use crate::json::Value;
@@ -1634,10 +1636,38 @@ fn healed_restore_makes_the_lost_esps_entries_on_its_stand_in() {
             .position(|e| e.get("number").and_then(Value::as_str) == Some(n))
             .unwrap()
     };
+    let boot_efi = |v: &mut Value, k: &str, x: Value| {
+        for e in v.at_mut(&["storage", "fstab"]).unwrap().as_array_mut().unwrap() {
+            if e.get("file").and_then(Value::as_str) == Some("/boot/efi") {
+                e.put(k, x.clone());
+            }
+        }
+    };
+    // Entry NUMBER (a copy of 0009) for FILE on the ESP UUID, device null,
+    // labelled DESC, put first in the boot order when FIRST, else last.
+    let add = |v: &mut Value, number: &str, desc: &str, file: &str, uuid: &str, first: bool| {
+        let i = entry_index(v, "0009");
+        let entries = v.at_mut(&["boot", "efi", "entries"]).unwrap().as_array_mut().unwrap();
+        let mut e = entries[i].clone();
+        e.put("number", number);
+        e.put("description", desc);
+        e.put("file", file);
+        let p = e.at_mut(&["partition"]).unwrap();
+        p.put("device", Value::Null);
+        p.put("uuid", uuid);
+        entries.push(e);
+        let order = v.at_mut(&["boot", "efi", "boot_order"]).unwrap().as_array_mut().unwrap();
+        if first {
+            order.insert(0, Value::Str(number.into()));
+        } else {
+            order.push(Value::Str(number.into()));
+        }
+    };
     // The healed layout: vda (the added disk) has a new ESP, with a new
-    // PARTUUID; the source's Ubuntu entry, 0009, names the lost one's,
-    // bc...02, its device null; the dump lists nothing on the new one.
-    let healed = |file: &str, listed: Option<&str>| -> Value {
+    // PARTUUID, which fstab's /boot/efi resolves to by the healer's marked
+    // line; the source's Ubuntu entry, 0009, names the lost one's, bc...02,
+    // its device null; the dump lists nothing on the new one.
+    let healed = |file: &str, marked: bool| -> Value {
         let mut v = crate::json::parse(&raid).unwrap();
         v.at_mut(&["storage", "disks", "0", "partitions", "0"])
             .unwrap()
@@ -1646,91 +1676,113 @@ fn healed_restore_makes_the_lost_esps_entries_on_its_stand_in() {
         let e = v.at_mut(&["boot", "efi", "entries", &i]).unwrap();
         e.put("file", file);
         e.at_mut(&["partition"]).unwrap().put("device", Value::Null);
-        let esp = v.at_mut(&["boot", "esps", "0"]).unwrap();
-        match listed {
-            None => esp.put("device", "vdz1"),
-            Some(f) => {
-                let files = esp.at_mut(&["contents", "files"]).unwrap().as_array_mut().unwrap();
-                files.push(Value::Obj(vec![("path".into(), Value::Str(f.into()))]));
-            }
+        v.at_mut(&["boot", "esps", "0"]).unwrap().put("device", "vdz1");
+        if marked {
+            boot_efi(&mut v, "added_by_heal", Value::Bool(true));
         }
         v
     };
-    let create = |file: &str| {
+    let create = |label: &str, file: &str| {
         format!(
-            "efibootmgr --quiet --create --disk /dev/sda --part 1 --label Ubuntu --loader {}\n",
+            "efibootmgr --quiet --create --disk /dev/sda --part 1 --label {} --loader {}\n",
+            shell_quote(label),
             shell_quote(file)
         )
     };
+    let creates = |b: &str| b.matches("efibootmgr --quiet --create").count();
     let shim = "\\EFI\\ubuntu\\shimx64.efi";
+    let lost = "bc000000-0000-4000-8000-000000000002";
 
     // A whole restore: as it was.
     let whole = boot(&crate::json::parse(&raid).unwrap());
-    assert!(whole.contains(&create(shim)) && !whole.contains("a disk the backup's machine had lost"), "{whole}");
+    assert!(whole.contains(&create("Ubuntu", shim)) && creates(&whole) == 1, "{whole}");
+    assert!(!whole.contains("which no disk of the backup has"), "{whole}");
 
     // Healed: grub-install writes EFI/ubuntu's shim and GRUB to /boot/efi
     // (vda1), so the entry is made there, as the whole restore's, and it
     // is the last made (the first in the boot order).
-    let b = boot(&healed(shim, None));
+    let b = boot(&healed(shim, true));
     assert!(b.contains(&format!(" efi-dedupe /dev/sda 1 {}\n", shell_quote(shim))), "{b}");
-    assert!(b.contains(&create(shim)), "{b}");
     let last = b.rfind("efibootmgr --quiet --create").unwrap();
-    assert_eq!(&b[last..last + create(shim).len()], create(shim), "{b}");
+    assert!(b[last..].starts_with(&create("Ubuntu", shim)), "{b}");
+    assert_eq!(creates(&b), 1, "{b}");
     assert!(
-        b.contains("named the ESP bc000000-0000-4000-8000-000000000002, on a disk the backup's machine had lost; made on vda1"),
+        b.contains(&format!("UEFI entry \"Ubuntu\" ({shim}) names the ESP {lost}, which no disk of the backup has: made on vda1, the ESP the stick's heal put on the disk it added (fstab's /boot/efi)")),
         "{b}"
     );
     // GRUB itself, grub-install's too.
     let grub = "\\EFI\\ubuntu\\grubx64.efi";
-    assert!(boot(&healed(grub, None)).contains(&create(grub)));
-    // A loader the dump lists on that ESP.
-    let fb = "\\EFI\\BOOT\\BOOTX64.EFI";
-    assert!(boot(&healed(fb, Some("EFI/BOOT/BOOTX64.EFI"))).contains(&create(fb)));
-    // Not one that isn't there: another directory's, the fallback the dump
-    // doesn't list on it; never Windows's, listed or not.
-    let win = "\\EFI\\Microsoft\\Boot\\bootmgfw.efi";
-    for (f, listed) in [
-        ("\\EFI\\debian\\grubx64.efi", None),
-        (fb, None),
-        (win, None),
-        (win, Some("EFI/Microsoft/Boot/bootmgfw.efi")),
+    assert!(boot(&healed(grub, true)).contains(&create("Ubuntu", grub)));
+
+    // Without the healer's marker (a whole restore whose /boot/efi ESP has
+    // no entry of its own, its source's device-null entries naming other
+    // disks): nothing made, as ever.
+    let b = boot(&healed(shim, false));
+    assert_eq!(creates(&b), 0, "{b}");
+    assert!(!b.contains("which no disk of the backup has"), "{b}");
+
+    // Not a loader grub-install doesn't write there: the fallback
+    // ("UEFI OS"), Windows's, another system's (its shim too), even
+    // where the dump would list it.
+    for f in [
+        "\\EFI\\BOOT\\BOOTX64.EFI",
+        "\\EFI\\Microsoft\\Boot\\bootmgfw.efi",
+        "\\EFI\\debian\\shimx64.efi",
+        "\\EFI\\debian\\grubx64.efi",
     ] {
-        let b = boot(&healed(f, listed));
-        assert!(!b.contains("efibootmgr --quiet --create"), "{f}: {b}");
-        assert!(!b.contains("had lost"), "{f}: {b}");
+        let b = boot(&healed(f, true));
+        assert_eq!(creates(&b), 0, "{f}: {b}");
     }
+    // Such stale device-null entries beside the lost ESP's: only its.
+    let mut v = healed(shim, true);
+    add(&mut v, "000A", "UEFI OS", "\\EFI\\BOOT\\BOOTX64.EFI", "bc000000-0000-4000-8000-0000000000c1", true);
+    add(&mut v, "000B", "Windows Boot Manager", "\\EFI\\Microsoft\\Boot\\bootmgfw.efi", lost, false);
+    add(&mut v, "000C", "debian", "\\EFI\\debian\\shimx64.efi", lost, false);
+    let b = boot(&v);
+    assert_eq!(creates(&b), 1, "{b}");
+    assert!(b.contains(&create("Ubuntu", shim)), "{b}");
+
+    // One PARTUUID only: an older install's entry for the same loader on
+    // another ESP no disk has (later in the boot order) isn't made, and is
+    // said; the lost ESP's own entries are.
+    let mut v = healed(shim, true);
+    add(&mut v, "000D", "elementary OS 8", shim, "bc000000-0000-4000-8000-0000000000d1", false);
+    add(&mut v, "000E", "Ubuntu (grub)", grub, lost, false);
+    let b = boot(&v);
+    assert_eq!(creates(&b), 2, "{b}");
+    assert!(b.contains(&create("Ubuntu", shim)) && b.contains(&create("Ubuntu (grub)", grub)), "{b}");
+    assert!(!b.contains("--label 'elementary OS 8'"), "{b}");
+    assert!(
+        b.contains("UEFI entry \"elementary OS 8\" (\\EFI\\ubuntu\\shimx64.efi) names the ESP bc000000-0000-4000-8000-0000000000d1, which no disk of the backup has: not recreated (only the entries of bc000000-0000-4000-8000-000000000002, the first such ESP in the boot order, are made on vda1)"),
+        "{b}"
+    );
+    // ... and the first in the boot order decides: put first, its ESP's
+    // entry is the one made.
+    let mut v = healed(shim, true);
+    add(&mut v, "000D", "elementary OS 8", shim, "bc000000-0000-4000-8000-0000000000d1", true);
+    let b = boot(&v);
+    assert_eq!(creates(&b), 1, "{b}");
+    assert!(b.contains(&create("elementary OS 8", shim)), "{b}");
 
     // Degraded: /boot/efi resolves to nothing (an ESP copy stands in, and
     // bko-stick-restore makes its entries): none made here.
-    let mut v = healed(shim, None);
-    let fstab = v.at_mut(&["storage", "fstab"]).unwrap().as_array_mut().unwrap();
-    for e in fstab.iter_mut() {
-        if e.get("file").and_then(Value::as_str) == Some("/boot/efi") {
-            e.put("resolves_to", Value::Null);
-        }
-    }
-    assert!(!boot(&v).contains("efibootmgr --quiet --create"));
+    let mut v = healed(shim, true);
+    boot_efi(&mut v, "resolves_to", Value::Null);
+    assert_eq!(creates(&boot(&v)), 0);
 
-    // Whole, with one more entry for a disk not in the backup by the same
-    // loader: the ESP has its own entry, so that one isn't made.
-    let mut v = crate::json::parse(&raid).unwrap();
-    let i = entry_index(&v, "0009");
-    let entries = v.at_mut(&["boot", "efi", "entries"]).unwrap().as_array_mut().unwrap();
-    let mut extra = entries[i].clone();
-    extra.put("number", "000A");
-    extra.put("description", "Old Ubuntu");
-    let p = extra.at_mut(&["partition"]).unwrap();
-    p.put("device", Value::Null);
-    p.put("uuid", "bc000000-0000-4000-8000-0000000000bb");
-    entries.push(extra);
-    v.at_mut(&["boot", "efi", "boot_order"])
-        .unwrap()
-        .as_array_mut()
-        .unwrap()
-        .insert(0, Value::Str("000A".into()));
-    let b = boot(&v);
-    assert_eq!(b.matches("efibootmgr --quiet --create").count(), 1, "{b}");
-    assert!(b.contains(&create(shim)) && !b.contains("Old Ubuntu"), "{b}");
+    // Whole, marked or not, with one more entry for a disk not in the
+    // backup by the same loader: the ESP has its own entry, so that one
+    // isn't made.
+    for marked in [false, true] {
+        let mut v = crate::json::parse(&raid).unwrap();
+        if marked {
+            boot_efi(&mut v, "added_by_heal", Value::Bool(true));
+        }
+        add(&mut v, "000A", "Old Ubuntu", shim, "bc000000-0000-4000-8000-0000000000bb", true);
+        let b = boot(&v);
+        assert_eq!(creates(&b), 1, "{b}");
+        assert!(b.contains(&create("Ubuntu", shim)) && !b.contains("Old Ubuntu"), "{b}");
+    }
 }
 
 /// An md or LUKS name the layout gives is one word under /dev/md or

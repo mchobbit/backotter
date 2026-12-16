@@ -8901,12 +8901,15 @@ impl Builder<'_> {
                 ];
                 // Debian's and Ubuntu's grub-install put shim (the signed
                 // one shim-signed installs) beside the signed GRUB, by
-                // default, where the source booted through it.
-                self.grub_efi_written = Some((
-                    esp.clone(),
-                    id.clone(),
-                    via_shim && self.grub_install_is_debians(),
-                ));
+                // default, where the source booted through it.  Only into
+                // a directory of this system's own (`own_efi_dirs`).
+                if owns.iter().any(|o| o.eq_ignore_ascii_case(&id)) {
+                    self.grub_efi_written = Some((
+                        esp.clone(),
+                        id.clone(),
+                        via_shim && self.grub_install_is_debians(),
+                    ));
+                }
                 // --removable: Debian's grub-install writes the fallback
                 // path itself (--force-extra-removable, a Debian patch), and
                 // Ubuntu's 2.12 by default (its option is the opposite,
@@ -11800,6 +11803,15 @@ impl Builder<'_> {
         // whose loader that ESP holds is made on it (`lost_esp_entry`);
         // never where the source has an entry for it already.
         let lost_to = self.lost_esp_target(&picked);
+        // Of one lost ESP only: the PARTUUID of the first such entry in the
+        // boot order (the lost disk's entries share it).
+        let lost_uuid: Option<String> = lost_to.as_ref().and_then(|to| {
+            picked
+                .iter()
+                .find(|e| self.lost_esp_entry(e, to).is_some())
+                .and_then(|e| e.at(&["partition", "uuid"]).and_then(Value::as_str))
+                .map(str::to_ascii_lowercase)
+        });
         let mut out = Vec::new();
         let proxmox_sd = self.proxmox_systemd_boot_esps();
         // The (disk, partition, loader)s NVRAM's old copies were deleted for
@@ -11810,7 +11822,19 @@ impl Builder<'_> {
         let mut made: Vec<String> = Vec::new();
         for e in picked.into_iter().rev() {
             let desc = s(e, "description").unwrap_or_default();
-            let lost = lost_to.as_ref().and_then(|to| self.lost_esp_entry(e, to));
+            let mut lost = lost_to.as_ref().and_then(|to| self.lost_esp_entry(e, to));
+            let uuid = e
+                .at(&["partition", "uuid"])
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if let (Some(to), Some(first)) = (&lost, &lost_uuid) {
+                if !uuid.eq_ignore_ascii_case(first) {
+                    let file = s(e, "file").unwrap_or_default();
+                    self.notes.push(format!("UEFI entry {desc:?} ({file}) names the ESP {uuid}, which no disk of the backup has: not recreated (only the entries of {first}, the first such ESP in the boot order, are made on {to})"));
+                    lost = None;
+                }
+            }
             let (Some(file), Some(part)) = (
                 s(e, "file"),
                 e.at(&["partition", "device"])
@@ -11820,8 +11844,7 @@ impl Builder<'_> {
                 continue;
             };
             if let Some(to) = &lost {
-                let uuid = e.at(&["partition", "uuid"]).and_then(Value::as_str).unwrap_or_default();
-                self.notes.push(format!("UEFI entry {desc:?} ({file}) named the ESP {uuid}, on a disk the backup's machine had lost; made on {to}, the ESP fstab mounts in its place, which holds its loader"));
+                self.notes.push(format!("UEFI entry {desc:?} ({file}) names the ESP {uuid}, which no disk of the backup has: made on {to}, the ESP the stick's heal put on the disk it added (fstab's {}), where grub-install writes that loader", self.grub_efi_written.as_ref().map_or("/boot/efi", |w| w.0.as_str())));
             }
             // proxmox-boot-tool init's bootctl install makes this one (the
             // same partition and file) itself: not made twice.
@@ -11915,17 +11938,25 @@ impl Builder<'_> {
 
     /// The ESP (a partition of the layout's, by its source name) that takes
     /// a lost disk's in a healed restore: the vfat partition fstab mounts
-    /// where the boot stage's grub-install writes (`grub_efi_written`), on
-    /// a disk restored onto, when none of PICKED (the source's entries
-    /// `efi_entries` makes) names it.  Not on a degraded build, whose
+    /// where the boot stage's grub-install writes (`grub_efi_written`), by
+    /// a line bko-stick-stacks' healer re-pointed to the disk it added
+    /// (`"added_by_heal": true`, beside its `resolves_to`), on a disk
+    /// restored onto, when none of PICKED (the source's entries
+    /// `efi_entries` makes) names it.  Nothing without that marker: a whole
+    /// restore's device-null entries (old installs, other disks, firmware's
+    /// "UEFI OS") are left as ever.  Not on a degraded build, whose
     /// /boot/efi resolves to nothing (`tree_esp_for_boot_efi`;
-    /// bko-stick-restore makes its entries).
+    /// bko-stick-restore makes its entries).  Only where load's boot stage
+    /// runs grub-install into a directory of this system's own: a healed
+    /// restore of a system load keeps the ESP's loader for (Fedora's and
+    /// RHEL's shim, NixOS and Guix, systemd-boot) gets no entry here.
     fn lost_esp_target(&self, picked: &[&Value]) -> Option<String> {
         let (dir, _, _) = self.grub_efi_written.as_ref()?;
         let dir = dir.trim_end_matches('/');
         let part = self.layout.arr(&["storage", "fstab"]).iter().find_map(|e| {
             (matches!(s(e, "type").as_deref(), Some("vfat"))
-                && s(e, "file").is_some_and(|f| f.trim_end_matches('/') == dir))
+                && s(e, "file").is_some_and(|f| f.trim_end_matches('/') == dir)
+                && e.get("added_by_heal").and_then(Value::as_bool) == Some(true))
             .then(|| s(e, "resolves_to"))
             .flatten()
         })?;
@@ -11942,11 +11973,11 @@ impl Builder<'_> {
     }
 
     /// The partition TO (`lost_esp_target`) when E, a source entry, names a
-    /// GPT partition on no disk of the layout (the lost disk's ESP: its
-    /// device null, its PARTUUID none of the layout's) and a loader TO
-    /// holds: one the dump lists on it, or the one the boot stage's
-    /// grub-install writes there (EFI/ID's GRUB, and its shim where that
-    /// goes too).  Never Windows's (EFI/Microsoft).
+    /// GPT partition on no disk of the layout (its device null, its
+    /// PARTUUID none of the layout's) and a loader the boot stage's
+    /// grub-install writes on TO: EFI/ID's GRUB, and its shim where that
+    /// goes too, ID being this system's own directory.  (So never
+    /// Windows's, nor a fallback or another system's loader.)
     fn lost_esp_entry(&self, e: &Value, to: &str) -> Option<String> {
         let norm = super::efidedupe::norm_path;
         if e.at(&["partition", "device"]).is_some_and(|d| !d.is_null())
@@ -11960,26 +11991,18 @@ impl Builder<'_> {
                 .iter()
                 .any(|p| p.uuid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(uuid)))
         });
-        let path = norm(&s(e, "file")?);
-        let dir = efi_dir_of(&path);
-        if on_layout || dir.as_deref().is_some_and(|d| d.eq_ignore_ascii_case("microsoft")) {
+        if on_layout {
             return None;
         }
-        let listed = self
-            .layout
-            .arr(&["boot", "esps"])
-            .iter()
-            .filter(|x| s(x, "device").as_deref() == Some(to))
-            .filter_map(|x| x.at(&["contents", "files"]).and_then(Value::as_array))
-            .flatten()
-            .any(|f| s(f, "path").is_some_and(|p| norm(&p) == path));
+        let path = norm(&s(e, "file")?);
+        let dir = efi_dir_of(&path)?;
+        let name = path.rsplit('\\').next().unwrap_or_default();
         let n = self.boot_names();
-        let written = self.grub_efi_written.as_ref().is_some_and(|(_, id, shim)| {
-            let name = path.rsplit('\\').next().unwrap_or_default();
-            dir.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(id))
-                && (name.eq_ignore_ascii_case(n.grub) || (*shim && name.eq_ignore_ascii_case(n.shim)))
-        });
-        (listed || written).then(|| to.to_string())
+        let (_, id, shim) = self.grub_efi_written.as_ref()?;
+        (dir.eq_ignore_ascii_case(id)
+            && !dir.eq_ignore_ascii_case("microsoft")
+            && (name.eq_ignore_ascii_case(n.grub) || (*shim && name.eq_ignore_ascii_case(n.shim))))
+        .then(|| to.to_string())
     }
 
     /// `refind_linux.conf` (`boot.refind.linux_conf`) is kept as restored, so

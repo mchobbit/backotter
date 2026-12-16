@@ -150,6 +150,11 @@ class Heal(unittest.TestCase):
         # drop0: "/boot/efi doesn't look like an EFI partition").
         line = [e for e in h["storage"]["fstab"] if e["file"] == "/boot/efi"][0]
         self.assertEqual(line["resolves_to"], new["partitions"][0]["name"])
+        # Marked as the healer's: load makes the missing ESP's boot entries
+        # on it (commands.rs, lost_esp_target), and on no line it didn't set.
+        self.assertIs(line.get("added_by_heal"), True)
+        self.assertEqual([e for e in h["storage"]["fstab"] if e.get("added_by_heal")], [line])
+        self.assertNotIn("added_by_heal", json.dumps(dg))
         # This corpus dump is a running system's: no ESP copy is in its
         # backup (/run/bko-esp), so the degraded layout has none to give the
         # UUID to.  It stays as the dump has it, and lostesp says so.

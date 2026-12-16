@@ -236,7 +236,9 @@ def fstab_ids(d, clones, notes):
     disk's filesystem of that type, the first not named yet: the restored
     system finds it where its fstab says.  The line resolves to it too, as
     the dump would have it: load mounts it there for the restore, so the boot
-    stage installs on it (grub-install's --efi-directory /boot/efi)."""
+    stage installs on it (grub-install's --efi-directory /boot/efi).  The
+    line says so ("added_by_heal": true): load makes the boot entries of the
+    missing disk's ESP on that one (commands.rs, lost_esp_target)."""
     have = set()
     for k, p in devices(d).values():
         u = ((p if p is not None else k).get("content") or {}).get("uuid")
@@ -254,6 +256,7 @@ def fstab_ids(d, clones, notes):
             p["content"]["uuid"] = u
             p["_bko_fstab"] = True
             e["resolves_to"] = p["name"]
+            e["added_by_heal"] = True
             have.add(u.lower())
             notes.append(f"{p['name']} gets the {t} UUID {u} that fstab names for {e.get('file')}: it was on "
                          f"the disk missing when the backup was made")

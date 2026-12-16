@@ -675,6 +675,11 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
         if built.zfs_set_aside.iter().any(|d| d == name) {
             return;
         }
+        // An md member the kernel had marked faulty, left out of the
+        // create: nothing is made on it (audit cmds-1).
+        if built.md_left_out.iter().any(|d| d == name) {
+            return;
+        }
         let ty = layout
             .content(name)
             .and_then(|c| c.get("type"))
@@ -2810,6 +2815,62 @@ mod tests {
         t.file("/dev/vdb1", vec![0u8; 65536]);
         let r = close();
         assert_eq!((r.1, r.2.as_str()), (State::NotDone, "not made: /dev/vdb1"), "{r:?}");
+    }
+
+    /// An md member the kernel had marked faulty and out of the array is
+    /// left out of the create (commands.rs `md`), so its partition carries
+    /// no md superblock after a restore that went through every stage:
+    /// close's row doesn't want one there (audit cmds-1, whose VM restore
+    /// booted and still read "next: assemble").  The same member in a slot
+    /// is still wanted.
+    #[test]
+    fn close_wants_no_superblock_on_a_faulty_md_member() {
+        let t = rescue_j("status-close-md-faulty", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let with = |member: &str| {
+            sample::bios_mbr()
+                .replacen(
+                    r#""content": {"type": "swap", "usage": "other", "uuid": "5e5e5e5e-0000-4000-8000-000000000002", "label": null, "page_size": 4096}"#,
+                    r#""content": {"type": "linux_raid_member", "usage": "raid", "uuid": "a1a1a1a1-0000-4000-8000-000000000001", "label": "deb13:0", "metadata": "1.2", "super_offset_bytes": 4096}"#,
+                    1,
+                )
+                .replacen(
+                    r#",
+      {"spec": "UUID=5e5e5e5e-0000-4000-8000-000000000002", "file": "none", "type": "swap", "options": "sw", "freq": 0, "passno": 0, "resolves_to": "vda2"}"#,
+                    "",
+                    1,
+                )
+                .replacen(
+                    r#""md_arrays": [],"#,
+                    &format!(
+                        r#""md_arrays": [{{"name": "md0", "kind": "md", "size_bytes": 1999634432, "slaves": ["vda2"], "partitions": [], "content": null, "mounted_at": [],
+                          "md": {{"level": "raid1", "raid_disks": 2, "metadata_version": "1.2", "uuid": "a1a1a1a1:00004000:80000000:00000001", "name": "deb13:0",
+                                  "members": [{member}]}}}}],"#
+                    ),
+                    1,
+                )
+        };
+        let faulty = with(r#"{"device": "vda2", "slot": "none", "state": "faulty"}"#);
+        assert!(faulty.contains(r#""state": "faulty""#) && !faulty.contains(r#""type": "swap""#));
+        record(&t, &faulty, &s);
+        formatted(&t);
+        // Left out: the partition stage zeroed its ends, nothing made on it.
+        t.file("/dev/vdb2", vec![0u8; 65536]);
+        let close = |l: &str| {
+            let lay = Layout::from_json(crate::json::parse(l).unwrap()).unwrap();
+            rows(&lay, &opts_j(&["--map", "vda=vdb"]), &s)
+                .0
+                .into_iter()
+                .find(|r| r.0 == Stage::Close)
+                .unwrap()
+        };
+        let r = close(&faulty);
+        assert_eq!((r.1, r.2.as_str()), (State::Done, ""), "{r:?}");
+        // In a slot, it is made, and its superblock is wanted.
+        let active = with(r#"{"device": "vda2", "slot": "0", "state": "in_sync"}"#);
+        record(&t, &active, &s);
+        let r = close(&active);
+        assert_eq!((r.1, r.2.as_str()), (State::NotDone, "not made: /dev/vdb2"), "{r:?}");
     }
 
     /// The mount row reads the tree's mount points as mounted only from

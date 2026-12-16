@@ -4730,6 +4730,9 @@ fn leap16_uefi_grub_through_shim() {
         accepted: BTreeSet::new(),
         unmade: BTreeSet::new(),
         zfs_set_aside: vec![],
+        md_left_out: vec![],
+        unbacked: vec![],
+        noauto_btrfs: BTreeMap::new(),
     };
     assert_eq!(b.bootloader_id(), "opensuse");
     assert_eq!(
@@ -5824,6 +5827,9 @@ fn zfs_create_time_properties() {
         accepted: BTreeSet::new(),
         unmade: BTreeSet::new(),
         zfs_set_aside: vec![],
+        md_left_out: vec![],
+        unbacked: vec![],
+        noauto_btrfs: BTreeMap::new(),
     };
     let props = b.ds_props(&ds, false);
     assert!(
@@ -6583,6 +6589,9 @@ fn vg_text() {
             accepted: BTreeSet::new(),
             unmade: BTreeSet::new(),
             zfs_set_aside: vec![],
+            md_left_out: vec![],
+            unbacked: vec![],
+            noauto_btrfs: BTreeMap::new(),
         };
         let mut out = vec![];
         b.vg(vg, &mut out);
@@ -8587,6 +8596,82 @@ fn vda1_vfat(j: &str) -> String {
         r#"{"type": "vfat", "usage": "filesystem", "uuid": "1A2B-3C4D", "label": null, "version": "FAT32"}"#,
         &j[end..]
     )
+}
+
+/// The sample with btrfs subvolumes @nasv (on a noauto fstab line at
+/// /mnt/nasv, not mounted when the source was dumped), a read-only
+/// snapshot of it at the top level and one nested in it; with TOP, the top
+/// level mounted at /mnt/btr_pool by an fstab line, a backup source.
+fn btrfs_noauto_subvol(top: bool) -> String {
+    let pool = ("/mnt/btr_pool", "vda3", "btrfs", "/", "rw,relatime", "rw,space_cache=v2,subvolid=5,subvol=/", Some("/"));
+    let on: Vec<SrcMount<'_>> = if top { vec![pool] } else { vec![] };
+    let nasv = "423e17ca-b86e-4147-8a7a-d8e7ec7f71aa";
+    let mut fstab = String::from(
+        r#"{"spec": "UUID=b7b7b7b7-0000-4000-8000-000000000003", "file": "/mnt/nasv", "type": "btrfs", "options": "noauto,subvol=@nasv", "freq": 0, "passno": 0, "resolves_to": "vda3"},"#,
+    );
+    if top {
+        fstab += r#"{"spec": "UUID=b7b7b7b7-0000-4000-8000-000000000003", "file": "/mnt/btr_pool", "type": "btrfs", "options": "subvolid=5", "freq": 0, "passno": 0, "resolves_to": "vda3"},"#;
+    }
+    let root = r#"{"spec": "UUID=b7b7b7b7-0000-4000-8000-000000000003", "file": "/", "type": "btrfs", "options": "defaults,subvol=@rootfs", "freq": 0, "passno": 0, "resolves_to": "vda3"},"#;
+    let j = bios_mbr_unlisted(&on);
+    assert!(j.contains(root));
+    j.replace(root, &format!("{root}{fstab}")).replace(
+        r#""subvolumes": [{"id": 256, "top_level": 5, "path": "<FS_TREE>/@rootfs", "readonly": false, "properties": {"compression": "zstd"}}],"#,
+        &format!(
+            r#""subvolumes": [{{"id": 256, "gen": 86, "top_level": 5, "path": "<FS_TREE>/@rootfs", "readonly": false, "uuid": "e3af679a-2461-d144-86b0-1f6a6e42200f", "properties": {{"compression": "zstd"}}}},
+              {{"id": 257, "gen": 85, "top_level": 5, "path": "<FS_TREE>/@nasv", "readonly": false, "uuid": "{nasv}"}},
+              {{"id": 258, "gen": 84, "top_level": 5, "path": "<FS_TREE>/@nasv-snap1", "readonly": true, "uuid": "507271af-6a86-a841-a4f4-8dce97546ae7", "parent_uuid": "{nasv}"}},
+              {{"id": 259, "gen": 85, "top_level": 257, "path": "<FS_TREE>/@nasv/.snaps/s1", "readonly": true, "uuid": "0bb5b7f7-2992-624f-b78e-c9cce9a2650d", "parent_uuid": "{nasv}"}}],"#
+        ),
+    )
+}
+
+/// A btrfs subvolume on a noauto fstab line the source hadn't mounted is
+/// in the backup all the same when another mount shows it: the top level
+/// at /mnt/btr_pool holds it at /mnt/btr_pool/@nasv.  It is restored from
+/// there, not left out as an alias of a mount the restore doesn't make
+/// (that dropped its only copy: 0 of 22 files on a VM), and so are its
+/// snapshots, from the paths the backup has.  /mnt/nasv isn't
+/// mounted (cmds2-7), and the note says where its files come from.  With
+/// no such mount, it is made empty and the note says so, as before.
+#[test]
+fn a_noauto_btrfs_subvolume_shown_by_the_top_level_is_restored_from_there() {
+    let repo = ["--repo", "/r", "--password-file", "/k/pw"];
+    let b = built_from(&btrfs_noauto_subvol(true), &repo);
+    let m = text(b.stage(Stage::Mount));
+    let r = text(b.stage(Stage::Restore));
+    assert!(
+        m.contains(" /dev/vdb3 /mnt/bko-target/mnt/btr_pool\n") && !m.contains("/mnt/nasv"),
+        "{m}"
+    );
+    // Nothing of /mnt/btr_pool/@nasv is left out, its nested snapshot
+    // included: with @nasv not mounted for the restore, nothing is made
+    // before them to snapshot, and they come back as full copies, as any
+    // snapshot of an unmounted subvolume does.
+    assert!(!r.contains("!/mnt/btr_pool/@nasv"), "{r}");
+    assert!(!r.contains("/mnt/nasv"), "{r}");
+    for p in ["@nasv-snap1", "@nasv/.snaps/s1"] {
+        assert!(
+            b.notes.iter().any(|n| n.contains(&format!("{p}: nothing restored before it to make it from, so it is restored as a full copy"))),
+            "{p}: {:?}",
+            b.notes
+        );
+    }
+    let notes: Vec<&String> = b.notes.iter().filter(|n| n.contains("/mnt/nasv")).collect();
+    assert_eq!(notes.len(), 1, "{:?}", b.notes);
+    assert!(
+        notes[0].contains("its files come back through /mnt/btr_pool/@nasv")
+            && !notes[0].contains("has none of its files"),
+        "{}",
+        notes[0]
+    );
+    // No mount shows it: not in the backup, made empty, and said so.
+    let b = built_from(&btrfs_noauto_subvol(false), &repo);
+    let m = text(b.stage(Stage::Mount));
+    assert!(!m.contains("/mnt/nasv"), "{m}");
+    let notes: Vec<&String> = b.notes.iter().filter(|n| n.contains("/mnt/nasv")).collect();
+    assert_eq!(notes.len(), 1, "{:?}", b.notes);
+    assert!(notes[0].contains("the backup has none of its files"), "{}", notes[0]);
 }
 
 /// A btrfs subvolume and a vfat mounted with no fstab line are mounted as
@@ -11491,6 +11576,68 @@ fn md_create_gives_a_journal_and_leaves_out_a_faulty_member() {
         .expect("open's mdadm --assemble");
     assert!(assemble.contains("/dev/vde2"), "{assemble}");
     assert!(!assemble.contains("/dev/vdf2"), "{assemble}");
+}
+
+/// cmds-1, the faulty member on a VM: RAID10 with a hot spare and a member
+/// the kernel had marked faulty and taken out of its slot.  The faulty one
+/// is left out of the create, so close gives md-lbs (which fixes a v1
+/// superblock's logical block size) only the members made: one on the left
+/// out member's target found no superblock and failed the load after a
+/// restore that booted.  The others, the spare among them, still get it.
+#[test]
+fn md_close_leaves_out_a_faulty_member() {
+    let mut v = corpus_value("ubuntu26-raid");
+    add_disk_like(&mut v, "vdd", "vde");
+    add_disk_like(&mut v, "vdd", "vdf");
+    let md = at_mut(&mut v, &["storage", "md_arrays", "0"]);
+    let slaves = at_mut(md, &["slaves"]).as_array_mut().unwrap();
+    slaves.push("vde2".into());
+    slaves.push("vdf2".into());
+    let members = at_mut(md, &["md", "members"]).as_array_mut().unwrap();
+    members.push(
+        crate::json::parse(r#"{"device": "vde2", "slot": "none", "state": "spare"}"#).unwrap(),
+    );
+    members.push(
+        crate::json::parse(r#"{"device": "vdf2", "slot": "none", "state": "faulty"}"#).unwrap(),
+    );
+    let pairs = [
+        ("vda", "vda"),
+        ("vdb", "vdb"),
+        ("vdc", "vdc"),
+        ("vdd", "vdd"),
+        ("vde", "vde"),
+        ("vdf", "vdf"),
+    ];
+    let b = zfsmirror_built(&v.compact(), &pairs);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert_eq!(b.md_left_out, ["vdf2"]);
+    let lbs: Vec<String> = b
+        .stage(Stage::Close)
+        .iter()
+        .filter(|c| c.argv.get(1).is_some_and(|a| a == "md-lbs"))
+        .map(|c| c.argv[2].clone())
+        .collect();
+    assert_eq!(
+        lbs,
+        ["/dev/vda2", "/dev/vdb2", "/dev/vdc2", "/dev/vdd2", "/dev/vde2"],
+        "{lbs:?}"
+    );
+    // The same array with no faulty member: every member, as before.
+    let mut v = corpus_value("ubuntu26-raid");
+    add_disk_like(&mut v, "vdd", "vde");
+    let md = at_mut(&mut v, &["storage", "md_arrays", "0"]);
+    at_mut(md, &["slaves"]).as_array_mut().unwrap().push("vde2".into());
+    at_mut(md, &["md", "members"]).as_array_mut().unwrap().push(
+        crate::json::parse(r#"{"device": "vde2", "slot": "none", "state": "spare"}"#).unwrap(),
+    );
+    let b = zfsmirror_built(&v.compact(), &pairs[..5]);
+    assert!(b.md_left_out.is_empty(), "{:?}", b.md_left_out);
+    let n = b
+        .stage(Stage::Close)
+        .iter()
+        .filter(|c| c.argv.get(1).is_some_and(|a| a == "md-lbs"))
+        .count();
+    assert_eq!(n, 5);
 }
 
 /// cmds-2: the single disk after a mirror is a `zpool add -f` right after

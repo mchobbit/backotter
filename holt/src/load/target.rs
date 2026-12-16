@@ -1575,7 +1575,7 @@ pub fn contents(sys: &Sys, t: &TargetDisk) -> Vec<crate::json::Value> {
 /// and XFS's blocks less free blocks, times the block size; btrfs's
 /// `bytes_used`.  None for another type, or a superblock whose figures
 /// overflow a u64 (a damaged one: no real filesystem holds 2^64 bytes).
-fn used_bytes(kind: &str, j: &crate::json::Value) -> Option<u64> {
+pub(crate) fn used_bytes(kind: &str, j: &crate::json::Value) -> Option<u64> {
     let u = |k: &str| j.get(k).and_then(crate::json::Value::as_u64);
     match kind {
         "ext2" | "ext3" | "ext4" | "xfs" => u("blocks")?

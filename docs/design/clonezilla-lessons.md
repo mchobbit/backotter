@@ -123,7 +123,11 @@ CL8 first.
     load's plan has a `not_restored` WARNING note (load/unbacked.rs); an
     own-tree system's other disk is a plan problem with `--leave-out-disk`,
     as SteamOS's.  ESPs and LVs are left out of that note (the boot stage
-    refills an ESP; an LV has its own).
+    refills an ESP; an LV has its own).  Since 2026-12-16 (r2stacks-3 on a
+    VM: the note alone let a restore in place erase the only copy, exit 0)
+    one a target this run wipes holds right now as the dump found it (the
+    source's own disk) is a plan problem, `only_copy`, unless
+    `--accept-empty DEV` names it (`only_copy_problems`).
   - zvols: "made empty; archivers back up files, not zvols", a note
     (`load/commands.rs:5016-5030`, `make_dataset`).
   - LVs: already raw when unmounted and holding nothing load makes

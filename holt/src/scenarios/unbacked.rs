@@ -8,14 +8,14 @@
 
 use super::audit_probe::{SECTORS, START, ext4, machine, mbr_disk, planned, uuid};
 use super::audit_r2bugreport::{add_data_disk, planned_on};
-use super::{arr, kdelinux_runner, kdelinux_tree, run, ubuntu_core};
+use super::{MIB, arr, kdelinux_runner, kdelinux_tree, run, ubuntu_core};
 use crate::json::Value;
-use crate::load::codes::NoteCode;
+use crate::load::codes::{NoteCode, Problem, ProblemCode};
 use crate::load::commands::{self, Built};
 use crate::load::layout::Layout;
 use crate::load::target::Mapping;
 use crate::load::{Parsed, parse_args};
-use crate::sys::FakeRunner;
+use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 
 /// The dump's warnings that hold WHAT.
@@ -247,4 +247,168 @@ fn planned_dump() -> Value {
         true,
         FakeRunner::default(),
     )
+}
+
+// r2stacks-3 on a VM: warned was not enough.  The restore onto the
+// source's own disks (`--erase`, bko-rescue's form) erased the only copy
+// and exited 0.
+
+/// `ext4(0x33, "data")` made at MKFS (its creation time), with FREE free
+/// blocks of its 16384.
+fn data_ext4(mkfs: u32, free: u32) -> Vec<u8> {
+    let mut e = ext4(0x33, "data");
+    e[1024 + 12..1024 + 16].copy_from_slice(&free.to_le_bytes());
+    e[1024 + 264..1024 + 268].copy_from_slice(&mkfs.to_le_bytes());
+    e
+}
+
+/// The rescue system: vdb holds the source's system disk as found, vdc
+/// DATA (a disk image).
+fn rescue_of(src: &Tree, name: &str, data: &[u8]) -> Tree {
+    let t = Tree::new(name);
+    let sda = std::fs::read(src.p("/dev/sda")).unwrap();
+    t.disk("vdb", "253:16", &sda, 512)
+        .partition("vdb", "vdb1", "253:17", 1, START, SECTORS, &sda);
+    t.disk("vdc", "253:32", data, 512);
+    if !data.iter().all(|&b| b == 0) {
+        t.partition("vdc", "vdc1", "253:33", 1, START, SECTORS, data);
+    }
+    t.file("/proc/self/mountinfo", "")
+        .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+    t
+}
+
+/// The `only_copy` problems of a plan of V on rescue system T, its
+/// targets named with --erase, with EXTRA.
+fn only_copy(v: &Value, t: &Tree, extra: &[&str]) -> Vec<Problem> {
+    let l = Layout::from_json(v.clone()).unwrap();
+    let mut a: Vec<String> = [
+        "/run/x/l.json",
+        "--map",
+        "sda=vdb",
+        "--map",
+        "sdk=vdc",
+        "--erase",
+        "/dev/vdb",
+        "--erase",
+        "/dev/vdc",
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect();
+    a.extend(extra.iter().map(ToString::to_string));
+    let Ok(Parsed::Run(o)) = parse_args(&a) else {
+        unreachable!()
+    };
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    let p = crate::load::plan::check(&l, &o, &sys);
+    // --accept-empty sdk1 names something the layout has.
+    assert!(
+        !p.problems.iter().any(|x| x.text.contains("--accept-empty sdk1: not")),
+        "{:?}",
+        p.problems
+    );
+    p.problems
+        .0
+        .into_iter()
+        .filter(|x| x.code == ProblemCode::OnlyCopy)
+        .collect()
+}
+
+/// An ext4 on sdk1 that nothing had mounted when the dump was made, its
+/// disk restored in place: the target holds it as the dump found it, its
+/// only copy, so the plan refuses (`only_copy`), naming it and the way on.
+/// Not when the target doesn't hold it as found: blank (a new disk), the
+/// same UUID made anew by an earlier restore (another creation time, or
+/// none and less space used), this session's own table there, or a run
+/// that wipes and formats nothing.  `--accept-empty sdk1` restores with
+/// it made anew empty, as before; mounted at the dump, it is backed up and
+/// nothing is said.
+#[test]
+fn r2stacks_3_the_only_copy_of_an_unmounted_filesystem_is_not_erased() {
+    const MKFS: u32 = 1_765_000_000;
+    let src = machine("unbacked-only-copy", "", "");
+    let img = mbr_disk(&data_ext4(MKFS, 100));
+    src.disk("sdk", "8:160", &img, 512)
+        .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &img);
+    let v = run(&src, true, FakeRunner::default());
+
+    let t = rescue_of(&src, "rescue-only-copy", &img);
+    let p = only_copy(&v, &t, &[]);
+    assert_eq!(p.len(), 1, "{p:?}");
+    let f = |k: &str| p[0].str_field(k).map(str::to_string);
+    assert_eq!(
+        (f("dev"), f("target"), f("type"), f("mount")),
+        (
+            Some("sdk1".into()),
+            Some("vdc".into()),
+            Some("ext4".into()),
+            Some(String::new())
+        )
+    );
+    for w in [
+        "sdk1: its ext4 \"data\" is on /dev/vdc1 right now, as the dump found it",
+        "mounted nowhere when the dump was made",
+        "only copy",
+        "--accept-empty sdk1",
+    ] {
+        assert!(p[0].text.contains(w), "{w:?}: {}", p[0].text);
+    }
+    // Given: no problem, and the note still says it comes back empty.
+    assert!(only_copy(&v, &t, &["--accept-empty", "sdk1"]).is_empty());
+    // A run that wipes and formats nothing (a resume of later stages).
+    assert!(only_copy(&v, &t, &["--only", "mount"]).is_empty());
+    // --only format would make it anew.
+    assert_eq!(only_copy(&v, &t, &["--only", "format"]).len(), 1);
+
+    // Blank, or made anew by an earlier restore under the same UUID.
+    for (name, img) in [
+        ("rescue-only-copy-blank", vec![0u8; 72 * MIB]),
+        ("rescue-only-copy-remade", mbr_disk(&data_ext4(MKFS + 86_400, 100))),
+    ] {
+        let t = rescue_of(&src, name, &img);
+        assert!(only_copy(&v, &t, &[]).is_empty(), "{name}");
+    }
+    // No creation time: by the space used.
+    let src0 = machine("unbacked-only-copy-0", "", "");
+    let img0 = mbr_disk(&data_ext4(0, 100));
+    src0.disk("sdk", "8:160", &img0, 512)
+        .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &img0);
+    let v0 = run(&src0, true, FakeRunner::default());
+    let t = rescue_of(&src0, "rescue-only-copy-used", &img0);
+    assert_eq!(only_copy(&v0, &t, &[]).len(), 1);
+    let t = rescue_of(&src0, "rescue-only-copy-emptier", &mbr_disk(&data_ext4(0, 16000)));
+    assert!(only_copy(&v0, &t, &[]).is_empty());
+
+    // This session's partition stage wrote vdc: load's own.
+    let t = rescue_of(&src, "rescue-only-copy-recorded", &img);
+    let l = Layout::from_json(v.clone()).unwrap();
+    let Ok(Parsed::Run(o)) = parse_args(&[
+        "/run/x/l.json".to_string(),
+        "--map".into(),
+        "sda=vdb".into(),
+        "--map".into(),
+        "sdk=vdc".into(),
+    ]) else {
+        unreachable!()
+    };
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    for (path, text) in crate::load::target::prepare(&l, &o, &sys).mapping.records {
+        if path.ends_with("/vdc") {
+            t.file(&path, text);
+        }
+    }
+    assert!(only_copy(&v, &t, &[]).is_empty());
+
+    // Mounted at the dump: backed up, and nothing refused.
+    let m = machine(
+        "unbacked-only-copy-mounted",
+        "",
+        "24 22 8:161 / /mnt/data rw,relatime shared:3 - ext4 /dev/sdk1 rw\n",
+    );
+    m.disk("sdk", "8:160", &img, 512)
+        .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &img);
+    let vm = run(&m, true, FakeRunner::default());
+    let t = rescue_of(&m, "rescue-only-copy-mounted", &img);
+    assert!(only_copy(&vm, &t, &[]).is_empty());
 }

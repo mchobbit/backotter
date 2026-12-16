@@ -823,6 +823,7 @@ impl Builder<'_> {
             if self.accepted.contains(full)
                 || named.contains(&full.as_str())
                 || devs.contains(&full.as_str())
+                || self.accepts_unbacked(full)
             {
                 continue;
             }

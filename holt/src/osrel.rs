@@ -183,6 +183,9 @@ pub fn openindiana_release(text: &str) -> Option<OsRelease> {
 /// the ESP and an ext4 of sfs files and the save folder) is the files on
 /// those two partitions (`crate::puppy`), restored as they were with no
 /// chroot, and its NVRAM entry made again (docs/design/puppy.md).
+/// `ZimaOS` 1.8 (the installer's eight GPT partitions with fixed PARTUUIDs)
+/// is p1-p6 raw (p7 too, offline), p7 and p8 as files, nothing regenerated,
+/// and its NVRAM entry made again (`crate::zimaos`, docs/design/zimaos.md).
 /// EasyOS 7.5 (its author's MBR drive image: Limine on a small FAT, and an
 /// ext4 working partition of sfs files and the session) is the files on
 /// those two partitions (`crate::easyos`), restored as they were with
@@ -442,6 +445,10 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // by its frugal directory offline, and only TrixiePup64 Wayland
     // (DISTRO_FILE_PREFIX dpupt64w) by its own check (docs/design/puppy.md).
     ("puppy", "2606", "Puppy Linux TrixiePup64 Wayland 2606"),
+    // Raw slots and two ext4s, not an installed root (crate::zimaos): p1-p6
+    // (p7 too offline) byte for byte, p7 and p8 as files; 1.8.x only, by
+    // check_supported's own clause (docs/design/zimaos.md, decision 5).
+    ("zimaos", "1", "ZimaOS 1.8"),
     // Its author's drive image, not an installed root (crate::easyos): its
     // os-release is made from DISTRO_SPECS (ID=easyos, VERSION_ID=7.5.3),
     // never easy.sfs's (Devuan's ID=devuan, VERSION_ID=6); told by
@@ -566,6 +573,14 @@ pub fn check_supported(os: Option<&OsRelease>) -> Result<(), String> {
                 os.get("VERSION").unwrap_or("")
             ));
         }
+    }
+    // ZimaOS: 1.8.x only (its row takes the major; docs/design/zimaos.md,
+    // decision 5): the layout, grubenv's keys and the overlay's state were
+    // read off 1.8.1, and another minor may lay them out otherwise.
+    if id == crate::zimaos::OS_ID && ver.split('.').take(2).collect::<Vec<_>>() != ["1", "8"] {
+        return Err(format!(
+            "this is ZimaOS {ver} (ID=zimaos, VERSION_ID={ver}), and bko-holt dump supports ZimaOS 1.8 (1.8.x) only"
+        ));
     }
     // Qubes OS: 4.3 and later (its row takes the major); 4.2's support
     // ended 2026-06-21, and its volumes and boot differ.
@@ -782,6 +797,7 @@ pub(crate) mod tests {
         assert!(supported("ubuntu-core", "24"));
         assert!(supported("tinyhat", "1"));
         assert!(supported("puppy", "2606"));
+        assert!(supported("zimaos", "1.8"));
         assert!(supported("easyos", "7.5"));
         assert!(supported("deepin", "25"));
         for t in [
@@ -2041,7 +2057,7 @@ pub(crate) mod tests {
             (Some("ubuntu-core"), Some("24"))
         );
         assert!(check_supported(Some(&o)).is_ok());
-        assert!(supported_names().ends_with(", Sculpt OS, Ubuntu Core 24, Tiny Hat 1, Puppy Linux TrixiePup64 Wayland 2606, EasyOS 7.5 or deepin 25"));
+        assert!(supported_names().ends_with(", Sculpt OS, Ubuntu Core 24, Tiny Hat 1, Puppy Linux TrixiePup64 Wayland 2606, ZimaOS 1.8, EasyOS 7.5 or deepin 25"));
         // UC20 and UC22 keep their FDE keys otherwise; UC26 isn't tested.
         for v in ["20", "22", "26"] {
             let e = check_supported(Some(&parse(

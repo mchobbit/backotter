@@ -203,7 +203,8 @@ case "$*" in
 *) exit 1 ;;
 esac
 """.replace("T/", f"{t}/"))
-        # BACKOTTER is mounted already (a desktop's udisks) where mounted-at says.
+        # BACKOTTER is mounted already (a desktop's udisks) where mounted-at
+        # says; the ESP (ZimaOS's automount) where esp-mounted-at says.
         exe(b / "findmnt", f"""#!/bin/sh
 case "$*" in
 *"-S /dev/sdz3"*) [ -e {t}/mounted-at ] || exit 1; cat {t}/mounted-at ;;
@@ -560,6 +561,66 @@ class ToStick(StickFakes):
         self.assertFalse([m for m in self.mounts() if "sdz3" in m or str(at) in m], self.mounts())
         self.assertTrue((at / "backotter" / "settings.toml").exists(), "the desktop's mount was touched")
         self.assert_no_temp()
+
+    def esp_mounted(self):
+        """The ESP read-write where ZimaOS mounts it, first of its three
+        places (findmnt -r writes a space as \\x20)."""
+        at = self.t / "media" / "E S P"
+        (at / "EFI" / "BOOT").mkdir(parents=True)
+        (at / "EFI" / "BOOT" / "BOOTX64.EFI").write_bytes(b"")
+        (self.t / "esp-mounted-at").write_text(
+            str(at).replace(" ", "\\x20") + "\n" + str(self.t / "DATA" / ".media" / "ESP") + "\n")
+        return at
+
+    def test_mounted_esp_is_read_where_it_is(self):
+        # ZimaOS 1.8.1: /dev/sda2 on /media/ESP rw, so a read-only mount of it
+        # fails ("would change RO state"): the loader is read there instead.
+        self.stick_keys()
+        at = self.esp_mounted()
+        bat = self.desktop_mounted()
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"the stick's ESP (/dev/sdz2) is mounted at {at} already: reading it there", r.stdout)
+        self.assertFalse([m for m in self.mounts() if "sdz2" in m or str(at) in m or "sdz3" in m],
+                         self.mounts())
+        self.assertTrue((at / "EFI" / "BOOT" / "BOOTX64.EFI").exists(), "the ESP's mount was touched")
+        self.assertTrue((bat / "backotter" / "boot.env").exists())
+        calls = self.efi_calls()
+        self.assertIn("--create --disk /dev/sdz --part 2 --label BKO rescue --loader \\EFI\\BOOT\\BOOTX64.EFI",
+                      calls)
+        self.assertIn("--bootnext 0002", calls)
+        self.assert_no_temp()
+        # bs1-efi gets the same loader path, relative to the mount that's there.
+        (self.t / "efi.log").unlink()
+        r = self.run_it(BS1_EFI="efivarfs")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(" oneshot BKO rescue /dev/sdz2 \\EFI\\BOOT\\BOOTX64.EFI", self.efi_calls("efivarfs.log"))
+        self.assertFalse([m for m in self.mounts() if "sdz2" in m or str(at) in m], self.mounts())
+        self.assertTrue((at / "EFI" / "BOOT" / "BOOTX64.EFI").exists(), "the ESP's mount was touched")
+
+    def test_mounted_esp_without_a_loader_stops(self):
+        self.stick_keys()
+        at = self.esp_mounted()
+        (at / "EFI" / "BOOT" / "BOOTX64.EFI").unlink()
+        r = self.run_it()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("/dev/sdz2 has no BOOTX64.EFI", r.stdout)
+        self.assertEqual(self.efi_calls(), "")
+        self.assertFalse([m for m in self.mounts() if "sdz2" in m or str(at) in m], self.mounts())
+        self.assertTrue((at / "EFI" / "BOOT").is_dir(), "the ESP's mount was touched")
+
+    def test_unmounted_esp_is_mounted_read_only_and_unmounted(self):
+        self.stick_keys()
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("the stick's ESP", r.stdout)
+        esp = [m for m in self.mounts() if "sdz2" in m]
+        self.assertEqual(len(esp), 1, self.mounts())
+        self.assertTrue(esp[0].startswith("mount -o ro /dev/sdz2 "), esp)
+        tgt = esp[0].split()[-1]
+        self.assertIn(f"umount {tgt}", self.mounts())
+        self.assertIn("--loader \\EFI\\BOOT\\BOOTX64.EFI", self.efi_calls())
+        self.assert_clean()
 
     def test_mount_failure_stops_and_cleans_up(self):
         self.stick_keys()

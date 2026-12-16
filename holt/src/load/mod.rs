@@ -69,6 +69,7 @@ pub mod writetable;
 pub mod zfs_be;
 pub mod zfsbootmenu;
 pub mod zfsmount;
+pub mod zimaos;
 
 use crate::sys::{FakeRunner, Sys};
 

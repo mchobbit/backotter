@@ -99,12 +99,20 @@ disk_serial() {
 
 # The one disk with INTERNAL_SERIAL, by name.
 internal_disk() {
-    local found d
+    local found d v
     found=$(lsblk -dnro NAME,SERIAL | awk -v s="$INTERNAL_SERIAL" '$2 == s { print $1 }')
     # lsblk gets some disks' serials from udev, which Alpine doesn't run.
     if [[ -z $found ]]; then
         for d in /sys/block/*; do
             [[ $(cat "$d/serial" "$d/device/serial" 2>/dev/null | tr -d ' \n') == "$INTERNAL_SERIAL" ]] && found+=${d##*/}$'\n'
+        done
+        # A SATA disk has no such file: its SCSI page 0x80, where lsblk has no
+        # serial for it, as backshot1's has_disk (there: why ATA alone, and
+        # whole).
+        [[ -n $found ]] || for d in /sys/block/*; do
+            read -r v 2>/dev/null <"$d/device/vendor" || continue
+            [[ $v == ATA && -z $(lsblk -dno SERIAL "/dev/${d##*/}" 2>/dev/null | tr -d ' ') ]] || continue
+            [[ $(tail -c +5 "$d/device/vpd_pg80" 2>/dev/null | LC_ALL=C tr -c ' -~' '?' | tr -d ' ') == "$INTERNAL_SERIAL" ]] && found+=${d##*/}$'\n'
         done
         found=${found%$'\n'}
     fi

@@ -31,6 +31,8 @@ EXPECTED = {
     "debian13": ("linux", ["initramfs-tools"]),
     "debian13-stack": ("linux", ["initramfs-tools"]),
     "debian13-zfs": ("linux", ["initramfs-tools"]),
+    # deepin 25: no --reformat (the deepin trait); its initramfs-tools is its base's.
+    "deepin25": ("linux", ["deepin", "initramfs-tools"]),
     "devuan6": ("linux", ["initramfs-tools"]),
     "elementary8": ("linux", ["initramfs-tools"]),
     "elementary8-luks": ("linux", ["initramfs-tools"]),

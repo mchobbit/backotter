@@ -119,10 +119,11 @@ SRCDOC=- PARTIAL_N= HEALED=no BUILT_DEGRADED=no
 # NOLOADER: why the ESP it has doesn't start the system unless load's plan
 # installs a boot loader on it.  BIOSBOOT: what says the system starts by BIOS
 # when the dump, made on a stick started by UEFI, says UEFI.  ESPENTRY: the
-# UEFI boot entries made for ESPCOPY's copy after load's boot stage (lines of
-# bko-stick-stacks esp-entries), on /dev/ENTRYTGT; ENTRYMADE once they are;
-# NOENTRY when none is made for it, ENTRYWHY why.
-ESPCOPY=() ESPLEFT=() NOENTRY=no NOLOADER='' BIOSBOOT='' ESPENTRY=() ENTRYTGT='' ENTRYMADE=no ENTRYWHY=''
+# UEFI boot entries made for ESPCOPY's copy after load's boot stage (bko-stick-stacks
+# esp-entries' entry lines: NUMBER LABEL LOADER DATA), on /dev/ENTRYTGT, ENTRYAT of
+# load's entries before them in BootOrder; ENTRYMADE once they are; NOENTRY when
+# none is made for it, ENTRYWHY why.
+ESPCOPY=() ESPLEFT=() NOENTRY=no NOLOADER='' BIOSBOOT='' ESPENTRY=() ENTRYTGT='' ENTRYAT=0 ENTRYMADE=no ENTRYWHY='' ENTRYNONE=''
 declare -A NEWDISK=()               # a disk the healed layout adds -> what it takes
 MID= MDIR= MREL= NEWLAYOUT=no SNAPARG= REPO= HOST= OS= SNAP_ID= SNAP_PATH= SNAP_WHEN= SNAP_BYTES= SNAP_TAGS= LAYOUT=
 FIT=no ONLY_DISK=no
@@ -267,21 +268,69 @@ esp_words() {
 }
 
 # espentry_words: the UEFI boot entries ESPENTRY makes for the ESP copy, in
-# their boot order (they are made last first), before or after (ENTRYMADE).
+# their boot order (they are made last first), before or after (ENTRYMADE),
+# and where in BootOrder (ENTRYAT).
 espentry_words() {
-    local line n label loader data w=
+    local line n label loader data w= where
     for line in "${ESPENTRY[@]}"; do
         IFS=$'\t' read -r n label loader data <<<"$line"
         w="$label ($loader)${w:+; $w}"
     done
-    local when="is made for it after the restore" first="first in the firmware's boot order"
+    local when="is made for it after the restore"
     [[ $ENTRYMADE == no ]] || when="was made for it"
+    case $ENTRYAT in
+        0) where="first in the firmware's boot order" ;;
+        1) where="in the firmware's boot order after 1 other entry this restore makes, as in the source's" ;;
+        *) where="in the firmware's boot order after $ENTRYAT other entries this restore makes, as in the source's" ;;
+    esac
     if [[ ${#ESPENTRY[@]} -gt 1 ]]; then
         when=${when/is made/are made} when=${when/was made/were made}
-        echo "UEFI boot entries $w $when, on /dev/$ENTRYTGT, $first."
+        echo "UEFI boot entries $w $when, on /dev/$ENTRYTGT, $where."
     else
-        echo "A UEFI boot entry, $w, $when, on /dev/$ENTRYTGT, $first."
+        echo "A UEFI boot entry, $w, $when, on /dev/$ENTRYTGT, $where."
     fi
+}
+
+# espentry_read FILE: bko-stick-stacks esp-entries' answer: ESPENTRY and
+# ENTRYAT, or ENTRYNONE (why none is made; "load": load's plan makes it).
+espentry_read() {
+    local line
+    ESPENTRY=() ENTRYAT=0 ENTRYNONE=
+    while IFS= read -r line; do
+        case $line in
+            entry$'\t'*) ESPENTRY+=("${line#entry$'\t'}") ;;
+            at$'\t'*) ENTRYAT=${line#at$'\t'} ;;
+            none$'\t'*) ENTRYNONE=${line#none$'\t'} ;;
+        esac
+    done <"$1"
+    [[ $ENTRYAT =~ ^[0-9]+$ ]] || ENTRYAT=0
+    [[ ${#ESPENTRY[@]} -gt 0 || -n $ENTRYNONE ]] || ENTRYNONE="no boot loader of the system's was found on it"
+}
+
+# seen_ids: the partition GUIDs and MBR disk signatures on this machine now
+# (the stick's among them), for esp-entries: none of them is the missing disk.
+seen_ids() {
+    lsblk -nro PARTUUID,PTUUID 2>>"$LOG" | tr ' ' '\n' | grep . || true
+}
+
+# bootorder: BootOrder, as efibootmgr says it (comma-separated).
+bootorder() {
+    efibootmgr 2>>"$LOG" | sed -n 's/^BootOrder: *//p'
+}
+
+# espcopy_files: the paths of the files on the ESP copy as the boot stage left
+# them, one a line, read with it mounted read-only; exit 1 when they can't be.
+espcopy_files() {
+    local p u dev= mnt=$WORK/esp-ro rc
+    for p in $(lsblk -lnpo NAME,TYPE "/dev/$ENTRYTGT" 2>>"$LOG" | awk '$2 == "part" {print $1}'); do
+        u=$(blkid -s UUID -o value "$p" 2>>"$LOG")
+        [[ ${u^^} != "${ESPCOPY[2]^^}" ]] || dev=$p
+    done
+    [[ -n $dev ]] && mkdir -p "$mnt" && mount -t vfat -o ro,noatime "$dev" "$mnt" 2>>"$LOG" || return 1
+    (cd "$mnt" && find . -type f | sed 's|^\./||')
+    rc=$?
+    umount "$mnt" 2>>"$LOG" || rc=1
+    return $rc
 }
 
 # efivars_rw [MOUNTS]: whether this stick was started by UEFI and can write
@@ -298,40 +347,56 @@ efivars_rw() {
 # that stage, on a stick started by UEFI that can write UEFI variables; else
 # NOENTRY, and ENTRYWHY why.
 espentry_plan() {
-    local i n
+    local i
     ESPENTRY=() ENTRYTGT=
     for i in "${!SRCS[@]}"; do
         [[ ${SRCS[$i]} != "${ESPCOPY[1]}" ]] || ENTRYTGT=${TARGETS[$i]}
     done
-    if [[ -z $ENTRYTGT ]] ||
-        ! "$STACKSPY" esp-entries "$LAYOUT" "${ESPCOPY[0]}" "$WORK/plan.txt" "$WORK" >"$WORK/esp-entries.txt" 2>>"$LOG"; then
+    if [[ -z $ENTRYTGT ]] || ! seen_ids >"$WORK/esp-seen.txt" ||
+        ! "$STACKSPY" esp-entries "$LAYOUT" "${ESPCOPY[0]}" "$ENTRYTGT" "$WORK/plan.txt" "$WORK" "$WORK/esp-seen.txt" - \
+            >"$WORK/esp-entries.txt" 2>>"$LOG"; then
         NOENTRY=yes ENTRYWHY="its boot loader can't be told; see run.log"
         return 0
     fi
-    while IFS= read -r i; do [[ -z $i ]] || ESPENTRY+=("$i"); done <"$WORK/esp-entries.txt"
-    n=${ESPENTRY[0]-}
-    n=${n%%$'\t'*}
-    if grep -qE "^[^#]*efibootmgr .*--create .*--disk /dev/$ENTRYTGT --part ${n:-[0-9]+}( |\$)" "$WORK/plan.txt"; then
+    espentry_read "$WORK/esp-entries.txt"
+    if [[ $ENTRYNONE == load ]]; then
         ESPENTRY=() NOENTRY=no
-    elif [[ ${#ESPENTRY[@]} -eq 0 ]]; then
-        NOENTRY=yes ENTRYWHY="no boot loader of the system's was found on it"
+    elif [[ -n $ENTRYNONE ]]; then
+        ESPENTRY=() NOENTRY=yes ENTRYWHY=$ENTRYNONE
     elif ! efivars_rw; then
         ESPENTRY=() NOENTRY=yes ENTRYWHY="this stick wasn't started by UEFI, or can't write UEFI variables"
     elif ! command -v efibootmgr >/dev/null; then
         ESPENTRY=() NOENTRY=yes ENTRYWHY="this stick has no efibootmgr"
     else
         NOENTRY=no
-        say "after load's boot stage, a UEFI boot entry for the ESP copy on /dev/$ENTRYTGT: $(tr '\t' ' ' <"$WORK/esp-entries.txt" | paste -sd ';' | sed 's/;/; /g')"
+        say "after load's boot stage, a UEFI boot entry for the ESP copy on /dev/$ENTRYTGT: $(printf '%s\n' "${ESPENTRY[@]}" | tr '\t' ' ' | paste -sd ';' | sed 's/;/; /g') (after $ENTRYAT of load's in BootOrder)"
     fi
 }
 
 # espentry_make: ESPENTRY's entries made, as load's boot stage makes the
-# source's (bko-holt efi-dedupe first, once for each loader, then
-# efibootmgr --create): ENTRYMADE=yes, or, when none could be made, NOENTRY
-# and ENTRYWHY.  A failure leaves the restore as it is (a WARNING).
+# source's: chosen again from the copy's files as the boot stage left them
+# (espcopy_files), then bko-holt efi-dedupe, once for each loader, and
+# efibootmgr --create; then BootOrder puts them after the first ENTRYAT of
+# load's entries (efibootmgr --bootorder), as the source had them.
+# ENTRYMADE=yes, or, when none could be made, NOENTRY and ENTRYWHY.  A failure
+# leaves the restore as it is (a WARNING).
 espentry_make() {
-    local line n label loader data made=0 seen=
-    local -a a
+    local line n label loader data made=0 seen= before after x k
+    local -a a new order want
+    if espcopy_files >"$WORK/esp-files.txt" &&
+        "$STACKSPY" esp-entries "$LAYOUT" "${ESPCOPY[0]}" "$ENTRYTGT" "$WORK/plan.txt" "$WORK" "$WORK/esp-seen.txt" \
+            "$WORK/esp-files.txt" >"$WORK/esp-entries-after.txt" 2>>"$LOG"; then
+        espentry_read "$WORK/esp-entries-after.txt"
+        if [[ -n $ENTRYNONE ]]; then
+            say "no UEFI boot entry for the ESP copy after all, by its files after the boot stage: $ENTRYNONE"
+            [[ $ENTRYNONE == load ]] || NOENTRY=yes ENTRYWHY=$ENTRYNONE
+            ESPENTRY=()
+            return 0
+        fi
+    else
+        say "WARNING: the ESP copy's files couldn't be read after the boot stage (see run.log): its boot entry is the one planned"
+        espentry_read "$WORK/esp-entries.txt"
+    fi
     for line in "${ESPENTRY[@]}"; do
         IFS=$'\t' read -r n label loader data <<<"$line"
         [[ $seen != *$'\n'"$n $loader"$'\n'* ]] || continue
@@ -339,6 +404,7 @@ espentry_make() {
         run "$BIN/bko-holt" efi-dedupe "/dev/$ENTRYTGT" "$n" "$loader" ||
             say "WARNING: NVRAM's entries for $loader weren't checked for duplicates (bko-holt efi-dedupe)"
     done
+    before=$(bootorder)
     for line in "${ESPENTRY[@]}"; do
         IFS=$'\t' read -r n label loader data <<<"$line"
         a=(efibootmgr --quiet --create --disk "/dev/$ENTRYTGT" --part "$n" --label "$label" --loader "$loader")
@@ -349,10 +415,27 @@ espentry_make() {
             say "WARNING: the UEFI boot entry $label ($loader) couldn't be made (efibootmgr)"
         fi
     done
-    if [[ $made -gt 0 ]]; then
-        ENTRYMADE=yes
-    else
+    if [[ $made -eq 0 ]]; then
         NOENTRY=yes ENTRYWHY="efibootmgr failed; see run.log"
+        return 0
+    fi
+    ENTRYMADE=yes
+    # Where the source had them: after the first ENTRYAT of load's, which lead
+    # BootOrder (each made first); efibootmgr put the new ones before them.
+    after=$(bootorder)
+    new=() order=()
+    for x in ${after//,/ }; do [[ ,$before, == *,$x,* ]] || new+=("$x"); done
+    [[ -z $before ]] || IFS=, read -r -a order <<<"$before"
+    k=$ENTRYAT
+    [[ $k -le ${#order[@]} ]] || k=${#order[@]}
+    want=("${order[@]:0:k}" ${new[@]+"${new[@]}"} "${order[@]:k}")
+    x=$(IFS=,; echo "${want[*]}")
+    if [[ ${#new[@]} -eq 0 ]]; then
+        say "WARNING: BootOrder can't be read (efibootmgr): the new entries are where efibootmgr put them, first"
+        ENTRYAT=0
+    elif [[ $x != "$after" ]] && ! run efibootmgr --quiet --bootorder "$x"; then
+        say "WARNING: BootOrder couldn't be set to $x: the new entries are first in it"
+        ENTRYAT=0
     fi
 }
 
@@ -1693,7 +1776,7 @@ if [[ -n $x && $BUILT_DEGRADED == yes ]]; then
     [[ ${#ESPLEFT[@]} -eq 0 ]] || why="$(esp_gone), and $why"
     die "it can't be built degraded: $why; nothing was changed"
 elif [[ -n $x ]]; then
-    die "it can't be restored: load's boot stage would install the boot loader on the EFI partition at $x, and the plan mounts none there (the backup's layout has no EFI partition for it), so it would fail with the disks erased; nothing was changed"
+    die "it can't be restored: load's plan installs the boot loader at $x, but mounts no EFI partition there (its ESP may be on a disk that isn't restored, or not where fstab mounts one), so its boot stage would fail with the disks erased; nothing was changed"
 fi
 # Built degraded, where an ESP may be missing: refused too when load's boot
 # stage installs no boot loader (behind shim, Limine, rEFInd: they come back

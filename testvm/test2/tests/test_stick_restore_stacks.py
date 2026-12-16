@@ -12,6 +12,7 @@ import copy
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -616,7 +617,10 @@ class Heal(unittest.TestCase):
                            (f"mount -t ext4 -o rw /dev/sdq2 {t}/boot\nmount -t auto /dev/sdq1 {t}/efi/\n"
                             f"chroot {t} bootctl install --no-variables\n", ""),
                            (m.replace("vfat", "ext4") + "\n" + grub, "/boot/efi\n"),
-                           (f"mount -t vfat /dev/sdq1 {t}/boot\nchroot {t} bootctl install --no-variables\n", "")):
+                           (f"mount -t vfat /dev/sdq1 {t}/boot\nchroot {t} bootctl install --no-variables\n", ""),
+                           # The target quoted (review S3).
+                           (f"mount -t vfat -o umask=0077 /dev/sdq1 '{t}/boot/efi'\n{grub}", ""),
+                           (f"sh -c 'mount -t vfat /dev/sdq1 \"{t}/boot/efi\" && true'\n{grub}", "")):
             with self.subTest(plan=plan):
                 (self.t / "plan.txt").write_text(plan)
                 r = stacks("esp-unmounted", self.t / "plan.txt", t)
@@ -712,55 +716,141 @@ class Heal(unittest.TestCase):
         r = stacks("heal", self.t / "in.json", "-", self.t / "h.json", self.t / "d.json")
         self.assertEqual(r.returncode, 1)
 
-    def esp_entries(self, d, plan="", part="vdb1"):
-        """bko-stick-stacks esp-entries on D for PART, with PLAN's text: (exit, lines)."""
+    def esp_entries(self, d, plan="", part="vdb1", seen=None, files=None):
+        """bko-stick-stacks esp-entries on D for PART restored onto sdq, with PLAN's text,
+        SEEN (this machine's partition GUIDs and disk signatures) and FILES (the copy's
+        after the boot stage): (exit, [entry lines' fields], at, none)."""
         (self.t / "l.json").write_text(json.dumps(d))
         (self.t / "plan.txt").write_text(plan)
-        r = stacks("esp-entries", self.t / "l.json", part, self.t / "plan.txt", self.t)
+        args = [self.t / "l.json", part, "sdq", self.t / "plan.txt", self.t]
+        for name, x in (("seen.txt", seen), ("files.txt", files)):
+            if x is None:
+                args.append("-")
+            else:
+                (self.t / name).write_text("".join(f"{w}\n" for w in x))
+                args.append(self.t / name)
+        r = stacks("esp-entries", *args)
         self.assertEqual(r.stderr, "")
-        return r.returncode, [ln.split("\t") for ln in r.stdout.splitlines()]
+        lines = [ln.split("\t") for ln in r.stdout.splitlines()]
+        at = [x[1] for x in lines if x[0] == "at"]
+        none = [x[1] for x in lines if x[0] == "none"]
+        return r.returncode, [x[1:] for x in lines if x[0] == "entry"], at[0] if at else None, none[0] if none else None
 
     UBUNTU_GRUB = "chroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=ubuntu --no-nvram\n"
+    SHIM = "\\EFI\\ubuntu\\shimx64.efi"
+
+    def missing(self):
+        """ubuntu26-raid without vda, as the stick dumps it: its entry's partition isn't
+        found (no device), vda1's shape as the copies' (vdb1, ...)."""
+        d = self.without(self.stick_dump(), "vda")
+        [e for e in d["boot"]["efi"]["entries"] if e.get("file")][0]["partition"]["device"] = None
+        return d
+
+    def ub(self, d):
+        return [e for e in d["boot"]["efi"]["entries"] if e.get("file")][0]
 
     def test_esp_entries_the_missing_disks_own(self):
         # A1's boot entry (the user, 2026-12-16): the source's entry for the missing disk's
         # ESP (vda1, \EFI\ubuntu\shimx64.efi), made on the copy as the source had it.
-        d = self.without(self.stick_dump(), "vda")
-        self.assertEqual(self.esp_entries(d, self.UBUNTU_GRUB), (0, [["1", "Ubuntu", "\\EFI\\ubuntu\\shimx64.efi", "-"]]))
-        # As a dump made without that disk has it: the partition names no device.
-        ub = [e for e in d["boot"]["efi"]["entries"] if e.get("file")][0]
-        ub["partition"]["device"] = None
-        self.assertEqual(self.esp_entries(d)[1], [["1", "Ubuntu", "\\EFI\\ubuntu\\shimx64.efi", "-"]])
+        d = self.missing()
+        self.assertEqual(self.esp_entries(d, self.UBUNTU_GRUB), (0, [["1", "Ubuntu", self.SHIM, "-"]], "0", None))
+        # A label with a tab or a newline: one field, one line.
+        d2 = copy.deepcopy(d)
+        self.ub(d2)["description"] = "Ubu\tntu\nx"
+        self.assertEqual(self.esp_entries(d2)[1], [["1", "Ubu ntu x", self.SHIM, "-"]])
         # Its optional data, the bytes as the source had them, from a file.
+        ub = self.ub(d)
         ub["load_option_hex"] += "41004200"
         ub["optional_data_bytes"] = 4
-        rc, lines = self.esp_entries(d)
-        self.assertEqual(lines[0][:3], ["1", "Ubuntu", "\\EFI\\ubuntu\\shimx64.efi"])
+        rc, lines, _, _ = self.esp_entries(d)
+        self.assertEqual(lines[0][:3], ["1", "Ubuntu", self.SHIM])
         self.assertEqual(Path(lines[0][3]).read_bytes(), b"A\0B\0")
-        # Two of them: made last first, so that the first in BootOrder ends first.
+        # Two of them, other data: made last first, so that the first in BootOrder ends first.
         two = dict(copy.deepcopy(ub), number="000A", description="Ubuntu (2)", optional_data_bytes=0)
         d["boot"]["efi"]["entries"].append(two)
         d["boot"]["efi"]["boot_order"].insert(0, "000A")
         self.assertEqual([x[1] for x in self.esp_entries(d)[1]], ["Ubuntu", "Ubuntu (2)"])
-        # Not one on a disk of the layout (load makes it), nor Windows', nor one whose
-        # loader the copy hasn't, nor one out of BootOrder.
-        d = self.without(self.stick_dump(), "vda")
-        e = [e for e in d["boot"]["efi"]["entries"] if e.get("file")][0]
-        shim = "\\EFI\\ubuntu\\shimx64.efi"
-        for change, label in (({"partition": dict(e["partition"], device="vdc1")}, "Ubuntu"),
-                              ({"file": "\\EFI\\Microsoft\\Boot\\bootmgfw.efi"}, "ubuntu"),
-                              ({"file": "\\EFI\\fedora\\shimx64.efi"}, "ubuntu"), ({"number": "00FF"}, "ubuntu")):
-            with self.subTest(change=change):
+        # The same loader and data from another HD node (an MBR's, another missing disk's):
+        # one entry, not two alike (review S3).
+        d = self.missing()
+        dos = dict(copy.deepcopy(self.ub(d)), number="000C", description="Ubuntu disk2")
+        dos["partition"].update(table="dos", uuid="bc0000aa")
+        d["boot"]["efi"]["entries"].append(dos)
+        d["boot"]["efi"]["boot_order"].append("000C")
+        self.assertEqual(self.esp_entries(d)[1], [["1", "Ubuntu", self.SHIM, "-"]])
+
+    def test_esp_entries_never_another_disks(self):
+        # Review S1: only the missing disk's.  An AMI/Insyde firmware keeps "UEFI: SanDisk
+        # Cruzer" HD(1,GPT,...)/\EFI\BOOT\BOOTX64.EFI first in BootOrder, and the copy holds
+        # EFI/BOOT/BOOTX64.EFI: never made (firmware makes such entries itself).
+        d = self.missing()
+        usb = {"number": "000B", "description": "UEFI: SanDisk Cruzer", "file": "\\EFI\\BOOT\\BOOTX64.EFI",
+               "partition": {"number": 1, "table": "gpt", "uuid": "5a5a5a5a-0000-4000-8000-000000000001",
+                             "start_lba": 2048, "sectors": 2097152, "device": None},
+               "optional_data_bytes": 0, "load_option_hex": ""}
+        d["boot"]["efi"]["entries"].append(usb)
+        d["boot"]["efi"]["boot_order"].insert(0, "000B")
+        want = [["1", "Ubuntu", self.SHIM, "-"]]
+        self.assertEqual(self.esp_entries(d)[1:3], (want, "0"))
+        # Another disk's Ubuntu (a USB stick with one installed, the rescue stick's), first in
+        # BootOrder: not when the dump found its partition (a device), nor when it is here
+        # now (SEEN), nor of another shape than the copy's.
+        usb.update(file=self.SHIM, description="Ubuntu on USB")
+        self.assertEqual(self.esp_entries(d)[1], [["1", "Ubuntu on USB", self.SHIM, "-"]], "the shape alone can't tell")
+        for change, seen in (({"device": "sdz1"}, None), ({}, ["5a5a5a5a-0000-4000-8000-000000000001", "bc000000"]),
+                             ({}, ["5A5A5A5A-0000-4000-8000-000000000001"]),
+                             ({"start_lba": 64}, None), ({"sectors": 65536}, None), ({"number": 2}, None),
+                             ({"start_lba": None}, None)):
+            with self.subTest(change=change, seen=seen):
                 d2 = copy.deepcopy(d)
-                [x for x in d2["boot"]["efi"]["entries"] if x.get("file")][0].update(change)
-                # The system's loader on the copy instead, labelled as a source entry for
-                # it is (on vdc1), else by its directory.
-                self.assertEqual(self.esp_entries(d2), (0, [["1", label, shim, "-"]]))
-        # Windows' own, even where the copy holds its loader.
-        d2 = copy.deepcopy(d)
-        [x for x in d2["boot"]["efi"]["entries"] if x.get("file")][0]["file"] = "\\EFI\\Microsoft\\Boot\\bootmgfw.efi"
-        [x for x in d2["boot"]["esps"] if x["device"] == "vdb1"][0]["contents"]["files"].append({"path": "EFI/Microsoft/Boot/bootmgfw.efi"})
-        self.assertEqual(self.esp_entries(d2), (0, [["1", "ubuntu", shim, "-"]]))
+                d2["boot"]["efi"]["entries"][-1]["partition"].update(change)
+                self.assertEqual(self.esp_entries(d2, seen=seen)[1], want)
+        d = self.missing()
+        # Nor one naming a partition (GPT) or a disk (MBR) of the layout, or here now.
+        for change, seen in (({"uuid": "bc000000-0000-4000-8000-000000000007"}, None),
+                             ({"table": "dos", "uuid": "bc0000ee"}, ["bc0000ee-01", "BC0000EE"]),
+                             ({}, ["BC000000-0000-4000-8000-000000000002"])):
+            with self.subTest(change=change, seen=seen):
+                d2 = self.missing()
+                self.ub(d2)["partition"].update(change)
+                self.assertEqual(self.esp_entries(d2, seen=seen)[1], [["1", "ubuntu", self.SHIM, "-"]])
+        # Not one load's plan makes on that partition with that loader ("load"); a Windows
+        # entry load makes there hides nothing (review S3).
+        mk = "efibootmgr --quiet --create --disk /dev/sdq --part 1 --label {} --loader '{}'\n"
+        self.assertEqual(self.esp_entries(d, mk.format("x", "\\EFI\\UBUNTU\\shimx64.efi"))[1:], ([], None, "load"))
+        rc, lines, at, none = self.esp_entries(d, mk.format("'Windows Boot Manager'", "\\EFI\\Microsoft\\Boot\\bootmgfw.efi"))
+        self.assertEqual((lines, none), (want, None))
+        self.assertEqual(self.esp_entries(d, mk.format("x", self.SHIM).replace("sdq", "sdr"))[1], want)
+
+    def test_esp_entries_where_in_bootorder(self):
+        # Review S2a: where the source had them among those load makes, not always first.
+        d = self.missing()
+        win = {"number": "0010", "description": "Windows Boot Manager", "file": "\\EFI\\Microsoft\\Boot\\bootmgfw.efi",
+               "partition": {"number": 1, "table": "gpt", "uuid": "bc000000-0000-4000-8000-000000000007",
+                             "start_lba": 2048, "sectors": 2097152, "device": "vdb1"}}
+        fed = dict(win, number="0011", description="Fedora", file="\\EFI\\fedora\\shimx64.efi",
+                   partition=dict(win["partition"], device="vdc1"))
+        d["boot"]["efi"]["entries"] += [win, fed]
+        # BootOrder Windows, Ubuntu (missing), Fedora: load makes Fedora, then Windows (which
+        # ends first); Ubuntu after Windows: 1.
+        d["boot"]["efi"]["boot_order"] = ["0010", "0009", "0011"]
+        plan = ("efibootmgr --quiet --create --disk /dev/sdr --part 1 --label Fedora --loader '\\EFI\\fedora\\shimx64.efi'\n"
+                "efibootmgr --quiet --create --disk /dev/sdq --part 1 --label 'Windows Boot Manager' "
+                "--loader '\\EFI\\Microsoft\\Boot\\bootmgfw.efi'\n")
+        self.assertEqual(self.esp_entries(d, plan)[1:3], ([["1", "Ubuntu", self.SHIM, "-"]], "1"))
+        d["boot"]["efi"]["boot_order"] = ["0009", "0010", "0011"]
+        self.assertEqual(self.esp_entries(d, plan)[2], "0")
+        d["boot"]["efi"]["boot_order"] = ["0010", "0011", "0009"]
+        self.assertEqual(self.esp_entries(d, plan)[2], "2")
+        # load puts this system's entry first (put_own_first's note): first.
+        note = ("#   - EFI/microsoft's loader is the first ..., so this system's entry for \\EFI\\ubuntu\\shimx64.efi "
+                "(\"Ubuntu\") is made first, the source's others after it in their order\n")
+        self.assertEqual(self.esp_entries(d, note + plan)[2], "0")
+        # The system's own loader (no entry of the source's): after load's.
+        d["boot"]["efi"]["entries"] = [e for e in d["boot"]["efi"]["entries"] if e.get("number") != "0009"]
+        self.assertEqual(self.esp_entries(d, plan)[1:3], ([["1", "ubuntu", self.SHIM, "-"]], "2"))
+        self.assertEqual(self.esp_entries(d, note + plan)[2], "0")
+        self.assertEqual(self.esp_entries(d)[2], "0")
 
     def test_esp_entries_without_the_sources(self):
         # No entry of the missing disk's (OVMF dropped it, as in Q41's drop0 boot A): the
@@ -770,27 +860,60 @@ class Heal(unittest.TestCase):
             d["boot"]["efi"]["entries"] = [e for e in d["boot"]["efi"]["entries"] if not e.get("file")]
             d["boot"]["loader"].update(boot)
             return self.esp_files(d, vdb1=list(files)) if files else d
-        self.assertEqual(self.esp_entries(dump(), self.UBUNTU_GRUB)[1], [["1", "ubuntu", "\\EFI\\ubuntu\\shimx64.efi", "-"]])
-        self.assertEqual(self.esp_entries(dump())[1], [["1", "ubuntu", "\\EFI\\ubuntu\\shimx64.efi", "-"]])
+        one = lambda path, label="ubuntu": [["1", label, path, "-"]]
+        self.assertEqual(self.esp_entries(dump(), self.UBUNTU_GRUB)[1:3], (one(self.SHIM), "0"))
+        self.assertEqual(self.esp_entries(dump())[1], one(self.SHIM))
         # GRUB without shim: its own loader first.
-        self.assertEqual(self.esp_entries(dump(via_shim=False))[1], [["1", "ubuntu", "\\EFI\\ubuntu\\grubx64.efi", "-"]])
-        # A copy with no loader, filled by load's grub-install.
-        self.assertEqual(self.esp_entries(dump("EFI/ubuntu/grub.cfg"), self.UBUNTU_GRUB)[1],
-                         [["1", "ubuntu", "\\EFI\\ubuntu\\grubx64.efi", "-"]])
-        for plan in ("", self.UBUNTU_GRUB.replace("--no-nvram", "--removable --no-nvram"),
-                     self.UBUNTU_GRUB.replace("/boot/efi", "/boot/efi2"), self.UBUNTU_GRUB.replace("x86_64-efi", "i386-pc")):
+        self.assertEqual(self.esp_entries(dump(via_shim=False))[1], one("\\EFI\\ubuntu\\grubx64.efi"))
+        # A copy with no loader, filled by load's grub-install: what it put there, read
+        # after the boot stage (FILES: shim too, as Debian's grub-install copies it), or
+        # before it, GRUB's.
+        cfg = dump("EFI/ubuntu/grub.cfg")
+        self.assertEqual(self.esp_entries(cfg, self.UBUNTU_GRUB)[1], one("\\EFI\\ubuntu\\grubx64.efi"))
+        self.assertEqual(self.esp_entries(cfg, self.UBUNTU_GRUB, files=["EFI/ubuntu/grub.cfg", "EFI/ubuntu/grubx64.efi",
+                                                                         "EFI/ubuntu/shimx64.efi", "EFI/ubuntu/mmx64.efi"])[1],
+                         one(self.SHIM))
+        self.assertEqual(self.esp_entries(dump(), files=["EFI/ubuntu/grub.cfg"])[3],
+                         "no boot loader of the system's was found on it, other than at the fallback path, EFI/BOOT")
+        for plan in ("", self.UBUNTU_GRUB.replace("/boot/efi", "/boot/efi2"), self.UBUNTU_GRUB.replace("x86_64-efi", "i386-pc")):
             with self.subTest(plan=plan):
-                self.assertEqual(self.esp_entries(dump("EFI/ubuntu/grub.cfg"), plan), (0, []))
-        # arm64's names; the fallback path, not Windows' copy there; another system's alone: none.
+                self.assertEqual(self.esp_entries(cfg, plan)[1:], ([], None, "no boot loader of the system's was found "
+                                                                   "on it, other than at the fallback path, EFI/BOOT"))
+        # openSUSE's names, no architecture in them (review S2b); any shim*.efi before GRUB.
+        suse = dump("EFI/opensuse/shim.efi", "EFI/opensuse/grub.efi", "EFI/opensuse/MokManager.efi",
+                    "EFI/BOOT/bootx64.efi", "EFI/BOOT/fallback.efi")
+        suse["os"]["id"] = "opensuse-tumbleweed"
+        self.assertEqual(self.esp_entries(suse)[1], one("\\EFI\\opensuse\\shim.efi", "opensuse"))
+        self.assertEqual(self.esp_entries(dump("EFI/ubuntu/grubx64.efi", "EFI/ubuntu/shim-signed.efi"))[1],
+                         one("\\EFI\\ubuntu\\shim-signed.efi"))
+        # arm64's names.
         a = dump("EFI/ubuntu/shimaa64.efi", "EFI/ubuntu/grubaa64.efi")
         a["os"]["architecture"] = "aarch64"
-        self.assertEqual(self.esp_entries(a)[1], [["1", "ubuntu", "\\EFI\\ubuntu\\shimaa64.efi", "-"]])
-        self.assertEqual(self.esp_entries(dump("EFI/BOOT/BOOTX64.EFI"))[1], [["1", "ubuntu", "\\EFI\\BOOT\\BOOTX64.EFI", "-"]])
-        self.assertEqual(self.esp_entries(dump({"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/Microsoft/Boot/bootmgfw.efi"}))[1], [])
+        self.assertEqual(self.esp_entries(a)[1], one("\\EFI\\ubuntu\\shimaa64.efi"))
+        # None at the fallback path only, nor another system's alone.
+        self.assertEqual(self.esp_entries(dump("EFI/BOOT/BOOTX64.EFI"))[1], [])
         self.assertEqual(self.esp_entries(dump("EFI/fedora/shimx64.efi"))[1], [])
+        # A source that keeps no entry on purpose (review S3): Peppermint's grub-install
+        # --removable, load's notes (ELILO, GNOME OS, --no-nvram); not A1's own note.
+        rem = self.UBUNTU_GRUB.replace("--no-nvram", "--removable --no-nvram")
+        self.assertEqual(self.esp_entries(dump(), rem)[1:], ([], None, "the system starts from the fallback path, "
+                                                             "EFI/BOOT, with no boot entry of its own"))
+        for note in ("ELILO: only at the fallback path (EFI/BOOT), so no boot entry is made: the firmware boots it",
+                     "GNOME OS: with --no-nvram or --removable no UEFI entry is made: ...",
+                     "--no-nvram: no boot entry is made. With the source's: ..."):
+            with self.subTest(note=note):
+                self.assertEqual(self.esp_entries(dump(), f"#   - {note}\n")[3],
+                                 "load's plan makes no boot entry for this system, as the source had none")
+        a1 = ("#   - no UEFI boot entry is made for /dev/sdq1, the ESP copy vdb1 that takes the place of the missing "
+              "disk's: the source has none for it.\n")
+        self.assertEqual(self.esp_entries(dump(), a1)[1], one(self.SHIM))
+        # load makes one for the system's directory there: "load".
+        self.assertEqual(self.esp_entries(dump(), "efibootmgr --quiet --create --disk /dev/sdq --part 1 --label ubuntu "
+                                                  "--loader '\\EFI\\ubuntu\\grubx64.efi'\n")[3], "load")
         # Not a partition of the layout: exit 1.
         (self.t / "l.json").write_text(json.dumps(dump()))
-        self.assertEqual(stacks("esp-entries", self.t / "l.json", "vda1", self.t / "plan.txt", self.t).returncode, 1)
+        self.assertEqual(stacks("esp-entries", self.t / "l.json", "vda1", "sdq", self.t / "plan.txt", self.t, "-", "-")
+                         .returncode, 1)
 
 
 class KeysTokens(unittest.TestCase):
@@ -1115,12 +1238,15 @@ class Script(unittest.TestCase):
         return t[a:t.index("\nfi\n", b) + 4]
 
     def degraded(self, heal_txt, internal, typed="DEGRADED\n", plan=MOUNT + GRUB, layout=None, efivars=True,
-                 make=None, stackspy=STACKS):
+                 make=None, stackspy=STACKS, files=None, nvram="0001,0002", seen=""):
         """bko-stick-restore's reading of heal's lines, run by bash: (exit, output).  LAYOUT:
         the degraded layout's dump, for its boot entry (esp-entries); EFIVARS: whether the
         stick can write UEFI variables; MAKE: efibootmgr's exit, to make that entry after
         the confirm screen (espentry_make, with fakes that log to self.calls), then the
-        result screen's words; STACKSPY: bko-stick-stacks, or a stand-in."""
+        result screen's words; STACKSPY: bko-stick-stacks, or a stand-in.  FILES: the copy's
+        files after the boot stage (espcopy_files; None: they can't be read).  NVRAM:
+        BootOrder before (the fake efibootmgr keeps it, in self.calls's dir); SEEN:
+        seen_ids' words."""
         if not BASH44:
             self.skipTest("needs bash 4.4 or newer, as the rescue image has (on a Mac, Homebrew's bash)")
         t = self.t
@@ -1133,12 +1259,23 @@ class Script(unittest.TestCase):
         if layout is not None:
             (tmp / "layout-degraded.json").write_text(json.dumps(layout))
         (tmp / "bin").mkdir()
-        exe(tmp / "bin" / "efibootmgr", f'#!/bin/sh\nprintf "%s\\n" "efibootmgr $*" >>{self.calls}\nexit {make or 0}\n')
+        (tmp / "order").write_text(nvram)
+        (tmp / "next").write_text("16")
+        exe(tmp / "bin" / "efibootmgr", f"""#!/bin/bash
+[ $# -eq 0 ] && {{ echo "BootCurrent: 0001"; echo "BootOrder: $(cat {tmp}/order)"; exit 0; }}
+printf "%s\\n" "efibootmgr $*" >>{self.calls}
+case " $* " in
+    *" --create "*) [ {make or 0} -eq 0 ] || exit {make or 0}
+        n=$(cat {tmp}/next); echo $((n + 1)) >{tmp}/next; o=$(cat {tmp}/order)
+        printf '%04X%s' "$n" "${{o:+,$o}}" >{tmp}/order ;;
+    *" --bootorder "*) printf '%s' "${{@: -1}}" >{tmp}/order ;;
+esac
+""")
         exe(tmp / "bin" / "bko-holt", f'#!/bin/sh\nprintf "%s\\n" "bko-holt $*" >>{self.calls}\n')
         script = f"""set -uo pipefail
 PATH={tmp}/bin:$PATH BIN={tmp}/bin
 WORK={tmp} LAYOUT=dump hrc=0 SNAP_TAGS= HEALED=no BUILT_DEGRADED=no ESPCOPY=() ESPLEFT=() NOENTRY=no NOLOADER= BIOSBOOT=
-ESPENTRY=() ENTRYTGT= ENTRYMADE=no ENTRYWHY=
+ESPENTRY=() ENTRYTGT= ENTRYAT=0 ENTRYMADE=no ENTRYWHY= ENTRYNONE=
 DEG_LINES=() INTERNAL=({internal}); declare -A NEWDISK=()
 DISKS=() SRCS=() TARGETS=()
 say() {{ echo "say: $*"; }}
@@ -1155,6 +1292,10 @@ efivars_rw() {{ {"true" if efivars else "false"}; }}
 {function(t, "espentry_words")}
 {function(t, "espentry_plan")}
 {function(t, "espentry_make")}
+{function(t, "espentry_read")}
+{function(t, "bootorder")}
+seen_ids() {{ printf '%s\n' {seen}; }}
+espcopy_files() {{ {"return 1" if files is None else "printf '%s\\n' " + " ".join(shlex.quote(f) for f in files)}; }}
 {case}
 echo "LAYOUT=$LAYOUT"
 DISKS=($'vdb\\t17\\tS1\\tQEMU' $'vdc\\t17\\t-\\t-') SRCS=(vdb vdc) TARGETS=(nvme7n1 nvme8n1)
@@ -1272,9 +1413,9 @@ TGT=/mnt/bko-target LOG=/dev/null STACKSPY={stackspy}
         self.assertEqual(self.degraded(self.GROUP, "a b c d")[0], 0)
         self.assertEqual(self.degraded(self.GROUP, "a b c", plan="chroot /mnt/bko-target grub-install --target=i386-pc /dev/x\n")[0], 0)
 
-    WHOLE_NO_ESP = ("DIE: it can't be restored: load's boot stage would install the boot loader on the EFI partition at "
-                    "/boot/efi, and the plan mounts none there (the backup's layout has no EFI partition for it), so it "
-                    "would fail with the disks erased; nothing was changed")
+    WHOLE_NO_ESP = ("DIE: it can't be restored: load's plan installs the boot loader at /boot/efi, but mounts no EFI "
+                    "partition there (its ESP may be on a disk that isn't restored, or not where fstab mounts one), so "
+                    "its boot stage would fail with the disks erased; nothing was changed")
 
     def test_whole_restore_plan_check(self):
         # The user, 2026-12-16: a whole restore whose plan installs a boot loader on an ESP
@@ -1327,20 +1468,25 @@ TGT=/mnt/bko-target LOG=/dev/null STACKSPY={stackspy}
         self.assertNotIn("ASK:", o)
 
     def entry_layout(self, **files):
-        """ubuntu26-raid's degraded layout without vda, the ESP copies' FILES (vdb1=[...])."""
-        return Heal.esp_files(None, Heal.without(None, Heal.stick_dump(None), "vda"), **files)
+        """ubuntu26-raid's degraded layout without vda (its entry's partition not found by the
+        dump), the ESP copies' FILES (vdb1=[...])."""
+        d = Heal.esp_files(None, Heal.without(None, Heal.stick_dump(None), "vda"), **files)
+        [e for e in d["boot"]["efi"]["entries"] if e.get("file")][0]["partition"]["device"] = None
+        return d
 
     ESP = GROUP + "esp\tvdb1\tvdb\tBC00-0001\n"
     SHIM = "Ubuntu (\\EFI\\ubuntu\\shimx64.efi)"
     NONE = "No UEFI boot entry is made"
+    AFTER = ["EFI/ubuntu/shimx64.efi", "EFI/ubuntu/grubx64.efi", "EFI/ubuntu/grub.cfg", "EFI/BOOT/BOOTX64.EFI"]
+    UBUNTU_GRUB = "chroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=ubuntu --no-nvram\n"
 
     def calls_made(self):
         return self.calls.read_text().splitlines() if self.calls.exists() else []
 
     def test_degraded_boot_entry_for_the_esp_copy(self):
         # The user, 2026-12-16: the stand-in ESP gets the source's boot entry, made after
-        # load's boot stage as load makes its own, first in the boot order.
-        rc, o = self.degraded(self.ESP, "a b c", layout=self.entry_layout(), make=0)
+        # load's boot stage as load makes its own, first in the boot order as it was.
+        rc, o = self.degraded(self.ESP, "a b c", layout=self.entry_layout(), make=0, files=self.AFTER)
         self.assertEqual(rc, 0, o)
         before, after = o.split("-- after\n")
         self.assertIn(f"A UEFI boot entry, {self.SHIM}, is made for it after the restore, on /dev/nvme7n1, first in the "
@@ -1348,17 +1494,19 @@ TGT=/mnt/bko-target LOG=/dev/null STACKSPY={stackspy}
         self.assertIn(f"A UEFI boot entry, {self.SHIM}, was made for it, on /dev/nvme7n1, first in the firmware's boot "
                       "order.", after)
         self.assertNotIn(self.NONE, o)
+        self.assertEqual(o.count("WARNING"), 1, o)  # the RAID array's alone
         self.assertEqual(self.calls_made(), ["bko-holt efi-dedupe /dev/nvme7n1 1 \\EFI\\ubuntu\\shimx64.efi",
                                              "efibootmgr --quiet --create --disk /dev/nvme7n1 --part 1 --label Ubuntu "
                                              "--loader \\EFI\\ubuntu\\shimx64.efi"])
-        # Two of them, one loader: deduplicated once, before either is made; the optional
-        # data from its file.
+        self.assertEqual((self.calls.parent / "order").read_text(), "0010,0001,0002")
+        # Two of them, one loader, other data: deduplicated once, before either is made;
+        # the optional data from its file.
         lay = self.entry_layout()
         ub = [e for e in lay["boot"]["efi"]["entries"] if e.get("file")][0]
         lay["boot"]["efi"]["entries"].append(dict(ub, number="000A", description="Ubuntu 2", optional_data_bytes=2,
                                                   load_option_hex=ub["load_option_hex"] + "4100"))
         lay["boot"]["efi"]["boot_order"].append("000A")
-        rc, o = self.degraded(self.ESP, "a b c", layout=lay, make=0)
+        rc, o = self.degraded(self.ESP, "a b c", layout=lay, make=0, files=self.AFTER)
         self.assertIn(f"UEFI boot entries {self.SHIM}; Ubuntu 2 (\\EFI\\ubuntu\\shimx64.efi) were made for it", o)
         calls = self.calls_made()
         self.assertEqual([c.split(" --label ")[-1] if "--create" in c else c for c in calls],
@@ -1366,11 +1514,59 @@ TGT=/mnt/bko-target LOG=/dev/null STACKSPY={stackspy}
                           "Ubuntu 2 --loader \\EFI\\ubuntu\\shimx64.efi --append-binary-args "
                           + str(self.calls.parent / "esp-entry-data-000A"),
                           "Ubuntu --loader \\EFI\\ubuntu\\shimx64.efi"])
+        self.assertEqual((self.calls.parent / "order").read_text(), "0011,0010,0001,0002")
+        # The copy's files can't be read after the boot stage: the entry planned, a WARNING.
+        rc, o = self.degraded(self.ESP, "a b c", layout=self.entry_layout(), make=0, files=None)
+        self.assertIn("say: WARNING: the ESP copy's files couldn't be read after the boot stage", o)
+        self.assertIn(f"A UEFI boot entry, {self.SHIM}, was made for it", o)
+
+    def test_degraded_boot_entry_where_the_source_had_it(self):
+        # Review S2a: Windows on a restored disk (vdc1, which load makes, 0005 here) first in
+        # the source's BootOrder, Ubuntu (the missing disk's) after it: BootOrder set so.
+        lay = self.entry_layout()
+        win = {"number": "0010", "description": "Windows Boot Manager", "file": "\\EFI\\Microsoft\\Boot\\bootmgfw.efi",
+               "partition": {"number": 1, "table": "gpt", "uuid": "bc000000-0000-4000-8000-00000000000a",
+                             "start_lba": 2048, "sectors": 2097152, "device": "vdc1"}}
+        lay["boot"]["efi"]["entries"].append(win)
+        lay["boot"]["efi"]["boot_order"] = ["0010", "0009"]
+        plan = (self.MOUNT + self.GRUB + "efibootmgr --quiet --create --disk /dev/nvme8n1 --part 1 --label "
+                "'Windows Boot Manager' --loader '\\EFI\\Microsoft\\Boot\\bootmgfw.efi'\n")
+        rc, o = self.degraded(self.ESP, "a b c", layout=lay, make=0, files=self.AFTER, plan=plan, nvram="0005,0001")
+        self.assertEqual(rc, 0, o)
+        self.assertIn(f"A UEFI boot entry, {self.SHIM}, was made for it, on /dev/nvme7n1, in the firmware's boot order "
+                      "after 1 other entry this restore makes, as in the source's.", o)
+        self.assertEqual(self.calls_made()[-1], "efibootmgr --quiet --bootorder 0005,0010,0001")
+        self.assertEqual((self.calls.parent / "order").read_text(), "0005,0010,0001")
+        # Ubuntu first in the source's: left first, no --bootorder.
+        lay["boot"]["efi"]["boot_order"] = ["0009", "0010"]
+        rc, o = self.degraded(self.ESP, "a b c", layout=lay, make=0, files=self.AFTER, plan=plan, nvram="0005,0001")
+        self.assertIn("first in the firmware's boot order", o)
+        self.assertFalse([c for c in self.calls_made() if "--bootorder" in c])
+        self.assertEqual((self.calls.parent / "order").read_text(), "0010,0005,0001")
+
+    def test_degraded_boot_entry_from_the_files_after(self):
+        # Review S2b: no source entry and no loader in the backup's copy; load's
+        # grub-install fills it.  Planned: its GRUB; made: shim, which Debian's
+        # grub-install copied there too (read after the boot stage).
+        lay = self.entry_layout(vdb1=["EFI/ubuntu/grub.cfg"])
+        lay["boot"]["efi"]["entries"] = [e for e in lay["boot"]["efi"]["entries"] if not e.get("file")]
+        rc, o = self.degraded(self.ESP, "a b c", layout=lay, make=0, files=self.AFTER, plan=self.MOUNT + self.UBUNTU_GRUB)
+        self.assertEqual(rc, 0, o)
+        before, after = o.split("-- after\n")
+        self.assertIn("A UEFI boot entry, ubuntu (\\EFI\\ubuntu\\grubx64.efi), is made for it after the restore", before)
+        self.assertIn("A UEFI boot entry, ubuntu (\\EFI\\ubuntu\\shimx64.efi), was made for it", after)
+        # Nothing of the system's there after all: none, and why.
+        rc, o = self.degraded(self.ESP, "a b c", layout=lay, make=0, files=["EFI/BOOT/BOOTX64.EFI"],
+                              plan=self.MOUNT + self.UBUNTU_GRUB)
+        after = o.split("-- after\n")[1]
+        self.assertIn(self.NONE + " (no boot loader of the system's was found on it, other than at the fallback path, "
+                      "EFI/BOOT)", after)
+        self.assertFalse([c for c in self.calls_made() if "--create" in c])
 
     def test_degraded_boot_entry_cant_be_made(self):
         lay = self.entry_layout()
         # efibootmgr fails: a WARNING and the note; the restore stands.
-        rc, o = self.degraded(self.ESP, "a b c", layout=lay, make=1)
+        rc, o = self.degraded(self.ESP, "a b c", layout=lay, make=1, files=self.AFTER)
         self.assertEqual(rc, 0, o)
         before, after = o.split("-- after\n")
         self.assertNotIn(self.NONE, before)
@@ -1385,24 +1581,30 @@ TGT=/mnt/bko-target LOG=/dev/null STACKSPY={stackspy}
         self.assertEqual(self.calls_made(), [])
         # No loader of the system's on the copy, none installed there; a layout that can't be read.
         rc, o = self.degraded(self.ESP, "a b c", layout=self.entry_layout(vdb1=["EFI/ubuntu/grub.cfg"]), make=0)
-        self.assertIn(self.NONE + " (no boot loader of the system's was found on it)", o)
+        self.assertIn(self.NONE + " (no boot loader of the system's was found on it, other than at the fallback path, "
+                      "EFI/BOOT)", o)
         self.assertEqual(self.calls_made(), [])
         rc, o = self.degraded(self.ESP, "a b c", make=0)
         self.assertIn(self.NONE + " (its boot loader can't be told; see run.log)", o)
         self.assertEqual(self.calls_made(), [])
 
     def test_degraded_boot_entry_load_makes(self):
-        # load's plan makes one for that partition (the source had one for the copy): nothing
-        # more, nothing said; one for another partition or disk isn't that one.
+        # load's plan makes the system's entry on that partition (the source had one for the
+        # copy): nothing more, nothing said.  Another loader there (Windows'), or one on
+        # another partition or disk, isn't that one (review S3).
         lay = self.entry_layout()
-        mk = "efibootmgr --quiet --create --disk /dev/{} --part {} --label x --loader '\\EFI\\x.efi'\n"
-        rc, o = self.degraded(self.ESP, "a b c", layout=lay, make=0, plan=self.MOUNT + self.GRUB + mk.format("nvme7n1", 1))
+        mk = "efibootmgr --quiet --create --disk /dev/{} --part {} --label x --loader '{}'\n"
+        rc, o = self.degraded(self.ESP, "a b c", layout=lay, make=0, files=self.AFTER,
+                              plan=self.MOUNT + self.GRUB + mk.format("nvme7n1", 1, "\\EFI\\ubuntu\\shimx64.efi"))
         self.assertEqual(rc, 0, o)
         self.assertNotIn("UEFI boot entr", o)
         self.assertEqual(self.calls_made(), [])
-        for disk, part in (("nvme8n1", 1), ("nvme7n1", 2)):
-            rc, o = self.degraded(self.ESP, "a b c", layout=lay, make=0, plan=self.MOUNT + self.GRUB + mk.format(disk, part))
-            self.assertIn(f"A UEFI boot entry, {self.SHIM}, was made", o)
+        for disk, part, loader in (("nvme8n1", 1, "\\EFI\\ubuntu\\shimx64.efi"), ("nvme7n1", 2, "\\EFI\\ubuntu\\shimx64.efi"),
+                                   ("nvme7n1", 1, "\\EFI\\Microsoft\\Boot\\bootmgfw.efi")):
+            with self.subTest(disk=disk, part=part, loader=loader):
+                rc, o = self.degraded(self.ESP, "a b c", layout=lay, make=0, files=self.AFTER,
+                                      plan=self.MOUNT + self.GRUB + mk.format(disk, part, loader))
+                self.assertIn(f"A UEFI boot entry, {self.SHIM}, was made", o)
 
     def test_degraded_no_boot_entry_is_said(self):
         # Without an ESP copy (fstab's ESP gone, GRUB on the other): any entry load makes.

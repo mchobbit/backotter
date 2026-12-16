@@ -421,13 +421,24 @@ The stick-stacks.md "S5 built" section has the details.
   screens name that disk and say never to connect the old disk again (two
   filesystems with one UUID).  After load's boot stage the restore makes
   its UEFI boot entry, as load makes the source's (`bko-holt efi-dedupe`,
-  then `efibootmgr --create --disk --part --label --loader`), first in the
-  boot order (the user, 2026-12-16): the source's entries of the missing
-  disk whose loader the copy holds (label, loader, optional data), else one
-  for the system's loader on it (shim, else GRUB or systemd-boot, else
-  `EFI/BOOT`), labelled by its directory.  Only on a stick started by UEFI
-  with efivarfs read-write, and not when load's plan makes one for that
-  partition itself; otherwise, or when efibootmgr fails, the screens say no
+  then `efibootmgr --create --disk --part --label --loader`), placed in
+  BootOrder where the source had it among the entries load makes (the user,
+  2026-12-16; review fixes the same day).  Which: the source's entries of
+  the missing disk whose loader the copy holds (label, loader, optional
+  data; one per loader and data).  An entry is the missing disk's only when
+  the dump didn't find its partition, its GPT GUID or MBR signature names
+  nothing in the layout or on the machine now (the stick's own), its
+  partition has the copy's number, start and size, and its loader isn't at
+  the fallback path (firmware's own "UEFI: SanDisk ..." entries).  Else one
+  for the system's loader on the copy, read again after the boot stage
+  (shim first, `shim<arch>.efi`, `shim.efi`, any `shim*.efi`; then GRUB, also
+  `grub.efi`; then systemd-boot), labelled by its directory and placed after
+  load's entries, or first where load's plan puts the system's own first.
+  None when the system starts from `EFI/BOOT` only, or the plan keeps no
+  entry on purpose (`grub-install --removable`, load's "no boot entry is
+  made" notes: Peppermint, ELILO, GNOME OS).  Only on a stick started by UEFI
+  with efivarfs read-write, and not when load's plan makes the same loader's
+  entry on that partition; otherwise, or when efibootmgr fails, the screens say no
   UEFI boot entry was made, and why.  When fstab mounts another ESP
   (debian13-stack's `/boot/efi2`) and no copy qualifies, nothing moves:
   the boot loader goes there, and the screens say the first boot may stop

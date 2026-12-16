@@ -307,3 +307,32 @@ ssh "$H" 'test -e ~/backotter-work/vms/debian14 || ln -sn /bkoscratch/debian14-w
   replaces the estimate.
 - Records go to `/bkoscratch/holttest1d/deb14a/debian14/`. Remove the
   `vms/debian14` link when done.
+
+## The run on g3 (2026-12-16): BackShot1 PASS
+
+The user asked for "BackShot1 on g3 for Debian 14" and confirmed the layout
+(ESP, plain /boot, LUKS2 XFS /, LUKS2 btrfs /home, LUKS2 ZFS tank, 4 GiB
+swap). g3's disk `TTSMA259LX00914` was confirmed on the machine (it held only
+the on-hold openmamba test install; the lock file naming that session was
+stale). Logs: Bigfoot `~/backotter-work/debian14-g3`; the run's record
+`~/backotter-work/backshot1-runs/TTSMA259LX00914/debian-20261216-020015`.
+
+- **Install:** `backshot1 --on g3 bootstrap bs-debian14 debian14-bootstrap.sh`
+  from g3's stick: `BKO-DEBIAN14-INSTALL-OK` (01:29). Kernel 7.3.8+deb14.
+- **First boot:** the root volume's passphrase typed once at the initramfs
+  prompt by the user; /home and tank opened by their key files.
+- **Adopt, twice:** family D, `sda3_crypt` unlocked by the drive; the second
+  left the initramfs alone; after a restart with nothing typed, preflight:
+  `UNLOCK=drive` (sda4_crypt and sda5_crypt own).
+- **Cycle:** `cycle --phase1 1 --erase-serial TTSMA259LX00914`: restore PASS,
+  verify `RESULT: PASS` (64,433 files: 6 missing, 9 added, 367 changed, 1 with
+  other xattrs, none unexpected); the drive's key opened sda3_crypt, the
+  firmware booted the restored ESP's entry, btrfs subvolumes and the swap as
+  the baseline's. bko-holt was built from this branch (sha256 `e31cd932fa1f…`),
+  rustic-bko `7098bc27ea65…`.
+
+Gate evidence: rehearsal PASS (cinqcent, third run); adversarial review
+(2d03f9a2 fixes); holt-warm 1814 tests; HoltTest1 deb14a, fsmeta 0 differences
+(368 from the boot stage) and the one judged diff, the key-file keyslot's
+argon2 cost on /home and tank (approved by the user 2026-12-15); BackShot1
+PASS on g3 as above. Row `lib-debian14-g3` in bs1-all/rows.json.

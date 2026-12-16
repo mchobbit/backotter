@@ -713,6 +713,17 @@ class LayerSettings(unittest.TestCase):
         self.assertIn("kb_dkms=/var/lib/dkms/bcachefs/$BCACHEFS_VERSION/$KVER/$KERNEL_MACHINE\n", text)
         self.assertNotIn("/x86_64\n", text)
 
+    def test_the_keyring_is_pinned_with_the_tools(self):
+        # bcachefs-tools Depends bcachefs-archive-keyring (= its version); with the tools
+        # pinned and the keyring not, apt takes the newest keyring and gives up
+        # (2026-12-16, keyring 1.40.2 beside 1.40.1).
+        with open(LAYER, encoding="utf-8") as f:
+            text = f.read()
+        tools = re.findall(r'"bcachefs-tools=([^"]*)"', text)
+        self.assertTrue(tools)
+        self.assertEqual(re.findall(r'"bcachefs-archive-keyring=([^"]*)"', text), tools)
+        self.assertEqual(set(tools), {"$BCACHEFS_DEB_VERSION"})
+
 
 # --- make-img.sh against a fake ISO ------------------------------------------------------------
 

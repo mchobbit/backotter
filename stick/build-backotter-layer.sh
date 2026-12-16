@@ -117,7 +117,15 @@ UPDATES=http://security.ubuntu.com/ubuntu/
 # fails the build until this is bumped (1.39.7 -> 1.40.1 on 2026-12-14, when
 # 1.39.7 was gone).  Since 1.40, bcachefs-tools also needs the repository's
 # bcachefs-archive-keyring of the same version (a keyring file, inert on the
-# image, which has no apt.bcachefs.org source), and no longer libsodium.
+# image, which has no apt.bcachefs.org source), and no longer libsodium.  The
+# keyring is pinned beside the tools: unpinned, apt takes the newest one and
+# can't satisfy the tools' "= VERSION" (2026-12-16, keyring 1.40.2 beside
+# 1.40.1).  Its postinst only repoints /etc/apt/sources.list.d/
+# apt.bcachefs.org.sources, which the build never has (its sources live under
+# /tmp), so it does nothing here.  The pin adds no new way to fail: the
+# keyring is built from the tools' own source package, so the repository
+# should drop a version's keyring only with its tools and DKMS source, and
+# then the build stops until this is bumped, as above.
 # apt.bcachefs.org builds for some Debian and Ubuntu releases, by codename,
 # and the Ubuntu release takes the one built against its libraries.  26.10
 # (stonking) has none of its own (checked 2026-12-14): Debian forky's is the
@@ -467,7 +475,8 @@ apt_opts=(-o "Dir::Etc::SourceList=/dev/null" -o "Dir::Etc::SourceParts=$apt_dir
 in_root apt-get "${apt_opts[@]}" -q --error-on=any update >/dev/null
 before=$(in_root dpkg-query -W -f '${Package}\n' | sort)
 in_root apt-get "${apt_opts[@]}" -y -q --no-install-recommends install \
-    "${PACKAGES[@]}" "${ARCHIVE_PACKAGES[@]}" "bcachefs-tools=$BCACHEFS_DEB_VERSION" >/dev/null
+    "${PACKAGES[@]}" "${ARCHIVE_PACKAGES[@]}" \
+    "bcachefs-tools=$BCACHEFS_DEB_VERSION" "bcachefs-archive-keyring=$BCACHEFS_DEB_VERSION" >/dev/null
 added=$(comm -13 <(echo "$before") <(in_root dpkg-query -W -f '${Package}\n' | sort))
 log "== Packages added (KB, name)"
 # shellcheck disable=SC2086  # one package name per word

@@ -62,6 +62,60 @@ pub fn opened_marker() -> String {
     format!("{RUN_DIR}/opened")
 }
 
+/// Written as a committed boot stage begins, which removes boot.done (a
+/// boot stage run again that fails leaves the earlier run's work half
+/// redone: it isn't done, and `--through` runs it again; audit rewrite-6).
+/// The boot stage unmounts the inactive boot environments and the tree
+/// ESPs first, so the mount row counts them done while unmounted once it
+/// began (`tree_unmounted`).  Removed where boot.done is.
+pub fn boot_started_marker() -> String {
+    format!("{RUN_DIR}/boot.started")
+}
+
+/// Written with `restore_mark_text` as a committed partition, assemble or
+/// format stage begins, and removed after its last command and its
+/// settle (and the partition stage's records), before its read-back: while
+/// it's there and this layout's on these targets, the stage stopped or
+/// failed part way in this session, and its row isn't done whatever the
+/// disks show.  What these stages do after the structure the rows read is
+/// there (the protective MBR's bytes, `zpool reguid`, tune2fs, the
+/// features' read-back, btrfs's subvolumes, default, properties and
+/// quotas, keystores) is seen by nothing else, so `--through` and Try
+/// again would skip it for good (audit exec-1, exec-3).  A partition stage
+/// that runs removes the other two.  A reboot clears them, as it does the
+/// other marks.
+pub fn unfinished_marker(s: Stage) -> String {
+    format!("{RUN_DIR}/{}.unfinished", s.name())
+}
+
+/// Whether STAGE's unfinished mark is this layout's on these targets.
+pub(crate) fn unfinished_here(
+    s: Stage,
+    layout: &Layout,
+    mapping: &target::Mapping,
+    sys: &Sys,
+) -> bool {
+    sys.read(&unfinished_marker(s))
+        .is_some_and(|t| t == restore_mark_text(layout, mapping))
+}
+
+/// Whether partition.unfinished is LAYOUT's and names source disk SRC on
+/// target TGT: this session's partition stage began on TGT for it (the
+/// erase gate let it through then) and didn't end.
+pub(crate) fn partition_unfinished_on(layout: &Layout, src: &str, tgt: &str, sys: &Sys) -> bool {
+    let head = format!(
+        "layout {} {}",
+        layout.hostname(),
+        layout.str_at(&["generated"]).unwrap_or("-")
+    );
+    let pair = format!("target {src} {tgt}");
+    sys.read(&unfinished_marker(Stage::Partition))
+        .is_some_and(|t| {
+            let mut l = t.lines();
+            l.next() == Some(head.as_str()) && l.any(|x| x == pair)
+        })
+}
+
 /// The copy's complete mark: see `restore_started_marker`.
 pub fn restore_done_marker() -> String {
     format!("{RUN_DIR}/restore.done")
@@ -359,6 +413,12 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
         // otherwise it's the source's own disk as found.
         if target::partition_counts_done(layout, d, t, opts, sys) {
             ok += 1;
+        } else if target::partition_done(d, t)
+            && partition_unfinished_on(layout, src, tgt, sys)
+        {
+            why.push(format!(
+                "/dev/{tgt}: this session's partition stage on it stopped or failed before its end"
+            ));
         } else if target::unrecorded(layout, d, t, opts, sys) {
             why.push(if d.table.is_some() {
                 format!("/dev/{tgt}: the source's table, but no record that load wrote it, and --erase wipes it")
@@ -438,6 +498,10 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
             st = State::Partly;
         }
     }
+    if st == State::Done && unfinished_here(Stage::Assemble, layout, &mapping, sys) {
+        st = State::Partly;
+        why = "this session's assemble stage stopped or failed before its end".into();
+    }
     out.push((Stage::Assemble, st, why));
 
     // format: each filesystem's UUID on its device, and the ZFS datasets.
@@ -482,10 +546,13 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
     } else {
         tally(total - bad.len(), total)
     };
+    let unfinished = st == State::Done && unfinished_here(Stage::Format, layout, &mapping, sys);
     out.push((
         Stage::Format,
-        st,
-        if bad.is_empty() {
+        if unfinished { State::Partly } else { st },
+        if unfinished {
+            "this session's format stage stopped or failed before its end".into()
+        } else if bad.is_empty() {
             String::new()
         } else {
             format!("not made yet: {}", bad.join(", "))
@@ -529,7 +596,7 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
         &unmounted_all,
         &opts.target,
         be_dir,
-        bes_apart || sys.exists(&boot_marker()),
+        bes_apart || sys.exists(&boot_marker()) || sys.exists(&boot_started_marker()),
     );
     let total = built
         .mount_points
@@ -758,9 +825,12 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
     let tables = mapping.pairs.iter().all(|(src, tgt)| {
         matches!((layout.disk(src), system.disk(tgt)), (Some(d), Some(t)) if target::partition_done(d, t))
     });
+    // (Not this session's own assemble stage, stopped or failed: what it
+    // made is open, not an earlier session's to open.)
     let openable = sys.privileged
         && tables
         && checked > 0
+        && !unfinished_here(Stage::Assemble, layout, &mapping, sys)
         && unsigned.is_empty()
         && out
             .iter()

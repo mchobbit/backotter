@@ -1464,6 +1464,7 @@ fn run_core(
         // A new tree needs its own boot stage.
         if s == Stage::Restore {
             let _ = std::fs::remove_file(sys.p(&status::boot_marker()));
+            let _ = std::fs::remove_file(sys.p(&status::boot_started_marker()));
             // Its restored key files are new too: boot's key steps run
             // again for them.
             let _ = std::fs::remove_file(sys.p(&status::keys_done_marker()));
@@ -1501,11 +1502,68 @@ fn run_core(
                 status::restore_done_marker(),
                 status::opened_marker(),
                 status::keys_done_marker(),
+                status::unfinished_marker(Stage::Assemble),
+                status::unfinished_marker(Stage::Format),
             ] {
                 let _ = std::fs::remove_file(sys.p(&m));
             }
             if opts.json {
                 let _ = std::fs::remove_file(sys.p(&status::boot_marker()));
+                let _ = std::fs::remove_file(sys.p(&status::boot_started_marker()));
+            }
+        }
+        // A partition, assemble or format stage under way isn't done until
+        // its end, whatever the disks show after a stop or a failure part
+        // way (audit exec-1, exec-3: status::unfinished_marker).  Run again
+        // over an earlier attempt of it that didn't end (AGAIN), format
+        // first takes off what that one left mounted in RUN_DIR.
+        let unfinishing = matches!(s, Stage::Partition | Stage::Assemble | Stage::Format);
+        let again = unfinishing
+            && sys.read(&status::unfinished_marker(s)).as_deref() == Some(mark.as_str());
+        if s == Stage::Format && again {
+            unmount_format_leftovers(layout, sys, &mut log);
+        }
+        if unfinishing {
+            if let Err(e) = write_mark(sys, &status::unfinished_marker(s), &mark) {
+                if opts.json {
+                    log_line(&mut log, &format!("FAILED: {e}"));
+                    ev.fail(
+                        jsonout::failed_event(
+                            Some(s.name()),
+                            None,
+                            FailureCode::WriteFailed,
+                            None,
+                            &FailFacts::default(),
+                            &e,
+                            log_at,
+                        ),
+                        t0,
+                    );
+                    return (EXIT_FAILED, out, format!("bko-holt load: {}: {e}\n", s.name()));
+                }
+            }
+        }
+        // A boot stage run again isn't done until its end either: the
+        // earlier run's mark goes (audit rewrite-6), and boot.started says
+        // it began, for the mount row (it unmounts the inactive boot
+        // environments and the tree ESPs first).
+        if s == Stage::Boot {
+            let _ = std::fs::remove_file(sys.p(&status::boot_marker()));
+            if let Err(e) = write_mark(sys, &status::boot_started_marker(), "") {
+                log_line(&mut log, &format!("FAILED: {e}"));
+                ev.fail(
+                    jsonout::failed_event(
+                        Some(s.name()),
+                        None,
+                        FailureCode::WriteFailed,
+                        None,
+                        &FailFacts::default(),
+                        &e,
+                        log_at,
+                    ),
+                    t0,
+                );
+                return (EXIT_FAILED, out, format!("bko-holt load: boot: {e}\n"));
             }
         }
         // Close's commands take the mounts down, and umount reports no
@@ -1674,6 +1732,25 @@ fn run_core(
                             erase.join(" ")
                         );
                     }
+                    // Format run again makes its filesystems anew (each
+                    // mkfs forces), but not a ZFS dataset the earlier
+                    // attempt made.
+                    if s == Stage::Format && again && !p.built.datasets.is_empty() {
+                        let erase: Vec<String> = disks
+                            .iter()
+                            .map(|d| {
+                                let path = p.system.disk(d).map_or_else(
+                                    || format!("/dev/{d}"),
+                                    super::target::TargetDisk::path,
+                                );
+                                format!("--erase {path}")
+                            })
+                            .collect();
+                        err += &format!(
+                            "bko-holt load: format: an earlier attempt of it stopped or failed part way; if this failed on what that one made (a ZFS dataset there already), start again: run --only partition with {}, which wipes it\n",
+                            erase.join(" ")
+                        );
+                    }
                     err += &format!("bko-holt load: the log is {RUN_DIR}/log/load.log\n");
                     let code = failure_code(c, s, &f, sys);
                     ev.fail(
@@ -1750,6 +1827,11 @@ fn run_core(
                 );
                 return (EXIT_FAILED, out, format!("bko-holt load: boot: {text}\n"));
             }
+        }
+        // Every command ran and is on the disks: the stage is no longer
+        // under way, and its read-back decides.
+        if unfinishing {
+            let _ = std::fs::remove_file(sys.p(&status::unfinished_marker(s)));
         }
         // Read the disks back: the stage must show as done.  The restore's
         // by the tree alone, as text mode reads it: under --json its row
@@ -2600,6 +2682,42 @@ fn settle_stage(
 /// host's `RUN_DIR`, or a test's tree).
 fn write_mark(sys: &Sys, path: &str, text: &str) -> Result<(), String> {
     write_file(&sys.p(path).to_string_lossy(), text, false)
+}
+
+/// Format run again over an earlier attempt of it that didn't end (audit
+/// exec-1): the btrfs top levels (`commands::btrfs_top`) and the keystore
+/// it mounts in `RUN_DIR` and unmounts at its end, which that attempt may
+/// have left mounted, come off first, the last mounted first: mkfs refuses
+/// a mounted device.  Only load's own mount points for this layout's
+/// filesystems; one that won't come off is left, and the mkfs over it says
+/// so.
+fn unmount_format_leftovers(layout: &Layout, sys: &Sys, log: &mut Option<std::fs::File>) {
+    let mut ours: Vec<String> = layout
+        .arr(&["storage", "btrfs"])
+        .iter()
+        .filter_map(|f| f.get("uuid").and_then(Value::as_str))
+        .map(super::commands::btrfs_top)
+        .collect();
+    ours.push(format!("{RUN_DIR}/keystore"));
+    let Some(info) = sys.read("/proc/self/mountinfo") else {
+        return;
+    };
+    let mut at: Vec<String> = crate::mounts::parse_mountinfo(&info)
+        .into_iter()
+        .map(|m| m.target)
+        .filter(|t| ours.contains(t))
+        .collect();
+    at.reverse();
+    for a in at {
+        let done = sys.run("umount", &[&a]).is_some();
+        log_line(
+            log,
+            &format!(
+                "{} {a}: an earlier attempt of the format stage left it mounted",
+                if done { "unmounted" } else { "FAILED to unmount" }
+            ),
+        );
+    }
 }
 
 /// The partition stage's record of each table it wrote (`target::table_record`),
@@ -6754,6 +6872,155 @@ mod tests {
                 "format failed inside the btrfs: {failing}; Start again: {out}{err}"
             );
             assert!(!mounted.get(), "{failing}: the top level is still mounted");
+        }
+    }
+
+    /// Audit exec-1 as the VM re-run found it: Tumbleweed's format stage
+    /// stopped just before `btrfs subvolume set-default`, its btrfs top
+    /// level still mounted in RUN_DIR.  Status shows format not done, the
+    /// same `--through format` runs it again, first taking off the top
+    /// level that attempt left mounted (mkfs.btrfs refuses a mounted
+    /// device), and ends done.  A format stage that ended is still skipped
+    /// as done: a legitimate rerun is as before.
+    #[test]
+    fn a_format_stage_run_again_takes_off_what_it_left_mounted() {
+        use crate::sys::FakeRunner;
+        let l = corpus_layout("tumbleweed");
+        let table = {
+            let mut s = vec![0u8; 512];
+            s[440..444].copy_from_slice(&0xbc00_0001u32.to_le_bytes());
+            for (slot, boot, kind, start, n) in [
+                (0, 0x80, 0x83, 2048, 2_097_152),
+                (1, 0, 0x82, 2_099_200, 4_194_304),
+                (2, 0, 0x83, 6_293_504, 27_260_928),
+            ] {
+                crate::parttable::build::mbr_entry(&mut s, slot, boot, kind, start, n);
+            }
+            s
+        };
+        let top = super::super::commands::btrfs_top("bc000000-0000-4000-8000-000000000004");
+        let (t, _) = blank_rescue("load-exec-format-again", 33_554_432);
+        let runner = FakeRunner::default();
+        let calls = runner.calls.clone();
+        let s = Sys::new(t.root(), Box::new(runner), true);
+        let fail = Cell::new(true);
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            let tool = c.argv.first().map(String::as_str);
+            let all = c.argv.join(" ");
+            if tool == Some("sfdisk") {
+                t.file("/dev/vdb", &table);
+                for (n, start, size) in [
+                    (1, 2048, 2_097_152),
+                    (2, 2_099_200, 4_194_304),
+                    (3, 6_293_504, 27_260_928),
+                ] {
+                    let devno = format!("253:{}", 16 + n);
+                    t.partition("vdb", &format!("vdb{n}"), &devno, n, start, size, &[]);
+                }
+            }
+            mkfs_leaves(&t, &l, c);
+            if tool == Some("mount") && all.contains(&top) {
+                t.file(
+                    "/proc/self/mountinfo",
+                    format!("40 35 0:45 / {top} rw - btrfs /dev/vdb3 rw,subvolid=5\n"),
+                );
+            } else if all == format!("umount {top}") {
+                t.file("/proc/self/mountinfo", "");
+            }
+            if fail.get() && all.starts_with("btrfs subvolume set-default ") {
+                return Err("stopped".to_string());
+            }
+            Ok(Vec::new())
+        };
+        let a = opts_of(&["--map", "vda=vdb", "--through", "format", "--commit"]);
+        let stages = [Stage::Partition, Stage::Assemble, Stage::Format];
+        let format_row = || {
+            status::rows(&l, &opts_of(&["--map", "vda=vdb"]), &s)
+                .0
+                .into_iter()
+                .find(|r| r.0 == Stage::Format)
+                .map(|r| (r.1, r.2))
+                .unwrap()
+        };
+        let (code, out, err) = run_with(&l, &a, &s, &stages, &step);
+        assert_eq!(code, EXIT_FAILED, "{out}{err}");
+        let (st, why) = format_row();
+        assert_eq!(st, State::Partly, "{why}");
+        assert!(why.contains("stopped or failed"), "{why}");
+        assert!(t.p(&status::unfinished_marker(Stage::Format)).exists());
+        // The same command again: format runs, after the umount.
+        fail.set(false);
+        let (code, out, err) = run_with(&l, &a, &s, &stages, &step);
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert!(heads(&out).contains(&"# ---- format ----".to_string()), "{out}");
+        assert!(
+            calls.borrow().iter().any(|c| *c == format!("umount {top}")),
+            "{:?}",
+            calls.borrow()
+        );
+        assert!(!t.p(&status::unfinished_marker(Stage::Format)).exists());
+        assert_eq!(format_row().0, State::Done);
+        // Control: once it ended, it's done, and skipped.
+        let n = calls.borrow().len();
+        let (code, out, err) = run_with(&l, &a, &s, &stages, &step);
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert!(
+            heads(&out).contains(&"# ---- format: done already".to_string()),
+            "{out}"
+        );
+        assert!(
+            !calls.borrow()[n..].iter().any(|c| c.starts_with("umount ")),
+            "{:?}",
+            calls.borrow()
+        );
+    }
+
+    /// Audit exec-3, partition half, without --erase (the target was
+    /// blank): the stage stopped between sfdisk and the protective MBR's
+    /// active flag runs again on the same command, in text mode and under
+    /// --json, and isn't refused for the table its own first attempt
+    /// wrote (the erase gate let that one through).  The same command once
+    /// it ended skips it, as before.
+    #[test]
+    fn a_partition_stage_run_again_needs_no_erase_for_its_own_table() {
+        let l = corpus_layout("rocky10-lvm");
+        for json in [false, true] {
+            let (t, s) = blank_rescue("load-exec-pmbr-again", 33_554_432);
+            let mut a = vec!["--map", "vda=vdb", "--through", "partition", "--commit"];
+            if json {
+                a.push("--json");
+            }
+            let a = opts_of(&a);
+            let fail = Cell::new(true);
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                if c.argv.first().is_some_and(|p| p == "sfdisk") {
+                    t.file("/dev/vdb", written_gpt(&l, "vda"));
+                }
+                if c.argv.join(" ").contains("seek=446") {
+                    if fail.get() {
+                        return Err("stopped".to_string());
+                    }
+                    let mut disk = std::fs::read(t.p("/dev/vdb")).unwrap();
+                    disk[446] = 0x80;
+                    t.file("/dev/vdb", disk);
+                }
+                Ok(Vec::new())
+            };
+            let (code, out, err) = run_with(&l, &a, &s, &[Stage::Partition], &step);
+            assert_eq!(code, EXIT_FAILED, "{json}: {out}{err}");
+            fail.set(false);
+            let (code, out, err) = run_with(&l, &a, &s, &[Stage::Partition], &step);
+            assert_eq!(code, EXIT_OK, "{json}: {out}{err}");
+            assert_eq!(std::fs::read(t.p("/dev/vdb")).unwrap()[446], 0x80, "{json}");
+            assert!(!t.p(&status::unfinished_marker(Stage::Partition)).exists());
+            let (code, out, err) = run_with(&l, &a, &s, &[Stage::Partition], &step);
+            assert_eq!(code, EXIT_OK, "{json}: {out}{err}");
+            if !json {
+                assert!(
+                    heads(&out).contains(&"# ---- partition: done already".to_string()),
+                    "{out}"
+                );
+            }
         }
     }
 

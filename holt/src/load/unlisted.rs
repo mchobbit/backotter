@@ -1,0 +1,489 @@
+//! Filesystems the source had mounted where no fstab line mounts them: a
+//! mount by hand, a systemd .mount unit, udisks.  The backup follows the
+//! running mounts (`crate::report::sources`), so it holds their files at
+//! their mount points; when load makes the filesystem again (formats its
+//! device), the mount stage mounts it there too, so that the restore puts
+//! the files back on it and not into the directory of the filesystem below.
+//! The restored fstab is the source's, untouched: it didn't list them, so
+//! the restored one doesn't either.  The restore writes into every mount,
+//! so a mount the source had read-only is mounted read-write here.
+//!
+//! Found on the A100 (2026-12-15, `BackShot1` of KDE neon 24.04): Debian's
+//! ext4 on nvme0n1p3, mounted read-only at /mnt/debian by hand, its GRUB
+//! first in `BootOrder`: load made it again empty and restored its files
+//! into the root's /mnt/debian, and the restored machine stopped at
+//! `grub>`.
+//!
+//! Left as before: a mount whose device load doesn't format (the backup
+//! drive and other disks the dump doesn't have, a network or memory
+//! filesystem, a raw volume or partition, an ESP the partition stage
+//! writes byte for byte); ZFS datasets (mounted by name, `zfs mount` and
+//! `legacy_mounts`); the systems whose own module builds the tree
+//! (`fstab_tree`).  Where load makes the filesystem but can't put its
+//! files back on it (only a directory of it was mounted, a bind mount
+//! whose filesystem wasn't mounted whole; no btrfs subvolume known), the
+//! plan says so in a note.
+//!
+//! A filesystem mounted whole at two paths is restored at the first only
+//! (an fstab one before any other, else the first by path): the second's
+//! contents are left out of the restore, as the btrfs aliases' are, and
+//! the restored system mounts it again where it wants it.  A btrfs
+//! subvolume reached at its own path through a mounted parent subvolume
+//! (`MicroOS`'s /etc) needs no mount of its own; one that isn't is added
+//! to the filesystem's shared-snapshot plan (`btrfs_plans`) as one of its
+//! mounts, so that format makes it and the aliases it shows are left out.
+
+use super::commands::{Builder, Cmd, safe_target_subpath};
+use super::shared::{self, glob_literal, under_dir};
+use crate::json::Value;
+
+fn s(v: &Value, k: &str) -> Option<String> {
+    v.get(k).and_then(Value::as_str).map(str::to_string)
+}
+
+/// PATH without a trailing slash, `/` kept.
+fn trim(p: &str) -> String {
+    if p.len() > 1 {
+        p.trim_end_matches('/').to_string()
+    } else {
+        p.to_string()
+    }
+}
+
+/// A backup source the running system had mounted where no fstab line
+/// mounts anything.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Unlisted {
+    /// Where the backup holds it (the backup source's `path`).
+    pub path: String,
+    /// Where the running system had it.
+    pub from: String,
+    /// The dump's device.
+    pub device: String,
+    pub fstype: String,
+    /// A btrfs mount's subvolume, from the top level without a leading
+    /// slash (`""` the top level).
+    pub subvol: Option<String>,
+    /// The mount's root (mountinfo's FSROOT): `/` for a whole filesystem.
+    pub root: String,
+    /// The mount's options and its superblock's, comma-joined.
+    pub options: String,
+}
+
+impl Unlisted {
+    /// Whether the mount showed the whole filesystem (a btrfs: the whole
+    /// subvolume), not only a directory of it.
+    fn whole(&self) -> bool {
+        let r = self.root.trim_matches('/');
+        match (&self.fstype[..], &self.subvol) {
+            ("btrfs", Some(sv)) => r == sv.trim_matches('/'),
+            ("btrfs", None) => true,
+            _ => r.is_empty(),
+        }
+    }
+
+    fn read_only(&self) -> bool {
+        self.options.split(',').any(|o| o == "ro")
+    }
+
+    /// The filesystem it is, for telling a second mount of it: the device
+    /// and, on btrfs, the subvolume.
+    fn identity(&self) -> (String, String) {
+        (self.device.clone(), self.subvol.clone().unwrap_or_default())
+    }
+}
+
+/// Where the btrfs subvolume SV shows through the mounts MS (target,
+/// subvolume): below the deepest mount of a subvolume it is nested in.
+fn shown_at(ms: &[shared::Mount], sv: &str) -> Vec<String> {
+    let under = |inner: &str, outer: &str| {
+        outer.is_empty() || inner == outer || inner.starts_with(&format!("{outer}/"))
+    };
+    ms.iter()
+        .filter(|m| m.subvol != sv && under(sv, &m.subvol))
+        .map(|m| {
+            let rest = if m.subvol.is_empty() {
+                sv
+            } else {
+                sv[m.subvol.len()..].trim_start_matches('/')
+            };
+            if m.target == "/" {
+                format!("/{rest}")
+            } else {
+                format!("{}/{rest}", m.target)
+            }
+        })
+        .collect()
+}
+
+/// What becomes of a btrfs `Unlisted` (`btrfs_plans` decides, the mount
+/// stage acts).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum BtrfsWay {
+    /// Mounted at its path: one of the plan's mounts.
+    Mount(String),
+    /// Reached at its path through a mounted parent subvolume.
+    Through,
+    /// The subvolume is mounted already, at this path.
+    Twice(String),
+}
+
+impl Builder<'_> {
+    /// Whether this layout's tree is fstab's: a Linux system whose own
+    /// module doesn't build it (KDE Linux, GNOME OS, `SteamOS`, Ubuntu
+    /// Core, Tiny Hat, Puppy, `EasyOS`).
+    fn fstab_tree(&self) -> bool {
+        let v = &self.layout.v;
+        self.fam.is_none()
+            && super::kdelinux::of(v).is_none()
+            && super::gnomeos::of(v).is_none()
+            && super::steamos::of(v).is_none()
+            && super::snapcore::of(v).is_none()
+            && super::tinyhat::of(v).is_none()
+            && super::puppy::of(v).is_none()
+            && super::easyos::of(v).is_none()
+    }
+
+    /// The backup sources the running system had mounted at a path no
+    /// fstab line names, on a device the dump has, but `/`, ZFS datasets
+    /// and raw images: by path, parents first.
+    pub(crate) fn unlisted_sources(&self) -> Vec<Unlisted> {
+        if !self.fstab_tree() {
+            return Vec::new();
+        }
+        let fstab_files: Vec<String> = self
+            .layout
+            .arr(&["storage", "fstab"])
+            .iter()
+            .filter_map(|e| s(e, "file"))
+            .filter(|f| f.starts_with('/'))
+            .map(|f| trim(&f))
+            .collect();
+        let mounts = self.layout.arr(&["storage", "mounts"]);
+        let mut out: Vec<Unlisted> = Vec::new();
+        for b in self.layout.arr(&["storage", "backup_sources"]) {
+            let (Some(path), Some(from), Some(device), Some(fstype)) =
+                (s(b, "path"), s(b, "from"), s(b, "device"), s(b, "fstype"))
+            else {
+                continue;
+            };
+            let path = trim(&path);
+            if path == "/"
+                || !path.starts_with('/')
+                || matches!(fstype.as_str(), "zfs" | "raw")
+                || fstab_files.contains(&path)
+                || out.iter().any(|u| u.path == path)
+            {
+                continue;
+            }
+            // The mount on top there, as the dump's mounts list it.
+            let m = mounts
+                .iter()
+                .filter(|m| m.get("alias_of").is_none())
+                .rfind(|m| s(m, "target").is_some_and(|t| trim(&t) == trim(&from)));
+            let root = m.and_then(|m| s(m, "root")).unwrap_or_else(|| "/".into());
+            let options = m
+                .map(|m| {
+                    format!(
+                        "{},{}",
+                        s(m, "options").unwrap_or_default(),
+                        s(m, "super_options").unwrap_or_default()
+                    )
+                })
+                .unwrap_or_default();
+            let subvol = (fstype == "btrfs")
+                .then(|| s(b, "subvol"))
+                .flatten()
+                .map(|v| v.trim_matches('/').to_string());
+            out.push(Unlisted {
+                path,
+                from,
+                device,
+                fstype,
+                subvol,
+                root,
+                options,
+            });
+        }
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        out
+    }
+
+    /// The btrfs filesystem on DEVS (its devices), with the subvolumes
+    /// SUBS (their paths) and the plan's mounts MS (fstab's): each
+    /// `Unlisted` of it, and what becomes of it; MS gets those mounted.
+    /// One whose subvolume isn't among SUBS (nor the top level) isn't
+    /// made by format: none.  Called by `btrfs_plans`, which keeps the
+    /// ways for the mount stage.
+    pub(crate) fn unlisted_btrfs(
+        &self,
+        devs: &[String],
+        subs: &[String],
+        ms: &mut Vec<shared::Mount>,
+    ) -> Vec<(String, BtrfsWay)> {
+        let mut out = Vec::new();
+        for u in self.unlisted_sources() {
+            if u.fstype != "btrfs" || !devs.contains(&u.device) || !u.whole() {
+                continue;
+            }
+            let Some(sv) = u.subvol.clone() else {
+                continue;
+            };
+            if !sv.is_empty() && !subs.contains(&sv) {
+                continue;
+            }
+            if ms.iter().any(|m| m.target == u.path) {
+                continue;
+            }
+            if shown_at(ms, &sv).contains(&u.path) {
+                out.push((u.path.clone(), BtrfsWay::Through));
+            } else if let Some(m) = ms.iter().find(|m| m.subvol == sv) {
+                out.push((u.path.clone(), BtrfsWay::Twice(m.target.clone())));
+            } else {
+                ms.push(shared::Mount {
+                    target: u.path.clone(),
+                    subvol: sv.clone(),
+                });
+                out.push((u.path.clone(), BtrfsWay::Mount(sv)));
+            }
+        }
+        out
+    }
+
+    /// The mount stage's mounts of the `Unlisted` load makes again, at
+    /// their paths; HAVE are the paths something mounts already.  The
+    /// paths of a filesystem's second mount go to `unlisted_globs`, left
+    /// out of the restore.
+    pub(crate) fn unlisted_mounts(&mut self, have: &[String]) -> Vec<(String, Cmd)> {
+        let t = self.opts.target.clone();
+        let have: Vec<String> = have.iter().map(|p| trim(p)).collect();
+        let all = self.unlisted_sources();
+        let mut mounted = self.mounted_identities(&have);
+        let mut out: Vec<(String, Cmd)> = Vec::new();
+        for u in &all {
+            if have.contains(&u.path) {
+                continue;
+            }
+            let Some((dev, ty)) = self.unlisted_made(u) else {
+                continue;
+            };
+            let what = format!("the {} on {}", u.fstype, u.device);
+            let empty = |why: &str| {
+                format!(
+                    "{what}, mounted at {} when backed up, is made again empty: {why}; what the backup has under {} goes into the filesystem below it",
+                    u.from, u.path
+                )
+            };
+            if !safe_target_subpath(&u.path) {
+                self.notes
+                    .push(empty("its path isn't a safe one under the target"));
+                continue;
+            }
+            if !u.whole() {
+                self.notes.push(empty(&format!(
+                    "only its directory {} was mounted there (a bind mount, its filesystem not mounted whole), and load mounts whole filesystems",
+                    u.root
+                )));
+                continue;
+            }
+            let way = if u.fstype == "btrfs" {
+                let way = self
+                    .unlisted_btrfs_ways
+                    .iter()
+                    .find(|(p, _)| *p == u.path)
+                    .map(|(_, w)| w.clone());
+                match (way, &u.subvol) {
+                    (Some(BtrfsWay::Through), _) => continue,
+                    (None, None) => {
+                        self.notes
+                            .push(empty("the dump doesn't say which btrfs subvolume it was"));
+                        continue;
+                    }
+                    (None, Some(sv)) => {
+                        self.notes.push(empty(&format!(
+                            "its subvolume {} isn't one the dump lists for the filesystem",
+                            if sv.is_empty() { "(the top level)" } else { sv }
+                        )));
+                        continue;
+                    }
+                    (w, _) => w,
+                }
+            } else {
+                None
+            };
+            // A second mount of a filesystem mounted already.
+            let first = match &way {
+                Some(BtrfsWay::Twice(at)) => Some(at.clone()),
+                _ => mounted
+                    .iter()
+                    .find(|(id, _)| *id == u.identity())
+                    .map(|(_, p)| p.clone()),
+            };
+            if let Some(first) = first {
+                self.unlisted_twice(u, &what, &first, &all, &have);
+                continue;
+            }
+            let opts = self.unlisted_options(u, &ty);
+            let ro = if u.read_only() {
+                ", read-write here (the source had it read-only)"
+            } else {
+                ""
+            };
+            self.notes.push(format!(
+                "{what} was mounted at {} when backed up, though fstab has no line for it: mounted there for the restore{ro}, so that its files go back on it; the restored fstab doesn't list it, as the source's didn't",
+                u.path
+            ));
+            out.push((
+                u.path.clone(),
+                Cmd::new(&[
+                    "mount",
+                    "-t",
+                    &ty,
+                    "-o",
+                    &opts,
+                    &dev,
+                    &format!("{t}{}", u.path),
+                ])
+                .why(format!(
+                    "{}: mounted at {} when backed up, by no fstab line",
+                    u.device, u.from
+                )),
+            ));
+            mounted.push((u.identity(), u.path.clone()));
+        }
+        out
+    }
+
+    /// The filesystems the plan mounts already at HAVE, by the backup
+    /// sources at those paths: (`Unlisted::identity`'s, path).
+    fn mounted_identities(&self, have: &[String]) -> Vec<((String, String), String)> {
+        self.layout
+            .arr(&["storage", "backup_sources"])
+            .iter()
+            .filter(|b| b.get("from").is_some_and(|f| !f.is_null()))
+            .filter_map(|b| {
+                let path = trim(&s(b, "path")?);
+                let dev = s(b, "device")?;
+                let sv = (s(b, "fstype").as_deref() == Some("btrfs"))
+                    .then(|| s(b, "subvol"))
+                    .flatten()
+                    .map(|v| v.trim_matches('/').to_string())
+                    .unwrap_or_default();
+                have.contains(&path).then_some(((dev, sv), path))
+            })
+            .collect()
+    }
+
+    /// U's device here and the type the format stage makes on it, when
+    /// it makes a filesystem there (not a raw image, not an unrecognised
+    /// device `--accept-empty` lets through, not swap).
+    fn unlisted_made(&self, u: &Unlisted) -> Option<(String, String)> {
+        if self.unmade.contains(&u.device)
+            || self.is_raw_volume(&u.device)
+            || self.is_raw_partition(&u.device)
+        {
+            return None;
+        }
+        let dev = self.names.dev(&u.device)?;
+        let ty = self
+            .filesystems
+            .iter()
+            .find(|(d, ty, _)| *d == dev && ty != "swap")
+            .map(|(_, ty, _)| ty.clone())?;
+        Some((dev, ty))
+    }
+
+    /// U, WHAT the filesystem it is, mounted at FIRST already: left out of
+    /// the restore at its own path, unless something of ALL or HAVE is
+    /// mounted below it (restored through it, so it can't be).
+    fn unlisted_twice(
+        &mut self,
+        u: &Unlisted,
+        what: &str,
+        first: &str,
+        all: &[Unlisted],
+        have: &[String],
+    ) {
+        if let Some(below) = all
+            .iter()
+            .map(|o| &o.path)
+            .chain(have.iter())
+            .find(|p| **p != u.path && under_dir(p, &u.path))
+        {
+            self.notes.push(format!(
+                "{what} was mounted at {first} and at {} when backed up: restored at {first}, and its files at {} go into the filesystem below it as well, since {below} is mounted below it",
+                u.path, u.path
+            ));
+        } else {
+            self.notes.push(format!(
+                "{what} was mounted at {first} and at {} when backed up: its files are restored at {first} only, {} left an empty directory (the restored system mounts it again where it wants it)",
+                u.path, u.path
+            ));
+            self.unlisted_globs
+                .push(format!("!{}/**", glob_literal(&u.path)));
+        }
+    }
+
+    /// The options of the mount stage's mount of U, made as TY: what
+    /// decides how the files the restore writes are stored, from the
+    /// source's mount when it was of TY: a btrfs's subvolume and
+    /// compression (else `compress-force=zstd` where `btrfs_forces_zstd`
+    /// says so), a FAT's short names and character sets (`fat_time` adds
+    /// its time zone).  Never `ro`.
+    fn unlisted_options(&self, u: &Unlisted, ty: &str) -> String {
+        let same = u.fstype == ty;
+        let src: Vec<&str> = if same {
+            u.options.split(',').filter(|o| !o.is_empty()).collect()
+        } else {
+            Vec::new()
+        };
+        let mut o: Vec<String> = Vec::new();
+        match ty {
+            "btrfs" => {
+                match u.subvol.as_deref() {
+                    Some("") => o.push("subvolid=5".into()),
+                    Some(sv) => o.push(format!("subvol=/{sv}")),
+                    None => {}
+                }
+                let c: Vec<String> = src
+                    .iter()
+                    .filter(|x| {
+                        **x == "compress"
+                            || x.starts_with("compress=")
+                            || x.starts_with("compress-force")
+                    })
+                    .map(|x| (*x).to_string())
+                    .collect();
+                if let Some(c) = c.into_iter().next() {
+                    o.push(c);
+                } else if self
+                    .btrfs_fs_on(&u.device)
+                    .is_some_and(|fs| self.btrfs_forces_zstd(&fs))
+                {
+                    o.push("compress-force=zstd".into());
+                }
+            }
+            "vfat" | "msdos" => {
+                for x in &src {
+                    let keep = x.starts_with("shortname=")
+                        || x.starts_with("iocharset=")
+                        || x.starts_with("codepage=")
+                        || *x == "utf8"
+                        || x.starts_with("utf8=");
+                    if keep && !o.iter().any(|y| y == x) {
+                        o.push((*x).to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+        if o.is_empty() {
+            "defaults".into()
+        } else {
+            o.join(",")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

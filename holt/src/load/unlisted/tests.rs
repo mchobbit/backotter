@@ -1,0 +1,558 @@
+use crate::json::{Value, parse};
+use crate::load::Stage;
+use crate::load::commands::{Built, Cmd, build};
+use crate::load::layout::{Layout, sample};
+use crate::load::target::Mapping;
+
+/// The A100's KDE neon 24.04 (`BackShot1` run neon-24.04-20261215-203231),
+/// its dump trimmed: nvme0n1p1 the ESP at /boot/efi and p2 the ext4 / (both
+/// in fstab), p3 Debian's ext4 (`debian_root`) mounted read-only at
+/// /mnt/debian by hand, and the backup drive's sda4 at /mnt/bs1-backup (no
+/// disk of the dump: device null, no backup source).
+fn neon() -> Value {
+    parse(include_str!(
+        "../../../tests/fixtures/neon-a100-nonfstab.json"
+    ))
+    .unwrap()
+}
+
+fn plan_of(v: &Value, pairs: &[(&str, &str)], extra: &[&str]) -> Built {
+    let l = Layout::from_json(v.clone()).unwrap();
+    let mut a = vec!["l.json".to_string(), "--repo".into(), "/r".into()];
+    a.extend(extra.iter().map(ToString::to_string));
+    let crate::load::Parsed::Run(o) = crate::load::parse_args(&a).unwrap() else {
+        unreachable!()
+    };
+    let m = Mapping {
+        pairs: pairs
+            .iter()
+            .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+            .collect(),
+        ..Mapping::default()
+    };
+    build(&l, &o, &m)
+}
+
+fn neon_plan(v: &Value) -> Built {
+    plan_of(v, &[("nvme0n1", "nvme0n1")], &[])
+}
+
+fn text(cmds: &[Cmd]) -> String {
+    cmds.iter().map(Cmd::shell).collect()
+}
+
+/// The mount stage's mount commands, as lines.
+fn mounts(b: &Built) -> Vec<String> {
+    text(b.stage(Stage::Mount))
+        .lines()
+        .filter(|l| l.starts_with("mount ") || l.starts_with("zfs mount"))
+        .map(str::to_string)
+        .collect()
+}
+
+fn arr<'a>(v: &'a mut Value, path: &[&str]) -> &'a mut Vec<Value> {
+    v.at_mut(path).unwrap().as_array_mut().unwrap()
+}
+
+fn add(v: &mut Value, path: &[&str], json: &str) {
+    arr(v, path).push(parse(json).unwrap());
+}
+
+fn sort_sources(v: &mut Value) {
+    arr(v, &["storage", "backup_sources"]).sort_by(|a, b| {
+        a.get_str("path")
+            .unwrap_or("")
+            .cmp(b.get_str("path").unwrap_or(""))
+    });
+}
+
+/// A mount of the dump's mounts and its backup source: DEV's FSTYPE at AT,
+/// its mount root ROOT, OPTS its options.
+fn mounted(v: &mut Value, at: &str, dev: &str, fstype: &str, root: &str, opts: &str) {
+    add(
+        v,
+        &["storage", "mounts"],
+        &format!(
+            r#"{{"target": "{at}", "source": "/dev/{dev}", "fstype": "{fstype}", "device": "{dev}", "root": "{root}", "options": "{opts}", "super_options": "{opts}"}}"#
+        ),
+    );
+    add(
+        v,
+        &["storage", "backup_sources"],
+        &format!(
+            r#"{{"path": "{at}", "from": "{at}", "device": "{dev}", "fstype": "{fstype}", "source": "/dev/{dev}", "subvol": null}}"#
+        ),
+    );
+    sort_sources(v);
+}
+
+/// neon's p3 split: p3 at its sectors' first half, a new ext4 p4 (UUID
+/// ...5572) at the second.
+fn with_p4(v: &mut Value) {
+    let parts = arr(v, &["storage", "disks", "0", "partitions"]);
+    let mut p4 = parts[2].clone();
+    let half = parts[2].get_u64("sectors").unwrap() / 2;
+    let start = parts[2].get_u64("start_lba").unwrap() + half;
+    parts[2].put("sectors", half);
+    p4.put("name", "nvme0n1p4");
+    p4.put("number", 4u64);
+    p4.put("start_lba", start);
+    p4.put("sectors", half);
+    p4.put("uuid", "7c963e60-0000-4000-8000-000000000004");
+    let c = p4.get_mut("content").unwrap();
+    c.put("uuid", "7c963e60-a9e9-4688-9250-23110ccd5572");
+    c.put("label", "data");
+    parts.push(p4);
+}
+
+/// The bug as the A100 met it: the plan formats p3 and now mounts it at
+/// /mnt/debian (read-write, after / and beside /boot/efi), so the restore
+/// puts Debian's files back on it; the backup drive is left alone, the
+/// fstab-driven mounts are as they were, and nothing else in the plan
+/// names /mnt/debian.
+#[test]
+fn neon_mounts_debians_root_where_it_was() {
+    let b = neon_plan(&neon());
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let format = text(b.stage(Stage::Format));
+    assert!(
+        format.contains("-U 7c963e60-a9e9-4688-9250-23110ccd5571 -L debian_root"),
+        "{format}"
+    );
+    assert_eq!(
+        mounts(&b),
+        [
+            "mount -t ext4 -o defaults /dev/nvme0n1p2 /mnt/bko-target",
+            "mount -t vfat -o tz=UTC /dev/nvme0n1p1 /mnt/bko-target/boot/efi",
+            "mount -t ext4 -o defaults /dev/nvme0n1p3 /mnt/bko-target/mnt/debian",
+        ]
+    );
+    let m = text(b.stage(Stage::Mount));
+    assert!(
+        m.contains(
+            "# nvme0n1p3: mounted at /mnt/debian when backed up, by no fstab line\nmount -t ext4"
+        ),
+        "{m}"
+    );
+    assert!(m.contains("mkdir -p /mnt/bko-target/mnt/debian\n"), "{m}");
+    assert!(!m.contains("bs1-backup"), "{m}");
+    assert!(
+        b.notes.iter().any(|n| n
+            == "the ext4 on nvme0n1p3 was mounted at /mnt/debian when backed up, though fstab has no line for it: mounted there for the restore, read-write here (the source had it read-only), so that its files go back on it; the restored fstab doesn't list it, as the source's didn't"),
+        "{:?}",
+        b.notes
+    );
+    assert!(
+        b.mount_points
+            .contains(&"/mnt/bko-target/mnt/debian".to_string())
+    );
+    // Nothing outside the mount stage names it (no fstab line is written;
+    // the close stage's recursive umount takes it off) but the boot
+    // stage's SELinux labels of the mount points, its directory on / with
+    // them.
+    for st in [Stage::Restore, Stage::Close] {
+        assert!(!text(b.stage(st)).contains("mnt/debian"), "{st:?}");
+    }
+    let boot: Vec<String> = text(b.stage(Stage::Boot))
+        .lines()
+        .filter(|l| l.contains("mnt/debian"))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(boot.len(), 1, "{boot:?}");
+    assert!(
+        boot[0].contains(r#"setfiles -r "$r" "$f" "$r"/boot/efi "$r"/mnt/debian;"#),
+        "{boot:?}"
+    );
+    assert!(text(b.stage(Stage::Close)).contains("umount --recursive /mnt/bko-target\n"));
+    // The restore leaves nothing more out.
+    assert!(!text(b.stage(Stage::Restore)).contains("restore.globs"));
+}
+
+/// Without the mount the plan is the old one, word for word, but for the
+/// mount and its note: the fix changes nothing else.  A device load
+/// doesn't make (the backup drive, a disk the mapping leaves out) is left
+/// as before, unsaid.
+#[test]
+fn neon_without_the_mount_is_the_old_plan() {
+    let mut v = neon();
+    let mut old = v.clone();
+    arr(&mut old, &["storage", "backup_sources"])
+        .retain(|b| b.get_str("path") != Some("/mnt/debian"));
+    let (b, o) = (neon_plan(&v), neon_plan(&old));
+    for st in [
+        Stage::Partition,
+        Stage::Assemble,
+        Stage::Format,
+        Stage::Restore,
+        Stage::Close,
+    ] {
+        assert_eq!(text(b.stage(st)), text(o.stage(st)), "{st:?}");
+    }
+    // The boot stage labels one mount point more.
+    assert_eq!(
+        text(b.stage(Stage::Boot)).replace(r#" "$r"/mnt/debian;"#, ";"),
+        text(o.stage(Stage::Boot))
+    );
+    let m = text(b.stage(Stage::Mount));
+    let dropped: String = m
+        .lines()
+        .filter(|l| !l.contains("mnt/debian"))
+        .flat_map(|l| [l, "\n"])
+        .collect();
+    assert_eq!(dropped, text(o.stage(Stage::Mount)));
+    assert_eq!(b.notes.len(), o.notes.len() + 1);
+    // The backup drive, in a dump made without --only-disk: its device
+    // isn't in the dump.
+    mounted(
+        &mut v,
+        "/mnt/bs1-backup",
+        "sda4",
+        "ext4",
+        "/",
+        "rw,relatime",
+    );
+    arr(&mut v, &["storage", "backup_sources"])
+        .iter_mut()
+        .filter(|b| b.get_str("path") == Some("/mnt/bs1-backup"))
+        .for_each(|b| b.put("device", Value::Null));
+    let c = neon_plan(&v);
+    assert_eq!(mounts(&c), mounts(&b));
+    assert_eq!(c.notes, b.notes);
+    // A device the mapping doesn't restore.
+    let mut v = neon();
+    mounted(&mut v, "/media/usb", "sdz1", "vfat", "/", "rw");
+    let c = neon_plan(&v);
+    assert_eq!(mounts(&c), mounts(&b));
+    assert_eq!(c.notes, b.notes);
+}
+
+/// The source mount's options never reach the mount stage's (`ro`
+/// least of all: the restore writes into it).  A read-write one's note
+/// doesn't speak of it.
+#[test]
+fn read_write_whatever_the_source_had() {
+    let mut v = neon();
+    for m in arr(&mut v, &["storage", "mounts"]) {
+        if m.get_str("target") == Some("/mnt/debian") {
+            m.put("options", "rw,noatime,nodev");
+            m.put("super_options", "rw,errors=remount-ro");
+        }
+    }
+    let b = neon_plan(&v);
+    assert!(mounts(&b).contains(
+        &"mount -t ext4 -o defaults /dev/nvme0n1p3 /mnt/bko-target/mnt/debian".to_string()
+    ));
+    assert!(
+        b.notes
+            .iter()
+            .any(|n| n.contains("mounted there for the restore, so that its files go back on it")),
+        "{:?}",
+        b.notes
+    );
+}
+
+/// Only a directory of the filesystem mounted there (a bind mount whose
+/// filesystem the source didn't mount whole): not mounted, said.
+#[test]
+fn a_bind_mount_of_a_directory_is_said() {
+    let mut v = neon();
+    for m in arr(&mut v, &["storage", "mounts"]) {
+        if m.get_str("target") == Some("/mnt/debian") {
+            m.put("root", "/boot");
+        }
+    }
+    let b = neon_plan(&v);
+    assert_eq!(mounts(&b).len(), 2, "{:?}", mounts(&b));
+    assert!(
+        b.notes.iter().any(|n| n
+            == "the ext4 on nvme0n1p3, mounted at /mnt/debian when backed up, is made again empty: only its directory /boot was mounted there (a bind mount, its filesystem not mounted whole), and load mounts whole filesystems; what the backup has under /mnt/debian goes into the filesystem below it"),
+        "{:?}",
+        b.notes
+    );
+}
+
+/// Mounts nested either way: fstab's under a mount by hand, mounts by
+/// hand under fstab's and under each other; each made after its parent.
+#[test]
+fn nested_either_way() {
+    let mut v = neon();
+    with_p4(&mut v);
+    add(
+        &mut v,
+        &["storage", "fstab"],
+        r#"{"spec": "UUID=7c963e60-a9e9-4688-9250-23110ccd5572", "file": "/mnt/debian/data", "type": "ext4", "options": "defaults,nofail", "freq": 0, "passno": 2, "resolves_to": "nvme0n1p4"}"#,
+    );
+    mounted(
+        &mut v,
+        "/mnt/debian/data",
+        "nvme0n1p4",
+        "ext4",
+        "/",
+        "rw,relatime",
+    );
+    let b = neon_plan(&v);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert_eq!(
+        mounts(&b)[2..],
+        [
+            "mount -t ext4 -o defaults /dev/nvme0n1p3 /mnt/bko-target/mnt/debian",
+            "mount -t ext4 -o defaults /dev/nvme0n1p4 /mnt/bko-target/mnt/debian/data",
+        ]
+    );
+    let mut v = neon();
+    with_p4(&mut v);
+    arr(&mut v, &["storage", "mounts"]).retain(|m| m.get_str("target") != Some("/mnt/debian"));
+    arr(&mut v, &["storage", "backup_sources"])
+        .retain(|m| m.get_str("path") != Some("/mnt/debian"));
+    mounted(&mut v, "/boot/efi/x/deb", "nvme0n1p3", "ext4", "/", "ro");
+    mounted(&mut v, "/boot/efi/x", "nvme0n1p4", "ext4", "/", "rw");
+    let b = neon_plan(&v);
+    assert_eq!(
+        mounts(&b)[1..],
+        [
+            "mount -t vfat -o tz=UTC /dev/nvme0n1p1 /mnt/bko-target/boot/efi",
+            "mount -t ext4 -o defaults /dev/nvme0n1p4 /mnt/bko-target/boot/efi/x",
+            "mount -t ext4 -o defaults /dev/nvme0n1p3 /mnt/bko-target/boot/efi/x/deb",
+        ]
+    );
+}
+
+/// A filesystem mounted whole at two paths: mounted at the first (fstab's,
+/// else the first by path), its files restored there; the second's left
+/// out of the restore, said.
+#[test]
+fn mounted_twice_is_restored_once() {
+    let mut v = neon();
+    mounted(&mut v, "/srv/debian", "nvme0n1p3", "ext4", "/", "ro");
+    mounted(
+        &mut v,
+        "/efi",
+        "nvme0n1p1",
+        "vfat",
+        "/",
+        "rw,shortname=mixed",
+    );
+    let b = neon_plan(&v);
+    assert_eq!(mounts(&b).len(), 3, "{:?}", mounts(&b));
+    assert!(mounts(&b)[2].ends_with(" /dev/nvme0n1p3 /mnt/bko-target/mnt/debian"));
+    let r = text(b.stage(Stage::Restore));
+    assert!(r.contains("!/srv/debian/**\n"), "{r}");
+    assert!(r.contains("!/efi/**\n"), "{r}");
+    assert!(r.contains("--glob-file /run/bko-holt/restore.globs"), "{r}");
+    assert!(
+        r.contains("# left out of the restore: what a filesystem mounted at two paths has at its second (restored at its first; the second stays an empty directory); and the backup tool's own files"),
+        "{r}"
+    );
+    assert!(
+        b.notes.iter().any(|n| n
+            == "the ext4 on nvme0n1p3 was mounted at /mnt/debian and at /srv/debian when backed up: its files are restored at /mnt/debian only, /srv/debian left an empty directory (the restored system mounts it again where it wants it)"),
+        "{:?}",
+        b.notes
+    );
+    assert!(
+        b.notes.iter().any(|n| n.starts_with(
+            "the vfat on nvme0n1p1 was mounted at /boot/efi and at /efi when backed up"
+        )),
+        "{:?}",
+        b.notes
+    );
+    // Something mounted below the second: it can't be left out, so the
+    // filesystem's files go there too, said.
+    with_p4(&mut v);
+    mounted(&mut v, "/srv/debian/data", "nvme0n1p4", "ext4", "/", "rw");
+    let b = neon_plan(&v);
+    let r = text(b.stage(Stage::Restore));
+    assert!(!r.contains("!/srv/debian/**\n"), "{r}");
+    assert!(
+        mounts(&b).contains(
+            &"mount -t ext4 -o defaults /dev/nvme0n1p4 /mnt/bko-target/srv/debian/data".to_string()
+        ),
+        "{:?}",
+        mounts(&b)
+    );
+    assert!(
+        b.notes
+            .iter()
+            .any(|n| n.ends_with("since /srv/debian/data is mounted below it")),
+        "{:?}",
+        b.notes
+    );
+}
+
+/// A FAT mounted by hand: the options of its source mount that decide the
+/// names it writes, and `fat_time`'s zone.
+#[test]
+fn a_fat_keeps_its_name_options() {
+    let mut v = neon();
+    with_p4(&mut v);
+    let parts = arr(&mut v, &["storage", "disks", "0", "partitions"]);
+    let mut c = parts[0].get("content").unwrap().clone();
+    c.put("uuid", "2AFB-E885");
+    parts[3].put("content", c);
+    mounted(
+        &mut v,
+        "/efi2",
+        "nvme0n1p4",
+        "vfat",
+        "/",
+        "rw,relatime,fmask=0022,dmask=0022,codepage=437,iocharset=iso8859-1,shortname=mixed,errors=remount-ro",
+    );
+    let b = neon_plan(&v);
+    assert!(
+        mounts(&b).contains(&"mount -t vfat -o codepage=437,iocharset=iso8859-1,shortname=mixed,tz=UTC /dev/nvme0n1p4 /mnt/bko-target/efi2".to_string()),
+        "{:?}",
+        mounts(&b)
+    );
+}
+
+/// `bios_mbr` with / on btrfs inside LUKS2 (cryptroot, dm-1): its
+/// subvolumes SUBS added, and mounts by hand of (AT, SUBVOL) on dm-1.
+fn luks_btrfs(subs: &[&str], at: &[(&str, &str)]) -> Value {
+    let mut v = parse(&sample::luks_keyfile()).unwrap();
+    for (i, sv) in subs.iter().enumerate() {
+        add(
+            &mut v,
+            &["storage", "btrfs", "0", "subvolumes"],
+            &format!(
+                r#"{{"id": {}, "top_level": 5, "path": "<FS_TREE>/{sv}", "readonly": false}}"#,
+                300 + i
+            ),
+        );
+    }
+    add(
+        &mut v,
+        &["storage", "mounts"],
+        r#"{"target": "/", "source": "/dev/mapper/cryptroot", "fstype": "btrfs", "device": "dm-1", "root": "/@rootfs", "options": "rw", "super_options": "rw,subvol=/@rootfs"}"#,
+    );
+    v.at_mut(&["storage"])
+        .unwrap()
+        .put("backup_sources", Value::Arr(vec![]));
+    add(
+        &mut v,
+        &["storage", "backup_sources"],
+        r#"{"path": "/", "from": "/", "device": "dm-1", "fstype": "btrfs", "source": "/dev/mapper/cryptroot", "subvol": "/@rootfs"}"#,
+    );
+    add(
+        &mut v,
+        &["storage", "backup_sources"],
+        r#"{"path": "/boot", "from": "/boot", "device": "vda1", "fstype": "ext4", "source": "/dev/vda1", "subvol": null}"#,
+    );
+    for (p, sv) in at {
+        add(
+            &mut v,
+            &["storage", "mounts"],
+            &format!(
+                r#"{{"target": "{p}", "source": "/dev/mapper/cryptroot", "fstype": "btrfs", "device": "dm-1", "root": "/{sv}", "options": "ro,relatime", "super_options": "rw,compress=zstd:3,subvol=/{sv}"}}"#
+            ),
+        );
+        add(
+            &mut v,
+            &["storage", "backup_sources"],
+            &format!(
+                r#"{{"path": "{p}", "from": "{p}", "device": "dm-1", "fstype": "btrfs", "source": "/dev/mapper/cryptroot", "subvol": "/{sv}"}}"#
+            ),
+        );
+    }
+    sort_sources(&mut v);
+    v
+}
+
+fn vda_plan(v: &Value) -> Built {
+    plan_of(v, &[("vda", "vdb")], &[])
+}
+
+/// On LUKS: a sibling subvolume by hand at /data is mounted there through
+/// the opened mapping, with the source's compression; one nested in / at
+/// its own path (/srv, `MicroOS`'s /etc's way) needs no mount and isn't
+/// said; the top level by hand at /mnt/top is mounted by subvolid=5, and
+/// where the subvolumes mounted elsewhere show again under it (aliases)
+/// is left out of the restore.
+#[test]
+fn btrfs_subvolumes_by_hand() {
+    let v = luks_btrfs(
+        &["@data", "@rootfs/srv"],
+        &[
+            ("/data", "@data"),
+            ("/srv", "@rootfs/srv"),
+            ("/mnt/top", ""),
+        ],
+    );
+    let b = vda_plan(&v);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let ms = mounts(&b);
+    assert!(
+        ms.contains(&"mount -t btrfs -o subvol=/@data,compress=zstd:3 /dev/mapper/cryptroot /mnt/bko-target/data".to_string()),
+        "{ms:?}"
+    );
+    assert!(
+        ms.contains(&"mount -t btrfs -o subvolid=5,compress=zstd:3 /dev/mapper/cryptroot /mnt/bko-target/mnt/top".to_string()),
+        "{ms:?}"
+    );
+    assert!(!ms.iter().any(|m| m.ends_with("/srv")), "{ms:?}");
+    assert!(!b.notes.iter().any(|n| n.contains("/srv")), "{:?}", b.notes);
+    let r = text(b.stage(Stage::Restore));
+    assert!(r.contains("!/mnt/top/@rootfs/**\n"), "{r}");
+    assert!(r.contains("!/mnt/top/@data/**\n"), "{r}");
+}
+
+/// A subvolume by hand that the dump's list doesn't have: not mounted,
+/// said.  A subvolume mounted twice (by fstab at /, by hand at
+/// /mnt/root): restored at / only.
+#[test]
+fn btrfs_what_cant_be_mounted_is_said() {
+    let v = luks_btrfs(&[], &[("/data", "@gone"), ("/mnt/root", "@rootfs")]);
+    let b = vda_plan(&v);
+    let ms = mounts(&b);
+    assert_eq!(ms.len(), 2, "{ms:?}");
+    assert!(
+        b.notes.iter().any(|n| n
+            == "the btrfs on dm-1, mounted at /data when backed up, is made again empty: its subvolume @gone isn't one the dump lists for the filesystem; what the backup has under /data goes into the filesystem below it"),
+        "{:?}",
+        b.notes
+    );
+    assert!(
+        b.notes
+            .iter()
+            .any(|n| n
+                .starts_with("the btrfs on dm-1 was mounted at / and at /mnt/root when backed up")),
+        "{:?}",
+        b.notes
+    );
+    assert!(text(b.stage(Stage::Restore)).contains("!/mnt/root/**\n"));
+}
+
+/// An ext4 LV that no fstab line mounts: mounted from its node.
+#[test]
+fn an_lv_by_hand() {
+    let mut v = parse(&sample::fittable_lvm(false)).unwrap();
+    // The swap LV holds an ext4 instead, mounted by hand at /var/lib/x.
+    let dm = arr(&mut v, &["storage", "dm_devices"]);
+    let mut c = dm[0].get("content").unwrap().clone();
+    c.put("uuid", "e4e4e4e4-0000-4000-8000-000000000005");
+    c.put("blocks", 131_072u64);
+    c.put("size_bytes", 536_870_912u64);
+    dm[1].put("content", c);
+    v.at_mut(&["storage"])
+        .unwrap()
+        .put("backup_sources", Value::Arr(vec![]));
+    add(
+        &mut v,
+        &["storage", "backup_sources"],
+        r#"{"path": "/", "from": "/", "device": "dm-0", "fstype": "ext4", "source": "/dev/mapper/vg0-root", "subvol": null}"#,
+    );
+    add(
+        &mut v,
+        &["storage", "backup_sources"],
+        r#"{"path": "/boot", "from": "/boot", "device": "vda1", "fstype": "ext4", "source": "/dev/vda1", "subvol": null}"#,
+    );
+    mounted(&mut v, "/var/lib/x", "dm-1", "ext4", "/", "rw");
+    let b = vda_plan(&v);
+    let ms = mounts(&b);
+    let last = ms.last().unwrap();
+    assert!(
+        last.starts_with("mount -t ext4 -o defaults /dev/")
+            && last.ends_with(" /mnt/bko-target/var/lib/x")
+            && last.contains("swap"),
+        "{ms:?}"
+    );
+}

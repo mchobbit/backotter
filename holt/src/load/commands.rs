@@ -794,6 +794,8 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         accepted: BTreeSet::new(),
         unmade: BTreeSet::new(),
         own_first: None,
+        unlisted_btrfs_ways: vec![],
+        unlisted_globs: vec![],
     };
     b.be_mounts = b.find_be_mounts();
     b.be_restored = b.find_restored_bes();
@@ -948,6 +950,12 @@ pub(crate) struct Builder<'a> {
     /// where the source's first one starts another system's loader that
     /// has nothing to start (`put_own_first`).
     pub(crate) own_first: Option<(Value, String)>,
+    /// What becomes of each btrfs mount no fstab line made (unlisted.rs),
+    /// by path: `btrfs_plans` decides, the mount stage acts.
+    pub(crate) unlisted_btrfs_ways: Vec<(String, super::unlisted::BtrfsWay)>,
+    /// The restore's exclusions of a filesystem's second mount point
+    /// (unlisted.rs): its files are restored at its first.
+    pub(crate) unlisted_globs: Vec<String>,
 }
 
 /// Marks the steps OUT[FROM..] that nothing marked yet as made on DISKS
@@ -6550,6 +6558,12 @@ impl Builder<'_> {
                     mounts.push(Mount { target, subvol });
                 }
             }
+            // The source's mounts of it that no fstab line made (a mount by
+            // hand, a .mount unit: load/unlisted.rs), which the backup holds
+            // its files at and the mount stage mounts too.
+            let sub_paths: Vec<String> = subs.iter().map(|x| x.path.clone()).collect();
+            let ways = self.unlisted_btrfs(&devs, &sub_paths, &mut mounts);
+            self.unlisted_btrfs_ways.extend(ways);
             // KDE Linux: its tree is the top level at / (load/kdelinux.rs),
             // whatever fstab says.  A line the user added (the same btrfs's
             // subvol=/ at /mnt/top) would plan the shared snapshots from
@@ -7447,6 +7461,12 @@ impl Builder<'_> {
             let extra = self.gpt_auto_esp_mounts(&have);
             ms.extend(extra);
         }
+        // What the source had mounted where no fstab line mounts anything,
+        // on a filesystem load makes again (load/unlisted.rs): mounted
+        // there, so that its files go back on it.
+        let have: Vec<String> = ms.iter().map(|(p, _)| p.clone()).collect();
+        let extra = self.unlisted_mounts(&have);
+        ms.extend(extra);
         ms.sort_by(|a, b| {
             let depth = |p: &str| if p == "/" { 0 } else { p.matches('/').count() };
             depth(&a.0).cmp(&depth(&b.0)).then(a.0.cmp(&b.0))
@@ -7613,11 +7633,20 @@ impl Builder<'_> {
         }
         let be_globs = self.be_globs();
         let bes = !be_globs.is_empty();
-        let only_bko = globs.is_empty()
+        // A filesystem's second mount point (load/unlisted.rs).
+        let twice_globs = self.unlisted_globs.clone();
+        let only_twice = !twice_globs.is_empty()
+            && globs.is_empty()
             && pool_globs.is_empty()
             && reformat_globs.is_empty()
             && raw_globs.is_empty()
             && puppy_globs.is_empty();
+        let only_bko = globs.is_empty()
+            && pool_globs.is_empty()
+            && reformat_globs.is_empty()
+            && raw_globs.is_empty()
+            && puppy_globs.is_empty()
+            && twice_globs.is_empty();
         let only_puppy = globs.is_empty()
             && pool_globs.is_empty()
             && reformat_globs.is_empty()
@@ -7630,8 +7659,10 @@ impl Builder<'_> {
             && !raw_globs.is_empty();
         let only_pools = globs.is_empty() && !pool_globs.is_empty() && reformat_globs.is_empty();
         let only_reformat = globs.is_empty() && pool_globs.is_empty();
+        let twice_any = !twice_globs.is_empty();
         globs.extend(pool_globs);
         globs.extend(reformat_globs);
+        globs.extend(twice_globs);
         globs.extend(raw_globs);
         globs.extend(puppy_globs);
         globs.extend(bko_globs);
@@ -7718,7 +7749,10 @@ impl Builder<'_> {
             let why = if only_bko {
                 format!("left out of the restore: {bko_why}")
             } else {
-                let base = if only_puppy && easyos_scratch {
+                let twice_why = "what a filesystem mounted at two paths has at its second (restored at its first)";
+                let base = if only_twice {
+                    "left out of the restore: what a filesystem mounted at two paths has at its second (restored at its first; the second stays an empty directory)"
+                } else if only_puppy && easyos_scratch {
                     "left out of the restore: what EasyOS's .session/tempwork has (overlayfs's work directory, which it wants empty at mount; the directory itself restored)"
                 } else if only_puppy {
                     "left out of the restore: what Puppy's save folder has in work/ (overlayfs's scratch, which it wants empty at mount; the directory itself restored)"
@@ -7746,7 +7780,11 @@ impl Builder<'_> {
                 } else {
                     "left out of the restore: btrfs subvolumes mounted elsewhere, seen again (aliases), and the contents of the shared snapshots, made after it"
                 };
-                format!("{base}; and {bko_why}")
+                if twice_any && !only_twice {
+                    format!("{base}; and {twice_why}; and {bko_why}")
+                } else {
+                    format!("{base}; and {bko_why}")
+                }
             };
             pre.push(
                 Cmd::write_file(&file, globs.iter().map(|g| format!("{g}\n")).collect()).why(why),

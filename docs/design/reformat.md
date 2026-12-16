@@ -60,7 +60,13 @@ Out, refused by `plan` with a reason:
 - a filesystem the boot loader reads, unless the target type is one that
   loader reads with the features chosen (see "Features").  GRUB with `/boot`
   on the reformatted filesystem is the case; systemd-boot and Limine read only
-  the FAT ESP, so for them the root filesystem is free;
+  the FAT ESP, so for them the root filesystem is free.  rEFInd reads the
+  kernels through an EFI driver on the ESP, which the restore brings back as
+  it was (PikaOS: `ext4_x64.efi` alone; rEFInd has none for XFS): the
+  filesystem it reads them from (`/boot`, or `/` with no `/boot`) is refused
+  (`refind_reads`) when the dump's ESP inventory has a driver for its type
+  and none for the new one, and only noted when the dump lists no ESP files
+  or no driver for either (audit rewrite-3);
 - hibernation into a swap file on the reformatted filesystem: the file would
   move, and `resume_offset=` with it.  A swap file elsewhere, or a swap
   partition, is fine.  Onto btrfs a swap file on the reformatted
@@ -109,7 +115,12 @@ The new filesystem gets **the old one's UUID** (`mkfs.xfs -m uuid=`,
 `root=UUID=...`, `UUID=` line in `fstab` and `/dev/disk/by-uuid/` link still
 finds it, and the rewriting is limited to what really changed: the type, the
 mount options, and the subvolume options.  The label is kept too, cut to the
-new type's limit if it's longer (XFS: 12 bytes), and `plan` says so.
+new type's limit if it's longer (XFS: 12 bytes, ext4: 16), and `plan` says so.
+What named it by the old label (fstab's `LABEL=` or `/dev/disk/by-label/`,
+`root=LABEL=`, a mount unit's `What=`) would find nothing at boot, so the
+rewrite names it by its UUID there instead, not by the cut label, since two
+long labels can be cut alike (audit rewrite-2); anything else still naming
+it is listed as left over.
 
 With `--new-uuids` (once built) the same rewriting also replaces the UUIDs.
 That's why it's built as one engine (see "Rewriting the restored system").
@@ -165,19 +176,21 @@ A new step at the start of the `boot` stage, before the initramfs and the
 boot loader, so that they're made from the rewritten files.  Each edit is a
 small, exact change to a known file, logged with the old and new lines.  A
 file that doesn't parse as expected stops the stage, rather than being edited
-by guesswork.
+by guesswork.  Bytes that aren't UTF-8 (a Latin-1 comment in fstab) don't
+count as that: they are kept byte for byte through the edit (audit r2names-3).
 
 | File | Edit |
 |---|---|
 | `/etc/fstab` | The reformatted filesystem's entries: one for each mount point that's still a mount (`/` here), with the new type, options and pass; the folded subvolume mounts (`/home`, `/var/cache`, `/var/log`) removed.  Comments and every other line kept byte for byte |
 | `/etc/kernel/cmdline` (kernel-install) | `rootflags=` cut to its generic options (gone when none are left), `rootfstype=` set to the new type if present |
 | BLS entries: `ESP/loader/entries/*.conf`, `/boot/loader/entries/*.conf` | The same on each `options` line.  Fedora's `$kernelopts` lines are left alone; their value is in `grubenv` |
+| BLS entries on the reformatted btrfs (`/boot/loader/entries/*.conf` with /boot inside a subvolume: Fedora's kernel-install writes `linux /root/boot/vmlinuz-...`) | Each path on a `linux`, `initrd` or `devicetree` line taken out of its subvolume, as for GRUB's ESP stubs (audit rewrite-4); `--check` fails one left inside |
 | `/boot/grub2/grubenv` `kernelopts` (Fedora) | The same |
 | `/boot/grub2/grubenv`, `/boot/grub/grubenv` with `env_block=` (from a btrfs: openSUSE Leap 16's, AnduinOS's and BigLinux's GRUB) | `env_block=` removed, and the block's variables (the dump's `grub_env_block`) written into the file in its place (still 1024 bytes).  A dump from before the probe read the block (79ff930) has no `grub_env_block`: `env_block=` is still removed, without the variables, and the rewrite log says so.  The block sat in btrfs's reserved first MiB, and the new type has no such area: GRUB would read a sector the new filesystem uses and print "invalid environment block".  The plan notes it.  A grubenv on another filesystem is left alone.  Reformatting onto btrfs makes no block: the source had none, and the restored GRUB keeps the plain file |
 | `/etc/default/grub` `GRUB_CMDLINE_LINUX*` | The same.  `root=` isn't there: `grub-mkconfig` writes it from the mounted root |
 | GRUB's ESP stubs, `ESP/EFI/*/grub.cfg` (grub-install `--uefi-secure-boot`'s on Debian, Ubuntu and AnduinOS; Fedora's grub2), from a btrfs, when the stub finds the reformatted filesystem by its UUID | Each path on a GRUB device, `($root)'/@root/boot/grub'` or `($dev)/root/boot/grub2`, taken out of its subvolume: to where the new filesystem has it (`/boot/grub`), from the fstab mount of the deepest subvolume above it (`btrfs_relative_path` paths from the default subvolume).  The signed GRUB behind shim reads the stub and isn't installed again (AnduinOS's, the grub2 distributions'), and Debian's `grub-install` remakes only `EFI/ID/grub.cfg`, not the fallback `EFI/BOOT` copy: a stub left as it was stops at the `grub>` prompt (OtterGrind1 bug A, anduinos2 `/=ext4`).  `--check` fails a stub still reading from inside a subvolume |
 | `limine.conf` on the ESP | The same on each `cmdline:`/`kernel_cmdline:` line |
-| `/etc/systemd/system/*.mount` | `Type=` and `Options=` of a unit for a reformatted filesystem, by the same rules as fstab |
+| `/etc/systemd/system/*.mount` | `Type=` and `Options=` of a unit for a reformatted filesystem, by the same rules as fstab; `What=` by its UUID where it named a label that was cut |
 | `/etc/mkinitcpio.conf`, `/etc/mkinitcpio.conf.d/*` | `btrfs` dropped from `MODULES=` and `BINARIES=` when no btrfs is left.  The new type's module needs no entry, since `autodetect` finds it from the mounted root |
 | A swap file on a filesystem reformatted onto btrfs from another type (the dump's `storage.swaps` files and fstab's swap entries naming a file, on it by fstab's mounts) | Made again in place: a restore writes an ordinary copy-on-write file, and the kernel refuses it ("swapfile must not be copy-on-write"; BackShot2's ubuntu24-luks, bs2all-20261128-101037).  The same inode (owner, mode, xattrs and an SELinux label stay) is emptied, given `chattr -c +C` (no copy-on-write, so no compression), fallocated to the restored size (the source's) and `mkswap`'d with the UUID, label and page size of the header the restore wrote; its access and modification times are set back.  Before the file is emptied, its size, header (UUID, label, page size) and times are kept on the rescue host in `RUN_DIR/rewrite/swapfile-DEV-INO.json`, never in the restored system, and removed once the file is made: a boot stage run again (`--only boot`) after a step failed (`fallocate` out of space on the new btrfs) finds the same file (device and inode) emptied or without its header, 0 bytes or the kept size, and makes it from what was kept (ext-audit 008).  A file with no swap header and nothing kept for it, or not a regular file, stops the stage; one the restore didn't write is only logged.  The plan notes each |
 
@@ -311,7 +324,8 @@ come along to a filesystem without it.
   fstab entry and dropped options, one `fstab's MOUNT: a directory of ...`
   per folded mount, the nested and unmounted subvolumes, and that chattr C/c
   and `btrfs.*` xattrs don't come along.  rustic-bko warns about each of
-  those and exits 0; the Restic & Rustic session tested a btrfs restore
+  those and exits 0 (and so does root-meta for the root's own `btrfs.*`
+  xattrs, which the new type refuses as unsupported: audit meta-2); the Restic & Rustic session tested a btrfs restore
   onto XFS with rustic-bko 0.11.4+backotter.6 and .8, strict exit or not.
 - `bko-holt rewrite` makes the edits in the table, and with `--check` lists
   each initramfs image and fails on a missing module or a command line still

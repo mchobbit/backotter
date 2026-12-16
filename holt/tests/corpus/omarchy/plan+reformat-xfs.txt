@@ -8,6 +8,7 @@
 #   - --reformat /=xfs: the source doesn't have xfsprogs installed; install it there and back up again, or the restored system has no fsck or repair for xfs
 #
 # Notes:
+#   - hibernation: the source hibernates into its swap file (/swap/swapfile; resume_offset=1625636 on its kernel command line), which the restore writes anew at another offset, so the restored system won't hibernate until resume_offset= is set to the new one: `btrfs inspect-internal map-swapfile -r /swap/swapfile` on btrfs, or the first physical_offset `filefrag -v /swap/swapfile` gives on ext4 or XFS, then in the boot loader's command line (and the initramfs's own resume configuration, if it has one)
 #   - Limine: its EFI binary and limine.conf came back with the ESP; nothing to install
 
 # ---- partition ----

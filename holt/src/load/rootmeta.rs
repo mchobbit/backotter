@@ -580,6 +580,16 @@ pub fn apply(t: &Path, m: &RootMeta, sys: &mut impl Sys) -> Report {
                     compression = Some(v);
                 }
             }
+            // btrfs's own properties (`btrfs.compression`) on a root that
+            // isn't btrfs now (--reformat /=ext4): ext4, XFS and F2FS refuse
+            // the namespace as unsupported (EOPNOTSUPP only), which warns,
+            // as rustic-bko's restore of every other node does, and as
+            // docs/design/reformat.md says (audit meta-2).
+            Err(e) if n.starts_with("btrfs.") && e.raw_os_error() == Some(95) => {
+                r.warnings.push(format!(
+                    "xattr {n}: the target's file system doesn't take btrfs's properties ({e}), so it isn't set"
+                ));
+            }
             Err(e) => fail(&mut r, &format!("xattr {n}"), e),
         }
     }
@@ -1348,6 +1358,8 @@ mod tests {
         btrfs: bool,
         /// ext4 or XFS: every `btrfs.` xattr refused (EOPNOTSUPP).
         no_btrfs_xattrs: bool,
+        /// xattrs whose names start so refused as unsupported (EOPNOTSUPP).
+        no_xattrs: Vec<&'static str>,
     }
 
     impl Fake {
@@ -1376,7 +1388,9 @@ mod tests {
         }
         fn set_xattr(&mut self, _p: &Path, n: &str, v: &[u8]) -> io::Result<()> {
             self.call(&format!("set_xattr {n}"))?;
-            if self.no_btrfs_xattrs && n.starts_with("btrfs.") {
+            if (self.no_btrfs_xattrs && n.starts_with("btrfs."))
+                || self.no_xattrs.iter().any(|x| n.starts_with(x))
+            {
                 return Err(io::Error::from_raw_os_error(95));
             }
             self.xattrs.insert(n.into(), v.to_vec());
@@ -1995,6 +2009,38 @@ mod tests {
             assert_eq!(f.times, Some((m.atime, m.mtime)), "{r:?}");
         }
         assert!(broken.is_empty(), "{}", broken.join("\n"));
+    }
+
+    /// Only a `btrfs.` xattr refused as unsupported (EOPNOTSUPP) warns: one
+    /// refused otherwise, or another namespace's refused as unsupported,
+    /// still fails (audit meta-2).
+    #[test]
+    fn only_btrfs_properties_refused_as_unsupported_warn() {
+        let mut m = meta();
+        m.xattrs.push((BTRFS_COMPRESSION.into(), b"zstd".to_vec()));
+        let mut f = restored();
+        f.no_btrfs_xattrs = true;
+        let r = apply(Path::new("/t"), &m, &mut f);
+        assert!(r.failed.is_empty(), "{r:?}");
+        assert_eq!(
+            r.warnings,
+            ["xattr btrfs.compression: the target's file system doesn't take btrfs's properties (Operation not supported (os error 95)), so it isn't set"],
+            "{r:?}"
+        );
+        assert!(!f.xattrs.contains_key(BTRFS_COMPRESSION));
+        // EPERM for it: a failure, as before.
+        let mut f = restored();
+        f.refuse = vec!["set_xattr btrfs.compression"];
+        let r = apply(Path::new("/t"), &m, &mut f);
+        assert_eq!(r.failed.len(), 1, "{r:?}");
+        // EOPNOTSUPP for a user. xattr: a failure too.
+        let mut m = meta();
+        m.xattrs.push(("user.mark".into(), b"x".to_vec()));
+        let mut f = restored();
+        f.no_xattrs = vec!["user.mark"];
+        let r = apply(Path::new("/t"), &m, &mut f);
+        assert_eq!(r.failed.len(), 1, "{r:?}");
+        assert!(r.failed[0].starts_with("xattr user.mark: "), "{r:?}");
     }
 
     /// A fake archiver restores a tree into a real directory, leaving its

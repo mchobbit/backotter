@@ -189,6 +189,11 @@ pub struct Change {
     pub to: String,
     /// The label, cut to the new type's limit.
     pub label: Option<String>,
+    /// The label it had, when `label` is that cut short: what names the
+    /// filesystem by it (fstab's `LABEL=`, `/dev/disk/by-label/`,
+    /// `root=LABEL=`) finds nothing at boot, so `bko-holt rewrite` names it
+    /// by its UUID, which stays (audit rewrite-2).
+    pub label_was: Option<String>,
     /// Its other mount points, each now a directory of `mount`.
     pub folded: Vec<String>,
     /// btrfs subvolumes that weren't mounted, nor inside a mounted one.
@@ -533,6 +538,82 @@ fn loader_reads(v: &Value, src: &str) -> bool {
         Some(b) => b == src,
         None => on("/").as_deref() == Some(src),
     }
+}
+
+/// Whether a file NAME on an ESP is a rEFInd EFI driver for the filesystem
+/// type TY: `TY_ARCH.efi` (or `TY.efi`) in a `drivers...` directory
+/// (`EFI/refind/drivers_x64/ext4_x64.efi`), case aside as FAT has it.
+fn refind_driver(path: &str, ty: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    let mut parts: Vec<&str> = p.split('/').collect();
+    let Some(file) = parts.pop() else {
+        return false;
+    };
+    let Some(stem) = file.strip_suffix(".efi") else {
+        return false;
+    };
+    parts.last().is_some_and(|d| d.starts_with("drivers"))
+        && (stem == ty || stem.split_once('_').is_some_and(|(t, _)| t == ty))
+}
+
+/// rEFInd and --reformat of the filesystem on SRC (type FROM) to TO, when
+/// rEFInd reads the kernels from it (/boot on it, or no /boot of its own and
+/// it holds /): it reads them through an EFI driver on the ESP, which the
+/// restore brings back as it was, and it has none for XFS at all (audit
+/// rewrite-3).  Err with the refusal: the ESPs the dump lists have a FROM
+/// driver and no TO one.  Ok with a note: the dump lists no ESP's files, or
+/// no FROM driver either (rEFInd reads it some other way), so whether it
+/// reads TO isn't known.
+fn refind_reads(
+    v: &Value,
+    src: &str,
+    from: &str,
+    to: &str,
+    what: &str,
+) -> Result<Option<String>, String> {
+    if v.at(&["boot", "loader", "name"]).and_then(Value::as_str) != Some("refind") {
+        return Ok(None);
+    }
+    let fstab = arr(v, &["storage", "fstab"]);
+    let on = |file: &str| {
+        fstab
+            .iter()
+            .find(|e| s(e, "file").as_deref() == Some(file))
+            .and_then(|e| s(e, "resolves_to"))
+    };
+    let reads = match on("/boot") {
+        Some(b) => b == src,
+        None => on("/").as_deref() == Some(src),
+    };
+    if !reads {
+        return Ok(None);
+    }
+    let files: Vec<String> = arr(v, &["boot", "esps"])
+        .iter()
+        .flat_map(|e| arr(e, &["contents", "files"]))
+        .filter_map(|f| s(f, "path"))
+        .collect();
+    let has = |ty: &str| files.iter().any(|p| refind_driver(p, ty));
+    if has(to) {
+        return Ok(None);
+    }
+    if files.is_empty() {
+        return Ok(Some(format!("{what}: rEFInd reads the kernels from it through an EFI driver on the ESP, which comes back as it was, and the dump doesn't list the ESP's files: unless the ESP has a {to} driver (EFI/refind/drivers_*/; rEFInd has none for XFS), the restored system won't boot")));
+    }
+    // Kernels on the ESP itself (a hook's copies, unified kernel images):
+    // rEFInd may boot those, which no driver reads; said, not refused.
+    let esp_kernels = files.iter().any(|p| {
+        let l = p.to_ascii_lowercase();
+        l.rsplit('/').next().is_some_and(|f| f.starts_with("vmlinuz"))
+            || l.starts_with("efi/linux/")
+    });
+    if has(from) && !esp_kernels {
+        return Err(format!("{what}: rEFInd reads the kernels from it with the ESP's {from} driver, and the ESP has no {to} driver{}, so it wouldn't find them", if to == "xfs" { " (rEFInd has none for XFS)" } else { "" }));
+    }
+    if esp_kernels {
+        return Ok(Some(format!("{what}: rEFInd may read the kernels from it, and the ESP has no {to} driver (EFI/refind/drivers_*/; rEFInd has none for XFS); the ESP holds kernels of its own, which rEFInd boots without one: if it boots the ones on {} instead, the restored system won't boot", if on("/boot").is_some() { "/boot" } else { "/" })));
+    }
+    Ok(Some(format!("{what}: rEFInd reads the kernels from it, and the ESP has no {from} driver and no {to} driver (EFI/refind/drivers_*/), so how it reads them isn't known: if it is through a driver, the restored system won't boot")))
 }
 
 /// Why --reformat can't be done on layout V at all: one it edited already,
@@ -982,21 +1063,29 @@ fn features_for(
 
 /// CONTENT's label cut to TO's limit, with a note when it's cut; None for
 /// no label.
-fn new_label(content: &Value, to: &str, what: &str, notes: &mut Notes) -> Option<String> {
-    s(content, "label").filter(|l| !l.is_empty()).map(|l| {
-        let max = match to {
-            "xfs" => 12,
-            "ext4" => 16,
-            _ => 255,
-        };
-        let cut = cut_label(&l, max);
-        if cut != l {
-            notes.push(format!(
-                "{what}: the label {l:?} is cut to {cut:?}, {to}'s limit"
-            ));
-        }
-        cut
-    })
+/// The new filesystem's label, and the old one when that is cut short.
+fn new_label(
+    content: &Value,
+    to: &str,
+    what: &str,
+    notes: &mut Notes,
+) -> (Option<String>, Option<String>) {
+    let Some(l) = s(content, "label").filter(|l| !l.is_empty()) else {
+        return (None, None);
+    };
+    let max = match to {
+        "xfs" => 12,
+        "ext4" => 16,
+        _ => 255,
+    };
+    let cut = cut_label(&l, max);
+    if cut == l {
+        return (Some(cut), None);
+    }
+    notes.push(format!(
+        "{what}: the label {l:?} is cut to {cut:?}, {to}'s limit; what names it by its old label (fstab's LABEL= or /dev/disk/by-label/, root=LABEL=, a mount unit's What=) is made to name it by its UUID"
+    ));
+    (Some(cut), Some(l))
 }
 
 /// Whether a swap file under MOUNT refuses it (hibernation into it: the
@@ -1067,6 +1156,15 @@ fn one_change(
         ));
         return None;
     }
+    match refind_reads(v, &n.src, &n.from, to, &what) {
+        Err(text) => {
+            r.problems
+                .push(refused("refind_reads", Some(mount), Some(to), text));
+            return None;
+        }
+        Ok(Some(note)) => r.notes.push(note),
+        Ok(None) => {}
+    }
     if mount == "/" {
         if let Some(text) = root_boot_refusal(v, &what) {
             r.problems
@@ -1114,7 +1212,7 @@ fn one_change(
     } else {
         0
     };
-    let label = new_label(n.content, to, &what, &mut r.notes);
+    let (label, label_was) = new_label(n.content, to, &what, &mut r.notes);
     // Hibernation into a swap file on it: the file moves, resume_offset with it.
     if swap_refused(v, mount, to, &what, r) {
         return None;
@@ -1126,6 +1224,7 @@ fn one_change(
         from: n.from,
         to: to.to_string(),
         label,
+        label_was,
         folded,
         unmounted,
         nested,

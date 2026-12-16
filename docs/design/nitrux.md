@@ -1639,3 +1639,16 @@ slot 1 with 5229804. On main, the restore had put them in slots 1 and 2, the
 key file with a measured count (the difference approved on 2026-12-14).
 Records: `chopin:/bkoscratch/holttest1d/sj1/sparky/`.
 **The user approved this restore output on 2026-12-16** ("Approve").
+
+## Debian 14's key slots with the keyslot fix (approved 2026-12-16)
+
+Debian 14 came in from main, with an approved judged difference: the key-file
+keyslot's argon2 cost on /home and tank. The user asked for a judge run.
+HoltTest1 run `dj1` (cinqcent, bko-holt from os/nitrux c2257b1f) gave RESULT
+PASS. fsmeta found 0 differences (368 from the boot stage, as deb14a). The
+judge found 0 differences, 30 ignored, of 1222 fields; deb14a had 4. Slot 1 (the key file) of
+/home and tank is now argon2id with 1048576 KiB and 4 CPUs, as on the source.
+On main it had 937031 and 882039 KiB with 2 CPUs. Records:
+`cinqcent:/bkoscratch/holttest1d/dj1/debian14/`.
+**The user approved this restore output on 2026-12-16** ("Approve").
+docs/design/debian14.md is updated to match.

@@ -1561,8 +1561,30 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
     (`from` null, a vfat `ro` mount hint).  Load mounts each restored one
     there for the restore.  Its boot stage then unmounts them, removes
     the directories, and puts /run's times back (`src/load/espdir.rs`).
-  None of these needs `--allow-uncovered`.  ABRoot's other root, other
-  boot environments, D8's subvolumes and swap are still in `unmounted`.
+  - `zfs_be` (stick-stacks F6, the user 2026-12-16): each dataset of an
+    inactive ZFS boot environment (`zfs_be::list`'s: not mounted, its
+    key loaded), `dev` the dataset, `target` its path below
+    `/run/bko-be` (the BE's, then each child's at its mount point),
+    `fstype` zfs, `options` `zfs_be::ro_options`'s.  As the ESP copies:
+    mounted read-only on the stick at `at`
+    (`/run/bko-holt/source/be/…`, on a small tmpfs of the opener's),
+    backed up by bko-stick-backup as `/run/bko-be` and merged with the
+    tree's snapshot; only with a real /run in the root and no
+    /run/bko-be of its own (else a note, and they stay in `unmounted`);
+    a BE whose key isn't loaded, or a dataset that won't mount, is left
+    out with a note, and so is one whose name, `target` or `at` isn't a
+    path of printable-ASCII components without a comma or backslash
+    (what the state can read back).  A BE's children are mounted by
+    path, parents first, as load mounts them.  The state file lists them
+    as `tree_bes` (`[{"dataset", "path", "options", "at"}]`).  A dump chrooted into
+    the tree gives those datasets `mounted` `no` in
+    `storage.zfs.tools.datasets`, as the running system has them, so
+    they stay inactive BEs with their backup sources, and leaves their
+    mounts out; load mounts the restored BEs at /run/bko-be for the
+    restore and its boot stage removes them (N3).
+  None of these needs `--allow-uncovered`.  ABRoot's other root, a boot
+  environment `zfs_be` doesn't take, D8's subvolumes and swap are still
+  in `unmounted`.
 - `opened`: what was opened, in order (`set_ro`, `md`, `luks`, `vg`,
   `pool`, `keystore`, `zfs_key`, `btrfs_scan`).  `key` is the key file's
   NAME, never its contents: no key or passphrase is read by bko-holt, put
@@ -1575,7 +1597,8 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   Open goes on; the caller warns.
 - `unmounted`: what isn't backed up (D8): `subvolume` (btrfs subvolumes
   outside the mounted trees: snapshots, other roots), `dataset`
-  (canmount off or noauto, other boot environments and their children),
+  (canmount off or noauto, other boot environments and their children,
+  less those `extra`'s `zfs_be` mounted),
   `lv` (`VG/LV` LVM skips at activation, such as a thin snapshot),
   `swap`, `missing` (a nofail or noauto fstab entry whose device isn't
   here), `filesystem` (ABRoot's other root; with `--allow-uncovered`, a
@@ -2503,6 +2526,20 @@ it.  Dumps of guests that have serials (aeon, truenas25-mirror) gain them
 once.  The partition record and `plan_sha256` still name a target by
 `device/serial` alone (`kernel_identity`), as before.  Redaction is by
 key (`serial`), so the new source is pseudonymised as the others are.
+
+### A FAT's geometry (the review of F5, 2026-12-16)
+
+A vfat content's `sectors_per_track` and `heads`: its boot sector's
+`BPB_SecPerTrk` (offset 0x18) and `BPB_NumHeads` (0x1A), as written
+(0 where the maker wrote none).  On Linux, load gives them to mkfs.fat as
+`-g HEADS/SECTORS` on every target, so the restored FAT has the source's
+sector count (mkfs.fat rounds it down to whole tracks of the geometry)
+and the source's boot sector, whatever the target reports (NVMe's 64/32,
+an eMMC's, a virtio disk's), where the source's count is whole tracks of
+its own geometry, as every mkfs.fat-made FAT's is.  One that isn't keeps
+its count: its heads, with the sectors per track load chose before.  A
+dump without them (older), or with a zero: as before (`fat_geometry`).
+Both are compared by HoltTest's judge, like the other FAT fields.
 
 ### Schema
 
@@ -5969,7 +6006,20 @@ every plan, so every golden plan was blessed again for that one flag.
     (`-t ID HERE` for a pool imported under another name; illumos `-d
     /dev/dsk`), each encryption root's `zfs load-key -L file://KEY`
     (`--key-file`'s, else load's temporary key), assemble's mountpoint,
-    the zvols' wait on Linux;
+    the zvols' wait on Linux.  On Linux, with the source pool's hostid
+    in the dump (`storage.zfs.pools_from_labels[].hostid`, its label's,
+    1 to 2^32-1), the import runs, as assemble's `zpool create` does,
+    with `/sys/module/spl/parameters/spl_hostid` set to it and put back
+    after, so the restored labels carry the source's hostid, not the
+    rescue system's (stick-stacks F6, the user 2026-12-16); when the
+    parameter can't be set it warns and goes on.  The `sh -c` around it
+    (`under_hostid`) loads spl first (`modprobe zfs`), holds
+    `flock /run/bko-holt-spl-hostid.lock` from the save to the put-back
+    (two loads in one kernel take turns; the zpool doesn't hold it), and
+    puts the value back once however it ends: the zpool's end, or a
+    SIGHUP, SIGINT or SIGTERM to the shell (taken when the zpool has
+    ended; it then exits 128 + the signal's number); a put-back that
+    fails is a warning;
   - GELI: `geli attach` with the key arguments assemble used (none,
     attended: geli asks);
   - softraid: `bioctl -c C -l CHUNK [-p PASS] softraid0`, the passphrase

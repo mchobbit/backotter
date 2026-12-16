@@ -75,6 +75,73 @@ fn settled(argv: &[&str]) -> Cmd {
     ])
 }
 
+/// spl's hostid (OpenZFS on Linux), which a pool takes when it is created
+/// or imported: `spa_add` keeps `zone_get_hostid()` in the pool, and every
+/// label it writes after carries it, its export's too.
+const SPL_HOSTID: &str = "/sys/module/spl/parameters/spl_hostid";
+
+/// The lock the loads in one kernel take turns at spl's hostid under
+/// (`under_hostid`): two at once would each keep the other's value.
+const SPL_HOSTID_LOCK: &str = "/run/bko-holt-spl-hostid.lock";
+
+/// A `sh -c` script that runs CMD (shell words: the `zpool create` or
+/// `zpool import`) with spl's hostid set to HOSTID, PRE (more settings)
+/// after that and POST (theirs put back) after CMD: the restored pool's
+/// labels then carry the source's hostid, not this system's (F6, the user's
+/// decision of 2026-12-16).  Where it can't be set, a warning, and the pool
+/// takes this system's, as before.  The script exits with CMD's status.
+///
+/// - The value before is put back however the shell ends: by CMD's end, or
+///   by SIGHUP, SIGINT or SIGTERM (load passes its own SIGTERM and SIGHUP to
+///   the shell alone, `exec::wait_passing_term`; a Ctrl-C reaches its whole
+///   process group).  A trapped signal is taken when CMD has ended; the
+///   shell then exits 128 + its number.  The put-back runs once (it clears
+///   the traps first and ignores the signals while it runs), and a failed
+///   write of it is a warning.
+/// - One load at a time, between saving the value and putting it back:
+///   `flock` on `SPL_HOSTID_LOCK` (the stick's util-linux has it; without
+///   it, or without a /run to hold the lock, none), CMD not holding it.
+/// - spl loaded first (`modprobe zfs`, as zpool would load it): before it is,
+///   there is no spl_hostid to read or set, and the first pool made would
+///   carry this system's hostid with a warning.
+pub(crate) fn under_hostid(hostid: u64, pre: &[String], cmd: &str, post: &[String]) -> String {
+    hostid_script(SPL_HOSTID, SPL_HOSTID_LOCK, hostid, pre, cmd, post)
+}
+
+/// `under_hostid` with the parameter file PARAM and the lock LOCK (a test's).
+fn hostid_script(
+    param: &str,
+    lock: &str,
+    hostid: u64,
+    pre: &[String],
+    cmd: &str,
+    post: &[String],
+) -> String {
+    let (p, l) = (shell_quote(param), shell_quote(lock));
+    let mut back = format!(
+        "[ -z \"$ho\" ] || {{ echo \"$ho\" > {p}; }} 2>/dev/null || echo \"warning: spl_hostid can not be put back to $ho, so a pool made or imported here before a reboot carries the source hostid 0x{hostid:08x}\" >&2"
+    );
+    for c in post {
+        back = format!("{back}; {c}");
+    }
+    let mut s = format!(
+        "ho=; pb() {{ trap \"\" HUP INT TERM; trap - EXIT; {back}; }}; trap pb EXIT; trap \"pb; exit 129\" HUP; trap \"pb; exit 130\" INT; trap \"pb; exit 143\" TERM; \
+         if command -v flock >/dev/null 2>&1 && (exec 9>>{l}) 2>/dev/null; then exec 9>>{l}; flock 9; fi; \
+         [ -e {p} ] || modprobe -q zfs 2>/dev/null; \
+         ho=$(cat {p} 2>/dev/null) && {{ echo {hostid} > {p}; }} 2>/dev/null || {{ ho=; echo \"warning: spl_hostid can not be set to the source hostid 0x{hostid:08x}, so the pool labels carry this system hostid until its first import\" >&2; }}; "
+    );
+    for c in pre {
+        s = format!("{s}{c}; ");
+    }
+    format!("{s}{cmd} 9>&-; s=$?; pb; exit $s")
+}
+
+/// What a pool made or imported under the source's HOSTID is, in a plan's
+/// words.
+pub(crate) fn hostid_words(hostid: u64) -> String {
+    format!("under the source's hostid 0x{hostid:08x} (its pool label's), so that the labels carry it, as the source's did, not this system's")
+}
+
 /// A wait for a zvol's /dev/zvol/NAME, which udev's 60-zvol.rules links
 /// after `zfs create -V` returns: what's made on it next (Ubuntu's keystore
 /// LUKS, a swap) fails without it.  Up to 30 s.
@@ -4342,6 +4409,22 @@ impl Builder<'_> {
         self.closers.extend(later);
     }
 
+    /// The hostid in the source's labels of pool NAME (the dump's
+    /// `storage.zfs.pools_from_labels`), where load runs on Linux (spl's
+    /// hostid, `under_hostid`): what the restored pool is made and imported
+    /// under (F6).  None without one, or with one of more than 32 bits.
+    pub(crate) fn source_hostid(&self, name: &str) -> Option<u64> {
+        if !self.fam.is_none_or(crate::other::Family::on_linux) {
+            return None;
+        }
+        self.layout
+            .arr(&["storage", "zfs", "pools_from_labels"])
+            .iter()
+            .find(|l| s(l, "name").as_deref() == Some(name))
+            .and_then(|l| num(l, "hostid"))
+            .filter(|&h| h > 0 && h <= u64::from(u32::MAX))
+    }
+
     fn pool(&mut self, p: &Value, out: &mut Vec<Cmd>) {
         let name = s(p, "name").unwrap_or_default();
         let mut words = vec![];
@@ -4472,33 +4555,45 @@ impl Builder<'_> {
             Some(v) => format!("ZFS pool {name}, at the source's version {v} (no feature flags)"),
             None => format!("ZFS pool {name}, with the source's feature flags only"),
         };
-        match min_ashift {
-            Some(n) => {
-                let create = a
-                    .iter()
-                    .map(|w| shell_quote(w))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let p = "/sys/module/zfs/parameters/zfs_vdev_min_auto_ashift";
-                let script = if self.fam == Some(crate::other::Family::FreeBsd) {
-                    format!(
-                        "old=$(sysctl -n vfs.zfs.min_auto_ashift); sysctl vfs.zfs.min_auto_ashift={n} >/dev/null; {create}; s=$?; sysctl vfs.zfs.min_auto_ashift=$old >/dev/null; exit $s"
-                    )
-                } else {
-                    format!(
-                        "old=$(cat {p}); echo {n} > {p}; {create}; s=$?; echo $old > {p}; exit $s"
-                    )
-                };
-                out.push(
-                    Cmd::new(&["sh", "-c", &script])
-                        .why(format!("{why}; its vdevs' ashift {n}, as the source's")),
-                );
+        // What the create runs under, set before it and put back after:
+        // the vdevs' minimum ashift, and the source's hostid (F6).
+        let hostid = self.source_hostid(&name);
+        let (mut pre, mut post, mut said) = (Vec::new(), Vec::new(), Vec::new());
+        if let Some(n) = min_ashift {
+            let p = "/sys/module/zfs/parameters/zfs_vdev_min_auto_ashift";
+            if self.fam == Some(crate::other::Family::FreeBsd) {
+                pre.push(format!("old=$(sysctl -n vfs.zfs.min_auto_ashift); sysctl vfs.zfs.min_auto_ashift={n} >/dev/null"));
+                post.push("sysctl vfs.zfs.min_auto_ashift=$old >/dev/null".to_string());
+            } else {
+                pre.push(format!("old=$(cat {p}); echo {n} > {p}"));
+                post.push(format!("echo $old > {p}"));
             }
-            None => out.push(Cmd {
+            said.push(format!("its vdevs' ashift {n}, as the source's"));
+        }
+        if let Some(h) = hostid {
+            said.push(hostid_words(h));
+        }
+        if pre.is_empty() && hostid.is_none() {
+            out.push(Cmd {
                 argv: a,
                 why: Some(why),
                 ..Cmd::default()
-            }),
+            });
+        } else {
+            let create = a
+                .iter()
+                .map(|w| shell_quote(w))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let script = match hostid {
+                Some(h) => under_hostid(h, &pre, &create, &post),
+                None => format!("{}; {create}; s=$?; {}; exit $s", pre.join("; "), post.join("; ")),
+            };
+            let mut c = Cmd::new(&["sh", "-c", &script]).why(format!("{why}; {}", said.join("; ")));
+            if hostid.is_some() {
+                c = c.warns();
+            }
+            out.push(c);
         }
         let guid = self
             .layout
@@ -5201,8 +5296,11 @@ pub fn grub_env_block(dev: &str, vars: &Value) -> Result<Cmd, String> {
 /// clusters and the sectors down to whole tracks by itself, so a FAT the
 /// source's mkfs (dosfstools 3.0.28's, PCLinuxOS's) didn't align, its size no
 /// multiple of a cluster, takes `-a`: the same FAT, sectors and clusters.
-/// A FAT whose sector count isn't whole 63-sector tracks takes `-g`
-/// (`fat_geometry`), or it comes out short.
+/// Its `-g` is the source's geometry where the dump has it, on every
+/// target (`fat_geometry`): the source's sector count and boot sector.  In
+/// an older dump, a FAT whose sector count isn't whole 63-sector tracks
+/// takes one, or it comes out short; one that is takes it on an NVMe
+/// target, or it fills its partition (F5).
 pub fn mkfs_fat(dev: &str, c: &Value) -> Vec<String> {
     let mut a = vec!["mkfs.fat".to_string()];
     let spc = num(c, "sectors_per_cluster").unwrap_or(0);
@@ -5230,7 +5328,7 @@ pub fn mkfs_fat(dev: &str, c: &Value) -> Vec<String> {
             a.extend([f.into(), n.to_string()]);
         }
     }
-    if let Some((heads, spt)) = fat_geometry(c) {
+    if let Some((heads, spt)) = fat_geometry(c, dev) {
         a.extend(["-g".into(), format!("{heads}/{spt}")]);
     }
     if let Some(m) = num(c, "media") {
@@ -5240,30 +5338,68 @@ pub fn mkfs_fat(dev: &str, c: &Value) -> Vec<String> {
     a
 }
 
-/// The `-g HEADS/SECTORS` mkfs.fat is told for the FAT C, if any.
+/// The `-g HEADS/SECTORS` mkfs.fat is told for the FAT C on DEV, if any.
 /// mkfs.fat (dosfstools 4.x) rounds the filesystem's sector count down to
 /// whole tracks of the disk's geometry (its man page, `-g`), which the
-/// target reports: QEMU's disks and the BIOS translation have 63 sectors to
-/// a track.  A source FAT of whole 63-sector tracks keeps its size there
-/// and is told nothing, as before, its geometry the target's.  Any other is
-/// told a geometry whose sectors per track divide its count, the one its
-/// source most likely had: mkfs.fat's own for a disk without one, where
+/// target reports, and writes that geometry into the boot sector.
+///
+/// The source's own, from its boot sector (`heads` and `sectors_per_track`,
+/// dumps since the review of F5, 2026-12-16), on every target: the FAT
+/// then has the source's sector count and the source's BPB, whatever the
+/// target reports (an NVMe namespace's 64/32, an eMMC's or a virtio disk's
+/// own), as long as its count is whole tracks of it, as mkfs.fat makes
+/// every FAT.  One that isn't (made by another tool) keeps its count: the
+/// source's heads, with the sectors per track the rest picks.
+///
+/// Without them (an older dump), as before: QEMU's disks and the BIOS
+/// translation have 63 sectors to a track.  A source FAT of whole 63-sector
+/// tracks keeps its size there
+/// and is told nothing, as before, its geometry the target's; on an NVMe
+/// target (`reports_64_32`), which reports 32 sectors to a track, it is
+/// told 63 (F5, the user's decision of 2026-12-16): left to the device's
+/// 64/32, mkfs.fat made it whole 32-sector tracks, which in a partition of
+/// whole MiB is the whole partition, more than the source's.  Its heads are
+/// mkfs.fat's own for a FAT of that size where those have 63-sector tracks,
+/// else 255 (LBA-Assist's): the dump doesn't hold the source's.  Any other
+/// FAT is told a geometry whose sectors per track divide its count, the one
+/// its source most likely had: mkfs.fat's own for a disk without one, where
 /// that divides it (`mkfs_fat_default_geometry`: an image file's, as Tiny
 /// Hat's 16 MiB ESP of 32768 sectors has, 2/32, which a 63-sector disk made
 /// 32760); else Linux's 64/32 for a disk that reports none (NVMe's, a
 /// virtio disk's without one), where 32 divides it; else the largest
 /// sectors per track up to 63 that do.
-fn fat_geometry(c: &Value) -> Option<(u64, u64)> {
-    let total = num(c, "total_sectors").filter(|&t| t > 0 && t % 63 != 0)?;
+fn fat_geometry(c: &Value, dev: &str) -> Option<(u64, u64)> {
+    let total = num(c, "total_sectors").filter(|&t| t > 0)?;
+    // mkfs.fat takes 1 to 65535 of each, as the boot sector holds them.
+    let word = |k: &str| num(c, k).filter(|n| (1..=65535).contains(n));
+    let source = (word("heads"), word("sectors_per_track"));
+    if let (Some(h), Some(spt)) = source {
+        if total % spt == 0 {
+            return Some((h, spt));
+        }
+    }
     let bps = num(c, "bytes_per_sector").filter(|&b| b > 0).unwrap_or(512);
     let (heads, spt) = mkfs_fat_default_geometry(total.saturating_mul(bps));
-    Some(if total % spt == 0 {
+    let (heads, spt) = if total % 63 == 0 {
+        let heads = if spt == 63 { heads } else { 255 };
+        if source.0.is_none() && !reports_64_32(dev) {
+            return None;
+        }
+        (heads, 63)
+    } else if total % spt == 0 {
         (heads, spt)
     } else if total % 32 == 0 {
         (64, 32)
     } else {
         (heads, (1..=63).rev().find(|s| total % s == 0).unwrap_or(1))
-    })
+    };
+    Some((source.0.unwrap_or(heads), spt))
+}
+
+/// Whether DEV is on a disk Linux gives 64 heads and 32 sectors to a track
+/// whatever its size: an NVMe namespace (the nvme driver's `getgeo`).
+fn reports_64_32(dev: &str) -> bool {
+    dev.strip_prefix("/dev/nvme").is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 /// The heads and sectors per track mkfs.fat 4.2 gives a disk of BYTES that

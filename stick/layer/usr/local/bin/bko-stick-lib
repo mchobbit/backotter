@@ -711,6 +711,9 @@ stacked_disks() {
 #   extra      TARGET DEV KIND            D9's: nothing mounts them, backed up
 #   esp_copies TARGET AT                  D9's ESP copies (E2): backed up from
 #                                         AT on the stick as TARGET
+#   be_copies  TARGET AT                  the inactive ZFS boot environments'
+#                                         datasets (F6): backed up from AT on
+#                                         the stick as TARGET (/run/bko-be/...)
 #   unmounted  TEXT                       not backed up, and why
 #   notes      TEXT
 #   opened     TEXT                       one line: what was opened
@@ -753,6 +756,10 @@ elif part == "extra":
 elif part == "esp_copies":
     for e in d.get("extra") or []:
         if e.get("kind") == "esp_copy" and e.get("at"):
+            print("\t".join(one(x) for x in (e.get("target"), e.get("at"))))
+elif part == "be_copies":
+    for e in d.get("extra") or []:
+        if e.get("kind") == "zfs_be" and e.get("at"):
             print("\t".join(one(x) for x in (e.get("target"), e.get("at"))))
 elif part == "unmounted":
     for u in d.get("unmounted") or []:
@@ -960,6 +967,33 @@ esp_copies_dir() {
     [[ $n -eq 0 || -n $dir ]] ||
         die "this bko-holt mounts the ESP copies in the tree, under its /run; this stick's bko-stick-backup backs them up from the stick only (E2): use a bko-holt from the same image"
     [[ -z $dir ]] || say "the ESP copies are on the stick at $dir: backed up as /run/bko-esp"
+}
+
+# be_copies_dir: BE_COPIES, the one directory on the stick that holds the
+# inactive ZFS boot environments source open mounted (F6; $SRC_DOC's
+# be_copies: each dataset at DIR/REL, backed up as /run/bko-be/REL), or
+# empty when there are none; dies when they aren't laid out so (a dataset
+# a backup of DIR as /run/bko-be would put elsewhere, or one in the tree).
+# shellcheck disable=SC2034  # BE_COPIES is the callers'
+be_copies_dir() {
+    local tgt at rel dir=
+    BE_COPIES=
+    while IFS=$'\t' read -r tgt at; do
+        rel=${tgt#/run/bko-be/}
+        # No empty, . or .. component in REL, nor a . or .. in AT (a name
+        # with .. in it, as void..old, is a component like any other).
+        [[ $tgt == /run/bko-be/?* && /$rel/ != *//* && /$rel/ != */./* && /$rel/ != */../* && $at == /* && $at/ != */./* && $at/ != */../* && $at != "$SRC" && $at != "$SRC"/* && $at == */"$rel" ]] ||
+            die "bko-holt source open put the boot environment $tgt at '$at': not one directory on the stick, outside the tree, that a backup as /run/bko-be puts at $tgt"
+        [[ -z $dir || $dir == "${at%/"$rel"}" ]] ||
+            die "bko-holt source open put the boot environments in two places (${dir}, ${at%/"$rel"})"
+        dir=${at%/"$rel"}
+    done < <(source_doc "$SRC_DOC" be_copies)
+    BE_COPIES=$dir
+    local n
+    n=$(source_doc "$SRC_DOC" extra | awk -F '\t' '$3 == "zfs_be"' | wc -l)
+    [[ $n -eq $(source_doc "$SRC_DOC" be_copies | wc -l) ]] ||
+        die "bko-holt source open mounted a boot environment without saying where on the stick"
+    [[ -z $dir ]] || say "the inactive ZFS boot environments are on the stick at $dir: backed up as /run/bko-be"
 }
 
 # source_refusal CODE DEV TEXT: bko-holt source open's refusal, in v1's words

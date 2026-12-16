@@ -3183,7 +3183,7 @@ fn chimera_uefi_zfs_thinkpad() {
     let asm = text(Stage::Assemble);
     let create = asm
         .lines()
-        .find(|l| l.starts_with("zpool create "))
+        .find(|l| l.contains("zpool create "))
         .expect(&asm);
     for w in [
         "-o feature@encryption=enabled",
@@ -3195,6 +3195,20 @@ fn chimera_uefi_zfs_thinkpad() {
     ] {
         assert!(create.contains(w), "{w}: {create}");
     }
+    // F6 (the user, 2026-12-16): made under the source's hostid, its label's
+    // 0x12345678, spl's put back after, so the labels (the export's too)
+    // carry the source's.
+    let set = create
+        .find("{ echo 305419896 > /sys/module/spl/parameters/spl_hostid; }")
+        .expect(create);
+    let made = create.find("zpool create ").expect(create);
+    let back = create.find(" 9>&-; s=$?; pb; exit $s").expect(create);
+    assert!(
+        create.contains(r#"pb() { trap "" HUP INT TERM; trap - EXIT; [ -z "$ho" ] || { echo "$ho" > /sys/module/spl/parameters/spl_hostid; }"#),
+        "{create}"
+    );
+    assert!(set < made && made < back && create.ends_with("exit $s'"), "{create}");
+    assert!(asm.contains("under the source's hostid 0x12345678"), "{asm}");
     assert!(asm.contains("zpool reguid -g 888 rpool\n"), "{asm}");
     // Encryption is inherited below the root, never set again.
     let all: String = [Stage::Assemble, Stage::Format, Stage::Mount]
@@ -9421,7 +9435,7 @@ fn proxmox_mirror_guest() {
     let asm = text(Stage::Assemble);
     assert!(
         asm.lines()
-            .any(|l| l.starts_with("zpool create ")
+            .any(|l| l.contains("zpool create ")
                 && l.contains("rpool mirror /dev/sda3 /dev/sdb3")),
         "{asm}"
     );

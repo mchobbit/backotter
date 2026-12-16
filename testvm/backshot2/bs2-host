@@ -1407,8 +1407,10 @@ def over_ram(path, c=None):
     ceiling in the RAM disk it overran its reservation and was stopped (bs2all-20261128-101037
     chimera-uefi-aceaefe152ccb7f6 on a 9.0 GiB host: 6 GiB of room and 4.8 of tables,
     9 reserved, 9.13 at its stop); on a host that takes SSD cases it works there instead,
-    reserved in full.  bs2's placement goes by source and never sees it: a rare case,
-    on the SSD lane one at a time.  False when the ceiling or the growth can't be read."""
+    reserved in full.  bs2's placement goes by source; its space preflight counts the
+    largest such case in the host's SSD lane (bs2 lane_gib(), room.py most(): the same
+    sum over the seeds the lead may draw), on the SSD lane one at a time.  False when the
+    ceiling or the growth can't be read."""
     from bs2lib import room as RM
     ceil = ceiling()
     if not ceil:

@@ -335,6 +335,7 @@ archiver_for() {{ echo rustic-bko; }}
 on_disk() {{ return 1; }}
 {own}{function(BS1_RESTORE, "kept_refusal")}{function(BS1_RESTORE, "load_wiped")}
 {re.search(r"^LOAD_WIPES_PY='.*?^'$", BS1_RESTORE.read_text(), re.M | re.S).group(0)}
+{re.search(r"^SOURCE_DISK_PY='.*?^'$", BS1_RESTORE.read_text(), re.M | re.S).group(0)}
 {lines(BS1_RESTORE, 'step "planning the restore"', 'bko-holt load skipped what it had to redo: $skipped"' + chr(10) + 'fi')}
 echo "WIPED=$WIPED"
 """)

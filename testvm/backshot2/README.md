@@ -439,7 +439,8 @@ for the UEFI sources, bs2's `UEFI`; each case reserves its source's room,
 cinqcent (29.0 23.2), copland, cage and czerny (9.0 10.1), not choubox
 (3.0 6.0), which bs2's `held()` leaves out for these sources, saying so,
 though its cache has both guests; `BS2_HOLT=PATH` runs another bko-holt on
-the hosts).  A queued case whose `cmp-run.sh` fails before the case writes
+the hosts, and `BS2_PLANNER=PATH` another bs2_plan for tier 0, both passed
+on to every host command, `bs2`'s `PASS_VARS`).  A queued case whose `cmp-run.sh` fails before the case writes
 its row (a reservation refused) gets a HARNESS row in `tierN-queue.jsonl`
 from the queue, so `bs2 status` counts it rather than losing it.  Its first run,
 bs2a-20261124-1028, found fail-006 (load kept grubx64.efi's "(,gpt3)"

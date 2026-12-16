@@ -281,6 +281,52 @@ pub fn for_each_device_mut(v: &mut Value, mut f: impl FnMut(&mut Value)) {
     }
 }
 
+/// A dump from before `rewrite-1`'s fix resolved a UEFI boot entry's
+/// partition (`boot.efi.entries[].partition.device`) on GPT only: an entry
+/// on a dos disk (HD(N,MBR,SIGNATURE,...)) has `device` null, so load made
+/// no entry for it.  Each such entry on a primary partition (1-4) gets the
+/// partition of the one layout disk whose `disk_signature` is SIGNATURE,
+/// as `efi::boot_json` now resolves it (the kernel's SIGNATURE-NN).
+fn mbr_efi_entry_devices(v: &mut Value, disks: &[Disk]) {
+    let Some(entries) = v
+        .at_mut(&["boot", "efi", "entries"])
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for e in entries {
+        let Some(p) = e.get_mut("partition") else {
+            continue;
+        };
+        if s(p, "table").as_deref() != Some("dos")
+            || !p.get("device").is_none_or(Value::is_null)
+        {
+            continue;
+        }
+        let (Some(sig), Some(num)) = (
+            s(p, "uuid").and_then(|u| u32::from_str_radix(&u, 16).ok()),
+            p.get_u64_lenient("number"),
+        ) else {
+            continue;
+        };
+        if sig == 0 || !(1..=4).contains(&num) {
+            continue;
+        }
+        let id = format!("0x{sig:08x}");
+        let mut on = disks.iter().filter(|d| {
+            d.table
+                .as_ref()
+                .is_some_and(|t| t.kind == TableKind::Mbr && t.id.as_deref() == Some(id.as_str()))
+        });
+        let (Some(d), None) = (on.next(), on.next()) else {
+            continue;
+        };
+        if let Some(part) = d.parts.iter().find(|x| u64::from(x.number) == num) {
+            p.put("device", part.name.as_str());
+        }
+    }
+}
+
 /// A dump from before `r2stacks-1`'s fix may give an LVM physical volume on
 /// an md array with metadata 1.0 or 0.90 (whose data starts at its members'
 /// start) as one of the array's members: LVM refuses an md member, so the
@@ -447,6 +493,7 @@ impl Layout {
         }
         let mut v = v;
         pv_on_md_member(&mut v);
+        mbr_efi_entry_devices(&mut v, &disks);
         Ok(Self { v, disks })
     }
 

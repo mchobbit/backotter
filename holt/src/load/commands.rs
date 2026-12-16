@@ -11590,6 +11590,29 @@ impl Builder<'_> {
         "debian".into()
     }
 
+    /// The layout disk with a dos table whose signature is UEFI entry E's
+    /// (HD(N,MBR,SIGNATURE,...)), if exactly one has it.
+    fn dos_disk_of_entry(&self, e: &Value) -> Option<String> {
+        if e.at(&["partition", "table"]).and_then(Value::as_str) != Some("dos") {
+            return None;
+        }
+        let sig = e
+            .at(&["partition", "uuid"])
+            .and_then(Value::as_str)
+            .and_then(|u| u32::from_str_radix(u, 16).ok())
+            .filter(|&n| n != 0)?;
+        let id = format!("0x{sig:08x}");
+        let mut on = self.layout.disks.iter().filter(|d| {
+            d.table.as_ref().is_some_and(|t| {
+                t.kind == TableKind::Mbr && t.id.as_deref() == Some(id.as_str())
+            })
+        });
+        match (on.next(), on.next()) {
+            (Some(d), None) => Some(d.name.clone()),
+            _ => None,
+        }
+    }
+
     /// The source's boot entries on the restored disks, created in reverse
     /// `BootOrder` so that the first ends up first (efibootmgr puts each new
     /// one at the front), each with its optional data.
@@ -11625,6 +11648,16 @@ impl Builder<'_> {
                 s(e, "file"),
                 e.at(&["partition", "device"]).and_then(Value::as_str),
             ) else {
+                // An entry on one of the layout's dos disks whose partition
+                // isn't known (a logical one: efibootmgr makes MBR entries
+                // for partitions 1-4 only) is said, not dropped unseen.
+                if let (Some(file), Some(n), Some(disk)) = (
+                    s(e, "file"),
+                    e.at(&["partition", "number"]).and_then(Value::as_u64),
+                    self.dos_disk_of_entry(e),
+                ) {
+                    self.notes.push(format!("UEFI entry {desc:?} ({file}, partition {n} of {disk}'s dos table) isn't recreated: efibootmgr can't name that partition. Unless the restored ESP has a loader at the fallback path (EFI/BOOT), firmware with other NVRAM (a new board, a reset) finds nothing to boot: make the entry by hand after the restore (efibootmgr --create), or install the loader with --removable"));
+                }
                 continue;
             };
             // proxmox-boot-tool init's bootctl install makes this one (the

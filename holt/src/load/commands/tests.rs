@@ -9421,6 +9421,85 @@ fn audit_rewrite1_uefi_on_a_dos_disk_gets_its_boot_entry() {
     );
 }
 
+/// rewrite-1's fix for a dump made before it: an entry on a dos disk has
+/// `partition.device` null there, and load finds the partition by the dos
+/// disk's signature and the entry's number.  One on a partition efibootmgr
+/// can't name (a logical one) is said in a note, not dropped unseen.
+#[test]
+fn an_older_dumps_dos_disk_entry_is_made_or_said() {
+    use crate::json::Value;
+    let mut v = crate::json::parse(&sample::bios_mbr()).unwrap();
+    for (at, key, json) in [
+        (&[][..], "firmware", r#"{"mode": "uefi"}"#),
+        (
+            &["storage", "disks", "0", "partitions", "0"],
+            "type",
+            r#""0xef""#,
+        ),
+        (
+            &["storage", "disks", "0", "partitions", "0"],
+            "content",
+            r#"{"type": "vfat", "usage": "filesystem", "uuid": "ABCD-1234", "label": null}"#,
+        ),
+        (&["storage", "fstab", "1"], "spec", r#""UUID=ABCD-1234""#),
+        (&["storage", "fstab", "1"], "file", r#""/boot/efi""#),
+        (&["storage", "fstab", "1"], "type", r#""vfat""#),
+        (&["storage", "fstab", "1"], "options", r#""umask=0077""#),
+        (
+            &["boot"],
+            "loader",
+            r#"{"name": "grub", "firmware": "uefi", "via_shim": true}"#,
+        ),
+        (&["boot"], "grub", r#"{"dir": "/boot/grub"}"#),
+        (
+            &["boot"],
+            "esps",
+            r#"[{"device": "vda1", "mounted_at": "/boot/efi", "contents": {"files": [{"path": "EFI/debian/shimx64.efi"}, {"path": "EFI/debian/grubx64.efi"}, {"path": "EFI/debian/grub.cfg"}]}}]"#,
+        ),
+        (
+            &["boot"],
+            "efi",
+            r#"{"boot_current": "0000", "boot_order": ["0000"], "entries": [{"number": "0000", "description": "debian", "active": true, "in_boot_order": 0, "device_path": "HD(1,MBR,1f2e3d4c,0x800,0x100000)/File(\\EFI\\debian\\shimx64.efi)", "partition": {"number": 1, "table": "dos", "uuid": "1f2e3d4c", "start_lba": 2048, "sectors": 1048576, "device": null}, "file": "\\EFI\\debian\\shimx64.efi", "optional_data_bytes": 0}]}"#,
+        ),
+    ] {
+        v.at_mut(at)
+            .unwrap()
+            .put(key, crate::json::parse(json).unwrap());
+    }
+    let plan = |v: &Value| {
+        let b = built_from(&v.compact(), &[]);
+        (text(b.stage(Stage::Boot)), b.notes.join("\n"), b.problems.clone())
+    };
+    let made = "efibootmgr --quiet --create --disk /dev/vdb --part 1 --label debian --loader '\\EFI\\debian\\shimx64.efi'\n";
+    let (bt, n, p) = plan(&v);
+    assert!(p.is_empty() && bt.contains(made), "{p:?}\n{n}\n{bt}");
+    assert!(!n.contains("isn't recreated"), "{n}");
+
+    // Another signature: no disk of the layout's, so nothing is made and
+    // nothing said, as for any entry off the layout's disks.
+    let mut other = v.clone();
+    other
+        .at_mut(&["boot", "efi", "entries", "0", "partition"])
+        .unwrap()
+        .put("uuid", "0badf00d");
+    let (bt, n, p) = plan(&other);
+    assert!(p.is_empty() && !bt.contains("efibootmgr --quiet --create"), "{p:?}\n{bt}");
+    assert!(!n.contains("isn't recreated"), "{n}");
+
+    // A logical partition of the layout's dos disk: said.
+    let mut logical = v.clone();
+    logical
+        .at_mut(&["boot", "efi", "entries", "0", "partition"])
+        .unwrap()
+        .put("number", 5u64);
+    let (bt, n, p) = plan(&logical);
+    assert!(p.is_empty() && !bt.contains("efibootmgr --quiet --create"), "{p:?}\n{bt}");
+    assert!(
+        n.contains("UEFI entry \"debian\" (\\EFI\\debian\\shimx64.efi, partition 5 of vda's dos table) isn't recreated"),
+        "{n}"
+    );
+}
+
 /// Audit rewrite-3: rEFInd reads `PikaOS`'s kernels from its ext4 /boot with
 /// the one driver on the ESP, `ext4_x64.efi` (rEFInd has none for XFS at
 /// all), so --reformat may not make that filesystem another type, as it may

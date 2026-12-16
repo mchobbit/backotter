@@ -524,10 +524,22 @@ pub(crate) fn boot_json(sys: &Sys, partuuid_to_dev: &dyn Fn(&str) -> Option<Stri
                             .set("sectors", *size)
                             .set(
                                 "device",
-                                if *format == 2 {
-                                    partuuid_to_dev(signature)
-                                } else {
-                                    None
+                                match *format {
+                                    2 => partuuid_to_dev(signature),
+                                    // MBR: the kernel's PARTUUID of a
+                                    // primary partition, SIGNATURE-NN.  A
+                                    // logical one (5 on) isn't looked up:
+                                    // the firmware's and the kernel's
+                                    // numbers of those needn't agree.  Nor
+                                    // is a zero signature, which names no
+                                    // one disk.
+                                    1 if signature.len() == 8
+                                        && signature != "00000000"
+                                        && (1..=4).contains(partition) =>
+                                    {
+                                        partuuid_to_dev(&format!("{signature}-{partition:02x}"))
+                                    }
+                                    _ => None,
                                 },
                             ),
                     );
@@ -739,6 +751,70 @@ mod tests {
         assert_eq!(
             parse_device_paths(&mbr_hd)[0][0].text(),
             "HD(2,MBR,1234abcd,0x0,0x0)"
+        );
+    }
+
+    /// rewrite-1's fix: an entry on a dos disk, HD(N,MBR,SIGNATURE,...),
+    /// names its partition by the kernel's PARTUUID SIGNATURE-NN, for a
+    /// primary partition and a signature that isn't zero only.
+    #[test]
+    fn an_mbr_entrys_partition_is_its_partuuid() {
+        let ucs2 = |s: &str| -> Vec<u8> {
+            s.encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect()
+        };
+        let var = |part: u32, sig: u32| {
+            let file = ucs2(r"\EFI\debian\shimx64.efi");
+            let mut path = vec![4u8, 1, 42, 0];
+            path.extend(part.to_le_bytes());
+            path.extend(2048u64.to_le_bytes());
+            path.extend(1_048_576u64.to_le_bytes());
+            path.extend(sig.to_le_bytes());
+            path.extend([0; 12]);
+            path.extend([1, 1]);
+            path.extend([4, 4]);
+            path.extend((file.len() as u16 + 4).to_le_bytes());
+            path.extend(&file);
+            path.extend([0x7f, 0xff, 4, 0]);
+            let mut v = vec![7u8, 0, 0, 0, 1, 0, 0, 0];
+            v.extend((path.len() as u16).to_le_bytes());
+            v.extend(ucs2("debian"));
+            v.extend(&path);
+            v
+        };
+        let at = |n: &str| format!("/sys/firmware/efi/efivars/{n}-{GLOBAL}");
+        let t = Tree::new("efi-mbr");
+        t.file(&at("Boot0000"), var(2, 0x48e4_2272))
+            .file(&at("Boot0001"), var(5, 0x48e4_2272))
+            .file(&at("Boot0002"), var(1, 0))
+            .file(&at("BootOrder"), [7u8, 0, 0, 0, 0, 0, 1, 0, 2, 0]);
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let lookup = |u: &str| {
+            asked.borrow_mut().push(u.to_string());
+            match u {
+                "48e42272-02" => Some("vda2".to_string()),
+                "48e42272-05" => Some("vda5".to_string()),
+                "00000000-01" => Some("vdz1".to_string()),
+                _ => None,
+            }
+        };
+        let b = boot_json(&s, &lookup);
+        let dev = |i: &str| {
+            b.at(&["entries", i, "partition", "device"])
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        assert_eq!(dev("0").as_deref(), Some("vda2"));
+        assert_eq!(dev("1"), None, "a logical partition");
+        assert_eq!(dev("2"), None, "a zero signature");
+        assert_eq!(*asked.borrow(), vec!["48e42272-02".to_string()]);
+        assert_eq!(
+            b.at(&["entries", "0", "partition", "table"])
+                .and_then(Value::as_str),
+            Some("dos")
         );
     }
 

@@ -6,7 +6,8 @@
 //! files, the install ID, the run lock, the private mount namespace, and
 //! `--version --json` (BB1); the rustic-bko driver (BB2, rustic/);
 //! system.json, `snapshot_root`, `sequence` and `layouts_since` (BB3,
-//! system.rs and rootmeta.rs).  No command calls the last two yet.  Every
+//! system.rs and rootmeta.rs); the local store's files and the runs' log
+//! folders (BB4, store.rs).  No command calls the last three yet.  Every
 //! other command, and a run past its first checks, exits 1 "not built
 //! yet": nothing pretends to back up.
 
@@ -23,6 +24,7 @@ pub mod rootmeta;
 pub mod run;
 pub mod rustic;
 pub mod state;
+pub mod store;
 pub mod system;
 
 use cli::Command;

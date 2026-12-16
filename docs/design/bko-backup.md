@@ -804,6 +804,60 @@ this spec left it open:
   contents excluded from the backup (the folder kept), so a daily run
   doesn't read every pack's index again.  Said at setup.
 
+*Built (BB4, backup/src/store.rs; nothing calls it until BB6's step 15).*
+Where this spec left it open:
+- `Store::open` makes `backotter/` (0755), its `store.json`
+  (`{"format": "backotter-store", "schema": 1, "created"}`, bko-store's
+  keys) and README.txt where missing, and `machines/` (0755); existing
+  ones are kept as they are, so a store bko-stick-backup made is shared.
+  A `store.json` that isn't a schema 1 `backotter-store` document
+  (another program's `backotter/`, or a later schema) is refused and
+  nothing is written.  The machine's folder is made 0700.
+- The drive may be writable by other users (a desktop's automounted
+  drive) and the tool runs as root: no link is followed and no FIFO
+  opened.  Each folder is opened `O_NOFOLLOW | O_NONBLOCK` and checked,
+  every name in it is reached through that open folder
+  (`/proc/self/fd/N/NAME`), and a file is written as the state files are
+  (new, synced, renamed over the old, the folder synced), so a link at
+  its name is replaced, never written through.  Nothing is `chmod`ed
+  (FAT and exFAT refuse it): modes are given at creation.
+- The store's README.txt is the tool's own text, true of both tools
+  (bko-store's says the password is stored nowhere; a machine that backs
+  itself up keeps it in `/var/lib/backotter`).  Whichever tool makes the
+  store writes it, once.
+- backups.txt is bko-store's `backups-txt`, byte for byte, from the same
+  `snapshots --json`, each line with its snapshot's own hostname, plus
+  its `partial:N` tags after the `excluded:` ones (bko-store leaves them
+  out).  The machine's README.txt is written only once a checked
+  snapshot exists (bko-store's scan takes a README.txt to mean one,
+  `finished`): its `Machine: HOST, OS` line (what the scan shows), the
+  checked and the newest snapshot, the disks (the dump's names, sizes,
+  models, serials), what was excluded or left out, and the restore by
+  hand as bko-stick-backup's, adapted: the store mounted by its file
+  system's UUID, `luks-headers` and `--luks-header-dir` when headers were
+  kept, `--key-file` with "the passphrase each volume had when that
+  backup was made" (see "Secrets"), the recovery words when setup made
+  them, and that the rescue may name the disks otherwise.
+- Logs: a run's folder is `YYYYMMDD-HHMMSS` (UTC, bko-stick-backup's
+  stamp; `-2`, `-3`, ... on a clash), 0700, in `/var/log/backotter` and
+  in the store's `logs/`, where step 15 copies the run's folder (plain
+  files 0600, folders 0700, links left out).  The newest 30 are kept in
+  both (this spec said so of `/var/log/backotter` only; a daily timer
+  would otherwise grow the store's without end), never the run's own
+  folder pruned, whatever the clock says.
+- Proof: backup/tests/store_files.rs (backups.txt line for line against
+  `bko-store backups-txt`; bko-store's own scanner, `store_machines`,
+  and `machine-info` reading a store this wrote; a store `bko-store
+  store-init` made taken as it is) and store_scan.rs, run by
+  store-scan.sh: ext4 on a partitioned loop device, mounted in a mount
+  namespace of its own, a store around a real rustic-bko repository (two
+  backups with system.json, one checked), found by `bko-store scan
+  --no-mount --json` and by the real bko-rescue on a pty
+  (rescue_found.py): its found list's row, the password opening the
+  repository, Which backup? listing the machine's backups.  `--no-mount`
+  (a wrapper adds it for bko-rescue) so a shared host's other disks are
+  never mounted.
+
 ## Stick update
 
 After a pass, if a stick is plugged in (`--no-stick` skips it):

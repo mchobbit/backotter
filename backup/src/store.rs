@@ -1,0 +1,1463 @@
+//! The local store's own files (docs/design/bko-backup.md, "Targets and
+//! repository layout"; docs/design/backup-store.md): on a local drive the
+//! repository lives in backup-store.md's one layout, so bko-rescue's scan
+//! (`bko-store scan --json`) finds it as it finds a stick's backups:
+//!
+//! ```text
+//! <top of the file system>/backotter/
+//!   README.txt                what this is, how to restore by hand
+//!   store.json                {"format": "backotter-store", "schema": 1, "created": ...}
+//!   machines/<install-id>/
+//!     repo/                   the rustic repository
+//!     backups.txt             one line per snapshot, rewritten from the repository
+//!     README.txt              the machine, its disks, how to restore it
+//!     logs/<UTC stamp>/       each run's logs
+//! ```
+//!
+//! The drive may be one other users can write to (a desktop's
+//! automounted drive), and this tool runs as root, so nothing here
+//! follows a symbolic link or opens a FIFO: every directory is opened
+//! `O_NOFOLLOW | O_NONBLOCK` and checked to be one, and every name below
+//! it is reached through that open directory (`/proc/self/fd/N/NAME`),
+//! never by a path a link could redirect.  Files are written as state.rs
+//! writes its own (a new file, synced, renamed over the old, the directory
+//! synced), but with no `chmod` of anything, which FAT and exFAT refuse.
+//!
+//! `/var/log/backotter/<UTC stamp>/` (the newest 30 kept) is the same
+//! kind of folder (`Logs`), its runs copied into the store's `logs/`.
+
+use crate::installid::InstallId;
+use crate::rustic::parse::Snapshot;
+use bko_holt::json::{self, Obj, Value};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+/// The store's folder at the top of its file system.
+pub const STORE: &str = "backotter";
+/// store.json's `format` (bko-store's `FORMAT_STORE`).
+pub const FORMAT: &str = "backotter-store";
+pub const SCHEMA: u64 = 1;
+pub const STORE_JSON: &str = "store.json";
+pub const README: &str = "README.txt";
+pub const MACHINES: &str = "machines";
+pub const REPO: &str = "repo";
+pub const BACKUPS_TXT: &str = "backups.txt";
+pub const LOGS: &str = "logs";
+/// The run's own logs on the machine (Run sequence).
+pub const LOG_DIR: &str = "/var/log/backotter";
+/// How many runs' logs are kept, on the machine and in the store.
+pub const LOGS_KEPT: usize = 30;
+
+/// The most of store.json read.
+const STORE_JSON_MAX: u64 = 64 << 10;
+
+/// The store's own README.txt, written where there is none.  Unlike
+/// bko-store's, it is true of a machine that backs itself up too (its
+/// password is kept on it) as well as of a stick's backup (kept nowhere):
+/// whichever tool makes the store writes this file, once.
+pub const STORE_README: &str = "\
+BackOtter backups.
+
+This folder holds the backups BackOtter made of one or more computers, one
+folder per computer under machines/, named by the computer's install ID
+(/var/lib/backotter/install-id on it, or root-<UUID> for a computer that never
+ran BackOtter: its root filesystem's UUID).
+
+Each machines/<ID>/ has:
+  repo/         a rustic repository (restic reads it too), encrypted with the
+                password set when it was made.  Without that password (or the
+                recovery words, where they were made), nobody can read these
+                backups.  A computer that backs itself up (bko-backup) keeps a
+                copy of it in /var/lib/backotter, lost with its disks; a rescue
+                stick's backup keeps it nowhere.
+  README.txt    the computer's name, its system and disks, and how to restore it
+  backups.txt   one line per backup: its name, whether its read-back check
+                passed (\"checked\"), the computer's name, the snapshot's ID
+  logs/         each backup run's logs
+
+Each backup (snapshot) carries the computer's disk layout in
+/.bko-holt/system.json, so it can be restored onto empty disks by itself.
+
+To restore: boot the computer from a BackOtter rescue stick and choose the
+restore; it finds this folder on the disks it can see.  By hand, see the
+computer's README.txt.
+";
+
+// ---- directories reached without following links ----------------------------
+
+/// `O_NOFOLLOW | O_NONBLOCK` (Linux's differ by architecture; bko-holt's
+/// sys.rs keeps the same table): a link is refused, a FIFO doesn't block.
+#[cfg(target_os = "linux")]
+const NOFOLLOW_NONBLOCK: i32 = if cfg!(any(
+    target_arch = "aarch64",
+    target_arch = "arm",
+    target_arch = "powerpc",
+    target_arch = "powerpc64"
+)) {
+    0o100_000 | 0o4000
+} else {
+    0o400_000 | 0o4000
+};
+
+/// A directory held open: every name in it is reached through it.
+#[derive(Debug)]
+struct Dir {
+    f: File,
+    /// Its path as given, for messages.
+    shown: PathBuf,
+}
+
+/// Opens P without following a link at its last component and without
+/// blocking on a FIFO; None when nothing is there.
+#[cfg(target_os = "linux")]
+fn open_nofollow(p: &Path, shown: &Path) -> Result<Option<File>, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(NOFOLLOW_NONBLOCK)
+        .open(p)
+    {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // ELOOP: the last component is a link.
+        Err(e) if e.raw_os_error() == Some(40) => {
+            Err(format!("{} is a symbolic link", shown.display()))
+        }
+        Err(e) => Err(format!("{}: {e}", shown.display())),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_nofollow(_: &Path, shown: &Path) -> Result<Option<File>, String> {
+    Err(format!("{}: the store is Linux's", shown.display()))
+}
+
+impl Dir {
+    /// The directory at P (its last component not a link).
+    fn open(p: &Path) -> Result<Self, String> {
+        let f = open_nofollow(p, p)?.ok_or_else(|| format!("{} isn't there", p.display()))?;
+        Self::checked(f, p.to_path_buf())
+    }
+
+    fn checked(f: File, shown: PathBuf) -> Result<Self, String> {
+        let m = f
+            .metadata()
+            .map_err(|e| format!("{}: {e}", shown.display()))?;
+        if !m.is_dir() {
+            return Err(format!("{} isn't a directory", shown.display()));
+        }
+        Ok(Dir { f, shown })
+    }
+
+    /// NAME in it, through the open directory.
+    fn at(&self, name: &str) -> PathBuf {
+        use std::os::fd::AsRawFd;
+        PathBuf::from(format!("/proc/self/fd/{}/{name}", self.f.as_raw_fd()))
+    }
+
+    fn shown(&self, name: &str) -> PathBuf {
+        self.shown.join(name)
+    }
+
+    /// The directory NAME in it, made (MODE, less the umask) when missing.
+    fn sub(&self, name: &str, mode: u32) -> Result<Self, String> {
+        use std::os::unix::fs::DirBuilderExt;
+        name_ok(name)?;
+        match std::fs::DirBuilder::new().mode(mode).create(self.at(name)) {
+            Ok(()) => self.sync()?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("can't make {}: {e}", self.shown(name).display())),
+        }
+        self.sub_existing(name)?
+            .ok_or_else(|| format!("{} went away", self.shown(name).display()))
+    }
+
+    /// The directory NAME in it, if there is one.
+    fn sub_existing(&self, name: &str) -> Result<Option<Self>, String> {
+        name_ok(name)?;
+        let shown = self.shown(name);
+        match open_nofollow(&self.at(name), &shown)? {
+            Some(f) => Self::checked(f, shown).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether NAME is there, as anything (a link not followed).
+    fn has(&self, name: &str) -> Result<bool, String> {
+        match std::fs::symlink_metadata(self.at(name)) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("{}: {e}", self.shown(name).display())),
+        }
+    }
+
+    /// The plain file NAME, up to MAX bytes; None when it isn't there.
+    fn read(&self, name: &str, max: u64) -> Result<Option<Vec<u8>>, String> {
+        let shown = self.shown(name);
+        let Some(f) = open_nofollow(&self.at(name), &shown)? else {
+            return Ok(None);
+        };
+        let m = f
+            .metadata()
+            .map_err(|e| format!("{}: {e}", shown.display()))?;
+        if !m.is_file() {
+            return Err(format!("{} isn't a plain file", shown.display()));
+        }
+        if m.len() > max {
+            return Err(format!("{} is over {max} bytes", shown.display()));
+        }
+        let mut b = Vec::new();
+        f.take(max + 1)
+            .read_to_end(&mut b)
+            .map_err(|e| format!("{}: {e}", shown.display()))?;
+        if b.len() as u64 > max {
+            return Err(format!("{} is over {max} bytes", shown.display()));
+        }
+        Ok(Some(b))
+    }
+
+    fn sync(&self) -> Result<(), String> {
+        self.f
+            .sync_all()
+            .map_err(|e| format!("can't sync {}: {e}", self.shown.display()))
+    }
+
+    /// BYTES as NAME (MODE, less the umask): into `NAME.new`, synced,
+    /// renamed over NAME (a link there replaced, never followed), the
+    /// directory synced.
+    fn write(&self, name: &str, bytes: &[u8], mode: u32) -> Result<(), String> {
+        name_ok(name)?;
+        let tmp_name = format!("{name}.new");
+        let tmp = self.at(&tmp_name);
+        let err = |e: std::io::Error| format!("can't write {}: {e}", self.shown(name).display());
+        match std::fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(err(e)),
+        }
+        let written = (|| {
+            let mut f = new_file(&tmp, mode)?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, self.at(name))
+        })();
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err(e));
+        }
+        self.sync()
+    }
+
+    /// BYTES as NAME when there is nothing by that name; whether it wrote.
+    fn write_if_missing(&self, name: &str, bytes: &[u8], mode: u32) -> Result<bool, String> {
+        name_ok(name)?;
+        if self.has(name)? {
+            return Ok(false);
+        }
+        self.write(name, bytes, mode).map(|()| true)
+    }
+
+    /// The names in it, sorted (`.` and `..` left out).
+    fn names(&self) -> Result<Vec<String>, String> {
+        let rd = std::fs::read_dir(self.at("."))
+            .map_err(|e| format!("can't list {}: {e}", self.shown.display()))?;
+        let mut out = Vec::new();
+        for e in rd {
+            let e = e.map_err(|e| format!("can't list {}: {e}", self.shown.display()))?;
+            if let Some(n) = e.file_name().to_str() {
+                out.push(n.to_string());
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+}
+
+/// A new file at P (MODE, less the umask), never through a link or over
+/// anything there.
+fn new_file(p: &Path, mode: u32) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(p)
+}
+
+/// A name in a directory: one component, not `.` or `..`.
+fn name_ok(name: &str) -> Result<(), String> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err(format!("{name:?} isn't a file name"));
+    }
+    Ok(())
+}
+
+// ---- the store ----------------------------------------------------------------
+
+/// store.json's text: bko-store's three keys, in its order.
+pub fn store_json(created: &str) -> String {
+    Obj::new()
+        .set("format", FORMAT)
+        .set("schema", SCHEMA)
+        .set("created", created)
+        .build()
+        .pretty()
+}
+
+/// Whether TEXT is a store.json this tool writes into: format
+/// `backotter-store`, schema 1.
+///
+/// # Errors
+///
+/// What it is instead.
+pub fn check_store_json(text: &str) -> Result<(), String> {
+    let v = json::parse(text.trim()).map_err(|_| "isn't JSON".to_string())?;
+    if v.get_str("format") != Some(FORMAT) {
+        return Err(format!("isn't a {FORMAT} document"));
+    }
+    match v.get_u64("schema") {
+        Some(SCHEMA) => Ok(()),
+        Some(n) => Err(format!(
+            "is of schema {n}, a later BackOtter's: this bko-backup writes schema {SCHEMA}"
+        )),
+        None => Err("has no schema".into()),
+    }
+}
+
+/// A local store: `backotter/` at the top of a file system.
+#[derive(Debug)]
+pub struct Store {
+    machines: Dir,
+    path: PathBuf,
+}
+
+impl Store {
+    /// The store at the top of the file system mounted at TOP, made where
+    /// missing: `backotter/` (0755), its store.json (`created` NOW, RFC
+    /// 3339) and README.txt, and `machines/` (0755).  An existing
+    /// store.json and README.txt are kept as they are (bko-store's
+    /// `store-init`).
+    ///
+    /// # Errors
+    ///
+    /// TOP isn't a directory; `backotter/`, `machines/` or a store file is
+    /// a link or of the wrong kind; store.json isn't a schema 1
+    /// `backotter-store` document (another program's folder, or a store
+    /// of a later schema); or a write failed.
+    pub fn open(top: &Path, now: &str) -> Result<Self, String> {
+        let fs = Dir::open(top)?;
+        let store = fs.sub(STORE, 0o755)?;
+        match store.read(STORE_JSON, STORE_JSON_MAX)? {
+            Some(b) => {
+                let t = String::from_utf8(b)
+                    .map_err(|_| format!("{} isn't text", store.shown(STORE_JSON).display()))?;
+                check_store_json(&t).map_err(|e| {
+                    format!(
+                        "{} {e}: not a store this tool writes into",
+                        store.shown(STORE_JSON).display()
+                    )
+                })?;
+            }
+            None => store.write(STORE_JSON, store_json(now).as_bytes(), 0o644)?,
+        }
+        store.write_if_missing(README, STORE_README.as_bytes(), 0o644)?;
+        let machines = store.sub(MACHINES, 0o755)?;
+        Ok(Store {
+            path: store.shown.clone(),
+            machines,
+        })
+    }
+
+    /// `.../backotter`.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The machine's folder (0700 when made): its repository, backups.txt,
+    /// README.txt and logs.
+    ///
+    /// # Errors
+    ///
+    /// It can't be made, or is a link or not a directory.
+    pub fn machine(&self, id: &InstallId) -> Result<Machine, String> {
+        let dir = self.machines.sub(id.as_str(), 0o700)?;
+        Ok(Machine {
+            path: dir.shown.clone(),
+            dir,
+        })
+    }
+}
+
+/// A machine's folder in a store.
+#[derive(Debug)]
+pub struct Machine {
+    dir: Dir,
+    path: PathBuf,
+}
+
+impl Machine {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The repository's path (`repo/`), for rustic-bko; `rustic-bko init`
+    /// makes it.
+    ///
+    /// # Errors
+    ///
+    /// Something is there that isn't a directory, or is a link.
+    pub fn repo(&self) -> Result<PathBuf, String> {
+        self.dir.sub_existing(REPO)?;
+        Ok(self.path.join(REPO))
+    }
+
+    /// backups.txt rewritten from the repository's snapshots (`backups_txt`).
+    ///
+    /// # Errors
+    ///
+    /// It couldn't be written; the old one is then as it was.
+    pub fn write_backups_txt(&self, snaps: &[Snapshot]) -> Result<(), String> {
+        self.dir
+            .write(BACKUPS_TXT, backups_txt(snaps).as_bytes(), 0o644)
+    }
+
+    /// The machine's README.txt (`readme`'s text).  Written only once a
+    /// backup is checked: bko-store's scan takes a README.txt to mean one
+    /// was (its `finished`).
+    ///
+    /// # Errors
+    ///
+    /// It couldn't be written; the old one is then as it was.
+    pub fn write_readme(&self, text: &str) -> Result<(), String> {
+        self.dir.write(README, text.as_bytes(), 0o644)
+    }
+
+    /// Its `logs/` (0700 when made).
+    ///
+    /// # Errors
+    ///
+    /// As `Store::machine`.
+    pub fn logs(&self) -> Result<Logs, String> {
+        Ok(Logs {
+            dir: self.dir.sub(LOGS, 0o700)?,
+        })
+    }
+}
+
+// ---- logs -----------------------------------------------------------------------
+
+/// A folder of runs' logs, one folder a run named by its UTC stamp
+/// (`log_stamp`): `/var/log/backotter`, or a store's `logs/`.
+#[derive(Debug)]
+pub struct Logs {
+    dir: Dir,
+}
+
+impl Logs {
+    /// The folder at P (0700 when made; its parent must be there).
+    ///
+    /// # Errors
+    ///
+    /// It can't be made, or is a link or not a directory.
+    pub fn open(p: &Path) -> Result<Self, String> {
+        let parent = p
+            .parent()
+            .filter(|x| !x.as_os_str().is_empty())
+            .ok_or_else(|| format!("{} has no parent", p.display()))?;
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("{} names no folder", p.display()))?;
+        Ok(Logs {
+            dir: Dir::open(parent)?.sub(name, 0o700)?,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.dir.shown
+    }
+
+    /// A new run's folder (0700), named STAMP, or `STAMP-2`, `STAMP-3`, ...
+    /// when that is taken; its name.
+    ///
+    /// # Errors
+    ///
+    /// STAMP isn't one, or no folder could be made.
+    pub fn new_run(&self, stamp: &str) -> Result<String, String> {
+        if !is_log_name(stamp) {
+            return Err(format!("{stamp:?} isn't a run's stamp"));
+        }
+        for n in 1..=99 {
+            let name = if n == 1 {
+                stamp.to_string()
+            } else {
+                format!("{stamp}-{n}")
+            };
+            if self.dir.has(&name)? {
+                continue;
+            }
+            self.dir.sub(&name, 0o700)?;
+            return Ok(name);
+        }
+        Err(format!(
+            "{}: 99 runs' folders named {stamp} already",
+            self.path().display()
+        ))
+    }
+
+    /// The path of the run's folder NAME.
+    pub fn run_path(&self, name: &str) -> PathBuf {
+        self.dir.shown(name)
+    }
+
+    /// Removes the runs' folders but the newest KEEP (by name) and EXCEPT
+    /// (the run's own, newest or not: a clock set back names it earlier);
+    /// anything not named as a run's folder is left alone.  The names
+    /// removed.
+    ///
+    /// # Errors
+    ///
+    /// The folder can't be listed, or one couldn't be removed.
+    pub fn prune(&self, keep: usize, except: &str) -> Result<Vec<String>, String> {
+        let runs: Vec<String> = self
+            .dir
+            .names()?
+            .into_iter()
+            .filter(|n| is_log_name(n) && n != except)
+            .collect();
+        let keep_others = keep.saturating_sub(1);
+        let n = runs.len().saturating_sub(keep_others);
+        let mut gone = Vec::new();
+        for name in runs.into_iter().take(n) {
+            // remove_dir_all removes a link itself, never what it names.
+            std::fs::remove_dir_all(self.dir.at(&name))
+                .map_err(|e| format!("can't remove {}: {e}", self.dir.shown(&name).display()))?;
+            gone.push(name);
+        }
+        if !gone.is_empty() {
+            self.dir.sync()?;
+        }
+        Ok(gone)
+    }
+
+    /// A copy of the run's folder FROM (the machine's own, under
+    /// `/var/log/backotter`) as a new run's folder here, named as FROM is
+    /// (`new_run`): its plain files (0600) and folders (0700), links and
+    /// anything else left out.  The name it got and the files copied.
+    ///
+    /// # Errors
+    ///
+    /// FROM can't be read, or the copy couldn't be written (what was
+    /// written stays: the next run's prune takes it).
+    pub fn copy_run(&self, from: &Path) -> Result<(String, u64), String> {
+        let stamp = from
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| is_log_name(n))
+            .ok_or_else(|| format!("{} isn't a run's folder", from.display()))?;
+        let base = stamp.get(..15).unwrap_or(stamp);
+        let name = self.new_run(base)?;
+        let to = self
+            .dir
+            .sub_existing(&name)?
+            .ok_or_else(|| format!("{} went away", self.dir.shown(&name).display()))?;
+        let src = Dir::open(from)?;
+        let n = copy_tree(&src, &to, 0)?;
+        Ok((name, n))
+    }
+}
+
+/// The deepest folder `copy_tree` goes into.
+const COPY_DEPTH: usize = 8;
+
+fn copy_tree(src: &Dir, to: &Dir, depth: usize) -> Result<u64, String> {
+    let mut n = 0;
+    for name in src.names()? {
+        let shown = src.shown(&name);
+        let Some(f) = open_nofollow(&src.at(&name), &shown).or_else(|e| {
+            // A link is left out, not an error.
+            if e.ends_with("is a symbolic link") {
+                Ok(None)
+            } else {
+                Err(e)
+            }
+        })?
+        else {
+            continue;
+        };
+        let m = f
+            .metadata()
+            .map_err(|e| format!("{}: {e}", shown.display()))?;
+        if m.is_dir() {
+            if depth < COPY_DEPTH {
+                let sub_src = Dir::checked(f, shown)?;
+                let sub_to = to.sub(&name, 0o700)?;
+                n += copy_tree(&sub_src, &sub_to, depth + 1)?;
+            }
+        } else if m.is_file() {
+            let dest = to.shown(&name);
+            let copied = (|| {
+                let mut out = new_file(&to.at(&name), 0o600)?;
+                std::io::copy(&mut &f, &mut out)?;
+                out.sync_all()
+            })();
+            copied.map_err(|e| {
+                format!("can't copy {} to {}: {e}", shown.display(), dest.display())
+            })?;
+            n += 1;
+        }
+    }
+    to.sync()?;
+    Ok(n)
+}
+
+/// A run's folder name: `YYYYMMDD-HHMMSS`, or that and `-N`.
+pub fn is_log_name(n: &str) -> bool {
+    let b = n.as_bytes();
+    let stamp = b.len() >= 15
+        && b[..15].iter().enumerate().all(|(i, c)| {
+            if i == 8 {
+                *c == b'-'
+            } else {
+                c.is_ascii_digit()
+            }
+        });
+    let rest = &b[b.len().min(15)..];
+    stamp
+        && (rest.is_empty()
+            || (rest.len() >= 2
+                && rest.len() <= 3
+                && rest[0] == b'-'
+                && rest[1..].iter().all(u8::is_ascii_digit)
+                && rest[1] != b'0'))
+}
+
+// ---- times ------------------------------------------------------------------------
+
+/// SECS since 1970 as UTC (year, month, day, hour, minute, second):
+/// Howard Hinnant's `civil_from_days`, before 1970 too.
+pub fn civil(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    // Each below its bound: the casts can't lose anything.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    (
+        y,
+        m as u32,
+        d as u32,
+        (rem / 3600) as u32,
+        (rem % 3600 / 60) as u32,
+        (rem % 60) as u32,
+    )
+}
+
+/// A run's folder name for SECS: `YYYYMMDD-HHMMSS`, UTC (bko-stick-backup's
+/// `date -u +%Y%m%d-%H%M%S`).
+pub fn log_stamp(secs: i64) -> String {
+    let (y, mo, d, h, mi, s) = civil(secs);
+    format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}")
+}
+
+/// A backup's name in backups.txt (bko-store's `backup_name`):
+/// `bkoYYMMDDHHMM`, its time in UTC.
+pub fn backup_name(secs: i64) -> String {
+    let (y, mo, d, h, mi, _) = civil(secs);
+    format!("bko{:02}{mo:02}{d:02}{h:02}{mi:02}", y.rem_euclid(100))
+}
+
+// ---- backups.txt ------------------------------------------------------------------
+
+/// The snapshot tags backups.txt adds to a line, in this order: the
+/// folders left out (bko-store's), then the files a partial backup
+/// couldn't read (this tool's addition).
+const LINE_TAGS: [&str; 2] = ["excluded:", "partial:"];
+
+/// Whether C is white space as Python's `str.isspace` (bko-store's `\s`)
+/// has it: Unicode's, and the four ASCII separators.
+fn py_space(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+/// backups.txt (bko-store's `backups-txt`, each snapshot's own hostname):
+/// three comment lines, then one line a snapshot, oldest first (by its
+/// time to the second, then ID, as bko-store sorts), its name, `checked`
+/// or `unchecked`, its hostname (white space as `_`, none `-`), its ID's
+/// first 8 digits, its `excluded:` tags, then its `partial:` tags (which
+/// bko-store leaves out).
+pub fn backups_txt(snaps: &[Snapshot]) -> String {
+    let mut order: Vec<&Snapshot> = snaps.iter().collect();
+    order.sort_by(|a, b| a.utc.0.cmp(&b.utc.0).then_with(|| a.id.cmp(&b.id)));
+    let mut out = String::from(
+        "# BackOtter: this computer's backups, oldest first.  \"checked\": its\n\
+         # read-back check passed.  The repository wins where this file differs.\n\
+         # name  check  computer  snapshot  [what it left out]\n",
+    );
+    for s in order {
+        let host = if s.hostname.is_empty() {
+            "-".to_string()
+        } else {
+            let mut h = String::new();
+            let mut in_space = false;
+            for c in s.hostname.chars() {
+                if py_space(c) {
+                    if !in_space {
+                        h.push('_');
+                    }
+                    in_space = true;
+                } else {
+                    h.push(c);
+                    in_space = false;
+                }
+            }
+            h
+        };
+        let mut row = vec![
+            backup_name(s.utc.0),
+            if s.has_tag(crate::rustic::argv::UNCHECKED) {
+                "unchecked"
+            } else {
+                "checked"
+            }
+            .to_string(),
+            host,
+            s.id[..8].to_string(),
+        ];
+        for prefix in LINE_TAGS {
+            row.extend(s.tags.iter().filter(|t| t.starts_with(prefix)).cloned());
+        }
+        out.push_str(&row.join("  "));
+        out.push('\n');
+    }
+    out
+}
+
+// ---- the machine's README.txt -------------------------------------------------------
+
+/// A disk backed up, as the machine's README.txt lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Disk {
+    /// The machine's name for it (`vda`, `nvme0n1`).
+    pub name: String,
+    /// The dump's own words for its size (`16 GiB`).
+    pub size: Option<String>,
+    pub model: Option<String>,
+    pub serial: Option<String>,
+}
+
+/// The disks of LAYOUT (a `bko-holt dump`, made with one `--only-disk`
+/// per recorded disk): `storage.disks`, in its order; a disk whose name
+/// isn't a plain device name is left out.
+pub fn readme_disks(layout: &Value) -> Vec<Disk> {
+    let text = |d: &Value, k: &str| d.get_str(k).map(|s| clean(s, 64)).filter(|s| !s.is_empty());
+    layout
+        .arr_at(&["storage", "disks"])
+        .iter()
+        .filter_map(|d| {
+            let name = d.get_str("name")?;
+            bko_holt::sys::safe_dev_name(name).then(|| Disk {
+                name: name.to_string(),
+                size: text(d, "size"),
+                model: text(d, "model"),
+                serial: text(d, "serial"),
+            })
+        })
+        .collect()
+}
+
+/// What the machine's README.txt says.
+#[derive(Debug)]
+pub struct Readme<'a> {
+    /// The machine's hostname and OS (`os.pretty_name`), as the dump has
+    /// them; empty when none.
+    pub hostname: &'a str,
+    pub os: &'a str,
+    pub install_id: &'a InstallId,
+    /// The store's file system's UUID (config's target), for the mount by
+    /// hand.
+    pub fs_uuid: &'a str,
+    /// The newest checked snapshot.
+    pub checked: &'a Snapshot,
+    /// The newest snapshot, when it isn't the checked one.
+    pub newest: Option<&'a Snapshot>,
+    pub disks: &'a [Disk],
+    /// Whether the layout has encrypted volumes (LUKS, ZFS native
+    /// encryption): a restore needs their keys.
+    pub encrypted: bool,
+    /// Whether the checked snapshot keeps LUKS2 headers.
+    pub luks_headers: bool,
+    /// Whether setup made recovery words.
+    pub recovery_key: bool,
+    /// What setup left out (file systems, datasets), as the results name
+    /// them.
+    pub left_out: &'a [String],
+}
+
+/// TEXT on one line: control characters as spaces, runs of white space as
+/// one, at most N characters.
+fn clean(text: &str, n: usize) -> String {
+    let t: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    t.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(n)
+        .collect()
+}
+
+/// A snapshot's time as people read it: `2026-12-16 01:02 UTC`.
+fn when(s: &Snapshot) -> String {
+    let (y, mo, d, h, mi, _) = civil(s.utc.0);
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02} UTC")
+}
+
+/// The machine's README.txt: what this folder is, the machine and its
+/// disks, the checked backup, and the restore by hand (bko-stick-backup's
+/// README, for a backup made on the machine itself).  bko-store's scan
+/// reads its `Machine: HOST, OS` line.
+#[allow(clippy::too_many_lines, reason = "the README's text, line by line")]
+pub fn readme(r: &Readme<'_>) -> String {
+    let host = clean(r.hostname, 64);
+    let os = clean(r.os, 64);
+    let id = r.install_id.as_str();
+    let c = r.checked;
+    let tags_of = |s: &Snapshot, prefix: &str| -> Vec<String> {
+        s.tags
+            .iter()
+            .filter_map(|t| t.strip_prefix(prefix).map(|x| clean(x, 200)))
+            .collect()
+    };
+    let excluded = tags_of(c, "excluded:");
+    let partial = tags_of(c, "partial:");
+    let uuid: String = r
+        .fs_uuid
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
+        .collect();
+    let mut t = String::new();
+    let mut line = |s: &str| {
+        t.push_str(s);
+        t.push('\n');
+    };
+    line("BackOtter: this computer's backups, made by bko-backup on the computer itself.");
+    line("");
+    if !excluded.is_empty() {
+        line(&format!(
+            "NOT BACKED UP by the last checked backup: the contents of {}.",
+            excluded.join(", ")
+        ));
+        line("Their folders are in the backup, empty.  Back them up separately.");
+        line("");
+    }
+    if !r.left_out.is_empty() {
+        let l: Vec<String> = r.left_out.iter().map(|x| clean(x, 200)).collect();
+        line(&format!(
+            "Left out at setup, so a restore doesn't bring them back: {}.",
+            l.join(", ")
+        ));
+        line("");
+    }
+    line(&format!(
+        "Machine:     {}, {}",
+        if host.is_empty() {
+            "no hostname"
+        } else {
+            &host
+        },
+        if os.is_empty() { "unknown system" } else { &os }
+    ));
+    line(&format!("Folder:      {id}"));
+    line(&format!(
+        "Last checked backup: {} ({}), read back and checked",
+        backup_name(c.utc.0),
+        when(c)
+    ));
+    line(&format!("Checked snapshot: {}", c.id));
+    for p in &partial {
+        line(&format!(
+            "It is PARTIAL: {p} files couldn't be read (its run's log lists them)."
+        ));
+    }
+    if let Some(n) = r.newest.filter(|n| n.id != c.id) {
+        line(&format!(
+            "Newest backup: {} ({}), snapshot {},",
+            backup_name(n.utc.0),
+            when(n),
+            &n.id[..8]
+        ));
+        line("NOT checked: see backups.txt and logs/.");
+    }
+    line("");
+    line("Disks backed up:");
+    for d in r.disks {
+        let mut w = vec![d.name.clone()];
+        w.extend(d.size.iter().cloned());
+        w.extend(d.model.iter().cloned());
+        w.extend(d.serial.iter().map(|s| format!("serial {s}")));
+        line(&format!("  {}", w.join("  ")));
+    }
+    line("");
+    line("repo/ is a rustic repository (restic reads it too), encrypted with this");
+    line("computer's backup password, the one typed at `bko-backup setup`.  The computer");
+    line("keeps a copy in /var/lib/backotter/password, lost with its disks: keep the");
+    line("password somewhere else too.");
+    if r.recovery_key {
+        line("The 12 recovery words setup showed open it as well.");
+    }
+    line("Without it, nobody (BackOtter included) can read these backups.  backups.txt");
+    line("lists them; one marked \"unchecked\" didn't pass its read-back check.");
+    line("");
+    if r.luks_headers {
+        line("Each backup carries this computer's disk layout, at /.bko-holt/system.json,");
+        line("and its LUKS2 headers, at /.bko-holt/luks-headers/.");
+    } else {
+        line("Each backup carries this computer's disk layout, at /.bko-holt/system.json.");
+    }
+    line("");
+    line("To restore this computer (it ERASES the disks it restores onto):");
+    line("  1. Plug this drive in, boot the computer from a BackOtter rescue stick and");
+    line("     choose the restore: it finds this folder on the disks it can see.");
+    line("     Or, by hand, from the stick's shell:");
+    line(&format!(
+        "  2. mkdir -p /mnt/bko-store; mount -o ro UUID={uuid} /mnt/bko-store"
+    ));
+    line(&format!("  3. M=/mnt/bko-store/backotter/machines/{id}"));
+    line("     put the password in a file in RAM, e.g. /run/pw, then");
+    line("     mkdir -m 700 /run/bko; bko-holt snapshot-layout /run/bko/layout.json \\");
+    line(&format!(
+        "       --repo $M/repo --password-file /run/pw --snapshot {}",
+        c.id
+    ));
+    if r.luks_headers {
+        line("     bko-holt luks-headers /run/bko/layout.json /run/bko/luks-headers \\");
+        line(&format!(
+            "       --repo $M/repo --password-file /run/pw --snapshot {}",
+            c.id
+        ));
+    }
+    line("     bko-holt load /run/bko/layout.json \\");
+    for d in r.disks {
+        line(&format!(
+            "       --map {0}=/dev/{0} --erase /dev/{0} \\",
+            d.name
+        ));
+    }
+    if !r.disks.is_empty() {
+        let only: Vec<String> = r
+            .disks
+            .iter()
+            .map(|d| format!("--only-disk {}", d.name))
+            .collect();
+        line(&format!("       {} \\", only.join(" ")));
+    }
+    line(&format!(
+        "       --repo $M/repo --password-file /run/pw --snapshot {} \\",
+        c.id
+    ));
+    if r.luks_headers {
+        line("       --luks-header-dir /run/bko/luks-headers \\");
+    }
+    line("       --archiver rustic-bko");
+    line("     prints the plan; check the disks it names, then run it again with");
+    line("     --through restore --commit, then --through close --commit.");
+    line("     The disk names are this computer's: the rescue may name them otherwise.");
+    line("     Match them by size, model and serial (lsblk -o NAME,SIZE,MODEL,SERIAL)");
+    line("     and change each --map and --erase to suit.  (--only-disk: it writes to");
+    line("     no other disk.)");
+    if r.encrypted {
+        line("     Encrypted volumes: add --key-file NAME=FILE for each (its passphrase in a");
+        line("     file in RAM, no final newline; NAME its UUID, crypttab name or dataset).");
+        line("     A backup opens only with the passphrase each volume had when that backup");
+        line("     was made: one changed since then means the old one for older backups.");
+    }
+    if r.recovery_key {
+        line("     Lost the password: mkdir -m 700 /run/bko; cat | bko-holt recovery-words");
+        line("     /run/bko/pw --json, the 12 words typed, then Ctrl-D, writes it to");
+        line("     /run/bko/pw (use that for --password-file).");
+    }
+    line("logs/ has each run's log.");
+    t
+}
+
+#[cfg(test)]
+#[allow(clippy::many_single_char_names, reason = "short-lived test values")]
+mod tests {
+    use super::*;
+
+    fn snap(id: char, time: &str, host: &str, tags: &[&str]) -> Snapshot {
+        let id: String = std::iter::repeat_n(id, 64).collect();
+        Snapshot {
+            utc: crate::rustic::parse::utc(time).unwrap(),
+            time: time.to_string(),
+            original: None,
+            hostname: host.to_string(),
+            label: String::new(),
+            paths: vec!["/".into()],
+            tags: tags.iter().map(|t| (*t).to_string()).collect(),
+            error_count: 0,
+            id,
+        }
+    }
+
+    #[test]
+    fn names_and_stamps() {
+        assert_eq!(backup_name(0), "bko7001010000");
+        assert_eq!(log_stamp(0), "19700101-000000");
+        // 2026-12-16T01:02:03Z
+        let t = crate::rustic::parse::utc("2026-12-16T01:02:03Z").unwrap().0;
+        assert_eq!(backup_name(t), "bko2612160102");
+        assert_eq!(log_stamp(t), "20261216-010203");
+        // Before 1970, as Python's gmtime has it.
+        assert_eq!(log_stamp(-1), "19691231-235959");
+        assert_eq!(backup_name(-86_400 * 366), "bko6812310000");
+        // Leap day, and a century.
+        let t = crate::rustic::parse::utc("2000-02-29T23:59:59Z").unwrap().0;
+        assert_eq!(log_stamp(t), "20000229-235959");
+        assert_eq!(backup_name(t), "bko0002292359");
+    }
+
+    #[test]
+    fn log_names() {
+        for ok in ["20261216-010203", "20261216-010203-2", "20261216-010203-99"] {
+            assert!(is_log_name(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "20261216-01020",
+            "20261216_010203",
+            "20261216-010203-",
+            "20261216-010203-0",
+            "20261216-010203-100",
+            "20261216-010203x",
+            "x0261216-010203",
+            "20261216-010203-2a",
+        ] {
+            assert!(!is_log_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn store_json_checked() {
+        let t = store_json("2026-12-16T01:02:03Z");
+        assert_eq!(
+            t,
+            "{\n  \"format\": \"backotter-store\",\n  \"schema\": 1,\n  \"created\": \"2026-12-16T01:02:03Z\"\n}\n"
+        );
+        check_store_json(&t).unwrap();
+        // bko-store's own (Python's indent=2), and one with more keys.
+        check_store_json(
+            "{\"format\": \"backotter-store\", \"schema\": 1, \"created\": \"x\", \"more\": [1]}",
+        )
+        .unwrap();
+        for (bad, why) in [
+            ("", "isn't JSON"),
+            ("[]", "isn't a backotter-store"),
+            (
+                "{\"format\": \"other\", \"schema\": 1}",
+                "isn't a backotter-store",
+            ),
+            ("{\"format\": \"backotter-store\"}", "has no schema"),
+            (
+                "{\"format\": \"backotter-store\", \"schema\": 2}",
+                "schema 2",
+            ),
+        ] {
+            let e = check_store_json(bad).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn backups_txt_lines() {
+        let snaps = vec![
+            snap('b', "2026-12-16T01:02:03+01:00", "lovelace", &[]),
+            snap(
+                'a',
+                "2026-12-16T00:02:03.5Z",
+                "love lace\u{1f}x",
+                &["bko-unchecked", "partial:3", "excluded:/srv/a", "x"],
+            ),
+            snap(
+                'c',
+                "2026-12-15T23:59:00Z",
+                "",
+                &["excluded:/b", "excluded:/c"],
+            ),
+        ];
+        assert_eq!(
+            backups_txt(&snaps),
+            "# BackOtter: this computer's backups, oldest first.  \"checked\": its\n\
+             # read-back check passed.  The repository wins where this file differs.\n\
+             # name  check  computer  snapshot  [what it left out]\n\
+             bko2612152359  checked  -  cccccccc  excluded:/b  excluded:/c\n\
+             bko2612160002  unchecked  love_lace_x  aaaaaaaa  excluded:/srv/a  partial:3\n\
+             bko2612160002  checked  lovelace  bbbbbbbb\n"
+        );
+        assert_eq!(backups_txt(&[]).lines().count(), 3);
+    }
+
+    fn layout() -> Value {
+        json::parse(
+            r#"{"storage": {"disks": [
+                {"name": "nvme0n1", "size": "476.9 GiB", "model": "WD  Blue\nSN580", "serial": "23 01"},
+                {"name": "vda", "size": "16 GiB", "model": null, "serial": null},
+                {"name": "../x", "size": "1 GiB"}
+            ]}}"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn disks_from_the_layout() {
+        let d = readme_disks(&layout());
+        assert_eq!(d.len(), 2);
+        assert_eq!(d[0].model.as_deref(), Some("WD Blue SN580"));
+        assert_eq!(d[0].serial.as_deref(), Some("23 01"));
+        assert_eq!(d[1].name, "vda");
+        assert_eq!(d[1].model, None);
+        assert!(readme_disks(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn readme_text() {
+        let id = InstallId::parse("0b7e2a1c-4d5e-4f60-8a71-92b3c4d5e6f7").unwrap();
+        let c = snap(
+            'c',
+            "2026-12-15T23:59:00Z",
+            "lovelace",
+            &["excluded:/srv/cache", "partial:2"],
+        );
+        let n = snap('d', "2026-12-16T23:59:00Z", "lovelace", &["bko-unchecked"]);
+        let disks = readme_disks(&layout());
+        let left = vec!["/data (UUID 1234)".to_string()];
+        let r = Readme {
+            hostname: "lovelace",
+            os: "Debian GNU/Linux 13 (trixie)",
+            install_id: &id,
+            fs_uuid: "5a1e-77c0; rm",
+            checked: &c,
+            newest: Some(&n),
+            disks: &disks,
+            encrypted: true,
+            luks_headers: true,
+            recovery_key: true,
+            left_out: &left,
+        };
+        let t = readme(&r);
+        assert!(
+            t.contains("\nMachine:     lovelace, Debian GNU/Linux 13 (trixie)\n"),
+            "{t}"
+        );
+        assert!(t.contains(&format!("\nFolder:      {id}\n")));
+        assert!(t.contains(&format!("\nChecked snapshot: {}\n", c.id)));
+        assert!(t.contains("Last checked backup: bko2612152359 (2026-12-15 23:59 UTC)"));
+        assert!(t.contains(
+            "Newest backup: bko2612162359 (2026-12-16 23:59 UTC), snapshot dddddddd,\nNOT checked"
+        ));
+        assert!(t.contains("the contents of /srv/cache."));
+        assert!(t.contains("It is PARTIAL: 2 files"));
+        assert!(t.contains(
+            "Left out at setup, so a restore doesn't bring them back: /data (UUID 1234)."
+        ));
+        assert!(t.contains("  nvme0n1  476.9 GiB  WD Blue SN580  serial 23 01\n  vda  16 GiB\n"));
+        assert!(t.contains("mount -o ro UUID=5a1e-77c0rm /mnt/bko-store\n"));
+        assert!(t.contains(&format!("M=/mnt/bko-store/backotter/machines/{id}\n")));
+        assert!(
+            t.contains(
+                "     bko-holt load /run/bko/layout.json \\\n       \
+             --map nvme0n1=/dev/nvme0n1 --erase /dev/nvme0n1 \\\n       \
+             --map vda=/dev/vda --erase /dev/vda \\\n       \
+             --only-disk nvme0n1 --only-disk vda \\\n"
+            ),
+            "{t}"
+        );
+        assert!(t.contains("--luks-header-dir /run/bko/luks-headers"));
+        assert!(t.contains("bko-holt luks-headers /run/bko/layout.json"));
+        assert!(t.contains("--key-file NAME=FILE"));
+        assert!(t.contains("recovery-words"));
+        // Nothing a terminal would act on; every line but those holding a
+        // snapshot's whole ID fits 80 columns.
+        for l in t.lines() {
+            assert!(!l.chars().any(char::is_control), "{l:?}");
+            assert!(l.contains(&c.id) || l.chars().count() <= 80, "{l}");
+        }
+        // bko-store's machine_info reads "Machine: HOST, OS".
+        let bare = Readme {
+            hostname: " ",
+            os: "",
+            newest: Some(&c),
+            encrypted: false,
+            luks_headers: false,
+            recovery_key: false,
+            left_out: &[],
+            ..r
+        };
+        let t = readme(&bare);
+        assert!(t.contains("\nMachine:     no hostname, unknown system\n"));
+        assert!(!t.contains("Newest backup"));
+        assert!(!t.contains("luks"));
+        assert!(!t.contains("--key-file"));
+        assert!(!t.contains("recovery"));
+    }
+
+    #[cfg(target_os = "linux")]
+    mod fs {
+        use super::super::*;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        fn tmp(name: &str) -> PathBuf {
+            let base = std::env::var_os("BKO_HOLT_TEST_TMP")
+                .or_else(|| std::env::var_os("TMPDIR"))
+                .map_or_else(std::env::temp_dir, PathBuf::from);
+            let d = base.join(format!("bko-backup-store-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        }
+
+        const NOW: &str = "2026-12-16T01:02:03Z";
+
+        #[test]
+        fn a_new_store() {
+            let d = tmp("new");
+            let s = Store::open(&d, NOW).unwrap();
+            assert_eq!(s.path(), d.join("backotter"));
+            let top = d.join("backotter");
+            assert_eq!(
+                std::fs::read_to_string(top.join("store.json")).unwrap(),
+                store_json(NOW)
+            );
+            assert_eq!(
+                std::fs::read_to_string(top.join("README.txt")).unwrap(),
+                STORE_README
+            );
+            assert!(top.join("machines").is_dir());
+            assert!(!top.join("store.json.new").exists());
+            let id = InstallId::parse("root-0b7e2a1c-4d5e-4f60-8a71-92b3c4d5e6f7").unwrap();
+            let m = s.machine(&id).unwrap();
+            assert_eq!(m.path(), top.join("machines").join(id.as_str()));
+            assert_eq!(std::fs::metadata(m.path()).unwrap().mode() & 0o077, 0);
+            assert_eq!(m.repo().unwrap(), m.path().join("repo"));
+            m.write_backups_txt(&[]).unwrap();
+            m.write_readme("hello\n").unwrap();
+            assert_eq!(
+                std::fs::read_to_string(m.path().join("README.txt")).unwrap(),
+                "hello\n"
+            );
+            m.write_readme("again\n").unwrap();
+            assert_eq!(
+                std::fs::read_to_string(m.path().join("README.txt")).unwrap(),
+                "again\n"
+            );
+            // Opened again: the files kept as they are.
+            std::fs::write(top.join("README.txt"), "mine\n").unwrap();
+            let created = "{\"format\": \"backotter-store\", \"schema\": 1, \"created\": \"2026-01-01T00:00:00Z\"}\n";
+            std::fs::write(top.join("store.json"), created).unwrap();
+            let s = Store::open(&d, "2027-01-01T00:00:00Z").unwrap();
+            assert_eq!(
+                std::fs::read_to_string(top.join("README.txt")).unwrap(),
+                "mine\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(top.join("store.json")).unwrap(),
+                created
+            );
+            s.machine(&id).unwrap();
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+
+        #[test]
+        fn not_a_store_of_ours() {
+            let d = tmp("foreign");
+            std::fs::create_dir(d.join("backotter")).unwrap();
+            std::fs::write(d.join("backotter/store.json"), "{\"format\": \"photos\"}").unwrap();
+            let e = Store::open(&d, NOW).unwrap_err();
+            assert!(e.contains("isn't a backotter-store document"), "{e}");
+            std::fs::write(
+                d.join("backotter/store.json"),
+                "{\"format\": \"backotter-store\", \"schema\": 2}",
+            )
+            .unwrap();
+            let e = Store::open(&d, NOW).unwrap_err();
+            assert!(e.contains("schema 2"), "{e}");
+            assert!(!d.join("backotter/README.txt").exists());
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+
+        /// Links are never followed, and a FIFO never blocks.
+        #[test]
+        fn links_and_fifos() {
+            use std::os::unix::fs::symlink;
+            let d = tmp("links");
+            let elsewhere = d.join("elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            let fs = d.join("fs");
+            std::fs::create_dir(&fs).unwrap();
+            symlink(&elsewhere, fs.join("backotter")).unwrap();
+            let e = Store::open(&fs, NOW).unwrap_err();
+            assert!(e.ends_with("backotter is a symbolic link"), "{e}");
+            assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+            std::fs::remove_file(fs.join("backotter")).unwrap();
+
+            // store.json and machines/ as links.
+            std::fs::create_dir(fs.join("backotter")).unwrap();
+            std::fs::write(elsewhere.join("s.json"), store_json(NOW)).unwrap();
+            symlink(elsewhere.join("s.json"), fs.join("backotter/store.json")).unwrap();
+            let e = Store::open(&fs, NOW).unwrap_err();
+            assert!(e.ends_with("store.json is a symbolic link"), "{e}");
+            std::fs::remove_file(fs.join("backotter/store.json")).unwrap();
+            symlink(&elsewhere, fs.join("backotter/machines")).unwrap();
+            let e = Store::open(&fs, NOW).unwrap_err();
+            assert!(e.ends_with("machines is a symbolic link"), "{e}");
+            std::fs::remove_file(fs.join("backotter/machines")).unwrap();
+
+            // A machine folder, its README.txt and repo/ as links.
+            let s = Store::open(&fs, NOW).unwrap();
+            let id = InstallId::parse("m1").unwrap();
+            symlink(&elsewhere, fs.join("backotter/machines/m1")).unwrap();
+            assert!(
+                s.machine(&id)
+                    .unwrap_err()
+                    .ends_with("m1 is a symbolic link")
+            );
+            std::fs::remove_file(fs.join("backotter/machines/m1")).unwrap();
+            let m = s.machine(&id).unwrap();
+            let target = elsewhere.join("victim");
+            std::fs::write(&target, "untouched").unwrap();
+            symlink(&target, m.path().join("README.txt")).unwrap();
+            symlink(&target, m.path().join("backups.txt.new")).unwrap();
+            m.write_readme("text\n").unwrap();
+            m.write_backups_txt(&[]).unwrap();
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+            assert!(
+                !std::fs::symlink_metadata(m.path().join("README.txt"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            symlink(&elsewhere, m.path().join("repo")).unwrap();
+            assert!(m.repo().unwrap_err().ends_with("repo is a symbolic link"));
+            std::fs::remove_file(m.path().join("repo")).unwrap();
+            std::fs::write(m.path().join("repo"), "").unwrap();
+            assert!(m.repo().unwrap_err().ends_with("repo isn't a directory"));
+
+            // A FIFO where store.json goes: refused at once, not waited on.
+            let f2 = d.join("fifo");
+            std::fs::create_dir_all(f2.join("backotter")).unwrap();
+            let st = std::process::Command::new("mkfifo")
+                .arg(f2.join("backotter/store.json"))
+                .status()
+                .unwrap();
+            assert!(st.success());
+            let e = Store::open(&f2, NOW).unwrap_err();
+            assert!(e.ends_with("store.json isn't a plain file"), "{e}");
+            assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 2);
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+
+        #[test]
+        fn runs_logs() {
+            use std::os::unix::fs::symlink;
+            let d = tmp("logs");
+            let var = Logs::open(&d.join("var-log-backotter")).unwrap();
+            assert_eq!(
+                std::fs::metadata(var.path()).unwrap().permissions().mode() & 0o077,
+                0
+            );
+            assert!(var.new_run("nope").is_err());
+            let a = var.new_run("20261216-010203").unwrap();
+            let b = var.new_run("20261216-010203").unwrap();
+            assert_eq!(
+                (a.as_str(), b.as_str()),
+                ("20261216-010203", "20261216-010203-2")
+            );
+            let run = var.run_path(&a);
+            std::fs::write(run.join("run.log"), "the log\n").unwrap();
+            std::fs::create_dir(run.join("bko-holt-log")).unwrap();
+            std::fs::write(run.join("bko-holt-log/dump.log"), "dump\n").unwrap();
+            symlink("/etc/shadow", run.join("shadow")).unwrap();
+            std::fs::create_dir(d.join("fs")).unwrap();
+            let s = Store::open(&d.join("fs"), NOW).unwrap();
+            let m = s.machine(&InstallId::parse("m1").unwrap()).unwrap();
+            let logs = m.logs().unwrap();
+            let (name, n) = logs.copy_run(&run).unwrap();
+            assert_eq!((name.as_str(), n), ("20261216-010203", 2));
+            let to = logs.run_path(&name);
+            assert_eq!(
+                std::fs::read_to_string(to.join("run.log")).unwrap(),
+                "the log\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(to.join("bko-holt-log/dump.log")).unwrap(),
+                "dump\n"
+            );
+            assert!(
+                !to.join("shadow").exists()
+                    && std::fs::symlink_metadata(to.join("shadow")).is_err()
+            );
+            assert_eq!(
+                std::fs::metadata(to.join("run.log")).unwrap().mode() & 0o077,
+                0
+            );
+            // The same run again: a name of its own.
+            assert_eq!(logs.copy_run(&run).unwrap().0, "20261216-010203-2");
+            // A "-2" run keeps its stamp, takes the next free name.
+            assert_eq!(
+                logs.copy_run(&var.run_path(&b)).unwrap(),
+                ("20261216-010203-3".into(), 0)
+            );
+
+            // Pruning: 3 kept, the run's own (here not the newest: a clock
+            // set back) and the 2 newest others, by name.
+            for i in 0..6 {
+                var.new_run(&format!("2026121{i}-000000")).unwrap();
+            }
+            std::fs::create_dir(var.path().join("keep-me")).unwrap();
+            let target = d.join("target");
+            std::fs::create_dir(&target).unwrap();
+            std::fs::write(target.join("f"), "").unwrap();
+            symlink(&target, var.path().join("20261201-000000")).unwrap();
+            let gone = var.prune(3, "20261210-000000").unwrap();
+            assert_eq!(
+                gone,
+                [
+                    "20261201-000000",
+                    "20261211-000000",
+                    "20261212-000000",
+                    "20261213-000000",
+                    "20261214-000000",
+                    "20261215-000000"
+                ]
+            );
+            let left: Vec<String> = std::fs::read_dir(var.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            assert_eq!(
+                left,
+                [
+                    "20261210-000000",
+                    "20261216-010203",
+                    "20261216-010203-2",
+                    "keep-me"
+                ]
+            );
+            assert!(target.join("f").exists());
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+    }
+}

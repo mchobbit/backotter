@@ -21,6 +21,12 @@ path = "src/lib.rs"
 name = "bko-backup"
 path = "src/main.rs"
 
+# As root: enter() in a child process of its own.  No test harness: the
+# harness's threads would make enter() refuse (it needs one thread).
+[[test]]
+name = "ns_root"
+harness = false
+
 [profile.release]
 lto = true
 strip = true

@@ -22,8 +22,9 @@ pub struct Started {
 ///
 /// # Errors
 ///
-/// Why the run stopped: not Linux (3), not root (2), another run holds the
-/// lock (4), no namespace (1), not set up or bad config (2).
+/// Why the run stopped: not Linux or not root (3, refused as in setup
+/// step 1), another run holds the lock (4), no namespace (1), not set up
+/// or bad config (2).
 pub fn start(say: &mut dyn FnMut(&str)) -> Result<Started, Stop> {
     if !cfg!(target_os = "linux") {
         return Err(Stop::new(
@@ -33,7 +34,7 @@ pub fn start(say: &mut dyn FnMut(&str)) -> Result<Started, Stop> {
         ));
     }
     if bko_holt::sys::euid() != 0 {
-        return Err(Stop::new(Exit::Usage, "not_root", "run it as root"));
+        return Err(Stop::new(Exit::Refused, "not_root", "run it as root"));
     }
     let lock = match lock::take(Path::new(lock::LOCK_DIR), lock::LOCK_FILE) {
         Ok(Some(l)) => l,

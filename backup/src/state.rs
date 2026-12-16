@@ -118,6 +118,14 @@ pub fn load(dir: &Path) -> Result<State, Stop> {
         Some(_) => {}
     }
     let rest_login = match read_own(dir, REST_URL, SMALL_MAX).map_err(bad)? {
+        // A login in config.json's URL without its file would reach the
+        // server with no password: a prompt or a refusal every run.
+        None if matches!(&config.target, Target::Rest { url } if has_login(url)) => {
+            return Err(bad(format!(
+                "config.json's REST target has a login but {} is missing: run `bko-backup setup` again",
+                dir.join(REST_URL).display()
+            )));
+        }
         None => false,
         Some(t) => {
             rest_url_matches(&t, &config.target)
@@ -166,6 +174,13 @@ fn rest_url_matches(text: &str, target: &Target) -> Result<(), String> {
         Target::Rest { .. } => Err("not config.json's target URL".into()),
         Target::Local { .. } => Err("there, but the target isn't a REST server".into()),
     }
+}
+
+/// Whether URL names a login (`USER@` before the host).
+pub fn has_login(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split_once('/').map_or(rest, |(a, _)| a);
+    authority.contains('@')
 }
 
 /// URL with the password of its login taken out (`USER:PASS@` to `USER@`).
@@ -591,7 +606,9 @@ mod tests {
             url: "rest:https://m@h:8000/0f1e".into(),
         };
         write_config(&dir, &cfg).unwrap();
-        assert!(!load(&dir).unwrap().rest_login);
+        let err = load(&dir).unwrap_err();
+        assert_eq!(err.exit, Exit::Usage);
+        assert!(err.text.contains("has a login but"), "{}", err.text);
         write_file(&dir, REST_URL, b"rest:https://m:p%40ss@h:8000/0f1e\n").unwrap();
         let st = load(&dir).unwrap();
         assert!(st.rest_login);
@@ -604,6 +621,22 @@ mod tests {
             err.text
         );
         assert!(!err.text.contains("pw@"), "{}", err.text);
+
+        // No login: no file needed.
+        std::fs::remove_file(dir.join(REST_URL)).unwrap();
+        cfg.target = Target::Rest {
+            url: "rest:https://h:8000/0f1e".into(),
+        };
+        write_config(&dir, &cfg).unwrap();
+        assert!(!load(&dir).unwrap().rest_login);
+    }
+
+    #[test]
+    fn logins_found() {
+        assert!(has_login("rest:https://m@h:1/r"));
+        assert!(has_login("rest:https://m:pw@h/r"));
+        assert!(!has_login("rest:https://h/r@x"));
+        assert!(!has_login("rest:http://h:8000/r"));
     }
 
     #[test]

@@ -109,14 +109,13 @@ mod tests {
         assert_eq!(main(&args("--help")), 0);
     }
 
-    /// A run as another user than root stops before the lock (exit 2), off
-    /// Linux before anything (exit 3); either way nothing is made.
+    /// A run as another user than root stops before the lock, off Linux
+    /// before anything: refused (exit 3) either way, and nothing is made.
     #[test]
     fn run_needs_linux_and_root() {
         if bko_holt::sys::euid() == 0 {
             return;
         }
-        let want = if cfg!(target_os = "linux") { 2 } else { 3 };
-        assert_eq!(main(&args("run --dry-run")), want);
+        assert_eq!(main(&args("run --dry-run")), 3);
     }
 }

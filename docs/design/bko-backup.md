@@ -287,8 +287,8 @@ bko-backup --version [--json]
   repository path (Run step 13, open question 19).
 
 Exit status: 0 checked; 1 failed (the snapshot, if saved, stays
-`bko-unchecked`); 2 bad arguments or config; 3 refused (unsupported
-system or layout, an uncovered file system, a token-only LUKS volume,
+`bko-unchecked`); 2 bad arguments or config; 3 refused (not root, not
+Linux, unsupported system or layout, an uncovered file system, a token-only LUKS volume,
 another machine's repository: said why); 4 deferred (target absent,
 system busy: the timer tries again); 5 checked but partial (files that
 couldn't be read, tagged `partial:N` and listed, as bko-stick-backup); 6

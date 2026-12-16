@@ -21,8 +21,11 @@ pub struct Namespace {
 }
 
 /// Enters a private mount namespace and mounts the tool's tmpfs at
-/// `RUN_DIR`.  Call it once, before any other thread starts: unshare
-/// refuses a thread that shares its file system attributes.
+/// `RUN_DIR`.  Call it once, while the process has one thread: unshare
+/// moves only the calling thread (it quietly copies a shared `fs_struct` for
+/// `CLONE_NEWNS`), so any other thread would stay in the system's
+/// namespace and its mounts would reach the system.  It refuses when the
+/// process has more than one thread.
 ///
 /// # Errors
 ///
@@ -30,11 +33,22 @@ pub struct Namespace {
 #[cfg(target_os = "linux")]
 pub fn enter() -> Result<Namespace, String> {
     use sys::{MS_NODEV, MS_NOEXEC, MS_NOSUID, MS_PRIVATE, MS_REC};
-    const MOUNTINFO: &str = "/proc/self/mountinfo";
-    let caller = ns_id("/proc/self/ns/mnt")?;
+    // This thread's own view: /proc/self is the thread-group leader's.
+    const MOUNTINFO: &str = "/proc/thread-self/mountinfo";
+    const NS: &str = "/proc/thread-self/ns/mnt";
+    match thread_count(&read("/proc/self/status")?) {
+        Some(1) => {}
+        Some(n) => {
+            return Err(format!(
+                "{n} threads: only the one that unshares would leave the system's mount namespace"
+            ));
+        }
+        None => return Err("/proc/self/status: no Threads: line".into()),
+    }
+    let caller = ns_id(NS)?;
     let init = ns_id("/proc/1/ns/mnt")?;
     sys::unshare_mounts().map_err(|e| format!("no mount namespace of its own: {e}"))?;
-    let id = ns_id("/proc/self/ns/mnt")?;
+    let id = ns_id(NS)?;
     if id == caller || id == init {
         return Err(format!(
             "still in the caller's or init's mount namespace ({id}) after unshare"
@@ -126,6 +140,14 @@ fn mode_700(d: &Path) -> Result<(), String> {
     } else {
         Err(format!("{} isn't a directory of mode 0700", d.display()))
     }
+}
+
+/// The `Threads:` count in STATUS (/proc/self/status).
+pub fn thread_count(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Threads:"))
+        .and_then(|n| n.trim().parse().ok())
 }
 
 /// The mount points in INFO (/proc/self/mountinfo) still shared with, or
@@ -326,6 +348,13 @@ mod tests {
                 .unwrap_err()
                 .contains("isn't a directory")
         );
+    }
+
+    #[test]
+    fn threads_counted() {
+        assert_eq!(thread_count("Name:\tx\nThreads:\t1\nSigQ:\t0/1\n"), Some(1));
+        assert_eq!(thread_count("Threads:\t12\n"), Some(12));
+        assert_eq!(thread_count("Name:\tx\n"), None);
     }
 
     #[cfg(not(target_os = "linux"))]

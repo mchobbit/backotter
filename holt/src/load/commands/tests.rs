@@ -2108,6 +2108,72 @@ fn mkfs_fat_keeps_whole_63_sector_tracks_on_nvme() {
     }
 }
 
+/// The review of F5 (2026-12-16): a dump that has the source FAT's own
+/// geometry (its boot sector's heads and sectors per track) gives mkfs.fat
+/// that, on every target (NVMe, eMMC, virtio, SCSI alike), so the FAT has
+/// the source's sector count and boot sector whatever the target reports.
+/// A count that isn't whole tracks of it (made by another tool) keeps the
+/// count: the source's heads, the sectors per track the older rule picks.
+/// An older dump, without them: as before.
+#[test]
+fn mkfs_fat_takes_the_sources_geometry() {
+    let fat = |total: u64, geo: Option<(u64, u64)>, dev: &str| {
+        let g = geo.map_or(String::new(), |(h, s)| format!(r#","heads":{h},"sectors_per_track":{s}"#));
+        let c = format!(
+            r#"{{"fat_bits":32,"uuid":"1234-ABCD","bytes_per_sector":512,"sectors_per_cluster":8,"fats":2,"fat_sectors":1024,"reserved_sectors":32,"hidden_sectors":2048,"media":"0xf8","total_sectors":{total}{g}}}"#
+        );
+        mkfs_fat(dev, &crate::json::parse(&c).unwrap()).join(" ")
+    };
+    let g = |total: u64, geo: Option<(u64, u64)>, dev: &str| {
+        let f = fat(total, geo, dev);
+        let w: Vec<&str> = f.split(' ').collect();
+        w.iter().position(|&x| x == "-g").map(|i| w[i + 1].to_string())
+    };
+    let targets = ["/dev/nvme0n1p1", "/dev/mmcblk0p1", "/dev/vda1", "/dev/sdq1", "/dev/md127"];
+    assert_eq!(
+        fat(1_562_589, Some((255, 63)), "/dev/mmcblk0p1"),
+        "mkfs.fat -F 32 -i 1234ABCD -S 512 -s 8 -f 2 -R 32 -h 2048 -g 255/63 -M 0xf8 /dev/mmcblk0p1"
+    );
+    for dev in targets {
+        // ubuntu26-luks's ESP (a QEMU disk's, 255/63), on any target.
+        assert_eq!(g(1_562_589, Some((255, 63)), dev).as_deref(), Some("255/63"), "{dev}");
+        // 63-sector tracks with another tool's heads.
+        assert_eq!(g(614_376, Some((16, 63)), dev).as_deref(), Some("16/63"), "{dev}");
+        // Made on an NVMe disk (64/32): whole 32-sector tracks, the
+        // partition's whole MiB, and so on another target too.
+        assert_eq!(g(1_562_624, Some((64, 32)), dev).as_deref(), Some("64/32"), "{dev}");
+        // An eMMC's or an SD card's (4/16).
+        assert_eq!(g(524_288, Some((4, 16)), dev).as_deref(), Some("4/16"), "{dev}");
+        // Not whole tracks of its own geometry (no mkfs.fat's): its count
+        // kept, its heads with the sectors per track the old rule picks.
+        assert_eq!(g(1_000_005, Some((255, 63)), dev).as_deref(), Some("255/15"), "{dev}");
+        assert_eq!(g(1_048_572, Some((128, 32)), dev).as_deref(), Some("128/63"), "{dev}");
+        // A zero geometry is none: as an older dump.
+        assert_eq!(g(1_048_572, Some((0, 0)), dev), g(1_048_572, None, dev), "{dev}");
+        assert_eq!(g(32_768, Some((0, 63)), dev), g(32_768, None, dev), "{dev}");
+    }
+    // What mkfs.fat makes of the partition (whole tracks of the -g's
+    // sectors): the source's count wherever the source's count is whole
+    // tracks of its own geometry.
+    for (t, geo, part) in [
+        (1_562_589_u64, (255, 63), 1_562_624_u64),
+        (1_562_624, (64, 32), 1_562_624),
+        (614_376, (16, 63), 614_400),
+    ] {
+        for dev in targets {
+            let spt: u64 = g(t, Some(geo), dev).unwrap().split_once('/').unwrap().1.parse().unwrap();
+            assert_eq!(part / spt * spt, t, "{t} {dev}");
+        }
+    }
+    // An older dump (no heads, no sectors per track): as before, no -g for
+    // whole 63-sector tracks but on NVMe.
+    assert_eq!(g(1_562_589, None, "/dev/nvme0n1p1").as_deref(), Some("32/63"));
+    for dev in ["/dev/mmcblk0p1", "/dev/vda1", "/dev/sdq1"] {
+        assert_eq!(g(1_562_589, None, dev), None, "{dev}");
+        assert_eq!(g(32_768, None, dev).as_deref(), Some("2/32"), "{dev}");
+    }
+}
+
 /// OG4 C-LOAD (H7-09's -M, Linux): a FAT's media byte other than 0xf8 goes
 /// to mkfs.fat as the source's, in the spellings dump writes (0x-hex text,
 /// as the corpus's three 0xf0 BSD ESPs have it) and as a plain number.

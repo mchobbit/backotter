@@ -111,6 +111,10 @@ fn vfat(src: &dyn ByteSource, b: &[u8]) -> Option<Content> {
         .set("size_bytes", total * bps)
         .set("clusters", clusters)
         .set("hidden_sectors", le32(b, 28))
+        // The geometry the FAT was made for (BPB_SecPerTrk, BPB_NumHeads),
+        // which load gives mkfs.fat: it rounds the count to whole tracks.
+        .set("sectors_per_track", le16(b, 24))
+        .set("heads", le16(b, 26))
         .set("media", format!("0x{media:02x}"))
         .set("oem_name", crate::bytes::label(sub(b, 3, 8)));
     if bits != 32 {
@@ -296,6 +300,22 @@ mod tests {
             Some("EFI")
         );
         assert_eq!(d.get("oem_name").and_then(Value::as_str), Some("mkfs.fat"));
+    }
+
+    /// The review of F5 (2026-12-16): the boot sector's geometry
+    /// (BPB_SecPerTrk at 24, BPB_NumHeads at 26), which load gives mkfs.fat.
+    #[test]
+    fn geometry_recorded() {
+        let mut img = fat32(1_048_576, 1, "EFI");
+        img[24..26].copy_from_slice(&63u16.to_le_bytes());
+        img[26..28].copy_from_slice(&255u16.to_le_bytes());
+        let d = probe(&MemSource(img)).unwrap().details.build();
+        assert_eq!(d.get("sectors_per_track").and_then(Value::as_u64), Some(63));
+        assert_eq!(d.get("heads").and_then(Value::as_u64), Some(255));
+        // A sample's zeros are zeros.
+        let d = probe(&MemSource(fat32(1_048_576, 1, "EFI"))).unwrap().details.build();
+        assert_eq!(d.get("sectors_per_track").and_then(Value::as_u64), Some(0));
+        assert_eq!(d.get("heads").and_then(Value::as_u64), Some(0));
     }
 
     #[test]

@@ -2527,6 +2527,20 @@ once.  The partition record and `plan_sha256` still name a target by
 `device/serial` alone (`kernel_identity`), as before.  Redaction is by
 key (`serial`), so the new source is pseudonymised as the others are.
 
+### A FAT's geometry (the review of F5, 2026-12-16)
+
+A vfat content's `sectors_per_track` and `heads`: its boot sector's
+`BPB_SecPerTrk` (offset 0x18) and `BPB_NumHeads` (0x1A), as written
+(0 where the maker wrote none).  On Linux, load gives them to mkfs.fat as
+`-g HEADS/SECTORS` on every target, so the restored FAT has the source's
+sector count (mkfs.fat rounds it down to whole tracks of the geometry)
+and the source's boot sector, whatever the target reports (NVMe's 64/32,
+an eMMC's, a virtio disk's), where the source's count is whole tracks of
+its own geometry, as every mkfs.fat-made FAT's is.  One that isn't keeps
+its count: its heads, with the sectors per track load chose before.  A
+dump without them (older), or with a zero: as before (`fat_geometry`).
+Both are compared by HoltTest's judge, like the other FAT fields.
+
 ### Schema
 
 The dump stays `bko-holt` schema 1: the sections are new keys, which

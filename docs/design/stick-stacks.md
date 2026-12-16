@@ -1522,6 +1522,12 @@ and test_bs2_slim lacked deepin25 (main fails it too, 536d3aa3).
   before.  The BPB's heads are mkfs.fat's for that size (63-sector rows),
   else 255: the dump doesn't record the source's.  Judge comparison owed
   (Q40's UEFI guests: their ESPs' `total_sectors` now the source's).
+  Since the review of F5 (2026-12-16) the dump does record it (the vfat
+  content's `heads` and `sectors_per_track`, BPB 0x1A and 0x18), and load
+  gives mkfs.fat the source's `-g` on every Linux target (NVMe, eMMC,
+  virtio, SCSI) where the source's count is whole tracks of it: the FAT's
+  sector count and boot sector are the source's.  Older dumps (the
+  corpus's): as above, so no golden plan changed.
 - F6: built (the user's decision of 2026-12-16).  (a) `source open`
   mounts each inactive ZFS boot environment the dump lists
   (`zfs_be::list`, from the same `zfs list`) read-only on the stick,

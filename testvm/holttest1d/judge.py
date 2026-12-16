@@ -502,9 +502,12 @@ def grub_bootnext(src, dst):
 
 # Fields added to the dump on 2026-11-05: a source dumped before then lacks them.
 # An imported pool's size (RT10m, 2026-12-07): a source dumped by an older
-# bko-holt lacks it; properties.size, compared, says the same.
+# bko-holt lacks it; properties.size, compared, says the same.  A FAT's
+# boot-sector geometry (the review of F5, 2026-12-16): compared where the
+# source's dump has it.
 NEW_FIELDS = [r"^boot\.grub\.dir$", r"^boot\.grub\.grub_cfg\.lang$", r"\.content\.logical_block_size$",
-              r"^storage\.zfs\.tools\.imported_pools\.\d+\.size$"]
+              r"^storage\.zfs\.tools\.imported_pools\.\d+\.size$",
+              r"\.content\.(heads|sectors_per_track)$"]
 
 # Paths (relative to /) load's boot stage writes, and the kinds of difference
 # each may show.  Anything else that differs is the restore's fault.

@@ -79,6 +79,8 @@
 /bkoscratch/rg-*	record	days=14	archive-then-delete	attic	*	RescueGrind1's isolated t2 host root and failed live state (rescuegrind1.md §10)
 /bkoscratch/deepin-rehearse	record	days=14	archive-then-delete	results	*	deepin-bootstrap-qemu.sh's DISK_DIR (NVMe image) and a failed run's WORK_DIR moved here by hand; a PASS deletes the bulk
 /mnt/bko-ram/deepin-rehearse	record	-	report	-	*	deepin-bootstrap-qemu.sh's WORK_DIR; listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/deepin-rehearse)
+/bkoscratch/debian14-rehearse	record	days=14	archive-then-delete	results	*	debian14-bootstrap-qemu.sh's DISK_DIR (NVMe image) and a failed run's WORK_DIR moved here by hand; a PASS deletes the bulk
+/mnt/bko-ram/debian14-rehearse	record	-	report	-	*	debian14-bootstrap-qemu.sh's WORK_DIR; listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/debian14-rehearse)
 /mnt/bko-ram/alma-wt	record	-	report	-	*	alma-bootstrap-qemu.sh's WORK_DIR (czerny); listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/alma-wt, which /bkoscratch/*-wt covers)
 /mnt/bko-ram/pearos-wt	record	-	report	-	*	pearos-bootstrap-qemu.sh's WORK_DIR (chopin); listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/pearos-wt, which /bkoscratch/*-wt covers, as is DISK_DIR's NVMe image there)
 /mnt/bko-ram/peppermint-wt	record	-	report	-	*	peppermint-bootstrap-qemu.sh's WORK_DIR (clementi); listed only: /mnt/bko-ram is protected (its runs' logs are kept in /bkoscratch/peppermint-wt, which /bkoscratch/*-wt covers, as is DISK_DIR's NVMe image there)

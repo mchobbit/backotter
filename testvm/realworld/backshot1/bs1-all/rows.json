@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "updated": "2026-12-15",
+ "updated": "2026-12-16",
  "about": "BackShot1All's queue (docs/design/bs1-all.md, 'rows.json'). Order within a lane is run order. Rows with 'waiting' are skipped.",
  "lanes": {
   "x13": {
@@ -1405,6 +1405,29 @@
    ],
    "est_min": 30,
    "notes": "Already on the REST server, adopted to bs1-g3 (its own label: no relabel). Record from g3's drive by save-run. Before a second bootstrap on g3 nothing here: no reinstall. tccd: don't reboot before verify. est. default.",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "import": "none"
+  },
+  {
+   "id": "lib-debian14-g3",
+   "os": "Debian 14 forky (testing netinst, weekly 2026-12-14)",
+   "stack": "debian14-bootstrap.sh (debootstrap from the ISO): plain ext4 /boot, ESP, LUKS2 -> XFS /, LUKS2 -> btrfs /home, LUKS2 -> ZFS pool tank, 4G swap, shim+GRUB; family D",
+   "kind": "library",
+   "run": "debian-20261216-020015",
+   "origin_serial": "TTSMA259LX00914",
+   "lane": "g3",
+   "attended": false,
+   "unlock": "drive",
+   "extra_checks": [
+    "zpool",
+    "luks-uuid"
+   ],
+   "est_min": 30,
+   "notes": "os/debian14's BackShot1 on g3 (2026-12-16, docs/design/debian14.md). Already on the REST server, adopted to bs1-g3 (its own label: no relabel). Root's volume is typed at the initramfs on a first boot only; /home and tank open by key files on the root. Needs bko-holt with the debian14 osrel row.",
    "mode": "cycle",
    "halves": [
     "A",

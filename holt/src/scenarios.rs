@@ -16,6 +16,7 @@ use crate::testutil::Tree;
 
 mod bystanders;
 mod centos;
+mod debian14;
 mod deepin;
 mod dmcrypt;
 mod easyos;

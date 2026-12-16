@@ -7464,9 +7464,7 @@ impl Builder<'_> {
         // What the source had mounted where no fstab line mounts anything,
         // on a filesystem load makes again (load/unlisted.rs): mounted
         // there, so that its files go back on it.
-        let have: Vec<String> = ms.iter().map(|(p, _)| p.clone()).collect();
-        let extra = self.unlisted_mounts(&have);
-        ms.extend(extra);
+        self.unlisted_mounts(&mut ms);
         ms.sort_by(|a, b| {
             let depth = |p: &str| if p == "/" { 0 } else { p.matches('/').count() };
             depth(&a.0).cmp(&depth(&b.0)).then(a.0.cmp(&b.0))

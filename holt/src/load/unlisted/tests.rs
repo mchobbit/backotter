@@ -802,3 +802,170 @@ fn a_snapshot_by_hand_stays_a_shared_snapshot() {
         b.notes
     );
 }
+
+/// A btrfs fstab line (noauto) mounts @data at /mnt/data, where it wasn't
+/// mounted when backed up; it was mounted by hand at /data, where the
+/// backup has its files.  Mounted at both, its files restored at /data;
+/// the backup's /mnt/data (the root's directory) is left out.  Not left
+/// out at /data, as when /mnt/data held them.
+#[test]
+fn a_btrfs_fstab_line_not_mounted_when_backed_up() {
+    let mut v = luks_btrfs(&["@data"], &[("/data", "@data")]);
+    add(
+        &mut v,
+        &["storage", "fstab"],
+        r#"{"spec": "UUID=b7b7b7b7-0000-4000-8000-000000000003", "file": "/mnt/data", "type": "btrfs", "options": "noauto,subvol=@data", "freq": 0, "passno": 0, "resolves_to": "dm-1"}"#,
+    );
+    let b = vda_plan(&v);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let ms = mounts(&b);
+    assert!(
+        ms.contains(&"mount -t btrfs -o subvol=/@data,compress=zstd:3 /dev/mapper/cryptroot /mnt/bko-target/data".to_string())
+            && ms.iter().any(|m| m.ends_with(" /mnt/bko-target/mnt/data")),
+        "{ms:?}"
+    );
+    let r = text(b.stage(Stage::Restore));
+    assert!(r.contains("!/mnt/data\n"), "{r}");
+    assert!(!r.contains("!/data/**"), "{r}");
+    assert!(
+        b.notes.iter().any(|n| n.starts_with(
+            "the btrfs on dm-1 is mounted at /mnt/data by an fstab line, though it wasn't mounted there when backed up"
+        )),
+        "{:?}",
+        b.notes
+    );
+    assert!(
+        !b.notes
+            .iter()
+            .any(|n| n.contains("restored at /mnt/data only")),
+        "{:?}",
+        b.notes
+    );
+}
+
+/// A subvolume nested in @rootfs at /home/m/vm, which @home's mount at
+/// /home covers, mounted by hand at /mnt/vm: it shows nowhere through /,
+/// so it is mounted at /mnt/vm, where the backup has its files.  The same
+/// under an ext4 /home.
+#[test]
+fn a_nested_subvolume_under_another_mount_by_hand() {
+    let home = r#"{"spec": "UUID=b7b7b7b7-0000-4000-8000-000000000003", "file": "/home", "type": "btrfs", "options": "subvol=@home", "freq": 0, "passno": 0, "resolves_to": "dm-1"}"#;
+    let mut v = luks_btrfs(
+        &["@home", "@rootfs/home/m/vm"],
+        &[("/home", "@home"), ("/mnt/vm", "@rootfs/home/m/vm")],
+    );
+    add(&mut v, &["storage", "fstab"], home);
+    let b = vda_plan(&v);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let ms = mounts(&b);
+    assert!(
+        ms.contains(&"mount -t btrfs -o subvol=/@rootfs/home/m/vm,compress=zstd:3 /dev/mapper/cryptroot /mnt/bko-target/mnt/vm".to_string()),
+        "{ms:?}"
+    );
+    let r = text(b.stage(Stage::Restore));
+    assert!(!r.contains("!/mnt/vm"), "{r}");
+    assert!(
+        !b.notes.iter().any(|n| n.contains("/home/m/vm only")),
+        "{:?}",
+        b.notes
+    );
+    // /home on vda1 (an ext4 of the dump) instead.
+    let mut v = luks_btrfs(&["@rootfs/home/m/vm"], &[("/mnt/vm", "@rootfs/home/m/vm")]);
+    add(
+        &mut v,
+        &["storage", "fstab"],
+        r#"{"spec": "UUID=0b0e2c6e-1111-4222-8333-444455556666", "file": "/home", "type": "ext4", "options": "defaults", "freq": 0, "passno": 2, "resolves_to": "vda1"}"#,
+    );
+    let b = vda_plan(&v);
+    let ms = mounts(&b);
+    assert!(
+        ms.iter().any(|m| m.ends_with(" /mnt/bko-target/mnt/vm")),
+        "{ms:?}"
+    );
+    assert!(!text(b.stage(Stage::Restore)).contains("!/mnt/vm"));
+}
+
+/// A FAT mounted by hand at /media/m/DATA (uid=, masks) that an fstab
+/// line (noauto, umask=0077) mounts at /data: the mount stage mounts
+/// /data first, and a second mount of the device takes the first one's
+/// superblock, so /data's mount gets the options of the mount by hand,
+/// which the restore's chown and chmod there need.
+#[test]
+fn a_fat_by_hand_and_noauto_share_the_options() {
+    let mut v = neon();
+    let c = arr(&mut v, &["storage", "disks", "0", "partitions"])[0]
+        .get("content")
+        .unwrap()
+        .clone();
+    with_p4(&mut v);
+    let mut c = c;
+    c.put("uuid", "2AFB-E886");
+    arr(&mut v, &["storage", "disks", "0", "partitions"])[3].put("content", c);
+    mounted(
+        &mut v,
+        "/media/m/DATA",
+        "nvme0n1p4",
+        "vfat",
+        "/",
+        "rw,relatime,uid=1000,gid=1000,fmask=0177,dmask=0077",
+    );
+    add(
+        &mut v,
+        &["storage", "fstab"],
+        r#"{"spec": "UUID=2AFB-E886", "file": "/data", "type": "vfat", "options": "noauto,umask=0077", "freq": 0, "passno": 0, "resolves_to": "nvme0n1p4"}"#,
+    );
+    let b = neon_plan(&v);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let ms = mounts(&b);
+    let at = |p: &str| ms.iter().position(|m| m.ends_with(p));
+    let (Some(data), Some(media)) = (
+        at(" /mnt/bko-target/data"),
+        at(" /mnt/bko-target/media/m/DATA"),
+    ) else {
+        panic!("{ms:?}")
+    };
+    assert!(data < media, "{ms:?}");
+    for i in [data, media] {
+        assert!(
+            ms[i].starts_with(
+                "mount -t vfat -o uid=1000,gid=1000,fmask=0177,dmask=0077,tz=UTC /dev/nvme0n1p4 "
+            ),
+            "{ms:?}"
+        );
+    }
+    assert!(text(b.stage(Stage::Restore)).contains("!/data\n"));
+}
+
+/// A btrfs whose superblock has `compress_zstd` and nothing that says
+/// so, mounted by hand with nodatasum and nodatacow: written through
+/// compress-force=zstd, without nodatacow and nodatasum (which would
+/// turn compression off again), and the plan says so.
+#[test]
+fn btrfs_forced_zstd_beats_nodatacow() {
+    let mut v = luks_btrfs(&["@data"], &[("/data", "@data")]);
+    v.at_mut(&["storage", "dm_devices", "0", "content"])
+        .unwrap()
+        .put("features", parse(r#"["compress_zstd"]"#).unwrap());
+    for sv in arr(&mut v, &["storage", "btrfs", "0", "subvolumes"]) {
+        sv.put("properties", parse("{}").unwrap());
+    }
+    for m in arr(&mut v, &["storage", "mounts"]) {
+        if m.get_str("target") == Some("/data") {
+            m.put("super_options", "rw,nodatasum,nodatacow,subvol=/@data");
+        }
+    }
+    let b = vda_plan(&v);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let ms = mounts(&b);
+    assert!(
+        ms.contains(&"mount -t btrfs -o subvol=/@data,compress-force=zstd /dev/mapper/cryptroot /mnt/bko-target/data".to_string()),
+        "{ms:?}"
+    );
+    assert!(
+        b.notes.iter().any(|n| n.starts_with(
+            "the btrfs on dm-1, mounted at /data with nodatasum,nodatacow when backed up, is mounted for the restore without"
+        )),
+        "{:?}",
+        b.notes
+    );
+}

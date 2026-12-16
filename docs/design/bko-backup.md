@@ -456,7 +456,10 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
     root whose package database moved fails the run.
 11. **Read-back**, every step against the new snapshot ID, every bko-holt
     call with `--archiver /usr/local/lib/backotter/rustic-bko`: `rustic-bko
-    check ID --read-data` (open question 4); `dump
+    check ID --read-data --read-data-new --read-data-parent C
+    --read-data-subset N/7`, C the group's newest checked snapshot and N
+    the ISO weekday (no checked snapshot: `check ID --read-data`; open
+    question 4); `dump
     ID:/.bko-holt/system.json` compared byte for byte with FILE, the same
     for each header; `bko-holt snapshot-layout OUT --repo REPO
     --password-file PW --snapshot ID --install-id ID --json`; `bko-holt
@@ -870,6 +873,44 @@ the other way); BB15 follows on the user's go.
    --read-data` every run.  `bko-backup check` reads everything on
    demand.  A bad pack found by any check takes the damaged-repository
    path (Run step 13), which tags the snapshots using it again.
+   *Built (BB2b, rustic_core 0.14.0+backotter.9, rustic-bko
+   0.12.0+backotter.9):* `rustic-bko check ID... --read-data
+   --read-data-new [--read-data-parent SNAPSHOT]...
+   [--read-data-subset N/M]`.
+   - `--read-data-new` (needs `--read-data`, else exit 2): for each
+     checked snapshot, the packs it uses (its trees, its own root tree's
+     pack included, and its files' data) that none of its parents uses
+     are read in full, whatever `--read-data-subset` says;
+     `--read-data-subset` chooses among the snapshot's other packs only
+     (`all`, its default, reads them all).
+   - Its parents: those its backup recorded (`parents`, else `parent`),
+     or, given `--read-data-parent SNAPSHOT` (repeatable; needs
+     `--read-data-new`, else exit 2), those snapshots for every checked
+     snapshot.
+   - Every fallback reads more, never less: a recorded parent that
+     can't be read (forgotten, or renamed by a tag change) is left out;
+     no parent means every pack of the snapshot is read; a parent whose
+     trees can't be walked counts as none; a snapshot whose own trees
+     can't be walked has every pack read (and fails the check anyway).
+   - A pack the snapshot shares with its parent counts as read by an
+     earlier run, so the parent must be a checked snapshot.  The backup
+     (step 9) takes the group's latest snapshot as parent, which may be
+     `bko-unchecked`; so step 11 names C itself with
+     `--read-data-parent`, whichever parent the backup took, and with no
+     checked snapshot reads all (`check ID --read-data`).
+   - `N/7`: rustic's `n/m` keeps a pack whose ID's first four bytes
+     (little endian) are N mod 7, so the seven weekdays cover every pack
+     once a week; `daily/week` would count days of the year, not
+     weekdays.
+   - The selection is logged at info ("reading the K packs the snapshots
+     add in full, and J of the other R").  A failing pack is named in an
+     `[ERROR]` line by its ID's first 8 hex digits (`error checking pack
+     15c67743 : ...`, `error reading pack ...`, upstream's other pack
+     findings), and the exit is 1; Run step 13 must turn that short ID
+     into the pack's full one (the pack list) before it marks the
+     repository damaged.
+   - Without `--read-data-new` `check` reads what it read before; the
+     repository format, nodes and restore output are unchanged.
 5. **Forget policy.**  stick-config.md leaves it undesigned except for the
    unchecked rule.  rustic's `--keep-tags bko-unchecked` beside
    `--keep-daily` lets an unchecked snapshot take a day's slot and its

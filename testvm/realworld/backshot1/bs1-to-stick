@@ -366,7 +366,7 @@ say "rebooting into the stick ($esp, $loader), once"
 # unattended-upgrade finishes, and on a development release that run can
 # spin for good ("Unattended-upgrade in progress" until the power button).
 # The backup is taken; stop the run itself so the shutdown goes through.
-if command -v systemctl >/dev/null 2>&1; then
+if is_systemd_booted; then
     systemctl kill --signal=KILL apt-daily-upgrade.service apt-daily.service 2>/dev/null || true
 fi
 sync

@@ -550,5 +550,191 @@ class Scripts(unittest.TestCase):
         self.assertNotIn("GRUB_OVERLAYROOT_LOWER", common)
 
 
+# Nitrux 7.0.0's /usr/bin/systemctl: docker-systemctl-replacement's
+# systemctl.py under OpenRC, which answers as no systemd would.
+SHIM = """#!/bin/sh
+case "$*" in
+  is-system-running*) echo offline ;;
+  *--failed*) echo "ERROR:systemctl:the unit list is unknown"; echo "bad.service" ;;
+  *) echo "ERROR:systemctl:$*" >&2 ;;
+esac
+echo "systemctl $*" >>"$SHIM_LOG"
+"""
+# What dpkg-query printed for phase 1's baseline/packages.txt before
+# package_list knew Nitrux (its art, colours and all, differs each run).
+BANNER = ("\x1b[1;31m############################################################\x1b[0m\n"
+          "\x1b[1;33m# Usage of \x1b[1mdpkg-query\x1b[0m\x1b[1;33m is not supported on the host\x1b[0m system. #\x1b[0m\n"
+          "\x1b[38;5;45m   /\\_/\\  \x1b[0m\n")
+VERIFY = ADOPT.parent / "bs1-verify"
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class NotSystemd(Base):
+    """systemd counts only where it is PID 1 (is_systemd_booted, by
+    pid1_name), not for a systemctl on the PATH: Nitrux's OpenRC
+    has a Python stand-in, whose is-system-running said "offline" and failed
+    "the boot finished" on the x13 (2026-12-16)."""
+
+    def setUp(self):
+        super().setUp()
+        exe(self.bin / "systemctl", SHIM)
+        # Nitrux's PID 1: comm init, its executable OpenRC's.
+        self.pid1 = self.t / "proc1"
+        self.pid1.mkdir()
+        (self.pid1 / "comm").write_text("init\n")
+        os.symlink("/usr/sbin/openrc-init", self.pid1 / "exe")
+
+    def lib(self):
+        return (f"PID1={shlex.quote(str(self.pid1))} SHIM_LOG={shlex.quote(str(self.log))}\n"
+                "RC_M=/nonexistent RC_D_RC=/nonexistent PCLINUXOS_RELEASE=/nonexistent SNAPSHOTTERS=snapper-timeline\n"
+                "is_puppy() { return 1; }\nis_easyos() { return 1; }\nis_dinit() { return 1; }\n"
+                "say() { echo \"SAY: $*\"; }\nsleep() { :; }\n"
+                + "".join(function(COMMON, n) for n in ("pid1_name", "is_systemd_booted", "system_settled", "failed_units",
+                                                         "failed_units_by", "hold_snapshotters")))
+
+    def test_a_stand_in_is_no_systemd(self):
+        r = self.bash(self.lib() + "pid1_name\nis_systemd_booted || echo not\nsystem_settled\nfailed_units\n"
+                      "failed_units_by || echo nothing-to-ask\nhold_snapshotters\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "openrc-init\nnot\nno-systemd\nnothing-to-ask\n")
+        # The stand-in is never asked.
+        self.assertEqual(self.logged(), [])
+
+    def test_booted_by_systemd(self):
+        (self.pid1 / "comm").write_text("systemd\n")
+        r = self.bash(self.lib() + "is_systemd_booted && echo yes\nfailed_units_by\n")
+        self.assertEqual((r.returncode, r.stdout), (0, "yes\nsystemd\n"), r.stderr)
+
+    def test_every_systemd_test_is_the_one(self):
+        # No "command -v systemctl" stands for systemd in BackShot1's steps.
+        for name in ("bs1-common", "bs1-verify", "bs1-backup", "bs1-adopt", "bs1-to-stick"):
+            self.assertNotIn("command -v systemctl", (ADOPT.parent / name).read_text().replace(
+                "&& command -v systemctl >/dev/null\n}", ""), name)
+        self.assertIn('[ \\"$(cat /proc/1/comm 2>/dev/null)\\" = systemd ] && command -v systemctl', (ADOPT.parent / "bs1-qemu.py").read_text())
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class Packages(Base):
+    """Nitrux keeps no package database (undebianize), and its dpkg-query
+    prints a refusal banner whose art changes each run: package_list says
+    so, with the release, never asking it."""
+
+    def setUp(self):
+        super().setUp()
+        exe(self.bin / "dpkg-query", f"#!/bin/sh\necho dpkg-query >>{self.log}\nprintf '\\033[1;33m# Usage of dpkg-query is not supported on the host system. #\\033[0m\\n'\n")
+        self.ro = self.t / "root-ro"
+        (self.ro / "etc").mkdir(parents=True)
+        self.osr = self.t / "os-release"
+
+    def packages(self):
+        return self.bash(f"NX_OS_RELEASE={shlex.quote(str(self.osr))} OVL_RO={shlex.quote(str(self.ro))}\n"
+                         "is_sysupdate() { return 1; }\nis_easyos() { return 1; }\nis_puppy() { return 1; }\n"
+                         "is_mocaccino() { return 1; }\n"
+                         + function(COMMON, "nitrux_version") + function(COMMON, "package_list") + "package_list\n")
+
+    def test_nitrux(self):
+        self.osr.write_text('NAME="Nitrux"\nID=nitrux\nID_LIKE=debian\nVERSION_ID="7.0.0"\n')
+        r = self.packages()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "Nitrux keeps no package database (its installer removed dpkg's)\nnitrux 7.0.0\n")
+        self.assertEqual(self.logged(), [])
+
+    def test_nitrux_by_the_real_root(self):
+        # No /etc/os-release in the merged / (or another's): the real root's.
+        (self.ro / "etc" / "os-release").write_text("ID=nitrux\nVERSION_ID=7.0.1\n")
+        r = self.packages()
+        self.assertEqual(r.stdout, "Nitrux keeps no package database (its installer removed dpkg's)\nnitrux 7.0.1\n", r.stderr)
+
+    def test_debian_asks_dpkg(self):
+        self.osr.write_text("ID=debian\nVERSION_ID=13\n")
+        r = self.packages()
+        self.assertEqual(self.logged(), ["dpkg-query"], r.stderr)
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class VerifyOldBaselines(Base):
+    """bs1-verify against a Nitrux baseline from before these fixes: its
+    packages.txt is dpkg-query's refusal, and its failed-units-by.txt says
+    systemd for the stand-in.  Neither fails the restore alone."""
+
+    def setUp(self):
+        super().setUp()
+        self.run_dir = self.t / "run"
+        (self.run_dir / "baseline").mkdir(parents=True)
+        self.v = VERIFY.read_text()
+
+    def block(self, start, end):
+        i = self.v.index(start)
+        return self.v[i:self.v.index(end, i) + len(end)]
+
+    def verify(self, body, pre=""):
+        return self.bash(f"RUN={shlex.quote(str(self.run_dir))} fails=0 na=0\n"
+                         'say() { echo "SAY: $*"; }\n'
+                         'check() { local what=$1; shift; if "$@"; then say "  ok    $what"; else say "  FAIL  $what"; fails=$((fails + 1)); fi; }\n'
+                         'not_applicable() { say "  n/a   $1"; na=$((na + 1)); }\n'
+                         'pid1_name() { echo openrc-init; }\n'
+                         + function(VERIFY, "same_as") + function(VERIFY, "packages_same") + function(VERIFY, "nitrux_refusal")
+                         + pre + "\n" + body + 'echo "fails=$fails na=$na"\n')
+
+    def packages(self, baseline):
+        (self.run_dir / "baseline" / "packages.txt").write_text(baseline)
+        now = "Nitrux keeps no package database (its installer removed dpkg's)\nnitrux 7.0.0\n"
+        return self.verify(self.block("if nitrux_refusal ", "fi\n"),
+                           pre=f"package_list() {{ printf %s {shlex.quote(now)}; }}")
+
+    def test_a_banner_baseline_is_not_applicable(self):
+        r = self.packages(BANNER)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("  n/a   the package list is unchanged: the baseline holds Nitrux's dpkg-query refusal, not a package list", r.stdout)
+        self.assertIn("now: Nitrux keeps no package database (its installer removed dpkg's);nitrux 7.0.0)", r.stdout)
+        self.assertIn("fails=0 na=1", r.stdout)
+
+    def test_another_list_still_fails(self):
+        r = self.packages("openssh-server\t1:10.0\n")
+        self.assertIn("  FAIL  the package list is unchanged", r.stdout, r.stderr)
+        self.assertIn("fails=1 na=0", r.stdout)
+
+    def test_the_same_list_passes(self):
+        r = self.packages("Nitrux keeps no package database (its installer removed dpkg's)\nnitrux 7.0.0\n")
+        self.assertIn("  ok    the package list is unchanged", r.stdout, r.stderr)
+
+    def failed(self, by, now_by=None):
+        b = self.run_dir / "baseline"
+        (b / "failed-units.txt").write_text("ERROR:systemctl:the\n")
+        if by is not None:
+            (b / "failed-units-by.txt").write_text(by + "\n")
+        fub = f"echo {now_by}" if now_by else "return 1"
+        return self.verify(self.block("if ! by=$(failed_units_by); then", 'check "no unit fails that didn\'t before the backup" test -z "$new_failed"\nfi\n'),
+                           pre=f"failed_units_by() {{ {fub}; }}\nnew_failed=")
+
+    def test_a_systemd_baseline_with_nothing_to_ask_now(self):
+        r = self.failed("systemd")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("  n/a   no unit fails that didn't before the backup: nothing here tells which failed under this init "
+                      "(openrc-init); the baseline's \"systemd\" was a systemctl with no systemd booted", r.stdout)
+        self.assertIn("fails=0 na=1", r.stdout)
+
+    def test_nothing_asked_then_or_now(self):
+        r = self.failed(None)
+        self.assertIn("  n/a   no unit fails that didn't before the backup: nothing here tells which failed under this init (openrc-init)\n", r.stdout, r.stderr)
+        self.assertNotIn("baseline's", r.stdout)
+
+    def test_systemd_both_times_is_checked(self):
+        r = self.failed("systemd", now_by="systemd")
+        self.assertIn("  ok    no unit fails that didn't before the backup", r.stdout, r.stderr)
+
+    def test_the_boot_finished_under_openrc(self):
+        r = self.verify(self.block("if [[ $state == no-systemd ]]", "fi\n"), pre="state=no-systemd settled=0")
+        self.assertIn("  n/a   the boot finished: nothing here tells under this init (openrc-init)", r.stdout, r.stderr)
+        self.assertIn("fails=0 na=1", r.stdout)
+
+    def test_nitrux_refusal(self):
+        for text, want in ((BANNER, 0), ("dpkg\t1.22\n", 1), ("", 1)):
+            p = self.t / "p.txt"
+            p.write_text(text)
+            r = self.bash(function(VERIFY, "nitrux_refusal") + f"nitrux_refusal {shlex.quote(str(p))}\n")
+            self.assertEqual(r.returncode, want, repr(text))
+
+
 if __name__ == "__main__":
     unittest.main()

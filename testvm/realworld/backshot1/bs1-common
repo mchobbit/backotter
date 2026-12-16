@@ -740,9 +740,19 @@ RO_MOUNTS=/run/bs1-ro
 # 2 h, and their pruning) and 2 min after each boot (docs/design/anduinos.md,
 # A7); its apt hook fires only when dpkg runs, which BackShot1 never does.
 SNAPSHOTTERS="snapper-timeline snapper-cleanup booster-reassert anduinos-btrfs-snapshots-manager-scheduler"
+# is_systemd_booted: systemd is PID 1 here (pid1_name, as bs1-backup's
+# --detach asks it), with its systemctl.  Not a systemctl on the PATH alone:
+# Puppy has bdrv's under busybox init, and Nitrux (OpenRC) a Python stand-in
+# (docker-systemctl-replacement's systemctl.py), whose is-system-running says
+# "offline" and whose --failed prints ERROR lines.  Nor sd_booted(3)'s
+# /run/systemd/system: KaOS's dinit makes that directory (its rcboot.sh).
+# Every "is this systemd?" of BackShot1's running-system steps asks this.
+is_systemd_booted() {
+    [[ $(pid1_name) == systemd ]] && command -v systemctl >/dev/null
+}
 hold_snapshotters() {
     local u
-    command -v systemctl >/dev/null && ! is_puppy || return 0
+    is_systemd_booted && ! is_puppy || return 0
     for u in $SNAPSHOTTERS; do
         if systemctl is-active -q "$u.timer"; then systemctl stop "$u.timer"; say "stopped $u.timer for this boot"; fi
         # A run already under way finishes first.
@@ -1667,7 +1677,30 @@ luet_packages() {
     luet search --installed --quiet . | grep -E '^[^[:space:]/]+/[^[:space:]]+$'
 }
 
+# Nitrux (docs/design/nitrux.md): its installer's undebianize removed dpkg's
+# database (/var/lib/dpkg) and apt's, and put a script of Nitrux's at every
+# dpkg* and apt* name (nx-pkgmgr-policy), which prints a coloured banner,
+# "Usage of dpkg-query is not supported on the host system", with ASCII art
+# that changes from one run to the next.  So no package list: a line that
+# says so, and the release, which a NUTS update changes.  By os-release's
+# ID=nitrux, the running one's or the real root's (OVL_RO, under NX
+# Overlayroot).  NX_OS_RELEASE moves for the unit tests.
+NX_OS_RELEASE=/etc/os-release
+# nitrux_version: os-release's VERSION_ID on Nitrux ("unknown" without one),
+# or false on any other system.
+nitrux_version() {
+    local f id ver
+    for f in "${NX_OS_RELEASE:-/etc/os-release}" "${OVL_RO:-/media/root-ro}/etc/os-release"; do
+        [[ -r $f ]] || continue
+        # shellcheck disable=SC1090,SC2031
+        IFS=$'\t' read -r id ver < <(. "$f" 2>/dev/null && printf '%s\t%s\n' "${ID:-}" "${VERSION_ID:-}") || continue
+        if [[ $id == nitrux ]]; then echo "${ver:-unknown}"; return 0; fi
+    done
+    return 1
+}
+
 package_list() {
+    local nx
     # A sysupdate system first, by its own marks (GNOME OS 51 has none of the
     # package managers below; an image could carry one as a tool).
     if is_sysupdate; then sysupdate_packages
@@ -1690,6 +1723,8 @@ package_list() {
     # Slackware's pkgtools: one file a package, NAME-VERSION-ARCH-BUILD.  Before
     # rpm, which Slackware ships as a tool, with an empty database.
     elif [[ -d /var/lib/pkgtools/packages ]]; then (cd /var/lib/pkgtools/packages && printf '%s\n' *)
+    # Nitrux before dpkg: its dpkg-query is a refusal (nitrux_version).
+    elif nx=$(nitrux_version); then printf '%s\n' "Nitrux keeps no package database (its installer removed dpkg's)" "nitrux $nx"
     elif command -v dpkg-query >/dev/null; then dpkg-query -W -f '${Package}\t${Version}\n'
     elif command -v rpm >/dev/null; then rpm -qa
     elif command -v pacman >/dev/null; then pacman -Q
@@ -1753,8 +1788,9 @@ swap_names() {
 # 120 s, has failed by then), FreeBSD's /etc/rc, Slackware's rc.M or
 # PCLinuxOS's rc or Puppy's rc.services once it's done, dinit once no service
 # is changing state; no-systemd at once on any other init (OpenRC, runit, s6,
-# Shepherd, the other sysvinits), which nothing here looks at.  "unknown" (or
-# the state it was still in) and false if the boot didn't finish by then.  bs1-backup
+# Shepherd, the other sysvinits), which nothing here looks at, whatever
+# systemctl it has (is_systemd_booted: Nitrux's OpenRC has a stand-in).
+# "unknown" (or the state it was still in) and false if the boot didn't finish by then.  bs1-backup
 # waits for it before its baseline, bs1-verify before its checks, so both
 # boots' failed units and churn are counted at the same point: a baseline
 # taken while the source was still "starting" missed a unit that failed a
@@ -1848,7 +1884,7 @@ system_settled() {
         echo unknown
         return 1
     fi
-    if ! command -v systemctl >/dev/null && [[ -e $RC_M ]]; then
+    if ! is_systemd_booted && [[ -e $RC_M ]]; then
         for _ in $(seq 60); do
             rc_m_running || { echo rc.M-finished; return 0; }
             sleep 5
@@ -1856,7 +1892,7 @@ system_settled() {
         echo unknown
         return 1
     fi
-    if ! command -v systemctl >/dev/null && [[ -e $RC_D_RC && -e $PCLINUXOS_RELEASE ]]; then
+    if ! is_systemd_booted && [[ -e $RC_D_RC && -e $PCLINUXOS_RELEASE ]]; then
         for _ in $(seq 60); do
             rc_d_running || { echo rc.d-finished; return 0; }
             sleep 5
@@ -1864,7 +1900,7 @@ system_settled() {
         echo unknown
         return 1
     fi
-    command -v systemctl >/dev/null || { echo no-systemd; return 0; }
+    is_systemd_booted || { echo no-systemd; return 0; }
     for _ in $(seq 60); do
         s=$(systemctl is-system-running 2>/dev/null)
         [[ $s == running || $s == degraded ]] && { echo "$s"; return 0; }
@@ -1878,7 +1914,7 @@ failed_units() {
     # Puppy's and EasyOS's busybox init keeps no failed services: nothing.
     if is_puppy || is_easyos; then return 0
     elif is_dinit; then dinit_services failed | LC_ALL=C sort
-    elif command -v systemctl >/dev/null; then
+    elif is_systemd_booted; then
         systemctl --failed --no-legend --no-pager --plain 2>/dev/null | awk '{ print $1 }' | LC_ALL=C sort
     elif command -v herd >/dev/null; then
         # Shepherd (Guix System): herd status lists them under Failed:, one
@@ -1887,12 +1923,14 @@ failed_units() {
     fi
 }
 # failed_units_by: what failed_units asks here, or false where it has nothing
-# to ask, and an empty list says nothing.
+# to ask, and an empty list says nothing.  systemd only where it was booted
+# (is_systemd_booted): a baseline before that may say systemd for Nitrux's
+# stand-in systemctl, which bs1-verify takes as nothing asked.
 failed_units_by() {
     if is_puppy || is_easyos; then return 1
     elif [[ $OSTYPE == freebsd* ]]; then echo rc.d
     elif is_dinit; then echo dinit
-    elif command -v systemctl >/dev/null; then echo systemd
+    elif is_systemd_booted; then echo systemd
     elif command -v herd >/dev/null; then echo shepherd
     else return 1
     fi

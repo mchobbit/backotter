@@ -2022,6 +2022,20 @@ step:
 - **verify** looks for the restore's log at
   `/media/root-ro/var/log/bko-holt`; the restored boot's upper starts empty,
   and nothing compares it.
+- **OpenRC, not systemd**: PID 1 is OpenRC's, and `/usr/bin/systemctl` is a
+  Python stand-in (docker-systemctl-replacement), whose `is-system-running`
+  says `offline`.  Every step takes systemd for there only when it is PID 1
+  (`is_systemd_booted` in bs1-common, by `pid1_name`, as `--detach` asks),
+  so "the boot finished" and "no unit fails" are n/a, as on any init they
+  can't judge.  A baseline from before this whose `failed-units-by.txt`
+  says `systemd` is n/a too, and the log line says why.
+- **No package database**: the installer's undebianize removed dpkg's, and
+  `dpkg-query` is a script of Nitrux's that prints a refusal banner whose
+  art changes each run.  `package_list` says so and records `nitrux
+  VERSION_ID` (os-release, or the real root's) instead.  A baseline from
+  before this whose `packages.txt` holds that banner ("is not supported on
+  the host system") makes "the package list is unchanged" n/a; any other
+  difference still fails.
 
 ## Raw volumes: Nobara's nobara_reserve
 

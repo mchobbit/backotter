@@ -193,8 +193,9 @@ SERIAL, LABEL = "BKOINTERNAL", "BKOBACKUPA"
 # vm-run's Secure Boot code (secure_boot).
 SECBOOT_CODE = "OVMF_CODE_4M.secboot.fd"
 # Guix System (Shepherd) has neither systemctl nor poweroff: its own reboot,
-# and halt, which powers off.
-REBOOT = "if command -v systemctl >/dev/null; then systemctl reboot; else reboot; fi"
+# and halt, which powers off.  systemctl only where systemd is PID 1
+# (bs1-common's is_systemd_booted): Nitrux's OpenRC has a stand-in.
+REBOOT = "if [ \"$(cat /proc/1/comm 2>/dev/null)\" = systemd ] && command -v systemctl >/dev/null; then systemctl reboot; else reboot; fi"
 POWEROFF = "if command -v poweroff >/dev/null; then poweroff; else halt; fi"
 # SteamOS: the other slot's boot, by its own tool (holo-reboot on 3.9,
 # steamos-reboot on 3.8), which marks the conf and reboots.

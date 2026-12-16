@@ -11418,6 +11418,107 @@ fn a_replace_or_a_spare_in_use_is_made_as_its_end() {
     );
 }
 
+/// Audit b3 lead-2-spare-gone: a hot spare in use because the device it
+/// stands in for is gone (pulled, dead; the pool DEGRADED but working).
+/// `zpool status -j` keeps the gone device with `not_present` and its old
+/// path, which may be the spare's own name now (the disks renamed at boot).
+/// The spare is made in its place and is no longer a spare: the pool
+/// restores, where it was refused (old path unknown) or failed after the
+/// wipe ("one or more vdevs refer to the same device").  The text form
+/// (`zpool status` without -j) names the gone device by its GUID.
+#[test]
+fn a_spare_in_use_for_a_gone_device_takes_its_place() {
+    let (a, b) = (leaf3("vda"), leaf3("vdb"));
+    let gone = |key: &str, path: &str| {
+        format!(
+            r#""{key}": {{"name": "{key}", "vdev_type": "disk", "path": "{path}", "state": "CANT_OPEN", "not_present": 1, "was": "{path}"}}"#
+        )
+    };
+    let spare_of = |child0: &str, spare: &str| {
+        format!(r#""spare-0": {{"name": "spare-0", "vdev_type": "spare", "vdevs": {{{child0}, {spare}}}}}"#)
+    };
+    // The gone device's old path unknown here (vdf1 on the source).
+    let unknown = pool_with_vdevs(
+        &format!("{}, {a}", spare_of(&gone("9802388687636346198", "/dev/vdz3"), &b)),
+        Some(&b),
+    );
+    assert!(unknown.problems.is_empty(), "{:?}", unknown.problems);
+    assert_eq!(create_words(&unknown), "rpool /dev/vdb3 /dev/vda3");
+    assert!(unknown.zfs_set_aside.is_empty(), "{:?}", unknown.zfs_set_aside);
+    assert!(
+        unknown.notes.iter().any(|n| n.starts_with(
+            "ZFS pool rpool: hot spare vdb3 stood in for /dev/vdz3 (spare-0), which was gone when the dump was made; the pool is made with vdb3 in its place"
+        ) && n.contains("vdb3 is no longer a spare")),
+        "{:?}",
+        unknown.notes
+    );
+
+    // Renamed: the gone device's old name is the spare's now (z5g).
+    let renamed = pool_with_vdevs(
+        &format!("{}, {b}", spare_of(&gone("17342617285318675244", "/dev/vda3"), &a)),
+        Some(&a),
+    );
+    assert!(renamed.problems.is_empty(), "{:?}", renamed.problems);
+    assert_eq!(create_words(&renamed), "rpool /dev/vda3 /dev/vdb3");
+    assert!(renamed.zfs_set_aside.is_empty(), "{:?}", renamed.zfs_set_aside);
+
+    // The text form: a bare GUID, no state, no not_present.
+    let guid = r#""9802388687636346198": {"name": "9802388687636346198", "vdev_type": "disk", "path": "9802388687636346198"}"#;
+    let text = pool_with_vdevs(&format!("{}, {a}", spare_of(guid, &b)), Some(&b));
+    assert!(text.problems.is_empty(), "{:?}", text.problems);
+    assert_eq!(create_words(&text), "rpool /dev/vdb3 /dev/vda3");
+
+    // In a mirror too: mirror-0 {vda3, spare-1 {gone, vdc3}}, spare vdc3.
+    let c = leaf3("vdc");
+    let in_mirror = pool_with_vdevs(
+        &format!(
+            r#""mirror-0": {{"name": "mirror-0", "vdev_type": "mirror", "vdevs": {{{a}, "spare-1": {{"name": "spare-1", "vdev_type": "spare", "vdevs": {{{}, {c}}}}}}}}}"#,
+            gone("1234567890123", "/dev/vdb3")
+        ),
+        Some(&c),
+    );
+    assert!(in_mirror.problems.is_empty(), "{:?}", in_mirror.problems);
+    assert_eq!(create_words(&in_mirror), "rpool mirror /dev/vda3 /dev/vdc3");
+
+    // Control: the device present, the spare a spare again (as before).
+    let present = pool_with_vdevs(&spare_of(&a, &b), Some(&b));
+    assert_eq!(create_words(&present), "rpool /dev/vda3 spare /dev/vdb3");
+    assert_eq!(present.zfs_set_aside, ["vdb3"]);
+}
+
+/// Audit b3 lead-2-spare-gone: a vdev tree that names one device twice
+/// (here a spare-N whose first device's old name is the spare's, with no
+/// `not_present` to say it was gone) gets a `zpool create` that zpool
+/// refuses at assemble, after the wipe: it is a plan problem instead.
+#[test]
+fn a_pool_naming_a_device_twice_is_refused() {
+    let (a, b) = (leaf3("vda"), leaf3("vdb"));
+    let stale = r#""17342617285318675244": {"name": "17342617285318675244", "vdev_type": "disk", "path": "/dev/vda3"}"#;
+    let built = pool_with_vdevs(
+        &format!(r#""spare-0": {{"name": "spare-0", "vdev_type": "spare", "vdevs": {{{stale}, {a}}}}}, {b}"#),
+        Some(&a),
+    );
+    assert!(
+        built
+            .problems
+            .iter()
+            .any(|p| p.starts_with("ZFS pool rpool: its vdev tree names vda3 more than once")),
+        "{:?}",
+        built.problems
+    );
+    // A mirror naming one device twice.
+    let dup = r#""x": {"name": "x", "vdev_type": "disk", "path": "/dev/vda3"}"#;
+    let built = pool_with_vdevs(
+        &format!(r#""mirror-0": {{"name": "mirror-0", "vdev_type": "mirror", "vdevs": {{{a}, {dup}}}}}"#),
+        None,
+    );
+    assert!(
+        built.problems.iter().any(|p| p.contains("names vda3 more than once")),
+        "{:?}",
+        built.problems
+    );
+}
+
 /// Audit lead-3: during `mdadm --replace` sysfs gives the member being
 /// replaced and its replacement the same slot.  `md` puts both there, the
 /// later one over the earlier: one is not in `mdadm --create`, with no

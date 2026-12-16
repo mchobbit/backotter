@@ -2025,13 +2025,41 @@ pub(crate) struct Aside {
     /// The source device made in its place, and the others (source names).
     pub kept: Option<String>,
     pub left: Vec<String>,
+    /// Of a spare in use whose original device was gone when the dump was
+    /// made (audit lead-2's usual case): that device's path.  The spare is
+    /// made in its place, and taken out of the pool's spares.
+    pub gone: Option<String>,
+}
+
+/// Whether vdev V (`zpool status -j`) was gone when the dump was made: its
+/// `not_present`, or a path the layout doesn't know on a vdev that wasn't
+/// open.  Its path is the one it had; another device may have that name now.
+fn vdev_gone(names: &Names<'_>, v: &Value, name: &str) -> bool {
+    let flag = v.get("not_present").is_some_and(|x| {
+        x.as_u64().is_some_and(|n| n != 0)
+            || x.as_bool() == Some(true)
+            || x.as_str().is_some_and(|t| t != "0" && !t.is_empty())
+    });
+    let path = v.get("path").and_then(Value::as_str).unwrap_or(name);
+    // `zpool status`'s text names a missing device by its GUID
+    // (`parse_zpool_status_text`), with no state.
+    let guid_only = path.len() >= 10 && path.bytes().all(|b| b.is_ascii_digit());
+    flag || (names.src_of_path(path).is_none()
+        && (guid_only
+            || matches!(
+                v.get("state").and_then(Value::as_str),
+                Some("CANT_OPEN" | "UNAVAIL" | "REMOVED" | "FAULTED")
+            )))
 }
 
 /// The device of replacing or spare vdev V (named NAME, of kind TY) that
 /// is made (`Aside`): of a replace, the new device (the last that the
 /// layout knows), as the pool is once its resilver is done; of a spare in
 /// use, the device it stands in for (the first), the spare staying the
-/// pool's spare (its `spares` list has it).
+/// pool's spare (its `spares` list has it).  When the device a spare
+/// stands in for was gone (`vdev_gone`), the spare is made in its place,
+/// as `zpool detach` of the gone device leaves the pool.  A gone device is
+/// never made, nor set aside: its old name may be another device's now.
 #[allow(clippy::too_many_arguments)]
 fn one_of(
     names: &Names<'_>,
@@ -2053,28 +2081,51 @@ fn one_of(
     let src = |(n, c): &(&String, &Value)| {
         names.src_of_path(c.get("path").and_then(Value::as_str).unwrap_or(n))
     };
+    let gone = |(n, c): &(&String, &Value)| vdev_gone(names, c, n);
+    let usable = |k: &(&String, &Value)| !gone(k) && src(k).is_some();
+    let mut instead = None;
     let pick = if ty == "replacing" {
         kids.iter()
-            .rposition(|k| src(k).is_some())
+            .rposition(usable)
             .unwrap_or(kids.len().saturating_sub(1))
     } else {
-        0
+        match kids.first() {
+            Some(k0) if gone(k0) => match kids.iter().skip(1).position(usable) {
+                Some(i) => {
+                    instead = Some(
+                        k0.1.get("path")
+                            .and_then(Value::as_str)
+                            .unwrap_or(k0.0)
+                            .to_string(),
+                    );
+                    i + 1
+                }
+                None => 0,
+            },
+            _ => 0,
+        }
     };
     let Some((kn, k)) = kids.get(pick) else {
         problems.push(format!("ZFS vdev {name} has no devices in the dump"));
         return;
     };
     leaf(names, k, kn, words, leaves, problems);
+    let kept = src(&kids[pick]);
+    let mut left: Vec<String> = Vec::new();
+    for (i, k) in kids.iter().enumerate() {
+        if i == pick || gone(k) {
+            continue;
+        }
+        if let Some(d) = src(k).filter(|d| Some(d) != kept.as_ref() && !left.contains(d)) {
+            left.push(d);
+        }
+    }
     aside.push(Aside {
         vdev: name.to_string(),
         kind: ty.to_string(),
-        kept: src(&kids[pick]),
-        left: kids
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != pick)
-            .filter_map(|(_, k)| src(k))
-            .collect(),
+        kept,
+        left,
+        gone: instead,
     });
 }
 
@@ -3148,27 +3199,45 @@ impl Builder<'_> {
                 _ => s(q, "name").as_deref() == Some(n.as_str()),
             };
             if !pools.iter().any(is) {
-                let mut t = format!("ZFS pool {n} has labels on disk but wasn't imported when the dump was made, so its properties and datasets weren't recorded");
-                if let Some(q) = pools
+                let t = format!("ZFS pool {n} has labels on disk but wasn't imported when the dump was made, so its properties and datasets weren't recorded");
+                let Some(q) = pools
                     .iter()
                     .find(|q| s(q, "name").as_deref() == Some(n.as_str()))
-                {
-                    let on: Vec<String> = p
-                        .get("member_devices")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect();
-                    t += &format!(
-                        ": it isn't the imported {n} (GUID {}) but another pool of that name (GUID {}, on {}), an earlier install's, say: nothing restores it; disconnect its disks or clear their labels (`zpool labelclear`), or dump again with --exclude-disk naming them",
-                        imported_guid(q).unwrap_or_default(),
-                        g.clone().unwrap_or_default(),
-                        if on.is_empty() { "a disk".to_string() } else { on.join(", ") }
-                    );
+                else {
+                    self.problems.push(t);
+                    continue;
+                };
+                // Another pool of an imported pool's name (an earlier
+                // install's rpool): the imported one is made from its own
+                // labels (`pool_labels`, by GUID), and this one isn't made,
+                // as before the GUIDs were compared; said loudly.  Its
+                // devices are left as the partition stage makes them, and
+                // status's close check doesn't look for its label there
+                // (`Built::zfs_set_aside`).
+                let on: Vec<String> = p
+                    .get("member_devices")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                for d in &on {
+                    let stale = self.layout.content(d).is_some_and(|c| {
+                        s(c, "type").as_deref() == Some("zfs_member")
+                            && guid_text(c.get("uuid")).is_some_and(|u| Some(&u) == g.as_ref())
+                    });
+                    if stale && !self.zfs_set_aside.contains(d) {
+                        self.zfs_set_aside.push(d.clone());
+                    }
                 }
-                self.problems.push(t);
+                self.notes.push(format!(
+                    "WARNING: {t}: it isn't the imported {n} (GUID {}) but another pool of that name (GUID {}, on {}), an earlier install's, say: nothing restores it, and nothing is made on {}; if it holds data, import it (under another name) and dump and back up again; else clear its labels (`zpool labelclear`), or dump again with --exclude-disk naming its disks",
+                    imported_guid(q).unwrap_or_default(),
+                    g.clone().unwrap_or_default(),
+                    if on.is_empty() { "a disk".to_string() } else { on.join(", ") },
+                    if on.is_empty() { "its disks".to_string() } else { on.join(", ") }
+                ));
             }
         }
         for p in pools {
@@ -3250,10 +3319,13 @@ impl Builder<'_> {
 
     /// An md array's own partitions (a table on md0, md0p1 ...): nothing
     /// here makes them (`probe-2`), so the array comes back without them.
-    /// One that something uses (fstab or a mount, the backup, a stack on
-    /// it) is a problem: its files would land on the filesystem above and
-    /// its fstab line would fail at boot.  One that only swap or nothing
-    /// uses is a note.
+    /// One that the boot waits for (an fstab line without nofail or
+    /// noauto), a crypttab line or a stack on it needs is a problem: its
+    /// files would land on the filesystem above and the boot would stop.
+    /// One that only nofail or noauto fstab lines, a mount or the backup
+    /// name is a WARNING note: the restored system boots, as it did before
+    /// this was checked, with those files in the filesystem above.  One
+    /// that only swap or nothing uses is a note.
     fn md_partitions(&mut self, v: &Value, name: &str) {
         let parts: Vec<(String, String)> = v
             .get("partitions")
@@ -3297,7 +3369,19 @@ impl Builder<'_> {
                 .flatten()
                 .any(|p| s(p, "device").as_deref() == Some(dev))
         };
+        // An fstab line the restored system's boot waits for (not swap; no
+        // nofail, noauto or automount).
+        let waited = |dev: &str| {
+            l.arr(&["storage", "fstab"]).iter().any(|e| {
+                s(e, "resolves_to").as_deref() == Some(dev)
+                    && s(e, "type").as_deref() != Some("swap")
+                    && !s(e, "options").unwrap_or_default().split(',').any(|o| {
+                        matches!(o, "nofail" | "noauto" | "x-systemd.automount")
+                    })
+            })
+        };
         let mut used = Vec::new();
+        let mut soft = Vec::new();
         let mut rest = Vec::new();
         for (p, ty) in &parts {
             let at: Vec<String> = l
@@ -3312,9 +3396,7 @@ impl Builder<'_> {
             } else {
                 format!("{p} ({ty}, {})", at.join(", "))
             };
-            if named("fstab", "resolves_to", p, true)
-                || named("mounts", "device", p, false)
-                || named("backup_sources", "device", p, false)
+            if waited(p)
                 || l.arr(&["storage", "crypttab"]).iter().any(|e| {
                     // Swap or /tmp crypttab makes afresh at each boot.
                     s(e, "resolves_to").as_deref() == Some(p.as_str())
@@ -3325,6 +3407,14 @@ impl Builder<'_> {
                 || under(p)
             {
                 used.push(what);
+            } else if named("fstab", "resolves_to", p, true)
+                || named("mounts", "device", p, false)
+                || named("backup_sources", "device", p, false)
+            {
+                // Only nofail or noauto fstab lines, a mount or the backup:
+                // the restored system boots without it, as before this was
+                // checked (audit b3, probe-2-nofail).
+                soft.push(what);
             } else {
                 rest.push(what);
             }
@@ -3333,6 +3423,12 @@ impl Builder<'_> {
             self.problems.push(format!(
                 "md array {name} has a partition table, and its partitions {} are in use: bko-holt load makes no partitions inside an md array, so they would not come back, their files restored into the filesystem above and their fstab lines failing at boot; put the filesystems on the array itself (or on partitions under it), then dump and back up again",
                 used.join(", ")
+            ));
+        }
+        if !soft.is_empty() {
+            self.notes.push(format!(
+                "WARNING: md array {name} has a partition table, and its partitions {} are in use: bko-holt load makes no partitions inside an md array, so they won't come back; the array is made without them, what the backup has under their mount points is restored into the filesystem above, and nothing mounts them at boot (their fstab lines, if any, are nofail or noauto); to keep them, put the filesystems on the array itself (or on partitions under it), then dump and back up again",
+                soft.join(", ")
             ));
         }
         if !rest.is_empty() {
@@ -4479,6 +4575,16 @@ impl Builder<'_> {
                         format!(", and nothing is made on {left}")
                     }
                 )
+            } else if let Some(g) = &a.gone {
+                format!(
+                    "ZFS pool {name}: hot spare {kept} stood in for {g} ({}), which was gone when the dump was made; the pool is made with {kept} in its place, as `zpool detach` of the gone device leaves it, and {kept} is no longer a spare{}",
+                    a.vdev,
+                    if left.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; nothing is made on {left}")
+                    }
+                )
             } else {
                 format!(
                     "ZFS pool {name}: hot spare {} stood in for {kept} ({}) when the dump was made; the pool is made with {kept}, and the spare is its spare again, not in use",
@@ -4511,12 +4617,49 @@ impl Builder<'_> {
         };
         let mut aside = vec![];
         vdev_words(&self.names, &root, "", &mut words, &mut leaves, &mut probs, &mut aside);
+        // A spare made in a gone device's place (`one_of`) is the pool's
+        // device now, no longer one of its spares.
+        let promoted: Vec<String> = aside
+            .iter()
+            .filter(|a| a.gone.is_some())
+            .filter_map(|a| a.kept.clone())
+            .collect();
         for (k, class) in [("logs", "log"), ("l2cache", "cache"), ("spares", "spare")] {
             if let Some(t) = p.at(&["vdevs", k]).filter(|v| !v.is_null()) {
-                vdev_words(&self.names, t, class, &mut words, &mut leaves, &mut probs, &mut aside);
+                let t = match t {
+                    Value::Obj(o) if k == "spares" && !promoted.is_empty() => Value::Obj(
+                        o.iter()
+                            .filter(|(n, v)| {
+                                let path = v.get("path").and_then(Value::as_str).unwrap_or(n);
+                                !self
+                                    .names
+                                    .src_of_path(path)
+                                    .is_some_and(|d| promoted.contains(&d))
+                            })
+                            .cloned()
+                            .collect(),
+                    ),
+                    _ => t.clone(),
+                };
+                vdev_words(&self.names, &t, class, &mut words, &mut leaves, &mut probs, &mut aside);
             }
         }
         self.aside_notes(&name, aside);
+        // zpool refuses a device named twice ("one or more vdevs refer to
+        // the same device"), at assemble, after the wipe: a gone device's
+        // old name that another device has now, say (audit lead-2).
+        let mut twice: Vec<&String> = Vec::new();
+        for (i, d) in leaves.iter().enumerate() {
+            if leaves[..i].contains(d) && !twice.contains(&d) {
+                twice.push(d);
+            }
+        }
+        if !twice.is_empty() {
+            probs.push(format!(
+                "ZFS pool {name}: its vdev tree names {} more than once (a device gone when the dump was made, whose old name another device has now?), and zpool refuses that; dump again with the pool whole, or with the gone device detached (`zpool detach`)",
+                twice.iter().map(|d| d.as_str()).collect::<Vec<_>>().join(", ")
+            ));
+        }
         for k in ["special", "dedup"] {
             if p.at(&["vdevs", k]).is_some_and(|v| !v.is_null()) {
                 probs.push(format!(

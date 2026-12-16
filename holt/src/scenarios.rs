@@ -15030,7 +15030,8 @@ fn all_cmds(b: &crate::load::commands::Built) -> String {
 /// A live rpool and, on a second disk, the exported rpool of an earlier
 /// install, whose GUID (700) sorts before the live one's (777).  The
 /// restored pool gets the live pool's GUID, and load still says that the
-/// old one, which it doesn't make, wasn't imported.
+/// old one, which it doesn't make, wasn't imported (a WARNING note since
+/// audit b3 zfs-3-stale: a refusal had no way through at load time).
 #[test]
 fn audit_zfs3_a_stale_pool_of_the_same_name() {
     let dump = |old: &str| {
@@ -15050,15 +15051,21 @@ fn audit_zfs3_a_stale_pool_of_the_same_name() {
     };
     let pairs = [("vda", "sdq"), ("vdb", "sdr")];
     let said = |b: &crate::load::commands::Built, pool: &str| {
-        b.problems.iter().any(|p| {
-            p.starts_with(&format!(
+        b.problems.iter().chain(&b.notes).any(|p| {
+            p.trim_start_matches("WARNING: ").starts_with(&format!(
                 "ZFS pool {pool} has labels on disk but wasn't imported"
             ))
         })
     };
     // Control: under another name the old pool is refused.
     let b = zfs_plan_onto(dump("oldpool"), &pairs, &[]);
-    assert!(said(&b, "oldpool"), "{:?}", b.problems);
+    assert!(
+        b.problems
+            .iter()
+            .any(|p| p.starts_with("ZFS pool oldpool has labels on disk but wasn't imported")),
+        "{:?}",
+        b.problems
+    );
 
     let v = dump("rpool");
     let labels: Vec<&str> = arr(&v, &["storage", "zfs", "pools_from_labels"])
@@ -15245,9 +15252,12 @@ fn audit_zfs8_unmounted_datasets_are_said() {
 }
 
 /// zfs-3's other half: a stale same-named rpool whose GUID sorts after the
-/// live one's is refused too, with what to do, and the live pool's vdevs'
+/// live one's is said too, with what to do, and the live pool's vdevs'
 /// ashift (its property 0) comes from its own labels, not from the stale
-/// pool's, whichever sorts first.
+/// pool's, whichever sorts first.  Audit b3 zfs-3-stale: it is a WARNING
+/// note, not a refusal (origin/main restored such a machine and it booted;
+/// a refusal had no way through at load time); nothing is made on the
+/// stale pool's device, and status's close check doesn't want it made.
 #[test]
 fn zfs3_the_live_pools_labels_by_its_guid() {
     let dump = |old_guid: u64, old_ashift: u64| {
@@ -15274,23 +15284,39 @@ fn zfs3_the_live_pools_labels_by_its_guid() {
     };
     let pairs = [("vda", "sdq"), ("vdb", "sdr")];
     let refused = |b: &crate::load::commands::Built| {
-        b.problems
+        // (The fake tree has problems of its own: its /boot and initramfs.)
+        assert!(
+            !b.problems.iter().any(|p| p.contains("wasn't imported")),
+            "{:?}",
+            b.problems
+        );
+        assert_eq!(b.zfs_set_aside, ["vdb1"]);
+        b.notes
             .iter()
-            .find(|p| p.starts_with("ZFS pool rpool has labels on disk but wasn't imported"))
+            .find(|p| {
+                p.starts_with("WARNING: ZFS pool rpool has labels on disk but wasn't imported")
+            })
             .cloned()
     };
     // The stale pool's GUID after the live one's.
     let b = zfs_plan_onto(dump(900, 9), &pairs, &[]);
-    let p = refused(&b).unwrap_or_else(|| panic!("{:?}", b.problems));
+    let p = refused(&b).unwrap_or_else(|| panic!("{:?}", b.notes));
     assert!(
         p.contains("isn't the imported rpool (GUID 777) but another pool of that name (GUID 900, on vdb1)")
+            && p.contains("nothing is made on vdb1")
             && p.contains("zpool labelclear")
             && p.contains("--exclude-disk"),
         "{p}"
     );
+    let cmds = all_cmds(&b);
+    assert!(cmds.lines().any(|l| l == "zpool reguid -g 777 rpool"), "{cmds}");
+    assert!(
+        !cmds.lines().any(|l| l.starts_with("zpool ") && l.contains("/dev/sdr1")),
+        "{cmds}"
+    );
     // ... and before it, with another ashift than the live pool's 12.
     let b = zfs_plan_onto(dump(700, 9), &pairs, &[]);
-    assert!(refused(&b).is_some(), "{:?}", b.problems);
+    assert!(refused(&b).is_some(), "{:?}", b.notes);
     let cmds = all_cmds(&b);
     assert!(cmds.contains("echo 12 > /sys/module/zfs/parameters/zfs_vdev_min_auto_ashift"), "{cmds}");
     assert!(cmds.lines().any(|l| l == "zpool reguid -g 777 rpool"), "{cmds}");

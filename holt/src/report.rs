@@ -1993,7 +1993,9 @@ fn trigger_automounts(sys: &Sys, devs: &[Dev]) -> Vec<Mount> {
 /// `noauto` /boot left unmounted: audit r2stacks-3,
 /// docs/design/clonezilla-lessons.md CL1b): no backup of files has what is
 /// on it, and a restore makes it anew, empty (load says so too:
-/// load/unbacked.rs).  Not a device something sits on (an md member, a PV,
+/// load/unbacked.rs), or, of an md array's partition, doesn't make it
+/// (load's `md_partitions`).  The second of SECTIONS is the md arrays.
+/// Not a device something sits on (an md member, a PV,
 /// a LUKS container: what is inside it is the one to say), a raw partition
 /// (backed up as its image), an LV (load's own note: rawvol.rs
 /// `unmounted_lv_note`), nor one device of a btrfs mounted by another.  An
@@ -2009,15 +2011,20 @@ fn warn_unmounted(
     use crate::load::unbacked::FILLED;
     let st = |v: &Value, path: &[&str]| v.at(path).and_then(Value::as_str).map(str::to_string);
     let mut all: Vec<&Value> = Vec::new();
-    for sec in sections {
+    // The partitions of an md array (the second section): load makes none.
+    let mut in_md: Vec<&Value> = Vec::new();
+    for (i, sec) in sections.iter().enumerate() {
         for x in *sec {
             all.push(x);
-            all.extend(
-                x.get("partitions")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten(),
-            );
+            let parts = x
+                .get("partitions")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten();
+            if i == 1 {
+                in_md.extend(parts.clone());
+            }
+            all.extend(parts);
         }
     }
     let source_devs: Vec<&str> = sources.iter().filter_map(|s| s.device.as_deref()).collect();
@@ -2034,7 +2041,7 @@ fn warn_unmounted(
         .filter(|x| mounted(x) || source_devs.contains(&name(x).as_str()))
         .filter_map(|x| st(x, &["content", "uuid"]))
         .collect();
-    for x in all {
+    for x in all.iter().copied() {
         let Some(ty) = st(x, &["content", "type"]).filter(|t| FILLED.contains(&t.as_str())) else {
             continue;
         };
@@ -2084,8 +2091,13 @@ fn warn_unmounted(
             Some(m) if m != n => format!("{n} ({m})"),
             _ => n,
         };
+        let anew = if in_md.iter().any(|p| std::ptr::eq(*p, x)) {
+            "a restore doesn't make it (bko-holt load makes no partitions inside an md array)"
+        } else {
+            "a restore makes it anew, empty"
+        };
         sys.warn(format!(
-            "{n} holds {ty}{label} that nothing had mounted{how}: no backup of files has what is on it, and a restore makes it anew, empty; if it holds data, mount it and dump and back up again, or back it up another way"
+            "{n} holds {ty}{label} that nothing had mounted{how}: no backup of files has what is on it, and {anew}; if it holds data, mount it and dump and back up again, or back it up another way"
         ));
     }
 }

@@ -116,15 +116,21 @@ fn probe_1_a_whole_disk_something_names_is_still_made() {
 /// probe-2's array, partitioned, with md0p1 at /data when MOUNTED, else
 /// in neither fstab nor the mounts.
 fn partitioned_md(mounted: bool) -> Value {
-    let (fstab, mounts) = if mounted {
-        (
-            "/dev/md0p1 /data ext4 defaults 0 2\n",
-            "23 22 259:0 / /data rw - ext4 /dev/md0p1 rw\n",
-        )
+    partitioned_md_at(mounted.then_some("defaults"), mounted)
+}
+
+/// probe-2's array, partitioned: md0p1 in fstab at /data with OPTIONS
+/// (None: no line), and mounted there when MOUNTED.
+fn partitioned_md_at(options: Option<&str>, mounted: bool) -> Value {
+    let fstab = options
+        .map(|o| format!("/dev/md0p1 /data ext4 {o} 0 2\n"))
+        .unwrap_or_default();
+    let mounts = if mounted {
+        "23 22 259:0 / /data rw - ext4 /dev/md0p1 rw\n"
     } else {
-        ("", "")
+        ""
     };
-    let t = machine("audit-mdp-md", fstab, mounts);
+    let t = machine("audit-mdp-md", &fstab, mounts);
     for (n, d, i) in [("sdb", "8:16", 0u16), ("sdc", "8:32", 1)] {
         let m = md::sample::v1(73 * MIB, 4096, "deb13:0", 1, u32::from(i), i);
         t.disk(n, d, &m, 512)
@@ -174,6 +180,67 @@ fn probe_2_an_unused_md_partition_is_a_note() {
         b.notes
     );
     assert!(lines(&b, Stage::Assemble).contains("mdadm --create"));
+}
+
+/// Audit b3 probe-2-nofail: md0p1 used only by fstab lines with nofail or
+/// noauto, a mount or the backup.  The restored system boots without it,
+/// as it did before the refusal (origin/main: load 0, booted, the files
+/// at /data on /): a WARNING note, and the array is still made.  A line the
+/// boot waits for stays refused (`probe_2_a_used_md_partition_is_refused_by_name`).
+#[test]
+fn probe_2_a_partition_the_boot_does_without_is_a_warning() {
+    for (opts, mounted) in [
+        (Some("defaults,nofail"), true),
+        (Some("defaults,noauto"), false),
+        (Some("noauto,x-systemd.automount"), false),
+        (None, true),
+    ] {
+        let b = planned(&partitioned_md_at(opts, mounted));
+        let what = format!("{opts:?} mounted {mounted}");
+        assert!(b.problems.is_empty(), "{what}: {:?}", b.problems);
+        let at = if opts.is_some() { "md0p1 (ext4, /data)" } else { "md0p1 (ext4)" };
+        assert!(
+            b.notes.iter().any(|n| n
+                .starts_with("WARNING: md array md0 has a partition table, and its partitions")
+                && n.contains(at)
+                && n.contains("restored into the filesystem above")),
+            "{what}: {:?}",
+            b.notes
+        );
+        assert!(lines(&b, Stage::Assemble).contains("mdadm --create"), "{what}");
+    }
+    // nofail on one line, the boot waiting on another: refused.
+    let b = planned(&partitioned_md_at(
+        Some("defaults,nofail 0 2\n/dev/md0p1 /srv ext4 defaults"),
+        true,
+    ));
+    assert!(
+        b.problems.iter().any(|p| p.starts_with("md array md0 has a partition table")),
+        "{:?}",
+        b.problems
+    );
+}
+
+/// The dump's word on an unmounted md partition matches load's: a restore
+/// doesn't make it (it said "makes it anew, empty", and load refused).
+#[test]
+fn probe_2_the_dump_says_an_md_partition_isnt_made() {
+    let v = partitioned_md_at(Some("defaults,noauto"), false);
+    let w: Vec<&str> = v
+        .get("warnings")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|w| w.starts_with("md0p1 holds ext4"))
+        .collect();
+    assert_eq!(w.len(), 1, "{:?}", v.get("warnings"));
+    assert!(
+        w[0].contains("a restore doesn't make it (bko-holt load makes no partitions inside an md array)")
+            && !w[0].contains("anew"),
+        "{}",
+        w[0]
+    );
 }
 
 /// probe-3's ReiserFS on the whole of sdb at /data: fstab's OPTIONS, and

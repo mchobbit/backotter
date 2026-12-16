@@ -419,15 +419,31 @@ The stick-stacks.md "S5 built" section has the details.
   the vfat UUID fstab names, and load's boot stage mounts it at `/boot/efi`
   (after the D8 compare).  fstab is not edited.  The confirm and result
   screens name that disk and say never to connect the old disk again (two
-  filesystems with one UUID), and say when no UEFI boot entry could be made
-  for it.  When fstab mounts another ESP (debian13-stack's `/boot/efi2`) and
-  no copy qualifies, nothing moves: the boot loader goes there, and the
-  screens say the first boot may stop for `/boot/efi` without `nofail`.
+  filesystems with one UUID).  After load's boot stage the restore makes
+  its UEFI boot entry, as load makes the source's (`bko-holt efi-dedupe`,
+  then `efibootmgr --create --disk --part --label --loader`), first in the
+  boot order (the user, 2026-12-16): the source's entries of the missing
+  disk whose loader the copy holds (label, loader, optional data), else one
+  for the system's loader on it (shim, else GRUB or systemd-boot, else
+  `EFI/BOOT`), labelled by its directory.  Only on a stick started by UEFI
+  with efivarfs read-write, and not when load's plan makes one for that
+  partition itself; otherwise, or when efibootmgr fails, the screens say no
+  UEFI boot entry was made, and why.  When fstab mounts another ESP
+  (debian13-stack's `/boot/efi2`) and no copy qualifies, nothing moves:
+  the boot loader goes there, and the screens say the first boot may stop
+  for `/boot/efi` without `nofail`.
   With no usable ESP left at all, the restore refuses before ERASE,
   whatever the boot loader; a loader that is only restored, never installed
   (shim, rEFInd, Limine), needs a copy that holds it.  A BIOS system backed
   up from a stick started by UEFI, its only GRUB disk missing, is refused
   with that reason: make the backup again from a stick started by BIOS.
+- **The plan's ESP, whole restores too (the user, 2026-12-16).** Any
+  restore, not only a degraded one, is refused before ERASE when load's
+  plan installs a boot loader on an ESP directory (`grub-install
+  --efi-directory`, `bootctl install`) and mounts no vfat there: the boot
+  stage would fail with the disks erased.  Nothing else is looked at, so
+  BIOS plans, ESP-less systems, ZFSBootMenu, loaders that come back as
+  files and ESPs nothing mounts are never refused by it.
 - **Alpine onto NVMe or SD (C1, the user, 2026-12-14).** When a target disk
   is NVMe (or mmcblk) and the restored `/etc/mkinitfs/mkinitfs.conf`'s
   features lack `nvme` (or `mmc`), load adds that word, in place (inode,

@@ -44,6 +44,19 @@ for bash's `read`.
       with no vfat mounted there under TARGET (esp_unmounted): none is fine.
   bko-stick-stacks esp-installs PLAN
       yes or no: whether load's text plan installs a boot loader on an ESP.
+  bko-stick-stacks esp-entries LAYOUT PARTITION PLAN OUTDIR
+      The UEFI boot entries to make for PARTITION, the ESP copy that a
+      degraded build mounts at /boot/efi in place of a missing disk's (A1;
+      the user, 2026-12-16), after load's boot stage, which makes none for
+      it: the source's entries whose partition is on no disk of LAYOUT (the
+      missing one's) and whose loader the copy holds, as the source had
+      them; else one for the system's loader on it (the one the plan's
+      grub-install puts there counts).  One line each, in the order to make
+      them (efibootmgr puts each new one first):
+        NUMBER LABEL LOADER DATA
+      NUMBER: the partition's; LOADER as efibootmgr's --loader takes it;
+      DATA: a file in OUTDIR with the entry's optional data, "-" for none.
+      Nothing when no loader on it starts the system.
   bko-stick-stacks needs-keys LAYOUT
       Exit 0 when the layout holds a LUKS container or an encrypted ZFS
       dataset (load may need keys), 1 otherwise.
@@ -501,8 +514,9 @@ def esp_unmounted(plan_path, target):
     target = target.rstrip("/")
 
     def mounted(at):
-        return any(re.search(r"(^|[\s'\"])mount\s([^;&|]*\s)?-t\s+(vfat|msdos|auto)\s[^;&|]*\s" + re.escape(target + at)
-                             + r"/?['\"]*\s*$", ln) for ln in plan)
+        # The mount ends its line, or its part of an sh -c line (&&, ;, ||).
+        return any(re.search(r"(^|[\s'\"])mount\s([^;&|]*\s)?-t\s+(vfat|msdos|msdosfs|auto)\s[^;&|]*\s" + re.escape(target + at)
+                             + r"/?['\"]*\s*([;&|)]|$)", ln) for ln in plan)
 
     want = []
     for ln in plan:
@@ -512,6 +526,110 @@ def esp_unmounted(plan_path, target):
             want.append(("/boot/efi", ["/efi", "/boot", "/boot/efi"]))
     for at in dict.fromkeys(w for w, any_of in want if not any(mounted(x) for x in any_of)):
         print(one(at))
+    return 0
+
+
+# The EFI architecture names in a loader's file name (shimx64.efi), by uname -m
+# (the dump's os.architecture) and by grub-install's --target.
+EFI_ARCH = {"x86_64": "x64", "amd64": "x64", "i386": "ia32", "i686": "ia32", "aarch64": "aa64", "arm64": "aa64",
+            "armv7l": "arm", "riscv64": "riscv64", "loongarch64": "loongarch64"}
+GRUB_EFI_TARGET = {"x86_64-efi": "x64", "i386-efi": "ia32", "arm64-efi": "aa64", "arm-efi": "arm",
+                   "riscv64-efi": "riscv64", "loongarch64-efi": "loongarch64"}
+
+
+def efi_key(p):
+    """A path on an ESP, to compare: lower case, / for \\, no leading or trailing /."""
+    return str(p or "").replace("\\", "/").strip("/").lower()
+
+
+def entry_data(e, outdir):
+    """The file with entry E's optional data (the last optional_data_bytes of its
+    load option) for efibootmgr's --append-binary-args, written to OUTDIR; "-" for none."""
+    n = e.get("optional_data_bytes") or 0
+    raw = bytes.fromhex(str(e.get("load_option_hex") or ""))
+    if not isinstance(n, int) or n <= 0 or n > len(raw):
+        return "-"
+    f = "%s/esp-entry-data-%s" % (outdir.rstrip("/"), re.sub(r"[^0-9A-Za-z]", "", str(e.get("number"))) or "x")
+    with open(f, "wb") as out:
+        out.write(raw[-n:])
+    return f
+
+
+def esp_entries(layout_path, part, plan_path, outdir):
+    """The UEFI boot entries to make for the ESP copy PART (the usage's esp-entries)."""
+    d = load(layout_path)
+    devs = devices(d)
+    if devs.get(part, (None, None))[1] is None:
+        raise ValueError(f"{part} is no partition of the layout")
+    number = devs[part][1].get("number")
+    boot = d.get("boot") or {}
+    # What the copy holds (the backup's files of it), by efi_key: the path as it has it.
+    files, same = {}, {}
+    for e in boot.get("esps") or []:
+        for f in (e.get("contents") or {}).get("files") or [] if e.get("device") == part else ():
+            if f.get("path"):
+                files[efi_key(f["path"])] = str(f["path"]).strip("/")
+                same[efi_key(f["path"])] = efi_key(f.get("same_as"))
+    # And what load's grub-install puts there, at /boot/efi, where the copy is mounted.
+    ids = []
+    for ln in plan_commands(plan_path):
+        if not re.search(r"\bgrub2?-install\b", ln) or "--removable" in ln or not re.search(
+                r"--efi-directory[= ]['\"]?/boot/efi/?(['\"\s]|$)", ln):
+            continue
+        bid = re.search(r"--bootloader-id[= ]['\"]?([^\s'\"/]+)", ln)
+        tgt = re.search(r"--target[= ]['\"]?([a-z0-9_]+-efi)\b", ln)
+        if bid and tgt and tgt.group(1) in GRUB_EFI_TARGET:
+            f = f"EFI/{bid.group(1)}/grub{GRUB_EFI_TARGET[tgt.group(1)]}.efi"
+            files.setdefault(efi_key(f), f)
+            ids.append(efi_key(f"EFI/{bid.group(1)}"))
+    efi = boot.get("efi") or {}
+    entries = [e for e in efi.get("entries") or [] if isinstance(e, dict)]
+    # In BootOrder, as load picks the entries it makes.
+    ordered = [e for n in efi.get("boot_order") or [] for e in [x for x in entries if x.get("number") == n][:1]]
+
+    def windows(path):
+        return efi_key(path).startswith("efi/microsoft/") or same.get(efi_key(path), "").startswith("efi/microsoft/")
+
+    # The source's own, of the missing disk: on no disk of the layout (load makes those
+    # that are, or says why not), and the copy holds its loader.
+    picked = [e for e in ordered if e.get("file") and isinstance(e.get("partition"), dict)
+              and e["partition"].get("device") not in devs and efi_key(e["file"]) in files and not windows(e["file"])]
+    if picked:
+        out = [(number, e.get("description") or files[efi_key(e["file"])].split("/")[-2], e["file"],
+                entry_data(e, outdir)) for e in picked]
+    else:
+        # None: one for the system's loader on the copy, labelled as a source entry for the
+        # same file on another disk is, else by its directory (as grub-install labels
+        # its own).  Its directory: the plan's grub-install's, the system's, else the
+        # fallback path.
+        arch = EFI_ARCH.get(str((d.get("os") or {}).get("architecture") or "").lower())
+        arches = [arch] if arch else list(dict.fromkeys(EFI_ARCH.values()))
+        loader = boot.get("loader") or {}
+        ours = system_dirs(d, set())
+        named = LOADER_DIRS.get(loader.get("name"))
+        dirs = list(dict.fromkeys(ids + sorted(
+            {k.rsplit("/", 1)[0] for k in files if re.fullmatch(r"efi/[^/]+/[^/]+\.efi", k)
+             and (ours(k.split("/")[1]) or k.split("/")[1] == named) and k.split("/")[1] not in ("boot", "microsoft")})))
+        names = ["shim%s.efi", "grub%s.efi", "systemd-boot%s.efi"]
+        if loader.get("via_shim") is False:
+            names = names[1:] + names[:1]
+        found = None
+        for at in dirs:
+            for n in names:
+                found = found or next((f"{at}/{n % a}" for a in arches if f"{at}/{n % a}" in files), None)
+            found = found or next((k for k in sorted(files) if k.rsplit("/", 1)[0] == at and k.endswith(".efi")
+                                   and not re.match(r"(mm|fb)[a-z0-9]*\.efi$", k.rsplit("/", 1)[1])), None)
+        if not found:
+            found = next((k for a in arches for k in [f"efi/boot/boot{a}.efi"] if k in files and not windows(k)), None)
+        if not found:
+            return 0
+        path = files[found]
+        label = next((e.get("description") for e in ordered if e.get("description") and efi_key(e.get("file")) == found),
+                     None) or (path.split("/")[-2] if found.split("/")[1] != "boot" else
+                               str((d.get("os") or {}).get("id") or "") or "Linux")
+        out = [(number, label, "\\" + path.replace("/", "\\"), "-")]
+    for n, label, loader, data in reversed(out):
+        print("\t".join((str(n), " ".join(str(label).replace("\t", " ").splitlines()) or "-", loader, data)))
     return 0
 
 
@@ -858,6 +976,8 @@ def main(argv):
             return esp_unmounted(*args)
         if cmd == "esp-installs" and len(args) == 1:
             return esp_installs(*args)
+        if cmd == "esp-entries" and len(args) == 4:
+            return esp_entries(*args)
         if cmd == "needs-keys" and len(args) == 1:
             return needs_keys(*args)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:

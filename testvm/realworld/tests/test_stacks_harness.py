@@ -78,6 +78,7 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
         self.booted = {}        # a restore's ONTO+DROP: its check of the booted guest
         self.esps = {}          # a restore's ONTO+DROP: (ESPS, STAND_IN, STOPS)
         self.asked = {}         # a restore's ONTO+DROP: (the answers, the words wanted, UNITS)
+        self.nvram = {}         # a restore's ONTO+DROP: NVRAM asked for
         for name, fake in (("rt_backup", self.rt_backup), ("rt_restore", self.rt_restore),
                            ("spike", lambda: types.SimpleNamespace(guest_disks=lambda gdir, g: ["d0", "d1"]))):
             self.addCleanup(setattr, sbq, name, getattr(sbq, name))
@@ -107,7 +108,7 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
 
     def rt_restore(self, a, res, case, g, *, drop=(), onto=None, pre="", want=(), booted=None,
                    before_tsv=None, before_root=None, both_orders=False, units=False, esps=None, stand_in=True,
-                   stops=False):
+                   stops=False, nvram=False):
         who = sbq.stack_who(g, drop)
         onto = (0, 1) if onto is None else onto
         rtag = f"{case.lower()}-{who}-onto{''.join(map(str, onto))}"
@@ -116,6 +117,7 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
         self.booted[rtag] = booted
         self.asked[rtag] = (pre, want, units)
         self.esps[rtag] = (esps, stand_in, stops)
+        self.nvram[rtag] = nvram
         for n in [f"r{i}.qcow2" for i in onto] + ["stick.qcow2", "dstick.qcow2", "vars.fd"]:
             self.touch(f"{rtag}-{n}")
         if self.fail_at == rtag:
@@ -156,6 +158,10 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
             pre, want, units = self.asked["q41-zm-drop0-onto1"]
             self.assertEqual((pre, units), ("DEGRADED\n", True))
             self.assertEqual(note in want, uefi)
+            # And its boot entry (the user, 2026-12-16): said, and in B's NVRAM.
+            self.assertEqual(" made for it, on /dev/" in want, uefi)
+            self.assertEqual(self.nvram, {"q41-zm-drop1-onto01": False, "q41-zm-drop1-onto0": False,
+                                          "q41-zm-drop0-onto01": False, "q41-zm-drop0-onto1": uefi})
             self.assertEqual(self.esps["q41-zm-drop0-onto1"], ({} if uefi else None, True, False))
             self.assertEqual(self.esps["q41-zm-drop0-onto01"][0], None)
             self.assertFalse(any(u for k, (_, _, u) in self.asked.items() if k != "q41-zm-drop0-onto1"))
@@ -178,6 +184,7 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
         self.assertEqual(pre, "DEGRADED\n")
         self.assertIn("the boot loader is on the other one, /boot/efi2", want)
         self.assertEqual(self.esps["q41-ds-drop0-onto1"], ({}, False, True))
+        self.assertFalse(any(self.nvram.values()))
         self.assertEqual(self.files(), [])
 
     def test_esp_problems(self):
@@ -227,6 +234,32 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
         self.assertRegex(got.pop("fstab"), "^[0-9a-f]{64}$")
         self.assertEqual(got, {"esps": {"BKOS1D1": "C92A-80C8", "BKOS1D2": "C94B-0001"}, "bootefi": ["BKOS1D1", "C92A-80C8"]})
         self.assertEqual(subprocess.run(["sh", "-n", "-c", sbq.ESPS]).returncode, 0)
+
+    def test_nvram_entry(self):
+        # A1's boot entry (the user, 2026-12-16): the stick's efibootmgr, read for the ESP
+        # with fstab's UUID; both efibootmgr versions' -v text.
+        fake = self.FAKE_LSBLK.replace('"-nro FSTYPE,UUID /dev/nvme0n1")', '"-nro FSTYPE,UUID,PARTUUID /dev/nvme0n1") '
+                                       "printf ' \\n\\nvfat C92A-80C8 bc000000-0000-4000-8000-000000000012\\n' ;; xx)")
+        fake = fake.replace('"-nro FSTYPE,UUID /dev/nvme1n1")', '"-nro FSTYPE,UUID,PARTUUID /dev/nvme1n1") '
+                            "printf 'vfat C94B-0001 bc000000-0000-4000-8000-000000000022\\n' ;; yy)")
+        v17 = "Boot0007* Ubuntu\tHD(1,GPT,BC000000-0000-4000-8000-000000000022,0x800,0x100000)/File(\\EFI\\ubuntu\\shimx64.efi)"
+        v18 = "Boot0007* Ubuntu\tHD(1,GPT,bc000000-0000-4000-8000-000000000022,0x800,0x100000)/\\EFI\\ubuntu\\shimx64.efi"
+        for v, order, bad in ((v17, "0007,0001", []), (v18, "0007,0001", []), (v18, "0001,0007", ["BootOrder (0001,0007)"]),
+                              ("Boot0003* other\tHD(1,GPT,bc000000-0000-4000-8000-000000000012,0x800,0x1)/\\EFI\\x.efi", "0003",
+                               ["no NVRAM boot entry names its partition bc000000-0000-4000-8000-000000000022"])):
+            with self.subTest(v=v, order=order):
+                efi = ("efibootmgr() { if [ \"$1\" = -v ]; then printf '%s\\n' 'BootCurrent: 0001' 'Boot0001* UEFI Misc Device\tPciRoot(0x0)' "
+                       f"'{v}'; else printf '%s\\n' 'BootCurrent: 0001' 'BootOrder: {order}'; fi; }}; ")
+                r = subprocess.run(["sh", "-c", fake + "\n" + efi + sbq.NVRAM_ENTRY.replace("@ESPUUID@", "C94B-0001")],
+                                   capture_output=True, text=True, timeout=30)
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+                self.assertIn("partuuid bc000000-0000-4000-8000-000000000022\n", r.stdout)
+                got = sbq.nvram_entry_problems(r.stdout)
+                self.assertEqual(len(got), len(bad), got)
+                for b, g in zip(bad, got):
+                    self.assertIn(b, g)
+        self.assertEqual(sbq.nvram_entry_problems("partuuid \norder 0001\n"), ["no vfat with fstab's UUID on the restored disks"])
+        self.assertIn("names no loader", sbq.nvram_entry_problems("partuuid p\norder 0002\nentry Boot0002* x\tHD(1,GPT,p)\n")[0])
 
     def test_esp_record_on_the_stick(self):
         # ESPS as the stick runs it (bko-holt and the mounted fstab stood in), through

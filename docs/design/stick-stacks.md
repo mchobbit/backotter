@@ -1446,7 +1446,10 @@ and test_bs2_slim lacked deepin25 (main fails it too, 536d3aa3).
 ### For the user
 
 - A1 makes no UEFI boot entry for the stand-in ESP (a note says so).
+  Fixed 2026-12-16 (the user's yes): the restore makes it after load's
+  boot stage (stick-restore-boot.md, A1).
 - Optional: run the plan ESP check on whole (non-degraded) restores too.
+  Done 2026-12-16 (the user's yes).
 - F4 symlink atimes: excuse in the judge, or fix (restore output).
 - BackShot2 now slims deepin25 (the ceiling rule); untried on deepin.
 - arch-gptauto publish and Q40 sizing, as above.

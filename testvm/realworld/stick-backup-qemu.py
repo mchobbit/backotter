@@ -177,7 +177,8 @@ opens them read-only on the stick again:
       guest (zfsmirror) with GRUB in every disk's MBR and booted again with the last disk
       first; onto the disks the backup has: DEGRADED typed, built degraded, booted; both
       again with disk 0 left out, the one a UEFI guest's fstab has /boot/efi on (raid):
-      /boot/efi mounted each time, and no unit failed after the degraded one; each
+      /boot/efi mounted each time, and no unit failed after the degraded one, whose
+      restore made a boot entry for the stand-in ESP, first in BootOrder; each
       restore's disks deleted when it ends, the backup's after its last restore (N5)
   Q42 LUKS_GUEST_DIR with a stand-in systemd-tpm2 token on a keyslot of its own beside
       the passphrase's (TPM_BESIDE): the backup passes; the restore names the TPM2
@@ -3652,6 +3653,37 @@ def esp_problems(src: dict, got: dict, stand_in: bool) -> list[str]:
     return out
 
 
+# The NVRAM entries for the ESP with the vfat UUID @ESPUUID@ on a BKOS disk (A1's stand-in;
+# the user, 2026-12-16), read in the stick after the restore: "partuuid P", "order
+# BootOrder", and efibootmgr -v's lines that name P, each as "entry ...".
+NVRAM_ENTRY = r"""u=@ESPUUID@ p=
+for n in $(lsblk -dnro NAME,SERIAL | awk '$2 ~ /^BKOS1D/ {print $1}'); do
+    [ -n "$p" ] || p=$(lsblk -nro FSTYPE,UUID,PARTUUID "/dev/$n" | awk -v u="$u" '$1 == "vfat" && $2 == u {print $3; exit}')
+done
+echo "partuuid $p"
+efibootmgr | sed -n 's/^BootOrder: */order /p'
+[ -z "$p" ] || efibootmgr -v | grep -i -- "$p" | sed 's/^/entry /'
+"""
+
+
+def nvram_entry_problems(text: str) -> list[str]:
+    """What is wrong with NVRAM_ENTRY's TEXT: the ESP's partition found, a boot entry naming
+    it and a loader (.efi), the first of BootOrder among them."""
+    pu = re.search(r"^partuuid (\S+)$", text, re.M)
+    if not pu:
+        return ["no vfat with fstab's UUID on the restored disks"]
+    entries = re.findall(r"^entry Boot([0-9A-Fa-f]{4})\*? (.*)$", text, re.M)
+    if not entries:
+        return [f"no NVRAM boot entry names its partition {pu.group(1)}"]
+    out = [f"Boot{n} names no loader: {rest}" for n, rest in entries if not re.search(r"\.efi\b", rest, re.I)]
+    order = re.search(r"^order (\S+)$", text, re.M)
+    first = order.group(1).split(",")[0].upper() if order else ""
+    if first not in [n.upper() for n, _ in entries]:
+        out.append(f"BootOrder ({order.group(1) if order else 'none'}) doesn't start with its entry "
+                   f"({', '.join('Boot' + n for n, _ in entries)})")
+    return out
+
+
 def keep_manifests(*paths: str) -> None:
     """A gzip copy of each manifest beside it, PATH.gz: JANITOR's patterns take the .tsv
     files with the case's disks, and a failed compare can't be looked into without them."""
@@ -3849,7 +3881,7 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
                onto: tuple[int, ...] | None = None, pre: str = "", want: tuple[str, ...] = (),
                booted=None, before_tsv: str | None = None, before_root: str | None = None,
                both_orders: bool = False, units: bool = False, esps: dict | None = None,
-               stand_in: bool = True, stops: bool = False) -> str:
+               stand_in: bool = True, stops: bool = False, nvram: bool = False) -> str:
     """Boots B, C and D over the stick stack_run left for (CASE, G, DROP): the restore onto
     blank disks ONTO (indexes of the guest's disks, each of its disk's size and serial;
     default all), a --dry-run first (the blank disks hash the same after it); PRE: the
@@ -3868,7 +3900,10 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
     their first boot, and with STAND_IN in the booted guest too.  STOPS: the guest's fstab
     waits for an ESP that isn't there, so boot C must start the system and end in emergency
     mode for that mount alone (stopped_problems, on the serial console); then, a test-only
-    edit, that line gets nofail (ADD_NOFAIL), and the system must boot and answer over SSH.  Returns the restore's output."""
+    edit, that line gets nofail (ADD_NOFAIL), and the system must boot and answer over SSH.  NVRAM:
+    after the restore, B's NVRAM (the OVMF variables C boots on) has a boot entry for the ESP
+    with the UUID fstab names for /boot/efi (ESPS' spec), first in BootOrder (A1's stand-in
+    ESP; the user, 2026-12-16), read in the stick (NVRAM_ENTRY).  Returns the restore's output."""
     w = a.work
     gdir = os.path.join(a.vms, g)
     who = stack_who(g, drop)
@@ -3936,6 +3971,15 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
             res.check(case, not bad, f"{rwho}: "
                       + ("the first disk's ESP has the UUID fstab names for /boot/efi, each other ESP its own"
                          if stand_in else "each ESP has its own UUID") + ", fstab is the source's" + (f" (FOUND: {'; '.join(bad)})" if bad else ""))
+        if rc == 0 and nvram:
+            u = re.sub(r"^(UUID=|/dev/disk/by-uuid/)", "", (esps or {}).get("spec", "")).strip('"')
+            r = vm.root(NVRAM_ENTRY.replace("@ESPUUID@", shlex.quote(u)), 120)
+            save_out(a, case, f"{rwho}: the boot entry for the stand-in ESP", r.stdout + r.stderr)
+            bad = nvram_entry_problems(r.stdout) if re.fullmatch(r"[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}", u) else [
+                f"fstab's /boot/efi spec {u!r} isn't a vfat UUID"]
+            res.check(case, not bad, f"{rwho}: NVRAM has a boot entry for the ESP with fstab's UUID {u}, its loader, "
+                      "first in BootOrder" + (f" (FOUND: {'; '.join(bad)})" if bad else ""))
+            res.check(case, "No UEFI boot entry is made" not in out, f"{rwho}: no \"No UEFI boot entry is made\" note")
     finally:
         vm.stop()
     if rc != 0:
@@ -4147,7 +4191,8 @@ def q41_guest(a: argparse.Namespace, res: Results, case: str, g: str, whole: tup
     # added disk's ESP takes the UUID fstab names (bko-stick-stacks heal), so the guest
     # boots with /boot/efi mounted.  Then onto the disks the backup has, built degraded: the
     # ESP copy on the first of them takes that UUID, and load installs GRUB on it (A1, the
-    # user, 2026-12-14).  A SeaBIOS guest (zfsmirror) has no ESP to mount.
+    # user, 2026-12-14), and the restore makes a boot entry for it (2026-12-16).  A SeaBIOS
+    # guest (zfsmirror) has no ESP to mount.
     esp = (r"/boot/efi",) if guest_uefi(gdir) else ()
     m = JANITOR.mark(case)
     try:
@@ -4157,11 +4202,12 @@ def q41_guest(a: argparse.Namespace, res: Results, case: str, g: str, whole: tup
             restore((0,), pre="1\n",
                     want=("degraded source: ", "missing when the backup was made", "restored whole"),
                     booted=checks(whole + esp, False, f"{g} whole, disk 0 left out"), both_orders=True)
+            # The stand-in ESP gets a boot entry (the user, 2026-12-16), in B's NVRAM.
             restore((0,), onto=tuple(range(1, n)), pre="DEGRADED\n",
                     want=("Restored from what the backup has, it is built DEGRADED", "Built DEGRADED")
-                    + (("Don't connect the old missing disk to this PC again",) if esp else ()),
+                    + (("Don't connect the old missing disk to this PC again", " made for it, on /dev/") if esp else ()),
                     booted=checks(part0 + esp, True, f"{g} degraded, disk 0 left out", units=True), units=True,
-                    esps=src)
+                    esps=src, nvram=bool(esp))
     finally:
         backup_done((0,), m)
 

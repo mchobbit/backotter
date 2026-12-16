@@ -10225,14 +10225,15 @@ fn atimes_round_trip_compressed() {
     // sends every record.
     assert!(sh("if-missing", None).status.success());
     let before = unzipped();
-    // T/run's own list (F4): the tree's /run, listed apart, sent too.
+    // T/run's own list (F4): the tree's /run, listed apart, sent too (first:
+    // "restore" lists the apart ones before the main one).
     let o = Command::new("gzip").args(["-dc", &format!("{run}/atimes.before.run.gz")]).output().unwrap();
     assert!(o.status.success(), "{o:?}");
     let run_list = records(&o.stdout);
     assert!(rec(&run_list, "/run/z").is_some(), "{run_list:?}");
     std::fs::remove_file(&out).unwrap();
     assert!(sh("restore", Some("none")).status.success());
-    assert_eq!(records(&std::fs::read(&out).unwrap()), [before, run_list].concat());
+    assert_eq!(records(&std::fs::read(&out).unwrap()), [run_list, before].concat());
 }
 
 /// F4 (docs/design/stick-stacks.md): the restored T/dev and T/run (Debian's
@@ -10379,12 +10380,14 @@ fn atimes_apart_never_through_a_mount() {
     std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
     // WHAT's script, run after MOUNT (a tmpfs at a path of T, with a file in
     // it), in a namespace of its own: the mount is gone when it ends.
-    let sh = |what: &str, mount: &str| {
+    // Its stderr.
+    let sh = |what: &str, mount: &str| -> String {
         let s = atimes_script(&run, &exe, &root, what, &[], &[], None);
         let m = shell_quote(&t.p(mount).to_string_lossy());
         let full = format!("mount -t tmpfs bko-test {m} && : > {m}/inside && {{ {s}; }}");
         let o = Command::new("unshare").args(["-rm", "bash", "-c", &full]).output().unwrap();
-        assert!(o.status.success() && o.stderr.is_empty(), "{what}: {o:?}");
+        assert!(o.status.success(), "{what}: {o:?}");
+        String::from_utf8_lossy(&o.stderr).into_owned()
     };
     // NAME's paths, sorted.
     let gz = |name: &str| -> Vec<String> {
@@ -10399,7 +10402,7 @@ fn atimes_apart_never_through_a_mount() {
         v.sort();
         v
     };
-    sh("before", "/run/bko-esp/e");
+    assert_eq!(sh("before", "/run/bko-esp/e"), "");
     assert_eq!(gz("atimes.before.run.gz"), ["/run", "/run/bko-esp", "/run/shm"].map(String::from));
     assert_eq!(gz("atimes.before.dev.gz"), ["/dev", "/dev/fd"].map(String::from));
     for f in ["/dev/fd", "/run/shm"] {
@@ -10409,7 +10412,14 @@ fn atimes_apart_never_through_a_mount() {
             .unwrap();
         assert!(s.success());
     }
-    sh("restore", "/dev");
+    // The mount over T/dev is said, one line naming it.
+    let err = sh("restore", "/dev");
+    assert_eq!(
+        err,
+        format!(
+            "atimes: {root}/dev: its atimes not put back: it is not on the restored file system now (something is mounted over it)\n"
+        )
+    );
     let sent: Vec<String> = std::fs::read(&out)
         .unwrap()
         .split(|&c| c == 0)
@@ -10419,13 +10429,98 @@ fn atimes_apart_never_through_a_mount() {
     assert!(sent.contains(&"/run/shm".to_string()), "{sent:?}");
     assert!(!sent.iter().any(|n| n.starts_with("/dev")), "{sent:?}");
 
-    // RUN_KEEP: no list of T/run apart; T/dev's as without.
-    let s = atimes_script(&run, &exe, &root, "before", &[], &[], Some("mnt"));
+    // Not mounted over: nothing said.
+    let s = atimes_script(&run, &exe, &root, "restore", &[], &[], None);
     let o = Command::new("bash").args(["-c", &s]).output().unwrap();
     assert!(o.status.success() && o.stderr.is_empty(), "{o:?}");
-    assert!(!std::path::Path::new(&format!("{run}/atimes.before.run.gz")).exists());
+}
+
+/// F4 with `RUN_KEEP` (Ubuntu Core's run/mnt, Tiny Hat's run/tinyhat, Puppy's
+/// run/puppy, EasyOS's run/easyos): the main list has T/run itself and the
+/// kept directory, as it had; the rest of T/run is listed apart, none of it
+/// twice, and its atimes come back as without RUN_KEEP's, through
+/// atimes-back's calls; T/run's own too, though T/run's apart listing reads
+/// it after "before" recorded it.
+#[test]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn atimes_run_keep_lists_the_rest_apart() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::process::Command;
+    let t = crate::testutil::Tree::new("atimes-keep");
+    t.file("/run/mnt/data/f", "f")
+        .symlink("/run/shm", "/dev/shm")
+        .file("/run/other/x", "x")
+        .symlink("/dev/fd", "/proc/self/fd");
+    let root = t.root().to_string_lossy().into_owned();
+    let d = crate::testutil::TempDir::new("atimes-keep-run");
+    let p = |n: &str| d.path().join(n).to_string_lossy().into_owned();
+    let (run, out, exe) = (p("run"), p("out"), p("back"));
+    std::fs::write(&exe, format!("#!/bin/sh\ncat > {}\n", shell_quote(&out))).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let sh = |what: &str| {
+        let s = atimes_script(&run, &exe, &root, what, &[], &[], Some("mnt"));
+        let o = Command::new("bash").args(["-c", &s]).output().unwrap();
+        assert!(o.status.success() && o.stderr.is_empty(), "{what}: {o:?}");
+    };
+    let touch = |when: &str, f: &str| {
+        let s = Command::new("touch")
+            .args(["-h", "-a", "-d", when, &t.p(f).to_string_lossy()])
+            .status()
+            .unwrap();
+        assert!(s.success());
+    };
+    let atime = |f: &str| std::fs::symlink_metadata(t.p(f)).unwrap().atime();
+    let all = ["/run", "/run/mnt/data/f", "/run/shm", "/run/other", "/run/other/x", "/dev/fd"];
+    for f in all {
+        touch("@1000000000", f);
+    }
+    sh("before");
+    let gz = |name: &str| -> Vec<String> {
+        let o = Command::new("gzip").args(["-dc", &format!("{run}/{name}")]).output().unwrap();
+        assert!(o.status.success(), "{name}: {o:?}");
+        let mut v: Vec<String> = o
+            .stdout
+            .split(|&c| c == 0)
+            .filter(|e| !e.is_empty())
+            .map(|e| String::from_utf8_lossy(e).split_once('\t').unwrap().1[root.len()..].to_string())
+            .collect();
+        v.sort();
+        v
+    };
+    let main = gz("atimes.before.gz");
+    for f in ["/run", "/run/mnt", "/run/mnt/data", "/run/mnt/data/f"] {
+        assert!(main.contains(&f.to_string()), "{f}: {main:?}");
+    }
+    assert!(!main.iter().any(|n| n.starts_with("/run/shm") || n.starts_with("/run/other")), "{main:?}");
+    assert_eq!(gz("atimes.before.run.gz"), ["/run/other", "/run/other/x", "/run/shm"].map(String::from));
     assert_eq!(gz("atimes.before.dev.gz"), ["/dev", "/dev/fd"].map(String::from));
-    assert!(!s.contains("/run -xdev") && s.contains("/dev -xdev"), "{s}");
+    // T/run as "before" recorded it: what the restore set, not a read's.
+    assert!(
+        std::process::Command::new("bash")
+            .args(["-c", &format!("gzip -dc {}/atimes.before.gz | tr '\\0' '\\n' | grep -qx '1000000000.0000000000\t{root}/run'", shell_quote(&run))])
+            .status()
+            .unwrap()
+            .success(),
+        "T/run's record"
+    );
+    for f in all {
+        touch("@2000000000", f);
+    }
+    sh("restore");
+    let sent: Vec<Vec<u8>> = std::fs::read(&out)
+        .unwrap()
+        .split(|&c| c == 0)
+        .filter(|e| !e.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect();
+    let mut tally = crate::load::atimesback::Tally::default();
+    for r in &sent {
+        crate::load::atimesback::one(r, &mut crate::load::atimesback::Real, &mut tally);
+    }
+    assert!(tally.failed.is_empty(), "{:?}", tally.failed);
+    for f in all {
+        assert_eq!(atime(f), 1_000_000_000, "{f}");
+    }
 }
 
 /// Alpine onto NVMe or an SD card: the boot stage adds the disk's mkinitfs

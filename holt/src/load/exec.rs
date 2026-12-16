@@ -1313,6 +1313,31 @@ fn run_core(
             ),
         );
     }
+    // The plan's notes, in text mode, before the first stage (audit b5
+    // text-commit-notes): a run straight from the plan's "To run it" line,
+    // or a rerun, showed none of them, and a WARNING among them can be the
+    // only word that a partition won't come back.  Under --json the plan
+    // document has them, and a --commit needs its hash (--expect-plan).
+    // The WARNINGs are said again on stderr at the end.
+    // (Scrubbed as the plan's text is: plan::render.)
+    let note_texts: Vec<String> = if opts.json {
+        Vec::new()
+    } else {
+        p.notes
+            .iter()
+            .map(|x| {
+                crate::redact::scrub_passwords(&crate::redact::scrub_recovery_keys(x)).into_owned()
+            })
+            .collect()
+    };
+    if !note_texts.is_empty() {
+        out += "# Notes (the plan's):\n";
+        for x in &note_texts {
+            out += &format!("#   - {x}\n");
+            log_line(&mut log, &format!("note: {x}"));
+        }
+        out += "#\n";
+    }
     // A stop asked for (J7): no later command or stage runs, close
     // included; `end` says so, exit 5.
     let stopped = |ev: &mut Events<'_>,
@@ -1839,6 +1864,9 @@ fn run_core(
                 .set("checked", true)
                 .build(),
         );
+    }
+    for x in note_texts.iter().filter(|x| x.contains("WARNING")) {
+        err += &format!("bko-holt load: {x}\n");
     }
     if let Some(w) = restored_nothing(layout, opts, sys, &p, stages, &skipped, &mark) {
         log_line(&mut log, &format!("WARNING: {w}"));
@@ -7589,6 +7617,122 @@ mod tests {
             p.problems.iter().any(|x| x.code == ProblemCode::EraseRequired),
             "{:?}",
             p.problems
+        );
+    }
+
+    /// Audit b5 text-commit-notes: a text `--through close --commit` printed
+    /// none of the plan's notes (stdout the stage lines alone, stderr
+    /// empty), so a run straight from the plan's "To run it" line, or a
+    /// rerun, never showed a WARNING that a partition won't come back.
+    /// Now the notes come before the first stage, as the plan words them,
+    /// and the WARNINGs again on stderr at the end; a dry run says them
+    /// too.  Nothing the run does changes.  The layout: the bios_mbr
+    /// sample with vda2 an NTFS at /win that fstab mounts at boot (a
+    /// WARNING: format leaves it empty) and /boot's line ambiguous (a plain
+    /// note); the target the source's own disk, every stage done already.
+    #[test]
+    fn audit_b5_text_commit_says_the_plans_notes() {
+        use crate::load::layout::sample;
+        let text = sample::bios_mbr()
+            .replacen(
+                r#"{"type": "swap", "usage": "other", "uuid": "5e5e5e5e-0000-4000-8000-000000000002", "label": null, "page_size": 4096}"#,
+                r#"{"type": "ntfs", "usage": "filesystem", "uuid": "5E5E5E5E00000002", "label": "win"}"#,
+                1,
+            )
+            .replacen(
+                r#"{"spec": "UUID=5e5e5e5e-0000-4000-8000-000000000002", "file": "none", "type": "swap", "options": "sw", "freq": 0, "passno": 0, "resolves_to": "vda2"}"#,
+                r#"{"spec": "UUID=5E5E5E5E00000002", "file": "/win", "type": "ntfs", "options": "defaults", "freq": 0, "passno": 0, "resolves_to": "vda2"}"#,
+                1,
+            )
+            .replacen(
+                r#""passno": 2, "resolves_to": "vda1"}"#,
+                r#""passno": 2, "resolves_to": "vda1", "ambiguous": {"devices": ["vda1", "vda3"], "picked_by": "first"}}"#,
+                1,
+            );
+        let l = Layout::from_json(crate::json::parse(&text).unwrap()).unwrap();
+        let (t, s) = blank_rescue("load-exec-b5-text-notes", 33_554_432);
+        t.file(
+            "/dev/vdb",
+            own_mbr(&[
+                (0, 2048, 1_953_792),
+                (1, 1_955_840, 3_905_536),
+                (2, 5_861_376, 27_693_056),
+            ]),
+        );
+        for (tool, dev) in [("mke2fs", "/dev/vdb1"), ("mkfs.btrfs", "/dev/vdb3")] {
+            mkfs_leaves(&t, &l, &Cmd::new(&[tool, dev]));
+        }
+        t.file("/mnt/bko-target/etc/fstab", "")
+            .file("/mnt/bko-target/etc/os-release", "ID=debian\n");
+        let a = |extra: &[&str]| {
+            let mut v = vec![
+                "--map",
+                "vda=vdb",
+                "--repo",
+                "/srv/r",
+                "--password-file",
+                "/k/pw",
+                "--through",
+                "close",
+            ];
+            v.extend_from_slice(extra);
+            opts_of(&v)
+        };
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            if c.argv.first().map(String::as_str) == Some("mount") {
+                t.file("/proc/self/mountinfo", "36 35 0:50 / /mnt/bko-target rw - btrfs /dev/vdb3 rw\n37 36 253:17 / /mnt/bko-target/boot rw - ext4 /dev/vdb1 rw\n");
+            }
+            if c.argv == ["umount", "--recursive", "/mnt/bko-target"] {
+                t.file("/proc/self/mountinfo", "");
+            }
+            Ok(Vec::new())
+        };
+        let o = a(&["--commit"]);
+        let p = plan::check(&l, &o, &s);
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        let warns: Vec<&str> = p
+            .notes
+            .iter()
+            .map(|n| n.text.as_str())
+            .filter(|n| n.contains("WARNING"))
+            .collect();
+        assert!(
+            warns.iter().any(|n| n.contains("fstab's /win (ntfs)")),
+            "{:?}",
+            p.notes
+        );
+        assert!(
+            p.notes.iter().any(|n| !n.contains("WARNING")),
+            "{:?}",
+            p.notes
+        );
+        for o in [a(&["--commit"]), a(&[])] {
+            let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
+            assert_eq!(code, EXIT_OK, "{out}{err}");
+            // Every note, before the first stage's line.
+            let first = out.find("# ---- ").expect(&out);
+            let notes_at = out.find("# Notes (the plan's):\n").expect(&out);
+            assert!(notes_at < first, "{out}");
+            for n in &p.notes {
+                let at = out.find(&format!("#   - {n}\n")).expect(&out);
+                assert!(at < first, "{out}");
+            }
+            // The WARNINGs again on stderr, each once; no other note.
+            for w in &warns {
+                assert_eq!(
+                    err.matches(&format!("bko-holt load: {w}\n")).count(),
+                    1,
+                    "{err}"
+                );
+            }
+            for n in p.notes.iter().filter(|n| !n.contains("WARNING")) {
+                assert!(!err.contains(n.text.as_str()), "{err}");
+            }
+        }
+        assert!(
+            std::fs::read_to_string(t.p(&format!("{RUN_DIR}/log/load.log")))
+                .unwrap()
+                .contains("note: WARNING: fstab's /win (ntfs)"),
         );
     }
 

@@ -307,10 +307,19 @@ espentry_read() {
     [[ ${#ESPENTRY[@]} -gt 0 || -n $ENTRYNONE ]] || ENTRYNONE="no boot loader of the system's was found on it"
 }
 
-# seen_ids: the partition GUIDs and MBR disk signatures on this machine now
-# (the stick's among them), for esp-entries: none of them is the missing disk.
+# seen_ids: the partition GUIDs and MBR disk signatures on this machine's
+# disks now, the stick's among them, for esp-entries: none of them is the
+# missing disk.  Not the target disks' (TARGETS): read before the erase, they
+# are what is to be replaced, maybe the source's own (a restore onto the disk
+# the backup lacked).
 seen_ids() {
-    lsblk -nro PARTUUID,PTUUID 2>>"$LOG" | tr ' ' '\n' | grep . || true
+    local d t
+    for d in $(lsblk -dnro NAME 2>>"$LOG"); do
+        for t in ${TARGETS[@]+"${TARGETS[@]}"}; do
+            [[ $d != "${t#/dev/}" ]] || continue 2
+        done
+        lsblk -nro PARTUUID,PTUUID "/dev/$d" 2>>"$LOG"
+    done | tr ' ' '\n' | grep . || true
 }
 
 # bootorder: BootOrder, as efibootmgr says it (comma-separated).
@@ -320,13 +329,24 @@ bootorder() {
 
 # espcopy_files: the paths of the files on the ESP copy as the boot stage left
 # them, one a line, read with it mounted read-only; exit 1 when they can't be.
+# The copy: the partition of /dev/ENTRYTGT whose number ESPENTRY names, its
+# vfat UUID (blkid -p, not the cache) checked against ESPCOPY's.
 espcopy_files() {
-    local p u dev= mnt=$WORK/esp-ro rc
+    local p u n dev= mnt=$WORK/esp-ro rc sys=${SYSBLOCK:-/sys/class/block}
+    n=${ESPENTRY[0]%%$'\t'*}
     for p in $(lsblk -lnpo NAME,TYPE "/dev/$ENTRYTGT" 2>>"$LOG" | awk '$2 == "part" {print $1}'); do
-        u=$(blkid -s UUID -o value "$p" 2>>"$LOG")
-        [[ ${u^^} != "${ESPCOPY[2]^^}" ]] || dev=$p
+        [[ $(cat "$sys/${p##*/}/partition" 2>/dev/null) != "$n" ]] || dev=$p
     done
-    [[ -n $dev ]] && mkdir -p "$mnt" && mount -t vfat -o ro,noatime "$dev" "$mnt" 2>>"$LOG" || return 1
+    if [[ -z $dev ]]; then
+        echo "espcopy_files: no partition $n on /dev/$ENTRYTGT" >>"$LOG"
+        return 1
+    fi
+    u=$(blkid -p -s UUID -o value "$dev" 2>>"$LOG")
+    if [[ ${u^^} != "${ESPCOPY[2]^^}" ]]; then
+        echo "espcopy_files: $dev's vfat UUID is ${u:-none}, not ${ESPCOPY[2]}" >>"$LOG"
+        return 1
+    fi
+    mkdir -p "$mnt" && mount -t vfat -o ro,noatime "$dev" "$mnt" 2>>"$LOG" || return 1
     (cd "$mnt" && find . -type f | sed 's|^\./||')
     rc=$?
     umount "$mnt" 2>>"$LOG" || rc=1
@@ -383,9 +403,14 @@ espentry_plan() {
 espentry_make() {
     local line n label loader data made=0 seen= before after x k
     local -a a new order want
-    if espcopy_files >"$WORK/esp-files.txt" &&
-        "$STACKSPY" esp-entries "$LAYOUT" "${ESPCOPY[0]}" "$ENTRYTGT" "$WORK/plan.txt" "$WORK" "$WORK/esp-seen.txt" \
+    if ! espcopy_files >"$WORK/esp-files.txt"; then
+        say "WARNING: the ESP copy's files couldn't be read after the boot stage (see run.log): its boot entry is the one planned"
+        espentry_read "$WORK/esp-entries.txt"
+    elif ! "$STACKSPY" esp-entries "$LAYOUT" "${ESPCOPY[0]}" "$ENTRYTGT" "$WORK/plan.txt" "$WORK" "$WORK/esp-seen.txt" \
             "$WORK/esp-files.txt" >"$WORK/esp-entries-after.txt" 2>>"$LOG"; then
+        say "WARNING: the boot entry couldn't be chosen again from the ESP copy's files after the boot stage (bko-stick-stacks esp-entries; see run.log): it is the one planned"
+        espentry_read "$WORK/esp-entries.txt"
+    else
         espentry_read "$WORK/esp-entries-after.txt"
         if [[ -n $ENTRYNONE ]]; then
             say "no UEFI boot entry for the ESP copy after all, by its files after the boot stage: $ENTRYNONE"
@@ -393,9 +418,6 @@ espentry_make() {
             ESPENTRY=()
             return 0
         fi
-    else
-        say "WARNING: the ESP copy's files couldn't be read after the boot stage (see run.log): its boot entry is the one planned"
-        espentry_read "$WORK/esp-entries.txt"
     fi
     for line in "${ESPENTRY[@]}"; do
         IFS=$'\t' read -r n label loader data <<<"$line"
@@ -432,6 +454,9 @@ espentry_make() {
     x=$(IFS=,; echo "${want[*]}")
     if [[ ${#new[@]} -eq 0 ]]; then
         say "WARNING: BootOrder can't be read (efibootmgr): the new entries are where efibootmgr put them, first"
+        ENTRYAT=0
+    elif [[ -z $before && $ENTRYAT -gt 0 ]]; then
+        say "WARNING: BootOrder couldn't be read before the new entries were made (efibootmgr): they are where efibootmgr put them, first, not after load's as in the source's"
         ENTRYAT=0
     elif [[ $x != "$after" ]] && ! run efibootmgr --quiet --bootorder "$x"; then
         say "WARNING: BootOrder couldn't be set to $x: the new entries are first in it"

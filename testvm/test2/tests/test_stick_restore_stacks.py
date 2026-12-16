@@ -822,6 +822,35 @@ class Heal(unittest.TestCase):
         self.assertEqual((lines, none), (want, None))
         self.assertEqual(self.esp_entries(d, mk.format("x", self.SHIM).replace("sdq", "sdr"))[1], want)
 
+    def test_esp_entries_of_one_missing_esp(self):
+        # Re-review: the entries of the first missing partition in BootOrder only (as load's
+        # lost_esp_target): a stale entry of a disk removed long ago (same default shape, its
+        # loader left in a directory of the copy) isn't made.
+        d = self.missing()
+        d = self.esp_files(d, vdb1=["EFI/ubuntu/shimx64.efi", "EFI/ubuntu/grubx64.efi", "EFI/old/grubx64.efi"])
+        old = dict(copy.deepcopy(self.ub(d)), number="0023", description="old", file="\\EFI\\old\\grubx64.efi")
+        old["partition"]["uuid"] = "0ddd0000-0000-4000-8000-000000000001"
+        d["boot"]["efi"]["entries"].append(old)
+        d["boot"]["efi"]["boot_order"].append("0023")
+        self.assertEqual(self.esp_entries(d)[1], [["1", "Ubuntu", self.SHIM, "-"]])
+        # Its own second entry (same PARTUUID, another loader) is made, the first one last.
+        two = dict(copy.deepcopy(self.ub(d)), number="0024", description="Ubuntu GRUB", file="\\EFI\\ubuntu\\grubx64.efi")
+        d["boot"]["efi"]["entries"].append(two)
+        d["boot"]["efi"]["boot_order"].append("0024")
+        self.assertEqual([x[1] for x in self.esp_entries(d)[1]], ["Ubuntu GRUB", "Ubuntu"])
+
+    def test_esp_entries_windows_by_same_as(self):
+        # A copy of Windows' loader under another name is Windows', with FILES too.
+        d = self.missing()
+        d = self.esp_files(d, vdb1=["EFI/ubuntu/shimx64.efi",
+                                    {"path": "EFI/ms/boot.efi", "same_as": "EFI/Microsoft/Boot/bootmgfw.efi"}])
+        ms = dict(copy.deepcopy(self.ub(d)), number="0022", description="Windows", file="\\EFI\\ms\\boot.efi")
+        d["boot"]["efi"]["entries"].append(ms)
+        d["boot"]["efi"]["boot_order"].insert(0, "0022")
+        want = [["1", "Ubuntu", self.SHIM, "-"]]
+        self.assertEqual(self.esp_entries(d)[1], want)
+        self.assertEqual(self.esp_entries(d, files=["EFI/ubuntu/shimx64.efi", "EFI/ms/boot.efi"])[1], want)
+
     def test_esp_entries_where_in_bootorder(self):
         # Review S2a: where the source had them among those load makes, not always first.
         d = self.missing()
@@ -1238,7 +1267,7 @@ class Script(unittest.TestCase):
         return t[a:t.index("\nfi\n", b) + 4]
 
     def degraded(self, heal_txt, internal, typed="DEGRADED\n", plan=MOUNT + GRUB, layout=None, efivars=True,
-                 make=None, stackspy=STACKS, files=None, nvram="0001,0002", seen=""):
+                 make=None, stackspy=STACKS, files=None, nvram="0001,0002", seen="", order_fails=0):
         """bko-stick-restore's reading of heal's lines, run by bash: (exit, output).  LAYOUT:
         the degraded layout's dump, for its boot entry (esp-entries); EFIVARS: whether the
         stick can write UEFI variables; MAKE: efibootmgr's exit, to make that entry after
@@ -1246,7 +1275,7 @@ class Script(unittest.TestCase):
         result screen's words; STACKSPY: bko-stick-stacks, or a stand-in.  FILES: the copy's
         files after the boot stage (espcopy_files; None: they can't be read).  NVRAM:
         BootOrder before (the fake efibootmgr keeps it, in self.calls's dir); SEEN:
-        seen_ids' words."""
+        seen_ids' words; ORDER_FAILS: how many of the first reads of BootOrder fail."""
         if not BASH44:
             self.skipTest("needs bash 4.4 or newer, as the rescue image has (on a Mac, Homebrew's bash)")
         t = self.t
@@ -1261,8 +1290,12 @@ class Script(unittest.TestCase):
         (tmp / "bin").mkdir()
         (tmp / "order").write_text(nvram)
         (tmp / "next").write_text("16")
+        (tmp / "fails").write_text(str(order_fails))
         exe(tmp / "bin" / "efibootmgr", f"""#!/bin/bash
-[ $# -eq 0 ] && {{ echo "BootCurrent: 0001"; echo "BootOrder: $(cat {tmp}/order)"; exit 0; }}
+if [ $# -eq 0 ]; then
+    f=$(cat {tmp}/fails); [ "$f" -eq 0 ] || {{ echo $((f - 1)) >{tmp}/fails; echo "EFI variables are not supported" >&2; exit 2; }}
+    echo "BootCurrent: 0001"; echo "BootOrder: $(cat {tmp}/order)"; exit 0
+fi
 printf "%s\\n" "efibootmgr $*" >>{self.calls}
 case " $* " in
     *" --create "*) [ {make or 0} -eq 0 ] || exit {make or 0}
@@ -1543,6 +1576,106 @@ TGT=/mnt/bko-target LOG=/dev/null STACKSPY={stackspy}
         self.assertIn("first in the firmware's boot order", o)
         self.assertFalse([c for c in self.calls_made() if "--bootorder" in c])
         self.assertEqual((self.calls.parent / "order").read_text(), "0010,0005,0001")
+
+    def test_degraded_boot_entry_bootorder_unread(self):
+        # Re-review: BootOrder unread before the entries are made (efibootmgr failed): it
+        # isn't set, and the screens don't say "after N" (they are first, where efibootmgr
+        # puts them); a WARNING says why.
+        lay = self.entry_layout()
+        win = {"number": "0010", "description": "Windows Boot Manager", "file": "\\EFI\\Microsoft\\Boot\\bootmgfw.efi",
+               "partition": {"number": 1, "table": "gpt", "uuid": "bc000000-0000-4000-8000-00000000000a",
+                             "start_lba": 2048, "sectors": 2097152, "device": "vdc1"}}
+        lay["boot"]["efi"]["entries"].append(win)
+        lay["boot"]["efi"]["boot_order"] = ["0010", "0009"]
+        plan = (self.MOUNT + self.GRUB + "efibootmgr --quiet --create --disk /dev/nvme8n1 --part 1 --label "
+                "'Windows Boot Manager' --loader '\\EFI\\Microsoft\\Boot\\bootmgfw.efi'\n")
+        rc, o = self.degraded(self.ESP, "a b c", layout=lay, make=0, files=self.AFTER, plan=plan, nvram="0005,0001",
+                              order_fails=1)
+        self.assertEqual(rc, 0, o)
+        after = o.split("-- after\n")[1]
+        self.assertIn("say: WARNING: BootOrder couldn't be read before the new entries were made (efibootmgr)", after)
+        self.assertIn(f"A UEFI boot entry, {self.SHIM}, was made for it, on /dev/nvme7n1, first in the firmware's boot "
+                      "order.", after)
+        self.assertFalse([c for c in self.calls_made() if "--bootorder" in c])
+
+    def test_degraded_boot_entry_chosen_again_fails(self):
+        # esp-entries fails on the files after the boot stage (not the reading of them):
+        # the WARNING says so; the entry planned is made.
+        tmp = Path(tempfile.mkdtemp(prefix="bko-s5-spy-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        exe(tmp / "spy", f'#!/bin/bash\n[ "${{8:--}}" = - ] || exit 1\nexec {STACKS} "$@"\n')
+        rc, o = self.degraded(self.ESP, "a b c", layout=self.entry_layout(), make=0, files=self.AFTER,
+                              stackspy=tmp / "spy")
+        self.assertEqual(rc, 0, o)
+        self.assertIn("say: WARNING: the boot entry couldn't be chosen again from the ESP copy's files after the boot "
+                      "stage (bko-stick-stacks esp-entries; see run.log): it is the one planned", o)
+        self.assertNotIn("files couldn't be read", o)
+        self.assertIn(f"A UEFI boot entry, {self.SHIM}, was made for it", o)
+
+    def shell_fakes(self, tmp, **progs):
+        """Fake programs in TMP/bin (name=bash body)."""
+        (tmp / "bin").mkdir(exist_ok=True)
+        for name, body in progs.items():
+            exe(tmp / "bin" / name, "#!/bin/bash\n" + body)
+        return tmp / "bin"
+
+    def test_seen_ids_leave_the_targets_out(self):
+        # Re-review: read before the erase, the target disks still have their old partitions
+        # (maybe the source's own, a restore onto the disk the backup lacked): left out.
+        if not BASH44:
+            self.skipTest("needs bash 4.4 or newer")
+        tmp = Path(tempfile.mkdtemp(prefix="bko-s5-seen-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        b = self.shell_fakes(tmp, lsblk="""case "$*" in
+    "-dnro NAME") printf 'sda\\nnvme7n1\\nsdz\\n' ;;
+    *" /dev/sda") printf ' aaaa0000\\naaaa0000-01 aaaa0000\\n' ;;
+    *" /dev/nvme7n1") printf ' bc0000ff\\nbc000000-0000-4000-8000-000000000002 bc0000ff\\n' ;;
+    *" /dev/sdz") printf ' 5a5a\\n5a5a-0001 5a5a\\n' ;;
+    *) exit 1 ;;
+esac
+""")
+        script = f'PATH={b}:$PATH LOG=/dev/null TARGETS=(nvme7n1 nvme8n1)\n{function(self.t, "seen_ids")}seen_ids\n'
+        r = subprocess.run([BASH44, "-c", script], capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual(sorted(set(r.stdout.split())), ["5a5a", "5a5a-0001", "aaaa0000", "aaaa0000-01"])
+        r = subprocess.run([BASH44, "-c", script.replace("TARGETS=(nvme7n1 nvme8n1)", "TARGETS=()")],
+                           capture_output=True, text=True, timeout=30)
+        self.assertIn("bc000000-0000-4000-8000-000000000002", r.stdout.split())
+
+    def test_espcopy_files_by_its_number(self):
+        # Re-review: the copy is ENTRYTGT's partition whose number ESPENTRY names; its vfat
+        # UUID (blkid -p) is only checked.  Another partition with that UUID isn't it.
+        if not BASH44:
+            self.skipTest("needs bash 4.4 or newer")
+        tmp = Path(tempfile.mkdtemp(prefix="bko-s5-copy-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        for name, n in (("nvme7n1p1", 1), ("nvme7n1p2", 2)):
+            (tmp / "sys" / name).mkdir(parents=True)
+            (tmp / "sys" / name / "partition").write_text(f"{n}\n")
+        b = self.shell_fakes(
+            tmp,
+            lsblk='printf "/dev/nvme7n1 disk\\n/dev/nvme7n1p1 part\\n/dev/nvme7n1p2 part\\n"\n',
+            # Both partitions carry the UUID (a lower-case one for p1).
+            blkid='[ "$1" = -p ] || exit 9\ncase "${@: -1}" in *p1) echo bc00-0001 ;; *p2) echo BC00-0001 ;; esac\n',
+            mount=f'echo "mount $*" >>{tmp}/calls\nd=${{@: -1}}\nmkdir -p "$d/EFI/ubuntu"\n'
+                  ': >"$d/EFI/ubuntu/shimx64.efi"\n: >"$d/EFI/ubuntu/grub.cfg"\n',
+            umount=f'echo "umount $*" >>{tmp}/calls\nrm -rf "$1"/*\n')
+
+        def run(n, uuid="BC00-0001"):
+            if (tmp / "calls").exists():
+                (tmp / "calls").unlink()
+            script = (f"PATH={b}:$PATH LOG=/dev/null WORK={tmp} SYSBLOCK={tmp}/sys ENTRYTGT=nvme7n1\n"
+                      f"ESPCOPY=(vdb1 vdb {uuid}) ESPENTRY=($'{n}\\tUbuntu\\t\\\\EFI\\\\ubuntu\\\\shimx64.efi\\t-')\n"
+                      f'{function(self.t, "espcopy_files")}espcopy_files\n')
+            r = subprocess.run([BASH44, "-c", script], capture_output=True, text=True, timeout=30)
+            calls = (tmp / "calls").read_text().splitlines() if (tmp / "calls").exists() else []
+            return r.returncode, sorted(r.stdout.split()), calls, r.stderr
+        mnt = f"{tmp}/esp-ro"
+        self.assertEqual(run(2), (0, ["EFI/ubuntu/grub.cfg", "EFI/ubuntu/shimx64.efi"],
+                                  [f"mount -t vfat -o ro,noatime /dev/nvme7n1p2 {mnt}", f"umount {mnt}"], ""))
+        self.assertEqual(run(1)[2], [f"mount -t vfat -o ro,noatime /dev/nvme7n1p1 {mnt}", f"umount {mnt}"])
+        self.assertEqual(run(3)[:3], (1, [], []))
+        self.assertEqual(run(2, "BC00-0002")[:3], (1, [], []))
 
     def test_degraded_boot_entry_from_the_files_after(self):
         # Review S2b: no source entry and no loader in the backup's copy; load's

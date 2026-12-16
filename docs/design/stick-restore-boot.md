@@ -427,9 +427,11 @@ The stick-stacks.md "S5 built" section has the details.
   the missing disk whose loader the copy holds (label, loader, optional
   data; one per loader and data).  An entry is the missing disk's only when
   the dump didn't find its partition, its GPT GUID or MBR signature names
-  nothing in the layout or on the machine now (the stick's own), its
-  partition has the copy's number, start and size, and its loader isn't at
-  the fallback path (firmware's own "UEFI: SanDisk ..." entries).  Else one
+  nothing in the layout or on the machine's disks now but the targets (the
+  stick's own among them), its partition has the copy's number, start and
+  size, its loader isn't at the fallback path (firmware's own "UEFI:
+  SanDisk ..." entries), and it names the first such partition in BootOrder
+  (one missing ESP's entries only, as load's lost_esp_target).  Else one
   for the system's loader on the copy, read again after the boot stage
   (shim first, `shim<arch>.efi`, `shim.efi`, any `shim*.efi`; then GRUB, also
   `grub.efi`; then systemd-boot), labelled by its directory and placed after

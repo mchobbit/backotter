@@ -52,10 +52,12 @@ for bash's `read`.
       - the source's entries of the missing disk, as the source had them:
         in BootOrder, their partition not found when the dump was made (no
         device), on no disk of LAYOUT nor of SEEN (a file of the partition
-        GUIDs and MBR disk signatures on this machine now, the stick's
-        among them; "-" for none), of the copy's shape (partition number,
-        start and size: an array's members are partitioned alike), and
-        whose loader the copy holds; one for each loader and optional data;
+        GUIDs and MBR disk signatures on this machine's disks now, but the
+        restore's targets, the stick's among them; "-" for none), of the
+        copy's shape (partition number, start and size: an array's members
+        are partitioned alike), and whose loader the copy holds; only those
+        of the first such partition in BootOrder; one for each loader and
+        optional data;
       - else one for the system's own loader in EFI/DIR on the copy (shim
         first, unless the dump says GRUB starts without it), labelled DIR,
         as grub-install labels its own.  None when the system starts from
@@ -627,12 +629,14 @@ def esp_entries(layout_path, part, target, plan_path, outdir, seen_path="-", fil
             for ln in f:
                 if ln.strip("\n/"):
                     files[efi_key(ln.strip("\n"))] = ln.strip("\n").strip("/")
-    else:
-        for e in boot.get("esps") or []:
-            for f in (e.get("contents") or {}).get("files") or [] if e.get("device") == part else ():
-                if f.get("path"):
+    # The backup's list of the copy's files: what they are copies of (a Windows loader
+    # under another name stays Windows'), and without FILES, what it holds.
+    for e in boot.get("esps") or []:
+        for f in (e.get("contents") or {}).get("files") or [] if e.get("device") == part else ():
+            if f.get("path"):
+                same[efi_key(f["path"])] = efi_key(f.get("same_as"))
+                if files_path == "-":
                     files[efi_key(f["path"])] = str(f["path"]).strip("/")
-                    same[efi_key(f["path"])] = efi_key(f.get("same_as"))
     # The plan's grub-install at /boot/efi, where the copy is mounted: its directory, and
     # (without FILES) GRUB's own loader there.
     ids, removable = [], False
@@ -680,12 +684,19 @@ def esp_entries(layout_path, part, target, plan_path, outdir, seen_path="-", fil
             return False
         return all(hd.get(k) is not None and hd.get(k) == copy_part.get(k) for k in ("number", "start_lba", "sectors"))
 
-    picked, keys = [], set()
+    picked, keys, first = [], set(), None
     for e in ordered:
         # Not one at the fallback path, EFI/BOOT: firmware makes those of every disk
         # itself ("UEFI: SanDisk Cruzer"), and a copy holds that path too.
         if not (e.get("file") and missing_disks(e) and efi_key(e["file"]) in files and not windows(e["file"])
                 and not efi_key(e["file"]).startswith("efi/boot/")):
+            continue
+        # Of one missing ESP only, the first such in BootOrder (the missing disk's entries
+        # share its PARTUUID; as load's lost_esp_target): not a stale one of a disk
+        # removed long ago, of the same shape, whose loader the copy still holds.
+        uuid = str(e["partition"].get("uuid") or "").lower()
+        first = first or uuid
+        if uuid != first:
             continue
         # One for each loader and optional data: several HD nodes (an MBR's, mirrors'
         # disks) come to the one copy.

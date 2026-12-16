@@ -16,6 +16,12 @@ pub struct Redactor {
     /// (name's form, stand-in): a name's same-length stand-ins in blobs
     /// (`Sealer::name_bin`), which `unredact` maps back in text too.
     pub(super) bin_text: Vec<(String, String)>,
+    /// (edge, wide) of a `bin` pattern that matches only where the edge
+    /// fits, as its text sub does: a name's short forms (4 to 7 bytes)
+    /// and the forms of one text has only after a prefix ("LABEL=abc"),
+    /// `Sealer::name_bin_after`.  `wide`: the pattern is UTF-16LE, so its
+    /// neighbours are UTF-16 code units.
+    pub(super) bin_edges: HashMap<Vec<u8>, (Edge, bool)>,
     pub(super) nums: Vec<(u64, u64)>,
     pub entries: Vec<Entry>,
     /// (kind, value, why it was kept)
@@ -148,6 +154,73 @@ impl Redactor {
         String::from_utf8_lossy(&out).into_owned()
     }
 
+    /// A plan's line with the stand-ins in a load option's optional data
+    /// back to the names (`unbytes`, as in the load option), where load
+    /// writes that data as other than text (`load::commands`, the UEFI
+    /// entries): as printf's octal escapes (`\162\157...`), or as
+    /// efibootmgr's --unicode text from even-length bytes that aren't
+    /// UTF-16 text (ASCII by pairs: characters past U+00FF, and at or
+    /// below it where a pair's high byte is 0, a NUL after a name).  For
+    /// checking (`bugreport::check_plan`), as `unredact`; the rest of the
+    /// line stays.
+    pub fn unredact_optional_data(&self, line: &str) -> String {
+        // Octal escapes, each run as one blob.
+        let b = line.as_bytes();
+        let esc = |i: usize| -> Option<u8> {
+            let d = b.get(i + 1..i + 4)?;
+            if b[i] != b'\\' || !d.iter().all(|c| (b'0'..=b'7').contains(c)) {
+                return None;
+            }
+            u8::try_from(d.iter().fold(0u32, |n, c| n * 8 + u32::from(c - b'0'))).ok()
+        };
+        let mut out = String::with_capacity(line.len());
+        let mut i = 0;
+        while i < b.len() {
+            let start = i;
+            let mut run = Vec::new();
+            while let Some(c) = esc(i) {
+                run.push(c);
+                i += 4;
+            }
+            if run.is_empty() {
+                let ch = line[i..].chars().next().unwrap_or_default();
+                out.push(ch);
+                i += ch.len_utf8().max(1);
+                continue;
+            }
+            let back = self.unbytes(&run, true);
+            if back == run {
+                out.push_str(&line[start..i]);
+            } else {
+                out.extend(back.iter().map(|c| format!("\\{c:03o}")));
+            }
+        }
+        // Each --unicode argument whole, as its UTF-16LE bytes: ASCII by
+        // pairs is characters past U+00FF and at or below it alike (a
+        // name's last byte and a NUL after it).
+        let mut res = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        const FLAG: &str = " --unicode ";
+        while let Some(at) = rest.find(FLAG) {
+            let (head, tail) = rest.split_at(at + FLAG.len());
+            res.push_str(head);
+            let (word, len) = crate::load::shell_word(tail);
+            let bytes: Vec<u8> = word.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let back = self.unbytes(&bytes, true);
+            let units: Vec<u16> = back
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            match String::from_utf16(&units) {
+                Ok(t) if back != bytes => res.push_str(&crate::load::shell_quote(&t)),
+                _ => res.push_str(&tail[..len]),
+            }
+            rest = &tail[len..];
+        }
+        res.push_str(rest);
+        res
+    }
+
     /// A redacted copy of a dump (or any JSON).  A dump's `os` section
     /// (os-release) stays as it is: it identifies no one, and `load` checks
     /// it.
@@ -226,18 +299,27 @@ impl Redactor {
         }
     }
 
+    /// `bytes` undone.  The longest stand-in where several fit (`xx12`,
+    /// not `xx1` and a 2; `/home/xx1`, not `/home/x` and x1), as
+    /// `unredact` takes the longest pseudonym.
     fn unbytes(&self, b: &[u8], short: bool) -> Vec<u8> {
         let mut out = b.to_vec();
         let mut i = 0;
-        'outer: while i < out.len() {
-            for (f, t, s) in &self.bin {
-                if (!*s || short) && out[i..].starts_with(t) {
+        while i < out.len() {
+            // `rev`: of two as long, the first (max_by_key takes the last).
+            let hit = self
+                .bin
+                .iter()
+                .rev()
+                .filter(|(_, t, s)| (!*s || short) && out[i..].starts_with(t))
+                .max_by_key(|(_, t, _)| t.len());
+            match hit {
+                Some((f, t, _)) => {
                     out[i..i + t.len()].copy_from_slice(f);
                     i += t.len();
-                    continue 'outer;
                 }
+                None => i += 1,
             }
-            i += 1;
         }
         if !short {
             self.fat_serials(&mut out, false);
@@ -290,16 +372,23 @@ impl Redactor {
     }
 
     /// Identifiers in binary: EFI load options (`short`: their 4-byte MBR
-    /// signatures and 6-byte MACs too), boot code, every other blob.  Same
-    /// lengths, so every offset stays: a name's stand-in is as long as the
-    /// name (`Sealer::name_bin`).
+    /// signatures and 6-byte MACs too, and a name's 4- to 7-byte forms),
+    /// boot code, every other blob.  Same lengths, so every offset stays:
+    /// a name's stand-in is as long as the name (`Sealer::name_bin`).  A
+    /// pattern in `bin_edges` only where its edge fits in B.
     fn bytes(&self, b: &[u8], short: bool) -> Vec<u8> {
         let mut out = b.to_vec();
         let mut i = 0;
         'outer: while i < out.len() {
             for &k in self.bin_first.get(&out[i]).map_or(&[][..], Vec::as_slice) {
                 let (f, t, s) = &self.bin[k];
-                if (!*s || short) && out[i..].starts_with(f) {
+                if (!*s || short)
+                    && out[i..].starts_with(f)
+                    && self
+                        .bin_edges
+                        .get(f)
+                        .is_none_or(|&(edge, wide)| bin_fits(edge, wide, b, i, f.len()))
+                {
                     out[i..i + f.len()].copy_from_slice(t);
                     i += f.len();
                     continue 'outer;
@@ -419,4 +508,20 @@ impl Redactor {
         s += "  as plain bytes: compressed parts of it may still hold a filesystem UUID\n";
         s
     }
+}
+
+/// Whether EDGE fits a match of LEN bytes at I in B (the blob as it was,
+/// before any replacement): `Edge::fits` on the characters around it,
+/// which are UTF-16LE code units where WIDE (a character that isn't ASCII
+/// is no letter or digit to an edge).
+fn bin_fits(edge: Edge, wide: bool, b: &[u8], i: usize, len: usize) -> bool {
+    if !wide {
+        return edge.fits(b, i, len);
+    }
+    // A neighbour that isn't there, or isn't an ASCII character, as NUL.
+    let unit = |at: Option<usize>| match at.map(|a| (b.get(a), b.get(a + 1))) {
+        Some((Some(&c), Some(0))) => c,
+        _ => 0,
+    };
+    edge.fits(&[unit(i.checked_sub(2)), b'x', unit(Some(i + len))], 1, 1)
 }

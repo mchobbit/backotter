@@ -563,6 +563,7 @@ BOOT_STAGE = [
     (r"^efi/EFI/(?i:boot/bootx64\.efi)$", _WRITTEN, "load renews GRUB's fallback copy, EFI/BOOT/BOOTX64.EFI (vfat: any case), after grub-install in an ESP at /efi (EndeavourOS with GRUB)"),
     (r"^efi/EFI/gentoo(/|$)", _WRITTEN, "grub-install writes the loader in an ESP at /efi (Gentoo)"),
     (r"^boot/EFI/gentoo(/|$)", _WRITTEN, "grub-install writes the loader in an ESP at /boot (Gentoo with systemd)"),
+    (r"^boot/EFI/obarun(/|$)", _WRITTEN, "grub-install writes the loader in an ESP at /boot (Obarun: obinstall's --bootloader-id=obarun)"),
     (r"^(boot/)?efi/[0-9a-f]{32}/[^/]+/initrd$", _WRITTEN, "dracut --regenerate-all rebuilds a Type 1 entry's initrd, on the ESP under the machine id (EndeavourOS)"),
     (r"^(boot/)?efi/[0-9a-f]{32}/[^/]+$", {"mtime (dirs)", "atime (dirs)"}, "dracut replaces the initrd in its directory"),
     (r"^(tmp|var/tmp)$", {"mtime (dirs)", "atime (dirs)"}, "update-initramfs and update-grub work in temporary directories"),

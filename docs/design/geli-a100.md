@@ -10,12 +10,14 @@ typing). Nothing here starts without the user's go in chat.
 |---|---|
 | Stick written and keyed | the user's second USB stick |
 | F2, first look (read-only) | the keyed stick |
-| F3, lane drive | F2, **F6 (not built)**, a drive chosen (Q1) |
-| F8 `zfs`, F9 `ufs` | F3, **F7 (not built)** |
+| F3, lane drive | F2, a drive chosen (Q1) |
+| F8 `zfs`, F9 `ufs` | F3 |
 | F10 `zfs-geli`, goal 1 | F8 and F9 PASS |
-| F11, goal 2 | F11's QEMU half (not built), F2's `lsdev` (Q2) |
+| F11, goal 2 | F11's QEMU half (not built yet), F2's `lsdev` (Q2) |
 
-Only the stick and F2 can be done before F6 and F7 exist.
+F6 and F7 are done (2026-12-08, rehearsed again 2026-12-12). mybig512 is gone since
+2026-12-14: skip every step about it below; the Linux stick (the 117 GB BackOtter
+stick) takes its place in `NEVER_PARTUUIDS`. The current plan is geli-unmet.md, "Plan, 2026-12-14".
 
 ## Before F2: the stick
 

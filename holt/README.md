@@ -154,13 +154,14 @@ bko-holt load layout.json --map vda=/dev/sdb --fit vda=fill  # grow / to fill a 
 refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
 `VERSION_ID`, or uname's where there's no os-release) is:
 
-- Linux: Debian 12 and 13 (Proxmox VE 9 on it, ZFS root; TrueNAS CE 25.10 on 12, its boot environments), Devuan 6,
+- Linux: Debian 12 and 13 (Proxmox VE 9 on it, ZFS root; TrueNAS CE 25.10 on 12, its boot environments),
+  Debian 14 (forky; while it is testing, by VERSION_CODENAME=forky with no VERSION_ID, which sid in forky's cycle shares; docs/design/debian14.md), Devuan 6,
   Peppermint OS (Devuan excalibur) (its Devuan edition only, by VERSION_CODENAME;
   `src/load/peppermint.rs`), Ubuntu 24.04 and 26.04, Linux Mint 22,
   SparkyLinux 8 (Debian 13 underneath, its Calamares encrypted install: /boot inside LUKS1; docs/design/sparky.md),
   Pop!_OS 24.04, Vanilla OS 3, Zorin OS 18, KDE neon 24.04, AnduinOS 2, elementary OS 8, TUXEDO OS 24.04, Arch Linux, CachyOS, Artix Linux, Omarchy,
   EndeavourOS, Manjaro, Garuda Linux, BigLinux, Alpine Linux 3, AerynOS, Solus 4, Void Linux (also on a ZFS root with ZFSBootMenu, its boot environments), Chimera Linux,
-  KaOS (dinit, dracut, Limine; docs/design/kaos.md),
+  KaOS (dinit, dracut, Limine; docs/design/kaos.md), Obarun Linux (66, mkinitcpio, GRUB; docs/design/obarun.md),
   Gentoo Linux, PikaOS 4, Kali Linux, KDE Linux (its testing edition, RootFSv3 with etc-mstack only, `src/sysupdate.rs`,
   docs/design/kde-linux.md), SteamOS 3 (any 3.x; its two A/B slots, `src/steamos.rs`,
   docs/design/steamos.md), GNOME OS 51 (its systemd-sysupdate A/B `/usr`,
@@ -180,6 +181,11 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   TrixiePup64 Wayland 2606 (a UEFI frugal install, PUPMODE 12 live: its
   backup is its ESP and the ext4 holding the sfs files and the save folder,
   `src/puppy.rs`; live, or offline by `dump --disk`, docs/design/puppy.md),
+  ZimaOS 1.8 (1.8.x, UEFI: the installer's eight partitions with their
+  fixed PARTUUIDs, p1-p6 raw and the overlay and data ext4s as files, p7
+  raw too offline; restored to the dump's exact table, only p8 resized by
+  --fit, no grub-install or initramfs, `src/zimaos.rs`, `src/load/zimaos.rs`;
+  live, or offline by `dump --disk`, docs/design/zimaos.md),
   EasyOS 7.5 (7.5.3 checked, the amd64 drive image as installed, the
   session on the drive, not in zram: its backup is the image's FAT and the
   ext4 holding the working directory, `src/easyos.rs`; live, or offline by

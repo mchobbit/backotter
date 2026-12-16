@@ -213,10 +213,13 @@ if (. "$here/bs1-common" && is_puppy); then puppy=yes; fi
 # own is init, busybox's busybox: as before.  EasyOS's is busybox's, and
 # its services are rc.services': it runs every executable /etc/init.d/*
 # with start at boot (rc.shutdown with stop), with no runlevels, no
-# update-rc.d and no service: rc.services, never sysv.
+# update-rc.d and no service: rc.services, never sysv.  Obarun's 66 (0.9:
+# no longer on s6, docs/design/obarun.md): PID 1 is 66-scandir, started by
+# /sbin/init's `66 boot`; 66 with its own command, before s6's test.
 init_system() {
     local n=$1
     if [[ $n == init && -n ${2:-} ]]; then n=${2##*/}; n=${n% (deleted)}; fi
+    if [[ $n == 66-scandir ]] && command -v 66 >/dev/null; then echo 66; return; fi
     case $n in
     systemd | dinit | runit) echo "$n" ;;
     s6-svscan) echo s6 ;;
@@ -264,6 +267,30 @@ image_system() {
         kde-linux) echo "KDE Linux" ;;
         *) if [[ $sysupdate == yes ]]; then echo "sysupdate image (${distro:-?})"; else return 1; fi ;;
     esac
+}
+
+# kdelinux_layers: KDE Linux keeps an /etc layer per version
+# (/system/etc.mstack.v/etc_V.mstack/rw/data, the upper of that version's
+# /etc), and an update starts the new version's from the booted one's: what
+# adopt writes in /etc (the host name, sshd's settings and the fixed host
+# key, the sleep drop-in, the LUKS record) is in the booted version's alone.
+# Names each other version whose layer lacks the fixed host key, which a
+# boot of it (bs1-verify --boot, by bootctl set-oneshot) needs to answer as
+# this host: boot it and run adopt there too.  Reads only.
+KDELINUX_MSTACK=/system/etc.mstack.v
+kdelinux_layers() {
+    local d v booted lacking=()
+    booted=$(. /etc/os-release && echo "${IMAGE_VERSION:-}")
+    for d in "$KDELINUX_MSTACK"/etc_*.mstack; do
+        [[ -d $d ]] || continue
+        v=${d##*/etc_}; v=${v%.mstack}
+        [[ $v != "$booted" ]] || continue
+        cmp -s "$d/rw/data/ssh/ssh_host_ed25519_key.pub" "$keys/ssh_host_ed25519_key.pub" || lacking+=("$v")
+    done
+    echo "adopt's /etc changes are in version $booted's /etc layer ($KDELINUX_MSTACK/etc_$booted.mstack); an update made after this starts from it"
+    if [[ ${#lacking[@]} -gt 0 ]]; then
+        echo "bs1-adopt: WARNING: version(s) ${lacking[*]} have /etc layers of their own without the fixed host key: boot each (bootctl set-oneshot kde-linux_V.efi) and run bs1-adopt there too, before the backup" >&2
+    fi
 }
 
 pkg_install() {     # pkg_install DEBIAN FEDORA SUSE ARCH ALPINE VOID AERYNOS CHIMERA GENTOO SOLUS SLACKWARE MAGEIA, each one or more names
@@ -612,8 +639,24 @@ sysv_enable() {
     fi
 }
 
+# s66_status NAME: 66's Status line for NAME ("enabled, up (pid 767) since
+# 2s by boot", "enabled, done since 4s by boot"), its colours taken out.
+# Every 66 call is bounded: a 66 that hangs stops nothing for good.
+s66_status() {
+    timeout -k 5 10 66 status "$1" 2>/dev/null | awk '{ gsub(/\033\[[0-9;]*m/, "") } sub(/^Status *: */, "") { print; exit }'
+}
+# s66_frontend NAME...: whether 66 has a frontend for one of the NAMEs, in
+# /etc/66/service (the local one, which wins) or /usr/share/66/service.
+s66_frontend() {
+    local s
+    for s in "$@"; do
+        [[ -e /etc/66/service/$s || -e /usr/share/66/service/$s ]] && return 0
+    done
+    return 1
+}
+
 start_service() {   # start_service NAME...: the first name this system knows
-    local s rc i pid
+    local s rc i pid st
     [[ $init != systemd ]] || systemctl daemon-reload
     for s in "$@"; do
         case $init in
@@ -683,6 +726,27 @@ start_service() {   # start_service NAME...: the first name this system knows
             service "$s" restart || service "$s" start || continue
             return 0
             ;;
+        66)
+            # Obarun: a frontend in /etc/66/service (the local one, which
+            # wins) or /usr/share/66/service; sshd's is sshd-66serv's.  One
+            # that was up already is restarted, so that it takes what adopt
+            # changed (sshd: the fixed host key); up means 66 status says so.
+            # `66 enable --start` of one enabled already needn't start it: one
+            # that is enabled and not up then is started by name.
+            s66_frontend "$s" || continue
+            pid=no
+            [[ $(s66_status "$s") != "enabled, up "* ]] || pid=up
+            timeout -k 5 60 66 enable --start "$s" >/dev/null 2>&1 || true
+            [[ $pid != up ]] || timeout -k 5 60 66 restart "$s" >/dev/null 2>&1 || true
+            st=$(s66_status "$s") || st=
+            if [[ $st == enabled,* && $st != "enabled, up "* ]]; then
+                timeout -k 5 60 66 start "$s" >/dev/null 2>&1 || true
+            fi
+            for i in 1 2 3 4 5; do
+                [[ $(s66_status "$s") != "enabled, up "* ]] || return 0
+                sleep 2
+            done
+            ;;
         s6)
             [[ -d /etc/s6/sv/$s-srv ]] || continue
             s6 repository sync
@@ -729,7 +793,28 @@ set_hostname() {
     echo "$SOURCE_HOST" >/proc/sys/kernel/hostname
     # OpenRC's own place for it, on Artix.
     if [[ -f /etc/conf.d/hostname ]]; then sed -i "s/^hostname=.*/hostname=\"$SOURCE_HOST\"/" /etc/conf.d/hostname; fi
+    [[ $init != 66 ]] || s66_hostname_check
     sysconfig_hostname
+}
+# 66: boot@system's HOSTNAME names the machine at boot, and only 66's own
+# commands change it (obarun-bootstrap.sh sets it); said, not set.  The
+# configuration 66 uses is its version link's in /etc/66/conf/boot@system
+# (version -> 0.9.2.0); without one, the directory named for the installed
+# 66's version, else the newest: an older version's directory left beside it
+# says nothing.  The line exactly, the name no pattern.
+s66_boot_conf() {
+    local d=/etc/66/conf/boot@system v
+    if [[ -e $d/version/boot@system ]]; then echo "$d/version/boot@system"; return 0; fi
+    v=$(pacman -Q 66 2>/dev/null | awk '{ sub(/-[^-]*$/, "", $2); print $2 }') || v=
+    if [[ -n $v && -e $d/$v/boot@system ]]; then echo "$d/$v/boot@system"; return 0; fi
+    v=$(printf '%s\n' "$d"/*/ | sed 's|/$||; s|.*/||' | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1) || v=
+    [[ -n $v && -e $d/$v/boot@system ]] || return 1
+    echo "$d/$v/boot@system"
+}
+s66_hostname_check() {
+    local f
+    if f=$(s66_boot_conf) && grep -qsxF "HOSTNAME=!$SOURCE_HOST" "$f"; then return 0; fi
+    echo "bs1-adopt: 66's boot@system (${f:-none found}) names another host at boot: 66 configure -r 'HOSTNAME=!$SOURCE_HOST' boot@system, then reboot" >&2
 }
 
 # Mageia: DrakX's install keeps the name in /etc/hostname, and hostnamectl's
@@ -1012,6 +1097,14 @@ start_mdns() {
     # (gnome-os.md, "BackShot1 on the A100" 2).  Not a failure.
     if ! command -v avahi-daemon >/dev/null && [[ ! -x /usr/sbin/avahi-daemon ]] && img=$(image_system); then
         echo "== no avahi-daemon in this $img image: mDNS skipped, reach $SOURCE_HOST by its address"
+        return 0
+    fi
+    # 66 without an avahi frontend (Obarun: avahi, and no avahi-66serv in
+    # its repositories): no mDNS either, and BackShot1 adds no frontend of
+    # its own (the user, 2026-12-15).  The controller's find_host reaches the
+    # testbed by its address (its MACs' ARP entries, or BS1_HOST).
+    if [[ $init == 66 ]] && ! s66_frontend avahi-daemon avahidaemon; then
+        echo "== no avahi frontend for 66 (/etc/66/service, /usr/share/66/service): mDNS skipped, reach $SOURCE_HOST by its address"
         return 0
     fi
     command -v avahi-daemon >/dev/null || [[ -x /usr/sbin/avahi-daemon ]] ||
@@ -1581,6 +1674,10 @@ luks_adopt || exit 1
 if [[ $truenas == yes ]]; then
     echo "== TrueNAS: a reboot, for the baseline"
     truenas_stamp
+fi
+if is_kdelinux; then
+    echo "== KDE Linux: each version's own /etc"
+    kdelinux_layers
 fi
 ssh-keygen -l -f /etc/ssh/ssh_host_ed25519_key.pub
 echo "bs1-adopt: done.  Tell Claude: \"Let's run BackShot1.\""

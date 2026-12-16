@@ -337,7 +337,7 @@ if [[ -n $KEEP_SCREEN_ON ]]; then
 fi
 # What `backshot1 stage` copies of BackShot1's onto the drive (its scp line,
 # but the binaries: bs1-adopt and bs1-verify --unlock need none).
-BS1_SCRIPTS="common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi hold xcheck"
+BS1_SCRIPTS="common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi hold xcheck zimaos"
 KEYSPEC=/backshot1/keys/disk-passphrase:LABEL=$BIG
 # The record's fields as the rehearsal prints them (run on the guest after
 # sourcing /etc/backshot1/luks-unlock), and what bs1-adopt must have written

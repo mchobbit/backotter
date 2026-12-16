@@ -697,8 +697,12 @@ listed in the test (`machine.dmi`, `os.secure_boot`,
 `keyboard.at_setup`).  bko-store catching up is not this spec's.
 
 - `format`, `schema` 1, `written`, `written_by` (`bko-backup VERSION`).
-- `sequence`: one more than the larger of the state file's `sequence` and
-  the newest snapshot's own system.json `sequence`.  Not the snapshot
+- `sequence`: one more than the largest of the state file's `sequence`
+  and every `sequence` in the own system.json files the run reads (at
+  least the newest checked snapshot's and the newest snapshot's).  The
+  largest, not the newest snapshot's: "newest" is by the clock, and a
+  clock set back after running ahead leaves a later backup with an earlier
+  time (review of BB3).  Not the snapshot
   count + 1 (bko-stick-backup's rule): this tool forgets snapshots, and the
   count would then go down.
 - `machine`: `install_id` (the UUID; for `root-<uuid>`, that UUID, as
@@ -736,7 +740,9 @@ this spec left it open:
   `password_hint` only when not empty; a REST URL with a password is
   refused; a system.json bigger than `snapshot-layout` reads
   (`SNAPSHOT_SYSTEM_MAX`) is refused; `snapshot_root` treats a file
-  system without extended attributes (EOPNOTSUPP) as having none.
+  system without extended attributes (EOPNOTSUPP) as having none, and
+  refuses a root time an i64 of nanoseconds can't hold (before 1677 or
+  after 2262), where bko-store writes Python's exact integer.
 - `layouts_since`: `snapshot_since` is bko-store's rule for one snapshot's
   own system.json; `earliest` takes the earliest of the candidates above;
   `since_after_pass` gives the state's value after Run step 12.
@@ -747,7 +753,8 @@ this spec left it open:
   bko-holt's stick reader measures them (UTF-8), not as Python's
   ASCII-escaped text (a non-ASCII section between the two sizes is kept
   here, left out there); times without a zone or with `+HHMM`, which
-  bko-store takes and this refuses; the file's bytes (bko-holt's
+  bko-store takes and this refuses; a root time outside 1677-2262, which
+  this refuses; the file's bytes (bko-holt's
   `pretty()`, not Python's `indent=2`).
 
 ## Secrets

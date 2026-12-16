@@ -74,19 +74,33 @@ pub fn root_meta(path: &Path) -> Result<Value, String> {
     let projid = Real
         .projid(path)
         .map_err(|e| format!("{p}: its project ID can't be read: {e}"))?;
-    let ns = |s: i64, n: i64| Value::Int(s * 1_000_000_000 + n);
+    let ns = |what: &str, s: i64, n: i64| {
+        time_ns(s, n)
+            .map(Value::Int)
+            .ok_or_else(|| format!("{p}: its {what} is outside what snapshot_root can carry"))
+    };
     Ok(Obj::new()
         .set("schema", SCHEMA)
         .set("mode", m.mode() & 0o7777)
         .set("uid", m.uid())
         .set("gid", m.gid())
-        .set("atime_ns", ns(m.atime(), m.atime_nsec()))
-        .set("mtime_ns", ns(m.mtime(), m.mtime_nsec()))
-        .set("ctime_ns", ns(m.ctime(), m.ctime_nsec()))
+        .set("atime_ns", ns("atime", m.atime(), m.atime_nsec())?)
+        .set("mtime_ns", ns("mtime", m.mtime(), m.mtime_nsec())?)
+        .set("ctime_ns", ns("ctime", m.ctime(), m.ctime_nsec())?)
         .set("xattrs", Value::Arr(xattrs))
         .set("flags", flags.map(|f| f & INODE_FLAGS))
         .set("projid", projid)
         .build())
+}
+
+/// A time as nanoseconds since the epoch, or None past what an i64 holds
+/// (before 1677 or after 2262): never a wrapped, wrong time.
+#[cfg_attr(
+    not(all(target_os = "linux", target_pointer_width = "64")),
+    allow(dead_code)
+)]
+fn time_ns(s: i64, n: i64) -> Option<i64> {
+    s.checked_mul(1_000_000_000)?.checked_add(n)
 }
 
 /// Off 64-bit Linux there is no live root to read.
@@ -142,12 +156,17 @@ mod sys {
             let Ok(size) = usize::try_from(size) else {
                 return Err(Error::last_os_error());
             };
+            if size == 0 {
+                return Ok(Vec::new());
+            }
             let mut buf = vec![0u8; size];
             // SAFETY: buf is writable for its length, which is passed; p
             // and n as above.
             let got =
                 unsafe { lgetxattr_2(p.as_ptr(), n.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
             match usize::try_from(got) {
+                // More than the buffer: a size answer, not a value; ask again.
+                Ok(g) if g > buf.len() => {}
                 Ok(g) => {
                     buf.truncate(g);
                     return Ok(buf);
@@ -163,6 +182,15 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn times_never_wrap() {
+        assert_eq!(time_ns(1, 5), Some(1_000_000_005));
+        assert_eq!(time_ns(-1, 5), Some(-999_999_995));
+        assert_eq!(time_ns(i64::MAX / 1_000_000_000 + 1, 0), None);
+        assert_eq!(time_ns(i64::MIN / 1_000_000_000 - 1, 0), None);
+        assert_eq!(time_ns(i64::MAX / 1_000_000_000, 999_999_999), None);
+    }
 
     #[test]
     fn names() {

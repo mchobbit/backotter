@@ -33,6 +33,9 @@
 //!   `earliest`), not bko-stick-backup's (a snapshot count, one source);
 //! - a time bko-store takes without a zone or with `+HHMM` is refused here
 //!   (`rustic::parse::utc`): every writer writes `Z` or `+HH:MM`;
+//! - `snapshot_root` (rootmeta.rs) refuses a time outside what an i64 of
+//!   nanoseconds holds (1677-2262), where bko-store writes Python's exact
+//!   integer;
 //! - the text is bko-holt's `pretty()` (arrays of scalars on one line,
 //!   UTF-8 as it is), not Python's `indent=2`: the same JSON, other bytes.
 
@@ -418,17 +421,22 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
 
 // ---- sequence ---------------------------------------------------------------
 
-/// The new system.json's `sequence`: one more than the larger of the state
-/// file's (0 before the first) and the newest snapshot's own system.json's
-/// (None where it has none).  Never a snapshot count, which a forget
-/// lowers.
+/// The new system.json's `sequence`: one more than the largest of the
+/// state file's (0 before the first) and every `sequence` in the own
+/// system.json files the run has read (`seen`: at least the newest
+/// checked snapshot's and the newest snapshot's).  The largest seen, not
+/// the newest snapshot's alone: "newest" is by snapshot time, the clock's,
+/// and a clock set back after running ahead leaves a later backup with an
+/// earlier time and a higher sequence (stick-config.md: which copy is
+/// newer never depends on clocks).  Never a snapshot count, which a
+/// forget lowers.
 ///
 /// # Errors
 ///
 /// It would pass the largest number.
-pub fn next_sequence(state: u64, newest_own: Option<u64>) -> Result<u64, String> {
-    state
-        .max(newest_own.unwrap_or(0))
+pub fn next_sequence(state: u64, seen: impl IntoIterator<Item = u64>) -> Result<u64, String> {
+    seen.into_iter()
+        .fold(state, u64::max)
         .checked_add(1)
         .ok_or_else(|| "sequence can't go higher".to_string())
 }
@@ -776,7 +784,10 @@ mod tests {
         assert_eq!(next_sequence(5, Some(9)).unwrap(), 10);
         // A lost snapshot (forgotten): the state's is larger.
         assert_eq!(next_sequence(9, Some(5)).unwrap(), 10);
+        // A clock set back: the newest by time (7) is not the largest (12).
+        assert_eq!(next_sequence(0, [7, 12, 3]).unwrap(), 13);
         assert!(next_sequence(u64::MAX, None).is_err());
+        assert!(next_sequence(0, [u64::MAX]).is_err());
         let sys = parse(r#"{"format": "backotter-system", "sequence": 7}"#).unwrap();
         assert_eq!(sequence_of(&sys), Some(7));
         let other = parse(r#"{"format": "bko-holt", "sequence": 7}"#).unwrap();

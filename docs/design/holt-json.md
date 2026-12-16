@@ -122,7 +122,11 @@ Read from the code, so the protocol is built on what's there.
   done once `/etc/fstab` and `/etc/os-release` (or the family's marker)
   exist in the mounted tree: a stopped copy has them too, and so has the
   old system on its own disk.  `boot` counts by a mark in RUN_DIR
-  (`boot.done`), written after the stage's last command.
+  (`boot.done`), written after the stage's last command and removed as a
+  committed boot stage begins (`boot.started` is written then).
+  partition, assemble and format are not done while their
+  `RUN_DIR/STAGE.unfinished` mark (written as each begins, removed after
+  its last command) is this layout's (audit exec-1, exec-3).
 - `exec::run`: the same checks first (exit 4 on any problem, nothing
   written); `--commit` refused under `--sysroot` or not root (exit 1);
   `--through` skips a stage status shows done or nothing to do (no skip

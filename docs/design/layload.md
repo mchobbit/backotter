@@ -116,6 +116,20 @@ then `mdadm --assemble`, `cryptsetup open`, `vgchange --activate y`,
 is open already.  It takes the disks as this session's (their partition
 records), so the stages after it run as they would have.
 
+What the disks show isn't all a stage does: `partition`, `assemble` and
+`format` go on after their structure is there (the protective MBR's
+active flag, `zpool reguid`, tune2fs, the features' read-back, btrfs's
+subvolumes, default and quotas, keystores).  So each writes
+`RUN_DIR/STAGE.unfinished` (the layout and targets, as the copy marks) as
+it begins and removes it after its last command: while it's there, its
+row is "partly" whatever the disks show, and `--through` or Try again
+runs it again (audit exec-1, exec-3).  Run again, `partition` needs no
+`--erase` for the table its own first attempt wrote, and `format` first
+unmounts the btrfs top levels and keystore that attempt left mounted.
+The boot stage likewise removes `boot.done` as it begins (audit
+rewrite-6).  A shared btrfs snapshot an earlier restore stage made is
+kept and made exact again (audit meta-3).
+
 So a lost state file (a reboot in the middle) costs nothing, and the state
 file mainly helps `status` explain what happened.
 

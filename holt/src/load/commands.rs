@@ -6857,6 +6857,26 @@ impl Builder<'_> {
     ) {
         let top = top.to_string();
         let squota = self.btrfs_squota(fs);
+        // In the restore stage (AFTER), a qgroup or a membership an
+        // earlier attempt made is there already, and btrfs refuses it
+        // again with EEXIST: that one is taken as made (Try again, Go on
+        // after a reboot: audit meta-3).  Any other failure fails.
+        let made_once = |argv: &[&str]| -> Cmd {
+            if !after {
+                return Cmd::new(argv);
+            }
+            let mut a: Vec<String> = vec![
+                "sh".into(),
+                "-c".into(),
+                "o=$(LC_ALL=C \"$@\" 2>&1) && exit 0; case $o in *'File exists'*) exit 0 ;; esac; printf '%s\\n' \"$o\" >&2; exit 1".into(),
+                "sh".into(),
+            ];
+            a.extend(argv.iter().map(|w| (*w).to_string()));
+            Cmd {
+                argv: a,
+                ..Cmd::default()
+            }
+        };
         let here = |id: &str| -> String {
             id.strip_prefix("0/")
                 .and_then(|n| n.parse::<u64>().ok())
@@ -6890,7 +6910,7 @@ impl Builder<'_> {
             for q in &qgroups {
                 let Some(id) = s(q, "qgroupid") else { continue };
                 if !id.starts_with("0/") && !(squota && after) {
-                    out.push(Cmd::new(&["btrfs", "qgroup", "create", &id, &top]));
+                    out.push(made_once(&["btrfs", "qgroup", "create", &id, &top]));
                 }
             }
             for q in &qgroups {
@@ -6907,7 +6927,7 @@ impl Builder<'_> {
                     .flatten()
                     .filter_map(Value::as_str)
                 {
-                    out.push(Cmd::new(&[
+                    out.push(made_once(&[
                         "btrfs",
                         "qgroup",
                         "assign",
@@ -8429,6 +8449,7 @@ impl Builder<'_> {
             return with_repo_env(out, &repo_env);
         }
         let mut out = pre;
+        out.extend(self.shared_ro_off());
         out.push(Cmd {
             argv: a,
             why,
@@ -8548,6 +8569,65 @@ impl Builder<'_> {
         None
     }
 
+    /// The read-only flags an earlier attempt of this stage set on the
+    /// shared snapshots (and their children) it made, taken off before the
+    /// main restore: that sets the owner, mode and times of each snapshot's
+    /// own directory (only what is in it is left out), which a read-only
+    /// subvolume refuses (EROFS), and the snapshot's exact restore writes in
+    /// it.  The stage sets them again at its end.  Nothing is there on a
+    /// first run; this is for Try again and Go on after a reboot (audit
+    /// meta-3).  The top level is mounted for it, and unmounted again
+    /// whatever happens.
+    fn shared_ro_off(&mut self) -> Vec<Cmd> {
+        let mut out = Vec::new();
+        for fs in self.layout.arr(&["storage", "btrfs"]).to_vec() {
+            let uuid = s(&fs, "uuid").unwrap_or_default();
+            let Some(plan) = self
+                .btrfs
+                .get(&uuid)
+                .cloned()
+                .filter(|p| !p.shared.is_empty())
+            else {
+                continue;
+            };
+            let top = btrfs_top(&uuid);
+            let ro: Vec<String> = plan
+                .shared
+                .iter()
+                .flat_map(|x| {
+                    x.children
+                        .iter()
+                        .filter(|c| c.readonly)
+                        .map(|c| c.path.clone())
+                        .chain(x.readonly.then(|| x.path.clone()))
+                })
+                .map(|p| shell_quote(&format!("{top}/{p}")))
+                .collect();
+            if ro.is_empty() {
+                continue;
+            }
+            let Some(dev) = self.btrfs_dev(&uuid, Some(&fs)) else {
+                continue;
+            };
+            let qt = shell_quote(&top);
+            out.push(
+                Cmd::new(&[
+                    "sh",
+                    "-c",
+                    &format!(
+                        "mkdir -p {qt} && mount -t btrfs -o subvolid=5,noatime {} {qt} || exit; s=0; for d in {}; do if [ -d \"$d\" ] && [ \"$(stat -c %i \"$d\")\" = 256 ]; then btrfs property set -ts \"$d\" ro false || s=1; fi; done; umount {qt} || exit; exit $s",
+                        shell_quote(&dev),
+                        ro.join(" ")
+                    ),
+                ])
+                .why(format!(
+                    "btrfs {uuid}: the read-only shared snapshots an earlier attempt of this stage made, writable for the restore again (none on a first run)"
+                )),
+            );
+        }
+        out
+    }
+
     /// Each btrfs's shared snapshots, once the main restore is done: in the
     /// source's ID order, each a snapshot of its base, then made exact from
     /// the backup (rustic-bko restore --exact); then the read-only flags,
@@ -8586,15 +8666,25 @@ impl Builder<'_> {
                 .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
             let mut placeholders = Vec::new();
             for x in &plan.shared {
+                let d = format!("{top}/{}", x.path);
+                // Made only where neither it nor the snapshot it comes
+                // before is there: an earlier attempt's are kept, as are
+                // the IDs they burnt (Try again, Go on: audit meta-3).
                 for n in &x.placeholders {
                     let ph = format!("{top}/.bko-holt-placeholder-{n}");
+                    let (qph, qd) = (shell_quote(&ph), shell_quote(&d));
                     out.push(
-                        Cmd::new(&["btrfs", "subvolume", "create", &ph])
-                            .why(format!("burns ID {n}, unused on the source")),
+                        Cmd::new(&[
+                            "sh",
+                            "-c",
+                            &format!(
+                                "[ -e {qph} ] || {{ [ -d {qd} ] && [ \"$(stat -c %i {qd})\" = 256 ]; }} || btrfs subvolume create {qph}"
+                            ),
+                        ])
+                        .why(format!("burns ID {n}, unused on the source")),
                     );
                     placeholders.push(ph);
                 }
-                let d = format!("{top}/{}", x.path);
                 let parent = d
                     .rsplit_once('/')
                     .map_or(top.clone(), |(p, _)| p.to_string());
@@ -8633,11 +8723,18 @@ impl Builder<'_> {
                 let unflag = format!("{} clear-restricting-flags", shell_quote(&exe));
                 let (mut kids_snap, mut kids_empty, mut kids_ids) =
                     (String::new(), String::new(), String::new());
+                // The same, run again over what an earlier attempt made
+                // (audit meta-3): a child that is there is kept (its ID
+                // the plan's), one that isn't made as above, its
+                // placeholders only where they aren't there.
+                let (mut kids_again, mut kids_empty_again) = (String::new(), String::new());
                 for c in &x.children {
-                    let mut ph = String::new();
+                    let (mut ph, mut ph_again) = (String::new(), String::new());
                     for n in &c.placeholders {
                         let p = format!("{top}/.bko-holt-placeholder-{n}");
-                        ph += &format!("btrfs subvolume create {} && ", shell_quote(&p));
+                        let qp = shell_quote(&p);
+                        ph += &format!("btrfs subvolume create {qp} && ");
+                        ph_again += &format!("{{ [ -e {qp} ] || btrfs subvolume create {qp}; }} && ");
                         placeholders.push(p);
                     }
                     let qc = format!("\"$d\"/{}", shell_quote(&c.rest));
@@ -8659,6 +8756,23 @@ impl Builder<'_> {
                     kids_empty += &format!(
                         "{ph}mkdir -p \"$(dirname {qc})\" && btrfs subvolume create {qc} && "
                     );
+                    let have = format!("[ -d {qc} ] && [ \"$(stat -c %i {qc})\" = 256 ]");
+                    let kept = if c.base.is_some() {
+                        format!("{unflag} {qc}")
+                    } else {
+                        ":".to_string()
+                    };
+                    kids_again += &format!(
+                        "if {have}; then {kept}; else {ph_again}rm -rf -- {qc} && mkdir -p \"$(dirname {qc})\" && {make}{}; fi && ",
+                        if c.base.is_some() {
+                            format!(" && {unflag} {qc}")
+                        } else {
+                            String::new()
+                        }
+                    );
+                    kids_empty_again += &format!(
+                        "if {have}; then :; else {ph_again}mkdir -p \"$(dirname {qc})\" && btrfs subvolume create {qc}; fi && "
+                    );
                     let (cp, cid) = (dq_escape(&c.path), c.new_id);
                     kids_ids += &format!(
                         "; cid=$(btrfs inspect-internal rootid {qc}) && [ \"$cid\" = {cid} ] || echo \"{cp}: ID $cid here, {cid} in the plan\""
@@ -8666,9 +8780,15 @@ impl Builder<'_> {
                 }
                 // The directory it's in keeps its times (snapper's N/, with
                 // info.xml), which rmdir and the snapshot would change.
+                // Run again (Try again, Go on after a reboot: audit
+                // meta-3), it finds the subvolume an earlier attempt made,
+                // kept with its ID: a snapshot (it has a parent UUID) is
+                // made exact from the backup again, one made empty stays.
                 let script = format!(
                     "d={qd}; p={qp}; mkdir -p \"$p\" && touch -r \"$p\" {RUN_DIR}/times.ref || exit; \
                      if [ -d \"$d\" ] && [ \"$(stat -c %i \"$d\")\" != 256 ] && [ -z \"$(ls -A \"$d\")\" ]; then rmdir \"$d\" && btrfs subvolume snapshot {qb} \"$d\" && {unflag} \"$d\" && {kids_snap}RUSTIC_STRICT_EXIT=true {r}; \
+                     elif [ -d \"$d\" ] && [ \"$(stat -c %i \"$d\")\" = 256 ] && btrfs subvolume show \"$d\" | grep -q 'Parent UUID:[[:space:]]*[0-9a-fA-F]'; then echo \"{qpath}: an earlier attempt's snapshot, made exact again\" && {unflag} \"$d\" && {kids_again}RUSTIC_STRICT_EXIT=true {r}; \
+                     elif [ -d \"$d\" ] && [ \"$(stat -c %i \"$d\")\" = 256 ]; then {kids_empty_again}echo \"{qpath}: not in the backup; made empty (an earlier attempt's, kept)\"; \
                      else btrfs subvolume create \"$d\" && {kids_empty}echo \"{qpath}: not in the backup; made empty\"; fi || exit; \
                      touch -r {RUN_DIR}/times.ref \"$p\" || exit; \
                      id=$(btrfs inspect-internal rootid \"$d\") && [ \"$id\" = {id} ] || echo \"{qpath}: ID $id here, {id} in the plan\"{kids_ids}"
@@ -8709,17 +8829,17 @@ impl Builder<'_> {
                 out.push(Cmd::new(&["sh", "-c", &script]).why(why).archiver());
             }
             if !placeholders.is_empty() {
-                let mut a = vec![
-                    "btrfs".to_string(),
-                    "subvolume".into(),
-                    "delete".into(),
-                    "--commit-after".into(),
-                ];
-                a.extend(placeholders);
-                out.push(Cmd {
-                    argv: a,
-                    ..Cmd::default()
-                });
+                // Those there: a run again after an attempt that deleted
+                // them, or made a snapshot without them, has fewer.
+                let list: Vec<String> = placeholders.iter().map(|p| shell_quote(p)).collect();
+                out.push(Cmd::new(&[
+                    "sh",
+                    "-c",
+                    &format!(
+                        "set --; for p in {}; do [ ! -e \"$p\" ] || set -- \"$@\" \"$p\"; done; [ $# -eq 0 ] || btrfs subvolume delete --commit-after \"$@\"",
+                        list.join(" ")
+                    ),
+                ]));
                 out.push(
                     Cmd::new(&["btrfs", "subvolume", "sync", &top])
                         .why("the placeholders gone before quotas are on (no qgroups for them)"),

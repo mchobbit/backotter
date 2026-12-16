@@ -1281,6 +1281,9 @@ pub fn load_wrote(layout: &Layout, d: &Disk, t: &TargetDisk, sys: &Sys) -> bool 
 /// check, but the stage is the one that wipes and zeroes its target: named
 /// with --erase, it's done only by the record too, or the old filesystem
 /// there (the source's own, its UUID the layout's) would pass for format's.
+/// While this session's partition stage on T stopped or failed before its
+/// end (`status::partition_unfinished_on`), it isn't done: the protective
+/// MBR's bytes and the late GPT names come after the table (audit exec-3).
 pub fn partition_counts_done(
     layout: &Layout,
     d: &Disk,
@@ -1288,7 +1291,9 @@ pub fn partition_counts_done(
     opts: &Options,
     sys: &Sys,
 ) -> bool {
-    partition_done(d, t) && (!is_erased(opts, t, sys) || load_wrote(layout, d, t, sys))
+    partition_done(d, t)
+        && (!is_erased(opts, t, sys) || load_wrote(layout, d, t, sys))
+        && !super::status::partition_unfinished_on(layout, &d.name, &t.b.name, sys)
 }
 
 /// A target named with --erase that passes `partition_done` (the source's
@@ -1791,7 +1796,14 @@ pub fn erase_gate(
         let (Some(d), Some(t)) = (layout.disk(src), system.disk(tgt)) else {
             continue;
         };
-        if t.blank() || is_erased(opts, t, sys) || load_wrote(layout, d, t, sys) {
+        // This session's partition stage began on it (this gate let it
+        // through then) and stopped or failed before its end: run again,
+        // it wipes nothing the first one hadn't the leave to (audit exec-3).
+        if t.blank()
+            || is_erased(opts, t, sys)
+            || load_wrote(layout, d, t, sys)
+            || super::status::partition_unfinished_on(layout, src, tgt, sys)
+        {
             continue;
         }
         let refused = m.problems.iter().any(|p| {

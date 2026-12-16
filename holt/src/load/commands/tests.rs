@@ -9100,6 +9100,205 @@ echo restored >"$to/restored" || exit 1
     assert!(broken.is_empty(), "{}", broken.join("\n"));
 }
 
+/// Audit meta-3, as the VM re-run found it: the restore stage run again
+/// over a complete or a failed attempt (Go on after a reboot, Try again
+/// after a dropped connection).  Tumbleweed's whole restore stage up to
+/// the shared snapshots' umount, run by sh over a fake btrfs that keeps
+/// what a real one would refuse: a read-only subvolume refuses the main
+/// restore (chmod of its own directory) and writes; `subvolume show` gives
+/// a snapshot's parent UUID; a qgroup or a membership made again is
+/// EEXIST.  Run again, the stage passes, keeps the snapshot it made (its
+/// ID), makes it exact from the backup again, and sets it read-only again;
+/// a first run is as before.
+#[test]
+fn a_shared_snapshot_restore_run_again_keeps_and_remakes_the_snapshot() {
+    let j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/tumbleweed/src.json"
+    ))
+    .unwrap();
+    let top = btrfs_top("bc000000-0000-4000-8000-000000000004");
+    let exe = std::env::current_exe().unwrap().display().to_string();
+    let b = built_from(&j, &["--repo", "/srv/repo"]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let cmds = b.stage(Stage::Restore);
+    let end = cmds
+        .iter()
+        .position(|c| c.argv == ["umount", top.as_str()])
+        .expect("the shared snapshots' umount");
+    let stage = text(&cmds[..=end]);
+    // The read-only flag set at the end, the qgroups made.
+    assert!(
+        stage.contains(&format!(
+            "btrfs property set -ts {top}/@/.snapshots/2/snapshot ro true"
+        )),
+        "{stage}"
+    );
+    assert!(stage.contains("qgroup create 1/0"), "{stage}");
+
+    let t = crate::testutil::TempDir::new("shared-again");
+    let d = t.path().display().to_string();
+    let tmp = t.path().join("tmp");
+    let script = format!(
+        "set -e\n{}",
+        stage
+            .replace(&exe, "bko-holt-fake")
+            .replace(RUN_DIR, &format!("{d}/run"))
+            .replace("/mnt/bko-target", &format!("{d}/target"))
+    );
+    let fs_top = std::path::PathBuf::from(top.replace(RUN_DIR, &format!("{d}/run")));
+    let snap = format!("{}/@/.snapshots/2/snapshot", fs_top.display());
+    let (subvols, parents, ro, qg, log) = (
+        format!("{d}/subvolumes"),
+        format!("{d}/parents"),
+        format!("{d}/ro"),
+        format!("{d}/qgroups"),
+        format!("{d}/log"),
+    );
+    std::fs::create_dir_all(t.path().join("target")).unwrap();
+    // What format and the main restore leave on a first run.
+    std::fs::create_dir_all(fs_top.join("@/.snapshots/1/snapshot/etc")).unwrap();
+    std::fs::create_dir_all(&snap).unwrap();
+    std::fs::write(fs_top.join("@/.snapshots/1/snapshot/etc/hostname"), "x\n").unwrap();
+    std::fs::write(
+        &subvols,
+        format!(
+            "{0}/@/.snapshots\n{0}/@/.snapshots/1/snapshot\n",
+            fs_top.display()
+        ),
+    )
+    .unwrap();
+    for f in [&parents, &ro, &qg, &log] {
+        std::fs::write(f, "").unwrap();
+    }
+    let bin = fakes(
+        t.path(),
+        &[
+            (
+                "btrfs",
+                format!(
+                    r#"S={subvols}
+isub() {{ grep -qxF -- "$1" "$S"; }}
+there() {{ [ ! -e "$1" ] || {{ echo "ERROR: Could not create subvolume: File exists" >&2; exit 1; }}; }}
+echo "btrfs $*" >>{log}
+case "$1 $2" in
+"subvolume create") there "$3"; mkdir "$3" && echo "$3" >>"$S" ;;
+"subvolume snapshot") shift 2; [ "$1" != -r ] || shift
+    to=$2; [ ! -d "$to" ] || to=$to/$(basename "$1")
+    there "$to"; cp -a "$1" "$to" && echo "$to" >>"$S" && echo "$to" >>{parents} ;;
+"subvolume delete") shift 2
+    for p; do
+        case $p in -*) continue ;; esac
+        isub "$p" || {{ echo "ERROR: Not a Btrfs subvolume: $p" >&2; exit 1; }}
+        rm -rf -- "$p"; grep -vxF -- "$p" "$S" >"$S.new" || :; mv "$S.new" "$S"
+    done ;;
+"subvolume show") isub "$3" || exit 1
+    if grep -qxF -- "$3" {parents}; then echo "	Parent UUID: 		3f2a0c4e-0000-4000-8000-000000000001"; else echo "	Parent UUID: 		-"; fi ;;
+"property set") [ "$3" = -ts ] || exit 2
+    grep -vxF -- "$4" {ro} >{ro}.new || :; mv {ro}.new {ro}
+    [ "$6" != true ] || echo "$4" >>{ro} ;;
+"qgroup create") if grep -qxF -- "$3" {qg}; then echo "ERROR: unable to create quota group: File exists" >&2; exit 1; fi
+    echo "$3" >>{qg} ;;
+"qgroup assign") if grep -qxF -- "$4 $5" {qg}; then echo "ERROR: unable to assign quota group: File exists" >&2; exit 1; fi
+    echo "$4 $5" >>{qg} ;;
+"inspect-internal rootid") echo 265 ;;
+"subvolume sync"|"subvolume set-default"|"quota "*|"qgroup limit") : ;;
+*) echo "fake btrfs: unexpected: $*" >&2; exit 2 ;;
+esac"#
+                ),
+            ),
+            (
+                "stat",
+                format!(
+                    r#"[ "$1 $2" = "-c %i" ] || exec /usr/bin/stat "$@"
+if grep -qxF -- "$3" {subvols}; then echo 256; else echo 999; fi"#
+                ),
+            ),
+            (
+                "rustic-bko",
+                format!(
+                    r#"case " $* " in
+*" restore --help "*) echo "--exact --clone-from --target-metadata"; exit 0 ;;
+esac
+for to; do :; done
+if [ -s {ro} ]; then echo "chmod $(head -n 1 {ro}): Read-only file system (os error 30)" >&2; exit 1; fi
+case " $* " in
+*" --exact "*) echo "exact $to" >>{log}; echo restored >"$to/restored" || exit 1
+    [ ! -e {d}/drop ] || {{ echo "sftp: connection lost" >&2; exit 1; }} ;;
+esac
+exit 0"#
+                ),
+            ),
+            ("bko-holt-fake", String::new()),
+            ("mount", String::new()),
+            ("umount", String::new()),
+        ],
+    );
+    let run = || run_script(&script, &bin, t.path(), &tmp, None);
+    let made = || {
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .filter(|l| {
+                (l.starts_with("btrfs subvolume create ") || l.starts_with("btrfs subvolume snapshot "))
+                    && l.ends_with("/@/.snapshots/2/snapshot")
+            })
+            .count()
+    };
+    let exact = || {
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .filter(|l| l.starts_with("exact ") && l.ends_with("/@/.snapshots/2/snapshot"))
+            .count()
+    };
+    let ro_now = || std::fs::read_to_string(&ro).unwrap().lines().any(|l| l == snap);
+    let out = |o: &std::process::Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )
+    };
+
+    // A first run: the snapshot made once, filled once, read-only at the end.
+    let first = run();
+    assert!(first.status.success(), "{}\n{script}", out(&first));
+    assert_eq!((made(), exact(), ro_now()), (1, 1, true));
+    let mut broken = Vec::new();
+    // Go on after a reboot over the complete restore (M1).
+    let again = run();
+    if !again.status.success() {
+        broken.push(format!("over a complete restore: {}", out(&again)));
+    }
+    if (made(), exact(), ro_now()) != (1, 2, true) {
+        broken.push(format!(
+            "over a complete restore: made {}, filled {}, read-only {}",
+            made(),
+            exact(),
+            ro_now()
+        ));
+    }
+    // Try again after the snapshot's restore was cut off (M2).
+    std::fs::write(t.path().join("drop"), "").unwrap();
+    let cut = run();
+    assert!(!cut.status.success(), "{}", out(&cut));
+    std::fs::remove_file(t.path().join("drop")).unwrap();
+    let again = run();
+    if !again.status.success() {
+        broken.push(format!("after a cut: {}", out(&again)));
+    }
+    if (made(), exact(), ro_now()) != (1, 4, true) {
+        broken.push(format!(
+            "after a cut: made {}, filled {}, read-only {}",
+            made(),
+            exact(),
+            ro_now()
+        ));
+    }
+    assert!(broken.is_empty(), "{}\n{script}", broken.join("\n"));
+}
+
 /// Audit rewrite-1: a UEFI machine with a dos (MBR) disk.  Its NVRAM
 /// entry's device path is HD(1,MBR,SIGNATURE,...); the restore must make the
 /// entry again, as on a GPT disk: with blank NVRAM and no

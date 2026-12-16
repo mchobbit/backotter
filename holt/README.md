@@ -538,6 +538,20 @@ data partition, LV or md array nothing names only gets a note: it comes back
 empty.  Floppy, CD, loop and memory devices, and a whole disk only a `noauto`
 fstab line names, aren't judged (`src/load/unrecognised.rs`).
 
+A filesystem the source had mounted where no fstab line mounts anything (a
+mount by hand, a `.mount` unit), on a device load formats, is mounted at
+its `backup_sources` path for the restore too, read-write whatever the
+source had, with the source mount's options that decide how its files
+are stored or that the mount needs (btrfs subvol=, compression and
+nodatacow; a FAT's names, owner and masks; XFS nouuid and its external
+log; f2fs compression); the restored fstab stays the source's, without
+it.  A device load doesn't write (the backup drive, a network or memory
+filesystem) is left as before; one it writes but makes no filesystem on
+(NTFS, exFAT, `--accept-empty`, a raw image), a bind mount of only a
+directory, or a btrfs subvolume the dump doesn't list, gets a note; a
+filesystem mounted whole at two paths is restored at the one that holds
+its files only, the other left out of the restore (`src/load/unlisted.rs`).
+
 On an ostree system (a dump with `boot.ostree`) the tree is fstab's, as on
 any other: the physical root at the target, with /boot, the ESP, /home and
 /var beneath it (the mount stage leaves out fstab's `ro`, on every system).

@@ -5429,6 +5429,8 @@ fn leap16_uefi_grub_through_shim() {
         accepted: BTreeSet::new(),
         unmade: BTreeSet::new(),
         own_first: None,
+        unlisted_btrfs_ways: vec![],
+        unlisted_globs: vec![],
         grub_efi_written: None,
     };
     assert_eq!(b.bootloader_id(), "opensuse");
@@ -8037,6 +8039,8 @@ fn zfs_create_time_properties() {
         accepted: BTreeSet::new(),
         unmade: BTreeSet::new(),
         own_first: None,
+        unlisted_btrfs_ways: vec![],
+        unlisted_globs: vec![],
         grub_efi_written: None,
     };
     let props = b.ds_props(&ds, false);
@@ -8798,6 +8802,8 @@ fn vg_text() {
             accepted: BTreeSet::new(),
             unmade: BTreeSet::new(),
             own_first: None,
+            unlisted_btrfs_ways: vec![],
+            unlisted_globs: vec![],
             grub_efi_written: None,
         };
         let mut out = vec![];

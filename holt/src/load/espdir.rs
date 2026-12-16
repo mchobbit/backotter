@@ -20,9 +20,10 @@
 //!   has at /efi or /boot, marked `gpt_auto` in boot.esps (source open put
 //!   it where systemd's gpt-auto would), with a backup source there:
 //!   mounted there for the restore, so its files go back on it, not into
-//!   the root's directory.  A running dump's ESP there is left as before
-//!   (its files restored into the root's directory): changing that needs
-//!   the user's approval and an fsmeta/judge comparison.  The systems with their
+//!   the root's directory.  A running dump's ESP there (no `gpt_auto`
+//!   mark) is mounted there too since the A100's neon (2026-12-15), by
+//!   `crate::load::unlisted`, as any filesystem mounted where no fstab line
+//!   mounts it.  The systems with their
 //!   own tree (Solus, GNOME OS, KDE Linux, `SteamOS`, Ubuntu Core, Tiny Hat)
 //!   mount theirs in their own modules and are left alone here.
 

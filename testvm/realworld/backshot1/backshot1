@@ -225,7 +225,17 @@ old_login_if_new() {
         find_host
     fi
 }
-on_host() { ssh "${OPTS[@]}" "root@$HOST" "$@"; }
+# Every command for the installed system is POSIX sh, run by root's login
+# shell.  Obarun's is zsh (its jwm theme's, docs/design/obarun.md), which
+# stops at a glob that matches nothing (has_disk's /sys/block/*/serial on an
+# NVMe-only machine) and doesn't split an unquoted $m (DRIVE's): ON_HOST_SH,
+# a word of its own ahead of the command, puts zsh in its sh emulation and
+# is a test that succeeds in any other shell, so theirs is as before.  (The
+# command stays ssh's last word, as the tests' fake ssh reads it.)
+# shellcheck disable=SC2016  # expanded by the login shell
+ON_HOST_SH='[ -z "${ZSH_VERSION:-}" ] || emulate sh;'
+# shellcheck disable=SC2029  # the command is the login shell's to expand
+on_host() { ssh "${OPTS[@]}" "root@$HOST" "$ON_HOST_SH" "$@"; }
 on_rescue() {
     [[ -s $STATE/rescue-ip ]] || die "run find-rescue first"
     ssh "${OPTS[@]}" "backotter@$(cat "$STATE/rescue-ip")" "$@"
@@ -272,7 +282,8 @@ has_disk() {
 # that has it (host_sweep); else the first of HOSTS that answers, for
 # machine_check to refuse; else the first.  BS1_HOST is HOSTS alone, and no
 # sweep.  Every old run comes up as thinkpad, on the X13 and the A100 at
-# once, and EasyOS and Puppy have no mDNS at all (bs1-all.md, "Host names").
+# once, and EasyOS, Puppy and Obarun (no avahi frontend for 66, bs1-adopt's
+# start_mdns) have no mDNS at all (bs1-all.md, "Host names").
 find_host() {
     local h rc up=
     [[ -z ${BS1_HOST:-} ]] || return 0

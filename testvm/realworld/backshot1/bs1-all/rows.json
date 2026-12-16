@@ -1413,6 +1413,28 @@
    "import": "none"
   },
   {
+   "id": "lib-obarun-g3",
+   "os": "Obarun (JWM, 2026.12.01 ISO)",
+   "stack": "obinstall-cli replay (obarun-bootstrap.sh): 1G ESP at /boot, LUKS2 -> XFS /, GRUB, mkinitcpio busybox encrypt (BINARIES=(dmsetup)), 66 init; family E",
+   "kind": "library",
+   "run": "obarun-20261215-175515",
+   "origin_serial": "TTSMA259LX00914",
+   "lane": "g3",
+   "attended": false,
+   "unlock": "drive",
+   "extra_checks": [
+    "luks-uuid"
+   ],
+   "est_min": 30,
+   "notes": "os/obarun's BackShot1 on g3 (2026-12-15, docs/design/obarun.md \"Real run (g3)\"). Already on the REST server, adopted to bs1-g3 (its own label: no relabel). Record from g3's drive by save-run. Needs bko-holt with the obarun osrel row (os/obarun merged). No mDNS under 66: g3 is reached by its address. est. default.",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "import": "none"
+  },
+  {
    "id": "lib-debian14-g3",
    "os": "Debian 14 forky (testing netinst, weekly 2026-12-14)",
    "stack": "debian14-bootstrap.sh (debootstrap from the ISO): plain ext4 /boot, ESP, LUKS2 -> XFS /, LUKS2 -> btrfs /home, LUKS2 -> ZFS pool tank, 4G swap, shim+GRUB; family D",

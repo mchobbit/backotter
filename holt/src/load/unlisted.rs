@@ -49,22 +49,21 @@ impl Builder<'_> {
     /// Fstab entry E at FILE, on SRC (a source name): whether it is a
     /// `noauto` line (no x-systemd.automount, which the restored system
     /// mounts at the first access) that the source hadn't mounted when it
-    /// was dumped, and so not mounted for the restore (true).  Says so in a
-    /// note, and of /boot and the ESPs, which are mounted all the same.
-    pub(crate) fn noauto_unmounted(&mut self, e: &Value, file: &str, src: &str) -> bool {
+    /// was dumped: `Some(true)` for /boot, the ESPs and what is below /boot,
+    /// mounted for the restore all the same, `Some(false)` for the rest,
+    /// not mounted for the restore.  Says nothing (`noauto_unmounted`
+    /// does): btrfs_plans asks it too.
+    pub(crate) fn noauto_unmounted_kind(&self, e: &Value, file: &str, src: &str) -> Option<bool> {
         let opts = s(e, "options").unwrap_or_default();
         let opts: Vec<&str> = opts.split(',').collect();
         if !opts.contains(&"noauto") || opts.contains(&"x-systemd.automount") {
-            return false;
+            return None;
         }
-        let Some(sources) = self
+        let sources = self
             .layout
             .v
             .at(&["storage", "backup_sources"])
-            .and_then(Value::as_array)
-        else {
-            return false;
-        };
+            .and_then(Value::as_array)?;
         let at = trim(file);
         let here = |v: &Value, k: &str| s(v, k).is_some_and(|p| trim(&p) == at);
         if sources.iter().any(|b| here(b, "path"))
@@ -74,18 +73,36 @@ impl Builder<'_> {
                 .iter()
                 .any(|m| here(m, "target"))
         {
-            return false;
+            return None;
         }
         let esp = self
             .layout
             .arr(&["boot", "esps"])
             .iter()
             .any(|x| s(x, "device").as_deref() == Some(src));
-        if at == "/boot" || at.starts_with("/boot/") || at == "/efi" || esp {
+        Some(at == "/boot" || at.starts_with("/boot/") || at == "/efi" || esp)
+    }
+
+    /// `noauto_unmounted_kind`, said in a note; true when the line isn't
+    /// mounted for the restore.  A btrfs subvolume that another mount of
+    /// the same btrfs shows (its top level at /mnt/pool, say) is in the
+    /// backup there, and the note says where (`btrfs_plans`).
+    pub(crate) fn noauto_unmounted(&mut self, e: &Value, file: &str, src: &str) -> bool {
+        let Some(anyway) = self.noauto_unmounted_kind(e, file, src) else {
+            return false;
+        };
+        let at = trim(file);
+        if anyway {
             self.notes.push(format!(
                 "fstab's {at} ({src}) is noauto and wasn't mounted when the source was dumped: the backup has none of its files, and it is made empty; mounted for the restore all the same, since the boot stage writes there"
             ));
             return false;
+        }
+        if let Some((subvol, via)) = self.noauto_btrfs.get(&at).cloned() {
+            self.notes.push(format!(
+                "fstab's {at} ({src}, btrfs subvolume {subvol}) is noauto and wasn't mounted when the source was dumped, so it isn't mounted for the restore: its files come back through {via}, where the backup has them; what the backup has under {at} is the filesystem below's own, and goes back there"
+            ));
+            return true;
         }
         self.notes.push(format!(
             "fstab's {at} ({src}) is noauto and wasn't mounted when the source was dumped: the backup has none of its files, so it is made empty and not mounted for the restore; what the backup has under {at} is the filesystem below's own, and goes back there"

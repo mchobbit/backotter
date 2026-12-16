@@ -532,6 +532,16 @@ pub struct Built {
     /// a spare that was in use (a spare again).  Close's check of the
     /// labels doesn't look for the pool's GUID on them.
     pub zfs_set_aside: Vec<String>,
+    /// Source devices of md arrays' members the kernel had marked faulty
+    /// and out of the array: left out of the create (`md`), so nothing is
+    /// made on them.  Close's md-lbs and its check of the signatures skip
+    /// them (audit cmds-1).
+    pub md_left_out: Vec<String>,
+    /// The filesystems (source names) format makes anew that were mounted
+    /// nowhere when the dump was made, so that no backup has their files
+    /// (load/unbacked.rs `unbacked_note`).  The plan checks whether a
+    /// target holds one as the dump found it (`only_copy_problems`).
+    pub unbacked: Vec<String>,
 }
 
 impl Built {
@@ -732,6 +742,9 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         accepted: BTreeSet::new(),
         unmade: BTreeSet::new(),
         zfs_set_aside: vec![],
+        md_left_out: vec![],
+        unbacked: vec![],
+        noauto_btrfs: BTreeMap::new(),
     };
     b.be_mounts = b.find_be_mounts();
     b.be_restored = b.find_restored_bes();
@@ -835,6 +848,8 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         keys: b.key_asks,
         open: b.openers,
         zfs_set_aside: b.zfs_set_aside,
+        md_left_out: b.md_left_out,
+        unbacked: b.unbacked,
     }
 }
 
@@ -883,6 +898,15 @@ pub(crate) struct Builder<'a> {
     pub(crate) unmade: BTreeSet<String>,
     /// Built's `zfs_set_aside`.
     pub(crate) zfs_set_aside: Vec<String>,
+    /// Built's `md_left_out`.
+    pub(crate) md_left_out: Vec<String>,
+    /// Built's `unbacked`.
+    pub(crate) unbacked: Vec<String>,
+    /// btrfs subvolumes on a noauto fstab line the source hadn't mounted,
+    /// by that line's mount point: the subvolume and where the backup has
+    /// its files, through another mount of the same btrfs (`btrfs_plans`,
+    /// for load/unlisted.rs's note).
+    pub(crate) noauto_btrfs: BTreeMap<String, (String, String)>,
 }
 
 /// Marks the steps OUT[FROM..] that nothing marked yet as made on DISKS
@@ -3357,6 +3381,9 @@ impl Builder<'_> {
                 }
                 _ if slot == "journal" || has("journal") => journals.push(node.clone()),
                 _ if has("faulty") => {
+                    if !self.md_left_out.contains(&dev) {
+                        self.md_left_out.push(dev.clone());
+                    }
                     self.notes.push(format!(
                         "md array {name}: its member {dev} was marked faulty and out of the array (slot {}): it is left out, as the source's array ran without it; {node} gets only its partition",
                         if slot.is_empty() { "not recorded" } else { slot.as_str() }
@@ -6806,6 +6833,12 @@ impl Builder<'_> {
                 .and_then(Value::as_u64)
                 .unwrap_or(5);
             let mut mounts = Vec::new();
+            // The noauto lines the source hadn't mounted, which the mount
+            // stage doesn't mount either (load/unlisted.rs): no mount
+            // point of the backup's.  Their subvolumes are planned where
+            // another mount shows them (the top level's at /mnt/pool), as
+            // any unmounted subvolume is (audit, btrfs noauto subvolume).
+            let mut unmounted = Vec::new();
             for e in self.layout.arr(&["storage", "fstab"]) {
                 if s(e, "type").as_deref() != Some("btrfs")
                     || !s(e, "resolves_to").is_some_and(|r| devs.contains(&r))
@@ -6815,6 +6848,9 @@ impl Builder<'_> {
                 let Some(target) = s(e, "file").filter(|f| f.starts_with('/')) else {
                     continue;
                 };
+                let skip = s(e, "resolves_to").is_some_and(|r| {
+                    self.noauto_unmounted_kind(e, &target, &r) == Some(false)
+                });
                 // fstab's \040 decoded, as libmount does (audit records-2).
                 let o = crate::mounts::unescape(&s(e, "options").unwrap_or_default());
                 let opt = |k: &str| {
@@ -6837,7 +6873,11 @@ impl Builder<'_> {
                     },
                 };
                 if let Some(subvol) = subvol {
-                    mounts.push(Mount { target, subvol });
+                    if skip {
+                        unmounted.push(Mount { target, subvol });
+                    } else {
+                        mounts.push(Mount { target, subvol });
+                    }
                 }
             }
             // The subvolumes the source had mounted with no fstab line,
@@ -6892,6 +6932,17 @@ impl Builder<'_> {
                 subs.retain(|x| !ts.iter().any(|(p, _)| *p == x.path));
                 self.timeshift
                     .insert(uuid.clone(), ts.into_iter().map(|(p, _)| p).collect());
+            }
+            for u in unmounted {
+                // Not one a mount stage's mount shows at its own target.
+                if mounts.iter().any(|m| m.subvol == u.subvol) {
+                    continue;
+                }
+                if let Some(via) = crate::load::shared::backup_path(&mounts, &others, &u.subvol) {
+                    let at = u.target.trim_end_matches('/');
+                    let at = if at.is_empty() { "/" } else { at };
+                    self.noauto_btrfs.insert(at.to_string(), (u.subvol, via));
+                }
             }
             let mut plan = crate::load::shared::plan_among(&subs, &mounts, &others);
             if share {
@@ -11529,6 +11580,11 @@ impl Builder<'_> {
                 .flatten()
             {
                 let Some(src) = s(m, "device") else { continue };
+                // A faulty member left out of the create holds no
+                // superblock to fix (audit cmds-1).
+                if self.md_left_out.contains(&src) {
+                    continue;
+                }
                 let Some(c) = self.layout.content(&src).cloned() else {
                     continue;
                 };

@@ -228,7 +228,9 @@ pub struct Options {
     /// --accept-empty VG/LV|DEV: an LV whose content the dump couldn't read
     /// (inactive then) may come back empty (load/rawvol.rs), or a mounted
     /// device with nothing recognised on it may be left empty and unmounted
-    /// (load/unrecognised.rs).
+    /// (load/unrecognised.rs), or a filesystem mounted nowhere at the dump
+    /// whose only copy a target holds may be made anew, empty
+    /// (load/unbacked.rs `only_copy_problems`).
     pub accept_empty: Vec<String>,
     /// --leave-out-disk SRC: source disks (kernel names) that get no target
     /// and aren't made, whose files aren't in the backup (`SteamOS`;
@@ -438,7 +440,11 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     a partition, volume or disk (sda3, sd0d, vg/data) that
                     the system mounts and that bko-holt recognised nothing on
                     (GEFS, ReiserFS) gets no filesystem and isn't mounted,
-                    rather than being a problem.  Not /
+                    rather than being a problem.  Not /.  Or a filesystem
+                    mounted nowhere when the dump was made, so not in the
+                    backup, whose only copy a target holds now (the
+                    source's own disk): made anew, empty, rather than being
+                    a problem
   --key-file NAME=FILE
                     a LUKS container's (crypttab name; for a kept header its
                     LUKS label too, ubuntu-data-enc) or ZFS encryption

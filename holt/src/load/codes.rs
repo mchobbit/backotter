@@ -106,6 +106,7 @@ codes! {
         ReformatRefused => "reformat_refused",
         LvUnread => "lv_unread",
         FsUnrecognised => "fs_unrecognised",
+        OnlyCopy => "only_copy",
         RawImageMissing => "raw_image_missing",
         FromBugReport => "from_bug_report",
         NotRoot => "not_root",

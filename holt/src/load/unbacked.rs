@@ -11,7 +11,10 @@
 //! disks that erases the only copy.  So it is never done unsaid:
 //!
 //!   - a filesystem: a WARNING note, `not_restored` (`unbacked_note`, from
-//!     format);
+//!     format); one mounted nowhere that a target this run wipes holds
+//!     right now as the dump found it (the source's own disk: its only
+//!     copy), a plan problem, `only_copy`, unless `--accept-empty` names it
+//!     (`only_copy_problems`, audit r2stacks-3);
 //!   - on an own-tree system, a whole other disk none of the tree is on: a
 //!     plan problem, as `SteamOS`'s (the user's call of 2026-12-03,
 //!     docs/design/steamos.md), with `--leave-out-disk` to leave it
@@ -23,10 +26,14 @@
 //! unmounted one is the rule on Proxmox, `TrueNAS` and a mirror's other
 //! ESPs); an fstab one that wasn't mounted is said by the dump.
 
-use super::codes::{Note, NoteCode};
-use super::commands::Builder;
+use super::codes::{Note, NoteCode, Problem, ProblemCode};
+use super::commands::{Builder, Built};
 use super::layout::Layout;
+use super::target::{Mapping, System, TargetDisk};
+use super::{Options, Stage};
+use crate::blockdev::BlockDev;
 use crate::json::Value;
+use crate::sys::Sys;
 
 fn s(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::to_string)
@@ -85,7 +92,144 @@ pub(crate) const FILLED: [&str; 11] = [
     "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "bcachefs", "nilfs2", "jfs", "vfat", "msdos",
 ];
 
+/// Whether `HERE` (a probe of a target's device now) is filesystem C as the
+/// dump found it, of type TY: not one an earlier restore made under the
+/// same UUID (format gives the source's UUID, and an ext's hash seed, but
+/// a new creation time).  An ext by its creation time (`mkfs_time`, when
+/// both have one); else, an ext, XFS or btrfs whose space used is at least
+/// what the dump saw (an earlier restore's, which nothing was restored
+/// into, uses less, unless the source's was as empty).  Another type, or
+/// figures missing, can't be told: false, and the note alone says it.
+fn as_dumped(ty: &str, c: &Value, here: &Value) -> bool {
+    let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64).filter(|&x| x != 0);
+    if ty.starts_with("ext") {
+        if let (Some(a), Some(b)) = (n(c, "mkfs_time"), n(here, "mkfs_time")) {
+            return a == b;
+        }
+    }
+    match (
+        super::target::used_bytes(ty, c),
+        super::target::used_bytes(ty, here),
+    ) {
+        (Some(was), Some(is)) => is >= was,
+        _ => false,
+    }
+}
+
+/// The device of target T (the disk itself or one of its partitions) that
+/// holds filesystem C right now as the dump found it (`as_dumped`): same
+/// type, same UUID.  None where nothing does, or nothing can be read.
+fn holding(sys: &Sys, t: &TargetDisk, c: &Value) -> Option<String> {
+    let ty = s(c, "type")?;
+    let uuid = s(c, "uuid")?.to_ascii_lowercase();
+    std::iter::once(&t.b)
+        .chain(t.parts.iter())
+        .find(|b| {
+            sys.open_dev(&b.dev_path()).is_some_and(|f| {
+                crate::probe::probe_all(&f).iter().any(|x| {
+                    x.kind == ty
+                        && x.uuid.as_deref().map(str::to_ascii_lowercase).as_deref()
+                            == Some(uuid.as_str())
+                        && as_dumped(&ty, c, &x.to_json())
+                })
+            })
+        })
+        .map(BlockDev::dev_path)
+}
+
+/// A plan problem, `only_copy`, for each filesystem format makes anew that
+/// was mounted nowhere when the dump was made (BUILT's `unbacked`), when the
+/// target this run wipes or formats holds it right now as the dump found
+/// it: the source's own disk, restored in place, where it is the only copy
+/// (no backup of files has it).  The restore would erase it and report
+/// success (audit r2stacks-3: a data partition back with 0 of its files; a
+/// noauto /boot back without its kernels, stopping at `grub>`).  Not where
+/// the target is blank or holds something else (new disks, or the old one
+/// dead: the note says what comes back empty), nor where this session's
+/// partition stage wrote the target, nor on a run that wipes and formats
+/// nothing (a resume of later stages).  `--accept-empty DEV` makes it
+/// anew empty all the same; the note still says so.
+pub(crate) fn only_copy_problems(
+    layout: &Layout,
+    opts: &Options,
+    sys: &Sys,
+    system: &System,
+    mapping: &Mapping,
+    built: &Built,
+) -> Vec<Problem> {
+    let mut out = Vec::new();
+    if built.unbacked.is_empty()
+        || !(super::target::partition_runs(layout, opts, system, sys, mapping)
+            || opts.only == Some(Stage::Format))
+    {
+        return out;
+    }
+    for src in &built.unbacked {
+        if opts.accept_empty.contains(src) {
+            continue;
+        }
+        let Some(c) = layout.content(src) else { continue };
+        // The source disk it is on, and that disk's target.
+        let Some(d) = layout
+            .disks
+            .iter()
+            .find(|d| d.name == *src || d.parts.iter().any(|p| p.name == *src))
+        else {
+            continue;
+        };
+        let Some(t) = mapping.target_of(&d.name).and_then(|n| system.disk(n)) else {
+            continue;
+        };
+        if super::target::load_wrote(layout, d, t, sys) {
+            continue;
+        }
+        let Some(at) = holding(sys, t, c) else { continue };
+        let ty = s(c, "type").unwrap_or_default();
+        let label = s(c, "label")
+            .map(|l| format!(" \"{l}\""))
+            .unwrap_or_default();
+        let (line, mount) = match layout
+            .arr(&["storage", "fstab"])
+            .iter()
+            .find(|e| s(e, "resolves_to").as_deref() == Some(src.as_str()))
+            .and_then(|e| Some((s(e, "file")?, s(e, "options").unwrap_or_default())))
+        {
+            Some((file, o)) => {
+                let how = if o.split(',').any(|x| x == "noauto") {
+                    ", noauto"
+                } else {
+                    ""
+                };
+                (format!(" (fstab's line for {file}{how})"), file)
+            }
+            None => (String::new(), String::new()),
+        };
+        out.push(
+            Problem::new(
+                ProblemCode::OnlyCopy,
+                format!(
+                    "{src}: its {ty}{label} is on {at} right now, as the dump found it, but it was mounted nowhere when the dump was made{line}, so no backup of files has what is on it: this is its only copy, and the restore would erase it and make it anew, EMPTY; mount it and back up again (or copy off what it holds) before restoring onto {}, or give --accept-empty {src} to restore with it made anew empty",
+                    t.path()
+                ),
+            )
+            .with("dev", src.as_str())
+            .with("target", t.b.name.as_str())
+            .with("type", ty.as_str())
+            .with("mount", mount.as_str()),
+        );
+    }
+    out
+}
+
 impl Builder<'_> {
+    /// Whether --accept-empty's DEV names a filesystem format makes anew
+    /// that was mounted nowhere when the dump was made (`only_copy`'s).
+    pub(crate) fn accepts_unbacked(&self, dev: &str) -> bool {
+        self.layout
+            .content(dev)
+            .is_some_and(|c| self.unbacked(dev, c).is_some_and(|(_, _, mounted)| !mounted))
+    }
+
     /// On an own-tree system, a plan problem for each used disk that holds
     /// none of the tree: its files aren't in the backup, and a restore would
     /// erase its target and leave it empty.  `--leave-out-disk` leaves it
@@ -244,6 +388,9 @@ impl Builder<'_> {
                 )
             }
         };
+        if !mounted && !self.unbacked.iter().any(|x| x == src) {
+            self.unbacked.push(src.to_string());
+        }
         let text = format!(
             "{src}: WARNING: its {ty}{label} is made anew, EMPTY: {why}, so no backup of files has what was on it, and whatever the target holds there is erased; if it holds data, mount it and back up again (or back it up another way) before restoring onto that disk"
         );

@@ -917,6 +917,11 @@ fn check_listed(
     problems.extend(no_archiver);
     problems.extend(raw_problems);
     problems.extend(missing_tools(sys, &built));
+    // A filesystem mounted nowhere at the dump, its only copy on a target
+    // this run wipes (load/unbacked.rs, audit r2stacks-3).
+    problems.extend(super::unbacked::only_copy_problems(
+        layout, opts, sys, &system, &mapping, &built,
+    ));
     problems.extend(lvm_problem(sys, layout));
     problems.extend(thin_problems(sys, layout));
     let mut notes = mapping.notes.clone();

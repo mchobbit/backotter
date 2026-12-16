@@ -659,6 +659,16 @@ are (`slim.FULL_FAT`), by the user's choice: three full desktop guests (LUKS,
 ostree, snapper) still go through every tier, and HoltTest1 and BackShot1
 still cover every guest whole.
 
+**Left whole**: `deepin25` (D 26) is over the ceiling too, but the step can't
+bring it under (`slim.WHOLE`), so it isn't slimmed and runs on the big hosts
+only, room.py's ceiling rule as for any unslimmed source.  deepin 25's `/usr`
+is an overlay its initramfs mounts read-only, over ostree checkouts on Roota
+and `_dde_data` (docs/design/deepin.md): made writable, a deletion there frees
+nothing (the lower layers keep every byte) and only writes whiteouts into the
+upper layer on `/persistent`, which the backup holds.  What the step could
+take, its package cache and logs, came to 94 MiB of 14.6 GiB used (bs2a-20261216-0323,
+whose preparation on chopin and cinqcent failed on every `/usr` path).
+
 **The step** runs as ht1.sh's `HT_SOURCE_PREP` (`slim.script()`, written to
 `preps/NAME/slim.sh`): as root in the booted source, in the preparation's own
 overlay (the shared guests in `~/backotter-work/vms/` are never written),
@@ -684,7 +694,12 @@ distro's own tools, and deletes paths only where none fits:
 
 The per-root steps (locale to firmware) run on every root the source boots:
 ABRoot's two (vanilla3: the other root is mounted beside for the step, and
-the source phase boots both after it, as ever).  A btrfs snapshot is never
+the source phase boots both after it, as ever).  A read-only filesystem is never made writable for
+the step (`slim.READ_ONLY`; ABRoot's root aside, put back at the reboot): a
+per-root step whose paths are all on read-only filesystems is skipped (`SLIM
+note NAME ROOT skipped: read-only MOUNT`, and its step line says so, 0 freed),
+and a path `rm` can't remove because its filesystem is read-only is kept, a
+note for its mount, not an error; any other `rm` failure is still one.  A btrfs snapshot is never
 slimmed (`slim.SNAPSHOTS`), so anduinos2's read-only deployment of its root
 keeps what the live root lost: slimming it (made writable, the steps, made
 read-only again) left it last written after the snapshot made after it, and

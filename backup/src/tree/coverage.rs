@@ -130,10 +130,17 @@ fn same_uuid(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
-/// How a file system is said: `vdb1 (ext4, UUID ..., label "data")`.
+/// How a file system is said: `vdb1 (ext4, UUID ..., label "data")`; a
+/// device-mapper device with its `/dev/mapper` name too (`dm-2
+/// (/dev/mapper/vg-data, ext4, ...)`), since its kernel name says nothing
+/// of what it is and changes from boot to boot.
 pub fn shown(d: &Dev) -> String {
     use std::fmt::Write;
-    let mut s = format!("{} ({}", d.name, d.fstype.as_deref().unwrap_or("?"));
+    let mut s = format!("{} (", d.name);
+    if let Some(m) = d.links.iter().find(|l| l.starts_with("/dev/mapper/")) {
+        let _ = write!(s, "{m}, ");
+    }
+    s.push_str(d.fstype.as_deref().unwrap_or("?"));
     if let Some(u) = &d.uuid {
         let _ = write!(s, ", UUID {u}");
     }
@@ -585,6 +592,25 @@ mod tests {
             member: Some(format!("m-{name}")),
             members: (ty == "btrfs").then_some(2),
         }
+    }
+
+    /// A device-mapper device is said with its /dev/mapper name (an LV
+    /// nothing mounts was said only as "dm-2" in BB5's QEMU proof, F7).
+    #[test]
+    fn a_dm_device_is_said_with_its_mapper_name() {
+        let mut d = dev("dm-2", "ext4", "U", false);
+        d.links.extend([
+            "/dev/mapper/ubuntu--vg-bb5f7".to_string(),
+            "/dev/ubuntu-vg/bb5f7".to_string(),
+        ]);
+        assert_eq!(
+            shown(&d),
+            "dm-2 (/dev/mapper/ubuntu--vg-bb5f7, ext4, UUID U)"
+        );
+        assert_eq!(
+            shown(&dev("vdb1", "ext4", "U", false)),
+            "vdb1 (ext4, UUID U)"
+        );
     }
 
     fn entry(path: &str, origin: Origin, device: Option<&str>) -> Entry {

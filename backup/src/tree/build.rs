@@ -17,15 +17,19 @@
 //! that directory as the whole file system.
 //!
 //! A mount point the tree hasn't (a hint's `/run/bko-be/NAME` under the
-//! root file system's own, empty, `/run`; a file system the system mounts
+//! root file system's own `/run`; a file system the system mounts
 //! under a tmpfs): the deepest directory on the way that is there is
-//! staged.  It must be empty on its source; a tmpfs is mounted over it in
-//! the tree, the missing directories made in it (0755, root), and the
-//! directory's own metadata (mode, owner, times, extended attributes, the
-//! security label and ACLs among them, inode flags) put on the tmpfs's root
-//! once the tree is whole (`load/rootmeta.rs`'s `apply`, as a restore puts a
-//! snapshot's root back), so the snapshot's node for it is the source's.
-//! A staged directory that isn't empty is refused (exit 3).
+//! staged.  It may hold only directories on its source (none at all, or
+//! empty ones such as the `run/lock` of Void's root file system tarball,
+//! up to `STAGE_DIRS_MAX` of them); a tmpfs is mounted over it in the
+//! tree, those directories made again in it, then the missing ones (0755,
+//! root), and the directory's own metadata and each copied one's (mode,
+//! owner, times, extended attributes, the security label and ACLs among
+//! them, inode flags) put on them once the tree is whole
+//! (`load/rootmeta.rs`'s `apply`, as a restore puts a snapshot's root
+//! back), so the snapshot's nodes for them are the source's.  A staged
+//! directory that holds anything else (a file, a link, a device) is
+//! refused (exit 3).
 //!
 //! A mount point that is there in the file system above and isn't empty:
 //! for a live source, the running system's mount hides those entries too,
@@ -86,6 +90,10 @@ pub struct Built {
     pub how: &'static str,
 }
 
+/// The most directories a staged directory may hold on its source (each
+/// made again in its tmpfs).
+pub const STAGE_DIRS_MAX: usize = 256;
+
 /// A staged directory: a tmpfs over it in the tree.
 #[derive(Debug)]
 struct Staged {
@@ -95,6 +103,57 @@ struct Staged {
     root: File,
     /// The source directory's metadata (`snapshot_root`'s form).
     meta: bko_holt::json::Value,
+    /// The directories it holds on its source, parents first, by their
+    /// path under it, each with its metadata.
+    dirs: Vec<(String, bko_holt::json::Value)>,
+}
+
+/// The directories under DIR (held), parents first (`a`, `a/b`), each
+/// with its metadata; an error naming the first entry that isn't a
+/// directory, or saying there are more than `STAGE_DIRS_MAX`.
+fn skeleton(dir: &File, shown: &str) -> Result<Vec<(String, bko_holt::json::Value)>, String> {
+    let mut out = Vec::new();
+    let mut todo = vec![(
+        String::new(),
+        dir.try_clone().map_err(|e| format!("{shown}: {e}"))?,
+    )];
+    while let Some((rel, at)) = todo.pop() {
+        let mut names: Vec<(String, std::fs::FileType)> = Vec::new();
+        for e in std::fs::read_dir(fd_path(&at)).map_err(|e| format!("{shown}/{rel}: {e}"))? {
+            let e = e.map_err(|e| format!("{shown}/{rel}: {e}"))?;
+            let n = e
+                .file_name()
+                .into_string()
+                .map_err(|n| format!("{shown}/{rel}: {n:?} isn't UTF-8"))?;
+            let t = e
+                .file_type()
+                .map_err(|e| format!("{shown}/{rel}{n}: {e}"))?;
+            names.push((n, t));
+        }
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut subs = Vec::new();
+        for (n, t) in names {
+            let r = format!("{rel}{n}");
+            if !t.is_dir() {
+                return Err(format!("{shown}/{r} isn't a directory"));
+            }
+            if out.len() >= STAGE_DIRS_MAX {
+                return Err(format!(
+                    "{shown} holds more than {STAGE_DIRS_MAX} directories"
+                ));
+            }
+            let f = hold(&format!("{}/{n}", fd_path(&at)), O_DIRECTORY)
+                .map_err(|e| format!("{shown}/{r}: {e}"))?
+                .ok_or_else(|| format!("{shown}/{r} went away"))?;
+            let meta = crate::rootmeta::root_meta(Path::new(&format!("{}/.", fd_path(&f))))
+                .map_err(|e| format!("{shown}/{r}: {e}"))?;
+            out.push((r.clone(), meta));
+            subs.push((format!("{r}/"), f));
+        }
+        // Depth first, in name order: every directory after its parent.
+        todo.extend(subs.into_iter().rev());
+    }
+    Ok(out)
 }
 
 /// The tree, built.
@@ -396,17 +455,14 @@ impl Tree {
         let mut cur = at;
         if !ours {
             let p = format!("{}/.", fd_path(&cur));
-            let n = std::fs::read_dir(fd_path(&cur))
-                .map_err(|e| failed(format!("{dir_path}: {e}")))?
-                .count();
-            if n != 0 {
-                return Err(refused(
+            let dirs = skeleton(&cur, &dir_path).map_err(|why| {
+                refused(
                     "tree_stage",
                     format!(
-                        "{path} isn't in the tree, and {dir_path}, where it would go, holds {n} entries on its own file system (under what the running system mounts there): the tree can't place it"
+                        "{path} isn't in the tree, and {dir_path}, where it would go, holds more than empty directories on its own file system (under what the running system mounts there: {why}): the tree can't place it"
                     ),
-                ));
-            }
+                )
+            })?;
             let meta = crate::rootmeta::root_meta(Path::new(&p))
                 .map_err(|e| failed(format!("{dir_path}: {e}")))?;
             sys::mount(
@@ -429,10 +485,16 @@ impl Tree {
                 .custom_flags(O_PATH | O_DIRECTORY)
                 .open(fd_path(&root))
                 .map_err(|e| failed(format!("{dir_path}: {e}")))?;
+            for (r, _) in &dirs {
+                std::fs::create_dir(format!("{}/{r}", fd_path(&held))).map_err(|e| {
+                    failed(format!("{dir_path}/{r}: can't make it in its stage: {e}"))
+                })?;
+            }
             self.stages.push(Staged {
                 path: dir_path.clone(),
                 root: held,
                 meta,
+                dirs,
             });
             self.staged.push(dir_path);
             cur = root;
@@ -457,23 +519,41 @@ impl Tree {
     /// nothing more is made in it.
     fn finish_stages(&self, say: &mut dyn FnMut(&str)) -> Result<(), Stop> {
         for s in &self.stages {
-            let m = bko_holt::load::rootmeta::RootMeta::of_layout(
-                &Obj::new()
-                    .set(bko_holt::load::rootmeta::KEY, s.meta.clone())
-                    .build(),
-            )
-            .map_err(|e| failed(format!("{}: {e}", s.path)))?
-            .ok_or_else(|| failed(format!("{}: no metadata", s.path)))?;
-            let r = apply(&format!("{}/.", fd_path(&s.root)), &m);
-            for w in &r.warnings {
-                say(&format!("tree: {} staged: {w}", s.path));
-            }
-            if !r.failed.is_empty() {
-                return Err(failed(format!(
-                    "{}: its own metadata can't be put on its stage in the tree: {}",
-                    s.path,
-                    r.failed.join("; ")
+            // The copied directories deepest first, then the stage's root.
+            let all = s
+                .dirs
+                .iter()
+                .rev()
+                .map(|(r, m)| {
+                    (
+                        format!("{}/{r}", s.path.trim_end_matches('/')),
+                        format!("{}/{r}", fd_path(&s.root)),
+                        m,
+                    )
+                })
+                .chain(std::iter::once((
+                    s.path.clone(),
+                    format!("{}/.", fd_path(&s.root)),
+                    &s.meta,
                 )));
+            for (shown, at, meta) in all {
+                let m = bko_holt::load::rootmeta::RootMeta::of_layout(
+                    &Obj::new()
+                        .set(bko_holt::load::rootmeta::KEY, meta.clone())
+                        .build(),
+                )
+                .map_err(|e| failed(format!("{shown}: {e}")))?
+                .ok_or_else(|| failed(format!("{shown}: no metadata")))?;
+                let r = apply(&at, &m);
+                for w in &r.warnings {
+                    say(&format!("tree: {shown} staged: {w}"));
+                }
+                if !r.failed.is_empty() {
+                    return Err(failed(format!(
+                        "{shown}: its own metadata can't be put on its stage in the tree: {}",
+                        r.failed.join("; ")
+                    )));
+                }
             }
             sys::mount(
                 None,
@@ -489,8 +569,25 @@ impl Tree {
                 ))
             })?;
             say(&format!(
-                "tree: {} staged (a tmpfs with its metadata, for the mount points the running system has under it)",
-                s.path
+                "tree: {} staged (a tmpfs with its metadata{}, for the mount points the running system has under it)",
+                s.path,
+                if s.dirs.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " and the {} it holds on its source: {}",
+                        if s.dirs.len() == 1 {
+                            "directory".to_string()
+                        } else {
+                            format!("{} directories", s.dirs.len())
+                        },
+                        s.dirs
+                            .iter()
+                            .map(|(r, _)| r.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }
             ));
         }
         Ok(())

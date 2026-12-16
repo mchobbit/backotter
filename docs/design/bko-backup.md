@@ -1005,10 +1005,14 @@ tests/tree_root.rs).*  Where this spec left it open:
   refused (`tree_hidden`); for a live source (whose mount hides them on the
   running system too) the entries are said.
 - A source whose mount point the tree hasn't (`/run/bko-be/NAME` under
-  the root file system's empty `/run`) gets the deepest existing
-  directory staged: it must be empty on its source (else refused), a
-  read-only tmpfs over it in the tree, the source directory's own metadata
-  put on its root with load's `rootmeta::apply`.
+  the root file system's `/run`) gets the deepest existing directory
+  staged: it may hold only directories on its source (Void's root file
+  system tarball leaves an empty `run/lock` there; at most 256; a file,
+  link or device in it is refused), a read-only tmpfs over it in the
+  tree, those directories made again in it, and the source directory's
+  own metadata and each copied one's put on them with load's
+  `rootmeta::apply`.  (BB5's QEMU proof: void-zbm-enc's inactive boot
+  environment was refused while an empty directory was.)
 - A live source must be its file system's root (a btrfs subvolume's own),
   else refused: a bind of one directory would be backed up as the whole.
   Each bind is checked in the mount table (device, root, read-only).

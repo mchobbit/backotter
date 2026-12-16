@@ -110,6 +110,21 @@ mod linux {
         )
         .unwrap();
         sh(&["chown", "12:34", &format!("{root}/run")]);
+        // An empty directory in it, as Void's root file system tarball has
+        // (run/lock): made again in the stage, with its metadata.
+        std::fs::create_dir(format!("{root}/run/lock")).unwrap();
+        std::fs::set_permissions(
+            format!("{root}/run/lock"),
+            std::fs::Permissions::from_mode(0o1770),
+        )
+        .unwrap();
+        sh(&["chown", "56:78", &format!("{root}/run/lock")]);
+        sh(&[
+            "touch",
+            "-d",
+            "2002-03-04 05:06:07",
+            &format!("{root}/run/lock"),
+        ]);
         sh(&["touch", "-d", "2001-02-03 04:05:06", &format!("{root}/run")]);
         std::fs::create_dir(format!("{root}/opt")).unwrap();
         std::fs::write(format!("{root}/opt/keep"), b"k").unwrap();
@@ -173,6 +188,22 @@ mod linux {
         check("stage's mode", staged.mode() == src.mode());
         check("stage's owner", (staged.uid(), staged.gid()) == (12, 34));
         check("stage's mtime", staged.mtime() == src.mtime());
+        let lock = std::fs::metadata(format!("{tdir}/run/lock")).unwrap();
+        let slock = std::fs::metadata(format!("{root}/run/lock")).unwrap();
+        check(
+            "the stage's copied directory: mode, owner, mtime",
+            lock.is_dir()
+                && lock.mode() == slock.mode()
+                && (lock.uid(), lock.gid()) == (56, 78)
+                && lock.mtime() == slock.mtime(),
+        );
+        check(
+            "the copied directory said",
+            said.iter().any(|s| {
+                s.contains("/run staged")
+                    && s.contains("the directory it holds on its source: lock")
+            }),
+        );
         check(
             "stage's own dirs",
             std::fs::metadata(format!("{tdir}/run/bko-be"))
@@ -196,7 +227,7 @@ mod linux {
         );
         check(
             "the source untouched",
-            std::fs::read_dir(format!("{root}/run")).unwrap().count() == 0,
+            std::fs::read_dir(format!("{root}/run")).unwrap().count() == 1,
         );
         let left = t.release();
         check(
@@ -246,6 +277,19 @@ mod linux {
         check(
             "a full stage: refused",
             refused(full, "tree_stage") == Exit::Refused,
+        );
+        std::fs::create_dir_all(format!("{root}/var/sub")).unwrap();
+        std::fs::write(format!("{root}/var/sub/f"), b"f").unwrap();
+        let deep = Plan {
+            entries: vec![
+                live("/", &root, "rootsrc"),
+                live("/var/x", &home, "homesrc"),
+            ],
+            said: Vec::new(),
+        };
+        check(
+            "a stage whose directory holds a file: refused",
+            refused(deep, "tree_stage") == Exit::Refused,
         );
         let moved = Plan {
             entries: vec![

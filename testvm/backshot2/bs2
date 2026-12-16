@@ -616,8 +616,10 @@ REUSE_VARS = ("BS2_REUSE_SOURCE", "BS2_REUSE_BACKUP", "BS2_REPO_BIND", "BS2_RESC
 # cases no word runs (replay, soak: ledger.py recording()); and BS2_PLANNER, the bs2_plan
 # tier 0 plans with (a path on the hosts; bs2-host's default /bkoscratch/backshot2/bin/
 # bs2_plan), as BS2_HOLT: bs2a-20261216-0516 set it here, the hosts never saw it, and bin/'s
-# planner of 2026-12-01 refused deepin25's every tier 0 case.
-PASS_VARS = REUSE_VARS + ("BS2_HOLT", "BS2_PLANNER", "BS2_WORD", "BS2_LEDGER")
+# planner of 2026-12-01 refused deepin25's every tier 0 case.  SSD_FLOOR_GIB too (ssd_floor():
+# the plan's floor), so the cmp-run.sh that admits a case's --reserve-ssd (bs2-host queue's,
+# lane's, shrink's: their environment) keeps the same floor; for one run live with the user only.
+PASS_VARS = REUSE_VARS + ("BS2_HOLT", "BS2_PLANNER", "BS2_WORD", "BS2_LEDGER", "SSD_FLOOR_GIB")
 
 
 def reuse_env():
@@ -831,7 +833,7 @@ def space_of(sources, can, lead, parts, rooms, margin=None):
     PARTS: each prepares every source of SOURCES it holds (CAN), copies the tools of the
     ones it leads whose tier 0 has dry runs (tools_of()) and drops the rest, then runs its
     cases (its SSD lane, records): bs2lib/space.py need(), from ROOMS (rooms_of()).  A host
-    with SSD cases keeps at least its ssd_floor_gib (hosts.json, 80) free at the peak instead
+    with SSD cases keeps at least its ssd_floor() (SSD_FLOOR_GIB, else hosts.json, 80) free at the peak instead
     of MARGIN: cmp-run.sh starts a --reserve-ssd only within the free space less that floor,
     so under it the lane would wait for ever (img-speed F3: a small host's SSD cases).  The
     lane is its largest case's as bs2-host reserve asks it (lane_gib(): the inode tables on
@@ -854,13 +856,20 @@ def space_of(sources, can, lead, parts, rooms, margin=None):
         why = SP.check(n, free, max(margin, ssd_floor(h)) if lane else margin)
         if why and lane and free is not None:
             why += (f" (its SSD lane {lane / SP.GiB:.0f} GiB, {n.ssd_why}; cmp-run.sh admits an SSD case only "
-                    f"within the free space less its ssd_floor_gib, {ssd_floor(h):g}: it would wait for ever)")
+                    f"within the free space less its ssd_floor_gib (SSD_FLOOR_GIB, else hosts.json), {ssd_floor(h):g}: "
+                    f"it would wait for ever)")
         out[h] = (n, free, why)
     return out
 
 
 def ssd_floor(h):
-    """H's ssd_floor_gib (hosts.json; hosts.py LIMITS' 80 for a host the table doesn't know)."""
+    """H's ssd_floor_gib: SSD_FLOOR_GIB from the environment when set to a non-negative number
+    (as cmp-run.sh's ssd_room() reads it; PASS_VARS takes it to the hosts' cmp-run.sh), for
+    one run live with the user only; else hosts.json's (hosts.py LIMITS' 80 for a host the
+    table doesn't know)."""
+    e = os.environ.get("SSD_FLOOR_GIB", "")
+    if re.fullmatch(r"[0-9]+([.][0-9]+)?", e):   # (cmp-run.sh's own test of it)
+        return float(e)
     try:
         return float(HOSTS_TABLE.limit(h, "ssd_floor_gib"))
     except Exception:   # (a host the table doesn't know: the default)

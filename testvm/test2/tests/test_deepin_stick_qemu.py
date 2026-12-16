@@ -14,11 +14,15 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import types
 import unittest
 from pathlib import Path
 from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
 
 TESTVM = Path(__file__).resolve().parents[2]
 SCRIPT = TESTVM / "realworld" / "deepin-stick-qemu.py"
@@ -417,8 +421,9 @@ class Booted(unittest.TestCase):
 
 class Arguments(unittest.TestCase):
     def setUp(self):
-        self.d = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.d)
+        # Short: parse_args refuses a WORK_DIR too long for QEMU's sockets, and t2 self-test's
+        # TMPDIR on a Mac is.
+        self.d = str(shtools.sock_dir(self))
         for g, names in (("deepin25", ("deepin25.qcow2", "uefi-vars.fd", "id_ed25519")), ("plain", ("plain.qcow2", "uefi-vars.fd", "id_ed25519")),
                          ("tools", ("bko-holt", "rustic-bko"))):
             os.mkdir(f"{self.d}/{g}")

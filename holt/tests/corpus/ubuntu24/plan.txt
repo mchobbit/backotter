@@ -70,7 +70,7 @@ EOF
 # snapshot latest of /srv/bko-repo, with BackOtter's restore flags
 RUSTIC_STRICT_EXIT=true rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt/source-open.json' --glob '!/.bko-holt/**' --glob '!/.bko-holt' latest /mnt/bko-target
 # the atimes the restore set, for boot to put back after its reads
-sh -c 'mkdir -p -m 700 /run/bko-holt && find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \) -prune -o -printf '\''%A@\t%p\0'\'' | LC_ALL=C sort -z > /run/bko-holt/atimes.before'
+bash -c 'set -o pipefail; mkdir -p -m 700 /run/bko-holt && rm -f /run/bko-holt/atimes.before /run/bko-holt/atimes.after /run/bko-holt/atimes.before.gz /run/bko-holt/atimes.before.gz.part && { { find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \) -prune -o -printf '\''%A@\t%p\0'\''; true; } | LC_ALL=C sort -z | gzip -1 > /run/bko-holt/atimes.before.gz.part && mv -f /run/bko-holt/atimes.before.gz.part /run/bko-holt/atimes.before.gz || { rm -f /run/bko-holt/atimes.before.gz.part; false; }; }'
 
 # ---- boot ----
 # refuses to start unless /mnt/bko-target/etc/fstab is the restored system's (its / matches the layout's)
@@ -79,7 +79,7 @@ rm -rf /run/bko-holt/keys
 # the restored system's zpool.cache names the new pool
 zpool set cachefile=/mnt/bko-target/etc/zfs/zpool.cache rpool
 # the restored atimes (the restore stage lists them), to put back after this stage's reads
-sh -c '[ -s /run/bko-holt/atimes.before ] || { mkdir -p -m 700 /run/bko-holt && find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \) -prune -o -printf '\''%A@\t%p\0'\'' | LC_ALL=C sort -z > /run/bko-holt/atimes.before; }'
+bash -c 'set -o pipefail; [ -s /run/bko-holt/atimes.before.gz ] || { mkdir -p -m 700 /run/bko-holt && rm -f /run/bko-holt/atimes.before /run/bko-holt/atimes.after /run/bko-holt/atimes.before.gz /run/bko-holt/atimes.before.gz.part && { { find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \) -prune -o -printf '\''%A@\t%p\0'\''; true; } | LC_ALL=C sort -z | gzip -1 > /run/bko-holt/atimes.before.gz.part && mv -f /run/bko-holt/atimes.before.gz.part /run/bko-holt/atimes.before.gz || { rm -f /run/bko-holt/atimes.before.gz.part; false; }; }; }'
 # the restored LVM devices file, kept
 sh -c 'rm -rf /run/bko-holt/lvm-devices; [ ! -d /mnt/bko-target/etc/lvm/devices ] || { cp -a /mnt/bko-target/etc/lvm/devices /run/bko-holt/lvm-devices && touch -r /mnt/bko-target/etc/lvm /run/bko-holt/lvm-devices.parent; }'
 mount --rbind --make-rslave /dev /mnt/bko-target/dev
@@ -105,12 +105,12 @@ umount --recursive /mnt/bko-target/dev
 # the restored LVM devices file, put back
 sh -c '[ ! -d /run/bko-holt/lvm-devices ] || { rm -rf /mnt/bko-target/etc/lvm/devices && cp -a /run/bko-holt/lvm-devices /mnt/bko-target/etc/lvm/devices && touch -r /run/bko-holt/lvm-devices.parent /mnt/bko-target/etc/lvm; }'
 # the atimes this stage's reads changed, put back
-bash -c 'find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \) -prune -o -printf '\''%A@\t%p\0'\'' | LC_ALL=C sort -z > /run/bko-holt/atimes.after && LC_ALL=C comm -z -23 /run/bko-holt/atimes.before /run/bko-holt/atimes.after | bko-holt atimes-back'
+bash -c 'set -o pipefail; gzip -dc /run/bko-holt/atimes.before.gz | LC_ALL=C comm -z -23 - <(find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \) -prune -o -printf '\''%A@\t%p\0'\'' | LC_ALL=C sort -z) | bko-holt atimes-back'
 
 # ---- close ----
 umount --recursive /mnt/bko-target
 # other mount namespaces' copies of the target's mounts
-sh -c 'me=$(readlink /proc/self/ns/mnt); seen=" $me "; at() { awk -v t=/mnt/bko-target '\''{ m = $5; if (m == t || length(m) > length(t) && substr(m, length(m) - length(t) + 1) == t) print m }'\''; }; for f in /proc/[0-9]*/mountinfo; do grep -q '\''/mnt/bko-target[ /]'\'' "$f" 2>/dev/null || continue; p=${f#/proc/}; p=${p%/mountinfo}; ns=$(readlink /proc/$p/ns/mnt) || continue; case $seen in *" $ns "*) continue;; esac; seen="$seen$ns "; echo "unmounting /mnt/bko-target in $ns (pid $p, $(cat /proc/$p/comm))"; for m in $(at <"$f"); do nsenter -t "$p" -m umount --recursive "$m" || true; done; done; awk '\''{ for (i = 7; i < NF; i++) if ($i == "-") { if ($(i + 1) == "nsfs" && $4 ~ /^mnt:\[/) print $4, $5; break } }'\'' /proc/self/mountinfo | while read -r ns b; do case $seen in *" $ns "*) continue;; esac; seen="$seen$ns "; ms=$(nsenter --mount="$b" cat /proc/self/mountinfo | at); [ -n "$ms" ] || continue; echo "unmounting /mnt/bko-target in $ns (bound at $b)"; for m in $ms; do nsenter --mount="$b" umount --recursive "$m" || true; done; done'
+sh -c 'me=$(readlink /proc/self/ns/mnt); seen=" $me "; at() { awk -v t=/mnt/bko-target '\''{ m = $5; if (m == t || length(m) > length(t) && substr(m, length(m) - length(t) + 1) == t) print m }'\''; }; for f in /proc/[0-9]*/mountinfo; do grep -q '\''/mnt/bko-target[ /]'\'' "$f" 2>/dev/null || continue; p=${f#/proc/}; p=${p%/mountinfo}; ns=$(readlink /proc/$p/ns/mnt) || continue; case $seen in *" $ns "*) continue;; esac; echo "unmounting /mnt/bko-target in $ns (pid $p, $(cat /proc/$p/comm))"; for m in $(at <"$f"); do nsenter -t "$p" -m umount --recursive "$m" || true; done; [ "$(readlink /proc/$p/ns/mnt 2>/dev/null)" != "$ns" ] || seen="$seen$ns "; done; awk '\''{ for (i = 7; i < NF; i++) if ($i == "-") { if ($(i + 1) == "nsfs" && $4 ~ /^mnt:\[/) print $4, $5; break } }'\'' /proc/self/mountinfo | while read -r ns b; do case $seen in *" $ns "*) continue;; esac; seen="$seen$ns "; ms=$(nsenter --mount="$b" cat /proc/self/mountinfo | at); [ -n "$ms" ] || continue; echo "unmounting /mnt/bko-target in $ns (bound at $b)"; for m in $ms; do nsenter --mount="$b" umount --recursive "$m" || true; done; done'
 sh -c 'i=0; until udevadm settle; zpool export rpool; do i=$((i + 1)); [ $i -lt 5 ] || exit 1; sleep 1; done'
 
 # Nothing was written.  To run it: bko-holt load layout.json ... --through close --commit

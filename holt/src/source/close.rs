@@ -167,12 +167,17 @@ pub fn release(h: &dyn Host, roots: &[String]) {
         if seen.contains(&ns) {
             continue;
         }
-        seen.push(ns.clone());
         for r in has {
             h.log(&format!(
                 "taking {r} out of mount namespace {ns} (pid {pid})"
             ));
             let _ = h.run(&["nsenter", "-t", &pid, "-m", "umount", "--recursive", r]);
+        }
+        // A short-lived process (a udev worker) may be gone before nsenter
+        // opens its namespace: the namespace is done only if PID is still
+        // in it, else the next process in it does it again.
+        if h.readlink(&format!("/proc/{pid}/ns/mnt")).as_ref() == Some(&ns) {
+            seen.push(ns);
         }
     }
 }

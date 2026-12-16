@@ -357,7 +357,7 @@ impl Builder<'_> {
             "refuses to start unless {t}/{} is there: the restored frugal install",
             marker(&self.layout.v)
         ))];
-        out.push(Cmd::new(&["sh", "-c", &self.atimes(&t, "if-missing")]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
+        out.push(self.atimes_cmd(&t, "if-missing"));
         let what = "Puppy: the ESP and the frugal install's partition are restored as they were (the sfs files, the kernel, the initrd, SAVESPEC, the save folder with its overlay upper, work/ empty); no grub-install, no initramfs, no chroot (there is no root to chroot into: / is the sfs files under the save folder's upper)";
         self.notes.push(what.into());
         out.push(Cmd::note(what));

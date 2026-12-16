@@ -555,7 +555,7 @@ cleanup() {
     # grub-probe back if a failure came while the process modules' stub
     # stood in for it.
     if [[ -n $PROBE_MOVED && -n ${T:-} && -e $T/usr/sbin/grub-probe.bak ]]; then
-        rm -f "$T/usr/sbin/grub-probe"; mv "$T/usr/sbin/grub-probe.bak" "$T/usr/sbin/grub-probe"
+        rm -f "$T/usr/sbin/grub-probe"; mv -T "$T/usr/sbin/grub-probe.bak" "$T/usr/sbin/grub-probe"
     fi
     teardown
     if [[ -n $MAP && -e /dev/mapper/$MAP ]]; then cryptsetup close "$MAP"; fi
@@ -703,30 +703,47 @@ set -e
 [[ $(stat -c %a "$T") != 777 ]] || chmod 755 "$T"
 echo "copy took $(( $(date +%s) - t0 )) s (rsync $rc), $(du -sh -x "$T" | cut -f1) in /"
 # Paths written below from outside the target (by this shell, or by the live
-# root's tools, whose / isn't the target's): each must resolve inside the
-# target, its parent directories' links and its own followed as this shell
-# would follow them, so that no link (absolute, a relative one climbing out,
-# or a linked parent directory) lands a write on the stick's or the live
-# root's own files.  WRITE_DIRS are directories files are written in.
-# Checked here and again after the image's own packages have run (the
-# process modules, the packages module), before the later writes.
+# root's tools, whose / isn't the target's) must land inside the target as
+# this shell follows their links, so that no link (absolute, a relative one
+# climbing out, or a linked parent directory) lands a write on the stick's
+# or the live root's own files.  WRITE_FILES are written through (and some
+# read first), their own link followed, as the installer's open() and QFile
+# follow it: each must resolve inside the target, its parent directories'
+# links and its own followed as this shell would follow them.  PLACE_FILES
+# are never written through: removed first (rm -f takes a link, not what it
+# points at), renamed over (mv -T: a link, even one to a directory, is
+# replaced, not entered), or made only by the target's own tools in the
+# chroot (in_root, whose links resolve against the target's /).  Their own
+# link may point anywhere (the image's /etc/localtime is an absolute link to
+# its zoneinfo, an /etc/resolv.conf is often one to /run, and the D-Bus
+# machine ID is made one to /etc/machine-id): only their directory, its
+# links followed, must resolve inside the target.  WRITE_DIRS are
+# directories files are written in.  Checked here and again after the
+# image's own packages have run (the process modules, the packages module),
+# before the later writes.
 TR=$(realpath "$T")
-WRITE_FILES="etc/fstab etc/crypttab etc/crypttab.bak etc/locale.gen etc/locale.conf etc/default/locale etc/timezone
-    etc/localtime etc/hostname etc/hosts etc/vconsole.conf etc/X11/xorg.conf.d/00-keyboard.conf etc/default/keyboard
-    etc/default/grub etc/sudoers.d/10-installer etc/lightdm/lightdm.conf etc/resolv.conf root/tester-password
-    crypto_keyfile.bin var/lib/urandom/random-seed var/lib/systemd/random-seed etc/machine-id var/lib/dbus/machine-id
-    usr/sbin/grub-probe usr/sbin/grub-probe.bak usr/sbin/policy-rc.d tmp/efi-install tmp/signed-install tmp/sparkyfix
-    etc/initramfs-tools/conf.d/calamares-safe-initramfs.conf usr/share/initramfs-tools/hooks/encrypt_hook
-    root/.ssh/authorized_keys etc/ssh/sshd_config.d/10-backshot1.conf etc/ssh/ssh_host_ed25519_key
-    etc/ssh/ssh_host_ed25519_key.pub"
+WRITE_FILES="etc/fstab etc/crypttab etc/locale.gen etc/locale.conf etc/default/locale etc/timezone
+    etc/hostname etc/hosts etc/vconsole.conf etc/X11/xorg.conf.d/00-keyboard.conf etc/default/keyboard
+    etc/default/grub etc/sudoers.d/10-installer etc/lightdm/lightdm.conf root/tester-password usr/sbin/policy-rc.d
+    tmp/efi-install tmp/signed-install tmp/sparkyfix etc/initramfs-tools/conf.d/calamares-safe-initramfs.conf
+    usr/share/initramfs-tools/hooks/encrypt_hook root/.ssh/authorized_keys etc/ssh/sshd_config.d/10-backshot1.conf"
+PLACE_FILES="etc/localtime etc/resolv.conf etc/crypttab.bak crypto_keyfile.bin var/lib/urandom/random-seed
+    var/lib/systemd/random-seed etc/machine-id var/lib/dbus/machine-id usr/sbin/grub-probe usr/sbin/grub-probe.bak
+    etc/ssh/ssh_host_ed25519_key etc/ssh/ssh_host_ed25519_key.pub"
 WRITE_DIRS="etc etc/default etc/ssh etc/ssh/sshd_config.d root/.ssh etc/NetworkManager/system-connections etc/netplan
     var/lib/dbus var/lib/apt/lists var/cache/apt/archives debs tmp home/$USERNAME etc/X11/xorg.conf.d
     etc/initramfs-tools/conf.d usr/share/initramfs-tools/hooks etc/sudoers.d boot/efi/EFI boot/grub"
 check_writes() {
-    local f r
+    local f d r
     for f in $WRITE_FILES $WRITE_DIRS; do
         r=$(realpath -m -- "$T/$f") || die "the image's /$f doesn't resolve (a link loop?)"
         [[ $r == "$TR"/* ]] || die "the image's /$f resolves to $r, outside the target"
+    done
+    for f in $PLACE_FILES; do
+        d=.
+        [[ $f != */* ]] || d=${f%/*}
+        r=$(realpath -m -- "$T/$d") || die "the image's /$d doesn't resolve (a link loop?)"
+        [[ $r == "$TR" || $r == "$TR"/* ]] || die "the image's /$d (for /$f) resolves to $r, outside the target"
     done
 }
 check_writes
@@ -742,7 +759,7 @@ done
 GRUB_DEFAULTS=$T/etc/default/grub
 [[ -f $GRUB_DEFAULTS ]] || die "the image has no /etc/default/grub (grubcfg would write its own)"
 [[ -f $T/etc/lightdm/lightdm.conf ]] || die "the image has no /etc/lightdm/lightdm.conf"
-[[ ! -e $T/etc/crypttab.bak ]] || die "the image has an /etc/crypttab.bak, which sparkyhooks' mv would overwrite"
+[[ ! -e $T/etc/crypttab.bak && ! -L $T/etc/crypttab.bak ]] || die "the image has an /etc/crypttab.bak, which sparkyhooks' mv would overwrite"
 dpkg_state() { in_root dpkg-query -W -f '${db:Status-Status} ${Package}\n' 2>/dev/null | awk '$1 == "installed" { print $2 }' | LC_ALL=C sort; }
 
 # --- machineid --------------------------------------------------------------------------
@@ -779,7 +796,11 @@ sed 's/^/    /' "$T/etc/crypttab" | grep -v '^    #'
 # --- locale (the time zone), keyboard, localecfg ------------------------------------------
 step "time zone $TZONE, keyboard $KEYMAP, locale $LOCALE"
 [[ -e $T/usr/share/zoneinfo/$TZONE ]] || die "the image has no zoneinfo for $TZONE"
-in_root ln -s -f "/usr/share/zoneinfo/$TZONE" /etc/localtime
+# SetTimezoneJob (doChroot: no timedatectl): rm -f, its status not looked
+# at, then ln -s, both in the target; then /etc/timezone through QFile
+# (WriteOnly | Truncate: written through).
+in_root rm -f /etc/localtime || true
+in_root ln -s "/usr/share/zoneinfo/$TZONE" /etc/localtime
 echo "$TZONE" >"$T/etc/timezone"
 # keyboard: KEYMAP= in vconsole.conf (no converted xkb keymaps on the live
 # system: the legacy kbd-model-map gives us for us), the X11 file, and
@@ -884,14 +905,14 @@ step "grubefiinstall: grub-efi from the ISO's /offline (dpkg -i, grub-pc out)"
 before=$(dpkg_state)
 # probe_stub / probe_back: the process modules' grub-probe that exits 0.
 probe_stub() {
-    mv "$T/usr/sbin/grub-probe" "$T/usr/sbin/grub-probe.bak"
+    mv -T "$T/usr/sbin/grub-probe" "$T/usr/sbin/grub-probe.bak"
     PROBE_MOVED=yes
     echo "exit 0" >"$T/usr/sbin/grub-probe"
     chmod +x "$T/usr/sbin/grub-probe"
 }
 probe_back() {
     rm -f "$T/usr/sbin/grub-probe"
-    mv "$T/usr/sbin/grub-probe.bak" "$T/usr/sbin/grub-probe"
+    mv -T "$T/usr/sbin/grub-probe.bak" "$T/usr/sbin/grub-probe"
     PROBE_MOVED=""
 }
 probe_stub
@@ -942,7 +963,7 @@ chmod 755 "$T"
 # CHECKGRUB is a grep's output, never " ": GRUB_ENABLE_CRYPTODISK isn't
 # appended here (grubcfg does it, below).
 [[ -f $T/crypto_keyfile.bin ]] || die "no /crypto_keyfile.bin for sparkyhooks"
-mv "$T/etc/crypttab" "$T/etc/crypttab.bak"
+mv -T "$T/etc/crypttab" "$T/etc/crypttab.bak"
 sparky_crypttab_fix "$T/etc/crypttab.bak" >"$T/etc/crypttab"
 grep -v '^#' "$T/etc/crypttab" | sed 's/^/    crypttab: /'
 # TARGETUSER: /etc/passwd's lines holding 1000, their first field.

@@ -14,9 +14,13 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
 
 if os.geteuid() == 0:
     raise unittest.SkipTest("the restore scripts' tests don't run as root")
@@ -30,6 +34,11 @@ BS1_RESTORE = BS1 / "bs1-restore"
 BS1_COMMON = BS1 / "bs1-common"
 LOAD_SRC = REPO / "holt" / "src" / "load"
 BASH = shutil.which("bash")
+# bko-stick-restore's own lines want the rescue image's bash (4.4: its arrays,
+# empty ones under set -u) and GNU tee (-p) and paste (stdin with no file);
+# bs1-restore's keep to bash 3.2 and either's tools.
+BASH44 = shtools.bash(4, 4)
+GNU = {n: shtools.gnu(n) for n in ("tee", "paste")}
 TOOLS = ("awk", "cat", "cp", "cut", "date", "env", "grep", "head", "mkdir", "mktemp", "paste", "python3", "rm", "sed",
          "sort", "tail", "tee", "tr", "wc")
 
@@ -178,13 +187,15 @@ def refusals():
 
 @unittest.skipUnless(BASH, "needs bash")
 class Base(unittest.TestCase):
+    SHELL = BASH
+
     def setUp(self):
         self.t = t = Path(tempfile.mkdtemp(prefix="bko-retry-"))
         self.addCleanup(shutil.rmtree, t, True)
         for d in ("bin", "holt", "work", "run"):
             (t / d).mkdir()
         for tool in TOOLS:
-            (t / "bin" / tool).symlink_to(shutil.which(tool))
+            (t / "bin" / tool).symlink_to(GNU.get(tool) or shutil.which(tool))
         for name, body in FAKES.items():
             exe(t / "bin" / name, f"#!{BASH}\n{body}\n")
         (t / "holt.py").write_text(FAKE_HOLT)
@@ -209,7 +220,7 @@ class Base(unittest.TestCase):
         """Runs SCRIPT: its result, and load's runs, by their stages."""
         (self.t / "calls").write_text("")
         exe(self.t / "s.sh", script)
-        r = subprocess.run([BASH, str(self.t / "s.sh")], input=stdin, capture_output=True, text=True, timeout=60,
+        r = subprocess.run([self.SHELL, str(self.t / "s.sh")], input=stdin, capture_output=True, text=True, timeout=60,
                            env={"PATH": str(self.t / "bin"), "FAKE_T": str(self.t), "LC_ALL": "C"})
         self.calls = (self.t / "calls").read_text().splitlines()
         self.assertNotIn("Traceback", r.stdout + r.stderr)
@@ -217,8 +228,12 @@ class Base(unittest.TestCase):
         return r, [c[5:] for c in self.calls if c.startswith("load ")]
 
 
+@unittest.skipUnless(BASH44 and all(GNU.values()), "needs bash 4.4 or newer and GNU tee and paste, as the rescue "
+                     "image has: on a Mac, Homebrew's bash and coreutils")
 class Stick(Base):
     """bko-stick-restore from its plan to its end, finish included."""
+
+    SHELL = BASH44
 
     def go(self, answer="ERASE", dry=False):
         t, kept = self.t, self.disk()["kept"]
@@ -335,6 +350,7 @@ archiver_for() {{ echo rustic-bko; }}
 on_disk() {{ return 1; }}
 {own}{function(BS1_RESTORE, "kept_refusal")}{function(BS1_RESTORE, "load_wiped")}
 {re.search(r"^LOAD_WIPES_PY='.*?^'$", BS1_RESTORE.read_text(), re.M | re.S).group(0)}
+{re.search(r"^SOURCE_DISK_PY='.*?^'$", BS1_RESTORE.read_text(), re.M | re.S).group(0)}
 {lines(BS1_RESTORE, 'step "planning the restore"', 'bko-holt load skipped what it had to redo: $skipped"' + chr(10) + 'fi')}
 echo "WIPED=$WIPED"
 """)

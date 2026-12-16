@@ -251,7 +251,10 @@ class Limits(AltTable):
 @unittest.skipUnless(BASH, "no bash")
 class CmpRunBase(AltTable):
     """ceiling()'s and budget()'s BASE_GIB: the environment's, else the host's base_gib, else 6.
-    (No /proc/meminfo here: ceiling()'s MEM is negative, but it moves with BASE_GIB all the same.)"""
+    The host's memory is pinned (test_runner_hosts.py's way): a MemTotal (CMP_MEMINFO), and an
+    ARC room so large the ARC counts as its c_max (a tunable), not its size, which moves between
+    two reads on a ZFS host (35.1 against 35.2 on Bigfoot).  ceiling()'s MEM may come out
+    negative; it moves with BASE_GIB all the same."""
 
     def setUp(self):
         super().setUp()
@@ -265,8 +268,12 @@ class CmpRunBase(AltTable):
             os.chmod(os.path.join(self.bin, name), 0o755)
         os.makedirs(os.path.join(self.t, "backotter-work"))
         os.makedirs(os.path.join(self.t, "ledger"))
+        meminfo = os.path.join(self.t, "meminfo")
+        with open(meminfo, "w") as f:
+            f.write("MemTotal: 28476964 kB\nMemAvailable: 26214400 kB\n")
         self.env = dict(os.environ, HOME=self.t, PATH=self.bin + os.pathsep + os.environ["PATH"],
-                        CMP_LEDGER_DIR=os.path.join(self.t, "ledger"))
+                        CMP_LEDGER_DIR=os.path.join(self.t, "ledger"), CMP_MEMINFO=meminfo,
+                        ARC_ROOM_GIB="1000000")
         self.env.pop("BASE_GIB", None)
         self.env.pop("BKO_HOSTS_PY", None)
 

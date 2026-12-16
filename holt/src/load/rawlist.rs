@@ -215,7 +215,9 @@ pub(crate) fn check(
     }
     let cell = cell?;
     let listed = cell.get_or_init(|| {
-        let env = crate::sftp::archiver_repo(&opts.archiver, repo, opts.ssh_key.as_deref()).1;
+        let mut env = crate::sftp::archiver_repo(&opts.archiver, repo, opts.ssh_key.as_deref()).1;
+        // The thread cap, as the restore's (archcap.rs).
+        env.extend(super::archcap::env(opts.archiver_threads));
         let run = |long: bool| {
             let a = ls_argv(opts, repo, long);
             let args: Vec<&str> = a.iter().map(String::as_str).collect();

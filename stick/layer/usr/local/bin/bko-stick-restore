@@ -86,6 +86,11 @@
 # is read as before: README.txt says which snapshot was checked, layouts/
 # holds each run's layout.
 #
+# On a low-RAM boot ("Restore this PC" on a PC with under 3.0 GiB of RAM, or
+# bko.lowmem: docs/design/boot-menu.md) the whole run is pinned to 2 CPUs and
+# the archiver capped at 2 threads (bko-stick-lib's lowmem_cap; bko-holt load
+# reads BKO_ARCHIVER_THREADS); what the restore writes is the same.
+#
 # Exit status: 0 PASS (or a dry run's end); 1 refused or stopped before
 # anything was written; 2 failed after erasing began: the disks may have been
 # erased and won't start as they are; 3 restored, boot loader set up, but a
@@ -1035,6 +1040,9 @@ PROFILE=$WORK/archiver-profile.toml
 (umask 077 && : >"$PROFILE") || die "can't write $PROFILE"
 cp "$0" "$WORK/bko-stick-restore.script" 2>/dev/null
 [[ $DRY == no ]] || say "dry run: nothing will be written"
+# Low-RAM mode (boot-menu.md, LR2 and "Automatic low-RAM mode"): the archiver's thread cap,
+# before anything runs one (bko-stick-lib).
+lowmem_cap
 
 if [[ -n $PW ]]; then
     [[ -s $PW ]] || die "--password-file $PW is empty or missing"

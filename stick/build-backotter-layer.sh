@@ -567,6 +567,15 @@ done
 grep -qx '\[zram0\]' "$root/etc/systemd/zram-generator.conf" 2>/dev/null &&
     grep -qx 'zram-size = min(ram / 2, 8192)' "$root/etc/systemd/zram-generator.conf" ||
     die "/etc/systemd/zram-generator.conf is missing, or isn't stick/layer's"
+# bko.lowmem's bigger zram (boot-menu.md, LR2): lowmem-zram runs before the
+# setup unit's zram-generator --setup-device, which reads the configuration
+# then (so a drop-in in /run counts).
+grep -qE '^ExecStart=.*/zram-generator --setup-device' \
+    "$root/usr/lib/systemd/system/systemd-zram-setup@.service" 2>/dev/null ||
+    die "systemd-zram-setup@.service doesn't run zram-generator --setup-device: bko.lowmem's zram size (lowmem-zram) relies on it"
+grep -qx 'ExecStartPre=-/usr/lib/backotter/lowmem-zram' \
+    "$root/etc/systemd/system/systemd-zram-setup@zram0.service.d/60-backotter-lowmem.conf" 2>/dev/null ||
+    die "systemd-zram-setup@zram0.service's lowmem-zram drop-in is missing, or isn't stick/layer's"
 vermagic=$(in_root modinfo -k "$KVER" -F vermagic bcachefs) || die "no bcachefs module for $KVER"
 [[ $vermagic == "$KVER "* ]] || die "the bcachefs module is for ${vermagic%% *}, not $KVER"
 for u in "${MASK_UNITS[@]}"; do
@@ -587,6 +596,7 @@ done
 in_root bash -n /usr/lib/backotter/console
 in_root bash -n /usr/lib/backotter/remote-access
 in_root bash -n /usr/lib/backotter/key-access
+in_root sh -n /usr/lib/backotter/lowmem-zram
 check_bins_run
 
 in_root dpkg-query -W -f '${binary:Package}\t${Version}\n' >"$OUT/$LAYER.manifest"

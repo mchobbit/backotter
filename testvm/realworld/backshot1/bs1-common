@@ -393,12 +393,16 @@ steamos_automounts() {
 # (--runtime: in /run, nothing written to the /etc upper; a mask blocks
 # D-Bus activation too, so the Steam client can't start one), each stopped
 # first if it runs.  The person's step stays: no Steam login in Game Mode
-# during a run (README.md).
+# during a run (README.md).  bs1-backup first asks bs1-steamos busy whether
+# an update is under way: a stop would cut it short.
 steamos_hold_updates() {
-    local u
+    local u st
     is_steamos || return 0
     for u in atomupd rauc; do
-        if systemctl is-active -q "$u.service"; then systemctl stop "$u.service"; say "stopped $u.service for this boot"; fi
+        # "activating" too: atomupd waits up to 20 s for the clock as it starts.
+        st=$(systemctl is-active "$u.service" 2>/dev/null) || true
+        case $st in active|activating|reloading|deactivating) ;; *) continue ;; esac
+        if systemctl stop "$u.service"; then say "stopped $u.service for this boot"; else say "WARNING: couldn't stop $u.service"; fi
     done
     if systemctl mask --runtime atomupd.service rauc.service >/dev/null 2>&1; then
         say "masked atomupd.service and rauc.service for this boot (--runtime, in /run)"

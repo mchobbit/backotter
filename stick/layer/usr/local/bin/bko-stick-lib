@@ -70,6 +70,108 @@ save_rustic_log() {     # save_rustic_log NAME
     sync
 }
 
+# ---- Low-RAM mode (docs/design/boot-menu.md, "Other Options and the low-RAM
+# entries", LR2, and "Automatic low-RAM mode") ---------------------------------
+# A boot runs in low-RAM mode from the stick (no RAM copy) in two ways: the
+# top GRUB entries, "Restore this PC" and "Back up this PC" (toram
+# bko.lowmem=auto), on a PC with under 3.0 GiB of MemTotal, where the
+# initrd's copy_live_to (make-img.sh) skips the copy and leaves
+# LOWMEM_MARK; or bko.lowmem on the kernel's command line, whatever the RAM
+# (no menu entry has it since the user's 2026-12-15 decision; scripts, tests
+# and GRUB's e can still give it).  lowmem_mode says which.
+# /usr/lib/backotter/lowmem-zram makes zram0 about all of RAM then, instead
+# of half.  lowmem_cap, run by bko-stick-backup and bko-stick-restore once
+# their log is open, caps the archiver: LOWMEM_THREADS threads (bko-holt
+# load's BKO_ARCHIVER_THREADS, LR1, and GOMAXPROCS and RAYON_NUM_THREADS for
+# the archivers this script runs itself), and the whole run pinned to that
+# many CPUs, which rustic-bko's restore readers (4 a CPU) and backup maps
+# count (they read none of the variables).  2, not 1: rustic-bko's restore
+# peaked at 660 MiB with 2 CPUs and 982 MiB with 8 (rescue-ram.md,
+# measured), so 2 is the measured point; 1 is unmeasured and halves the
+# speed again.  BKO_ARCHIVER_THREADS already in the environment wins (0: no
+# cap).  Only threads and CPUs change: nothing written differs.
+LOWMEM_ARG=bko.lowmem LOWMEM_MARK=/run/backotter-lowmem LOWMEM_THREADS=2 LOWMEM=no
+
+# cmdline_has WORD: whether WORD is one of the kernel command line's words.
+cmdline_has() {
+    local words w
+    read -r -a words 2>/dev/null </proc/cmdline || return 1
+    for w in "${words[@]}"; do
+        [[ $w == "$1" ]] && return 0
+    done
+    return 1
+}
+
+# first_cpus N [STATUS]: the first N of the CPUs this process may use
+# (Cpus_allowed_list in /proc/self/status), as taskset's list "0,1".  Fails 2,
+# printing nothing, when it may use N or fewer (nothing to pin); 1 when the
+# list can't be read.
+first_cpus() {
+    local n=$1 k v list= r a b c count=0 out=
+    while read -r k v; do
+        [[ $k == Cpus_allowed_list: ]] && list=$v
+    done 2>/dev/null <"${2:-/proc/self/status}"
+    [[ $list =~ ^[0-9][0-9,-]*$ ]] || return 1
+    local IFS=,
+    for r in $list; do
+        a=${r%-*} b=${r#*-}
+        [[ $a =~ ^[0-9]+$ && $b =~ ^[0-9]+$ && $a -le $b ]] || return 1
+        for ((c = a; c <= b; c++)); do
+            count=$((count + 1))
+            [[ $count -gt $n ]] || out=${out:+$out,}$c
+        done
+    done
+    [[ $count -gt $n ]] || return 2
+    echo "$out"
+}
+
+# lowmem_mode: true on a low-RAM boot, printing why: "bko.lowmem" (the
+# kernel argument) or "automatic: under 3.0 GiB of RAM" (LOWMEM_MARK, the
+# initrd's).  False, printing nothing, on any other boot.
+lowmem_mode() {
+    if cmdline_has "$LOWMEM_ARG"; then
+        echo "$LOWMEM_ARG"
+    elif [[ -e $LOWMEM_MARK ]]; then
+        echo "automatic: under 3.0 GiB of RAM"
+    else
+        return 1
+    fi
+}
+
+# lowmem_cap: on a low-RAM boot (lowmem_mode), the cap above, said in the
+# log; LOWMEM=yes.  Nothing on any other boot.
+lowmem_cap() {
+    local why
+    why=$(lowmem_mode) || return 0
+    LOWMEM=yes
+    local n=$LOWMEM_THREADS cpus rc where zram=
+    if [[ -n ${BKO_ARCHIVER_THREADS:-} ]]; then
+        if [[ $BKO_ARCHIVER_THREADS == 0 ]]; then
+            say "low-RAM mode ($why): BKO_ARCHIVER_THREADS=0 in the environment, so no thread cap"
+            return 0
+        elif [[ $BKO_ARCHIVER_THREADS =~ ^[1-9][0-9]{0,3}$ && $BKO_ARCHIVER_THREADS -le 1024 ]]; then
+            n=$BKO_ARCHIVER_THREADS
+        else
+            say "low-RAM mode ($why): BKO_ARCHIVER_THREADS=$BKO_ARCHIVER_THREADS in the environment isn't a number from 1 to 1024: $n instead"
+        fi
+    fi
+    export BKO_ARCHIVER_THREADS=$n GOMAXPROCS=$n RAYON_NUM_THREADS=$n
+    cpus=$(first_cpus "$n")
+    rc=$?
+    if [[ $rc -eq 2 ]]; then
+        where="it has no more than $n CPU(s), so nothing to pin"
+    elif [[ $rc -ne 0 ]]; then
+        where="its CPUs unreadable, so not pinned: the variables only"
+    elif taskset -p -c "$cpus" $$ >/dev/null 2>&1; then
+        where="pinned to CPU(s) $cpus"
+    else
+        where="taskset failed, so not pinned: the variables only"
+    fi
+    [[ ! -r /sys/block/zram0/disksize ]] ||
+        zram="; zram0 $(($(</sys/block/zram0/disksize) / 1048576)) MiB"
+    say "low-RAM mode ($why): the archiver runs with $n thread(s) (BKO_ARCHIVER_THREADS, GOMAXPROCS, RAYON_NUM_THREADS), this run $where$zram"
+}
+
 # unbind: chroot_dump's binds of /dev, /proc, /sys and /run off $SRC again.
 # (umount --recursive takes the bind on top and what is mounted on it, not
 # what is beneath: a mount of the tree's own at $SRC/run, or the tmpfs an
@@ -500,6 +602,10 @@ src_used_bytes() {
 
 # A service started while a tree was mounted has its own copy of the mounts,
 # in its own namespace, and that keeps the partitions busy after our umount.
+# The process a namespace is entered by may be a short-lived one (a udev
+# worker) gone before nsenter opens its namespace: the namespace counts as
+# done only if that process is still in it afterwards, else the next process
+# in it (udevd itself) does it again (bko-holt's close, 2026-12-15).
 release_src() { release_mnt "$SRC"; }
 release_mnt() {     # release_mnt DIR
     local me f p ns seen=
@@ -510,9 +616,9 @@ release_mnt() {     # release_mnt DIR
         p=${p%/mountinfo}
         ns=$(readlink "/proc/$p/ns/mnt") || continue
         [[ $ns != "$me" && " $seen " != *" $ns "* ]] || continue
-        seen+=" $ns"
         say "unmounting $1 in $ns (pid $p, $(cat "/proc/$p/comm"))"
         nsenter -t "$p" -m umount --recursive "$1" 2>&1 | tee -a "$LOG"
+        [[ $(readlink "/proc/$p/ns/mnt" 2>/dev/null) != "$ns" ]] || seen+=" $ns"
     done
 }
 

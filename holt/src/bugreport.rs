@@ -263,6 +263,10 @@ struct Run {
     exit: Option<u64>,
     stderr: Option<String>,
     time: Option<String>,
+    /// The archiver thread cap the run's own environment named
+    /// (`BKO_ARCHIVER_THREADS`, load/archcap.rs): its plan has it unless
+    /// its arguments give `--archiver-threads`.
+    env_cap: Option<u32>,
 }
 
 /// The layout at PATH: under SYS's root when it's absolute, else from here.
@@ -317,6 +321,7 @@ fn last_run(sys: &Sys, a: &Args) -> Option<Run> {
             exit: None,
             stderr: None,
             time: None,
+            env_cap: None,
         });
     }
     let path = format!("{RUN_DIR}/{LAST_RUN}");
@@ -334,6 +339,11 @@ fn last_run(sys: &Sys, a: &Args) -> Option<Run> {
         exit: v.get("exit").and_then(Value::as_u64),
         stderr: v.get("stderr").and_then(Value::as_str).map(str::to_string),
         time: v.get("time").and_then(Value::as_str).map(str::to_string),
+        env_cap: v
+            .get("archiver_threads_env")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| (1..=load::archcap::MAX).contains(n)),
     })
 }
 
@@ -359,7 +369,10 @@ pub fn record_load_run(args: &[String], exit: u8, stderr: &str) {
     let cwd = std::env::current_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-    let v = load_run_record(args, exit, stderr, &cwd);
+    // The cap the run took from its environment, if any (an invalid one
+    // ended it with exit 2 before it ran anything).
+    let env_cap = load::archcap::from_env().ok().flatten();
+    let v = load_run_record(args, exit, stderr, &cwd, env_cap);
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         let _ = std::fs::DirBuilder::new()
@@ -379,8 +392,17 @@ pub fn record_load_run(args: &[String], exit: u8, stderr: &str) {
 /// cut could leave a password's start the redaction no longer sees.  An
 /// argument that is a URL is redacted whole first (`repo_redacted`, as
 /// --json's refusal reads it), as an unquoted word's redaction would stop
-/// at a space or a `"` typed in its password.
-fn load_run_record(args: &[String], exit: u8, stderr: &str, cwd: &str) -> Value {
+/// at a space or a `"` typed in its password.  ENV_CAP: the archiver
+/// thread cap `BKO_ARCHIVER_THREADS` named in the run's environment
+/// (load/archcap.rs), as `archiver_threads_env`, so that report-bug's plan
+/// of the run has it whatever report-bug's own environment says.
+fn load_run_record(
+    args: &[String],
+    exit: u8,
+    stderr: &str,
+    cwd: &str,
+    env_cap: Option<u32>,
+) -> Value {
     let red = |s: &str| load::plan::text_repo_redacted(s).into_owned();
     let red_arg = |a: &String| red(&load::plan::repo_redacted(a));
     let err = red(stderr);
@@ -396,6 +418,7 @@ fn load_run_record(args: &[String], exit: u8, stderr: &str, cwd: &str) -> Value 
         )
         .set("exit", u64::from(exit))
         .set("stderr", err)
+        .set_some("archiver_threads_env", env_cap.map(u64::from))
         .build()
 }
 
@@ -907,6 +930,9 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
                 t += &format!("in: {cwd}\n");
                 run_text.push(cwd.clone());
             }
+            if let Some(n) = r.env_cap {
+                t += &format!("environment: {}={n}\n", load::archcap::ENV);
+            }
             if let Some(e) = r.exit {
                 t += &format!("exit status: {e}\n");
             }
@@ -920,6 +946,11 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
                     // The report's plan and status read as text mode's,
                     // whatever the run was.
                     o.json = false;
+                    // The run's thread cap from its own environment, not
+                    // report-bug's (parse_args reads none).
+                    if !o.archiver_threads_given {
+                        o.archiver_threads = r.env_cap;
+                    }
                     if !o.layout.starts_with('/') {
                         if let Some(cwd) = &r.cwd {
                             o.layout = format!("{}/{}", cwd.trim_end_matches('/'), o.layout);
@@ -1773,6 +1804,46 @@ mod tests {
         assert!(!b.text.contains("==== redaction"));
     }
 
+    /// The archiver thread cap the last run took from its own environment
+    /// (last-load.json's `archiver_threads_env`) is in the report's plan
+    /// of it, report-bug's own environment aside; an `--archiver-threads`
+    /// in its arguments wins.
+    #[test]
+    fn the_runs_env_cap_is_in_its_plan() {
+        let v = load_run_record(&s(&["l.json"]), 1, "", "/root", Some(2));
+        assert_eq!(v.get("archiver_threads_env").and_then(Value::as_u64), Some(2));
+        let v = load_run_record(&s(&["l.json"]), 1, "", "/root", None);
+        assert!(v.get("archiver_threads_env").is_none());
+        for (extra, capped) in [(&[][..], true), (&["--archiver-threads", "0"][..], false)] {
+            let t = Tree::new("report-bug-env-cap");
+            t.debian13();
+            t.file("/proc/self/mountinfo", "")
+                .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+            t.disk("vdb", "253:16", &[], 512)
+                .file("/sys/block/vdb/size", "33554432\n");
+            t.file("/srv/l/layout.json", load::layout::sample::bios_mbr());
+            let mut args = s(&["layout.json", "--map", "vda=vdb", "--repo", "/srv/bko-repo"]);
+            args.extend(s(extra));
+            let last = Obj::new()
+                .set("cwd", "/srv/l")
+                .set("args", Value::Arr(args.into_iter().map(Value::Str).collect()))
+                .set("exit", 1u64)
+                .set("stderr", "")
+                .set("archiver_threads_env", 2u64)
+                .build();
+            t.file(&format!("{RUN_DIR}/{LAST_RUN}"), last.pretty());
+            let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+            let txt = build(&sys, &Args::default(), "2026-12-15T12:00:00Z").text;
+            assert!(txt.contains("environment: BKO_ARCHIVER_THREADS=2\n"), "{txt}");
+            assert!(txt.contains("==== plan for that run"), "{txt}");
+            assert_eq!(
+                txt.contains("GOMAXPROCS=2 RAYON_NUM_THREADS=2"),
+                capped,
+                "{extra:?}:\n{txt}"
+            );
+        }
+    }
+
     /// Free text is scanned as the dump is: a user name, a UUID and a MAC
     /// that are only in load's error output, its log, a --stderr file or
     /// the run's cwd get pseudonyms too (`RustAudit1` H5-01).
@@ -2283,7 +2354,7 @@ mod tests {
         let repo = "rest:https://zelda:s3cret@nas.example.org:8000/zelda";
         let args = s(&["l.json", "--repo", repo, "--commit"]);
         let said = format!("bko-holt load: restore: rustic-bko failed (exit status: 1):\n    error: {repo} said 401\n");
-        let v = load_run_record(&args, 1, &said, "/root");
+        let v = load_run_record(&args, 1, &said, "/root", None);
         let text = v.pretty();
         assert!(!text.contains("s3cret"), "{text}");
         assert_eq!(
@@ -2295,7 +2366,7 @@ mod tests {
         let at = "error: rest:https://ze".len();
         let long = format!("x\nerror: {repo}\n{}", "y".repeat(65536 - (repo.len() + "error: \n".len() - at)));
         assert!(tail_bytes(&long, 65536).starts_with("lda:s3cret@"), "the case is the cut's");
-        let v = load_run_record(&args, 1, &long, "/root");
+        let v = load_run_record(&args, 1, &long, "/root", None);
         let err = v.get("stderr").and_then(Value::as_str).unwrap();
         assert!(!err.contains("s3cret") && err.len() <= 65536, "{}", &err[..80]);
     }
@@ -2315,7 +2386,7 @@ mod tests {
                 load::shell_quote(&repo),
                 repo.strip_prefix("rest:").unwrap()
             );
-            let v = load_run_record(&args, 1, &said, "/root");
+            let v = load_run_record(&args, 1, &said, "/root", None);
             let text = v.pretty();
             assert!(!text.contains("cret"), "{pw:?}: {text}");
             assert_eq!(v.arr_at(&["args"])[2].as_str(), Some("rest:https://zelda:REDACTED@nas/r"));

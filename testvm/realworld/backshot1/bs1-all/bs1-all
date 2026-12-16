@@ -33,7 +33,8 @@ backshot1 to run), BS1ALL_SSH (the ssh of the REST free-space probe and of the
 bootstrap inputs' lookup), BS1ALL_HOSTS (hosts.json), BS1ALL_CONF_DIR (where
 LANE.conf is), BS1ALL_POLL (seconds between looks at a continue file, 10),
 BS1ALL_TYPED_GRACE (seconds after a typed boot's reboot before
-NEED-PASSPHRASE, 90), BS1ALL_REST_STORE (the REST store's directory: df'd
+NEED-PASSPHRASE, 90), BS1ALL_KEXEC_GRACE (the same from the start of an
+installer booted by kexec, 360), BS1ALL_REST_STORE (the REST store's directory: df'd
 here when it exists, as on Bigfoot, else through Chopin;
 /media/DantePool/backotter-backshots), BS1ALL_PLATFORM (sys.platform's
 stand-in for the keep-awake), BS1ALL_CAFFEINATED (set: awake already),
@@ -77,7 +78,8 @@ RUN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 PLACEHOLDER = re.compile(r"\{([A-Z]+)(?::([^}]*))?\}")
 # Steps that change something: a row interrupted in one is parked by resume.
-# The read-only ones run again.
+# The read-only ones run again (wait-install among them: it only waits and
+# reads the installer's RESULT).
 MUTATING = {"bootstrap", "phase1", "to-stick", "phase2", "reboot", "restart", "adopt", "stage",
             "drive-label", "put-run", "cycle", "save-run"}
 KV = re.compile(r"^([A-Z][A-Z0-9_]*)=(.*)$")
@@ -89,6 +91,7 @@ REST_MIN_KIB = 200 * 1024 * 1024
 REST_STORE = "/media/DantePool/backotter-backshots"
 REST_PROBE = ["m@chopin.local", "ssh", "-o", "BatchMode=yes", "m@bigfoot.local", "df", "-Pk", REST_STORE]
 WAIT_TYPED = "5400"
+KEXEC_CALL = "LINUX_REBOOT_CMD_KEXEC"       # in a script that boots its installer by kexec
 NO_SYSTEM = "{lane} shows no system: boot its stick: F12, on g3 Esc at 'leaving the stick'"
 
 
@@ -450,6 +453,18 @@ def validate_bootstrap(b, where, waiting):
                 errs.append(f"{where}: bootstrap.with: no {p} in the repo")
     if not isinstance(b.get("ok"), str) or (not b.get("ok") and not waiting):
         errs.append(f"{where}: bootstrap.ok isn't the last line a good run prints")
+    if "kexec_result" in b:
+        kr = b["kexec_result"]
+        if not isinstance(kr, str) or not kr:
+            errs.append(f"{where}: bootstrap.kexec_result isn't the RESULT line of a good install")
+        elif kr == b.get("ok"):
+            errs.append(f"{where}: bootstrap.ok is kexec_result: ok is the script's last line before the kexec, "
+                        f"kexec_result what the installer writes in RESULT after it")
+    if not waiting and isinstance(b.get("script"), str) and (REALWORLD / b["script"]).is_file():
+        # Without kexec_result the row would erase the disk, and then wait for a stick that is gone.
+        if (KEXEC_CALL in (REALWORLD / b["script"]).read_text(errors="replace")) != ("kexec_result" in b):
+            errs.append(f"{where}: bootstrap.kexec_result goes with a script that boots its installer by kexec "
+                        f"({KEXEC_CALL}), and with no other: {b['script']}")
     lm = b.get("limit_min", 120)
     if not isinstance(lm, int) or isinstance(lm, bool) or lm <= 0:
         errs.append(f"{where}: bootstrap.limit_min isn't a positive integer")
@@ -605,6 +620,7 @@ class Lane:
         self.seq = 0
         self.memo = {}
         self.replay_until = None
+        self.maybe_installing = None
         self.dry_state = new_state([])
         self.dry_state["where"] = "host"
 
@@ -677,8 +693,12 @@ class Lane:
         if self.stop_asked():
             raise Stopped(f"stop asked, before {jstep}")
 
-    def do(self, step, args=(), label=None, conf=None, env=None, typed=None, internal=None):
-        """Run `backshot1 --on CONF STEP ARGS` (or a driver check: internal)."""
+    def do(self, step, args=(), label=None, conf=None, env=None, typed=None, internal=None,
+           grace=None):
+        """Run `backshot1 --on CONF STEP ARGS` (or a driver check: internal).
+
+        typed: the NEED-PASSPHRASE line of a typed boot, due when the step still runs after grace
+        seconds (BS1ALL_TYPED_GRACE's by default)."""
         seq = self.seq
         self.seq += 1
         js = self.jstep(step, label)
@@ -688,7 +708,7 @@ class Lane:
         conf = conf or self.conf
         cmd = [self.bs1, "--on", conf, step, *args]
         if self.dry:
-            return self.dry_do(step, args, js, conf, typed, internal)
+            return self.dry_do(step, args, js, conf, typed, internal, env, grace)
         self.boundary(seq, js)
         log = self.logpath(step)
         self.set_current(step=js, cmd=step, seq=seq, running=True, since=now(), log=str(log))
@@ -700,7 +720,7 @@ class Lane:
             text = log.read_text(errors="replace")
             _, xc, failed_at, last = parse_out(text)
         else:
-            rc = self.exec(cmd, log, env or {}, typed, js)
+            rc = self.exec(cmd, log, env or {}, typed, js, grace)
             text = log.read_text(errors="replace")
             kv, xc, failed_at, last = parse_out(text)
         res = {"rc": rc, "kv": kv, "xc": xc, "failed_at": failed_at, "log": str(log), "step": js,
@@ -710,7 +730,8 @@ class Lane:
             self.journal(js, "OK", "rest-free unknown")
         elif rc == 0:
             keep = {k: v for k, v in kv.items() if k in ("WHERE", "HOST", "RESCUE", "RUN", "ENTRIES", "UNLOCK",
-                                                       "LABEL", "MODE", "FREE_MIB", "KEY", "HOLD", "AVAIL_KIB")}
+                                                       "LABEL", "MODE", "FREE_MIB", "KEY", "HOLD", "AVAIL_KIB",
+                                                       "KEXEC", "RESULT")}
             if xc:
                 keep["XCHECK"] = ",".join(f"{i}:{s}" for i, s, _ in xc)
             self.journal(js, "OK", " ".join(f"{k}={v}" for k, v in keep.items()) or "-")
@@ -718,7 +739,7 @@ class Lane:
             self.journal(js, "FAIL", f"exit {rc}; log {log}; {last[-300:]}")
         return res
 
-    def exec(self, cmd, log, env_extra, typed, js):
+    def exec(self, cmd, log, env_extra, typed, js, grace=None):
         env = os.environ.copy()
         env["BS1_STATE"] = str(self.dir / "bs1-state")
         env["BS1_RESTORE_LIMIT"] = "90"
@@ -734,19 +755,19 @@ class Lane:
                 return 127
             if typed:
                 try:
-                    p.wait(timeout=env_num("BS1ALL_TYPED_GRACE", 90))
+                    p.wait(timeout=env_num("BS1ALL_TYPED_GRACE", 90) if grace is None else grace)
                 except subprocess.TimeoutExpired:
                     self.journal(js, "NEED-PASSPHRASE", typed)
             return p.wait()
 
-    def dry_do(self, step, args, js, conf, typed, internal):
+    def dry_do(self, step, args, js, conf, typed, internal, env=None, grace=None):
         if internal is not None:
             self.say(f"    {js}: (driver) {internal.__doc__ or step}")
         else:
             line = dry_join(["backshot1", "--on", conf, step, *args])
             if typed:
-                env = "BS1_WAIT_HOST=5400 "
-                line = f"{env}{line}   # typed boot: NEED-PASSPHRASE after 90 s"
+                line = "".join(f"{k}={v} " for k, v in (env or {}).items()) + \
+                    f"{line}   # typed boot: NEED-PASSPHRASE after {90 if grace is None else grace:g} s"
             self.say(f"    {js}: {line}")
         kv = {"where": {"WHERE": "host"}, "drive-info": {"KEY": "present", "FREE_MIB": "999999"},
               "entries": {"ENTRIES": "0"}, "phase1": {"RUN": "<RUN of phase1>"},
@@ -800,9 +821,15 @@ class Lane:
             st = self.st()
             cur = st.get("current")
             if cur and cur.get("running") and cur.get("cmd") in MUTATING:
-                self.park_now(cur["row"], cur["step"], cur.get("log", "-"), f"interrupted at {cur['step']}")
+                why = f"interrupted at {cur['step']}"
+                if cur.get("cmd") == "bootstrap" and self.kexec_row(cur["row"]):
+                    self.maybe_installing = cur["row"]
+                    why += (f"; its installer may be running: leave {self.name} alone until it restarts by itself, then "
+                            f"`backshot1 wait-install {cur['row']} ...` with the lane's BS1_STATE says how it ended")
+                self.park_now(cur["row"], cur["step"], cur.get("log", "-"), why)
                 cur = None
-            self.lane_start(resume_row=bool(cur))
+            self.lane_start(resume_row=bool(cur), installing=bool(cur) and self.kexec_row(cur["row"])
+                            and cur.get("cmd") in ("bootstrap", "wait-install"))
             while True:
                 if self.stop_asked():
                     raise Stopped("stop asked")
@@ -864,10 +891,15 @@ class Lane:
             r = self.do("where", label=label)
             w = r["kv"].get("WHERE", "none") if r["rc"] == 0 else "none"
             if w in ("host", "rescue"):
+                self.maybe_installing = None
                 self.update(lambda s: s.__setitem__("where", w))
                 return w
             self.update(lambda s: s.__setitem__("where", "none"))
-            self.ask(label, NO_SYSTEM.format(lane=self.name))
+            q = NO_SYSTEM.format(lane=self.name)
+            if self.maybe_installing:
+                q = (f"{self.name} shows no system, and {self.maybe_installing}'s installer may still be running there: "
+                     f"let it end (it restarts by itself), then boot the stick: on g3 Esc at 'leaving the stick', else F12")
+            self.ask(label, q)
 
     def lane_step(self, step, args=(), label="lane.start", conf=None):
         """A lane-level step; its failure is WAIT-USER (go: on, retry, park: end the lane)."""
@@ -891,12 +923,16 @@ class Lane:
             self.journal(label, "OK", f"tools {sums}")
         return r
 
-    def lane_start(self, resume_row):
+    def lane_start(self, resume_row, installing=False):
         self.row = None
         self.half = None
         self.journal("lane.start", "START", f"{self.conf_name} {self.serial}" + (" (resume)" if resume_row else ""), row="-")
         if self.dry:
             self.say(f"  lane.start:")
+        if installing:
+            # No system answers while the installer runs, and where_loop would send the user to boot the stick,
+            # which cuts the installer off: wait-install looks by itself.
+            return
         w = self.where_loop("lane.start")
         if resume_row:
             return
@@ -1097,6 +1133,23 @@ class Lane:
         if typed:
             return self.must("wait-host", env={"BS1_WAIT_HOST": WAIT_TYPED}, typed=self.typed_note(row))
         return self.must("wait-host")
+
+    def kexec_row(self, rid):
+        return any(r["id"] == rid and (r.get("bootstrap") or {}).get("kexec_result") for r in self.rows()["rows"])
+
+    def wait_install(self, row):
+        """The installer the script booted by kexec, then the installed system's first boot."""
+        b = row["bootstrap"]
+        typed = bool(row.get("first_boot_typed"))
+        limit = b.get("limit_min", 120) + (int(WAIT_TYPED) // 60 if typed else 10)
+        args = [row["id"], "--result", b["kexec_result"], "--limit", str(limit)]
+        if not typed:
+            return self.must("wait-install", args)
+        # Nothing here sees when the installer ends and the prompt comes: say so.
+        note = (f"not yet, maybe: {self.name}'s installer runs first (about 6 to 20 min, its screen may stand still; "
+                f"leave it alone) and restarts the machine by itself. When the screen then asks for the disk "
+                f"passphrase: {self.typed_note(row)}")
+        return self.must("wait-install", args, typed=note, grace=env_num("BS1ALL_KEXEC_GRACE", 360))
 
     def restart(self, row, typed):
         if typed:
@@ -1334,10 +1387,15 @@ class Lane:
             args += ["--with", w]
         for s in srcs:
             args += ["--input", s]
-        args += ["--ok", b["ok"], "--limit", str(b.get("limit_min", 120)), "--", *b.get("args", [])]
+        kexec = bool(b.get("kexec_result"))
+        args += ["--ok", b["ok"], *(["--kexec"] if kexec else []), "--limit", str(b.get("limit_min", 120)), "--",
+                 *b.get("args", [])]
         self.must("bootstrap", args)
-        self.must("reboot")
-        self.wait_host(row, bool(row.get("first_boot_typed")))
+        if kexec:       # the installer restarts the machine itself
+            self.wait_install(row)
+        else:
+            self.must("reboot")
+            self.wait_host(row, bool(row.get("first_boot_typed")))
         self.stage("host", label="I.stage")
         self.must("adopt")
         self.restart(row, typed=row["unlock"] == "attended")

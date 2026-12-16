@@ -35,8 +35,11 @@ fn run_in(args: &[&str], env: &[(&str, &str)], stdin: Option<&str>) -> (Output, 
         "{args:?}: give --sysroot"
     );
     let mut c = Command::new(exe());
+    // Nor the archiver thread cap (load/archcap.rs) a shell may export,
+    // which changes the plans and their plan_sha256.
     c.args(args)
         .env_remove("BKO_HOLT_NO_COMMIT")
+        .env_remove("BKO_ARCHIVER_THREADS")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (k, v) in env {

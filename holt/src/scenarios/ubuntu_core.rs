@@ -620,6 +620,7 @@ fn snapcore_guest() {
     }
     assert!(!m.contains("/mnt/bko-target\n"), "{m}");
     let bt = text(Stage::Boot);
+    crate::load::commands::assert_atimes_by_bash(&bt);
     // The atimes of the tree under run/mnt are listed, and put back.
     for st in [Stage::Restore, Stage::Boot] {
         let x = text(st);
@@ -654,7 +655,7 @@ fn snapcore_guest() {
     let log = pos(
         " log-copy /mnt/bko-target/run/mnt/data/system-data /mnt/bko-target/run/mnt/data/system-data/var/log/bko-holt\n",
     );
-    let back = pos("atimes.after");
+    let back = pos("atimes-back");
     assert!(check < areas && areas < log && log < back, "{bt}");
     // --new-machine is for FDE; --new-uuids isn't restored.
     assert!(

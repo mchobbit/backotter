@@ -173,6 +173,24 @@ class NoSleep(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.t, True)
         self.sd = self.t / "etc/systemd/sleep.conf.d/90-backshot1.conf"
         self.el = self.t / "etc/elogind/sleep.conf.d/90-backshot1.conf"
+        # Only these tools: a real restorecon on the test host mustn't show.
+        self.bin = self.t / "bin"
+        self.bin.mkdir()
+        for tool in ("cat", "head", "ls", "mkdir", "rm", "rmdir"):
+            os.symlink(shutil.which(tool), self.bin / tool)
+
+    def restorecon(self, rc=0, say=""):
+        """A fake restorecon: records its argv, one call a line, says SAY
+        and exits RC."""
+        exe(self.bin / "restorecon", f"""#!/bin/sh
+echo "$*" >>"{self.t}/restorecon"
+{say}
+exit {rc}
+""")
+
+    def relabelled(self):
+        f = self.t / "restorecon"
+        return f.read_text().splitlines() if f.exists() else []
 
     def adopt(self, call, init="systemd"):
         lib = functions(BS1 / "bs1-adopt", "no_sleep", "sleep_on")
@@ -182,7 +200,8 @@ class NoSleep(unittest.TestCase):
         real = drop.split("=", 1)[1].strip('"').split()
         self.assertEqual(real, ["/etc/systemd/sleep.conf.d/90-backshot1.conf", "/etc/elogind/sleep.conf.d/90-backshot1.conf"])
         script = f'set -euo pipefail\n{head}\nSLEEP_DROPINS="{self.sd} {self.el}"\ninit={init}\n{lib}\n{call}\n'
-        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30)
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30,
+                           env={"PATH": str(self.bin), "LC_ALL": "C"})
         return r
 
     def sleep_section(self, f):
@@ -219,6 +238,77 @@ class NoSleep(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("no logind", r.stdout)
         self.assertFalse((self.t / "etc").exists())
+
+    def test_restorecon_labels_the_new_drop_in_and_its_dir(self):
+        self.restorecon(say='echo "Relabeled $3 from etc_t to systemd_conf_t"')
+        r = self.adopt("no_sleep; echo rc $?")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"wrote {self.sd}", r.stdout)
+        self.assertIn("rc 0", r.stdout)
+        # Its own -v output, as it is: what it changed.
+        self.assertIn("Relabeled", r.stdout)
+        self.assertEqual(self.relabelled(), [f"-v -- {self.sd.parent} {self.sd}"])
+
+    def test_restorecon_when_unchanged_too(self):
+        # A machine adopted before restorecon followed the write.
+        self.adopt("no_sleep")
+        self.restorecon()
+        r = self.adopt("no_sleep")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"unchanged: {self.sd}", r.stdout)
+        self.assertEqual(self.relabelled(), [f"-v -- {self.sd.parent} {self.sd}"])
+        self.assertEqual(r.stderr, "")
+
+    def test_restorecon_leaves_a_shared_dir_alone(self):
+        # sleep.conf.d with a drop-in not ours: only BackShot1's file.
+        self.sd.parent.mkdir(parents=True)
+        (self.sd.parent / "50-site.conf").write_text("[Sleep]\n")
+        self.restorecon()
+        r = self.adopt("no_sleep")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.relabelled(), [f"-v -- {self.sd}"])
+
+    def test_restorecon_elogind(self):
+        (self.t / "etc/elogind").mkdir(parents=True)
+        self.restorecon()
+        r = self.adopt("no_sleep", init="openrc")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.relabelled(), [f"-v -- {self.el.parent} {self.el}"])
+
+    def test_restorecon_failure_is_a_note(self):
+        self.restorecon(rc=1, say='echo "restorecon: no policy" >&2')
+        r = self.adopt("no_sleep; echo rc $?; echo after")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"wrote {self.sd}", r.stdout)
+        self.assertIn("rc 0", r.stdout)
+        self.assertIn("after", r.stdout)
+        self.assertIn("restorecon failed", r.stderr)
+        self.assertNotIn("couldn't write", r.stderr)
+        self.assertEqual(self.sleep_section(self.sd)["AllowSuspend"], "no")
+
+    def test_no_restorecon_is_quiet(self):
+        r = self.adopt("no_sleep; echo rc $?")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("rc 0", r.stdout)
+        self.assertEqual(r.stderr, "")
+        self.assertEqual(r.stdout.splitlines(), [f"wrote {self.sd}", "rc 0"])
+
+    def test_no_restorecon_without_a_drop_in(self):
+        self.restorecon()
+        for init in ("bsd", "runit"):
+            r = self.adopt("no_sleep", init=init)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.relabelled(), [])
+
+    def test_no_restorecon_when_the_write_fails(self):
+        self.restorecon()
+        # /etc/systemd a file: mkdir -p fails.
+        (self.t / "etc").mkdir()
+        (self.t / "etc/systemd").write_text("")
+        r = self.adopt("no_sleep; echo rc $?")
+        self.assertIn("rc 0", r.stdout)
+        self.assertIn("couldn't write", r.stderr)
+        self.assertEqual(self.relabelled(), [])
 
     def test_sleep_on_removes_it(self):
         self.adopt("no_sleep")

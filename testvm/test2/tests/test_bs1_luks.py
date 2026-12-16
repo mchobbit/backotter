@@ -3920,10 +3920,11 @@ PE_SRC = "import struct\n" + inspect.getsource(pe)
 
 @unittest.skipUnless(BASH, "needs bash 4 or newer")
 class AdoptBsd(Tmp):
-    """luks_adopt on FreeBSD (freebsd-bs1.md, D7): a guard.  GELIBOOT or a
-    passphrase provider is attended, key files alone own, with a record; ZFS
-    encryption alone, attended with none; the drive's key must open what
-    asks; nothing else changes, and --luks-off takes the record away."""
+    """luks_adopt on FreeBSD (freebsd-bs1.md, D7): GELIBOOT or a passphrase
+    provider rc.d/geli attaches is attended, key files alone own, with a
+    record; the boot pool's (geli -b, no GELIBOOT) family F, with local.lua;
+    ZFS encryption alone, attended with none; the drive's key must open what
+    asks; and --luks-off takes it all away."""
 
     def setUp(self):
         super().setUp()
@@ -3944,6 +3945,9 @@ class AdoptBsd(Tmp):
             geli_key_test() {{ echo "key-test $*" >>"{t}/key-tests"; {"true" if key_ok else "echo \"the drive's key doesn't open the GELI provider nda0p3\"; false"}; }}
             lk_luks_volumes() {{ echo "Linux path taken" >&2; exit 9; }}
             lk_remake() {{ echo "remade $1" >>"{t}/remakes"; }}
+            GELI_REC="{t}/etc/backshot1/geli-unlock" LK_BSD_LUA="{t}/boot/lua/local.lua"
+            lk_bsd_plain_boot() {{ true; }}
+            geli_keyfiles() {{ [ "$1" != nda0p4 ] || echo /boot/encryption.key; }}
             """) + f"\n{what}\n"
         r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, env=self.env())
         self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
@@ -3977,10 +3981,28 @@ class AdoptBsd(Tmp):
         self.assertFalse((self.t / "etc/backshot1").exists())
         self.assertFalse((self.t / "remakes").exists(), "nothing to remake on FreeBSD")
 
-    def test_bootpool_layout_waits_for_family_f(self):
+    def test_a_provider_rc_attaches_is_attended(self):
         out = self.adopt(providers="nda0p2 0 289000\nnda0p4 128 289000\n")
-        self.assertIn("A: the loader asks for the passphrase of the GELIBOOT provider nda0p4; nda0p2 asks for a passphrase at boot, "
-                      "and unlocking it from the drive (family F) isn't built yet (freebsd-bs1.md F11)", out)
+        self.assertIn("A: the loader asks for the passphrase of the GELIBOOT provider nda0p4; nda0p2 isn't attached by the kernel "
+                      "at boot (no geli -b): rc.d/geli asks, which the loader's key doesn't answer; nothing else changes", out)
+
+    def test_bootpool_layout_is_family_f_and_off_removes_it(self):
+        (self.t / "boot/lua").mkdir(parents=True)
+        out = self.adopt(providers="nda0p4 2 289000\n")
+        self.assertIn("F: the loader's local.lua reads the passphrase of nda0p4 from the lane drive (BS1BSD)", out)
+        self.assertIn("family=F\n", self.rec())
+        self.assertIn("volumes='nda0p4'\n", self.rec())
+        self.assertIn("keyfiles='/boot/encryption.key'", (self.t / "etc/backshot1/geli-unlock").read_text())
+        mark = (self.here / "keys/loader-mark").read_text().strip()
+        self.assertIn(f'local mark = "{mark}"', (self.t / "boot/lua/local.lua").read_text())
+        self.assertNotIn("wrote", self.adopt(providers="nda0p4 2 289000\n"))
+        out = self.adopt(what="luks_off")
+        self.assertIn("removed", out)
+        self.assertFalse((self.t / "boot/lua/local.lua").exists())
+        self.assertFalse((self.t / "etc/backshot1").exists())
+        self.assertFalse((self.t / "remakes").exists(), "nothing to remake on FreeBSD")
+        # The drive's mark stays: the next adopt reads it again.
+        self.assertEqual((self.here / "keys/loader-mark").read_text().strip(), mark)
 
     def test_key_files_alone_are_own(self):
         out = self.adopt(providers="nda0p3 0 -1\n")

@@ -51,7 +51,7 @@ stick's RAM, or typed on the serial console (Q21-Q26).
       copy-off command it prints, run as printed, copies the repository onto
       another disk, where it checks clean (--read-data); nothing written to the
       stick; --wipe-old-backups passes
-  Q21 the GRUB entry Advanced > "Back up this PC (serial console ttyS0)": the
+  Q21 the GRUB entry Other Options > "Back up this PC (serial console ttyS0)": the
       console starts bko-stick-backup at boot; a first run, the password typed
       twice and YES over the serial console, PASS, and Enter powers the VM off;
       Q1's checks, exactly one run (one log dir) though tty1 ran the console
@@ -81,7 +81,7 @@ copy of the image (r-stick0) and a first run's backup of the plain guest on it
       stick holds no backups"); and with restorable.json and README.txt's checked
       snapshot deleted (an older stick), where a --dry-run says the newest
       backup's check can't be confirmed
-  Q25 the GRUB entry Advanced > "Restore this PC (serial console ttyS0)" (bko.restore) onto a
+  Q25 the GRUB entry Other Options > "Restore this PC (serial console ttyS0)" (bko.restore) onto a
       blank disk of the guest's serial: started at boot, the backup named, the
       password and ERASE typed on the serial console, PASS; D8's compare and
       Q4's (bko-stick-restore stopped by SIGSTOP at its D8 step, the tree
@@ -187,7 +187,7 @@ In Q21-Q26 the entry is picked by docs/design/stick-backup-boot.md's hook:
 'set bko_entry="PATH"' and "export bko_entry" at the top of the stick copy's EFI
 partition boot/grub/grub.cfg (partition 2, through qemu-img convert, mtools and
 qemu-io), PATH the entry's id path in the menu's submenus (docs/design/boot-menu.md:
-advanced>bko-backup-serial, advanced>more>bko-rescue-serial), in a base of the case's own under its boot's overlay, so that the
+other>bko-backup-serial, other>bko-rescue-serial), in a base of the case's own under its boot's overlay, so that the
 overlay still shows what the boot wrote.  What the person types goes in over
 the serial console (QEMU's -serial stdio), the password too: it is never
 written to any disk, the stick's included, nor to the logs.
@@ -287,9 +287,9 @@ DONE = "Done: the backup is checked.  You can shut down and remove the stick."
 MENU = r"Choose \[1-([56])\]: "
 ITEM6 = re.compile(r"6\) Restore this PC\b")
 # The GRUB entries the cases boot, by their id paths (docs/design/boot-menu.md, "Entry ids").
-ENTRY_BACKUP_SERIAL = "advanced>bko-backup-serial"
-ENTRY_RESTORE_SERIAL = "advanced>bko-restore-serial"
-ENTRY_RESCUE_SERIAL = "advanced>more>bko-rescue-serial"
+ENTRY_BACKUP_SERIAL = "other>bko-backup-serial"
+ENTRY_RESTORE_SERIAL = "other>bko-restore-serial"
+ENTRY_RESCUE_SERIAL = "other>bko-rescue-serial"
 # bko-stick-restore --any-disk's (item 6, bko.restore) screens: no backup anywhere, and its list.
 NO_BACKUPS = "No backups found on this stick or any other disk."
 CHOOSER = r"Choose 1-\d+(?: \[\d+\])?: "
@@ -720,7 +720,7 @@ def put_holt(raw: str, holt: str) -> None:
 
 def set_entry(a: argparse.Namespace, disk: str, entry: str | None) -> None:
     """Picks DISK's GRUB entry by its id path (docs/design/stick-backup-boot.md and boot-menu.md:
-    advanced>bko-backup-serial): 'set bko_entry="ENTRY"' and "export bko_entry" at the top of its EFI partition's
+    other>bko-backup-serial): 'set bko_entry="ENTRY"' and "export bko_entry" at the top of its EFI partition's
     boot/grub/grub.cfg (partition 2), which then sources the menu, whose hook makes ENTRY
     the default with a 1 s timeout.  UEFI only.  None: no bko_entry, the menu's own
     default.  DISK is a qcow2 (an overlay of the stick); partition 2 is where stick.raw
@@ -1952,8 +1952,10 @@ ERASE_PROMPT = r"Type ERASE to go on: "
 IGNORED = "From here on Ctrl-C and hangups are ignored: a half-restored disk won't boot."
 NOTHING = "Nothing was changed: the disks are as they were."
 COMPARED = r"compared (\d+) entries: (\d+) unexpected differences, (\d+) expected"
-# GRUB's top level (docs/design/boot-menu.md): the restore and backup run from RAM, then the submenu.
-GRUB_TOP = ("Restore this PC", "Back up this PC", "Advanced...")
+# GRUB's top level (docs/design/boot-menu.md, LR3, "Automatic low-RAM mode"): the restore and
+# backup run from RAM, then the submenu "Other Options..." (GRUB draws only the top level before
+# the default's path enters the submenu with timeout 0).
+GRUB_TOP = ("Restore this PC", "Back up this PC", "Other Options...")
 # The restore runs of this boot: their log folders, by their UTC stamps.
 RUNS = "ls /run/backotter/stick-restore 2>/dev/null | grep -cE '^[0-9]{8}-[0-9]{6}$'"
 # The newest run's RESULT file.
@@ -2199,7 +2201,7 @@ echo "let go"
 
 
 def q25(a: argparse.Namespace, res: Results) -> None:
-    """The GRUB entry Advanced > "Restore this PC (serial console ttyS0)" (bko.restore, any disk:
+    """The GRUB entry Other Options > "Restore this PC (serial console ttyS0)" (bko.restore, any disk:
     docs/design/boot-menu.md): the restore starts at boot, its list of the backups found
     answered with Enter (this stick's, first), typed over the serial console, onto a blank
     disk with the guest's serial; PASS; Enter reboots; the restored guest boots."""

@@ -174,6 +174,18 @@ class GuixSources(unittest.TestCase):
             os.environ.pop("BS2_PLANNER", None)
             self.assertNotIn("BS2_PLANNER", B.reuse_env())
 
+    def test_ssd_floor_passed_on(self):
+        """SSD_FLOOR_GIB (bs2's ssd_floor()) reaches the hosts' commands as BS2_PLANNER does, so the
+        cmp-run.sh that admits a case's --reserve-ssd (bs2-host queue's, lane's) keeps the plan's floor."""
+        with mock.patch.dict(os.environ, {"SSD_FLOOR_GIB": "15"}), \
+             mock.patch.object(B.HOSTS_TABLE, "job_slice", lambda h: None):
+            self.assertIn("SSD_FLOOR_GIB=15 ", B.reuse_env())
+            self.assertIn(f"SSD_FLOOR_GIB=15 {B.HOST_BS2} lane /x.case -- ./cmp-run.sh", B.reserve_tier1("/x.case"))
+            self.assertIn("SSD_FLOOR_GIB=15 ", B.root(f"{B.HOST_BS2} tier0-cases x.case --run r"))
+        with mock.patch.dict(os.environ, {}):
+            os.environ.pop("SSD_FLOOR_GIB", None)
+            self.assertNotIn("SSD_FLOOR_GIB", B.reuse_env())
+
     def test_tree_name(self):
         self.assertEqual(B.WT, os.environ.get("BS2_WT") or "bs2-wt")
         self.assertTrue(B.HOST_BS2.startswith(f"~/backotter-work/{B.WT}/"))

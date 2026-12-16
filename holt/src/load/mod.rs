@@ -64,6 +64,7 @@ pub mod truenas;
 pub mod ugrd;
 pub mod umounttree;
 pub mod unflag;
+pub(crate) mod unlisted;
 pub(crate) mod unrecognised;
 pub mod writetable;
 pub mod zfs_be;

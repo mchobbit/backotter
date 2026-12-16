@@ -336,7 +336,8 @@ EOF
 # only from the stick PIN_CFG pinned (bko_pin): never a CD, never another
 # stick's menu.  The -f test keeps a missing file's error off the screen.
 # regexp and loadenv are in Ubuntu's signed GRUB; BIOS GRUB loads loadenv and
-# fat from the ISO's i386-pc.
+# fat from the ISO's i386-pc.  A default taken also takes GRUB's keys off the
+# serial line (@SERIAL_KEYS@, SERIAL_KEYS below), amd64 only.
 IFS= read -r -d '' BOOT_ENV_CFG <<'EOF' || true
 # A per-stick boot default (docs/design/boot-menu.md): only a harmless id.
 set bko_default=
@@ -362,6 +363,7 @@ if regexp '^other>(bko-rescue|bko-rescue-nomodeset|bko-rescue-serial|bko-rescue-
     else
         set timeout=@TIMEOUT@
     fi
+@SERIAL_KEYS@
 fi
 
 EOF
@@ -381,6 +383,21 @@ if serial --unit=0 --speed=115200; then terminal_input console serial; terminal_
 
 EOF
 fi
+# SERIAL_KEYS, in BOOT_ENV_CFG's branch that takes boot.env's default: GRUB
+# then reads keys from the console alone; its menu and countdown stay on the
+# serial line.  A stick given a default must boot by itself, and in GRUB's
+# menu any key stops the countdown: on the A100 (2026-12-16) `serial` found
+# a UART with nothing on it, a stray byte read there stopped the countdown,
+# and the menu waited for Enter.  The machine's own keyboard still stops
+# it.  A stick without boot.env keeps serial keys.  A firmware that reads
+# the port itself (OVMF, a BMC's console redirection) still hands its keys to
+# GRUB's console: boot-test.py checks this under BIOS.  Only with SERIAL_CFG:
+# on arm64 the menu stays as it was.
+SERIAL_KEYS=
+if [[ -n $SERIAL_CFG ]]; then
+    SERIAL_KEYS=$'    # A default from boot.env boots by itself: no keys from a serial line nobody may be on.\n    terminal_input console\n'
+fi
+BOOT_ENV_CFG=${BOOT_ENV_CFG//$'@SERIAL_KEYS@\n'/$SERIAL_KEYS}
 
 # The default as a fixed field: `set default="ID"` padded with spaces after
 # the closing quote to DEFAULT_FIELD bytes, so that boot-test.py can write

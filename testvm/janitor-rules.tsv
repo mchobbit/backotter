@@ -5,9 +5,11 @@
 # kind: record (a run's evidence), cache (rebuildable), leftover (finished work), parked
 #   (paused work), infra (needed, never cleaned: action keep).
 # keep: comma-separated, the unit stays while ANY holds: days=N (changed in the last N days),
-#   hours=N, newest=N (the N most recently changed of this rule's units), fails (a
-#   BackShot2 case whose newest row in its run is not PASS, until a later PASS of the case or
-#   `janitor release`); "-" for none.  Always, whatever the rule: protected paths (the
+#   faildays=N (changed in the last N days and not a passed run's record: a BackShot2 case
+#   whose verdict is not PASS, a HoltTest1 run dir with a guest whose report.txt doesn't end
+#   RESULT: PASS), hours=N, newest=N (the N most recently changed of this rule's units), fails
+#   (a BackShot2 case whose newest row in its run is not PASS, until a later PASS of the case
+#   or `janitor release`); "-" for none.  Always, whatever the rule: protected paths (the
 #   script's PROTECTED), mounts inside, open files, processes naming it, the hold list and
 #   .janitor-hold, anything changed in the last 6 h.
 # action: archive-then-delete (to Bigfoot DEST, the local copy deleted once Bigfoot's copy is
@@ -61,11 +63,11 @@
 {HOME}/backotter-work/test2	infra	-	keep	-
 {HOME}/backotter-work/tmp	infra	-	keep	-
 
-# ---- records: a run's evidence, archived after 7 days, a BackShot2 case kept while it FAILs
-/bkoscratch/backshot2/*-t[0-9]/*	record	days=7,fails	archive-then-delete	results	*	a case's kept dir (disks, logs)
+# ---- records: a run's evidence, archived after 7 days (2 for a passed run's), a BackShot2 case kept while it FAILs
+/bkoscratch/backshot2/*-t[0-9]/*	record	days=2,faildays=7,fails	archive-then-delete	results	*	a case's kept dir (disks, logs); PASS 2 days, FIXED or FAIL 7, a FAIL then on as triage
 /bkoscratch/holttest1d/*-bin	leftover	days=7	archive-then-delete	attic	*	a run's own bko-holt build
 /bkoscratch/holttest1d/build-holt-*	leftover	days=7	archive-then-delete	attic
-/bkoscratch/holttest1d/*	record	days=7	archive-then-delete	results	*	t2h-* and hand runs
+/bkoscratch/holttest1d/*	record	days=2,faildays=7	archive-then-delete	results	*	t2h-* and hand runs: 2 days when every guest dir's report.txt (earlier attempts' GUEST.N too) ends RESULT: PASS, else 7
 /bkoscratch/test2/failed/*	record	days=14	archive-then-delete	results
 /bkoscratch/test2/guest-dumps/*	record	days=7	archive-then-delete	results
 /bkoscratch/test2/diag/*	record	days=7	archive-then-delete	results
@@ -92,7 +94,7 @@
 /mnt/bko-ram/obarun-wt-run*	record	-	report	-	*	obarun-bootstrap-qemu.sh's WORK_DIRs, one a rehearsal (clementi; docs/design/obarun.md); listed only: /mnt/bko-ram is protected (a PASS deletes the bulk; runs' logs and DISK_DIR's NVMe image are kept in /bkoscratch/obarun-wt, which /bkoscratch/*-wt covers)
 
 # ---- rebuildable caches: deleted
-/bkoscratch/holt-warm/*	cache	days=14	delete	-	*	testvm/holt-warm rebuilds a tag cold
+/bkoscratch/holt-warm/*	cache	days=3	delete	-	*	testvm/holt-warm rebuilds a tag cold; a test touches TAG/.last-used and writes target/, so idle = nothing in TAG changed; /bkoscratch/holt-warm itself (a bind mount on chopin) stays
 /bkoscratch/restmem/*	cache	days=3	delete	-	*	testvm/restmem/restmem.sh's WORK and capped restores' targets on the SSD: guest repositories its repo step rebuilds, fetch's read-only copies of a BackShot1 run's REST repository (disk.img), inimage.sh's run disks (`restmem.sh clean WORK` deletes them)
 {HOME}/backotter-work/rg-*/images	cache	days=3	delete	-	*	RescueGrind1's grind images (testvm/rescuegrind/rg; never images/P)
 /bkoscratch/rg-*/t2/img-pin	cache	days=3	delete	-	*	the isolated t2 world's pins of grind images (hard links)
@@ -109,6 +111,7 @@
 /bkoscratch/pearos2611-build	parked	days=30	archive-then-delete	attic	chopin	pearos2611's first build (make-pearos.sh, os/pearos), until vm-store publish takes it into vms/: publish from it, or rebuild
 /bkoscratch/deepin25-stage	parked	days=30	archive-then-delete	attic	cinqcent	deepin25's farm guest folder (2026-12-14, docs/design/deepin.md "The farm guest"), behind the by-hand link ~/backotter-work/vms/deepin25 until vm-store publishes it from Chopin's vms/deepin25: then remove the link and the folder, and run vm-store link deepin25 here
 /bkoscratch/ultramarine-wt	parked	days=30	archive-then-delete	attic	cinqcent	ultramarine45's farm guest folder vms/ultramarine45 (make-ultramarine.sh, 2026-12-14; docs/design/ultramarine.md "The farm guest"), with um1's bko-holt and logs; no link to it in ~/backotter-work/vms: Chopin has the copy in vms/ultramarine45 (sha256-checked), and once vm-store publishes that and the user agrees, delete this folder and run vm-store link ultramarine45 here (above /bkoscratch/*-wt's 21 days)
+/bkoscratch/debian14-wt	parked	days=30	archive-then-delete	attic	cinqcent	debian14's farm guest folder vms/debian14 (make-debian14.sh, 2026-12-15; docs/design/debian14.md "The farm guest"), its build inputs (the pinned netinst ISO and the rescue test image), deb14a's bko-holt and logs; ~/backotter-work/vms/debian14 there is a by-hand link to it: Chopin's sha256-checked copy is published (i9521afca6f519bc0, 2026-12-16), so with the user's OK remove that link, run vm-store link debian14 there and delete this folder (above /bkoscratch/*-wt's 21 days)
 /bkoscratch/freebsd15-geli-bootpool-build	parked	days=30	archive-then-delete	attic	chopin,cinqcent	freebsd15-geli-bootpool, the boot-pool GELI guest (make-freebsd.sh --bootpool-geli, 2026-12-15; docs/design/geli-unmet.md C1), not published, behind the by-hand link ~/backotter-work/vms/freebsd15-geli-bootpool on each host: vm-store publish from it, or rebuild; then remove the link and the folder, and run vm-store link freebsd15-geli-bootpool here
 
 # ---- leftovers of finished work: archived after 3 days (named) or 14-21 days (by shape)

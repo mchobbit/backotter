@@ -12,6 +12,8 @@ run (on a farm host, under cmp-run.sh --reserve; everything in WORK_DIR, the rec
           open` and dumped in a chroot as bko-stick-lib's chroot_dump does (dump-src-oldopen),
           closed; how many bytes each overlay took is logged (an md bitmap's rewrite: F2/E1);
           refused on uncovered ESPs alone (F1), opened again with --allow-uncovered (F8);
+          on the NVRAM boot A boots on (a copy of the guest's own store, if it has one), so
+          both dumps of the source read the same boot entries;
   boot A  the same with NEW: the source recorded (fsmeta-src, the ESP copies' records
           fsmeta-src-esp-KEY, dump-src), closed, then bko-stick-backup's first backup of
           GUEST (stick-backup-qemu.py's stack_run: NEW on the stick, this checkout's
@@ -37,8 +39,9 @@ compare (anywhere with python3; testvm/compare/fsmeta.py and testvm/holttest1d/j
   1. judge.py fs SRC NEW (fsjudge: what load's boot stage writes excused, judge.py's
      BOOT_STAGE) and judge.py fs SRC OLD, each with its DIFF lines;
   2. OLD against NEW (fsmeta.differences): each difference sorted as
-       intended   a path of a change named for the guest (INTENDED) where NEW has the
-                  source's metadata (no difference between SRC and NEW there);
+       intended   a path of a change named for the guest (INTENDED: E2-E4, N3, H3, and F4's
+                  atimes under the root's own /dev and /run), where NEW has the source's
+                  metadata (no difference of that kind between SRC and NEW there);
        boot stage a rule of BOOT_STAGE for that kind and path (each restore's own time);
        unexpected anything else;
      and, on leap16, NEW's atime and mtime of the mount points the root shows bare in its
@@ -75,17 +78,56 @@ SBQ = os.path.join(HERE, "stick-backup-qemu.py")
 # What 20261210's decisions change in a restore, by guest (path regexes on fsmeta's
 # paths, relative to the root, "." for the root itself).  Any kind of difference there
 # is intended, if NEW has the source's metadata at that path.
+# A third element, a set of fsmeta's kinds, holds a rule to those kinds alone.
 E3 = (r"^(\.snapshots/\d+/snapshot/)?\.bko-holt(/source-open\.json)?$", "E3: /.bko-holt/source-open.json left out")
-INTENDED: dict[str, list[tuple[str, str]]] = {
-    "rocky10-raid5": [E3],
-    "ubuntu26-raid": [E3, (r"^run(/.*)?$", "E2: the root's own /run")],
-    "ubuntu26-luks": [E3],
-    "leap16": [E3, (r"^(\.snapshots/1/snapshot/)?(\.snapshots|home|var|opt|root|srv|usr/local|usr|boot|boot/efi|"
+# F4 (705f7ae9, 1397d521): load lists the atimes under T/dev and T/run apart (atimes_cmd_in
+# prunes both) and puts them back, so NEW's symlinks there (dev/fd, dev/stdin, ...) keep the
+# source's atimes where OLD's took the restore's.  Every guest; atimes only.
+F4 = (r"^(\.snapshots/\d+/snapshot/)?(dev|run)/.+$", "F4: the atimes under the root's own /dev and /run",
+      {"atime", "atime (dirs)", "atime (symlinks)"})
+INTENDED: dict[str, list[tuple]] = {
+    "rocky10-raid5": [E3, F4],
+    "ubuntu26-raid": [E3, (r"^run(/.*)?$", "E2: the root's own /run"), F4],
+    "ubuntu26-luks": [E3, F4],
+    "leap16": [E3, F4, (r"^(\.snapshots/1/snapshot/)?(\.snapshots|home|var|opt|root|srv|usr/local|usr|boot|boot/efi|"
                     r"boot/grub2|boot/grub2/i386-pc|boot/grub2/x86_64-efi)$", "E4: the alias's mount-point dirs")],
-    "solus49": [E3],
-    "void-zbm-enc": [E3, (r"^run$", "N3: /run's times kept"), (r"^run/bko-be(/.*)?$", "N3: no /run/bko-be")],
-    "arch-gptauto": [E3, (r"^boot(/.*)?$", "H3: the gpt-auto ESP's masks (fmask=0177,dmask=0077 on systemd 262)")],
+    "solus49": [E3, F4],
+    "void-zbm-enc": [E3, (r"^run$", "N3: /run's times kept"), (r"^run/bko-be(/.*)?$", "N3: no /run/bko-be"), F4],
+    "arch-gptauto": [E3, (r"^boot(/.*)?$", "H3: the gpt-auto ESP's masks (fmask=0177,dmask=0077 on systemd 262)"), F4],
 }
+
+
+def intended_rules(g: str) -> list[tuple[re.Pattern, str, set | None]]:
+    """INTENDED's rules for guest G: (regex, why, kinds, None for any kind)."""
+    return [(re.compile(r[0]), r[1], set(r[2]) if len(r) > 2 else None) for r in INTENDED.get(g, [])]
+
+
+def sort_old_new(g: str, on: dict, sn_pairs: set, so_pairs: set, boot_stage: list) -> tuple[dict, dict]:
+    """Each (kind, path) of ON (fsmeta.differences of OLD and NEW) by cause: "intended" (a rule
+    of G's INTENDED for that path and kind, and no difference of that kind there between the
+    source and NEW, SN_PAIRS), "boot stage" (a BOOT_STAGE rule, for X too when the path is a
+    snapper alias .snapshots/N/snapshot/X), "both differ from the source" (in SN_PAIRS and
+    SO_PAIRS), else "unexpected".  Returns the buckets and the intended count by rule."""
+    rules = intended_rules(g)
+    alias = re.compile(r"^\.snapshots/\d+/snapshot/")
+    by: dict[str, dict[str, list[str]]] = {"intended": {}, "boot stage": {}, "both differ from the source": {},
+                                          "unexpected": {}}
+    whys: dict[str, int] = {}
+    for kind, paths in on.items():
+        for p in paths:
+            hit = next((why for r, why, kinds in rules if r.search(p) and (kinds is None or kind in kinds)), None)
+            q = alias.sub("", p)
+            if hit and (kind, p) not in sn_pairs:
+                where = "intended"
+                whys[hit] = whys.get(hit, 0) + 1
+            elif any(kind in kinds and (re.search(r, p) or re.search(r, q)) for r, kinds, _ in boot_stage):
+                where = "boot stage"
+            elif (kind, p) in sn_pairs and (kind, p) in so_pairs:
+                where = "both differ from the source"
+            else:
+                where = "unexpected"
+            by[where].setdefault(kind, []).append(p)
+    return by, whys
 
 # What a change to `source open` itself changes in the source's dump as OLD and NEW open it
 # (boot O or --backup-by-each's src-oldopen against src): DIFF line regexes, by guest.
@@ -203,6 +245,21 @@ def record_script(label: str, fsmeta: bool, uncovered_retry: bool = False) -> st
             .replace("RETRY", "1" if uncovered_retry else "0").replace("@ONLY_UNCOVERED@", ONLY_UNCOVERED_PY))
 
 
+def boot_o_vm(q, ns: argparse.Namespace, g: str, gdir: str, tag: str, disks: list, stick_base: str):
+    """Boot O's VM (not started): the stick (an overlay TAG-ostick.qcow2 of STICK_BASE) and an
+    overlay TAG-o<I>.qcow2 of each of DISKS, on the NVRAM store boot A boots on (Q, the
+    stick-backup-qemu module: stack_run's boot_a_vars, a fresh copy TAG-o-vars.fd of the
+    guest's own store, the disks with a bootindex after the stick's; else NS.vars), so the
+    two dumps of the source, src-oldopen and src, read the same boot entries (void-zbm-enc,
+    20261216og1a: on a fresh store src-oldopen had no ZFSBootMenu entries).
+    Returns the VM, the overlays by index and the store's copy (None: NS.vars)."""
+    ov = {i: q.overlay(f"{tag}-o{i}.qcow2", d) for i, d in enumerate(disks)}
+    own = q.boot_a_vars(gdir, f"{tag}-o")
+    vm = q.VM(ns, f"J-{g}-oldopen", [q.usb("stick", q.overlay(f"{tag}-ostick.qcow2", stick_base))]
+              + [(q.bkos_boot if own else q.bkos)(i, p) for i, p in ov.items()], vars_file=own)
+    return vm, ov, own
+
+
 def run(a: argparse.Namespace) -> int:
     q = load("sbq", SBQ)
     os.makedirs(a.work, exist_ok=True)
@@ -281,10 +338,9 @@ def run(a: argparse.Namespace) -> int:
     tag = f"{w}/j-{g}"
     try:
         if not by_each:
-            # Boot O: the source as OLD opens it.
-            ov = {i: q.overlay(f"{tag}-o{i}.qcow2", d) for i, d in enumerate(disks)}
-            vm = q.VM(ns, f"J-{g}-oldopen", [q.usb("stick", q.overlay(f"{tag}-ostick.qcow2", f"{w}/rt-stick0.qcow2"))]
-                      + [q.bkos(i, p) for i, p in ov.items()])
+            # Boot O: the source as OLD opens it, on the NVRAM boot A boots on.
+            vm, ov, own = boot_o_vm(q, ns, g, gdir, tag, disks, f"{w}/rt-stick0.qcow2")
+            summary["oldopen_nvram"] = "own" if own else "fresh"
             try:
                 if step("boot O", vm.wait_ssh(), "the stick boots"):
                     vm.inject()
@@ -295,7 +351,7 @@ def run(a: argparse.Namespace) -> int:
             writes = {i: q.own_data(p) for i, p in ov.items()}
             summary["oldopen_overlay_bytes"] = writes
             log(f"   OLD's open: overlay bytes per disk {writes}")
-            for p in list(ov.values()) + [f"{tag}-ostick.qcow2"]:
+            for p in list(ov.values()) + [f"{tag}-ostick.qcow2"] + ([own] if own else []):
                 os.remove(p)
 
         # Boot A: the source as NEW opens it, recorded, then the backup (--backup-by-each:
@@ -455,29 +511,10 @@ def compare(a: argparse.Namespace) -> int:
     so = fm.differences(S, O)
     sn_pairs = {(k, p) for k, v in sn.items() for p in v}
     so_pairs = {(k, p) for k, v in so.items() for p in v}
-    sn_paths = {p for _, p in sn_pairs}
     # 2. OLD against NEW, each (kind, path) by cause.  A snapper default root's alias
     # (.snapshots/N/snapshot/X is X's subvolume) is held to BOOT_STAGE as X.
     on = fm.differences(O, N)
-    rules = [(re.compile(r), why) for r, why in INTENDED.get(g, [])]
-    alias = re.compile(r"^\.snapshots/\d+/snapshot/")
-    by: dict[str, dict[str, list[str]]] = {"intended": {}, "boot stage": {}, "both differ from the source": {},
-                                          "unexpected": {}}
-    whys: dict[str, int] = {}
-    for kind, paths in on.items():
-        for p in paths:
-            hit = next((why for r, why in rules if r.search(p)), None)
-            q = alias.sub("", p)
-            if hit and (kind, p) not in sn_pairs:
-                where = "intended"
-                whys[hit] = whys.get(hit, 0) + 1
-            elif any(kind in kinds and (re.search(r, p) or re.search(r, q)) for r, kinds, _ in jd.BOOT_STAGE):
-                where = "boot stage"
-            elif (kind, p) in sn_pairs and (kind, p) in so_pairs:
-                where = "both differ from the source"
-            else:
-                where = "unexpected"
-            by[where].setdefault(kind, []).append(p)
+    by, whys = sort_old_new(g, on, sn_pairs, so_pairs, jd.BOOT_STAGE)
     n = {k: sum(map(len, v.values())) for k, v in by.items()}
     res["old_new"] = {k: {kind: {"count": len(v), "paths": v[:40]} for kind, v in d.items()} for k, d in by.items()}
     res["intended_by_change"] = whys
@@ -493,10 +530,9 @@ def compare(a: argparse.Namespace) -> int:
     for kind, paths in sorted(sn.items()):
         print(f"     src-new    {kind:18} {len(paths):6}  e.g. {', '.join(repr(p) for p in paths[:6])}")
     # Each intended change seen where it should be, NEW as the source.
-    for r, why in INTENDED.get(g, []):
-        rx = re.compile(r)
+    for rx, why, kinds in intended_rules(g):
         in_src = sorted(p for p in S if rx.search(p))
-        new_bad = sorted({p for p in sn_paths if rx.search(p)})
+        new_bad = sorted({p for k, p in sn_pairs if rx.search(p) and (kinds is None or k in kinds)})
         res.setdefault("intended_paths", {})[why] = {"in_source": in_src[:40], "new_differs": new_bad[:40]}
         print(f"info {why}: {len(in_src)} source path(s); NEW differs from the source at {len(new_bad)}: {new_bad[:8]}")
     if g in ALIAS_DIRS:
@@ -570,6 +606,13 @@ def compare(a: argparse.Namespace) -> int:
                 if why:
                     print(f"     intended ({why}) {ln[:250]}")
             lines = [ln for ln, why in meant if not why]
+            # The dump reads the boot's NVRAM, not what the opener did: boot O must run on
+            # the store boot A ran on (the guest's own when it boots on one, boot_a_vars).
+            # run.json's oldopen_nvram says which ("own" or "fresh"); a run without it is older.
+            if (not run_json.get("backup_by_each") and "oldopen_nvram" not in run_json
+                    and any(ln.startswith("DIFF boot.efi.") for ln in lines)):
+                print("info boot.efi differs: this run's boot O ran on a fresh NVRAM store, before boot O took boot "
+                      "A's; for a guest with its own store (vm-run-options --guest-vars), judge a newer run")
         check(name, not lines and md[0] == md[1], f"judge.py {x} {y} (normalized): exit {r.returncode}, {len(lines)} DIFF "
               f"line(s); md members and slots {'the same' if md[0] == md[1] else 'DIFFER'} ({len(md[0])} arrays: "
               f"{ {k: v for k, v in md[1].items()} })"[:900])

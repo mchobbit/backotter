@@ -5429,6 +5429,8 @@ fn leap16_uefi_grub_through_shim() {
         accepted: BTreeSet::new(),
         unmade: BTreeSet::new(),
         own_first: None,
+        unlisted_btrfs_ways: vec![],
+        unlisted_globs: vec![],
         grub_efi_written: None,
     };
     assert_eq!(b.bootloader_id(), "opensuse");
@@ -8037,6 +8039,8 @@ fn zfs_create_time_properties() {
         accepted: BTreeSet::new(),
         unmade: BTreeSet::new(),
         own_first: None,
+        unlisted_btrfs_ways: vec![],
+        unlisted_globs: vec![],
         grub_efi_written: None,
     };
     let props = b.ds_props(&ds, false);
@@ -8798,6 +8802,8 @@ fn vg_text() {
             accepted: BTreeSet::new(),
             unmade: BTreeSet::new(),
             own_first: None,
+            unlisted_btrfs_ways: vec![],
+            unlisted_globs: vec![],
             grub_efi_written: None,
         };
         let mut out = vec![];
@@ -10640,12 +10646,18 @@ fn atimes_apart_never_through_a_mount() {
 /// twice, and its atimes come back as without RUN_KEEP's, through
 /// atimes-back's calls; T/run's own too, though T/run's apart listing reads
 /// it after "before" recorded it.
+///
+/// The tree is `Tree::hidden`: another reader of its directories meanwhile
+/// (the du -sk that HoltTest2's gate:holt runs over its RAM directory every
+/// 0.2 s) moved T/run's and T/run/other's atimes as a read of the script's
+/// own would (relatime: the 1000000000 set is older than their ctime), and
+/// "before" recorded the read's time.
 #[test]
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn atimes_run_keep_lists_the_rest_apart() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::process::Command;
-    let t = crate::testutil::Tree::new("atimes-keep");
+    let t = crate::testutil::Tree::hidden("atimes-keep");
     t.file("/run/mnt/data/f", "f")
         .symlink("/run/shm", "/dev/shm")
         .file("/run/other/x", "x")
@@ -10694,14 +10706,12 @@ fn atimes_run_keep_lists_the_rest_apart() {
     assert_eq!(gz("atimes.before.run.gz"), ["/run/other", "/run/other/x", "/run/shm"].map(String::from));
     assert_eq!(gz("atimes.before.dev.gz"), ["/dev", "/dev/fd"].map(String::from));
     // T/run as "before" recorded it: what the restore set, not a read's.
-    assert!(
-        std::process::Command::new("bash")
-            .args(["-c", &format!("gzip -dc {}/atimes.before.gz | tr '\\0' '\\n' | grep -qx '1000000000.0000000000\t{root}/run'", shell_quote(&run))])
-            .status()
-            .unwrap()
-            .success(),
-        "T/run's record"
-    );
+    let rec = std::process::Command::new("bash")
+        .args(["-c", &format!("gzip -dc {}/atimes.before.gz | tr '\\0' '\\n' | grep -x '[^\t]*\t{root}/run'", shell_quote(&run))])
+        .output()
+        .unwrap();
+    let rec = String::from_utf8_lossy(&rec.stdout);
+    assert_eq!(rec.trim_end(), format!("1000000000.0000000000\t{root}/run"), "T/run's record");
     for f in all {
         touch("@2000000000", f);
     }

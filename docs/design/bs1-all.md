@@ -113,7 +113,7 @@ Decided 2026-12-14 (decision 5). What it means:
 
 Show that today's `bko-holt` and `rustic-bko` (one build of each, staged on
 all three drives) do a full bare-metal round trip on real machines for every
-row of `testvm/realworld/backshot1/bs1-all/rows.json`: 48 library rows and 11
+row of `testvm/realworld/backshot1/bs1-all/rows.json`: 50 library rows and 11
 bootstrap rows, 11 more set aside (rows.json `waiting`, below).
 
 ## Testbeds and lanes
@@ -121,7 +121,7 @@ bootstrap rows, 11 more set aside (rows.json `waiting`, below).
 | Lane | conf | Disk | Limits that steer rows | Rows (est. min) |
 |---|---|---|---|---|
 | a100 | `a100.conf` | Samsung 512 GB `S7XMNF0Y787118` | Secure Boot off (since 2026-12-01); its own runs from mybig512 | 35 library (955) |
-| x13 | `x13.conf` | Micron 256 GB `214532A60C34` | 256 GB disk; stick in a laptop port, never a hub; USB Ethernet only | 12 library, 2 bootstrap (559) |
+| x13 | `x13.conf` | Micron 256 GB `214532A60C34` | 256 GB disk; stick in a laptop port, never a hub; USB Ethernet only | 13 library, 2 bootstrap (591) |
 | g3 | `g3.conf` | TWSC 512 GB SATA `TTSMA259LX00914` | the stick's switch (README, "g3's switch"); full runs so far: TUXEDO, ZimaOS, CentOS, Debian 14 | 2 library, 9 bootstrap (605) |
 
 The minutes are rows.json's `est_min` summed. A library row's figure is the
@@ -200,8 +200,8 @@ Per row, rows.json's `unlock` says which way:
 - `attended`: typed at the restored boot (family A, the ZFS keystore). The label
   doesn't matter; it stays the testbed's own. Ubuntu 26.10's row adopts after A
   (Q8), so its B is hands-free on the testbed's own label.
-- `drive`: a run or install adopted to this testbed's own drive (KaOS has
-  none, TUXEDO on g3 and deepin on the x13 do, every bootstrap after its
+- `drive`: a run or install adopted to this testbed's own drive (KaOS and
+  Nitrux have none, TUXEDO on g3 and deepin on the x13 do, every bootstrap after its
   adopt).
 - `none`: no LUKS.
 
@@ -332,7 +332,8 @@ layouts, then the rest; and ends on a row that needs nobody.
   need a person), as its GRUB may ask for the passphrase (rows.json).
 - **x13:** Vanilla OS (typed once per restored boot, steps mode), KaOS (the
   same), Kubuntu (typed at its first boot only), pearOS (typed at every
-  boot); then deepin (its own run, drive unlock; its rollback entry, typed
+  boot), Nitrux (its own run, typed once at GRUB at every restored boot,
+  steps mode); then deepin (its own run, drive unlock; its rollback entry, typed
   and then a question to leave alone, isn't booted), SteamOS (its own run,
   no LUKS; its other slot isn't booted: `reboot-other` is no driver step),
   NixOS LUKS, Debian 13,
@@ -373,7 +374,7 @@ Then, in order:
 
 0. **Read-only checks and the tools** (the session, no wipe):
    - each lane: `backshot1 --on LANE where`, `drive-info`, `entries` (the
-     baseline count), `list` (KaOS's, deepin's and SteamOS's runs on the x13's drive,
+     baseline count), `list` (KaOS's, deepin's, SteamOS's and Nitrux's runs on the x13's drive,
      TUXEDO's on g3's);
    - the tools: HoltTest2's static build of main's head and the promoted
      rustic-bko, into `~/backotter-work/bs1all/tools-STAMP/` with
@@ -934,8 +935,8 @@ unattended stretch, now per lane.
 - **Controller state.** The Mac has no `~/.ssh/backshot1/rest-password` and
   no `~/backotter-work/backshot1-runs/`: the REST runs so far were driven
   from Bigfoot, the controller now (decision 5); what it needs by hand is
-  in the README ("BackShot1All", "On Bigfoot"). KaOS's, TUXEDO's, deepin's and
-  SteamOS's records come from their testbeds' drives by `save-run`; if a stick was
+  in the README ("BackShot1All", "On Bigfoot"). KaOS's, TUXEDO's, deepin's,
+  SteamOS's and Nitrux's records come from their testbeds' drives by `save-run`; if a stick was
   written anew since, they wait.
 - **OS branches** that still edit the old table (zimaos and others)
   will conflict with this file at their merge: their row is rows.json's (drop

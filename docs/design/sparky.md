@@ -738,6 +738,45 @@ Records: `chopin:/bkoscratch/holttest1d/god-{lost-old,lost-ff,ff}/` (the
 lost runs' disks deleted), boot logs `/bkoscratch/god-wt/lost-boot*`, the
 per-file list `/bkoscratch/god-wt/esp-compare-ff.txt`.
 
+### On the A100: BackShot1, started from Debian's entry (2026-12-15)
+
+Run from Bigfoot with bko-holt 069ddeba367c (5016c1d5), at the user's
+request. KDE neon 24.04 installed on the A100, its root shrunk by 2 GiB
+for an ext4 partition p3 (`debian_root`) holding a `/boot/grub/grub.cfg`
+that leads to neon. `EFI/debian` holds Debian's signed shim, GRUB and
+MokManager, with a `grub.cfg` stub that searches p3 by UUID. Entry
+`debian` is first, and the source was started through it
+(`BootCurrent` Debian's, `EFI/BOOT` a copy of neon's shim). Run
+`neon-24.04-20261215-203231`.
+
+- **Plan.** NEW: `grub-install --bootloader-id=neon --no-nvram`, with the
+  note that the starting entry names `EFI/debian`, another system's
+  directory, which is left as restored. The `debian` entry is still
+  first: the menu was restored, so its order is kept. OLD (ab156ba45e14,
+  plan only): `--bootloader-id=debian`, the bug.
+- **Restore.** phase2 PASS. All 15 files on the ESP were byte for byte the
+  source's. `EFI/debian` was untouched, and `EFI/neon` had the same bytes
+  as before. BootOrder was `debian, neon, ...`, as on the source.
+- **Boot.** The restored machine stopped at `grub>` (Debian's GRUB). The
+  cause is the test setup, not this change: p3 was only mounted by hand
+  at `/mnt/debian`, so BackShot1's coverage rule would back it up, and it
+  wasn't in fstab. load mounts only fstab's filesystems. So it recreated
+  p3 empty, with its UUID, and restored p3's files into neon's own
+  `/mnt/debian` directory. The OLD plan mounts the same. After `exit` at
+  `grub>`, the firmware booted neon's entry (`BootCurrent` neon's). verify
+  PASS (0 unexpected). It can't see the gap: the files are at the same
+  path, on another filesystem.
+- **Not shown on hardware:** "this system's entry first" (the `lost` case
+  above). BackShot1's coverage rule refuses a source with an unmounted
+  filesystem, so Debian couldn't be left out of the backup. That case
+  stays proven in QEMU only.
+- **Found:** a filesystem mounted at backup time but not in fstab is
+  recreated empty, and nothing says so. This is older than this change.
+  Not fixed here.
+
+Records: `bigfoot:~/backotter-work/god-a100/` (plan, plan-old, phase2,
+verify, esp-before/after, restored-boot).
+
 ## Other repo changes Sparky support needs
 
 - **bs1-adopt**: its package install goes by `apt-get`, which Sparky has; no

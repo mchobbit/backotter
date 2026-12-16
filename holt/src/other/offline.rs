@@ -162,6 +162,23 @@ pub fn report(sys: &Sys, devs: &[String], generated: &str) -> Result<Value, Stri
         let v = tinyhat_report(sys, &th, disks_json, (bios, uefi), evidence, generated);
         return crate::tinyhat::refusal(&v).map_or(Ok(v), Err);
     }
+    // ZimaOS (crate::zimaos): p1-p7 raw, p8's files; told only by its
+    // fixed PARTUUIDs, before EasyOS's look (an MBR disk's, never ZimaOS's
+    // GPT) and Puppy's, which would mount its ext4s.  Its refusals first,
+    // then check_supported (its row: 1.8.x only).
+    if fam.is_none() {
+        if let Some(z) = crate::zimaos::offline(sys, &mut disks_json) {
+            // p1 is raw: no image of it as an ESP.
+            let esp: Vec<String> = z.boot_device.iter().cloned().collect();
+            let disks_json = drop_esp_images(disks_json, &esp);
+            let v = crate::zimaos::report(sys, &z, disks_json, (bios, uefi), evidence, generated);
+            if let Some(e) = crate::zimaos::refusal(&v) {
+                return Err(e);
+            }
+            crate::osrel::check_supported(z.os.as_ref())?;
+            return Ok(v);
+        }
+    }
     // EasyOS (crate::easyos): its working partition and the FAT, named by
     // the FAT's limine.conf.
     if fam.is_none() {
@@ -181,7 +198,7 @@ pub fn report(sys: &Sys, devs: &[String], generated: &str) -> Result<Value, Stri
             return crate::puppy::refusal(&v).map_or(Ok(v), Err);
         }
     }
-    let fam = fam.ok_or("the disks hold neither RedoxFS (Redox), a GENODE partition with ext2 (Sculpt OS), EasyOS's drive image, a Puppy Linux frugal install, nor Tiny Hat's TINYHAT: bko-holt dump --disk reads only those")?;
+    let fam = fam.ok_or("the disks hold neither RedoxFS (Redox), a GENODE partition with ext2 (Sculpt OS), ZimaOS's installer layout (its fixed PARTUUIDs), EasyOS's drive image, a Puppy Linux frugal install, nor Tiny Hat's TINYHAT: bko-holt dump --disk reads only those")?;
     let (rootdev, rootfs, _uuid) = root.unwrap_or_default();
     let (id, name) = match fam {
         Family::Redox => ("redox", "Redox"),

@@ -7068,6 +7068,8 @@ impl Builder<'_> {
             Some(("GNOME OS", "the root's btrfs top level and the ESP"))
         } else if super::steamos::of(&self.layout.v).is_some() {
             Some(("SteamOS", "its eight partitions"))
+        } else if super::zimaos::of(&self.layout.v).is_some() {
+            Some(("ZimaOS", "p7 and p8 where ZimaOS mounts them"))
         } else {
             None
         };
@@ -7418,6 +7420,12 @@ impl Builder<'_> {
             let extra = self.puppy_mounts(pp);
             ms.extend(extra);
         }
+        // ZimaOS (load/zimaos.rs): p7 (live) and p8 at the backup's tree;
+        // no fstab of its own here, and no `/` (a slot's squashfs, raw).
+        if let Some(z) = super::zimaos::of(&self.layout.v).cloned() {
+            let extra = self.zimaos_mounts(&z);
+            ms.extend(extra);
+        }
         // EasyOS (load/easyos.rs): the working partition and the FAT at the
         // backup's tree; no fstab of its own and no `/`.
         let easyos = super::easyos::of(&self.layout.v).cloned();
@@ -7455,6 +7463,7 @@ impl Builder<'_> {
             && snapcore.is_none()
             && tinyhat.is_none()
             && puppy.is_none()
+            && super::zimaos::of(&self.layout.v).is_none()
             && easyos.is_none()
         {
             self.problems
@@ -7501,6 +7510,12 @@ impl Builder<'_> {
                     .iter()
                     .map(|g| Cmd::note(format!("Puppy: leave out {} too (its save folder's work/ restored empty: overlayfs's scratch)", g.trim_start_matches('!')))),
             );
+            v.extend(self.zimaos_restore_globs().iter().map(|g| {
+                Cmd::note(format!(
+                    "ZimaOS: leave out {} too (p7's work_etc restored empty: overlayfs's scratch)",
+                    g.trim_start_matches('!')
+                ))
+            }));
             v.extend(
                 self.easyos_restore_globs()
                     .iter()
@@ -7552,11 +7567,13 @@ impl Builder<'_> {
             .values()
             .flat_map(super::shared::Plan::globs)
             .collect();
-        // The mount-point directories the aliases show bare, let through
-        // again (stick-stacks.md E4: the source's times on openSUSE's
-        // /home, /var, ... under / rather than the mount stage's mkdir's),
-        // right after the aliases' exclusions, so that what --pools,
-        // --reformat and the rest leave out after them stays out.
+        // The mount-point directories the aliases show, and what they hold
+        // under the mounts, let through again (stick-stacks.md E4: the
+        // source's times on openSUSE's /home, /var, ... under / rather than
+        // the mount stage's mkdir's; MicroOS's slot's own /var and
+        // /usr/local, which only the alias shows), right after the
+        // aliases' exclusions, so that what --pools, --reformat and the
+        // rest leave out after them stays out.
         let mount_points = self.tree_mount_points();
         let alias_mps: Vec<String> = self
             .btrfs
@@ -7564,7 +7581,11 @@ impl Builder<'_> {
             .flat_map(|p| p.alias_mount_point_globs(&mount_points))
             .collect();
         let alias_mps_any = !alias_mps.is_empty();
-        globs.extend(alias_mps);
+        // What the aliases' and shared snapshots' exclusions leave out below
+        // those directories stays out, and a directory below that comes
+        // through again: each glob after those of the paths above it.
+        let ordered = super::shared::let_through_in_order(&globs, alias_mps);
+        globs.extend(ordered);
         let pool_globs = self.left_out_pool_globs();
         let reformat_globs: Vec<String> = self
             .layout
@@ -7634,6 +7655,10 @@ impl Builder<'_> {
         globs.extend(reformat_globs);
         globs.extend(raw_globs);
         globs.extend(puppy_globs);
+        // ZimaOS (load/zimaos.rs), live: p7's work_etc restored empty.
+        let zimaos_globs = self.zimaos_restore_globs();
+        let zimaos_any = !zimaos_globs.is_empty();
+        globs.extend(zimaos_globs);
         globs.extend(bko_globs);
         globs.splice(0..0, be_globs);
         // A glob without `!` lets only what some glob lets through: `**`
@@ -7742,11 +7767,18 @@ impl Builder<'_> {
                 } else if only_reformat {
                     "left out of the restore (--reformat): btrfs subvolumes mounted elsewhere, seen again (aliases), and btrfs snapshots, which the new type can't hold as snapshots"
                 } else if alias_mps_any {
-                    "left out of the restore: btrfs subvolumes mounted elsewhere, seen again (aliases), but for the mount-point directories they show bare (whose own metadata the backup holds only there), and the contents of the shared snapshots, made after it"
+                    "left out of the restore: btrfs subvolumes mounted elsewhere, seen again (aliases), but for the mount-point directories they show, with what those hold under the mounts (which the backup holds only there), and the contents of the shared snapshots, made after it"
                 } else {
                     "left out of the restore: btrfs subvolumes mounted elsewhere, seen again (aliases), and the contents of the shared snapshots, made after it"
                 };
                 format!("{base}; and {bko_why}")
+            };
+            let why = if zimaos_any {
+                format!(
+                    "{why}; and on ZimaOS what p7's work_etc has (overlayfs's scratch, which it wants empty at mount; the directory itself restored)"
+                )
+            } else {
+                why
             };
             pre.push(
                 Cmd::write_file(&file, globs.iter().map(|g| format!("{g}\n")).collect()).why(why),
@@ -8353,6 +8385,9 @@ impl Builder<'_> {
         }
         if let Some(st) = super::steamos::of(&self.layout.v) {
             return self.steamos_boot(&st.clone());
+        }
+        if let Some(z) = super::zimaos::of(&self.layout.v) {
+            return self.zimaos_boot(&z.clone());
         }
         let t = self.opts.target.clone();
         let mut out = Vec::new();

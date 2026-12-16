@@ -1,8 +1,8 @@
 #!/bin/bash
-# Install ZimaOS 1.8.1 on a real machine (the A100) from
+# Install ZimaOS 1.8.1 on a real machine (a BackShot1 testbed) from
 # another running Linux (the BackOtter rescue stick), the way ZimaOS's own
-# installer does it, for BackShot1 (docs/design/zimaos.md).  NOT YET
-# REHEARSED: written from the release's files, never run.  As root, on the
+# installer does it, for BackShot1 (docs/design/zimaos.md).  Rehearsed in
+# QEMU only (2026-12-11; the hidden drive's seed not yet).  As root, on the
 # rescue:
 #
 #   zimaos-bootstrap.sh [--detach] SERIAL IMAGE KEYS_DIR HOSTNAME
@@ -103,6 +103,19 @@
 #                       carries ssh_host_* across generations; sshd.service's
 #                       ssh-keygen -A makes the other types)
 #      hostname         HOSTNAME
+#      udev/rules.d/61-bs1-hide-drive.rules, backshot1/zimaos-hide-drive,
+#      systemd/system/zimaos-local-storage{,-first}.service.d/50-bs1-hide-
+#      drive.conf  a testbed's backup drive is a partition (ext4, labelled
+#                       bs1-NAME) of its rescue stick, and holds keys.
+#                       ZimaOS's zimaos-local-storage mounts every USB
+#                       partition it can read, read-write, and its setting
+#                       USBAutoMount=False doesn't stop it (tried 2026-12-13).
+#                       So the kernel is told to forget that partition (partx
+#                       -d; the disk's own table is never written): by the
+#                       udev rule whenever it appears, and once more before
+#                       either of the service's units starts, which fails if
+#                       the partition can't be taken away.  bs1-zimaos's
+#                       drive-guard checks it at every boot
 #      systemd/system/casaos-first-boot.service.d/50-bko-hostname.conf and
 #      backshot1/zimaos-first-boot-hostname: first-boot.d/02-set-default-
 #                       hostname forces the image's default name (ZimaOS on
@@ -286,6 +299,149 @@ sshd_config_seed() {
         }' "$1"
 }
 
+# hide_drive_rule: udev/rules.d/61-bs1-hide-drive.rules.  After 60-persistent-
+# storage.rules, whose blkid sets ID_FS_LABEL, and before udisks2's and
+# systemd's own rules.  RUN's program runs once the event's rules are done and
+# udev has closed the partition; nowatch, or udev would keep a watch on it.
+hide_drive_rule() {
+    cat <<'EOF'
+# BackShot1 (zimaos-bootstrap.sh): the backup drive on the testbed's rescue
+# stick holds keys, and zimaos-local-storage mounts every USB partition.  The
+# kernel forgets this one as soon as udev has read its label.
+ACTION!="remove", SUBSYSTEM=="block", ENV{DEVTYPE}=="partition", SUBSYSTEMS=="usb", ENV{ID_FS_LABEL}=="bs1-*", OPTIONS+="nowatch", ENV{UDISKS_IGNORE}="1", ENV{SYSTEMD_READY}="0", RUN+="/etc/backshot1/zimaos-hide-drive event %k"
+EOF
+}
+
+# hide_drive_dropin UNIT: the drop-in of one of the automounter's two units.
+# A failed ExecStartPre fails the start.  The first is a oneshot, with no time
+# limit; the other's is 60 s (the image's DefaultTimeoutStartSec), and the
+# helper can take 80 s.  The other has Restart=always, and zimaos.target, which
+# mark-good needs, Requires it: RestartMode=direct, or the first failed start
+# fails the target for the whole boot, though the next start is good.
+hide_drive_dropin() {
+    cat <<'EOF'
+# BackShot1 (zimaos-bootstrap.sh): not before the backup drive's partition is
+# out of the kernel, and not at all when it can't be taken out.
+[Service]
+ExecStartPre=/etc/backshot1/zimaos-hide-drive start
+EOF
+    [[ $1 != zimaos-local-storage.service ]] || printf '%s\n' TimeoutStartSec=120 RestartMode=direct
+}
+
+# hide_drive_helper: backshot1/zimaos-hide-drive, which the rule and the
+# drop-ins run.  udev's programs run in its sandbox (its own mount namespace,
+# no mount or umount), so this only ever removes the partition.
+hide_drive_helper() {
+    cat <<'EOF'
+#!/bin/bash
+# BackShot1 (zimaos-bootstrap.sh): makes the kernel forget the backup drive's
+# partition (a USB disk's, its file system labelled bs1-*), so that nothing on
+# ZimaOS can mount it.  The disk's own partition table is never written.
+#   zimaos-hide-drive event NAME  from 61-bs1-hide-drive.rules: NAME (sdb4)
+#   zimaos-hide-drive start       before zimaos-local-storage starts: every
+#                                 such partition; exit 1 if one is still
+#                                 there, or can't be read
+PATH=/usr/sbin:/usr/bin
+SYS=/sys UPTIME=/proc/uptime
+SEEN=/run/bs1-drive-hidden      # a line for each partition taken away
+UP=30                           # start waits for the stick until then (s)
+TRIES=5                         # start's, a second apart: one bad read of a
+                                # USB stick isn't the end
+
+say() { echo "zimaos-hide-drive: $*"; logger -t bs1-hide-drive -- "$*" 2>/dev/null; }
+
+# hide NAME: 0 once the kernel hasn't it.  A partition that is open can't be
+# removed: udev's or the service's own look at it is over in a moment, a
+# mount isn't.
+hide() {
+    local at=$SYS/class/block/$1 n disk err i
+    n=$(cat "$at/partition" 2>/dev/null)
+    [[ -e $at ]] || return 0
+    disk=$(readlink -f "$at")
+    disk=${disk%/*} disk=${disk##*/}
+    [[ $n =~ ^[1-9][0-9]*$ && -n $disk ]] || { say "$1 is no partition"; return 1; }
+    for ((i = 0; i < 25; i++)); do
+        err=$(partx -d --nr "$n" "/dev/$disk" 2>&1)
+        if [[ ! -e $at ]]; then
+            echo "$1 partition $n of $disk" >>"$SEEN"
+            say "the kernel has forgotten $1, the backup drive (partition $n of $disk)"
+            return 0
+        fi
+        sleep 0.2
+    done
+    say "can't take $1, the backup drive, out of the kernel: it is open or mounted (${err:-no error from partx})"
+    return 1
+}
+
+# hide_all: hide each one there is.  blkid for the two types a drive has
+# alone: the stick's other partitions don't matter here.  Its exit 2 is
+# "nothing found", but also a read error, which it words.
+hide_all() {
+    local at name l rc bad=0
+    for at in "$SYS"/class/block/*/partition; do
+        [[ -e $at ]] || continue
+        at=${at%/partition} name=${at##*/}
+        [[ $(readlink -f "$at") == */usb[0-9]*/* ]] || continue
+        l=$(blkid -p -n ext4,xfs -o value -s LABEL "/dev/$name" 2>&1) && rc=0 || rc=$?
+        if [[ $rc != 0 && ! ( $rc == 2 && -z $l ) ]]; then
+            [[ -e $at ]] || continue        # gone meanwhile: the rule's work
+            say "can't read $name (blkid's exit $rc: $l)"
+            bad=1
+        elif [[ $l == bs1-* ]]; then
+            hide "$name" || bad=1
+        fi
+    done
+    return "$bad"
+}
+
+case ${1:-} in
+event)
+    hide "${2:?usage: zimaos-hide-drive event NAME}"
+    ;;
+start)
+    udevadm settle --timeout=20 || say "udevadm settle timed out; going on"
+    # A stick that the kernel finds only after the service has started would
+    # be a race between the rule and the service.
+    failed=0
+    while :; do
+        if ! hide_all; then
+            failed=$((failed + 1))
+            [[ $failed -lt $TRIES ]] || { say "zimaos-local-storage doesn't start: it could mount the backup drive"; exit 1; }
+            sleep 1
+            continue
+        fi
+        read -r up _ <"$UPTIME"
+        [[ ! -s $SEEN && ${up%%.*} -lt $UP ]] || exit 0
+        sleep 1
+    done
+    ;;
+*) echo "usage: zimaos-hide-drive event NAME | start" >&2; exit 2 ;;
+esac
+EOF
+}
+
+# hide_drive_lacks ROOT: what hide_drive's three files need and ROOT (the
+# image's squashfs, mounted) hasn't, a line each; nothing when it has all.
+hide_drive_lacks() {
+    local f u
+    for f in usr/bin/bash usr/bin/cat usr/bin/readlink usr/bin/sleep usr/bin/logger usr/bin/udevadm usr/sbin/partx usr/sbin/blkid; do
+        [[ -x $1/$f ]] || echo "no /$f"
+    done
+    grep -qF 'IMPORT{builtin}="blkid"' "$1/usr/lib/udev/rules.d/60-persistent-storage.rules" 2>/dev/null ||
+        echo "no 60-persistent-storage.rules that runs blkid"
+    for f in etc/udev/rules.d usr/lib/udev/rules.d; do
+        [[ ! -e $1/$f/61-bs1-hide-drive.rules ]] || echo "a /$f/61-bs1-hide-drive.rules of its own"
+    done
+    for u in "zimaos-local-storage.service -c /etc/casaos/local-storage.conf" "zimaos-local-storage-first.service -init"; do
+        grep -qx "ExecStart=/usr/bin/zimaos-local-storage ${u#* }" "$1/usr/lib/systemd/system/${u%% *}" 2>/dev/null ||
+            echo "another ${u%% *} than 1.8.1's"
+        for f in etc/systemd/system usr/lib/systemd/system; do
+            [[ ! -e $1/$f/${u%% *}.d ]] || echo "a drop-in of its own for ${u%% *} in /$f"
+        done
+        [[ ! -e $1/etc/systemd/system/${u%% *} ]] || echo "a ${u%% *} in /etc/systemd/system"
+    done
+}
+
 # hostname_helper HOSTNAME: backshot1/zimaos-first-boot-hostname, run by
 # casaos-first-boot.service's ExecStartPost: the image's own update_hostname
 # (every-boot.d/06-generate-device-info, sourced: it returns before doing
@@ -453,7 +609,7 @@ fi
 for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub; do
     [[ -s $KEYS/$f ]] || die "no $KEYS/$f"
 done
-for t in lsblk findmnt blkid blockdev wipefs udevadm sha256sum chroot losetup python3 find cmp od awk ssh-keygen install; do
+for t in lsblk findmnt blkid blockdev wipefs udevadm sha256sum chroot losetup python3 find cmp diff od awk ssh-keygen install; do
     command -v $t >/dev/null || die "this system has no $t"
 done
 ssh-keygen -y -f "$KEYS/ssh_host_ed25519_key" >/dev/null || die "$KEYS/ssh_host_ed25519_key isn't a private key"
@@ -681,7 +837,7 @@ grep -aqx 'ORDER=A B' "$envf" && grep -aqx 'A_OK=1' "$envf" || die "EFI/BOOT/gru
 umount "$W/newesp"
 
 # --- BackShot1's seed, offline ----------------------------------------------------------
-step "the seed: /etc's upper on p7 (sshd_config, the fixed host key, $HOST), root's key on p8"
+step "the seed: /etc's upper on p7 (sshd_config, the fixed host key, $HOST, the backup drive hidden), root's key on p8"
 mount -t squashfs -o ro "$(part 3)" "$W/lower"
 L=$W/lower/etc
 # (Read inside the squashfs only: /etc/os-release is a link to ../usr/lib/os-release.)
@@ -698,6 +854,8 @@ grep -q -- '--set-default-hostname' "$W/lower/usr/libexec/first-boot.d/02-set-de
     grep -qF '"${BASH_SOURCE[0]}" != "$0"' "$W/lower/usr/libexec/every-boot.d/06-generate-device-info" ||
     die "the image's first-boot host name isn't the one this seed undoes"
 sshd_config_seed "$L/ssh/sshd_config" >"$W/sshd_config" || die "can't seed the image's sshd_config"
+lacks=$(hide_drive_lacks "$W/lower")
+[[ -z $lacks ]] || die "the image isn't the one this seed hides the backup drive on: $(paste -sd ';' - <<<"$lacks")"
 mode() { stat -c %a "$1"; }
 
 mount -t ext4 "$(part 7)" "$W/overlay"
@@ -713,15 +871,27 @@ install -m "$(mode "$L/hostname")" -o 0 -g 0 "$W/hostname" "$U/hostname"
 install -d -m 755 -o 0 -g 0 "$U/backshot1"
 hostname_helper "$HOST" >"$W/hostname-helper"
 install -m 755 -o 0 -g 0 "$W/hostname-helper" "$U/backshot1/zimaos-first-boot-hostname"
+hide_drive_helper >"$W/hide-drive"
+install -m 755 -o 0 -g 0 "$W/hide-drive" "$U/backshot1/zimaos-hide-drive"
+install -d -m "$(mode "$L/udev")" -o 0 -g 0 "$U/udev"
+install -d -m "$(mode "$L/udev/rules.d")" -o 0 -g 0 "$U/udev/rules.d"
+hide_drive_rule >"$W/hide-rule"
+install -m 644 -o 0 -g 0 "$W/hide-rule" "$U/udev/rules.d/61-bs1-hide-drive.rules"
 install -d -m "$(mode "$L/systemd")" -o 0 -g 0 "$U/systemd"
 install -d -m "$(mode "$L/systemd/system")" -o 0 -g 0 "$U/systemd/system"
 install -d -m 755 -o 0 -g 0 "$U/systemd/system/casaos-first-boot.service.d"
 hostname_dropin >"$W/dropin"
 install -m 644 -o 0 -g 0 "$W/dropin" "$U/systemd/system/casaos-first-boot.service.d/50-bko-hostname.conf"
+for u in zimaos-local-storage.service zimaos-local-storage-first.service; do
+    install -d -m 755 -o 0 -g 0 "$U/systemd/system/$u.d"
+    hide_drive_dropin "$u" >"$W/hide-dropin"
+    install -m 644 -o 0 -g 0 "$W/hide-dropin" "$U/systemd/system/$u.d/50-bs1-hide-drive.conf"
+done
 bad=$(find "$U" \( \( -type f -empty \) -o \( ! -type f ! -type d \) \) -print)
 [[ -z $bad ]] || die "the seed has an empty file or something that isn't a file or a directory: $bad"
 find "$U" -printf '%M %u:%g %s %P\n' | sed 's/^/    upper_etc: /'
 grep -E '^(PermitRootLogin|PerSourceMaxStartups|PerSourcePenalties|PasswordAuthentication|MaxStartups|MaxAuthTries) ' "$U/ssh/sshd_config" | sed 's/^/    sshd_config: /'
+grep -h '^ACTION' "$U/udev/rules.d/61-bs1-hide-drive.rules" | sed 's/^/    61-bs1-hide-drive.rules: /'
 umount "$W/overlay"
 
 mount -t ext4 "$(part 8)" "$W/data"

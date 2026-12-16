@@ -912,6 +912,32 @@ vm_wait() { local key=$1 end=$((SECONDS + 600))
     while ((SECONDS < end)); do TMO=8 sshk "$key" true 2>/dev/null && return 0; sleep 1; done
     return 1
 }
+# What PORT (QEMU's forward of the guest's port 22) says once vm_wait gave
+# up, while the VM is still up: one line for a FAIL.  A connection QEMU closes
+# at once is no guest listening; one that stays silent is a guest (or its
+# network) that doesn't answer; a banner is an sshd that refused the key.
+port_note() {
+    python3 -I - "$1" <<'EOF' 2>/dev/null || echo "port $1: not probed"
+import socket, sys
+p = int(sys.argv[1])
+try:
+    s = socket.create_connection(("127.0.0.1", p), timeout=5)
+except OSError as e:
+    print(f"port {p}: no connection ({e.strerror or e}): QEMU's forward is gone")
+    sys.exit(0)
+s.settimeout(15)
+try:
+    b = s.recv(256)
+except OSError:
+    print(f"port {p}: connected, no SSH banner in 15 s: the guest or its network doesn't answer")
+    sys.exit(0)
+if not b:
+    print(f"port {p}: connected, closed with no banner: nothing in the guest took port 22")
+else:
+    line = b.splitlines()[0].decode("ascii", "replace").strip()[:60]
+    print(f"port {p}: the guest's sshd answered ({line}): SSH with the key failed")
+EOF
+}
 # Reboot the guest over SSH and wait for its next boot (a new boot ID: its
 # SSH answers for a while after `systemctl reboot`, so vm_wait can't tell).
 # CMD, when given, is what reboots it (SteamOS's --reboot-other), its output
@@ -1005,7 +1031,8 @@ rf_health() {
 # systemd is PID 1's name or executable, not /run/systemd/system alone:
 # KaOS's dinit makes that directory (its rcboot.sh) with no systemctl there,
 # so run kaos1 compared nothing with nothing ("as the source's ()").  Where
-# neither tells (a PID 1 that is only "init"), systemctl decides.
+# neither tells (a PID 1 that is only "init"), systemctl decides.  66
+# (Obarun) goes by PID 1's name, 66-scandir, and its `66` command.
 BOOTSTATE='if grep -qs "^DISTRO_NAME_NORMAL=.EasyOS" /etc/DISTRO_SPECS; then
     # EasyOS (BusyBox init): /etc/rc.d/rc[.]services starts each executable
     # /etc/init.d script; until it ends (300 s at most), then the daemons of
@@ -1022,6 +1049,18 @@ BOOTSTATE='if grep -qs "^DISTRO_NAME_NORMAL=.EasyOS" /etc/DISTRO_SPECS; then
 elif [ -d /run/systemd/system ] && { p=$(cat /proc/1/comm 2>/dev/null); [ "$p" = systemd ] || p=$(readlink /proc/1/exe 2>/dev/null) || p=
         case ${p##*/} in systemd|"systemd (deleted)") ;; ""|init|"init (deleted)") command -v systemctl >/dev/null ;; *) false ;; esac; }; then
     timeout 300 systemctl is-system-running --wait; systemctl --failed --no-legend --plain | awk "{print \$1}" | sort
+elif [ "$(cat /proc/1/comm 2>/dev/null)" = 66-scandir ] && command -v 66 >/dev/null; then
+    # 66 (Obarun): each service `66 status` lists as enabled, with the Status
+    # line of its own `66 status NAME` ("enabled, up (pid N) ...", "enabled,
+    # done ..."), each call bounded; while one is starting, stopping,
+    # finishing or restarting (or one does not answer), wait (300 s at most);
+    # then "down NAME" for each neither up nor done.  The login shell of root
+    # is zsh there: no unquoted variable is split and no pattern globs.
+    s66() { timeout 10 66 status 2>/dev/null | awk "{ gsub(/\033\[[0-9;]*m/, \"\") } /^[|\`]-[^ ]+ \(pid=.*state=Enabled/ { sub(/^[|\`]-/, \"\"); sub(/ .*\$/, \"\"); print }" |
+        while read -r n; do echo "$n $(timeout 10 66 status "$n" 2>/dev/null | awk "{ gsub(/\033\[[0-9;]*m/, \"\") } sub(/^Status *: */, \"\") { print; exit }")"; done; }
+    echo 66
+    t=$(date +%s) i=0; while [ $i -lt 300 ] && s66 | awk "{ sub(/^[^ ]+ ?/, \"\") } /^\$|(^|[^a-z])(starting|stopping|finishing|restarting)([^a-z]|\$)/ { f = 1 } END { exit !f }"; do sleep 2; i=$(($(date +%s) - t)); done; [ $i = 0 ] || echo "bootstate: waited ${i} s for 66" >&2
+    s66 | awk "!/^[^ ]+ enabled, (up \(pid [0-9]+\)|done)( |\$)/ {print \"down \" \$1}" | sort
 elif command -v rc-status >/dev/null; then
     echo openrc
     i=0; while [ $i -lt 300 ] && { grep -qsxE "openrc|rc" /proc/[0-9]*/comm || rc-status -a 2>/dev/null | grep -q "\[ *starting"; }; do sleep 1; i=$((i + 1)); done; [ $i = 0 ] || echo "bootstate: waited ${i} s for openrc" >&2
@@ -4296,7 +4335,10 @@ restored_journal() {
         rm -rf "$d"; RJ_NOTE="no journal: its disks don't mount, logs/restored-journal-mount.log"; return
     fi
     HT_MOUNTED=$DST_MP
+    # (SteamOS: /var/log is a bind of home's .steamos/offload/var/log, and
+    # var's own var/log an empty mount point: docs/design/steamos.md.)
     j=$DST_MP/var/log/journal
+    [[ -d $DST_MP/home/.steamos/offload/var/log/journal ]] && j=$DST_MP/home/.steamos/offload/var/log/journal
     id=$(grep -aoE 'bootid=[0-9a-f]{32}' "$R/logs/restored-serial.log" | tail -n 1 | cut -d= -f2)
     if [[ ! -d $j ]]; then
         RJ_NOTE="no journal: no /var/log/journal on the restored root"
@@ -4392,8 +4434,9 @@ phase_verify() {
     local t0=$SECONDS
     CONSOLE_KEY=$ckey vm_up "${dst[0]}" "$R/logs/restored-serial.log" --snapshot "${fw[@]}" "${dvfw[@]}" "${BS2_VFW[@]}" "${extra_dst[@]}"
     if ! vm_wait "$gkey"; then
+        local pn="its QEMU had ended"; [[ -z $(ht_qemus "$R") ]] || pn=$(port_note "$PORT")
         snap_hold "$R"; vm_down "$gkey"; restored_journal
-        bad "the restored disk boots by itself (no SSH; logs/restored-serial.log; $RJ_NOTE)"; return
+        bad "the restored disk boots by itself (no SSH: $pn; logs/restored-serial.log; $RJ_NOTE)"; return
     fi
     ok "the restored disk boots by itself, SSH with the guest's key"
     easyos_boot restored $((SECONDS - t0))

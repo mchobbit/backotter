@@ -2357,14 +2357,20 @@ pub fn build_with(
     let mut raw_sources = crate::qubes::raw_volumes(&mut dm, &lvm, qubes.as_ref(), &activated.lvs);
     let inactive = crate::qubes::inactive_lvs(&lvm, &dm, qubes.as_ref(), dom0);
     crate::qubes::warn_inactive(sys, &inactive, &activated);
+    // ZimaOS (crate::zimaos): its refusals, all made before its raw
+    // partitions are marked; None for any other system.
+    let zimaos_pre = crate::zimaos::live_pre(sys, os.and_then(|o| o.get("ID")), &disks, &mountinfo);
     // Raw GPT partitions (crate::rawpart, docs/design/gnome-os.md GN3): by
     // the rule the system's detection chooses.
-    raw_sources.extend(crate::rawpart::mark(
-        sys,
-        &mut disks,
-        &mountinfo,
-        &crate::rawpart::rule_for(os.and_then(|o| o.get("ID"))),
-    ));
+    raw_sources.extend(match os.and_then(|o| o.get("ID")) {
+        // ZimaOS: p1-p6 by name, type and fixed PARTUUID, marked (and read
+        // for their SHA-256) only when nothing is refused.
+        Some(crate::zimaos::OS_ID) => match &zimaos_pre {
+            Some(z) if !z.refused() => crate::zimaos::mark(sys, &mut disks, &mountinfo, false),
+            _ => Vec::new(),
+        },
+        id => crate::rawpart::mark(sys, &mut disks, &mountinfo, &crate::rawpart::rule_for(id)),
+    });
     let loops = section(&[Kind::Loop], &|d| {
         Some(("backing_file", Value::from(d.b.loop_backing_file.clone())))
     });
@@ -2608,6 +2614,24 @@ pub fn build_with(
     );
     if let Some(p) = &puppy {
         sources = p.sources.clone();
+    }
+    // ZimaOS (crate::zimaos): the backup's tree is p7 at /mnt/overlay and
+    // p8 at /var/lib/casaos_data (not /DATA, its alias), beside the raw
+    // partitions; never the squashfs `/`.
+    let zimaos = zimaos_pre.map(|z| {
+        crate::zimaos::live_with(
+            sys,
+            z,
+            &crate::zimaos::LiveInput {
+                os_id: os.and_then(|o| o.get("ID")),
+                disks: &disks,
+                mounts: &mountinfo,
+                sources: &sources,
+            },
+        )
+    });
+    if let Some(z) = &zimaos {
+        sources.clone_from(&z.sources);
     }
     // EasyOS (crate::easyos): the working partition at /mnt/<dev> and the
     // FAT, never the merged overlay `/`.
@@ -2977,6 +3001,7 @@ pub fn build_with(
     let boot = crate::snapcore::add_to_boot(boot, snapcore.as_ref());
     let boot = crate::tinyhat::add_to_boot(boot, tinyhat.as_ref());
     let boot = crate::puppy::add_to_boot(boot, puppy.as_ref());
+    let boot = crate::zimaos::add_to_boot(boot, zimaos.as_ref());
     let boot = crate::easyos::add_to_boot(boot, easyos.as_ref());
     let boot = crate::qubes::add_to_boot(boot, crate::qubes::xen_json(sys));
     let boot = crate::sysupdate::add_to_boot(boot, sysupdate.as_ref());

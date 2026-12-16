@@ -201,6 +201,14 @@ fn main() -> ExitCode {
         // Reads and writes nothing but its report: load's boot stage on
         // GNOME OS (load/gnomeos.rs).
         Some("gnomeos-check") => ExitCode::from(bko_holt::load::gnomeos::main(&args[1..])),
+        // Reads and writes nothing but its report: load's boot stage on
+        // ZimaOS (load/zimaos.rs).
+        Some("zimaos-check") => ExitCode::from(bko_holt::load::zimaos::main(&args[1..])),
+        // Reads one disk's GPT for the ZimaOS dump's scan of this machine's
+        // disks, in a process of its own (zimaos.rs `host_disks`).
+        Some(bko_holt::zimaos::READ_GPT) => {
+            ExitCode::from(bko_holt::zimaos::read_gpt_main(&args[1..]))
+        }
         Some("rawpart-stage") => ExitCode::from(bko_holt::rawpart::main(&args[1..])),
         Some("write-table") => ExitCode::from(bko_holt::load::writetable::main(&args[1..])),
         Some("rewrite") => ExitCode::from(bko_holt::load::rewrite::main(&args[1..])),

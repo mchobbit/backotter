@@ -595,6 +595,8 @@ class GuestLock(EnvCase):
            "BUILD_VM_PORT=2999 BUILD_VM_MODE=snapshot\nfetch() { MEDIA=(m.img); }\n")
         wr(os.path.join(self.w, "bko-bin", "fakebsd", "restic-bko"), "r\n", 0o755)
         wr(os.path.join(self.w, "holt-bin", "fakebsd", "bko-holt"), "h\n", 0o755)
+        # every image carries bko-rescue (docs/design/rescue-tui.md): the builder checks it first
+        wr(os.path.join(self.w, "rescue-bin", "fakebsd", "bko-rescue"), "b\n", 0o755)
         set_generation(self.w, "fakevm", "12" * 32)
         wr(os.path.join(self.w, "vms", "fakevm", "id_ed25519"), "key\n")
         self.path = os.path.join(self.t, "path")

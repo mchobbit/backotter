@@ -99,12 +99,20 @@ disk_serial() {
 
 # The one disk with INTERNAL_SERIAL, by name.
 internal_disk() {
-    local found d
+    local found d v
     found=$(lsblk -dnro NAME,SERIAL | awk -v s="$INTERNAL_SERIAL" '$2 == s { print $1 }')
     # lsblk gets some disks' serials from udev, which Alpine doesn't run.
     if [[ -z $found ]]; then
         for d in /sys/block/*; do
             [[ $(cat "$d/serial" "$d/device/serial" 2>/dev/null | tr -d ' \n') == "$INTERNAL_SERIAL" ]] && found+=${d##*/}$'\n'
+        done
+        # A SATA disk has no such file: its SCSI page 0x80, where lsblk has no
+        # serial for it, as backshot1's has_disk (there: why ATA alone, and
+        # whole).
+        [[ -n $found ]] || for d in /sys/block/*; do
+            read -r v 2>/dev/null <"$d/device/vendor" || continue
+            [[ $v == ATA && -z $(lsblk -dno SERIAL "/dev/${d##*/}" 2>/dev/null | tr -d ' ') ]] || continue
+            [[ $(tail -c +5 "$d/device/vpd_pg80" 2>/dev/null | LC_ALL=C tr -c ' -~' '?' | tr -d ' ') == "$INTERNAL_SERIAL" ]] && found+=${d##*/}$'\n'
         done
         found=${found%$'\n'}
     fi
@@ -426,6 +434,22 @@ is_sysupdate() {
     [[ -n $v ]] || return 1
     compgen -G "$SYSUPDATE_D/*.transfer" >/dev/null
 }
+# KDE Linux (docs/design/kde-linux.md), a sysupdate image of its own kind, as
+# bko-holt dump finds it (holt/src/sysupdate.rs, KDE_OS_ID and
+# KDE_IMAGE_PATTERN): os-release's ID=kde-linux, and its image transfer
+# 50-root-x86-64-erofs.transfer (MatchPattern=kde-linux_@v.erofs).  No
+# slots: the btrfs top level at /system holds an erofs image file per
+# version (kde-linux_V.erofs), each version's /etc layer (etc.mstack.v) and
+# @system, the running /; the tree is the layout's (the top level, and the
+# ESP at @system/boot), with no raw partition.  Its delta proxy,
+# kde-linux-sysupdated (.socket, enabled), is held with sysupdate's units
+# (KDELINUX_MASK).
+is_kdelinux() {
+    local id
+    id=$(. /etc/os-release 2>/dev/null && echo "${ID:-}") || return 1
+    [[ $id == kde-linux ]] && is_sysupdate && [[ -e $SYSUPDATE_D/50-root-x86-64-erofs.transfer ]]
+}
+KDELINUX_MASK="kde-linux-sysupdated.socket kde-linux-sysupdated.service"
 # sysupdate's daemons, which run on any desktop (GNOME Software asks them)
 # without an update under way: systemd-sysupdated (updatectl's jobs, each a
 # systemd-sysupdate worker) and fwupd (firmware, whose update moves the
@@ -444,16 +468,18 @@ SYSUPDATE_MASK="systemd-sysupdate-update.timer systemd-sysupdate-update.service 
 # busy): a stop would cut a firmware flash short.  The person keeps GNOME
 # Software's automatic updates off for the whole run (README.md).
 sysupdate_hold_updates() {
-    local u
+    local u mask=$SYSUPDATE_MASK kde=
     is_sysupdate || return 0
-    for u in systemd-sysupdate-update.timer systemd-sysupdate-reboot.timer systemd-sysupdated.service fwupd.service; do
+    # KDE Linux: its delta proxy's socket and service too (KDELINUX_MASK).
+    if declare -F is_kdelinux >/dev/null && is_kdelinux; then kde=$KDELINUX_MASK mask+=" $KDELINUX_MASK"; fi
+    for u in systemd-sysupdate-update.timer systemd-sysupdate-reboot.timer systemd-sysupdated.service fwupd.service $kde; do
         if systemctl is-active -q "$u"; then systemctl stop "$u"; say "stopped $u for this boot"; fi
     done
     # shellcheck disable=SC2086
-    if systemctl mask --runtime $SYSUPDATE_MASK >/dev/null 2>&1; then
-        say "masked for this boot (--runtime, in /run): $SYSUPDATE_MASK"
+    if systemctl mask --runtime $mask >/dev/null 2>&1; then
+        say "masked for this boot (--runtime, in /run): $mask"
     else
-        say "WARNING: couldn't mask $SYSUPDATE_MASK: an update could start under this"
+        say "WARNING: couldn't mask $mask: an update could start under this"
     fi
 }
 # Puppy Linux (docs/design/puppy.md: TrixiePup64 Wayland, a frugal install
@@ -635,6 +661,10 @@ root_source() { findmnt -nro SOURCE "$(root_mount)"; }
 # UPDATER_DAEMONS.  bs1-backup and bs1-verify hold them off for the boot they
 # run in; the person disables them for longer (README.md).
 UPDATERS="uupd rpm-ostreed-automatic bootc-fetch-apply-updates vanilla-updates atomupd rauc systemd-sysupdate-update systemd-sysupdate-reboot"
+# KDE Linux's delta proxy (docs/design/kde-linux.md, "The run" 2): socket-
+# activated, its service runs only while sysupdate downloads through it.
+# Its socket is held by sysupdate_hold_updates (KDELINUX_MASK).
+UPDATERS+=" kde-linux-sysupdated"
 # Where bs1-backup and bs1-verify mount, read-only, the filesystems an ABRoot
 # system mounts nowhere (backup_sources' "from": null), as each one's mount
 # hint says: RO_MOUNTS/boot/init and RO_MOUNTS/part-future.  The tree binds
@@ -1661,8 +1691,8 @@ swap_names() {
 # it ended: systemd's is-system-running once it's running or degraded (no
 # job left: a unit that times out, such as systemd-networkd-wait-online's
 # 120 s, has failed by then), FreeBSD's /etc/rc, Slackware's rc.M or
-# PCLinuxOS's rc or Puppy's rc.services once it's done, dinit once no service
-# is changing state; no-systemd at once on any other init (OpenRC, runit, s6,
+# PCLinuxOS's rc or Puppy's rc.services once it's done, dinit or 66 once no
+# service is changing state; no-systemd at once on any other init (OpenRC, runit, s6,
 # Shepherd, the other sysvinits), which nothing here looks at.  "unknown" (or
 # the state it was still in) and false if the boot didn't finish by then.  bs1-backup
 # waits for it before its baseline, bs1-verify before its checks, so both
@@ -1729,8 +1759,53 @@ dinit_services() {
         want == "failed" && box ~ /X/ { print name }
         END { exit !NR }'
 }
+# 66 (Obarun, docs/design/obarun.md): PID 1 is 66-scandir.  `66 status`
+# lists every tree's services, "|-NAME (pid=N|done, state=Enabled, ...)";
+# `66 status NAME`'s Status line says what one is doing: "enabled, up (pid
+# 767) since 2s by boot", "enabled, done since 4s by boot", or starting,
+# stopping, finishing, restarting while it changes.
+is_66() { command -v 66 >/dev/null && [[ $(pid1_name) == 66-scandir ]]; }
+# (Its callers ask `command -v 66` first, so that a caller's copy of one of
+# them without is_66 beside it, as the tests take them, never reaches it.)
+# s66_services changing|failed: the enabled services in that state (failed:
+# neither up nor done, nor changing).  False when 66 lists none.  `66
+# status`'s tree has each one's pid or done but not what it is doing, and
+# `66 status` takes one service (its usage, 0.9.2.0), so one call each.
+# Every call is bounded: one that doesn't answer in time counts as changing
+# (and failed), and ends the pass, as the next ones would hang as well.
+s66_services() {
+    local names n st rc
+    names=$(timeout -k 5 10 66 status 2>/dev/null | awk '{ gsub(/\033\[[0-9;]*m/, "") }
+        /^[|`]-[^ ]+ \(pid=.*state=Enabled/ { sub(/^[|`]-/, ""); sub(/ .*$/, ""); print }') || true
+    [[ -n $names ]] || return 1
+    for n in $names; do
+        rc=0
+        st=$(timeout -k 5 10 66 status "$n" 2>/dev/null) || rc=$?
+        if [[ $rc -eq 124 || $rc -eq 137 ]]; then echo "$n"; return 0; fi
+        st=$(awk '{ gsub(/\033\[[0-9;]*m/, "") } sub(/^Status *: */, "") { print; exit }' <<<"$st")
+        if [[ $st =~ (^|[^a-z])(starting|stopping|finishing|restarting)([^a-z]|$) ]]; then
+            [[ $1 != changing ]] || echo "$n"
+        elif [[ $1 == failed && ! $st =~ ^enabled,\ (up\ \(pid\ [0-9]+\)|done)( |$) ]]; then
+            echo "$n"
+        fi
+    done
+}
 system_settled() {
-    local s=''
+    local s='' end
+    if command -v 66 >/dev/null && is_66; then
+        # At most 60 passes 5 s apart, and 5 minutes all told.
+        end=$((SECONDS + 300))
+        for _ in $(seq 60); do
+            if ! s=$(s66_services changing); then s=unknown
+            elif [[ -z $s ]]; then echo 66-finished; return 0
+            else s="66: ${s//$'\n'/ } changing"
+            fi
+            (( SECONDS + 5 < end )) || break
+            sleep 5
+        done
+        echo "$s"
+        return 1
+    fi
     if is_dinit; then
         for _ in $(seq 60); do
             if ! s=$(dinit_services changing); then s=unknown
@@ -1788,6 +1863,7 @@ failed_units() {
     # Puppy's and EasyOS's busybox init keeps no failed services: nothing.
     if is_puppy || is_easyos; then return 0
     elif is_dinit; then dinit_services failed | LC_ALL=C sort
+    elif command -v 66 >/dev/null && is_66; then s66_services failed | LC_ALL=C sort
     elif command -v systemctl >/dev/null; then
         systemctl --failed --no-legend --no-pager --plain 2>/dev/null | awk '{ print $1 }' | LC_ALL=C sort
     elif command -v herd >/dev/null; then
@@ -1802,6 +1878,7 @@ failed_units_by() {
     if is_puppy || is_easyos; then return 1
     elif [[ $OSTYPE == freebsd* ]]; then echo rc.d
     elif is_dinit; then echo dinit
+    elif command -v 66 >/dev/null && is_66; then echo 66
     elif command -v systemctl >/dev/null; then echo systemd
     elif command -v herd >/dev/null; then echo shepherd
     else return 1
@@ -2041,7 +2118,7 @@ unlock_klog() {
 }
 
 # unlock_how NAME HOW: how this boot opened the volume the record names, HOW
-# being the record's S, D, E, N, B, Z, G, P, R or K (family S's Ubuntu ZFS keystore):
+# being the record's S, D, E, N, B, Z, G, P, R, U or K (family S's Ubuntu ZFS keystore):
 # drive (the backup drive's key), typed, or fetched (E, K: the key was
 # copied, but couldn't be tested); or T, an own volume by its TPM2 token
 # (the record's own NAME:UUID:tpm2): own (the token opened it) or typed.
@@ -2128,8 +2205,26 @@ unlock_how() {
         else echo typed
         fi
         ;;
+    U)
+        # KDE Linux (bs1-luks, family U): the global addon's rd.luks.key
+        # makes systemd-cryptsetup-generator mount the drive at keydev-NAME,
+        # as S's crypttab does.  But gpt-auto opens the root by a unit of its
+        # own (systemd-cryptsetup@root): two cryptsetup units at this boot
+        # are the unit-name collision (docs/design/kde-linux.md, "Unlocking
+        # from the drive"), whichever opened it.
+        if [[ $(cryptsetup_units | grep -c .) -gt 1 ]]; then echo two-units
+        else unlock_how "$name" S
+        fi
+        ;;
     *) echo unknown ;;
     esac
+}
+
+# cryptsetup_units: the systemd-cryptsetup@ units this boot's journal names
+# (the initrd's too), one a line, escaped as systemd names them.
+cryptsetup_units() {
+    journalctl -b -q --no-pager -o export -u 'systemd-cryptsetup@*.service' 2>/dev/null |
+        sed -n 's/^_\{0,1\}\(SYSTEMD_\)\{0,1\}UNIT=\(systemd-cryptsetup@.*\.service\)$/\2/p' | LC_ALL=C sort -u
 }
 
 # layout_zfs_passphrase LAYOUT: the ZFS encryption roots that ask.

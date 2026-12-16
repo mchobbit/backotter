@@ -1522,6 +1522,56 @@ class FsLimine(unittest.TestCase):
         self.assertIn(f"DIFF missing: 1: boot/{self.M}/linux-cachyos/initramfs", out)
 
 
+class FsObarun(unittest.TestCase):
+    """judge.py fs over what load's boot stage does on Obarun (HoltTest1
+    obarun1): the ESP is /boot; grub-install --bootloader-id=obarun writes
+    EFI/obarun/grubx64.efi again (obarun1: the same bytes, a new mtime),
+    load renews EFI/BOOT/BOOTX64.EFI, mkinitcpio -P rebuilds
+    initramfs-linux.img and grub-mkconfig rewrites /boot/grub."""
+
+    SRC = {"boot": meta("dir"), "boot/EFI": meta("dir"), "boot/EFI/obarun": meta("dir"),
+           "boot/EFI/obarun/grubx64.efi": meta("file"), "boot/EFI/BOOT": meta("dir"),
+           "boot/EFI/BOOT/BOOTX64.EFI": meta("file"), "boot/vmlinuz-linux": meta("file"),
+           "boot/amd-ucode.img": meta("file"), "boot/initramfs-linux.img": meta("file"),
+           "boot/grub": meta("dir"), "boot/grub/grub.cfg": meta("file"),
+           "boot/syslinux": meta("dir"), "boot/syslinux/splash.png": meta("file")}
+
+    judge = Fs.judge
+
+    def change(self, changes):
+        a = copy.deepcopy(self.SRC)
+        for p, kw in changes.items():
+            a[p].update(kw)
+        return self.judge(self.SRC, a)
+
+    def test_the_boot_stage(self):
+        rc, out = self.change({"boot/EFI/obarun/grubx64.efi": {"mtime": 2}, "boot/EFI/obarun": {"mtime": 2},
+                               "boot/EFI/BOOT/BOOTX64.EFI": {"sha256": "cd", "mtime": 2},
+                               "boot/initramfs-linux.img": {"sha256": "cd", "mtime": 2}, "boot/grub/grub.cfg": {"sha256": "cd"}})
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("DIFF", out)
+        self.assertIn("grub-install writes the loader in an ESP at /boot (Obarun: obinstall's --bootloader-id=obarun)): 2: "
+                      "boot/EFI/obarun/grubx64.efi, boot/EFI/obarun\n", out)
+
+    def test_the_rest_of_boot_still_counts(self):
+        """The kernel, the microcode, syslinux's splash and another
+        distribution's EFI directory aren't the boot stage's."""
+        src = dict(self.SRC, **{"boot/EFI/arch": meta("dir"), "boot/EFI/arch/grubx64.efi": meta("file")})
+        a = copy.deepcopy(src)
+        for p in ("boot/vmlinuz-linux", "boot/amd-ucode.img", "boot/syslinux/splash.png", "boot/EFI/arch/grubx64.efi"):
+            a[p].update({"sha256": "cd"})
+        rc, out = self.judge(src, a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF content: 4: boot/EFI/arch/grubx64.efi, boot/amd-ucode.img, boot/syslinux/splash.png, boot/vmlinuz-linux", out)
+
+    def test_a_missing_loader_still_counts(self):
+        a = copy.deepcopy(self.SRC)
+        del a["boot/EFI/obarun/grubx64.efi"]
+        rc, out = self.judge(self.SRC, a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF missing: 1: boot/EFI/obarun/grubx64.efi", out)
+
+
 class FsGentoo(unittest.TestCase):
     """judge.py fs over what load's boot stage does on Gentoo (G5):
     grub-install writes EFI/gentoo/grubx64.efi in an ESP at /efi (gentoo)

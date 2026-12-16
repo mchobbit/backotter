@@ -104,6 +104,29 @@ pub fn enter() -> Result<Namespace, String> {
     Err("a private mount namespace is Linux's alone".into())
 }
 
+/// FROM bind-mounted at TO (in this process's namespace: call `enter`
+/// first), then remounted nosuid, nodev, noexec: no device node or
+/// set-user-ID file under it acts.
+///
+/// # Errors
+///
+/// mount(2)'s.
+#[cfg(target_os = "linux")]
+pub fn bind(from: &str, to: &Path) -> std::io::Result<()> {
+    use sys::{MS_BIND, MS_NODEV, MS_NOEXEC, MS_NOSUID, MS_REMOUNT};
+    let to = to
+        .to_str()
+        .ok_or_else(|| std::io::Error::other("not UTF-8"))?;
+    sys::mount(Some(from), to, None, MS_BIND, None)?;
+    sys::mount(
+        None,
+        to,
+        None,
+        MS_REMOUNT | MS_BIND | MS_NOSUID | MS_NODEV | MS_NOEXEC,
+        None,
+    )
+}
+
 #[cfg(target_os = "linux")]
 fn read(p: &str) -> Result<String, String> {
     std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))
@@ -233,6 +256,8 @@ mod sys {
     pub(super) const MS_NOSUID: c_ulong = 2;
     pub(super) const MS_NODEV: c_ulong = 4;
     pub(super) const MS_NOEXEC: c_ulong = 8;
+    pub(super) const MS_REMOUNT: c_ulong = 32;
+    pub(super) const MS_BIND: c_ulong = 4096;
     pub(super) const MS_REC: c_ulong = 16384;
     pub(super) const MS_PRIVATE: c_ulong = 1 << 18;
     const CLONE_NEWNS: c_int = 0x0002_0000;

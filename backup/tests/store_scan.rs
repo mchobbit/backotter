@@ -270,3 +270,59 @@ fn bko_store_and_bko_rescue_find_the_store() {
     );
     assert!(out.status.success(), "bko-rescue didn't find the store");
 }
+
+/// `Machine::pin` (root only: store-scan.sh runs it as root, with
+/// `--ignored`, in its mount namespace, after the proof above): the
+/// repository's path for rustic-bko stays in the machine's folder when
+/// another user renames `backotter/` and puts a link in its place, and the
+/// mount is nosuid, nodev, noexec.  A machine folder another user owns
+/// (the proof's, the test user's) is refused.
+#[test]
+#[ignore = "root only: store-scan.sh runs it"]
+fn pinned_repository_as_root() {
+    let Some(top) = env_path("BKO_BACKUP_TEST_SCAN_TOP") else {
+        return;
+    };
+    assert_eq!(bko_holt::sys::euid(), 0, "run as root");
+    let top = std::fs::canonicalize(top).unwrap();
+    let s = Store::open(&top, &bko_holt::report::rfc3339(now())).unwrap();
+    let e = s.machine(&InstallId::parse(ID).unwrap()).unwrap_err();
+    assert!(e.contains("is owned by user"), "{e}");
+    eprintln!("the test user's machine folder, as root: {e}");
+
+    let id = InstallId::parse("pin-test").unwrap();
+    let m = s.machine(&id).unwrap();
+    std::fs::create_dir(m.path().join("repo")).unwrap();
+    let t = std::env::temp_dir().join(format!("bkob-bb4-pin-{}", std::process::id()));
+    std::fs::create_dir(&t).unwrap();
+    let at = t.join("machine");
+    let repo = m.pin(&at).unwrap();
+    assert_eq!(repo, at.join("repo"));
+    let info = std::fs::read_to_string("/proc/thread-self/mountinfo").unwrap();
+    let mounts = bko_holt::mounts::parse_mountinfo(&info);
+    let mnt = bko_backup::ns::mount_at(&mounts, &at).unwrap();
+    assert_eq!(Path::new(&mnt.target), at);
+    for o in ["nosuid", "nodev", "noexec"] {
+        assert!(mnt.options.split(',').any(|x| x == o), "{}", mnt.options);
+    }
+
+    // backotter/ moved aside and a link put in its place, as another user
+    // who can write the drive's top could do while the run goes on.
+    let elsewhere = t.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let store = top.join("backotter");
+    let moved = top.join("backotter.moved");
+    std::fs::rename(&store, &moved).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &store).unwrap();
+    std::fs::write(repo.join("config"), "x").unwrap();
+    let landed = moved.join("machines/pin-test/repo/config");
+    let ok = landed.is_file() && std::fs::read_dir(&elsewhere).unwrap().count() == 0;
+    std::fs::remove_file(&store).unwrap();
+    std::fs::rename(&moved, &store).unwrap();
+    let st = Command::new("umount").arg(&at).status().unwrap();
+    assert!(st.success());
+    std::fs::remove_dir_all(m.path()).unwrap();
+    std::fs::remove_dir_all(&t).unwrap();
+    assert!(ok, "the write didn't land in the machine's own folder");
+    eprintln!("pinned: the write went to {}", landed.display());
+}

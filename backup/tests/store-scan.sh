@@ -10,7 +10,8 @@
 # one GPT partition (bko-store scans partitions, not bare loop devices),
 # attaches it (losetup -P) and, in a mount namespace of its own (so no one
 # else sees the mount), puts ext4 on the partition, mounts it at WORK/mnt
-# for this user, and runs the test as this user there.  The loop device is
+# for this user, and runs the test as this user there, then its root-only
+# part (Machine::pin's bind mount) as root.  The loop device is
 # detached and the image removed on every way out.  Nothing else on the
 # host is touched: the scan runs with --no-mount.
 set -euo pipefail
@@ -46,4 +47,8 @@ setpriv --reuid="$uid" --regid="$gid" --init-groups -- env -i HOME="$home" PATH=
     BKO_HOLT_TEST_TMP="$tmp" LANG=C.UTF-8 \
     BKO_BACKUP_TEST_SCAN_TOP="$mnt" BKO_BACKUP_TEST_RUSTIC="$rustic" BKO_BACKUP_TEST_RESCUE="$rescue" \
     "$exe" --nocapture --test-threads=1
+echo "store-scan.sh: Machine::pin, as root"
+env -i HOME=/root PATH="$path" TMPDIR="$tmp" BKO_HOLT_TEST_TMP="$tmp" LANG=C.UTF-8 \
+    BKO_BACKUP_TEST_SCAN_TOP="$mnt" \
+    "$exe" --ignored --exact pinned_repository_as_root --nocapture --test-threads=1
 ' store-scan "$img" "$mnt" "$(id -u)" "$(id -g)" "$exe" "$rustic" "$rescue" "$work/tmp" "$HOME" "$PATH"

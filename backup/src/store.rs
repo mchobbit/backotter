@@ -16,15 +16,21 @@
 //!
 //! The drive may be one other users can write to (a desktop's
 //! automounted drive), and this tool runs as root, so nothing here
-//! follows a symbolic link or opens a FIFO: every directory is opened
-//! `O_NOFOLLOW | O_NONBLOCK` and checked to be one, and every name below
-//! it is reached through that open directory (`/proc/self/fd/N/NAME`),
-//! never by a path a link could redirect.  Files are written as state.rs
-//! writes its own (a new file, synced, renamed over the old, the directory
-//! synced), but with no `chmod` of anything, which FAT and exFAT refuse.
+//! follows a symbolic link or opens a device node or FIFO: each name is
+//! first held `O_PATH | O_NOFOLLOW`, its type checked, and only a
+//! directory or plain file opened (again, through that descriptor), and
+//! every name below a directory is reached through the open directory
+//! (`/proc/self/fd/N/NAME`), never by a path a link could redirect.  Files
+//! are written as state.rs writes its own (a new file, synced, renamed
+//! over the old, the directory synced), but with no `chmod` of anything,
+//! which FAT and exFAT refuse.  A machine's folder others could write is
+//! refused, and rustic-bko gets the repository through a bind mount of the
+//! folder held open (`Machine::pin`), not by its path on the drive.
 //!
 //! `/var/log/backotter/<UTC stamp>/` (the newest 30 kept) is the same
 //! kind of folder (`Logs`), its runs copied into the store's `logs/`.
+//! Each run's folder holds `RUN_MARK`; only those are pruned, so
+//! bko-stick-backup's runs in a machine folder both tools write stay.
 
 use crate::installid::InstallId;
 use crate::rustic::parse::Snapshot;
@@ -48,6 +54,11 @@ pub const LOGS: &str = "logs";
 pub const LOG_DIR: &str = "/var/log/backotter";
 /// How many runs' logs are kept, on the machine and in the store.
 pub const LOGS_KEPT: usize = 30;
+/// The file in each run's folder this tool made (`Logs::new_run`): only
+/// those are pruned, never bko-stick-backup's in a machine folder both
+/// tools write.
+pub const RUN_MARK: &str = "bko-backup.run";
+const RUN_MARK_TEXT: &str = "A bko-backup run's logs: it keeps its newest 30 runs.\n";
 
 /// The most of store.json read.
 const STORE_JSON_MAX: u64 = 64 << 10;
@@ -86,19 +97,21 @@ computer's README.txt.
 
 // ---- directories reached without following links ----------------------------
 
-/// `O_NOFOLLOW | O_NONBLOCK` (Linux's differ by architecture; bko-holt's
-/// sys.rs keeps the same table): a link is refused, a FIFO doesn't block.
+/// Linux's `open(2)` flags this module uses (they differ by architecture;
+/// bko-holt's ovlorigin.rs keeps the same table).
 #[cfg(target_os = "linux")]
-const NOFOLLOW_NONBLOCK: i32 = if cfg!(any(
-    target_arch = "aarch64",
-    target_arch = "arm",
-    target_arch = "powerpc",
-    target_arch = "powerpc64"
-)) {
-    0o100_000 | 0o4000
-} else {
-    0o400_000 | 0o4000
-};
+mod oflag {
+    const ARM_FLAGS: bool = cfg!(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ));
+    pub(super) const NOFOLLOW: i32 = if ARM_FLAGS { 0o100_000 } else { 0o400_000 };
+    pub(super) const DIRECTORY: i32 = if ARM_FLAGS { 0o40_000 } else { 0o200_000 };
+    pub(super) const NONBLOCK: i32 = 0o4000;
+    pub(super) const PATH: i32 = 0o10_000_000;
+}
 
 /// A directory held open: every name in it is reached through it.
 #[derive(Debug)]
@@ -108,46 +121,112 @@ struct Dir {
     shown: PathBuf,
 }
 
-/// Opens P without following a link at its last component and without
-/// blocking on a FIFO; None when nothing is there.
+/// What P is, held by an `O_PATH | O_NOFOLLOW` descriptor: nothing on the
+/// drive is opened for reading (a device node's open can act, a FIFO's
+/// blocks) before its type is known, and a link is held as itself, never
+/// followed.  None when nothing is there.
 #[cfg(target_os = "linux")]
-fn open_nofollow(p: &Path, shown: &Path) -> Result<Option<File>, String> {
+fn open_path(p: &Path, shown: &Path) -> Result<Option<(File, std::fs::Metadata)>, String> {
     use std::os::unix::fs::OpenOptionsExt;
-    match std::fs::OpenOptions::new()
+    let f = match std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(NOFOLLOW_NONBLOCK)
+        .custom_flags(oflag::PATH | oflag::NOFOLLOW)
         .open(p)
     {
-        Ok(f) => Ok(Some(f)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        // ELOOP: the last component is a link.
-        Err(e) if e.raw_os_error() == Some(40) => {
-            Err(format!("{} is a symbolic link", shown.display()))
-        }
-        Err(e) => Err(format!("{}: {e}", shown.display())),
-    }
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", shown.display())),
+    };
+    let m = f
+        .metadata()
+        .map_err(|e| format!("{}: {e}", shown.display()))?;
+    Ok(Some((f, m)))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn open_nofollow(_: &Path, shown: &Path) -> Result<Option<File>, String> {
+fn open_path(_: &Path, shown: &Path) -> Result<Option<(File, std::fs::Metadata)>, String> {
     Err(format!("{}: the store is Linux's", shown.display()))
+}
+
+/// The `O_PATH` descriptor F opened again for reading (FLAGS added),
+/// through `/proc/self/fd/N`: the same file, whatever its name names now.
+#[cfg(target_os = "linux")]
+fn reopen(f: &File, flags: i32, shown: &Path) -> Result<File, String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags | oflag::NONBLOCK)
+        .open(format!("/proc/self/fd/{}", f.as_raw_fd()))
+        .map_err(|e| format!("{}: {e}", shown.display()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn reopen(_: &File, _: i32, shown: &Path) -> Result<File, String> {
+    Err(format!("{}: the store is Linux's", shown.display()))
+}
+
+#[cfg(target_os = "linux")]
+const REOPEN_DIR: i32 = oflag::DIRECTORY;
+#[cfg(not(target_os = "linux"))]
+const REOPEN_DIR: i32 = 0;
+
+/// What M (a link not followed) is, for a refusal.
+fn kind_error(m: &std::fs::Metadata, shown: &Path, want: &str) -> String {
+    if m.file_type().is_symlink() {
+        format!("{} is a symbolic link", shown.display())
+    } else {
+        format!("{} isn't {want}", shown.display())
+    }
+}
+
+/// The plain file at P, open for reading; None when nothing is there.
+fn open_file(p: &Path, shown: &Path) -> Result<Option<File>, String> {
+    let Some((f, m)) = open_path(p, shown)? else {
+        return Ok(None);
+    };
+    if !m.is_file() {
+        return Err(kind_error(&m, shown, "a plain file"));
+    }
+    reopen(&f, 0, shown).map(Some)
 }
 
 impl Dir {
     /// The directory at P (its last component not a link).
     fn open(p: &Path) -> Result<Self, String> {
-        let f = open_nofollow(p, p)?.ok_or_else(|| format!("{} isn't there", p.display()))?;
-        Self::checked(f, p.to_path_buf())
+        Self::at_path(p, p.to_path_buf())?.ok_or_else(|| format!("{} isn't there", p.display()))
     }
 
-    fn checked(f: File, shown: PathBuf) -> Result<Self, String> {
-        let m = f
-            .metadata()
-            .map_err(|e| format!("{}: {e}", shown.display()))?;
+    /// The directory at P, a link anywhere on the way followed (a system
+    /// path only root can change, such as `/var/log`).
+    fn open_following(p: &Path) -> Result<Self, String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(REOPEN_DIR)
+            .open(p)
+            .map_err(|e| format!("{}: {e}", p.display()))?;
+        let m = f.metadata().map_err(|e| format!("{}: {e}", p.display()))?;
         if !m.is_dir() {
-            return Err(format!("{} isn't a directory", shown.display()));
+            return Err(format!("{} isn't a directory", p.display()));
         }
-        Ok(Dir { f, shown })
+        Ok(Dir {
+            f,
+            shown: p.to_path_buf(),
+        })
+    }
+
+    /// The directory at P (named SHOWN in messages), held by `open_path`
+    /// and opened for reading only once it is known to be one.
+    fn at_path(p: &Path, shown: PathBuf) -> Result<Option<Self>, String> {
+        let Some((f, m)) = open_path(p, &shown)? else {
+            return Ok(None);
+        };
+        if !m.is_dir() {
+            return Err(kind_error(&m, &shown, "a directory"));
+        }
+        let f = reopen(&f, REOPEN_DIR, &shown)?;
+        Ok(Some(Dir { f, shown }))
     }
 
     /// NAME in it, through the open directory.
@@ -176,11 +255,7 @@ impl Dir {
     /// The directory NAME in it, if there is one.
     fn sub_existing(&self, name: &str) -> Result<Option<Self>, String> {
         name_ok(name)?;
-        let shown = self.shown(name);
-        match open_nofollow(&self.at(name), &shown)? {
-            Some(f) => Self::checked(f, shown).map(Some),
-            None => Ok(None),
-        }
+        Self::at_path(&self.at(name), self.shown(name))
     }
 
     /// Whether NAME is there, as anything (a link not followed).
@@ -192,18 +267,20 @@ impl Dir {
         }
     }
 
+    /// Whether NAME is a plain file (a link not followed).
+    fn has_file(&self, name: &str) -> bool {
+        std::fs::symlink_metadata(self.at(name)).is_ok_and(|m| m.is_file())
+    }
+
     /// The plain file NAME, up to MAX bytes; None when it isn't there.
     fn read(&self, name: &str, max: u64) -> Result<Option<Vec<u8>>, String> {
         let shown = self.shown(name);
-        let Some(f) = open_nofollow(&self.at(name), &shown)? else {
+        let Some(f) = open_file(&self.at(name), &shown)? else {
             return Ok(None);
         };
         let m = f
             .metadata()
             .map_err(|e| format!("{}: {e}", shown.display()))?;
-        if !m.is_file() {
-            return Err(format!("{} isn't a plain file", shown.display()));
-        }
         if m.len() > max {
             return Err(format!("{} is over {max} bytes", shown.display()));
         }
@@ -382,11 +459,79 @@ impl Store {
     /// It can't be made, or is a link or not a directory.
     pub fn machine(&self, id: &InstallId) -> Result<Machine, String> {
         let dir = self.machines.sub(id.as_str(), 0o700)?;
+        // The repository is handed to rustic-bko by path (`Machine::pin`
+        // keeps every folder above this one out of it): no one else may
+        // put a link where repo/ is.  FAT and exFAT have no links, and
+        // their owner and modes are only the mount's options.
+        if fs_type(&dir.f).is_none_or(|t| !NO_OWNERS.contains(&t.as_str())) {
+            only_ours(&dir)?;
+        }
         Ok(Machine {
             path: dir.shown.clone(),
             dir,
         })
     }
+}
+
+/// File systems with no owners, modes or links of their own.
+const NO_OWNERS: [&str; 3] = ["vfat", "msdos", "exfat"];
+
+/// The type of the file system F is on (its `mnt_id` in
+/// `/proc/self/fdinfo`, found in this thread's mountinfo); None when it
+/// can't be told.
+#[cfg(target_os = "linux")]
+fn fs_type(f: &File) -> Option<String> {
+    use std::os::fd::AsRawFd;
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", f.as_raw_fd())).ok()?;
+    let id: u32 = info
+        .lines()
+        .find_map(|l| l.strip_prefix("mnt_id:"))?
+        .trim()
+        .parse()
+        .ok()?;
+    let mi = std::fs::read_to_string("/proc/thread-self/mountinfo").ok()?;
+    bko_holt::mounts::parse_mountinfo(&mi)
+        .into_iter()
+        .find(|m| m.id == id)
+        .map(|m| m.fstype)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fs_type(_: &File) -> Option<String> {
+    None
+}
+
+/// DIR is owned by this process's user (root in a run) and no one else
+/// can write to it.
+fn only_ours(dir: &Dir) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = dir
+        .f
+        .metadata()
+        .map_err(|e| format!("{}: {e}", dir.shown.display()))?;
+    let me = bko_holt::sys::euid();
+    if m.uid() != me {
+        let who = if me == 0 {
+            "root".to_string()
+        } else {
+            format!("user {me}")
+        };
+        return Err(format!(
+            "{} is owned by user {}, not {who}: its owner could put a link where repo/ is \
+             (chown it to {who}, or remove it)",
+            dir.shown.display(),
+            m.uid()
+        ));
+    }
+    if m.mode() & 0o022 != 0 {
+        return Err(format!(
+            "{} can be written by other users (mode {:o}): one could put a link where repo/ \
+             is (chmod go-w it)",
+            dir.shown.display(),
+            m.mode() & 0o7777
+        ));
+    }
+    Ok(())
 }
 
 /// A machine's folder in a store.
@@ -401,8 +546,10 @@ impl Machine {
         &self.path
     }
 
-    /// The repository's path (`repo/`), for rustic-bko; `rustic-bko init`
-    /// makes it.
+    /// The repository's path (`repo/`) on the drive, as messages, the
+    /// README and bko-store name it; `rustic-bko init` makes it.  rustic-bko
+    /// itself is given `pin`'s path: this one goes through folders other
+    /// users may rename or replace while the run goes on.
     ///
     /// # Errors
     ///
@@ -410,6 +557,52 @@ impl Machine {
     pub fn repo(&self) -> Result<PathBuf, String> {
         self.dir.sub_existing(REPO)?;
         Ok(self.path.join(REPO))
+    }
+
+    /// The machine's folder, the very one held open, bind-mounted at AT
+    /// (made 0700 when missing; a folder in the run's own mount namespace,
+    /// under `/run/bko-backup`), then remounted nosuid, nodev, noexec; the
+    /// repository's path through it (`AT/repo`), for rustic-bko.  No
+    /// rename or link in the folders above the machine's (the drive's top,
+    /// `backotter/`, `machines/`, which other users may be able to write)
+    /// moves it, and `Store::machine` refused a machine folder others can
+    /// write, so none is put where repo/ is.
+    ///
+    /// # Errors
+    ///
+    /// repo/ is a link or not a directory, or the mount failed or isn't
+    /// the folder.
+    #[cfg(target_os = "linux")]
+    pub fn pin(&self, at: &Path) -> Result<PathBuf, String> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        self.repo()?;
+        match std::fs::DirBuilder::new().mode(0o700).create(at) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("can't make {}: {e}", at.display())),
+        }
+        crate::ns::bind(&format!("/proc/self/fd/{}", self.dir.f.as_raw_fd()), at).map_err(|e| {
+            format!(
+                "can't mount {} at {}: {e}",
+                self.path.display(),
+                at.display()
+            )
+        })?;
+        let want = self
+            .dir
+            .f
+            .metadata()
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        let got = std::fs::symlink_metadata(at).map_err(|e| format!("{}: {e}", at.display()))?;
+        if (got.dev(), got.ino()) != (want.dev(), want.ino()) {
+            return Err(format!(
+                "{} isn't {} after the mount",
+                at.display(),
+                self.path.display()
+            ));
+        }
+        Ok(at.join(REPO))
     }
 
     /// backups.txt rewritten from the repository's snapshots (`backups_txt`).
@@ -470,7 +663,7 @@ impl Logs {
             .and_then(|n| n.to_str())
             .ok_or_else(|| format!("{} names no folder", p.display()))?;
         Ok(Logs {
-            dir: Dir::open(parent)?.sub(name, 0o700)?,
+            dir: Dir::open_following(parent)?.sub(name, 0o700)?,
         })
     }
 
@@ -479,7 +672,8 @@ impl Logs {
     }
 
     /// A new run's folder (0700), named STAMP, or `STAMP-2`, `STAMP-3`, ...
-    /// when that is taken; its name.
+    /// when that is taken, with this tool's mark (`RUN_MARK`) in it; its
+    /// name.
     ///
     /// # Errors
     ///
@@ -497,7 +691,9 @@ impl Logs {
             if self.dir.has(&name)? {
                 continue;
             }
-            self.dir.sub(&name, 0o700)?;
+            self.dir
+                .sub(&name, 0o700)?
+                .write(RUN_MARK, RUN_MARK_TEXT.as_bytes(), 0o600)?;
             return Ok(name);
         }
         Err(format!(
@@ -511,26 +707,31 @@ impl Logs {
         self.dir.shown(name)
     }
 
-    /// Removes the runs' folders but the newest KEEP (by name) and EXCEPT
-    /// (the run's own, newest or not: a clock set back names it earlier);
-    /// anything not named as a run's folder is left alone.  The names
+    /// Removes this tool's runs' folders but the newest KEEP (by name) and
+    /// EXCEPT (the run's own, newest or not: a clock set back names it
+    /// earlier).  Only a folder named as a run's and holding `RUN_MARK` is
+    /// this tool's: bko-stick-backup's runs in a machine folder both tools
+    /// share (bko-stick-restore finds the machine's disks by their
+    /// layout.json), links and anything else are left alone.  The names
     /// removed.
     ///
     /// # Errors
     ///
     /// The folder can't be listed, or one couldn't be removed.
     pub fn prune(&self, keep: usize, except: &str) -> Result<Vec<String>, String> {
+        let ours =
+            |n: &str| matches!(self.dir.sub_existing(n), Ok(Some(d)) if d.has_file(RUN_MARK));
         let runs: Vec<String> = self
             .dir
             .names()?
             .into_iter()
-            .filter(|n| is_log_name(n) && n != except)
+            .filter(|n| is_log_name(n) && n != except && ours(n))
             .collect();
         let keep_others = keep.saturating_sub(1);
         let n = runs.len().saturating_sub(keep_others);
         let mut gone = Vec::new();
         for name in runs.into_iter().take(n) {
-            // remove_dir_all removes a link itself, never what it names.
+            // A folder (no link: `ours`); remove_dir_all follows no link in it.
             std::fs::remove_dir_all(self.dir.at(&name))
                 .map_err(|e| format!("can't remove {}: {e}", self.dir.shown(&name).display()))?;
             gone.push(name);
@@ -574,28 +775,26 @@ const COPY_DEPTH: usize = 8;
 fn copy_tree(src: &Dir, to: &Dir, depth: usize) -> Result<u64, String> {
     let mut n = 0;
     for name in src.names()? {
+        // The run's mark: new_run gave the copy its own.
+        if depth == 0 && name == RUN_MARK {
+            continue;
+        }
         let shown = src.shown(&name);
-        let Some(f) = open_nofollow(&src.at(&name), &shown).or_else(|e| {
-            // A link is left out, not an error.
-            if e.ends_with("is a symbolic link") {
-                Ok(None)
-            } else {
-                Err(e)
-            }
-        })?
-        else {
+        // Links, devices, FIFOs and sockets are left out, never opened.
+        let Some((held, m)) = open_path(&src.at(&name), &shown)? else {
             continue;
         };
-        let m = f
-            .metadata()
-            .map_err(|e| format!("{}: {e}", shown.display()))?;
         if m.is_dir() {
             if depth < COPY_DEPTH {
-                let sub_src = Dir::checked(f, shown)?;
+                let sub_src = Dir {
+                    f: reopen(&held, REOPEN_DIR, &shown)?,
+                    shown,
+                };
                 let sub_to = to.sub(&name, 0o700)?;
                 n += copy_tree(&sub_src, &sub_to, depth + 1)?;
             }
         } else if m.is_file() {
+            let f = reopen(&held, 0, &shown)?;
             let dest = to.shown(&name);
             let copied = (|| {
                 let mut out = new_file(&to.at(&name), 0o600)?;
@@ -879,10 +1078,12 @@ pub fn readme(r: &Readme<'_>) -> String {
         if os.is_empty() { "unknown system" } else { &os }
     ));
     line(&format!("Folder:      {id}"));
+    // bko-stick-backup's line, which bko-stick-restore reads in a folder
+    // both tools write: "Last backup: YYYYMMDD-HHMMSS (UTC)".
     line(&format!(
-        "Last checked backup: {} ({}), read back and checked",
-        backup_name(c.utc.0),
-        when(c)
+        "Last backup: {} (UTC), {}, read back and checked",
+        log_stamp(c.utc.0),
+        backup_name(c.utc.0)
     ));
     line(&format!("Checked snapshot: {}", c.id));
     for p in &partial {
@@ -1162,7 +1363,9 @@ mod tests {
         );
         assert!(t.contains(&format!("\nFolder:      {id}\n")));
         assert!(t.contains(&format!("\nChecked snapshot: {}\n", c.id)));
-        assert!(t.contains("Last checked backup: bko2612152359 (2026-12-15 23:59 UTC)"));
+        assert!(t.contains(
+            "\nLast backup: 20261215-235900 (UTC), bko2612152359, read back and checked\n"
+        ));
         assert!(t.contains(
             "Newest backup: bko2612162359 (2026-12-16 23:59 UTC), snapshot dddddddd,\nNOT checked"
         ));
@@ -1275,6 +1478,21 @@ mod tests {
                 created
             );
             s.machine(&id).unwrap();
+            // A machine folder others can write: refused (one could put a
+            // link where repo/ is).  0755 is fine.
+            let set = |mode: u32| {
+                std::fs::set_permissions(m.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            set(0o775);
+            let e = s.machine(&id).unwrap_err();
+            assert!(
+                e.contains("can be written by other users (mode 775)"),
+                "{e}"
+            );
+            set(0o757);
+            assert!(s.machine(&id).is_err());
+            set(0o755);
+            s.machine(&id).unwrap();
             std::fs::remove_dir_all(&d).unwrap();
         }
 
@@ -1368,6 +1586,7 @@ mod tests {
         }
 
         #[test]
+        #[allow(clippy::too_many_lines, reason = "one folder's runs, step after step")]
         fn runs_logs() {
             use std::os::unix::fs::symlink;
             let d = tmp("logs");
@@ -1411,6 +1630,19 @@ mod tests {
                 std::fs::metadata(to.join("run.log")).unwrap().mode() & 0o077,
                 0
             );
+            // The copy is marked as this tool's run, by new_run.
+            assert_eq!(
+                std::fs::read_to_string(to.join(RUN_MARK)).unwrap(),
+                RUN_MARK_TEXT
+            );
+            // A device node or FIFO in a run's folder is left out, never
+            // opened (a FIFO's open would block).
+            let fifo = var.run_path(&b).join("fifo");
+            let st = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(st.success());
             // The same run again: a name of its own.
             assert_eq!(logs.copy_run(&run).unwrap().0, "20261216-010203-2");
             // A "-2" run keeps its stamp, takes the next free name.
@@ -1419,8 +1651,13 @@ mod tests {
                 ("20261216-010203-3".into(), 0)
             );
 
+            assert!(!logs.run_path("20261216-010203-3").join("fifo").exists());
+
             // Pruning: 3 kept, the run's own (here not the newest: a clock
-            // set back) and the 2 newest others, by name.
+            // set back) and the 2 newest others, by name; only this tool's
+            // (marked) runs, never a link, nor bko-stick-backup's runs (no
+            // mark: its layout.json and RESULT are how bko-stick-restore
+            // finds the machine).
             for i in 0..6 {
                 var.new_run(&format!("2026121{i}-000000")).unwrap();
             }
@@ -1428,12 +1665,19 @@ mod tests {
             let target = d.join("target");
             std::fs::create_dir(&target).unwrap();
             std::fs::write(target.join("f"), "").unwrap();
+            std::fs::write(target.join(RUN_MARK), "").unwrap();
             symlink(&target, var.path().join("20261201-000000")).unwrap();
+            let stick = var.path().join("20261209-000000");
+            std::fs::create_dir(&stick).unwrap();
+            std::fs::write(stick.join("layout.json"), "{}").unwrap();
+            std::fs::write(stick.join("RESULT"), "PASS\n").unwrap();
+            // A mark that isn't a plain file doesn't count.
+            let fake = var.path().join("20261208-000000");
+            std::fs::create_dir_all(fake.join(RUN_MARK)).unwrap();
             let gone = var.prune(3, "20261210-000000").unwrap();
             assert_eq!(
                 gone,
                 [
-                    "20261201-000000",
                     "20261211-000000",
                     "20261212-000000",
                     "20261213-000000",
@@ -1450,6 +1694,9 @@ mod tests {
             assert_eq!(
                 left,
                 [
+                    "20261201-000000",
+                    "20261208-000000",
+                    "20261209-000000",
                     "20261210-000000",
                     "20261216-010203",
                     "20261216-010203-2",
@@ -1457,6 +1704,7 @@ mod tests {
                 ]
             );
             assert!(target.join("f").exists());
+            assert!(stick.join("layout.json").exists());
             std::fs::remove_dir_all(&d).unwrap();
         }
     }

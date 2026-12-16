@@ -814,13 +814,28 @@ Where this spec left it open:
   (another program's `backotter/`, or a later schema) is refused and
   nothing is written.  The machine's folder is made 0700.
 - The drive may be writable by other users (a desktop's automounted
-  drive) and the tool runs as root: no link is followed and no FIFO
-  opened.  Each folder is opened `O_NOFOLLOW | O_NONBLOCK` and checked,
-  every name in it is reached through that open folder
-  (`/proc/self/fd/N/NAME`), and a file is written as the state files are
-  (new, synced, renamed over the old, the folder synced), so a link at
-  its name is replaced, never written through.  Nothing is `chmod`ed
-  (FAT and exFAT refuse it): modes are given at creation.
+  drive) and the tool runs as root: no link is followed and no device
+  node or FIFO opened.  Each name is first held `O_PATH | O_NOFOLLOW`
+  and its type checked; only a folder or plain file is then opened,
+  through that descriptor.  Every name in a folder is reached through
+  the open folder (`/proc/self/fd/N/NAME`), and a file is written as the
+  state files are (new, synced, renamed over the old, the folder
+  synced), so a link at its name is replaced, never written through.
+  Nothing is `chmod`ed (FAT and exFAT refuse it): modes are given at
+  creation.
+- rustic-bko is handed the repository by path, so that path must not
+  go through anything another user can change during the run.
+  `Machine::pin` bind-mounts the machine's folder, the one held open, at
+  a folder in the run's namespace (under `/run/bko-backup`), remounted
+  nosuid, nodev, noexec, and rustic-bko gets `<there>/repo`: renaming
+  the drive's top, `backotter/` or `machines/` and putting a link in
+  their place moves nothing.  BB6's step 15 uses it, never
+  `Machine::repo`'s path on the drive (that one is for messages, the
+  README and bko-store).  A machine folder this tool's user doesn't own,
+  or that group or others can write, is refused with what to do (chown,
+  chmod go-w), except on FAT and exFAT (`vfat`, `msdos`, `exfat` in
+  mountinfo), which have no links and whose owner and modes are the
+  mount's options.
 - The store's README.txt is the tool's own text, true of both tools
   (bko-store's says the password is stored nowhere; a machine that backs
   itself up keeps it in `/var/lib/backotter`).  Whichever tool makes the
@@ -841,10 +856,17 @@ Where this spec left it open:
 - Logs: a run's folder is `YYYYMMDD-HHMMSS` (UTC, bko-stick-backup's
   stamp; `-2`, `-3`, ... on a clash), 0700, in `/var/log/backotter` and
   in the store's `logs/`, where step 15 copies the run's folder (plain
-  files 0600, folders 0700, links left out).  The newest 30 are kept in
-  both (this spec said so of `/var/log/backotter` only; a daily timer
-  would otherwise grow the store's without end), never the run's own
-  folder pruned, whatever the clock says.
+  files 0600, folders 0700, links, devices and FIFOs left out).  Each
+  run's folder holds a mark, `bko-backup.run`.  The newest 30 marked
+  ones are kept in both (this spec said so of `/var/log/backotter` only;
+  a daily timer would otherwise grow the store's without end), never the
+  run's own folder pruned, whatever the clock says.  Folders without the
+  mark are never pruned: a machine folder bko-stick-backup also writes
+  keeps its runs, whose `layout.json` and `RESULT` are how
+  bko-stick-restore finds the machine's disks.
+- The machine's README.txt carries bko-stick-backup's `Last backup:
+  YYYYMMDD-HHMMSS (UTC)` line (the checked snapshot's time, and its
+  backups.txt name), which bko-stick-restore shows as the newest backup.
 - Proof: backup/tests/store_files.rs (backups.txt line for line against
   `bko-store backups-txt`; bko-store's own scanner, `store_machines`,
   and `machine-info` reading a store this wrote; a store `bko-store
@@ -856,7 +878,10 @@ Where this spec left it open:
   (rescue_found.py): its found list's row, the password opening the
   repository, Which backup? listing the machine's backups.  `--no-mount`
   (a wrapper adds it for bko-rescue) so a shared host's other disks are
-  never mounted.
+  never mounted.  Then, as root in that namespace, `Machine::pin`: the
+  test user's machine folder refused, and a write through the pinned
+  path landing in the machine's folder after `backotter/` was moved
+  aside and replaced by a link.
 
 ## Stick update
 

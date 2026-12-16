@@ -5202,7 +5202,8 @@ pub fn grub_env_block(dev: &str, vars: &Value) -> Result<Cmd, String> {
 /// source's mkfs (dosfstools 3.0.28's, PCLinuxOS's) didn't align, its size no
 /// multiple of a cluster, takes `-a`: the same FAT, sectors and clusters.
 /// A FAT whose sector count isn't whole 63-sector tracks takes `-g`
-/// (`fat_geometry`), or it comes out short.
+/// (`fat_geometry`), or it comes out short; one that is takes it on an NVMe
+/// target, or it fills its partition (F5).
 pub fn mkfs_fat(dev: &str, c: &Value) -> Vec<String> {
     let mut a = vec!["mkfs.fat".to_string()];
     let spc = num(c, "sectors_per_cluster").unwrap_or(0);
@@ -5230,7 +5231,7 @@ pub fn mkfs_fat(dev: &str, c: &Value) -> Vec<String> {
             a.extend([f.into(), n.to_string()]);
         }
     }
-    if let Some((heads, spt)) = fat_geometry(c) {
+    if let Some((heads, spt)) = fat_geometry(c, dev) {
         a.extend(["-g".into(), format!("{heads}/{spt}")]);
     }
     if let Some(m) = num(c, "media") {
@@ -5240,23 +5241,32 @@ pub fn mkfs_fat(dev: &str, c: &Value) -> Vec<String> {
     a
 }
 
-/// The `-g HEADS/SECTORS` mkfs.fat is told for the FAT C, if any.
+/// The `-g HEADS/SECTORS` mkfs.fat is told for the FAT C on DEV, if any.
 /// mkfs.fat (dosfstools 4.x) rounds the filesystem's sector count down to
 /// whole tracks of the disk's geometry (its man page, `-g`), which the
 /// target reports: QEMU's disks and the BIOS translation have 63 sectors to
 /// a track.  A source FAT of whole 63-sector tracks keeps its size there
-/// and is told nothing, as before, its geometry the target's.  Any other is
-/// told a geometry whose sectors per track divide its count, the one its
-/// source most likely had: mkfs.fat's own for a disk without one, where
+/// and is told nothing, as before, its geometry the target's; on an NVMe
+/// target (`reports_64_32`), which reports 32 sectors to a track, it is
+/// told 63 (F5, the user's decision of 2026-12-16): left to the device's
+/// 64/32, mkfs.fat made it whole 32-sector tracks, which in a partition of
+/// whole MiB is the whole partition, more than the source's.  Its heads are
+/// mkfs.fat's own for a FAT of that size where those have 63-sector tracks,
+/// else 255 (LBA-Assist's): the dump doesn't hold the source's.  Any other
+/// FAT is told a geometry whose sectors per track divide its count, the one
+/// its source most likely had: mkfs.fat's own for a disk without one, where
 /// that divides it (`mkfs_fat_default_geometry`: an image file's, as Tiny
 /// Hat's 16 MiB ESP of 32768 sectors has, 2/32, which a 63-sector disk made
 /// 32760); else Linux's 64/32 for a disk that reports none (NVMe's, a
 /// virtio disk's without one), where 32 divides it; else the largest
 /// sectors per track up to 63 that do.
-fn fat_geometry(c: &Value) -> Option<(u64, u64)> {
-    let total = num(c, "total_sectors").filter(|&t| t > 0 && t % 63 != 0)?;
+fn fat_geometry(c: &Value, dev: &str) -> Option<(u64, u64)> {
+    let total = num(c, "total_sectors").filter(|&t| t > 0)?;
     let bps = num(c, "bytes_per_sector").filter(|&b| b > 0).unwrap_or(512);
     let (heads, spt) = mkfs_fat_default_geometry(total.saturating_mul(bps));
+    if total % 63 == 0 {
+        return reports_64_32(dev).then_some((if spt == 63 { heads } else { 255 }, 63));
+    }
     Some(if total % spt == 0 {
         (heads, spt)
     } else if total % 32 == 0 {
@@ -5264,6 +5274,12 @@ fn fat_geometry(c: &Value) -> Option<(u64, u64)> {
     } else {
         (heads, (1..=63).rev().find(|s| total % s == 0).unwrap_or(1))
     })
+}
+
+/// Whether DEV is on a disk Linux gives 64 heads and 32 sectors to a track
+/// whatever its size: an NVMe namespace (the nvme driver's `getgeo`).
+fn reports_64_32(dev: &str) -> bool {
+    dev.strip_prefix("/dev/nvme").is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 /// The heads and sectors per track mkfs.fat 4.2 gives a disk of BYTES that

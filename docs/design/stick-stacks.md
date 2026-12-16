@@ -1510,7 +1510,14 @@ and test_bs2_slim lacked deepin25 (main fails it too, 536d3aa3).
 - arch-gptauto publish: a vm-store publish, which the second controller
   doesn't do; for the Mac.
 - zorin18 stored dump: not confirmed.
-- F5, F6: not done.
+- F5: built (the user's decision of 2026-12-16): `fat_geometry` tells an
+  NVMe target (`/dev/nvmeN…`) `-g H/63` for a FAT of whole 63-sector
+  tracks, so the restored FAT has the source's sector count instead of
+  filling its partition (64/32 from the nvme driver); other targets as
+  before.  The BPB's heads are mkfs.fat's for that size (63-sector rows),
+  else 255: the dump doesn't record the source's.  Judge comparison owed
+  (Q40's UEFI guests: their ESPs' `total_sectors` now the source's).
+- F6: not done.
 - t2 self-test on b40936c2 (timed out, no result) and the full holt suite
   on 077b1394: not run to the end.
 - Possibly flaky: atimesback.rs ~553, rootmeta.rs ~1992.

@@ -2056,6 +2056,58 @@ fn mkfs_fat_keeps_a_sector_count_of_part_tracks() {
         assert!(s <= 63 && t % s == 0, "{t}: {s}");
     }
 }
+/// F5 (the user's decision of 2026-12-16): a FAT of whole 63-sector tracks
+/// (made on a QEMU disk) restored onto an NVMe target, which reports 64/32,
+/// is told 63 sectors to a track, so mkfs.fat rounds its partition down to
+/// the source's count instead of filling it; on other targets it is told
+/// nothing, as before.  Its heads are mkfs.fat's own for that size where
+/// those have 63-sector tracks, else 255.  A count of part 63-sector tracks
+/// gets the same -g on NVMe as anywhere.
+#[test]
+fn mkfs_fat_keeps_whole_63_sector_tracks_on_nvme() {
+    let fat = |total: Option<u64>, dev: &str| {
+        let t = total.map_or(String::new(), |t| format!(r#","total_sectors":{t}"#));
+        let c = format!(
+            r#"{{"fat_bits":32,"uuid":"1234-ABCD","bytes_per_sector":512,"sectors_per_cluster":8,"fats":2,"fat_sectors":1024,"reserved_sectors":32,"hidden_sectors":2048,"media":"0xf8"{t}}}"#
+        );
+        mkfs_fat(dev, &crate::json::parse(&c).unwrap()).join(" ")
+    };
+    let g = |t: u64, dev: &str| {
+        let f = fat(Some(t), dev);
+        let w: Vec<&str> = f.split(' ').collect();
+        w.iter().position(|&x| x == "-g").map(|i| w[i + 1].to_string())
+    };
+    assert_eq!(
+        fat(Some(1_048_572), "/dev/nvme0n1p1"),
+        "mkfs.fat -F 32 -i 1234ABCD -S 512 -s 8 -f 2 -R 32 -h 2048 -g 32/63 -M 0xf8 /dev/nvme0n1p1"
+    );
+    // 63-sector tracks on NVMe: mkfs.fat's heads for the size where its
+    // table has 63 sectors to a track (256 MiB to 4032 MiB), else 255.
+    assert_eq!(g(1_048_572, "/dev/nvme1n1p3").as_deref(), Some("32/63")); // 512 MiB
+    assert_eq!(g(614_376, "/dev/nvme0n1p1").as_deref(), Some("16/63")); // 300 MiB
+    assert_eq!(g(32_760, "/dev/nvme0n1p1").as_deref(), Some("255/63")); // 16 MiB
+    assert_eq!(g(16_777_152, "/dev/nvme0n1p1").as_deref(), Some("255/63")); // 8 GiB
+    assert_eq!(g(1_050_624 / 2016 * 2016, "/dev/nvme0n1p1").as_deref(), Some("32/63")); // whole 32- and 63-sector tracks
+    // Elsewhere, as before: no -g, the target's own geometry.
+    for dev in ["/dev/sdq1", "/dev/vdb1", "/dev/md127", "/dev/mapper/nvme0n1p1", "/dev/nvme-fabrics"] {
+        assert_eq!(g(1_048_572, dev), None, "{dev}");
+    }
+    // No count: nothing on any target.
+    assert!(!fat(None, "/dev/nvme0n1p1").contains(" -g "));
+    // Part 63-sector tracks: the same -g on NVMe as on any other target.
+    for t in [32_768_u64, 1_048_576, 1_000_005] {
+        assert_eq!(g(t, "/dev/nvme0n1p1"), g(t, "/dev/sdq1"), "{t}");
+        assert!(g(t, "/dev/nvme0n1p1").is_some(), "{t}");
+    }
+    // What mkfs.fat makes of the partition: whole tracks of the -g's sectors
+    // (or 32, the NVMe's, with none), the source's count when it is told 63.
+    for (t, part) in [(1_048_572_u64, 1_048_576_u64), (614_376, 614_400), (32_760, 32_768)] {
+        let spt: u64 = g(t, "/dev/nvme0n1p1").unwrap().split_once('/').unwrap().1.parse().unwrap();
+        assert_eq!(part / spt * spt, t, "{t}");
+        assert_ne!(part / 32 * 32, t, "{t}: without -g it fills the partition");
+    }
+}
+
 /// OG4 C-LOAD (H7-09's -M, Linux): a FAT's media byte other than 0xf8 goes
 /// to mkfs.fat as the source's, in the spellings dump writes (0x-hex text,
 /// as the corpus's three 0xf0 BSD ESPs have it) and as a plain number.

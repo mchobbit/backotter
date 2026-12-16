@@ -2106,6 +2106,62 @@ too, unlocked by the drive (run `deepin-25-20261214-140342`).
   boot, and `cycle` refuses the run.  `bs1-adopt --luks-off` puts deepin's
   keyscript back.
 
+## KDE Linux: image files, an /etc layer per version, family U
+
+KDE Linux (docs/design/kde-linux.md, K10) is a sysupdate image too, with
+no slots: the btrfs top level at `/system` holds an erofs image file per
+version (`kde-linux_V.erofs`), each version's `/etc` layer
+(`etc.mstack.v/etc_V.mstack`) and `@system`, the running `/`; the ESP
+(systemd-boot, a UKI per version) is gpt-auto's automount at `/boot`.
+`is_kdelinux` (bs1-common) knows it by `ID=kde-linux` and its
+`50-root-x86-64-erofs.transfer`; everything of GNOME OS's above holds but
+the raw partitions, and:
+
+- **bs1-adopt** installs nothing (`image_system`: "KDE Linux").  Its `/etc`
+  changes (host name, sshd, the fixed host key, the LUKS record) land in the
+  booted version's layer only; an update copies it.  Adopt before the
+  update, or boot each version and adopt there too: adopt names the other
+  versions whose layer lacks the fixed host key.
+- **Updates held:** besides sysupdate's units, the delta proxy
+  `kde-linux-sysupdated` (.socket and .service: stopped, masked --runtime;
+  in `UPDATERS`).  KDE Linux has no update timer; leave Discover alone.
+- **Phase 1** also refuses what dump refuses for KDE Linux and a half
+  version (image without UKI or the other way round), and warns of a
+  hand-set `LoaderEntryDefault`.  `baseline/sysupdate.txt` has a
+  `kdeimage` line per version, `subvol PATH ro=` per subvolume and the
+  `quota` mode instead of slot and raw lines.
+- **bs1-manifest** maps the tree as HoltTest1's judge.py does
+  (`kdelinux_path`: the booted layer's `rw/data` is `etc/`, `@system/X` is
+  `X`, UKIs without their counter; `judge.py` is staged beside it) and holds
+  judge.py's `KDELINUX_KEPT` to the baseline's bytes: the image files, the
+  other versions' layers, `@system/etc`, systemd-boot, `loader.conf`, the
+  addons and the UKIs.
+- **bs1-verify** checks each version's image line, every subvolume with its
+  read-only flag (snapper's snapshots may come or go) and the quota mode
+  (`bs1-sysupdate kdelinux-check`); boot-check wants `/usr` to be the
+  version's image file.  `bs1-verify --boot` takes the older version by
+  `bootctl set-oneshot kde-linux_V.efi`, as GNOME OS's other slot.
+- **Unlocking from the drive (family U):** bs1-luks writes the global addon
+  `/boot/loader/addons/bs1-luks.addon.efi` (`ukify build` with the addon
+  stub; Secure Boot off) with `root=/dev/mapper/root rd.luks.name=UUID=root
+  rd.luks.key=UUID=PATH:LABEL=LABEL rd.luks.options=UUID=keyfile-timeout=30s`
+  (the name form).  The mapping has to be `root`: kde-linux-mount-generator
+  mounts the top level from `/dev/gpt-auto-root`, and the image's udev
+  rules (90-image-dissect.rules) link that only to a crypt mapping named
+  `root`; `root=` keeps gpt-auto from opening the root by a unit of its
+  own.  `BS1_LUKS_U_FORM=uuid` (family B's `rd.luks.uuid=UUID`, the
+  mapping `luks-UUID`) would leave the top level unmounted, and is kept for
+  the unit tests only.  `unlock_how U` fails a boot whose journal names
+  two cryptsetup units (`two-units`), and wants the drive's key device as
+  family S.  The rehearsal checks it; else the run is attended.
+  `bs1-adopt --luks-off` removes the addon.  A first boot that nobody types
+  at: `kdelinux-bootstrap.sh --unlock-from LABEL` leaves a one-off addon with
+  the same command line, `bs1-firstboot.addon.efi`; bs1-adopt removes it once
+  its own is on the ESP (family U, or own), `--luks-off` too, and family A
+  keeps it, saying so (without it every boot would ask).  With `BS1_LUKS=no`
+  it stays, named.  If the ESP isn't mounted at `/boot`, the file can't be
+  seen: own and `--luks-off` stop there, changing nothing.
+
 ## Raw volumes: Nobara's nobara_reserve
 
 Nobara 44's installer makes `nobara_reserve`, a read-only LV with no file

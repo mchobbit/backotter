@@ -557,6 +557,29 @@
    "import": "copy"
   },
   {
+   "id": "lib-kde-linux",
+   "os": "KDE Linux 202611270255",
+   "stack": "Calamares \"Encrypt system\" replay, updated from 202611240254: 4G ESP at /boot, LUKS2 -> btrfs with simple quotas (@system, an /etc layer and an erofs /usr image per version), systemd-boot, UKIs, systemd-sysupdate; family U",
+   "kind": "library",
+   "run": "kde-linux-202611270255-20261214-071653",
+   "origin_serial": "S7XMNF0Y787118",
+   "lane": "a100",
+   "attended": false,
+   "unlock": "drive",
+   "extra_checks": [
+    "luks-uuid",
+    "check-boot"
+   ],
+   "est_min": 79,
+   "notes": "Not in the old table (A100 pass 2026-12-14, os/kde's row 54; kde-linux.md, \"What K11 found\"). Already on the REST server, adopted to bs1-a100 (its own label: no relabel); its record is on the A100's drive (and Bigfoot's controller): the lane's save-run copies it here. check-boot of the default version only; the older one (202611240254) isn't booted. est: A 26 + B 53 (its round was 25 min: backup and read-back 20, restore 5).",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "import": "none"
+  },
+  {
    "id": "lib-rocky",
    "os": "Rocky 10.3",
    "stack": "Anaconda automatic: 600M ESP, xfs /boot, VG rlm on a plain partition (xfs root, home), SELinux enforcing",

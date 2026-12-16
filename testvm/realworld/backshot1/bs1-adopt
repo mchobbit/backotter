@@ -269,6 +269,30 @@ image_system() {
     esac
 }
 
+# kdelinux_layers: KDE Linux keeps an /etc layer per version
+# (/system/etc.mstack.v/etc_V.mstack/rw/data, the upper of that version's
+# /etc), and an update starts the new version's from the booted one's: what
+# adopt writes in /etc (the host name, sshd's settings and the fixed host
+# key, the sleep drop-in, the LUKS record) is in the booted version's alone.
+# Names each other version whose layer lacks the fixed host key, which a
+# boot of it (bs1-verify --boot, by bootctl set-oneshot) needs to answer as
+# this host: boot it and run adopt there too.  Reads only.
+KDELINUX_MSTACK=/system/etc.mstack.v
+kdelinux_layers() {
+    local d v booted lacking=()
+    booted=$(. /etc/os-release && echo "${IMAGE_VERSION:-}")
+    for d in "$KDELINUX_MSTACK"/etc_*.mstack; do
+        [[ -d $d ]] || continue
+        v=${d##*/etc_}; v=${v%.mstack}
+        [[ $v != "$booted" ]] || continue
+        cmp -s "$d/rw/data/ssh/ssh_host_ed25519_key.pub" "$keys/ssh_host_ed25519_key.pub" || lacking+=("$v")
+    done
+    echo "adopt's /etc changes are in version $booted's /etc layer ($KDELINUX_MSTACK/etc_$booted.mstack); an update made after this starts from it"
+    if [[ ${#lacking[@]} -gt 0 ]]; then
+        echo "bs1-adopt: WARNING: version(s) ${lacking[*]} have /etc layers of their own without the fixed host key: boot each (bootctl set-oneshot kde-linux_V.efi) and run bs1-adopt there too, before the backup" >&2
+    fi
+}
+
 pkg_install() {     # pkg_install DEBIAN FEDORA SUSE ARCH ALPINE VOID AERYNOS CHIMERA GENTOO SOLUS SLACKWARE MAGEIA, each one or more names
     local img
     # An ostree system's /usr is its image's, read-only: nothing is installed
@@ -1650,6 +1674,10 @@ luks_adopt || exit 1
 if [[ $truenas == yes ]]; then
     echo "== TrueNAS: a reboot, for the baseline"
     truenas_stamp
+fi
+if is_kdelinux; then
+    echo "== KDE Linux: each version's own /etc"
+    kdelinux_layers
 fi
 ssh-keygen -l -f /etc/ssh/ssh_host_ed25519_key.pub
 echo "bs1-adopt: done.  Tell Claude: \"Let's run BackShot1.\""

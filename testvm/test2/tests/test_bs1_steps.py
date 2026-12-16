@@ -136,6 +136,8 @@ class Case(TB.Case):
             else:
                 shutil.copy(f, self.here / f.name)
         (self.repo / "testvm/ostree_paths.py").symlink_to(BS1.parent.parent / "ostree_paths.py")
+        (self.repo / "testvm/holttest1d").mkdir()
+        (self.repo / "testvm/holttest1d/judge.py").symlink_to(BS1.parent.parent / "holttest1d/judge.py")
         exe(self.t / "bin/ssh", ssh_text())
         exe(self.t / "bin/scp", '#!/bin/sh\necho "scp $*" >>"$T/log"\n')
         exe(self.t / "bin/ping", '#!/bin/sh\necho x >>"$T/pings"\nexit 1\n')
@@ -188,7 +190,7 @@ class Stage(Case):
                 files = set(self.files_in(self.t / "stage.tar"))
                 for f in ("bs1-hold", "bs1-xcheck", "bs1-common", "bs1-restore", "bs1-verify", "bs1-rustic", "bs1.conf",
                           "bin/bko-holt", "bin/rustic-bko", "keys/authorized_keys", "keys/ssh_host_ed25519_key",
-                          "keys/rest-password", "ostree_paths.py"):
+                          "keys/rest-password", "ostree_paths.py", "judge.py"):
                     self.assertIn(f, files)
                 self.assertEqual(extra & files, extra)
                 if not extra:

@@ -113,14 +113,14 @@ Decided 2026-12-14 (decision 5). What it means:
 
 Show that today's `bko-holt` and `rustic-bko` (one build of each, staged on
 all three drives) do a full bare-metal round trip on real machines for every
-row of `testvm/realworld/backshot1/bs1-all/rows.json`: 50 library rows and 11
+row of `testvm/realworld/backshot1/bs1-all/rows.json`: 51 library rows and 11
 bootstrap rows, 11 more set aside (rows.json `waiting`, below).
 
 ## Testbeds and lanes
 
 | Lane | conf | Disk | Limits that steer rows | Rows (est. min) |
 |---|---|---|---|---|
-| a100 | `a100.conf` | Samsung 512 GB `S7XMNF0Y787118` | Secure Boot off (since 2026-12-01); its own runs from mybig512 | 35 library (955) |
+| a100 | `a100.conf` | Samsung 512 GB `S7XMNF0Y787118` | Secure Boot off (since 2026-12-01); its own runs from mybig512 (KDE Linux's from the REST server) | 36 library (1034) |
 | x13 | `x13.conf` | Micron 256 GB `214532A60C34` | 256 GB disk; stick in a laptop port, never a hub; USB Ethernet only | 12 library, 2 bootstrap (559) |
 | g3 | `g3.conf` | TWSC 512 GB SATA `TTSMA259LX00914` | the stick's switch (README, "g3's switch"); full runs so far: TUXEDO, ZimaOS, CentOS, Debian 14, Obarun, PCLinuxOS | 3 library, 9 bootstrap (635) |
 
@@ -201,7 +201,8 @@ Per row, rows.json's `unlock` says which way:
   doesn't matter; it stays the testbed's own. Ubuntu 26.10's row adopts after A
   (Q8), so its B is hands-free on the testbed's own label.
 - `drive`: a run or install adopted to this testbed's own drive (KaOS has
-  none, TUXEDO and Obarun on g3 and deepin on the x13 do, every bootstrap after its
+  none, TUXEDO and Obarun on g3, deepin on the x13 and KDE Linux on the A100
+  do, every bootstrap after its
   adopt).
 - `none`: no LUKS.
 
@@ -266,14 +267,15 @@ NAME, "serial": SERIAL}}, "rows": [ROW...]}`. A row:
 | `waiting` | string | set aside, and why: the driver skips the row |
 | `notes` | string | |
 
-**Classifying the 33 bootstraps.** A bootstrap row runs when the driver can do
+**Classifying the 36 bootstraps.** A bootstrap row runs when the driver can do
 it end to end from the stick, a person typing a passphrase at a boot being the
 one exception (NEED-PASSPHRASE). Anything else a person must do, an input the
 farm doesn't have, support that isn't on main, or hardware only another
 testbed has sets it aside with `waiting`:
 
-- 11 are covered by a library row (no reinstall): deepin, gentoo (two runs),
-  guix, kaos, mageia, neon, pika, slackware, steamos, tuxedo, void-zbm.
+- 14 are covered by a library row (no reinstall): debian14, deepin, gentoo
+  (two runs), guix, kaos, kdelinux, mageia, neon, obarun, pika, slackware,
+  steamos, tuxedo, void-zbm.
 - 11 are bootstrap rows: alma, anduinos, centos, easyos, kubuntu, nobara, pclinuxos,
   pearos, peppermint, puppy, ultramarine. Six of them have a passing library
   run (Kubuntu, EasyOS, Puppy, pearOS, AlmaLinux, Peppermint), but on
@@ -281,8 +283,10 @@ testbed has sets it aside with `waiting`:
   part of mybig512 is copied too, each can become a library row (Open
   points).
 - 11 wait: linuxlite, lubuntu, mocaccino, openmandriva,
-  parrot, q4os, sparky, xubuntu and zimaos have their support on an OS
-  branch not merged into main; rhel needs bko-holt support, a rehearsal and
+  parrot, q4os, sparky and xubuntu have their support on an OS branch not
+  merged into main; zimaos's is merged (2026-12-16), but BackShot1 backs
+  ZimaOS up offline only (`cycle-offline`), which bs1-all doesn't drive, and
+  its row isn't filled in yet; rhel needs bko-holt support, a rehearsal and
   the user's DVD; **FreeBSD is out**: the a100-bsd lane has its own stick, UFS drive
   and driver path, not trivially in.
 
@@ -327,9 +331,10 @@ layouts, then the rest; and ends on a row that needs nobody.
   `cycle --hold` and the first relabel); Bazzite, Proxmox, Void ZBM, Gentoo
   systemd LUKS, PikaOS LUKS (run pika-4-20261127-070909, the newest whose
   restore passed; 064355 isn't on mybig512); the other LUKS rows (Devuan to
-  Artix OpenRC); the plain ones; Gentoo OpenRC btrfs last. Guix LUKS goes
-  right after Alpine, before Aeon (user, 2026-12-14: front-load whatever may
-  need a person), as its GRUB may ask for the passphrase (rows.json).
+  Artix OpenRC); KDE Linux (its own run, drive unlock); the plain ones;
+  Gentoo OpenRC btrfs last. Guix LUKS goes right after Alpine, before Aeon
+  (user, 2026-12-14: front-load whatever may need a person), as its GRUB may
+  ask for the passphrase (rows.json).
 - **x13:** Vanilla OS (typed once per restored boot, steps mode), KaOS (the
   same), Kubuntu (typed at its first boot only), pearOS (typed at every
   boot); then deepin (its own run, drive unlock; its rollback entry, typed
@@ -374,7 +379,7 @@ Then, in order:
 0. **Read-only checks and the tools** (the session, no wipe):
    - each lane: `backshot1 --on LANE where`, `drive-info`, `entries` (the
      baseline count), `list` (KaOS's, deepin's and SteamOS's runs on the x13's drive,
-     TUXEDO's on g3's);
+     TUXEDO's on g3's, KDE Linux's on the A100's);
    - the tools: HoltTest2's static build of main's head and the promoted
      rustic-bko, into `~/backotter-work/bs1all/tools-STAMP/` with
      `SHA256SUMS` (`bs1-all start --tools DIR` takes it);
@@ -935,9 +940,9 @@ unattended stretch, now per lane.
 - **Controller state.** The Mac has no `~/.ssh/backshot1/rest-password` and
   no `~/backotter-work/backshot1-runs/`: the REST runs so far were driven
   from Bigfoot, the controller now (decision 5); what it needs by hand is
-  in the README ("BackShot1All", "On Bigfoot"). KaOS's, TUXEDO's, deepin's and
-  SteamOS's records come from their testbeds' drives by `save-run`; if a stick was
-  written anew since, they wait.
-- **OS branches** that still edit the old table (zimaos and others)
+  in the README ("BackShot1All", "On Bigfoot"). KaOS's, TUXEDO's, deepin's,
+  SteamOS's and KDE Linux's records come from their testbeds' drives by
+  `save-run`; if a stick was written anew since, they wait.
+- **OS branches** that still edit the old table (those not merged yet)
   will conflict with this file at their merge: their row is rows.json's (drop
   the table hunk, clear the row's `waiting`).

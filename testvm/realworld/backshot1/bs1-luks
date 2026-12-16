@@ -108,6 +108,26 @@
 #      zbm.hookroot= in VMLINUZ.EFI's embedded command line names (below,
 #      "Family Z").  ZFS encryption without ZFSBootMenu changes nothing and
 #      writes no record, as before: attended.
+#   U  KDE Linux (docs/design/kde-linux.md, "Unlocking from the drive"):
+#      its initrd is inside the UKI, with no crypttab, and gpt-auto opens
+#      the root.  root=/dev/mapper/root rd.luks.name=UUID=root,
+#      rd.luks.key=UUID=PATH:LABEL=LABEL and
+#      rd.luks.options=UUID=keyfile-timeout=WAITs go in a global
+#      command-line addon, LK_U_ADDON on the ESP (ukify build with
+#      systemd's addon stub), which every UKI's systemd-stub loads (Secure
+#      Boot off: unsigned) and the restore brings back with the ESP.  The
+#      root= keeps gpt-auto off the root (no systemd-cryptsetup@root of
+#      its own), and the mapping must be named root: KDE Linux's
+#      kde-linux-mount-generator mounts the top level from
+#      /dev/gpt-auto-root, which udev links (90-image-dissect.rules) only
+#      to a crypt mapping whose DM_NAME is root.  So family B's own form,
+#      BS1_LUKS_U_FORM=uuid (rd.luks.uuid=UUID, the mapping luks-UUID),
+#      leaves the top level unmounted, and two units for one root besides
+#      (read in the image, 202611240254); it is kept for a test only.
+#      unlock_how U fails a boot that ran two (below, "Family U").
+#      kdelinux-bootstrap.sh --unlock-from leaves a one-off addon with the
+#      same command line for the first boot, LK_U_FIRST_REL: adopt removes
+#      it once its own addon is there (lk_u_first_off).
 #   A  attended: anything else (non-systemd dracut under systemd or without
 #      GRUB's /etc/default/grub, mkinitfs, ostree, deepin if told so), and
 #      any install but Guix whose GRUB reads /boot from a LUKS volume (it
@@ -226,6 +246,16 @@ LK_R_CFG=
 LK_R_WHY=
 LK_GB=no
 LK_GB_UUIDS=
+# Family U (KDE Linux): the ESP (gpt-auto's automount), the global addon
+# on it, systemd's addon stub, the Secure Boot variable, and the form
+# (name: the mapping root, as gpt-auto names it; above).
+LK_U_ESP=/boot
+LK_U_ADDON_REL=loader/addons/bs1-luks.addon.efi
+# kdelinux-bootstrap.sh --unlock-from's one-off addon (its FIRST_REL).
+LK_U_FIRST_REL=loader/addons/bs1-firstboot.addon.efi
+LK_U_STUB=/usr/lib/systemd/boot/efi/addonx64.efi.stub
+LK_SECUREBOOT=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
+LK_U_FORM=${BS1_LUKS_U_FORM:-name}
 
 # deepin (docs/design/deepin.md): its root opens by initramfs-tools' cryptroot
 # with deepin's own keyscript, LK_DEEPIN_KS, which asks through Plymouth and
@@ -2416,12 +2446,172 @@ lk_sysupdate() {
     lk_put "$LUKS_REC" 644 "$(lk_record "$family" "$(lk_generator)" "$fstype" "" "${own_list[*]}" "$reason")"
 }
 
+# Family U: KDE Linux (bs1-common's is_kdelinux).
+#
+# lk_u_args UUID: the addon's command line for the root UUID, in LK_U_FORM.
+lk_u_args() {
+    local u=$1 a
+    a="rd.luks.key=$u=$LK_KEYSPEC rd.luks.options=$u=keyfile-timeout=${LUKS_WAIT}s"
+    if [[ $LK_U_FORM == name ]]; then echo "root=/dev/mapper/root rd.luks.name=$u=root $a"
+    else echo "rd.luks.uuid=$u $a"
+    fi
+}
+
+# lk_secure_boot: is Secure Boot on (the EFI variable's data byte is 1)?
+lk_secure_boot() {
+    [[ -r $LK_SECUREBOOT ]] && [[ $(od -An -tu1 -j4 -N1 "$LK_SECUREBOOT" 2>/dev/null | tr -d ' \n') == 1 ]]
+}
+
+# lk_u_addon ARGS: the global addon on the ESP, built with ARGS as its
+# .cmdline unless it has them already (ukify's bytes aren't the same twice:
+# the section is compared); False, saying why, if it can't.
+lk_u_addon() {
+    local args=$1 f=$LK_U_ESP/$LK_U_ADDON_REL tmp
+    if [[ -f $f ]] && [[ $(lk_pe_section "$f" .cmdline) == "$args" ]]; then
+        lk_say "$f has the command line already"
+        return 0
+    fi
+    tmp=$(mktemp -d) || return 1
+    if ! ukify build --stub "$LK_U_STUB" --cmdline "$args" --output "$tmp/addon.efi" >"$tmp/log" 2>&1; then
+        lk_err "ukify build of the addon failed: $(tail -n 3 "$tmp/log" | paste -s -d ' ' -)"
+        rm -rf "$tmp"
+        return 1
+    fi
+    if [[ $(lk_pe_section "$tmp/addon.efi" .cmdline) != "$args" ]]; then
+        lk_err "the addon ukify built hasn't the command line in its .cmdline section"
+        rm -rf "$tmp"
+        return 1
+    fi
+    # shellcheck disable=SC2015
+    lk_save "$f" && mkdir -p "${f%/*}" && cp "$tmp/addon.efi" "$f.bs1-new" && mv -f "$f.bs1-new" "$f" ||
+        { lk_err "couldn't write $f"; rm -rf "$tmp"; return 1; }
+    rm -rf "$tmp"
+    sync
+    LK_CHANGED=$((LK_CHANGED + 1))
+    lk_say "wrote $f: $args"
+}
+
+# lk_u_esp_ok: is the ESP mounted at LK_U_ESP (gpt-auto's automount, which
+# the ls triggers)?  If not, an addon on it looks absent.
+lk_u_esp_ok() {
+    ls "$LK_U_ESP/loader" >/dev/null 2>&1
+    [[ $(findmnt -no FSTYPE --target "$LK_U_ESP/loader" 2>/dev/null | tail -n 1) == vfat ]]
+}
+
+# lk_u_first_off: the first boot's one-off addon (LK_U_FIRST_REL), if there,
+# removed from the ESP; False if it can't be.  It is the bootstrap's, not
+# adopt's: in neither LUKS_MADE nor LUKS_ORIG, so --luks-off never puts it
+# back (it would still unlock from the drive).  On KDE Linux the caller asks
+# lk_u_esp_ok first.
+lk_u_first_off() {
+    local f=$LK_U_ESP/$LK_U_FIRST_REL
+    [[ -e $f ]] || return 0
+    rm -f "$f" || { lk_err "couldn't remove $f, the bootstrap's one-off addon"; return 1; }
+    sync
+    LK_CHANGED=$((LK_CHANGED + 1))
+    lk_say "removed $f (the bootstrap's one-off addon for the first boot)"
+}
+
+# lk_is_root_dev NAME: whether / is on the mapping NAME (findmnt's source,
+# with -v, as a btrfs subvolume's has [/@system] else, and the mapping,
+# both resolved: the initrd may have mounted it by a symlink).
+lk_is_root_dev() {
+    local src m=${LK_MAPPER:-/dev/mapper}/$1
+    src=$(findmnt -vno SOURCE / 2>/dev/null | tail -n 1)
+    src=${src%%\[*}
+    [[ -n $src && -e $m ]] && [[ $(realpath -e "$src" 2>/dev/null) == "$(realpath -e "$m")" ]]
+}
+
+# lk_kdelinux VOLS FSTYPE: luks_adopt on KDE Linux.  The root gpt-auto
+# opens (mapping root; or luks-UUID, the uuid form's unit's mapping after a
+# boot the drive unlocked, if it is what / is on) unlocks from the drive
+# by the global addon (family U, above); a root with a systemd-tpm2 token
+# is own, as lk_sysupdate's; any other volume, Secure Boot on (systemd-stub loads only signed
+# addons), or no ukify or addon stub is attended, and family A over an
+# earlier U leaves its addon in place: --luks-off first.  The record keeps
+# the ESP and the addon (esp=, image=) and the form; its volumes name the
+# root both ways (root, and luks-UUID, the uuid form's unit's mapping), as
+# either unit may open it.  The bootstrap's one-off addon goes with family U
+# (only after U's own is on the ESP: a run cut short between them leaves both,
+# the same arguments twice, and the next run removes it) and with own (its
+# key would open the root in the token's place); family A leaves it, as
+# without it the next boot would ask, and says so.  The /etc the record is
+# in is the booted version's own layer (README.md, "KDE Linux").
+lk_kdelinux() {
+    local vols=$1 fstype=$2 dev uuid name family=U reason='' args='' vol_list=() own_list=() unhandled=() ruuid=''
+    case $LK_U_FORM in uuid | name) ;; *) lk_err "BS1_LUKS_U_FORM=$LK_U_FORM: uuid or name"; return 1 ;; esac
+    while read -r dev uuid name; do
+        [[ -n $dev ]] || continue
+        if [[ $name == - ]]; then unhandled+=("$dev isn't open, so it isn't in the backup"); continue; fi
+        if lk_tpm2_token "$dev"; then own_list+=("$name:$uuid:tpm2"); continue; fi
+        if [[ -n $ruuid ]] || ! { [[ $name == root ]] || { [[ $name == "luks-$uuid" ]] && lk_is_root_dev "$name"; }; }; then
+            unhandled+=("$name isn't the root gpt-auto opens (mapping root, or luks-UUID with / on it): on KDE Linux nothing else takes a key from the command line")
+            continue
+        fi
+        ruuid=$uuid
+    done <<<"$vols"
+    if [[ -n $ruuid ]]; then
+        if lk_secure_boot; then unhandled+=("Secure Boot is on, and systemd-stub loads only signed addons: the drive's key can't reach the initrd")
+        elif ! command -v ukify >/dev/null || [[ ! -f $LK_U_STUB ]]; then unhandled+=("no ukify or no $LK_U_STUB to build the addon with")
+        elif ! lk_u_esp_ok; then unhandled+=("the ESP isn't mounted at $LK_U_ESP")
+        else
+            args=$(lk_u_args "$ruuid")
+            vol_list+=("root:$ruuid:U")
+            [[ $LK_U_FORM == name ]] || vol_list+=("luks-$ruuid:$ruuid:U")
+        fi
+    fi
+    if [[ ${#unhandled[@]} -gt 0 ]]; then
+        family=A reason=$(printf '%s\n' "${unhandled[@]}" | awk '!seen[$0]++' | paste -s -d ';' - | sed 's/;/; /g')
+        if [[ -e $LK_U_ESP/$LK_U_ADDON_REL ]] && grep -qxF "$LK_U_ESP/$LK_U_ADDON_REL" "$LUKS_MADE" 2>/dev/null; then
+            lk_err "family A now ($reason), but the family U addon $LK_U_ESP/$LK_U_ADDON_REL is still there: bs1-adopt --luks-off first"
+            return 1
+        fi
+    elif [[ -n $ruuid ]]; then
+        reason="KDE Linux: the global addon $LK_U_ESP/$LK_U_ADDON_REL gives the initrd's systemd-cryptsetup-generator the drive's key ($LK_U_FORM form); each boot's journal must show one cryptsetup unit and the drive's key device"
+    else
+        family=own reason="every LUKS volume unlocks by its TPM2 token (the LUKS2 header's systemd-tpm2), as this image's own initrd does it; each boot's journal must show it"
+    fi
+    if [[ $family == U ]]; then
+        lk_say "U: the addon's command line: $args"
+        lk_say "  (the initrd's block and filesystems hooks, with no autodetect, should carry USB storage and $fstype: the rehearsal checks it)"
+        mkdir -p "$LUKS_DIR" || return 1
+        lk_u_addon "$args" || return 1
+    fi
+    if ! lk_u_esp_ok; then
+        if [[ $family != A ]]; then
+            lk_err "the ESP isn't mounted at $LK_U_ESP, so whether the bootstrap's one-off addon $LK_U_FIRST_REL is on it can't be seen: mount it there and run bs1-adopt again"
+            return 1
+        fi
+        lk_say "the ESP isn't mounted at $LK_U_ESP: if the bootstrap's one-off addon $LK_U_FIRST_REL is on it, the drive still opens the root"
+    elif [[ $family != A ]]; then lk_u_first_off || return 1
+    elif [[ -e $LK_U_ESP/$LK_U_FIRST_REL ]]; then
+        lk_say "kept $LK_U_ESP/$LK_U_FIRST_REL, the bootstrap's one-off addon: with the drive plugged in it still opens the root (if Secure Boot is off), and without it every boot asks; bs1-adopt again removes it once family U can, bs1-adopt --luks-off at once"
+    fi
+    lk_say "$family: $reason${own_list:+ (own: ${own_list[*]})}"
+    mkdir -p "$LUKS_DIR" || return 1
+    lk_put "$LUKS_REC" 644 "$(lk_record "$family" prebuilt "$fstype" "${vol_list[*]}" "${own_list[*]}" "$reason")
+esp=$(lk_q "$([[ $family == U ]] && echo "$LK_U_ESP")")
+image=$(lk_q "$([[ $family == U ]] && echo "$LK_U_ADDON_REL")")
+form=$(lk_q "$([[ $family == U ]] && echo "$LK_U_FORM")")"
+    [[ $family != U ]] || lk_say "done: reboot once with the drive plugged in, nothing typed, before the next backup (preflight wants a boot the drive unlocked)"
+}
+
 # luks_adopt: the step itself.  False, having changed nothing, if it can't.
 luks_adopt() {
     local disk key fstype gen family='' reason='' cmdline vols dev uuid name line k o how kf
     local vol_list=() own_list=() edits_tab=() edits_ini=() edits_bls=() unhandled=() early hooks='' files='' cd cdname fix re f own
     local xl_vols=() xl_files=() xl_dir='' xl_kind xl_rest xl_o i e n why
-    if [[ ${BS1_LUKS:-yes} == no ]]; then lk_say "skipped (BS1_LUKS=no)"; return 0; fi
+    if [[ ${BS1_LUKS:-yes} == no ]]; then
+        lk_say "skipped (BS1_LUKS=no)"
+        if declare -F is_kdelinux >/dev/null && is_kdelinux; then
+            if ! lk_u_esp_ok; then
+                lk_say "the ESP isn't mounted at $LK_U_ESP: if the bootstrap's one-off addon $LK_U_FIRST_REL is on it, the drive still opens the root"
+            elif [[ -e $LK_U_ESP/$LK_U_FIRST_REL ]]; then
+                lk_say "left $LK_U_ESP/$LK_U_FIRST_REL, the bootstrap's one-off addon: the drive still opens the root, no record says so, and a backup has it; bs1-adopt --luks-off removes it"
+            fi
+        fi
+        return 0
+    fi
     disk=$(internal_disk) || { lk_err "no single disk has serial $INTERNAL_SERIAL"; return 1; }
     LK_DISK=$disk
     if [[ $OSTYPE == freebsd* ]]; then
@@ -2456,6 +2646,11 @@ luks_adopt() {
     fi
     if lk_is_guix; then
         lk_guix "$vols" "$fstype"
+        return
+    fi
+    # KDE Linux first: it is a sysupdate image too.
+    if declare -F is_kdelinux >/dev/null && is_kdelinux; then
+        lk_kdelinux "$vols" "$fstype"
         return
     fi
     if declare -F is_sysupdate >/dev/null && is_sysupdate; then
@@ -4162,7 +4357,7 @@ hooks=$(lk_q "$hdir")" || return 1
 # luks_off: everything luks_adopt wrote, put back, and the initramfs remade:
 # also when an earlier run put it back and got no further.
 luks_off() {
-    local o f gen changed=0 zhooks='' zesp failed=0 fam
+    local o f gen changed=0 zhooks='' zesp failed=0 fam uaddon
     gen=$(lk_generator)
     fam=$(lk_rec_field family) || fam=
     if lk_pending; then changed=1 fam=$(cat "$LUKS_DIR/remake-pending"); fi
@@ -4173,6 +4368,28 @@ luks_off() {
     # FreeBSD (family F's local.lua and record, lk_bsd_adopt): no initramfs,
     # nothing to remake; the files come back or go as family Z's do.
     if [[ $OSTYPE == freebsd* ]]; then gen=zfsbootmenu; fi
+    # Family U (KDE Linux): the addon goes with LUKS_MADE; no initramfs to
+    # remake (it is in the UKI).  Only on the ESP, mounted at LK_U_ESP: an
+    # unmounted one hides the addon, which would then stay there (still
+    # unlocking) with no record or made-list left to say so.  Also with no
+    # record, if LUKS_MADE or LUKS_ORIG names the addon (an adopt cut short
+    # before its record): family U's still, so no initramfs to remake.
+    # Any KDE Linux at all: the bootstrap's one-off addon, recorded nowhere,
+    # is hidden the same way.
+    if [[ $(lk_rec_field family) == U ]]; then gen=addon; fi
+    uaddon=$LK_U_ESP/$LK_U_ADDON_REL
+    if [[ $gen == addon ]] || grep -qxF "$uaddon" "$LUKS_MADE" 2>/dev/null || [[ -e $(lk_orig_name "$uaddon") ]]; then
+        gen=addon
+    fi
+    if [[ $gen == addon ]] || { declare -F is_kdelinux >/dev/null && is_kdelinux; }; then
+        if ! lk_u_esp_ok; then
+            lk_err "the ESP isn't mounted at $LK_U_ESP, so an addon on it ($LK_U_ADDON_REL, $LK_U_FIRST_REL) can't be seen: mount it there and run bs1-adopt --luks-off again; nothing changed"
+            return 1
+        fi
+    fi
+    # The bootstrap's one-off addon too, recorded nowhere (so also before any
+    # adopt, or after family A): off means the next boot asks.
+    lk_u_first_off || return 1
     if [[ -n $zhooks ]]; then
         zesp=$(lk_rec_field esp)
         if ! lk_zbm_esp_ok "$zhooks" "$zesp"; then
@@ -4189,8 +4406,8 @@ luks_off() {
                 rm -f "$o" && lk_say "left out $f (gone since adopt: its kernel was removed)"
                 continue
             fi
-            # Pending until the remake below, but Z's (which has none).
-            [[ $gen == zfsbootmenu ]] || lk_mark_pending "${fam:-none}" || return 1
+            # Pending until the remake below, but Z's and U's (which have none).
+            [[ $gen == zfsbootmenu || $gen == addon ]] || lk_mark_pending "${fam:-none}" || return 1
             if cat "$o" >"$f" && rm -f "$o"; then
                 lk_say "put back $f" && changed=1
             else
@@ -4208,8 +4425,9 @@ luks_off() {
     if [[ -f $LUKS_MADE ]]; then
         while read -r f; do
             [[ -n $f && -e $f ]] || continue
-            # The record alone (family A or own) changes no initramfs.
-            [[ $f == "$LUKS_REC" || $gen == zfsbootmenu ]] || lk_mark_pending "${fam:-none}" || return 1
+            # The record alone (family A or own) changes no initramfs, nor
+            # do Z's hooks and U's addon.
+            [[ $f == "$LUKS_REC" || $gen == zfsbootmenu || $gen == addon ]] || lk_mark_pending "${fam:-none}" || return 1
             rm -f "$f" || continue
             lk_say "removed $f"
             [[ $f == "$LUKS_REC" ]] || changed=1
@@ -4231,7 +4449,7 @@ luks_off() {
         rmdir -- "${zhooks:?}/${LK_ZBM_KEYHOOK%/*}" "${zhooks:?}/${LK_ZBM_MARKHOOK%/*}" "${zhooks:?}" 2>/dev/null || true
         [[ ! -d $zhooks ]] || lk_say "$zhooks has files bs1-adopt didn't write; left there"
     fi
-    if [[ $gen == zfsbootmenu ]]; then
+    if [[ $gen == zfsbootmenu || $gen == addon ]]; then
         if [[ $changed -eq 1 ]]; then sync; else lk_say "nothing to put back"; fi
     elif [[ $changed -eq 1 ]]; then
         if [[ $gen == prebuilt ]]; then lk_say "writing the boot entries again (moss boot sync)"; else lk_say "remaking the initramfs ($gen)"; fi

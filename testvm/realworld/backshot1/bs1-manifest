@@ -864,12 +864,15 @@ def present_same(a, b):
     return stat.S_ISREG(int(a[0], 8)) and stat.S_ISREG(int(b[0], 8))
 
 
-def held_ok(label, p, old, new, present, timed=()):
+def held_ok(label, p, old, new, present, timed=(), strict=()):
     """Whether a held (kept) path's difference is still all right: a changed
     one with the same type and bytes (and, matching a TIMED pattern, the
-    same mtime), or a SOLUS_PRESENT one still (or now, added at a boot) a
-    regular file."""
+    same mtime; matching a STRICT one, the same mode, owner and mtime too, as
+    a path not held is compared), or a SOLUS_PRESENT one still (or now, added
+    at a boot) a regular file."""
     if label == "changed":
+        if any(fnmatch.fnmatch(p, pat) for pat in strict):
+            return held_strict(old[p], new[p])
         if any(fnmatch.fnmatch(p, pat) for pat in timed):
             return kept_same(old[p], new[p]) and old[p][4] == new[p][4]
         return kept_same(old[p], new[p]) or (p in present and present_same(old[p], new[p]))
@@ -949,6 +952,15 @@ def kept_same(a, b):
     ta, tb = stat.S_IFMT(int(a[0], 8)), stat.S_IFMT(int(b[0], 8))
     return ta == tb and (ta == stat.S_IFDIR or (a[3] == b[3] and a[5] == b[5]))
 
+
+def held_strict(a, b):
+    """A held path's rows compared as same() compares a path no rule
+    excuses: a directory's mode and owner, else mode, owner, size, mtime and
+    content."""
+    if stat.S_ISDIR(int(a[0], 8)) and stat.S_ISDIR(int(b[0], 8)):
+        return a[:3] == b[:3]
+    return a[:6] == b[:6] and links_same(a, b)
+
 # A systemd-sysupdate image (GNOME OS: docs/design/gnome-os.md, "BackShot1
 # on the A100" 7; bs1-common's is_sysupdate).  The tree is the physical btrfs
 # root (its etc the confext overlay's upper) and the ESP at boot; /usr is
@@ -990,6 +1002,77 @@ def uki_uncounted(rows):
                 rel = n
         out[rel] = r
     return out, renamed
+
+# KDE Linux (docs/design/kde-linux.md, "BackShot1" 6; bs1-common's
+# is_kdelinux): the tree is the btrfs top level, not a system root:
+# kde-linux_V.erofs (and .caibx) for each version, the /etc layers in
+# etc.mstack.v/, and @system (the running /, the ESP at @system/boot).
+# Its paths are judged as HoltTest1's judge.py maps them (kdelinux_path,
+# testvm/holttest1d/judge.py, beside this on the drive): the booted
+# version's /etc layer's rw/data as etc/, @system/X as X (the ESP as boot/),
+# a UKI without its boot counter; then the usual rules hold.  Load writes
+# no boot file, so judge.py's KDELINUX_KEPT is held to the baseline's bytes
+# (KDELINUX_HELD: the same paths as fnmatch patterns, but etc/, which boots
+# change as anywhere); the /etc trees among them (the other versions' layers,
+# @system/etc, @system/.etc.*), which nothing writes at the restored boot,
+# keep their mode, owner and mtime too (KDELINUX_STRICT: held, so no
+# EXPECTED rule excuses them, and compared as strictly as a path not held:
+# V1's /etc, booted later by set-oneshot, keeps its shadow's 0000 root);
+# the booted layer's overlay work directory is the
+# kernel's (KDELINUX_EXPECTED); and the baseline must have judge.py's
+# KDELINUX_REQUIRED, the booted version's UKI and image.  Detected by an
+# etc.mstack.v/ layer and @system/ in the baseline.
+KDELINUX_HELD = ["boot/EFI/BOOT", "boot/EFI/BOOT/*", "boot/EFI/systemd", "boot/EFI/systemd/*",
+                 "boot/EFI/Linux", "boot/EFI/Linux/*", "boot/loader/loader.conf", "boot/loader/addons", "boot/loader/addons/*",
+                 "kde-linux_*.erofs", "kde-linux_*.erofs.caibx", "etc.mstack.v/origin-for_*",
+                 "etc.mstack.v/etc_*.mstack/rw/data", "etc.mstack.v/etc_*.mstack/rw/data/*",
+                 "@system/etc", "@system/etc/*", "@system/.etc.*"]
+KDELINUX_STRICT = ["etc.mstack.v/etc_*.mstack/rw/data", "etc.mstack.v/etc_*.mstack/rw/data/*",
+                   "@system/etc", "@system/etc/*", "@system/.etc.*"]
+KDELINUX_EXPECTED = ["etc.mstack.v/etc_*.mstack/rw/work", "etc.mstack.v/etc_*.mstack/rw/work/*"]
+
+
+def _judge():
+    """testvm/holttest1d/judge.py: beside this on the drive, else in the repo."""
+    for d in (_here, os.path.join(_here, "..", "..", "holttest1d")):
+        if os.path.isfile(os.path.join(d, "judge.py")):
+            if d not in sys.path:
+                sys.path.append(d)
+            break
+    import judge  # noqa: E402
+    return judge
+
+
+def kdelinux_system(rows):
+    """KDE Linux's booted version, if ROWS are of its top level, else None."""
+    if "@system" not in rows or not any(p.startswith("etc.mstack.v/") for p in rows):
+        return None
+    return _judge().kdelinux_booted(rows)
+
+
+def kdelinux_mapped(rows, booted):
+    """ROWS with each path as judge.py's kdelinux_path judges it, and the
+    UKIs that lost their boot counter ("OLD -> NEW").  Two paths that
+    would map to one (a UKI with and without a counter) keep their own
+    names, as judge.py's kdelinux_record does."""
+    j = _judge()
+    mapped = {p: j.kdelinux_path(p, booted) for p in rows}
+    taken = {}
+    for p, q in mapped.items():
+        taken.setdefault(q, []).append(p)
+    out, renamed = {}, []
+    for p, r in rows.items():
+        q = mapped[p] if len(taken[mapped[p]]) == 1 else j.kdelinux_path(p, booted, strip=False)
+        if q != j.kdelinux_path(p, booted, strip=False):
+            renamed.append(f"{p} -> {q}")
+        out[q] = r
+    return out, renamed
+
+
+def kdelinux_lacks(rows, booted):
+    """What KDE Linux's (mapped) baseline ROWS lack, as regular files."""
+    want = list(_judge().KDELINUX_REQUIRED) + [f"boot/EFI/Linux/kde-linux_{booted}.efi", f"kde-linux_{booted}.erofs"]
+    return [p for p in want if p not in rows or not stat.S_ISREG(int(rows[p][0], 8))]
 
 # ABRoot (Vanilla OS: docs/design/vanillaos.md): the tree is the present
 # root, raw (its image's /etc), with the other root at part-future and the
@@ -2940,6 +3023,15 @@ def compare(old_path, new_path, reformatted=False):
     if aliases:
         old, new = unaliased(old, aliases), unaliased(new, aliases)
         print(f"aliases, compared once: {' '.join(aliases)}")
+    # KDE Linux: both sides mapped by the baseline's booted version.
+    kde = kdelinux_system(old)
+    if kde:
+        old, oren = kdelinux_mapped(old, kde)
+        new, nren = kdelinux_mapped(new, kde)
+        print(f"KDE Linux: version {kde} booted; the top level judged as judge.py's kdelinux_path maps it (etc.mstack.v/etc_{kde}.mstack/rw/data "
+              f"as etc/, @system/X as X); {sum(1 for p in old if kept(p, KDELINUX_HELD))} paths of the image files, the other /etc layers, "
+              f"@system/etc, systemd-boot, loader.conf, the addons and the UKIs held to the baseline's bytes; UKIs compared by their names "
+              f"without a boot counter" + (f" (before: {'; '.join(oren)})" if oren else "") + (f" (after: {'; '.join(nren)})" if nren else ""))
     store = "nixos" if "etc/NIXOS" in old else "guix" if "var/guix/profiles/system" in old else None
     if odef or ndef:
         print(f"ostree: default deployment {odef or '(none)'}, after {ndef or '(none)'}; its etc is matched as etc/")
@@ -3106,6 +3198,9 @@ def compare(old_path, new_path, reformatted=False):
     if sysupdate:
         held = held + SYSUPDATE_KEPT
     su_expected = SYSUPDATE_EXPECTED if sysupdate else []
+    if kde:
+        held = held + KDELINUX_HELD
+        su_expected = su_expected + KDELINUX_EXPECTED
     if su_expected:
         print(f"sysupdate image: other bytes expected: {' '.join(su_expected)}")
     tn = all(p in old for p in TRUENAS_SOURCE)
@@ -3157,8 +3252,10 @@ def compare(old_path, new_path, reformatted=False):
         print(f"gcov: {gcov} counter files (*.gcda) written by a coverage-built program since the backup: expected")
     bad = [f"Solus: the baseline lacks {p} (was its ESP mounted at /boot?)" for p in lacks]
     bad += [f"KaOS: the baseline lacks {p} (was its ESP mounted at /boot?)" for p in kaos_lacks]
+    if kde:
+        bad += [f"KDE Linux: the baseline lacks {p} (was its ESP at @system/boot in the tree?)" for p in kdelinux_lacks(old, kde)]
     for label, paths in (("missing", missing), ("added", added), ("changed", changed), ("xattrs", relabeled)):
-        unexpected = [p for p in paths if kept(p, held) and not held_ok(label, p, old, new, present, kaos)]
+        unexpected = [p for p in paths if kept(p, held) and not held_ok(label, p, old, new, present, kaos, KDELINUX_STRICT if kde else ())]
         unexpected += [p for p in paths if not kept(p, held) and not expected(p, store, mapping[label], label == "added", amapping[label], steamos, pup, dmapping[label])
                        and not (dmapping[label] and deepin_ok(label, p, old, new, dmapping[label]))
                        and not any(fnmatch.fnmatch(p, pat) for pat in pup_expected)

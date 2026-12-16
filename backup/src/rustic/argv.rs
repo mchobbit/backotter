@@ -303,6 +303,27 @@ pub fn check(ids: &[String], read: ReadData) -> Result<Vec<String>, String> {
     Ok(a)
 }
 
+/// `check --read-data --read-data-packs-from=FILE`: every snapshot's
+/// trees checked, and in full exactly the packs FILE names (whole IDs, one
+/// a line), no other (Run step 14: the packs a prune wrote).  rustic-bko
+/// 0.12.0+backotter.10 or later; a named pack the index or the
+/// repository lacks is a finding, never skipped.  The IDs go in a file,
+/// not on argv, so thousands fit.
+///
+/// # Errors
+///
+/// FILE isn't absolute.
+pub fn check_packs(file: &Path) -> Result<Vec<String>, String> {
+    Ok(vec![
+        "check".into(),
+        "--read-data".into(),
+        format!(
+            "--read-data-packs-from={}",
+            path_arg(file, "the list of packs to read")?
+        ),
+    ])
+}
+
 /// A tag change; rustic-bko can't add and remove in one call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TagChange {
@@ -562,6 +583,15 @@ mod tests {
         assert!(check(&id, ReadData::Subset { n: 8, m: 7 }).is_err());
         assert!(check(&["latest".into()], ReadData::All).is_err());
         assert_eq!(
+            check_packs(Path::new("/var/lib/backotter/read-packs")).unwrap(),
+            [
+                "check",
+                "--read-data",
+                "--read-data-packs-from=/var/lib/backotter/read-packs"
+            ]
+        );
+        assert!(check_packs(Path::new("read-packs")).is_err());
+        assert_eq!(
             tag(A, &TagChange::Remove(vec![UNCHECKED.into()])).unwrap(),
             ["tag", "--remove=bko-unchecked", A]
         );
@@ -602,6 +632,7 @@ mod tests {
             globals().args().unwrap(),
             backup().args().unwrap(),
             check(&id, ReadData::All).unwrap(),
+            check_packs(Path::new("/r")).unwrap(),
             tag(A, &TagChange::Add(vec!["x".into()])).unwrap(),
             forget(&id).unwrap(),
             key_add(Path::new("/r")).unwrap(),

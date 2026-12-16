@@ -6,7 +6,11 @@
 //! tag (new IDs found by the first), forget by ID, key add, prune, a
 //! partial backup (as a user who can't read a file), and open question
 //! 19's way out of a damaged pack (the pack taken out, `repair index`,
-//! the next backup uploads the blobs again).  Then probes of rest-servers
+//! the next backup uploads the blobs again).  Run step 14's read of the
+//! packs a prune wrote (`check_packs`, rustic-bko 0.12.0+backotter.10):
+//! a real prune that repacks, the packs it wrote read and only those, a
+//! damaged one planted, and a named pack that isn't there.  Then probes
+//! of rest-servers
 //! played by a small HTTP server here: a login whose password must stay
 //! out of every line, a 404, a 401, and no server.
 
@@ -518,4 +522,179 @@ fn rest_probes() {
     assert!(log.contains("cat config"));
     assert!(!log.contains(login_pw), "{log}");
     assert!(!log.contains("p%40ss"), "{log}");
+}
+
+/// LEN bytes no other SEED repeats (an LCG): data that doesn't compress.
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..len)
+        .map(|_| {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (x >> 56) as u8
+        })
+        .collect()
+}
+
+/// Writes IDS, one a line, to FILE (as the run records them in
+/// state).
+fn pack_list(file: &Path, ids: &[String]) {
+    let mut text = ids.join("\n");
+    text.push('\n');
+    private(file, text.as_bytes());
+}
+
+/// Flips bytes in the middle of the pack file at P.
+fn damage(p: &Path) -> Vec<u8> {
+    let good = std::fs::read(p).unwrap();
+    let mut bad = good.clone();
+    let mid = bad.len() / 2;
+    for b in &mut bad[mid..mid + 16] {
+        *b ^= 0x55;
+    }
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(p, bad).unwrap();
+    good
+}
+
+fn pack_file(repo: &Path, id: &str) -> PathBuf {
+    repo.join("data").join(&id[..2]).join(id)
+}
+
+/// Run step 14: list packs before the prune and after it, read the packs
+/// it wrote (and no other) with `check_packs`.  rustic-bko's own prune
+/// defaults, as the run gives it.
+#[test]
+fn prune_then_read_its_packs() {
+    use bko_backup::rustic::PackTrouble;
+    use bko_backup::rustic::parse::added_packs;
+    let Some(exe) = rustic_bko() else { return };
+    let t = TempDir::new("bkob-bb-packs");
+    let tp = t.path();
+    let pw = tp.join("password");
+    private(&pw, PW.as_bytes());
+    let repo = tp.join("repo");
+    let r = driver(&exe, tp, &pw, Repo::local(&repo).unwrap());
+    r.init().unwrap();
+
+    // A big base every snapshot keeps; S1 adds f (forgotten later) and g;
+    // S2 drops f, keeps g, adds h.  After S1 goes, the pack holding f and
+    // g is mostly unused: the prune repacks g's blob into a pack of its
+    // own writing.
+    let tree = tp.join("tree");
+    write(&tree.join("base"), &noise(1, 30_000_000));
+    let b = Backup {
+        tree: tree.clone(),
+        host: "otter".into(),
+        tags: vec![],
+        globs: vec![],
+        add_files: vec![],
+    };
+    let s0 = r.backup(&b).unwrap().snapshot;
+    write(&tree.join("f"), &noise(2, 2_500_000));
+    write(&tree.join("g"), &noise(3, 300_000));
+    let s1 = r.backup(&b).unwrap().snapshot;
+    std::fs::remove_file(tree.join("f")).unwrap();
+    write(&tree.join("h"), &noise(4, 300_000));
+    let s2 = r.backup(&b).unwrap().snapshot;
+
+    let before = r.list_packs().unwrap();
+    r.forget(std::slice::from_ref(&s1.id)).unwrap();
+    r.prune().unwrap();
+    let after = r.list_packs().unwrap();
+    let new = added_packs(&before, &after);
+    eprintln!(
+        "packs: {} before the prune, {} after, {} it wrote",
+        before.len(),
+        after.len(),
+        new.len()
+    );
+    assert!(
+        !new.is_empty(),
+        "the prune repacked nothing: {before:?} {after:?}"
+    );
+    let ids: Vec<_> = r.snapshots().unwrap().into_iter().map(|s| s.id).collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&s0.id) && ids.contains(&s2.id));
+
+    // Clean: the packs it wrote pass.
+    let list = tp.join("state/read-packs");
+    pack_list(&list, &new);
+    let c = r.check_packs(&list).unwrap();
+    assert!(c.passed, "{:?}", c.findings);
+
+    // Only those are read: the base's pack (there before the prune and
+    // after it) damaged, they still pass; the whole read fails.
+    let kept = after
+        .iter()
+        .filter(|p| before.contains(p))
+        .max_by_key(|p| std::fs::metadata(pack_file(&repo, p)).unwrap().len())
+        .unwrap()
+        .clone();
+    let good = damage(&pack_file(&repo, &kept));
+    let c = r.check_packs(&list).unwrap();
+    assert!(c.passed, "the kept pack was read: {:?}", c.findings);
+    let c = r.check(&[], ReadData::All).unwrap();
+    assert!(!c.passed);
+    assert!(c.findings.damaged().iter().any(|p| kept.starts_with(p)));
+    std::fs::write(pack_file(&repo, &kept), good).unwrap();
+
+    // Each pack the prune wrote, damaged in turn, fails, and is named.
+    for id in &new {
+        let good = damage(&pack_file(&repo, id));
+        let c = r.check_packs(&list).unwrap();
+        assert!(!c.passed, "{id}");
+        assert!(
+            c.findings.damaged().iter().any(|p| id.starts_with(p)),
+            "{id}: {:?}",
+            c.findings
+        );
+        std::fs::write(pack_file(&repo, id), good).unwrap();
+    }
+    assert!(r.check_packs(&list).unwrap().passed);
+
+    // A named pack that isn't there fails by its whole ID; so does one
+    // the index has and the repository lost.
+    let ghost = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+    let mut with_ghost = new.clone();
+    with_ghost.push(ghost.clone());
+    pack_list(&list, &with_ghost);
+    let c = r.check_packs(&list).unwrap();
+    assert!(!c.passed);
+    assert!(
+        c.findings
+            .packs
+            .iter()
+            .any(|p| p.id == ghost && p.kind == PackTrouble::Missing),
+        "{:?}",
+        c.findings
+    );
+    pack_list(&list, &new);
+    let lost = pack_file(&repo, &new[0]);
+    std::fs::rename(&lost, tp.join("lost-pack")).unwrap();
+    let c = r.check_packs(&list).unwrap();
+    assert!(!c.passed);
+    assert!(
+        c.findings.damaged().contains(&new[0].as_str()),
+        "{:?}",
+        c.findings
+    );
+    std::fs::rename(tp.join("lost-pack"), &lost).unwrap();
+
+    // A list naming nothing, or a word that isn't a whole ID: refused,
+    // not passed.
+    private(&list, b"\n");
+    assert!(r.check_packs(&list).is_err());
+    private(&list, &new[0].as_bytes()[..8]);
+    assert!(r.check_packs(&list).is_err());
+    assert!(r.check_packs(Path::new("read-packs")).is_err());
+
+    // The repository restores as it was: every snapshot reads in full.
+    let c = r.check(&[], ReadData::All).unwrap();
+    assert!(c.passed, "{:?}", c.findings);
+    assert_eq!(
+        bytes(r.dump(&s2.id, "/g", 1 << 20).unwrap()),
+        noise(3, 300_000)
+    );
 }

@@ -193,6 +193,19 @@ pub fn pack_ids(out: &str) -> Vec<String> {
         .collect()
 }
 
+/// The packs in AFTER that BEFORE hasn't (Run step 14: the packs a prune
+/// wrote, `list packs` after it less the list before it), sorted, each
+/// once.
+pub fn added_packs(before: &[String], after: &[String]) -> Vec<String> {
+    let before: std::collections::BTreeSet<&str> = before.iter().map(String::as_str).collect();
+    let added: std::collections::BTreeSet<&str> = after
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !before.contains(p))
+        .collect();
+    added.into_iter().map(str::to_string).collect()
+}
+
 /// How many `[ERROR]` or `[WARN]` lines a call's result lists (each
 /// list), beyond which they are only counted (all are in the log).
 pub const MAX_LISTED: usize = 100_000;
@@ -209,7 +222,9 @@ pub enum PackTrouble {
     /// the finding's line says which kind of error it was.
     Unreadable,
     /// The index names it and the backend hasn't it (`... is referenced
-    /// by the index ... but not present!`).
+    /// by the index ... but not present!`); or a pack `check_packs` was
+    /// told to read is in neither, or only in the index (`pack ID: named
+    /// to be read, but ...`, by its whole ID).
     Missing,
     /// The pack read intact but the index's entry for it is wrong
     /// (header, blob type or offset): `repair index` mends it.
@@ -345,7 +360,9 @@ fn pack_trouble(rest: &str) -> PackTrouble {
         T::Unreadable
     } else if rest.starts_with("error checking pack ") {
         T::Corrupt
-    } else if rest.contains("is referenced by the index") && rest.contains("but not present") {
+    } else if (rest.contains("is referenced by the index") && rest.contains("but not present"))
+        || rest.contains(": named to be read, but ")
+    {
         T::Missing
     } else if rest.contains("not referenced in index") {
         T::Other
@@ -762,6 +779,38 @@ mod tests {
             "[ERROR] unpack deadbeef failed\n[ERROR] packs 1234abcd\n[ERROR] pack none\n",
         ));
         assert_eq!(none.packs, Vec::<PackFinding>::new());
+    }
+
+    #[test]
+    fn named_packs_findings() {
+        use PackTrouble as T;
+        // As rustic-bko 0.12.0+backotter.10 writes them for
+        // --read-data-packs-from.
+        let f = findings(&lines(&format!(
+            "[INFO] reading the 2 named packs in full, and no other\n\
+             [ERROR] pack {A}: named to be read, but the index has no such pack\n\
+             [ERROR] pack 12345678 mark: None is referenced by the index with size 9 but not present! To repair: 'rustic repair index'.\n\
+             [ERROR] pack {B}: named to be read, but it is not in the repository, only in the index\n"
+        )));
+        assert_eq!(
+            f.packs
+                .iter()
+                .map(|p| (p.id.as_str(), p.kind))
+                .collect::<Vec<_>>(),
+            [(A, T::Missing), ("12345678", T::Missing), (B, T::Missing)]
+        );
+        assert_eq!(f.damaged(), [A, "12345678", B]);
+    }
+
+    #[test]
+    fn added() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            added_packs(&s(&[A, "x"]), &s(&[B, A, B, "c"])),
+            s(&[B, "c"])
+        );
+        assert_eq!(added_packs(&s(&[A, B]), &s(&[B])), Vec::<String>::new());
+        assert_eq!(added_packs(&[], &s(&[A])), s(&[A]));
     }
 
     #[test]

@@ -594,19 +594,33 @@ impl Rustic {
     /// before the check could end, it was stopped): any end but exit 0,
     /// or exit 1 with rustic's "check found errors!".
     pub fn check(&self, ids: &[String], read: ReadData) -> Result<Checked, Failed> {
+        self.check_with(argv::check(ids, read))
+    }
+
+    /// `check --read-data --read-data-packs-from=FILE` (Run step 14):
+    /// every snapshot's trees, and in full exactly the packs FILE names
+    /// (whole IDs, white space between them), no other.  A named pack the
+    /// index or the repository lacks is a finding (`PackTrouble::Missing`,
+    /// by its whole ID).  FILE is the caller's own record of the packs (a
+    /// file in state): it must name at least one pack, else rustic-bko
+    /// refuses (`Failed`).
+    ///
+    /// # Errors
+    ///
+    /// As `check`; FILE isn't absolute, or names no pack or a word that
+    /// isn't a whole pack ID.
+    pub fn check_packs(&self, file: &Path) -> Result<Checked, Failed> {
+        self.check_with(argv::check_packs(file))
+    }
+
+    /// Runs a `check` of ARGS.
+    fn check_with(&self, args: Result<Vec<String>, String>) -> Result<Checked, Failed> {
         let mut findings = Findings::default();
         let mut found_errors = false;
-        let ran = self.run_with(
-            "check",
-            argv::check(ids, read),
-            false,
-            4 * MIB,
-            None,
-            &mut |l| {
-                findings.add(l);
-                found_errors |= l.contains("check found errors!");
-            },
-        )?;
+        let ran = self.run_with("check", args, false, 4 * MIB, None, &mut |l| {
+            findings.add(l);
+            found_errors |= l.contains("check found errors!");
+        })?;
         match ran.end {
             End::Exit(0) => Ok(Checked {
                 passed: findings.errors.is_empty(),

@@ -3287,10 +3287,7 @@ impl Builder<'_> {
         let mut out = self.geli_assemble(&mut have);
         // So too OpenBSD's softraid volumes, on their DUIDs.
         out.extend(self.softraid_assemble());
-        while let Some(i) = left
-            .iter()
-            .position(|(_, ins, _)| ins.iter().all(|x| have.contains(x)))
-        {
+        while let Some(i) = self.next_ready(&left, &have) {
             let (item, ins, outs) = left.remove(i);
             let mut on = OnMark::at(out.len());
             ins.iter().for_each(|x| on.add(self.disks_under(x)));
@@ -3320,6 +3317,46 @@ impl Builder<'_> {
             ));
         }
         out
+    }
+
+    /// The next item assemble makes: the first whose devices all exist.
+    /// But a ZFS pool whose own dataset `zpool create` mounts waits for
+    /// each pool still to be made whose mountpoint lies above that
+    /// dataset's (audit b4, zfs-pool-name-order): the mount leaves its
+    /// directory in the target after the unmount, and `zpool create`
+    /// refuses a mountpoint that "exists and is not empty", canmount=off
+    /// or not (Debian's rpool at /, made after a data pool `dpool`).  When
+    /// every ready item waits so (the other pool sits on this one), the
+    /// first goes, as before.
+    fn next_ready(&self, left: &[Planned], have: &[String]) -> Option<usize> {
+        let ready: Vec<usize> = (0..left.len())
+            .filter(|&i| left[i].1.iter().all(|x| have.contains(x)))
+            .collect();
+        let pool_dir = |item: &Item, mounted: bool| -> Option<String> {
+            let Item::Pool(v) = item else { return None };
+            let ds = self.dataset(&s(v, "name")?)?;
+            let mp = s(&ds, "mountpoint").filter(|m| m.starts_with('/'))?;
+            if mounted && s(&ds, "canmount").as_deref() == Some("off") {
+                return None;
+            }
+            Some(mp.trim_end_matches('/').to_string())
+        };
+        let waits = |i: usize| {
+            let Some(mine) = pool_dir(&left[i].0, true) else {
+                return false;
+            };
+            left.iter().enumerate().any(|(j, (other, _, _))| {
+                j != i
+                    && pool_dir(other, false).is_some_and(|above| {
+                        mine != above && mine.starts_with(&format!("{above}/"))
+                    })
+            })
+        };
+        ready
+            .iter()
+            .copied()
+            .find(|&i| !waits(i))
+            .or_else(|| ready.first().copied())
     }
 
     /// An md array's own partitions (a table on md0, md0p1 ...): nothing

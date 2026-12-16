@@ -11911,3 +11911,102 @@ fn a_mount_below_an_alias_is_let_through_after_it() {
     let at = below.iter().position(|g| g == "!/home/**").unwrap();
     assert_eq!(below[at + 1..at + 3], ["/home/data/**", "/home/data"], "{below:?}");
 }
+
+/// Audit b4, zfs-pool-name-order: a data pool whose name sorts before the
+/// root pool's (`dpool` beside Debian's `rpool`) was made first; its
+/// `zpool create -R` mounted it at the target, the unmount after left its
+/// directory there, and rpool's create (mountpoint=/, canmount=off) failed
+/// with "mountpoint '/mnt/bko-target/' exists and is not empty", after the
+/// partition stage had wiped every disk.  Ubuntu's dump with bpool mounted
+/// by `zpool create` (canmount=on) is that shape: the assemble stage run by
+/// sh over a fake zpool with OpenZFS's check, as `zpool create` does it.
+/// Ubuntu's own bpool (canmount=off) keeps its place first.
+#[test]
+fn audit_b4_a_pool_sorting_before_the_root_pool_is_made_after_it() {
+    let t = crate::testutil::TempDir::new("audit-b4-zfsorder");
+    let d = t.path().display().to_string();
+    let bin = fakes(
+        t.path(),
+        &[
+            (
+                "zpool",
+                r#"[ "$1" = create ] || exit 0
+mp= cm=on R= name=
+while [ $# -gt 0 ]; do
+    case $1 in
+    -O) case $2 in mountpoint=*) mp=${2#mountpoint=} ;; canmount=*) cm=${2#canmount=} ;; esac; shift 2 ;;
+    -R) R=$2 name=$3; shift 3 ;;
+    -o | -t) shift 2 ;;
+    *) shift ;;
+    esac
+done
+[ -n "$mp" ] || mp=/$name
+case $mp in none | legacy) exit 0 ;; esac
+if [ -d "$R$mp" ] && [ -n "$(ls -A "$R$mp")" ]; then
+    echo "mountpoint '$R$mp' exists and is not empty" >&2
+    exit 1
+fi
+[ "$cm" = off ] || mkdir -p "$R$mp"
+echo "$name" >>"$R.made""#
+                    .to_string(),
+            ),
+            ("zfs", "[ \"$1\" != get ] || echo no".to_string()),
+            ("udevadm", String::new()),
+        ],
+    );
+    // bpool's dataset with canmount CANMOUNT and mountpoint BP, rpool's
+    // with RP; the order assemble made the pools in, or its error.
+    let run = |n: usize, canmount: &str, bp: &str, rp: &str| -> Result<Vec<String>, String> {
+        let mut v = zfs_corpus_json("ubuntu26-zfs");
+        for ds in v
+            .at_mut(&["storage", "zfs", "tools", "datasets"])
+            .and_then(Value::as_array_mut)
+            .unwrap()
+        {
+            let mp = match ds.get_str("name") {
+                Some("bpool") => {
+                    ds.put("canmount", canmount);
+                    ds.at_mut(&["properties", "canmount"])
+                        .unwrap()
+                        .put("value", canmount);
+                    bp
+                }
+                Some("rpool") => rp,
+                _ => continue,
+            };
+            ds.put("mountpoint", mp);
+            ds.at_mut(&["properties", "mountpoint"])
+                .unwrap()
+                .put("value", mp);
+        }
+        let target = format!("{d}/target{n}");
+        std::fs::create_dir_all(&target).unwrap();
+        let b = built_from(&v.compact(), &["--target", &target]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let script = format!("set -e\n{}", text(b.stage(Stage::Assemble)));
+        let out = run_script(&script, &bin, t.path(), &t.path().join("tmp"), None);
+        if !out.status.success() {
+            return Err(format!(
+                "{}\n{script}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        Ok(std::fs::read_to_string(format!("{target}.made"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect())
+    };
+    // Controls: Ubuntu's own bpool, at /boot and canmount=off, first as
+    // before; so too one that mounts nowhere under rpool's.
+    assert_eq!(run(0, "off", "/boot", "/").unwrap(), ["bpool", "rpool"]);
+    assert_eq!(run(1, "on", "/boot", "/srv").unwrap(), ["bpool", "rpool"]);
+    // A pool zpool create mounts (Debian's dpool at /dpool), under rpool's
+    // mountpoint, whether that is / or another directory.
+    for (n, bp, rp) in [(2, "/dpool", "/"), (3, "/boot", "/"), (4, "/srv/b", "/srv")] {
+        match run(n, "on", bp, rp) {
+            Ok(order) => assert_eq!(order, ["rpool", "bpool"], "bpool at {bp}, rpool at {rp}"),
+            Err(e) => panic!("bpool at {bp}, rpool at {rp}: {e}"),
+        }
+    }
+}

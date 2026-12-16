@@ -3668,6 +3668,7 @@ gnomeos_cell_d; echo "rc $? fails $fails" >> "$R/report.txt"
                     return f.read().splitlines()
             return rd("report.txt"), rd("calls"), rd("key-sent"), os.path.exists(os.path.join(r, "restored.tpm"))
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the cell's shell runs GNU stat -c (Linux)")
     def test_cell_d(self):
         rep, calls, key, tpm = self.fake_d()
         self.assertEqual(rep[-1], "rc 0 fails 0", rep)
@@ -7179,6 +7180,7 @@ class FsSteamOs(unittest.TestCase):
             self.assertTrue(any(fnmatch.fnmatchcase(p, k) for k in bm.STEAMOS_ADDED), p)
             self.assertTrue(any(re.search(r, p) and "extra" in kinds for r, kinds, _ in j.STEAMOS_EXPECTED), p)
 
+    @unittest.skipUnless(hasattr(os, "getxattr"), "judge.py reads xattrs with os.getxattr (Linux)")
     def test_origins_of_no_tree(self):
         with tempfile.TemporaryDirectory() as t:
             r = subprocess.run([sys.executable, "-I", JUDGE, "steamos-origins", t], capture_output=True, text=True)
@@ -7515,6 +7517,7 @@ class SteamOsBoot(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("not both A and B", out)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "STEAMOS_STATE runs GNU coreutils (sha256sum) (Linux)")
     def test_state_snippet(self):
         """STEAMOS_STATE over a fake guest, 3.9's tool names and 3.8's: a state judge.py takes as a good boot."""
         with open(os.path.join(HERE, "ht1.sh")) as f:

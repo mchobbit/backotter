@@ -1593,3 +1593,35 @@ Tests: `test_bs1_nitrux.py` (root_mount, the tree from the layout and its
 refusal without one, overlayroot.txt, nuts_procs, nuts_busy, nuts_state,
 the scripts' wiring). Not yet seen on x13: the boot churn the restored
 `/home` and `/var/lib` show against the manifest's lists.
+
+**Result: BackShot1 PASS on x13, run `nitrux-7.0.0-20261215-205248`**
+(2026-12-15/16; bko-holt 0.2.6 from 47e2c3c4, rustic 0.12.0+backotter.8).
+- Phase 1: PHASE 1 OK. `/media/root-ro`, `/boot/efi`, `/home`, `/var/lib`
+  backed up, 160978 files, 2.7 GiB added (6.2 raw). The read-data check
+  passed. UNLOCK=attended (family A, GRUB cryptodisk).
+- Plan: PASS. It erases only nvme0n1 (serial 214532A60C34, confirmed by the
+  user). luksFormat and luksAddKey use the source's argon2id cost (1048576
+  KiB, 4 threads).
+- Phase 2: RESULT PASS, 0 differences, every stage done, BootNext 0003
+  (Nitrux).
+- The restored boot: GRUB asked for the passphrase and the user typed it.
+  Before that, wait-host had timed out because the machine was at the prompt,
+  not failing to boot.
+- Verify (first attempt): FAIL on 2 checks, both from the checks, not the
+  restore. "The boot finished" asked Nitrux's Python `systemctl` stand-in
+  (PID 1 is openrc-init), which says `offline`. "The package list is
+  unchanged" compared two copies of `dpkg-query`'s refusal banner, which
+  differs between runs; Nitrux keeps no dpkg database.
+  Fixed in 6b142046: `is_systemd_booted` (PID 1 is systemd) in place of
+  `command -v systemctl`; on Nitrux, `package_list` says it keeps no package
+  database and gives VERSION_ID; verify marks an old banner baseline n/a.
+- Verify (after restaging): RESULT PASS, 3 n/a (boot finished, failed units
+  under OpenRC, the old banner baseline). The overlay root has the baseline's
+  `overlayroot=` and real root (XFS 60478992-…). Also passed: the same swap;
+  the firmware booted the restored ESP's entry; NUTS idle with no pending
+  reboot; `bko-holt dump` works. Files against the manifest: 175347
+  compared, missing 0, added 2, changed 7, xattrs 0, none unexpected.
+- After the adopt reboot, the network didn't come up once: no ARP entry for
+  any of x13's MACs. The next boot was fine. The cause is unknown, since
+  NX Overlayroot keeps `/var/log` in the tmpfs and the boot's logs are lost.
+  The restored boot's network came up.

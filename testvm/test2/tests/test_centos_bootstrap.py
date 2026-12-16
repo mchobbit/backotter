@@ -949,8 +949,7 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual((out, list(d.iterdir())), ("rc=0\n", []))
 
     def test_hmp_through_qmp(self):
-        d = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, d, True)
+        d = shtools.sock_dir(self)     # (TMPDIR's is too long a socket path on a Mac)
         sock = d / "qmp-centos.sock"
         server = textwrap.dedent("""\
             import json, socket, sys

@@ -8,10 +8,12 @@ Not a test file (no test_ prefix); a test imports it with tests/ on sys.path:
     import shtools
 
 and skips, saying which, when one isn't there (Homebrew's bash and
-coreutils give the Mac both)."""
+coreutils give the Mac both).  sock_dir() is a directory short enough for a
+Unix socket's path under t2 self-test's long TMPDIR on a Mac."""
 
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 # Where a newer bash lives besides PATH's: Homebrew's (Apple silicon, Intel).
@@ -75,3 +77,13 @@ def gnu_bin(d, *names):
         if not p.exists():
             p.symlink_to(t)
     return True
+
+
+def sock_dir(test, prefix="t2s-"):
+    """A new directory in /tmp for Unix sockets, removed after TEST (its Path).  A socket's path
+    may be 104 bytes on macOS (108 on Linux), and t2 self-test's TMPDIR on a Mac
+    (/var/folders/../T/t2-selftest-NAME-XXXXXXXX/, then tempfile's tmpXXXXXXXX/) leaves too
+    little of that; /tmp does, whatever TMPDIR says."""
+    d = tempfile.mkdtemp(prefix=prefix, dir="/tmp")
+    test.addCleanup(shutil.rmtree, d, True)
+    return Path(d)

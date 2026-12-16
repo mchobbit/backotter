@@ -10,6 +10,7 @@ after the files of runs r6 and x13."""
 
 import contextlib
 import copy
+import errno
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -603,6 +604,16 @@ class Manifest(Tmp):
 
     def setUp(self):
         super().setUp()
+        if not hasattr(os, "getxattr"):
+            # macOS's Python has no os.getxattr or os.listxattr (Linux's: bs1-manifest runs on the
+            # rescue image).  The fake trees carry no extended attributes, so these answer as Linux
+            # does for them: no overlay xattr (ENODATA), and "-" in the xattrs column.
+            def none(p, name, **k):
+                raise OSError(errno.ENODATA, os.strerror(errno.ENODATA), p)
+            for target, attr, new in ((os, "getxattr", none), (M, "xattrs", lambda p: "-")):
+                patch = mock.patch.object(target, attr, new, create=True)
+                patch.start()
+                self.addCleanup(patch.stop)
         first = {"ext": NEW, "etc": [f"{self.UP}/etc-upper"], "usr": [f"{self.UP}/usr-upper"], "opt": [f"{self.UP}/opt-upper"]}
         self.first = f"{M.DEEPIN_DEFAULT}\t{json.dumps(first)}\n"
 

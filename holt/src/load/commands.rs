@@ -3754,31 +3754,7 @@ impl Builder<'_> {
             if let Some(o) = num(&seg, "offset") {
                 a.push(format!("--offset={}", o / 512));
             }
-            if let Some(k) = s(&ks, "kdf") {
-                a.push(format!("--pbkdf={k}"));
-            }
-            // The keyslot's cost, as the source's (no benchmark): an
-            // unlock takes what it took there.
-            if let Some(m) = num(&ks, "kdf_memory") {
-                a.push(format!("--pbkdf-memory={m}"));
-            }
-            if let Some(c) = num(&ks, "kdf_cpus") {
-                a.push(format!("--pbkdf-parallel={c}"));
-            }
-            if let Some(t) = num(&ks, "kdf_time").or_else(|| num(&ks, "kdf_iterations")) {
-                a.push(format!("--pbkdf-force-iterations={t}"));
-            }
-            // PBKDF2's hash, or else (argon2) the volume key digest's: one
-            // --hash sets both.
-            let digest = c
-                .get("digest_hashes")
-                .and_then(Value::as_array)
-                .and_then(|d| d.first())
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            if let Some(h) = s(&ks, "kdf_hash").or(digest) {
-                a.push(format!("--hash={h}"));
-            }
+            a.extend(luks2_keyslot_cost(&c, &ks));
             if let Some(h) = num(&c, "header_size") {
                 a.push(format!("--luks2-metadata-size={h}"));
             }
@@ -9736,22 +9712,30 @@ impl Builder<'_> {
                 .filter(|(n, _)| matches!(*n, "keyfile-offset" | "keyfile-size"))
                 .map(|(n, v)| (n, v.to_string()))
                 .collect();
-            let mut new_slice: String = slice
-                .iter()
-                .map(|(n, v)| format!(" --new-{n}={}", shell_quote(v)))
-                .collect();
             // crypttab's key-slot=N names the key file's keyslot (luks left
             // it free): made there, and tested there alone, since one in
             // another keyslot doesn't open it at boot.  Not the encrypt
             // hook's file, which crypttab doesn't name.
-            let version = self
+            let header = self
                 .layout
                 .slaves(&name)
                 .first()
                 .and_then(|u| self.layout.content(u))
-                .and_then(|c| s(c, "version"))
-                .unwrap_or_else(|| "2".into());
+                .cloned()
+                .unwrap_or(Value::Null);
+            let version = s(&header, "version").unwrap_or_else(|| "2".into());
             let pin = crypttab_key_slot(&e, &version).ok().flatten().filter(|_| !hook);
+            // The keyslot costs what the source's did (key_file_keyslot_cost),
+            // not what cryptsetup benchmarks here.
+            let mut new_slice: String = key_file_keyslot_cost(&header, &version, pin)
+                .iter()
+                .map(|a| format!(" {}", shell_quote(a)))
+                .collect();
+            new_slice.extend(
+                slice
+                    .iter()
+                    .map(|(n, v)| format!(" --new-{n}={}", shell_quote(v))),
+            );
             if let Some(n) = pin {
                 new_slice.push_str(&format!(" --key-slot={n}"));
             }
@@ -11917,6 +11901,14 @@ pub(crate) enum OptionalData {
 /// The LUKS2 content C's first keyslot that no token names (a passphrase's
 /// or a key file's), or Null when every one is a token's.
 pub(crate) fn luks_passphrase_keyslot(c: &Value) -> Value {
+    luks_untokened_keyslots(c)
+        .into_iter()
+        .next()
+        .unwrap_or(Value::Null)
+}
+
+/// The LUKS2 content C's keyslots that no token names, in the dump's order.
+fn luks_untokened_keyslots(c: &Value) -> Vec<Value> {
     let bound: Vec<String> = c
         .get("tokens")
         .and_then(Value::as_array)
@@ -11938,9 +11930,76 @@ pub(crate) fn luks_passphrase_keyslot(c: &Value) -> Value {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .find(|k| s(k, "id").is_none_or(|id| !bound.contains(&id)))
+        .filter(|k| s(k, "id").is_none_or(|id| !bound.contains(&id)))
         .cloned()
-        .unwrap_or(Value::Null)
+        .collect()
+}
+
+/// The PBKDF arguments that give a new LUKS2 keyslot the cost of the
+/// source's keyslot KS (no benchmark): an unlock takes what it took there,
+/// and needs no more memory than it did.  `--hash` is PBKDF2's hash, or else
+/// (argon2) the volume key digest's: one --hash sets both.
+pub(crate) fn luks2_keyslot_cost(c: &Value, ks: &Value) -> Vec<String> {
+    let mut a = Vec::new();
+    if let Some(k) = s(ks, "kdf") {
+        a.push(format!("--pbkdf={k}"));
+    }
+    if let Some(m) = num(ks, "kdf_memory") {
+        a.push(format!("--pbkdf-memory={m}"));
+    }
+    if let Some(c) = num(ks, "kdf_cpus") {
+        a.push(format!("--pbkdf-parallel={c}"));
+    }
+    if let Some(t) = num(ks, "kdf_time").or_else(|| num(ks, "kdf_iterations")) {
+        a.push(format!("--pbkdf-force-iterations={t}"));
+    }
+    let digest = c
+        .get("digest_hashes")
+        .and_then(Value::as_array)
+        .and_then(|d| d.first())
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if let Some(h) = s(ks, "kdf_hash").or(digest) {
+        a.push(format!("--hash={h}"));
+    }
+    a
+}
+
+/// The PBKDF arguments for the restored key file's keyslot
+/// (`restored_key_files`' luksAddKey) on the LUKS header C (VERSION): the
+/// source's cost, not a benchmark of the machine load runs on, whose RAM
+/// may be far more than the restored machine's (an argon2 keyslot that asks
+/// for more memory than the machine has fails to open at boot: emergency
+/// mode).  LUKS2: crypttab's `key-slot=` keyslot PIN where the dump has it;
+/// else, of the keyslots no token names, the one asking for the least
+/// memory (the first of those on a tie): the dump can't say which is the
+/// key file's, and that one asks for no more than the key file's did, which
+/// opened on the source.  None when every keyslot is a token's, or for
+/// LUKS1 (PBKDF2 only, which takes no memory; the dump keeps only the
+/// first keyslot's iterations).  None given: cryptsetup benchmarks, as
+/// before.
+pub(crate) fn key_file_keyslot_cost(c: &Value, version: &str, pin: Option<u64>) -> Vec<String> {
+    if version == "1" {
+        return Vec::new();
+    }
+    let pinned = pin.and_then(|n| {
+        c.get("keyslots")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|k| s(k, "id").is_some_and(|i| i == n.to_string()))
+            .cloned()
+    });
+    let ks = pinned.or_else(|| {
+        luks_untokened_keyslots(c)
+            .into_iter()
+            .enumerate()
+            .min_by_key(|(i, k)| (num(k, "kdf_memory").unwrap_or(0), *i))
+            .map(|(_, k)| k)
+    });
+    ks.filter(|k| s(k, "kdf").is_some())
+        .map(|k| luks2_keyslot_cost(c, &k))
+        .unwrap_or_default()
 }
 
 /// The dumped entry E's optional data, from the tail of its load option

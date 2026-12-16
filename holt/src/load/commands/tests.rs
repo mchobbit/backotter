@@ -9926,6 +9926,110 @@ fn crypttab_key_slot_goes_to_the_key_crypttab_opens_with() {
     }
 }
 
+/// crypto-keyslot-pbkdf-cost: the restored key file's keyslot costs what
+/// the source's did, not what cryptsetup benchmarks on the machine load runs
+/// on (a 3 GiB rescuer gave a 1 GiB machine's key file an argon2 keyslot
+/// asking for 1 GiB, which it can't open at boot: emergency mode).  Each
+/// luksAddKey of the key file: beside the temporary key, beside --key-file's,
+/// beside GRUB's passphrase.  crypttab's key-slot=N takes keyslot N's cost;
+/// with no key-slot=, the cheapest keyslot no token names.  A header with
+/// no PBKDF recorded, or only token keyslots, and LUKS1 (PBKDF2, no memory
+/// cost), get no --pbkdf (a benchmark), as before.
+#[test]
+fn the_restored_key_files_keyslot_costs_what_the_sources_did() {
+    const SMALL: &str = r#"{"id": "0", "type": "luks2", "key_bits": 512, "kdf": "argon2id", "kdf_hash": null, "kdf_time": 7, "kdf_memory": 367312, "kdf_cpus": 2, "kdf_iterations": null}"#;
+    const COST: &str = "--pbkdf=argon2id --pbkdf-memory=367312 --pbkdf-parallel=2 --pbkdf-force-iterations=7";
+    let big = ARGON2_SLOT0.replace(r#""id": "0""#, r#""id": "1""#);
+    let key = Some("/etc/keys/data.key");
+    let header = |slots: &str, tokens: &str| format!(r#", "keyslots": [{slots}], "tokens": [{tokens}]"#);
+    let one = header(SMALL, "");
+    // The temporary key, and --key-file's.
+    for extra in [&[][..], &["--key-file", "data=/root/pass"][..]] {
+        let b = built_from(&data_luks(&one, key, &["luks"]), extra);
+        assert!(b.problems.is_empty(), "{extra:?}: {:?}", b.problems);
+        let adds = boot_key_adds(&b);
+        assert_eq!(adds.len(), 1, "{extra:?}: {adds:#?}");
+        assert!(adds[0].contains(&format!(" {COST} /dev/vdb2 /mnt/bko-target/etc/keys/data.key")), "{extra:?}: {}", adds[0]);
+    }
+    // key-slot=1: keyslot 1's own cost; keyslot 0's with key-slot=0.
+    let two = header(&format!("{SMALL}, {big}"), "");
+    let b = built_from(&data_luks(&two, key, &["luks", "key-slot=1"]), &[]);
+    let adds = boot_key_adds(&b);
+    assert!(
+        adds[0].contains(" --pbkdf=argon2id --pbkdf-memory=1048576 --pbkdf-parallel=4 --pbkdf-force-iterations=4 --key-slot=1 /dev/vdb2 "),
+        "{}",
+        adds[0]
+    );
+    let b = built_from(&data_luks(&two, key, &["luks", "key-slot=0"]), &[]);
+    assert!(boot_key_adds(&b)[0].contains(&format!(" {COST} --key-slot=0 /dev/vdb2 ")), "{:?}", boot_key_adds(&b));
+    // No key-slot=: the cheapest of the keyslots no token names, wherever
+    // it is (here second, after a dearer one).
+    let rev = header(&format!("{}, {}", ARGON2_SLOT0, SMALL.replace(r#""id": "0""#, r#""id": "1""#)), "");
+    let b = built_from(&data_luks(&rev, key, &["luks"]), &[]);
+    assert!(boot_key_adds(&b)[0].contains(&format!(" {COST} /dev/vdb2 ")), "{:?}", boot_key_adds(&b));
+    // A token's keyslot (systemd-cryptenroll's minimal PBKDF2) isn't the key file's.
+    let tok = header(
+        &format!(r#"{SMALL}, {{"id": "1", "type": "luks2", "key_bits": 512, "kdf": "pbkdf2", "kdf_hash": "sha512", "kdf_iterations": 1000}}"#),
+        r#"{"id": "0", "type": "systemd-tpm2", "keyslots": ["1"]}"#,
+    );
+    let b = built_from(&data_luks(&tok, key, &["luks"]), &[]);
+    assert!(boot_key_adds(&b)[0].contains(&format!(" {COST} /dev/vdb2 ")), "{:?}", boot_key_adds(&b));
+    // Nothing recorded, or only a token's keyslot: no --pbkdf, as before.
+    let only_token = header(
+        r#"{"id": "1", "type": "luks2", "key_bits": 512, "kdf": "pbkdf2", "kdf_hash": "sha512", "kdf_iterations": 1000}"#,
+        r#"{"id": "0", "type": "systemd-tpm2", "keyslots": ["1"]}"#,
+    );
+    let bare = header(r#"{"id": "0", "type": "luks2", "key_bits": 512}"#, "");
+    for h in ["", bare.as_str(), only_token.as_str()] {
+        let b = built_from(&data_luks(h, key, &["luks"]), &[]);
+        let adds = boot_key_adds(&b);
+        assert!(
+            adds.len() == 1 && adds[0].contains(&format!("luksAddKey --key-file={RUN_DIR}/keys/data /dev/vdb2 ")),
+            "{h}: {adds:#?}"
+        );
+    }
+    // LUKS1 (PBKDF2, no memory cost): as before.
+    let luks1 = data_luks(r#", "keyslot_iterations": 1075462"#, key, &["luks"]).replace(r#""version": "2""#, r#""version": "1""#);
+    let b = built_from(&luks1, &[]);
+    assert!(
+        boot_key_adds(&b)[0].contains(&format!("luksAddKey --key-file={RUN_DIR}/keys/data /dev/vdb2 ")),
+        "{:?}",
+        boot_key_adds(&b)
+    );
+    // GRUB reads /boot through it: the key file's luksAddKey beside the
+    // passphrase, with the temporary key and without (asked).
+    let grub = swapped(
+        &sample::luks_keyfile(),
+        r#""label": null, "version": "2"}, "x""#,
+        &format!(r#""label": null, "version": "2"{one}}}, "x""#),
+    );
+    let grub = swapped(
+        &grub,
+        r#",
+      {"spec": "UUID=0b0e2c6e-1111-4222-8333-444455556666", "file": "/boot", "type": "ext4", "options": "defaults", "freq": 0, "passno": 2, "resolves_to": "vda1"}"#,
+        "",
+    );
+    let grub = swapped(
+        &grub,
+        r#""mounts": []"#,
+        r#""mounts": [{"target": "/", "source": "/dev/mapper/cryptroot", "device": "dm-1", "fstype": "btrfs", "size_bytes": 14178844672, "used_bytes": 2147483648}]"#,
+    );
+    let grub = swapped(
+        &grub,
+        r#""grub": {"debconf""#,
+        r#""grub": {"default_grub": {"GRUB_ENABLE_CRYPTODISK": "y"}, "debconf""#,
+    );
+    let b = built_from(&grub, &[]);
+    let adds = boot_key_adds(&b);
+    assert_eq!(adds.len(), 1, "{adds:#?}");
+    assert!(
+        adds[0].contains(&format!("cryptsetup luksAddKey --key-file={RUN_DIR}/keys/cryptroot {COST} /dev/vdb3 "))
+            && adds[0].contains(&format!("else cryptsetup luksAddKey {COST} /dev/vdb3 ")),
+        "{}",
+        adds[0]
+    );
+}
+
 /// The boot key step's test of one keyslot (`luks_key_test_slot`), run by
 /// sh with a `cryptsetup` that exits CODE: 0 runs "opens"; 1 (that keyslot
 /// is empty) and 2 (it holds another key) run "not"; anything else fails

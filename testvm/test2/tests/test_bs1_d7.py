@@ -697,13 +697,16 @@ class DriveKey(InstallBase):
         self.assertEqual((self.t / "stdin" / "key_test.1").read_bytes(), newer)
 
     def test_never_mybig512s(self):
-        """mybig512's passphrase (the source's) is in BS1_KEYS and never sent."""
+        """mybig512's passphrase (the source's) is in BS1_KEYS and never sent
+        for a LUKS row, whose backup names no key: nothing staged either."""
         (self.t / "after-reboot").write_text(HOST)
         r = self.install()
         self.assertEqual(r.returncode, 0, r.stderr)
         for f in (self.t / "stdin").iterdir():
             self.assertNotIn(KEY, f.read_bytes(), f.name)
         self.assertNotIn("mybig512-disk-passphrase", D7.read_text())
+        self.assertFalse(any(" key_stage " in l or " key_unstage " in l for l in self.log()))
+        self.assertIsNone(self.mark("staged"))
 
     def test_copy_key_not_its_sums(self):
         """The tar's key isn't the one its sums.txt names: exit 3 before
@@ -903,6 +906,218 @@ class RowHostname(InstallBase):
         r = self.install()
         self.assertEqual(r.returncode, 4, r.stderr)
         self.assertNotIn("bs1 to-stick", self.log())
+
+
+VOID_RUN, VOID_ORIGIN = "void-20261119-133257", "S7XMNF0Y787118"
+
+
+def void_layout(roots=(("zroot", "file:///etc/zfs/zroot.key"),)):
+    """lib-void-zbm's dump, as much as row_key reads: zroot keyed from a
+    file inside the backup (zroot/ROOT inherits it)."""
+    ds = []
+    for name, kl in roots:
+        ds += [{"name": name, "encryptionroot": name, "keyformat": "passphrase", "keylocation": kl},
+               {"name": name + "/ROOT", "encryptionroot": name, "keyformat": "passphrase", "keylocation": "none"}]
+    return json.dumps({"host": {"hostname": "thinkpad"}, "storage": {"zfs": {"tools": {"datasets": ds}}}})
+
+
+def manifest_row(path, data):
+    return f"{path}\t0o100000\t0\t0\t{len(data)}\t1795094108259735844\t{hashlib.sha256(data).hexdigest()}\t-\n"
+
+
+class RowKeyBase(InstallBase):
+    """lib-void-zbm: ZFS native encryption keyed from /etc/zfs/zroot.key,
+    which the restore brings back as the source had it (mybig512's key,
+    KEY), so the row's key is that one, not the drive's: staged on the drive
+    for plan and phase2, the drive's own put back after, tested and lent."""
+
+    def setUp(self):
+        super().setUp()
+        self.marks(rt_lib_debian13="result=PASS", rt_lib_fedora45="result=PASS")
+        rec = self.runs / VOID_ORIGIN / VOID_RUN
+        (rec / "baseline").mkdir(parents=True)
+        (rec / "baseline" / "unlock.txt").write_text(
+            "drive: the backup drive's key opened every typed volume at this boot (family Z)\n  zroot drive\n")
+        (rec / "repo-password").write_text("pw")
+        (rec / "layout.json").write_text(void_layout())
+        self.manifest(KEY)
+        (self.keys / "x13-disk-passphrase").write_bytes(b"another-testbed")
+        self.dsha, self.ksha = hashlib.sha256(DRIVE_KEY).hexdigest(), hashlib.sha256(KEY).hexdigest()
+        self.lent(KEY)
+        self.resp("key_test", "ZFS zroot ok\nTESTED=1\nKEYTEST=ok\n")
+        self.resp("key_stage", f"STAGED={self.ksha}\n")
+        self.resp("key_unstage", f"UNSTAGED={self.dsha}\n")
+        (self.t / "after-reboot").write_text(HOST)
+
+    def manifest(self, key, path="etc/zfs/zroot.key"):
+        (self.runs / VOID_ORIGIN / VOID_RUN / "baseline" / "manifest.tsv").write_text(
+            manifest_row("etc/hostname", b"thinkpad\n") + (manifest_row(path, key) if path else ""))
+
+    def lent(self, key):
+        self.resp("key_lend", f"KEY_START=244709376\nKEY_SECTORS=1050561\nKEY_SHA256={hashlib.sha256(key).hexdigest()}\n")
+
+    def install(self):
+        return self.d7("install", "lib-void-zbm", "--erase-serial", INTERNAL)
+
+    def stage_line(self, sha=None):
+        return (f"ssh backotter@10.9.8.7 sudo key_stage /run/bs1-d7/drive backshot1/keys/disk-passphrase "
+                f"{self.dsha} {sha or self.ksha}")
+
+    def unstage_line(self, who="backotter@10.9.8.7 sudo"):
+        return f"ssh {who} key_unstage /run/bs1-d7/drive backshot1/keys/disk-passphrase {self.dsha}"
+
+
+class RowKey(RowKeyBase):
+    def test_happy(self):
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = self.log()
+        stage, unstage = self.stage_line(), self.unstage_line()
+        name = f"ssh backotter@10.9.8.7 sudo run_hostname /run/bs1-d7/drive {VOID_RUN} thinkpad"
+        test = next(l for l in log if " key_test " in l)
+        lend = next(l for l in log if " key_lend " in l)
+        order = [name, stage, f"bs1 plan {VOID_RUN}", f"bs1 phase2 {VOID_RUN}", unstage, test, lend, "bs1 reboot"]
+        self.assertEqual([log.index(x) for x in order], sorted(log.index(x) for x in order), log)
+        self.assertEqual(log.count(stage), 1)
+        self.assertEqual(log.count(unstage), 1)
+        stdin = self.t / "stdin"
+        self.assertEqual((stdin / "key_stage.1").read_bytes(), KEY, "the row's key, the one zroot.key holds")
+        self.assertEqual((stdin / "key_unstage.1").read_bytes(), b"")
+        self.assertEqual((stdin / "key_test.1").read_bytes(), KEY)
+        self.assertEqual((stdin / "key_lend.1").read_bytes(), KEY)
+        self.assertNotIn(KEY.decode(), "\n".join(log), "never in an argument")
+        self.assertIsNone(self.mark("staged"))
+        self.assertEqual(self.key_files_left(), [])
+        self.assertIn(f"bs1 xcheck {VOID_RUN} --half A zpool zbm-bes", log)
+        self.assertIn(f"run={VOID_RUN}", self.mark(f"installed-lib-void-zbm"))
+        self.assertIn(f"SOURCE=zroot /etc/zfs/zroot.key {self.ksha}", r.stderr + "".join(
+            p.read_text() for p in (self.base / "runs").glob("*/rowkey.txt")))
+        self.assertIn("mybig512-disk-passphrase (sha256 " + self.ksha[:8], r.stderr)
+
+    def test_phase2_fails_the_trap_puts_the_drives_back(self):
+        """g3, 2026-12-17's failure, with the row's key staged this time: a
+        phase2 that fails still leaves the drive's own key in its place."""
+        (self.t / "rc-phase2").write_text("1")
+        r = self.install()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        log = self.log()
+        self.assertLess(log.index(f"bs1 phase2 {VOID_RUN}"), log.index(self.unstage_line()))
+        self.assertFalse(any(" key_test " in l or " key_lend " in l for l in log))
+        self.assertIsNone(self.mark("staged"))
+        self.assertEqual(self.key_files_left(), [])
+
+    def test_unstage_fails_then_the_next_step_puts_it_back(self):
+        (self.t / "rc-phase2").write_text("1")
+        self.resp("key_unstage", "", rc=1)
+        r = self.install()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("THE ROW'S KEY IS STILL ON THE DRIVE", r.stderr)
+        self.assertIn("stage=staged", self.mark("staged"))
+        self.assertIn(f"drive={self.dsha}", self.mark("staged"))
+        st = self.d7("status")
+        self.assertIn("THE ROW'S KEY IS STAGED ON THE DRIVE (lib-void-zbm)", st.stdout)
+        # The rerun from that state (phase2 redoes it all): the drive's own
+        # key back first, then staged again for this phase2.
+        (self.t / "rc-phase2").unlink()
+        (self.t / "resp" / "key_unstage.rc").unlink()
+        self.resp("key_unstage", f"UNSTAGED={self.dsha}\n")
+        (self.t / "log").unlink()
+        self.where(RESCUE)
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = self.log()
+        unstages = [i for i, l in enumerate(log) if l == self.unstage_line()]
+        self.assertEqual(len(unstages), 2, log)
+        self.assertLess(unstages[0], log.index(f"bs1 put-run --if-missing {VOID_RUN}"))
+        self.assertLess(log.index(self.stage_line()), log.index(f"bs1 plan {VOID_RUN}"))
+        self.assertIsNone(self.mark("staged"))
+
+    def test_unstage_fails_after_phase2(self):
+        self.resp("key_unstage", "", rc=1)
+        r = self.install()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertFalse(any(" key_lend " in l for l in self.log()), "nothing lent with the drive left so")
+        self.assertIn("stage=staged", self.mark("staged"))
+
+    def test_stage_refused(self):
+        """key_stage refuses (the drive's key isn't the saved copy's): exit 3,
+        no plan, no phase2, no marker."""
+        self.resp("key_stage", "", rc=3)
+        r = self.install()
+        self.assertEqual(r.returncode, 3, r.stderr)
+        log = self.log()
+        self.assertFalse(any(l.startswith(("bs1 plan", "bs1 phase2")) for l in log))
+        self.assertFalse(any(" key_unstage " in l for l in log))
+        self.assertIsNone(self.mark("staged"))
+
+    def test_stage_says_another_key(self):
+        self.resp("key_stage", f"STAGED={self.dsha}\n")
+        r = self.install()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        log = self.log()
+        self.assertFalse(any(l.startswith("bs1 plan") for l in log))
+        self.assertIn(self.unstage_line(), log, "the trap puts the drive's own back")
+        self.assertIsNone(self.mark("staged"))
+
+    def test_no_key_here(self):
+        (self.keys / "mybig512-disk-passphrase").unlink()
+        r = self.install()
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("no key here is the one the backup keeps (sha256 " + self.ksha[:8], r.stderr)
+        self.assertIn("x13-disk-passphrase", r.stderr)
+        self.assertFalse(any(l.startswith("ssh") or l.startswith("bs1 p") for l in self.log()), self.log())
+        self.assertEqual(self.key_files_left(), [])
+
+    def test_key_file_not_in_the_manifest(self):
+        self.manifest(KEY, path=None)
+        r = self.install()
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("has no file etc/zfs/zroot.key", r.stderr)
+        self.assertFalse(any(l.startswith("ssh") for l in self.log()))
+
+    def test_no_manifest(self):
+        (self.runs / VOID_ORIGIN / VOID_RUN / "baseline" / "manifest.tsv").unlink()
+        r = self.install()
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertFalse(any(l.startswith("ssh") for l in self.log()))
+
+    def test_roots_disagree(self):
+        rec = self.runs / VOID_ORIGIN / VOID_RUN
+        (rec / "layout.json").write_text(void_layout((("zroot", "file:///etc/zfs/zroot.key"),
+                                                      ("tank", "file:///etc/zfs/tank.key"))))
+        (rec / "baseline" / "manifest.tsv").write_text(manifest_row("etc/zfs/zroot.key", KEY)
+                                                       + manifest_row("etc/zfs/tank.key", DRIVE_KEY))
+        r = self.install()
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("key files differ", r.stderr)
+
+    def test_the_drives_key_is_the_sources(self):
+        """A file-keyed root whose key is the drive's own: nothing staged."""
+        self.manifest(DRIVE_KEY)
+        self.lent(DRIVE_KEY)
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = self.log()
+        self.assertFalse(any(" key_stage " in l or " key_unstage " in l for l in log))
+        self.assertEqual((self.t / "stdin" / "key_lend.1").read_bytes(), DRIVE_KEY)
+
+    def test_one_newline_either_way(self):
+        """As libzfs reads a passphrase file (bko-holt's key_file_check): the
+        key file here may have one '\n' more than zroot.key."""
+        (self.keys / "mybig512-disk-passphrase").write_bytes(KEY + b"\n")
+        sha = hashlib.sha256(KEY + b"\n").hexdigest()
+        self.resp("key_stage", f"STAGED={sha}\n")
+        self.lent(KEY + b"\n")
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(self.stage_line(sha), self.log())
+        self.assertEqual((self.t / "stdin" / "key_stage.1").read_bytes(), KEY + b"\n")
+
+    def test_byte_for_byte_first(self):
+        (self.keys / "a-disk-passphrase").write_bytes(KEY + b"\n")
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.t / "stdin" / "key_stage.1").read_bytes(), KEY)
 
 
 ATTEMPT = "20261217-124136"
@@ -1465,6 +1680,31 @@ class DriveToBackup(Base):
         self.assertIn("p4=backup", self.mark("p4"))
         self.assertIn("row=lib-debian13", self.mark("p4"))
 
+    def test_a_staged_key_goes_back_first(self):
+        """A row's key left staged (install's trap couldn't): the drive's own
+        goes back before its core copy is made."""
+        dsha = hashlib.sha256(DRIVE_KEY).hexdigest()
+        self.marks(staged=f"stage=staged\nrow=lib-debian13\ndrive={dsha}\nkey={'1' * 64}")
+        self.resp("drive_runs", f"RUN {DEB_RUN} net\n")
+        self.resp("key_unstage", f"UNSTAGED={dsha}\n")
+        r = self.d7("drive-to-backup", "--erase-serial", STICK)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = [l for l in self.log() if l.startswith("ssh")]
+        self.assertEqual([l.split()[3] for l in log][:3], ["drive_mount", "key_unstage", "drive_mount"])
+        self.assertEqual(log[0], f"ssh backotter@10.9.8.7 sudo drive_mount {STICK} bs1-g3 rw")
+        self.assertEqual(log[1], f"ssh backotter@10.9.8.7 sudo key_unstage /mnt/bs1-backup backshot1/keys/disk-passphrase {dsha}")
+        self.assertIsNone(self.mark("staged"))
+
+    def test_a_staged_key_that_cant_go_back(self):
+        self.marks(staged=f"stage=staged\nrow=lib-debian13\ndrive={'0' * 64}\nkey={'1' * 64}")
+        self.resp("drive_runs", f"RUN {DEB_RUN} net\n")
+        self.resp("key_unstage", "", rc=1)
+        r = self.d7("drive-to-backup", "--erase-serial", STICK)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertFalse(any(" drive_tar " in l or " to_backup " in l for l in self.log()))
+        self.assertIn("p4=drive", self.mark("p4"))
+        self.assertIsNotNone(self.mark("staged"))
+
     def test_copy_not_matching_stops(self):
         self.resp("drive_runs", f"RUN {DEB_RUN} net\n")
         self.resp("drive_sums", "0" * 64 + "  ./backshot1/bs1.conf\n")
@@ -1784,6 +2024,35 @@ class Roundtrip(Base):
         self.assertIsNone(self.mark("lent"))
         self.assertIsNone(self.mark("rt-lib-debian13"))
         self.assertEqual(self.key_files_left(), [])
+
+    def test_the_rows_key_from_its_backup(self):
+        """A row whose backup keeps its ZFS key file (lib-void-zbm's case, on
+        this record): the row's key, not the drive's, is the one the stick
+        tools get, the one tested and lent, and the one the leak check looks
+        for; nothing is staged (the drive is BKOBACKUP by now)."""
+        rec = self.runs / DEB_ORIGIN / DEB_RUN
+        (rec / "layout.json").write_text(void_layout())
+        (rec / "baseline" / "manifest.tsv").write_text(manifest_row("etc/zfs/zroot.key", KEY))
+        self.resp("key_lend", f"KEY_START=244709376\nKEY_SECTORS=1050561\nKEY_SHA256={hashlib.sha256(KEY).hexdigest()}\n")
+        r = self.rt()
+        self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+        log = self.log()
+        self.assertFalse(any(" key_stage " in l or " key_unstage " in l for l in log))
+        self.assertEqual((self.t / "stdin" / "key_lend.1").read_bytes(), KEY)
+        self.assertEqual((self.t / "stdin" / "key_test.1").read_bytes(), KEY)
+        for n in (2, 4):
+            self.assertEqual((self.t / "stdin" / f"put_secret.{n}").read_bytes(), KEY)
+        self.assertEqual(self.key_files_left(), [])
+
+    def test_the_rows_key_in_output(self):
+        """The leak check looks for the row's key."""
+        rec = self.runs / DEB_ORIGIN / DEB_RUN
+        (rec / "layout.json").write_text(void_layout())
+        (rec / "baseline" / "manifest.tsv").write_text(manifest_row("etc/zfs/zroot.key", KEY))
+        self.resp("fetch-restore.out", "RESULT: PASS\n" + KEY.decode() + "\n")
+        r = self.rt()
+        self.assertEqual(r.returncode, 6, r.stderr[-3000:])
+        self.assertIn("passphrase is in the tools' output", r.stderr)
 
     def test_drive_key_in_output(self):
         """The leak check looks for the drive's key."""
@@ -2413,6 +2682,107 @@ esac
         self.assertIn("TESTED=0\nKEYTEST=none", r.stdout)
 
 
+class StageRemote(Base):
+    """RLIB's key_stage and key_unstage on a drive that is a folder here: the
+    row's key put where phase2 reads the drive's, the drive's own kept whole
+    (its inode) and put back."""
+
+    MEMBER = "backshot1/keys/disk-passphrase"
+
+    def setUp(self):
+        super().setUp()
+        self.rlib = re.search(r"^read -r -d '' RLIB <<'RLIB_EOF' \|\| true\n(.*?)^RLIB_EOF$", D7.read_text(),
+                              re.M | re.S).group(1)
+        self.d = self.t / "drv"
+        (self.d / "backshot1" / "keys").mkdir(parents=True)
+        self.f = self.d / self.MEMBER
+        self.f.write_bytes(DRIVE_KEY)
+        self.f.chmod(0o600)
+        self.ino = self.f.stat().st_ino
+        self.dsha, self.ksha = hashlib.sha256(DRIVE_KEY).hexdigest(), hashlib.sha256(KEY).hexdigest()
+        self.renv = dict(self.env, BS1_D7_W=str(self.t / "w"), BS1_D7_SYS=str(self.t / "sys"))
+
+    def run_lib(self, *args, key=b""):
+        r = subprocess.run([BASH, "-c", 'BS1_D7_LIB=1; eval "$RLIB"; "$@"', "x", *args],
+                           input=key, capture_output=True, timeout=60, env=dict(self.renv, RLIB=self.rlib))
+        r.stdout, r.stderr = r.stdout.decode(), r.stderr.decode()
+        return r
+
+    def stage(self, key=KEY, dsha=None, ksha=None, member=MEMBER):
+        return self.run_lib("key_stage", str(self.d), member, dsha or self.dsha, ksha or self.ksha, key=key)
+
+    def unstage(self, dsha=None):
+        return self.run_lib("key_unstage", str(self.d), self.MEMBER, dsha or self.dsha)
+
+    def kept(self):
+        return self.d / (self.MEMBER + ".bs1-d7-drive")
+
+    def names(self):
+        return sorted(p.name for p in self.f.parent.iterdir())
+
+    def test_staged_and_back(self):
+        r = self.stage()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, f"STAGED={self.ksha}\n")
+        self.assertEqual(self.f.read_bytes(), KEY)
+        self.assertEqual(stat.S_IMODE(self.f.stat().st_mode), 0o600)
+        self.assertEqual(self.kept().read_bytes(), DRIVE_KEY)
+        self.assertEqual(self.kept().stat().st_ino, self.ino, "the drive's own, kept whole")
+        r = self.unstage()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, f"UNSTAGED={self.dsha}\n")
+        self.assertEqual(self.f.read_bytes(), DRIVE_KEY)
+        self.assertEqual(self.f.stat().st_ino, self.ino)
+        self.assertEqual(self.f.stat().st_nlink, 1)
+        self.assertEqual(self.names(), ["disk-passphrase"])
+
+    def test_staged_twice(self):
+        self.assertEqual(self.stage().returncode, 0)
+        r = self.stage()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.kept().stat().st_ino, self.ino)
+        self.assertEqual(self.unstage().returncode, 0)
+        self.assertEqual(self.f.stat().st_ino, self.ino)
+
+    def test_not_the_drives_key(self):
+        self.f.write_bytes(b"something else")
+        r = self.stage()
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("isn't the drive's key", r.stderr)
+        self.assertEqual(self.f.read_bytes(), b"something else")
+        self.assertEqual(self.names(), ["disk-passphrase"])
+
+    def test_the_key_sent_isnt_the_rows(self):
+        r = self.stage(key=b"garbled")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertEqual(self.f.read_bytes(), DRIVE_KEY)
+        self.assertEqual(self.names(), ["disk-passphrase"], "nothing changed")
+
+    def test_member_plain_only(self):
+        for m in ("../keys/disk-passphrase", "/etc/shadow", "backshot1/keys/x y", ""):
+            r = self.stage(member=m)
+            self.assertEqual(r.returncode, 3, m + r.stderr)
+        self.assertEqual(self.f.read_bytes(), DRIVE_KEY)
+
+    def test_unstage_kept_isnt_the_drives(self):
+        self.assertEqual(self.stage().returncode, 0)
+        self.kept().write_bytes(b"tampered")
+        r = self.unstage()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("left as it is", r.stderr)
+        self.assertEqual(self.f.read_bytes(), KEY)
+
+    def test_unstage_when_back_already(self):
+        r = self.unstage()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.f.stat().st_ino, self.ino)
+
+    def test_unstage_another_key_there(self):
+        self.f.write_bytes(KEY)
+        r = self.unstage()
+        self.assertEqual(r.returncode, 1, r.stderr)
+
+
 class TarCheck(unittest.TestCase):
     """TARCHECK against a real drive_tar, drive_meta and drive_sums (RLIB's)
     of a small tree: the tar's root member "." (as `tar -C D -cf - .` names
@@ -2523,7 +2893,8 @@ class Sweep(unittest.TestCase):
         for n, line in enumerate(t.splitlines(), 1):
             if '"$DKEY"' not in line or line.lstrip().startswith("#"):
                 continue
-            self.assertRegex(line, r'<"\$DKEY"|grep -qF -f "\$DKEY"|rm -f "\$DKEY"|"\$DRIVE_KEY_MEMBER" "\$DKEY"\)',
+            self.assertRegex(line, r'<"\$DKEY"|grep -qF -f "\$DKEY"|rm -f "\$DKEY"|"\$DRIVE_KEY_MEMBER" "\$DKEY"\)'
+                                   r'|python3 -B -c "\$ROWKEY" "\$rec/layout.json" "\$rec/baseline/manifest.tsv" "\$DKEY" "\$out" ',
                              f"bs1-d7:{n}: {line.strip()}")
 
 

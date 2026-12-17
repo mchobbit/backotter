@@ -1705,8 +1705,36 @@ the original; at roundtrip the drive is BKOBACKUP, and drive-to-backup's
 core copy is the drive as install had it), its bytes checked against that
 copy's `sums.txt` (made on g3 from the drive itself), into a private file
 on Bigfoot removed on exit.  That one file is lent, put in
-`/run/sbk-keys/NAME` for the stick tools and grepped for in their output;
-`~/.ssh/backshot1/mybig512-disk-passphrase` is no longer read.
+`/run/sbk-keys/NAME` for the stick tools and grepped for in their output,
+for the LUKS rows.
+
+**But a ZFS key file in the backup is the row's key** (fixed 2026-12-17,
+after g3's first `install lib-void-zbm`: phase2 restored every file, then
+`bko-holt load`'s boot stage refused: the restored `/etc/zfs/zroot.key` is
+not the key `--key-file zroot=` gave).  `zroot` has
+`keylocation=file:///etc/zfs/zroot.key`; the restore brings that file back
+as the source had it (sha256 `13aae152...`, mybig512's key, the A100's),
+and the BE's initramfs loads the pool's key from it, so bko-holt makes the
+pool with the given key only if it is that file (`key_file_check`, one
+`\n` at the end either way).  Restore output doesn't change: the key does.
+`row_key` reads the backup's own record (phase 1's
+`baseline/manifest.tsv` has the key file's SHA-256) and takes the drive's
+key if it is that one, else the one file in `~/.ssh/backshot1/` matching
+`*disk-passphrase` that is, by its bytes; none: exit 3 before g3 is asked
+anything.  A row with no file-keyed ZFS root (LUKS) keeps the drive's
+key.  When the row's key isn't the drive's, install stages it for `plan`
+and `phase2` (`stage_key`, RLIB's `key_stage`): from the stick, the
+drive's `keys/disk-passphrase` kept whole as `disk-passphrase.bs1-d7-drive`
+(a hard link: inode, mode, times), the row's key renamed into its place,
+the marker `state/staged` first; right after phase2, on any way out (the
+EXIT trap) or at the next step that finds the marker (install,
+save-drive, flash, drive-to-backup), the drive's own goes back
+(`key_unstage`), its SHA-256 the saved copy's, so drive-to-backup's core
+copy and every later check of the drive see the drive's own key.  That
+row key is the one tested, lent (ZFSBootMenu's load-key.d hook loads
+`zroot`'s key from the lent partition, the BE's initramfs from the
+restored `zroot.key`: the same key) and given to the stick tools at
+roundtrip.
 
 **The key tested before it is lent.**  Right before the lend (install:
 after phase2; roundtrip: after bko-stick-restore, before BKOBACKUP's
@@ -1844,8 +1872,9 @@ holds a run not saved on Bigfoot; 6 a D7 check failed.
   `--full` everything (the original, then the newest core over it).
 - `install ROW --erase-serial TTSMA259LX00914`, rows in the order
   lib-debian13, lib-fedora45, lib-void-zbm: the record copied under g3's
-  serial, `put-run --if-missing`, `to-stick`, `plan`, `phase2`, the
-  drive's key tested against the restored disk (exit 3 if it doesn't
+  serial, `put-run --if-missing`, `to-stick`, the row's key staged on the
+  drive when it isn't the drive's own, `plan`, `phase2`, the drive's key
+  put back, the row's key tested against the restored disk (exit 3 if it doesn't
   open it), the key lent, `reboot`, `wait-host`, the key zeroed, `unlock` (must say
   `UNLOCK=drive`), `hold on`, `verify` (a failure passes only by the D7
   allowance, above), `xcheck RUN --half A` with the row's `extra_checks`.  Run again after a failed first boot (and

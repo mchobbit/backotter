@@ -35,8 +35,10 @@
 #                                 restored by BackShot1 (record copied to g3's
 #                                 serial, put-run, to-stick, the row's own
 #                                 host name into the drive's record for
-#                                 verify, plan, phase2), the
-#                                 drive's key tested on the restored disk
+#                                 verify, the row's key staged on the
+#                                 drive if it isn't the drive's own, plan,
+#                                 phase2, the drive's key put back), the
+#                                 row's key tested on the restored disk
 #                                 and lent for its first boot, then unlock,
 #                                 hold on, verify, xcheck --half A.  A
 #                                 verify whose sole failure is first-boot
@@ -106,27 +108,50 @@
 # bko-stick-backup --dry-run).  bko-stick-backup refuses any partition after
 # 4, so the entry is never there when it runs.
 #
-# The key lent is the drive's own (g3, 2026-12-17: mybig512's was lent, and
-# the restored lib-debian13 sat at its unlock prompt): BackShot1's phase2
-# (bs1-restore, layout_keys) gives every LUKS volume and every ZFS
-# encryption root with a passphrase of the restored row the drive's
-# backshot1/keys/disk-passphrase (the drive bs1-g3 it runs from), not the
-# source's: lib-debian13's and lib-fedora45's LUKS2 and lib-void-zbm's
-# zroot alike.  bko-stick-backup opens the installed system with it and
-# bko-stick-restore gives it to the restored one, so it is the one key
-# throughout (drive_key: from the drive's saved copy, checked against its
-# sums.txt).  Before the key is lent and g3 rebooted, the stick tests it
-# against the restored disk, read-only (key_test: cryptsetup open
-# --test-passphrase; a ZFS pool imported read-only, zfs load-key -n); if
-# it doesn't open every volume, exit 3: nothing lent, nothing rebooted.
+# The key lent is the row's key: the one phase2 gives the restored row.
+# BackShot1's phase2 (bs1-restore, layout_keys) gives every LUKS volume and
+# every ZFS encryption root with a passphrase the drive's
+# backshot1/keys/disk-passphrase (the drive bs1-g3 it runs from).  For a
+# LUKS volume nothing in the restored tree names a key, so the drive's own
+# is the row's key (g3, 2026-12-17: mybig512's was lent, and the restored
+# lib-debian13 sat at its unlock prompt): lib-debian13, lib-fedora45.  A ZFS
+# encryption root keyed from a file inside the backup
+# (keylocation=file:///etc/zfs/zroot.key, lib-void-zbm) is different: the
+# restore brings that file back as the source had it, and bko-holt's boot
+# stage refuses a --key-file that isn't it (g3, 2026-12-17: "the restored
+# /etc/zfs/zroot.key is not the key --key-file zroot=... gave"), as the
+# initramfs would carry a key that doesn't open the pool.  So row_key reads
+# the backup's own record: phase 1's baseline/manifest.tsv has that key
+# file's SHA-256 (13aae152... for lib-void-zbm, mybig512's), and the row's
+# key is the drive's if it matches, else the one key file here
+# (BS1_KEYS/*disk-passphrase) that does, as libzfs reads a passphrase file
+# (one '\n' at the end either way: bko-holt's key_file_check); none: exit 3
+# before g3 is asked anything.  When the row's key isn't the drive's,
+# install stages it for plan and phase2 (stage_key): from the stick, the
+# drive's keys/disk-passphrase kept whole beside it (a hard link,
+# disk-passphrase.bs1-d7-drive), the row's put in its place; right after
+# phase2, or on any way out (the EXIT trap), or at the next step that finds
+# the marker (BASE/state/staged), the drive's own goes back (unstage_key),
+# its SHA-256 checked against the saved copy's.  So drive-to-backup's core
+# copy, and every check of the drive against its copies, see the drive's
+# own key.  bko-stick-backup opens the installed system with the row's key
+# and bko-stick-restore gives it to the restored one (roundtrip), so it is
+# the one key throughout.  The lent partition holds it too: ZFSBootMenu's
+# load-key.d hook (bs1-luks, family Z) loads zroot's key from it before
+# ZFSBootMenu would ask, and the BE's initramfs loads the restored
+# zroot.key, the same key.  Before the key is lent and g3 rebooted, the
+# stick tests it against the restored disk, read-only (key_test: cryptsetup
+# open --test-passphrase; a ZFS pool imported read-only, zfs load-key -n);
+# if it doesn't open every volume, exit 3: nothing lent, nothing rebooted.
 #
 # Every step that writes to g3's disks names the serial it erases and checks
 # it on the machine.  Secrets (passphrases, passwords) go over SSH's stdin,
 # never in an argument.  Exit: 0 done; 1 a step failed; 2 usage; 3 refused,
-# nothing changed (a serial, a marker, the lock; after a restore: the
-# drive's key doesn't open it, so it isn't lent); 4 the lent key couldn't be
-# taken back (bs1-d7 restore-label); 5 the drive holds a run not saved here;
-# 6 a D7 check failed (writes, the manifests, the snapshots).
+# nothing changed (a serial, a marker, the lock; no key here is the row's;
+# after a restore: the row's key doesn't open it, so it isn't lent); 4 the
+# lent key couldn't be taken back (bs1-d7 restore-label); 5 the drive holds
+# a run not saved here; 6 a D7 check failed (writes, the manifests, the
+# snapshots).
 #
 # Environment (the tests' fakes): BS1_D7_DIR (BASE, ~/backotter-work/bs1-d7),
 # BS1_D7_BACKSHOT1, BS1_D7_SSH, BS1_D7_SLEEP (job polls, and the wait before
@@ -445,29 +470,110 @@ job() {
 
 # --- the lent key ------------------------------------------------------------
 # drive_key: DKEY, a private file holding the drive's own
-# backshot1/keys/disk-passphrase (the header: phase2 gives it to every
-# encrypted volume of the restored row), and DKEY_SUM its SHA-256.  The one
-# key lent, put in /run/sbk-keys and looked for in the tools' output.  From
+# backshot1/keys/disk-passphrase (the one phase2 gives every encrypted
+# volume of the restored row), and DKEY_SUM its SHA-256; DRIVE_SUM stays
+# that SHA-256 when row_key makes DKEY another key.  DKEY is the one key
+# lent, put in /run/sbk-keys and looked for in the tools' output.  From
 # the drive's saved copy that drive-make put on the drive (the newest core
 # copy, else the original; roundtrip's drive is BKOBACKUP by then, and its
 # core copy is the drive as install had it), the bytes checked against that
 # copy's sums.txt, which g3 made from the drive itself.  Removed on exit.
 DRIVE_KEY_MEMBER=backshot1/keys/disk-passphrase
-DKEY= DKEY_SUM=
+DKEY= DKEY_SUM= DRIVE_SUM=
 drive_key() {
     [[ -z $DKEY ]] || return 0
     local src
     src=$(latest_core)
     [[ -n $src ]] || src=$COPIES/original
-    [[ -e $src/OK && -s $src/drive.tar && -s $src/sums.txt ]] || refuse "no saved copy of the drive ($src), whose key is the one to lend"
+    [[ -e $src/OK && -s $src/drive.tar && -s $src/sums.txt ]] || refuse "no saved copy of the drive ($src), whose key is the one phase2 gives"
     DKEY=$(umask 077 && mktemp "$BASE/.drive-key.XXXXXX") || die "can't make a key file in $BASE"
     DKEY_SUM=$(python3 -B -c "$KEYOUT" "$src/drive.tar" "$src/sums.txt" "$DRIVE_KEY_MEMBER" "$DKEY") ||
         refuse "the drive's key isn't in $src as its sums.txt says (above)"
     [[ $DKEY_SUM =~ ^[0-9a-f]{64}$ && -s $DKEY ]] || die "internal: no drive key from $src"
-    say "the disk key: the drive's $DRIVE_KEY_MEMBER (sha256 ${DKEY_SUM:0:8}..., from $src)"
+    DRIVE_SUM=$DKEY_SUM
+    say "the drive's key: its $DRIVE_KEY_MEMBER (sha256 ${DKEY_SUM:0:8}..., from $src)"
+}
+# row_key: DKEY becomes the row's key (the header, "The key lent is the
+# row's key"): the key file the backup keeps for a ZFS encryption root
+# (keylocation=file://PATH; its SHA-256 from phase 1's
+# baseline/manifest.tsv), matched against the drive's key and then each
+# key file in BS1_KEYS (ROWKEY); the drive's own where nothing in the
+# backup names a key (LUKS).  ROWKEY_STAGE=yes when it isn't the drive's:
+# install stages it on the drive for plan and phase2 (stage_key).  Exit 3
+# when no key here is the backup's, before g3 is asked anything.
+ROWKEY_STAGE=no
+row_key() {
+    [[ -s $DKEY && $DRIVE_SUM =~ ^[0-9a-f]{64}$ ]] || die "internal: row_key before drive_key"
+    local rec=$RUNS_ROOT/$ORIGIN/$RUNNAME f out res k sum cands=()
+    for f in "$KEYS"/*disk-passphrase; do if [[ -f $f && ! -L $f ]]; then cands+=("$f"); fi; done
+    out=$(umask 077 && mktemp "$BASE/.drive-key.XXXXXX") || die "can't make a key file in $BASE"
+    res=$(python3 -B -c "$ROWKEY" "$rec/layout.json" "$rec/baseline/manifest.tsv" "$DKEY" "$out" ${cands[@]+"${cands[@]}"}) ||
+        { rm -f "$out"; refuse "$ROW's key can't be told from its backup (above)"; }
+    printf '%s\n' "$res" >"$RUN/rowkey.txt"
+    while read -r f; do say "$ROW's backup keeps the key of ZFS $f"; done < <(sed -n 's/^SOURCE=//p' <<<"$res")
+    k=$(sed -n 's/^KEY=//p' <<<"$res") sum=$(sed -n 's/^SHA=//p' <<<"$res")
+    if [[ $k == drive ]]; then
+        rm -f "$out"
+        say "$ROW's key: the drive's own (sha256 ${DRIVE_SUM:0:8}...), as phase2 gives it"
+        return 0
+    fi
+    [[ -n $k && $sum =~ ^[0-9a-f]{64}$ && -s $out ]] || { rm -f "$out"; die "internal: ROWKEY named no key"; }
+    rm -f "$DKEY"
+    DKEY=$out DKEY_SUM=$sum ROWKEY_STAGE=yes
+    say "$ROW's key: $k (sha256 ${sum:0:8}...), not the drive's (${DRIVE_SUM:0:8}...): staged on the drive for phase2"
+}
+# stage_key: from the stick, before plan (install, ROWKEY_STAGE=yes): the
+# row's key where phase2 reads the drive's (RLIB's key_stage), the drive's
+# own kept whole beside it.  The marker first (BASE/state/staged), so that
+# every way out finds it and unstage_key puts the drive's own back.
+STAGE_ARMED=no
+stage_key() {
+    [[ $ROWKEY_STAGE == yes ]] || return 0
+    [[ $WHERE == rescue ]] || die "internal: stage_key off the stick"
+    local d rc=0
+    mark_set staged stage=staging "row=$ROW" "drive=$DRIVE_SUM" "key=$DKEY_SUM"
+    STAGE_ARMED=yes
+    rxo drive-stage.txt drive_mount "$STICK" "$LABEL" rw </dev/null || die "no drive $LABEL on the stick"
+    d=$(val D drive-stage.txt)
+    [[ -n $d ]] || die "drive_mount named no mount point"
+    rxo stage.txt key_stage "$d" "$DRIVE_KEY_MEMBER" "$DRIVE_SUM" "$DKEY_SUM" <"$DKEY" || rc=$?
+    if [[ $d == /run/bs1-d7/drive ]]; then rx drive_umount "$STICK" </dev/null >/dev/null || die "can't unmount the drive"; fi
+    if [[ $rc -eq 3 ]]; then
+        mark_rm staged
+        refuse "the drive's $DRIVE_KEY_MEMBER isn't as its saved copy has it (above)"
+    fi
+    [[ $rc -eq 0 && $(val STAGED stage.txt) == "$DKEY_SUM" ]] || die "the row's key isn't staged on the drive (key_stage exit $rc, above)"
+    mark_set staged stage=staged "row=$ROW" "drive=$DRIVE_SUM" "key=$DKEY_SUM"
+    say "the row's key is on the drive for phase2; the drive's own is kept beside it"
+}
+# unstage_key: the drive's own key back in its place (RLIB's key_unstage),
+# checked against the marker's SHA-256 (the saved copy's), wherever g3 is
+# (its partition 4 is the drive on the stick and on the installed system
+# alike); then the marker goes.  False if it can't be.
+unstage_key() {
+    mark_has staged || return 0
+    [[ $WHERE == host || $WHERE == rescue ]] || { say "g3 doesn't answer: the drive's own key isn't back"; return 1; }
+    local d rc=0 want
+    want=$(mark_get staged drive)
+    [[ $want =~ ^[0-9a-f]{64}$ ]] || { say "$ST/staged names no drive key"; return 1; }
+    rxo drive-unstage.txt drive_mount "$STICK" "$LABEL" rw </dev/null || { say "no drive $LABEL on the stick"; return 1; }
+    d=$(val D drive-unstage.txt)
+    [[ -n $d ]] || { say "drive_mount named no mount point"; return 1; }
+    rxo unstage.txt key_unstage "$d" "$DRIVE_KEY_MEMBER" "$want" </dev/null || rc=$?
+    if [[ $d == /run/bs1-d7/drive ]]; then rx drive_umount "$STICK" </dev/null >/dev/null || rc=1; fi
+    [[ $rc -eq 0 && $(val UNSTAGED unstage.txt) == "$want" ]] || { say "the drive's own key isn't back (key_unstage exit $rc, above)"; return 1; }
+    mark_rm staged
+    say "the drive's own key is back in its $DRIVE_KEY_MEMBER (sha256 ${want:0:8}...)"
+}
+# no_staged: a step that reads, copies or replaces the drive starts with
+# the drive's own key in its place.
+no_staged() {
+    mark_has staged || return 0
+    say "the row's key is still staged on the drive ($(mark_get staged stage), $(mark_get staged row)): putting the drive's own back"
+    unstage_key || { say "the drive's own key isn't back (above): nothing else done"; exit $EX_FAIL; }
 }
 # key_check: from the stick, before the key is lent and g3 rebooted: the
-# drive's key opens every encrypted volume of the restored disk (RLIB's
+# row's key opens every encrypted volume of the restored disk (RLIB's
 # key_test, read-only), as many as the row's record has; else exit 3, the
 # key not lent, nothing rebooted.
 key_check() {
@@ -476,21 +582,21 @@ key_check() {
     rxo keytest.txt key_test "$INTERNAL" <"$DKEY" || rc=$?
     n=$(val TESTED keytest.txt)
     if [[ $rc -ne 0 || $(val KEYTEST keytest.txt) != ok ]]; then
-        say "the drive's key (sha256 ${DKEY_SUM:0:8}...) doesn't open the restored $ROW (above, key_test exit $rc): the key isn't lent, g3 isn't rebooted"
+        say "the row's key (sha256 ${DKEY_SUM:0:8}...) doesn't open the restored $ROW (above, key_test exit $rc): the key isn't lent, g3 isn't rebooted"
         exit $EX_REFUSED
     fi
     if [[ $n != "${#KEYNAMES[@]}" ]]; then
         say "key_test opened $n volume(s), the record of $ROW has ${#KEYNAMES[@]} (${KEYNAMES[*]}): the key isn't lent, g3 isn't rebooted"
         exit $EX_REFUSED
     fi
-    say "the drive's key opens the restored $ROW's $n encrypted volume(s), tested read-only"
+    say "the row's key opens the restored $ROW's $n encrypted volume(s), tested read-only"
 }
 # lend: from the booted stick, the key partition made and the key put on it;
 # the marker first, so a stop anywhere after leaves the way back known.
 LEND_ARMED=no
 lend() {
     [[ $WHERE == rescue ]] || die "internal: lend off the stick"
-    [[ -s $DKEY ]] || die "internal: lend without the drive's key"
+    [[ -s $DKEY ]] || die "internal: lend without the row's key"
     mark_set lent stage=lending "word=$WORD" "row=$ROW"
     LEND_ARMED=yes
     rxo lend.txt key_lend "$STICK" "$KEY_MIB" "$KEY_NAME" "$KEY_LABEL" "$KEY_PATH" <"$DKEY" ||
@@ -499,7 +605,7 @@ lend() {
     start=$(val KEY_START lend.txt) sectors=$(val KEY_SECTORS lend.txt) sum=$(val KEY_SHA256 lend.txt)
     [[ $start =~ ^[0-9]+$ && $sectors =~ ^[0-9]+$ ]] || die "key_lend named no partition"
     mark_set lent stage=lent "start=$start" "sectors=$sectors" "word=$WORD" "row=$ROW"
-    [[ $sum == "$DKEY_SUM" ]] || die "the key on the partition isn't the drive's"
+    [[ $sum == "$DKEY_SUM" ]] || die "the key on the partition isn't the row's"
     say "the key is lent: partition 5 of the stick, sectors $start+$sectors, XFS $KEY_LABEL"
 }
 # scrub_here: the key partition zeroed where g3 is (host or stick).
@@ -557,6 +663,13 @@ on_exit() {
         # In a subshell: a die in there (backshot1 where failing) still ends
         # here, as exit 4, the marker kept.
         ( revert_key ) || rc=$EX_LENT
+    fi
+    if [[ $STAGE_ARMED == yes ]] && mark_has staged; then
+        say "putting the drive's own key back (exit $rc)"
+        if ! ( locate || true; unstage_key ); then
+            say "THE ROW'S KEY IS STILL ON THE DRIVE ($ST/staged): the next step on g3 puts the drive's own back"
+            [[ $rc -ne 0 ]] || rc=$EX_FAIL
+        fi
     fi
     [[ -z $DKEY ]] || rm -f "$DKEY"
     mux_close
@@ -1418,6 +1531,50 @@ put_secret() {
     [ -s "$1" ] || fail "$1 is empty"
     echo "PUT=$1"
 }
+# key_stage D MEMBER DRIVE_SHA ROW_SHA (stdin: the row's key): the drive
+# mounted at D gets the row's key at MEMBER (its keys/disk-passphrase,
+# which phase2 reads), the drive's own kept whole beside it as
+# MEMBER.bs1-d7-drive (a hard link: its inode, mode, owner and times as
+# they were).  Refused (3, nothing changed) unless MEMBER is the drive's key
+# (DRIVE_SHA), or was staged so already (the kept one DRIVE_SHA).  The key
+# written 600 to a file beside it, checked (ROW_SHA), renamed over MEMBER.
+# STAGED=ROW_SHA.
+key_sha() { sha256sum "$1" | cut -c1-64; }
+key_member() {
+    case $2 in ''|/*|*..*|*[!A-Za-z0-9._/-]*) refuse "\"$2\" isn't a path on the drive" ;; esac
+    [ -d "$1" ] && [ ! -L "$1" ] || refuse "no drive at $1"
+    [ -d "$(dirname "$1/$2")" ] && [ ! -L "$(dirname "$1/$2")" ] || refuse "no folder $(dirname "$1/$2")"
+}
+key_stage() {
+    local f=$1/$2 kept=$1/$2.bs1-d7-drive tmp=$1/$2.bs1-d7-tmp
+    key_member "$1" "$2"
+    if [ -e "$kept" ] || [ -L "$kept" ]; then
+        [ -f "$kept" ] && [ ! -L "$kept" ] && [ "$(key_sha "$kept")" = "$3" ] || refuse "$kept isn't the drive's key"
+    else
+        [ -f "$f" ] && [ ! -L "$f" ] || refuse "$f isn't a file"
+        [ "$(key_sha "$f")" = "$3" ] || refuse "$f isn't the drive's key (sha256 $(key_sha "$f" | cut -c1-8)..., its saved copy's $(echo "$3" | cut -c1-8)...)"
+    fi
+    rm -f "$tmp"
+    ( umask 077; cat >"$tmp" ) || { rm -f "$tmp"; fail "no key on stdin"; }
+    [ "$(key_sha "$tmp")" = "$4" ] || { rm -f "$tmp"; refuse "the key sent isn't the row's"; }
+    if [ ! -e "$kept" ]; then ln "$f" "$kept" || { rm -f "$tmp"; fail "can't keep $f as $kept"; }; fi
+    mv -f "$tmp" "$f" && sync || fail "can't put the row's key at $f"
+    echo "STAGED=$(key_sha "$f")"
+}
+# key_unstage D MEMBER DRIVE_SHA: the drive's own key back at MEMBER (the
+# kept MEMBER.bs1-d7-drive renamed over it), checked (DRIVE_SHA); one put
+# back already is fine.  UNSTAGED=DRIVE_SHA.
+key_unstage() {
+    local f=$1/$2 kept=$1/$2.bs1-d7-drive
+    key_member "$1" "$2"
+    if [ -e "$kept" ] || [ -L "$kept" ]; then
+        [ -f "$kept" ] && [ ! -L "$kept" ] && [ "$(key_sha "$kept")" = "$3" ] || fail "$kept isn't the drive's key: left as it is"
+        mv -f "$kept" "$f" && sync || fail "can't put $kept back"
+    fi
+    rm -f "$1/$2.bs1-d7-tmp"
+    [ -f "$f" ] && [ ! -L "$f" ] && [ "$(key_sha "$f")" = "$3" ] || fail "$f isn't the drive's key"
+    echo "UNSTAGED=$3"
+}
 # put_tools: a tar on stdin to $W/tools (bs1-manifest and the like).
 put_tools() { rm -rf "$W/tools" && mkdir -p -m 700 "$W/tools" && tar -C "$W/tools" -xf - && echo "TOOLS=ok"; }
 fetch() { case $1 in /run/bs1-d7/*) cat "$1" ;; *) refuse "fetch $1" ;; esac; }
@@ -1810,6 +1967,82 @@ with open(out, "wb") as f:
 print(got)
 KEYOUT_EOF
 
+# ROWKEY LAYOUT MANIFEST DRIVE_KEY OUT CANDIDATE...: the row's key (row_key).
+# The layout's ZFS encryption roots with a passphrase and
+# keylocation=file://PATH: PATH is in the restored tree, so the manifest
+# phase 1 made of the source (path, mode, uid, gid, size, mtime, SHA-256,
+# ...) has its SHA-256; every root's must be the same (one key is lent).
+# None: KEY=drive (phase2's key is the row's).  Else KEY=drive when the
+# drive's key is that file, as libzfs reads a passphrase (one '\n' at the
+# end of either: bko-holt's key_file_check); else the first CANDIDATE
+# that is (byte for byte first, then so), its bytes to OUT: KEY=FILE and
+# SHA=its SHA-256.  SOURCE=ROOT PATH SHA256 for each root.  Exit 1 (a
+# message) if the backup's record can't tell, or no key here is the one.
+read -r -d '' ROWKEY <<'ROWKEY_EOF' || true
+import hashlib, json, sys
+layout, manifest, drive, out = sys.argv[1:5]
+cands = sys.argv[5:]
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+def same(k, want):
+    return sha(k) == want or sha(k + b"\n") == want or (k.endswith(b"\n") and sha(k[:-1]) == want)
+try:
+    d = json.load(open(layout))
+except (OSError, ValueError) as e:
+    sys.exit(f"{layout}: {e}")
+st = d.get("storage") if isinstance(d, dict) else None
+st = st if isinstance(st, dict) else {}
+roots = []
+for ds in ((st.get("zfs") or {}).get("tools") or {}).get("datasets") or []:
+    if isinstance(ds, dict) and ds.get("encryptionroot") == ds.get("name") and ds.get("keyformat") == "passphrase":
+        kl = ds.get("keylocation") or ""
+        if kl.startswith("file://"):
+            roots.append((ds["name"], kl[len("file://"):]))
+if not roots:
+    print("KEY=drive")
+    sys.exit(0)
+rows = {}
+try:
+    with open(manifest, encoding="utf-8", errors="surrogateescape") as f:
+        for line in f:
+            r = line.rstrip("\n").split("\t")
+            if len(r) >= 7:
+                rows[r[0]] = r
+except OSError as e:
+    sys.exit(f"{manifest}: {e}: it has the SHA-256 of the key file the backup keeps")
+wants = set()
+for name, path in roots:
+    r = rows.get(path.lstrip("/"))
+    try:
+        reg = r is not None and int(r[1], 0) & 0o170000 == 0o100000
+    except ValueError:
+        reg = False
+    if not reg or len(r[6]) != 64 or any(c not in "0123456789abcdef" for c in r[6]):
+        sys.exit(f"ZFS {name} is keyed from file://{path}, and {manifest} has no file {path.lstrip('/')} with a SHA-256")
+    print(f"SOURCE={name} {path} {r[6]}")
+    wants.add(r[6])
+if len(wants) != 1:
+    sys.exit(f"the encryption roots' key files differ ({', '.join(sorted(w[:8] for w in wants))}): one key is lent")
+want = wants.pop()
+if same(open(drive, "rb").read(), want):
+    print("KEY=drive")
+    sys.exit(0)
+keys = []
+for c in cands:
+    try:
+        keys.append((c, open(c, "rb").read()))
+    except OSError as e:
+        print(f"{c}: {e}", file=sys.stderr)
+pick = next((k for k in keys if k[1] and sha(k[1]) == want), None) or next((k for k in keys if k[1] and same(k[1], want)), None)
+if pick is None:
+    sys.exit(f"no key here is the one the backup keeps (sha256 {want[:8]}...): not the drive's, nor any of "
+             f"{len(keys)} key file(s) ({', '.join(c.rsplit('/', 1)[-1] for c, _ in keys) or 'none'})")
+with open(out, "wb") as f:
+    f.write(pick[1])
+print(f"KEY={pick[0]}")
+print(f"SHA={sha(pick[1])}")
+ROWKEY_EOF
+
 # expect_lists KIND OUT_META OUT_SUMS: what the drive must hold after a
 # drive-make of KIND (core: the newest core copy, else the original's core;
 # full: the original's cache and that core).
@@ -1922,6 +2155,7 @@ save-drive)
     locate
     [[ $WHERE != none ]] || refuse "g3 doesn't answer"
     no_lent
+    no_staged
     rxo info.txt info "$STICK" "$INTERNAL" </dev/null || refuse "the stick $STICK isn't there"
     rxo mount.txt drive_mount "$STICK" "$LABEL" ro </dev/null || refuse "no drive $LABEL on the stick"
     D=$(val D mount.txt)
@@ -1952,6 +2186,7 @@ flash)
     begin_run flash
     need_where host "up on its installed system (the stick is written from there)"
     no_lent
+    no_staged
     PATH=$PATH:/usr/sbin:/sbin
     for c in mcopy mdir sfdisk; do command -v "$c" >/dev/null || refuse "add-ssh-key.sh needs $c here (mtools: sudo apt-get install -y mtools)"; done
     mkdir -p -m 700 "$BASE/img"
@@ -2068,6 +2303,7 @@ install)
     trap on_exit EXIT
     trap 'exit 130' INT TERM HUP
     drive_key
+    row_key
     src=$RUNS_ROOT/$ORIGIN/$RUNNAME
     if [[ -e $SAVED/$RUNNAME ]]; then
         diff -r -q "$src" "$SAVED/$RUNNAME" >/dev/null || refuse "$SAVED/$RUNNAME is there and differs from $src"
@@ -2077,6 +2313,7 @@ install)
     locate
     [[ $WHERE != none ]] || refuse "g3 doesn't answer"
     no_lent
+    no_staged
     bs1 put-run --if-missing "$RUNNAME" </dev/null || die "put-run failed"
     locate
     if [[ $WHERE == host ]]; then bs1 to-stick </dev/null || die "to-stick failed"; locate; fi
@@ -2085,8 +2322,11 @@ install)
     rxo info.txt info "$STICK" "$INTERNAL" </dev/null || die "the stick or the disk isn't there"
     [[ -n $(val INTERNAL info.txt) ]] || refuse "no disk with serial $INTERNAL on g3"
     name_the_row
+    stage_key
     bs1 plan "$RUNNAME" </dev/null || die "plan failed"
     bs1 phase2 "$RUNNAME" </dev/null || die "phase2 failed: the internal disk may be wiped"
+    # The drive's own key back before anything else reads the drive.
+    unstage_key || die "the drive's own key isn't back after phase2 (above): bs1-d7 install $ROW again puts it back first"
     key_check
     lend
     bs1 reboot </dev/null || die "reboot failed"
@@ -2129,6 +2369,7 @@ drive-to-backup)
     fi
     [[ $WHERE == rescue ]] || die "g3 isn't on the stick"
     no_lent
+    no_staged
     if [[ $(mark_get p4 switching) != yes ]]; then
         rxo mount.txt drive_mount "$STICK" "$LABEL" ro </dev/null || refuse "no drive $LABEL on the stick"
         D=$(val D mount.txt)
@@ -2165,6 +2406,7 @@ roundtrip)
     trap on_exit EXIT
     trap 'exit 130' INT TERM HUP
     drive_key
+    row_key
     put_keys() {
         rx put_secret /run/sbk-pw <"$KEYS/stick-backup-password" >/dev/null || die "can't put the password on the stick"
         local n
@@ -2291,7 +2533,7 @@ status)
     [[ $# -eq 0 ]] || usage_err "usage: bs1-d7 status"
     [[ ! -e $CONF ]] || load_conf
     echo "BASE=$BASE"
-    for m in conf saved flashed p4 lent; do
+    for m in conf saved flashed p4 lent staged; do
         if mark_has "$m"; then echo "$m: $(grep -v '^$' "$ST/$m" | tr '\n' ' ')"; else echo "$m: -"; fi
     done
     for r in "${ROWS_ORDER[@]}"; do
@@ -2300,6 +2542,7 @@ status)
     [[ ! -e $COPIES/original/OK ]] || echo "original copy: $COPIES/original"
     c=$(latest_core)
     [[ -z $c ]] || echo "newest core copy: $c"
+    if mark_has staged; then echo "THE ROW'S KEY IS STAGED ON THE DRIVE ($(mark_get staged row)): the next step on g3 puts the drive's own back"; fi
     if mark_has lent; then echo "THE KEY IS LENT ($(mark_get lent stage)): bs1-d7 restore-label"; exit $EX_LENT; fi
     ;;
 

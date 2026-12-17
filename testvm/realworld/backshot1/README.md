@@ -14,8 +14,9 @@ md, btrfs and ZFS on that disk, booted by UEFI or BIOS (an ostree system such as
 Bazzite by UEFI, without LUKS or LVM: "ostree" below).  It backs up every real
 filesystem the running system has mounted from the disk, and stops, before
 changing anything, if the disk holds a filesystem that isn't mounted.  Not
-covered: the BSDs, illumos and Haiku, which need their own rescue images, and
-btrfs subvolumes or ZFS datasets that aren't mounted.
+covered: the other BSDs, illumos and Haiku, which need their own rescue
+images, and btrfs subvolumes or ZFS datasets that aren't mounted.  FreeBSD
+has a lane of its own on the A100 ("FreeBSD: the a100-bsd lane" below).
 
 An encrypted install needs its passphrase, in plain text with no final
 newline (`printf '%s'`), in `backshot1/keys/disk-passphrase` on the backup
@@ -2224,6 +2225,142 @@ still staged on the drive, then backed up: they count twice in the room
 check with the repository on the drive.  Other systems have no raw
 volumes, and nothing changes for them.
 
+## FreeBSD: the a100-bsd lane
+
+FreeBSD 15.1 on the A100, by UEFI, with its own rescue stick, its own UFS
+drive and `--on a100-bsd` (`a100-bsd.conf`).  Design, decisions and every
+dated result: docs/design/freebsd-bs1.md.  On the A100, 2026-12-17, each
+with 0 unexpected differences:
+
+| layout | unlock | result | files compared | round |
+|---|---|---|---|---|
+| `zfs` (F8) | none | PASS, `cycle` | 51,988 | 6 min |
+| `ufs` (F9) | none | PASS, `cycle` | 51,982 | 6 min |
+| `zfs-geli` (F10) | attended, 3 typed | PASS, step by step | 51,993 | (waits) |
+| `zfs-bootpool-geli` (F11) | drive (family F), the cycle untyped | PASS, `cycle` | 52,000 | 6 min |
+
+**Hardware.**  The FreeBSD stick (`STICK_SERIAL` 20240418000000, keyed:
+`backotter@` by key, root by `mdo`) and the lane drive, a 128 GB PNY USB
+2.0 stick (`LANE_SERIAL` 0719940DA82A3D44), GPT + UFS2 labelled `BS1BSD`,
+in one of the A100's own ports: the card reader it replaced, behind the
+USB2 hub, gave CRC errors.  The PNY takes no SYNCHRONIZE CACHE, so
+`release-drive` before it is pulled, always.  The Linux stick is out, and
+no other disk may be in (D3's guard refuses).  The first boot of the stick
+is by F12; to-stick makes the later ones.
+
+**Environment.**  The stick and the installed system share one MAC and one
+address, and `a100.local` doesn't resolve on the stick (nor before adopt's
+avahi), so the installed system goes by address; F8-F11 kept a state
+directory of their own (the default is by the disk's serial, the same as
+`a100.conf`'s):
+
+    export BS1_STATE=~/backotter-work/freebsd-bs1/state-a100
+    export BS1_HOST=192.168.68.55          # the A100's address on 2026-12-17
+    bs() { testvm/realworld/backshot1/backshot1 --on a100-bsd "$@"; }   # from the repository's root
+
+TOOLS_DIR holds `bko-holt` and `rustic-bko` built for FreeBSD (amd64) and
+`freebsd/media/`, the verified memstick's `usr/freebsd-packages`
+(`offline/`, the install's package repository).  F3-F11 used
+`~/backotter-work/freebsd-bs1/tools-20261217`; a new one replaces it when
+bko-holt or rustic-bko is rebuilt.  On the Mac, find-rescue
+reads the ARP cache through a launchd job (494fec92: Local Network privacy
+hides it from Homebrew's bash).
+
+**Once: the drive.**  Done at F3 (2026-12-17) for `LANE_SERIAL`
+0719940DA82A3D44, which now holds F8-F11's runs, the tool root and
+`keys/disk-passphrase`: formatting erases all three.  Only for a new or
+replacement drive, after the user has named it and said yes in chat; on
+the stick:
+
+    bs find-rescue
+    bs format-lane SERIAL                  # shows the disk; changes nothing
+    bs format-lane SERIAL --yes            # WIPES it: GPT, UFS2 SU+J, BS1BSD
+    bs stage --rescue TOOLS_DIR            # leaves the drive mounted
+
+**An install.**  From the stick: `bs find-rescue` after an F12 boot (the
+block's first row), else `bs to-stick` from the installed system (the
+last row's).  Then `bs list` mounts the drive at `/mnt/bs1-backup` there;
+on a drive with no tool root yet (the first `stage` on an installed system
+builds it) `list` exits 3 after the mount, and the mount stays.  LAYOUT is
+`zfs`, `ufs`, `zfs-geli` or `zfs-bootpool-geli`; it ERASES the disk:
+
+    bs list                                # mounts the drive on the stick
+    K=~/.ssh/backshot1 B=/mnt/bs1-backup/backshot1 R=$(cat $BS1_STATE/rescue-ip)
+    s1() { ssh -i $K/id_ed25519 -o IdentitiesOnly=yes -o HostKeyAlias=bs1-thinkpad \
+        -o UserKnownHostsFile=$K/known_hosts "$@"; }
+    s1 backotter@$R "mdo sh $B/freebsd/freebsd-bootstrap.sh S7XMNF0Y787118 LAYOUT $B/freebsd/media $B/keys a100"
+    s1 backotter@$R 'mdo cat /var/run/backotter/freebsd-install.exit'   # until it holds 0
+    s1 backotter@$R 'mdo tail -n 3 /var/run/backotter/freebsd-install.out'   # BKO-FREEBSD-INSTALL-OK
+    bs reboot                              # BootNext: the new "FreeBSD" entry
+    bs wait-host
+
+(`/var/run/backotter` is root's, mode 700: hence `mdo`.)  The install
+takes about 2 min; the script deletes the last install's "FreeBSD" entry
+and makes a new one (Boot0005 each time on the A100).  Then, on the
+installed system (for `zfs-bootpool-geli`, `bs restart` between adopt and
+stage: see "GELI"):
+
+    bs adopt
+    bs stage TOOLS_DIR                     # runs `tools`: the stick's tool root
+    bs preflight                           # UNLOCK=none, attended or drive
+    bs phase1                              # RUN=freebsd-15.1-STAMP
+    bs cycle RUN 1 --erase-serial S7XMNF0Y787118
+
+The tool root (bash, python3; 35 MB) is built once (181 s at F8) and found
+current after that.  A round takes about 6 min; a row from to-stick to
+RESULT about 25 min.
+
+**GELI.**  Both GELI layouts read `keys/disk-passphrase` on the drive: no
+final newline, mode 600.  F10 wrote it with
+`~/backotter-work/freebsd-bs1/set-geli-passphrase.sh` (outside the
+repository), run on the Mac while an installed FreeBSD system was up with
+the drive mounted at `/mnt/bs1-backup` (after `bs stage`); it asks twice,
+without echo, and sends the passphrase over SSH's stdin to
+`root@192.168.68.55`, written into the script, with no host key check: make
+sure that address is still the A100 (`bs wait-host`) before running it.
+It stays on the drive across rows; it can't be written from the stick.
+
+- `zfs-geli` (GELIBOOT) is attended and runs step by step (`cycle` refuses
+  `UNLOCK=attended`): `to-stick`, `plan RUN`, `phase2 RUN`, `reboot`,
+  `wait-host`, `verify RUN`.  Three prompts: the install's first boot, the
+  **stick's** loader (it probes the GELIBOOT disk), the restored system's.
+  to-stick's 420 s and wait-host's 600 s (`BS1_WAIT_HOST`) run out while a
+  prompt waits for the person: once they have typed, `find-rescue` or
+  `wait-host` again.  The attended row goes first ("Attended runs go
+  first").
+- `zfs-bootpool-geli` is family F: `/boot` on a plain `bootpool`, zroot's
+  provider without GELIBOOT.  Typed once, at the install's first boot.
+  `adopt` writes `/boot/lua/local.lua`, `/etc/backshot1/geli-unlock` and
+  the drive's `keys/loader-mark`; the loader then reads the passphrase from
+  the drive, and `kenv bs1.unlock` says `drive:diskNpM` (`drive:disk1p1` on
+  the A100) or `none`.  Without the drive the loader asks, as installed.
+  preflight's and phase 1's unlock is that of the current boot, and the
+  boot adopt ran in was typed: so `bs restart` with the drive in, check
+  `kenv bs1.unlock` shows `drive:disk1p1`, then stage, preflight
+  (`UNLOCK=drive`), phase1 and `cycle`; without it preflight says
+  `attended` and `cycle` refuses the run.  The stick's loader asked
+  nothing in F11's cycle.  F11's three-boot check: drive present, nothing
+  typed; absent, typed once, `none`; present again, nothing typed
+  (`release-drive` before the drive is pulled).
+
+**Known gaps.**
+
+- `reboot` is the stick's step: with the installed system up at the
+  stick's address it is refused (`can't check that backotter@... is a100`).
+  The installed system's reboot is `bs restart` (it lets the drive go,
+  `shutdown -r now`, waits for the new boot, then `wait-host`), whose
+  FreeBSD branch hasn't run on the A100 yet.  By hand: `bs release-drive`,
+  then `s1 root@$BS1_HOST '(sleep 2; shutdown -r now) &'`, then
+  `bs wait-host` (F11's three boots were rebooted this way, the drive
+  unmounted first).
+- No base or package upgrades on the installed system before a run (D9:
+  an upgrade may make a second boot environment, which preflight refuses).
+- rustic-bko warns it can't set owner, mode and times on `boot/efi` (the
+  msdosfs mount point); verify counts nothing unexpected.
+
+In BackShot1All the four layouts are a block of their own, run by hand in
+a sitting of their own (docs/design/bs1-all.md, "The FreeBSD block").
+
 ## Network repository
 
 A testbed's drive is a partition of its rescue stick, too small for the
@@ -3202,7 +3339,8 @@ machine.  By hand, once, before the import:
 | g3 | 10 | 575 min | TUXEDO's library run and 9 bootstraps |
 
 11 rows are `waiting` and skipped: 9 whose OS branch isn't merged, RHEL
-and FreeBSD (its own lane).  Typed waits aren't in the
+and FreeBSD (its own lane, run by hand: bs1-all.md, "The FreeBSD block";
+"FreeBSD: the a100-bsd lane" above).  Typed waits aren't in the
 minutes.  Attended rows come first in each lane ("Attended runs go first").
 
 **Before a start.**

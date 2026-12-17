@@ -179,9 +179,13 @@ class Config(unittest.TestCase):
         last_cmd = max(i for i, x in enumerate(lines) if x.startswith("runCommand="))
         ext = lines.index("runExtCommand=cp -Rp /tmp/bko/keys \\${FSMNT}/tmp/bko-bs1-keys")
         script = lines.index("runScript=/tmp/bko/post-install.sh")
+        dev = lines.index("runExtCommand=mount -t devfs devfs \\${FSMNT}/dev")
+        undev = lines.index("runExtCommand=umount \\${FSMNT}/dev")
         self.assertLess(last_cmd, ext)
-        self.assertLess(ext, script)
-        self.assertEqual(script, len(lines) - 1)
+        self.assertLess(ext, dev)
+        self.assertLess(dev, script)
+        self.assertEqual(undev, script + 1)
+        self.assertEqual(undev, len(lines) - 1)
         self.assertLess(lines.index("commitDiskPart"), lines.index("disk0-part=ZFS $zmb $DATASETS"))
 
     def test_sizes_as_install_station(self):
@@ -215,10 +219,15 @@ class PostInstall(unittest.TestCase):
         self.assertIn("sysrc lightdm_enable=YES", self.post)
 
     def test_keys_removed_whatever_happens(self):
-        # The trap is set before the devfs mount: a failed mount still removes the keys.
-        trap = self.post.index("""trap 'rm -rf "$k"; [ -z "$dev" ] || umount /dev 2>/dev/null || umount -f /dev' EXIT""")
-        self.assertLess(trap, self.post.index("mount -t devfs devfs /dev\ndev=1\n"))
-        self.assertLess(self.post.index("k=/tmp/bko-bs1-keys dev=\n"), trap)
+        # The trap comes first: the keys go whatever happens.
+        trap = self.post.index("""trap 'rm -rf "$k"' EXIT""")
+        self.assertLess(self.post.index("k=/tmp/bko-bs1-keys\n"), trap)
+        self.assertLess(trap, self.post.index("for f in authorized_keys"))
+
+    def test_no_mount_or_umount_in_the_chroot(self):
+        # umount(8) in a chroot matches the mount table's "/dev": the stick's.
+        body = "\n".join(x for x in self.post.splitlines() if not x.lstrip().startswith("#"))
+        self.assertNotRegex(body, r"(^|[;&|\s])(u?mount)\s")
 
     def test_esp_and_drm_switches(self):
         self.assertIn('if [ "$STOCKESP" = no ]; then', self.post)

@@ -60,8 +60,9 @@
 #     Install Station's configuration for one disk wiped whole (its
 #     create_cfg.py, use_zfs.py and data.py: the datasets, the sizes as it
 #     computes them, its runCommand lines), and BackShot1's additions: a
-#     runExtCommand that copies the keys into the new system's /tmp, then
-#     a runScript (post-install, chrooted in the new system) doing what
+#     runExtCommand that copies the keys into the new system's /tmp and
+#     one mounting its devfs, then a runScript (post-install, chrooted in
+#     the new system; a last runExtCommand unmounts the devfs) doing what
 #     Setup Station does at the first boot (the host name, a user "tester"
 #     with a random password in /root/tester-password, UTC, Setup Station
 #     off: its wizard blocks rc on a headless boot) and BackShot1's way in
@@ -415,7 +416,9 @@ runCommand=sysrc -f /etc/rc.conf.d/initial_setup initial_setup_enable=YES
 runCommand=sed -i '' '/^autologin-user=/d' /usr/local/etc/lightdm/lightdm.conf
 runCommand=sed -i '' '/^autologin-session=/d' /usr/local/etc/lightdm/lightdm.conf
 runExtCommand=cp -Rp /tmp/bko/keys \${FSMNT}/tmp/bko-bs1-keys
+runExtCommand=mount -t devfs devfs \${FSMNT}/dev
 runScript=/tmp/bko/post-install.sh
+runExtCommand=umount \${FSMNT}/dev
 EOF
     {
         cat <<'EOF'
@@ -427,12 +430,13 @@ EOF
 set -e
 # pc-sysinstall's TMPDIR isn't in the chroot: sysrc's mktemp fails.
 TMPDIR=/tmp; export TMPDIR
-# No /dev in the chroot (openssl, gpart want one).  Unmounted again, or
-# pc-sysinstall can't unmount the new system; the keys go whatever happens.
-k=/tmp/bko-bs1-keys dev=
-trap 'rm -rf "$k"; [ -z "$dev" ] || umount /dev 2>/dev/null || umount -f /dev' EXIT
-mount -t devfs devfs /dev
-dev=1
+# The new system's /dev is a devfs the runExtCommands around this script
+# mount and unmount, from the live system's side: never unmount it from
+# in here, as umount(8) in a chroot matches the mount table's "/dev",
+# the stick's own (the QEMU rehearsal: umount -f /dev took the stick's
+# devfs, and its sshd with it).  The keys go whatever happens.
+k=/tmp/bko-bs1-keys
+trap 'rm -rf "$k"' EXIT
 for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub; do
     [ -s "$k/$f" ] || { echo "post-install: no $k/$f (runExtCommand's copy)"; exit 1; }
 done

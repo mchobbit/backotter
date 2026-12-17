@@ -1588,7 +1588,9 @@ and test_bs2_slim lacked deepin25 (main fails it too, 536d3aa3).
 
 **As built** (2026-12-17): `testvm/realworld/backshot1/bs1-d7`, with the
 user's choices: one stick (Q-D7 (b)) and "the harness lends the key".
-Written and unit-tested offline only; not yet run on g3.  The design's
+Written and unit-tested offline; on g3 from 2026-12-17 (the first
+install's first boot found the key bug, "The key lent is the drive's
+own" below).  The design's
 findings first, as they were, then what was built.
 
 **The round trip on g3**, Q40's (stick-backup-qemu.py `stack_run`,
@@ -1619,7 +1621,9 @@ What was found:
   too; else a person types that passphrase at g3 (ZBM's prompt on void).
   As built: the harness lends it on a partition of its own (below), as
   the label alone isn't enough: each record's `/etc/backshot1/luks-unlock`
-  also says `fstype=xfs`.
+  also says `fstype=xfs`.  The key at that path is not mybig512's,
+  though: a restored row opens only with the drive's own (below, "The
+  key lent").
 - **The image.**  `backotter-live-linux-dev.20261217.2dd7d12-amd64.img`
   (1,284,833,280 bytes; cinqcent, both places).  `test/` holds `make-img.sh
   --test`'s, whose default is the serial-console entry (QEMU's); a testbed
@@ -1668,7 +1672,7 @@ it holds (the drive or BKOBACKUP both end at `KEY_START`, a MiB boundary
 restored system's first boot (install's and roundtrip's), from the booted
 stick: GPT entry 5, named `bs1-d7-key`, over that tail; XFS (`mkfs.xfs -c
 options=lts_5.10.conf`, features every kernel since 5.10 mounts, ZBM's
-too) labelled `mybig512`; mybig512's passphrase at
+too) labelled `mybig512`; the drive's key (next paragraph) at
 `/backshot1/keys/disk-passphrase`, sent on ssh's stdin, its sha256
 checked.  Right after the first boot (or its failure, by the EXIT trap on
 every path) the whole partition is zeroed, from the restored system or the
@@ -1681,6 +1685,43 @@ each round trip (exit 6 if any fails): `rustic-bko snapshots --json` and
 `/backotter-backup.json` stick ID, and its btrfs generation, before the
 lend and after the entry is gone, equal; then `bko-stick-backup
 --dry-run` accepts partition 4.
+
+**The key lent is the drive's own** (fixed 2026-12-17, after g3's first
+`install lib-debian13`: phase2 passed, mybig512's passphrase was lent,
+and the restored system sat at its unlock prompt; its LUKS opened only
+with `~/.ssh/backshot1/disk-passphrase`, sha256 `f50d5c49...`, byte for
+byte the drive `bs1-g3`'s `backshot1/keys/disk-passphrase`).  BackShot1's
+phase2 runs `bs1-restore` from the drive, and its `layout_keys` gives
+`bko-holt load` the drive's `keys/disk-passphrase` for every LUKS volume
+(crypttab and dm-crypt names) and every ZFS encryption root with
+`keyformat=passphrase`: the restored volumes take that key, not the
+source's.  So for all three rows (lib-debian13's and lib-fedora45's LUKS2,
+lib-void-zbm's `zroot`) the first boot needs the drive's key, and
+roundtrip's `bko-stick-backup` opens the installed system with it and
+`bko-stick-restore` gives it to the restored one.  bs1-d7 names it once
+(`drive_key`): `backshot1/keys/disk-passphrase` taken from the drive's
+saved copy that `drive-make` put on the drive (the newest core copy, else
+the original; at roundtrip the drive is BKOBACKUP, and drive-to-backup's
+core copy is the drive as install had it), its bytes checked against that
+copy's `sums.txt` (made on g3 from the drive itself), into a private file
+on Bigfoot removed on exit.  That one file is lent, put in
+`/run/sbk-keys/NAME` for the stick tools and grepped for in their output;
+`~/.ssh/backshot1/mybig512-disk-passphrase` is no longer read.
+
+**The key tested before it is lent.**  Right before the lend (install:
+after phase2; roundtrip: after bko-stick-restore, before BKOBACKUP's
+"before" proof), from the stick, read-only, the key on stdin (RLIB's
+`key_test`): each LUKS container on the internal disk or its partitions,
+`cryptsetup open --test-passphrase --key-file` (no mapping); each ZFS pool
+on its partitions imported read-only (`zpool import -N -f -o readonly=on
+-o cachefile=none -d PART POOL`: nothing is written, and `-f` only lets a
+pool last imported by another boot in), every encryption root with
+`keyformat=passphrase` checked with `zfs load-key -n -L file://KEY` (a
+dry run), the pool exported again (any pool imported already: reported,
+not used).  Every volume must open, and as many as the row's record
+names (`baseline/unlock.txt`'s `drive` lines); else exit 3: no key
+partition made, g3 not rebooted.  A LUKS container inside LVM or another
+container isn't seen (none of the three rows has one).
 
 GPT edits are `sfdisk` scripts of the whole table (no `last-lba` line,
 `--no-reread --no-tell-kernel --wipe never`), sector 0 (the image's hybrid
@@ -1746,18 +1787,22 @@ holds a run not saved on Bigfoot; 6 a D7 check failed.
   `--full` everything (the original, then the newest core over it).
 - `install ROW --erase-serial TTSMA259LX00914`, rows in the order
   lib-debian13, lib-fedora45, lib-void-zbm: the record copied under g3's
-  serial, `put-run --if-missing`, `to-stick`, `plan`, `phase2`, the key
-  lent, `reboot`, `wait-host`, the key zeroed, `unlock` (must say
+  serial, `put-run --if-missing`, `to-stick`, `plan`, `phase2`, the
+  drive's key tested against the restored disk (exit 3 if it doesn't
+  open it), the key lent, `reboot`, `wait-host`, the key zeroed, `unlock` (must say
   `UNLOCK=drive`), `hold on`, `verify`, `xcheck RUN --half A` with the
-  row's `extra_checks`.
+  row's `extra_checks`.  Run again after a failed first boot (and
+  `restore-label`), it starts over: `plan` and `phase2` anew (~10 min;
+  phase2's one-shot BootNext was spent by the failed boot), then the key
+  test, the lend and the boot.
 - `drive-to-backup --erase-serial FC012A3B5455B` (on the stick): refuses
   (5) while the drive holds a run Bigfoot hasn't; a core copy of the
   drive (the two newest kept); then partition 4 renamed `BKOBACKUP`, its
   file system wiped and its first 65 MiB zeroed: bko-stick-backup's
   "stopped first run" case, which it finishes (`mkfs.btrfs`) in place.
 - `roundtrip ROW --erase-serial TTSMA259LX00914 [--hash headers|full]`:
-  as step 2 of the design below, with the key lent for the first boot and
-  BKOBACKUP's proof around it; the D7 backup stays on partition 4 until
+  as step 2 of the design below, with the drive's key tested (exit 3) and
+  lent for the first boot and BKOBACKUP's proof around it; the D7 backup stays on partition 4 until
   the next `drive-make`.  Ends on the stick.
 - `status` (exit 4 while a key is lent), `restore-label`.
 
@@ -1784,8 +1829,8 @@ on its Debian 14; `B=testvm/realworld/backshot1/bs1-d7`):
 held (`--full`), the key's partition gone (the stick's last 512 MiB stay
 unpartitioned; the next reflash takes them), g3 on its stick.  g3 is then
 a normal BackShot1 testbed (g3.conf, unchanged): its internal disk holds
-the restored lib-void-zbm, which boots only with mybig512's passphrase
-(typed at ZBM), so the next BackShot1 run there wipes it as usual.
+the restored lib-void-zbm, which boots only with the drive `bs1-g3`'s
+key (typed at ZBM), so the next BackShot1 run there wipes it as usual.
 `~/backotter-work/bs1-d7` (the markers, the drive copies with BackShot1's
 keys, the step logs) is kept until the user removes it (janitor-rules.tsv:
 infra; the image cache goes after 14 days).
@@ -1855,7 +1900,7 @@ serial, the stick or the drive not found, a run on the drive not saved).
 2. `bs1-d7 roundtrip ROW --erase-serial TTSMA259LX00914 [--hash
    headers|full]`:
    - `to-stick`; on the stick, by ssh's stdin, mode 600, never an
-     argument: mybig512's passphrase as `/run/sbk-keys/NAME` (NAME from the
+     argument: the disk key (as built: the drive's own, above) as `/run/sbk-keys/NAME` (NAME from the
      run's layout: crypttab's name, or the ZFS encryption root) and the
      password as `/run/sbk-pw`;
    - the "writes nothing" baseline (below); the "before" manifest, fetched;
@@ -1949,8 +1994,9 @@ unattended with (a).
   BackShot1's Debian 14 install (LUKS, XFS root, btrfs /home, ZFS tank).
   The driver: "D7 driver (2026-12-17)" above, built 2026-12-17
   (`testvm/realworld/backshot1/bs1-d7`, one stick, the key lent on a
-  partition of its own, no A100); its command sequence is there.  Not
-  run yet: the user starts it.
+  partition of its own, no A100); its command sequence is there.  Started
+  by the user on g3 2026-12-17; the lent key fixed that day (the drive's
+  own, tested before the lend).
 - arch-gptauto publish: for the Mac (see above).
 - HoltTest2 of the 12 Linux ZFS corpus guests (and every HoltTest cell:
   bko-holt and judge.py changed, so all are re-keyed); the next image

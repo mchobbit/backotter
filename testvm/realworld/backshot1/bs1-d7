@@ -34,7 +34,8 @@
 #                                 ERASES the internal disk: the library row ROW
 #                                 restored by BackShot1 (record copied to g3's
 #                                 serial, put-run, to-stick, plan, phase2), the
-#                                 key lent for its first boot, then unlock,
+#                                 drive's key tested on the restored disk
+#                                 and lent for its first boot, then unlock,
 #                                 hold on, verify, xcheck --half A
 #   bs1-d7 drive-to-backup --erase-serial FC012A3B5455B
 #                                 refuses while the drive holds a run that
@@ -72,7 +73,7 @@
 # which partition 4 (the drive's or BKOBACKUP) never covers.  Before a
 # restored system's first boot (install's and roundtrip's), from the booted
 # stick: GPT entry 5 named bs1-d7-key there, XFS (mkfs.xfs's lts_5.10
-# features) labelled mybig512, mybig512's passphrase at
+# features) labelled mybig512, the drive's key (below) at
 # /backshot1/keys/disk-passphrase.  Right after the first boot (or its
 # failure, by the EXIT trap) the whole partition is zeroed (from the restored
 # system, or the stick); at the next step on the stick its GPT entry goes.
@@ -82,10 +83,25 @@
 # bko-stick-backup --dry-run).  bko-stick-backup refuses any partition after
 # 4, so the entry is never there when it runs.
 #
+# The key lent is the drive's own (g3, 2026-12-17: mybig512's was lent, and
+# the restored lib-debian13 sat at its unlock prompt): BackShot1's phase2
+# (bs1-restore, layout_keys) gives every LUKS volume and every ZFS
+# encryption root with a passphrase of the restored row the drive's
+# backshot1/keys/disk-passphrase (the drive bs1-g3 it runs from), not the
+# source's: lib-debian13's and lib-fedora45's LUKS2 and lib-void-zbm's
+# zroot alike.  bko-stick-backup opens the installed system with it and
+# bko-stick-restore gives it to the restored one, so it is the one key
+# throughout (drive_key: from the drive's saved copy, checked against its
+# sums.txt).  Before the key is lent and g3 rebooted, the stick tests it
+# against the restored disk, read-only (key_test: cryptsetup open
+# --test-passphrase; a ZFS pool imported read-only, zfs load-key -n); if
+# it doesn't open every volume, exit 3: nothing lent, nothing rebooted.
+#
 # Every step that writes to g3's disks names the serial it erases and checks
 # it on the machine.  Secrets (passphrases, passwords) go over SSH's stdin,
 # never in an argument.  Exit: 0 done; 1 a step failed; 2 usage; 3 refused,
-# nothing changed (a serial, a marker, the lock); 4 the lent key couldn't be
+# nothing changed (a serial, a marker, the lock; after a restore: the
+# drive's key doesn't open it, so it isn't lent); 4 the lent key couldn't be
 # taken back (bs1-d7 restore-label); 5 the drive holds a run not saved here;
 # 6 a D7 check failed (writes, the manifests, the snapshots).
 #
@@ -328,21 +344,62 @@ job() {
 }
 
 # --- the lent key ------------------------------------------------------------
+# drive_key: DKEY, a private file holding the drive's own
+# backshot1/keys/disk-passphrase (the header: phase2 gives it to every
+# encrypted volume of the restored row), and DKEY_SUM its SHA-256.  The one
+# key lent, put in /run/sbk-keys and looked for in the tools' output.  From
+# the drive's saved copy that drive-make put on the drive (the newest core
+# copy, else the original; roundtrip's drive is BKOBACKUP by then, and its
+# core copy is the drive as install had it), the bytes checked against that
+# copy's sums.txt, which g3 made from the drive itself.  Removed on exit.
+DRIVE_KEY_MEMBER=backshot1/keys/disk-passphrase
+DKEY= DKEY_SUM=
+drive_key() {
+    [[ -z $DKEY ]] || return 0
+    local src
+    src=$(latest_core)
+    [[ -n $src ]] || src=$COPIES/original
+    [[ -e $src/OK && -s $src/drive.tar && -s $src/sums.txt ]] || refuse "no saved copy of the drive ($src), whose key is the one to lend"
+    DKEY=$(umask 077 && mktemp "$BASE/.drive-key.XXXXXX") || die "can't make a key file in $BASE"
+    DKEY_SUM=$(python3 -B -c "$KEYOUT" "$src/drive.tar" "$src/sums.txt" "$DRIVE_KEY_MEMBER" "$DKEY") ||
+        refuse "the drive's key isn't in $src as its sums.txt says (above)"
+    [[ $DKEY_SUM =~ ^[0-9a-f]{64}$ && -s $DKEY ]] || die "internal: no drive key from $src"
+    say "the disk key: the drive's $DRIVE_KEY_MEMBER (sha256 ${DKEY_SUM:0:8}..., from $src)"
+}
+# key_check: from the stick, before the key is lent and g3 rebooted: the
+# drive's key opens every encrypted volume of the restored disk (RLIB's
+# key_test, read-only), as many as the row's record has; else exit 3, the
+# key not lent, nothing rebooted.
+key_check() {
+    [[ $WHERE == rescue ]] || die "internal: key_check off the stick"
+    local rc=0 n
+    rxo keytest.txt key_test "$INTERNAL" <"$DKEY" || rc=$?
+    n=$(val TESTED keytest.txt)
+    if [[ $rc -ne 0 || $(val KEYTEST keytest.txt) != ok ]]; then
+        say "the drive's key (sha256 ${DKEY_SUM:0:8}...) doesn't open the restored $ROW (above, key_test exit $rc): the key isn't lent, g3 isn't rebooted"
+        exit $EX_REFUSED
+    fi
+    if [[ $n != "${#KEYNAMES[@]}" ]]; then
+        say "key_test opened $n volume(s), the record of $ROW has ${#KEYNAMES[@]} (${KEYNAMES[*]}): the key isn't lent, g3 isn't rebooted"
+        exit $EX_REFUSED
+    fi
+    say "the drive's key opens the restored $ROW's $n encrypted volume(s), tested read-only"
+}
 # lend: from the booted stick, the key partition made and the key put on it;
 # the marker first, so a stop anywhere after leaves the way back known.
 LEND_ARMED=no
 lend() {
     [[ $WHERE == rescue ]] || die "internal: lend off the stick"
-    [[ -s $KEYS/mybig512-disk-passphrase ]] || die "no $KEYS/mybig512-disk-passphrase"
+    [[ -s $DKEY ]] || die "internal: lend without the drive's key"
     mark_set lent stage=lending "word=$WORD" "row=$ROW"
     LEND_ARMED=yes
-    rxo lend.txt key_lend "$STICK" "$KEY_MIB" "$KEY_NAME" "$KEY_LABEL" "$KEY_PATH" <"$KEYS/mybig512-disk-passphrase" ||
+    rxo lend.txt key_lend "$STICK" "$KEY_MIB" "$KEY_NAME" "$KEY_LABEL" "$KEY_PATH" <"$DKEY" ||
         die "the key partition wasn't made (above): the trap takes back what was"
     local start sectors sum
     start=$(val KEY_START lend.txt) sectors=$(val KEY_SECTORS lend.txt) sum=$(val KEY_SHA256 lend.txt)
     [[ $start =~ ^[0-9]+$ && $sectors =~ ^[0-9]+$ ]] || die "key_lend named no partition"
     mark_set lent stage=lent "start=$start" "sectors=$sectors" "word=$WORD" "row=$ROW"
-    [[ $sum == "$(sha256sum <"$KEYS/mybig512-disk-passphrase" | cut -d' ' -f1)" ]] || die "the key on the partition isn't mybig512's"
+    [[ $sum == "$DKEY_SUM" ]] || die "the key on the partition isn't the drive's"
     say "the key is lent: partition 5 of the stick, sectors $start+$sectors, XFS $KEY_LABEL"
 }
 # scrub_here: the key partition zeroed where g3 is (host or stick).
@@ -401,6 +458,7 @@ on_exit() {
         # here, as exit 4, the marker kept.
         ( revert_key ) || rc=$EX_LENT
     fi
+    [[ -z $DKEY ]] || rm -f "$DKEY"
     exit "$rc"
 }
 # no_lent: a step that wipes or backs up starts with no key lent; a zeroed
@@ -884,6 +942,89 @@ key_drop() {
     echo "DROPPED=ok"
 }
 
+# key_test SERIAL (stdin: the key): does the key open every encrypted
+# volume of the disk?  Writes nothing on it.  Each LUKS container on the disk
+# or a partition of it: cryptsetup open --test-passphrase (no mapping made).
+# Each ZFS pool on its partitions: imported read-only (-N, no cache file,
+# -f: a read-only import writes nothing, and the pool may last have been
+# imported by another boot of the stick), every encryption root with a
+# passphrase checked with zfs load-key -n (a dry run, the key from the file),
+# the pool exported again; while any pool is imported here already (a
+# restore's left open: closed() would find it too) it says so instead.  A
+# LUKS container inside LVM or another container isn't seen: none of D7's
+# rows has one.  LUKS|ZFS NAME ok|bad lines, TESTED=N, and KEYTEST=ok (exit
+# 0) when every one opened and there was one; else KEYTEST=bad or none,
+# exit 1.
+key_test() {
+    local d p t n=0 bad=0 zparts= pools pool r f open
+    d=$(disk_by_serial "$1") || exit 3
+    ( umask 077; cat >"$W/testkey" ) || fail "no key on stdin"
+    [ -s "$W/testkey" ] || { rm -f "$W/testkey"; fail "the key is empty"; }
+    for p in $(lsblk -nrpo NAME "$d"); do
+        t=$(blkid -c /dev/null -p -s TYPE -o value "$p" 2>/dev/null)
+        case $t in
+        crypto_LUKS)
+            n=$((n + 1))
+            if cryptsetup open --test-passphrase --key-file "$W/testkey" "$p" </dev/null 2>"$W/keytest.err"; then
+                echo "LUKS $p ok"
+            else
+                echo "LUKS $p bad"
+                sed 's/^/  cryptsetup: /' "$W/keytest.err" >&2
+                bad=$((bad + 1))
+            fi
+            ;;
+        zfs_member) zparts="$zparts -d $p" ;;
+        esac
+    done
+    if [ -n "$zparts" ]; then
+        if ! command -v zpool >/dev/null || ! command -v zfs >/dev/null; then
+            echo "ZFS - bad"
+            say "the disk has ZFS, and this system has no zpool or zfs"
+            bad=$((bad + 1))
+            pools=
+        elif open=$(zpool list -H -o name 2>/dev/null | tr '\n' ' ') && [ -n "$open" ]; then
+            echo "ZFS - bad"
+            say "pools are imported here already ($open): export them first"
+            bad=$((bad + 1))
+            pools=
+        else
+            # shellcheck disable=SC2086
+            pools=$(zpool import $zparts 2>/dev/null | awk '$1 == "pool:" { print $2 }' | sort -u)
+            [ -n "$pools" ] || { echo "ZFS - bad"; say "the disk's ZFS partitions name no pool to import"; bad=$((bad + 1)); }
+        fi
+        for pool in $pools; do
+            # shellcheck disable=SC2086
+            if ! zpool import -N -f -o readonly=on -o cachefile=none $zparts "$pool" 2>"$W/keytest.err"; then
+                echo "ZFS $pool bad"
+                sed 's/^/  zpool: /' "$W/keytest.err" >&2
+                bad=$((bad + 1))
+                continue
+            fi
+            for r in $(zfs get -H -r -o name,value encryptionroot "$pool" | awk -F'\t' '$1 == $2 { print $1 }'); do
+                f=$(zfs get -H -o value keyformat "$r")
+                [ "$f" = passphrase ] || { echo "ZFS $r skipped ($f: not the drive's)"; continue; }
+                n=$((n + 1))
+                if zfs load-key -n -L "file://$W/testkey" "$r" >/dev/null 2>"$W/keytest.err"; then
+                    echo "ZFS $r ok"
+                else
+                    echo "ZFS $r bad"
+                    sed 's/^/  zfs: /' "$W/keytest.err" >&2
+                    bad=$((bad + 1))
+                fi
+            done
+            if ! zpool export "$pool"; then
+                say "can't export $pool again"
+                bad=$((bad + 1))
+            fi
+        done
+    fi
+    rm -f "$W/testkey" "$W/keytest.err"
+    echo "TESTED=$n"
+    if [ $n -eq 0 ]; then echo "KEYTEST=none"; say "no encrypted volume on $d"; exit 1; fi
+    if [ $bad -ne 0 ]; then echo "KEYTEST=bad"; exit 1; fi
+    echo "KEYTEST=ok"
+}
+
 # put_secret PATH: stdin to PATH (/run/sbk-pw or /run/sbk-keys/NAME), 600.
 put_secret() {
     case $1 in /run/sbk-pw|/run/sbk-keys/*) ;; *) refuse "no secrets at $1" ;; esac
@@ -1131,6 +1272,39 @@ print(f"{len(have_meta)} entries, {len(have_sums)} files", file=sys.stderr)
 sys.exit(1 if bad or badsum else 0)
 TARCHECK_EOF
 
+# KEYOUT TAR SUMS MEMBER OUT: MEMBER's bytes from the drive's saved tar to
+# OUT (made 600 by the caller), checked against SUMS's line for it; prints
+# their SHA-256.  The tar is read by its headers (seeking past the data).
+read -r -d '' KEYOUT <<'KEYOUT_EOF' || true
+import hashlib, sys, tarfile
+tar, sums, member, out = sys.argv[1:5]
+def norm(p):
+    p = p.rstrip("/")
+    while p.startswith("./"):
+        p = p[2:].lstrip("/")
+    return "" if p == "." else p
+want = [l.split("  ", 1)[0] for l in open(sums, encoding="utf-8", errors="surrogateescape")
+        if "  " in l and norm(l.rstrip("\n").split("  ", 1)[1]) == member]
+if len(want) != 1:
+    sys.exit(f"{sums} has {len(want)} lines for ./{member}")
+data = None
+with tarfile.open(tar, "r:") as t:
+    while (m := t.next()) is not None:
+        if norm(m.name) == member:
+            if not m.isfile():
+                sys.exit(f"{member} in {tar} isn't a file")
+            data = t.extractfile(m).read()
+            break
+if not data:
+    sys.exit(f"{tar} has no {member}, or it is empty")
+got = hashlib.sha256(data).hexdigest()
+if got != want[0]:
+    sys.exit(f"{member} in {tar} has sha256 {got}, its sums.txt says {want[0]}")
+with open(out, "wb") as f:
+    f.write(data)
+print(got)
+KEYOUT_EOF
+
 # expect_lists KIND OUT_META OUT_SUMS: what the drive must hold after a
 # drive-make of KIND (core: the newest core copy, else the original's core;
 # full: the original's cache and that core).
@@ -1370,6 +1544,7 @@ install)
     begin_run "install-$ROW"
     trap on_exit EXIT
     trap 'exit 130' INT TERM HUP
+    drive_key
     src=$RUNS_ROOT/$ORIGIN/$RUNNAME
     if [[ -e $SAVED/$RUNNAME ]]; then
         diff -r -q "$src" "$SAVED/$RUNNAME" >/dev/null || refuse "$SAVED/$RUNNAME is there and differs from $src"
@@ -1388,6 +1563,7 @@ install)
     [[ -n $(val INTERNAL info.txt) ]] || refuse "no disk with serial $INTERNAL on g3"
     bs1 plan "$RUNNAME" </dev/null || die "plan failed"
     bs1 phase2 "$RUNNAME" </dev/null || die "phase2 failed: the internal disk may be wiped"
+    key_check
     lend
     bs1 reboot </dev/null || die "reboot failed"
     BS1_WAIT_HOST=${BS1_WAIT_HOST:-900} bs1 wait-host </dev/null || die "the restored $ROW didn't come up (an unlock prompt?)"
@@ -1455,15 +1631,16 @@ roundtrip)
     mark_has "installed-$ROW" || refuse "$ROW isn't installed: bs1-d7 install $ROW first"
     [[ $(mark_get p4 p4) == backup && $(mark_get p4 row) == "$ROW" ]] || refuse "partition 4 isn't ready for $ROW's backup: bs1-d7 drive-to-backup first"
     ! mark_has "rt-$ROW" || refuse "$ROW's round trip is done"
-    for f in mybig512-disk-passphrase stick-backup-password; do [[ -s $KEYS/$f ]] || refuse "no $KEYS/$f"; done
+    [[ -s $KEYS/stick-backup-password ]] || refuse "no $KEYS/stick-backup-password"
     take_lock
     begin_run "roundtrip-$ROW"
     trap on_exit EXIT
     trap 'exit 130' INT TERM HUP
+    drive_key
     put_keys() {
         rx put_secret /run/sbk-pw <"$KEYS/stick-backup-password" >/dev/null || die "can't put the password on the stick"
         local n
-        for n in "${KEYNAMES[@]}"; do rx put_secret "/run/sbk-keys/$n" <"$KEYS/mybig512-disk-passphrase" >/dev/null || die "can't put $n's key"; done
+        for n in "${KEYNAMES[@]}"; do rx put_secret "/run/sbk-keys/$n" <"$DKEY" >/dev/null || die "can't put $n's key"; done
         COPYFILE_DISABLE=1 tar -C "$here" -cf - bs1-manifest -C "$REPO/testvm" ostree_paths.py | rx put_tools >/dev/null || die "can't put bs1-manifest on the stick"
     }
     manifest_to() {
@@ -1521,13 +1698,15 @@ roundtrip)
     [[ $JOB_RC == 0 ]] || die "bko-stick-restore --dry-run: exit $JOB_RC"
     job restore 14400 stick_restore real "$SNAP" "${KEYNAMES[0]}"
     grep -q 'RESULT: PASS' "$RUN/restore.out" && [[ $JOB_RC == 0 ]] || { say "bko-stick-restore: exit $JOB_RC, no RESULT: PASS"; exit $EX_CHECK; }
-    if grep -qF -f "$KEYS/mybig512-disk-passphrase" "$RUN/restore.out" "$RUN/restore-dry.out" "$RUN/backup.out"; then
+    if grep -qF -f "$DKEY" "$RUN/restore.out" "$RUN/restore-dry.out" "$RUN/backup.out"; then
         say "a passphrase is in the tools' output"
         exit $EX_CHECK
     fi
     rxo p4w-after.txt p4_written "$STICK" </dev/null || die "partition 4's counters"
     [[ $(val P4_WRITTEN p4w-before.txt) == "$(val P4_WRITTEN p4w-after.txt)" ]] || { say "the restore wrote to the stick's partition 4"; exit $EX_CHECK; }
-    # D: the first boot, on the lent key; BKOBACKUP proved untouched around it.
+    # D: the first boot, on the lent key, once the stick finds it opens the
+    # restored disk; BKOBACKUP proved untouched around it.
+    key_check
     snaps before-lend
     lend
     bs1 reboot </dev/null || die "reboot failed"

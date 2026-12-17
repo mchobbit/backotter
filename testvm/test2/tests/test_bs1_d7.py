@@ -33,7 +33,10 @@ BASH = shutil.which("bash")
 STICK, INTERNAL = "FC012A3B5455B", "TTSMA259LX00914"
 G3_MAC = "e0:51:d8:20:b1:d5"
 DEB_RUN, DEB_ORIGIN = "debian-13-20261116-151543", "214532A60C34"
+# mybig512's passphrase: the source rows' key, never the one lent (phase2
+# gives the restored volumes the drive's own, DRIVE_KEY).
 KEY = b"mybig512-pass!"
+DRIVE_KEY = b"drive-own-key"
 
 FAKE_SSH = r'''#!/usr/bin/env python3
 import base64, os, re, shlex, sys
@@ -168,6 +171,27 @@ class Base(unittest.TestCase):
     def conf(self):
         r = self.d7("conf")
         self.assertEqual(r.returncode, 0, r.stderr)
+
+    def saved_copy(self, name="original", key=DRIVE_KEY, sums_key=None):
+        """A saved copy of the drive (copy_drive's files) whose
+        backshot1/keys/disk-passphrase is KEY; its sums.txt says SUMS_KEY's
+        SHA-256 (KEY's by default)."""
+        files = [("backshot1", None), ("backshot1/bs1.conf", b"conf"), ("backshot1/keys", None),
+                 ("backshot1/keys/authorized_keys", b"ssh-ed25519 x"), ("backshot1/keys/disk-passphrase", key)]
+        tar, meta, sums = tar_of(files)
+        if sums_key is not None:
+            sums = sums.replace(hashlib.sha256(key).hexdigest(), hashlib.sha256(sums_key).hexdigest())
+        d = self.base / "drive" / name
+        d.mkdir(parents=True)
+        (d / "drive.tar").write_bytes(tar)
+        (d / "meta.txt").write_text(meta)
+        (d / "sums.txt").write_text(sums)
+        (d / "cache-dirs.txt").write_text("")
+        (d / "OK").write_text("x\n")
+        return d
+
+    def key_files_left(self):
+        return sorted(p.name for p in self.base.glob(".drive-key.*"))
 
 
 class Usage(Base):
@@ -433,23 +457,27 @@ class Order(Base):
         self.refused("roundtrip", "lib-debian13", "--erase-serial", INTERNAL, why="install lib-debian13 first")
 
 
-class Install(Base):
-    """install with g3 on its installed system: the key lent after phase2 and
-    taken back on every way out."""
-
+class InstallBase(Base):
     def setUp(self):
         super().setUp()
         self.conf()
         self.marks(flashed="img=x", p4="p4=drive")
         self.where(HOST)
         self.resp("info", "STICK=/dev/sdb\nINTERNAL=/dev/sda\n")
-        self.sha = hashlib.sha256(KEY).hexdigest()
+        self.saved_copy()
+        self.resp("key_test", "LUKS /dev/sda3 ok\nTESTED=1\nKEYTEST=ok\n")
+        self.sha = hashlib.sha256(DRIVE_KEY).hexdigest()
         self.resp("key_lend", f"KEY_START=244709376\nKEY_SECTORS=1050561\nKEY_SHA256={self.sha}\nKEY_PART=/dev/sdb5\n")
         self.resp("key_scrub", "SCRUBBED=ok\n")
         self.resp("key_drop", "DROPPED=ok\n")
 
     def install(self):
         return self.d7("install", "lib-debian13", "--erase-serial", INTERNAL)
+
+
+class Install(InstallBase):
+    """install with g3 on its installed system: the key lent after phase2 and
+    taken back on every way out."""
 
     def test_happy(self):
         (self.t / "after-reboot").write_text(HOST)
@@ -464,8 +492,15 @@ class Install(Base):
                                f"bs1 verify {DEB_RUN}", f"bs1 xcheck {DEB_RUN} --half A luks-uuid plan-fresh"], steps)
         lend = next(l for l in log if " key_lend " in l)
         self.assertEqual(lend, f"ssh backotter@10.9.8.7 sudo key_lend {STICK} 512 bs1-d7-key mybig512 /backshot1/keys/disk-passphrase")
-        self.assertEqual((self.t / "stdin" / "key_lend.1").read_bytes(), KEY, "the key goes on stdin")
-        self.assertNotIn(KEY.decode(), "\n".join(log), "never in an argument")
+        self.assertEqual((self.t / "stdin" / "key_lend.1").read_bytes(), DRIVE_KEY,
+                         "the drive's key, not mybig512's, goes on stdin")
+        self.assertNotIn(DRIVE_KEY.decode(), "\n".join(log), "never in an argument")
+        test = next(l for l in log if " key_test " in l)
+        self.assertEqual(test, f"ssh backotter@10.9.8.7 sudo key_test {INTERNAL}")
+        self.assertEqual((self.t / "stdin" / "key_test.1").read_bytes(), DRIVE_KEY)
+        self.assertLess(log.index("bs1 phase2 " + DEB_RUN), log.index(test))
+        self.assertLess(log.index(test), log.index(lend))
+        self.assertEqual(self.key_files_left(), [], "the key's file goes on exit")
         scrub = next(l for l in log if " key_scrub " in l)
         self.assertEqual(scrub, f"ssh root@g3.local key_scrub {STICK} 244709376 1050561 bs1-d7-key")
         self.assertLess(log.index(next(l for l in log if l == "bs1 phase2 " + DEB_RUN)), log.index(lend))
@@ -558,6 +593,101 @@ class Install(Base):
         r = self.install()
         self.assertEqual(r.returncode, 6, r.stderr)
         self.assertIsNone(self.mark("installed-lib-debian13"))
+
+
+class DriveKey(InstallBase):
+    """The key lent is the drive's own keys/disk-passphrase (phase2 gives it
+    to the restored volumes), from the saved copy drive-make put on the
+    drive, checked against that copy's sums.txt; and the stick tests it
+    against the restored disk before it is lent."""
+
+    def test_newest_core_copy_wins(self):
+        newer = b"drive-key-of-the-newer-core"
+        self.saved_copy("core-20261217-130000", key=newer)
+        self.saved_copy("core-20261217-120000", key=b"older-core")
+        self.sha = hashlib.sha256(newer).hexdigest()
+        self.resp("key_lend", f"KEY_START=244709376\nKEY_SECTORS=1050561\nKEY_SHA256={self.sha}\n")
+        (self.t / "after-reboot").write_text(HOST)
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.t / "stdin" / "key_lend.1").read_bytes(), newer)
+        self.assertEqual((self.t / "stdin" / "key_test.1").read_bytes(), newer)
+
+    def test_never_mybig512s(self):
+        """mybig512's passphrase (the source's) is in BS1_KEYS and never sent."""
+        (self.t / "after-reboot").write_text(HOST)
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for f in (self.t / "stdin").iterdir():
+            self.assertNotIn(KEY, f.read_bytes(), f.name)
+        self.assertNotIn("mybig512-disk-passphrase", D7.read_text())
+
+    def test_copy_key_not_its_sums(self):
+        """The tar's key isn't the one its sums.txt names: exit 3 before
+        anything reaches g3."""
+        shutil.rmtree(self.base / "drive" / "original")
+        self.saved_copy(key=DRIVE_KEY, sums_key=b"something else")
+        r = self.install()
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("isn't in", r.stderr)
+        self.assertEqual([l for l in self.log() if not l.startswith("bs1 where")], [])
+        self.assertEqual(self.key_files_left(), [])
+
+    def test_no_copy(self):
+        shutil.rmtree(self.base / "drive" / "original")
+        r = self.install()
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertFalse(any(l.startswith("bs1 phase2") for l in self.log()))
+
+    def test_key_test_fails(self):
+        """The drive's key doesn't open the restored disk: exit 3, the key
+        not lent (no key_lend, no marker), g3 not rebooted."""
+        self.resp("key_test", "LUKS /dev/sda3 bad\nTESTED=1\nKEYTEST=bad\n", rc=1)
+        r = self.install()
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("isn't lent", r.stderr)
+        log = self.log()
+        self.assertTrue(any(" key_test " in l for l in log))
+        self.assertFalse(any(" key_lend " in l or " key_state " in l for l in log), log)
+        self.assertNotIn("bs1 reboot", log)
+        self.assertIsNone(self.mark("lent"))
+        self.assertIsNone(self.mark("installed-lib-debian13"))
+        self.assertEqual(self.key_files_left(), [])
+
+    def test_key_test_says_ok_but_exits_bad(self):
+        self.resp("key_test", "TESTED=1\nKEYTEST=ok\n", rc=3)
+        r = self.install()
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertNotIn("bs1 reboot", self.log())
+
+    def test_key_test_fewer_volumes_than_the_record(self):
+        self.resp("key_test", "TESTED=0\nKEYTEST=ok\n")
+        r = self.install()
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("the record of lib-debian13 has 1", r.stderr)
+        self.assertFalse(any(" key_lend " in l for l in self.log()))
+        self.assertNotIn("bs1 reboot", self.log())
+
+    def test_rerun_after_restore_label(self):
+        """g3's 2026-12-17 state: phase2 passed, the first boot sat at its
+        prompt, restore-label took the key back from the stick.  install
+        again runs plan and phase2 anew, then the test, the lend, the boot."""
+        (self.t / "after-reboot").write_text("WHERE=none\n")
+        (self.t / "rc-wait-host").write_text("1")
+        self.resp("key_state", "KEY_START=244709376\nKEY_SECTORS=1050561\n")
+        self.assertEqual(self.install().returncode, 4)
+        self.where(RESCUE)
+        self.assertEqual(self.d7("restore-label").returncode, 0)
+        self.assertIsNone(self.mark("lent"))
+        (self.t / "log").unlink()
+        (self.t / "rc-wait-host").unlink()
+        (self.t / "after-reboot").write_text(HOST)
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        bs1 = [l for l in self.log() if l.startswith("bs1 ") and not l.startswith("bs1 where")]
+        self.assertEqual(bs1[:5], [f"bs1 put-run --if-missing {DEB_RUN}", f"bs1 plan {DEB_RUN}", f"bs1 phase2 {DEB_RUN}",
+                                   "bs1 reboot", "bs1 wait-host"])
+        self.assertIn(f"run={DEB_RUN}", self.mark("installed-lib-debian13"))
 
 
 def tar_of(files):
@@ -716,7 +846,11 @@ class Roundtrip(Base):
         self.resp("p4_written", "P4_WRITTEN=5\n")
         snaps = __import__("base64").b64encode(json.dumps([{"id": "0123abcd"}]).encode()).decode()
         self.resp("bko_check", f"GEN=7\nSTICK_ID=ok\nCHECK=0\nSNAPSHOTS={snaps}\n")
-        self.sha = hashlib.sha256(KEY).hexdigest()
+        # drive-to-backup's core copy: the drive as install had it.
+        self.saved_copy()
+        self.saved_copy("core-20261217-130000")
+        self.resp("key_test", "ZFS zroot ok\nTESTED=1\nKEYTEST=ok\n")
+        self.sha = hashlib.sha256(DRIVE_KEY).hexdigest()
         self.resp("key_lend", f"KEY_START=244709376\nKEY_SECTORS=1050561\nKEY_SHA256={self.sha}\n")
         self.resp("key_scrub", "SCRUBBED=ok\n")
         self.resp("key_drop", "DROPPED=ok\n")
@@ -741,7 +875,7 @@ class Roundtrip(Base):
         self.assertIn("result=PASS", self.mark("rt-lib-debian13"))
         a = self.acts()
         order = ["disk_hash", "manifest", "bg", "bg", "disk_hash", "closed", "wipe", "p4_written", "bg", "bg",
-                 "p4_written", "bko_check", "key_lend", "reboot", "wait-host", "key_scrub", "tool_run",
+                 "p4_written", "key_test", "bko_check", "key_lend", "reboot", "wait-host", "key_scrub", "tool_run",
                  "to-stick --no-drive", "key_drop", "bko_check", "bg", "manifest"]
         i = 0
         for x in a:
@@ -755,10 +889,39 @@ class Roundtrip(Base):
                               "restore-dry stick_restore dry 0123abcd nvme0n1p3_crypt",
                               "restore stick_restore real 0123abcd nvme0n1p3_crypt",
                               "backup-check stick_backup dry nvme0n1p3_crypt"])
-        # Secrets went on stdin only.
-        self.assertNotIn(KEY.decode(), "\n".join(log))
-        self.assertEqual((self.t / "stdin" / "key_lend.1").read_bytes(), KEY)
+        # Secrets went on stdin only; the disk key is the drive's, everywhere.
+        self.assertNotIn(DRIVE_KEY.decode(), "\n".join(log))
+        self.assertEqual((self.t / "stdin" / "key_lend.1").read_bytes(), DRIVE_KEY)
+        self.assertEqual((self.t / "stdin" / "key_test.1").read_bytes(), DRIVE_KEY)
+        puts = [l.split()[-1] for l in log if " put_secret " in l]
+        self.assertEqual(puts, ["/run/sbk-pw", "/run/sbk-keys/nvme0n1p3_crypt"] * 2)
+        for n in (2, 4):
+            self.assertEqual((self.t / "stdin" / f"put_secret.{n}").read_bytes(), DRIVE_KEY)
         self.assertIsNone(self.mark("lent"), "the entry dropped, the marker gone")
+        self.assertEqual(self.key_files_left(), [])
+
+    def test_key_test_fails(self):
+        """The restored disk doesn't open with the drive's key: exit 3, no
+        lend, no reboot, BKOBACKUP's proof not even started."""
+        self.resp("key_test", "ZFS zroot bad\nTESTED=1\nKEYTEST=bad\n", rc=1)
+        r = self.rt()
+        self.assertEqual(r.returncode, 3, r.stderr[-3000:])
+        a = self.acts()
+        self.assertIn("key_test", a)
+        for x in ("key_lend", "reboot", "key_state"):
+            self.assertNotIn(x, a)
+        self.assertEqual(a.count("bko_check"), 0)
+        self.assertIsNone(self.mark("lent"))
+        self.assertIsNone(self.mark("rt-lib-debian13"))
+        self.assertEqual(self.key_files_left(), [])
+
+    def test_drive_key_in_output(self):
+        """The leak check looks for the drive's key."""
+        self.resp("fetch-restore.out", "RESULT: PASS\n" + DRIVE_KEY.decode() + "\n")
+        r = self.rt()
+        self.assertEqual(r.returncode, 6, r.stderr[-3000:])
+        self.assertIn("passphrase is in the tools' output", r.stderr)
+        self.assertFalse(any(" key_lend " in l for l in self.log()))
 
     def test_generation_moved(self):
         """BKOBACKUP's btrfs generation moved while the key was lent: exit 6."""
@@ -971,6 +1134,119 @@ sed -i 's/start=          64/start=          65/' "{self.t}/dump"
         self.assertEqual(self.disk.read_bytes()[:512], self.s0)
 
 
+class KeyTest(Base):
+    """RLIB's key_test against fakes: the internal disk's LUKS containers
+    and ZFS pool tried with the key on stdin, read-only."""
+
+    def setUp(self):
+        super().setUp()
+        self.rlib = re.search(r"^read -r -d '' RLIB <<'RLIB_EOF' \|\| true\n(.*?)^RLIB_EOF$", D7.read_text(),
+                              re.M | re.S).group(1)
+        self.bin = self.t / "bin"
+        self.bin.mkdir()
+        self.w = self.t / "w"
+        self.renv = dict(self.env, BS1_D7_RPATH=str(self.bin), BS1_D7_W=str(self.w), BS1_D7_SYS=str(self.t / "sys"))
+        self.calls = self.t / "calls"
+        exe(self.bin / "lsblk", f'''#!/bin/sh
+case "$*" in
+*SERIAL*) echo "/dev/sda {INTERNAL} disk"; echo "/dev/sdb {STICK} disk" ;;
+*/dev/sda*) cat "{self.t}/parts" ;;
+esac
+''')
+        exe(self.bin / "blkid", f'''#!/bin/sh
+for a; do d=$a; done
+sed -n "s|^$d ||p" "{self.t}/types"
+''')
+        # cryptsetup and zfs: the key file's bytes against "want-key".
+        exe(self.bin / "cryptsetup", f'''#!/bin/sh
+echo "cryptsetup $*" >>"{self.calls}"
+while [ $# -gt 0 ]; do case $1 in --key-file) k=$2; shift ;; esac; shift; done
+cmp -s "$k" "{self.t}/want-key" || {{ echo "No key available with this passphrase." >&2; exit 2; }}
+''')
+        exe(self.bin / "zpool", f'''#!/bin/sh
+echo "zpool $*" >>"{self.calls}"
+case $1 in
+list) cat "{self.t}/imported" 2>/dev/null ;;
+import) case "$*" in *readonly=on*) ;; *) printf '   pool: zroot\n     id: 1\n  state: ONLINE\n' ;; esac ;;
+esac
+''')
+        exe(self.bin / "zfs", f'''#!/bin/sh
+echo "zfs $*" >>"{self.calls}"
+case "$*" in
+"get -H -r -o name,value encryptionroot zroot") printf 'zroot\tzroot\nzroot/ROOT\tzroot\nzroot/ROOT/void\tzroot\n' ;;
+"get -H -o value keyformat zroot") echo passphrase ;;
+load-key*) [ "$2" = -n ] && [ "$3" = -L ] || exit 9; k=${{4#file://}}; cmp -s "$k" "{self.t}/want-key" || exit 255 ;;
+esac
+''')
+        (self.t / "want-key").write_bytes(DRIVE_KEY)
+
+    def layout(self, parts):
+        (self.t / "parts").write_text("/dev/sda\n" + "".join(p + "\n" for p, _ in parts))
+        (self.t / "types").write_text("".join(f"{p} {ty}\n" for p, ty in parts if ty))
+
+    def key_test(self, key=DRIVE_KEY):
+        r = subprocess.run([BASH, "-c", 'BS1_D7_LIB=1; eval "$RLIB"; key_test "$@"', "x", INTERNAL],
+                           input=key, capture_output=True, timeout=60, env=dict(self.renv, RLIB=self.rlib))
+        r.stdout, r.stderr = r.stdout.decode(), r.stderr.decode()
+        return r
+
+    def called(self):
+        return self.calls.read_text().splitlines() if self.calls.exists() else []
+
+    def test_luks_opens(self):
+        self.layout([("/dev/sda1", "vfat"), ("/dev/sda2", "ext4"), ("/dev/sda3", "crypto_LUKS")])
+        r = self.key_test()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("LUKS /dev/sda3 ok\nTESTED=1\nKEYTEST=ok\n", r.stdout)
+        self.assertEqual([c.split(" --key-file ")[0] for c in self.called()], ["cryptsetup open --test-passphrase"])
+        self.assertTrue(self.called()[0].endswith(" /dev/sda3"))
+        self.assertFalse((self.w / "testkey").exists(), "the key's copy goes")
+
+    def test_luks_wrong_key(self):
+        self.layout([("/dev/sda1", "vfat"), ("/dev/sda3", "crypto_LUKS")])
+        r = self.key_test(key=KEY)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("LUKS /dev/sda3 bad", r.stdout)
+        self.assertIn("KEYTEST=bad", r.stdout)
+        self.assertIn("No key available", r.stderr)
+        self.assertFalse((self.w / "testkey").exists())
+
+    def test_zfs_root_read_only(self):
+        self.layout([("/dev/sda1", "vfat"), ("/dev/sda2", "zfs_member")])
+        r = self.key_test()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("ZFS zroot ok\nTESTED=1\nKEYTEST=ok\n", r.stdout)
+        c = self.called()
+        imp = [x for x in c if x.startswith("zpool import") and "zroot" in x]
+        self.assertEqual(imp, ["zpool import -N -f -o readonly=on -o cachefile=none -d /dev/sda2 zroot"])
+        load = [x for x in c if x.startswith("zfs load-key")]
+        self.assertEqual(len(load), 1)
+        self.assertRegex(load[0], r"^zfs load-key -n -L file://\S+/testkey zroot$")
+        self.assertEqual(c[-1], "zpool export zroot")
+        self.assertFalse(any("cryptsetup" in x for x in c))
+
+    def test_zfs_wrong_key(self):
+        self.layout([("/dev/sda2", "zfs_member")])
+        r = self.key_test(key=KEY)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("ZFS zroot bad", r.stdout)
+        self.assertEqual(self.called()[-1], "zpool export zroot", "exported again all the same")
+
+    def test_zfs_pool_imported_already(self):
+        self.layout([("/dev/sda2", "zfs_member")])
+        (self.t / "imported").write_text("zroot\n")
+        r = self.key_test()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("imported here already", r.stderr)
+        self.assertFalse(any(x.startswith(("zpool import", "zfs load-key", "zpool export")) for x in self.called()))
+
+    def test_nothing_encrypted(self):
+        self.layout([("/dev/sda1", "vfat"), ("/dev/sda2", "ext4")])
+        r = self.key_test()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("TESTED=0\nKEYTEST=none", r.stdout)
+
+
 class TarCheck(unittest.TestCase):
     """TARCHECK against a real drive_tar, drive_meta and drive_sums (RLIB's)
     of a small tree: the tar's root member "." (as `tar -C D -cf - .` names
@@ -1070,9 +1346,19 @@ class Sweep(unittest.TestCase):
         t = D7.read_text()
         for n, line in enumerate(t.splitlines(), 1):
             if "disk-passphrase" in line or "stick-backup-password" in line:
-                if line.lstrip().startswith("#") or "[[ -s" in line or "for f in" in line or "KEY_PATH=" in line:
+                if line.lstrip().startswith("#") or "[[ -s" in line or "for f in" in line or "KEY_PATH=" in line \
+                        or "DRIVE_KEY_MEMBER=" in line:
                     continue
                 self.assertRegex(line, r'<"\$KEYS/|grep -qF -f "\$KEYS/|sha256sum <"\$KEYS/|no \$KEYS/', f"bs1-d7:{n}: {line.strip()}")
+
+    def test_drive_key_only_on_stdin(self):
+        """The drive's key file reaches g3 only as stdin."""
+        t = D7.read_text()
+        for n, line in enumerate(t.splitlines(), 1):
+            if '"$DKEY"' not in line or line.lstrip().startswith("#"):
+                continue
+            self.assertRegex(line, r'<"\$DKEY"|grep -qF -f "\$DKEY"|rm -f "\$DKEY"|"\$DRIVE_KEY_MEMBER" "\$DKEY"\)',
+                             f"bs1-d7:{n}: {line.strip()}")
 
 
 if __name__ == "__main__":

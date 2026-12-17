@@ -38,7 +38,10 @@
 #                                 verify, plan, phase2), the
 #                                 drive's key tested on the restored disk
 #                                 and lent for its first boot, then unlock,
-#                                 hold on, verify, xcheck --half A
+#                                 hold on, verify, xcheck --half A.  A
+#                                 verify whose sole failure is first-boot
+#                                 .pyc caches passes here alone (the D7
+#                                 allowance, pyc_allowance)
 #   bs1-d7 drive-to-backup --erase-serial FC012A3B5455B
 #                                 refuses while the drive holds a run that
 #                                 isn't saved here; saves the drive's core,
@@ -534,6 +537,45 @@ name_the_row() {
     [[ $rc -eq 0 && $(val HOSTNAME_TXT hostname.txt) == "$ROWHOST" ]] || die "run_hostname failed (exit $rc, above)"
     say "the drive's record of $RUNNAME names the row's host: $ROWHOST (verify's hostname check)"
 }
+# pyc_allowance: install's verify failed; accept it only for Python's
+# first-boot bytecode ("D7-only allowance", the user's choice of
+# 2026-12-17; stick-stacks.md, "D7 driver").  g3, 2026-12-17: the restored
+# Debian 13's own xfs_scrub_all.service (a Python script, started by its
+# Persistent timer, a month overdue since the backup) wrote stdlib and dbus
+# .pyc files at the first boot, and verify FAILed "files differ outside
+# what a boot changes".  BackShot1's verify (bs1-verify, bs1-manifest) stays
+# as it is; only this driver reads its output again.  From the restored
+# system, the drive's record of the run (the restore verify checked):
+# verify.log, compare.txt and the .py rows of both manifests (RLIB's
+# verify_out), then PYCHECK: verify's sole FAIL is the files check (n/a and
+# skip are fine), every difference is a .pyc added in a __pycache__ folder
+# under usr/lib/python3* (or such a folder holding one), and each .pyc's
+# .py is in the baseline and unchanged.  Sets PYC_NOTE and lists the files
+# in the run dir (verify-pyc-added.txt); returns 1 otherwise.
+PYC_NOTE=
+pyc_allowance() {
+    local d rc=0 f out n
+    [[ $WHERE == host ]] || { say "pyc allowance: g3 isn't on the restored system"; return 1; }
+    rxo verify-drive.txt drive_mount "$STICK" "$LABEL" ro </dev/null || { say "pyc allowance: no drive $LABEL"; return 1; }
+    d=$(val D verify-drive.txt)
+    [[ -n $d ]] || { say "pyc allowance: drive_mount named no mount point"; return 1; }
+    rxo verify-out.txt verify_out "$d" "$RUNNAME" </dev/null || rc=$?
+    mkdir -m 700 "$RUN/verify" || rc=1
+    if [[ $rc -eq 0 ]]; then
+        for f in verify.log compare.txt py-before.tsv py-after.tsv; do
+            rx fetch "/run/bs1-d7/verify/$f" </dev/null >"$RUN/verify/$f" || { rc=1; break; }
+        done
+    fi
+    if [[ $d == /run/bs1-d7/drive ]]; then rx drive_umount "$STICK" </dev/null >/dev/null || say "pyc allowance: can't unmount the drive"; fi
+    [[ $rc -eq 0 ]] || { say "pyc allowance: can't read verify's files from the drive (exit $rc, above)"; return 1; }
+    out=$(python3 -B -c "$PYCHECK" "$RUN/verify/verify.log" "$RUN/verify/compare.txt" "$RUN/verify/py-before.tsv" \
+          "$RUN/verify/py-after.tsv" "$(val ATTEMPT verify-out.txt)" "$RUNNAME" "$RUN/verify-pyc-added.txt") ||
+        { say "pyc allowance: refused (above); verify's files are in $RUN/verify"; return 1; }
+    n=$(sed -n 's/^PYC_FILES=//p' <<<"$out")
+    [[ $n =~ ^[1-9][0-9]*$ ]] || { say "pyc allowance: no count"; return 1; }
+    PYC_NOTE="verify: only first-boot .pyc caches added ($n files, D7 allowance, user 2026-12-17)"
+    say "$PYC_NOTE; listed in $RUN/verify-pyc-added.txt"
+}
 
 # --- the drive's copies --------------------------------------------------------
 latest_core() { { ls -d "$COPIES"/core-*/ 2>/dev/null || true; } | while read -r d; do if [[ -e $d/OK ]]; then echo "${d%/}"; fi; done | sort | tail -n 1; }
@@ -809,6 +851,29 @@ run_hostname() {
     ( umask 077; printf '%s\n' "$3" >"$b/hostname.txt.tmp" ) && mv -f "$b/hostname.txt.tmp" "$b/hostname.txt" && sync ||
         { rm -f "$b/hostname.txt.tmp"; fail "can't write $b/hostname.txt"; }
     echo "HOSTNAME_TXT=$3"
+}
+# verify_out D RUN: what bs1-verify wrote for the drive's record of RUN,
+# copied to $W/verify for fetch: its newest restore (found as bs1-verify
+# finds it: restores/*[0-9], the last) has verify.log and compare.txt;
+# py-before.tsv and py-after.tsv are the rows of the baseline's manifest
+# and of that restore's manifest-after.tsv for the .py files under
+# usr/lib/python3* (the D7 allowance's sources, pyc_allowance).  Reads the
+# drive only.
+verify_out() {
+    local r=$1/backshot1/runs/$2 a o=$W/verify f
+    [ -d "$r" ] && [ ! -L "$r" ] || refuse "no record of $2 on the drive ($r)"
+    a=$(ls -d "$r"/restores/*[0-9] 2>/dev/null | tail -n 1)
+    [ -n "$a" ] || refuse "no restore of $2 on the drive"
+    for f in "$a/verify.log" "$a/compare.txt" "$a/manifest-after.tsv" "$r/baseline/manifest.tsv"; do
+        [ -f "$f" ] && [ ! -L "$f" ] || refuse "no $f"
+    done
+    rm -rf "$o" && mkdir -p -m 700 "$o" || fail "can't make $o"
+    cp "$a/verify.log" "$a/compare.txt" "$o/" || fail "can't copy verify's files"
+    awk -F'\t' '$1 ~ /^usr\/lib\/python3[^\/]*\/.*\.py$/' "$r/baseline/manifest.tsv" >"$o/py-before.tsv" &&
+        awk -F'\t' '$1 ~ /^usr\/lib\/python3[^\/]*\/.*\.py$/' "$a/manifest-after.tsv" >"$o/py-after.tsv" ||
+        fail "can't read the manifests"
+    echo "ATTEMPT=${a##*/}"
+    echo "OUT=$o"
 }
 drive_runs() {
     local r
@@ -1333,6 +1398,90 @@ print(f"{len(have_meta)} entries, {len(have_sums)} files", file=sys.stderr)
 sys.exit(1 if bad or badsum else 0)
 TARCHECK_EOF
 
+# PYCHECK VERIFY_LOG COMPARE PY_BEFORE PY_AFTER ATTEMPT RUN LIST: the D7
+# allowance's test (pyc_allowance, below).  Exit 0 only if verify's one
+# failure is the files check and every difference it found is a .pyc added
+# under usr/lib/python3* (or the __pycache__ folder holding one) whose .py
+# is in the baseline and unchanged; then LIST gets the paths and stdout
+# PYC_FILES=N.  Each reason it refuses goes to stderr.
+read -r -d '' PYCHECK <<'PYCHECK_EOF' || true
+import re, stat, sys
+log, cmp_, before, after, attempt, run, out = sys.argv[1:8]
+why = []
+def lines(p):
+    with open(p, encoding="utf-8", errors="surrogateescape") as f:
+        return f.read().splitlines()
+TS = r"\d\d:\d\d:\d\d "
+# verify.log: this restore's, ended (no STOPPED), one check failed, the files'.
+L = lines(log)
+if not any(re.fullmatch(TS + "checking restore " + re.escape(attempt) + " of " + re.escape(run), l) for l in L):
+    why.append(f"verify.log isn't bs1-verify's of restore {attempt} of {run}")
+if any(re.match(TS + "STOPPED during", l) for l in L):
+    why.append("verify stopped before its end")
+res = [l for l in L if re.match(TS + "RESULT: ", l)]
+if len(res) != 1 or not re.fullmatch(TS + r"RESULT: FAIL: 1 checks( \(.*\))?", res[0]):
+    why.append(f"verify's RESULT isn't one failed check: {res}")
+fails = [l for l in L if re.match(r"(" + TS + r")?\s*FAIL\b", l)]
+FILES = "  FAIL  files differ outside what a boot changes (compare.txt)"
+if len(fails) != 1 or not re.fullmatch(TS + re.escape(FILES), fails[0]):
+    why.append("verify's FAIL lines aren't the files check alone: " + " | ".join(fails))
+# compare.txt: its counts, then after "files compared" the differences.
+C = lines(cmp_)
+idx = [i for i, l in enumerate(C) if re.fullmatch(r"files compared: \d+", l)]
+diffs = []
+if len(idx) != 1:
+    why.append("compare.txt has no single \"files compared\" line")
+else:
+    diffs = C[idx[0] + 1:]
+    counts = {}
+    for l in C[:idx[0]]:
+        m = re.fullmatch(r"(missing|added|changed|xattrs): \d+, of which unexpected: (\d+)", l)
+        if m:
+            counts.setdefault(m.group(1), []).append(int(m.group(2)))
+    want = {"missing": [0], "added": [len(diffs)], "changed": [0], "xattrs": [0]}
+    if counts != want:
+        why.append(f"compare.txt's unexpected counts are {counts}, not {want}")
+PYC = re.compile(r"usr/lib/python3[^/]*/(?:[^/]+/)*__pycache__/([^/]+)\.cpython-3\d+\.pyc")
+DIR = re.compile(r"usr/lib/python3[^/]*/(?:[^/]+/)*__pycache__")
+pycs, dirs = [], []
+for l in diffs:
+    p = l[len("added: "):] if l.startswith("added: ") else None
+    if p is not None and PYC.fullmatch(p):
+        pycs.append(p)
+    elif p is not None and DIR.fullmatch(p):
+        dirs.append(p)
+    else:
+        why.append(f"not an added .pyc under usr/lib/python3*: {l}")
+if not pycs:
+    why.append("no added .pyc")
+for d in dirs:
+    if not any(p.startswith(d + "/") for p in pycs):
+        why.append(f"an added __pycache__ folder with no added .pyc in it: {d}")
+def rows(p):
+    r = {}
+    for l in lines(p):
+        rel, *rest = l.split("\t")
+        r[rel] = rest
+    return r
+B, A = rows(before), rows(after)
+def same(b, a):
+    return b[:6] == a[:6] and (len(b) < 7 or len(a) < 7 or b[6] == a[6])
+for p in pycs:
+    py = p[:p.rindex("/__pycache__/")] + "/" + PYC.fullmatch(p).group(1) + ".py"
+    if py not in B or not B[py] or not stat.S_ISREG(int(B[py][0], 8)):
+        why.append(f"{p}: its source {py} isn't a file in the baseline's manifest")
+    elif py not in A or not same(B[py], A[py]):
+        why.append(f"{p}: its source {py} changed")
+for w in why:
+    print("pyc allowance: " + w, file=sys.stderr)
+if why:
+    sys.exit(1)
+with open(out, "w") as f:
+    f.writelines(p + "\n" for p in pycs + dirs)
+print(f"PYC_FILES={len(pycs)}")
+print(f"PYC_DIRS={len(dirs)}")
+PYCHECK_EOF
+
 # KEYOUT TAR SUMS MEMBER OUT: MEMBER's bytes from the drive's saved tar to
 # OUT (made 600 by the caller), checked against SUMS's line for it; prints
 # their SHA-256.  The tar is read by its headers (seeking past the data).
@@ -1637,10 +1786,13 @@ install)
     printf '%s\n' "$out" | tee "$RUN/unlock.txt"
     grep -qx 'UNLOCK=drive' <<<"$out" || { say "the restored $ROW wasn't opened by the lent key"; exit $EX_CHECK; }
     bs1 hold on </dev/null || die "hold on failed"
-    bs1 verify "$RUNNAME" </dev/null || { say "verify failed (above)"; exit $EX_CHECK; }
+    if ! bs1 verify "$RUNNAME" </dev/null; then
+        say "verify failed (above): is its only failure the first boot's .pyc caches (the D7 allowance)?"
+        pyc_allowance || { say "verify failed (above)"; exit $EX_CHECK; }
+    fi
     # shellcheck disable=SC2086
     bs1 xcheck "$RUNNAME" --half A $XCHECKS </dev/null || { say "xcheck failed (above)"; exit $EX_CHECK; }
-    mark_set "installed-$ROW" "run=$RUNNAME"
+    mark_set "installed-$ROW" "run=$RUNNAME" ${PYC_NOTE:+"note=$PYC_NOTE"}
     say "$ROW installed and checked: next, bs1-d7 drive-to-backup --erase-serial $STICK"
     ;;
 

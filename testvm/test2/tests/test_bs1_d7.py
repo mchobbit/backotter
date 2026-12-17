@@ -825,6 +825,182 @@ class RowHostname(InstallBase):
         self.assertNotIn("bs1 to-stick", self.log())
 
 
+ATTEMPT = "20261217-124136"
+PYCS = ["usr/lib/python3.13/__pycache__/signal.cpython-313.pyc",
+        "usr/lib/python3.13/json/__pycache__/__init__.cpython-313.pyc",
+        "usr/lib/python3/dist-packages/dbus/__pycache__/bus.cpython-313.pyc"]
+FILES_FAIL = "12:50:10   FAIL  files differ outside what a boot changes (compare.txt)"
+
+
+def py_of(pyc):
+    top, name = pyc.split("/__pycache__/")
+    return f"{top}/{name.split('.cpython-')[0]}.py"
+
+
+def py_row(path, sha="ab12"):
+    return f"{path}\t0o100644\t0\t0\t1234\t1731770000000000000\t{sha}\t\t-\t0\n"
+
+
+class PycAllowance(InstallBase):
+    """The D7-only allowance (the user's choice, 2026-12-17): install's verify
+    failed only because the restored Debian 13's own xfs_scrub_all (its
+    Persistent timer a month overdue) wrote Python's .pyc caches at the first
+    boot.  bs1-d7 reads verify's files from the drive's record and accepts
+    exactly that: the files check the sole FAIL, every difference a .pyc
+    added in a __pycache__ folder under usr/lib/python3*, each .py in the
+    baseline and unchanged.  Anything else: exit 6, as before."""
+
+    def setUp(self):
+        super().setUp()
+        (self.t / "after-reboot").write_text(HOST)
+        (self.t / "rc-verify").write_text("1")
+        self.resp("drive_mount", "D=/mnt/bs1-backup\n")
+        self.resp("verify_out", f"ATTEMPT={ATTEMPT}\nOUT=/run/bs1-d7/verify\n")
+        self.files(fails=[FILES_FAIL], result="FAIL: 1 checks (1 not applicable, NOT checked: see n/a in verify.log)")
+
+    def files(self, fails, result, added=None, extra=(), counts=None, before=None, after=None):
+        added = PYCS if added is None else added
+        log = [f"12:48:21 checking restore {ATTEMPT} of {DEB_RUN}", "", "12:48:22 ==== the checks",
+               "12:48:22   ok    hostname is the backup's, thinkpad",
+               "12:48:22   n/a   LUKS nvme0n1p3_crypt was opened by the backup drive's key",
+               "12:48:22   skip  the btrfs subvolumes: the baseline has no btrfs-subvolumes.txt",
+               "12:48:24 ==== the files, against the manifest from before the backup", *fails, "",
+               f"12:50:10 RESULT: {result}"]
+        self.resp("fetch-verify.log", "\n".join(log) + "\n")
+        diffs = [f"added: {p}" for p in added] + list(extra)
+        c = counts or {"missing": 0, "added": len(diffs), "changed": 0, "xattrs": 0}
+        cmp_ = ["first boot: the baseline has no SSH host key, so ..."]
+        cmp_ += [f"{k}: {v + 7}, of which unexpected: {v}" for k, v in c.items()]
+        cmp_ += ["files compared: 312345"] + diffs
+        self.resp("fetch-compare.txt", "\n".join(cmp_) + "\n")
+        pys = [py_of(p) for p in added if "/__pycache__/" in p]
+        self.resp("fetch-py-before.tsv", before if before is not None else "".join(py_row(p) for p in pys))
+        self.resp("fetch-py-after.tsv", after if after is not None else "".join(py_row(p) for p in pys))
+
+    def run_dir(self):
+        return next((self.base / "runs").glob("*-install-lib-debian13"))
+
+    def refused(self, why):
+        r = self.install()
+        self.assertEqual(r.returncode, 6, r.stderr)
+        self.assertIn(why, r.stderr)
+        self.assertIsNone(self.mark("installed-lib-debian13"))
+        self.assertFalse(any(l.startswith("bs1 xcheck") for l in self.log()))
+        self.assertFalse((self.run_dir() / "verify-pyc-added.txt").exists())
+        return r
+
+    def test_accepted(self):
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = self.log()
+        out = f"ssh root@g3.local verify_out /mnt/bs1-backup {DEB_RUN}"
+        self.assertIn(out, log)
+        self.assertLess(log.index(f"bs1 verify {DEB_RUN}"), log.index(out))
+        self.assertLess(log.index(out), log.index(f"bs1 xcheck {DEB_RUN} --half A luks-uuid plan-fresh"))
+        fetched = [l.split()[-1] for l in log if " fetch " in l]
+        self.assertEqual(fetched, [f"/run/bs1-d7/verify/{f}" for f in ("verify.log", "compare.txt", "py-before.tsv", "py-after.tsv")])
+        self.assertFalse(any(" drive_umount " in l for l in log[log.index(out):]), "verify's own mount stays")
+        note = "note=verify: only first-boot .pyc caches added (3 files, D7 allowance, user 2026-12-17)"
+        self.assertIn(note, self.mark("installed-lib-debian13").splitlines())
+        self.assertIn(f"run={DEB_RUN}", self.mark("installed-lib-debian13"))
+        self.assertEqual((self.run_dir() / "verify-pyc-added.txt").read_text().splitlines(), PYCS)
+        self.assertTrue((self.run_dir() / "verify" / "compare.txt").exists())
+
+    def test_verify_passes_no_allowance(self):
+        (self.t / "rc-verify").unlink()
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(any(" verify_out " in l for l in self.log()))
+        self.assertNotIn("note=", self.mark("installed-lib-debian13"))
+
+    def test_pycache_folder_with_its_pyc(self):
+        """A __pycache__ folder the first boot made holds the .pyc listed:
+        accepted; one with none of them isn't."""
+        self.files(fails=[FILES_FAIL], result="FAIL: 1 checks",
+                   added=["usr/lib/python3.13/__pycache__"] + PYCS)
+        self.assertEqual(self.install().returncode, 0)
+        self.assertIn("(3 files,", self.mark("installed-lib-debian13"))
+
+    def test_pycache_folder_alone_refused(self):
+        self.files(fails=[FILES_FAIL], result="FAIL: 1 checks",
+                   added=["usr/lib/python3.13/email/__pycache__"] + PYCS)
+        self.refused("an added __pycache__ folder with no added .pyc in it")
+
+    def test_another_fail(self):
+        self.files(fails=["12:48:22   FAIL  hostname is the backup's, thinkpad", FILES_FAIL],
+                   result="FAIL: 2 checks")
+        self.refused("isn't one failed check")
+
+    def test_another_fail_counted_as_one(self):
+        """Even with RESULT saying one, a second FAIL line refuses."""
+        self.files(fails=["12:48:22   FAIL  the package list is unchanged", FILES_FAIL], result="FAIL: 1 checks")
+        self.refused("aren't the files check alone")
+
+    def test_the_fail_isnt_the_files_check(self):
+        self.files(fails=["12:48:22   FAIL  the same swap is in use"], result="FAIL: 1 checks")
+        self.refused("aren't the files check alone")
+
+    def test_pyc_outside_usr_lib_python3(self):
+        for p in ("usr/local/lib/python3.13/dist-packages/x/__pycache__/y.cpython-313.pyc",
+                  "opt/app/__pycache__/main.cpython-313.pyc", "usr/lib/python3.13/signal.cpython-313.pyc",
+                  "usr/lib/python3.13/__pycache__/signal.cpython-313.opt-1.pyc"):
+            with self.subTest(p):
+                self.tearDown_marks()
+                self.files(fails=[FILES_FAIL], result="FAIL: 1 checks", added=PYCS + [p])
+                r = self.refused("not an added .pyc under usr/lib/python3*")
+                self.assertIn(p, r.stderr)
+
+    def tearDown_marks(self):
+        for p in (self.base / "runs").glob("*-install-*"):
+            shutil.rmtree(p)
+        (self.t / "log").unlink(missing_ok=True)
+
+    def test_changed_line(self):
+        self.files(fails=[FILES_FAIL], result="FAIL: 1 checks", extra=["changed: etc/fstab"],
+                   counts={"missing": 0, "added": 3, "changed": 1, "xattrs": 0})
+        r = self.refused("not an added .pyc under usr/lib/python3*: changed: etc/fstab")
+        self.assertIn("unexpected counts", r.stderr)
+
+    def test_missing_line(self):
+        self.files(fails=[FILES_FAIL], result="FAIL: 1 checks", extra=["missing: usr/lib/python3.13/signal.py"],
+                   counts={"missing": 1, "added": 3, "changed": 0, "xattrs": 0})
+        self.refused("not an added .pyc under usr/lib/python3*: missing:")
+
+    def test_py_changed(self):
+        pys = [py_of(p) for p in PYCS]
+        after = "".join(py_row(p, sha="ff00" if i == 1 else "ab12") for i, p in enumerate(pys))
+        self.files(fails=[FILES_FAIL], result="FAIL: 1 checks", after=after)
+        self.refused(f"its source {pys[1]} changed")
+
+    def test_py_not_in_the_baseline(self):
+        pys = [py_of(p) for p in PYCS]
+        self.files(fails=[FILES_FAIL], result="FAIL: 1 checks", before="".join(py_row(p) for p in pys[1:]))
+        self.refused(f"its source {pys[0]} isn't a file in the baseline's manifest")
+
+    def test_verify_stopped(self):
+        """verify died half-way (no RESULT): refused."""
+        self.resp("fetch-verify.log", f"12:48:21 checking restore {ATTEMPT} of {DEB_RUN}\n"
+                  "12:48:24 STOPPED during \"the files\": bs1-manifest failed\n")
+        self.refused("isn't one failed check")
+
+    def test_another_restores_log(self):
+        self.resp("verify_out", "ATTEMPT=20261217-090000\nOUT=/run/bs1-d7/verify\n")
+        self.refused("verify.log isn't bs1-verify's of restore 20261217-090000")
+
+    def test_drive_not_readable(self):
+        self.resp("verify_out", "", rc=3)
+        self.refused("can't read verify's files from the drive")
+        self.assertFalse(any(" fetch " in l for l in self.log()))
+
+    def test_our_mount_taken_down(self):
+        self.resp("drive_mount", "D=/run/bs1-d7/drive\n")
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = self.log()
+        out = next(i for i, l in enumerate(log) if " verify_out " in l)
+        self.assertTrue(any(" drive_umount " in l for l in log[out:]))
+
+
 @unittest.skipUnless(BASH, "needs bash")
 class NoBytecode(unittest.TestCase):
     """Nothing RLIB runs on g3 writes Python bytecode into it: RLIB exports
@@ -1389,6 +1565,47 @@ sed -i 's/start=          64/start=          65/' "{self.t}/dump"
         self.assertEqual(r.returncode, 3, r.stderr)
         self.assertIn("no record of other-run", r.stderr)
         self.assertFalse(f.exists())
+
+
+class VerifyOut(Remote):
+    """RLIB's verify_out on a drive's record: the newest restore's files, the
+    .py rows of both manifests under usr/lib/python3*, and nothing else."""
+
+    def record(self):
+        r = self.t / "drv" / "backshot1" / "runs" / DEB_RUN
+        (r / "baseline").mkdir(parents=True)
+        rows = py_row("usr/lib/python3.13/signal.py") + py_row("usr/lib/python3/dist-packages/dbus/bus.py") + \
+            py_row("usr/local/lib/python3.13/x.py") + py_row("usr/lib/python3.13/__pycache__/signal.cpython-313.pyc") + \
+            py_row("etc/fstab")
+        (r / "baseline" / "manifest.tsv").write_text(rows)
+        for a in ("20261216-100000", ATTEMPT):
+            (r / "restores" / a).mkdir(parents=True)
+            (r / "restores" / a / "verify.log").write_text(f"log of {a}\n")
+            (r / "restores" / a / "compare.txt").write_text(f"compare of {a}\n")
+            (r / "restores" / a / "manifest-after.tsv").write_text(rows + py_row("usr/lib/python3.13/new.py"))
+        return self.t / "drv", r
+
+    def test_newest_restore(self):
+        d, r = self.record()
+        res = self.lib(f'verify_out "{d}" {DEB_RUN}')
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn(f"ATTEMPT={ATTEMPT}", res.stdout)
+        o = self.w / "verify"
+        self.assertEqual((o / "verify.log").read_text(), f"log of {ATTEMPT}\n")
+        self.assertEqual((o / "compare.txt").read_text(), f"compare of {ATTEMPT}\n")
+        before = [l.split("\t")[0] for l in (o / "py-before.tsv").read_text().splitlines()]
+        after = [l.split("\t")[0] for l in (o / "py-after.tsv").read_text().splitlines()]
+        self.assertEqual(before, ["usr/lib/python3.13/signal.py", "usr/lib/python3/dist-packages/dbus/bus.py"])
+        self.assertEqual(after, before + ["usr/lib/python3.13/new.py"])
+
+    def test_refuses(self):
+        d, r = self.record()
+        res = self.lib(f'verify_out "{d}" other-run')
+        self.assertEqual(res.returncode, 3, res.stderr)
+        (r / "restores" / ATTEMPT / "compare.txt").unlink()
+        res = self.lib(f'verify_out "{d}" {DEB_RUN}')
+        self.assertEqual(res.returncode, 3, res.stderr)
+        self.assertIn("compare.txt", res.stderr)
 
 
 class KeyTest(Base):

@@ -1774,12 +1774,45 @@ other testbeds' verify is unchanged.
 whatever `tool_run` starts (bs1-verify --unlock, bs1-hold, bs1-xcheck and
 their children) write no `.pyc` into the restored system, which has none
 (a fresh Debian 13): the 2026-12-17 verify counted 40 and more added
-`__pycache__` files, written at 12:48:11Z.  Open: whether a BackShot1
-process wrote those.  They came before unlock (the lent marker went to
-scrubbed at 12:48:14Z, after the key scrub's session), the drive's tools
-already ran under bs1-common's export, and the modules (dbus, json,
-logging, pathlib, subprocess) are no BackShot1 tool's imports: possibly a
-system process of the restored desktop, which this can't stop.
+`__pycache__` files, written at 12:48:11Z.  They came before unlock (the
+lent marker went to scrubbed at 12:48:14Z, after the key scrub's session),
+the drive's tools already ran under bs1-common's export, and the modules
+(dbus, json, logging, pathlib, subprocess) are no BackShot1 tool's
+imports.  Found (g3's journal, 2026-12-17): the restored Debian 13's own
+`xfs_scrub_all.service`, a Python script started by its Persistent timer
+(a month overdue since the backup of 2026-11-16), started at 07:48:11.448
+local and the first `.pyc` followed at 07:48:11.51.  No BackShot1 process
+wrote them, and nothing here can stop a timer of the restored system
+before its first boot.
+
+**Decided: the D7-only allowance** (the user's choice, 2026-12-17, of
+"D7-only allowance").  BackShot1's verify (bs1-verify, bs1-manifest) stays
+exactly as it is, and still FAILs such a restore; only `bs1-d7 install`
+accepts it.  When `backshot1 verify` exits non-zero, install reads the
+drive's record of the run from the restored system (RLIB's `verify_out`:
+the newest `restores/STAMP/`, found as bs1-verify finds it, its
+`verify.log` and `compare.txt`, and the rows of `baseline/manifest.tsv`
+and that restore's `manifest-after.tsv` for the `.py` files under
+`usr/lib/python3*`), copies them to the run dir's `verify/`, and accepts
+(PYCHECK) only if: `verify.log` is that restore's, ended, with
+`RESULT: FAIL: 1 checks` and the files check ("files differ outside what a
+boot changes") its only FAIL line (n/a and skip are fine); in
+`compare.txt`, the unexpected counts are 0 missing, 0 changed, 0 xattrs,
+and every difference line after "files compared" is
+`added: usr/lib/python3*/.../__pycache__/NAME.cpython-3XX.pyc` (or the
+`__pycache__` folder itself, when it holds one of those .pyc: a folder the
+same boot made); and each .pyc's `../NAME.py` is a file in the baseline's
+manifest with the same row after (mode, owner, size, mtime, checksum,
+xattrs).  Then the install marker gets `note=verify: only first-boot .pyc
+caches added (N files, D7 allowance, user 2026-12-17)`, the files are
+listed in the run dir's `verify-pyc-added.txt`, and install goes on to
+xcheck.  Anything else: exit 6, as before.  `roundtrip`'s own
+`bs1-manifest --compare` (before and after the stick round trip) stays
+strict, with no allowance, and won't see this: its before manifest is
+taken from the installed system after that first boot, so the `.pyc`
+caches and xfs_scrub_all's timer stamp (`var/lib/systemd/timers/`) are in
+the before state already; the round-tripped system's first boot finds the
+timer not due and the caches current.
 
 **The words** (on Bigfoot, as m; `bs1-d7` with no word prints them).
 Every word that erases wants the exact serial (`--erase-serial`), checks
@@ -1814,8 +1847,8 @@ holds a run not saved on Bigfoot; 6 a D7 check failed.
   serial, `put-run --if-missing`, `to-stick`, `plan`, `phase2`, the
   drive's key tested against the restored disk (exit 3 if it doesn't
   open it), the key lent, `reboot`, `wait-host`, the key zeroed, `unlock` (must say
-  `UNLOCK=drive`), `hold on`, `verify`, `xcheck RUN --half A` with the
-  row's `extra_checks`.  Run again after a failed first boot (and
+  `UNLOCK=drive`), `hold on`, `verify` (a failure passes only by the D7
+  allowance, above), `xcheck RUN --half A` with the row's `extra_checks`.  Run again after a failed first boot (and
   `restore-label`), it starts over: `plan` and `phase2` anew (~10 min;
   phase2's one-shot BootNext was spent by the failed boot), then the key
   test, the lend and the boot.

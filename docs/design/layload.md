@@ -123,13 +123,16 @@ subvolumes, default and quotas, keystores).  So each writes
 `RUN_DIR/STAGE.unfinished` (the layout and targets, as the copy marks) as
 it begins and removes it after its last command: while it's there, its
 row is "partly" whatever the disks show, and `--through` or Try again
-runs it again (audit exec-1, exec-3).  Run again, `partition` needs no
+runs it again (audit exec-1, exec-3); status's `next` names it even
+once close's row reads done.  Run again, `partition` needs no
 `--erase` for the table its own first attempt wrote: its mark also names
-each target's size and kernel serial and WWID, which must be the same
-now, and a target with neither must be blank or carry the layout's table,
-so another used disk that came up under the kernel name is still
-refused.  `format` first unmounts the btrfs top levels and keystore that
-attempt left mounted.
+each target's size and kernel serial and WWID (device/serial or the
+block device's own serial, as virtio-blk gives it; device/wwid or its
+own wwid), which must be the same now, and a target with neither must be
+blank or as that stage leaves a disk (the layout's table, nothing on it
+or its partitions), so another used disk that came up under the kernel
+name is still refused.  `format` first unmounts the btrfs top levels and
+keystore that attempt left mounted.
 The boot stage likewise removes `boot.done` as it begins (audit
 rewrite-6).  A shared btrfs snapshot an earlier restore stage made is
 kept and made exact again (audit meta-3).

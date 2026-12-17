@@ -1141,9 +1141,10 @@ pub fn table_record(tgt: &str) -> String {
 ///
 /// The target is named by what the kernel says of it in sysfs, which holds
 /// for as long as the disk stays attached: its name, its size, and the
-/// serial and WWID its driver gives (device/serial, device/wwid), empty
-/// when it gives none.  Not by udev's `ID_SERIAL_SHORT` or `ID_WWN`, which
-/// `BlockDev` falls back to for virtio and `NVMe` disks: udev rewrites its
+/// serial and WWID its driver or block device gives (device/serial or
+/// NAME/serial, device/wwid or NAME/wwid), empty when it gives none.  Not
+/// by udev's `ID_SERIAL_SHORT` or `ID_WWN`, which `BlockDev` also falls
+/// back to (a USB disk's serial, say): udev rewrites its
 /// database on every change event, and a field that came or went between
 /// two runs would make the record miss, so a --through rerun would wipe a
 /// disk load had already restored.  A disk swapped in under the same name,
@@ -1159,8 +1160,9 @@ pub fn table_record_text(layout: &Layout, d: &Disk, t: &TargetDisk, sys: &Sys) -
 
 /// What target T's kernel identity is, as its partition record
 /// (`table_record_text`) names it: (serial, WWID).  On Linux, what its
-/// driver gives in sysfs (device/serial, device/wwid), empty when it gives
-/// none; off Linux, the scan's (other/load.rs), empty when it found none.
+/// driver or its block device gives in sysfs (device/serial, else
+/// NAME/serial; device/wwid, else NAME/wwid), empty when neither gives
+/// one; off Linux, the scan's (other/load.rs), empty when it found none.
 pub fn kernel_identity(sys: &Sys, t: &TargetDisk) -> (String, String) {
     identity_on(crate::other::Family::current(), sys, t)
 }
@@ -1180,8 +1182,17 @@ fn identity_on(fam: Option<crate::other::Family>, sys: &Sys, t: &TargetDisk) -> 
         };
         return (serial, t.b.wwid.clone().unwrap_or_default());
     }
+    // The driver's (device/serial: NVMe's controller, eMMC; device/wwid:
+    // SCSI and SATA with VPD page 0x83), else the block device's own
+    // (/sys/block/NAME/serial: virtio-blk, which has no device/serial;
+    // /sys/block/NAME/wwid: an NVMe namespace's), as `BlockDev`'s serial
+    // reads them (holt-json.md open question 43).  Reading device/ alone
+    // left every virtio disk with neither, so the partition stage's
+    // unfinished mark matched any disk of the same size under the name
+    // (audit Batch 6 re-check, exec-3 X4).
     let attr = |a: &str| {
         sys.read_trim(&format!("/sys/block/{}/device/{a}", t.b.name))
+            .or_else(|| sys.read_trim(&format!("/sys/block/{}/{a}", t.b.name)))
             .unwrap_or_default()
     };
     (attr("serial"), attr("wwid"))
@@ -1773,6 +1784,21 @@ fn has_kernel_identity(sys: &Sys, t: &TargetDisk) -> bool {
     !serial.is_empty() || !wwid.is_empty()
 }
 
+/// Whether T is as a partition stage for D that stopped part way leaves
+/// a disk: D's table (`carries_layout_table`) and nothing else, no
+/// filesystem, container or pool label on it or its partitions, and
+/// nothing holding it.  The stage zeroes each partition's first and last
+/// MiB and has sfdisk wipe them as it writes the table, and writes
+/// nothing on them after it (the late GPT names and the protective MBR's
+/// bytes are the table's), so a stop anywhere leaves this, or a blank
+/// disk.  A disk that holds anything (an earlier restore's, a clone of
+/// the source, the source's own) isn't this, whatever its table: with no
+/// serial or WWID to tell it from the disk the stage began on, the erase
+/// gate then wants --erase (audit Batch 6 re-check, exec-3 X4).
+fn as_partition_left_it(d: &Disk, t: &TargetDisk) -> bool {
+    carries_layout_table(d, t) && t.signatures.is_empty() && t.in_use.is_empty()
+}
+
 /// Whether T carries D's partition table as the partition stage's sfdisk
 /// writes it: its identifier (when it has one other than an MBR's 0) and
 /// each partition at its sectors.  Not the late GPT names
@@ -1828,14 +1854,16 @@ pub fn erase_gate(
         // it wipes nothing the first one hadn't the leave to (audit exec-3).
         // The same disk: its mark names its size and kernel identity as
         // they are now, and, where it has no serial or WWID to tell it by,
-        // it carries the table that stage writes (a blank one passes
-        // above), so another used disk that came up under its kernel name
-        // isn't wiped without --erase (Batch 6 concern 2).
+        // it is as that stage leaves a disk, its table and nothing on it (a
+        // blank one passes above), so another used disk that came up under
+        // its kernel name isn't wiped without --erase (Batch 6 concern 2;
+        // the table alone let an earlier restore's disk through: Batch 6
+        // re-check, exec-3 X4).
         if t.blank()
             || is_erased(opts, t, sys)
             || load_wrote(layout, d, t, sys)
             || (super::status::partition_unfinished_on(layout, src, t, sys)
-                && (has_kernel_identity(sys, t) || carries_layout_table(d, t)))
+                && (has_kernel_identity(sys, t) || as_partition_left_it(d, t)))
         {
             continue;
         }

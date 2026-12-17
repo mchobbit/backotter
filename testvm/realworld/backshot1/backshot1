@@ -735,6 +735,42 @@ controller_os() {
         PATH=$PATH:/usr/sbin:/sbin
     fi
 }
+# arp_an: arp -an.  On macOS, when that lists no address at all: macOS's Local
+# Network privacy hides the ARP cache from a process that Homebrew's bash (this
+# script's) is responsible for, and arp -an and arp -n ADDR print nothing or
+# "no entry" there, while ping works (2026-12-17, the A100's FreeBSD lane).  A
+# one-shot launchd job in the user's GUI session isn't this shell's, and reads
+# it.  Linux: arp -an, as it was.
+arp_an() {
+    local out label dir i
+    out=$(arp -an)
+    if [[ $(uname -s) != Darwin ]] || grep -q ' at [0-9a-fA-F]' <<<"$out"; then
+        [[ -z $out ]] || printf '%s\n' "$out"
+        return 0
+    fi
+    label="bko.backshot1.arp.$$.$RANDOM"
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/bko-arp.XXXXXX") || return 0
+    cat >"$dir/job.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>$label</string>
+<key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>/usr/sbin/arp -an &gt;"\$0/arp.tmp" &amp;&amp; mv "\$0/arp.tmp" "\$0/arp.out"</string><string>$dir</string></array>
+<key>RunAtLoad</key><true/>
+</dict></plist>
+EOF
+    if launchctl bootstrap "gui/$(id -u)" "$dir/job.plist" 2>/dev/null; then
+        for ((i = 0; i < 50; i++)); do [[ -e $dir/arp.out ]] && break; sleep 0.2; done
+        launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+    fi
+    if [[ -s $dir/arp.out ]]; then
+        cat "$dir/arp.out"
+    else
+        echo "backshot1: arp -an lists nothing here, nor from launchd: allow Local Network for $BASH (System Settings, Privacy & Security, Local Network)" >&2
+        [[ -z $out ]] || printf '%s\n' "$out"
+    fi
+    rm -rf "$dir"
+}
 # neigh_table: the controller's ARP cache as "ADDRESS MAC" lines, the MAC in
 # lower case with two digits an octet (macOS's arp prints 00:e0:... as
 # 0:e0:...); incomplete and failed entries left out.  arp -an, macOS's
@@ -742,7 +778,7 @@ controller_os() {
 # [ether] on enp1s0"; without arp, iproute2's "ADDR dev enp1s0 lladdr MAC STALE".
 neigh_table() {
     if command -v arp >/dev/null; then
-        arp -an | awk '$3 == "at" { gsub(/[()]/, "", $2); print $2, $4 }'
+        arp_an | awk '$3 == "at" { gsub(/[()]/, "", $2); print $2, $4 }'
     else
         ip -4 neigh show | awk '{ for (i = 2; i < NF; i++) if ($i == "lladdr") { print $1, $(i + 1); break } }'
     fi | awk '{

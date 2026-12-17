@@ -62,7 +62,7 @@
 # answers as for the others, plus: BootCurrent "GhostBSD" on
 # \EFI\ghostbsd\BOOTX64.EFI, os-release ID=ghostbsd, the user tester and no
 # Setup Station, lightdm running, ifconfig_vtnet0 DHCP and 22/tcp through
-# ipfw, / zroot/ROOT/default (one BE), swap on nda0p3, /boot/efi nda0p1
+# ipfw, / zroot/ROOT/default (one BE), swap on nda0p3 (glabel swap0), /boot/efi nda0p1
 # from fstab.  With a GhostBSD layout in LAYOUTS, or WITH_GHOSTBSD=1 (set
 # by bs1-qemu-bsd.py when a later layout is GhostBSD's), the VM has 8 GiB of
 # RAM (the bootstrap's live system: 4 GB in an md), the NVMe 32 GiB and the
@@ -376,7 +376,7 @@ for L in "${layouts[@]}"; do
     fi
     echo "  ok    root's SSH, with the fixed host key, $((SECONDS - t0)) s after power-on"
     # shellcheck disable=SC2016  # expanded on the installed system
-    on root 'hostname; freebsd-version -ku; uname -r; efibootmgr -v; mount -p; swapctl -l; gpart show -l nda0; zpool list -v 2>/dev/null; zfs list 2>/dev/null; bectl list 2>/dev/null; geli status 2>/dev/null; ls /etc/ssh/ssh_host_*; pw usershow root; grep -i "^PermitRootLogin" /etc/ssh/sshd_config; cat /etc/rc.conf; echo "BOOT-LINK $(readlink /boot)"; grep -E "^(geli_|geom_eli_passphrase_prompt|vfs.root.mountfrom)" /boot/loader.conf; for p in $(geli status -s 2>/dev/null | awk "{ print \$3 }"); do echo "GELI-FLAGS $p $(geli dump /dev/$p 2>/dev/null | awk "\$1 == \"flags:\" { print \$2 }")"; done; sed "s/^/OSREL /" /etc/os-release; sed "s/^/FSTAB /" /etc/fstab; ls /etc/rc.conf.d | sed "s/^/RCCONFD /"; ps -axo comm | sed "s/^/PROC /"; id tester 2>&1 | sed "s/^/TESTER /"; grep "^autologin" /usr/local/etc/lightdm/lightdm.conf 2>/dev/null | sed "s/^/LIGHTDM /"' </dev/null >"$W/$L-facts.txt" 2>&1 || true
+    on root 'hostname; freebsd-version -ku; uname -r; efibootmgr -v; mount -p; swapctl -l; gpart show -l nda0; zpool list -v 2>/dev/null; zfs list 2>/dev/null; bectl list 2>/dev/null; geli status 2>/dev/null; ls /etc/ssh/ssh_host_*; pw usershow root; grep -i "^PermitRootLogin" /etc/ssh/sshd_config; cat /etc/rc.conf; echo "BOOT-LINK $(readlink /boot)"; grep -E "^(geli_|geom_eli_passphrase_prompt|vfs.root.mountfrom)" /boot/loader.conf; for p in $(geli status -s 2>/dev/null | awk "{ print \$3 }"); do echo "GELI-FLAGS $p $(geli dump /dev/$p 2>/dev/null | awk "\$1 == \"flags:\" { print \$2 }")"; done; sed "s/^/OSREL /" /etc/os-release; sed "s/^/FSTAB /" /etc/fstab; ls /etc/rc.conf.d | sed "s/^/RCCONFD /"; ps -axo comm | sed "s/^/PROC /"; id tester 2>&1 | sed "s/^/TESTER /"; grep "^autologin" /usr/local/etc/lightdm/lightdm.conf 2>/dev/null | sed "s/^/LIGHTDM /"; glabel status -s 2>/dev/null | sed "s/^/GLABEL /"' </dev/null >"$W/$L-facts.txt" 2>&1 || true
     check "$L: host name a100" test "$(on root 'hostname -s' </dev/null)" = "$HOSTNAME_"
     cur=$(sed -n 's/^BootCurrent: *//p' "$W/$L-facts.txt")
     check "$L: the firmware booted Boot$cur, the bootstrap's Boot$entry" test -n "$entry" -a "$cur" = "$entry"
@@ -394,8 +394,9 @@ for L in "${layouts[@]}"; do
     ghostbsd-zfs) bes=$(on root 'bectl list -H | wc -l' </dev/null | tr -d ' ' || true)
         f=$W/$L-facts.txt
         check "ghostbsd-zfs: GhostBSD (os-release ID=ghostbsd)" grep -qE '^OSREL ID="?ghostbsd"?$' "$f"
-        check "ghostbsd-zfs: / is zroot/ROOT/default, one BE ($bes), swap on nda0p3" \
-            sh -c "grep -qE '^zroot/ROOT/default[[:space:]]+/[[:space:]]+zfs' '$f' && grep -qE '^/dev/nda0p3[[:space:]]' '$f' && test '$bes' = 1"
+        # (pc-sysinstall labels the swap: /dev/label/swap0 on nda0p3.)
+        check "ghostbsd-zfs: / is zroot/ROOT/default, one BE ($bes), swap on nda0p3 (label/swap0)" \
+            sh -c "grep -qE '^zroot/ROOT/default[[:space:]]+/[[:space:]]+zfs' '$f' && grep -qE '^/dev/label/swap0[[:space:]]' '$f' && grep -qE '^GLABEL +label/swap0 +N/A +nda0p3\$' '$f' && test '$bes' = 1"
         check "ghostbsd-zfs: /boot/efi is nda0p1, from fstab" grep -qE '^FSTAB /dev/nda0p1[[:space:]]+/boot/efi[[:space:]]+msdosfs' "$f"
         check "ghostbsd-zfs: the user tester, and Setup Station off (no rc.conf.d/initial_setup)" \
             sh -c "grep -q '^TESTER uid=' '$f' && ! grep -qx 'RCCONFD initial_setup' '$f'"

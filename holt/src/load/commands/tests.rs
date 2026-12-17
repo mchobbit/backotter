@@ -12512,3 +12512,150 @@ echo "$name" >>"$R.made""#
         }
     }
 }
+
+/// fedora44's corpus dump with the backup sources a dump of it records
+/// now (the VM's, batch 6 re-check): / and /home are subvolumes `root` and
+/// `home` of vda3's btrfs, both on fstab lines, /boot is vda1.
+fn fedora44_with_sources() -> Value {
+    let mut v = crate::json::parse(&corpus_json("fedora44")).unwrap();
+    assert!(
+        v.at(&["storage", "backup_sources"])
+            .is_none_or(Value::is_null)
+    );
+    v.at_mut(&["storage"]).unwrap().put(
+        "backup_sources",
+        crate::json::parse(
+            r#"[{"path": "/", "from": "/", "device": "vda3", "fstype": "btrfs", "source": "/dev/vda3", "subvol": "/root"},
+                {"path": "/boot", "from": "/boot", "device": "vda1", "fstype": "ext4", "source": "/dev/vda1", "subvol": null},
+                {"path": "/home", "from": "/home", "device": "vda3", "fstype": "btrfs", "source": "/dev/vda3", "subvol": "/home"}]"#,
+        )
+        .unwrap(),
+    );
+    v
+}
+
+/// Batch 6 re-check: on stock Fedora (/ and /home subvolumes of one btrfs),
+/// `--reformat /=xfs` or `=ext4` drops fstab's /home line (/home is a
+/// directory of / now), and cmds2-1's unlisted mounts took the backup
+/// source at /home for a mount with no fstab line: the plan mounted
+/// `-t btrfs -o subvol=/home` on the new xfs or ext4, and the commit
+/// failed at the mount stage after partition and format had wiped the
+/// target.  A filesystem --reformat makes again has no such mounts.
+#[test]
+fn audit_b6_recheck_a_reformatted_btrfs_subvolume_is_not_an_unlisted_mount() {
+    let v = fedora44_with_sources();
+    // Control: without --reformat, fstab's /home line mounts it, once.
+    let b = built_from(&v.compact(), &[]);
+    let m = text(b.stage(Stage::Mount));
+    let home = |m: &str| {
+        m.lines()
+            .filter(|l| l.starts_with("mount ") && l.ends_with(" /mnt/bko-target/home"))
+            .count()
+    };
+    assert_eq!(home(&m), 1, "{m}");
+    assert!(
+        !b.notes
+            .iter()
+            .any(|n| n.contains("though fstab has no line")),
+        "{:?}",
+        b.notes
+    );
+    for to in ["xfs", "ext4"] {
+        // As load does it (load/mod.rs): the layout edited, then planned.
+        let r = crate::load::reformat::work_out(&v, &[("/".into(), to.into())]);
+        let edited = crate::load::reformat::apply(v.clone(), &r).compact();
+        let b = built_from(&edited, &["--reformat", &format!("/={to}")]);
+        assert!(b.problems.is_empty(), "{to}: {:?}", b.problems);
+        let m = text(b.stage(Stage::Mount));
+        assert!(
+            !m.contains("btrfs") && !m.contains("/mnt/bko-target/home"),
+            "{to}: the mount stage mounts the old btrfs's /home on the new {to}\n{m}"
+        );
+        assert!(
+            m.contains(&format!(
+                "mount -t {to} -o defaults /dev/vdb3 /mnt/bko-target\n"
+            )),
+            "{to}: {m}"
+        );
+        assert!(
+            b.notes
+                .iter()
+                .any(|n| n == &format!("fstab's /home: a directory of / now (--reformat /={to})")),
+            "{to}: {:?}",
+            b.notes
+        );
+        assert!(
+            !b.notes
+                .iter()
+                .any(|n| n.contains("/home") && n.contains("no fstab line")),
+            "{to}: {:?}",
+            b.notes
+        );
+        // The restore still writes /home's files, into /'s directory.
+        let rs = text(b.stage(Stage::Restore));
+        assert!(!rs.contains("!/home"), "{to}: {rs}");
+    }
+}
+
+/// cmds2-1's unlisted mounts under --reformat: one on another device than
+/// the reformatted one is still mounted as the source had it; one on the
+/// reformatted device outside the mount kept is not, and a note says so.
+#[test]
+fn audit_b6_recheck_unlisted_mounts_beside_a_reformat() {
+    // vda1 (ext4) mounted at /mnt/pve/data with no fstab line; / (vda3,
+    // btrfs, /boot inside it, so GRUB's: ext4 only) reformatted.
+    let v = crate::json::parse(&bios_mbr_vda1("", Some("/mnt/pve/data"))).unwrap();
+    let r = crate::load::reformat::work_out(&v, &[("/".into(), "ext4".into())]);
+    let edited = crate::load::reformat::apply(v.clone(), &r).compact();
+    let b = built_from(
+        &edited,
+        &[
+            "--repo",
+            "/srv/repo",
+            "--password-file",
+            "/run/pw",
+            "--reformat",
+            "/=ext4",
+        ],
+    );
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let m = text(b.stage(Stage::Mount));
+    assert!(
+        m.contains("mount -t ext4 -o defaults /dev/vdb1 /mnt/bko-target/mnt/pve/data\n"),
+        "{m}"
+    );
+    // vda1 mounted at /data by fstab and seen again at /mnt/pve/data with
+    // no fstab line; --reformat /data=xfs: the second has no new mount.
+    let line = r#"{"spec": "UUID=0b0e2c6e-1111-4222-8333-444455556666", "file": "/data", "type": "ext4", "options": "defaults", "freq": 0, "passno": 2, "resolves_to": "vda1"},"#;
+    let j = bios_mbr_vda1(line, Some("/mnt/pve/data")).replacen(
+        r#""mounts": ["#,
+        r#""mounts": [{"target": "/data", "source": "/dev/vda1", "device": "vda1", "fstype": "ext4", "root": "/", "options": "rw,relatime", "super_options": "rw"}, "#,
+        1,
+    );
+    let v = crate::json::parse(&j).unwrap();
+    // Control: without --reformat, both are mounted.
+    let b = built_from(&j, &[]);
+    let m = text(b.stage(Stage::Mount));
+    assert!(
+        m.contains(" /dev/vdb1 /mnt/bko-target/data\n")
+            && m.contains(" /dev/vdb1 /mnt/bko-target/mnt/pve/data\n"),
+        "{m}"
+    );
+    let r = crate::load::reformat::work_out(&v, &[("/data".into(), "xfs".into())]);
+    let edited = crate::load::reformat::apply(v.clone(), &r).compact();
+    let b = built_from(&edited, &["--reformat", "/data=xfs"]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let m = text(b.stage(Stage::Mount));
+    assert!(
+        m.contains("mount -t xfs -o defaults /dev/vdb1 /mnt/bko-target/data\n"),
+        "{m}"
+    );
+    assert!(!m.contains("/mnt/pve/data"), "{m}");
+    assert!(
+        b.notes.iter().any(|n| n.contains(
+            "mounted at /mnt/pve/data with no fstab line, and --reformat makes vda1 xfs"
+        )),
+        "{:?}",
+        b.notes
+    );
+}

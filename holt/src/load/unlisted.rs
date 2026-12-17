@@ -11,7 +11,10 @@
 //!   gpt-auto ESP at /efi or /boot is left as before, with a note (only a
 //!   dump made in an opened source marks it, and load/espdir.rs mounts that
 //!   one; the rest needs the user's approval: docs/design/stick-stacks.md
-//!   D9).
+//!   D9).  A filesystem --reformat makes again is not: its fstab lines
+//!   for the other mounts of it are gone because the new type has no such
+//!   roots (a btrfs's subvolumes), and what is below the mount kept goes
+//!   back into its directories.
 //! - A `noauto` fstab line the source hadn't mounted when it was dumped
 //!   (nothing in storage.mounts or the backup sources at its path) has no
 //!   files in the backup: what the backup has under its path is the
@@ -166,6 +169,35 @@ impl Builder<'_> {
             return Unlisted::Skip;
         }
         let below = "its files are restored into the filesystem below, under that directory, where the restored system's own mount of it would hide them";
+        // A filesystem --reformat makes again (`reformat::apply` marked its
+        // device): the source's mounts of it, a btrfs's other subvolumes
+        // above all, have no root of their own on the new type, and its
+        // fstab lines for them are gone because of that, not because the
+        // source had them with none (Fedora's /home on the root's btrfs:
+        // VM re-check of batch 6).  Below the mount kept, the backup's
+        // files go back into its directories, as --reformat's notes say.
+        if let Some(to) = super::layout::find_device(&self.layout.v, &dev)
+            .filter(|d| d.at(&["content", "reformatted_from"]).is_some())
+            .and_then(|d| d.at(&["content", "type"]).and_then(Value::as_str))
+        {
+            let kept = self
+                .layout
+                .arr(&["storage", "fstab"])
+                .iter()
+                .filter(|e| {
+                    s(e, "resolves_to").as_deref() == Some(dev.as_str())
+                        && s(e, "type").as_deref() != Some("swap")
+                })
+                .filter_map(|e| s(e, "file"))
+                .map(|f| trim(&f))
+                .any(|m| m == "/" || path == m || path.starts_with(&format!("{m}/")));
+            if kept {
+                return Unlisted::Skip;
+            }
+            return Unlisted::Say(format!(
+                "the source had {dev} ({ty}) mounted at {from} with no fstab line, and --reformat makes {dev} {to}, where that mount has no root of its own, so it isn't mounted for the restore: its files are restored into the filesystem below, under that directory, and the restored system's own mount of it (a .mount unit, say) needs changing for {to}"
+            ));
+        }
         if super::ostree::of(&self.layout.v).is_some() {
             return Unlisted::Say(format!(
                 "the source had {dev} ({ty}) mounted at {from}, which no fstab line names; on an ostree system load mounts fstab's lines only, so it isn't mounted for the restore: {below}"

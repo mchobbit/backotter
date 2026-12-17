@@ -41,7 +41,9 @@ environment is the same.  **There is no default**: with neither, every step
 refuses, so a forgotten name can't wipe the wrong machine.  Each step that
 changes something, or takes the lock, first prints the testbed's name and its
 disk's serial.  Two USB Ethernet adapters move between the machines, so the
-driver looks for those MACs on each.
+driver looks for those MACs on each.  A conf with `USB_MACS_NONE=yes` leaves
+them out and sweeps its `ONBOARD_MACS` alone (bs1-d7's g3-d7.conf, which must
+never ask the A100); `backshot1 macs` prints the list a conf makes.
 
 ### g3's switch
 

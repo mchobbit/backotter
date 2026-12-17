@@ -31,6 +31,7 @@ BS1 = TESTS.parent.parent / "realworld" / "backshot1"
 D7 = BS1 / "bs1-d7"
 BASH = shutil.which("bash")
 STICK, INTERNAL = "FC012A3B5455B", "TTSMA259LX00914"
+G3_MAC = "e0:51:d8:20:b1:d5"
 DEB_RUN, DEB_ORIGIN = "debian-13-20261116-151543", "214532A60C34"
 KEY = b"mybig512-pass!"
 
@@ -79,6 +80,12 @@ sys.exit(0)
 
 FAKE_BS1 = r'''#!/bin/bash
 [ "$1" = --on ] && shift 2
+# macs: load_conf's check of the sweeps' list, each run; kept out of the log.
+if [ "$1" = macs ]; then
+    echo x >>"$FAKE_T/macs-calls"
+    cat "$FAKE_T/macs" 2>/dev/null || echo MACS=e0:51:d8:20:b1:d5
+    exit 0
+fi
 echo "bs1 $*" >>"$FAKE_T/log"
 rc() { [ -s "$FAKE_T/rc-$1" ] && exit "$(cat "$FAKE_T/rc-$1")"; return 0; }
 case $1 in
@@ -216,7 +223,8 @@ class Conf(Base):
         self.conf()
         c = (self.base / "g3-d7.conf").read_text()
         g3 = (BS1 / "g3.conf").read_text()
-        self.assertEqual(c.split("\n", 1)[1], g3)
+        self.assertEqual(c.split("\n", 1)[1],
+                         g3 + "# bs1-d7: g3's onboard MAC alone in backshot1's sweeps (\"Don't use A100\")\nUSB_MACS_NONE=yes\n")
         self.assertIn("BACKUP_LABEL=bs1-g3", c)
         self.assertTrue(self.mark("conf"))
 
@@ -291,6 +299,84 @@ class NoA100(Base):
         self.assertIn(r.returncode, (1, 3), r.stderr)
         self.assertIn("it isn't g3", r.stderr)
         self.assertEqual(len([l for l in self.log() if l.startswith("ssh")]), 1)
+
+
+class Sweep_g3_only(Base):
+    """The user, 2026-12-17: "Don't use A100, please."  backshot1's sweeps
+    (find-rescue, the host sweep) look for g3's onboard MAC alone, never the
+    two shared USB adapters, which may be on the A100."""
+
+    def setUp(self):
+        super().setUp()
+        self.conf()
+        self.cf = self.base / "g3-d7.conf"
+
+    def real(self, *args, conf=None):
+        env = dict(self.env, TMPDIR=str(self.t), BS1_LOCK_DIR=str(self.t / "locks"))
+        r = subprocess.run([BASH, str(BS1 / "backshot1"), "--on", str(conf or self.cf), *args],
+                           capture_output=True, text=True, env=env, timeout=60, stdin=subprocess.DEVNULL)
+        return r
+
+    def test_the_real_backshot1_sweeps_g3s_port_alone(self):
+        r = self.real("macs")
+        self.assertEqual((r.returncode, r.stdout), (0, f"MACS={G3_MAC}\n"), r.stderr)
+        # The repo's g3.conf, every other caller's: the shared adapters too.
+        r = self.real("macs", conf=BS1 / "g3.conf")
+        self.assertEqual((r.returncode, r.stdout), (0, f"MACS=00:e0:4c:68:23:c3 c8:a3:62:50:99:10 {G3_MAC}\n"), r.stderr)
+
+    def test_with_the_real_backshot1(self):
+        """conf and status run with the real backshot1's macs."""
+        self.env["BS1_D7_BACKSHOT1"] = str(BS1 / "backshot1")
+        self.env["TMPDIR"] = str(self.t)
+        self.conf()
+        r = self.d7("status")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_asked_each_run(self):
+        (self.t / "macs-calls").unlink()
+        self.where(RESCUE)
+        self.d7("save-drive")
+        self.assertEqual((self.t / "macs-calls").read_text(), "x\n")
+
+    def refused(self, why):
+        r = self.d7("save-drive")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn(why, r.stderr)
+        self.assertEqual(self.log(), [], "nothing ran")
+
+    def test_conf_without_usb_macs_none(self):
+        """A g3-d7.conf from before (g3.conf alone): bs1-d7 conf again."""
+        self.cf.write_text(self.cf.read_text().replace("USB_MACS_NONE=yes\n", ""))
+        self.refused("doesn't set USB_MACS_NONE=yes")
+        self.cf.write_text(self.cf.read_text() + "USB_MACS_NONE=no\n")
+        self.refused("doesn't set USB_MACS_NONE=yes")
+
+    def test_other_onboard_macs(self):
+        t = self.cf.read_text()
+        for macs in ('"e0:51:d8:20:b1:d5 00:e0:4c:68:23:c3"', "1c:83:41:e8:f7:38", '""'):
+            with self.subTest(macs=macs):
+                self.cf.write_text(t.replace(f"ONBOARD_MACS={G3_MAC}", f"ONBOARD_MACS={macs}"))
+                self.refused("not g3's onboard MAC")
+
+    def test_backshot1_would_sweep_more(self):
+        """A backshot1 that ignores USB_MACS_NONE (or fails to say)."""
+        for out in (f"MACS=00:e0:4c:68:23:c3 c8:a3:62:50:99:10 {G3_MAC}\n", f"MACS={G3_MAC} 1c:83:41:e8:f7:38\n", ""):
+            with self.subTest(out=out):
+                (self.t / "macs").write_text(out)
+                self.refused("not g3's onboard MAC")
+
+    def test_rechecked_at_each_backshot1_call(self):
+        """bs1-d7 reads the conf again before each backshot1 call: here it
+        changes after load_conf's check, and the first call is refused."""
+        exe(self.t / "backshot1", FAKE_BS1.replace('echo x >>"$FAKE_T/macs-calls"',
+                                                   'echo x >>"$FAKE_T/macs-calls"; sed -i "/^USB_MACS_NONE=/d" "$FAKE_CONF"'))
+        self.env["FAKE_CONF"] = str(self.cf)
+        self.where(RESCUE)
+        r = self.d7("save-drive")
+        # The refusal is in locate's $(bs1 where): exit 1 there.
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("doesn't set USB_MACS_NONE=yes", r.stderr)
+        self.assertEqual(self.log(), [], "nothing ran")
 
 
 class Order(Base):

@@ -1699,10 +1699,19 @@ unset; an address `backshot1 where` gives under the A100's names is
 refused.  So `thinkpad.local` (the A100's former name, and the library
 rows' hostname) is never asked: a restored row on g3 is found by
 backshot1's host sweep, by g3's MACs, and every step checks g3's disk
-serial before it acts.  The two shared USB Ethernet adapters are in every
-conf's MAC list (backshot1's `USB_MACS`), so the sweep could ask an A100
-holding one (has_disk, read-only, then passed over): keep both adapters
-off the A100, or the A100 off, during D7.  The library records of
+serial before it acts.  backshot1's sweeps (find-rescue, the host sweep)
+look for g3's onboard MAC alone (`e0:51:d8:20:b1:d5`, enp1s0, g3.conf's
+`ONBOARD_MACS`), never the two shared USB Ethernet adapters (backshot1's
+`USB_MACS`), which may be on the A100: `bs1-d7 conf` adds
+`USB_MACS_NONE=yes` to its copy of g3.conf, which makes backshot1 leave
+the shared adapters out (a conf variable, unset in the environment like
+the conf's others; every other conf keeps them).  Each bs1-d7 run refuses
+unless the conf has `USB_MACS_NONE=yes` and `ONBOARD_MACS` exactly g3's,
+checked again before every backshot1 call, and `backshot1 --on CONF macs`
+(the sweeps' list as backshot1 makes it) says that MAC alone.  So the
+sweep never asks a machine on the shared adapters, the A100 included.  A
+g3-d7.conf written before 2026-12-17 lacks the line: `bs1-d7 conf` again.
+The library records of
 lib-fedora45 and lib-void-zbm live on Bigfoot under the A100's serial;
 `install` only reads them and copies them under g3's (`cp -Rp`): files on
 Bigfoot, not the A100.
@@ -1715,7 +1724,8 @@ Exit codes: 0 done; 1 a step failed; 2 usage; 3 refused, nothing changed;
 4 the lent key couldn't be taken back (`bs1-d7 restore-label`); 5 the drive
 holds a run not saved on Bigfoot; 6 a D7 check failed.
 
-- `conf`: `~/backotter-work/bs1-d7/g3-d7.conf`, g3.conf as it is.
+- `conf`: `~/backotter-work/bs1-d7/g3-d7.conf`, g3.conf as it is, plus
+  `USB_MACS_NONE=yes` ("No A100", above).
 - `save-drive` (g3 up, either system): each run on the drive that Bigfoot
   lacks, `save-run`; then the whole drive (38 GB on 2026-12-16) as a tar
   in `~/backotter-work/bs1-d7/drive/original`, with every file's sha256 and
@@ -1920,7 +1930,6 @@ unattended with (a).
 - A desktop that automounts BKOBACKUP at the restored first boot would
   move its btrfs generation: the proof then fails (exit 6) although the
   backup is intact; the snapshot list and check tell.
-- The host sweep's shared USB adapters ("No A100", above).
 - bs1-all's mybig512-label rows of families D and Z (above).
 
 ### Still owed

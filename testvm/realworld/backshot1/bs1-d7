@@ -8,7 +8,9 @@
 #
 #   bs1-d7 conf                   CONF (BASE/g3-d7.conf): g3.conf, kept for
 #                                 the run (its FORMER_NAMES without thinkpad:
-#                                 "No A100", below)
+#                                 "No A100", below), and USB_MACS_NONE=yes:
+#                                 backshot1's sweeps look for g3's onboard
+#                                 MAC alone
 #   bs1-d7 save-drive             every run on the stick's drive bs1-g3 that
 #                                 the controller lacks: backshot1 save-run; then
 #                                 the whole drive copied to BASE/drive/original
@@ -113,9 +115,13 @@ INTERNAL=TTSMA259LX00914
 # restored on g3 is found by g3's MACs instead, backshot1's host sweep), and
 # every remote action first checks that the machine has g3's disk (RLIB's
 # g3_here, exit 96 elsewhere).  The A100's run records on Bigfoot are only
-# read and copied (install).
+# read and copied (install).  backshot1's sweeps (find-rescue, the host
+# sweep) look for G3_MAC alone, g3's onboard port (enp1s0, g3.conf's
+# ONBOARD_MACS): the conf's USB_MACS_NONE=yes leaves out the two shared USB
+# adapters, which may be on the A100 (g3_macs_only, below).
 A100_SERIAL=S7XMNF0Y787118
 A100_NAMES="a100 thinkpad"
+G3_MAC=e0:51:d8:20:b1:d5
 ROWS_ORDER=(lib-debian13 lib-fedora45 lib-void-zbm)
 IMG=backotter-live-linux-dev.20261217.2dd7d12-amd64.img
 IMG_SRC=${BS1_D7_IMG_SRC:-m@cinqcent.local:backotter-work/images/linux}
@@ -192,10 +198,16 @@ need_serial() {
 # --- the conf and the lock ---------------------------------------------------
 load_conf() {
     [[ -s $CONF ]] || refuse "no $CONF: bs1-d7 conf first"
-    local SOURCE_HOST= FORMER_NAMES= INTERNAL_SERIAL= BACKUP_LABEL= BACKUP_FSTYPE= STICK_SERIAL=
+    local SOURCE_HOST= FORMER_NAMES= INTERNAL_SERIAL= BACKUP_LABEL= BACKUP_FSTYPE= STICK_SERIAL= USB_MACS_NONE= ONBOARD_MACS= out
     # shellcheck disable=SC1090
     . "$CONF"
     no_a100 "$CONF" "$SOURCE_HOST" "$INTERNAL_SERIAL" "$FORMER_NAMES"
+    g3_macs_only "$CONF" "$USB_MACS_NONE" "$ONBOARD_MACS"
+    # And as backshot1 itself reads the conf: its sweeps' list, exactly.
+    out=$(env -u BS1_HOST -u BS1_STATE "$BS1" --on "$CONF" macs </dev/null) ||
+        refuse "backshot1 --on $CONF macs failed (a backshot1 without USB_MACS_NONE?)"
+    [[ $out == "MACS=$G3_MAC" ]] ||
+        refuse "backshot1 would sweep \"${out#MACS=}\", not g3's onboard MAC $G3_MAC alone"
     [[ $INTERNAL_SERIAL == "$INTERNAL" ]] || refuse "$CONF's INTERNAL_SERIAL is $INTERNAL_SERIAL, not g3's $INTERNAL"
     [[ $STICK_SERIAL == "$STICK" ]] || refuse "$CONF's STICK_SERIAL is $STICK_SERIAL, not $STICK"
     [[ $BACKUP_FSTYPE == ext4 && $BACKUP_LABEL =~ ^[A-Za-z0-9._-]+$ ]] || refuse "$CONF's drive isn't an ext4 with a plain label"
@@ -211,6 +223,12 @@ no_a100() {
     for n in $A100_NAMES; do
         [[ " $4 " != *" $n "* ]] || refuse "$1's FORMER_NAMES has $n, a name of the A100's: bs1-d7 conf again"
     done
+}
+# g3_macs_only CONF USB_MACS_NONE ONBOARD_MACS: backshot1's sweeps ask the
+# machines at g3's onboard MAC alone, never the shared USB adapters' (above).
+g3_macs_only() {
+    [[ $2 == yes ]] || refuse "$1 doesn't set USB_MACS_NONE=yes: backshot1 would sweep the shared USB adapters too: bs1-d7 conf again"
+    [[ $3 == "$G3_MAC" ]] || refuse "$1's ONBOARD_MACS is \"$3\", not g3's onboard MAC $G3_MAC alone"
 }
 
 lock9() {
@@ -240,10 +258,11 @@ take_lock() {
 }
 
 bs1() {
-    local SOURCE_HOST= INTERNAL_SERIAL= FORMER_NAMES=
+    local SOURCE_HOST= INTERNAL_SERIAL= FORMER_NAMES= USB_MACS_NONE= ONBOARD_MACS=
     # shellcheck disable=SC1090
     . "$CONF" || die "can't read $CONF"
     no_a100 "$CONF" "$SOURCE_HOST" "$INTERNAL_SERIAL" "$FORMER_NAMES"
+    g3_macs_only "$CONF" "$USB_MACS_NONE" "$ONBOARD_MACS"
     # BS1_HOST, BS1_STATE would point backshot1 elsewhere than g3.
     env -u BS1_HOST -u BS1_STATE "$BS1" --on "$CONF" "$@"
 }
@@ -1199,7 +1218,9 @@ conf)
     mkdir -p -m 700 "$BASE"
     grep -q '^FORMER_NAMES=' "$G3_CONF" || die "$G3_CONF has no FORMER_NAMES"
     { echo "# bs1-d7 conf, $(date -u +%Y-%m-%dT%H:%M:%SZ): $G3_CONF as it was"
-      cat "$G3_CONF"; } >"$CONF.tmp" && mv -f "$CONF.tmp" "$CONF"
+      cat "$G3_CONF"
+      echo "# bs1-d7: g3's onboard MAC alone in backshot1's sweeps (\"Don't use A100\")"
+      echo "USB_MACS_NONE=yes"; } >"$CONF.tmp" && mv -f "$CONF.tmp" "$CONF"
     load_conf
     mark_set conf "sha256=$(sha256sum <"$CONF" | cut -d' ' -f1)"
     say "wrote $CONF"

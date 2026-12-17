@@ -83,7 +83,7 @@ def recipe(rec, root=None):
     (not an S1 kind: OG2-11b's)."""
     s = rec["sig"]
     r = RG.record(s, root)
-    if r:
+    if r and not r.get("case"):                    # a property or [bb] case (OG2-5): props.replay_one
         return {"crate": r["crate"], "target": r["target"], "fixture": r["fixture"], "input": r.get("input"),
                 "test": r.get("test")}
     if rec.get("kind") not in RG.S1_KINDS or rec.get("fork"):
@@ -112,6 +112,12 @@ def replay(recs, tree, root=None, runner=None, binp=None):
     if binp is None and any(plans.values()):
         binp, _ = LC.replay_bin(tree, runner)
     for s, p in plans.items():
+        if not p:                                  # OG2-5/11b: property host and [bb] fork SIGs, their cases
+            from . import props
+            r = props.replay_one(next(r for r in recs if r["sig"] == s), tree, runner, root)
+            if r is not None:
+                out[s] = r
+                continue
         if not p:
             from . import s6                       # OG2-10: ub and weak-test SIGs under their tools
             out[s] = s6.replay_one(next(r for r in recs if r["sig"] == s), tree, runner) or \

@@ -105,6 +105,8 @@ S6_HANDLER = ("import sys; sys.path.insert(0, {og2!r}); from og2lib import s6; "
               "sys.exit(s6.handler_main({cls!r}))")
 RM_HANDLER = ("import sys; sys.path.insert(0, {og2!r}); from og2lib import rm; "
               "sys.exit(rm.handler_main({cls!r}))")
+PROP_HANDLER = ("import sys; sys.path.insert(0, {og2!r}); from og2lib import props; "   # OG2-5
+                "sys.exit(props.handler_main())")
 
 
 def handler_argv(job):
@@ -117,6 +119,9 @@ def handler_argv(job):
     if job["cls"] in ("san", "mutants"):               # OG2-10: og2lib/s6.py
         og2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         return [sys.executable, "-c", S6_HANDLER.format(og2=og2, cls=job["cls"])], None
+    if job["cls"] == "prop":                            # OG2-5: og2lib/props.py (bb.*: parity.py)
+        og2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        return [sys.executable, "-c", PROP_HANDLER.format(og2=og2)], None
     return None, f"class {job['cls']} is built in {jobs.built_in(job['cls'])}; og2-host has no handler for it yet"
 
 

@@ -303,6 +303,12 @@ def regress(sig, tree=None, root=None, runner=None, do_check=True, binp=None, ca
                        "checkout (§10)")
     if rec.get("status") in findings.QUIET:
         raise Og2Error(f"{sig} is {rec['status']}: no regression test (counted, not fixed)")
+    from . import props                          # OG2-5/11b: a property host or [bb] SIG's case
+    res = props.regress_one(sig, dict(rec, sig=sig), tree, root)
+    if res is not None:
+        res["t"] = utc_now()
+        write_json(os.path.join(findings.sig_dir(sig, root), "regress.json"), res)
+        return res
     p = plan(sig, rec, root, calls)
     t = p["test"]
     if t and t["where"] == "lib" and not os.path.isfile(os.path.join(tree, t["file"])):
@@ -333,6 +339,8 @@ def test_name(rec):
     """The regress test's name for the HANDOFF ("CRATE: NAME", or the fixture's replay)."""
     if not rec:
         return None
+    if rec.get("case"):                          # OG2-5: a property or [bb] case, og2 replay reruns it
+        return f"case {rec['fixture']} (og2 replay)"
     if rec.get("test"):
         return f"{rec['crate']} {'--test og2_regress' if rec['test']['where'] == 'test' else '--lib'} " \
                f"{rec['test']['name']}"

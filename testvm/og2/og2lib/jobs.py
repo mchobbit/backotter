@@ -45,6 +45,7 @@ CLASSES = {
 }
 BUILT = ("noop", "replay", "minimize")   # the classes og2-host runs today (each step adds its own)
 BUILT = BUILT + ("san", "mutants")   # OG2-10: og2lib/s6.py (san.py, mutants.py)
+BUILT = BUILT + ("prop",)             # OG2-5: og2lib/props.py (prop.*) and parity.py (bb.*)
 GRIND_CLASSES = tuple(c for c in CLASSES if c != "noop")
 MAX_WALL_S = 3600          # §8.4: a job's wall is at most 60 min
 OVERRUN_S = 600            # §11: every job ends itself at its wall + 10 min
@@ -69,8 +70,10 @@ def unit(cls, target, guest=None, tags=(), **params):
 def _catalog():
     c = {}
     c["S1"] = [unit("fuzz", f"holt.{t}") for t in HOLT_TARGETS] + [unit("fuzz", f"rescue.{t}") for t in RESCUE_TARGETS]
-    c["S2"] = ([unit("fuzz", f"prop.{p}") for p in ("P1-json", "P2-bytes", "P4-names", "P5-time")]
-               + [unit("prop", f"prop.{p}") for p in ("P3-quoting", "P6-tables", "P7-mkfs")]
+    # S2 (OG2-5): the property fuzz targets (og2-targets' prop_*, holt's fuzz crate), and og2lib/props.py's
+    # host checks (P2's Python oracles, P3 under dash and bash, P5 against glibc, P6 sfdisk/sgdisk, P7 mkfs).
+    c["S2"] = ([unit("fuzz", f"holt.prop_{p}") for p in ("json", "bytes", "names", "time")]
+               + [unit("prop", f"prop.{p}") for p in ("P2-host", "P3-quoting", "P5-glibc", "P6-tables", "P7-mkfs")]
                + [unit("faultguest", "prop.P7-mdlvm", FAULT_GUEST)])
     c["S2bb"] = [unit("prop", f"bb.{p}.{fs}", tags=("bb", "root")) for p in ("P8", "P9")
                  for fs in ("ext4", "xfs", "btrfs")]

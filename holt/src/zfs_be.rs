@@ -581,13 +581,83 @@ fn hint(be: &BootEnv, ds: &str, legacy: bool, path: &str) -> MountHint {
     }
 }
 
+/// Whether path A is path B or lies below it.
+fn at_or_under(a: &str, b: &str) -> bool {
+    a == b || a.strip_prefix(b).is_some_and(|r| r.starts_with('/'))
+}
+
+/// The inactive BEs of BES that a backup mounts (key loaded, not busy)
+/// whose places under the BE directory nest: one's path is another's, or
+/// lies below it, as `/run/bko-be/tank` (zroot's BE `tank`) and
+/// `/run/bko-be/tank/void` (pool tank's `void`, where two pools have one).
+/// Mounted both, one's files hide under the other's, or lie in the other's
+/// mount point, and a restore puts them in the other's dataset.  Each such
+/// BE's dataset with the first other one's, by BES's order.
+pub(crate) fn nested(bes: &[BootEnv]) -> Vec<(String, String)> {
+    let mounted: Vec<&BootEnv> = bes
+        .iter()
+        .filter(|b| b.inactive() && !b.locked && b.busy.is_none())
+        .collect();
+    mounted
+        .iter()
+        .filter_map(|b| {
+            mounted
+                .iter()
+                .find(|o| {
+                    o.dataset != b.dataset
+                        && (at_or_under(&b.path, &o.path) || at_or_under(&o.path, &b.path))
+                })
+                .map(|o| (b.dataset.clone(), o.dataset.clone()))
+        })
+        .collect()
+}
+
+/// BE's descendants that another of them hides: two at one path (a legacy
+/// one at its name, `var`, and one whose mountpoint is `/var`, or two with
+/// one mountpoint), mounted by path as load and the stick's backup mount
+/// them (stable, by dataset name), the later on top.  Each hidden one's
+/// dataset with the one on top of it.  A backup holds only the top one's
+/// files, and a restore puts them back there.
+pub(crate) fn shadowed(be: &BootEnv) -> Vec<(String, String)> {
+    let mut kids: Vec<(&str, &str)> = be
+        .children
+        .iter()
+        .filter_map(|c| c.path.as_deref().map(|p| (c.dataset.as_str(), p)))
+        .collect();
+    kids.sort_by(|a, b| a.1.cmp(b.1));
+    kids.iter()
+        .enumerate()
+        .filter_map(|(i, (ds, p))| {
+            kids[i + 1..]
+                .iter()
+                .rev()
+                .find(|(_, q)| q == p)
+                .map(|(top, _)| ((*ds).to_string(), (*top).to_string()))
+        })
+        .collect()
+}
+
 /// `storage.backup_sources`' entries for BES's inactive BEs that can be read,
 /// parents first, and a warning for each that can't (its key wasn't
-/// loaded, or on illumos it's mounted elsewhere), and for a `TrueNAS` bootfs
-/// that isn't the booted BE.
+/// loaded, or on illumos it's mounted elsewhere), for a `TrueNAS` bootfs
+/// that isn't the booted BE, and for BEs whose places nest (`nested`; their
+/// sources stay: a stick's backup leaves them out, and load makes them
+/// empty).
 pub(crate) fn backup_sources(bes: &[BootEnv]) -> (Vec<BackupSource>, Vec<String>) {
     let mut out = Vec::new();
     let mut warnings = Vec::new();
+    for (ds, other) in nested(bes) {
+        let path = |d: &str| {
+            bes.iter()
+                .find(|b| b.dataset == d)
+                .map_or_else(String::new, |b| b.path.clone())
+        };
+        warnings.push(format!(
+            "ZFS boot environment {ds}'s place for a backup ({}) and {other}'s ({}) nest: a backup that mounts both can put one's files in the other's, and a restore puts them back so; a backup from the stick leaves both out, and load makes them empty (rename one, and dump again)",
+            path(&ds),
+            path(&other)
+        ));
+    }
     for (bootfs, booted) in bootfs_not_booted(bes) {
         let pool = bootfs.split('/').next().unwrap_or("");
         warnings.push(format!(
@@ -825,6 +895,102 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["zroot/ROOT/void-old"]
         );
+    }
+
+    /// F6's review, BE paths nesting: zroot's BE named `tank` gets
+    /// /run/bko-be/tank, and pool tank's `void-old` (zroot has one too)
+    /// /run/bko-be/tank/void-old, inside it; a child of zroot's tank at
+    /// /void-old is that very place.  Both are `nested` and warned of, their
+    /// sources kept; zroot's void-old and a BE whose name only starts as
+    /// another's (`tank2`) aren't; a locked one takes no place.
+    #[test]
+    fn nested_be_paths() {
+        let t = tools(
+            &[("zroot", "zroot/ROOT/void"), ("tank", "-")],
+            vec![
+                ds("zroot", "none", "off", "no", &[]),
+                ds("zroot/ROOT", "none", "off", "no", &[]),
+                ds("zroot/ROOT/void", "/", "noauto", "yes", &[]),
+                ds("zroot/ROOT/void-old", "/", "noauto", "no", &[]),
+                ds("zroot/ROOT/tank", "/", "noauto", "no", &[]),
+                ds("zroot/ROOT/tank/void-old", "/void-old", "noauto", "no", &[]),
+                ds("zroot/ROOT/tank2", "/", "noauto", "no", &[]),
+                ds("tank", "/tank", "on", "yes", &[]),
+                ds("tank/void-old", "/", "noauto", "no", &[]),
+            ],
+        );
+        let all = list(&t);
+        let paths: Vec<(&str, &str)> = all
+            .iter()
+            .filter(|b| b.inactive())
+            .map(|b| (b.dataset.as_str(), b.path.as_str()))
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                ("tank/void-old", "/run/bko-be/tank/void-old"),
+                ("zroot/ROOT/tank", "/run/bko-be/tank"),
+                ("zroot/ROOT/tank2", "/run/bko-be/tank2"),
+                ("zroot/ROOT/void-old", "/run/bko-be/zroot/void-old"),
+            ]
+        );
+        assert_eq!(
+            all[1].children[0].path.as_deref(),
+            Some("/run/bko-be/tank/void-old")
+        );
+        assert_eq!(
+            nested(&all),
+            vec![
+                ("tank/void-old".to_string(), "zroot/ROOT/tank".to_string()),
+                ("zroot/ROOT/tank".to_string(), "tank/void-old".to_string()),
+            ]
+        );
+        let (src, warns) = backup_sources(&all);
+        assert_eq!(warns.len(), 2, "{warns:?}");
+        assert!(
+            warns[0].contains("tank/void-old's place for a backup (/run/bko-be/tank/void-old) and zroot/ROOT/tank's (/run/bko-be/tank) nest"),
+            "{warns:?}"
+        );
+        assert!(src.iter().any(|b| b.source == "tank/void-old"));
+        // Locked, zroot's tank takes no place: nothing nests.
+        let mut locked = all.clone();
+        locked[1].locked = true;
+        assert!(nested(&locked).is_empty());
+        // The plain case: none.
+        assert!(nested(&list(&tools(
+            &[("zroot", "-")],
+            vec![
+                ds("zroot/ROOT/a", "/", "noauto", "no", &[]),
+                ds("zroot/ROOT/ab", "/", "noauto", "no", &[]),
+            ],
+        )))
+        .is_empty());
+    }
+
+    /// A BE's descendants at one path: a legacy one at its name (`var`) and
+    /// one whose mountpoint is /var; by path, then dataset name, the later
+    /// is mounted on top and the earlier is `shadowed`.  /var/log under it
+    /// isn't.
+    #[test]
+    fn shadowed_children() {
+        let t = tools(
+            &[("zroot", "-")],
+            vec![
+                ds("zroot/ROOT/old", "/", "noauto", "no", &[]),
+                ds("zroot/ROOT/old/var", "legacy", "on", "no", &[]),
+                ds("zroot/ROOT/old/vlog", "/var/log", "noauto", "no", &[]),
+                ds("zroot/ROOT/old/x", "/var", "noauto", "no", &[]),
+            ],
+        );
+        let all = list(&t);
+        assert_eq!(
+            shadowed(&all[0]),
+            vec![(
+                "zroot/ROOT/old/var".to_string(),
+                "zroot/ROOT/old/x".to_string()
+            )]
+        );
+        assert!(nested(&all).is_empty());
     }
 
     /// `TrueNAS`'s rule: boot-pool/ROOT's children, legacy roots; the bootfs

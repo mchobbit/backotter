@@ -773,6 +773,9 @@ impl Opener<'_> {
             );
         }
         let mut made: Vec<crate::sys::TreeBe> = Vec::new();
+        // Two whose places nest (`zfs_be::nested`): mounted both, one's
+        // files would hide under, or be backed up as, the other's.
+        let nested = crate::zfs_be::nested(&bes);
         for be in &bes {
             if be.locked {
                 self.note(format!(
@@ -781,6 +784,16 @@ impl Opener<'_> {
                 ));
                 continue;
             }
+            if let Some((_, other)) = nested.iter().find(|(d, _)| *d == be.dataset) {
+                self.note(format!(
+                    "ZFS boot environment {}: its place under {be_dir} ({}) and boot environment {other}'s nest, so a backup of both would mix their files: not backed up",
+                    be.dataset, be.path
+                ));
+                continue;
+            }
+            // A descendant another one is mounted on top of (one path):
+            // the backup holds the top one's files, as it would have.
+            let shadowed = crate::zfs_be::shadowed(be);
             // Its children by path, parents first, as load mounts them
             // (`find_be_mounts`): one at /var after one at /var/lib would
             // hide it.
@@ -800,6 +813,12 @@ impl Opener<'_> {
                     continue;
                 };
                 let at = format!("{dir}/{rel}");
+                if let Some((_, top)) = shadowed.iter().find(|(d, _)| *d == ds) {
+                    self.note(format!(
+                        "ZFS {ds}: {top} is mounted at its place ({path}) on top of it, so its files can't be reached: not backed up"
+                    ));
+                    continue;
+                }
                 // The state keeps only what it can read back (`tree_bes_of`),
                 // its name, path and place alike.
                 if !crate::source::state::tree_be_kept(&ds, &path, &at) {

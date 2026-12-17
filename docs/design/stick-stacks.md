@@ -1584,6 +1584,39 @@ and test_bs2_slim lacked deepin25 (main fails it too, 536d3aa3).
 - `janitor farm install` (48129d21's rules, with origin/main's): done on
   all six hosts after the Mac's merge (4894ba60).
 
+### 2026-12-17, F6's leftovers (Bigfoot)
+
+- BE paths nesting: `zfs_be::build` places an inactive BE at
+  /run/bko-be/NAME, /run/bko-be/POOL/NAME where two pools share NAME, or
+  /run/bko-be/DATASET where one pool has NAME twice.  Those can nest: a BE
+  named after a pool (zroot's `tank` at /run/bko-be/tank) around pool
+  tank's `void` (/run/bko-be/tank/void, zroot has a `void` too), or one
+  pool's `rpool/ROOT/rpool` (/run/bko-be/rpool) around its
+  `rpool/ROOT/old` and `rpool/BE2/old` (/run/bko-be/rpool/ROOT/old, …); a
+  child's place (zroot's tank's /void) can be the other's very root.  What
+  broke: source open mounted BEs in dataset order, so the inner one went
+  first and the outer hid it (its files left out of the backup, and the
+  outer's own directory of that name backed up under the inner's path,
+  restored into the inner's dataset); with the outer first, its read-only
+  mount has no mount point for the inner, and a missing one refused the
+  whole open.  bko-stick-backup's merge only backs up what the stick's
+  directory shows, so it inherits that; load mounts by path, parents
+  first, and creates the inner's mount point inside the outer's restored
+  dataset (`mkdir -p`; the boot stage's rmdir takes it out again), then
+  restores the backup's files there.  Within one BE, two descendants at
+  one place (a legacy one at its name, `var`, beside one at /var) hide
+  each other on the source as at load.  Built (no restore output changes
+  where nothing nests): `zfs_be::nested` and `zfs_be::shadowed`; source
+  open leaves nesting BEs out, each with a note (they stay in
+  `unmounted`, load makes them empty, as before F6), and doesn't mount a
+  hidden descendant (the backup holds what it held: the top one's
+  files); the dump warns of nesting BEs (sources kept: a running
+  system's backup mounts them parents first).  Proposed, waiting for the
+  user (it changes where such BEs are backed up and restored): place
+  every BE at its whole dataset name when any two places would nest
+  (full names never nest: a BE inside another isn't one), side-session
+  note f6-leftovers-20261217.md, f6-leftover-1.patch.
+
 ### D7 driver (2026-12-17)
 
 **As built** (2026-12-17): `testvm/realworld/backshot1/bs1-d7`, with the
@@ -2098,9 +2131,10 @@ phase2 only).
 - HoltTest2 of the 12 Linux ZFS corpus guests (and every HoltTest cell:
   bko-holt and judge.py changed, so all are re-keyed); the next image
   round's HoltTest2 covers it.
-- Left from F6's review: BE paths nesting (the naming scheme), illumos'
-  min-ashift (pre-existing: plan writes the Linux /sys path), the pool
-  label's hostname (the stick's).
+- Left from F6's review: BE paths nesting (the naming scheme): refused
+  (see "2026-12-17, F6's leftovers"), the naming fix waits for the user;
+  illumos' min-ashift (pre-existing: plan writes the Linux /sys path),
+  the pool label's hostname (the stick's).
 - deepin25: on hold.
 
 ## Steps

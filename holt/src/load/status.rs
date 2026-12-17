@@ -422,6 +422,11 @@ pub(crate) struct Reading<'a> {
     /// target's table is the layout's and every partition the layout gives
     /// an identifier carries it (J14).
     pub openable: bool,
+    /// The stages before close whose unfinished mark is this layout's on
+    /// these targets (`unfinished_here`): this session's assemble or
+    /// format stage began and didn't end.  `next_stage` names the first
+    /// even once close's row reads done.
+    pub unfinished: Vec<Stage>,
 }
 
 pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<'a> {
@@ -929,6 +934,10 @@ pub(crate) fn read_as<'a>(
         &built.made,
     ));
     problems.retain(|p| !p.contains("isn't blank"));
+    let unfinished = [Stage::Assemble, Stage::Format]
+        .into_iter()
+        .filter(|s| unfinished_here(*s, layout, &mapping, sys))
+        .collect();
     Reading {
         rows: out,
         problems,
@@ -938,15 +947,30 @@ pub(crate) fn read_as<'a>(
         built,
         imported,
         openable,
+        unfinished,
     }
 }
 
 /// The stage text mode names after `next:`: before close, the first one
 /// not done; once the tree's closed, close counts as the last one done,
-/// and there's none (None: "nothing; every stage is done").
-fn next_stage(rows: &[(Stage, State, String)]) -> Option<Stage> {
+/// and there's none (None: "nothing; every stage is done"), unless a
+/// stage of UNFINISHED (`Reading::unfinished`) began in this session and
+/// didn't end: then the first of them.  Close reads done once nothing is
+/// open and every filesystem's UUID is on its device, which a format
+/// stage stopped after its last mkfs leaves too (before its subvolumes,
+/// default and quotas): `next` was null and `all_done` true under a
+/// `format partly` row, and bko-rescue's Try again ended Done with
+/// nothing restored (audit Batch 6 re-check, exec-1 J1).  Other rows
+/// under a closed tree say nothing (mount, restore and boot read not
+/// done or unknown with nothing mounted, format and assemble partly or
+/// not done with containers closed), so they don't count.
+fn next_stage(rows: &[(Stage, State, String)], unfinished: &[Stage]) -> Option<Stage> {
     if rows.last().is_some_and(|r| r.1 == State::Done) {
-        return None;
+        return rows
+            .iter()
+            .take_while(|r| r.0 != Stage::Close)
+            .find(|r| unfinished.contains(&r.0) && !matches!(r.1, State::Done | State::Nothing))
+            .map(|r| r.0);
     }
     Some(
         rows.iter()
@@ -994,7 +1018,7 @@ pub fn run(layout: &Layout, opts: &Options, sys: &Sys) -> (u8, String, String) {
             }
         );
     }
-    match next_stage(&rows) {
+    match next_stage(&rows, &r.unfinished) {
         None => out += "next: nothing; every stage is done\n",
         Some(s) => out += &format!("next: {}\n", s.name()),
     }
@@ -1154,7 +1178,7 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     } else {
         Vec::new()
     };
-    let mut next = if ok { next_stage(&r.rows) } else { None };
+    let mut next = if ok { next_stage(&r.rows, &r.unfinished) } else { None };
     if ok && finished && next.is_some() {
         next = Some(Stage::Close);
     }

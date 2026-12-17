@@ -900,7 +900,13 @@ names resolve): `status::rows`, structured.
   finished, so `all_done` is false while a target this session has no
   record of is `resumable` (J14: it holds an earlier restore open could
   take) and there is no boot mark.  `next` stays as the rows give it, and
-  text mode is unchanged (it has no `all_done`).
+  text mode is unchanged (it has no `all_done`).  While this session's
+  assemble or format stage began and didn't end (its `STAGE.unfinished`
+  mark, layload.md), `next` is that stage even when close's row reads
+  done, in text mode too, so `all_done` is false: a format stage stopped
+  after its last mkfs (before its subvolumes, default and quotas) leaves
+  nothing open and every UUID on its device (audit Batch 6 re-check,
+  exec-1 J1, where Try again ended Done with nothing restored).
 - `marks`: what this RAM session recorded: the partition stage's table
   records, the copy's start and complete marks (new, J10) and
   `boot.done`.  All are in RUN_DIR, so a reboot forgets them.

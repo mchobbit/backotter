@@ -7273,6 +7273,293 @@ mod tests {
         }
     }
 
+    /// Audit Batch 6 re-check, exec-3 X4 and X5: the same, on the virtio
+    /// disks the VM has, whose serial is the block device's own
+    /// (/sys/block/vdb/serial; virtio-blk has no device/serial).  Reading
+    /// device/serial alone, the mark named every virtio disk `serial=
+    /// wwid=`, and a disk carrying the layout's table passed the "neither
+    /// a serial nor a WWID" rule: an earlier restore's disk swapped in
+    /// was wiped without --erase, under --json too (origin/main refuses
+    /// it: `erase_required`).  Now:
+    /// - virtio serial NEW1, then OTHER1 on a disk with the layout's table
+    ///   and a filesystem: text mode skips partition as done (as before
+    ///   batch 6), --json refuses it; nothing runs;
+    /// - no serial at all, the same disk swapped in: refused in both
+    ///   modes, since it holds a filesystem (no longer only "carries the
+    ///   layout's table");
+    /// - the controls: virtio serial NEW1 again on the disk as the stop
+    ///   left it, and no serial on the disk as the stop left it (the
+    ///   layout's table and nothing on it), run again without --erase.
+    #[test]
+    fn audit_b6_recheck_exec3_virtio_serial_and_a_used_disk_with_the_layouts_table() {
+        let l = corpus_layout("rocky10-lvm");
+        let last = l
+            .disk("vda")
+            .unwrap()
+            .parts
+            .iter()
+            .max_by_key(|p| p.number)
+            .unwrap()
+            .clone();
+        // An earlier restore's disk: the layout's table, and an ext4 on
+        // its last partition, which the kernel shows as vdb3.
+        let used = |t: &Tree| {
+            t.file("/dev/vdb", written_gpt(&l, "vda"));
+            t.partition(
+                "vdb",
+                &format!("vdb{}", last.number),
+                "253:19",
+                last.number,
+                last.start_lba,
+                last.sectors,
+                &[],
+            );
+            t.file(
+                &format!("/dev/vdb{}", last.number),
+                with_uuid(
+                    crate::probe::ext::sample::image(0, 0, 0, "precious"),
+                    1024 + 104,
+                    "1aae4b59-0000-4000-8000-0000000000aa",
+                ),
+            );
+        };
+        // (serial at the first attempt, serial at the rerun, a used disk
+        // swapped in, whether the rerun runs the stage again, its exit in
+        // text mode and under --json)
+        type Case = (
+            Option<&'static str>,
+            Option<&'static str>,
+            bool,
+            bool,
+            (u8, u8),
+        );
+        let cases: [Case; 4] = [
+            (
+                Some("NEW1"),
+                Some("OTHER1"),
+                true,
+                false,
+                (EXIT_OK, EXIT_PLAN_PROBLEMS),
+            ),
+            (
+                None,
+                None,
+                true,
+                false,
+                (EXIT_PLAN_PROBLEMS, EXIT_PLAN_PROBLEMS),
+            ),
+            (Some("NEW1"), Some("NEW1"), false, true, (EXIT_OK, EXIT_OK)),
+            (None, None, false, true, (EXIT_OK, EXIT_OK)),
+        ];
+        for (i, (first, then, swap, goes_on, exits)) in cases.into_iter().enumerate() {
+            for json in [false, true] {
+                let exit = if json { exits.1 } else { exits.0 };
+                let (t, s) = blank_rescue("load-exec-pmbr-virtio", 33_554_432);
+                if let Some(n) = first {
+                    t.file("/sys/block/vdb/serial", format!("{n}\n"));
+                }
+                let mut a = vec!["--map", "vda=vdb", "--through", "partition", "--commit"];
+                if json {
+                    a.push("--json");
+                }
+                let a = opts_of(&a);
+                let fail = Cell::new(true);
+                let ran = RefCell::new(Vec::new());
+                let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                    ran.borrow_mut().push(c.argv.join(" "));
+                    if c.argv.first().is_some_and(|p| p == "sfdisk") {
+                        t.file("/dev/vdb", written_gpt(&l, "vda"));
+                    }
+                    if c.argv.join(" ").contains("seek=446") {
+                        if fail.get() {
+                            return Err("stopped".to_string());
+                        }
+                        let mut disk = std::fs::read(t.p("/dev/vdb")).unwrap();
+                        disk[446] = 0x80;
+                        t.file("/dev/vdb", disk);
+                    }
+                    Ok(Vec::new())
+                };
+                let (code, out, err) = run_with(&l, &a, &s, &[Stage::Partition], &step);
+                assert_eq!(code, EXIT_FAILED, "{i} {json}: {out}{err}");
+                let mark =
+                    std::fs::read_to_string(t.p(&status::unfinished_marker(Stage::Partition)))
+                        .unwrap();
+                // The mark names the virtio serial.
+                let want = format!("serial={} wwid=", first.unwrap_or(""));
+                assert!(mark.contains(&want), "{i} {json}: {mark}");
+                if swap {
+                    used(&t);
+                }
+                match then {
+                    Some(n) => {
+                        t.file("/sys/block/vdb/serial", format!("{n}\n"));
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(t.p("/sys/block/vdb/serial"));
+                    }
+                }
+                fail.set(false);
+                ran.borrow_mut().clear();
+                let before = std::fs::read(t.p("/dev/vdb")).unwrap();
+                let fs_before = std::fs::read(t.p(&format!("/dev/vdb{}", last.number))).ok();
+                let (code, out, err) = run_with(&l, &a, &s, &[Stage::Partition], &step);
+                assert_eq!(code, exit, "{i} {json}: {out}{err}");
+                if goes_on {
+                    assert_eq!(
+                        std::fs::read(t.p("/dev/vdb")).unwrap()[446],
+                        0x80,
+                        "{i} {json}"
+                    );
+                    continue;
+                }
+                if exit == EXIT_PLAN_PROBLEMS {
+                    assert!(
+                        format!("{out}{err}").contains("--erase /dev/vdb"),
+                        "{i} {json}: {out}{err}"
+                    );
+                } else {
+                    assert!(
+                        heads(&out).contains(&"# ---- partition: done already".to_string()),
+                        "{i}: {out}"
+                    );
+                }
+                assert!(ran.borrow().is_empty(), "{i} {json}: {:?}", ran.borrow());
+                assert_eq!(
+                    std::fs::read(t.p("/dev/vdb")).unwrap(),
+                    before,
+                    "{i} {json}"
+                );
+                assert_eq!(
+                    std::fs::read(t.p(&format!("/dev/vdb{}", last.number))).ok(),
+                    fs_before,
+                    "{i} {json}"
+                );
+            }
+        }
+    }
+
+    /// Audit Batch 6 re-check, exec-1 J1: the format stage stopped just
+    /// before `btrfs subvolume set-default` (its last mkfs done), under
+    /// --json and in text mode.  Nothing is open and every filesystem's
+    /// UUID is on its device, so close's row reads done; status's `next`
+    /// was null and `all_done` true under a `format partly` row (text:
+    /// "next: nothing; every stage is done"), and bko-rescue's Try again
+    /// ended Done with nothing restored.  Now `next` is format in both
+    /// modes and `all_done` false.  Once the stage ended, status is as
+    /// before: next null, all done (close's row done).
+    #[test]
+    fn audit_b6_recheck_exec1_a_stop_in_format_is_next_with_close_done() {
+        let l = corpus_layout("tumbleweed");
+        let table = {
+            let mut s = vec![0u8; 512];
+            s[440..444].copy_from_slice(&0xbc00_0001u32.to_le_bytes());
+            for (slot, boot, kind, start, n) in [
+                (0, 0x80, 0x83, 2048, 2_097_152),
+                (1, 0, 0x82, 2_099_200, 4_194_304),
+                (2, 0, 0x83, 6_293_504, 27_260_928),
+            ] {
+                crate::parttable::build::mbr_entry(&mut s, slot, boot, kind, start, n);
+            }
+            s
+        };
+        let top = super::super::commands::btrfs_top("bc000000-0000-4000-8000-000000000004");
+        for json in [false, true] {
+            let (t, s) = blank_rescue("load-exec-format-next", 33_554_432);
+            let fail = Cell::new(true);
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                let tool = c.argv.first().map(String::as_str);
+                let all = c.argv.join(" ");
+                if tool == Some("sfdisk") {
+                    t.file("/dev/vdb", &table);
+                    for (n, start, size) in [
+                        (1, 2048, 2_097_152),
+                        (2, 2_099_200, 4_194_304),
+                        (3, 6_293_504, 27_260_928),
+                    ] {
+                        let devno = format!("253:{}", 16 + n);
+                        t.partition("vdb", &format!("vdb{n}"), &devno, n, start, size, &[]);
+                    }
+                }
+                mkfs_leaves(&t, &l, c);
+                if tool == Some("mount") && all.contains(&top) {
+                    t.file(
+                        "/proc/self/mountinfo",
+                        format!("40 35 0:45 / {top} rw - btrfs /dev/vdb3 rw,subvolid=5\n"),
+                    );
+                } else if all == format!("umount {top}") {
+                    t.file("/proc/self/mountinfo", "");
+                }
+                if fail.get() && all.starts_with("btrfs subvolume set-default ") {
+                    return Err("stopped".to_string());
+                }
+                Ok(Vec::new())
+            };
+            let mut a = vec!["--map", "vda=vdb", "--through", "format", "--commit"];
+            if json {
+                a.push("--json");
+            }
+            let a = opts_of(&a);
+            let stages = [Stage::Partition, Stage::Assemble, Stage::Format];
+            let (code, out, err) = run_with(&l, &a, &s, &stages, &step);
+            assert_ne!(code, EXIT_OK, "{json}: {out}{err}");
+            assert!(
+                t.p(&status::unfinished_marker(Stage::Format)).exists(),
+                "{json}"
+            );
+            // Status, as bko-rescue's Try again reads it, and as text.
+            let st = || {
+                let (code, text, err) = status::run(&l, &opts_of(&["--map", "vda=vdb"]), &s);
+                assert_eq!(code, EXIT_OK, "{text}{err}");
+                let (code, doc, err) =
+                    status::json_run(&l, &opts_of(&["--map", "vda=vdb", "--json"]), &s);
+                assert_eq!(code, EXIT_OK, "{doc}{err}");
+                (text, crate::json::parse(&doc).unwrap())
+            };
+            let (text, v) = st();
+            let row = |v: &crate::json::Value, name: &str| {
+                v.arr_at(&["stages"])
+                    .iter()
+                    .find(|x| x.get_str("name") == Some(name))
+                    .and_then(|x| x.get_str("state").map(str::to_string))
+            };
+            // The J1 shape: format partly, close done.
+            assert_eq!(
+                row(&v, "format").as_deref(),
+                Some("partly"),
+                "{json}: {text}"
+            );
+            assert_eq!(row(&v, "close").as_deref(), Some("done"), "{json}: {text}");
+            assert!(text.contains("\nnext: format\n"), "{json}: {text}");
+            assert_eq!(v.get_str("next"), Some("format"), "{json}: {text}");
+            assert_eq!(v.get_bool("all_done"), Some(false), "{json}: {text}");
+            // Run again (Try again's --only format, or the same --through):
+            // the stage ends, and status is as it was before this fix.
+            fail.set(false);
+            let mut a2 = vec!["--map", "vda=vdb", "--only", "format", "--commit"];
+            if json {
+                a2.push("--json");
+            }
+            let (code, out, err) = run_with(&l, &opts_of(&a2), &s, &[Stage::Format], &step);
+            assert_eq!(code, EXIT_OK, "{json}: {out}{err}");
+            assert!(
+                !t.p(&status::unfinished_marker(Stage::Format)).exists(),
+                "{json}"
+            );
+            let (text, v) = st();
+            assert_eq!(row(&v, "format").as_deref(), Some("done"), "{json}: {text}");
+            assert!(
+                text.contains("\nnext: nothing; every stage is done\n"),
+                "{json}: {text}"
+            );
+            assert_eq!(
+                v.get("next"),
+                Some(&crate::json::Value::Null),
+                "{json}: {text}"
+            );
+            assert_eq!(v.get_bool("all_done"), Some(true), "{json}: {text}");
+        }
+    }
     // ---- restore fidelity: what a mutation run found no test held ----------
 
     /// `run_cmd_json` on C against SYS, no events.

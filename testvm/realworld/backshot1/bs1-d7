@@ -550,7 +550,8 @@ name_the_row() {
 # verify_out), then PYCHECK: verify's sole FAIL is the files check (n/a and
 # skip are fine), every difference is a .pyc added in a __pycache__ folder
 # under usr/lib/python3* (or such a folder holding one), and each .pyc's
-# .py is in the baseline and unchanged.  Sets PYC_NOTE and lists the files
+# .py (a file or a symlink: the manifests' rows hold both) is in the
+# baseline and unchanged.  Sets PYC_NOTE and lists the files
 # in the run dir (verify-pyc-added.txt); returns 1 otherwise.
 PYC_NOTE=
 pyc_allowance() {
@@ -856,8 +857,9 @@ run_hostname() {
 # copied to $W/verify for fetch: its newest restore (found as bs1-verify
 # finds it: restores/*[0-9], the last) has verify.log and compare.txt;
 # py-before.tsv and py-after.tsv are the rows of the baseline's manifest
-# and of that restore's manifest-after.tsv for the .py files under
-# usr/lib/python3* (the D7 allowance's sources, pyc_allowance).  Reads the
+# and of that restore's manifest-after.tsv for the .py paths under
+# usr/lib/python3*, files and symlinks alike (the D7 allowance's sources,
+# pyc_allowance).  Reads the
 # drive only.
 verify_out() {
     local r=$1/backshot1/runs/$2 a o=$W/verify f
@@ -1402,7 +1404,7 @@ TARCHECK_EOF
 # allowance's test (pyc_allowance, below).  Exit 0 only if verify's one
 # failure is the files check and every difference it found is a .pyc added
 # under usr/lib/python3* (or the __pycache__ folder holding one) whose .py
-# is in the baseline and unchanged; then LIST gets the paths and stdout
+# (a file or a symlink) is in the baseline and unchanged; then LIST gets the paths and stdout
 # PYC_FILES=N.  Each reason it refuses goes to stderr.
 read -r -d '' PYCHECK <<'PYCHECK_EOF' || true
 import re, stat, sys
@@ -1466,10 +1468,19 @@ def rows(p):
 B, A = rows(before), rows(after)
 def same(b, a):
     return b[:6] == a[:6] and (len(b) < 7 or len(a) < 7 or b[6] == a[6])
+# The .py a regular file or a symlink (Debian's sitecustomize.py, to
+# /etc/python3.13/sitecustomize.py; g3, 2026-12-17): either way its row after
+# the boot the baseline's own (for a symlink: its target, mode and owner).
+def source(b):
+    try:
+        m = int(b[0], 8)
+    except (IndexError, ValueError):
+        return False
+    return stat.S_ISREG(m) or stat.S_ISLNK(m)
 for p in pycs:
     py = p[:p.rindex("/__pycache__/")] + "/" + PYC.fullmatch(p).group(1) + ".py"
-    if py not in B or not B[py] or not stat.S_ISREG(int(B[py][0], 8)):
-        why.append(f"{p}: its source {py} isn't a file in the baseline's manifest")
+    if py not in B or not source(B[py]):
+        why.append(f"{p}: its source {py} isn't a file or symlink in the baseline's manifest")
     elif py not in A or not same(B[py], A[py]):
         why.append(f"{p}: its source {py} changed")
 for w in why:

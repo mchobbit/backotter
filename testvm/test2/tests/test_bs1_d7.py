@@ -975,7 +975,45 @@ class PycAllowance(InstallBase):
     def test_py_not_in_the_baseline(self):
         pys = [py_of(p) for p in PYCS]
         self.files(fails=[FILES_FAIL], result="FAIL: 1 checks", before="".join(py_row(p) for p in pys[1:]))
-        self.refused(f"its source {pys[0]} isn't a file in the baseline's manifest")
+        self.refused(f"its source {pys[0]} isn't a file or symlink in the baseline's manifest")
+
+    SITE_PYC = "usr/lib/python3.13/__pycache__/sitecustomize.cpython-313.pyc"
+
+    def site_rows(self, target="/etc/python3.13/sitecustomize.py"):
+        """Debian's sitecustomize.py, a symlink: the manifest's row as the
+        real g3 run of 2026-12-17 had it (its target in the hash column)."""
+        return (f"usr/lib/python3.13/sitecustomize.py\t0o120777\t0\t0\t{len(target)}\t1794841216301946821"
+                f"\t{target}\t-\n")
+
+    def test_py_a_symlink(self):
+        """A .py that's a symlink in the baseline, its row the same after the
+        boot (target, mode, owner): accepted like a file."""
+        pys = "".join(py_row(py_of(p)) for p in PYCS)
+        self.files(fails=[FILES_FAIL], result="FAIL: 1 checks", added=PYCS + [self.SITE_PYC],
+                   before=pys + self.site_rows(), after=pys + self.site_rows())
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("(4 files,", self.mark("installed-lib-debian13"))
+        self.assertIn(self.SITE_PYC, (self.run_dir() / "verify-pyc-added.txt").read_text().splitlines())
+
+    def test_py_symlink_retargeted(self):
+        pys = "".join(py_row(py_of(p)) for p in PYCS)
+        self.files(fails=[FILES_FAIL], result="FAIL: 1 checks", added=PYCS + [self.SITE_PYC],
+                   before=pys + self.site_rows(), after=pys + self.site_rows("/etc/python3.13/sitecustomize.pz"))
+        self.refused("its source usr/lib/python3.13/sitecustomize.py changed")
+
+    def test_py_symlink_became_a_file(self):
+        pys = "".join(py_row(py_of(p)) for p in PYCS)
+        self.files(fails=[FILES_FAIL], result="FAIL: 1 checks", added=PYCS + [self.SITE_PYC],
+                   before=pys + self.site_rows(), after=pys + py_row("usr/lib/python3.13/sitecustomize.py"))
+        self.refused("its source usr/lib/python3.13/sitecustomize.py changed")
+
+    def test_py_neither_file_nor_symlink(self):
+        pys = "".join(py_row(py_of(p)) for p in PYCS)
+        fifo = "usr/lib/python3.13/sitecustomize.py\t0o010644\t0\t0\t0\t1794841216301946821\t-\t-\n"
+        self.files(fails=[FILES_FAIL], result="FAIL: 1 checks", added=PYCS + [self.SITE_PYC],
+                   before=pys + fifo, after=pys + fifo)
+        self.refused("its source usr/lib/python3.13/sitecustomize.py isn't a file or symlink")
 
     def test_verify_stopped(self):
         """verify died half-way (no RESULT): refused."""

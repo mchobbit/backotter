@@ -677,6 +677,26 @@ wait-host's 600 s ran out while the prompts waited for the user; each
 step was rerun (`find-rescue`, `wait-host`) once the user had typed.
 Logs: `~/backotter-work/freebsd-bs1/a100-f10-20261217/`.
 
+**F11 PASS 2026-12-17 (`zfs-bootpool-geli`, family F, on the A100).**
+`freebsd-bootstrap.sh ... zfs-bootpool-geli` made Boot0005,
+BKO-FREEBSD-INSTALL-OK; the user typed once at the install's first boot
+(nda0p4.eli zroot, nda0p3.eli swap; pools bootpool and zroot). adopt
+wrote family F (local.lua, geli-unlock providers='nda0p4' keyfiles
+/boot/encryption.key, loader mark `BS1-LOADER-MARK BS1BSD` on the lane
+drive); the passphrase is in no file under /etc, /boot or /root; a
+second adopt wrote nothing. **Q2 answered yes:** the A100's firmware
+lets loader.lua read the USB lane drive. Three boots: drive present,
+up in 81 s, nothing typed, `bs1.unlock=drive:disk1p1`; drive absent,
+the loader asked once, `bs1.unlock=none`, both providers ACTIVE; drive
+back, nothing typed, `drive:disk1p1`. preflight `UNLOCK=drive`, phase 1
+freebsd-15.1-20261217-161128 OK. `cycle ... 1`, nothing typed (the
+stick's loader does not prompt: zroot is not GELIBOOT): **PASS in
+6 min**, 52,000 files compared, 0 unexpected (missing 2, added 3,
+changed 31), BootCurrent 0005, BootOrder as before the cycle, restored
+system unlocked from the drive (`drive:disk1p1`), both providers
+ACTIVE, both pools ONLINE. Logs:
+`~/backotter-work/freebsd-bs1/a100-f11-20261217/`.
+
 **F4 done 2026-11-27 (b7e5db3).** `other::freebsd::report_only` still
 reads the disks it leaves out (to tell which mounts are theirs), then
 drops their entries, GEOM labels, mounts, fstab entries and swaps, every

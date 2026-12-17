@@ -7,6 +7,9 @@
         Live: the lock (OG2_ROOT/.lock-dispatch.json), the leak guard, og2-wt made and pushed
         (--no-sync: as it is; --worktree: the working tree, not HEAD), --after-net, then the loop
         until the window ends and its jobs are done; TERM stops it (stop files on every host)
+        Budgets (§8.5): --budgets (else the plan's), --sources, then rebalanced from the launch's
+        earlier cycles (runs PREFIX-cM, M < CYCLE: new SIGs per item; og2lib/rebal.py), the budgets
+        recorded in OG2_ROOT/runs/RUN/budgets.json for the next cycle; --no-rebalance: as given
   og2 status [RUN]                  the dispatcher's lock and a run's jobs (--probe: ask the hosts)
   og2 stop [--run RUN --hosts H,H]  TERM to the dispatcher proven by its lock; with --run and
                                     --hosts, the stop files on those hosts instead
@@ -80,6 +83,7 @@ from og2lib import (Og2Error, budgets as B, bundle as BU, collect as C, dedup as
                     regress as RG, remote as R, rm as RM, short_host, wt as WT)
 from og2lib import checkweak as CW, mutants as MU, s6 as S6  # noqa: E402  (OG2-10)
 from og2lib import fuzz as FZ  # noqa: E402  (S1's fuzz class)
+from og2lib import rebal as RB  # noqa: E402  (§8.5's per-cycle rebalance)
 
 LATER = {}
 
@@ -120,12 +124,14 @@ def net_fn_of(mode, hosts, window_s, start):
     raise Og2Error(f"--net {mode!r}: live, idle, live-then-idle or both")
 
 
-def dry(a, table, hosts, shares, run):
+def dry(a, table, hosts, shares, run, rebal=None):
     start = parse_utc(a.start) if a.start else time.time()
     window_s = parse_duration(a.wall)
     cut = parse_utc(a.cutoff) if a.cutoff else None
     modes = ("live", "idle") if a.net == "both" else (a.net,)
     out = {"run": run, "cycle": a.cycle, "hosts": hosts, "window_s": int(window_s), "states": {}}
+    if rebal is not None:
+        out["rebalance"] = {k: rebal[k] for k in ("enabled", "runs", "from", "moves", "budgets")}
     for m in modes:
         sim = DP.simulate(table, hosts, shares, run, a.cycle, start, window_s, net_fn_of(m, hosts, window_s, start),
                           cutoff=cut, work=FZ.chain(FZ.WorkHook(shares), None))
@@ -142,6 +148,8 @@ def dry(a, table, hosts, shares, run):
         return 0
     say(f"og2 dispatch {a.cycle} --dry: run {run}, window {window_s / 3600:g} h, hosts {','.join(hosts)}"
         " (no host asked)")
+    for line in RB.say_lines(rebal or {"enabled": True}):
+        say(line)
     for m, st in out["states"].items():
         say(f"\n== net {m} ({'narrow' if m == 'live' else 'wide'} lanes at the start) ==")
         say("lanes: " + "  ".join(f"{h} {s}/{d:g}/{mm:g}" for h, (s, d, mm) in st["lanes"].items())
@@ -172,8 +180,12 @@ def cmd_dispatch(a):
         keep = {s.strip() for s in a.sources.split(",")}
         shares = {k: v for k, v in shares.items() if k in keep or B.source_of(k) in keep}
     run = a.run or (f"og2-dry-c{a.cycle}" if a.dry else f"og2-{time.strftime('%Y%m%d')}-c{a.cycle}")
+    rebal = RB.plan(run, shares, enabled=not a.no_rebalance)      # §8.5: from the earlier cycles' new SIGs
+    shares = rebal["budgets"]
     if a.dry:
-        return dry(a, table, hosts, shares, run)
+        return dry(a, table, hosts, shares, run, rebal)
+    for line in RB.say_lines(rebal):
+        say(line)
     WT.refuse_leaks()
     tools = tools_arg(a.tools)
     for k, v in sorted(tools.items()):
@@ -188,6 +200,7 @@ def cmd_dispatch(a):
     lock = DP.DispatchLock()
     lock.acquire(run, a.cycle)
     try:
+        RB.record(run, rebal)                 # the next cycle starts from these budgets
         rem = R.Remote()
         staged = []
         if not a.no_sync:
@@ -688,6 +701,8 @@ def parser():
         p.add_argument("--round-bin", help="the round's bin dir (default: the .../round<R>/bin the tools are in)")
         p.add_argument("--no-sync", action="store_true")
         p.add_argument("--worktree", action="store_true")
+        p.add_argument("--no-rebalance", action="store_true",
+                       help="the budgets as given: no §8.5 rebalance from the earlier cycles' new SIGs")
         if dry:
             p.add_argument("--dry", action="store_true")
             p.add_argument("--net", default="both")

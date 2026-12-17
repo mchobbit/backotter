@@ -107,6 +107,8 @@ RM_HANDLER = ("import sys; sys.path.insert(0, {og2!r}); from og2lib import rm; "
               "sys.exit(rm.handler_main({cls!r}))")
 PROP_HANDLER = ("import sys; sys.path.insert(0, {og2!r}); from og2lib import props; "   # OG2-5
                 "sys.exit(props.handler_main())")
+FUZZ_HANDLER = ("import sys; sys.path.insert(0, {og2!r}); from og2lib import fuzz; "   # S1: og2lib/fuzz.py
+                "sys.exit(fuzz.handler_main())")
 
 
 def handler_argv(job):
@@ -122,6 +124,9 @@ def handler_argv(job):
     if job["cls"] == "prop":                            # OG2-5: og2lib/props.py (bb.*: parity.py)
         og2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         return [sys.executable, "-c", PROP_HANDLER.format(og2=og2)], None
+    if job["cls"] == "fuzz":                            # S1 (OG2-4's og2-fuzz): og2lib/fuzz.py
+        og2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        return [sys.executable, "-c", FUZZ_HANDLER.format(og2=og2)], None
     return None, f"class {job['cls']} is built in {jobs.built_in(job['cls'])}; og2-host has no handler for it yet"
 
 

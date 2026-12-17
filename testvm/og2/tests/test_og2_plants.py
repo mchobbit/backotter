@@ -526,8 +526,8 @@ class Prove(PlantCase):
             append_jsonl(PL.proofs_path(), [{"run": "prove-c1", "plant": "a", "canary": True},
                                             {"run": "prove-c1", "plant": "b", "canary": True}])
             self.assertEqual(PL.canary(self.pdir), ["c", "a"])
-        with self.assertRaises(Og2Error):
-            PL.canary(self.pdir)                                           # fuzz not built yet: none
+        with mock.patch.object(J, "BUILT", ("noop",)), self.assertRaises(Og2Error):
+            PL.canary(self.pdir)                                           # fuzz not built: none
 
     def test_remote_prove_with_a_fake_host(self):
         rem = og2test.FakeRemote()

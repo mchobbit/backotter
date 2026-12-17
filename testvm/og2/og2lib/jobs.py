@@ -46,6 +46,7 @@ CLASSES = {
 BUILT = ("noop", "replay", "minimize")   # the classes og2-host runs today (each step adds its own)
 BUILT = BUILT + ("san", "mutants")   # OG2-10: og2lib/s6.py (san.py, mutants.py)
 BUILT = BUILT + ("prop",)             # OG2-5: og2lib/props.py (prop.*) and parity.py (bb.*)
+BUILT = BUILT + ("fuzz",)             # milestone 0 (OG2-4's og2-fuzz): og2lib/fuzz.py
 GRIND_CLASSES = tuple(c for c in CLASSES if c != "noop")
 MAX_WALL_S = 3600          # §8.4: a job's wall is at most 60 min
 OVERRUN_S = 600            # §11: every job ends itself at its wall + 10 min

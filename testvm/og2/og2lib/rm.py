@@ -448,7 +448,8 @@ def host_minimize(tree, keep, ram, sigs, wall_s, runner=None, base=None, binp=No
         inp = os.path.join(work, "input")
         shutil.copyfile(src, inp)
         cap = int(min(TMIN_CAP_S, left - 60))
-        rc, out = runner.cmd([fuzz, "tmin", meta["target"], inp, str(cap)], timeout=cap + 120)
+        from . import fuzz as FZ                        # the fuzz jobs' nightly, warm dir, vendored crates
+        rc, out = runner.cmd([fuzz, "tmin", meta["target"], inp, str(cap)], env=FZ.fuzz_env(tree), timeout=cap + 120)
         cand = inp + ".min"
 
         def replays(path):

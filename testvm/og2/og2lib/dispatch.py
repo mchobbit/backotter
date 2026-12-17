@@ -117,11 +117,12 @@ class Planner:
         self.used[job["item"]] = max(0.0, self.used.get(job["item"], 0.0) - sh)
 
 
-def simulate(table, hosts, shares, run, cycle, start, window_s, net_fn, cutoff=None, classes=None):
+def simulate(table, hosts, shares, run, cycle, start, window_s, net_fn, cutoff=None, classes=None, work=None):
     """A window on paper: {"starts": [job...], "items": {item: {budget, used, jobs}}, "first_fill":
-    {host: [jobs]}, "slot_hours": farm total}.  NET_FN(t) -> {host: live}."""
+    {host: [jobs]}, "slot_hours": farm total}.  NET_FN(t) -> {host: live}.  WORK: a side-effect-free
+    Planner `work` hook (fuzz.WorkHook's per-target floor and rising), or None."""
     cutoff = cutoff if cutoff is not None else start + window_s + B.CUTOFF_MARGIN_S
-    p = Planner(table, hosts, shares, run, cycle, cutoff, start + window_s, classes=classes)
+    p = Planner(table, hosts, shares, run, cycle, cutoff, start + window_s, classes=classes, work=work)
     live = {h: [] for h in hosts}
     starts, first, t = [], None, start
     while t < start + window_s:
@@ -195,8 +196,9 @@ def start_line(job):
 
 class Dispatcher:
     def __init__(self, planner, remote, hosts, run, mac_root, root=None, poll=POLL_S, clock=time.time,
-                 sleep=time.sleep, say=print, alive=None):
+                 sleep=time.sleep, say=print, alive=None, before_start=None):
         self.p, self.remote, self.hosts, self.run = planner, remote, list(hosts), run
+        self.before_start = before_start   # (job) before its start line: fuzz.before_start's corpus refresh
         self.mac_root, self.root = mac_root, root or og2_root()
         self.poll, self.clock, self.sleep, self.say = poll, clock, sleep, say
         self.alive = alive
@@ -294,6 +296,8 @@ class Dispatcher:
                             self.say(f"og2: {j['job']} refused, not started: {'; '.join(refused[:3])}")
                             self.p.refund(j)
                             continue
+                        if self.before_start:
+                            self.before_start(j)
                         keep, line = start_line(j)
                         rc, _, err = self.remote.start(j["host"], line, keep + "/launcher.log")
                         if rc:

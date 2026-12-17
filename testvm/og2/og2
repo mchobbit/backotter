@@ -54,6 +54,9 @@
   og2 mutants-slices [--tree T] [--count] [--json]   S6's cargo-mutants slices (og2lib/mutants.py):
         file, test filter, lines, the counts and shards the jobs learnt (OG2_ROOT/s6/state.json);
         --count lists each slice's mutants here (cargo-mutants on 1.94.1: a build host)
+  og2 fuzz-table [--json]           S1's per-target index (og2lib/fuzz.py, OG2_ROOT/fuzz/index.json): jobs,
+        windows, slot-hours, the cov end point, still rising, new SIGs, findings, known hits, corpus
+        (§17.1's data table); `og2 collect` folds each fuzz job in and streams new corpus units to the master
 Every word that reads or writes the findings store takes --prove RUN: a plant's, in that prove
 store (§10).
 
@@ -76,6 +79,7 @@ from og2lib import (Og2Error, budgets as B, bundle as BU, collect as C, dedup as
                     og2_root, parse_duration, parse_utc, pid_alive, plants as PL, read_json, read_jsonl,
                     regress as RG, remote as R, rm as RM, short_host, wt as WT)
 from og2lib import checkweak as CW, mutants as MU, s6 as S6  # noqa: E402  (OG2-10)
+from og2lib import fuzz as FZ  # noqa: E402  (S1's fuzz class)
 
 LATER = {}
 
@@ -124,7 +128,7 @@ def dry(a, table, hosts, shares, run):
     out = {"run": run, "cycle": a.cycle, "hosts": hosts, "window_s": int(window_s), "states": {}}
     for m in modes:
         sim = DP.simulate(table, hosts, shares, run, a.cycle, start, window_s, net_fn_of(m, hosts, window_s, start),
-                          cutoff=cut)
+                          cutoff=cut, work=FZ.chain(FZ.WorkHook(shares), None))
         live0 = net_fn_of(m, hosts, window_s, start)(start)
         out["states"][m] = {
             "lanes": {h: list(table.lane(h, live0[h])) for h in hosts},
@@ -209,9 +213,10 @@ def cmd_dispatch(a):
 
         p = DP.Planner(table, hosts, shares, run, a.cycle, cut, now + window_s, classes=classes,
                        tools=tools, prefer=prefer, round_bin=a.round_bin,
-                       work=S6.chain(RM.WorkHook(staged),
-                                     S6.WorkHook(WT_DIR() if os.path.isdir(WT_DIR()) else WT.REPO)))
-        return DP.Dispatcher(p, rem, hosts, run, mac_root()).run_loop()
+                       work=FZ.chain(FZ.WorkHook(shares),
+                                     S6.chain(RM.WorkHook(staged),
+                                              S6.WorkHook(WT_DIR() if os.path.isdir(WT_DIR()) else WT.REPO))))
+        return DP.Dispatcher(p, rem, hosts, run, mac_root(), before_start=FZ.before_start(rem, say=say)).run_loop()
     finally:
         lock.release()
 
@@ -286,12 +291,20 @@ def cmd_stop(a):
 def cmd_collect(a):
     st = read_json(os.path.join(og2_root(), "runs", a.run, "dispatch.json")) or {}
     hosts = hosts_arg(a.hosts, st.get("hosts") or L.GRIND_HOSTS)
+    rem = None
     if not a.no_pull:
-        for h, (rc, err) in C.pull(R.Remote(), a.run, hosts).items():
+        rem = R.Remote()
+        for h, (rc, err) in C.pull(rem, a.run, hosts).items():
             if rc:
                 say(f"og2: {h}: collect: rsync exit {rc}: {err}")
     found, results = C.index(a.run)
     say(f"og2: collected {len(results)} job result(s), {len(found)} raw finding(s) for {a.run}")
+    fz = FZ.absorb(a.run)
+    mb = FZ.merge_back(rem, say=say) if rem is not None else {}
+    if fz["jobs"] or mb:
+        say(f"og2: S1: {fz['jobs']} fuzz job(s) indexed ({' '.join(fz['targets'])}); new corpus units "
+            + (" ".join(f"{t} {n}" for t, n in sorted(fz["new_inputs"].items())) or "none")
+            + (f"; streamed to the master: {' '.join(sorted(mb))}" if mb else ""))
     s6 = S6.absorb(a.run)
     if any(s6.values()):
         say(f"og2: S6: san {' '.join(s6['san']) or '-'}; mutant shards {len(s6['shards'])}, slices complete "
@@ -608,6 +621,12 @@ def cmd_mutants_slices(a):
     return 0
 
 
+def cmd_fuzz_table(a):
+    rows = FZ.table()
+    print(FZ.dumps(rows) if a.json else FZ.format_table(rows))
+    return 0
+
+
 def cmd_preflight(a):
     import importlib.machinery
     import importlib.util
@@ -782,6 +801,9 @@ def parser():
     p.add_argument("--count", action="store_true", help="count each slice's mutants (cargo mutants --list)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_mutants_slices)
+    p = sp.add_parser("fuzz-table")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_fuzz_table)
     p = sp.add_parser("preflight")
     p.add_argument("rest", nargs=argparse.REMAINDER)
     p.set_defaults(fn=cmd_preflight)

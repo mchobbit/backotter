@@ -43,7 +43,36 @@ FAKE_SSH = r'''#!/usr/bin/env python3
 import base64, os, re, shlex, sys
 T = os.environ["FAKE_T"]
 args = sys.argv[1:]
+# The masters (rx's ControlMaster, -N) and their control commands (-O), in
+# muxlog; sockets: plain files.  master-fails: N, so many masters end 255
+# (the stick's PerSourcePenalties) before one comes up.
+sock = next((a.split("=", 1)[1] for i, a in enumerate(args) if a.startswith("ControlPath=") and args[i - 1] == "-o"), None)
+if "-O" in args or "-N" in args:
+    mux = open(os.path.join(T, "muxlog"), "a")
+    if "-O" in args:
+        op = args[args.index("-O") + 1]
+        mux.write("%s %s %s\n" % (op, args[-1], sock))
+        if op == "check":
+            sys.exit(0 if os.path.exists(sock) else 255)
+        if os.path.exists(sock):
+            os.remove(sock)
+        sys.exit(0)
+    assert "ControlMaster=yes" in args and "-f" in args and sock, args
+    assert os.stat(os.path.dirname(sock)).st_mode & 0o777 == 0o700, "the sockets' dir is private"
+    assert "StrictHostKeyChecking=yes" in args and "HostKeyAlias=bs1-thinkpad" in args, args
+    left = os.path.join(T, "master-fails")
+    n = int(open(left).read()) if os.path.exists(left) else 0
+    if n > 0:
+        open(left, "w").write(str(n - 1))
+        mux.write("master-refused %s\n" % args[-1])
+        sys.stderr.write("kex_exchange_identification: read: Connection reset by peer\n")
+        sys.exit(255)
+    mux.write("master %s\n" % args[-1])
+    open(sock, "w").write("master\n")
+    sys.exit(0)
 cmd, target = args[-1], args[-2]
+if sock is not None and not os.path.exists(sock):
+    open(os.path.join(T, "muxlog"), "a").write("no-master %s\n" % target)
 words = shlex.split(cmd)
 log = open(os.path.join(T, "log"), "a")
 if "bs1-d7" not in words:
@@ -93,7 +122,11 @@ fi
 echo "bs1 $*" >>"$FAKE_T/log"
 rc() { [ -s "$FAKE_T/rc-$1" ] && exit "$(cat "$FAKE_T/rc-$1")"; return 0; }
 case $1 in
-where) [ ! -e "$FAKE_T/where-fails" ] || exit 1; cat "$FAKE_T/where" 2>/dev/null || echo WHERE=none ;;
+where) [ ! -e "$FAKE_T/where-fails" ] || exit 1
+    # where-none: N, so many wheres answer none first (refused for a while).
+    n=$(cat "$FAKE_T/where-none" 2>/dev/null || echo 0)
+    if [ "$n" -gt 0 ]; then echo $((n - 1)) >"$FAKE_T/where-none"; echo WHERE=none; exit 0; fi
+    cat "$FAKE_T/where" 2>/dev/null || echo WHERE=none ;;
 to-stick) rc to-stick; printf 'WHERE=rescue\nRESCUE=10.9.8.7\n' >"$FAKE_T/where" ;;
 reboot) rc reboot; [ ! -e "$FAKE_T/after-reboot" ] || cp "$FAKE_T/after-reboot" "$FAKE_T/where"
     [ ! -e "$FAKE_T/where-fails-after-reboot" ] || touch "$FAKE_T/where-fails" ;;
@@ -1442,7 +1475,7 @@ class DriveToBackup(Base):
         self.assertIn("p4=drive", self.mark("p4"))
 
 
-class DriveMake(Base):
+class DriveMakeBase(Base):
     def setUp(self):
         super().setUp()
         self.conf()
@@ -1463,6 +1496,8 @@ class DriveMake(Base):
         self.resp("drive_sums", sums)
         self.where(RESCUE)
 
+
+class DriveMake(DriveMakeBase):
     def test_from_none(self):
         self.marks(flashed="img=x", p4="p4=none")
         r = self.d7("drive-make", "--erase-serial", STICK)
@@ -1493,6 +1528,158 @@ class DriveMake(Base):
         r = self.d7("drive-make", "--erase-serial", STICK)
         self.assertEqual(r.returncode, 3, r.stderr)
         self.assertIn("no state of partition 4", r.stderr)
+
+
+class Refusals(DriveMakeBase):
+    """The stick's sshd refuses this controller for a while after a burst of
+    connections (PerSourcePenalties; g3, 2026-12-17: install lib-fedora45
+    stopped twice so): ssh's 255 before anything ran, and backshot1 where's
+    none, asked again, 20 s apart (0 here), up to 3 times; an action is
+    never sent twice.  drive-make is the step: locate, then rx's."""
+
+    def setUp(self):
+        super().setUp()
+        self.marks(flashed="img=x", p4="p4=none")
+
+    def run_it(self):
+        return self.d7("drive-make", "--erase-serial", STICK)
+
+    def mux(self):
+        p = self.t / "muxlog"
+        return p.read_text().splitlines() if p.exists() else []
+
+    def count(self, action):
+        p = self.t / f"count-{action}"
+        return int(p.read_text()) if p.exists() else 0
+
+    def master_refused(self, n):
+        (self.t / "master-fails").write_text(str(n))
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+        for i in range(1, n + 1):
+            self.assertIn(f"backotter@10.9.8.7 doesn't answer, or refuses this controller for a while "
+                          f"(ssh exit 255): again in 0 s ({i} of 3)", r.stderr)
+        self.assertNotIn(f"({n + 1} of 3)", r.stderr)
+        self.assertEqual(r.stderr.count("kex_exchange_identification"), n, "each refusal's own words logged")
+        masters = [l for l in self.mux() if l.startswith("master")]
+        self.assertEqual(masters, ["master-refused backotter@10.9.8.7"] * n + ["master backotter@10.9.8.7"])
+        self.assertEqual(self.count("drive_make"), 1, "the wiping action sent once")
+        self.assertIn("p4=drive", self.mark("p4"))
+
+    def test_master_refused_once(self):
+        self.master_refused(1)
+
+    def test_master_refused_twice(self):
+        self.master_refused(2)
+
+    def test_master_refused_thrice(self):
+        self.master_refused(3)
+
+    def test_master_refused_four_times(self):
+        """Refused four times: g3 doesn't answer, and nothing was sent."""
+        (self.t / "master-fails").write_text("4")
+        r = self.run_it()
+        self.assertEqual(r.returncode, 1, r.stderr[-3000:])
+        self.assertIn("backotter@10.9.8.7 doesn't answer over SSH (exit 255, 4 tries)", r.stderr)
+        self.assertIn("partition 4 wasn't made", r.stderr)
+        self.assertEqual([l for l in self.log() if l.startswith("ssh")], [], "no action sent")
+        self.assertEqual(len([l for l in self.mux() if l.startswith("master-refused")]), 4)
+        self.assertIn("p4=making", self.mark("p4"))
+
+    def where_none(self, n):
+        (self.t / "where-none").write_text(str(n))
+        r = self.run_it()
+        return r, [l for l in self.log() if l == "bs1 where"]
+
+    def test_where_none_once_twice_thrice(self):
+        for n in (1, 2, 3):
+            with self.subTest(n=n):
+                self.marks(flashed="img=x", p4="p4=none")
+                (self.t / "log").unlink(missing_ok=True)
+                r, wheres = self.where_none(n)
+                self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+                self.assertEqual(len(wheres), n + 1)
+                for i in range(1, n + 1):
+                    self.assertIn(f"backshot1 where: none): again in 0 s ({i} of 3)", r.stderr)
+                self.assertNotIn("g3 doesn't answer: nothing done", r.stderr)
+
+    def test_where_none_four_times(self):
+        r, wheres = self.where_none(4)
+        self.assertEqual(r.returncode, 3, r.stderr[-3000:])
+        self.assertIn("g3 doesn't answer: nothing done", r.stderr)
+        self.assertEqual(len(wheres), 4)
+        self.assertEqual([l for l in self.log() if l.startswith("ssh")], [])
+
+    def test_action_ending_255_not_sent_again(self):
+        """255 once the master is up: the action may have run; not again."""
+        self.resp("drive_make", "", rc=255)
+        r = self.run_it()
+        self.assertEqual(r.returncode, 1, r.stderr[-3000:])
+        self.assertIn("ended 255 in drive_make", r.stderr)
+        self.assertIn("not sent again", r.stderr)
+        self.assertEqual(self.count("drive_make"), 1)
+        self.assertNotIn("again in", r.stderr)
+
+    def test_read_ending_255_not_sent_again(self):
+        self.resp("drive_meta", "", rc=255)
+        r = self.run_it()
+        self.assertEqual(r.returncode, 1, r.stderr[-3000:])
+        self.assertEqual(self.count("drive_meta"), 1)
+
+    def test_remote_failure_not_retried(self):
+        """A non-255 exit ran on g3 and failed: once, no retry."""
+        self.resp("drive_make", "", rc=1)
+        r = self.run_it()
+        self.assertEqual(r.returncode, 1, r.stderr[-3000:])
+        self.assertEqual(self.count("drive_make"), 1)
+        self.assertNotIn("again in", r.stderr)
+
+    def test_one_master_reused_and_closed(self):
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+        mux = self.mux()
+        self.assertEqual([l for l in mux if l.startswith("master")], ["master backotter@10.9.8.7"],
+                         "every action of the step over one connection")
+        self.assertFalse([l for l in mux if l.startswith("no-master")], mux)
+        sock = str(self.base / "cm" / "backotter@10.9.8.7")
+        self.assertIn(f"check backotter@10.9.8.7 {sock}", mux, "a live master checked, then reused")
+        self.assertIn(f"exit backotter@10.9.8.7 {sock}", mux)
+        self.assertFalse((self.base / "cm").exists(), "the sockets' dir goes on exit")
+        acts = [l.split()[3] for l in self.log() if l.startswith("ssh")]
+        self.assertGreater(len(acts), 3)
+
+    def test_stale_socket_replaced(self):
+        """A socket left by an earlier run whose master is gone: removed,
+        a master opened anew."""
+        cm = self.base / "cm"
+        cm.mkdir(parents=True, mode=0o700)
+        (cm / "backotter@10.9.8.7").write_text("stale\n")
+        (cm / "backotter@10.9.8.7.err").write_text("old\n")
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+        self.assertNotIn("old", r.stderr)
+        self.assertEqual(len([l for l in self.mux() if l.startswith("master ")]), 1)
+        self.assertFalse(cm.exists())
+
+
+class RefusalsInstall(InstallBase):
+    """install: a master per address (the stick, then the restored system),
+    closed at each locate (g3 rebooted under it) and on exit."""
+
+    def test_masters_closed_at_each_locate(self):
+        (self.t / "after-reboot").write_text(HOST)
+        (self.t / "master-fails").write_text("2")
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+        mux = (self.t / "muxlog").read_text().splitlines()
+        self.assertFalse([l for l in mux if l.startswith("no-master")], mux)
+        masters = [l for l in mux if l.startswith("master ")]
+        self.assertIn("master backotter@10.9.8.7", masters)
+        self.assertIn("master root@g3.local", masters)
+        self.assertLess(mux.index("master backotter@10.9.8.7"),
+                        next(i for i, l in enumerate(mux) if l.startswith("exit backotter@10.9.8.7")))
+        self.assertFalse((self.base / "cm").exists())
+        self.assertEqual(self.key_files_left(), [])
 
 
 class Roundtrip(Base):

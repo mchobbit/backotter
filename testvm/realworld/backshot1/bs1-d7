@@ -129,7 +129,8 @@
 # 6 a D7 check failed (writes, the manifests, the snapshots).
 #
 # Environment (the tests' fakes): BS1_D7_DIR (BASE, ~/backotter-work/bs1-d7),
-# BS1_D7_BACKSHOT1, BS1_D7_SSH, BS1_D7_SLEEP, BS1_D7_IMG_SRC, BS1_KEYS,
+# BS1_D7_BACKSHOT1, BS1_D7_SSH, BS1_D7_SLEEP (job polls, and the wait before
+# asking a refusing stick again: "SSH to g3" below), BS1_D7_IMG_SRC, BS1_KEYS,
 # BS1_RUNS_DIR, BS1_LOCK_DIR; on the remote side only (the tests run the
 # library here): BS1_D7_RPATH, BS1_D7_W, BS1_D7_SYS, BS1_D7_TMP, BS1_D7_LIB.
 
@@ -307,17 +308,89 @@ bs1() {
     env -u BS1_HOST -u BS1_STATE "$BS1" --on "$CONF" "$@"
 }
 
+# --- SSH to g3: refusals asked again, one connection per address --------------
+# The stick's sshd (OpenSSH's PerSourcePenalties) refuses a source for a
+# while after a burst of short connections: backshot1's (its probes as root,
+# which the stick refuses: find_host, is_this_host, host_sweep) and these.
+# ssh then ends 255 ("kex_exchange_identification: read: Connection reset by
+# peer", connection refused or timed out) before anything runs there; and
+# backshot1 where, whose every probe that ended so, says WHERE=none (g3,
+# 2026-12-17: install lib-fedora45 stopped twice, "g3 isn't on the stick"
+# and "g3 doesn't answer", g3 on its stick and answering a minute later).
+# As backshot1's machine_check: asked again in SLEEP (20) s, up to 3 times,
+# each logged; only then "doesn't answer" (locate: WHERE=none; mux_open).
+#
+# What is asked again is never an action: rx opens a master connection
+# (ControlMaster, ssh -N: no command at all) per user@address, asked again
+# while it ends 255, and sends the action once over it; rx's after it reuse
+# it (fewer connections, fewer refusals).  An ssh that ends 255 once the
+# master is up lost the connection while the action may have run (in
+# theory also: the master went away between its check and the action, and
+# ssh's own connection was refused before anything ran; the two can't be
+# told apart here), so it isn't sent again: rx returns 255, the step stops
+# as before.  So no wiping action (wipe, drive_make, flash, key_lend,
+# key_scrub, key_drop, to_backup, drive_untar, bg's jobs) is ever sent
+# twice, and none had to become idempotent.  The masters go at each locate
+# (g3 may have rebooted under one) and on exit (mux_close); their sockets
+# in BASE/cm (700), named user@address; fd 9 (the lock) closed in them, so
+# one left behind never holds g3's lock, and ControlPersist ends it.
+MUX=$BASE/cm MUX_PERSIST=900
+mux_close() {
+    local s
+    [[ -d $MUX ]] || return 0
+    for s in "$MUX"/*; do
+        [[ -e $s && $s != *.err ]] || continue
+        "${SSH[@]}" -o ControlPath="$s" -O exit "${s##*/}" </dev/null >/dev/null 2>&1 9>&- || true
+        rm -f "$s"
+    done
+    rm -f "$MUX"/*.err
+    rmdir "$MUX" 2>/dev/null || true
+    return 0
+}
+# mux_open TARGET: a master connection to TARGET is up, or ssh's exit.
+mux_open() {
+    local target=$1 sock=$MUX/$1 tries=0 rc
+    # ssh adds 17 bytes while it binds; sun_path holds 104 (macOS) to 108.
+    [[ ${#sock} -le 86 ]] || die "$sock is too long for ssh's control socket (a shorter BS1_D7_DIR)"
+    if [[ -e $sock ]]; then
+        "${SSH[@]}" -o ControlPath="$sock" -O check "$target" </dev/null >/dev/null 2>&1 9>&- && return 0
+        rm -f "$sock"
+    fi
+    { mkdir -p "$MUX" && chmod 700 "$MUX"; } || die "can't make $MUX"
+    while :; do
+        rc=0
+        "${SSH[@]}" "${OPTS[@]}" -o ControlMaster=yes -o ControlPath="$sock" -o ControlPersist=$MUX_PERSIST \
+            -f -N "$target" </dev/null >/dev/null 2>"$sock.err" 9>&- || rc=$?
+        [[ $rc -ne 0 ]] || return 0
+        cat "$sock.err" >&2 2>/dev/null || true
+        [[ $rc -eq 255 ]] || return $rc
+        if (( ++tries > 3 )); then
+            say "$target doesn't answer over SSH (exit 255, 4 tries)"
+            return 255
+        fi
+        say "$target doesn't answer, or refuses this controller for a while (ssh exit 255): again in $SLEEP s ($tries of 3)"
+        sleep "$SLEEP"
+    done
+}
+
 # --- where g3 is, and commands there ------------------------------------------
 WHERE= ADDR=
 locate() {
-    local out
-    out=$(bs1 where </dev/null) || die "backshot1 where failed"
-    WHERE=$(sed -n 's/^WHERE=//p' <<<"$out" | tail -n 1)
-    case $WHERE in
-    host) ADDR=$(sed -n 's/^HOST=//p' <<<"$out" | tail -n 1) ;;
-    rescue) ADDR=$(sed -n 's/^RESCUE=//p' <<<"$out" | tail -n 1) ;;
-    *) WHERE=none ADDR= ;;
-    esac
+    local out tries=0
+    mux_close
+    while :; do
+        out=$(bs1 where </dev/null) || die "backshot1 where failed"
+        WHERE=$(sed -n 's/^WHERE=//p' <<<"$out" | tail -n 1)
+        case $WHERE in
+        host) ADDR=$(sed -n 's/^HOST=//p' <<<"$out" | tail -n 1) ;;
+        rescue) ADDR=$(sed -n 's/^RESCUE=//p' <<<"$out" | tail -n 1) ;;
+        *) WHERE=none ADDR= ;;
+        esac
+        # none: maybe refused for a while (above), asked again.
+        if [[ $WHERE != none ]] || (( ++tries > 3 )); then break; fi
+        say "g3 doesn't answer, or its sshd refuses this controller for a while (backshot1 where: none): again in $SLEEP s ($tries of 3)"
+        sleep "$SLEEP"
+    done
     local n
     for n in $A100_NAMES; do
         [[ ${ADDR%.local} != "$n" ]] || die "backshot1 where named $ADDR, a name of the A100's: bs1-d7 never uses it"
@@ -340,8 +413,11 @@ rx() {
     cmd="bash -c 'R=\$(printf %s $b64 | base64 -d) && eval \"\$R\"' bs1-d7 $*"
     if [[ $WHERE == rescue ]]; then cmd="sudo -n $cmd" target=backotter@$ADDR; else target=root@$ADDR; fi
     local rc=0
-    "${SSH[@]}" "${OPTS[@]}" "$target" "$cmd" || rc=$?
+    mux_open "$target" </dev/null || rc=$?
+    [[ $rc -eq 0 ]] || return $rc
+    "${SSH[@]}" "${OPTS[@]}" -o ControlMaster=no -o ControlPath="$MUX/$target" "$target" "$cmd" || rc=$?
     [[ $rc -ne 96 ]] || die "$target has no disk $INTERNAL: it isn't g3, nothing done there"
+    [[ $rc -ne 255 ]] || say "ssh to $target ended 255 in $1 (the connection lost; $1 may have run on g3): not sent again"
     return $rc
 }
 # rxo FILE ACTION ARGS...: rx, its stdout to FILE in the run dir too.
@@ -483,6 +559,7 @@ on_exit() {
         ( revert_key ) || rc=$EX_LENT
     fi
     [[ -z $DKEY ]] || rm -f "$DKEY"
+    mux_close
     exit "$rc"
 }
 # no_lent: a step that wipes or backs up starts with no key lent; a zeroed
@@ -1820,6 +1897,9 @@ host_checks() {
 }
 
 # =============================================================================
+# The SSH masters go on every way out (install and roundtrip: on_exit).
+trap mux_close EXIT
+trap 'exit 130' INT TERM HUP
 case $WORD in
 conf)
     [[ $# -eq 0 ]] || usage_err "usage: bs1-d7 conf"

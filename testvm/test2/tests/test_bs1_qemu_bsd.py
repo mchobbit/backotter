@@ -72,6 +72,79 @@ class Efibootmgr(unittest.TestCase):
         self.assertEqual(nv, {"current": None, "next": None, "order": [], "entries": {}})
 
 
+class GhostBSD(unittest.TestCase):
+    """ghostbsd-zfs (F13): named, not in all; its label, its bootstrap, the
+    deletion of the last install's entry of either label, and the checks of
+    its first boot."""
+
+    NV = """BootCurrent: 0003
+BootOrder  : 0005, 0003, 0000
++Boot0003* BKO rescue HD(1,MBR,0x90909090,0x1,0x10418)/File(\\EFI\\BOOT\\bootx64.efi)
+ Boot0005* GhostBSD HD(1,GPT,0b3e2b6a-1f24-11f0-8a3b-1c872c6a1ef3,0x28,0x82000)/File(\\EFI\\ghostbsd\\BOOTX64.EFI)
+                         nda0p1:/EFI/ghostbsd/BOOTX64.EFI /boot/efi//EFI/ghostbsd/BOOTX64.EFI
+ Boot0006* FreeBSD HD(1,GPT,11111111-1f24-11f0-8a3b-1c872c6a1ef3,0x28,0x82000)/File(\\efi\\freebsd\\loader.efi)
+ Boot0000* UiApp Fv(7cb8bdc9-f8eb-4f34-aaea-3ee4af6516a1)/FvFile(462caa21-7614-4503-836e-8ab6f4662331)
+"""
+
+    def test_layouts(self):
+        self.assertIn("ghostbsd-zfs", Q.LAYOUTS)
+        self.assertNotIn("ghostbsd-zfs", Q.ALL)
+
+    def test_labels(self):
+        self.assertEqual((Q.os_label("ghostbsd-zfs"), Q.os_label("zfs"), Q.os_label("zfs-bootpool-geli")),
+                         ("GhostBSD", "FreeBSD", "FreeBSD"))
+        nv = Q.parse_efibootmgr(self.NV)
+        self.assertEqual(Q.labelled(nv, "GhostBSD"), ["0005"])
+        self.assertEqual(Q.os_entries(nv), ["0005", "0006"])
+
+    def test_bootstrap_for(self):
+        g = Q.bootstrap_for("ghostbsd-zfs")
+        self.assertEqual(g["cmd"], f"mdo sh {Q.B}/ghostbsd/ghostbsd-bootstrap.sh BKOBSDNVME01 zfs {Q.B}/ghostbsd/media {Q.B}/keys a100")
+        self.assertEqual((g["run"], g["ok"], g["label"]), ("/var/run/backotter/ghostbsd-install", "BKO-GHOSTBSD-INSTALL-OK", "GhostBSD"))
+        f = Q.bootstrap_for("ufs")
+        self.assertEqual(f["cmd"], f"mdo sh {Q.B}/freebsd/freebsd-bootstrap.sh BKOBSDNVME01 ufs {Q.B}/freebsd/media {Q.B}/keys a100")
+        self.assertEqual((f["run"], f["ok"], f["label"]), ("/var/run/backotter/freebsd-install", "BKO-FREEBSD-INSTALL-OK", "FreeBSD"))
+
+    def test_deleted_entries_of_either_label(self):
+        log = ("  deleting Boot0003, the last install's FreeBSD entry on nda0\n"
+               "  deleting Boot0005, the last install's GhostBSD entry on nda0\n"
+               "  deleting Boot0007, the last install's ubuntu entry on nda0\n")
+        self.assertEqual(Q.deleted_entries(log), ["0003", "0005"])
+
+    FACTS = """OSREL NAME=GhostBSD
+OSREL ID=ghostbsd
+FSTAB # Device\tMountpoint\tFStype\tOptions\tDump\tPass#
+FSTAB /dev/nda0p3\tnone\tswap\tsw\t0\t0
+FSTAB /dev/nda0p1\t/boot/efi\tmsdosfs\trw\t2\t2
+zroot/ROOT/default\t/\tzfs\trw,nfsv4acls\t0\t0
+/dev/nda0p1\t/boot/efi\tmsdosfs\trw\t2\t2
+RCCONFD xconfig
+PROC lightdm
+PROC sshd
+TESTER uid=1001(tester) gid=1001(tester) groups=1001(tester),0(wheel),5(operator),44(video)
+RC firewall_myservices: 22/tcp
+RC ifconfig_vtnet0: DHCP
+"""
+
+    def test_ghostbsd_checks(self):
+        got = Q.ghostbsd_checks(self.FACTS)
+        self.assertTrue(all(ok for ok, _ in got), [w for ok, w in got if not ok])
+        self.assertEqual(len(got), 6)
+        bad = (self.FACTS.replace("FSTAB /dev/nda0p1", "FSTAB #").replace("RCCONFD xconfig", "RCCONFD initial_setup")
+               + "LIGHTDM autologin-user=tester\n")
+        failed = [w for ok, w in Q.ghostbsd_checks(bad) if not ok]
+        self.assertEqual(failed, ["/boot/efi is nda0p1, from fstab, mounted", "the user tester, and Setup Station off",
+                                  "lightdm running, nobody logged in by it"])
+
+    def test_first_layout_ghostbsd_needs_a_tool_root(self):
+        import subprocess
+        import sys
+        r = subprocess.run([sys.executable, str(BS1 / "bs1-qemu-bsd.py"), "--layouts", "ghostbsd-zfs", "i", "m", "w"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--tool-root", r.stderr)
+
+
 class Console(unittest.TestCase):
     def test_prompts_between_offsets(self):
         log = (b"Consoles: EFI console\r\nGELI Passphrase for disk0p3: \r\nCalculating GELI Decryption Key\r\n"

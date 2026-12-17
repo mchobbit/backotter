@@ -1044,6 +1044,67 @@ asks. Total 11.5 d (est.).
   the lane drive (which `DRIVE` reuses), and its rc setup (*check* whether
   GhostBSD 26 is on rc.d or OpenRC).
 
+**F13 build 2026-12-17 (code and unit tests; nothing run in QEMU or on
+the A100 yet).**  From the F13 design (read off the cached 26.2 ISO, sha256
+477ff4c7...cff9): `data/system.img` is a ZFS stream of the live root;
+GhostBSD 26 is rc.d (`rc_system="bsdrc"`), not OpenRC; Install Station
+writes a pc-sysinstall configuration, UEFI comes from
+`machdep.bootmethod`, and pc-sysinstall copies the running root by cpdup.
+What was built:
+
+- `testvm/realworld/ghostbsd-bootstrap.sh SERIAL zfs MEDIA_DIR KEYS_DIR
+  HOSTNAME [--no-drm] [--stock-esp]`, POSIX sh, run from the drive's
+  `backshot1/ghostbsd/` on the stick.  freebsd-bootstrap.sh's checks, plus
+  no leftover live system (pool `bkoghostlive`, its md, mounts) and 6 GiB
+  of RAM.  Detached: the ISO's SHA-256 against its `.sha256`; the live
+  root received (tar from the ISO into `zfs recv`) into `bkoghostlive` on
+  an 8g swap-backed md (lz4, `primarycache=none`, `cachefile=none`, the
+  ARC capped at 2 GiB for the run), mounted with devfs and a tmpfs `/tmp`;
+  `zfs version` userland against the stick's module (a different
+  major.minor stops it); clear_part on the old partitions; `pc-sysinstall
+  -c` chrooted there with Install Station's file (its datasets, its sizes:
+  disk MB less 512, swap = `hw.realmem`, 100 for UEFI; its runCommands),
+  then a runExtCommand copying the keys and a runScript post-install
+  (Setup Station's part: host name, user `tester`, UTC, `initial_setup`
+  off; DHCP per Ethernet interface; sshd with the fixed key, root by key,
+  root locked; `firewall_myservices=22/tcp`; XDrivers removed; the ESP's
+  fstab line unless `--stock-esp`; xconfig off with `--no-drm`;
+  `BACKOTTER-POST-INSTALL: OK` checked).  efibootmgr and kldload shims
+  first in the chroot's PATH: efibootmgr's changes are logged, not made
+  (the request is checked: `-L GhostBSD`, `EFI/ghostbsd/BOOTX64.EFI`), a
+  module already in the kernel answers 0.  Then the live system down (on
+  any exit too; never `rm -rf` under it), and the NVRAM as
+  freebsd-bootstrap.sh: entries labelled FreeBSD or GhostBSD on the disk's
+  old or new GUIDs deleted, "GhostBSD" made, BootNext.
+  `BKO-GHOSTBSD-INSTALL-OK`.
+- freebsd-bootstrap.sh: `entries_on` takes a label list, and the
+  deletion is of FreeBSD's and GhostBSD's entries, so a FreeBSD row after
+  a GhostBSD row deletes the GhostBSD entry (the disk and NVRAM helpers
+  are shared word for word, a unit test holds them so).
+- The driver: `stage` puts `ghostbsd-bootstrap.sh` in
+  `backshot1/ghostbsd/` and `TOOLS_DIR/ghostbsd/media` (the ISO, linked
+  into stage's temporary tree where it can be) in
+  `backshot1/ghostbsd/media`.
+- bs1-adopt: ipfw's switch is `firewall_enable` (it read `ipfw_enable`,
+  which nothing sets: GhostBSD's ipfw was never named); the
+  "workstation" rules are named with whether 22/tcp is in
+  `firewall_myservices`, unchanged; LightDM's autologin named
+  (`desktop_autologin`, also in bs1-common-freebsd's `hold_awake`, which
+  warns at each hold); `bectl list` shown after adopt's packages (R4).
+- The rehearsal: `freebsd-bootstrap-qemu.sh ghostbsd-zfs` (GHOSTBSD_MEDIA,
+  8 GiB of RAM, 32 GiB NVMe and lane drive, the GhostBSD boot checks) and
+  `bs1-qemu-bsd.py`'s `ghostbsd-zfs` (named, not in `all`; labels by
+  layout; a GhostBSD first layout needs `--tool-root`, as GhostBSD has no
+  FreeBSD-ports repository to build the tool root from).
+- Unit tests: test_bs1_ghostbsd.py (new), test_bs1_qemu_bsd.py's
+  GhostBSD class; README "FreeBSD: the a100-bsd lane", "GhostBSD (F13)".
+
+Open: R1 (bko-holt keeps no image of an unmounted FreeBSD ESP: the user
+chooses between the fstab line, built as the default and named as a
+deviation, and the holt fix), the QEMU rehearsal (R2's chroot NVRAM path,
+R3's memory, R4's packages, R5's SSH delay, R6/R7's first boot, the churn
+list), then the A100 cycle.
+
 ## Risks
 
 - **mybig512.** If it were plugged in by mistake, D3's allow-list, the XFS

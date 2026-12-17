@@ -99,9 +99,19 @@ SLEEP_DROPINS="/etc/systemd/sleep.conf.d/90-backshot1.conf /etc/elogind/sleep.co
 # has both files already, word for word.
 SLEEP_LAST=/etc/systemd/sleep.conf.d/zz-backshot1.conf
 SLEEP_HEAD="# BackShot1 (bs1-adopt): this testbed never sleeps"
+# GhostBSD (F13): LightDM's autologin user, if one is set.  A logged-in
+# session brings the desktop's power manager (mate-power-manager, which
+# suspends) and Update Station; with nobody logged in, nothing suspends or
+# updates by itself.  bs1-common-freebsd has the same function.
+LIGHTDM_CONF=/usr/local/etc/lightdm/lightdm.conf
+desktop_autologin() {
+    [[ -r $LIGHTDM_CONF ]] || return 1
+    awk -F= '/^[[:space:]]*autologin-user[[:space:]]*=/ { v = $2; gsub(/[[:space:]]/, "", v); if (v != "") { print v; f = 1; exit } } END { exit !f }' "$LIGHTDM_CONF"
+}
 no_sleep() {
     local sd=${SLEEP_DROPINS%% *} el=${SLEEP_DROPINS##* } f content files d
-    # FreeBSD's base system suspends only when asked (acpiconf, zzz).
+    # FreeBSD's base system suspends only when asked (acpiconf, zzz);
+    # GhostBSD's desktop only in a session (bsd_desktop_note).
     if [[ $init == bsd ]]; then echo "FreeBSD: nothing here suspends by itself; nothing set"; return 0; fi
     if [[ $init == systemd ]]; then f=$sd
     elif [[ -d ${el%/sleep.conf.d/*} ]]; then f=$el
@@ -986,6 +996,32 @@ bsd_tools() {
         bsd_pkg "py$v-sqlite3" || return 1
     fi
 }
+# bsd_desktop_note: GhostBSD's desktop suspends only in a logged-in
+# session, which LightDM's autologin would start at every boot: named, not
+# changed (Install Station takes it out; the image has none).
+bsd_desktop_note() {
+    local u
+    if u=$(desktop_autologin); then
+        echo "bs1-adopt: LightDM logs $u in at every boot ($LIGHTDM_CONF): that session's power manager could suspend this machine; take autologin-user out" >&2
+    elif [[ -r $LIGHTDM_CONF ]]; then
+        echo "LightDM logs nobody in: no desktop session, so its power manager and Update Station don't run"
+    fi
+    return 0
+}
+# bsd_be_note: the boot environments, after adopt's packages (D9; GhostBSD's
+# pkg comes from its own repositories, F13's R4): the preflight refuses all
+# but the active one, so more are named here, before it.
+bsd_be_note() {
+    local n
+    [[ $(mount -p | awk '$2 == "/" { print $3 }') == zfs ]] || return 0
+    n=$(bectl list -H 2>/dev/null | wc -l | tr -d ' ')
+    if [[ ${n:-0} -gt 1 ]]; then
+        echo "bs1-adopt: $n boot environments (bectl list): the preflight refuses all but the active one (D9)" >&2
+        bectl list >&2 || true
+    else
+        echo "boot environments: ${n:-?} (bectl list)"
+    fi
+}
 # bsd_esp_check: a system booted by UEFI must mount its ESP from fstab, at
 # /boot/efi as bsdinstall sets it up: an ESP left unmounted isn't in the
 # backup, and the restore would make it empty (the spec's Risks, "The
@@ -1152,11 +1188,25 @@ slk_mdns() {
 open_firewall() {
     local z f
     # FreeBSD: base has neither on by default; a ruleset of the person's own
-    # (GhostBSD's, F13) isn't rewritten here, only named.
+    # isn't rewritten here, only named.  ipfw's switch is firewall_enable.
+    # GhostBSD's (F13) is ipfw's "workstation" rules (rc.firewall): in only
+    # what firewall_myservices lists (ghostbsd-bootstrap.sh adds 22/tcp) and
+    # answers to the system's own traffic, so mDNS queries (to 224.0.0.251,
+    # not "me") get no answer and the lane goes by address (BS1_HOST).
     if [[ $init == bsd ]]; then
-        for f in pf ipfw; do
+        for f in pf firewall; do
             [[ $(sysrc -n "${f}_enable" 2>/dev/null) == [Yy][Ee][Ss] ]] || continue
-            echo "bs1-adopt: $f is enabled: check that its rules pass 22/tcp and 5353/udp in, or $SOURCE_HOST.local won't answer" >&2
+            if [[ $f == pf ]]; then
+                echo "bs1-adopt: pf is enabled: check that its rules pass 22/tcp and 5353/udp in, or $SOURCE_HOST.local won't answer" >&2
+            elif [[ $(sysrc -n firewall_type 2>/dev/null) == workstation ]]; then
+                if [[ " $(sysrc -n firewall_myservices 2>/dev/null) " == *" 22/tcp "* ]]; then
+                    echo "ipfw (\"workstation\"): 22/tcp is in firewall_myservices; mDNS queries aren't let in, so $SOURCE_HOST.local won't answer: go by address (BS1_HOST)"
+                else
+                    echo "bs1-adopt: ipfw (\"workstation\") is enabled with no 22/tcp in firewall_myservices: sshd can't be reached at the next boot; add it (sysrc firewall_myservices+=\" 22/tcp\")" >&2
+                fi
+            else
+                echo "bs1-adopt: ipfw is enabled: check that its rules pass 22/tcp and 5353/udp in, or $SOURCE_HOST.local won't answer" >&2
+            fi
         done
         return 0
     fi
@@ -1596,6 +1646,8 @@ elif [[ ! -e /etc/NIXOS ]]; then
     if [[ $init == bsd ]]; then
         echo "== FreeBSD: the ESP"
         bsd_esp_check || exit 1
+        bsd_be_note
+        bsd_desktop_note
     fi
 fi
 

@@ -2361,6 +2361,75 @@ It stays on the drive across rows; it can't be written from the stick.
 In BackShot1All the four layouts are a block of their own, run by hand in
 a sitting of their own (docs/design/bs1-all.md, "The FreeBSD block").
 
+### GhostBSD (F13)
+
+GhostBSD 26 on the same lane, drive and conf: `ghostbsd-bootstrap.sh`
+(testvm/realworld/) runs GhostBSD's own installer backend, pc-sysinstall,
+from the stick, with Install Station's ZFS configuration (UEFI: ESP p1,
+zroot p2, swap p3 as big as the RAM), and keeps the desktop.  Built
+2026-12-17; not yet run in QEMU or on the A100 (docs/design/freebsd-bs1.md,
+"F13 build").
+
+**The media, once.**  The ISO and its `.sha256` (no download: Chopin
+caches them, `/bkoscratch/vms/ghostbsd26/GhostBSD-26.2-R15.1p6.iso{,.sha256}`)
+go in `TOOLS_DIR/ghostbsd/media/`; `stage` (or `stage --rescue`) sends
+them to the drive's `backshot1/ghostbsd/media/`, about 14 min for 4.1 GB
+on the PNY.  Later stages from a TOOLS_DIR without `ghostbsd/` leave
+them there (stage adds, never deletes); `release-drive` before the drive
+is pulled, as always.
+
+    rsync -t m@chopin.local:/bkoscratch/vms/ghostbsd26/GhostBSD-26.2-R15.1p6.iso{,.sha256} TOOLS_DIR/ghostbsd/media/
+
+**An install.**  From the stick, as above (`bs list` mounts the drive),
+with 6 GiB of RAM or more (the A100 has 16):
+
+    s1 backotter@$R "mdo sh $B/ghostbsd/ghostbsd-bootstrap.sh S7XMNF0Y787118 zfs $B/ghostbsd/media $B/keys a100"
+    s1 backotter@$R 'mdo cat /var/run/backotter/ghostbsd-install.exit'   # until it holds 0
+    s1 backotter@$R 'mdo tail -n 3 /var/run/backotter/ghostbsd-install.out'   # BKO-GHOSTBSD-INSTALL-OK
+    bs reboot                              # BootNext: the new "GhostBSD" entry
+    bs wait-host
+
+What it does, detached: checks the ISO's SHA-256; receives the ISO's live
+system (`data/system.img`, a ZFS stream) into a pool `bkoghostlive` on an
+8g md (RAM) and chroots into it; runs `pc-sysinstall -c` there, Install
+Station's configuration plus a post-install doing Setup Station's part (host
+name a100, a user `tester` with a random password in
+`/root/tester-password`, UTC, Setup Station off) and BackShot1's way in
+(DHCP per interface, sshd with the fixed key, root by key, 22/tcp through
+GhostBSD's ipfw "workstation" rules); takes the live system down; deletes
+the last install's "FreeBSD" or "GhostBSD" entry on the disk and makes
+"GhostBSD" on `\EFI\ghostbsd\BOOTX64.EFI`, with BootNext.
+pc-sysinstall's own log, without cpdup's line per file:
+`/var/run/backotter/ghostbsd-pc-sysinstall.log`.  A run left half-way
+(pool `bkoghostlive` imported, its md attached) is named by the next one,
+which stops: `zpool destroy bkoghostlive; mdconfig -d -u N` first.
+
+Two deviations from what a user gets, both named in the run's notes:
+
+- **The ESP in fstab** (`/dev/nda0p1 /boot/efi msdosfs`).  pc-sysinstall's
+  native-loader path never puts it there, and bko-holt keeps no image of an
+  unmounted FreeBSD ESP, so a stock install's restore would come back with
+  an empty ESP (F13's R1, a bko-holt gap waiting for the user's decision).
+  adopt and the preflight refuse the stock layout; `--stock-esp` installs
+  it, for that refusal's rehearsal.
+- **`--no-drm`**, only if the first boot hangs in drm-kmod: xconfig off,
+  so no i915kms; X on the EFI framebuffer.  Without it the install is as
+  GhostBSD ships it: xconfig loads i915kms at every boot.
+
+Then as for FreeBSD: adopt, stage (finds the tool root current: FreeBSD
+built it, and GhostBSD has no FreeBSD-ports repository to build one),
+preflight, phase1 (`RUN=ghostbsd-26.2-STAMP`), `cycle`.  adopt installs
+`py312-sqlite3` from GhostBSD's own repository (check `bectl list` after:
+D9), names ipfw's rules and LightDM's autologin (none: a logged-in session
+would bring the power manager), and changes neither.  `a100.local` doesn't
+answer through ipfw (mDNS queries are dropped): keep `BS1_HOST`.
+
+**Rehearsal.**  `freebsd-bootstrap-qemu.sh ghostbsd-zfs ...` (the install
+and its first boot) or `bs1-qemu-bsd.py --layouts zfs,ghostbsd-zfs ...`
+(the whole cycle; GhostBSD first needs `--tool-root`), with
+`GHOSTBSD_MEDIA` (default `~/backotter-work/img-media/ghostbsd/`) holding
+the ISO and its `.sha256`: 8 GiB of RAM, a 32 GiB NVMe and lane drive.
+
 ## Network repository
 
 A testbed's drive is a partition of its rescue stick, too small for the

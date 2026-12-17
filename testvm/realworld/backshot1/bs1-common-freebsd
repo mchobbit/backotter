@@ -253,7 +253,23 @@ hold_snapshotters() { return 0; }
 # running and is held, CRON_HOLD/PID who holds it, under lockf(1).  /var/run
 # is emptied at boot (rc.d/cleanvar), so nothing outlives one.
 CRON_HOLD=/var/run/bs1-cron
-hold_awake() { hold_periodic "$@"; }
+# GhostBSD (F13): a desktop session suspends (mate-power-manager), and only
+# LightDM's autologin starts one unattended: named at each hold.
+hold_awake() {
+    local u
+    hold_periodic "$@"
+    if u=$(desktop_autologin); then
+        say "WARNING: LightDM logs $u in at boot ($LIGHTDM_CONF): that session's power manager could suspend this machine under this"
+    fi
+    return 0
+}
+# desktop_autologin: LightDM's autologin user, if one is set (bs1-adopt has
+# the same function).
+LIGHTDM_CONF=/usr/local/etc/lightdm/lightdm.conf
+desktop_autologin() {
+    [[ -r $LIGHTDM_CONF ]] || return 1
+    awk -F= '/^[[:space:]]*autologin-user[[:space:]]*=/ { v = $2; gsub(/[[:space:]]/, "", v); if (v != "") { print v; f = 1; exit } } END { exit !f }' "$LIGHTDM_CONF"
+}
 # Whether a script's hold is on (its child may not have started cron yet).
 cron_held() { [[ -e $CRON_HOLD/held ]]; }
 # Exit 3: nothing to hold; 4: cron didn't stop.

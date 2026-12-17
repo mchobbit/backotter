@@ -860,12 +860,26 @@ stage_tree() {
             fi
         done
     fi
-    # The FreeBSD install (freebsd-bootstrap.sh and its passphrase shim), run
-    # from the drive on the stick: backshot1/freebsd/.
+    # GhostBSD's media (F13): TOOLS_DIR/ghostbsd/media, the ISO and its
+    # .sha256, to backshot1/ghostbsd/media.  4.1 GB, so linked into the
+    # temporary tree where it can be (TMPDIR on TOOLS_DIR's file system),
+    # and sent once: a later stage from a TOOLS_DIR without ghostbsd/
+    # leaves the drive's as it is (tar adds, never deletes).
+    if [[ -d $tools/ghostbsd/media ]]; then
+        mkdir -p "$t/ghostbsd/media"
+        for x in "$tools"/ghostbsd/media/*; do
+            [[ -f $x ]] || continue
+            ln "$x" "$t/ghostbsd/media/" 2>/dev/null || cp "$x" "$t/ghostbsd/media/"
+        done
+    fi
+    # The FreeBSD install (freebsd-bootstrap.sh and its passphrase shim) and
+    # GhostBSD's (ghostbsd-bootstrap.sh), run from the drive on the stick:
+    # backshot1/freebsd/ and backshot1/ghostbsd/.
     if [[ -n $BSD ]]; then
-        mkdir -p "$t/freebsd"
+        mkdir -p "$t/freebsd" "$t/ghostbsd"
         cp "$here/../freebsd-bootstrap.sh" "$here/../bsddialog-bs1" "$t/freebsd/"
-        chmod 755 "$t/freebsd/freebsd-bootstrap.sh" "$t/freebsd/bsddialog-bs1"
+        cp "$here/../ghostbsd-bootstrap.sh" "$t/ghostbsd/"
+        chmod 755 "$t/freebsd/freebsd-bootstrap.sh" "$t/freebsd/bsddialog-bs1" "$t/ghostbsd/ghostbsd-bootstrap.sh"
     fi
 }
 # tar_tree DIR: DIR as a tar stream, owned by root, without macOS's metadata.

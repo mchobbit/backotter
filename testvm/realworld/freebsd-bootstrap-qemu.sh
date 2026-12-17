@@ -51,7 +51,22 @@
 #            yet: bs1-adopt's family F comes later, bs1-qemu-bsd.py), the
 #            kernel asking nothing more
 #
-# (a rescue boot again before each further layout).  Every boot runs under
+# (a rescue boot again before each further layout).
+#
+# ghostbsd-zfs (F13; named, not in all): ghostbsd-bootstrap.sh in place of
+# freebsd-bootstrap.sh, from the stick, with GhostBSD's ISO and its .sha256
+# from GHOSTBSD_MEDIA (default ~/backotter-work/img-media/ghostbsd/: rsync
+# them from chopin's /bkoscratch/vms/ghostbsd26/), staged by stage --rescue
+# into the drive's backshot1/ghostbsd/media; polled by
+# ghostbsd-install.exit; BKO-GHOSTBSD-INSTALL-OK.  The disk alone then
+# answers as for the others, plus: BootCurrent "GhostBSD" on
+# \EFI\ghostbsd\BOOTX64.EFI, os-release ID=ghostbsd, the user tester and no
+# Setup Station, lightdm running, ifconfig_vtnet0 DHCP and 22/tcp through
+# ipfw, / zroot/ROOT/default (one BE), swap on nda0p3, /boot/efi nda0p1
+# from fstab.  With a GhostBSD layout in LAYOUTS, or WITH_GHOSTBSD=1 (set
+# by bs1-qemu-bsd.py when a later layout is GhostBSD's), the VM has 8 GiB of
+# RAM (the bootstrap's live system: 4 GB in an md), the NVMe 32 GiB and the
+# lane drive 32 GiB (the ISO, 4.1 GB, and the runs).  Every boot runs under
 # testvm/console-boot.py, which types the passphrase at any GELI prompt; the
 # prompts are counted: one at each zfs-geli or zfs-bootpool-geli boot (the
 # stick's loader asks too over zfs-geli's GELIBOOT disk), none elsewhere;
@@ -68,7 +83,7 @@
 set -euo pipefail
 LAYOUTS=zfs
 case ${1:-} in
-zfs | ufs | zfs-geli | zfs-bootpool-geli | *,* ) LAYOUTS=$1; shift ;;
+zfs | ufs | zfs-geli | zfs-bootpool-geli | ghostbsd-zfs | *,* ) LAYOUTS=$1; shift ;;
 all) LAYOUTS=zfs,ufs,zfs-geli; shift ;;
 esac
 USAGE="usage: freebsd-bootstrap-qemu.sh [LAYOUTS] TEST_IMG MEDIA_DIR WORK_DIR [PORT]"
@@ -89,8 +104,19 @@ die() { echo "freebsd-bootstrap-qemu: $*" >&2; exit 1; }
 check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
 IFS=, read -r -a layouts <<<"$LAYOUTS"
 for l in "${layouts[@]}"; do
-    case $l in zfs | ufs | zfs-geli | zfs-bootpool-geli) ;; *) die "no layout \"$l\" (zfs, ufs, zfs-geli, zfs-bootpool-geli)" ;; esac
+    case $l in zfs | ufs | zfs-geli | zfs-bootpool-geli) ;; ghostbsd-zfs) WITH_GHOSTBSD=1 ;; *) die "no layout \"$l\" (zfs, ufs, zfs-geli, zfs-bootpool-geli, ghostbsd-zfs)" ;; esac
 done
+GHOSTBSD_MEDIA=${GHOSTBSD_MEDIA:-$HOME/backotter-work/img-media/ghostbsd}
+MEM=4096 NVME_SIZE=24G LANE_SIZE=8G GISO=
+if [[ ${WITH_GHOSTBSD:-} == 1 ]]; then
+    MEM=8192 NVME_SIZE=32G LANE_SIZE=32G
+    shopt -s nullglob
+    isos=("$GHOSTBSD_MEDIA"/GhostBSD-*.iso)
+    shopt -u nullglob
+    ((${#isos[@]} == 1)) || die "GHOSTBSD_MEDIA ($GHOSTBSD_MEDIA) holds ${#isos[@]} GhostBSD-*.iso, not one"
+    GISO=${isos[0]}
+    [[ -s $GISO.sha256 ]] || die "no $GISO.sha256"
+fi
 
 mkdir -p "$W"
 W=$(cd "$W" && pwd)
@@ -142,12 +168,18 @@ mkdir -p "$W/bin" "$W/state"
 printf '#!/bin/sh\nexec /usr/bin/ssh -p %s "$@"\n' "$PORT" >"$W/bin/ssh"
 chmod 755 "$W/bin/ssh"
 echo 127.0.0.1 >"$W/state/rescue-ip"
-b() { BS1_CONF=$W/bs1.conf BS1_KEYS=$K BS1_STATE=$W/state BS1_LOCK_DIR=$W/lock PATH=$W/bin:$PATH bash "$HERE/backshot1/backshot1" "$@" </dev/null; }
+# (TMPDIR: stage's temporary tree, where GhostBSD's ISO is linked, not copied.)
+mkdir -p "$W/tmp"
+b() { BS1_CONF=$W/bs1.conf BS1_KEYS=$K BS1_STATE=$W/state BS1_LOCK_DIR=$W/lock TMPDIR=$W/tmp PATH=$W/bin:$PATH bash "$HERE/backshot1/backshot1" "$@" </dev/null; }
 
 T=$W/tools
 rm -rf "$T"
 mkdir -p "$T/freebsd/media"
 cp "$HOLT" "$RUSTIC" "$T/"
+if [[ -n $GISO ]]; then
+    mkdir -p "$T/ghostbsd/media"
+    for x in "$GISO" "$GISO.sha256"; do ln "$x" "$T/ghostbsd/media/" 2>/dev/null || cp "$x" "$T/ghostbsd/media/"; done
+fi
 
 cp "$IMG" "$W/stick.img"
 "$HERE/../../stick/add-ssh-key.sh" --host-key "$K/ssh_host_ed25519_key" "$W/stick.img" "$K/id_ed25519.pub" >/dev/null
@@ -157,8 +189,8 @@ D=${DISK_DIR:-$W}
 mkdir -p "$D"
 INTERNAL=$(cd "$D" && pwd)/internal.qcow2
 rm -f "$INTERNAL" "$W/lane.raw"
-qemu-img create -q -f qcow2 "$INTERNAL" 24G
-truncate -s 8G "$W/lane.raw"
+qemu-img create -q -f qcow2 "$INTERNAL" "$NVME_SIZE"
+truncate -s "$LANE_SIZE" "$W/lane.raw"
 cp "$OVMF/OVMF_VARS_4M.fd" "$W/vars.fd"
 
 OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 -i "$K/id_ed25519" -o IdentitiesOnly=yes
@@ -178,7 +210,7 @@ vm() {      # vm NAME refuse|rescue|disk: starts QEMU in the background, under c
             -drive "if=none,id=ms,format=raw,readonly=on,file=$MEDIA/$MEMSTICK" -device "usb-storage,bus=ehci.0,drive=ms,serial=$MSTICK")
     fi
     python3 "$HERE/../console-boot.py" "$W/console-$1.log" "$PASS" -- \
-        qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 4096 -display none -monitor none -machine q35 \
+        qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m "$MEM" -display none -monitor none -machine q35 \
         -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd" \
         -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd" \
         -device usb-ehci,id=ehci -device virtio-rng-pci "${d[@]}" \
@@ -263,6 +295,9 @@ B=/mnt/bs1-backup/backshot1
 on backotter "mdo sh -c 'umask 077; cat >$B/keys/disk-passphrase'" <"$PASS"
 # (backshot1/ is root's alone, mode 700, as stage makes it.)
 check "the bootstrap, its shim and the media are on the drive" on backotter "mdo test -x $B/freebsd/freebsd-bootstrap.sh -a -x $B/freebsd/bsddialog-bs1 -a -s $B/freebsd/media/offline/packagesite.pkg" </dev/null
+if [[ -n $GISO ]]; then
+    check "GhostBSD's bootstrap and ISO are on the drive" on backotter "mdo test -x $B/ghostbsd/ghostbsd-bootstrap.sh -a -s $B/ghostbsd/media/${GISO##*/} -a -s $B/ghostbsd/media/${GISO##*/}.sha256" </dev/null
+fi
 
 first=1 prev=
 for L in "${layouts[@]}"; do
@@ -275,34 +310,45 @@ for L in "${layouts[@]}"; do
     fi
     first=
     c=rescue; [[ $L == "${layouts[0]}" ]] || c=rescue-$L
-    echo "== $c: freebsd-bootstrap.sh $SERIAL $L (detached)"
+    # The layout's bootstrap: FreeBSD's, or GhostBSD's (ghostbsd-zfs).
+    if [[ $L == ghostbsd-* ]]; then
+        bs=ghostbsd-bootstrap.sh run="mdo sh $B/ghostbsd/ghostbsd-bootstrap.sh $SERIAL ${L#ghostbsd-} $B/ghostbsd/media $B/keys $HOSTNAME_"
+        rf=/var/run/backotter/ghostbsd-install ok=BKO-GHOSTBSD-INSTALL-OK label=GhostBSD file='nda0p1:/efi/ghostbsd/bootx64.efi' limit=3600
+        media="$B/ghostbsd/media/${GISO##*/}" tmpw=/tmp/bko-bs1-ghost
+    else
+        bs=freebsd-bootstrap.sh run="mdo sh $B/freebsd/freebsd-bootstrap.sh $SERIAL $L $B/freebsd/media $B/keys $HOSTNAME_"
+        rf=/var/run/backotter/freebsd-install ok=BKO-FREEBSD-INSTALL-OK label=FreeBSD file='(nda0p[0-9]+|gpt/efiboot0):/efi/freebsd/loader.efi' limit=2400
+        media=$B/freebsd/media/offline/packagesite.pkg tmpw=/tmp/bko-bs1-install
+    fi
+    echo "== $c: $bs $SERIAL $L (detached)"
     t0=$SECONDS
     set +e
-    on backotter "mdo sh $B/freebsd/freebsd-bootstrap.sh $SERIAL $L $B/freebsd/media $B/keys $HOSTNAME_" </dev/null >"$W/bootstrap-$L.start" 2>&1
+    on backotter "$run" </dev/null >"$W/bootstrap-$L.start" 2>&1
     rc=$?
     set -e
     tail -n 3 "$W/bootstrap-$L.start"
-    if [[ $rc -ne 0 ]]; then fails+=("$L: freebsd-bootstrap.sh didn't start ($rc)"); vm_off backotter 'mdo shutdown -p now'; continue; fi
+    if [[ $rc -ne 0 ]]; then fails+=("$L: $bs didn't start ($rc)"); vm_off backotter 'mdo shutdown -p now'; continue; fi
     st='' misses=0
-    while [[ -z $st ]] && ((SECONDS - t0 < 2400)); do
+    while [[ -z $st ]] && ((SECONDS - t0 < limit)); do
         sleep 15
-        if out=$(ON_T=30 on backotter 'mdo cat /var/run/backotter/freebsd-install.exit 2>/dev/null; true' </dev/null 2>/dev/null); then st=$out misses=0
+        if out=$(ON_T=30 on backotter "mdo cat $rf.exit 2>/dev/null; true" </dev/null 2>/dev/null); then st=$out misses=0
         elif ((++misses >= 20)); then break; fi
     done
-    on backotter 'mdo cat /var/run/backotter/freebsd-install.out' </dev/null | tr -d '\r' | sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' >"$W/bootstrap-$L.log" 2>&1 || true
-    echo "  freebsd-bootstrap.sh: exit ${st:-none} after $((SECONDS - t0)) s (bootstrap-$L.log)"
+    on backotter "mdo cat $rf.out" </dev/null | tr -d '\r' | sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' >"$W/bootstrap-$L.log" 2>&1 || true
+    [[ $L != ghostbsd-* ]] || on backotter 'mdo cat /var/run/backotter/ghostbsd-pc-sysinstall.log' </dev/null >"$W/pc-sysinstall-$L.log" 2>&1 || true
+    echo "  $bs: exit ${st:-none} after $((SECONDS - t0)) s (bootstrap-$L.log)"
     grep -E '^== |^NVRAM|BootNext' "$W/bootstrap-$L.log" | tail -n 8 || true
-    check "$L: the install ran to the end (exit 0, BKO-FREEBSD-INSTALL-OK)" sh -c "test '$st' = 0 && grep -qx BKO-FREEBSD-INSTALL-OK '$W/bootstrap-$L.log'"
-    entry=$(sed -n 's/^NVRAM: Boot\([0-9A-F]\{4\}\) FreeBSD, BootNext$/\1/p' "$W/bootstrap-$L.log")
+    check "$L: the install ran to the end (exit 0, $ok)" sh -c "test '$st' = 0 && grep -qx $ok '$W/bootstrap-$L.log'"
+    entry=$(sed -n "s/^NVRAM: Boot\([0-9A-F]\{4\}\) $label, BootNext\$/\1/p" "$W/bootstrap-$L.log")
     on backotter 'mdo efibootmgr -v' </dev/null >"$W/efibootmgr-$L.txt" 2>&1 || true
     # (ufs: scriptedpart puts the ESP after the swap, nda0p2.)
-    check "$L: BootNext is the new FreeBSD entry Boot${entry:-?}, on the ESP's \\efi\\freebsd\\loader.efi" \
-        sh -c "test -n '$entry' && grep -qx 'BootNext *: *$entry' '$W/efibootmgr-$L.txt' && grep -A1 -E '^[+ ]?Boot${entry}[* ] FreeBSD ' '$W/efibootmgr-$L.txt' | grep -qiE '(nda0p[0-9]+|gpt/efiboot0):/efi/freebsd/loader.efi'"
-    check "$L: nothing of nda0 mounted, no pool imported, no GELI attached, /mnt/bko-install gone" \
-        on backotter "! mount -p | grep -q '^/dev/nda0' && test -z \"\$(mdo zpool list -H 2>/dev/null)\" && test -z \"\$(mdo geli status -s 2>/dev/null)\" && test ! -e /mnt/bko-install" </dev/null
+    check "$L: BootNext is the new $label entry Boot${entry:-?}, on the ESP's loader" \
+        sh -c "test -n '$entry' && grep -qx 'BootNext *: *$entry' '$W/efibootmgr-$L.txt' && grep -A1 -E '^[+ ]?Boot${entry}[* ] $label ' '$W/efibootmgr-$L.txt' | grep -qiE '$file'"
+    check "$L: nothing of nda0 mounted, no pool imported, no GELI attached, /mnt/bko-install and the live system gone" \
+        on backotter "! mount -p | grep -q '^/dev/nda0' && test -z \"\$(mdo zpool list -H 2>/dev/null)\" && test -z \"\$(mdo geli status -s 2>/dev/null)\" && test ! -e /mnt/bko-install && ! mount -p | grep -q /tmp/bko-bs1-ghost && test ! -e /tmp/bko-bs1-ghost/live && test ! -s /var/run/backotter/ghostbsd-live.md" </dev/null
     check "$L: the lane drive is still at /mnt/bs1-backup, its media readable" \
-        on backotter "mount -p | grep -q '^/dev/ufs/BS1BSD[[:space:]]*/mnt/bs1-backup[[:space:]]' && mdo test -s $B/freebsd/media/offline/packagesite.pkg" </dev/null
-    check "$L: the keys and the passphrase are gone from the stick's /tmp" on backotter 'mdo sh -c "test ! -e /tmp/bko-bs1-install/keys -a ! -e /tmp/bko-bs1-install/geli"' </dev/null
+        on backotter "mount -p | grep -q '^/dev/ufs/BS1BSD[[:space:]]*/mnt/bs1-backup[[:space:]]' && mdo test -s $media" </dev/null
+    check "$L: the keys and the passphrase are gone from the stick's /tmp" on backotter "mdo sh -c 'test ! -e $tmpw/keys -a ! -e $tmpw/geli'" </dev/null
     if [[ $L == *-geli ]]; then
         on backotter "mdo sh -c 'cat >/tmp/bko-pw; grep -laF -f /tmp/bko-pw /var/run/backotter/freebsd-install.out /tmp/bsdinstall_log /tmp/bko-bs1-install/installerconfig; rm -f /tmp/bko-pw'" <"$PASS" >"$W/pw-stick-$L.txt" 2>&1 || true
         check "$L: the passphrase is in no install log or the installerconfig: $(tr '\n' ' ' <"$W/pw-stick-$L.txt")" test ! -s "$W/pw-stick-$L.txt"
@@ -318,7 +364,7 @@ for L in "${layouts[@]}"; do
     echo "== $L: the disk alone, from NVRAM"
     t0=$SECONDS
     vm "$L" disk
-    if ! wait_ssh root 600; then
+    if ! wait_ssh root "$([[ $L == ghostbsd-* ]] && echo 900 || echo 600)"; then
         fails+=("$L: the installed disk never answered on SSH (console-$L.log)")
         echo "  FAIL  the installed disk never answered on SSH (console-$L.log)"
         vm_off root 'shutdown -p now'
@@ -326,19 +372,33 @@ for L in "${layouts[@]}"; do
     fi
     echo "  ok    root's SSH, with the fixed host key, $((SECONDS - t0)) s after power-on"
     # shellcheck disable=SC2016  # expanded on the installed system
-    on root 'hostname; freebsd-version -ku; uname -r; efibootmgr -v; mount -p; swapctl -l; gpart show -l nda0; zpool list -v 2>/dev/null; zfs list 2>/dev/null; bectl list 2>/dev/null; geli status 2>/dev/null; ls /etc/ssh/ssh_host_*; pw usershow root; grep -i "^PermitRootLogin" /etc/ssh/sshd_config; cat /etc/rc.conf; echo "BOOT-LINK $(readlink /boot)"; grep -E "^(geli_|geom_eli_passphrase_prompt|vfs.root.mountfrom)" /boot/loader.conf; for p in $(geli status -s 2>/dev/null | awk "{ print \$3 }"); do echo "GELI-FLAGS $p $(geli dump /dev/$p 2>/dev/null | awk "\$1 == \"flags:\" { print \$2 }")"; done' </dev/null >"$W/$L-facts.txt" 2>&1 || true
+    on root 'hostname; freebsd-version -ku; uname -r; efibootmgr -v; mount -p; swapctl -l; gpart show -l nda0; zpool list -v 2>/dev/null; zfs list 2>/dev/null; bectl list 2>/dev/null; geli status 2>/dev/null; ls /etc/ssh/ssh_host_*; pw usershow root; grep -i "^PermitRootLogin" /etc/ssh/sshd_config; cat /etc/rc.conf; echo "BOOT-LINK $(readlink /boot)"; grep -E "^(geli_|geom_eli_passphrase_prompt|vfs.root.mountfrom)" /boot/loader.conf; for p in $(geli status -s 2>/dev/null | awk "{ print \$3 }"); do echo "GELI-FLAGS $p $(geli dump /dev/$p 2>/dev/null | awk "\$1 == \"flags:\" { print \$2 }")"; done; sed "s/^/OSREL /" /etc/os-release; sed "s/^/FSTAB /" /etc/fstab; ls /etc/rc.conf.d | sed "s/^/RCCONFD /"; ps -axo comm | sed "s/^/PROC /"; id tester 2>&1 | sed "s/^/TESTER /"; grep "^autologin" /usr/local/etc/lightdm/lightdm.conf 2>/dev/null | sed "s/^/LIGHTDM /"' </dev/null >"$W/$L-facts.txt" 2>&1 || true
     check "$L: host name a100" test "$(on root 'hostname -s' </dev/null)" = "$HOSTNAME_"
     cur=$(sed -n 's/^BootCurrent: *//p' "$W/$L-facts.txt")
     check "$L: the firmware booted Boot$cur, the bootstrap's Boot$entry" test -n "$entry" -a "$cur" = "$entry"
     check "$L: FreeBSD 15.1" grep -q '^15\.1-RELEASE' "$W/$L-facts.txt"
     check "$L: root's password locked" sh -c "grep -q '^root:\\*:' '$W/$L-facts.txt'"
     check "$L: one host key, the fixed one" sh -c "test \"\$(grep -c '^/etc/ssh/ssh_host_.*_key\$' '$W/$L-facts.txt')\" = 1 && grep -q '^/etc/ssh/ssh_host_ed25519_key\$' '$W/$L-facts.txt'"
-    check "$L: PermitRootLogin prohibit-password, sshd enabled, DHCP" sh -c "grep -q '^PermitRootLogin prohibit-password' '$W/$L-facts.txt' && grep -q '^sshd_enable=\"YES\"' '$W/$L-facts.txt' && grep -q '^ifconfig_DEFAULT=\"DHCP\"' '$W/$L-facts.txt'"
+    # (GhostBSD: per interface, as NetworkMgr writes it.)
+    dhcp=DEFAULT; [[ $L != ghostbsd-* ]] || dhcp=vtnet0
+    check "$L: PermitRootLogin prohibit-password, sshd enabled, DHCP" sh -c "grep -q '^PermitRootLogin prohibit-password' '$W/$L-facts.txt' && grep -q '^sshd_enable=\"YES\"' '$W/$L-facts.txt' && grep -q '^ifconfig_$dhcp=\"DHCP\"' '$W/$L-facts.txt'"
     # (zfsboot mounts it by its GPT label, /dev/gpt/efiboot0.)
     # (zfs-bootpool-geli: /boot is the link to bootpool/boot, so mount -p
     # shows /bootpool/boot/efi; its fstab entry is late, freebsd-bootstrap.sh.)
     check "$L: the ESP at /boot/efi" sh -c "grep -qE '^/dev/(nda0p[0-9]+|gpt/efiboot0)[[:space:]]+(/bootpool)?/boot/efi[[:space:]]+msdosfs' '$W/$L-facts.txt'"
     case $L in
+    ghostbsd-zfs) bes=$(on root 'bectl list -H | wc -l' </dev/null | tr -d ' ' || true)
+        f=$W/$L-facts.txt
+        check "ghostbsd-zfs: GhostBSD (os-release ID=ghostbsd)" grep -qE '^OSREL ID="?ghostbsd"?$' "$f"
+        check "ghostbsd-zfs: / is zroot/ROOT/default, one BE ($bes), swap on nda0p3" \
+            sh -c "grep -qE '^zroot/ROOT/default[[:space:]]+/[[:space:]]+zfs' '$f' && grep -qE '^/dev/nda0p3[[:space:]]' '$f' && test '$bes' = 1"
+        check "ghostbsd-zfs: /boot/efi is nda0p1, from fstab" grep -qE '^FSTAB /dev/nda0p1[[:space:]]+/boot/efi[[:space:]]+msdosfs' "$f"
+        check "ghostbsd-zfs: the user tester, and Setup Station off (no rc.conf.d/initial_setup)" \
+            sh -c "grep -q '^TESTER uid=' '$f' && ! grep -qx 'RCCONFD initial_setup' '$f'"
+        check "ghostbsd-zfs: lightdm running, nobody logged in by it" sh -c "grep -qx 'PROC lightdm' '$f' && ! grep -qE '^LIGHTDM autologin-user=.+' '$f'"
+        check "ghostbsd-zfs: ipfw's workstation rules let 22/tcp in" grep -qE '^firewall_myservices="?22/tcp' "$f"
+        t1=$SECONDS; on root true </dev/null >/dev/null 2>&1 || true
+        echo "  (an SSH login took $((SECONDS - t1)) s: F13's R5, mDNS lookups behind ipfw)" ;;
     zfs) bes=$(on root 'bectl list -H | wc -l' </dev/null | tr -d ' ' || true)
         check "zfs: / is zroot/ROOT/default, one BE ($bes), swap on nda0p2" \
             sh -c "grep -qE '^zroot/ROOT/default[[:space:]]+/[[:space:]]+zfs' '$W/$L-facts.txt' && grep -qE '^/dev/nda0p2[[:space:]]' '$W/$L-facts.txt' && test '$bes' = 1" ;;

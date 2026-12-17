@@ -60,8 +60,9 @@
 # dialog when one labelled FreeBSD exists, so this makes it: "FreeBSD", the
 # new ESP's \efi\freebsd\loader.efi (efibootmgr --create puts it first in
 # BootOrder, as the installer does), after deleting the entries labelled
-# FreeBSD that pointed at this disk's partitions before the wipe (the last
-# install's); then BootNext to it.  Prints BKO-FREEBSD-INSTALL-OK.
+# FreeBSD or GhostBSD (ghostbsd-bootstrap.sh's, F13) that pointed at this
+# disk's partitions before the wipe (the last install's); then BootNext to
+# it.  Prints BKO-FREEBSD-INSTALL-OK.
 
 set -eu
 PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
@@ -104,21 +105,28 @@ disk_of() {
         if [ "$p" = "$d" ] || echo "$p" | grep -Eq "^$d((p|s)[0-9]+[a-h]?)\$"; then echo "$d"; return 0; fi
     done
 }
-# entries_on GUIDS: the boot entries labelled $LABEL whose HD() node names one
-# of GUIDS (lower case, one per line, in a file).
+# entries_on GUIDS [LABELS]: the boot entries labelled one of LABELS (a
+# comma-separated list; $LABEL without one) whose HD() node names one of
+# GUIDS (lower case, one per line, in a file).
 entries_on() {
-    efibootmgr -v 2>/dev/null | awk -v l="$LABEL" -v f="$1" '
-        BEGIN { while ((getline g <f) > 0) if (g != "") want[g] = 1 }
+    efibootmgr -v 2>/dev/null | awk -v ls="${2:-$LABEL}" -v f="$1" '
+        BEGIN { while ((getline g <f) > 0) if (g != "") want[g] = 1; nl = split(ls, lab, ",") }
         match($0, /^[+ ]?Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][* ] /) {
             n = toupper(substr($0, RSTART + RLENGTH - 6, 4))
             d = substr($0, RSTART + RLENGTH)
-            if (index(d, l " ") != 1 || substr(d, length(l) + 2) !~ /^[A-Za-z]+\(/) next
+            ok = 0
+            for (i = 1; i <= nl; i++) { l = lab[i]; if (index(d, l " ") == 1 && substr(d, length(l) + 2) ~ /^[A-Za-z]+\(/) ok = 1 }
+            if (!ok) next
             h = tolower(d)
             if (match(h, /hd\([0-9]+,gpt,[0-9a-f-]+/)) {
                 g = substr(h, RSTART, RLENGTH); sub(/.*,/, "", g)
                 if (g in want) print n
             }
         }'
+}
+# entry_label N: Boot N's label (its description's first word).
+entry_label() {
+    efibootmgr -v 2>/dev/null | sed -n "s/^[+ ]\{0,1\}Boot$1[* ] \([^ ]*\) .*/\1/p" | head -n 1
 }
 # clear_part P: what the last install left on its partition P, before the
 # new layout's partitions are laid over it: ZFS labels and GELI metadata
@@ -185,8 +193,9 @@ if [ "${1:-}" = --run ]; then
     mount -t msdosfs -o ro "/dev/$esp" "$W/esp"
     loader=$W/esp/efi/freebsd/loader.efi
     if [ ! -s "$loader" ]; then umount "$W/esp"; echo "no efi/freebsd/loader.efi on $esp"; exit 1; fi
-    for n in $(entries_on "$W/stale-guids"); do
-        echo "  deleting Boot$n, the last install's $LABEL entry on $DISK"
+    # (GhostBSD's too: the lane's other install, ghostbsd-bootstrap.sh.)
+    for n in $(entries_on "$W/stale-guids" "FreeBSD,GhostBSD"); do
+        echo "  deleting Boot$n, the last install's $(entry_label "$n") entry on $DISK"
         efibootmgr -B -b "$n" >/dev/null
     done
     efibootmgr -v 2>/dev/null | sed -n 's/^[+ ]\{0,1\}Boot\([0-9A-Fa-f]\{4\}\).*/\1/p' | sort >"$W/before"

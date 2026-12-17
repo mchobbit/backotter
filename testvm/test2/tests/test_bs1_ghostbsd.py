@@ -1,0 +1,426 @@
+"""BackShot1's GhostBSD install and its branches (docs/design/freebsd-bs1.md,
+"GhostBSD, the follow-on", F13): what ghostbsd-bootstrap.sh refuses before it
+touches anything, the helpers it shares with freebsd-bootstrap.sh, the boot
+entries it deletes, Install Station's configuration it writes, its
+efibootmgr and kldload shims, the driver's `stage --rescue` with the ISO,
+and bs1-adopt's and bs1-common-freebsd's GhostBSD lines (ipfw's
+"workstation" rules, LightDM's autologin).  Fakes only, no root."""
+
+import os
+import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+if os.geteuid() == 0:
+    raise unittest.SkipTest("BackShot1's tests don't run as root")
+
+TESTS = Path(__file__).resolve().parent
+RW = TESTS.parent.parent / "realworld"
+BS1 = RW / "backshot1"
+GB = RW / "ghostbsd-bootstrap.sh"
+FB = RW / "freebsd-bootstrap.sh"
+TEXT = GB.read_text()
+BASH = shutil.which("bash")
+BSDTAR = shutil.which("bsdtar")
+SHARED = ("ident", "providers", "umass", "disk_of", "entries_on", "entry_label", "clear_part", "part_guids")
+
+
+def exe(p, text):
+    p.write_text(text)
+    p.chmod(0o755)
+
+
+def sh_function(text, name):
+    """NAME's text in a sh file: from `NAME() {` to the first `}` alone on
+    a line, or the one line of a one-line function."""
+    m = re.search(rf"^{re.escape(name)}\(\) {{\n.*?^}}\n", text, re.M | re.S)
+    if m:
+        return m.group(0)
+    m = re.search(rf"^{re.escape(name)}\(\) {{ .*}}\n", text, re.M)
+    assert m, f"no function {name}"
+    return m.group(0)
+
+
+def heredoc(text, opener):
+    """The body of the heredoc whose opening line is OPENER."""
+    i = text.index(opener + "\n") + len(opener) + 1
+    return text[i:text.index("\nEOF\n", i) + 1]
+
+
+class Refusals(unittest.TestCase):
+    def run_it(self, *args):
+        return subprocess.run(["sh", str(GB), *args], capture_output=True, text=True, timeout=10)
+
+    def test_usage(self):
+        r = self.run_it("S", "zfs")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("usage: ghostbsd-bootstrap.sh SERIAL LAYOUT MEDIA_DIR KEYS_DIR HOSTNAME [--no-drm] [--stock-esp]", r.stderr)
+
+    def test_unknown_option(self):
+        r = self.run_it("S", "zfs", "/m", "/k", "a100", "--drm")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("usage:", r.stderr)
+
+    def test_not_freebsd(self):
+        r = self.run_it("S", "zfs", "/m", "/k", "a100", "--no-drm", "--stock-esp")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertRegex(r.stderr, r"this is \w+, not FreeBSD")
+
+    def test_layouts_and_live_leftovers(self):
+        self.assertIn('case $LAYOUT in zfs) ;; *) die "LAYOUT is zfs', TEXT)
+        # An earlier run's live pool and md are named, not taken over.
+        self.assertIn('grep -qx "$LIVEPOOL"', TEXT)
+        self.assertIn("is still attached, an earlier run's live system", TEXT)
+
+
+class Shared(unittest.TestCase):
+    """The disk and NVRAM helpers are freebsd-bootstrap.sh's, word for word:
+    each script runs alone from the drive, so they are copies, kept so."""
+
+    def test_word_for_word(self):
+        f = FB.read_text()
+        for n in SHARED:
+            self.assertEqual(sh_function(TEXT, n), sh_function(f, n), n)
+
+    def test_both_delete_freebsd_and_ghostbsd_entries(self):
+        self.assertIn('entries_on "$W/stale-guids" "FreeBSD,GhostBSD"', FB.read_text())
+        self.assertIn("OLD_LABELS=FreeBSD,GhostBSD", TEXT)
+        self.assertIn('entries_on "$W/disk-guids" "$OLD_LABELS"', TEXT)
+
+
+class EntriesOn(unittest.TestCase):
+    """entries_on with a list of labels: the last install's entry is
+    FreeBSD's or GhostBSD's, whichever lane ran last on the disk."""
+
+    EFI = """BootCurrent: 0001
+BootOrder  : 0005, 0003, 0001
++Boot0001* UEFI QEMU QEMU USB HARDDRIVE STICK PciRoot(0x0)/Pci(0x3,0x0)/USB(0x0,0x0)
+ Boot0003* FreeBSD HD(1,GPT,90DC2E1D-F345-11F1-83AA-00E04C6823C3,0x28,0x82000)/File(\\efi\\freebsd\\loader.efi)
+                      nda0p1:/efi/freebsd/loader.efi (null)
+ Boot0005* GhostBSD HD(1,GPT,90dc2e1d-f345-11f1-83aa-00e04c6823c3,0x28,0x82000)/File(\\EFI\\ghostbsd\\BOOTX64.EFI)
+ Boot0006* GhostBSD HD(1,GPT,11111111-2222-3333-4444-555555555555,0x28,0x82000)/File(\\EFI\\ghostbsd\\BOOTX64.EFI)
+ Boot0007* GhostBSD Live HD(1,GPT,90dc2e1d-f345-11f1-83aa-00e04c6823c3,0x28,0x82000)/File(\\EFI\\BOOT\\BOOTX64.EFI)
+ Boot0030* UEFI OS HD(1,GPT,90dc2e1d-f345-11f1-83aa-00e04c6823c3,0x28,0x82000)/File(\\EFI\\BOOT\\BOOTX64.EFI)
+"""
+
+    def run_fn(self, call, label="GhostBSD"):
+        t = Path(tempfile.mkdtemp(prefix="bs1-gent-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        (t / "bin").mkdir()
+        (t / "efi.txt").write_text(self.EFI)
+        exe(t / "bin/efibootmgr", f'#!/bin/sh\ncat "{t}/efi.txt"\n')
+        (t / "guids").write_text("90dc2e1d-f345-11f1-83aa-00e04c6823c3\n")
+        fns = sh_function(TEXT, "entries_on") + sh_function(TEXT, "entry_label")
+        r = subprocess.run(["sh", "-c", f'LABEL={label}\n{fns}\n{call}', "sh", str(t / "guids")],
+                           capture_output=True, text=True, timeout=10, env={"PATH": f"{t}/bin:{os.environ['PATH']}"})
+        return r.stdout.split()
+
+    def test_both_labels(self):
+        self.assertEqual(self.run_fn('entries_on "$1" FreeBSD,GhostBSD'), ["0003", "0005"])
+
+    def test_default_label_alone(self):
+        self.assertEqual(self.run_fn('entries_on "$1"'), ["0005"])
+        self.assertEqual(self.run_fn('entries_on "$1"', label="FreeBSD"), ["0003"])
+
+    def test_entry_label(self):
+        self.assertEqual(self.run_fn("entry_label 0005; entry_label 0003"), ["GhostBSD", "FreeBSD"])
+
+
+class Helpers(unittest.TestCase):
+    def call(self, fn, script, stdin=None):
+        return subprocess.run(["sh", "-c", sh_function(TEXT, fn) + script], input=stdin, capture_output=True, text=True, timeout=10)
+
+    def test_iso_sha(self):
+        t = Path(tempfile.mkdtemp(prefix="bs1-gsha-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        h = "477ff4c7f042ec7e5a6fe5c2b8894b6b805b14738c2d086e9b0163ba6034cff9"
+        (t / "a").write_text(f"SHA256 (GhostBSD-26.2-R15.1p6.iso) = {h}\n")
+        (t / "b").write_text(f"{h.upper()}  GhostBSD-26.2-R15.1p6.iso\n")
+        (t / "c").write_text("nothing\n")
+        r = self.call("iso_sha", f'iso_sha "{t}/a"; iso_sha "{t}/b"; echo "[$(iso_sha "{t}/c")]"')
+        self.assertEqual(r.stdout.split(), [h, h, "[]"])
+
+    def test_zfs_mm(self):
+        v = "zfs-2.4.2-1-FreeBSD_g6330a45b0\nzfs-kmod-2.4.4-FreeBSD_gabcdef\n"
+        self.assertEqual(self.call("zfs_mm", "zfs_mm zfs", v).stdout.strip(), "2.4")
+        self.assertEqual(self.call("zfs_mm", "zfs_mm zfs-kmod", v).stdout.strip(), "2.4")
+        self.assertEqual(self.call("zfs_mm", "zfs_mm zfs-kmod", "zfs-kmod-2.3.1\n").stdout.strip(), "2.3")
+
+
+class Config(unittest.TestCase):
+    """The pc-sysinstall configuration: Install Station's, with BackShot1's
+    two lines after its runCommands."""
+
+    cfg = heredoc(TEXT, '    cat >"$T/pcinstall.cfg" <<EOF')
+
+    def test_install_station_keys(self):
+        for line in ("installMode=fresh", "installType=GhostBSD", "installMedium=livezfs", "packageType=livezfs",
+                     "zpoolName=zroot", "beName=default", "ashift=12", "partition=ALL", "partscheme=GPT",
+                     "bootManager=none", "efiLoader=none", "disk0-part=ZFS $zmb $DATASETS", "disk0-part=SWAP 0 none",
+                     "commitDiskPart", "commitDiskLabel", "hostname=installed",
+                     "runCommand=sysrc -f /etc/rc.conf.d/initial_setup initial_setup_enable=YES"):
+            self.assertIn(line + "\n", self.cfg)
+
+    def test_datasets_are_install_stations(self):
+        m = re.search(r"^DATASETS='(.*)'$", TEXT, re.M)
+        ds = m.group(1).split(",")
+        self.assertEqual(ds[0], "/")
+        self.assertIn("/home(mountpoint=/home)", ds)
+        self.assertIn("/tmp(mountpoint=/tmp|exec=on|setuid=off)", ds)
+        self.assertIn("/var(mountpoint=/var|canmount=off)", ds)
+        self.assertEqual(len(ds), 12)
+
+    def test_order(self):
+        lines = self.cfg.splitlines()
+        last_cmd = max(i for i, x in enumerate(lines) if x.startswith("runCommand="))
+        ext = lines.index("runExtCommand=cp -Rp /tmp/bko/keys \\${FSMNT}/tmp/bko-bs1-keys")
+        script = lines.index("runScript=/tmp/bko/post-install.sh")
+        self.assertLess(last_cmd, ext)
+        self.assertLess(ext, script)
+        self.assertEqual(script, len(lines) - 1)
+        self.assertLess(lines.index("commitDiskPart"), lines.index("disk0-part=ZFS $zmb $DATASETS"))
+
+    def test_sizes_as_install_station(self):
+        self.assertIn("zmb=$((mb - 512 - swapmb - 100))", TEXT)
+        self.assertIn("swapmb=$(( $(sysctl -n hw.realmem) / 1048576 ))", TEXT)
+
+
+class PostInstall(unittest.TestCase):
+    """post-install.sh as the bootstrap writes it: two quoted heredocs with
+    the run's values between them."""
+
+    @classmethod
+    def setUpClass(cls):
+        i = TEXT.index('    } >"$T/post-install.sh"')
+        j = TEXT.rindex("    {\n        cat <<'EOF'\n#!/bin/sh\n# BackShot1's post-install", 0, i)
+        parts = re.findall(r"cat <<'EOF'\n(.*?\n)EOF\n", TEXT[j:i], re.S)
+        assert len(parts) == 2, len(parts)
+        cls.post = parts[0] + "HOST=a100 DISK=nda0 NICS='vtnet0' NODRM=no STOCKESP=no\n" + parts[1]
+        cls.values = re.search(r'^        echo "(HOST=.*)"$', TEXT[j:i], re.M).group(1)
+
+    def test_setup_station_off_and_the_way_in(self):
+        for s in ("rm -f /etc/rc.conf.d/initial_setup /etc/wall_cmos_clock", "pw usermod root -h -",
+                  'sysrc "ifconfig_$n=DHCP"', "sysrc sshd_enable=YES sshd_rsa_enable=NO sshd_ecdsa_enable=NO",
+                  "PermitRootLogin prohibit-password", 'firewall_myservices="22/tcp"',
+                  "rm -rf /usr/local/etc/pkg/repos/XDrivers.conf /xdrivers", "pw useradd tester",
+                  'echo "BACKOTTER-POST-INSTALL: OK"'):
+            self.assertIn(s, self.post)
+        self.assertNotIn("ifconfig_DEFAULT", self.post)
+        # The desktop stays: nothing deletes packages or turns lightdm off.
+        self.assertNotIn("pkg delete", self.post)
+        self.assertIn("sysrc lightdm_enable=YES", self.post)
+
+    def test_keys_removed_whatever_happens(self):
+        self.assertIn("""trap 'rm -rf "$k"; umount /dev' EXIT""", self.post)
+
+    def test_esp_and_drm_switches(self):
+        self.assertIn('if [ "$STOCKESP" = no ]; then', self.post)
+        self.assertIn("\\t/boot/efi\\tmsdosfs\\trw\\t2\\t2\\n", self.post)
+        self.assertIn('if [ "$NODRM" = yes ]; then sysrc -f /etc/rc.conf.d/xconfig xconfig_enable=NO; fi', self.post)
+
+    def test_post_install_parses(self):
+        r = subprocess.run(["sh", "-n"], input=self.post, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.post.startswith("#!/bin/sh\n"))
+        self.assertEqual(self.values, "HOST=$HOST DISK=$DISK NICS='$nics' NODRM=$NODRM STOCKESP=$STOCKESP")
+
+
+class Shims(unittest.TestCase):
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="bs1-gshim-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        (self.t / "bin").mkdir()
+        self.log = self.t / "shim.log"
+        exe(self.t / "real", f'#!/bin/sh\necho "real $*"\n')
+
+    def shim(self, name, *args):
+        p = self.t / name
+        exe(p, heredoc(TEXT, f'    cat >"$T/bin/{name}" <<\'EOF\''))
+        return subprocess.run(["sh", str(p), *args], capture_output=True, text=True, timeout=10,
+                              env={"PATH": f"{self.t}/bin:{os.environ['PATH']}", "BKO_SHIM_LOG": str(self.log),
+                                   "BKO_SHIM_REAL": str(self.t / "real")})
+
+    def test_efibootmgr_lists_through_and_logs_changes(self):
+        r = self.shim("efibootmgr", "-v")
+        self.assertEqual(r.stdout, "real -v\n")
+        for args in (["-c", "-l", "/mnt/boot/efi/EFI/ghostbsd/BOOTX64.EFI", "-L", "GhostBSD"], ["-B", "-b", "0005"],
+                     ["-a", "-b", "0005"], ["-n", "-b", "0005"], ["--create", "--loader", "x", "--label", "GhostBSD"]):
+            r = self.shim("efibootmgr", *args)
+            self.assertEqual((r.returncode, r.stdout), (0, ""), args)
+        self.assertEqual(self.log.read_text().splitlines()[0], "-c -l /mnt/boot/efi/EFI/ghostbsd/BOOTX64.EFI -L GhostBSD")
+        self.assertEqual(len(self.log.read_text().splitlines()), 5)
+
+    def test_kldload_skips_what_the_kernel_has(self):
+        exe(self.t / "bin/kldstat", '#!/bin/sh\n[ "$2" = -m ] && [ "$3" = efirt ] && exit 0\n[ "$2" = -n ] && [ "$3" = zfs ] && exit 0\nexit 1\n')
+        r = self.shim("kldload", "efirt")
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        r = self.shim("kldload", "-n", "/boot/kernel/zfs.ko")
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        r = self.shim("kldload", "geom_uzip")
+        self.assertEqual(r.stdout, "real geom_uzip\n")
+        self.assertEqual(len(self.log.read_text().splitlines()), 2)
+
+    def test_nvram_request_is_checked(self):
+        # The bootstrap's own entry is what pc-sysinstall asked for.
+        self.assertIn('grep -Eiq \'/efi/ghostbsd/bootx64\\.efi( |$)\'', TEXT)
+        self.assertIn("PATH=/tmp/bko/bin:", TEXT)
+
+
+class Teardown(unittest.TestCase):
+    """The live system goes on any exit; a mount left under it is never
+    removed by rm -rf (pc-sysinstall's new system mounts under it)."""
+
+    def test_no_rm_rf_of_the_live_root(self):
+        self.assertNotRegex(TEXT, r'rm -rf "\$C"')
+        self.assertIn("""trap 'set +e; live_down "$DISK"; rm -rf "$W/keys"; rmdir "$C" 2>/dev/null; echo "$rc" >"$W/rc"' EXIT""", TEXT)
+
+    def test_live_system_before_the_disk(self):
+        run = TEXT[TEXT.index('if [ "${1:-}" = --run ]; then'):]
+        sha = run.index('got=$(sha256 -q "$ISO")')
+        recv = run.index("zfs recv -u -F")
+        clear = run.index('clear_part "$p"')
+        pcs = run.index("pc-sysinstall -c /tmp/bko/pcinstall.cfg")
+        nv = run.index("efibootmgr --create --activate")
+        self.assertLess(sha, recv)
+        self.assertLess(recv, clear)
+        self.assertLess(clear, pcs)
+        self.assertLess(pcs, nv)
+        self.assertLess(run.index('live_down "$DISK"\n'), nv)
+
+    def test_mounts_under(self):
+        t = Path(tempfile.mkdtemp(prefix="bs1-gmnt-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        (t / "bin").mkdir()
+        exe(t / "bin/mount", "#!/bin/sh\nprintf '%s\\n' '/dev/da0s2a\t/\tufs\trw\t1\t1' 'bkoghostlive\t/tmp/bko-bs1-ghost/live\tzfs\trw\t0\t0' "
+                             "'devfs\t/tmp/bko-bs1-ghost/live/dev\tdevfs\trw\t0\t0' 'zroot/ROOT/default\t/tmp/bko-bs1-ghost/live/mnt\tzfs\trw\t0\t0' "
+                             "'zroot/home\t/tmp/bko-bs1-ghost/live/mnt/home\tzfs\trw\t0\t0' 'x\t/tmp/bko-bs1-ghost/livex\tzfs\trw\t0\t0'\n")
+        r = subprocess.run(["sh", "-c", sh_function(TEXT, "mounts_under") + "mounts_under /tmp/bko-bs1-ghost/live"],
+                           capture_output=True, text=True, timeout=10, env={"PATH": f"{t}/bin:{os.environ['PATH']}"})
+        self.assertEqual(r.stdout.split(), ["/tmp/bko-bs1-ghost/live/mnt/home", "/tmp/bko-bs1-ghost/live/mnt",
+                                            "/tmp/bko-bs1-ghost/live/dev", "/tmp/bko-bs1-ghost/live"])
+
+
+@unittest.skipUnless(BASH and BSDTAR, "needs bash and bsdtar")
+class StageRescue(unittest.TestCase):
+    """stage --rescue puts the GhostBSD bootstrap in backshot1/ghostbsd/ and
+    TOOLS_DIR/ghostbsd/media (the ISO and its .sha256) beside it."""
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="bs1-gstg-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        for d in ("bin", "keys", "state", "tmp", "tools/freebsd/media/offline", "tools/ghostbsd/media"):
+            (self.t / d).mkdir(parents=True)
+        for f in ("id_ed25519", "known_hosts", "id_ed25519.pub", "ssh_host_ed25519_key", "ssh_host_ed25519_key.pub"):
+            (self.t / "keys" / f).write_text("x\n")
+        (self.t / "state/rescue-ip").write_text("192.0.2.9\n")
+        for b in ("bko-holt", "rustic-bko"):
+            exe(self.t / "tools" / b, "#!/bin/sh\n")
+        (self.t / "tools/freebsd/media/offline/packagesite.pkg").write_text("p\n")
+        (self.t / "tools/ghostbsd/media/GhostBSD-26.2-R15.1p6.iso").write_bytes(b"iso" * 1000)
+        (self.t / "tools/ghostbsd/media/GhostBSD-26.2-R15.1p6.iso.sha256").write_text("SHA256 (GhostBSD-26.2-R15.1p6.iso) = x\n")
+        self.conf = self.t / "c.conf"
+        self.conf.write_text("SOURCE_HOST=a100\nLANE_OS=freebsd\nINTERNAL_SERIAL=S\nBACKUP_LABEL=BS1BSD\nLANE_SERIAL=L\nSTICK_SERIAL=T\n")
+        exe(self.t / "bin/ssh", """#!/bin/sh
+for a; do l=$a; done
+case $l in
+*guard*) cat >/dev/null ;;
+*tar\\ -xpf*) cat >"$T/stage.tar" ;;
+*) ;;
+esac
+""")
+
+    def test_bootstrap_and_media_staged(self):
+        r = subprocess.run([BASH, str(BS1 / "backshot1"), "stage", "--rescue", str(self.t / "tools")],
+                           capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+                           env={"PATH": f"{self.t}/bin:{os.environ['PATH']}", "T": str(self.t), "BS1_CONF": str(self.conf),
+                                "BS1_KEYS": str(self.t / "keys"), "BS1_STATE": str(self.t / "state"), "HOME": str(self.t),
+                                "TMPDIR": str(self.t / "tmp")})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with tarfile.open(self.t / "stage.tar") as tf:
+            members = {m.name.lstrip("./"): m for m in tf.getmembers()}
+        n = "ghostbsd/ghostbsd-bootstrap.sh"
+        self.assertIn(n, members)
+        self.assertEqual(members[n].mode & 0o777, 0o755)
+        self.assertEqual(members[n].uid, 0)
+        self.assertEqual(members[n].size, GB.stat().st_size)
+        iso = members["ghostbsd/media/GhostBSD-26.2-R15.1p6.iso"]
+        self.assertTrue(iso.isfile())
+        self.assertEqual(iso.size, 3000)
+        self.assertIn("ghostbsd/media/GhostBSD-26.2-R15.1p6.iso.sha256", members)
+        self.assertIn("freebsd/freebsd-bootstrap.sh", members)
+        # The temporary tree is gone; the ISO in TOOLS_DIR is as it was.
+        self.assertEqual(list((self.t / "tmp").iterdir()), [])
+        self.assertEqual((self.t / "tools/ghostbsd/media/GhostBSD-26.2-R15.1p6.iso").read_bytes(), b"iso" * 1000)
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class Adopt(unittest.TestCase):
+    """bs1-adopt on GhostBSD: ipfw is FreeBSD's firewall_enable (GhostBSD's
+    "workstation" rules), named, never changed; LightDM's autologin named."""
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="bs1-gadopt-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        (self.t / "bin").mkdir()
+
+    def adopt(self, rc_conf, fn, call, lightdm=None):
+        (self.t / "rc").write_text(rc_conf)
+        exe(self.t / "bin/sysrc", f'#!/bin/sh\n[ "$1" = -n ] || exit 9\nsed -n "s/^$2=\\"\\{{0,1\\}}\\([^\\"]*\\)\\"\\{{0,1\\}}$/\\1/p" "{self.t}/rc" | grep . || exit 1\n')
+        lib = (Path(BS1 / "bs1-adopt").read_text())
+        body = "\n".join(re.search(rf"^{n}\(\) {{\n.*?^}}\n", lib, re.M | re.S).group(0) for n in fn)
+        conf = self.t / "lightdm.conf"
+        conf.write_text(lightdm or "[Seat:*]\ngreeter-session=slick-greeter\n")
+        script = f'set -euo pipefail\ninit=bsd SOURCE_HOST=a100 LIGHTDM_CONF="{conf}"\n{body}\n{call}\n'
+        return subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=20,
+                              env={"PATH": f"{self.t}/bin:{os.environ['PATH']}"})
+
+    def test_workstation_with_ssh(self):
+        r = self.adopt('firewall_enable="YES"\nfirewall_type="workstation"\nfirewall_myservices="22/tcp"\n', ["open_firewall"], "open_firewall")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("22/tcp is in firewall_myservices", r.stdout)
+        self.assertIn("BS1_HOST", r.stdout)
+        self.assertEqual(r.stderr, "")
+
+    def test_workstation_without_ssh(self):
+        r = self.adopt('firewall_enable="YES"\nfirewall_type="workstation"\nfirewall_myservices="80/tcp"\n', ["open_firewall"], "open_firewall")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("no 22/tcp in firewall_myservices", r.stderr)
+
+    def test_other_ipfw_and_pf_named(self):
+        r = self.adopt('firewall_enable="YES"\nfirewall_type="/etc/my.rules"\npf_enable="YES"\n', ["open_firewall"], "open_firewall")
+        self.assertIn("ipfw is enabled", r.stderr)
+        self.assertIn("pf is enabled", r.stderr)
+
+    def test_no_firewall(self):
+        r = self.adopt("", ["open_firewall"], "open_firewall")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+
+    def test_autologin(self):
+        r = self.adopt("", ["desktop_autologin"], 'desktop_autologin && echo "rc 0" || echo "rc $?"')
+        self.assertEqual(r.stdout.split(), ["rc", "1"])
+        r = self.adopt("", ["desktop_autologin"], "desktop_autologin", lightdm="[Seat:*]\nautologin-user=tester\nautologin-session=mate\n")
+        self.assertEqual(r.stdout.strip(), "tester")
+        r = self.adopt("", ["desktop_autologin"], 'desktop_autologin || echo none', lightdm="[Seat:*]\n#autologin-user=tester\nautologin-user=\n")
+        self.assertEqual(r.stdout.strip(), "none")
+
+    def test_desktop_note(self):
+        r = self.adopt("", ["desktop_autologin", "bsd_desktop_note"], "bsd_desktop_note",
+                       lightdm="[Seat:*]\nautologin-user=tester\n")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("LightDM logs tester in at every boot", r.stderr)
+        r = self.adopt("", ["desktop_autologin", "bsd_desktop_note"], "bsd_desktop_note")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertIn("LightDM logs nobody in", r.stdout)
+
+    def test_bs1_common_freebsd_has_the_same(self):
+        a = re.search(r"^desktop_autologin\(\) {\n.*?^}\n", (BS1 / "bs1-adopt").read_text(), re.M | re.S).group(0)
+        c = re.search(r"^desktop_autologin\(\) {\n.*?^}\n", (BS1 / "bs1-common-freebsd").read_text(), re.M | re.S).group(0)
+        self.assertEqual(a, c)
+
+
+if __name__ == "__main__":
+    unittest.main()

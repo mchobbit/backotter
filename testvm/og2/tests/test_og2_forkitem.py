@@ -171,10 +171,10 @@ class T2Rows(og2test.Og2Case):
 
 class Cli(og2test.Og2Case):
     def test_later_words_name_their_step(self):
-        for w, step in (("check-weak", "OG2-10"),):
-            rc, out, err = og2test.run_cli([w, "x"])
-            self.assertEqual(rc, 3, w)
-            self.assertIn(f"built in {step}", err)
+        cli = og2test.load_cli()
+        self.assertEqual(cli.LATER, {})                  # check-weak came with OG2-10 (test_og2_s6.py)
+        cli.LATER["later-word"] = "OG2-99"
+        self.assertEqual(cli.later("later-word")(None), 3)
 
     def test_status_and_stop_without_dispatch(self):
         rc, out, err = og2test.run_cli(["status"])

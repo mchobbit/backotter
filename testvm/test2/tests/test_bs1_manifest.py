@@ -825,7 +825,9 @@ class FreeBsdChurn(unittest.TestCase):
     difference, with what changed."""
 
     BOOT = ["var/run/dmesg.boot", "var/run/ld-elf.so.hints", "boot/entropy", "var/db/entropy/saved-entropy.1",
-            "var/db/dhclient.leases.vtnet0", "root/.sh_history", "entropy", "var/db/pkg/local.sqlite-shm"]
+            "var/db/dhclient.leases.vtnet0", "root/.sh_history", "entropy", "var/db/pkg/local.sqlite-shm",
+            # GhostBSD's (F13): ntpd's PID file, pkg_triggers' writes to the package database.
+            "var/db/ntp/ntpd.pid", "var/db/pkg/local.sqlite", "var/db/pkg/local.sqlite-wal"]
 
     def setUp(self):
         self.t = Path(tempfile.mkdtemp())

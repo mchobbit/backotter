@@ -362,10 +362,12 @@ class Dump(Base):
         self.assertEqual(
             self.why("bko-holt dump: source open mounted ZFS boot environments for the backup at places this dump"
                      " doesn't list them at: rpool/ROOT/tank at /run/bko-be/tank (the dump: at /run/bko-be/rpool/ROOT/tank)"
-                     "; export the other pools\n"),
+                     "; a restore would leave their files beside them, not in them; the dump also counts the pools"
+                     " imported beside them (tank), which changes their places: export those and back up again\n"),
             "bko-holt can't back this system up as it is: source open mounted ZFS boot environments for the backup at"
             " places this dump doesn't list them at: rpool/ROOT/tank at /run/bko-be/tank (the dump: at"
-            " /run/bko-be/rpool/ROOT/tank); export the other pools")
+            " /run/bko-be/rpool/ROOT/tank); a restore would leave their files beside them, not in them; the dump also"
+            " counts the pools imported beside them (tank), which changes their places: export those and back up again")
 
     def test_other_failures_as_before(self):
         self.assertEqual(self.why("bko-holt dump: something else\n"), "bko-holt dump failed")

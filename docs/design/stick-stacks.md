@@ -1625,7 +1625,10 @@ and test_bs2_slim lacked deepin25 (main fails it too, 536d3aa3).
   restore leaves them in the target's /run/bko-be and the BEs empty).
   `report::tree_bes_refusal` makes the chrooted dump refuse when a
   dataset of the state's `tree_bes` isn't a backup source at its very
-  path (chroot_dump says why); no restore output changes.
+  path (chroot_dump says why); no restore output changes.  Its message
+  names each BE once by its root, a few and "and N more", and blames
+  what the dump shows: its ZFS tools' error, else the pools imported
+  beside the opener's (export those), else nothing (a bug to report).
 
 - illumos' min-ashift (pre-existing): a pool whose ashift property is 0
   (automatic) is made under the least ashift its vdevs' labels have

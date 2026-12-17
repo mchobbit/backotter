@@ -20,6 +20,7 @@ the caller gives.  check_item(): an item dir is complete (§5.5).
 
 prompt(): at Report, the items copied to NOTES_DIR/out/fork-items/ and PROMPT.md written there
 from the §5.5 template; it lists every item dir once and only dirs it has just checked exist.
+Its tool versions: --restic-ver/--rustic-ver where given, else the items' own (versions_of()).
 DEST is m@bigfoot.local on Bigfoot, the launch input handoff_ssh on the Mac (required there).
 """
 
@@ -221,6 +222,39 @@ def item_line(d):
     return sig, sev, summ
 
 
+def item_tool(d):
+    """(tool, version) from an item dir's README.md ("- tool: rustic-bko 0.10.3+backotter.5"), or (None, None)."""
+    try:
+        with open(os.path.join(d, "README.md"), encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("- tool: "):
+                    parts = line.split(": ", 1)[1].split()
+                    if parts and parts[0] not in ("None", "-"):
+                        ver = parts[1] if len(parts) > 1 and parts[1] not in ("None", "-", "?") else None
+                        return parts[0], ver
+    except OSError:
+        pass
+    return None, None
+
+
+UNKNOWN = (None, "", "?")
+
+
+def versions_of(dirs, given=None):
+    """{restic, rustic}: GIVEN's where known (--restic-ver, --rustic-ver), else the items' own (each
+    item's README records its fork build: write() and write_t2_row()), several joined with " / ",
+    else "?"."""
+    out = {}
+    for tool in ("restic", "rustic"):
+        g = (given or {}).get(tool)
+        if g not in UNKNOWN:
+            out[tool] = g
+            continue
+        seen = sorted({v for t, v in (item_tool(d) for d in dirs) if t and v and t.split("-")[0] == tool})
+        out[tool] = " / ".join(seen) if seen else "?"
+    return out
+
+
 def dest_for(controller=None, handoff_ssh=None):
     """§5.5's DEST: Bigfoot's own, or the Mac's handoff_ssh (required there)."""
     c = controller or ("linux-og" if short_host() == "bigfoot" else "mac-main")
@@ -244,8 +278,9 @@ def prompt(notes_dir, label, round_, versions, dest, root=None):
         shutil.copytree(os.path.join(src, n), dst, symlinks=True)
     present = [n for n in names if os.path.isfile(os.path.join(out, n, "README.md"))]
     abs_out = os.path.abspath(out)
+    versions = versions_of([os.path.join(out, n) for n in present], versions)
     lines = [f"For the restic/rustic forks' team: OtterGrind2 run {label} (round {round_},",
-             f"restic-bko {versions.get('restic', '?')}, rustic-bko {versions.get('rustic', '?')}) found "
+             f"restic-bko {versions['restic']}, rustic-bko {versions['rustic']}) found "
              f"{len(present)} fork items, read-only evidence on",
              f"{dest} (ssh) in {abs_out}. Copy them; never modify, delete or run anything there.",
              "Build and test scripts are deliberately not in any repo: each item carries",

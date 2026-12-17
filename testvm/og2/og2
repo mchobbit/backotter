@@ -37,6 +37,7 @@
         a t2 fork row's item (user-fork, §8.3); prints {"sig", "dir", "problems"}
   og2 fork-prompt --notes DIR --label L --round R [--restic-ver V --rustic-ver V]
                   [--controller linux-og|mac-main] [--handoff-ssh DEST]   PROMPT.md (§5.5)
+                  (versions not given: the items' own, from their README.md)
   og2 grind CYCLE --wall W --hosts H,H   by hand (§8.8): dispatch, collect, dedup, ledger rows
   og2 merge-findings DIR            union another controller's store into ours (the user's OK)
   og2 ledger-flush RUN              write a run's held ledger rows once t2 knows family og2
@@ -784,8 +785,8 @@ def parser():
     p.add_argument("--notes", required=True)
     p.add_argument("--label", required=True)
     p.add_argument("--round", required=True)
-    p.add_argument("--restic-ver", default="?")
-    p.add_argument("--rustic-ver", default="?")
+    p.add_argument("--restic-ver", help="restic-bko's version (default: the items' own, from their README.md)")
+    p.add_argument("--rustic-ver", help="rustic-bko's version (default: the items' own, from their README.md)")
     p.add_argument("--controller", choices=("linux-og", "mac-main"))
     p.add_argument("--handoff-ssh")
     p.set_defaults(fn=cmd_fork_prompt)

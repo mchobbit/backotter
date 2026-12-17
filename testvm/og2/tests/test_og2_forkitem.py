@@ -94,6 +94,36 @@ class ForkItems(og2test.Og2Case):
         self.assertEqual(rc, 0, err)
         self.assertTrue(out.strip().endswith("PROMPT.md"))
 
+    def test_prompt_versions_from_the_items_or_the_flags(self):
+        s1 = self.sig()                                         # rustic-bko 0.10.3+backotter.2
+        FI.write(s1, {"round": "r1"})
+        notes = os.path.join(self.tmp, "n")
+        argv = ["fork-prompt", "--notes", notes, "--label", "L", "--round", "r1", "--controller", "linux-og"]
+        rc, out, err = og2test.run_cli(argv)
+        self.assertEqual(rc, 0, err)
+        with open(os.path.join(notes, "out", "fork-items", "PROMPT.md")) as f:
+            text = f.read()
+        self.assertIn("rustic-bko 0.10.3+backotter.2) found 1 fork items", text)
+        self.assertIn("restic-bko ?,", text, "no restic item, no flag: unknown")
+        s2 = self.sig(tool="restic-bko", outcome="uncoded-failure", op="backup")
+        FI.write(s2, {"round": "r1"})
+        rc, out, err = og2test.run_cli(argv + ["--rustic-ver", "0.10.4+backotter.3"])
+        self.assertEqual(rc, 0, err)
+        with open(os.path.join(notes, "out", "fork-items", "PROMPT.md")) as f:
+            text = f.read()
+        self.assertIn("restic-bko 0.10.3+backotter.2, rustic-bko 0.10.4+backotter.3)", text)   # fork_raw's version
+        self.assertNotIn("?", text.split("found")[0])
+        # several builds met in one run: each, once
+        d = os.path.join(self.tmp, "x")
+        for n, (tool, ver) in enumerate((("rustic-bko", "1.0"), ("rustic-bko", "1.1"), ("rustic-bko", "1.0"),
+                                         ("restic-bko", "None"))):
+            os.makedirs(os.path.join(d, str(n)))
+            with open(os.path.join(d, str(n), "README.md"), "w") as f:
+                f.write(f"# Fork item {n}\n\n- tool: {tool} {ver}\n")
+        self.assertEqual(FI.versions_of([os.path.join(d, str(n)) for n in range(4)]),
+                         {"restic": "?", "rustic": "1.0 / 1.1"})
+        self.assertEqual(FI.versions_of([], {"restic": "9", "rustic": "?"}), {"restic": "9", "rustic": "?"})
+
 
 class T2Rows(og2test.Og2Case):
     """A t2 fork row's item (user-fork, §8.3) is complete and PROMPT.md passes §15's check on both

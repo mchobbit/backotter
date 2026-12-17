@@ -21,10 +21,15 @@ regressed (rm.fold).
 
 The VM sub-budget (§5.4, §8.5 RMvm: 4 slot-hours, 2 guest-hours, ~12 cases a window): vm_queue()
 orders the VM SIGs (open ones and those fixed this run, newest fixes first) and caps them;
-stage_vm() writes the window's into og2-wt/og2-work/vmreplay/{faultguest,rescuer}.json, which
-rm.WorkHook hands to the RMvm units (faultguest replay.vm-fg, rescuer replay.vm).  The freeze
-(`og2 replay --vm --freeze`) stages every VM SIG, no cap (§8.4).  host_vm_replay() is those jobs'
-body: each case again in the fault guest or the rescuer, KEEP/replay.jsonl a row a SIG.
+stage_vm() (og2 dispatch's and og2 grind's RM.stage) writes the window's into
+og2-wt/og2-work/vmreplay/{faultguest,rescuer}.json, which rm.WorkHook hands to the RMvm units
+(faultguest replay.vm-fg, rescuer replay.vm): VmHook gives each kind's staged SIGs out in slices,
+a job's wall over CASE_MIN a slice, job after job until every staged SIG is in one or RMvm's share
+is spent.  The freeze: `og2-fault-guest vm-queue --freeze on` sets the mark (FREEZE_MARK), so the
+next stage takes every VM SIG, no cap (§8.4), and an RMvm-only `og2 grind` (ottergrind2.js's
+freeze VM grind, its budget and wall) replays them; `vm-queue --freeze off` clears it.
+host_vm_replay() is those jobs' body: each case again in the fault guest or the rescuer,
+KEEP/replay.jsonl a row a SIG.
 """
 
 import base64
@@ -175,7 +180,7 @@ def regress_one(sig, rec, tree, root=None, runner=None, do_check=True):
            "fixture": os.path.relpath(dest, tree), "input": inp, "test": None, "tree": tree, "checked": False,
            "case": k, "vm": k,
            "note": ("a fork finding: its case goes with the fork item (og2 fork-item), never to a fixer" if fork
-                    else f"a {k} case: og2 replay runs it in RMvm's VM jobs (og2 replay --vm)")}
+                    else f"a {k} case: RMvm's VM replay jobs (og2 dispatch/grind) run it")}
     if k == "faultguest" and inprocess_ok(rec, doc):
         t = write_inprocess(sig, rec, doc, tree)
         res["test"] = {x: t[x] for x in ("where", "file", "fn", "name")}
@@ -200,7 +205,7 @@ def replay_one(rec, tree, runner=None, root=None):
         return None
     from .regress import record
     r = record(rec["sig"], root) or {}
-    why = f"a {k} case: replayed in RMvm's VM jobs (og2 replay --vm)"
+    why = f"a {k} case: replayed in RMvm's VM replay jobs (og2 dispatch/grind)"
     if r.get("test") and r.get("crate") == "holt":
         res, out = LC.cargo_test(tree, "holt", "test", r["test"]["name"], runner or LC.Runner())
         if res != "pass":
@@ -338,27 +343,35 @@ def work(hook, u, wall_s):
 
 class VmHook:
     """rm.WorkHook's part for RMvm's units: replay.vm (rescuer) and replay.vm-fg (faultguest) each get
-    their kind's staged cases once a window; no cases: None (not started)."""
+    their kind's staged SIGs in slices, as many as a job's wall holds (CASE_MIN a case), job after
+    job, each SIG once a window, until all are given (the planner stops at RMvm's share): the
+    window's capped queue, or in the freeze every VM SIG (§5.4, §8.4).  Nothing (left): None (not
+    started)."""
 
     UNITS = {"replay.vm": "rescuer", "replay.vm-fg": "faultguest"}
 
     def __init__(self, wt=None, by_kind=None):
         self.wt = wt
         self.by = by_kind
-        self.given = set()
+        self.next = {}                # kind: how many of its staged SIGs are given
+
+    def _sigs(self, k):
+        rows = (self.by or {}).get(k) if self.by is not None else (staged(self.wt, k) if self.wt else [])
+        return [r if isinstance(r, str) else r["sig"] for r in rows or ()]
+
+    def left(self, k):
+        return self._sigs(k)[self.next.get(k, 0):]
 
     def __call__(self, item, u, wall_s):
         k = self.UNITS.get(u.get("target"))
         if not k:
             return {}
-        if k in self.given:
+        rest = self.left(k)
+        n = int(wall_s // 60 // CASE_MIN[k])
+        if not rest or n < 1:
             return None
-        rows = (self.by or {}).get(k) if self.by is not None else (staged(self.wt, k) if self.wt else [])
-        if not rows:
-            return None
-        n = max(1, int(wall_s // 60 // CASE_MIN[k]))
-        self.given.add(k)
-        return {"vm_sigs": [r if isinstance(r, str) else r["sig"] for r in rows][:n]}
+        self.next[k] = self.next.get(k, 0) + min(n, len(rest))
+        return {"vm_sigs": rest[:n]}
 
 
 # --- the VM replay host job ----------------------------------------------------------------------------

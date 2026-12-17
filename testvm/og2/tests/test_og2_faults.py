@@ -765,6 +765,57 @@ class RegressReplay(og2test.Og2Case):
         self.assertEqual(len(FC.stage_vm(wt)["faultguest"]), 15)
         FC.request_freeze(on=False)
         self.assertEqual(len(FC.stage_vm(wt)["faultguest"]), 12)
+        # the window's 12 go out over two 60-min jobs (6 a job), each once
+        hook = FC.VmHook(wt)
+        u = {"cls": "faultguest", "target": "replay.vm-fg"}
+        a, b = hook(None, u, 3600)["vm_sigs"], hook(None, u, 3600)["vm_sigs"]
+        self.assertEqual((len(a), len(b), len(set(a) | set(b))), (6, 6, 12))
+        self.assertIsNone(hook(None, u, 3600))
+        # the freeze mark on: the stage holds all 15, and the hook gives them all, job after job
+        FC.request_freeze()
+        FC.stage_vm(wt)
+        hook = FC.VmHook(wt)
+        got = []
+        while True:
+            p = hook(None, u, 3600)
+            if p is None:
+                break
+            got.append(p["vm_sigs"])
+        self.assertEqual([len(x) for x in got], [6, 6, 3])
+        self.assertEqual(sorted(s for x in got for s in x), sorted(sigs))
+        self.assertIsNone(hook(None, u, 5 * 60), "a wall under one case's minutes starts nothing")
+
+    def test_the_freeze_plans_jobs_for_every_queued_vm_sig(self):
+        """A fake freeze queue (30 fault-guest SIGs, 10 rescuer ones): an RMvm-only window plans as many
+        VM replay jobs as it takes, each SIG in exactly one, each job's slice within its wall; a
+        smaller budget covers what it holds, never a SIG twice."""
+        from og2lib import dispatch as DP, lanes as L
+        q = {"faultguest": [f"fg{i:02}" for i in range(30)], "rescuer": [f"rs{i:02}" for i in range(10)]}
+        need = (30 * FC.CASE_MIN["faultguest"] + 10 * FC.CASE_MIN["rescuer"]) / 60 * 2      # slot-hours
+
+        def window(share):
+            hook = FC.VmHook(by_kind=q)
+            sim = DP.simulate(L.Table(), ["cinqcent"], {"RMvm": share}, "og2-t-freeze", 9, 0.0, 6 * 3600,
+                              lambda t: {"cinqcent": False}, work=hook)
+            return sim["starts"]
+
+        starts = window(need + 2)
+        seen = {}
+        for j in starts:
+            k = "faultguest" if j["target"] == "replay.vm-fg" else "rescuer"
+            sl = j["params"]["vm_sigs"]
+            self.assertTrue(sl)
+            self.assertLessEqual(len(sl) * FC.CASE_MIN[k], j["wall_s"] // 60, j)
+            for s in sl:
+                seen[s] = seen.get(s, 0) + 1
+        self.assertEqual(sorted(seen), sorted(q["faultguest"] + q["rescuer"]), "every queued VM SIG")
+        self.assertEqual(set(seen.values()), {1})
+        self.assertGreater(len(starts), 2, "more than one job a kind")
+        small = window(4)                                      # 2 guest-hours: a part of the queue
+        got = [s for j in small for s in j["params"]["vm_sigs"]]
+        self.assertEqual(len(got), len(set(got)))
+        self.assertLess(len(got), 40)
+        self.assertGreater(len(got), 0)
 
     def test_the_vm_replay_job(self):
         s, case = self.dump_sig(head=False)

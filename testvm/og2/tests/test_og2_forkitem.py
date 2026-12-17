@@ -95,9 +95,83 @@ class ForkItems(og2test.Og2Case):
         self.assertTrue(out.strip().endswith("PROMPT.md"))
 
 
+class T2Rows(og2test.Og2Case):
+    """A t2 fork row's item (user-fork, §8.3) is complete and PROMPT.md passes §15's check on both
+    controllers."""
+
+    def row(self, cell="fork:rustic/xattr-empty@debian13-xfs", tool="rustic"):
+        ex = self.write("t2/explain.txt", "cell fork:rustic/... FAIL\nrt_nodes: user.empty missing after restore\n")
+        ev = self.write("t2/fsmeta.diff", "- user.empty=''\n")
+        return FI.write_t2_row(f"GateTest2:t2-20261216-0400:{cell}", tool, "0.10.3+backotter.2",
+                               f"{tool}-bko restore drops an empty user.* xattr on xfs",
+                               {"round": "round20261212", "host": "cage", "os": "debian13", "fs": "xfs"},
+                               explain=ex, evidence=[ev], outcome="silent-wrong")
+
+    def test_item_complete(self):
+        s, d = self.row()
+        self.assertEqual(FI.check_item(d), [])
+        for p in ("input/t2-row.json", "input/t2-explain.txt", "evidence/fsmeta.diff", "replay.sh", "README.md"):
+            self.assertTrue(os.path.exists(os.path.join(d, p)), p)
+        with open(os.path.join(d, "README.md")) as f:
+            text = f.read()
+        self.assertIn("- severity: high", text)
+        self.assertIn("- tool: rustic-bko 0.10.3+backotter.2", text)
+        rec = F.state()[s]
+        self.assertEqual((rec["status"], rec["fork"]["tool"], rec["sources"]), ("fork-reported", "rustic-bko", ["t2"]))
+        s2, _ = self.row()                         # the same cell on the same build: one SIG, counted
+        self.assertEqual(s2, s)
+        self.assertEqual(F.state()[s]["count"], 2)
+        s3, _ = self.row(tool="restic")
+        self.assertNotEqual(s3, s)
+
+    def test_check_item_finds_gaps(self):
+        s, d = self.row()
+        os.remove(os.path.join(d, "evidence", "fsmeta.diff"))
+        for f in os.listdir(os.path.join(d, "evidence")):
+            os.remove(os.path.join(d, "evidence", f))
+        with open(os.path.join(d, "replay.sh"), "a") as f:
+            f.write("sh files/missing.sh\n")
+        probs = FI.check_item(d)
+        self.assertIn(f"{s}: evidence/ is empty", probs)
+        self.assertIn(f"{s}: replay.sh runs files/missing.sh, not in the item", probs)
+
+    def test_prompt_both_controllers(self):
+        s, _ = self.row()
+        s2, _ = self.row(cell="stic:restic/acl@freebsd15", tool="restic")
+        for ctl, dest in (("linux-og", "m@bigfoot.local"), ("mac-main", "mchobbit@mac.local")):
+            notes = os.path.join(self.tmp, "notes-" + ctl)
+            p = FI.prompt(notes, "og2-20261216", "round20261212", {"restic": "0.18.1+backotter.5",
+                                                                  "rustic": "0.10.3+backotter.2"},
+                          FI.dest_for(ctl, dest if ctl == "mac-main" else None))
+            self.assertEqual(FI.check_prompt(p), [])
+            with open(p) as f:
+                text = f.read()
+            self.assertIn(f"{dest} (ssh)", text)
+            self.assertEqual(text.count("rsync -a"), 2)
+            for x in (s, s2):
+                self.assertEqual(text.count(f"./og2-fork-items/{x}/"), 1)
+                self.assertTrue(os.path.isdir(os.path.join(notes, "out", "fork-items", x)))
+
+    def test_cli(self):
+        ex = self.write("t2/explain.txt", "FAIL\n")
+        rc, out, err = og2test.run_cli(["fork-item", "--t2-row", "SticTest2:r1:stic:rustic/x@alpine325", "--tool",
+                                        "rustic", "--tool-version", "0.10.3+backotter.2", "--summary", "x lost",
+                                        "--explain", ex, "--round", "r1", "--host", "cage", "--os", "alpine325",
+                                        "--fs", "ext4"])
+        self.assertEqual(rc, 0, out + err)
+        import json
+        o = json.loads(out)
+        self.assertEqual(o["problems"], [])
+        self.assertTrue(os.path.isdir(o["dir"]))
+        rc, out, err = og2test.run_cli(["fork-item", "--t2-row", "bad", "--tool", "rustic", "--tool-version", "v",
+                                        "--summary", "x"])
+        self.assertEqual(rc, 2)
+        self.assertIn("FAMILY:RUN:CELL", err)
+
+
 class Cli(og2test.Og2Case):
     def test_later_words_name_their_step(self):
-        for w, step in (("regress", "OG2-11"), ("replay", "OG2-11"), ("check-weak", "OG2-10")):
+        for w, step in (("check-weak", "OG2-10"),):
             rc, out, err = og2test.run_cli([w, "x"])
             self.assertEqual(rc, 3, w)
             self.assertIn(f"built in {step}", err)

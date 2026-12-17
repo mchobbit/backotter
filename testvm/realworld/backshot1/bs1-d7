@@ -1063,9 +1063,14 @@ RLIB+=$'\n[ -n "${BS1_D7_LIB:-}" ] || { g3_here && "$@"; }\n'
 # type, mode, owner, size, link and SHA-256; lost+found left out.
 read -r -d '' TARCHECK <<'TARCHECK_EOF' || true
 import hashlib, sys, tarfile
+# norm: a member's name as the lists have it: "./x/" -> "x"; the root
+# ("." or "./", as `tar -C D -cf - .` names it) -> "", left out like the
+# lists' root (find's %P is empty there).
 def norm(p):
-    p = p[2:] if p.startswith("./") else p
-    return p.rstrip("/")
+    p = p.rstrip("/")
+    while p.startswith("./"):
+        p = p[2:].lstrip("/")
+    return "" if p == "." else p
 def meta_lines(path):
     out = set()
     for line in open(path, encoding="utf-8", errors="surrogateescape"):
@@ -1084,7 +1089,8 @@ def sums(path):
         line = line.rstrip("\n")
         if line:
             h, rel = line.split("  ", 1)
-            out[norm(rel)] = h
+            if norm(rel):
+                out[norm(rel)] = h
     return out
 tar, meta, sumf = sys.argv[2:5]
 have_meta, have_sums = set(), {}

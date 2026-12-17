@@ -971,6 +971,92 @@ sed -i 's/start=          64/start=          65/' "{self.t}/dump"
         self.assertEqual(self.disk.read_bytes()[:512], self.s0)
 
 
+class TarCheck(unittest.TestCase):
+    """TARCHECK against a real drive_tar, drive_meta and drive_sums (RLIB's)
+    of a small tree: the tar's root member "." (as `tar -C D -cf - .` names
+    it) is the lists' root, left out on both sides."""
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="bs1-d7-tarcheck."))
+        self.addCleanup(shutil.rmtree, self.t)
+        text = D7.read_text()
+        self.rlib = re.search(r"^read -r -d '' RLIB <<'RLIB_EOF' \|\| true\n(.*?)^RLIB_EOF$", text, re.M | re.S).group(1)
+        self.check = re.search(r"^read -r -d '' TARCHECK <<'TARCHECK_EOF' \|\| true\n(.*?)^TARCHECK_EOF$",
+                               text, re.M | re.S).group(1)
+        d = self.d = self.t / "drive"
+        (d / "backshot1" / "runs" / "r1").mkdir(parents=True)
+        (d / "backshot1" / "bs1.conf").write_text("conf\n")
+        (d / "backshot1" / "runs" / "r1" / "repo-url").write_text("rest:x\n")
+        (d / "backshot1" / "empty").write_bytes(b"")
+        (d / "backshot1" / "link").symlink_to("bs1.conf")
+        os.link(d / "backshot1" / "bs1.conf", d / "backshot1" / "hard")
+        (d / "lost+found").mkdir()
+        (d / "lost+found" / "junk").write_text("x")
+
+    def lists(self):
+        out = {}
+        for act, name in (("drive_tar", "drive.tar"), ("drive_meta", "meta.txt"), ("drive_sums", "sums.txt")):
+            with open(self.t / name, "wb") as f:
+                r = subprocess.run([BASH, "-c", 'BS1_D7_LIB=1; eval "$RLIB"; "$@"', "x", act, str(self.d), "full"],
+                                   stdout=f, stderr=subprocess.PIPE, text=False, timeout=60,
+                                   env=dict(os.environ, RLIB=self.rlib, BS1_D7_W=str(self.t / "w")))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out[name] = self.t / name
+        return out
+
+    def run_check(self):
+        return subprocess.run([sys.executable, "-B", "-c", self.check, "check", str(self.t / "drive.tar"),
+                               str(self.t / "meta.txt"), str(self.t / "sums.txt")],
+                              capture_output=True, text=True, timeout=60)
+
+    def test_root_dot_member_passes(self):
+        self.lists()
+        with tarfile.open(self.t / "drive.tar") as t:
+            names = t.getnames()
+        self.assertEqual(names[0], ".")
+        r = self.run_check()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("META", r.stderr)
+        # backshot1, runs, r1, bs1.conf, empty, link, hard, repo-url; the
+        # hard link's second name carries no data in the tar.
+        self.assertIn("8 entries, 3 files", r.stderr)
+
+    def test_root_spelled_otherwise_passes(self):
+        """"./", "." and "" as the root's name all count as no entry."""
+        self.lists()
+        for root in ("./", ".", ""):
+            src = tarfile.open(self.t / "drive.tar")
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as out:
+                for m in src:
+                    if m.name == ".":
+                        if not root:
+                            continue
+                        m.name = root
+                    out.addfile(m, src.extractfile(m) if m.isfile() else None)
+            src.close()
+            (self.t / "drive.tar").write_bytes(buf.getvalue())
+            r = self.run_check()
+            self.assertEqual(r.returncode, 0, f"root {root!r}: {r.stderr}")
+
+    def test_real_mismatch_still_fails(self):
+        self.lists()
+        (self.d / "backshot1" / "runs" / "r1" / "repo-url").write_text("rest:y\n")
+        subprocess.run([BASH, "-c", 'BS1_D7_LIB=1; eval "$RLIB"; drive_sums "$@" >"$OUT"', "x", str(self.d), "full"],
+                       check=True, timeout=60,
+                       env=dict(os.environ, RLIB=self.rlib, BS1_D7_W=str(self.t / "w"), OUT=str(self.t / "sums.txt")))
+        r = self.run_check()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("SUM backshot1/runs/r1/repo-url", r.stderr)
+        # An entry the lists lack (the drive changed after the lists).
+        self.lists()
+        (self.t / "meta.txt").write_text("".join(l for l in open(self.t / "meta.txt") if "empty" not in l))
+        r = self.run_check()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertRegex(r.stderr, r"META tar \('f', \d+, \d+, \d+, 0, 'backshot1/empty', ''\)")
+        self.assertNotIn("'.'", r.stderr)
+
+
 class Sweep(unittest.TestCase):
     def test_python_never_writes_bytecode(self):
         t = D7.read_text()

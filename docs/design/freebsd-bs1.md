@@ -614,6 +614,33 @@ must be unmounted (`release-drive`) before it is pulled. The re0 and
 refusal checks above stand (they don't depend on the drive). Logs:
 `~/backotter-work/freebsd-bs1/a100-f3b-20261217/`.
 
+**F8 PASS 2026-12-17 (`zfs` on the A100).** Before the erase: the
+internal disk held KDE neon 24.04 (hostname a100), backed up by
+neon-24.04-20261215-203231 (Bigfoot's record: PHASE 1 OK, `check
+--read-data` exit 0); since then only CUPS state and logs had changed.
+The user said "Start F8". `freebsd-bootstrap.sh S7XMNF0Y787118 zfs`
+from the stick: BKO-FREEBSD-INSTALL-OK in about 2 min, Boot0005
+FreeBSD made first in BootOrder and BootNext; the reboot came up on it
+(BootCurrent 0005, zroot 468G). By `BS1_HOST=192.168.68.55` (`a100.local`
+didn't resolve before adopt's avahi, Q5): adopt PASS; `stage` built the
+tool root (35 MB of 1002, 181 s); preflight `UNLOCK=none`; phase 1
+freebsd-15.1-20261217-093452 OK, its repository on the lane drive. The
+first `cycle 1` failed at to-stick: the stick was up, but the driver's
+find-rescue saw an empty ARP table under Homebrew bash (macOS Local
+Network privacy; fixed in 494fec92, a launchd job reads it). That round
+was finished by hand (plan, phase2, reboot, wait-host, verify: PASS),
+then `cycle ... 1` again from 494fec92: **round 1 PASS in 6 min**,
+RESCUE found, 51,988 files compared, 0 unexpected (missing 3, added 3,
+changed 29, all expected churn), the restored system booted by its own
+Boot0005, BootOrder after the round exactly as before to-stick, no
+BootNext left, 50 firmware entries. The order differs from F2's saved
+one only by the firmware's and the install's own changes: Boot0005
+(the install) first, Boot0030 "UEFI OS" (the firmware's entry for the
+new ESP's fallback loader) second, and 002D (debian, on the erased ESP)
+moved last. rustic-bko warns that it can't set owner, mode and times on
+`boot/efi` (the msdosfs mount point); verify counts nothing unexpected.
+Logs: `~/backotter-work/freebsd-bs1/a100-f8-20261217/`.
+
 **F4 done 2026-11-27 (b7e5db3).** `other::freebsd::report_only` still
 reads the disks it leaves out (to tell which mounts are theirs), then
 drops their entries, GEOM labels, mounts, fstab entries and swaps, every

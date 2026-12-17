@@ -5295,7 +5295,8 @@ pub fn grub_env_block(dev: &str, vars: &Value) -> Result<Cmd, String> {
 /// mkfs.fat with the source's geometry.  It rounds the FAT up to whole
 /// clusters and the sectors down to whole tracks by itself, so a FAT the
 /// source's mkfs (dosfstools 3.0.28's, PCLinuxOS's) didn't align, its size no
-/// multiple of a cluster, takes `-a`: the same FAT, sectors and clusters.
+/// multiple of a cluster, takes `-a` (`fat_unaligned`): the same FAT,
+/// sectors and clusters, and no rounding to whole tracks.
 /// Its `-g` is the source's geometry where the dump has it, on every
 /// target (`fat_geometry`): the source's sector count and boot sector.  In
 /// an older dump, a FAT whose sector count isn't whole 63-sector tracks
@@ -5303,8 +5304,8 @@ pub fn grub_env_block(dev: &str, vars: &Value) -> Result<Cmd, String> {
 /// target, or it fills its partition (F5).
 pub fn mkfs_fat(dev: &str, c: &Value) -> Vec<String> {
     let mut a = vec!["mkfs.fat".to_string()];
-    let spc = num(c, "sectors_per_cluster").unwrap_or(0);
-    if spc > 1 && num(c, "fat_sectors").is_some_and(|n| n % spc != 0) {
+    let unaligned = fat_unaligned(c);
+    if unaligned {
         a.push("-a".into());
     }
     if let Some(b) = num(c, "fat_bits") {
@@ -5328,7 +5329,7 @@ pub fn mkfs_fat(dev: &str, c: &Value) -> Vec<String> {
             a.extend([f.into(), n.to_string()]);
         }
     }
-    if let Some((heads, spt)) = fat_geometry(c, dev) {
+    if let Some((heads, spt)) = fat_geometry(c, dev, unaligned) {
         a.extend(["-g".into(), format!("{heads}/{spt}")]);
     }
     if let Some(m) = num(c, "media") {
@@ -5338,18 +5339,30 @@ pub fn mkfs_fat(dev: &str, c: &Value) -> Vec<String> {
     a
 }
 
-/// The `-g HEADS/SECTORS` mkfs.fat is told for the FAT C on DEV, if any.
-/// mkfs.fat (dosfstools 4.x) rounds the filesystem's sector count down to
-/// whole tracks of the disk's geometry (its man page, `-g`), which the
-/// target reports, and writes that geometry into the boot sector.
+/// Whether mkfs.fat is given `-a` for the FAT C: the source's FAT (its
+/// size in sectors) is no multiple of a cluster, so its mkfs didn't align
+/// its structures.  `mkfs_fat` and `fat_geometry` both go by it.
+fn fat_unaligned(c: &Value) -> bool {
+    let spc = num(c, "sectors_per_cluster").unwrap_or(0);
+    spc > 1 && num(c, "fat_sectors").is_some_and(|n| n % spc != 0)
+}
+
+/// The `-g HEADS/SECTORS` mkfs.fat is told for the FAT C on DEV, if any;
+/// UNALIGNED is whether it is also told `-a` (`fat_unaligned`).
+/// mkfs.fat (dosfstools 4.2) writes the geometry into the boot sector, and
+/// unless told `-a` rounds the filesystem's sector count down to whole
+/// tracks of it (its `setup_tables`, under `align_structures` only), which
+/// the target reports where it isn't told one.
 ///
 /// The source's own, from its boot sector (`heads` and `sectors_per_track`,
 /// dumps since the review of F5, 2026-12-16), on every target: the FAT
 /// then has the source's sector count and the source's BPB, whatever the
 /// target reports (an NVMe namespace's 64/32, an eMMC's or a virtio disk's
-/// own), as long as its count is whole tracks of it, as mkfs.fat makes
-/// every FAT.  One that isn't (made by another tool) keeps its count: the
-/// source's heads, with the sectors per track the rest picks.
+/// own).  With `-a` it always is, as nothing is rounded (PCLinuxOS's ESP,
+/// 16/63 and 585728 sectors, no whole tracks: 2026-12-17).  Without, as
+/// long as its count is whole tracks of it, as an aligned mkfs.fat makes
+/// it; one that isn't (made by another tool) keeps its count: the source's
+/// heads, with the sectors per track the rest picks.
 ///
 /// Without them (an older dump), as before: QEMU's disks and the BIOS
 /// translation have 63 sectors to a track.  A source FAT of whole 63-sector
@@ -5368,13 +5381,13 @@ pub fn mkfs_fat(dev: &str, c: &Value) -> Vec<String> {
 /// 32760); else Linux's 64/32 for a disk that reports none (NVMe's, a
 /// virtio disk's without one), where 32 divides it; else the largest
 /// sectors per track up to 63 that do.
-fn fat_geometry(c: &Value, dev: &str) -> Option<(u64, u64)> {
+fn fat_geometry(c: &Value, dev: &str, unaligned: bool) -> Option<(u64, u64)> {
     let total = num(c, "total_sectors").filter(|&t| t > 0)?;
     // mkfs.fat takes 1 to 65535 of each, as the boot sector holds them.
     let word = |k: &str| num(c, k).filter(|n| (1..=65535).contains(n));
     let source = (word("heads"), word("sectors_per_track"));
     if let (Some(h), Some(spt)) = source {
-        if total % spt == 0 {
+        if unaligned || total % spt == 0 {
             return Some((h, spt));
         }
     }

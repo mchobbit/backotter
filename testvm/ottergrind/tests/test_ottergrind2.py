@@ -349,9 +349,9 @@ class OtterGrind2(unittest.TestCase):
         out = self.run_world(self.base_args())
         line = self.freeze_vm_line(out)
         self.assertIn("og2-fault-guest vm-queue --freeze on", line)
-        self.assertIn("grind 2 --wall \"$WMIN\"m --run og2-t1-freeze", line)
+        self.assertIn("grind 2 --wall \"$WMIN\"m --run og2-t1-freeze --hosts cinqcent --after-net 20m", line)
         self.assertIn("--cutoff 2026-12-20T13:30:00Z --sources RM --budgets", line)
-        self.assertIn('{"RMvm": 8}', line)
+        self.assertIn('{"RMvm": 20}', line)
         # the shell itself, against stubs: a fake loop-wt with a stub og2 and the real t2-detached.py
         lw = os.path.join(self.work, "loop-wt", "testvm", "og2")
         os.makedirs(lw)
@@ -386,10 +386,22 @@ class OtterGrind2(unittest.TestCase):
                 pid, fam, log = f.read().split()
             self.assertEqual((fam, log), ("og2", os.path.join(od, "freeze-og2-vm.log")))
             with open(os.path.join(od, "freeze-vm-budgets.json")) as f:
-                self.assertEqual(json.load(f), {"RMvm": 8})
-        # og2 dispatch --dry takes the grind's flags: RMvm only
-        items = self.dispatch_dry(line, budgets={"RMvm": 8})
-        self.assertEqual(set(items), {"RMvm"})
+                self.assertEqual(json.load(f), {"RMvm": 20})
+        # og2 dispatch --dry takes the grind's flags: RMvm only, on cinqcent; with the net live one VM job
+        # at a time (its narrow lane), 6 jobs of 60 min in the 6 h wall: 12 slot-hours, 6 guest-hours (§8.4)
+        d = self.dispatch_dry(line, budgets={"RMvm": 20}, wall="6h", whole=True)
+        live = d["states"]["live"]
+        self.assertEqual(set(live["items"]), {"RMvm"})
+        self.assertEqual({j["host"] for j in live["starts"]}, {"cinqcent"})
+        ats = sorted(j["at_s"] for j in live["starts"])
+        self.assertEqual(ats, [3600 * i for i in range(6)])
+        self.assertEqual(live["items"]["RMvm"]["used"], 12)
+        # the live grind scales a budget by wall / 10 h: 20 at 6 h is 12 slot-hours (og2lib/budgets.py)
+        scale = subprocess.run([sys.executable, "-c", "import sys;sys.path.insert(0,sys.argv[1]);"
+                                "from og2lib import budgets as B;"
+                                "print(B.scaled({'RMvm':20},B.PLAN_SLOT_HOURS*6/B.GRIND_HOURS)['RMvm'])",
+                                os.path.dirname(OG2)], capture_output=True, text=True)
+        self.assertEqual(scale.stdout.strip(), "12.0", scale.stderr)
 
     def test_dispatch_dry_all_sources(self):
         out = self.run_world(self.base_args())
@@ -397,7 +409,7 @@ class OtterGrind2(unittest.TestCase):
         self.assertIn("S1", items)
         self.assertIn("S4a", items)
 
-    def dispatch_dry(self, grind, budgets=None):
+    def dispatch_dry(self, grind, budgets=None, wall="10h", whole=False):
         """The grind's flags against the real `og2 dispatch --dry` (it asks no host)."""
         m = re.search(r'og2 grind (\d+) --wall "\$WMIN"m (.*?) > ', grind)
         self.assertTrue(m, grind)
@@ -408,11 +420,13 @@ class OtterGrind2(unittest.TestCase):
             with open(bp, "w") as f:
                 json.dump(budgets, f)
         env = dict(os.environ, OG2_ROOT=os.path.join(self.tmp, "og2root"), T2_MAC_ROOT=os.path.join(self.tmp, "mac"))
-        r = subprocess.run([sys.executable, OG2, "dispatch", m.group(1), "--dry", "--json", "--wall", "10h",
+        r = subprocess.run([sys.executable, OG2, "dispatch", m.group(1), "--dry", "--json", "--wall", wall,
                             "--start", "2026-12-15T14:00:00Z"] + flags, capture_output=True, text=True, env=env,
                            timeout=300)
         self.assertEqual(r.returncode, 0, r.stderr[-1500:])
         d = json.loads(r.stdout)
+        if whole:
+            return d
         items = {}
         for st in d["states"].values():
             items.update(st["items"])

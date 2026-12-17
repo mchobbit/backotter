@@ -50,7 +50,7 @@ and in UTC.
 | t2 hosts | `hosts` (default `chopin,cinqcent,cage,czerny,copland,clementi`) | Named on every t2 run. |
 | Grind hosts | `grind_hosts` (default `chopin,cinqcent,copland,cage,czerny,clementi`) | og2's lanes (spec §7.1); Bigfoot never. |
 | Sources | `sources` (default `["S1","S2","S3","S4","S5","S6"]`) | A source or a budget item: `S2bb`, `S3bb`, `S4a`, `S4bbb` name one half of a source (smoke 1 is `["S1","S2","S4a"]`). `["S1"]` is the S1-only run (§17.1). Replay and minimize (`RM`, `RMvm`) always run. |
-| Budgets | `budgets` (an object `{item: slot-hours}`) | Default og2's (spec §8.5); with `sources: ["S1"]` §17.1's `{"S1":130,"RM":14,"RMvm":0}`. Items: S1 S2 S2bb S3bb S4a S4bbb S5 S6 RM RMvm. |
+| Budgets | `budgets` (an object `{item: slot-hours}`) | Default og2's (spec §8.5); with `sources: ["S1"]` §17.1's `{"S1":130,"RM":14,"RMvm":0}`. Items: S1 S2 S2bb S3bb S4a S4bbb S5 S6 RM RMvm. These are cycle 1's; og2 rebalances the later cycles itself (below). |
 | Lanes | `lanes` (an object, og2's lanes JSON) | Default og2's table (spec §7.1). |
 | Cycle | `cycle_hours` (12; smoke 5), `grind_hours` (cycle_hours - 2) | The grind window `W` of a cycle is min(grind_hours, cutoff - now - 30 min); under 30 min no grind. |
 | Bundles | `max_bundles` (12) | The runaway guard (spec §5.6). |
@@ -157,6 +157,15 @@ items from):
      ledger rows (held until Phase 2's FAMILIES line; `og2 ledger-flush
      RUN` writes them then). `OG2_WORD=OtterGrind2` names the run for the
      ledger.
+
+     The budgets rebalance by themselves (spec §8.5): each cycle's grind
+     starts from the budgets the previous cycle of the launch used
+     (`OG2_ROOT/runs/og2-LABEL-cN/budgets.json`, written by the live
+     dispatch) and moves shares by the items' new SIGs (dedup's
+     `new-sigs.json`) over the earlier cycles. The script passes no flag
+     for it; `og2 grind ... --no-rebalance` keeps the budgets as given (by
+     hand, or to compare). A run not named `PREFIX-cN` (the freeze's
+     `og2-LABEL-freeze`) has no history and keeps its budget.
    - **Wait**: OtterGrind1's waiters on `cN.pids` (t2 runs and the grind).
    - **Collect** (scripted): collect and dedup if the grind did not get
      that far, `out/cN-findings.tsv`, then `og2 bundle C --run RUN
@@ -207,17 +216,27 @@ items from):
      of RMvm alone, run `og2-LABEL-freeze`, family `og2` in `freeze.pids`:
 
      ```sh
-     og2 grind C --wall Wm --run og2-LABEL-freeze --hosts GRIND_HOSTS --after-net 20m \
-         --cutoff REPORT_BY-90min --sources RM --budgets out/freeze-vm-budgets.json  # {"RMvm": 8}
+     og2 grind C --wall Wm --run og2-LABEL-freeze --hosts cinqcent --after-net 20m \
+         --cutoff REPORT_BY-90min --sources RM --budgets out/freeze-vm-budgets.json  # {"RMvm": 20}
      ```
 
-     W is min(6 h, report_by - 2 h - now). The lanes do the rest: one VM
-     job in cinqcent's narrow lane while BkoTest2All runs, the idle lanes
-     after it. No VM SIG waiting: no grind. As built, each VM kind's
-     replay job runs once a window and takes at most 6 fault-guest or 3
-     rescuer cases (60 min); the report lists the VM SIGs left out.
+     W is min(6 h, report_by - 2 h - now). The VM jobs run one at a time
+     in cinqcent's narrow lane while BkoTest2All runs (that lane holds one
+     VM job; og2lib/lanes.py), each 60 min, each given the next slice of
+     queued SIGs (6 fault-guest or 3 rescuer cases), until RMvm's share is
+     spent. The budget: og2 grind scales a budget by W / 10 h, and a VM
+     job holds 2 slots, so one VM job for the whole wall is 2 x W
+     slot-hours = 20 x W / 10 h. So `{"RMvm": 20}` fits any W; at 6 h it is
+     12 slot-hours, 6 guest-hours, about 36 fault-guest cases. With no
+     cinqcent among the grind hosts the grind takes them all (then VM jobs
+     run only in idle lanes). No VM SIG waiting: no grind. The spec's
+     second phase, every idle lane in the gap between BkoTest2All's end and
+     report_by - 2 h, is not scripted; the report lists the VM SIGs left
+     out.
 6. **Report**: `og2 fork-prompt` writes `NOTES_DIR/out/fork-items/PROMPT.md`
-   (scripted). Then, scripted: `out/slot-hours.tsv` (each og2 run's
+   (scripted). It names the fork builds' versions from `--restic-ver` and
+   `--rustic-ver` when given; the script gives neither, so they come from
+   the items' READMEs (their `tool` lines). Then, scripted: `out/slot-hours.tsv` (each og2 run's
    slot-hours per budget item, from its `runs/RUN/dispatch.json`),
    `out/fuzz-table.json` (`og2 fuzz-table --json`: S1's targets, their
    slot-hours, coverage end points, new SIGs per window, known-site hits),

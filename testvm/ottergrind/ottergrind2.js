@@ -139,21 +139,26 @@ const runOf = (c) => `og2-${LABEL}-c${c}`
 // The grind's window in minutes: min(grind_hours, cutoff - now - 30 min); under 30: no grind (§8.4).
 const wallSh = (cutoff, hours) => `WMIN=$(python3 -c 'import calendar,sys,time;c=calendar.timegm(time.strptime(sys.argv[1],"%Y-%m-%dT%H:%M:%SZ"));print(max(0,min(int(sys.argv[2])*60,int((c-int(sys.argv[3]))/60)-30)))' ${cutoff} ${hours} $(date -u +%s))`
 const WALL_SH = wallSh(CUTOFF, GRIND_H)
-const grindArgs = (run, cutoff, sources, budgets) => [
-  `--run ${run}`, `--hosts ${GRIND_HOSTS}`, '--after-net 20m', `--cutoff ${cutoff}`, `--sources ${sources}`,
+const grindArgs = (run, cutoff, sources, budgets, hosts) => [
+  `--run ${run}`, `--hosts ${hosts || GRIND_HOSTS}`, '--after-net 20m', `--cutoff ${cutoff}`, `--sources ${sources}`,
   budgets ? `--budgets ${budgets}` : '', LANES ? `--lanes ${D}/out/lanes.json` : '',
   TOOLS ? `--tools ${TOOLS}` : '', TOOL_VERSIONS ? `--tool-versions ${TOOL_VERSIONS}` : '',
 ].filter(Boolean).join(' ')
 // og2 grind = dispatch + collect + dedup + its og2 ledger rows (OG2_WORD names the run; ledger.py).
 const GRIND_SH = (c) => `${WALL_SH}; if [ "$WMIN" -ge 30 ]; then cd ${LOOP_WT} && { OG2_WORD=OtterGrind2 ${OG2_ENV} nohup python3 ${OG}/t2-detached.py ${OG2_WT} grind ${c} --wall "$WMIN"m ${grindArgs(runOf(c), CUTOFF, SRC_FLAG, BUDGETS ? `${D}/out/budgets.json` : '')} > ${D}/out/c${c}-og2.log 2>&1 & } && echo "$! og2 ${D}/out/c${c}-og2.log" >> ${D}/out/c${c}.pids; else echo "no grind: under 30 min to the cutoff"; fi`
 // The freeze's VM replays (§8.4; og2-fault-guest, OG2-7): 'vm-queue --freeze on' makes the next stage take
-// every VM SIG; a grind of RMvm alone (budget 8 slot-hours: each VM kind's replay job once a window, 60 min,
-// 6 fault-guest or 3 rescuer cases) stages them and runs them beside BkoTest2All: one VM job in cinqcent's
-// narrow lane while the net is live, the idle lanes after it (og2lib/lanes.py). Its jobs end by report_by - 2 h.
+// every VM SIG; a grind of RMvm alone stages them and runs them beside BkoTest2All, one at a time in
+// cinqcent's narrow lane (og2lib/lanes.py: its narrow lane holds one VM job), for at most 6 h; VmHook hands
+// the queued SIGs out in wall-sized slices until RMvm's share is spent. Its jobs end by report_by - 2 h.
+// The share: og2 grind scales a budget by wall/10 h (budgets.scaled at 144 * W / GRIND_HOURS); a VM job
+// holds 2 slots, so one VM job for the whole wall W is 2 * W slot-hours = B * W / 10 h, B = 20 whatever W:
+// at the 6 h wall that is 12 slot-hours, 6 guest-hours, ~36 fault-guest cases (CASE_MIN 10).
+const FREEZE_VM_BUDGET = 2 * 10                    // = 2 slots * GRIND_HOURS (og2lib/budgets.py)
+const FREEZE_VM_HOSTS = GRIND_HOSTS.split(',').includes('cinqcent') ? 'cinqcent' : GRIND_HOSTS
 const FREEZE_RUN = `og2-${LABEL}-freeze`
 const FREEZE_VM_CUTOFF = shift(FREEZE_DONE_BY, 30)
 const VMQ = `${OG2_ENV} ${REPO}/testvm/og2/og2-fault-guest vm-queue`
-const FREEZE_VM_SH = (c) => `${wallSh(FREEZE_VM_CUTOFF, 6)}; N=$(${VMQ} --freeze on | tail -n 1 | awk '{print $1}'); if [ "\${N:-0}" -gt 0 ] && [ "$WMIN" -ge 30 ]; then printf '%s\\n' '{"RMvm": 8}' > ${D}/out/freeze-vm-budgets.json && cd ${LOOP_WT} && { OG2_WORD=OtterGrind2 ${OG2_ENV} nohup python3 ${OG}/t2-detached.py ${OG2_WT} grind ${c} --wall "$WMIN"m ${grindArgs(FREEZE_RUN, FREEZE_VM_CUTOFF, 'RM', `${D}/out/freeze-vm-budgets.json`)} > ${D}/out/freeze-og2-vm.log 2>&1 & } && echo "$! og2 ${D}/out/freeze-og2-vm.log" >> ${D}/out/freeze.pids; else echo "no freeze VM replay: \${N:-0} VM case(s), $WMIN min to report_by - 2 h"; fi`
+const FREEZE_VM_SH = (c) => `${wallSh(FREEZE_VM_CUTOFF, 6)}; N=$(${VMQ} --freeze on | tail -n 1 | awk '{print $1}'); if [ "\${N:-0}" -gt 0 ] && [ "$WMIN" -ge 30 ]; then printf '%s\\n' '{"RMvm": ${FREEZE_VM_BUDGET}}' > ${D}/out/freeze-vm-budgets.json && cd ${LOOP_WT} && { OG2_WORD=OtterGrind2 ${OG2_ENV} nohup python3 ${OG}/t2-detached.py ${OG2_WT} grind ${c} --wall "$WMIN"m ${grindArgs(FREEZE_RUN, FREEZE_VM_CUTOFF, 'RM', `${D}/out/freeze-vm-budgets.json`, FREEZE_VM_HOSTS)} > ${D}/out/freeze-og2-vm.log 2>&1 & } && echo "$! og2 ${D}/out/freeze-og2-vm.log" >> ${D}/out/freeze.pids; else echo "no freeze VM replay: \${N:-0} VM case(s), $WMIN min to report_by - 2 h"; fi`
 
 const COMMIT_RULE = ON_MAIN
   ? `Repo ${REPO}, branch main: edit and commit in ${REPO} itself, on main only; never create a branch, NEVER git push.`

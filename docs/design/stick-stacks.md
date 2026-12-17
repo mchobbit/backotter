@@ -2073,10 +2073,9 @@ unattended with (a).
   later, so that it carries F5/F6's bko-holt), then ImgTest2All, then
   img-publish (the user).  The "Update BKO recovery images" session owns
   it; paused until the user says to go on.
-- bs1-d7: before phase2, export a pool and unmount a tree that an
-  earlier failed phase2 left on the internal disk (lib-void-zbm,
-  2026-12-17: phase2's preflight refused "something on sda is mounted"
-  until zroot was exported by hand).
+- Done (86ee536e): bs1-d7 releases what an earlier failed restore left on
+  the internal disk (`release_internal`) before install's plan and
+  roundtrip's keys; refuses if anything also rests on another disk.
 
 **D7 done (2026-12-17, g3, linux image dev.20261217.2dd7d12).**  All three
 rows PASS: lib-debian13 (LVM-on-LUKS2), lib-fedora45 (LUKS2 + btrfs,

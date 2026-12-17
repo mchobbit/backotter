@@ -12,7 +12,7 @@ export const meta = {
     { title: 'Triage', detail: 'a High fixer per bundle or grouped t2 bug; fork items; sweep replay' },
     { title: 'Review', detail: 'small bundles batched, others one each' },
     { title: 'Close', detail: 'notes and loop summary' },
-    { title: 'Freeze', detail: 'fresh BkoTest2All and og2 replay --all on the frozen head' },
+    { title: 'Freeze', detail: 'fresh BkoTest2All, og2 replay --all and the VM replays on the frozen head' },
     { title: 'Report', detail: 'fork-prompt, final report, claim released' },
   ],
 }
@@ -85,10 +85,12 @@ const IMAGES = A.images || ''
 const FORK_FIXES = false                          // §8.2: hard-wired, no arg (the forks are another team's)
 if (A.fork_fixes) throw new Error('ottergrind2: there is no fork_fixes arg: fork fixes are off on every controller (spec §8.2, §12)')
 const ALL_SOURCES = ['S1', 'S2', 'S3', 'S4', 'S5', 'S6']
+const ITEMS = ['S1', 'S2', 'S2bb', 'S3bb', 'S4a', 'S4bbb', 'S5', 'S6', 'RM', 'RMvm']   // og2lib/budgets.py ITEMS
+// og2 dispatch --sources takes a source (S4: S4a and S4bbb) or a budget item (S4a alone: smoke 1, §17).
+const SOURCE_WORDS = [...ALL_SOURCES, ...ITEMS.filter(i => !/^RM/.test(i) && !ALL_SOURCES.includes(i))]
 const SOURCES = A.sources || ALL_SOURCES
-if (!Array.isArray(SOURCES) || !SOURCES.length || SOURCES.some(s => !ALL_SOURCES.includes(s))) throw new Error(`ottergrind2: sources: a list of ${ALL_SOURCES.join(', ')}`)
+if (!Array.isArray(SOURCES) || !SOURCES.length || SOURCES.some(s => !SOURCE_WORDS.includes(s))) throw new Error(`ottergrind2: sources: a list of ${SOURCE_WORDS.join(', ')} (replay and minimize, RM, always run)`)
 const S1_ONLY = SOURCES.length === 1 && SOURCES[0] === 'S1'
-const ITEMS = ['S1', 'S2', 'S2bb', 'S3bb', 'S4a', 'S4bbb', 'S5', 'S6', 'RM', 'RMvm']   // og2lib/budgets.py
 // §17.1: the S1-only run: S1 takes the window less RM (130 of 144: holt 105, rescue 25), RM 14, RMvm 0.
 const S1_ONLY_BUDGETS = { S1: 130, RM: 14, RMvm: 0 }
 const BUDGETS = A.budgets || (S1_ONLY ? S1_ONLY_BUDGETS : null)
@@ -135,14 +137,23 @@ const CLAIM_REFRESH = `${CLAIM} refresh --owner ${OWNER} --hours ${CLAIM_H} --qu
 const runOf = (c) => `og2-${LABEL}-c${c}`
 
 // The grind's window in minutes: min(grind_hours, cutoff - now - 30 min); under 30: no grind (§8.4).
-const WALL_SH = `WMIN=$(python3 -c 'import calendar,sys,time;c=calendar.timegm(time.strptime(sys.argv[1],"%Y-%m-%dT%H:%M:%SZ"));print(max(0,min(int(sys.argv[2])*60,int((c-int(sys.argv[3]))/60)-30)))' ${CUTOFF} ${GRIND_H} $(date -u +%s))`
-const grindArgs = (c) => [
-  `--run ${runOf(c)}`, `--hosts ${GRIND_HOSTS}`, '--after-net 20m', `--cutoff ${CUTOFF}`, `--sources ${SRC_FLAG}`,
-  BUDGETS ? `--budgets ${D}/out/budgets.json` : '', LANES ? `--lanes ${D}/out/lanes.json` : '',
+const wallSh = (cutoff, hours) => `WMIN=$(python3 -c 'import calendar,sys,time;c=calendar.timegm(time.strptime(sys.argv[1],"%Y-%m-%dT%H:%M:%SZ"));print(max(0,min(int(sys.argv[2])*60,int((c-int(sys.argv[3]))/60)-30)))' ${cutoff} ${hours} $(date -u +%s))`
+const WALL_SH = wallSh(CUTOFF, GRIND_H)
+const grindArgs = (run, cutoff, sources, budgets) => [
+  `--run ${run}`, `--hosts ${GRIND_HOSTS}`, '--after-net 20m', `--cutoff ${cutoff}`, `--sources ${sources}`,
+  budgets ? `--budgets ${budgets}` : '', LANES ? `--lanes ${D}/out/lanes.json` : '',
   TOOLS ? `--tools ${TOOLS}` : '', TOOL_VERSIONS ? `--tool-versions ${TOOL_VERSIONS}` : '',
 ].filter(Boolean).join(' ')
 // og2 grind = dispatch + collect + dedup + its og2 ledger rows (OG2_WORD names the run; ledger.py).
-const GRIND_SH = (c) => `${WALL_SH}; if [ "$WMIN" -ge 30 ]; then cd ${LOOP_WT} && OG2_WORD=OtterGrind2 ${OG2_ENV} nohup python3 ${OG}/t2-detached.py ${OG2_WT} grind ${c} --wall "$WMIN"m ${grindArgs(c)} > ${D}/out/c${c}-og2.log 2>&1 & echo "$! og2 ${D}/out/c${c}-og2.log" >> ${D}/out/c${c}.pids; else echo "no grind: under 30 min to the cutoff"; fi`
+const GRIND_SH = (c) => `${WALL_SH}; if [ "$WMIN" -ge 30 ]; then cd ${LOOP_WT} && { OG2_WORD=OtterGrind2 ${OG2_ENV} nohup python3 ${OG}/t2-detached.py ${OG2_WT} grind ${c} --wall "$WMIN"m ${grindArgs(runOf(c), CUTOFF, SRC_FLAG, BUDGETS ? `${D}/out/budgets.json` : '')} > ${D}/out/c${c}-og2.log 2>&1 & } && echo "$! og2 ${D}/out/c${c}-og2.log" >> ${D}/out/c${c}.pids; else echo "no grind: under 30 min to the cutoff"; fi`
+// The freeze's VM replays (§8.4; og2-fault-guest, OG2-7): 'vm-queue --freeze on' makes the next stage take
+// every VM SIG; a grind of RMvm alone (budget 8 slot-hours: each VM kind's replay job once a window, 60 min,
+// 6 fault-guest or 3 rescuer cases) stages them and runs them beside BkoTest2All: one VM job in cinqcent's
+// narrow lane while the net is live, the idle lanes after it (og2lib/lanes.py). Its jobs end by report_by - 2 h.
+const FREEZE_RUN = `og2-${LABEL}-freeze`
+const FREEZE_VM_CUTOFF = shift(FREEZE_DONE_BY, 30)
+const VMQ = `${OG2_ENV} ${REPO}/testvm/og2/og2-fault-guest vm-queue`
+const FREEZE_VM_SH = (c) => `${wallSh(FREEZE_VM_CUTOFF, 6)}; N=$(${VMQ} --freeze on | tail -n 1 | awk '{print $1}'); if [ "\${N:-0}" -gt 0 ] && [ "$WMIN" -ge 30 ]; then printf '%s\\n' '{"RMvm": 8}' > ${D}/out/freeze-vm-budgets.json && cd ${LOOP_WT} && { OG2_WORD=OtterGrind2 ${OG2_ENV} nohup python3 ${OG}/t2-detached.py ${OG2_WT} grind ${c} --wall "$WMIN"m ${grindArgs(FREEZE_RUN, FREEZE_VM_CUTOFF, 'RM', `${D}/out/freeze-vm-budgets.json`)} > ${D}/out/freeze-og2-vm.log 2>&1 & } && echo "$! og2 ${D}/out/freeze-og2-vm.log" >> ${D}/out/freeze.pids; else echo "no freeze VM replay: \${N:-0} VM case(s), $WMIN min to report_by - 2 h"; fi`
 
 const COMMIT_RULE = ON_MAIN
   ? `Repo ${REPO}, branch main: edit and commit in ${REPO} itself, on main only; never create a branch, NEVER git push.`
@@ -163,7 +174,7 @@ STANDING RULES (the user's; break none; the full set is CLAUDE.md, docs/ottergri
 - Deadlines: no new cycle work after ${CUTOFF}; the final report by ${REPORT_BY}; nothing of this run may still run at ${HARD_STOP}.${DEFERRED ? `\n- Deferred (list them in the report, do not work on them): ${DEFERRED}` : ''}${CONTEXT ? `\n- Run context from the user: ${CONTEXT}` : ''}
 - TOKEN RULES: never read a whole log, serial console, report or findings store into your context: grep -n/-c, tail -n 40, head, wc, jq or python3 one-liners; write long findings to files under ${D}/out and quote only short excerpts. Do not re-read files.
 - SUBAGENT RULE: ending your turn ends you for good. NEVER use Monitor or run_in_background to wait, and never return 'waiting'. Wait only with foreground Bash loops (until <cond>; do sleep 30; done, timeout 600000), repeated as needed.
-- Start every t2 run detached: cd ${LOOP_WT} && nohup python3 ${OG}/t2-detached.py ${T2} <Family> ... --hosts ${HOSTS} > LOG 2>&1 & (plain nohup breaks t2's stop). One run after another: ${OG}/run-after.sh PID CUTOFF_UTC ${T2} ... under the same t2-detached.py.
+- Start every t2 run detached: cd ${LOOP_WT} && { nohup python3 ${OG}/t2-detached.py ${T2} <Family> ... --hosts ${HOSTS} > LOG 2>&1 & } && echo "$! <Family> LOG" >> PIDFILE (plain nohup breaks t2's stop; the braces make $! t2's own pid, not a subshell's). One run after another: ${OG}/run-after.sh PID CUTOFF_UTC ${T2} ... under the same t2-detached.py.
 `
 
 // ---- schemas ----------------------------------------------------------------------------------
@@ -273,7 +284,7 @@ let proof = null
 if (CANARY && !A.freeze_only) {
   phase('Prove')
   const host = PROVE_HOST || `$(${REPO}/testvm/pick-host --reserve 2 4 --hosts ${GRIND_HOSTS} --field name)`
-  proof = await longCmd('prove:canary', `${CLAIM_REFRESH} && H=${host} && test -n "$H" && ${OG2_ENV} ${OG2} prove --canary --host "$H" --run og2-${LABEL}-prove${TOOLS ? ' --tools ' + TOOLS : ''}`, 'prove', 240, 'Prove')
+  proof = await longCmd('prove:canary', `${CLAIM_REFRESH} && H=${host} && test -n "$H" && ${OG2_ENV} ${OG2} prove --canary --host "$H" --run og2-${LABEL}-prove-$(date -u +%Y%m%dT%H%M%SZ)${TOOLS ? ' --tools ' + TOOLS : ''}`, 'prove', 240, 'Prove')
   if (!proof || proof.exit_code !== 0) {
     log(`og2 prove --canary: a plant was MISSED or the prove failed (${proof ? proof.output.slice(-300) : 'agent failed'}): the run stops before any grind`)
     await runCmd('prove:note', `printf '\\n## STOPPED (%s): og2 prove --canary failed; see ${D}/out/prove.log\\n' "$(date -u +%FT%TZ)" >> ${D}/NOTES.md`, 'Prove')
@@ -291,7 +302,7 @@ Do: confirm from the records (do not rerun anything to reproduce unless the reco
 
 const bundlePrompt = (c, b, tag) => `You are a High-effort fixer in OtterGrind2 ${LABEL} (cycle ${c}), bundle ${b.id}: ${(b.files && b.files.length ? b.files : [b.file]).join(', ')}. ${RULES}
 Read ${b.handoff} first (HANDOFF.md, at most 6 KB): it holds each SIG's summary, top frames, minimized input, its regress test (already written and failing, by og2 regress), the failing output and the replay command. Then read that file and its tests. Do NOT read job logs or the findings store: the HANDOFF holds what you need.
-SIGs: ${b.sigs.join(' ')}${b.kind === 'weak-test' ? '\nThis is a weak-test bundle (a surviving mutant): write the test only, no code change, then run ' + OG2_ENV + ' ' + OG2 + ' check-weak for it.' : ''}
+SIGs: ${b.sigs.join(' ')}${b.kind === 'weak-test' ? '\nThis is a weak-test bundle (a surviving mutant): write the test only, no code change, then run ' + OG2_ENV + ' ' + OG2 + ' check-weak <your commit> (it must report the mutant killed).' : ''}
 Three tasks (spec §5.6):
 1. Make every listed regress test pass with the smallest fix.
 2. Look in the same file for the same pattern (the same unchecked read, the same arithmetic, the same missing bound), and fix and test each instance (list them in swept).
@@ -334,6 +345,8 @@ const reviewed = async (c, label, what, fx) => {
 }
 
 // Fork items are scripted (§5.6): Classify's user-fork row is enough, no agent judges or writes one.
+// --round: a must-have README field (og2lib/forkitem.py MUST_HAVE); the round the cycle's Start named.
+const roundNow = () => lastRound || ROUND || 'promoted'
 const forkItems = []
 const forkT2 = async (c, f) => {
   const cells = String(f.cell).split(/\s+/).filter(Boolean)
@@ -341,7 +354,7 @@ const forkT2 = async (c, f) => {
   const out = []
   for (let i = 0; i < cells.length; i++) {
     const run = runs[Math.min(i, runs.length - 1)] || f.run_id
-    const cmd = `cd ${REPO} && ${OG2_ENV} ${OG2} fork-item --t2-row ${q(`${f.family}:${run}:${cells[i]}`)}${f.tool ? ' --tool ' + f.tool : ''}${f.tool_version ? ' --tool-version ' + q(f.tool_version) : ''} --summary ${q(String(f.evidence).slice(0, 200))}${f.records ? ' --explain ' + q(f.records) : ''}`
+    const cmd = `cd ${REPO} && ${OG2_ENV} ${OG2} fork-item --t2-row ${q(`${f.family}:${run}:${cells[i]}`)}${f.tool ? ' --tool ' + f.tool : ''}${f.tool_version ? ' --tool-version ' + q(f.tool_version) : ''} --round ${q(roundNow())} --summary ${q(String(f.evidence).slice(0, 200))}${f.records ? ' --explain ' + q(f.records) : ''}`
     const r = await runCmd(`c${c}:fork-item:${cells[i]}`, cmd, 'Triage')
     log(`c${c} user-fork ${f.family} ${cells[i]}: fork item ${r && r.exit_code === 0 ? 'written' : 'NOT written: ' + (r ? r.output.slice(-200) : 'agent failed')}`)
     forkItems.push({ c, t2_row: `${f.family}:${run}:${cells[i]}`, ok: !!(r && r.exit_code === 0) })
@@ -350,7 +363,7 @@ const forkT2 = async (c, f) => {
   return { c, f, fork_items: out }
 }
 const forkSig = async (c, m) => {
-  const r = await runCmd(`c${c}:fork-item:${m.sig}`, `cd ${REPO} && ${OG2_ENV} ${OG2} fork-item ${q(m.sig)} --summary ${q(String(m.summary).slice(0, 200))}${m.evidence ? ' --evidence ' + q(m.evidence) : ''}`, 'Triage')
+  const r = await runCmd(`c${c}:fork-item:${m.sig}`, `cd ${REPO} && ${OG2_ENV} ${OG2} fork-item ${q(m.sig)} --round ${q(roundNow())} --summary ${q(String(m.summary).slice(0, 200))}${m.evidence ? ' --evidence ' + q(m.evidence) : ''}`, 'Triage')
   log(`c${c} user-fork ${m.sig}: fork item ${r && r.exit_code === 0 ? 'written' : 'NOT written'}`)
   forkItems.push({ c, sig: m.sig, ok: !!(r && r.exit_code === 0) })
   return { c, moved: m, fork_item: r }
@@ -583,6 +596,7 @@ Fork items written: ${JSON.stringify(forkItems).slice(0, 3000)}. User items: ${J
 Do: (1) check each commit exists on ${BRANCH}; list 'git log ${REMOTE}/${BRANCH}..${BRANCH}' (or ${REMOTE}/main..${BRANCH}); (2) check '${OG2_ENV} ${OG2} status' shows no grind live (the corpus merge is og2-host's, after each job); every fork item above has its dir under ${OG2_ROOT}/fork-items/; (3) if no t2 run or grind of this machine is live, no host has a batch beacon, and '${CLAIM_REFRESH}' exits 0, run FARM_CLAIM_OWNER=${OWNER} testvm/sync-hosts.sh ${ALL_HOSTS} from ${REPO} and '${T2} guest-fingerprints --reproject'; (4) append 'loop summary' to ${D}/NOTES.md: per cycle runs and results, og2 SIGs found, fixed (by a fixer or the sweep) and open, each bundle with its fix commit and review, the bundles that waited, fork items, user items, deferred items, still-FAIL cells; (5) return a plain summary with 'date -u'.`, { label: 'close', phase: 'Close', model: M_LIGHT })
 
 let fz = null, fdone = false
+const FZC = START + used                          // the freeze VM grind's cycle number (names its jobs)
 if (!SMOKE) {
   phase('Freeze')
   if (!(await usageOk('freeze'))) {
@@ -597,8 +611,11 @@ The freeze proves ONE frozen head: nobody in this run commits to ${BRANCH} until
 ${MERGE_MAIN ? `1b. Under the commit lock: git -C ${REPO} fetch ${REMOTE}; merge ${REMOTE}/main into ${BRANCH} if it has new commits, clean merges only (conflict: merge --abort and freeze without it; say so); push ${BRANCH}. The frozen head is ${BRANCH} after this step.
 ` : ''}2. No fork was touched, so no bin round is built: use ${ROUND || lastRound || 'the promoted round'}. Do not promote.
 3. From ${REPO} on ${BRANCH}, after '${CLAIM_REFRESH}' exits 0: FARM_CLAIM_OWNER=${OWNER} testvm/sync-hosts.sh ${ALL_HOSTS}, then '${T2} guest-fingerprints --reproject'. git -C ${LOOP_WT} checkout --detach ${BRANCH}; record the commit.
-4. Start a FRESH BkoTest2All with the policy harness stop (NO --harness-stop 4): SweepTest2 <round> (Gate, Stic, Holt, Guest) and ImgTest2All${IMAGES ? ' on ' + IMAGES : ''} (docs/ottergrind1.md "BkoTest2All"), both with --hosts ${HOSTS}; it must finish by ${FREEZE_DONE_BY} (drop ImgTest2All first if not, and say so). Beside it, og2's freeze replay (spec §8.4): cd ${LOOP_WT} && ${OG2_ENV} nohup python3 ${OG}/t2-detached.py ${OG2_WT} replay --all > ${D}/out/freeze-og2-replay.log 2>&1 & (pid line family og2-replay). All detached with t2-detached.py under nohup from ${LOOP_WT}: logs ${D}/out/freeze-<family>.log, pidfile ${D}/out/freeze.pids with one "<controller-pid> <family> <log>" line per process.
-5. Return the schema at once.`, { label: 'freeze:start', phase: 'Freeze', schema: FZ_SCHEMA, model: M_FIX, effort: E_FIX }))
+4. Start a FRESH BkoTest2All with the policy harness stop (NO --harness-stop 4): SweepTest2 <round> (Gate, Stic, Holt, Guest) and ImgTest2All${IMAGES ? ' on ' + IMAGES : ''} (docs/ottergrind1.md "BkoTest2All"), both with --hosts ${HOSTS}; it must finish by ${FREEZE_DONE_BY} (drop ImgTest2All first if not, and say so). Beside it, og2's freeze replay (spec §8.4), in-process and host kinds on this controller: cd ${LOOP_WT} && { ${OG2_ENV} nohup python3 ${OG}/t2-detached.py ${OG2_WT} replay --all > ${D}/out/freeze-og2-replay.log 2>&1 & } && echo "$! og2-replay ${D}/out/freeze-og2-replay.log" >> ${D}/out/freeze.pids . All detached with t2-detached.py under nohup from ${LOOP_WT}: logs ${D}/out/freeze-<family>.log, pidfile ${D}/out/freeze.pids with one "<controller-pid> <family> <log>" line per process.
+5. After the BkoTest2All runs are started, the VM kinds' freeze replay (og2-fault-guest vm-queue --freeze on, then an RMvm-only grind, run ${FREEZE_RUN}): run '${CLAIM_REFRESH}' and, if it exits 0, this, as written, as one foreground Bash call from ${REPO}:
+FREEZE_VM: ${FREEZE_VM_SH(FZC)}
+It starts nothing when no VM SIG waits ("no freeze VM replay"); say which in reason.
+6. Return the schema at once.`, { label: 'freeze:start', phase: 'Freeze', schema: FZ_SCHEMA, model: M_FIX, effort: E_FIX }))
   log(`freeze: ${fz ? fz.reason + ' at ' + fz.now_utc + ' commit ' + fz.commit + ' round ' + fz.round : 'start agent failed'}`)
   if (fz && fz.round) lastRound = fz.round
   if (fz && fz.started && fz.pidfile) {
@@ -615,10 +632,17 @@ phase('Report')
 // PROMPT.md for the forks' team (§5.5): scripted, before the report points to it.
 const fp = await runCmd('fork-prompt', `cd ${REPO} && ${OG2_ENV} ${OG2} fork-prompt --notes ${D} --label ${LABEL} --round ${q(lastRound || 'promoted')}${CONTROLLER ? ' --controller ' + CONTROLLER : ''}${HANDOFF ? ' --handoff-ssh ' + q(HANDOFF) : ''} > ${D}/out/fork-prompt.out; rc=$?; tail -n 5 ${D}/out/fork-prompt.out; exit $rc`, 'Report')
 log(`fork-prompt: ${fp ? (fp.exit_code === 0 ? 'PROMPT.md written' : 'exit ' + fp.exit_code + ': ' + fp.output.slice(-200)) : 'agent failed'}`)
+// The report's data (scripted): each og2 run's slot-hours per budget item (runs/RUN/dispatch.json "used"),
+// S1's per-target table (og2 fuzz-table --json: slot_h, the coverage end point cov/cov_max, rising,
+// new_by_window, known_hits; §17.1), and after a freeze the VM SIGs it had to replay; then the freeze
+// mark comes off so the next run's windows stage their capped VM queue again.
+const SLOT_PY = `import json,os,sys;r,p=sys.argv[1:3];ns=sorted(n for n in (os.listdir(r) if os.path.isdir(r) else []) if n.startswith(p) and os.path.isfile(os.path.join(r,n,"dispatch.json")));[print(n,k,round(v,2),sep="\\t") for n in ns for k,v in sorted((json.load(open(os.path.join(r,n,"dispatch.json"))).get("used") or {}).items())]`
+const rdata = await runCmd('report:data', `cd ${REPO} && { python3 -c ${q(SLOT_PY)} ${OG2_ROOT}/runs og2-${LABEL}- > ${D}/out/slot-hours.tsv; a=$?; ${OG2_ENV} ${OG2} fuzz-table --json > ${D}/out/fuzz-table.json; b=$?;${SMOKE ? '' : ` ${VMQ} > ${D}/out/freeze-vm-queue.txt; ${VMQ} --freeze off;`} wc -l ${D}/out/slot-hours.tsv; [ $a -eq 0 ] && [ $b -eq 0 ]; }`, 'Report')
+log(`report data: ${rdata ? (rdata.exit_code === 0 ? 'written' : 'exit ' + rdata.exit_code + ': ' + rdata.output.slice(-200)) : 'agent failed'}`)
 const report = await agent(`Final report of OtterGrind2 ${LABEL}${SMOKE ? ' (a smoke run, spec §17: no freeze; check its exit criteria one by one)' : ''}. ${RULES}
 ${SMOKE ? '' : `Freeze start: ${JSON.stringify(fz)} ; freeze finished: ${fdone}. `}Loop summary: ${String(close).slice(0, 5000)}
 og2 prove --canary: ${proof ? proof.output.slice(-400) : 'not run'}. fork-prompt: ${fp ? 'exit ' + fp.exit_code : 'agent failed'}. User items: ${JSON.stringify(userItems).slice(0, 3000)}
-Do: (1) date -u. ${SMOKE ? '' : `If the freeze is still live, report what exists and say so; then stop it by TERM on its controller-side pids from ${D}/out/freeze.pids, each after matching its lock (t2: ${MAC_ROOT}/runs/.lock-<family>.json and run.log's first line; og2-replay: 'ps -o command=' shows og2 replay), so nothing runs at ${HARD_STOP}, and wait for them to exit. Never signal host runners. (2) Read every freeze row: counts per family; every non-PASS row with its kind and evidence; og2 replay --all's result (tail of ${D}/out/freeze-og2-replay.log). `}FIX NOTHING; commit nothing but notes. (3) Write ${D}/REPORT.md, plain short sentences for the user: OtterGrind1's report (docs/ottergrind1.md "Report format": the frozen commit, branch and round; freeze counts; per cycle bugs, fix commits, retests; upstream and infra items; deferred items; items needing the user; what is unpushed: git log ${REMOTE}/main..${BRANCH}${ON_MAIN ? '' : `; that ${BRANCH} waits for the main machine to merge it, and what ${REMOTE}/main has that it lacks`}), plus (spec §8.3 Report): per source the slot-hours, targets, coverage end points (og2 status and ${OG2_ROOT}/runs/*/), SIGs found, fixed (fixer or sweep) and open, known-site counts, bundles and the ones that waited, weak tests, the canary proofs, user items (output changes as patches), and a section "For the forks' team" listing every fork item and pointing to ${D}/out/fork-items/PROMPT.md (the user pastes it; the loop sent nothing).${S1_ONLY ? ` This is the S1-only run (spec §17.1): add its data table: per target new SIGs per window, the coverage end point, the slot-hours; per cycle SIGs, CKs, bundles against max_bundles ${MAXB}, SIGs per bundle, sweep closes; per bundle the agents started (fixer, reviewer, refixer), their tokens where known, fixed or not; per host the packing loss and every t2 wait line on an og2 reservation (grep cmp-run.sh's wait lines).` : ''} End with a clear verdict: ${SMOKE ? 'did the smoke meet every exit criterion of spec §17 (list each, PASS or FAIL with evidence)?' : `is the frozen head fit to promote into holt-bin and rebuild the rescue images from, and what must be fixed first if not.${ON_MAIN ? '' : ` The verdict is for ${BRANCH} at the frozen commit; once the main machine merges it, main reruns what the merge makes due before promoting.`}`} Do NOT promote, rebuild or push main. Must be written by ${REPORT_BY}. (4) Return the report text.`, { label: 'report', phase: 'Report', model: M_FIX, effort: E_FIX })
+Do: (1) date -u. ${SMOKE ? '' : `If the freeze is still live, report what exists and say so; then stop it by TERM on its controller-side pids from ${D}/out/freeze.pids, each after matching its lock (t2: ${MAC_ROOT}/runs/.lock-<family>.json and run.log's first line; og2-replay: 'ps -o command=' shows og2 replay; og2, the freeze VM grind ${FREEZE_RUN}: '${OG2_ENV} ${OG2} stop', as the stop rule says), so nothing runs at ${HARD_STOP}, and wait for them to exit. Never signal host runners. (2) Read every freeze row: counts per family; every non-PASS row with its kind and evidence; og2 replay --all's result (tail of ${D}/out/freeze-og2-replay.log); the VM replay's (tail of ${D}/out/freeze-og2-vm.log, or the FREEZE_VM line's "no freeze VM replay"), and the VM SIGs it left out (${D}/out/freeze-vm-queue.txt less those its run replayed). `}FIX NOTHING; commit nothing but notes. (3) Write ${D}/REPORT.md, plain short sentences for the user: OtterGrind1's report (docs/ottergrind1.md "Report format": the frozen commit, branch and round; freeze counts; per cycle bugs, fix commits, retests; upstream and infra items; deferred items; items needing the user; what is unpushed: git log ${REMOTE}/main..${BRANCH}${ON_MAIN ? '' : `; that ${BRANCH} waits for the main machine to merge it, and what ${REMOTE}/main has that it lacks`}), plus (spec §8.3 Report): per source the slot-hours (${D}/out/slot-hours.tsv: run, budget item, slot-hours), targets, coverage end points (S1 only: ${D}/out/fuzz-table.json from og2 fuzz-table --json, cov and cov_max per target, rising, new_by_window keyed by run; take the og2-${LABEL}-* runs), SIGs found (${D}/out/cN-findings.tsv), fixed (fixer or sweep) and open, known-site counts (fuzz-table's known_hits, the TSVs' known rows), bundles and the ones that waited, weak tests, the canary proofs, user items (output changes as patches), and a section "For the forks' team" listing every fork item and pointing to ${D}/out/fork-items/PROMPT.md (the user pastes it; the loop sent nothing).${S1_ONLY ? ` This is the S1-only run (spec §17.1): add its data table: per target (from ${D}/out/fuzz-table.json) new SIGs per window, the coverage end point, the slot-hours; per cycle SIGs, CKs, bundles against max_bundles ${MAXB}, SIGs per bundle, sweep closes; per bundle the agents started (fixer, reviewer, refixer), their tokens where known, fixed or not; per host the packing loss and every t2 wait line on an og2 reservation (grep cmp-run.sh's wait lines).` : ''} End with a clear verdict: ${SMOKE ? 'did the smoke meet every exit criterion of spec §17 (list each, PASS or FAIL with evidence)?' : `is the frozen head fit to promote into holt-bin and rebuild the rescue images from, and what must be fixed first if not.${ON_MAIN ? '' : ` The verdict is for ${BRANCH} at the frozen commit; once the main machine merges it, main reruns what the merge makes due before promoting.`}`} Do NOT promote, rebuild or push main. Must be written by ${REPORT_BY}. (4) Return the report text.`, { label: 'report', phase: 'Report', model: M_FIX, effort: E_FIX })
 
 const rel = await runCmd('claim:release', `${CLAIM} release --owner ${OWNER}`, 'Report')
 log(`farm claim: ${rel ? rel.output.trim().split('\n').pop() : 'release agent failed (it expires by itself)'}`)

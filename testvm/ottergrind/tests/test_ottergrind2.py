@@ -2,8 +2,9 @@
 branch settings, and dry workflow runs on a fake world (tests/og2-fixtures/harness.mjs): stub
 farm-claim, preflight, og2 and t2 that only log their argv, canned agent answers.  A fork:rustic
 FAIL goes to `og2 fork-item`, not a fixer; three small bundles go to one reviewer and a large one
-to its own; the S1-only setting writes §17.1's budget, and the grind's flags are checked against
-the real `og2 dispatch --dry`.  No host, claim, t2 run or ssh: every command runs against stubs in
+to its own; the S1-only setting writes §17.1's budget; fork items carry --round; the freeze's VM
+replay (vm-queue --freeze on, an RMvm grind) and the report's data (slot-hours, og2 fuzz-table);
+the grind's flags (the cycles' and the freeze's) are checked against the real `og2 dispatch --dry`.  No host, claim, t2 run or ssh: every command runs against stubs in
 a temp dir.  Needs node (skipped without it)."""
 import copy
 import json
@@ -34,12 +35,13 @@ case "$(basename "$0"):$1" in
   og2:dedup) mkdir -p "$OG2_ROOT/runs/$2" && printf 'sig\tverdict\n' > "$OG2_ROOT/runs/$2/findings.tsv" ;;
   og2:bundle) cat "$FAKE_DIR/bundles.json" ;;
   og2:fork-prompt) echo "PROMPT.md written" ;;
+  og2-fault-guest:vm-queue) echo "${FAKE_VMQ:-0} VM case(s) (freeze)" ;;
   pick-host:*) echo cinqcent ;;
 esac
 exit 0
 """
 STUBS = ("testvm/ottergrind/farm-claim", "testvm/ottergrind/preflight", "testvm/og2/og2",
-         "testvm/og2/preflight-og2", "testvm/pick-host", "testvm/test2/t2")
+         "testvm/og2/og2-fault-guest", "testvm/og2/preflight-og2", "testvm/pick-host", "testvm/test2/t2")
 
 SMALL = {"fixed": True, "commits": ["aaa1"], "retest": "gate:holt", "summary": "Err for a short GPT entry",
          "touches_restore": True, "files": ["holt/src/parttable.rs"], "diff_lines": 20, "only_checks": True,
@@ -239,7 +241,9 @@ class OtterGrind2(unittest.TestCase):
         self.assertIn("preflight-og2 --hosts chopin,cinqcent,copland,cage,czerny,clementi", stub)
         take = stub.index(next(l for l in stub if l.startswith("farm-claim take --owner mac-main")))
         self.assertLess(pre[0], take)
-        self.assertTrue(any(l.startswith("og2 prove --canary --host cinqcent --run og2-t1-prove") for l in stub))
+        # a fresh prove run per launch: --canary rotates by the number of distinct canary runs
+        self.assertTrue(any(re.match(r"og2 prove --canary --host cinqcent --run og2-t1-prove-\d{8}T\d{6}Z$", l)
+                            for l in stub), stub)
         self.assertLess(labels.index("prove:canary"), labels.index("c1:start"))
         # the grind: og2 grind with OtterGrind2's word, from loop-wt, after the t2 net
         g = self.grind_line(out)
@@ -253,8 +257,9 @@ class OtterGrind2(unittest.TestCase):
         # a fork:rustic FAIL goes to og2 fork-item, never a fixer; so does a moved fork SIG
         fi = [l for l in stub if l.startswith("og2 fork-item")]
         self.assertTrue(any("--t2-row GateTest2:t2-run-1:fork:rustic --tool rustic --tool-version "
-                            "0.10.0+backotter.5" in l and "--explain /fake/c1-explain-fork_rustic.txt" in l for l in fi), fi)
-        self.assertTrue(any(l.startswith("og2 fork-item forksig1 --summary") for l in fi), fi)
+                            "0.10.0+backotter.5 --round rel17 --summary" in l
+                            and "--explain /fake/c1-explain-fork_rustic.txt" in l for l in fi), fi)
+        self.assertTrue(any(l.startswith("og2 fork-item forksig1 --round rel17 --summary") for l in fi), fi)
         self.assertFalse([l for l in labels if "fix:fork" in l or "fix:forksig" in l])
         self.assertEqual(len(out["result"]["fork_items"]), 2)
         # bundles: fixers per bundle, the overflow on c1-1's file closed by c1-1's sweep before it starts
@@ -281,8 +286,16 @@ class OtterGrind2(unittest.TestCase):
                 self.assertEqual((c["model"], c["effort"]), ("opus", "high"), c["label"])
             if c["label"] in ("c1:start", "c1:classify", "close"):
                 self.assertEqual(c["model"], "sonnet", c["label"])
-        # freeze with og2 replay --all, the report, the claim released
-        self.assertIn("replay --all", self.call(out, "freeze:start")["prompt"])
+        # freeze with og2 replay --all and the VM replays, the report's data, the mark off, the claim released
+        fz = self.call(out, "freeze:start")["prompt"]
+        self.assertIn("replay --all > ", fz)
+        self.assertIn("og2-fault-guest vm-queue --freeze on", fz)
+        self.assertIn("og2 fuzz-table --json", stub)
+        self.assertIn("og2-fault-guest vm-queue --freeze off", stub)
+        self.assertLess(stub.index("og2-fault-guest vm-queue"), stub.index("og2-fault-guest vm-queue --freeze off"))
+        rp = self.call(out, "report")["prompt"]
+        self.assertIn("fuzz-table.json", rp)
+        self.assertNotIn("og2 status", rp)
         self.assertIn("farm-claim release --owner mac-main", stub)
         self.assertTrue(out["result"]["claim_released"])
 
@@ -299,17 +312,101 @@ class OtterGrind2(unittest.TestCase):
         self.assertLessEqual(set(items), {"S1", "RM", "RMvm"})
         self.assertEqual(items["S1"]["budget"], 130)
 
+    def test_sources_items(self):
+        """A budget item is a source word too (smoke 1: S4a without S4bbb); og2 dispatch takes it."""
+        out = self.run_world(self.base_args(sources=["S1", "S2", "S4a"]))
+        self.assertIsNone(out["error"])
+        g = self.grind_line(out)
+        self.assertIn("--sources S1,S2,S4a,RM", g)
+        items = self.dispatch_dry(g)
+        self.assertLessEqual(set(items), {"S1", "S2", "S2bb", "S4a", "RM", "RMvm"})
+        self.assertIn("S4a", items)
+        self.assertNotIn("S4bbb", items)
+        for bad in (["S4b"], ["RM"], ["RMvm"]):
+            self.assertIn("sources", self.run_world(self.base_args(sources=bad), answers=[])["error"])
+
+    def test_report_slot_hours(self):
+        """report:data: each og2 run's slot-hours per budget item from its dispatch.json."""
+        runs = os.path.join(self.work, "og2", "runs")
+        for run, used in (("og2-t1-c1", {"S1": 3.25, "RM": 1}), ("og2-t1-freeze", {"RMvm": 2}), ("og2-x-c1", {"S1": 9})):
+            os.makedirs(os.path.join(runs, run))
+            with open(os.path.join(runs, run, "dispatch.json"), "w") as f:
+                json.dump({"run": run, "used": used}, f)
+        out = self.run_world(self.base_args())
+        self.assertIsNone(out["error"])
+        with open(os.path.join(self.work, "og2-t1", "out", "slot-hours.tsv")) as f:
+            rows = [l.rstrip("\n").split("\t") for l in f]
+        self.assertEqual(rows, [["og2-t1-c1", "RM", "1"], ["og2-t1-c1", "S1", "3.25"], ["og2-t1-freeze", "RMvm", "2"]])
+
+    def freeze_vm_line(self, out):
+        m = re.search(r"^FREEZE_VM: (.*)$", self.call(out, "freeze:start")["prompt"], re.M)
+        self.assertTrue(m)
+        return m.group(1)
+
+    def test_freeze_vm_replay(self):
+        """The freeze's VM replays as built (OG2-7): vm-queue --freeze on, then an RMvm-only grind that
+        og2 dispatch --dry accepts; its jobs end by report_by - 2 h; nothing started without a VM SIG."""
+        out = self.run_world(self.base_args())
+        line = self.freeze_vm_line(out)
+        self.assertIn("og2-fault-guest vm-queue --freeze on", line)
+        self.assertIn("grind 2 --wall \"$WMIN\"m --run og2-t1-freeze", line)
+        self.assertIn("--cutoff 2026-12-20T13:30:00Z --sources RM --budgets", line)
+        self.assertIn('{"RMvm": 8}', line)
+        # the shell itself, against stubs: a fake loop-wt with a stub og2 and the real t2-detached.py
+        lw = os.path.join(self.work, "loop-wt", "testvm", "og2")
+        os.makedirs(lw)
+        shutil.copy(os.path.join(self.fake, "testvm", "og2", "og2"), lw)
+        shutil.copy(os.path.join(REPO, "testvm", "ottergrind", "t2-detached.py"),
+                    os.path.join(self.fake, "testvm", "ottergrind"))
+        od = os.path.join(self.work, "og2-t1", "out")
+        now = "$(date -u +%s)"
+        for vmq, at, started in (("3", "2026-12-20T03:00:00Z", True), ("0", "2026-12-20T03:00:00Z", False),
+                                 ("3", "2026-12-20T13:10:00Z", False)):
+            for f in ("freeze.pids", "freeze-vm-budgets.json"):
+                if os.path.exists(os.path.join(od, f)):
+                    os.remove(os.path.join(od, f))
+            open(self.log, "w").close()
+            ep = subprocess.run(["python3", "-c", "import calendar,time,sys;print(calendar.timegm(time.strptime("
+                                 "sys.argv[1],'%Y-%m-%dT%H:%M:%SZ')))", at], capture_output=True, text=True).stdout.strip()
+            sh = line.replace(now, ep, 1)
+            r = subprocess.run(["bash", "-c", f"cd {self.fake} && {sh}; wait"], capture_output=True, text=True,
+                               env=dict(os.environ, FAKE_LOG=self.log, FAKE_DIR=self.fdir, FAKE_VMQ=vmq), timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(self.log) as f:
+                stub = [l.rstrip("\n") for l in f]
+            self.assertIn("og2-fault-guest vm-queue --freeze on", stub)
+            if not started:
+                self.assertIn("no freeze VM replay", r.stdout)
+                self.assertFalse(os.path.exists(os.path.join(od, "freeze.pids")))
+                continue
+            g = [l for l in stub if l.startswith("og2 grind 2 ")]
+            self.assertEqual(len(g), 1, stub)
+            self.assertIn("--wall 360m", g[0])                     # min(6 h, report_by - 2 h - now)
+            with open(os.path.join(od, "freeze.pids")) as f:
+                pid, fam, log = f.read().split()
+            self.assertEqual((fam, log), ("og2", os.path.join(od, "freeze-og2-vm.log")))
+            with open(os.path.join(od, "freeze-vm-budgets.json")) as f:
+                self.assertEqual(json.load(f), {"RMvm": 8})
+        # og2 dispatch --dry takes the grind's flags: RMvm only
+        items = self.dispatch_dry(line, budgets={"RMvm": 8})
+        self.assertEqual(set(items), {"RMvm"})
+
     def test_dispatch_dry_all_sources(self):
         out = self.run_world(self.base_args())
         items = self.dispatch_dry(self.grind_line(out))
         self.assertIn("S1", items)
         self.assertIn("S4a", items)
 
-    def dispatch_dry(self, grind):
+    def dispatch_dry(self, grind, budgets=None):
         """The grind's flags against the real `og2 dispatch --dry` (it asks no host)."""
         m = re.search(r'og2 grind (\d+) --wall "\$WMIN"m (.*?) > ', grind)
         self.assertTrue(m, grind)
         flags = re.sub(r"--tool-versions \S+", "", m.group(2)).split()
+        if budgets is not None:
+            bp = flags[flags.index("--budgets") + 1]
+            os.makedirs(os.path.dirname(bp), exist_ok=True)
+            with open(bp, "w") as f:
+                json.dump(budgets, f)
         env = dict(os.environ, OG2_ROOT=os.path.join(self.tmp, "og2root"), T2_MAC_ROOT=os.path.join(self.tmp, "mac"))
         r = subprocess.run([sys.executable, OG2, "dispatch", m.group(1), "--dry", "--json", "--wall", "10h",
                             "--start", "2026-12-15T14:00:00Z"] + flags, capture_output=True, text=True, env=env,

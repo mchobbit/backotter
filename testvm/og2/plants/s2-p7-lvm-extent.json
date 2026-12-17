@@ -8,5 +8,7 @@
   "oracle": "vgs",
   "path": "lvm.extent_size"
  },
- "note": "probe::lvm reports a VG's extent size in sectors; P7's md/LVM half (vgs) sees it"
+ "note": "probe::lvm reports a VG's extent size in sectors; P7's md/LVM half (vgs) sees it",
+ "local_test": "props::s2_p7_lvm_extent",
+ "local_expect": "path=lvm.extent_size"
 }

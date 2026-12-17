@@ -95,6 +95,27 @@ fn s2_p7_ext_label() {
     }
 }
 
+/// s2-p7-lvm-extent: probe::lvm reports a VG's extent size in sectors.  Its
+/// farm harness is P7's md/LVM half in the fault guest (vgs); the stand-in
+/// for vgs here is the metadata text's own extent_size (512-byte sectors),
+/// parsed and summarised as the probe does for a PV's metadata area.
+#[test]
+fn s2_p7_lvm_extent() {
+    use bko_holt::probe::lvm;
+    for sectors in [8u64, 8192, 65536] {
+        let text = format!("vg0 {{\nid = \"Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff\"\nseqno = 3\nextent_size = {sectors}\n}}\n");
+        let cfg = lvm::parse_config(&text).unwrap();
+        let vg = lvm::vg_summary(&cfg).expect("a VG");
+        let got = vg.get("extent_size_bytes").and_then(bko_holt::json::Value::as_u64);
+        assert_eq!(
+            got,
+            Some(sectors * 512),
+            "OG2-FINDING oracle=vgs path=lvm.extent_size class=units module=probe::lvm: probe says {got:?}, vgs {} bytes",
+            sectors * 512
+        );
+    }
+}
+
 #[test]
 fn host_cases_are_json_lines() {
     let d = og2_targets::holt::docs::scratch_dir().join("tables");

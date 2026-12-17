@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -1037,6 +1038,210 @@ class PycAllowance(InstallBase):
         log = self.log()
         out = next(i for i, l in enumerate(log) if " verify_out " in l)
         self.assertTrue(any(" drive_umount " in l for l in log[out:]))
+
+
+OLD_RUN = "20261217-141033-install-lib-debian13"
+XCHECK = f"bs1 xcheck {DEB_RUN} --half A luks-uuid plan-fresh"
+
+
+class FromVerify(InstallBase):
+    """install ROW --from-verify (2026-12-17): the install whose verify
+    failed (exit 6, the allowance refusing a symlinked .py) finished on the
+    same boot: verify's files fetched again, the allowance, xcheck, the
+    marker; no phase2, no reboot, no key lent.  Refused unless g3 is up on
+    the restored system since that run's boot, the key zeroed by it, and the
+    drive's newest restore and verify.log the ones that run's verify had."""
+
+    files = PycAllowance.files
+
+    def setUp(self):
+        super().setUp()
+        self.marks(lent="stage=scrubbed\nstart=244709376\nsectors=1050561\nword=install\nrow=lib-debian13")
+        self.resp("drive_mount", "D=/mnt/bs1-backup\n")
+        self.resp("verify_out", f"ATTEMPT={ATTEMPT}\nOUT=/run/bs1-d7/verify\n")
+        self.files(fails=[FILES_FAIL], result="FAIL: 1 checks (1 not applicable, NOT checked: see n/a in verify.log)")
+        self.old = self.old_run(OLD_RUN)
+        self.uptime(150)
+
+    def old_run(self, name, verify_failed=True, installed=False, lo=200, hi=100):
+        """The failed install's run dir: its d7.log as install wrote it, its
+        lend.txt and scrub.txt LO and HI seconds ago, verify's files."""
+        d = self.base / "runs" / name
+        (d / "verify").mkdir(parents=True)
+        log = [f"bs1-d7: install lib-debian13 --erase-serial {INTERNAL}: run dir {d}", "bs1-d7: the key is lent: ...",
+               f"14:20:03 checking restore {ATTEMPT} of {DEB_RUN}", "14:22:01 RESULT: FAIL: 1 checks"]
+        if verify_failed:
+            log += ["bs1-d7: verify failed (above): is its only failure the first boot's .pyc caches (the D7 allowance)?",
+                    "bs1-d7: pyc allowance: refused (above)", "bs1-d7: verify failed (above)"]
+        if installed:
+            log += ["bs1-d7: lib-debian13 installed and checked: next, bs1-d7 drive-to-backup --erase-serial x"]
+        (d / "d7.log").write_text("\n".join(log) + "\n")
+        (d / "verify-out.txt").write_text(f"ATTEMPT={ATTEMPT}\nOUT=/run/bs1-d7/verify\n")
+        shutil.copy(self.t / "resp" / "fetch-verify.log", d / "verify" / "verify.log")
+        now = time.time()
+        for f, ago in (("lend.txt", lo), ("scrub.txt", hi)):
+            (d / f).write_text("x=1\n")
+            os.utime(d / f, (now - ago, now - ago))
+        return d
+
+    def uptime(self, s):
+        self.resp("boot_facts", f"UPTIME={s}\nBOOT_ID=0d4c7e0a-1111-2222-3333-444455556666\n")
+
+    def resume(self, *extra):
+        return self.d7("install", "lib-debian13", "--from-verify", *extra)
+
+    def bs1_steps(self):
+        return [l for l in self.log() if l.startswith("bs1 ") and not l.startswith("bs1 where")]
+
+    def refused(self, why, rc=3):
+        lent = self.mark("lent")
+        r = self.resume()
+        self.assertEqual(r.returncode, rc, r.stderr)
+        self.assertIn(why, r.stderr)
+        self.assertIsNone(self.mark("installed-lib-debian13"))
+        self.assertNotIn(XCHECK, self.log())
+        self.assertEqual(self.mark("lent"), lent, "the key's marker untouched")
+        self.assertFalse(any(re.search(r" (key_\w+|info|run_hostname) ", l) for l in self.log()))
+        return r
+
+    def test_resumed(self):
+        r = self.resume()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.bs1_steps(), [XCHECK])
+        acts = [l.split()[2] for l in self.log() if l.startswith("ssh ")]
+        self.assertEqual(acts, ["boot_facts", "drive_mount", "verify_out", "fetch", "fetch", "fetch", "fetch"])
+        self.assertTrue(all(l.startswith("ssh root@g3.local ") for l in self.log() if l.startswith("ssh ")))
+        m = self.mark("installed-lib-debian13").splitlines()
+        self.assertIn(f"run={DEB_RUN}", m)
+        self.assertIn(f"from={OLD_RUN}", m)
+        self.assertIn("note=verify: only first-boot .pyc caches added (3 files, D7 allowance, user 2026-12-17)", m)
+        self.assertIn("stage=scrubbed", self.mark("lent"), "the key's marker as it was")
+        new = next((self.base / "runs").glob("*-install-lib-debian13-from-verify"))
+        self.assertEqual((new / "verify-pyc-added.txt").read_text().splitlines(), PYCS)
+        self.assertIn("0d4c7e0a-1111", (new / "d7.log").read_text())
+
+    def test_with_the_serial(self):
+        self.assertEqual(self.resume("--erase-serial", INTERNAL).returncode, 0)
+        r = self.resume("--erase-serial", STICK)
+        self.assertEqual(r.returncode, 3, r.stderr)
+
+    def test_only_install_takes_it(self):
+        for w in (["roundtrip", "lib-debian13"], ["drive-to-backup"], ["drive-make"]):
+            with self.subTest(w[0]):
+                self.assertEqual(self.d7(*w, "--from-verify").returncode, 2)
+
+    def test_rebooted_since(self):
+        """g3's kernel started after the run's scrub: another boot."""
+        self.uptime(30)
+        self.refused("not that run's boot")
+        self.assertFalse(any(" verify_out " in l for l in self.log()))
+
+    def test_booted_before_the_lend(self):
+        self.uptime(400)
+        self.refused("not that run's boot")
+
+    def test_on_the_stick(self):
+        self.where(RESCUE)
+        self.refused("with g3 up on the restored lib-debian13, and it is rescue")
+        self.assertFalse(any(l.startswith("ssh ") for l in self.log()))
+
+    def test_not_answering(self):
+        self.where("WHERE=none\n")
+        self.refused("it is not answering")
+
+    def test_key_not_zeroed(self):
+        self.marks(lent="stage=lent\nstart=244709376\nsectors=1050561\nword=install\nrow=lib-debian13")
+        r = self.resume()
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("isn't install lib-debian13's, zeroed", r.stderr)
+        self.assertEqual(self.log(), [])
+
+    def test_no_lent_marker(self):
+        """The entry dropped (g3 went to the stick since): not as left."""
+        (self.base / "state" / "lent").unlink()
+        self.refused("isn't install lib-debian13's, zeroed")
+
+    def test_another_rows_key(self):
+        self.marks(lent="stage=scrubbed\nstart=1\nsectors=1\nword=roundtrip\nrow=lib-debian13")
+        self.refused("isn't install lib-debian13's, zeroed")
+
+    def test_the_drives_newest_restore_another(self):
+        self.resp("verify_out", "ATTEMPT=20261217-160000\nOUT=/run/bs1-d7/verify\n")
+        self.refused(f"the drive's newest restore is 20261217-160000, not {ATTEMPT}", rc=6)
+
+    def test_the_drives_verify_log_changed(self):
+        (self.old / "verify" / "verify.log").write_text("another\n")
+        self.refused("the drive's verify.log isn't the one the resumed run fetched", rc=6)
+
+    def test_old_verify_out_another_restore(self):
+        (self.old / "verify-out.txt").write_text("ATTEMPT=20261217-090000\n")
+        self.refused("verify-out.txt names another restore")
+
+    def test_old_verify_didnt_fail(self):
+        shutil.rmtree(self.old)
+        self.old_run(OLD_RUN, verify_failed=False)
+        self.refused("verify didn't fail: nothing to resume")
+
+    def test_old_installed(self):
+        shutil.rmtree(self.old)
+        self.old_run(OLD_RUN, installed=True)
+        self.refused("installed lib-debian13 already")
+
+    def test_no_run(self):
+        shutil.rmtree(self.old)
+        self.refused("no run of install lib-debian13 to resume")
+
+    def test_old_without_lend(self):
+        (self.old / "lend.txt").unlink()
+        self.refused("its boot can't be told")
+
+    def test_two_verify_lines(self):
+        with open(self.old / "d7.log", "a") as f:
+            f.write(f"14:30:00 checking restore {ATTEMPT} of {DEB_RUN}\n")
+        self.refused("has 2 of verify's")
+
+    def test_newest_full_run_resumed(self):
+        """The newest install run is the one; a resume's own run dir (its
+        name ends -from-verify) never is."""
+        self.old_run("20261217-100000-install-lib-debian13", lo=9000, hi=8900)
+        (self.base / "runs" / f"20261217-235959-install-lib-debian13-from-verify").mkdir()
+        r = self.resume()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"from={OLD_RUN}", self.mark("installed-lib-debian13"))
+
+    def test_older_run_newest(self):
+        """Should the newest install run be another (an older boot window),
+        g3's boot isn't its: refused."""
+        self.old_run("20261217-235000-install-lib-debian13", lo=9000, hi=8900)
+        self.refused("not that run's boot")
+
+    def test_allowance_refuses(self):
+        pys = [py_of(p) for p in PYCS]
+        self.files(fails=[FILES_FAIL], result="FAIL: 1 checks (1 not applicable, NOT checked: see n/a in verify.log)",
+                   after="".join(py_row(p, sha="ff00" if i == 0 else "ab12") for i, p in enumerate(pys)))
+        self.refused(f"its source {pys[0]} changed", rc=6)
+
+    def test_xcheck_fails(self):
+        (self.t / "rc-xcheck").write_text("1")
+        r = self.resume()
+        self.assertEqual(r.returncode, 6, r.stderr)
+        self.assertIn("xcheck failed", r.stderr)
+        self.assertIsNone(self.mark("installed-lib-debian13"))
+
+    def test_installed_already(self):
+        self.marks(**{"installed-lib-debian13": f"run={DEB_RUN}"})
+        r = self.resume()
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertEqual(self.log(), [])
+
+    def test_boot_facts_reads_proc(self):
+        """RLIB's boot_facts, run here: whole seconds and the boot id."""
+        lib = re.search(r"read -r -d '' RLIB <<'RLIB_EOF' \|\| true\n(.*?)\nRLIB_EOF", D7.read_text(), re.S).group(1)
+        fn = re.search(r"\nboot_facts\(\) \{\n.*?\n\}\n", lib, re.S).group(0)
+        r = subprocess.run([BASH, "-c", "fail() { echo \"$*\" >&2; exit 1; }\n" + fn + "boot_facts"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stdout, r"\AUPTIME=[0-9]+\nBOOT_ID=[0-9a-f-]{36}\n\Z")
 
 
 @unittest.skipUnless(BASH, "needs bash")

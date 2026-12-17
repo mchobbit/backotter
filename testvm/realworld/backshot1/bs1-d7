@@ -42,6 +42,19 @@
 #                                 verify whose sole failure is first-boot
 #                                 .pyc caches passes here alone (the D7
 #                                 allowance, pyc_allowance)
+#   bs1-d7 install ROW --from-verify
+#                                 finishes the last install of ROW whose
+#                                 verify failed (exit 6), on the same boot:
+#                                 erases and reboots nothing.  Refuses
+#                                 unless g3 is up on the restored system
+#                                 since that run's boot (its uptime against
+#                                 the run's lend and scrub), the key zeroed
+#                                 (lent: scrubbed, by install ROW) and the
+#                                 drive's newest restore the one that run's
+#                                 verify checked, its verify.log unchanged.
+#                                 Then only: verify's files fetched again,
+#                                 the D7 allowance, xcheck --half A, the
+#                                 marker (from_verify_ok)
 #   bs1-d7 drive-to-backup --erase-serial FC012A3B5455B
 #                                 refuses while the drive holds a run that
 #                                 isn't saved here; saves the drive's core,
@@ -187,7 +200,7 @@ begin_run() {
 }
 
 # --- arguments ---------------------------------------------------------------
-ERASE= FULL=no HASH=headers ROW=
+ERASE= FULL=no HASH=headers ROW= FROM_VERIFY=no
 parse() {
     local want_row=$1 allow=$2
     shift 2
@@ -204,6 +217,7 @@ parse() {
         --erase-serial) [[ $allow == *erase* ]] || usage_err "$WORD takes no --erase-serial"
             ERASE=${2:?--erase-serial needs the serial it erases}; shift 2 ;;
         --full) [[ $allow == *full* ]] || usage_err "$WORD takes no --full"; FULL=yes; shift ;;
+        --from-verify) [[ $allow == *from* ]] || usage_err "$WORD takes no --from-verify"; FROM_VERIFY=yes; shift ;;
         --hash) [[ $allow == *hash* ]] || usage_err "$WORD takes no --hash"
             HASH=${2:-}; [[ $HASH == headers || $HASH == full ]] || usage_err "--hash headers|full"; shift 2 ;;
         *) usage_err "$WORD: unknown argument \"$1\"" ;;
@@ -554,6 +568,9 @@ name_the_row() {
 # baseline and unchanged.  Sets PYC_NOTE and lists the files
 # in the run dir (verify-pyc-added.txt); returns 1 otherwise.
 PYC_NOTE=
+# --from-verify (from_verify_ok): the restore and the verify.log that the
+# resumed run's verify checked; the drive's must be those.
+PYC_ATTEMPT= PYC_LOG=
 pyc_allowance() {
     local d rc=0 f out n
     [[ $WHERE == host ]] || { say "pyc allowance: g3 isn't on the restored system"; return 1; }
@@ -569,6 +586,14 @@ pyc_allowance() {
     fi
     if [[ $d == /run/bs1-d7/drive ]]; then rx drive_umount "$STICK" </dev/null >/dev/null || say "pyc allowance: can't unmount the drive"; fi
     [[ $rc -eq 0 ]] || { say "pyc allowance: can't read verify's files from the drive (exit $rc, above)"; return 1; }
+    if [[ -n $PYC_ATTEMPT && $(val ATTEMPT verify-out.txt) != "$PYC_ATTEMPT" ]]; then
+        say "pyc allowance: the drive's newest restore is $(val ATTEMPT verify-out.txt), not $PYC_ATTEMPT, the one the resumed run's verify checked"
+        return 1
+    fi
+    if [[ -n $PYC_LOG ]] && ! cmp -s "$PYC_LOG" "$RUN/verify/verify.log"; then
+        say "pyc allowance: the drive's verify.log isn't the one the resumed run fetched ($PYC_LOG)"
+        return 1
+    fi
     out=$(python3 -B -c "$PYCHECK" "$RUN/verify/verify.log" "$RUN/verify/compare.txt" "$RUN/verify/py-before.tsv" \
           "$RUN/verify/py-after.tsv" "$(val ATTEMPT verify-out.txt)" "$RUNNAME" "$RUN/verify-pyc-added.txt") ||
         { say "pyc allowance: refused (above); verify's files are in $RUN/verify"; return 1; }
@@ -576,6 +601,62 @@ pyc_allowance() {
     [[ $n =~ ^[1-9][0-9]*$ ]] || { say "pyc allowance: no count"; return 1; }
     PYC_NOTE="verify: only first-boot .pyc caches added ($n files, D7 allowance, user 2026-12-17)"
     say "$PYC_NOTE; listed in $RUN/verify-pyc-added.txt"
+}
+
+# from_verify_ok: install ROW --from-verify's checks, before anything is
+# done there (2026-12-17: install lib-debian13's verify failed on a
+# symlinked .py the allowance refused; phase2 again would erase and restore
+# the disk for nothing).  OLD: the newest run dir of install ROW (the
+# resumed runs' names end -from-verify, never matched); its d7.log has
+# verify's failure (the line install says before the allowance), no
+# "installed and checked", and bs1-verify's one "checking restore ATTEMPT of
+# RUN" line, ATTEMPT kept for pyc_allowance (PYC_ATTEMPT, with its fetched
+# verify.log as PYC_LOG when it has one).  The lent marker: zeroed, by
+# install ROW.  OLD_LO, OLD_HI: the times the run wrote lend.txt (just before
+# its reboot) and scrub.txt (just after the restored system answered); g3's
+# boot has to fall in between (boot_same, after the lock).
+OLD= OLD_LO= OLD_HI=
+from_verify_ok() {
+    local n
+    OLD=$( { ls -d "$BASE"/runs/*-install-"$ROW" 2>/dev/null || true; } | sort | tail -n 1)
+    [[ -n $OLD && -s $OLD/d7.log ]] || refuse "no run of install $ROW to resume in $BASE/runs"
+    grep -qF "verify failed (above): is its only failure the first boot's .pyc caches" "$OLD/d7.log" ||
+        refuse "$OLD's verify didn't fail: nothing to resume (install $ROW, from the start)"
+    ! grep -qF "$ROW installed and checked" "$OLD/d7.log" || refuse "$OLD installed $ROW already"
+    n=$(grep -cE "^[0-9]{2}:[0-9]{2}:[0-9]{2} checking restore [0-9][0-9-]* of ${RUNNAME//./\\.}\$" "$OLD/d7.log" || true)
+    [[ $n == 1 ]] || refuse "$OLD's d7.log has $n of verify's \"checking restore ... of $RUNNAME\" lines, not one"
+    PYC_ATTEMPT=$(sed -nE "s/^[0-9:]{8} checking restore ([0-9][0-9-]*) of .*/\1/p" "$OLD/d7.log")
+    [[ $PYC_ATTEMPT =~ ^[0-9][0-9-]*$ ]] || refuse "$OLD names no restore"
+    if [[ -s $OLD/verify-out.txt && $(sed -n 's/^ATTEMPT=//p' "$OLD/verify-out.txt" | tail -n 1) != "$PYC_ATTEMPT" ]]; then
+        refuse "$OLD's verify-out.txt names another restore than its verify's ($PYC_ATTEMPT)"
+    fi
+    PYC_LOG=
+    [[ ! -s $OLD/verify/verify.log ]] || PYC_LOG=$OLD/verify/verify.log
+    [[ $(mark_get lent stage) == scrubbed && $(mark_get lent word) == install && $(mark_get lent row) == "$ROW" ]] ||
+        refuse "the lent key's marker isn't install $ROW's, zeroed ($(mark_get lent stage) $(mark_get lent word) $(mark_get lent row)): g3 isn't left as that run left it"
+    [[ -s $OLD/lend.txt && -s $OLD/scrub.txt ]] || refuse "$OLD has no lend.txt and scrub.txt: its boot can't be told"
+    OLD_LO=$(stat -c %Y "$OLD/lend.txt") OLD_HI=$(stat -c %Y "$OLD/scrub.txt")
+    [[ $OLD_LO =~ ^[0-9]+$ && $OLD_HI =~ ^[0-9]+$ && $OLD_LO -le $OLD_HI ]] || refuse "$OLD's lend.txt and scrub.txt aren't in order"
+}
+# boot_same: g3 is up on the restored system, on the boot OLD started: its
+# kernel's start (here's clock less g3's uptime, so no two clocks compared)
+# between OLD's lend.txt and scrub.txt, BOOT_SLACK seconds either way for
+# the SSH round trips.  A later boot (a power cycle, a reboot by hand)
+# started after scrub.txt and is refused.
+BOOT_SLACK=15
+boot_same() {
+    local up now boot
+    locate
+    [[ $WHERE == host ]] || refuse "--from-verify runs with g3 up on the restored $ROW, and it is ${WHERE/none/not answering}"
+    rxo boot.txt boot_facts </dev/null || die "boot_facts failed (above)"
+    now=$(date +%s)
+    up=$(val UPTIME boot.txt)
+    [[ $up =~ ^[0-9]+$ ]] || die "boot_facts gave no uptime"
+    boot=$((now - up))
+    if (( boot < OLD_LO - BOOT_SLACK || boot > OLD_HI + BOOT_SLACK )); then
+        refuse "g3's kernel started at $(date -u -d "@$boot" +%H:%M:%SZ) (up ${up} s), not between $OLD's lend ($(date -u -d "@$OLD_LO" +%H:%M:%SZ)) and scrub ($(date -u -d "@$OLD_HI" +%H:%M:%SZ)): not that run's boot"
+    fi
+    say "g3 is on $OLD's boot: its kernel started at $(date -u -d "@$boot" +%H:%M:%SZ), between the lend and the scrub (boot id $(val BOOT_ID boot.txt))"
 }
 
 # --- the drive's copies --------------------------------------------------------
@@ -970,6 +1051,13 @@ to_backup() {
     echo "BKOBACKUP=ready"
 }
 
+# boot_facts: this boot's uptime (whole seconds) and id.  Reads only.
+boot_facts() {
+    local u rest
+    read -r u rest </proc/uptime || fail "no /proc/uptime"
+    echo "UPTIME=${u%%.*}"
+    echo "BOOT_ID=$(cat /proc/sys/kernel/random/boot_id)"
+}
 # key_state STICK NAME: the key partition, if the stick has it.
 key_state() {
     local s n st sz nm
@@ -1753,14 +1841,28 @@ drive-make)
     ;;
 
 install)
-    parse yes erase "$@"
-    need_serial "$INTERNAL" "g3's internal disk"
+    parse yes "erase from" "$@"
+    # --from-verify erases nothing; a serial given is still g3's.
+    if [[ $FROM_VERIFY == no || -n $ERASE ]]; then need_serial "$INTERNAL" "g3's internal disk"; fi
     load_conf
     [[ $(mark_get p4 p4) == drive ]] || refuse "partition 4 isn't the drive: bs1-d7 drive-make first"
     ! mark_has "installed-$ROW" || refuse "$ROW is installed already: next, bs1-d7 drive-to-backup"
     i=$(row_index "$ROW")
     for prev in "${ROWS_ORDER[@]:0:$i}"; do mark_has "rt-$prev" || refuse "$prev comes first (its round trip isn't done)"; done
     row_facts
+    if [[ $FROM_VERIFY == yes ]]; then
+        from_verify_ok
+        take_lock
+        begin_run "install-$ROW-from-verify"
+        say "resuming $OLD after its verify (restore $PYC_ATTEMPT): no phase2, no reboot"
+        boot_same
+        pyc_allowance || { say "verify failed (above): $OLD's verify.log"; exit $EX_CHECK; }
+        # shellcheck disable=SC2086
+        bs1 xcheck "$RUNNAME" --half A $XCHECKS </dev/null || { say "xcheck failed (above)"; exit $EX_CHECK; }
+        mark_set "installed-$ROW" "run=$RUNNAME" "note=$PYC_NOTE" "from=${OLD##*/}"
+        say "$ROW installed and checked (resumed from ${OLD##*/}): next, bs1-d7 drive-to-backup --erase-serial $STICK"
+        exit 0
+    fi
     row_hostname
     take_lock
     begin_run "install-$ROW"

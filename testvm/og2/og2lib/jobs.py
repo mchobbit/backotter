@@ -47,6 +47,7 @@ BUILT = ("noop", "replay", "minimize")   # the classes og2-host runs today (each
 BUILT = BUILT + ("san", "mutants")   # OG2-10: og2lib/s6.py (san.py, mutants.py)
 BUILT = BUILT + ("prop",)             # OG2-5: og2lib/props.py (prop.*) and parity.py (bb.*)
 BUILT = BUILT + ("fuzz",)             # milestone 0 (OG2-4's og2-fuzz): og2lib/fuzz.py
+BUILT = BUILT + ("faultguest", "rescuer")   # OG2-7: og2lib/faultguest.py, loadkill.py (bb.* waits for OG2-8)
 GRIND_CLASSES = tuple(c for c in CLASSES if c != "noop")
 MAX_WALL_S = 3600          # §8.4: a job's wall is at most 60 min
 OVERRUN_S = 600            # §11: every job ends itself at its wall + 10 min
@@ -92,7 +93,7 @@ def _catalog():
     c["S6"] = ([unit("san", f"san.{k}", tags=("nightly-big",), tool=k) for k in ("miri", "tsan")]
                + [unit("mutants", f"mutants.shard{k}of4") for k in range(1, 5)])
     c["RM"] = [unit("replay", "replay.host"), unit("minimize", "minimize.host")]
-    c["RMvm"] = [unit("rescuer", "replay.vm", RESCUER_SOURCE)]
+    c["RMvm"] = [unit("rescuer", "replay.vm", RESCUER_SOURCE), unit("faultguest", "replay.vm-fg", FAULT_GUEST)]
     return c
 
 

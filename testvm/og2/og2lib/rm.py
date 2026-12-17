@@ -119,6 +119,12 @@ def replay(recs, tree, root=None, runner=None, binp=None):
                 out[s] = r
                 continue
         if not p:
+            from . import faultcase                # OG2-7: fault-guest and rescuer SIGs (their VM replays)
+            r = faultcase.replay_one(next(r for r in recs if r["sig"] == s), tree, runner, root)
+            if r is not None:
+                out[s] = r
+                continue
+        if not p:
             from . import s6                       # OG2-10: ub and weak-test SIGs under their tools
             out[s] = s6.replay_one(next(r for r in recs if r["sig"] == s), tree, runner) or \
                 {"result": "skip", "why": "not an S1 kind with a target and an input (OG2-11b)"}
@@ -184,6 +190,9 @@ def sweep(file, tree=None, root=None, runner=None, commit=None, bundle=None, bin
                      bundle_sigs=own)
     if bundle:
         BU.mark_done(bundle, commit, closed, root)
+    from . import faultcase                        # OG2-7: VM SIGs close when their VM replay passes
+    faultcase.mark_pending([s for s, r in results.items() if r.get("vm") and r["result"] == "skip"], commit,
+                           bundle, root)
     return {"file": file, "commit": commit, "bundle": bundle, "closed": closed,
             "still_open": sorted(s for s in results if s not in closed and results[s]["result"] != "skip"),
             "results": {s: r["result"] for s, r in results.items()}}
@@ -267,6 +276,8 @@ def stage(wt, root=None):
         write_json(os.path.join(d, "meta.json"), {"sig": s, "crate": crate, "target": target,
                                                   "kind": rec.get("kind")})
         staged.append(s)
+    from . import faultcase                        # OG2-7: RMvm's VM cases (the freeze's: all of them)
+    faultcase.stage_vm(wt, root)
     return staged
 
 
@@ -296,6 +307,9 @@ class WorkHook:
                 q.setdefault(s, {"queued": utc_now(), "attempts": 0})["attempts"] += 1
             write_json(queue_path(self.root), q)
             return {"sigs": batch}
+        if u["cls"] in ("faultguest", "rescuer"):    # OG2-7: RMvm's VM replays; bb.* waits for OG2-8
+            from . import faultcase
+            return faultcase.work(self, u, wall_s)
         return {}
 
 
@@ -334,6 +348,8 @@ def absorb(run, root=None):
                     results.setdefault(s, []).append(r.get("result"))
     findings.add(events, root)
     _, out["regressed"] = fold({s: {"result": _combine(*rs)} for s, rs in results.items() if s in recs}, root)
+    from . import faultcase                        # OG2-7: RMvm's VM replays close pending SIGs
+    out["vm_fixed"] = faultcase.absorb_run(run, root)
     return out
 
 

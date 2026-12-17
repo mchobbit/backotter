@@ -305,6 +305,9 @@ def regress(sig, tree=None, root=None, runner=None, do_check=True, binp=None, ca
         raise Og2Error(f"{sig} is {rec['status']}: no regression test (counted, not fixed)")
     from . import props                          # OG2-5/11b: a property host or [bb] SIG's case
     res = props.regress_one(sig, dict(rec, sig=sig), tree, root)
+    if res is None:
+        from . import faultcase                  # OG2-7: a fault-guest or rescuer SIG's case
+        res = faultcase.regress_one(sig, dict(rec, sig=sig), tree, root, runner, do_check)
     if res is not None:
         res["t"] = utc_now()
         write_json(os.path.join(findings.sig_dir(sig, root), "regress.json"), res)

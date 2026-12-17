@@ -109,6 +109,8 @@ PROP_HANDLER = ("import sys; sys.path.insert(0, {og2!r}); from og2lib import pro
                 "sys.exit(props.handler_main())")
 FUZZ_HANDLER = ("import sys; sys.path.insert(0, {og2!r}); from og2lib import fuzz; "   # S1: og2lib/fuzz.py
                 "sys.exit(fuzz.handler_main())")
+S4A_HANDLER = ("import sys; sys.path.insert(0, {og2!r}); from og2lib import {mod}; "   # OG2-7
+               "sys.exit({mod}.handler_main())")
 
 
 def handler_argv(job):
@@ -127,6 +129,10 @@ def handler_argv(job):
     if job["cls"] == "fuzz":                            # S1 (OG2-4's og2-fuzz): og2lib/fuzz.py
         og2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         return [sys.executable, "-c", FUZZ_HANDLER.format(og2=og2)], None
+    if job["cls"] in ("faultguest", "rescuer") and not str(job.get("target") or "").startswith("bb."):
+        og2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # OG2-7: S4a, P7 md/LVM, RMvm
+        mod = "faultguest" if job["cls"] == "faultguest" else "loadkill"
+        return [sys.executable, "-c", S4A_HANDLER.format(og2=og2, mod=mod)], None
     return None, f"class {job['cls']} is built in {jobs.built_in(job['cls'])}; og2-host has no handler for it yet"
 
 

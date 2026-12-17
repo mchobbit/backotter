@@ -1591,7 +1591,14 @@ and test_bs2_slim lacked deepin25 (main fails it too, 536d3aa3).
   img-publish (the user).  The "Update BKO recovery images" session owns
   it; paused until the user says to go on.
 - D7 on g3 (wipes approved 2026-12-16): LVM-on-LUKS, Fedora btrfs, ZFS,
-  with the new linux image.  Not started: waits on that image.
+  with the new linux image.  Not started: waits on that image (the
+  round builds from og1/20261216, which has F5/F6).  The user, 2026-12-17:
+  the installs are BackShot1 library restores lib-debian13 (LVM-on-LUKS2),
+  lib-fedora45 (LUKS2 + btrfs, SELinux) and lib-void-zbm (encrypted ZFS,
+  ZFSBootMenu, two BEs: F6); the stick gets the new image (reflashed), not
+  tools copied into BACKOTTER.  Reflashing erases the stick's bs1-g3
+  drive (sdb4): `save-run` what it holds first.  g3 on 2026-12-17 held
+  BackShot1's Debian 14 install (LUKS, XFS root, btrfs /home, ZFS tank).
 - arch-gptauto publish: for the Mac (see above).
 - HoltTest2 of the 12 Linux ZFS corpus guests (and every HoltTest cell:
   bko-holt and judge.py changed, so all are re-keyed); the next image

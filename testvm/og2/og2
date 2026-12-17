@@ -47,7 +47,13 @@
   og2 self-test [--no-inventory]    og2's unit tests (testvm/og2/tests), then inventory.tsv's check
         (og2-targets' `og2-replay inventory`, built offline in OG2_CARGO_TARGET_DIR, default
         ~/backotter-work/og2-local/target; --no-inventory: the unit tests only)
-  og2 check-weak                    built in a later step (OG2-10)
+  og2 check-weak COMMIT [--repo DIR] [--json]   a weak-test fixer's commit holds tests only (§4.6,
+        og2lib/checkweak.py): tests/ files, #[cfg(test)] lines and mutants-skip.tsv rows (listed
+        for the lines-review).  --diff FILE [--tree T]: a unified diff against T (forward, or
+        backward when T has it applied).  Exit 0 tests only, 1 refused
+  og2 mutants-slices [--tree T] [--count] [--json]   S6's cargo-mutants slices (og2lib/mutants.py):
+        file, test filter, lines, the counts and shards the jobs learnt (OG2_ROOT/s6/state.json);
+        --count lists each slice's mutants here (cargo-mutants on 1.94.1: a build host)
 Every word that reads or writes the findings store takes --prove RUN: a plant's, in that prove
 store (§10).
 
@@ -69,8 +75,9 @@ from og2lib import (Og2Error, budgets as B, bundle as BU, collect as C, dedup as
                     findings as F, forkitem as FI, guard as G, jobs as J, lanes as L, ledger as LG, mac_root,
                     og2_root, parse_duration, parse_utc, pid_alive, plants as PL, read_json, read_jsonl,
                     regress as RG, remote as R, rm as RM, short_host, wt as WT)
+from og2lib import checkweak as CW, mutants as MU, s6 as S6  # noqa: E402  (OG2-10)
 
-LATER = {"check-weak": "OG2-10"}
+LATER = {}
 
 
 def say(*a):
@@ -201,7 +208,9 @@ def cmd_dispatch(a):
             return rem.pick_host(ok, J.reserve_of(u), u.get("guest"), needs)
 
         p = DP.Planner(table, hosts, shares, run, a.cycle, cut, now + window_s, classes=classes,
-                       tools=tools, prefer=prefer, round_bin=a.round_bin, work=RM.WorkHook(staged))
+                       tools=tools, prefer=prefer, round_bin=a.round_bin,
+                       work=S6.chain(RM.WorkHook(staged),
+                                     S6.WorkHook(WT_DIR() if os.path.isdir(WT_DIR()) else WT.REPO)))
         return DP.Dispatcher(p, rem, hosts, run, mac_root()).run_loop()
     finally:
         lock.release()
@@ -283,6 +292,10 @@ def cmd_collect(a):
                 say(f"og2: {h}: collect: rsync exit {rc}: {err}")
     found, results = C.index(a.run)
     say(f"og2: collected {len(results)} job result(s), {len(found)} raw finding(s) for {a.run}")
+    s6 = S6.absorb(a.run)
+    if any(s6.values()):
+        say(f"og2: S6: san {' '.join(s6['san']) or '-'}; mutant shards {len(s6['shards'])}, slices complete "
+            f"{' '.join(s6['complete']) or '-'}")
     ab = RM.absorb(a.run)
     if any(ab.values()):
         say(f"og2: minimize: {ab['minimized']} minimized, flaky {' '.join(ab['flaky']) or '-'}, unminimized "
@@ -555,6 +568,46 @@ def cmd_prove(a):
     return 1 if missed else 0
 
 
+def cmd_check_weak(a):
+    if bool(a.commit) == bool(a.diff):
+        raise Og2Error("og2 check-weak: COMMIT or --diff FILE")
+    if a.diff:
+        with open(a.diff, encoding="utf-8", errors="replace") as f:
+            res = CW.check_diff(f.read(), a.tree or WT.REPO)
+    else:
+        res = CW.check_commit(a.repo or WT.REPO, a.commit)
+    print(json.dumps(res, indent=1, sort_keys=True) if a.json else CW.text_report(res))
+    return 0 if res["ok"] else 1
+
+
+def cmd_mutants_slices(a):
+    tree = a.tree or WT.REPO
+    rows = S6.slice_table(tree)
+    if a.count:
+        from og2lib import local as LC, san as SAN
+        run = LC.Runner()
+        for r in rows:
+            rc, out = run.cmd(MU.argv(SAN.default_cargo(), tree, MU.slice_named(tree, r["name"]), list_=True),
+                              env=MU.env_for(), timeout=900)
+            r["listed"] = MU.count_listing(out) if rc == 0 else None
+            if rc:
+                say(f"og2: {r['name']}: cargo mutants --list exit {rc}: {out.strip()[-200:]}")
+            else:
+                r["listed_shards"] = MU.shards_for(r["listed"])
+    if a.json:
+        print(json.dumps(rows, indent=1, sort_keys=True))
+        return 0
+    say(f"{'slice':34} {'filter':22} {'lines':>6} {'count':>6} {'shards':>6} done")
+    for r in rows:
+        cnt = r.get("listed", r["count"])
+        sh = r.get("listed_shards", r["shards"])
+        done = "complete" if r["complete"] else ",".join(map(str, r["done"])) or "-"
+        say(f"{r['name']:34} {r['filter']:22} {r['lines']:6} {cnt if cnt is not None else '-':>6} "
+            f"{sh if sh is not None else '-':>6} {done}")
+    say(f"{len(rows)} slices, {sum(r['lines'] for r in rows)} lines; {MU.PER_JOB} mutants a job")
+    return 0
+
+
 def cmd_preflight(a):
     import importlib.machinery
     import importlib.util
@@ -717,6 +770,18 @@ def parser():
     p.add_argument("--plants", help="a plants dir (--local; og2's self-tests)")
     p.add_argument("--from", dest="src", help="the tree to copy (--local; default og2-wt)")
     p.set_defaults(fn=cmd_prove)
+    p = sp.add_parser("check-weak")
+    p.add_argument("commit", nargs="?")
+    p.add_argument("--repo", help="the repository (default the checkout)")
+    p.add_argument("--diff", help="a unified diff file instead of a commit")
+    p.add_argument("--tree", help="--diff: the tree it applies to (default the checkout)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_check_weak)
+    p = sp.add_parser("mutants-slices")
+    p.add_argument("--tree", help="the tree to slice (default the checkout)")
+    p.add_argument("--count", action="store_true", help="count each slice's mutants (cargo mutants --list)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_mutants_slices)
     p = sp.add_parser("preflight")
     p.add_argument("rest", nargs=argparse.REMAINDER)
     p.set_defaults(fn=cmd_preflight)

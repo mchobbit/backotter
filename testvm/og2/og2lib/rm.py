@@ -113,7 +113,9 @@ def replay(recs, tree, root=None, runner=None, binp=None):
         binp, _ = LC.replay_bin(tree, runner)
     for s, p in plans.items():
         if not p:
-            out[s] = {"result": "skip", "why": "not an S1 kind with a target and an input (OG2-11b)"}
+            from . import s6                       # OG2-10: ub and weak-test SIGs under their tools
+            out[s] = s6.replay_one(next(r for r in recs if r["sig"] == s), tree, runner) or \
+                {"result": "skip", "why": "not an S1 kind with a target and an input (OG2-11b)"}
             continue
         path = os.path.join(tree, p["fixture"]) if p.get("fixture") else None
         if not (path and os.path.isfile(path)):

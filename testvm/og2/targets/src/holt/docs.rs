@@ -151,6 +151,8 @@ fn snapshot_layout(body: &[u8]) -> Verdict {
             snapshot: "latest".into(),
             archiver: archiver.to_string_lossy().into_owned(),
             stdin_null: true,
+            ssh_key: None,
+            archiver_threads: None,
         },
         install_id: None,
     };

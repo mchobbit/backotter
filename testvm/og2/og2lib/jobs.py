@@ -46,6 +46,7 @@ CLASSES = {
 BUILT = ("noop", "replay", "minimize")   # the classes og2-host runs today (each step adds its own)
 BUILT = BUILT + ("san", "mutants")   # OG2-10: og2lib/s6.py (san.py, mutants.py)
 BUILT = BUILT + ("prop",)             # OG2-5: og2lib/props.py (prop.*) and parity.py (bb.*)
+BUILT = BUILT + ("layout",)           # OG2-9: og2lib/layouts.py (S5's tier 1 is a rescuer unit, routed there too)
 BUILT = BUILT + ("fuzz",)             # milestone 0 (OG2-4's og2-fuzz): og2lib/fuzz.py
 BUILT = BUILT + ("faultguest", "rescuer")   # OG2-7: og2lib/faultguest.py, loadkill.py (bb.* waits for OG2-8)
 GRIND_CLASSES = tuple(c for c in CLASSES if c != "noop")
@@ -86,8 +87,11 @@ def _catalog():
     c["S4bbb"] = ([unit("fault", f"bb.{k}", tags=("bb", "root")) for k in ("kill", "enospc", "torn")]
                   + [unit("faultguest", f"bb.{k}", FAULT_GUEST, tags=("bb",)) for k in
                      ("eio", "flaky-errors", "flaky-drops", "power-cut")])
-    c["S5"] = ([unit("layout", f"layout.{k}") for k in ("tier0", "plan-only", "outside-rules")]
-               + [unit("rescuer", "layout.tier1", RESCUER_SOURCE)])
+    # S5 (OG2-9, og2lib/layouts.py): tier 1 twice a rotation (2 slots a job), so §8.5's split, tier 0 and
+    # plan-only 6 of 14 slot-hours, tier 1 8, holds: 3 host units of 1 slot, 2 guest units of 2.
+    c["S5"] = [unit("layout", "layout.tier0"), unit("rescuer", "layout.tier1", RESCUER_SOURCE),
+               unit("layout", "layout.plan-only"), unit("rescuer", "layout.tier1", RESCUER_SOURCE),
+               unit("layout", "layout.outside-rules")]
     # S6 (OG2-10): the san units run when their files changed (s6.WorkHook); each mutants unit is
     # one job slot, filled with a slice's next shard by the hook (4 a cycle, §4.6).
     c["S6"] = ([unit("san", f"san.{k}", tags=("nightly-big",), tool=k) for k in ("miri", "tsan")]

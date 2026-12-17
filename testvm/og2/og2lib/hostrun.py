@@ -107,6 +107,8 @@ RM_HANDLER = ("import sys; sys.path.insert(0, {og2!r}); from og2lib import rm; "
               "sys.exit(rm.handler_main({cls!r}))")
 PROP_HANDLER = ("import sys; sys.path.insert(0, {og2!r}); from og2lib import props; "   # OG2-5
                 "sys.exit(props.handler_main())")
+LAYOUT_HANDLER = ("import sys; sys.path.insert(0, {og2!r}); from og2lib import layouts; "   # OG2-9
+                  "sys.exit(layouts.handler_main())")
 FUZZ_HANDLER = ("import sys; sys.path.insert(0, {og2!r}); from og2lib import fuzz; "   # S1: og2lib/fuzz.py
                 "sys.exit(fuzz.handler_main())")
 S4A_HANDLER = ("import sys; sys.path.insert(0, {og2!r}); from og2lib import {mod}; "   # OG2-7
@@ -123,6 +125,9 @@ def handler_argv(job):
     if job["cls"] in ("san", "mutants"):               # OG2-10: og2lib/s6.py
         og2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         return [sys.executable, "-c", S6_HANDLER.format(og2=og2, cls=job["cls"])], None
+    if job["cls"] == "layout" or (job["cls"] == "rescuer" and str(job.get("target") or "").startswith("layout.")):
+        og2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # OG2-9: og2lib/layouts.py (S5)
+        return [sys.executable, "-c", LAYOUT_HANDLER.format(og2=og2)], None
     if job["cls"] == "prop":                            # OG2-5: og2lib/props.py (bb.*: parity.py)
         og2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         return [sys.executable, "-c", PROP_HANDLER.format(og2=og2)], None

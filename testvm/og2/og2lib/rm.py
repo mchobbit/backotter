@@ -119,6 +119,12 @@ def replay(recs, tree, root=None, runner=None, binp=None):
                 out[s] = r
                 continue
         if not p:
+            from . import layouts                  # OG2-9: S5's layout and crash SIGs, their cases
+            r = layouts.replay_one(next(r for r in recs if r["sig"] == s), tree, runner, root)
+            if r is not None:
+                out[s] = r
+                continue
+        if not p:
             from . import faultcase                # OG2-7: fault-guest and rescuer SIGs (their VM replays)
             r = faultcase.replay_one(next(r for r in recs if r["sig"] == s), tree, runner, root)
             if r is not None:
@@ -418,6 +424,8 @@ def host_replay(tree, keep, runner=None, base=None, binp=None):
                              "tail": err})
             for n, r in got:
                 rows.append({"sig": _sig_of_test(n), "kind": where, "crate": crate, "name": n, "result": r})
+    from . import layouts                          # OG2-9: S5's tier-0 cases (testvm/og2/cases)
+    rows += layouts.host_replay_rows(tree, runner, base)
     append_jsonl(os.path.join(keep, "replay.jsonl"), rows)
     return rows
 

@@ -641,6 +641,21 @@ moved last. rustic-bko warns that it can't set owner, mode and times on
 `boot/efi` (the msdosfs mount point); verify counts nothing unexpected.
 Logs: `~/backotter-work/freebsd-bs1/a100-f8-20261217/`.
 
+**F9 PASS 2026-12-17 (`ufs` on the A100), first try, no fixes.** The
+user said "Start F9". `to-stick` from F8's restored system found the
+stick (494fec92's ARP read: RESCUE=192.168.68.55);
+`freebsd-bootstrap.sh S7XMNF0Y787118 ufs` deleted F8's Boot0005 and made
+a new Boot0005 FreeBSD, BootNext, BKO-FREEBSD-INSTALL-OK; the reboot
+came up on it. Adopt PASS, `stage` found the tool root current (35 MB,
+built at F8), preflight `UNLOCK=none`, phase 1
+freebsd-15.1-20261217-111803 OK. `cycle ... 1`: **round 1 PASS in 6
+min**, 51,982 files compared, 0 unexpected (missing 2, added 3, changed
+29), the restored system booted by its own Boot0005, BootOrder after
+the round as before to-stick, no BootNext left, 50 firmware entries.
+Since F8 the firmware also moved 002C (neon, on the erased ESP) last.
+The same `boot/efi` owner/mode/time warnings as F8.
+Logs: `~/backotter-work/freebsd-bs1/a100-f9-20261217/`.
+
 **F4 done 2026-11-27 (b7e5db3).** `other::freebsd::report_only` still
 reads the disks it leaves out (to tell which mounts are theirs), then
 drops their entries, GEOM labels, mounts, fstab entries and swaps, every

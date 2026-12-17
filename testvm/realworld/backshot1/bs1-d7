@@ -1,0 +1,1596 @@
+#!/usr/bin/env bash
+# bs1-d7: stick-stacks.md's D7 on testbed g3, with ONE stick (the user's
+# choices of 2026-12-17; docs/design/stick-stacks.md, "D7 driver").  Runs on
+# Bigfoot (the image controller).  BackShot1's own steps go through
+# `backshot1 --on CONF WORD`; the rest by SSH with backshot1's options.
+#
+# Usage: bs1-d7 WORD ...
+#
+#   bs1-d7 conf                   CONF (BASE/g3-d7.conf): g3.conf, kept for
+#                                 the run (its FORMER_NAMES without thinkpad:
+#                                 "No A100", below)
+#   bs1-d7 save-drive             every run on the stick's drive bs1-g3 that
+#                                 the controller lacks: backshot1 save-run; then
+#                                 the whole drive copied to BASE/drive/original
+#                                 (tar, its files' SHA-256 and metadata, checked
+#                                 against the drive's).  Writes nothing on g3
+#   bs1-d7 flash --erase-serial FC012A3B5455B
+#                                 ERASES the stick: the image (from cinqcent,
+#                                 its SHA-256 checked, keys added on a copy
+#                                 here) written from g3's installed system,
+#                                 read back, zeros to 4 GiB + 64 MiB, the GPT's
+#                                 backup moved to the stick's end
+#   bs1-d7 drive-make --erase-serial FC012A3B5455B [--full]
+#                                 ERASES the stick's partition 4 (none, or a
+#                                 round trip's BKOBACKUP whose round trip is
+#                                 done) and makes it BackShot1's drive again:
+#                                 ext4 BACKUP_LABEL, the saved copy's contents
+#                                 put back and checked.  Default: the copy's
+#                                 core (scripts, bin, keys, runs, bs1.conf);
+#                                 --full: everything (the last one)
+#   bs1-d7 install ROW --erase-serial TTSMA259LX00914
+#                                 ERASES the internal disk: the library row ROW
+#                                 restored by BackShot1 (record copied to g3's
+#                                 serial, put-run, to-stick, plan, phase2), the
+#                                 key lent for its first boot, then unlock,
+#                                 hold on, verify, xcheck --half A
+#   bs1-d7 drive-to-backup --erase-serial FC012A3B5455B
+#                                 refuses while the drive holds a run that
+#                                 isn't saved here; saves the drive's core,
+#                                 then ERASES the drive: partition 4 left
+#                                 named BKOBACKUP, empty, where bko-stick-backup
+#                                 finishes it ("a stopped first run's")
+#   bs1-d7 roundtrip ROW --erase-serial TTSMA259LX00914 [--hash headers|full]
+#                                 the D7 round trip of ROW's install:
+#                                 manifest, bko-stick-backup, writes-nothing,
+#                                 ERASES the internal disk, bko-stick-restore,
+#                                 the key lent for the first boot, unlock,
+#                                 hold, xcheck, the manifest again, compared
+#   bs1-d7 status                 the markers, the lent key, the copies
+#   bs1-d7 restore-label          takes a lent key back by hand (wherever g3
+#                                 is): the key partition zeroed, then (from
+#                                 the stick) its GPT entry deleted and
+#                                 bko-stick-backup's checks of partition 4 run
+#
+# Order: conf, save-drive, flash, then per ROW (lib-debian13, lib-fedora45,
+# lib-void-zbm): drive-make, install ROW, drive-to-backup, roundtrip ROW; at
+# the end drive-make --full.  Each step checks the marker of the one before
+# (BASE/state).  Every run logs to BASE/runs/STAMP-WORD[-ROW]/.
+#
+# The lent key ("harness lends the key", the user, 2026-12-17).  The three
+# rows' restored systems unlock at boot from a file system labelled
+# mybig512: their /etc/backshot1/luks-unlock (read from each backup, read-only,
+# 2026-12-17) says label=mybig512, path=/backshot1/keys/disk-passphrase,
+# fstype=xfs.  Families D (lib-debian13, keyscript) and Z (lib-void-zbm,
+# ZFSBootMenu's hook) mount it `mount -t xfs`; family S (lib-fedora45,
+# systemd-cryptsetup's PATH:LABEL=mybig512) lets the kernel probe it.  So
+# relabelling BKOBACKUP's btrfs would unlock only Fedora, and an ext4 drive
+# relabelled mybig512 (backshot1 drive-label) only Fedora too.  The key goes
+# instead on a partition of its own: the last KEY_MIB (512) MiB of the stick,
+# which partition 4 (the drive's or BKOBACKUP) never covers.  Before a
+# restored system's first boot (install's and roundtrip's), from the booted
+# stick: GPT entry 5 named bs1-d7-key there, XFS (mkfs.xfs's lts_5.10
+# features) labelled mybig512, mybig512's passphrase at
+# /backshot1/keys/disk-passphrase.  Right after the first boot (or its
+# failure, by the EXIT trap) the whole partition is zeroed (from the restored
+# system, or the stick); at the next step on the stick its GPT entry goes.
+# BKOBACKUP is never written, relabelled or mounted read-write by this:
+# roundtrip proves it (rustic-bko snapshots and check, read-only, and the
+# btrfs generation, before the lend and after the entry is gone; then
+# bko-stick-backup --dry-run).  bko-stick-backup refuses any partition after
+# 4, so the entry is never there when it runs.
+#
+# Every step that writes to g3's disks names the serial it erases and checks
+# it on the machine.  Secrets (passphrases, passwords) go over SSH's stdin,
+# never in an argument.  Exit: 0 done; 1 a step failed; 2 usage; 3 refused,
+# nothing changed (a serial, a marker, the lock); 4 the lent key couldn't be
+# taken back (bs1-d7 restore-label); 5 the drive holds a run not saved here;
+# 6 a D7 check failed (writes, the manifests, the snapshots).
+#
+# Environment (the tests' fakes): BS1_D7_DIR (BASE, ~/backotter-work/bs1-d7),
+# BS1_D7_BACKSHOT1, BS1_D7_SSH, BS1_D7_SLEEP, BS1_D7_IMG_SRC, BS1_KEYS,
+# BS1_RUNS_DIR, BS1_LOCK_DIR; on the remote side only (the tests run the
+# library here): BS1_D7_RPATH, BS1_D7_W, BS1_D7_SYS, BS1_D7_LIB.
+
+set -euo pipefail
+export LC_ALL=C PYTHONDONTWRITEBYTECODE=1
+here=$(cd "$(dirname "$0")" && pwd)
+REPO=$(cd "$here/../../.." && pwd)
+
+EX_FAIL=1 EX_USAGE=2 EX_REFUSED=3 EX_LENT=4 EX_UNSAVED=5 EX_CHECK=6
+say() { echo "bs1-d7: $*" >&2; }
+die() { say "$*"; exit $EX_FAIL; }
+usage_err() { say "$*"; exit $EX_USAGE; }
+refuse() { say "$*: nothing done"; exit $EX_REFUSED; }
+usage() { awk 'NR < 6 { next } !/^#/ { exit } { print }' "$0"; exit $EX_USAGE; }
+
+# The testbed, the stick, the image, the rows (the user, 2026-12-17).
+STICK=FC012A3B5455B
+INTERNAL=TTSMA259LX00914
+# No A100 (the user, 2026-12-17: "Don't use A100, please."): no conf but
+# g3's, never backshot1 --on a100*, never an address by the A100's names
+# (thinkpad.local is its former one, and the library rows' hostname: a row
+# restored on g3 is found by g3's MACs instead, backshot1's host sweep), and
+# every remote action first checks that the machine has g3's disk (RLIB's
+# g3_here, exit 96 elsewhere).  The A100's run records on Bigfoot are only
+# read and copied (install).
+A100_SERIAL=S7XMNF0Y787118
+A100_NAMES="a100 thinkpad"
+ROWS_ORDER=(lib-debian13 lib-fedora45 lib-void-zbm)
+IMG=backotter-live-linux-dev.20261217.2dd7d12-amd64.img
+IMG_SRC=${BS1_D7_IMG_SRC:-m@cinqcent.local:backotter-work/images/linux}
+# The lent key: where the three rows' unlock looks (above).
+KEY_MIB=512 KEY_NAME=bs1-d7-key KEY_LABEL=mybig512 KEY_PATH=/backshot1/keys/disk-passphrase
+# What bko-stick-backup probes on a stick written anew (stick-backup.md).
+ZERO_END=$((4096 * 1048576 + 64 * 1048576))
+
+BASE=${BS1_D7_DIR:-$HOME/backotter-work/bs1-d7}
+CONF=$BASE/g3-d7.conf
+ST=$BASE/state
+COPIES=$BASE/drive
+BS1=${BS1_D7_BACKSHOT1:-$here/backshot1}
+ROWS_JSON=$here/bs1-all/rows.json
+G3_CONF=$here/g3.conf
+KEYS=${BS1_KEYS:-$HOME/.ssh/backshot1}
+RUNS_ROOT=${BS1_RUNS_DIR:-$HOME/backotter-work/backshot1-runs}
+SAVED=$RUNS_ROOT/$INTERNAL
+SLEEP=${BS1_D7_SLEEP:-20}
+read -r -a SSH <<<"${BS1_D7_SSH:-ssh}"
+OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30
+      -i "$KEYS/id_ed25519" -o IdentitiesOnly=yes
+      -o HostKeyAlias=bs1-thinkpad -o UserKnownHostsFile="$KEYS/known_hosts" -o StrictHostKeyChecking=yes)
+
+case ${1:-} in ''|-h|--help|help) usage ;; esac
+WORD=$1
+shift
+
+# --- markers ---------------------------------------------------------------
+mark_set() { mkdir -p "$ST" && printf '%s\n' "${@:2}" "stamp=$(date -u +%Y%m%dT%H%M%SZ)" >"$ST/$1.tmp" && mv -f "$ST/$1.tmp" "$ST/$1"; }
+mark_has() { [[ -s $ST/$1 ]]; }
+mark_get() { if [[ -s $ST/$1 ]]; then sed -n "s/^$2=//p" "$ST/$1" | tail -n 1; fi; }
+mark_rm() { rm -f "$ST/$1"; }
+
+# --- the run's log -----------------------------------------------------------
+RUN=
+begin_run() {
+    RUN=$BASE/runs/$(date -u +%Y%m%d-%H%M%S)-$1
+    mkdir -p "$RUN" && chmod 700 "$BASE" "$BASE/runs" "$RUN" || die "can't make $RUN"
+    exec > >(tee -a "$RUN/d7.log") 2>&1
+    say "$WORD $*: run dir $RUN"
+}
+
+# --- arguments ---------------------------------------------------------------
+ERASE= FULL=no HASH=headers ROW=
+parse() {
+    local want_row=$1 allow=$2
+    shift 2
+    if [[ $want_row == yes ]]; then
+        [[ $# -ge 1 && $1 != --* ]] || usage_err "$WORD needs a ROW: ${ROWS_ORDER[*]}"
+        ROW=$1
+        shift
+        local r ok=no
+        for r in "${ROWS_ORDER[@]}"; do [[ $r != "$ROW" ]] || ok=yes; done
+        [[ $ok == yes ]] || usage_err "\"$ROW\" isn't one of D7's rows (${ROWS_ORDER[*]})"
+    fi
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+        --erase-serial) [[ $allow == *erase* ]] || usage_err "$WORD takes no --erase-serial"
+            ERASE=${2:?--erase-serial needs the serial it erases}; shift 2 ;;
+        --full) [[ $allow == *full* ]] || usage_err "$WORD takes no --full"; FULL=yes; shift ;;
+        --hash) [[ $allow == *hash* ]] || usage_err "$WORD takes no --hash"
+            HASH=${2:-}; [[ $HASH == headers || $HASH == full ]] || usage_err "--hash headers|full"; shift 2 ;;
+        *) usage_err "$WORD: unknown argument \"$1\"" ;;
+        esac
+    done
+}
+# need_serial WANT WHAT: the exact serial, or nothing happens.
+need_serial() {
+    [[ -n $ERASE ]] || refuse "$WORD erases $2: name it, --erase-serial $1"
+    [[ $ERASE == "$1" ]] || refuse "$WORD erases $2, whose serial is $1, not \"$ERASE\""
+}
+
+# --- the conf and the lock ---------------------------------------------------
+load_conf() {
+    [[ -s $CONF ]] || refuse "no $CONF: bs1-d7 conf first"
+    local SOURCE_HOST= FORMER_NAMES= INTERNAL_SERIAL= BACKUP_LABEL= BACKUP_FSTYPE= STICK_SERIAL=
+    # shellcheck disable=SC1090
+    . "$CONF"
+    no_a100 "$CONF" "$SOURCE_HOST" "$INTERNAL_SERIAL" "$FORMER_NAMES"
+    [[ $INTERNAL_SERIAL == "$INTERNAL" ]] || refuse "$CONF's INTERNAL_SERIAL is $INTERNAL_SERIAL, not g3's $INTERNAL"
+    [[ $STICK_SERIAL == "$STICK" ]] || refuse "$CONF's STICK_SERIAL is $STICK_SERIAL, not $STICK"
+    [[ $BACKUP_FSTYPE == ext4 && $BACKUP_LABEL =~ ^[A-Za-z0-9._-]+$ ]] || refuse "$CONF's drive isn't an ext4 with a plain label"
+    LABEL=$BACKUP_LABEL
+}
+# no_a100 CONF SOURCE_HOST INTERNAL_SERIAL FORMER_NAMES: refuse anything that
+# could reach the A100 (above).
+no_a100() {
+    local n
+    [[ $1 == "$CONF" ]] || refuse "$1 isn't bs1-d7's conf ($CONF)"
+    [[ $2 == g3 ]] || refuse "$1 is for $2, not g3: bs1-d7 drives g3 only"
+    [[ $3 != "$A100_SERIAL" ]] || refuse "$1 names the A100's disk: bs1-d7 never uses the A100"
+    for n in $A100_NAMES; do
+        [[ " $4 " != *" $n "* ]] || refuse "$1's FORMER_NAMES has $n, a name of the A100's: bs1-d7 conf again"
+    done
+}
+
+lock9() {
+    python3 -B -c 'import errno, fcntl, os, sys
+try:
+    if not os.path.samestat(os.fstat(9), os.stat(sys.argv[1])):
+        sys.exit(2)
+except OSError:
+    sys.exit(2)
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError as e:
+    sys.exit(1 if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES) else 3)' "$1"
+}
+# The testbed's lock, backshot1's own file: its calls from here inherit fd 9.
+take_lock() {
+    local dir=${BS1_LOCK_DIR:-$HOME/backotter-work/backshot1-locks} f rc=0
+    mkdir -p "$dir" || die "can't make $dir"
+    f=$dir/$INTERNAL.lock
+    : >>"$f" || die "can't write $f"
+    exec 9>>"$f"
+    lock9 "$f" || rc=$?
+    [[ $rc -ne 1 ]] || refuse "another driver has g3: $(cat "$f")"
+    [[ $rc -eq 0 ]] || die "can't lock $f (exit $rc)"
+    : >"$f"
+    echo "pid $$, \"bs1-d7 $WORD\", since $(date '+%Y-%m-%d %H:%M:%S')" >&9
+}
+
+bs1() {
+    local SOURCE_HOST= INTERNAL_SERIAL= FORMER_NAMES=
+    # shellcheck disable=SC1090
+    . "$CONF" || die "can't read $CONF"
+    no_a100 "$CONF" "$SOURCE_HOST" "$INTERNAL_SERIAL" "$FORMER_NAMES"
+    # BS1_HOST, BS1_STATE would point backshot1 elsewhere than g3.
+    env -u BS1_HOST -u BS1_STATE "$BS1" --on "$CONF" "$@"
+}
+
+# --- where g3 is, and commands there ------------------------------------------
+WHERE= ADDR=
+locate() {
+    local out
+    out=$(bs1 where </dev/null) || die "backshot1 where failed"
+    WHERE=$(sed -n 's/^WHERE=//p' <<<"$out" | tail -n 1)
+    case $WHERE in
+    host) ADDR=$(sed -n 's/^HOST=//p' <<<"$out" | tail -n 1) ;;
+    rescue) ADDR=$(sed -n 's/^RESCUE=//p' <<<"$out" | tail -n 1) ;;
+    *) WHERE=none ADDR= ;;
+    esac
+    local n
+    for n in $A100_NAMES; do
+        [[ ${ADDR%.local} != "$n" ]] || die "backshot1 where named $ADDR, a name of the A100's: bs1-d7 never uses it"
+    done
+    [[ $WHERE == none || $ADDR =~ ^[A-Za-z0-9._:-]+$ ]] || die "backshot1 where gave no usable address: $out"
+}
+need_where() {
+    locate
+    [[ $WHERE == "$1" ]] || refuse "$WORD runs with g3 ${2:-on $1}, and it is ${WHERE/none/not answering}"
+}
+
+# rx ACTION ARGS...: RLIB's ACTION as root where g3 is (WHERE, ADDR); stdin
+# passes through.  The library goes base64 in the command, the arguments are
+# plain words, secrets only on stdin.
+rx() {
+    local a cmd b64 target
+    [[ $WHERE == host || $WHERE == rescue ]] || die "internal: rx with g3 $WHERE"
+    for a in "$@"; do [[ $a =~ ^[A-Za-z0-9._/_:=+,@-]*$ ]] || die "internal: \"$a\" isn't a plain word"; done
+    b64=$(printf '%s' "$RLIB" | base64 -w0)
+    cmd="bash -c 'R=\$(printf %s $b64 | base64 -d) && eval \"\$R\"' bs1-d7 $*"
+    if [[ $WHERE == rescue ]]; then cmd="sudo -n $cmd" target=backotter@$ADDR; else target=root@$ADDR; fi
+    local rc=0
+    "${SSH[@]}" "${OPTS[@]}" "$target" "$cmd" || rc=$?
+    [[ $rc -ne 96 ]] || die "$target has no disk $INTERNAL: it isn't g3, nothing done there"
+    return $rc
+}
+# rxo FILE ACTION ARGS...: rx, its stdout to FILE in the run dir too.
+rxo() { local f=$RUN/$1; shift; rx "$@" | tee "$f"; return "${PIPESTATUS[0]}"; }
+val() { { sed -n "s/^$1=//p" "$RUN/$2" 2>/dev/null || true; } | tail -n 1; }
+
+# job NAME LIMIT_S ACTION ARGS...: a long remote action detached (setsid),
+# waited for by its exit file; an SSH that drops meanwhile is retried.
+job() {
+    local name=$1 limit=$2 t=0 out
+    shift 2
+    rx bg "$name" "$@" </dev/null || die "can't start $name on g3"
+    while :; do
+        sleep "$SLEEP"
+        t=$((t + SLEEP))
+        if out=$(rx jobrc "$name" </dev/null 2>/dev/null); then
+            case $out in RC=*) break ;; esac
+        fi
+        [[ $t -lt $limit ]] || die "$name: no end in $limit s (still running on g3: /run/bs1-d7/$name.out)"
+    done
+    rx fetch "/run/bs1-d7/$name.out" </dev/null >"$RUN/$name.out" || true
+    JOB_RC=${out#RC=}
+    tail -n 15 "$RUN/$name.out" >&2
+}
+
+# --- the lent key ------------------------------------------------------------
+# lend: from the booted stick, the key partition made and the key put on it;
+# the marker first, so a stop anywhere after leaves the way back known.
+LEND_ARMED=no
+lend() {
+    [[ $WHERE == rescue ]] || die "internal: lend off the stick"
+    [[ -s $KEYS/mybig512-disk-passphrase ]] || die "no $KEYS/mybig512-disk-passphrase"
+    mark_set lent stage=lending "word=$WORD" "row=$ROW"
+    LEND_ARMED=yes
+    rxo lend.txt key_lend "$STICK" "$KEY_MIB" "$KEY_NAME" "$KEY_LABEL" "$KEY_PATH" <"$KEYS/mybig512-disk-passphrase" ||
+        die "the key partition wasn't made (above): the trap takes back what was"
+    local start sectors sum
+    start=$(val KEY_START lend.txt) sectors=$(val KEY_SECTORS lend.txt) sum=$(val KEY_SHA256 lend.txt)
+    [[ $start =~ ^[0-9]+$ && $sectors =~ ^[0-9]+$ ]] || die "key_lend named no partition"
+    mark_set lent stage=lent "start=$start" "sectors=$sectors" "word=$WORD" "row=$ROW"
+    [[ $sum == "$(sha256sum <"$KEYS/mybig512-disk-passphrase" | cut -d' ' -f1)" ]] || die "the key on the partition isn't mybig512's"
+    say "the key is lent: partition 5 of the stick, sectors $start+$sectors, XFS $KEY_LABEL"
+}
+# scrub_here: the key partition zeroed where g3 is (host or stick).
+scrub_here() {
+    local start sectors
+    start=$(mark_get lent start) sectors=$(mark_get lent sectors)
+    if [[ -z $start ]]; then
+        # Stopped while lending: the stick says where (key_state).
+        rxo keystate.txt key_state "$STICK" "$KEY_NAME" </dev/null || return 1
+        start=$(val KEY_START keystate.txt) sectors=$(val KEY_SECTORS keystate.txt)
+        [[ -n $start ]] || { mark_rm lent; say "no key partition on the stick: nothing lent"; return 0; }
+    fi
+    rxo scrub.txt key_scrub "$STICK" "$start" "$sectors" "$KEY_NAME" </dev/null || return 1
+    mark_set lent stage=scrubbed "start=$start" "sectors=$sectors" "word=$(mark_get lent word)" "row=$(mark_get lent row)"
+    say "the key partition is zeroed ($WHERE); its GPT entry goes at the next step on the stick"
+}
+# drop_entry: from the stick, the zeroed key partition's GPT entry deleted.
+drop_entry() {
+    [[ $WHERE == rescue ]] || die "internal: drop off the stick"
+    local start
+    start=$(mark_get lent start)
+    rxo drop.txt key_drop "$STICK" "${start:-0}" "$KEY_NAME" </dev/null || return 1
+    mark_rm lent
+    say "the key partition's GPT entry is gone: partition 4 is the stick's last again"
+}
+# revert_key: on every way out of a step that lent the key.
+revert_key() {
+    mark_has lent || return 0
+    local stage
+    stage=$(mark_get lent stage)
+    locate || true
+    case $WHERE in
+    host)
+        [[ $stage == scrubbed ]] || scrub_here || return 1
+        ;;
+    rescue)
+        [[ $stage == scrubbed ]] || scrub_here || return 1
+        drop_entry || return 1
+        ;;
+    *)
+        say "********************************************************************"
+        say "THE KEY IS STILL LENT: g3 doesn't answer (an unlock prompt? hung?)."
+        say "At g3: the power button; at \"leaving the stick\" press Esc, so the"
+        say "stick starts; then: bs1-d7 restore-label"
+        say "********************************************************************"
+        return 1
+        ;;
+    esac
+}
+on_exit() {
+    local rc=$?
+    trap - EXIT INT TERM HUP
+    if [[ $LEND_ARMED == yes ]] && mark_has lent && [[ $(mark_get lent stage) != scrubbed ]]; then
+        say "taking the lent key back (exit $rc)"
+        # In a subshell: a die in there (backshot1 where failing) still ends
+        # here, as exit 4, the marker kept.
+        ( revert_key ) || rc=$EX_LENT
+    fi
+    exit "$rc"
+}
+# no_lent: a step that wipes or backs up starts with no key lent; a zeroed
+# entry left by a step that ran on the installed system goes now.
+no_lent() {
+    mark_has lent || return 0
+    if [[ $(mark_get lent stage) == scrubbed && $WHERE == rescue ]]; then
+        drop_entry || die "the zeroed key partition's GPT entry can't be deleted (above): bs1-d7 restore-label"
+        return 0
+    fi
+    [[ $(mark_get lent stage) == scrubbed ]] && return 0
+    say "the key is still lent ($(mark_get lent stage), $(mark_get lent word) $(mark_get lent row)): bs1-d7 restore-label first"
+    exit $EX_LENT
+}
+
+# --- the rows ----------------------------------------------------------------
+row_field() {
+    python3 -B -c 'import json, sys
+d = json.load(open(sys.argv[1]))
+rows = d["rows"] if isinstance(d, dict) and "rows" in d else d
+rows = rows if isinstance(rows, list) else list(rows.values())
+r = next((r for r in rows if isinstance(r, dict) and r.get("id") == sys.argv[2]), None)
+if r is None:
+    sys.exit("no row " + sys.argv[2])
+v = r.get(sys.argv[3])
+print(" ".join(v) if isinstance(v, list) else ("" if v is None else v))' "$ROWS_JSON" "$1" "$2"
+}
+RUNNAME= ORIGIN= XCHECKS= KEYNAMES=()
+row_facts() {
+    RUNNAME=$(row_field "$ROW" run) ORIGIN=$(row_field "$ROW" origin_serial) XCHECKS=$(row_field "$ROW" extra_checks)
+    [[ $(row_field "$ROW" unlock) == mybig512-label ]] || die "$ROW's unlock isn't mybig512-label: not D7's"
+    [[ $RUNNAME =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ && $ORIGIN =~ ^[A-Za-z0-9]+$ ]] || die "$ROW has no run or origin_serial in rows.json"
+    local rec=$RUNS_ROOT/$ORIGIN/$RUNNAME
+    [[ -s $rec/baseline/unlock.txt ]] || die "no $rec/baseline/unlock.txt: the row's record isn't here"
+    # unlock.txt: "  NAME drive" per volume the drive's key opened.
+    mapfile -t KEYNAMES < <(awk 'NR > 1 && $2 == "drive" { print $1 }' "$rec/baseline/unlock.txt")
+    [[ ${#KEYNAMES[@]} -gt 0 ]] || die "$rec/baseline/unlock.txt names no volume the drive opened"
+    local n
+    for n in "${KEYNAMES[@]}"; do [[ $n =~ ^[A-Za-z0-9._:-]+$ ]] || die "volume name \"$n\" isn't plain"; done
+}
+row_index() { local i; for i in "${!ROWS_ORDER[@]}"; do [[ ${ROWS_ORDER[$i]} != "$1" ]] || { echo "$i"; return; }; done; }
+
+# --- the drive's copies --------------------------------------------------------
+latest_core() { { ls -d "$COPIES"/core-*/ 2>/dev/null || true; } | while read -r d; do if [[ -e $d/OK ]]; then echo "${d%/}"; fi; done | sort | tail -n 1; }
+# copy_drive KIND DIR: the drive's contents (KIND full or core) to DIR, its
+# metadata and checksums made on g3 and checked against the tar here.
+copy_drive() {
+    local kind=$1 dir=$2 part
+    part=$dir.partial
+    rm -rf "$part" && mkdir -p -m 700 "$part" || die "can't make $part"
+    rx drive_meta "$D" "$kind" </dev/null >"$part/meta.txt" || die "the drive's metadata (above)"
+    rx drive_cachedirs "$D" </dev/null >"$part/cache-dirs.txt" || die "the drive's cache dirs (above)"
+    say "copying the drive's $kind contents to $dir"
+    rx drive_tar "$D" "$kind" </dev/null >"$part/drive.tar" || die "the drive's tar (above)"
+    say "the files' SHA-256 on g3"
+    rx drive_sums "$D" "$kind" </dev/null >"$part/sums.txt" || die "the drive's checksums (above)"
+    python3 -B -c "$TARCHECK" check "$part/drive.tar" "$part/meta.txt" "$part/sums.txt" ||
+        die "the copy in $part doesn't match the drive (above): kept for a look, not used"
+    chmod 600 "$part"/* && date -u +%Y%m%dT%H%M%SZ >"$part/OK" && mv "$part" "$dir" || die "can't name $dir"
+    say "the drive's $kind contents are saved and checked: $dir ($(du -sh "$dir/drive.tar" | cut -f1))"
+}
+# runs_saved: every network run on the drive has its record here.
+runs_saved() {
+    local missing=() name kind
+    rxo drive-runs.txt drive_runs "$D" </dev/null || die "can't list the drive's runs"
+    while read -r name kind; do
+        [[ $kind == net ]] || continue
+        [[ -s $SAVED/$name/repo-password ]] || missing+=("$name")
+    done < <(sed -n 's/^RUN //p' "$RUN/drive-runs.txt")
+    MISSING=("${missing[@]+"${missing[@]}"}")
+}
+
+# =============================================================================
+# RLIB: the actions on g3, as root (bash).  Each prints KEY=VALUE lines on
+# stdout; messages on stderr; exit 3 when it refuses with nothing changed.
+read -r -d '' RLIB <<'RLIB_EOF' || true
+set -u
+# BS1_D7_RPATH, BS1_D7_W, BS1_D7_SYS: the unit tests' fakes, never set on g3.
+export LC_ALL=C PATH=${BS1_D7_RPATH:+$BS1_D7_RPATH:}/run/backotter/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+W=${BS1_D7_W:-/run/bs1-d7}
+SYS=${BS1_D7_SYS:-/sys}
+mkdir -p -m 700 "$W"
+say() { echo "g3: $*" >&2; }
+fail() { say "$*"; exit 1; }
+refuse() { say "$*: nothing done"; exit 3; }
+LINUXFS=0FC63DAF-8483-4772-8E79-3D69D8477DE4
+
+# g3_here: this machine has g3's internal disk, or nothing runs (exit 96):
+# never the A100, never another testbed.
+g3_here() {
+    lsblk -dno SERIAL 2>/dev/null | tr -d ' ' | grep -qx TTSMA259LX00914 && return 0
+    say "this machine has no disk TTSMA259LX00914: it isn't g3"
+    exit 96
+}
+
+# disk_by_serial SERIAL: the one whole disk with it.
+disk_by_serial() {
+    local hits
+    hits=$(lsblk -dnpro NAME,SERIAL,TYPE | awk -v s="$1" '$2 == s && $3 == "disk" { print $1 }')
+    [ -n "$hits" ] || { say "no disk has serial $1"; return 1; }
+    [ "$(echo "$hits" | wc -l)" -eq 1 ] || { say "two disks have serial $1: $hits"; return 1; }
+    echo "$hits"
+}
+# part_dev DISK N: the kernel's partition N of DISK, if it has one.
+part_dev() {
+    local b=${1##*/} p
+    for p in "$SYS"/block/"$b"/"$b"*; do
+        [ -r "$p/partition" ] && [ "$(cat "$p/partition")" = "$2" ] && { echo "/dev/${p##*/}"; return 0; }
+    done
+    return 1
+}
+# tbl DISK: sfdisk's dump to $W/tbl.txt; parts to $W/parts.txt: N START SIZE NAME.
+tbl() {
+    sfdisk -d "$1" >"$W/tbl.txt" 2>"$W/tbl.err" || { cat "$W/tbl.err" >&2; return 1; }
+    grep -q '^label: gpt' "$W/tbl.txt" || { say "$1 has no GPT"; return 1; }
+    awk '/^\// {
+        dev = $1; n = dev; sub(/.*[^0-9]/, "", n)
+        st = $0; sub(/.*start= */, "", st); sub(/,.*/, "", st)
+        sz = $0; sub(/.*size= */, "", sz); sub(/,.*/, "", sz)
+        nm = "-"; if ($0 ~ /name="/) { nm = $0; sub(/.*name="/, "", nm); sub(/".*/, "", nm) }
+        print n, st, sz, nm }' "$W/tbl.txt" | sort -n >"$W/parts.txt"
+}
+last_lba() { sed -n 's/^last-lba: *//p' "$W/tbl.txt"; }
+# layout DISK KEY_MIB: FIRST (where partition 4 starts, the first MiB after
+# 1-3, bko-stick-backup's rule), KEY_START, LAST (the last usable sector).
+layout() {
+    local ss total last end=0 n st sz nm
+    ss=$(blockdev --getss "$1") && [ "$ss" = 512 ] || { say "$1's sectors are ${ss:-?} bytes, not 512"; return 1; }
+    total=$(blockdev --getsz "$1") || return 1
+    tbl "$1" || return 1
+    last=$(last_lba)
+    while read -r n st sz nm; do
+        [ "$n" -le 3 ] || continue
+        [ $((st + sz)) -le "$end" ] || end=$((st + sz))
+    done <"$W/parts.txt"
+    [ "$end" -gt 0 ] || { say "$1 has no partitions 1-3"; return 1; }
+    FIRST=$(( (end + 2047) / 2048 * 2048 ))
+    LAST=$last
+    [ "$LAST" -ge $((total - 2048)) ] || { say "$1's GPT ends at sector $LAST of $total: its backup isn't at the stick's end (flash moves it)"; return 1; }
+    KEY_START=$(( (LAST + 1 - $2 * 2048) / 2048 * 2048 ))
+    [ "$KEY_START" -gt $((FIRST + 2048 * 1024)) ] || { say "$1 is too small for partition 4 and the key"; return 1; }
+}
+sector0() { dd if="$1" bs=512 count=1 iflag=direct status=none; }
+# tbl_write DISK SCRIPT: the GPT written anew from an sfdisk script (no
+# last-lba: the whole disk; the backup at its end), partitions 1-3 as they
+# were.  sfdisk rewrites sector 0, the hybrid MBR BIOS boots through: it
+# goes back byte for byte (bko-stick-backup's rule).
+tbl_write() {
+    local d=$1 s=$2 rc=0
+    sector0 "$d" >"$W/sector0" || return 1
+    [ "$(stat -c %s "$W/sector0")" = 512 ] || return 1
+    cp "$W/tbl.txt" "$W/tbl-before.txt"
+    trap '' INT TERM HUP
+    sfdisk --no-reread --no-tell-kernel --wipe never --wipe-partitions never -q "$d" <"$s" >"$W/sfdisk.out" 2>&1 || rc=$?
+    blockdev --flushbufs "$d"
+    if ! sector0 "$d" | cmp -s "$W/sector0" -; then
+        dd if="$W/sector0" of="$d" bs=512 count=1 conv=notrunc,fsync oflag=direct status=none
+        blockdev --flushbufs "$d"
+    fi
+    trap - INT TERM HUP
+    sector0 "$d" | cmp -s "$W/sector0" - || fail "sector 0 of $d doesn't read back as it was: dd if=$W/sector0 of=$d bs=512 count=1 conv=notrunc,fsync"
+    [ $rc -eq 0 ] || { cat "$W/sfdisk.out" >&2; fail "sfdisk failed (exit $rc); sector 0 is as it was"; }
+    sfdisk -V "$d" >/dev/null 2>&1 || { sfdisk -V "$d" >&2; fail "sfdisk -V finds $d's new GPT wrong"; }
+    tbl "$d" || return 1
+    # Partitions 1-3 as they were: start, size, type, uuid, name.
+    grep -E '^/[^ ]*[^0-9][123] :' "$W/tbl-before.txt" | sed 's/  */ /g' >"$W/p123-before"
+    grep -E '^/[^ ]*[^0-9][123] :' "$W/tbl.txt" | sed 's/  */ /g' >"$W/p123-after"
+    cmp -s "$W/p123-before" "$W/p123-after" || { diff "$W/p123-before" "$W/p123-after" >&2; fail "$d's partitions 1-3 changed"; }
+}
+# script_without DISK N...: the dump as a script, without last-lba and
+# without partitions N...
+script_without() {
+    local re=x n
+    for n in "${@:2}"; do re="$re|$n"; done
+    grep -v '^last-lba:' "$W/tbl.txt" | grep -Ev "^/[^ ]*[^0-9]($re) :" >"$W/script.txt"
+}
+in_use() { lsblk -nrpo MOUNTPOINT "$1" 2>/dev/null | grep -q .; }
+umount_all() {
+    local m
+    for m in $(findmnt -nro TARGET -S "$1" | sort -r); do umount "$m" || return 1; done
+    ! findmnt -S "$1" >/dev/null
+}
+
+info() {
+    local s i
+    s=$(disk_by_serial "$1") || exit 3
+    echo "STICK=$s"
+    if i=$(disk_by_serial "$2" 2>/dev/null); then echo "INTERNAL=$i"; fi
+    tbl "$s" && sed 's/^/T /' "$W/tbl.txt"
+    lsblk -nrpo NAME,FSTYPE,LABEL,SIZE "$s" | sed 's/^/P /'
+}
+
+# flash STICK SIZE SHA256 ZERO_END: the image (stdin) onto the stick, from a
+# system the stick doesn't run.
+flash() {
+    local s p tot
+    s=$(disk_by_serial "$1") || exit 3
+    [ ! -e /cdrom/.disk/backotter.json ] || refuse "this is the stick's own system: flash from g3's installed one"
+    for p in $(lsblk -nrpo NAME "$s" | tail -n +2); do
+        findmnt -S "$p" >/dev/null || continue
+        case $(findmnt -nro TARGET -S "$p" | head -n 1) in
+        /mnt/bs1-backup|/run/bs1-backup|/run/bs1-d7/*) umount_all "$p" || refuse "$p is busy" ;;
+        *) refuse "$p is mounted at $(findmnt -nro TARGET -S "$p")" ;;
+        esac
+    done
+    ! in_use "$s" || refuse "$s is in use"
+    tot=$(blockdev --getsize64 "$s")
+    [ "$tot" -gt "$4" ] || refuse "$s is smaller than 4 GiB + 64 MiB"
+    sfdisk -d "$s" >"$W/flash-table-before.sfdisk" 2>/dev/null || true
+    for p in $(lsblk -nrpo NAME "$s" | tail -n +2 | sort -r) "$s"; do wipefs -a -q "$p" || fail "wipefs $p"; done
+    say "writing the image to $s"
+    dd of="$s" bs=4M iflag=fullblock oflag=direct conv=fsync status=none || fail "dd to $s"
+    blockdev --flushbufs "$s"
+    [ "$(head -c "$2" "$s" | sha256sum | cut -d' ' -f1)" = "$3" ] || fail "the stick doesn't read back as the image"
+    echo "READBACK=ok"
+    dd if=/dev/zero of="$s" bs=4M seek="$2" count=$(( $4 - $2 )) oflag=seek_bytes,direct iflag=count_bytes conv=fsync status=none || fail "zeros after the image"
+    blockdev --rereadpt "$s" 2>/dev/null || partx -u "$s" 2>/dev/null || true
+    tbl "$s" || fail "the image has no GPT"
+    script_without "$s" 4 5 6 7 8
+    tbl_write "$s" "$W/script.txt"
+    blockdev --rereadpt "$s" 2>/dev/null || partx -u "$s" 2>/dev/null || true
+    echo "LAST=$(last_lba)"
+    sed 's/^/T /' "$W/tbl.txt"
+}
+
+# drive_make STICK KEY_MIB LABEL ALLOW: partition 4 made (or taken back from
+# a BKOBACKUP when ALLOW is bko) from FIRST to KEY_START-1, ext4 LABEL.
+drive_make() {
+    local s n st sz nm p4 had=no
+    s=$(disk_by_serial "$1") || exit 3
+    layout "$s" "$2" || exit 3
+    while read -r n st sz nm; do
+        [ "$n" -le 5 ] || refuse "the stick has a partition $n"
+        if [ "$n" = 5 ]; then refuse "the stick has a partition 5 ($nm): the lent key's? bs1-d7 restore-label"; fi
+        if [ "$n" = 4 ]; then
+            case $nm in
+            BKOBACKUP) case $4 in bko|redo-bko) ;; *) refuse "partition 4 is BKOBACKUP, which this may not take" ;; esac ;;
+            "$3") case $4 in redo-*) ;; *) refuse "partition 4 is the drive $3 already" ;; esac ;;
+            *) refuse "partition 4 is \"$nm\"" ;;
+            esac
+            [ "$st" = "$FIRST" ] && [ $((st + sz)) -le "$KEY_START" ] || refuse "partition 4 ($st+$sz) isn't where D7 puts it ($FIRST..$KEY_START)"
+            had=yes
+        fi
+    done <"$W/parts.txt"
+    if [ $had = yes ]; then
+        p4=$(part_dev "$s" 4) || fail "the kernel has no partition 4"
+        umount_all "$p4" || refuse "$p4 is busy"
+    fi
+    script_without "$s" 4
+    echo "${s}4 : start=$FIRST, size=$((KEY_START - FIRST)), type=$LINUXFS, name=\"$3\"" >>"$W/script.txt"
+    tbl_write "$s" "$W/script.txt"
+    [ $had = no ] || partx -u --nr 4 "$s" 2>/dev/null || true
+    if ! p4=$(part_dev "$s" 4); then
+        partx -a --nr 4 "$s" 2>/dev/null || blockdev --rereadpt "$s" 2>/dev/null || true
+        udevadm settle 2>/dev/null || true
+        p4=$(part_dev "$s" 4) || fail "the kernel doesn't see the new partition 4"
+    fi
+    [ "$(cat "$SYS/class/block/${p4#/dev/}/start")" = "$FIRST" ] || fail "the kernel's $p4 doesn't start at $FIRST"
+    wipefs -a -q "$p4" || fail "wipefs $p4"
+    # A BKOBACKUP's superblock mirror at 64 MiB too.
+    dd if=/dev/zero of="$p4" bs=1M count=65 oflag=direct conv=fsync status=none || fail "zeros on $p4"
+    mkfs.ext4 -q -L "$3" "$p4" </dev/null || fail "mkfs.ext4 $p4"
+    echo "P4=$p4"
+    echo "FIRST=$FIRST"
+    echo "KEY_START=$KEY_START"
+}
+
+# drive_mount STICK LABEL MODE: the drive's mount point (one there, or ours,
+# ro or rw).
+drive_mount() {
+    local s p4 m
+    s=$(disk_by_serial "$1") || exit 3
+    p4=$(part_dev "$s" 4) || refuse "the stick has no partition 4"
+    [ "$(blkid -p -s LABEL -o value "$p4")" = "$2" ] && [ "$(blkid -p -s TYPE -o value "$p4")" = ext4 ] || refuse "$p4 isn't the ext4 drive $2"
+    m=$(findmnt -nro TARGET -S "$p4" | grep -Ev '^/run/(systemd/cryptsetup/|cryptsetup-)keydev-' | head -n 1)
+    if [ -z "$m" ]; then
+        m=$W/drive
+        mkdir -p "$m"
+        if [ "$3" = ro ]; then mount -t ext4 -o ro,noload "$p4" "$m"; else mount -t ext4 "$p4" "$m"; fi || fail "can't mount $p4"
+    fi
+    echo "D=$m"
+}
+drive_umount() {
+    local s p4
+    s=$(disk_by_serial "$1") || exit 3
+    p4=$(part_dev "$s" 4) || exit 0
+    sync
+    umount_all "$p4" || fail "$p4 is busy: $(findmnt -nro TARGET -S "$p4" | tr '\n' ' ')"
+    echo "UMOUNTED=$p4"
+}
+drive_runs() {
+    local r
+    for r in "$1"/backshot1/runs/*/; do
+        [ -d "$r" ] || continue
+        r=${r%/}
+        if [ -s "$r/repo-url" ]; then echo "RUN ${r##*/} net"; else echo "RUN ${r##*/} local"; fi
+    done
+}
+# The drive's cache: backshot1/'s directories but bin, keys and runs (the
+# installers' inputs), and anything beside backshot1/.
+drive_cachedirs() {
+    local e
+    for e in "$1"/backshot1/*/ "$1"/*/; do
+        [ -d "$e" ] || continue
+        e=${e%/}; e=./${e#"$1"/}
+        case $e in ./backshot1|./lost+found|./backshot1/bin|./backshot1/keys|./backshot1/runs) ;; *) echo "$e" ;; esac
+    done
+}
+prune_args() { # MODE: find's prunes
+    local e
+    printf '%s\n' "-path ./lost+found"
+    if [ "$2" = core ]; then drive_cachedirs "$1" | while read -r e; do printf '%s\n' "-o -path $e"; done; fi
+}
+drive_meta() {
+    local pr
+    pr=$(prune_args "$1" "$2" | tr '\n' ' ')
+    # shellcheck disable=SC2086
+    (cd "$1" && find . -xdev \( $pr \) -prune -o -printf '%y %m %U %G %s %P\t%l\n') | sort
+}
+drive_sums() {
+    local pr
+    pr=$(prune_args "$1" "$2" | tr '\n' ' ')
+    # shellcheck disable=SC2086
+    (cd "$1" && find . -xdev \( $pr \) -prune -o -type f -print0 | sort -z | xargs -0 -r sha256sum)
+}
+drive_tar() {
+    local ex=--exclude=./lost+found e
+    if [ "$2" = core ]; then for e in $(drive_cachedirs "$1"); do ex="$ex --exclude=$e"; done; fi
+    # shellcheck disable=SC2086
+    tar -C "$1" --anchored $ex --numeric-owner --xattrs --xattrs-include='*' -cpf - .
+}
+# drive_untar D [EXCLUDE...]: a tar on stdin onto the drive.
+drive_untar() {
+    local d=$1 ex= e
+    shift
+    for e in "$@"; do ex="$ex --exclude=$e"; done
+    # shellcheck disable=SC2086
+    tar -C "$d" --anchored $ex --numeric-owner --xattrs --xattrs-include='*' -xpf - || fail "tar onto $d"
+    sync
+    echo "UNTAR=ok"
+}
+# drive_rm_core D: the core taken away, for a newer core's copy.
+drive_rm_core() {
+    local f
+    for f in "$1"/backshot1/* "$1"/backshot1/.[!.]*; do
+        [ -e "$f" ] || [ -L "$f" ] || continue
+        case ${f##*/} in bin|keys|runs) rm -rf "$f" ;; *) [ -d "$f" ] && [ ! -L "$f" ] || rm -f "$f" ;; esac
+    done
+    echo "RMCORE=ok"
+}
+
+# to_backup STICK LABEL: the drive's partition left named BKOBACKUP, with no
+# file system, where bko-stick-backup finishes it.
+to_backup() {
+    local s n st sz nm p4 seen=no
+    s=$(disk_by_serial "$1") || exit 3
+    layout "$s" 512 || exit 3
+    while read -r n st sz nm; do
+        [ "$n" -le 4 ] || refuse "the stick has a partition $n (the lent key's? bs1-d7 restore-label)"
+        if [ "$n" = 4 ]; then
+            [ "$st" = "$FIRST" ] || refuse "partition 4 starts at $st, not $FIRST, where bko-stick-backup would finish it"
+            seen=yes
+        fi
+    done <"$W/parts.txt"
+    [ $seen = yes ] || refuse "the stick has no partition 4"
+    p4=$(part_dev "$s" 4) || fail "the kernel has no partition 4"
+    if awk '$1 == 4 && $4 == "BKOBACKUP"' "$W/parts.txt" | grep -q . && [ -z "$(blkid -p -s TYPE -o value "$p4")" ]; then
+        echo "P4=$p4"
+        echo "BKOBACKUP=ready"
+        return 0
+    fi
+    [ "$(blkid -p -s LABEL -o value "$p4")" = "$2" ] || refuse "$p4 isn't labelled $2"
+    umount_all "$p4" || refuse "$p4 is busy"
+    wipefs -a -q "$p4" || fail "wipefs $p4"
+    dd if=/dev/zero of="$p4" bs=1M count=65 oflag=direct conv=fsync status=none || fail "zeros on $p4"
+    sed -e 's/^\(\/[^ ]*[^0-9]4 :.*name=\)"[^"]*"/\1"BKOBACKUP"/' "$W/tbl.txt" | grep -v '^last-lba:' >"$W/script.txt"
+    tbl_write "$s" "$W/script.txt"
+    awk '$1 == 4 && $4 == "BKOBACKUP"' "$W/parts.txt" | grep -q . || fail "partition 4 isn't named BKOBACKUP"
+    [ -z "$(blkid -p -s TYPE -o value "$p4")" ] || fail "$p4 still has a file system"
+    echo "P4=$p4"
+    echo "BKOBACKUP=ready"
+}
+
+# key_state STICK NAME: the key partition, if the stick has it.
+key_state() {
+    local s n st sz nm
+    s=$(disk_by_serial "$1") || exit 3
+    tbl "$s" || exit 1
+    while read -r n st sz nm; do
+        [ "$n" = 5 ] || continue
+        [ "$nm" = "$2" ] || refuse "partition 5 is \"$nm\", not $2: not D7's"
+        echo "KEY_START=$st"
+        echo "KEY_SECTORS=$sz"
+    done <"$W/parts.txt"
+}
+# key_lend STICK KEY_MIB NAME LABEL PATH (stdin: the key): partition 5 NAME
+# over the stick's last KEY_MIB MiB, XFS LABEL, the key at PATH on it.
+key_lend() {
+    local s n st sz nm p5 m c f sum
+    s=$(disk_by_serial "$1") || exit 3
+    layout "$s" "$2" || exit 3
+    [ -z "$(blkid -c /dev/null -L "$4" 2>/dev/null)" ] || refuse "a file system labelled $4 is here already ($(blkid -c /dev/null -L "$4"))"
+    while read -r n st sz nm; do
+        [ "$n" -le 4 ] || refuse "the stick has a partition $n already"
+        [ "$n" != 4 ] || [ $((st + sz)) -le "$KEY_START" ] || refuse "partition 4 reaches the key's place ($KEY_START)"
+    done <"$W/parts.txt"
+    cat >"$W/key" || fail "no key on stdin"
+    chmod 600 "$W/key"
+    script_without "$s" 5
+    echo "${s}5 : start=$KEY_START, size=$((LAST + 1 - KEY_START)), type=$LINUXFS, name=\"$3\"" >>"$W/script.txt"
+    tbl_write "$s" "$W/script.txt"
+    echo "KEY_START=$KEY_START"
+    echo "KEY_SECTORS=$((LAST + 1 - KEY_START))"
+    partx -a --nr 5 "$s" 2>/dev/null || true
+    udevadm settle 2>/dev/null || true
+    p5=$(part_dev "$s" 5) || fail "the kernel doesn't see partition 5"
+    [ "$(cat "$SYS/class/block/${p5#/dev/}/start")" = "$KEY_START" ] || fail "the kernel's $p5 doesn't start at $KEY_START"
+    # Features every kernel since 5.10 mounts (ZFSBootMenu's own too).
+    c=
+    f=/usr/share/xfsprogs/mkfs/lts_5.10.conf
+    [ ! -r "$f" ] || c="-c options=$f"
+    [ -n "$c" ] || say "no lts_5.10.conf here: mkfs.xfs's own defaults"
+    # shellcheck disable=SC2086
+    mkfs.xfs -q -f $c -L "$4" "$p5" || fail "mkfs.xfs $p5"
+    m=$W/key-mnt
+    mkdir -p "$m"
+    mount -t xfs "$p5" "$m" || fail "can't mount $p5"
+    ( umask 077; mkdir -p "$m${5%/*}" && cat "$W/key" >"$m$5.tmp" && chmod 600 "$m$5.tmp" && mv -f "$m$5.tmp" "$m$5" ) || { umount "$m"; fail "can't write the key"; }
+    sum=$(sha256sum <"$m$5" | cut -d' ' -f1)
+    rm -f "$W/key"
+    umount "$m" || fail "can't unmount $p5"
+    sync
+    [ "$(blkid -c /dev/null -p -s TYPE -o value "$p5")" = xfs ] && [ "$(blkid -c /dev/null -p -s LABEL -o value "$p5")" = "$4" ] || fail "$p5 isn't XFS $4"
+    echo "KEY_SHA256=$sum"
+    echo "KEY_PART=$p5"
+}
+# key_scrub STICK START SECTORS NAME: the key partition zeroed, by its device
+# or (where the kernel hasn't it) by the GPT entry's sectors of the stick.
+key_scrub() {
+    local s p5 n st sz nm ok=no
+    s=$(disk_by_serial "$1") || exit 3
+    tbl "$s" || exit 1
+    while read -r n st sz nm; do
+        [ "$n" = 5 ] || continue
+        [ "$nm" = "$4" ] && [ "$st" = "$2" ] && [ "$sz" = "$3" ] || refuse "partition 5 ($nm, $st+$sz) isn't the key's ($4, $2+$3)"
+        ok=yes
+    done <"$W/parts.txt"
+    [ $ok = yes ] || refuse "the stick has no partition 5"
+    if p5=$(part_dev "$s" 5); then
+        [ "$(cat "$SYS/class/block/${p5#/dev/}/start")" = "$2" ] || fail "$p5 doesn't start at $2"
+        umount_all "$p5" || fail "$p5 is busy: $(findmnt -nro TARGET -S "$p5" | tr '\n' ' ')"
+        dd if=/dev/zero of="$p5" bs=1M oflag=direct conv=fsync status=none 2>/dev/null
+        [ -z "$(blkid -c /dev/null -p -s TYPE -o value "$p5")" ] || fail "$p5 still has a file system"
+    else
+        dd if=/dev/zero of="$s" bs=1M seek=$(($2 * 512)) count=$(($3 * 512)) oflag=seek_bytes,direct iflag=count_bytes conv=fsync status=none ||
+            fail "zeros over sectors $2+$3"
+    fi
+    sync
+    echo "SCRUBBED=ok"
+}
+# key_drop STICK START NAME: the zeroed key partition's GPT entry deleted.
+key_drop() {
+    local s p5 n st sz nm found=no
+    s=$(disk_by_serial "$1") || exit 3
+    layout "$s" 512 || exit 3
+    while read -r n st sz nm; do
+        [ "$n" = 5 ] || continue
+        [ "$nm" = "$3" ] || refuse "partition 5 is \"$nm\", not $3"
+        [ "$2" = 0 ] || [ "$st" = "$2" ] || refuse "partition 5 starts at $st, not $2"
+        found=yes
+    done <"$W/parts.txt"
+    if [ $found = no ]; then echo "DROPPED=none"; return 0; fi
+    if p5=$(part_dev "$s" 5); then
+        umount_all "$p5" || fail "$p5 is busy"
+        [ -z "$(blkid -c /dev/null -p -s TYPE -o value "$p5")" ] || fail "$p5 isn't zeroed yet"
+    fi
+    script_without "$s" 5
+    tbl_write "$s" "$W/script.txt"
+    if part_dev "$s" 5 >/dev/null; then partx -d --nr 5 "$s" || fail "the kernel keeps partition 5"; fi
+    awk '$1 > 4' "$W/parts.txt" | grep -q . && fail "the stick still has a partition after 4"
+    echo "DROPPED=ok"
+}
+
+# put_secret PATH: stdin to PATH (/run/sbk-pw or /run/sbk-keys/NAME), 600.
+put_secret() {
+    case $1 in /run/sbk-pw|/run/sbk-keys/*) ;; *) refuse "no secrets at $1" ;; esac
+    ( umask 077; mkdir -p /run/sbk-keys && cat >"$1.tmp" && mv -f "$1.tmp" "$1" ) || fail "can't write $1"
+    [ -s "$1" ] || fail "$1 is empty"
+    echo "PUT=$1"
+}
+# put_tools: a tar on stdin to $W/tools (bs1-manifest and the like).
+put_tools() { rm -rf "$W/tools" && mkdir -p -m 700 "$W/tools" && tar -C "$W/tools" -xf - && echo "TOOLS=ok"; }
+fetch() { case $1 in /run/bs1-d7/*) cat "$1" ;; *) refuse "fetch $1" ;; esac; }
+
+# disk_hash SERIAL MODE: the disk's kernel write counters, and SHA-256 of the
+# first and last 64 MiB of it and of each partition (MODE full: all of it).
+region() { dd if="$1" bs=4M skip="$2" count="$3" iflag=skip_bytes,count_bytes,direct status=none | sha256sum | cut -d' ' -f1; }
+disk_hash() {
+    local d n sz p m=$((64 * 1048576))
+    d=$(disk_by_serial "$1") || exit 3
+    n=${d#/dev/}
+    awk '{ print "STAT written=" $7 " discarded=" ($14 == "" ? 0 : $14) }' "$SYS/block/$n/stat"
+    for p in $(lsblk -nrpo NAME "$d"); do
+        sz=$(blockdev --getsize64 "$p")
+        if [ "$sz" -le $((2 * m)) ]; then
+            echo "HASH ${p##*/} all $(region "$p" 0 "$sz")"
+        else
+            echo "HASH ${p##*/} first $(region "$p" 0 $m)"
+            echo "HASH ${p##*/} last $(region "$p" $((sz - m)) $m)"
+        fi
+    done
+    [ "$2" != full ] || echo "HASH ${n} full $(dd if="$d" bs=4M iflag=direct status=none | sha256sum | cut -d' ' -f1)"
+}
+# closed SERIAL: nothing of the disk open, mounted or imported.
+closed() {
+    local d open=
+    d=$(disk_by_serial "$1") || exit 3
+    lsblk -nrpo NAME,TYPE "$d" | awk '$2 != "disk" && $2 != "part"' | grep -q . && open="$open holders"
+    findmnt -rno SOURCE | grep -q "^$d" && open="$open mounts"
+    if command -v zpool >/dev/null && [ -n "$(zpool list -H -o name 2>/dev/null)" ]; then open="$open pools"; fi
+    [ -z "$open" ] || { lsblk "$d" >&2; say "open:$open"; exit 1; }
+    echo "CLOSED=ok"
+}
+# manifest SERIAL OUT NAME...: the installed system opened read-only (the
+# keys in /run/sbk-keys), bs1-manifest to $W/OUT.tsv, ZFS's BE properties to
+# $W/OUT.zfs, closed again.
+manifest() {
+    local d out=$2 keys= k rc pool
+    d=$(disk_by_serial "$1") || exit 3
+    shift 2
+    for k in "$@"; do keys="$keys --key-file $k=/run/sbk-keys/$k"; done
+    # shellcheck disable=SC2086
+    bko-holt source open --disk "$d" $keys --altroot /mnt/bko-src --json >"$W/$out-open.json"; rc=$?
+    echo "open=$rc"
+    if [ $rc -eq 0 ]; then
+        python3 -B "$W/tools/bs1-manifest" /mnt/bko-src "$W/$out.tsv" >"$W/$out.log" 2>&1; echo "manifest=$?"
+        : >"$W/$out.zfs"
+        if command -v zpool >/dev/null; then
+            for pool in $(zpool list -H -o name 2>/dev/null); do
+                zfs get -H -p -r -o name,property,value,source all "$pool" |
+                    awk -F'\t' '$2 == "mountpoint" || $2 == "canmount" || $2 ~ /^org\.zfsbootmenu:/' >>"$W/$out.zfs"
+            done
+        fi
+        echo "zfs=$?"
+    else
+        head -c 3000 "$W/$out-open.json" >&2
+    fi
+    bko-holt source close --json >"$W/$out-close.json"; echo "close=$?"
+}
+# wipe SERIAL STICK: the internal disk wiped (never the stick).
+wipe() {
+    local d s p
+    d=$(disk_by_serial "$1") || exit 3
+    s=$(disk_by_serial "$2") || exit 3
+    [ "$d" != "$s" ] || refuse "the internal disk is the stick"
+    [ ! -e /cdrom/.disk/backotter.json ] || [ "$(findmnt -nro SOURCE /cdrom | sed 's/[0-9]*$//')" != "$d" ] || refuse "$d is the live medium"
+    closed "$1" >/dev/null || refuse "$d is in use"
+    for p in $(lsblk -nrpo NAME "$d" | tail -n +2 | sort -r) "$d"; do wipefs -a -q "$p" || fail "wipefs $p"; done
+    if ! blkdiscard -f "$d" 2>/dev/null; then
+        dd if=/dev/zero of="$d" bs=4M count=16 oflag=direct conv=fsync status=none
+        dd if=/dev/zero of="$d" bs=4M seek=$(( $(blockdev --getsize64 "$d") - 67108864 )) oflag=seek_bytes,direct conv=fsync count=16 status=none
+    fi
+    blockdev --rereadpt "$d" 2>/dev/null || partx -d "$d" 2>/dev/null || true
+    echo "WIPED=$d"
+}
+# p4_written STICK: the kernel's sectors written to the stick's partition 4.
+p4_written() {
+    local s p4
+    s=$(disk_by_serial "$1") || exit 3
+    p4=$(part_dev "$s" 4) || refuse "no partition 4"
+    awk '{ print "P4_WRITTEN=" $7 }' "$SYS/class/block/${p4#/dev/}/stat"
+}
+# bko_check STICK: bko-stick-backup's own tests of partition 4 (named
+# BKOBACKUP, nothing after it, a btrfs labelled BKOBACKUP whose marker names
+# BACKOTTER's stick_id), then, mounted read-only without log replay, the
+# repositories' snapshots and check (rustic-bko, /run/sbk-pw), and the btrfs
+# generation.  Writes nothing.
+bko_check() {
+    local s p3 p4 n st sz nm cfg want have r m rc=0
+    s=$(disk_by_serial "$1") || exit 3
+    tbl "$s" || exit 1
+    while read -r n st sz nm; do
+        [ "$n" -le 4 ] || { say "the stick has a partition $n: bko-stick-backup would refuse"; exit 1; }
+        [ "$n" != 4 ] || [ "$nm" = BKOBACKUP ] || { say "partition 4 is named $nm"; exit 1; }
+    done <"$W/parts.txt"
+    p4=$(part_dev "$s" 4) || { say "no partition 4"; exit 1; }
+    p3=$(part_dev "$s" 3) || { say "no partition 3"; exit 1; }
+    [ "$(blkid -c /dev/null -p -s TYPE -o value "$p4")" = btrfs ] && [ "$(blkid -c /dev/null -p -s LABEL -o value "$p4")" = BKOBACKUP ] ||
+        { say "$p4 isn't a btrfs labelled BKOBACKUP"; exit 1; }
+    # The stick tools' own mounts (/mnt/bko-*) once they are done; any other stops it.
+    for m in $(findmnt -nro TARGET -S "$p4" | sort -r); do
+        case $m in /mnt/bko-*) umount "$m" || { say "$p4 is busy at $m"; exit 1; } ;; esac
+    done
+    ! findmnt -S "$p4" >/dev/null || { say "$p4 is mounted: $(findmnt -nro TARGET,OPTIONS -S "$p4")"; exit 1; }
+    echo "GEN=$(btrfs inspect-internal dump-super "$p4" | awk '$1 == "generation" { print $2; exit }')"
+    cfg=$(findmnt -nro TARGET -S "$p3" | head -n 1)
+    if [ -z "$cfg" ]; then cfg=$W/cfg; mkdir -p "$cfg"; mount -o ro "$p3" "$cfg" || { say "can't mount $p3"; exit 1; }; fi
+    want=$(python3 -B -c 'import json,sys; print(json.load(open(sys.argv[1])).get("stick_id") or "")' "$cfg/backotter/stick.json")
+    [ "$cfg" != "$W/cfg" ] || umount "$cfg"
+    mkdir -p "$W/bk"
+    mount -t btrfs -o ro,rescue=nologreplay "$p4" "$W/bk" || { say "can't mount $p4 read-only"; exit 1; }
+    have=$(python3 -B -c 'import json,sys; print(json.load(open(sys.argv[1])).get("stick_id") or "")' "$W/bk/backotter-backup.json" 2>/dev/null)
+    if [ -n "$want" ] && [ "$have" = "$want" ]; then echo "STICK_ID=ok"; else echo "STICK_ID=bad ($have, BACKOTTER's $want)"; rc=1; fi
+    for r in "$W"/bk/backotter/machines/*/repo; do
+        [ -d "$r" ] || continue
+        echo "REPO=${r#"$W"/bk/}"
+        rustic-bko -r "$r" --password-file /run/sbk-pw --no-cache --no-progress snapshots --json >"$W/snapshots.json" 2>"$W/snapshots.err" ||
+            { cat "$W/snapshots.err" >&2; rc=1; }
+        echo "SNAPSHOTS=$(base64 -w0 <"$W/snapshots.json")"
+        rustic-bko -r "$r" --password-file /run/sbk-pw --no-cache --no-progress check >"$W/check.out" 2>&1
+        echo "CHECK=$?"
+        tail -n 3 "$W/check.out" >&2
+        [ "${2:-}" != sysjson ] || echo "SYSJSON=$(rustic-bko -r "$r" --password-file /run/sbk-pw --no-cache --no-progress dump "${3:-latest}:/.bko-holt/system.json" | base64 -w0)"
+    done
+    umount "$W/bk"
+    exit $rc
+}
+# The two stick tools, detached (job): stick_backup MODE NAME...,
+# stick_restore MODE SNAPSHOT NAME.
+stick_backup() {
+    local mode=$1 k args="--password-file /run/sbk-pw"
+    shift
+    for k in "$@"; do args="$args --key-file $k=/run/sbk-keys/$k"; done
+    # shellcheck disable=SC2086
+    if [ "$mode" = dry ]; then bko-stick-backup --dry-run $args </dev/null; else printf 'YES\n' | bko-stick-backup $args; fi
+}
+stick_restore() {
+    local a="--snapshot $2 --password-file /run/sbk-pw --passphrase-file /run/sbk-keys/$3"
+    # shellcheck disable=SC2086
+    if [ "$1" = dry ]; then printf '' | bko-stick-restore $a --dry-run; else printf 'ERASE\n' | bko-stick-restore $a; fi
+}
+bg() {
+    local name=$1
+    shift
+    printf '%s\n' "$R" >"$W/rlib.sh"
+    rm -f "$W/$name.rc"
+    setsid nohup bash -c 'BS1_D7_LIB=1; . "$1"; shift 2; "$@"; echo $? >"'"$W/$name"'.rc"' bs1-d7-bg "$W/rlib.sh" x "$@" >"$W/$name.out" 2>&1 </dev/null &
+    echo "STARTED=$name"
+}
+jobrc() { if [ -s "$W/$1.rc" ]; then echo "RC=$(cat "$W/$1.rc")"; else echo RUNNING; fi; }
+# tool_run WHAT ARG...: this checkout's scripts (a tar on stdin, with
+# bs1.conf and runs/RUN) in a directory of their own, run, removed.
+tool_run() {
+    local t rc=0
+    t=$(mktemp -d /run/bs1-d7-tools.XXXXXX) || fail "mktemp"
+    tar -C "$t" -xf - || { rm -rf "$t"; fail "the tools' tar"; }
+    case $1 in
+    unlock) bash "$t/bs1-verify" --unlock || rc=$? ;;
+    hold) sh "$t/bs1-hold" "$2" || rc=$? ;;
+    xcheck) shift; python3 -B "$t/bs1-xcheck" "$@" || rc=$? ;;
+    *) rc=2 ;;
+    esac
+    rm -rf "$t"
+    return $rc
+}
+RLIB_EOF
+RLIB+=$'\n[ -n "${BS1_D7_LIB:-}" ] || { g3_here && "$@"; }\n'
+
+# TARCHECK: the tar (check TAR META SUMS) against g3's lists, by its members'
+# type, mode, owner, size, link and SHA-256; lost+found left out.
+read -r -d '' TARCHECK <<'TARCHECK_EOF' || true
+import hashlib, sys, tarfile
+def norm(p):
+    p = p[2:] if p.startswith("./") else p
+    return p.rstrip("/")
+def meta_lines(path):
+    out = set()
+    for line in open(path, encoding="utf-8", errors="surrogateescape"):
+        line = line.rstrip("\n")
+        if not line:
+            continue
+        head, _, link = line.partition("\t")
+        t, mode, uid, gid, size, rel = head.split(" ", 5)
+        if not rel or rel.split("/")[0] == "lost+found":
+            continue
+        out.add((t, int(mode, 8), int(uid), int(gid), int(size) if t == "f" else -1, rel, link if t == "l" else ""))
+    return out
+def sums(path):
+    out = {}
+    for line in open(path, encoding="utf-8", errors="surrogateescape"):
+        line = line.rstrip("\n")
+        if line:
+            h, rel = line.split("  ", 1)
+            out[norm(rel)] = h
+    return out
+tar, meta, sumf = sys.argv[2:5]
+have_meta, have_sums = set(), {}
+with tarfile.open(tar, "r|") as t:
+    for m in t:
+        rel = norm(m.name)
+        if not rel or rel.split("/")[0] == "lost+found":
+            continue
+        if m.isdir():
+            have_meta.add(("d", m.mode & 0o7777, m.uid, m.gid, -1, rel, ""))
+        elif m.issym():
+            have_meta.add(("l", 0o777, m.uid, m.gid, -1, rel, m.linkname))
+        elif m.isfile() or m.islnk():
+            f = t.extractfile(m) if m.isfile() else None
+            h, n = hashlib.sha256(), 0
+            if f is not None:
+                for b in iter(lambda: f.read(1 << 20), b""):
+                    h.update(b)
+                    n += len(b)
+            have_meta.add(("f", m.mode & 0o7777, m.uid, m.gid, n if m.isfile() else -2, rel, ""))
+            if m.isfile():
+                have_sums[rel] = h.hexdigest()
+want_meta, want_sums = meta_lines(meta), sums(sumf)
+# A hard link's second name carries no data in the tar: by the list's size.
+links = {x for x in have_meta if x[4] == -2}
+for x in links:
+    have_meta.discard(x)
+    w = next((y for y in want_meta if y[5] == x[5]), None)
+    have_meta.add(w if w and w[0] == "f" else x)
+bad = sorted(want_meta ^ have_meta, key=lambda x: x[5])[:20]
+badsum = sorted(r for r in set(want_sums) | set(have_sums)
+                if want_sums.get(r) != have_sums.get(r) and not any(x[5] == r and x[4] == -2 for x in links))[:20]
+for x in bad:
+    print("META", "tar" if x in have_meta else "drive", x, file=sys.stderr)
+for r in badsum:
+    print("SUM", r, want_sums.get(r), have_sums.get(r), file=sys.stderr)
+print(f"{len(have_meta)} entries, {len(have_sums)} files", file=sys.stderr)
+sys.exit(1 if bad or badsum else 0)
+TARCHECK_EOF
+
+# expect_lists KIND OUT_META OUT_SUMS: what the drive must hold after a
+# drive-make of KIND (core: the newest core copy, else the original's core;
+# full: the original's cache and that core).
+expect_lists() {
+    local kind=$1 core orig=$COPIES/original
+    core=$(latest_core)
+    python3 -B - "$kind" "$orig" "${core:-}" "$2" "$3" <<'PY'
+import os, sys
+kind, orig, core, out_meta, out_sums = sys.argv[1:6]
+def is_core(rel, dirs):
+    parts = rel.split("/")
+    if parts[0] != "backshot1":
+        return False
+    if len(parts) == 1:
+        return True
+    return parts[1] in ("bin", "keys", "runs") or ("./backshot1/" + parts[1]) not in dirs
+def rel_of_meta(line):
+    return line.split("\t")[0].split(" ", 5)[5]
+def rel_of_sum(line):
+    r = line.split("  ", 1)[1]
+    return r[2:] if r.startswith("./") else r
+def read(p):
+    return [l.rstrip("\n") for l in open(p, encoding="utf-8", errors="surrogateescape") if l.strip()]
+dirs = set(read(os.path.join(orig, "cache-dirs.txt")))
+src = core or orig
+meta = [l for l in read(os.path.join(src, "meta.txt")) if rel_of_meta(l) and is_core(rel_of_meta(l), dirs)]
+sums = [l for l in read(os.path.join(src, "sums.txt")) if is_core(rel_of_sum(l), dirs)]
+if kind == "full":
+    meta += [l for l in read(os.path.join(orig, "meta.txt")) if rel_of_meta(l) and not is_core(rel_of_meta(l), dirs)]
+    sums += [l for l in read(os.path.join(orig, "sums.txt")) if not is_core(rel_of_sum(l), dirs)]
+open(out_meta, "w", encoding="utf-8", errors="surrogateescape").write("".join(l + "\n" for l in sorted(meta)))
+open(out_sums, "w", encoding="utf-8", errors="surrogateescape").write("".join(l + "\n" for l in sorted(sums, key=rel_of_sum)))
+PY
+}
+# same_lists A_META A_SUMS B_META B_SUMS: two lists alike (lost+found out).
+same_lists() {
+    python3 -B - "$@" <<'PY'
+import sys
+def meta(p):
+    out = set()
+    for l in open(p, encoding="utf-8", errors="surrogateescape"):
+        l = l.rstrip("\n")
+        if not l:
+            continue
+        head, _, link = l.partition("\t")
+        t, mode, uid, gid, size, rel = head.split(" ", 5)
+        if rel and rel.split("/")[0] != "lost+found":
+            out.add((t, mode, uid, gid, size if t == "f" else "-", rel, link))
+    return out
+def sums(p):
+    return {l.split("  ", 1)[1].removeprefix("./"): l.split("  ", 1)[0] for l in open(p) if l.strip()}
+a, b = meta(sys.argv[1]), meta(sys.argv[3])
+sa, sb = sums(sys.argv[2]), sums(sys.argv[4])
+d = sorted(a ^ b, key=lambda x: x[5])[:20]
+ds = sorted(r for r in set(sa) | set(sb) if sa.get(r) != sb.get(r))[:20]
+for x in d:
+    print("META", "expected" if x in a else "found", x, file=sys.stderr)
+for r in ds:
+    print("SUM", r, sa.get(r), sb.get(r), file=sys.stderr)
+sys.exit(1 if d or ds else 0)
+PY
+}
+
+# push_bundle RUN: this checkout's verify, hold, xcheck, the conf, the run's
+# record (but its password) as a tar on stdout, for tool_run.
+push_bundle() {
+    local t
+    t=$(mktemp -d "${TMPDIR:-/tmp}/bs1-d7-bundle.XXXXXX") || return 1
+    cp "$here"/bs1-{common,verify,hold,xcheck,ostree} "$t/" && cp "$CONF" "$t/bs1.conf" &&
+        mkdir -p "$t/runs" && cp -Rp "$SAVED/$1" "$t/runs/" && rm -f "$t/runs/$1/repo-password" &&
+        COPYFILE_DISABLE=1 tar -C "$t" -cf - . || { rm -rf "$t"; return 1; }
+    rm -rf "$t"
+}
+# host_checks: unlock says drive, hold on, xcheck --half A, on the restored
+# system with no drive (roundtrip: partition 4 is BKOBACKUP).
+host_checks() {
+    local out
+    out=$(push_bundle "$RUNNAME" | rx tool_run unlock) || { printf '%s\n' "$out"; die "bs1-verify --unlock failed"; }
+    printf '%s\n' "$out" | tee "$RUN/unlock.txt"
+    grep -qx 'UNLOCK=drive' <<<"$out" || { say "the volumes weren't opened by the lent key"; exit $EX_CHECK; }
+    push_bundle "$RUNNAME" | rx tool_run hold on | tee "$RUN/hold.txt" || die "bs1-hold on failed"
+    # shellcheck disable=SC2086
+    push_bundle "$RUNNAME" | rx tool_run xcheck "$RUNNAME" --half A $XCHECKS | tee "$RUN/xcheck.txt" ||
+        { say "xcheck failed (above)"; exit $EX_CHECK; }
+}
+
+# =============================================================================
+case $WORD in
+conf)
+    [[ $# -eq 0 ]] || usage_err "usage: bs1-d7 conf"
+    mkdir -p -m 700 "$BASE"
+    grep -q '^FORMER_NAMES=' "$G3_CONF" || die "$G3_CONF has no FORMER_NAMES"
+    { echo "# bs1-d7 conf, $(date -u +%Y-%m-%dT%H:%M:%SZ): $G3_CONF as it was"
+      cat "$G3_CONF"; } >"$CONF.tmp" && mv -f "$CONF.tmp" "$CONF"
+    load_conf
+    mark_set conf "sha256=$(sha256sum <"$CONF" | cut -d' ' -f1)"
+    say "wrote $CONF"
+    ;;
+
+save-drive)
+    parse no "" "$@"
+    load_conf
+    take_lock
+    begin_run save-drive
+    locate
+    [[ $WHERE != none ]] || refuse "g3 doesn't answer"
+    no_lent
+    rxo info.txt info "$STICK" "$INTERNAL" </dev/null || refuse "the stick $STICK isn't there"
+    rxo mount.txt drive_mount "$STICK" "$LABEL" ro </dev/null || refuse "no drive $LABEL on the stick"
+    D=$(val D mount.txt)
+    runs_saved
+    for r in "${MISSING[@]+"${MISSING[@]}"}"; do
+        say "saving $r's record"
+        bs1 save-run "$r" </dev/null || die "save-run $r failed (above)"
+    done
+    runs_saved
+    [[ ${#MISSING[@]} -eq 0 ]] || { say "still not saved here: ${MISSING[*]}"; exit $EX_UNSAVED; }
+    if [[ -e $COPIES/original/OK ]]; then
+        say "the drive's whole copy is here already: $COPIES/original"
+    else
+        mkdir -p -m 700 "$COPIES"
+        copy_drive full "$COPIES/original"
+    fi
+    [[ $D != /run/bs1-d7/drive ]] || rx drive_umount "$STICK" </dev/null >/dev/null || true
+    mark_set saved "dir=$COPIES/original"
+    say "save-drive done: next, bs1-d7 flash --erase-serial $STICK"
+    ;;
+
+flash)
+    parse no erase "$@"
+    need_serial "$STICK" "the rescue stick (BackShot1's drive bs1-g3 on it)"
+    load_conf
+    mark_has saved && [[ -e $COPIES/original/OK ]] || refuse "the drive isn't saved: bs1-d7 save-drive first"
+    take_lock
+    begin_run flash
+    need_where host "up on its installed system (the stick is written from there)"
+    no_lent
+    PATH=$PATH:/usr/sbin:/sbin
+    for c in mcopy mdir sfdisk; do command -v "$c" >/dev/null || refuse "add-ssh-key.sh needs $c here (mtools: sudo apt-get install -y mtools)"; done
+    mkdir -p -m 700 "$BASE/img"
+    src=$BASE/img/$IMG keyed=$BASE/img/keyed-$IMG
+    want=$(if [[ $IMG_SRC == *:* ]]; then ssh -o BatchMode=yes "${IMG_SRC%%:*}" "cat ${IMG_SRC#*:}/SHA256SUMS"; else cat "$IMG_SRC/SHA256SUMS"; fi |
+        awk -v f="$IMG" '$2 == f { print $1 }') || true
+    [[ $want =~ ^[0-9a-f]{64}$ ]] || die "no SHA-256 of $IMG in $IMG_SRC/SHA256SUMS"
+    if [[ ! -s $src || $(sha256sum <"$src" | cut -d' ' -f1) != "$want" ]]; then
+        say "fetching $IMG from $IMG_SRC"
+        if [[ $IMG_SRC == *:* ]]; then scp -q -o BatchMode=yes "$IMG_SRC/$IMG" "$src.part"; else cp "$IMG_SRC/$IMG" "$src.part"; fi || die "can't fetch $IMG"
+        [[ $(sha256sum <"$src.part" | cut -d' ' -f1) == "$want" ]] || die "$IMG's SHA-256 isn't $want"
+        mv -f "$src.part" "$src"
+    fi
+    cp "$src" "$keyed.part" && "$REPO/stick/add-ssh-key.sh" --host-key "$KEYS/ssh_host_ed25519_key" "$keyed.part" "$KEYS/id_ed25519.pub" ||
+        die "can't add the keys to the copy"
+    mv -f "$keyed.part" "$keyed"
+    size=$(stat -c %s "$keyed") sum=$(sha256sum <"$keyed" | cut -d' ' -f1)
+    echo "$sum  keyed-$IMG" >"$keyed.sha256"
+    say "keyed copy: $keyed ($size bytes, $sum)"
+    rxo info-before.txt info "$STICK" "$INTERNAL" </dev/null || refuse "the stick $STICK isn't on g3"
+    [[ $(val INTERNAL info-before.txt) != "$(val STICK info-before.txt)" ]] || refuse "the stick is the internal disk?"
+    sticks=$BASE/sticks-$(date -u +%Y%m%d-%H%M%S)
+    mkdir -p "$sticks" && sed -n 's/^T //p' "$RUN/info-before.txt" >"$sticks/table-before.sfdisk"
+    rxo flash.txt flash "$STICK" "$size" "$sum" "$ZERO_END" <"$keyed" || die "flash failed (above): the stick holds what the log says"
+    sed -n 's/^T //p' "$RUN/flash.txt" >"$sticks/table-after.sfdisk"
+    [[ $(val READBACK flash.txt) == ok ]] || die "no read-back"
+    for m in p4 lent; do mark_rm "$m"; done
+    # The markers of an earlier stick's installs and round trips, aside.
+    old=$ST/before-flash-$(date -u +%Y%m%d-%H%M%S)
+    mkdir -p "$old"
+    for f in "$ST"/installed-* "$ST"/rt-*; do [[ ! -e $f ]] || mv "$f" "$old/"; done
+    mark_set flashed "img=$IMG" "sha256=$sum" "tables=$sticks"
+    mark_set p4 p4=none
+    say "flashed: next, bs1-d7 drive-make --erase-serial $STICK"
+    ;;
+
+drive-make)
+    parse no "erase full" "$@"
+    need_serial "$STICK" "the stick's partition 4"
+    load_conf
+    mark_has flashed || refuse "the stick isn't flashed by bs1-d7 yet: bs1-d7 flash first"
+    [[ -e $COPIES/original/OK ]] || refuse "no saved copy of the drive"
+    p4=$(mark_get p4 p4)
+    case $p4 in
+    none) allow=none ;;
+    backup)
+        r=$(mark_get p4 row)
+        mark_has "rt-$r" || refuse "partition 4 holds $r's D7 backup, whose round trip isn't done: bs1-d7 roundtrip $r first"
+        allow=bko ;;
+    drive) refuse "partition 4 is the drive already" ;;
+    # A drive-make that stopped: again, taking what that one could.
+    making) allow=redo-$(mark_get p4 was) ;;
+    *) refuse "no state of partition 4 ($ST/p4)" ;;
+    esac
+    take_lock
+    begin_run drive-make
+    locate
+    [[ $WHERE != none ]] || refuse "g3 doesn't answer"
+    no_lent
+    kind=core
+    [[ $FULL == no ]] || kind=full
+    mark_set p4 p4=making "was=${allow#redo-}"
+    rxo make.txt drive_make "$STICK" "$KEY_MIB" "$LABEL" "$allow" </dev/null || die "partition 4 wasn't made (above): bs1-d7 drive-make again"
+    rxo mount.txt drive_mount "$STICK" "$LABEL" rw </dev/null || die "can't mount the new drive"
+    D=$(val D mount.txt)
+    core=$(latest_core)
+    if [[ $kind == full || -z $core ]]; then
+        ex=()
+        [[ $kind == full ]] || mapfile -t ex <"$COPIES/original/cache-dirs.txt"
+        say "the original copy onto the drive${ex[0]:+ (without the installer caches)}"
+        rx drive_untar "$D" "${ex[@]+"${ex[@]}"}" <"$COPIES/original/drive.tar" || die "the original copy didn't go on (above)"
+    fi
+    if [[ -n $core ]]; then
+        [[ $kind == core ]] || rx drive_rm_core "$D" </dev/null || die "can't clear the core"
+        say "the newest core copy onto the drive: $core"
+        rx drive_untar "$D" <"$core/drive.tar" || die "the core copy didn't go on (above)"
+    fi
+    rx drive_meta "$D" full </dev/null >"$RUN/meta-after.txt" || die "the drive's metadata"
+    rx drive_sums "$D" full </dev/null >"$RUN/sums-after.txt" || die "the drive's checksums"
+    expect_lists "$kind" "$RUN/meta-want.txt" "$RUN/sums-want.txt"
+    same_lists "$RUN/meta-want.txt" "$RUN/sums-want.txt" "$RUN/meta-after.txt" "$RUN/sums-after.txt" ||
+        die "the drive's contents aren't the copy's (above)"
+    rx drive_umount "$STICK" </dev/null >/dev/null || die "can't unmount the drive"
+    mark_set p4 p4=drive "kind=$kind"
+    say "partition 4 is the drive $LABEL again ($kind contents, checked)"
+    ;;
+
+install)
+    parse yes erase "$@"
+    need_serial "$INTERNAL" "g3's internal disk"
+    load_conf
+    [[ $(mark_get p4 p4) == drive ]] || refuse "partition 4 isn't the drive: bs1-d7 drive-make first"
+    ! mark_has "installed-$ROW" || refuse "$ROW is installed already: next, bs1-d7 drive-to-backup"
+    i=$(row_index "$ROW")
+    for prev in "${ROWS_ORDER[@]:0:$i}"; do mark_has "rt-$prev" || refuse "$prev comes first (its round trip isn't done)"; done
+    row_facts
+    take_lock
+    begin_run "install-$ROW"
+    trap on_exit EXIT
+    trap 'exit 130' INT TERM HUP
+    src=$RUNS_ROOT/$ORIGIN/$RUNNAME
+    if [[ -e $SAVED/$RUNNAME ]]; then
+        diff -r -q "$src" "$SAVED/$RUNNAME" >/dev/null || refuse "$SAVED/$RUNNAME is there and differs from $src"
+    else
+        mkdir -p -m 700 "$SAVED" && cp -Rp "$src" "$SAVED/" || die "can't copy $src"
+    fi
+    locate
+    [[ $WHERE != none ]] || refuse "g3 doesn't answer"
+    no_lent
+    bs1 put-run --if-missing "$RUNNAME" </dev/null || die "put-run failed"
+    locate
+    if [[ $WHERE == host ]]; then bs1 to-stick </dev/null || die "to-stick failed"; locate; fi
+    [[ $WHERE == rescue ]] || die "g3 isn't on the stick"
+    no_lent
+    rxo info.txt info "$STICK" "$INTERNAL" </dev/null || die "the stick or the disk isn't there"
+    [[ -n $(val INTERNAL info.txt) ]] || refuse "no disk with serial $INTERNAL on g3"
+    bs1 plan "$RUNNAME" </dev/null || die "plan failed"
+    bs1 phase2 "$RUNNAME" </dev/null || die "phase2 failed: the internal disk may be wiped"
+    lend
+    bs1 reboot </dev/null || die "reboot failed"
+    BS1_WAIT_HOST=${BS1_WAIT_HOST:-900} bs1 wait-host </dev/null || die "the restored $ROW didn't come up (an unlock prompt?)"
+    locate
+    [[ $WHERE == host ]] || die "g3 isn't up on the restored system"
+    scrub_here || die "the key partition couldn't be zeroed (above): bs1-d7 restore-label"
+    out=$(bs1 unlock </dev/null) || true
+    printf '%s\n' "$out" | tee "$RUN/unlock.txt"
+    grep -qx 'UNLOCK=drive' <<<"$out" || { say "the restored $ROW wasn't opened by the lent key"; exit $EX_CHECK; }
+    bs1 hold on </dev/null || die "hold on failed"
+    bs1 verify "$RUNNAME" </dev/null || { say "verify failed (above)"; exit $EX_CHECK; }
+    # shellcheck disable=SC2086
+    bs1 xcheck "$RUNNAME" --half A $XCHECKS </dev/null || { say "xcheck failed (above)"; exit $EX_CHECK; }
+    mark_set "installed-$ROW" "run=$RUNNAME"
+    say "$ROW installed and checked: next, bs1-d7 drive-to-backup --erase-serial $STICK"
+    ;;
+
+drive-to-backup)
+    parse no erase "$@"
+    need_serial "$STICK" "the drive (the stick's partition 4)"
+    load_conf
+    [[ $(mark_get p4 p4) == drive ]] || refuse "partition 4 isn't the drive"
+    ROW=
+    for r in "${ROWS_ORDER[@]}"; do
+        if mark_has "installed-$r" && ! mark_has "rt-$r"; then ROW=$r; fi
+    done
+    [[ -n $ROW ]] || refuse "no install waits for its round trip: bs1-d7 install ROW first"
+    take_lock
+    begin_run "drive-to-backup-$ROW"
+    locate
+    [[ $WHERE != none ]] || refuse "g3 doesn't answer"
+    if [[ $WHERE == host ]]; then
+        mark_has lent && [[ $(mark_get lent stage) != scrubbed ]] && { say "the key is still lent: bs1-d7 restore-label"; exit $EX_LENT; }
+        bs1 to-stick </dev/null || die "to-stick failed"
+        locate
+    fi
+    [[ $WHERE == rescue ]] || die "g3 isn't on the stick"
+    no_lent
+    if [[ $(mark_get p4 switching) != yes ]]; then
+        rxo mount.txt drive_mount "$STICK" "$LABEL" ro </dev/null || refuse "no drive $LABEL on the stick"
+        D=$(val D mount.txt)
+        runs_saved
+        if [[ ${#MISSING[@]} -gt 0 ]]; then
+            say "the drive holds runs with no record here: ${MISSING[*]} (backshot1 --on $CONF save-run NAME, or bs1-d7 save-drive)"
+            exit $EX_UNSAVED
+        fi
+        mkdir -p -m 700 "$COPIES"
+        copy_drive core "$COPIES/core-$(date -u +%Y%m%d-%H%M%S)"
+        # The two newest core copies stay (and the original).
+        { ls -d "$COPIES"/core-*/ 2>/dev/null || true; } | sort | head -n -2 | while read -r old; do rm -rf "${old%/}"; done
+        rx drive_umount "$STICK" </dev/null >/dev/null || die "can't unmount the drive"
+        # From here the drive goes: a stop leaves the switch to finish.
+        mark_set p4 p4=drive switching=yes "kind=$(mark_get p4 kind)"
+    fi
+    rxo backup.txt to_backup "$STICK" "$LABEL" </dev/null || die "partition 4 isn't ready for bko-stick-backup (above)"
+    mark_set p4 p4=backup "row=$ROW"
+    say "partition 4 is BKOBACKUP, empty: next, bs1-d7 roundtrip $ROW --erase-serial $INTERNAL"
+    ;;
+
+roundtrip)
+    parse yes "erase hash" "$@"
+    need_serial "$INTERNAL" "g3's internal disk"
+    load_conf
+    row_facts
+    mark_has "installed-$ROW" || refuse "$ROW isn't installed: bs1-d7 install $ROW first"
+    [[ $(mark_get p4 p4) == backup && $(mark_get p4 row) == "$ROW" ]] || refuse "partition 4 isn't ready for $ROW's backup: bs1-d7 drive-to-backup first"
+    ! mark_has "rt-$ROW" || refuse "$ROW's round trip is done"
+    for f in mybig512-disk-passphrase stick-backup-password; do [[ -s $KEYS/$f ]] || refuse "no $KEYS/$f"; done
+    take_lock
+    begin_run "roundtrip-$ROW"
+    trap on_exit EXIT
+    trap 'exit 130' INT TERM HUP
+    put_keys() {
+        rx put_secret /run/sbk-pw <"$KEYS/stick-backup-password" >/dev/null || die "can't put the password on the stick"
+        local n
+        for n in "${KEYNAMES[@]}"; do rx put_secret "/run/sbk-keys/$n" <"$KEYS/mybig512-disk-passphrase" >/dev/null || die "can't put $n's key"; done
+        COPYFILE_DISABLE=1 tar -C "$here" -cf - bs1-manifest -C "$REPO/testvm" ostree_paths.py | rx put_tools >/dev/null || die "can't put bs1-manifest on the stick"
+    }
+    manifest_to() {
+        rxo "manifest-$1.txt" manifest "$INTERNAL" "$1" "${KEYNAMES[@]}" </dev/null || true
+        for k in open manifest close; do grep -qx "$k=0" "$RUN/manifest-$1.txt" || die "the $1 manifest: $k failed (above)"; done
+        rx fetch "/run/bs1-d7/$1.tsv" </dev/null >"$RUN/$1.tsv" && [[ -s $RUN/$1.tsv ]] || die "can't fetch $1.tsv"
+        rx fetch "/run/bs1-d7/$1.zfs" </dev/null >"$RUN/$1.zfs" || die "can't fetch $1.zfs"
+    }
+    snaps() { # TAG: bko_check's output kept; its snapshots and generation
+        rxo "bko-$1.txt" bko_check "$STICK" "${2:-}" "${3:-}" </dev/null || { say "bko-stick-backup's checks of partition 4 fail ($1, above)"; exit $EX_CHECK; }
+        [[ $(val CHECK "bko-$1.txt") == 0 && $(val STICK_ID "bko-$1.txt") == ok ]] || { say "the repository's check ($1) failed"; exit $EX_CHECK; }
+        val SNAPSHOTS "bko-$1.txt" | base64 -d >"$RUN/snapshots-$1.json"
+    }
+
+    locate
+    if [[ $WHERE == host ]]; then
+        mark_has lent && [[ $(mark_get lent stage) != scrubbed ]] && { say "the key is still lent: bs1-d7 restore-label"; exit $EX_LENT; }
+        bs1 to-stick --no-drive </dev/null || die "to-stick failed"
+        locate
+    fi
+    [[ $WHERE == rescue ]] || die "g3 isn't on the stick"
+    no_lent
+    put_keys
+    # B: the source, the writes-nothing baseline, the before manifest, the backup.
+    rxo hash-before.txt disk_hash "$INTERNAL" "$HASH" </dev/null || die "the disk's hashes"
+    manifest_to before
+    job backup-dry 3600 stick_backup dry "${KEYNAMES[@]}"
+    [[ $JOB_RC == 0 ]] || die "bko-stick-backup --dry-run: exit $JOB_RC"
+    job backup 14400 stick_backup real "${KEYNAMES[@]}"
+    cp "$RUN/backup.out" "$RUN/stick-backup.out"
+    grep -q 'RESULT: PASS' "$RUN/backup.out" && [[ $JOB_RC == 0 ]] || { say "bko-stick-backup: exit $JOB_RC, no RESULT: PASS"; exit $EX_CHECK; }
+    SNAP=$(sed -n 's/^snapshot: \([0-9a-f]\{8,\}\).*/\1/p' "$RUN/backup.out" | tail -n 1)
+    [[ -n $SNAP ]] || die "bko-stick-backup named no snapshot"
+    say "the backup: snapshot $SNAP"
+    rxo hash-after-backup.txt disk_hash "$INTERNAL" "$HASH" </dev/null || die "the disk's hashes"
+    if ! diff "$RUN/hash-before.txt" "$RUN/hash-after-backup.txt" >"$RUN/hash.diff"; then
+        cat "$RUN/hash.diff"
+        say "the backup wrote to the internal disk"
+        exit $EX_CHECK
+    fi
+    rxo closed.txt closed "$INTERNAL" </dev/null || { say "something of the disk is left open"; exit $EX_CHECK; }
+    # F6: both boot environments in the backup.
+    bes=$(awk -F'\t' '$2 == "canmount" { n = $1; sub(/.*\//, "", n); p = $1; sub(/\/[^\/]*$/, "", p); if (p ~ /\/ROOT$/) print $1 }' "$RUN/before.zfs" | sort -u)
+    if [[ $ROW == lib-void-zbm ]]; then
+        [[ $(wc -l <<<"$bes") -ge 2 ]] || { say "the source has fewer than two boot environments: $bes"; exit $EX_CHECK; }
+        snaps sysjson sysjson "$SNAP"
+        val SYSJSON bko-sysjson.txt | base64 -d >"$RUN/system.json"
+        for be in $bes; do grep -qF "\"$be\"" "$RUN/system.json" || { say "the backup's layout has no boot environment $be"; exit $EX_CHECK; }; done
+        say "the backup has every boot environment: $(tr '\n' ' ' <<<"$bes")"
+    fi
+    # C: the wipe, the restore.
+    rxo wipe.txt wipe "$INTERNAL" "$STICK" </dev/null || die "the wipe failed (above)"
+    rxo p4w-before.txt p4_written "$STICK" </dev/null || die "partition 4's counters"
+    job restore-dry 3600 stick_restore dry "$SNAP" "${KEYNAMES[0]}"
+    [[ $JOB_RC == 0 ]] || die "bko-stick-restore --dry-run: exit $JOB_RC"
+    job restore 14400 stick_restore real "$SNAP" "${KEYNAMES[0]}"
+    grep -q 'RESULT: PASS' "$RUN/restore.out" && [[ $JOB_RC == 0 ]] || { say "bko-stick-restore: exit $JOB_RC, no RESULT: PASS"; exit $EX_CHECK; }
+    if grep -qF -f "$KEYS/mybig512-disk-passphrase" "$RUN/restore.out" "$RUN/restore-dry.out" "$RUN/backup.out"; then
+        say "a passphrase is in the tools' output"
+        exit $EX_CHECK
+    fi
+    rxo p4w-after.txt p4_written "$STICK" </dev/null || die "partition 4's counters"
+    [[ $(val P4_WRITTEN p4w-before.txt) == "$(val P4_WRITTEN p4w-after.txt)" ]] || { say "the restore wrote to the stick's partition 4"; exit $EX_CHECK; }
+    # D: the first boot, on the lent key; BKOBACKUP proved untouched around it.
+    snaps before-lend
+    lend
+    bs1 reboot </dev/null || die "reboot failed"
+    BS1_WAIT_HOST=${BS1_WAIT_HOST:-900} bs1 wait-host </dev/null || die "the restored $ROW didn't come up (an unlock prompt?)"
+    locate
+    [[ $WHERE == host ]] || die "g3 isn't up on the restored system"
+    scrub_here || die "the key partition couldn't be zeroed (above): bs1-d7 restore-label"
+    host_checks
+    # E: the stick again: the key's entry gone, partition 4 as before, the after manifest.
+    bs1 to-stick --no-drive </dev/null || die "to-stick failed"
+    locate
+    [[ $WHERE == rescue ]] || die "g3 isn't on the stick"
+    drop_entry || die "the key partition's entry can't go (above): bs1-d7 restore-label"
+    put_keys
+    snaps after-lend
+    python3 -B - "$RUN/snapshots-before-lend.json" "$RUN/snapshots-after-lend.json" <<'PY' || { say "the snapshots changed while the key was lent"; exit $EX_CHECK; }
+import json, sys
+a, b = (json.load(open(p)) for p in sys.argv[1:3])
+sys.exit(0 if json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True) else 1)
+PY
+    [[ $(val GEN bko-before-lend.txt) == "$(val GEN bko-after-lend.txt)" ]] || { say "partition 4's btrfs generation moved while the key was lent"; exit $EX_CHECK; }
+    job backup-check 3600 stick_backup dry "${KEYNAMES[@]}"
+    [[ $JOB_RC == 0 ]] || { say "bko-stick-backup --dry-run refuses partition 4 now (exit $JOB_RC)"; exit $EX_CHECK; }
+    say "BKOBACKUP untouched: snapshots, check and generation as before; bko-stick-backup accepts it"
+    manifest_to after
+    if ! python3 -B "$here/bs1-manifest" --compare "$RUN/before.tsv" "$RUN/after.tsv" >"$RUN/compare.txt" 2>&1; then
+        tail -n 30 "$RUN/compare.txt"
+        gzip -k "$RUN/before.tsv" "$RUN/after.tsv"
+        say "bs1-manifest --compare: unexpected differences"
+        exit $EX_CHECK
+    fi
+    rm -f "$RUN/before.tsv" "$RUN/after.tsv"
+    if ! diff "$RUN/before.zfs" "$RUN/after.zfs" >"$RUN/zfs.diff"; then
+        cat "$RUN/zfs.diff"
+        say "the boot environments' properties aren't the source's"
+        exit $EX_CHECK
+    fi
+    mark_set "rt-$ROW" "snapshot=$SNAP" result=PASS "run=$RUN"
+    say "D7 $ROW: PASS ($RUN).  g3 is on the stick: next, bs1-d7 drive-make --erase-serial $STICK$([[ $ROW != "${ROWS_ORDER[-1]}" ]] || echo ' --full')"
+    ;;
+
+status)
+    [[ $# -eq 0 ]] || usage_err "usage: bs1-d7 status"
+    [[ ! -e $CONF ]] || load_conf
+    echo "BASE=$BASE"
+    for m in conf saved flashed p4 lent; do
+        if mark_has "$m"; then echo "$m: $(grep -v '^$' "$ST/$m" | tr '\n' ' ')"; else echo "$m: -"; fi
+    done
+    for r in "${ROWS_ORDER[@]}"; do
+        echo "$r: installed=$(mark_has "installed-$r" && echo yes || echo no) roundtrip=$(rt=$(mark_get "rt-$r" result); echo "${rt:--}")"
+    done
+    [[ ! -e $COPIES/original/OK ]] || echo "original copy: $COPIES/original"
+    c=$(latest_core)
+    [[ -z $c ]] || echo "newest core copy: $c"
+    if mark_has lent; then echo "THE KEY IS LENT ($(mark_get lent stage)): bs1-d7 restore-label"; exit $EX_LENT; fi
+    ;;
+
+restore-label)
+    [[ $# -eq 0 ]] || usage_err "usage: bs1-d7 restore-label"
+    load_conf
+    take_lock
+    begin_run restore-label
+    locate
+    case $WHERE in
+    none) say "g3 doesn't answer: at g3, the power button, Esc at \"leaving the stick\"; then this again"; exit $EX_LENT ;;
+    host)
+        if ! mark_has lent; then
+            rxo keystate.txt key_state "$STICK" "$KEY_NAME" </dev/null || die "can't read the stick's table"
+            [[ -n $(val KEY_START keystate.txt) ]] || { say "no key partition on the stick: nothing lent"; exit 0; }
+            mark_set lent stage=lent "start=$(val KEY_START keystate.txt)" "sectors=$(val KEY_SECTORS keystate.txt)" word=restore-label row=
+        fi
+        [[ $(mark_get lent stage) == scrubbed ]] || scrub_here || exit $EX_LENT
+        say "the key is zeroed; its empty GPT entry goes at the next step on the stick (or this again from the stick)"
+        ;;
+    rescue)
+        if ! mark_has lent; then
+            rxo keystate.txt key_state "$STICK" "$KEY_NAME" </dev/null || die "can't read the stick's table"
+            [[ -n $(val KEY_START keystate.txt) ]] || { say "no key partition on the stick: nothing lent"; exit 0; }
+            mark_set lent stage=lent "start=$(val KEY_START keystate.txt)" "sectors=$(val KEY_SECTORS keystate.txt)" word=restore-label row=
+        fi
+        [[ $(mark_get lent stage) == scrubbed ]] || scrub_here || exit $EX_LENT
+        drop_entry || exit $EX_LENT
+        if [[ $(mark_get p4 p4) == backup ]]; then
+            [[ -s $KEYS/stick-backup-password ]] && rx put_secret /run/sbk-pw <"$KEYS/stick-backup-password" >/dev/null &&
+                rxo bko.txt bko_check "$STICK" </dev/null || { say "bko-stick-backup's checks of partition 4 fail (above)"; exit $EX_CHECK; }
+            say "partition 4 passes bko-stick-backup's checks (repository check $(val CHECK bko.txt))"
+        fi
+        ;;
+    esac
+    ;;
+
+*) usage_err "no word \"$WORD\" (bs1-d7 --help)" ;;
+esac

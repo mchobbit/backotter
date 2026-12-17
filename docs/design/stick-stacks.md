@@ -1586,8 +1586,10 @@ and test_bs2_slim lacked deepin25 (main fails it too, 536d3aa3).
 
 ### D7 driver (2026-12-17)
 
-Design only, for now: one choice of the user's comes first (**Q-D7**,
-below), and the driver is written once it is made.
+**As built** (2026-12-17): `testvm/realworld/backshot1/bs1-d7`, with the
+user's choices: one stick (Q-D7 (b)) and "the harness lends the key".
+Written and unit-tested offline only; not yet run on g3.  The design's
+findings first, as they were, then what was built.
 
 **The round trip on g3**, Q40's (stick-backup-qemu.py `stack_run`,
 `rt_restore`) on the hardware, per install: (A) the install, a BackShot1
@@ -1606,16 +1608,18 @@ What was found:
   row between lanes (`check_records` parks it, "the record is under
   ..."); README.md's "A backup from another testbed" is the way: the
   record copied under g3's serial (`cp -Rp`), `put-run`, the steps one by
-  one.  All three come up as `thinkpad` (taken before 2026-12-13), and
-  g3.conf's `FORMER_NAMES` is `choubox`: the driver's conf adds
-  `thinkpad` (backshot1's `HOSTS`; `find_host` takes the one with g3's
-  disk serial, so the A100 or X13 up as `thinkpad` would be passed over).
+  one.  All three come up as `thinkpad` (taken before 2026-12-13).  The
+  design added `thinkpad` to the conf's `FORMER_NAMES`; as built it does
+  not ("No A100" below): g3's restored systems are found by g3's MACs.
 - **Unlock.**  All three are `unlock: mybig512-label`, `attended: false`:
   each boot opens the volumes with `/backshot1/keys/disk-passphrase` from a
   file system labelled `mybig512` (families D, S and Z).  A drive labelled
   so, holding mybig512's key (`~/.ssh/backshot1/mybig512-disk-passphrase`),
   must be plugged in at every boot of them, the D7 restore's first boot
   too; else a person types that passphrase at g3 (ZBM's prompt on void).
+  As built: the harness lends it on a partition of its own (below), as
+  the label alone isn't enough: each record's `/etc/backshot1/luks-unlock`
+  also says `fstype=xfs`.
 - **The image.**  `backotter-live-linux-dev.20261217.2dd7d12-amd64.img`
   (1,284,833,280 bytes; cinqcent, both places).  `test/` holds `make-img.sh
   --test`'s, whose default is the serial-console entry (QEMU's); a testbed
@@ -1636,6 +1640,153 @@ What was found:
   and `drive-info` (LANE_SH) take a drive only on the testbed's own stick.
   So the reflashed stick holds the D7 backups or BackShot1's drive, not
   both.
+
+**Q-D7** was where BackShot1's drive goes while partition 4 is
+bko-stick-backup's: (a) a second stick, (b) partition 4 taking turns, (c)
+bko-stick-backup changed.  The user (2026-12-17): **(b), one stick**, and
+the first boots unlocked by a key the harness lends, nobody typing.
+
+**What the unlock looks for** (read 2026-12-17 from each row's backup,
+read-only: `restic-bko --no-lock --no-cache dump` of
+`/mnt/bs1-src/etc/backshot1/luks-unlock` in the mybig512 copies on
+Bigfoot).  All three: `label=mybig512`, `path=/backshot1/keys/disk-passphrase`,
+`fstype=xfs`, `wait=30`.  lib-debian13 (family D, initramfs-tools
+keyscript) and lib-void-zbm (family Z, ZFSBootMenu's hook) mount it with
+`mount -t xfs`; lib-fedora45 (family S) names it in crypttab as
+`/backshot1/keys/disk-passphrase:LABEL=mybig512`, and systemd's keydev
+mount probes the type (dracut adds `xfs` and `ext4`).  So relabelling
+BKOBACKUP's btrfs `mybig512` would unlock Fedora only, and so would
+BackShot1's own `drive-label mybig512` on an ext4 drive (bs1-all's
+mybig512-label rows assume that one; no such row has run on hardware yet:
+**the D and Z rows of bs1-all can't unlock from an ext4 drive**, a flaw
+of bs1-all's to fix there, not here).
+
+**The lent key, as built: a partition of its own, never BKOBACKUP.**
+The stick's last 512 MiB (`KEY_MIB`) are kept out of partition 4 whatever
+it holds (the drive or BKOBACKUP both end at `KEY_START`, a MiB boundary
+512 MiB or a little more before the GPT's last sector).  Right before a
+restored system's first boot (install's and roundtrip's), from the booted
+stick: GPT entry 5, named `bs1-d7-key`, over that tail; XFS (`mkfs.xfs -c
+options=lts_5.10.conf`, features every kernel since 5.10 mounts, ZBM's
+too) labelled `mybig512`; mybig512's passphrase at
+`/backshot1/keys/disk-passphrase`, sent on ssh's stdin, its sha256
+checked.  Right after the first boot (or its failure, by the EXIT trap on
+every path) the whole partition is zeroed, from the restored system or the
+stick; at the next step on the stick its GPT entry is deleted.  `bs1-d7
+restore-label` does the same by hand.  BKOBACKUP is never written,
+relabelled or mounted read-write by this; bko-stick-backup refuses any
+partition after 4, and the entry is never there when it runs.  The proof,
+each round trip (exit 6 if any fails): `rustic-bko snapshots --json` and
+`check` (read-only, `--no-cache`) of partition 4's repository, its
+`/backotter-backup.json` stick ID, and its btrfs generation, before the
+lend and after the entry is gone, equal; then `bko-stick-backup
+--dry-run` accepts partition 4.
+
+GPT edits are `sfdisk` scripts of the whole table (no `last-lba` line,
+`--no-reread --no-tell-kernel --wipe never`), sector 0 (the image's hybrid
+MBR) saved before and written back after, `sfdisk -V`, partitions 1-3
+compared before and after, `partx` for the one partition changed.  Every
+remote action runs from one library (`RLIB`, sent base64 in the ssh
+command, arguments plain words only) whose first act is `g3_here`: the
+machine must have disk `TTSMA259LX00914`, else exit 96 and nothing runs.
+
+**No A100** (the user, 2026-12-17: "Don't use A100, please.").  bs1-d7
+takes no conf but its own copy of g3.conf (`SOURCE_HOST=g3`, g3's serials)
+and refuses one that names the A100's disk (`S7XMNF0Y787118`) or its
+names (`a100`, `thinkpad`) in `FORMER_NAMES`; every backshot1 call is
+`--on` that conf, re-checked each time, with `BS1_HOST` and `BS1_STATE`
+unset; an address `backshot1 where` gives under the A100's names is
+refused.  So `thinkpad.local` (the A100's former name, and the library
+rows' hostname) is never asked: a restored row on g3 is found by
+backshot1's host sweep, by g3's MACs, and every step checks g3's disk
+serial before it acts.  The two shared USB Ethernet adapters are in every
+conf's MAC list (backshot1's `USB_MACS`), so the sweep could ask an A100
+holding one (has_disk, read-only, then passed over): keep both adapters
+off the A100, or the A100 off, during D7.  The library records of
+lib-fedora45 and lib-void-zbm live on Bigfoot under the A100's serial;
+`install` only reads them and copies them under g3's (`cp -Rp`): files on
+Bigfoot, not the A100.
+
+**The words** (on Bigfoot, as m; `bs1-d7` with no word prints them).
+Every word that erases wants the exact serial (`--erase-serial`), checks
+the previous step's marker (`~/backotter-work/bs1-d7/state`), takes g3's
+BackShot1 lock and logs to `~/backotter-work/bs1-d7/runs/STAMP-WORD/d7.log`.
+Exit codes: 0 done; 1 a step failed; 2 usage; 3 refused, nothing changed;
+4 the lent key couldn't be taken back (`bs1-d7 restore-label`); 5 the drive
+holds a run not saved on Bigfoot; 6 a D7 check failed.
+
+- `conf`: `~/backotter-work/bs1-d7/g3-d7.conf`, g3.conf as it is.
+- `save-drive` (g3 up, either system): each run on the drive that Bigfoot
+  lacks, `save-run`; then the whole drive (38 GB on 2026-12-16) as a tar
+  in `~/backotter-work/bs1-d7/drive/original`, with every file's sha256 and
+  metadata made on g3 and checked against the tar on Bigfoot (`OK` when
+  they match).  Writes nothing on g3.
+- `flash --erase-serial FC012A3B5455B` (g3 on its installed system): the
+  image from cinqcent, its sha256 checked; BackShot1's keys added to a
+  copy (`add-ssh-key.sh --host-key`: needs mtools on Bigfoot); on g3 the
+  stick unmounted, wiped, the image written and read back, zeros to 4 GiB
+  + 64 MiB, the backup GPT moved to the stick's end; the tables before
+  and after in `~/backotter-work/bs1-d7/sticks-STAMP`.
+- `drive-make --erase-serial FC012A3B5455B [--full]`: partition 4 (none,
+  or a round trip's BKOBACKUP once that round trip passed) made the drive
+  `bs1-g3` again, ext4, from the first MiB after partition 3 to
+  `KEY_START`; the drive's contents put back and checked against the copy:
+  by default its core (backshot1/'s files, `bin`, `keys`, `runs`: from
+  the newest core copy, else the original without the installer caches),
+  `--full` everything (the original, then the newest core over it).
+- `install ROW --erase-serial TTSMA259LX00914`, rows in the order
+  lib-debian13, lib-fedora45, lib-void-zbm: the record copied under g3's
+  serial, `put-run --if-missing`, `to-stick`, `plan`, `phase2`, the key
+  lent, `reboot`, `wait-host`, the key zeroed, `unlock` (must say
+  `UNLOCK=drive`), `hold on`, `verify`, `xcheck RUN --half A` with the
+  row's `extra_checks`.
+- `drive-to-backup --erase-serial FC012A3B5455B` (on the stick): refuses
+  (5) while the drive holds a run Bigfoot hasn't; a core copy of the
+  drive (the two newest kept); then partition 4 renamed `BKOBACKUP`, its
+  file system wiped and its first 65 MiB zeroed: bko-stick-backup's
+  "stopped first run" case, which it finishes (`mkfs.btrfs`) in place.
+- `roundtrip ROW --erase-serial TTSMA259LX00914 [--hash headers|full]`:
+  as step 2 of the design below, with the key lent for the first boot and
+  BKOBACKUP's proof around it; the D7 backup stays on partition 4 until
+  the next `drive-make`.  Ends on the stick.
+- `status` (exit 4 while a key is lent), `restore-label`.
+
+**The command sequence** (from `~/git/backotter-stick` on Bigfoot; g3 up
+on its Debian 14; `B=testvm/realworld/backshot1/bs1-d7`):
+
+    sudo apt-get install -y mtools        # once, for add-ssh-key.sh
+    $B conf
+    $B save-drive
+    $B flash --erase-serial FC012A3B5455B
+    $B drive-make --erase-serial FC012A3B5455B
+    # if the drive's bin lacks the new tools:
+    #   testvm/realworld/backshot1/backshot1 --on ~/backotter-work/bs1-d7/g3-d7.conf stage TOOLS_DIR
+    for ROW in lib-debian13 lib-fedora45 lib-void-zbm; do
+        $B install $ROW --erase-serial TTSMA259LX00914 &&
+        $B drive-to-backup --erase-serial FC012A3B5455B &&
+        $B roundtrip $ROW --erase-serial TTSMA259LX00914 || break
+        [ $ROW = lib-void-zbm ] && FULL=--full || FULL=
+        $B drive-make --erase-serial FC012A3B5455B $FULL || break
+    done
+    $B status
+
+**After D7.**  Partition 4 is the drive `bs1-g3` again with everything it
+held (`--full`), the key's partition gone (the stick's last 512 MiB stay
+unpartitioned; the next reflash takes them), g3 on its stick.  g3 is then
+a normal BackShot1 testbed (g3.conf, unchanged): its internal disk holds
+the restored lib-void-zbm, which boots only with mybig512's passphrase
+(typed at ZBM), so the next BackShot1 run there wipes it as usual.
+`~/backotter-work/bs1-d7` (the markers, the drive copies with BackShot1's
+keys, the step logs) is kept until the user removes it (janitor-rules.tsv:
+infra; the image cache goes after 14 days).
+
+**Time.**  Once: save-drive ~20 min (38 GB), flash ~5 min, drive-make
+~2 min (core; `--full` ~30 min).  Per row: install ~30 min, drive-to-backup
+~2 min, roundtrip ~70-90 min (`--hash headers`), drive-make ~2 min.
+About 6 h for the three, unattended unless a first boot hangs.
+
+**The design, for reference** (its step 0 and the second stick are
+superseded by the words above):
 
 **Q-D7, for the user: where is BackShot1's drive during the D7 runs?**
 
@@ -1757,6 +1908,21 @@ unattended with (a).
 - `thinkpad` on the network twice (avahi's `thinkpad-2.local`): `find_host`
   goes by the disk's serial.
 
+**Left unsafe or untested** (as built):
+
+- None of it has run on g3: the GPT rewrite of the image's hybrid-MBR
+  stick (sector 0 put back, partitions 1-3 compared, both checked in the
+  tests on a file), `partx` on a stick whose partitions are mounted, and
+  the GRUB/firmware behaviour with a fifth GPT entry, are first met there.
+- XFS with lts_5.10 features in the three rows' initramfs and ZBM: the
+  rows' own mybig512 drive was XFS too (that is why the records say
+  `fstype=xfs`), so this is the format they were made with.
+- A desktop that automounts BKOBACKUP at the restored first boot would
+  move its btrfs generation: the proof then fails (exit 6) although the
+  backup is intact; the snapshot list and check tell.
+- The host sweep's shared USB adapters ("No A100", above).
+- bs1-all's mybig512-label rows of families D and Z (above).
+
 ### Still owed
 
 - The linux image from 3f9d9346 or later (now better from 0c2da53c or
@@ -1772,9 +1938,10 @@ unattended with (a).
   tools copied into BACKOTTER.  Reflashing erases the stick's bs1-g3
   drive (sdb4): `save-run` what it holds first.  g3 on 2026-12-17 held
   BackShot1's Debian 14 install (LUKS, XFS root, btrfs /home, ZFS tank).
-  The driver's design: "D7 driver (2026-12-17)" above; it waits on
-  Q-D7 there (where BackShot1's drive goes, as the reflashed stick's
-  partition 4 is bko-stick-backup's).
+  The driver: "D7 driver (2026-12-17)" above, built 2026-12-17
+  (`testvm/realworld/backshot1/bs1-d7`, one stick, the key lent on a
+  partition of its own, no A100); its command sequence is there.  Not
+  run yet: the user starts it.
 - arch-gptauto publish: for the Mac (see above).
 - HoltTest2 of the 12 Linux ZFS corpus guests (and every HoltTest cell:
   bko-holt and judge.py changed, so all are re-keyed); the next image

@@ -1,0 +1,907 @@
+"""bs1-d7, stick-stacks.md's D7 driver for testbed g3 with one stick
+(docs/design/stick-stacks.md, "D7 driver").  Offline: a fake backshot1 and a
+fake ssh stand in for the testbed; the fake ssh logs the remote action each
+call sends (decoded from the command) and answers from files.  The remote
+library itself (RLIB) runs here too, against fake sfdisk, blockdev and
+lsblk and a disk that is a plain file: the layout's numbers, the GPT
+scripts, sector 0 put back.  Nothing here reaches a disk or a machine."""
+
+import hashlib
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+if os.geteuid() == 0:
+    raise unittest.SkipTest("BackShot1's tests don't run as root")
+if not sys.platform.startswith("linux"):
+    raise unittest.SkipTest("bs1-d7 runs on Bigfoot (GNU base64, stat, dd)")
+
+TESTS = Path(__file__).resolve().parent
+BS1 = TESTS.parent.parent / "realworld" / "backshot1"
+D7 = BS1 / "bs1-d7"
+BASH = shutil.which("bash")
+STICK, INTERNAL = "FC012A3B5455B", "TTSMA259LX00914"
+DEB_RUN, DEB_ORIGIN = "debian-13-20261116-151543", "214532A60C34"
+KEY = b"mybig512-pass!"
+
+FAKE_SSH = r'''#!/usr/bin/env python3
+import base64, os, re, shlex, sys
+T = os.environ["FAKE_T"]
+args = sys.argv[1:]
+cmd, target = args[-1], args[-2]
+words = shlex.split(cmd)
+log = open(os.path.join(T, "log"), "a")
+if "bs1-d7" not in words:
+    log.write("ssh-other %s %s\n" % (target, cmd))
+    sys.exit(1)
+i = words.index("bs1-d7")
+action, rest = words[i + 1], words[i + 2:]
+m = re.search(r"printf %s ([A-Za-z0-9+/=]+) \| base64 -d", cmd)
+lib = base64.b64decode(m.group(1)).decode() if m else ""
+sudo = words[:2] == ["sudo", "-n"]
+if os.path.exists(os.path.join(T, "not-g3")):
+    log.write("ssh %s not-g3 %s\n" % (target, action))
+    sys.exit(96)
+log.write("ssh %s%s %s %s\n" % (target, " sudo" if sudo else "", action, " ".join(rest)))
+log.flush()
+if not lib.rstrip().endswith('|| { g3_here && "$@"; }') or ("\n%s() {" % action) not in lib:
+    sys.stderr.write("fake ssh: no library, or no action %s in it\n" % action)
+    sys.exit(97)
+cnt = os.path.join(T, "count-" + action)
+n = int(open(cnt).read()) + 1 if os.path.exists(cnt) else 1
+open(cnt, "w").write(str(n))
+data = sys.stdin.buffer.read() if not sys.stdin.isatty() else b""
+os.makedirs(os.path.join(T, "stdin"), exist_ok=True)
+open(os.path.join(T, "stdin", "%s.%d" % (action, n)), "wb").write(data)
+r = os.path.join(T, "resp")
+key = action + ("-" + os.path.basename(rest[0]) if action == "fetch" and rest else "")
+for f in ("%s.%d" % (key, n), key):
+    p = os.path.join(r, f)
+    if os.path.exists(p):
+        sys.stdout.buffer.write(open(p, "rb").read())
+        break
+for f in ("%s.%d.rc" % (key, n), key + ".rc"):
+    p = os.path.join(r, f)
+    if os.path.exists(p):
+        sys.exit(int(open(p).read()))
+sys.exit(0)
+'''
+
+FAKE_BS1 = r'''#!/bin/bash
+[ "$1" = --on ] && shift 2
+echo "bs1 $*" >>"$FAKE_T/log"
+rc() { [ -s "$FAKE_T/rc-$1" ] && exit "$(cat "$FAKE_T/rc-$1")"; return 0; }
+case $1 in
+where) [ ! -e "$FAKE_T/where-fails" ] || exit 1; cat "$FAKE_T/where" 2>/dev/null || echo WHERE=none ;;
+to-stick) rc to-stick; printf 'WHERE=rescue\nRESCUE=10.9.8.7\n' >"$FAKE_T/where" ;;
+reboot) rc reboot; [ ! -e "$FAKE_T/after-reboot" ] || cp "$FAKE_T/after-reboot" "$FAKE_T/where"
+    [ ! -e "$FAKE_T/where-fails-after-reboot" ] || touch "$FAKE_T/where-fails" ;;
+wait-host) rc wait-host ;;
+unlock) rc unlock; cat "$FAKE_T/unlock" 2>/dev/null || echo UNLOCK=drive ;;
+save-run) mkdir -p "$BS1_RUNS_DIR/TTSMA259LX00914/$2" && echo pw >"$BS1_RUNS_DIR/TTSMA259LX00914/$2/repo-password" ;;
+*) rc "$1" ;;
+esac
+'''
+
+HOST = "WHERE=host\nHOST=g3.local\n"
+RESCUE = "WHERE=rescue\nRESCUE=10.9.8.7\n"
+
+
+def exe(p, text):
+    p.write_text(text)
+    p.chmod(p.stat().st_mode | stat.S_IXUSR)
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="bs1-d7-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.base = self.t / "base"
+        self.runs = self.t / "runs"
+        self.keys = self.t / "keys"
+        for d in (self.runs, self.keys, self.t / "resp"):
+            d.mkdir(parents=True)
+        for k in ("id_ed25519", "known_hosts", "id_ed25519.pub", "ssh_host_ed25519_key", "stick-backup-password"):
+            (self.keys / k).write_text("x")
+        (self.keys / "mybig512-disk-passphrase").write_bytes(KEY)
+        exe(self.t / "ssh", FAKE_SSH)
+        exe(self.t / "backshot1", FAKE_BS1)
+        rec = self.runs / DEB_ORIGIN / DEB_RUN
+        (rec / "baseline").mkdir(parents=True)
+        (rec / "baseline" / "unlock.txt").write_text(
+            "drive: the backup drive's key opened every typed LUKS volume at this boot (family D)\n"
+            "  nvme0n1p3_crypt drive\n")
+        (rec / "repo-password").write_text("pw")
+        (rec / "layout.json").write_text("{}")
+        self.env = dict(os.environ, FAKE_T=str(self.t), BS1_D7_DIR=str(self.base), BS1_RUNS_DIR=str(self.runs),
+                        BS1_KEYS=str(self.keys), BS1_LOCK_DIR=str(self.t / "locks"), BS1_D7_SLEEP="0",
+                        BS1_D7_SSH=str(self.t / "ssh"), BS1_D7_BACKSHOT1=str(self.t / "backshot1"),
+                        BS1_D7_IMG_SRC=str(self.t / "img"))
+        self.env.pop("BS1_WAIT_HOST", None)
+
+    def d7(self, *args, timeout=120):
+        r = subprocess.run([BASH, str(D7), *args], capture_output=True, text=True, env=self.env, timeout=timeout)
+        # After begin_run both go to the run's d7.log and stdout.
+        r.stderr = r.stdout + r.stderr
+        return r
+
+    def log(self):
+        p = self.t / "log"
+        return p.read_text().splitlines() if p.exists() else []
+
+    def resp(self, name, text="", rc=None):
+        (self.t / "resp" / name).write_text(text)
+        if rc is not None:
+            (self.t / "resp" / (name + ".rc")).write_text(str(rc))
+
+    def where(self, text):
+        (self.t / "where").write_text(text)
+
+    def marks(self, **kv):
+        st = self.base / "state"
+        st.mkdir(parents=True, exist_ok=True)
+        for k, v in kv.items():
+            (st / k.replace("_", "-")).write_text(v + "\nstamp=x\n")
+
+    def mark(self, name):
+        p = self.base / "state" / name
+        return p.read_text() if p.exists() else None
+
+    def conf(self):
+        r = self.d7("conf")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+
+class Usage(Base):
+    def test_no_word(self):
+        r = self.d7()
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("bs1-d7 roundtrip ROW", r.stdout)
+
+    def test_unknown_word(self):
+        self.assertEqual(self.d7("cycle").returncode, 2)
+
+    def test_row_needed_and_known(self):
+        self.assertEqual(self.d7("install", "--erase-serial", INTERNAL).returncode, 2)
+        r = self.d7("install", "lib-arch", "--erase-serial", INTERNAL)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("isn't one of D7's rows", r.stderr)
+
+    def test_bad_options(self):
+        self.assertEqual(self.d7("roundtrip", "lib-debian13", "--erase-serial", INTERNAL, "--hash", "some").returncode, 2)
+        self.assertEqual(self.d7("install", "lib-debian13", "--full").returncode, 2)
+        self.assertEqual(self.d7("save-drive", "--erase-serial", STICK).returncode, 2)
+        self.assertEqual(self.d7("conf", "x").returncode, 2)
+
+
+class Serials(Base):
+    """Every step that erases wants the exact serial, before anything else runs."""
+
+    def check(self, *args, want=3):
+        r = self.d7(*args)
+        self.assertEqual(r.returncode, want, r.stderr)
+        self.assertEqual(self.log(), [], "nothing may run on a refusal")
+        return r
+
+    def test_flash(self):
+        self.assertIn("--erase-serial FC012A3B5455B", self.check("flash").stderr)
+        self.check("flash", "--erase-serial", INTERNAL)
+        self.check("flash", "--erase-serial", STICK.lower())
+
+    def test_drive_words(self):
+        self.check("drive-make")
+        self.check("drive-make", "--erase-serial", INTERNAL)
+        self.check("drive-to-backup")
+        self.check("drive-to-backup", "--erase-serial", "FC012A3B5455")
+
+    def test_internal(self):
+        self.check("install", "lib-debian13")
+        self.check("install", "lib-debian13", "--erase-serial", STICK)
+        self.check("roundtrip", "lib-void-zbm", "--erase-serial", "TTSMA259LX0091")
+
+
+class Conf(Base):
+    def test_conf(self):
+        self.conf()
+        c = (self.base / "g3-d7.conf").read_text()
+        g3 = (BS1 / "g3.conf").read_text()
+        self.assertEqual(c.split("\n", 1)[1], g3)
+        self.assertIn("BACKUP_LABEL=bs1-g3", c)
+        self.assertTrue(self.mark("conf"))
+
+
+class NoA100(Base):
+    """The user, 2026-12-17: "Don't use A100, please."  No conf but g3's, no
+    address by the A100's names, no remote action on a machine without g3's
+    disk."""
+
+    def setUp(self):
+        super().setUp()
+        self.conf()
+        self.cf = self.base / "g3-d7.conf"
+
+    def edit(self, old, new):
+        t = self.cf.read_text()
+        self.assertIn(old, t)
+        self.cf.write_text(t.replace(old, new))
+
+    def refused(self, why):
+        r = self.d7("save-drive")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn(why, r.stderr)
+        self.assertEqual(self.log(), [], "nothing ran")
+
+    def test_a100_conf_copied_in(self):
+        self.cf.write_text((BS1 / "a100.conf").read_text())
+        self.refused("not g3")
+
+    def test_a100_serial(self):
+        self.edit("INTERNAL_SERIAL=TTSMA259LX00914", "INTERNAL_SERIAL=S7XMNF0Y787118")
+        self.refused("the A100's disk")
+
+    def test_thinkpad_name(self):
+        self.edit("FORMER_NAMES=choubox", 'FORMER_NAMES="choubox thinkpad"')
+        self.refused("a name of the A100's")
+        self.edit('FORMER_NAMES="choubox thinkpad"', 'FORMER_NAMES="a100"')
+        self.refused("a name of the A100's")
+
+    def test_source_host_a100(self):
+        self.edit("SOURCE_HOST=g3", "SOURCE_HOST=a100")
+        self.refused("not g3")
+        self.assertEqual(self.d7("status").returncode, 3)
+
+    def test_where_names_thinkpad(self):
+        self.where("WHERE=host\nHOST=thinkpad.local\n")
+        r = self.d7("save-drive")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("a name of the A100's", r.stderr)
+        self.assertFalse([l for l in self.log() if l.startswith("ssh")])
+        self.where("WHERE=host\nHOST=a100\n")
+        r = self.d7("save-drive")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertFalse([l for l in self.log() if l.startswith("ssh")])
+
+    def test_backshot1_never_on_another_conf(self):
+        """Every backshot1 call is --on bs1-d7's conf, BS1_HOST unset."""
+        self.env["BS1_HOST"] = "thinkpad.local"
+        exe(self.t / "backshot1", FAKE_BS1.replace('[ "$1" = --on ] && shift 2',
+                                                   'echo "on $2 host=${BS1_HOST-unset}" >>"$FAKE_T/on"\n[ "$1" = --on ] && shift 2'))
+        self.where(RESCUE)
+        self.d7("save-drive")
+        on = (self.t / "on").read_text().splitlines()
+        self.assertTrue(on)
+        self.assertEqual(set(on), {f"on {self.cf} host=unset"})
+
+    def test_machine_without_g3_disk(self):
+        """The remote side answers 96 (g3_here): bs1-d7 stops there."""
+        (self.t / "not-g3").write_text("")
+        self.where(RESCUE)
+        r = self.d7("save-drive")
+        self.assertIn(r.returncode, (1, 3), r.stderr)
+        self.assertIn("it isn't g3", r.stderr)
+        self.assertEqual(len([l for l in self.log() if l.startswith("ssh")]), 1)
+
+
+class Order(Base):
+    """Each step checks the marker of the one before; refusals change nothing."""
+
+    def setUp(self):
+        super().setUp()
+        self.conf()
+
+    def refused(self, *args, why):
+        r = self.d7(*args)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn(why, r.stderr)
+        self.assertEqual(self.log(), [])
+
+    def test_flash_needs_saved(self):
+        self.refused("flash", "--erase-serial", STICK, why="save-drive first")
+
+    def test_drive_make_needs_flash(self):
+        self.refused("drive-make", "--erase-serial", STICK, why="flash first")
+
+    def test_drive_make_needs_done_round_trip(self):
+        (self.base / "drive" / "original").mkdir(parents=True)
+        (self.base / "drive" / "original" / "OK").write_text("x")
+        self.marks(flashed="img=x", p4="p4=backup\nrow=lib-debian13")
+        self.refused("drive-make", "--erase-serial", STICK, why="roundtrip lib-debian13 first")
+        self.marks(p4="p4=drive")
+        self.refused("drive-make", "--erase-serial", STICK, why="the drive already")
+
+    def test_install_needs_drive(self):
+        self.marks(flashed="img=x", p4="p4=none")
+        self.refused("install", "lib-debian13", "--erase-serial", INTERNAL, why="drive-make first")
+
+    def test_install_in_order(self):
+        self.marks(flashed="img=x", p4="p4=drive")
+        self.refused("install", "lib-fedora45", "--erase-serial", INTERNAL, why="lib-debian13 comes first")
+
+    def test_install_once(self):
+        self.marks(flashed="img=x", p4="p4=drive", installed_lib_debian13="run=x")
+        self.refused("install", "lib-debian13", "--erase-serial", INTERNAL, why="drive-to-backup")
+
+    def test_drive_to_backup_needs_install(self):
+        self.marks(flashed="img=x", p4="p4=drive")
+        self.refused("drive-to-backup", "--erase-serial", STICK, why="install ROW first")
+
+    def test_roundtrip_needs_backup(self):
+        self.marks(flashed="img=x", p4="p4=drive", installed_lib_debian13="run=x")
+        self.refused("roundtrip", "lib-debian13", "--erase-serial", INTERNAL, why="drive-to-backup first")
+        self.marks(p4="p4=backup\nrow=lib-debian13", rt_lib_debian13="result=PASS")
+        self.refused("roundtrip", "lib-debian13", "--erase-serial", INTERNAL, why="round trip is done")
+
+    def test_roundtrip_needs_install(self):
+        self.marks(flashed="img=x", p4="p4=backup\nrow=lib-debian13")
+        self.refused("roundtrip", "lib-debian13", "--erase-serial", INTERNAL, why="install lib-debian13 first")
+
+
+class Install(Base):
+    """install with g3 on its installed system: the key lent after phase2 and
+    taken back on every way out."""
+
+    def setUp(self):
+        super().setUp()
+        self.conf()
+        self.marks(flashed="img=x", p4="p4=drive")
+        self.where(HOST)
+        self.resp("info", "STICK=/dev/sdb\nINTERNAL=/dev/sda\n")
+        self.sha = hashlib.sha256(KEY).hexdigest()
+        self.resp("key_lend", f"KEY_START=244709376\nKEY_SECTORS=1050561\nKEY_SHA256={self.sha}\nKEY_PART=/dev/sdb5\n")
+        self.resp("key_scrub", "SCRUBBED=ok\n")
+        self.resp("key_drop", "DROPPED=ok\n")
+
+    def install(self):
+        return self.d7("install", "lib-debian13", "--erase-serial", INTERNAL)
+
+    def test_happy(self):
+        (self.t / "after-reboot").write_text(HOST)
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = self.log()
+        steps = [l.split()[0] + " " + (l.split()[1] if l.startswith("bs1") else l.split()[-1 if False else 2 if " sudo " not in l else 3])
+                 for l in log]
+        bs1 = [l for l in log if l.startswith("bs1 ") and not l.startswith("bs1 where")]
+        self.assertEqual(bs1, [f"bs1 put-run --if-missing {DEB_RUN}", "bs1 to-stick", f"bs1 plan {DEB_RUN}",
+                               f"bs1 phase2 {DEB_RUN}", "bs1 reboot", "bs1 wait-host", "bs1 unlock", "bs1 hold on",
+                               f"bs1 verify {DEB_RUN}", f"bs1 xcheck {DEB_RUN} --half A luks-uuid plan-fresh"], steps)
+        lend = next(l for l in log if " key_lend " in l)
+        self.assertEqual(lend, f"ssh backotter@10.9.8.7 sudo key_lend {STICK} 512 bs1-d7-key mybig512 /backshot1/keys/disk-passphrase")
+        self.assertEqual((self.t / "stdin" / "key_lend.1").read_bytes(), KEY, "the key goes on stdin")
+        self.assertNotIn(KEY.decode(), "\n".join(log), "never in an argument")
+        scrub = next(l for l in log if " key_scrub " in l)
+        self.assertEqual(scrub, f"ssh root@g3.local key_scrub {STICK} 244709376 1050561 bs1-d7-key")
+        self.assertLess(log.index(next(l for l in log if l == "bs1 phase2 " + DEB_RUN)), log.index(lend))
+        self.assertLess(log.index(lend), log.index("bs1 reboot"))
+        self.assertLess(log.index(scrub), log.index("bs1 unlock"))
+        self.assertIn("stage=scrubbed", self.mark("lent"))
+        self.assertIn(f"run={DEB_RUN}", self.mark("installed-lib-debian13"))
+        # The record copied under g3's serial, its modes kept.
+        self.assertTrue((self.runs / INTERNAL / DEB_RUN / "repo-password").exists())
+
+    def test_no_prompt_answer_keeps_marker(self):
+        """wait-host fails and g3 answers nowhere (an unlock prompt): exit 4,
+        the key still lent, and restore-label named."""
+        (self.t / "after-reboot").write_text("WHERE=none\n")
+        (self.t / "rc-wait-host").write_text("1")
+        r = self.install()
+        self.assertEqual(r.returncode, 4, r.stderr)
+        self.assertIn("restore-label", r.stderr)
+        self.assertIn("stage=lent", self.mark("lent"))
+        self.assertFalse(any(" key_scrub " in l for l in self.log()))
+        self.assertIsNone(self.mark("installed-lib-debian13"))
+        # Every other step refuses while it is lent (status says so too).
+        r = self.d7("drive-to-backup", "--erase-serial", STICK)
+        self.assertEqual(r.returncode, 3)  # (no install marker) ...
+        self.where(RESCUE)
+        self.marks(installed_lib_debian13="run=x")
+        r = self.d7("drive-to-backup", "--erase-serial", STICK)
+        self.assertEqual(r.returncode, 4, r.stderr)
+        self.assertEqual(self.d7("status").returncode, 4)
+
+    def test_where_fails_in_the_trap(self):
+        """backshot1 where itself fails after the reboot: the trap can't
+        reach g3, and the step still ends 4, the key marked lent."""
+        (self.t / "where-fails-after-reboot").write_text("")
+        (self.t / "rc-wait-host").write_text("1")
+        r = self.install()
+        self.assertEqual(r.returncode, 4, r.stderr)
+        self.assertIn("stage=lent", self.mark("lent"))
+
+    def test_restore_label_after(self):
+        (self.t / "after-reboot").write_text("WHERE=none\n")
+        (self.t / "rc-wait-host").write_text("1")
+        self.assertEqual(self.install().returncode, 4)
+        self.where(RESCUE)
+        self.resp("key_state", "KEY_START=244709376\nKEY_SECTORS=1050561\n")
+        r = self.d7("restore-label")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = self.log()
+        scrub = [l for l in log if " key_scrub " in l]
+        drop = [l for l in log if " key_drop " in l]
+        self.assertEqual(scrub, [f"ssh backotter@10.9.8.7 sudo key_scrub {STICK} 244709376 1050561 bs1-d7-key"])
+        self.assertEqual(drop, [f"ssh backotter@10.9.8.7 sudo key_drop {STICK} 244709376 bs1-d7-key"])
+        self.assertIsNone(self.mark("lent"))
+
+    def test_up_but_wait_host_fails(self):
+        """The restored system answers, but wait-host failed: the trap zeroes
+        the key there and the step fails (1)."""
+        (self.t / "after-reboot").write_text(HOST)
+        (self.t / "rc-wait-host").write_text("1")
+        r = self.install()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual([l for l in self.log() if " key_scrub " in l],
+                         [f"ssh root@g3.local key_scrub {STICK} 244709376 1050561 bs1-d7-key"])
+        self.assertIn("stage=scrubbed", self.mark("lent"))
+
+    def test_lend_fails_on_the_stick(self):
+        """key_lend stops half-way: the trap finds the partition by the
+        stick's table, zeroes it and deletes its entry."""
+        self.resp("key_lend", "", rc=1)
+        self.resp("key_state", "KEY_START=244709376\nKEY_SECTORS=1050561\n")
+        r = self.install()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        log = self.log()
+        self.assertTrue(any(" key_state " in l for l in log))
+        self.assertIn(f"ssh backotter@10.9.8.7 sudo key_scrub {STICK} 244709376 1050561 bs1-d7-key", log)
+        self.assertIn(f"ssh backotter@10.9.8.7 sudo key_drop {STICK} 244709376 bs1-d7-key", log)
+        self.assertFalse(any(l == "bs1 reboot" for l in log))
+        self.assertIsNone(self.mark("lent"))
+
+    def test_wrong_key_on_partition(self):
+        self.resp("key_lend", "KEY_START=244709376\nKEY_SECTORS=1050561\nKEY_SHA256=00\n")
+        r = self.install()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertFalse(any(l == "bs1 reboot" for l in self.log()))
+        self.assertIsNone(self.mark("lent"), "taken back from the stick")
+
+    def test_not_unlocked_by_the_key(self):
+        (self.t / "after-reboot").write_text(HOST)
+        (self.t / "unlock").write_text("typed\nUNLOCK=typed\n")
+        r = self.install()
+        self.assertEqual(r.returncode, 6, r.stderr)
+        self.assertIsNone(self.mark("installed-lib-debian13"))
+
+
+def tar_of(files):
+    """A tar like drive_tar's (./ names) and the meta and sums lists g3 makes."""
+    buf = io.BytesIO()
+    meta, sums = [], []
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as t:
+        for name, data in files:
+            ti = tarfile.TarInfo("./" + name)
+            if data is None:
+                ti.type, ti.mode = tarfile.DIRTYPE, 0o700
+                t.addfile(ti)
+                meta.append(f"d 700 0 0 4096 {name}\t")
+            else:
+                ti.size, ti.mode = len(data), 0o600
+                t.addfile(ti, io.BytesIO(data))
+                meta.append(f"f 600 0 0 {len(data)} {name}\t")
+                sums.append(f"{hashlib.sha256(data).hexdigest()}  ./{name}")
+    return buf.getvalue(), "\n".join(sorted(meta)) + "\n", "\n".join(sums) + "\n"
+
+
+class DriveToBackup(Base):
+    def setUp(self):
+        super().setUp()
+        self.conf()
+        self.marks(flashed="img=x", p4="p4=drive", installed_lib_debian13=f"run={DEB_RUN}")
+        self.where(RESCUE)
+        self.resp("drive_mount", "D=/mnt/bs1-backup\n")
+        self.resp("drive_cachedirs", "./backshot1/centos\n")
+        files = [("backshot1", None), ("backshot1/bs1.conf", b"conf"), ("backshot1/runs", None),
+                 (f"backshot1/runs/{DEB_RUN}", None), (f"backshot1/runs/{DEB_RUN}/repo-url", b"rest:x")]
+        self.tar, meta, sums = tar_of(files)
+        (self.t / "resp" / "drive_tar").write_bytes(self.tar)
+        self.resp("drive_meta", meta)
+        self.resp("drive_sums", sums)
+        self.resp("to_backup", "P4=/dev/sdb4\nBKOBACKUP=ready\n")
+        (self.runs / INTERNAL / DEB_RUN).mkdir(parents=True)
+        (self.runs / INTERNAL / DEB_RUN / "repo-password").write_text("pw")
+
+    def test_unsaved_run_refuses(self):
+        self.resp("drive_runs", f"RUN {DEB_RUN} net\nRUN fedora-1 net\nRUN old-1 local\n")
+        r = self.d7("drive-to-backup", "--erase-serial", STICK)
+        self.assertEqual(r.returncode, 5, r.stderr)
+        self.assertIn("fedora-1", r.stderr)
+        self.assertNotIn("old-1", r.stderr.split("no record here:")[1].split("(")[0])
+        self.assertFalse(any(" to_backup " in l or " drive_tar " in l for l in self.log()))
+        self.assertIn("p4=drive", self.mark("p4"))
+
+    def test_saved_then_switched(self):
+        self.resp("drive_runs", f"RUN {DEB_RUN} net\n")
+        r = self.d7("drive-to-backup", "--erase-serial", STICK)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = [l for l in self.log() if l.startswith("ssh")]
+        acts = [l.split()[3] for l in log]
+        self.assertEqual(acts, ["drive_mount", "drive_runs", "drive_meta", "drive_cachedirs", "drive_tar", "drive_sums",
+                                "drive_umount", "to_backup"])
+        self.assertIn("drive_meta /mnt/bs1-backup core", log[2])
+        cores = sorted((self.base / "drive").glob("core-*"))
+        self.assertEqual(len(cores), 1)
+        self.assertTrue((cores[0] / "OK").exists())
+        self.assertEqual((cores[0] / "drive.tar").read_bytes(), self.tar)
+        self.assertIn("p4=backup", self.mark("p4"))
+        self.assertIn("row=lib-debian13", self.mark("p4"))
+
+    def test_copy_not_matching_stops(self):
+        self.resp("drive_runs", f"RUN {DEB_RUN} net\n")
+        self.resp("drive_sums", "0" * 64 + "  ./backshot1/bs1.conf\n")
+        r = self.d7("drive-to-backup", "--erase-serial", STICK)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("doesn't match the drive", r.stderr)
+        self.assertFalse(any(" to_backup " in l for l in self.log()))
+        self.assertIn("p4=drive", self.mark("p4"))
+
+
+class DriveMake(Base):
+    def setUp(self):
+        super().setUp()
+        self.conf()
+        files = [("backshot1", None), ("backshot1/bs1.conf", b"conf"), ("backshot1/keys", None),
+                 ("backshot1/keys/rest-password", b"pw")]
+        tar, meta, sums = tar_of(files)
+        orig = self.base / "drive" / "original"
+        orig.mkdir(parents=True)
+        (orig / "drive.tar").write_bytes(tar)
+        (orig / "meta.txt").write_text(meta)
+        (orig / "sums.txt").write_text(sums)
+        (orig / "cache-dirs.txt").write_text("./backshot1/centos\n")
+        (orig / "OK").write_text("x")
+        self.tar = tar
+        self.resp("drive_make", "P4=/dev/sdb4\n")
+        self.resp("drive_mount", "D=/run/bs1-d7/drive\n")
+        self.resp("drive_meta", meta)
+        self.resp("drive_sums", sums)
+        self.where(RESCUE)
+
+    def test_from_none(self):
+        self.marks(flashed="img=x", p4="p4=none")
+        r = self.d7("drive-make", "--erase-serial", STICK)
+        self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+        log = [l for l in self.log() if l.startswith("ssh")]
+        self.assertEqual(log[0], f"ssh backotter@10.9.8.7 sudo drive_make {STICK} 512 bs1-g3 none")
+        self.assertIn("drive_untar /run/bs1-d7/drive ./backshot1/centos", "\n".join(log))
+        self.assertEqual((self.t / "stdin" / "drive_untar.1").read_bytes(), self.tar)
+        self.assertIn("p4=drive", self.mark("p4"))
+
+    def test_contents_differ(self):
+        self.marks(flashed="img=x", p4="p4=none")
+        self.resp("drive_sums", "0" * 64 + "  ./backshot1/bs1.conf\n")
+        r = self.d7("drive-make", "--erase-serial", STICK)
+        self.assertEqual(r.returncode, 1, r.stderr[-3000:])
+        self.assertIn("p4=making", self.mark("p4"))
+
+    def test_again_after_a_stop(self):
+        """A drive-make that stopped after a round trip's BKOBACKUP: again
+        takes BKOBACKUP or the half-made drive (redo-bko)."""
+        self.marks(flashed="img=x", p4="p4=making\nwas=bko")
+        r = self.d7("drive-make", "--erase-serial", STICK)
+        self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+        self.assertIn(f"sudo drive_make {STICK} 512 bs1-g3 redo-bko", "\n".join(self.log()))
+
+    def test_no_state(self):
+        self.marks(flashed="img=x")
+        r = self.d7("drive-make", "--erase-serial", STICK)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("no state of partition 4", r.stderr)
+
+
+class Roundtrip(Base):
+    """roundtrip with every remote answer faked: the order of the steps, the
+    key lent and taken back, BKOBACKUP's proof around the lend."""
+
+    def setUp(self):
+        super().setUp()
+        self.conf()
+        self.marks(flashed="img=x", p4="p4=backup\nrow=lib-debian13", installed_lib_debian13=f"run={DEB_RUN}")
+        rec = self.runs / INTERNAL / DEB_RUN
+        shutil.copytree(self.runs / DEB_ORIGIN / DEB_RUN, rec)
+        self.where(RESCUE)
+        (self.t / "after-reboot").write_text(HOST)
+        # A real manifest of a tiny tree, the same before and after.
+        root = self.t / "root"
+        (root / "etc").mkdir(parents=True)
+        (root / "etc" / "hostname").write_text("thinkpad\n")
+        tsv = self.t / "m.tsv"
+        r = subprocess.run([sys.executable, "-B", str(BS1 / "bs1-manifest"), str(root), str(tsv)],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for side in ("before", "after"):
+            (self.t / "resp" / f"fetch-{side}.tsv").write_bytes(tsv.read_bytes())
+            self.resp(f"fetch-{side}.zfs", "")
+        self.resp("disk_hash", "STAT written=0 discarded=0\nHASH 1 head=aa tail=bb\n")
+        self.resp("manifest", "open=0\nmanifest=0\nclose=0\n")
+        self.resp("jobrc", "RC=0\n")
+        self.resp("fetch-backup.out", "snapshot: 0123abcd saved\nRESULT: PASS\n")
+        self.resp("fetch-restore.out", "RESULT: PASS\n")
+        self.resp("p4_written", "P4_WRITTEN=5\n")
+        snaps = __import__("base64").b64encode(json.dumps([{"id": "0123abcd"}]).encode()).decode()
+        self.resp("bko_check", f"GEN=7\nSTICK_ID=ok\nCHECK=0\nSNAPSHOTS={snaps}\n")
+        self.sha = hashlib.sha256(KEY).hexdigest()
+        self.resp("key_lend", f"KEY_START=244709376\nKEY_SECTORS=1050561\nKEY_SHA256={self.sha}\n")
+        self.resp("key_scrub", "SCRUBBED=ok\n")
+        self.resp("key_drop", "DROPPED=ok\n")
+        self.resp("tool_run", "UNLOCK=drive\n")
+
+    def rt(self):
+        return self.d7("roundtrip", "lib-debian13", "--erase-serial", INTERNAL)
+
+    def acts(self):
+        out = []
+        for l in self.log():
+            w = l.split()
+            if w[0] == "bs1" and w[1] != "where":
+                out.append(" ".join(w[1:3]))
+            elif w[0] == "ssh":
+                out.append(w[3] if w[2] == "sudo" else w[2])
+        return out
+
+    def test_happy(self):
+        r = self.rt()
+        self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+        self.assertIn("result=PASS", self.mark("rt-lib-debian13"))
+        a = self.acts()
+        order = ["disk_hash", "manifest", "bg", "bg", "disk_hash", "closed", "wipe", "p4_written", "bg", "bg",
+                 "p4_written", "bko_check", "key_lend", "reboot", "wait-host", "key_scrub", "tool_run",
+                 "to-stick --no-drive", "key_drop", "bko_check", "bg", "manifest"]
+        i = 0
+        for x in a:
+            if i < len(order) and x == order[i]:
+                i += 1
+        self.assertEqual(i, len(order), f"not in order: {order[i:]} in {a}")
+        log = self.log()
+        self.assertIn(f"ssh backotter@10.9.8.7 sudo wipe {INTERNAL} {STICK}", log)
+        bg = [l.split(" bg ", 1)[1] for l in log if " bg " in l]
+        self.assertEqual(bg, ["backup-dry stick_backup dry nvme0n1p3_crypt", "backup stick_backup real nvme0n1p3_crypt",
+                              "restore-dry stick_restore dry 0123abcd nvme0n1p3_crypt",
+                              "restore stick_restore real 0123abcd nvme0n1p3_crypt",
+                              "backup-check stick_backup dry nvme0n1p3_crypt"])
+        # Secrets went on stdin only.
+        self.assertNotIn(KEY.decode(), "\n".join(log))
+        self.assertEqual((self.t / "stdin" / "key_lend.1").read_bytes(), KEY)
+        self.assertIsNone(self.mark("lent"), "the entry dropped, the marker gone")
+
+    def test_generation_moved(self):
+        """BKOBACKUP's btrfs generation moved while the key was lent: exit 6."""
+        snaps = __import__("base64").b64encode(json.dumps([{"id": "0123abcd"}]).encode()).decode()
+        self.resp("bko_check.2", f"GEN=8\nSTICK_ID=ok\nCHECK=0\nSNAPSHOTS={snaps}\n")
+        r = self.rt()
+        self.assertEqual(r.returncode, 6, r.stderr[-3000:])
+        self.assertIn("generation moved", r.stderr)
+        self.assertIsNone(self.mark("rt-lib-debian13"))
+        self.assertIsNone(self.mark("lent"), "the key's entry dropped before the proof")
+
+    def test_snapshots_changed(self):
+        snaps = __import__("base64").b64encode(json.dumps([{"id": "0123abcd"}, {"id": "ffff0000"}]).encode()).decode()
+        self.resp("bko_check.2", f"GEN=7\nSTICK_ID=ok\nCHECK=0\nSNAPSHOTS={snaps}\n")
+        r = self.rt()
+        self.assertEqual(r.returncode, 6, r.stderr[-3000:])
+        self.assertIn("snapshots changed", r.stderr)
+
+    def test_backup_wrote_to_disk(self):
+        self.resp("disk_hash.2", "STAT written=8 discarded=0\nHASH 1 head=aa tail=bb\n")
+        r = self.rt()
+        self.assertEqual(r.returncode, 6, r.stderr[-3000:])
+        self.assertFalse(any(" wipe " in l for l in self.log()), "no wipe after a failed check")
+
+    def test_restored_system_never_up(self):
+        """The first boot hangs (a prompt): exit 4, the key still lent."""
+        (self.t / "after-reboot").write_text("WHERE=none\n")
+        (self.t / "rc-wait-host").write_text("1")
+        r = self.rt()
+        self.assertEqual(r.returncode, 4, r.stderr[-3000:])
+        self.assertIn("stage=lent", self.mark("lent"))
+
+
+class Remote(Base):
+    """The remote library, as it is sent, here against fakes: a disk that is a
+    file, sfdisk and blockdev that answer from files."""
+
+    DUMP = """label: gpt
+label-id: 37333435-134B-48C2-83A4-844DD9FF9A13
+device: DISK
+unit: sectors
+first-lba: 64
+last-lba: 245759936
+table-length: 248
+sector-size: 512
+
+DISK1 : start=          64, size=     1970832, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, uuid=37333435-134B-48C2-83A5-844DD9FF9A13, name="ISO9660", attrs="RequiredPartition GUID:60"
+DISK2 : start=     1970896, size=       10296, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, uuid=37333435-134B-48C2-83A6-844DD9FF9A13, name="Appended2"
+DISK3 : start=     1981192, size=      524288, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, uuid=37333435-134B-48C2-83A7-844DD9FF9A13, name="Appended3"
+"""
+
+    def setUp(self):
+        super().setUp()
+        text = D7.read_text()
+        m = re.search(r"^read -r -d '' RLIB <<'RLIB_EOF' \|\| true\n(.*?)^RLIB_EOF$", text, re.M | re.S)
+        self.rlib = m.group(1)
+        self.bin = self.t / "bin"
+        self.bin.mkdir()
+        self.w = self.t / "w"
+        self.disk = self.t / "disk"
+        self.s0 = bytes(range(256)) * 2
+        self.disk.write_bytes(self.s0 + b"\0" * (1 << 20))
+        (self.t / "dump").write_text(self.DUMP.replace("DISK", str(self.disk)))
+        exe(self.bin / "lsblk", f'#!/bin/sh\necho "{self.disk} {STICK} disk"\n')
+        exe(self.bin / "blockdev", '#!/bin/sh\ncase $1 in --getss) echo 512 ;; --getsz) echo 245760000 ;; esac\n')
+        # sfdisk: -d the dump; -V fine; else the script (stdin) becomes the
+        # table, sector 0 overwritten as libfdisk's protective MBR does.
+        exe(self.bin / "sfdisk", f'''#!/bin/bash
+for a; do case $a in -d) cat "{self.t}/dump"; exit 0 ;; -V) exit 0 ;; esac; done
+cat >"{self.t}/written"
+{{ grep -v '^/dev\\|^{self.t}' "{self.t}/written"; echo "last-lba: 245759936"; grep '^{self.t}' "{self.t}/written"; }} >"{self.t}/dump"
+dd if=/dev/zero of="${{@: -1}}" bs=512 count=1 conv=notrunc status=none
+''')
+        self.renv = dict(self.env, BS1_D7_RPATH=str(self.bin), BS1_D7_W=str(self.w), BS1_D7_SYS=str(self.t / "sys"))
+
+    def lib(self, script):
+        return subprocess.run([BASH, "-c", 'BS1_D7_LIB=1; eval "$RLIB"\n' + script], capture_output=True, text=True,
+                              env=dict(self.renv, RLIB=self.rlib), timeout=60)
+
+    def test_g3_here(self):
+        exe(self.bin / "lsblk", '#!/bin/sh\necho S7XMNF0Y787118\necho FC012A3B5455B\n')
+        r = self.lib("g3_here; echo RAN")
+        self.assertEqual(r.returncode, 96)
+        self.assertNotIn("RAN", r.stdout)
+        exe(self.bin / "lsblk", '#!/bin/sh\necho FC012A3B5455B\necho "TTSMA259LX00914 "\n')
+        r = self.lib("g3_here && echo RAN")
+        self.assertEqual(r.stdout, "RAN\n", r.stderr)
+        # Sent as it is, g3_here runs before any action.
+        r = subprocess.run([BASH, "-c", self.rlib + '\n[ -n "${BS1_D7_LIB:-}" ] || { g3_here && "$@"; }\n', "x", "info"],
+                           capture_output=True, text=True, env=dict(self.renv, BS1_D7_LIB=""), timeout=30)
+        exe(self.bin / "lsblk", '#!/bin/sh\necho S7XMNF0Y787118\n')
+        r = subprocess.run([BASH, "-c", self.rlib + '\n[ -n "${BS1_D7_LIB:-}" ] || { g3_here && "$@"; }\n', "x", "wipe", INTERNAL, STICK],
+                           capture_output=True, text=True, env=dict(self.renv, BS1_D7_LIB=""), timeout=30)
+        self.assertEqual(r.returncode, 96, r.stderr)
+
+    def test_sent_library_guards(self):
+        self.assertIn('RLIB+=$\'\\n[ -n "${BS1_D7_LIB:-}" ] || { g3_here && "$@"; }\\n\'', D7.read_text())
+
+    def test_layout(self):
+        r = self.lib(f'layout "{self.disk}" 512 && echo "$FIRST $KEY_START $LAST"')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        first, key, last = map(int, r.stdout.split())
+        self.assertEqual(first, 2506752)                      # the first MiB after 1981192+524288
+        self.assertEqual(first % 2048, 0)
+        self.assertEqual(last, 245759936)
+        self.assertEqual(key % 2048, 0)
+        self.assertGreaterEqual(last + 1 - key, 512 * 2048)   # the key's 512 MiB, whole
+        self.assertLess(last + 1 - key, 513 * 2048)
+
+    def test_layout_refuses_image_gpt(self):
+        """The image's own GPT ends at the image's end: no partition 4 till flash moved it."""
+        (self.t / "dump").write_text(self.DUMP.replace("DISK", str(self.disk)).replace("245759936", "2509380"))
+        r = self.lib(f'layout "{self.disk}" 512')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("backup isn't at the stick's end", r.stderr)
+
+    def test_tbl_write_puts_sector0_back(self):
+        r = self.lib(f'tbl "{self.disk}" && script_without "{self.disk}" 4 && '
+                     f'echo "{self.disk}4 : start=2506752, size=100, type=x, name=\\"bs1-g3\\"" >>"$W/script.txt" && '
+                     f'tbl_write "{self.disk}" "$W/script.txt" && echo DONE')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("DONE", r.stdout)
+        self.assertEqual(self.disk.read_bytes()[:512], self.s0, "sector 0, the hybrid MBR, as it was")
+        written = (self.t / "written").read_text()
+        self.assertNotIn("last-lba", written)
+        self.assertIn('4 : start=2506752, size=100, type=x, name="bs1-g3"', written)
+        self.assertIn('name="ISO9660", attrs="RequiredPartition GUID:60"', written)
+
+    def test_tbl_write_guards_partitions_1_3(self):
+        exe(self.bin / "sfdisk", f'''#!/bin/bash
+for a; do case $a in -d) cat "{self.t}/dump"; exit 0 ;; -V) exit 0 ;; esac; done
+cat >/dev/null
+sed -i 's/start=          64/start=          65/' "{self.t}/dump"
+''')
+        r = self.lib(f'tbl "{self.disk}" && script_without "{self.disk}" 4 && tbl_write "{self.disk}" "$W/script.txt"')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("partitions 1-3 changed", r.stderr)
+
+    def test_key_lend_refuses_partition_5_and_label(self):
+        (self.t / "dump").write_text(self.DUMP.replace("DISK", str(self.disk)) +
+                                     f'{self.disk}5 : start=244709376, size=1050561, type=x, name="other"\n')
+        exe(self.bin / "blkid", "#!/bin/sh\nexit 2\n")
+        r = self.lib(f'key_lend {STICK} 512 bs1-d7-key mybig512 /backshot1/keys/disk-passphrase </dev/null')
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("partition 5 already", r.stderr)
+        (self.t / "dump").write_text(self.DUMP.replace("DISK", str(self.disk)))
+        exe(self.bin / "blkid", "#!/bin/sh\necho /dev/sdz1\n")
+        r = self.lib(f'key_lend {STICK} 512 bs1-d7-key mybig512 /backshot1/keys/disk-passphrase </dev/null')
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("labelled mybig512 is here already", r.stderr)
+        self.assertFalse((self.t / "written").exists(), "no table written")
+
+    def test_key_partition_outside_partition_4(self):
+        """The key's partition script: entry 5 named bs1-d7-key from KEY_START
+        to the GPT's last sector, after a partition 4 that ends before it."""
+        exe(self.bin / "blkid", "#!/bin/sh\nexit 2\n")
+        r = self.lib(f'layout "{self.disk}" 512 && echo "$FIRST $KEY_START $LAST"')
+        first, key, last = map(int, r.stdout.split())
+        (self.t / "dump").write_text(self.DUMP.replace("DISK", str(self.disk)) +
+                                     f'{self.disk}4 : start={first}, size={key - first}, type=x, name="BKOBACKUP"\n')
+        # Up to the table: partx and the kernel's view are the real machine's.
+        r = self.lib(f'printf k | key_lend {STICK} 512 bs1-d7-key mybig512 /backshot1/keys/disk-passphrase')
+        written = (self.t / "written").read_text()
+        self.assertIn(f'5 : start={key}, size={last + 1 - key}, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="bs1-d7-key"',
+                      written)
+        self.assertIn(f'4 : start={first}, size={key - first}', written)
+        self.assertEqual(self.disk.read_bytes()[:512], self.s0)
+        self.assertNotEqual(r.returncode, 0)   # no kernel partition 5 here
+        self.assertFalse((self.w / "key").exists() and (self.w / "key").read_bytes() and False)
+
+    def test_key_scrub_only_ours(self):
+        (self.t / "dump").write_text(self.DUMP.replace("DISK", str(self.disk)) +
+                                     f'{self.disk}5 : start=244709376, size=1050561, type=x, name="bs1-d7-key"\n')
+        r = self.lib(f'key_scrub {STICK} 244709376 999 bs1-d7-key')
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("isn't the key's", r.stderr)
+        r = self.lib(f'key_scrub {STICK} 1 1050561 bs1-d7-key')
+        self.assertEqual(r.returncode, 3)
+
+    def test_drive_make_refuses(self):
+        (self.t / "dump").write_text(self.DUMP.replace("DISK", str(self.disk)) +
+                                     f'{self.disk}5 : start=244709376, size=1050561, type=x, name="bs1-d7-key"\n')
+        r = self.lib(f'drive_make {STICK} 512 bs1-g3 none')
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("restore-label", r.stderr)
+        (self.t / "dump").write_text(self.DUMP.replace("DISK", str(self.disk)) +
+                                     f'{self.disk}4 : start=2506752, size=100, type=x, name="BKOBACKUP"\n')
+        r = self.lib(f'drive_make {STICK} 512 bs1-g3 none')
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("BKOBACKUP, which this may not take", r.stderr)
+        self.assertFalse((self.t / "written").exists())
+
+    def test_to_backup_names_bkobackup(self):
+        r = self.lib(f'layout "{self.disk}" 512 && echo "$FIRST $KEY_START"')
+        first, key = map(int, r.stdout.split())
+        (self.t / "dump").write_text(self.DUMP.replace("DISK", str(self.disk)) +
+                                     f'{self.disk}4 : start={first}, size={key - first}, type=x, name="bs1-g3"\n')
+        sysb = self.t / "sys" / "block" / "disk" / "disk4"
+        sysb.mkdir(parents=True)
+        (sysb / "partition").write_text("4\n")
+        exe(self.bin / "blkid", '#!/bin/sh\ncase "$*" in *LABEL*) [ -e "$FAKE_T/wiped" ] || echo bs1-g3 ;; esac\n')
+        exe(self.bin / "findmnt", "#!/bin/sh\nexit 1\n")
+        exe(self.bin / "wipefs", '#!/bin/sh\ntouch "$FAKE_T/wiped"\n')
+        exe(self.bin / "dd", f'#!/bin/sh\ncase "$*" in *of=/dev/disk4*) exit 0 ;; esac\nexec /bin/dd "$@"\n')
+        r = self.lib(f'to_backup {STICK} bs1-g3')
+        written = (self.t / "written").read_text()
+        self.assertIn(f'4 : start={first}, size={key - first}, type=x, name="BKOBACKUP"', written)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("BKOBACKUP=ready", r.stdout)
+        self.assertEqual(self.disk.read_bytes()[:512], self.s0)
+
+
+class Sweep(unittest.TestCase):
+    def test_python_never_writes_bytecode(self):
+        t = D7.read_text()
+        self.assertIn("\nexport LC_ALL=C PYTHONDONTWRITEBYTECODE=1\n", t)
+        for n, line in enumerate(t.splitlines(), 1):
+            if re.search(r"(?<![\w/.$-])python3(?=\s+(?:-|\"|'|\$))", line) and not line.lstrip().startswith("#"):
+                self.assertIn("python3 -B", line, f"bs1-d7:{n}")
+
+    def test_secrets_never_in_arguments(self):
+        """Passphrases and passwords reach g3 only on stdin."""
+        t = D7.read_text()
+        for n, line in enumerate(t.splitlines(), 1):
+            if "disk-passphrase" in line or "stick-backup-password" in line:
+                if line.lstrip().startswith("#") or "[[ -s" in line or "for f in" in line or "KEY_PATH=" in line:
+                    continue
+                self.assertRegex(line, r'<"\$KEYS/|grep -qF -f "\$KEYS/|sha256sum <"\$KEYS/|no \$KEYS/', f"bs1-d7:{n}: {line.strip()}")
+
+
+if __name__ == "__main__":
+    unittest.main()

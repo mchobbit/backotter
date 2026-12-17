@@ -77,6 +77,9 @@
 /bkoscratch/stickstacks/*	record	days=7	archive-then-delete	results	*	stacks-spike.py's runs whose disks changed (disk copies, stick)
 {HOME}/backotter-work/stickstacks/*	record	days=21	archive-then-delete	results	*	stacks-spike.py's run logs (stick-stacks.md S1)
 {HOME}/backotter-work/restmem/*	record	days=21	archive-then-delete	results	*	testvm/restmem/restmem.sh's records: results.tsv, repo.json, each restore's logs (rescue-ram.md, "Restore memory")
+{HOME}/backotter-work/bs1-d7/runs/*	record	days=60	report	-	bigfoot	testvm/realworld/backshot1/bs1-d7's step logs (D7 on g3, stick-stacks.md "D7 driver"); listed only: they name the stick's tables and the round trips' evidence
+{HOME}/backotter-work/bs1-d7/img	cache	days=14	delete	-	bigfoot	bs1-d7 flash's image and its keyed copy (refetched from cinqcent)
+{HOME}/backotter-work/bs1-d7	infra	-	keep	-	bigfoot	bs1-d7's markers and g3's drive copies (BackShot1's keys among them: never archived); the user removes it after D7
 /mnt/bko-ram/restmem	record	-	report	-	*	restmem.sh's WORK in RAM; listed only: /mnt/bko-ram is protected (`restmem.sh clean WORK` deletes it)
 /bkoscratch/rg-*	record	days=14	archive-then-delete	attic	*	RescueGrind1's isolated t2 host root and failed live state (rescuegrind1.md §10)
 /bkoscratch/deepin-rehearse	record	days=14	archive-then-delete	results	*	deepin-bootstrap-qemu.sh's DISK_DIR (NVMe image) and a failed run's WORK_DIR moved here by hand; a PASS deletes the bulk

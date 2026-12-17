@@ -61,7 +61,7 @@ class Sweep(unittest.TestCase):
     def test_scripts_found(self):
         names = {p.name for p in shell_scripts()}
         for n in ("backshot1", "bs1-common", "bs1-backup", "bs1-verify", "bs1-restore", "bs1-adopt",
-                  "bs1-list", "bs1-to-stick", "bs1-stick-switch", "bs1-luks", "bs1-release"):
+                  "bs1-list", "bs1-to-stick", "bs1-stick-switch", "bs1-luks", "bs1-release", "bs1-d7"):
             self.assertIn(n, names)
 
     def test_every_invocation_covered(self):

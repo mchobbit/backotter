@@ -557,6 +557,48 @@ option 3 (the stick's slice) or family F in QEMU only.
 | F12 | Docs: README's FreeBSD section, bs1-all.md's FreeBSD block and rows, geli.md D7's pointer | the rows are in bs1-all.md with their estimates, and the README says how to run the lane | 0.25 d |
 | F13 | GhostBSD 26 (below) | a GhostBSD `zfs` cycle PASS on the A100 | 1.5 d |
 
+**F2 done 2026-12-17.** The A100 on the keyed FreeBSD stick (image
+backotter-live-freebsd-dev.20261214.846a1f2): `machdep.bootmethod` UEFI;
+the root mounted over xHCI and two full reads of it hashed the same
+(7dceac20...); re0 RTL8168 rev 0x15 at 1000baseT; nda0
+S7XMNF0Y787118, the stick 20240418000000 (`STICK_SERIAL`); SecureBoot 0;
+`efibootmgr -v` and BootOrder saved in
+`~/backotter-work/freebsd-bs1/a100-f2-20261217/`. `lsdev` was not run:
+Q2 is left to F11's `kenv` check. Nothing written to a disk or NVRAM.
+
+**F3 2026-12-17: staged, but the lane drive fails read-back.** With the
+user's yes, da1 (ident 000000002961, a 128 GB card in a USB2 card reader,
+Genesys Logic) is GPT + UFS2 `/dev/ufs/BS1BSD` (`LANE_SERIAL`, da041521).
+`stage --rescue` from the Mac put `backshot1/` on it: bko-holt built at
+da041521 (it has 34f5e11b and 7fa8689c) on cinqcent, sha256 302d9d99...,
+rustic-bko rel18 from bko-bin (f6c7755d...), and `freebsd/media`, the 15.1
+memstick's `usr/freebsd-packages` (330 files in `offline/`, 751 MB; the
+memstick's SHA-256 checked against the signed announcement, then attached
+read-only on the stick by `mdconfig` and copied out). The tool root is not
+built: the stick has no pkg or network, so F8's `stage` on the installed
+system builds it (bs1-tools ensure). Checks:
+
+- re0 kept its link through 4 GiB from the Mac over SSH (159 s, 27 MB/s):
+  1000baseT active, no new link-state line, 0 Ierrs/Oerrs. PASS.
+- `format-lane` (no `--yes`) refused the NVMe's, the stick's and an unknown
+  serial; with a conf whose `LANE_SERIAL` was another, `stage --rescue`
+  refused da1 by the guard (D3) and left `backshot1/` unchanged. PASS.
+- The 4 GiB (random) written to the drive hashed the same on the Mac and
+  on the A100 as it was written (8df686f8...), but read back after a
+  remount it failed twice, at different offsets (36.19 GB, then 32.95
+  GB): `READ(10)` "ABORTED COMMAND asc:47,1 (Data phase CRC error
+  detected)", retries exhausted, `g_vfs_done` error 5. The writes had the
+  same CRC errors, retried with success. Raw 1 GiB reads of the partition
+  had 3 CRC errors at bs=64k, 1 at 1m, 0 at 32k (all recovered by
+  retries); 49 such errors in the boot's dmesg. **FAIL.** The reader
+  (umass1) and the stick (umass0) both hang off a USB2 hub (uhub1, vendor
+  0x214b, with an RTL8152 adapter, ure0), not a root port: the reader in a
+  root port, or
+  another reader or card, is the next try; `kern.maxphys=65536` alone
+  doesn't cure it (CRC errors at 64k too). Until a 4 GiB read-back passes,
+  the staged files' bytes on the drive are unproven too. The test file was
+  deleted. Logs: `~/backotter-work/freebsd-bs1/a100-f3-20261217/`.
+
 **F4 done 2026-11-27 (b7e5db3).** `other::freebsd::report_only` still
 reads the disks it leaves out (to tell which mounts are theirs), then
 drops their entries, GEOM labels, mounts, fstab entries and swaps, every

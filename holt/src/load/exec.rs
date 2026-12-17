@@ -1517,14 +1517,21 @@ fn run_core(
         // way (audit exec-1, exec-3: status::unfinished_marker).  Run again
         // over an earlier attempt of it that didn't end (AGAIN), format
         // first takes off what that one left mounted in RUN_DIR.
+        // Partition's names each target's size and kernel identity too,
+        // for the erase gate's rerun exemption (Batch 6 concern 2).
         let unfinishing = matches!(s, Stage::Partition | Stage::Assemble | Stage::Format);
+        let umark = if s == Stage::Partition {
+            status::partition_unfinished_text(layout, &p.mapping, &p.system, sys)
+        } else {
+            mark.clone()
+        };
         let again = unfinishing
-            && sys.read(&status::unfinished_marker(s)).as_deref() == Some(mark.as_str());
+            && sys.read(&status::unfinished_marker(s)).as_deref() == Some(umark.as_str());
         if s == Stage::Format && again {
             unmount_format_leftovers(layout, sys, &mut log);
         }
         if unfinishing {
-            if let Err(e) = write_mark(sys, &status::unfinished_marker(s), &mark) {
+            if let Err(e) = write_mark(sys, &status::unfinished_marker(s), &umark) {
                 if opts.json {
                     log_line(&mut log, &format!("FAILED: {e}"));
                     ev.fail(
@@ -1834,10 +1841,14 @@ fn run_core(
             let _ = std::fs::remove_file(sys.p(&status::unfinished_marker(s)));
         }
         // Read the disks back: the stage must show as done.  The restore's
-        // by the tree alone, as text mode reads it: under --json its row
-        // needs the mark written next.
-        let (st, why) = if s == Stage::Restore && opts.json {
-            state_of(layout, &tree_opts, sys, s)
+        // by the tree alone: its row needs the mark written next (under
+        // --json, and in text mode while restore.started is there).
+        let (st, why) = if s == Stage::Restore {
+            status::read_as(layout, &tree_opts, sys, false)
+                .rows
+                .into_iter()
+                .find(|r| r.0 == s)
+                .map_or((State::Unknown, String::new()), |r| (r.1, r.2))
         } else {
             state_of(layout, opts, sys, s)
         };
@@ -4299,9 +4310,110 @@ mod tests {
                 .map(|r| r.1)
                 .unwrap()
         };
-        assert_eq!((row(false), row(true)), (State::Done, State::Partly));
+        // In text mode too, since its start mark is this layout's on these
+        // targets and there's no complete one (audit meta-3).
+        assert_eq!((row(false), row(true)), (State::Partly, State::Partly));
         // RUN_DIR's own files are SYS's: the log is the test's tree's.
         assert!(t.p(&format!("{RUN_DIR}/log/load.log")).exists());
+    }
+
+    /// Audit meta-3 (VM M2-T2), text mode: a restore stage that failed
+    /// after the archiver (the tree has its files) leaves restore.started
+    /// and no restore.done, so text-mode status reads restore as partly
+    /// and the same `--through` runs it again, where it said "done
+    /// already" and exited 0.  Once a rerun ends, it's skipped as before;
+    /// with another layout's start mark, or none, the tree decides.
+    #[test]
+    fn audit_meta3_text_through_runs_a_failed_restore_again() {
+        let (t, s, l) = restored("load-exec-meta3-text", "/usr/sbin/rustic-bko");
+        t.file("/usr/sbin/rustic-bko", "");
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let mark = status::restore_mark_text(
+            &lay,
+            &crate::load::target::prepare(&lay, &opts_of(&["--map", "vda=vdb"]), &s).mapping,
+        );
+        let archiver = |l: &str| l.contains("rustic-bko -P ") && l.contains(" --repository /srv/r");
+        // The copy ran; a step after it failed.
+        let (code, err, seen) = restore_with(&t, &s, &lay, false, &|_, before| {
+            before.iter().any(|b| archiver(b))
+        });
+        assert_eq!(code, EXIT_FAILED, "{err}");
+        assert!(seen.iter().any(|(l, _)| archiver(l)), "{seen:?}");
+        assert!(!t.p(&status::restore_done_marker()).exists());
+        let row = || {
+            status::rows(&lay, &opts_of(&["--map", "vda=vdb"]), &s)
+                .0
+                .into_iter()
+                .find(|r| r.0 == Stage::Restore)
+                .map(|r| (r.1, r.2))
+                .unwrap()
+        };
+        let (st, why) = row();
+        assert_eq!(st, State::Partly, "{why}");
+        assert!(why.contains("began and didn't end"), "{why}");
+        let through = [
+            "--map",
+            "vda=vdb",
+            "--repo",
+            "/srv/r",
+            "--password-file",
+            "/k/pw",
+            "--through",
+            "restore",
+        ];
+        let stages = [
+            Stage::Partition,
+            Stage::Assemble,
+            Stage::Format,
+            Stage::Mount,
+            Stage::Restore,
+        ];
+        let restore_head = || {
+            let (code, out, err) = run(&lay, &opts_of(&through), &s, &stages);
+            assert_eq!(code, EXIT_OK, "{out}{err}");
+            out.lines()
+                .find(|l| l.starts_with("# ---- restore"))
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(restore_head(), "# ---- restore ----");
+        // The same --through, committed (from mount: this tree's disks
+        // show no format stage): restore runs again and ends.
+        let fine = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Ok(Vec::new());
+        let commit = [&through[..], &["--commit"]].concat();
+        let (code, out, err) = run_with(
+            &lay,
+            &opts_of(&commit),
+            &s,
+            &[Stage::Mount, Stage::Restore],
+            &fine,
+        );
+        assert!(
+            heads(&out).contains(&"# ---- mount: done already".to_string()),
+            "{out}"
+        );
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert!(
+            heads(&out).contains(&"# ---- restore ----".to_string()),
+            "{out}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(t.p(&status::restore_done_marker())).ok(),
+            Some(mark.clone())
+        );
+        assert_eq!(row().0, State::Done);
+        assert_eq!(restore_head(), "# ---- restore: done already");
+        // Another layout's start mark and no complete one: the tree decides.
+        t.file(
+            &status::restore_started_marker(),
+            mark.replace("layout deb13", "layout other"),
+        );
+        let _ = std::fs::remove_file(t.p(&status::restore_done_marker()));
+        assert_eq!(row().0, State::Done);
+        assert_eq!(restore_head(), "# ---- restore: done already");
+        // No marks at all: the tree decides, as before.
+        let _ = std::fs::remove_file(t.p(&status::restore_started_marker()));
+        assert_eq!(restore_head(), "# ---- restore: done already");
     }
 
     /// A restore whose writes the disk refused in the kernel's writeback
@@ -7020,6 +7132,143 @@ mod tests {
                     heads(&out).contains(&"# ---- partition: done already".to_string()),
                     "{out}"
                 );
+            }
+        }
+    }
+
+    /// Audit exec-3, Batch 6 concern 2: the partition stage stopped part
+    /// way on vdb, then within the session another, used disk came up as
+    /// vdb.  The rerun without --erase writes nothing:
+    /// - with a serial: a disk whose serial differs.  Carrying this
+    ///   layout's table (a clone, or the source's own disk), its partition
+    ///   row reads done: text mode skips it, as before batch 6 (with
+    ///   --through past it, the erase gate refuses the format stage), and
+    ///   --json refuses it (`erase_required`); with another table, both
+    ///   refuse it;
+    /// - with none: a disk that isn't blank and doesn't carry this
+    ///   layout's table is refused.
+    ///
+    /// The same disk with its serial runs again (text and --json), as the
+    /// serial-less one does in the test above.
+    #[test]
+    fn audit_exec3_another_disk_under_the_same_name_is_not_wiped_without_erase() {
+        use crate::parttable::build::{GptSpec, write_gpt};
+        let l = corpus_layout("rocky10-lvm");
+        let other_gpt = {
+            let mut img = vec![0u8; 1 << 20];
+            let spec = GptSpec {
+                disk_guid: "0b0b0b0b-0000-4000-8000-000000000001",
+                parts: vec![(
+                    "0fc63daf-8483-4772-8e79-3d69d8477de4",
+                    "0b0b0b0b-0000-4000-8000-000000000002",
+                    2048,
+                    4095,
+                    0,
+                    "",
+                )],
+            };
+            write_gpt(&mut img, 512, &spec);
+            img
+        };
+        // (serial at the first attempt, serial and disk at the rerun,
+        // whether the rerun runs the stage again, its exit in text mode and
+        // under --json)
+        let refused = (EXIT_PLAN_PROBLEMS, EXIT_PLAN_PROBLEMS);
+        let cases: [(Option<&str>, Option<&str>, Vec<u8>, bool, (u8, u8)); 4] = [
+            (
+                Some("NEW1"),
+                Some("OTHER1"),
+                written_gpt(&l, "vda"),
+                false,
+                (EXIT_OK, EXIT_PLAN_PROBLEMS),
+            ),
+            (
+                Some("NEW1"),
+                Some("OTHER1"),
+                other_gpt.clone(),
+                false,
+                refused,
+            ),
+            (None, None, other_gpt.clone(), false, refused),
+            (
+                Some("NEW1"),
+                Some("NEW1"),
+                Vec::new(),
+                true,
+                (EXIT_OK, EXIT_OK),
+            ),
+        ];
+        for (i, (first, then, disk, goes_on, exits)) in cases.into_iter().enumerate() {
+            for json in [false, true] {
+                let exit = if json { exits.1 } else { exits.0 };
+                let (t, s) = blank_rescue("load-exec-pmbr-other", 33_554_432);
+                if let Some(n) = first {
+                    t.file("/sys/block/vdb/device/serial", format!("{n}\n"));
+                }
+                let mut a = vec!["--map", "vda=vdb", "--through", "partition", "--commit"];
+                if json {
+                    a.push("--json");
+                }
+                let a = opts_of(&a);
+                let fail = Cell::new(true);
+                let ran = RefCell::new(Vec::new());
+                let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                    ran.borrow_mut().push(c.argv.join(" "));
+                    if c.argv.first().is_some_and(|p| p == "sfdisk") {
+                        t.file("/dev/vdb", written_gpt(&l, "vda"));
+                    }
+                    if c.argv.join(" ").contains("seek=446") {
+                        if fail.get() {
+                            return Err("stopped".to_string());
+                        }
+                        let mut disk = std::fs::read(t.p("/dev/vdb")).unwrap();
+                        disk[446] = 0x80;
+                        t.file("/dev/vdb", disk);
+                    }
+                    Ok(Vec::new())
+                };
+                let (code, out, err) = run_with(&l, &a, &s, &[Stage::Partition], &step);
+                assert_eq!(code, EXIT_FAILED, "{i} {json}: {out}{err}");
+                assert!(t.p(&status::unfinished_marker(Stage::Partition)).exists());
+                // Another disk under the same name (or, for the control,
+                // the same one as the stop left it).
+                if !disk.is_empty() {
+                    t.file("/dev/vdb", disk.as_slice());
+                }
+                match then {
+                    Some(n) => {
+                        t.file("/sys/block/vdb/device/serial", format!("{n}\n"));
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(t.p("/sys/block/vdb/device/serial"));
+                    }
+                }
+                fail.set(false);
+                ran.borrow_mut().clear();
+                let before = std::fs::read(t.p("/dev/vdb")).unwrap();
+                let (code, out, err) = run_with(&l, &a, &s, &[Stage::Partition], &step);
+                assert_eq!(code, exit, "{i} {json}: {out}{err}");
+                if goes_on {
+                    assert_eq!(std::fs::read(t.p("/dev/vdb")).unwrap()[446], 0x80);
+                } else {
+                    if exit == EXIT_PLAN_PROBLEMS {
+                        assert!(
+                            format!("{out}{err}").contains("--erase /dev/vdb"),
+                            "{i} {json}: {out}{err}"
+                        );
+                    } else if !json {
+                        assert!(
+                            heads(&out).contains(&"# ---- partition: done already".to_string()),
+                            "{i}: {out}"
+                        );
+                    }
+                    assert!(ran.borrow().is_empty(), "{i} {json}: {:?}", ran.borrow());
+                    assert_eq!(
+                        std::fs::read(t.p("/dev/vdb")).unwrap(),
+                        before,
+                        "{i} {json}"
+                    );
+                }
             }
         }
     }

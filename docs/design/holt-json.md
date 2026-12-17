@@ -377,7 +377,8 @@ keeps today's behaviour.
    -c` (J7).
 5. **The restore stage is done only with its mark** (`restore.done`), in
    status's row and in `--through`'s skip (J10).  The copy marks are
-   written in text mode too, where nothing reads them; under `--json` a
+   written in text mode too, where the row reads them only to see a copy
+   that began and didn't end (audit meta-3); under `--json` a
    mark that can't be written fails the run (exit 1), where text mode
    goes on without it.  A partition stage that runs removes both marks in
    either mode, and under `--json` `boot.done` as well (J10).
@@ -2357,8 +2358,7 @@ the rigs see nothing new.
   and dump time) and the targets.  A `partition` stage that runs removes
   both before its first command (the disks are new again), and under
   `--json` `boot.done` too.  The marks are written in text mode as well
-  (in RAM, read by nothing there), so a JSON run after a text run sees the
-  truth.
+  (in RAM), so a JSON run after a text run sees the truth.
 - `restore.done`, with the same text, is written where `boot.done` is:
   after the stage's last command (the shared snapshots' read-only flags,
   `thin_restore`'s raw volumes and LV snapshots, the atimes' capture all
@@ -2368,7 +2368,11 @@ the rigs see nothing new.
   (see `bko-holt-status`), and `--through`'s skip reads that row, so a
   stopped, failed or half-done copy always runs again.  A reboot forgets
   both marks, so after one the copy always runs again: the safe answer.
-- Text mode's row and skip stay as they are (J10 says when that changes).
+- Text mode's row and skip read the tree, as before, except that while
+  `restore.started` is this layout's on these targets and `restore.done`
+  isn't there, the row is partly and `--through` runs the stage again (a
+  restore stage that failed after the copy left the tree's files: audit
+  meta-3, VM M2-T2).  The stage's own read-back reads the tree alone.
   In both modes, with `--repo`, the row is done only with the thin snapshots
   the stage makes (layload.md, "`assemble`").
 

@@ -45,10 +45,12 @@ pub fn keys_done_here(layout: &Layout, mapping: &target::Mapping, sys: &Sys) -> 
 /// restored tree: restore.started is written as the restore stage begins
 /// and restore.done after its last command and its read-back, both with
 /// `restore_mark_text`.  A partition stage that runs removes both (the disks
-/// are new again).  Written in text mode too, where nothing reads them, so
-/// a --json run after a text one sees the truth; under --json the restore
-/// row is done only with restore.done, so a stopped or failed copy always
-/// runs again.
+/// are new again).  Written in text mode too, so a --json run after a text
+/// one sees the truth; under --json the restore row is done only with
+/// restore.done, so a stopped or failed copy always runs again.  In text
+/// mode it's not done while restore.started is this layout's on these
+/// targets and restore.done isn't (audit meta-3); without restore.started
+/// the tree decides, as before.
 pub fn restore_started_marker() -> String {
     format!("{RUN_DIR}/restore.started")
 }
@@ -99,20 +101,60 @@ pub(crate) fn unfinished_here(
         .is_some_and(|t| t == restore_mark_text(layout, mapping))
 }
 
+/// What partition.unfinished says: `restore_mark_text`, then a `disk`
+/// line for each target in SYSTEM, with its size and kernel identity as
+/// its partition record names them (`target::kernel_identity`).  The
+/// kernel name alone could be another disk's by the rerun (one unplugged
+/// and another, used, come up under its name), which would be wiped
+/// without --erase (audit exec-3, Batch 6 concern 2).
+pub(crate) fn partition_unfinished_text(
+    layout: &Layout,
+    mapping: &target::Mapping,
+    system: &target::System,
+    sys: &Sys,
+) -> String {
+    let mut s = restore_mark_text(layout, mapping);
+    for (_, tgt) in &mapping.pairs {
+        if let Some(t) = system.disk(tgt) {
+            s += &format!("{}\n", unfinished_disk_line(t, sys));
+        }
+    }
+    s
+}
+
+/// Target T's `disk` line in partition.unfinished.
+fn unfinished_disk_line(t: &target::TargetDisk, sys: &Sys) -> String {
+    let (serial, wwid) = target::kernel_identity(sys, t);
+    format!(
+        "disk {} size={} serial={serial} wwid={wwid}",
+        t.b.name, t.b.size_bytes
+    )
+}
+
 /// Whether partition.unfinished is LAYOUT's and names source disk SRC on
-/// target TGT: this session's partition stage began on TGT for it (the
-/// erase gate let it through then) and didn't end.
-pub(crate) fn partition_unfinished_on(layout: &Layout, src: &str, tgt: &str, sys: &Sys) -> bool {
+/// target T, with T's size and kernel identity as they are now: this
+/// session's partition stage began on T for it (the erase gate let it
+/// through then) and didn't end.
+pub(crate) fn partition_unfinished_on(
+    layout: &Layout,
+    src: &str,
+    t: &target::TargetDisk,
+    sys: &Sys,
+) -> bool {
     let head = format!(
         "layout {} {}",
         layout.hostname(),
         layout.str_at(&["generated"]).unwrap_or("-")
     );
-    let pair = format!("target {src} {tgt}");
+    let pair = format!("target {src} {}", t.b.name);
+    let disk = unfinished_disk_line(t, sys);
     sys.read(&unfinished_marker(Stage::Partition))
-        .is_some_and(|t| {
-            let mut l = t.lines();
-            l.next() == Some(head.as_str()) && l.any(|x| x == pair)
+        .is_some_and(|text| {
+            let mut l = text.lines();
+            l.next() == Some(head.as_str()) && {
+                let rest: Vec<&str> = l.collect();
+                rest.contains(&pair.as_str()) && rest.contains(&disk.as_str())
+            }
         })
 }
 
@@ -383,6 +425,18 @@ pub(crate) struct Reading<'a> {
 }
 
 pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<'a> {
+    read_as(given, opts, sys, true)
+}
+
+/// As `read`; with COPY_MARKS false, the restore row is the tree's alone
+/// in text mode (the restore stage's own read-back, which comes before
+/// its restore.done: exec.rs).
+pub(crate) fn read_as<'a>(
+    given: &'a Layout,
+    opts: &Options,
+    sys: &Sys,
+    copy_marks: bool,
+) -> Reading<'a> {
     // The disks hold what --fit-largest made of the layout, so that's the
     // one every row is read against (target::prepare, fit.rs).
     let target::Prepared {
@@ -414,7 +468,7 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
         if target::partition_counts_done(layout, d, t, opts, sys) {
             ok += 1;
         } else if target::partition_done(d, t)
-            && partition_unfinished_on(layout, src, tgt, sys)
+            && partition_unfinished_on(layout, src, t, sys)
         {
             why.push(format!(
                 "/dev/{tgt}: this session's partition stage on it stopped or failed before its end"
@@ -665,12 +719,29 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
     };
     // Under --json the tree's files aren't enough (a stopped copy has them,
     // and so has the old system on its own disk): this session's complete
-    // mark is needed too (J10).  Text mode's row is as it was.
+    // mark is needed too (J10).  Text mode reads the tree, unless this
+    // session's restore stage began on these targets (restore.started,
+    // this layout's) and didn't end (no restore.done): a stage that failed
+    // after the main copy (shared snapshots, root-meta, the atimes, the
+    // thin snapshots) leaves the tree's files, and `--through` would skip
+    // it as done (audit meta-3, VM M2-T2).
     if opts.json && restored && !restore_complete(layout, &mapping, sys) {
         out.push((
             Stage::Restore,
             State::Partly,
             "the copy didn't finish in this session".into(),
+        ));
+    } else if copy_marks
+        && restored
+        && sys
+            .read(&restore_started_marker())
+            .is_some_and(|t| t == restore_mark_text(layout, &mapping))
+        && !restore_complete(layout, &mapping, sys)
+    {
+        out.push((
+            Stage::Restore,
+            State::Partly,
+            "this session's restore stage began and didn't end".into(),
         ));
     } else if !unmade.is_empty() {
         let list = unmade.join(", ");
@@ -2286,7 +2357,7 @@ mod tests {
         assert_eq!(restore(&v), ("done".to_string(), String::new()));
         assert_eq!(v.bool_at(&["marks", "restore_complete"]), Some(true));
         golden("copy-done", &v);
-        // Text mode's rows never read the marks.
+        // Text mode's rows: done with both marks, as with none.
         let (_, text2, _) = crate::load::run(&opts_j(&a), &l, &s);
         assert_eq!(text, text2);
         // Another layout's start mark: not this layout's copy, though it

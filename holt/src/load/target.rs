@@ -1293,7 +1293,7 @@ pub fn partition_counts_done(
 ) -> bool {
     partition_done(d, t)
         && (!is_erased(opts, t, sys) || load_wrote(layout, d, t, sys))
-        && !super::status::partition_unfinished_on(layout, &d.name, &t.b.name, sys)
+        && !super::status::partition_unfinished_on(layout, &d.name, t, sys)
 }
 
 /// A target named with --erase that passes `partition_done` (the source's
@@ -1766,6 +1766,33 @@ pub fn refusal(
     None
 }
 
+/// Whether target T has a serial or WWID its kernel gives
+/// (`kernel_identity`) to tell it from another disk by.
+fn has_kernel_identity(sys: &Sys, t: &TargetDisk) -> bool {
+    let (serial, wwid) = kernel_identity(sys, t);
+    !serial.is_empty() || !wwid.is_empty()
+}
+
+/// Whether T carries D's partition table as the partition stage's sfdisk
+/// writes it: its identifier (when it has one other than an MBR's 0) and
+/// each partition at its sectors.  Not the late GPT names
+/// (`partition_done` reads those), which a stop after sfdisk leaves blank.
+/// A source disk with no table: never (its stage only wipes).
+fn carries_layout_table(d: &Disk, t: &TargetDisk) -> bool {
+    let (Some(want), Some(have)) = (&d.table, &t.table) else {
+        return false;
+    };
+    let ext = have.extents();
+    want.id
+        .as_ref()
+        .filter(|id| id.as_str() != "0x00000000")
+        .is_none_or(|id| table_id(have).eq_ignore_ascii_case(id))
+        && d.parts.iter().all(|p| {
+            ext.iter()
+                .any(|&(n, s, len)| n == p.number && s == p.start_lba && len == p.sectors)
+        })
+}
+
 /// Whether this session's partition stage wrote T for one of LAYOUT's used
 /// disks (`load_wrote`, for any of them): a candidate that isn't a target
 /// has no source of its own.
@@ -1799,10 +1826,16 @@ pub fn erase_gate(
         // This session's partition stage began on it (this gate let it
         // through then) and stopped or failed before its end: run again,
         // it wipes nothing the first one hadn't the leave to (audit exec-3).
+        // The same disk: its mark names its size and kernel identity as
+        // they are now, and, where it has no serial or WWID to tell it by,
+        // it carries the table that stage writes (a blank one passes
+        // above), so another used disk that came up under its kernel name
+        // isn't wiped without --erase (Batch 6 concern 2).
         if t.blank()
             || is_erased(opts, t, sys)
             || load_wrote(layout, d, t, sys)
-            || super::status::partition_unfinished_on(layout, src, tgt, sys)
+            || (super::status::partition_unfinished_on(layout, src, t, sys)
+                && (has_kernel_identity(sys, t) || carries_layout_table(d, t)))
         {
             continue;
         }

@@ -350,6 +350,8 @@ for L in "${layouts[@]}"; do
         on backotter "! mount -p | grep -q '^/dev/nda0' && test -z \"\$(mdo zpool list -H 2>/dev/null)\" && test -z \"\$(mdo geli status -s 2>/dev/null)\" && test ! -e /mnt/bko-install && ! mount -p | grep -q /tmp/bko-bs1-ghost && mdo sh -c 'test ! -e /tmp/bko-bs1-ghost/live && test ! -s /var/run/backotter/ghostbsd-live.md' && test \"\$(mdo mdconfig -l 2>/dev/null)\" = '$mds0'" </dev/null
     check "$L: the lane drive is still at /mnt/bs1-backup, its media readable" \
         on backotter "mount -p | grep -q '^/dev/ufs/BS1BSD[[:space:]]*/mnt/bs1-backup[[:space:]]' && mdo test -s $media" </dev/null
+    # What that check saw, for a failure's diagnosis.
+    on backotter "mount -p; mdo ls -l $(dirname "$media"); ls -l /dev/ufs; sysctl kern.geom.debugflags kern.geom.label.disk_ident.enable" </dev/null >"$W/lane-$L.txt" 2>&1 || true
     check "$L: the keys and the passphrase are gone from the stick's /tmp" on backotter "mdo sh -c 'test ! -e $tmpw/keys -a ! -e $tmpw/geli'" </dev/null
     if [[ $L == *-geli ]]; then
         on backotter "mdo sh -c 'cat >/tmp/bko-pw; grep -laF -f /tmp/bko-pw /var/run/backotter/freebsd-install.out /tmp/bsdinstall_log /tmp/bko-bs1-install/installerconfig; rm -f /tmp/bko-pw'" <"$PASS" >"$W/pw-stick-$L.txt" 2>&1 || true

@@ -216,7 +216,7 @@ class PostInstall(unittest.TestCase):
 
     def test_keys_removed_whatever_happens(self):
         # The trap is set before the devfs mount: a failed mount still removes the keys.
-        trap = self.post.index("""trap 'rm -rf "$k"; [ -z "$dev" ] || umount /dev' EXIT""")
+        trap = self.post.index("""trap 'rm -rf "$k"; [ -z "$dev" ] || umount /dev 2>/dev/null || umount -f /dev' EXIT""")
         self.assertLess(trap, self.post.index("mount -t devfs devfs /dev\ndev=1\n"))
         self.assertLess(self.post.index("k=/tmp/bko-bs1-keys dev=\n"), trap)
 
@@ -438,6 +438,20 @@ class LiveDown(unittest.TestCase):
                                  "zpool destroy -f bkoghostlive", "mdconfig -d -u md3", "sysctl vfs.zfs.arc.max=4294967296"])
         self.assertFalse(self.mdf.exists())
         self.assertFalse((self.w / "arc0").exists())
+
+    def test_geom_sysctls_put_back(self):
+        # pc-sysinstall's debugflags=16 and disk_ident off, put back as they were.
+        (self.w / "geom0").write_text("kern.geom.debugflags 0\nkern.geom.label.disk_ident.enable 1\n")
+        self.mounts()
+        r, calls = self.live_down()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls[-2:], ["sysctl kern.geom.debugflags=0", "sysctl kern.geom.label.disk_ident.enable=1"])
+        self.assertFalse((self.w / "geom0").exists())
+
+    def test_geom_saved_before_pc_sysinstall(self):
+        i = TEXT.index('echo "$o $v" >>"$W/geom0"')
+        self.assertLess(i, TEXT.index("/usr/local/sbin/pc-sysinstall -c /tmp/bko/pcinstall.cfg"))
+        self.assertGreater(i, TEXT.index('step "pc-sysinstall -c'))
 
     def test_keys_in_an_unmounted_tmp_dataset(self):
         self.mounts(tmp_mounted=False)

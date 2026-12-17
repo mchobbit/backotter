@@ -264,6 +264,14 @@ live_down() {
     if [ -s "$W/arc0" ]; then
         sysctl vfs.zfs.arc.max="$(cat "$W/arc0")" >/dev/null 2>&1 && rm -f "$W/arc0" || echo "  vfs.zfs.arc.max not put back to $(cat "$W/arc0")"
     fi
+    # pc-sysinstall sets kern.geom.debugflags=16 (writes to open disks) and
+    # turns disk_ident labels off, on the stick's kernel: put back.
+    if [ -s "$W/geom0" ]; then
+        while read -r o v; do
+            sysctl "$o=$v" >/dev/null 2>&1 || echo "  $o not put back to $v"
+        done <"$W/geom0"
+        rm -f "$W/geom0"
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -422,7 +430,7 @@ TMPDIR=/tmp; export TMPDIR
 # No /dev in the chroot (openssl, gpart want one).  Unmounted again, or
 # pc-sysinstall can't unmount the new system; the keys go whatever happens.
 k=/tmp/bko-bs1-keys dev=
-trap 'rm -rf "$k"; [ -z "$dev" ] || umount /dev' EXIT
+trap 'rm -rf "$k"; [ -z "$dev" ] || umount /dev 2>/dev/null || umount -f /dev' EXIT
 mount -t devfs devfs /dev
 dev=1
 for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub; do
@@ -489,6 +497,9 @@ EOF
     done
 
     step "pc-sysinstall -c (zfs on $DISK; GhostBSD's live system copied by cpdup)"
+    for o in kern.geom.debugflags kern.geom.label.disk_ident.enable; do
+        v=$(sysctl -n "$o" 2>/dev/null) && echo "$o $v" >>"$W/geom0"
+    done
     nvram_list >"$W/nvram-pre"
     { chroot "$C" /usr/bin/env -i HOME=/root TERM=xterm \
         PATH=/tmp/bko/bin:/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin \

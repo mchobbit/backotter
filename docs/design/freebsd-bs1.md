@@ -656,6 +656,27 @@ Since F8 the firmware also moved 002C (neon, on the erased ESP) last.
 The same `boot/efi` owner/mode/time warnings as F8.
 Logs: `~/backotter-work/freebsd-bs1/a100-f9-20261217/`.
 
+**F10 PASS 2026-12-17 (`zfs-geli` on the A100, attended).** The user
+wrote `keys/disk-passphrase` on the lane drive by
+`~/backotter-work/freebsd-bs1/set-geli-passphrase.sh` (asked twice over
+SSH, not echoed; 12 bytes, mode 600). `freebsd-bootstrap.sh ... zfs-geli`
+deleted F9's Boot0005, made a new one, BKO-FREEBSD-INSTALL-OK; the user
+typed at the new install's loader (nda0p3.eli GELIBOOT, nda0p2.eli
+onetime swap). adopt (luks: A, the loader asks), `stage` (tool root
+current), preflight `UNLOCK=attended`, phase 1
+freebsd-15.1-20261217-124205 OK (its record has NEEDS_PASSPHRASE_AT_BOOT;
+no unlock.txt). The round step by step: to-stick, then the user typed
+at the **stick's** loader too (it probes the GELIBOOT disk), plan PASS,
+phase2 PASS, reboot, the user typed at the restored system's loader,
+wait-host, verify: **PASS**, 51,993 files compared, 0 unexpected
+(missing 2, added 3, changed 29), BootCurrent 0005, BootOrder as before
+to-stick, no BootNext, both providers ACTIVE. Three prompts typed (the
+install's first boot, the stick, the restored system), as the QEMU
+rehearsal's count. Note for attended runs: to-stick's 420 s and
+wait-host's 600 s ran out while the prompts waited for the user; each
+step was rerun (`find-rescue`, `wait-host`) once the user had typed.
+Logs: `~/backotter-work/freebsd-bs1/a100-f10-20261217/`.
+
 **F4 done 2026-11-27 (b7e5db3).** `other::freebsd::report_only` still
 reads the disks it leaves out (to tell which mounts are theirs), then
 drops their entries, GEOM labels, mounts, fstab entries and swaps, every

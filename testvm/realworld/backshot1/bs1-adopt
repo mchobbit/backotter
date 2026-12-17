@@ -1012,9 +1012,14 @@ bsd_desktop_note() {
 # pkg comes from its own repositories, F13's R4): the preflight refuses all
 # but the active one, so more are named here, before it.
 bsd_be_note() {
-    local n
+    local n out
     [[ $(mount -p | awk '$2 == "/" { print $3 }') == zfs ]] || return 0
-    n=$(bectl list -H 2>/dev/null | wc -l | tr -d ' ')
+    # A note only: a bectl that fails (a root not in BE layout) stops nothing.
+    if ! out=$(bectl list -H 2>/dev/null); then
+        echo "boot environments: unknown (bectl list failed)"
+        return 0
+    fi
+    n=$(awk 'NF { c++ } END { print c + 0 }' <<<"$out")
     if [[ ${n:-0} -gt 1 ]]; then
         echo "bs1-adopt: $n boot environments (bectl list): the preflight refuses all but the active one (D9)" >&2
         bectl list >&2 || true

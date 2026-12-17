@@ -215,7 +215,10 @@ class PostInstall(unittest.TestCase):
         self.assertIn("sysrc lightdm_enable=YES", self.post)
 
     def test_keys_removed_whatever_happens(self):
-        self.assertIn("""trap 'rm -rf "$k"; umount /dev' EXIT""", self.post)
+        # The trap is set before the devfs mount: a failed mount still removes the keys.
+        trap = self.post.index("""trap 'rm -rf "$k"; [ -z "$dev" ] || umount /dev' EXIT""")
+        self.assertLess(trap, self.post.index("mount -t devfs devfs /dev\ndev=1\n"))
+        self.assertLess(self.post.index("k=/tmp/bko-bs1-keys dev=\n"), trap)
 
     def test_esp_and_drm_switches(self):
         self.assertIn('if [ "$STOCKESP" = no ]; then', self.post)
@@ -245,14 +248,19 @@ class Shims(unittest.TestCase):
                                    "BKO_SHIM_REAL": str(self.t / "real")})
 
     def test_efibootmgr_lists_through_and_logs_changes(self):
-        r = self.shim("efibootmgr", "-v")
-        self.assertEqual(r.stdout, "real -v\n")
-        for args in (["-c", "-l", "/mnt/boot/efi/EFI/ghostbsd/BOOTX64.EFI", "-L", "GhostBSD"], ["-B", "-b", "0005"],
-                     ["-a", "-b", "0005"], ["-n", "-b", "0005"], ["--create", "--loader", "x", "--label", "GhostBSD"]):
+        for args in ([], ["-v"], ["--verbose"], ["-E"], ["-E", "-d"], ["--esp", "--device-path", "-v"]):
+            r = self.shim("efibootmgr", *args)
+            self.assertEqual(r.stdout, f"real {' '.join(args)}\n", args)
+        self.assertFalse(self.log.exists())
+        held = (["-c", "-l", "/mnt/boot/efi/EFI/ghostbsd/BOOTX64.EFI", "-L", "GhostBSD"], ["-B", "-b", "0005"],
+                ["-a", "-b", "0005"], ["-n", "-b", "0005"], ["--create", "--loader", "x", "--label", "GhostBSD"],
+                # Forms the shim doesn't know are held too.
+                ["-ca", "-l", "x", "-L", "GhostBSD"], ["-Bb", "0005"], ["--label=GhostBSD"], ["-vB", "-b", "0005"],
+                ["-u", "/boot/efi"], ["-v", "--delete", "-b", "0001"])
+        for args in held:
             r = self.shim("efibootmgr", *args)
             self.assertEqual((r.returncode, r.stdout), (0, ""), args)
-        self.assertEqual(self.log.read_text().splitlines()[0], "-c -l /mnt/boot/efi/EFI/ghostbsd/BOOTX64.EFI -L GhostBSD")
-        self.assertEqual(len(self.log.read_text().splitlines()), 5)
+        self.assertEqual(self.log.read_text().splitlines(), [" ".join(a) for a in held])
 
     def test_kldload_skips_what_the_kernel_has(self):
         exe(self.t / "bin/kldstat", '#!/bin/sh\n[ "$2" = -m ] && [ "$3" = efirt ] && exit 0\n[ "$2" = -n ] && [ "$3" = zfs ] && exit 0\nexit 1\n')
@@ -264,10 +272,41 @@ class Shims(unittest.TestCase):
         self.assertEqual(r.stdout, "real geom_uzip\n")
         self.assertEqual(len(self.log.read_text().splitlines()), 2)
 
+    def nvram_ok(self, *lines):
+        log = self.t / "efibootmgr.log"
+        log.write_text("".join(l + "\n" for l in lines))
+        r = subprocess.run(["sh", "-c", "LABEL=GhostBSD\n" + sh_function(TEXT, "nvram_request_ok") + 'nvram_request_ok "$1"', "sh", str(log)],
+                           capture_output=True, text=True, timeout=10)
+        return r.returncode, r.stdout
+
     def test_nvram_request_is_checked(self):
         # The bootstrap's own entry is what pc-sysinstall asked for.
-        self.assertIn('grep -Eiq \'/efi/ghostbsd/bootx64\\.efi( |$)\'', TEXT)
+        self.assertIn('nvram_request_ok "$W/efibootmgr.log" || exit 1', TEXT)
         self.assertIn("PATH=/tmp/bko/bin:", TEXT)
+        f = "/mnt/boot/efi/EFI/ghostbsd/BOOTX64.EFI"
+        for ok in ([f"-c -l {f} -L GhostBSD"], [f"--create --loader {f} --label GhostBSD"],
+                   [f"-c -a -L GhostBSD -l {f}"], ["-B -b 0005", f"-c -l {f} -L GhostBSD", "-n -b 0007"],
+                   [f"-c -l {f} -L FreeBSD", f"-c -l {f} -L GhostBSD"]):
+            self.assertEqual(self.nvram_ok(*ok), (0, ""), ok)
+        for bad, why in (([], "no entry"), (["-B -b 0005"], "no entry"), (["-ca -l x -L GhostBSD"], "no entry"),
+                         ([f"-c -l {f} -L FreeBSD"], "not a GhostBSD entry"), ([f"-c -l {f} -L GhostBSDx"], "not a GhostBSD entry"),
+                         ([f"-c -l {f} -L GhostBSD", f"-c -l {f} -L Other"], "not a GhostBSD entry"),
+                         (["-c -l /mnt/boot/efi/EFI/freebsd/loader.efi -L GhostBSD"], "not a GhostBSD entry"),
+                         ([f"-c -l {f}.bak -L GhostBSD"], "not a GhostBSD entry")):
+            rc, out = self.nvram_ok(*bad)
+            self.assertEqual(rc, 1, bad)
+            self.assertIn(why, out, bad)
+
+    def test_nvram_list_compared_around_pc_sysinstall(self):
+        run = TEXT[TEXT.index('if [ "${1:-}" = --run ]; then'):]
+        pre = run.index('nvram_list >"$W/nvram-pre"')
+        self.assertLess(pre, run.index("pc-sysinstall -c /tmp/bko/pcinstall.cfg"))
+        self.assertLess(run.index("pc-sysinstall -c /tmp/bko/pcinstall.cfg"), run.index('nvram_list >"$W/nvram-post"'))
+        exe(self.t / "bin/efibootmgr", "#!/bin/sh\nprintf '%s\\n' 'BootCurrent: 0001' 'BootOrder  : 0001, 0000' "
+                                       "'+Boot0001* GhostBSD HD(1,GPT,ab)/File(x)' ' Boot0000* UEFI: stick PciRoot(0x0)'\n")
+        r = subprocess.run(["sh", "-c", sh_function(TEXT, "nvram_list") + "nvram_list"], capture_output=True, text=True,
+                           timeout=10, env={"PATH": f"{self.t}/bin:{os.environ['PATH']}"})
+        self.assertEqual(r.stdout.splitlines(), [" Boot0000* UEFI: stick PciRoot(0x0)", "+Boot0001* GhostBSD HD(1,GPT,ab)/File(x)"])
 
 
 class Teardown(unittest.TestCase):
@@ -302,6 +341,120 @@ class Teardown(unittest.TestCase):
                            capture_output=True, text=True, timeout=10, env={"PATH": f"{t}/bin:{os.environ['PATH']}"})
         self.assertEqual(r.stdout.split(), ["/tmp/bko-bs1-ghost/live/mnt/home", "/tmp/bko-bs1-ghost/live/mnt",
                                             "/tmp/bko-bs1-ghost/live/dev", "/tmp/bko-bs1-ghost/live"])
+
+
+# Stubs for live_down's tools: what each was asked goes to $T/calls; their
+# answers come from files in $T (mounts, pools, vdevs.POOL, datasets.POOL).
+LIVE_STUB = r"""#!/bin/sh
+T=$(dirname "$(dirname "$0")")
+n=${0##*/}
+echo "$n $*" >>"$T/calls"
+case $n in
+mount)
+    if [ "$1" = -p ]; then cat "$T/mounts"; exit 0; fi
+    # mount -t zfs DS DIR: the dataset as a run left it, the keys in it.
+    [ "$1 $2" = "-t zfs" ] && mkdir -p "$4/bko-bs1-keys" ;;
+umount) ;;
+zpool)
+    case $1 in
+    list)
+        if [ "$2" = -vHP ]; then cat "$T/vdevs.$3" 2>/dev/null; exit; fi
+        if [ $# -eq 5 ]; then grep -qx "$5" "$T/pools"; exit; fi
+        cat "$T/pools" ;;
+    export|destroy) ;;
+    esac ;;
+zfs) for a; do p=$a; done; cat "$T/datasets.$p" 2>/dev/null ;;
+mdconfig) [ "$1" = -l ] && echo "md0 md3" ;;
+sysctl) [ "$2" = kern.disks ] && echo "nda0 da0" ;;
+esac
+exit 0
+"""
+
+
+class LiveDown(unittest.TestCase):
+    """live_down and keys_off against stub tools: only the pool on the disk
+    is exported, only the recorded md detached, and runExtCommand's key copy
+    removed from the new system before its pool goes."""
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="bs1-glive-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        (self.t / "bin").mkdir()
+        for n in ("mount", "umount", "zpool", "zfs", "mdconfig", "sysctl"):
+            exe(self.t / "bin" / n, LIVE_STUB)
+        self.w = self.t / "w"
+        self.c = self.w / "live"
+        (self.c / "mnt/tmp").mkdir(parents=True)
+        (self.t / "pools").write_text("bkoghostlive\nzroot\nstick\n")
+        (self.t / "vdevs.zroot").write_text("zroot\t31G\n\t/dev/nda0p4\t31G\n")
+        (self.t / "vdevs.stick").write_text("stick\t28G\n\t/dev/da0p3\t28G\n")
+        (self.t / "vdevs.bkoghostlive").write_text("bkoghostlive\t8G\n\t/dev/md3\t8G\n")
+        (self.t / "datasets.zroot").write_text("zroot\nzroot/ROOT\nzroot/ROOT/default\nzroot/tmp\nzroot/home\n")
+        (self.t / "datasets.stick").write_text("stick\nstick/tmp\n")
+        self.stick_tmp = self.t / "sticktmp"
+        (self.stick_tmp / "bko-bs1-keys").mkdir(parents=True)
+        self.mdf = self.t / "ghostbsd-live.md"
+        self.mdf.write_text("md3\n")
+        (self.w / "arc0").write_text("4294967296\n")
+
+    def mounts(self, tmp_mounted=True):
+        c = self.c
+        rows = [("/dev/da0p2", "/", "ufs"), ("bkoghostlive", c, "zfs"), ("devfs", c / "dev", "devfs"),
+                ("tmpfs", c / "tmp", "tmpfs"), ("zroot/ROOT/default", c / "mnt", "zfs"),
+                ("stick/tmp", self.stick_tmp, "zfs")]
+        if tmp_mounted:
+            rows.append(("zroot/tmp", c / "mnt/tmp", "zfs"))
+        (self.t / "mounts").write_text("".join(f"{a}\t{b}\t{f}\trw\t0\t0\n" for a, b, f in rows))
+
+    def live_down(self):
+        fns = "".join(sh_function(TEXT, n) for n in ("disk_of", "pool_on", "keys_off", "mounts_under", "live_down"))
+        script = f'W="{self.w}" C="{self.c}" MDF="{self.mdf}" LIVEPOOL=bkoghostlive\n{fns}live_down nda0'
+        r = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=20,
+                           env={"PATH": f"{self.t}/bin:{os.environ['PATH']}"})
+        calls = (self.t / "calls").read_text().splitlines()
+        return r, [c for c in calls if not c.startswith(("mount -p", "zpool list", "zfs list", "mdconfig -l", "sysctl -n"))]
+
+    def test_pool_on(self):
+        fns = "".join(sh_function(TEXT, n) for n in ("disk_of", "pool_on"))
+        for pool, disk, want in (("zroot", "nda0", 0), ("stick", "nda0", 1), ("zroot", "da0", 1), ("stick", "da0", 0),
+                                 ("bkoghostlive", "nda0", 1), ("nopool", "nda0", 1)):
+            r = subprocess.run(["sh", "-c", f"{fns}pool_on {disk} {pool}"], capture_output=True, text=True, timeout=10,
+                               env={"PATH": f"{self.t}/bin:{os.environ['PATH']}"})
+            self.assertEqual(r.returncode, want, (pool, disk))
+
+    def test_the_pool_on_the_disk_and_the_recorded_md_alone(self):
+        keys = self.c / "mnt/tmp/bko-bs1-keys"
+        keys.mkdir()
+        (keys / "ssh_host_ed25519_key").write_text("x")
+        self.mounts()
+        r, calls = self.live_down()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(keys.exists())
+        self.assertIn(f"  {keys} removed", r.stdout)
+        # The stick's own pool and its files are left alone.
+        self.assertTrue((self.stick_tmp / "bko-bs1-keys").is_dir())
+        self.assertEqual(calls, [f"umount -f {self.c}/tmp", f"umount -f {self.c}/mnt/tmp", f"umount -f {self.c}/mnt",
+                                 f"umount -f {self.c}/dev", f"umount -f {self.c}", "zpool export -f zroot",
+                                 "zpool destroy -f bkoghostlive", "mdconfig -d -u md3", "sysctl vfs.zfs.arc.max=4294967296"])
+        self.assertFalse(self.mdf.exists())
+        self.assertFalse((self.w / "arc0").exists())
+
+    def test_keys_in_an_unmounted_tmp_dataset(self):
+        self.mounts(tmp_mounted=False)
+        r, calls = self.live_down()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("  zroot/tmp: bko-bs1-keys removed", r.stdout)
+        self.assertEqual(calls[:2], [f"mount -t zfs zroot/tmp {self.w}/kmnt", f"umount {self.w}/kmnt"])
+        self.assertFalse((self.w / "kmnt").exists())
+        self.assertIn("zpool export -f zroot", calls)
+        self.assertNotIn("zpool export -f stick", calls)
+
+    def test_an_md_not_recorded_is_left(self):
+        self.mdf.write_text("md7\n")
+        self.mounts()
+        r, calls = self.live_down()
+        self.assertFalse([c for c in calls if c.startswith("mdconfig -d")])
+        self.assertFalse(self.mdf.exists())
 
 
 @unittest.skipUnless(BASH and BSDTAR, "needs bash and bsdtar")
@@ -415,6 +568,20 @@ class Adopt(unittest.TestCase):
         r = self.adopt("", ["desktop_autologin", "bsd_desktop_note"], "bsd_desktop_note")
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         self.assertIn("LightDM logs nobody in", r.stdout)
+
+    def test_be_note_never_stops_adopt(self):
+        exe(self.t / "bin/mount", "#!/bin/sh\nprintf 'zroot/ROOT/default\t/\tzfs\trw\t0\t0\n'\n")
+        exe(self.t / "bin/bectl", "#!/bin/sh\nexit 1\n")
+        r = self.adopt("", ["bsd_be_note"], "bsd_be_note; echo after")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["boot environments: unknown (bectl list failed)", "after"])
+        exe(self.t / "bin/bectl", "#!/bin/sh\n[ \"$2\" = -H ] && printf 'default\tNR\t/\t1G\t2026\n'\nexit 0\n")
+        r = self.adopt("", ["bsd_be_note"], "bsd_be_note")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "boot environments: 1 (bectl list)\n", ""))
+        exe(self.t / "bin/bectl", "#!/bin/sh\nprintf 'default\tNR\t/\t1G\t2026\n'\nprintf 'old\t-\t-\t1G\t2026\n'\n")
+        r = self.adopt("", ["bsd_be_note"], "bsd_be_note")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("2 boot environments (bectl list)", r.stderr)
 
     def test_bs1_common_freebsd_has_the_same(self):
         a = re.search(r"^desktop_autologin\(\) {\n.*?^}\n", (BS1 / "bs1-adopt").read_text(), re.M | re.S).group(0)

@@ -321,6 +321,8 @@ for L in "${layouts[@]}"; do
         media=$B/freebsd/media/offline/packagesite.pkg tmpw=/tmp/bko-bs1-install
     fi
     echo "== $c: $bs $SERIAL $L (detached)"
+    # The md devices before the run: the GhostBSD live system's md must be gone after it.
+    mds0=$(on backotter 'mdo mdconfig -l' </dev/null 2>/dev/null | tr -d '\r') || mds0=
     t0=$SECONDS
     set +e
     on backotter "$run" </dev/null >"$W/bootstrap-$L.start" 2>&1
@@ -345,7 +347,7 @@ for L in "${layouts[@]}"; do
     check "$L: BootNext is the new $label entry Boot${entry:-?}, on the ESP's loader" \
         sh -c "test -n '$entry' && grep -qx 'BootNext *: *$entry' '$W/efibootmgr-$L.txt' && grep -A1 -E '^[+ ]?Boot${entry}[* ] $label ' '$W/efibootmgr-$L.txt' | grep -qiE '$file'"
     check "$L: nothing of nda0 mounted, no pool imported, no GELI attached, /mnt/bko-install and the live system gone" \
-        on backotter "! mount -p | grep -q '^/dev/nda0' && test -z \"\$(mdo zpool list -H 2>/dev/null)\" && test -z \"\$(mdo geli status -s 2>/dev/null)\" && test ! -e /mnt/bko-install && ! mount -p | grep -q /tmp/bko-bs1-ghost && test ! -e /tmp/bko-bs1-ghost/live && test ! -s /var/run/backotter/ghostbsd-live.md" </dev/null
+        on backotter "! mount -p | grep -q '^/dev/nda0' && test -z \"\$(mdo zpool list -H 2>/dev/null)\" && test -z \"\$(mdo geli status -s 2>/dev/null)\" && test ! -e /mnt/bko-install && ! mount -p | grep -q /tmp/bko-bs1-ghost && mdo sh -c 'test ! -e /tmp/bko-bs1-ghost/live && test ! -s /var/run/backotter/ghostbsd-live.md' && test \"\$(mdo mdconfig -l 2>/dev/null)\" = '$mds0'" </dev/null
     check "$L: the lane drive is still at /mnt/bs1-backup, its media readable" \
         on backotter "mount -p | grep -q '^/dev/ufs/BS1BSD[[:space:]]*/mnt/bs1-backup[[:space:]]' && mdo test -s $media" </dev/null
     check "$L: the keys and the passphrase are gone from the stick's /tmp" on backotter "mdo sh -c 'test ! -e $tmpw/keys -a ! -e $tmpw/geli'" </dev/null

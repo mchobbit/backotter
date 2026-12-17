@@ -74,13 +74,15 @@
 #     pc-sysinstall goes on past a failed runScript, so its line
 #     BACKOTTER-POST-INSTALL: OK is looked for.
 #  5. The live system taken down (mounts, pool, md, the ARC's cap), zroot
-#     exported, nothing of the disk mounted.
+#     exported, nothing of the disk mounted; runExtCommand's key copy in
+#     the new system's /tmp removed first, if a stop left it there.
 #  6. The NVRAM.  pc-sysinstall's own step runs in the chroot, where
 #     libefivar would build the device path from a mount path the chroot
 #     doesn't have, and it deletes any entry labelled GhostBSD, on any disk.
 #     So a shim, first in the chroot's PATH, passes efibootmgr's listing
-#     through and only logs its changes (pc-sysinstall's copies of
-#     loader.efi into the ESP still happen), and a kldload shim answers 0
+#     through and only logs every other call (pc-sysinstall's copies of
+#     loader.efi into the ESP still happen; the boot entries must read the
+#     same before and after pc-sysinstall), and a kldload shim answers 0
 #     for a module already in the kernel (efirt, zfs).  Then, here, as
 #     freebsd-bootstrap.sh: the entries labelled FreeBSD or GhostBSD that
 #     pointed at this disk's partitions before the wipe (or after it, made
@@ -193,6 +195,45 @@ pool_on() {
     done; then return 1; fi
     return 0
 }
+# nvram_request_ok LOG: the last create in the efibootmgr shim's LOG is
+# what the bootstrap makes itself, "-c -l FILE -L GhostBSD" (or the long
+# options) with FILE on EFI/ghostbsd/BOOTX64.EFI; why not, otherwise.
+nvram_request_ok() {
+    req=$(grep -E '(^| )(-c|--create)( |$)' "$1" 2>/dev/null | tail -n 1)
+    [ -n "$req" ] || { echo "pc-sysinstall asked efibootmgr for no entry (no -c in the shim's log): its EFI step didn't run as expected"; return 1; }
+    if ! echo "$req" | grep -Eq -- "(-L|--label) $LABEL( |\$)" || ! echo "$req" | grep -Eiq '/efi/ghostbsd/bootx64\.efi( |$)'; then
+        echo "pc-sysinstall asked for \"$req\", not a $LABEL entry on EFI/ghostbsd/BOOTX64.EFI"; return 1
+    fi
+}
+# nvram_list: the boot entries' lines, sorted (pc-sysinstall must leave them
+# as they were: the shim holds its changes).
+nvram_list() { efibootmgr -v 2>/dev/null | grep -E '^[+ ]?Boot[0-9A-Fa-f]{4}[* ] ' | sort; }
+# keys_off DISK: runExtCommand's copy of the keys (authorized_keys, the
+# fixed host key), removed from a new system on DISK still imported:
+# the post-install's trap removes it, but not when pc-sysinstall stops
+# between the two.  A pool's tmp dataset that isn't mounted is mounted here
+# for it.
+keys_off() {
+    for p in $(zpool list -H -o name 2>/dev/null); do
+        [ "$p" != "$LIVEPOOL" ] || continue
+        pool_on "$1" "$p" || continue
+        zfs list -H -r -t filesystem -o name "$p" 2>/dev/null | while read -r ds; do
+            mp=$(mount -p 2>/dev/null | awk -v s="$ds" '$1 == s && $3 == "zfs" { print $2; exit }')
+            if [ -n "$mp" ]; then
+                for k in "$mp/tmp/bko-bs1-keys" "$mp/bko-bs1-keys"; do
+                    if [ -e "$k" ]; then rm -rf "$k" && echo "  $k removed" || echo "  $k: not removed"; fi
+                done
+            elif [ "${ds##*/}" = tmp ]; then
+                mkdir -p "$W/kmnt" || continue
+                if mount -t zfs "$ds" "$W/kmnt" 2>/dev/null; then
+                    if [ -e "$W/kmnt/bko-bs1-keys" ]; then rm -rf "$W/kmnt/bko-bs1-keys" && echo "  $ds: bko-bs1-keys removed" || echo "  $ds: bko-bs1-keys not removed"; fi
+                    umount "$W/kmnt" || echo "  $W/kmnt: umount failed"
+                fi
+                rmdir "$W/kmnt" 2>/dev/null || true
+            fi
+        done
+    done
+}
 # mounts_under DIR: the mount points at or under DIR, deepest first.
 mounts_under() {
     mount -p 2>/dev/null | awk -v m="$1" '$2 == m || index($2, m "/") == 1 { print $2 }' | sort -r
@@ -201,6 +242,7 @@ mounts_under() {
 # live_down DISK: the live system and what pc-sysinstall may have left
 # imported, taken down; safe to run more than once, and after a failure.
 live_down() {
+    keys_off "$1"
     for m in $(mounts_under "$C"); do
         umount -f "$m" 2>/dev/null && echo "  $m unmounted" || echo "  $m: umount failed"
     done
@@ -281,12 +323,15 @@ if [ "${1:-}" = --run ]; then
     cat >"$T/bin/efibootmgr" <<'EOF'
 #!/bin/sh
 # BackShot1's stand-in for efibootmgr in pc-sysinstall's chroot
-# (ghostbsd-bootstrap.sh): listings pass through; a change is logged, not
-# made, and the bootstrap makes the entry outside the chroot.  (The two
-# variables are the unit tests'; pc-sysinstall runs it with neither.)
+# (ghostbsd-bootstrap.sh): a listing (no arguments, or only -v, -E, -d
+# and their long forms) passes through; anything else is logged, not made,
+# so a change in a form this doesn't know (-ca, --label=X) is held too, and
+# the bootstrap makes the entry outside the chroot.  (The two variables are
+# the unit tests'; pc-sysinstall runs it with neither.)
 for a; do
     case $a in
-    -c | --create | -B | --delete | -a | --activate | -A | --deactivate | -n | --bootnext | -N | --delete-bootnext | -o | --bootorder | -t | --set-timeout | -T | --del-timeout | -l | --loader)
+    -v | --verbose | -E | --esp | -d | --device-path) ;;
+    *)
         printf '%s\n' "$*" >>"${BKO_SHIM_LOG:-/tmp/bko/efibootmgr.log}"
         exit 0 ;;
     esac
@@ -376,9 +421,10 @@ set -e
 TMPDIR=/tmp; export TMPDIR
 # No /dev in the chroot (openssl, gpart want one).  Unmounted again, or
 # pc-sysinstall can't unmount the new system; the keys go whatever happens.
-k=/tmp/bko-bs1-keys
+k=/tmp/bko-bs1-keys dev=
+trap 'rm -rf "$k"; [ -z "$dev" ] || umount /dev' EXIT
 mount -t devfs devfs /dev
-trap 'rm -rf "$k"; umount /dev' EXIT
+dev=1
 for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub; do
     [ -s "$k/$f" ] || { echo "post-install: no $k/$f (runExtCommand's copy)"; exit 1; }
 done
@@ -443,6 +489,7 @@ EOF
     done
 
     step "pc-sysinstall -c (zfs on $DISK; GhostBSD's live system copied by cpdup)"
+    nvram_list >"$W/nvram-pre"
     { chroot "$C" /usr/bin/env -i HOME=/root TERM=xterm \
         PATH=/tmp/bko/bin:/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin \
         /usr/local/sbin/pc-sysinstall -c /tmp/bko/pcinstall.cfg 2>&1; echo $? >"$W/pc.rc"; } |
@@ -452,6 +499,13 @@ EOF
     for l in efibootmgr kldload; do
         if [ -s "$T/$l.log" ]; then echo "  the $l shim was asked:"; sed 's/^/    /' "$T/$l.log"; cp "$T/$l.log" "$W/$l.log"; else : >"$W/$l.log"; fi
     done
+    # An efibootmgr the shim didn't stand in for (a nested chroot's).
+    nvram_list >"$W/nvram-post"
+    if ! cmp -s "$W/nvram-pre" "$W/nvram-post"; then
+        echo "the boot entries changed while pc-sysinstall ran, past the shim:"
+        diff "$W/nvram-pre" "$W/nvram-post" | sed 's/^/  /'
+        exit 1
+    fi
     if [ "$pcrc" != 0 ]; then
         echo "pc-sysinstall failed (exit $pcrc); its log ($PCLOG), the end:"
         tail -n 40 "$PCLOG" 2>/dev/null || true
@@ -473,11 +527,7 @@ EOF
 
     step "the NVRAM entry"
     # What pc-sysinstall asked for: "efibootmgr -c -l FILE -L GhostBSD".
-    req=$(grep -E '(^| )(-c|--create)( |$)' "$W/efibootmgr.log" | tail -n 1)
-    [ -n "$req" ] || { echo "pc-sysinstall asked efibootmgr for no entry (the shim's log is empty): its EFI step didn't run as expected"; exit 1; }
-    if ! echo "$req" | grep -Eq -- "(-L|--label) $LABEL( |\$)" || ! echo "$req" | grep -Eiq '/efi/ghostbsd/bootx64\.efi( |$)'; then
-        echo "pc-sysinstall asked for \"$req\", not a $LABEL entry on EFI/ghostbsd/BOOTX64.EFI"; exit 1
-    fi
+    nvram_request_ok "$W/efibootmgr.log" || exit 1
     esp=$(gpart show -p "$DISK" | awk '$4 == "efi" { print $3; exit }')
     [ -n "$esp" ] || { echo "the install made no ESP on $DISK"; exit 1; }
     mkdir -p "$W/esp"

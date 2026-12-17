@@ -281,6 +281,25 @@ class Shims(unittest.TestCase):
         self.assertEqual(r.stdout, "real geom_uzip\n")
         self.assertEqual(len(self.log.read_text().splitlines()), 2)
 
+    def test_umount_names_the_chroot_s_mount(self):
+        # umount(8) matches names in the whole mount table first: "/mnt" and
+        # "/dev" would be the stick's own.  Paths go as the stick sees them.
+        self.assertIn("r=${BKO_LIVE_ROOT:-/tmp/bko-bs1-ghost/live}", TEXT)
+        self.assertIn("W=/tmp/bko-bs1-ghost\nC=$W/live\n", TEXT)
+        exe(self.t / "real", '#!/bin/sh\nfor a; do echo "[$a]"; done\n')
+        for args, want in ((["-f", "/mnt"], ["-f", "/L/mnt"]), (["/mnt/dev"], ["/L/mnt/dev"]),
+                           (["/mnt/boot/efi/"], ["/L/mnt/boot/efi"]), (["/dev"], ["/L/dev"]), (["/"], ["/L"]),
+                           (["-f", "/dev/null"], ["-f", "/dev/null"]), (["/dev/nosuchdisk"], ["/L/dev/nosuchdisk"]),
+                           (["-F", "/etc/fstab", "/mnt"], ["-F", "/etc/fstab", "/L/mnt"]),
+                           (["-t", "zfs", "-a"], ["-t", "zfs", "-a"]), (["a b"], ["a b"])):
+            p = self.t / "umount"
+            exe(p, heredoc(TEXT, '    cat >"$T/bin/umount" <<\'EOF\''))
+            r = subprocess.run(["sh", str(p), *args], capture_output=True, text=True, timeout=10,
+                               env={"PATH": os.environ["PATH"], "BKO_SHIM_LOG": str(self.log),
+                                    "BKO_SHIM_REAL": str(self.t / "real"), "BKO_LIVE_ROOT": "/L"})
+            self.assertEqual(r.stdout.splitlines(), [f"[{a}]" for a in want], args)
+        self.assertEqual(len(self.log.read_text().splitlines()), 10)
+
     def nvram_ok(self, *lines):
         log = self.t / "efibootmgr.log"
         log.write_text("".join(l + "\n" for l in lines))

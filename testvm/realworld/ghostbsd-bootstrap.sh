@@ -84,7 +84,10 @@
 #     through and only logs every other call (pc-sysinstall's copies of
 #     loader.efi into the ESP still happen; the boot entries must read the
 #     same before and after pc-sysinstall), and a kldload shim answers 0
-#     for a module already in the kernel (efirt, zfs).  Then, here, as
+#     for a module already in the kernel (efirt, zfs); an umount shim
+#     names each mount point by its path outside the chroot, as umount(8)
+#     matches names in the whole mount table first (pc-sysinstall's
+#     "umount -f /mnt" took the stick's own /mnt).  Then, here, as
 #     freebsd-bootstrap.sh: the entries labelled FreeBSD or GhostBSD that
 #     pointed at this disk's partitions before the wipe (or after it, made
 #     around the shim) are deleted, "GhostBSD" is made on the new ESP's
@@ -361,7 +364,36 @@ done
 printf '%s (already in the kernel)\n' "$*" >>"${BKO_SHIM_LOG:-/tmp/bko/kldload.log}"
 exit 0
 EOF
-    chmod 755 "$T/bin/efibootmgr" "$T/bin/kldload"
+    cat >"$T/bin/umount" <<'EOF'
+#!/bin/sh
+# BackShot1's umount in pc-sysinstall's chroot (ghostbsd-bootstrap.sh).
+# umount(8) looks its argument up in the mount table by name before it
+# looks at the path, and in a chroot that table names the stick's mounts
+# as the stick sees them: pc-sysinstall's "umount -f /mnt" took the
+# stick's /mnt tmpfs (and the lane drive mounted on it), as "umount /dev"
+# would its devfs (the QEMU rehearsal).  So each absolute path goes as
+# the stick sees it, the live root's path in front, which names this
+# chroot's mount alone; a device node (/dev/...) and -F's file pass as
+# they are.  Each call is logged.  (The variables are the unit tests'.)
+r=${BKO_LIVE_ROOT:-/tmp/bko-bs1-ghost/live}
+n=$# prev=
+while [ "$n" -gt 0 ]; do
+    a=$1
+    shift
+    n=$((n - 1))
+    if [ "$prev" != -F ]; then
+        case $a in
+        /dev/*) [ -c "$a" ] || a=$r$a ;;
+        /*) a=${a%/}; a=$r$a ;;
+        esac
+    fi
+    prev=$a
+    set -- "$@" "$a"
+done
+printf '%s\n' "$*" >>"${BKO_SHIM_LOG:-/tmp/bko/umount.log}"
+exec "${BKO_SHIM_REAL:-/sbin/umount}" "$@"
+EOF
+    chmod 755 "$T/bin/efibootmgr" "$T/bin/kldload" "$T/bin/umount"
 
     # Install Station's sizes (use_zfs.py): the disk's MB less 512, the swap
     # (hw.realmem's MB, its default) and 100 on UEFI; the swap last, 0 = the
@@ -511,7 +543,7 @@ EOF
         grep --line-buffered -Ev -- "$NOISE" | tee "$W/pc.out" || true
     pcrc=$(cat "$W/pc.rc" 2>/dev/null || echo none)
     grep -Ev -- "$NOISE" "$C/tmp/.pc-sysinstall/pc-sysinstall.log" >"$PCLOG" 2>/dev/null || true
-    for l in efibootmgr kldload; do
+    for l in efibootmgr kldload umount; do
         if [ -s "$T/$l.log" ]; then echo "  the $l shim was asked:"; sed 's/^/    /' "$T/$l.log"; cp "$T/$l.log" "$W/$l.log"; else : >"$W/$l.log"; fi
     done
     # An efibootmgr the shim didn't stand in for (a nested chroot's).

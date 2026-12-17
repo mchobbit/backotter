@@ -599,6 +599,21 @@ system builds it (bs1-tools ensure). Checks:
   the staged files' bytes on the drive are unproven too. The test file was
   deleted. Logs: `~/backotter-work/freebsd-bs1/a100-f3-20261217/`.
 
+**F3 PASS 2026-12-17, on a second drive.** The user put a 128 GB PNY USB
+2.0 flash drive (da1, ident 0719940DA82A3D44, an Ubuntu installer before)
+straight into an A100 port (uhub0, no hub) and said yes to formatting it;
+the card reader is gone. `LANE_SERIAL` is now 0719940DA82A3D44.
+`format-lane --yes` made it GPT + UFS2 SU+J `/dev/ufs/BS1BSD`. 4 GiB of
+`/dev/random` written to it (862 s, 5.0 MB/s: a slow drive) hashed
+f27c6ef7... as written and the same after a remount. PASS, and no new
+CRC error (dmesg still 49, all from the reader). `stage --rescue` from
+the same TOOLS_DIR then staged `backshot1/` (bko-holt 0.2.6 from
+da041521, rustic 0.12.0+backotter.8, `freebsd/media`) and exited 0. The
+drive takes no SYNCHRONIZE CACHE (da(4): "Mode page 8 missing"), so it
+must be unmounted (`release-drive`) before it is pulled. The re0 and
+refusal checks above stand (they don't depend on the drive). Logs:
+`~/backotter-work/freebsd-bs1/a100-f3b-20261217/`.
+
 **F4 done 2026-11-27 (b7e5db3).** `other::freebsd::report_only` still
 reads the disks it leaves out (to tell which mounts are theirs), then
 drops their entries, GEOM labels, mounts, fstab entries and swaps, every

@@ -108,6 +108,52 @@ HOST = "WHERE=host\nHOST=g3.local\n"
 RESCUE = "WHERE=rescue\nRESCUE=10.9.8.7\n"
 
 
+# bko-stick-backup's output on g3, 2026-12-17 (runs/20261217-143558-
+# roundtrip-lib-debian13/backup.out), the lines that name snapshots, the
+# stamp and the machine: rustic's short ID, "this run's snapshot", the ID
+# it has once its tag is removed (the one restorable.json names), and the
+# restorable.json write's own arguments, echoed.
+RUN1_SNAP, RUN1_CHECKED = ("559d042778bcf7b09db879a2741cb12741c09e3f30234a650a63fd0e24ab8f2c",
+                           "8ffb69d86af7e4da103b75ccf8937b28a729bef38c85bd5b34c30b6c414a78a5")
+RUN1_STAMP, MID = "20261217-143803", "root-61c3a7b0-b42a-41f8-8a18-6bd9937b61b4"
+REAL_BACKUP_OUT = """\
+[INFO] snapshot 559d0427 successfully saved.
+1 snapshot(s)
+
+total: 1 snapshot(s)
+14:49:19   exit 0 after 1 s
+14:49:19 this run's snapshot: 559d042778bcf7b09db879a2741cb12741c09e3f30234a650a63fd0e24ab8f2c (tagged bko-unchecked until its read-back passes)
+[INFO] 1 snapshots have been rewritten
+14:50:15   exit 0 after 0 s
+14:50:16 checked: snapshot 559d042778bcf7b09db879a2741cb12741c09e3f30234a650a63fd0e24ab8f2c is now 8ffb69d86af7e4da103b75ccf8937b28a729bef38c85bd5b34c30b6c414a78a5, with no bko-unchecked tag
+    doc = {"format": "backotter-stick-restorable", "schema": 1, "stamp": sys.argv[2],
+         "machine": sys.argv[3], "snapshot": sys.argv[4],
+os.close(d) /mnt/bko-stick-backup/restorable.json 20261217-143803 backotter/machines/root-61c3a7b0-b42a-41f8-8a18-6bd9937b61b4 8ffb69d86af7e4da103b75ccf8937b28a729bef38c85bd5b34c30b6c414a78a5 0
+14:50:19 RESULT: PASS
+14:50:19 Logs: backotter/machines/root-61c3a7b0-b42a-41f8-8a18-6bd9937b61b4/logs/20261217-143803 on the stick's BKOBACKUP partition.
+Done: the backup is checked.  You can shut down and remove the stick.
+"""
+# The run again: a second backup into the same BKOBACKUP, its own stamp and IDs.
+RUN2_SNAP, RUN2_CHECKED, RUN2_STAMP = "a1" * 32, "b2" * 32, "20261217-171500"
+RUN2_BACKUP_OUT = (REAL_BACKUP_OUT.replace(RUN1_SNAP, RUN2_SNAP).replace(RUN1_CHECKED, RUN2_CHECKED)
+                   .replace(RUN1_STAMP, RUN2_STAMP).replace("559d0427", RUN2_SNAP[:8]))
+# The failed run's baseline (its hash-before.txt, shortened).
+HASH_BEFORE = "STAT written=0 discarded=0\nHASH sda first 17f930fa\nHASH sda last 05280a35\nHASH sda3 first 43c07130\n"
+
+
+def restorable_resp(stamp=RUN1_STAMP, snap=RUN1_CHECKED, machine="backotter/machines/" + MID, doc=None, logdirs=None):
+    """The restorable action's answer: restorable.json as bko-stick-backup
+    writes it (or DOC, a dict or raw text), and the stick's log folders."""
+    if doc is None:
+        doc = {"format": "backotter-stick-restorable", "schema": 1, "stamp": stamp, "machine": machine,
+               "snapshot": snap, "written": "2026-12-17T14:50:18Z"}
+    raw = doc if isinstance(doc, str) else json.dumps(doc, indent=2) + "\n"
+    if logdirs is None:
+        logdirs = [f"backotter/machines/{MID}/logs/{RUN1_STAMP}", f"backotter/machines/{MID}/logs/{stamp}"]
+    b64 = __import__("base64").b64encode(raw.encode()).decode() if raw else ""
+    return f"RESTORABLE={b64}\n" + "".join(f"LOGDIR={d}\n" for d in dict.fromkeys(logdirs))
+
+
 def exe(p, text):
     p.write_text(text)
     p.chmod(p.stat().st_mode | stat.S_IXUSR)
@@ -1475,7 +1521,8 @@ class Roundtrip(Base):
         self.resp("disk_hash", "STAT written=0 discarded=0\nHASH 1 head=aa tail=bb\n")
         self.resp("manifest", "open=0\nmanifest=0\nclose=0\n")
         self.resp("jobrc", "RC=0\n")
-        self.resp("fetch-backup.out", "snapshot: 0123abcd saved\nRESULT: PASS\n")
+        self.resp("fetch-backup.out", REAL_BACKUP_OUT)
+        self.resp("restorable", restorable_resp())
         self.resp("fetch-restore.out", "RESULT: PASS\n")
         self.resp("p4_written", "P4_WRITTEN=5\n")
         snaps = __import__("base64").b64encode(json.dumps([{"id": "0123abcd"}]).encode()).decode()
@@ -1507,8 +1554,10 @@ class Roundtrip(Base):
         r = self.rt()
         self.assertEqual(r.returncode, 0, r.stderr[-3000:])
         self.assertIn("result=PASS", self.mark("rt-lib-debian13"))
+        self.assertIn(f"snapshot={RUN1_CHECKED}\nmachine={MID}\n", self.mark("rt-lib-debian13"))
+        self.assertIn(f"ssh backotter@10.9.8.7 sudo restorable {STICK}", self.log())
         a = self.acts()
-        order = ["disk_hash", "manifest", "bg", "bg", "disk_hash", "closed", "wipe", "p4_written", "bg", "bg",
+        order = ["disk_hash", "manifest", "bg", "bg", "restorable", "disk_hash", "closed", "wipe", "p4_written", "bg", "bg",
                  "p4_written", "key_test", "bko_check", "key_lend", "reboot", "wait-host", "key_scrub", "tool_run",
                  "to-stick --no-drive", "key_drop", "bko_check", "bg", "manifest"]
         i = 0
@@ -1520,8 +1569,8 @@ class Roundtrip(Base):
         self.assertIn(f"ssh backotter@10.9.8.7 sudo wipe {INTERNAL} {STICK}", log)
         bg = [l.split(" bg ", 1)[1] for l in log if " bg " in l]
         self.assertEqual(bg, ["backup-dry stick_backup dry nvme0n1p3_crypt", "backup stick_backup real nvme0n1p3_crypt",
-                              "restore-dry stick_restore dry 0123abcd nvme0n1p3_crypt",
-                              "restore stick_restore real 0123abcd nvme0n1p3_crypt",
+                              f"restore-dry stick_restore dry {RUN1_CHECKED} nvme0n1p3_crypt",
+                              f"restore stick_restore real {RUN1_CHECKED} nvme0n1p3_crypt",
                               "backup-check stick_backup dry nvme0n1p3_crypt"])
         # Secrets went on stdin only; the disk key is the drive's, everywhere.
         self.assertNotIn(DRIVE_KEY.decode(), "\n".join(log))
@@ -1580,6 +1629,163 @@ class Roundtrip(Base):
         self.assertEqual(r.returncode, 6, r.stderr[-3000:])
         self.assertFalse(any(" wipe " in l for l in self.log()), "no wipe after a failed check")
 
+    # --- the snapshot: restorable.json, checked against the output ---------
+
+    def no_snapshot(self, why):
+        (self.t / "log").unlink(missing_ok=True)  # this run's actions alone
+        r = self.rt()
+        self.assertEqual(r.returncode, 6, r.stderr[-3000:])
+        self.assertIn(why, r.stderr)
+        self.assertIn("snapshot can't be told", r.stderr)
+        a = self.acts()
+        self.assertNotIn("wipe", a)
+        self.assertEqual(a.count("bg"), 2, "no restore started")
+        self.assertIsNone(self.mark("rt-lib-debian13"))
+        return r
+
+    def test_snapshot_from_restorable_not_rustics_short_id(self):
+        """g3, 2026-12-17: the output has no "snapshot: ID" line; the ID
+        restored is restorable.json's, the checked one (8ffb69d8), never
+        rustic's 559d0427 nor the read-back's JSON."""
+        r = self.rt()
+        self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+        self.assertIn(f"the backup: snapshot {RUN1_CHECKED} of {MID} (restorable.json, stamp {RUN1_STAMP})", r.stderr)
+        self.assertFalse(any(RUN1_SNAP in l for l in self.log()))
+
+    def test_no_restorable_json(self):
+        self.resp("restorable", restorable_resp(doc=""))
+        self.no_snapshot("partition 4 has none")
+
+    def test_restorable_action_fails(self):
+        self.resp("restorable", "", rc=1)
+        r = self.rt()
+        self.assertEqual(r.returncode, 1, r.stderr[-3000:])
+        self.assertIn("can't read partition 4's restorable.json", r.stderr)
+        self.assertNotIn("wipe", self.acts())
+
+    def test_restorable_not_json(self):
+        self.resp("restorable", restorable_resp(doc="{not json"))
+        self.no_snapshot("not JSON")
+
+    def test_restorable_other_format_or_schema(self):
+        for doc in ({"format": "backotter-stick-restorable", "schema": 2, "stamp": RUN1_STAMP,
+                     "machine": "backotter/machines/" + MID, "snapshot": RUN1_CHECKED},
+                    {"format": "something-else", "schema": 1}, [1, 2]):
+            with self.subTest(doc=doc):
+                self.resp("restorable", restorable_resp(doc=json.dumps(doc)))
+                self.no_snapshot("not format backotter-stick-restorable, schema 1")
+
+    def test_restorable_an_earlier_runs(self):
+        """restorable.json still names an earlier backup (this run's write
+        didn't land): its stamp isn't the output's."""
+        self.resp("fetch-backup.out", RUN2_BACKUP_OUT)
+        self.no_snapshot(f"not this run's ({RUN2_STAMP}, backotter/machines/{MID})")
+
+    def test_restorable_another_machine(self):
+        self.resp("restorable", restorable_resp(machine="backotter/machines/root-other"))
+        self.no_snapshot("not this run's")
+
+    def test_restorable_snapshot_not_the_checked_one(self):
+        self.resp("restorable", restorable_resp(snap=RUN1_SNAP))
+        self.no_snapshot("the output's checked one 8ffb69d8")
+        self.resp("restorable", restorable_resp(snap="8ffb69d8"))
+        self.no_snapshot("isn't an ID")
+
+    def test_restorable_partial_or_degraded(self):
+        for k, v in (("partial", 3), ("degraded", ["degraded:md0"])):
+            with self.subTest(k=k):
+                doc = {"format": "backotter-stick-restorable", "schema": 1, "stamp": RUN1_STAMP,
+                       "machine": "backotter/machines/" + MID, "snapshot": RUN1_CHECKED, k: v}
+                self.resp("restorable", restorable_resp(doc=doc))
+                self.no_snapshot(f"the backup is {k}")
+
+    def test_no_log_folder_on_the_stick(self):
+        self.resp("restorable", restorable_resp(logdirs=[f"backotter/machines/{MID}/logs/20261216-000000"]))
+        self.no_snapshot(f"the stick has no backotter/machines/{MID}/logs/{RUN1_STAMP}")
+
+    def test_output_checked_another_snapshot(self):
+        self.resp("fetch-backup.out", REAL_BACKUP_OUT.replace(f"checked: snapshot {RUN1_SNAP}", "checked: snapshot " + "c3" * 32))
+        self.no_snapshot("not this run's snapshot 559d0427")
+
+    def test_output_lines_not_one_each(self):
+        twice = REAL_BACKUP_OUT.replace("14:50:19 RESULT", "14:50:19 Logs: backotter/machines/x/logs/20261217-000000 on the stick's BKOBACKUP partition.\n14:50:19 RESULT")
+        for out, why in ((REAL_BACKUP_OUT.replace("this run's snapshot", "the snapshot"), "0 \"this run's snapshot\" lines"),
+                         (twice, '2 "Logs:" lines'),
+                         (REAL_BACKUP_OUT.replace("14:50:16 checked:", "14:50:16 chequed:"), '0 "checked: snapshot" lines')):
+            with self.subTest(why=why):
+                self.resp("fetch-backup.out", out)
+                self.no_snapshot(why)
+
+    # --- run again after a stop ---------------------------------------------
+
+    def earlier(self, name="20261217-143558-roundtrip-lib-debian13", hashes=HASH_BEFORE, wipe=False):
+        d = self.base / "runs" / name
+        d.mkdir(parents=True)
+        (d / "backup.out").write_text(REAL_BACKUP_OUT)
+        if hashes is not None:
+            (d / "hash-before.txt").write_text(hashes)
+        if wipe:
+            (d / "wipe.txt").write_text("")
+        return d
+
+    def test_again_after_the_backup(self):
+        """g3, 2026-12-17: the run stopped after its PASS backup.  Run again
+        it does it all again: a fresh baseline (which the stopped run's
+        must match), manifest and dry run, a second backup whose own
+        snapshot (restorable.json's, this run's stamp) is the one restored."""
+        self.earlier()
+        # Another boot's write counters: not compared across runs.
+        self.resp("disk_hash", HASH_BEFORE.replace("written=0", "written=12"))
+        self.resp("fetch-backup.out", RUN2_BACKUP_OUT)
+        self.resp("restorable", restorable_resp(stamp=RUN2_STAMP, snap=RUN2_CHECKED))
+        r = self.rt()
+        self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+        self.assertIn("the internal disk is as the earlier run 20261217-143558-roundtrip-lib-debian13's baseline had it", r.stderr)
+        self.assertIn(f"snapshot={RUN2_CHECKED}\n", self.mark("rt-lib-debian13"))
+        a = self.acts()
+        self.assertEqual(a[:5], ["put_secret", "put_secret", "put_tools", "disk_hash", "manifest"])
+        bg = [l.split(" bg ", 1)[1] for l in self.log() if " bg " in l]
+        self.assertEqual(bg[:4], ["backup-dry stick_backup dry nvme0n1p3_crypt", "backup stick_backup real nvme0n1p3_crypt",
+                                  f"restore-dry stick_restore dry {RUN2_CHECKED} nvme0n1p3_crypt",
+                                  f"restore stick_restore real {RUN2_CHECKED} nvme0n1p3_crypt"])
+        # The stopped run's files stay as they were.
+        self.assertEqual((self.base / "runs" / "20261217-143558-roundtrip-lib-debian13" / "backup.out").read_text(), REAL_BACKUP_OUT)
+
+    def test_again_disk_not_as_the_earlier_baseline(self):
+        """The stopped run's backup was never proved to write nothing: a
+        baseline that differs now stops before anything else."""
+        self.earlier()
+        self.resp("disk_hash", HASH_BEFORE.replace("43c07130", "deadbeef"))
+        r = self.rt()
+        self.assertEqual(r.returncode, 6, r.stderr[-3000:])
+        self.assertIn("isn't as the earlier run 20261217-143558-roundtrip-lib-debian13's baseline had it", r.stderr)
+        a = self.acts()
+        self.assertNotIn("bg", a)
+        self.assertNotIn("manifest", a)
+
+    def test_again_earlier_without_a_baseline(self):
+        """A stopped run that never took its baseline has nothing to match."""
+        self.earlier(hashes=None)
+        self.earlier("20261217-150000-roundtrip-lib-debian13", hashes="STAT written=0 discarded=0\n")
+        r = self.rt()
+        self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+        self.assertNotIn("baseline had it", r.stderr)
+
+    def test_again_refused_after_a_wipe(self):
+        self.earlier(wipe=True)
+        r = self.rt()
+        self.assertEqual(r.returncode, 3, r.stderr[-3000:])
+        self.assertIn("got to the wipe", r.stderr)
+        self.assertEqual(self.log(), [])
+
+    def test_runs_before_the_install_dont_count(self):
+        """Runs older than the row's install marker are another install's."""
+        (self.base / "state" / "installed-lib-debian13").write_text(f"run={DEB_RUN}\nstamp=20261217T160000Z\n")
+        self.earlier(wipe=True, hashes="HASH sda first 00000000\n")
+        r = self.rt()
+        self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+        self.assertNotIn("earlier run", r.stderr)
+
     def test_restored_system_never_up(self):
         """The first boot hangs (a prompt): exit 4, the key still lent."""
         (self.t / "after-reboot").write_text("WHERE=none\n")
@@ -1634,6 +1840,62 @@ dd if=/dev/zero of="${{@: -1}}" bs=512 count=1 conv=notrunc status=none
     def lib(self, script):
         return subprocess.run([BASH, "-c", 'BS1_D7_LIB=1; eval "$RLIB"\n' + script], capture_output=True, text=True,
                               env=dict(self.renv, RLIB=self.rlib), timeout=60)
+
+    def p4_fakes(self, findmnt="#!/bin/sh\nexit 1\n"):
+        """Partition 4 of the stick (a file here): a btrfs labelled
+        BKOBACKUP whose files are p4fs; mount copies them, both log."""
+        part = self.t / "sys" / "block" / "disk" / "disk4"
+        part.mkdir(parents=True)
+        (part / "partition").write_text("4\n")
+        exe(self.bin / "blkid", '#!/bin/sh\ncase "$*" in *TYPE*) echo btrfs ;; *LABEL*) echo BKOBACKUP ;; esac\n')
+        exe(self.bin / "findmnt", findmnt)
+        exe(self.bin / "mount", f'#!/bin/bash\necho "mount $*" >>"{self.t}/mounts"\ncp -a "{self.t}/p4fs/." "${{@: -1}}"\n')
+        exe(self.bin / "umount", f'#!/bin/sh\necho "umount $*" >>"{self.t}/mounts"\n')
+        fs = self.t / "p4fs"
+        (fs / "backotter" / "machines" / MID / "logs" / RUN1_STAMP).mkdir(parents=True)
+        (fs / "backotter" / "machines" / MID / "logs" / "20261217-171500").mkdir()
+        (fs / "backotter" / "machines" / MID / "logs" / "a-file").write_text("x")
+        return fs
+
+    def test_restorable_reads_partition_4_read_only(self):
+        fs = self.p4_fakes()
+        doc = '{\n  "format": "backotter-stick-restorable",\n  "schema": 1\n}\n'
+        (fs / "restorable.json").write_text(doc)
+        r = self.lib(f"restorable {STICK}")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout.splitlines()
+        self.assertEqual(out[0], "RESTORABLE=" + __import__("base64").b64encode(doc.encode()).decode())
+        self.assertEqual(sorted(out[1:]), [f"LOGDIR=backotter/machines/{MID}/logs/{RUN1_STAMP}",
+                                           f"LOGDIR=backotter/machines/{MID}/logs/20261217-171500"])
+        self.assertEqual((self.t / "mounts").read_text().splitlines(),
+                         [f"mount -t btrfs -o ro,rescue=nologreplay /dev/disk4 {self.w}/rj", f"umount {self.w}/rj"])
+
+    def test_restorable_none(self):
+        self.p4_fakes()
+        r = self.lib(f"restorable {STICK}")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines()[0], "RESTORABLE=")
+
+    def test_restorable_partition_4_mounted_elsewhere(self):
+        """Another mount of partition 4 stops it; a stick tool's own
+        (/mnt/bko-*) is taken down first, as bko_check does."""
+        self.p4_fakes(findmnt="#!/bin/sh\ncase \"$*\" in *TARGET,OPTIONS*) echo /media/x rw ;; *TARGET*) echo /media/x ;; esac\n")
+        r = self.lib(f"restorable {STICK}")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("/dev/disk4 is mounted: /media/x rw", r.stderr)
+        self.assertFalse((self.t / "mounts").exists())
+        exe(self.bin / "findmnt", f'#!/bin/sh\ncase "$*" in *TARGET*) [ -e "{self.t}/mounts" ] || echo /mnt/bko-stick-backup ;; *) [ ! -e "{self.t}/mounts" ] ;; esac\n')
+        r = self.lib(f"restorable {STICK}")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.t / "mounts").read_text().splitlines()[0], "umount /mnt/bko-stick-backup")
+
+    def test_restorable_not_bkobackup(self):
+        self.p4_fakes()
+        exe(self.bin / "blkid", '#!/bin/sh\ncase "$*" in *TYPE*) echo ext4 ;; *LABEL*) echo BKOBACKUP ;; esac\n')
+        r = self.lib(f"restorable {STICK}")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("isn't a btrfs labelled BKOBACKUP", r.stderr)
+        self.assertFalse((self.t / "mounts").exists())
 
     def test_g3_here(self):
         exe(self.bin / "lsblk", '#!/bin/sh\necho S7XMNF0Y787118\necho FC012A3B5455B\n')

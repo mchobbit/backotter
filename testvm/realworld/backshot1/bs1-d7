@@ -66,7 +66,12 @@
 #                                 manifest, bko-stick-backup, writes-nothing,
 #                                 ERASES the internal disk, bko-stick-restore,
 #                                 the key lent for the first boot, unlock,
-#                                 hold, xcheck, the manifest again, compared
+#                                 hold, xcheck, the manifest again, compared.
+#                                 The snapshot restored: restorable.json's,
+#                                 checked against the backup's output.  Run
+#                                 again after a stop, it does it all again
+#                                 (a second snapshot), every proof fresh;
+#                                 refused once a stopped run got to the wipe
 #   bs1-d7 status                 the markers, the lent key, the copies
 #   bs1-d7 restore-label          takes a lent key back by hand (wherever g3
 #                                 is): the key partition zeroed, then (from
@@ -657,6 +662,94 @@ boot_same() {
         refuse "g3's kernel started at $(date -u -d "@$boot" +%H:%M:%SZ) (up ${up} s), not between $OLD's lend ($(date -u -d "@$OLD_LO" +%H:%M:%SZ)) and scrub ($(date -u -d "@$OLD_HI" +%H:%M:%SZ)): not that run's boot"
     fi
     say "g3 is on $OLD's boot: its kernel started at $(date -u -d "@$boot" +%H:%M:%SZ), between the lend and the scrub (boot id $(val BOOT_ID boot.txt))"
+}
+
+# --- roundtrip's backup ---------------------------------------------------------
+# backup_snap: SNAP, MACHINE and STAMP of the backup this run made, from
+# partition 4's restorable.json (RUN/restorable.txt, the restorable
+# action's output), which bko-stick-backup writes last, after a PASS, with
+# the snapshot it checked.  Its format and schema, and three agreements
+# with RUN/backup.out: its stamp and machine are the ones the output's
+# "Logs: backotter/machines/ID/logs/STAMP" names (this run's, not an
+# earlier backup's), that log folder is on the stick, and its snapshot is
+# the one "checked: snapshot X is now Y" names, where X is "this run's
+# snapshot".  A partial or degraded backup isn't D7's.
+backup_snap() {
+    local out
+    out=$(python3 -B - "$RUN/backup.out" "$RUN/restorable.txt" <<'PY'
+import base64, json, re, sys
+def fail(m):
+    print("restorable.json: " + m, file=sys.stderr)
+    sys.exit(1)
+out = open(sys.argv[1], encoding="utf-8", errors="replace").read().splitlines()
+rx = open(sys.argv[2], encoding="utf-8", errors="replace").read().splitlines()
+T, H = r"(?:\d\d:\d\d:\d\d )?", "[0-9a-f]{64}"
+def lines(pat, what):
+    m = [x for x in (re.fullmatch(T + pat, l) for l in out) if x]
+    if len(m) != 1:
+        fail("the backup's output has %d %s lines, not one" % (len(m), what))
+    return m[0]
+logs = lines(r"Logs: (backotter/machines/([A-Za-z0-9._-]+))/logs/(\d{8}-\d{6}) on the stick's \S+ partition\.", '"Logs:"')
+ran = lines(r"this run's snapshot: (%s) \(tagged bko-unchecked until its read-back passes\)" % H, "\"this run's snapshot\"")
+chk = lines(r"checked: snapshot (%s) is now (%s), with no bko-unchecked tag" % (H, H), '"checked: snapshot"')
+if chk.group(1) != ran.group(1):
+    fail("the output checked %s, not this run's snapshot %s" % (chk.group(1)[:8], ran.group(1)[:8]))
+b64 = [l[len("RESTORABLE="):] for l in rx if l.startswith("RESTORABLE=")]
+if len(b64) != 1 or not b64[0]:
+    fail("partition 4 has none")
+try:
+    doc = json.loads(base64.b64decode(b64[0], validate=True))
+except ValueError as e:
+    fail("not JSON (%s)" % e)
+if not isinstance(doc, dict) or doc.get("format") != "backotter-stick-restorable" or doc.get("schema") != 1:
+    fail("not format backotter-stick-restorable, schema 1")
+for k in ("partial", "degraded"):
+    if k in doc:
+        fail("the backup is %s (%r)" % (k, doc[k]))
+machine, stamp, snap = doc.get("machine"), doc.get("stamp"), doc.get("snapshot")
+if stamp != logs.group(3) or machine != logs.group(1):
+    fail("stamp %r, machine %r: not this run's (%s, %s)" % (stamp, machine, logs.group(3), logs.group(1)))
+if not isinstance(snap, str) or not re.fullmatch(H, snap):
+    fail("snapshot %r isn't an ID" % (snap,))
+if snap != chk.group(2):
+    fail("snapshot %s, the output's checked one %s" % (snap[:8], chk.group(2)[:8]))
+if "LOGDIR=%s/logs/%s" % (machine, stamp) not in rx:
+    fail("the stick has no %s/logs/%s" % (machine, stamp))
+print("SNAP=" + snap)
+print("MACHINE=" + logs.group(2))
+print("STAMP=" + stamp)
+PY
+) || return 1
+    SNAP=$(sed -n 's/^SNAP=//p' <<<"$out")
+    MACHINE=$(sed -n 's/^MACHINE=//p' <<<"$out")
+    STAMP=$(sed -n 's/^STAMP=//p' <<<"$out")
+}
+# earlier_runs: ROW's earlier roundtrip runs since its install (none
+# passed: rt-ROW isn't there), each one's baseline (hash-before.txt) in
+# EARLIER.  A run that got to the wipe left the internal disk no longer
+# the install: refused (its d7.log says whether the wipe wrote; if it
+# refused before writing, move that run dir aside).
+EARLIER=()
+earlier_runs() {
+    local since d n
+    since=$(mark_get "installed-$ROW" stamp)
+    since=${since//T/-}
+    since=${since%Z}
+    [[ $since =~ ^[0-9]{8}-[0-9]{6}$ ]] || since=
+    for d in "$BASE"/runs/*-roundtrip-"$ROW"; do
+        [[ -d $d ]] || continue
+        n=${d##*/}
+        if [[ -n $since && ${n:0:15} < $since ]]; then continue; fi
+        [[ ! -e $d/wipe.txt ]] || refuse "the earlier run $n got to the wipe of g3's internal disk, which may no longer be $ROW's install (see its d7.log)"
+        if grep -q '^HASH ' "$d/hash-before.txt" 2>/dev/null; then EARLIER+=("$d"); fi
+    done
+}
+# same_hashes A B: every HASH line (disk_hash's, by partition and region)
+# that both baselines have agrees.  The write counters (STAT) count from
+# boot, so they aren't compared across runs.
+same_hashes() {
+    awk '$1 == "HASH" { k = $2 " " $3; if (FNR == NR) { a[k] = $4; next } if (k in a) { n++; if (a[k] != $4) bad++ } }
+        END { exit !(n > 0 && !bad) }' "$1" "$2"
 }
 
 # --- the drive's copies --------------------------------------------------------
@@ -1330,28 +1423,54 @@ p4_written() {
     p4=$(part_dev "$s" 4) || refuse "no partition 4"
     awk '{ print "P4_WRITTEN=" $7 }' "$SYS/class/block/${p4#/dev/}/stat"
 }
+# p4_free S: P4, disk S's partition 4, a btrfs labelled BKOBACKUP, left
+# unmounted: the stick tools' own mounts of it (/mnt/bko-*, once they are
+# done) taken down; any other mount stops it.
+p4_free() {
+    local m
+    P4=$(part_dev "$1" 4) || { say "no partition 4"; return 1; }
+    [ "$(blkid -c /dev/null -p -s TYPE -o value "$P4")" = btrfs ] && [ "$(blkid -c /dev/null -p -s LABEL -o value "$P4")" = BKOBACKUP ] ||
+        { say "$P4 isn't a btrfs labelled BKOBACKUP"; return 1; }
+    for m in $(findmnt -nro TARGET -S "$P4" | sort -r); do
+        case $m in /mnt/bko-*) umount "$m" || { say "$P4 is busy at $m"; return 1; } ;; esac
+    done
+    ! findmnt -S "$P4" >/dev/null || { say "$P4 is mounted: $(findmnt -nro TARGET,OPTIONS -S "$P4")"; return 1; }
+}
+# restorable STICK: what bko-stick-backup left at partition 4's top after a
+# PASS, restorable.json (RESTORABLE=, base64; empty when there is none), and
+# each machine's log folders (LOGDIR=backotter/machines/ID/logs/STAMP), read
+# with the btrfs mounted read-only without log replay.  Writes nothing.
+restorable() {
+    local s d rc=0
+    s=$(disk_by_serial "$1") || exit 3
+    p4_free "$s" || exit 1
+    mkdir -p "$W/rj"
+    mount -t btrfs -o ro,rescue=nologreplay "$P4" "$W/rj" || { say "can't mount $P4 read-only"; exit 1; }
+    if [ -f "$W/rj/restorable.json" ]; then echo "RESTORABLE=$(base64 -w0 <"$W/rj/restorable.json")"; else echo "RESTORABLE="; fi
+    for d in "$W"/rj/backotter/machines/*/logs/*/; do
+        [ -d "$d" ] || continue
+        d=${d%/}
+        echo "LOGDIR=${d#"$W"/rj/}"
+    done
+    umount "$W/rj" || { say "can't unmount $W/rj"; rc=1; }
+    exit $rc
+}
 # bko_check STICK: bko-stick-backup's own tests of partition 4 (named
 # BKOBACKUP, nothing after it, a btrfs labelled BKOBACKUP whose marker names
 # BACKOTTER's stick_id), then, mounted read-only without log replay, the
 # repositories' snapshots and check (rustic-bko, /run/sbk-pw), and the btrfs
 # generation.  Writes nothing.
 bko_check() {
-    local s p3 p4 n st sz nm cfg want have r m rc=0
+    local s p3 p4 n st sz nm cfg want have r rc=0
     s=$(disk_by_serial "$1") || exit 3
     tbl "$s" || exit 1
     while read -r n st sz nm; do
         [ "$n" -le 4 ] || { say "the stick has a partition $n: bko-stick-backup would refuse"; exit 1; }
         [ "$n" != 4 ] || [ "$nm" = BKOBACKUP ] || { say "partition 4 is named $nm"; exit 1; }
     done <"$W/parts.txt"
-    p4=$(part_dev "$s" 4) || { say "no partition 4"; exit 1; }
     p3=$(part_dev "$s" 3) || { say "no partition 3"; exit 1; }
-    [ "$(blkid -c /dev/null -p -s TYPE -o value "$p4")" = btrfs ] && [ "$(blkid -c /dev/null -p -s LABEL -o value "$p4")" = BKOBACKUP ] ||
-        { say "$p4 isn't a btrfs labelled BKOBACKUP"; exit 1; }
-    # The stick tools' own mounts (/mnt/bko-*) once they are done; any other stops it.
-    for m in $(findmnt -nro TARGET -S "$p4" | sort -r); do
-        case $m in /mnt/bko-*) umount "$m" || { say "$p4 is busy at $m"; exit 1; } ;; esac
-    done
-    ! findmnt -S "$p4" >/dev/null || { say "$p4 is mounted: $(findmnt -nro TARGET,OPTIONS -S "$p4")"; exit 1; }
+    p4_free "$s" || exit 1
+    p4=$P4
     echo "GEN=$(btrfs inspect-internal dump-super "$p4" | awk '$1 == "generation" { print $2; exit }')"
     cfg=$(findmnt -nro TARGET -S "$p3" | head -n 1)
     if [ -z "$cfg" ]; then cfg=$W/cfg; mkdir -p "$cfg"; mount -o ro "$p3" "$cfg" || { say "can't mount $p3"; exit 1; }; fi
@@ -1960,6 +2079,7 @@ roundtrip)
     [[ $(mark_get p4 p4) == backup && $(mark_get p4 row) == "$ROW" ]] || refuse "partition 4 isn't ready for $ROW's backup: bs1-d7 drive-to-backup first"
     ! mark_has "rt-$ROW" || refuse "$ROW's round trip is done"
     [[ -s $KEYS/stick-backup-password ]] || refuse "no $KEYS/stick-backup-password"
+    earlier_runs
     take_lock
     begin_run "roundtrip-$ROW"
     trap on_exit EXIT
@@ -1992,17 +2112,28 @@ roundtrip)
     [[ $WHERE == rescue ]] || die "g3 isn't on the stick"
     no_lent
     put_keys
-    # B: the source, the writes-nothing baseline, the before manifest, the backup.
+    # B: the source, the writes-nothing baseline, the before manifest, the
+    # backup.  A run again after one that stopped (earlier_runs) does it all
+    # again, every proof taken fresh: its backup adds a snapshot beside the
+    # earlier run's (bko-stick-backup: "this adds a snapshot"), and this
+    # run's is the one restorable.json names with this run's stamp.  The
+    # earlier runs' baselines must match this one: a stopped run's backup
+    # whose writes-nothing check never ran is proved after the fact.
     rxo hash-before.txt disk_hash "$INTERNAL" "$HASH" </dev/null || die "the disk's hashes"
+    for d in "${EARLIER[@]}"; do
+        same_hashes "$d/hash-before.txt" "$RUN/hash-before.txt" ||
+            { say "the internal disk isn't as the earlier run ${d##*/}'s baseline had it (did its backup write to it?)"; exit $EX_CHECK; }
+        say "the internal disk is as the earlier run ${d##*/}'s baseline had it"
+    done
     manifest_to before
     job backup-dry 3600 stick_backup dry "${KEYNAMES[@]}"
     [[ $JOB_RC == 0 ]] || die "bko-stick-backup --dry-run: exit $JOB_RC"
     job backup 14400 stick_backup real "${KEYNAMES[@]}"
     cp "$RUN/backup.out" "$RUN/stick-backup.out"
     grep -q 'RESULT: PASS' "$RUN/backup.out" && [[ $JOB_RC == 0 ]] || { say "bko-stick-backup: exit $JOB_RC, no RESULT: PASS"; exit $EX_CHECK; }
-    SNAP=$(sed -n 's/^snapshot: \([0-9a-f]\{8,\}\).*/\1/p' "$RUN/backup.out" | tail -n 1)
-    [[ -n $SNAP ]] || die "bko-stick-backup named no snapshot"
-    say "the backup: snapshot $SNAP"
+    rxo restorable.txt restorable "$STICK" </dev/null >/dev/null || die "can't read partition 4's restorable.json (above)"
+    backup_snap || { say "bko-stick-backup's snapshot can't be told (above)"; exit $EX_CHECK; }
+    say "the backup: snapshot $SNAP of $MACHINE (restorable.json, stamp $STAMP)"
     rxo hash-after-backup.txt disk_hash "$INTERNAL" "$HASH" </dev/null || die "the disk's hashes"
     if ! diff "$RUN/hash-before.txt" "$RUN/hash-after-backup.txt" >"$RUN/hash.diff"; then
         cat "$RUN/hash.diff"
@@ -2072,7 +2203,7 @@ PY
         say "the boot environments' properties aren't the source's"
         exit $EX_CHECK
     fi
-    mark_set "rt-$ROW" "snapshot=$SNAP" result=PASS "run=$RUN"
+    mark_set "rt-$ROW" "snapshot=$SNAP" "machine=$MACHINE" result=PASS "run=$RUN"
     say "D7 $ROW: PASS ($RUN).  g3 is on the stick: next, bs1-d7 drive-make --erase-serial $STICK$([[ $ROW != "${ROWS_ORDER[-1]}" ]] || echo ' --full')"
     ;;
 

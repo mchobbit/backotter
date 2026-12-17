@@ -2069,20 +2069,28 @@ unattended with (a).
   later, so that it carries F5/F6's bko-holt), then ImgTest2All, then
   img-publish (the user).  The "Update BKO recovery images" session owns
   it; paused until the user says to go on.
-- D7 on g3 (wipes approved 2026-12-16): LVM-on-LUKS, Fedora btrfs, ZFS,
-  with the new linux image.  Not started: waits on that image (the
-  round builds from og1/20261216, which has F5/F6).  The user, 2026-12-17:
-  the installs are BackShot1 library restores lib-debian13 (LVM-on-LUKS2),
-  lib-fedora45 (LUKS2 + btrfs, SELinux) and lib-void-zbm (encrypted ZFS,
-  ZFSBootMenu, two BEs: F6); the stick gets the new image (reflashed), not
-  tools copied into BACKOTTER.  Reflashing erases the stick's bs1-g3
-  drive (sdb4): `save-run` what it holds first.  g3 on 2026-12-17 held
-  BackShot1's Debian 14 install (LUKS, XFS root, btrfs /home, ZFS tank).
-  The driver: "D7 driver (2026-12-17)" above, built 2026-12-17
-  (`testvm/realworld/backshot1/bs1-d7`, one stick, the key lent on a
-  partition of its own, no A100); its command sequence is there.  Started
-  by the user on g3 2026-12-17; the lent key fixed that day (the drive's
-  own, tested before the lend).
+- bs1-d7: before phase2, export a pool and unmount a tree that an
+  earlier failed phase2 left on the internal disk (lib-void-zbm,
+  2026-12-17: phase2's preflight refused "something on sda is mounted"
+  until zroot was exported by hand).
+
+**D7 done (2026-12-17, g3, linux image dev.20261217.2dd7d12).**  All three
+rows PASS: lib-debian13 (LVM-on-LUKS2), lib-fedora45 (LUKS2 + btrfs,
+SELinux) and lib-void-zbm (encrypted ZFS, ZFSBootMenu, two BEs).  Each:
+install by BackShot1 phase2 with the lent key, first boot `UNLOCK=drive`,
+then bko-stick-backup to the stick's BKOBACKUP, wipe, bko-stick-restore,
+lent-key first boot; internal-disk hashes and ZFS state unchanged by the
+backup, 0 unexpected differences in the before/after manifest compare
+(245187, 172380 and 115463 files), the lent key zeroed and its GPT entry gone,
+BKOBACKUP untouched by the restore.  lib-debian13's install verify passed
+by the D7 allowance (62 first-boot .pyc).  Partition 4 is the drive bs1-g3
+again (`drive-make --full`).  Run dirs: ~/backotter-work/bs1-d7/runs on
+Bigfoot.  Driver fixes made on the way: hostname from the backup's
+record, symlinked .py sources, the snapshot ID from restorable.json, ssh
+retries for the stick's PerSourcePenalties, each row's own key
+(lib-void-zbm: the A100's, from its zroot.key; staged on the drive for
+phase2 only).
+
 - arch-gptauto publish: for the Mac (see above).
 - HoltTest2 of the 12 Linux ZFS corpus guests (and every HoltTest cell:
   bko-holt and judge.py changed, so all are re-keyed); the next image

@@ -1834,10 +1834,14 @@ fn run_core(
             let _ = std::fs::remove_file(sys.p(&status::unfinished_marker(s)));
         }
         // Read the disks back: the stage must show as done.  The restore's
-        // by the tree alone, as text mode reads it: under --json its row
-        // needs the mark written next.
-        let (st, why) = if s == Stage::Restore && opts.json {
-            state_of(layout, &tree_opts, sys, s)
+        // by the tree alone: its row needs the mark written next (under
+        // --json, and in text mode while restore.started is there).
+        let (st, why) = if s == Stage::Restore {
+            status::read_as(layout, &tree_opts, sys, false)
+                .rows
+                .into_iter()
+                .find(|r| r.0 == s)
+                .map_or((State::Unknown, String::new()), |r| (r.1, r.2))
         } else {
             state_of(layout, opts, sys, s)
         };
@@ -4299,9 +4303,110 @@ mod tests {
                 .map(|r| r.1)
                 .unwrap()
         };
-        assert_eq!((row(false), row(true)), (State::Done, State::Partly));
+        // In text mode too, since its start mark is this layout's on these
+        // targets and there's no complete one (audit meta-3).
+        assert_eq!((row(false), row(true)), (State::Partly, State::Partly));
         // RUN_DIR's own files are SYS's: the log is the test's tree's.
         assert!(t.p(&format!("{RUN_DIR}/log/load.log")).exists());
+    }
+
+    /// Audit meta-3 (VM M2-T2), text mode: a restore stage that failed
+    /// after the archiver (the tree has its files) leaves restore.started
+    /// and no restore.done, so text-mode status reads restore as partly
+    /// and the same `--through` runs it again, where it said "done
+    /// already" and exited 0.  Once a rerun ends, it's skipped as before;
+    /// with another layout's start mark, or none, the tree decides.
+    #[test]
+    fn audit_meta3_text_through_runs_a_failed_restore_again() {
+        let (t, s, l) = restored("load-exec-meta3-text", "/usr/sbin/rustic-bko");
+        t.file("/usr/sbin/rustic-bko", "");
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let mark = status::restore_mark_text(
+            &lay,
+            &crate::load::target::prepare(&lay, &opts_of(&["--map", "vda=vdb"]), &s).mapping,
+        );
+        let archiver = |l: &str| l.contains("rustic-bko -P ") && l.contains(" --repository /srv/r");
+        // The copy ran; a step after it failed.
+        let (code, err, seen) = restore_with(&t, &s, &lay, false, &|_, before| {
+            before.iter().any(|b| archiver(b))
+        });
+        assert_eq!(code, EXIT_FAILED, "{err}");
+        assert!(seen.iter().any(|(l, _)| archiver(l)), "{seen:?}");
+        assert!(!t.p(&status::restore_done_marker()).exists());
+        let row = || {
+            status::rows(&lay, &opts_of(&["--map", "vda=vdb"]), &s)
+                .0
+                .into_iter()
+                .find(|r| r.0 == Stage::Restore)
+                .map(|r| (r.1, r.2))
+                .unwrap()
+        };
+        let (st, why) = row();
+        assert_eq!(st, State::Partly, "{why}");
+        assert!(why.contains("began and didn't end"), "{why}");
+        let through = [
+            "--map",
+            "vda=vdb",
+            "--repo",
+            "/srv/r",
+            "--password-file",
+            "/k/pw",
+            "--through",
+            "restore",
+        ];
+        let stages = [
+            Stage::Partition,
+            Stage::Assemble,
+            Stage::Format,
+            Stage::Mount,
+            Stage::Restore,
+        ];
+        let restore_head = || {
+            let (code, out, err) = run(&lay, &opts_of(&through), &s, &stages);
+            assert_eq!(code, EXIT_OK, "{out}{err}");
+            out.lines()
+                .find(|l| l.starts_with("# ---- restore"))
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(restore_head(), "# ---- restore ----");
+        // The same --through, committed (from mount: this tree's disks
+        // show no format stage): restore runs again and ends.
+        let fine = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Ok(Vec::new());
+        let commit = [&through[..], &["--commit"]].concat();
+        let (code, out, err) = run_with(
+            &lay,
+            &opts_of(&commit),
+            &s,
+            &[Stage::Mount, Stage::Restore],
+            &fine,
+        );
+        assert!(
+            heads(&out).contains(&"# ---- mount: done already".to_string()),
+            "{out}"
+        );
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert!(
+            heads(&out).contains(&"# ---- restore ----".to_string()),
+            "{out}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(t.p(&status::restore_done_marker())).ok(),
+            Some(mark.clone())
+        );
+        assert_eq!(row().0, State::Done);
+        assert_eq!(restore_head(), "# ---- restore: done already");
+        // Another layout's start mark and no complete one: the tree decides.
+        t.file(
+            &status::restore_started_marker(),
+            mark.replace("layout deb13", "layout other"),
+        );
+        let _ = std::fs::remove_file(t.p(&status::restore_done_marker()));
+        assert_eq!(row().0, State::Done);
+        assert_eq!(restore_head(), "# ---- restore: done already");
+        // No marks at all: the tree decides, as before.
+        let _ = std::fs::remove_file(t.p(&status::restore_started_marker()));
+        assert_eq!(restore_head(), "# ---- restore: done already");
     }
 
     /// A restore whose writes the disk refused in the kernel's writeback

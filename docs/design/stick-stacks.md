@@ -2184,10 +2184,23 @@ phase2 only).
 - HoltTest2 of the 12 Linux ZFS corpus guests (and every HoltTest cell:
   bko-holt and judge.py changed, so all are re-keyed); the next image
   round's HoltTest2 covers it.
-- Left from F6's review (see "2026-12-17, F6's leftovers"): BE paths
-  nesting refused (622030fa); three patches wait for the user: the
-  naming fix, illumos' min-ashift (no /sys path off Linux), the pool
-  label's hostname at export.
+- F6's review leftovers, done 2026-12-17/18 (see "2026-12-17, F6's
+  leftovers"): BE places that would nest go under full dataset names
+  (3296ddd9, the user approved); the dump refuses BE places that differ
+  from source open's (bb4b65ae, message 2d033fa4; the dead nesting
+  refusal of 622030fa removed); illumos plans write no Linux /sys
+  min-ashift (6400238f, the user approved, oi2610 goldens re-blessed);
+  the label hostname left as is (the user: first boot rewrites it; the
+  patch stays in the side-session note).  Each holt change had an
+  adversarial review; the holt suite passed.  Judge 20261217f6 (chopin,
+  void-zbm-enc, OLD b1675825 vs NEW 6400238f, --backup-by-each, image
+  dev.20261212.cf9c247): PASS; fsjudge src-new 0 differences, old-new 0
+  unexpected, dumps 0 DIFF lines.
+- stacks-judge.py can't drive the image dev.20261217.2dd7d12 yet: its
+  GRUB top menu (Restore this PC / Back up this PC / Other Options...)
+  waits with no countdown, where the judge expects the old menu's
+  auto-boot (20261217f6 try 1, rc=1).  The judge needs to choose the
+  entry itself before it can use the new images.
 - deepin25: on hold.
 
 ## Steps

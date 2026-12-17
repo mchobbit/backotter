@@ -35,8 +35,10 @@
 #                                 restored by BackShot1 (record copied to g3's
 #                                 serial, put-run, to-stick, the row's own
 #                                 host name into the drive's record for
-#                                 verify, the row's key staged on the
-#                                 drive if it isn't the drive's own, plan,
+#                                 verify, whatever an earlier restore left
+#                                 of the internal disk let go, the row's
+#                                 key staged on the drive if it isn't the
+#                                 drive's own, plan,
 #                                 phase2, the drive's key put back), the
 #                                 row's key tested on the restored disk
 #                                 and lent for its first boot, then unlock,
@@ -65,7 +67,9 @@
 #                                 finishes it ("a stopped first run's")
 #   bs1-d7 roundtrip ROW --erase-serial TTSMA259LX00914 [--hash headers|full]
 #                                 the D7 round trip of ROW's install:
-#                                 manifest, bko-stick-backup, writes-nothing,
+#                                 what a stopped run left of the internal
+#                                 disk let go, manifest, bko-stick-backup,
+#                                 writes-nothing,
 #                                 ERASES the internal disk, bko-stick-restore,
 #                                 the key lent for the first boot, unlock,
 #                                 hold, xcheck, the manifest again, compared.
@@ -157,7 +161,8 @@
 # BS1_D7_BACKSHOT1, BS1_D7_SSH, BS1_D7_SLEEP (job polls, and the wait before
 # asking a refusing stick again: "SSH to g3" below), BS1_D7_IMG_SRC, BS1_KEYS,
 # BS1_RUNS_DIR, BS1_LOCK_DIR; on the remote side only (the tests run the
-# library here): BS1_D7_RPATH, BS1_D7_W, BS1_D7_SYS, BS1_D7_TMP, BS1_D7_LIB.
+# library here): BS1_D7_RPATH, BS1_D7_W, BS1_D7_SYS, BS1_D7_TMP, BS1_D7_LIB,
+# BS1_D7_CDROM.
 
 set -euo pipefail
 export LC_ALL=C PYTHONDONTWRITEBYTECODE=1
@@ -732,6 +737,23 @@ print(str(h).split(".")[0])' "$RUNS_ROOT/$ORIGIN/$RUNNAME/layout.json" 2>/dev/nu
     [[ $ROWHOST =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] ||
         refuse "$ROW's layout.json names no plain host name (\"$ROWHOST\"): verify couldn't tell the name the restored system keeps"
 }
+# release_left: from the stick, before plan and phase2 (install) or the
+# round trip's first look at the disk: whatever an earlier restore, or a
+# stopped open, left of g3's internal disk let go (RLIB's release_internal;
+# release.txt says what).  g3, 2026-12-17: a phase2 that stopped left the
+# restored tree mounted, and the next phase2 refused in its preflight.
+release_left() {
+    local rc=0
+    [[ $WHERE == rescue ]] || die "internal: release_left off the stick"
+    rxo release.txt release_internal "$INTERNAL" "$STICK" </dev/null || rc=$?
+    [[ $rc -ne 3 ]] || refuse "what is left of the internal disk can't be let go safely (above): let it go by hand"
+    [[ $rc -eq 0 ]] || die "letting go of what is left of the internal disk failed (exit $rc, above)"
+    case $(val RELEASE release.txt) in
+    none) ;;
+    done) say "let go of what an earlier run left of the internal disk: $(grep -c '^RELEASED=' "$RUN/release.txt") (release.txt)" ;;
+    *) die "release_internal didn't say what it did" ;;
+    esac
+}
 # name_the_row: from the stick, ROWHOST into the drive's record of the run
 # (RLIB's run_hostname), before plan: a refusal there erases nothing.
 name_the_row() {
@@ -983,7 +1005,7 @@ set -u
 # this library's own python3 -B, and the tools tool_run starts, as bs1-common
 # exports it for BackShot1's (the controller's export never reaches here).
 export PYTHONDONTWRITEBYTECODE=1
-# BS1_D7_RPATH, BS1_D7_W, BS1_D7_SYS, BS1_D7_TMP: the unit tests' fakes,
+# BS1_D7_RPATH, BS1_D7_W, BS1_D7_SYS, BS1_D7_TMP, BS1_D7_CDROM: the unit tests' fakes,
 # never set on g3.
 export LC_ALL=C PATH=${BS1_D7_RPATH:+$BS1_D7_RPATH:}/run/backotter/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 W=${BS1_D7_W:-/run/bs1-d7}
@@ -1607,6 +1629,182 @@ closed() {
     if command -v zpool >/dev/null && [ -n "$(zpool list -H -o name 2>/dev/null)" ]; then open="$open pools"; fi
     [ -z "$open" ] || { lsblk "$d" >&2; say "open:$open"; exit 1; }
     echo "CLOSED=ok"
+}
+# release_internal SERIAL STICK: on the stick's own system, whatever an
+# earlier restore (or a stopped open) left of the internal disk, found by
+# its serial, let go, so that phase2's preflight and the wipe find it free.
+# g3, 2026-12-17: lib-void-zbm's phase2 stopped in "redoing the boot loader"
+# and left zroot imported at /mnt/bko-target (/home, /var/log,
+# /run/bko-be/void-6.18) and sda1 at /mnt/bko-target/boot/efi; the rerun's
+# phase2 refused ("something on sda is mounted").  bs1-restore's own release
+# (its wipe step, by on_disk) runs after that preflight, unmounts nothing and
+# closes no LUKS, so it can't serve here.  All planned first, then done:
+#   unmounted, the deepest first (the later of two at one place first):
+#     every mount at or under /mnt/bko-target and every mount from the disk
+#     (a partition, a mapping that rests on it alone, a dataset of a pool
+#     below);
+#   exported: every imported pool whose vdevs are all on the disk;
+#   closed, the outermost first: the disk's dm-crypt mappings (cryptsetup
+#     close), volume groups whose PVs are all on it (vgchange -an, by UUID,
+#     once its last volume's holders are gone), md arrays (mdadm --stop).
+# Refused (exit 3, nothing done): off the stick's own system; the rescue
+# system's /, /run/backotter or live medium on the disk; a pool, volume
+# group, mapping or array that rests on the disk and another (the stick,
+# its drive, BKOBACKUP); something else on the disk (a loop, multipath); a
+# mount that would go but is from another disk, or another disk's mount at
+# or under one that would go.  One kind of another disk's mount under
+# /mnt/bko-target goes: a copy of the rescue system's own at the same place
+# under /dev, /proc, /sys or /run, the same source (bko-holt's chroot binds,
+# `mount --rbind --make-rslave /run /mnt/bko-target/run`: unmounting the
+# slave copy leaves the original).  The stick's and the drive's own mounts
+# (/mnt/bs1-backup, /run/bs1-d7/drive, the stick's partitions) never go.
+# RELEASED=WHAT for each thing let go (and said), then RELEASE=none or
+# RELEASE=done; exit 1 when a step fails or anything of the disk is still
+# open after.
+CDROM=${BS1_D7_CDROM:-/cdrom}
+# disks_of DEV: the whole disks DEV rests on (itself, if it is one).
+disks_of() { lsblk -snrpo NAME,TYPE "$1" 2>/dev/null | awk '$2 == "disk" { print $1 }' | sort -u; }
+# only_on DEV DISK: DEV rests on DISK and on no other disk.
+only_on() { [ "$(disks_of "$1")" = "$2" ]; }
+# pool_on POOL DISK: all (every vdev on DISK alone), some, or none.
+pool_on() {
+    local v x on= off=
+    for v in $(zpool list -vHPL "$1" 2>/dev/null | awk '$1 ~ /^\// { print $1 }'); do
+        x=$(disks_of "$v")
+        if [ -z "$x" ]; then off=1; elif [ "$x" = "$2" ]; then on=1; else
+            echo "$x" | grep -qxF "$2" && on=1
+            off=1
+        fi
+    done
+    if [ -n "$on" ] && [ -z "$off" ]; then echo all; elif [ -n "$on" ]; then echo some; else echo none; fi
+}
+# src_kind SOURCE FSTYPE DISK POOLS: ours (on DISK alone, or a dataset of
+# one of POOLS), virtual (no block device: tmpfs, proc, overlay), or other.
+src_kind() {
+    local src=${1%%\[*}
+    if [ "$2" = zfs ]; then
+        case " $4 " in *" ${src%%/*} "*) echo ours ;; *) echo other ;; esac
+        return
+    fi
+    case $src in
+    /dev/*) if only_on "$src" "$3"; then echo ours; else echo other; fi ;;
+    *) echo virtual ;;
+    esac
+}
+release_internal() {
+    local d s pools= pool fs t tt src k i=0 cand c dev ty u pv pvn what left
+    d=$(disk_by_serial "$1") || exit 3
+    s=$(disk_by_serial "$2") || exit 3
+    [ "$d" != "$s" ] || refuse "the internal disk is the stick"
+    [ -e "$CDROM/.disk/backotter.json" ] || refuse "this isn't the stick's own system: release_internal runs only there"
+    if command -v zpool >/dev/null; then
+        for pool in $(zpool list -H -o name 2>/dev/null); do
+            case $(pool_on "$pool" "$d") in
+            all) pools="$pools $pool" ;;
+            some) refuse "pool $pool rests on $d and on another disk" ;;
+            esac
+        done
+    fi
+    # The mounts: FSTYPE TARGET SOURCE (findmnt -r: \x20 for a space).
+    findmnt -rno FSTYPE,TARGET,SOURCE >"$W/rel-mounts" || fail "findmnt can't list the mounts"
+    : >"$W/rel-umount"
+    while read -r fs t src; do
+        i=$((i + 1))
+        tt=$(printf '%b' "$t")
+        k=$(src_kind "$src" "$fs" "$d" "$pools")
+        case $tt in
+        /|/run/backotter|"$CDROM") [ "$k" != ours ] || refuse "the rescue system's $tt is on $d ($src)"; continue ;;
+        esac
+        cand=no
+        case $tt in /mnt/bko-target|/mnt/bko-target/*) cand=yes ;; esac
+        [ "$k" != ours ] || cand=yes
+        [ $cand = yes ] || continue
+        case $tt in
+        /run/backotter/*|/mnt/bs1-backup|/mnt/bs1-backup/*|/run/bs1-backup|/run/bs1-backup/*|/run/bs1-d7|/run/bs1-d7/*|"$CDROM"/*)
+            refuse "$tt ($src) is the stick's or the drive's" ;;
+        esac
+        if [ "$k" = other ]; then
+            # A slave copy of the rescue system's own mount (the chroot's binds)?
+            case $tt in
+            /mnt/bko-target/dev/*|/mnt/bko-target/proc/*|/mnt/bko-target/sys/*|/mnt/bko-target/run/*)
+                T=${t#/mnt/bko-target} S=$src awk '$2 == ENVIRON["T"] && $3 == ENVIRON["S"] { f = 1 } END { exit !f }' "$W/rel-mounts" ||
+                    refuse "$tt is mounted from $src, which isn't $d's alone" ;;
+            *) refuse "$tt is mounted from $src, which isn't $d's alone" ;;
+            esac
+        fi
+        printf '%s %s %s %s\n' "$(printf '%s' "$tt" | tr -cd / | wc -c)" "$i" "$t" "$src" >>"$W/rel-umount"
+    done <"$W/rel-mounts"
+    # Nothing that stays may sit at or under a mount that goes.
+    i=0
+    while read -r fs t src; do
+        i=$((i + 1))
+        ! awk -v i="$i" '$2 == i { f = 1 } END { exit !f }' "$W/rel-umount" || continue
+        tt=$(printf '%b' "$t")
+        while read -r _ _ c _; do
+            c=$(printf '%b' "$c")
+            case $tt in "$c"|"$c"/*) refuse "$tt ($src) is mounted at or under $c, which would go" ;; esac
+        done <"$W/rel-umount"
+    done <"$W/rel-mounts"
+    # What holds the disk, the outermost first (lsblk's tree, reversed).
+    lsblk -nrpo NAME,TYPE "$d" >"$W/rel-tree" || fail "lsblk can't read $d"
+    tac "$W/rel-tree" | awk '!seen[$1]++' >"$W/rel-rev"
+    while read -r dev ty; do
+        case $ty in
+        disk|part) continue ;;
+        crypt) command -v cryptsetup >/dev/null || refuse "$dev is open and there is no cryptsetup" ;;
+        lvm) command -v vgchange >/dev/null || refuse "$dev is active and there is no vgchange" ;;
+        raid*) command -v mdadm >/dev/null || refuse "$dev is running and there is no mdadm" ;;
+        *) refuse "$dev ($ty) rests on $d: nothing here lets it go" ;;
+        esac
+        only_on "$dev" "$d" || refuse "$dev ($ty) rests on $d and on $(disks_of "$dev" | grep -vxF "$d" | tr '\n' ' ')"
+        case $ty in
+        crypt) echo "crypt ${dev##*/} $dev" ;;
+        raid*) echo "md $dev $dev" ;;
+        lvm)
+            u=$(lvs --noheadings -o lv_dm_path,vg_uuid 2>/dev/null | awk -v p="$dev" '$1 == p { print $2; exit }')
+            [ -n "$u" ] || refuse "can't tell $dev's volume group"
+            pvn=0
+            for pv in $(pvs --noheadings -o pv_name,vg_uuid 2>/dev/null | awk -v u="$u" '$2 == u { print $1 }'); do
+                only_on "$pv" "$d" || refuse "$dev's volume group has the physical volume $pv, not on $d alone"
+                pvn=$((pvn + 1))
+            done
+            [ $pvn -gt 0 ] || refuse "can't list the physical volumes of $dev's volume group"
+            echo "vg $u $dev" ;;
+        esac
+    done <"$W/rel-rev" >"$W/rel-close1"
+    # A volume group goes at its last volume: by then every volume's holders are gone.
+    awk '{ k = $1 " " $2; line[NR] = $0; key[NR] = k; last[k] = NR }
+         END { for (i = 1; i <= NR; i++) if (key[i] !~ /^vg / || last[key[i]] == i) print line[i] }' "$W/rel-close1" >"$W/rel-close"
+    if [ ! -s "$W/rel-umount" ] && [ -z "$pools" ] && [ ! -s "$W/rel-close" ]; then
+        say "nothing of $d is mounted, imported or open"
+        echo "RELEASE=none"
+        return 0
+    fi
+    sort -k1,1nr -k2,2nr "$W/rel-umount" | while read -r _ _ t src; do
+        tt=$(printf '%b' "$t")
+        umount "$tt" </dev/null || fail "can't unmount $tt ($src)"
+        say "released: unmounted $tt ($src)"
+        echo "RELEASED=umount $t"
+    done || exit 1
+    for pool in $pools; do
+        zpool export "$pool" </dev/null || fail "zpool export $pool failed"
+        say "released: exported the pool $pool"
+        echo "RELEASED=zpool export $pool"
+    done
+    while read -r ty k dev; do
+        case $ty in
+        crypt) what="cryptsetup close $k"; cryptsetup close "$k" </dev/null ;;
+        vg) what="vgchange -an -S vg_uuid=$k"; vgchange -an -S "vg_uuid=$k" </dev/null >&2 ;;
+        md) what="mdadm --stop $k"; mdadm --stop "$k" </dev/null >&2 ;;
+        esac || fail "$what failed ($dev)"
+        say "released: $what ($dev)"
+        echo "RELEASED=$what"
+    done <"$W/rel-close"
+    left=$(lsblk -nrpo NAME,TYPE,MOUNTPOINT "$d" | awk '($2 != "disk" && $2 != "part") || $3 != "" { printf "%s ", $1 }')
+    for pool in $pools; do ! zpool list -H -o name "$pool" >/dev/null 2>&1 || left="$left pool $pool"; done
+    ! findmnt -rn /mnt/bko-target >/dev/null 2>&1 || left="$left /mnt/bko-target"
+    [ -z "$left" ] || fail "still open after the release: $left"
+    echo "RELEASE=done"
 }
 # manifest SERIAL OUT NAME...: the installed system opened read-only (the
 # keys in /run/sbk-keys), bs1-manifest to $W/OUT.tsv, ZFS's BE properties to
@@ -2321,6 +2519,7 @@ install)
     no_lent
     rxo info.txt info "$STICK" "$INTERNAL" </dev/null || die "the stick or the disk isn't there"
     [[ -n $(val INTERNAL info.txt) ]] || refuse "no disk with serial $INTERNAL on g3"
+    release_left
     name_the_row
     stage_key
     bs1 plan "$RUNNAME" </dev/null || die "plan failed"
@@ -2433,6 +2632,7 @@ roundtrip)
     fi
     [[ $WHERE == rescue ]] || die "g3 isn't on the stick"
     no_lent
+    release_left
     put_keys
     # B: the source, the writes-nothing baseline, the before manifest, the
     # backup.  A run again after one that stopped (earlier_runs) does it all

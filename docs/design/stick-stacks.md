@@ -1979,13 +1979,17 @@ serial, the stick or the drive not found, a run on the drive not saved).
      or later, static; the promoted rustic-bko).
 1. `bs1-d7 install ROW --erase-serial TTSMA259LX00914`, ROW in the order
    lib-debian13, lib-fedora45, lib-void-zbm: the record copied under
-   TTSMA259LX00914, `put-run --if-missing`, `to-stick`, `plan`, `phase2`,
+   TTSMA259LX00914, `put-run --if-missing`, `to-stick`, whatever an
+   earlier restore left of the internal disk let go (RLIB's
+   `release_internal`: g3, 2026-12-17, a stopped phase2 left zroot and
+   sda1 mounted, and the next phase2 refused), `plan`, `phase2`,
    `reboot`, `wait-host`, `hold on`, `verify`, `xcheck RUN --half A` with
    the row's `extra_checks`, `unlock` says `drive`.  Wipes the internal
    disk.  ~25-35 min.
 2. `bs1-d7 roundtrip ROW --erase-serial TTSMA259LX00914 [--hash
    headers|full]`:
-   - `to-stick`; on the stick, by ssh's stdin, mode 600, never an
+   - `to-stick`; what a stopped run left of the internal disk let go
+     (`release_internal`, as install); on the stick, by ssh's stdin, mode 600, never an
      argument: the disk key (as built: the drive's own, above) as `/run/sbk-keys/NAME` (NAME from the
      run's layout: crypttab's name, or the ZFS encryption root) and the
      password as `/run/sbk-pw`;

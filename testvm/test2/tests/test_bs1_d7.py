@@ -220,6 +220,8 @@ class Base(unittest.TestCase):
                         BS1_D7_SSH=str(self.t / "ssh"), BS1_D7_BACKSHOT1=str(self.t / "backshot1"),
                         BS1_D7_IMG_SRC=str(self.t / "img"))
         self.env.pop("BS1_WAIT_HOST", None)
+        # release_internal: nothing an earlier restore left, by default.
+        self.resp("release_internal", "RELEASE=none\n")
 
     def d7(self, *args, timeout=120):
         r = subprocess.run([BASH, str(D7), *args], capture_output=True, text=True, env=self.env, timeout=timeout)
@@ -2199,7 +2201,8 @@ class Roundtrip(Base):
         self.assertIn("the internal disk is as the earlier run 20261217-143558-roundtrip-lib-debian13's baseline had it", r.stderr)
         self.assertIn(f"snapshot={RUN2_CHECKED}\n", self.mark("rt-lib-debian13"))
         a = self.acts()
-        self.assertEqual(a[:5], ["put_secret", "put_secret", "put_tools", "disk_hash", "manifest"])
+        # What the stopped run left of the disk let go first (release_internal).
+        self.assertEqual(a[:6], ["release_internal", "put_secret", "put_secret", "put_tools", "disk_hash", "manifest"])
         bg = [l.split(" bg ", 1)[1] for l in self.log() if " bg " in l]
         self.assertEqual(bg[:4], ["backup-dry stick_backup dry nvme0n1p3_crypt", "backup stick_backup real nvme0n1p3_crypt",
                                   f"restore-dry stick_restore dry {RUN2_CHECKED} nvme0n1p3_crypt",
@@ -2567,6 +2570,369 @@ class VerifyOut(Remote):
         res = self.lib(f'verify_out "{d}" {DEB_RUN}')
         self.assertEqual(res.returncode, 3, res.stderr)
         self.assertIn("compare.txt", res.stderr)
+
+
+# release_internal's fakes: one Python script behind lsblk, findmnt, umount,
+# zpool, pvs, lvs, vgchange, cryptsetup and mdadm, over a model of the
+# machine (FAKE_STATE, JSON): block devices with their parents, the mount
+# table, the imported pools' vdevs, LVM's volumes.  Each change is logged to
+# FAKE_ACTS; a device or mount still held refuses as the kernel would (busy).
+FAKE_BLOCK = r"""#!/usr/bin/env python3
+import json, os, sys
+P = os.environ["FAKE_STATE"]
+st = json.load(open(P))
+tool, args = os.path.basename(sys.argv[0]), sys.argv[1:]
+devs = st["devs"]
+byname = {d["name"]: d for d in devs}
+def save():
+    json.dump(st, open(P, "w"))
+def act(line):
+    open(os.environ["FAKE_ACTS"], "a").write(line + "\n")
+def plain(src):
+    return src.split("[", 1)[0]
+def children(n):
+    return [d for d in devs if n in d.get("parents", [])]
+def mounted(n):
+    return [m for m in st["mounts"] if plain(m[2]) == n]
+def drop_dev(n):
+    if children(n) or mounted(n):
+        sys.stderr.write("%s: %s is busy\n" % (tool, n)); sys.exit(5)
+    st["devs"] = [d for d in st["devs"] if d["name"] != n]
+    st["lvs"] = [l for l in st.get("lvs", []) if l[0] != n]
+def cols_and_pos(a):
+    cols, pos, flags, i = None, [], "", 0
+    while i < len(a):
+        w = a[i]
+        if w.startswith("-") and not w.startswith("--"):
+            flags += w[1:]
+            if w.endswith("o"):
+                cols = a[i + 1].split(","); i += 1
+        else:
+            pos.append(w)
+        i += 1
+    return flags, cols, pos
+if tool == "lsblk":
+    flags, cols, pos = cols_and_pos(args)
+    def row(d):
+        v = {"NAME": d["name"], "TYPE": d["type"], "SERIAL": d.get("serial", ""),
+             "MOUNTPOINT": (mounted(d["name"]) or [["", ""]])[0][1]}
+        return " ".join(v[c] for c in cols)
+    if "d" in flags and not pos:
+        for d in devs:
+            if d["type"] == "disk":
+                print(row(d))
+        sys.exit(0)
+    n = pos[0]
+    if n not in byname:
+        sys.stderr.write("lsblk: %s: not a block device\n" % n); sys.exit(32)
+    out = []
+    if "s" in flags:
+        def up(x):
+            out.append(byname[x])
+            for p in byname[x].get("parents", []):
+                up(p)
+        up(n)
+    else:
+        def down(x):
+            out.append(byname[x])
+            for c in children(x):
+                down(c["name"])
+        down(n)
+    for d in out:
+        print(row(d))
+elif tool == "findmnt":
+    flags, cols, pos = cols_and_pos(args)
+    if pos:
+        sys.exit(0 if any(m[1] == pos[0] for m in st["mounts"]) else 1)
+    for m in st["mounts"]:
+        v = {"FSTYPE": m[0], "TARGET": m[1].replace(" ", "\\x20"), "SOURCE": m[2]}
+        print(" ".join(v[c] for c in cols))
+elif tool == "umount":
+    t = args[-1]
+    hits = [i for i, m in enumerate(st["mounts"]) if m[1] == t]
+    if not hits:
+        sys.stderr.write("umount: %s: not mounted\n" % t); sys.exit(32)
+    if any(m[1].startswith(t.rstrip("/") + "/") for m in st["mounts"]) or t in st.get("busy", []):
+        sys.stderr.write("umount: %s: target is busy\n" % t); sys.exit(32)
+    del st["mounts"][hits[-1]]
+    act("umount " + t)
+elif tool == "zpool":
+    pools = st.get("pools", {})
+    if args[0] == "list":
+        name = [a for a in args[1:] if not a.startswith("-") and a != "name"]
+        if "-v" in " ".join(args) or "-vHPL" in args:
+            p = name[0]
+            if p not in pools:
+                sys.exit(1)
+            print("%s\t100G\t-" % p)
+            for v in pools[p]:
+                print("\t%s\t50G\t-" % v)
+        elif name:
+            sys.exit(0 if name[0] in pools else 1)
+        else:
+            for p in pools:
+                print(p)
+    elif args[0] == "export":
+        p = args[1]
+        if any(m[0] == "zfs" and plain(m[2]).split("/")[0] == p for m in st["mounts"]):
+            sys.stderr.write("cannot export '%s': pool is busy\n" % p); sys.exit(1)
+        del pools[p]
+        act("zpool export " + p)
+elif tool == "pvs":
+    for pv in st.get("pvs", []):
+        print("  %s %s" % tuple(pv))
+elif tool == "lvs":
+    for lv in st.get("lvs", []):
+        print("  %s %s" % tuple(lv))
+elif tool == "vgchange":
+    assert args[:2] == ["-an", "-S"] and args[2].startswith("vg_uuid="), args
+    u = args[2].split("=", 1)[1]
+    for lv in [l for l in st.get("lvs", []) if l[1] == u]:
+        drop_dev(lv[0])
+    act("vgchange " + " ".join(args))
+elif tool == "cryptsetup":
+    assert args[0] == "close", args
+    drop_dev("/dev/mapper/" + args[1])
+    act("cryptsetup close " + args[1])
+elif tool == "mdadm":
+    assert args[0] == "--stop", args
+    drop_dev(args[1])
+    act("mdadm --stop " + args[1])
+else:
+    sys.exit(99)
+save()
+"""
+
+
+def disk(name, serial, parts=()):
+    """A whole disk and its partitions (NAME1, NAME2, ...)."""
+    out = [{"name": name, "type": "disk", "serial": serial}]
+    out += [{"name": f"{name}{n}", "type": "part", "parents": [name]} for n in parts]
+    return out
+
+
+class ReleaseInternal(Base):
+    """RLIB's release_internal against a model of the stick's system: what an
+    earlier restore left of the internal disk (sda, by its serial) let go,
+    the deepest first, and only that; refused, with nothing done, when any of
+    it touches another disk (the stick sdb: the live medium, the drive)."""
+
+    def setUp(self):
+        super().setUp()
+        m = re.search(r"^read -r -d '' RLIB <<'RLIB_EOF' \|\| true\n(.*?)^RLIB_EOF$", D7.read_text(), re.M | re.S)
+        self.rlib = m.group(1)
+        self.bin = self.t / "bin"
+        self.bin.mkdir()
+        self.w = self.t / "w"
+        self.state = self.t / "state.json"
+        self.acts = self.t / "acts"
+        fake = self.bin / "fake-block"
+        exe(fake, FAKE_BLOCK)
+        for tool in ("lsblk", "findmnt", "umount", "zpool", "pvs", "lvs", "vgchange", "cryptsetup", "mdadm"):
+            (self.bin / tool).symlink_to(fake)
+        self.cdrom = self.t / "cdrom"
+        (self.cdrom / ".disk").mkdir(parents=True)
+        (self.cdrom / ".disk" / "backotter.json").write_text("{}")
+        self.renv = dict(self.env, BS1_D7_RPATH=str(self.bin), BS1_D7_W=str(self.w), FAKE_STATE=str(self.state),
+                         FAKE_ACTS=str(self.acts), BS1_D7_CDROM=str(self.cdrom))
+
+    def lib(self, script):
+        return subprocess.run([BASH, "-c", 'BS1_D7_LIB=1; eval "$RLIB"\n' + script], capture_output=True, text=True,
+                              env=dict(self.renv, RLIB=self.rlib), timeout=60)
+
+    def rescue_mounts(self):
+        """The stick's own system: overlay /, the live medium, the drive at
+        /mnt/bs1-backup, /run and the stick's /run/backotter."""
+        return [["overlay", "/", "overlay"], ["iso9660", str(self.cdrom), "/dev/sdb1"], ["tmpfs", "/run", "tmpfs"],
+                ["ext4", "/run/backotter", "/dev/sdb3"], ["ext4", "/mnt/bs1-backup", "/dev/sdb4"]]
+
+    def model(self, devs=(), mounts=(), pools=None, pvs=(), lvs=(), busy=()):
+        st = {"devs": disk("/dev/sda", INTERNAL, (1, 2, 3)) + disk("/dev/sdb", STICK, (1, 2, 3, 4, 5)) + list(devs),
+              "mounts": self.rescue_mounts() + [list(m) for m in mounts], "pools": pools or {},
+              "pvs": [list(p) for p in pvs], "lvs": [list(l) for l in lvs], "busy": list(busy)}
+        self.state.write_text(json.dumps(st))
+
+    def run_release(self):
+        return self.lib(f"release_internal {INTERNAL} {STICK}")
+
+    def did(self):
+        return self.acts.read_text().splitlines() if self.acts.exists() else []
+
+    def now(self):
+        return json.loads(self.state.read_text())
+
+    def test_void_zbm_leftover(self):
+        """g3, 2026-12-17: lib-void-zbm's phase2 stopped in "redoing the boot
+        loader": zroot imported at /mnt/bko-target and sda1 at boot/efi."""
+        left = [["zfs", "/mnt/bko-target", "zroot/ROOT/void"], ["zfs", "/mnt/bko-target/home", "zroot/home"],
+                ["zfs", "/mnt/bko-target/var/log", "zroot/var/log"],
+                ["zfs", "/mnt/bko-target/run/bko-be/void-6.18", "zroot/ROOT/void-6.18"],
+                ["vfat", "/mnt/bko-target/boot/efi", "/dev/sda1"]]
+        self.model(mounts=left, pools={"zroot": ["/dev/sda2"]})
+        r = self.run_release()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        did = self.did()
+        self.assertEqual(did[-1], "zpool export zroot")
+        umounts = did[:-1]
+        self.assertEqual(sorted(umounts), sorted("umount " + m[1] for m in left))
+        self.assertEqual(umounts[0], "umount /mnt/bko-target/run/bko-be/void-6.18", "the deepest first")
+        self.assertEqual(umounts[-1], "umount /mnt/bko-target")
+        self.assertEqual(self.now()["mounts"], self.rescue_mounts(), "the stick's and the drive's mounts stay")
+        self.assertEqual(self.now()["pools"], {})
+        out = r.stdout.splitlines()
+        self.assertEqual(out[-1], "RELEASE=done")
+        self.assertIn("RELEASED=umount /mnt/bko-target/boot/efi", out)
+        self.assertIn("RELEASED=zpool export zroot", out)
+        self.assertIn("released: unmounted /mnt/bko-target/boot/efi (/dev/sda1)", r.stderr)
+
+    def test_nothing_left(self):
+        self.model()
+        r = self.run_release()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "RELEASE=none\n")
+        self.assertEqual(self.did(), [])
+
+    def test_pool_spanning_two_disks_refused(self):
+        self.model(mounts=[["zfs", "/mnt/bko-target", "tank/root"], ["vfat", "/mnt/bko-target/boot/efi", "/dev/sda1"]],
+                   pools={"tank": ["/dev/sda2", "/dev/sdb5"]})
+        r = self.run_release()
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("pool tank rests on /dev/sda and on another disk: nothing done", r.stderr)
+        self.assertEqual(self.did(), [])
+        self.assertIn("tank", self.now()["pools"])
+        self.assertNotIn("RELEASE", r.stdout)
+
+    def test_other_disks_pool_left_alone(self):
+        """A pool on the stick alone is a bystander: neither exported nor a refusal."""
+        self.model(mounts=[["vfat", "/mnt/bko-target/boot/efi", "/dev/sda1"], ["zfs", "/media/scratch", "scratch"]],
+                   pools={"scratch": ["/dev/sdb5"]})
+        r = self.run_release()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.did(), ["umount /mnt/bko-target/boot/efi"])
+        self.assertIn("scratch", self.now()["pools"])
+
+    def test_stick_mounts_untouched(self):
+        """The stick's mounts elsewhere stay; a copy of the rescue system's
+        own /run/backotter under the chroot's /run (bko-holt's rbind) goes;
+        the stick mounted under /mnt/bko-target otherwise refuses."""
+        self.model(mounts=[["ext4", "/mnt/bko-target", "/dev/sda2"], ["vfat", "/mnt/bko-target/boot/efi", "/dev/sda1"],
+                           ["vfat", "/media/m/STICK", "/dev/sdb2"], ["tmpfs", "/mnt/bko-target/run", "tmpfs"],
+                           ["ext4", "/mnt/bko-target/run/backotter", "/dev/sdb3"]])
+        r = self.run_release()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.did(), ["umount /mnt/bko-target/run/backotter", "umount /mnt/bko-target/boot/efi",
+                                      "umount /mnt/bko-target/run", "umount /mnt/bko-target"])
+        self.assertEqual(self.now()["mounts"], self.rescue_mounts() + [["vfat", "/media/m/STICK", "/dev/sdb2"]])
+        # The drive (sdb4) mounted under the target, no copy of a rescue mount: refused.
+        self.acts.unlink()
+        self.model(mounts=[["ext4", "/mnt/bko-target", "/dev/sda2"], ["ext4", "/mnt/bko-target/mnt/drive", "/dev/sdb4"]])
+        r = self.run_release()
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("/mnt/bko-target/mnt/drive is mounted from /dev/sdb4, which isn't /dev/sda's alone: nothing done", r.stderr)
+        self.assertEqual(self.did(), [])
+
+    def test_other_disk_under_a_mount_that_goes_refused(self):
+        """sda1 mounted at /media/x with the stick's partition under it: refused."""
+        self.model(mounts=[["vfat", "/media/x", "/dev/sda1"], ["vfat", "/media/x/y", "/dev/sdb2"]])
+        r = self.run_release()
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("/media/x/y (/dev/sdb2) is mounted at or under /media/x, which would go", r.stderr)
+        self.assertEqual(self.did(), [])
+
+    def test_luks_lvm_leftover(self):
+        """sda3 LUKS, an LVM group in it (root, home), sda1 the ESP."""
+        vg = "Abc123-VG"
+        devs = [{"name": "/dev/mapper/luks-abc", "type": "crypt", "parents": ["/dev/sda3"]},
+                {"name": "/dev/mapper/vg0-root", "type": "lvm", "parents": ["/dev/mapper/luks-abc"]},
+                {"name": "/dev/mapper/vg0-home", "type": "lvm", "parents": ["/dev/mapper/luks-abc"]}]
+        mounts = [["ext4", "/mnt/bko-target", "/dev/mapper/vg0-root"],
+                  ["ext4", "/mnt/bko-target/home", "/dev/mapper/vg0-home"],
+                  ["vfat", "/mnt/bko-target/boot/efi", "/dev/sda1"]]
+        lvs = [("/dev/mapper/vg0-root", vg), ("/dev/mapper/vg0-home", vg)]
+        self.model(devs=devs, mounts=mounts, pvs=[("/dev/mapper/luks-abc", vg)], lvs=lvs)
+        r = self.run_release()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        did = self.did()
+        self.assertEqual(did[-2:], [f"vgchange -an -S vg_uuid={vg}", "cryptsetup close luks-abc"])
+        self.assertEqual(sorted(did[:-2]), sorted("umount " + m[1] for m in mounts))
+        self.assertEqual(did[2], "umount /mnt/bko-target")
+        self.assertEqual([d["name"] for d in self.now()["devs"] if d["name"].startswith("/dev/mapper")], [])
+        self.assertEqual(r.stdout.splitlines()[-1], "RELEASE=done")
+        self.assertIn("RELEASED=cryptsetup close luks-abc", r.stdout.splitlines())
+
+    def test_volume_group_spanning_two_disks_refused(self):
+        vg = "Abc123-VG"
+        devs = [{"name": "/dev/mapper/luks-abc", "type": "crypt", "parents": ["/dev/sda3"]},
+                {"name": "/dev/mapper/vg0-root", "type": "lvm", "parents": ["/dev/mapper/luks-abc", "/dev/sdb5"]}]
+        self.model(devs=devs, mounts=[["ext4", "/mnt/bko-target", "/dev/mapper/vg0-root"]],
+                   pvs=[("/dev/mapper/luks-abc", vg), ("/dev/sdb5", vg)], lvs=[("/dev/mapper/vg0-root", vg)])
+        r = self.run_release()
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("nothing done", r.stderr)
+        self.assertEqual(self.did(), [])
+
+    def test_md_array_stopped(self):
+        devs = [{"name": "/dev/md127", "type": "raid1", "parents": ["/dev/sda2", "/dev/sda3"]}]
+        self.model(devs=devs, mounts=[["ext4", "/mnt/bko-target", "/dev/md127"]])
+        r = self.run_release()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.did(), ["umount /mnt/bko-target", "mdadm --stop /dev/md127"])
+
+    def test_rescue_root_on_the_disk_refused(self):
+        self.model()
+        st = self.now()
+        st["mounts"][0] = ["ext4", "/", "/dev/sda2"]
+        st["mounts"].append(["vfat", "/mnt/bko-target/boot/efi", "/dev/sda1"])
+        self.state.write_text(json.dumps(st))
+        r = self.run_release()
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("the rescue system's / is on /dev/sda", r.stderr)
+        self.assertEqual(self.did(), [])
+
+    def test_only_on_the_sticks_system(self):
+        self.model(mounts=[["vfat", "/mnt/bko-target/boot/efi", "/dev/sda1"]])
+        (self.cdrom / ".disk" / "backotter.json").unlink()
+        r = self.run_release()
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("isn't the stick's own system", r.stderr)
+        self.assertEqual(self.did(), [])
+
+    def test_busy_mount_fails(self):
+        self.model(mounts=[["vfat", "/mnt/bko-target/boot/efi", "/dev/sda1"]], busy=["/mnt/bko-target/boot/efi"])
+        r = self.run_release()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("can't unmount /mnt/bko-target/boot/efi (/dev/sda1)", r.stderr)
+        self.assertNotIn("RELEASE=", r.stdout)
+
+
+class ReleaseLeft(InstallBase):
+    """install and roundtrip let go of what an earlier run left, from the
+    stick, before anything reads or erases the internal disk."""
+
+    def test_install_releases_before_plan(self):
+        (self.t / "after-reboot").write_text(HOST)
+        self.resp("release_internal", "RELEASED=umount /mnt/bko-target/boot/efi\nRELEASED=zpool export zroot\nRELEASE=done\n")
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = self.log()
+        rel = f"ssh backotter@10.9.8.7 sudo release_internal {INTERNAL} {STICK}"
+        self.assertIn(rel, log)
+        self.assertLess(log.index(rel), log.index(f"bs1 plan {DEB_RUN}"))
+        self.assertLess(log.index(rel), next(i for i, l in enumerate(log) if " run_hostname " in l))
+        self.assertIn("let go of what an earlier run left of the internal disk: 2", r.stderr)
+
+    def test_install_refused_release_stops_before_plan(self):
+        self.resp("release_internal", "", rc=3)
+        r = self.install()
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("let it go by hand", r.stderr)
+        self.assertFalse(any(l.startswith("bs1 plan") or l.startswith("bs1 phase2") for l in self.log()))
+
+    def test_install_silent_release_stops(self):
+        self.resp("release_internal", "")
+        r = self.install()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertFalse(any(l.startswith("bs1 plan") for l in self.log()))
 
 
 class KeyTest(Base):

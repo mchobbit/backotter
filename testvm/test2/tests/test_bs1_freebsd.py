@@ -123,6 +123,34 @@ case "$*" in *-vHP*) printf 'zroot\\n\\t/dev/nda0p3\\n' | sed 's,^\\t,,' ;; *) e
 
 
 @unittest.skipUnless(BASH, "needs bash")
+class Disks(Fakes):
+    """bsd_disks leaves out a da with no medium (a card reader's empty slot),
+    so internal_disk, disk_of and bs1-restore's three-disk check never see it."""
+
+    def setUp(self):
+        super().setUp()
+        exe(self.bin / "sysctl", "#!/bin/sh\necho da2 nda0 da1 da0\n")
+        exe(self.bin / "diskinfo", """#!/bin/sh
+for d; do :; done
+d=${d#/dev/}
+case $d in
+da2) echo "diskinfo: /dev/da2: ioctl(DIOCGMEDIASIZE) failed, probably not a disk." >&2; exit 1 ;;
+da1) echo "diskinfo: /dev/da1: Permission denied" >&2; exit 1 ;;
+esac
+printf '\t512\t# sectorsize\n\t%s\t# Disk ident.\n' "ID-$d"
+""")
+
+    def test_empty_slot_left_out(self):
+        """da1's other failure keeps it in: only DIOCGMEDIASIZE means no medium."""
+        r = self.bash("bsd_disks")
+        self.assertEqual(r.stdout.split(), ["da0", "da1", "nda0"], r.stderr)
+
+    def test_internal_disk_with_an_empty_slot(self):
+        r = self.bash("INTERNAL_SERIAL=ID-nda0; internal_disk")
+        self.assertEqual(r.stdout, "nda0\n", r.stderr)
+
+
+@unittest.skipUnless(BASH, "needs bash")
 class CronHold(Fakes):
     def setUp(self):
         super().setUp()

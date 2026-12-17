@@ -40,6 +40,24 @@ ident() {
     diskinfo -v "/dev/$1" 2>/dev/null | sed -n 's/^[[:space:]]*\([^[:space:]#][^[:space:]]*\)[[:space:]]*# Disk ident\..*/\1/p' | head -n 1
 }
 
+# no_medium DISK: a da(4) with no medium in it, as a USB card reader's empty
+# slot (same serial as the full one; "Medium not present" in dmesg): diskinfo
+# can't read its media size, so there is nothing on it to touch or to take
+# for mybig512.  Any other failure (no root, no such disk) is not this.
+no_medium() {
+    case $1 in da[0-9]*) ;; *) return 1 ;; esac
+    if e=$(diskinfo "/dev/$1" 2>&1 >/dev/null); then return 1; fi
+    case $e in *DIOCGMEDIASIZE*) return 0 ;; esac
+    return 1
+}
+
+# disks: kern.disks less the medium-less ones (no_medium).
+disks() {
+    for d in $(sysctl -n kern.disks); do
+        no_medium "$d" || echo "$d"
+    done
+}
+
 # The disk and every partition, slice and BSD partition of it, by /dev name.
 providers() {
     # shellcheck disable=SC2010
@@ -61,7 +79,7 @@ disk_of() {
     case $p in
     */*) p=$(glabel status -s 2>/dev/null | awk -v l="$p" '$1 == l { print $3; exit }'); p=${p%.eli} ;;
     esac
-    for d in $(sysctl -n kern.disks); do
+    for d in $(disks); do
         if [ "$p" = "$d" ] || echo "$p" | grep -Eq "^$d((p|s)[0-9]+[a-h]?)\$"; then echo "$d"; return 0; fi
     done
 }
@@ -75,6 +93,10 @@ guard() {
     for d in $(sysctl -n kern.disks); do
         # An optical drive (QEMU's, or a laptop's) is no disk to write to.
         case $d in cd[0-9]*) continue ;; esac
+        if no_medium "$d"; then
+            echo "bs1-lane: $d: no medium (an empty card-reader slot?), skipped"
+            continue
+        fi
         id=$(ident "$d")
         case $id in
         '') bad="$bad
@@ -118,7 +140,7 @@ format() {
     if [ "$serial" = "$INTERNAL_SERIAL" ] || [ "$serial" = "$STICK_SERIAL" ]; then die "$serial is the internal disk's or the stick's"; fi
     guard
     disk='' n=0 others=0
-    for d in $(sysctl -n kern.disks); do
+    for d in $(disks); do
         id=$(ident "$d")
         if [ "$id" = "$serial" ]; then disk=$d; n=$((n + 1)); fi
         if umass "$d" && [ "$id" != "$STICK_SERIAL" ]; then others=$((others + 1)); fi

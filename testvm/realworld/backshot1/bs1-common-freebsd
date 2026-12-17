@@ -49,7 +49,23 @@ bsd_ident() {
     diskinfo -v "/dev/${1#/dev/}" 2>/dev/null | sed -n 's/^[[:space:]]*\([^[:space:]#][^[:space:]]*\)[[:space:]]*# Disk ident\..*/\1/p' | head -n 1
 }
 
-bsd_disks() { sysctl -n kern.disks 2>/dev/null | tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort; }
+# bsd_no_medium DISK: a da(4) with no medium in it, as a USB card reader's
+# empty slot: diskinfo can't read its media size (DIOCGMEDIASIZE), so there is
+# nothing on it to touch or to count (bs1-lane's no_medium, D3).
+bsd_no_medium() {
+    local e
+    [[ $1 == da[0-9]* ]] || return 1
+    e=$(diskinfo "/dev/$1" 2>&1 >/dev/null) && return 1
+    [[ $e == *DIOCGMEDIASIZE* ]]
+}
+
+# bsd_disks: kern.disks, less the medium-less (bsd_no_medium).
+bsd_disks() {
+    local d
+    for d in $(sysctl -n kern.disks 2>/dev/null | tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort); do
+        bsd_no_medium "$d" || printf '%s\n' "$d"
+    done
+}
 
 # bsd_provider DEV: the GEOM provider under DEV, by name: /dev/gpt/efiboot0
 # is nda0p1, /dev/nda0p3.eli is nda0p3.

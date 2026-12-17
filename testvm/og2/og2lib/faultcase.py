@@ -326,15 +326,13 @@ def staged(wt, kind):
 
 def work(hook, u, wall_s):
     """rm.WorkHook's OG2-7 part, for the faultguest and rescuer classes: RMvm's replay units get the
-    staged cases (VmHook); S4bbb's faultguest bb.* units wait for OG2-8 (None: not started); the
-    rest (S4a, P7, S5's layout.tier1) as the catalog has them."""
+    staged cases (VmHook); the rest (S4a, P7, S5's layout.tier1) as the catalog has them (S4bbb's
+    faultguest bb.* units are OG2-8's: rm.WorkHook hands them to bbfault.WorkHook first)."""
     if u.get("target") in VmHook.UNITS:
         if getattr(hook, "og2_vm", None) is None:
             from . import wt_dir
             hook.og2_vm = VmHook(wt_dir())
         return hook.og2_vm(None, u, wall_s)
-    if u["cls"] == "faultguest" and str(u.get("target") or "").startswith("bb."):
-        return None
     return {}
 
 

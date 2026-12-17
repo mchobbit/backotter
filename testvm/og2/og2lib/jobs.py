@@ -49,6 +49,7 @@ BUILT = BUILT + ("prop",)             # OG2-5: og2lib/props.py (prop.*) and pari
 BUILT = BUILT + ("layout",)           # OG2-9: og2lib/layouts.py (S5's tier 1 is a rescuer unit, routed there too)
 BUILT = BUILT + ("fuzz",)             # milestone 0 (OG2-4's og2-fuzz): og2lib/fuzz.py
 BUILT = BUILT + ("faultguest", "rescuer")   # OG2-7: og2lib/faultguest.py, loadkill.py (bb.* waits for OG2-8)
+BUILT = BUILT + ("fault",)            # OG2-8: og2lib/bbfault.py (S4b host faults; faultguest bb.*: bbguest.py)
 BUILT = BUILT + ("guest",)            # OG2-6: og2lib/guestrt.py (S3 [bb], og2-guest-rt.sh)
 GRIND_CLASSES = tuple(c for c in CLASSES if c != "noop")
 MAX_WALL_S = 3600          # §8.4: a job's wall is at most 60 min
@@ -87,9 +88,12 @@ def _catalog():
     c["S4a"] = ([unit("faultguest", f"dump.{k}", FAULT_GUEST) for k in ("failing-disk", "damaged-stack")]
                 + [unit("rescuer", f"load.{k}", RESCUER_SOURCE) for k in
                    ("power-cut", "archiver-killed", "damaged-repo", "failing-target")])
-    c["S4bbb"] = ([unit("fault", f"bb.{k}", tags=("bb", "root")) for k in ("kill", "enospc", "torn")]
-                  + [unit("faultguest", f"bb.{k}", FAULT_GUEST, tags=("bb",)) for k in
-                     ("eio", "flaky-errors", "flaky-drops", "power-cut")])
+    # S4b (OG2-8, og2lib/bbfault.py, bbguest.py): §8.5's host 4 and fault guest 6 of 10 slot-hours: each
+    # host fault twice a rotation (6 units of 1 slot) beside the four guest units (2 slots each), 6:8.
+    host = lambda k: unit("fault", f"bb.{k}", tags=("bb", "root"))
+    guest = lambda k: unit("faultguest", f"bb.{k}", FAULT_GUEST, tags=("bb",))
+    c["S4bbb"] = [host("kill"), guest("eio"), host("enospc"), guest("flaky-errors"), host("torn"),
+                  guest("flaky-drops"), host("kill"), guest("power-cut"), host("enospc"), host("torn")]
     # S5 (OG2-9, og2lib/layouts.py): tier 1 twice a rotation (2 slots a job), so §8.5's split, tier 0 and
     # plan-only 6 of 14 slot-hours, tier 1 8, holds: 3 host units of 1 slot, 2 guest units of 2.
     c["S5"] = [unit("layout", "layout.tier0"), unit("rescuer", "layout.tier1", RESCUER_SOURCE),

@@ -124,6 +124,12 @@ def replay(recs, tree, root=None, runner=None, binp=None):
             if r is not None:
                 out[s] = r
                 continue
+        if not p:                                  # OG2-8: S4b fork SIGs, their cases
+            from . import bbfault
+            r = bbfault.replay_one(next(r for r in recs if r["sig"] == s), tree, runner, root)
+            if r is not None:
+                out[s] = r
+                continue
         if not p:
             from . import layouts                  # OG2-9: S5's layout and crash SIGs, their cases
             r = layouts.replay_one(next(r for r in recs if r["sig"] == s), tree, runner, root)
@@ -319,7 +325,12 @@ class WorkHook:
                 q.setdefault(s, {"queued": utc_now(), "attempts": 0})["attempts"] += 1
             write_json(queue_path(self.root), q)
             return {"sigs": batch}
-        if u["cls"] in ("faultguest", "rescuer"):    # OG2-7: RMvm's VM replays; bb.* waits for OG2-8
+        if u["cls"] in ("fault", "faultguest") and str(u.get("target") or "").startswith("bb."):   # OG2-8: S4b
+            from . import bbfault, wt_dir
+            if getattr(self, "og2_bb", None) is None:
+                self.og2_bb = bbfault.WorkHook(wt_dir())
+            return self.og2_bb(item, u, wall_s)
+        if u["cls"] in ("faultguest", "rescuer"):    # OG2-7: RMvm's VM replays
             from . import faultcase
             return faultcase.work(self, u, wall_s)
         return {}

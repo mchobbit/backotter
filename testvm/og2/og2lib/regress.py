@@ -308,6 +308,9 @@ def regress(sig, tree=None, root=None, runner=None, do_check=True, binp=None, ca
     from . import props                          # OG2-5/11b: a property host or [bb] SIG's case
     res = res if res is not None else props.regress_one(sig, dict(rec, sig=sig), tree, root)
     if res is None:
+        from . import bbfault                    # OG2-8: an S4b fork SIG's case
+        res = bbfault.regress_one(sig, dict(rec, sig=sig), tree, root)
+    if res is None:
         from . import layouts                    # OG2-9: an S5 layout or crash SIG's case
         res = layouts.regress_one(sig, dict(rec, sig=sig), tree, root)
     if res is None:

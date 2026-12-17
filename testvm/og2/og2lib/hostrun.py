@@ -138,6 +138,10 @@ def handler_argv(job):
         og2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # OG2-7: S4a, P7 md/LVM, RMvm
         mod = "faultguest" if job["cls"] == "faultguest" else "loadkill"
         return [sys.executable, "-c", S4A_HANDLER.format(og2=og2, mod=mod)], None
+    if job["cls"] == "fault" or (job["cls"] == "faultguest" and str(job.get("target") or "").startswith("bb.")):
+        og2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # OG2-8: S4b host faults, fault guest
+        mod = "bbfault" if job["cls"] == "fault" else "bbguest"
+        return [sys.executable, "-c", S4A_HANDLER.format(og2=og2, mod=mod)], None
     if job["cls"] == "guest":                           # OG2-6: S3 [bb], og2lib/guestrt.py
         og2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         return [sys.executable, "-c", S4A_HANDLER.format(og2=og2, mod="guestrt")], None

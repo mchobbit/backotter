@@ -737,7 +737,7 @@ class RegressReplay(og2test.Og2Case):
         self.assertEqual(hook(None, u, 3600), {"vm_sigs": [s]})
         self.assertIsNone(hook(None, u, 3600), "once a window")
         self.assertIsNone(hook(None, {"cls": "rescuer", "target": "replay.vm"}, 3600), "nothing staged")
-        self.assertIsNone(hook(None, {"cls": "faultguest", "target": "bb.eio"}, 3600), "OG2-8's")
+        self.assertEqual(hook(None, {"cls": "faultguest", "target": "bb.eio"}, 3600), {}, "OG2-8's: no replays")
         self.assertEqual(hook(None, {"cls": "rescuer", "target": "layout.tier1"}, 3600), {})
         self.assertEqual(hook(None, {"cls": "faultguest", "target": "dump.failing-disk"}, 3600), {})
         # the VM replay passes: collected, absorbed, fixed
@@ -819,7 +819,7 @@ class Wiring(og2test.Og2Case):
             argv, why = HR.handler_argv({"cls": "rescuer", "target": "layout.tier1"})
             self.assertIn("layouts", argv[-1])
         argv, why = HR.handler_argv({"cls": "faultguest", "target": "bb.eio"})
-        self.assertIsNone(argv)
+        self.assertIn("from og2lib import bbguest", argv[-1])         # OG2-8's
         self.assertIn(("faultguest", "replay.vm-fg"), [(u["cls"], u["target"]) for u in J.CATALOG["RMvm"]])
 
     def test_plants(self):

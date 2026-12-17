@@ -357,7 +357,8 @@ def cmd_fork_item(a):
         return 1 if probs else 0
     if not a.sig:
         raise Og2Error("og2 fork-item: SIG, or --t2-row FAMILY:RUN:CELL")
-    rf = a.replay_file or ()
+    from og2lib import bbfault                    # OG2-8: an S4b SIG's files/ unless --replay-file names them
+    rf = a.replay_file or (bbfault.replay_files() if bbfault.kind_of(F.state(root).get(a.sig) or {}) else ())
     if not rf:
         from og2lib import guestrt                # OG2-6: an S3 SIG's files/ (s3/replay.sh and what it runs)
         rf = guestrt.replay_files() if guestrt.kind_of(F.state(root).get(a.sig) or {}) else ()

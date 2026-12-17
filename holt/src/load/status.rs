@@ -101,20 +101,60 @@ pub(crate) fn unfinished_here(
         .is_some_and(|t| t == restore_mark_text(layout, mapping))
 }
 
+/// What partition.unfinished says: `restore_mark_text`, then a `disk`
+/// line for each target in SYSTEM, with its size and kernel identity as
+/// its partition record names them (`target::kernel_identity`).  The
+/// kernel name alone could be another disk's by the rerun (one unplugged
+/// and another, used, come up under its name), which would be wiped
+/// without --erase (audit exec-3, Batch 6 concern 2).
+pub(crate) fn partition_unfinished_text(
+    layout: &Layout,
+    mapping: &target::Mapping,
+    system: &target::System,
+    sys: &Sys,
+) -> String {
+    let mut s = restore_mark_text(layout, mapping);
+    for (_, tgt) in &mapping.pairs {
+        if let Some(t) = system.disk(tgt) {
+            s += &format!("{}\n", unfinished_disk_line(t, sys));
+        }
+    }
+    s
+}
+
+/// Target T's `disk` line in partition.unfinished.
+fn unfinished_disk_line(t: &target::TargetDisk, sys: &Sys) -> String {
+    let (serial, wwid) = target::kernel_identity(sys, t);
+    format!(
+        "disk {} size={} serial={serial} wwid={wwid}",
+        t.b.name, t.b.size_bytes
+    )
+}
+
 /// Whether partition.unfinished is LAYOUT's and names source disk SRC on
-/// target TGT: this session's partition stage began on TGT for it (the
-/// erase gate let it through then) and didn't end.
-pub(crate) fn partition_unfinished_on(layout: &Layout, src: &str, tgt: &str, sys: &Sys) -> bool {
+/// target T, with T's size and kernel identity as they are now: this
+/// session's partition stage began on T for it (the erase gate let it
+/// through then) and didn't end.
+pub(crate) fn partition_unfinished_on(
+    layout: &Layout,
+    src: &str,
+    t: &target::TargetDisk,
+    sys: &Sys,
+) -> bool {
     let head = format!(
         "layout {} {}",
         layout.hostname(),
         layout.str_at(&["generated"]).unwrap_or("-")
     );
-    let pair = format!("target {src} {tgt}");
+    let pair = format!("target {src} {}", t.b.name);
+    let disk = unfinished_disk_line(t, sys);
     sys.read(&unfinished_marker(Stage::Partition))
-        .is_some_and(|t| {
-            let mut l = t.lines();
-            l.next() == Some(head.as_str()) && l.any(|x| x == pair)
+        .is_some_and(|text| {
+            let mut l = text.lines();
+            l.next() == Some(head.as_str()) && {
+                let rest: Vec<&str> = l.collect();
+                rest.contains(&pair.as_str()) && rest.contains(&disk.as_str())
+            }
         })
 }
 
@@ -428,7 +468,7 @@ pub(crate) fn read_as<'a>(
         if target::partition_counts_done(layout, d, t, opts, sys) {
             ok += 1;
         } else if target::partition_done(d, t)
-            && partition_unfinished_on(layout, src, tgt, sys)
+            && partition_unfinished_on(layout, src, t, sys)
         {
             why.push(format!(
                 "/dev/{tgt}: this session's partition stage on it stopped or failed before its end"

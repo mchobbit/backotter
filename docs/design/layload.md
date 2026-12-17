@@ -124,8 +124,12 @@ subvolumes, default and quotas, keystores).  So each writes
 it begins and removes it after its last command: while it's there, its
 row is "partly" whatever the disks show, and `--through` or Try again
 runs it again (audit exec-1, exec-3).  Run again, `partition` needs no
-`--erase` for the table its own first attempt wrote, and `format` first
-unmounts the btrfs top levels and keystore that attempt left mounted.
+`--erase` for the table its own first attempt wrote: its mark also names
+each target's size and kernel serial and WWID, which must be the same
+now, and a target with neither must be blank or carry the layout's table,
+so another used disk that came up under the kernel name is still
+refused.  `format` first unmounts the btrfs top levels and keystore that
+attempt left mounted.
 The boot stage likewise removes `boot.done` as it begins (audit
 rewrite-6).  A shared btrfs snapshot an earlier restore stage made is
 kept and made exact again (audit meta-3).

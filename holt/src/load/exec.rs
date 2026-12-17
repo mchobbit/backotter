@@ -1517,14 +1517,21 @@ fn run_core(
         // way (audit exec-1, exec-3: status::unfinished_marker).  Run again
         // over an earlier attempt of it that didn't end (AGAIN), format
         // first takes off what that one left mounted in RUN_DIR.
+        // Partition's names each target's size and kernel identity too,
+        // for the erase gate's rerun exemption (Batch 6 concern 2).
         let unfinishing = matches!(s, Stage::Partition | Stage::Assemble | Stage::Format);
+        let umark = if s == Stage::Partition {
+            status::partition_unfinished_text(layout, &p.mapping, &p.system, sys)
+        } else {
+            mark.clone()
+        };
         let again = unfinishing
-            && sys.read(&status::unfinished_marker(s)).as_deref() == Some(mark.as_str());
+            && sys.read(&status::unfinished_marker(s)).as_deref() == Some(umark.as_str());
         if s == Stage::Format && again {
             unmount_format_leftovers(layout, sys, &mut log);
         }
         if unfinishing {
-            if let Err(e) = write_mark(sys, &status::unfinished_marker(s), &mark) {
+            if let Err(e) = write_mark(sys, &status::unfinished_marker(s), &umark) {
                 if opts.json {
                     log_line(&mut log, &format!("FAILED: {e}"));
                     ev.fail(
@@ -7125,6 +7132,143 @@ mod tests {
                     heads(&out).contains(&"# ---- partition: done already".to_string()),
                     "{out}"
                 );
+            }
+        }
+    }
+
+    /// Audit exec-3, Batch 6 concern 2: the partition stage stopped part
+    /// way on vdb, then within the session another, used disk came up as
+    /// vdb.  The rerun without --erase writes nothing:
+    /// - with a serial: a disk whose serial differs.  Carrying this
+    ///   layout's table (a clone, or the source's own disk), its partition
+    ///   row reads done: text mode skips it, as before batch 6 (with
+    ///   --through past it, the erase gate refuses the format stage), and
+    ///   --json refuses it (`erase_required`); with another table, both
+    ///   refuse it;
+    /// - with none: a disk that isn't blank and doesn't carry this
+    ///   layout's table is refused.
+    ///
+    /// The same disk with its serial runs again (text and --json), as the
+    /// serial-less one does in the test above.
+    #[test]
+    fn audit_exec3_another_disk_under_the_same_name_is_not_wiped_without_erase() {
+        use crate::parttable::build::{GptSpec, write_gpt};
+        let l = corpus_layout("rocky10-lvm");
+        let other_gpt = {
+            let mut img = vec![0u8; 1 << 20];
+            let spec = GptSpec {
+                disk_guid: "0b0b0b0b-0000-4000-8000-000000000001",
+                parts: vec![(
+                    "0fc63daf-8483-4772-8e79-3d69d8477de4",
+                    "0b0b0b0b-0000-4000-8000-000000000002",
+                    2048,
+                    4095,
+                    0,
+                    "",
+                )],
+            };
+            write_gpt(&mut img, 512, &spec);
+            img
+        };
+        // (serial at the first attempt, serial and disk at the rerun,
+        // whether the rerun runs the stage again, its exit in text mode and
+        // under --json)
+        let refused = (EXIT_PLAN_PROBLEMS, EXIT_PLAN_PROBLEMS);
+        let cases: [(Option<&str>, Option<&str>, Vec<u8>, bool, (u8, u8)); 4] = [
+            (
+                Some("NEW1"),
+                Some("OTHER1"),
+                written_gpt(&l, "vda"),
+                false,
+                (EXIT_OK, EXIT_PLAN_PROBLEMS),
+            ),
+            (
+                Some("NEW1"),
+                Some("OTHER1"),
+                other_gpt.clone(),
+                false,
+                refused,
+            ),
+            (None, None, other_gpt.clone(), false, refused),
+            (
+                Some("NEW1"),
+                Some("NEW1"),
+                Vec::new(),
+                true,
+                (EXIT_OK, EXIT_OK),
+            ),
+        ];
+        for (i, (first, then, disk, goes_on, exits)) in cases.into_iter().enumerate() {
+            for json in [false, true] {
+                let exit = if json { exits.1 } else { exits.0 };
+                let (t, s) = blank_rescue("load-exec-pmbr-other", 33_554_432);
+                if let Some(n) = first {
+                    t.file("/sys/block/vdb/device/serial", format!("{n}\n"));
+                }
+                let mut a = vec!["--map", "vda=vdb", "--through", "partition", "--commit"];
+                if json {
+                    a.push("--json");
+                }
+                let a = opts_of(&a);
+                let fail = Cell::new(true);
+                let ran = RefCell::new(Vec::new());
+                let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                    ran.borrow_mut().push(c.argv.join(" "));
+                    if c.argv.first().is_some_and(|p| p == "sfdisk") {
+                        t.file("/dev/vdb", written_gpt(&l, "vda"));
+                    }
+                    if c.argv.join(" ").contains("seek=446") {
+                        if fail.get() {
+                            return Err("stopped".to_string());
+                        }
+                        let mut disk = std::fs::read(t.p("/dev/vdb")).unwrap();
+                        disk[446] = 0x80;
+                        t.file("/dev/vdb", disk);
+                    }
+                    Ok(Vec::new())
+                };
+                let (code, out, err) = run_with(&l, &a, &s, &[Stage::Partition], &step);
+                assert_eq!(code, EXIT_FAILED, "{i} {json}: {out}{err}");
+                assert!(t.p(&status::unfinished_marker(Stage::Partition)).exists());
+                // Another disk under the same name (or, for the control,
+                // the same one as the stop left it).
+                if !disk.is_empty() {
+                    t.file("/dev/vdb", disk.as_slice());
+                }
+                match then {
+                    Some(n) => {
+                        t.file("/sys/block/vdb/device/serial", format!("{n}\n"));
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(t.p("/sys/block/vdb/device/serial"));
+                    }
+                }
+                fail.set(false);
+                ran.borrow_mut().clear();
+                let before = std::fs::read(t.p("/dev/vdb")).unwrap();
+                let (code, out, err) = run_with(&l, &a, &s, &[Stage::Partition], &step);
+                assert_eq!(code, exit, "{i} {json}: {out}{err}");
+                if goes_on {
+                    assert_eq!(std::fs::read(t.p("/dev/vdb")).unwrap()[446], 0x80);
+                } else {
+                    if exit == EXIT_PLAN_PROBLEMS {
+                        assert!(
+                            format!("{out}{err}").contains("--erase /dev/vdb"),
+                            "{i} {json}: {out}{err}"
+                        );
+                    } else if !json {
+                        assert!(
+                            heads(&out).contains(&"# ---- partition: done already".to_string()),
+                            "{i}: {out}"
+                        );
+                    }
+                    assert!(ran.borrow().is_empty(), "{i} {json}: {:?}", ran.borrow());
+                    assert_eq!(
+                        std::fs::read(t.p("/dev/vdb")).unwrap(),
+                        before,
+                        "{i} {json}"
+                    );
+                }
             }
         }
     }

@@ -1632,7 +1632,7 @@ and test_bs2_slim lacked deepin25 (main fails it too, 536d3aa3).
   longer the source's 0); NetBSD's is untried (no NetBSD ZFS guest in
   the corpus), and gets the same.  What's restored doesn't
   change (the setting never took); the plan's create line does.
-  Proposed, waiting for the user: Linux's path on Linux targets,
+  Built (the user's OK): Linux's path on Linux targets,
   FreeBSD's sysctl on FreeBSD's, nothing elsewhere, a note where the
   source's ashift was more than 9 (f6-leftover-2.patch; oi2610's
   plan.txt, plan+espfmt.txt and plan.json re-blessed).

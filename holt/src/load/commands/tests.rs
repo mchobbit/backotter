@@ -2581,6 +2581,79 @@ fn legacy_pool_keeps_its_version() {
     assert!(create(&v28).contains(" -o version=28 "));
 }
 
+/// The review of F6 (illumos' min-ashift): a pool whose ashift property is
+/// 0 (automatic) is made under the least ashift its vdevs' labels have:
+/// Linux's zfs_vdev_min_auto_ashift, FreeBSD's vfs.zfs.min_auto_ashift.
+/// illumos' ZFS has no such setting (its vdevs take their disks'), so its
+/// plan wrote Linux's /sys path, which isn't there: now nothing, and a note
+/// where the source's ashift was more than 9.
+#[test]
+fn zfs_least_ashift_by_system() {
+    fn obj<'a>(v: &'a mut Value, path: &[&str]) -> &'a mut Vec<(String, Value)> {
+        let mut v = v;
+        for k in path {
+            v = match v {
+                Value::Arr(a) => &mut a[k.parse::<usize>().unwrap()],
+                Value::Obj(o) => &mut o.iter_mut().find(|(n, _)| n == k).unwrap().1,
+                _ => panic!("no {k}"),
+            };
+        }
+        match v {
+            Value::Obj(o) => o,
+            _ => panic!("not an object"),
+        }
+    }
+    let j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/debian13-zfs/src.json"
+    ))
+    .unwrap();
+    let src = crate::json::parse(&j).unwrap();
+    let plan = |family: Option<&str>, ashift: u64| {
+        let mut v = src.clone();
+        let pool = ["storage", "zfs", "tools", "imported_pools", "0"];
+        obj(&mut v, &[&pool[..], &["local_properties"]].concat()).retain(|(k, _)| k != "ashift");
+        let props = obj(&mut v, &[&pool[..], &["properties"]].concat());
+        props.retain(|(k, _)| k != "ashift");
+        props.push(("ashift".into(), "0".into()));
+        let vdev = obj(&mut v, &["storage", "zfs", "pools_from_labels", "0", "top_level_vdevs", "0"]);
+        vdev.retain(|(k, _)| k != "ashift");
+        vdev.push(("ashift".into(), ashift.into()));
+        if let Some(f) = family {
+            obj(&mut v, &["os"]).push(("family".into(), f.into()));
+        }
+        let b = built_from(&v.compact(), &[]);
+        let asm = text(b.stage(Stage::Assemble));
+        let create = asm
+            .lines()
+            .find(|l| l.contains("zpool create "))
+            .unwrap_or_else(|| panic!("{family:?}: {asm}"))
+            .to_string();
+        (create, b.notes.join("\n"))
+    };
+    let (linux, _) = plan(None, 12);
+    assert!(
+        linux.contains("old=$(cat /sys/module/zfs/parameters/zfs_vdev_min_auto_ashift); echo 12 > /sys/module/zfs/parameters/zfs_vdev_min_auto_ashift"),
+        "{linux}"
+    );
+    let (freebsd, _) = plan(Some("freebsd"), 12);
+    assert!(
+        freebsd.contains("old=$(sysctl -n vfs.zfs.min_auto_ashift); sysctl vfs.zfs.min_auto_ashift=12 >/dev/null"),
+        "{freebsd}"
+    );
+    assert!(!freebsd.contains("/sys/"), "{freebsd}");
+    for (ashift, note) in [(9, false), (12, true)] {
+        let (illumos, notes) = plan(Some("illumos"), ashift);
+        assert!(!illumos.contains("ashift"), "{illumos}");
+        assert!(illumos.starts_with("zpool create "), "{illumos}");
+        assert_eq!(
+            notes.contains(&format!("the source's vdevs have ashift {ashift}, its pool property 0 (automatic); this system's ZFS has no least ashift to set")),
+            note,
+            "{ashift}: {notes}"
+        );
+    }
+}
+
 /// F6 (the user's decision of 2026-12-16): the restored pool is made, and
 /// imported again by the open stage, under the source's hostid (its label's
 /// in the dump), spl's put back after, so every label it writes, its

@@ -2533,12 +2533,16 @@ A vfat content's `sectors_per_track` and `heads`: its boot sector's
 `BPB_SecPerTrk` (offset 0x18) and `BPB_NumHeads` (0x1A), as written
 (0 where the maker wrote none).  On Linux, load gives them to mkfs.fat as
 `-g HEADS/SECTORS` on every target, so the restored FAT has the source's
-sector count (mkfs.fat rounds it down to whole tracks of the geometry)
-and the source's boot sector, whatever the target reports (NVMe's 64/32,
-an eMMC's, a virtio disk's), where the source's count is whole tracks of
-its own geometry, as every mkfs.fat-made FAT's is.  One that isn't keeps
-its count: its heads, with the sectors per track load chose before.  A
-dump without them (older), or with a zero: as before (`fat_geometry`).
+sector count and the source's boot sector, whatever the target reports
+(NVMe's 64/32, an eMMC's, a virtio disk's).  A FAT load gives `-a` (its
+source's FAT no multiple of a cluster, as PCLinuxOS's dosfstools 3.0.28
+makes it) always takes them: with `-a` mkfs.fat 4.2 rounds nothing to
+whole tracks (PCLinuxOS's ESP, 16/63 and 585728 sectors, 2026-12-17).
+Without `-a`, mkfs.fat rounds the count down to whole tracks of the
+geometry, so it takes them where the source's count is whole tracks of
+them, as an aligned mkfs.fat makes it; one that isn't keeps its count:
+its heads, with the sectors per track load chose before.  A dump without
+them (older), or with a zero: as before (`fat_geometry`).
 Both are compared by HoltTest's judge, like the other FAT fields.
 
 ### Schema

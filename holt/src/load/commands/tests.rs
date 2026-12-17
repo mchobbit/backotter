@@ -2174,6 +2174,29 @@ fn mkfs_fat_takes_the_sources_geometry() {
     }
 }
 
+/// HoltTest2 holt:pclinuxos (2026-12-17): PCLinuxOS's ESP (dosfstools
+/// 3.0.28's, unaligned: 571 FAT sectors, 8 to a cluster) has 16/63 and
+/// 585728 sectors, no whole 63-sector tracks.  It takes `-a`, and with it
+/// mkfs.fat 4.2 rounds nothing to whole tracks, so it is told the source's
+/// 16/63 (not 16/32): the source's count and boot sector alike.
+#[test]
+fn mkfs_fat_unaligned_takes_the_sources_geometry() {
+    let c = r#"{"fat_bits":32,"uuid":"A99C-C32B","bytes_per_sector":512,"sectors_per_cluster":8,"fats":2,"fat_sectors":571,"reserved_sectors":32,"hidden_sectors":4096,"media":"0xf8","total_sectors":585728,"heads":16,"sectors_per_track":63}"#;
+    for dev in ["/dev/vdb1", "/dev/nvme0n1p1", "/dev/mmcblk0p1", "/dev/sdq1"] {
+        assert_eq!(
+            mkfs_fat(dev, &crate::json::parse(c).unwrap()).join(" "),
+            format!("mkfs.fat -a -F 32 -i A99CC32B -S 512 -s 8 -f 2 -R 32 -h 4096 -g 16/63 -M 0xf8 {dev}")
+        );
+    }
+    // Aligned (its FAT whole clusters), the same count isn't whole tracks
+    // of 63 and mkfs.fat would round it down: as before, 16/32.
+    let aligned = c.replace(r#""fat_sectors":571"#, r#""fat_sectors":576"#);
+    assert_eq!(
+        mkfs_fat("/dev/vdb1", &crate::json::parse(&aligned).unwrap()).join(" "),
+        "mkfs.fat -F 32 -i A99CC32B -S 512 -s 8 -f 2 -R 32 -h 4096 -g 16/32 -M 0xf8 /dev/vdb1"
+    );
+}
+
 /// OG4 C-LOAD (H7-09's -M, Linux): a FAT's media byte other than 0xf8 goes
 /// to mkfs.fat as the source's, in the spellings dump writes (0x-hex text,
 /// as the corpus's three 0xf0 BSD ESPs have it) and as a plain number.

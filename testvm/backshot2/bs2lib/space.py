@@ -103,6 +103,8 @@ def ratios(path=SIZES_TSV):
 def estimate(source, path=SIZES_TSV):
     """(tools bytes, prep bytes, kind): SIZES' measured row, else the corpus dump's used
     bytes times ratios() ("est."), else 20 and 5 GiB (no dump: "est.")."""
+    if source in SRC.tier0_only():
+        return 0, 1 << 20, "measured"   # (no preparation: its corpus dump, bs2-host source)
     row = table(path).get(source)
     if row:
         return row[0], row[1], "measured"

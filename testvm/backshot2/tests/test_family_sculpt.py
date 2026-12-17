@@ -30,7 +30,8 @@ class TestFamily(unittest.TestCase):
         h = F.hooks(G_, self.d)
         self.assertEqual((h.names, h.tier0, h.grow_only), (["sculpt"], "plan", True))
         self.assertNotIn("sculpt", F.PLANNED)
-        self.assertEqual(set(F.PLANNED) & {"haiku", "redox"}, {"haiku", "redox"})
+        self.assertEqual(F.PLANNED, {})   # (Haiku's and Redox's families since 2026-12-17)
+        self.assertEqual(h.tier1, "offline")
         for g in ("haiku6", "redox", "debian13"):
             self.assertFalse(sculpt.is_sculpt(g, K.dump(g)), g)
 

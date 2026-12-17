@@ -9,19 +9,27 @@ aarch64 machine, is arm64: BackShot2's rescuer and bko-holt are amd64), so a
 guest added to the corpus joins without an edit here.  Alpine's four
 (BackShot2Alpine's) are sources too; three of them are not corpus guests.
 
-  classify(name) -> Class   "built" (bs2 runs it now), or "skipped" with
-                            the piece that builds it and why:
-      - no family: families.skipped()'s piece (A4 BSD, A5 illumos, A6 Haiku
-        and Redox);
+  classify(name) -> Class   "built" (bs2 runs it now), "tier0" (bs2 runs its
+                            tier 0 only, from its corpus dump: its family has
+                            no tier 1 driver in BackShot2 yet, the piece and
+                            why naming what's missing), or "skipped" with the
+                            piece that builds it and why:
+      - no family: families.skipped()'s piece ("unplanned": every OS
+        bko-holt supports has a family since 2026-12-17);
       - a real machine's dump (index.tsv's host "realworld": BackShot1's
         Thinkpad): no QEMU guest; A8's tier 3 takes BackShot1 library runs;
+      - a family whose tier1 is None (the BSDs, illumos, Haiku, Redox): "tier0";
       - not a HoltTest2 source (testvm/test2/classes.json holt.families
         and no_family): ht1.sh, which runs a case's tiers 1 and 2, doesn't
         take it ("later");
-      - ZFS, md or more than one dumped disk: A3;
       - EXCLUDE's, then any LUKS1 source: bs2's LUKS model is LUKS2's only.
+      ZFS, md and more than one disk (A3) are built since 2026-12-17: ht1.sh
+      and ht1-bs2.sh take every dumped disk (src-I, dst-I), and the generic
+      edits refuse what they can't follow on a pool's or an array's member.
   table()          {name: Class} for Alpine's four and every candidate
   built()          the built names, sorted (Alpine's and Guix's among them)
+  tier0_only()     the "tier0" names, sorted: their tier 0 runs, from the corpus
+                   dump (corpus_gen()), their tiers 1 and 2 are SKIPPED
   others()         built() less Alpine's and Guix's: what bs2 deals after them
   uefi(name)       its dump's firmware is UEFI
   offline(name)    bko-holt reads it off its disks (Sculpt OS): its cases run
@@ -70,12 +78,15 @@ EXCLUDE = {
     "steamos3": ("later", "nothing of BackShot2 is written for or run on SteamOS yet: two slots of one disk, each with "
                           "a read-only btrfs root and its own efi and var partitions, and /etc an overlay on /var "
                           "(docs/design/steamos.md): a later lane"),
+    "freebsd15-geli-ufs": ("A4", "its GELI providers' key slot 1 holds a passphrase: load refuses the layout without "
+                                 "--key-file vtbd0p3:1=FILE (and vtbd0p4's), which no BackShot2 case carries yet "
+                                 "(tier 0 run locally 2026-12-17: 200 of 200 refused so): A4's next step"),
     "debian13-4kn": ("later", "a disk of 4096-byte sectors (OtterGrind1 r4 C-GUESTS, 2026-12-04): nothing of BackShot2 "
                               "is run on one yet, its geometry edits and saved rescuer states are 512-byte disks': "
                               "a later lane"),
 }
 
-BUILT, SKIPPED = "built", "skipped"
+BUILT, SKIPPED, TIER0 = "built", "skipped", "tier0"
 
 
 @dataclass(frozen=True)
@@ -92,10 +103,17 @@ class Class:
     def built(self):
         return self.status == BUILT
 
+    @property
+    def tier0(self):
+        """Its tier 0 runs (from its corpus dump); its tiers 1 and 2 are SKIPPED."""
+        return self.status == TIER0
+
     def phrase(self):
         """A refusal's words: "NAME: skipped (PIECE): WHY"."""
         if self.built:
             return f"{self.name}: built"
+        if self.tier0:
+            return f"{self.name}: tier 0 only; tiers 1 and 2 skipped ({self.piece}): {self.why}"
         return f"{self.name}: {'skipped (' + self.piece + ')' if self.piece else 'not a source'}: {self.why}"
 
 
@@ -210,12 +228,15 @@ def classify(name):
     if piece:
         o = d.get("os") or {}
         return Class(name, SKIPPED, piece, f"{o.get('family') or o.get('id') or 'its OS'}: no bs2 family yet ({piece})")
+    fam = F.family_of(name, d)
+    if fam.tier1 is None:
+        if name in EXCLUDE:
+            piece, why = EXCLUDE[name]
+            return Class(name, SKIPPED, piece, why)
+        return Class(name, TIER0, fam.piece, f"{fam.name}: {fam.tier1_why}")
     if name not in holt_sources():
         return Class(name, SKIPPED, "later", "not a HoltTest2 source (testvm/test2/classes.json holt.families): "
                                              "ht1.sh, which runs tiers 1 and 2, doesn't take it; a later lane")
-    m = multi(d)
-    if m:
-        return Class(name, SKIPPED, "A3", f"{m}: ZFS, md and multi-disk drift is A3's")
     if name in EXCLUDE:
         piece, why = EXCLUDE[name]
         return Class(name, SKIPPED, piece, why)
@@ -223,8 +244,9 @@ def classify(name):
     if l1:
         return Class(name, SKIPPED, "later", f"LUKS{luks_versions(d)[l1[0]]} on {', '.join(l1)}: bs2's LUKS model is "
                                              "LUKS2's only (edits.LuksGeometry, geometry.luks2); a later lane")
-    fam = F.family_of(name, d).name
-    return Class(name, BUILT, why=f"one disk, read off it ({fam})" if offline(name) else f"one disk, Linux ({fam})")
+    m = multi(d)
+    disks = f"{m}, " if m else "one disk, "
+    return Class(name, BUILT, why=f"{disks}read off it ({fam.name})" if offline(name) else f"{disks}Linux ({fam.name})")
 
 
 @functools.lru_cache(maxsize=None)
@@ -240,9 +262,26 @@ def built():
     return sorted(n for n, c in table().items() if c.built)
 
 
+def tier0_only():
+    """The "tier0" names, sorted: tier 0 from the corpus dump, tiers 1 and 2 SKIPPED."""
+    return sorted(n for n, c in table().items() if c.tier0)
+
+
 def skipped():
-    """{name: Class} of the skipped candidates."""
-    return {n: c for n, c in table().items() if not c.built}
+    """{name: Class} of the skipped candidates (not built, not tier 0 only)."""
+    return {n: c for n, c in table().items() if not c.built and not c.tier0}
+
+
+def corpus_gen(name, corpus=CORPUS):
+    """A tier-0-only source's generation: "corpus:" and the first 16 hex digits of its
+    corpus dump's sha256 (its cases are drawn from that dump; a refreshed dump is a new
+    generation), or None (no dump)."""
+    import hashlib
+    try:
+        with open(os.path.join(corpus, name, "src.json"), "rb") as f:
+            return "corpus:" + hashlib.sha256(f.read()).hexdigest()[:16]
+    except OSError:
+        return None
 
 
 def others():

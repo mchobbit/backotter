@@ -17,7 +17,8 @@
 //! `TrueNAS` also the pool's bootfs) is never an inactive one: it is backed
 //! up where it is mounted.  Each inactive BE is listed in
 //! `storage.backup_sources` at `/run/bko-be/NAME` (NAME its last component;
-//! `/run/bko-be/POOL/NAME` when two pools have a BE of that name), each
+//! `/run/bko-be/POOL/NAME` when two pools have a BE of that name; every BE
+//! at `/run/bko-be/DATASET` where those would nest), each
 //! descendant at that path plus its own mountpoint, with no `from` and the
 //! read-only mount a backup makes there (`ABRoot`'s mechanism,
 //! `crate::abroot`).  `/run` is a tmpfs on the running system, so a backup's
@@ -253,11 +254,32 @@ fn build(
 ) -> Vec<BootEnv> {
     roots.sort_by(|a, b| a.0.cmp(&b.0));
     // Hinted paths: DIR/NAME, or DIR/POOL/NAME where two pools share a
-    // NAME, or the whole dataset name where even that clashes.
+    // NAME, or the whole dataset name where even that clashes; all whole
+    // where two would nest.
     let last = |n: &str| n.rsplit('/').next().unwrap_or(n).to_string();
     let pool_of = |n: &str| n.split('/').next().unwrap_or(n).to_string();
     let count =
         |f: &dyn Fn(&str) -> String, x: &str| roots.iter().filter(|(n, _)| f(n) == f(x)).count();
+    let pooled = |n: &str| format!("{}/{}", pool_of(n), last(n));
+    let short = |n: &str| {
+        if count(&last, n) == 1 {
+            format!("{dir}/{}", last(n))
+        } else if count(&pooled, n) == 1 {
+            format!("{dir}/{}", pooled(n))
+        } else {
+            format!("{dir}/{n}")
+        }
+    };
+    // Where two of those nest (a BE named as a pool is, around that pool's
+    // BE: `nested`), every BE at its whole name: those never nest, since a
+    // BE inside another isn't one.
+    let shorts: Vec<String> = roots.iter().map(|(n, _)| short(n)).collect();
+    let whole = shorts.iter().enumerate().any(|(i, a)| {
+        shorts
+            .iter()
+            .enumerate()
+            .any(|(j, b)| i != j && (at_or_under(a, b) || at_or_under(b, a)))
+    });
     let mut out = Vec::new();
     for (name, rule) in &roots {
         let Some(d) = by_name.iter().find(|(n, _)| n == name).map(|(_, d)| *d) else {
@@ -265,13 +287,10 @@ fn build(
         };
         let pool = pool_of(name);
         let be = last(name);
-        let pooled = |n: &str| format!("{}/{}", pool_of(n), last(n));
-        let path = if count(&last, name) == 1 {
-            format!("{dir}/{be}")
-        } else if count(&pooled, name) == 1 {
-            format!("{dir}/{pool}/{be}")
-        } else {
+        let path = if whole {
             format!("{dir}/{name}")
+        } else {
+            short(name)
         };
         let mountpoint = s(d, "mountpoint").unwrap_or_default();
         let mut locked = s(d, "keystatus").as_deref() == Some("unavailable");
@@ -592,7 +611,9 @@ fn at_or_under(a: &str, b: &str) -> bool {
 /// `/run/bko-be/tank/void` (pool tank's `void`, where two pools have one).
 /// Mounted both, one's files hide under the other's, or lie in the other's
 /// mount point, and a restore puts them in the other's dataset.  Each such
-/// BE's dataset with the first other one's, by BES's order.
+/// BE's dataset with the first other one's, by BES's order.  `build` gives
+/// none such (whole names where the short ones would nest); a dump made
+/// before it can have them.
 pub(crate) fn nested(bes: &[BootEnv]) -> Vec<(String, String)> {
     let mounted: Vec<&BootEnv> = bes
         .iter()
@@ -925,37 +946,44 @@ mod tests {
             .filter(|b| b.inactive())
             .map(|b| (b.dataset.as_str(), b.path.as_str()))
             .collect();
+        // The short places would nest, so each BE is at its whole name.
         assert_eq!(
             paths,
             vec![
                 ("tank/void-old", "/run/bko-be/tank/void-old"),
-                ("zroot/ROOT/tank", "/run/bko-be/tank"),
-                ("zroot/ROOT/tank2", "/run/bko-be/tank2"),
-                ("zroot/ROOT/void-old", "/run/bko-be/zroot/void-old"),
+                ("zroot/ROOT/tank", "/run/bko-be/zroot/ROOT/tank"),
+                ("zroot/ROOT/tank2", "/run/bko-be/zroot/ROOT/tank2"),
+                ("zroot/ROOT/void-old", "/run/bko-be/zroot/ROOT/void-old"),
             ]
         );
         assert_eq!(
             all[1].children[0].path.as_deref(),
-            Some("/run/bko-be/tank/void-old")
+            Some("/run/bko-be/zroot/ROOT/tank/void-old")
         );
+        assert!(nested(&all).is_empty());
+        let (src, warns) = backup_sources(&all);
+        assert!(warns.is_empty(), "{warns:?}");
+        assert!(src.iter().any(|b| b.source == "tank/void-old"));
+        // As the short places were: nested, warned of.
+        let mut short = all.clone();
+        short[0].path = "/run/bko-be/tank/void-old".into();
+        short[1].path = "/run/bko-be/tank".into();
         assert_eq!(
-            nested(&all),
+            nested(&short),
             vec![
                 ("tank/void-old".to_string(), "zroot/ROOT/tank".to_string()),
                 ("zroot/ROOT/tank".to_string(), "tank/void-old".to_string()),
             ]
         );
-        let (src, warns) = backup_sources(&all);
+        let (_, warns) = backup_sources(&short);
         assert_eq!(warns.len(), 2, "{warns:?}");
         assert!(
             warns[0].contains("tank/void-old's place for a backup (/run/bko-be/tank/void-old) and zroot/ROOT/tank's (/run/bko-be/tank) nest"),
             "{warns:?}"
         );
-        assert!(src.iter().any(|b| b.source == "tank/void-old"));
         // Locked, zroot's tank takes no place: nothing nests.
-        let mut locked = all.clone();
-        locked[1].locked = true;
-        assert!(nested(&locked).is_empty());
+        short[1].locked = true;
+        assert!(nested(&short).is_empty());
         // The plain case: none.
         assert!(nested(&list(&tools(
             &[("zroot", "-")],

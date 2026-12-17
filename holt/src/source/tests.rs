@@ -1818,42 +1818,33 @@ fn inactive_boot_environment_child_the_state_cant_keep_left_as_before() {
 }
 
 /// The review of F6, BE paths nesting: rpool/ROOT/old and rpool/BE2/old
-/// share a name in one pool, so their places are their whole names
-/// (/run/bko-be/rpool/ROOT/old, /run/bko-be/rpool/BE2/old), and
-/// rpool/ROOT/rpool's is /run/bko-be/rpool, around both (`zfs_be::nested`).
-/// Mounted, its files would hide theirs or be backed up as theirs: none of
-/// the three is mounted, each with a note, and they stay in `unmounted`, as
-/// before F6.  A fourth whose place doesn't nest is taken.
+/// share a name in one pool, and rpool/ROOT/rpool's short place,
+/// /run/bko-be/rpool, would be around theirs (/run/bko-be/rpool/ROOT/old,
+/// …), so every boot environment is at its whole name (`zfs_be::build`):
+/// all four are mounted, none inside another, and none is in `unmounted`.
 #[test]
-fn inactive_boot_environments_whose_places_nest_left_as_before() {
+fn inactive_boot_environments_whose_places_would_nest_taken_at_their_whole_names() {
     let f = be_fake_more(
         &[("run/.k", "")],
         "available",
         &[],
         &[
             ("rpool/BE2/old", &[("etc/os-release", "ID=void\n")]),
-            ("rpool/ROOT/rpool", &[("etc/os-release", "ID=void\n"), ("ROOT/.k", "")]),
+            ("rpool/ROOT/rpool", &[("etc/os-release", "ID=void\n")]),
             ("rpool/ROOT/new", &[("etc/os-release", "ID=void\n")]),
         ],
     );
     let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
     ok_or_show(c, &v, &f);
-    let notes: Vec<&str> = v.get_arr("notes").unwrap().iter().filter_map(Value::as_str).collect();
-    for (ds, path) in [
-        ("rpool/BE2/old", "/run/bko-be/rpool/BE2/old"),
-        ("rpool/ROOT/old", "/run/bko-be/rpool/ROOT/old"),
-        ("rpool/ROOT/rpool", "/run/bko-be/rpool"),
-    ] {
-        assert!(!f.called(&format!("{ds} {WORK}")), "{ds}: {:?}", f.calls.borrow());
-        assert!(
-            notes.iter().any(|n| n.starts_with(&format!("ZFS boot environment {ds}: its place under /run/bko-be ({path}) and boot environment "))),
-            "{ds}: {notes:?}"
-        );
-    }
     let st = super::state::State::load(&f, STATE).unwrap().unwrap();
     assert_eq!(
         st.tree_bes.iter().map(|b| (b.dataset.as_str(), b.path.as_str())).collect::<Vec<_>>(),
-        [("rpool/ROOT/new", "/run/bko-be/new")]
+        [
+            ("rpool/BE2/old", "/run/bko-be/rpool/BE2/old"),
+            ("rpool/ROOT/new", "/run/bko-be/rpool/ROOT/new"),
+            ("rpool/ROOT/old", "/run/bko-be/rpool/ROOT/old"),
+            ("rpool/ROOT/rpool", "/run/bko-be/rpool/ROOT/rpool"),
+        ]
     );
     let un: Vec<&str> = v
         .get_arr("unmounted")
@@ -1861,7 +1852,7 @@ fn inactive_boot_environments_whose_places_nest_left_as_before() {
         .iter()
         .filter_map(|u| u.get_str("name"))
         .collect();
-    assert_eq!(un, ["rpool/ROOT/old", "rpool/BE2/old", "rpool/ROOT/rpool"]);
+    assert!(un.is_empty(), "{un:?}");
     let (c, _) = super::close(&f, STATE);
     assert_eq!(c, 0);
     all_closed(&f, &["/dev/vda"]);

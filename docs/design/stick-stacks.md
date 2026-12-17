@@ -1611,11 +1611,12 @@ and test_bs2_slim lacked deepin25 (main fails it too, 536d3aa3).
   `unmounted`, load makes them empty, as before F6), and doesn't mount a
   hidden descendant (the backup holds what it held: the top one's
   files); the dump warns of nesting BEs (sources kept: a running
-  system's backup mounts them parents first).  Proposed, waiting for the
-  user (it changes where such BEs are backed up and restored): place
-  every BE at its whole dataset name when any two places would nest
-  (full names never nest: a BE inside another isn't one), side-session
-  note f6-leftovers-20261217.md, f6-leftover-1.patch.
+  system's backup mounts them parents first).  Built (the user's OK of
+  f6-leftover-1.patch): `zfs_be::build` places every BE at its whole
+  dataset name when any two short places would nest (whole names never
+  nest: a BE inside another isn't one), so such BEs are backed up and
+  restored with their files; `nested` and the refusal stay for dumps
+  made before.
 
 - illumos' min-ashift (pre-existing): a pool whose ashift property is 0
   (automatic) is made under the least ashift its vdevs' labels have

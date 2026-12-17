@@ -357,8 +357,12 @@ def cmd_fork_item(a):
         return 1 if probs else 0
     if not a.sig:
         raise Og2Error("og2 fork-item: SIG, or --t2-row FAMILY:RUN:CELL")
+    rf = a.replay_file or ()
+    if not rf:
+        from og2lib import guestrt                # OG2-6: an S3 SIG's files/ (s3/replay.sh and what it runs)
+        rf = guestrt.replay_files() if guestrt.kind_of(F.state(root).get(a.sig) or {}) else ()
     d = FI.write(a.sig, meta, evidence=a.evidence or (), inputs=a.input or (), replay=a.replay,
-                 replay_files=a.replay_file or (), root=root, plant=bool(a.prove), outcome=a.outcome)
+                 replay_files=rf, root=root, plant=bool(a.prove), outcome=a.outcome)
     probs = FI.check_item(d)
     if a.json:
         print(json.dumps({"sig": a.sig, "dir": d, "problems": probs}, sort_keys=True))

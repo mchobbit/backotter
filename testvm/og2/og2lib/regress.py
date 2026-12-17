@@ -303,8 +303,10 @@ def regress(sig, tree=None, root=None, runner=None, do_check=True, binp=None, ca
                        "checkout (§10)")
     if rec.get("status") in findings.QUIET:
         raise Og2Error(f"{sig} is {rec['status']}: no regression test (counted, not fixed)")
+    from . import guestrt                        # OG2-6: an S3 [bb] fork SIG's case (before props: bb.*)
+    res = guestrt.regress_one(sig, dict(rec, sig=sig), tree, root)
     from . import props                          # OG2-5/11b: a property host or [bb] SIG's case
-    res = props.regress_one(sig, dict(rec, sig=sig), tree, root)
+    res = res if res is not None else props.regress_one(sig, dict(rec, sig=sig), tree, root)
     if res is None:
         from . import layouts                    # OG2-9: an S5 layout or crash SIG's case
         res = layouts.regress_one(sig, dict(rec, sig=sig), tree, root)

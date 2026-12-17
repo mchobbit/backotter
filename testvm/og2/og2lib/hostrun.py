@@ -138,6 +138,9 @@ def handler_argv(job):
         og2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # OG2-7: S4a, P7 md/LVM, RMvm
         mod = "faultguest" if job["cls"] == "faultguest" else "loadkill"
         return [sys.executable, "-c", S4A_HANDLER.format(og2=og2, mod=mod)], None
+    if job["cls"] == "guest":                           # OG2-6: S3 [bb], og2lib/guestrt.py
+        og2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        return [sys.executable, "-c", S4A_HANDLER.format(og2=og2, mod="guestrt")], None
     return None, f"class {job['cls']} is built in {jobs.built_in(job['cls'])}; og2-host has no handler for it yet"
 
 

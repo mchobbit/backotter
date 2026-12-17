@@ -49,6 +49,7 @@ BUILT = BUILT + ("prop",)             # OG2-5: og2lib/props.py (prop.*) and pari
 BUILT = BUILT + ("layout",)           # OG2-9: og2lib/layouts.py (S5's tier 1 is a rescuer unit, routed there too)
 BUILT = BUILT + ("fuzz",)             # milestone 0 (OG2-4's og2-fuzz): og2lib/fuzz.py
 BUILT = BUILT + ("faultguest", "rescuer")   # OG2-7: og2lib/faultguest.py, loadkill.py (bb.* waits for OG2-8)
+BUILT = BUILT + ("guest",)            # OG2-6: og2lib/guestrt.py (S3 [bb], og2-guest-rt.sh)
 GRIND_CLASSES = tuple(c for c in CLASSES if c != "noop")
 MAX_WALL_S = 3600          # §8.4: a job's wall is at most 60 min
 OVERRUN_S = 600            # §11: every job ends itself at its wall + 10 min
@@ -58,8 +59,9 @@ HOLT_TARGETS = ("json", "parttable", "probe", "nvlist", "lvmtext", "lzma", "fatf
                 "geli", "luks", "luksfetch", "jsonin", "secrets", "squashfs", "grubenv", "softraid",
                 "atimes", "text", "layout")                                   # §4.1, 20
 RESCUE_TARGETS = ("plan_stick", "repo_restore", "time", "keys_term", "text_secrets")   # §4.1, 5
-S3_GUESTS = ("freebsd15", "freebsd15-ufs", "netbsd11", "openbsd8", "dragonfly6", "omnios60", "alpinebsd",
-             "linux-bcachefs", "linux-f2fs", "linux-jfs", "linux-nilfs2", "linux-zfs")   # §4.3 (names: OG2-6)
+S3_GUESTS = ("freebsd15", "freebsd15-ufs", "netbsd11", "openbsd8", "dragonfly6-hammer2", "dragonfly6-ufs",
+             "omnios60", "alpinebsd", "linux-bcachefs", "linux-f2fs", "linux-jfs", "linux-nilfs2",
+             "linux-zfs")   # §4.3: og2lib/s3caps.py's UNITS (a unit's guest: its VM)
 FAULT_GUEST = "debian13-stack"      # §4.4, decision 10
 RESCUER_SOURCE = "alpine324"        # §4.4 S4a rescuer cases: Alpine sources (room as tier 1)
 
@@ -80,7 +82,8 @@ def _catalog():
                + [unit("faultguest", "prop.P7-mdlvm", FAULT_GUEST)])
     c["S2bb"] = [unit("prop", f"bb.{p}.{fs}", tags=("bb", "root")) for p in ("P8", "P9")
                  for fs in ("ext4", "xfs", "btrfs")]
-    c["S3bb"] = [unit("guest", f"bb.tree.{g}", g, tags=("bb",)) for g in S3_GUESTS]
+    from .s3caps import UNITS as S3U
+    c["S3bb"] = [unit("guest", f"bb.tree.{g}", S3U[g]["vm"], tags=("bb",)) for g in S3_GUESTS]
     c["S4a"] = ([unit("faultguest", f"dump.{k}", FAULT_GUEST) for k in ("failing-disk", "damaged-stack")]
                 + [unit("rescuer", f"load.{k}", RESCUER_SOURCE) for k in
                    ("power-cut", "archiver-killed", "damaged-repo", "failing-target")])

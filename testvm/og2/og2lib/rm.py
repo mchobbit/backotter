@@ -112,6 +112,12 @@ def replay(recs, tree, root=None, runner=None, binp=None):
     if binp is None and any(plans.values()):
         binp, _ = LC.replay_bin(tree, runner)
     for s, p in plans.items():
+        if not p:                                  # OG2-6: S3 [bb] fork SIGs (before props: bb.*)
+            from . import guestrt
+            r = guestrt.replay_one(next(r for r in recs if r["sig"] == s), tree, runner, root)
+            if r is not None:
+                out[s] = r
+                continue
         if not p:                                  # OG2-5/11b: property host and [bb] fork SIGs, their cases
             from . import props
             r = props.replay_one(next(r for r in recs if r["sig"] == s), tree, runner, root)

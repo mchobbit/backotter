@@ -1105,6 +1105,71 @@ deviation, and the holt fix), the QEMU rehearsal (R2's chroot NVRAM path,
 R3's memory, R4's packages, R5's SSH delay, R6/R7's first boot, the churn
 list), then the A100 cycle.
 
+**F13 QEMU rehearsal 2026-12-17: PASS.**  On Chopin (pick-host's choice),
+from git archives of HEAD at `~/backotter-work/f13-wt`, the
+20261217.2dd7d12 `--test` image, Chopin's holt-bin and bko-bin, the cached
+26.2 ISO in `GHOSTBSD_MEDIA`, `WEAR_TAG=F13:ghostbsd`.  The last run, from
+24e803e9: `bs1-qemu-bsd.py --layouts ghostbsd-zfs --rounds 2 --tool-root`
+(the 35 MB tool root the run before built on its FreeBSD `zfs` system),
+under `cmp-run.sh --reserve-ssd 30 10` (the RAM disk had 17 GiB free):
+PASS, 59 checks (freebsd-bootstrap-qemu.sh's 36 as one), 44 min, WORK_DIR
+21 GiB at the end.  The run before, `zfs,ghostbsd-zfs` with one round
+(from 3ab6ea8c), held the path the A100 takes: the FreeBSD row PASS, then
+GhostBSD installed over it from the stick to-stick booted (the bootstrap
+deleted FreeBSD's Boot0003 in real NVRAM and the new "GhostBSD" took the
+number), adopt, stage (the drive's tool root current: one ABI), preflight,
+phase1, round 1's restore; its verify failed on the churn below. What held:
+
+- The install, 106 s in QEMU (the ISO in the host's page cache: its
+  SHA-256 14 s, the live root's `zfs recv` 8 s, pc-sysinstall 75 s): the
+  live root 2.94G (7.17G logical), zfs 2.4.2 on both sides, a 32768 MB
+  disk as zroot 23964 MB and swap 8192 MB (the RAM).  R2: pc-sysinstall
+  asked `efibootmgr -c -l /mnt/boot/efi/EFI/ghostbsd/BOOTX64.EFI -L
+  GhostBSD` through the shim, the boot entries were the same before and
+  after it, and kldload was asked for efirt alone.  R3: 8 GiB of RAM was
+  enough.  Install Station's own dataset string makes pc-sysinstall skip
+  `zroot/usr/src` ("missing '=' for property=value argument": `/usr/src`
+  has no properties): what a user gets, left so.
+- The first boot: root's SSH 26 s after power-on, BootCurrent "GhostBSD",
+  os-release `ghostbsd`, `tester` and no Setup Station, LightDM up with no
+  autologin, DHCP on vtnet0, 22/tcp through ipfw, `/boot/efi` nda0p1 from
+  fstab (the R1 line), one boot environment; the swap is
+  `/dev/label/swap0`, pc-sysinstall's glabel on nda0p3.  R5: every SSH
+  login takes about 10 s (10.3 s each run), not fixed.
+- R4: adopt's `pkg install py312-sqlite3` upgraded pkg first (2.8.4 to
+  2.9.4) and brought GhostBSD-zstd and GhostBSD-zstd-lib32 from
+  GhostBSD-base; still one boot environment.
+- The refusals with the stand-in, as F7's; to-stick's BootNext honoured
+  once; 11 boot entries after round 1 and after `cycle`'s round 2,
+  BootOrder unchanged, the restored ESP's Boot0003 booted each time.
+  Verify: 279,540 files compared, 0 unexpected, in both rounds.
+- The churn of each verify: boot/entropy, entropy, var/run/* (29),
+  var/db/entropy/*, the dhclient leases, etc/zfs/exports's mtime, pkg's
+  -shm, and GhostBSD's own: var/db/ntp/ntpd.pid (GhostBSD runs ntpd) and
+  var/db/pkg/local.sqlite with its -wal (pkg 2.9's rc.d/pkg_triggers runs
+  `pkg triggers` at every boot, as GhostBSD's image ships a deferred
+  trigger in /var/db/pkg/triggers that never clears); those three joined
+  FREEBSD_EXPECTED.
+
+Five fixes it needed: pc-sysinstall's `kern.geom.debugflags=16` and
+`disk_ident` labels off are put back after it (38fd5b3f); the
+post-install's devfs is mounted and unmounted by runExtCommands, from the
+live system's side, as umount(8) chrooted in the new system took the
+stick's own /dev (03f498fd); an umount shim in pc-sysinstall's chroot, as
+its `umount -f /mnt` took the stick's /mnt tmpfs with the lane drive on it
+(left listed, unreachable and dirty: the A100 would have lost the drive
+mid-run) (aad04b24); the rehearsal's swap check takes the glabel
+(3ab6ea8c); the churn list (24e803e9).  Records: Chopin
+`/bkoscratch/f13-wt` (each attempt's logs, the tool root).
+
+What QEMU didn't show, for the A100: i915 (xconfig loads no DRM under
+QEMU; the A100's first boot loads drm-612-kmod's i915kms: a hang there is
+`--no-drm`'s case); re0 in place of vtnet0 (the post-install sets DHCP on
+every interface `ifconfig -l ether` lists on the stick); the ISO read from
+the PNY on USB 2 (about 4 GB for the SHA-256 and 3 GB again for the live
+root: some minutes, not seconds); 16 GiB of RAM, so a 16 GiB swap and a
+smaller zroot.  Open: R1, then the A100 cycle.
+
 ## Risks
 
 - **mybig512.** If it were plugged in by mistake, D3's allow-list, the XFS

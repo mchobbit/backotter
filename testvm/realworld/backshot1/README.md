@@ -2367,8 +2367,9 @@ GhostBSD 26 on the same lane, drive and conf: `ghostbsd-bootstrap.sh`
 (testvm/realworld/) runs GhostBSD's own installer backend, pc-sysinstall,
 from the stick, with Install Station's ZFS configuration (UEFI: ESP p1,
 zroot p2, swap p3 as big as the RAM), and keeps the desktop.  Built
-2026-12-17; not yet run in QEMU or on the A100 (docs/design/freebsd-bs1.md,
-"F13 build").
+2026-12-17; the QEMU rehearsal PASS 2026-12-17 (install, adopt, stage,
+preflight, phase1, two rounds, the second by `cycle`); not yet on the A100
+(docs/design/freebsd-bs1.md, "F13 build", "F13 QEMU rehearsal").
 
 **The media, once.**  The ISO and its `.sha256` (no download: Chopin
 caches them, `/bkoscratch/vms/ghostbsd26/GhostBSD-26.2-R15.1p6.iso{,.sha256}`)
@@ -2396,7 +2397,12 @@ Station's configuration plus a post-install doing Setup Station's part (host
 name a100, a user `tester` with a random password in
 `/root/tester-password`, UTC, Setup Station off) and BackShot1's way in
 (DHCP per interface, sshd with the fixed key, root by key, 22/tcp through
-GhostBSD's ipfw "workstation" rules); takes the live system down; deletes
+GhostBSD's ipfw "workstation" rules), with shims first in its PATH for
+efibootmgr (changes logged and checked, not made), kldload and umount
+(each path as the stick sees it: umount(8) matches the mount table's names
+first, and in the chroot pc-sysinstall's `umount -f /mnt` took the stick's
+own /mnt and the lane drive on it); puts back the two GEOM sysctls
+pc-sysinstall sets; takes the live system down; deletes
 the last install's "FreeBSD" or "GhostBSD" entry on the disk and makes
 "GhostBSD" on `\EFI\ghostbsd\BOOTX64.EFI`, with BootNext.
 pc-sysinstall's own log, without cpdup's line per file:
@@ -2419,10 +2425,14 @@ Two deviations from what a user gets, both named in the run's notes:
 Then as for FreeBSD: adopt, stage (finds the tool root current: FreeBSD
 built it, and GhostBSD has no FreeBSD-ports repository to build one),
 preflight, phase1 (`RUN=ghostbsd-26.2-STAMP`), `cycle`.  adopt installs
-`py312-sqlite3` from GhostBSD's own repository (check `bectl list` after:
-D9), names ipfw's rules and LightDM's autologin (none: a logged-in session
+`py312-sqlite3` from GhostBSD's own repository, and pkg upgrades itself
+first (2.8.4 to 2.9.4 in the rehearsal) and brings GhostBSD-zstd and
+GhostBSD-zstd-lib32 from GhostBSD-base (the rehearsal: still one boot
+environment; check `bectl list` after: D9), names ipfw's rules and LightDM's autologin (none: a logged-in session
 would bring the power manager), and changes neither.  `a100.local` doesn't
-answer through ipfw (mDNS queries are dropped): keep `BS1_HOST`.
+answer through ipfw (mDNS queries are dropped): keep `BS1_HOST`.  Each
+SSH login to the installed system takes about 10 s (the rehearsal's R5);
+the driver's steps just wait.
 
 **Rehearsal.**  `freebsd-bootstrap-qemu.sh ghostbsd-zfs ...` (the install
 and its first boot) or `bs1-qemu-bsd.py --layouts zfs,ghostbsd-zfs ...`

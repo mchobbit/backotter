@@ -1799,6 +1799,74 @@ pub fn refusal(v: &Value) -> Option<String> {
     ))
 }
 
+/// Why `bko-holt dump`, chrooted into a source the stick opened (SRC),
+/// refuses report V, if it does (F6): a dataset of an inactive ZFS boot
+/// environment that source open mounted for the backup (the state's
+/// `tree_bes`, which the backup holds at each one's path under
+/// `crate::zfs_be::BE_DIR`) that V's `storage.backup_sources` doesn't list
+/// at that very path, the read-only zfs mount load finds it by
+/// (`load::zfs_be::find_be_mounts`).  Source open works the places out
+/// from the pools it imported, the dump from every imported pool: one
+/// imported beside those can change them (`crate::zfs_be::build`'s whole
+/// names) on one side only.  A restore would then put the backup's files
+/// in the target's /run/bko-be, beside the restored datasets, and give the
+/// boot environments back empty.
+pub fn tree_bes_refusal(src: &crate::sys::SourceChroot, v: &Value) -> Option<String> {
+    // A backup source's dataset, where it is a read-only zfs mount of its own.
+    fn zfs_at(b: &Value) -> Option<&str> {
+        (b.get("from").is_none_or(Value::is_null)
+            && b.at(&["mount", "fstype"]).and_then(Value::as_str) == Some("zfs"))
+        .then(|| b.at(&["mount", "device"]).and_then(Value::as_str))
+        .flatten()
+    }
+    let sources = v
+        .at(&["storage", "backup_sources"])
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let off: Vec<String> = src
+        .tree_bes
+        .iter()
+        .filter(|t| {
+            !sources
+                .iter()
+                .any(|b| b.get_str("path") == Some(t.path.as_str()) && zfs_at(b) == Some(t.dataset.as_str()))
+        })
+        .map(|t| {
+            let listed = sources
+                .iter()
+                .find(|b| zfs_at(b) == Some(t.dataset.as_str()))
+                .and_then(|b| b.get_str("path"))
+                .map_or_else(|| "no backup source".to_string(), |p| format!("at {p}"));
+            format!("{} at {} (the dump: {listed})", t.dataset, t.path)
+        })
+        .collect();
+    if off.is_empty() {
+        return None;
+    }
+    let alt = src.altroot.trim_end_matches('/');
+    let others: Vec<&str> = v
+        .at(&["storage", "zfs", "tools", "imported_pools"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|p| {
+            p.at(&["properties", "altroot"])
+                .and_then(Value::as_str)
+                .is_none_or(|a| a.trim_end_matches('/') != alt)
+        })
+        .filter_map(|p| p.get_str("name"))
+        .collect();
+    let beside = if others.is_empty() {
+        String::new()
+    } else {
+        format!(" (imported beside them: {})", others.join(", "))
+    };
+    Some(format!(
+        "source open mounted ZFS boot environments for the backup at places this dump doesn't list them at: {}; source open places them by the pools it imported, the dump by every imported pool{beside}, and a restore would leave their files beside the boot environments, not in them: export the other pools and back up again",
+        off.join(", ")
+    ))
+}
+
 /// Every block device, examined, in the kernel's order: less the whole
 /// disks not in `only` (--only-disk) and their partitions, when `only`
 /// isn't empty, but with the ZFS volumes of the kept disks' pools and
@@ -3102,6 +3170,115 @@ mod tests {
     }
 
     use super::*;
+
+    /// F6's review: source open places the inactive BEs by the pools it
+    /// imported (rpool, under its altroot), the dump by every imported one.
+    /// A pool `tank` imported beside it with a BE `old` makes rpool's `tank`
+    /// (/run/bko-be/tank) and tank's `old` (/run/bko-be/tank/old) nest, so
+    /// the dump has every BE at its whole name while the backup holds them
+    /// at the short places: refused, naming both places and the other pool.
+    /// With the same pools on both sides, or no BE mounted, it isn't.
+    #[test]
+    fn tree_bes_at_places_the_dump_doesnt_list_refused() {
+        let ds = |name: &str, mp: &str, mounted: &str| {
+            Obj::new()
+                .set("name", name)
+                .set("type", "filesystem")
+                .set("mountpoint", mp)
+                .set("canmount", "noauto")
+                .set("mounted", mounted)
+                .set("properties", Obj::new().build())
+                .build()
+        };
+        let pool = |n: &str, b: &str, alt: &str| {
+            Obj::new()
+                .set("name", n)
+                .set("properties", Obj::new().set("bootfs", b).set("altroot", alt))
+                .build()
+        };
+        let rpool = || {
+            vec![
+                ds("rpool/ROOT/new", "/", "yes"),
+                ds("rpool/ROOT/old", "/", "no"),
+                ds("rpool/ROOT/old/var", "/var", "no"),
+                ds("rpool/ROOT/tank", "/", "no"),
+            ]
+        };
+        let opener = Obj::new()
+            .set("imported_pools", vec![pool("rpool", "rpool/ROOT/new", "/mnt/bko-src")])
+            .set("datasets", rpool())
+            .build();
+        // What source open mounted: every inactive dataset, at its place.
+        let tree_bes: Vec<crate::sys::TreeBe> = crate::zfs_be::list(&opener)
+            .into_iter()
+            .filter(crate::zfs_be::BootEnv::inactive)
+            .flat_map(|b| {
+                let kids: Vec<(String, String)> = b
+                    .children
+                    .iter()
+                    .filter_map(|c| Some((c.dataset.clone(), c.path.clone()?)))
+                    .collect();
+                std::iter::once((b.dataset.clone(), b.path.clone())).chain(kids)
+            })
+            .map(|(dataset, path)| crate::sys::TreeBe {
+                at: path.replace("/run/bko-be", "/run/bko-holt/source/be"),
+                dataset,
+                path,
+                options: "ro,zfsutil".into(),
+            })
+            .collect();
+        assert_eq!(
+            tree_bes.iter().map(|t| t.path.as_str()).collect::<Vec<_>>(),
+            ["/run/bko-be/old", "/run/bko-be/old/var", "/run/bko-be/tank"]
+        );
+        let src = crate::sys::SourceChroot {
+            altroot: "/mnt/bko-src".into(),
+            tree_bes,
+            ..Default::default()
+        };
+        let dump = |tools: Value| {
+            let (_, bs, _) = crate::zfs_be::dump_sources(None, &tools);
+            Obj::new()
+                .set(
+                    "storage",
+                    Obj::new()
+                        .set("backup_sources", bs.iter().map(BackupSource::to_json).collect::<Vec<_>>())
+                        .set("zfs", Obj::new().set("tools", tools)),
+                )
+                .build()
+        };
+        // The same pools: the same places.
+        assert_eq!(tree_bes_refusal(&src, &dump(opener.clone())), None);
+        // tank beside rpool.
+        let mut all = rpool();
+        all.push(ds("tank/ROOT/old", "/", "no"));
+        let both = Obj::new()
+            .set(
+                "imported_pools",
+                vec![pool("rpool", "rpool/ROOT/new", "/mnt/bko-src"), pool("tank", "-", "-")],
+            )
+            .set("datasets", all)
+            .build();
+        let why = tree_bes_refusal(&src, &dump(both.clone())).expect("refused");
+        assert!(
+            why.contains("rpool/ROOT/old at /run/bko-be/old (the dump: at /run/bko-be/rpool/ROOT/old), rpool/ROOT/old/var at /run/bko-be/old/var (the dump: at /run/bko-be/rpool/ROOT/old/var), rpool/ROOT/tank at /run/bko-be/tank (the dump: at /run/bko-be/rpool/ROOT/tank);"),
+            "{why}"
+        );
+        assert!(why.contains("(imported beside them: tank)"), "{why}");
+        // A dump with no backup source for one: named so.
+        let mut none = dump(both);
+        if let Some(Value::Arr(a)) = none.get_mut("storage").and_then(|s| s.get_mut("backup_sources")) {
+            a.clear();
+        }
+        let why = tree_bes_refusal(&src, &none).expect("refused");
+        assert!(why.contains("rpool/ROOT/tank at /run/bko-be/tank (the dump: no backup source)"), "{why}");
+        // Nothing mounted (no /run in the root, say): nothing to compare.
+        let empty = crate::sys::SourceChroot {
+            altroot: "/mnt/bko-src".into(),
+            ..Default::default()
+        };
+        assert_eq!(tree_bes_refusal(&empty, &none), None);
+    }
 
     /// D9's tree ESPs that proxmox-boot-tool's or `TrueNAS`'s reading lists
     /// already aren't listed again; the options a backup reads one with

@@ -358,6 +358,15 @@ class Dump(Base):
                          "bko-holt can't back this system up as it is: deepin: deployment X: its cleanup is pending: restart")
         self.assertIn("this deepin isn't the immutable one", self.why("bko-holt dump: this deepin isn't the immutable one\n"))
 
+    def test_boot_environments_not_where_the_dump_lists_them_say_why(self):
+        self.assertEqual(
+            self.why("bko-holt dump: source open mounted ZFS boot environments for the backup at places this dump"
+                     " doesn't list them at: rpool/ROOT/tank at /run/bko-be/tank (the dump: at /run/bko-be/rpool/ROOT/tank)"
+                     "; export the other pools\n"),
+            "bko-holt can't back this system up as it is: source open mounted ZFS boot environments for the backup at"
+            " places this dump doesn't list them at: rpool/ROOT/tank at /run/bko-be/tank (the dump: at"
+            " /run/bko-be/rpool/ROOT/tank); export the other pools")
+
     def test_other_failures_as_before(self):
         self.assertEqual(self.why("bko-holt dump: something else\n"), "bko-holt dump failed")
         self.assertIn("needs a disk besides the internal ones (vda)",

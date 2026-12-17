@@ -773,21 +773,13 @@ impl Opener<'_> {
             );
         }
         let mut made: Vec<crate::sys::TreeBe> = Vec::new();
-        // Two whose places nest (`zfs_be::nested`): mounted both, one's
-        // files would hide under, or be backed up as, the other's.
-        let nested = crate::zfs_be::nested(&bes);
+        // (No two BEs' places nest: `zfs_be::build` gives every BE its
+        // whole name where two short ones would.)
         for be in &bes {
             if be.locked {
                 self.note(format!(
                     "ZFS boot environment {}: its key isn't loaded, so it can't be read: not backed up",
                     be.dataset
-                ));
-                continue;
-            }
-            if let Some((_, other)) = nested.iter().find(|(d, _)| *d == be.dataset) {
-                self.note(format!(
-                    "ZFS boot environment {}: its place under {be_dir} ({}) and boot environment {other}'s nest, so a backup of both would mix their files: not backed up",
-                    be.dataset, be.path
                 ));
                 continue;
             }

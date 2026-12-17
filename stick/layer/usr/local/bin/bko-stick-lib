@@ -639,8 +639,10 @@ holt_has_only_disk() {
 # bko-holt's own words when it refused the disks (from 2026-12-05 on, a system
 # that mounts something at a system path from a disk outside INTERNAL is
 # refused, "--only-disk leaves out D, which the system being dumped needs
-# (why): name it too"), or a deepin it can't back up as it is (writable, or
-# a deploy, merge or cleanup unfinished), else "bko-holt dump failed".
+# (why): name it too"), a deepin it can't back up as it is (writable, or
+# a deploy, merge or cleanup unfinished), or inactive ZFS boot environments
+# source open mounted at places the dump doesn't list (F6), else "bko-holt
+# dump failed".
 # shellcheck disable=SC2034  # DUMP_WHY is the callers'
 # DUMP_EXTRA (an array, if set): more of dump's options, e.g. --keyboard-desktop.
 chroot_dump() {     # chroot_dump OUTPUT
@@ -667,8 +669,11 @@ chroot_dump() {     # chroot_dump OUTPUT
         if [[ -n $why ]]; then
             DUMP_WHY="the installed system needs a disk besides the internal ones (${INTERNAL[*]}), which are all this backs up: ${why//$'\n'/; }"
         else
-            # holt/src/deepin.rs's refusals, one line.
-            why=$(sed -n 's/^bko-holt dump: //p' "$err" | grep -E '^(this )?deepin\b' | head -n 1)
+            # holt/src/deepin.rs's refusals, and report::tree_bes_refusal
+            # (F6: the ZFS boot environments source open mounted aren't
+            # where the dump lists them), one line.
+            why=$(sed -n 's/^bko-holt dump: //p' "$err" |
+                grep -E -e '^(this )?deepin\b' -e '^source open mounted ZFS boot environments ' | head -n 1)
             [[ -z $why ]] || DUMP_WHY="bko-holt can't back this system up as it is: $why"
         fi
     fi

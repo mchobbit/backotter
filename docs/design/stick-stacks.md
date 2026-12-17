@@ -1613,10 +1613,19 @@ and test_bs2_slim lacked deepin25 (main fails it too, 536d3aa3).
   files); the dump warns of nesting BEs (sources kept: a running
   system's backup mounts them parents first).  Built (the user's OK of
   f6-leftover-1.patch): `zfs_be::build` places every BE at its whole
-  dataset name when any two short places would nest (whole names never
-  nest: a BE inside another isn't one), so such BEs are backed up and
-  restored with their files; `nested` and the refusal stay for dumps
-  made before.
+  dataset name when any two BEs' short places would nest, the booted,
+  locked and busy ones' counted too (whole names never nest: a BE inside
+  another isn't one), so such BEs are backed up and restored with their
+  files.  Its review (2026-12-17): `nested`, source open's refusal and
+  the dump's warning are gone (nothing `build` gives can nest, and load
+  never asked); and since source open places the BEs by the pools it
+  imported while the dump lists every imported pool, a pool imported
+  beside those could flip the whole names on one side only (the backup's
+  files at the short places, the dump's sources at the whole ones: a
+  restore leaves them in the target's /run/bko-be and the BEs empty).
+  `report::tree_bes_refusal` makes the chrooted dump refuse when a
+  dataset of the state's `tree_bes` isn't a backup source at its very
+  path (chroot_dump says why); no restore output changes.
 
 - illumos' min-ashift (pre-existing): a pool whose ashift property is 0
   (automatic) is made under the least ashift its vdevs' labels have

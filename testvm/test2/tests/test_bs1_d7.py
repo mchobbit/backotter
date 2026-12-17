@@ -133,7 +133,8 @@ class Base(unittest.TestCase):
             "drive: the backup drive's key opened every typed LUKS volume at this boot (family D)\n"
             "  nvme0n1p3_crypt drive\n")
         (rec / "repo-password").write_text("pw")
-        (rec / "layout.json").write_text("{}")
+        # The backup's dump: its own host name (the library rows': thinkpad).
+        (rec / "layout.json").write_text('{"host": {"hostname": "thinkpad"}}')
         self.env = dict(os.environ, FAKE_T=str(self.t), BS1_D7_DIR=str(self.base), BS1_RUNS_DIR=str(self.runs),
                         BS1_KEYS=str(self.keys), BS1_LOCK_DIR=str(self.t / "locks"), BS1_D7_SLEEP="0",
                         BS1_D7_SSH=str(self.t / "ssh"), BS1_D7_BACKSHOT1=str(self.t / "backshot1"),
@@ -470,6 +471,8 @@ class InstallBase(Base):
         self.resp("key_lend", f"KEY_START=244709376\nKEY_SECTORS=1050561\nKEY_SHA256={self.sha}\nKEY_PART=/dev/sdb5\n")
         self.resp("key_scrub", "SCRUBBED=ok\n")
         self.resp("key_drop", "DROPPED=ok\n")
+        self.resp("drive_mount", "D=/run/bs1-d7/drive\n")
+        self.resp("run_hostname", "HOSTNAME_TXT=thinkpad\n")
 
     def install(self):
         return self.d7("install", "lib-debian13", "--erase-serial", INTERNAL)
@@ -688,6 +691,218 @@ class DriveKey(InstallBase):
         self.assertEqual(bs1[:5], [f"bs1 put-run --if-missing {DEB_RUN}", f"bs1 plan {DEB_RUN}", f"bs1 phase2 {DEB_RUN}",
                                    "bs1 reboot", "bs1 wait-host"])
         self.assertIn(f"run={DEB_RUN}", self.mark("installed-lib-debian13"))
+
+
+class RowHostname(InstallBase):
+    """The restored row keeps its own host name (thinkpad, the library
+    rows'), which bs1-verify takes from the drive's record of the run
+    (baseline/hostname.txt) and nowhere else: never the conf, an address or
+    an argument of backshot1, so nothing looks for a machine by it."""
+
+    def test_named_before_plan(self):
+        (self.t / "after-reboot").write_text(HOST)
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = self.log()
+        mount = f"ssh backotter@10.9.8.7 sudo drive_mount {STICK} bs1-g3 rw"
+        name = f"ssh backotter@10.9.8.7 sudo run_hostname /run/bs1-d7/drive {DEB_RUN} thinkpad"
+        umount = f"ssh backotter@10.9.8.7 sudo drive_umount {STICK}"
+        self.assertLess(log.index("bs1 to-stick"), log.index(mount))
+        self.assertLess(log.index(mount), log.index(name))
+        self.assertLess(log.index(name), log.index(umount))
+        self.assertLess(log.index(umount), log.index(f"bs1 plan {DEB_RUN}"))
+
+    def test_the_name_reaches_nothing_but_the_record(self):
+        (self.t / "after-reboot").write_text(HOST)
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = self.log()
+        self.assertEqual([l for l in log if "thinkpad" in l],
+                         [f"ssh backotter@10.9.8.7 sudo run_hostname /run/bs1-d7/drive {DEB_RUN} thinkpad"])
+        for l in log:
+            if l.startswith("ssh "):
+                self.assertNotIn("thinkpad", l.split()[1], l)
+        self.assertNotIn("thinkpad", (self.base / "g3-d7.conf").read_text(), "the conf never has it")
+
+    def test_full_name_cut_at_the_dot(self):
+        (self.runs / DEB_ORIGIN / DEB_RUN / "layout.json").write_text('{"host": {"hostname": "thinkpad.localdomain"}}')
+        (self.t / "after-reboot").write_text(HOST)
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"ssh backotter@10.9.8.7 sudo run_hostname /run/bs1-d7/drive {DEB_RUN} thinkpad", self.log())
+
+    def test_no_name_in_the_layout(self):
+        for layout in ("{}", '{"host": {"hostname": ""}}', '{"host": {"hostname": "-x"}}', "not json"):
+            (self.runs / DEB_ORIGIN / DEB_RUN / "layout.json").write_text(layout)
+            r = self.install()
+            self.assertEqual(r.returncode, 3, layout + r.stderr)
+            self.assertIn("names no plain host name", r.stderr)
+            self.assertEqual(self.log(), [], "refused before g3 is asked anything")
+
+    def test_record_names_another(self):
+        """run_hostname refuses (the drive's record names another host):
+        exit 3 before plan, the drive let go."""
+        self.resp("run_hostname", "", rc=3)
+        r = self.install()
+        self.assertEqual(r.returncode, 3, r.stderr)
+        log = self.log()
+        self.assertIn(f"ssh backotter@10.9.8.7 sudo drive_umount {STICK}", log)
+        self.assertFalse(any(l.startswith(("bs1 plan", "bs1 phase2")) for l in log))
+
+    def test_an_existing_mount_stays(self):
+        """Where the drive is mounted already (not by RLIB), it isn't unmounted."""
+        self.resp("drive_mount", "D=/mnt/bs1-backup\n")
+        (self.t / "after-reboot").write_text(HOST)
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"ssh backotter@10.9.8.7 sudo run_hostname /mnt/bs1-backup {DEB_RUN} thinkpad", self.log())
+        self.assertFalse(any(" drive_umount " in l or l.endswith(" drive_umount " + STICK) for l in self.log()))
+
+    def test_only_verify_reads_the_record(self):
+        """baseline/hostname.txt: written by phase 1 (bs1-backup) and by this
+        (RLIB's run_hostname), read by bs1-verify's hostname check alone; no
+        script that finds a machine (backshot1's find_host, find-rescue, the
+        sweeps, bs1-common, bs1-all) reads it, and bs1-verify's default (a
+        record without it: SOURCE_HOST and FORMER_NAMES) is as it was."""
+        users = {}
+        for p in sorted(BS1.rglob("*")):
+            if p.is_file() and p.suffix not in (".md", ".json") and "hostname.txt" in p.read_text(errors="replace"):
+                users[p.name] = [l.strip() for l in p.read_text().splitlines()
+                                 if "hostname.txt" in l and not l.lstrip().startswith("#")]
+        self.assertEqual(sorted(users), ["bs1-backup", "bs1-d7", "bs1-verify"])
+        self.assertEqual(users["bs1-backup"], ['echo "$our_host" >"$RUN/baseline/hostname.txt"'])
+        self.assertEqual(users["bs1-verify"], ['want_host=$(head -n 1 "$RUN/baseline/hostname.txt" 2>/dev/null)'])
+        v = (BS1 / "bs1-verify").read_text()
+        self.assertEqual(v.count("$want_host"), 3)
+        self.assertIn('if [[ -n $want_host ]]; then check "hostname is the backup\'s, $want_host" test "$(this_host)" == "$want_host"\n'
+                      'else check "hostname is $SOURCE_HOST${FORMER_NAMES:+, or the former $FORMER_NAMES}" our_name "$(this_host)"\n', v)
+        # In bs1-d7, ROWHOST goes to run_hostname alone.
+        d7 = [l.strip() for l in D7.read_text().splitlines() if "$ROWHOST" in l and not l.lstrip().startswith("#")]
+        self.assertEqual([l for l in d7 if " rx" in " " + l or "rxo " in l],
+                         ['rxo hostname.txt run_hostname "$d" "$RUNNAME" "$ROWHOST" </dev/null || rc=$?'])
+        for l in d7:
+            self.assertNotRegex(l, r"\bbs1 |ssh|ADDR|HOST=|FORMER_NAMES|\$CONF", l)
+        # backshot1's names for the machine: the conf's alone.
+        drv = (BS1 / "backshot1").read_text()
+        self.assertIn('HOSTS=("$SOURCE_HOST.local")\nfor h in ${FORMER_NAMES:-}; do HOSTS+=("$h.local"); done\n', drv)
+
+    def test_rerun_from_the_failed_verify(self):
+        """g3's state after 2026-12-17's verify FAIL (exit 6): up on the
+        restored row, the hold on, the key zeroed from there (its GPT entry
+        still on the stick), the record copied under g3's serial, no install
+        marker.  install again: to the stick, the entry dropped, the name, plan
+        and phase2 anew, the key tested and lent, the boot, verify."""
+        self.marks(saved="dir=x", p4="p4=drive\nkind=core",
+                   lent="stage=scrubbed\nstart=244709376\nsectors=1050561\nword=install\nrow=lib-debian13")
+        saved = self.runs / INTERNAL / DEB_RUN
+        shutil.copytree(self.runs / DEB_ORIGIN / DEB_RUN, saved)
+        self.where(HOST)
+        (self.t / "after-reboot").write_text(HOST)
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = self.log()
+        bs1 = [l for l in log if l.startswith("bs1 ") and not l.startswith("bs1 where")]
+        self.assertEqual(bs1, [f"bs1 put-run --if-missing {DEB_RUN}", "bs1 to-stick", f"bs1 plan {DEB_RUN}",
+                               f"bs1 phase2 {DEB_RUN}", "bs1 reboot", "bs1 wait-host", "bs1 unlock", "bs1 hold on",
+                               f"bs1 verify {DEB_RUN}", f"bs1 xcheck {DEB_RUN} --half A luks-uuid plan-fresh"])
+        drop = f"ssh backotter@10.9.8.7 sudo key_drop {STICK} 244709376 bs1-d7-key"
+        name = f"ssh backotter@10.9.8.7 sudo run_hostname /run/bs1-d7/drive {DEB_RUN} thinkpad"
+        self.assertLess(log.index("bs1 to-stick"), log.index(drop))
+        self.assertLess(log.index(drop), log.index(name))
+        self.assertLess(log.index(name), log.index(f"bs1 plan {DEB_RUN}"))
+        self.assertLess(log.index(f"bs1 phase2 {DEB_RUN}"), log.index(next(l for l in log if " key_test " in l)))
+        self.assertEqual(len([l for l in log if " key_lend " in l]), 1)
+        self.assertIn("stage=scrubbed", self.mark("lent"))
+        self.assertIn(f"run={DEB_RUN}", self.mark("installed-lib-debian13"))
+
+    def test_rerun_refused_while_the_key_is_lent(self):
+        """Should the marker say lent (not zeroed), install again refuses
+        before anything: restore-label first."""
+        self.marks(lent="stage=lent\nstart=244709376\nsectors=1050561\nword=install\nrow=lib-debian13")
+        self.where(HOST)
+        r = self.install()
+        self.assertEqual(r.returncode, 4, r.stderr)
+        self.assertNotIn("bs1 to-stick", self.log())
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class NoBytecode(unittest.TestCase):
+    """Nothing RLIB runs on g3 writes Python bytecode into it: RLIB exports
+    PYTHONDONTWRITEBYTECODE itself (the controller's export stays on
+    Bigfoot), so tool_run's tools (unlock, hold, xcheck) and their children
+    inherit it.  A fresh Debian 13 has no .pyc, and the verify counted 40
+    and more added (g3, 2026-12-17)."""
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="bs1-d7-pyc."))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.rlib = re.search(r"^read -r -d '' RLIB <<'RLIB_EOF' \|\| true\n(.*?)^RLIB_EOF$", D7.read_text(),
+                              re.M | re.S).group(1)
+        self.mods = self.t / "mods"
+        self.mods.mkdir()
+        (self.mods / "bs1probe.py").write_text("X = 1\n")
+        self.env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
+        self.env.update(RLIB=self.rlib, BS1_D7_W=str(self.t / "w"), BS1_D7_TMP=str(self.t), MODS=str(self.mods))
+
+    def written(self):
+        return list(self.mods.rglob("*.pyc"))
+
+    def test_control(self):
+        """Without it, python3 does write here (or the rest proves nothing)."""
+        subprocess.run([sys.executable, "-c", "import bs1probe"], cwd=self.mods, env=self.env, check=True, timeout=60)
+        self.assertTrue(self.written())
+
+    def test_library_exports_it(self):
+        r = subprocess.run([BASH, "-c", 'BS1_D7_LIB=1; eval "$RLIB"; cd "$MODS" && python3 -c "import sys, bs1probe; print(sys.flags.dont_write_bytecode)"'],
+                           capture_output=True, text=True, env=self.env, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "1")
+        self.assertEqual(self.written(), [])
+
+    def bundle(self, verify, hold, xcheck):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            for name, text in (("bs1-verify", verify), ("bs1-hold", hold), ("bs1-xcheck", xcheck)):
+                b = text.encode()
+                ti = tarfile.TarInfo("./" + name)
+                ti.size, ti.mode = len(b), 0o755
+                tf.addfile(ti, io.BytesIO(b))
+        return buf.getvalue()
+
+    def test_tool_run_modes(self):
+        """tool_run's three modes, with tools that run python3 without -B
+        (and xcheck's child python, which -B doesn't reach): no bytecode."""
+        sh_py = 'cd "$MODS" && python3 -c "import bs1probe"\n'
+        xcheck = ("import os, subprocess, sys\n"
+                  "subprocess.run(['python3', '-c', 'import bs1probe'], cwd=os.environ['MODS'], check=True)\n")
+        tar = self.bundle("#!/bin/bash\n" + sh_py, "#!/bin/sh\n" + sh_py, xcheck)
+        for mode in (["unlock"], ["hold", "on"], ["xcheck", "RUN"]):
+            with self.subTest(mode=mode[0]):
+                r = subprocess.run([BASH, "-c", 'BS1_D7_LIB=1; eval "$RLIB"; tool_run "$@"', "x", *mode],
+                                   input=tar, capture_output=True, env=self.env, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                written = self.written()
+                for d in self.mods.rglob("__pycache__"):
+                    shutil.rmtree(d)
+                self.assertEqual(written, [], mode[0])
+                self.assertEqual(list(self.t.glob("bs1-d7-tools.*")), [], "removed after")
+
+    def test_the_real_tools(self):
+        """The tools tool_run runs, as they are: bs1-verify sources bs1-common
+        (its export) before any python3, and push_bundle sends bs1-common;
+        bs1-hold runs no python; bs1-xcheck runs with -B and exports the
+        variable to its children at its top."""
+        v = (BS1 / "bs1-verify").read_text().splitlines()
+        src = next(i for i, l in enumerate(v) if l == '. "$(dirname "$(readlink -f "$0")")/bs1-common"')
+        first = next(i for i, l in enumerate(v) if re.search(r"(?<![\w/.$-])python3\s", l) and not l.lstrip().startswith("#"))
+        self.assertLess(src, first)
+        self.assertIn("\nexport PYTHONDONTWRITEBYTECODE=1\n", (BS1 / "bs1-common").read_text())
+        self.assertIn('cp "$here"/bs1-{common,verify,hold,xcheck,ostree} "$t/"', D7.read_text())
+        hold = [l for l in (BS1 / "bs1-hold").read_text().splitlines() if not l.lstrip().startswith("#")]
+        self.assertFalse([l for l in hold if "python" in l])
+        x = (BS1 / "bs1-xcheck").read_text()
+        self.assertRegex(x, r'(?m)^os\.environ\["PYTHONDONTWRITEBYTECODE"\] = "1"$')
+        self.assertIn('xcheck) shift; python3 -B "$t/bs1-xcheck" "$@"', D7.read_text())
 
 
 def tar_of(files):
@@ -1132,6 +1347,48 @@ sed -i 's/start=          64/start=          65/' "{self.t}/dump"
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("BKOBACKUP=ready", r.stdout)
         self.assertEqual(self.disk.read_bytes()[:512], self.s0)
+
+    def drive_record(self):
+        d = self.t / "drv"
+        (d / "backshot1" / "runs" / DEB_RUN / "baseline").mkdir(parents=True)
+        return d, d / "backshot1" / "runs" / DEB_RUN / "baseline" / "hostname.txt"
+
+    def test_run_hostname_writes(self):
+        """The drive's record gets baseline/hostname.txt, as phase 1 writes it, private."""
+        d, f = self.drive_record()
+        r = self.lib(f'run_hostname "{d}" {DEB_RUN} thinkpad')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("HOSTNAME_TXT=thinkpad", r.stdout)
+        self.assertEqual(f.read_text(), "thinkpad\n")
+        self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o600)
+        self.assertEqual(sorted(p.name for p in f.parent.iterdir()), ["hostname.txt"], "no temp file left")
+        # Again: the same name is kept, unchanged.
+        r = self.lib(f'run_hostname "{d}" {DEB_RUN} thinkpad')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(f.read_text(), "thinkpad\n")
+
+    def test_run_hostname_never_overwrites(self):
+        """A record that names another host (a newer phase 1's) stays: refused."""
+        d, f = self.drive_record()
+        f.write_text("g3\n")
+        r = self.lib(f'run_hostname "{d}" {DEB_RUN} thinkpad')
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertEqual(f.read_text(), "g3\n")
+        f.unlink()
+        f.symlink_to(self.t / "elsewhere")
+        r = self.lib(f'run_hostname "{d}" {DEB_RUN} thinkpad')
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertFalse((self.t / "elsewhere").exists())
+
+    def test_run_hostname_refuses(self):
+        d, f = self.drive_record()
+        for name in ("", "-x", "thinkpad.local", "a b", "x/y"):
+            r = self.lib(f'run_hostname "{d}" {DEB_RUN} "{name}"')
+            self.assertEqual(r.returncode, 3, name)
+        r = self.lib(f'run_hostname "{d}" other-run thinkpad')
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("no record of other-run", r.stderr)
+        self.assertFalse(f.exists())
 
 
 class KeyTest(Base):

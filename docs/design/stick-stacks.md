@@ -1757,6 +1757,30 @@ lib-fedora45 and lib-void-zbm live on Bigfoot under the A100's serial;
 `install` only reads them and copies them under g3's (`cp -Rp`): files on
 Bigfoot, not the A100.
 
+**The restored row keeps its name** (g3, 2026-12-17: verify's "hostname is
+g3, or the former choubox" FAILed on `thinkpad`).  The library records
+predate phase 1's `baseline/hostname.txt`, so bs1-verify fell back to the
+conf's names.  `install` reads the row's own name from its layout (the
+backup's dump, `host.hostname`, up to the first dot) and, from the stick
+before plan, writes it into the drive's record of the run as
+`baseline/hostname.txt` (RLIB's `run_hostname`; one there already must say
+the same).  bs1-verify's hostname check is that file's only reader
+("hostname is the backup's, thinkpad"); the name never enters the conf, an
+address or a backshot1 argument, so nothing finds a machine by it, and
+other testbeds' verify is unchanged.
+
+**No bytecode on g3.**  RLIB exports `PYTHONDONTWRITEBYTECODE=1` itself
+(the controller's export stays on Bigfoot), so its own `python3 -B` and
+whatever `tool_run` starts (bs1-verify --unlock, bs1-hold, bs1-xcheck and
+their children) write no `.pyc` into the restored system, which has none
+(a fresh Debian 13): the 2026-12-17 verify counted 40 and more added
+`__pycache__` files, written at 12:48:11Z.  Open: whether a BackShot1
+process wrote those.  They came before unlock (the lent marker went to
+scrubbed at 12:48:14Z, after the key scrub's session), the drive's tools
+already ran under bs1-common's export, and the modules (dbus, json,
+logging, pathlib, subprocess) are no BackShot1 tool's imports: possibly a
+system process of the restored desktop, which this can't stop.
+
 **The words** (on Bigfoot, as m; `bs1-d7` with no word prints them).
 Every word that erases wants the exact serial (`--erase-serial`), checks
 the previous step's marker (`~/backotter-work/bs1-d7/state`), takes g3's

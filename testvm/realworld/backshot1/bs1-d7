@@ -33,7 +33,9 @@
 #   bs1-d7 install ROW --erase-serial TTSMA259LX00914
 #                                 ERASES the internal disk: the library row ROW
 #                                 restored by BackShot1 (record copied to g3's
-#                                 serial, put-run, to-stick, plan, phase2), the
+#                                 serial, put-run, to-stick, the row's own
+#                                 host name into the drive's record for
+#                                 verify, plan, phase2), the
 #                                 drive's key tested on the restored disk
 #                                 and lent for its first boot, then unlock,
 #                                 hold on, verify, xcheck --half A
@@ -108,7 +110,7 @@
 # Environment (the tests' fakes): BS1_D7_DIR (BASE, ~/backotter-work/bs1-d7),
 # BS1_D7_BACKSHOT1, BS1_D7_SSH, BS1_D7_SLEEP, BS1_D7_IMG_SRC, BS1_KEYS,
 # BS1_RUNS_DIR, BS1_LOCK_DIR; on the remote side only (the tests run the
-# library here): BS1_D7_RPATH, BS1_D7_W, BS1_D7_SYS, BS1_D7_LIB.
+# library here): BS1_D7_RPATH, BS1_D7_W, BS1_D7_SYS, BS1_D7_TMP, BS1_D7_LIB.
 
 set -euo pipefail
 export LC_ALL=C PYTHONDONTWRITEBYTECODE=1
@@ -500,6 +502,38 @@ row_facts() {
     for n in "${KEYNAMES[@]}"; do [[ $n =~ ^[A-Za-z0-9._:-]+$ ]] || die "volume name \"$n\" isn't plain"; done
 }
 row_index() { local i; for i in "${!ROWS_ORDER[@]}"; do [[ ${ROWS_ORDER[$i]} != "$1" ]] || { echo "$i"; return; }; done; }
+# Restored rows keep their name.  A library row comes back as the machine it
+# was backed up on called itself (thinkpad, all three), and its record is
+# older than phase 1's baseline/hostname.txt, so bs1-verify would want g3's
+# names, the conf's.  ROWHOST: the row's own name, from its layout (the
+# backup's dump, host.hostname, up to the first dot as bs1-common's
+# this_host reads it).  name_the_row puts it in the drive's record as
+# baseline/hostname.txt, which bs1-verify's hostname check alone reads
+# ("hostname is the backup's, NAME"): never the conf (FORMER_NAMES is where
+# backshot1 looks for the machine by name, and thinkpad.local may be the
+# A100), never an address, never an argument of backshot1.
+ROWHOST=
+row_hostname() {
+    ROWHOST=$(python3 -B -c 'import json, sys
+h = (json.load(open(sys.argv[1])).get("host") or {}).get("hostname") or ""
+print(str(h).split(".")[0])' "$RUNS_ROOT/$ORIGIN/$RUNNAME/layout.json" 2>/dev/null) || ROWHOST=
+    [[ $ROWHOST =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] ||
+        refuse "$ROW's layout.json names no plain host name (\"$ROWHOST\"): verify couldn't tell the name the restored system keeps"
+}
+# name_the_row: from the stick, ROWHOST into the drive's record of the run
+# (RLIB's run_hostname), before plan: a refusal there erases nothing.
+name_the_row() {
+    local d rc=0
+    [[ $WHERE == rescue ]] || die "internal: name_the_row off the stick"
+    rxo drive-rw.txt drive_mount "$STICK" "$LABEL" rw </dev/null || refuse "no drive $LABEL on the stick"
+    d=$(val D drive-rw.txt)
+    [[ -n $d ]] || die "drive_mount named no mount point"
+    rxo hostname.txt run_hostname "$d" "$RUNNAME" "$ROWHOST" </dev/null || rc=$?
+    if [[ $d == /run/bs1-d7/drive ]]; then rx drive_umount "$STICK" </dev/null >/dev/null || die "can't unmount the drive"; fi
+    [[ $rc -ne 3 ]] || refuse "the drive's record of $RUNNAME can't name the row $ROWHOST (above)"
+    [[ $rc -eq 0 && $(val HOSTNAME_TXT hostname.txt) == "$ROWHOST" ]] || die "run_hostname failed (exit $rc, above)"
+    say "the drive's record of $RUNNAME names the row's host: $ROWHOST (verify's hostname check)"
+}
 
 # --- the drive's copies --------------------------------------------------------
 latest_core() { { ls -d "$COPIES"/core-*/ 2>/dev/null || true; } | while read -r d; do if [[ -e $d/OK ]]; then echo "${d%/}"; fi; done | sort | tail -n 1; }
@@ -536,7 +570,14 @@ runs_saved() {
 # stdout; messages on stderr; exit 3 when it refuses with nothing changed.
 read -r -d '' RLIB <<'RLIB_EOF' || true
 set -u
-# BS1_D7_RPATH, BS1_D7_W, BS1_D7_SYS: the unit tests' fakes, never set on g3.
+# No Python run from here writes bytecode into the machine (the restored
+# system, whose files the verify and the round trip compare: a fresh Debian
+# 13 has no .pyc at all, and any import as root adds them), whatever it runs:
+# this library's own python3 -B, and the tools tool_run starts, as bs1-common
+# exports it for BackShot1's (the controller's export never reaches here).
+export PYTHONDONTWRITEBYTECODE=1
+# BS1_D7_RPATH, BS1_D7_W, BS1_D7_SYS, BS1_D7_TMP: the unit tests' fakes,
+# never set on g3.
 export LC_ALL=C PATH=${BS1_D7_RPATH:+$BS1_D7_RPATH:}/run/backotter/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 W=${BS1_D7_W:-/run/bs1-d7}
 SYS=${BS1_D7_SYS:-/sys}
@@ -748,6 +789,26 @@ drive_umount() {
     sync
     umount_all "$p4" || fail "$p4 is busy: $(findmnt -nro TARGET -S "$p4" | tr '\n' ' ')"
     echo "UMOUNTED=$p4"
+}
+# run_hostname D RUN NAME: the drive's record of RUN gets
+# baseline/hostname.txt saying NAME (the row's own hostname, from its
+# layout: "Restored rows keep their name", above), as phase 1 writes it for a
+# backup since; one there already must say NAME.  Read by bs1-verify's
+# hostname check alone.
+run_hostname() {
+    local b=$1/backshot1/runs/$2/baseline have
+    case $3 in ''|-*|*[!A-Za-z0-9-]*) refuse "\"$3\" isn't a host name" ;; esac
+    [ -d "$b" ] && [ ! -L "$b" ] && [ ! -L "$1/backshot1/runs/$2" ] || refuse "no record of $2 on the drive ($b)"
+    if [ -e "$b/hostname.txt" ] || [ -L "$b/hostname.txt" ]; then
+        [ -f "$b/hostname.txt" ] && [ ! -L "$b/hostname.txt" ] || refuse "$b/hostname.txt isn't a file"
+        have=$(head -n 1 "$b/hostname.txt")
+        [ "$have" = "$3" ] || refuse "$b/hostname.txt says \"$have\", not $3"
+        echo "HOSTNAME_TXT=$3"
+        return 0
+    fi
+    ( umask 077; printf '%s\n' "$3" >"$b/hostname.txt.tmp" ) && mv -f "$b/hostname.txt.tmp" "$b/hostname.txt" && sync ||
+        { rm -f "$b/hostname.txt.tmp"; fail "can't write $b/hostname.txt"; }
+    echo "HOSTNAME_TXT=$3"
 }
 drive_runs() {
     local r
@@ -1186,7 +1247,7 @@ jobrc() { if [ -s "$W/$1.rc" ]; then echo "RC=$(cat "$W/$1.rc")"; else echo RUNN
 # bs1.conf and runs/RUN) in a directory of their own, run, removed.
 tool_run() {
     local t rc=0
-    t=$(mktemp -d /run/bs1-d7-tools.XXXXXX) || fail "mktemp"
+    t=$(mktemp -d "${BS1_D7_TMP:-/run}/bs1-d7-tools.XXXXXX") || fail "mktemp"
     tar -C "$t" -xf - || { rm -rf "$t"; fail "the tools' tar"; }
     case $1 in
     unlock) bash "$t/bs1-verify" --unlock || rc=$? ;;
@@ -1540,6 +1601,7 @@ install)
     i=$(row_index "$ROW")
     for prev in "${ROWS_ORDER[@]:0:$i}"; do mark_has "rt-$prev" || refuse "$prev comes first (its round trip isn't done)"; done
     row_facts
+    row_hostname
     take_lock
     begin_run "install-$ROW"
     trap on_exit EXIT
@@ -1561,6 +1623,7 @@ install)
     no_lent
     rxo info.txt info "$STICK" "$INTERNAL" </dev/null || die "the stick or the disk isn't there"
     [[ -n $(val INTERNAL info.txt) ]] || refuse "no disk with serial $INTERNAL on g3"
+    name_the_row
     bs1 plan "$RUNNAME" </dev/null || die "plan failed"
     bs1 phase2 "$RUNNAME" </dev/null || die "phase2 failed: the internal disk may be wiped"
     key_check

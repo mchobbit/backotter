@@ -6,8 +6,10 @@ bs1-backup, bs1-restore, bs1-verify, bs1-list and bs1-to-stick (and
 bs1-luks, sourced after it); bs1-adopt exports it itself; the driver's PY3,
 bs1-release and the FreeBSD rehearsal's guest python carry -B.  Every
 python3 invocation in the shell scripts is held to one of those, so a new
-one can't slip by.  No root, no target: the scripts' own text, and python3
-run here with the same environment or flag."""
+one can't slip by.  Shell a script sends to another machine (bs1-d7's RLIB,
+run over SSH on g3) is held to its own export or -B alone: the sending
+script's export stays behind (g3, 2026-12-17).  No root, no target: the
+scripts' own text, and python3 run here with the same environment or flag."""
 
 import os
 import re
@@ -31,6 +33,8 @@ DIRECT = re.compile(r"""^\s*(?:exec\s+)?"?\$(?:HERE|here)/bs1-(?:manifest|ostree
 # Sourced after bs1-common only (bs1-adopt; bs1-common sources the other).
 AFTER_COMMON = {"bs1-luks", "bs1-common-freebsd"}
 SOURCES_COMMON = re.compile(r'(?m)^\. "\$\(dirname "\$\(readlink -f "\$0"\)"\)/bs1-common"$')
+# Shell sent elsewhere and run there, by script: the heredoc's name.
+REMOTE = {"bs1-d7": "RLIB"}
 
 
 def code_lines(path):
@@ -47,6 +51,22 @@ def shell_scripts():
         if p.name.startswith(("bs1-common", "bs1-luks")) or re.match(r"#!.*\b(ba)?sh\b", first):
             out.append(p)
     return out
+
+
+def remote_span(p):
+    """(first, last): the line numbers of P's remote library's body (REMOTE), or None."""
+    name = REMOTE.get(p.name)
+    if not name:
+        return None
+    lines = p.read_text().splitlines()
+    start = next(i for i, l in enumerate(lines, 1) if l.startswith(f"read -r -d '' {name} <<'{name}_EOF'"))
+    end = next(i for i, l in enumerate(lines, 1) if i > start and l == f"{name}_EOF")
+    return start + 1, end - 1
+
+
+def export_lines(p):
+    """The line numbers of P's exact export lines."""
+    return [n for n, l in enumerate(p.read_text().splitlines(), 1) if l == EXPORT]
 
 
 def clean_env():
@@ -73,18 +93,40 @@ class Sweep(unittest.TestCase):
                 continue
             t = p.read_text()
             src = SOURCES_COMMON.search(t)
-            exp = re.search(rf"(?m)^{re.escape(EXPORT)}$", t)
+            span = remote_span(p)
+            inside = (lambda n: span[0] <= n <= span[1]) if span else (lambda n: False)
+            here_exp = [e for e in export_lines(p) if not inside(e)]
+            away_exp = [e for e in export_lines(p) if inside(e)]
             for n, l in runs:
                 with self.subTest(script=p.name, line=n):
                     if p.name in AFTER_COMMON:
                         continue
+                    if inside(n):
+                        # Run on another machine: its own export, or -B.
+                        if away_exp and n > away_exp[0]:
+                            continue
+                        self.assertRegex(l, r"python3 -B\b", f"{p.name}:{n} (sent elsewhere) runs python3 that may write bytecode: {l.strip()}")
+                        continue
                     if src and n > t[:src.start()].count("\n") + 1:
                         continue        # bs1-common's export reaches it
-                    if exp and n > t[:exp.start()].count("\n") + 1:
+                    if here_exp and n > here_exp[0]:
                         continue        # the script's own top-level export
                     if "$PY3" in l and py3_b:
                         continue
                     self.assertRegex(l, r"python3 -B\b", f"{p.name}:{n} runs python3 that may write bytecode: {l.strip()}")
+
+    def test_remote_library_exports_first(self):
+        """bs1-d7's RLIB, run on g3, exports the variable itself, before any
+        python3 in it; the controller's export is outside it."""
+        for name in REMOTE:
+            p = BS1 / name
+            first, last = remote_span(p)
+            exps = [e for e in export_lines(p) if first <= e <= last]
+            self.assertTrue(exps, f"{name}'s {REMOTE[name]} exports nothing")
+            runs = [n for n, l in code_lines(p) if first <= n <= last and RUN.search(l)]
+            self.assertTrue(runs)
+            self.assertLess(exps[0], min(runs))
+            self.assertLess(exps[0], first + 12, "at its head, before any action")
 
     def test_after_common_really_after(self):
         """bs1-luks is sourced only right after bs1-common; bs1-common-freebsd only by bs1-common."""
@@ -181,6 +223,16 @@ class Writes(unittest.TestCase):
     def test_driver_py3(self):
         line = next(l for l in DRIVER.read_text().splitlines() if l.startswith("HBASH=bash PY3="))
         self.assert_none_written(self.run_bash(line, "$PY3"))
+
+    def test_remote_library_head(self):
+        """bs1-d7's RLIB, its head up to its export, as g3 runs it."""
+        for name in REMOTE:
+            p = BS1 / name
+            first, last = remote_span(p)
+            lines = p.read_text().splitlines()[first - 1:last]
+            self.assertIn(EXPORT, lines, f"{name}'s {REMOTE[name]} exports nothing")
+            head = "\n".join(lines[:lines.index(EXPORT) + 1])
+            self.assert_none_written(self.run_bash(head))
 
     def test_release_flag(self):
         self.assert_none_written(self.run_bash("", "python3 -B"))

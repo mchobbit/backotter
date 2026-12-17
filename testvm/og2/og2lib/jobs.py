@@ -43,7 +43,7 @@ CLASSES = {
     # og2's own test class: sleeps, optionally writes a finding; never planned by dispatch.
     "noop":       (0.1, 0.1, 1, False, False, "OG2-2"),
 }
-BUILT = ("noop",)          # the classes og2-host runs today (each step adds its own)
+BUILT = ("noop", "replay", "minimize")   # the classes og2-host runs today (each step adds its own)
 GRIND_CLASSES = tuple(c for c in CLASSES if c != "noop")
 MAX_WALL_S = 3600          # §8.4: a job's wall is at most 60 min
 OVERRUN_S = 600            # §11: every job ends itself at its wall + 10 min

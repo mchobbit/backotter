@@ -19,7 +19,8 @@ polls every POLL_S (30 s) for the stop files and its wall: on a stop, or past wa
 ends only the pids in KEEP/pids: fuzzers (proc) SIGINT, then SIGKILL after GRACE_S (30 s);
 root children `sudo -n kill`; guests QMP quit.  The verdict: PASS (exit 0, no finding), FAIL
 (raw findings in KEEP/findings.jsonl), HARNESS (another exit, a class not built yet, the
-overrun), STOPPED (a stop file).  Handlers come with their steps (jobs.BUILT); today only og2's
+overrun), STOPPED (a stop file).  Handlers come with their steps (jobs.BUILT): replay and
+minimize (OG2-11a, og2lib/rm.py: KEEP/replay.jsonl, KEEP/minimized.jsonl) and og2's
 test class `noop` (sleep; params: seconds, exit, finding, ignore_int; cmd: an argv run once with
 {tree}, {keep}, {ram} and {tool:NAME} filled in, and crash_on_fail: its failing output is a crash
 finding: og2's plant self-tests use it as a harness).
@@ -100,10 +101,17 @@ sys.exit(int(p.get("exit", 0)))
 """
 
 
+RM_HANDLER = ("import sys; sys.path.insert(0, {og2!r}); from og2lib import rm; "
+              "sys.exit(rm.handler_main({cls!r}))")
+
+
 def handler_argv(job):
     """(argv, None) for a built class, (None, why) for one built in a later step."""
     if job["cls"] == "noop":
         return [sys.executable, "-c", NOOP], None
+    if job["cls"] in ("replay", "minimize"):            # OG2-11a: og2lib/rm.py
+        og2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        return [sys.executable, "-c", RM_HANDLER.format(og2=og2, cls=job["cls"])], None
     return None, f"class {job['cls']} is built in {jobs.built_in(job['cls'])}; og2-host has no handler for it yet"
 
 

@@ -12,8 +12,26 @@
                                     --hosts, the stop files on those hosts instead
   og2 collect RUN [--hosts H,H]     the run's small results from the hosts, indexed
   og2 dedup RUN [--out PATH]        SIGs for the collected findings, the store's events, the TSV
+  og2 bundle CYCLE [--run RUN] [--max-bundles 12] [--last-cycle] [--no-wait-min] [--tree T]
+                   [--no-regress] [--no-check] [--json]
+        the fixer bundles (§5.6, og2lib/bundle.py): open SIGs grouped by their cause key's file, at
+        most 8 a bundle, no cause split, one live bundle a file, og2 regress run for each SIG,
+        findings/bundles/cN-B/HANDOFF.md (<= 6 KB); past --max-bundles the rest are deferred
+  og2 regress SIG... [--tree T] [--no-check] [--json]
+        a finding's regression test (§5.4, og2lib/regress.py): the fixture CRATE/tests/fixtures/og2/
+        TARGET/SIG.bin and, where regress-calls.tsv has a call, a test in CRATE/tests/og2_regress.rs
+        or the module's mod og2_regress; checked to fail on the head.  Exit 1: one did not fail
+  og2 replay (--sig SIG... | --open | --all | --fixed-seen RUN) [--file FILE] [--bundle B]
+             [--commit C] [--tree T] [--json]
+        SIGs' fixtures and tests on the head (§5.4, og2lib/rm.py); a fixed SIG failing is regressed.
+        --open --file FILE is the sweep (§5.6): each open SIG on FILE (and bundle B's) that passes
+        is marked fixed (with the commit; B done).  Exit 1: a regressed SIG or a replay not run
   og2 fork-item SIG [--prove RUN] [...]   a fork item dir (og2lib/forkitem.py); --prove: a plant's,
                                     in that prove store (OG2_ROOT/prove/RUN), never fork-items/
+  og2 fork-item --t2-row FAMILY:RUN:CELL --tool restic|rustic --tool-version V --summary S
+                [--explain PATH] [--evidence PATH]... [--round R --host H --os O --fs F]
+                [--outcome silent-wrong|repo-broken|rerestore-differs|uncoded-failure]
+        a t2 fork row's item (user-fork, §8.3); prints {"sig", "dir", "problems"}
   og2 fork-prompt --notes DIR --label L --round R [--restic-ver V --rustic-ver V]
                   [--controller linux-og|mac-main] [--handoff-ssh DEST]   PROMPT.md (§5.5)
   og2 grind CYCLE --wall W --hosts H,H   by hand (§8.8): dispatch, collect, dedup, ledger rows
@@ -29,7 +47,9 @@
   og2 self-test [--no-inventory]    og2's unit tests (testvm/og2/tests), then inventory.tsv's check
         (og2-targets' `og2-replay inventory`, built offline in OG2_CARGO_TARGET_DIR, default
         ~/backotter-work/og2-local/target; --no-inventory: the unit tests only)
-  og2 regress | replay | check-weak   built in later steps (each says which)
+  og2 check-weak                    built in a later step (OG2-10)
+Every word that reads or writes the findings store takes --prove RUN: a plant's, in that prove
+store (§10).
 
 Roots: OG2_ROOT (~/backotter-work/og2), T2_MAC_ROOT (t2's, for its locks and ledger).
 Exit: 0 fine, 1 failed, 2 usage or a refusal, 3 a word built in a later step, 5 stopped.
@@ -45,12 +65,12 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from og2lib import (Og2Error, budgets as B, collect as C, dedup as D, dispatch as DP, findings as F,  # noqa: E402
-                    forkitem as FI, guard as G, jobs as J, lanes as L, ledger as LG, mac_root, og2_root,
-                    parse_duration, parse_utc, pid_alive, plants as PL, read_json, read_jsonl, remote as R,
-                    short_host, wt as WT)
+from og2lib import (Og2Error, budgets as B, bundle as BU, collect as C, dedup as D, dispatch as DP,  # noqa: E402
+                    findings as F, forkitem as FI, guard as G, jobs as J, lanes as L, ledger as LG, mac_root,
+                    og2_root, parse_duration, parse_utc, pid_alive, plants as PL, read_json, read_jsonl,
+                    regress as RG, remote as R, rm as RM, short_host, wt as WT)
 
-LATER = {"regress": "OG2-11", "replay": "OG2-11", "check-weak": "OG2-10"}
+LATER = {"check-weak": "OG2-10"}
 
 
 def say(*a):
@@ -158,9 +178,13 @@ def cmd_dispatch(a):
     lock.acquire(run, a.cycle)
     try:
         rem = R.Remote()
+        staged = []
         if not a.no_sync:
             rec = WT.make(WT_DIR(), worktree=a.worktree)
             say(f"og2: og2-wt at {rec['commit'] or 'the working tree'}; overlay {rec['overlay'] or 'none yet'}")
+            staged = RM.stage(WT_DIR())
+            if staged:
+                say(f"og2: {len(staged)} SIG(s) staged for minimize jobs")
             for h, (rc, err) in WT.push(rem, hosts, WT_DIR()).items():
                 if rc:
                     raise Og2Error(f"{h}: og2-wt push failed: {err}")
@@ -177,7 +201,7 @@ def cmd_dispatch(a):
             return rem.pick_host(ok, J.reserve_of(u), u.get("guest"), needs)
 
         p = DP.Planner(table, hosts, shares, run, a.cycle, cut, now + window_s, classes=classes,
-                       tools=tools, prefer=prefer, round_bin=a.round_bin)
+                       tools=tools, prefer=prefer, round_bin=a.round_bin, work=RM.WorkHook(staged))
         return DP.Dispatcher(p, rem, hosts, run, mac_root()).run_loop()
     finally:
         lock.release()
@@ -259,6 +283,10 @@ def cmd_collect(a):
                 say(f"og2: {h}: collect: rsync exit {rc}: {err}")
     found, results = C.index(a.run)
     say(f"og2: collected {len(results)} job result(s), {len(found)} raw finding(s) for {a.run}")
+    ab = RM.absorb(a.run)
+    if any(ab.values()):
+        say(f"og2: minimize: {ab['minimized']} minimized, flaky {' '.join(ab['flaky']) or '-'}, unminimized "
+            f"{' '.join(ab['unminimized']) or '-'}; replay: regressed {' '.join(ab['regressed']) or '-'}")
     return 0
 
 
@@ -277,17 +305,110 @@ def cmd_dedup(a):
     return 1 if probs else 0
 
 
+def store_root(a):
+    """None (OG2_ROOT) or --prove RUN's prove store."""
+    if not getattr(a, "prove", None):
+        return None
+    root = PL.store_dir(a.prove)
+    if not PL.is_store(root):
+        raise Og2Error(f"--prove {a.prove}: no prove store {root}")
+    return root
+
+
 def cmd_fork_item(a):
-    meta = {k: getattr(a, k) for k in ("round", "host", "os", "fs", "summary") if getattr(a, k)}
-    root = None
-    if a.prove:
-        root = PL.store_dir(a.prove)
-        if not PL.is_store(root):
-            raise Og2Error(f"--prove {a.prove}: no prove store {root}")
-    d = FI.write(a.sig, meta, evidence=a.evidence or (), inputs=a.input or (), replay=a.replay, root=root,
-                 plant=bool(a.prove))
-    say(d)
+    meta = {k: getattr(a, k) for k in ("round", "host", "os", "fs", "summary", "versions") if getattr(a, k)}
+    root = store_root(a)
+    if a.t2_row:
+        if a.sig or a.prove:
+            raise Og2Error("--t2-row makes its own SIG (and a t2 row is never a plant's): no SIG, no --prove")
+        if not a.summary:
+            raise Og2Error("--t2-row needs --summary (the item's one line)")
+        s, d = FI.write_t2_row(a.t2_row, a.tool, a.tool_version, a.summary, meta, explain=a.explain,
+                               evidence=a.evidence or (), replay=a.replay, replay_files=a.replay_file or (),
+                               outcome=a.outcome)
+        probs = FI.check_item(d)
+        print(json.dumps({"sig": s, "dir": d, "problems": probs}, sort_keys=True))
+        return 1 if probs else 0
+    if not a.sig:
+        raise Og2Error("og2 fork-item: SIG, or --t2-row FAMILY:RUN:CELL")
+    d = FI.write(a.sig, meta, evidence=a.evidence or (), inputs=a.input or (), replay=a.replay,
+                 replay_files=a.replay_file or (), root=root, plant=bool(a.prove), outcome=a.outcome)
+    probs = FI.check_item(d)
+    if a.json:
+        print(json.dumps({"sig": a.sig, "dir": d, "problems": probs}, sort_keys=True))
+    else:
+        say(d)
+        for p in probs:
+            say(f"og2: fork item: {p}")
     return 0
+
+
+def cmd_bundle(a):
+    out = BU.make(a.cycle, root=store_root(a), run=a.run, max_bundles=a.max_bundles, last_cycle=a.last_cycle,
+                  wait_min=not a.no_wait_min, tree=a.tree, do_regress=not a.no_regress, do_check=not a.no_check)
+    if a.json:
+        print(json.dumps(out, indent=1, sort_keys=True))
+        return 0
+    for b in out["bundles"]:
+        say(f"{b['id']}  {b['file']}  {len(b['sigs'])} SIG(s), {len(b['cks'])} cause(s)"
+            + (f", after {b['after']}" if b["after"] else "") + (" DEFERRED" if b["deferred"] else "")
+            + (f"  {b['handoff']}" if b["handoff"] else ""))
+    lo = out["left_out"]
+    say(f"og2 bundle {a.cycle}: {len(out['bundles']) - len(out['waiting'])} started, {len(out['waiting'])} deferred; "
+        f"left out: {len(lo['waiting_min'])} waiting for a minimizer, {len(lo['in_bundle'])} in live bundles, "
+        f"{len(lo['no_ck'])} with no cause key (fork items)")
+    return 0
+
+
+def cmd_regress(a):
+    root = store_root(a)
+    res, bad = [], 0
+    binp = None
+    for s in a.sigs:
+        r = RG.regress(s, a.tree, root, do_check=not a.no_check, binp=binp)
+        res.append(r)
+        bad += r.get("checked", False) and not r.get("fails")
+        if not a.json:
+            say(f"og2 regress {s}: {RG.test_name(r)}; fixture {r['fixture']}"
+                + ("" if not r.get("checked") else "; fails on the head" if r.get("fails")
+                   else "; DOES NOT FAIL on the head" + (" (could not run)" if r.get("error") else "")))
+    if a.json:
+        print(json.dumps(res if len(res) != 1 else res[0], indent=1, sort_keys=True))
+    return 1 if bad else 0
+
+
+def cmd_replay(a):
+    root = store_root(a)
+    if a.fixed_seen:
+        out = RM.fixed_seen(a.fixed_seen, a.tree, root)
+        print(json.dumps({"fixed_seen": out}, sort_keys=True) if a.json else
+              "\n".join(f"{s}: {'regressed' if s == n else 'passes: now ' + n}" for s, n in out.items()) or
+              "og2 replay: no fixed-seen SIG")
+        return 0
+    if a.open and a.file:
+        out = RM.sweep(a.file, a.tree, root, commit=a.commit, bundle=a.bundle)
+        if a.json:
+            print(json.dumps(out, indent=1, sort_keys=True))
+        else:
+            say(f"og2 sweep {a.file}: closed {' '.join(out['closed']) or '-'}; still open "
+                f"{' '.join(out['still_open']) or '-'} (commit {out['commit']})")
+        return 0
+    if a.bundle:
+        raise Og2Error("--bundle goes with the sweep: --open --file FILE --bundle B")
+    recs = RM.select(root, sigs=a.sig or (), open_=a.open, all_=a.all, file=a.file)
+    tree = os.path.abspath(a.tree or WT.REPO)
+    res = RM.replay(recs, tree, root)
+    _, regressed = RM.fold(res, root)
+    errs = sorted(s for s, r in res.items() if r["result"] == "error")
+    if a.json:
+        print(json.dumps({"results": res, "regressed": regressed, "errors": errs}, indent=1, sort_keys=True))
+    else:
+        for s, r in sorted(res.items()):
+            say(f"{s}  {r['result']:5}  fixture {r.get('fixture') or '-'}  test {r.get('test') or '-'}"
+                + (f"  ({r['why']})" if r.get("why") else ""))
+        say(f"og2 replay: {len(res)} SIG(s), {sum(r['result'] == 'pass' for r in res.values())} pass, "
+            f"{sum(r['result'] == 'fail' for r in res.values())} fail, regressed {' '.join(regressed) or '-'}")
+    return 1 if regressed or errs else 0
 
 
 def cmd_fork_prompt(a):
@@ -522,13 +643,51 @@ def parser():
     p.add_argument("--out")
     p.set_defaults(fn=cmd_dedup)
     p = sp.add_parser("fork-item")
-    p.add_argument("sig")
+    p.add_argument("sig", nargs="?")
     p.add_argument("--prove", metavar="RUN", help="a plant's SIG: write into that prove store")
-    for k in ("round", "host", "os", "fs", "summary", "replay"):
+    for k in ("round", "host", "os", "fs", "summary", "replay", "versions"):
         p.add_argument(f"--{k}")
     p.add_argument("--evidence", action="append")
     p.add_argument("--input", action="append")
+    p.add_argument("--replay-file", action="append", help="a file replay.sh runs (copied to files/)")
+    p.add_argument("--outcome", choices=sorted(FI.SEVERITY), help="the outcome class (sets the severity)")
+    p.add_argument("--t2-row", metavar="FAMILY:RUN:CELL", help="a t2 fork row's item (user-fork)")
+    p.add_argument("--tool", help="--t2-row: restic or rustic")
+    p.add_argument("--tool-version", help="--t2-row: the fork build's version")
+    p.add_argument("--explain", help="--t2-row: the `t2 explain` excerpt (a file)")
+    p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_fork_item)
+    p = sp.add_parser("bundle")
+    p.add_argument("cycle", type=int)
+    p.add_argument("--run", help="the cycle's run (dedup's findings.tsv: the counts)")
+    p.add_argument("--max-bundles", type=int, default=BU.MAX_BUNDLES)
+    p.add_argument("--last-cycle", action="store_true", help="the cutoff is one cycle away: every bundle starts")
+    p.add_argument("--no-wait-min", action="store_true", help="bundle SIGs still waiting for their minimizer")
+    p.add_argument("--tree", help="where the regress tests go (default the checkout)")
+    p.add_argument("--no-regress", action="store_true")
+    p.add_argument("--no-check", action="store_true", help="write the regress tests, do not run them")
+    p.add_argument("--prove", metavar="RUN")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_bundle)
+    p = sp.add_parser("regress")
+    p.add_argument("sigs", nargs="+", metavar="SIG")
+    p.add_argument("--tree", help="where the test goes (default the checkout; a plant's: a plant copy)")
+    p.add_argument("--no-check", action="store_true")
+    p.add_argument("--prove", metavar="RUN")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_regress)
+    p = sp.add_parser("replay")
+    p.add_argument("--sig", action="append")
+    p.add_argument("--open", action="store_true")
+    p.add_argument("--all", action="store_true")
+    p.add_argument("--fixed-seen", metavar="RUN")
+    p.add_argument("--file", help="SIGs whose cause key's file is FILE or whose stack passes through it")
+    p.add_argument("--bundle", help="the sweep's bundle (its SIGs too; done after)")
+    p.add_argument("--commit", help="the sweep's commit (default the tree's HEAD)")
+    p.add_argument("--tree")
+    p.add_argument("--prove", metavar="RUN")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_replay)
     p = sp.add_parser("fork-prompt")
     p.add_argument("--notes", required=True)
     p.add_argument("--label", required=True)

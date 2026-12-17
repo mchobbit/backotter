@@ -36,7 +36,7 @@ FIRST = ("RM", "RMvm")
 
 class Planner:
     def __init__(self, table, hosts, shares, run, cycle, cutoff, window_end, catalog=None, classes=None,
-                 tools=None, prefer=None, round_bin=None):
+                 tools=None, prefer=None, round_bin=None, work=None):
         self.table, self.hosts = table, list(hosts)
         self.left = {k: float(v) for k, v in shares.items()}
         self.run, self.cycle = run, cycle
@@ -50,6 +50,7 @@ class Planner:
         self.round_bin = round_bin
         self.prefer = prefer          # (hosts, unit) -> ranked hosts (pick-host), or None
         self.used = {k: 0.0 for k in self.left}
+        self.work = work              # (item, unit, wall_s) -> extra params, or None: no work (rm.WorkHook)
 
     def _order(self):
         def rank(k):
@@ -87,6 +88,11 @@ class Planner:
                     host, _ = L.place(self.table, self.hosts, net, live_by_host, u, prefer=pref)
                     if not host:
                         continue
+                    if self.work is not None:
+                        extra = self.work(item, u, w)
+                        if extra is None:
+                            continue
+                        u = dict(u, params=dict(u.get("params") or {}, **extra))
                     self.n += 1
                     j = jobs.make_job(self.run, self.cycle, item, B.source_of(item) if item in B.ITEMS else item,
                                       u, self.n, host, w, tools=self.tools, now=now)

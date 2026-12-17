@@ -1617,6 +1617,46 @@ and test_bs2_slim lacked deepin25 (main fails it too, 536d3aa3).
   (full names never nest: a BE inside another isn't one), side-session
   note f6-leftovers-20261217.md, f6-leftover-1.patch.
 
+- illumos' min-ashift (pre-existing): a pool whose ashift property is 0
+  (automatic) is made under the least ashift its vdevs' labels have
+  (`Builder::pool`; FreeBSD's installer raises the least to 12):
+  Linux's /sys/module/zfs/parameters/zfs_vdev_min_auto_ashift, FreeBSD's
+  `sysctl vfs.zfs.min_auto_ashift` (OpenZFS keeps that legacy name beside
+  vfs.zfs.vdev.min_auto_ashift; rec-freebsd15-geli ran it, so FreeBSD
+  stays).  Every other family took Linux's /sys path: on illumos
+  (oi2610, label ashift 9) the `cat` and the `echo >` fail, the create
+  runs anyway, and nothing is set.  illumos' ZFS has no such setting
+  (illumos-gate vdev.c: a new vdev takes its disk's ashift unless the
+  pool is made with `-o ashift=`, which makes the property local, no
+  longer the source's 0); NetBSD's is untried (no NetBSD ZFS guest in
+  the corpus), and gets the same.  What's restored doesn't
+  change (the setting never took); the plan's create line does.
+  Proposed, waiting for the user: Linux's path on Linux targets,
+  FreeBSD's sysctl on FreeBSD's, nothing elsewhere, a note where the
+  source's ashift was more than 9 (f6-leftover-2.patch; oi2610's
+  plan.txt, plan+espfmt.txt and plan.json re-blessed).
+
+- The pool label's hostname (the stick's): OpenZFS writes
+  `utsname()->nodename` into every label it writes (spa_config.c
+  `spa_config_generate`), from the txg sync thread, a kernel thread in
+  the first UTS namespace; the pool history's host is the sync thread's
+  too.  Tried on Bigfoot (OpenZFS 2.4.5, a 64 MiB file pool in the
+  scratch directory, destroyed after): `zpool create`, `export` and
+  `import` under `unshare --uts` with another hostname all left
+  `bigfoot` in the labels (`zdb -l`) and in `zpool history -l`.  So
+  only this system's own hostname reaches them, and only the last label
+  write counts: the export's.  The restored system's first read-write
+  import rewrites the labels (spa.c, `spa_ld_check_for_config_update`
+  on an import) with its own hostname and hostid, so the stick's name
+  lasts until the first boot; judge.py excuses label hostnames for that
+  reason (its `storage...hostname` rule), so stacks-judge never shows
+  them.  FreeBSD's is prison0's hostname, illumos' the global zone's:
+  the same, global only.  Proposed, waiting for the user: on Linux,
+  each restored pool's export under the source label's hostname
+  (/proc/sys/kernel/hostname set and put back as F6's spl_hostid is,
+  under a lock, traps, warnings), f6-leftover-3.patch; the 14 Linux ZFS
+  corpus guests' close lines re-blessed.
+
 ### D7 driver (2026-12-17)
 
 **As built** (2026-12-17): `testvm/realworld/backshot1/bs1-d7`, with the
@@ -2131,10 +2171,10 @@ phase2 only).
 - HoltTest2 of the 12 Linux ZFS corpus guests (and every HoltTest cell:
   bko-holt and judge.py changed, so all are re-keyed); the next image
   round's HoltTest2 covers it.
-- Left from F6's review: BE paths nesting (the naming scheme): refused
-  (see "2026-12-17, F6's leftovers"), the naming fix waits for the user;
-  illumos' min-ashift (pre-existing: plan writes the Linux /sys path),
-  the pool label's hostname (the stick's).
+- Left from F6's review (see "2026-12-17, F6's leftovers"): BE paths
+  nesting refused (622030fa); three patches wait for the user: the
+  naming fix, illumos' min-ashift (no /sys path off Linux), the pool
+  label's hostname at export.
 - deepin25: on hold.
 
 ## Steps

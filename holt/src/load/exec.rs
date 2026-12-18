@@ -1019,6 +1019,18 @@ fn asks_restore_help(c: &Cmd) -> bool {
     c.argv.iter().any(|a| a.contains(" restore --help > "))
 }
 
+/// Close's read-back after a stop before everything was made: close's row
+/// (STATE, WHY) says only that things aren't made, never that anything is
+/// open ("not made: ..." is its word for that alone), and FORMAT, format's
+/// row as close began, says the making wasn't done either.  Close then did
+/// its part.  A "not made" where format read done stays close's failure
+/// (A14, r2stacks-2).
+fn closed_before_made(state: State, why: &str, format: State) -> bool {
+    state == State::NotDone
+        && why.starts_with("not made: ")
+        && matches!(format, State::NotDone | State::Partly)
+}
+
 fn state_of(layout: &Layout, opts: &Options, sys: &Sys, s: Stage) -> (State, String) {
     let (rows, _) = status::rows(layout, opts, sys);
     // open's read-back is assemble's row: every node there, every pool in.
@@ -1520,6 +1532,11 @@ fn run_core(
         // Partition's names each target's size and kernel identity too,
         // for the erase gate's rerun exemption (Batch 6 concern 2).
         let unfinishing = matches!(s, Stage::Partition | Stage::Assemble | Stage::Format);
+        // Format's row as close begins, with what's open still open (once
+        // closed, pools and volumes can't be looked into, and format's row
+        // reads partly after any close): `closed_before_made`.
+        let format_before = (s == Stage::Close && opts.commit)
+            .then(|| state_of(layout, opts, sys, Stage::Format).0);
         let umark = if s == Stage::Partition {
             status::partition_unfinished_text(layout, &p.mapping, &p.system, sys)
         } else {
@@ -1866,7 +1883,32 @@ fn run_core(
         } else {
             state_of(layout, opts, sys, s)
         };
-        if !matches!(st, State::Done | State::Nothing) {
+        // Close after a stop before everything was made (a stop or failure
+        // in assemble or format, then `--only close`, bko-rescue's Start
+        // again's first run): its row wants everything made as well as
+        // nothing open, and says "not made" only when nothing of load's is
+        // open.  When format's row as close began said the making wasn't
+        // done either, close did its part: a note, not a failure
+        // (open-findings-A 2, exec-3's reguid stop).  Where format read
+        // done, close's "not made" is still a failure (A14, r2stacks-2).
+        if format_before.is_some_and(|f| closed_before_made(st, &why, f)) {
+            let erase: Vec<String> = disks
+                .iter()
+                .map(|d| {
+                    let path = p
+                        .system
+                        .disk(d)
+                        .map_or_else(|| format!("/dev/{d}"), super::target::TargetDisk::path);
+                    format!("--erase {path}")
+                })
+                .collect();
+            let note = format!(
+                "close: nothing of load's is open now, but the restore isn't made ({why}; format wasn't done as close began); to start again, run --only partition with {}",
+                erase.join(" ")
+            );
+            log_line(&mut log, &format!("note: {note}"));
+            err += &format!("bko-holt load: {note}\n");
+        } else if !matches!(st, State::Done | State::Nothing) {
             let msg = format!(
                 "{} ran, but the disks don't show it done: {}{}",
                 s.name(),
@@ -4261,11 +4303,92 @@ mod tests {
         );
         assert_eq!(wiped.get(), 1, "nothing runs: {out}{err}");
 
+        // --only close: it exports rpool, and nothing else of load's is
+        // open; format never ran, so close's "not made" is a note, exit 0
+        // (bko-rescue's Start again runs it first, and stops on a failure).
+        let close = opts_of(&["--map", "vda=vdb", "--only", "close", "--commit"]);
+        let exported = Cell::new(false);
+        let close_step = |c: &Cmd, f: &mut Option<std::fs::File>, x: &Sys| {
+            if c.argv.join(" ").contains("zpool export rpool") {
+                exported.set(true);
+                imported.set(false);
+            }
+            step(c, f, x)
+        };
+        let (code, out, err) = run_with(&l, &close, &s, &[Stage::Close], &close_step);
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert!(exported.get(), "{out}{err}");
+        assert!(
+            err.contains("bko-holt load: close: nothing of load's is open now, but the restore isn't made (not made: /dev/vdb1, /dev/vdb2, /dev/vdb3; format wasn't done as close began); to start again, run --only partition with --erase /dev/vdb\n"),
+            "{err}"
+        );
+
         // After --only close: rpool exported, and the same run goes through.
-        imported.set(false);
+        assert!(!imported.get());
         let (code, out, err) = run_with(&l, &again, &s, &[Stage::Partition], &step);
         assert_eq!(code, EXIT_OK, "{out}{err}");
         assert_eq!(wiped.get(), 2);
+    }
+
+    /// Close's read-back takes "not made" as close's part done only while
+    /// format's row says the making isn't done: never "still open", never
+    /// where format reads done (A14's set-aside pool, r2stacks-2's NTFS).
+    #[test]
+    fn close_before_everything_was_made_is_close_done_only_then() {
+        let nm = "not made: /dev/vdb1";
+        assert!(closed_before_made(State::NotDone, nm, State::NotDone));
+        assert!(closed_before_made(State::NotDone, nm, State::Partly));
+        assert!(!closed_before_made(State::NotDone, nm, State::Done));
+        assert!(!closed_before_made(State::NotDone, nm, State::Nothing));
+        assert!(!closed_before_made(State::NotDone, nm, State::Unknown));
+        assert!(!closed_before_made(State::NotDone, "still open", State::NotDone));
+        assert!(!closed_before_made(State::NotDone, "", State::NotDone));
+        assert!(!closed_before_made(State::Partly, nm, State::NotDone));
+    }
+
+    /// The neighbour in a run: a restored tree, format's file systems made
+    /// as close begins; close lets go of it, and a partition then shows
+    /// nothing of the source's (here: its swap signature gone).  Close's
+    /// read-back still fails: format read done as close began.
+    #[test]
+    fn close_after_a_made_restore_still_fails_on_what_isnt_there() {
+        let (t, s, l) = restored("load-exec-close-unmade", "/usr/sbin/rustic-bko");
+        let with_uuid = |mut img: Vec<u8>, at: usize, uuid: &str| {
+            let hex: String = uuid.chars().filter(|c| *c != '-').collect();
+            for i in 0..16 {
+                img[at + i] = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+            }
+            img
+        };
+        t.file(
+            "/dev/vdb1",
+            with_uuid(crate::probe::ext::sample::image(0, 0, 0, ""), 1024 + 104, "0b0e2c6e-1111-4222-8333-444455556666"),
+        );
+        t.file(
+            "/dev/vdb2",
+            with_uuid(crate::probe::misc::sample::swap(16, ""), 1036, "5e5e5e5e-0000-4000-8000-000000000002"),
+        );
+        t.file(
+            "/dev/vdb3",
+            with_uuid(crate::probe::btrfs::sample::image("", 0), 0x10020, "b7b7b7b7-0000-4000-8000-000000000003"),
+        );
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let o = opts_of(&["--map", "vda=vdb", "--only", "close", "--commit"]);
+        assert_eq!(state_of(&lay, &o, &s, Stage::Format).0, State::Done);
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            if closes_the_tree(c) {
+                t.file("/proc/self/mountinfo", "");
+                t.file("/dev/vdb2", vec![0u8; 65536]);
+            }
+            Ok(Vec::new())
+        };
+        let (code, out, err) = run_with(&lay, &o, &s, &[Stage::Close], &step);
+        assert_eq!(code, EXIT_FAILED, "{out}{err}");
+        assert!(
+            err.contains("bko-holt load: close ran, but the disks don't show it done: not done (not made: /dev/vdb2)\n"),
+            "{err}"
+        );
+        assert!(!err.contains("nothing of load's is open now"), "{err}");
     }
 
     // ---- the copy marks (RT10e, J10) --------------------------------------

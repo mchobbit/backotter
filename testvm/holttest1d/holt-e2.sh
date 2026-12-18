@@ -109,7 +109,12 @@ else
 fi
 env="PATH=$GUEST_PATH; export PATH"
 if ! vm_ssh "$env; command -v cargo" >/dev/null 2>&1; then
-    vm_ssh "$env; $RUST" >"$OUT/rust-install.log" 2>&1 || fail_rest "no Rust in the guest ($OUT/rust-install.log)"
+    # One more try, as build-holt.sh does: a package fetch fails now and then.
+    if ! vm_ssh "$env; $RUST" >"$OUT/rust-install.log" 2>&1; then
+        mv -f "$OUT/rust-install.log" "$OUT/rust-install-try1.log"
+        sleep 30
+        vm_ssh "$env; $RUST" >"$OUT/rust-install.log" 2>&1 || fail_rest "no Rust in the guest ($OUT/rust-install.log)"
+    fi
 fi
 vm_ssh "$env; rustc --version" >"$OUT/native-rustc.txt" 2>&1
 G=/tmp/bko-e2

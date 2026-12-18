@@ -497,5 +497,54 @@ class OldBackupExtraTest(unittest.TestCase):
         self.assertEqual(sj.want_extra(sbq.STACKS, "void-zbm-enc", "new"), ("zfs_be",))
 
 
+class BootEnvTest(unittest.TestCase):
+    """Every judge stick boots GRUB's serial-console BackOtter menu by itself: boot.env on
+    its config partition (20261217f6: a release image waited at "Restore this PC")."""
+    STICK = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(HERE))), "stick")
+
+    def test_the_block_is_boot_tests(self):
+        bt = sj.load("boot_test_sj", os.path.join(self.STICK, "boot-test.py"))
+        self.assertEqual(sj.grub_env_block(sj.BOOT_ENV), bt.grub_env_block(sj.BOOT_ENV))
+        b = sj.grub_env_block(sj.BOOT_ENV)
+        self.assertEqual(len(b), 1024)
+        self.assertTrue(b.startswith(b"# GRUB Environment Block\nbko_default=advanced>more>bko-rescue-serial\n"
+                                     b"bko_timeout=1\n#"))
+
+    def test_the_entry_is_the_serial_rescue_one_on_every_menu(self):
+        # Today's menu takes the old path as an alias of its serial rescue entry, which
+        # boot-test.py's boot-env job checks (ImgTest2's uefi-boot-env, bios-boot-env).
+        bt = sj.load("boot_test_sj", os.path.join(self.STICK, "boot-test.py"))
+        self.assertEqual(bt.BOOT_ENV_ALIASES[sj.BOOT_ENV["bko_default"]], "other>bko-rescue-serial")
+        self.assertIn("other>bko-rescue-serial", bt.HARMLESS)
+        with open(os.path.join(self.STICK, "make-img.sh")) as f:
+            src = f.read()
+        self.assertIn("'^advanced>more>(bko-rescue-serial|", src)
+        self.assertTrue(sj.BOOT_ENV["bko_timeout"].isdigit())
+
+    @unittest.skipUnless(all(shutil.which(t) or os.path.exists(f"/sbin/{t}") for t in ("sfdisk", "mformat", "mmd",
+                                                                                        "mcopy", "mtype")),
+                         "sfdisk and mtools")
+    def test_put_boot_env(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        raw = os.path.join(d, "stick.raw")
+        with open(raw, "wb") as f:
+            f.truncate(40 << 20)
+        sfdisk = shutil.which("sfdisk") or "/sbin/sfdisk"
+        subprocess.run([sfdisk, "-q", raw], input="label: gpt\n2048,4096\n6144,4096\n10240,32768\n", text=True,
+                       check=True, capture_output=True)
+        env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
+        part = f"{raw}@@{10240 * 512}"
+        subprocess.run(["mformat", "-i", part, "-T", "32768", "-v", "BACKOTTER", "::"], check=True,
+                       capture_output=True, env=env)
+        subprocess.run(["mmd", "-i", part, "::/backotter"], check=True, capture_output=True, env=env)
+        sj.put_boot_env(raw)
+        sj.put_boot_env(raw)            # again: overwritten, not refused
+        got = subprocess.run(["mtype", "-i", part, "::/backotter/boot.env"], check=True, capture_output=True,
+                             env=env).stdout
+        self.assertEqual(got, sj.grub_env_block(sj.BOOT_ENV))
+        self.assertEqual(sorted(os.listdir(d)), ["stick.raw"])
+
+
 if __name__ == "__main__":
     unittest.main()

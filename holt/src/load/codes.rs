@@ -108,6 +108,7 @@ codes! {
         LvUnread => "lv_unread",
         FsUnrecognised => "fs_unrecognised",
         OnlyCopy => "only_copy",
+        DiskNotInBackup => "disk_not_in_backup",
         RawImageMissing => "raw_image_missing",
         FromBugReport => "from_bug_report",
         NotRoot => "not_root",

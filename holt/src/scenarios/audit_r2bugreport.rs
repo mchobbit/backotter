@@ -178,6 +178,66 @@ fn r2bugreport_2_ubuntu_core_says_another_disk_is_left_out() {
     );
 }
 
+/// The A6 refusal (r2bugreport-1 and -2) is coded `disk_not_in_backup`, with
+/// the disks `--leave-out-disk` takes, the system's disks and the system's
+/// name beside its text, so that bko-rescue can offer to leave them out
+/// (holt-json.md, "Plan problems").  The text is unchanged.
+#[test]
+fn r2bugreport_a6_refusal_names_its_disks() {
+    use crate::load::codes::ProblemCode;
+    let kde = || {
+        let t = kdelinux_tree(true);
+        add_data_disk(&t, DATA_AT);
+        ("KDE Linux", "nvme0n1", run(&t, true, kdelinux_runner()))
+    };
+    let th = || {
+        let t = tinyhat::live_tree(&tinyhat::Th::default());
+        add_data_disk(&t, DATA_AT);
+        let v = run(&t, true, tinyhat::runner("/dev/vda2", "/dev/vda3"));
+        ("Tiny Hat", "vda", v)
+    };
+    let pup = || {
+        let t = puppy::live_tree(12, false);
+        add_data_disk(&t, DATA_AT);
+        ("Puppy", "vda", puppy::live_run(&t).0)
+    };
+    let easy = || {
+        let t = easyos::live_tree(false, Some("0"));
+        add_data_disk(&t, DATA_AT);
+        ("EasyOS", "vda", easyos::live_run(&t).0)
+    };
+    let core = || {
+        let t = ubuntu_core::snapcore_tree(false);
+        add_data_disk(&t, "/mnt/data");
+        let v = ubuntu_core::snapcore_run(&ubuntu_core::snapcore_sys(&t, ""));
+        ("Ubuntu Core", "vda", v)
+    };
+    for (name, system, v) in [kde(), th(), pup(), easy(), core()] {
+        let b = planned_on(&v, system);
+        let coded: Vec<_> = b
+            .coded_problems()
+            .0
+            .into_iter()
+            .filter(|p| p.code == ProblemCode::DiskNotInBackup)
+            .collect();
+        assert!(
+            coded.len() == 1
+                && coded[0].text.starts_with(&format!("{name}: the dump has sdk ("))
+                && coded[0]
+                    .text
+                    .contains("give load --leave-out-disk sdk; or dump again with --only-disk ")
+                && coded[0].field("disks") == Some(&Value::Arr(vec!["sdk".into()]))
+                && coded[0].field("system") == Some(&Value::Arr(vec![system.into()]))
+                && coded[0].str_field("os") == Some(name),
+            "{name}: {coded:?}\nall: {:?}",
+            b.coded_problems().0
+        );
+        // The JSON a plan document carries.
+        let j = coded[0].to_json();
+        assert_eq!(j.get("code").and_then(Value::as_str), Some("disk_not_in_backup"), "{name}");
+    }
+}
+
 /// r2bugreport-5: a data ext4 behind x-systemd.automount, idle at dump time,
 /// shows in mountinfo as the autofs alone.  It is backed up, or the dump or
 /// the plan says it isn't; load makes it from fstab's line.  The control (the

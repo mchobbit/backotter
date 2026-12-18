@@ -435,7 +435,11 @@ keeps today's behaviour.
   refuses (its `dev`): it gets no filesystem and no mount.  bko-rescue doesn't
   pass it yet.
 - `--leave-out-disk SRC` (2026-12-03, layload.md "Command line") likewise:
-  coded `other`, not passed by bko-rescue yet, named by the problem's text.
+  its own notes and problems are coded `other`; the problem it answers is
+  `disk_not_in_backup` (its `disks`, audit 2026-12-14 A6).  bko-rescue
+  passes it for each disk the user agreed to leave out (Disks' question,
+  or Review's problem), on every plan and run after the yes, and drops
+  that disk's `--map`.
 - `--no-inactive-bes` (2026-12-03, illumos) is another, in `args` when given;
   its notes and problems are coded `other`, and bko-rescue doesn't pass it yet.
 - `--only-disk DISK` and `--exclude-disk DISK` (2026-12-05; dump has both
@@ -1908,6 +1912,7 @@ lists every one.
 | `lv_unread` | rawvol.rs `unread_problems`, `thin_problems`: an LV that wasn't active when the dump was made, so its content isn't in the backup | `lv` (`VG/LV`), `bytes` | Review: `--accept-empty` with that LV, on an explicit yes |
 | `fs_unrecognised` | unrecognised.rs `unrecognised_problems`: a device with nothing recognised on it (`content` null) that fstab, the mounts or `backup_sources` name, on a disk being restored, or a whole disk with no partition table (which gets no target) | `dev` (the device or `VG/LV`, as `--accept-empty` takes it), `mount`, `type`, `by` (`fstab`, `mounted`, `backup_sources`) | report, or the shell: `--accept-empty` with `dev` (never for `/`; bko-rescue offers no button) |
 | `only_copy` | unbacked.rs `only_copy_problems` (audit r2stacks-3): a filesystem format makes anew that was mounted nowhere when the dump was made (the `not_restored` note's `unmounted_fs`) is on a target this run wipes or formats right now, as the dump found it (its type and UUID, and an ext's creation time or a used space at least the dump's): the source's own disk restored in place, where it is the only copy; not on a target this session's partition stage wrote | `dev` (the source device, as `--accept-empty` takes it), `target`, `type`, `mount` (fstab's mount point, or empty) | the shell: mount it and back up again, or `--accept-empty` with `dev` on an explicit yes (bko-rescue offers no button) |
+| `disk_not_in_backup` | unbacked.rs `other_disk_problems` (audit 2026-12-14 A6: KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core) and load/steamos.rs `steamos_layout_problems`: a system whose backup is its own tree only, and a used disk of the layout that holds none of that tree, so a restore would erase its target and leave it empty; one problem for all such disks (coded 2026-12-18; `other` before) | `disks` (the layout's disks, as `--leave-out-disk` takes them), `system` (the disks that hold the tree, as `dump --only-disk` takes them), `os` (`KDE Linux`, `Tiny Hat`, `Puppy`, `EasyOS`, `Ubuntu Core`, `SteamOS`) | Disks (asked once, before a target is chosen) or Review: `--leave-out-disk` with each of `disks`, on an explicit yes (No is the default); else dump again with `--only-disk` |
 | `raw_image_missing` | rawlist.rs `check`: `--repo`'s snapshot, listed before anything is written, doesn't hold a raw volume's or raw partition's image as the plan needs it | `path` (the image; null: all of them), `why` (`missing`, `size`, `unlisted`: the listing failed); with `size`, `have_bytes` and `need_bytes` | another snapshot, or report |
 | `from_bug_report` | plan.rs | | restore from the dump itself |
 | `not_root` | plan.rs | | internal |

@@ -1990,6 +1990,18 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   back empty?", the focus on No).  A yes passes `--accept-empty VG/LV` from
   then on, Review plans again and lists it under Changes; another such LV
   is asked about in its turn.  Another snapshot or machine asks again.
+- `disk_not_in_backup` (audit 2026-12-14 A6, 2026-12-18): a plan
+  problem, an old disk that holds none of the backup of a system whose
+  backup is its own tree only (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu
+  Core, SteamOS); restoring it would erase its new disk and leave it
+  empty.  Disks asks once, when its first plan has it and before a disk
+  is chosen for it ("Leave a disk out?", the focus on No, Esc no): a yes
+  passes `--leave-out-disk SRC` for each of the problem's `disks` from
+  then on, drops their `--map`, and the overview shows the disk "left
+  out"; Enter on that row asks again, and No takes it back in.  Review's
+  problem has the same fix, < Leave the disk out >, asking the same;
+  Review then plans again and lists it under Changes.  Another snapshot
+  or machine asks again.
 - `raw_image_missing`: a plan problem, the snapshot lacks an image the plan
   needs.  No fix: another snapshot.
 - The reformat refusals: plan problems with `--reformat`.  No fix: shown

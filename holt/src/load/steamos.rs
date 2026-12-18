@@ -692,7 +692,15 @@ impl Builder<'_> {
         if !others.is_empty() && !system.is_empty() {
             let names: Vec<&str> = others.iter().map(|(n, _)| n.as_str()).collect();
             let what: Vec<&str> = others.iter().map(|(_, d)| d.as_str()).collect();
-            self.problems.push(format!("SteamOS: the dump has {} too, which isn't the system's disk: its files aren't in the backup (the eight SteamOS partitions only), so a restore would erase its target and leave it empty; to leave it out (no target, nothing erased or written there), give load --leave-out-disk {}; or dump again with --only-disk {}", what.join("; "), names.join(" --leave-out-disk "), system.join(" --only-disk ")));
+            let text = format!("SteamOS: the dump has {} too, which isn't the system's disk: its files aren't in the backup (the eight SteamOS partitions only), so a restore would erase its target and leave it empty; to leave it out (no target, nothing erased or written there), give load --leave-out-disk {}; or dump again with --only-disk {}", what.join("; "), names.join(" --leave-out-disk "), system.join(" --only-disk "));
+            // Coded as the own-tree systems' (load/unbacked.rs
+            // `other_disk_problems`): bko-rescue offers to leave them out.
+            self.coded(
+                super::codes::Problem::new(super::codes::ProblemCode::DiskNotInBackup, text)
+                    .with("disks", names)
+                    .with("system", system.clone())
+                    .with("os", "SteamOS"),
+            );
         }
         if !parts.is_empty() {
             self.notes.push(format!("SteamOS: WARNING: {} of the system's disk {} not in the backup, which is the eight SteamOS partitions only: made anew and EMPTY on the target, and whatever the target holds there is erased", parts.join(", "), if parts.len() == 1 { "is" } else { "are" }));

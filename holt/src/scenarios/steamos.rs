@@ -1958,6 +1958,21 @@ fn steamos_load_beyond_the_eight() {
         "{:?}",
         b.problems
     );
+    // Coded, with the disks --leave-out-disk takes (bko-rescue's offer).
+    let coded: Vec<_> = b
+        .coded_problems()
+        .0
+        .into_iter()
+        .filter(|p| p.code == crate::load::codes::ProblemCode::DiskNotInBackup)
+        .collect();
+    assert!(
+        coded.len() == 1
+            && coded[0].text.starts_with("SteamOS: the dump has mmcblk0 (")
+            && coded[0].field("disks") == Some(&Value::Arr(vec!["mmcblk0".into()]))
+            && coded[0].field("system") == Some(&Value::Arr(vec!["vda".into()]))
+            && coded[0].str_field("os") == Some("SteamOS"),
+        "{coded:?}"
+    );
     // A partition of the user's on the system's disk: made anew, empty.
     let extra = |ty: &str| {
         edit(&|w| {

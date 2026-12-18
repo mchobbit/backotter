@@ -432,6 +432,21 @@ visit_units() {
         fi
         [[ -n $known ]] || visit_bad+="${visit_bad:+ }$u"
     done < <(printf '%s\n' "$visit_failed" "$now" | LC_ALL=C sort -u)
+    # A sysupdate image's older slot: the units bs1-sysupdate's
+    # OLDER_SLOT_ALLOWED lets fail there (GNOME OS's TPM units, the user's
+    # decision of 2026-12-18), none if it can't tell.
+    if [[ -n $visit_bad ]] && is_sysupdate; then
+        local allowed keep=''
+        # shellcheck disable=SC2086 # visit_bad: unit names, one word each
+        allowed=$(python3 "$SYSUPDATE_TOOL" older-slot-allowed "$RUN/baseline/sysupdate.txt" $visit_bad 2>>"$LOG") || allowed=
+        if [[ -n $allowed ]]; then
+            say "  allowed on the older slot: $(paste -sd ' ' <<<"$allowed") (bs1-sysupdate's OLDER_SLOT_ALLOWED)"
+            for u in $visit_bad; do
+                grep -Fxq -e "$u" <<<"$allowed" || keep+="${keep:+ }$u"
+            done
+            visit_bad=$keep
+        fi
+    fi
 }
 
 # deepin_visit: what this boot is (DEEPIN_VISIT: bs1-deepin visit's word), and

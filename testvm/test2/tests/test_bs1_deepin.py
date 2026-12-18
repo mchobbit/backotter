@@ -1293,6 +1293,7 @@ class Wiring(unittest.TestCase):
                 say() {{ echo "$*"; }}
                 is_puppy() {{ false; }}; is_easyos() {{ false; }}; is_dinit() {{ false; }}
                 is_deepin() {{ {"true" if deepin else "false"}; }}
+                is_sysupdate() {{ false; }}
                 touched=
                 systemctl() {{
                     case $1 in

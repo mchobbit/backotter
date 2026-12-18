@@ -2,7 +2,8 @@
 """Rehearse BackShot1's FreeBSD lane in QEMU: the whole cycle the A100 will run.
 
 Usage: bs1-qemu-bsd.py [--layouts L[,L...]|all] [--rounds N|0] [--port N]
-                       [--tool-root DIR] [--no-bootstrap] TEST_IMG MEDIA_DIR WORK_DIR
+                       [--tool-root DIR] [--no-bootstrap] [--release R]
+                       TEST_IMG MEDIA_DIR WORK_DIR
 
 docs/design/freebsd-bs1.md, "The rehearsal" and F7.  TEST_IMG is a FreeBSD
 rescue image from "make-img-bsd.sh --test freebsd", MEDIA_DIR the memstick and
@@ -12,7 +13,15 @@ stick's copy, the NVMe disk (BKOBSDNVME01) with that layout installed, the
 lane drive (BKOBSDLANE01) formatted and staged with the memstick's
 repository, the stand-in mybig512 (012345678921: GPT, XFS, its GUID in
 NEVER_PARTUUIDS), and OVMF's variables with the install's FreeBSD entry.
---no-bootstrap: WORK_DIR holds that already.
+--no-bootstrap: WORK_DIR holds that already.  --release 15.2 installs
+FreeBSD 15.2 (15.1, the default): freebsd-bootstrap-qemu.sh's
+FREEBSD_RELEASE (MEDIA_DIR then holds 15.2's memstick and its checksums,
+its repository goes to the drive's backshot1/freebsd/media-15.2), and every
+FreeBSD layout's bootstrap here gets --release 15.2 and that media; each
+source is checked to be that release (freebsd-version -u), with the fixed
+ed25519 host key its only one (15.2's rc.d/sshd makes a mldsa44-ed25519 one
+too unless it is off), and its run named freebsd-15.2-.  The stick stays the
+15.1-based image.
 
 Then one QEMU, the A100 in small: the NVMe, the stick and the lane drive on
 EHCI all plugged in, no bootindex, so OVMF boots by its NVRAM alone (with a
@@ -123,6 +132,8 @@ MAC = "00:e0:4c:68:23:c3"
 LAYOUTS = ("zfs", "ufs", "zfs-geli", "zfs-bootpool-geli", "ghostbsd-zfs")
 ALL = ("zfs", "ufs", "zfs-geli")
 B = "/mnt/bs1-backup/backshot1"
+# freebsd-bootstrap.sh's --release: the releases it knows, and its default.
+RELEASES, DEFAULT_RELEASE = ("15.1", "15.2"), "15.1"
 RESCUE_LABEL, OS_LABEL = "BKO rescue", "FreeBSD"
 # The installs' labels: FreeBSD's and GhostBSD's (ghostbsd-bootstrap.sh).
 OS_LABELS = ("FreeBSD", "GhostBSD")
@@ -196,17 +207,37 @@ def os_entries(nv):
     return sorted(n for label in OS_LABELS for n in labelled(nv, label))
 
 
-def bootstrap_for(layout, stock_esp=False):
+def media_for(release):
+    """The drive's media directory for RELEASE's repository, and the
+    bootstrap's option for it: 15.1's as before (freebsd/media, none)."""
+    if release == DEFAULT_RELEASE:
+        return f"{B}/freebsd/media", ""
+    return f"{B}/freebsd/media-{release}", f"--release {release} "
+
+
+def release_facts(out, release):
+    """`freebsd-version -u; ls /etc/ssh/ssh_host_*_key` on a source: (ok,
+    what it says).  Ok if the userland is RELEASE's (15.2-RELEASE, or a
+    patch level of it) and the fixed ed25519 key is the only host key."""
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    ver = lines[0] if lines else "?"
+    keys = [ln.rsplit("/", 1)[-1] for ln in lines[1:]]
+    ok = re.fullmatch(re.escape(release) + r"-RELEASE(-p[0-9]+)?", ver) is not None and keys == ["ssh_host_ed25519_key"]
+    return ok, f"{ver}; host keys {' '.join(keys) or 'none'}"
+
+
+def bootstrap_for(layout, stock_esp=False, release=None):
     """How the stick installs LAYOUT: its command, its exit and output
     files, the line that says it ended well, its NVRAM line, and how long
     to wait (seconds).  STOCK_ESP: GhostBSD's ESP as a stock install has it
-    (the bootstrap's --stock-esp)."""
+    (the bootstrap's --stock-esp).  RELEASE: FreeBSD's (15.1 unless named)."""
     if layout.startswith("ghostbsd-"):
         return {"cmd": f"mdo sh {B}/ghostbsd/ghostbsd-bootstrap.sh {SERIAL} {layout[len('ghostbsd-'):]} {B}/ghostbsd/media {B}/keys a100"
                        + (" --stock-esp" if stock_esp else ""),
                 "run": "/var/run/backotter/ghostbsd-install", "ok": "BKO-GHOSTBSD-INSTALL-OK", "label": "GhostBSD",
                 "name": "ghostbsd-bootstrap.sh", "limit": 3600}
-    return {"cmd": f"mdo sh {B}/freebsd/freebsd-bootstrap.sh {SERIAL} {layout} {B}/freebsd/media {B}/keys a100",
+    media, opt = media_for(release or DEFAULT_RELEASE)
+    return {"cmd": f"mdo sh {B}/freebsd/freebsd-bootstrap.sh {opt}{SERIAL} {layout} {media} {B}/keys a100",
             "run": "/var/run/backotter/freebsd-install", "ok": "BKO-FREEBSD-INSTALL-OK", "label": "FreeBSD",
             "name": "freebsd-bootstrap.sh", "limit": 2400}
 
@@ -595,7 +626,7 @@ class Rehearsal:
     def bootstrap_from_stick(self, layout):
         """On the stick (to-stick'ed from the last layout's system): install
         LAYOUT over it, then boot it by the bootstrap's BootNext."""
-        bs = bootstrap_for(layout, self.a.stock_esp)
+        bs = bootstrap_for(layout, self.a.stock_esp, self.a.release)
         label = bs["label"]
         before = self.nv("backotter")
         old = os_entries(before) if before else []
@@ -701,6 +732,11 @@ class Rehearsal:
     def source(self, layout, first):
         """adopt, the tool root, stage, preflight, the stand-in's refusals,
         phase1.  The run's name, or None."""
+        if not layout.startswith("ghostbsd-"):
+            rc, out = self.on("root", "freebsd-version -u; ls /etc/ssh/ssh_host_*_key", 60)
+            ok, why = release_facts(out, self.a.release)
+            if not check(rc == 0 and ok, f"{layout}: FreeBSD {self.a.release}, the fixed host key the only one ({why})"):
+                return None
         rc, out = self.drv("adopt", timeout=2400)
         if not check(rc == 0, f"{layout}: adopt"):
             return None
@@ -739,6 +775,8 @@ class Rehearsal:
         m = re.findall(r"^RUN=(\S+)$", out, re.M)
         if not check(rc == 0 and bool(m), f"{layout}: phase1, {m[-1] if m else 'no RUN='}"):
             return None
+        if not layout.startswith("ghostbsd-"):
+            check(m[-1].startswith(f"freebsd-{self.a.release}-"), f"{layout}: the run is named for FreeBSD {self.a.release} ({m[-1]})")
         return m[-1]
 
     def fingerprint(self):
@@ -921,7 +959,7 @@ class Rehearsal:
             with open(os.path.join(w, "bootstrap-qemu.log"), "w") as f:
                 # A GhostBSD layout later on: its media and sizes from the start.
                 env = dict(os.environ, **({"WITH_GHOSTBSD": "1"} if self.ghost else {}),
-                           **({"GHOSTBSD_STOCK_ESP": "1"} if a.stock_esp else {}))
+                           **({"GHOSTBSD_STOCK_ESP": "1"} if a.stock_esp else {}), FREEBSD_RELEASE=a.release)
                 r = subprocess.run(["bash", BOOTSTRAP_QEMU, a.layouts[0], a.img, a.media, w, str(a.port)],
                                    stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, env=env)
             with open(os.path.join(w, "bootstrap-qemu.log")) as f:
@@ -985,6 +1023,8 @@ def main():
     ap.add_argument("--tool-root", help="a tool root built before (an earlier run's WORK_DIR/tool-root), sent by `backshot1 tools --from`, "
                     "which trims and checks it as it would pkg's, not built anew")
     ap.add_argument("--no-bootstrap", action="store_true", help="WORK_DIR holds freebsd-bootstrap-qemu.sh's output for the first layout")
+    ap.add_argument("--release", default=DEFAULT_RELEASE, choices=RELEASES,
+                    help="the FreeBSD release the FreeBSD layouts install (freebsd-bootstrap.sh --release; 15.1 the default)")
     ap.add_argument("--stock-esp", action="store_true", help="GhostBSD's layouts with a stock install's ESP: no fstab line, not mounted "
                     "(ghostbsd-bootstrap.sh --stock-esp; bko-holt keeps it as an image)")
     a = ap.parse_args()

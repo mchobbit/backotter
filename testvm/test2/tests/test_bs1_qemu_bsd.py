@@ -107,6 +107,22 @@ BootOrder  : 0005, 0003, 0000
         self.assertEqual(f["cmd"], f"mdo sh {Q.B}/freebsd/freebsd-bootstrap.sh BKOBSDNVME01 ufs {Q.B}/freebsd/media {Q.B}/keys a100")
         self.assertEqual(Q.bootstrap_for("ufs", True)["cmd"], f["cmd"])
         self.assertEqual((f["run"], f["ok"], f["label"]), ("/var/run/backotter/freebsd-install", "BKO-FREEBSD-INSTALL-OK", "FreeBSD"))
+        # --release: 15.1's command as before; another's media and option.
+        self.assertEqual(Q.bootstrap_for("ufs", False, "15.1")["cmd"], f["cmd"])
+        self.assertEqual(Q.bootstrap_for("zfs", False, "15.2")["cmd"],
+                         f"mdo sh {Q.B}/freebsd/freebsd-bootstrap.sh --release 15.2 BKOBSDNVME01 zfs {Q.B}/freebsd/media-15.2 {Q.B}/keys a100")
+        self.assertEqual(Q.bootstrap_for("ghostbsd-zfs", False, "15.2")["cmd"], g["cmd"])
+
+    def test_release_facts(self):
+        k = "/etc/ssh/ssh_host_ed25519_key"
+        self.assertTrue(Q.release_facts(f"15.2-RELEASE\n{k}\n", "15.2")[0])
+        self.assertTrue(Q.release_facts(f"15.1-RELEASE-p3\n{k}\n", "15.1")[0])
+        self.assertFalse(Q.release_facts(f"15.1-RELEASE\n{k}\n", "15.2")[0])
+        self.assertFalse(Q.release_facts(f"15.20-RELEASE\n{k}\n", "15.2")[0])
+        ok, why = Q.release_facts(f"15.2-RELEASE\n{k}\n/etc/ssh/ssh_host_mldsa44_ed25519_key\n", "15.2")
+        self.assertFalse(ok)
+        self.assertIn("ssh_host_mldsa44_ed25519_key", why)
+        self.assertFalse(Q.release_facts("", "15.2")[0])
 
     def test_deleted_entries_of_either_label(self):
         log = ("  deleting Boot0003, the last install's FreeBSD entry on nda0\n"

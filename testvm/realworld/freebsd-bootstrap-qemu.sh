@@ -17,7 +17,15 @@
 # memstick's SHA-256 is checked against the signed announcement's), as
 # ~/backotter-work/img-media/freebsd/ does.  bko-holt and rustic-bko come from
 # ~/backotter-work/holt-bin/freebsd/ and bko-bin/freebsd/ (HOLT=, RUSTIC=
-# override).  Everything is written in WORK_DIR: BackShot1's keys (make-keys),
+# override).  FREEBSD_RELEASE=15.2 installs 15.2 instead of 15.1 (the
+# default): MEDIA_DIR then holds FreeBSD-15.2-RELEASE-amd64-memstick.img and
+# announce-15.2.asc, or, short of the signed announcement, FreeBSD's
+# CHECKSUM.SHA512-FreeBSD-15.2-RELEASE-amd64 (unsigned: say where it came
+# from), whose memstick line is checked; its repository goes to
+# tools/freebsd/media-15.2 and the bootstrap runs with --release 15.2 from
+# the drive's backshot1/freebsd/media-15.2 (15.1's stays freebsd/media, its
+# command line as before).  The stick is the same 15.1-based image either
+# way.  Everything is written in WORK_DIR: BackShot1's keys (make-keys),
 # the conf (a100-bsd.conf with this rehearsal's serials), the stick's copy
 # (the keys added by add-ssh-key.sh --host-key), a 24 GiB NVMe disk (serial
 # BKOBSDNVME01), an 8 GiB lane drive (BKOBSDLANE01), the stand-in mybig512
@@ -98,7 +106,12 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKOBSDNVME01 LANE=BKOBSDLANE01 STICK=BKOBSDSTICK1 NEVER=012345678921 MSTICK=BKOMEMSTICK1
 HOSTNAME_=a100
-MEMSTICK=FreeBSD-15.1-RELEASE-amd64-memstick.img
+REL=${FREEBSD_RELEASE:-15.1}
+case $REL in 15.1 | 15.2) ;; *) echo "freebsd-bootstrap-qemu: FREEBSD_RELEASE is 15.1 or 15.2, not \"$REL\"" >&2; exit 2 ;; esac
+MEMSTICK=FreeBSD-$REL-RELEASE-amd64-memstick.img
+# The drive's media directory and the bootstrap's --release: 15.1's as before.
+MEDIA_SUB=media REL_ARG=
+[[ $REL == 15.1 ]] || MEDIA_SUB=media-$REL REL_ARG="--release $REL "
 HOLT=${HOLT:-$HOME/backotter-work/holt-bin/freebsd/bko-holt}
 RUSTIC=${RUSTIC:-$HOME/backotter-work/bko-bin/freebsd/rustic-bko}
 export PATH=$PATH:/usr/sbin:/sbin
@@ -127,14 +140,24 @@ mkdir -p "$W"
 W=$(cd "$W" && pwd)
 rm -f "$W"/console-*.log "$W"/qemu-*.log
 [[ -s $IMG ]] || die "no $IMG"
-[[ -s $MEDIA/$MEMSTICK && -s $MEDIA/announce-15.1.asc ]] || die "no $MEDIA/$MEMSTICK or announce-15.1.asc"
+ANN=$MEDIA/announce-$REL.asc SUMS=$MEDIA/CHECKSUM.SHA512-FreeBSD-$REL-RELEASE-amd64
+[[ -s $MEDIA/$MEMSTICK ]] || die "no $MEDIA/$MEMSTICK"
+if [[ $REL == 15.1 ]]; then [[ -s $ANN ]] || die "no $ANN"
+else [[ -s $ANN || -s $SUMS ]] || die "no $ANN or $SUMS"; fi
 [[ -x $HOLT && -x $RUSTIC ]] || die "no $HOLT or $RUSTIC (HOLT=, RUSTIC=)"
 command -v bsdtar >/dev/null || die "needs bsdtar (stage's tar)"
 for t in qemu-system-x86_64 qemu-img sfdisk mcopy ssh-keygen; do command -v $t >/dev/null || die "needs $t"; done
-want=$(sed -n "s/^[[:space:]]*SHA256 ($MEMSTICK) = \([0-9a-f]\{64\}\)[[:space:]]*\$/\1/p" "$MEDIA/announce-15.1.asc" | head -n 1)
-[[ -n $want ]] || die "announce-15.1.asc has no SHA256 line for $MEMSTICK"
-echo "== the memstick's SHA-256 against the announcement"
-[[ $(sha256sum <"$MEDIA/$MEMSTICK" | cut -d' ' -f1) == "$want" ]] || die "$MEMSTICK's SHA-256 isn't the announcement's"
+if [[ -s $ANN ]]; then
+    want=$(sed -n "s/^[[:space:]]*SHA256 ($MEMSTICK) = \([0-9a-f]\{64\}\)[[:space:]]*\$/\1/p" "$ANN" | head -n 1)
+    [[ -n $want ]] || die "${ANN##*/} has no SHA256 line for $MEMSTICK"
+    echo "== the memstick's SHA-256 against the announcement"
+    [[ $(sha256sum <"$MEDIA/$MEMSTICK" | cut -d' ' -f1) == "$want" ]] || die "$MEMSTICK's SHA-256 isn't the announcement's"
+else
+    want=$(sed -n "s/^SHA512 ($MEMSTICK) = \([0-9a-f]\{128\}\)\$/\1/p" "$SUMS" | head -n 1)
+    [[ -n $want ]] || die "${SUMS##*/} has no SHA512 line for $MEMSTICK"
+    echo "== the memstick's SHA-512 against ${SUMS##*/} (unsigned)"
+    [[ $(sha512sum <"$MEDIA/$MEMSTICK" | cut -d' ' -f1) == "$want" ]] || die "$MEMSTICK's SHA-512 isn't ${SUMS##*/}'s"
+fi
 
 # BackShot1's keys, a passphrase (lower-case letters and digits, no final
 # newline, as BackShot1 keeps it), the conf.
@@ -179,8 +202,10 @@ b() { BS1_CONF=$W/bs1.conf BS1_KEYS=$K BS1_STATE=$W/state BS1_LOCK_DIR=$W/lock T
 
 T=$W/tools
 rm -rf "$T"
-mkdir -p "$T/freebsd/media"
-cp "$HOLT" "$RUSTIC" "$T/"
+mkdir -p "$T/freebsd/$MEDIA_SUB"
+# (By their names in TOOLS_DIR, whatever HOLT= and RUSTIC= are called.)
+cp "$HOLT" "$T/bko-holt"
+cp "$RUSTIC" "$T/rustic-bko"
 if [[ -n $GISO ]]; then
     mkdir -p "$T/ghostbsd/media"
     for x in "$GISO" "$GISO.sha256"; do ln "$x" "$T/ghostbsd/media/" 2>/dev/null || cp "$x" "$T/ghostbsd/media/"; done
@@ -251,14 +276,15 @@ lane0=$(sha "$W/lane.raw") never0=$(sha "$W/never.raw")
 vm refuse refuse
 wait_ssh backotter 400 || die "the stick never answered on SSH (console-refuse.log)"
 check "it is the FreeBSD rescue stick" on backotter 'test -f /.disk/backotter.json && mdo true' </dev/null
-echo "  the memstick's repository, out to tools/freebsd/media"
+echo "  the memstick's repository, out to tools/freebsd/$MEDIA_SUB"
 # shellcheck disable=SC2016
 on backotter "for x in \$(sysctl -n kern.disks); do mdo diskinfo -v \$x 2>/dev/null | grep -q '^[[:space:]]*${MSTICK}[[:space:]]*# Disk ident' && d=\$x; done
     l=\$(glabel status -s | awk '\$1 == \"ufs/FreeBSD_Install\" { print \$3; exit }')
     case \$l in \$d*) ;; *) echo \"the memstick (\$d) has no ufs/FreeBSD_Install\" >&2; exit 1 ;; esac
     mdo mkdir -p /mnt/bko-ms && mdo mount -r -t ufs /dev/\$l /mnt/bko-ms && mdo tar -cf - -C /mnt/bko-ms/usr/freebsd-packages . ; r=\$?; mdo umount /mnt/bko-ms; exit \$r" </dev/null |
-    tar -xf - -C "$T/freebsd/media"
-check "the repository came out (offline/packagesite.pkg, $(find "$T/freebsd/media/offline" -name '*.pkg' 2>/dev/null | wc -l) packages)" test -s "$T/freebsd/media/offline/packagesite.pkg"
+    tar -xf - -C "$T/freebsd/$MEDIA_SUB"
+check "the repository came out (offline/packagesite.pkg, $(find "$T/freebsd/$MEDIA_SUB/offline" -name '*.pkg' 2>/dev/null | wc -l) packages, FreeBSD-runtime-$REL.pkg)" \
+    test -s "$T/freebsd/$MEDIA_SUB/offline/packagesite.pkg" -a -s "$T/freebsd/$MEDIA_SUB/offline/FreeBSD-runtime-$REL.pkg"
 refused() {   # refused NAME CMD...: the driver's CMD fails, naming the stand-in
     local out rc=0
     out=$(b "${@:2}" 2>&1) || rc=$?
@@ -299,7 +325,7 @@ check "stage --rescue stages backshot1/ (bko-holt --version)" sh -c "test $rc -e
 B=/mnt/bs1-backup/backshot1
 on backotter "mdo sh -c 'umask 077; cat >$B/keys/disk-passphrase'" <"$PASS"
 # (backshot1/ is root's alone, mode 700, as stage makes it.)
-check "the bootstrap, its shim and the media are on the drive" on backotter "mdo test -x $B/freebsd/freebsd-bootstrap.sh -a -x $B/freebsd/bsddialog-bs1 -a -s $B/freebsd/media/offline/packagesite.pkg" </dev/null
+check "the bootstrap, its shim and the media are on the drive" on backotter "mdo test -x $B/freebsd/freebsd-bootstrap.sh -a -x $B/freebsd/bsddialog-bs1 -a -s $B/freebsd/$MEDIA_SUB/offline/packagesite.pkg" </dev/null
 if [[ -n $GISO ]]; then
     check "GhostBSD's bootstrap and ISO are on the drive" on backotter "mdo test -x $B/ghostbsd/ghostbsd-bootstrap.sh -a -s $B/ghostbsd/media/${GISO##*/} -a -s $B/ghostbsd/media/${GISO##*/}.sha256" </dev/null
 fi
@@ -321,9 +347,9 @@ for L in "${layouts[@]}"; do
         rf=/var/run/backotter/ghostbsd-install ok=BKO-GHOSTBSD-INSTALL-OK label=GhostBSD file='nda0p1:/efi/ghostbsd/bootx64.efi' limit=3600
         media="$B/ghostbsd/media/${GISO##*/}" tmpw=/tmp/bko-bs1-ghost
     else
-        bs=freebsd-bootstrap.sh run="mdo sh $B/freebsd/freebsd-bootstrap.sh $SERIAL $L $B/freebsd/media $B/keys $HOSTNAME_"
+        bs=freebsd-bootstrap.sh run="mdo sh $B/freebsd/freebsd-bootstrap.sh $REL_ARG$SERIAL $L $B/freebsd/$MEDIA_SUB $B/keys $HOSTNAME_"
         rf=/var/run/backotter/freebsd-install ok=BKO-FREEBSD-INSTALL-OK label=FreeBSD file='(nda0p[0-9]+|gpt/efiboot0):/efi/freebsd/loader.efi' limit=2400
-        media=$B/freebsd/media/offline/packagesite.pkg tmpw=/tmp/bko-bs1-install
+        media=$B/freebsd/$MEDIA_SUB/offline/packagesite.pkg tmpw=/tmp/bko-bs1-install
     fi
     echo "== $c: $bs $SERIAL $L (detached)"
     # The md devices before the run: the GhostBSD live system's md must be gone after it.
@@ -385,7 +411,9 @@ for L in "${layouts[@]}"; do
     check "$L: host name a100" test "$(on root 'hostname -s' </dev/null)" = "$HOSTNAME_"
     cur=$(sed -n 's/^BootCurrent: *//p' "$W/$L-facts.txt")
     check "$L: the firmware booted Boot$cur, the bootstrap's Boot$entry" test -n "$entry" -a "$cur" = "$entry"
-    check "$L: FreeBSD 15.1" grep -q '^15\.1-RELEASE' "$W/$L-facts.txt"
+    # (GhostBSD's base: 15.1's, as before.)
+    r=$REL; [[ $L != ghostbsd-* ]] || r=15.1
+    check "$L: FreeBSD $r" grep -q "^${r//./\\.}-RELEASE" "$W/$L-facts.txt"
     check "$L: root's password locked" sh -c "grep -q '^root:\\*:' '$W/$L-facts.txt'"
     check "$L: one host key, the fixed one" sh -c "test \"\$(grep -c '^/etc/ssh/ssh_host_.*_key\$' '$W/$L-facts.txt')\" = 1 && grep -q '^/etc/ssh/ssh_host_ed25519_key\$' '$W/$L-facts.txt'"
     # (GhostBSD: per interface, as NetworkMgr writes it.)

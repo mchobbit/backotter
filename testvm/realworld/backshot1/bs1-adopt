@@ -1722,9 +1722,15 @@ else
     # directory, which only the service's own start makes on Debian and Ubuntu.
     # Not on FreeBSD: it has no /run, and a /run made here would be on the
     # root, in the backup.  Its rc.d/sshd makes every host key type it is
-    # enabled for that is missing: only the fixed ed25519 one stays.
+    # enabled for that is missing: only the fixed ed25519 one stays.  15.2's
+    # makes a mldsa44-ed25519 one too (sshd_mldsa44_ed25519_enable, on by
+    # default): off, and any it made removed, where this rc.d/sshd knows it.
     if [[ $init == bsd ]]; then
         sysrc sshd_rsa_enable=NO sshd_ecdsa_enable=NO >/dev/null
+        if grep -q sshd_mldsa44_ed25519_enable /etc/rc.d/sshd 2>/dev/null; then
+            sysrc sshd_mldsa44_ed25519_enable=NO >/dev/null
+            rm -f /etc/ssh/ssh_host_mldsa44_ed25519_key /etc/ssh/ssh_host_mldsa44_ed25519_key.pub
+        fi
     else
         mkdir -p /run/sshd
     fi

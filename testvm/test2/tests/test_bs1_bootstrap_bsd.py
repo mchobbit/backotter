@@ -65,12 +65,68 @@ class Refusals(unittest.TestCase):
     def test_usage(self):
         r = self.run_it("S", "zfs")
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("usage: freebsd-bootstrap.sh SERIAL LAYOUT MEDIA_DIR KEYS_DIR HOSTNAME", r.stderr)
+        self.assertIn("usage: freebsd-bootstrap.sh [--release R] SERIAL LAYOUT MEDIA_DIR KEYS_DIR HOSTNAME", r.stderr)
 
     def test_not_freebsd(self):
         r = self.run_it("S", "zfs", "/m", "/k", "a100")
         self.assertNotEqual(r.returncode, 0)
         self.assertRegex(r.stderr, r"this is \w+, not FreeBSD")
+
+    def test_release_152_taken(self):
+        # Past the release's REPAIRS, to the first check of this machine.
+        r = self.run_it("--release", "15.2", "S", "zfs", "/m", "/k", "a100")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertRegex(r.stderr, r"this is \w+, not FreeBSD")
+
+    def test_unknown_release_refused(self):
+        for rel in ("14.3", "15.3", "15", ""):
+            r = self.run_it("--release", rel, "S", "zfs", "/m", "/k", "a100")
+            self.assertNotEqual(r.returncode, 0, rel)
+            self.assertNotIn("not FreeBSD", r.stderr, rel)
+            if rel:
+                self.assertIn(f'--release is 15.1 or 15.2, not "{rel}"', r.stderr)
+
+    def test_release_without_the_rest(self):
+        r = self.run_it("--release", "15.2", "S", "zfs")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("usage: freebsd-bootstrap.sh [--release R]", r.stderr)
+
+
+class Releases(unittest.TestCase):
+    """--release (15.1, the default, or 15.2): the repairs each needs are
+    flags, none dropped; the media must be that release's; the setup part
+    turns 15.2's fourth host key type off by the new system's rc.d/sshd."""
+
+    text = (RW / "freebsd-bootstrap.sh").read_text()
+
+    def test_both_releases_keep_every_repair(self):
+        i = self.text.index("case $REL in\n")
+        table = self.text[i:self.text.index("esac\n", i)]
+        for rel in ("15.1", "15.2"):
+            row = re.search(rf"^{re.escape(rel)}\) (.*) ;;$", table, re.M).group(1)
+            self.assertEqual(row, "FIX_UMOUNT=1 FIX_BOOTPOOL=1 FIX_ESP_LATE=1", rel)
+
+    def test_media_checked_against_the_release(self):
+        self.assertIn('[ ! -s "$MEDIA/offline/FreeBSD-runtime-$REL.pkg" ]', self.text)
+        self.assertLess(self.text.index('FreeBSD-runtime-$REL.pkg'), self.text.index("rm -rf \"$W\"\n"))
+
+    def test_umount_failure_ignored_only_by_its_flag(self):
+        w = self.text[self.text.index("bsdinstall() {"):]
+        w = w[:w.index("\n}\n")]
+        umount = w[w.index('if [ "\\$1" = umount ]'):w.index("elif [ \"\\$1\" = config ]")]
+        self.assertIn('elif [ -n "$FIX_UMOUNT" ]; then', umount)
+        self.assertIn("return 1", umount)
+        self.assertIn('[ -n "$FIX_BOOTPOOL" ]', umount)
+        self.assertIn(">>$W/repairs", umount)
+
+    def test_repairs_reported(self):
+        run = self.text[self.text.index('if [ "${1:-}" = --run ]; then'):]
+        self.assertLess(run.index('"$W/repairs"'), run.index("echo BKO-FREEBSD-INSTALL-OK"))
+
+    def test_mldsa_host_key_off_where_rc_sshd_knows_it(self):
+        post = self.text[self.text.index("# Post-install: runs inside the new system, chrooted."):]
+        self.assertIn("if grep -q 'sshd_mldsa44_ed25519_enable' /etc/rc.d/sshd; then sysrc sshd_mldsa44_ed25519_enable=NO; fi", post)
+        self.assertLess(post.index("sshd_mldsa44_ed25519_enable=NO"), post.index("install -m 600 \\$k/ssh_host_ed25519_key"))
 
 
 class EntriesOn(unittest.TestCase):
@@ -230,7 +286,7 @@ class BootPoolLayout(unittest.TestCase):
         # without it.
         w = self.text[self.text.index("bsdinstall() {"):]
         w = w[:w.index("\n}\n")]
-        umount = w[w.index('if [ "\\$1" = umount ]'):w.index("elif")]
+        umount = w[w.index('if [ "\\$1" = umount ]'):w.index('elif [ "\\$1" = config ]')]
         self.assertIn('zfs unmount "\\$ds"', umount)
         self.assertNotIn("zpool export", umount)
         # 15.1's rc.d/zpool reads /etc/zfs/zpool.cache; the kernel imports
@@ -242,7 +298,7 @@ class BootPoolLayout(unittest.TestCase):
     def test_esp_mounted_late(self):
         # rc's mountcritlocal ran before rc.d/zfs mounted the boot pool, and
         # /boot/efi resolves through /boot -> bootpool/boot.
-        i = self.text.index('if [ "$LAYOUT" = zfs-bootpool-geli ]; then\n        # 15.1\'s zfsboot on UEFI')
+        i = self.text.index('if [ "$LAYOUT" = zfs-bootpool-geli ] && [ -n "$FIX_ESP_LATE" ]; then\n        # 15.1\'s zfsboot on UEFI')
         block = self.text[i:self.text.index("    fi\n", i)]
         awk = re.search(r"^awk -v OFS='\\t' '(.*)' /etc/fstab", block, re.M).group(1)
         fstab = ("# Device\tMountpoint\tFStype\tOptions\tDump\tPass#\n"

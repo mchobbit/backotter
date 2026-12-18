@@ -72,6 +72,60 @@ fn probe_1_the_leftover_is_noted() {
     );
 }
 
+/// The dump's warning for the leftover agrees with load (VM 2a, p1.1): it
+/// isn't made, not "made anew, empty" (r2stacks-3's wording, which a
+/// filesystem a restore does make keeps).
+#[test]
+fn probe_1_the_dump_warning_says_the_leftover_isnt_made() {
+    let warned = |v: &Value| -> Vec<String> {
+        v.get("warnings")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|w| w.starts_with("sdb holds ext4 \"OLDWHOLE\""))
+            .map(str::to_string)
+            .collect()
+    };
+    let v = stale_whole(true);
+    let w = warned(&v);
+    assert_eq!(
+        w,
+        [
+            "sdb holds ext4 \"OLDWHOLE\" that nothing had mounted: no backup of files has what is on it, and a restore doesn't make it (bko-holt load takes a signature on the whole disk for a leftover under its partition table when nothing mounts the whole disk, and makes its partitions); if it holds data, mount it and dump and back up again, or back it up another way"
+        ],
+        "{:?}",
+        v.get("warnings")
+    );
+    assert!(!w[0].contains("anew"), "{w:?}");
+    assert!(!whole_mkfs(&planned(&v)));
+    // An fstab line for the whole disk (noauto, so nothing mounted it):
+    // load makes it, and the dump says so, as before.
+    let fstab = format!(
+        "UUID={} /srv ext4 defaults 0 2\n/dev/sdb /old ext4 noauto 0 0\n",
+        uuid(0x33)
+    );
+    let t = machine(
+        "audit-mdp-stale-named",
+        &fstab,
+        "23 22 8:17 / /srv rw - ext4 /dev/sdb1 rw\n",
+    );
+    let mut img = mbr_disk(&ext4(0x33, "part"));
+    img[1024..2048].copy_from_slice(&ext4(0x22, "OLDWHOLE")[1024..2048]);
+    t.disk("sdb", "8:16", &img, 512)
+        .partition("sdb", "sdb1", "8:17", 1, START, SECTORS, &img);
+    let v = run(&t, true, FakeRunner::default());
+    let w = warned(&v);
+    assert!(
+        w.len() == 1
+            && w[0].contains(" (fstab's line for /old, noauto): ")
+            && w[0].contains("and a restore makes it anew, empty;"),
+        "{:?}",
+        v.get("warnings")
+    );
+    assert!(whole_mkfs(&planned(&v)));
+}
+
 /// What the dump says the whole disk is used for keeps its content made, as
 /// before; so does a disk whose table has no partitions (a FAT on the whole
 /// disk reads as one), and a GPT disk is never probed whole.

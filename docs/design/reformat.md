@@ -92,7 +92,11 @@ A subvolume that isn't mounted at all, nor below a mount, such as a
 Timeshift snapshot, has nowhere to go and its contents aren't in a backup of
 the mounted tree anyway.  `plan` lists each one: "reformat nvme0n1p2:
 subvolume @snapshots/42 isn't mounted, nor below a mount, so it isn't in the
-backup; it isn't recreated".
+backup; it isn't recreated".  Nor is one below a mount whose place there
+another mount covers (an ext4 at /home3 over `@rootfs/home3`): the backup
+holds that mount's files there, and `plan` names it: "subvolume
+@rootfs/home3 isn't mounted, and the mount at /home3 covers where it lies
+(/home3, below /), so it isn't in the backup; it isn't recreated".
 
 A snapshot below a mount (snapper's `@/.snapshots/N/snapshot` under a
 mounted `/.snapshots`, or any subvolume made as a snapshot of another) *is*

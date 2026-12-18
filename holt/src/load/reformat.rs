@@ -196,8 +196,13 @@ pub struct Change {
     pub label_was: Option<String>,
     /// Its other mount points, each now a directory of `mount`.
     pub folded: Vec<String>,
-    /// btrfs subvolumes that weren't mounted, nor inside a mounted one.
+    /// btrfs subvolumes that weren't mounted, nor inside a mounted one
+    /// where the backup holds them (`hidden`: those below a mount, but
+    /// covered there by another).
     pub unmounted: Vec<String>,
+    /// Of `unmounted`, those inside a mounted one whose place there another
+    /// mount covers (audit meta-1), for the plan's note.
+    pub hidden: Vec<shared::Hidden>,
     /// btrfs subvolumes inside a mounted one: plain directories now.
     pub nested: Vec<String>,
     /// btrfs snapshots the backup holds, each (subvolume, where in the
@@ -1141,6 +1146,12 @@ fn one_change(
     let others = shared::backup_mount_points(v);
     let (unmounted, nested, snapshots) =
         classify_subvolumes(&n.fs, &mounts, &others, &mounted_subs);
+    // Those the backup doesn't hold though they lie below a mount: another
+    // covers them there (the plan's note says which).
+    let hidden: Vec<shared::Hidden> = unmounted
+        .iter()
+        .filter_map(|u| shared::hidden(&mounts, &others, u))
+        .collect();
     let aliases = if n.from == "btrfs" {
         shared::aliases(&mounts, &others)
     } else {
@@ -1227,6 +1238,7 @@ fn one_change(
         label_was,
         folded,
         unmounted,
+        hidden,
         nested,
         snapshots,
         aliases,
@@ -1288,7 +1300,12 @@ fn change_notes(v: &Value, c: &Change, notes: &mut Notes) {
         ));
     }
     for u in &c.unmounted {
-        n.push(format!("reformat {}: subvolume {u} isn't mounted, nor below a mount, so it isn't in the backup; it isn't recreated", c.src));
+        match c.hidden.iter().find(|h| h.subvol == *u) {
+            // Below a mount, but another covers its place there (audit
+            // meta-1): the backup holds that one's files there.
+            Some(h) => n.push(format!("reformat {}: subvolume {u} isn't mounted, and the mount at {} covers where it lies ({}, below {}), so it isn't in the backup; it isn't recreated", c.src, h.by, h.path, h.at)),
+            None => n.push(format!("reformat {}: subvolume {u} isn't mounted, nor below a mount, so it isn't in the backup; it isn't recreated", c.src)),
+        }
     }
     for (sv, b) in &c.snapshots {
         n.push(format!("reformat {}: snapshot {sv} isn't recreated: {} has no btrfs snapshots, so the restore leaves out {b}", c.src, c.to));
@@ -1819,6 +1836,69 @@ mod tests {
                 .and_then(Value::as_array)
                 .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("/@home/efi/**")))
         );
+    }
+
+    /// Audit meta-1's plan note (VM 2a, al.1 rfx): a subvolume that lies
+    /// below a mount (@/srv/data at /srv/data, below /), where another
+    /// filesystem mounted at /srv covers it, isn't said to be "nor below a
+    /// mount": the note names the mount that covers it.  One that is below
+    /// no mount (@snapshots) keeps its wording.
+    #[test]
+    fn a_subvolume_another_mount_covers_is_said_so() {
+        let text = eos()
+            .compact()
+            .replace(
+                r#"{"id":256,"path":"<FS_TREE>/@"}"#,
+                r#"{"id":256,"path":"<FS_TREE>/@"},{"id":270,"path":"@/srv/data"}"#,
+            )
+            .replace(r#""file":"/efi""#, r#""file":"/srv""#);
+        assert!(
+            text.contains("@/srv/data") && text.contains(r#""file":"/srv""#),
+            "{text}"
+        );
+        let r = work_out(&crate::json::parse(&text).unwrap(), &re(&[("/", "ext4")]));
+        assert!(r.problems.is_empty(), "{:?}", r.problems);
+        let c = &r.changes[0];
+        assert_eq!(c.unmounted, ["@/srv/data", "@snapshots"]);
+        assert_eq!(
+            c.hidden,
+            [shared::Hidden {
+                subvol: "@/srv/data".into(),
+                at: "/".into(),
+                path: "/srv/data".into(),
+                by: "/srv".into(),
+            }]
+        );
+        let texts = r.notes.texts();
+        let note = |sv: &str| {
+            texts
+                .iter()
+                .filter(|n| n.contains(&format!("subvolume {sv} ")))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            note("@/srv/data"),
+            [
+                "reformat nvme0n1p2: subvolume @/srv/data isn't mounted, and the mount at /srv covers where it lies (/srv/data, below /), so it isn't in the backup; it isn't recreated"
+            ],
+            "{:?}",
+            r.notes
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|n| n.contains("@/srv/data") && n.contains("nor below a mount"))
+        );
+        assert_eq!(
+            note("@snapshots"),
+            [
+                "reformat nvme0n1p2: subvolume @snapshots isn't mounted, nor below a mount, so it isn't in the backup; it isn't recreated"
+            ]
+        );
+        // With nothing mounted at /srv, it is a directory of /'s, as before.
+        let r = work_out(&eos(), &re(&[("/", "ext4")]));
+        assert!(r.changes[0].hidden.is_empty(), "{:?}", r.changes[0]);
     }
 
     /// openSUSE's layout: the root is snapper's snapshot 1, seen again

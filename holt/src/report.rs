@@ -1993,8 +1993,12 @@ fn trigger_automounts(sys: &Sys, devs: &[Dev]) -> Vec<Mount> {
 /// `noauto` /boot left unmounted: audit r2stacks-3,
 /// docs/design/clonezilla-lessons.md CL1b): no backup of files has what is
 /// on it, and a restore makes it anew, empty (load says so too:
-/// load/unbacked.rs), or, of an md array's partition, doesn't make it
-/// (load's `md_partitions`).  The second of SECTIONS is the md arrays.
+/// load/unbacked.rs), or doesn't make it: an md array's partition (load's
+/// `md_partitions`), and a whole disk's filesystem under an MBR table with
+/// partitions, which load takes for a leftover under that table when no
+/// fstab line, mount or backup source names the whole disk (probe-1:
+/// load's `leftover_under_table`).  The first of SECTIONS is the disks,
+/// the second the md arrays.
 /// Not a device something sits on (an md member, a PV,
 /// a LUKS container: what is inside it is the one to say), a raw partition
 /// (backed up as its image), an LV (load's own note: rawvol.rs
@@ -2013,6 +2017,10 @@ fn warn_unmounted(
     let mut all: Vec<&Value> = Vec::new();
     // The partitions of an md array (the second section): load makes none.
     let mut in_md: Vec<&Value> = Vec::new();
+    // The whole disks (the first section) with partitions under an MBR
+    // table: load takes a filesystem on one for a leftover under that
+    // table, unless something names the whole disk (probe-1).
+    let mut under_mbr: Vec<&Value> = Vec::new();
     for (i, sec) in sections.iter().enumerate() {
         for x in *sec {
             all.push(x);
@@ -2023,6 +2031,15 @@ fn warn_unmounted(
                 .flatten();
             if i == 1 {
                 in_md.extend(parts.clone());
+            }
+            if i == 0
+                && parts.clone().next().is_some()
+                && matches!(
+                    st(x, &["partition_table", "type"]).as_deref(),
+                    Some("dos" | "mbr")
+                )
+            {
+                under_mbr.push(x);
             }
             all.extend(parts);
         }
@@ -2093,6 +2110,9 @@ fn warn_unmounted(
         };
         let anew = if in_md.iter().any(|p| std::ptr::eq(*p, x)) {
             "a restore doesn't make it (bko-holt load makes no partitions inside an md array)"
+        } else if line.is_none() && under_mbr.iter().any(|d| std::ptr::eq(*d, x)) {
+            // Mounted, a backup source or held, it was passed over above.
+            "a restore doesn't make it (bko-holt load takes a signature on the whole disk for a leftover under its partition table when nothing mounts the whole disk, and makes its partitions)"
         } else {
             "a restore makes it anew, empty"
         };

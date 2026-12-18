@@ -3470,9 +3470,9 @@ fn whole_disk_fs_loop_zram() {
     let w = arr(&v, &["warnings"]);
     assert!(
         w.len() == 1
-            && w[0]
-                .as_str()
-                .is_some_and(|w| w.starts_with("sdc holds xfs \"bulk\" that nothing had mounted")),
+            && w[0].as_str().is_some_and(|w| w
+                .starts_with("sdc holds xfs \"bulk\" that nothing had mounted")
+                && w.contains("and a restore makes it anew, empty;")),
         "{w:?}"
     );
     let sw = arr(&v, &["storage", "swaps"]);

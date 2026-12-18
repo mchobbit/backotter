@@ -303,11 +303,18 @@ fn rest_of<'a>(p: &'a str, outer: &str) -> &'a str {
 /// this filesystem's (`mounts`) or another mount point the backup read
 /// (`others`, `backup_mount_points`), whose files the backup holds there.
 fn covered(mounts: &[Mount], others: &[String], at: &str, path: &str) -> bool {
+    cover(mounts, others, at, path).is_some()
+}
+
+/// The mount point that covers `path` (`covered`): the deepest, the one
+/// whose files the backup holds there.
+fn cover<'a>(mounts: &'a [Mount], others: &'a [String], at: &str, path: &str) -> Option<&'a str> {
     mounts
         .iter()
         .map(|m| m.target.as_str())
         .chain(others.iter().map(String::as_str))
-        .any(|t| t != at && under_dir(t, at) && (path == t || under_dir(path, t)))
+        .filter(|t| *t != at && under_dir(t, at) && (path == *t || under_dir(path, t)))
+        .max_by_key(|t| t.len())
 }
 
 /// The directory `p` is `dir` or below it.
@@ -319,12 +326,45 @@ fn under_dir(p: &str, dir: &str) -> bool {
 /// of its deepest mounted ancestor, unless a mount covers it (`others`:
 /// `covered`).
 pub fn backup_path(mounts: &[Mount], others: &[String], path: &str) -> Option<String> {
+    let (at, b) = place(mounts, path)?;
+    (!covered(mounts, others, at, &b)).then_some(b)
+}
+
+/// The unmounted subvolume `path`, below the mount of its deepest mounted
+/// ancestor: (that mount's target, where it lies there).
+fn place<'a>(mounts: &'a [Mount], path: &str) -> Option<(&'a str, String)> {
     let m = mounts
         .iter()
         .filter(|m| m.subvol != path && under(path, &m.subvol))
         .max_by_key(|m| (m.subvol.len(), std::cmp::Reverse(m.target.clone())))?;
-    let b = join(&m.target, rest_of(path, &m.subvol));
-    (!covered(mounts, others, &m.target, &b)).then_some(b)
+    Some((m.target.as_str(), join(&m.target, rest_of(path, &m.subvol))))
+}
+
+/// An unmounted subvolume that lies below a mount of its filesystem, but
+/// whose place there another mount covers: the backup holds that mount's
+/// files there, not the subvolume's (audit meta-1; `backup_path` is None).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hidden {
+    pub subvol: String,
+    /// The mount point it lies below.
+    pub at: String,
+    /// Where it lies.
+    pub path: String,
+    /// The mount point that covers it there.
+    pub by: String,
+}
+
+/// `Hidden` for the unmounted subvolume `path`: None where no mount of
+/// its filesystem is above it, or none covers it (`backup_path` has it).
+pub fn hidden(mounts: &[Mount], others: &[String], path: &str) -> Option<Hidden> {
+    let (at, b) = place(mounts, path)?;
+    let by = cover(mounts, others, at, &b)?.to_string();
+    Some(Hidden {
+        subvol: path.to_string(),
+        at: at.to_string(),
+        path: b,
+        by,
+    })
 }
 
 /// Where a mounted subvolume shows up again, nested in another one mounted

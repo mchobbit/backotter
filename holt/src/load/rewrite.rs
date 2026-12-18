@@ -2051,6 +2051,7 @@ mod tests {
             label_was: None,
             folded: vec!["/home".into(), "/var/cache".into(), "/var/log".into()],
             unmounted: vec![],
+            hidden: vec![],
             nested: vec![],
             snapshots: vec![],
             aliases: vec![],

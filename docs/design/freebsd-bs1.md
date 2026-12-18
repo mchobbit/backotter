@@ -1235,7 +1235,17 @@ non-zero runs) as before.  Every family that images an ESP (FreeBSD,
 illumos, NetBSD/OpenBSD, Haiku, offline) gets it.  bsd_esp_images reads
 holt's answer (and says fat or raw); bsd_esp_images_same compares the
 merged bytes, and a backup's whole-partition image against the restored
-ESP's FAT image by the bytes the latter holds.
+ESP's FAT image by the bytes the latter holds.  Rehearsed 2026-12-18 on
+Chopin (eeb6eb56, bko-holt cross-built for FreeBSD): `bs1-qemu-bsd.py
+--layouts ghostbsd-zfs --stock-esp --rounds 1` with DIRTY_ESP=1 (the
+NVMe's 260 MiB ESP area 0xa5 before the install) PASS, 55 checks: the
+preflight kept nda0p1 as "1293824 bytes in 16 runs: its FAT16's metadata
+and 85 allocated clusters" (16634 clusters of 16 KiB), verify's "each ESP
+kept as an image came back byte for byte" ok, the manifests' unexpected
+paths 0; the restored ESP has no 0xa5 sector left, both its files read
+back, and its image's CRC-32 is the backup's.  A bsdinstall FAT32 ESP
+(freebsd15-geli's, 260 MiB, 512-byte clusters) passes
+`real_esps_round_trip` (1.3 MB stored; dirtied, the same image).
 
 ## FreeBSD 15.2
 

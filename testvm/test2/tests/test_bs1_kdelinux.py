@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 if os.geteuid() == 0:
@@ -137,11 +138,22 @@ class TestPreflight(Tmp):
     def test_main_prints_warnings_on_stderr(self):
         d = corpus()
         d["boot"]["sysupdate"]["kdelinux"]["refusals"] = ["no"]
-        r = subprocess.run([sys.executable, "-I", str(BS1 / "bs1-sysupdate"), "preflight", self.layout(d)],
-                           capture_output=True, text=True, env={**self.env, "PATH": str(self.bin) + ":/usr/bin:/bin"})
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.splitlines()[0], "bko-holt dump refuses: no")
-        self.assertNotIn("WARNING", r.stdout)
+        if os.path.isdir("/proc"):
+            r = subprocess.run([sys.executable, "-I", str(BS1 / "bs1-sysupdate"), "preflight", self.layout(d)],
+                               capture_output=True, text=True, env={**self.env, "PATH": str(self.bin) + ":/usr/bin:/bin"})
+            rc, so, se = r.returncode, r.stdout, r.stderr
+        else:
+            # No /proc (macOS): the same main in-process, with no sysupdate
+            # workers to find; workers() itself is Linux's.
+            so, se = io.StringIO(), io.StringIO()
+            with unittest.mock.patch.object(S, "workers", lambda proc="/proc": []), \
+                    unittest.mock.patch.dict(os.environ, {"PATH": str(self.bin) + ":/usr/bin:/bin"}), \
+                    contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
+                rc = S.main(["preflight", self.layout(d)])
+            so, se = so.getvalue(), se.getvalue()
+        self.assertEqual(rc, 1, so + se)
+        self.assertEqual(so.splitlines()[0], "bko-holt dump refuses: no")
+        self.assertNotIn("WARNING", so)
 
 
 LIVE = {"os": {"IMAGE_ID": "kde-linux", "IMAGE_VERSION": V2}, "cmdline": "rw rootflags=subvol=@system quiet",

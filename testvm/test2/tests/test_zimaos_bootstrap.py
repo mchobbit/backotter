@@ -877,6 +877,7 @@ class G3(unittest.TestCase):
         self.assertEqual(v.returncode, 0, v.stderr)
         return [l for l in v.stdout.splitlines() if l.startswith("FAIL")], v.stdout
 
+    @unittest.skipUnless(os.path.exists("/proc/self/mountinfo"), "G3_MOUNTS reads Linux's /proc (none here)")
     def test_mounts_seen(self):
         # G3_MOUNTS against this machine's own mount table: / as if it were the stick's.
         dev = next((l.split()[2] for l in open("/proc/self/mountinfo") if l.split()[4] == "/"), None)

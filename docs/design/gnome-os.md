@@ -1808,6 +1808,59 @@ key and write the same links and keys into its `etc/` and `root/`.
 - `redact.rs` lists, `classes.json`, the holttest1d README row and
   check-manifests.py's count: one session at a time.
 
+### GN11 BackShot1 on x13 (2026-12-18): the real-hardware run
+
+x13 (ThinkPad X13, Micron NVMe `214532A60C34`, Lenovo UEFI 2.70, Secure Boot
+off, TPM2 present). Backup run `org.gnome.os-51-20261218-170345`. Installed
+two ways: the live ISO's installer daemon (D-Bus `org.gnome.Installer1.Install`
+with the bare device name `nvme0n1`; it needs an active local session, ssh is
+refused by polkit; the live desktop must not have mounted the ESP, else its own
+mount fails) and, after that install's password and recovery key were lost, the
+rescue stick's raw pre-install (`systemd-repart --image=ISO --definitions=
+testvm/gnomeos/repart.raw.d --empty=force`, needs the package `systemd-repart`
+on the Ubuntu 26.10 stick).
+
+Result: preflight OK, phase 1 OK (58 s), plan PASS, phase 2 PASS, verify PASS
+(14,941 files, nothing unexpected; the four raw `/usr` partitions by SHA-256;
+btrfs subvolumes; the UKIs' bytes), `check-boot` of the default slot PASS,
+`check-boot` of the older slot: every slot check ok, one FAIL (below).
+
+What the VMs could not answer:
+- **Unattended unlock after restore on real hardware: yes.** After phase 2 the
+  restored root opened by its TPM2 token ("Automatically discovered security
+  TPM2 token unlocks volume"), nobody typing. `backshot1 unlock` still prints
+  `UNLOCK=attended ... root typed` for it: that classifier doesn't know a
+  sysupdate image's TPM2 token (a driver reporting gap, not what happened).
+- **PCR 5 is not in the policy on x13's firmware.** `systemd-pcrlock
+  make-policy` drops PCRs 0, 1, 2, 4, 5, 7, 11, 14 and 15 ("event log contains
+  unrecognized measurements": the Lenovo config variable, the GPT measurement,
+  MokList ...) and keeps PCR 3 only; the installer's own run showed the same.
+  The token is still `tpm2_pcrlock: true` and unlocks across reboots, a
+  restore and two slots.
+- **The shim fallback makes the `org.gnome.os` boot entry on first boot**
+  (Boot0004 appeared after the first boot from the fallback path), as the
+  design guessed; the restore makes its own with `efibootmgr`.
+- **The PID 1 stall did not recur** in five boots (userspace 11 s).
+- **The older slot boots (51.1, usrhash 0c46e2ae...), but its systemd 262
+  fails four TPM units after 51.2-2 has booted on the same TPM:**
+  `systemd-pcrlogin@0`, `systemd-pcrlogin@60578`, `systemd-pcrproduct`,
+  `systemd-tpm2-setup-early` ("Esys_NV_DefineSpace ... 0x14c", the NvPCR NV
+  index already defined). 51.2-2 (systemd 262.2) boots clean before and after
+  the restore. Not caused by the restore (it touches no TPM state), but not
+  proved either: no 51.1 boot after 51.2-2 exists from before the backup.
+  `bs1-verify --boot` counts it as a FAIL; whether to allow these units for
+  the older slot is the user's call.
+- A first-boot auto-update (CDN) that is cut short leaves a `pending` slot B
+  that bko-holt's dump refuses ("an update is under way"); `systemd-sysupdate
+  vacuum`, then `systemd-sysupdate update 51.2-2`, finished it (one download
+  hit "Timeout was reached" and was repeated).
+
+Recovery key: replaced the installer's literal first-boot password with a real
+key (systemd-cryptenroll --recovery-key --wipe-slot=password), the TPM2 slot
+re-enrolled with pcrlock; the key is the drive's `keys/disk-passphrase`
+(the old file kept as `disk-passphrase.x13-before-gnomeos`) and a copy on Bigfoot
+(`~/.ssh/backshot1/x13-gnomeos-recovery-key`, 0600).
+
 ## Finishing plan (2026-12-01)
 
 Where it stands:

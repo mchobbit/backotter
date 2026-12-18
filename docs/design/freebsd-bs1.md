@@ -1120,6 +1120,28 @@ deleted FreeBSD's Boot0003 in real NVRAM and the new "GhostBSD" took the
 number), adopt, stage (the drive's tool root current: one ABI), preflight,
 phase1, round 1's restore; its verify failed on the churn below. What held:
 
+**F13 PASS 2026-12-18 (GhostBSD 26.2 `zfs` on the A100, hands-free).**
+With the user's yes to R1's default (the ESP's fstab line, a named
+deviation; `/dev/nda0p1 /boot/efi msdosfs` in the restored fstab). The
+ISO (sha256 477ff4c7...cff9) came from Chopin's cache to the tools dir and
+by `stage` to the lane drive (`ghostbsd/media/`). From F11's restored
+family-F FreeBSD: to-stick (no prompt), `list`, `ghostbsd-bootstrap.sh
+S7XMNF0Y787118 zfs ... a100`: BKO-GHOSTBSD-INSTALL-OK in **6 min** over
+USB 2 (nda0p1 260M ESP, p2 460G zfs, p3 16G swap), F11's Boot0005 deleted
+and "GhostBSD" made Boot0005 with BootNext; the lane drive stayed mounted
+on the stick (the umount shim held). `reboot`, `wait-host`: GhostBSD
+booted by itself, **no i915 hang** (drm kept, no `--no-drm`). adopt
+(ipfw "workstation": 22/tcp in; mDNS blocked, so BS1_HOST), stage (tool
+root current), preflight `UNLOCK=none`, phase 1
+ghostbsd-26.2-20261218-023612 OK, `cycle ... 1`: **PASS in 12 min**,
+279,603 files compared, 0 unexpected (missing 4, added 8, changed 60),
+BootCurrent 0005, 50 firmware entries, one BE (`default`), zroot ONLINE.
+BootOrder: as at the cycle's start; against the copy before to-stick the
+firmware had moved its own VenHw entry Boot000A (Kubuntu) to the end, as
+it moved Boot0020 during F11, not BackShot1's doing. SSH to GhostBSD waits
+~10 s before the banner, so a ConnectTimeout of 5 s fails (the driver's
+own timeouts are fine). Logs: `~/backotter-work/freebsd-bs1/a100-f13-20261218/`.
+
 - The install, 106 s in QEMU (the ISO in the host's page cache: its
   SHA-256 14 s, the live root's `zfs recv` 8 s, pc-sysinstall 75 s): the
   live root 2.94G (7.17G logical), zfs 2.4.2 on both sides, a 32768 MB

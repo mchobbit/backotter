@@ -255,14 +255,16 @@ class E2Judges(unittest.TestCase):
             f.write("bko-holt 0.2.6\n")   # an old one's text line
         self.assertEqual(self.run_cmd(["api", self.p("a"), self.p("bad")])[0], 1)
 
-    def results(self, name, logs):
+    def results(self, name, logs, cut=()):
+        """D/tests.tsv and D/NAME.log; each log that has tests ends in libtest's result line,
+        but the binaries named in CUT (a run cut short)."""
         d = self.p(name)
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "tests.tsv"), "w") as f:
             for b, (rc, text) in logs.items():
                 f.write(f"{b}\t{rc}\t3\n")
                 with open(os.path.join(d, b + ".log"), "w") as g:
-                    g.write(text)
+                    g.write(text + ("\ntest result: ok. 1 passed; 0 failed\n" if text and b not in cut else ""))
         return d
 
     def test_tests_cross_against_native(self):
@@ -296,6 +298,19 @@ class E2Judges(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(out.splitlines()[-1], "E2 step 2 openbsd: FAIL (no test results: native; "
                          "native build failed (exit 255, ssh lost the guest): /o/native-build.log)")
+        # A native run cut short (the e2fix rerun: lib-bko_holt exit 255 after 1157 of 1873
+        # tests) is no PASS, though every test it got through matches.
+        nc = self.results("nc", {"lib-bko_holt": (255, "test a ... ok\n"), "test-cli": (0, "test d ... ok\n")},
+                          cut=("lib-bko_holt",))
+        rc, out = self.run_cmd(["tests", nc, x, "openbsd"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF lib-bko_holt: the native (exit 255) run didn't finish; native 1 results, cross 3", out)
+        self.assertTrue(out.splitlines()[-1].startswith("E2 step 2 openbsd: FAIL (1: lib-bko_holt)"), out)
+        xc = self.results("xc", {"lib-bko_holt": (124, "test a ... ok\ntest b ... FAILED\n"),
+                                 "test-cli": (0, "test d ... ok\n")}, cut=("lib-bko_holt",))
+        rc, out = self.run_cmd(["tests", n, xc, "openbsd"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("the cross-built (exit 124) run didn't finish", out)
 
     def test_artifacts(self):
         lines = [{"reason": "compiler-artifact", "target": {"kind": ["lib"], "name": "bko_holt"},

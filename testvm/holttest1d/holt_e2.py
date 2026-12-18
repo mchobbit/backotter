@@ -355,17 +355,19 @@ def cmd_api(va, vb, plat=""):
 
 
 TEST_LINE = re.compile(r"^test (\S+) \.\.\. (ok|FAILED|ignored)\b")
+RESULT_LINE = re.compile(r"^test result: (ok|FAILED)\.")   # libtest's last line: the run finished
 
 
 def test_results(d):
-    """{binary: {test: ok|FAILED|ignored}} and {binary: rc} from D/tests.tsv (NAME RC SECS) and
-    D/NAME.log (libtest's output)."""
-    res, rcs = {}, {}
+    """{binary: {test: ok|FAILED|ignored}}, {binary: rc} and the set of binaries whose run
+    finished (libtest's "test result:" line) from D/tests.tsv (NAME RC SECS) and D/NAME.log
+    (libtest's output)."""
+    res, rcs, done = {}, {}, set()
     try:
         with open(os.path.join(d, "tests.tsv")) as f:
             rows = [line.rstrip("\n").split("\t") for line in f if line.strip()]
     except OSError:
-        return None, None
+        return None, None, None
     for r in rows:
         rcs[r[0]] = r[1] if len(r) > 1 else "?"
         t = {}
@@ -375,19 +377,22 @@ def test_results(d):
                     m = TEST_LINE.match(line)
                     if m:
                         t[m.group(1)] = m.group(2)
+                    elif RESULT_LINE.match(line):
+                        done.add(r[0])
         except OSError:
             pass
         res[r[0]] = t
-    return res, rcs
+    return res, rcs, done
 
 
 def cmd_tests(native, cross, plat=""):
     """Step 2: holt's tests, cross-built, against the same tests built natively in the same guest
     (holt's tests assume Linux in places, so some fail on these systems whatever builds them): every
-    test that passes natively must pass cross-built, every binary must run, and every test the
-    native build has the cross build has."""
-    n, nrc = test_results(native)
-    x, xrc = test_results(cross)
+    test that passes natively must pass cross-built, every binary must run to its end on both
+    sides (a run cut short, the guest lost under it, holds only some of its tests), and every
+    test the native build has the cross build has."""
+    n, nrc, ndone = test_results(native)
+    x, xrc, xdone = test_results(cross)
     if not x or not n:
         side, d = ("native", native) if not n else ("cross", cross)
         try:   # (holt-e2.sh's DIR/failed: why that side has none, a native build's exit)
@@ -410,6 +415,12 @@ def cmd_tests(native, cross, plat=""):
         if not xt and xrc.get(b) != "0":
             bad.append(b)
             print(f"DIFF {b}: the cross-built binary ran no test (exit {xrc.get(b)})")
+            continue
+        cut = [f"{w} (exit {rc.get(b)})" for w, done, rc in (("native", ndone, nrc), ("cross-built", xdone, xrc))
+               if b not in done]
+        if cut:   # (exit 255: ssh's own, the guest lost; 124: T ran out)
+            bad.append(b)
+            print(f"DIFF {b}: the {' and '.join(cut)} run didn't finish; native {len(nt)} results, cross {len(xt)}")
             continue
         worse = sorted(t for t, v in nt.items() if v == "ok" and xt.get(t) != "ok")
         nf = sorted(t for t, v in nt.items() if v == "FAILED")

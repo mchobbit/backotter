@@ -123,7 +123,7 @@ class Ref:
             cdir = f"{self.h}/t2host/holt-bin/{code}"
             e2 = os.path.join(os.path.dirname(src), "testvm/holttest1d/holt-e2.sh")
             out = f"{self.h}/e2/{p}"
-            r = ssh(h, f"rm -rf {out}; mkdir -p {self.h}/e2; env HOLT_SRC={src} HOLT_RESERVE=3 {e2} --reserved "
+            r = ssh(h, f"rm -rf {out}; mkdir -p {self.h}/e2; env HOLT_SRC={src} {e2} --reserved "
                        f"{self.name} {p} {cdir}/{p}/bko-holt {cdir}/cross/{p}/bko-holt {out} >{self.h}/e2/{p}.log 2>&1;"
                        f" echo exit $?; cat {out}/e2.txt", timeout=4 * 3600)
             lines = r.stdout.strip().splitlines()

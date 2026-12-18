@@ -65,12 +65,23 @@ vm-store share GUEST... | --all [--dry-run] [--verify] [--blocks] [--json]
 vm-store compress GUEST... | --all [--stateless] [--dry-run] [--json]
                                      # the disks as zstd forms (spec 3.0b): objects in place, Chopin's
                                      # vms/ re-encoded onto them; on a cache, the mirror's forms
+
+# rebuild inputs (kind inputs, below)
+vm-store publish --from DIR --inputs [in.NAME] [--include GLOB]... [--exclude GLOB]...   # Chopin
+vm-store link --inputs in.NAME[@VID]... [--adopt] [--hold TOKEN [--pid PID] [--hours N]]  # a cache or Chopin
+vm-store hold in.NAME[@VID] TOKEN [--pid PID] [--hours N]
+vm-store release TOKEN [in.NAME]
+vm-store export in.NAME[@VID] DIR    # a real folder of the entry's files again
+vm-store status --inputs [--json]    # entries here; real dirs and *-wt media (Chopin: every cache host's too)
+vm-store verify --deep               # also hash the live inputs copies
+vm-store verify --where bigfoot --sha in.NAME...   # Chopin: hash those objects on Bigfoot
 ```
 
 Exit status: 0 ok, 1 failure, 2 usage, 3 busy (try later; compress: also
 unpushed objects), 4 no room, 5 share found a disk that differs from its
 object, or compress a form whose content isn't its source's (it stops there,
-nothing of it replaced).
+nothing of it replaced), 6 no such inputs entry (`in.NAME` has no latest
+where a source answered: rebuild-one's cue to fall back to `vms/G`).
 
 ## Compressed disks (zstd forms)
 
@@ -270,6 +281,99 @@ refuses it (named, or a link `--all` meets), `relink-caches` leaves it out
 shows no row for it.  Publish it with `--no-relink` too while any host's
 synced vm-store predates disk sets: an older relink would link it.
 
+## Rebuild inputs: installer ISOs and other build media (kind `inputs`)
+
+The contract is `docs/design/iso-store.md` (D1-D7 approved 2026-12-18).
+Each `/bkoscratch/rebuild-inputs/NAME` folder is an entry `in.NAME` whose
+manifest says `"kind": "inputs"`, has no disks, and lists every file as
+`{rel: {object, mode, size}}` (`rel` may hold slashes) plus the `filter`
+(`--include`/`--exclude`) it was published with.  Objects are
+`sha256-HEX.file` (0400); identical bytes are one object.  The version is
+`i` + 16 hex of the sorted `rel<tab>sha<tab>mode` lines, so publishing the
+same folder again changes nothing, and `latest` always moves to a new one.
+
+- **Which files** (spec 1.4): every regular file, no SKIP_GLOBS, no size
+  cap.  Skipped and said: dotfiles and dot dirs, `*.part`, `*.part.*`,
+  `*.joined`, `.partial`, `*.pid`, `*.log`, a file `X` with `X.part` beside
+  it, the derived ISOs `*-auto-part-*.iso*` and `*-bko-*.iso*`, dirs at the
+  folder's top named `x`, `peek`, `extract`, `inspect`, `try[0-9]*` (deeper
+  ones are kept: Slackware's `slackware64/x`), and a top `.vm-store.json`
+  even with `--include`.  Refused (nothing
+  taken): a running `fetch.pid`, any `*.part.N`, a symlink, a `*.recovery`
+  file.  `--include GLOB` takes what a skip rule drops; `--exclude GLOB`
+  leaves a file or dir out (matched on the relative path and the name).
+- **publish** runs on Chopin under a lock of the entry's own
+  (`guests/in.NAME/.publish.lock`), not vm-update's fleet lock.  Files are
+  reflinked into `.incoming` where the file system can (such a file needs no
+  room), else copied (its size counts against the floor).
+- **The live dir** `live/in.NAME/VID/in.NAME/` holds a reflink copy of each
+  object under its own name and mode (never a symlink: builders realpath
+  their inputs and `cp` them).  If the file system refuses the clone, it
+  stops; `VM_STORE_INPUTS_COPY=full` makes full copies (their size checked
+  first).  The leaf and its subdirs are 0555, so a builder can't add files
+  there; the files stay writable, so a write changes only that copy.
+  `.vm-store.json` records each copy's size and mtime: `link --inputs` and
+  `ensure` rebuild a changed copy from the objects unless a live hold names
+  that version; `verify` reports it, and `verify --deep` hashes the copies.
+- **link --inputs** (a cache or Chopin) points `VM_STORE_INPUTS_DIR/NAME` at
+  the live dir by one rename, fetching first.  A real folder there is
+  unpublished inputs: refused, or with `--adopt` taken when every file the
+  rules take equals an entry file (size and sha256) and none is missing;
+  its files then become the objects (nothing fetched) and the folder moves
+  to `VM_STORE_INPUTS_ATTIC/NAME` (it must be on the same mount: a bind
+  mount, as cinqcent's rebuild-inputs, refuses the rename even on one file
+  system, so `--adopt` tries one with an empty dir first and refuses before
+  it takes anything).  The link
+  is never moved to a newer version while a live hold names the linked one.
+  gc and prune remove the link with the version, so the link exists exactly
+  while the entry is here.  `link` (no `--inputs`) refuses an inputs entry,
+  `relink-caches` and publish's relink leave it out, `status --farm` has no
+  row for it.
+- **Holds**: `holds/in.NAME/TOKEN` with host, pid and the pid's start time.
+  A hold with a pid lives while that pid runs on its host (start time
+  checked against pid reuse where `/proc` has it); its expiry (72 h, or
+  `--hours`) counts only where that can't be checked.  A hold without a pid
+  lives `--hours` (12 h).  gc and retention keep a held version whole and
+  drop dead holds.  A QEMU reading a live copy (its lock on that copy's
+  inode, which is not the object's) keeps that version too.  `link --inputs --hold T --pid P` takes one in the same
+  step; `release T` drops T's holds.
+- **Stamps**: `ensure` and `link` stamp an inputs version's objects in
+  `used/`, on Chopin too (guests keep today's stamping).
+- **Caches**: inputs have no retention there (no keep=1: a pinned link
+  caches no latest); they count against the cap and go least recently used
+  only when gc needs the room, an evicted object's live dir and link with it
+  at once (a reflinked copy holds its blocks until then).  With
+  `VM_STORE_INPUTS_COPY=full` the live copies count against the cap too.
+- **Chopin's retention for inputs**: with `VM_STORE_INPUTS_PRUNE=0`
+  (store.json's `inputs_prune`, the default) nothing of an inputs entry is
+  pruned.  With 1, a version stays while it is held, on
+  `testvm/store/inputs-keep-hot` (names or globs), stamped within
+  `VM_STORE_INPUTS_HOT` (7 days), or not whole on Bigfoot; `latest` is not
+  kept as such.  Past `inputs_cap` (store.json, default 120G) the coldest
+  hot ones go too, never a held or keep-hot one.  Guests are unchanged.
+- **Fetch-back** (Chopin only, inputs only): `ensure` or `link --inputs` of
+  a pruned version fetches its objects from Bigfoot (the pool gate,
+  `xfer.lock`, the bwlimit and rsync timeout, no `--compress`, not
+  window-gated), after pruning other inputs down to `inputs_cap` less the
+  fetch and checking the floor (exit 4 when held and keep-hot ones leave no
+  room).  Bigfoot's pool not readable, or ssh to it failing: `in.NAME is
+  only on Bigfoot and Bigfoot's pool is not readable`.  `VID.pruned` goes once every object is
+  back and sha-checked.  A guest object missing on Chopin is still damage.
+- **verify --where bigfoot --sha in.NAME[@VID]...** hashes those objects on
+  Bigfoot (niced, ionice idle, under `xfer.lock`), not over the LAN.
+- **status --inputs** lists the entries here (versions, resident, held,
+  last use, keep-hot), and per host (on Chopin each cache host too) the
+  inputs dir's links, dangling or foreign links, real dirs (unpublished
+  inputs), and install media in `VM_STORE_INPUTS_WT` dirs.
+- **export in.NAME DIR** makes a real folder of the entry again (reflink
+  copies where it can, with the modes), for a rollback.
+
+A `*-bootstrap-qemu.sh` rehearsal on some host reads its ISO from a path
+given by hand: run `vm-store link --inputs in.NAME` on that host first (the
+scripts' headers don't say so: they are GuestTest2 harness files).
+`make-bootstrap.sh`'s "on both hosts" note is left as it is for the same
+reason.
+
 ## The guest folder
 
 `ensure` prints `ROOT/live/GUEST/VID/GUEST/`: the disks as relative links to
@@ -419,6 +523,14 @@ per-job pins (`VM_STORE_PIN`, `vm_store_dir`) are not built.
 | `VM_STORE_CACHE_HOSTS` | unset: hosts.json's enabled amd64 hosts with the `cache` role; else `name=ssh` tokens (`cage=m@cage.local copland=m@copland.local`; empty: none); never Bigfoot |
 | `VM_STORE_RELINK_TIMEOUT` | `7200` (seconds; one cache host's whole relink, fetches included) |
 | `VM_STORE_CAP`, `VM_STORE_FLOOR` | the root's `store.json` |
+| `VM_STORE_INPUTS_DIR` | `/bkoscratch/rebuild-inputs` (where `link --inputs` puts its links) |
+| `VM_STORE_INPUTS_ATTIC` | `/bkoscratch/iso-attic` (where `link --inputs --adopt` moves a real folder; the inputs dir's mount) |
+| `VM_STORE_INPUTS_COPY` | `reflink` (live copies are clones or nothing); `full` copies them (their size checked first) |
+| `VM_STORE_INPUTS_PRUNE` | store.json's `inputs_prune`, else `0`: Chopin prunes no inputs; `1` turns its inputs retention on |
+| `VM_STORE_INPUTS_CAP` | store.json's `inputs_cap`, else `120G` on the mirror: resident inputs past it go coldest first |
+| `VM_STORE_INPUTS_HOT` | store.json's `inputs_hot`, else `7d`: on the mirror a stamp keeps an inputs version this long |
+| `VM_STORE_INPUTS_KEEP_HOT` | `testvm/store/inputs-keep-hot` (entries the mirror never prunes) |
+| `VM_STORE_INPUTS_WT` | `/bkoscratch/*-wt` (OS sessions' dirs `status --inputs` lists media in) |
 | `BKO_WORK` | `~/backotter-work` (`vms/` is under it: link's links, gc's rule f) |
 
 ## Tests

@@ -448,8 +448,9 @@ inputs-ensure --release T [--host H]
 3. `--release T` drops T's holds on H (and Chopin, if any remain). The
    links stay until gc evicts the entry.
 
-Exit codes follow vm-store's (§2.3 of image-store.md), plus one: "no such
-entry" (exit 4), which rebuild-one.sh uses for its vms/G fallback. Pool
+Exit codes (as built in I1): 0 ok, 1 failed, 2 usage, 3 busy, 4 "no such
+entry" (vm-store's 6), which rebuild-one.sh uses for its vms/G fallback,
+and 5 no room (vm-store's 4). Pool
 not ONLINE (or ssh failing) and the entry cold gives `Unhealthy`, with the
 message "in.NAME is only on Bigfoot and Bigfoot's pool is not readable".
 The USB-reset gate (Q3) does not block reads (§0 fact 7).

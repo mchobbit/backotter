@@ -35,7 +35,8 @@
 #   backshot1 list                the backups on the drive, and how each last restored
 #   backshot1 to-stick [--no-drive]
 #                                 reboot the machine into the rescue stick, once,
-#                                 then wait for it and find-rescue; --no-drive:
+#                                 then wait for it and find-rescue (BS1_WAIT_STICK
+#                                 seconds, 420; attended 1800); --no-drive:
 #                                 the drive is unplugged, so the scripts go over
 #                                 SSH (Linux, UEFI).  g3: the stick's switch too
 #                                 (README.md, "g3's switch")
@@ -50,10 +51,14 @@
 #                                 (--reformat: that filesystem comes back as TYPE;
 #                                 --load-wipes: bko-holt load's own wipe, not
 #                                 bs1-restore's)
-#   backshot1 reboot              on the stick: boot the restored system (g3: the
-#                                 stick's switch first, or no reboot)
+#   backshot1 reboot [--stick]    on the stick: boot the restored system (g3: the
+#                                 stick's switch first, or no reboot).  Which
+#                                 system is up is told by what answers, not by
+#                                 its address: the installed system is restarted
+#                                 as restart does; neither, nothing.  --stick:
+#                                 the stick or nothing (cycle's)
 #   backshot1 wait-host           wait for the restored system to answer SSH
-#                                 (BS1_WAIT_HOST seconds, 600)
+#                                 (BS1_WAIT_HOST seconds, 600; attended 1800)
 #   backshot1 restart             the installed system: let the drive go, reboot,
 #                                 wait-host
 #   backshot1 verify NAME         on the restored system: check it
@@ -129,6 +134,13 @@
 #                                 disk each round
 #
 # NAME is a run, or a distro for its newest backup: ubuntu-26.10, debian-13.
+#
+# Attended (someone at the machine boots the stick by hand, or types a
+# passphrase at a loader): BS1_ATTENDED=yes, or the last phase 1 here said
+# UNLOCK=attended, or the run phase2 restored has an attended baseline (the
+# controller's copy, when there is one); BS1_ATTENDED=no says it isn't.  Then
+# to-stick and wait-host wait 1800 s, unless BS1_WAIT_STICK or BS1_WAIT_HOST
+# says otherwise.  cycle and cycle-offline are never attended.
 #
 # --on names the testbed: a100, x13 or g3, for a100.conf and so on beside
 # this, or a conf's path; BS1_CONF in the environment is the same.  With
@@ -822,6 +834,58 @@ wait_for() {
         sleep 10
     done
 }
+# Attended runs (the header's "Attended"): someone at the machine boots the
+# stick by hand (the firmware's boot menu), or types a GELI or LUKS
+# passphrase at a loader before the system comes up, and to-stick's and
+# wait-host's waits would run out while that person is still at it (F10).
+# STATE/attended holds why (one line) while the lane is: phase 1 writes it
+# from its UNLOCK= line, phase2 from the controller's copy of the run it
+# restores (baseline/unlock.txt), when there is one (a run whose repository
+# is on the drive has none: the last phase 1's stands).
+ATTENDED_WAIT=1800    # seconds
+attended() {
+    case ${BS1_ATTENDED:-} in
+    yes) return 0 ;;
+    no) return 1 ;;
+    '') [[ -e $STATE/attended ]] ;;
+    *) die "BS1_ATTENDED is yes or no, not \"$BS1_ATTENDED\"" ;;
+    esac
+}
+# note_attended WHY|"": STATE/attended set (WHY) or cleared ("").
+note_attended() {
+    if [[ -n $1 ]]; then
+        { printf '%s\n' "$1" >"$STATE/attended.$$" && mv -f "$STATE/attended.$$" "$STATE/attended"; } || true
+    else
+        rm -f "$STATE/attended"
+    fi
+}
+# phase1_attended: from phase 1's output on stdin, its UNLOCK= line.
+phase1_attended() {
+    local u r out
+    out=$(cat)
+    u=$(sed -n 's/^UNLOCK=//p' <<<"$out" | tail -n 1)
+    r=$(sed -n 's/^RUN=//p' <<<"$out" | tail -n 1)
+    [[ -n $u ]] || return 0
+    if [[ $u == attended ]]; then note_attended "phase 1 ${r:-?}: UNLOCK=attended"; else note_attended ""; fi
+}
+# wait_limit VAR DEFAULT: the seconds a wait lasts: VAR's, else ATTENDED_WAIT
+# when attended, else DEFAULT.  Dies on anything but seconds, so run it as
+# limit=$(wait_limit ...) || exit 1, before anything changes.
+wait_limit() {
+    local var=$1 v why
+    v=${!1:-}
+    if [[ -z $v ]]; then
+        v=$2
+        if attended; then
+            v=$ATTENDED_WAIT
+            why=${BS1_ATTENDED:+BS1_ATTENDED=yes}
+            [[ -n $why ]] || why=$(head -n 1 "$STATE/attended" 2>/dev/null) || true
+            echo "backshot1: attended (${why:-$STATE/attended}): waiting up to $v s ($var for another limit, BS1_ATTENDED=no for $2)" >&2
+        fi
+    fi
+    [[ $v =~ ^[1-9][0-9]*$ ]] || die "$var is seconds, not \"$v\""
+    echo "$v"
+}
 # The installed system, not the stick: both present the same host key.  And
 # this testbed's, not another's that answers to a former name.
 host_up() {
@@ -918,16 +982,17 @@ stick_switch() (
     COPYFILE_DISABLE=1 tar -C "$lt" -cf - . |
         if [[ $1 == host ]]; then on_host "$cmd"; else on_rescue "sudo -n bash -c '$cmd'"; fi
 )
-# wait_stick: to-stick's end: wait for the stick.  With STICK_SWITCH, should
-# the installed system be up instead, its switch goes back to "internal", or
-# its next restart would end on the stick.
+# wait_stick LIMIT: to-stick's end: wait LIMIT seconds for the stick.  With
+# STICK_SWITCH, should the installed system be up instead, its switch goes
+# back to "internal", or its next restart would end on the stick.
 wait_stick() {
+    local limit=$1
     sleep 30
     if [[ -z $STICK_SWITCH ]]; then
-        wait_for "the stick" 420 "if the laptop came back up as it was, boot the stick by hand (F12), then find-rescue" rescue_up
+        wait_for "the stick" "$limit" "if the laptop came back up as it was, boot the stick by hand (F12), then find-rescue" rescue_up
         return
     fi
-    if ( wait_for "the stick" 420 "" rescue_up ); then return 0; fi
+    if ( wait_for "the stick" "$limit" "" rescue_up ); then return 0; fi
     has_disk host 2>/dev/null ||
         die "$HOST doesn't answer either. The stick's switch is at \"stick\", so a restart by hand starts the stick; then find-rescue"
     stick_switch host || die "$HOST is up, and the stick's switch may still be at \"stick\" (above): its next restart may end on the stick"
@@ -969,6 +1034,77 @@ reboot_host() {
     "$0" wait-host
     now=$(on_host "$idcmd" </dev/null) && [[ -n $now ]] || die "$HOST answers, but not with its boot id: can't tell whether it restarted"
     [[ $now != "$boot" ]] || die "$HOST is still in the same boot: it never restarted"
+}
+# RESTART: the installed system's reboot, for reboot_host (restart, and
+# reboot when the installed system is what is up).  FreeBSD's and GhostBSD's
+# plain `shutdown -r now` ends the SSH session uncleanly; this form, after a
+# sync, from a subshell with no descriptor of the session's, is the one that
+# worked by hand on the A100 (F11).
+if [[ -n $BSD ]]; then
+    RESTART='sync; (sleep 2; shutdown -r now) </dev/null >/dev/null 2>&1 &'
+else
+    RESTART='sync; { systemctl reboot || reboot; } >/dev/null 2>&1 </dev/null &'
+fi
+# The stick's reboot, the same way on FreeBSD (mdo, as root); Linux's as
+# before.
+if [[ -n $BSD ]]; then
+    STICK_RESTART="mdo sh -c 'sync; (sleep 2; shutdown -r now) </dev/null >/dev/null 2>&1 &'"
+else
+    STICK_RESTART='sudo -n systemctl reboot'
+fi
+
+# stick_here: the stick is what answers at find-rescue's address: backotter
+# gets in, the stick's marker is there and so is this testbed's disk.  The
+# marker is what tells the stick from the installed system: on the FreeBSD
+# lane both have one MAC, one host key and mostly one DHCP lease, so the
+# address (BS1_HOST, rescue-ip) can't.  has_disk's codes: 255 nothing (or the
+# stick's sshd refusing us for a while), 96 another testbed's stick, 97 not
+# a stick.
+stick_here() {
+    local rc=0
+    [[ -s $STATE/rescue-ip ]] || return 255
+    has_disk rescue || rc=$?
+    # FreeBSD's on_rescue tests the marker itself (97).
+    [[ $rc -eq 0 && -z $BSD ]] || return $rc
+    on_rescue "test -e /cdrom/.disk/backotter.json" </dev/null || {
+        rc=$?
+        [[ $rc -eq 255 ]] || { echo "backshot1: backotter@$(cat "$STATE/rescue-ip") has no /cdrom/.disk/backotter.json: not the rescue stick" >&2; rc=97; }
+        return $rc
+    }
+}
+# reboot_where [stick]: REBOOT_AT, rescue or host: which of this testbed's
+# two systems is up, by what answers, not by where.  The stick first, and the
+# installed system (root@HOST with this testbed's disk and no stick's marker,
+# is_this_host) only when the stick isn't there: the stick's sshd refuses
+# root, and a few refusals make it drop the controller (machine_check).
+# Another testbed's stick at the address stops it at once.  The stick, should
+# it not answer (ssh's 255), is asked again for a minute, as machine_check
+# does; then nothing is restarted.  With "stick", the installed system isn't
+# asked: the stick or nothing.
+reboot_where() {
+    local rc=0 ip=
+    [[ ! -s $STATE/rescue-ip ]] || ip=$(cat "$STATE/rescue-ip")
+    if [[ -n $ip ]]; then
+        stick_here || rc=$?
+        if [[ $rc -eq 0 ]]; then REBOOT_AT=rescue; return 0; fi
+        [[ $rc -ne 96 ]] || wrong_machine rescue 96
+    fi
+    if [[ -z ${1:-} ]]; then
+        NO_SWEEP=1 find_host 2>/dev/null
+        if is_this_host "$HOST"; then REBOOT_AT=host; return 0; fi
+    fi
+    local tries=0 also=
+    [[ -n ${1:-} ]] || also=", and root@$HOST isn't its installed system"
+    [[ -n $ip ]] || die "no rescue stick of $SOURCE_HOST's found yet (find-rescue)$also: nothing restarted"
+    while [[ $rc -eq 255 ]] && (( ++tries <= 3 )); do
+        echo "backshot1: the stick doesn't answer, or refuses this controller for a while: again in 20 s ($tries of 3)" >&2
+        sleep 20
+        rc=0
+        stick_here || rc=$?
+        if [[ $rc -eq 0 ]]; then REBOOT_AT=rescue; return 0; fi
+    done
+    echo "backshot1: can't tell which of $SOURCE_HOST's systems is up: backotter@$ip isn't its rescue stick (exit $rc)$also; not restarting either" >&2
+    wrong_machine rescue "$rc"
 }
 
 # BackShot1All's steps (docs/design/bs1-all.md, "b. backshot1's new steps").
@@ -1524,6 +1660,7 @@ phase1)
         # 255: ssh's own, so phase 1 may be going on.
         [[ $rc -ne 255 ]] || echo "backshot1: the connection to $HOST ended during phase 1. $UNSAVED" >&2
         [[ $rc -eq 0 ]] || exit "$rc"
+        phase1_attended <"$STATE/phase1.out"
         keep_run "$(sed -n 's/^RUN=//p' "$STATE/phase1.out" | tail -n 1)"
         exit
         ;;
@@ -1565,6 +1702,7 @@ phase1)
     done
     printf '%s\n' "$tail"
     [[ $status -ne 0 ]] || grep -q '^RUN=' <<<"$tail" || die "phase 1 passed, but the end of $RUNDIR/phase1.out has no RUN= line. $UNSAVED"
+    [[ $status -ne 0 ]] || phase1_attended <<<"$tail"
     [[ $status -ne 0 ]] || keep_run "$(sed -n 's/^RUN=//p' <<<"$tail" | tail -n 1)"
     exit "$status"
     ;;
@@ -1595,6 +1733,8 @@ preflight)
     on_host "$DRIVE; $STAGED; exec $HBASH \"\$d/backshot1/bs1-backup\" --preflight"
     ;;
 to-stick)
+    # Before the machine leaves its system: a limit that isn't seconds stops here.
+    limit=$(wait_limit BS1_WAIT_STICK 420) || exit 1
     case ${2:-} in
     '') ;;
     --no-drive)
@@ -1611,7 +1751,7 @@ to-stick)
         PUSH_ALSO=(bs1-efi)
         [[ -z $STICK_SWITCH ]] || PUSH_ALSO+=(bs1-stick-switch)
         push_run none bs1-to-stick || die "bs1-to-stick on $HOST stopped (above): BootNext is left as it was"
-        wait_stick
+        wait_stick "$limit"
         exit 0
         ;;
     *) die "usage: backshot1 to-stick [--no-drive]" ;;
@@ -1627,7 +1767,7 @@ to-stick)
         die "the drive's scripts or bs1.conf are from before the stick's switch (STICK_SWITCH): backshot1 stage, then this again: nothing done"
     net_cidr >/dev/null    # remembered for find-rescue, which runs once this is down
     on_host "$DRIVE; $STAGED; exec $HBASH \"\$d/backshot1/bs1-to-stick\""
-    wait_stick
+    wait_stick "$limit"
     ;;
 release-drive)
     [[ $# -le 1 ]] || die "usage: backshot1 release-drive"
@@ -1727,6 +1867,14 @@ phase2)
     run=$(resolve_run "$2")
     echo "backup: $run"
     keep_if_unsaved "$run"
+    # Its restored system's first boot: typed, or not (attended).
+    if [[ -s $SAVED/$run/baseline/unlock.txt ]]; then
+        if [[ $(head -n 1 "$SAVED/$run/baseline/unlock.txt" | cut -d: -f1) == attended ]]; then
+            note_attended "phase2 $run: its baseline's unlock.txt says attended"
+        else
+            note_attended ""
+        fi
+    fi
     # Detached: a dropped connection must not stop a restore halfway.
     run_on_drive bs1-restore --erase-serial "$INTERNAL_SERIAL" --detach "${@:3}" "$run"
     # Bounded, so that a stick that hangs, loses its network or reboots
@@ -1749,16 +1897,29 @@ phase2)
     exit "$status"
     ;;
 reboot)
-    machine_check rescue
+    # By what answers (reboot_where): the stick, as this step is for; else
+    # the installed system, restarted as restart does; else nothing.
+    case $#:${2:-} in
+    1:) only= ;;
+    2:--stick) only=stick ;;
+    *) usage_err "usage: backshot1 reboot [--stick]" ;;
+    esac
+    reboot_where ${only:+"$only"}
+    if [[ $REBOOT_AT == host ]]; then
+        echo "backshot1: root@$HOST is $SOURCE_HOST's installed system, not its stick: restarting it as \`backshot1 restart\` does" >&2
+        lane_guard host
+        reboot_host "$RESTART"
+        exit
+    fi
     [[ -z $STICK_SWITCH ]] || stick_switch rescue ||
         die "the stick's switch isn't set to \"internal\" (above), so $SOURCE_HOST would start the stick again: not restarted"
-    if [[ -n $BSD ]]; then on_rescue 'mdo shutdown -r now' || true; else on_rescue 'sudo -n systemctl reboot' || true; fi
+    # 255 from ssh too: Linux's systemctl may take the session down first.
+    on_rescue "$STICK_RESTART" </dev/null || true
     # The stick's address may be the installed system's next (host_sweep).
     : >"$STATE/rescue-gone" || true
     ;;
 wait-host)
-    limit=${BS1_WAIT_HOST:-600}    # seconds
-    [[ $limit =~ ^[1-9][0-9]*$ ]] || die "BS1_WAIT_HOST is seconds, not \"$limit\""
+    limit=$(wait_limit BS1_WAIT_HOST 600) || exit 1
     sleep 30
     wait_for "the restored system" "$limit" "it may be at an unlock prompt, or hung; it needs a person" host_up
     if [[ -n $BSD ]]; then
@@ -1788,6 +1949,9 @@ cycle)
     # What clicking Done authorizes by hand: erasing that disk, COUNT times.
     [[ $erase == "$INTERNAL_SERIAL" ]] || die "cycle wipes the internal disk each round: name it, --erase-serial $INTERNAL_SERIAL"
     [[ $count =~ ^[1-9][0-9]*$ ]] || die "COUNT must be a positive integer, not \"$count\""
+    # It refuses attended runs (below), so its steps wait as unattended ones.
+    export BS1_ATTENDED=${BS1_ATTENDED:-no}
+    attended || true    # BS1_ATTENDED checked before anything changes
     if ! host_up; then
         rc=0
         has_disk host 2>/dev/null || rc=$?
@@ -1833,6 +1997,8 @@ EOF
                 plan|phase2) args=("$run" ${extra[@]+"${extra[@]}"}) ;;
                 verify) args=("$run") ;;
                 hold) args=(on) ;;
+                # The stick or nothing: never the installed system.
+                reboot) args=(--stick) ;;
                 *) args=() ;;
             esac
             echo "--- round $i: $step"
@@ -1990,11 +2156,7 @@ restart)
     # may still answer for a while).
     [[ $# -eq 1 ]] || usage_err "usage: backshot1 restart"
     lane_guard host
-    if [[ -n $BSD ]]; then
-        reboot_host 'sync; shutdown -r now >/dev/null 2>&1 </dev/null &'
-    else
-        reboot_host 'sync; { systemctl reboot || reboot; } >/dev/null 2>&1 </dev/null &'
-    fi
+    reboot_host "$RESTART"
     ;;
 bootstrap)
     # An install by testvm/realworld/SCRIPT, from the stick (bs1-all.md,
@@ -2347,7 +2509,7 @@ phase1-offline)
         die "the backup $run passed, but this controller has no whole copy of its record${BACKUP_REPO:+ with its repository at ${BACKUP_REPO%/}/$run}: not restarted, the stick is still up.  Once \"backshot1 save-run $run\" passes: reboot, wait-host, drive-guard"
     fi
     echo "--- back to ZimaOS (BootNext)"
-    "$0" reboot </dev/null || die "the backup $run passed, but the stick wasn't restarted (above)"
+    "$0" reboot --stick </dev/null || die "the backup $run passed, but the stick wasn't restarted (above)"
     zimaos_wait_host || die "the backup $run passed, but ZimaOS didn't come back, or has the drive mounted (above)"
     echo "RUN=$run"
     ;;
@@ -2422,6 +2584,8 @@ cycle-offline)
     done
     [[ $erase == "$INTERNAL_SERIAL" ]] || die "cycle-offline wipes the internal disk each round: name it, --erase-serial $INTERNAL_SERIAL"
     [[ $count =~ ^[1-9][0-9]*$ ]] || die "COUNT must be a positive integer, not \"$count\""
+    export BS1_ATTENDED=${BS1_ATTENDED:-no}    # as cycle's
+    attended || true
     zimaos_up "the cycle starts from it"
     machine_check host
     run='' first=''
@@ -2448,6 +2612,7 @@ EOF
         for step in plan phase2 verify-disk reboot wait-host drive-guard boot-check; do
             case $step in
                 plan|phase2|verify-disk|boot-check) args=("$run") ;;
+                reboot) args=(--stick) ;;    # as cycle's
                 *) args=() ;;
             esac
             echo "--- round $i: $step"

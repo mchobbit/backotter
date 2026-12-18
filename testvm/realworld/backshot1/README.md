@@ -506,7 +506,11 @@ driver looking for the installed system under its names) it drops every
 connection from the controller for up to 20 s: "Connection reset by peer", ssh
 exit 255 (g3, 2026-12-13).  So `find-rescue` and `reboot` don't try root once
 the network is known, and a step that finds the stick silent asks it again
-every 20 s, three times, before it stops.
+every 20 s, three times, before it stops.  `reboot` asks root once, and only
+when the stick isn't what answers at its address: it restarts whichever of
+the two systems is up, by what it is (the stick's marker and the internal
+disk), the installed system as `restart` does; with neither it restarts
+nothing (FreeBSD lane: "Known gaps").
 
 ## The hands-free cycle
 
@@ -2326,8 +2330,12 @@ It stays on the drive across rows; it can't be written from the stick.
   `UNLOCK=attended`): `to-stick`, `plan RUN`, `phase2 RUN`, `reboot`,
   `wait-host`, `verify RUN`.  Three prompts: the install's first boot, the
   **stick's** loader (it probes the GELIBOOT disk), the restored system's.
-  to-stick's 420 s and wait-host's 600 s (`BS1_WAIT_HOST`) run out while a
-  prompt waits for the person: once they have typed, `find-rescue` or
+  At F10 to-stick's 420 s and wait-host's 600 s ran out while a prompt
+  waited for the person.  Since then phase 1's `UNLOCK=attended` makes
+  both 1800 s (`BS1_ATTENDED`, `BS1_WAIT_STICK`, `BS1_WAIT_HOST`: "The
+  waits of an attended run"); the run's record is on the drive, so the
+  mark comes from this controller's phase 1 (else `BS1_ATTENDED=yes`).
+  Should one run out all the same: once they have typed, `find-rescue` or
   `wait-host` again.  The attended row goes first ("Attended runs go
   first").
 - `zfs-bootpool-geli` is family F: `/boot` on a plain `bootpool`, zroot's
@@ -2347,14 +2355,19 @@ It stays on the drive across rows; it can't be written from the stick.
 
 **Known gaps.**
 
-- `reboot` is the stick's step: with the installed system up at the
-  stick's address it is refused (`can't check that backotter@... is a100`).
-  The installed system's reboot is `bs restart` (it lets the drive go,
-  `shutdown -r now`, waits for the new boot, then `wait-host`), whose
-  FreeBSD branch hasn't run on the A100 yet.  By hand: `bs release-drive`,
-  then `s1 root@$BS1_HOST '(sleep 2; shutdown -r now) &'`, then
-  `bs wait-host` (F11's three boots were rebooted this way, the drive
-  unmounted first).
+- `reboot` decides by what answers, not by the address (the stick and the
+  installed system share it, `BS1_HOST` included): the stick is
+  `backotter@` the find-rescue address with `/.disk/backotter.json` and the
+  internal disk; the installed system `root@$BS1_HOST` with the disk and
+  without the marker.  The stick is restarted; else the installed system,
+  as `bs restart` restarts it (the drive let go, the restart, its new boot
+  waited for, then `wait-host`); else nothing, saying which it couldn't
+  tell.  `reboot --stick` (cycle's) is the stick or nothing.  Both restart
+  by `sync; (sleep 2; shutdown -r now) </dev/null >/dev/null 2>&1 &` (the
+  stick's through `mdo`): the plain `shutdown -r now` ends the SSH session
+  uncleanly on FreeBSD and GhostBSD.  That form worked by hand at F11 (its
+  three boots, the drive unmounted first, then `bs wait-host`); the driver's
+  own use of it hasn't run on the A100 yet.
 - No base or package upgrades on the installed system before a run (D9:
   an upgrade may make a second boot environment, which preflight refuses).
 - rustic-bko warns it can't set owner, mode and times on `boot/efi` (the
@@ -3359,6 +3372,21 @@ to do:
   new backup.
 
 The same order holds for BackShot2's runs on the A100 (its tier 3).
+
+**The waits of an attended run.**  `to-stick` waits 420 s for the stick
+(`BS1_WAIT_STICK`) and `wait-host` 600 s for the restored system
+(`BS1_WAIT_HOST`): too short while a person boots the stick by hand (F12)
+or types a GELI or LUKS passphrase at a loader.  When the run is attended
+both wait 1800 s instead.  The driver takes it as attended when
+`BS1_ATTENDED=yes`, or when the controller's state directory holds
+`attended`: the last phase 1 there printed `UNLOCK=attended`, or phase2
+restored a run whose baseline (the controller's copy of its record, which a
+run with its repository on the drive doesn't have) says `attended`.  A later
+phase 1 or phase2 of an unattended run clears it; `BS1_ATTENDED=no`
+overrides it.  `BS1_WAIT_STICK` or `BS1_WAIT_HOST` set to seconds wins over
+all of these.  The driver says when it waits the longer time, and why.
+`cycle` and `cycle-offline` refuse attended runs and keep the unattended
+waits (`BS1_ATTENDED=no`, unless it is set).
 
 ## BackShot1All
 

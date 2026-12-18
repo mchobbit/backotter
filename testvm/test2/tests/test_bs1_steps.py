@@ -727,6 +727,268 @@ class Restart(Case):
                 self.assertIn("it never restarted", r.stderr)
 
 
+class Attended(Case):
+    """to-stick's and wait-host's waits: BS1_WAIT_STICK and BS1_WAIT_HOST,
+    and 1800 s for an attended run (BS1_ATTENDED, STATE/attended from phase
+    1's UNLOCK= or phase2's run), the unattended defaults otherwise."""
+
+    def setUp(self):
+        super().setUp()
+        # Phase 1's UNLOCK= line, T/unlock's, in both its outputs.
+        s = (self.t / "bin/ssh").read_text()
+        for was in ('echo "RUN=$RUN"; if [ -e "$T/hang" ]', 'echo "RUN=$RUN" ;;'):
+            assert was in s, was
+            s = s.replace(was, '[ ! -e "$T/unlock" ] || echo "UNLOCK=$(cat "$T/unlock")"; ' + was, 1)
+        exe(self.t / "bin/ssh", s)
+
+    def fast_clock(self, step=60):
+        exe(self.t / "bin/date", f'#!/bin/sh\necho x >>"$T/looks"; echo $(($(wc -l <"$T/looks") * {step}))\n')
+
+    def mark(self, why="phase 1 r: UNLOCK=attended"):
+        (self.state(A100) / "attended").write_text(why + "\n")
+
+    def wait_host(self, **env):
+        (self.t / "looks").unlink(missing_ok=True)
+        r, _ = self.go("wait-host", BS1_HOST="a100.local", **env)
+        self.assertEqual(r.returncode, 1)
+        return r
+
+    def test_wait_host(self):
+        self.fast_clock()
+        self.assertIn("didn't answer within 600 seconds", self.wait_host().stderr)
+        self.mark()
+        r = self.wait_host()
+        self.assertIn("didn't answer within 1800 seconds", r.stderr)
+        self.assertIn("attended (phase 1 r: UNLOCK=attended): waiting up to 1800 s", r.stderr)
+        self.assertIn("didn't answer within 900 seconds", self.wait_host(BS1_WAIT_HOST="900").stderr)
+        self.assertIn("didn't answer within 600 seconds", self.wait_host(BS1_ATTENDED="no").stderr)
+        (self.state(A100) / "attended").unlink()
+        r = self.wait_host(BS1_ATTENDED="yes")
+        self.assertIn("didn't answer within 1800 seconds", r.stderr)
+        self.assertIn("attended (BS1_ATTENDED=yes)", r.stderr)
+        for bad in ({"BS1_ATTENDED": "maybe"}, {"BS1_WAIT_HOST": "soon", "BS1_ATTENDED": "yes"}):
+            with self.subTest(env=bad):
+                r, log = self.go("wait-host", **bad)
+                self.assertEqual((r.returncode, log), (1, []))
+                self.assertIn("is yes or no" if "BS1_WAIT_HOST" not in bad else "BS1_WAIT_HOST is seconds", r.stderr)
+
+    def to_stick(self, **env):
+        for m in (self.t / "m").iterdir():
+            shutil.rmtree(m)
+        self.machine("a100.local", A100)
+        (self.t / "stays").touch()      # the machine stays up: no stick comes
+        (self.t / "looks").unlink(missing_ok=True)
+        r, log = self.go("to-stick", **env)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        return r, log
+
+    def test_to_stick(self):
+        self.fast_clock(300)
+        for env, mark, want in (({}, False, 420), ({}, True, 1800), ({"BS1_WAIT_STICK": "120"}, True, 120),
+                                ({"BS1_ATTENDED": "no"}, True, 420), ({"BS1_ATTENDED": "yes"}, False, 1800)):
+            with self.subTest(env=env, mark=mark):
+                (self.state(A100) / "attended").unlink(missing_ok=True)
+                if mark:
+                    self.mark()
+                r, log = self.to_stick(**env)
+                self.assertIn(f"the stick didn't answer within {want} seconds", r.stderr)
+                self.assertEqual("attended (" in r.stderr, want == 1800, r.stderr)
+                self.assertTrue([ln for ln in log if "bs1-to-stick" in ln])
+
+    def test_to_stick_refuses_a_limit_that_isnt_seconds(self):
+        """Before the machine leaves its system."""
+        for bad in ("0", "7m", "-1"):
+            with self.subTest(bad=bad):
+                r, log = self.to_stick(BS1_WAIT_STICK=bad)
+                self.assertIn("BS1_WAIT_STICK is seconds", r.stderr)
+                self.assertFalse([ln for ln in log if "bs1-to-stick" in ln], log)
+
+    def test_phase1_marks_and_clears(self):
+        self.machine("a100.local", A100)
+        f = self.state(A100) / "attended"
+        for args in (["phase1"], ["phase1", "--detach"]):
+            with self.subTest(args=args):
+                (self.t / "unlock").write_text("attended")
+                r, _ = self.go(*args)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(f.read_text(), f"phase 1 {RUN}: UNLOCK=attended\n")
+                (self.t / "unlock").write_text("drive")
+                r, _ = self.go(*args)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertFalse(f.exists())
+        # No UNLOCK= line: as it was.
+        self.mark()
+        (self.t / "unlock").unlink()
+        self.assertEqual(self.go("phase1")[0].returncode, 0)
+        self.assertTrue(f.exists())
+
+    def test_phase2_by_the_runs_copy(self):
+        copy = self.saved_copy()
+        self.machine("192.0.2.54", A100)
+        (self.state(A100) / "rescue-ip").write_text("192.0.2.54\n")
+        f = self.state(A100) / "attended"
+        (copy / "baseline/unlock.txt").write_text("attended:luks\n")
+        r, _ = self.go("phase2", RUN)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(f.read_text(), f"phase2 {RUN}: its baseline's unlock.txt says attended\n")
+        (copy / "baseline/unlock.txt").write_text("none\n")
+        self.assertEqual(self.go("phase2", RUN)[0].returncode, 0)
+        self.assertFalse(f.exists())
+        # No copy here (its repository on the drive): phase 1's mark stands.
+        self.mark()
+        shutil.rmtree(copy)
+        self.go("phase2", RUN)
+        self.assertTrue(f.exists())
+
+    def test_cycle_waits_as_unattended(self):
+        self.saved_copy()
+        self.machine("a100.local", A100)
+        (self.t / "arp").write_text(f"? (192.0.2.54) at {A100_MAC} [ether] on eth0\n")
+        (self.t / "restored-as").write_text("a100.local")
+        self.mark()
+        r, _ = self.go("cycle", RUN, "1", "--erase-serial", A100)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("attended (", r.stderr)
+        r, log = self.go("cycle", RUN, "1", "--erase-serial", A100, BS1_ATTENDED="sometimes")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("BS1_ATTENDED is yes or no", r.stderr)
+        self.assertFalse([ln for ln in log if "bs1-to-stick" in ln])
+
+
+# The FreeBSD lane's restarts (README.md, "FreeBSD: the a100-bsd lane").
+BSD_RESTART = "sync; (sleep 2; shutdown -r now) </dev/null >/dev/null 2>&1 &"
+BSD_MORE = r"""
+*'(sleep 2; shutdown -r now) </dev/null >/dev/null 2>&1 &'*) [ -e "$T/no-reboot" ] || echo 2 >"$M/boot_id" ;;
+"""
+# A Linux system that lets backotter in but hasn't the stick's marker (M/no-marker).
+LINUX_MARKER = r"""'test -e /cdrom/.disk/backotter.json') echo "$who marker?" >>"$T/log"; [ ! -e "$M/no-marker" ]; exit ;;
+"""
+
+
+class RebootByWhatAnswers(Case):
+    """reboot: the stick and the installed system may have one address (the
+    FreeBSD lane's one MAC and DHCP lease, BS1_HOST): which is up is told by
+    what answers, never by the address."""
+
+    IP = "192.0.2.54"
+
+    def setUp(self):
+        super().setUp()
+        s = (self.t / "bin/ssh").read_text()
+        i = s.index("case $l in\n*kernel/hostname*)") + len("case $l in\n")
+        s = s[:i] + BSD_MORE.lstrip("\n") + s[i:]
+        s = s.replace("case $l in\n'test ! -e /cdrom/.disk/backotter.json')", "case $l in\n" + LINUX_MARKER + "'test ! -e /cdrom/.disk/backotter.json')", 1)
+        exe(self.t / "bin/ssh", s)
+        exe(self.t / "on-sleep", '#!/bin/sh\necho x >>"$T/sleeps"\n')
+        (self.t / "restored-as").write_text("gone")
+        self.bsd = self.conf(LANE_OS="freebsd", LANE_SERIAL="L", STICK_SERIAL="T", BACKUP_LABEL="BS1BSD")
+
+    def at_the_address(self, what):
+        """The stick, the installed system (backotter refused) or nothing."""
+        for m in (self.t / "m").iterdir():
+            shutil.rmtree(m)
+        (self.t / "sleeps").write_text("")
+        (self.state(A100) / "rescue-ip").write_text(self.IP + "\n")
+        (self.state(A100) / "rescue-gone").unlink(missing_ok=True)
+        if what:
+            self.machine(self.IP, A100)
+            m = self.t / "m" / self.IP
+            (m / "boot_id").write_text("1\n")
+            (m / "hostname").write_text("a100\n")
+            if what == "installed":
+                (m / "installed").touch()
+
+    def reboot(self, *args, conf=None):
+        return self.go("reboot", *args, conf=conf or self.bsd, BS1_HOST=self.IP)
+
+    def test_the_installed_system_at_the_sticks_address(self):
+        """Restarted as restart does: the drive let go, the restart, its next boot."""
+        for conf, restart in ((None, BSD_RESTART), ("a100", "systemctl reboot || reboot")):
+            with self.subTest(conf=conf):
+                self.at_the_address("installed")
+                r, log = self.reboot(conf=conf)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(f"root@{self.IP} is a100's installed system, not its stick", r.stderr)
+                release = min(i for i, ln in enumerate(log) if ln.startswith(f"root@{self.IP} sh -s -- 'BS1BSD'")
+                              or ln.startswith(f"root@{self.IP} sh -s -- 'bs1-a100'"))
+                boot, = [i for i, ln in enumerate(log) if restart in ln]
+                self.assertLess(release, boot)
+                self.assertTrue(log[boot].startswith(f"root@{self.IP} "), log[boot])
+                self.assertEqual((self.t / "m" / self.IP / "boot_id").read_text(), "2\n")
+                # backotter tried once (refused), never the stick's restart.
+                self.assertEqual([ln for ln in log if ln.startswith("backotter@")], [f"backotter@{self.IP} denied"])
+                self.assertFalse((self.state(A100) / "rescue-gone").exists())
+
+    def test_the_stick(self):
+        self.at_the_address("stick")
+        r, log = self.reboot()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(log[-1], f"backotter@{self.IP} mdo sh -c '{BSD_RESTART}'")
+        self.assertFalse([ln for ln in log if ln.startswith("root@")], log)
+        self.assertTrue((self.state(A100) / "rescue-gone").exists())
+        # --stick: the same.
+        self.at_the_address("stick")
+        r, log = self.reboot("--stick")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(log[-1], f"backotter@{self.IP} mdo sh -c '{BSD_RESTART}'")
+
+    def test_stick_only_leaves_the_installed_system(self):
+        self.at_the_address("installed")
+        r, log = self.reboot("--stick")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("can't tell which of a100's systems is up", r.stderr)
+        self.assertIn("nothing done", r.stderr)
+        self.assertFalse([ln for ln in log if ln.startswith("root@")], log)
+        self.assertEqual((self.t / "m" / self.IP / "boot_id").read_text(), "1\n")
+        self.assertEqual(len((self.t / "sleeps").read_text().splitlines()), 3)
+
+    def test_nothing_up(self):
+        for conf in (None, "a100"):
+            with self.subTest(conf=conf):
+                self.at_the_address(None)
+                r, log = self.reboot(conf=conf)
+                self.assertEqual((r.returncode, log), (1, []))
+                self.assertIn(f"backotter@{self.IP} isn't its rescue stick (exit 255), and root@{self.IP} isn't its installed system; "
+                              "not restarting either", r.stderr)
+                self.assertFalse((self.state(A100) / "rescue-gone").exists())
+        (self.state(A100) / "rescue-ip").unlink()
+        r, log = self.reboot()
+        self.assertEqual((r.returncode, log), (1, []))
+        self.assertIn("no rescue stick of a100's found yet (find-rescue)", r.stderr)
+
+    def test_another_testbeds_stick_at_once(self):
+        self.at_the_address("stick")
+        (self.t / "m" / self.IP / "serials").write_text(X13 + "\n")
+        r, log = self.reboot()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"has no disk {A100}, so it isn't a100", r.stderr)
+        self.assertEqual(log, [f"backotter@{self.IP} check"])
+
+    def test_linux_without_the_marker_isnt_the_stick(self):
+        """backotter gets in, but no /cdrom/.disk/backotter.json: the installed system."""
+        self.at_the_address("stick")
+        (self.t / "m" / self.IP / "no-marker").touch()
+        r, log = self.reboot(conf="a100")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("not the rescue stick", r.stderr)
+        self.assertFalse([ln for ln in log if "sudo -n systemctl reboot" in ln], log)
+        self.assertTrue([ln for ln in log if ln.startswith(f"root@{self.IP} ") and "systemctl reboot || reboot" in ln], log)
+
+    def test_restart_on_the_freebsd_lane(self):
+        self.at_the_address("installed")
+        r, log = self.go("restart", conf=self.bsd, BS1_HOST=self.IP)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue([ln for ln in log if ln == f"root@{self.IP} {BSD_RESTART}"], log)
+        self.assertEqual((self.t / "m" / self.IP / "boot_id").read_text(), "2\n")
+
+    def test_usage(self):
+        for args in (["--host"], ["--stick", "x"]):
+            with self.subTest(args=args):
+                r, log = self.reboot(*args)
+                self.assertEqual((r.returncode, log), (2, []))
+                self.assertIn("usage: backshot1 reboot [--stick]", r.stderr)
+
+
 BOOTSTRAP = """#!/bin/bash
 echo "args: $*"
 [ -z "${FAIL:-}" ] || exit 3

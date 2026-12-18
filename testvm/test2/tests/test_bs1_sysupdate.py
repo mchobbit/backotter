@@ -17,9 +17,13 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
 
 if os.geteuid() == 0:
     # These run BackShot1's scripts against fakes; as root, one slip reaches
@@ -251,6 +255,97 @@ class TestBootCheck(unittest.TestCase):
 
 def row(mode="0o100644", size="5", sha="aa", mtime="1"):
     return [mode, "0", "0", size, mtime, sha, ""]
+
+
+class TestOlderSlotAllowed(unittest.TestCase):
+    """The user's decision of 2026-12-18 (gnome-os.md GN11): GNOME OS's four
+    TPM units may fail on an older slot's boot, nothing else, nowhere else."""
+    TPM = ["systemd-pcrlogin@0.service", "systemd-pcrlogin@60578.service",
+           "systemd-pcrproduct.service", "systemd-tpm2-setup-early.service"]
+    OLDER = {"id": "org.gnome.os", "version": "51.1",
+             "usrhash": "bc000000000040008000000000000005bc000000000040008000000000000003"}
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        layout = self.t / "layout.json"
+        layout.write_text(json.dumps(corpus()))
+        self.base = self.t / "sysupdate.txt"
+        self.base.write_text("\n".join(S.record(str(layout), None, copy.deepcopy(LIVE))) + "\n")
+
+    def allowed(self, units, **kw):
+        return S.older_slot_allowed(str(self.base), units, {**self.OLDER, **kw})
+
+    def test_older_slot(self):
+        self.assertEqual(self.allowed(self.TPM + ["x.service", "systemd-pcrlogin.service"]), self.TPM)
+
+    def test_nowhere_else(self):
+        default = dict(version="51.1-66", usrhash="bc000000000040008000000000000008bc000000000040008000000000000007")
+        for kw in (default, dict(usrhash="ff"), dict(usrhash=None), dict(version="52.0"), dict(version=None),
+                   dict(id="kde-linux"), dict(id=None)):
+            with self.subTest(**{k: str(v) for k, v in kw.items()}):
+                self.assertEqual(self.allowed(self.TPM, **kw), [])
+
+    def test_baseline_not_newest(self):
+        lines = [ln for ln in self.base.read_text().splitlines() if not ln.startswith("newest ")]
+        self.base.write_text("\n".join(lines + ["newest 51.2"]) + "\n")
+        self.assertEqual(self.allowed(self.TPM), [])
+        self.base.write_text("")
+        self.assertEqual(self.allowed(self.TPM), [])
+
+    def test_main(self):
+        # Not the older slot here (this machine's os-release): none, exit 0.
+        r = subprocess.run([sys.executable, str(BS1 / "bs1-sysupdate"), "older-slot-allowed", str(self.base), *self.TPM],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+
+    def visit_units(self, allowed, before, baseline=()):
+        """bs1-verify's visit_units on a sysupdate image, bs1-sysupdate
+        older-slot-allowed answering ALLOWED: what it says, and visit_bad."""
+        d = self.t
+        (d / "bin").mkdir(exist_ok=True)
+        if not shtools.gnu_bin(d / "bin", "paste"):
+            self.skipTest("bs1-verify's visit_units needs GNU paste (stdin with no file) (on a Mac, Homebrew's coreutils)")
+        (d / "run/baseline").mkdir(parents=True, exist_ok=True)
+        (d / "run/baseline/failed-units.txt").write_text("".join(u + "\n" for u in baseline))
+        (d / "allowed").write_text("".join(u + "\n" for u in allowed))
+        (d / "asked").unlink(missing_ok=True)
+        script = f"""
+            say() {{ echo "$*"; }}
+            is_puppy() {{ false; }}; is_easyos() {{ false; }}; is_dinit() {{ false; }}; is_deepin() {{ false; }}
+            is_sysupdate() {{ true; }}
+            python3() {{ [[ $1 == t && $2 == older-slot-allowed && $3 == {d}/run/baseline/sysupdate.txt ]] || exit 9; shift 3; echo "$*" >{d}/asked; cat {d}/allowed; }}
+            systemctl() {{
+                case $1 in
+                    is-system-running) echo degraded; false ;;
+                    --failed) printf '%s loaded failed failed X\\n' {" ".join(before)} | grep -v '^ ' ;;
+                esac
+            }}
+            {bash_functions(BS1 / "bs1-common", "failed_units")}
+            {bash_functions(BS1 / "bs1-verify", "visit_before", "visit_units")}
+            RUN={d}/run SYSUPDATE_TOOL=t LOG={d}/log
+            visit_before
+            visit_units
+            echo "bad: $visit_bad" """
+        r = subprocess.run(["bash", "-uc", script], capture_output=True, text=True, timeout=30,
+                           env={**os.environ, "PATH": f"{d}/bin:{os.environ['PATH']}"})
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        *said, bad = r.stdout.splitlines()
+        return said, bad[len("bad: "):], (d / "asked").read_text().strip() if (d / "asked").exists() else None
+
+    def test_visit_units(self):
+        x = "x.service"
+        said, bad, asked = self.visit_units(self.TPM, self.TPM + [x])
+        self.assertEqual(bad, x)
+        self.assertEqual(asked, " ".join(sorted(self.TPM + [x])))
+        self.assertIn("allowed on the older slot: " + " ".join(self.TPM) + " (bs1-sysupdate's OLDER_SLOT_ALLOWED)", [ln.strip() for ln in said])
+        # The default slot (bs1-sysupdate allows none): each still fails.
+        said, bad, _ = self.visit_units([], self.TPM)
+        self.assertEqual(bad, " ".join(self.TPM))
+        self.assertFalse(any("allowed" in ln for ln in said), said)
+        # Nothing new failed: bs1-sysupdate isn't asked.
+        _, bad, asked = self.visit_units(self.TPM, [x], baseline=[x])
+        self.assertEqual((bad, asked), ("", None))
 
 
 class TestManifest(unittest.TestCase):

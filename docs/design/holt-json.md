@@ -123,7 +123,8 @@ Read from the code, so the protocol is built on what's there.
   exist in the mounted tree: a stopped copy has them too, and so has the
   old system on its own disk.  `boot` counts by a mark in RUN_DIR
   (`boot.done`), written after the stage's last command and removed as a
-  committed boot stage begins (`boot.started` is written then).
+  committed boot stage begins (`boot.started` is written then, with the
+  copy marks' text).
   partition, assemble and format are not done while their
   `RUN_DIR/STAGE.unfinished` mark (written as each begins, removed after
   its last command) is this layout's (audit exec-1, exec-3).
@@ -910,7 +911,18 @@ names resolve): `status::rows`, structured.
   done, in text mode too, so `all_done` is false: a format stage stopped
   after its last mkfs (before its subvolumes, default and quotas) leaves
   nothing open and every UUID on its device (audit Batch 6 re-check,
-  exec-1 J1, where Try again ended Done with nothing restored).
+  exec-1 J1, where Try again ended Done with nothing restored).  Else,
+  while this session's marks say its restore of this layout onto these
+  targets didn't reach the end of its boot stage, `next` is mount (the
+  first of mount, restore and boot not done) even when close's row reads
+  done, in text mode too, so `all_done` is false: `restore.started`
+  without `restore.done`, `boot.started` (which holds the copy marks'
+  text) without `boot.done`, `opened` without `boot.done`, or this
+  session's partition record with no `restore.done` and `boot.done`
+  since (audit list A, entry 1: `--only close` after a failed restore or
+  boot stage, or a lone `--through format`, read "nothing; every stage
+  is done").  With no marks (a reboot, a `--only close` repair after
+  one) the rows decide, as before.
 - `marks`: what this RAM session recorded: the partition stage's table
   records, the copy's start and complete marks (new, J10) and
   `boot.done`.  All are in RUN_DIR, so a reboot forgets them.

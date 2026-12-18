@@ -82,6 +82,12 @@ EXPLAINED = {
          "illumos's ld writes a -R directory as both DT_RPATH and DT_RUNPATH, lld as DT_RUNPATH alone "
          "(--enable-new-dtags); ld.so.1 searches the same /usr/gcc/14/lib/amd64 either way, and the "
          "runpath line is compared on its own"),
+        # (omnios60's VM build: its ooce/developer/rust brings developer/gcc15, the newest gcc,
+        # which `gcc` runs; its -R is gcc 15's runtime directory.)
+        ("rpath: VM ['/usr/gcc/15/lib/amd64'] cross []",
+         "illumos's ld writes a -R directory as both DT_RPATH and DT_RUNPATH, lld as DT_RUNPATH alone "
+         "(--enable-new-dtags); ld.so.1 searches the same /usr/gcc/15/lib/amd64 either way, and the "
+         "runpath line is compared on its own"),
         # The VM build is linked by illumos's own ld, the cross build by lld: their layouts differ.
         ("load_flags: VM ['RE', 'RW'] cross ['R', 'RE', 'RW']",
          "lld gives read-only data a LOAD segment of its own (R) apart from the code (RE); no segment "

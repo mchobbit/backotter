@@ -73,7 +73,13 @@
 # ipfw, / zroot/ROOT/default (one BE), swap on nda0p3 (glabel swap0), /boot/efi nda0p1
 # from fstab; with GHOSTBSD_STOCK_ESP=1 (bs1-qemu-bsd.py --stock-esp), the
 # bootstrap's --stock-esp, a stock install's ESP: no fstab line, nda0p1 not
-# mounted (bko-holt keeps it as an image).  With a GhostBSD layout in
+# mounted (bko-holt keeps it as an image).  DIRTY_ESP=1: the blank NVMe's
+# first 260 MiB from sector 40, where pc-sysinstall puts its ESP (and
+# bsdinstall's ESP starts too), are 0xa5 bytes before anything is
+# installed, so newfs_msdos leaves them in the ESP's free clusters, as an
+# earlier install's leftovers are in the A100's GhostBSD ESP (2026-12-18:
+# bko-holt's image of an unmounted FAT keeps only its metadata and
+# allocated clusters).  With a GhostBSD layout in
 # LAYOUTS, or WITH_GHOSTBSD=1 (set by bs1-qemu-bsd.py when a later layout is
 # GhostBSD's), the VM has 8 GiB of
 # RAM (the bootstrap's live system: 4 GB in an md), the NVMe 32 GiB and the
@@ -220,6 +226,10 @@ mkdir -p "$D"
 INTERNAL=$(cd "$D" && pwd)/internal.qcow2
 rm -f "$INTERNAL" "$W/lane.raw"
 qemu-img create -q -f qcow2 "$INTERNAL" "$NVME_SIZE"
+if [[ -n ${DIRTY_ESP:-} ]]; then
+    qemu-io -f qcow2 -c "write -P 0xa5 20480 260M" "$INTERNAL" >/dev/null
+    echo "  DIRTY_ESP: the NVMe's 260 MiB from sector 40 are 0xa5 bytes (the ESP's free clusters will be)"
+fi
 truncate -s "$LANE_SIZE" "$W/lane.raw"
 cp "$OVMF/OVMF_VARS_4M.fd" "$W/vars.fd"
 

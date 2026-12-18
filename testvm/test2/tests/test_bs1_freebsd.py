@@ -207,8 +207,24 @@ class EspImages(Fakes):
             self.assertIn("nda0p1 (an ESP) is mounted at /mnt/esp, but not from fstab", r.stdout)
             self.assertIn("unmount it, or add it to fstab", r.stdout)
 
+    def test_kept_fat_or_raw_says_which(self):
+        """bko-holt since 2026-12-18 says what it kept (esp_image_format):
+        a FAT's metadata and allocated clusters, or the whole partition."""
+        fat = {"version": 2, "kind": "fat", "fat": "FAT32", "allocated_clusters": 301, "stored_bytes": 9, "crc32": 1}
+        r = self.images(layout(esp(esp_image=self.IMG, esp_image_format=fat)))
+        self.assertEqual(r.stdout, "nda0p1: the ESP, not mounted: kept as an image by bko-holt (9 bytes in 2 runs: "
+                                   "its FAT32's metadata and 301 allocated clusters, free clusters written as zeros), "
+                                   "written back with the table\nrc 0\n", r.stderr)
+        raw = {"version": 2, "kind": "raw", "why": "a cluster chain loops", "stored_bytes": 9, "crc32": 1}
+        r = self.images(layout(esp(esp_image=self.IMG, esp_image_format=raw)))
+        self.assertIn("(9 bytes in 2 runs: the whole partition (a cluster chain loops))", r.stdout)
+
     def test_no_image_stops(self):
         for kw, why in (({"esp_image_too_big": True}, "more than bko-holt's 64 MiB of it isn't zeros"),
+                        ({"esp_image_too_big": True, "esp_image_format": {"version": 2, "kind": "fat", "fat": "FAT16"}},
+                         "more than bko-holt's 64 MiB of it is in use (its FAT16's metadata and allocated clusters)"),
+                        ({"esp_image_too_big": True, "esp_image_format": {"version": 2, "kind": "raw", "why": "it is NTFS or exFAT, not FAT"}},
+                         "more than bko-holt's 64 MiB of it isn't zeros (kept whole: it is NTFS or exFAT, not FAT)"),
                         ({}, "bko-holt kept no image of it")):
             r = self.images(layout(esp(**kw)))
             self.assertTrue(r.stdout.endswith("rc 1\n"), r.stdout + r.stderr)
@@ -230,12 +246,31 @@ class EspImages(Fakes):
         r = self.same(before, layout(esp(uuid="aaaa0000-0000-4000-8000-000000000001", esp_image=self.IMG)))
         self.assertEqual(r.stdout, "nda0p1: the same bytes as the backup's image (2 runs)\nrc 0\n", r.stderr)
         r = self.same(before, layout(esp(esp_image=self.IMG[:1])))
-        self.assertEqual(r.stdout, "nda0p1: its bytes differ from the backup's image\nrc 1\n", r.stderr)
+        self.assertEqual(r.stdout, "nda0p1: its bytes differ from the backup's image (first at offset 4096)\nrc 1\n", r.stderr)
+        # The same bytes cut into other runs are the same.
+        split = [{"offset": 0, "b64": "6zyQ"}, {"offset": 4096, "b64": "QlRY"}, {"offset": 4099, "b64": "QlRY"}]
+        r = self.same(before, layout(esp(esp_image=split)))
+        self.assertEqual(r.stdout, "nda0p1: the same bytes as the backup's image (2 runs)\nrc 0\n", r.stderr)
         r = self.same(before, layout(esp(mounted=["/boot/efi"]), fstab=FSTAB_ESP))
         self.assertEqual(r.stdout, "nda0p1: the backup kept its image; the restored system's dump has none\nrc 1\n", r.stderr)
         # Another partition's GUID is no match.
         r = self.same(before, layout(esp(uuid="bbbb0000-0000-4000-8000-000000000002", esp_image=self.IMG)))
         self.assertIn("rc 1", r.stdout)
+        # A FAT image of the restored ESP against the backup's whole-partition
+        # one: what it holds must be the backup's; the backup's bytes it
+        # doesn't hold (free clusters, now zeros) are no difference.
+        fat = {"version": 2, "kind": "fat"}
+        r = self.same(before, layout(esp(esp_image=self.IMG[:1], esp_image_format=fat)))
+        self.assertEqual(r.stdout, "nda0p1: the restored ESP's FAT and allocated clusters are the backup's "
+                                   "whole-partition image's bytes (1 runs; its free clusters now zeros)\nrc 0\n", r.stderr)
+        r = self.same(before, layout(esp(esp_image=[{"offset": 0, "b64": "6zyR"}], esp_image_format=fat)))
+        self.assertEqual(r.stdout, "nda0p1: its bytes differ from the backup's image (first at offset 2)\nrc 1\n", r.stderr)
+        # Both FAT images: they must be the same bytes, free clusters and all.
+        b2 = layout(esp(esp_image=self.IMG, esp_image_format=fat))
+        r = self.same(b2, layout(esp(esp_image=self.IMG[:1], esp_image_format=fat)))
+        self.assertIn("rc 1", r.stdout)
+        r = self.same(b2, layout(esp(esp_image=self.IMG, esp_image_format=fat)))
+        self.assertEqual(r.stdout, "nda0p1: the same bytes as the backup's image (2 runs, its FAT and allocated clusters)\nrc 0\n", r.stderr)
         # Nothing kept: nothing to compare.
         self.assertEqual(self.same(layout(esp(mounted=["/boot/efi"]), fstab=FSTAB_ESP), before).stdout, "rc 0\n")
 

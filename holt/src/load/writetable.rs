@@ -7,7 +7,8 @@
 //! and the boot areas its partitions held (`boot_code.image_b64`: FreeBSD's
 //! freebsd-boot) go back too, and so does each ESP the dump kept as its
 //! bytes (`esp_image`): its whole span is zeroed first (`zero_spans`), as
-//! the image holds only the source's non-zero runs.  SIZE is DEVICE's size
+//! the image holds only the source's non-zero runs (of a FAT, only in its
+//! metadata and allocated clusters: free ones come back zeros).  SIZE is DEVICE's size
 //! in bytes: a BSD's raw disk device doesn't seek to its end.
 
 use crate::bytes::{crc32, unbase64};
@@ -445,13 +446,41 @@ pub fn plan(disk: &Value, size: u64) -> Result<Vec<(u64, Vec<u8>)>, String> {
 /// `zero_spans`.  A chunk that can't be written as the source's (no
 /// offset, no or bad base64, bytes a bug report left out, an image that
 /// isn't a list) is refused: the span is zeroed first, so skipping one
-/// would leave the ESP empty or torn.
+/// would leave the ESP empty or torn.  A dump since 2026-12-18 says what
+/// the image is (`esp_image_format`: `other::ESP_IMAGE_VERSION`, kind
+/// `fat` for a FAT's metadata and allocated clusters, `raw` for all of
+/// it) and gives its checksum (`other::esp_crc_update`): another version,
+/// or bytes that don't match it (damaged, or a redacted copy's), are
+/// refused.  One without (an older dump's whole-partition image) loads as
+/// it always has.
 fn esp_writes(p: &Value, img: &Value, ss: u64, size: u64) -> Result<Vec<(u64, Vec<u8>)>, String> {
     let n = u(p, "number").unwrap_or(0);
     let bad = |why: String| format!("partition {n}'s esp_image: {why}");
     let chunks = img
         .as_array()
         .ok_or_else(|| bad("isn't a list of chunks".into()))?;
+    // (crc32, stored_bytes) the image must have, when it says.
+    let want = match p.get("esp_image_format") {
+        None => None,
+        Some(f) => {
+            let v = u(f, "version")
+                .ok_or_else(|| bad("its esp_image_format has no version".into()))?;
+            if v != crate::other::ESP_IMAGE_VERSION {
+                return Err(bad(format!(
+                    "its format is version {v}, and this bko-holt reads version {}",
+                    crate::other::ESP_IMAGE_VERSION
+                )));
+            }
+            match f.get("kind").and_then(Value::as_str) {
+                Some("fat" | "raw") => {}
+                k => return Err(bad(format!("its format's kind ({k:?}) isn't fat or raw"))),
+            }
+            let crc = u(f, "crc32")
+                .and_then(|c| u32::try_from(c).ok())
+                .ok_or_else(|| bad("its esp_image_format has no crc32".into()))?;
+            Some((crc, u(f, "stored_bytes")))
+        }
+    };
     let start = u(p, "start_lba")
         .unwrap_or(0)
         .checked_mul(ss)
@@ -482,11 +511,14 @@ fn esp_writes(p: &Value, img: &Value, ss: u64, size: u64) -> Result<Vec<(u64, Ve
     list.sort_by_key(|&(off, _)| off);
     let mut out: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut prev_end = 0u64;
+    let (mut crc, mut stored) = (0u32, 0u64);
     for (off, b64) in list {
         let b = unbase64(b64).ok_or_else(|| bad(format!("the chunk at {off} isn't base64")))?;
         if b.is_empty() {
             continue;
         }
+        crc = crate::other::esp_crc_update(crc, off, &b);
+        stored += b.len() as u64;
         let end = off
             .checked_add(b.len() as u64)
             .ok_or("ESP image chunk overflows offset")?;
@@ -519,6 +551,14 @@ fn esp_writes(p: &Value, img: &Value, ss: u64, size: u64) -> Result<Vec<(u64, Ve
         };
         let i = (abs - *at) as usize;
         buf[i..i + b.len()].copy_from_slice(&b);
+    }
+    if let Some((want_crc, want_len)) = want {
+        if want_len.is_some_and(|l| l != stored) || crc != want_crc {
+            return Err(bad(format!(
+                "its {stored} bytes' CRC-32 is {crc:#010x}, and the dump's is {want_crc:#010x} ({} bytes): the image is damaged (or a redacted copy), so the ESP can't be written back",
+                want_len.map_or("?".to_string(), |l| l.to_string())
+            )));
+        }
     }
     Ok(out)
 }
@@ -1358,3 +1398,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod esp_tests;

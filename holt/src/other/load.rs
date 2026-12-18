@@ -707,13 +707,26 @@ fn imaged_esps(layout: &Layout, d: &Disk) -> String {
         .map(|p| p.name.as_str())
         .collect();
     if names.is_empty() {
-        String::new()
-    } else {
-        format!(
-            ", and the ESP {} as the source's bytes (zeroed whole, then its non-zero runs)",
-            names.join(", ")
-        )
+        return String::new();
     }
+    // A dump since 2026-12-18 keeps only a FAT's metadata and allocated
+    // clusters (other::esp_image); an older one, and anything not FAT,
+    // the whole partition.
+    let fat = d.parts.iter().any(|p| {
+        layout.device(&p.name).is_some_and(|v| {
+            v.get("esp_image").is_some()
+                && v.at(&["esp_image_format", "kind"]).and_then(Value::as_str) == Some("fat")
+        })
+    });
+    format!(
+        ", and the ESP {} as the source's bytes (zeroed whole, then its non-zero runs{})",
+        names.join(", "),
+        if fat {
+            " in its FAT's metadata and allocated clusters: free clusters stay zeros"
+        } else {
+            ""
+        }
+    )
 }
 
 impl Builder<'_> {

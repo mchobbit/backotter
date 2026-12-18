@@ -423,11 +423,16 @@ check_coverage() {
 
 # bsd_esp_images LAYOUT: each ESP (FAT on an EFI system partition) the
 # dump found not mounted must be kept as its image (esp_image), else the
-# restore would make it an empty FAT: one over 4 GiB, or with more than
-# bko-holt's 64 MiB of non-zero bytes (esp_image_too_big), stops it.  One
-# the dump found mounted must be mounted from fstab (a line resolving to it,
-# or at one of its mount points): bko-holt keeps no image of a mounted ESP,
-# and FreeBSD's restore mounts only what fstab lists, so one mounted by hand
+# restore would make it an empty FAT: one over 4 GiB, or whose image would
+# be over bko-holt's 64 MiB (esp_image_too_big), stops it.  The 64 MiB are
+# the bytes stored: of a FAT, its metadata and allocated clusters only
+# (esp_image_format kind fat: leftover bytes in free clusters aren't kept,
+# and come back zeros), else (kind raw: not a FAT bko-holt reads, or its
+# chains are damaged) the partition's non-zero bytes; holt decides, and
+# this reads its answer, so the two can't disagree.  One the dump found
+# mounted must be mounted from fstab (a line resolving to it, or at one of
+# its mount points): bko-holt keeps no image of a mounted ESP, and
+# FreeBSD's restore mounts only what fstab lists, so one mounted by hand
 # would come back empty; that stops it too.  Prints a line for each one
 # kept, nothing when none is unmounted.
 bsd_esp_images() {
@@ -453,12 +458,26 @@ for d in disks or []:
                 bad.append(f"{name} (an ESP) is mounted at {', '.join(map(str, at))}, but not from fstab: bko-holt keeps no image of a mounted ESP, and the restore mounts only what fstab lists, so it would come back empty; unmount it, or add it to fstab")
             continue
         img = p.get("esp_image")
+        fmt = p.get("esp_image_format") if isinstance(p.get("esp_image_format"), dict) else {}
+        kind = fmt.get("kind")
         if p.get("esp_image_too_big") or img is None:
-            why = "more than bko-holt's 64 MiB of it isn't zeros" if p.get("esp_image_too_big") else "bko-holt kept no image of it (over 4 GiB?)"
+            if not p.get("esp_image_too_big"):
+                why = "bko-holt kept no image of it (over 4 GiB?)"
+            elif kind == "fat":
+                why = f"more than bko-holt's 64 MiB of it is in use (its {fmt.get('fat') or 'FAT'}'s metadata and allocated clusters)"
+            elif kind == "raw":
+                why = f"more than bko-holt's 64 MiB of it isn't zeros (kept whole: {fmt.get('why') or 'not a FAT bko-holt reads'})"
+            else:
+                why = "more than bko-holt's 64 MiB of it isn't zeros"
             bad.append(f"{name} (an ESP) isn't mounted, so it isn't in the backup, and {why}: the restore would make it empty; mount it from fstab")
             continue
         n = sum(len(base64.b64decode(c.get("b64") or "")) for c in img)
-        print(f"{name}: the ESP, not mounted: kept as an image by bko-holt ({n} bytes in {len(img)} runs), written back with the table")
+        what = ""
+        if kind == "fat":
+            what = f": its {fmt.get('fat') or 'FAT'}'s metadata and {fmt.get('allocated_clusters', '?')} allocated clusters, free clusters written as zeros"
+        elif kind == "raw":
+            what = f": the whole partition ({fmt.get('why') or 'not a FAT bko-holt reads'})"
+        print(f"{name}: the ESP, not mounted: kept as an image by bko-holt ({n} bytes in {len(img)} runs{what}), written back with the table")
 if bad:
     print("; ".join(bad))
     sys.exit(1)
@@ -466,30 +485,78 @@ PY
 }
 
 # bsd_esp_images_same BEFORE AFTER: every ESP image the backup's layout kept
-# (bsd_esp_images) is the restored system's own dump's, byte for byte (the
-# same partition, by its GUID).
+# (bsd_esp_images) is the restored system's own dump's (the same partition,
+# by its GUID): the same bytes at the same offsets, however the runs are
+# cut.  Of a FAT (esp_image_format kind fat) that is its boot sector,
+# FSInfo, FATs, root directory and every allocated cluster, so its files;
+# free clusters are zeros after the restore, where the source may have had
+# an earlier install's bytes, and neither image holds them.  A backup's
+# image of the whole partition (kind raw, or none: bko-holt before
+# 2026-12-18) against the restored ESP's FAT image: every byte the latter
+# holds is the backup's (the backup's bytes in free clusters are the ones
+# that legitimately came back as zeros).
 bsd_esp_images_same() {
     python3 - "$1" "$2" <<'PY'
-import json, sys
+import base64, json, sys
 def esps(path):
     out = {}
     for d in json.load(open(path))["storage"].get("disks") or []:
         for p in d.get("partitions") or []:
             if p.get("esp_image") is not None:
-                out[(p.get("uuid") or p.get("name") or "?").lower()] = (p.get("name"), p["esp_image"])
+                fmt = p.get("esp_image_format") if isinstance(p.get("esp_image_format"), dict) else {}
+                out[(p.get("uuid") or p.get("name") or "?").lower()] = (p.get("name"), p["esp_image"], fmt.get("kind"))
     return out
+def runs(img):
+    """The image's bytes as merged (offset, bytes) runs, in order."""
+    out = []
+    for off, b in sorted((int(c.get("offset") or 0), base64.b64decode(c.get("b64") or "")) for c in img):
+        if not b:
+            continue
+        if out and out[-1][0] + len(out[-1][1]) == off:
+            out[-1] = (out[-1][0], out[-1][1] + b)
+        else:
+            out.append((off, b))
+    return out
+def within(small, big):
+    """None if every byte of SMALL is BIG's at its offset (zeros where BIG
+    has none), else the first offset where not.  Both sorted, apart."""
+    j = 0
+    for off, b in small:
+        pos, end = off, off + len(b)
+        while pos < end:
+            while j < len(big) and big[j][0] + len(big[j][1]) <= pos:
+                j += 1
+            if j < len(big) and big[j][0] <= pos:
+                boff, bb = big[j]
+                hi = min(end, boff + len(bb))
+                x, y = b[pos - off:hi - off], bb[pos - boff:hi - boff]
+            else:
+                hi = min(end, big[j][0]) if j < len(big) else end
+                x = b[pos - off:hi - off]
+                y = bytes(len(x))
+            if x != y:
+                return pos + next(i for i in range(len(x)) if x[i] != y[i])
+            pos = hi
+    return None
 before, after = esps(sys.argv[1]), esps(sys.argv[2])
 fails = 0
-for k, (name, img) in sorted(before.items()):
+for k, (name, img, kind) in sorted(before.items()):
     got = after.get(k)
     if got is None:
         print(f"{name}: the backup kept its image; the restored system's dump has none")
         fails += 1
-    elif got[1] != img:
-        print(f"{name}: its bytes differ from the backup's image")
-        fails += 1
+        continue
+    b, a = runs(img), runs(got[1])
+    if a == b:
+        print(f"{name}: the same bytes as the backup's image ({len(b)} runs{', its FAT and allocated clusters' if kind == 'fat' else ''})")
+    elif kind != "fat" and got[2] == "fat" and within(a, b) is None:
+        print(f"{name}: the restored ESP's FAT and allocated clusters are the backup's whole-partition image's bytes ({len(a)} runs; its free clusters now zeros)")
     else:
-        print(f"{name}: the same bytes as the backup's image ({len(img)} runs)")
+        where = within(a, b)
+        if where is None:
+            where = within(b, a)
+        print(f"{name}: its bytes differ from the backup's image" + (f" (first at offset {where})" if where is not None else ""))
+        fails += 1
 sys.exit(1 if fails else 0)
 PY
 }

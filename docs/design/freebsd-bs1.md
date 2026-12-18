@@ -1213,6 +1213,30 @@ bsd_esp_images stops on the same case in the layout; verify checks each
 kept image came back byte for byte.  Until the user approves it and the
 `--stock-esp` QEMU rehearsal passes, the fstab line stays the default.
 
+**R1 on the A100: free clusters (user-approved, 2026-12-18).**  The
+A100's GhostBSD ESP (260 MiB, 1.3 MB of files) holds over 64 MiB of an
+earlier install's bytes in its free clusters, so phase1 stopped ("more
+than bko-holt's 64 MiB of it isn't zeros").  The image of a FAT ESP now
+holds only its metadata (reserved sectors with the boot sector, FSInfo
+and backup boot sector; every FAT; FAT12/16's root directory) and its
+allocated clusters (a FAT entry neither free nor bad in any FAT copy),
+plus anything past the last whole cluster (`holt/src/fatfs/used.rs`);
+free and bad clusters aren't stored and come back as zeros (write-table
+zeroes the whole span first, as before).  The 64 MiB cap is on the bytes
+stored.  Each image now says what it is (`esp_image_format`: version 2,
+kind `fat` with the FAT type and cluster counts, or kind `raw` with why:
+not a sane FAT12/16/32, exFAT, NTFS, a FAT over 32 MiB, or a chain in the
+active FAT that loops, is cross-linked, leaves the volume or runs into a
+free cluster; those are kept whole, never guessed at), its stored bytes
+and a CRC-32 over its runs; write-table refuses another version, an
+unknown kind or a mismatching checksum (damaged, or a redacted copy) before
+writing anything, and loads a dump without one (the whole partition's
+non-zero runs) as before.  Every family that images an ESP (FreeBSD,
+illumos, NetBSD/OpenBSD, Haiku, offline) gets it.  bsd_esp_images reads
+holt's answer (and says fat or raw); bsd_esp_images_same compares the
+merged bytes, and a backup's whole-partition image against the restored
+ESP's FAT image by the bytes the latter holds.
+
 ## FreeBSD 15.2
 
 **2026-12-18: the lane takes 15.2 as a choice; QEMU PASS for every layout;

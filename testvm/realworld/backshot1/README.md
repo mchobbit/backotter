@@ -2456,9 +2456,20 @@ Two deviations from what a user gets, both named in the run's notes:
   table.  adopt says so (`not mounted ... kept as an image by bko-holt`);
   the preflight lets the unmounted FAT by when it is on an EFI system
   partition and stops if the layout has no image of it
-  (bs1-common-freebsd's `bsd_esp_images`: over 4 GiB, or more than 64 MiB
-  of non-zero bytes); verify checks the restored system's own dump has the
-  same image, byte for byte.  An ESP mounted by hand with no fstab line,
+  (bs1-common-freebsd's `bsd_esp_images`: over 4 GiB, or an image over
+  64 MiB).  The image of a FAT holds only its metadata (boot sector,
+  FSInfo, backup boot sector, reserved sectors, both FATs, a FAT12/16's
+  root directory) and its allocated clusters (`esp_image_format` kind
+  `fat`, user, 2026-12-18): free clusters aren't stored and come back as
+  zeros, so an earlier install's leftovers in them (the A100's GhostBSD
+  ESP: 260 MiB, 1.3 MB of files, over 64 MiB of old bytes) neither count
+  against the 64 MiB nor return; the 64 MiB are the bytes stored.  A FAT
+  bko-holt can't read, or whose chains are damaged (a loop, a cross-link,
+  a chain into a free cluster), is kept whole as before (kind `raw`, with
+  why).  verify checks the restored system's own dump has the same image:
+  the same bytes in its FAT and allocated clusters, so the same files; the
+  free clusters' old bytes legitimately differ (zeros now), and neither
+  image holds them.  An ESP mounted by hand with no fstab line,
   by any of its names (`/dev/nda0p1`, `/dev/gpt/...`, `/dev/gptid/...`,
   `/dev/msdosfs/...`), is refused by adopt (`bsd_esp_check`) and the
   preflight (`bsd_esp_images`): bko-holt keeps no image of a mounted ESP,

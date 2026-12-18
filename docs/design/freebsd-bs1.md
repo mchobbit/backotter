@@ -1247,6 +1247,14 @@ back, and its image's CRC-32 is the backup's.  A bsdinstall FAT32 ESP
 (freebsd15-geli's, 260 MiB, 512-byte clusters) passes
 `real_esps_round_trip` (1.3 MB stored; dirtied, the same image).
 
+- 2026-12-18, the stock-ESP A100 run: verify failed on one unexpected
+  change, `var/db/ntp/ntpd.drift`. FreeBSD 15 runs ntpd as the ntpd user
+  with its drift file in /var/db/ntp (the PID file's directory), not
+  /var/db/ntpd.drift, and ntpd writes it only once it has a frequency
+  estimate, then hourly, so the QEMU rehearsals and F13's first A100 cycle
+  didn't see it; plain FreeBSD 15.1 rounds run no ntpd. It joined
+  FREEBSD_EXPECTED (the old path stays for older installs).
+
 ## FreeBSD 15.2
 
 **2026-12-18: the lane takes 15.2 as a choice; QEMU PASS for every layout;

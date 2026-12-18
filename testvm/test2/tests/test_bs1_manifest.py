@@ -827,7 +827,9 @@ class FreeBsdChurn(unittest.TestCase):
     BOOT = ["var/run/dmesg.boot", "var/run/ld-elf.so.hints", "boot/entropy", "var/db/entropy/saved-entropy.1",
             "var/db/dhclient.leases.vtnet0", "root/.sh_history", "entropy", "var/db/pkg/local.sqlite-shm",
             # GhostBSD's (F13): ntpd's PID file, pkg_triggers' writes to the package database.
-            "var/db/ntp/ntpd.pid", "var/db/pkg/local.sqlite", "var/db/pkg/local.sqlite-wal"]
+            "var/db/ntp/ntpd.pid", "var/db/pkg/local.sqlite", "var/db/pkg/local.sqlite-wal",
+            # FreeBSD 15's ntpd drift file (the stock-ESP A100 run, 2026-12-18).
+            "var/db/ntp/ntpd.drift"]
 
     def setUp(self):
         self.t = Path(tempfile.mkdtemp())
@@ -864,6 +866,13 @@ class FreeBsdChurn(unittest.TestCase):
         rc, out = self.compare(lambda: put(self.root, "etc/rc.conf", "other\n"))
         self.assertEqual(rc, 1, out)
         self.assertIn("changed: etc/rc.conf", out)
+
+    def test_ntp_drift_alone_in_its_dir(self):
+        rc, out = self.compare(lambda: put(self.root, "var/db/ntp/ntpd.drift", "-12.345\n"))
+        self.assertEqual(rc, 0, out)
+        rc, out = self.compare(lambda: put(self.root, "var/db/ntp/other", "x\n"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("var/db/ntp/other", out)
 
     def test_zfs_exports_new_mtime_alone(self):
         put(self.root, "etc/zfs/exports", "/d\n")

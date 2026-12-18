@@ -2354,7 +2354,12 @@ GUIX_REMADE = ["etc/*", "bin/sh", "usr/bin/env"]
 # history, mounttab and ntpd's drift none (no login shell, no NFS, no ntpd
 # there), and they stay for the A100, where a person logs in.  GhostBSD
 # (F13's rehearsal, 2026-12-17): ntpd is on, and FreeBSD 15's rc.d/ntpd
-# keeps its PID file in /var/db/ntp; and pkg's rc.d/pkg_triggers (pkg 2.9,
+# keeps its PID file in /var/db/ntp, and its drift file there too (FreeBSD
+# 15 runs ntpd as the ntpd user with /var/db/ntp/ntpd.drift; the old
+# /var/db/ntpd.drift stays listed for older installs).  ntpd writes the
+# drift only once it has a frequency estimate (after some time up, then
+# hourly), so the short QEMU runs and F13's first A100 cycle didn't see it;
+# the stock-ESP A100 run (2026-12-18) did.  And pkg's rc.d/pkg_triggers (pkg 2.9,
 # which adopt's install brings: pkg upgrades itself first) runs `pkg
 # triggers` at every boot while /var/db/pkg/triggers holds a deferred
 # trigger, as GhostBSD's image ships one that never clears, so the package
@@ -2367,7 +2372,7 @@ FREEBSD_REMADE = ["etc/zfs/exports"]
 FREEBSD_EXPECTED = ["entropy", "boot/entropy", "var/db/entropy/*", "var/run/*", "var/db/dhclient.leases.*", "root/.sh_history",
                     "home/*/.sh_history", "var/db/mounttab", "boot/zfs/zpool.cache", "var/db/ntpd.drift",
                     "var/db/pkg/local.sqlite-shm", ".sujournal", "*/.sujournal", "var/db/ntp/ntpd.pid",
-                    "var/db/pkg/local.sqlite", "var/db/pkg/local.sqlite-wal"]
+                    "var/db/pkg/local.sqlite", "var/db/pkg/local.sqlite-wal", "var/db/ntp/ntpd.drift"]
 # The boot-pool layout (15.x's ZFSBOOT_BOOT_POOL, BackShot1's zfs-bootpool-geli,
 # family F): /boot is a link into the boot pool's boot/, mounted at
 # /bootpool, so the kernel is at bootpool/boot/kernel/kernel and a boot's

@@ -276,7 +276,7 @@ case $PLATFORM in
     # dependency listing") and leaves it, so cargo can't load.  cargo
     # --version checks that it loads.
     dragonfly) VM=dragonfly6 RUST='export ASSUME_ALWAYS_YES=yes; pkg upgrade -y && pkg install -y rust && cargo --version' ;;
-    illumos) VM=omnios58 RUST='pkg install -q ooce/developer/rust developer/gcc14; s=$?; [ $s -eq 0 ] || [ $s -eq 4 ]' ;;
+    illumos) VM=omnios60 RUST='pkg install -q ooce/developer/rust developer/gcc14; s=$?; [ $s -eq 0 ] || [ $s -eq 4 ]' ;;
     haiku) VM=haiku6 RUST='pkgman install -y rust_bin gcc binutils haiku_devel' GUEST_PATH=/bin:/boot/system/bin:/boot/system/non-packaged/bin
         export VM_USER=user ;;   # Haiku's uid 0
     *) echo "build-holt: PLATFORM: $PLATFORMS" >&2; exit 2 ;;

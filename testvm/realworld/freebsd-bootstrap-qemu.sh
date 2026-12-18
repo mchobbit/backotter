@@ -63,8 +63,11 @@
 # \EFI\ghostbsd\BOOTX64.EFI, os-release ID=ghostbsd, the user tester and no
 # Setup Station, lightdm running, ifconfig_vtnet0 DHCP and 22/tcp through
 # ipfw, / zroot/ROOT/default (one BE), swap on nda0p3 (glabel swap0), /boot/efi nda0p1
-# from fstab.  With a GhostBSD layout in LAYOUTS, or WITH_GHOSTBSD=1 (set
-# by bs1-qemu-bsd.py when a later layout is GhostBSD's), the VM has 8 GiB of
+# from fstab; with GHOSTBSD_STOCK_ESP=1 (bs1-qemu-bsd.py --stock-esp), the
+# bootstrap's --stock-esp, a stock install's ESP: no fstab line, nda0p1 not
+# mounted (bko-holt keeps it as an image).  With a GhostBSD layout in
+# LAYOUTS, or WITH_GHOSTBSD=1 (set by bs1-qemu-bsd.py when a later layout is
+# GhostBSD's), the VM has 8 GiB of
 # RAM (the bootstrap's live system: 4 GB in an md), the NVMe 32 GiB and the
 # lane drive 32 GiB (the ISO, 4.1 GB, and the runs).  Every boot runs under
 # testvm/console-boot.py, which types the passphrase at any GELI prompt; the
@@ -107,6 +110,8 @@ for l in "${layouts[@]}"; do
     case $l in zfs | ufs | zfs-geli | zfs-bootpool-geli) ;; ghostbsd-zfs) WITH_GHOSTBSD=1 ;; *) die "no layout \"$l\" (zfs, ufs, zfs-geli, zfs-bootpool-geli, ghostbsd-zfs)" ;; esac
 done
 GHOSTBSD_MEDIA=${GHOSTBSD_MEDIA:-$HOME/backotter-work/img-media/ghostbsd}
+STOCK_ESP=
+[[ ${GHOSTBSD_STOCK_ESP:-} != 1 ]] || STOCK_ESP=--stock-esp
 MEM=4096 NVME_SIZE=24G LANE_SIZE=8G GISO=
 if [[ ${WITH_GHOSTBSD:-} == 1 ]]; then
     MEM=8192 NVME_SIZE=32G LANE_SIZE=32G
@@ -312,7 +317,7 @@ for L in "${layouts[@]}"; do
     c=rescue; [[ $L == "${layouts[0]}" ]] || c=rescue-$L
     # The layout's bootstrap: FreeBSD's, or GhostBSD's (ghostbsd-zfs).
     if [[ $L == ghostbsd-* ]]; then
-        bs=ghostbsd-bootstrap.sh run="mdo sh $B/ghostbsd/ghostbsd-bootstrap.sh $SERIAL ${L#ghostbsd-} $B/ghostbsd/media $B/keys $HOSTNAME_"
+        bs=ghostbsd-bootstrap.sh run="mdo sh $B/ghostbsd/ghostbsd-bootstrap.sh $SERIAL ${L#ghostbsd-} $B/ghostbsd/media $B/keys $HOSTNAME_${STOCK_ESP:+ $STOCK_ESP}"
         rf=/var/run/backotter/ghostbsd-install ok=BKO-GHOSTBSD-INSTALL-OK label=GhostBSD file='nda0p1:/efi/ghostbsd/bootx64.efi' limit=3600
         media="$B/ghostbsd/media/${GISO##*/}" tmpw=/tmp/bko-bs1-ghost
     else
@@ -389,7 +394,11 @@ for L in "${layouts[@]}"; do
     # (zfsboot mounts it by its GPT label, /dev/gpt/efiboot0.)
     # (zfs-bootpool-geli: /boot is the link to bootpool/boot, so mount -p
     # shows /bootpool/boot/efi; its fstab entry is late, freebsd-bootstrap.sh.)
-    check "$L: the ESP at /boot/efi" sh -c "grep -qE '^/dev/(nda0p[0-9]+|gpt/efiboot0)[[:space:]]+(/bootpool)?/boot/efi[[:space:]]+msdosfs' '$W/$L-facts.txt'"
+    if [[ $L == ghostbsd-* && -n $STOCK_ESP ]]; then
+        check "$L: the ESP not mounted, as a stock install (--stock-esp)" sh -c "! grep -qE '^/dev/nda0p1[[:space:]]' '$W/$L-facts.txt' && ! grep -qE '^FSTAB [^#]*[[:space:]]/boot/efi[[:space:]]' '$W/$L-facts.txt'"
+    else
+        check "$L: the ESP at /boot/efi" sh -c "grep -qE '^/dev/(nda0p[0-9]+|gpt/efiboot0)[[:space:]]+(/bootpool)?/boot/efi[[:space:]]+msdosfs' '$W/$L-facts.txt'"
+    fi
     case $L in
     ghostbsd-zfs) bes=$(on root 'bectl list -H | wc -l' </dev/null | tr -d ' ' || true)
         f=$W/$L-facts.txt
@@ -397,7 +406,7 @@ for L in "${layouts[@]}"; do
         # (pc-sysinstall labels the swap: /dev/label/swap0 on nda0p3.)
         check "ghostbsd-zfs: / is zroot/ROOT/default, one BE ($bes), swap on nda0p3 (label/swap0)" \
             sh -c "grep -qE '^zroot/ROOT/default[[:space:]]+/[[:space:]]+zfs' '$f' && grep -qE '^/dev/label/swap0[[:space:]]' '$f' && grep -qE '^GLABEL +label/swap0 +N/A +nda0p3\$' '$f' && test '$bes' = 1"
-        check "ghostbsd-zfs: /boot/efi is nda0p1, from fstab" grep -qE '^FSTAB /dev/nda0p1[[:space:]]+/boot/efi[[:space:]]+msdosfs' "$f"
+        [[ -n $STOCK_ESP ]] || check "ghostbsd-zfs: /boot/efi is nda0p1, from fstab" grep -qE '^FSTAB /dev/nda0p1[[:space:]]+/boot/efi[[:space:]]+msdosfs' "$f"
         check "ghostbsd-zfs: the user tester, and Setup Station off (no rc.conf.d/initial_setup)" \
             sh -c "grep -q '^TESTER uid=' '$f' && ! grep -qx 'RCCONFD initial_setup' '$f'"
         check "ghostbsd-zfs: lightdm running, nobody logged in by it" sh -c "grep -qx 'PROC lightdm' '$f' && ! grep -qE '^LIGHTDM autologin-user=.+' '$f'"

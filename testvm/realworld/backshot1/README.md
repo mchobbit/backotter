@@ -2414,12 +2414,23 @@ which stops: `zpool destroy bkoghostlive; mdconfig -d -u N` first.
 
 Two deviations from what a user gets, both named in the run's notes:
 
-- **The ESP in fstab** (`/dev/nda0p1 /boot/efi msdosfs`).  pc-sysinstall's
-  native-loader path never puts it there, and bko-holt keeps no image of an
-  unmounted FreeBSD ESP, so a stock install's restore would come back with
-  an empty ESP (F13's R1, a bko-holt gap waiting for the user's decision).
-  adopt and the preflight refuse the stock layout; `--stock-esp` installs
-  it, for that refusal's rehearsal.
+- **The ESP in fstab** (`/dev/nda0p1 /boot/efi msdosfs`), the default
+  install: its files are then in the backup.  pc-sysinstall's
+  native-loader path never puts it there; `--stock-esp` leaves it out, the
+  user's real layout, which is supported too (F13's R1): bko-holt's dump
+  keeps an unmounted ESP as its image (`esp_image`, as for illumos, the
+  labelled BSDs and Haiku) and load writes it back with the partition
+  table.  adopt says so (`not mounted ... kept as an image by bko-holt`);
+  the preflight lets the unmounted FAT by when it is on an EFI system
+  partition and stops if the layout has no image of it
+  (bs1-common-freebsd's `bsd_esp_images`: over 4 GiB, or more than 64 MiB
+  of non-zero bytes); verify checks the restored system's own dump has the
+  same image, byte for byte.  An ESP mounted by hand with no fstab line,
+  by any of its names (`/dev/nda0p1`, `/dev/gpt/...`, `/dev/gptid/...`,
+  `/dev/msdosfs/...`), is refused by adopt (`bsd_esp_check`) and the
+  preflight (`bsd_esp_images`): bko-holt keeps no image of a mounted ESP,
+  and the restore mounts only what fstab lists, so it would come back
+  empty; unmount it, or add it to fstab.
 - **`--no-drm`**, only if the first boot hangs in drm-kmod: xconfig off,
   so no i915kms; X on the EFI framebuffer.  Without it the install is as
   GhostBSD ships it: xconfig loads i915kms at every boot.
@@ -2441,6 +2452,9 @@ and its first boot) or `bs1-qemu-bsd.py --layouts zfs,ghostbsd-zfs ...`
 (the whole cycle; GhostBSD first needs `--tool-root`), with
 `GHOSTBSD_MEDIA` (default `~/backotter-work/img-media/ghostbsd/`) holding
 the ISO and its `.sha256`: 8 GiB of RAM, a 32 GiB NVMe and lane drive.
+`bs1-qemu-bsd.py --stock-esp` (`GHOSTBSD_STOCK_ESP=1` for
+freebsd-bootstrap-qemu.sh alone) installs with `--stock-esp` and checks
+the ESP is in no fstab line and not mounted.
 
 ## Network repository
 

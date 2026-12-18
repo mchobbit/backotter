@@ -1821,6 +1821,154 @@ mod tests {
         );
     }
 
+    /// An ESP that isn't mounted (GhostBSD's pc-sysinstall puts none in
+    /// fstab) is kept as its bytes (`esp_image`), as the other systems'
+    /// dumps keep theirs, so load writes it back with the table; a mounted
+    /// one (bsdinstall's /boot/efi, in the backup) isn't, its record as
+    /// before.
+    #[test]
+    fn dump_images_an_unmounted_esp_only() {
+        // A FAT that fits p1's 60 sectors: one sector per FAT, 16 root
+        // entries (so FAT12, as the probe counts its clusters).
+        let mut fat = probe::fat::sample::fat16(60, 0x1a2b_3c4d, "EFISYS");
+        fat[17..19].copy_from_slice(&16u16.to_le_bytes());
+        fat[22..24].copy_from_slice(&1u16.to_le_bytes());
+        for mounted in [true, false] {
+            let (t, r) = freebsd_ufs_on_geli();
+            // p1, the ESP: LBA 40-99.
+            let mut img = std::fs::read(t.p("/dev/vtbd0")).unwrap();
+            img[40 * 512..100 * 512].copy_from_slice(&fat);
+            t.file("/dev/vtbd0", &img);
+            let r = if mounted {
+                r
+            } else {
+                t.file("/etc/fstab", "/dev/vtbd0p3.eli\t/\tufs\trw\t1\t1\n/dev/vtbd0p2.eli\tnone\tswap\tsw\t0\t0\n");
+                r.with("mount -p", "/dev/vtbd0p3.eli\t/\tufs\trw\t1 1\n")
+            };
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let v = freebsd::report(&sys, super::super::Family::FreeBsd, None, "x");
+            let p = |i: &str| {
+                v.at(&["storage", "disks", "0", "partitions", i])
+                    .cloned()
+                    .unwrap()
+            };
+            let p1 = p("0");
+            assert_eq!(
+                p1.at(&["content", "type"]).and_then(Value::as_str),
+                Some("vfat")
+            );
+            for i in ["1", "2"] {
+                assert!(p(i).get("esp_image").is_none(), "{i}");
+            }
+            if mounted {
+                assert!(!v.pretty().contains("esp_image"), "{}", v.pretty());
+                assert_eq!(
+                    p1.get("mounted_at").and_then(Value::as_array).map(Vec::len),
+                    Some(1)
+                );
+                continue;
+            }
+            assert_eq!(p1.get("esp_image_too_big"), None);
+            let Some(Value::Arr(chunks)) = p1.get("esp_image") else {
+                panic!("no esp_image: {}", p1.pretty());
+            };
+            // The chunks, where they were, are the partition's bytes.
+            let mut back = vec![0u8; fat.len()];
+            for c in chunks {
+                let off = usize::try_from(c.get("offset").and_then(Value::as_u64).unwrap()).unwrap();
+                let b = crate::bytes::unbase64(c.get("b64").and_then(Value::as_str).unwrap()).unwrap();
+                back[off..off + b.len()].copy_from_slice(&b);
+            }
+            assert!(back == fat);
+        }
+    }
+
+    /// Load of a FreeBSD dump whose ESP was kept as its bytes: the
+    /// partition stage writes them with the table (write-table reads the
+    /// layout's `esp_image`, its why says so, the ESP zeroed whole first),
+    /// so the format stage makes no FAT there (a newfs_msdos would leave it
+    /// empty) and nothing mounts it; the same dump with the ESP mounted
+    /// formats and mounts it as before, its write-table no ESP's.
+    #[test]
+    fn an_imaged_esp_is_written_not_formatted() {
+        use crate::load::Stage;
+        let text = std::fs::read_to_string(format!(
+            "{}/tests/corpus/freebsd15-geli/src.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let k = [
+            "--key-file",
+            "vtbd0p3=/k/geli.pass",
+            "--repo",
+            "/root/repo",
+            "--password-file",
+            "/root/pw",
+            "--archiver",
+            "/root/rustic-bko",
+        ];
+        let esp_fmt = |f: &[String]| {
+            f.iter()
+                .any(|x| x.starts_with("newfs_msdos") && x.contains("/dev/vtbd1p1"))
+        };
+        // write-table's why, in the partition stage: whether it writes an
+        // imaged ESP (other/load.rs's imaged_esps).
+        let table_why = |b: &crate::load::commands::Built| -> String {
+            let w: Vec<&str> = b
+                .stage(Stage::Partition)
+                .iter()
+                .filter(|c| c.argv.iter().any(|a| a.contains(" write-table ")))
+                .filter_map(|c| c.why.as_deref())
+                .collect();
+            assert_eq!(w.len(), 1, "{w:?}");
+            w[0].to_string()
+        };
+        let b = plan(j(&text), &k);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        assert!(esp_fmt(&stage(&b, Stage::Format)), "{:?}", stage(&b, Stage::Format));
+        assert!(stage(&b, Stage::Mount).iter().any(|x| x.ends_with(" /mnt/bko-target/boot/efi")));
+        let w = table_why(&b);
+        assert!(!w.contains("ESP"), "{w}");
+        // The ESP not mounted: not in mounts or fstab, imaged.
+        let mut v = j(&text);
+        let p1 = at_mut(&mut v, &["storage", "disks", "0", "partitions", "0"]);
+        put(p1, "mounted_at", Value::Arr(vec![]));
+        put(
+            p1,
+            "esp_image",
+            j(r#"[{"offset": 0, "b64": "6zyQ"}, {"offset": 4096, "b64": "QlRY"}]"#),
+        );
+        for k in ["mounts", "fstab"] {
+            let Value::Arr(a) = at_mut(&mut v, &["storage", k]) else {
+                unreachable!()
+            };
+            let n = a.len();
+            a.retain(|m| {
+                m.get("target").or_else(|| m.get("file")).and_then(Value::as_str)
+                    != Some("/boot/efi")
+            });
+            assert_eq!(a.len(), n - 1, "{k}");
+        }
+        let b = plan(v, &k);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let f = stage(&b, Stage::Format);
+        assert!(!esp_fmt(&f), "{f:?}");
+        assert!(!f.iter().any(|x| x.contains("vtbd1p1")), "{f:?}");
+        assert!(
+            b.notes
+                .iter()
+                .any(|n| n == "vtbd0p1: the ESP, written as the source's with the partition table"),
+            "{:?}",
+            b.notes
+        );
+        let m = stage(&b, Stage::Mount);
+        assert!(!m.iter().any(|x| x.contains("boot/efi")), "{m:?}");
+        assert_eq!(
+            table_why(&b),
+            "vtbd0 -> /dev/vtbd1: the source's table, GUIDs and boot code exactly, and the ESP vtbd0p1 as the source's bytes (zeroed whole, then its non-zero runs)"
+        );
+    }
+
     #[test]
     fn a_pool_on_geli_is_the_providers() {
         // The guest's pool: its vdev is vtbd0p3.eli, a member under that

@@ -1101,7 +1101,8 @@ What was built:
 
 Open: R1 (bko-holt keeps no image of an unmounted FreeBSD ESP: the user
 chooses between the fstab line, built as the default and named as a
-deviation, and the holt fix), the QEMU rehearsal (R2's chroot NVRAM path,
+deviation, and the holt fix; the holt fix is now built, uncommitted on
+2026-12-18, see "R1's holt fix" below), the QEMU rehearsal (R2's chroot NVRAM path,
 R3's memory, R4's packages, R5's SSH delay, R6/R7's first boot, the churn
 list), then the A100 cycle.
 
@@ -1191,6 +1192,26 @@ every interface `ifconfig -l ether` lists on the stick); the ISO read from
 the PNY on USB 2 (about 4 GB for the SHA-256 and 3 GB again for the live
 root: some minutes, not seconds); 16 GiB of RAM, so a 16 GiB swap and a
 smaller zroot.  Open: R1, then the A100 cycle.
+
+**R1's holt fix (built 2026-12-18; pending the user's approval and the
+`--stock-esp` rehearsal).**  R1 is fixed by this change, not yet accepted:
+bko-holt's FreeBSD dump keeps an unmounted ESP as its bytes (`esp_image`,
+as the illumos, Haiku, NetBSD/OpenBSD and offline dumps already did), and
+load's write-table writes it back with the table instead of a newfs_msdos.
+write-table now zeroes each imaged ESP's whole span first (in 1 MiB
+writes), then writes the image's non-zero runs, so the restored ESP is the
+source's byte for byte rather than keeping the target's old bytes between
+the runs; that changes every family's imaged-ESP restore (illumos, Haiku,
+NetBSD/OpenBSD, Redox, Genode, offline), toward fidelity, and the plan's
+write-table line says so ("and the ESP NAME as the source's bytes (zeroed
+whole, then its non-zero runs)").  The harness takes a `--stock-esp`
+GhostBSD install (no ESP line in fstab): bs1-adopt's bsd_esp_check lets an
+unmounted ESP by and refuses one mounted by hand, by any of its names,
+with no fstab line (it would come back empty: no image of a mounted ESP,
+and the restore mounts only what fstab lists); the preflight's
+bsd_esp_images stops on the same case in the layout; verify checks each
+kept image came back byte for byte.  Until the user approves it and the
+`--stock-esp` QEMU rehearsal passes, the fstab line stays the default.
 
 ## Risks
 

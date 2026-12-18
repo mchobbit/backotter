@@ -8,7 +8,7 @@
 #   - dk0: the ESP, written as the source's with the partition table
 
 # ---- partition ----
-# ld0 -> /dev/sdq: the source's table, GUIDs and boot code exactly
+# ld0 -> /dev/sdq: the source's table, GUIDs and boot code exactly, and the ESP dk0 as the source's bytes (zeroed whole, then its non-zero runs)
 sh -c 'bko-holt write-table layout.json ld0 /dev/rsdqd $(disklabel sdq | awk '\''/^bytes.sector:/ { b = $2 } /^total sectors:/ { t = $3 } END { print b * t }'\'')'
 # the GPT's partitions as wedges
 sh -c 'dkctl sdq listwedges | grep -q '\''^dk'\'' || dkctl sdq makewedges'

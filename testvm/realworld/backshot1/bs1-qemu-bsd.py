@@ -83,7 +83,12 @@ FreeBSD-ports repository, so the stick's tool root comes from a FreeBSD
 layout before it (as on the A100, built at F8) or from --tool-root; a run
 whose first layout is GhostBSD's needs --tool-root.  After its install
 boots: os-release ghostbsd, the user tester, no Setup Station, lightdm up,
-/boot/efi from fstab, and how long an SSH login takes (R5).
+/boot/efi from fstab, and how long an SSH login takes (R5).  --stock-esp
+installs it with the bootstrap's --stock-esp, as a stock install has its
+ESP: no fstab line, not mounted (F13's R1), so the backup doesn't hold it,
+bko-holt's dump keeps it as an image, adopt and the preflight say so, and
+each verify checks it came back byte for byte; the boot checks then want
+nda0p1 unmounted and in no fstab line.
 
 Everything is written in WORK_DIR (the stage's temporary copy too).  On any
 amd64 KVM host, under `cmp-run.sh --reserve 14 6` from /mnt/bko-ram with a
@@ -191,12 +196,14 @@ def os_entries(nv):
     return sorted(n for label in OS_LABELS for n in labelled(nv, label))
 
 
-def bootstrap_for(layout):
+def bootstrap_for(layout, stock_esp=False):
     """How the stick installs LAYOUT: its command, its exit and output
     files, the line that says it ended well, its NVRAM line, and how long
-    to wait (seconds)."""
+    to wait (seconds).  STOCK_ESP: GhostBSD's ESP as a stock install has it
+    (the bootstrap's --stock-esp)."""
     if layout.startswith("ghostbsd-"):
-        return {"cmd": f"mdo sh {B}/ghostbsd/ghostbsd-bootstrap.sh {SERIAL} {layout[len('ghostbsd-'):]} {B}/ghostbsd/media {B}/keys a100",
+        return {"cmd": f"mdo sh {B}/ghostbsd/ghostbsd-bootstrap.sh {SERIAL} {layout[len('ghostbsd-'):]} {B}/ghostbsd/media {B}/keys a100"
+                       + (" --stock-esp" if stock_esp else ""),
                 "run": "/var/run/backotter/ghostbsd-install", "ok": "BKO-GHOSTBSD-INSTALL-OK", "label": "GhostBSD",
                 "name": "ghostbsd-bootstrap.sh", "limit": 3600}
     return {"cmd": f"mdo sh {B}/freebsd/freebsd-bootstrap.sh {SERIAL} {layout} {B}/freebsd/media {B}/keys a100",
@@ -217,14 +224,21 @@ GHOST_FACTS = ("sed 's/^/OSREL /' /etc/os-release; sed 's/^/FSTAB /' /etc/fstab;
                "grep '^autologin' /usr/local/etc/lightdm/lightdm.conf 2>/dev/null | sed 's/^/LIGHTDM /'; true")
 
 
-def ghostbsd_checks(facts):
-    """[(ok, what)] for GHOST_FACTS's output on a fresh GhostBSD install."""
+def ghostbsd_checks(facts, stock_esp=False):
+    """[(ok, what)] for GHOST_FACTS's output on a fresh GhostBSD install;
+    STOCK_ESP: its ESP as a stock install has it, in no fstab line and not
+    mounted."""
     has = lambda rx: re.search(rx, facts, re.M) is not None   # noqa: E731
+    if stock_esp:
+        esp = (not has(r"^FSTAB [^#\n]*\s/boot/efi\s") and not has(r"^/dev/nda0p1\s"),
+               "the ESP (nda0p1) in no fstab line and not mounted, as a stock install (--stock-esp)")
+    else:
+        esp = (has(r"^FSTAB /dev/nda0p1\s+/boot/efi\s+msdosfs\s") and has(r"^/dev/nda0p1\s+/boot/efi\s+msdosfs\s"),
+               "/boot/efi is nda0p1, from fstab, mounted")
     return [
         (has(r'^OSREL ID="?ghostbsd"?$'), "os-release ID=ghostbsd"),
         (has(r"^zroot/ROOT/default\s+/\s+zfs\s"), "/ is zroot/ROOT/default"),
-        (has(r"^FSTAB /dev/nda0p1\s+/boot/efi\s+msdosfs\s") and has(r"^/dev/nda0p1\s+/boot/efi\s+msdosfs\s"),
-         "/boot/efi is nda0p1, from fstab, mounted"),
+        esp,
         (has(r"^TESTER uid=") and not has(r"^RCCONFD initial_setup$"), "the user tester, and Setup Station off"),
         (has(r"^PROC lightdm$") and not has(r"^LIGHTDM autologin-user=\S"), "lightdm running, nobody logged in by it"),
         (has(r"^RC firewall_myservices: .*\b22/tcp\b") and has(r"^RC ifconfig_vtnet0: DHCP$"), "22/tcp through ipfw, vtnet0 by DHCP"),
@@ -581,7 +595,7 @@ class Rehearsal:
     def bootstrap_from_stick(self, layout):
         """On the stick (to-stick'ed from the last layout's system): install
         LAYOUT over it, then boot it by the bootstrap's BootNext."""
-        bs = bootstrap_for(layout)
+        bs = bootstrap_for(layout, self.a.stock_esp)
         label = bs["label"]
         before = self.nv("backotter")
         old = os_entries(before) if before else []
@@ -647,7 +661,7 @@ class Rehearsal:
         rc, facts = self.on("root", GHOST_FACTS, 120)
         with open(os.path.join(self.w, f"{layout}-facts.txt"), "w") as f:
             f.write(facts)
-        for ok, what in ghostbsd_checks(facts):
+        for ok, what in ghostbsd_checks(facts, self.a.stock_esp):
             check(rc == 0 and ok, f"{layout}: {what}")
         t0 = time.monotonic()
         self.on("root", "true", 60)
@@ -906,7 +920,8 @@ class Rehearsal:
             print(f"== freebsd-bootstrap-qemu.sh {a.layouts[0]}: the stick, the lane drive, the first install", flush=True)
             with open(os.path.join(w, "bootstrap-qemu.log"), "w") as f:
                 # A GhostBSD layout later on: its media and sizes from the start.
-                env = dict(os.environ, **({"WITH_GHOSTBSD": "1"} if self.ghost else {}))
+                env = dict(os.environ, **({"WITH_GHOSTBSD": "1"} if self.ghost else {}),
+                           **({"GHOSTBSD_STOCK_ESP": "1"} if a.stock_esp else {}))
                 r = subprocess.run(["bash", BOOTSTRAP_QEMU, a.layouts[0], a.img, a.media, w, str(a.port)],
                                    stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, env=env)
             with open(os.path.join(w, "bootstrap-qemu.log")) as f:
@@ -970,6 +985,8 @@ def main():
     ap.add_argument("--tool-root", help="a tool root built before (an earlier run's WORK_DIR/tool-root), sent by `backshot1 tools --from`, "
                     "which trims and checks it as it would pkg's, not built anew")
     ap.add_argument("--no-bootstrap", action="store_true", help="WORK_DIR holds freebsd-bootstrap-qemu.sh's output for the first layout")
+    ap.add_argument("--stock-esp", action="store_true", help="GhostBSD's layouts with a stock install's ESP: no fstab line, not mounted "
+                    "(ghostbsd-bootstrap.sh --stock-esp; bko-holt keeps it as an image)")
     a = ap.parse_args()
     a.layouts = list(ALL) if a.layouts == "all" else a.layouts.split(",")
     for lay in a.layouts:
@@ -977,6 +994,8 @@ def main():
             sys.exit(f"bs1-qemu-bsd: no layout \"{lay}\" ({', '.join(LAYOUTS)})")
     if a.rounds < 0:
         sys.exit("bs1-qemu-bsd: --rounds is 0 or more")
+    if a.stock_esp and not any(x.startswith("ghostbsd-") for x in a.layouts):
+        sys.exit("bs1-qemu-bsd: --stock-esp is for GhostBSD's layouts (ghostbsd-zfs)")
     if a.layouts[0].startswith("ghostbsd-") and not a.tool_root:
         sys.exit("bs1-qemu-bsd: GhostBSD has no FreeBSD-ports repository to build the stick's tool root from: "
                  "put a FreeBSD layout first (zfs,ghostbsd-zfs), or give --tool-root (an earlier run's WORK_DIR/tool-root)")

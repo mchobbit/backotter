@@ -70,6 +70,13 @@ class Refusals(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertRegex(r.stderr, r"this is \w+, not FreeBSD")
 
+    def test_stock_esp_is_supported(self):
+        """--stock-esp is a stock install's ESP, which bko-holt keeps as an
+        image: nothing says adopt or the preflight refuse it any more."""
+        self.assertIn('echo "--stock-esp: no fstab line for the ESP, as a stock install (bko-holt keeps the unmounted ESP as an image)"', TEXT)
+        self.assertNotIn("refuse this", TEXT)
+        self.assertNotIn("keeps no image", TEXT)
+
     def test_layouts_and_live_leftovers(self):
         self.assertIn('case $LAYOUT in zfs) ;; *) die "LAYOUT is zfs', TEXT)
         # An earlier run's live pool and md are named, not taken over.

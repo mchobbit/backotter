@@ -101,8 +101,11 @@ BootOrder  : 0005, 0003, 0000
         g = Q.bootstrap_for("ghostbsd-zfs")
         self.assertEqual(g["cmd"], f"mdo sh {Q.B}/ghostbsd/ghostbsd-bootstrap.sh BKOBSDNVME01 zfs {Q.B}/ghostbsd/media {Q.B}/keys a100")
         self.assertEqual((g["run"], g["ok"], g["label"]), ("/var/run/backotter/ghostbsd-install", "BKO-GHOSTBSD-INSTALL-OK", "GhostBSD"))
+        # --stock-esp: the bootstrap's, for GhostBSD's alone.
+        self.assertEqual(Q.bootstrap_for("ghostbsd-zfs", True)["cmd"], g["cmd"] + " --stock-esp")
         f = Q.bootstrap_for("ufs")
         self.assertEqual(f["cmd"], f"mdo sh {Q.B}/freebsd/freebsd-bootstrap.sh BKOBSDNVME01 ufs {Q.B}/freebsd/media {Q.B}/keys a100")
+        self.assertEqual(Q.bootstrap_for("ufs", True)["cmd"], f["cmd"])
         self.assertEqual((f["run"], f["ok"], f["label"]), ("/var/run/backotter/freebsd-install", "BKO-FREEBSD-INSTALL-OK", "FreeBSD"))
 
     def test_deleted_entries_of_either_label(self):
@@ -135,6 +138,31 @@ RC ifconfig_vtnet0: DHCP
         failed = [w for ok, w in Q.ghostbsd_checks(bad) if not ok]
         self.assertEqual(failed, ["/boot/efi is nda0p1, from fstab, mounted", "the user tester, and Setup Station off",
                                   "lightdm running, nobody logged in by it"])
+
+    def test_ghostbsd_checks_stock_esp(self):
+        """--stock-esp: the ESP in no fstab line and not mounted, and the
+        fstab line or the mount fails it."""
+        stock = (self.FACTS.replace("FSTAB /dev/nda0p1\t/boot/efi\tmsdosfs\trw\t2\t2\n", "")
+                 .replace("/dev/nda0p1\t/boot/efi\tmsdosfs\trw\t2\t2\n", ""))
+        self.assertNotIn("nda0p1", stock)
+        got = Q.ghostbsd_checks(stock, True)
+        self.assertTrue(all(ok for ok, _ in got), [w for ok, w in got if not ok])
+        self.assertEqual(len(got), 6)
+        self.assertEqual([w for ok, w in Q.ghostbsd_checks(stock) if not ok], ["/boot/efi is nda0p1, from fstab, mounted"])
+        what = "the ESP (nda0p1) in no fstab line and not mounted, as a stock install (--stock-esp)"
+        for facts in (self.FACTS, stock + "/dev/nda0p1\t/mnt\tmsdosfs\trw\t0\t0\n",
+                      stock + "FSTAB /dev/label/efibsd\t/boot/efi\tmsdosfs\trw\t2\t2\n"):
+            self.assertEqual([w for ok, w in Q.ghostbsd_checks(facts, True) if not ok], [what])
+        # A commented-out line is no line.
+        self.assertTrue(all(ok for ok, _ in Q.ghostbsd_checks(stock + "FSTAB #/dev/nda0p1\t/boot/efi\tmsdosfs\trw\t2\t2\n", True)))
+
+    def test_stock_esp_needs_a_ghostbsd_layout(self):
+        import subprocess
+        import sys
+        r = subprocess.run([sys.executable, str(BS1 / "bs1-qemu-bsd.py"), "--layouts", "zfs", "--stock-esp", "i", "m", "w"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--stock-esp is for GhostBSD's layouts", r.stderr)
 
     def test_first_layout_ghostbsd_needs_a_tool_root(self):
         import subprocess

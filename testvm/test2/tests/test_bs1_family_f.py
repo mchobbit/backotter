@@ -342,19 +342,45 @@ class Adopt(Tmp):
 class EspCheck(Tmp):
     """bs1-adopt's bsd_esp_check: mount -p names the ESP by its real path,
     /bootpool/boot/efi when /boot is the link to bootpool/boot (F11), and
-    then nothing is mounted again."""
+    then nothing is mounted again; with no fstab line (GhostBSD's stock
+    install, F13), an unmounted ESP is let by (bko-holt keeps its image) and
+    nothing is added or mounted, but one mounted by hand, by any of its
+    names, is refused (the restore would bring it back empty).  The ESPs
+    come from bs1-common-freebsd's bsd_esp_mounts (with bsd_umass and
+    bsd_provider), as adopt sources it through bs1-common."""
 
-    def check(self, mounted_at):
+    # glabel status -s: the ESP's labels, as FreeBSD lists them.
+    LABELS = ("gpt/efiboot0  N/A  nda0p1\n"
+              "gptid/aaaa0000-0000-4000-8000-000000000001  N/A  nda0p1\n"
+              "msdosfs/EFISYS  N/A  nda0p1\n")
+
+    def run_check(self, fstab_text, mounts, gpart=None):
         fstab = self.t / "fstab"
-        fstab.write_text("/dev/gpt/efiboot0\t/boot/efi\tmsdosfs\trw,late\t2\t2\n")
+        fstab.write_text(fstab_text)
         calls = self.t / "calls"
         exe(self.bin / "sysctl", "#!/bin/sh\necho UEFI\n")
         exe(self.bin / "realpath", "#!/bin/sh\necho /bootpool/boot/efi\n")
-        exe(self.bin / "mount", f'#!/bin/sh\nif [ "$1" = -p ]; then echo "/dev/gpt/efiboot0 {mounted_at} msdosfs rw 2 2"; exit 0; fi\n'
+        exe(self.bin / "mount", f'#!/bin/sh\nif [ "$1" = -p ]; then printf "{mounts}"; exit 0; fi\n'
                                 f'echo "mount $*" >>"{calls}"; exit 1\n')
+        exe(self.bin / "glabel", f'#!/bin/sh\n[ "$*" = "status -s" ] || exit 1\nprintf "{self.LABELS}"\n')
+        # da0 is on umass-sim: a USB disk (the lane drive).
+        exe(self.bin / "camcontrol", "#!/bin/sh\nprintf 'scbus0 on ahcich0 bus 0:\\n<Samsung SSD>  at scbus0 target 0 lun 0 (pass0,nda0)\\n"
+                                     "scbus1 on umass-sim0 bus 0:\\n<SanDisk Ultra>  at scbus1 target 0 lun 0 (pass1,da0)\\n'\n")
+        if gpart is not None:
+            exe(self.bin / "gpart", f'#!/bin/sh\n[ "$*" = "show -p" ] || exit 1\nprintf "{gpart}"\n')
+        lib = (BS1 / "bs1-common-freebsd").read_text()
+        here = self.t / "here"
+        here.mkdir(exist_ok=True)
+        (here / "bs1-common").write_text("".join(fn(lib, n) for n in ("bsd_umass", "bsd_provider", "bsd_esp_mounts"))
+                                         .replace("/etc/fstab", str(fstab)))
         body = fn((BS1 / "bs1-adopt").read_text(), "bsd_esp_check").replace("/etc/fstab", str(fstab))
-        r = subprocess.run([BASH, "-c", body + "bsd_esp_check"], capture_output=True, text=True, env=self.env())
+        r = subprocess.run([BASH, "-c", f"set -euo pipefail\nhere={here}\n" + body + "bsd_esp_check"],
+                           capture_output=True, text=True, env=self.env())
         return r, (calls.read_text() if calls.exists() else "")
+
+    def check(self, mounted_at):
+        return self.run_check("/dev/gpt/efiboot0\t/boot/efi\tmsdosfs\trw,late\t2\t2\n",
+                              f"/dev/gpt/efiboot0 {mounted_at} msdosfs rw 2 2\n", self.GPART)
 
     def test_through_the_boot_link(self):
         r, calls = self.check("/bootpool/boot/efi")
@@ -366,6 +392,62 @@ class EspCheck(Tmp):
         r, calls = self.check("/boot/efi")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(calls, "")
+
+    def stock(self, gpart, mounts):
+        """No fstab line for the ESP (GhostBSD's stock install, F13): gpart
+        show -p says GPART, mount -p MOUNTS."""
+        r, calls = self.run_check("# Device\tMountpoint\tFStype\tOptions\tDump\tPass#\n#/dev/nda0p1\t/boot/efi\tmsdosfs\trw\t2\t2\n"
+                                  "/dev/nda0p3\tnone\tswap\tsw\t0\t0\n", mounts, gpart)
+        self.assertEqual(calls, "")
+        return r
+
+    GPART = ("=>        40  67108784  nda0  GPT  (32G)\n          40    532480  nda0p1  efi  (260M)\n"
+             "      532520  50331648  nda0p2  freebsd-zfs  (24G)\n=>        40  67108784  da0  GPT  (32G)\n"
+             "          40    532480  da0p1  efi  (260M)\n")
+
+    def test_stock_esp_unmounted_is_kept_as_an_image(self):
+        # The lane drive's ESP (da0, USB), mounted or not, isn't the system's.
+        r = self.stock(self.GPART, "zroot/ROOT/default / zfs rw 0 0\n/dev/da0p1 /mnt/lane msdosfs rw 0 0\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "the ESP: /dev/nda0p1, not mounted (no fstab line, as the installer left it): "
+                                   "not in the backup, kept as an image by bko-holt\n")
+
+    def test_stock_esp_mounted_by_hand_is_refused(self):
+        """Mounted with no fstab line, by any of its names: bko-holt keeps
+        no image of a mounted ESP, and the restore mounts only what fstab
+        lists, so it would come back empty."""
+        for dev in ("/dev/nda0p1", "/dev/gpt/efiboot0", "/dev/gptid/aaaa0000-0000-4000-8000-000000000001",
+                    "/dev/msdosfs/EFISYS"):
+            r = self.stock(self.GPART, f"zroot/ROOT/default / zfs rw 0 0\n{dev} /mnt/esp msdosfs rw 0 0\n")
+            self.assertEqual(r.returncode, 1, dev)
+            self.assertEqual(r.stdout, "", dev)
+            # (/etc/fstab is the test's.)
+            self.assertIn("the ESP /dev/nda0p1 is mounted at /mnt/esp, but not from ", r.stderr)
+            self.assertIn("unmount it (umount /mnt/esp), or add it to ", r.stderr)
+
+    def test_a_second_esp_mounted_by_hand_is_refused(self):
+        """bsdinstall's fstab mounts efiboot0 at /boot/efi; a mirror's
+        efiboot1, mounted by hand by its label, is refused too."""
+        gpart = self.GPART + "=>        40  67108784  nda1  GPT  (32G)\n          40    532480  nda1p1  efi  (260M)\n"
+        self.LABELS = EspCheck.LABELS + "gpt/efiboot1  N/A  nda1p1\n"
+        r, calls = self.run_check("/dev/gpt/efiboot0\t/boot/efi\tmsdosfs\trw\t2\t2\n",
+                                  "/dev/gpt/efiboot0 /boot/efi msdosfs rw 2 2\n/dev/gpt/efiboot1 /mnt/e1 msdosfs rw 0 0\n", gpart)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("the ESP /dev/nda1p1 is mounted at /mnt/e1, but not from ", r.stderr)
+        self.assertNotIn("nda0p1", r.stderr)
+        self.assertEqual(calls, "")
+
+    def test_no_esp_at_all_is_refused(self):
+        r = self.stock("=>        40  67108784  nda0  GPT  (32G)\n          40  50331648  nda0p1  freebsd-zfs  (24G)\n",
+                       "zroot/ROOT/default / zfs rw 0 0\n")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no disk has an efi partition", r.stderr)
+
+    def test_only_a_usb_esp_is_refused(self):
+        r = self.stock("=>        40  67108784  da0  GPT  (32G)\n          40    532480  da0p1  efi  (260M)\n",
+                       "zroot/ROOT/default / zfs rw 0 0\n")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no disk has an efi partition", r.stderr)
 
 
 class RehearsalPrompts(unittest.TestCase):

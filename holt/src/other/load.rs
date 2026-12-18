@@ -692,6 +692,30 @@ fn newfs_size_in_sectors(words: &mut [String], sector: u64) -> Option<String> {
     Some(why)
 }
 
+/// For write-table's why: the ESPs of D the dump kept as their bytes
+/// (`esp_image`), which it writes whole, zeros first (write-table's
+/// `zero_spans`); empty when there are none.
+fn imaged_esps(layout: &Layout, d: &Disk) -> String {
+    let names: Vec<&str> = d
+        .parts
+        .iter()
+        .filter(|p| {
+            layout
+                .device(&p.name)
+                .is_some_and(|v| v.get("esp_image").is_some())
+        })
+        .map(|p| p.name.as_str())
+        .collect();
+    if names.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ", and the ESP {} as the source's bytes (zeroed whole, then its non-zero runs)",
+            names.join(", ")
+        )
+    }
+}
+
 impl Builder<'_> {
     /// The table, written by bko-holt itself from the dump (GUIDs, names
     /// and attributes exactly), with the boot code the source's MBR and
@@ -770,7 +794,8 @@ impl Builder<'_> {
                     ),
                 ])
                 .why(format!(
-                    "{src} -> {dev}: the source's table, GUIDs and boot code exactly"
+                    "{src} -> {dev}: the source's table, GUIDs and boot code exactly{}",
+                    imaged_esps(&self.layout, &d)
                 )),
             );
             match fam {

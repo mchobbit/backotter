@@ -718,6 +718,16 @@ pub fn report_only(
             if let Some((_, l)) = labels.iter().find(|(n, _)| *n == f.name) {
                 extra.put("glabel", l.as_str());
             }
+            // An ESP not mounted (so not in the backup: GhostBSD's
+            // pc-sysinstall never puts its ESP in fstab, nor does a
+            // mirror's second efiboot1) is kept as its bytes, as the other
+            // systems' dumps keep theirs (super::esp_image): load writes it
+            // back with the table instead of formatting it empty.  A
+            // mounted one (bsdinstall's /boot/efi) is restored from the
+            // backup as before.
+            if let Some(s) = &src {
+                super::esp_image(s, f, &mounted_at(&f.name), &mut extra);
+            }
             let ptype = f.field("type").unwrap_or("").to_ascii_lowercase();
             if ptype == FREEBSD_BOOT {
                 if let Some(s) = &src {

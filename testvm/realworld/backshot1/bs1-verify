@@ -789,6 +789,11 @@ btrfs_subvols_check
 
 step "the layout, as the restored system sees it"
 check "bko-holt dump works" sh -c "'$BIN/bko-holt' dump --only-disk '$disk' >'$ATTEMPT/after.json'"
+# FreeBSD: an ESP the backup kept as its image (not mounted, so not in the
+# files: GhostBSD's stock layout) came back byte for byte.
+if [[ -n $FREEBSD ]] && grep -q '"esp_image"' "$RUN/layout.json"; then
+    check "each ESP kept as an image came back byte for byte" bsd_esp_images_same "$RUN/layout.json" "$ATTEMPT/after.json"
+fi
 
 step "the files, against the manifest from before the backup"
 # On ostree the tree is laid out from a dump: the restored system's own, else

@@ -24,9 +24,10 @@
 #              notes
 #   --stock-esp
 #              no fstab line for the ESP, as a stock install has it (the
-#              spec's F13 risk R1: bko-holt keeps no image of an unmounted
-#              FreeBSD ESP, so adopt and the preflight refuse this layout);
-#              for the rehearsal of that refusal
+#              user's real layout; the spec's F13 risk R1): the backup
+#              doesn't hold the unmounted ESP, bko-holt's dump keeps it as
+#              an image (esp_image) and load writes it back with the
+#              table; adopt and the preflight accept it as such
 #
 # The checks are freebsd-bootstrap.sh's (the stick booted by UEFI, D3's
 # guard, exactly one non-USB disk with ident SERIAL, nothing of it mounted
@@ -510,7 +511,9 @@ sysrc firewall_myservices="22/tcp" firewall_allowservices="any"
 # driver repository stays behind, active, with 580 MB of packages.
 rm -rf /usr/local/etc/pkg/repos/XDrivers.conf /xdrivers
 # The ESP in fstab (F13's R1): pc-sysinstall's native-loader path doesn't
-# put it there, and bko-holt keeps no unmounted FreeBSD ESP.
+# put it there.  The default install mounts it, so the backup holds its
+# files; --stock-esp leaves it unmounted, as users have it, and bko-holt
+# keeps it as an image.
 if [ "$STOCKESP" = no ]; then
     esp=$(gpart show -p "$DISK" | awk '$4 == "efi" { print $3; exit }')
     [ -n "$esp" ] || { echo "post-install: no efi partition on $DISK"; exit 1; }
@@ -686,7 +689,7 @@ diskinfo -v "$DISK" | grep -E '# (mediasize in bytes|Disk descr\.|Disk ident\.|A
 gpart show -l "$DISK" 2>/dev/null || echo "  (no partition table)"
 echo "the media: $ISO"
 [ "$NODRM" = no ] || echo "--no-drm: xconfig off (a deviation from what users get: say so in the run's notes)"
-[ "$STOCKESP" = no ] || echo "--stock-esp: no fstab line for the ESP (adopt and the preflight will refuse this install)"
+[ "$STOCKESP" = no ] || echo "--stock-esp: no fstab line for the ESP, as a stock install (bko-holt keeps the unmounted ESP as an image)"
 
 # This run's directory, in the stick's /tmp (a tmpfs): the keys, this
 # script's copy, the disk's partition GUIDs before the wipe.

@@ -14,7 +14,7 @@
 #   - ZFS pool rpool: the inactive boot environments come back as full copies: about 2.1 GiB more than on the source
 
 # ---- partition ----
-# c2t0d0 -> /dev/sdq: the source's table, GUIDs and boot code exactly
+# c2t0d0 -> /dev/sdq: the source's table, GUIDs and boot code exactly, and the ESP c2t0d0s0 as the source's bytes (zeroed whole, then its non-zero runs)
 sh -c 'bko-holt write-table layout.json c2t0d0 /dev/rdsk/sdqp0 auto'
 
 # ---- assemble ----

@@ -6,9 +6,13 @@
 #   holt-e2.sh PLATFORM VM_BIN CROSS_BIN OUT          (TMPDIR: a directory in the RAM disk)
 #   holt-e2.sh --reserved NAME PLATFORM VM_BIN CROSS_BIN OUT
 #             the same under cmp-run.sh --reserve HOLT_RESERVE M (default 3; M the guest's
-#             GiB and 2: its 4 GiB, illumos's 8, whose fork and exec reserve swap for a
+#             GiB and 2: its 4 GiB; illumos's 8, whose fork and exec reserve swap for a
 #             child's whole address space, so a 4 GiB guest's native test link fails with
-#             ENOMEM), TMPDIR /mnt/bko-ram/t2e-NAME-PLATFORM, made before and removed after
+#             ENOMEM; openbsd's 8, whose 4 GiB guest (2 GiB swap) stopped answering at all,
+#             even ssh's keepalives, once the native build's lib-test rustc and three test
+#             links swapped together after the cross-built tests: ref-20261218-bsd5, and
+#             again by hand on czerny; at 8 GiB it built in 173 s with no swap), TMPDIR
+#             /mnt/bko-ram/t2e-NAME-PLATFORM, made before and removed after
 #
 #   step 0  holt_e2.py elf: the two ELF files' shapes (and the sysroot's symbol versions)  OUT/step0.txt
 #   step 1  both binaries' `--version --json` in the guest, holt_e2.py api  OUT/step1.txt
@@ -43,7 +47,7 @@ if [[ ${1:-} == --reserved ]]; then
     # (Absolute paths: the reservation's command doesn't run in this directory.)
     set -- "$1" "$(realpath -m -- "$2")" "$(realpath -m -- "$3")" "$(realpath -m -- "$4")"
     tmp=$r/t2e-$name-$1 rc=0 mem=6
-    [[ $1 != illumos ]] || mem=10
+    [[ $1 != illumos && $1 != openbsd ]] || mem=10
     finish() { rm -rf --one-file-system "$tmp"; exit "$1"; }
     trap 'finish 143' TERM; trap 'finish 130' INT; trap 'finish 129' HUP
     rm -rf --one-file-system "$tmp"; mkdir -p "$tmp" || finish 2
@@ -60,7 +64,7 @@ case $PLATFORM in   # (build-holt.sh's guests and Rust installs)
     freebsd) VM=freebsd14 RUST='env ASSUME_ALWAYS_YES=yes pkg install -y rust' ;;
     netbsd) VM=netbsd11 RUST='pkg_info -e rust >/dev/null || pkgin -y install rust' ;;
     illumos) VM=omnios60 XVM=omnios58 RUST='pkg install -q ooce/developer/rust developer/gcc14; s=$?; [ $s -eq 0 ] || [ $s -eq 4 ]' MEM=8192 ;;
-    openbsd) VM=openbsd8 RUST='pkg_add -I rust' ;;
+    openbsd) VM=openbsd8 RUST='pkg_add -I rust' MEM=8192 ;;
     dragonfly) VM=dragonfly6 RUST='export ASSUME_ALWAYS_YES=yes; pkg upgrade -y && pkg install -y rust && cargo --version' ;;
     *) die "PLATFORM: freebsd, netbsd, illumos, openbsd or dragonfly" ;;
 esac
@@ -157,12 +161,18 @@ else
     done 3<"$OUT/testbins/artifacts.tsv"
     run_tests "$OUT/testbins/artifacts.tsv" "$OUT/cross"
     # The same tests built natively in this guest, from the same tree.
-    if T=3600 vm_ssh "$env; cd $tree && CARGO_TARGET_DIR=$G/native-target cargo test --no-run --offline --message-format=json-render-diagnostics" \
-            </dev/null >"$OUT/native.json" 2>"$OUT/native-build.log"; then
+    nrc=0
+    T=3600 vm_ssh "$env; cd $tree && CARGO_TARGET_DIR=$G/native-target cargo test --no-run --offline --message-format=json-render-diagnostics" \
+        </dev/null >"$OUT/native.json" 2>"$OUT/native-build.log" || nrc=$?
+    if [[ $nrc -eq 0 ]]; then
         python3 -I "$E2PY" artifacts "$OUT/native.json" >"$OUT/native/artifacts.tsv"
         run_tests "$OUT/native/artifacts.tsv" "$OUT/native"
     else
-        echo "native build failed: $OUT/native-build.log" >"$OUT/native/failed"
+        # (255: ssh's own failure, the guest stopped answering; 124: T ran out)
+        why="exit $nrc"
+        [[ $nrc -ne 255 ]] || why+=", ssh lost the guest"
+        [[ $nrc -ne 124 ]] || why+=", timed out"
+        echo "native build failed ($why): $OUT/native-build.log" >"$OUT/native/failed"
     fi
     python3 -I "$E2PY" tests "$OUT/native" "$OUT/cross" "$PLATFORM" >"$OUT/step2.txt" 2>&1
 fi

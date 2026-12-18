@@ -389,7 +389,13 @@ def cmd_tests(native, cross, plat=""):
     n, nrc = test_results(native)
     x, xrc = test_results(cross)
     if not x or not n:
-        print(f"E2 step 2 {plat}: FAIL (no test results: {'native' if not n else 'cross'})")
+        side, d = ("native", native) if not n else ("cross", cross)
+        try:   # (holt-e2.sh's DIR/failed: why that side has none, a native build's exit)
+            with open(os.path.join(d, "failed"), errors="replace") as f:
+                why = f.read().strip()
+        except OSError:
+            why = ""
+        print(f"E2 step 2 {plat}: FAIL (no test results: {side}" + (f"; {why}" if why else "") + ")")
         return 1
     bad, both, tot = [], 0, 0
     for b in sorted(set(n) | set(x)):

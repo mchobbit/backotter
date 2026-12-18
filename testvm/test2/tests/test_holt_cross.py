@@ -286,6 +286,16 @@ class E2Judges(unittest.TestCase):
         self.assertIn("test-cli", out.splitlines()[-1])
         rc, out = self.run_cmd(["tests", self.p("none"), x, "freebsd"])
         self.assertEqual(rc, 1)
+        self.assertEqual(out.splitlines()[-1], "E2 step 2 freebsd: FAIL (no test results: native)")
+        # holt-e2.sh's native/failed says why (ref-20261218-bsd5: openbsd's guest stopped answering)
+        nf = self.p("nf")
+        os.makedirs(nf)
+        with open(os.path.join(nf, "failed"), "w") as f:
+            f.write("native build failed (exit 255, ssh lost the guest): /o/native-build.log\n")
+        rc, out = self.run_cmd(["tests", nf, x, "openbsd"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(out.splitlines()[-1], "E2 step 2 openbsd: FAIL (no test results: native; "
+                         "native build failed (exit 255, ssh lost the guest): /o/native-build.log)")
 
     def test_artifacts(self):
         lines = [{"reason": "compiler-artifact", "target": {"kind": ["lib"], "name": "bko_holt"},

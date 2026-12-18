@@ -556,6 +556,33 @@ fn providers(layout: &Layout) -> Vec<Prov> {
     out
 }
 
+/// Each provider's GPT names that are its for certain (`geli_boot`'s
+/// backup names): one a provider was attached by is that provider's (GEOM
+/// made the node for it); any other only when no other provider of the
+/// layout has it too.  GPT labels can repeat, and a disk copied whole
+/// repeats its partition GUIDs: GEOM gives such a node to whichever
+/// partition it tastes first, so a backup under it names neither for
+/// certain, and is left as it is.
+fn gpt_owned(provs: &[Prov]) -> Vec<Vec<String>> {
+    let attached = |p: &Prov, n: &str| p.provider.trim_end_matches(".eli") == n;
+    provs
+        .iter()
+        .map(|p| {
+            p.gpt_names
+                .iter()
+                .filter(|n| {
+                    if provs.iter().any(|o| attached(o, n)) {
+                        attached(p, n)
+                    } else {
+                        provs.iter().filter(|o| o.gpt_names.contains(n)).count() == 1
+                    }
+                })
+                .cloned()
+                .collect()
+        })
+        .collect()
+}
+
 /// A GUID as GPT writes it, 8-4-4-4-12 hex digits: what /dev/gptid/ names.
 fn is_guid(u: &str) -> bool {
     let b = u.as_bytes();
@@ -1019,7 +1046,9 @@ impl Builder<'_> {
         let q = crate::load::shell_quote;
         let mut out = Vec::new();
         let mut backs = Vec::new();
-        for p in providers(self.layout) {
+        let provs = providers(self.layout);
+        let owned = gpt_owned(&provs);
+        for (p, gpt) in provs.iter().zip(owned) {
             let (Some(dev), Some(m)) = (self.names.dev(&p.src), p.meta.clone()) else {
                 continue;
             };
@@ -1092,7 +1121,7 @@ impl Builder<'_> {
             let tgt = dev.trim_start_matches("/dev/").replace('/', "_");
             let mut cands = vec![p.src.replace('/', "_")];
             let base = p.provider.trim_end_matches(".eli");
-            if !p.gpt_names.iter().any(|n| n == base) {
+            if !gpt.iter().any(|n| n == base) {
                 let base = base.replace('/', "_");
                 if !cands.contains(&base) {
                     cands.push(base);
@@ -1103,7 +1132,7 @@ impl Builder<'_> {
                 dev,
                 tgt,
                 cands,
-                labels: p.gpt_names.iter().map(|n| n.replace('/', "_")).collect(),
+                labels: gpt.iter().map(|n| n.replace('/', "_")).collect(),
             });
         }
         if !backs.is_empty() {
@@ -3243,6 +3272,58 @@ mod tests {
             .collect();
         l.sort();
         (ok, l)
+    }
+
+    /// A GPT name two providers have (a label repeated; a disk copied
+    /// whole, its GUIDs too) is neither's, unless one was attached by it:
+    /// GEOM gives the node to whichever it tastes first.  A mirror whose
+    /// members share a label leaves a backup under it as it is, each
+    /// member's own backup renamed for its new device, never both written
+    /// to the one name.
+    #[test]
+    fn a_gpt_name_two_providers_have_is_neithers() {
+        let pv = |provider: &str, gpt: &[&str]| Prov {
+            src: provider.trim_end_matches(".eli").replace('/', "_"),
+            provider: provider.into(),
+            rec: Value::Null,
+            meta: None,
+            names: vec![],
+            gpt_names: gpt.iter().map(|n| (*n).to_string()).collect(),
+            disk_sector: 512,
+            size: 0,
+        };
+        let provs = [
+            pv("vtbd0p4.eli", &["gpt/dup", "gptid/aaa"]),
+            pv("vtbd1p4.eli", &["gpt/dup", "gptid/bbb"]),
+            pv("gpt/own.eli", &["gpt/own", "gptid/ccc"]),
+            pv("vtbd3p4.eli", &["gpt/own", "gptid/ccc"]),
+            pv("vtbd4p4.eli", &["gpt/solo"]),
+        ];
+        let v = |n: &[&str]| n.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            gpt_owned(&provs),
+            vec![v(&["gptid/aaa"]), v(&["gptid/bbb"]), v(&["gpt/own"]), v(&[]), v(&["gpt/solo"])]
+        );
+
+        let tmp = crate::testutil::TempDir::new("geli-gpt-dup");
+        let path = backup_bin(tmp.path());
+        let d = tmp.path().join("m");
+        std::fs::create_dir_all(&d).unwrap();
+        for h in ["gpt_dup", "vtbd0p4", "vtbd1p4"] {
+            std::fs::write(d.join(format!("{h}.eli")), "old").unwrap();
+        }
+        let bk = |src: &str, dev: &str, gid: &str| Backup {
+            src: src.into(),
+            dev: format!("/dev/{dev}"),
+            tgt: dev.into(),
+            cands: vec![src.into()],
+            labels: vec![gid.into()],
+        };
+        let shift = [bk("vtbd0p4", "vtbd1p4", "gptid_aaa"), bk("vtbd1p4", "vtbd2p4", "gptid_bbb")];
+        let (ok, l) = backup_runs(&d, &shift, &path, &["", ""]);
+        assert_eq!(ok, vec![true, true]);
+        let names: Vec<String> = l.iter().map(|(n, c)| format!("{n} {}", c.split(' ').next().unwrap())).collect();
+        assert_eq!(names, vec!["gpt_dup.eli old", "vtbd1p4.eli /dev/vtbd1p4", "vtbd2p4.eli /dev/vtbd2p4"]);
     }
 
     /// A provider whose source attached it by a GPT name, or whose source

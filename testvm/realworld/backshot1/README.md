@@ -2327,9 +2327,10 @@ memstick's `usr/freebsd-packages`, staged as 15.1's is); without
 of another release.  The installer is still the stick's (15.1-p8's
 bsdinstall, pkg 2.9.2 and OpenZFS 2.4); the packages are 15.2's
 (OpenZFS 2.4.4, OpenSSH 10.6p2).  The run is `freebsd-15.2-STAMP`.
-`~/backotter-work/freebsd-bs1/tools-20261218-152` holds only the 15.2 media
-(hard links to `tools-20261217`'s), so its `stage` doesn't send the 15.1
-media and GhostBSD's ISO again (the drive keeps them: tar only adds).  The
+`~/backotter-work/freebsd-bs1/tools-20261218-152` holds tools-20261218's
+bko-holt and rustic-bko and the 15.2 media alone (hard links; its
+`MANIFEST`), so its `stage` doesn't send the 15.1 media and GhostBSD's ISO
+again (the drive keeps them: tar only adds).  The
 default stays 15.1 until 15.2 passes on the A100.  Rehearsed in QEMU, every
 layout (docs/design/freebsd-bs1.md, "FreeBSD 15.2"):
 

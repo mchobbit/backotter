@@ -1225,8 +1225,8 @@ unsigned: no signed announcement was fetched) unpacked to
 too.  Its `usr/freebsd-packages` (330 files, 730 MB, `offline/` with
 `FreeBSD-runtime-15.2.pkg`) is the Mac's
 `~/backotter-work/freebsd-bs1/tools-20261217/freebsd/media-15.2`, beside
-15.1's `media`, and `tools-20261218-152` (hard links: bko-holt, rustic-bko
-and that media alone).
+15.1's `media`, and `tools-20261218-152` (hard links: tools-20261218's
+bko-holt 1cba8887 and rustic-bko, and that media alone; its `MANIFEST`).
 
 - `freebsd-bootstrap.sh [--release R]`: 15.1 (the default, its command line
   unchanged) or 15.2; it refuses media whose `offline/` lacks
@@ -1289,10 +1289,11 @@ by step, round 2 by `cycle`; `zfs-geli` step by step, `cycle` refusing it):
 `zfs-bootpool-geli`: 64 checks, 0 FAIL, 17 min (D7's three boots as at
 F11).  `zfs` again with the A100's own bko-holt (302d9d99, the
 `tools-20261217` one, by HOLT=): PASS, 55 checks, 14 min, 52,840 files, 0
-unexpected.  Each later layout installed over the last from the stick, the last
+unexpected; and with tools-20261218's (1cba8887, from 5f592b61, the lane's
+since that day): PASS, 55 checks, 14 min, 52,841 files, 0 unexpected.  Each later layout installed over the last from the stick, the last
 install's Boot0003 deleted in real NVRAM and remade; 11 entries after every
 round.  Logs: Chopin `~/backotter-work/fbsd152-logs/` (`main-run/`,
-`bootpool-run/`, `a100holt-run/`).  One harness fix: freebsd-bootstrap-qemu.sh copies HOLT=
+`bootpool-run/`, `a100holt-run/`, `holt1cba-run/`).  One harness fix: freebsd-bootstrap-qemu.sh copies HOLT=
 and RUSTIC= to `tools/bko-holt` and `tools/rustic-bko` by those names.
 
 Left for the A100 (attended by the user; commands in the hand-over note):

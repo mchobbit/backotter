@@ -17,6 +17,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -35,10 +36,25 @@ PINS = KDL / "pins.sh"
 INSTALL = KDL / "install.sh"
 MAKE = TESTVM / "make-kdelinux.sh"
 BS1 = REAL / "backshot1"
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
+
+# The scripts resolve device names with GNU's readlink -f and realpath -e,
+# which the fakes' /dev nodes (not there) need, and release's tac (a Mac has
+# none): Homebrew's on a Mac.  The bootstrap sets its own PATH: BOOT_SRC
+# sources it and puts them first again.
+GNU = shtools.gnu_first("readlink", "realpath", "tac")
+
 BASH = shutil.which("bash")
 BASH42 = BASH is not None and subprocess.run(
     [BASH, "-c", "(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 402 ))"]).returncode == 0
 V1, V2 = "202611240254", "202611270255"
+# The bootstrap sourced, with GNU's tools first again, and (a Mac has no
+# /dev/mapper) readlink -f naming a /dev/mapper/NAME that isn't there as is,
+# as GNU's does on Linux: the fakes' lsblk lists mappings.
+BOOT_SRC = f'. "{BOOT}"\n' + (f'PATH="{GNU}:$PATH"\n' if GNU else "") + ("" if os.path.isdir("/dev/mapper") else
+    'readlink() { if [[ $# -eq 2 && $1 == -f && $2 == /dev/mapper/* && ! -e $2 ]]; then echo "$2"; else command readlink "$@"; fi; }\n')
 
 
 def sh(script, *args, env=None, cwd=None):
@@ -216,7 +232,7 @@ in_use() { [[ $1 != "${BUSY:-none}" ]] || echo "/dev/nvme0n1p1 mounted at /mnt/x
 ''' + FAKE_GUARD
 
     def run_fn(self, body, env=None):
-        return sh(f'. "{BOOT}"\n{self.FAKE}\n{body}', env=env)
+        return sh(f'{BOOT_SRC}{self.FAKE}\n{body}', env=env)
 
     def test_sourced_it_defines_only(self):
         r = sh(f'. "{BOOT}"; declare -F main pick_disk in_use check_sums boot_entry >/dev/null && echo defined')
@@ -273,7 +289,7 @@ in_use() { [[ $1 != "${BUSY:-none}" ]] || echo "/dev/nvme0n1p1 mounted at /mnt/x
                 shutil.rmtree(d)
                 os.mkdir(d)
                 proc = self.fake_proc(d, mounts, swaps)
-                r = sh(f'. "{BOOT}"\n{self.TREE}\nPROC={proc}; in_use /dev/nvme9n1')
+                r = sh(f'{BOOT_SRC}{self.TREE}\nPROC={proc}; in_use /dev/nvme9n1')
                 self.assertEqual((r.returncode, r.stdout), (0, want), (mounts, swaps, r.stderr))
 
     def test_in_use_sees_lsblks_mounts(self):
@@ -281,7 +297,7 @@ in_use() { [[ $1 != "${BUSY:-none}" ]] || echo "/dev/nvme0n1p1 mounted at /mnt/x
     printf '%s\n' "/dev/nvme9n1 259:0 " "/dev/nvme9n1p1 259:1 /boot/efi" "/dev/nvme9n1p2 259:2 [SWAP]"; }'''
         with tempfile.TemporaryDirectory() as d:
             proc = self.fake_proc(d, "")
-            r = sh(f'. "{BOOT}"\n{tree}\nPROC={proc}; in_use /dev/nvme9n1')
+            r = sh(f'{BOOT_SRC}{tree}\nPROC={proc}; in_use /dev/nvme9n1')
             self.assertEqual((r.returncode, r.stdout), (0, "/dev/nvme9n1p1 mounted at /boot/efi\n/dev/nvme9n1p2 is swap\n"), r.stderr)
 
     def pick_in_subst(self, proc, env=None, pre=""):

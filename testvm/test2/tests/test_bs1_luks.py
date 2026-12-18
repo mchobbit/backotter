@@ -13,6 +13,7 @@ import shutil
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -28,6 +29,16 @@ if os.geteuid() == 0:
 TESTS = Path(__file__).resolve().parent
 BS1 = TESTS.parent.parent / "realworld" / "backshot1"
 KEYSPEC = "/backshot1/keys/disk-passphrase:LABEL=mybig512"
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
+
+# The scripts resolve device names with GNU's readlink -f and realpath -e,
+# which the fakes' /dev nodes (not there) need: Homebrew's on a Mac.  And
+# lk_uki_files's find -xtype is GNU's (BSD's has none).
+shtools.gnu_first("readlink", "realpath", "find")
+GNU_FIND = shtools.gnu("find")
+NO_GNU_FIND = "lk_uki_files's find -xtype is GNU's: needs it (on a Mac, Homebrew's findutils)"
 
 
 def modern_bash():
@@ -63,7 +74,9 @@ def exe(path, text):
 
 class Tmp(unittest.TestCase):
     def setUp(self):
-        self.t = Path(tempfile.mkdtemp(prefix="bs1-luks-"))
+        # Resolved: the scripts' readlink -f names a Mac's /var/folders/..
+        # by /private/var/folders/.. (on Linux the same path).
+        self.t = Path(tempfile.mkdtemp(prefix="bs1-luks-")).resolve()
         self.addCleanup(shutil.rmtree, self.t, True)
         self.bin = self.t / "bin"
         self.bin.mkdir()
@@ -1463,6 +1476,7 @@ class UkiCmdline(Tmp):
         self.assertEqual(self.drop(f"root=/dev/mapper/root rd.luks.options={UUID}=discard"), "root=/dev/mapper/root")
         self.assertEqual(self.drop("rd.luksfoo=1 xrd.luks.uuid=2 rw\n"), "rd.luksfoo=1 xrd.luks.uuid=2 rw\n")
 
+    @unittest.skipUnless(GNU_FIND, NO_GNU_FIND)
     def test_files_in_mkinitcpio_order(self):
         self.assertEqual(self.sh("lk_uki_files"), "")
         self.file("usr/lib/kernel/cmdline", "quiet\n")
@@ -1732,6 +1746,7 @@ class AdoptUki(Tmp):
         self.assertEqual(self.ini.read_text(), before)
         self.assertEqual(self.cmdline.read_text(), f"rd.luks.uuid={UUID} rd.luks.options={UUID}=discard,no-read-workqueue root=/dev/mapper/root rw\n")
 
+    @unittest.skipUnless(GNU_FIND, NO_GNU_FIND)
     def test_a_cmdline_d_file(self):
         self.cmdline.write_text("root=/dev/mapper/root rw quiet\n")
         conf = self.t / "etc/cmdline.d/20-luks.conf"
@@ -4076,6 +4091,10 @@ class GptAutoFakes(Tmp):
             exit 0
             """))
         exe(self.bin / "systemd-detect-virt", "#!/bin/sh\nexit 1\n")
+        # / is on /dev/mapper/luks-R, not there: GNU readlink -f names it
+        # as is on a Linux host (its /dev/mapper is), on a Mac it fails.
+        exe(self.bin / "readlink", '#!/usr/bin/env python3\nimport os, sys\na = sys.argv[1:]\n'
+            'print(os.path.realpath(a[1]) if a[0] == "-f" else os.readlink(a[0]))\n')
 
     def disk(self, name, parts, pttype="gpt", flags=None):
         d = self.dev / name

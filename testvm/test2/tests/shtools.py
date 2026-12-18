@@ -8,9 +8,12 @@ Not a test file (no test_ prefix); a test imports it with tests/ on sys.path:
     import shtools
 
 and skips, saying which, when one isn't there (Homebrew's bash and
-coreutils give the Mac both).  sock_dir() is a directory short enough for a
-Unix socket's path under t2 self-test's long TMPDIR on a Mac."""
+coreutils give the Mac both).  gnu_first() puts GNU builds first on the test
+process's own PATH, for every script it runs.  sock_dir() is a directory short
+enough for a Unix socket's path under t2 self-test's long TMPDIR on a Mac."""
 
+import atexit
+import os
 import shutil
 import subprocess
 import tempfile
@@ -77,6 +80,29 @@ def gnu_bin(d, *names):
         if not p.exists():
             p.symlink_to(t)
     return True
+
+
+def gnu_first(*names):
+    """Puts NAMES' GNU builds (gnu()) first on this process's PATH (os.environ),
+    so every script a test runs, and shutil.which, finds GNU's by the plain
+    name: links to them (Homebrew's gNAME or NAME on a Mac, PATH's own on
+    Linux) in a directory made for them, removed at exit.  For the scripts
+    that rely on GNU's readlink -f (a missing last component still resolves:
+    the fakes' /dev/nvme0n1p5 isn't there), realpath -e (BSD's has no -e),
+    find -xtype, tac.  A test module calls it once at import (t2 self-test
+    runs each in its own process).  Returns that directory, for a script that
+    sets its own PATH (PATH="DIR:$PATH" after it; /opt/homebrew/bin isn't on
+    it); None when no NAME has a GNU build here.  A NAME with none stays as
+    PATH has it (the tests that need it fail or skip)."""
+    link = {n: t for n in names if (t := gnu(n))}
+    if not link:
+        return None
+    d = tempfile.mkdtemp(prefix="t2-gnu-")
+    atexit.register(shutil.rmtree, d, True)
+    for n, t in link.items():
+        (Path(d) / n).symlink_to(t)
+    os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+    return d
 
 
 def sock_dir(test, prefix="t2s-"):

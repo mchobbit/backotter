@@ -35,6 +35,14 @@ TESTS = Path(__file__).resolve().parent
 TESTVM = TESTS.parent.parent
 REPO = TESTVM.parent
 BS1 = TESTVM / "realworld" / "backshot1"
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
+
+# The scripts resolve device names with GNU's readlink -f and realpath -e,
+# which the fakes' /dev nodes (not there) need: Homebrew's on a Mac.
+shtools.gnu_first("readlink", "realpath")
+
 JUDGE = TESTVM / "holttest1d" / "judge.py"
 CORPUS = REPO / "holt" / "tests" / "corpus" / "kdelinux" / "src.json"
 BASH44 = subprocess.run(["bash", "-c", "(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 ))"]).returncode == 0

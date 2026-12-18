@@ -190,7 +190,7 @@ if [[ ! -e $conf && $(dirname "$conf") -ef $here ]]; then
 fi
 [[ -r $conf ]] || die "no conf $conf (BS1_CONF)"
 # The conf's alone, never the environment's.
-unset SOURCE_HOST FORMER_NAMES INTERNAL_SERIAL ONBOARD_MACS BACKUP_LABEL BACKUP_FSTYPE BACKUP_REPO TESTBED_READY STICK_SWITCH USB_MACS_NONE
+unset SOURCE_HOST FORMER_NAMES INTERNAL_SERIAL ONBOARD_MACS BACKUP_LABEL BACKUP_FSTYPE BACKUP_REPO TESTBED_READY STICK_SWITCH USB_MACS_NONE SSH_CONNECT_TIMEOUT
 # shellcheck disable=SC1090
 . "$conf"
 [[ -n ${SOURCE_HOST:-} ]] || die "$conf has no SOURCE_HOST"
@@ -211,6 +211,17 @@ case $STICK_SWITCH in
 yes) [[ -z $BSD ]] || die "$conf sets STICK_SWITCH, which is the Linux lane's" ;;
 *) die "$conf's STICK_SWITCH is yes or unset, not \"$STICK_SWITCH\"" ;;
 esac
+# SSH_CONNECT_TIMEOUT: seconds ssh waits for the TCP connection and then for
+# sshd's banner (OpenSSH's ConnectTimeout covers both), 10 unless the conf
+# says.  An sshd that answers late fails as "Connection timed out during
+# banner exchange" (exit 255), as a machine that is off does.  GhostBSD's
+# waits ~10 s before its banner (FreeBSD's sshd looks the client's address
+# up first, UseDNS being FreeBSD's default yes, and GhostBSD's nsswitch.conf
+# asks mdns after dns, which ipfw's "workstation" rules leave unanswered):
+# so a100-bsd.conf's 30.  A longer one costs only where nothing answers.
+: "${SSH_CONNECT_TIMEOUT:=10}"
+[[ $SSH_CONNECT_TIMEOUT =~ ^[1-9][0-9]*$ && $SSH_CONNECT_TIMEOUT -le 300 ]] ||
+    die "$conf's SSH_CONNECT_TIMEOUT is seconds, 1 to 300, not \"$SSH_CONNECT_TIMEOUT\""
 
 # HOSTS: the names the installed system may answer to, its own first, then
 # FORMER_NAMES' (a machine not adopted since it was renamed, or a backup
@@ -242,7 +253,7 @@ KEYS=${BS1_KEYS:-$HOME/.ssh/backshot1}
 # on every testbed: the key says "one of ours", never which (machine_check
 # does).  The alias keeps the name bs1-thinkpad: another would break the
 # known_hosts every controller and session has.
-OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30
+OPTS=(-o BatchMode=yes -o ConnectTimeout="$SSH_CONNECT_TIMEOUT" -o ServerAliveInterval=30
       -i "$KEYS/id_ed25519" -o IdentitiesOnly=yes
       -o HostKeyAlias=bs1-thinkpad -o UserKnownHostsFile="$KEYS/known_hosts" -o StrictHostKeyChecking=yes)
 
@@ -251,11 +262,25 @@ OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30
 # enough only where it reaches this testbed: another that has a former name of
 # this one's takes it too.  Should the old login not reach this testbed
 # either, back to the machine that answered, for machine_check to name.
+# An sshd that answered but sent no banner in SSH_CONNECT_TIMEOUT (a slow
+# one: GhostBSD's) says nothing about which login it takes: asked once more,
+# then left to the pinned login, so that machine_check's complaint is that
+# timeout, not the old login's (the controller's own known_hosts, which has
+# no entry for the testbed's address: "Host key verification failed.", the
+# A100's GhostBSD adopt, 2026-12-18).
 old_login_if_new() {
-    local rc=0 why pinned=("${OPTS[@]}")
-    has_disk host 2>/dev/null || rc=$?
+    local rc=0 why pinned=("${OPTS[@]}") err tries=0
+    err=$(has_disk host 2>&1 >/dev/null) || rc=$?
+    while [[ $rc -eq 255 && $err == *"timed out during banner exchange"* ]]; do
+        if (( ++tries > 1 )); then
+            echo "backshot1: root@$HOST's sshd answers, but sent no banner within ${SSH_CONNECT_TIMEOUT} s, twice (SSH_CONNECT_TIMEOUT in ${conf##*/}): keeping the pinned login" >&2
+            return 0
+        fi
+        rc=0
+        err=$(has_disk host 2>&1 >/dev/null) || rc=$?
+    done
     [[ $rc -ne 0 ]] || return 0
-    OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30)
+    OPTS=(-o BatchMode=yes -o ConnectTimeout="$SSH_CONNECT_TIMEOUT" -o ServerAliveInterval=30)
     find_host
     if [[ $rc -eq 96 ]] && ! has_disk host 2>/dev/null; then
         # The refusal to come names the other machine: say why not this one.

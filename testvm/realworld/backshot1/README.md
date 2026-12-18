@@ -2476,9 +2476,17 @@ first (2.8.4 to 2.9.4 in the rehearsal) and brings GhostBSD-zstd and
 GhostBSD-zstd-lib32 from GhostBSD-base (the rehearsal: still one boot
 environment; check `bectl list` after: D9), names ipfw's rules and LightDM's autologin (none: a logged-in session
 would bring the power manager), and changes neither.  `a100.local` doesn't
-answer through ipfw (mDNS queries are dropped): keep `BS1_HOST`.  Each
-SSH login to the installed system takes about 10 s (the rehearsal's R5);
-the driver's steps just wait.
+answer through ipfw (mDNS queries are dropped): keep `BS1_HOST`.  On an
+install from before 2026-12-18, each SSH login waits about 10 s for sshd's
+banner (the rehearsal's R5): FreeBSD's sshd looks the client's address up
+first (UseDNS, yes by FreeBSD's default), and GhostBSD's nsswitch.conf asks
+mdns after dns, which ipfw leaves unanswered.  ghostbsd-bootstrap.sh's
+post-install now writes `UseDNS no`; adopt only names it ("sshd: UseDNS
+yes, ...") and changes nothing.  The driver waits for it: a100-bsd.conf's
+`SSH_CONNECT_TIMEOUT=30` (ssh's ConnectTimeout, which covers the banner
+too; 10 s on the other confs), and a banner that times out is asked again
+by the pinned login, never handed to the old one (whose known_hosts has no
+entry for the A100's address: "Host key verification failed.").
 
 **Rehearsal.**  `freebsd-bootstrap-qemu.sh ghostbsd-zfs ...` (the install
 and its first boot) or `bs1-qemu-bsd.py --layouts zfs,ghostbsd-zfs ...`

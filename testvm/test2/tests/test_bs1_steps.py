@@ -989,6 +989,129 @@ class RebootByWhatAnswers(Case):
                 self.assertIn("usage: backshot1 reboot [--stick]", r.stderr)
 
 
+# A slow sshd (GhostBSD's: its UseDNS lookup asks mdns, ~10 s before the
+# banner): M/slow-banner holds how many connections time out in the banner
+# exchange, as OpenSSH says it.  Every ConnectTimeout is logged, and every
+# old login (no IdentitiesOnly).
+SLOW_BANNER = r"""n=$(cat "$M/slow-banner" 2>/dev/null || echo 0)
+for a; do case $a in ConnectTimeout=*) echo "${a#ConnectTimeout=}" >>"$T/timeouts" ;; esac; done
+case "$*" in *IdentitiesOnly*) ;; *) echo "$who" >>"$T/old-logins" ;; esac
+[ "$n" -eq 0 ] || { echo $((n - 1)) >"$M/slow-banner"; echo "$who slow" >>"$T/log"
+    echo "Connection timed out during banner exchange" >&2; echo "Connection to ${who#*@} port 22 timed out" >&2; exit 255; }
+"""
+
+
+class SlowBanner(Case):
+    """A slow sshd banner (GhostBSD on the A100, F13): ssh's ConnectTimeout
+    is the conf's SSH_CONNECT_TIMEOUT (10 s unless it says; a100-bsd.conf's
+    30), and a banner that times out never sends adopt or stage to the old
+    login, whose known_hosts has no entry for the testbed ("Host key
+    verification failed.", 2026-12-18)."""
+
+    IP = "192.0.2.54"
+
+    def setUp(self):
+        super().setUp()
+        s = (self.t / "bin/ssh").read_text()
+        at = '[ -d "$M" ] || { echo "ssh: $who: no route" >&2; exit 255; }\n'
+        assert s.count(at) == 1
+        exe(self.t / "bin/ssh", s.replace(at, at + SLOW_BANNER, 1))
+        self.bsd = dict(LANE_OS="freebsd", LANE_SERIAL="L", STICK_SERIAL="T", BACKUP_LABEL="BS1BSD")
+        self.machine(self.IP, A100)
+        (self.t / "m" / self.IP / "installed").touch()
+
+    def slow(self, n):
+        for f in ("timeouts", "old-logins"):
+            (self.t / f).unlink(missing_ok=True)
+        (self.t / "m" / self.IP / "slow-banner").write_text(f"{n}\n")
+
+    def lines(self, name):
+        p = self.t / name
+        return p.read_text().splitlines() if p.exists() else []
+
+    def adopt(self, **kv):
+        return self.go("adopt", conf=self.conf(**self.bsd, **kv), BS1_HOST=self.IP)
+
+    def test_the_conf_s_timeout(self):
+        for kv, want in (({}, "10"), ({"SSH_CONNECT_TIMEOUT": "30"}, "30")):
+            with self.subTest(kv=kv):
+                self.slow(0)
+                r, _ = self.adopt(**kv)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(set(self.lines("timeouts")), {want})
+        # The Linux lane's too.
+        self.slow(0)
+        self.machine("a100.local", A100)
+        r, _ = self.go("release-drive", conf=self.conf(SSH_CONNECT_TIMEOUT="25"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(set(self.lines("timeouts")), {"25"})
+
+    def test_a_bad_timeout_is_refused_before_any_ssh(self):
+        for v in ("0", "x", "301", "1.5", "-3", ""):
+            with self.subTest(v=v):
+                self.slow(0)
+                r, log = self.adopt(SSH_CONNECT_TIMEOUT=v)
+                if v == "":
+                    # Set but empty: the default, as an unset one.
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    continue
+                self.assertEqual((r.returncode, log), (1, []))
+                self.assertIn(f"SSH_CONNECT_TIMEOUT is seconds, 1 to 300, not \"{v}\"", r.stderr)
+
+    def test_not_from_the_environment(self):
+        self.slow(0)
+        r, _ = self.go("adopt", conf=self.conf(**self.bsd), BS1_HOST=self.IP, SSH_CONNECT_TIMEOUT="99")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(set(self.lines("timeouts")), {"10"})
+
+    def test_the_a100_bsd_lane_waits_30_s(self):
+        r = subprocess.run(["sh", "-euc", f'. "{TB.BS1 / "a100-bsd.conf"}"; echo "$SSH_CONNECT_TIMEOUT"'],
+                           capture_output=True, text=True, timeout=10)
+        self.assertEqual((r.returncode, r.stdout), (0, "30\n"), r.stderr)
+        for n in ("a100", "x13", "g3"):
+            self.assertNotIn("SSH_CONNECT_TIMEOUT", (TB.BS1 / f"{n}.conf").read_text(), n)
+
+    def test_one_slow_banner_is_asked_again_with_the_pinned_login(self):
+        # adopt on the FreeBSD lane, stage on the Linux lane's: one old_login_if_new.
+        for step, kv in ((["adopt"], self.bsd), (["stage", "TOOLS"], {})):
+            with self.subTest(step=step):
+                self.slow(1)
+                r, log = self.go(*step, conf=self.conf(**kv), BS1_HOST=self.IP)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(self.lines("old-logins"), [])
+                self.assertEqual(log[0], f"root@{self.IP} slow")
+                self.assertNotIn("Host key verification", r.stderr)
+
+    def test_two_slow_banners_keep_the_pinned_login(self):
+        self.slow(2)
+        r, log = self.adopt()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"root@{self.IP}'s sshd answers, but sent no banner within 10 s, twice (SSH_CONNECT_TIMEOUT in c.conf): "
+                      "keeping the pinned login", r.stderr)
+        self.assertEqual(self.lines("old-logins"), [])
+        self.assertTrue([ln for ln in log if "bs1-adopt" in ln], log)
+
+    def test_a_banner_that_never_comes_is_the_timeout_s_complaint(self):
+        """machine_check says it can't check, after ssh's own words: the
+        banner's timeout, never the old login's host key."""
+        self.slow(9)
+        r, log = self.adopt()
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.lines("old-logins"), [])
+        self.assertIn("Connection timed out during banner exchange", r.stderr)
+        self.assertIn(f"can't check that root@{self.IP} is a100, the machine with disk {A100} (exit 255): nothing done", r.stderr)
+        self.assertFalse([ln for ln in log if "bs1-adopt" in ln], log)
+
+    def test_a_refusal_still_tries_the_old_login(self):
+        """Not adopted yet (the old login alone): as before."""
+        self.slow(0)
+        (self.t / "m" / self.IP / "old-login").touch()
+        r, log = self.adopt()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"root@{self.IP}", self.lines("old-logins"))
+        self.assertTrue([ln for ln in log if "bs1-adopt" in ln], log)
+
+
 BOOTSTRAP = """#!/bin/bash
 echo "args: $*"
 [ -z "${FAIL:-}" ] || exit 3

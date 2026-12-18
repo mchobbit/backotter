@@ -69,8 +69,9 @@
 #     off: its wizard blocks rc on a headless boot) and BackShot1's way in
 #     (DHCP on every Ethernet interface the stick sees, as NetworkMgr's
 #     setup-nic.py writes it, sshd with the fixed host key alone, root's
-#     authorized_keys, PermitRootLogin prohibit-password, root's password
-#     locked, 22/tcp through GhostBSD's ipfw "workstation" rules), GhostBSD's
+#     authorized_keys, PermitRootLogin prohibit-password, UseDNS no (no
+#     ~10 s wait for sshd's banner), root's password locked, 22/tcp
+#     through GhostBSD's ipfw "workstation" rules), GhostBSD's
 #     26.2 fix (XDrivers' repository and /xdrivers removed), and, but for
 #     --stock-esp, the ESP in fstab at /boot/efi.  The desktop stays.
 #     pc-sysinstall goes on past a failed runScript, so its line
@@ -504,6 +505,18 @@ install -m 600 "$k/ssh_host_ed25519_key" /etc/ssh/ssh_host_ed25519_key
 install -m 644 "$k/ssh_host_ed25519_key.pub" /etc/ssh/ssh_host_ed25519_key.pub
 # FreeBSD's sshd refuses root by default; the first setting in the file wins.
 printf '%s\n' '' '# BackShot1 (ghostbsd-bootstrap.sh)' 'PermitRootLogin prohibit-password' >>/etc/ssh/sshd_config
+# UseDNS no: FreeBSD's sshd defaults to yes and looks the client's address
+# up before it sends its banner, and GhostBSD's nsswitch.conf asks mdns
+# after dns ("hosts: files dns mdns"), whose answers ipfw's "workstation"
+# rules drop: every login waited ~10 s for the banner (F13's R5), and the
+# driver's ssh timed out in the banner exchange now and then.  Above the
+# first Match block, as sshd refuses UseDNS in one; the file rewritten in
+# place, so its mode and owner stay.
+awk '!d && tolower($1) == "match" { print "# BackShot1 (ghostbsd-bootstrap.sh)"; print "UseDNS no"; d = 1 }
+    { print }
+    END { if (!d) { print ""; print "# BackShot1 (ghostbsd-bootstrap.sh)"; print "UseDNS no" } }' /etc/ssh/sshd_config >/etc/ssh/sshd_config.bko
+cat /etc/ssh/sshd_config.bko >/etc/ssh/sshd_config
+rm -f /etc/ssh/sshd_config.bko
 # GhostBSD's firewall (ipfw, "workstation") lets in only what
 # firewall_myservices lists; it stays on.
 sysrc firewall_myservices="22/tcp" firewall_allowservices="any"

@@ -225,6 +225,36 @@ class PostInstall(unittest.TestCase):
         self.assertNotIn("pkg delete", self.post)
         self.assertIn("sysrc lightdm_enable=YES", self.post)
 
+    def sshd_config(self, text):
+        """post-install's UseDNS lines run on TEXT, an sshd_config: the file after."""
+        i = self.post.index("awk '!d && tolower($1) == \"match\"")
+        j = self.post.index("rm -f /etc/ssh/sshd_config.bko\n", i) + len("rm -f /etc/ssh/sshd_config.bko\n")
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "sshd_config"
+            f.write_text(text)
+            f.chmod(0o640)
+            r = subprocess.run(["sh", "-ec", self.post[i:j].replace("/etc/ssh/sshd_config", str(f))],
+                               capture_output=True, text=True, timeout=10)
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
+            self.assertEqual(sorted(x.name for x in Path(d).iterdir()), ["sshd_config"])
+            self.assertEqual(f.stat().st_mode & 0o777, 0o640)
+            return f.read_text()
+
+    def test_usedns_no(self):
+        """FreeBSD's sshd (UseDNS yes, its default) looks the controller up
+        before its banner, and GhostBSD's nsswitch.conf asks mdns: ~10 s a
+        login (F13's R5).  After root's line; above a Match block, as sshd
+        refuses UseDNS in one."""
+        self.assertLess(self.post.index("PermitRootLogin prohibit-password"), self.post.index("UseDNS no"))
+        stock = "#UseDNS yes\nSubsystem\tsftp\t/usr/libexec/sftp-server\n\n# BackShot1 (ghostbsd-bootstrap.sh)\nPermitRootLogin prohibit-password\n"
+        self.assertEqual(self.sshd_config(stock), stock + "\n# BackShot1 (ghostbsd-bootstrap.sh)\nUseDNS no\n")
+        matched = "PermitRootLogin no\nMatch User anoncvs\n\tX11Forwarding no\n"
+        self.assertEqual(self.sshd_config(matched),
+                         "PermitRootLogin no\n# BackShot1 (ghostbsd-bootstrap.sh)\nUseDNS no\nMatch User anoncvs\n\tX11Forwarding no\n")
+        # Keywords are case-blind; a commented Match isn't one.
+        self.assertIn("UseDNS no\nmatch Address 10.0.0.0/8\n", self.sshd_config("#Match all\nmatch Address 10.0.0.0/8\n"))
+        self.assertTrue(self.sshd_config("#Match User x\n").endswith("#Match User x\n\n# BackShot1 (ghostbsd-bootstrap.sh)\nUseDNS no\n"))
+
     def test_keys_removed_whatever_happens(self):
         # The trap comes first: the keys go whatever happens.
         trap = self.post.index("""trap 'rm -rf "$k"' EXIT""")
@@ -631,6 +661,40 @@ class Adopt(unittest.TestCase):
         r = self.adopt("", ["bsd_be_note"], "bsd_be_note")
         self.assertEqual(r.returncode, 0)
         self.assertIn("2 boot environments (bectl list)", r.stderr)
+
+    def dns_note(self, usedns, hosts):
+        exe(self.t / "bin/sshd", f'#!/bin/sh\n[ "$1" = -T ] || exit 9\nprintf "port 22\\nusedns {usedns}\\npermitrootlogin without-password\\n"\n')
+        ns = self.t / "nsswitch.conf"
+        ns.write_text(f"group: compat\nhosts: {hosts}\nnetworks: files\n")
+        # A file a glob of "[NOTFOUND=return]" would match.
+        (self.t / "N").write_text("")
+        r = self.adopt("", ["bsd_sshd_dns_note"], f'cd "{self.t}"; NSSWITCH_CONF="{ns}"; bsd_sshd_dns_note; echo "rc $?"')
+        self.assertEqual(r.stderr, "")
+        return r.stdout
+
+    def test_sshd_dns_note(self):
+        """A note, nothing changed: UseDNS yes with mdns in the hosts line."""
+        out = self.dns_note("yes", "files dns mdns")
+        self.assertIn("sshd: UseDNS yes, and nsswitch.conf's hosts line asks mdns (\"files dns mdns\")", out)
+        self.assertIn("SSH_CONNECT_TIMEOUT", out)
+        self.assertTrue(out.endswith("rc 0\n"))
+        self.assertIn("asks mdns4", self.dns_note("yes", "files mdns4_minimal [NOTFOUND=return] dns mdns4"))
+        for usedns, hosts in (("no", "files dns mdns"), ("yes", "files dns"), ("yes", "files mdns_minimal [NOTFOUND=return] dns")):
+            with self.subTest(usedns=usedns, hosts=hosts):
+                self.assertEqual(self.dns_note(usedns, hosts), "rc 0\n")
+        # sshd -T failing, or no nsswitch.conf: nothing said, nothing stopped.
+        exe(self.t / "bin/sshd", "#!/bin/sh\nexit 255\n")
+        r = self.adopt("", ["bsd_sshd_dns_note"], 'NSSWITCH_CONF=/nonexistent; bsd_sshd_dns_note; echo "rc $?"')
+        self.assertEqual((r.stdout, r.stderr), ("rc 0\n", ""))
+
+    def test_sshd_dns_note_after_sshd_starts(self):
+        text = (BS1 / "bs1-adopt").read_text()
+        i = text.index("    start_service ssh sshd\n    [[ $init != bsd ]] || bsd_sshd_dns_note\n")
+        self.assertLess(text.index('"$(command -v sshd || echo /usr/sbin/sshd)" -t\n', i - 200), i)
+        self.assertIn("NSSWITCH_CONF=/etc/nsswitch.conf\n", text)
+        # Nothing in it writes: no redirection into a file, no sysrc, no sed -i.
+        body = re.search(r"^bsd_sshd_dns_note\(\) {\n.*?^}\n", text, re.M | re.S).group(0)
+        self.assertNotRegex(body.replace("2>/dev/null", ""), r">\s*[/$\"]|sysrc|sed -i|>>")
 
     def test_bs1_common_freebsd_has_the_same(self):
         a = re.search(r"^desktop_autologin\(\) {\n.*?^}\n", (BS1 / "bs1-adopt").read_text(), re.M | re.S).group(0)

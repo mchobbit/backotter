@@ -106,6 +106,8 @@ SLEEP_HEAD="# BackShot1 (bs1-adopt): this testbed never sleeps"
 # suspends) and Update Station; with nobody logged in, nothing suspends or
 # updates by itself.  bs1-common-freebsd has the same function.
 LIGHTDM_CONF=/usr/local/etc/lightdm/lightdm.conf
+# The hosts line bsd_sshd_dns_note reads.
+NSSWITCH_CONF=/etc/nsswitch.conf
 desktop_autologin() {
     [[ -r $LIGHTDM_CONF ]] || return 1
     awk -F= '/^[[:space:]]*autologin-user[[:space:]]*=/ { v = $2; gsub(/[[:space:]]/, "", v); if (v != "") { print v; f = 1; exit } } END { exit !f }' "$LIGHTDM_CONF"
@@ -1010,6 +1012,31 @@ bsd_desktop_note() {
     fi
     return 0
 }
+# bsd_sshd_dns_note: a note, nothing changed (adopt's one change to sshd's
+# configuration is root's login by key): FreeBSD's sshd looks the client's
+# address up before it sends its banner, UseDNS being FreeBSD's default
+# yes, and GhostBSD's nsswitch.conf asks mdns after dns ("hosts: files dns
+# mdns"), whose answers ipfw's "workstation" rules drop: each login waits
+# ~10 s for the banner (F13).  ghostbsd-bootstrap.sh's installs say UseDNS
+# no; an install without it is left so, and the driver waits for it
+# (a100-bsd.conf's SSH_CONNECT_TIMEOUT).  mdns_minimal asks only for .local
+# and link-local addresses, so it isn't counted.
+bsd_sshd_dns_note() {
+    local t hosts m words=()
+    t=$("$(command -v sshd || echo /usr/sbin/sshd)" -T 2>/dev/null) || return 0
+    grep -qix 'usedns yes' <<<"$t" || return 0
+    hosts=$(awk '$1 == "hosts:" { $1 = ""; sub(/^ +/, ""); print; exit }' "$NSSWITCH_CONF" 2>/dev/null) || return 0
+    # Words, unglobbed: "[NOTFOUND=return]" is a bracket expression.
+    read -r -a words <<<"$hosts" || true
+    for m in ${words[@]+"${words[@]}"}; do
+        case $m in
+        mdns|mdns4|mdns6)
+            echo "sshd: UseDNS yes, and nsswitch.conf's hosts line asks $m (\"$hosts\"): sshd looks the controller's address up before its banner, which can take ~10 s where mDNS goes unanswered; left so (the driver's SSH_CONNECT_TIMEOUT waits for it)"
+            return 0 ;;
+        esac
+    done
+    return 0
+}
 # bsd_be_note: the boot environments, after adopt's packages (D9; GhostBSD's
 # pkg comes from its own repositories, F13's R4): the preflight refuses all
 # but the active one, so more are named here, before it.
@@ -1736,6 +1763,7 @@ else
     fi
     "$(command -v sshd || echo /usr/sbin/sshd)" -t
     start_service ssh sshd
+    [[ $init != bsd ]] || bsd_sshd_dns_note
     echo "== mDNS, for $SOURCE_HOST.local"
     [[ $truenas == no ]] || truenas_mdns
     start_mdns

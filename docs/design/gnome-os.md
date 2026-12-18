@@ -1722,6 +1722,10 @@ testbed), with no GUI and no keyboard, from the rescue stick:
     GNOME OS has no passphrase slot.)
   - It runs GNOME's three commands with 51's PCRs (as make-gnomeos.sh).
   - It is re-entrant: a second run changes nothing.
+  - If it fails after enrolling the recovery key but before the drive has
+    it, it keeps the key in `/run/bko-gnomeos-stage2` (tmpfs, 700) and
+    says so, and the next run refuses until that is dealt with (review fix,
+    not rehearsed: the PASS run never took that path).
 
 **Rehearsal: PASS** (run 6, 50 ok, 0 FAIL). It ran on Cinqcent, under
 `cmp-run.sh --reserve 24 12`, with stick `dev.20261217.2dd7d12` and the

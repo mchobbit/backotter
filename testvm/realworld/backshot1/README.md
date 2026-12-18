@@ -1571,7 +1571,7 @@ the drive" does it on main:
     BS1_WAIT_HOST=900 backshot1/backshot1 --on x13 wait-host   # or find-host: HOST=ADDRESS
     # stage 2, as root on GNOME OS (the same fixed host key)
     ssh -i $K/id_ed25519 -o IdentitiesOnly=yes -o HostKeyAlias=bs1-thinkpad -o UserKnownHostsFile=$K/known_hosts root@ADDRESS \
-        "mkdir -p /mnt/bs1-backup && mount LABEL=bs1-x13 /mnt/bs1-backup && bash $B/gnomeos/gnomeos-bootstrap.sh --stage2 $B/keys x13; umount /mnt/bs1-backup"
+        "mkdir -p /mnt/bs1-backup && mount LABEL=bs1-x13 /mnt/bs1-backup && bash $B/gnomeos/gnomeos-bootstrap.sh --stage2 $B/keys x13; r=\$?; umount /mnt/bs1-backup; exit \$r"
     backshot1/backshot1 --on x13 reboot && backshot1/backshot1 --on x13 wait-host
 
 The boot after stage 2 must open the root with no one typing ("TPM2 token
@@ -1580,6 +1580,15 @@ testbed.  The stick's log is `/var/log/bko-gnomeos-bootstrap.log`, stage 2's
 is `/var/log/bko-gnomeos-stage2.log` on GNOME OS.  The ISO copy is 3.7 GB.
 If x13's network drops during it (SteamOS's note), copy it onto the drive
 another way first; stage 1 checks its SHA-256 either way.
+
+Stage 2 sets the drive's earlier `keys/disk-passphrase` aside as
+`disk-passphrase.before-gnomeos-DATE` (whatever the drive had, such as the
+usual BackShot passphrase).  The next bootstrap of another system on x13
+reads `keys/disk-passphrase` as its new passphrase: put the set-aside file
+back first, or that install gets GNOME OS's recovery key instead of the
+usual one.  If stage 2 says
+`/run/bko-gnomeos-stage2 is KEPT`, the new recovery key is only there (a
+tmpfs): copy it onto the drive as it says before anything reboots.
 
 ## Proxmox VE: proxmox-boot-tool's ESPs
 

@@ -76,7 +76,8 @@
 # the initrd's repart adds B (gnomeos_usr{,_v}_empty) and the root, LUKS2
 # with keyslot 0 the literal password "ihavenotsetarecoverykey"
 # (gen-recovery-key.sh) and a systemd-tpm2 token; sshd answers as root with
-# the fixed host key, by HOSTNAME.local (avahi ships enabled).  The screen
+# the fixed host key (by HOSTNAME.local too, as avahi ships enabled: not
+# tried in the rehearsal, whose user network has no mDNS).  The screen
 # shows gnome-initial-setup; leave it.
 #
 # Stage 2, on that system: as GNOME's manual-dual-boot recipe and
@@ -104,6 +105,9 @@
 #     loader/credentials/pcrlock.*.cred stays).
 # Re-entrant: what is done already is checked and kept (the literal password
 # gone and KEYS_DIR/disk-passphrase opening the root; a token with pcrlock).
+# A run that fails between enrolling the recovery key and the drive having
+# it keeps the key in /run/bko-gnomeos-stage2 (tmpfs, 700) and says so; the
+# next run refuses until that is dealt with.  Any other failure: run it again.
 # Without a TPM2 the root is plain btrfs: the LUKS steps are skipped, said so.
 # Prints BKO-GNOMEOS-STAGE2-OK.  Log: /var/log/bko-gnomeos-stage2.log there.
 #
@@ -122,7 +126,7 @@
 # from the stick (gnomeos-bootstrap.sh)".
 
 set -Eeuo pipefail
-trap 'echo "gnomeos-bootstrap: failed at line $LINENO: $BASH_COMMAND" >&2' ERR
+trap 'echo "gnomeos-bootstrap: failed at line $LINENO: $BASH_COMMAND$(erased_note)" >&2' ERR
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ISO_NAME=gnome_os_51.1-x86_64.iso
@@ -141,7 +145,9 @@ PCRS=0+1+2+3+4+5+7+11+14+15
 USAGE="usage: gnomeos-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME (stage 1, on the stick)
        gnomeos-bootstrap.sh --stage2 KEYS_DIR HOSTNAME (stage 2, on the installed system)"
 
-die() { echo "gnomeos-bootstrap: $*" >&2; exit 1; }
+# erased_note: once stage 1 has started erasing, every failure says so.
+erased_note() { [[ -z ${ERASED:-} ]] || printf ' (%s is erased now: fix the cause, then run stage 1 again)' "$DISK"; }
+die() { echo "gnomeos-bootstrap: $*$(erased_note)" >&2; exit 1; }
 step() { echo "== $(date +%T) $*"; }
 plain_host() { [[ $1 =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; }
 
@@ -212,6 +218,17 @@ print(len(tpm), len(lock), len(rec), len(bare))'
 }
 # opens DEV KEYFILE: the key file's bytes open a keyslot (no token tried).
 opens() { cryptsetup open --test-passphrase --disable-external-tokens --key-file "$2" "$1" >/dev/null 2>&1; }
+# stage2_exit: shreds $W's files and removes it, unless KEEP_W says it holds the
+# only copy of a new recovery key (then it stays: a tmpfs, 700, gone at reboot).
+stage2_exit() {
+    local f
+    if [[ -n ${KEEP_W:-} ]]; then
+        echo "gnomeos-bootstrap: $W is KEPT: it holds the only copy of the new recovery key (recovery, or the key line of rk.out). Copy it into KEYS_DIR/disk-passphrase (printf '%s', 600) before a reboot, then shred -u $W/*" >&2
+        return 0
+    fi
+    for f in "$W"/*; do [[ -f $f ]] && shred -u "$f" 2>/dev/null; done
+    rm -rf "$W"
+}
 
 stage2() {
     [[ $# -eq 2 ]] || die "$USAGE"
@@ -231,9 +248,17 @@ stage2() {
     exec > >(tee -a "$LOG") 2>&1
     step "stage 2 on $(hostname) (GNOME OS $IMAGE_VERSION), $(date -u +%FT%TZ)"
     umask 077
-    rm -rf "$W"
+    # A run that died while $W held the only copy of a new recovery key kept
+    # it (stage2_exit): never deleted here.
+    [[ ! -s $W/rk.out && ! -s $W/recovery ]] ||
+        die "$W is kept from a failed run and may hold the only copy of the recovery key (recovery, or rk.out's key line): put it in $KEYS/disk-passphrase (printf '%s', 600) if it opens the root, then shred -u $W/* and run stage 2 again"
+    if [[ -e $W ]]; then
+        for f in "$W"/*; do [[ -f $f ]] && shred -u "$f"; done
+        rm -rf "$W"
+    fi
     mkdir -m 700 "$W"
-    trap 'for f in /run/bko-gnomeos-stage2/*; do [[ -f $f ]] && shred -u "$f" 2>/dev/null; done; rm -rf /run/bko-gnomeos-stage2' EXIT
+    KEEP_W=""    # global: set while $W holds the only copy of a new recovery key
+    trap stage2_exit EXIT
 
     step "root's key, the host key, sshd, the update timer, the host name"
     install -d -m 700 /root/.ssh
@@ -320,27 +345,30 @@ stage2() {
     echo "tokens before: $(tokens_json "$dev" | python3 -I -c 'import json,sys; print(" ".join(sorted(t["type"] for t in json.load(sys.stdin)["tokens"].values())))')"
     if opens "$dev" "$lit"; then
         # The key goes to $rk (this tmpfs, 600), never to the screen: cryptenroll
-        # prints it on stdout, its notes on stderr.
+        # prints it on stdout, its notes on stderr.  From here until the drive
+        # has it, a failure keeps $W (stage2_exit) instead of shredding it.
+        KEEP_W=1
         systemd-cryptenroll --unlock-key-file="$lit" --recovery-key --wipe-slot=password "$dev" >"$W/rk.out" 2>"$W/rk.err" ||
             die "systemd-cryptenroll --recovery-key failed: $(grep -vE '[cbdefghijklnrtuv]{8}(-[cbdefghijklnrtuv]{8}){7}' "$W/rk.err" | tr '\n' ' ')"
         cat "$W/rk.out" "$W/rk.err" | grep -Eo '[cbdefghijklnrtuv]{8}(-[cbdefghijklnrtuv]{8}){7}' | head -1 | tr -d '\n' >"$rk"
         echo "systemd-cryptenroll: $(sed -E 's/[cbdefghijklnrtuv]{8}(-[cbdefghijklnrtuv]{8}){7}/<KEY>/g' "$W/rk.err" | tr '\n' ' ' | cut -c1-300)"
-        [[ $(wc -c <"$rk") -eq 71 ]] || die "no recovery key in systemd-cryptenroll's output; the literal password slot may be gone: see $LOG (the key is not in it)"
+        [[ $(wc -c <"$rk") -eq 71 ]] || die "no recovery key found in systemd-cryptenroll's output, and the literal password slot may be gone: its output is kept in $W/rk.out and rk.err (not logged)"
         # On the drive at once: until then this tmpfs holds the only copy.
         if [[ -e $out ]]; then
             mv "$out" "$out.before-gnomeos-$(date -u +%Y%m%dT%H%M%SZ)"
             echo "the drive's earlier disk-passphrase kept as $(basename "$out").before-gnomeos-*"
         fi
         install -m 600 "$rk" "$out.new" && mv "$out.new" "$out" && sync -f "$out" ||
-            die "could not write $out: the recovery key is only in $rk (600) until this exits; copy it now"
+            die "could not write $out: the recovery key is only in $rk (kept)"
         echo "the recovery key written to $out (71 bytes, no newline, sha256 $(sha256sum <"$out" | cut -c1-12))"
     elif [[ -s $out ]] && opens "$dev" "$out"; then
         echo "the literal password opens nothing; $out opens the root: the recovery key was enrolled before"
         cp "$out" "$rk"
     else
-        die "neither the literal password nor $out opens $dev"
+        die "neither the literal password nor $out opens $dev (if the TPM2 token still does, systemd-cryptenroll --unlock-tpm2-device=auto --recovery-key --wipe-slot=recovery $dev makes a new key; put it in $out by hand, printf '%s', 600)"
     fi
     opens "$dev" "$out" || die "$out does not open $dev"
+    KEEP_W=""
     echo "$out opens $dev"
     if opens "$dev" "$lit"; then die "the literal password still opens $dev"; fi
     echo "the literal password no longer opens $dev"
@@ -475,6 +503,7 @@ stage1() {
     old_partuuids=$(lsblk -rno PARTUUID "$DISK" 2>/dev/null | tr 'A-F' 'a-f' | grep -E '^[0-9a-f-]+$' | sort -u | paste -sd ' ' - || true)
     step "erasing $DISK ($SERIAL, $(lsblk -dno SIZE,MODEL "$DISK" | tr -s ' '))"
     lsblk -o NAME,SIZE,FSTYPE,LABEL,PARTLABEL "$DISK"
+    ERASED=1
     for m in $(lsblk -lnpo NAME,TYPE "$DISK" | awk '$2 == "crypt" { print $1 }'); do cryptsetup close "$m"; done
     for n in $(lsblk -lnpo NAME "$DISK"); do swapoff "$n" 2>/dev/null || true; done
     lsblk -lnpo NAME "$DISK" | sort -r | xargs wipefs -aq

@@ -1386,7 +1386,7 @@ D10's pinned toolchain closes for the cross-built platforms.)
     run rows that record its sha256 in `meta.holt.sha256`. Before, any PASS at `code:CODE`
     did. A row that records none, and a carried row, still speak for the CODE, as before.
   - **The weekly VM reference.** `testvm/holttest1d/holt-ref.py run PLAT...` runs on the
-    Mac and takes one guest per platform (freebsd14, netbsd11, omnios58, openbsd8,
+    Mac and takes one guest per platform (freebsd14, netbsd11, omnios60, openbsd8,
     dragonfly6). With `--all-guests` it takes every holt guest of the platform: that is
     E2 for a holt-change round.
     - It makes a HoltTest2 run under private roots with `T2_HOLT_BUILD=vm`, which gives

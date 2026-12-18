@@ -23,7 +23,7 @@ holt-change round (docs/design/img-speed.md §8.2, §8.3, D11; I12).  On the Mac
         each switched platform's reference: when it last passed, and whether it is due.
 
 Exit 0 when every PLAT passed (due: none due), 1 when one failed (due: one is due), 2 on a
-usage error.  Runs go one platform set at a time; the runs' own logs are under
+usage error or a guest t2 would refuse (not a classes.json holt source; checked before run A).  Runs go one platform set at a time; the runs' own logs are under
 MAC_ROOT/holt-ref/NAME/.
 """
 
@@ -41,7 +41,7 @@ sys.path.insert(0, T2D)
 from t2lib import holtbuild, keys  # noqa: E402
 from t2lib import hosts as ht  # noqa: E402
 
-REF_GUEST = {"freebsd": "freebsd14", "netbsd": "netbsd11", "illumos": "omnios58", "openbsd": "openbsd8",
+REF_GUEST = {"freebsd": "freebsd14", "netbsd": "netbsd11", "illumos": "omnios60", "openbsd": "openbsd8",
              "dragonfly": "dragonfly6"}
 
 
@@ -62,6 +62,17 @@ def guests_of(plat, every):
         except KeyError:
             continue
     return out
+
+
+def not_sources(guests, repo=REPO):
+    """GUESTS that t2 would refuse as HoltTest2 sources, each with why: a source is a guest of
+    classes.json holt.families or holt.no_family (plan.py's known()), and not in holt.excluded."""
+    with open(os.path.join(repo, "testvm", "test2", "classes.json"), encoding="utf-8") as f:
+        h = json.load(f)["holt"]
+    sources = {g for f in h["families"].values() for g in f} | set(h.get("no_family") or ())
+    excl = h.get("excluded") or {}
+    return {g: (f"excluded: {excl[g]}" if g in excl else "not in classes.json holt.sources")
+            for g in guests if g in excl or g not in sources}
 
 
 def mac_root():
@@ -181,8 +192,14 @@ def cmd_run(args):
     bad = [p for p in plats if p not in REF_GUEST]
     if not plats or bad:
         return usage(f"PLAT: some of {', '.join(REF_GUEST)}" + (f", not {', '.join(bad)}" if bad else ""))
+    guests = {p: guests_of(p, every) for p in plats}
+    bad = not_sources([g for p in plats for g in guests[p]])
+    if bad:
+        print("holt-ref: no HoltTest2 source, so t2 would refuse run A (fix REF_GUEST in holt-ref.py or "
+              "classes.json):\n" + "".join(f"  {g}: {why}\n" for g, why in bad.items()), end="", file=sys.stderr)
+        return 2
     name = name or "ref-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M")
-    ref = Ref(name, plats, {p: guests_of(p, every) for p in plats}, lock_wait)
+    ref = Ref(name, plats, guests, lock_wait)
     say(f"holt-ref {name}: {', '.join(plats)}, guests {' '.join(ref.all)} ({ref.d})")
     ref.t2("", [], {"T2_HOLT_BUILD": "vm"})
     run_a, ha = ref.newest("")

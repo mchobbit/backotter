@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -17,6 +18,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 T2 = os.path.dirname(HERE)
 TESTVM = os.path.dirname(T2)
 VM_RUN = os.path.join(TESTVM, "vm-run")
+
+sys.path.insert(0, HERE)
+import shtools  # noqa: E402
+
+# vm-run's --tpm takes GNU's realpath -m (the state file need not exist yet;
+# BSD's has no -m): Homebrew's on a Mac.
+shtools.gnu_first("realpath")
 
 
 def bash_major():

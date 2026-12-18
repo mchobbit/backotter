@@ -22,6 +22,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 T2 = os.path.dirname(HERE)
 WT = os.path.dirname(os.path.dirname(T2))
 sys.path.insert(0, T2)
+sys.path.insert(0, HERE)
+
+import shtools  # noqa: E402
+
+# build-holt.sh runs on the Linux hosts with GNU's realpath: its in_shared takes
+# realpath -m (BSD's has no -m: an empty path, whose dirname is ".", never "/", so it
+# loops for ever).  On a Mac, Homebrew's grealpath first.
+shtools.gnu_first("realpath")
 
 import t2lib  # noqa: E402
 from t2lib import holt, keys, rows_holt  # noqa: E402

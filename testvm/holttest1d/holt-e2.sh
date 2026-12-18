@@ -127,7 +127,13 @@ if ! vm_ssh "$env; command -v cargo" >/dev/null 2>&1; then
 fi
 vm_ssh "$env; rustc --version" >"$OUT/native-rustc.txt" 2>&1
 G=/tmp/bko-e2
-vm_ssh "rm -rf $G && mkdir -p $G"
+# The native build's target/ (NT): on illumos not in /tmp, a tmpfs backed by swap, where its
+# pages (debug test executables and their deps, GBs) took the anon reservation that fork and
+# exec need: ref-20261218-oi6's omnios60 guest (8 GiB, 2 GiB swap) failed rustc's exec of
+# gcc for the lib test link with ENOMEM ("Not enough space").  /var/tmp is the root pool's.
+NT=$G/native-target
+[[ $PLATFORM != illumos ]] || NT=/var/tmp/bko-e2-native
+vm_ssh "rm -rf $G $NT && mkdir -p $G"
 vm_put "$VMB" "$G/vm-bko-holt"
 vm_put "$XB" "$G/cross-bko-holt"
 
@@ -168,8 +174,14 @@ else
     run_tests "$OUT/testbins/artifacts.tsv" "$OUT/cross"
     # The same tests built natively in this guest, from the same tree.
     nrc=0
-    T=3600 vm_ssh "$env; cd $tree && CARGO_TARGET_DIR=$G/native-target cargo test --no-run --offline --message-format=json-render-diagnostics" \
+    # (CARGO_INCREMENTAL=0: a throwaway build has no use for incremental's caches, which
+    # roughly double target/ in the guest's memory or QEMU's -snapshot file in TMPDIR.)
+    T=3600 vm_ssh "$env; cd $tree && CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$NT cargo test --no-run --offline --message-format=json-render-diagnostics" \
         </dev/null >"$OUT/native.json" 2>"$OUT/native-build.log" || nrc=$?
+    # Room in the guest after it (target/'s size, and illumos's swap reservation): why a
+    # build that failed for want of memory or disk did.
+    vm_ssh "du -sh $NT; df -h /tmp $NT; if command -v swap >/dev/null; then swap -sh; fi" \
+        </dev/null >"$OUT/native-room.txt" 2>&1
     if [[ $nrc -eq 0 ]]; then
         python3 -I "$E2PY" artifacts "$OUT/native.json" >"$OUT/native/artifacts.tsv"
         run_tests "$OUT/native/artifacts.tsv" "$OUT/native"

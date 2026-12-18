@@ -1262,7 +1262,12 @@ following, and these steps follow it:
   GB at its peak in openbsd's native tests. The scope's memory limit counts
   those tmpfs pages, so at 3 + 6 GiB every E2 job of ref-20261218-bsd5 hit
   memory.high, and openbsd's guest, throttled and swapped out to zram,
-  stopped answering ssh mid-build.
+  stopped answering ssh mid-build. On illumos the native build's target/ is
+  in /var/tmp (the root pool), not /tmp, a tmpfs that draws on the same swap
+  reservation: ref-20261218-oi6's omnios60 guest failed rustc's exec of gcc
+  for the lib test link with ENOMEM. The native build also runs with
+  CARGO_INCREMENTAL=0 (illumos's target/ then 831 MB). Rerun by hand on
+  cinqcent (2026-12-19): step 2 PASS, 1967 tests, 158 failing natively too.
 
 *As built (I11):* openbsd and dragonfly go through the same holt-cross.sh,
 holt-e2.sh and holt_e2.py. Their check builds start beside the VM builds

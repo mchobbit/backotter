@@ -20,7 +20,7 @@ use crate::bytes::FileSource;
 use crate::json::{Obj, Value};
 use crate::load::RUN_DIR;
 use crate::load::commands::{Builder, Cmd, OnMark};
-use crate::load::layout::Layout;
+use crate::load::layout::{Layout, TableKind};
 use crate::mounts::FstabEntry;
 use crate::probe::geli::{self as meta, Meta};
 use crate::probe::{self, Content};
@@ -469,6 +469,11 @@ struct Prov {
     meta: Option<Meta>,
     /// What --key-file NAME= takes for it.
     names: Vec<String>,
+    /// Its GPT names, the provider's own first when it was attached by one,
+    /// then the partition's label's (gpt/LABEL) and its partition GUID's
+    /// (gptid/UUID): names the restored table keeps, so a metadata backup
+    /// `geli init -B` wrote under one stays right (`geli_boot`).
+    gpt_names: Vec<String>,
     disk_sector: u64,
     size: u64,
 }
@@ -492,16 +497,18 @@ impl Prov {
 fn providers(layout: &Layout) -> Vec<Prov> {
     let mut out = Vec::new();
     for d in &layout.disks {
-        let whole = (d.name.clone(), d.content.clone(), None, d.size_bytes);
+        let whole = (d.name.clone(), d.content.clone(), None, None, d.size_bytes);
+        let gpt = d.table.as_ref().is_some_and(|t| t.kind == TableKind::Gpt);
         let parts = d.parts.iter().map(|p| {
             (
                 p.name.clone(),
                 p.content.clone(),
                 p.label.clone(),
+                p.uuid.clone().filter(|_| gpt),
                 p.sectors * d.sector_size,
             )
         });
-        for (name, content, label, size) in std::iter::once(whole).chain(parts) {
+        for (name, content, label, uuid, size) in std::iter::once(whole).chain(parts) {
             if content.get("type").and_then(Value::as_str) != Some("geli") {
                 continue;
             }
@@ -516,23 +523,50 @@ fn providers(layout: &Layout) -> Vec<Prov> {
                 .and_then(Value::as_str)
                 .map_or_else(|| format!("{name}.eli"), str::to_string);
             let mut names = vec![name.clone()];
-            names.extend(label.and_then(|l| freebsd::gpt_node(&l)));
+            let node = label.and_then(|l| freebsd::gpt_node(&l));
+            names.extend(node.clone());
             let base = provider.trim_end_matches(".eli").to_string();
             if !names.contains(&base) {
-                names.push(base);
+                names.push(base.clone());
             }
+            let mut gpt_names = Vec::new();
+            if base.starts_with("gpt/") || base.starts_with("gptid/") {
+                gpt_names.push(base);
+            }
+            gpt_names.extend(node);
+            gpt_names.extend(uuid.filter(|u| is_guid(u)).map(|u| format!("gptid/{}", u.to_ascii_lowercase())));
+            let mut seen = Vec::new();
+            gpt_names.retain(|n| {
+                let new = !seen.contains(n);
+                seen.push(n.clone());
+                new
+            });
             out.push(Prov {
                 src: name,
                 provider,
                 rec,
                 meta: m,
                 names,
+                gpt_names,
                 disk_sector: d.sector_size,
                 size,
             });
         }
     }
     out
+}
+
+/// A GUID as GPT writes it, 8-4-4-4-12 hex digits: what /dev/gptid/ names.
+fn is_guid(u: &str) -> bool {
+    let b = u.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                *c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
 }
 
 /// What's inside the GELI provider on `src`, for format: (its .eli name,
@@ -1052,17 +1086,24 @@ impl Builder<'_> {
             // geli init's backup of the source's metadata describes a
             // master key that no longer exists: `geli restore` from it
             // would destroy the new provider.
+            // A backup under one of the provider's GPT names (`geli init
+            // -B` on /dev/gpt/LABEL writes gpt_LABEL.eli) keeps that name:
+            // the restored table keeps the labels and partition GUIDs.
             let tgt = dev.trim_start_matches("/dev/").replace('/', "_");
             let mut cands = vec![p.src.replace('/', "_")];
-            let base = p.provider.trim_end_matches(".eli").replace('/', "_");
-            if !cands.contains(&base) {
-                cands.push(base);
+            let base = p.provider.trim_end_matches(".eli");
+            if !p.gpt_names.iter().any(|n| n == base) {
+                let base = base.replace('/', "_");
+                if !cands.contains(&base) {
+                    cands.push(base);
+                }
             }
             backs.push(Backup {
                 src: p.src.clone(),
                 dev,
                 tgt,
                 cands,
+                labels: p.gpt_names.iter().map(|n| n.replace('/', "_")).collect(),
             });
         }
         if !backs.is_empty() {
@@ -1102,12 +1143,16 @@ impl Builder<'_> {
 
 /// One provider's metadata backup, to be written again (`geli_boot`): the
 /// new provider's device, the backup's name for it (`geli init -B`'s
-/// default, the device's), and the names the source's backup may have.
+/// default, the device's), the device names the source's backup may have,
+/// and its GPT names (gpt_LABEL, gptid_UUID), which the restored table
+/// keeps: the first of these the source's backup has is the new backup's
+/// name, in place of the device's.
 struct Backup {
     src: String,
     dev: String,
     tgt: String,
     cands: Vec<String>,
+    labels: Vec<String>,
 }
 
 /// The script that writes the backups again in the directory `$b`, using
@@ -1134,24 +1179,87 @@ struct Backup {
 /// and synced before the first name is written over and removed only when
 /// all is done; a run that finds it takes it as it is.  A provider whose
 /// backup can't be read fails the script with every name as it was.
+///
+/// A provider with GPT names (`Backup::labels`) keeps the first of them
+/// the source's backup has as its new name, chosen at the start of every
+/// run (the name is written over, never removed, so a run again chooses the
+/// same); its device name is then nobody's new name, and whether names are
+/// shared (`.bko-had`) is known only then.
 fn backup_script(bs: &[Backup], meta: &str) -> String {
-    let q = crate::load::shell_quote;
+    // A GPT name always in quotes, as its redacted form is (report-bug's
+    // proof: a label's pseudonym needs no quoting where the label may).
+    let q = |n: &str| {
+        if bs.iter().any(|b| b.labels.iter().any(|l| n == l || n == format!("{l}.eli"))) {
+            format!("'{}'", n.replace('\'', "'\\''"))
+        } else {
+            crate::load::shell_quote(n)
+        }
+    };
     let at = |n: &str| format!("\"$b\"/{}", q(&format!("{n}.eli")));
     let owner = |n: &str| bs.iter().position(|b| b.tgt == n);
-    let shared = bs
-        .iter()
-        .enumerate()
-        .any(|(i, b)| b.cands.iter().any(|n| owner(n).is_some_and(|j| j != i)));
+    // A provider with GPT names has its new name in $n{i}, chosen before
+    // anything is written: the first GPT name the source's backup has (a
+    // name never removed once chosen, so a run again chooses the same),
+    // else the device's.  Its device name is someone's new name only when
+    // it was chosen.
+    let dynamic = |i: usize| !bs[i].labels.is_empty();
+    let new_at = |i: usize| {
+        if dynamic(i) {
+            format!("\"$b\"/\"$n{i}.eli\"")
+        } else {
+            at(&bs[i].tgt)
+        }
+    };
+    let chose = |j: usize, n: &str| format!("[ \"$n{j}\" = {} ]", q(n));
+    let names = |b: &Backup| b.cands.iter().chain(&b.labels).cloned().collect::<Vec<_>>();
+    // Names shared for certain (another provider's device name, always its
+    // new one), or only when that provider chose its device name.
+    let (mut shared, mut maybe) = (false, false);
+    for (i, b) in bs.iter().enumerate() {
+        for j in b.cands.iter().filter_map(|n| owner(n)).filter(|j| *j != i) {
+            if dynamic(j) {
+                maybe = true;
+            } else {
+                shared = true;
+            }
+        }
+    }
+    // Shared for certain: the names alone are kept as before.
+    let maybe = maybe && !shared;
     let had = "\"$b\"/.bko-had";
     let mut s = format!(
         "umask 077; d={}; rm -rf \"$d\"; mkdir -p \"$d\" || exit 1; trap 'rm -rf \"$d\"' EXIT; m() {{ [ -f \"$d\"/$1 ] || geli backup \"$2\" \"$d\"/$1 || exit 1; }}; ",
         q(meta)
     );
+    for (i, b) in bs.iter().enumerate().filter(|(i, _)| dynamic(*i)) {
+        s += &format!("n{i}={}; ", q(&b.tgt));
+        for l in b.labels.iter().rev() {
+            s += &format!("[ ! -f {} ] || n{i}={}; ", at(l), q(l));
+        }
+    }
+    if maybe {
+        s += "s=; ";
+        for (i, b) in bs.iter().enumerate() {
+            for n in &b.cands {
+                if let Some(j) = owner(n).filter(|j| *j != i) {
+                    s += &format!("[ \"$n{j}\" != {} ] || s=1; ", q(n));
+                }
+            }
+        }
+    }
     let mut find = String::new();
     for (i, b) in bs.iter().enumerate() {
         s += &format!("f{i}=; ");
-        for n in &b.cands {
+        for n in &names(b) {
             match owner(n) {
+                Some(j) if j != i && dynamic(j) => {
+                    find += &format!(
+                        "[ ! -f {f} ] || {{ {c} && m {j} {dev} && cmp -s {f} \"$d\"/{j}; }} || f{i}=1; ",
+                        f = at(n),
+                        c = chose(j, n),
+                        dev = q(&bs[j].dev)
+                    );
+                }
                 Some(j) if j != i => {
                     find += &format!(
                         "[ ! -f {f} ] || {{ m {j} {dev}; cmp -s {f} \"$d\"/{j}; }} || f{i}=1; ",
@@ -1170,11 +1278,16 @@ fn backup_script(bs: &[Backup], meta: &str) -> String {
             );
         }
     }
-    if shared {
-        let arms: String = bs
-            .iter()
-            .enumerate()
-            .map(|(i, b)| format!("{}) f{i}=1 ;; ", q(&b.tgt)))
+    let name_of = |i: usize| {
+        if dynamic(i) {
+            format!("\"$n{i}\"")
+        } else {
+            q(&bs[i].tgt)
+        }
+    };
+    if shared || maybe {
+        let arms: String = (0..bs.len())
+            .map(|i| format!("{}) f{i}=1 ;; ", name_of(i)))
             .collect();
         s += &format!(
             "if [ -f {had} ]; then while read -r n; do case $n in {arms}esac; done < {had}; else {find}fi; "
@@ -1187,39 +1300,48 @@ fn backup_script(bs: &[Backup], meta: &str) -> String {
     for (i, b) in bs.iter().enumerate() {
         s += &format!("[ -z \"$f{i}\" ] || m {i} {}; ", q(&b.dev));
     }
-    if shared {
+    let when = if maybe { "[ -z \"$s\" ] || " } else { "" };
+    if shared || maybe {
         let any: String = (0..bs.len()).map(|i| format!("$f{i}")).collect();
-        let lines: String = bs
-            .iter()
-            .enumerate()
-            .map(|(i, b)| format!("[ -z \"$f{i}\" ] || echo {}; ", q(&b.tgt)))
+        let lines: String = (0..bs.len())
+            .map(|i| format!("[ -z \"$f{i}\" ] || echo {}; ", name_of(i)))
             .collect();
         s += &format!(
-            "[ -z \"{any}\" ] || [ -f {had} ] || {{ {{ {lines}}} > {had}.new && mv {had}.new {had} && sync; }} || exit 1; "
+            "{when}[ -z \"{any}\" ] || [ -f {had} ] || {{ {{ {lines}}} > {had}.new && mv {had}.new {had} && sync; }} || exit 1; "
         );
     }
     // Written over an existing name, a backup keeps that file's inode,
     // owner and mode, as geli backup's own write did.
-    for (i, b) in bs.iter().enumerate() {
-        s += &format!(
-            "[ -z \"$f{i}\" ] || cat \"$d\"/{i} > {} || exit 1; ",
-            at(&b.tgt)
-        );
+    for i in 0..bs.len() {
+        s += &format!("[ -z \"$f{i}\" ] || cat \"$d\"/{i} > {} || exit 1; ", new_at(i));
     }
     for (i, b) in bs.iter().enumerate() {
         let mut rm = String::new();
-        for n in b.cands.iter().filter(|n| **n != b.tgt) {
-            match owner(n) {
-                Some(j) => rm += &format!("[ -n \"$f{j}\" ] || rm -f {}; ", at(n)),
-                None => rm += &format!("rm -f {}; ", at(n)),
+        for n in names(b).iter().filter(|n| dynamic(i) || **n != b.tgt) {
+            // Never the name this provider chose.
+            let mine = if dynamic(i) {
+                format!("{} || ", chose(i, n))
+            } else {
+                String::new()
+            };
+            match owner(n).filter(|j| *j != i) {
+                Some(j) if dynamic(j) => {
+                    rm += &format!(
+                        "{mine}{{ [ -n \"$f{j}\" ] && {}; }} || rm -f {}; ",
+                        chose(j, n),
+                        at(n)
+                    );
+                }
+                Some(j) => rm += &format!("{mine}[ -n \"$f{j}\" ] || rm -f {}; ", at(n)),
+                None => rm += &format!("{mine}rm -f {}; ", at(n)),
             }
         }
         if !rm.is_empty() {
             s += &format!("[ -z \"$f{i}\" ] || {{ {rm}}}; ");
         }
     }
-    if shared {
-        s += &format!("rm -f {had} || exit 1; ");
+    if shared || maybe {
+        s += &format!("{when}rm -f {had} || exit 1; ");
     }
     s += "exit 0";
     s
@@ -2308,8 +2430,11 @@ mod tests {
             "b=/mnt/bko-target/var/backups; ",
             "f0=; [ ! -f \"$b\"/vtbd0p3.eli ] || f0=1; ",
             "[ -z \"$f0\" ] || m 0 /dev/vtbd1p3; ",
-            "[ -z \"$f0\" ] || cat \"$d\"/0 > \"$b\"/vtbd1p3.eli || exit 1; ",
-            "[ -z \"$f0\" ] || { rm -f \"$b\"/vtbd0p3.eli; }; ",
+            // Its new name the source backup's GPT name, else the device's.
+            "n0=vtbd1p3; ",
+            "[ ! -f \"$b\"/'\\''gpt_zfs0.eli'\\'' ] || n0='\\''gpt_zfs0'\\''; ",
+            "[ -z \"$f0\" ] || cat \"$d\"/0 > \"$b\"/\"$n0.eli\" || exit 1; ",
+            "[ -z \"$f0\" ] || { [ \"$n0\" = vtbd0p3 ] || rm -f \"$b\"/vtbd0p3.eli; ",
         ] {
             assert!(bk.contains(want), "{want}: {bk}");
         }
@@ -2838,6 +2963,19 @@ mod tests {
         assert_eq!(std::fs::metadata(&new).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::read_to_string(t.join("bootpool/boot/other.eli")).unwrap(), "kept");
         assert_eq!(std::fs::read_dir(t.join("bootpool/boot")).unwrap().count(), 2);
+        // The source's backup under the partition's GPT name (geli init -B
+        // on /dev/gpt/zfs0): rewritten under that name, nothing else.
+        let t4 = tmp.path().join("t4");
+        std::fs::create_dir_all(t4.join("bootpool/boot")).unwrap();
+        std::os::unix::fs::symlink("bootpool/boot", t4.join("boot")).unwrap();
+        std::fs::write(t4.join("bootpool/boot/gpt_zfs0.eli"), "old").unwrap();
+        let o = run(&t4);
+        assert!(o.status.success(), "{o:?}");
+        assert_eq!(
+            std::fs::read_to_string(t4.join("bootpool/boot/gpt_zfs0.eli")).unwrap(),
+            format!("backup /dev/vtbd1p3 {meta}/geli-meta/0\n")
+        );
+        assert_eq!(std::fs::read_dir(t4.join("bootpool/boot")).unwrap().count(), 1);
         // No backup of the source's there: nothing written.
         let t2 = tmp.path().join("t2");
         std::fs::create_dir_all(t2.join("boot")).unwrap();
@@ -2897,6 +3035,7 @@ mod tests {
             dev: format!("/dev/{dev}"),
             tgt: dev.into(),
             cands: vec![src.into()],
+            labels: vec![],
         };
         // The script run once per entry of `fails` (each the device whose
         // backup fails in that run, or ""), in one directory.
@@ -3052,6 +3191,205 @@ mod tests {
         assert!(o.status.success(), "{o:?}");
         assert_eq!(std::fs::read_to_string(d.join("vtbd0p4.eli")).unwrap(), "/dev/vtbd0p4\n");
         assert_eq!(std::fs::metadata(&d).unwrap().modified().unwrap(), before);
+    }
+
+    /// A fake geli (and cat) for `backup_script`'s runs: geli writes its
+    /// device into the backup, failing for the device $FAIL names; cat
+    /// fails with $FAIL "cat", its target already truncated by the shell.
+    fn backup_bin(tmp: &std::path::Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = tmp.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for (n, body) in [
+            ("geli", "#!/bin/sh\n[ \"$2\" != \"$FAIL\" ] || exit 1\necho \"$2\" >\"$3\"\n"),
+            ("cat", "#!/bin/sh\n[ \"$FAIL\" != cat ] || exit 1\nexec /bin/cat \"$@\"\n"),
+        ] {
+            std::fs::write(bin.join(n), body).unwrap();
+            std::fs::set_permissions(bin.join(n), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default())
+    }
+
+    /// `backup_script` run in `d` once per entry of `fails`: each run's
+    /// success, then the directory's files as (name, "content mode").
+    fn backup_runs(
+        d: &std::path::Path,
+        bs: &[Backup],
+        path: &str,
+        fails: &[&str],
+    ) -> (Vec<bool>, Vec<(String, String)>) {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = d.with_extension("meta").display().to_string();
+        let mut ok = Vec::new();
+        for fail in fails {
+            let o = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("b={}; {}", d.display(), backup_script(bs, &meta)))
+                .env("PATH", path)
+                .env("FAIL", fail)
+                .output()
+                .unwrap();
+            ok.push(o.status.success());
+            assert!(!std::path::Path::new(&meta).exists());
+        }
+        let mut l: Vec<(String, String)> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                let m = e.metadata().unwrap().permissions().mode() & 0o777;
+                let c = std::fs::read_to_string(e.path()).unwrap();
+                (e.file_name().to_string_lossy().to_string(), format!("{} {m:o}", c.trim()))
+            })
+            .collect();
+        l.sort();
+        (ok, l)
+    }
+
+    /// A provider whose source attached it by a GPT name, or whose source
+    /// backup `geli init -B` wrote under one (gpt_LABEL.eli, gptid_UUID.eli):
+    /// the restored table keeps the labels and partition GUIDs, so the new
+    /// backup keeps the source's name, written over in place (the
+    /// directory's times kept); a source backup under the device's name is
+    /// renamed for the new device as before.  Mirrors mixing the two, names
+    /// shifted or swapped, end with each provider's fresh backup under its
+    /// source's kind of name and no old one; every case ends the same after
+    /// a second run, a failed run changes nothing, and a run stopped while
+    /// writing ends, retried, as one that never stopped.
+    #[test]
+    fn a_backup_under_a_gpt_name_keeps_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = crate::testutil::TempDir::new("geli-gpt-backup");
+        let path = backup_bin(tmp.path());
+        const U0: &str = "gptid_0e1d2c3b-0000-4000-8000-00000000000a";
+        let bk = |src: &str, dev: &str, labels: &[&str]| Backup {
+            src: src.into(),
+            dev: format!("/dev/{dev}"),
+            tgt: dev.into(),
+            cands: vec![src.into()],
+            labels: labels.iter().map(|l| (*l).to_string()).collect(),
+        };
+        let dir = |name: &str, have: &[&str]| {
+            let d = tmp.path().join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            for h in have {
+                let x = d.join(format!("{h}.eli"));
+                std::fs::write(&x, "old").unwrap();
+                std::fs::set_permissions(&x, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            d
+        };
+        let f = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+            v.iter().map(|(a, b)| ((*a).to_string(), (*b).to_string())).collect()
+        };
+        let one = [bk("vtbd0p4", "vtbd1p4", &["gpt_disk0", U0])];
+        // Label-named: kept, in place, the directory's times kept; again.
+        let d = dir("label", &["gpt_disk0", "other"]);
+        assert!(std::process::Command::new("touch").args(["-t", "200101010000"]).arg(&d).status().unwrap().success());
+        let before = std::fs::metadata(&d).unwrap().modified().unwrap();
+        let want = f(&[("gpt_disk0.eli", "/dev/vtbd1p4 600"), ("other.eli", "old 600")]);
+        assert_eq!(backup_runs(&d, &one, &path, &["", ""]), (vec![true, true], want));
+        assert_eq!(std::fs::metadata(&d).unwrap().modified().unwrap(), before);
+        // By partition GUID: that name kept.
+        let d = dir("gptid", &[U0]);
+        let want = f(&[(&format!("{U0}.eli"), "/dev/vtbd1p4 600")]);
+        assert_eq!(backup_runs(&d, &one, &path, &["", ""]), (vec![true, true], want));
+        // Both GPT names: the first kept, the other (stale) removed.
+        let d = dir("bothgpt", &["gpt_disk0", U0]);
+        let want = f(&[("gpt_disk0.eli", "/dev/vtbd1p4 600")]);
+        assert_eq!(backup_runs(&d, &one, &path, &["", ""]), (vec![true, true], want));
+        // Device-named, the partition labelled: the new device's name, as
+        // before; again.
+        let d = dir("device", &["vtbd0p4"]);
+        let want = f(&[("vtbd1p4.eli", "/dev/vtbd1p4 600")]);
+        assert_eq!(backup_runs(&d, &one, &path, &["", ""]), (vec![true, true], want.clone()));
+        // A device name and a GPT name both: the GPT name kept, the stale
+        // device one removed.
+        let d = dir("devlabel", &["vtbd0p4", "gpt_disk0"]);
+        let want = f(&[("gpt_disk0.eli", "/dev/vtbd1p4 600")]);
+        assert_eq!(backup_runs(&d, &one, &path, &["", ""]), (vec![true, true], want));
+        // The device's name kept (same disk) and a GPT one: the stale
+        // device one goes.
+        let same = [bk("vtbd0p4", "vtbd0p4", &["gpt_disk0"])];
+        let d = dir("samedev", &["vtbd0p4", "gpt_disk0"]);
+        let want = f(&[("gpt_disk0.eli", "/dev/vtbd0p4 600")]);
+        assert_eq!(backup_runs(&d, &same, &path, &["", ""]), (vec![true, true], want));
+        // None there: nothing written.
+        let d = dir("none", &[]);
+        assert_eq!(backup_runs(&d, &one, &path, &["", ""]), (vec![true, true], vec![]));
+        // The backup fails: nothing changes; the retry ends as one run.
+        let d = dir("labelbad", &["gpt_disk0"]);
+        assert_eq!(
+            backup_runs(&d, &one, &path, &["/dev/vtbd1p4", ""]),
+            (vec![false, true], f(&[("gpt_disk0.eli", "/dev/vtbd1p4 600")]))
+        );
+
+        // A mirror, names shifted (vtbd0p4 -> vtbd1p4 -> vtbd2p4), both
+        // providers labelled.
+        let shift = [bk("vtbd0p4", "vtbd1p4", &["gpt_disk0"]), bk("vtbd1p4", "vtbd2p4", &["gpt_disk1"])];
+        // Both label-named: each kept in place, nothing else written.
+        let d = dir("m-labels", &["gpt_disk0", "gpt_disk1"]);
+        assert!(std::process::Command::new("touch").args(["-t", "200101010000"]).arg(&d).status().unwrap().success());
+        let before = std::fs::metadata(&d).unwrap().modified().unwrap();
+        let both = f(&[("gpt_disk0.eli", "/dev/vtbd1p4 600"), ("gpt_disk1.eli", "/dev/vtbd2p4 600")]);
+        assert_eq!(backup_runs(&d, &shift, &path, &["", ""]), (vec![true, true], both));
+        assert_eq!(std::fs::metadata(&d).unwrap().modified().unwrap(), before);
+        // The first label-named, the second device-named under the first's
+        // new device name: vtbd1p4.eli is the second's old backup, never
+        // taken for the first's new one.
+        let mixed = f(&[("gpt_disk0.eli", "/dev/vtbd1p4 600"), ("vtbd2p4.eli", "/dev/vtbd2p4 600")]);
+        let d = dir("m-mixed", &["gpt_disk0", "vtbd1p4"]);
+        assert_eq!(backup_runs(&d, &shift, &path, &["", ""]), (vec![true, true], mixed.clone()));
+        let d = dir("m-mixedbad", &["gpt_disk0", "vtbd1p4"]);
+        assert_eq!(
+            backup_runs(&d, &shift, &path, &["/dev/vtbd2p4"]),
+            (vec![false], f(&[("gpt_disk0.eli", "old 600"), ("vtbd1p4.eli", "old 600")]))
+        );
+        assert_eq!(backup_runs(&d, &shift, &path, &["cat", "/dev/vtbd1p4", "", ""]).1, mixed);
+        // The other way round: the first device-named, the second
+        // label-named.  vtbd1p4.eli is the first's new name; the second's
+        // old device name (vtbd1p4) is not its to remove.
+        let rev = f(&[("gpt_disk1.eli", "/dev/vtbd2p4 600"), ("vtbd1p4.eli", "/dev/vtbd1p4 600")]);
+        let d = dir("m-rev", &["vtbd0p4", "gpt_disk1"]);
+        assert_eq!(backup_runs(&d, &shift, &path, &["", ""]), (vec![true, true], rev.clone()));
+        let d = dir("m-revcut", &["vtbd0p4", "gpt_disk1"]);
+        assert_eq!(backup_runs(&d, &shift, &path, &["cat", "/dev/vtbd2p4", "", ""]), (vec![false, false, true, true], rev));
+        // Both device-named while the partitions are labelled: as an
+        // unlabelled mirror's, through .bko-had (a stopped run retried).
+        let devs = f(&[("vtbd1p4.eli", "/dev/vtbd1p4 600"), ("vtbd2p4.eli", "/dev/vtbd2p4 600")]);
+        let d = dir("m-devs", &["vtbd0p4", "vtbd1p4"]);
+        assert_eq!(backup_runs(&d, &shift, &path, &["", ""]), (vec![true, true], devs.clone()));
+        let d = dir("m-devscut", &["vtbd0p4", "vtbd1p4"]);
+        assert_eq!(backup_runs(&d, &shift, &path, &["cat", "/dev/vtbd2p4", ""]), (vec![false, false, true], devs));
+        // A labelled provider beside an unlabelled one, names swapped
+        // (ada0p4 <-> ada1p4): the first label-named, the second
+        // device-named under the first's new device name.
+        let swap = [bk("ada0p4", "ada1p4", &["gpt_disk0"]), bk("ada1p4", "ada0p4", &[])];
+        let d = dir("m-swap", &["gpt_disk0", "ada1p4"]);
+        assert_eq!(
+            backup_runs(&d, &swap, &path, &["cat", "", ""]),
+            (vec![false, true, true], f(&[("ada0p4.eli", "/dev/ada0p4 600"), ("gpt_disk0.eli", "/dev/ada1p4 600")]))
+        );
+        let d = dir("m-swapdev", &["ada0p4", "ada1p4"]);
+        assert_eq!(
+            backup_runs(&d, &swap, &path, &["", ""]),
+            (vec![true, true], f(&[("ada0p4.eli", "/dev/ada0p4 600"), ("ada1p4.eli", "/dev/ada1p4 600")]))
+        );
+    }
+
+    /// The plan's backup scripts check the provider's GPT names: the
+    /// partition's label's and its partition GUID's (gpt_zfs0, gptid_...),
+    /// the label's first.
+    #[test]
+    fn the_boot_stage_checks_the_providers_gpt_names() {
+        use crate::load::Stage;
+        let b = plan(zfs_on_geli(|_| {}), &[]);
+        let bt = stage(&b, Stage::Boot);
+        let bk = bt.iter().find(|x| x.contains("/var/backups")).unwrap();
+        assert!(
+            bk.contains("n0=vtbd1p3; [ ! -f \"$b\"/'\\''gptid_bc000000-0000-4000-8000-000000000004.eli'\\'' ] || n0='\\''gptid_bc000000-0000-4000-8000-000000000004'\\''; [ ! -f \"$b\"/'\\''gpt_zfs0.eli'\\'' ] || n0='\\''gpt_zfs0'\\''; "),
+            "{bk}"
+        );
+        assert!(bk.contains("[ -z \"$f0\" ] || cat \"$d\"/0 > \"$b\"/\"$n0.eli\" || exit 1; "), "{bk}");
     }
 
     /// The boot-pool layout's ESP (F11): fstab says /boot/efi, /boot being

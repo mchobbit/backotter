@@ -2268,10 +2268,12 @@ TOOLS_DIR holds `bko-holt` and `rustic-bko` built for FreeBSD (amd64) and
 `freebsd/media/`, the verified memstick's `usr/freebsd-packages`
 (`offline/`, the install's package repository).  F3-F11 used
 `~/backotter-work/freebsd-bs1/tools-20261217`; since 2026-12-18 it is
-`~/backotter-work/freebsd-bs1/tools-20261218`: bko-holt from 5f592b61
-(3cf049eb's ESP image, the GELI `gpt_<label>.eli` names), the pinned cross
-build of `testvm/test2/holt/builds.json`, rustic-bko and the media hard links
-to tools-20261217's; its `MANIFEST` has the commits and sha256s.  A new one
+`~/backotter-work/freebsd-bs1/tools-20261218b`: bko-holt from 46e70031
+(3cf049eb's ESP image, the GELI `gpt_<label>.eli` names, and eeb6eb56: an
+unmounted FAT ESP's image keeps only its metadata and allocated clusters),
+the pinned cross build of `testvm/test2/holt/builds.json`, rustic-bko and the
+media hard links to tools-20261218's (= tools-20261217's); its `MANIFEST` has
+the commits and sha256s (tools-20261218, bko-holt from 5f592b61, came before).  A new one
 replaces it when bko-holt or rustic-bko is rebuilt.  On the Mac, find-rescue
 reads the ARP cache through a launchd job (494fec92: Local Network privacy
 hides it from Homebrew's bash).

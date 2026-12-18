@@ -3417,6 +3417,7 @@ mod tests {
     /// its overlay; the fs's s_uuid read where the kernel says.
     #[test]
     #[ignore = "root only: mounts a tmpfs"]
+    #[cfg(target_os = "linux")]
     fn open_tree_sees_beneath() {
         let d = crate::testutil::TempDir::new("ovlorigin-beneath");
         let root = std::fs::canonicalize(d.path()).unwrap();

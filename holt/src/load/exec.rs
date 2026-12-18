@@ -1734,10 +1734,24 @@ fn run_core(
                                 format!("--erase {path}")
                             })
                             .collect();
-                        err += &format!(
-                            "bko-holt load: assemble: it can't make again what an earlier run of it made; to start again, run --only partition with {}, which lets go of that and wipes it\n",
-                            erase.join(" ")
-                        );
+                        // A pool it made stays imported, holds nothing in
+                        // sysfs for the partition stage to let go of, and
+                        // is load's own (the plan refuses it, naming
+                        // close): close exports it first (open-findings-A
+                        // 2, exec-3's reguid stop).
+                        if p.built.pools.is_empty() {
+                            err += &format!(
+                                "bko-holt load: assemble: it can't make again what an earlier run of it made; to start again, run --only partition with {}, which lets go of that and wipes it\n",
+                                erase.join(" ")
+                            );
+                        } else {
+                            err += &format!(
+                                "bko-holt load: assemble: it can't make again what an earlier run of it made; to start again, run --only close, which exports the {} it made ({}), then --only partition with {}, which wipes it\n",
+                                if p.built.pools.len() == 1 { "pool" } else { "pools" },
+                                p.built.pools.join(", "),
+                                erase.join(" ")
+                            );
+                        }
                     }
                     // Format run again makes its filesystems anew (each
                     // mkfs forces), but not a ZFS dataset the earlier
@@ -3561,6 +3575,15 @@ mod tests {
         );
     }
 
+    /// Whether C is close's unmount of the tree at /mnt/bko-target (umount
+    /// --recursive, behind a mountpoint check).
+    fn closes_the_tree(c: &Cmd) -> bool {
+        c.argv.first().is_some_and(|a| a == "sh")
+            && c.argv.last().is_some_and(|a| {
+                a.starts_with("if mountpoint -q /mnt/bko-target; then umount --recursive /mnt/bko-target;")
+            })
+    }
+
     // ---- --through after a stage that did not finish ----------------------
 
     /// A corpus guest's dump.
@@ -4150,6 +4173,99 @@ mod tests {
             lost.is_empty(),
             "steps after the structure are skipped for good: {lost:#?}"
         );
+    }
+
+    /// Audit exec-3's reguid way out (open-findings-A 2; VM z-H): debian13-zfs
+    /// stopped in assemble after `zpool create`, rpool imported under
+    /// --target.  The hint named `--only partition --erase`, which planned
+    /// clean and then failed at wipefs ("Device or resource busy": the pool
+    /// takes no holders and was never let go of).  Now the hint names
+    /// `--only close` first, `--only partition --erase` before it is refused
+    /// with nothing run, and after close has exported the pool the same run
+    /// wipes and partitions the disk.
+    #[test]
+    fn a_stop_in_zfs_assemble_has_a_way_out_without_a_reboot() {
+        use crate::sys::FakeRunner;
+        let l = corpus_layout("debian13-zfs");
+        let d = l.disk("vda").unwrap();
+        let (t, s) = blank_rescue("load-exec-reguid-out", d.size_bytes / 512);
+        let sig = d.table.as_ref().unwrap().id.clone().unwrap();
+        let sig = u32::from_str_radix(sig.trim_start_matches("0x"), 16).unwrap();
+        let mut mbr = vec![0u8; 512];
+        mbr[440..444].copy_from_slice(&sig.to_le_bytes());
+        for (slot, p) in d.parts.iter().enumerate() {
+            let (start, n) = (p.start_lba as u32, p.sectors as u32);
+            crate::parttable::build::mbr_entry(&mut mbr, slot, 0, 0x83, start, n);
+        }
+        // The pool load made, while it's imported (wipefs then can't have
+        // the disk).
+        let imported = Cell::new(false);
+        let wiped = Cell::new(0);
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            let all = c.argv.join(" ");
+            if c.argv.first().is_some_and(|p| p == "wipefs") {
+                if imported.get() {
+                    return Err("wipefs: error: /dev/vdb: probing initialization failed: Device or resource busy".to_string());
+                }
+                wiped.set(wiped.get() + 1);
+            }
+            if c.argv.first().is_some_and(|p| p == "sfdisk") {
+                t.file("/dev/vdb", &mbr);
+                for p in &d.parts {
+                    let b = format!("/sys/block/vdb/vdb{}", p.number);
+                    t.file(&format!("{b}/dev"), format!("253:{}\n", 16 + p.number))
+                        .file(&format!("{b}/partition"), format!("{}\n", p.number))
+                        .file(&format!("{b}/start"), format!("{}\n", p.start_lba))
+                        .file(&format!("{b}/size"), format!("{}\n", p.sectors))
+                        .dir(&format!("{b}/holders"))
+                        .file(&format!("/dev/vdb{}", p.number), "");
+                }
+            }
+            if all.starts_with("zpool create ") {
+                imported.set(true);
+            }
+            if all.starts_with("zpool reguid -g ") {
+                return Err("this step failed".to_string());
+            }
+            Ok(Vec::new())
+        };
+        let a = opts_of(&["--map", "vda=vdb", "--through", "assemble", "--commit"]);
+        let (code, out, err) = run_with(&l, &a, &s, &[Stage::Partition, Stage::Assemble], &step);
+        assert_eq!(code, EXIT_FAILED, "{out}{err}");
+        assert!(
+            err.contains("bko-holt load: assemble: it can't make again what an earlier run of it made; to start again, run --only close, which exports the pool it made (rpool), then --only partition with --erase /dev/vdb, which wipes it\n"),
+            "{err}"
+        );
+        assert_eq!(wiped.get(), 1);
+
+        // rpool imported under --target, as zpool create left it.
+        let with_pool = Sys::new(
+            t.root(),
+            Box::new(
+                FakeRunner::default()
+                    .with("/usr/sbin/rustic-bko --version", "rustic 0.12.0+backotter.4\n")
+                    .with("zpool list -H -o name,altroot", "rpool\t/mnt/bko-target\n")
+                    .with(
+                        "zpool status -P",
+                        "  pool: rpool\n state: ONLINE\nconfig:\n\n\tNAME         STATE     READ WRITE CKSUM\n\trpool        ONLINE       0     0     0\n\t  /dev/vdb3  ONLINE       0     0     0\n\nerrors: No known data errors\n",
+                    ),
+            ),
+            true,
+        );
+        let again = opts_of(&["--map", "vda=vdb", "--only", "partition", "--erase", "/dev/vdb", "--commit"]);
+        let (code, out, err) = run_with(&l, &again, &with_pool, &[Stage::Partition], &step);
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}{err}");
+        assert!(
+            format!("{out}{err}").contains("`--only close` first lets go of it"),
+            "{out}{err}"
+        );
+        assert_eq!(wiped.get(), 1, "nothing runs: {out}{err}");
+
+        // After --only close: rpool exported, and the same run goes through.
+        imported.set(false);
+        let (code, out, err) = run_with(&l, &again, &s, &[Stage::Partition], &step);
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert_eq!(wiped.get(), 2);
     }
 
     // ---- the copy marks (RT10e, J10) --------------------------------------
@@ -7964,7 +8080,7 @@ mod tests {
                     t.file("/proc/self/mountinfo", "36 35 0:50 / /mnt/bko-target rw - btrfs /dev/vdb3 rw\n37 36 253:17 / /mnt/bko-target/boot rw - ext4 /dev/vdb1 rw\n");
                 }
                 // Close's, the whole tree.
-                if c.argv == ["umount", "--recursive", "/mnt/bko-target"] {
+                if closes_the_tree(c) {
                     t.file("/proc/self/mountinfo", "");
                 }
                 mkfs_leaves(&t, &l, c);
@@ -8542,7 +8658,7 @@ mod tests {
             if c.argv.first().map(String::as_str) == Some("mount") {
                 t.file("/proc/self/mountinfo", "36 35 0:50 / /mnt/bko-target rw - btrfs /dev/vdb3 rw\n37 36 253:17 / /mnt/bko-target/boot rw - ext4 /dev/vdb1 rw\n");
             }
-            if c.argv == ["umount", "--recursive", "/mnt/bko-target"] {
+            if closes_the_tree(c) {
                 t.file("/proc/self/mountinfo", "");
             }
             if c.archiver {
@@ -8662,7 +8778,7 @@ mod tests {
             if c.argv.first().map(String::as_str) == Some("mount") {
                 t.file("/proc/self/mountinfo", "36 35 0:50 / /mnt/bko-target rw - btrfs /dev/vdb3 rw\n37 36 253:17 / /mnt/bko-target/boot rw - ext4 /dev/vdb1 rw\n");
             }
-            if c.argv == ["umount", "--recursive", "/mnt/bko-target"] {
+            if closes_the_tree(c) {
                 t.file("/proc/self/mountinfo", "");
             }
             Ok(Vec::new())

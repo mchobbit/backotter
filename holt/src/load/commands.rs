@@ -30,12 +30,30 @@ const DEBIAN_GRUB_IDS: [&str; 10] = [
     "tuxedo",
 ];
 
-/// A closer for a device just let go of (an LV, a LUKS mapping, an md
-/// array): udev probes a device when the last writer closes it, and while
-/// its worker has it open the device can't be stopped.  So udev is waited
-/// for first, and the command is tried up to five times, a second apart.
-fn settled(argv: &[&str]) -> Cmd {
+/// A closer's script, for a device just let go of (an LV, a LUKS mapping,
+/// an md array, a pool): udev probes a device when the last writer closes
+/// it, and while its worker has it open the device can't be stopped.  So
+/// udev is waited for first, and ARGV is tried up to five times, a second
+/// apart.
+fn settled_loop(argv: &[&str]) -> String {
     let cmd = argv
+        .iter()
+        .map(|a| shell_quote(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "i=0; until udevadm settle; {cmd}; do i=$((i + 1)); [ $i -lt 5 ] || exit 1; sleep 1; done"
+    )
+}
+
+/// A closer of close's (`settled_loop`) that asks first whether what it
+/// closes is there: CHECK fails once it's gone (closed by an earlier close, or
+/// never made or opened: assemble or format stopped or failed first), and
+/// then it ends 0 and says GONE.  So close can run again, and after an
+/// early failure (audit r2rerun-1, open-findings-A 2).  What's there and
+/// won't close (busy) still fails it, after the same tries.
+fn settled_unless_gone(check: &[&str], gone: &str, argv: &[&str]) -> Cmd {
+    let check = check
         .iter()
         .map(|a| shell_quote(a))
         .collect::<Vec<_>>()
@@ -44,7 +62,9 @@ fn settled(argv: &[&str]) -> Cmd {
         "sh",
         "-c",
         &format!(
-            "i=0; until udevadm settle; {cmd}; do i=$((i + 1)); [ $i -lt 5 ] || exit 1; sleep 1; done"
+            "{check} >/dev/null 2>&1 || {{ echo {}; exit 0; }}; {}",
+            shell_quote(gone),
+            settled_loop(argv)
         ),
     ])
 }
@@ -3619,7 +3639,11 @@ impl Builder<'_> {
             why: Some(format!("md array {name} ({level})")),
             ..Cmd::default()
         });
-        self.closers.push(settled(&["mdadm", "--stop", &node]));
+        self.closers.push(settled_unless_gone(
+            &["test", "-e", &node],
+            &format!("{node}: not there, nothing to stop"),
+            &["mdadm", "--stop", &node],
+        ));
         self.open_md(&name, &node, s(&md, "uuid").as_deref(), &members);
     }
 
@@ -4086,8 +4110,11 @@ impl Builder<'_> {
                 "LUKS2 on {dev}: cryptsetup open exits 0 even when it can't make the flags persistent"
             )));
         }
-        self.closers
-            .push(settled(&["cryptsetup", "close", &open_as]));
+        self.closers.push(settled_unless_gone(
+            &["cryptsetup", "status", &open_as],
+            &format!("{open_as}: not open, nothing to close"),
+            &["cryptsetup", "close", &open_as],
+        ));
         self.open_luks(&under, &dev, &open_as, key.as_deref());
     }
 
@@ -4253,8 +4280,11 @@ impl Builder<'_> {
             dev,
             open_as,
         ]));
-        self.closers
-            .push(settled(&["cryptsetup", "close", open_as]));
+        self.closers.push(settled_unless_gone(
+            &["cryptsetup", "status", open_as],
+            &format!("{open_as}: not open, nothing to close"),
+            &["cryptsetup", "close", open_as],
+        ));
         self.open_luks(under, dev, open_as, Some(&key));
     }
 
@@ -4504,11 +4534,11 @@ impl Builder<'_> {
                 out.extend(auto_off(&l.name));
             }
         }
-        self.closers.push(settled(&lvm_argv(
-            "vgchange",
-            &devices,
-            &["--activate", "n", &name],
-        )));
+        self.closers.push(settled_unless_gone(
+            &lvm_argv("vgs", &devices, &[&name]),
+            &format!("volume group {name}: not found, nothing to deactivate"),
+            &lvm_argv("vgchange", &devices, &["--activate", "n", &name]),
+        ));
         // open: the PVs read back, close's read-only LVs writable again,
         // the group active (load/open.rs).
         let read_only: Vec<String> = later
@@ -4878,7 +4908,11 @@ impl Builder<'_> {
         let export = ["zpool", "export", here.as_str()];
         self.closers.push(
             if self.fam.map_or(true, super::super::other::Family::on_linux) {
-                settled(&export)
+                settled_unless_gone(
+                    &["zpool", "list", "-H", "-o", "name", &here],
+                    &format!("{here}: not imported, nothing to export"),
+                    &export,
+                )
             } else {
                 Cmd::new(&export)
             },
@@ -4903,8 +4937,16 @@ impl Builder<'_> {
                     Cmd::new(&["zfs", "set", &format!("mountpoint=/{name}"), &here])
                         .why(format!("{here} mounts where {name} does")),
                 );
-                self.closers
-                    .push(Cmd::new(&["zfs", "inherit", "mountpoint", &here]));
+                // Not imported (close run again, or after a stop before
+                // the export): nothing to set back.
+                let q = shell_quote(&here);
+                self.closers.push(Cmd::new(&[
+                    "sh",
+                    "-c",
+                    &format!(
+                        "zpool list -H -o name {q} >/dev/null 2>&1 || exit 0; zfs inherit mountpoint {q}"
+                    ),
+                ]));
             }
         }
         self.pools.push(here.clone());
@@ -11938,10 +11980,24 @@ impl Builder<'_> {
         // Where the mount stage mounts nothing at the target itself (Ubuntu
         // Core: the four partitions under run/mnt), `umount --recursive`
         // of it fails, "not mounted": umount-tree (umounttree.rs) takes
-        // each mount under it off instead, read from mountinfo.
+        // each mount under it off instead, read from mountinfo.  Where it
+        // does, nothing may be mounted there all the same: close run again,
+        // or after a stop or failure before the mount stage (Start again's
+        // first step, audit r2rerun-1).  Then umount-tree too, which takes
+        // off whatever is under it, and finds nothing is success.
         let rooted = self.mount_points.iter().any(|p| p == t);
         let mut out = vec![if rooted {
-            Cmd::new(&["umount", "--recursive", t])
+            let (qt, qexe) = (shell_quote(t), shell_quote(&exe));
+            Cmd::new(&[
+                "sh",
+                "-c",
+                &format!(
+                    "if mountpoint -q {qt}; then umount --recursive {qt}; else {qexe} umount-tree {qt}; fi"
+                ),
+            ])
+            .why(format!(
+                "the restored tree (umount-tree when nothing is mounted at {t} itself: close run again, or after a stop before the mount stage)"
+            ))
         } else {
             Cmd::new(&[exe.as_str(), "umount-tree", t]).why(format!("nothing is mounted at {t} itself: every mount under it, read from /proc/self/mountinfo, each before the one it's on"))
         }];

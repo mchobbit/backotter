@@ -811,6 +811,18 @@ recorded value first), deactivates the VGs, closes the LUKS containers, and
 stops the md arrays.  The disks are then ready for a reboot into the
 restored system.
 
+`close` takes what is already closed as closed, so it can run again, and
+after a stop or a failure in an earlier stage (bko-rescue's Start again runs
+`--only close` first): with nothing mounted at the target itself it runs
+`bko-holt umount-tree` there instead of `umount --recursive`, and each
+closer asks first whether its pool is imported (`zpool list`), its mapping
+open (`cryptsetup status`), its group there (`vgs`) or its array's node
+there, and says so and goes on when it isn't.  What is there and won't let
+go (a busy tree, a pool still in use) fails the stage as before.  A pool
+assemble made and left imported is load's own, as a mount under the target
+is: `--only partition --erase` refuses its disk until `--only close` has
+exported it, and a failed assemble's hint says so.
+
 `close` runs only when asked: `--through close` (the normal full run) or
 `--only close`.  `--through boot` stops after `boot` and leaves everything
 open, so an administrator can look around the restored tree or chroot into

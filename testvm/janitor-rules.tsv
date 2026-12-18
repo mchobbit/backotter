@@ -158,4 +158,5 @@
 /bkoscratch/rt10j-t2	leftover	days=14	archive-then-delete	attic
 /bkoscratch/geli2-build	leftover	days=14	archive-then-delete	attic
 {HOME}/backotter-work/geli-c1*-logs	leftover	days=14	archive-then-delete	attic	chopin,cinqcent	GELI C1 rehearsal logs (bs1-qemu-bsd.py runs)
+{HOME}/backotter-work/fbsd152-logs	record	days=30	archive-then-delete	attic	chopin	FreeBSD 15.2 rehearsal logs and its run script (bs1-qemu-bsd.py --release 15.2, 2026-12-18; docs/design/freebsd-bs1.md "FreeBSD 15.2"), 137 MB
 /bkoscratch/*-wt	leftover	days=21	archive-then-delete	attic

@@ -2320,6 +2320,21 @@ The tool root (bash, python3; 35 MB) is built once (181 s at F8) and found
 current after that.  A round takes about 6 min; a row from to-stick to
 RESULT about 25 min.
 
+**FreeBSD 15.2.**  `freebsd-bootstrap.sh --release 15.2` installs 15.2
+from `$B/freebsd/media-15.2` (`TOOLS_DIR/freebsd/media-15.2`, the 15.2
+memstick's `usr/freebsd-packages`, staged as 15.1's is); without
+`--release` it is 15.1 from `freebsd/media`, as above, and it refuses media
+of another release.  The installer is still the stick's (15.1-p8's
+bsdinstall, pkg 2.9.2 and OpenZFS 2.4); the packages are 15.2's
+(OpenZFS 2.4.4, OpenSSH 10.6p2).  The run is `freebsd-15.2-STAMP`.
+`~/backotter-work/freebsd-bs1/tools-20261218-152` holds only the 15.2 media
+(hard links to `tools-20261217`'s), so its `stage` doesn't send the 15.1
+media and GhostBSD's ISO again (the drive keeps them: tar only adds).  The
+default stays 15.1 until 15.2 passes on the A100.  Rehearsed in QEMU, every
+layout (docs/design/freebsd-bs1.md, "FreeBSD 15.2"):
+
+    s1 backotter@$R "mdo sh $B/freebsd/freebsd-bootstrap.sh --release 15.2 S7XMNF0Y787118 LAYOUT $B/freebsd/media-15.2 $B/keys a100"
+
 **GELI.**  Both GELI layouts read `keys/disk-passphrase` on the drive: no
 final newline, mode 600.  F10 wrote it with
 `~/backotter-work/freebsd-bs1/set-geli-passphrase.sh` (outside the

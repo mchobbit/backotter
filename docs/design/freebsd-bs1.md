@@ -1213,6 +1213,93 @@ bsd_esp_images stops on the same case in the layout; verify checks each
 kept image came back byte for byte.  Until the user approves it and the
 `--stock-esp` QEMU rehearsal passes, the fstab line stays the default.
 
+## FreeBSD 15.2
+
+**2026-12-18: the lane takes 15.2 as a choice; QEMU PASS for every layout;
+the A100 waits for the user.**  15.2-RELEASE came out 2026-12-15.  Its
+memstick (`FreeBSD-15.2-RELEASE-amd64-memstick.img.xz`, downloaded with the
+user's yes to Chopin's `/bkoscratch/rebuild-inputs/freebsd-15.2/`, SHA-512
+checked against `CHECKSUM.SHA512-FreeBSD-15.2-RELEASE-amd64`, which is
+unsigned: no signed announcement was fetched) unpacked to
+`~/backotter-work/img-media/freebsd-15.2/` there, its `.img` SHA-512 checked
+too.  Its `usr/freebsd-packages` (330 files, 730 MB, `offline/` with
+`FreeBSD-runtime-15.2.pkg`) is the Mac's
+`~/backotter-work/freebsd-bs1/tools-20261217/freebsd/media-15.2`, beside
+15.1's `media`, and `tools-20261218-152` (hard links: bko-holt, rustic-bko
+and that media alone).
+
+- `freebsd-bootstrap.sh [--release R]`: 15.1 (the default, its command line
+  unchanged) or 15.2; it refuses media whose `offline/` lacks
+  `FreeBSD-runtime-R.pkg`.  The installer stays the stick's (15.1-p8's
+  bsdinstall, pkg 2.9.2, OpenZFS 2.4); only the packages are 15.2's.  The
+  15.1 repairs are flags in a `REPAIRS` table, kept for both releases:
+  15.2's `bsdinstall/{script,zfsboot,umount,mount,config,bootconfig}` and
+  `rc.d/{zpool,zfs,mountcritlocal}` are 15.1's byte for byte (read off both
+  memsticks).  The bootstrap now prints what each repair met
+  (`repair: ...`): with this stick the umount step **passed** for both
+  releases (F13's 15.1 log too: no "ignoring" line), so FIX_UMOUNT isn't
+  needed any more but stays, guarded; the boot pool's two (zpool.cache to
+  /etc/zfs, unmount not export) fired for 15.2, and the late ESP line is
+  in the restored fstab.  `freebsd-bootstrap-qemu.sh` takes
+  `FREEBSD_RELEASE=15.2` (the memstick checked against announce-15.2.asc,
+  or the CHECKSUM.SHA512 file; media-15.2; `--release 15.2`), and
+  `bs1-qemu-bsd.py --release 15.2` checks each source's `freebsd-version
+  -u`, that the fixed ed25519 key is its only host key, and the run's name
+  `freebsd-15.2-`.
+- Host keys: 15.2's rc.d/sshd makes a hybrid `mldsa44-ed25519` key
+  (`sshd_mldsa44_ed25519_enable`, on by default).  The bootstrap's setup
+  part and bs1-adopt (FreeBSD) turn it off and remove one made, by what
+  the system's rc.d/sshd knows (15.1 and GhostBSD 26.2: unchanged).  The
+  Mac's OpenSSH 10.3p1 and Debian's 10.0 know no ML-DSA host key type;
+  with the fixed ed25519 key alone, the pinning (`HostKeyAlias
+  bs1-thinkpad`) works as on 15.1.  Checked from the Mac to a rehearsal's
+  15.2 source (through Chopin): sshd "OpenSSH_10.6 FreeBSD-20261110", kex
+  mlkem768x25519-sha256, host key ssh-ed25519, matched the pinned entry.
+  Should a 15.2 system have the hybrid key as well, these clients don't
+  ask for it and still get the ed25519 one [inferred].
+- ZFS: 15.1's OpenZFS 2.4.2 and 15.2's 2.4.4 carry the same feature list
+  (`compatibility.d/openzfs-2.4`, sha256 2eff56ff..., the same on the
+  stick), so the stick imports, plans (no ZfsFeatureUnknown) and writes
+  15.2's pools; the pools are made by the stick's zpool anyway.  No new
+  rescue image is needed.
+- bko-holt: osrel.rs takes FreeBSD by its major (`("freebsd", "15", ...)`),
+  so 15.2 is supported; no holt change.
+- bsdinstall's other 15.2 changes (pkgbase's TMPDIR in the new root,
+  "Packages" no longer a tech preview, a hardening item) are in the
+  memstick's installer, which the lane doesn't run.
+- The churn list: nothing new.  Every 15.2 verify's changes fell in
+  FREEBSD_EXPECTED, FREEBSD_BOOTPOOL_EXPECTED and the general lists.
+
+The rehearsal, Chopin (pick-host's choice), from a git archive of d0e83d88
+with this change, the 20261217.2dd7d12 `--test` image (15.1-based), the
+host's holt-bin bko-holt (2344131) and rustic-bko rel18, the 35 MB tool
+root F13 built on 15.1 (`--tool-root`, as the A100's drive has one from
+15.1: `stage`'s ensure found it current on 15.2), under `cmp-run.sh
+--reserve`, `WEAR_TAG=FBSD152:rehearsal:*`, two rounds each (round 1 step
+by step, round 2 by `cycle`; `zfs-geli` step by step, `cycle` refusing it):
+
+| layout | result | files compared | unexpected |
+|---|---|---|---|
+| `zfs` | PASS | 52,840 | 0 (missing 1, added 3, changed 28-29) |
+| `ufs` | PASS | 52,835 | 0 (missing 1, added 3, changed 28) |
+| `zfs-geli` | PASS, 5 prompts (1 + 2 a round) | 52,845 | 0 (missing 2, added 3, changed 28) |
+| `zfs-bootpool-geli` | PASS, 2 prompts (install, drive absent); 0 in rounds | 52,851 | 0 (missing 1, added 3, changed 30) |
+
+`zfs,ufs,zfs-geli`: 181 checks, 0 FAIL, 37 min, WORK_DIR 9.9 GiB;
+`zfs-bootpool-geli`: 64 checks, 0 FAIL, 17 min (D7's three boots as at
+F11).  `zfs` again with the A100's own bko-holt (302d9d99, the
+`tools-20261217` one, by HOLT=): PASS, 55 checks, 14 min, 52,840 files, 0
+unexpected.  Each later layout installed over the last from the stick, the last
+install's Boot0003 deleted in real NVRAM and remade; 11 entries after every
+round.  Logs: Chopin `~/backotter-work/fbsd152-logs/` (`main-run/`,
+`bootpool-run/`, `a100holt-run/`).  One harness fix: freebsd-bootstrap-qemu.sh copies HOLT=
+and RUSTIC= to `tools/bko-holt` and `tools/rustic-bko` by those names.
+
+Left for the A100 (attended by the user; commands in the hand-over note):
+`--release 15.2` for each layout, from `tools-20261218-152`.  What QEMU
+doesn't show: 15.2's kernel on the A100's re0, i915 and USB, and its
+loader on the A100's firmware.
+
 ## Risks
 
 - **mybig512.** If it were plugged in by mistake, D3's allow-list, the XFS

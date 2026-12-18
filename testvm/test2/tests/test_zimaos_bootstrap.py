@@ -20,7 +20,16 @@ import stat
 import subprocess
 import tempfile
 import unittest
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
+
+# The scripts run on Linux with GNU's touch -h -d '... HH:MM:SS.NNNNNNNNN UTC' (BSD's
+# takes neither that date nor its nanoseconds), find -printf and sha256sum.  On a Mac,
+# Homebrew's gtouch, gfind (findutils) and gsha256sum first.
+shtools.gnu_first("touch", "find", "sha256sum")
 
 if os.geteuid() == 0:
     # A run past the root check erases a disk.
@@ -849,6 +858,7 @@ class G3(unittest.TestCase):
                 f.seek(2048 * 512)
                 self.assertEqual(f.read(14336 * 512), orig[2048 * 512:16384 * 512])
 
+    @unittest.skipUnless(shtools.gnu("find"), "no GNU find here (G3_SENTINEL's find -printf)")
     def test_sentinel(self):
         plant = re.search(r"(?s)<<'EOS' \|\| harness \"can't plant.*?\n(.*?)\nEOS\n", qfn("g3_plant")).group(1)
         with tempfile.TemporaryDirectory() as d:

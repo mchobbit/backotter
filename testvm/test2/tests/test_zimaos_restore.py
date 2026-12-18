@@ -20,6 +20,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
+
+# zimaos-restore-qemu.sh runs on Linux with GNU's stat -c (BSD's has -f instead).  On a
+# Mac, Homebrew's gstat first.
+shtools.gnu_first("stat")
+
 TESTVM = Path(__file__).resolve().parents[2]
 QEMU = TESTVM / "realworld" / "zimaos-restore-qemu.sh"
 BOOTSTRAP = TESTVM / "realworld" / "zimaos-bootstrap-qemu.sh"

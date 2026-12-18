@@ -18,6 +18,13 @@ sys.path.insert(0, H1D)
 
 import holt_e2  # noqa: E402
 
+sys.path.insert(0, HERE)
+import shtools  # noqa: E402
+
+# holt-cross.sh runs on the Linux hosts with GNU's realpath -m and rm --one-file-system
+# (BSD's have neither).  On a Mac, Homebrew's grealpath and grm first.
+shtools.gnu_first("realpath", "rm")
+
 
 def modern_bash():   # (test_holt's)
     for b in ("bash", "/usr/local/bin/bash", "/opt/homebrew/bin/bash"):

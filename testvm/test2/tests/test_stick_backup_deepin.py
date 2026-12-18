@@ -18,6 +18,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_stick_backup_stacks as stacks  # noqa: E402  (skips as root)
+import shtools  # noqa: E402
+
+# bko-stick-backup runs on the rescue image with GNU's du --block-size=1 (BSD's has no
+# --block-size).  On a Mac, Homebrew's gdu first.
+shtools.gnu_first("du")
 
 BASH, SCRIPT, exe, function = stacks.BASH, stacks.SCRIPT, stacks.exe, stacks.function
 BASH4 = bool(BASH) and subprocess.run([BASH, "-c", "((BASH_VERSINFO[0] >= 4))"]).returncode == 0

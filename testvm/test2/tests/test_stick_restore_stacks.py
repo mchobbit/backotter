@@ -24,6 +24,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import shtools  # noqa: E402
 
+# bko-stick-restore runs on the rescue image with GNU's paste, which reads stdin with no
+# file operand (BSD's needs one).  On a Mac, Homebrew's gpaste first.
+shtools.gnu_first("paste")
+
 if os.geteuid() == 0:
     raise unittest.SkipTest("bko-stick-restore's tests don't run as root")
 

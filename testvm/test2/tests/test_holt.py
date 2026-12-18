@@ -2441,9 +2441,10 @@ printf 'Name        : %s\\nVersion     : 0.9.2.0\\nStatus      : \\033[1;32m%s\\
           "boot@system:hwclock": "enabled, done since 4s by boot", "boot@system": "enabled, done since 4s by boot",
           "old": "disabled, down"}
 
-    def run_it(self, status, first=None, comm="66-scandir", shell="/bin/sh"):
+    def run_it(self, status, first=None, comm="66-scandir", shell=None):
         """BOOTSTATE's (stdout lines, stderr): PID 1 COMM, `66 status NAME`'s Status STATUS[NAME]
-        (FIRST[NAME] on the first call), under SHELL."""
+        (FIRST[NAME] on the first call), under SHELL (the first of shells() by default)."""
+        shell = shell or self.shells()[0]
         text = re.search(r"^BOOTSTATE='(.*?)'$", self.HT1, re.M | re.S)[1]
         with tempfile.TemporaryDirectory() as d:
             d = os.path.realpath(d)
@@ -2476,8 +2477,18 @@ printf 'Name        : %s\\nVersion     : 0.9.2.0\\nStatus      : \\033[1;32m%s\\
             self.assertEqual(r.returncode, 0, r.stderr)
             return r.stdout.splitlines(), r.stderr
 
+    @staticmethod
+    def old_bash(sh):
+        """Whether SH is a bash before 4: the Mac's /bin/sh (3.2) brace-expands the { ..., ... }
+        of an awk program in "..." within a "$(...)" (BOOTSTATE's `66 status NAME` line), as
+        bash 4 and every other shell don't; no guest's shell is one."""
+        r = subprocess.run([sh, "-c", 'echo "${BASH_VERSION-}"'], capture_output=True, text=True, timeout=10)
+        v = r.stdout.strip().split(".")[0]
+        return v.isdigit() and int(v) < 4
+
     def shells(self):
-        return [s for s in (shutil.which("sh"), shutil.which("bash"), shutil.which("dash"), shutil.which("zsh")) if s]
+        return [s for s in (shutil.which("sh"), shutil.which("bash"), shutil.which("dash"), shutil.which("zsh"))
+                if s and not self.old_bash(s)]
 
     def test_settled(self):
         for sh in self.shells():

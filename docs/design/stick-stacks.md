@@ -2196,11 +2196,13 @@ phase2 only).
   void-zbm-enc, OLD b1675825 vs NEW 6400238f, --backup-by-each, image
   dev.20261212.cf9c247): PASS; fsjudge src-new 0 differences, old-new 0
   unexpected, dumps 0 DIFF lines.
-- stacks-judge.py can't drive the image dev.20261217.2dd7d12 yet: its
-  GRUB top menu (Restore this PC / Back up this PC / Other Options...)
-  waits with no countdown, where the judge expects the old menu's
-  auto-boot (20261217f6 try 1, rc=1).  The judge needs to choose the
-  entry itself before it can use the new images.
+- Done 2026-12-18 (f07b0a83): stacks-judge.py writes the stick's
+  boot.env (bko_default=advanced>more>bko-rescue-serial, bko_timeout=1,
+  as `bko-holt stick --boot-default`) on each stick base, so release
+  images (no menu timeout) boot to the serial rescue entry by themselves;
+  live check on Chopin: dev.20261217.2dd7d12 under UEFI and BIOS and
+  dev.20261212.cf9c247 under UEFI all reached ssh.  A stick base left in
+  a reused WORK_DIR isn't rebuilt and gets no boot.env.
 - deepin25: on hold.
 
 ## Steps

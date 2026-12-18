@@ -221,7 +221,7 @@ IGNORED = [
     (r"^storage\.disks\.\d+\.partitions\.\d+\.content\.device_uuid$", "an md member's own Device UUID: mdadm --create can't set it"),
     (r"\.content\.internal_uuid$", "bcachefs's internal UUID: bcachefs format sets only the user-visible one"),
     (r"\.content\.u64s$", "the bcachefs superblock's size, which grows with what the kernel records in it"),
-    (r"\.esp_image\.", "an ESP nothing mounts, kept byte for byte for load to write back: its loader rewrites it as the system runs (AlpineBSD's)"),
+    (r"\.esp_image(_format)?\.", "an ESP nothing mounts, kept byte for byte for load to write back, and its image's format (checksum, bytes stored, clusters in use: of the same bytes): its loader rewrites it as the system runs (AlpineBSD's)"),
     (r"\.(local_)?properties\.bootsize$", "illumos' zpool create -B property: load writes the ESP as the source's instead"),
     (r"^_illumos\.", "illumos: a pool's GUID can't be set (zpool reguid takes no -g there), and a clone (a boot environment) comes back as a plain dataset with files of its own, its origin snapshot not being backed up (judge.py bes holds the rest)"),
     (r"\.uuid:ufs$", "UFS's UUID (fs_id), HAMMER2's and RedoxFS's: their newfs makes a new one and takes none"),

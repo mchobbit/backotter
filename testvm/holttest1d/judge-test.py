@@ -1209,6 +1209,26 @@ class PoolFigures(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("storage.disks.0.partitions.0.content.heads", out)
 
+    def test_an_esp_images_format_goes_with_its_bytes(self):
+        # 2026-12-18: an imaged ESP's esp_image_format (checksum, bytes
+        # stored, clusters in use) describes the same bytes as esp_image,
+        # which AlpineBSD's loader rewrites: ignored with them.  Its FAT's
+        # content fields are still compared.
+        def esp(d, b64, crc, alloc, label="EFI"):
+            d["storage"]["disks"] = [{"dev": "vda", "partitions": [{
+                "dev": "vda1", "content": {"type": "vfat", "label": label},
+                "esp_image": [{"offset": 0, "b64": b64}],
+                "esp_image_format": {"version": 2, "kind": "fat", "stored_bytes": 512,
+                                     "crc32": crc, "allocated_clusters": alloc}}]}]
+            return d
+        src = esp(self.dump(), "AAEC", 1, 3)
+        rc, out = self.judge(src, esp(self.dump(), "AwQF", 2, 4))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("its image's format", out)
+        rc, out = self.judge(src, esp(self.dump(), "AwQF", 2, 4, label="OTHER"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("storage.disks.0.partitions.0.content.label", out)
+
 class Fs(unittest.TestCase):
     """judge.py fs over an ostree repository's links (kinoite44, B6)."""
 

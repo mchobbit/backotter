@@ -23,8 +23,8 @@ sys.path.insert(0, HERE)
 import shtools  # noqa: E402
 
 # vm-run's --tpm takes GNU's realpath -m (the state file need not exist yet;
-# BSD's has no -m): Homebrew's on a Mac.
-shtools.gnu_first("realpath")
+# BSD's has no -m), and its overlay GNU's mktemp --suffix: Homebrew's on a Mac.
+shtools.gnu_first("realpath", "mktemp")
 
 
 def bash_major():
@@ -57,7 +57,8 @@ for q in ("qemu-system-x86_64", "qemu-system-aarch64"):
 @unittest.skipUnless(bash_major() >= 4, "vm-run needs bash 4 or newer")
 class VmRun(unittest.TestCase):
     def setUp(self):
-        self.w = tempfile.mkdtemp(prefix="t2-vm-run-")
+        # realpath: on macOS /var is a link to /private/var, and the scripts see the latter.
+        self.w = os.path.realpath(tempfile.mkdtemp(prefix="t2-vm-run-"))
         self.addCleanup(shutil.rmtree, self.w, True)
         w = self.w
         for d in ("stub", "fw/OVMF", "fw/AAVMF", "vm/test2/t2lib", "imgs", "ram", "sys"):

@@ -1001,7 +1001,7 @@ esac
 echo "sleep $*" >>{t}/sleeps
 [ "$(wc -l <{t}/ages)" -lt 1 ] || sed -i.b 1d {t}/ages
 [ -z "{appear}" ] || {{ printf '%s\\n' "{appear}" >>{t}/mounts; echo "{appear.split(' ')[0]}" >{t}/devs; }}
-[ "{devs_after}" != "$(wc -l <{t}/sleeps)" ] || : >{t}/devs
+[ "{devs_after}" != "$(($(wc -l <{t}/sleeps)))" ] || : >{t}/devs    # BSD wc pads the count
 """)
         # WHY: find_stick's word where there is a stick, and it stops.
         find = (f"disk={stick}" if stick and not why else f'die "{why or "no stick here: nothing is labelled BACKOTTER"}"')
@@ -1712,7 +1712,10 @@ class Faked(unittest.TestCase):
         r = subprocess.run([BASH, str(DRIVER), *args], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
                            env={"PATH": f"{self.t}/bin:{os.environ['PATH']}", "T": str(self.t), "BS1_CONF": str(self.conf),
                                 "BS1_KEYS": str(self.t / "keys"), "BS1_STATE": str(self.t / "state"), "HOME": str(self.t),
-                                "TMPDIR": str(self.t), "BS1_PREFIX": "192.0.2", **env})
+                                "TMPDIR": str(self.t), "BS1_PREFIX": "192.0.2",
+                                # Byte order for the driver's globs (zimaos_flush's files): with no
+                                # locale set, Homebrew's bash 5.3 on macOS sorts boot-check-*.log first.
+                                "LC_ALL": "C", **env})
         log = self.t / "log"
         return r, [x for x in (log.read_text().splitlines() if log.exists() else []) if x != "host other"]
 

@@ -1664,29 +1664,91 @@ pub(crate) fn foreign_disk(
         .map(|t| t.b.name.clone())
 }
 
+/// The disk scanned here that the ZFS dataset M's pool sits on, when none
+/// of TARGETS holds any of its vdevs: another restore's pool imported with
+/// its datasets mounted under --target (audit exec-2-only, A25's gaps).
+/// None for a mount that isn't ZFS, a pool not imported here (`zpool
+/// status` unread), one with a vdev on a target (the run's own: a ZFS
+/// layout's pool, whatever its name or altroot), and one whose vdevs are
+/// on no disk here.  Linux only, as `foreign_disk`.
+fn foreign_pool(system: &System, targets: &[String], m: &Mount) -> Option<String> {
+    if m.fstype != "zfs" || targets.is_empty() || crate::other::Family::current().is_some() {
+        return None;
+    }
+    let name = m.source.split('/').next()?;
+    let pool = system.pools.iter().find(|p| p.name == name)?;
+    // A vdev is on T: its kernel name is in T's stack (partitions, LUKS,
+    // md, dm), or the dm_name of one there.
+    let on = |t: &TargetDisk| {
+        let stack = super::release::stack(&system.devs, &t.b.name);
+        pool.devices.iter().any(|d| {
+            *d == t.b.name
+                || t.parts.iter().any(|p| p.name == *d)
+                || stack.iter().any(|n| {
+                    n == d
+                        || system
+                            .devs
+                            .iter()
+                            .any(|b| b.name == *n && b.dm_name.as_deref() == Some(d.as_str()))
+                })
+        })
+    };
+    let (ours, others): (Vec<&TargetDisk>, Vec<&TargetDisk>) = system
+        .disks
+        .iter()
+        .partition(|d| targets.contains(&d.b.name));
+    if ours.iter().any(|t| on(t)) {
+        return None;
+    }
+    others.into_iter().find(|t| on(t)).map(|t| t.b.name.clone())
+}
+
 /// The places among PLACES (--target and the tree's mount points) where
-/// the mount on top, the one a write there goes to, is on a disk here that
-/// none of TARGETS is (`foreign_disk`): (place, that disk).  Another
-/// restore's tree mounted there, over the targets' or with none of theirs
-/// mounted (audit exec-2-only).  A place with nothing mounted, or whose
-/// mount nothing here can name, isn't listed.
+/// the mount a write there goes to is on a disk here that none of TARGETS
+/// is: (place, that disk).  That mount is the deepest reachable one (not
+/// `mounts::hidden`) at the place or above it, within TREE (--target): a
+/// mount above --target (the rescue system's own /) isn't the tree's.  It
+/// is another restore's tree mounted there, over the targets' or with none
+/// of theirs mounted (audit exec-2-only): on a disk (`foreign_disk`), or
+/// its ZFS pool on one (`foreign_pool`), or a mount of it above a place
+/// with nothing of the targets' reachable at the place itself (A25's
+/// gaps).  A place with nothing of the tree's mounted at it or above it,
+/// or whose mount nothing here can name (a tmpfs), isn't listed.
 pub(crate) fn foreign_tree(
     sys: &Sys,
     system: &System,
     targets: &[String],
+    tree: &str,
     places: &[String],
 ) -> Vec<(String, String)> {
+    // PATH at DIR or below it.
+    let at_or_below = |dir: &str, path: &str| {
+        path == dir
+            || path
+                .strip_prefix(dir.trim_end_matches('/'))
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
     let mut out: Vec<(String, String)> = Vec::new();
     for p in places {
         if out.iter().any(|(q, _)| q == p) {
             continue;
         }
+        // The deepest; of two there (a list without mount IDs), the last.
         let top = system
             .mounts
             .iter()
-            .filter(|m| m.target == *p && !mounts::hidden(&system.mounts, m))
-            .last();
-        if let Some(d) = top.and_then(|m| foreign_disk(sys, system, targets, m)) {
+            .filter(|m| {
+                at_or_below(tree, &m.target)
+                    && at_or_below(&m.target, p)
+                    && !mounts::hidden(&system.mounts, m)
+            })
+            .fold(None::<&Mount>, |best, m| match best {
+                Some(b) if b.target.len() > m.target.len() => Some(b),
+                _ => Some(m),
+            });
+        if let Some(d) = top.and_then(|m| {
+            foreign_disk(sys, system, targets, m).or_else(|| foreign_pool(system, targets, m))
+        }) {
             out.push((p.clone(), d));
         }
     }
@@ -3124,6 +3186,74 @@ mod tests {
         assert_eq!(p.len(), 1, "{p:?}");
         assert!(p[0].text.starts_with("Proxmox: ESP "), "{}", p[0].text);
         assert!(p[0].text.contains("/dev/vdc (8 GiB"), "{}", p[0].text);
+    }
+
+    /// The two shapes Batch 4's concern 1 found past `tree_not_targets`
+    /// (audit exec-2-only, A25's gaps), and their neighbours.  vdc is the
+    /// target, vdb an earlier restore's disk: (a) vdb's ZFS root (rpool on
+    /// vdb2) mounted at --target, over vdc's or alone; (b) vdb's /var over
+    /// vdc's root, where vdc's tree has /var/lib/data but no /var.
+    #[test]
+    fn another_disks_tree_a_zfs_one_or_one_over_a_place() {
+        let tr = tree();
+        tr.partition("vdb", "vdb1", "253:17", 1, 2048, 65536, &[])
+            .partition("vdb", "vdb2", "253:18", 2, 67584, 65536, &[])
+            .partition("vdc", "vdc1", "253:33", 1, 2048, 65536, &[])
+            .partition("vdc", "vdc2", "253:34", 2, 67584, 65536, &[])
+            .partition("vdc", "vdc3", "253:35", 3, 133_120, 65536, &[]);
+        let sy = sys(&tr);
+        let o = opts(&["--map", "vda=vdc"]);
+        let t = "/mnt/bko-target";
+        let data = format!("{t}/var/lib/data");
+        let places = [t.to_string(), format!("{t}/boot"), data.clone()];
+        let on = |mounts: &str, pool_on: &str| {
+            let mut system = scan(&sy, &o, &[]);
+            system.mounts = mounts::parse_mountinfo(mounts);
+            system.pools = vec![ImportedPool {
+                name: "rpool".into(),
+                altroot: t.into(),
+                devices: vec![pool_on.into()],
+            }];
+            foreign_tree(&sy, &system, &["vdc".to_string()], t, &places)
+        };
+        let root = "22 1 8:3 / / rw - ext4 /dev/sda3 rw\n30 22 0:30 / /mnt rw - tmpfs tmpfs rw\n";
+        let vdc = format!("40 30 253:34 / {t} rw - ext4 /dev/vdc2 rw\n41 40 253:33 / {t}/boot rw - ext4 /dev/vdc1 rw\n");
+        let vdc_data = format!("42 40 253:35 / {data} rw - ext4 /dev/vdc3 rw\n");
+        let zfs = |under: u32| {
+            format!("50 {under} 0:50 / {t} rw - zfs rpool/ROOT/debian rw\n51 50 0:51 / {t}/var rw - zfs rpool/var rw\n")
+        };
+        let var = |under: u32| format!("60 {under} 253:17 / {t}/var rw - ext4 /dev/vdb1 rw\n");
+        let named = |f: Vec<(String, String)>| -> Vec<String> {
+            f.into_iter().map(|(p, d)| format!("{p}={d}")).collect()
+        };
+        let all = |d: &str| -> Vec<String> { places.iter().map(|p| format!("{p}={d}")).collect() };
+        // (a) vdb's pool at --target, over vdc's tree or alone: every place
+        // is in vdb's datasets.
+        assert_eq!(named(on(&format!("{root}{vdc}{}", zfs(40)), "vdb2")), all("vdb"), "zfs over");
+        assert_eq!(named(on(&format!("{root}{}", zfs(30)), "vdb2")), all("vdb"), "zfs alone");
+        // Its neighbours: the targets' own pool (a ZFS layout, a resume or
+        // loader repair), and a pool nothing here holds.
+        assert!(on(&format!("{root}{}", zfs(30)), "vdc2").is_empty(), "own zfs");
+        assert!(on(&format!("{root}{}", zfs(30)), "sdz9").is_empty(), "unknown zfs");
+        // (b) vdb's /var over vdc's root, vdc's /var/lib/data hidden by it
+        // or never mounted: that place is vdb's.
+        let want = vec![format!("{data}=vdb")];
+        assert_eq!(named(on(&format!("{root}{vdc}{vdc_data}{}", var(40)), "-")), want, "covered");
+        assert_eq!(named(on(&format!("{root}{vdc}{}", var(40)), "-")), want, "nothing at it");
+        // vdc's own /var/lib/data mounted on vdb's /var reads as vdc's.
+        let own_on_top = format!("{root}{vdc}{}43 60 253:35 / {data} rw - ext4 /dev/vdc3 rw\n", var(40));
+        assert!(on(&own_on_top, "-").is_empty(), "own on top");
+        // Neighbours: vdc's own tree, the same mounted twice (a stacked
+        // rerun), nothing mounted (a resume after a reboot), and the rescue
+        // system's own disks above --target (sda's /) counted for nothing.
+        assert!(on(&format!("{root}{vdc}{vdc_data}"), "-").is_empty(), "own");
+        let twice = format!("{root}{vdc}{vdc_data}70 40 253:34 / {t} rw - ext4 /dev/vdc2 rw\n71 70 253:33 / {t}/boot rw - ext4 /dev/vdc1 rw\n");
+        assert!(on(&twice, "-").is_empty(), "stacked");
+        assert!(on(root, "-").is_empty(), "nothing mounted");
+        assert!(on("22 1 253:18 / / rw - ext4 /dev/vdb2 rw\n", "-").is_empty(), "rescuer on vdb");
+        // The shapes Batch 4 refused already still are.
+        let vdb = format!("50 40 253:18 / {t} rw - ext4 /dev/vdb2 rw\n");
+        assert_eq!(named(on(&format!("{root}{vdc}{vdb}"), "-")), all("vdb"), "ext4 over");
     }
 
     /// N2 (stick-stacks.md): a ZFS volume the layout makes, and what it

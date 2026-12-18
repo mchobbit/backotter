@@ -926,14 +926,15 @@ fn check_listed(
     problems.extend(thin_problems(sys, layout));
     // `--only restore` and `--only boot` write into whatever is mounted at
     // the tree; no stage of theirs mounts the targets' over another disk's
-    // (audit exec-2-only).  --through's mount row counts neither that one
+    // (audit exec-2-only): at a place or above it, on a disk or a ZFS pool
+    // on one (A25's gaps).  --through's mount row counts neither that one
     // nor one of the targets' it hides, so its mount stage runs.
     if let Some(stage @ (Stage::Restore | Stage::Boot)) = opts.only {
         let targets: Vec<String> = mapping.pairs.iter().map(|(_, t)| t.clone()).collect();
         let places: Vec<String> = std::iter::once(opts.target.clone())
             .chain(built.mount_points.iter().cloned())
             .collect();
-        for (path, disk) in target::foreign_tree(sys, &system, &targets, &places) {
+        for (path, disk) in target::foreign_tree(sys, &system, &targets, &opts.target, &places) {
             problems.push(
                 Problem::new(
                     ProblemCode::TreeNotTargets,

@@ -1848,8 +1848,15 @@ What the VMs could not answer:
   index already defined). 51.2-2 (systemd 262.2) boots clean before and after
   the restore. Not caused by the restore (it touches no TPM state), but not
   proved either: no 51.1 boot after 51.2-2 exists from before the backup.
-  `bs1-verify --boot` counts it as a FAIL; whether to allow these units for
-  the older slot is the user's call.
+  `bs1-verify --boot` counted it as a FAIL. **Decided (user, 2026-12-18):
+  allow them, on the older slot only.** `bs1-sysupdate`'s
+  `OLDER_SLOT_ALLOWED` lists the four units (`systemd-pcrlogin@*`,
+  `systemd-pcrproduct`, `systemd-tpm2-setup-early`); `bs1-verify --boot` drops
+  them from the failed-unit check only when the boot is the baseline's other
+  slot, and logs "allowed on the older slot: ...". The default slot and every
+  other unit still fail. The code is `b760bf05` on `og1/20261216` (the
+  failed-unit check is not on this branch yet); it arrives here with the
+  `origin/main` merge. The x13 older-slot check-boot was not re-run.
 - A first-boot auto-update (CDN) that is cut short leaves a `pending` slot B
   that bko-holt's dump refuses ("an update is under way"); `systemd-sysupdate
   vacuum`, then `systemd-sysupdate update 51.2-2`, finished it (one download

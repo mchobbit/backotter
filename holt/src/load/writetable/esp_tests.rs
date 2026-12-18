@@ -417,3 +417,72 @@ fn the_cap_is_on_the_bytes_stored() {
     assert_eq!(f.get("kind").and_then(Value::as_str), Some("fat"));
     assert_eq!(num(f, "stored_bytes_over") as usize, crate::other::ESP_IMAGE_MAX);
 }
+
+/// Every file under DIR of V, path and bytes, depth first.
+fn walk(v: &Volume<'_>, dir: Option<&crate::fatfs::Entry>, at: &str, out: &mut Vec<(String, Vec<u8>)>) {
+    for e in v.read_dir(dir).unwrap() {
+        let p = format!("{at}/{}", e.name);
+        if e.dir {
+            walk(v, Some(&e), &p, out);
+        } else {
+            out.push((p, v.read_file(&e, 1 << 30).unwrap()));
+        }
+    }
+}
+
+/// A real ESP's bytes (a raw partition image a FreeBSD or GhostBSD
+/// installer made, in `BKO_ESP_IMAGE`, a comma-separated list): imaged as
+/// a FAT, restored onto old bytes, its files and directories read back
+/// the same and every sector the source's or zeros; with its free
+/// clusters dirtied first, the restore is the same.  By hand only:
+/// `BKO_ESP_IMAGE=a.img,b.img cargo test -- --ignored real_esps_round_trip`.
+#[test]
+#[ignore = "needs BKO_ESP_IMAGE"]
+fn real_esps_round_trip() {
+    let list = std::env::var("BKO_ESP_IMAGE").expect("BKO_ESP_IMAGE");
+    for path in list.split(',') {
+        let src = std::fs::read(path).unwrap();
+        let keys = dump(&src);
+        let f = format_of(&keys);
+        assert_eq!(f.get("kind").and_then(Value::as_str), Some("fat"), "{path}: {}", f.compact());
+        let out = restore(&disk(src.len(), &keys), src.len());
+        let (a, b) = (MemSource(src.clone()), MemSource(out.clone()));
+        let (va, vb) = (Volume::open(&a).unwrap(), Volume::open(&b).unwrap());
+        let (mut fa, mut fb) = (Vec::new(), Vec::new());
+        walk(&va, None, "", &mut fa);
+        walk(&vb, None, "", &mut fb);
+        assert!(!fa.is_empty() && fa == fb, "{path}: the files");
+        let (mut same, mut zeroed) = (0usize, 0usize);
+        for (x, y) in src.chunks(512).zip(out.chunks(512)) {
+            if x == y {
+                same += 1;
+            } else {
+                assert!(crate::bytes::is_zero(y), "{path}: a sector neither the source's nor zeros");
+                zeroed += 1;
+            }
+        }
+        // Its free space dirtied: the same restore.
+        let u = crate::fatfs::used::used(&a).unwrap();
+        let mut dirty = vec![0xa5u8; src.len()];
+        for &(o, l) in &u.spans {
+            dirty[o as usize..(o + l) as usize].copy_from_slice(&src[o as usize..(o + l) as usize]);
+        }
+        let dk = dump(&dirty);
+        assert_eq!(dk.get("esp_image"), keys.get("esp_image"), "{path}: dirtied, the same image");
+        assert!(restore(&disk(dirty.len(), &dk), dirty.len()) == out, "{path}: dirtied, the same restore");
+        eprintln!(
+            "{path}: {} {} bytes, {} files ({} bytes), {} of {} clusters allocated; stored {} bytes in {} runs (non-zero in the source {}, dirtied {}); restore: {same} sectors the source's, {zeroed} zeroed; crc32 {:#010x}",
+            f.get("fat").and_then(Value::as_str).unwrap_or("?"),
+            src.len(),
+            fa.len(),
+            fa.iter().map(|(_, b)| b.len()).sum::<usize>(),
+            num(f, "allocated_clusters"),
+            num(f, "clusters"),
+            num(f, "stored_bytes"),
+            keys.get("esp_image").and_then(Value::as_array).map_or(0, Vec::len),
+            nonzero(&src),
+            nonzero(&dirty),
+            num(f, "crc32"),
+        );
+    }
+}

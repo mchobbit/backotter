@@ -1465,7 +1465,10 @@ and `gnomeos51-tpm`:
    https://os.gnome.org/docs/manual-dual-boot.html) is possible but not
    proposed: it needs systemd-repart on the stick, which isn't in its
    `REQUIRED_COMMANDS` (`stick/slim-base-layer.sh:74`), and it gives the
-   literal recovery key, not the installer's (Q6).
+   literal recovery key, not the installer's (Q6). (Built since, for x13,
+   hands-free: "GN11 bootstrap: what was built/found", below. It runs
+   GNOME OS's own systemd-repart from the ISO, and replaces the literal
+   key.)
 2. **Adopt with no package manager.** `bs1-adopt` gets a GNOME OS guard
    beside the ostree one (`bs1-adopt:166`): nothing is installed; a missing
    tool is "not on GNOME OS" (or, for build tools, `updatectl enable devel
@@ -1646,7 +1649,124 @@ what a restore writes.
   second full run passed: a flake, cause not found; watch for it on the
   A100 (one-shot boot of the older slot right after a restore).
 
-## Shared lines (with the other new-distro sessions)
+### GN11 bootstrap: what was built/found
+
+2026-12-18, os/gnomeos. A hands-free install for BackShot1's x13 (or any
+testbed), with no GUI and no keyboard, from the rescue stick:
+`testvm/realworld/gnomeos-bootstrap.sh` and its rehearsal
+`gnomeos-bootstrap-qemu.sh`. The commands for x13 are in
+`testvm/realworld/backshot1/README.md`, "Installing GNOME OS from the stick".
+
+**How it installs.** R2's path 1, upstream's raw pre-install, in two stages.
+- **Stage 1** runs on the stick and ERASES the disk. It finds the disk by
+  serial, with the sibling bootstraps' guards. It checks the ISO's pinned
+  SHA-256, then runs `systemd-repart --image=ISO --definitions=repart.raw.d
+  --empty=force DISK`.
+  - The stick (Ubuntu 26.10, systemd 261) has no systemd-repart, and
+    Debian's 257 can't do `CopyBlocks=auto` (GN1). So repart is GNOME OS's
+    own 262, run in a chroot: `/` is a tmpfs mount, `/usr` is the ISO's
+    erofs (p3, loop, read-only, no verity), and `/dev`, `/proc` and `/sys`
+    are the stick's.
+  - `/` has to be a mount point: `repart --image` detaches a mount namespace
+    (MS_SLAVE|MS_REC on `/`), and a plain directory fails with "Failed to
+    detach mount namespace: Invalid argument".
+  - Result: p1 ESP (1 GiB), p2/p3 usr-verity/usr A. Their PARTUUIDs and
+    bytes are the ISO's (checked with `cmp`). repart discards the rest
+    (`--discard=yes` by default).
+- **The first boot** is the initrd's own repart. It makes B
+  (`gnomeos_usr{,_v}_empty`, p4/p5) and the root (p6). On a machine with a
+  TPM2 (`enable-encryption.service`), the root is LUKS2: keyslot 0 is the
+  literal `ihavenotsetarecoverykey`, plus one `systemd-tpm2` token without
+  pcrlock. The first boot also writes
+  `loader/credentials/pcrlock.<machine-id>.cred` by itself.
+- **Reaching the first boot: system credentials on the ESP.** The guests
+  get sshd from SMBIOS: `io.systemd.stub.kernel-cmdline-extra` and
+  credentials. A real machine has no SMBIOS strings to set, and a signed
+  UKI takes no extra command line. So stage 1 writes
+  `loader/credentials/NAME.cred`, which systemd-stub hands to the initrd
+  and PID 1 imports into `/run/credentials/@encrypted`. They are made with
+  the ISO's `systemd-creds encrypt --with-key=null`: plain text, a
+  testbed's keys only.
+  - `ssh.authorized_keys.root`: written by tmpfiles' `provision.conf`.
+  - `system.hostname`: "Initializing hostname from credential."
+  - `systemd.unit-dropin.multi-user.target` (`Wants=sshd.service`) and
+    `systemd.unit-dropin.systemd-sysupdate-update.service` (a condition
+    never met). systemd-debug-generator reads these, and 262's reads
+    encrypted credentials too (`get_encrypted_credentials_dir`,
+    `read_credential_with_decryption`, seen in the binary).
+  - `tmpfiles.extra`: the fixed host key (`f~`, base64), and two links
+    that last: sshd wanted, and the update timer masked.
+
+  systemd takes null-key credentials when a TPM2 is present only if
+  Secure Boot is off. So stage 1 refuses Secure Boot on, which GNOME's
+  shim (not Microsoft-signed) needs anyway.
+- **NVRAM.** Stage 1 writes the entry shim's fallback would make:
+  `EFI/org.gnome.os/BOOTX64.CSV`'s label `org.gnome.os`, for
+  `\EFI\org.gnome.os\shimx64.efi`, first in BootOrder.
+- **Stage 2** (`--stage2 KEYS_DIR HOSTNAME`) runs on the booted system as
+  root, over SSH, from the drive mounted there.
+  - It makes the key, host key, sshd, timer mask and host name last.
+  - It creates the user `tester` (wheel, `/bin/bash`, a random password in
+    `/root/tester-password`) and caches it with AccountsService's
+    `CacheUser`. Without that, gdm still runs gnome-initial-setup: in the
+    rehearsal's run 5, a user made by `useradd` wasn't in
+    `ListCachedUsers`, and `/usr/bin/bash` isn't in 51.1's `/etc/shells`.
+  - It writes `~tester/.config/gnome-initial-setup-done`.
+  - It deletes the five credentials from the ESP.
+  - It runs `systemd-cryptenroll --recovery-key --wipe-slot=password`,
+    unlocked by the literal key. The key goes to the drive's
+    `keys/disk-passphrase` (71 bytes, no newline, 600, never printed; an
+    older file is kept as `disk-passphrase.before-gnomeos-DATE`). That
+    follows R12 and GN10: the recovery key is the drive's key. (The memory
+    note about one fixed BackShot passphrase is for typed passphrases;
+    GNOME OS has no passphrase slot.)
+  - It runs GNOME's three commands with 51's PCRs (as make-gnomeos.sh).
+  - It is re-entrant: a second run changes nothing.
+
+**Rehearsal: PASS** (run 6, 50 ok, 0 FAIL). It ran on Cinqcent, under
+`cmp-run.sh --reserve 24 12`, with stick `dev.20261217.2dd7d12` and the
+OVMF without Secure Boot plus an swtpm. Results:
+- Stage 1 took 39 s.
+- The first boot answered SSH as root with the fixed host key 43 s after
+  power-on: TPM-sealed LUKS2, host name `x13`, no update run, B empty.
+- Stage 2 then left one `systemd-tpm2` token with `tpm2-pcrlock: true`,
+  one `systemd-recovery` token, and no password keyslot. The recovery key
+  opens the root (`cryptsetup --test-passphrase --key-file`) and the
+  literal password doesn't.
+- Two more boots unlocked unattended ("TPM2 token unlocks volume", no
+  prompt) and showed gdm's greeter (`gdm-greeter` on seat0), not
+  gnome-initial-setup. Neither had a credential of stage 1's left.
+- The recovery key is in no log and in no file of `/etc`, `/root`,
+  `/var/log` or the ESP.
+- pcrlock's set was again PCR 3 alone. The log shows PCR 12's "Global
+  credentials initrd" measurement, which GNOME's set leaves out.
+
+Runs 1-5 found and fixed:
+- reading SecureBoot under `pipefail` on firmware without the variable;
+- the chroot's `/` not being a mount point;
+- `lsblk -d PKNAME` of a dm device (now `cryptsetup status`);
+- a trap's local variable;
+- the uncached user above.
+
+**UNCONFIRMED, only x13 settles these:**
+- that its firmware, with Secure Boot off, boots GNOME's shim from the
+  entry stage 1 makes;
+- that its systemd-stub passes the ESP credentials, and PID 1 takes the
+  null-key ones with a real TPM2 present (systemd's rule: refused only
+  with Secure Boot on);
+- that `systemd-analyze has-tpm2` passes there, so the root is encrypted at
+  all. If not, stage 2 says so and skips the LUKS steps;
+- which PCRs pcrlock keeps on x13's event log. On OVMF it kept PCR 3 alone.
+  PCR 5 (the GPT, which the first boot's repart changes) is the one to
+  watch;
+- that the network stays up for the 3.7 GB ISO copy onto the drive (see
+  SteamOS's note in the README);
+- that x13's stick kernel mounts the ISO's erofs. The same stick image did
+  in QEMU.
+
+If the first boot never answers SSH, the cause is likely the credentials.
+The fallback, not built: from the stick, open the root with the literal
+key and write the same links and keys into its `etc/` and `root/`.
 
 - **KDE Linux** (a sibling session's docs/design/kde-linux.md, an
   uncommitted draft written the same day; its "Shared lines" names the

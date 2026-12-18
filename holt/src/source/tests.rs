@@ -1584,10 +1584,25 @@ fn be_fake(root_files: &[(&str, &str)], old_key: &str) -> Fake {
 /// `be_fake` with KIDS for rpool/ROOT/old's children: each a dataset, its
 /// mount point in the boot environment and its files.
 fn be_fake_kids(root_files: &[(&str, &str)], old_key: &str, kids: &[(&str, &str, &[(&str, &str)])]) -> Fake {
+    be_fake_more(root_files, old_key, kids, &[])
+}
+
+/// `be_fake_kids` with more inactive boot environments, BES: each a
+/// dataset (canmount=noauto, mountpoint /, its key loaded) and its files.
+fn be_fake_more(
+    root_files: &[(&str, &str)],
+    old_key: &str,
+    kids: &[(&str, &str, &[(&str, &str)])],
+    bes: &[(&str, &[(&str, &str)])],
+) -> Fake {
     let (mut a, mut b) = (String::new(), String::new());
     for (ds, at, _) in kids {
         a += &format!("{ds}\ton\t{ALT}{at}\t{old_key}\tno\n");
         b += &format!("{ds}\t{ALT}{at}\ton\tno\t{old_key}\t-\n");
+    }
+    for (ds, _) in bes {
+        a += &format!("{ds}\tnoauto\t{ALT}\tavailable\tno\n");
+        b += &format!("{ds}\t{ALT}\tnoauto\tno\tavailable\t-\n");
     }
     let mut f = zfs_fake("ONLINE")
         .text(&["zpool", "get", "-H", "-o", "value", "bootfs", "rpool"], "rpool/ROOT/void\n")
@@ -1602,6 +1617,9 @@ fn be_fake_kids(root_files: &[(&str, &str)], old_key: &str, kids: &[(&str, &str,
         .content("rpool/ROOT/void", root_files)
         .content("rpool/ROOT/old", &[("etc/os-release", "ID=void\n"), ("var/.k", "")]);
     for (ds, _, files) in kids {
+        f = f.content(ds, files);
+    }
+    for (ds, files) in bes {
         f = f.content(ds, files);
     }
     f.content("bko-be", &[])
@@ -1794,6 +1812,81 @@ fn inactive_boot_environment_child_the_state_cant_keep_left_as_before() {
         .filter_map(|u| u.get_str("name"))
         .collect();
     assert_eq!(un, ["rpool/ROOT/old/data"]);
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
+}
+
+/// The review of F6, BE paths nesting: rpool/ROOT/old and rpool/BE2/old
+/// share a name in one pool, and rpool/ROOT/rpool's short place,
+/// /run/bko-be/rpool, would be around theirs (/run/bko-be/rpool/ROOT/old,
+/// …), so every boot environment is at its whole name (`zfs_be::build`):
+/// all four are mounted, none inside another, and none is in `unmounted`.
+#[test]
+fn inactive_boot_environments_whose_places_would_nest_taken_at_their_whole_names() {
+    let f = be_fake_more(
+        &[("run/.k", "")],
+        "available",
+        &[],
+        &[
+            ("rpool/BE2/old", &[("etc/os-release", "ID=void\n")]),
+            ("rpool/ROOT/rpool", &[("etc/os-release", "ID=void\n")]),
+            ("rpool/ROOT/new", &[("etc/os-release", "ID=void\n")]),
+        ],
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    let st = super::state::State::load(&f, STATE).unwrap().unwrap();
+    assert_eq!(
+        st.tree_bes.iter().map(|b| (b.dataset.as_str(), b.path.as_str())).collect::<Vec<_>>(),
+        [
+            ("rpool/BE2/old", "/run/bko-be/rpool/BE2/old"),
+            ("rpool/ROOT/new", "/run/bko-be/rpool/ROOT/new"),
+            ("rpool/ROOT/old", "/run/bko-be/rpool/ROOT/old"),
+            ("rpool/ROOT/rpool", "/run/bko-be/rpool/ROOT/rpool"),
+        ]
+    );
+    let un: Vec<&str> = v
+        .get_arr("unmounted")
+        .unwrap()
+        .iter()
+        .filter_map(|u| u.get_str("name"))
+        .collect();
+    assert!(un.is_empty(), "{un:?}");
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
+}
+
+/// The review of F6: two of a boot environment's children at one place (a
+/// legacy one at its name, var, and one whose mountpoint is /var): the one
+/// mounted on top (by path, then name) is taken, the hidden one isn't
+/// mounted for nothing (`zfs_be::shadowed`), with a note.
+#[test]
+fn inactive_boot_environment_child_hidden_by_another_not_mounted() {
+    let f = be_fake_kids(
+        &[("run/.k", "")],
+        "available",
+        &[
+            ("rpool/ROOT/old/a", "/var", &[("x", "")]),
+            ("rpool/ROOT/old/b", "/var", &[("y", "")]),
+        ],
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    assert!(!f.called(&format!("rpool/ROOT/old/a {WORK}")), "{:?}", f.calls.borrow());
+    assert!(f.called(&format!("rpool/ROOT/old/b {WORK}/be/old/var")));
+    assert!(
+        v.get_arr("notes").unwrap().iter().any(|n| n.as_str().is_some_and(|n| n
+            .contains("ZFS rpool/ROOT/old/a: rpool/ROOT/old/b is mounted at its place (/run/bko-be/old/var) on top of it"))),
+        "{}",
+        v.pretty()
+    );
+    let st = super::state::State::load(&f, STATE).unwrap().unwrap();
+    assert_eq!(
+        st.tree_bes.iter().map(|b| b.dataset.as_str()).collect::<Vec<_>>(),
+        ["rpool/ROOT/old", "rpool/ROOT/old/b"]
+    );
     let (c, _) = super::close(&f, STATE);
     assert_eq!(c, 0);
     all_closed(&f, &["/dev/vda"]);

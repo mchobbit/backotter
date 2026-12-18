@@ -4561,14 +4561,27 @@ impl Builder<'_> {
         let (mut pre, mut post, mut said) = (Vec::new(), Vec::new(), Vec::new());
         if let Some(n) = min_ashift {
             let p = "/sys/module/zfs/parameters/zfs_vdev_min_auto_ashift";
-            if self.fam == Some(crate::other::Family::FreeBsd) {
-                pre.push(format!("old=$(sysctl -n vfs.zfs.min_auto_ashift); sysctl vfs.zfs.min_auto_ashift={n} >/dev/null"));
-                post.push("sysctl vfs.zfs.min_auto_ashift=$old >/dev/null".to_string());
-            } else {
-                pre.push(format!("old=$(cat {p}); echo {n} > {p}"));
-                post.push(format!("echo $old > {p}"));
+            match self.fam {
+                Some(crate::other::Family::FreeBsd) => {
+                    pre.push(format!("old=$(sysctl -n vfs.zfs.min_auto_ashift); sysctl vfs.zfs.min_auto_ashift={n} >/dev/null"));
+                    post.push("sysctl vfs.zfs.min_auto_ashift=$old >/dev/null".to_string());
+                    said.push(format!("its vdevs' ashift {n}, as the source's"));
+                }
+                f if f.is_none_or(crate::other::Family::on_linux) => {
+                    pre.push(format!("old=$(cat {p}); echo {n} > {p}"));
+                    post.push(format!("echo $old > {p}"));
+                    said.push(format!("its vdevs' ashift {n}, as the source's"));
+                }
+                // illumos' ZFS (and NetBSD's) has no least ashift to set: a
+                // vdev takes its disk's.  9, the least there is, needs
+                // nothing; more is the pool's `ashift` property, which
+                // would no longer be 0, as the source's: a note.
+                Some(_) if n > 9 => self.notes.push(format!(
+                    "ZFS pool {name}: the source's vdevs have ashift {n}, its pool property 0 (automatic); this system's ZFS has no least ashift to set, so each vdev takes its disk's ({n} where its sectors are {} bytes or more, less on a disk with smaller ones)",
+                    1u64 << n.min(16)
+                )),
+                _ => {}
             }
-            said.push(format!("its vdevs' ashift {n}, as the source's"));
         }
         if let Some(h) = hostid {
             said.push(hostid_words(h));

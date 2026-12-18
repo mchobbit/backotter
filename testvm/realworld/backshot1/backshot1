@@ -71,6 +71,8 @@
 #   backshot1 entries             ENTRIES=N, the firmware's Boot#### entries
 #   backshot1 drive-info          the drive: WHERE, LABEL, MODE, FREE_MIB, KEY,
 #                                 BKO_HOLT_SHA256, RUSTIC_SHA256, STAGED
+#   backshot1 macs                MACS=..., the MACs the sweeps look for (the
+#                                 conf's alone: asks nothing, needs no network)
 #
 #   backshot1 drive-label mybig512|own|status
 #                                 with the testbed's own conf: relabel its drive
@@ -176,7 +178,7 @@ if [[ ! -e $conf && $(dirname "$conf") -ef $here ]]; then
 fi
 [[ -r $conf ]] || die "no conf $conf (BS1_CONF)"
 # The conf's alone, never the environment's.
-unset SOURCE_HOST FORMER_NAMES INTERNAL_SERIAL ONBOARD_MACS BACKUP_LABEL BACKUP_FSTYPE BACKUP_REPO TESTBED_READY STICK_SWITCH
+unset SOURCE_HOST FORMER_NAMES INTERNAL_SERIAL ONBOARD_MACS BACKUP_LABEL BACKUP_FSTYPE BACKUP_REPO TESTBED_READY STICK_SWITCH USB_MACS_NONE
 # shellcheck disable=SC1090
 . "$conf"
 [[ -n ${SOURCE_HOST:-} ]] || die "$conf has no SOURCE_HOST"
@@ -208,7 +210,16 @@ HOST=${HOSTS[0]}
 # The two USB Ethernet adapters move between the testbeds; the onboard ports
 # are each conf's ONBOARD_MACS.  A conf without it (older ones, outside the
 # repo) gets every port this list had before: the X13's and the A100's.
+# USB_MACS_NONE=yes (bs1-d7's g3-d7.conf: "Don't use A100"): the shared
+# adapters aren't swept, ONBOARD_MACS alone is, so it must be there.
 USB_MACS="00:e0:4c:68:23:c3 c8:a3:62:50:99:10"
+: "${USB_MACS_NONE:=}"
+case $USB_MACS_NONE in
+'') ;;
+yes) [[ -n ${ONBOARD_MACS:-} ]] || die "$conf sets USB_MACS_NONE but no ONBOARD_MACS: there would be nothing of its own to sweep"
+     USB_MACS= ;;
+*) die "$conf's USB_MACS_NONE is yes or unset, not \"$USB_MACS_NONE\"" ;;
+esac
 read -r -a MACS <<<"$USB_MACS ${ONBOARD_MACS:-84:a9:38:9f:66:52 1c:83:41:e8:f7:38}"
 # By the disk's serial, as two confs may name one machine (a100-bsd.conf).
 STATE=${BS1_STATE:-${TMPDIR:-/tmp}/backshot1-state-$INTERNAL_SERIAL}
@@ -1897,6 +1908,10 @@ xcheck)
     on_host "$DRIVE; $STAGED; [ -e \"\$d/backshot1/bs1-xcheck\" ] || exit 99; exec $PY3 \"\$d/backshot1/bs1-xcheck\" $q" </dev/null || rc=$?
     [[ $rc -ne 99 ]] || die "the drive has no bs1-xcheck: stage first"
     exit "$rc"
+    ;;
+macs)
+    [[ $# -eq 1 ]] || usage_err "usage: backshot1 macs"
+    echo "MACS=${MACS[*]}"
     ;;
 find-host)
     [[ $# -eq 1 ]] || usage_err "usage: backshot1 find-host"

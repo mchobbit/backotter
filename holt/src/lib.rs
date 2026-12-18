@@ -199,6 +199,7 @@ pub fn dump_with(
         .or_else(|| sysupdate::refusal(&v))
         .or_else(|| deepin::refusal(&v))
         .or_else(|| report::refusal(&v))
+        .or_else(|| sys.source().and_then(|s| report::tree_bes_refusal(s, &v)))
     {
         Some(e) => Err(e),
         None => Ok(v),

@@ -7,7 +7,8 @@ Usage: stacks-judge.py run TEST_IMG GUEST WORK_DIR OUT_DIR --old OLD_HOLT --new 
                            [--save-repos DIR]
        stacks-judge.py compare OUT_DIR [--json OUT.json]
 
-run (on a farm host, under cmp-run.sh --reserve; everything in WORK_DIR, the records in OUT_DIR):
+run (on a farm host, under cmp-run.sh --reserve; everything in WORK_DIR, the records in OUT_DIR;
+every stick boots GRUB's serial-console BackOtter menu by itself, BOOT_ENV, a release image too):
   boot O  GUEST's disks (overlays) beside a stick, opened read-only by OLD's `bko-holt source
           open` and dumped in a chroot as bko-stick-lib's chroot_dump does (dump-src-oldopen),
           closed; how many bytes each overlay took is logged (an md bitmap's rewrite: F2/E1);
@@ -322,6 +323,44 @@ sys.exit(0 if r and all(x.get("code") == "uncovered" for x in r) else 1)
 """
 
 
+# Which GRUB entry every boot of the judge's sticks takes: the BackOtter menu on the serial
+# console, ssh up and no run started.  A --test image (dev.20261212) made it the default
+# with a 3 s countdown; a release image (dev.20261217 on) has no default and no timeout
+# (boot-menu.md D3), so GRUB waited at "Restore this PC".  backotter/boot.env on the config
+# partition, as `bko-holt stick --boot-default` writes it and ImgTest2's uefi-boot-env and
+# bios-boot-env check it, takes a harmless default by itself under UEFI and BIOS alike.  The
+# entry's path of the menu before Other Options, which every image that reads boot.env
+# (f8bba166, 2026-12-11, on) takes: as itself up to Other Options, as an alias of
+# other>bko-rescue-serial since (boot-test.py's BOOT_ENV_ALIASES).  The image is unchanged.
+BOOT_ENV = {"bko_default": "advanced>more>bko-rescue-serial", "bko_timeout": "1"}
+
+
+def grub_env_block(values: dict) -> bytes:
+    """GRUB's 1024-byte environment block holding VALUES (stick/boot-test.py's)."""
+    body = ("# GRUB Environment Block\n" + "".join(f"{k}={v}\n" for k, v in values.items())).encode()
+    if len(body) > 1024:
+        raise ValueError("more than GRUB's 1024-byte environment block holds")
+    return body + b"#" * (1024 - len(body))
+
+
+def put_boot_env(raw: str) -> None:
+    """BOOT_ENV as backotter/boot.env in RAW's config partition (BACKOTTER, partition 3),
+    with mtools as put_holt writes bko-holt there."""
+    sfdisk = shutil.which("sfdisk") or "/sbin/sfdisk"
+    j = json.loads(subprocess.run([sfdisk, "-J", raw], capture_output=True, text=True, check=True).stdout)
+    start = next(p["start"] for p in j["partitiontable"]["partitions"] if p["node"].endswith("3"))
+    target = f"{raw}@@{start * 512}"
+    env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
+    blk = f"{raw}.boot.env"
+    with open(blk, "wb") as f:
+        f.write(grub_env_block(BOOT_ENV))
+    try:
+        subprocess.run(["mcopy", "-o", "-i", target, blk, "::/backotter/boot.env"], check=True, capture_output=True,
+                       env=env)
+    finally:
+        os.remove(blk)
+
+
 def record_script(label: str, fsmeta: bool, uncovered_retry: bool = False) -> str:
     """RECORD for LABEL.  UNCOVERED_RETRY (boot O, OLD's open only): a refusal on uncovered
     ESPs alone is opened again with --allow-uncovered, the refusal kept as open-LABEL-refused."""
@@ -375,7 +414,7 @@ def run(a: argparse.Namespace) -> int:
         summary["steps"][name] = {"ok": ok, "what": what}
         return ok
 
-    # The stick: the image with an SSH key and NEW in BACKOTTER, as a 64 GiB qcow2
+    # The stick: the image with an SSH key, NEW in BACKOTTER and BOOT_ENV, as a 64 GiB qcow2
     # (--backup-by-each: OLD's too, rt-stick0-old).
     raw = f"{w}/stick.raw"
     bases = {"new": f"{w}/rt-stick0.qcow2", "old": f"{w}/rt-stick0-old.qcow2"}
@@ -386,6 +425,7 @@ def run(a: argparse.Namespace) -> int:
             subprocess.run(["cp", "--sparse=always", ns.img, raw], check=True)
             subprocess.run([q.ADD_KEY, raw, ns.key + ".pub"], check=True, capture_output=True)
             q.put_holt(raw, holts[k])
+            put_boot_env(raw)
             q.qimg("convert", "-O", "qcow2", raw, bases[k])
             q.qimg("resize", "-q", bases[k], "64G")
             os.remove(raw)

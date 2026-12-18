@@ -821,7 +821,11 @@ there, and says so and goes on when it isn't.  What is there and won't let
 go (a busy tree, a pool still in use) fails the stage as before.  A pool
 assemble made and left imported is load's own, as a mount under the target
 is: `--only partition --erase` refuses its disk until `--only close` has
-exported it, and a failed assemble's hint says so.
+exported it, and a failed assemble's hint says so.  Close's read-back
+wants everything made as well as nothing open; when format's row was not
+done as close began (a stop before format), close that leaves nothing open
+ends 0 with a note naming `--only partition --erase`, while a "not made"
+after a format that read done is still close's failure.
 
 `close` runs only when asked: `--through close` (the normal full run) or
 `--only close`.  `--through boot` stops after `boot` and leaves everything

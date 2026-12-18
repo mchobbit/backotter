@@ -239,7 +239,7 @@ impl App {
                 }
             }
         }
-        for (src, _, arg) in &self.map {
+        for (src, _, arg) in self.map.iter().filter(|(src, _, _)| !self.leave_out.contains(src)) {
             l.map.push((src.clone(), arg.clone()));
             if erase {
                 l.erase.push(arg.clone());
@@ -248,6 +248,7 @@ impl App {
         l.fit = self.fit.iter().map(|(s, f, _)| (s.clone(), *f)).collect();
         l.reformat = self.reformat.clone();
         l.accept_empty = self.accept_empty.clone();
+        l.leave_out_disk = self.leave_out.clone();
         Some(l)
     }
 
@@ -410,6 +411,20 @@ impl App {
             Err(g) => return g,
         };
         self.plan = Some(p.clone());
+        // An old disk that holds none of the backup (audit 2026-12-14 A6):
+        // asked once, before a disk is chosen for it, No the default.
+        if let Some(x) = p.not_in_backup() {
+            let ask: Vec<String> = x.disks.iter().filter(|d| !self.leave_out.contains(d) && !self.leave_out_asked.contains(d)).cloned().collect();
+            if !ask.is_empty() {
+                self.leave_out_asked.extend(ask.iter().cloned());
+                match self.leave_out_question(ui, s::SCR_DISKS, x.os.as_deref().or(p.os_name.as_deref()), &ask) {
+                    // Planned again without it.
+                    Ok(true) => return Go::Stay,
+                    Ok(false) => {}
+                    Err(g) => return g,
+                }
+            }
+        }
         let host = self.host_name();
         let (_, date, _) = self.snap_when();
         let full = ui.full_screen();
@@ -442,6 +457,10 @@ impl App {
                         plain.push_str(&format!("  {}\n", s::PLAIN_ERASED));
                     }
                 }
+                _ if self.leave_out.contains(&pair.source.name) => {
+                    rows.push(format!("  -> {}", s::LEFT_OUT_ROW));
+                    plain.push_str(&format!("  {}\n", s::PLAIN_LEFT_OUT));
+                }
                 _ => {
                     rows.push(format!("  -> {}", s::NO_TARGET));
                     plain.push_str(&format!("  {}\n", s::PLAIN_NO_TARGET));
@@ -472,7 +491,7 @@ impl App {
         m.chrome.keys = Some(o(s::DISKS_KEYS));
         m.notice = self.disks_notice.take().map(|n| Clean::text(&n, cap::PROBLEM));
         // On the first old disk with nowhere to go, else on OK.
-        match p.disks.iter().position(|d| d.target.is_none()) {
+        match p.disks.iter().position(|d| d.target.is_none() && !self.leave_out.contains(&d.source.name)) {
             Some(i) => m.start = i,
             None => m.focus_button = Some(0),
         }
@@ -489,6 +508,19 @@ impl App {
         // overview; only its own Back goes to Snapshot.
         let here = |g: Go| if g == Go::Back { Go::Stay } else { g };
         match ui.menu(&m) {
+            // A disk left out: asked again; No takes it back in.
+            Answer::Ok(i) if i < p.disks.len() && self.leave_out.contains(&p.disks[i].source.name) => {
+                let d = p.disks[i].source.name.clone();
+                match self.leave_out_question(ui, s::SCR_DISKS, p.os_name.as_deref(), std::slice::from_ref(&d)) {
+                    Ok(true) => Go::Stay,
+                    Ok(false) => {
+                        self.leave_out.retain(|x| *x != d);
+                        self.serials.clear();
+                        Go::Stay
+                    }
+                    Err(g) => here(g),
+                }
+            }
             Answer::Ok(i) if i < p.disks.len() => match self.one_disk(ui, &p, i) {
                 Some(g) => here(g),
                 None => Go::Stay,
@@ -501,7 +533,7 @@ impl App {
     /// OK on the overview: every old disk has somewhere to go, the plan
     /// with all of them named has no problem of the disks', and on.
     fn disks_done(&mut self, ui: &mut dyn Ui, p: &Plan) -> Go {
-        if let Some(i) = p.disks.iter().position(|d| d.target.is_none()) {
+        if let Some(i) = p.disks.iter().position(|d| d.target.is_none() && !self.leave_out.contains(&d.source.name)) {
             self.disks_notice = Some(s::missing_target(i + 1));
             return Go::Stay;
         }

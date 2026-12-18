@@ -67,6 +67,14 @@ pub const ERASE_CODES: &[&str] = &["held", "not_blank", "erase_required"];
 /// (approved 2026-12-09 by the user).
 pub const BYSTANDER_CODES: &[&str] = &["bystander_touched", "target_bystander", "erase_bystander"];
 
+/// A system whose backup is its own tree only (KDE Linux, Tiny Hat, Puppy,
+/// EasyOS, Ubuntu Core, SteamOS) and an old disk that holds none of it: a
+/// restore would erase its new disk and leave it empty (holt-json.md,
+/// "Plan problems"; audit 2026-12-14 A6).  Its `disks` may be left out
+/// (`--leave-out-disk`), on an explicit yes: Disks asks once, and
+/// Review's problem offers it.
+pub const NOT_IN_BACKUP: &str = "disk_not_in_backup";
+
 /// The keys' problems, the Passphrases screen's.
 pub const KEY_CODES: &[&str] = &["key_needed", "kept_header_key_needed", "key_file_unrestorable"];
 
@@ -283,6 +291,12 @@ pub struct Problem {
     /// The key it is about (`key_needed`, `kept_header_key_needed`): a
     /// NAME `--key-file` takes.
     pub name: Option<String>,
+    /// `disk_not_in_backup`'s: the old disks, as `--leave-out-disk` takes
+    /// them (a `bystanders` note's: the disks left alone).
+    pub disks: Vec<String>,
+    /// `disk_not_in_backup`'s: the system, as bko-holt names it (`Ubuntu
+    /// Core`, `SteamOS`).
+    pub os: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -328,6 +342,11 @@ impl Plan {
     pub fn target_of(&self, source: &str) -> Option<&Disk> {
         let node = self.disks.iter().find(|p| p.source.name == source)?.target.as_ref()?.node.clone();
         self.candidate(&node)
+    }
+
+    /// `NOT_IN_BACKUP`'s problem, when it names a disk.
+    pub fn not_in_backup(&self) -> Option<&Problem> {
+        self.problems.iter().find(|p| p.code == NOT_IN_BACKUP && !p.disks.is_empty())
     }
 
     /// The problems of these codes.
@@ -480,7 +499,7 @@ pub fn read_plan(v: &Value) -> Result<Plan, String> {
         })
         .collect();
     let coded = |k: &str| -> Vec<Problem> {
-        v.arr_at(&[k]).iter().map(|p| Problem { code: st(p, "code").unwrap_or_else(|| "other".into()), text: st(p, "text").unwrap_or_default(), disk: st(p, "disk"), lv: st(p, "lv"), target: st(p, "target"), name: st(p, "name") }).collect()
+        v.arr_at(&[k]).iter().map(|p| Problem { code: st(p, "code").unwrap_or_else(|| "other".into()), text: st(p, "text").unwrap_or_default(), disk: st(p, "disk"), lv: st(p, "lv"), target: st(p, "target"), name: st(p, "name"), disks: strs(p, "disks"), os: st(p, "os") }).collect()
     };
     let source = v.get("source");
     Ok(Plan {
@@ -676,7 +695,7 @@ pub fn read_status(v: &Value) -> Result<Status, String> {
             .collect(),
         // Fail closed: what isn't said is taken as open.
         open: v.get("open").is_none_or(|o| ["containers", "pools", "mounted"].iter().any(|k| o.get(k).and_then(Value::as_array).is_none_or(|a| !a.is_empty()))),
-        problems: v.arr_at(&["problems"]).iter().map(|p| Problem { code: st(p, "code").unwrap_or_else(|| "other".into()), text: st(p, "text").unwrap_or_default(), disk: st(p, "disk"), lv: st(p, "lv"), target: st(p, "target"), name: st(p, "name") }).collect(),
+        problems: v.arr_at(&["problems"]).iter().map(|p| Problem { code: st(p, "code").unwrap_or_else(|| "other".into()), text: st(p, "text").unwrap_or_default(), disk: st(p, "disk"), lv: st(p, "lv"), target: st(p, "target"), name: st(p, "name"), disks: strs(p, "disks"), os: st(p, "os") }).collect(),
     })
 }
 

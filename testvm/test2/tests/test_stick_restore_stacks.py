@@ -526,6 +526,92 @@ serial_disk() {{ case $1 in BKOS1D0) echo nvme0n1 ;; BKOS1D1) echo nvme1n1 ;; *)
         self.assertEqual(r.stdout.strip(), "NO", r.stderr)
 
 
+FAKE_HOLT = r"""#!/bin/bash
+# load --help: names --leave-out-disk unless $FAKE_T/old; load ... --json:
+# $FAKE_T/plan.json, exit 4.
+echo "$*" >>"$FAKE_T/calls"
+if [ "$2" = "--help" ]; then
+    [ -e "$FAKE_T/old" ] && echo "usage: bko-holt load LAYOUT [--json]" || echo "usage: bko-holt load LAYOUT [--json] [--leave-out-disk SRC]..."
+    exit 0
+fi
+cat "$FAKE_T/plan.json"
+exit 4
+"""
+
+
+class LeaveOut(unittest.TestCase):
+    """leave_out_offer (audit 2026-12-14 A6): load's plan names a disk of the
+    backup that holds none of it (disk_not_in_backup); it is left out only
+    on y, Enter being no, and only the disk names the plan gives are taken."""
+
+    PROBLEM = {"code": "disk_not_in_backup", "disks": ["sdk"], "system": ["vda"], "os": "Ubuntu Core",
+               "text": "Ubuntu Core: the dump has sdk (...) too, which holds nothing of the backup's tree: ..."}
+
+    def setUp(self):
+        self.t = t = Path(tempfile.mkdtemp(prefix="bko-leave-out-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        (t / "bin").mkdir()
+        (t / "work").mkdir(mode=0o700)
+        exe(t / "bin" / "bko-holt", FAKE_HOLT)
+        os.environ["FAKE_T"] = str(t)
+        self.funcs = "".join(function(SCRIPT.read_text(), n) for n in ("src_words", "leave_out_offer"))
+
+    def plan(self, *problems):
+        (self.t / "plan.json").write_text(json.dumps({"format": "bko-holt-plan", "schema": 1, "problems": list(problems)}))
+
+    def run_bash(self, stdin):
+        t = self.t
+        script = f"""set -uo pipefail
+export LC_ALL=C
+. {LIB}
+BIN={t}/bin WORK={t}/work LOG={t}/work/run.log LAYOUT={t}/layout.json TGT=/mnt/bko-target
+LEAVE_OUT=()
+DISKS=($'vda\\t64424509440\\tBKOS1D0\\tQEMU HARDDISK' $'sdk\\t4294967296\\t-\\t-')
+say() {{ printf '%s\\n' "$*" >>"$LOG"; }}
+die() {{ echo "DIED: $*"; exit 1; }}
+{self.funcs}
+leave_out_offer
+echo "LEFT=${{LEAVE_OUT[*]}}"
+"""
+        exe(t / "s.sh", script)
+        return subprocess.run([BASH, str(t / "s.sh")], input=stdin, capture_output=True, text=True, timeout=60)
+
+    def calls(self):
+        return (self.t / "calls").read_text().splitlines() if (self.t / "calls").exists() else []
+
+    def test_yes_leaves_it_out(self):
+        self.plan({"code": "key_needed", "text": "x"}, self.PROBLEM)
+        r = self.run_bash("y\n")
+        self.assertIn("LEFT=sdk\n", r.stdout, r.stdout + r.stderr)
+        self.assertIn("The backup of this Ubuntu Core holds the system's own files only.  The backup's disk sdk (4.0 GiB, no serial) holds none of them", r.stdout)
+        self.assertEqual(self.calls()[-1], f"load {self.t}/layout.json --target /mnt/bko-target --json", "a plan: nothing mapped, nothing written")
+        self.assertIn("left out (--leave-out-disk): sdk", (self.t / "work" / "run.log").read_text())
+
+    def test_no_is_the_default(self):
+        self.plan(self.PROBLEM)
+        for answer in ("\n", "n\n", "no\n", "leave\n"):
+            r = self.run_bash(answer)
+            self.assertIn("LEFT=\n", r.stdout, answer)
+            self.assertNotIn("DIED", r.stdout)
+
+    def test_nothing_asked_without_the_problem(self):
+        self.plan({"code": "not_mapped", "text": "x", "disk": "sdk"})
+        r = self.run_bash("")
+        self.assertEqual(r.stdout, "LEFT=\n", r.stdout + r.stderr)
+
+    def test_nothing_asked_of_an_older_bko_holt(self):
+        (self.t / "old").write_text("")
+        self.plan(self.PROBLEM)
+        r = self.run_bash("")
+        self.assertEqual(r.stdout, "LEFT=\n", r.stdout + r.stderr)
+        self.assertEqual(self.calls(), ["load --help"], "no plan run")
+
+    def test_only_disk_names_are_taken(self):
+        self.plan(dict(self.PROBLEM, disks=["sdk", "x; rm -rf /", "-o", "mmcblk0"]))
+        r = self.run_bash("y\n")
+        self.assertIn("LEFT=sdk mmcblk0\n", r.stdout, r.stdout + r.stderr)
+
+
 class Script(unittest.TestCase):
     """What bko-stick-restore does with a stacked backup, read off its text."""
 
@@ -546,6 +632,12 @@ class Script(unittest.TestCase):
         self.assertLess(keys, plan)
         self.assertLess(plan, erase)
         self.assertIn('LOAD+=(--luks-header-dir "$HDRS")', t)
+        # A disk that holds none of the backup: asked before any disk is
+        # chosen, and left out of every load (audit 2026-12-14 A6).
+        offer = t.index("\nleave_out_offer\n")
+        self.assertLess(mapping, offer)
+        self.assertLess(offer, t.index("for line in \"${DISKS[@]}\"; do\n    IFS=$'\\t' read -r name bytes serial model <<<\"$line\"\n    if [[ -n ${OPT_MAP[$name]+x} ]]; then\n        TAKEN"))
+        self.assertIn('for d in ${LEAVE_OUT[@]+"${LEAVE_OUT[@]}"}; do LOAD+=(--leave-out-disk "$d"); done', t)
         self.assertIn('confirm_word "Type DEGRADED to build it degraded', t)
 
     def test_keys_in_ram(self):

@@ -42,7 +42,7 @@ use crate::ui::{self, Answer, Button, Chrome, Cycle, CycleRow, Message, Passphra
 
 use crate::widgets::serials;
 
-use super::disks::{disk_name, serial_of};
+use super::disks::{disk_name, role, serial_of};
 use super::holt_args::{Load, Stage};
 use super::keyboard;
 use super::plan::{self, gb, pct, Key, Plan};
@@ -834,6 +834,13 @@ impl App {
             a if a.len() > 2 => v.push(s::come_back_empty(a.len())),
             a => v.extend(a.iter().map(|lv| s::comes_back_empty(Clean::line(lv, cap::LINE).as_str()))),
         }
+        for d in &self.leave_out {
+            let name = match p.disks.iter().position(|x| x.source.name == *d) {
+                Some(i) => format!("Old disk {} ({})", i + 1, disk_name(p.disks[i].source.model.as_deref(), &p.disks[i].source.name)),
+                None => Clean::line(d, NODE_MAX).as_str().to_string(),
+            };
+            v.push(s::left_out_change(&name));
+        }
         if !self.keys.is_empty() && self.status.as_ref().is_none_or(|st| !st.work_found()) {
             v.push(s::CHANGE_PASSPHRASE.to_string());
         }
@@ -849,11 +856,14 @@ impl App {
         let first_key = Step::Passphrase(0);
         // One LV at a time, its own words, and its own yes or no.
         let lv = x.lv.clone().filter(|_| x.code == "lv_unread");
+        // The old disks that hold none of the backup: left out on a yes.
+        let out = Some(x.disks.clone()).filter(|d| x.code == plan::NOT_IN_BACKUP && !d.is_empty());
         if plan::BYSTANDER_CODES.contains(&x.code.as_str()) {
             return self.bystander_problem(ui, x);
         }
         let fixes = match x.code.as_str() {
             "lv_unread" if lv.is_some() => vec![(s::BTN_ACCEPT_EMPTY.to_string(), Go::Swap(Step::Review))],
+            plan::NOT_IN_BACKUP if out.is_some() => vec![(s::BTN_TO_LEAVE_OUT.to_string(), Go::Swap(Step::Review))],
             // holt-json.md, "Plan problems": a disk's, or a plan that
             // changed since it was shown, goes back to Disks.
             c if plan::DISK_CODES.contains(&c) || c == "plan_changed" => vec![(s::BTN_TO_DISKS.to_string(), Go::BackTo(Step::Disks))],
@@ -868,14 +878,69 @@ impl App {
             title: s::REVIEW_PROBLEM_TITLE.to_string(),
             what: s::review_problem_what(Clean::line(&x.text, cap::PROBLEM).as_str()),
             why: if plan::ERASE_CODES.contains(&x.code.as_str()) { s::ERASE_PROBLEM_WHY.to_string() } else { s::REVIEW_PROBLEM_WHY.to_string() },
-            todo: if lv.is_some() { s::LV_UNREAD_TODO } else { s::REVIEW_PROBLEM_TODO }.to_string(),
+            todo: if lv.is_some() {
+                s::LV_UNREAD_TODO
+            } else if out.is_some() {
+                s::LEAVE_OUT_TODO
+            } else {
+                s::REVIEW_PROBLEM_TODO
+            }
+            .to_string(),
             fixes,
             again: true,
             back: None,
         };
-        match (self.problem(ui, p), lv) {
-            (Go::Swap(Step::Review), Some(lv)) => self.accept_empty(ui, lv),
-            (g, _) => g,
+        match (self.problem(ui, p), lv, out) {
+            (Go::Swap(Step::Review), Some(lv), _) => self.accept_empty(ui, lv),
+            // Review plans again either way.
+            (Go::Swap(Step::Review), None, Some(d)) => match self.leave_out_question(ui, s::SCR_REVIEW, x.os.as_deref(), &d) {
+                Ok(_) => Go::Stay,
+                Err(g) => g,
+            },
+            (g, _, _) => g,
+        }
+    }
+
+    /// Whether the old disks DISKS, which hold none of the backup
+    /// (`plan::NOT_IN_BACKUP`, audit 2026-12-14 A6), are left out of the
+    /// restore: asked on its own, the focus on No, Esc No.  Ok(true): left
+    /// out (`--leave-out-disk` on every load from now on; their choices on
+    /// Disks and the serials go); Ok(false): No or Back, nothing changed.
+    pub(crate) fn leave_out_question(&mut self, ui: &mut dyn Ui, screen: &str, os: Option<&str>, disks: &[String]) -> Result<bool, Go> {
+        let named: Vec<String> = disks
+            .iter()
+            .map(|d| {
+                self.plan
+                    .as_ref()
+                    .and_then(|p| p.disks.iter().enumerate().find(|(_, x)| x.source.name == *d))
+                    .map(|(i, x)| s::old_disk_named(i + 1, &disk_name(x.source.model.as_deref(), &x.source.name), &gb(x.source.size_bytes), &role(x)))
+                    .unwrap_or_else(|| format!("Old disk {}", Clean::line(d, NODE_MAX).as_str()))
+            })
+            .collect();
+        let os = os.map(|x| Clean::line(x, 32).as_str().to_string());
+        let text = s::leave_out(os.as_deref(), &named);
+        let mut q = Question::new(Chrome::ours(screen, s::LEAVE_OUT_TITLE), Clean::text(&text, cap::PROBLEM));
+        q.yes = o(s::BTN_LEAVE_OUT);
+        q.no = o(s::BTN_DONT);
+        q.no_first = true;
+        q.esc_no = true;
+        match ui.yes_no(&q) {
+            Answer::Ok(true) => {
+                for d in disks {
+                    if !self.leave_out.contains(d) {
+                        self.leave_out.push(d.clone());
+                    }
+                    // No target for it: bko-holt refuses a --map of a disk
+                    // it leaves out.
+                    self.map.retain(|(src, _, _)| src != d);
+                    self.fit.retain(|(src, _, _)| src != d);
+                }
+                // What will be written changed: the serials go.
+                self.serials.clear();
+                Ok(true)
+            }
+            Answer::Ok(false) | Answer::Back => Ok(false),
+            a => Err(Go::of(a)),
         }
     }
 

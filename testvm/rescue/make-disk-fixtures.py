@@ -38,6 +38,9 @@ Review screens (rescue-tui.md, RT12), written into scenarios/:
   app-lovelace-empty  app-lovelace, its Review plan with two LVs the dump
                      couldn't read (lv_unread), each gone once
                      --accept-empty names it
+  app-lovelace-leave-out  lovelace, its sdb holding none of the backup
+                     (disk_not_in_backup, audit 2026-12-14 A6) until
+                     --leave-out-disk sdb: Disks asks, Review's problem too
   app-lovelace-unshown  app-lovelace, its Review plan writing a disk that
                      isn't among its candidates (Review blocks)
   app-lovelace-stays  app-lovelace, the Crucial's grow saying / keeps its
@@ -151,7 +154,7 @@ def sha(n):
     return ("%064x" % (0x51d0 + n))
 
 
-def load(stage, keys=(), maps=(), erase=0, fit=None, reformat=(), commit=False, removable=False, empty=(), only=None, wiped=False):
+def load(stage, keys=(), maps=(), erase=0, fit=None, reformat=(), commit=False, removable=False, empty=(), only=None, wiped=False, leave=()):
     """A load argv as holt_args.rs builds it.  STAGE: plan, status, or a
     writing run's: close (--through close), only-STAGE (--only STAGE);
     COMMIT adds --expect-plan and --commit, as Load::run_of does.  ONLY:
@@ -187,6 +190,8 @@ def load(stage, keys=(), maps=(), erase=0, fit=None, reformat=(), commit=False, 
         a += ["--reformat", m]
     for lv in empty:
         a += ["--accept-empty", lv]
+    for d in leave:
+        a += ["--leave-out-disk", d]
     if removable:
         a += ["--removable", "--no-nvram"]
     if commit:
@@ -961,10 +966,11 @@ def describe(c):
     return s + ")"
 
 
-def plan(cands, targets, maps=(), keys_given=False, fit=None, reformat=(), extra_problems=(), only=False):
+def plan(cands, targets, maps=(), keys_given=False, fit=None, reformat=(), extra_problems=(), only=False, left_out=()):
     """A plan document: CANDS here, TARGETS {source: (cand, matched_by)}.
     ONLY: given --only-disk for each target, so every other disk is a
-    bystander (target.rs's `refusal` and `map_disks`)."""
+    bystander (target.rs's `refusal` and `map_disks`).  LEFT_OUT: the old
+    disks --leave-out-disk names, listed with no target and no problem."""
     cands = json.loads(json.dumps(cands))
     disks, problems, notes, fits = [], [], [], []
     for src in SOURCES:
@@ -1009,7 +1015,7 @@ def plan(cands, targets, maps=(), keys_given=False, fit=None, reformat=(), extra
                 if new != old:
                     notes.append({"code": "fit_change", "text": "%s -> %s: %s from %d to %d bytes (--fit sda=%s)" % (src["name"], c["path"], src["largest"]["partition"], old, new, fit),
                                   "disk": src["name"], "target": c["node"]})
-        else:
+        elif src["name"] not in left_out:
             problems.append({"code": "not_mapped", "text": "%s: no target disk; give --map %s=DEV" % (src["name"], src["name"]), "disk": src["name"]})
         disks.append({"source": src, "target": target})
     if not keys_given:
@@ -1392,6 +1398,56 @@ def lovelace_empty():
 EMPTY = ["vg0/vm-101-disk-0", "vg0/scratch"]
 
 
+# The A6 refusal (holt-json.md's disk_not_in_backup; unbacked.rs's text),
+# hand-set on lovelace as if its backup were an own-tree system's.
+NOT_IN_BACKUP = {"code": "disk_not_in_backup",
+                 "text": "Ubuntu Core: the dump has sdb (WDC WD20EFRX-68EUZN0, 1.8 TiB) too, which holds nothing of the backup's tree: its files aren't in the backup (the gadget's four partitions only), so a restore would erase its target and leave it empty; to leave it out (no target, nothing erased or written there), give load --leave-out-disk sdb; or dump again with --only-disk sda",
+                 "disks": ["sdb"], "system": ["sda"], "os": "Ubuntu Core"}
+
+
+def not_in_backup(doc):
+    doc["problems"].append(dict(NOT_IN_BACKUP))
+    doc["ok"], doc["exit"] = False, 4
+
+
+def lovelace_leave_out():
+    """app-lovelace-leave-out: lovelace whose sdb holds none of the backup
+    (disk_not_in_backup, audit 2026-12-14 A6) until --leave-out-disk sdb:
+    Disks asks first; Yes plans with the flag (sdb listed, no target), No
+    goes on with sdb on the WD Red, and Review's plan, refused, offers it
+    again."""
+    scen = "app-lovelace-leave-out"
+    fresh(scen)
+    stick(scen)
+    cands = json.loads(json.dumps([CT1000, WDRED_HERE, KINGSTON, STICK]))
+    keys = ("cryptroot", "cryptsrv")
+    n = [10]
+
+    def w(argv, doc):
+        write(scen, "%02d" % n[0], argv, doc)
+        n[0] += 1
+    out = ["sdb"]
+    ct = {"sda": (CT1000, "map")}
+    # Disks' first plan: refused for sdb.
+    w(load("plan"), plan(cands, {"sdb": (WDRED_HERE, "serial")}, extra_problems=[NOT_IN_BACKUP]))
+    # Yes: sdb left out on every load after it.
+    w(load("plan", leave=out), plan(cands, {}, left_out=out))
+    w(load("plan", maps=[("sda", CT)], erase=1, leave=out), plan(cands, ct, maps=[1], left_out=out))
+    w(load("status", maps=[("sda", CT)], leave=out), STATUS_FRESH)
+    w(load("status", keys, [("sda", CT)], leave=out), STATUS_FRESH)
+    w(load("plan", keys, [("sda", CT)], 1, only=True, leave=out), plan(cands, ct, maps=[1], keys_given=True, only=True, left_out=out))
+    # No: sdb on the WD Red; refused on every plan, Review's too.
+    both = {"sda": (CT1000, "map"), "sdb": (WDRED_HERE, "map")}
+    w(load("plan", maps=[("sda", CT)], erase=1), plan(cands, {"sda": (CT1000, "map"), "sdb": (WDRED_HERE, "serial")}, maps=[1], extra_problems=[NOT_IN_BACKUP]))
+    w(load("plan", maps=[("sda", CT), ("sdb", WD)], erase=2), plan(cands, both, maps=[1, 2], extra_problems=[NOT_IN_BACKUP]))
+    for k in ((), keys):
+        w(load("status", k, [("sda", CT), ("sdb", WD)]), STATUS_FRESH)
+    w(load("plan", keys, [("sda", CT), ("sdb", WD)], 2, only=True), plan(cands, both, maps=[1, 2], keys_given=True, only=True, extra_problems=[NOT_IN_BACKUP]))
+    with open(os.path.join(SC, scen, "README"), "w") as f:
+        f.write("Hand-written by ../../make-disk-fixtures.py: lovelace, its sdb holding none of the backup\n"
+                "(disk_not_in_backup, audit 2026-12-14 A6) until --leave-out-disk sdb.\n")
+
+
 def unread(lvs):
     def edit(doc):
         for lv in lvs:
@@ -1552,6 +1608,7 @@ if __name__ == "__main__":
     lovelace("app-lovelace-changed", review=plan_changed)
     lovelace("app-lovelace-bystander", review=bystander_touched)
     lovelace_empty()
+    lovelace_leave_out()
     lovelace("app-lovelace-unshown", review=unshown)
     lovelace("app-lovelace-stays", tweak=stays)
     lovelace_edge()

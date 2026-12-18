@@ -255,12 +255,20 @@ impl Builder<'_> {
         }
         let names: Vec<&str> = others.iter().map(|(n, _)| n.as_str()).collect();
         let what: Vec<&str> = others.iter().map(|(_, d)| d.as_str()).collect();
-        self.problems.push(format!(
+        let text = format!(
             "{os}: the dump has {} too, which holds nothing of the backup's tree: its files aren't in the backup ({tree}), so a restore would erase its target and leave it empty; to leave it out (no target, nothing erased or written there), give load --leave-out-disk {}; or dump again with --only-disk {}",
             what.join("; "),
             names.join(" --leave-out-disk "),
             system.join(" --only-disk ")
-        ));
+        );
+        // `disks`: what --leave-out-disk takes, one a disk (bko-rescue's
+        // offer to leave them out, holt-json.md "Plan problems").
+        self.coded(
+            Problem::new(ProblemCode::DiskNotInBackup, text)
+                .with("disks", names)
+                .with("system", system)
+                .with("os", os),
+        );
     }
 
     /// SRC, a filesystem C format makes (not an LV: `unmounted_lv_note`),

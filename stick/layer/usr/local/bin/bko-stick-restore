@@ -52,8 +52,11 @@
 # PC's disks; with --any-disk always, Enter taking the only one or the only
 # one made on this PC's disks); the password; the newest backup or an older one (o);
 # DEGRADED, for a backup of a degraded array or pool with too few disks here
-# to make it whole; for each disk of the backup that isn't here, which disk
-# takes it; each encrypted volume's passphrase; ERASE.
+# to make it whole; y to leave out a disk of the backup that holds none of it
+# (a system whose backup is its own tree only: KDE Linux, Tiny Hat, Puppy,
+# EasyOS, Ubuntu Core, SteamOS; bko-holt refuses it otherwise); for each disk
+# of the backup that isn't here, which disk takes it; each encrypted volume's
+# passphrase; ERASE.
 #
 # A backup of stacked disks (LUKS, LVM, md RAID, btrfs, ZFS: docs/design/
 # stick-stacks.md, S5) is restored as bko-holt load makes them.  Each LUKS2
@@ -112,7 +115,7 @@ SRCDOC=- PARTIAL_N= HEALED=no BUILT_DEGRADED=no
 declare -A NEWDISK=()               # a disk the healed layout adds -> what it takes
 MID= MDIR= MREL= NEWLAYOUT=no SNAPARG= REPO= HOST= OS= SNAP_ID= SNAP_PATH= SNAP_WHEN= SNAP_BYTES= SNAP_TAGS= LAYOUT=
 FIT=no ONLY_DISK=no
-SRCS=() TARGETS=() OTHER=() LOAD=()
+SRCS=() TARGETS=() OTHER=() LOAD=() LEAVE_OUT=()
 declare -A OPT_MAP=()
 
 usage() { echo "usage: bko-stick-restore [--any-disk] [--password-file FILE] [--machine ID] [--snapshot ID] [--map SRC=DEV]... [--key-file NAME=FILE]... [--passphrase-file FILE]... [--dry-run]" >&2; exit 1; }
@@ -219,6 +222,62 @@ src_words() {
     [[ $4 == - ]] || t+=", $4"
     [[ $3 == - ]] && t+=", no serial" || t+=", serial $3"
     echo "$t)"
+}
+
+# leave_out_offer: on a system whose backup is its own tree only (KDE Linux,
+# Tiny Hat, Puppy, EasyOS, Ubuntu Core, SteamOS), a disk of the layout that
+# holds none of that tree makes bko-holt refuse the restore
+# (disk_not_in_backup, holt-json.md; audit 2026-12-14 A6): it would erase the
+# disk it goes to and leave it empty.  load's JSON plan, with nothing mapped
+# yet (it only reads), names those disks; asked once, before any disk is
+# chosen, No the default.  y puts them in LEAVE_OUT, which load gets as
+# --leave-out-disk on every run: no target, nothing erased or written for
+# them.  A bko-holt without --leave-out-disk, or a plan that can't be read,
+# asks nothing: the plan below says what it refuses.
+leave_out_offer() {
+    local doc=$WORK/plan-leave-out.json rc line os names words="" n a
+    [[ $("$BIN/bko-holt" load --help 2>&1) == *"--leave-out-disk"* ]] || return 0
+    "$BIN/bko-holt" load "$LAYOUT" --target "$TGT" --json >"$doc" 2>>"$LOG"
+    rc=$?
+    if [[ ! ($rc -eq 0 || $rc -eq 4) || ! -s $doc ]]; then
+        say "can't read which of the backup's disks hold none of it (bko-holt load --json, exit $rc); the plan below says what it refuses"
+        return 0
+    fi
+    line=$(python3 -c 'import json, re, sys
+d = json.load(open(sys.argv[1]))
+for p in d.get("problems") or []:
+    if not isinstance(p, dict) or p.get("code") != "disk_not_in_backup":
+        continue
+    ds = [x for x in p.get("disks") or [] if isinstance(x, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", x)]
+    os = p.get("os") if isinstance(p.get("os"), str) else ""
+    os = "".join(c for c in os if c.isprintable() and c != "\t")[:40]
+    if ds:
+        print(os + "\t" + " ".join(ds))
+    break' "$doc" 2>>"$LOG") || return 0
+    [[ -n $line ]] || return 0
+    IFS=$'\t' read -r os names <<<"$line"
+    for n in $names; do
+        local name bytes serial model x
+        for x in "${DISKS[@]}"; do
+            IFS=$'\t' read -r name bytes serial model <<<"$x"
+            [[ $name == "$n" ]] && words+="${words:+, }$(src_words "$name" "$bytes" "$serial" "$model")"
+        done
+    done
+    [[ -n $words ]] || words=$names
+    {
+        echo
+        echo "The backup of this ${os:-system} holds the system's own files only.  The backup's disk $words holds none of them: nothing on it is in the backup, so restoring it would erase the disk it goes to and leave it empty."
+        echo "Left out, it gets no disk here: nothing is erased or written for it, and the restored system comes back without its files.  Not left out, bko-holt refuses the restore."
+    } | tee -p -a "$LOG"
+    read -r -p "Leave it out of the restore?  y: leave it out   Enter: no " a || die "no answer"
+    say "answer: $a"
+    case $a in
+        y | Y | yes | YES)
+            for n in $names; do LEAVE_OUT+=("$n"); done
+            say "left out (--leave-out-disk): $names"
+            ;;
+        *) say "not left out: $names" ;;
+    esac
 }
 
 # machine_layout DIR: the layout a machine folder's disks are told by before
@@ -1258,6 +1317,22 @@ fi
 step "the disks to restore onto"
 mapfile -t DISKS < <(layout_info "$LAYOUT" | tail -n +2)
 [[ ${#DISKS[@]} -ge 1 ]] || die "the backup's layout names no disk"
+# A disk that holds none of the backup: asked first, and a disk left out
+# gets no disk here (load's --leave-out-disk).
+leave_out_offer
+if [[ ${#LEAVE_OUT[@]} -gt 0 ]]; then
+    kept=()
+    for line in "${DISKS[@]}"; do
+        name=${line%%$'\t'*}
+        if [[ " ${LEAVE_OUT[*]} " == *" $name "* ]]; then
+            [[ -z ${OPT_MAP[$name]+x} ]] || die "--map $name=${OPT_MAP[$name]}: $name is left out, so it gets no disk; nothing was changed"
+            continue
+        fi
+        kept+=("$line")
+    done
+    DISKS=(${kept[@]+"${kept[@]}"})
+    [[ ${#DISKS[@]} -ge 1 ]] || die "every disk of the backup is left out; nothing was changed"
+fi
 for k in "${!OPT_MAP[@]}"; do
     printf '%s\n' "${DISKS[@]}" | cut -f1 | grep -qxF -- "$k" ||
         die "--map $k=${OPT_MAP[$k]}: the backup has no disk $k (it has: $(printf '%s\n' "${DISKS[@]}" | cut -f1 | tr '\n' ' '))"
@@ -1314,6 +1389,8 @@ done
 
 LOAD=("$BIN/bko-holt" load "$LAYOUT" --target "$TGT")
 for i in "${!SRCS[@]}"; do LOAD+=(--map "${SRCS[$i]}=/dev/${TARGETS[$i]}" --erase "/dev/${TARGETS[$i]}"); done
+# Each stage needs it again (holt-json.md, --leave-out-disk).
+for d in ${LEAVE_OUT[@]+"${LEAVE_OUT[@]}"}; do LOAD+=(--leave-out-disk "$d"); done
 # A bko-holt whose load has --only-disk leaves every other disk (this stick
 # among them) alone.  Without it, the check of the plan below is all.
 if holt_has_only_disk; then
@@ -1438,6 +1515,10 @@ STEP="waiting for confirmation"
                 *) echo "  This backup was made on another disk: ${x#* }." ;;
             esac
         done
+    done
+    for d in ${LEAVE_OUT[@]+"${LEAVE_OUT[@]}"}; do
+        echo
+        echo "Left out: the backup's disk $d.  It holds none of the backup: no disk here is erased or written for it, and the restored system comes back without its files."
     done
     echo
     echo "What goes onto them (bko-holt load's plan):"

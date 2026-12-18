@@ -1,7 +1,9 @@
 # Spec: rebuild inputs in vm-store (installer ISOs and other build media)
 
 Status: draft 2026-12-18, revised the same day after a 21-point review.
-Not approved. Nothing is built.
+D1-D7 approved by the user 2026-12-18 (all as recommended); Q1 answered
+(GMK pools have room). The other approvals in §11 are still open. Nothing
+is built.
 
 This spec was written read-only. Four surveys read the code and measured
 every farm host over ssh on 2026-12-18. Bigfoot was reached only through
@@ -628,8 +630,10 @@ scope here beyond I9's import; the janitor's existing rules handle them.
 
 ## 9. Open questions (each with a recommendation)
 
-- **Q1. How full are the GMK pools now?** *Recommended:* the user checks
-  (no repo script reaches the GMKs). It decides [D2].
+- **Q1. How full are the GMK pools now?** *Answered 2026-12-18:* GMKOne
+  84% (12.4T free), GMKTwo 88% (9.2T), GMKThree 86% (10.0T); the user
+  says that is fine, so [D2](a): everything in BkoStore. GMKTwo nears 90%
+  in a week or two on its own growth: watch it.
 - **Q2. The backup script's `--del` and `/Software` rules disagree**
   (image-store.md:16-20 and the memory note). *Recommended:* the user
   confirms, or allows Chopin to `cat` the script once. It decides whether a
@@ -663,6 +667,8 @@ scope here beyond I9's import; the janitor's existing rules handle them.
   command, but about 45 min of LAN per 110 GiB and Chopin space for it).
 
 ## 10. Decisions for the user (recommendations first)
+
+Approved 2026-12-18: D1-D7, each as recommended.
 
 - **D1. Pins.** No pins file now; builds use latest and log the VID
   (*recommended*). Or a committed `testvm/rebuild-inputs.pins`.

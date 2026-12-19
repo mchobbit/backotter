@@ -695,11 +695,15 @@ references are to files and functions.
   over it and a device that isn't raw): its image would be written under
   what load made and restored files through, and the volume would come back
   as neither. Each says what to do (`RawUnder`, audit b1 review): an md
-  array, a LUKS container, a group with an LV active or a btrfs that was
-  mounted only a dump from before `stacked_in_use` has, so dump again; a
-  group with none active or a btrfs nothing mounted a dump again has too,
-  so activate or mount it first; a ZFS pool any dump has (ZFS
-  shows nothing on its members), so bko-holt can't restore it. A thin
+  array, a LUKS container, a group with an active LV on this LV (a holder;
+  the group's other PVs don't count) or a btrfs that was mounted only a
+  dump from before `stacked_in_use` has, so dump again; a group whose LVs
+  on it (by their segments' PVs, `vg_under`) were inactive or a btrfs
+  nothing mounted a dump again has too, so activate them or mount it
+  first; a group no LV of which has extents on it (a PV of free space) or
+  a ZFS pool any dump has (nothing on it, or ZFS shows nothing on its
+  members), so take the PV out of the group first, or bko-holt can't
+  restore the pool. A thin
   snapshot of a mounted btrfs's device, idle, has its fsid and devid but
   isn't a device of it: storage.btrfs gives it an entry of its own
   (`copies_apart`: one sysfs doesn't list, mounted nowhere, with nothing

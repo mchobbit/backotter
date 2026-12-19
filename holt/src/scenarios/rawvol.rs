@@ -1791,22 +1791,75 @@ fn an_old_dump_with_a_raw_lv_under_open_luks_is_refused() {
         head("ZFS pool tank")
     );
     assert!(p.contains(&text), "{p:#?}");
-    // A volume group with no LV active: no holder on the PV, so a dump
-    // again takes it the same way until the group is active.
-    let mut vg = base.clone();
-    let mut vgs = arr(&vg, &["storage", "lvm", "volume_groups"]).clone();
-    vgs.push(crate::json::parse(&format!(r#"{{"name": "g2", "id": "g2", "extent_size_bytes": 4194304, "status": [], "flags": [], "physical_volumes": [{{"name": "pv0", "id": "h", "device": "{dev}", "status": ["ALLOCATABLE"]}}, {{"name": "pv1", "id": "i", "device": "{root}", "status": ["ALLOCATABLE"]}}], "logical_volumes": []}}"#)).unwrap());
-    set_at(
-        &mut vg,
-        &["storage", "lvm", "volume_groups"],
-        Value::Arr(vgs),
+    // A volume group g2 over the raw origin (pv0) and dom0's root (pv1).
+    // What to do goes by the origin's PV alone (audit b1 review 2): only
+    // an active LV of g2 on it is a holder a dump sees, so only that is an
+    // older dump; an inactive LV on it a dump again sees once active; a PV
+    // no LV of g2 has extents on no dump can tell, whatever else of g2 is
+    // active.
+    let lv = |n: &str, pv: &str| {
+        format!(
+            r#"{{"name": "{n}", "id": "{n}", "status": ["VISIBLE"], "segments": [{{"start_extent": 0, "extent_count": 4, "type": "striped", "stripe_count": 1, "stripes": ["{pv}", 0]}}]}}"#
+        )
+    };
+    let active = |n: &str, on: &str| {
+        format!(
+            r#"{{"name": "dm-7{}", "kind": "dm", "size_bytes": 16777216, "slaves": ["{on}"], "holders": [], "partitions": [], "dm": {{"dm_name": "g2-{n}", "target": "lvm", "vg": "g2", "lv": "{n}"}}, "content": null}}"#,
+            n.len()
+        )
+    };
+    let older = "(a dump from an older bko-holt, which didn't count what was open on an LV as using it; dump again)".to_string();
+    let inactive = |lvs: &str| {
+        format!(
+            "(none of volume group g2's LVs on it ({lvs}) was active when the dump was made, so the dump couldn't tell that the group uses qubes_dom0/{origin}: activate them and dump again)"
+        )
+    };
+    let unused = format!(
+        "(no LV of volume group g2 has extents on it, so no dump can tell that the group uses qubes_dom0/{origin}, and a dump again gives the same: take it out of the group (vgreduce) before the dump)"
     );
-    let p = qubes_plan(&vg).problems;
-    let text = format!(
-        "{}(none of volume group g2's LVs was active when the dump was made, so the dump couldn't tell that it uses qubes_dom0/{origin}: activate them and dump again)",
-        head("volume group g2")
-    );
-    assert!(p.contains(&text), "{p:#?}");
+    for (lvs, dms, tail) in [
+        // No LVs at all.
+        (vec![], vec![], unused.clone()),
+        // (a) Its only LV, active, on the other PV.
+        (
+            vec![lv("data", "pv1")],
+            vec![active("data", &root)],
+            unused.clone(),
+        ),
+        // (a) That and an inactive one on the origin.
+        (
+            vec![lv("data", "pv1"), lv("cold", "pv0")],
+            vec![active("data", &root)],
+            inactive("cold"),
+        ),
+        // (b) None active, one on the origin.
+        (
+            vec![lv("data", "pv1"), lv("cold", "pv0")],
+            vec![],
+            inactive("cold"),
+        ),
+        // An active LV on the origin: a holder, so an older dump.
+        (
+            vec![lv("data", "pv1"), lv("hot", "pv0")],
+            vec![active("hot", &dev)],
+            older.clone(),
+        ),
+    ] {
+        let mut vg = base.clone();
+        let mut vgs = arr(&vg, &["storage", "lvm", "volume_groups"]).clone();
+        vgs.push(crate::json::parse(&format!(r#"{{"name": "g2", "id": "g2", "extent_size_bytes": 4194304, "status": [], "flags": [], "physical_volumes": [{{"name": "pv0", "id": "h", "device": "{dev}", "status": ["ALLOCATABLE"]}}, {{"name": "pv1", "id": "i", "device": "{root}", "status": ["ALLOCATABLE"]}}], "logical_volumes": [{}]}}"#, lvs.join(", "))).unwrap());
+        set_at(
+            &mut vg,
+            &["storage", "lvm", "volume_groups"],
+            Value::Arr(vgs),
+        );
+        let mut all = arr(&vg, &["storage", "dm_devices"]).clone();
+        all.extend(dms.iter().map(|d| crate::json::parse(d).unwrap()));
+        set_in(&mut vg, &["storage", "dm_devices"], Value::Arr(all));
+        let p = qubes_plan(&vg).problems;
+        let text = format!("{}{tail}", head("volume group g2"));
+        assert!(p.contains(&text), "{lvs:?} {dms:?}: {p:#?}");
+    }
 }
 
 /// immutable-1: a LUKS container open on a thin snapshot makes it no raw

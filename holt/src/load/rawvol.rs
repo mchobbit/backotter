@@ -218,9 +218,12 @@ enum RawUnder {
     /// A btrfs that was mounted: such a dump too, which neither counted its
     /// devices as in use nor told a thin snapshot of one from a device.
     OlderBtrfs,
-    /// A volume group none of whose LVs was active: a dump can't tell its
-    /// PVs in use.
-    Inactive(String),
+    /// A volume group with LVs on it (their names), none of them active: a
+    /// dump can't tell the PV in use until one is.
+    Inactive(String, Vec<String>),
+    /// A volume group none of whose LVs has extents on it: no dump can
+    /// tell the PV in use, whatever else of the group is active.
+    Unused(String),
     /// A btrfs nothing mounted: a dump can't tell its devices.
     Unmounted,
     /// A ZFS pool: no dump can tell its members.
@@ -1165,17 +1168,7 @@ impl Builder<'_> {
                 .any(|p| s(p, "device").as_deref() == Some(src));
             if on && !self.in_raw_volumes(vg) {
                 let g = s(vg, "name").unwrap_or_default();
-                // None of its LVs active: no holder on the PV to tell by.
-                let active = self.layout.arr(&["storage", "dm_devices"]).iter().any(|d| {
-                    d.at(&["dm", "target"]).and_then(Value::as_str) == Some("lvm")
-                        && d.at(&["dm", "vg"]).and_then(Value::as_str) == Some(g.as_str())
-                });
-                let why = if active {
-                    RawUnder::Older
-                } else {
-                    RawUnder::Inactive(g.clone())
-                };
-                out.push((format!("volume group {g}"), why));
+                out.push((format!("volume group {g}"), self.vg_under(vg, &g, src)));
             }
         }
         for p in self.layout.arr(&["storage", "zfs", "pools_from_labels"]) {
@@ -1219,15 +1212,70 @@ impl Builder<'_> {
         out
     }
 
+    /// Why a dump took SRC raw though volume group VG (named G) has it as
+    /// a PV: only an active LV of the group on SRC is a holder a dump
+    /// sees, so only that makes it a dump from before `stacked_in_use`.
+    /// Else the group's LV segments, which name its PVs, tell an LV on SRC
+    /// that wasn't active from a PV no LV has extents on.
+    fn vg_under(&self, vg: &Value, g: &str, src: &str) -> RawUnder {
+        let held = self.layout.arr(&["storage", "dm_devices"]).iter().any(|d| {
+            d.at(&["dm", "target"]).and_then(Value::as_str) == Some("lvm")
+                && d.at(&["dm", "vg"]).and_then(Value::as_str) == Some(g)
+                && self
+                    .layout
+                    .slaves(&s(d, "name").unwrap_or_default())
+                    .iter()
+                    .any(|x| x == src)
+        });
+        if held {
+            return RawUnder::Older;
+        }
+        let pvs: Vec<String> = vg
+            .get("physical_volumes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|p| s(p, "device").as_deref() == Some(src))
+            .filter_map(|p| s(p, "name"))
+            .collect();
+        // A striped segment's stripes, and a pvmove mirror's mirrors, name
+        // the PVs it sits on.
+        let lvs: Vec<String> = vg
+            .get("logical_volumes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|l| {
+                l.get("segments")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|seg| {
+                        ["stripes", "mirrors"].into_iter().flat_map(move |k| {
+                            seg.get(k).and_then(Value::as_array).into_iter().flatten()
+                        })
+                    })
+                    .any(|x| x.as_str().is_some_and(|n| pvs.iter().any(|p| p == n)))
+            })
+            .filter_map(|l| s(l, "name"))
+            .collect();
+        if lvs.is_empty() {
+            RawUnder::Unused(g.to_string())
+        } else {
+            RawUnder::Inactive(g.to_string(), lvs)
+        }
+    }
+
     /// A raw volume that assemble or format makes something on
     /// (`made_on_raw`).  Load would make that, restore its files through
     /// it, then write the LV's image under it, and the result is neither;
     /// refused, with or without --repo, as `rawpart_problems` refuses the
     /// same for a raw partition.  Each says what to do (`RawUnder`): only a
     /// dump from before `stacked_in_use` has an md array, a LUKS container,
-    /// a group with an LV active or a mounted btrfs on one; a group with
-    /// none active needs activating before the dump, a btrfs nothing
-    /// mounted mounting; a ZFS pool any dump has.
+    /// a group with an active LV on it or a mounted btrfs on one; a group
+    /// whose LVs on it were inactive needs them activating before the dump,
+    /// a btrfs nothing mounted mounting; a group with no LV on it (a PV of
+    /// free space) or a ZFS pool any dump has.
     pub(crate) fn raw_stack_problems(&mut self) {
         let mut problems = Vec::new();
         for d in self.raw_dms() {
@@ -1246,7 +1294,8 @@ impl Builder<'_> {
                 let fix = match under {
                     RawUnder::Older => "(a dump from an older bko-holt, which didn't count what was open on an LV as using it; dump again)".to_string(),
                     RawUnder::OlderBtrfs => "(a dump from an older bko-holt, which didn't count a device of a mounted btrfs as using it, nor tell a thin snapshot of one from a device of it; dump again)".to_string(),
-                    RawUnder::Inactive(g) => format!("(none of volume group {g}'s LVs was active when the dump was made, so the dump couldn't tell that it uses {vg}/{lv}: activate them and dump again)"),
+                    RawUnder::Inactive(g, lvs) => format!("(none of volume group {g}'s LVs on it ({}) was active when the dump was made, so the dump couldn't tell that the group uses {vg}/{lv}: activate them and dump again)", lvs.join(", ")),
+                    RawUnder::Unused(g) => format!("(no LV of volume group {g} has extents on it, so no dump can tell that the group uses {vg}/{lv}, and a dump again gives the same: take it out of the group (vgreduce) before the dump)"),
                     RawUnder::Unmounted => format!("(nothing mounted the btrfs when the dump was made, so the dump couldn't tell that it uses {vg}/{lv}: mount it and dump again)"),
                     RawUnder::Zfs => format!("(ZFS shows nothing on a pool's members, so the dump can't tell that the pool uses {vg}/{lv}, and a dump again gives the same: bko-holt load can't restore this pool)"),
                 };

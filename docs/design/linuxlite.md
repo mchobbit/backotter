@@ -1,8 +1,9 @@
-# Linux Lite 8.2 on the Thinkpad (BackShot1)
+# Linux Lite 8.2 on a BackShot1 testbed
 
 2026-12-11. `testvm/realworld/linuxlite-bootstrap.sh` installs Linux Lite 8.2
-(Ubuntu 26.04.1 LTS "Resolute Raccoon" underneath) on the A100 from the
-rescue stick. It lays out the disk the way Linux Lite's own installer does
+(Ubuntu 26.04.1 LTS "Resolute Raccoon" underneath) on a BackShot1 testbed
+(a100, x13 or g3; written for the A100, adapted for all three on
+2026-12-19) from its rescue stick. It lays out the disk the way Linux Lite's own installer does
 when a person picks "Erase disk", ticks "Encrypt system" and leaves the rest
 at the defaults. The installer is Calamares 3.3.14 (Ubuntu package
 4.3.14-0ubuntu25, the same as Kubuntu 26.04.1's) with kpmcore 25.12.3.
@@ -23,8 +24,9 @@ target's files, see "users"). The third (cage, 2026-12-11) installed
 (`BKO-LINUXLITE-INSTALL-OK`), booted the installed disk typed (GRUB and the
 two initramfs prompts) and passed about 40 checks and bs1-adopt (family A),
 but two checks of its own were wrong about the image: see "Open items"
-(fixed, not rerun yet). Nothing has touched the A100. Both wait for the
-user's approval.
+(fixed, not rerun yet). No testbed has been touched. The user asked for
+"Run BackShot1 on g3 for Linux Lite 8.2" on 2026-12-19: "Real run" has
+g3's steps, not run yet.
 
 ## The ISO
 
@@ -51,7 +53,9 @@ user's approval.
 - os-release: `PRETTY_NAME="Linux Lite 8.2"`, `ID=ubuntu`,
   `VERSION_ID="26.04"`, `VERSION="26.04.1 LTS (Resolute Raccoon)"`.
 - The kernel is `7.3.0-linuxlite`. It is **unsigned**, so Secure Boot must
-  be off; the A100 keeps it off (since 2026-12-01).
+  be off; the A100 keeps it off (since 2026-12-01), and so does g3
+  (`SecureBoot` 0, read on its stick 2026-12-15, docs/design/obarun.md).
+  The script refuses a machine with it on, before anything is erased.
   `/boot/vmlinuz` and `/boot/initrd.img` are dangling links.
   `/usr/lib/modules` keeps many stale 6.x directories, but `/boot` has the
   one kernel.
@@ -332,6 +336,11 @@ luksClose.
   free space). p3 ends 67 sectors before the disk's end.
 - The A100 (its NVMe, 8 GiB RAM): the swap is 8 GiB x 1.1 = 9,448,928,051
   bytes, 18,454,938 sectors. The test is `test_a100_disk`.
+- g3 (its SATA SSD, 477 GB, about 1,000,215,216 sectors; 16 GB RAM): the
+  RAM is over 8 GiB, so the swap is the RAM capped at 8 GiB, times 1.1: the
+  same 18,454,938 sectors; p1 to p3 are `/dev/sdX1` to `sdX3`, and the
+  fstab module's disk is `sdX` (an SSD: `/tmp` on a tmpfs, as on the
+  A100's NVMe). The tests are in `Testbeds`.
 - A disk with less than 12 GiB + 600 MiB + the swap free gets no swap: p2
   runs to the end. The script handles that (no swap mapper, no
   openswap.conf, no `resume=`), but it will not happen on either disk.
@@ -342,7 +351,7 @@ luksClose.
   NVRAM entry exists). GRUB reads `EFI/ubuntu/grub.cfg`, whose `cryptomount
   -u` opens the root to find `/boot/grub`. It prints "Enter passphrase for
   hd0,gpt2 (...)" on the firmware console, and "Slot 0 opened" after. On
-  the A100 a person types it. GRUB's PBKDF2 over LUKS1 is slow: expect tens
+  a testbed a person types it. GRUB's PBKDF2 over LUKS1 is slow: expect tens
   of seconds.
 - **The initramfs.** cryptroot asks for `luks-<R>`, then for `luks-<S>` (the
   resume device), behind Plymouth. Each has three tries.
@@ -365,7 +374,7 @@ BackShot1's adopt (`bs1-luks`), read for this system:
   `  luks-<R> typed`, `  luks-<S> typed`, `UNLOCK=attended`.
 - **No hands-free unlock exists for this layout:** nothing adopt writes
   reaches GRUB. backshot1's `cycle` refuses an attended baseline ("restore
-  it by hand"). So the round runs step by step with a person at the A100,
+  it by hand"). So the round runs step by step with a person at the testbed,
   as Manjaro's GRUB-cryptodisk run did (bs1-all.md row 9;
   `backshot1/README.md`, "GRUB with /boot inside LUKS" and "Attended runs go
   first, in one block").
@@ -559,40 +568,305 @@ cd /mnt/bko-ram && WEAR_TAG=linuxlite:rehearse DISK_DIR=/bkoscratch/linuxlite-wt
   must start it that way.
 - Every ssh to the guest goes under `timeout`.
 
-## Real run (the A100)
+## Real run (the testbed the user names; g3's steps)
 
-Not done; it waits for the user. Put these on mybig512's XFS
-(`LABEL=mybig512`):
+**Not run yet.** The user asked on 2026-12-19: "Run BackShot1 on g3 for
+Linux Lite 8.2". Naming g3 is the OK to erase its internal disk, for that
+one run (CLAUDE.md, "Naming"); the session still reads the serial on g3's
+stick and the user confirms it before the erase. Before anything is erased
+the session says in one line what it resolved (backshot1/README.md, "Asking
+for a run"): g3, Linux Lite 8.2, Calamares's "Erase disk" with "Encrypt
+system" (ESP, LUKS1 ext4 `/` with `/boot`, LUKS1 swap; attended), from
+`linuxlite-bootstrap.sh`.
 
-- `linuxlite-bootstrap.sh` and `linux-lite-8.2-64bit.iso` in
-  `backshot1/linuxlite/`;
-- `keys/disk-passphrase` (`printf '%s'`, no newline), beside
-  `authorized_keys` and `ssh_host_ed25519_key{,.pub}`.
+**The gate's order.** docs/os-branches.md puts a passing rehearsal before
+the hardware run. Run 3 failed two checks of its own (fixed on this branch, the
+last in 0db198e2; not rerun) and its boots 3 and 4 haven't run: the user decides whether g3 waits
+for a fourth rehearsal.
 
-Boot the A100 from the rescue disk (one BackOtter disk only), then, as
-root:
+### g3, as recorded
+
+| | |
+|---|---|
+| Machine | GMKtec NucBox G3 Pro (`choubox` until 2026-12-13), i3-10110U, 16 GB, UEFI (firmware "G3 Pro" 1.01), Secure Boot off |
+| Erased, twice (install, restore) | SATA (AHCI) TWSC TSC10N512-H6Q10S, serial **`TTSMA259LX00914`** (g3.conf's `INTERNAL_SERIAL`, read on the machine 2026-12-13), 477 GB; `sda` beside the stick's `sdb` so far, but only the serial counts |
+| The drive | the rescue stick's own partition 4, ext4, `LABEL=bs1-g3` (`BACKUP_LABEL`, `BACKUP_FSTYPE`); the stick's serial `FC012A3B5455B` (`STICK_SERIAL`) |
+| The backup | Bigfoot's REST server (`BACKUP_REPO`) |
+| NIC | Intel I226-V (`igc`), `e0:51:d8:20:b1:d5`; Bigfoot's `/etc/hosts` names `g3.local` |
+| Boot | `STICK_SWITCH=yes`: the firmware starts the stick whenever it is in; the stick's switch (backshot1/README.md, "g3's switch") leaves it for the internal disk, and then the firmware follows BootNext, else BootOrder |
+
+**What g3 changes for the script: nothing but its arguments.** The drive
+is only where ISO and KEYS_DIR are, and `backshot1 bootstrap` names both.
+For g3, read against the code:
+
+- SATA, not NVMe: the partitions are `/dev/sdX1` to `sdX3` (`part`), the
+  fstab module's disk is `sdX` and its rotational flag 0, so `/tmp` on a
+  tmpfs, as the installer writes for an SSD (tests: `Testbeds`).
+- 16 GB of RAM: swapSuggestion's swap is 8 GiB x 1.1 again ("The layout").
+  The rescue's zram0 is half the RAM, bigger than in the rehearsal; it is
+  off during the install anyway.
+- The ISO and the keys are on the stick's own disk, which is USB: both
+  refusals hold. They fail closed since 2026-12-19 (`on_disk`, as
+  sparky-bootstrap.sh's).
+- Secure Boot on stops the script before the erase.
+
+### Step 0. On Bigfoot: the session's files and the tools
+
+g3 isn't touched. The driver is this worktree's; bko-holt is built from
+this branch's head for x86-64 (Bigfoot is arm64), as for CentOS
+(docs/design/centos.md, "Step 0"), on the host `testvm/pick-host --reserve
+3 4` gives; rustic-bko is the 0.12.0+backotter.8 that every g3 run used.
 
 ```
-mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-a100 /mnt/bs1-backup
-bash /mnt/bs1-backup/backshot1/linuxlite/linuxlite-bootstrap.sh S7XMNF0Y787118 \
-    /mnt/bs1-backup/backshot1/linuxlite/linux-lite-8.2-64bit.iso \
-    /mnt/bs1-backup/backshot1/keys a100
+W=~/backotter-work/linuxlite-g3; mkdir -p $W/state $W/tools
+cat >$W/env.sh <<'ENV'
+set -o pipefail
+W=~/backotter-work/linuxlite-g3; R=~/git/backotter-os-linuxlite; D=$R/testvm/realworld/backshot1
+K=~/.ssh/backshot1; P=$K/disk-passphrase; SER=TTSMA259LX00914
+B=/mnt/bs1-backup/backshot1
+export BS1_STATE=$W/state; unset BS1_HOST
+OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 -i $K/id_ed25519 -o IdentitiesOnly=yes
+      -o HostKeyAlias=bs1-thinkpad -o UserKnownHostsFile=$K/known_hosts -o StrictHostKeyChecking=yes)
+rescue() { ssh "${OPTS[@]}" "backotter@$(cat $W/state/rescue-ip)" "$@"; }
+put() { rescue "sudo -n sh -c 'umask 077; cat >$B/$2'" <"$1"; }
+G() { ssh "${OPTS[@]}" root@g3.local "$@"; }
+bs() { "$D/backshot1" --on g3 "$@"; }
+ENV
+. $W/env.sh
+git -C $R status --short; git -C $R rev-parse HEAD | tee $W/tools.commit       # clean
+# bko-holt: built as centos.md's Step 0 builds it, from $R, into $W/tools/
+cp ~/backotter-work/tuxedo-g3/tools/rustic-bko $W/tools/
+sha256sum $W/tools/* | tee $W/tools.sha256     # rustic-bko: 7098bc27ea65...
 ```
 
-After `BKO-LINUXLITE-INSTALL-OK`:
+`P` is the usual BackShot passphrase (one for every new BackShot install
+since 2026-12-14), 12 bytes with no final newline, printable ASCII: the
+script's `check_passphrase` takes it. It is never typed into a command line
+or shown.
 
-1. Reboot. A person types the passphrase three times: at GRUB, then twice
-   behind the splash.
-2. Run `backshot1 stage` and adopt. Adopt records family A and changes
-   nothing.
-3. Take phase 1.
-4. Restore and verify step by step. `cycle` refuses an attended run. The
-   restored boot needs the three prompts again.
-5. Put the run in the attended block.
+### Step 1. Look at g3; nothing is changed
 
-The firmware must boot the NVMe's fallback path. No `Linux_Lite` NVRAM entry
-is made, so the A100's boot order or F12 has to reach it; see the open
-items.
+Nobody else may drive g3 meanwhile: no live pid in
+`~/backotter-work/backshot1-locks/TTSMA259LX00914.lock`, no BackShot1All g3
+lane running, no other session's run in progress (ask the user if in
+doubt). g3 must be on its stick: if its installed system lets the driver in,
+`bs to-stick` (it sets the switch to "stick"); otherwise a person restarts
+it and presses Esc while the stick says it is leaving. Then:
+
+```
+. ~/backotter-work/linuxlite-g3/env.sh
+bs find-rescue                                   # RESCUE=ADDRESS, saved in $W/state/rescue-ip
+rescue 'hostname; lsblk -o NAME,SIZE,TYPE,TRAN,SERIAL,FSTYPE,LABEL,MOUNTPOINTS; sudo -n efibootmgr;
+  findmnt -S LABEL=bs1-g3; cat /sys/kernel/security/lockdown;
+  od -An -t u1 -j 4 -N 1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c' </dev/null | tee $W/look.txt
+```
+
+- one disk with serial `TTSMA259LX00914`, `TRAN` `sata`, nothing mounted
+  from it; one BackOtter stick (`FC012A3B5455B`), its partition 4 `bs1-g3`;
+- Secure Boot: the last line `0` (or no such variable). `1`: stop, and ask
+  the user to turn it off in g3's firmware setup;
+- what the internal disk holds now: a test install, nothing else. Anything
+  that doesn't look like one: stop and ask.
+
+Tell the user the serial and what is on the disk; go on once they confirm
+the erase of `TTSMA259LX00914`.
+
+### Step 2. The keys on bs1-g3
+
+```
+rescue "sudo -n sh -c 'mkdir -p /mnt/bs1-backup; findmnt -S LABEL=bs1-g3 >/dev/null || mount -t ext4 LABEL=bs1-g3 /mnt/bs1-backup;
+  mkdir -p -m 700 $B/keys; df -h /mnt/bs1-backup; ls -la $B/keys'" </dev/null    # 6 GB free or more
+```
+
+If `findmnt` shows the drive mounted somewhere else already, that is `B`'s
+start. The passphrase there now must be saved on Bigfoot before it is
+replaced: older g3 backups need theirs.
+
+```
+rescue "sudo -n cat $B/keys/disk-passphrase" </dev/null | cmp -s - $P && echo USUAL-ALREADY
+for f in g3-disk-passphrase g3-centos-disk-passphrase; do
+    rescue "sudo -n cat $B/keys/disk-passphrase" </dev/null | cmp -s - $K/$f && echo "SAVED-AS $f"; done
+```
+
+Go on after `USUAL-ALREADY` or a `SAVED-AS` line (or when there is no such
+file); otherwise first copy it into a file of its own in `~/.ssh/backshot1`
+(umask 077), and note which backups need it. Then:
+
+```
+put $P keys/disk-passphrase
+put $K/id_ed25519.pub keys/authorized_keys
+put $K/ssh_host_ed25519_key keys/ssh_host_ed25519_key
+put $K/ssh_host_ed25519_key.pub keys/ssh_host_ed25519_key.pub
+rescue "sudo -n ls -l $B/keys" </dev/null                  # all four, mode 600
+```
+
+### Step 3. The install. THIS ERASES g3's INTERNAL DISK
+
+```
+bs bootstrap bs-linuxlite linuxlite-bootstrap.sh --erase-serial TTSMA259LX00914 \
+    --input cage:/bkoscratch/rebuild-inputs/linuxlite82/linux-lite-8.2-64bit.iso \
+    --input cage:/bkoscratch/rebuild-inputs/linuxlite82/linux-lite-8.2-64bit.iso.sha256 \
+    --ok BKO-LINUXLITE-INSTALL-OK -- {SERIAL} {INPUT:linux-lite-8.2-64bit.iso} {KEYS} {HOST} 2>&1 | tee $W/bootstrap.log
+```
+
+- `bootstrap` refuses unless `--erase-serial` is g3.conf's serial and g3 is
+  on its stick. It copies the script, the ISO (2.4 GiB) and its `.sha256`
+  from cage into `backshot1/bootstrap/bs-linuxlite/` on bs1-g3, through
+  Bigfoot (Czerny's `/bkoscratch/rebuild-inputs/linuxlite82/` has the same
+  file; both `.sha256` files say `c0967038...e9b0`), checks the SHA-256 on
+  both ends, starts the script detached on the stick and polls it (120
+  min). It fills the placeholders as `linuxlite-bootstrap.sh
+  TTSMA259LX00914 $d/backshot1/bootstrap/bs-linuxlite/linux-lite-8.2-64bit.iso
+  $d/backshot1/keys g3`.
+- The script refuses, with nothing erased: Secure Boot on, efivarfs not
+  mounted, not exactly one disk with the serial, a USB disk, the ISO, the
+  keys or the stick on that disk, something on it mounted, another ISO.
+- Its log (`$W/state/bootstrap-bs-linuxlite.log`, and beside the script on
+  the drive) must have `erasing /dev/sdX (TTSMA259LX00914, ...)`, `fstab
+  module: sdX ssd=yes`, three partitions (p3 about 8.8 GiB), `the fallback
+  /boot/efi/EFI/BOOT/ holds GRUB (grubx64.efi)`, no rescue swap left off,
+  and last `BKO-LINUXLITE-INSTALL-OK`. Nobody needs to watch it.
+
+### Step 4. The first boot: three prompts, typed at g3
+
+**From here a person is at g3, with its screen and keyboard.**
+
+```
+rescue 'sudo -n efibootmgr' </dev/null | tee $W/nvram-installed.txt     # no Linux_Lite entry: none is made
+bs reboot                                        # the switch to "internal" ("BKO rescue" deleted), then restarts
+```
+
+At g3: the stick says "leaving the stick for the internal disk" and waits
+5 s: **don't press Esc.** The firmware then starts the disk's
+`EFI/BOOT/BOOTX64.EFI` (Ubuntu's GRUB), which asks "Enter passphrase for
+hd0,gpt2 (...)": the usual BackShot passphrase, Enter. GRUB's PBKDF2 takes
+tens of seconds. Linux then asks twice behind the Linux Lite splash, for
+the root and then for the swap: type it at each, Enter, and wait for the
+next. A dark screen (below): type blind, about 15 s apart. Then, on Bigfoot:
+
+```
+. ~/backotter-work/linuxlite-g3/env.sh
+BS1_ATTENDED=yes bs wait-host                    # waits up to 1800 s
+G 'head -n 3 /etc/os-release; findmnt -no SOURCE /; swapon --show; efibootmgr;
+  lsblk -o NAME,SIZE,TYPE,TRAN,SERIAL,FSTYPE,MOUNTPOINTS; systemctl --failed --no-legend' </dev/null | tee $W/first-boot.txt
+```
+
+- Linux Lite 8.2; `/` on `/dev/mapper/luks-<UUID>`, the swap in use;
+  BootCurrent the firmware's own entry for the new ESP's fallback;
+- the one failed unit is `user@<lightdm's UID>.service`, the image's own
+  ("Verified facts about the image"): nothing else.
+
+**If the firmware doesn't reach the disk** (the stick's rescue system comes
+up, or "no bootable device"): get to the rescue system (Esc at "leaving the
+stick"), then point BootNext, once, at the new ESP's fallback. That writes
+the firmware's NVRAM only, out of BootOrder; the disk stays as the install
+left it.
+
+```
+bs find-rescue
+rescue "sudo -n sh -c 'mkdir -p /mnt/bs1-backup; findmnt -S LABEL=bs1-g3 >/dev/null || mount -t ext4 LABEL=bs1-g3 /mnt/bs1-backup'" </dev/null
+put $D/bs1-efi bs1-efi
+DEV=$(rescue 'lsblk -dnrpo NAME,SERIAL' </dev/null | awk -v s=$SER '$2 == s { print $1 }'); echo "$DEV"      # /dev/sdX
+rescue "sudo -n python3 $B/bs1-efi oneshot 'Linux Lite first boot' ${DEV}1 '\\EFI\\BOOT\\BOOTX64.EFI'" </dev/null
+bs reboot
+```
+
+### Step 5. Stage, adopt
+
+```
+bs stage $W/tools 2>&1 | tee $W/stage.log
+bs adopt 2>&1 | tee $W/adopt1.log                # family A: "GRUB asks for the passphrase of luks-<UUID> before Linux"
+bs adopt 2>&1 | tee $W/adopt2.log                # nothing changed
+bs unlock                                        # UNLOCK=attended; both volumes typed
+bs hold on
+bs preflight 2>&1 | tee $W/preflight.log         # UNLOCK=attended, OK
+```
+
+Family A changes nothing that boots: crypttab and the initramfs stay as
+the installer left them, so no restart is needed here (each costs three
+prompts).
+
+### Step 6. Phase 1
+
+```
+bs phase1 --detach 2>&1 | tee $W/phase1.log      # UNLOCK=attended; RUN=...
+RUN=$(sed -n 's/^RUN=//p' $W/phase1.log | tail -n 1); echo "$RUN" | tee $W/RUN
+```
+
+Phase 1's `UNLOCK=attended` marks the state attended: `to-stick` and
+`wait-host` then wait 1800 s.
+
+### Step 7. Restore and verify, step by step. THIS ERASES g3's INTERNAL DISK AGAIN
+
+`cycle` refuses an attended run (backshot1/README.md, "The hands-free
+cycle"), so:
+
+```
+. ~/backotter-work/linuxlite-g3/env.sh; RUN=$(cat $W/RUN)
+bs to-stick                                      # the switch to "stick", the restart, find-rescue
+rescue 'lsblk -dnro NAME,SERIAL,TRAN' </dev/null      # TTSMA259LX00914, sata
+bs plan $RUN 2>&1 | tee $W/plan.log              # writes to that disk alone
+bs phase2 $RUN 2>&1 | tee $W/phase2.log          # RESULT: PASS
+bs reboot                                        # the switch to "internal"; BootNext is the restore's
+```
+
+At g3: the three prompts again, as in step 4. Then:
+
+```
+bs wait-host && bs verify $RUN 2>&1 | tee $W/verify.log      # UNLOCK=attended, RESULT: PASS
+```
+
+g3 is left on the restored Linux Lite, its switch at "internal". The run
+goes in the attended block (backshot1/README.md, "Attended runs go first,
+in one block"); after a PASS, the gate's last step (bs1-all's row, the
+memory note).
+
+**A person is needed at g3:** at step 4's boot and step 7's (three prompts
+each); only if something fails, Esc at "leaving the stick", or the power
+button. Step 1 needs one only if g3's installed system doesn't let the
+driver in.
+
+### g3's risks
+
+- **The first boot has no NVRAM entry.** The installer's grub-install sees
+  no efivarfs, so the firmware must find the fallback by itself, as on a
+  real Linux Lite install. g3's firmware does make such entries: Debian
+  14's bootstrap log on g3 (Bigfoot `~/backotter-work/debian14-g3/`,
+  2026-12-16) lists `Boot000E* UEFI OS HD(1,GPT,...)/\EFI\BOOT\BOOTX64.EFI`
+  for the ESP then on the disk, made by the firmware. That a new one is made
+  for this install, before the stick's switch hands over, is not shown; the
+  fallback is in step 4. The restore's boot stage remakes the "UEFI OS"
+  entry, as for Peppermint on the A100 (docs/design/peppermint.md).
+- **The screen.** g3 loses its picture when the monitor sleeps; i915 then
+  finds both connectors disconnected, with no EDID (docs/design/centos.md,
+  "The screen"). openmamba's first boot on g3 went dark after GRUB's prompt
+  (2026-12-15, on its branch). GRUB's prompt is the firmware's console;
+  the two after it are behind Plymouth. Keep the monitor awake, its own
+  power saving off. A dark screen with the keyboard alive: type blind. The
+  installed boot line isn't changed for g3 (installer fidelity); only to
+  find out where a boot stops, `e` on the entry in GRUB's menu and `quiet
+  splash` taken out for that one boot, which writes nothing to the disk.
+- **Secure Boot** must stay off on g3: the fallback is Ubuntu's GRUB
+  without shim, and the kernel is unsigned. Step 1 reads it; the script
+  refuses it.
+- **One stick is everything:** the live system, the ISO, the keys and the
+  run's records. If it drops off the bus during the install, the install
+  fails, with the disk erased; the stick still starts by Esc, and the
+  bootstrap can run again.
+- **The passphrase on bs1-g3 changes** to the usual one. Restoring an older
+  g3 backup afterwards needs its own put back first (step 2).
+- **The tester user's password** is the script's random one
+  (`/root/tester-password`), not the fixed BackShot test password: nothing
+  of the run logs in as tester. Setting it after the first boot (as
+  CentOS's run did) would change `/etc/passwd`, where this image keeps the
+  hash: the user's call.
+
+### On the A100 or the x13
+
+The same steps with `--on a100` or `--on x13`, that conf's serial
+(`S7XMNF0Y787118`, `214532A60C34`), drive (`bs1-a100`, `bs1-x13`, ext4) and
+host name. Neither has a stick switch: they follow BootNext, and the stick
+is reached by hand with F12. The A100's NVRAM: "Open items".
 
 ## Open items
 
@@ -628,13 +902,15 @@ items.
   `cryptomount` there. Whether it also writes the removable path's shim or
   `fbx64.efi` is unverified. The script only requires `grubx64.efi` and
   `grub.cfg`.
-- **The A100's NVRAM.** It has many stale entries from earlier runs. With
-  no `Linux_Lite` entry, the NVMe fallback must be reachable (boot order,
-  F12, or a `bs1-efi` entry made by hand). Check before the real run.
+- **The testbeds' NVRAM.** No `Linux_Lite` entry is made, so the
+  firmware must reach the disk's fallback by itself. The A100 has many
+  stale entries from earlier runs: its boot order, F12, or `bs1-efi
+  oneshot` by hand. g3's firmware makes its own "UEFI OS" entries ("g3's
+  risks").
 - **Timing at the initramfs prompts.** cryptroot gives each volume three
   tries. A typed passphrase that arrives while the last one is still being
   checked could be lost. The rehearsal's delays are spaced about 15-40 s
-  apart for that; on the A100 a person types.
+  apart for that; on a testbed a person types.
 - **The initramfs `cryptroot/crypttab` line form.** The script and rehearsal
   accept any source field, as long as the name and `none` match.
 - **No GPG signature** exists for the ISO. Only its sha256 is pinned.

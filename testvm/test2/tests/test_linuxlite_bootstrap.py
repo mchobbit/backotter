@@ -1,5 +1,5 @@
 """linuxlite-bootstrap.sh (testvm/realworld: Linux Lite 8.2, Ubuntu 26.04.1
-underneath, on the A100, from the rescue stick, laid
+underneath, on a BackShot1 testbed (a100, x13 or g3), from its rescue stick, laid
 out as Linux Lite's Calamares 3.3.14 does "Erase disk" with "Encrypt
 system") and its QEMU rehearsal: the arguments, and the installer's rules as
 the script's own functions run them from its text: doAutopartition's table
@@ -16,7 +16,10 @@ its order.  The rehearsal's BackShot1 phase: what it stages (`backshot1
 stage`'s scripts), the record it wants (family A: GRUB asks before Linux, as
 bs1-luks's lk_grub_luks and bs1-common's grub_luks_reason word it), the four
 boots, each later one typed.  No root, no disk: the script stops at its root
-check.  Everything here runs on bash 3.2."""
+check.  The testbeds: each conf's serial and host name as arguments, g3's
+SATA disk and RAM, the disk refusals failing closed, the Secure Boot
+refusal, and docs/design/linuxlite.md's g3 command against g3.conf and the
+script.  Everything here runs on bash 3.2."""
 
 import os
 import re
@@ -36,6 +39,7 @@ SCRIPT = TESTVM / "realworld" / "linuxlite-bootstrap.sh"
 QEMU = TESTVM / "realworld" / "linuxlite-bootstrap-qemu.sh"
 BS1 = TESTVM / "realworld" / "backshot1"
 BASH = shutil.which("bash")
+DOC = TESTVM.parent / "docs" / "design" / "linuxlite.md"
 TEXT = SCRIPT.read_text()
 QTEXT = QEMU.read_text()
 UUID = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0"
@@ -85,7 +89,7 @@ def pinned(name):
 
 CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in
                     ("ESP_START_MIB", "ESP_MIB", "GPT_TAIL", "REQUIRED_GIB", "ROOT_NAME", "GUID_ESP", "GUID_LINUX"))
-FUNCTIONS = ["die", "check_passphrase", "swap_bytes", "layout_sfdisk", "fstab_module_disk", "disk_ssd", "fstab_line",
+FUNCTIONS = ["die", "check_passphrase", "secure_boot_on", "swap_bytes", "layout_sfdisk", "fstab_module_disk", "disk_ssd", "fstab_line",
              "crypttab_line", "fstab_text", "crypttab_text", "openswap_text", "xorg_keyboard_text",
              "default_keyboard_text", "vconsole_rewrite", "grub_cmdline", "grub_default_params",
              "grub_default_rewrite", "locale_gen_rewrite", "locale_conf_text", "hosts_text", "lightdm_autologin_off",
@@ -1159,6 +1163,192 @@ class RehearsalChecks(unittest.TestCase):
         show = QTEXT[QTEXT.index('checkv "the user tester'):QTEXT.index("pwf() {")]
         self.assertIn('echo "$u: $k (from $f)"', show)
         self.assertNotRegex(show, r'echo[^;]*\$p\b')
+
+
+def exe(path, text):
+    Path(path).write_text(text)
+    os.chmod(path, 0o755)
+
+
+def conf(name):
+    """A testbed conf's plain assignments (backshot1/NAME.conf)."""
+    out = {}
+    for line in (BS1 / f"{name}.conf").read_text().splitlines():
+        m = re.match(r"^([A-Z_][A-Z0-9_]*)=(\S*)$", line)
+        if m:
+            out[m.group(1)] = m.group(2)
+    return out
+
+
+class Testbeds(Base):
+    """The script on each BackShot1 testbed: what `backshot1 bootstrap`
+    gives it (the conf's INTERNAL_SERIAL and SOURCE_HOST, the ISO and the
+    keys on the drive, whatever the drive is), and g3's SATA disk."""
+
+    TESTBEDS = ("a100", "x13", "g3")
+
+    def test_each_conf_is_a_command_line(self):
+        d = "/mnt/bs1-backup/backshot1"
+        for t in self.TESTBEDS:
+            c = conf(t)
+            self.assertEqual(c["SOURCE_HOST"], t)
+            self.assertTrue(c["BACKUP_LABEL"].startswith("bs1-"), t)
+            r = subprocess.run([BASH, str(SCRIPT), c["INTERNAL_SERIAL"], f"{d}/bootstrap/bs-linuxlite/linux-lite-8.2-64bit.iso",
+                                f"{d}/keys", c["SOURCE_HOST"]], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("run it as root", r.stderr, t)
+
+    def test_no_testbed_in_the_script(self):
+        # The drive and the machine come from the arguments alone.
+        code = "\n".join(line for line in TEXT.splitlines() if not line.lstrip().startswith("#"))
+        for t in self.TESTBEDS:
+            c = conf(t)
+            for k in ("INTERNAL_SERIAL", "BACKUP_LABEL", "ONBOARD_MACS"):
+                self.assertNotIn(c[k], code, (t, k))
+        for word in ("mybig512", "bs1-backup", "S7XMNF0Y787118", "TTSMA259LX00914", "214532A60C34"):
+            self.assertNotIn(word, code)
+
+    def test_g3_disk(self):
+        # g3: a 477 GB SATA SSD (512-byte sectors) and 16 GB of RAM, of
+        # which MemTotal shows less: over 8 GiB, so 8 GiB x 1.1, as the A100.
+        for ram in (15_700_000_000, 16 * GIB):
+            got = self.layout_of(512, 1000215216, ram)
+            self.assertEqual(len(got), 4)
+            self.assertTrue(got[3].endswith(f"size={9448928051 // 512 + 1}, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4"))
+            start3 = int(got[3].split("start=")[1].split(",")[0])
+            self.assertEqual(start3 + 9448928051 // 512 + 1, 1000215216 - 66)
+
+    def layout_of(self, ss, total, ram):
+        got = self.out(f"layout_sfdisk {ss} {total} {ram}").splitlines()
+        self.assertEqual(got, layout_py(ss, total, ram))
+        return got
+
+    def test_sata_partition_names(self):
+        part = function("part")
+        for disk, want in (("/dev/sda", "/dev/sda1 /dev/sda2 /dev/sda3"), ("/dev/sdb", "/dev/sdb1 /dev/sdb2 /dev/sdb3"),
+                           ("/dev/nvme0n1", "/dev/nvme0n1p1 /dev/nvme0n1p2 /dev/nvme0n1p3")):
+            r = subprocess.run([BASH, "-c", f"DISK={disk}\n{part}echo $(part 1) $(part 2) $(part 3)"],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.stdout.strip(), want)
+        # The fstab module's disk for a SATA root partition, and its SSD test.
+        self.assertEqual(self.out("fstab_module_disk /dev/sda2"), "sda\n")
+        with tempfile.TemporaryDirectory() as t:
+            Path(t, "sda", "queue").mkdir(parents=True)
+            Path(t, "sda", "queue", "rotational").write_text("0\n")
+            self.assertEqual(self.out(f"disk_ssd {t} sda"), "yes\n")
+
+
+class SecureBoot(Base):
+    def state(self, data):
+        with tempfile.TemporaryDirectory() as t:
+            v = Path(t, "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c")
+            if data is not None:
+                v.write_bytes(data)
+            return self.out(f"if secure_boot_on '{v}'; then echo on; else echo off; fi").strip()
+
+    def test_variable(self):
+        # efivarfs: four bytes of attributes (NV|BS|RT = 7), then the value.
+        self.assertEqual(self.state(b"\x06\x00\x00\x00\x01"), "on")
+        self.assertEqual(self.state(b"\x06\x00\x00\x00\x00"), "off")
+        self.assertEqual(self.state(None), "off")
+
+    def test_refused_before_anything_is_touched(self):
+        self.assertIn("SB_VAR=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c\n", TEXT)
+        sb = TEXT.index('! secure_boot_on "$SB_VAR" || die "Secure Boot is on')
+        mounted = TEXT.index("findmnt -rn -t efivarfs /sys/firmware/efi/efivars >/dev/null || die")
+        self.assertLess(mounted, sb)
+        for later in ('step "checking $(basename "$ISO")"', "on_disk() {", 'mount -t tmpfs -o size=2G', 'step "erasing $DISK'):
+            self.assertLess(sb, TEXT.index(later), later)
+
+
+class DiskGuards(unittest.TestCase):
+    """The disk's refusals: not USB, not the disk holding the ISO, the keys
+    (the drive: on the testbeds a partition of the stick) or the stick, and
+    nothing on it mounted; each fails closed."""
+
+    def test_checks_fail_closed(self):
+        self.assertIn('tran=$(lsblk -dno TRAN "$DISK") || die', TEXT)
+        self.assertNotIn("[[ $(lsblk -dno TRAN", TEXT)
+        self.assertIn('mps=$(lsblk -nro MOUNTPOINTS "$DISK") || die', TEXT)
+        self.assertIn('src=$(findmnt -nro SOURCE --target "$p") || die', TEXT)
+        self.assertIn('on_disk "$src" "$p"', TEXT)
+        self.assertIn('on_disk "$src" "the stick"', TEXT)
+        self.assertIn("is a USB disk", TEXT)
+        self.assertNotIn("holder()", TEXT)
+        # All before the erase.
+        erase = TEXT.index('step "erasing $DISK')
+        for c in ('mps=$(lsblk -nro MOUNTPOINTS "$DISK")', 'on_disk "$src" "the stick"'):
+            self.assertLess(TEXT.index(c), erase)
+
+    def test_on_disk(self):
+        # A fake lsblk/losetup/findmnt: g3's stick sdb, its partition 4 (the
+        # drive bs1-g3) on it; /dev/md0 on sda and sdb; /dev/loop0 backed by
+        # a file on /dev/sda2.
+        with tempfile.TemporaryDirectory() as t:
+            b = Path(t, "bin")
+            b.mkdir()
+            exe(b / "lsblk", "#!/bin/sh\nfor a; do d=$a; done\ncase $d in\n"
+                "/dev/sdb4) printf '/dev/sdb4 part\\n/dev/sdb disk\\n' ;;\n"
+                "/dev/md0) printf '/dev/md0 raid1\\n/dev/sda1 part\\n/dev/sda disk\\n/dev/sdb2 part\\n/dev/sdb disk\\n' ;;\n"
+                "/dev/loop0) printf '/dev/loop0 loop\\n' ;;\n"
+                "/dev/sda2) printf '/dev/sda2 part\\n/dev/sda disk\\n' ;;\n"
+                "/dev/odd) printf '/dev/odd mpath\\n' ;;\n"
+                "/dev/broken) exit 1 ;;\nesac\n")
+            exe(b / "losetup", "#!/bin/sh\necho '/srv/x.img  '\n")
+            exe(b / "findmnt", "#!/bin/sh\necho '/dev/sda2[/srv]'\n")
+            fn = function("on_disk", TEXT)
+            self.assertIn("[[ -b $s ]] || return 0", fn)
+            fn = fn.replace("[[ -b $s ]]", "[[ $s == /dev/* ]]")
+            for src, disk, want in (("/dev/sdb4", "/dev/sda", 0), ("/dev/sdb4", "/dev/sdb", 1),
+                                    ("/dev/sdb4[/@]", "/dev/sdb", 1), ("/dev/md0", "/dev/sda", 1),
+                                    ("/dev/md0", "/dev/nvme0n1", 0), ("/dev/loop0", "/dev/sda", 1),
+                                    ("/dev/loop0", "/dev/sdb", 0), ("tmpfs", "/dev/sda", 0),
+                                    ("/dev/odd", "/dev/sda", 1), ("/dev/broken", "/dev/sda", 1), ("", "/dev/sda", 1)):
+                r = subprocess.run([BASH, "-c", "set -euo pipefail\ndie() { echo \"die: $*\"; exit 1; }\n"
+                                    f"DISK={disk}\n{fn}on_disk '{src}' it; echo fine"],
+                                   capture_output=True, text=True, timeout=30,
+                                   env={"PATH": f"{b}:/usr/bin:/bin", "LC_ALL": "C"})
+                self.assertEqual(r.returncode, want, (src, disk, r.stdout, r.stderr))
+                self.assertEqual("fine" in r.stdout, want == 0, (src, disk, r.stdout))
+
+
+class RealRunDoc(unittest.TestCase):
+    """docs/design/linuxlite.md's g3 command line against g3.conf, the script
+    and `backshot1 bootstrap`'s placeholders."""
+
+    def command(self):
+        doc = DOC.read_text()
+        m = re.search(r"^bs bootstrap bs-linuxlite linuxlite-bootstrap\.sh (.*?)(?: 2>&1 \| tee \S+)?$",
+                      doc.replace("\\\n", " "), re.M)
+        self.assertIsNotNone(m, "no `bs bootstrap bs-linuxlite` line in linuxlite.md")
+        return shlex.split(re.sub(r"\s+", " ", m.group(1)))
+
+    def test_g3_command(self):
+        a = self.command()
+        g3 = conf("g3")
+        self.assertEqual(a[a.index("--erase-serial") + 1], g3["INTERNAL_SERIAL"])
+        last = [line for line in TEXT.splitlines() if line.startswith("echo BKO-")][-1].split()[1]
+        self.assertEqual(a[a.index("--ok") + 1], last)
+        self.assertEqual(TEXT.rstrip().splitlines()[-2:], [f"echo {last}", "trap - EXIT"])
+        inputs = [a[i + 1] for i, x in enumerate(a) if x == "--input"]
+        self.assertEqual([i.rsplit("/", 1)[1] for i in inputs],
+                         ["linux-lite-8.2-64bit.iso", "linux-lite-8.2-64bit.iso.sha256"])
+        for i in inputs:
+            host = i.split(":", 1)[0]
+            self.assertIn(host, ("cage", "czerny"))
+        # The script's four arguments, in its order.
+        self.assertEqual(a[a.index("--") + 1:], ["{SERIAL}", "{INPUT:linux-lite-8.2-64bit.iso}", "{KEYS}", "{HOST}"])
+        self.assertIn("SERIAL=$1 ISO=$2 KEYS=$3 HOST=$4", TEXT)
+
+    def test_doc_names_g3s_drive_and_switch(self):
+        doc = DOC.read_text()
+        g3 = conf("g3")
+        self.assertIn(f"LABEL={g3['BACKUP_LABEL']}", doc)
+        self.assertEqual(g3["BACKUP_FSTYPE"], "ext4")
+        self.assertIn(f"mount -t {g3['BACKUP_FSTYPE']} LABEL={g3['BACKUP_LABEL']}", doc)
+        self.assertEqual(g3["STICK_SWITCH"], "yes")
+        self.assertIn(g3["STICK_SERIAL"], doc)
+        self.assertNotIn("## Real run (the A100)", doc)
 
 
 if __name__ == "__main__":

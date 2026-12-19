@@ -19,8 +19,12 @@
 # linuxlite-bootstrap.sh).  Everything is written in WORK_DIR: the stick's
 # copy (with a fresh key added by stick/add-ssh-key.sh), a 40 GiB NVMe disk
 # (serial BKOLLTEST), a fake mybig512 (USB, GPT, one 12 GiB XFS partition
-# labelled mybig512, as the A100's), OVMF's variables, keys, console
-# logs, screendumps.  The drive is staged over SSH as mybig512 is: the ISO
+# labelled mybig512, as the A100's was), OVMF's variables, keys, console
+# logs, screendumps.  The testbeds' drive is now their stick's own ext4
+# partition 4 (bs1-a100, bs1-x13, bs1-g3); for the install that only moves
+# ISO and KEYS_DIR, which the script is given, and Linux Lite's boots never
+# read the drive (family A), so the fake mybig512 stays, as in the other
+# bootstraps' rehearsals.  The drive is staged over SSH as mybig512 is: the ISO
 # and the script in backshot1/linuxlite/, the keys in backshot1/keys/ with a
 # fresh disk-passphrase (24 lower-case letters and digits, which QEMU's
 # sendkey names as themselves and GRUB's serial terminal takes as typed; no

@@ -15,6 +15,11 @@
 //!     right now as the dump found it (the source's own disk: its only
 //!     copy), a plan problem, `only_copy`, unless `--accept-empty` names it
 //!     (`only_copy_problems`, audit r2stacks-3);
+//!   - an exported ZFS pool under an imported pool's name but with another
+//!     GUID (nothing restores it, commands.rs's WARNING note): where a
+//!     target this run wipes holds its label right now, a plan problem,
+//!     `zfs_stale_pool`, unless `--accept-empty` names its device
+//!     (`stale_pool_problems`, audit list A entry 6);
 //!   - on an own-tree system, a whole other disk none of the tree is on: a
 //!     plan problem, as `SteamOS`'s (the user's call of 2026-12-03,
 //!     docs/design/steamos.md), with `--leave-out-disk` to leave it
@@ -216,6 +221,93 @@ pub(crate) fn only_copy_problems(
             .with("target", t.b.name.as_str())
             .with("type", ty.as_str())
             .with("mount", mount.as_str()),
+        );
+    }
+    out
+}
+
+/// A device of an exported ZFS pool that has an imported pool's name but
+/// another GUID (commands.rs, the WARNING note "isn't the imported ...";
+/// `Built::zfs_stale`): DEV (a source name), the pool's name POOL, its
+/// GUID and the imported pool's `LIVE_GUID`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StalePool {
+    pub dev: String,
+    pub pool: String,
+    pub guid: String,
+    pub live_guid: String,
+}
+
+/// A plan problem, `zfs_stale_pool`, for each device of such a pool
+/// (BUILT's `zfs_stale`) whose target this run's partition stage wipes
+/// while it holds that pool's label right now (a `zfs_member` of the
+/// stale GUID): the source's own disk restored in place with --erase.
+/// No backup has that pool (the dump didn't read it: it wasn't imported),
+/// and the partition stage zeroes its labels, so the restore would erase
+/// it and report success (audit list A entry 6, FIXES Batch 3 concern 2).
+/// Not where the target is blank or holds something else (the WARNING
+/// note alone, as before), nor where this session's partition stage wrote
+/// the target, nor on a run whose partition stage doesn't run (nothing
+/// else touches the device: nothing is made on it).  `--accept-empty DEV`
+/// lets it be erased; the note still says so.
+pub(crate) fn stale_pool_problems(
+    layout: &Layout,
+    opts: &Options,
+    sys: &Sys,
+    system: &System,
+    mapping: &Mapping,
+    built: &Built,
+) -> Vec<Problem> {
+    let mut out = Vec::new();
+    if built.zfs_stale.is_empty()
+        || !super::target::partition_runs(layout, opts, system, sys, mapping)
+    {
+        return out;
+    }
+    for z in &built.zfs_stale {
+        if opts.accept_empty.contains(&z.dev) || z.guid.is_empty() {
+            continue;
+        }
+        let Some(d) = layout
+            .disks
+            .iter()
+            .find(|d| d.name == z.dev || d.parts.iter().any(|p| p.name == z.dev))
+        else {
+            continue;
+        };
+        let Some(t) = mapping.target_of(&d.name).and_then(|n| system.disk(n)) else {
+            continue;
+        };
+        if super::target::load_wrote(layout, d, t, sys) {
+            continue;
+        }
+        let Some(at) = std::iter::once(&t.b)
+            .chain(t.parts.iter())
+            .find(|b| {
+                sys.open_dev(&b.dev_path()).is_some_and(|f| {
+                    crate::probe::probe_all(&f).iter().any(|x| {
+                        x.kind == "zfs_member" && x.uuid.as_deref() == Some(z.guid.as_str())
+                    })
+                })
+            })
+            .map(BlockDev::dev_path)
+        else {
+            continue;
+        };
+        let (dev, pool, guid, live) = (&z.dev, &z.pool, &z.guid, &z.live_guid);
+        out.push(
+            Problem::new(
+                ProblemCode::ZfsStalePool,
+                format!(
+                    "{dev}: the exported ZFS pool {pool} (GUID {guid}) is on {at} right now, and it is not the imported {pool} (GUID {live}) that the backup has: it wasn't imported when the dump was made, so no backup has it, and the restore would erase it (the partition stage wipes {}); if it holds data, import it under another name (`zpool import {guid} NEWNAME`) and dump and back up again, or restore onto another disk; if it is an old install's leftover, clear its labels (`zpool labelclear`) or give --accept-empty {dev} to restore with it erased",
+                    t.path()
+                ),
+            )
+            .with("dev", dev.as_str())
+            .with("target", t.b.name.as_str())
+            .with("pool", pool.as_str())
+            .with("guid", guid.as_str())
+            .with("live_guid", live.as_str()),
         );
     }
     out

@@ -816,7 +816,9 @@ impl Builder<'_> {
 
     /// A problem for each --accept-empty that answers nothing: neither an LV
     /// of `unread` nor one of the devices with nothing recognised on them
-    /// (load/unrecognised.rs: their names NAMED and source names DEVS).
+    /// (load/unrecognised.rs: their names NAMED and source names DEVS), an
+    /// unbacked filesystem's (`only_copy`'s) or a stale same-named ZFS
+    /// pool's device (`zfs_stale_pool`'s, load/unbacked.rs).
     pub(crate) fn accept_empty_unknown(&mut self, named: &[&str], devs: &[&str]) {
         let found = self.unread();
         for full in &self.opts.accept_empty {
@@ -824,6 +826,7 @@ impl Builder<'_> {
                 || named.contains(&full.as_str())
                 || devs.contains(&full.as_str())
                 || self.accepts_unbacked(full)
+                || self.zfs_stale.iter().any(|z| z.dev == *full)
             {
                 continue;
             }

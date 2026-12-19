@@ -572,11 +572,74 @@ pub fn zfs_section(
             Err(e) => Obj::new().set("error", e).build(),
         }
     });
+    let tools = zfs_tools_json(sys, zfs_mounted);
+    stale_pool_warnings(sys, &label_pools, &tools);
     Obj::new()
         .set("pools_from_labels", label_pools)
         .set("zpool_cache", cache)
-        .set("tools", zfs_tools_json(sys, zfs_mounted))
+        .set("tools", tools)
         .build()
+}
+
+/// A warning for each pool of the labels (LABEL_POOLS) that has an
+/// imported pool's name (TOOLS' `imported_pools`) but another GUID: an
+/// exported pool, an earlier install's rpool or a real one, that nothing
+/// reads, so the backup doesn't have it, and load makes nothing on it
+/// (load/commands.rs's WARNING note) and refuses to wipe it in place
+/// (load/unbacked.rs `stale_pool_problems`; audit list A entry 6).  Said
+/// now, while saving it is cheapest.
+fn stale_pool_warnings(sys: &Sys, label_pools: &[Value], tools: &Value) {
+    let text = |v: Option<&Value>| {
+        v.and_then(|g| {
+            g.as_str()
+                .map(str::to_string)
+                .or_else(|| g.as_u64().map(|n| n.to_string()))
+        })
+        .filter(|t| !t.is_empty() && t != "-")
+    };
+    let imported: Vec<(String, Option<String>)> = tools
+        .get("imported_pools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let n = p.get("name").and_then(Value::as_str)?.to_string();
+            Some((n, text(p.at(&["properties", "guid"]))))
+        })
+        .collect();
+    for l in label_pools {
+        let (Some(name), Some(guid)) = (
+            l.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()),
+            text(l.get("pool_guid")),
+        ) else {
+            continue;
+        };
+        if imported.iter().any(|(_, g)| g.as_deref() == Some(guid.as_str())) {
+            continue;
+        }
+        let Some(live) = imported
+            .iter()
+            .find(|(n, _)| n == name)
+            .and_then(|(_, g)| g.clone())
+        else {
+            continue;
+        };
+        let on: Vec<&str> = l
+            .get("member_devices")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let on = if on.is_empty() {
+            "a disk".to_string()
+        } else {
+            on.join(", ")
+        };
+        sys.warn(format!(
+            "ZFS: an exported ZFS pool {name} (GUID {guid}, on {on}) has the imported {name}'s name but isn't it (GUID {live}): it isn't imported, so nothing reads it and it isn't in the backup; load makes nothing on it, and refuses to restore in place onto a disk that holds it unless --accept-empty names its device; if it holds data, import it under another name (`zpool import {guid} NEWNAME`) and dump and back up again; if it is an old install's leftover, clear its labels (`zpool labelclear`)"
+        ));
+    }
 }
 
 #[cfg(test)]

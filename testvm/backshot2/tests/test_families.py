@@ -86,6 +86,12 @@ PLANNED_GUESTS = {
 
 # The non-Linux corpus guests with a family: it, and its traits.
 BUILT_GUESTS = {"sculpt2610": ("sculpt", [])}
+# Since 2026-12-17 (A4-A6) every other one too, each by its os.family (PLANNED_GUESTS' pieces).
+FAMILY_OF = {"freebsd": "freebsd", "ghostbsd": "freebsd", "hardenedbsd": "freebsd", "alpinebsd": "netbsd",
+             "netbsd": "netbsd", "openbsd": "openbsd", "dragonfly": "dragonfly", "omnios": "illumos", "oi": "illumos",
+             "haiku": "haiku", "redox": "redox"}
+for _g in sorted(set(PLANNED_GUESTS) | {g for g in K.guests() if F.os_key(K.dump(g)) not in ("linux", "genode")}):
+    BUILT_GUESTS[_g] = (next(v for k, v in FAMILY_OF.items() if _g.startswith(k)), [])
 
 
 class Fake:
@@ -128,13 +134,16 @@ class TestRegistry(unittest.TestCase):
         self.assertGreaterEqual(len(got), 40)
 
     def test_planned_for_the_rest(self):
-        got = {g: F.skipped(g, K.dump(g)) for g in K.guests() if F.os_key(K.dump(g)) != "linux" and g not in BUILT_GUESTS}
-        self.assertEqual({g: v for g, v in got.items() if g in PLANNED_GUESTS}, {g: v for g, v in PLANNED_GUESTS.items() if g in got})
-        self.assertGreaterEqual(len(got), 15)
-        self.assertTrue(set(got.values()) <= set(F.PLANNED.values()), got)
-        self.assertEqual(set(F.PLANNED.values()), {"A4", "A5", "A6"})
+        # Nothing is planned since A4-A6's families (2026-12-17): each guest's family is the
+        # piece PLANNED_GUESTS named, and a dump of an OS with none would be "unplanned".
+        self.assertEqual(F.PLANNED, {})
+        for g, piece in PLANNED_GUESTS.items():
+            if g in K.guests():
+                self.assertEqual(F.family_of(g, K.dump(g)).piece, piece, g)
         for g in K.linux_guests() + sorted(BUILT_GUESTS):
             self.assertIsNone(F.skipped(g, K.dump(g)))
+        x = dict(K.dump("haiku6"), os={"family": "plan9"})
+        self.assertEqual(F.skipped("plan9", x), "unplanned")
 
     def test_refuses_two_modules_of_a_name(self):
         with self.assertRaisesRegex(F.RegistryError, "two modules named 'x'"):

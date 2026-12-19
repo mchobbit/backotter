@@ -28,8 +28,27 @@
 #   rebuild-one.sh --input-files DIR
 #       the names of the files in DIR (a guest's vms/ folder) the build would
 #       take as its inputs when GUEST has no rebuild-inputs folder.
+#
+# Inputs from vm-store (docs/design/iso-store.md 3.3): a build (and
+# `rebuild-one.sh --ensure GUEST`, which stops there and says what it got)
+# runs testvm/inputs-ensure, as m, for each folder it reads, before staging:
+# /bkoscratch/rebuild-inputs/NAME becomes a link to the entry in.NAME's live
+# copy here (fetched from Chopin when this host lacks it), held while this
+# script's pid runs and released when it exits.  A real folder there is
+# unpublished inputs and is used as it is, as before.  Its own folder: GUEST's
+# entry, else the one it shares; when neither exists (inputs-ensure's "no such
+# entry") its vms/ folder, as before; an entry that exists but can't be had
+# here stops the build.  The VIDs go into build.log and rebuild-build.json.
+# proxmox9, proxmox9-mirror and qubes43 write their prepared ISO into
+# --iso-dir, which a store link (0555) refuses: they get
+# /bkoscratch/rebuild-derived/NAME, a real folder of reflink copies of the
+# entry's files (refreshed when a size or mtime differs) where the prepared
+# ISO stays.  For tests: BKO_INPUTS_ENSURE (inputs-ensure), BKO_REBUILD_ONE_IN
+# (the inputs folder), BKO_REBUILD_DERIVED (the derived folder),
+# BKO_REBUILD_DERIVED_COPY=full (copies where reflink can't).
 set -u
-IN=/bkoscratch/rebuild-inputs
+IN=${BKO_REBUILD_ONE_IN:-/bkoscratch/rebuild-inputs}
+DER=${BKO_REBUILD_DERIVED:-/bkoscratch/rebuild-derived}
 # What of a SRC folder is an input: not the guest's own outputs and records.
 input_file() {
     case $1 in
@@ -62,6 +81,7 @@ shares() {
 MODE=build
 case ${1:-} in
 --inputs) MODE=inputs; shift; [ $# = 1 ] || { echo "usage: rebuild-one.sh --inputs GUEST" >&2; exit 2; } ;;
+--ensure) MODE=ensure; shift; [ $# = 1 ] || { echo "usage: rebuild-one.sh --ensure GUEST" >&2; exit 2; } ;;
 --input-files)
     [ $# = 2 ] && [ -d "$2" ] || { echo "usage: rebuild-one.sh --input-files DIR (a folder)" >&2; exit 2; }
     for f in "$2"/*; do
@@ -76,24 +96,64 @@ G=$1 SLOT=${4:-1}
 R=${REBUILD_DIR:-/bkoscratch/rebuild} HOME_M=/home/m
 T=$R/testvm W=$R/vms/$G
 # The copy in R, never the checkout's (whose vms/ is the guests' own).
-[ $MODE = inputs ] || [ "$(readlink -f "$0")" = "$(readlink -f $T/rebuild-one.sh)" ] ||
+[ $MODE != build ] || [ "$(readlink -f "$0")" = "$(readlink -f $T/rebuild-one.sh)" ] ||
     { echo "run $T/rebuild-one.sh, or set REBUILD_DIR to this copy's" >&2; exit 2; }
 # TMPDIR=/mnt/bko-ram only for the builders run as m: the root ones chroot
 # into the guest, where that path doesn't exist.
 RAMTMP=/mnt/bko-ram; unset TMPDIR
 export COMPARE_SLOT=$SLOT SUDO_USER=m
-# Inputs: a host without the ISOs gets copies in /bkoscratch/rebuild-inputs
-# (testvm/rebuild-on inputs GUEST --host H copies Chopin's there).
-# Its own folder, else the one it shares (shares()), else its vms/ folder.
+# The image's name: make-freebsd.sh calls it freebsd$major.qcow2 whatever the
+# guest, make-ghostbsd.sh ghostbsd$major.qcow2, make-hardenedbsd.sh
+# hardenedbsd$major.qcow2.
+IMG=$G; case $G in freebsd15-ufs|freebsd15-geli|freebsd15-geli-bios|freebsd15-geli-ufs) IMG=freebsd15 ;; ghostbsd26-zfs) IMG=ghostbsd26 ;; hardenedbsd15-zfs) IMG=hardenedbsd15 ;; esac
+# Built already (only booted again below): no inputs needed.
+BUILT=""; [ $MODE = build ] && [ -e $W/$IMG.qcow2 ] && [ "$(cat $W/build.exit 2>/dev/null)" = 0 ] && BUILT=1
+# Inputs (the header): inputs-ensure for each folder read, as m, the holds tied to this pid.
+ENSURE=${BKO_INPUTS_ENSURE:-$(dirname "$(readlink -f "$0")")/inputs-ensure}
+TOK=rebuild-$G-$$ HELD="" USED=()
+ie() {
+    if [ "$(id -u)" = 0 ]; then runuser -u m -- env PATH="$PATH:/usr/sbin:/sbin" "$ENSURE" "$@"
+    else "$ENSURE" "$@"; fi
+}
+release_inputs() {
+    [ -z "$HELD" ] || ie --release $TOK >/dev/null ||
+        echo "== $G: inputs-ensure --release $TOK failed; its holds end with this pid" >&2
+}
+# ensure_in NAME: 0 linked here (or a real folder: unpublished inputs), 4 no such entry,
+# else it failed (inputs-ensure said why).  NAME=in.NAME@VID (or =real) goes into USED.
+ensure_in() {
+    local out rc
+    if [ ! -x "$ENSURE" ]; then     # an older copy of testvm/: the folders as they are
+        [ -d $IN/$1 ] && { USED+=("$1=as-found"); return 0; }
+        return 4
+    fi
+    HELD=1
+    out=$(ie --token $TOK --pid $$ "$1"); rc=$?
+    [ $rc = 0 ] && USED+=("$1=${out##*$'\t'}")
+    return $rc
+}
+# Its own folder, else the one it shares (shares()), else (no entry for either) its vms/ folder.
 SRC=$HOME_M/backotter-work/vms/$G S=$(shares $G)
-if [ -d $IN/$G ]; then SRC=$IN/$G
-elif [ -n "$S" ] && [ -d $IN/$S ]; then SRC=$IN/$S
+if [ $MODE = inputs ] || [ -n "$BUILT" ]; then
+    if [ -d $IN/$G ]; then SRC=$IN/$G
+    elif [ -n "$S" ] && [ -d $IN/$S ]; then SRC=$IN/$S
+    fi
+    [ $MODE = inputs ] && SRC=$IN/$G    # (a stand-in: own names it)
+else
+    if [ $MODE = build ]; then [ -d $T ] || { echo "no $T" >&2; exit 2; }; fi
+    trap release_inputs EXIT
+    for n in $G $S; do
+        ensure_in $n; rc=$?
+        case $rc in
+        0) SRC=$IN/$n; break ;;
+        4) ;;
+        *) echo "$G: in.$n is an entry, but this host can't have it (inputs-ensure exit $rc): not building from anything else" >&2
+           exit 2 ;;
+        esac
+    done
+    [ "$SRC" = $HOME_M/backotter-work/vms/$G ] && echo "== $G: no entry in.$G${S:+ or in.$S}: its inputs from $SRC"
 fi
-[ $MODE = inputs ] && SRC=$IN/$G    # (a stand-in: own names it)
-if [ $MODE = build ]; then
-    [ -d $T ] || { echo "no $T" >&2; exit 2; }
-    [ -d "$SRC" ] || { echo "no $SRC" >&2; exit 2; }
-fi
+if [ $MODE = build ]; then [ -d "$SRC" ] || { echo "no $SRC" >&2; exit 2; }; fi
 asm() { runuser -u m -- env TMPDIR="$RAMTMP" PATH="$PATH:/usr/sbin:/sbin" "$@"; }
 note=()
 
@@ -178,8 +238,8 @@ nixos2605)  cmd=(asm $T/make-bootstrap.sh nixos "$W") ;;
 # d, l, n), in /bkoscratch/rebuild-inputs/slackware15 (slackware64/ and
 # CHECKSUMS.md5 with its .asc), checked by make-bootstrap.sh against
 # Slackware's key; the 15.0 patches come later, by vm-update.
-slackware15) cmd=(asm env SLACKWARE_TREE=/bkoscratch/rebuild-inputs/slackware15 $T/make-bootstrap.sh slackware "$W") ;;
-slackware15-uefi) cmd=(asm env SLACKWARE_TREE=/bkoscratch/rebuild-inputs/slackware15 $T/make-bootstrap.sh slackware-uefi "$W") ;;
+slackware15) cmd=(asm env SLACKWARE_TREE=$IN/slackware15 $T/make-bootstrap.sh slackware "$W") ;;
+slackware15-uefi) cmd=(asm env SLACKWARE_TREE=$IN/slackware15 $T/make-bootstrap.sh slackware-uefi "$W") ;;
 # pclinuxos, pclinuxos-bios: PCLinuxOS's KDE ISO and the openssh-server RPM in
 # /bkoscratch/rebuild-inputs/pclinuxos (both SHA-256s pinned in make-bootstrap.sh,
 # with the Arch ISO it boots), by pclinuxos/install.sh; the ISO's packages only.
@@ -198,22 +258,24 @@ cachyos-zfs) cmd=(asm $T/make-cachyos-zfs.sh --iso-dir "$SRC" 260809 "$W") ;;
 pikaos4)    cmd=(asm $T/make-pikaos.sh --iso-dir "$SRC" pikaos4 "$W") ;;
 # pikaos4-luks: from pikaos4's ISO (Btrfs on LUKS2, BOOTX64 mode); a new
 # console-passphrase each build.
-pikaos4-luks) cmd=(asm $T/make-pikaos.sh --iso-dir /bkoscratch/rebuild-inputs/pikaos4 pikaos4-luks "$W") ;;
+pikaos4-luks) cmd=(asm $T/make-pikaos.sh --iso-dir $IN/pikaos4 pikaos4-luks "$W") ;;
 # proxmox9, proxmox9-mirror: Proxmox's automated installer, from the ISO, its
 # .asc, the release key and the assistant's .deb in /bkoscratch/rebuild-inputs/proxmox9
-# (all pinned in the builder; the prepared ISO is made there per first-boot.sh).
-proxmox9|proxmox9-mirror) cmd=(asm $T/make-proxmox.sh --iso-dir /bkoscratch/rebuild-inputs/proxmox9 $G "$W") ;;
+# (all pinned in the builder), read from their copies in /bkoscratch/rebuild-derived/proxmox9
+# (derive, below), where the prepared ISO is made per first-boot.sh and kept.
+proxmox9|proxmox9-mirror) cmd=(asm $T/make-proxmox.sh --iso-dir $DER/proxmox9 $G "$W") ;;
 # truenas25, truenas25-mirror: TrueNAS's installer (its JSON-RPC API) from the
 # 25.10.6 ISO, then the 25.10.7 and 25.10.8 .update files (truenas25-mirror: 25.10.8
 # only), each a new boot environment, in /bkoscratch/rebuild-inputs/truenas25
 # (SHA-256 pinned in the builder).
-truenas25|truenas25-mirror) cmd=(asm $T/make-truenas.sh --iso-dir /bkoscratch/rebuild-inputs/truenas25 $G "$W") ;;
+truenas25|truenas25-mirror) cmd=(asm $T/make-truenas.sh --iso-dir $IN/truenas25 $G "$W") ;;
 # qubes43: Qubes OS's installer from the R4.3.2 ISO in /bkoscratch/rebuild-inputs/qubes43,
 # with its .DIGESTS(.asc) and the release and master keys (all pinned in the builder;
-# the prepared ISO is made there per qubes/install-grub.cfg), driven by a kickstart and
+# read from their copies in /bkoscratch/rebuild-derived/qubes43 (derive, below), where the
+# prepared ISO is made per qubes/install-grub.cfg and kept), driven by a kickstart and
 # keys; the ISO's templates only (no updates: dom0 has no network). Needs nested SVM
 # and ~11 GiB of memory; its boot check is the builder's own check boot (below).
-qubes43)    cmd=(asm $T/make-qubes.sh --iso-dir /bkoscratch/rebuild-inputs/qubes43 $G "$W") ;;
+qubes43)    cmd=(asm $T/make-qubes.sh --iso-dir $DER/qubes43 $G "$W") ;;
 # vanilla3: from Vanilla OS's live ISO in /bkoscratch/rebuild-inputs/vanilla3 (or
 # the guest's own dir), its SHA-256 pinned in the builder; the system image
 # ghcr.io/vanilla-os/gnome:latest as it is at the rebuild (pulled by albius;
@@ -230,7 +292,7 @@ steamos3)   cmd=(asm $T/make-steamos.sh steamos3 $IN/steamos3/steamdeck-oobe-rep
 # SHA-256 pinned in the builder; upstream keeps 4 dailies). ~20 GB in W.
 # kdelinux-luks: 202611270255 only, on LUKS2, a new LUKS passphrase,
 # console-passphrase, each build (typed at systemd's prompt by console-boot.py).
-kdelinux|kdelinux-luks) cmd=(asm $T/make-kdelinux.sh --iso-dir /bkoscratch/rebuild-inputs/kdelinux $G "$W") ;;
+kdelinux|kdelinux-luks) cmd=(asm $T/make-kdelinux.sh --iso-dir $IN/kdelinux $G "$W") ;;
 # anduinos2: from AnduinOS's live ISO in /bkoscratch/rebuild-inputs/anduinos2 (or
 # the guest's own dir), its SHA-256 pinned in the builder; the ISO's packages only.
 anduinos2)  cmd=(asm $T/make-anduinos.sh "$SRC/AnduinOS-2.0.5-amd64.iso" "$W" anduinos2) ;;
@@ -310,13 +372,28 @@ deepin25) cmd=(asm $T/make-deepin.sh deepin25 "$SRC/deepin-desktop-community-25.
 # with the 4.3 GB ISO) and the 32 GiB disk (~6 GiB written) in W: reserve 8 10
 # (make-ultramarine.sh; docs/design/ultramarine.md "The farm guest").
 ultramarine45) cmd=(asm $T/make-ultramarine.sh ultramarine45 "$SRC/ultramarine-45-live-anaconda-x86_64.iso" $IN/kubuntu2604-rescue/rescue-test.img "$W") ;;
+# debian14: BackShot1's debian14-bootstrap.sh (Debian 14 forky: ESP, ext4
+# /boot, LUKS2 XFS /, LUKS2 btrfs /home, LUKS2 ZFS data pool tank, swap; shim
+# and GRUB) through realworld/debian14-bootstrap-qemu.sh's DEBIAN14_GUEST
+# mode, from the weekly debian-testing-amd64-netinst.iso of 2026-12-14 in
+# /bkoscratch/rebuild-inputs/debian14 (its sha256 pinned in the bootstrap;
+# DEBIAN14_ISO_SHA256 takes a later weekly build, checked against Debian's
+# signed SHA256SUMS), on a rescue image from "make-img.sh --test" in
+# /bkoscratch/rebuild-inputs/debian14-rescue (sha256 0c7c028e..., the one the
+# first build used; both first kept on cinqcent in /bkoscratch/debian14-wt/
+# inputs); the rest of forky from deb.debian.org on the day, so a rebuild
+# needs the network and its packages move with testing; zfs-dkms builds the
+# module in the chroot; a new LUKS passphrase, console-passphrase, each
+# build.  Reserve 10 16 (make-debian14.sh; docs/design/debian14.md "The farm
+# guest").
+debian14) cmd=(asm $T/make-debian14.sh debian14 "$SRC/debian-testing-amd64-netinst.iso" $IN/debian14-rescue/rescue-test.img "$W") ;;
 # guix15, guix15-bios, guix15-luks, guix15-lvm, guix15-zfs: from Guix's
 # 1.5.0 installation ISO in /bkoscratch/rebuild-inputs/guix15 (its SHA-256
 # pinned in the builder, its .sig checked on download), with 1.5.0's
 # substitutes at the rebuild (guix15-luks, guix15-lvm: a new LUKS
 # passphrase, console-passphrase, each build; guix15-zfs: zfs built in the
 # install, never substituted, and its pool made on the first boot).
-guix15|guix15-bios|guix15-luks|guix15-lvm|guix15-zfs) cmd=(asm $T/make-guix.sh --iso-dir /bkoscratch/rebuild-inputs/guix15 $G "$W") ;;
+guix15|guix15-bios|guix15-luks|guix15-lvm|guix15-zfs) cmd=(asm $T/make-guix.sh --iso-dir $IN/guix15 $G "$W") ;;
 # uc24, uc24-fde: Ubuntu Core 24's stock signed image in
 # /bkoscratch/rebuild-inputs/ubuntu-core24 (its SHA-256 pinned in the builder,
 # SHA256SUMS beside it), every snap refreshed from the store at the rebuild.
@@ -324,8 +401,8 @@ guix15|guix15-bios|guix15-luks|guix15-lvm|guix15-zfs) cmd=(asm $T/make-guix.sh -
 # in rebuild-inputs. Its boot check below boots on copies of W's uefi-vars.fd
 # and tpm/ (vm-run-options' --guest-vars and --guest-tpm, under --ram), as
 # every test boot of it does: the same machine, so it unlocks unattended.
-uc24)       cmd=(asm $T/make-ubuntu-core.sh uc24 /bkoscratch/rebuild-inputs/ubuntu-core24/ubuntu-core-24-amd64.img.xz "$W") ;;
-uc24-fde)   cmd=(asm $T/make-ubuntu-core.sh --recovery-key-file "$W.recovery" uc24-fde /bkoscratch/rebuild-inputs/ubuntu-core24/ubuntu-core-24-amd64.img.xz "$W") ;;
+uc24)       cmd=(asm $T/make-ubuntu-core.sh uc24 $IN/ubuntu-core24/ubuntu-core-24-amd64.img.xz "$W") ;;
+uc24-fde)   cmd=(asm $T/make-ubuntu-core.sh --recovery-key-file "$W.recovery" uc24-fde $IN/ubuntu-core24/ubuntu-core-24-amd64.img.xz "$W") ;;
 # tinyhat64: Tiny Hat 1.0.9's written x86_64 image in /bkoscratch/rebuild-inputs/tinyhat/1.0.9
 # (its SHA-256 pinned in the builder; that release's SHA256SUMS beside it, whose .asc was
 # checked with the signer's key from Arch Linux's keyring when it was fetched):
@@ -351,7 +428,7 @@ tinyhat32)  cmd=(asm $T/make-tinyhat.sh tinyhat32 $IN/tinyhat/1.0.9/tinyhat-i686
 gnomeos51)  cmd=(asm $T/make-gnomeos.sh gnomeos51 $IN/gnomeos51/gnome_os_51.1-x86_64.iso "$W") ;;
 gnomeos51-tpm) cmd=(asm $T/make-gnomeos.sh --recovery-key-file "$W.recovery" gnomeos51-tpm $IN/gnomeos51/gnome_os_51.1-x86_64.iso "$W") ;;
 endeavouros) cmd=(asm $T/make-arch.sh --live endeavouros "$SRC/EndeavourOS_Titan-Nova-2026.08.15.iso" 2026.10.01 "$W") ;;
-endeavouros-grub) cmd=(asm $T/make-arch.sh --live endeavouros-grub /bkoscratch/rebuild-inputs/endeavouros/EndeavourOS_Titan-Nova-2026.08.15.iso 2026.10.01 "$W") ;;
+endeavouros-grub) cmd=(asm $T/make-arch.sh --live endeavouros-grub $IN/endeavouros/EndeavourOS_Titan-Nova-2026.08.15.iso 2026.10.01 "$W") ;;
 manjaro)    cmd=(asm $T/make-arch.sh --live manjaro "$SRC/manjaro-xfce-26.1.1-minimal-260825-linux71.iso" 2026.10.01 "$W") ;;
 # garuda: from Garuda's dr460nized live ISO in /bkoscratch/rebuild-inputs/garuda,
 # its SHA-256 pinned in make-arch.sh; Garuda's, chaotic-aur's and Arch's packages
@@ -400,15 +477,11 @@ oi2610-bios) cmd=(asm $T/make-openindiana.sh --cloud oi2610-bios "$SRC/OI-hipste
 sculpt2610) cmd=(asm $T/make-sculpt.sh 26.10 "$W") ;;
 *) echo "no recipe for $G" >&2; exit 2 ;;
 esac
-# The image's name: make-freebsd.sh calls it freebsd$major.qcow2 whatever the
-# guest, make-ghostbsd.sh ghostbsd$major.qcow2, make-hardenedbsd.sh
-# hardenedbsd$major.qcow2.
-IMG=$G; case $G in freebsd15-ufs|freebsd15-geli|freebsd15-geli-bios|freebsd15-geli-ufs) IMG=freebsd15 ;; ghostbsd26-zfs) IMG=ghostbsd26 ;; hardenedbsd15-zfs) IMG=hardenedbsd15 ;; esac
 # Never two VMs on one port: compare.py's boot uses 2230 + COMPARE_SLOT.
 if [ $MODE = build ] && ss -ltnH "sport = :$((2230 + SLOT))" | grep -q .; then echo "port $((2230 + SLOT)) is taken" >&2; exit 2; fi
 # The ISO: the recipe's .iso argument, wherever options put it.
 ISO="" what=ISO
-case $G in mx25|mint22|pop24|zorin18|neon24|elementary8|elementary8-luks|anduinos2|solus49|mageia10|mageia10-luks|kubuntu2604|pearos2611|tuxedo|deepin25|ultramarine45)
+case $G in mx25|mint22|pop24|zorin18|neon24|elementary8|elementary8-luks|anduinos2|solus49|mageia10|mageia10-luks|kubuntu2604|pearos2611|tuxedo|deepin25|ultramarine45|debian14)
     for a in "${cmd[@]}"; do case $a in *.iso) ISO=$a ;; esac; done ;;
 proxmox9|proxmox9-mirror) ISO=$IN/proxmox9/proxmox-ve_9.2-1.iso ;;
 truenas25|truenas25-mirror) ISO=$IN/truenas25/TrueNAS-SCALE-25.10.6.iso ;;
@@ -419,17 +492,96 @@ tinyhat32) ISO=$IN/tinyhat/1.0.9/tinyhat-i686-1.0.9.img.gz what=image ;;
 steamos3) ISO=$IN/steamos3/steamdeck-oobe-repair-20260707.10-3.8.14.img.bz2 what=image ;;
 gnomeos51|gnomeos51-tpm) ISO=$IN/gnomeos51/gnome_os_51.1-x86_64.iso ;;
 esac
-if [ $MODE = inputs ]; then
-    # own: GUEST's folder, then the one it shares; uses: every other folder the
-    # recipe's words or the ISO name (a word with $IN/ in it, anywhere).
-    S=$(shares $G)
-    echo "own $G"; [ -n "$S" ] && echo "own $S"
+# The other folders the build reads: every one the recipe's words or the ISO name (a
+# word with $IN/ in it, anywhere), less its own.
+uses() {
     for a in "${cmd[@]}" "$ISO"; do
         while [[ $a == *"$IN/"* ]]; do
             a=${a#*"$IN/"}; n=${a%%/*}; n=${n%%[!A-Za-z0-9._-]*}
-            [ -n "$n" ] && [ "$n" != $G ] && [ "$n" != "$S" ] && echo "uses $n"
+            [ -n "$n" ] && [ "$n" != $G ] && [ "$n" != "$S" ] && echo "$n"
         done
     done | awk '!seen[$0]++'
+}
+if [ $MODE = inputs ]; then
+    # own: GUEST's folder, then the one it shares; uses: the others.
+    echo "own $G"; [ -n "$S" ] && echo "own $S"
+    uses | sed 's/^/uses /'
+    exit 0
+fi
+# derive NAME: DER/NAME, a real folder of IN/NAME's files (reflink copies; one made
+# again when its size or mtime differs from the input's, one the input lacks dropped),
+# beside the prepared ISOs its builder makes and keeps there (*-auto-part-*.iso*,
+# *-bko-*.iso*).  As m.
+derive() {
+    local py=(python3 -I - "$IN/$1" "$DER/$1")
+    [ "$(id -u)" = 0 ] && py=(runuser -u m -- env BKO_REBUILD_DERIVED_COPY="${BKO_REBUILD_DERIVED_COPY:-}" "${py[@]}")
+    "${py[@]}" <<'EOF'
+import fcntl, fnmatch, os, shutil, sys
+src, dst = sys.argv[1], sys.argv[2]
+FICLONE, KEEP = 0x40049409, ("*-auto-part-*.iso*", "*-bko-*.iso*")
+full = os.environ.get("BKO_REBUILD_DERIVED_COPY") == "full"
+want = {}
+for d, dns, fns in os.walk(src):
+    for n in fns:
+        p = os.path.join(d, n)
+        r = os.path.relpath(p, src)
+        if r != ".vm-store.json" and not any(fnmatch.fnmatch(n, k) for k in KEEP) and os.path.isfile(p):
+            want[r] = p
+if not want:
+    sys.exit(f"derive: {src} has no files")
+os.makedirs(dst, exist_ok=True)
+new = 0
+for r, p in sorted(want.items()):
+    q, st = os.path.join(dst, r), os.stat(p)
+    try:
+        qs = os.stat(q)
+        if (qs.st_size, qs.st_mtime_ns) == (st.st_size, st.st_mtime_ns):
+            continue
+    except FileNotFoundError:
+        pass
+    os.makedirs(os.path.dirname(q), exist_ok=True)
+    tmp = q + ".derive-tmp"
+    with open(p, "rb") as a, open(tmp, "wb") as b:
+        try:
+            fcntl.ioctl(b.fileno(), FICLONE, a.fileno())
+        except OSError as e:
+            if not full:
+                b.close()
+                os.unlink(tmp)
+                sys.exit(f"derive: {p} can't be reflinked into {dst} ({e.strerror}): put {dst} on that "
+                         f"file system (BKO_REBUILD_DERIVED), or BKO_REBUILD_DERIVED_COPY=full")
+            shutil.copyfileobj(a, b, 1 << 20)
+    os.chmod(tmp, st.st_mode & 0o7777 | 0o200)
+    os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+    os.replace(tmp, q)
+    new += 1
+gone = 0
+for d, dns, fns in os.walk(dst):
+    for f in fns:
+        r = os.path.relpath(os.path.join(d, f), dst)
+        if r not in want and not any(fnmatch.fnmatch(f, k) for k in KEEP):
+            os.unlink(os.path.join(d, f))
+            gone += 1
+print(f"== {dst}: {len(want)} input file(s) from {src}, {new} copied anew, {gone} dropped")
+EOF
+}
+if [ $MODE = ensure ] || [ -z "$BUILT" ]; then
+    for n in $(uses); do
+        ensure_in $n; rc=$?
+        case $rc in
+        0) ;;
+        4) echo "== $G: no entry in.$n and no folder $IN/$n here: the build may miss what it reads there" ;;
+        *) echo "$G: in.$n can't be had here (inputs-ensure exit $rc): not building" >&2; exit 2 ;;
+        esac
+    done
+    case $G in
+    proxmox9|proxmox9-mirror) derive proxmox9 || exit 2 ;;
+    qubes43) derive qubes43 || exit 2 ;;
+    esac
+    [ ${#USED[@]} = 0 ] || echo "== $G: inputs: ${USED[*]}"
+fi
+if [ $MODE = ensure ]; then
+    echo "SRC $SRC"
     exit 0
 fi
 [ -z "$ISO" ] || [ -f "$ISO" ] || { echo "no $what $ISO" >&2; exit 2; }
@@ -464,14 +616,15 @@ else
     for l in $W/*; do [ -L "$l" ] && [ ! -e "$l" ] && { echo "$l: target gone" >&2; exit 2; }; done
     echo "== $G: building: ${cmd[*]}"
     t0=$(date +%s)
-    (cd $W && "${cmd[@]}") >$W/build.log 2>&1
+    { [ ${#USED[@]} = 0 ] || echo "== rebuild-one.sh: inputs: ${USED[*]}"; } >$W/build.log
+    (cd $W && "${cmd[@]}") >>$W/build.log 2>&1
     rc=$?
     echo $rc >$W/build.exit; chown m:m $W/build.log $W/build.exit
     echo "== $G: builder exit $rc after $(( $(date +%s) - t0 )) s"
     tail -5 $W/build.log
     left=""; [ $rc = 0 ] || left=$(leftovers)
-    printf '{"guest": "%s", "build_exit": %d, "build_s": %d, "leftovers": "%s"}\n' \
-        $G $rc $(( $(date +%s) - t0 )) "$left" >$W/rebuild-build.json
+    printf '{"guest": "%s", "build_exit": %d, "build_s": %d, "leftovers": "%s", "inputs": "%s"}\n' \
+        $G $rc $(( $(date +%s) - t0 )) "$left" "${USED[*]-}" >$W/rebuild-build.json
     [ -n "$left" ] && echo "== $G: left behind: $left"
     [ $rc = 0 ] && [ -e $W/$IMG.qcow2 ] || { echo "== $G: build failed"; exit 1; }
 fi

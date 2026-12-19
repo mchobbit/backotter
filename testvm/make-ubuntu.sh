@@ -240,14 +240,17 @@ late=$here/ubuntu/storage-$storage-late.yaml
 passphrase=$(cat zfs-passphrase console-passphrase 2>/dev/null || true)
 sed -e "s|@HOSTNAME@|$guest_name|" -e "s|@PASSWORD_HASH@|$hash|g" \
     -e "s|@AUTHORIZED_KEY@|$(cat id_ed25519.pub)|g" -e "s|@SNAPSHOT@|$snapshot|g" \
-    -e "/^@STORAGE@\$/{r $here/ubuntu/storage-$storage.yaml" -e "d}" \
-    -e "/^@STORAGE_LATE@\$/{r $late" -e "d}" \
+    -e "/^@STORAGE@\$/{r $here/ubuntu/storage-$storage.yaml" -e d -e '}' \
+    -e "/^@STORAGE_LATE@\$/{r $late" -e d -e '}' \
     "$here/ubuntu/user-data" >"$work/cidata/user-data"
 # The storage files' own settings: sed's r inserts text after its edits.
-sed -i "s|@PASSPHRASE@|$passphrase|g" "$work/cidata/user-data"
+# -i.bak, not a bare -i: BSD sed would take the next word as the suffix.
+sed -i.bak "s|@PASSPHRASE@|$passphrase|g" "$work/cidata/user-data"
+rm -f "$work/cidata/user-data.bak"
 # arm64: the serial console is virt's PL011.
 if [[ $arch == arm64 ]]; then
-    sed -i 's/console=ttyS0,115200n8/console=ttyAMA0,115200n8/g' "$work/cidata/user-data"
+    sed -i.bak 's/console=ttyS0,115200n8/console=ttyAMA0,115200n8/g' "$work/cidata/user-data"
+    rm -f "$work/cidata/user-data.bak"
     ! grep -q ttyS0 "$work/cidata/user-data" || die "user-data still names ttyS0; fix the arm64 arm's sed"
 fi
 if grep -n '@[A-Z_]\+@' "$work/cidata/user-data"; then die "user-data placeholders left unfilled"; fi

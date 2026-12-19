@@ -1,0 +1,9 @@
+# Rebuild-inputs entries Chopin's mirror never prunes (docs/design/iso-store.md 1.7, D4 as
+# recommended, 2026-12-18): slow or impossible to fetch again, and small enough to keep.
+# One entry name or glob per line; read by vm-store's mirror retention.
+in.mageia10
+in.gentoo
+in.gentoo-systemd
+in.*-rescue
+in.debian14
+in.slackware15

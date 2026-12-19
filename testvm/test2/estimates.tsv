@@ -86,6 +86,7 @@ holt	holt:debian13-stack	3.40	204	0.00	3.44	ht_rows.json r3all chopin PASS; r3al
 holt	holt:debian13-hostile	2.67	160	0.00	1.68	cage cg2 PASS 2026-12-04 (a private bko-holt with H-1 and H-2 fixed), HoltTest1 by hand in RAM, 160 s (source 39, backup 7, rebuild 68, verify 46); gb_disk its RAM-disk peak (1.56 GiB)
 holt	holt:debian13-4kn	2.22	133	0.00	1.39	cinqcent cg1 PASS 2026-12-04 (holt-bin 3b5c4485869d), HoltTest1 by hand in RAM, 133 s (source 20, backup 6, rebuild 82, verify 25); gb_disk its RAM-disk peak (1.29 GiB)
 holt	holt:debian13-zfs	2.80	168	0.00	2.36	ht_rows.json r3all cinqcent PASS; r3all_files.tsv left 1.86 GiB
+holt	holt:debian14	4.28	257	0.00	-	cinqcent deb14a 2026-12-15, all four phases in 257 s (source 58, backup 16, rebuild 110, verify 73; phases.tsv; ht1.sh in RAM; RAM-disk peak 2.6 GiB; os/debian14's bko-holt; its one judged diff, the key-file key slots' argon2 cost, approved by the user 2026-12-15; docs/design/debian14.md "The farm guest"), until Test2's own runs
 holt	holt:devuan6	2.65	159	0.00	2.38	ht_rows.json r3all chopin PASS; r3all_files.tsv left 1.88 GiB
 holt	holt:dragonfly6	15.38	923	0.00	0.01	ht_rows.json r3all cinqcent PASS; r3all_files.tsv left 0.01 GiB
 holt	holt:fedora44	3.60	216	0.00	5.39	ht_rows.json r3all chopin PASS; r3all_files.tsv left 4.25 GiB
@@ -173,6 +174,8 @@ holt	holt:mageia10	6.47	388	0.00	5.05	mageia.md F15: cinqcent mga5a PASS 2026-12
 holt	holt:tinyhat64	4.00	240	0.00	2.20	tinyhat.md TH6/TH7: est. (no timed plain run yet; tinyhat32's cell b took 156-159 s, tinyhat64 adds a SeaBIOS boot and the full dump); gb_disk the RAM-disk peak TH6 measured (1.6-2.2 GiB)
 holt	holt:tinyhat64+bigger	5.00	300	0.00	2.20	tinyhat.md TH6/TH7: est., cell c (+4 GiB, THDATA grown at the first boot): the plain cell + ~1 min of growth and a second boot; gb_disk as the plain cell's (ram-sizes.tsv reserves 8)
 holt	holt:tinyhat64+smaller	4.50	270	0.00	2.20	tinyhat.md TH6/TH7: est., cell d (-2 GiB, FIT_PCT 30): the plain cell + the fitted rebuild
+holt	holt:gnomeos51	9.57	574	0.00	13.53	gnome-os.md GN7: chopin gn7b PASS 2026-12-09, a whole run in RAM 574 s (source 143, backup 77, rebuild 141, verify 213); gb_disk the RAM-disk peak (12.6 GiB, ram-sizes.tsv)
+holt	holt:gnomeos51-tpm	11.18	671	0.00	13.53	gnome-os.md GN7: chopin gn7e PASS 2026-12-09, a whole run in RAM 671 s with cell d's boot (source 198, backup 72, rebuild 144, verify 257; cinqcent gn7d PASS 667 s); gb_disk the RAM-disk peak (12.6 GiB, ram-sizes.tsv)
 holt	holt:debian13-stack+bigger	3.05	183	0.00	-	test2.md HoltTest2All: rebuild x 3.05 (r3all's rebuild + verify, 122 min / 40)
 holt	holt:aerynos+bigger	3.05	183	0.00	-	test2.md HoltTest2All: rebuild x 3.05 (r3all's rebuild + verify, 122 min / 40)
 holt	holt:mint22+bigger	3.05	183	0.00	-	test2.md HoltTest2All: rebuild x 3.05 (r3all's rebuild + verify, 122 min / 40)
@@ -226,6 +229,7 @@ guest	guest:debian12	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for c
 guest	guest:debian13	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
 guest	guest:debian13-stack	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
 guest	guest:debian13-zfs	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
+guest	guest:debian14	6.50	390	0.00	-	test2.md 1.8 + 1.5 for a new guest's smoke backup + 3.2 for zfs-dkms building its module for a new kernel (make-debian14's bootstrap.log: 3 min 9 s on cinqcent), Debian testing moving daily, until measured
 guest	guest:devuan6	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
 guest	guest:dragonfly6	6.00	360	0.00	-	test2 contract 3 K1: dragonfly6's --try
 guest	guest:endeavouros	3.30	198	0.00	-	test2.md 1.8 + 1.5 for a new guest's smoke backup

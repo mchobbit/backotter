@@ -457,16 +457,41 @@ pub fn image_b64(src: &dyn ByteSource) -> String {
     crate::bytes::base64(&b[..end.min(b.len())])
 }
 
-/// The most raw bytes of one unmounted ESP a dump keeps (`esp_image`).
+/// The most raw bytes of one unmounted ESP a dump keeps (`esp_image`):
+/// the bytes stored, its FAT's metadata and allocated clusters (or, not a
+/// FAT bko-holt reads, all of it), not the partition's size.
 pub const ESP_IMAGE_MAX: usize = 64 << 20;
+
+/// The version of `esp_image_format` this bko-holt writes and the only one
+/// write-table takes.  A dump without one (before 2026-12-18) has an image
+/// of the whole partition's non-zero runs and no checksum, and loads as it
+/// did.
+pub const ESP_IMAGE_VERSION: u64 = 2;
 
 // A layout with ten ESP images at the cap, as base64 with each chunk's
 // JSON around it, still loads (crate::LAYOUT_MAX).
 const _: () = assert!(10 * (ESP_IMAGE_MAX as u64) * 3 / 2 < crate::LAYOUT_MAX);
 
+/// CRC with an `esp_image` chunk's bytes B at OFF in the partition: its
+/// offset and length (64-bit little-endian), then B.  The image's checksum
+/// is this over its chunks in offset order, from 0 (`esp_image_format`'s
+/// `crc32`, write-table's check).
+pub fn esp_crc_update(crc: u32, off: u64, b: &[u8]) -> u32 {
+    let crc = crate::bytes::crc32_update(crc, &off.to_le_bytes());
+    let crc = crate::bytes::crc32_update(crc, &(b.len() as u64).to_le_bytes());
+    crate::bytes::crc32_update(crc, b)
+}
+
 /// An EFI system partition that isn't mounted (so isn't in the backup):
-/// its non-zero 512-byte runs, as (offset, base64) chunks, for load to
-/// write back as they were.  At most `ESP_IMAGE_MAX` of them.
+/// its bytes, as (offset, base64) chunks of non-zero 512-byte runs, for
+/// load to write back as they were onto a zeroed span (`esp_image`), and
+/// what they are (`esp_image_format`).  Of a FAT12/16/32 only its metadata
+/// (reserved sectors, FATs, FAT12/16's root directory) and the clusters a
+/// FAT has in use are kept (`fatfs::used`): a free cluster's old bytes
+/// (an earlier install's files) come back as zeros (kind `fat`).  Anything
+/// else, or a FAT whose chains are damaged, is kept whole (kind `raw`,
+/// with why).  At most `ESP_IMAGE_MAX` bytes stored, else
+/// `esp_image_too_big` (its `esp_image_format` says of what).
 pub fn esp_image(disk: &dyn ByteSource, f: &Found, mounted_at: &[String], extra: &mut Obj) {
     let ty = f.field("type").unwrap_or("").to_ascii_lowercase();
     if !mounted_at.is_empty() || !(ty == parttable::ESP || ty == "0xef") || f.size > (4 << 30) {
@@ -477,41 +502,79 @@ pub fn esp_image(disk: &dyn ByteSource, f: &Found, mounted_at: &[String], extra:
         start: f.start,
         len: f.size,
     };
+    let (spans, fmt) = match crate::fatfs::used::used(&src) {
+        Ok(u) => (
+            u.spans,
+            Obj::new()
+                .set("version", ESP_IMAGE_VERSION)
+                .set("kind", "fat")
+                .set(
+                    "fat",
+                    match u.kind {
+                        crate::fatfs::Kind::Fat12 => "FAT12",
+                        crate::fatfs::Kind::Fat16 => "FAT16",
+                        crate::fatfs::Kind::Fat32 => "FAT32",
+                    },
+                )
+                .set("cluster_bytes", u.cluster_bytes)
+                .set("clusters", u.clusters)
+                .set("allocated_clusters", u.allocated)
+                .set("bad_clusters", u.bad),
+        ),
+        Err(why) => (
+            vec![(0, f.size)],
+            Obj::new()
+                .set("version", ESP_IMAGE_VERSION)
+                .set("kind", "raw")
+                .set("why", why),
+        ),
+    };
     let mut chunks: Vec<Value> = Vec::new();
     let mut total = 0usize;
-    let mut off = 0u64;
+    let mut crc = 0u32;
     let step = 1u64 << 20;
-    while off < f.size {
-        let b = src.read_at(off, step.min(f.size - off) as usize);
-        if b.is_empty() {
-            break;
-        }
-        let mut i = 0;
-        while i < b.len() {
-            if crate::bytes::is_zero(&b[i..(i + 512).min(b.len())]) {
-                i += 512;
-                continue;
+    'spans: for (at, len) in spans {
+        let end = at.saturating_add(len).min(f.size);
+        let mut off = at;
+        while off < end {
+            let n = step.min(end - off);
+            let b = src.read_at(off, n as usize);
+            if b.is_empty() {
+                break 'spans;
             }
-            let start = i;
-            while i < b.len() && !crate::bytes::is_zero(&b[i..(i + 512).min(b.len())]) {
-                i += 512;
+            let mut i = 0;
+            while i < b.len() {
+                if crate::bytes::is_zero(&b[i..(i + 512).min(b.len())]) {
+                    i += 512;
+                    continue;
+                }
+                let start = i;
+                while i < b.len() && !crate::bytes::is_zero(&b[i..(i + 512).min(b.len())]) {
+                    i += 512;
+                }
+                let run = &b[start..i.min(b.len())];
+                total += run.len();
+                crc = esp_crc_update(crc, off + start as u64, run);
+                chunks.push(
+                    Obj::new()
+                        .set("offset", off + start as u64)
+                        .set("b64", crate::bytes::base64(run))
+                        .build(),
+                );
             }
-            let run = &b[start..i.min(b.len())];
-            total += run.len();
-            chunks.push(
-                Obj::new()
-                    .set("offset", off + start as u64)
-                    .set("b64", crate::bytes::base64(run))
-                    .build(),
-            );
-        }
-        off += step;
-        if total > ESP_IMAGE_MAX {
-            extra.put("esp_image_too_big", true);
-            return;
+            off += n;
+            if total > ESP_IMAGE_MAX {
+                extra.put("esp_image_too_big", true);
+                extra.put("esp_image_format", fmt.set("stored_bytes_over", ESP_IMAGE_MAX).build());
+                return;
+            }
         }
     }
     extra.put("esp_image", chunks);
+    extra.put(
+        "esp_image_format",
+        fmt.set("stored_bytes", total).set("crc32", crc).build(),
+    );
 }
 
 /// The fstab-format lines of `mount -p` as mount entries.

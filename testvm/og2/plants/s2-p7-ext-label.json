@@ -1,0 +1,13 @@
+{
+ "kind": "patch",
+ "harness": "S2",
+ "target": "prop.P7-mkfs",
+ "budget_slot_min": 60,
+ "expect": {
+  "kind": "oracle",
+  "oracle": "blkid",
+  "path_prefix": "ext"
+ },
+ "local_test": "props::s2_p7_ext_label",
+ "local_expect": "path=ext.label"
+}

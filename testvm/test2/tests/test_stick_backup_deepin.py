@@ -18,6 +18,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_stick_backup_stacks as stacks  # noqa: E402  (skips as root)
+import shtools  # noqa: E402
+
+# bko-stick-backup runs on the rescue image with GNU's du --block-size=1 (BSD's has no
+# --block-size).  On a Mac, Homebrew's gdu first.
+shtools.gnu_first("du")
 
 BASH, SCRIPT, exe, function = stacks.BASH, stacks.SCRIPT, stacks.exe, stacks.function
 BASH4 = bool(BASH) and subprocess.run([BASH, "-c", "((BASH_VERSINFO[0] >= 4))"]).returncode == 0
@@ -357,6 +362,17 @@ class Dump(Base):
         self.assertEqual(self.why("a note\nbko-holt dump: deepin: deployment X: its cleanup is pending: restart\nhint\n"),
                          "bko-holt can't back this system up as it is: deepin: deployment X: its cleanup is pending: restart")
         self.assertIn("this deepin isn't the immutable one", self.why("bko-holt dump: this deepin isn't the immutable one\n"))
+
+    def test_boot_environments_not_where_the_dump_lists_them_say_why(self):
+        self.assertEqual(
+            self.why("bko-holt dump: source open mounted ZFS boot environments for the backup at places this dump"
+                     " doesn't list them at: rpool/ROOT/tank at /run/bko-be/tank (the dump: at /run/bko-be/rpool/ROOT/tank)"
+                     "; a restore would leave their files beside them, not in them; the dump also counts the pools"
+                     " imported beside them (tank), which changes their places: export those and back up again\n"),
+            "bko-holt can't back this system up as it is: source open mounted ZFS boot environments for the backup at"
+            " places this dump doesn't list them at: rpool/ROOT/tank at /run/bko-be/tank (the dump: at"
+            " /run/bko-be/rpool/ROOT/tank); a restore would leave their files beside them, not in them; the dump also"
+            " counts the pools imported beside them (tank), which changes their places: export those and back up again")
 
     def test_other_failures_as_before(self):
         self.assertEqual(self.why("bko-holt dump: something else\n"), "bko-holt dump failed")

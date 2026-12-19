@@ -817,6 +817,12 @@ why=$(truenas_check "$RUN/layout.json") || die "$why"
 [[ -z $why ]] || say "$why"
 why=$(truenas_adopted) || die "$why"
 why=$(unhinted_check "$RUN/layout.json") || die "$why"
+# FreeBSD: an ESP not mounted (check_coverage let it by) must be in the
+# layout as its image (bs1-common-freebsd's bsd_esp_images).
+if [[ $OSTYPE == freebsd* ]]; then
+    why=$(bsd_esp_images "$RUN/layout.json") || die "$why"
+    [[ -z $why ]] || say "$why"
+fi
 why=$(rawvol_preflight "$RUN/layout.json") || die "$why"
 [[ -z $why ]] || say "$why"
 rv=$(rawvol_bytes "$RUN/layout.json") || die "$rv"

@@ -34,6 +34,13 @@ bs1-sysupdate state                the GPT's partition labels, the UKIs'
 bs1-sysupdate boot-check BASELINE  which of the baseline's slots this boot
                                    started, checked against its record; exit
                                    1 if wrong
+bs1-sysupdate older-slot-allowed BASELINE UNIT...
+                                   of UNIT... (units failed in this boot),
+                                   those OLDER_SLOT_ALLOWED lets fail: only
+                                   on GNOME OS, booted into an older slot
+                                   (not the baseline's default, the newest)
+                                   by its usrhash; one a line, none if this
+                                   is no such boot
 bs1-sysupdate kdelinux-check BASELINE RECORD
                                    KDE Linux: RECORD (the restored system's
                                    record) has the baseline's image files,
@@ -84,6 +91,7 @@ and KDE Linux's:
   quota squota|qgroup|off       the top level's quota mode (sysfs)
 """
 
+import fnmatch
 import hashlib
 import json
 import os
@@ -110,6 +118,18 @@ KDE_TOP = "/system"
 KDE_PROXY = "kde-linux-sysupdated.service"
 SYS_BTRFS = "/sys/fs/btrfs"
 SNAPSHOT_SUBVOL = re.compile(r"(^|/)\.snapshots/\d+/snapshot$")
+# Units that may fail in a boot of an older slot (not the baseline's
+# default, the newest), by os-release's ID; fnmatch patterns.  The user's
+# decision of 2026-12-18 (docs/design/gnome-os.md, GN11 on x13): GNOME OS
+# 51.1 (systemd 262) booted after 51.2-2 (systemd 262.2) had booted on the
+# same TPM fails these with "Esys_NV_DefineSpace ... 0x14c" (TPM_RC_NV_DEFINED:
+# the NvPCR NV index the newer systemd defined is there already).  TPM state
+# the newer slot left, which a restore doesn't touch; on the default slot,
+# and any other unit on an older one, a failure still fails.
+OLDER_SLOT_ALLOWED = {
+    "org.gnome.os": ("systemd-pcrlogin@*.service", "systemd-pcrproduct.service",
+                     "systemd-tpm2-setup-early.service"),
+}
 
 
 class MissingTool(Exception):
@@ -664,6 +684,27 @@ def boot_check(baseline, now=None):
     return kind, v, res, all(r.startswith("  ok") for r in res)
 
 
+def older_slot_allowed(baseline, units, now=None):
+    """Of UNITS (failed in this boot), those OLDER_SLOT_ALLOWED lets fail:
+    only if os-release's ID has a list, the baseline booted the newest
+    version, and this boot is another of its slots, by IMAGE_VERSION and by
+    usrhash (that slot's verity root hash).  Anything else: none."""
+    base = parse(baseline)
+    if now is None:
+        osr = os_release()
+        now = {"id": osr.get("ID"), "version": osr.get("IMAGE_VERSION"),
+               "usrhash": cmdline_arg(text("/proc/cmdline") or "", "usrhash")}
+    pats = OLDER_SLOT_ALLOWED.get(now.get("id") or "", ())
+    one = lambda k: (base.get(k) or ["-"])[0]           # noqa: E731
+    slots = dict(fields(v) for v in base.get("slot", []))
+    default, v = one("booted"), now.get("version")
+    s = slots.get(v) if v and v != default else None
+    if not pats or base.get("kdeimage") or default == "-" or one("newest") != default or not s \
+            or not now.get("usrhash") or now.get("usrhash") != s.get("roothash"):
+        return []
+    return [u for u in units if any(fnmatch.fnmatchcase(u, p) for p in pats)]
+
+
 def main(argv):
     if len(argv) == 2 and argv[0] == "preflight":
         # A refusal skipped because something broke would let the backup
@@ -703,6 +744,10 @@ def main(argv):
         if len(argv) == 1 and argv[0] == "state":
             for line in state():
                 print(line)
+            return 0
+        if len(argv) >= 2 and argv[0] == "older-slot-allowed":
+            for u in older_slot_allowed(argv[1], argv[2:]):
+                print(u)
             return 0
         if len(argv) == 2 and argv[0] == "boot-check":
             kind, v, lines, ok = boot_check(argv[1])

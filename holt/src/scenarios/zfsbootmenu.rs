@@ -1,6 +1,187 @@
-use super::{ZBM_LTS, ZBM_MAINLINE, arr, run, s, set_at, u, zfsbootmenu};
+use super::{MIB, arr, efi_load_option, put, run, s, set_at, u};
 use crate::json::Value;
 use crate::load::RUN_DIR;
+use crate::parttable::ESP;
+use crate::parttable::build::{GptSpec, write_gpt};
+use crate::probe::{fat, zfs};
+use crate::sys::FakeRunner;
+use crate::testutil::Tree;
+
+// ---- ZFSBootMenu on Void ----------------------------------------------------
+
+/// Void's kernels in the void-zbm guest: the default series in both BEs,
+/// mainline in the default BE only.
+const ZBM_LTS: &str = "6.12.63_1";
+
+const ZBM_MAINLINE: &str = "6.18.9_1";
+
+/// The void-zbm guest (docs/design/zfsbootmenu.md) as `ZFSBootMenu`'s Void
+/// UEFI guide leaves it, with the second BE its builder makes: GPT, the ESP
+/// (vda1) at /boot/efi holding only `ZFSBootMenu`'s release image at
+/// EFI/ZBM/VMLINUZ.EFI and its copy VMLINUZ-BACKUP.EFI, the pool zroot
+/// (vda2, compatibility=openzfs-2.3-linux) with zroot/ROOT (the shared
+/// org.zfsbootmenu:commandline), the BEs zroot/ROOT/void (bootfs, booted,
+/// both kernel series) and zroot/ROOT/void-6.12 (a clone of
+/// void@pre-mainline, not mounted, its own commandline with %{parent}),
+/// zroot/home; NVRAM "`ZFSBootMenu` (Backup)" and "`ZFSBootMenu`", the latter
+/// first and booted.  `enc`: void-zbm-enc, zroot an encryption root with a
+/// passphrase read from /etc/zfs/zroot.key inside the BE, and
+/// org.zfsbootmenu:keysource on zroot.  The inactive BE's /boot is where
+/// dump mounts it (/run/bko-holt/zbm-be-void-6.12); the runner answers
+/// that mount.
+pub(super) fn zfsbootmenu(enc: bool) -> (Tree, FakeRunner) {
+    use crate::efi::GLOBAL;
+    use crate::zfsbootmenu::sample;
+    const BF00: &str = "6a898cc3-1dd2-11b2-99a6-080020c9b98d";
+    const ESP_UUID: &str = "2bb0e0e1-1111-4000-8000-00000000000a";
+    let t = Tree::new(if enc { "scn-zbm-enc" } else { "scn-zbm" });
+    let mut img = vec![0u8; 96 * MIB];
+    write_gpt(
+        &mut img,
+        512,
+        &GptSpec {
+            disk_guid: "2bb0e0e1-0000-4000-8000-00000000000a",
+            parts: vec![
+                (ESP, ESP_UUID, 2048, 73727, 0, ""),
+                (
+                    BF00,
+                    "2bb0e0e1-2222-4000-8000-00000000000a",
+                    73728,
+                    190_463,
+                    0,
+                    "",
+                ),
+            ],
+        },
+    );
+    put(&mut img, 2048, &fat::sample::fat32(71680, 0x2bb0_e0e1, ""));
+    let cfg = crate::json::parse(
+        r#"{"version": 5000, "name": "zroot", "state": 0, "txg": 4, "pool_guid": 999, "hostname": "void-zbm", "hostid": 305419896, "top_guid": 1, "guid": 1,
+            "vdev_children": 1, "vdev_tree": {"type": "disk", "id": 0, "guid": 1, "path": "/dev/vda2", "whole_disk": 0, "ashift": 12},
+            "features_for_read": {"com.delphix:hole_birth": true}}"#,
+    )
+    .unwrap();
+    put(&mut img, 73728, &zfs::pack::vdev(116_736 * 512, &cfg));
+    let zbm = sample::uki(
+        sample::RELEASE_OSREL,
+        sample::RELEASE_CMDLINE,
+        sample::RELEASE_KERNEL,
+        true,
+    );
+    let var = |n: &str| format!("/sys/firmware/efi/efivars/{n}-{GLOBAL}");
+    let pkgs = [
+        ("base-system", "0.114_2"),
+        ("dracut", "106_1"),
+        ("efibootmgr", "18_2"),
+        ("linux", "6.12_1"),
+        ("linux6.12", ZBM_LTS),
+        ("linux-mainline", "6.18_1"),
+        ("linux6.18", ZBM_MAINLINE),
+        ("zfs", "2.4.0_1"),
+        ("dosfstools", "4.2_1"),
+    ];
+    let db: String = pkgs.iter().map(|(n, v)| format!("\t<key>{n}</key>\n\t<dict>\n\t\t<key>architecture</key>\n\t\t<string>x86_64</string>\n\t\t<key>pkgver</key>\n\t\t<string>{n}-{v}</string>\n\t</dict>\n")).collect();
+    t.disk("vda", "254:0", &img, 512)
+        .partition("vda", "vda1", "254:1", 1, 2048, 71680, &img)
+        .partition("vda", "vda2", "254:2", 2, 73728, 116_736, &img)
+        .symlink(&format!("/dev/disk/by-partuuid/{ESP_UUID}"), "../../vda1")
+        .file("/sys/firmware/efi/fw_platform_size", "64\n")
+        .file(&var("Boot0000"), efi_load_option("ZFSBootMenu (Backup)", 1, 2048, 71680, ESP_UUID, "\\EFI\\ZBM\\VMLINUZ-BACKUP.EFI"))
+        .file(&var("Boot0001"), efi_load_option("ZFSBootMenu", 1, 2048, 71680, ESP_UUID, "\\EFI\\ZBM\\VMLINUZ.EFI"))
+        .file(&var("BootOrder"), [7u8, 0, 0, 0, 1, 0, 0, 0])
+        .file(&var("BootCurrent"), [6u8, 0, 0, 0, 1, 0])
+        .file(&var("SecureBoot"), [6u8, 0, 0, 0, 0])
+        .file("/proc/self/mountinfo", "26 1 0:24 / / rw,relatime shared:1 - zfs zroot/ROOT/void rw,xattr,posixacl\n27 26 0:25 / /home rw,relatime shared:2 - zfs zroot/home rw,xattr,posixacl\n28 26 254:1 / /boot/efi rw,relatime shared:3 - vfat /dev/vda1 rw,fmask=0022\n")
+        .file("/etc/fstab", "UUID=2BB0-E0E1 /boot/efi vfat defaults 0 0\n")
+        .file("/etc/os-release", "NAME=\"Void\"\nID=\"void\"\nPRETTY_NAME=\"Void Linux\"\nHOME_URL=\"https://voidlinux.org/\"\n")
+        .file("/etc/hostid", [0x78u8, 0x56, 0x34, 0x12])
+        .file("/etc/dracut.conf.d/zol.conf", "nofsck=\"yes\"\nadd_dracutmodules+=\" zfs \"\nomit_dracutmodules+=\" btrfs \"\n")
+        .file("/var/db/xbps/pkgdb-0.38.plist", format!("<?xml version=\"1.0\"?>\n<plist version=\"1.0\">\n<dict>\n{db}</dict>\n</plist>\n"))
+        .symlink("/lib", "usr/lib")
+        .file("/boot/efi/EFI/ZBM/VMLINUZ.EFI", &zbm)
+        .file("/boot/efi/EFI/ZBM/VMLINUZ-BACKUP.EFI", &zbm)
+        .file("/etc/bko-be", "void\n")
+        .file("/proc/sys/kernel/osrelease", format!("{ZBM_MAINLINE}\n"))
+        .file("/proc/sys/kernel/hostname", "void-zbm\n")
+        .file("/proc/cmdline", "root=zfs:zroot/ROOT/void loglevel=4 console=tty0 console=ttyS0,115200n8\n");
+    for k in [ZBM_LTS, ZBM_MAINLINE] {
+        t.file(&format!("/boot/vmlinuz-{k}"), "k")
+            .file(&format!("/boot/initramfs-{k}.img"), "i")
+            .file(&format!("/boot/config-{k}"), "")
+            .dir(&format!("/usr/lib/modules/{k}/kernel"));
+    }
+    // The inactive BE's /boot, where dump mounts it.
+    let at = "/run/bko-holt/zbm-be-void-6.12";
+    t.file(&format!("{at}/boot/vmlinuz-{ZBM_LTS}"), "k")
+        .file(&format!("{at}/boot/initramfs-{ZBM_LTS}.img"), "i")
+        .file(&format!("{at}/boot/config-{ZBM_LTS}"), "");
+    if enc {
+        t.file("/etc/zfs/zroot.key", "not-the-real-passphrase");
+    }
+    // zfs list's columns (report::zfs_tools_json): name type used available
+    // referenced mountpoint canmount mounted encryption encryptionroot
+    // keyformat keylocation keystatus origin compression ...
+    let (e, er, kf) = if enc {
+        ("aes-256-gcm", "zroot", "passphrase")
+    } else {
+        ("off", "-", "none")
+    };
+    let fs = |name: &str, mp: &str, canmount: &str, mounted: &str, keyloc: &str, origin: &str| {
+        let ks = if enc { "available" } else { "-" };
+        format!(
+            "{name}\tfilesystem\t900\t2000\t96\t{mp}\t{canmount}\t{mounted}\t{e}\t{er}\t{kf}\t{keyloc}\t{ks}\t{origin}\tlz4\t131072\t-\t-\tposix\tsa\tauto\tnone\toff\tsensitive\ton\ton\t1\t-\n"
+        )
+    };
+    let rootloc = if enc {
+        "file:///etc/zfs/zroot.key"
+    } else {
+        "none"
+    };
+    let list = fs("zroot", "none", "on", "no", rootloc, "-")
+        + &fs("zroot/ROOT", "none", "on", "no", "none", "-")
+        + &fs("zroot/ROOT/void", "/", "noauto", "yes", "none", "-")
+        + &fs(
+            "zroot/ROOT/void-6.12",
+            "/",
+            "noauto",
+            "no",
+            "none",
+            "zroot/ROOT/void@pre-mainline",
+        )
+        + &fs("zroot/home", "/home", "on", "yes", "none", "-");
+    let mut props = String::from(
+        "zroot\tmountpoint\tnone\tlocal\nzroot\tcompression\tlz4\tlocal\nzroot\tacltype\tposix\tlocal\nzroot\txattr\tsa\tlocal\nzroot\trelatime\ton\tlocal\n\
+         zroot/ROOT\tmountpoint\tnone\tlocal\nzroot/ROOT\torg.zfsbootmenu:commandline\tloglevel=4 console=tty0 console=ttyS0,115200n8\tlocal\n\
+         zroot/ROOT/void\tmountpoint\t/\tlocal\nzroot/ROOT/void\tcanmount\tnoauto\tlocal\n\
+         zroot/ROOT/void-6.12\tmountpoint\t/\tlocal\nzroot/ROOT/void-6.12\tcanmount\tnoauto\tlocal\nzroot/ROOT/void-6.12\torg.zfsbootmenu:commandline\t%{parent} bko.be=void-6.12\tlocal\n\
+         zroot/home\tmountpoint\t/home\tlocal\n",
+    );
+    if enc {
+        props += "zroot\tkeylocation\tfile:///etc/zfs/zroot.key\tlocal\nzroot\torg.zfsbootmenu:keysource\tzroot/ROOT/void\tlocal\n";
+    }
+    let runner = FakeRunner::default()
+        .with("zpool list -H -o name", "zroot\n")
+        .with(
+            "zpool get -H -p -o property,value,source all zroot",
+            &format!(
+                "size\t59055800320\t-\nashift\t12\tlocal\nautotrim\ton\tlocal\ncompatibility\topenzfs-2.3-linux\tlocal\nbootfs\tzroot/ROOT/void\tlocal\nfree\t1\t-\nfeature@async_destroy\tenabled\tlocal\nfeature@lz4_compress\tactive\tlocal\n{}",
+                if enc { "feature@encryption\tactive\tlocal\n" } else { "" }
+            ),
+        )
+        .with(
+            "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies,com.sun:auto-snapshot",
+            &list,
+        )
+        .with("zfs get -H -p -t filesystem,volume -s local,received -o name,property,value,source all", &props)
+        .with(
+            "zpool status -j --json-int -P zroot",
+            r#"{"output_version": {"command": "zpool status", "vers_major": 0, "vers_minor": 1}, "pools": {"zroot": {"name": "zroot", "state": "ONLINE",
+               "vdevs": {"zroot": {"name": "zroot", "vdev_type": "root", "vdevs": {"/dev/vda2": {"name": "/dev/vda2", "vdev_type": "disk", "path": "/dev/vda2"}}}}}}}"#,
+        )
+        .with(&format!("mount -t zfs -o ro,zfsutil,nodev,nosuid,noexec zroot/ROOT/void-6.12 {at}"), "")
+        .with(&format!("umount {at}"), "");
+    (t, runner)
+}
 
 /// `ZFSBootMenu`'s dump (`v`, changed by `change` first) planned onto sda
 /// with load's arguments `extra`.
@@ -190,7 +371,7 @@ fn zfsbootmenu_guest() {
     let asm = text(Stage::Assemble);
     let create = asm
         .lines()
-        .find(|l| l.starts_with("zpool create "))
+        .find(|l| l.contains("zpool create "))
         .expect(&asm);
     for w in [
         "-o compatibility=openzfs-2.3-linux",
@@ -399,7 +580,7 @@ fn zfsbootmenu_encrypted() {
     let asm = text(Stage::Assemble);
     let create = asm
         .lines()
-        .find(|l| l.starts_with("zpool create "))
+        .find(|l| l.contains("zpool create "))
         .expect(&asm);
     for w in [
         "-O encryption=aes-256-gcm",

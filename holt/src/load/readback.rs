@@ -79,9 +79,11 @@ fn comparable(ty: &str, f: &str) -> bool {
     }
 }
 
-/// The fields that hold each type's block size (and FAT's FAT size).
+/// The fields that hold each type's block size (and FAT's FAT size, ext's
+/// bigalloc cluster size).
 fn geometry(ty: &str) -> &'static [&'static str] {
     match ty {
+        "ext2" | "ext3" | "ext4" => &["block_size", "cluster_size"],
         "btrfs" => &["sector_size"],
         "vfat" | "msdos" => &["fat_bits", "bytes_per_sector", "sectors_per_cluster"],
         "swap" => &["page_size"],
@@ -942,5 +944,81 @@ mod tests {
             line("/dev/vda3", &content(misc::sample::swap(64, ""))),
             "# check: /dev/vda3 is swap with the source's UUID, label and page size (read back by bko-holt's own probe)\n"
         );
+    }
+
+    fn without(src: &Value, key: &str) -> Value {
+        let mut v = src.clone();
+        if let Value::Obj(o) = &mut v {
+            assert!(o.iter().any(|(k, _)| k == key), "{key}: not in {src:?}");
+            o.retain(|(k, _)| k != key);
+        }
+        v
+    }
+
+    /// A filesystem or container made without the source's UUID is a
+    /// difference, not a match: fstab, crypttab and the loader name it.
+    #[test]
+    fn mutation_a_missing_uuid_is_a_difference() {
+        let src = content(xfs::sample::image("data"));
+        let e = one(differences("/dev/vda2", &src, &without(&src, "uuid")));
+        assert!(e.contains("its UUID reads back as none"), "{e}");
+        let md = crate::json::parse(
+            r#"{"type":"linux_raid_member","uuid":"0a0b0c0d-1111-2222-3333-444455556666"}"#,
+        )
+        .unwrap();
+        let e = one(identity("/dev/sdq1", &md, &without(&md, "uuid")));
+        assert!(e.contains("without an identifier"), "{e}");
+    }
+
+    /// The source had no label; one mkfs gave is a difference.
+    #[test]
+    fn mutation_a_label_the_source_hadnt_is_a_difference() {
+        let e = one(differences(
+            "/dev/vda3",
+            &content(misc::sample::swap(256, "")),
+            &content(misc::sample::swap(256, "added")),
+        ));
+        assert_eq!(
+            e,
+            "/dev/vda3: its label reads back as \"added\", not the source's none"
+        );
+    }
+
+    /// Every geometry field is held: one that differs, and one the made
+    /// filesystem doesn't give; bcachefs's version_min likewise.
+    #[test]
+    fn mutation_each_geometry_field_is_held() {
+        let fat = content(fat::sample::fat32(1 << 20, 0x1234_abcd, "EFI"));
+        for k in ["fat_bits", "bytes_per_sector", "sectors_per_cluster"] {
+            let e = one(differences("/dev/vda1", &fat, &with(&fat, k, 64u64.into())));
+            assert!(e.contains(&format!("its {k} reads back as 64")), "{e}");
+            let e = one(differences("/dev/vda1", &fat, &without(&fat, k)));
+            assert!(e.contains(&format!("its {k} reads back as none")), "{e}");
+        }
+        let src = content(bcachefs::sample::image("nixroot", 0));
+        let e = one(differences(
+            "/dev/vda2",
+            &src,
+            &without(&src, "version_min"),
+        ));
+        assert!(e.contains("its version_min reads back as none"), "{e}");
+    }
+
+    /// A stale signature of another type that the probe ranks first doesn't
+    /// stand for the filesystem just made.
+    #[test]
+    fn mutation_check_reads_the_sources_type_beside_a_stale_signature() {
+        use crate::sys::FakeRunner;
+        let t = crate::testutil::Tree::new("load-readback-stale");
+        let made = ext::sample::image(T_COMPAT, T_INCOMPAT, T_RO, "root");
+        let mut img = made.clone();
+        img[..512].copy_from_slice(&xfs::sample::image("old")[..512]);
+        let found = probe::probe_all(&MemSource(img.clone()));
+        let kinds: Vec<&str> = found.iter().map(|c| c.kind.as_str()).collect();
+        assert_eq!(kinds.first(), Some(&"xfs"), "{kinds:?}");
+        assert!(kinds.contains(&"ext4"), "{kinds:?}");
+        t.file("/dev/sdq3", &img);
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        assert_eq!(check(&s, "/dev/sdq3", &content(made)), Ok(()));
     }
 }

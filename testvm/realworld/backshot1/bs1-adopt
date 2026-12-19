@@ -13,7 +13,9 @@
 # On FreeBSD (docs/design/freebsd-bs1.md, from the lane drive) it runs the
 # lane's disk guard first (bs1-lane, D3), puts the hostname and services in
 # rc.conf (sysrc), installs bash, python3 and avahi-app from pkg, and checks
-# that a UEFI boot's ESP is mounted from fstab at /boot/efi.  On an image
+# a UEFI boot's ESP: mounted from fstab at /boot/efi (bsdinstall's), or not
+# mounted at all (GhostBSD's stock install: bko-holt keeps it as an image);
+# one mounted by hand with no fstab line is refused (bsd_esp_check).  On an image
 # system (SteamOS: image_system, below) it installs nothing: it never runs
 # the package manager nor makes the root writable, and stops naming what is
 # missing; its /etc files go into the update keep list (steamos_keep).  On
@@ -99,9 +101,21 @@ SLEEP_DROPINS="/etc/systemd/sleep.conf.d/90-backshot1.conf /etc/elogind/sleep.co
 # has both files already, word for word.
 SLEEP_LAST=/etc/systemd/sleep.conf.d/zz-backshot1.conf
 SLEEP_HEAD="# BackShot1 (bs1-adopt): this testbed never sleeps"
+# GhostBSD (F13): LightDM's autologin user, if one is set.  A logged-in
+# session brings the desktop's power manager (mate-power-manager, which
+# suspends) and Update Station; with nobody logged in, nothing suspends or
+# updates by itself.  bs1-common-freebsd has the same function.
+LIGHTDM_CONF=/usr/local/etc/lightdm/lightdm.conf
+# The hosts line bsd_sshd_dns_note reads.
+NSSWITCH_CONF=/etc/nsswitch.conf
+desktop_autologin() {
+    [[ -r $LIGHTDM_CONF ]] || return 1
+    awk -F= '/^[[:space:]]*autologin-user[[:space:]]*=/ { v = $2; gsub(/[[:space:]]/, "", v); if (v != "") { print v; f = 1; exit } } END { exit !f }' "$LIGHTDM_CONF"
+}
 no_sleep() {
     local sd=${SLEEP_DROPINS%% *} el=${SLEEP_DROPINS##* } f content files d
-    # FreeBSD's base system suspends only when asked (acpiconf, zzz).
+    # FreeBSD's base system suspends only when asked (acpiconf, zzz);
+    # GhostBSD's desktop only in a session (bsd_desktop_note).
     if [[ $init == bsd ]]; then echo "FreeBSD: nothing here suspends by itself; nothing set"; return 0; fi
     if [[ $init == systemd ]]; then f=$sd
     elif [[ -d ${el%/sleep.conf.d/*} ]]; then f=$el
@@ -986,21 +1000,104 @@ bsd_tools() {
         bsd_pkg "py$v-sqlite3" || return 1
     fi
 }
-# bsd_esp_check: a system booted by UEFI must mount its ESP from fstab, at
-# /boot/efi as bsdinstall sets it up: an ESP left unmounted isn't in the
-# backup, and the restore would make it empty (the spec's Risks, "The
-# restored boot entry").  Nothing on a BIOS boot.  mount -p names the
-# mount point by its real path: /bootpool/boot/efi when /boot is the link
-# to bootpool/boot (a boot pool, zfs-bootpool-geli), where "/boot/efi"
-# never matched and the second mount failed "Device busy" (F11).
+# bsd_desktop_note: GhostBSD's desktop suspends only in a logged-in
+# session, which LightDM's autologin would start at every boot: named, not
+# changed (Install Station takes it out; the image has none).
+bsd_desktop_note() {
+    local u
+    if u=$(desktop_autologin); then
+        echo "bs1-adopt: LightDM logs $u in at every boot ($LIGHTDM_CONF): that session's power manager could suspend this machine; take autologin-user out" >&2
+    elif [[ -r $LIGHTDM_CONF ]]; then
+        echo "LightDM logs nobody in: no desktop session, so its power manager and Update Station don't run"
+    fi
+    return 0
+}
+# bsd_sshd_dns_note: a note, nothing changed (adopt's one change to sshd's
+# configuration is root's login by key): FreeBSD's sshd looks the client's
+# address up before it sends its banner, UseDNS being FreeBSD's default
+# yes, and GhostBSD's nsswitch.conf asks mdns after dns ("hosts: files dns
+# mdns"), whose answers ipfw's "workstation" rules drop: each login waits
+# ~10 s for the banner (F13).  ghostbsd-bootstrap.sh's installs say UseDNS
+# no; an install without it is left so, and the driver waits for it
+# (a100-bsd.conf's SSH_CONNECT_TIMEOUT).  mdns_minimal asks only for .local
+# and link-local addresses, so it isn't counted.
+bsd_sshd_dns_note() {
+    local t hosts m words=()
+    t=$("$(command -v sshd || echo /usr/sbin/sshd)" -T 2>/dev/null) || return 0
+    grep -qix 'usedns yes' <<<"$t" || return 0
+    hosts=$(awk '$1 == "hosts:" { $1 = ""; sub(/^ +/, ""); print; exit }' "$NSSWITCH_CONF" 2>/dev/null) || return 0
+    # Words, unglobbed: "[NOTFOUND=return]" is a bracket expression.
+    read -r -a words <<<"$hosts" || true
+    for m in ${words[@]+"${words[@]}"}; do
+        case $m in
+        mdns|mdns4|mdns6)
+            echo "sshd: UseDNS yes, and nsswitch.conf's hosts line asks $m (\"$hosts\"): sshd looks the controller's address up before its banner, which can take ~10 s where mDNS goes unanswered; left so (the driver's SSH_CONNECT_TIMEOUT waits for it)"
+            return 0 ;;
+        esac
+    done
+    return 0
+}
+# bsd_be_note: the boot environments, after adopt's packages (D9; GhostBSD's
+# pkg comes from its own repositories, F13's R4): the preflight refuses all
+# but the active one, so more are named here, before it.
+bsd_be_note() {
+    local n out
+    [[ $(mount -p | awk '$2 == "/" { print $3 }') == zfs ]] || return 0
+    # A note only: a bectl that fails (a root not in BE layout) stops nothing.
+    if ! out=$(bectl list -H 2>/dev/null); then
+        echo "boot environments: unknown (bectl list failed)"
+        return 0
+    fi
+    n=$(awk 'NF { c++ } END { print c + 0 }' <<<"$out")
+    if [[ ${n:-0} -gt 1 ]]; then
+        echo "bs1-adopt: $n boot environments (bectl list): the preflight refuses all but the active one (D9)" >&2
+        bectl list >&2 || true
+    else
+        echo "boot environments: ${n:-?} (bectl list)"
+    fi
+}
+# bsd_esp_check: on a system booted by UEFI, the ESP mounted from fstab at
+# /boot/efi as bsdinstall sets it up (its files then in the backup), or not
+# mounted at all, as GhostBSD's pc-sysinstall leaves it (no fstab line, F13):
+# bko-holt's dump keeps an unmounted ESP as its image (esp_image) and load
+# writes it back with the table, so it isn't added to fstab (the preflight's
+# bsd_esp_images checks the layout has it).  An ESP mounted by hand, by any
+# of its names (/dev/nda0p1, /dev/gpt/..., /dev/gptid/..., /dev/msdosfs/...),
+# with no fstab line is refused: bko-holt keeps no image of a mounted ESP,
+# and FreeBSD's restore mounts only what fstab lists, so it would come back
+# empty (bs1-common-freebsd's bsd_esp_mounts lists them; a USB disk's are
+# left out).  Nothing on a BIOS boot.
+# mount -p names the mount point by its real path: /bootpool/boot/efi when
+# /boot is the link to bootpool/boot (a boot pool, zfs-bootpool-geli), where
+# "/boot/efi" never matched and the second mount failed "Device busy" (F11).
 bsd_esp_check() {
-    local src at
+    local src at esps p listed mps bad=0
     if [[ $(sysctl -n machdep.bootmethod 2>/dev/null) != UEFI ]]; then
         echo "booted by $(sysctl -n machdep.bootmethod 2>/dev/null || echo BIOS): no ESP to check"
         return 0
     fi
-    awk '!/^[[:space:]]*#/ && $2 == "/boot/efi" { f = 1 } END { exit !f }' /etc/fstab ||
-        { echo "bs1-adopt: /etc/fstab doesn't mount the ESP at /boot/efi: add it (msdosfs), or the backup won't hold it" >&2; return 1; }
+    # "PROVIDER LISTED MOUNTPOINTS" for each internal ESP.
+    # shellcheck disable=SC1091
+    esps=$( (. "$here/bs1-common" && bsd_esp_mounts) ) ||
+        { echo "bs1-adopt: can't list the ESPs (bs1-common-freebsd's bsd_esp_mounts)" >&2; return 1; }
+    while read -r p listed mps; do
+        [[ -n $p && $listed == no && $mps != - ]] || continue
+        echo "bs1-adopt: the ESP /dev/$p is mounted at $mps, but not from /etc/fstab: bko-holt keeps no image of a mounted ESP, and the restore mounts only what fstab lists, so it would come back empty; unmount it (umount ${mps//,/ }), or add it to /etc/fstab at /boot/efi" >&2
+        bad=1
+    done <<<"$esps"
+    ((bad == 0)) || return 1
+    if ! awk '!/^[[:space:]]*#/ && $2 == "/boot/efi" { f = 1 } END { exit !f }' /etc/fstab; then
+        [[ -n $esps ]] ||
+            { echo "bs1-adopt: booted by UEFI, but no disk has an efi partition and /etc/fstab mounts nothing at /boot/efi" >&2; return 1; }
+        while read -r p listed mps; do
+            if [[ $listed == yes ]]; then
+                echo "the ESP: /dev/$p, from fstab (mounted at $mps)"
+            else
+                echo "the ESP: /dev/$p, not mounted (no fstab line, as the installer left it): not in the backup, kept as an image by bko-holt"
+            fi
+        done <<<"$esps"
+        return 0
+    fi
     at=$(realpath /boot/efi 2>/dev/null) || at=/boot/efi
     src=$(mount -p | awk -v at="$at" '$2 == "/boot/efi" || $2 == at { print $1 " (" $3 ")" }')
     [[ -n $src ]] || mount /boot/efi || { echo "bs1-adopt: /boot/efi is in fstab but won't mount" >&2; return 1; }
@@ -1152,11 +1249,25 @@ slk_mdns() {
 open_firewall() {
     local z f
     # FreeBSD: base has neither on by default; a ruleset of the person's own
-    # (GhostBSD's, F13) isn't rewritten here, only named.
+    # isn't rewritten here, only named.  ipfw's switch is firewall_enable.
+    # GhostBSD's (F13) is ipfw's "workstation" rules (rc.firewall): in only
+    # what firewall_myservices lists (ghostbsd-bootstrap.sh adds 22/tcp) and
+    # answers to the system's own traffic, so mDNS queries (to 224.0.0.251,
+    # not "me") get no answer and the lane goes by address (BS1_HOST).
     if [[ $init == bsd ]]; then
-        for f in pf ipfw; do
+        for f in pf firewall; do
             [[ $(sysrc -n "${f}_enable" 2>/dev/null) == [Yy][Ee][Ss] ]] || continue
-            echo "bs1-adopt: $f is enabled: check that its rules pass 22/tcp and 5353/udp in, or $SOURCE_HOST.local won't answer" >&2
+            if [[ $f == pf ]]; then
+                echo "bs1-adopt: pf is enabled: check that its rules pass 22/tcp and 5353/udp in, or $SOURCE_HOST.local won't answer" >&2
+            elif [[ $(sysrc -n firewall_type 2>/dev/null) == workstation ]]; then
+                if [[ " $(sysrc -n firewall_myservices 2>/dev/null) " == *" 22/tcp "* ]]; then
+                    echo "ipfw (\"workstation\"): 22/tcp is in firewall_myservices; mDNS queries aren't let in, so $SOURCE_HOST.local won't answer: go by address (BS1_HOST)"
+                else
+                    echo "bs1-adopt: ipfw (\"workstation\") is enabled with no 22/tcp in firewall_myservices: sshd can't be reached at the next boot; add it (sysrc firewall_myservices+=\" 22/tcp\")" >&2
+                fi
+            else
+                echo "bs1-adopt: ipfw is enabled: check that its rules pass 22/tcp and 5353/udp in, or $SOURCE_HOST.local won't answer" >&2
+            fi
         done
         return 0
     fi
@@ -1596,6 +1707,8 @@ elif [[ ! -e /etc/NIXOS ]]; then
     if [[ $init == bsd ]]; then
         echo "== FreeBSD: the ESP"
         bsd_esp_check || exit 1
+        bsd_be_note
+        bsd_desktop_note
     fi
 fi
 
@@ -1636,14 +1749,21 @@ else
     # directory, which only the service's own start makes on Debian and Ubuntu.
     # Not on FreeBSD: it has no /run, and a /run made here would be on the
     # root, in the backup.  Its rc.d/sshd makes every host key type it is
-    # enabled for that is missing: only the fixed ed25519 one stays.
+    # enabled for that is missing: only the fixed ed25519 one stays.  15.2's
+    # makes a mldsa44-ed25519 one too (sshd_mldsa44_ed25519_enable, on by
+    # default): off, and any it made removed, where this rc.d/sshd knows it.
     if [[ $init == bsd ]]; then
         sysrc sshd_rsa_enable=NO sshd_ecdsa_enable=NO >/dev/null
+        if grep -q sshd_mldsa44_ed25519_enable /etc/rc.d/sshd 2>/dev/null; then
+            sysrc sshd_mldsa44_ed25519_enable=NO >/dev/null
+            rm -f /etc/ssh/ssh_host_mldsa44_ed25519_key /etc/ssh/ssh_host_mldsa44_ed25519_key.pub
+        fi
     else
         mkdir -p /run/sshd
     fi
     "$(command -v sshd || echo /usr/sbin/sshd)" -t
     start_service ssh sshd
+    [[ $init != bsd ]] || bsd_sshd_dns_note
     echo "== mDNS, for $SOURCE_HOST.local"
     [[ $truenas == no ]] || truenas_mdns
     start_mdns

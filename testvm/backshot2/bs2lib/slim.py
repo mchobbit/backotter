@@ -83,6 +83,12 @@ WHOLE = {
                 "90 MiB, preparation p-20261216-032458-192186 on chopin, 2026-12-16) leaves it at ram-sizes.tsv's "
                 "D 26, over the small hosts' 9.0",
 }
+# A3's sources over the ceiling (ZFS, md, more than one disk; built 2026-12-17, no proof
+# yet): whole until their first run has passed whole, so a first failure is never the
+# slim step's on a pool or an array it has never run on (docs/design/bs2-all.md, "A3-A6,
+# built").  Slimming one is then a step of its own, measured as the others were.
+A3_WHOLE = "an A3 source (ZFS, md or more than one disk), whole until its first BackShot2All run passes"
+WHOLE.update({s: A3_WHOLE for s in ("proxmox9-mirror", "truenas25", "ubuntu26-raid", "ubuntu26-zfsmirror")})
 # Read-only trees: a per-root step whose paths are all on read-only filesystems is skipped,
 # and a path rm can't remove because its filesystem is read-only is kept; each a SLIM note.
 READ_ONLY = ("a read-only filesystem is never remounted for the step (but ABRoot's root, put back at the "

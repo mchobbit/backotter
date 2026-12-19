@@ -678,7 +678,12 @@ class TestManifest(unittest.TestCase):
             os.symlink(target, p)
             os.utime(p, (when, when), follow_symlinks=False)
 
-        names = {"home/deck/.steampath": "/home/deck/.steam/sdk32/steam", "home/deck/.steampid": "/home/deck/.steam/steam.pid"}
+        # Absolute targets as steam.sh makes them, but inside the test's own
+        # root: os.walk stats each link's target, and the Mac's /home is
+        # autofs, so "/home/deck/..." went to automountd and hung for good
+        # in stat once automount wedged (self-test, 2026-12-19).
+        steam = self.root / "home/deck/.steam"
+        names = {"home/deck/.steampath": str(steam / "sdk32/steam"), "home/deck/.steampid": str(steam / "steam.pid")}
         # Others with a new mtime alone: every one still a difference.
         others = {"home/deck/.steamroot": "x", "home/deck/sub/.steampath": "x", "home/.steampath": "x"}
         for rel, target in {**names, **others}.items():

@@ -1,0 +1,33 @@
+==================
+WARNING: ThreadSanitizer: data race (pid=901)
+  Read of size 4 at 0x7b0400000010 by thread T2:
+    #0 bko_holt::sys::Reader::poll::h0123456789abcdef /w/holt/src/sys.rs:410:9 (bko_holt-1+0x10)
+    #1 bko_holt::sys::pump::{{closure}}::h0123456789abcdef /w/holt/src/sys.rs:388:13 (bko_holt-1+0x20)
+
+  Previous write of size 4 at 0x7b0400000010 by main thread:
+    #0 bko_holt::sys::Reader::stop::h0123456789abcdef /w/holt/src/sys.rs:430:9 (bko_holt-1+0x30)
+    #1 bko_holt::sys::tests::stop_ends_the_pump::h0123456789abcdef /w/holt/src/sys.rs:1900:5 (bko_holt-1+0x40)
+
+SUMMARY: ThreadSanitizer: data race /w/holt/src/sys.rs:410:9 in bko_holt::sys::Reader::poll
+==================
+==================
+WARNING: ThreadSanitizer: data race (pid=905)
+  Write of size 4 at 0x7b0400000090 by main thread:
+    #0 bko_holt::sys::Reader::stop::h0123456789abcdef /w/holt/src/sys.rs:430:9 (bko_holt-1+0x30)
+    #1 bko_holt::sys::tests::stop_ends_the_pump::h0123456789abcdef /w/holt/src/sys.rs:1900:5 (bko_holt-1+0x40)
+
+  Previous read of size 4 at 0x7b0400000090 by thread T2:
+    #0 bko_holt::sys::Reader::poll::h0123456789abcdef /w/holt/src/sys.rs:410:9 (bko_holt-1+0x10)
+    #1 bko_holt::sys::pump::{{closure}}::h0123456789abcdef /w/holt/src/sys.rs:388:13 (bko_holt-1+0x20)
+
+SUMMARY: ThreadSanitizer: data race /w/holt/src/sys.rs:430:9 in bko_holt::sys::Reader::stop
+==================
+==================
+WARNING: ThreadSanitizer: thread leak (pid=905)
+  Thread T7 (tid=920, finished) created by main thread at:
+    #0 pthread_create tsan_interceptors_posix.cpp:1022 (bko_holt-1+0x5)
+    #1 bko_holt::sys::spawn_reader::h0123456789abcdef /w/holt/src/sys.rs:300:5 (bko_holt-1+0x50)
+
+SUMMARY: ThreadSanitizer: thread leak (/w/bko_holt-1+0x5) in pthread_create
+==================
+ThreadSanitizer: reported 3 warnings

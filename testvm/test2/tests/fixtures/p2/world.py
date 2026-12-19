@@ -223,6 +223,23 @@ UEFI.add("ultramarine45")
 NEW_GUESTS.add("ultramarine45")
 PM["dnf"] += " ultramarine45"
 PM_OF["ultramarine45"] = "dnf"
+# debian14 (2026-12-16, docs/design/debian14.md "The farm guest (debian14)"): GuestTest2's and a
+# HoltTest2 source (family D), UEFI, held until its corpus dump; no SticTest2 check.
+GUESTS.append("debian14")
+UEFI.add("debian14")
+NEW_GUESTS.add("debian14")
+PM["apt"] += " debian14"
+PM_OF["debian14"] = "apt"
+# gnomeos51 and gnomeos51-tpm (2026-12-12, docs/design/gnome-os.md "What registration did"):
+# HoltTest2 sources (family Obscure, UEFI) on GN7's HoltTest1 PASS; gnomeos51 is a SticTest2
+# check too.  Not GuestTest2's yet: guest/spec.json has no entry and excludes neither, so,
+# as kdelinux, the hosts' facts name them in no guest spec (NO_GUEST_SPEC).
+NO_GUEST_SPEC = ("gnomeos51", "gnomeos51-tpm")
+GUESTS += NO_GUEST_SPEC
+UEFI |= set(NO_GUEST_SPEC)
+NEW_GUESTS |= set(NO_GUEST_SPEC)
+PM["sysupdate"] += " " + " ".join(NO_GUEST_SPEC)
+PM_OF.update({g: "sysupdate" for g in NO_GUEST_SPEC})
 T0 = 1793491200        # 2026-11-01T00:00:00Z
 ENV = {"GIT_AUTHOR_NAME": "t2", "GIT_AUTHOR_EMAIL": "t2", "GIT_COMMITTER_NAME": "t2", "GIT_COMMITTER_EMAIL": "t2",
        "GIT_AUTHOR_DATE": "2026-11-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-11-01T00:00:00Z",
@@ -395,7 +412,7 @@ class World:
                            "judge": ["testvm/test2/t2lib/guest_judge.py"], "host": ["qemu", "ovmf"], "update": False}}
         entries = {}
         for g in GUESTS:
-            if g == "freebsd15-builder" or g in HOLT_ONLY:
+            if g == "freebsd15-builder" or g in HOLT_ONLY or g in NO_GUEST_SPEC:
                 continue
             pm = PM_OF[g]
             e = {"kind": "ssh", "plat": BSD_PLAT.get(g, "linux"), "checks": {"pm": pm, "fw": "uefi" if g in UEFI else "bios",

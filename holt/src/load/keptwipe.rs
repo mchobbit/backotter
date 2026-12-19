@@ -100,7 +100,7 @@ pub(crate) fn problems(
         let (Some(d), Some(t)) = (layout.disk(src), system.disk(tgt)) else {
             continue;
         };
-        if on.is_empty() || t.blank() || (would.partition && target::is_erased(opts, t)) {
+        if on.is_empty() || t.blank() || (would.partition && target::is_erased(opts, t, sys)) {
             continue;
         }
         let path = t.path();
@@ -311,8 +311,11 @@ mod tests {
                 *self.fails.borrow_mut() = None;
                 return Err("it failed".into());
             }
-            // Close's, not boot's of what it bound into the tree.
-            let unmount = w.contains("umount") && w.ends_with(" /mnt/bko-target");
+            // Close's, not boot's of what it bound into the tree: by
+            // itself, or in close's `mountpoint -q` choice of it and
+            // umount-tree (audit r2rerun-1).
+            let unmount = w.contains("umount") && w.ends_with(" /mnt/bko-target")
+                || w.contains("then umount --recursive /mnt/bko-target;");
             if w == "wipefs --all /dev/vdb" {
                 for (n, _, _) in PARTS {
                     self.t.file(&format!("/dev/vdb{n}"), "");
@@ -397,6 +400,21 @@ mod tests {
             assert_eq!(*self.held.borrow(), held, "{a:?}");
         }
 
+        /// A is refused with nothing run by the erase gate (target.rs
+        /// `erase_gate`, in text mode too since audit mut-1): the run
+        /// would wipe a disk that carries the layout's identifiers, with
+        /// no record that load wrote it and no --erase.  As under --json
+        /// (`json_refuses_once`), that refusal stands for the target, and
+        /// the kept header's isn't said twice.
+        fn refused_erase(&self, a: &[&str]) {
+            let held = self.held.borrow().clone();
+            let (code, text, ran) = self.go(a);
+            assert_eq!((code, ran), (EXIT_PLAN_PROBLEMS, vec![]), "{a:?}: {text}");
+            assert!(text.contains("give --erase /dev/vdb to wipe it"), "{a:?}: {text}");
+            assert!(!text.contains(NO_RECORD), "{a:?}: {text}");
+            assert_eq!(*self.held.borrow(), held, "{a:?}");
+        }
+
         fn root(&self) -> Vec<u8> {
             self.held.borrow().get("cryptroot").cloned().unwrap_or_default()
         }
@@ -476,13 +494,15 @@ mod tests {
         let all = with(&["--erase", "/dev/vdb", "--through", "close", "--commit"]);
         r.ok(&all);
         std::fs::remove_dir_all(r.t.p(RUN_DIR)).unwrap();
-        r.refused(&with(&[]), NO_RECORD);
-        r.refused(&with(&["--through", "close", "--commit"]), NO_RECORD);
-        r.refused(&with(&["--only", "assemble", "--commit"]), NO_RECORD);
+        // Without --erase, the erase gate's refusal (audit mut-1) is the
+        // one said; with it, the kept header's.
+        r.refused_erase(&with(&[]));
+        r.refused_erase(&with(&["--through", "close", "--commit"]));
+        r.refused_erase(&with(&["--only", "assemble", "--commit"]));
         r.refused(&with(&["--erase", "/dev/vdb", "--only", "assemble", "--commit"]), NO_RECORD);
         r.ok(&with(&["--only", "open", "--commit"]));
         r.ok(&with(&["--only", "close", "--commit"]));
-        r.refused(&with(&["--through", "close", "--commit"]), "run --only open");
+        r.refused_erase(&with(&["--through", "close", "--commit"]));
         // --erase names it and the partition stage runs: agreed.
         let ran = r.ok(&all);
         assert_eq!(clears(&ran), 2);

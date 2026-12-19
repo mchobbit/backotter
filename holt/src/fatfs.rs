@@ -13,6 +13,8 @@
 use crate::bytes::{ByteSource, le16, le32, sub, u8_at};
 use std::cell::OnceCell;
 
+pub mod used;
+
 /// The most of the first FAT this reads into memory (a 256 MiB FAT16 has
 /// 128 KiB of it; a FAT32 of 2 TiB with 32 KiB clusters 256 MiB).
 const FAT_MAX: u64 = 16 << 20;

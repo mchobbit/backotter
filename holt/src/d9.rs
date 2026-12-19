@@ -40,8 +40,9 @@
 //! in `Mode`), to stay well under two minutes.
 //!
 //! The oracle: each call under `catch_unwind` (the panic hook silenced for
-//! the sweep's threads), timed (over a second is a failure; a watchdog
-//! aborts the run, saying what it was reading, past `HANG_ABORT`), every
+//! the sweep's threads), timed (over a second is a failure, if it is again
+//! in each of two more runs of the call; a watchdog aborts the run, saying
+//! what it was reading, past `HANG_ABORT`), every
 //! allocation over `ALLOC_CAP` aborting the run (the global allocator of
 //! this test binary), and the `MemSource` and `FileSource` results compared
 //! (the 2 TiB one is not: its end is elsewhere).
@@ -446,7 +447,7 @@ fn mdsb(s: &dyn ByteSource, sc: &Scratch) -> Option<String> {
 }
 
 /// How many of `DEV_UNITS` are `probe_all`'s probes (the rest are other readers).
-const PROBES: usize = 20;
+const PROBES: usize = 21;
 /// `probe_all`'s unit number in a case.
 const PROBE_ALL: usize = 998;
 
@@ -461,6 +462,7 @@ const DEV_UNITS: &[(&str, DevUnit)] = &[
     ("xfs", |s, _| content(probe::xfs::probe(s))),
     ("ext", |s, _| content(probe::ext::probe(s))),
     ("btrfs", |s, _| content(probe::btrfs::probe(s))),
+    ("bcache", |s, _| content(probe::bcachefs::bcache(s))),
     ("bcachefs", |s, _| content(probe::bcachefs::probe(s))),
     ("f2fs", |s, _| content(probe::f2fs::probe(s))),
     ("nilfs2", |s, _| content(probe::nilfs2::probe(s))),
@@ -685,6 +687,7 @@ fn samples() -> Vec<Sample> {
     out.push(dev("btrfs", probe::btrfs::sample::image("b", 0x371)));
     out.push(dev("f2fs", probe::f2fs::sample::image("f", 0x1)));
     out.push(dev("bcachefs", probe::bcachefs::sample::image("c", 1)));
+    out.push(dev("bcache", probe::bcachefs::sample::bcache(1)));
     out.push(dev("ufs", probe::ufs::sample::image("u")));
     out.push(dev("hammer2", probe::hammer2::sample::image()));
     out.push(dev("bfs", probe::bfs::sample::image("Haiku")));
@@ -754,8 +757,10 @@ fn sparse(img: &[u8]) -> Vec<(u64, Vec<u8>)> {
 /// here that is over `ALLOC_CAP`.
 const BIG: u64 = 2 << 40;
 
-/// Over this a call is a failure; at `HANG_ABORT` the watchdog stops the run.
+/// Over this a call is a failure (in each of `SLOW_TRIES` runs of it); at
+/// `HANG_ABORT` the watchdog stops the run.
 const SLOW: Duration = Duration::from_secs(1);
+const SLOW_TRIES: usize = 3;
 const HANG_ABORT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy)]
@@ -912,7 +917,7 @@ impl Worker<'_> {
         &mut self,
         unit: usize,
         m: Option<Mutation>,
-        f: impl FnOnce() -> Option<String>,
+        f: impl Fn() -> Option<String>,
         case: impl Fn() -> String,
     ) -> Option<Option<String>> {
         let code = m.map_or([0, 0], Mutation::code);
@@ -921,16 +926,34 @@ impl Worker<'_> {
         for (a, v) in self.slot.case.iter().zip(c) {
             a.store(v, Ordering::Relaxed);
         }
-        let start = Instant::now();
-        self.slot.since.store(
-            (start - self.t0).as_nanos().max(1) as u64,
-            Ordering::Release,
-        );
-        ARMED.set(true);
-        let r = catch_unwind(AssertUnwindSafe(f));
-        ARMED.set(false);
-        let took = start.elapsed();
-        self.slot.since.store(0, Ordering::Release);
+        let timed = |f: &dyn Fn() -> Option<String>| {
+            let start = Instant::now();
+            self.slot.since.store(
+                (start - self.t0).as_nanos().max(1) as u64,
+                Ordering::Release,
+            );
+            ARMED.set(true);
+            let r = catch_unwind(AssertUnwindSafe(f));
+            ARMED.set(false);
+            let took = start.elapsed();
+            self.slot.since.store(0, Ordering::Release);
+            (r, took)
+        };
+        let (r, mut took) = timed(&f);
+        // The first run's panic, not a re-run's.
+        let first_panic = LAST_PANIC.take();
+        // A slow call is timed again (`SLOW_TRIES` in all), its quickest
+        // run kept: a parser that is slow on these bytes is slow every
+        // time, while a loaded guest's descheduled thread or a step of its
+        // clock (holt-e2's illumos guests: a trivial cut sample's call at
+        // exactly 1000 ms, a different one each run) is not.
+        for _ in 1..SLOW_TRIES {
+            if took <= SLOW {
+                break;
+            }
+            took = took.min(timed(&f).1);
+        }
+        LAST_PANIC.set(first_panic);
         self.tally.calls += 1;
         if took > SLOW {
             self.tally

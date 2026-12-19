@@ -1,0 +1,12 @@
+{
+ "kind": "patch",
+ "harness": "S2",
+ "target": "prop.P3-quoting",
+ "budget_slot_min": 30,
+ "expect": {
+  "kind": "oracle",
+  "path_prefix": "quoting"
+ },
+ "local_test": "props::s2_p3_shell_quote",
+ "local_expect": "path=quoting"
+}

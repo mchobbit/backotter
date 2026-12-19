@@ -7,7 +7,8 @@ never the shared ~/backotter-work/testvm.
                                          (root) the source prepared for its cases, once per generation
                                          (ht1.sh's source and backup phases, BS2_PREPARE); --tools: and its
                                          tools for tier 0 (a lead's), --drop-tools: none here; older
-                                         preparations nothing uses removed
+                                         preparations nothing uses removed; a tier-0-only source (the
+                                         BSDs, illumos, Haiku, Redox) its corpus dump, no boot
   bs2-host room [SOURCE...]              (root) /bkoscratch's free bytes and each source's preparation and
                                          tools here, as JSON (bs2's space preflight)
   bs2-host prepared SOURCE --holt FILE --tier T [--rustic-sha SHA]
@@ -157,9 +158,14 @@ def generation(source):
     """gen:HEX from the guest's image-state, else img:HEX of its image (cached by size, mtime and inode);
     a slimmed source's (bs2lib/slim.py) with the slim recipe after it (+slimN), so a change to the
     recipe prepares it anew and its cases' ledger rows name the slimmed source, not the guest."""
-    from bs2lib import slim as SL
+    from bs2lib import slim as SL, sources as SRCS
     if source.startswith("run:"):
         return source
+    if source in SRCS.tier0_only():
+        g = SRCS.corpus_gen(source)   # (tier 0 only: its cases are drawn from its corpus dump, cmd_source)
+        if g is None:
+            raise OSError(f"{source}: no corpus dump (holt/tests/corpus/{source}/src.json)")
+        return g
     return base_generation(source) + SL.suffix(source)
 
 
@@ -394,6 +400,10 @@ def cmd_source(a):
     # (Readable by m, who runs the queue and the shrinker: a test guest's
     # dump stays on the host, never the Mac or the repository.)
     os.makedirs(d, mode=0o755, exist_ok=True)
+    from bs2lib import sources as SRCS
+    if src in SRCS.tier0_only():
+        print(source_from_corpus(src, d))
+        return
     with open(f"{d}/.prep.lock", "a") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)   # (one preparation of a source at a time; the second finds it ready)
         gen = generation(src)
@@ -431,6 +441,30 @@ def cmd_source(a):
             tnote = drop_tools(d, "this host runs none of its tier 0")
         pruned = prune_preps(d)
         print(f"{src}: {note}{', ' + tnote if tnote else ''}, at {gen[:16]}{pruned_words(pruned)}")
+
+
+def source_from_corpus(src, d, corpus=None):
+    """A tier-0-only source (bs2lib/sources.py "tier0": no tier 1 driver in BackShot2 yet) made
+    ready from its corpus dump: D/src.json its copy and D/gen its corpus generation
+    (sources.corpus_gen()); no boot, no preparation, no tools (its family's tier 0 is "plan").
+    Its words."""
+    from bs2lib import sources as SRCS
+    corpus = corpus or SRCS.CORPUS
+    gen = SRCS.corpus_gen(src, corpus)
+    if gen is None:
+        die(f"{src}: no corpus dump {corpus}/{src}/src.json")
+    if source_ready(src) == gen:
+        return f"{src}: ready (its corpus dump), at {gen}"
+    with open(f"{corpus}/{src}/src.json") as f:
+        text = f.read()
+    json.loads(text)
+    with open(f"{d}/src.json.part", "w") as f:
+        f.write(text)
+    os.replace(f"{d}/src.json.part", f"{d}/src.json")
+    with open(f"{d}/gen.part", "w") as f:
+        f.write(gen + "\n")
+    os.replace(f"{d}/gen.part", f"{d}/gen")
+    return f"{src}: its corpus dump, tier 0 only (no tier 1 driver yet), at {gen}"
 
 
 # ---- the tools: a copy of the source's root for tier 0's dry runs (bs2lib/tier0.py) -----

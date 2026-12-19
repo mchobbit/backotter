@@ -16,7 +16,11 @@ Modules (OG2-2 builds these; later steps add theirs):
 - sig.py       signatures (§5.2)
 - findings.py  the findings store (findings.jsonl, findings/SIG/, known.tsv)
 - dedup.py     raw findings -> SIG events and cN-findings.tsv
-- forkitem.py  fork-item dirs and PROMPT.md (§5.5)
+- forkitem.py  fork-item dirs and PROMPT.md (§5.5), t2-row items
+- regress.py   `og2 regress`: a SIG's fixture and regression test in holt or rescue (§5.4)
+- rm.py        `og2 replay`, the sweep, the replay and minimize host jobs (§5.3, §5.6)
+- bundle.py    `og2 bundle`: a cycle's bundles and their HANDOFF.md (§5.6)
+- local.py     overlaid copies, og2-replay builds and cargo test on the controller
 - ledger.py    og2 rows in t2's ledger (§6)
 - janitor.py   og2's janitor rows and the verdict its `fails` keep reads
 - guard.py     tools by absolute path and their round sha256, the wrapper, plant and overlay guards

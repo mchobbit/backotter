@@ -65,6 +65,10 @@ class Og2Case(unittest.TestCase):
         p = mock.patch.dict(os.environ, env)
         p.start()
         self.addCleanup(p.stop)
+        # no unit test ever asks a host: a word that reaches for one without a FakeRemote fails
+        r = mock.patch("og2lib.remote.Remote", NoRemote)
+        r.start()
+        self.addCleanup(r.stop)
         for k in ("OG2_WORD",):
             os.environ.pop(k, None)
 
@@ -74,6 +78,13 @@ class Og2Case(unittest.TestCase):
         with open(p, "w", encoding="utf-8") as f:
             f.write(text if isinstance(text, str) else json.dumps(text))
         return p
+
+
+class NoRemote:
+    """og2lib.remote.Remote in every Og2Case: a test that would ssh to a farm host fails instead."""
+
+    def __init__(self, *a, **k):
+        raise AssertionError("a unit test reached for a real host (og2lib.remote.Remote); give it a FakeRemote")
 
 
 class FakeRemote:

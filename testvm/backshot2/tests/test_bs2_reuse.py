@@ -23,9 +23,15 @@ TESTVM = os.path.dirname(BS2)
 HOST = os.path.join(BS2, "bs2-host")
 sys.path.insert(0, BS2)
 sys.path.insert(0, HERE)
+sys.path.append(os.path.join(TESTVM, "test2", "tests"))
 
 from bs2lib import case as C, dumpx, reuse as RU  # noqa: E402
 from test_bs2_hosts import B  # noqa: E402  (bs2, loaded by path)
+import shtools  # noqa: E402
+
+# ht1-bs2.sh runs on the Linux hosts with GNU's rm --one-file-system (BSD's has none).
+# On a Mac, Homebrew's grm first.
+shtools.gnu_first("rm")
 
 ALPINE = dumpx.load(os.path.join(BS2, "..", "..", "holt", "tests", "corpus", "alpine324", "src.json"))
 

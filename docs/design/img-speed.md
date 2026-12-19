@@ -1204,8 +1204,14 @@ from `cross:1.94.1:omnios58@06184f98220a` to `cross:1.94.1:omnios60@ee9f33ccdd06
 set in builds.json by `holt-ref.py run illumos --repin` once its reference passes.
 By hand (gcc15-20261219, a22db75's holt): the sysroot's digest was the same on all
 six build hosts; the cross build was 0da0d9a1 on five and 0d289612 on clementi,
-whose 1.94.1 has no rust-src (rustc then names std's sources by their local path in
-panic locations, not /rustc/HASH). E2 against ref-20261218-oi6's VM build on cinqcent:
+whose 1.94.1 has no rust-src: the other five have it (their tier-3 builds added it),
+and with it rustc names std's sources by that local copy in what it compiles from std
+into the program (panic locations), not by rustup's /rustc/HASH. Since then a tier-2
+build remaps that copy back (`--remap-path-prefix=SYSROOT/lib/rustlib/src/rust=/rustc/HASH`,
+HASH from `rustc -vV`), so it has the same bytes with or without rust-src; the kind
+is unchanged. freebsd from 981cea63's holt: cage (rust-src) 50fbf6a5 before and
+deb24619 after, clementi deb24619 both times. Tier 3 keeps its `/rustc/src` (it always
+has rust-src). E2 against ref-20261218-oi6's VM build on cinqcent:
 steps 0 and 1 PASS; step 2 failed twice on one test each time, d9's 1 s per-call
 ceiling (Slow, a different case each run; the native side hit it in e2fix-20261219),
 and once a test whose child's stderr split libtest's "... ok" line.

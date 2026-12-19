@@ -39,7 +39,9 @@
 # clang and ld.lld if it has them, else Debian's clang-N and lld-N (N the
 # host's newest libllvmN), downloaded with apt-get download and unpacked into
 # the cache, not installed.  Paths are remapped (--remap-path-prefix: the
-# tree is /holt in the binary).  holt/ has no dependencies, so nothing is
+# tree is /holt in the binary; tier 2: std's sources are /rustc/HASH whether
+# or not the toolchain has rust-src, so that every host gives the same
+# bytes).  holt/ has no dependencies, so nothing is
 # fetched for the build itself (cargo --offline --locked).
 #
 # The sysroot: /lib and /usr/lib (illumos: their amd64/ and gcc's runtime
@@ -81,7 +83,7 @@
 # PATH), DIR/tree the path the tests' CARGO_MANIFEST_DIR names: the tree is built
 # at TMPDIR/e2/holt, beside a docs/design/holt-json.md (a test reads it), into
 # TMPDIR/e2-target, and a guest must see all of them at those same paths (the
-# tests run bko-holt by its CARGO_BIN_EXE path).  No remapping here.
+# tests run bko-holt by its CARGO_BIN_EXE path).  The tree is not remapped here (std is).
 #
 # Exit 0 built; 1 a build or sysroot failure; 2 refused.
 set -euo pipefail
@@ -432,11 +434,19 @@ t=${TARGET//-/_}
 export "CARGO_TARGET_${t^^}_LINKER=$ccw" "CC_$t=$ccw"
 # Tier 3: std built here, for the target, with the program (rust-src's Cargo.lock: --locked).
 zstd=() offline=--offline flags=()
+rsrc=$("$rustup" run "$TC" rustc --print sysroot)/lib/rustlib/src/rust
 if [[ $TIER == 3 ]]; then
     zstd=(-Zbuild-std=std,panic_unwind) offline=""
     [[ $TC == nightly* ]] || export RUSTC_BOOTSTRAP=1   # (-Z on a stable toolchain)
-    rsrc=$("$rustup" run "$TC" rustc --print sysroot)/lib/rustlib/src/rust
     flags+=("--remap-path-prefix=$rsrc=/rustc/src" "--remap-path-prefix=$HOME/.cargo/registry/src=/cargo/registry/src")
+else
+    # rustup's std names its sources /rustc/HASH/library/..., but where the toolchain has
+    # rust-src (a host that has built tier 3 has), rustc names them by that local copy in
+    # what it compiles from std into the program (panic locations), so the bytes would
+    # differ by host (clementi's 0d289612 against 0da0d9a1, 2026-12-19): named back here.
+    hash=$("$rustup" run "$TC" rustc -vV | sed -n 's/^commit-hash: \([0-9a-f]\{40\}\)$/\1/p')
+    [[ -n $hash ]] || die "Rust $TC's rustc -vV names no commit-hash (std's /rustc/HASH)"
+    flags+=("--remap-path-prefix=$rsrc=/rustc/$hash")
 fi
 [[ $PLATFORM != openbsd ]] || flags+=(-Zcf-protection=branch)
 if [[ $mode == tests ]]; then

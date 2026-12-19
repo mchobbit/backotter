@@ -454,7 +454,8 @@ class HoltCrossSysrootLock(unittest.TestCase):
                 f.write(text)
             os.chmod(path, mode)
         put(os.path.join(home, ".cargo", "bin", "rustup"),
-            '#!/bin/sh\ncase $1 in run) echo "rustc 1.94.1 (fake)" ;; target) echo x86_64-unknown-freebsd ;; esac\n', 0o755)
+            '#!/bin/sh\ncase "$1 $4" in\n "run --print") echo /fake/sysroot ;;\n "run -vV") printf "rustc 1.94.1 (fake)\\ncommit-hash: %s\\n" ' + "ef" * 20 + ' ;;\n'
+            ' run*) echo "rustc 1.94.1 (fake)" ;;\n target*) echo x86_64-unknown-freebsd ;;\nesac\n', 0o755)
         put(os.path.join(home, ".cargo", "bin", "cargo"),
             '#!/usr/bin/env bash\nif flock -n -x "$LOCKF" true; then echo free >"$PROBE"; else echo held >"$PROBE"; fi\n'
             'mkdir -p "$CARGO_TARGET_DIR/x86_64-unknown-freebsd/release"\n'
@@ -507,8 +508,8 @@ class HoltCrossTier3(unittest.TestCase):
                 f.write(text)
             os.chmod(path, mode)
         put(os.path.join(home, ".cargo", "bin", "rustup"),
-            '#!/bin/sh\ncase "$1 $4" in\n "run --print") echo /fake/sysroot ;;\n run*) echo "rustc 1.94.1 (fake)" ;;\n'
-            ' component*) echo rust-src ;;\n target*) ;;\nesac\n', 0o755)
+            '#!/bin/sh\ncase "$1 $4" in\n "run --print") echo /fake/sysroot ;;\n "run -vV") printf "rustc 1.94.1 (fake)\\ncommit-hash: %s\\n" ' + "ef" * 20 + ' ;;\n'
+            ' run*) echo "rustc 1.94.1 (fake)" ;;\n component*) echo rust-src ;;\n target*) ;;\nesac\n', 0o755)
         put(os.path.join(home, ".cargo", "bin", "cargo"),
             '#!/usr/bin/env bash\nprintf "%s\\n" "$RUSTUP_TOOLCHAIN" "$RUSTFLAGS" "$*" "${RUSTC_BOOTSTRAP:-}" >"$PROBE"\n'
             f'mkdir -p "$CARGO_TARGET_DIR/{target}/release"\ncp "$FAKE_ELF" "$CARGO_TARGET_DIR/{target}/release/bko-holt"\n', 0o755)
@@ -556,6 +557,7 @@ class HoltCrossTier3(unittest.TestCase):
         self.assertIn("--locked", args.split())
         self.assertIn("-Zcf-protection=branch", flags.split(), "IBT landing pads, std's included (D11)")
         self.assertIn("--remap-path-prefix=/fake/sysroot/lib/rustlib/src/rust=/rustc/src", flags.split())
+        self.assertNotIn("/rustc/" + "ef" * 20, flags, "tier 3 keeps its /rustc/src (its bytes unchanged)")
         self.assertEqual(holt_e2.shape(info["out"])["load_flags"], ["E"], "execute-only, as OpenBSD's lld links")
         self.assertEqual((info["build"], info["toolchain"], info["tier"]),
                          ("cross:1.94.1:openbsd8@" + "cd" * 6, "1.94.1", 3))
@@ -587,6 +589,8 @@ class HoltCrossTier3(unittest.TestCase):
         tc, flags, args, info, tmp = self.build("illumos", "omnios60", "x86_64-unknown-illumos", dirs=(gcc,), boot="")
         self.assertEqual(tc, "1.94.1")
         self.assertIn("--offline", args.split(), "rustup's std: nothing fetched")
+        self.assertIn("--remap-path-prefix=/fake/sysroot/lib/rustlib/src/rust=/rustc/" + "ef" * 20, flags.split(),
+                      "std's sources /rustc/HASH, rust-src or not: the same bytes on every host (2026-12-19)")
         self.assertEqual((info["build"], info["sysroot_guest"], info["tier"]),
                          ("cross:1.94.1:omnios60@" + "cd" * 6, "omnios60", 2))
         sr = os.path.join(os.path.dirname(tmp), "cache", "sysroot", "omnios60")

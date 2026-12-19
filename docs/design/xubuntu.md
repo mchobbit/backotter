@@ -362,6 +362,62 @@ nothing for a QEMU machine. Still open: the LV sizing policy, a recovery
 key, the mirror, netplan's file, /cdrom (an attended install would settle
 them).
 
+## Real run on x13: PASS (2026-12-19)
+
+BackShot1 on x13 (ThinkPad X13 Gen 1, internal disk serial 214532A60C34,
+the user's OK to erase it for this run), Secure Boot off, from Bigfoot.
+Run record: `~/backotter-work/backshot1-runs/214532A60C34/ubuntu-26.04-20261219-073928`
+and the logs in `~/backotter-work/xubuntu-x13/`.
+
+- **OEM check.** x13's DMI modalias is `pn20T3S40Q00` (ThinkPad X13 Gen 1).
+  The archive's only OEM metapackage that day was `oem-qemu-meta`
+  (`dmi:*:pnUBUNTUQEMUTEST:*`), so none matched; the bootstrap log says
+  "OEM metapackages: none".
+- **Install** (`backshot1 --on x13 bootstrap bs-xubuntu xubuntu-bootstrap.sh
+  --erase-serial 214532A60C34 --input
+  cinqcent:/bkoscratch/rebuild-inputs/xubuntu2604/xubuntu-26.04.1-desktop-amd64.iso
+  --ok BKO-XUBUNTU-INSTALL-OK --limit 90 -- {SERIAL}
+  {INPUT:xubuntu-26.04.1-desktop-amd64.iso} {KEYS} {HOST}`): PASS in 15 min
+  plus the ISO's copy (208 s). LUKS2 argon2id aes-xts-plain64; the VG
+  252765536256 B with 0 free, the LV 235.4G (the LV sizing: the whole VG,
+  the user's choice 2026-12-19); kernels 7.0.0-48 and the unsigned
+  7.0.0-30; NVRAM Boot0005 "Ubuntu".
+- **First boot**: the passphrase typed once on the screen; running, no
+  failed unit, cloud-init disabled. btrfs-progs installed (for the
+  `--reformat /=btrfs` restore), and dracut remade the initrd.
+- **Stage, adopt** (family S): crypttab became `dm_crypt-0
+  UUID=e91244e2-… /backshot1/keys/disk-passphrase:LABEL=bs1-x13
+  luks,keyfile-timeout=30s`, both initrds remade; a second adopt changed
+  nothing; the restart unlocked from the drive in 56 s.
+- **Backup** (phase1): 231,993 files, 14.6 GiB, data check OK.
+- **Restores**, each followed by a boot unlocked from the drive and verify:
+
+  | | restore | result |
+  |---|---|---|
+  | R1 | plain | restore PASS; verify FAIL: `etc/lvm/archive` added |
+  | R2 | `--load-wipes` | the same |
+  | R3 | `--load-wipes --reformat /=btrfs` | the same; / is btrfs, `/swap.img` NOCOW and in use |
+  | R4 | plain, bko-holt from fix/lvm-pv-used (7fef1f55) | PASS, 11 of 11 checks, 0 unexpected |
+
+  PV, VG and LV UUIDs were the source's in every round.
+- **etc/lvm/archive** was a bko-holt fault, older than Xubuntu: load wrote
+  the vgcfgrestore file at the source's seqno, so the VG landed one above
+  it; the restored `/etc/lvm/backup` then mismatched and LVM's first
+  command archived and rewrote it. Earlier LVM rows hid it, their sources
+  already having the directory (bs1-manifest's allowance). The fix,
+  branch fix/lvm-pv-used (approved by the user 2026-12-19, pushed; the Mac
+  merges), restores the VG at the source's seqno, keeps the old behaviour
+  for fitted and thin-pool VGs, and warns at close when the seqno is
+  off. HoltTest1 `lvmfix1` on Cinqcent with it: `ubuntu26-luks` and
+  `rocky10-lvm` PASS, fsmeta 0 differences, judge 0 of 820 and 0 of 615
+  fields (judge.py ignores VG seqno, so only BackShot1 shows the fix).
+- **fwupd.conf.** R4's first verify had one more unexpected item,
+  `etc/fwupd/fwupd.conf` 0644 to 0640, nothing else of it changed: the
+  overdue `fwupd-refresh.timer` (3.5 h after the last boot) started fwupd
+  at boot, and fwupd tightens its config at its start (the file's ctime is
+  that second). bs1-manifest now expects that mode change alone (4273a65d);
+  verify again: PASS.
+
 ## Real run (the A100): not run yet
 
 Put `xubuntu-bootstrap.sh` and the ISO in `backshot1/xubuntu/` on mybig512,
@@ -383,8 +439,11 @@ S), one reboot with the drive plugged in and nothing typed, and the cycle
 
 ## Open points
 
-- The UNVERIFIED items above: the LV sizing policy, a recovery key,
+- The UNVERIFIED items above: a recovery key,
   the mirror, netplan's file, /cdrom. One attended install's
   `/var/log/installer` (curtin's configs and log) would settle most of them.
 - The real run on the A100, after the user says so (the rehearsal passed
-  2026-12-12).
+  2026-12-12; x13 passed 2026-12-19, which meets the gate's hardware run).
+- The bs-xubuntu row needs bko-holt with fix/lvm-pv-used.
+- `xubuntu-bootstrap.sh`'s tester password is random, not the fixed
+  BackShot test password.

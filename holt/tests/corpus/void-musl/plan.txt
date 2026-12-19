@@ -74,8 +74,8 @@ rm -rf /run/bko-holt/keys
 mount -o remount,atime,relatime /mnt/bko-target
 # the restored atimes (the restore stage lists them), to put back after this stage's reads
 sh -c '[ -s /run/bko-holt/atimes.before ] || { mkdir -p -m 700 /run/bko-holt && find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \) -prune -o -printf '\''%A@\t%p\0'\'' | LC_ALL=C sort -z > /run/bko-holt/atimes.before; }'
-# the restored LVM devices file, kept
-sh -c 'rm -rf /run/bko-holt/lvm-devices; [ ! -d /mnt/bko-target/etc/lvm/devices ] || { cp -a /mnt/bko-target/etc/lvm/devices /run/bko-holt/lvm-devices && touch -r /mnt/bko-target/etc/lvm /run/bko-holt/lvm-devices.parent; }'
+# the restored LVM devices file, kept (unless a boot stage that didn't end kept it)
+sh -c '[ ! -e /run/bko-holt/lvm-devices.parent ] || exit 0; rm -rf /run/bko-holt/lvm-devices /run/bko-holt/lvm-devices.new /run/bko-holt/lvm-devices.parent.new; [ ! -d /mnt/bko-target/etc/lvm/devices ] || { cp -a /mnt/bko-target/etc/lvm/devices /run/bko-holt/lvm-devices.new && touch -r /mnt/bko-target/etc/lvm /run/bko-holt/lvm-devices.parent.new && mv /run/bko-holt/lvm-devices.new /run/bko-holt/lvm-devices && mv /run/bko-holt/lvm-devices.parent.new /run/bko-holt/lvm-devices.parent; }'
 mount --rbind --make-rslave /dev /mnt/bko-target/dev
 mount --rbind --make-rslave /proc /mnt/bko-target/proc
 mount --rbind --make-rslave /sys /mnt/bko-target/sys
@@ -97,7 +97,7 @@ umount --recursive /mnt/bko-target/sys
 umount --recursive /mnt/bko-target/proc
 umount --recursive /mnt/bko-target/dev
 # the restored LVM devices file, put back
-sh -c '[ ! -d /run/bko-holt/lvm-devices ] || { rm -rf /mnt/bko-target/etc/lvm/devices && cp -a /run/bko-holt/lvm-devices /mnt/bko-target/etc/lvm/devices && touch -r /run/bko-holt/lvm-devices.parent /mnt/bko-target/etc/lvm; }'
+sh -c '[ ! -d /run/bko-holt/lvm-devices ] || { rm -rf /mnt/bko-target/etc/lvm/devices && cp -a /run/bko-holt/lvm-devices /mnt/bko-target/etc/lvm/devices && touch -r /run/bko-holt/lvm-devices.parent /mnt/bko-target/etc/lvm && rm -rf /run/bko-holt/lvm-devices /run/bko-holt/lvm-devices.parent; }'
 # the atimes this stage's reads changed, put back
 bash -c 'find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \) -prune -o -printf '\''%A@\t%p\0'\'' | LC_ALL=C sort -z > /run/bko-holt/atimes.after && LC_ALL=C comm -z -23 /run/bko-holt/atimes.before /run/bko-holt/atimes.after | bko-holt atimes-back'
 

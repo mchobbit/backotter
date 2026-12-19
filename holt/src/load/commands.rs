@@ -1566,12 +1566,21 @@ pub(crate) const DRACUT_ONE_IMAGE_TAB: &str = dracut_one_image!(tab, "", "");
 /// exit 129, 130 and 143, as dash runs no EXIT trap on a fatal signal).
 /// The cleanup ignores those three from its start, so that one arriving
 /// while it runs can't cut it short.
-pub(crate) const DRACUT_REBUILD_RESUME: &str = "c=/etc/dracut.conf.d/zz-bko-holt-resume.conf; a=; w=; g=; \
-u() { trap '' HUP INT TERM; [ -n \"$g\" ] || return 0; g=; rm -f \"$c\" && touch -r \"$w\" \"${c%/*}\"; }; \
+///
+/// A SIGKILL (bko-holt's, `TERM_GRACE` after a stop) or a power cut runs no
+/// trap (audit mut-7): so dracut.conf.d's mtime is kept in a file there,
+/// `.bko-holt-resume` (dracut reads only `*.conf`), made before the drop-in
+/// (in /tmp, then renamed in) and removed after it.  While it is there the
+/// drop-in is this script's: a run again removes it first, keeps the mtime
+/// the first run kept, and makes the drop-in again only if it is wanted.
+pub(crate) const DRACUT_REBUILD_RESUME: &str = "c=/etc/dracut.conf.d/zz-bko-holt-resume.conf; k=${c%/*}/.bko-holt-resume; a=; w=; g=; \
+u() { trap '' HUP INT TERM; [ -n \"$g\" ] || return 0; g=; rm -f \"$c\" && mv -f \"$k\" \"$w\" && touch -r \"$w\" \"${c%/*}\"; }; \
 trap 'u; [ -z \"$w\" ] || rm -f \"$w\"' EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; \
+if [ -e \"$k\" ]; then w=$(mktemp) && g=1 && rm -f \"$c\" || exit; fi; \
 for i in /boot/initramfs-*.img; do case $i in *-fallback.img) continue ;; esac; \
 if lsinitrd \"$i\" 2>/dev/null | sed -n '/^dracut modules:$/,/^=/p' | grep -qx resume; then a=1; fi; done; \
-if [ -n \"$a\" ] && [ ! -e \"$c\" ]; then w=$(mktemp) && touch -r \"${c%/*}\" \"$w\" && g=1 && printf 'add_dracutmodules+=\" resume \"\\n' > \"$c\" || exit; fi; dracut-rebuild; s=$?; \
+if [ -n \"$a\" ] && [ ! -e \"$c\" ]; then if [ -z \"$g\" ]; then w=$(mktemp) && touch -r \"${c%/*}\" \"$w\" && mv -f \"$w\" \"$k\" && w=$(mktemp) && g=1 || exit; fi; \
+printf 'add_dracutmodules+=\" resume \"\\n' > \"$c\" || exit; fi; dracut-rebuild; s=$?; \
 u || [ \"$s\" -ne 0 ] || s=1; exit \"$s\"";
 
 /// KaOS (docs/design/kaos.md): the images Limine's two entries boot,
@@ -1651,11 +1660,20 @@ pub(crate) const KAOS_DRACUT: &str = concat!(
 /// as the restored tree is the source's (in t2h-20261118T2305-edbb,
 /// mint22's and pop24's conf.d mtime differed).  A RESUME in the
 /// environment wouldn't do: what the image gets is conf.d's files.
-pub(crate) const UPDATE_INITRAMFS_RESUME: &str = "c=/etc/initramfs-tools/conf.d/zz-resume-auto; r=; w=; \
+///
+/// A stop while update-initramfs runs (no trap here) or a power cut leaves
+/// that file (audit mut-6): so conf.d's mtime is kept in a file there,
+/// `.bko-holt-resume` (conf.d/* skips it, so it is neither read nor copied
+/// into an image), made before the conf (in /tmp, then renamed in) and
+/// removed after it.  While it is there the conf is this script's: a run
+/// again removes it first, keeps the mtime the first run kept, and writes
+/// the conf again from a restored image's as a first run does.
+pub(crate) const UPDATE_INITRAMFS_RESUME: &str = "c=/etc/initramfs-tools/conf.d/zz-resume-auto; k=${c%/*}/.bko-holt-resume; r=; w=; g=; \
+if [ -e \"$k\" ]; then rm -f \"$c\" || exit; g=1; fi; \
 if [ ! -e \"$c\" ] && command -v unmkinitramfs >/dev/null; then for i in /boot/initrd.img-*; do [ -f \"$i\" ] || continue; d=$(mktemp -d) || exit; \
 unmkinitramfs \"$i\" \"$d\" 2>/dev/null; r=$(cat \"$d/conf/conf.d/zz-resume-auto\" \"$d/main/conf/conf.d/zz-resume-auto\" 2>/dev/null | sed -n 's/^RESUME=//p' | head -n 1); rm -rf \"$d\"; [ -z \"$r\" ] || break; done; fi; \
-[ -z \"$r\" ] || { w=$(mktemp) && touch -r \"${c%/*}\" \"$w\" && printf 'RESUME=%s\\n' \"$r\" > \"$c\"; } || exit; update-initramfs -u -k all; s=$?; \
-[ -z \"$w\" ] || { rm -f \"$c\" && touch -r \"$w\" \"${c%/*}\" && rm -f \"$w\"; } || [ \"$s\" -ne 0 ] || s=1; exit \"$s\"";
+[ -z \"$r\" ] || { { [ -n \"$g\" ] || { w=$(mktemp) && touch -r \"${c%/*}\" \"$w\" && mv -f \"$w\" \"$k\" && g=1; }; } && printf 'RESUME=%s\\n' \"$r\" > \"$c\"; } || exit; update-initramfs -u -k all; s=$?; \
+[ -z \"$g\" ] || { rm -f \"$c\" && w=$(mktemp) && mv -f \"$k\" \"$w\" && touch -r \"$w\" \"${c%/*}\" && rm -f \"$w\"; } || [ \"$s\" -ne 0 ] || s=1; exit \"$s\"";
 
 /// BIOS grub-install onto a disk that may end in a NILFS2 partition: `sh -c
 /// GRUB_BIOS_NILFS2 sh DISK COMMAND...` runs COMMAND with the disk's last
@@ -9200,12 +9218,19 @@ impl Builder<'_> {
         out.extend(self.rewrite_cmd(false));
         // LVM's devices file (RHEL, Fedora): LVM run in the chroot (by dracut)
         // would record the rescue system's names for the PVs in it; it's
-        // put back as restored when the chroot's work is done.
+        // put back as restored when the chroot's work is done.  Kept only
+        // when no copy is kept yet (audit cmds2-5): a boot stage that
+        // stopped or failed between the two leaves the chroot's rewrite in
+        // the tree, and a run again keeps the first run's copy, not that.
+        // The copy is made under .new names and renamed, the parent's
+        // mtime last (it says the copy is whole); the put-back removes it,
+        // and so do the restore and partition stages (exec.rs: a new tree).
         let devdir = format!("{t}/etc/lvm/devices");
         let (qdevdir, qlvm) = (shell_quote(&devdir), shell_quote(&format!("{t}/etc/lvm")));
-        out.push(Cmd::new(&["sh", "-c", &format!("rm -rf {RUN_DIR}/lvm-devices; [ ! -d {qdevdir} ] || {{ cp -a {qdevdir} {RUN_DIR}/lvm-devices && touch -r {qlvm} {RUN_DIR}/lvm-devices.parent; }}")]).why("the restored LVM devices file, kept"));
+        let kept = format!("{RUN_DIR}/lvm-devices");
+        out.push(Cmd::new(&["sh", "-c", &format!("[ ! -e {kept}.parent ] || exit 0; rm -rf {kept} {kept}.new {kept}.parent.new; [ ! -d {qdevdir} ] || {{ cp -a {qdevdir} {kept}.new && touch -r {qlvm} {kept}.parent.new && mv {kept}.new {kept} && mv {kept}.parent.new {kept}.parent; }}")]).why("the restored LVM devices file, kept (unless a boot stage that didn't end kept it)"));
         let lvm_devices_back =
-            Cmd::new(&["sh", "-c", &format!("[ ! -d {RUN_DIR}/lvm-devices ] || {{ rm -rf {qdevdir} && cp -a {RUN_DIR}/lvm-devices {qdevdir} && touch -r {RUN_DIR}/lvm-devices.parent {qlvm}; }}")]).why("the restored LVM devices file, put back");
+            Cmd::new(&["sh", "-c", &format!("[ ! -d {kept} ] || {{ rm -rf {qdevdir} && cp -a {kept} {qdevdir} && touch -r {kept}.parent {qlvm} && rm -rf {kept} {kept}.parent; }}")]).why("the restored LVM devices file, put back");
         for d in ["dev", "proc", "sys", "run"] {
             out.push(Cmd::new(&[
                 "mount",

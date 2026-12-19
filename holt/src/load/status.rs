@@ -77,6 +77,23 @@ pub fn boot_started_marker() -> String {
     format!("{RUN_DIR}/boot.started")
 }
 
+/// What the boot stage keeps in `RUN_DIR` of the restored tree for its own
+/// run and puts back at its end: LVM's devices directory and its parent's
+/// mtime (commands.rs, `boot`), with their .new names while they're made.
+/// A boot stage that stopped or failed between leaves them, and a run again
+/// keeps them, not the tree's (audit cmds2-5).  A restore or partition
+/// stage that runs removes them (exec.rs): the tree is a new one, maybe
+/// another layout's.
+pub fn boot_kept_copies() -> [String; 4] {
+    let k = format!("{RUN_DIR}/lvm-devices");
+    [
+        format!("{k}.parent"),
+        format!("{k}.parent.new"),
+        format!("{k}.new"),
+        k,
+    ]
+}
+
 /// Written with `restore_mark_text` as a committed partition, assemble or
 /// format stage begins, and removed after its last command and its
 /// settle (and the partition stage's records), before its read-back: while

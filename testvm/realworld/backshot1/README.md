@@ -1971,6 +1971,56 @@ Linux later).  Built 2026-12-09 (GN10):
   as vm-run's options give them; the recovery key from the guest's
   `recovery-key`.
 
+### Installing GNOME OS from the stick (gnomeos-bootstrap.sh)
+
+`../gnomeos-bootstrap.sh` installs GNOME OS 51.1 hands-free: upstream's raw
+pre-install from the stick (stage 1, which ERASES the disk), then, once the
+first boot answers SSH, stage 2 on the installed system.  It writes the real
+recovery key to the drive's `keys/disk-passphrase`.  Its header and
+docs/design/gnome-os.md ("GN11 bootstrap") say what each stage does;
+`gnomeos-bootstrap-qemu.sh` rehearses both (PASS, 2026-12-18).  Secure Boot
+must be off.  For x13, on the controller, the bootstrap's files from this
+branch and the driver (`backshot1`, `x13.conf`) from main.  The bootstrap
+inputs go onto the drive from the booted stick, as "Putting a bootstrap on
+the drive" does it on main:
+
+    K=~/.ssh/backshot1 B=/mnt/bs1-backup/backshot1 G=~/git/backotter-os-gnomeos/testvm
+    backshot1/backshot1 --on x13 find-rescue                # RESCUE=ADDRESS
+    rescue() { ssh -i $K/id_ed25519 -o IdentitiesOnly=yes -o HostKeyAlias=bs1-thinkpad \
+        -o UserKnownHostsFile=$K/known_hosts backotter@ADDRESS "$@"; }
+    put() { rescue "sudo sh -c 'umask 077; cat >$B/$2'" <"$1"; }
+    rescue "lsblk -dno NAME,SERIAL,TRAN"                    # 214532A60C34, nvme
+    rescue "sudo sh -c 'mkdir -p /mnt/bs1-backup; findmnt /mnt/bs1-backup || mount -t ext4 LABEL=bs1-x13 /mnt/bs1-backup; mkdir -p $B/gnomeos/repart.raw.d; mkdir -p -m 700 $B/keys'"
+    put $G/realworld/gnomeos-bootstrap.sh gnomeos/gnomeos-bootstrap.sh
+    for f in $G/gnomeos/repart.raw.d/*.conf; do put $f gnomeos/repart.raw.d/${f##*/}; done
+    put ~/backotter-work/gnomeos-iso/gnome_os_51.1-x86_64.iso gnomeos/gnome_os_51.1-x86_64.iso
+    put $K/id_ed25519.pub keys/authorized_keys
+    put $K/ssh_host_ed25519_key keys/ssh_host_ed25519_key
+    put $K/ssh_host_ed25519_key.pub keys/ssh_host_ed25519_key.pub
+    # stage 1: ERASES x13's NVMe
+    rescue "sudo bash $B/gnomeos/gnomeos-bootstrap.sh 214532A60C34 $B/gnomeos/gnome_os_51.1-x86_64.iso $B/keys x13"
+    rescue "sudo umount /mnt/bs1-backup; sudo systemctl reboot"
+    BS1_WAIT_HOST=900 backshot1/backshot1 --on x13 wait-host   # or find-host: HOST=ADDRESS
+    # stage 2, as root on GNOME OS (the same fixed host key)
+    ssh -i $K/id_ed25519 -o IdentitiesOnly=yes -o HostKeyAlias=bs1-thinkpad -o UserKnownHostsFile=$K/known_hosts root@ADDRESS \
+        "mkdir -p /mnt/bs1-backup && mount LABEL=bs1-x13 /mnt/bs1-backup && bash $B/gnomeos/gnomeos-bootstrap.sh --stage2 $B/keys x13; r=\$?; umount /mnt/bs1-backup; exit \$r"
+    backshot1/backshot1 --on x13 reboot && backshot1/backshot1 --on x13 wait-host
+
+The boot after stage 2 must open the root with no one typing ("TPM2 token
+unlocks volume" in its journal).  Then come `stage` and `adopt` as for any
+testbed.  The stick's log is `/var/log/bko-gnomeos-bootstrap.log`, stage 2's
+is `/var/log/bko-gnomeos-stage2.log` on GNOME OS.  The ISO copy is 3.7 GB.
+If x13's network drops during it (SteamOS's note), copy it onto the drive
+another way first; stage 1 checks its SHA-256 either way.
+
+Stage 2 sets the drive's earlier `keys/disk-passphrase` aside as
+`disk-passphrase.before-gnomeos-DATE` (whatever the drive had, such as the
+usual BackShot passphrase).  The next bootstrap of another system on x13
+reads `keys/disk-passphrase` as its new passphrase: put the set-aside file
+back first, or that install gets GNOME OS's recovery key instead of the
+usual one.  If stage 2 says
+`/run/bko-gnomeos-stage2 is KEPT`, the new recovery key is only there (a
+tmpfs): copy it onto the drive as it says before anything reboots.
 ## deepin 25: its immutable system
 
 docs/design/deepin.md.  `/run/ostree-booted` is there, but it is no ostree

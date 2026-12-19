@@ -3472,7 +3472,7 @@
   "unreachable": []
  },
  "notes": [
-  "not in any spec: gnomeos51"
+  "not in any spec: gnomeos51, gnomeos51-tpm"
  ],
  "set": null,
  "totals": {

@@ -13,6 +13,7 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import io
+import json
 import os
 import re
 import shutil
@@ -1675,6 +1676,157 @@ class FirstBoot(unittest.TestCase):
         rc, out = self.compare(change)
         self.assertEqual(rc, 0, out)
 
+
+
+class LvmBackup(unittest.TestCase):
+    """LVM's metadata backup and archive (lvm_ok, lvm_groups).  bko-holt before
+    fix/lvm-pv-used restored every group one above the source's seqno, and
+    the first LVM command at boot archived /etc/lvm/backup/VG and wrote it
+    anew (Xubuntu 26.04 on x13, ubuntu-26.04-20261219-073928: "added:
+    etc/lvm/archive"; AlmaLinux, Gentoo, Tumbleweed and Rocky on the A100
+    the same, hidden by EXPECTED's etc/lvm/archive/* and etc/lvm/backup/*).
+    Now a group's files may differ only where the baseline has no backup of
+    it, or the dumps (--lvm) name it: a thin pool, a fit, a seqno too small."""
+
+    ARCHIVED = ("etc/lvm/archive/vg0_00000-1611826341.vg", "etc/lvm/archive/vg0_00001-2042281237.vg")
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, "etc/lvm/lvm.conf", "config {}\n")
+        put(self.root, "etc/hostname", "x13\n")
+
+    def rewrite(self, rel, content="seqno = 4\n"):
+        p = put(self.root, rel, content)
+        t = time.time() + 100
+        os.utime(p, (t, t))
+
+    def drift(self, vg="vg0"):
+        """What LVM's check_current_backup does to a group at another seqno."""
+        for rel in self.ARCHIVED:
+            put(self.root, rel.replace("vg0", vg), "archived\n")
+        self.rewrite(f"etc/lvm/backup/{vg}")
+
+    @staticmethod
+    def group(name, seqno, thin=False, pv=21474836480, ro=False):
+        lvs = [{"name": "root", "size_bytes": pv // 2, "status": ["READ", "VISIBLE"] if ro else ["READ", "WRITE", "VISIBLE"],
+                "segments": [{"type": "striped", "extent_count": 10}]}]
+        if thin:
+            lvs.append({"name": "pool", "size_bytes": pv // 4, "segments": [{"type": "thin-pool", "metadata": "pool_tmeta"}]})
+        return {"name": name, "seqno": seqno, "physical_volumes": [{"id": f"pv-{name}", "dev_size_bytes": pv, "pe_count": pv // 4194304}],
+                "logical_volumes": lvs}
+
+    def dumps(self, src, dst):
+        paths = []
+        for n, groups in (("layout.json", src), ("after.json", dst)):
+            p = self.t / n
+            p.write_text(json.dumps({"storage": {"lvm": {"volume_groups": groups}}}))
+            paths.append(str(p))
+        return tuple(paths)
+
+    def compare(self, change, lvm=None):
+        a, b = self.t / "a.tsv", self.t / "b.tsv"
+        with mock.patch.object(M, "xattrs", lambda p: "-"):
+            M.write(str(self.root), str(a))
+            change()
+            M.write(str(self.root), str(b))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b), lvm=lvm)
+        return rc, buf.getvalue()
+
+    def test_drift_fails(self):
+        """main's bko-holt on x13: the backup the source had, archived and written anew."""
+        put(self.root, "etc/lvm/backup/vg0", "seqno = 3\n")
+        rc, out = self.compare(self.drift, self.dumps([self.group("vg0", 3)], [self.group("vg0", 4)]))
+        self.assertEqual(rc, 1, out)
+        for line in ("added: etc/lvm/archive", "changed: etc/lvm/backup/vg0", *(f"added: {p}" for p in self.ARCHIVED)):
+            self.assertIn(line + "\n", out)
+        self.assertIn("LVM: vg0: seqno 3 in the source's dump, 4 restored\n", out)
+
+    def test_drift_fails_without_dumps(self):
+        put(self.root, "etc/lvm/backup/vg0", "seqno = 3\n")
+        rc, out = self.compare(self.drift)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("changed: etc/lvm/backup/vg0\n", out)
+
+    def test_kept_seqno_passes(self):
+        put(self.root, "etc/lvm/backup/vg0", "seqno = 3\n")
+        rc, out = self.compare(lambda: None, self.dumps([self.group("vg0", 3)], [self.group("vg0", 3)]))
+        self.assertEqual(rc, 0, out)
+
+    def test_backup_gone_fails(self):
+        put(self.root, "etc/lvm/backup/vg0", "seqno = 3\n")
+        rc, out = self.compare(lambda: (self.root / "etc/lvm/backup/vg0").unlink(),
+                               self.dumps([self.group("vg0", 3, thin=True)], [self.group("vg0", 9, thin=True)]))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("missing: etc/lvm/backup/vg0\n", out)
+
+    def test_thin_group(self):
+        """vanilla3's vos-root: lvcreate's commits leave it above the source's (10 -> 18)."""
+        put(self.root, "etc/lvm/backup/vg0", "seqno = 10\n")
+        put(self.root, "etc/lvm/archive/vg0_00000-1.vg", "old\n")
+        rc, out = self.compare(lambda: (self.drift(), (self.root / "etc/lvm/archive/vg0_00000-1.vg").unlink()),
+                               self.dumps([self.group("vg0", 10, thin=True)], [self.group("vg0", 18, thin=True)]))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("LVM: vg0: seqno 10 in the source's dump, 18 restored; a thin pool, so LVM may write", out)
+
+    def test_fitted_group_and_a_held_one(self):
+        """--fit-largest grew vg0's PV: its backup may be written anew; data's may not."""
+        for vg in ("vg0", "data"):
+            put(self.root, f"etc/lvm/backup/{vg}", "seqno = 3\n")
+        lvm = self.dumps([self.group("vg0", 3), self.group("data", 5)], [self.group("vg0", 4, pv=22548578304), self.group("data", 6)])
+        rc, out = self.compare(self.drift, lvm)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("LVM: vg0: seqno 3 in the source's dump, 4 restored; fitted", out)
+        rc, out = self.compare(lambda: self.drift("data"), lvm)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("changed: etc/lvm/backup/data\n", out)
+        self.assertNotIn("etc/lvm/backup/vg0\n", out)
+
+    def test_small_seqno(self):
+        """A read-only LV's lvchange and vgcfgrestore's commit: seqno 1 lands at 2."""
+        put(self.root, "etc/lvm/backup/vg0", "seqno = 1\n")
+        rc, out = self.compare(self.drift, self.dumps([self.group("vg0", 1, ro=True)], [self.group("vg0", 2, ro=True)]))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("seqno 1 below load's 2", out)
+
+    def test_no_backup_in_the_baseline(self):
+        """An installer's disk whose system never wrote a backup: LVM's first is its own."""
+        rc, out = self.compare(lambda: (put(self.root, "etc/lvm/backup/vg0", "seqno = 4\n"), self.drift()))
+        self.assertEqual(rc, 0, out)
+
+    def test_one_group_without_a_backup(self):
+        """vg0's backup in the baseline, data's not: data's first backup is expected, vg0's rewrite isn't."""
+        put(self.root, "etc/lvm/backup/vg0", "seqno = 3\n")
+        rc, out = self.compare(lambda: (put(self.root, "etc/lvm/backup/data", "seqno = 2\n"),
+                                        put(self.root, "etc/lvm/archive/data_00000-7.vg", "x\n")))
+        self.assertEqual(rc, 0, out)
+        rc, out = self.compare(self.drift)
+        self.assertEqual(rc, 1, out)
+
+    def test_unreadable_dumps_excuse_nothing(self):
+        put(self.root, "etc/lvm/backup/vg0", "seqno = 3\n")
+        rc, out = self.compare(self.drift, (str(self.t / "nope.json"), str(self.t / "nope2.json")))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("unreadable, so no group is excused", out)
+
+    def test_command_line(self):
+        put(self.root, "etc/lvm/backup/vg0", "seqno = 10\n")
+        a, b = self.t / "a.tsv", self.t / "b.tsv"
+        lvm = self.dumps([self.group("vg0", 10, thin=True)], [self.group("vg0", 18, thin=True)])
+        with mock.patch.object(M, "xattrs", lambda p: "-"):
+            M.write(str(self.root), str(a))
+            self.drift()
+            M.write(str(self.root), str(b))
+        for args, want in (([], 1), (["--lvm", *lvm], 0), (["--reformatted", "--lvm", *lvm], 0), (["--lvm", *lvm, "--reformatted"], 0)):
+            with mock.patch.object(sys, "argv", ["bs1-manifest", "--compare", str(a), str(b), *args]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(M.main(), want, args)
+        with mock.patch.object(sys, "argv", ["bs1-manifest", "--compare", str(a), str(b), "--lvm", lvm[0]]), \
+                self.assertRaises(SystemExit):
+            M.main()
 
 
 class KaosLimine(unittest.TestCase):

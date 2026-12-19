@@ -360,14 +360,43 @@ def cmd_api(va, vb, plat=""):
     return 0 if not bad else 1
 
 
-TEST_LINE = re.compile(r"^test (\S+) \.\.\. (ok|FAILED|ignored)\b")
+TEST_LINE = re.compile(r"^test (\S+) \.\.\. (.*)$")
+RESULT_TOKEN = re.compile(r"^(ok|FAILED|ignored)")         # right after "test NAME ... "
+LATE_RESULT = re.compile(r"(?:^|\W)(ok|FAILED|ignored)$")   # a line that a stray write came before
 RESULT_LINE = re.compile(r"^test result: (ok|FAILED)\.")   # libtest's last line: the run finished
+
+
+def parse_libtest(lines):
+    """({test: ok|FAILED|ignored}, finished) from libtest's output.  A test's children write
+    to the fds libtest's capture doesn't take, so their output can land between libtest's
+    "test NAME ... " and its result (e2b, illumos, 2026-12-19: a child cat's stderr, the "ok"
+    on the next line): a test line with no result waits for the next line that is, or ends
+    in, one.  libtest writes nothing else in between, so another test line or the run's end
+    leaves it missing."""
+    t, done, pending = {}, False, None
+    for line in lines:
+        line = line.rstrip("\r\n")
+        m = TEST_LINE.match(line)
+        if m:
+            rest = m.group(2)
+            r = RESULT_TOKEN.match(rest) or LATE_RESULT.search(rest.rstrip())
+            if r:
+                t[m.group(1)], pending = r.group(1), None
+            else:
+                pending = m.group(1)
+        elif RESULT_LINE.match(line):
+            done, pending = True, None
+        elif pending:
+            r = RESULT_TOKEN.match(line) or LATE_RESULT.search(line.rstrip())
+            if r:
+                t[pending], pending = r.group(1), None
+    return t, done
 
 
 def test_results(d):
     """{binary: {test: ok|FAILED|ignored}}, {binary: rc} and the set of binaries whose run
     finished (libtest's "test result:" line) from D/tests.tsv (NAME RC SECS) and D/NAME.log
-    (libtest's output)."""
+    (libtest's output; holt-e2.sh puts stderr apart, in D/NAME.err)."""
     res, rcs, done = {}, {}, set()
     try:
         with open(os.path.join(d, "tests.tsv")) as f:
@@ -379,12 +408,9 @@ def test_results(d):
         t = {}
         try:
             with open(os.path.join(d, r[0] + ".log"), errors="replace") as f:
-                for line in f:
-                    m = TEST_LINE.match(line)
-                    if m:
-                        t[m.group(1)] = m.group(2)
-                    elif RESULT_LINE.match(line):
-                        done.add(r[0])
+                t, fin = parse_libtest(f)
+            if fin:
+                done.add(r[0])
         except OSError:
             pass
         res[r[0]] = t

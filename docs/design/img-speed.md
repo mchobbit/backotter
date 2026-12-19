@@ -1152,7 +1152,7 @@ reservation:
 |---|---|---|---|---|
 | freebsd | x86_64-unknown-freebsd | rustup, tier 2 | pinned 1.94.1 | from freebsd14 (so it runs on 14 and 15, as today) |
 | netbsd | x86_64-unknown-netbsd | rustup, tier 2 | pinned 1.94.1 | netbsd11 |
-| illumos | x86_64-unknown-illumos | rustup, tier 2 | pinned 1.94.1 | omnios58 |
+| illumos | x86_64-unknown-illumos | rustup, tier 2 | pinned 1.94.1 | omnios60 (omnios58 until 2026-12-19) |
 | openbsd | x86_64-unknown-openbsd | tier 3: `-Zbuild-std` | pinned 1.94.1 with its rust-src (as built, I11: not a nightly) | openbsd8 (libc.so of that release: OpenBSD binaries link libc dynamically) |
 | dragonfly | x86_64-unknown-dragonfly | tier 3: `-Zbuild-std` | pinned 1.94.1 with its rust-src (as built, I11) | dragonfly6, copied as the others are (not the `dragonfly-cross` cache, whose lock is build-rustic.sh's) |
 | haiku | x86_64-unknown-haiku | tier 3 | needs Haiku's own cross GCC and libroot | **stays a VM build** (D9) |
@@ -1170,8 +1170,9 @@ copy; bko-rescue's `HOLT_CRATE=rescue` waits until it ships. The sysroot comes
 from the image the VM build builds in, `vms-bko-build/VM-rust.qcow2` (else the
 test guest), because the test guests of NetBSD and OmniOS lack the comp set and
 the C runtime objects a link needs. It holds `/lib` and `/usr/lib`; for illumos,
-their `amd64/`, gcc 14's runtime in `/usr/gcc/14/lib/amd64`, and its crt
-objects and libgcc from `/opt/gcc-14`. It is cached in `WORK/holt-cross/sysroot/VM`
+their `amd64/`, gcc's runtime in `/usr/gcc/N/lib/amd64`, and its crt
+objects and libgcc from `/opt/gcc-N` (N 15 from omnios60's test guest since
+2026-12-19, below; 14 from omnios58's build image before). It is cached in `WORK/holt-cross/sysroot/VM`
 and named by a digest of its files. A build holds the cache's lock
 (`CACHE/.lock-VM`) shared to its end and a maker holds it exclusive, so a sysroot
 is never replaced under a build that links against it and that names its digest
@@ -1186,8 +1187,34 @@ unpacked into the cache. NetBSD's link names `/usr/libexec/ld.elf_so`, as its
 gcc does (clang's default is the one in /libexec). illumos links through a
 wrapper that turns the Solaris-ld arguments of clang's Solaris driver (`-C`,
 `-z ignore` and `-z record`, the default interpreter) into lld's. It passes
-`--gcc-install-dir` at /opt/gcc-14 and `-rpath /usr/gcc/14/lib/amd64`, as the VM
-build's gcc does.
+`--gcc-install-dir` at /opt/gcc-15 and `-rpath /usr/gcc/15/lib/amd64`, as the VM
+build's gcc does (gcc 14's until 2026-12-19).
+
+*illumos's sysroot moved to omnios60 (user, 2026-12-19).* The VM build has
+built on omnios60 since 2026-11-27, whose `ooce/developer/rust` on r151060
+depends on `developer/gcc15`, so its gcc links with gcc 15 and its runpath is
+`/usr/gcc/15/lib/amd64`. The cross build's sysroot was still omnios58's build
+image with gcc 14, `-rpath /usr/gcc/14/lib/amd64`, so E2's step 0 failed on
+the runpath alone (ref-20261218-oi6, and e2fix-20261219 on cinqcent). The
+sysroot is now omnios60's: it has no build image, so it comes from the test
+guest, which has Rust and gcc 15 already (`pkg install developer/gcc15` is
+"nothing to do"), and the link takes `/opt/gcc-15` and `/usr/gcc/15/lib/amd64`.
+holt-e2.sh's step 0 reads that sysroot (its XVM is gone). The pinned kind moves
+from `cross:1.94.1:omnios58@06184f98220a` to `cross:1.94.1:omnios60@ee9f33ccdd06`,
+set in builds.json by `holt-ref.py run illumos --repin` once its reference passes.
+By hand (gcc15-20261219, a22db75's holt): the sysroot's digest was the same on all
+six build hosts; the cross build was 0da0d9a1 on five and 0d289612 on clementi,
+whose 1.94.1 has no rust-src: the other five have it (their tier-3 builds added it),
+and with it rustc names std's sources by that local copy in what it compiles from std
+into the program (panic locations), not by rustup's /rustc/HASH. Since then a tier-2
+build remaps that copy back (`--remap-path-prefix=SYSROOT/lib/rustlib/src/rust=/rustc/HASH`,
+HASH from `rustc -vV`), so it has the same bytes with or without rust-src; the kind
+is unchanged. freebsd from 981cea63's holt: cage (rust-src) 50fbf6a5 before and
+deb24619 after, clementi deb24619 both times. Tier 3 keeps its `/rustc/src` (it always
+has rust-src). E2 against ref-20261218-oi6's VM build on cinqcent:
+steps 0 and 1 PASS; step 2 failed twice on one test each time, d9's 1 s per-call
+ceiling (Slow, a different case each run; the native side hit it in e2fix-20261219),
+and once a test whose child's stderr split libtest's "... ok" line.
 
 In the first HoltTest2 run (t2h-20261127T0733-d2dd) the cross builds took
 1.5-1.7 min each, including a first sysroot and toolchain fetch on each host,

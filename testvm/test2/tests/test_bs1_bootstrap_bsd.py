@@ -72,11 +72,12 @@ class Refusals(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertRegex(r.stderr, r"this is \w+, not FreeBSD")
 
-    def test_release_152_taken(self):
+    def test_releases_taken(self):
         # Past the release's REPAIRS, to the first check of this machine.
-        r = self.run_it("--release", "15.2", "S", "zfs", "/m", "/k", "a100")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertRegex(r.stderr, r"this is \w+, not FreeBSD")
+        for rel in ("15.2", "15.1"):
+            r = self.run_it("--release", rel, "S", "zfs", "/m", "/k", "a100")
+            self.assertNotEqual(r.returncode, 0, rel)
+            self.assertRegex(r.stderr, r"this is \w+, not FreeBSD", rel)
 
     def test_unknown_release_refused(self):
         for rel in ("14.3", "15.3", "15", ""):
@@ -93,9 +94,10 @@ class Refusals(unittest.TestCase):
 
 
 class Releases(unittest.TestCase):
-    """--release (15.1, the default, or 15.2): the repairs each needs are
-    flags, none dropped; the media must be that release's; the setup part
-    turns 15.2's fourth host key type off by the new system's rc.d/sshd."""
+    """--release (15.2, the default since 2026-12-19, or 15.1): the repairs
+    each needs are flags, none dropped; the media must be that release's;
+    the setup part turns 15.2's fourth host key type off by the new
+    system's rc.d/sshd."""
 
     text = (RW / "freebsd-bootstrap.sh").read_text()
 
@@ -105,6 +107,27 @@ class Releases(unittest.TestCase):
         for rel in ("15.1", "15.2"):
             row = re.search(rf"^{re.escape(rel)}\) (.*) ;;$", table, re.M).group(1)
             self.assertEqual(row, "FIX_UMOUNT=1 FIX_BOOTPOOL=1 FIX_ESP_LATE=1", rel)
+
+    def test_default_is_152(self):
+        # 15.2 passed every layout on the A100 (2026-12-19); 15.1 by --release.
+        i = self.text.index("# The checks, in the foreground, then the start.\n")
+        self.assertIn('REL=15.2\nif [ "${1:-}" = --release ]; then\n    REL=${2:?$USAGE}', self.text[i:])
+        self.assertNotIn("REL=15.1", self.text)
+
+    def test_qemu_rehearsal_default_and_media(self):
+        # freebsd-bootstrap-qemu.sh: FREEBSD_RELEASE 15.2 by default, its
+        # media-15.2; 15.1's freebsd/media; --release always named.
+        q = (RW / "freebsd-bootstrap-qemu.sh").read_text()
+        i = q.index("REL=${FREEBSD_RELEASE:-15.2}\n")
+        part = q[i:q.index("[[ $REL != 15.1 ]] || MEDIA_SUB=media\n", i)] + "[[ $REL != 15.1 ]] || MEDIA_SUB=media\n"
+        for env, want in ((None, "15.2|media-15.2|--release 15.2 "), ("15.2", "15.2|media-15.2|--release 15.2 "),
+                          ("15.1", "15.1|media|--release 15.1 ")):
+            e = {k: v for k, v in os.environ.items() if k != "FREEBSD_RELEASE"}
+            if env:
+                e["FREEBSD_RELEASE"] = env
+            r = subprocess.run([BASH, "-c", part + 'printf "%s|%s|%s" "$REL" "$MEDIA_SUB" "$REL_ARG"'],
+                               capture_output=True, text=True, env=e, timeout=10)
+            self.assertEqual((r.returncode, r.stdout), (0, want), env)
 
     def test_media_checked_against_the_release(self):
         self.assertIn('[ ! -s "$MEDIA/offline/FreeBSD-runtime-$REL.pkg" ]', self.text)

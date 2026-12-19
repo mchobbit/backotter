@@ -13,15 +13,16 @@ stick's copy, the NVMe disk (BKOBSDNVME01) with that layout installed, the
 lane drive (BKOBSDLANE01) formatted and staged with the memstick's
 repository, the stand-in mybig512 (012345678921: GPT, XFS, its GUID in
 NEVER_PARTUUIDS), and OVMF's variables with the install's FreeBSD entry.
---no-bootstrap: WORK_DIR holds that already.  --release 15.2 installs
-FreeBSD 15.2 (15.1, the default): freebsd-bootstrap-qemu.sh's
-FREEBSD_RELEASE (MEDIA_DIR then holds 15.2's memstick and its checksums,
-its repository goes to the drive's backshot1/freebsd/media-15.2), and every
-FreeBSD layout's bootstrap here gets --release 15.2 and that media; each
-source is checked to be that release (freebsd-version -u), with the fixed
-ed25519 host key its only one (15.2's rc.d/sshd makes a mldsa44-ed25519 one
-too unless it is off), and its run named freebsd-15.2-.  The stick stays the
-15.1-based image.
+--no-bootstrap: WORK_DIR holds that already.  --release R: the FreeBSD
+release the FreeBSD layouts install, 15.2 (the default since 2026-12-19)
+or 15.1: freebsd-bootstrap-qemu.sh's FREEBSD_RELEASE (MEDIA_DIR holds that
+release's memstick and its checksums; 15.2's repository goes to the
+drive's backshot1/freebsd/media-15.2, 15.1's to backshot1/freebsd/media),
+and every FreeBSD layout's bootstrap here gets --release R and that media;
+each source is checked to be that release (freebsd-version -u), with the
+fixed ed25519 host key its only one (15.2's rc.d/sshd makes a
+mldsa44-ed25519 one too unless it is off), and its run named
+freebsd-R-.  The stick stays the 15.1-based image.
 
 Then one QEMU, the A100 in small: the NVMe, the stick and the lane drive on
 EHCI all plugged in, no bootindex, so OVMF boots by its NVRAM alone (with a
@@ -133,7 +134,7 @@ LAYOUTS = ("zfs", "ufs", "zfs-geli", "zfs-bootpool-geli", "ghostbsd-zfs")
 ALL = ("zfs", "ufs", "zfs-geli")
 B = "/mnt/bs1-backup/backshot1"
 # freebsd-bootstrap.sh's --release: the releases it knows, and its default.
-RELEASES, DEFAULT_RELEASE = ("15.1", "15.2"), "15.1"
+RELEASES, DEFAULT_RELEASE = ("15.1", "15.2"), "15.2"
 RESCUE_LABEL, OS_LABEL = "BKO rescue", "FreeBSD"
 # The installs' labels: FreeBSD's and GhostBSD's (ghostbsd-bootstrap.sh).
 OS_LABELS = ("FreeBSD", "GhostBSD")
@@ -209,10 +210,11 @@ def os_entries(nv):
 
 def media_for(release):
     """The drive's media directory for RELEASE's repository, and the
-    bootstrap's option for it: 15.1's as before (freebsd/media, none)."""
-    if release == DEFAULT_RELEASE:
-        return f"{B}/freebsd/media", ""
-    return f"{B}/freebsd/media-{release}", f"--release {release} "
+    bootstrap's option for it, always named (its default is 15.2 since
+    2026-12-19).  15.1's is freebsd/media, from before --release; another
+    release's freebsd/media-RELEASE."""
+    media = f"{B}/freebsd/media" if release == "15.1" else f"{B}/freebsd/media-{release}"
+    return media, f"--release {release} "
 
 
 def release_facts(out, release):
@@ -230,7 +232,8 @@ def bootstrap_for(layout, stock_esp=False, release=None):
     """How the stick installs LAYOUT: its command, its exit and output
     files, the line that says it ended well, its NVRAM line, and how long
     to wait (seconds).  STOCK_ESP: GhostBSD's ESP as a stock install has it
-    (the bootstrap's --stock-esp).  RELEASE: FreeBSD's (15.1 unless named)."""
+    (the bootstrap's --stock-esp).  RELEASE: FreeBSD's (DEFAULT_RELEASE
+    unless named)."""
     if layout.startswith("ghostbsd-"):
         return {"cmd": f"mdo sh {B}/ghostbsd/ghostbsd-bootstrap.sh {SERIAL} {layout[len('ghostbsd-'):]} {B}/ghostbsd/media {B}/keys a100"
                        + (" --stock-esp" if stock_esp else ""),
@@ -1024,7 +1027,7 @@ def main():
                     "which trims and checks it as it would pkg's, not built anew")
     ap.add_argument("--no-bootstrap", action="store_true", help="WORK_DIR holds freebsd-bootstrap-qemu.sh's output for the first layout")
     ap.add_argument("--release", default=DEFAULT_RELEASE, choices=RELEASES,
-                    help="the FreeBSD release the FreeBSD layouts install (freebsd-bootstrap.sh --release; 15.1 the default)")
+                    help="the FreeBSD release the FreeBSD layouts install (freebsd-bootstrap.sh --release; 15.2 the default)")
     ap.add_argument("--stock-esp", action="store_true", help="GhostBSD's layouts with a stock install's ESP: no fstab line, not mounted "
                     "(ghostbsd-bootstrap.sh --stock-esp; bko-holt keeps it as an image)")
     a = ap.parse_args()

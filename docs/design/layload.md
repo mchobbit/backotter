@@ -130,8 +130,10 @@ each target's size and kernel serial and WWID (device/serial or the
 block device's own serial, as virtio-blk gives it; device/wwid or its
 own wwid), which must be the same now, and a target with neither must be
 blank or as that stage leaves a disk (the layout's table, nothing on it
-or its partitions), so another used disk that came up under the kernel
-name is still refused.  `format` first unmounts the btrfs top levels and
+or its partitions, and zeros where the stage zeroes each partition
+before its sfdisk: the first 4 MiB and the last 1 MiB), so another used
+disk that came up under the kernel name is still refused, a copy of the
+table over data no probe names too.  `format` first unmounts the btrfs top levels and
 keystore that attempt left mounted.
 The boot stage likewise removes `boot.done` as it begins (audit
 rewrite-6), and writes `boot.started` with the copy marks' text.  Once
@@ -1033,7 +1035,12 @@ The tool erases disks.  So:
    partition stage runs: --erase and no record that load wrote this table",
    or "wiped this disk"), and status shows the stage not done (or partly,
    for some of the disks).  A rerun after the stage, in the same session,
-   finds the records, so it lets go of nothing and refuses nothing.
+   finds the records, so it lets go of nothing and refuses nothing.  A
+   record of a target with neither serial nor WWID names it by kernel
+   name and size alone: the erase gate takes it only while that target
+   still carries the table the record says (each partition at its
+   sectors), so another disk of that size that came up under the name is
+   refused without `--erase`.
    RUN_DIR is a tmpfs: a reboot forgets the records along with the
    session's mounts, imports and activations, so after one the disks count
    as found again and `--erase` starts over; so does a disk that comes back

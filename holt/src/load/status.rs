@@ -2598,6 +2598,16 @@ mod tests {
         assert_eq!(restore(&v), ("done".to_string(), String::new()));
         assert_eq!(v.bool_at(&["marks", "restore_complete"]), Some(true));
         golden("copy-done", &v);
+        // Text mode, this layout's start mark and no complete one (a restore
+        // that exited 1 with files lost, B1): partly, not "done, next:
+        // boot".
+        let done_mark = mark(&l, &s);
+        let _ = std::fs::remove_file(t.p(&restore_done_marker()));
+        let (_, ptext, _) = crate::load::run(&opts_j(&a), &l, &s);
+        assert!(ptext.contains("restore    partly"), "{ptext}");
+        assert!(ptext.contains("began and didn't end"), "{ptext}");
+        assert!(!ptext.contains("next: boot"), "{ptext}");
+        t.file(&restore_done_marker(), done_mark);
         // Text mode's rows: done with both marks, as with none.
         let (_, text2, _) = crate::load::run(&opts_j(&a), &l, &s);
         assert_eq!(text, text2);

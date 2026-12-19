@@ -197,6 +197,10 @@ fn err_redacted(err: &[u8]) -> String {
     plan::text_repo_redacted(&String::from_utf8_lossy(err)).into_owned()
 }
 
+/// How many of the files an archiver could not restore a failure's text
+/// names (the log has every one).
+const LOST_FILES_SHOWN: usize = 10;
+
 /// ERR's last 5 lines: a failed command's `tail`.
 fn stderr_tail(err: &str) -> Vec<&str> {
     let mut tail: Vec<&str> = err.lines().rev().take(5).collect();
@@ -237,6 +241,37 @@ fn failed_text(
         None
     };
     let mut text = format!("{prog} failed ({status})");
+    // rustic-bko's exit 1: it restored what it could and names each file it
+    // could not, one `[ERROR] restore PATH: contents not restored` line
+    // each, above its "Some additional details / Backtrace" lines; the
+    // names say more than those lines (B1's VM check).
+    let lost = if c.archiver {
+        crate::sftp::archiver_lost_files(err)
+    } else {
+        Vec::new()
+    };
+    if !lost.is_empty() {
+        text.push_str(&format!(
+            ": the contents of {} {} could not be restored, so {} no contents on the target:",
+            lost.len(),
+            if lost.len() == 1 { "file" } else { "files" },
+            if lost.len() == 1 { "it has" } else { "they have" },
+        ));
+        for f in lost.iter().take(LOST_FILES_SHOWN) {
+            text.push_str("\n    ");
+            text.push_str(f);
+        }
+        if lost.len() > LOST_FILES_SHOWN {
+            text.push_str(&format!(
+                "\n    ... and {} more; the log names every one",
+                lost.len() - LOST_FILES_SHOWN
+            ));
+        }
+        text.push_str(
+            "\n    To find what is damaged in the repository, run `rustic-bko check --read-data` on it.",
+        );
+        return text;
+    }
     if let Some(k) = cause {
         text.push_str(": ");
         text.push_str(&k);
@@ -3134,6 +3169,40 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(e, "sh failed (exit status: 1):\n    subprocess ssh: Host key verification failed.");
+    }
+
+    /// rustic-bko's exit 1 (B1): the failure names the files it could not
+    /// restore (and how many), not its "Some additional details" lines, and
+    /// points to `check --read-data`; more than the shown few are counted;
+    /// another command's stderr with the same lines is as before.
+    #[test]
+    fn an_archiver_failure_names_the_files_it_could_not_restore() {
+        let t = Tree::new("load-exec-lost-files");
+        let err = "[ERROR] restore srv/b1/big3.bin: contents not restored: blob d212f979 from pack bcb8f0a3 not decrypted: `rustic_core` experienced an error related to `cryptographic operations`.\nerror: `rustic_core` experienced an error related to `restore`.\n\nMessage:\nThe contents of `1` files could not be restored; see the errors above.\n\nSome additional details ...\n\nBacktrace:\ndisabled backtrace (set 'RUST_BACKTRACE=\"1\"' environment variable to enable)\n";
+        t.file("/err", err);
+        let script = format!("cat {} >&2; exit 1", t.p("/err").display());
+        let s = Sys::host();
+        let e = run_cmd(&Cmd::new(&["sh", "-c", &script]).archiver(), &mut None, &s).unwrap_err();
+        assert_eq!(
+            e,
+            "sh failed (exit status: 1): the contents of 1 file could not be restored, so it has no contents on the target:\n    srv/b1/big3.bin\n    To find what is damaged in the repository, run `rustic-bko check --read-data` on it."
+        );
+        assert!(!e.contains("Backtrace"), "{e}");
+        // Many: the first LOST_FILES_SHOWN, then a count.
+        let many: String = (0..13)
+            .map(|i| format!("[ERROR] restore d/f{i}: contents not restored: blob x\n"))
+            .collect();
+        t.file("/err2", &many);
+        let script = format!("cat {} >&2; exit 1", t.p("/err2").display());
+        let e = run_cmd(&Cmd::new(&["sh", "-c", &script]).archiver(), &mut None, &s).unwrap_err();
+        assert!(e.contains("the contents of 13 files could not be restored, so they have no contents"), "{e}");
+        assert!(e.contains("\n    d/f9\n"), "{e}");
+        assert!(!e.contains("d/f10"), "{e}");
+        assert!(e.contains("... and 3 more; the log names every one"), "{e}");
+        // Not the archiver: its stderr is as it was.
+        let e = run_cmd(&Cmd::new(&["sh", "-c", &script]), &mut None, &s).unwrap_err();
+        assert!(e.contains("[ERROR] restore d/f12"), "{e}");
+        assert!(!e.contains("check --read-data"), "{e}");
     }
 
     /// With no ssh reason, the archiver's failure says rustic-bko's own

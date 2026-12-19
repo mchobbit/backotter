@@ -9322,10 +9322,18 @@ fn vg_restored_at_the_source_seqno() {
     let t = written(&ro_skip);
     assert!(t.contains("\tseqno = 0\n"), "{t}");
     // Close checks the seqno, after the lvchanges (closers run last
-    // first), before vgchange -an; a note, never a failure.
+    // first), before vgchange -an; a warning, never a failure.
     let (cl, _) = vg_plan(&ro_skip);
     let check = cl.iter().position(|c| c.contains("vg_seqno")).unwrap();
-    assert!(cl[check].contains("[ \"$n\" = 3 ] || printf "), "{cl:?}");
+    assert!(
+        cl[check].contains("[ \"$n\" = 3 ] || printf 'warning: "),
+        "{cl:?}"
+    );
+    assert!(
+        cl[check].contains(") || { echo 'warning: volume group vg0: vgs failed"),
+        "{cl:?}"
+    );
+    assert!(cl[check].contains("exit 0; }"), "{cl:?}");
     assert!(cl[check].ends_with("; true"), "{cl:?}");
     assert!(
         cl[check].contains("$(vgs --devicesfile '' --devices "),
@@ -9359,6 +9367,54 @@ fn vg_restored_at_the_source_seqno() {
     assert!(t.contains(&format!("\tseqno = {want}\n")), "{t}");
     assert_eq!(t, vg_metadata(&thin).unwrap());
     assert!(!vg_plan(&thin).0.iter().any(|c| c.contains("vg_seqno")));
+}
+
+/// Close's seqno check, run by sh with a fake vgs: silent at the source's
+/// seqno, a warning (for the terminal: `warns`) at another one or where
+/// vgs fails, and exit 0 each time.
+#[test]
+fn seqno_check_warns_never_fails() {
+    let t = crate::testutil::TempDir::new("seqno-check");
+    let c = seqno_check("vg0", "/dev/vdb3", 3);
+    assert!(c.warns);
+    let script = &c.argv[2];
+    for (vgs, warn) in [
+        ("echo '    3'", None),
+        (
+            "echo '    4'",
+            Some(
+                "warning: volume group vg0 is at seqno 4, not the source's 3 (a resumed load's open and close add to it, or this LVM commits otherwise than bko-holt counts): the restored /etc/lvm/backup/vg0 is at 3, so the restored system's first LVM command writes that file anew and archives it in /etc/lvm/archive\n",
+            ),
+        ),
+        (
+            "echo '  Volume group \"vg0\" not found' >&2; exit 5",
+            Some(
+                "warning: volume group vg0: vgs failed, so its seqno isn't checked against the source's 3\n",
+            ),
+        ),
+    ] {
+        let bin = fakes(
+            t.path(),
+            &[(
+                "vgs",
+                format!(
+                    "[ \"$*\" = \"--devicesfile  --devices /dev/vdb3 --noheadings -o vg_seqno vg0\" ] || exit 9\n{vgs}"
+                ),
+            )],
+        );
+        for sh in shells() {
+            let o = run_script_in(&sh, script, &bin, t.path(), &t.path().join("tmp"), None);
+            assert_eq!(o.status.code(), Some(0), "{sh:?} {vgs}: {o:?}");
+            let err = String::from_utf8_lossy(&o.stderr);
+            let err = err
+                .lines()
+                .filter(|l| l.contains("warning:"))
+                .map(|l| format!("{l}\n"))
+                .collect::<String>();
+            assert_eq!(err, warn.unwrap_or(""), "{sh:?} {vgs}");
+            assert!(o.stdout.is_empty(), "{sh:?} {vgs}: {o:?}");
+        }
+    }
 }
 
 /// A volume group name LVM wouldn't make (a `..` in it would put its

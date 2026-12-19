@@ -251,9 +251,10 @@ live on.
   the directory, and writes the backup anew (LVM's `check_current_backup`;
   BackShot1, Xubuntu 26.04 on x13).  So the file's seqno is the source's
   less one and less close's lvchanges, at least 0, and close checks the group's
-  seqno after them, before `vgchange -an`: a note in the log where it isn't
-  the source's (the rescue system's LVM may commit otherwise), never a
-  failure.  Two kinds of group keep the dump's seqno in the file, and come
+  seqno after them, before `vgchange -an`: a warning, on the terminal and
+  in the log, where it isn't the source's (the rescue system's LVM may
+  commit otherwise; a resumed load's open and close add to it) or where
+  `vgs` fails, never a failure.  Two kinds of group keep the dump's seqno in the file, and come
   out above the source's, unchecked: one with thin pools (`lvcreate`
   commits a pool or a thin LV two or three times), and one the fit changed
   (its PVs' sizes, a fill-lv's LV: the restored backup describes the group

@@ -5225,6 +5225,9 @@ mod tests {
             f.disks[0].notes
         );
         assert!(f.disks[0].fits.is_empty());
+        // A shrink that changes the PV alone names the group too (load's
+        // seqno, `Mapping::fitted_vgs`).
+        assert_eq!(f.vgs(&v), vec!["vg0".to_string()]);
     }
 
     #[test]
@@ -5234,6 +5237,7 @@ mod tests {
         let v = lvm_disk(0).build();
         let root = 5119 - 256;
         let (out, f) = fitted(&v, (LVM_TOTAL - G) * 512, 10);
+        assert_eq!(f.vgs(&v), vec!["vg0".to_string()]);
         assert_eq!(
             vg_at(&out, &["physical_volumes", "0", "pe_count"]),
             5119 - 256
@@ -5725,6 +5729,11 @@ mod tests {
         // The screen's "inside LUKS on vda1".
         let g = verdict(&v, "vda", "sdb", LV_BIGGER).grow.unwrap().lv.unwrap();
         assert!(g.possible && g.luks, "{g:?}");
+        // The group on the PV inside LUKS, by name; and by fill alone.
+        assert_eq!(f.vgs(&v), vec!["vg0".to_string()]);
+        let f = fit_by(&v, LV_BIGGER, By::Fill);
+        assert!(f.problems.is_empty(), "{:?}", f.problems);
+        assert_eq!(f.vgs(&v), vec!["vg0".to_string()]);
     }
 
     /// A linear root beside a thin pool: the root takes the new extents,

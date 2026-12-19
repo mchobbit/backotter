@@ -2743,23 +2743,31 @@ pub(crate) fn restore_seqno(source: Option<u64>, writes: u64) -> u64 {
 }
 
 /// Close's check that volume group NAME (its PVs DEVICES) ends at the
-/// source's seqno WANT, the last of its metadata commits done: a note in
-/// the log where it doesn't, never a failure.  The commits `restore_seqno`
-/// counts are lvm2 2.03.31's; the rescue system's LVM may commit otherwise.
+/// source's seqno WANT, the last of its metadata commits done: a warning
+/// (on the terminal too: `warns`) where it doesn't, or where vgs fails,
+/// never a failure.  The commits `restore_seqno` counts are lvm2 2.03.31's;
+/// the rescue system's LVM may commit otherwise, and a resumed load's open
+/// and close run the lvchanges again, which it doesn't count.
 pub(crate) fn seqno_check(name: &str, devices: &str, want: u64) -> Cmd {
     let vgs = lvm_argv("vgs", devices, &["--noheadings", "-o", "vg_seqno", name])
         .iter()
         .map(|w| shell_quote(w))
         .collect::<Vec<_>>()
         .join(" ");
-    let note = shell_quote(&format!(
-        "note: volume group {name} is at seqno %s, not the source's {want}: the restored /etc/lvm/backup/{name} is at {want}, so the restored system's first LVM command writes that file anew and archives it in /etc/lvm/archive\\n"
+    let failed = shell_quote(&format!(
+        "warning: volume group {name}: vgs failed, so its seqno isn't checked against the source's {want}"
+    ));
+    let differs = shell_quote(&format!(
+        "warning: volume group {name} is at seqno %s, not the source's {want} (a resumed load's open and close add to it, or this LVM commits otherwise than bko-holt counts): the restored /etc/lvm/backup/{name} is at {want}, so the restored system's first LVM command writes that file anew and archives it in /etc/lvm/archive\\n"
     ));
     Cmd::new(&[
         "sh",
         "-c",
-        &format!("n=$({vgs} | tr -d ' '); [ \"$n\" = {want} ] || printf {note} \"$n\" >&2; true"),
+        &format!(
+            "n=$({vgs}) || {{ echo {failed} >&2; exit 0; }}; n=$(echo $n); [ \"$n\" = {want} ] || printf {differs} \"$n\" >&2; true"
+        ),
     ])
+    .warns()
     .why(format!(
         "volume group {name}: at the source's seqno {want}, as its restored /etc/lvm/backup has it"
     ))

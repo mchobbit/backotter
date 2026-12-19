@@ -2752,7 +2752,15 @@ once.
   it into a report.  A `password=` item's value is `<password>` wherever
   it is in a report (the layout's and the dump's `boot.lilo` options, the
   plan, a log an older bko-holt wrote), `--no-redact` or not (RustAudit1
-  HD1-01).
+  HD1-01).  So is the value of a `password2=`, `pass=`, `pass2=` or
+  `secret=` item (CIFS's and Ceph's mount options; audit r2bugreport-3);
+  in a mount's options field (fstab's and mountinfo's `options`,
+  mountinfo's `super_options`, and those fields of such lines in a log or
+  an attached file) a value runs to its `,` (not `,,`) or white space,
+  quotes and backslashes included.  A network mount's (cifs, smb3, smbfs,
+  ceph, davfs, sshfs, as a FUSE subtype too) options fields are
+  `<mount-options>` whole; its type, source and mount point stay.  load's
+  own output and log hide `password=` alone, as before.
 
 ## What each screen needs, and where it comes from
 

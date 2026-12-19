@@ -1,7 +1,10 @@
 use crate::json::Value;
 use std::collections::{BTreeMap, HashMap};
 
-use super::scrub::{scrub_passwords, scrub_passwords_as, scrub_recovery_keys};
+use super::scrub::{
+    MOUNT_OPTIONS_MARK, Values, is_network_mount, scrub_mount_lines, scrub_recovery_keys,
+    scrub_report_passwords,
+};
 use super::spans::{hex_bytes, is_hex};
 use super::tables::{is_b64_key, is_hex_blob_key};
 use super::{Edge, Entry, Kind, Sub, kind_key};
@@ -84,9 +87,17 @@ impl Redactor {
     }
 
     fn text_with(&self, s: &str, words: bool, key: bool) -> String {
+        self.text_as(s, words, key, Values::Text)
+    }
+
+    /// `text_with`, a password's value ended as MODE says.
+    fn text_as(&self, s: &str, words: bool, key: bool, mode: Values) -> String {
         let s = &scrub_recovery_keys(s);
-        // Nor a password, --no-redact or not (RustAudit1 HD1-01).
-        let s = &scrub_passwords(s);
+        // Nor a network mount's options, nor a password (pass=, secret=
+        // and the like), --no-redact or not (RustAudit1 HD1-01, audit
+        // r2bugreport-3).
+        let s = &scrub_mount_lines(s);
+        let s = &scrub_report_passwords(s, mode);
         let b = s.as_bytes();
         let mut out: Vec<u8> = Vec::with_capacity(b.len());
         let mut i = 0;
@@ -254,23 +265,49 @@ impl Redactor {
             },
             // A string that is a password= item (boot.lilo's options): its
             // value is the rest of it, spaces and all.
-            Value::Str(s) => match self
-                .whole
-                .get(s)
-                .and_then(|ts| ts.iter().find(|(k, _)| kind_key(*k, key)))
-            {
-                Some((_, t)) => Value::Str(t.clone()),
-                None => Value::Str(self.text(&scrub_passwords_as(s, true))),
-            },
+            Value::Str(s) => self.str_val(s, key, Values::Whole),
             Value::UInt(n) => Value::UInt(self.num(*n)),
             Value::Int(n) if *n > 0 => Value::Int(self.num(*n as u64) as i64),
             Value::Arr(a) => Value::Arr(a.iter().map(|x| self.val(x, key)).collect()),
-            Value::Obj(kv) => Value::Obj(
-                kv.iter()
-                    .map(|(k, x)| (self.key(k), self.val(x, k)))
-                    .collect(),
-            ),
+            Value::Obj(kv) => {
+                // A mount (fstab's line, mountinfo's): a network one's
+                // options are left out whole, another's are scrubbed as
+                // mount options (audit r2bugreport-3).
+                let mount = mount_entry(kv);
+                Value::Obj(
+                    kv.iter()
+                        .map(|(k, x)| {
+                            let v = match (mount, x) {
+                                (Some(net), Value::Str(s))
+                                    if MOUNT_OPTION_KEYS.contains(&k.as_str()) =>
+                                {
+                                    if net {
+                                        Value::Str(MOUNT_OPTIONS_MARK.to_string())
+                                    } else {
+                                        self.str_val(s, k, Values::MountOptions)
+                                    }
+                                }
+                                _ => self.val(x, k),
+                            };
+                            (self.key(k), v)
+                        })
+                        .collect(),
+                )
+            }
             other => other.clone(),
+        }
+    }
+
+    /// A string under KEY: its whole-value pseudonym, else the text
+    /// redacted, a password's value ended as MODE says.
+    fn str_val(&self, s: &str, key: &str, mode: Values) -> Value {
+        match self
+            .whole
+            .get(s)
+            .and_then(|ts| ts.iter().find(|(k, _)| kind_key(*k, key)))
+        {
+            Some((_, t)) => Value::Str(t.clone()),
+            None => Value::Str(self.text_as(s, true, false, mode)),
         }
     }
 
@@ -412,4 +449,23 @@ impl Redactor {
         s += "  as plain bytes: compressed parts of it may still hold a filesystem UUID\n";
         s
     }
+}
+
+/// The keys of a mount's options fields: fstab's and mountinfo's
+/// `options`, mountinfo's `super_options`.
+const MOUNT_OPTION_KEYS: [&str; 2] = ["options", "super_options"];
+
+/// Whether the object KV is a mount, and then whether a network one
+/// (`scrub::is_network_mount`): an fstab line (`type` with `spec` or
+/// `file`) or a mountinfo one (`fstype`).
+fn mount_entry(kv: &[(String, Value)]) -> Option<bool> {
+    let get = |k: &str| {
+        kv.iter()
+            .find(|(x, _)| x == k)
+            .and_then(|(_, v)| v.as_str())
+    };
+    let has = |k: &str| kv.iter().any(|(x, _)| x == k);
+    let fstype = get("fstype").or_else(|| get("type").filter(|_| has("spec") || has("file")))?;
+    let source = get("source").or_else(|| get("spec")).unwrap_or("");
+    Some(is_network_mount(fstype, source))
 }

@@ -49,6 +49,11 @@ Review screens (rescue-tui.md, RT12), written into scenarios/:
   app-lovelace-root-unrecognised  app-lovelace, its Review plan refused for
                      sda3, / on a filesystem bko-holt doesn't recognise
                      (fs_unrecognised for /: no --accept-empty takes it)
+  app-lovelace-stale-pool  app-lovelace, its Review plan refused for sdb2,
+                     holding an exported ZFS pool rpool that isn't the
+                     backup's rpool (another GUID: zfs_stale_pool, audit
+                     2026-12-14 list A, entry 6; A14), gone once
+                     --accept-empty sdb2 names it
   app-lovelace-unshown  app-lovelace, its Review plan writing a disk that
                      isn't among its candidates (Review blocks)
   app-lovelace-stays  app-lovelace, the Crucial's grow saying / keeps its
@@ -1468,6 +1473,24 @@ def lovelace_only_copy():
         write(scen, "3%d" % i, load("plan", keys, [("sda", CT), ("sdb", WD)], 2, empty=[x["dev"] for x in EMPTY_FS[:n]], only=True), doc)
 
 
+# A14's in-place refusal (holt-json.md's zfs_stale_pool; unbacked.rs's
+# stale_pool_problems text), hand-set on lovelace: an old install's
+# exported rpool on the WD Red's sdb2.
+STALE_POOL = {"code": "zfs_stale_pool",
+              "text": "sdb2: the exported ZFS pool rpool (GUID 9999999999999999999) is on /dev/sdb2 right now, and it is not the imported rpool (GUID 15105800815207446011) that the backup has: it wasn't imported when the dump was made, so no backup has it, and the restore would erase it (the partition stage wipes /dev/sdb); if it holds data, import it under another name (`zpool import 9999999999999999999 NEWNAME`) and dump and back up again, or restore onto another disk; if it is an old install's leftover, clear its labels (`zpool labelclear`) or give --accept-empty sdb2 to restore with it erased",
+              "dev": "sdb2", "target": "sdb", "pool": "rpool", "guid": "9999999999999999999", "live_guid": "15105800815207446011"}
+
+
+def lovelace_stale_pool():
+    scen = "app-lovelace-stale-pool"
+    lovelace(scen, review=refused([STALE_POOL]))
+    keys = ("cryptroot", "cryptsrv")
+    cands = [CT1000, WDRED_HERE, KINGSTON, STICK]
+    both = {"sda": (CT1000, "map"), "sdb": (WDRED_HERE, "map")}
+    doc = plan(cands, both, maps=[1, 2], keys_given=True, only=True)
+    write(scen, "30", load("plan", keys, [("sda", CT), ("sdb", WD)], 2, empty=["sdb2"], only=True), doc)
+
+
 # The A6 refusal (holt-json.md's disk_not_in_backup; unbacked.rs's text),
 # hand-set on lovelace as if its backup were an own-tree system's.
 NOT_IN_BACKUP = {"code": "disk_not_in_backup",
@@ -1681,6 +1704,7 @@ if __name__ == "__main__":
     lovelace_leave_out()
     lovelace_only_copy()
     lovelace("app-lovelace-root-unrecognised", review=refused([ROOT_UNRECOGNISED]))
+    lovelace_stale_pool()
     lovelace("app-lovelace-unshown", review=unshown)
     lovelace("app-lovelace-stays", tweak=stays)
     lovelace_edge()

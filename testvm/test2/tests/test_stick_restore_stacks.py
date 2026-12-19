@@ -615,7 +615,8 @@ echo "LEFT=${{LEAVE_OUT[*]}}"
 class AcceptEmpty(unittest.TestCase):
     """--accept-empty DEV (audit 2026-12-14 list A, entry 4): load's JSON
     plan without the flag says what each DEV holds (only_copy's and
-    fs_unrecognised's dev, type, mount, target, by; lv_unread's lv); the
+    fs_unrecognised's dev, type, mount, target, by; zfs_stale_pool's dev,
+    target, pool, guid, live_guid; lv_unread's lv); the
     words go on the confirm screen, LOAD gets the flag, and y is asked
     before ERASE, Enter being no."""
 
@@ -625,6 +626,8 @@ class AcceptEmpty(unittest.TestCase):
                     "text": "sda4: nothing bko-holt recognises is on it ... or give --accept-empty sda4 ..."}
     ROOT = {"code": "fs_unrecognised", "dev": "sda3", "mount": "/", "type": "reiserfs", "by": "fstab", "text": "sda3: ... no flag allows this"}
     UNREAD = {"code": "lv_unread", "lv": "vg0/scratch", "bytes": 8 << 30, "text": "thin LV vg0/scratch ..."}
+    STALE = {"code": "zfs_stale_pool", "dev": "vdc1", "target": "vdd", "pool": "rpool", "guid": "9999999999999999999",
+             "live_guid": "15105800815207446011", "text": "vdc1: the exported ZFS pool rpool (GUID 9999999999999999999) ... or give --accept-empty vdc1 ..."}
 
     def setUp(self):
         self.t = t = Path(tempfile.mkdtemp(prefix="bko-accept-empty-"))
@@ -678,6 +681,17 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
         self.assertIn("The restored fstab still names it", w[1])
         self.assertEqual(w[2], "the LV vg0/scratch wasn't active when the backup's layout was made, so its content isn't in the backup.  It comes back EMPTY.")
         self.assertIn("--accept-empty: sdb2 (ext4", (self.t / "work" / "run.log").read_text())
+
+    def test_an_old_pool_in_plain_words(self):
+        """zfs_stale_pool (audit 2026-12-14 list A, entry 6; A14): its dev,
+        target, pool and both GUIDs."""
+        self.plan(self.STALE, dict(self.STALE, dev="vdb1", target=None, pool=None, guid=None, live_guid=None))
+        r = self.run_bash(["vdc1", "vdb1"])
+        self.assertIn("--accept-empty vdc1 --accept-empty vdb1\n", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(self.words(r), [
+            "vdc1 on /dev/vdd holds an old ZFS pool named rpool (GUID 9999999999999999999).  It is not the rpool that the backup has (GUID 15105800815207446011): it wasn't imported when the backup was made, so the backup has none of its data.  The restore erases it: its data is lost.",
+            "vdb1 holds an old ZFS pool.  It is not the pool that the backup has: it wasn't imported when the backup was made, so the backup has none of its data.  The restore erases it: its data is lost.",
+        ], r.stdout + r.stderr)
 
     def test_no_refusal_or_root_gives_plainer_words(self):
         self.plan(self.ROOT)

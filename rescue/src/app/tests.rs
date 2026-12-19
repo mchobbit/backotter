@@ -3001,6 +3001,49 @@ fn an_unrecognised_root_offers_no_way_through() {
     assert!(t.app.accept_empty.is_empty() && t.app.reviewed.is_empty());
 }
 
+/// An exported ZFS pool with the backed-up pool's name but another GUID,
+/// on a disk the restore wipes (`zfs_stale_pool`, audit 2026-12-14 list A,
+/// entry 6; A14): the problem's fix asks about that device alone, naming
+/// it, the disk it is on, the pool and both GUIDs, in plain words, the focus
+/// on No; a yes passes `--accept-empty DEV` on every load after it, and
+/// Review names it.
+#[test]
+fn an_old_pool_not_in_the_backup_is_erased_only_on_a_yes() {
+    let mut t = disks_t("app-lovelace-stale-pool", false);
+    let pass = b"two words".to_vec();
+    let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        // zfs_stale_pool's problem; No: the same problem again; then yes.
+        &[serials(), B(20), Reply::No, P, serials(), B(20), Reply::Yes],
+        // No problem left: the run is Review's.
+        &[P, serials(), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("sdb2: the exported ZFS pool rpool") && help.contains("< It may be erased >"), "{help}");
+    assert!(help.contains("If the old pool holds nothing you need (an old install's leftover, say), let the restore erase it."), "{help}");
+    let title = "Erase an old pool?";
+    assert_eq!(ui.titles().iter().filter(|x| *x == title).count(), 2, "{:?}", ui.titles());
+    let q = ui.flat(title, 0);
+    assert!(q.contains("sdb2, on the WDC WD20EFRX-68EUZN0 (sdb) right now, holds an old ZFS pool named rpool (GUID 9999999999999999999)."), "{q}");
+    assert!(q.contains("It is not the rpool that the backup has (GUID 15105800815207446011)") && q.contains("the backup has none of its data"), "{q}");
+    assert!(q.contains("the restore erases it") && q.contains("Erase the old pool rpool on sdb2?"), "{q}");
+    // No is the default: Enter and Esc say no.
+    assert!(q.contains("< Yes, erase it >") && q.contains("Enter: No | Esc: no"), "{q}");
+    assert_eq!(t.app.accept_empty, ["sdb2"]);
+    // Named in what Review shows, and in its run.
+    let last = ui.flat("Ready to restore", ui.titles().iter().filter(|x| *x == "Ready to restore").count() - 1);
+    assert!(last.contains("sdb2 comes back empty: its content isn't in the backup.") && !last.contains("Problem:"), "{last}");
+    assert_eq!(only_run(&t).accept_empty, t.app.accept_empty);
+    let plans: Vec<String> = holt_lines(&t).into_iter().map(|(l, _)| l).filter(|l| l.contains("--accept-empty")).collect();
+    assert!(!plans.is_empty() && plans.iter().all(|l| l.ends_with("--accept-empty sdb2")), "{plans:?}");
+    ui.golden(title, 0, "review-stale-pool");
+    ui.golden("Problem: the plan has a problem", 0, "help-stale-pool");
+}
+
 /// An old disk that holds none of the backup (`disk_not_in_backup`, audit
 /// 2026-12-14 A6): Disks asks before a disk is chosen for it, the focus on
 /// No; Yes leaves it out (`--leave-out-disk sdb` on every load after it, no

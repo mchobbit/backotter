@@ -859,8 +859,9 @@ impl App {
         // The old disks that hold none of the backup: left out on a yes.
         let out = Some(x.disks.clone()).filter(|d| x.code == plan::NOT_IN_BACKUP && !d.is_empty());
         // A filesystem whose files aren't in the backup (its only copy, or
-        // nothing bko-holt recognises): empty on a yes.  Never `/`, and not
-        // again once accepted (bko-holt would be refusing something else).
+        // nothing bko-holt recognises), or an old pool no backup has: empty
+        // (erased) on a yes.  Never `/`, and not again once accepted
+        // (bko-holt would be refusing something else).
         let fs = x
             .dev
             .clone()
@@ -872,6 +873,7 @@ impl App {
             "lv_unread" if lv.is_some() => vec![(s::BTN_ACCEPT_EMPTY.to_string(), Go::Swap(Step::Review))],
             "only_copy" if fs.is_some() => vec![(s::BTN_ERASE_ONLY_COPY.to_string(), Go::Swap(Step::Review))],
             "fs_unrecognised" if fs.is_some() => vec![(s::BTN_ACCEPT_EMPTY.to_string(), Go::Swap(Step::Review))],
+            "zfs_stale_pool" if fs.is_some() => vec![(s::BTN_ERASE_ONLY_COPY.to_string(), Go::Swap(Step::Review))],
             plan::NOT_IN_BACKUP if out.is_some() => vec![(s::BTN_TO_LEAVE_OUT.to_string(), Go::Swap(Step::Review))],
             // holt-json.md, "Plan problems": a disk's, or a plan that
             // changed since it was shown, goes back to Disks.
@@ -893,6 +895,8 @@ impl App {
                 s::LEAVE_OUT_TODO
             } else if fs.is_some() && x.code == "only_copy" {
                 s::ONLY_COPY_TODO
+            } else if fs.is_some() && x.code == "zfs_stale_pool" {
+                s::ZFS_STALE_POOL_TODO
             } else if fs.is_some() {
                 s::FS_UNRECOGNISED_TODO
             } else {
@@ -921,23 +925,30 @@ impl App {
         }
     }
 
-    /// The question for `only_copy`'s or `fs_unrecognised`'s DEV
-    /// (`plan::ACCEPT_EMPTY_CODES`): its title, its text (the device, what
-    /// is on it and where, as the refusal names them, and what a yes
-    /// loses), and its yes.
+    /// The question for `only_copy`'s, `fs_unrecognised`'s or
+    /// `zfs_stale_pool`'s DEV (`plan::ACCEPT_EMPTY_CODES`): its title, its
+    /// text (the device, what is on it and where, as the refusal names
+    /// them, and what a yes loses), and its yes.
     fn accept_empty_words(&self, x: &plan::Problem, dev: &str) -> (&'static str, String, &'static str) {
         let dev = Clean::line(dev, cap::LINE).as_str().to_string();
         let ty = x.fstype.as_deref().map(|t| Clean::line(t, 32).as_str().to_string()).filter(|t| !t.is_empty());
         let mount = x.mount.as_deref().map(|m| Clean::line(m, 64).as_str().to_string()).filter(|m| !m.is_empty());
-        if x.code == "only_copy" {
-            let disk = x.target.as_deref().map(|t| {
+        // The disk it is on now: the plan's candidate for `target`.
+        let disk = || {
+            x.target.as_deref().map(|t| {
                 self.plan
                     .as_ref()
                     .and_then(|p| p.candidate(t))
                     .map(|c| format!("the {} ({})", disk_name(c.model.as_deref(), &c.node), Clean::line(&c.node, NODE_MAX).as_str()))
                     .unwrap_or_else(|| format!("/dev/{}", Clean::line(t, NODE_MAX).as_str()))
-            });
-            (s::ONLY_COPY_TITLE, s::only_copy(&dev, ty.as_deref(), mount.as_deref(), disk.as_deref()), s::BTN_ERASE_IT)
+            })
+        };
+        if x.code == "only_copy" {
+            (s::ONLY_COPY_TITLE, s::only_copy(&dev, ty.as_deref(), mount.as_deref(), disk().as_deref()), s::BTN_ERASE_IT)
+        } else if x.code == "zfs_stale_pool" {
+            let word = |v: &Option<String>| v.as_deref().map(|v| Clean::line(v, 64).as_str().to_string()).filter(|v| !v.is_empty());
+            let text = s::zfs_stale_pool(&dev, word(&x.pool).as_deref(), word(&x.guid).as_deref(), word(&x.live_guid).as_deref(), disk().as_deref());
+            (s::ZFS_STALE_POOL_TITLE, text, s::BTN_ERASE_IT)
         } else {
             (s::FS_UNRECOGNISED_TITLE, s::fs_unrecognised(&dev, ty.as_deref(), mount.as_deref(), x.by.as_deref() == Some("fstab")), s::BTN_LEAVE_EMPTY)
         }

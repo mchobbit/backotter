@@ -1858,9 +1858,67 @@ fn has_kernel_identity(sys: &Sys, t: &TargetDisk) -> bool {
 /// disk.  A disk that holds anything (an earlier restore's, a clone of
 /// the source, the source's own) isn't this, whatever its table: with no
 /// serial or WWID to tell it from the disk the stage began on, the erase
-/// gate then wants --erase (audit Batch 6 re-check, exec-3 X4).
-fn as_partition_left_it(d: &Disk, t: &TargetDisk) -> bool {
-    carries_layout_table(d, t) && t.signatures.is_empty() && t.in_use.is_empty()
+/// gate then wants --erase (audit Batch 6 re-check, exec-3 X4).  Nor is
+/// a disk with the table and content no probe recognises (raw data, a
+/// plain dm-crypt): where the stage zeroed each partition before its
+/// sfdisk, it must read zero (`zeroed_as_partition_left_it`; audit
+/// open-findings-A entry 5, a clone of the table on a disk with no
+/// identity).
+fn as_partition_left_it(layout: &Layout, d: &Disk, t: &TargetDisk, sys: &Sys) -> bool {
+    carries_layout_table(d, t)
+        && t.signatures.is_empty()
+        && t.in_use.is_empty()
+        && zeroed_as_partition_left_it(layout, d, t, sys)
+}
+
+/// Whether each of D's partitions reads zero on T where Linux's
+/// partition stage zeroes it before its sfdisk writes the table: its first
+/// `ZERO_HEAD` bytes (all of it when it's smaller) and its last
+/// `ZERO_TAIL` (`commands::zero_parts`; one inside the disk's first 4 MiB
+/// is `commands::zero_disk`'s, the same bytes).  An extended partition
+/// holds the EBRs sfdisk writes, and is left out, as there.  Nothing the
+/// stage writes after its sfdisk lands there (the late GPT names and the
+/// protective MBR's bytes are the table's), so a stop after the table
+/// leaves zeros, and a disk with data there isn't the one the stage began
+/// on.  A layout of another system's (`other::Family`) has its own
+/// partition stage, which zeroes no partition: not read, as before.
+/// Bytes past the device's end (a sparse image's) read as zero; a device
+/// that can't be opened, or a read that comes back short, doesn't.
+fn zeroed_as_partition_left_it(layout: &Layout, d: &Disk, t: &TargetDisk, sys: &Sys) -> bool {
+    use super::commands::{ZERO_HEAD, ZERO_TAIL};
+    use crate::bytes::ByteSource;
+    if crate::other::Family::of_layout(&layout.v).is_some() {
+        return true;
+    }
+    let Some(dev) = sys.open_dev(&t.path()) else {
+        return false;
+    };
+    let ss = d.sector_size.max(1);
+    let (head, tail) = (ZERO_HEAD / ss, ZERO_TAIL / ss);
+    let zero = |start: u64, sectors: u64| {
+        let (Some(from), Some(len)) = (start.checked_mul(ss), sectors.checked_mul(ss)) else {
+            return false;
+        };
+        let end = from.saturating_add(len).min(dev.size());
+        let mut at = from;
+        while at < end {
+            let n = (end - at).min(1 << 20);
+            let b = dev.read_at(at, n as usize);
+            if b.len() as u64 != n || b.iter().any(|&x| x != 0) {
+                return false;
+            }
+            at += n;
+        }
+        true
+    };
+    d.parts
+        .iter()
+        .filter(|p| !p.extended && p.sectors > 0)
+        .all(|p| {
+            let h = p.sectors.min(head);
+            let t = (p.sectors - h).min(tail);
+            zero(p.start_lba, h) && zero(p.start_lba.saturating_add(p.sectors) - t, t)
+        })
 }
 
 /// Whether T carries D's partition table as the partition stage's sfdisk
@@ -1922,12 +1980,20 @@ pub fn erase_gate(
         // blank one passes above), so another used disk that came up under
         // its kernel name isn't wiped without --erase (Batch 6 concern 2;
         // the table alone let an earlier restore's disk through: Batch 6
-        // re-check, exec-3 X4).
+        // re-check, exec-3 X4), nor one carrying a copy of the table over
+        // data the stage would have zeroed (open-findings-A entry 5).
+        // This session's record of T: a disk with no serial or WWID is
+        // named by it by kernel name and size alone, so it must also carry
+        // the table the record says load wrote (`partition_done`): another
+        // disk of that size that came up under the name, with this
+        // layout's identifiers but not its table, isn't wiped without
+        // --erase (open-findings-A entry 5; regression fixes, residual 5).
+        let known = has_kernel_identity(sys, t);
         if t.blank()
             || is_erased(opts, t, sys)
-            || load_wrote(layout, d, t, sys)
+            || (load_wrote(layout, d, t, sys) && (known || partition_done(d, t)))
             || (super::status::partition_unfinished_on(layout, src, t, sys)
-                && (has_kernel_identity(sys, t) || as_partition_left_it(d, t)))
+                && (known || as_partition_left_it(layout, d, t, sys)))
         {
             continue;
         }

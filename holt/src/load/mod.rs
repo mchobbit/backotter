@@ -230,7 +230,8 @@ pub struct Options {
     /// device with nothing recognised on it may be left empty and unmounted
     /// (load/unrecognised.rs), or a filesystem mounted nowhere at the dump
     /// whose only copy a target holds may be made anew, empty
-    /// (load/unbacked.rs `only_copy_problems`).
+    /// (load/unbacked.rs `only_copy_problems`), or a stale same-named ZFS
+    /// pool's device a target holds may be erased (`stale_pool_problems`).
     pub accept_empty: Vec<String>,
     /// --leave-out-disk SRC: source disks (kernel names) that get no target
     /// and aren't made, whose files aren't in the backup (`SteamOS`;
@@ -444,7 +445,10 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     mounted nowhere when the dump was made, so not in the
                     backup, whose only copy a target holds now (the
                     source's own disk): made anew, empty, rather than being
-                    a problem
+                    a problem.  Or a device of an exported ZFS pool with an
+                    imported pool's name but another GUID (not in the
+                    backup) whose label a target this run wipes holds now:
+                    erased with the rest, rather than being a problem
   --key-file NAME=FILE
                     a LUKS container's (crypttab name; for a kept header its
                     LUKS label too, ubuntu-data-enc) or ZFS encryption

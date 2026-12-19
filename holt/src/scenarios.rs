@@ -15322,6 +15322,189 @@ fn zfs3_the_live_pools_labels_by_its_guid() {
     assert!(cmds.lines().any(|l| l == "zpool reguid -g 777 rpool"), "{cmds}");
 }
 
+/// `zfs_root_tree` with, on vdb1, an exported pool named rpool (GUID 900,
+/// not the imported rpool's 777), or (STALE false) vdb1 empty; dumped.
+fn zfs_stale_dump(stale: bool) -> (Tree, Value) {
+    let (t, mut runner) = zfs_root_tree();
+    zfs_more_disk(
+        &t,
+        "vdb",
+        16,
+        stale.then_some(
+            r#"{"version": 5000, "name": "rpool", "state": 1, "txg": 9, "pool_guid": 900, "top_guid": 2, "guid": 2,
+            "vdev_children": 1, "vdev_tree": {"type": "disk", "id": 0, "guid": 2, "path": "/dev/vdb1", "ashift": 9}}"#,
+        ),
+    );
+    zfs_answer_more(&mut runner, "zpool get ", "\nguid\t777\t-\n");
+    let v = run(&t, true, runner);
+    (t, v)
+}
+
+/// A rescue system whose vdc holds the source's vda as found and vdd
+/// VDB (vdb's image as found, or another).
+fn zfs_stale_rescue(src: &Tree, name: &str, vdb: &[u8]) -> Tree {
+    let t = Tree::new(name);
+    let vda = std::fs::read(src.p("/dev/vda")).unwrap();
+    t.disk("vdc", "253:32", &vda, 512)
+        .partition("vdc", "vdc1", "253:33", 1, 2048, 8192, &vda)
+        .partition("vdc", "vdc2", "253:34", 2, 10240, 4096, &vda)
+        .partition("vdc", "vdc3", "253:35", 3, 14336, 116_736, &vda)
+        .disk("vdd", "253:48", vdb, 512)
+        .partition("vdd", "vdd1", "253:49", 1, 2048, 16384, vdb)
+        .file("/proc/self/mountinfo", "")
+        .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+    t
+}
+
+/// The plan of V on rescue system T (vda onto vdc, vdb onto vdd, both
+/// named with --erase), with EXTRA: its problems and notes.
+fn zfs_stale_plan(
+    v: &Value,
+    t: &Tree,
+    extra: &[&str],
+) -> (Vec<crate::load::codes::Problem>, Vec<String>) {
+    use crate::load::{Parsed, layout::Layout};
+    let l = Layout::from_json(v.clone()).unwrap();
+    let mut a: Vec<String> = [
+        "/run/x/l.json",
+        "--map",
+        "vda=vdc",
+        "--map",
+        "vdb=vdd",
+        "--erase",
+        "/dev/vdc",
+        "--erase",
+        "/dev/vdd",
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect();
+    a.extend(extra.iter().map(ToString::to_string));
+    let Ok(Parsed::Run(o)) = crate::load::parse_args(&a) else {
+        unreachable!()
+    };
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    let p = crate::load::plan::check(&l, &o, &sys);
+    let notes = p.notes.0.iter().map(|n| n.text.clone()).collect();
+    (p.problems.0, notes)
+}
+
+/// Audit list A entry 6 (A14 in place, FIXES Batch 3 concern 2): the
+/// stale same-named pool's device restored in place with --erase, its
+/// label on the target right now, is refused (`zfs_stale_pool`, exit 4,
+/// nothing written): the partition stage would zero its labels, and no
+/// backup has it.  Both GUIDs, the device and the ways on are named;
+/// `--accept-empty vdb1` lets it be erased.  Not refused: a blank target
+/// for it (the WARNING note alone, as before), a run that wipes nothing,
+/// a dump with no stale pool.  The dump itself warns, naming it.
+#[test]
+fn a14_in_place_a_stale_same_named_pool_is_not_erased_unasked() {
+    use crate::load::codes::ProblemCode;
+    let (src, v) = zfs_stale_dump(true);
+    let vdb = std::fs::read(src.p("/dev/vdb")).unwrap();
+    let stale = |p: &[crate::load::codes::Problem]| -> Vec<crate::load::codes::Problem> {
+        p.iter()
+            .filter(|x| x.code == ProblemCode::ZfsStalePool)
+            .cloned()
+            .collect()
+    };
+    let warned = |n: &[String]| {
+        n.iter().any(|x| {
+            x.starts_with("WARNING: ZFS pool rpool has labels on disk but wasn't imported")
+        })
+    };
+
+    // In place: refused.
+    let t = zfs_stale_rescue(&src, "rescue-a14-inplace", &vdb);
+    let (p, notes) = zfs_stale_plan(&v, &t, &[]);
+    let s = stale(&p);
+    assert_eq!(s.len(), 1, "{p:?}");
+    let f = |k: &str| s[0].str_field(k).map(str::to_string);
+    assert_eq!(
+        (f("dev"), f("target"), f("pool"), f("guid"), f("live_guid")),
+        (
+            Some("vdb1".into()),
+            Some("vdd".into()),
+            Some("rpool".into()),
+            Some("900".into()),
+            Some("777".into())
+        )
+    );
+    for w in [
+        "vdb1: the exported ZFS pool rpool (GUID 900) is on /dev/vdd1 right now",
+        "not the imported rpool (GUID 777)",
+        "no backup has it",
+        "erase it",
+        "zpool import",
+        "--accept-empty vdb1",
+    ] {
+        assert!(s[0].text.contains(w), "{w:?}: {}", s[0].text);
+    }
+    assert!(warned(&notes), "{notes:?}");
+    // The way through: named, it is erased as before; nothing else refused.
+    let (p, notes) = zfs_stale_plan(&v, &t, &["--accept-empty", "vdb1"]);
+    assert!(stale(&p).is_empty(), "{p:?}");
+    assert!(
+        !p.iter().any(|x| x.text.contains("--accept-empty vdb1")),
+        "{p:?}"
+    );
+    assert!(warned(&notes), "{notes:?}");
+    // A run that wipes nothing.
+    let (p, _) = zfs_stale_plan(&v, &t, &["--only", "mount"]);
+    assert!(stale(&p).is_empty(), "{p:?}");
+
+    // Neighbours: a blank target for vdb (new disks): the WARNING note
+    // alone, as before.
+    let t = zfs_stale_rescue(&src, "rescue-a14-blank", &vec![0u8; 16 * MIB]);
+    let (p, notes) = zfs_stale_plan(&v, &t, &[]);
+    assert!(stale(&p).is_empty(), "{p:?}");
+    assert!(warned(&notes), "{notes:?}");
+    // ... and the in-place problems are the blank one's plus this one.
+    let inplace = zfs_stale_rescue(&src, "rescue-a14-inplace2", &vdb);
+    let (pi, _) = zfs_stale_plan(&v, &inplace, &[]);
+    let others = |p: &[crate::load::codes::Problem]| -> Vec<String> {
+        p.iter()
+            .filter(|x| x.code != ProblemCode::ZfsStalePool)
+            .map(|x| x.text.clone())
+            .collect()
+    };
+    assert_eq!(others(&pi), others(&p));
+
+    // No stale pool: nothing said, in place or not.
+    let (src0, v0) = zfs_stale_dump(false);
+    let vdb0 = std::fs::read(src0.p("/dev/vdb")).unwrap();
+    let t = zfs_stale_rescue(&src0, "rescue-a14-none", &vdb0);
+    let (p, notes) = zfs_stale_plan(&v0, &t, &[]);
+    assert!(stale(&p).is_empty(), "{p:?}");
+    assert!(!warned(&notes), "{notes:?}");
+    assert!(
+        !arr(&v0, &["warnings"])
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|w| w.contains("rpool")),
+        "{:?}",
+        v0.get("warnings")
+    );
+    // --accept-empty vdb1 then names nothing.
+    let (p, _) = zfs_stale_plan(&v0, &t, &["--accept-empty", "vdb1"]);
+    assert!(
+        p.iter().any(|x| x.text.starts_with("--accept-empty vdb1: not")),
+        "{p:?}"
+    );
+
+    // The dump warns at backup time, naming the stale pool, its GUID,
+    // its device and the live pool's GUID.
+    let w: Vec<&str> = arr(&v, &["warnings"])
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|w| w.contains("GUID 900"))
+        .collect();
+    assert_eq!(w.len(), 1, "{:?}", v.get("warnings"));
+    for x in ["exported ZFS pool rpool", "on vdb1", "GUID 777", "isn't in the backup"] {
+        assert!(w[0].contains(x), "{x:?}: {}", w[0]);
+    }
+}
+
 /// zfs-6's other half: a hot spare's label on a device no imported pool
 /// has as its spare (`zpool remove` leaves it) isn't refused either; it is
 /// said, and nothing is made there.

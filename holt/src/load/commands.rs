@@ -552,6 +552,12 @@ pub struct Built {
     /// a spare that was in use (a spare again).  Close's check of the
     /// labels doesn't look for the pool's GUID on them.
     pub zfs_set_aside: Vec<String>,
+    /// The devices among those of an exported pool that has an imported
+    /// pool's name but another GUID (an earlier install's rpool, or a
+    /// real pool of that name): nothing restores it.  The plan refuses
+    /// where a target this run wipes holds its label right now
+    /// (load/unbacked.rs `stale_pool_problems`, audit list A entry 6).
+    pub zfs_stale: Vec<super::unbacked::StalePool>,
     /// Source devices of md arrays' members the kernel had marked faulty
     /// and out of the array: left out of the create (`md`), so nothing is
     /// made on them.  Close's md-lbs and its check of the signatures skip
@@ -762,6 +768,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         accepted: BTreeSet::new(),
         unmade: BTreeSet::new(),
         zfs_set_aside: vec![],
+        zfs_stale: vec![],
         md_left_out: vec![],
         unbacked: vec![],
         noauto_btrfs: BTreeMap::new(),
@@ -872,6 +879,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         keys: b.key_asks,
         open: b.openers,
         zfs_set_aside: b.zfs_set_aside,
+        zfs_stale: b.zfs_stale,
         md_left_out: b.md_left_out,
         unbacked: b.unbacked,
     }
@@ -922,6 +930,8 @@ pub(crate) struct Builder<'a> {
     pub(crate) unmade: BTreeSet<String>,
     /// Built's `zfs_set_aside`.
     pub(crate) zfs_set_aside: Vec<String>,
+    /// Built's `zfs_stale`.
+    pub(crate) zfs_stale: Vec<super::unbacked::StalePool>,
     /// Built's `md_left_out`.
     pub(crate) md_left_out: Vec<String>,
     /// Built's `unbacked`.
@@ -3257,6 +3267,14 @@ impl Builder<'_> {
                     });
                     if stale && !self.zfs_set_aside.contains(d) {
                         self.zfs_set_aside.push(d.clone());
+                    }
+                    if stale && !self.zfs_stale.iter().any(|z| z.dev == *d) {
+                        self.zfs_stale.push(super::unbacked::StalePool {
+                            dev: d.clone(),
+                            pool: n.clone(),
+                            guid: g.clone().unwrap_or_default(),
+                            live_guid: imported_guid(q).unwrap_or_default(),
+                        });
                     }
                 }
                 self.notes.push(format!(

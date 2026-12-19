@@ -1765,6 +1765,61 @@ fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<P
     let delta = shrink as i64 - grow as i64;
     let new_sectors = (big.sectors as i64 - delta) as u64;
 
+    // A hybrid MBR's entries (beside a GPT's 0xEE one) follow the partition
+    // each names: the largest's its new length, a moved one's its new
+    // start.  One over bytes the fit moves or cuts that names no partition
+    // exactly can't follow, and an MBR entry's 32 bits may not reach: the
+    // fit is refused rather than the entry pointed at other data (audit
+    // fit-1).  Bytes before the largest's new or old end, whichever comes
+    // first, stay where they were, and so do the entries over them.
+    let mut follow: Vec<(usize, &'static str, u64)> = Vec::new();
+    let stays_below = big.start + big.sectors.min(new_sectors);
+    let entries = table
+        .at(&["protective_mbr", "entries"])
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for (ei, e) in entries.iter().enumerate().filter(|_| gpt) {
+        let ty = s(e, "type").unwrap_or_default();
+        let (Some(es), Some(en)) = (u(e, "start_lba"), u(e, "sectors")) else {
+            continue;
+        };
+        if ty == "0xee" || es.saturating_add(en) <= stays_below {
+            continue;
+        }
+        let cant = |what: String| {
+            no(why(
+                "other",
+                format!(
+                    "--fit-largest: the hybrid MBR beside {}'s GPT lists sectors {es}+{en} (type {ty}){what}",
+                    t.disk
+                ),
+            ))
+        };
+        if es == big.start && en == big.sectors {
+            if new_sectors > u64::from(u32::MAX) {
+                return cant(format!(
+                    ", {}, which would grow past the 2^32 sectors an MBR entry holds",
+                    big.name
+                ));
+            }
+            follow.push((ei, "sectors", new_sectors));
+        } else if let Some(m) = moved.iter().find(|m| m.start == es && m.sectors == en) {
+            let to = (m.start as i64 - delta) as u64;
+            if to.saturating_add(en) > u64::from(u32::MAX) {
+                return cant(format!(
+                    ", {}, which would move past the 2^32 sectors an MBR entry reaches",
+                    m.name
+                ));
+            }
+            follow.push((ei, "start_lba", to));
+        } else {
+            return cant(
+                ": the fit would move or cut what they hold, and they aren't one partition's, so the entry can't follow".into(),
+            );
+        }
+    }
+
     // fill-lv: LVM on the largest, or inside LUKS on it, or nothing.
     if by.grows_lv() {
         let h = holds(v, &big.name).unwrap_or_else(|| "nothing the dump knows".into());
@@ -1809,6 +1864,20 @@ fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<P
         }
         shifted.push((m.number, -delta));
     }
+    for (ei, key, x) in follow {
+        let p = under(&o.at, &["partition_table", "protective_mbr", "entries", &ei.to_string()]);
+        let e = &entries[ei];
+        o.put(e, &p, key, x);
+        if key == "sectors" {
+            o.put(e, &p, "size_bytes", x * sector);
+        } else {
+            o.put(e, &p, "start_bytes", x * sector);
+            o.put(e, &p, "chs_start", Value::Null);
+        }
+        // Its CHS bytes are computed again, as fdisk would (load's
+        // writetable::pmbr_area).
+        o.put(e, &p, "chs_end", Value::Null);
+    }
     let part = PartFit {
         number: big.number,
         name: big.name.clone(),
@@ -1848,7 +1917,10 @@ impl One<'_> {
         let (tv, new_last) = (table.clone(), self.new_last);
         self.put(&tv, &tp, "last_usable_lba", new_last);
         self.put(&tv, &tp, "backup_lba", total - 1);
-        // The protective MBR's own entry reaches the new end too.
+        // The protective MBR's own entry reaches the new end too, where it
+        // reached the source's (a hybrid MBR's 0xEE entry may cover only
+        // the sectors before its other entries).
+        let old_total = self.old_size / self.sector.max(1);
         for (i, e) in table
             .at(&["protective_mbr", "entries"])
             .and_then(Value::as_array)
@@ -1858,13 +1930,23 @@ impl One<'_> {
             .enumerate()
         {
             let start = u(e, "start_lba").unwrap_or(1);
-            if s(e, "type").as_deref() != Some("0xee") || start >= total {
+            let reached = u(e, "sectors")
+                .is_none_or(|n| start.saturating_add(n) >= old_total.min(1 << 32));
+            if s(e, "type").as_deref() != Some("0xee") || start >= total || !reached {
                 continue;
             }
             let ep = under(&tp, &["protective_mbr", "entries", &i.to_string()]);
             let len = (total - start).min(u64::from(u32::MAX));
             self.put(e, &ep, "sectors", len);
             self.put(e, &ep, "size_bytes", len * self.sector);
+            // Its CHS end too, but where both ends are past CHS's reach
+            // (cylinder 1023 recorded): the source's bytes for it.
+            let end = start + len.saturating_sub(1);
+            let maxed = super::writetable::chs_bytes(e, "chs_end")
+                .is_some_and(super::writetable::chs_maxed);
+            if !(maxed && end >= 1024 * 255 * 63) {
+                self.put(e, &ep, "chs_end", Value::Null);
+            }
         }
     }
 
@@ -6901,6 +6983,71 @@ mod tests {
         };
         assert_eq!(entry(&out, "1"), entry(&v, "1"));
         assert_ne!(entry(&out, "0"), entry(&v, "0"));
+    }
+
+    /// A hybrid MBR's entries follow the partitions they name (audit
+    /// fit-1): the largest's its new length, a moved one's its new start,
+    /// their CHS bytes left for load to compute; an 0xEE entry that didn't
+    /// reach the source's end stays as it was; one over bytes the fit moves
+    /// that names no partition exactly refuses the fit.
+    #[test]
+    fn a_hybrid_mbrs_entries_follow_their_partitions() {
+        let root = 20 * G;
+        let total = 2048 + root + 2 * M + 34;
+        let v = D::gpt(total)
+            .part(1, 2048, root, &ext4_on(root, 16 * GIB), "")
+            .part(2, 2048 + root, 2 * M, &swap(), "")
+            .mount("vda1", 20 * GIB, GIB)
+            .build();
+        let entry = |n: u32, start: u64, sectors: u64, ty: &str| {
+            format!(
+                r#"{{"number":{n},"start_lba":{start},"sectors":{sectors},"start_bytes":{},"size_bytes":{},"type":"{ty}","bootable":false,"chs_start":"aabbcc","chs_end":"ddeeff"}}"#,
+                start * 512,
+                sectors * 512
+            )
+        };
+        let hybrid = |entries: &[String]| {
+            let mut x = edited(
+                &v,
+                &format!(r#""sectors":{},"size_bytes":{},"type":"0xee","bootable":false}}"#, total - 1, (total - 1) * 512),
+                &format!(r#""sectors":2047,"size_bytes":{},"type":"0xee","bootable":false}},{}"#, 2047 * 512, entries.join(",")),
+            );
+            x = edited(&x, r#""hybrid":false"#, r#""hybrid":true"#);
+            x
+        };
+        let v1 = hybrid(&[entry(2, 2048, root, "0x83"), entry(3, 2048 + root, 2 * M, "0x82")]);
+        let (out, _) = fitted(&v1, (total - M) * 512, 10);
+        let e = |x: &Value, i: &str, k: &str| {
+            x.at(&["storage", "disks", "0", "partition_table", "protective_mbr", "entries", i, k])
+                .map(Value::compact)
+                .unwrap_or_default()
+        };
+        // The 0xEE entry covered sectors 1-2047 only: it still does.
+        assert_eq!(e(&out, "0", "sectors"), (2047u64).to_string());
+        assert_eq!(e(&out, "1", "start_lba"), (2048u64).to_string());
+        assert_eq!(e(&out, "1", "sectors"), (root - M).to_string());
+        assert_eq!(e(&out, "1", "chs_start"), "\"aabbcc\"");
+        assert_eq!(e(&out, "1", "chs_end"), "null");
+        assert_eq!(e(&out, "2", "start_lba"), (2048 + root - M).to_string());
+        assert_eq!(e(&out, "2", "start_bytes"), ((2048 + root - M) * 512).to_string());
+        assert_eq!(e(&out, "2", "sectors"), (2 * M).to_string());
+        assert_eq!(e(&out, "2", "chs_start"), "null");
+        assert_eq!(geom(&out)[1].1, 2048 + root - M);
+        // An entry over half of the moved swap partition can't follow it.
+        let v2 = hybrid(&[entry(2, 2048 + root, M, "0x82")]);
+        assert!(
+            refused(&v2, (total - M) * 512, 10)
+                .is("other")
+                .contains("lists sectors 41945088+2048 (type 0x82): the fit would move or cut what they hold")
+        );
+        // Nor one past the largest's new end, inside it.
+        let v3 = hybrid(&[entry(2, 2048 + root - M, M, "0x0c")]);
+        assert!(refused(&v3, (total - M) * 512, 10).is("other").contains("can't follow"));
+        // One wholly before it stays.
+        let v4 = hybrid(&[entry(2, 2048, M, "0x0c")]);
+        let (out, _) = fitted(&v4, (total - M) * 512, 10);
+        assert_eq!(e(&out, "1", "chs_end"), "\"ddeeff\"");
+        assert_eq!(e(&out, "1", "sectors"), (M).to_string());
     }
 
     /// A kept LUKS2 header (`--luks-header`'s) records its segment's size:

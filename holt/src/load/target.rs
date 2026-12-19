@@ -511,6 +511,10 @@ pub struct Mapping {
     /// The volume groups whose metadata the fit changed (`fit::Fit::vgs`):
     /// load writes them at the dump's seqno, not the source's.
     pub fitted_vgs: Vec<String>,
+    /// (source disk name, its target's size in bytes), as found: where a
+    /// GPT's protective MBR entry reaches the end of a bigger target
+    /// (`hybrid_mbr`, load/biosboot.rs).
+    pub target_bytes: Vec<(String, u64)>,
 }
 
 /// The in-core name a layout's pool takes when the name is taken here.
@@ -719,6 +723,7 @@ fn map_disks(layout: &Layout, opts: &Options, system: &System, sys: &Sys) -> Map
         let own = loads_own(sys, system, opts, &pools, &t.b.name);
         check_target(d, t, opts, &ours, own, &mut m, sys);
         m.pairs.push((d.name.clone(), t.b.name.clone()));
+        m.target_bytes.push((d.name.clone(), t.b.size_bytes));
     }
     // A pool of the layout's name imported here, but not from the targets
     // (the rescue system's own): the layout's goes by another name here.

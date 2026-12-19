@@ -2312,29 +2312,36 @@ fn warn_unbuildable(sys: &Sys, sections: &[&[Value]]) {
 
 /// BIOS boot code bko-holt load doesn't write back (audit B5; load's
 /// WARNING notes, load/biosboot.rs and load/puppy.rs): a hybrid MBR's
-/// entries beside the GPT's protective one (load writes a plain protective
-/// MBR), and on a machine that boots by BIOS (UEFI false), an MBR whose
-/// code isn't GRUB's starting GRUB in a partition (the dump doesn't keep
-/// the MBR's code), or a Puppy (load restores Puppy's UEFI boot only).
+/// extended partition and its logical ones beside the GPT (load writes the
+/// MBR's other entries back, but no EBRs), and on a machine that boots by
+/// BIOS (UEFI false), an MBR whose code isn't GRUB's starting GRUB in a
+/// partition (the dump doesn't keep the MBR's code), or a Puppy (load
+/// restores Puppy's UEFI boot only).
 /// The files are backed up as usual.
 fn warn_boot_code(sys: &Sys, disks: &[Value], uefi: bool, puppy: bool) {
     let st = |v: &Value, path: &[&str]| v.at(path).and_then(Value::as_str).map(str::to_string);
     for d in disks {
         let n = st(d, &["name"]).unwrap_or_default();
         let pm = d.at(&["partition_table", "protective_mbr"]);
-        if pm.and_then(|m| m.get("hybrid")).and_then(Value::as_bool) == Some(true) {
-            let types: Vec<String> = pm
-                .and_then(|m| m.get("entries"))
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|e| e.get("type").and_then(Value::as_str))
-                .filter(|t| *t != "0xee")
-                .map(str::to_string)
-                .collect();
+        // A hybrid MBR's entries go back with the table, but for an
+        // extended one and its logical partitions: load writes no EBRs.
+        let chained: Vec<String> = pm
+            .and_then(|m| m.get("entries"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|e| {
+                ["logical", "extended"]
+                    .iter()
+                    .any(|k| e.get(k).and_then(Value::as_bool) == Some(true))
+            })
+            .filter_map(|e| e.get("type").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect();
+        if !chained.is_empty() {
             sys.warn(format!(
-                "{n} has a hybrid MBR (beside the GPT, its MBR lists partitions of type {}): bko-holt load writes a plain protective MBR without them, so what reads only the MBR (BIOS-booted Windows, Boot Camp, some boot ROMs) won't find them on a restored disk until the hybrid MBR is made again (gdisk's recovery menu: r, then h)",
-                types.join(", ")
+                "{n} has a hybrid MBR with an extended partition (beside the GPT, its MBR lists partitions of type {}): bko-holt load writes the MBR's other entries back but not the extended partition and its logical ones, so what reads only the MBR (BIOS-booted Windows, Boot Camp, some boot ROMs) won't find them on a restored disk until they are made again (gdisk's recovery menu: r, then h)",
+                chained.join(", ")
             ));
         }
         if uefi {

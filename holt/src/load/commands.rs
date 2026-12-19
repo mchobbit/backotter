@@ -2276,7 +2276,12 @@ impl Builder<'_> {
                 })
                 .and_then(Value::as_bool)
                 == Some(true);
-            if pmbr_active {
+            // A hybrid MBR (or an 0xEE entry in another slot): the source's
+            // four entries over sfdisk's (load/biosboot.rs), its active flags
+            // with them.
+            if let Some(c) = self.hybrid_mbr(&src, &dev) {
+                out.push(c);
+            } else if pmbr_active {
                 out.push(Cmd::new(&["sh", "-c", &format!("printf '\\200' | dd of={qdev} bs=1 seek=446 count=1 conv=notrunc status=none")]).why("the protective MBR's entry active, as the source's"));
             }
             // A protective MBR with a disk signature (KIWI's images, MicroOS's:
@@ -2289,9 +2294,6 @@ impl Builder<'_> {
                     .collect();
                 out.push(Cmd::new(&["sh", "-c", &format!("printf '{oct}' | dd of={qdev} bs=1 seek=440 count=4 conv=notrunc status=none")]).why(format!("the protective MBR's disk signature, {sig:08x}, as the source's")));
             }
-            // A hybrid MBR's other entries aren't made again: a WARNING
-            // (load/biosboot.rs).
-            self.hybrid_mbr_note(&src, &dev);
             if d.parts.iter().any(|p| p.extended) {
                 self.notes.push(format!("{src}: the extended partition and its EBRs are made by sfdisk; logical partitions keep their starts"));
             }

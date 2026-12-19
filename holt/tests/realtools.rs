@@ -954,7 +954,6 @@ fn hybrid_mbr_from_sgdisk() {
 /// `protective_mbr.entries`").  The source is the corpus's microos disk,
 /// made hybrid by sgdisk and recorded as dump records it.
 #[test]
-#[ignore = "fit-1: a hybrid MBR comes back as a plain protective one (B5, held)"]
 fn partition_stage_keeps_a_hybrid_mbr() {
     use bko_holt::load::commands::Built;
     use bko_holt::load::layout::Layout;
@@ -1066,6 +1065,11 @@ fn partition_stage_keeps_a_hybrid_mbr() {
         entries(&header),
         "the source's hybrid MBR entries (type, start, sectors, active) are gone\nnotes: {:?}\nran:\n{ran}",
         b.notes
+    );
+    assert_eq!(
+        table_area(&out),
+        table_area(&src),
+        "the MBR's partition table bytes, CHS included\nran:\n{ran}"
     );
 }
 
@@ -2002,7 +2006,6 @@ fn mbr_entries(img: &Path) -> Vec<(u8, u8, u32, u32)> {
 /// from `protective_mbr.entries`"): the partition stage's own steps, run on
 /// an image, leave the source's four.
 #[test]
-#[ignore = "cmds-4: a hybrid MBR comes back as a plain protective one (B5, held)"]
 fn load_recreates_a_hybrid_mbr() {
     use std::io::{Seek, SeekFrom, Write};
     if need("sgdisk").is_none() || need("sfdisk").is_none() || need("wipefs").is_none() {
@@ -2113,4 +2116,17 @@ fn load_recreates_a_hybrid_mbr() {
         "the MBR entries (boot, type, start, sectors), with no plan problem; notes {:?}",
         b.notes
     );
+    // Byte for byte, the CHS fields sgdisk wrote included.
+    assert_eq!(table_area(&new), table_area(&src), "the MBR's partition table bytes");
+}
+
+/// Bytes 446..510 of IMG's first sector: its MBR's four entries.
+fn table_area(img: &Path) -> Vec<u8> {
+    use std::io::Read;
+    let mut b = [0u8; 512];
+    std::fs::File::open(img)
+        .unwrap()
+        .read_exact(&mut b)
+        .unwrap();
+    b[446..510].to_vec()
 }

@@ -315,30 +315,38 @@ fn grub_json(sys: &Sys) -> Value {
 /// (load/transactional.rs).  Not those at its top: a /boot that is the ESP
 /// keeps every kernel there, and boot.kernels lists them.
 ///
-/// At most `ESP_INVENTORY_CAP` files, to `ESP_INVENTORY_DEPTH` directories
-/// below EFI/ and loader/.  Over that, `truncated` is true and the files of
-/// the `drivers*` directories (rEFInd's EFI drivers, which load's
-/// `--reformat` check reads) and of loader/entries, and the kernels those
-/// entries name, are chosen first, the rest in walk order after them;
-/// `truncated_drivers` names each `drivers*` directory not listed whole
-/// (audit list A item 13: a large rEFInd theme in EFI/BOOT used to fill the
-/// list before EFI/refind's drivers).  Either way the files keep the walk's
-/// order (each directory's entries sorted, EFI/ before loader/, then the
-/// entries' kernels), so under the cap the list is the one it always was.
-/// `truncated` is false only on a list of the cap's 500 files that left
-/// nothing out, and absent on a shorter one (as in a dump older than the
-/// flag, whose list of 500 or more may have been cut, unsaid).
+/// To `ESP_INVENTORY_DEPTH` directories below EFI/ and loader/, and about
+/// `ESP_INVENTORY_CAP` files: the old walk's (each directory's entries
+/// sorted, EFI/ before loader/, then the entries' kernels; it stops at the
+/// first directory it starts with the cap's files listed, but lists a
+/// directory it started whole).  When everything fits, that is every file,
+/// as it always was.  Over that, the list is the old walk's files and, on
+/// top, the files of the `drivers*` directories (rEFInd's EFI drivers,
+/// which load's `--reformat` check reads) and of loader/entries, and the
+/// kernels those entries name, up to the cap's of those (audit list A item
+/// 13: a large rEFInd theme in EFI/BOOT used to fill the list before
+/// EFI/refind's drivers); never fewer than the old walk listed, so what
+/// the loader detection and load read from it (refind.conf,
+/// BOOTX64.EFI...) stays.  Still in the walk's order.  `truncated` says
+/// whether any file was left out, `truncated_drivers` names each
+/// `drivers*` directory not listed whole (a deeper one too).  `truncated`
+/// is written on a list that left a file out or holds the cap's files or
+/// more, not otherwise (as in a dump older than the flag, whose list of 500
+/// or more may have been cut, unsaid).
 pub(crate) fn esp_inventory(sys: &Sys, mount: &str) -> Value {
     /// The tree under EFI/ and loader/: every file to the depth, in walk
-    /// order, with its size and whether it is a priority file; and the
+    /// order, with its size, whether it is a priority file and whether the
+    /// old walk listed it (`old`, how many it had listed); and the
     /// directories one below the depth, which aren't listed (non-empty ones
     /// only).
     #[derive(Default)]
     struct Tree {
-        files: Vec<(String, u64, bool)>,
+        files: Vec<InvFile>,
         deeper: Vec<String>,
+        old: usize,
     }
-    fn walk(sys: &Sys, base: &str, rel: &str, depth: usize, t: &mut Tree) {
+    /// OLD: whether the old walk got as far as this directory's parent.
+    fn walk(sys: &Sys, base: &str, rel: &str, depth: usize, old: bool, t: &mut Tree) {
         let dir = format!("{base}/{rel}");
         let names = sys.list(&dir);
         if depth > ESP_INVENTORY_DEPTH {
@@ -347,26 +355,34 @@ pub(crate) fn esp_inventory(sys: &Sys, mount: &str) -> Value {
             }
             return;
         }
+        // The old walk checked the cap only here, where a directory starts.
+        let old = old && t.old < ESP_INVENTORY_CAP;
         let first = is_drivers_dir(rel) || rel.eq_ignore_ascii_case("loader/entries");
         for e in names {
             let r = format!("{rel}/{e}");
             let p = format!("{base}/{r}");
             if sys.is_dir(&p) {
-                walk(sys, base, &r, depth + 1, t);
+                walk(sys, base, &r, depth + 1, old, t);
             } else if let Some(sz) = sys.file_size(&p) {
-                t.files.push((r, sz, first));
+                t.old += usize::from(old);
+                t.files.push(InvFile {
+                    path: r,
+                    size: sz,
+                    first,
+                    old,
+                });
             }
         }
     }
     let mut tree = Tree::default();
     for top in sys.list(mount) {
         if top.eq_ignore_ascii_case("EFI") || top.eq_ignore_ascii_case("loader") {
-            walk(sys, mount, &top, 0, &mut tree);
+            walk(sys, mount, &top, 0, true, &mut tree);
         }
     }
     // The kernels and initrds the entries name outside EFI/ and loader/,
     // once each (a priority file each).
-    let mut kernels: Vec<(String, u64)> = Vec::new();
+    let mut kernels: Vec<InvFile> = Vec::new();
     let entries = format!("{mount}/loader/entries");
     for f in sys
         .list(&entries)
@@ -385,13 +401,21 @@ pub(crate) fn esp_inventory(sys: &Sys, mount: &str) -> Value {
             let r = p.trim_start_matches('/').to_string();
             if !r.contains('/')
                 || r.split('/').any(|c| c.is_empty() || c == "..")
-                || tree.files.iter().any(|(x, _, _)| x.eq_ignore_ascii_case(&r))
-                || kernels.iter().any(|(x, _)| x.eq_ignore_ascii_case(&r))
+                || tree.files.iter().any(|f| f.path.eq_ignore_ascii_case(&r))
+                || kernels.iter().any(|f| f.path.eq_ignore_ascii_case(&r))
             {
                 continue;
             }
             if let Some(sz) = sys.file_size(&format!("{mount}/{r}")) {
-                kernels.push((r, sz));
+                // The old walk took one while it had fewer than the cap's.
+                let old = tree.old < ESP_INVENTORY_CAP;
+                tree.old += usize::from(old);
+                kernels.push(InvFile {
+                    path: r,
+                    size: sz,
+                    first: true,
+                    old,
+                });
             }
         }
     }
@@ -458,39 +482,52 @@ pub(crate) fn is_drivers_dir(rel: &str) -> bool {
         .is_some_and(|d| d.to_ascii_lowercase().starts_with("drivers"))
 }
 
+/// A file `esp_inventory`'s walk found: its path on the ESP and size,
+/// whether it is a priority file (a `drivers*` directory's, loader/entries',
+/// an entry's kernel) and whether the old walk listed it.
+struct InvFile {
+    path: String,
+    size: u64,
+    first: bool,
+    old: bool,
+}
+
 /// `esp_inventory`'s choice of files from the whole tree TREE (walk
-/// order; each with whether it is a priority file), the entries' KERNELS
-/// (after it, all priority files) and the directories DEEPER than it
-/// lists: all of them, in that order, when they fit the cap and nothing is
-/// deeper, with None; else the priority files first and then the rest, up
-/// to the cap, still in that order, with Some of the `drivers*`
+/// order), the entries' KERNELS (after it) and the directories DEEPER than
+/// it lists: all of them, in that order, when they fit the cap and nothing
+/// is deeper, with None; else the old walk's files and the priority files
+/// (up to the cap's of those), still in that order, with None when that
+/// is every file and nothing is deeper, else Some of the `drivers*`
 /// directories not listed whole (a deeper one among them).
 fn esp_inventory_cut(
-    tree: Vec<(String, u64, bool)>,
-    kernels: Vec<(String, u64)>,
+    tree: Vec<InvFile>,
+    kernels: Vec<InvFile>,
     deeper: &[String],
 ) -> (Vec<(String, u64)>, Option<Vec<String>>) {
-    let all: Vec<(String, u64, bool)> = tree
-        .into_iter()
-        .chain(kernels.into_iter().map(|(p, s)| (p, s, true)))
-        .collect();
+    let all: Vec<InvFile> = tree.into_iter().chain(kernels).collect();
     if all.len() <= ESP_INVENTORY_CAP && deeper.is_empty() {
-        return (all.into_iter().map(|(p, s, _)| (p, s)).collect(), None);
+        return (all.into_iter().map(|f| (f.path, f.size)).collect(), None);
     }
-    // The priority files first, then the rest, each in walk order.
-    let mut keep = vec![false; all.len()];
+    // Never fewer than the old walk listed (the loader detection reads
+    // refind.conf, BOOTX64.EFI and the like from this list); the priority
+    // files on top, up to the cap's of them.
     let mut room = ESP_INVENTORY_CAP;
-    for first in [true, false] {
-        for (i, (_, _, f)) in all.iter().enumerate() {
-            if *f == first && room > 0 {
-                keep[i] = true;
+    let keep: Vec<bool> = all
+        .iter()
+        .map(|f| {
+            let k = f.old || (f.first && room > 0);
+            if f.first && room > 0 {
                 room -= 1;
             }
-        }
+            k
+        })
+        .collect();
+    if keep.iter().all(|k| *k) && deeper.is_empty() {
+        return (all.into_iter().map(|f| (f.path, f.size)).collect(), None);
     }
     let mut cut: Vec<String> = Vec::new();
-    for ((p, _, _), k) in all.iter().zip(&keep) {
-        let dir = p.rsplit_once('/').map_or("", |(d, _)| d);
+    for (f, k) in all.iter().zip(&keep) {
+        let dir = f.path.rsplit_once('/').map_or("", |(d, _)| d);
         if !k && is_drivers_dir(dir) && !cut.iter().any(|c| c == dir) {
             cut.push(dir.to_string());
         }
@@ -499,7 +536,7 @@ fn esp_inventory_cut(
     let files = all
         .into_iter()
         .zip(keep)
-        .filter_map(|((p, s, _), k)| k.then_some((p, s)))
+        .filter_map(|(f, k)| k.then_some((f.path, f.size)))
         .collect();
     (files, Some(cut))
 }
@@ -2996,8 +3033,10 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
     /// theme in EFI/BOOT, walked first, filled the old list, which then
     /// left out EFI/refind (and, with the theme named to sort first,
     /// EFI/BOOT's drivers too) without a word.  Now every drivers_x64 file
-    /// and loader entry is listed, 500 files in all, in walk order,
-    /// `truncated` true and no drivers directory cut.
+    /// and loader entry is listed on top of the old list, which is kept
+    /// whole (the D2 VM run: a list of 500 cut from the theme's icons lost
+    /// EFI/BOOT/refind.conf and BOOTX64.EFI, and the loader detection with
+    /// them), in walk order, `truncated` true and no drivers directory cut.
     #[test]
     fn esp_inventory_over_the_cap_lists_the_drivers_first() {
         // D1: themes/big in EFI/BOOT (after drivers_x64). D2: a btrfs
@@ -3022,7 +3061,24 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             let inv = esp_inventory(&s, "/esp");
             let files = inv_files(&inv);
             let paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
-            assert_eq!(files.len(), ESP_INVENTORY_CAP, "{theme}");
+            // Every file the old walk listed, and the priority ones it missed.
+            for o in &old {
+                assert!(files.contains(o), "{theme}: {} of the old list left out", o.0);
+            }
+            let added: Vec<&str> = paths
+                .iter()
+                .copied()
+                .filter(|p| !old.iter().any(|(o, _)| o == p))
+                .collect();
+            assert!(
+                added.iter().all(|p| p.contains("/drivers_x64/")
+                    || p.starts_with("loader/entries/")
+                    || *p == "k/vmlinuz"),
+                "{theme}: {added:?}"
+            );
+            for want in ["EFI/BOOT/refind.conf", "EFI/BOOT/BOOTX64.EFI"] {
+                assert!(paths.contains(&want), "{theme}: {want} not listed");
+            }
             assert_eq!(inv.get("truncated").and_then(Value::as_bool), Some(true));
             assert_eq!(
                 inv.get("truncated_drivers")
@@ -3065,17 +3121,17 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
                 }
             }
             assert!(next.is_none(), "{theme}: not in walk order at {next:?}");
-            // The rest is the walk's first files: the theme's first icons
-            // listed, its last left out.
-            assert!(paths.iter().any(|p| p.ends_with("os_0000.png")));
-            assert!(!paths.iter().any(|p| p.ends_with("os_0899.png")));
+            // EFI/refind's rEFInd itself, past the old list, is left out.
+            assert!(!paths.contains(&"EFI/refind/refind_x64.efi"), "{theme}");
         }
     }
 
-    /// A drivers directory itself cut (list A item 13): one with more files
-    /// than the cap, and one deeper than the walk goes, are named in
-    /// `truncated_drivers`; a deeper directory of other files makes the
-    /// list `truncated` without one, and leaves the files as they were.
+    /// A drivers directory itself cut (list A item 13): one past the old
+    /// walk with more files than the cap, and one deeper than the walk
+    /// goes, are named in `truncated_drivers`; a deeper directory of other
+    /// files makes the list `truncated` without one, and leaves the files as
+    /// they were.  One the old walk started is listed whole, as it was, and
+    /// a list that leaves nothing out says `truncated` false.
     #[test]
     fn esp_inventory_names_the_drivers_directories_it_cuts() {
         let t = Tree::new("esp-cap-drivers");
@@ -3084,7 +3140,20 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
         }
         let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
         let inv = esp_inventory(&s, "/esp");
-        assert_eq!(inv_files(&inv).len(), ESP_INVENTORY_CAP);
+        assert_eq!(inv_files(&inv), old_esp_inventory(&s, "/esp"));
+        assert_eq!(inv_files(&inv).len(), 520);
+        assert_eq!(inv.get("truncated").and_then(Value::as_bool), Some(false));
+        assert!(inv.get("truncated_drivers").is_none());
+        // Behind a theme the old walk listed first: 500 of the drivers.
+        for i in 0..600 {
+            t.file(&format!("/esp/EFI/BOOT/0big/i{i:03}.png"), "i");
+        }
+        let inv = esp_inventory(&s, "/esp");
+        let files = inv_files(&inv);
+        assert_eq!(files.len(), 600 + ESP_INVENTORY_CAP);
+        assert!(files.iter().any(|(p, _)| p == "EFI/refind/drivers_x64/d499_x64.efi"));
+        assert!(!files.iter().any(|(p, _)| p == "EFI/refind/drivers_x64/d500_x64.efi"));
+        assert_eq!(inv.get("truncated").and_then(Value::as_bool), Some(true));
         assert_eq!(
             inv.at(&["truncated_drivers", "0"]).and_then(Value::as_str),
             Some("EFI/refind/drivers_x64")

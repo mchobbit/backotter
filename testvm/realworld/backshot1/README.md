@@ -3598,7 +3598,10 @@ machine.  By hand, once, before the import:
 11 rows are `waiting` and skipped: 9 whose OS branch isn't merged, RHEL
 and FreeBSD (its own lane, run by hand: bs1-all.md, "The FreeBSD block";
 "FreeBSD: the a100-bsd lane" above).  Typed waits aren't in the
-minutes.  Attended rows come first in each lane ("Attended runs go first").
+minutes.  Rows that need a person (`attended`, `unlock` attended or
+`first_boot_typed`) come first in each lane, put there by the driver
+(stable: rows.json's order otherwise; "Attended runs go first"); `dry-run`
+says how many.
 
 **Before a start.**
 

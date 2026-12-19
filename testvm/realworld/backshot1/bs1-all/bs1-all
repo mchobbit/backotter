@@ -485,8 +485,17 @@ def validate_bootstrap(b, where, waiting):
     return errs
 
 
+def needs_person(r):
+    """Someone types at the testbed during the row: the row says attended, its unlock is attended (every
+    restored boot, B's after adopt_before_b aside), or its install's first boot is typed."""
+    return bool(r.get("attended") or r.get("unlock") == "attended" or r.get("first_boot_typed"))
+
+
 def plan_lanes(doc, lanes, only):
-    """{lane: [row ids in order]}, [(id, lane, why skipped)]."""
+    """{lane: [row ids in order]}, [(id, lane, why skipped)].  In each lane the rows that need a person
+    come first, so the typing is over early (docs/design/bs1-all.md, "Order"); otherwise rows.json's order.
+    Only start and dry-run plan: a run's queue is its state.json's, so resume keeps it, and requeue puts
+    a row first."""
     ids = {r["id"] for r in doc["rows"]}
     for o in only or []:
         if o not in ids:
@@ -502,6 +511,9 @@ def plan_lanes(doc, lanes, only):
             skipped.append((r["id"], r["lane"], "waiting: " + r["waiting"]))
             continue
         queues[r["lane"]].append(r["id"])
+    person = {r["id"] for r in doc["rows"] if needs_person(r)}
+    for l, q in queues.items():
+        queues[l] = [i for i in q if i in person] + [i for i in q if i not in person]
     return queues, skipped
 
 
@@ -1997,7 +2009,9 @@ def cmd_dry_run(a):
     for l in lanes:
         cfg = doc["lanes"][l]
         est = sum(byid[i]["est_min"] for i in queues[l])
-        print(f"== lane {l} ({cfg['conf']}.conf, disk {cfg['serial']}): {len(queues[l])} rows, est. {est} min", file=out)
+        typed = sum(1 for i in queues[l] if needs_person(byid[i]))
+        print(f"== lane {l} ({cfg['conf']}.conf, disk {cfg['serial']}): {len(queues[l])} rows, est. {est} min"
+              f"; the first {typed} need a person", file=out)
         lane = Lane(l, cfg, dry=True, rows=doc, out=out)
         lane.dry_state["queue"] = list(queues[l])
         lane.lane_start(resume_row=False)

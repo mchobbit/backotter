@@ -283,6 +283,12 @@ class LinuxLoop(LoopCases, unittest.TestCase):
         self.assertEqual(log, [], r.stderr)
         r, log = lib.run(body.format(tty="tty1", fonts=fonts), env={"SIZE": "48 128"})   # 24x12: not there
         self.assertEqual(log, [], r.stderr)
+        # kbd 2.6 and later (the Linux image's, found on it 2026-12-19): WIDTHxHEIGHTxCOUNT.
+        new = body.replace('printf "Character count: 512\\nFont width     : 8\\n'
+                           'Font height    : 16\\n"', 'echo 8x16x512')
+        self.assertNotEqual(new, body)
+        r, log = lib.run(new.format(tty="tty1", fonts=fonts), env={"SIZE": "50 160"})   # 1280x800
+        self.assertEqual(log, [f"setfont {fonts}/Uni2-Terminus32x16.psf.gz"], r.stderr)
 
 
 class HaikuLoop(LoopCases, unittest.TestCase):
@@ -372,6 +378,24 @@ class Syntax(unittest.TestCase):
         for sh in SHELLS:
             r = subprocess.run([sh, "-n", BSD], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, (sh, r.stderr))
+
+    def test_no_assignment_reads_one_beside_it(self):
+        # FreeBSD's sh expands every word of "a=X b=${a}" before it assigns any, so b
+        # gets the old a (found on the image 2026-12-19: pick_font's "fw=${f#*x}
+        # fw=${fw%%:*}" divided by zero, and the screen kept its 8x16 font).  None of
+        # the shells here does that, so it is checked by reading.
+        assign = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=((?:\$\{[^}]*\}|\$\([^)]*\)|\"[^\"]*\"|'[^']*'|[^\s;'\"$])*)")
+        for path in (BSD, os.path.join(WT, "stick", "illumos", "on-tty")):
+            with open(path) as f:
+                for n, line in enumerate(f, 1):
+                    words = line.strip().split(";")[0].split()
+                    if len(words) < 2 or not all(assign.fullmatch(w) for w in words):
+                        continue
+                    for i, w in enumerate(words):
+                        for earlier in words[:i]:
+                            name = earlier.split("=", 1)[0]
+                            self.assertNotRegex(w.split("=", 1)[1], r"\$\{?" + name + r"\b",
+                                                f"{path}:{n}: {line.strip()}")
 
     def test_the_haiku_bridge_sets_80x24(self):
         with open(os.path.join(WT, "stick", "haiku", "on-serial.py")) as f:

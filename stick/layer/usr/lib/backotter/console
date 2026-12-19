@@ -365,10 +365,13 @@ set_font() {
     [[ $t == tty[1-9] || $t == tty[1-9][0-9] ]] || return 0
     command -v setfont >/dev/null && command -v showconsolefont >/dev/null || return 0
     read -r r c < <(stty size 2>/dev/null) || return 0
+    # showconsolefont -i: kbd 2.6 and later (the image's) print WIDTHxHEIGHTxCOUNT
+    # ("8x16x512"); older kbd "Font width : 8" and "Font height : 16" lines.
     while IFS=: read -r k v; do
         case $k in
             *width*) w=${v//[^0-9]/} ;;
             *height*) h=${v//[^0-9]/} ;;
+            [0-9]*x[0-9]*) w=${k%%x*} h=${k#*x} h=${h%%x*} ;;
         esac
     done < <(showconsolefont -i 2>/dev/null)
     f=$(pick_font "$c" "$r" "$w" "$h")

@@ -2818,7 +2818,9 @@ which a child doesn't inherit as ignored.  Each console first:
   `Uni2-Terminus` font (console-setup's, with kbd's `setfont` and
   `showconsolefont`, both on the image) taller than the one in use that
   still leaves 80x24 (`pick_font`; nothing on VGA text or a serial line).
-  FreeBSD: on vt(4) on a framebuffer, `terminus-b32` or `spleen-12x24` by
+  The size of the font in use comes from `showconsolefont -i`, which the
+  image's kbd (2.6 and later) prints as `8x16x512`, older kbd as `Font
+  width`/`Font height` lines; both are read.  FreeBSD: on vt(4) on a framebuffer, `terminus-b32` or `spleen-12x24` by
   `vidcontrol -f`, unless the loader picked a font already (`kenv
   screen.font`: loader.efi picks one for the screen itself, and a pick from
   cells alone could make it smaller).  None elsewhere: NetBSD's and
@@ -2913,6 +2915,39 @@ failed with a syntax error), and illumos' line staying 0x0 (its xpg4 awk
 took the field "0" for an empty string).  Not tried on the images: the
 screen consoles (fonts), the quick-failure fallback, the dry-run entry and
 the Linux boot runs; a boot-test of a rebuilt image is the next round's.
+
+**On real boots** (2026-12-19, still without a rebuild): the same images,
+each behind a throwaway overlay, booted in QEMU under BIOS and under UEFI
+(boot-test.py's firmware, OVMF), the new console (and Haiku's
+`on-serial.py`, illumos' `on-tty`) written from the old menu's shell to its
+own path, and started as the image starts it: a reboot where the root keeps
+it (FreeBSD, NetBSD, OpenBSD, DragonFly, their root remounted read-write in
+the overlay; Haiku's BFS), else the gettys or SMF instances restarted
+(Linux's overlay root, illumos' boot archive in RAM).  On every platform
+the serial line showed bko-rescue's first screen (no old menu before it),
+`L` and `C` redrew it, its shell said 24x80, `menu` and back, the menu's
+shell and back, Enter back to bko-rescue's shell; a bko-rescue swapped for
+one that exits 7 at once brought the menu up after three quick failures
+("Enter: start bko-rescue again"), one more failure brought it back, and
+the real one came back with Enter; boot-test.py's `MENU` and `to_menu`
+took the first screen to the menu.  Linux also: `bko.dry-run` on the
+command line (a bind mount over `/proc/cmdline`) gave the DRY RUN banner
+and `bko-rescue --dry-run`.  The screen (QEMU's screendump and sendkey):
+bko-rescue's first screen on every platform, centred on a bigger console,
+and its shell, `menu` and back there (Haiku's Terminal window only seen,
+not typed in: it doesn't have the focus).  Then a full boot-test.py of the
+kept overlay (the injected image) passed for FreeBSD (BIOS and UEFI),
+NetBSD, OpenBSD, DragonFly and Haiku (BIOS), and of every unchanged image
+too (BIOS), Linux's failing
+only `menu-dry-run`, as expected before the next round.  Two defects found
+and fixed there: Linux's `set_font` read only the old kbd's
+`showconsolefont -i` lines and so never changed the font (now 80x25 in
+Terminus 32x16 on QEMU's 1280x800, BIOS and UEFI); FreeBSD's `pick_font`
+divided by zero, as FreeBSD's sh expands every word of `a=X b=${a}`
+before it assigns any (now `terminus-b32`, 80x25, under UEFI;
+test_console_launcher.py checks the consoles for such lines).  On a
+serial-console boot NetBSD's screen shows `ttyE1` (the root shell) and
+BackOtter's console is on `ttyE0`, Ctrl-Alt-F1, as before RT13.
 
 **Left for the user.**
 

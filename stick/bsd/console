@@ -115,7 +115,7 @@ fix_size() {
 # look smaller); nothing when none bigger does.
 pick_font() {
     for f in 32x16:terminus-b32 24x12:spleen-12x24; do
-        fh=${f%%x*} fw=${f#*x} fw=${fw%%:*}
+        fh=${f%%x*}; fw=${f#*x}; fw=${fw%%:*}
         if [ $(($1 * 8 / fw)) -ge 80 ] && [ $(($2 * 16 / fh)) -ge 24 ]; then
             echo "${f#*:}"
             return 0

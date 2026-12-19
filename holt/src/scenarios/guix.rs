@@ -261,7 +261,7 @@ pub(super) fn guix_bios() -> Tree {
         .file("/etc/fstab", fstab)
         .file("/boot/grub/i386-pc/normal.mod", "x")
         .file("/boot/grub/i386-pc/boot.img", vec![0u8; 512])
-        .file("/boot/grub/i386-pc/core.img", include_bytes!("../../tests/fixtures/lzma/core-gpt3.img"))
+        .file("/boot/grub/i386-pc/core.img", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/lzma/core-gpt3.img")))
         .dir("/gnu/store/llllllllllllllllllllllllllllllll-grub-locales")
         .file("/gnu/store/gggggggggggggggggggggggggggggggg-grub-image.png", "png")
         .file("/proc/sys/kernel/hostname", "guix15-bios\n");
@@ -809,7 +809,10 @@ fn guix_bios_guest() {
     let t = guix_bios();
     t.file(
         "/boot/grub/i386-pc/core.img",
-        include_bytes!("../../tests/fixtures/lzma/core-root.img"),
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/lzma/core-root.img"
+        )),
     );
     let x = run(&t, true, guix_bios_runner());
     assert!(x.at(&["boot", "store", "core_img_part"]).unwrap().is_null());

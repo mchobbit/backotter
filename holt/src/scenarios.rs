@@ -15875,6 +15875,54 @@ fn p5_in_place_a_stale_pool_on_luks_or_md_is_not_erased_unasked() {
     let here = probed(&md_img).get("creation_time").and_then(Value::as_u64);
     let vmt = stale_stacked(&v, &md_base(1 << 20, Some(here.unwrap_or(0) + 1)), on_md);
     assert!(stale(&zfs_stale_plan(&vmt, &tm, &[]).0).is_empty());
+
+    // The pool on a partition of the array (ZFS partitions an md device it
+    // is given whole: md9p1; the VM check's case): load makes no partitions
+    // inside an md array, and the array's table goes with its front.
+    let on_part = |v: &Value| {
+        let mut v = v.clone();
+        let a = v
+            .at_mut(&["storage", "md_arrays"])
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .iter_mut()
+            .find(|a| a.get_str("name") == Some("md9"))
+            .unwrap();
+        let pool = a.get("content").unwrap().clone();
+        a.put("content", Value::Null);
+        let mut part = crate::json::parse(
+            r#"{"name": "md9p1", "path": "/dev/md9p1", "number": 1, "start_lba": 2048, "size_bytes": 4194304}"#,
+        )
+        .unwrap();
+        part.put("content", pool);
+        a.put("partitions", vec![part]);
+        for l in v
+            .at_mut(&["storage", "zfs", "pools_from_labels"])
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .iter_mut()
+            .filter(|l| l.get_str("pool_guid") == Some("900"))
+        {
+            l.put("member_devices", vec![Value::from("md9p1")]);
+        }
+        v
+    };
+    let vp = on_part(&vm);
+    let s = stale(&zfs_stale_plan(&vp, &tm, &[]).0);
+    assert_eq!(s.len(), 1, "{s:?}");
+    assert_eq!(
+        (
+            s[0].str_field("dev"),
+            s[0].str_field("container"),
+            s[0].str_field("container_at")
+        ),
+        (Some("md9p1"), Some("linux_raid_member"), Some("vdd1"))
+    );
+    assert!(s[0].text.contains("--accept-empty md9p1"), "{}", s[0].text);
+    let (p, _) = zfs_stale_plan(&vp, &tm, &["--accept-empty", "md9p1"]);
+    assert!(stale(&p).is_empty(), "{p:?}");
+    // Its data 5 MiB in: the array's table stays, and the partition.
+    assert!(stale(&zfs_stale_plan(&on_part(&vm5), &tm, &[]).0).is_empty());
 }
 
 /// zfs-6's other half: a hot spare's label on a device no imported pool

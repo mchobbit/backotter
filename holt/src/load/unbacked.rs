@@ -372,15 +372,39 @@ fn md_labels_zeroed(layout: &Layout, members: &[String]) -> bool {
         })
 }
 
+/// The md array or device-mapper device whose partition DEV is (md9p1:
+/// ZFS partitions an md device it is given whole).
+fn array_of_partition(layout: &Layout, dev: &str) -> Option<String> {
+    ["md_arrays", "dm_devices"].iter().find_map(|sect| {
+        layout
+            .v
+            .at(&["storage", sect])
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|a| {
+                a.get("partitions")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .any(|p| p.get("name").and_then(Value::as_str) == Some(dev))
+            })
+            .and_then(|a| s(a, "name"))
+    })
+}
+
 /// The disks and partitions under DEV (a stale pool's device that is no
-/// disk or partition: a LUKS container's, an md array, an LV) whose wipe by
-/// the partition stage erases what is on DEV, each checked later by its
-/// own content (a LUKS header, an md member's superblock):
+/// disk or partition: a LUKS container's, an md array, an LV, a partition
+/// of an array) whose wipe by the partition stage erases what is on DEV,
+/// each checked later by its own content (a LUKS header, an md member's
+/// superblock):
 ///   - under a LUKS container that load formats anew (luksFormat: a new
 ///     volume key, so nothing that was in it can be read again), whatever
 ///     it sits on;
 ///   - under an md array whose pool labels the stage zeroes on every
-///     member (`md_labels_zeroed`).
+///     member (`md_labels_zeroed`); for a partition of the array, the
+///     array's table goes with its front (load makes no partitions inside
+///     an md array), and with it the partition.
 ///
 /// Not an LV on a plain PV, nor a LUKS2 header the dump kept: vgcfgrestore
 /// and luksHeaderRestore put them back where they were, and the stage zeroes
@@ -390,6 +414,9 @@ fn erased_under(layout: &Layout, dev: &str, depth: usize) -> Vec<String> {
     let mut out = Vec::new();
     if depth > 8 || is_leaf(layout, dev) {
         return out;
+    }
+    if let Some(a) = array_of_partition(layout, dev) {
+        return erased_under(layout, &a, depth + 1);
     }
     let slaves = layout.slaves(dev);
     for x in &slaves {

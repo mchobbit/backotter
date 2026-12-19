@@ -13327,6 +13327,163 @@ fn refind_reformats_with_a_driver_or_a_note() {
     );
 }
 
+/// rEFInd, --reformat and an ESP list cut short (audit list A item 13):
+/// with no FROM or TO driver listed and no kernel on the ESP, a drivers
+/// directory the dump didn't list whole (`truncated_drivers`), or an old
+/// dump's list of 500 files or more with no `truncated` key, refuses
+/// (`refind_reads`); a list cut elsewhere, a TO driver listed, or kernels
+/// on the ESP decide as before.
+#[test]
+fn refind_reformat_refuses_when_a_drivers_directory_was_cut() {
+    let j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/pikaos4/src.json"
+    ))
+    .unwrap();
+    // No driver for ext4 listed: as an old dump of the D2b shape (a big
+    // theme ahead of EFI/BOOT/drivers_x64) left it.
+    let blind = j.replace("ext4_x64.efi", "hfs_x64.efi");
+    let work = |v: &Value, to: &str| {
+        crate::load::reformat::work_out(v, &[("/boot".into(), to.into())])
+    };
+    let refusal = |r: &crate::load::reformat::Reformat| {
+        r.problems
+            .iter()
+            .find(|p| {
+                p.fields
+                    .iter()
+                    .any(|(k, x)| k == "reason" && x.as_str() == Some("refind_reads"))
+            })
+            .map(|p| (p.code, p.text.clone()))
+    };
+    // CONTENTS's keys set to EXTRA's, and its files to N filler ones more.
+    let with = |base: &str, extra: &[(&str, &str)], n: usize| {
+        let mut v = crate::json::parse(base).unwrap();
+        let c = v.at_mut(&["boot", "esps", "0", "contents"]).unwrap();
+        if let Value::Obj(o) = c {
+            for (k, x) in extra {
+                o.retain(|(key, _)| key != k);
+                o.push(((*k).to_string(), crate::json::parse(x).unwrap()));
+            }
+        }
+        let files = c.at_mut(&["files"]).and_then(Value::as_array_mut).unwrap();
+        for i in 0..n {
+            files.push(
+                crate::json::parse(&format!(
+                    r#"{{"path": "EFI/BOOT/themes/big/icons/os_{i}.png", "size": 1}}"#
+                ))
+                .unwrap(),
+            );
+        }
+        v
+    };
+    let listed = crate::json::parse(&blind)
+        .unwrap()
+        .at(&["boot", "esps", "0", "contents", "files"])
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    assert!(listed < 500);
+    let cut = r#"["EFI/refind/drivers_x64"]"#;
+
+    // A new dump that cut EFI/refind/drivers_x64: refused, by name.
+    for to in ["xfs", "btrfs"] {
+        let v = with(&blind, &[("truncated", "true"), ("truncated_drivers", cut)], 0);
+        let r = work(&v, to);
+        let (code, text) = refusal(&r).unwrap_or_else(|| panic!("{to}: {:?} {:?}", r.problems, r.notes));
+        assert_eq!(code, ProblemCode::ReformatRefused);
+        assert!(
+            text.contains("leaves out files of EFI/refind/drivers_x64")
+                && text.contains("restore without this --reformat"),
+            "{text}"
+        );
+        assert!(r.changes.is_empty());
+    }
+    // An old dump (no `truncated` key) of 500 files or more: refused,
+    // dump again; of fewer: the note as before.
+    let r = work(&with(&blind, &[], 500 - listed), "xfs");
+    let (_, text) = refusal(&r).unwrap_or_else(|| panic!("{:?}", r.notes));
+    assert!(text.contains("stops at 500 files") && text.contains("dump the source again"), "{text}");
+    let r = work(&with(&blind, &[], 499 - listed), "xfs");
+    assert!(refusal(&r).is_none(), "{:?}", r.problems);
+    assert!(r.notes.iter().any(|n| n.text.contains("the ESP has no ext4 driver and no xfs driver")));
+    // Flagged truncated without the directories: as an old dump.
+    let r = work(&with(&blind, &[("truncated", "true")], 0), "xfs");
+    assert!(refusal(&r).is_some_and(|(_, t)| t.contains("stops at 500 files")));
+    // Cut, but no drivers directory among it, or not cut at all (500
+    // files and `truncated` false): the note as before.
+    for extra in [
+        &[("truncated", "true"), ("truncated_drivers", "[]")][..],
+        &[("truncated", "false")][..],
+    ] {
+        let r = work(&with(&blind, extra, 500 - listed), "xfs");
+        assert!(refusal(&r).is_none(), "{extra:?}: {:?}", r.problems);
+        assert!(r.notes.iter().any(|n| n.text.contains("the ESP has no ext4 driver and no xfs driver")));
+    }
+    // A TO driver listed: let through, cut or not.
+    let btrfs = blind.replace(
+        r#""path": "EFI/refind/drivers_x64/hfs_x64.efi""#,
+        r#""path": "EFI/refind/drivers_x64/hfs_x64.efi"}, {"path": "EFI/BOOT/drivers_x64/btrfs_x64.efi""#,
+    );
+    let r = work(&with(&btrfs, &[("truncated", "true"), ("truncated_drivers", cut)], 0), "btrfs");
+    assert!(refusal(&r).is_none() && r.changes.len() == 1, "{:?}", r.problems);
+    // Kernels on the ESP: rEFInd may boot those; the note as before.
+    let kernel = blind.replace(
+        r#""path": "EFI/refind/drivers_x64/hfs_x64.efi""#,
+        r#""path": "EFI/refind/drivers_x64/hfs_x64.efi"}, {"path": "EFI/pika/vmlinuz-6.19""#,
+    );
+    let r = work(&with(&kernel, &[("truncated", "true"), ("truncated_drivers", cut)], 0), "xfs");
+    assert!(refusal(&r).is_none(), "{:?}", r.problems);
+    assert!(r.notes.iter().any(|n| n.text.contains("the ESP holds kernels of its own")));
+    // The FROM driver listed: the refusal it always was.
+    let v = with(&j, &[("truncated", "true"), ("truncated_drivers", cut)], 0);
+    let (_, text) = refusal(&work(&v, "xfs")).unwrap();
+    assert!(text.contains("with the ESP's ext4 driver"), "{text}");
+}
+
+/// The dump of a D2b ESP (list A item 13: a 900-icon theme in EFI/BOOT
+/// named to sort ahead of its drivers_x64, ext4 drivers in both rEFInd
+/// copies) put in pikaos4's dump: the drivers are listed, so --reformat
+/// /boot=xfs is refused for the ext4 driver; without them on the ESP
+/// at all the note stays.
+#[test]
+fn refind_reformat_of_a_large_theme_esp_dump() {
+    use crate::testutil::Tree;
+    let j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/pikaos4/src.json"
+    ))
+    .unwrap();
+    for drivers in [true, false] {
+        let t = Tree::new("refind-d2b");
+        for d in ["/esp/EFI/BOOT", "/esp/EFI/refind"] {
+            t.file(&format!("{d}/refind.conf"), "timeout 5\n");
+            if drivers {
+                t.file(&format!("{d}/drivers_x64/ext4_x64.efi"), vec![4u8; 40]);
+            }
+        }
+        t.file("/esp/EFI/BOOT/BOOTX64.EFI", vec![1u8; 30])
+            .file("/esp/EFI/refind/refind_x64.efi", vec![1u8; 30]);
+        for i in 0..900 {
+            t.file(&format!("/esp/EFI/BOOT/0big/icons/os_{i:04}.png"), "i");
+        }
+        let s = crate::sys::Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), false);
+        let inv = crate::boot::esp_inventory(&s, "/esp");
+        assert_eq!(inv.get("truncated").and_then(Value::as_bool), Some(true));
+        let mut v = crate::json::parse(&j).unwrap();
+        *v.at_mut(&["boot", "esps", "0", "contents"]).unwrap() = inv;
+        let r = crate::load::reformat::work_out(&v, &[("/boot".into(), "xfs".into())]);
+        let refused = r.problems.iter().any(|p| {
+            p.fields
+                .iter()
+                .any(|(k, x)| k == "reason" && x.as_str() == Some("refind_reads"))
+        });
+        assert_eq!(refused, drivers, "{:?} {:?}", r.problems, r.notes);
+        if !drivers {
+            assert!(r.notes.iter().any(|n| n.text.contains("the ESP has no ext4 driver and no xfs driver")));
+        }
+    }
+}
+
 /// The hibernation note is for a swap file with resume_offset= only: a
 /// swap file without it (neon24's /swapfile) says nothing (audit rewrite-5).
 #[test]

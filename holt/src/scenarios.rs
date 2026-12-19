@@ -1479,7 +1479,7 @@ fn thin_lvm() {
     assert_eq!(
         plan(w).problems,
         vec![
-            "thin snapshot vos-root/root-b (of root-a) holds btrfs, which the dump didn't take as a raw volume (it was mounted, or the dump is older than raw volumes): bko-holt load gives a thin snapshot its content only from a raw image"
+            "thin snapshot vos-root/root-b (of root-a) holds btrfs, which the dump didn't take as a raw volume (it was mounted or something on it was open, or the dump is older than raw volumes): bko-holt load gives a thin snapshot its content only from a raw image"
         ]
     );
 

@@ -80,6 +80,55 @@ fn alone(ctx: &Ctx<'_>, d: &Dev) -> bool {
             == Some(1)
 }
 
+/// DEVS, the devices with btrfs fsid UUID, as (its devices, the copies of
+/// them): a copy is one the mounted btrfs's sysfs doesn't list
+/// (/sys/fs/btrfs/UUID/devices/NAME) though one it lists has its devid,
+/// mounted nowhere, with nothing over it or its disk (a thin snapshot of a
+/// device, which has its superblock; audit b1 review).  A multipath path,
+/// an md member or an LVM layer shows the superblock of what is over it,
+/// and stays with it, as in `alone`.  Such a copy is no device of the btrfs: an entry of
+/// its own, as `alone`'s twins get, so that load doesn't make the btrfs over
+/// it.  None where there is no copy, or nothing mounts the btrfs (sysfs has
+/// no list then).
+fn copies_apart<'a>(
+    sys: &Sys,
+    ctx: &Ctx<'_>,
+    uuid: &str,
+    devs: &[&'a Dev],
+) -> Option<(Vec<&'a Dev>, Vec<&'a Dev>)> {
+    let dir = format!("/sys/fs/btrfs/{uuid}/devices");
+    if devs.len() < 2 || !sys.is_dir(&dir) {
+        return None;
+    }
+    let listed = |d: &Dev| sys.exists(&format!("{dir}/{}", d.b.name));
+    let devid = |d: &Dev| {
+        d.contents
+            .first()
+            .and_then(|c| c.details.0.iter().find(|(k, _)| k == "device"))
+            .and_then(|(_, v)| v.get("devid"))
+            .and_then(Value::as_u64)
+    };
+    let ids: Vec<u64> = devs
+        .iter()
+        .filter(|d| listed(d))
+        .filter_map(|d| devid(d))
+        .collect();
+    let free = |x: &Dev| x.b.holders.is_empty();
+    let copy = |d: &Dev| {
+        !listed(d)
+            && free(d)
+            && d.b
+                .parent
+                .as_deref()
+                .and_then(|p| ctx.dev(p))
+                .is_none_or(free)
+            && devid(d).is_some_and(|i| ids.contains(&i))
+            && mounts_of(sys, ctx, &[d]).is_empty()
+    };
+    let (copies, members): (Vec<&Dev>, Vec<&Dev>) = devs.iter().copied().partition(|d| copy(d));
+    (!copies.is_empty() && !members.is_empty()).then_some((members, copies))
+}
+
 /// The btrfs mounts of DEVS.
 fn mounts_of<'a>(sys: &Sys, ctx: &Ctx<'a>, devs: &[&Dev]) -> Vec<&'a Mount> {
     ctx.mounts
@@ -124,6 +173,9 @@ pub(super) fn btrfs_json(
         if devs.len() > 1 && devs.iter().all(|d| alone(ctx, d)) {
             devs.sort_by_key(|d| mounts_of(sys, ctx, &[d]).is_empty());
             entries.extend(devs.into_iter().map(|d| (uuid.clone(), vec![d], true)));
+        } else if let Some((members, copies)) = copies_apart(sys, ctx, &uuid, &devs) {
+            entries.push((uuid.clone(), members, true));
+            entries.extend(copies.into_iter().map(|d| (uuid.clone(), vec![d], true)));
         } else {
             entries.push((uuid, devs, false));
         }

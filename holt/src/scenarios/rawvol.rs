@@ -1312,7 +1312,6 @@ fn a_failed_assemble_says_how_to_start_again() {
 /// through the open mapping, so no image may then be written to the LV
 /// underneath it.  The plan refuses, or has no such write.
 #[test]
-#[ignore = "immutable-1: a raw write under an open LUKS on a thin origin"]
 fn no_raw_write_under_an_open_luks_on_a_thin_origin() {
     const LUKS: &str = "9b0e5c11-0000-4000-8000-0000000000da";
     let lv = "vm-sys-net-private-1794670300-back";
@@ -1381,5 +1380,500 @@ fn no_raw_write_under_an_open_luks_on_a_thin_origin() {
         "the plan has no problem, opens a LUKS container on {node} and writes the raw image onto that LV underneath it (raw_volume: {:?}):\n{}",
         dm(&v, lv).get("raw_volume").map(Value::compact),
         steps.join("\n")
+    );
+}
+
+/// `host()`'s tree with thin LV LV under an open LUKS container `data`
+/// (dm-60, as crypttab opens it), its ext4 mounted at /data where MOUNTED.
+fn luks_open_on(lv: &str, mounted: bool) -> (Tree, FakeRunner) {
+    const LUKS: &str = "9b0e5c11-0000-4000-8000-0000000000da";
+    let (t, r) = host();
+    let dev = dm_of(lv);
+    let mut img = vec![0u8; 4 * MIB];
+    put(&mut img, 0, &luks::sample::luks2(LUKS, ""));
+    let append = |path: &str, line: &str| {
+        let old = std::fs::read_to_string(t.p(path)).unwrap();
+        t.file(path, format!("{old}{line}\n"));
+    };
+    t.file(&format!("/dev/{dev}"), img)
+        .disk(
+            "dm-60",
+            "253:60",
+            &ext4_with("", "9b0e5c11-0000-4000-8000-0000000000db"),
+            512,
+        )
+        .file("/sys/block/dm-60/dm/name", "data\n")
+        .file(
+            "/sys/block/dm-60/dm/uuid",
+            format!("CRYPT-LUKS2-{}-data\n", LUKS.replace('-', "")),
+        )
+        .file(&format!("/sys/block/dm-60/slaves/{dev}"), "")
+        .file(&format!("/sys/block/{dev}/holders/dm-60"), "")
+        .symlink("/dev/mapper/data", "../dm-60")
+        .dir("/data");
+    if mounted {
+        append(
+            "/proc/self/mountinfo",
+            "29 26 253:60 / /data rw,relatime shared:4 - ext4 /dev/mapper/data rw",
+        );
+    }
+    append("/etc/fstab", "/dev/mapper/data /data ext4 defaults 0 2");
+    append("/etc/crypttab", &format!("data UUID={LUKS} none"));
+    (t, r)
+}
+
+/// The raw volumes' LVs in dump V.
+fn raw_lvs(v: &Value) -> Vec<String> {
+    arr(v, &["storage", "dm_devices"])
+        .iter()
+        .filter(|d| d.get("raw_volume").is_some_and(|r| !r.is_null()))
+        .map(|d| s(d, &["dm", "lv"]).to_string())
+        .collect()
+}
+
+/// immutable-1, the dump: a thin origin with a LUKS container open on it
+/// (its ext4 mounted or not) is no raw volume, and its image is no backup
+/// source; its snapshot, which nothing uses, still is, and so is every
+/// other raw volume of the host's.  The plan makes the container and
+/// restores /data's files through it, writes no image to the origin, and
+/// says the pool must hold the snapshot in full.
+#[test]
+fn an_lv_with_luks_open_on_it_is_no_raw_volume() {
+    let origin = "vm-sys-net-private-1794670300-back";
+    let snap = "vm-sys-net-private";
+    let (t, r) = host();
+    let before = raw_lvs(&run(&t, true, r));
+    assert!(before.iter().any(|l| l == origin), "{before:?}");
+    for mounted in [true, false] {
+        let (t, r) = luks_open_on(origin, mounted);
+        let v = run(&t, true, r);
+        let after = raw_lvs(&v);
+        let want: Vec<String> = before.iter().filter(|l| *l != origin).cloned().collect();
+        assert_eq!(after, want, "mounted {mounted}");
+        assert_eq!(
+            s(dm(&v, snap), &["raw_volume", "why"]),
+            format!("a thin snapshot of qubes_dom0/{origin}")
+        );
+        let image = crate::qubes::image_path("qubes_dom0", origin);
+        assert!(
+            !arr(&v, &["storage", "backup_sources"])
+                .iter()
+                .any(|x| s(x, &["path"]) == image),
+            "mounted {mounted}"
+        );
+        assert_eq!(
+            arr(&v, &["storage", "backup_sources"])
+                .iter()
+                .any(|x| s(x, &["path"]) == "/data"),
+            mounted
+        );
+        let b = qubes_plan(&v);
+        assert!(b.problems.is_empty(), "mounted {mounted}: {:?}", b.problems);
+        let node = format!("/dev/mapper/qubes_dom0-{}", origin.replace('-', "--"));
+        let all: Vec<String> = Stage::WRITING
+            .into_iter()
+            .flat_map(|st| b.stage(st))
+            .map(|c| c.argv.join(" "))
+            .collect();
+        assert!(
+            all.iter().any(|l| l.starts_with("cryptsetup")
+                && l.contains("luksFormat")
+                && l.contains(&node)),
+            "{all:#?}"
+        );
+        assert!(
+            !all.iter()
+                .any(|l| l.contains("raw-write") && l.contains(&format!(" {node}; "))),
+            "{all:#?}"
+        );
+        // With /data mounted, the backup has the origin's files; without,
+        // nothing has them, and the note says so (audit b1 review).
+        let note = if mounted {
+            format!(
+                "thin snapshot qubes_dom0/{snap}: its origin qubes_dom0/{origin} comes back as files, not as its image, so qubes_dom0/{snap}, made from it and then written from its own image, shares little with it: thin pool qubes_dom0/vm-pool needs room for both in full, more than the source used for them (a full pool fails the restore stage)"
+            )
+        } else {
+            format!(
+                "thin snapshot qubes_dom0/{snap}: its origin qubes_dom0/{origin} isn't a raw volume, and no backup of files has what is on it: load makes that anew and empty, so qubes_dom0/{snap}, made from it and then written from its own image, shares nothing with it: thin pool qubes_dom0/vm-pool needs room for qubes_dom0/{snap} in full, more than the source used for it (a full pool fails the restore stage)"
+            )
+        };
+        assert!(b.notes.contains(&note), "mounted {mounted}: {:#?}", b.notes);
+        assert_eq!(
+            b.notes
+                .iter()
+                .filter(|n| n.starts_with(&format!("thin snapshot qubes_dom0/{snap}:")))
+                .count(),
+            1,
+            "{:#?}",
+            b.notes
+        );
+    }
+}
+
+/// audit b1 review: a holder load doesn't make again, here a kpartx
+/// partition mapping on a GPT disk image LV (the origin of thin snapshots),
+/// keeps the LV a raw volume.  Load makes no such mapping, so the image is
+/// written to the LV with nothing over it; were the LV no raw volume, load
+/// would make it empty and the disk image would be lost.
+#[test]
+fn a_kpartx_mapping_on_a_raw_lv_keeps_it_raw() {
+    let lv = "vm-fedora-44-xfce-root-1794670030-back";
+    let (t, r) = host();
+    let base = run(&t, true, r);
+    let before = raw_lvs(&base);
+    let why = s(dm(&base, lv), &["raw_volume", "why"]).to_string();
+    assert!(before.iter().any(|l| l == lv), "{before:?}");
+    let (t, r) = host();
+    let dev = dm_of(lv);
+    let uuid = std::fs::read_to_string(t.p(&format!("/sys/block/{dev}/dm/uuid"))).unwrap();
+    let name = format!("qubes_dom0-{}2", lv.replace('-', "--"));
+    t.disk("dm-61", "253:61", &vec![0u8; 65536], 512)
+        .file("/sys/block/dm-61/dm/name", format!("{name}\n"))
+        .file("/sys/block/dm-61/dm/uuid", format!("part2-{}", uuid))
+        .file(&format!("/sys/block/dm-61/slaves/{dev}"), "")
+        .file(&format!("/sys/block/{dev}/holders/dm-61"), "")
+        .symlink(&format!("/dev/mapper/{name}"), "../dm-61");
+    let v = run(&t, true, r);
+    let kpartx = arr(&v, &["storage", "dm_devices"])
+        .iter()
+        .find(|d| s(d, &["name"]) == "dm-61")
+        .unwrap();
+    assert_eq!(s(kpartx, &["dm", "target"]), "partition");
+    assert_eq!(raw_lvs(&v), before);
+    assert_eq!(s(dm(&v, lv), &["raw_volume", "why"]), why);
+    let b = qubes_plan(&loadable(&v));
+    assert!(b.problems.is_empty(), "{:#?}", b.problems);
+    let node = format!("/dev/mapper/qubes_dom0-{}", lv.replace('-', "--"));
+    let all: Vec<String> = Stage::WRITING
+        .into_iter()
+        .flat_map(|st| b.stage(st))
+        .map(|c| c.argv.join(" "))
+        .collect();
+    assert!(
+        all.iter()
+            .any(|l| l.contains("raw-write") && l.contains(&format!(" {node}; "))),
+        "{all:#?}"
+    );
+}
+
+/// The btrfs sample's fsid (`crate::probe::btrfs::sample::image`).
+const BTRFS_FSID: &str = "b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf";
+
+/// audit b1 review: a btrfs on a thin origin, mounted at /srv, and on its
+/// idle thin snapshot, which has the same fsid but isn't a device of it
+/// (sysfs lists the origin alone).  The dump gives the snapshot an entry of
+/// its own in storage.btrfs, so load makes the btrfs on the origin alone
+/// and writes the snapshot's image after: no refusal, now that a dump
+/// again would give the same.
+#[test]
+fn a_btrfs_on_a_mounted_thin_origin_keeps_its_snapshot_raw() {
+    let origin = "vm-fedora-44-xfce-private-1794670063-back";
+    let snap = "vm-fedora-44-xfce-private";
+    let (t, r) = host();
+    let (o, sn) = (dm_of(origin), dm_of(snap));
+    let img = crate::probe::btrfs::sample::image("", 0);
+    let minor = o.trim_start_matches("dm-");
+    let old = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+    t.file(&format!("/dev/{o}"), &img)
+        .file(&format!("/dev/{sn}"), &img)
+        .file(&format!("/sys/fs/btrfs/{BTRFS_FSID}/devices/{o}"), "")
+        .dir("/srv")
+        .file(
+            "/proc/self/mountinfo",
+            format!(
+                "{old}30 26 253:{minor} / /srv rw,relatime shared:5 - btrfs /dev/mapper/qubes_dom0-{} rw,subvol=/\n",
+                origin.replace('-', "--")
+            ),
+        );
+    let v = run(&t, true, r);
+    let raw = raw_lvs(&v);
+    assert!(!raw.iter().any(|l| l == origin), "{raw:?}");
+    assert!(raw.iter().any(|l| l == snap), "{raw:?}");
+    let devices: Vec<String> = arr(&v, &["storage", "btrfs"])
+        .iter()
+        .filter(|f| s(f, &["uuid"]) == BTRFS_FSID)
+        .map(|f| {
+            arr(f, &["devices"])
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    assert_eq!(devices, [o.clone(), sn.clone()], "{v:?}");
+    let b = qubes_plan(&loadable(&v));
+    assert!(
+        !b.problems
+            .iter()
+            .any(|p| p.contains("load makes the btrfs")),
+        "{:#?}",
+        b.problems
+    );
+    let (on, sn_node) = (
+        format!("/dev/mapper/qubes_dom0-{}", origin.replace('-', "--")),
+        format!("/dev/mapper/qubes_dom0-{}", snap.replace('-', "--")),
+    );
+    let mkfs: Vec<Vec<String>> = Stage::WRITING
+        .into_iter()
+        .flat_map(|st| b.stage(st))
+        .map(|c| c.argv.clone())
+        .filter(|a| a.first().is_some_and(|x| x == "mkfs.btrfs"))
+        .collect();
+    assert!(
+        mkfs.len() == 1 && mkfs[0].contains(&on) && !mkfs[0].contains(&sn_node),
+        "{mkfs:#?}"
+    );
+}
+
+/// immutable-1, load: a dump from before took the origin under the open
+/// LUKS as a raw volume.  The plan refuses it, and a run with --commit
+/// stops with exit 4 before any step.  So does a raw volume an md array
+/// sits on, or a btrfs with a device that isn't raw; a btrfs on raw
+/// volumes alone isn't made, and isn't refused.
+#[test]
+fn an_old_dump_with_a_raw_lv_under_open_luks_is_refused() {
+    let origin = "vm-sys-net-private-1794670300-back";
+    let dev = dm_of(origin);
+    let (t, r) = luks_open_on(origin, true);
+    let v = loadable(&run(&t, true, r));
+    // As the dump made it before: the origin raw too.
+    let i = arr(&v, &["storage", "dm_devices"])
+        .iter()
+        .position(|d| s(d, &["name"]) == dev)
+        .unwrap()
+        .to_string();
+    let mut old = v.clone();
+    let image = crate::qubes::image_path("qubes_dom0", origin);
+    set_in(
+        &mut old,
+        &["storage", "dm_devices", &i, "raw_volume"],
+        crate::json::parse(&format!(
+            r#"{{"image": "{image}", "why": "the origin of thin snapshots"}}"#
+        ))
+        .unwrap(),
+    );
+    let text = format!(
+        "qubes_dom0/{origin} is a raw volume (the origin of thin snapshots), but load makes the LUKS container it had open as data (dm-60) on it: its image would be written under that while it is open, and what comes back is neither (a dump from an older bko-holt, which didn't count what was open on an LV as using it; dump again)"
+    );
+    let b = qubes_plan(&old);
+    assert!(b.problems.contains(&text), "{:#?}", b.problems);
+    assert!(!qubes_plan(&v).problems.contains(&text));
+
+    let (_t, sys) = rescue(&old, "scn-raw-under-luks", true, None);
+    let ran = std::cell::Cell::new(0usize);
+    let (code, _, err) = crate::load::exec::run_with(
+        &Layout::from_json(old.clone()).unwrap(),
+        &opts(&["--map", "vda=vdb", "--commit"]),
+        &sys,
+        &Stage::WRITING,
+        &|c, _, _| {
+            if !c.is_note() {
+                ran.set(ran.get() + 1);
+            }
+            Ok(vec![])
+        },
+    );
+    assert_eq!(code, crate::load::EXIT_PLAN_PROBLEMS, "{err}");
+    assert!(err.contains(&text), "{err}");
+    assert_eq!(ran.get(), 0, "{err}");
+
+    // An md array on the raw origin (dm-60 gone).
+    let mut md = old.clone();
+    let dms: Vec<Value> = arr(&md, &["storage", "dm_devices"])
+        .iter()
+        .filter(|d| s(d, &["name"]) != "dm-60")
+        .cloned()
+        .collect();
+    set_in(&mut md, &["storage", "dm_devices"], Value::Arr(dms));
+    set_in(
+        &mut md,
+        &["storage", "md_arrays"],
+        crate::json::parse(&format!(
+            r#"[{{"name": "md9", "md": {{"members": [{{"device": "{dev}"}}]}}}}]"#
+        ))
+        .unwrap(),
+    );
+    let p = qubes_plan(&md).problems;
+    assert!(
+        p.iter().any(|x| x.starts_with(&format!(
+            "qubes_dom0/{origin} is a raw volume (the origin of thin snapshots), but load makes md array md9 on it:"
+        ))),
+        "{p:#?}"
+    );
+    // A btrfs over the raw origin and a raw snapshot: not made, so not
+    // refused; over it and dom0's root, which isn't raw: refused.
+    let snap_dev = dm_of("vm-sys-net-private");
+    let root = s(dm(&v, "root"), &["name"]).to_string();
+    for (other, refused) in [(snap_dev.as_str(), false), (root.as_str(), true)] {
+        let mut fs = old.clone();
+        let dms: Vec<Value> = arr(&fs, &["storage", "dm_devices"])
+            .iter()
+            .filter(|d| s(d, &["name"]) != "dm-60")
+            .cloned()
+            .collect();
+        set_in(&mut fs, &["storage", "dm_devices"], Value::Arr(dms));
+        set_in(
+            &mut fs,
+            &["storage", "btrfs"],
+            crate::json::parse(&format!(
+                r#"[{{"uuid": "b7", "devices": ["{dev}", "{other}"]}}]"#
+            ))
+            .unwrap(),
+        );
+        let p = qubes_plan(&fs).problems;
+        assert_eq!(
+            p.iter().any(|x| x.starts_with(&format!(
+                "qubes_dom0/{origin} is a raw volume (the origin of thin snapshots), but load makes the btrfs b7 over {dev}, {other} on it:"
+            ))),
+            refused,
+            "{other}: {p:#?}"
+        );
+    }
+    // What the refusal says to do is true of the dump (audit b1 review):
+    // a btrfs nothing mounted, which a dump again takes the same way, needs
+    // mounting first; a mounted one only an older dump had; a ZFS pool any
+    // dump has, as ZFS shows nothing on its members.
+    let head = |what: &str| {
+        format!(
+            "qubes_dom0/{origin} is a raw volume (the origin of thin snapshots), but load makes {what} on it: its image would be written under that while it is open, and what comes back is neither "
+        )
+    };
+    let base = {
+        let mut b = old.clone();
+        let dms: Vec<Value> = arr(&b, &["storage", "dm_devices"])
+            .iter()
+            .filter(|d| s(d, &["name"]) != "dm-60")
+            .cloned()
+            .collect();
+        set_in(&mut b, &["storage", "dm_devices"], Value::Arr(dms));
+        b
+    };
+    let btrfs = format!("the btrfs b7 over {dev}, {root}");
+    for (mounted, tail) in [
+        (
+            false,
+            format!(
+                "(nothing mounted the btrfs when the dump was made, so the dump couldn't tell that it uses qubes_dom0/{origin}: mount it and dump again)"
+            ),
+        ),
+        (
+            true,
+            "(a dump from an older bko-holt, which didn't count a device of a mounted btrfs as using it, nor tell a thin snapshot of one from a device of it; dump again)".to_string(),
+        ),
+    ] {
+        let mut fs = base.clone();
+        set_in(
+            &mut fs,
+            &["storage", "btrfs"],
+            crate::json::parse(&format!(
+                r#"[{{"uuid": "b7", "devices": ["{dev}", "{root}"], "mounted": {mounted}}}]"#
+            ))
+            .unwrap(),
+        );
+        let p = qubes_plan(&fs).problems;
+        assert!(
+            p.contains(&format!("{}{tail}", head(&btrfs))),
+            "mounted {mounted}: {p:#?}"
+        );
+    }
+    let mut zfs = base.clone();
+    set_in(
+        &mut zfs,
+        &["storage", "zfs", "pools_from_labels"],
+        crate::json::parse(&format!(
+            r#"[{{"name": "tank", "member_devices": ["{dev}", "{root}"]}}]"#
+        ))
+        .unwrap(),
+    );
+    let p = qubes_plan(&zfs).problems;
+    let text = format!(
+        "{}(ZFS shows nothing on a pool's members, so the dump can't tell that the pool uses qubes_dom0/{origin}, and a dump again gives the same: bko-holt load can't restore this pool)",
+        head("ZFS pool tank")
+    );
+    assert!(p.contains(&text), "{p:#?}");
+    // A volume group g2 over the raw origin (pv0) and dom0's root (pv1).
+    // What to do goes by the origin's PV alone (audit b1 review 2): only
+    // an active LV of g2 on it is a holder a dump sees, so only that is an
+    // older dump; an inactive LV on it a dump again sees once active; a PV
+    // no LV of g2 has extents on no dump can tell, whatever else of g2 is
+    // active.
+    let lv = |n: &str, pv: &str| {
+        format!(
+            r#"{{"name": "{n}", "id": "{n}", "status": ["VISIBLE"], "segments": [{{"start_extent": 0, "extent_count": 4, "type": "striped", "stripe_count": 1, "stripes": ["{pv}", 0]}}]}}"#
+        )
+    };
+    let active = |n: &str, on: &str| {
+        format!(
+            r#"{{"name": "dm-7{}", "kind": "dm", "size_bytes": 16777216, "slaves": ["{on}"], "holders": [], "partitions": [], "dm": {{"dm_name": "g2-{n}", "target": "lvm", "vg": "g2", "lv": "{n}"}}, "content": null}}"#,
+            n.len()
+        )
+    };
+    let older = "(a dump from an older bko-holt, which didn't count what was open on an LV as using it; dump again)".to_string();
+    let inactive = |lvs: &str| {
+        format!(
+            "(none of volume group g2's LVs on it ({lvs}) was active when the dump was made, so the dump couldn't tell that the group uses qubes_dom0/{origin}: activate them and dump again)"
+        )
+    };
+    let unused = format!(
+        "(no LV of volume group g2 has extents on it, so no dump can tell that the group uses qubes_dom0/{origin}, and a dump again gives the same: take it out of the group (vgreduce) before the dump)"
+    );
+    for (lvs, dms, tail) in [
+        // No LVs at all.
+        (vec![], vec![], unused.clone()),
+        // (a) Its only LV, active, on the other PV.
+        (
+            vec![lv("data", "pv1")],
+            vec![active("data", &root)],
+            unused.clone(),
+        ),
+        // (a) That and an inactive one on the origin.
+        (
+            vec![lv("data", "pv1"), lv("cold", "pv0")],
+            vec![active("data", &root)],
+            inactive("cold"),
+        ),
+        // (b) None active, one on the origin.
+        (
+            vec![lv("data", "pv1"), lv("cold", "pv0")],
+            vec![],
+            inactive("cold"),
+        ),
+        // An active LV on the origin: a holder, so an older dump.
+        (
+            vec![lv("data", "pv1"), lv("hot", "pv0")],
+            vec![active("hot", &dev)],
+            older.clone(),
+        ),
+    ] {
+        let mut vg = base.clone();
+        let mut vgs = arr(&vg, &["storage", "lvm", "volume_groups"]).clone();
+        vgs.push(crate::json::parse(&format!(r#"{{"name": "g2", "id": "g2", "extent_size_bytes": 4194304, "status": [], "flags": [], "physical_volumes": [{{"name": "pv0", "id": "h", "device": "{dev}", "status": ["ALLOCATABLE"]}}, {{"name": "pv1", "id": "i", "device": "{root}", "status": ["ALLOCATABLE"]}}], "logical_volumes": [{}]}}"#, lvs.join(", "))).unwrap());
+        set_at(
+            &mut vg,
+            &["storage", "lvm", "volume_groups"],
+            Value::Arr(vgs),
+        );
+        let mut all = arr(&vg, &["storage", "dm_devices"]).clone();
+        all.extend(dms.iter().map(|d| crate::json::parse(d).unwrap()));
+        set_in(&mut vg, &["storage", "dm_devices"], Value::Arr(all));
+        let p = qubes_plan(&vg).problems;
+        let text = format!("{}{tail}", head("volume group g2"));
+        assert!(p.contains(&text), "{lvs:?} {dms:?}: {p:#?}");
+    }
+}
+
+/// immutable-1: a LUKS container open on a thin snapshot makes it no raw
+/// volume, and load refuses it (thin_problems): it gives a snapshot its
+/// content only from a raw image.
+#[test]
+fn an_open_luks_on_a_thin_snapshot_is_refused() {
+    let snap = "vm-sys-net-private";
+    let (t, r) = luks_open_on(snap, true);
+    let v = run(&t, true, r);
+    assert!(!raw_lvs(&v).iter().any(|l| l == snap));
+    let p = qubes_plan(&v).problems;
+    assert!(
+        p.contains(&"thin snapshot qubes_dom0/vm-sys-net-private (of vm-sys-net-private-1794670300-back) holds crypto_LUKS, which the dump didn't take as a raw volume (it was mounted or something on it was open, or the dump is older than raw volumes): bko-holt load gives a thin snapshot its content only from a raw image".to_string()),
+        "{p:#?}"
     );
 }

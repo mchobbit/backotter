@@ -209,6 +209,27 @@ fn unread_problem(text: String, full: &str, bytes: u64) -> Problem {
         .with("bytes", bytes)
 }
 
+/// Why a dump took as raw a volume load makes something on
+/// (`Builder::made_on_raw`), so what its refusal says to do.
+enum RawUnder {
+    /// An md array, a LUKS container or a volume group on it: a dump from
+    /// before `crate::qubes::stacked_in_use`.
+    Older,
+    /// A btrfs that was mounted: such a dump too, which neither counted its
+    /// devices as in use nor told a thin snapshot of one from a device.
+    OlderBtrfs,
+    /// A volume group with LVs on it (their names), none of them active: a
+    /// dump can't tell the PV in use until one is.
+    Inactive(String, Vec<String>),
+    /// A volume group none of whose LVs has extents on it: no dump can
+    /// tell the PV in use, whatever else of the group is active.
+    Unused(String),
+    /// A btrfs nothing mounted: a dump can't tell its devices.
+    Unmounted,
+    /// A ZFS pool: no dump can tell its members.
+    Zfs,
+}
+
 impl Builder<'_> {
     /// The dm devices the dump took as raw volumes (`raw_volume` set).
     fn raw_dms(&self) -> Vec<Value> {
@@ -1036,7 +1057,11 @@ impl Builder<'_> {
             }
             let Ok(thin) = self.thin(&vg) else { continue };
             let name = s(&vg, "name").unwrap_or_default();
-            for l in thin.pools.iter().flat_map(|p| p.thins.iter()) {
+            for (pool, l) in thin
+                .pools
+                .iter()
+                .flat_map(|p| p.thins.iter().map(move |l| (&p.name, l)))
+            {
                 let Some(o) = &l.origin else { continue };
                 let full = format!("{name}/{}", l.name);
                 let dm = self.lv_dm(&name, &l.name).cloned();
@@ -1053,12 +1078,233 @@ impl Builder<'_> {
                             .and_then(Value::as_str)
                             .unwrap_or("something")
                             .to_string();
-                        self.problems.push(format!("thin snapshot {full} (of {o}) holds {what}, which the dump didn't take as a raw volume (it was mounted, or the dump is older than raw volumes): bko-holt load gives a thin snapshot its content only from a raw image"));
+                        self.problems.push(format!("thin snapshot {full} (of {o}) holds {what}, which the dump didn't take as a raw volume (it was mounted or something on it was open, or the dump is older than raw volumes): bko-holt load gives a thin snapshot its content only from a raw image"));
                     }
-                    Some(_) => {}
+                    Some(_) => {
+                        // Its origin isn't a raw volume (it was mounted, or
+                        // in use under what load makes on it: immutable-1),
+                        // so the snapshot's image shares little with it.
+                        let Some(od) = self
+                            .lv_dm(&name, o)
+                            .filter(|d| d.get("raw_volume").is_none_or(Value::is_null))
+                            .and_then(|d| s(d, "name"))
+                        else {
+                            continue;
+                        };
+                        if self.volatile(&name, o) {
+                            continue;
+                        }
+                        self.notes.push(if self.files_backed_up(&od) {
+                            format!("thin snapshot {full}: its origin {name}/{o} comes back as files, not as its image, so {full}, made from it and then written from its own image, shares little with it: thin pool {name}/{pool} needs room for both in full, more than the source used for them (a full pool fails the restore stage)")
+                        } else {
+                            format!("thin snapshot {full}: its origin {name}/{o} isn't a raw volume, and no backup of files has what is on it: load makes that anew and empty, so {full}, made from it and then written from its own image, shares nothing with it: thin pool {name}/{pool} needs room for {full} in full, more than the source used for it (a full pool fails the restore stage)")
+                        });
+                    }
                 }
             }
         }
+    }
+
+    /// Whether a backup source (`backup_sources`' devices) has the files of
+    /// what is on device DEV: one is DEV or sits on it, or on another
+    /// device of a btrfs DEV is a device of (mounted through that one).
+    fn files_backed_up(&self, dev: &str) -> bool {
+        let mut under = vec![dev.to_string()];
+        for fs in self.layout.arr(&["storage", "btrfs"]) {
+            let devs: Vec<String> = fs
+                .get("devices")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            if devs.iter().any(|d| d == dev) {
+                under.extend(devs);
+            }
+        }
+        super::unbacked::source_devices(self.layout)
+            .iter()
+            .any(|x| under.iter().any(|u| x == u || self.sits_on(x, u, 0)))
+    }
+
+    /// What assemble or format would make on raw volume SRC (an LV), each
+    /// in words, with why the dump took SRC raw all the same: an md array,
+    /// a LUKS container opened on it, a volume group or ZFS pool load makes
+    /// whose PV or member it is, a btrfs made over it with a device that
+    /// isn't raw.  Its image would be written under that, which then writes
+    /// into the image with its own key or layout (immutable-1).  A group or
+    /// pool that lies in raw volumes alone isn't made, nor is a plain
+    /// dm-crypt (`dmcrypt_problems` refuses one with a real key, and leaves
+    /// a random-key one to crypttab).
+    fn made_on_raw(&self, src: &str) -> Vec<(String, RawUnder)> {
+        let mut out = Vec::new();
+        for md in self.layout.arr(&["storage", "md_arrays"]) {
+            let name = s(md, "name").unwrap_or_default();
+            if self.layout.slaves(&name).iter().any(|x| x == src) {
+                out.push((format!("md array {name}"), RawUnder::Older));
+            }
+        }
+        for dm in self.layout.arr(&["storage", "dm_devices"]) {
+            let name = s(dm, "name").unwrap_or_default();
+            let at = |k: &str| dm.at(&["dm", k]).and_then(Value::as_str);
+            if at("target") == Some("crypt")
+                && at("crypt_type").is_some_and(|t| t.starts_with("LUKS"))
+                && self.layout.slaves(&name).iter().any(|x| x == src)
+            {
+                let open = at("dm_name").unwrap_or(&name);
+                out.push((
+                    format!("the LUKS container it had open as {open} ({name})"),
+                    RawUnder::Older,
+                ));
+            }
+        }
+        for vg in self.layout.arr(&["storage", "lvm", "volume_groups"]) {
+            let on = vg
+                .get("physical_volumes")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(|p| s(p, "device").as_deref() == Some(src));
+            if on && !self.in_raw_volumes(vg) {
+                let g = s(vg, "name").unwrap_or_default();
+                out.push((format!("volume group {g}"), self.vg_under(vg, &g, src)));
+            }
+        }
+        for p in self.layout.arr(&["storage", "zfs", "pools_from_labels"]) {
+            let on = p
+                .get("member_devices")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(|m| m.as_str() == Some(src));
+            if on && !self.pool_in_raw_volumes(p) {
+                out.push((
+                    format!("ZFS pool {}", s(p, "name").unwrap_or_default()),
+                    RawUnder::Zfs,
+                ));
+            }
+        }
+        for fs in self.layout.arr(&["storage", "btrfs"]) {
+            let devs: Vec<&str> = fs
+                .get("devices")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            if devs.contains(&src) && !self.all_raw(devs.iter().copied()) {
+                let mounted = fs.get("mounted").and_then(Value::as_bool) == Some(true);
+                out.push((
+                    format!(
+                        "the btrfs {} over {}",
+                        s(fs, "uuid").unwrap_or_default(),
+                        devs.join(", ")
+                    ),
+                    if mounted {
+                        RawUnder::OlderBtrfs
+                    } else {
+                        RawUnder::Unmounted
+                    },
+                ));
+            }
+        }
+        out
+    }
+
+    /// Why a dump took SRC raw though volume group VG (named G) has it as
+    /// a PV: only an active LV of the group on SRC is a holder a dump
+    /// sees, so only that makes it a dump from before `stacked_in_use`.
+    /// Else the group's LV segments, which name its PVs, tell an LV on SRC
+    /// that wasn't active from a PV no LV has extents on.
+    fn vg_under(&self, vg: &Value, g: &str, src: &str) -> RawUnder {
+        let held = self.layout.arr(&["storage", "dm_devices"]).iter().any(|d| {
+            d.at(&["dm", "target"]).and_then(Value::as_str) == Some("lvm")
+                && d.at(&["dm", "vg"]).and_then(Value::as_str) == Some(g)
+                && self
+                    .layout
+                    .slaves(&s(d, "name").unwrap_or_default())
+                    .iter()
+                    .any(|x| x == src)
+        });
+        if held {
+            return RawUnder::Older;
+        }
+        let pvs: Vec<String> = vg
+            .get("physical_volumes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|p| s(p, "device").as_deref() == Some(src))
+            .filter_map(|p| s(p, "name"))
+            .collect();
+        // A striped segment's stripes, and a pvmove mirror's mirrors, name
+        // the PVs it sits on.
+        let lvs: Vec<String> = vg
+            .get("logical_volumes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|l| {
+                l.get("segments")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|seg| {
+                        ["stripes", "mirrors"].into_iter().flat_map(move |k| {
+                            seg.get(k).and_then(Value::as_array).into_iter().flatten()
+                        })
+                    })
+                    .any(|x| x.as_str().is_some_and(|n| pvs.iter().any(|p| p == n)))
+            })
+            .filter_map(|l| s(l, "name"))
+            .collect();
+        if lvs.is_empty() {
+            RawUnder::Unused(g.to_string())
+        } else {
+            RawUnder::Inactive(g.to_string(), lvs)
+        }
+    }
+
+    /// A raw volume that assemble or format makes something on
+    /// (`made_on_raw`).  Load would make that, restore its files through
+    /// it, then write the LV's image under it, and the result is neither;
+    /// refused, with or without --repo, as `rawpart_problems` refuses the
+    /// same for a raw partition.  Each says what to do (`RawUnder`): only a
+    /// dump from before `stacked_in_use` has an md array, a LUKS container,
+    /// a group with an active LV on it or a mounted btrfs on one; a group
+    /// whose LVs on it were inactive needs them activating before the dump,
+    /// a btrfs nothing mounted mounting; a group with no LV on it (a PV of
+    /// free space) or a ZFS pool any dump has.
+    pub(crate) fn raw_stack_problems(&mut self) {
+        let mut problems = Vec::new();
+        for d in self.raw_dms() {
+            let (Some(vg), Some(lv)) = (
+                d.at(&["dm", "vg"]).and_then(Value::as_str),
+                d.at(&["dm", "lv"]).and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            let name = s(&d, "name").unwrap_or_default();
+            let why = d
+                .at(&["raw_volume", "why"])
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            for (what, under) in self.made_on_raw(&name) {
+                let fix = match under {
+                    RawUnder::Older => "(a dump from an older bko-holt, which didn't count what was open on an LV as using it; dump again)".to_string(),
+                    RawUnder::OlderBtrfs => "(a dump from an older bko-holt, which didn't count a device of a mounted btrfs as using it, nor tell a thin snapshot of one from a device of it; dump again)".to_string(),
+                    RawUnder::Inactive(g, lvs) => format!("(none of volume group {g}'s LVs on it ({}) was active when the dump was made, so the dump couldn't tell that the group uses {vg}/{lv}: activate them and dump again)", lvs.join(", ")),
+                    RawUnder::Unused(g) => format!("(no LV of volume group {g} has extents on it, so no dump can tell that the group uses {vg}/{lv}, and a dump again gives the same: take it out of the group (vgreduce) before the dump)"),
+                    RawUnder::Unmounted => format!("(nothing mounted the btrfs when the dump was made, so the dump couldn't tell that it uses {vg}/{lv}: mount it and dump again)"),
+                    RawUnder::Zfs => format!("(ZFS shows nothing on a pool's members, so the dump can't tell that the pool uses {vg}/{lv}, and a dump again gives the same: bko-holt load can't restore this pool)"),
+                };
+                problems.push(format!(
+                    "{vg}/{lv} is a raw volume ({why}), but load makes {what} on it: its image would be written under that while it is open, and what comes back is neither {fix}"
+                ));
+            }
+        }
+        self.problems.extend(problems);
     }
 
     /// The plan's summary of a Qubes source's volumes (storage.qubes), by

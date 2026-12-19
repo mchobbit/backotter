@@ -552,7 +552,20 @@ references are to files and functions.
   `raw_volume` {`image`, `why`, and `qube` and `volume` when qubes.xml
   names it, and `activated`}, and `storage.backup_sources` gets an entry of fstype `raw`
   with `from: null` and the path `/.bko-holt/raw/VG/LV.img`. The rule, in
-  order: a mounted LV never; a Qubes `volatile` volume never; a volume
+  order: a mounted LV never, nor one in use under what load makes on it
+  (`stacked_in_use`, immutable-1, 2026-12-19: a holder in sysfs that load
+  makes again (`made_again`: a LUKS container, an md array or an LV of
+  another group on it), open whether or not anything on it is mounted; or a
+  device the kernel lists for a mounted btrfs or bcachefs, under
+  `/sys/fs/btrfs/UUID/devices` or `/sys/fs/bcachefs/UUID/dev-N/block`, so
+  not a thin snapshot that only shares its UUID. A holder load doesn't make
+  (a kpartx partition mapping, a hand-made linear, dm-integrity, bcache, a
+  plain dm-crypt) keeps the LV raw, as before (audit b1 review): load
+  writes its image with nothing over it, and would otherwise make it empty
+  and lose a disk image. Not a ZFS pool's member: ZFS shows no holder, and
+  a thin snapshot of a member has the same labels; load refuses a pool it
+  would make over a raw volume, below); a Qubes
+  `volatile` volume never; a volume
   qubes.xml names, with its revisions and `-snap`; a thin snapshot; the
   origin of one; an LV holding a partition table; an LV holding nothing
   bko-holt recognises, or a type load can't make (`MADE`); a PV of a volume
@@ -669,8 +682,33 @@ references are to files and functions.
 - **Refused** (`thin_problems`, with or without `--repo`): a thin snapshot
   with no dm device in the dump (inactive then; `--accept-empty` makes it
   an empty thin LV of its own, without an origin), or one the dump didn't
-  take raw (mounted, or an older dump). A snapshot gets its content only
-  from a raw image.
+  take raw (mounted, or something on it open, or an older dump). A snapshot
+  gets its content only from a raw image. A raw snapshot whose origin isn't
+  a raw volume gets a note: it shares little with the restored origin, so
+  the pool needs room for both in full; where no backup source has the
+  origin's files (`files_backed_up`: none is on it, or on its btrfs; a LUKS
+  container open on it with its filesystem unmounted), the note says the
+  origin comes back empty and the pool needs room for the snapshot in full.
+- **Refused** (`raw_stack_problems`, immutable-1, 2026-12-19): a raw volume
+  that assemble or format makes something on (an md array, a LUKS
+  container open on it, a volume group or ZFS pool load makes, a btrfs
+  over it and a device that isn't raw): its image would be written under
+  what load made and restored files through, and the volume would come back
+  as neither. Each says what to do (`RawUnder`, audit b1 review): an md
+  array, a LUKS container, a group with an active LV on this LV (a holder;
+  the group's other PVs don't count) or a btrfs that was mounted only a
+  dump from before `stacked_in_use` has, so dump again; a group whose LVs
+  on it (by their segments' PVs, `vg_under`) were inactive or a btrfs
+  nothing mounted a dump again has too, so activate them or mount it
+  first; a group no LV of which has extents on it (a PV of free space) or
+  a ZFS pool any dump has (nothing on it, or ZFS shows nothing on its
+  members), so take the PV out of the group first, or bko-holt can't
+  restore the pool. A thin
+  snapshot of a mounted btrfs's device, idle, has its fsid and devid but
+  isn't a device of it: storage.btrfs gives it an entry of its own
+  (`copies_apart`: one sysfs doesn't list, mounted nowhere, with nothing
+  over it or its disk, with a listed one's devid), so load makes the btrfs on its devices alone and the
+  snapshot stays raw; an older dump listed it among the btrfs's devices.
 - **Refused too** (`unread_problems`; 2026-12-02): any other thin LV, and
   any linear or striped one, that `inactive_lvs` finds in the dump, so
   nothing read it. Load made the first empty and the second

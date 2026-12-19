@@ -834,6 +834,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     b.qubes_problems();
     b.unread_problems();
     b.thin_problems();
+    b.raw_stack_problems();
     b.rawpart_problems();
     b.dmcrypt_problems();
     if b.fam.is_none() {

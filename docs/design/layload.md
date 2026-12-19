@@ -423,10 +423,13 @@ efivarfs bound in):
      chroot has none.  So when a restored `/boot/initrd.img-*`'s
      cryptroot/crypttab has the container's line, the target's
      /proc/swaps shows its open mapping (`/dev/dm-N`; a file of the
-     rescue's bound over it, nothing turned on or written on the target)
-     while the initramfs is remade, and a remade set without the line is
-     a warning.  No such line: the command as it was (Linux Lite 8.2 on
-     g3, 2026-12-19);
+     rescue's bound over it, nothing turned on or written on the target;
+     its line as the kernel writes it, the path padded with spaces, since
+     the hook takes the device with `cut -d " " -f 1`) while the
+     initramfs is remade, and a remade set without the line is a
+     warning.  unmkinitramfs unpacks into the target's /tmp, whose times
+     are put back.  No such line: the command as it was (Linux Lite 8.2
+     on g3, 2026-12-19);
    - dracut (Fedora, Rocky, Mageia, Void, EndeavourOS, Garuda, openSUSE):
      `dracut --force --kver K` for each kernel in `/lib/modules` (Mageia's
      dracut writes `/boot/initrd-K.img` by default; EndeavourOS with

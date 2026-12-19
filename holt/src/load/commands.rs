@@ -1764,35 +1764,49 @@ unmkinitramfs \"$i\" \"$d\" 2>/dev/null; r=$(cat \"$d/conf/conf.d/zz-resume-auto
 /// that holds a swap) whose line a restored /boot/initrd.img-* has
 /// (unmkinitramfs, in the chroot), its open mapping (`/dev/dm-N`, opened by
 /// assemble and still open: its key isn't needed) goes in a file of the
-/// rescue system's that is bound over T/proc/swaps while COMMAND runs.
+/// rescue system's that is bound over T/proc/swaps while COMMAND runs,
+/// its line as the kernel's swap_show writes it: the path padded with
+/// spaces to column 40 (at least one), then `partition` and tabs.  The
+/// hook reads the device with `grep ^/dev/ /proc/swaps | sort -rnk3 |
+/// head -n 1 | cut -d " " -f 1` (initramfs-tools' resume hook too), so a
+/// tab right after the path would give it the whole line, no device.
 /// Nothing is turned on or written on the target, and the hook sees what
 /// it saw at the source's build: the mapping by its /dev path.  T/proc is
 /// an rbind made rslave, so the rescue's own /proc/swaps is untouched.  No
 /// such line (or no unmkinitramfs): COMMAND as it is, no mount.  The view
 /// and the file go on every exit, a signal's too (an EXIT trap; HUP, INT
-/// and TERM exit 129, 130 and 143, ignored while the bind is made and from
-/// the cleanup's start); a view not taken away fails the step.  After a
-/// COMMAND that succeeded, a remade image set without a NAME's line is a
-/// `warning:` (the restored system wouldn't unlock it).
+/// and TERM exit 129, 130 and 143, ignored while the bind is made and
+/// while it is taken away, and caught again for the check after); a view
+/// not taken away fails the step.  unmkinitramfs unpacks into the
+/// target's /tmp (the rescue's /run may be too small for an image's
+/// firmware); its dir goes on the chroot shell's every exit, and
+/// T/tmp's atime and mtime, kept in a rescue-side file first, are put
+/// back on every exit (not put back: the step fails).  After a COMMAND
+/// that succeeded, a remade image set without a NAME's line is a
+/// `warning:` (the restored system wouldn't unlock it, but boots).
 pub(crate) const CRYPT_SWAPS_VIEW: &str = concat!(
     "set -f; t=$1; shift; n=; while [ $# -gt 0 ] && [ \"$1\" != -- ]; do n=\"$n $1\"; shift; done; [ $# -gt 1 ] || exit 2; shift; ",
-    "v=$t/proc/swaps; f=; g=; k=; ",
+    "v=$t/proc/swaps; f=; g=; k=; m=; h=; ",
+    "a() { trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; }; ",
     "u() { trap '' HUP INT TERM; [ -n \"$g\" ] || return 0; g=; umount \"$v\" || { echo \"$v: the view of the swaps not taken away\" >&2; return 1; }; }; ",
-    "trap 'u; rm -f \"$f\"' EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; ",
-    "r() { chroot \"$t\" sh -c 'command -v unmkinitramfs >/dev/null || exit 0; for i in /boot/initrd.img-*; do [ -f \"$i\" ] || continue; d=$(mktemp -d) || exit; ",
-    "unmkinitramfs \"$i\" \"$d\" 2>/dev/null; cat \"$d/cryptroot/crypttab\" \"$d/main/cryptroot/crypttab\" 2>/dev/null; rm -rf \"$d\"; done' | awk '$1 !~ /^#/ { print $1 }'; }; ",
+    "b() { [ -z \"$h\" ] || { h=; touch -r \"$m\" \"$t/tmp\" || { echo \"$t/tmp: its times not put back\" >&2; return 1; }; }; [ -z \"$m\" ] || rm -f \"$m\"; m=; }; ",
+    "trap 'u; rm -f \"$f\"; b' EXIT; a; ",
+    "if [ -d \"$t/tmp\" ] && [ ! -L \"$t/tmp\" ]; then m=$(mktemp) && touch -r \"$t/tmp\" \"$m\" && h=1 || exit; fi; ",
+    "r() { chroot \"$t\" sh -c 'command -v unmkinitramfs >/dev/null || exit 0; d=; c() { [ -z \"$d\" ] || rm -rf \"$d\"; }; trap c EXIT; trap \"exit 1\" HUP INT TERM; ",
+    "for i in /boot/initrd.img-*; do [ -f \"$i\" ] || continue; d=$(mktemp -d) || exit; ",
+    "unmkinitramfs \"$i\" \"$d\" 2>/dev/null; cat \"$d/cryptroot/crypttab\" \"$d/main/cryptroot/crypttab\" 2>/dev/null; rm -rf \"$d\"; d=; done' | awk '$1 !~ /^#/ { print $1 }'; }; ",
     "o=$(r); for x in $n; do printf '%s\\n' \"$o\" | grep -qxF -e \"$x\" || continue; ",
     "if d=$(readlink -f \"/dev/mapper/$x\") && z=$(blockdev --getsize64 \"$d\"); then ",
     "if [ -z \"$f\" ]; then f=$(mktemp) && printf 'Filename\\t\\t\\t\\tType\\t\\tSize\\t\\tUsed\\t\\tPriority\\n' > \"$f\" || exit; fi; ",
-    "printf '%s\\tpartition\\t%s\\t0\\t-2\\n' \"$d\" \"$((z / 1024))\" >> \"$f\" || exit; k=\"$k $x\"; ",
+    "z=$((z / 1024)); { printf '%-39s partition\\t%s\\t' \"$d\" \"$z\"; [ \"$z\" -ge 10000000 ] || printf '\\t'; printf '0\\t\\t-2\\n'; } >> \"$f\" || exit; k=\"$k $x\"; ",
     "echo \"$x: a restored initramfs unlocks it (its cryptroot/crypttab has its line): the chroot's /proc/swaps shows $d while the initramfs is remade\"; ",
     "else echo \"warning: $x: a restored initramfs unlocks it, but /dev/mapper/$x isn't open: the remade one won't\" >&2; fi; done; ",
     "if [ -n \"$f\" ]; then [ -f \"$v\" ] || { echo \"$v: not there (the target's /proc isn't mounted)\" >&2; exit 1; }; ",
-    "trap '' HUP INT TERM; mount --bind \"$f\" \"$v\" && g=1 || exit; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; fi; ",
-    "\"$@\"; s=$?; u || { [ \"$s\" -ne 0 ] || s=1; }; ",
+    "trap '' HUP INT TERM; mount --bind \"$f\" \"$v\" && g=1 || exit; a; fi; ",
+    "\"$@\"; s=$?; u || { [ \"$s\" -ne 0 ] || s=1; }; a; ",
     "if [ \"$s\" -eq 0 ] && [ -n \"$k\" ]; then o=$(r); for x in $k; do printf '%s\\n' \"$o\" | grep -qxF -e \"$x\" || ",
     "echo \"warning: $x: no remade initramfs's cryptroot/crypttab has its line, which the restored one had: the restored system won't unlock it at boot\" >&2; done; fi; ",
-    "exit \"$s\""
+    "b || { [ \"$s\" -ne 0 ] || s=1; }; exit \"$s\""
 );
 
 /// BIOS grub-install onto a disk that may end in a NILFS2 partition: `sh -c

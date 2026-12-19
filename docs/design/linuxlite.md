@@ -867,8 +867,12 @@ stage first reads the restored images' cryptroot/crypttab
 (unmkinitramfs, in the chroot); a container whose line is there has its
 open mapping (`/dev/dm-N`, opened by assemble) shown in the chroot's
 /proc/swaps while the initramfs is remade, by a file of the rescue's
-bound over it, taken away after, on every exit. Nothing is turned on,
-nothing written on the target beyond the images, no key used. A remade
+bound over it, taken away after, on every exit. Its line is written as
+the kernel's: the path padded with spaces to column 40, because the
+hook's `cut -d " " -f 1` would take a tab-joined line whole and find no
+device (the first version did that; review caught it). Nothing is turned
+on, nothing written on the target beyond the images (the unpacked images
+go in its /tmp, whose times are put back), no key used. A remade
 image set without the line is a warning in restore.log. Systems whose
 images had no such line, and other generators, run the command as
 before. The user approved this restore-output change (2026-12-19); the

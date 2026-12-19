@@ -1445,7 +1445,6 @@ mod tests {
     /// neither `--erase` (the disk's first MiB, or its signatures) nor a
     /// format stage does it.
     #[test]
-    #[ignore = "r2numbers-1: an imaged ESP does not come back whole onto a used disk"]
     fn audit_r2numbers1_an_imaged_esp_goes_back_whole_onto_a_used_disk() {
         // 2 MiB: a boot sector, a zero sector, a FAT sector, a zeroed rest
         // of the FAT, and at 1 MiB a loader with a zero-filled stretch.
@@ -1503,7 +1502,6 @@ mod tests {
     /// imaged ESP's writes must be so, as the table's are: a FAT's boot
     /// sector and first FAT sector are zero past byte 512.
     #[test]
-    #[ignore = "r2numbers-4: a 4Kn ESP image is written in partial sectors"]
     fn audit_r2numbers4_a_4kn_esp_image_is_written_in_whole_sectors() {
         const SS: usize = 4096;
         let mut esp = vec![0u8; 512 * SS];

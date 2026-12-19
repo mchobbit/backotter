@@ -1555,7 +1555,6 @@ pub(super) mod tests {
     /// illumos and Haiku dumps do, so load writes it back, loader and all,
     /// rather than running newfs_msdos on it.
     #[test]
-    #[ignore = "other-1: an unmounted FreeBSD ESP is not imaged"]
     fn an_unmounted_freebsd_esp_is_imaged() {
         let (t, r, esp) = uefi_ufs("fbsd-esp", "/dev/vtbd0p2", None);
         let (v, b, lines) = dump_and_plan(&t, r);

@@ -14,7 +14,7 @@ Totals: 67 ignored tests. By status: held 3, needs-BSD 18, needs-owner 3, open 4
 | cmds2-2 | `load::commands::tests::an_own_key_signed_loader_is_not_replaced_by_an_unsigned_one` | unbootable | B12 | open | approval; OVMF VM with custom keys |
 | crypto-3 | `load::commands::tests::a_new_passphrases_keyslot_takes_a_pbkdf_that_fits_its_use` | unbootable | B9 | needs-owner | owner policy on A29 (PBKDF2 vs argon2id); approval; VM with a typed passphrase |
 | niche-2 | `scenarios::puppy::audit_niche2_bios_booted_puppy_is_refused_or_keeps_its_boot_code` | unbootable | B5 | held | waits with B5 for a BIOS PC; no Puppy guest |
-| other-1 | `other::freebsd::tests::an_unmounted_freebsd_esp_is_imaged` | unbootable | A18 | needs-BSD | a BSD host or guest |
+| other-1 | `other::freebsd::tests::an_unmounted_freebsd_esp_is_imaged` | unbootable | A18 | fixed on main | passes on main; no longer ignored |
 | other-2 | `other::freebsd::tests::a_ufsid_root_is_not_restored_under_a_new_id` | unbootable | A18 | needs-BSD | a BSD host or guest |
 | other-3 | `other::geli::tests::key_files_of_a_provider_only_fstab_lists` | unbootable | A18 | needs-BSD | a BSD host or guest |
 | other-4 | `other::freebsd::tests::a_data_mount_the_dump_cannot_resolve_is_not_dropped` | unbootable | A18 | needs-BSD | a BSD host or guest |
@@ -27,9 +27,9 @@ Totals: 67 ignored tests. By status: held 3, needs-BSD 18, needs-owner 3, open 4
 | r2bugreport-4 | `scenarios::centos::r2bugreport_4_a_foreign_package_database_does_not_hide_rpms` | unbootable | B10 | open | nothing (os-release first); a unit-test fix |
 | r2fields-7 | `load::commands::tests::audit_r2fields7_mkfs_xfs_names_projid16_and_asciici` | unbootable | B16 | open | approval; realtools run and fsmeta |
 | r2fields-8 | `load::commands::tests::audit_r2fields8_grub_in_a_partition_boots_again` | unbootable | B5 | held | waits with B5 for a BIOS PC; b5warn adds a plan note |
-| r2numbers-1 | `load::writetable::tests::audit_r2numbers1_an_imaged_esp_goes_back_whole_onto_a_used_disk` | unbootable | A18 | needs-BSD | a BSD host or guest; checked from code only |
+| r2numbers-1 | `load::writetable::tests::audit_r2numbers1_an_imaged_esp_goes_back_whole_onto_a_used_disk` | unbootable | A18 | fixed on main | passes on main; no longer ignored |
 | r2numbers-3 | `other::load::tests::audit_r2numbers3_a_netbsd_disk_over_2_tib_keeps_its_size` | unbootable | A18 | needs-BSD | a BSD host or guest |
-| r2numbers-4 | `load::writetable::tests::audit_r2numbers4_a_4kn_esp_image_is_written_in_whole_sectors` | unbootable | A18 | needs-BSD | a BSD host or guest; checked from code only |
+| r2numbers-4 | `load::writetable::tests::audit_r2numbers4_a_4kn_esp_image_is_written_in_whole_sectors` | unbootable | A18 | fixed on main | passes on main; no longer ignored |
 | records-1 | `scenarios::records::records_1_fat_label_in_the_oem_code_page` | unbootable | B16 | open | approval; realtools run and fsmeta |
 | zfs-1 | `load::commands::tests::audit_zfs1_only_the_booted_be_is_mounted_at_the_root` | unbootable | B11 | open | approval; ZFS VM (FreeBSD form needs a BSD host) |
 | cmds-6 | `load::commands::tests::a_sparse_zvol_is_made_sparse` | fidelity | B22 | open | approval; ZFS VM |

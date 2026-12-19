@@ -10219,7 +10219,9 @@ impl Builder<'_> {
         let pclinuxos = self.is_pclinuxos();
         let solus = self.solus_cbm();
         let truenas = self.truenas().is_some();
-        if truenas {
+        if let Some(why) = self.foreign_package_list() {
+            self.problems.push(why);
+        } else if truenas {
             // Each boot environment's initrd came back with it (the truenas
             // arm's note says so).
         } else if gentoo {
@@ -11827,6 +11829,54 @@ impl Builder<'_> {
                 "/ with the source's atime options ({o}), for host-only dracut's rootflags="
             )),
         )
+    }
+
+    /// Why an old dump's package list can't be the source's (r2bugreport-4):
+    /// before `boot.package_db`, dump read dpkg's database whenever there was
+    /// one, then pacman's, before rpm's, so a Fedora, openSUSE or Mageia
+    /// with dpkg or pacman installed recorded that list, without its
+    /// kernel, initramfs generator and boot packages, and the boot stage
+    /// would remake the wrong initramfs or none.  Such a list is known by
+    /// what it lacks: every name an rpm database of the family records
+    /// (`RPM_FAMILY_PACKAGES`), its GRUB 2, shim, SELinux policy, dracut and
+    /// kernels alike; an rpm list has some of them even where its kernel
+    /// flavour is one an old dump didn't record (openSUSE's
+    /// kernel-default-base, EL's kernel-64k-core, Mageia's
+    /// kernel-linus-latest).  Left out: PCLinuxOS and Qubes OS, and a dump
+    /// that has `boot.package_db`.  ostree and transactional-update systems
+    /// take their own boot stage, which remakes no initramfs.
+    fn foreign_package_list(&self) -> Option<String> {
+        if self.layout.v.at(&["boot", "package_db"]).is_some() {
+            return None;
+        }
+        let id = self.layout.str_at(&["os", "id"])?;
+        if !matches!(
+            id,
+            "fedora"
+                | "ultramarine"
+                | "nobara"
+                | "rocky"
+                | "almalinux"
+                | "centos"
+                | "rhel"
+                | "opensuse-tumbleweed"
+                | "opensuse-microos"
+                | "opensuse-leap"
+                | "aeon"
+                | "mageia"
+        ) {
+            return None;
+        }
+        let packages = self.layout.v.at(&["boot", "packages"]);
+        if crate::boot::RPM_FAMILY_PACKAGES
+            .iter()
+            .any(|k| packages.and_then(|p| p.get(k)).is_some())
+        {
+            return None;
+        }
+        Some(format!(
+            "the dump's package list (boot.packages) has none of the packages an rpm database of {id} lists (GRUB 2's, shim's, selinux-policy-targeted, dracut, a kernel): an older bko-holt's dump read it from another package manager's database (dpkg's or pacman's, installed beside rpm's), so the boot stage can't tell how to remake the initramfs; dump the source again with this bko-holt"
+        ))
     }
 
     /// Why no initramfs is remade, when the dump names no generator

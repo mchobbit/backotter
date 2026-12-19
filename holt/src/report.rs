@@ -3318,7 +3318,8 @@ pub fn build_with(
         .or_else(|| sys.read("/etc/mdadm.conf"))
         .map(|t| mounts::parse_mdadm_conf(&t));
 
-    let packages = crate::boot::installed_packages(sys);
+    let (package_db, packages) = crate::boot::package_database(sys);
+    crate::boot::warn_empty_package_list(sys, package_db, &packages);
     let partuuid_to_dev = |u: &str| ctx.resolve(sys, &format!("PARTUUID={u}"));
     let efi_boot = crate::efi::boot_json(sys, &partuuid_to_dev);
     let esps = order_esps(mounted_esps(&ctx), &fstab_resolved);
@@ -3472,6 +3473,23 @@ pub fn build_with(
         &unmounted,
         &zfs_tools,
     );
+    // Which database boot.packages came from (r2bugreport-4): a dump
+    // without it is older than the choice by os-release, and load guards it
+    // (load::commands, `foreign_package_list`).
+    let mut boot = boot;
+    if let Value::Obj(o) = &mut boot {
+        let at = o
+            .iter()
+            .position(|(k, _)| k == "packages")
+            .map_or(o.len(), |i| i + 1);
+        o.insert(
+            at,
+            (
+                "package_db".into(),
+                Value::from(package_db.map(crate::boot::PackageDb::name)),
+            ),
+        );
+    }
     let os_json = os_json(sys, os, &packages, truenas.as_ref());
     let boot = crate::abroot::add_to_boot(boot, abroot.as_ref());
     let boot = crate::steamos::add_to_boot(boot, steamos.as_ref());

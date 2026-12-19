@@ -1254,6 +1254,12 @@ back, and its image's CRC-32 is the backup's.  A bsdinstall FAT32 ESP
   estimate, then hourly, so the QEMU rehearsals and F13's first A100 cycle
   didn't see it; plain FreeBSD 15.1 rounds run no ntpd. It joined
   FREEBSD_EXPECTED (the old path stays for older installs).
+- 2026-12-19: stock GhostBSD 26.2 (--stock-esp, no ESP fstab line) on the
+  A100 PASS: run ghostbsd-26.2-20261218-222807, round 2 (round 1 failed on
+  var/db/ntp/ntpd.drift, fixed bd1eb80d), 279,606 files, 0 unexpected, ESP
+  restored from its FAT image (metadata + allocated clusters, eeb6eb56) byte
+  for byte, firmware booted the restored entry; bko-holt from
+  tools-20261218b.
 
 ## FreeBSD 15.2
 

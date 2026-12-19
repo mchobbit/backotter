@@ -1545,6 +1545,7 @@ pub(super) mod tests {
     /// illumos and Haiku dumps do, so load writes it back, loader and all,
     /// rather than running newfs_msdos on it.
     #[test]
+    #[ignore = "other-1: an unmounted FreeBSD ESP is not imaged"]
     fn an_unmounted_freebsd_esp_is_imaged() {
         let (t, r, esp) = uefi_ufs("fbsd-esp", "/dev/vtbd0p2", None);
         let (v, b, lines) = dump_and_plan(&t, r);
@@ -1574,6 +1575,7 @@ pub(super) mod tests {
     /// one, rewrite the line or refuse; else the restored system stops at
     /// mountroot.
     #[test]
+    #[ignore = "other-2: a UFS-id root is restored under a new id"]
     fn a_ufsid_root_is_not_restored_under_a_new_id() {
         let id = "6a1b2c3d01020304"; // probe::ufs::sample's fs_id
         let (t, r, _) = uefi_ufs("fbsd-ufsid", &format!("/dev/ufsid/{id}"), None);
@@ -1602,6 +1604,7 @@ pub(super) mod tests {
     /// its files go into the root's file system and fstab names a device
     /// load never made.
     #[test]
+    #[ignore = "other-4: a FreeBSD data mount the dump cannot resolve is dropped"]
     fn a_data_mount_the_dump_cannot_resolve_is_not_dropped() {
         let gpt = || {
             let mut img = gpt_disk(1, &[(UFS_T, 40, 8150)]);

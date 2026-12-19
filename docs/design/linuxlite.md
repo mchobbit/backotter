@@ -580,9 +580,13 @@ system" (ESP, LUKS1 ext4 `/` with `/boot`, LUKS1 swap; attended), from
 `linuxlite-bootstrap.sh`.
 
 **The gate's order.** docs/os-branches.md puts a passing rehearsal before
-the hardware run. Run 3 failed two checks of its own (fixed on this branch, the
-last in 0db198e2; not rerun) and its boots 3 and 4 haven't run: the user decides whether g3 waits
-for a fourth rehearsal.
+the hardware run. Run 3 failed two checks of its own (fixed on this branch,
+the last in 0db198e2) and its boots 3 and 4 haven't run. Run 4 (2026-12-19,
+cinqcent) stopped before the erase on the fail-closed Secure Boot check,
+fixed in 00134ce7. The user then chose to go straight to hardware ("go
+straight to x13 or g3, whichever is free", 2026-12-19): g3 was free (on its
+stick for two days, the D7 void-zbm test install on its disk), x13 was
+running the Xubuntu restore of that day.
 
 ### g3, as recorded
 
@@ -658,13 +662,15 @@ it and presses Esc while the stick says it is leaving. Then:
 bs find-rescue                                   # RESCUE=ADDRESS, saved in $W/state/rescue-ip
 rescue 'hostname; lsblk -o NAME,SIZE,TYPE,TRAN,SERIAL,FSTYPE,LABEL,MOUNTPOINTS; sudo -n efibootmgr;
   findmnt -S LABEL=bs1-g3; cat /sys/kernel/security/lockdown;
-  od -An -t u1 -j 4 -N 1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c' </dev/null | tee $W/look.txt
+  od -An -t u1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c' </dev/null | tee $W/look.txt
 ```
 
 - one disk with serial `TTSMA259LX00914`, `TRAN` `sata`, nothing mounted
   from it; one BackOtter stick (`FC012A3B5455B`), its partition 4 `bs1-g3`;
-- Secure Boot: the last line `0` (or no such variable). `1`: stop, and ask
-  the user to turn it off in g3's firmware setup;
+- Secure Boot: the last line's fifth number `0` (`6 0 0 0 0`, or no such
+  variable). `1`: stop, and ask the user to turn it off in g3's firmware
+  setup. The whole variable, no `-j`: the rescue's od (uutils 0.12) can't
+  skip in an efivarfs file (00134ce7);
 - what the internal disk holds now: a test install, nothing else. Anything
   that doesn't look like one: stop and ask.
 

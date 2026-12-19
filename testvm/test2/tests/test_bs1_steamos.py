@@ -1943,5 +1943,22 @@ update_wait 60 && echo "rc=$update_rc" || echo FAILED
         self.assertIn("isn't a plain serial number", r.stderr)
 
 
+class SecureBoot(shtools.SecureBootRead, unittest.TestCase):
+    """steamos-bootstrap.sh's Secure Boot refusal (secure_boot_on, run on the
+    rescue stick, whose od is uutils'): fails closed, as steamcl isn't
+    signed; checked once efivarfs is mounted, before the disk is wiped."""
+    SB_TEXT = (REALWORLD / "steamos-bootstrap.sh").read_text()
+    SB_ASSIGN = "SB_VAR="
+    SB_CALL = 'if secure_boot_on "$SB_VAR"; then\n    die "Secure Boot is on'
+    SB_AFTER = ("findmnt -rn /sys/firmware/efi/efivars >/dev/null || mount -t efivarfs",)
+    SB_BEFORE = ('wipefs -a "${nodes[@]}"',)
+
+    def sb_body(self):
+        return shtools.bash_function(self.SB_TEXT, "secure_boot_on")
+
+    def sb_run(self, v, first):
+        return shtools.sb_check(shtools.bash_function(self.SB_TEXT, "die") + self.sb_body(), v, first)
+
+
 if __name__ == "__main__":
     unittest.main()

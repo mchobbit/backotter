@@ -1119,5 +1119,60 @@ class TestMountDrive(unittest.TestCase):
         self.assertEqual(q.count("do mount -t ext4 LABEL="), 1)
 
 
+class LkSecureBoot(shtools.SecureBootRead, unittest.TestCase):
+    """bs1-luks's lk_secure_boot (bs1-adopt on KDE Linux): true on, false
+    (1) off, and 2, saying why, for a variable it can't read, never off: off
+    would make family U's unsigned addon, which systemd-stub won't load under
+    Secure Boot.  Read whole, as uutils' od can."""
+
+    def sb_body(self):
+        return bash_functions(BS1 / "bs1-luks", "lk_secure_boot")
+
+    def sb_run(self, v, first):
+        script = ('set -uo pipefail\nlk_err() { echo "bs1-adopt: $*" >&2; }\n' + self.sb_body()
+                  + f"\nLK_SECUREBOOT='{v}'\n" + (f"PATH='{first}':$PATH\n" if first else "")
+                  + 'rc=0; lk_secure_boot || rc=$?\n'
+                  + 'case $rc in 0) echo on ;; 1) echo off ;; 2) exit 3 ;; *) echo "rc $rc"; exit 4 ;; esac\n')
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
+
+    def test_sb_wired(self):
+        t = (BS1 / "bs1-luks").read_text()
+        self.assertIn(f"\nLK_SECUREBOOT=/sys/firmware/efi/efivars/{shtools.SB_NAME}\n", t)
+        self.assertEqual(t.count("SecureBoot-"), 1)
+
+
+class LkSecureBootFamily(TestLuks):
+    """lk_kdelinux with the Secure Boot variable read as uutils' od can, and
+    refusing, nothing changed, when it can't be read."""
+    # TestLuks's own tests aren't run again here.
+    for _n in [n for n in vars(TestLuks) if n.startswith("test_")]:
+        locals()[_n] = None
+    del _n
+
+    @unittest.skipUnless(BASH44, "bs1-luks needs bash 4.4 or newer")
+    def test_uutils_od(self):
+        # (Only the variable: lk_pe_section skips in the addon, a regular file.)
+        shtools.uutils_od(self.bin, only=str(self.t / "SecureBoot"))
+        r, rec, addon = self.run_u(secure=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("family=A", rec)
+        self.assertIn("Secure Boot is on", rec)
+        self.assertFalse(addon.exists())
+        (self.t / "SecureBoot").write_bytes(shtools.SB_OFF)
+        r, rec, addon = self.run_u()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("family=U", rec)
+
+    @unittest.skipUnless(BASH44, "bs1-luks needs bash 4.4 or newer")
+    def test_unreadable_refused(self):
+        (self.t / "SecureBoot").mkdir()
+        r, rec, addon = self.run_u()
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("ERR: can't read", r.stdout)
+        self.assertEqual(rec, "")
+        self.assertFalse(addon.exists())
+        self.assertFalse((self.t / "luks").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -167,6 +167,30 @@ STATE=/run/bko-zimaos-run       # the run's pid, exit status and (--detach) log
 umask 022
 
 die() { echo "zimaos-bootstrap: $*" >&2; exit 1; }
+
+# secure_boot_on VAR: whether efivarfs's SecureBoot variable VAR (the EFI
+# global variable GUID's) says on: its value, the byte after the four of
+# attributes, is 1.  No variable: off; 0: off.  Fails closed: a variable
+# that is there but can't be read, isn't four bytes of attributes and one
+# of value, or holds anything else dies rather than passing for off.  od
+# reads the whole variable, no -j or -N: the rescue's od (Ubuntu 26.10's
+# uutils 0.12) fails "cannot skip past end of combined input" on an
+# efivarfs file it is asked to skip in, where GNU od reads it.
+secure_boot_on() {
+    local out b=() x
+    [[ -e $1 || -L $1 ]] || return 1
+    out=$(od -An -t u1 -v "$1" 2>&1) || die "can't read $1 (${out//$'\n'/ }): whether Secure Boot is on can't be told"
+    read -r -d '' -a b <<<"$out" || true
+    for x in ${b[@]+"${b[@]}"}; do
+        [[ $x =~ ^[0-9]+$ ]] || die "can't read $1 (od said: ${out//$'\n'/ }): whether Secure Boot is on can't be told"
+    done
+    (( ${#b[@]} == 5 )) || die "can't read $1: ${#b[@]} bytes, not four of attributes and one of value, so whether Secure Boot is on can't be told"
+    case ${b[4]} in
+        1) return 0 ;;
+        0) return 1 ;;
+        *) die "$1's value is ${b[4]}, not 0 or 1: whether Secure Boot is on can't be told" ;;
+    esac
+}
 step() { echo "== $(date +%T) $*"; }
 # settle: udevadm settle, its timeout not fatal (legacy-installer's `|| true`):
 # the checks after each call decide.
@@ -601,8 +625,7 @@ fi
 [[ -f /cdrom/.disk/backotter.json ]] || die "this isn't the BackOtter rescue stick (no /cdrom/.disk/backotter.json)"
 [[ -d /sys/firmware/efi/efivars ]] || die "this system wasn't booted by UEFI"
 findmnt -rn /sys/firmware/efi/efivars >/dev/null || mount -t efivarfs efivarfs /sys/firmware/efi/efivars
-# SecureBoot's variable: 4 bytes of attributes, then 1 when it's on.
-if [[ -f $SB_VAR && $(od -An -t u1 -j 4 -N 1 "$SB_VAR" | tr -d ' ') == 1 ]]; then
+if secure_boot_on "$SB_VAR"; then
     die "Secure Boot is on: ZimaOS's GRUB isn't signed; turn it off in the firmware's setup first"
 fi
 [[ -s $IMAGE ]] || die "no $IMAGE"

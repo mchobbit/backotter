@@ -29,8 +29,9 @@
 # WORK/vms-bko-build/VM-rust.qcow2 (the test guest freebsd14, netbsd11 or openbsd8 with Rust
 # and a C compiler), else of the test guest (dragonfly6 and omnios60, which have no build
 # image), given Rust as build-holt.sh gives it (network).  Step 0 reads the sysroot of
-# holt-cross.sh's guest (XVM: illumos's is still omnios58).  OUT/e2.txt: the three verdict
-# lines.  Exit 0 when all three PASS, 1 when one fails, 2 refused.  HOLT_SRC (the holt
+# holt-cross.sh's guest, the same VM (illumos's omnios60 since 2026-12-19, gcc 15 as the VM
+# build's; before, omnios58's gcc 14).  OUT/e2.txt: the three verdict lines.  Exit 0 when
+# all three PASS, 1 when one fails, 2 refused.  HOLT_SRC (the holt
 # tree, beside a docs/design/holt-json.md), HOLT_CROSS_CACHE and HOLT_RUST_TOOLCHAIN go to
 # holt-cross.sh.  The guest takes a port of 2600-2689 under ht1-queue.sh's
 # /tmp/bko-ht1-ports locks.  Step 3 (HoltTest2 side by side) runs from the Mac: holt_e2.py
@@ -62,11 +63,11 @@ fi
 [[ $# -eq 4 ]] || die "usage: holt-e2.sh [--reserved NAME] PLATFORM VM_BIN CROSS_BIN OUT"
 PLATFORM=$1 VMB=$(realpath -- "$2") XB=$(realpath -- "$3") OUT=$4
 GUEST_PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/sbin:/usr/local/bin:/usr/pkg/sbin:/usr/pkg/bin:/opt/ooce/bin:/usr/gnu/bin
-MEM=4096 XVM=
+MEM=4096
 case $PLATFORM in   # (build-holt.sh's guests and Rust installs)
     freebsd) VM=freebsd14 RUST='env ASSUME_ALWAYS_YES=yes pkg install -y rust' ;;
     netbsd) VM=netbsd11 RUST='pkg_info -e rust >/dev/null || pkgin -y install rust' ;;
-    illumos) VM=omnios60 XVM=omnios58 RUST='pkg install -q ooce/developer/rust developer/gcc14; s=$?; [ $s -eq 0 ] || [ $s -eq 4 ]' MEM=8192 ;;
+    illumos) VM=omnios60 RUST='pkg install -q ooce/developer/rust developer/gcc15; s=$?; [ $s -eq 0 ] || [ $s -eq 4 ]' MEM=8192 ;;
     openbsd) VM=openbsd8 RUST='pkg_add -I rust' ;;
     dragonfly) VM=dragonfly6 RUST='export ASSUME_ALWAYS_YES=yes; pkg upgrade -y && pkg install -y rust && cargo --version' ;;
     *) die "PLATFORM: freebsd, netbsd, illumos, openbsd or dragonfly" ;;
@@ -86,7 +87,7 @@ fail_rest() {  # WHY: steps 1 and 2 fail with it
 
 # --- step 0 ----------------------------------------------------------------------------
 # (the cross build's sysroot, holt-cross.sh's cache: the symbol versions its libraries define)
-sr=${HOLT_CROSS_CACHE:-$WORK/holt-cross}/sysroot/${XVM:-$VM}
+sr=${HOLT_CROSS_CACHE:-$WORK/holt-cross}/sysroot/$VM
 [[ -f $sr/.digest ]] || sr=""
 python3 -I "$E2PY" elf "$PLATFORM" "$VMB" "$XB" ${sr:+"$sr"} >"$OUT/step0.txt" 2>&1
 verdict "$OUT/step0.txt"

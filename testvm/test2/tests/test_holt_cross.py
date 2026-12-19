@@ -462,9 +462,10 @@ class HoltCrossSysrootLock(unittest.TestCase):
 class HoltCrossTier3(unittest.TestCase):
     """I11: openbsd and dragonfly build with the pinned 1.94.1 and -Zbuild-std (rustup has no std
     for them; RUSTC_BOOTSTRAP=1 for -Z on a stable toolchain), OpenBSD's with -Zcf-protection=branch, and OpenBSD's lld takes -lNAME as OpenBSD's
-    ld does (a fake world: rustup, cargo, clang and ld.lld stubs, a current sysroot)."""
+    ld does (a fake world: rustup, cargo, clang and ld.lld stubs, a current sysroot).  The same world builds
+    illumos (tier 2, test_illumos)."""
 
-    def build(self, plat, vm, target, libs=()):
+    def build(self, plat, vm, target, libs=(), dirs=(), boot="1"):
         d = tempfile.mkdtemp(prefix="t2-i11-")
         self.addCleanup(shutil.rmtree, d, True)
         home, work, cache, bind = (os.path.join(d, x) for x in ("home", "work", "cache", "bin"))
@@ -492,6 +493,8 @@ class HoltCrossTier3(unittest.TestCase):
         put(os.path.join(sr, ".digest"), "cd" * 32 + "\n")
         for lib in libs:
             put(os.path.join(sr, "usr", "lib", lib), "")
+        for x in dirs:
+            os.makedirs(os.path.join(sr, x), exist_ok=True)
         src = os.path.join(d, "src")
         for n in ("Cargo.toml", "Cargo.lock", "LICENSE", "src/main.rs", "tests/t.rs"):
             put(os.path.join(src, n), "")
@@ -508,8 +511,8 @@ class HoltCrossTier3(unittest.TestCase):
                            env=env, timeout=120)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         with open(probe) as f:
-            tc, flags, args, boot = f.read().split("\n")[:4]
-        self.assertEqual(boot, "1", "-Z on the stable toolchain")
+            tc, flags, args, got_boot = f.read().split("\n")[:4]
+        self.assertEqual(got_boot, boot, "-Z on the stable toolchain (tier 3 alone)")
         return tc, flags, args, jload_file(info), tmp
 
     def test_openbsd(self):
@@ -544,6 +547,25 @@ class HoltCrossTier3(unittest.TestCase):
             cc = f.read()
         for w in ("-Wl,-pie", "-Wl,--dynamic-linker=/libexec/ld-elf.so.2", "-Wl,-rpath,/usr/lib/gcc80"):
             self.assertIn(w, cc, "as DragonFly's gcc links")
+
+    def test_illumos(self):
+        """Tier 2 (rustup's std), the sysroot of omnios60, the VM build's guest, whose
+        ooce/developer/rust links with gcc 15: its crt objects from /opt/gcc-15 and its
+        runtime's runpath /usr/gcc/15/lib/amd64, as the VM build's (E2 step 0, 2026-12-19)."""
+        gcc = "opt/gcc-15/lib/gcc/x86_64-pc-solaris2.11/15.2.0"
+        tc, flags, args, info, tmp = self.build("illumos", "omnios60", "x86_64-unknown-illumos", dirs=(gcc,), boot="")
+        self.assertEqual(tc, "1.94.1")
+        self.assertIn("--offline", args.split(), "rustup's std: nothing fetched")
+        self.assertEqual((info["build"], info["sysroot_guest"], info["tier"]),
+                         ("cross:1.94.1:omnios60@" + "cd" * 6, "omnios60", 2))
+        sr = os.path.join(os.path.dirname(tmp), "cache", "sysroot", "omnios60")
+        with open(os.path.join(tmp, "holt-cross-cc")) as f:
+            cc = f.read()
+        for w in ("--gcc-install-dir=" + os.path.join(sr, gcc), "-L" + os.path.join(sr, "usr/gcc/15/lib/amd64"),
+                  "-Wl,-rpath,/usr/gcc/15/lib/amd64"):
+            self.assertIn(w, cc, "as omnios60's gcc 15 links")
+        self.assertNotIn("gcc/14", cc)
+        self.assertTrue(os.path.exists(os.path.join(tmp, "holt-cross-ld")), "Solaris ld's arguments, for lld")
 
 
 def jload_file(path):

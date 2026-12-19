@@ -95,6 +95,41 @@ class Flows(unittest.TestCase):
             rd.Flow(d, a, lambda s: None).secrets_kept()
 
 
+class ByRow(unittest.TestCase):
+    """rescue-drive.py's by_row: each --map pair onto the old disk whose row names its SRC."""
+
+    PAIRS = [("vda", "vdb"), ("vdb", "vdc")]
+
+    def rows(self, *names):
+        return "".join("  \u2502 Old disk %d: %s, 21.5 GB, the system   \u2502\n  \u2502   -> (none)\n" % (k, n)
+                       for k, n in enumerate(names, 1))
+
+    def test_in_the_maps_order(self):
+        self.assertEqual(rd.by_row(self.rows("vda", "vdb"), self.PAIRS), [(1, "vda", "vdb"), (2, "vdb", "vdc")])
+
+    def test_another_order_follows_the_names(self):
+        self.assertEqual(rd.by_row(self.rows("vdb", "/dev/vda"), self.PAIRS), [(1, "vdb", "vdc"), (2, "vda", "vdb")])
+
+    def test_models_go_by_position(self):
+        self.assertEqual(rd.by_row(self.rows("QEMU HARDDISK", "QEMU NVMe Ctrl"), self.PAIRS),
+                         [(1, "vda", "vdb"), (2, "vdb", "vdc")])
+        self.assertEqual(rd.by_row(self.rows("QEMU HARDDISK", "vda"), self.PAIRS), [(1, "vdb", "vdc"), (2, "vda", "vdb")])
+
+    def test_a_disk_the_map_leaves_out_stops_it(self):
+        with self.assertRaises(rd.Stop):
+            rd.by_row(self.rows("vda", "vdb", "vdc"), self.PAIRS)
+        with self.assertRaises(rd.Stop):
+            rd.by_row(self.rows("vda"), self.PAIRS)
+
+    def test_two_rows_of_one_name_stop_it(self):
+        with self.assertRaises(rd.Stop):
+            rd.by_row(self.rows("vda", "vda"), self.PAIRS)
+
+    def test_plain_text(self):
+        text = "Old disk 1: vdb, 21.5 GB, /home\n  Goes to: vdc, 21.5 GB\nOld disk 2: vda, 21.5 GB, the system\n  Goes to: (none)\n"
+        self.assertEqual(rd.by_row(text, self.PAIRS), [(1, "vdb", "vdc"), (2, "vda", "vdb")])
+
+
 class SerialReader(unittest.TestCase):
     def test_raw_until_the_first_escape_then_the_screen(self):
         a, b = socket.socketpair()

@@ -1617,13 +1617,29 @@ are as ever (fsmeta, the boot, health, judge.py's dumps).  The rebuild:
 
 No refusals, dry run or stage-by-stage load: bko-rescue's one `load
 --through close` is the rebuild.  It writes no Test2 ledger row (no cell is
-a rescue one), and its lines are `# t2-only: rescue` blocks.  Not built yet:
+a rescue one), and its lines are `# t2-only: rescue` blocks.  Not built yet,
+and refused at the start (exit 2), never run with a setting dropped:
 illumos (its console's service restart would take the run's sshd), Haiku
 (its paths), GELI or softraid sources, UEFI sources (bko-rescue's load
-writes NVRAM, and verify boots on a fresh one).  On the BSDs it stops at
-the disk chooser today: bko-holt's plan refuses every disk when the
-repository is on a mount other than `/` (docs/design/rescue-tui.md, "What
-RT14 built").  A run whose bko-rescue doesn't reach Done skips verify.
+writes NVRAM, and verify boots on a fresh one), arm64 guests (the getty
+restart is ttyS0's), and `HT_FIT`, `HT_REFORMAT`, `HT_POOLS` (so
+`truenas25-mirror`, unless `HT_POOLS` is set, empty), `HT_THROUGH`,
+`HT_RESUME` and `HT_QUICK`, which bko-rescue's one load doesn't take.  On
+the BSDs it stopped at the disk chooser: bko-holt's plan refused every disk
+when the repository is on a mount other than `/` (docs/design/rescue-tui.md,
+"What RT14 built"), fixed in bko-holt (`holds()`: an empty device number
+matches nothing), which needs an image that carries it.  The driver puts
+each `--map` pair onto the old disk whose row names its source (a disk shown
+by its model goes by position), and stops when the rows aren't one a pair.
+A decoy whose label blkid can't find (exit 2) is a FAIL; only no answer
+over ssh is a HARNESS.  A run whose bko-rescue doesn't reach Done skips
+verify.  The ok line names the bko-rescue it drove (its version, which has
+no commit, its sha256's head, the pin's or `HT_RESCUE_BIN`'s): a PASS
+without `HT_RESCUE_BIN` tests the pin's bko-rescue, not this copy's.  Every
+file put on the image (launcher, bko-rescue, bko-store) is checked by its
+sha256 before it is renamed into place.  On FreeBSD the harness loads zfs.ko
+before bko-rescue when the image hasn't (its version lines would land on
+the screen): the ok line carries that as a known finding.
 `HT_RESCUE_BIN=FILE`
 (ht1.sh only) puts FILE on the image as its bko-rescue, for one newer than
 the pin's.  It needs the pin and the RAM disk, as `+img` does, and mtools

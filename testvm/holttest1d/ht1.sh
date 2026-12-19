@@ -496,6 +496,20 @@ fi
 # (+img in RAM only: on disk R is K, where a killed run would leave the key.)
 [[ $VARIANT != img || $HT_MODE == ram ]] || { echo "ht1: +img: only in the RAM disk (under cmp-run.sh --reserve, not HT_RAM=0): on disk the run's key would be in $K" >&2; exit 2; }
 uefi=0; [[ " ${fw[*]} " == *" --uefi "* ]] && uefi=1
+# t2-only: rescue
+# What the rescue variant isn't built for is refused, never run with its settings dropped:
+# a UEFI source (bko-rescue's load writes NVRAM, where +img runs pass --no-nvram), an arm64
+# one (the getty restart is ttyS0's), and the knobs rescue_rebuild doesn't pass on (HT_FIT,
+# HT_REFORMAT, HT_POOLS, TrueNAS mirror's own HT_POOLS too, HT_THROUGH, HT_RESUME, HT_QUICK).
+if [[ -n $RESCUE ]]; then
+    ((uefi == 0)) || { echo "ht1: HT_VARIANT=rescue: not built for UEFI sources yet ($G)" >&2; exit 2; }
+    [[ $GARCH == amd64 ]] || { echo "ht1: HT_VARIANT=rescue: not built for $GARCH guests yet ($G)" >&2; exit 2; }
+    case $G in truenas*-mirror) [[ -n ${HT_POOLS+set} ]] || { echo "ht1: HT_VARIANT=rescue: not built for $G (its own HT_POOLS=boot-pool)" >&2; exit 2; } ;; esac
+    for v in HT_FIT HT_REFORMAT HT_POOLS HT_THROUGH HT_RESUME HT_QUICK; do
+        [[ -z ${!v:-} ]] || { echo "ht1: HT_VARIANT=rescue: $v isn't passed to bko-rescue: unset it" >&2; exit 2; }
+    done
+fi
+# t2-only-end
 detached=""
 if [[ $VARIANT == degraded ]]; then
     ((${#imgs[@]} >= 2)) || { echo "HT_VARIANT=degraded: $G has one disk" >&2; exit 2; }
@@ -4031,16 +4045,25 @@ rescue_rebuild() {
     stick=$(dirname "$T")/stick
     sshk "$rkey" 'echo "image: $(/usr/local/bin/bko-rescue --version 2>&1)"; sha256sum /usr/local/bin/bko-rescue /usr/lib/backotter/console /usr/local/bin/bko-store 2>&1' \
         > "$R/logs/rescue-image.txt" 2>&1
-    sshk "$rkey" 'cat > /usr/lib/backotter/console.rt14 && chmod 755 /usr/lib/backotter/console.rt14 && mv -f /usr/lib/backotter/console.rt14 /usr/lib/backotter/console' \
-        < "$stick/layer/usr/lib/backotter/console" ||
-        { harness "rescue image: this copy's launcher couldn't be put in place of its console"; vm_down "$rkey"; return; }
+    # rput FILE PATH: FILE onto the image at PATH, executable, by a temp file renamed over it
+    # once its sha256 is FILE's (an empty or short copy is never put in place).
+    rput() {
+        local h; h=$(sha256sum < "$1" | cut -d' ' -f1)
+        sshk "$rkey" "cat > '$2.rt14' && h=\$(sha256sum < '$2.rt14' | cut -d' ' -f1) && { [ \"\$h\" = $h ] || { echo \"$2.rt14: sha256 \$h, not $h\"; exit 1; }; } && chmod 755 '$2.rt14' && mv -f '$2.rt14' '$2'" \
+            < "$1" >> "$R/logs/rescuer-setup.log" 2>&1
+    }
+    rput "$stick/layer/usr/lib/backotter/console" /usr/lib/backotter/console ||
+        { harness "rescue image: this copy's launcher couldn't be put in place of its console (logs/rescuer-setup.log)"; vm_down "$rkey"; return; }
     if [[ -n ${HT_RESCUE_BIN:-} ]]; then
-        sshk "$rkey" 'cat > /usr/local/bin/bko-rescue.rt14 && chmod 755 /usr/local/bin/bko-rescue.rt14 && mv -f /usr/local/bin/bko-rescue.rt14 /usr/local/bin/bko-rescue' < "$HT_RESCUE_BIN" &&
-            sshk "$rkey" 'cat > /usr/local/bin/bko-store.rt14 && chmod 755 /usr/local/bin/bko-store.rt14 && mv -f /usr/local/bin/bko-store.rt14 /usr/local/bin/bko-store' < "$stick/layer/usr/local/bin/bko-store" ||
-            { harness "rescue image: HT_RESCUE_BIN's bko-rescue couldn't be put on it"; vm_down "$rkey"; return; }
+        rput "$HT_RESCUE_BIN" /usr/local/bin/bko-rescue && rput "$stick/layer/usr/local/bin/bko-store" /usr/local/bin/bko-store ||
+            { harness "rescue image: HT_RESCUE_BIN's bko-rescue couldn't be put on it (logs/rescuer-setup.log)"; vm_down "$rkey"; return; }
     fi
     sshk "$rkey" 'echo "now: $(/usr/local/bin/bko-rescue --version 2>&1)"; sha256sum /usr/local/bin/bko-rescue /usr/lib/backotter/console /usr/local/bin/bko-store 2>&1' \
         >> "$R/logs/rescue-image.txt" 2>&1
+    # (The bko-rescue the run drove, in the ok line: its version (no commit in it) and its
+    # sha256's head, the pin's unless HT_RESCUE_BIN's.)
+    local ver
+    ver="$(sed -n 's/^now: //p' "$R/logs/rescue-image.txt" | head -n 1), sha256 $(awk '$2 == "/usr/local/bin/bko-rescue" { h = substr($1, 1, 12) } END { print h }' "$R/logs/rescue-image.txt"), $( [[ -n ${HT_RESCUE_BIN:-} ]] && echo "HT_RESCUE_BIN's" || echo "the pin's")"
     say "note: the image's $(sed -n 's/^image: //p' "$R/logs/rescue-image.txt"), the pin's build; this copy's launcher in place of its console${HT_RESCUE_BIN:+, and HT_RESCUE_BIN's bko-rescue ($HT_RESCUE_BIN) with this copy's bko-store}"
     # img-boot.py's sshd was started from the serial console's shell, so it is in the serial
     # getty's unit, which the restart stops: it goes into a scope of its own first.
@@ -4060,9 +4083,9 @@ rescue_rebuild() {
     why=$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d.get("why") or "", "|", " ".join(d.get("profile", {}).get(k, "?").split()[0] for k in ("mode", "lines", "colour")) if d.get("profile") else "")' \
               "$R/logs/rescue/result.json" 2>/dev/null)
     if ((rc == 0)); then
-        ok "bko-rescue ($RESCUE_UI$( [[ $RESCUE_UI == full ]] && echo ", ${why#*| }")) restored $RESCUE_HOST onto ${pairs[*]} over the serial console (logs/rescue/transcript.txt)"
+        ok "bko-rescue ($ver; $RESCUE_UI$( [[ $RESCUE_UI == full ]] && echo ", ${why#*| }")) restored $RESCUE_HOST onto ${pairs[*]} over the serial console (logs/rescue/transcript.txt)"
     else
-        bad "bko-rescue over the serial console ($RESCUE_UI): ${why%% |*} (rc $rc; logs/rescue/transcript.txt, logs/rescue-drive.log)"
+        bad "bko-rescue over the serial console ($ver; $RESCUE_UI): ${why%% |*} (rc $rc; logs/rescue/transcript.txt, logs/rescue-drive.log)"
         RESCUE_FAILED=1
     fi
     sshk "$rkey" 'cat /run/bko-holt/log/load.log' > "$R/logs/rebuild-load.log" 2>/dev/null
@@ -4070,9 +4093,13 @@ rescue_rebuild() {
     # its restore logs), read-only.
     sshk "$rkey" 'd=$(blkid -L BACKOTTER) && mkdir -p /tmp/bko-rt14-cp && mount -o ro "$d" /tmp/bko-rt14-cp && { tar -C /tmp/bko-rt14-cp -cf - backotter/machines; r=$?; umount /tmp/bko-rt14-cp; exit $r; }' \
         > "$R/logs/rescue/stick-machines.tar" 2>/dev/null || say "note: the config partition's machines/ couldn't be copied (logs/rescue/stick-machines.tar)"
-    local label
-    if label=$(sshk "$rkey" "blkid -o value -s LABEL $decoy"); then
-        [[ $label == ht1decoy ]] || bad "the decoy lost its filesystem"
+    # (blkid's own exit said beside its output: 2, no label or filesystem, is a lost decoy, a
+    # FAIL; only no answer at all, ssh's, is the harness's.)
+    local out label
+    out=$(sshk "$rkey" "blkid -o value -s LABEL $decoy; echo \"blkid-rc=\$?\"")
+    if [[ $out =~ (^|$'\n')blkid-rc=([0-9]+)$ ]]; then
+        label=${out%blkid-rc=*}; label=${label%$'\n'}
+        [[ $label == ht1decoy ]] || bad "the decoy lost its filesystem (its label ${label:-none}, blkid exit ${BASH_REMATCH[2]})"
     else
         harness "the decoy's label couldn't be read after bko-rescue's restore: ssh got no answer"
     fi

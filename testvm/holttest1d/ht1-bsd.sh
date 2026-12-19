@@ -1716,6 +1716,10 @@ rescue_rebuild() {
         { harness "rescue image: this copy's launcher couldn't be put in place of its console (logs/rescuer-setup.log)"; vm_down "$rkey"; return; }
     sshk "$rkey" "echo \"now: \$(/usr/local/bin/bko-rescue --version 2>&1)\"; $sums" >> "$R/logs/rescue-image.txt" 2>&1
     say "note: the image's $(sed -n 's/^image: //p' "$R/logs/rescue-image.txt"), the pin's build; this copy's launcher in place of its console, the image rebooted into it"
+    # (The bko-rescue the run drove, in the ok line: its version (no commit in it), its
+    # sha256's head, the pin's.)
+    local ver
+    ver="$(sed -n 's/^now: //p' "$R/logs/rescue-image.txt" | head -n 1), sha256 $(awk '$1 == "/usr/local/bin/bko-rescue" { h = substr($2, 1, 12) } END { print h }' "$R/logs/rescue-image.txt"), the pin's"
     # (The same QEMU: its console still goes to rescuer-serial.log, through img-boot.py.)
     TMO=20 sshk "$rkey" "sync; reboot" >/dev/null 2>&1
     sleep 20
@@ -1728,9 +1732,18 @@ rescue_rebuild() {
     # kernel's console, the serial line, over bko-rescue's screen (bko-rescue's repaint mends
     # it a minute later; the driver's interpreter calls it a fault).  Loaded before, as an
     # image that preloads it would be: a finding of RT14's for the image, not bko-rescue's.
+    # When the image hasn't loaded it itself, the result's ok line carries that as a known
+    # finding (zfs_known), so a PASS doesn't hide what the image's console would show.
+    local zfs_known=""
     if [[ $PLAT == freebsd ]]; then
-        sshk "$rkey" "kldstat -q -m zfs || kldload zfs" >> "$R/logs/rescuer-setup.log" 2>&1 &&
-            say "note: zfs.ko loaded before bko-rescue (its version lines would land on the serial console's screen)"
+        local zk
+        zk=$(sshk "$rkey" "if kldstat -q -m zfs; then echo zfs-preloaded; elif kldload zfs; then echo zfs-loaded-here; fi" 2>>"$R/logs/rescuer-setup.log")
+        case $zk in
+            *zfs-loaded-here*) zfs_known="; known finding: the image doesn't preload zfs.ko, loaded here before bko-rescue (on the image its version lines land on the serial console's screen)"
+                say "note: zfs.ko loaded before bko-rescue: the image doesn't preload it (its version lines would land on the serial console's screen)" ;;
+            *zfs-preloaded*) say "note: zfs.ko was loaded already (the image preloads it)" ;;
+            *) say "note: zfs.ko couldn't be loaded before bko-rescue (logs/rescuer-setup.log)" ;;
+        esac
     fi
     for ((i = 0; i < n; i++)); do pairs+=("${srcn[i]}=${RN[i + 1]}"); smap+=(--map "${srcn[i]}=${RN[i + 1]}"); done
     rm -rf "$R/logs/rescue"
@@ -1743,9 +1756,9 @@ rescue_rebuild() {
     why=$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d.get("why") or "", "|", " ".join(d.get("profile", {}).get(k, "?").split()[0] for k in ("mode", "lines", "colour")) if d.get("profile") else "")' \
               "$R/logs/rescue/result.json" 2>/dev/null)
     if ((rc == 0)); then
-        ok "bko-rescue ($RESCUE_UI$( [[ $RESCUE_UI == full ]] && echo ", ${why#*| }")) restored $RESCUE_HOST onto ${pairs[*]} over the serial console (logs/rescue/transcript.txt)"
+        ok "bko-rescue ($ver; $RESCUE_UI$( [[ $RESCUE_UI == full ]] && echo ", ${why#*| }")) restored $RESCUE_HOST onto ${pairs[*]} over the serial console (logs/rescue/transcript.txt)$zfs_known"
     else
-        bad "bko-rescue over the serial console ($RESCUE_UI): ${why%% |*} (rc $rc; logs/rescue/transcript.txt, logs/rescue-drive.log)"
+        bad "bko-rescue over the serial console ($ver; $RESCUE_UI): ${why%% |*} (rc $rc; logs/rescue/transcript.txt, logs/rescue-drive.log)"
         RESCUE_FAILED=1
     fi
     sshk "$rkey" "cat /var/run/bko-holt/log/load.log" > "$R/logs/rebuild-load.log" 2>/dev/null

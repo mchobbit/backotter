@@ -21,7 +21,8 @@ interpreter held to that profile (plain mode: no escape at all).
 
 --ui full answers each screen with the keys a person would press (the focus
 read off the screen: the machine named NAME, the password, the newest
-backup, each old disk onto its target as --map says, the passphrase from
+backup, each old disk onto its target as --map says (the old disk whose row
+names SRC; by position only where rows show models: by_row), the passphrase from
 --passphrase-file twice on each Passphrase screen, each disk's size and name
 as its row asks, Restore); --ui plain presses P on the first screen and
 answers plain mode's numbered questions.  It waits for "NAME is restored",
@@ -200,6 +201,42 @@ def not_offered(text):
     return "; ".join(" ".join(g.split()) for g in got) or "(no Not offered lines)"
 
 
+# An old disk's row (rescue/src/app/strings.rs old_disk): "Old disk N: NAME, SIZE, ROLE", NAME
+# the disk's model when it has one, else its kernel name (disks.rs disk_name): NAME is read
+# to its first comma (a kernel name has none; a model with one just names no SRC).
+OLD_DISK = re.compile(r"Old disk (\d+): ([^,\n|\u2502]+),")
+
+
+def by_row(text, pairs):
+    """[(k, src, tgt)]: each --map pair SRC=TGT with the old disk k whose row in TEXT names its
+    SRC (the kernel name, which a disk with no model shows; or /dev/SRC).  A pair no row names
+    goes to the first row that names no SRC (a model's), in bko-rescue's order: by position,
+    as before, where the screen can't tell.  Stop when TEXT's rows aren't one for each pair
+    (a source disk the map leaves out: the positions would be no guide), or when two rows name
+    one SRC."""
+    rows = {}
+    for m in OLD_DISK.finditer(text):
+        rows.setdefault(int(m.group(1)), m.group(2).strip())
+    ks = sorted(rows)
+    if ks != list(range(1, len(pairs) + 1)):
+        raise Stop("Disks: old disk rows %s, and the map has %d pairs (%s)" % (ks, len(pairs), ",".join("=".join(p) for p in pairs)))
+    names = lambda src: (src, "/dev/" + src)
+    named = {}
+    for k in ks:
+        hit = [p for p in pairs if rows[k] in names(p[0])]
+        if hit:
+            if hit[0] in named.values():
+                raise Stop("Disks: two old disks named %s (%s)" % (hit[0][0], rows))
+            named[k] = hit[0]
+    left = [p for p in pairs if p not in named.values()]
+    out = []
+    for k in ks:
+        if k not in named:
+            named[k] = left.pop(0)
+        out.append((k,) + tuple(named[k]))
+    return out
+
+
 def wait_any(d, phrases, secs, since=None):
     """Until one of PHRASES shows (plain mode: in the text after SINCE); its index."""
     end = time.time() + secs
@@ -293,7 +330,11 @@ class Flow:
 
     def disks_full(self):
         d = self.d
-        for k, (src, tgt) in enumerate(self.map, 1):
+        # (Every old disk's row drawn, the last one's too, before they're read.)
+        d.wait("Old disk %d: " % len(self.map), secs=60)
+        order = by_row(d.screen.text(), self.map)
+        self.log("disks: %s" % ", ".join("old disk %d %s -> %s" % o for o in order))
+        for k, src, tgt in order:
             rows = d.screen.text().split("\n")
             want = None
             for r, row in enumerate(rows):
@@ -356,6 +397,10 @@ class Flow:
             d.wait("Tab: buttons | Enter: press", secs=60)
         except (drive.Failed, TimeoutError):
             raise Stop("Done: the box never finished drawing (no Restart, Shell, Power off keys line): %s" % d.screen.text())
+        # The keys line's head can come in one read and the blanks over the rest of Restoring's
+        # longer line ("... Enter on Cancel: stop ...") in the next (rt14s, at 115200 baud):
+        # the redraw is read to its end before Cancel is looked for.
+        d.quiet(0.5, 5)
         if "Cancel" in d.screen.text() or "< Restart >" not in d.screen.text():
             raise Stop("Done: the box still shows Restoring's Cancel, or no Restart: %s" % d.screen.text())
         self.step("done screen")
@@ -395,7 +440,9 @@ class Flow:
         i = wait_any(d, [overview, "Problem:"], 900, since=m)
         if i != 0:
             raise Stop("no Disks question: %s" % d.text[m:].decode(errors="replace")[-800:])
-        for k, (src, tgt) in enumerate(self.map, 1):
+        order = by_row(d.text[m:].decode(errors="replace").replace("\r", ""), self.map)
+        self.log("disks: %s" % ", ".join("old disk %d %s -> %s" % o for o in order))
+        for k, src, tgt in order:
             text = d.text[m:].decode(errors="replace").replace("\r", "")
             block = re.search(r"Old disk %d: [^\n]*\n((?:  [^\n]*\n)*)" % k, text)
             if block and re.search(r"Goes to: %s\b" % re.escape(tgt), block.group(1)):

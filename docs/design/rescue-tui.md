@@ -3102,7 +3102,8 @@ newer one on Linux).
 
 **Found.**
 
-- *bko-holt, not fixed here (holt/src):* on FreeBSD (and every system
+- *bko-holt, fixed after the review (holt/src, 2026-12-20; its own review
+  still due):* on FreeBSD (and every system
   `other/load.rs` scans: NetBSD, OpenBSD, DragonFly, illumos), `plan --json`
   without `--map` refuses every disk as `backup_drive` ("holds the backup
   being restored") when the local repository is on any mount but `/`.
@@ -3111,16 +3112,20 @@ newer one on Linux).
   empty `devno`, and the same on each disk), so every disk "holds" the
   repository's mount.  Load with `--map` doesn't ask, which is why HoltTest1
   `+img` never saw it; bko-rescue lists candidates from the plan, so with a
-  backup on a USB disk it can restore nothing on the BSDs.  The fix wants an
-  empty devno never to match, with a test; it is bko-holt's and needs its
-  review.
+  backup on a USB disk it can restore nothing on the BSDs.  Fixed: an empty
+  devno never matches, so only the names do there (the disk whose partition
+  the mount names still holds it); Linux's numbers are never empty, so
+  nothing changes there (`an_empty_device_number_holds_nothing`).  No BSD
+  run passes the chooser until an image carries it.
 - *Image, for the user (stick/freebsd):* the FreeBSD image doesn't preload
   zfs.ko, so the first ZFS command (bko-holt's plan, at Disks) loads it and
   the kernel prints `ZFS filesystem version: 5` and the pool version on its
   console, the serial line, over bko-rescue's full screen (`rt14i`: the
   interpreter's fault, the last cell written).  bko-rescue's 60 s repaint
   mends it for a person; preloading it (`zfs_load="YES"`) would keep it off.
-  The harness loads it before driving, and says so.
+  The harness loads it before driving, and says so, and when the image
+  hadn't loaded it the ok line carries it as a known finding: a full-mode
+  PASS on freebsd15 doesn't show what the image's console looks like.
 - *bko-holt, minor:* on NetBSD the plan lists the rescuer guest's disk (24
   GiB to the kernel, grown by `qemu-img resize`) as 17.2 GB, the size its
   stale disklabel records, not the drive's.
@@ -3135,14 +3140,30 @@ newer one on Linux).
   `testvm/rescue/drive.py` finds plain mode's head when it comes split
   across reads, as a 9600-baud line gives it (`rt14n`: the screen got its
   `\r`).
+- *The review's fixes (2026-12-20):* on Linux the decoy's blkid exit comes
+  back beside its output, so a decoy wiped (blkid's 2) is a FAIL and only an
+  unanswered ssh a HARNESS (as the BSDs' reachability test first); the
+  driver puts each `--map` pair on the old disk whose row names its source
+  (`by_row`: by position only where rows show models; a row count other
+  than the map's, a disk the map leaves out, stops it); ht1.sh refuses at
+  the start what the variant isn't built for (UEFI, arm64, `HT_FIT`,
+  `HT_REFORMAT`, `HT_POOLS` and truenas mirror's own, `HT_THROUGH`,
+  `HT_RESUME`, `HT_QUICK`), never runs with them dropped; every file put on
+  a Linux image is checked by its sha256 before the rename, as on the BSDs;
+  the ok and FAIL lines name the bko-rescue driven (its version, which has
+  no commit, its sha256's head, the pin's or `HT_RESCUE_BIN`'s).  The first
+  run with this branch's bko-rescue (`HT_RESCUE_BIN`, `rt14s`) stopped at
+  Done on a harness race: the keys line's head came in one read and the
+  blanks over Restoring's longer line in the next, and the driver looked
+  for Cancel between them; it now reads the redraw to its end first.
 
 **Not done.**  illumos (its console's service restart would take the run's
 sshd: a `ctrun` of its own first), Haiku (its paths), GELI and softraid
 sources (bko-rescue's passphrases; the driver has `--passphrase-file`),
 UEFI sources (bko-rescue's load writes NVRAM and verify boots a fresh one;
 the run has to carry the NVRAM over or the load has to be told), and every
-BSD run past the disk chooser, until bko-holt's refusal is fixed and an
-image carries it.
+BSD run past the disk chooser, until an image carries bko-holt's fix.
+UEFI sources and arm64 guests are refused by ht1.sh until then.
 
 ## The app on top (later)
 

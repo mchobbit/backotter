@@ -2283,10 +2283,11 @@ volumes, and nothing changes for them.
 
 ## FreeBSD: the a100-bsd lane
 
-FreeBSD 15.1 on the A100, by UEFI, with its own rescue stick, its own UFS
-drive and `--on a100-bsd` (`a100-bsd.conf`).  Design, decisions and every
-dated result: docs/design/freebsd-bs1.md.  On the A100, 2026-12-17, each
-with 0 unexpected differences:
+FreeBSD 15.2 (the default since 2026-12-19; 15.1 by `--release 15.1`) on
+the A100, by UEFI, with its own rescue stick, its own UFS drive and
+`--on a100-bsd` (`a100-bsd.conf`).  Design, decisions and every dated
+result: docs/design/freebsd-bs1.md.  On the A100, each with 0 unexpected
+differences, 15.1 on 2026-12-17:
 
 | layout | unlock | result | files compared | round |
 |---|---|---|---|---|
@@ -2294,6 +2295,15 @@ with 0 unexpected differences:
 | `ufs` (F9) | none | PASS, `cycle` | 51,982 | 6 min |
 | `zfs-geli` (F10) | attended, 3 typed | PASS, step by step | 51,993 | (waits) |
 | `zfs-bootpool-geli` (F11) | drive (family F), the cycle untyped | PASS, `cycle` | 52,000 | 6 min |
+
+and 15.2 on 2026-12-19 (`tools-20261218b-152`, the 15.1-based stick):
+
+| layout | unlock | result | files compared | run |
+|---|---|---|---|---|
+| `zfs-geli` | attended | PASS, step by step | 52,846 | `freebsd-15.2-20261219-054003` |
+| `zfs` | none | PASS, `cycle` | 52,842 | `freebsd-15.2-20261219-062804` |
+| `ufs` | none | PASS, `cycle` | 52,837 | `freebsd-15.2-20261219-065200` |
+| `zfs-bootpool-geli` | drive (family F), typed once at the install's first boot | PASS, `cycle` | 52,854 | `freebsd-15.2-20261219-083232` |
 
 **Hardware.**  The FreeBSD stick (`STICK_SERIAL` 20240418000000, keyed:
 `backotter@` by key, root by `mdo`) and the lane drive, a 128 GB PNY USB
@@ -2315,8 +2325,16 @@ directory of their own (the default is by the disk's serial, the same as
     bs() { testvm/realworld/backshot1/backshot1 --on a100-bsd "$@"; }   # from the repository's root
 
 TOOLS_DIR holds `bko-holt` and `rustic-bko` built for FreeBSD (amd64) and
-`freebsd/media/`, the verified memstick's `usr/freebsd-packages`
-(`offline/`, the install's package repository).  F3-F11 used
+the verified memstick's `usr/freebsd-packages` (`offline/`, the install's
+package repository): 15.2's as `freebsd/media-15.2/`, 15.1's as
+`freebsd/media/`.  `stage` copies TOOLS_DIR's `freebsd/` as it is, so each
+lands on the drive under its own name (`$B/freebsd/media-15.2`,
+`$B/freebsd/media`), and the drive keeps both (tar only adds).  For 15.2
+it is `~/backotter-work/freebsd-bs1/tools-20261218b-152`: tools-20261218b's
+bko-holt and rustic-bko (below) and the 15.2 media alone (hard links; its
+`MANIFEST`), so its `stage` doesn't send the 15.1 media and GhostBSD's ISO
+again.  For 15.1 (`--release 15.1`), and for GhostBSD's media, the TOOLS_DIR
+is tools-20261218b itself, whose `freebsd/media` is 15.1's.  F3-F11 used
 `~/backotter-work/freebsd-bs1/tools-20261217`; since 2026-12-18 it is
 `~/backotter-work/freebsd-bs1/tools-20261218b`: bko-holt from 46e70031
 (3cf049eb's ESP image, the GELI `gpt_<label>.eli` names, and eeb6eb56: an
@@ -2350,7 +2368,7 @@ builds it) `list` exits 3 after the mount, and the mount stays.  LAYOUT is
     K=~/.ssh/backshot1 B=/mnt/bs1-backup/backshot1 R=$(cat $BS1_STATE/rescue-ip)
     s1() { ssh -i $K/id_ed25519 -o IdentitiesOnly=yes -o HostKeyAlias=bs1-thinkpad \
         -o UserKnownHostsFile=$K/known_hosts "$@"; }
-    s1 backotter@$R "mdo sh $B/freebsd/freebsd-bootstrap.sh S7XMNF0Y787118 LAYOUT $B/freebsd/media $B/keys a100"
+    s1 backotter@$R "mdo sh $B/freebsd/freebsd-bootstrap.sh S7XMNF0Y787118 LAYOUT $B/freebsd/media-15.2 $B/keys a100"
     s1 backotter@$R 'mdo cat /var/run/backotter/freebsd-install.exit'   # until it holds 0
     s1 backotter@$R 'mdo tail -n 3 /var/run/backotter/freebsd-install.out'   # BKO-FREEBSD-INSTALL-OK
     bs reboot                              # BootNext: the new "FreeBSD" entry
@@ -2365,28 +2383,29 @@ stage: see "GELI"):
     bs adopt
     bs stage TOOLS_DIR                     # runs `tools`: the stick's tool root
     bs preflight                           # UNLOCK=none, attended or drive
-    bs phase1                              # RUN=freebsd-15.1-STAMP
+    bs phase1                              # RUN=freebsd-15.2-STAMP
     bs cycle RUN 1 --erase-serial S7XMNF0Y787118
 
 The tool root (bash, python3; 35 MB) is built once (181 s at F8) and found
 current after that.  A round takes about 6 min; a row from to-stick to
 RESULT about 25 min.
 
-**FreeBSD 15.2.**  `freebsd-bootstrap.sh --release 15.2` installs 15.2
-from `$B/freebsd/media-15.2` (`TOOLS_DIR/freebsd/media-15.2`, the 15.2
-memstick's `usr/freebsd-packages`, staged as 15.1's is); without
-`--release` it is 15.1 from `freebsd/media`, as above, and it refuses media
-of another release.  The installer is still the stick's (15.1-p8's
-bsdinstall, pkg 2.9.2 and OpenZFS 2.4); the packages are 15.2's
-(OpenZFS 2.4.4, OpenSSH 10.6p2).  The run is `freebsd-15.2-STAMP`.
-`~/backotter-work/freebsd-bs1/tools-20261218-152` holds tools-20261218's
-bko-holt and rustic-bko and the 15.2 media alone (hard links; its
-`MANIFEST`), so its `stage` doesn't send the 15.1 media and GhostBSD's ISO
-again (the drive keeps them: tar only adds).  The
-default stays 15.1 until 15.2 passes on the A100.  Rehearsed in QEMU, every
-layout (docs/design/freebsd-bs1.md, "FreeBSD 15.2"):
+**The release.**  `freebsd-bootstrap.sh` installs 15.2 by default (since
+2026-12-19, when 15.2 passed every layout on the A100), from
+`$B/freebsd/media-15.2`, as above; `--release 15.2` says the same.
+`--release 15.1` installs 15.1 from `$B/freebsd/media` (a TOOLS_DIR with
+15.1's `freebsd/media`, such as tools-20261218b), and its run is
+`freebsd-15.1-STAMP`:
 
-    s1 backotter@$R "mdo sh $B/freebsd/freebsd-bootstrap.sh --release 15.2 S7XMNF0Y787118 LAYOUT $B/freebsd/media-15.2 $B/keys a100"
+    s1 backotter@$R "mdo sh $B/freebsd/freebsd-bootstrap.sh --release 15.1 S7XMNF0Y787118 LAYOUT $B/freebsd/media $B/keys a100"
+
+It refuses media of another release than the one it installs (no
+`offline/FreeBSD-runtime-R.pkg`), so 15.1's `freebsd/media` without
+`--release 15.1` is refused, not installed as 15.2.  The installer is the
+stick's either way (15.1-p8's bsdinstall, pkg 2.9.2 and OpenZFS 2.4); the
+packages are the release's (15.2: OpenZFS 2.4.4, OpenSSH 10.6p2).  The
+QEMU rehearsals (`freebsd-bootstrap-qemu.sh`'s `FREEBSD_RELEASE`,
+`bs1-qemu-bsd.py --release`) default to 15.2 too.
 
 **GELI.**  Both GELI layouts read `keys/disk-passphrase` on the drive: no
 final newline, mode 600.  F10 wrote it with
@@ -2556,6 +2575,8 @@ and its first boot) or `bs1-qemu-bsd.py --layouts zfs,ghostbsd-zfs ...`
 (the whole cycle; GhostBSD first needs `--tool-root`), with
 `GHOSTBSD_MEDIA` (default `~/backotter-work/img-media/ghostbsd/`) holding
 the ISO and its `.sha256`: 8 GiB of RAM, a 32 GiB NVMe and lane drive.
+MEDIA_DIR still holds a FreeBSD memstick, the default release's (15.2's
+since 2026-12-19; 15.1's with `--release 15.1` or `FREEBSD_RELEASE=15.1`).
 `bs1-qemu-bsd.py --stock-esp` (`GHOSTBSD_STOCK_ESP=1` for
 freebsd-bootstrap-qemu.sh alone) installs with `--stock-esp` and checks
 the ESP is in no fstab line and not mounted.

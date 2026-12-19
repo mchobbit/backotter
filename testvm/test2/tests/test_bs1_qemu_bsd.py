@@ -103,14 +103,19 @@ BootOrder  : 0005, 0003, 0000
         self.assertEqual((g["run"], g["ok"], g["label"]), ("/var/run/backotter/ghostbsd-install", "BKO-GHOSTBSD-INSTALL-OK", "GhostBSD"))
         # --stock-esp: the bootstrap's, for GhostBSD's alone.
         self.assertEqual(Q.bootstrap_for("ghostbsd-zfs", True)["cmd"], g["cmd"] + " --stock-esp")
+        # 15.2 the default since 2026-12-19 (it passed every layout on the
+        # A100): media-15.2, the option always named.
+        self.assertEqual(Q.DEFAULT_RELEASE, "15.2")
         f = Q.bootstrap_for("ufs")
-        self.assertEqual(f["cmd"], f"mdo sh {Q.B}/freebsd/freebsd-bootstrap.sh BKOBSDNVME01 ufs {Q.B}/freebsd/media {Q.B}/keys a100")
+        self.assertEqual(f["cmd"], f"mdo sh {Q.B}/freebsd/freebsd-bootstrap.sh --release 15.2 BKOBSDNVME01 ufs {Q.B}/freebsd/media-15.2 {Q.B}/keys a100")
         self.assertEqual(Q.bootstrap_for("ufs", True)["cmd"], f["cmd"])
+        self.assertEqual(Q.bootstrap_for("ufs", False, "15.2")["cmd"], f["cmd"])
         self.assertEqual((f["run"], f["ok"], f["label"]), ("/var/run/backotter/freebsd-install", "BKO-FREEBSD-INSTALL-OK", "FreeBSD"))
-        # --release: 15.1's command as before; another's media and option.
-        self.assertEqual(Q.bootstrap_for("ufs", False, "15.1")["cmd"], f["cmd"])
-        self.assertEqual(Q.bootstrap_for("zfs", False, "15.2")["cmd"],
-                         f"mdo sh {Q.B}/freebsd/freebsd-bootstrap.sh --release 15.2 BKOBSDNVME01 zfs {Q.B}/freebsd/media-15.2 {Q.B}/keys a100")
+        # --release 15.1: the drive's freebsd/media, as before --release, and
+        # the option named (the bootstrap's own default is 15.2).
+        self.assertEqual(Q.bootstrap_for("zfs", False, "15.1")["cmd"],
+                         f"mdo sh {Q.B}/freebsd/freebsd-bootstrap.sh --release 15.1 BKOBSDNVME01 zfs {Q.B}/freebsd/media {Q.B}/keys a100")
+        self.assertEqual(Q.bootstrap_for("ghostbsd-zfs", False, "15.1")["cmd"], g["cmd"])
         self.assertEqual(Q.bootstrap_for("ghostbsd-zfs", False, "15.2")["cmd"], g["cmd"])
 
     def test_release_facts(self):

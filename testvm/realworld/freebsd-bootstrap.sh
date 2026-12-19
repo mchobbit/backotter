@@ -6,9 +6,10 @@
 #
 #   freebsd-bootstrap.sh [--release R] SERIAL LAYOUT MEDIA_DIR KEYS_DIR HOSTNAME
 #
-#   --release  the FreeBSD release MEDIA_DIR's repository holds: 15.1 (the
-#              default) or 15.2; refused unless MEDIA_DIR/offline has its
-#              FreeBSD-runtime-R.pkg.  The installer itself is the stick's
+#   --release  the FreeBSD release MEDIA_DIR's repository holds: 15.2 (the
+#              default since 2026-12-19) or 15.1; refused unless
+#              MEDIA_DIR/offline has its FreeBSD-runtime-R.pkg.  The
+#              installer itself is the stick's
 #              (its bsdinstall, zfsboot, pkg and kernel: 15.1's on the lane's
 #              stick, whichever release is installed); the release picks the
 #              packages, and which of the repairs below apply (REPAIRS)
@@ -32,8 +33,8 @@
 #                         ESP's fstab entry is made "late" (below)
 #   MEDIA_DIR  the memstick's usr/freebsd-packages (offline/, the repository
 #              the install takes every package from): the lane drive's
-#              backshot1/freebsd/media (15.1's), or backshot1/freebsd/media-R
-#              (another release's: TOOLS_DIR/freebsd/media-R, staged)
+#              backshot1/freebsd/media-15.2 (15.2's: TOOLS_DIR/freebsd/media-15.2,
+#              staged), or backshot1/freebsd/media (15.1's, with --release 15.1)
 #   KEYS_DIR   authorized_keys (root's login) and ssh_host_ed25519_key{,.pub}
 #              (the fixed host key): the lane drive's backshot1/keys
 #   HOSTNAME   the installed system's host name (BackShot1's: a100)
@@ -228,7 +229,7 @@ fi
 
 # ---------------------------------------------------------------------------
 # The checks, in the foreground, then the start.
-REL=15.1
+REL=15.2
 if [ "${1:-}" = --release ]; then
     REL=${2:?$USAGE}
     shift 2

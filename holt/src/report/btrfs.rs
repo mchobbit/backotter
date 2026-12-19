@@ -129,6 +129,24 @@ fn copies_apart<'a>(
     (!copies.is_empty() && !members.is_empty()).then_some((members, copies))
 }
 
+/// Whether D is one of a thin pool's own devices (LVM's `_tdata`,
+/// `_tmeta`, `-tpool` and the visible pool LV over them, `lv_layer` in
+/// storage.dm_devices): the start of its data is a thin LV's first chunk,
+/// so it shows that LV's superblock (a btrfs as the pool's first write)
+/// without being a device of it (audit b1 rerun, U2).
+fn thin_pool_own(d: &Dev) -> bool {
+    d.b.dm_uuid
+        .as_deref()
+        .and_then(|u| u.strip_prefix("LVM-"))
+        .and_then(|r| r.get(64..))
+        .is_some_and(|l| {
+            matches!(
+                l.trim_start_matches('-'),
+                "tdata" | "tmeta" | "tpool" | "pool"
+            )
+        })
+}
+
 /// The btrfs mounts of DEVS.
 fn mounts_of<'a>(sys: &Sys, ctx: &Ctx<'a>, devs: &[&Dev]) -> Vec<&'a Mount> {
     ctx.mounts
@@ -145,6 +163,7 @@ fn mounts_of<'a>(sys: &Sys, ctx: &Ctx<'a>, devs: &[&Dev]) -> Vec<&'a Mount> {
 /// storage.btrfs.  One entry per filesystem: per fsid, but for single-device
 /// filesystems that share one (`SteamOS`'s two rootfs from one image, a
 /// cloned partition: `alone`), each its own entry, a mounted one first.
+/// A thin pool's own devices are none of a btrfs's (`thin_pool_own`).
 /// KNOWN: allocation profiles read earlier while
 /// a mount of dump's own was there (`ABRoot`'s future root,
 /// `crate::abroot::Dump::btrfs_profiles`; `SteamOS`'s other slot,
@@ -161,7 +180,7 @@ pub(super) fn btrfs_json(
 ) -> Value {
     let mut fss: BTreeMap<String, Vec<&Dev>> = BTreeMap::new();
     for d in ctx.devs {
-        if d.fs_type().as_deref() == Some("btrfs") {
+        if d.fs_type().as_deref() == Some("btrfs") && !thin_pool_own(d) {
             if let Some(u) = d.fs_uuid() {
                 fss.entry(u).or_default().push(d);
             }

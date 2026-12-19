@@ -327,6 +327,93 @@ fn mbr_efi_entry_devices(v: &mut Value, disks: &[Disk]) {
     }
 }
 
+/// Whether storage.dm_devices entry D is one of a thin pool's own devices
+/// (its data and metadata LVs, its -tpool, the visible pool LV): what a
+/// probe found on one is a thin LV's (its first chunk), or nothing.
+/// lvcreate makes them (vg).
+pub(crate) fn thin_pool_own(d: &Value) -> bool {
+    matches!(
+        d.at(&["dm", "lv_layer"]).and_then(Value::as_str),
+        Some("tdata" | "tmeta" | "tpool" | "pool")
+    )
+}
+
+/// The source devices of V whose bytes load writes back as they were, and
+/// makes nothing on: the raw volumes (`raw_volume`, load/rawvol.rs) and
+/// the raw partitions (crate::rawpart).
+pub(crate) fn raw_device_names(v: &Value) -> Vec<String> {
+    let mut out: Vec<String> = v
+        .at(&["storage", "dm_devices"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|d| d.get("raw_volume").is_some_and(|r| !r.is_null()))
+        .filter_map(|d| s(d, "name"))
+        .collect();
+    out.extend(crate::rawpart::of_layout(v).into_iter().map(|(n, _, _)| n));
+    out
+}
+
+/// Whether every device of storage.btrfs entry FS is one of RAW
+/// (`raw_device_names`): load doesn't make that btrfs; its bytes come back
+/// with the devices'.
+pub(crate) fn btrfs_all_raw(fs: &Value, raw: &[String]) -> bool {
+    let devs: Vec<&str> = fs
+        .get("devices")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    !devs.is_empty() && devs.iter().all(|d| raw.iter().any(|r| r == d))
+}
+
+/// storage.btrfs as load takes it (audit b1 rerun, U1 and U2):
+/// - A thin pool's own devices (`thin_pool_own`) are no btrfs's: a dump
+///   from before counted them among the devices of the btrfs written first
+///   into the pool (or as one of its own), and load would make the btrfs
+///   over the pool.  They come out of every entry; an entry left with none
+///   goes.
+/// - An entry on raw devices alone (`btrfs_all_raw`: an idle thin snapshot
+///   of a mounted btrfs's LV, a raw clone) whose fsid another entry, one
+///   load makes, has too: load makes nothing on it and writes its bytes
+///   back after, and it would stand for the made one wherever load looks a
+///   btrfs up by its fsid (its plan of shared snapshots, its mkfs), so it
+///   goes.
+fn btrfs_load_makes(v: &mut Value) {
+    let pool: Vec<String> = v
+        .at(&["storage", "dm_devices"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|d| thin_pool_own(d))
+        .filter_map(|d| s(d, "name"))
+        .collect();
+    let raw = raw_device_names(v);
+    let Some(Value::Arr(fss)) = v.at_mut(&["storage", "btrfs"]) else {
+        return;
+    };
+    if !pool.is_empty() {
+        fss.retain_mut(|fs| {
+            let Some(Value::Arr(devs)) = fs.get_mut("devices") else {
+                return true;
+            };
+            let before = devs.len();
+            devs.retain(|d| !d.as_str().is_some_and(|n| pool.iter().any(|p| p == n)));
+            devs.len() == before || !devs.is_empty()
+        });
+    }
+    let made: Vec<String> = fss
+        .iter()
+        .filter(|fs| !btrfs_all_raw(fs, &raw))
+        .filter_map(|fs| s(fs, "uuid").map(|u| u.to_ascii_lowercase()))
+        .collect();
+    fss.retain(|fs| {
+        !(btrfs_all_raw(fs, &raw)
+            && s(fs, "uuid").is_some_and(|u| made.contains(&u.to_ascii_lowercase())))
+    });
+}
+
 /// A dump from before `r2stacks-1`'s fix may give an LVM physical volume on
 /// an md array with metadata 1.0 or 0.90 (whose data starts at its members'
 /// start) as one of the array's members: LVM refuses an md member, so the
@@ -493,6 +580,7 @@ impl Layout {
         }
         let mut v = v;
         pv_on_md_member(&mut v);
+        btrfs_load_makes(&mut v);
         mbr_efi_entry_devices(&mut v, &disks);
         Ok(Self { v, disks })
     }

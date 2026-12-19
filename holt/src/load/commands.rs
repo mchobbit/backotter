@@ -6093,10 +6093,7 @@ impl Builder<'_> {
                 // A thin pool's own devices (its data and metadata LVs, the
                 // pool): what a probe found on them is a thin LV's, or
                 // nothing.  lvcreate makes them (vg).
-                if matches!(
-                    x.at(&["dm", "lv_layer"]).and_then(Value::as_str),
-                    Some("tdata" | "tmeta" | "tpool" | "pool")
-                ) {
+                if super::layout::thin_pool_own(x) {
                     continue;
                 }
                 if let (Some(n), Some(c)) =
@@ -10282,9 +10279,15 @@ impl Builder<'_> {
 
     /// Two btrfs of one fsid (a cloned partition or disk: storage.btrfs
     /// lists each for itself): load finds a btrfs by its fsid, so it can't
-    /// make both.  `SteamOS`'s two rootfs have a problem of their own.
+    /// make both.  `SteamOS`'s two rootfs have a problem of their own.  One
+    /// on raw devices alone isn't made (its bytes come back as they were),
+    /// so it is no twin of the other: `Layout::from_json` leaves such a
+    /// one out beside a btrfs load makes (audit b1 rerun, U1), and two of
+    /// them are made by neither.
     fn btrfs_twin_problems(&mut self) {
         let fss = self.layout.arr(&["storage", "btrfs"]).to_vec();
+        let raw = super::layout::raw_device_names(&self.layout.v);
+        let made = |f: &Value| !super::layout::btrfs_all_raw(f, &raw);
         let on = |f: &Value| {
             f.get("devices")
                 .and_then(Value::as_array)
@@ -10301,6 +10304,8 @@ impl Builder<'_> {
             for b in &fss[i + 1..] {
                 if s(b, "uuid").is_some_and(|u| u.eq_ignore_ascii_case(&uuid))
                     && !(rootfs(a) && rootfs(b))
+                    && made(a)
+                    && made(b)
                 {
                     found.push(format!("btrfs {uuid}: two separate filesystems have this fsid ({} and {}), and a restore finds a btrfs by its fsid; dump the source again with --exclude-disk naming a clone's disk, or give one a new fsid on the source (btrfstune -u) and dump again", on(a), on(b)));
                 }

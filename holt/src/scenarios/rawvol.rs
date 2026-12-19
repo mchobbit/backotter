@@ -1559,14 +1559,15 @@ fn a_kpartx_mapping_on_a_raw_lv_keeps_it_raw() {
 /// The btrfs sample's fsid (`crate::probe::btrfs::sample::image`).
 const BTRFS_FSID: &str = "b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf";
 
-/// audit b1 review: a btrfs on a thin origin, mounted at /srv, and on its
-/// idle thin snapshot, which has the same fsid but isn't a device of it
-/// (sysfs lists the origin alone).  The dump gives the snapshot an entry of
-/// its own in storage.btrfs, so load makes the btrfs on the origin alone
-/// and writes the snapshot's image after: no refusal, now that a dump
-/// again would give the same.
-#[test]
-fn a_btrfs_on_a_mounted_thin_origin_keeps_its_snapshot_raw() {
+/// A btrfs on thin origin `vm-fedora-44-xfce-private-1794670063-back`
+/// in `host()`, mounted at /srv, and on its idle thin snapshot
+/// `vm-fedora-44-xfce-private`, which has the same fsid but isn't a
+/// device of it (sysfs lists the origin alone).  With POOL_FIRST the btrfs
+/// was the pool's first write: vm-pool's own devices (its _tdata, its
+/// -tpool and the visible pool LV over them, dm-60) show its superblock at
+/// their start too.  The dump, and the dm names of the origin, the snapshot
+/// and the pool's three.
+fn btrfs_on_thin_origin(pool_first: bool) -> (Value, String, String, Vec<String>) {
     let origin = "vm-fedora-44-xfce-private-1794670063-back";
     let snap = "vm-fedora-44-xfce-private";
     let (t, r) = host();
@@ -1585,11 +1586,40 @@ fn a_btrfs_on_a_mounted_thin_origin_keeps_its_snapshot_raw() {
                 origin.replace('-', "--")
             ),
         );
-    let v = run(&t, true, r);
-    let raw = raw_lvs(&v);
-    assert!(!raw.iter().any(|l| l == origin), "{raw:?}");
-    assert!(raw.iter().any(|l| l == snap), "{raw:?}");
-    let devices: Vec<String> = arr(&v, &["storage", "btrfs"])
+    let name = |d: &str| {
+        std::fs::read_to_string(t.p(&format!("/sys/block/{d}/dm/name")))
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    let tdata = (1..9)
+        .map(|i| format!("dm-{i}"))
+        .find(|d| name(d) == "qubes_dom0-vm--pool_tdata")
+        .unwrap();
+    let tpool = (1..9)
+        .map(|i| format!("dm-{i}"))
+        .find(|d| name(d) == "qubes_dom0-vm--pool-tpool")
+        .unwrap();
+    let mut pool = Vec::new();
+    if pool_first {
+        let uuid = std::fs::read_to_string(t.p(&format!("/sys/block/{tpool}/dm/uuid"))).unwrap();
+        let uuid = uuid.trim().replace("-tpool", "-pool");
+        t.file(&format!("/dev/{tdata}"), &img)
+            .file(&format!("/dev/{tpool}"), &img)
+            .disk("dm-60", "253:60", &img, 512)
+            .file("/sys/block/dm-60/dm/name", "qubes_dom0-vm--pool\n")
+            .file("/sys/block/dm-60/dm/uuid", format!("{uuid}\n"))
+            .file(&format!("/sys/block/dm-60/slaves/{tpool}"), "")
+            .file(&format!("/sys/block/{tpool}/holders/dm-60"), "")
+            .symlink("/dev/mapper/qubes_dom0-vm--pool", "../dm-60");
+        pool = vec![tdata, tpool, "dm-60".to_string()];
+    }
+    (run(&t, true, r), o, sn, pool)
+}
+
+/// The devices of each storage.btrfs entry with the sample's fsid in V.
+fn btrfs_entries(v: &Value) -> Vec<String> {
+    arr(v, &["storage", "btrfs"])
         .iter()
         .filter(|f| s(f, &["uuid"]) == BTRFS_FSID)
         .map(|f| {
@@ -1599,29 +1629,164 @@ fn a_btrfs_on_a_mounted_thin_origin_keeps_its_snapshot_raw() {
                 .collect::<Vec<_>>()
                 .join(" ")
         })
-        .collect();
-    assert_eq!(devices, [o.clone(), sn.clone()], "{v:?}");
-    let b = qubes_plan(&loadable(&v));
-    assert!(
-        !b.problems
-            .iter()
-            .any(|p| p.contains("load makes the btrfs")),
-        "{:#?}",
-        b.problems
-    );
+        .collect()
+}
+
+/// That plan B has no problem, makes the btrfs on the origin alone, and
+/// writes the snapshot's image after making it: a thin snapshot of the
+/// origin, made once the btrfs is on that.
+fn btrfs_origin_plan_ok(b: &crate::load::commands::Built, what: &str) {
+    let origin = "vm-fedora-44-xfce-private-1794670063-back";
+    let snap = "vm-fedora-44-xfce-private";
+    assert!(b.problems.is_empty(), "{what}: {:#?}", b.problems);
     let (on, sn_node) = (
         format!("/dev/mapper/qubes_dom0-{}", origin.replace('-', "--")),
         format!("/dev/mapper/qubes_dom0-{}", snap.replace('-', "--")),
     );
-    let mkfs: Vec<Vec<String>> = Stage::WRITING
+    let all: Vec<Vec<String>> = Stage::WRITING
         .into_iter()
         .flat_map(|st| b.stage(st))
         .map(|c| c.argv.clone())
-        .filter(|a| a.first().is_some_and(|x| x == "mkfs.btrfs"))
+        .collect();
+    let mkfs: Vec<usize> = (0..all.len())
+        .filter(|&i| all[i].first().is_some_and(|x| x == "mkfs.btrfs"))
         .collect();
     assert!(
-        mkfs.len() == 1 && mkfs[0].contains(&on) && !mkfs[0].contains(&sn_node),
-        "{mkfs:#?}"
+        mkfs.len() == 1 && all[mkfs[0]].contains(&on) && !all[mkfs[0]].contains(&sn_node),
+        "{what}: {all:#?}"
+    );
+    let write = all
+        .iter()
+        .position(|a| {
+            let l = a.join(" ");
+            l.contains("raw-write") && l.contains(&format!(" {sn_node}; "))
+        })
+        .unwrap_or_else(|| panic!("{what}: no raw-write of {sn_node}: {all:#?}"));
+    assert!(mkfs[0] < write, "{what}: {all:#?}");
+}
+
+/// audit b1 review: a btrfs on a thin origin, mounted at /srv, and on its
+/// idle thin snapshot, which has the same fsid but isn't a device of it
+/// (sysfs lists the origin alone).  The dump gives the snapshot an entry of
+/// its own in storage.btrfs, so load makes the btrfs on the origin alone
+/// and writes the snapshot's image after: no refusal at all (b1 rerun U1:
+/// two entries with one fsid are no clones to refuse where one of them is
+/// on raw volumes alone, which load doesn't make).  Were the snapshot no
+/// raw volume, load would make both: the clones' refusal stays.
+#[test]
+fn a_btrfs_on_a_mounted_thin_origin_keeps_its_snapshot_raw() {
+    let origin = "vm-fedora-44-xfce-private-1794670063-back";
+    let snap = "vm-fedora-44-xfce-private";
+    let (v, o, sn, _) = btrfs_on_thin_origin(false);
+    let raw = raw_lvs(&v);
+    assert!(!raw.iter().any(|l| l == origin), "{raw:?}");
+    assert!(raw.iter().any(|l| l == snap), "{raw:?}");
+    assert_eq!(btrfs_entries(&v), [o.clone(), sn.clone()], "{v:?}");
+    let v = loadable(&v);
+    btrfs_origin_plan_ok(&qubes_plan(&v), "dump");
+
+    // The snapshot taken as no raw volume: two filesystems load would
+    // make with one fsid, refused as clones are, with their advice.
+    let i = arr(&v, &["storage", "dm_devices"])
+        .iter()
+        .position(|d| s(d, &["name"]) == sn)
+        .unwrap()
+        .to_string();
+    let mut made = v.clone();
+    set_in(
+        &mut made,
+        &["storage", "dm_devices", &i, "raw_volume"],
+        Value::Null,
+    );
+    let p = qubes_plan(&made).problems;
+    let twins = format!(
+        "btrfs {BTRFS_FSID}: two separate filesystems have this fsid ({o} and {sn}), and a restore finds a btrfs by its fsid; dump the source again with --exclude-disk naming a clone's disk, or give one a new fsid on the source (btrfstune -u) and dump again"
+    );
+    assert!(p.contains(&twins), "{p:#?}");
+}
+
+/// audit b1 rerun U2: the btrfs was the thin pool's first write, so the
+/// pool's own devices (_tdata, -tpool, the visible pool LV) show its
+/// superblock.  They are no devices of it: the dump lists the origin and
+/// the snapshot as without that, and load, given an older dump that
+/// counted them in (with the origin, or as entries of their own), leaves
+/// them out, so it neither makes the btrfs over the pool nor refuses them
+/// as clones.
+#[test]
+fn a_thin_pools_own_devices_are_no_btrfs_devices() {
+    let (v, o, sn, pool) = btrfs_on_thin_origin(true);
+    assert_eq!(pool.len(), 3);
+    assert_eq!(btrfs_entries(&v), [o.clone(), sn.clone()], "{v:?}");
+    let v = loadable(&v);
+    btrfs_origin_plan_ok(&qubes_plan(&v), "dump");
+
+    // As an older dump had it: the pool's -tpool and _tdata with the
+    // origin, the visible pool LV an entry of its own.
+    let fss: Vec<Value> = arr(&v, &["storage", "btrfs"]).to_vec();
+    let at = fss
+        .iter()
+        .position(|f| s(f, &["uuid"]) == BTRFS_FSID)
+        .unwrap();
+    let mut old = v.clone();
+    let mut list = fss.clone();
+    let mut members = list[at].clone();
+    set_in(
+        &mut members,
+        &["devices"],
+        Value::Arr(
+            [pool[0].as_str(), pool[1].as_str(), o.as_str()]
+                .into_iter()
+                .map(Value::from)
+                .collect(),
+        ),
+    );
+    list[at] = members;
+    let mut alone = list[at + 1].clone();
+    set_in(
+        &mut alone,
+        &["devices"],
+        Value::Arr(vec![Value::from(pool[2].as_str())]),
+    );
+    list.insert(at + 1, alone);
+    set_in(&mut old, &["storage", "btrfs"], Value::Arr(list));
+    btrfs_origin_plan_ok(&qubes_plan(&old), "older dump");
+
+    // As the dump before audit b1 had it: one btrfs over the pool's three,
+    // the origin and the snapshot.  Load neither makes it over the pool
+    // nor writes the snapshot under it: it refuses the snapshot as a
+    // device of a mounted btrfs, as it does without the pool's (dump
+    // again).
+    let mut one = v.clone();
+    let mut list = fss.clone();
+    list.remove(at + 1);
+    let mut all = list[at].clone();
+    set_in(
+        &mut all,
+        &["devices"],
+        Value::Arr(
+            pool.iter()
+                .map(String::as_str)
+                .chain([o.as_str(), sn.as_str()])
+                .map(Value::from)
+                .collect(),
+        ),
+    );
+    list[at] = all;
+    set_in(&mut one, &["storage", "btrfs"], Value::Arr(list));
+    let b = qubes_plan(&one);
+    assert!(
+        b.problems.iter().any(|p| p.contains("is a raw volume")
+            && p.contains(&format!("the btrfs {BTRFS_FSID} over {o}, {sn} on it:"))
+            && p.contains("a dump from an older bko-holt")),
+        "{:#?}",
+        b.problems
+    );
+    assert!(
+        !b.problems
+            .iter()
+            .any(|p| p.contains("two separate filesystems")),
+        "{:#?}",
+        b.problems
     );
 }
 

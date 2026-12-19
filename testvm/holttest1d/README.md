@@ -1581,6 +1581,58 @@ PLAT`, as ImgTest2 leaves it) and the RAM disk, as `+img` does:
       setsid -f ./cmp-run.sh --reserve D M \
         sudo -E testvm/holttest1d/ht1.sh GUEST RUN >/bkoscratch/holttest1d/RUN-GUEST-espfmt.log 2>&1 </dev/null
 
+## bko-rescue on the serial console: HT_VARIANT=rescue
+
+`HT_VARIANT=rescue` (docs/design/rescue-tui.md, RT14; built 2026-12-19 on
+the branch `bko-rescue`) is an `+img` run, in `RUN/GUEST-rescue`
+(`GUEST-rescue-full` with `HT_RESCUE_UI=full`), whose rebuild is
+bko-rescue's, answered over the image's serial console as a person would,
+instead of `bko-holt load`'s stages over SSH.  Source, backup and verify
+are as ever (fsmeta, the boot, health, judge.py's dumps).  The rebuild:
+
+- `config-part.py` writes the source's `system.json` (its dump as the
+  layout, the backup's hostname and repository ID, the repository where
+  the image sees it, a typed password) onto the image's BACKOTTER partition
+  in the run's overlay, before the image boots: only the 64 KiB chunks it
+  changed go into the overlay (`qemu-io write -s`), read back after; the
+  pinned image is never written.
+- This copy's launcher replaces the image's over SSH (RT13's launchers are
+  newer than any image so far): on Linux the serial getty is restarted
+  into it (the run's sshd first moved into a scope of its own, or the
+  restart would take it); on FreeBSD, NetBSD, OpenBSD and DragonFly the
+  root is remounted read-write and the image reboots into it, and
+  img-boot.py starts sshd again from its menu.  `logs/rescue-image.txt`
+  has the image's bko-rescue version and hashes.
+- `rescue-drive.py` connects to img-boot.py's relay (`IMG_BOOT_RELAY`, a
+  Unix socket in R), reads `bko-rescue --profile` in bko-rescue's own
+  shell, and answers: the machine, the password, the newest backup, each
+  old disk onto its target, Review's confirmations, Restore, Done.  Plain
+  mode (`TERM=dumb`'s numbered questions), or `HT_RESCUE_UI=full`, where
+  every byte after the first screen goes through `testvm/rescue/screen.py`
+  (a sequence outside the console's profile is a FAIL) and the Done box
+  must draw whole.  `logs/rescue/` has the transcript, the profile and
+  `result.json`.
+- Then `load --only status` must say partition, format and close done and
+  nothing next, and the decoy must keep its filesystem.
+
+No refusals, dry run or stage-by-stage load: bko-rescue's one `load
+--through close` is the rebuild.  It writes no Test2 ledger row (no cell is
+a rescue one), and its lines are `# t2-only: rescue` blocks.  Not built yet:
+illumos (its console's service restart would take the run's sshd), Haiku
+(its paths), GELI or softraid sources, UEFI sources (bko-rescue's load
+writes NVRAM, and verify boots on a fresh one).  On the BSDs it stops at
+the disk chooser today: bko-holt's plan refuses every disk when the
+repository is on a mount other than `/` (docs/design/rescue-tui.md, "What
+RT14 built").  A run whose bko-rescue doesn't reach Done skips verify.
+`HT_RESCUE_BIN=FILE`
+(ht1.sh only) puts FILE on the image as its bko-rescue, for one newer than
+the pin's.  It needs the pin and the RAM disk, as `+img` does, and mtools
+and qemu-io on the host:
+
+    cd ~/backotter-work && WEAR_TAG=ht1:RUN:GUEST HT_PORT=2697 HT_VARIANT=rescue [HT_RESCUE_UI=full] \
+      setsid -f ./cmp-run.sh --reserve 6 5 \
+        sudo -E testvm/holttest1d/ht1.sh GUEST RUN >/bkoscratch/holttest1d/RUN-GUEST-rescue.log 2>&1 </dev/null
+
 ## Where a run works, and what it keeps
 
 All three drivers write the same way, through `ht1-lib.sh`:

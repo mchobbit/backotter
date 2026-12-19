@@ -1,6 +1,6 @@
 # bko-rescue: the terminal layer and its widgets
 
-Status: approved 2026-11-19, with every recommendation (D1-D13); D14 (dry run) added at the user's request 2026-11-24.  RT1 and RT2 built 2026-11-24 (see "What RT1 and RT2 found"), RT4 and RT5 the same day ahead of RT3, with a provisional table (see "What RT4 and RT5 found"), RT6 and RT7 after them (see "What RT6 and RT7 found"), RT8 after those (see "What RT8 found"), RT3 the same day on every console of the seven images, its findings folded into the table (see "What RT3 found"); RT11 on 2026-11-25 (see "What RT11 found"); RT12's first part (Disks, Passphrases, Resume, Review) the same day (see "What RT12 part 1 found"), its second part (Restore, Done, Failure) too (see "What RT12 part 2 found"); the layout from `bko-holt stick --copy` 2026-11-26 (see "What stick --copy changed"); RT9's code 2026-12-08 (see "What RT9 built": bko-rescue an optional tool in every image build, the rescue-bin set, the round's commit check; no rescue-bin filled and no image round yet); required on every image from 2026-12-14 (the user: "Ship bko-rescue from now on"; see "Required on every image"), still a tool, not the console until RT13; RT13 built 2026-12-19 on the branch `bko-rescue` (see "What RT13 built": the launchers, the test hooks, fonts, the dry run's GRUB entry; no image built with it yet); RT14 not.  RT10's own spec (D12), `holt-json.md`, approved 2026-11-24 with every recommendation (J1-J21); D14's first lock amended by J6.
+Status: approved 2026-11-19, with every recommendation (D1-D13); D14 (dry run) added at the user's request 2026-11-24.  RT1 and RT2 built 2026-11-24 (see "What RT1 and RT2 found"), RT4 and RT5 the same day ahead of RT3, with a provisional table (see "What RT4 and RT5 found"), RT6 and RT7 after them (see "What RT6 and RT7 found"), RT8 after those (see "What RT8 found"), RT3 the same day on every console of the seven images, its findings folded into the table (see "What RT3 found"); RT11 on 2026-11-25 (see "What RT11 found"); RT12's first part (Disks, Passphrases, Resume, Review) the same day (see "What RT12 part 1 found"), its second part (Restore, Done, Failure) too (see "What RT12 part 2 found"); the layout from `bko-holt stick --copy` 2026-11-26 (see "What stick --copy changed"); RT9's code 2026-12-08 (see "What RT9 built": bko-rescue an optional tool in every image build, the rescue-bin set, the round's commit check; no rescue-bin filled and no image round yet); required on every image from 2026-12-14 (the user: "Ship bko-rescue from now on"; see "Required on every image"), still a tool, not the console until RT13; RT13 built 2026-12-19 on the branch `bko-rescue` (see "What RT13 built": the launchers, the test hooks, fonts, the dry run's GRUB entry; no image built with it yet); RT14 built 2026-12-19 on the same branch (see "What RT14 built": HoltTest1 `HT_VARIANT=rescue`; Linux plain and full screen PASS, the BSDs stop at the disk chooser on a bko-holt refusal bug, illumos and Haiku not built).  RT10's own spec (D12), `holt-json.md`, approved 2026-11-24 with every recommendation (J1-J21); D14's first lock amended by J6.
 
 An implementation plan for the stick's terminal UI that `ui.md` describes and
 the user decided on 2026-11-19: one Whiptail-style 80x24 program,
@@ -3032,6 +3032,113 @@ covered by its unit tests), rw1a-qemu.py, RescueGrind's L1.
   `s: shell` and `L: lines`).
 - `gate_judge.py` and `bincheck.sh` still say "optional until RT13"; their
   rewording re-keys every gate layer, so it waits for the user's call.
+
+## What RT14 built
+
+Built 2026-12-19 on the branch `bko-rescue`, on top of RT13, and run from a
+copy on Chopin.  HoltTest1 `HT_VARIANT=rescue` (testvm/holttest1d/README.md,
+"bko-rescue on the serial console") is an `+img` run whose rebuild is
+bko-rescue's, answered over the image's serial console as a person would;
+source, backup and verify are HoltTest1's own (fsmeta, the boot, health,
+judge.py's dumps).
+
+**The pieces.**
+
+- `testvm/holttest1d/config-part.py` writes the source's `system.json`
+  (stick-config.md's document: its dump as the layout, the backup's hostname
+  and repository ID, the repository where the image sees it, a typed
+  password) and its `.sha256` into `backotter/machines/ID/` on the image's
+  BACKOTTER partition (GPT on Linux, the MBR's slice on the BSDs), in the
+  run's throwaway overlay: mtools on a copy of the partition, then only the
+  64 KiB chunks that changed written into the overlay with `qemu-io write
+  -s`, and read back through the overlay.  The pin is never written; an
+  overlay that already holds writes there is refused.  (add-ssh-key.sh's way,
+  a loop mount of the raw image, would write the pin.)
+- img-boot.py's relay (`IMG_BOOT_RELAY`, a `t2-only: rescue` block): a Unix
+  socket in R; while a client holds it, the console's bytes go both ways
+  (and still into the log), and img-boot.py answers no menu.
+- `testvm/holttest1d/rescue-drive.py` is the person: from img-boot.py's
+  shell to bko-rescue's first screen (Linux: the serial getty restarted;
+  elsewhere: out of the old menu, which BKO_MENU returns from), then
+  `bko-rescue --version` and `--profile` in bko-rescue's own shell, then the
+  machine, the password, the newest backup, each old disk onto its target,
+  Review (the typed serials, the confirmations), Restore, Done.  Plain mode
+  answers the numbered questions; `HT_RESCUE_UI=full` holds every byte after
+  the first screen to `testvm/rescue/screen.py` and the profile (a sequence
+  the console's rule doesn't allow is a FAIL), and the Done box must draw
+  whole, its Restart, Shell and Power off there.  A chooser with nothing to
+  offer stops it with the Not offered lines as its why.
+- ht1.sh and ht1-bsd.sh (`t2-only: rescue` blocks: no cell's key changes)
+  put this copy's launcher on the image (Linux: in place, the run's sshd moved
+  into a scope of its own first, as the getty's restart would take it; the
+  BSDs: the root remounted read-write and a reboot into it, img-boot.py's
+  sshd started again from the menu), run the driver, then check `load --only
+  status` (partition, format, close done; nothing next) and the decoy.  No
+  refusals, dry run or stages of their own: bko-rescue's one `load --through
+  close` is the rebuild.  No ledger row.
+- `testvm/test2/tests/test_rescue_drive.py`: the driver's three flows against
+  app-test's fake bko-holt (full screen on vt220 and on xterm, plain), the
+  secrets, the serial reader's raw-then-screen switch, config-part.py's
+  GPT and MBR parsing and its document, the relay.
+
+**The images are older than the branch.**  Every pin on the farm is
+2026-12-17's round (2dd7d12): its bko-rescue says 0.1.0 and is 8 rescue
+commits behind this branch, and its console is the old menu.  The runs put
+this branch's launcher on it (logs/rescue-image.txt has both hashes);
+bko-rescue itself is the pin's (ht1.sh's `HT_RESCUE_BIN=FILE` can put a
+newer one on Linux).
+
+**What ran** (Chopin, 2026-12-19):
+
+| Guest | UI | Result |
+|---|---|---|
+| debian13 (Linux, BIOS) | plain | PASS: restore, fsmeta 0 differences, boots, health, dumps agree (`rt14b`) |
+| debian13 | full (vt220, ASCII, no colour) | PASS, the same (`rt14c`); again with the Done box check (`rt14e`) |
+| freebsd15 (ZFS root) | plain | FAIL in bko-holt: machine, password, backup, then no disk offered (below; `rt14f`) |
+| freebsd15 | full (vt100, ASCII, no colour) | the same screens held to screen.py, the same stop (`rt14j`; `rt14i` before it: zfs.ko's lines, below) |
+| openbsd8 | plain | the same stop (`rt14h`) |
+| netbsd11 | plain | the same stop (`rt14m`; `rt14k` before it: the decoy test, below) |
+
+**Found.**
+
+- *bko-holt, not fixed here (holt/src):* on FreeBSD (and every system
+  `other/load.rs` scans: NetBSD, OpenBSD, DragonFly, illumos), `plan --json`
+  without `--map` refuses every disk as `backup_drive` ("holds the backup
+  being restored") when the local repository is on any mount but `/`.
+  `holds()` (load/target.rs, the `t.b.devno == m.devno` test) compares
+  device numbers that the BSD scan never fills in (`Mount::default()`, an
+  empty `devno`, and the same on each disk), so every disk "holds" the
+  repository's mount.  Load with `--map` doesn't ask, which is why HoltTest1
+  `+img` never saw it; bko-rescue lists candidates from the plan, so with a
+  backup on a USB disk it can restore nothing on the BSDs.  The fix wants an
+  empty devno never to match, with a test; it is bko-holt's and needs its
+  review.
+- *Image, for the user (stick/freebsd):* the FreeBSD image doesn't preload
+  zfs.ko, so the first ZFS command (bko-holt's plan, at Disks) loads it and
+  the kernel prints `ZFS filesystem version: 5` and the pool version on its
+  console, the serial line, over bko-rescue's full screen (`rt14i`: the
+  interpreter's fault, the last cell written).  bko-rescue's 60 s repaint
+  mends it for a person; preloading it (`zfs_load="YES"`) would keep it off.
+  The harness loads it before driving, and says so.
+- *bko-holt, minor:* on NetBSD the plan lists the rescuer guest's disk (24
+  GiB to the kernel, grown by `qemu-img resize`) as 17.2 GB, the size its
+  stale disklabel records, not the drive's.
+- *Harness, fixed:* the serial getty's restart killed img-boot.py's sshd (it
+  was in the getty's unit); BSD's `sshk` takes its script on stdin, so the
+  launcher goes by `put`; the decoy check told an unanswered ssh from a
+  lost filesystem, and on the BSDs reads the label with tr(1), not
+  strings(1) (NetBSD's image failed the strings test, `rt14k`; tr passed, `rt14m`); the Done box was read at its title, before its body; a run
+  whose bko-rescue didn't reach Done skips verify (it would boot an empty
+  disk); on DragonFly the driver types at boot-test.py's 960 bytes a second,
+  as its sio drops faster input (`rt14l` lost the end of the profile line).
+
+**Not done.**  illumos (its console's service restart would take the run's
+sshd: a `ctrun` of its own first), Haiku (its paths), GELI and softraid
+sources (bko-rescue's passphrases; the driver has `--passphrase-file`),
+UEFI sources (bko-rescue's load writes NVRAM and verify boots a fresh one;
+the run has to carry the NVRAM over or the load has to be told), and every
+BSD run past the disk chooser, until bko-holt's refusal is fixed and an
+image carries it.
 
 ## The app on top (later)
 

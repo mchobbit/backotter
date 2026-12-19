@@ -1,0 +1,228 @@
+"""HoltTest1's HT_VARIANT=rescue tools (docs/design/rescue-tui.md, RT14):
+testvm/holttest1d/rescue-drive.py's flows, full screen and plain, driven against the fake
+bko-holt's recorded restore (testvm/rescue/scenarios/app-rec-restore, as app-test.py's
+test_restore_to_done) where a bko-rescue is built (rescue/target, or BKO_RESCUE_BIN);
+its serial-line reader (raw bytes until the first escape after begin(), then screen.py);
+config-part.py's partition tables (GPT and MBR) and its system.json; img-boot.py's relay
+(a client gets the console's bytes and its own go to the console).  No host, no VM."""
+
+import importlib.util
+import os
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+import uuid
+
+WT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+HT = os.path.join(WT, "testvm", "holttest1d")
+RESCUE = os.path.join(WT, "testvm", "rescue")
+sys.path.insert(0, RESCUE)
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+rd = load("rescue_drive", os.path.join(HT, "rescue-drive.py"))
+cp = load("config_part", os.path.join(HT, "config-part.py"))
+
+
+def rescue_bin():
+    b = os.environ.get("BKO_RESCUE_BIN")
+    if b:
+        return b
+    for kind in ("debug", "release"):
+        p = os.path.join(WT, "rescue", "target", kind, "bko-rescue")
+        if os.path.exists(p):
+            return p
+    return None
+
+
+class Flows(unittest.TestCase):
+    """The flows against the fake bko-holt's recorded restore of debian13-stack's disks."""
+
+    def setUp(self):
+        self.bin = rescue_bin()
+        if not self.bin:
+            self.skipTest("no bko-rescue built (rescue/target)")
+        self.app = load("app_test", os.path.join(RESCUE, "app-test.py"))
+        self.app.BIN = os.path.abspath(self.bin)
+        self.app.FAILS.clear()
+
+    def run_flow(self, ui, term):
+        r = self.app.Run("rd-%s-%s-%d" % (ui, term, time.monotonic_ns()), holt="app-rec-restore", fake_mount=True, state=True, term=term)
+        a = types.SimpleNamespace(hostname="lovelace", password=self.app.PASSWORD, passphrase="for md1",
+                                  map_pairs=[("vda", "vdb"), ("vdb", "vdc")], timeout=60)
+        seen = []
+        flow = rd.Flow(r.d, a, seen.append)
+        try:
+            r.d.wait("Which machine is this?")
+            flow.full() if ui == "full" else flow.plain()
+            flow.secrets_kept()
+        finally:
+            r.d.close()
+        return flow, r
+
+    def test_full_screen_to_done(self):
+        flow, r = self.run_flow("full", "vt220")
+        self.assertIn("review confirmed", flow.steps)
+        self.assertEqual(flow.steps[-2:], ["end", "done screen"])
+        runs = [c for c in r.calls() if c.get("argv", [])[:1] == ["load"] and "--commit" in c["argv"]]
+        self.assertEqual(len(runs), 1, [c.get("argv") for c in r.calls()])
+
+    def test_full_screen_utf8_colour(self):
+        flow, _ = self.run_flow("full", "xterm")
+        self.assertEqual(flow.steps[-2:], ["end", "done screen"])
+
+    def test_plain_to_done(self):
+        flow, r = self.run_flow("plain", "vt220")
+        self.assertTrue(r.d.plain)
+        self.assertIn("passphrase", flow.steps)
+        self.assertEqual(flow.steps[-1], "end")
+
+    def test_a_secret_on_the_console_stops_it(self):
+        d = types.SimpleNamespace(out=b"... hunter2 ...", plain=True)
+        a = types.SimpleNamespace(hostname="h", password="hunter2", passphrase="", map_pairs=[], timeout=1)
+        with self.assertRaises(rd.Stop):
+            rd.Flow(d, a, lambda s: None).secrets_kept()
+
+
+class SerialReader(unittest.TestCase):
+    def test_raw_until_the_first_escape_then_the_screen(self):
+        a, b = socket.socketpair()
+        try:
+            line = types.SimpleNamespace(master=b.fileno(), read=lambda secs: rd.Line.read(types.SimpleNamespace(s=b), secs),
+                                         close=b.close)
+            d = rd.Serial(line)
+            a.sendall(b"root@backotter:~# ")
+            d.expect_raw(rd.PROMPT, secs=2)
+            d.begin({"size": "80x24", "lines": "ascii", "colour": "off", "caps": "sgr=joined cursor=hide clear=2J", "esc": "100ms"})
+            a.sendall(b"exit\r\n\x1b[2J\x1b[1;2HWhich machine is this?")
+            d.wait("Which machine is this?", secs=2)
+            self.assertIn(b"exit", d.raw)
+            self.assertTrue(d.started)
+            self.assertEqual(d.screen.find("Which machine"), (1, 2))
+        finally:
+            a.close()
+
+    def test_a_sequence_the_profile_never_sends_is_a_fault(self):
+        a, b = socket.socketpair()
+        try:
+            line = types.SimpleNamespace(master=b.fileno(), read=lambda secs: rd.Line.read(types.SimpleNamespace(s=b), secs), close=b.close)
+            d = rd.Serial(line)
+            d.begin({"size": "80x24", "lines": "ascii", "colour": "off", "caps": "none", "esc": "100ms"})
+            a.sendall(b"\x1b[38;5;1mX")
+            with self.assertRaises(rd.screen.Fault):
+                d.pump(0.5)
+        finally:
+            a.close()
+
+
+def gpt_image(path, parts):
+    """A small GPT image: PARTS [(type GUID text, first LBA, last LBA)]."""
+    def gbytes(t):
+        u = uuid.UUID(t)
+        return u.bytes_le
+    with open(path, "wb") as f:
+        f.truncate(4 << 20)
+        mbr = bytearray(512)
+        mbr[446:462] = struct.pack("<B3sB3sII", 0, b"\0\0\0", 0xEE, b"\0\0\0", 1, 8191)
+        mbr[510:512] = b"\x55\xaa"
+        f.seek(0)
+        f.write(mbr)
+        hdr = bytearray(92)
+        hdr[:8] = b"EFI PART"
+        hdr[72:88] = struct.pack("<QII", 2, 128, 128)
+        f.seek(512)
+        f.write(hdr)
+        table = bytearray(128 * 128)
+        for i, (t, first, last) in enumerate(parts):
+            e = gbytes(t) + uuid.uuid4().bytes + struct.pack("<QQ", first, last)
+            table[i * 128:i * 128 + len(e)] = e
+        f.seek(1024)
+        f.write(table)
+
+
+class ConfigPart(unittest.TestCase):
+    def test_gpt_partitions_of_a_fat_type(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "x.img")
+            gpt_image(p, [(cp.GPT_ESP, 34, 2081), ("0FC63DAF-8483-4772-8E79-3D69D8477DE4", 2082, 4000),
+                          (cp.GPT_BASIC_DATA, 4096, 8000)])
+            with open(p, "rb") as f:
+                got = cp.partitions(f)
+        self.assertEqual(got, [(1, 34 * 512, 2048 * 512), (3, 4096 * 512, 3905 * 512)])
+
+    def test_mbr_partitions_of_a_fat_id(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "x.img")
+            mbr = bytearray(512)
+            mbr[446:462] = struct.pack("<B3sB3sII", 0x80, b"\0\0\0", 0xA5, b"\0\0\0", 63, 1000)
+            mbr[462:478] = struct.pack("<B3sB3sII", 0, b"\0\0\0", 0x0C, b"\0\0\0", 2048, 500)
+            mbr[478:494] = struct.pack("<B3sB3sII", 0, b"\0\0\0", 0x06, b"\0\0\0", 4096, 600)
+            mbr[510:512] = b"\x55\xaa"
+            with open(p, "wb") as f:
+                f.write(mbr)
+            with open(p, "rb") as f:
+                got = cp.partitions(f)
+        self.assertEqual(got, [(2, 2048 * 512, 500 * 512), (3, 4096 * 512, 600 * 512)])
+
+    def test_system_json(self):
+        with tempfile.TemporaryDirectory() as d:
+            lay = os.path.join(d, "layout.json")
+            with open(lay, "w") as f:
+                f.write('{"os": {"id": "debian", "version_id": "13"}, "storage": {}}')
+            a = types.SimpleNamespace(layout=lay, repo_url="/mnt/share/repo", hostname="chopin", repo_id="abcdef0123")
+            doc = cp.system_doc(a, "5e1f0c2a-7b3d-4c8e-9a6f-0d2e4b7c9a13")
+        self.assertEqual(doc["format"], "backotter-system")
+        self.assertEqual(doc["machine"]["install_id"], "5e1f0c2a-7b3d-4c8e-9a6f-0d2e4b7c9a13")
+        self.assertEqual(doc["machine"]["hostname"], "chopin")
+        self.assertEqual(doc["backup"]["repository"], {"kind": "local", "url": "/mnt/share/repo"})
+        self.assertEqual(doc["os"], {"id": "debian", "version_id": "13"})
+        self.assertEqual(doc["layout"]["storage"], {})
+
+
+class NotOffered(unittest.TestCase):
+    def test_lines_joined(self):
+        text = ("Old disk 1 of 1: where does it go?\r\n\r\nNo disk of this computer can take it.\r\n\r\n"
+                "Not offered:   vtbd0, 17.2 GB: this stick, never a target\r\n"
+                "Not offered:   vtbd1, 17.2 GB: holds the backup being restored, never a\r\ntarget\r\n"
+                "Press Enter to go on: ")
+        self.assertEqual(rd.not_offered(text), "vtbd0, 17.2 GB: this stick, never a target; "
+                                              "vtbd1, 17.2 GB: holds the backup being restored, never a target")
+        self.assertEqual(rd.not_offered("nothing"), "(no Not offered lines)")
+
+
+class Relay(unittest.TestCase):
+    def test_a_client_gets_the_console(self):
+        ib = load("img_boot", os.path.join(HT, "img-boot.py"))
+        r_out, w_out = os.pipe()   # the console's output, as QEMU's stdout
+        r_in, w_in = os.pipe()     # what is typed, as QEMU's stdin
+        con = types.SimpleNamespace(proc=types.SimpleNamespace(stdout=os.fdopen(r_out, "rb", 0), stdin=os.fdopen(w_in, "wb")),
+                                    log=open(os.devnull, "wb"), buf=b"old")
+        a, b = socket.socketpair()
+        t = threading.Thread(target=ib.relay, args=(con, b), daemon=True)
+        t.start()
+        os.write(w_out, b"console bytes")
+        a.settimeout(5)
+        self.assertEqual(a.recv(100), b"console bytes")
+        a.sendall(b"typed")
+        self.assertEqual(os.read(r_in, 100), b"typed")
+        self.assertEqual(con.buf, b"")
+        a.close()
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        os.close(w_out)
+        os.close(r_in)
+
+
+if __name__ == "__main__":
+    unittest.main()

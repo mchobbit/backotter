@@ -1,0 +1,550 @@
+#!/usr/bin/env python3
+"""Drive bko-rescue on a rescue image's serial console through a whole restore
+(HoltTest1's HT_VARIANT=rescue: docs/design/rescue-tui.md, RT14).
+
+Usage: rescue-drive.py --socket PATH --ui plain|full --hostname NAME
+                       --password-file FILE [--passphrase-file FILE]
+                       --map SRC=TGT[,SRC=TGT...] --out DIR
+                       [--restart COMMAND] [--timeout SECS]
+
+PATH is img-boot.py's IMG_BOOT_RELAY socket: the console, which img-boot.py
+left at the root shell it started sshd from.  From that shell, with
+--restart, COMMAND is typed (Linux: the serial getty restarted, so the
+console that RT13's launcher is starts anew, as at boot); without it, the
+shell is one under bko-rescue (BSD: the launcher already ran bko-rescue, and
+img-boot.py took its first screen on to the menu's shell), so `exit` and
+Enter at the menu go back to bko-rescue.  At bko-rescue's first screen (its
+key line, as boot-test.py's MENU knows it) its own shell (s) runs `bko-rescue
+--profile` and `--version` there, on that line and with that TERM, and exits:
+from the redraw after it, every byte goes through testvm/rescue/screen.py's
+interpreter held to that profile (plain mode: no escape at all).
+
+--ui full answers each screen with the keys a person would press (the focus
+read off the screen: the machine named NAME, the password, the newest
+backup, each old disk onto its target as --map says, the passphrase from
+--passphrase-file twice on each Passphrase screen, each disk's size and name
+as its row asks, Restore); --ui plain presses P on the first screen and
+answers plain mode's numbered questions.  It waits for "NAME is restored",
+or stops at a failure screen, a fault of the interpreter, or the timeout
+(--timeout, 3600 s for the restore).  Nothing it types is a secret on the
+screen: the password and the passphrase are checked never to be sent back.
+
+DIR gets transcript.txt (the plain text, or the screens it passed through,
+one after each step), profile.txt, version.txt and result.json ({ok, why,
+ui, steps, version, profile}).  Exit 0 when bko-rescue says NAME is
+restored; 1 otherwise, with the reason on standard error.  Python's stdlib
+only; drive.py and screen.py come from testvm/rescue beside this copy.
+"""
+
+import argparse
+import json
+import os
+import re
+import socket
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "rescue"))
+import drive   # noqa: E402
+import screen  # noqa: E402
+
+PROMPT = re.compile(rb"[$#] $")
+OLD_MENU = re.compile(rb"Choose \[1-[456]\]: ")
+# boot-test.py's RESCUE_FIRST: bko-rescue's first screen, by its key line.
+RESCUE_FIRST = re.compile(rb"([^\x1b\r\n]*)\| s: shell \|(?:[^\x1b\r\n]*\|)? L: lines \| C: colour \| P: plain")
+MARK = "BKO-RT14-%d"
+
+
+class Stop(Exception):
+    """The flow can't go on: why."""
+
+
+class Line:
+    """The relay socket, as drive.py's Pty: read(secs), and master to write to."""
+
+    def __init__(self, path, wait=60):
+        end = time.time() + wait
+        while True:
+            try:
+                self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.s.connect(path)
+                break
+            except OSError:
+                self.s.close()
+                if time.time() > end:
+                    raise Stop("no console at %s in %d s" % (path, wait))
+                time.sleep(1)
+        self.master = self.s.fileno()
+
+    def read(self, secs):
+        import select
+        r, _, _ = select.select([self.s], [], [], max(secs, 0))
+        if not r:
+            return b""
+        try:
+            b = self.s.recv(65536)
+        except OSError:
+            return None
+        return b or None
+
+    def close(self):
+        try:
+            self.s.close()
+        except OSError:
+            pass
+
+
+class Serial(drive.Drive):
+    """drive.Drive on the serial line: raw bytes (and regular expressions on
+    them) until begin(), then screen.py's interpreter, or plain mode's text."""
+
+    def __init__(self, line, timeout=30, rate=None):
+        self.t = line
+        self.timeout = timeout
+        self.rate = rate          # bytes a second, or None: each write at once
+        self.raw = b""
+        self.out = b""
+        self.text = b""
+        self.started = False      # the interpreter is fed
+        self.waiting_esc = False  # begin() asked: from the next escape on
+        self.plain = False
+        self.to_plain_pending = False
+        self.hung_up = False
+        self.esc_s = 0.1
+        self.rules = screen.Rules()
+        self.screen = screen.Screen(24, 80, self.rules)
+        self.plain_check = drive.PlainCheck(self.rules)
+
+    def send(self, b, settle=True):
+        """drive.Drive's, paced at RATE where the console drops faster input (DragonFly's
+        sio: boot-test.py's TYPING_RATE): 16 bytes, then their time."""
+        if not self.rate:
+            return super().send(b, settle)
+        for i in range(0, len(b), 16):
+            os.write(self.t.master, b[i:i + 16])
+            time.sleep(len(b[i:i + 16]) / self.rate)
+        if settle:
+            self.quiet()
+
+    def take(self, data):
+        if not self.started:
+            self.out += data
+            if self.waiting_esc:
+                i = data.find(b"\x1b")
+                if i < 0:
+                    self.raw += data
+                    return
+                self.raw += data[:i]
+                self.started, self.waiting_esc = True, False
+                data = data[i:]
+                self.out = self.out[:len(self.out) - len(data)]
+                return drive.Drive.take(self, data)
+            self.raw += data
+            return
+        return drive.Drive.take(self, data)
+
+    def begin(self, prof):
+        """From the next escape on, the screen as PROF (bko-rescue --profile's lines) says."""
+        rows, cols = 24, 80
+        m = re.match(r"(\d+)x(\d+)", prof.get("size", ""))
+        if m:
+            cols, rows = int(m.group(1)), int(m.group(2))
+        self.rules = drive.rules_from(prof)
+        self.esc_s = int(prof.get("esc", "100ms").rstrip("ms") or 100) / 1000
+        self.screen = screen.Screen(rows, cols, self.rules)
+        self.plain_check = drive.PlainCheck(self.rules)
+        self.waiting_esc = True
+
+    def expect_raw(self, *pats, secs=60, nudge=None, since=None):
+        """Until one of PATS matches the raw bytes after SINCE (None: all of them): its match."""
+        end, last = time.time() + secs, time.time()
+        start = len(self.raw) if since is None else since
+        while True:
+            for p in pats:
+                m = p.search(self.raw, start)
+                if m:
+                    return m
+            if time.time() > end or self.hung_up:
+                raise Stop("waited %d s for %s; the console's last bytes: %r" % (secs, [p.pattern for p in pats], self.raw[-300:]))
+            if nudge and time.time() - last > 5:
+                self.send(nudge.encode(), settle=False)
+                last = time.time()
+            self.pump(0.1)
+
+    def raw_mark(self):
+        return len(self.raw)
+
+    def line(self, s):
+        self.send(s.encode() + b"\r", settle=False)
+        time.sleep(0.1)
+
+
+def says(d, phrase):
+    """The phrase on the screen, or in plain mode's text, white space and box lines aside."""
+    t = d.dump() if d.plain else "".join(" " if c in screen.BOX or c == "|" else c for c in d.screen.text())
+    flat = lambda x: " ".join(x.split())
+    return flat(phrase) in flat(t)
+
+
+# The chooser with nothing to offer (rescue/src/app/strings.rs NO_CANDIDATES), and why each
+# disk isn't offered, for the Stop's why.
+NO_CANDIDATES = "No disk of this computer can take it."
+
+
+def not_offered(text):
+    """The "Not offered: DISK, SIZE: WHY" lines of TEXT, joined (a full screen's box borders
+    and a plain line's wrap undone)."""
+    flat = " ".join(x.strip(" |") for x in text.replace("\r", "").split("\n"))
+    got = re.findall(r"Not offered:\s+(.*?)(?=Not offered:|Press Enter|<|$)", flat)
+    return "; ".join(" ".join(g.split()) for g in got) or "(no Not offered lines)"
+
+
+def wait_any(d, phrases, secs, since=None):
+    """Until one of PHRASES shows (plain mode: in the text after SINCE); its index."""
+    end = time.time() + secs
+    while True:
+        for i, p in enumerate(phrases):
+            if isinstance(p, re.Pattern):
+                hay = d.text[since or 0:].decode(errors="replace").replace("\r", "") if d.plain else d.screen.text()
+                if p.search(hay):
+                    return i
+            elif d.plain and since is not None:
+                if p.encode() in d.text[since:].replace(b"\r", b""):
+                    return i
+            elif says(d, p):
+                return i
+        if time.time() > end or d.hung_up:
+            raise Stop("waited %d s for one of %s" % (secs, [getattr(p, "pattern", p) for p in phrases]))
+        d.pump(0.1)
+
+
+class Flow:
+    def __init__(self, d, a, log):
+        self.d, self.a, self.log = d, a, log
+        self.host = a.hostname
+        self.password = a.password
+        self.passphrase = a.passphrase
+        self.map = a.map_pairs
+        self.steps = []
+
+    def step(self, what):
+        self.steps.append(what)
+        self.log("step: %s" % what)
+        if not self.d.plain:
+            self.log(self.d.screen.text())
+
+    def secrets_kept(self):
+        for s in (self.password, self.passphrase):
+            if s and s.encode() in self.d.out:
+                raise Stop("a secret came back on the console")
+
+    # ---- full screen ----
+
+    def focus_to(self, pred, keys=("Down",), most=40, what="a row"):
+        for _ in range(most):
+            f = self.d.screen.focused()
+            if f and pred(f):
+                return
+            self.d.keys(*keys)
+        raise Stop("no focus on %s after %d presses (focus: %s)" % (what, most, self.d.screen.focused()))
+
+    def full(self):
+        d = self.d
+        d.wait("Which machine is this?", secs=120)
+        self.step("machine")
+        host = re.compile(r"\(.\) %s\b" % re.escape(self.host))
+        self.focus_to(lambda f: bool(host.match(f[0])), what="the machine %s" % self.host)
+        d.keys("Enter")
+        d.wait("The backup password", secs=120)
+        self.step("password")
+        d.type(self.password)
+        d.keys("Enter")
+        i = wait_any(d, ["Which backup?", "Tries so far", "Problem:"], 600)
+        if i != 0:
+            raise Stop("the password wasn't taken: %s" % d.screen.text())
+        self.step("snapshot")
+        if not re.search(r"\(\*\) .*newest", d.screen.text()):
+            raise Stop("Which backup? doesn't have the newest chosen")
+        d.keys("Enter")
+        i = wait_any(d, ["Where each disk goes", "Problem:"], 900)
+        if i != 0:
+            raise Stop("no Disks screen: %s" % d.screen.text())
+        self.disks_full()
+        while True:
+            i = wait_any(d, [re.compile(r"Passphrase \d+ of \d+"), "Ready to restore", "Problem:", "h: help"], 600)
+            if i == 0:
+                self.step("passphrase")
+                if not self.passphrase:
+                    raise Stop("a Passphrase screen, and no --passphrase-file")
+                title = re.search(r"Passphrase \d+ of \d+", d.screen.text()).group(0)
+                d.type(self.passphrase)
+                d.keys("Enter")
+                d.type(self.passphrase)
+                d.keys("Enter")
+                # The next screen (or the next passphrase's): a mismatch stays, and fails here.
+                d.gone(title, secs=120)
+                continue
+            if i == 1:
+                break
+            raise Stop("a problem before Review: %s" % d.screen.text())
+        self.review_full()
+        self.restore_wait_full()
+
+    def disks_full(self):
+        d = self.d
+        for k, (src, tgt) in enumerate(self.map, 1):
+            rows = d.screen.text().split("\n")
+            want = None
+            for r, row in enumerate(rows):
+                if re.search(r"Old disk %d: " % k, row) and r + 1 < len(rows):
+                    want = re.search(r"-> %s\b" % re.escape(tgt), rows[r + 1]) is not None
+                    break
+            if want is None:
+                raise Stop("Disks: no row for old disk %d" % k)
+            if want:
+                continue
+            self.step("disks: old disk %d onto %s" % (k, tgt))
+            on = lambda f: f[0].startswith("Old disk %d:" % k)
+            try:
+                self.focus_to(on, keys=("Down",), most=len(self.map) + 1, what="old disk %d" % k)
+            except Stop:
+                self.focus_to(on, keys=("Up",), most=2 * len(self.map) + 2, what="old disk %d" % k)
+            d.keys("Enter")
+            d.wait("Old disk %d of %d: where does it go?" % (k, len(self.map)), secs=60)
+            d.pump(0.5)
+            if says(d, NO_CANDIDATES):
+                raise Stop("Disks: bko-rescue offers no disk for old disk %d: %s" % (k, not_offered(d.screen.text())))
+            self.focus_to(lambda f: re.match(r"\(.\) %s\b" % re.escape(tgt), f[0]) is not None, what="the disk %s" % tgt)
+            d.keys("Enter")
+            i = wait_any(d, ["Where each disk goes", "This disk is much bigger"], 120)
+            if i == 1:
+                d.keys("Enter")
+                d.wait("Where each disk goes", secs=120)
+        self.step("disks")
+        self.focus_to(lambda f: f[0].strip("<> ") == "OK", keys=("Tab",), most=8, what="OK")
+        d.keys("Enter")
+
+    def review_full(self):
+        d = self.d
+        self.step("review")
+        rows = [r for r in d.screen.text().split("\n") if "no serial: type " in r]
+        typed = [re.sub(r"[│|]", "", r.split("no serial: type ", 1)[1]).strip() for r in rows]
+        if len(typed) != len(self.map):
+            raise Stop("Review: %d disks to confirm by size and name, and %d targets (serials aren't typed here)" % (len(typed), len(self.map)))
+        for t in typed:
+            d.type(t)
+            d.keys("Enter")
+        d.pump(0.5)
+        f = d.screen.focused()
+        if not f or f[0] != "< Restore >":
+            raise Stop("Review: the focus isn't on Restore after the confirmations (%s): %s" % (f, d.screen.text()))
+        self.step("review confirmed")
+        d.keys("Enter")
+
+    def restore_wait_full(self):
+        d = self.d
+        d.wait("Restoring %s" % self.host, secs=120)
+        self.step("restoring")
+        i = wait_any(d, ["%s is restored" % self.host, "h: help | r: report", "Problem:"], self.a.timeout)
+        self.step("end")
+        if i != 0:
+            raise Stop("the restore didn't end in Done: %s" % d.screen.text())
+        # The title comes first in the redraw: the Done box is whole once its
+        # buttons and its keys line are there (no Cancel left from Restoring).
+        try:
+            d.wait("Tab: buttons | Enter: press", secs=60)
+        except (drive.Failed, TimeoutError):
+            raise Stop("Done: the box never finished drawing (no Restart, Shell, Power off keys line): %s" % d.screen.text())
+        if "Cancel" in d.screen.text() or "< Restart >" not in d.screen.text():
+            raise Stop("Done: the box still shows Restoring's Cancel, or no Restart: %s" % d.screen.text())
+        self.step("done screen")
+
+    # ---- plain mode ----
+
+    def plain_choose(self, rx, since, what):
+        text = self.d.text[since:].decode(errors="replace").replace("\r", "")
+        m = re.findall(rx, text)
+        if not m:
+            raise Stop("plain: no row for %s in %r" % (what, text[-800:]))
+        return m[-1]
+
+    def plain(self):
+        d = self.d
+        m = d.mark()
+        d.to_plain()
+        d.keys("P")
+        d.wait("t, s]: ", secs=60, since=m)
+        self.step("machine")
+        n = self.plain_choose(r"(\d+)\) %s\b" % re.escape(self.host), m, "the machine %s" % self.host)
+        m = d.mark()
+        d.type(n, line=True)
+        d.wait("Type the backup password, or press Enter alone for other choices:", secs=120, since=m)
+        self.step("password")
+        m = d.mark()
+        d.type(self.password, line=True)
+        i = wait_any(d, [re.compile(r"Choose \[1(?:-\d+)?, b\]: "), "Tries so far", "Problem:"], 600, since=m)
+        if i != 0:
+            raise Stop("the password wasn't taken: %s" % d.text[m:].decode(errors="replace")[-800:])
+        self.step("snapshot")
+        if not re.search(r"  1\) .*newest", d.text[m:].decode(errors="replace")):
+            raise Stop("plain: Which backup?'s first row isn't the newest")
+        m = d.mark()
+        d.type("1", line=True)
+        overview = "o) these are right"
+        i = wait_any(d, [overview, "Problem:"], 900, since=m)
+        if i != 0:
+            raise Stop("no Disks question: %s" % d.text[m:].decode(errors="replace")[-800:])
+        for k, (src, tgt) in enumerate(self.map, 1):
+            text = d.text[m:].decode(errors="replace").replace("\r", "")
+            block = re.search(r"Old disk %d: [^\n]*\n((?:  [^\n]*\n)*)" % k, text)
+            if block and re.search(r"Goes to: %s\b" % re.escape(tgt), block.group(1)):
+                continue
+            self.step("disks: old disk %d onto %s" % (k, tgt))
+            m2 = d.mark()
+            d.type(str(k), line=True)
+            d.wait("where does it go?", secs=60, since=m2)
+            if wait_any(d, ["Choose [", NO_CANDIDATES], 60, since=m2) == 1:
+                raise Stop("plain: bko-rescue offers no disk for old disk %d: %s" % (k, not_offered(d.text[m2:].decode(errors="replace"))))
+            n = self.plain_choose(r"(\d+)\) %s[,: ]" % re.escape(tgt), m2, "the disk %s" % tgt)
+            m = d.mark()
+            d.type(n, line=True)
+            i = wait_any(d, [overview, "much bigger"], 120, since=m)
+            if i == 1:
+                raise Stop("plain: the much bigger question (not in HoltTest's same-size targets)")
+        self.step("disks")
+        m = d.mark()
+        d.type("o", line=True)
+        while True:
+            i = wait_any(d, ["Passphrase: ", "or b to go back: ", "Choose [r, c, a, b]: ", "Problem:"], 600, since=m)
+            text = d.text[m:].decode(errors="replace").replace("\r", "")
+            if i == 0:
+                self.step("passphrase")
+                if not self.passphrase:
+                    raise Stop("a passphrase asked, and no --passphrase-file")
+                m = d.mark()
+                d.type(self.passphrase, line=True)
+                d.wait("Type it again: ", secs=60, since=m)
+                m = d.mark()
+                d.type(self.passphrase, line=True)
+                continue
+            if i == 1:
+                self.step("review")
+                want = re.search(r"type its size and name, (.+?), or b to go back: ", text)
+                if not want:
+                    raise Stop("plain: a disk's confirmation that isn't by size and name: %r" % text[-400:])
+                m = d.mark()
+                d.type(want.group(1), line=True)
+                continue
+            if i == 2:
+                break
+            raise Stop("a problem before Review: %s" % text[-800:])
+        self.step("review confirmed")
+        m = d.mark()
+        d.type("r", line=True)
+        d.wait("Type c and Enter to stop", secs=120, since=m)
+        self.step("restoring")
+        i = wait_any(d, ["%s is restored" % self.host, "h) help", "Problem:"], self.a.timeout, since=m)
+        self.step("end")
+        if i != 0:
+            raise Stop("the restore didn't end in Done: %s" % d.text[m:].decode(errors="replace")[-1500:])
+        if b"\x1b" in d.text:
+            raise Stop("plain mode sent an escape sequence")
+
+
+def to_first_screen(d, a, log):
+    """From img-boot.py's root shell to bko-rescue's first screen; then its
+    profile and version, read in its own shell on this line.  The profile."""
+    d.send(b"\r", settle=False)
+    d.expect_raw(PROMPT, secs=60, nudge="\r")
+    m = d.raw_mark()
+    if a.restart:
+        log("restart: %s" % a.restart)
+        d.line(a.restart)
+    else:
+        d.line("exit")
+        d.expect_raw(OLD_MENU, secs=60, since=m)
+        d.send(b"\r", settle=False)
+    first = d.expect_raw(RESCUE_FIRST, secs=180, since=m)
+    log("bko-rescue's first screen on the serial line")
+    time.sleep(1)
+    d.quiet(0.5, 5)
+    d.send(b"s" if b"Arrows" in first.group(1) else b"\ts", settle=False)
+    m = d.raw_mark()
+    d.expect_raw(PROMPT, secs=60, nudge="\r", since=m)
+    d.line("stty -echo; echo %s-$((6*7)); echo term $TERM; /usr/local/bin/bko-rescue --version; /usr/local/bin/bko-rescue --profile; echo %s-$((6*7))-END"
+           % (MARK % 1, MARK % 1))
+    got = d.expect_raw(re.compile(rb"BKO-RT14-1-42\r?\n(.*?)BKO-RT14-1-42-END", re.S), secs=60, since=m)
+    lines = got.group(1).decode(errors="replace").replace("\r", "").splitlines()
+    version = next((l for l in lines if l.startswith("bko-rescue ")), "")
+    prof = dict(l.split(" ", 1) for l in lines if " " in l and not l.startswith("bko-rescue "))
+    with open(os.path.join(a.out, "profile.txt"), "w") as f:
+        f.write("\n".join(lines) + "\n")
+    with open(os.path.join(a.out, "version.txt"), "w") as f:
+        f.write(version + "\n")
+    if not prof.get("mode", "").startswith("full"):
+        raise Stop("bko-rescue's profile on the serial line isn't full screen: %s" % prof)
+    d.expect_raw(PROMPT, secs=30, since=got.end())
+    d.begin(prof)
+    d.line("stty echo; exit")
+    d.wait("Which machine is this?", secs=60)
+    return prof, version
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--socket", required=True)
+    ap.add_argument("--ui", choices=("plain", "full"), required=True)
+    ap.add_argument("--hostname", required=True)
+    ap.add_argument("--password-file", required=True)
+    ap.add_argument("--passphrase-file")
+    ap.add_argument("--map", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--restart")
+    ap.add_argument("--timeout", type=int, default=3600)
+    ap.add_argument("--rate", type=int, help="typing speed in bytes a second (DragonFly: 960, boot-test.py's TYPING_RATE)")
+    a = ap.parse_args()
+    a.password = open(a.password_file).read().strip("\n")
+    a.passphrase = open(a.passphrase_file).read().strip("\n") if a.passphrase_file else ""
+    a.map_pairs = [tuple(x.split("=", 1)) for x in a.map.split(",") if x]
+    os.makedirs(a.out, exist_ok=True)
+    tlog = open(os.path.join(a.out, "transcript.txt"), "w")
+
+    def log(s):
+        tlog.write(s + "\n")
+        tlog.flush()
+
+    result = {"ok": False, "why": None, "ui": a.ui, "steps": [], "version": None, "profile": None}
+    d = None
+    flow = None
+    try:
+        d = Serial(Line(a.socket), rate=a.rate)
+        prof, version = to_first_screen(d, a, log)
+        result.update(version=version, profile=prof)
+        flow = Flow(d, a, log)
+        flow.full() if a.ui == "full" else flow.plain()
+        flow.secrets_kept()
+        result["ok"] = True
+    except (Stop, drive.Failed, screen.Fault) as e:
+        result["why"] = "%s: %s" % (type(e).__name__, e)
+    finally:
+        if flow:
+            result["steps"] = flow.steps
+        if d is not None:
+            try:
+                log("---- the end: %s" % ("plain text" if d.plain else "screen"))
+                log(d.dump() if (d.plain or d.started) else d.raw[-4000:].decode(errors="replace"))
+            except Exception as e:  # a dump that fails says so
+                log("(no dump: %s)" % e)
+            d.t.close()
+        with open(os.path.join(a.out, "result.json"), "w") as f:
+            json.dump(result, f, indent=1)
+        tlog.close()
+    if not result["ok"]:
+        sys.stderr.write("rescue-drive: %s\n" % result["why"])
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

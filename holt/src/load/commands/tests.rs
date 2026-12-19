@@ -4658,6 +4658,9 @@ fn leap16_uefi_grub_through_shim() {
     let entry = r#"{"number": "0001", "description": "opensuse-secureboot", "file": "\\EFI\\opensuse\\shim.efi", "partition": {"device": "vda1"}}"#;
     let j = sample::bios_mbr()
         .replace(r#""id": "debian", "version_id": "13""#, r#""id": "opensuse-leap", "version_id": "16.1""#)
+        // This bko-holt's dump: its package list is the source's own
+        // (`foreign_package_list`).
+        .replace(r#""boot": {"#, r#""boot": {"package_db": "rpm", "#)
         .replace(r#""firmware": {"mode": "bios"}"#, r#""firmware": {"mode": "uefi"}"#)
         .replace(r#""loader": {"name": "grub", "firmware": "bios", "via_shim": false}"#, r#""loader": {"name": "grub", "firmware": "uefi", "via_shim": true}"#)
         .replace(r#""efi": null,"#, &format!(r#""efi": {{"entries": [{entry}], "boot_current": "0001", "boot_order": ["0001"]}}, "esps": [],"#))
@@ -4801,6 +4804,9 @@ fn almalinux10_uefi_grub_through_shim() {
     let entry = r#"{"number": "0002", "description": "AlmaLinux", "file": "\\EFI\\almalinux\\shimx64.efi", "partition": {"device": "vda1"}}"#;
     let j = sample::bios_mbr()
         .replace(r#""id": "debian", "version_id": "13""#, r#""id": "almalinux", "version_id": "10.3""#)
+        // This bko-holt's dump: its package list is the source's own
+        // (`foreign_package_list`).
+        .replace(r#""boot": {"#, r#""boot": {"package_db": "rpm", "#)
         .replace(r#""firmware": {"mode": "bios"}"#, r#""firmware": {"mode": "uefi"}"#)
         .replace(r#""loader": {"name": "grub", "firmware": "bios", "via_shim": false}"#, r#""loader": {"name": "grub", "firmware": "uefi", "via_shim": true}"#)
         .replace(r#""efi": null,"#, &format!(r#""efi": {{"entries": [{entry}], "boot_current": "0002", "boot_order": ["0002"]}}, "esps": [],"#))
@@ -5548,6 +5554,9 @@ fn arch_and_fedora_boot_tools() {
             r#""id": "debian", "version_id": "13""#,
             r#""id": "fedora", "version_id": "44""#,
         )
+        // This bko-holt's dump: its package list is the source's own
+        // (`foreign_package_list`).
+        .replace(r#""boot": {"#, r#""boot": {"package_db": "rpm", "#)
         .replace(
             r#""efi": null,"#,
             r#""efi": null, "initramfs": {"generator": "dracut"},"#,
@@ -5629,6 +5638,9 @@ fn dracut_root_gets_the_source_atime_options() {
     let with = |opts: &str, generator: &str| {
         sample::bios_mbr()
             .replace(r#""id": "debian", "version_id": "13""#, r#""id": "fedora", "version_id": "44""#)
+            // This bko-holt's dump: its package list is the source's own
+            // (`foreign_package_list`).
+            .replace(r#""boot": {"#, r#""boot": {"package_db": "rpm", "#)
             .replace(r#""efi": null,"#, &format!(r#""efi": null, "initramfs": {{"generator": "{generator}"}},"#))
             .replace(r#""grub": {"debconf""#, r#""grub": {"dir": "/boot/grub2", "debconf""#)
             .replace(r#""mounts": [],"#, &format!(r#""mounts": [{{"target": "/", "source": "/dev/vda3", "fstype": "btrfs", "root": "/@rootfs", "options": "{opts}", "super_options": "rw,space_cache=v2,subvolid=256,subvol=/@rootfs"}}],"#))
@@ -13257,4 +13269,74 @@ fn audit_b6_recheck_unlisted_mounts_beside_a_reformat() {
         "{:?}",
         b.notes
     );
+}
+
+/// r2bugreport-4: an old dump (no `boot.package_db`) of an rpm-family
+/// system whose package list has none of its family's kernel packages
+/// (read from dpkg's or pacman's database, installed beside rpm's) is
+/// refused before anything is written; the corpus's own dumps, the same
+/// dump made by this bko-holt, and PCLinuxOS's (whose kernel packages the
+/// list never records) are not.
+#[test]
+fn an_old_dumps_foreign_package_list_is_refused() {
+    const WHY: &str = "the dump's package list (boot.packages) has no ";
+    let read = |g: &str| {
+        crate::json::parse(
+            &std::fs::read_to_string(format!(
+                "{}/tests/corpus/{g}/src.json",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let why = |v: &Value| {
+        built_from(&v.compact(), &[])
+            .problems
+            .into_iter()
+            .filter(|p| p.starts_with(WHY))
+            .collect::<Vec<_>>()
+    };
+    let without = |v: &Value, names: &[&str]| {
+        let mut v = v.clone();
+        if let Some(Value::Obj(o)) = v.at_mut(&["boot", "packages"]) {
+            o.retain(|(k, _)| !names.contains(&k.as_str()));
+        }
+        v
+    };
+    for (g, kernel) in [
+        ("fedora44-uefi", "kernel-core"),
+        ("rocky10", "kernel-core"),
+        ("leap16", "kernel-default"),
+        ("tumbleweed", "kernel-default"),
+        ("mageia10", "kernel-desktop-latest"),
+    ] {
+        let v = read(g);
+        assert_eq!(why(&v), Vec::<String>::new(), "{g}");
+        // dpkg's list on Fedora: nothing of rpm's.
+        let empty = {
+            let mut e = v.clone();
+            e.at_mut(&["boot"])
+                .unwrap()
+                .put("packages", crate::json::Obj::new().build());
+            e
+        };
+        let w = why(&empty);
+        assert_eq!(w.len(), 1, "{g}: {w:?}");
+        assert!(w[0].contains(kernel), "{g}: {w:?}");
+        assert_eq!(why(&without(&v, &[kernel])).len(), 1, "{g}");
+        // The same list from this bko-holt's dump, which says where it
+        // came from: a system with no kernel package is the source's own.
+        let mut new = without(&v, &[kernel]);
+        new.at_mut(&["boot"]).unwrap().put("package_db", "rpm");
+        assert_eq!(why(&new), Vec::<String>::new(), "{g}");
+    }
+    // PCLinuxOS's kernels carry their version in their names, so its old
+    // dumps list none; ostree and transactional systems remake no
+    // initramfs.
+    for g in ["pclinuxos", "kinoite44", "microos"] {
+        let v = read(g);
+        let v = without(&v, &["kernel-core", "kernel-default"]);
+        assert_eq!(why(&v), Vec::<String>::new(), "{g}");
+    }
 }

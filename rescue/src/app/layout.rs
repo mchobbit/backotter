@@ -308,7 +308,14 @@ impl App {
         }
         let out = self.session.path(NAME);
         sys::wipe_file(&out);
-        let Some(mut cmd) = self.holt_cmd(&HoltCmd::SnapshotLayout { out: &out, repo: &t.place.url, password_file: &pw, snapshot: &snap, install_id: id.as_deref() }) else {
+        let key = self.ssh_key_for(&t.place.url);
+        let c = HoltCmd::SnapshotLayout { out: &out, repo: &t.place.url, password_file: &pw, ssh_key: key.as_deref(), snapshot: &snap, install_id: id.as_deref() };
+        // A problem screen, never the stick's copy in its place: this
+        // backup's own was asked for.
+        if let Some(f) = self.holt_lack(&c) {
+            return Err(self.problem(ui, Problem::holt_lacks(s::SCR_DISKS, f)));
+        }
+        let Some(mut cmd) = self.holt_cmd(&c) else {
             return Ok(Own::NotAsked);
         };
         cmd.timeout_ms = SNAP_MS;
@@ -501,7 +508,12 @@ impl App {
         let dir = self.session.path(HEADERS_DIR);
         sys::wipe_dir(&dir);
         let snap = self.snap.clone();
-        let Some(mut cmd) = self.holt_cmd(&HoltCmd::LuksHeaders { layout: &layout, dir: &dir, repo: &t.place.url, password_file: &pw, snapshot: snap.as_deref() }) else {
+        let key = self.ssh_key_for(&t.place.url);
+        let c = HoltCmd::LuksHeaders { layout: &layout, dir: &dir, repo: &t.place.url, password_file: &pw, ssh_key: key.as_deref(), snapshot: snap.as_deref() };
+        if let Some(f) = self.holt_lack(&c) {
+            return Err(self.problem(ui, Problem::holt_lacks(s::SCR_DISKS, f)));
+        }
+        let Some(mut cmd) = self.holt_cmd(&c) else {
             return Err(Go::Back);
         };
         cmd.timeout_ms = HEADERS_MS;

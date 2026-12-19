@@ -1255,7 +1255,19 @@ following, and these steps follow it:
   build image's Rust, and run from the same tree. The step passes when every
   test that passes natively also passes cross-built. The guest is therefore
   the build image, not the bare test guest. illumos's needs 8 GiB, because its
-  fork and exec reserve swap for a child's whole address space.
+  fork and exec reserve swap for a child's whole address space. The RAM-disk
+  reservation is 8 GiB since 2026-12-18 (it was 3): holt-cross.sh's target/
+  (4.2 GB for openbsd's tests) stays only until the guest has the
+  executables, but QEMU's -snapshot file there takes every guest write, 7.8
+  GB at its peak in openbsd's native tests. The scope's memory limit counts
+  those tmpfs pages, so at 3 + 6 GiB every E2 job of ref-20261218-bsd5 hit
+  memory.high, and openbsd's guest, throttled and swapped out to zram,
+  stopped answering ssh mid-build. On illumos the native build's target/ is
+  in /var/tmp (the root pool), not /tmp, a tmpfs that draws on the same swap
+  reservation: ref-20261218-oi6's omnios60 guest failed rustc's exec of gcc
+  for the lib test link with ENOMEM. The native build also runs with
+  CARGO_INCREMENTAL=0 (illumos's target/ then 831 MB). Rerun by hand on
+  cinqcent (2026-12-19): step 2 PASS, 1967 tests, 158 failing natively too.
 
 *As built (I11):* openbsd and dragonfly go through the same holt-cross.sh,
 holt-e2.sh and holt_e2.py. Their check builds start beside the VM builds
@@ -1386,7 +1398,7 @@ D10's pinned toolchain closes for the cross-built platforms.)
     run rows that record its sha256 in `meta.holt.sha256`. Before, any PASS at `code:CODE`
     did. A row that records none, and a carried row, still speak for the CODE, as before.
   - **The weekly VM reference.** `testvm/holttest1d/holt-ref.py run PLAT...` runs on the
-    Mac and takes one guest per platform (freebsd14, netbsd11, omnios58, openbsd8,
+    Mac and takes one guest per platform (freebsd14, netbsd11, omnios60, openbsd8,
     dragonfly6). With `--all-guests` it takes every holt guest of the platform: that is
     E2 for a holt-change round.
     - It makes a HoltTest2 run under private roots with `T2_HOLT_BUILD=vm`, which gives

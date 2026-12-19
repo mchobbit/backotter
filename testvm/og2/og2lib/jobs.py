@@ -43,7 +43,14 @@ CLASSES = {
     # og2's own test class: sleeps, optionally writes a finding; never planned by dispatch.
     "noop":       (0.1, 0.1, 1, False, False, "OG2-2"),
 }
-BUILT = ("noop",)          # the classes og2-host runs today (each step adds its own)
+BUILT = ("noop", "replay", "minimize")   # the classes og2-host runs today (each step adds its own)
+BUILT = BUILT + ("san", "mutants")   # OG2-10: og2lib/s6.py (san.py, mutants.py)
+BUILT = BUILT + ("prop",)             # OG2-5: og2lib/props.py (prop.*) and parity.py (bb.*)
+BUILT = BUILT + ("layout",)           # OG2-9: og2lib/layouts.py (S5's tier 1 is a rescuer unit, routed there too)
+BUILT = BUILT + ("fuzz",)             # milestone 0 (OG2-4's og2-fuzz): og2lib/fuzz.py
+BUILT = BUILT + ("faultguest", "rescuer")   # OG2-7: og2lib/faultguest.py, loadkill.py (bb.* waits for OG2-8)
+BUILT = BUILT + ("fault",)            # OG2-8: og2lib/bbfault.py (S4b host faults; faultguest bb.*: bbguest.py)
+BUILT = BUILT + ("guest",)            # OG2-6: og2lib/guestrt.py (S3 [bb], og2-guest-rt.sh)
 GRIND_CLASSES = tuple(c for c in CLASSES if c != "noop")
 MAX_WALL_S = 3600          # §8.4: a job's wall is at most 60 min
 OVERRUN_S = 600            # §11: every job ends itself at its wall + 10 min
@@ -53,8 +60,9 @@ HOLT_TARGETS = ("json", "parttable", "probe", "nvlist", "lvmtext", "lzma", "fatf
                 "geli", "luks", "luksfetch", "jsonin", "secrets", "squashfs", "grubenv", "softraid",
                 "atimes", "text", "layout")                                   # §4.1, 20
 RESCUE_TARGETS = ("plan_stick", "repo_restore", "time", "keys_term", "text_secrets")   # §4.1, 5
-S3_GUESTS = ("freebsd15", "freebsd15-ufs", "netbsd11", "openbsd8", "dragonfly6", "omnios60", "alpinebsd",
-             "linux-bcachefs", "linux-f2fs", "linux-jfs", "linux-nilfs2", "linux-zfs")   # §4.3 (names: OG2-6)
+S3_GUESTS = ("freebsd15", "freebsd15-ufs", "netbsd11", "openbsd8", "dragonfly6-hammer2", "dragonfly6-ufs",
+             "omnios60", "alpinebsd", "linux-bcachefs", "linux-f2fs", "linux-jfs", "linux-nilfs2",
+             "linux-zfs")   # §4.3: og2lib/s3caps.py's UNITS (a unit's guest: its VM)
 FAULT_GUEST = "debian13-stack"      # §4.4, decision 10
 RESCUER_SOURCE = "alpine324"        # §4.4 S4a rescuer cases: Alpine sources (room as tier 1)
 
@@ -68,24 +76,35 @@ def unit(cls, target, guest=None, tags=(), **params):
 def _catalog():
     c = {}
     c["S1"] = [unit("fuzz", f"holt.{t}") for t in HOLT_TARGETS] + [unit("fuzz", f"rescue.{t}") for t in RESCUE_TARGETS]
-    c["S2"] = ([unit("fuzz", f"prop.{p}") for p in ("P1-json", "P2-bytes", "P4-names", "P5-time")]
-               + [unit("prop", f"prop.{p}") for p in ("P3-quoting", "P6-tables", "P7-mkfs")]
+    # S2 (OG2-5): the property fuzz targets (og2-targets' prop_*, holt's fuzz crate), and og2lib/props.py's
+    # host checks (P2's Python oracles, P3 under dash and bash, P5 against glibc, P6 sfdisk/sgdisk, P7 mkfs).
+    c["S2"] = ([unit("fuzz", f"holt.prop_{p}") for p in ("json", "bytes", "names", "time")]
+               + [unit("prop", f"prop.{p}") for p in ("P2-host", "P3-quoting", "P5-glibc", "P6-tables", "P7-mkfs")]
                + [unit("faultguest", "prop.P7-mdlvm", FAULT_GUEST)])
     c["S2bb"] = [unit("prop", f"bb.{p}.{fs}", tags=("bb", "root")) for p in ("P8", "P9")
                  for fs in ("ext4", "xfs", "btrfs")]
-    c["S3bb"] = [unit("guest", f"bb.tree.{g}", g, tags=("bb",)) for g in S3_GUESTS]
+    from .s3caps import UNITS as S3U
+    c["S3bb"] = [unit("guest", f"bb.tree.{g}", S3U[g]["vm"], tags=("bb",)) for g in S3_GUESTS]
     c["S4a"] = ([unit("faultguest", f"dump.{k}", FAULT_GUEST) for k in ("failing-disk", "damaged-stack")]
                 + [unit("rescuer", f"load.{k}", RESCUER_SOURCE) for k in
                    ("power-cut", "archiver-killed", "damaged-repo", "failing-target")])
-    c["S4bbb"] = ([unit("fault", f"bb.{k}", tags=("bb", "root")) for k in ("kill", "enospc", "torn")]
-                  + [unit("faultguest", f"bb.{k}", FAULT_GUEST, tags=("bb",)) for k in
-                     ("eio", "flaky-errors", "flaky-drops", "power-cut")])
-    c["S5"] = ([unit("layout", f"layout.{k}") for k in ("tier0", "plan-only", "outside-rules")]
-               + [unit("rescuer", "layout.tier1", RESCUER_SOURCE)])
-    c["S6"] = ([unit("san", f"san.{k}", tags=("nightly-big",)) for k in ("miri", "tsan")]
+    # S4b (OG2-8, og2lib/bbfault.py, bbguest.py): §8.5's host 4 and fault guest 6 of 10 slot-hours: each
+    # host fault twice a rotation (6 units of 1 slot) beside the four guest units (2 slots each), 6:8.
+    host = lambda k: unit("fault", f"bb.{k}", tags=("bb", "root"))
+    guest = lambda k: unit("faultguest", f"bb.{k}", FAULT_GUEST, tags=("bb",))
+    c["S4bbb"] = [host("kill"), guest("eio"), host("enospc"), guest("flaky-errors"), host("torn"),
+                  guest("flaky-drops"), host("kill"), guest("power-cut"), host("enospc"), host("torn")]
+    # S5 (OG2-9, og2lib/layouts.py): tier 1 twice a rotation (2 slots a job), so §8.5's split, tier 0 and
+    # plan-only 6 of 14 slot-hours, tier 1 8, holds: 3 host units of 1 slot, 2 guest units of 2.
+    c["S5"] = [unit("layout", "layout.tier0"), unit("rescuer", "layout.tier1", RESCUER_SOURCE),
+               unit("layout", "layout.plan-only"), unit("rescuer", "layout.tier1", RESCUER_SOURCE),
+               unit("layout", "layout.outside-rules")]
+    # S6 (OG2-10): the san units run when their files changed (s6.WorkHook); each mutants unit is
+    # one job slot, filled with a slice's next shard by the hook (4 a cycle, §4.6).
+    c["S6"] = ([unit("san", f"san.{k}", tags=("nightly-big",), tool=k) for k in ("miri", "tsan")]
                + [unit("mutants", f"mutants.shard{k}of4") for k in range(1, 5)])
     c["RM"] = [unit("replay", "replay.host"), unit("minimize", "minimize.host")]
-    c["RMvm"] = [unit("rescuer", "replay.vm", RESCUER_SOURCE)]
+    c["RMvm"] = [unit("rescuer", "replay.vm", RESCUER_SOURCE), unit("faultguest", "replay.vm-fg", FAULT_GUEST)]
     return c
 
 

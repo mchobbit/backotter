@@ -17,7 +17,7 @@ current: 0   not runnable: gate:loop:linux@copland (copland is not in --hosts); 
 sweep: SweepTest2 never ran, due now
 plan only: nothing started, nothing written
 SticTest2 plan: round rel4 (~/backotter-work/roundrel4/bin), base BASE, ledger 0 rows (not pulled), facts chopin 05:00Z cinqcent 05:00Z
-due: 86 of 86 checks, est. 595.5 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
+due: 88 of 88 checks, est. 611.5 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
   stic:aeon                any      new       no PASS yet  5.0 gm  tsv
   stic:aerynos             any      new       no PASS yet  2.2 gm  tsv
   stic:alpine324           any      new       no PASS yet  2.6 gm  tsv
@@ -48,6 +48,7 @@ due: 86 of 86 checks, est. 595.5 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
   stic:freebsd15-ufs       any      new       no PASS yet  6.5 gm  tsv
   stic:garuda              any      new       no PASS yet  5.0 gm  README
   stic:gentoo              any      new       no PASS yet  4.5 gm  README
+  stic:gentoo-btrfs        any      new       no PASS yet  6.0 gm  tsv
   stic:gentoo-systemd      any      new       no PASS yet  3.8 gm  README
   stic:ghostbsd26          any      new       no PASS yet  6.5 gm  tsv
   stic:ghostbsd26-zfs      any      new       no PASS yet  12.5 gm  tsv
@@ -90,6 +91,7 @@ due: 86 of 86 checks, est. 595.5 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
   stic:slackware15         any      new       no PASS yet  5.5 gm  README
   stic:slackware15-uefi    any      new       no PASS yet  4.2 gm  README
   stic:solus49             any      new       no PASS yet  6.8 gm  tsv
+  stic:steamos3            any      new       no PASS yet  10.0 gm  tsv
   stic:tinyhat64           any      new       no PASS yet  2.7 gm  tsv
   stic:truenas25           any      new       no PASS yet  20.0 gm  README
   stic:tumbleweed          any      new       no PASS yet  3.1 gm  tsv
@@ -108,7 +110,7 @@ current: 0
 sweep: SweepTest2 never ran, due now
 plan only: nothing started, nothing written
 HoltTest2 plan: bko-holt code 5db6749 (not built), rustic-bko bko-bin, base BASE, ledger 0 rows (not pulled), facts chopin 05:00Z cinqcent 05:00Z
-due: 116 of 116 cells, est. 637.4 gm, ~N wall, 28.9 GB (chopin 0.0, cinqcent 28.9)
+due: 130 of 130 cells, est. 763.1 gm, ~N wall, 59.1 GB (chopin 30.1, cinqcent 28.9)
   holt:aerynos                       any      holt:new  no PASS yet  6.0 gm  tsv
   holt:alpine324                     any      holt:new  no PASS yet  1.9 gm  tsv
   holt:alpine325                     any      holt:new  no PASS yet  1.9 gm  tsv
@@ -129,6 +131,8 @@ due: 116 of 116 cells, est. 637.4 gm, ~N wall, 28.9 GB (chopin 0.0, cinqcent 28.
   holt:debian13-hostile              any      holt:new  no PASS yet  2.7 gm  tsv
   holt:debian13-stack                any      holt:new  no PASS yet  3.4 gm  tsv
   holt:debian13-zfs                  any      holt:new  no PASS yet  2.8 gm  tsv
+  holt:debian14                      any      holt:new  no PASS yet  4.3 gm  tsv
+  holt:deepin25                      any      holt:new  no PASS yet  20.0 gm  tsv
   holt:devuan6                       any      holt:new  no PASS yet  2.6 gm  tsv
   holt:dragonfly6                    any      holt:new  no PASS yet  15.4 gm  tsv
   holt:elementary8                   any      holt:new  no PASS yet  9.0 gm  tsv
@@ -146,9 +150,16 @@ due: 116 of 116 cells, est. 637.4 gm, ~N wall, 28.9 GB (chopin 0.0, cinqcent 28.
   holt:freebsd15-mirror              any      holt:new  no PASS yet  6.0 gm  tsv
   holt:garuda                        any      holt:new  no PASS yet  4.0 gm  tsv
   holt:gentoo                        any      holt:new  no PASS yet  4.0 gm  tsv
+  holt:gentoo-btrfs                  any      holt:new  no PASS yet  5.0 gm  tsv
+  holt:gentoo-luks                   any      holt:new  no PASS yet  4.5 gm  tsv
+  holt:gentoo-sdboot                 any      holt:new  no PASS yet  4.5 gm  tsv
   holt:gentoo-systemd                any      holt:new  no PASS yet  4.0 gm  tsv
+  holt:gentoo-ugrd                   any      holt:new  no PASS yet  5.0 gm  tsv
+  holt:gentoo-uki                    any      holt:new  no PASS yet  4.0 gm  tsv
   holt:ghostbsd26                    any      holt:new  no PASS yet  4.0 gm  tsv
   holt:ghostbsd26-zfs                any      holt:new  no PASS yet  4.4 gm  tsv
+  holt:gnomeos51                     any      holt:new  no PASS yet  9.6 gm  tsv
+  holt:gnomeos51-tpm                 any      holt:new  no PASS yet  11.2 gm  tsv
   holt:guix15                        any      holt:new  no PASS yet  5.1 gm  tsv
   holt:guix15-bios                   any      holt:new  no PASS yet  4.0 gm  tsv
   holt:guix15-luks                   any      holt:new  no PASS yet  9.8 gm  tsv
@@ -158,6 +169,7 @@ due: 116 of 116 cells, est. 637.4 gm, ~N wall, 28.9 GB (chopin 0.0, cinqcent 28.
   holt:hardenedbsd15                 any      holt:new  no PASS yet  5.5 gm  tsv
   holt:hardenedbsd15-zfs             any      holt:new  no PASS yet  6.1 gm  tsv
   holt:kali                          any      holt:new  no PASS yet  3.2 gm  tsv
+  holt:kdelinux                      any      holt:new  no PASS yet  24.3 gm  tsv
   holt:kinoite44                     any      holt:new  no PASS yet  10.8 gm  tsv
   holt:kubuntu2604                   any      holt:new  no PASS yet  6.3 gm  tsv
   holt:leap16                        any      holt:new  no PASS yet  8.9 gm  tsv
@@ -177,6 +189,7 @@ due: 116 of 116 cells, est. 637.4 gm, ~N wall, 28.9 GB (chopin 0.0, cinqcent 28.
   holt:openbsd8                      any      holt:new  no PASS yet  6.3 gm  tsv
   holt:pclinuxos                     any      holt:new  no PASS yet  6.8 gm  tsv
   holt:pclinuxos-bios                any      holt:new  no PASS yet  6.8 gm  tsv
+  holt:pearos2611                    any      holt:new  no PASS yet  9.3 gm  tsv
   holt:pikaos4                       any      holt:new  no PASS yet  6.2 gm  tsv
   holt:pikaos4-luks                  any      holt:new  no PASS yet  6.3 gm  tsv
   holt:pop24                         any      holt:new  no PASS yet  9.2 gm  tsv
@@ -190,9 +203,11 @@ due: 116 of 116 cells, est. 637.4 gm, ~N wall, 28.9 GB (chopin 0.0, cinqcent 28.
   holt:slackware15                   any      holt:new  no PASS yet  6.0 gm  tsv
   holt:slackware15-uefi              any      holt:new  no PASS yet  6.0 gm  tsv
   holt:solus49                       any      holt:new  no PASS yet  6.0 gm  tsv
+  holt:steamos3                      any      holt:new  no PASS yet  11.9 gm  tsv
   holt:tinyhat64                     any      holt:new  no PASS yet  4.0 gm  tsv
   holt:truenas25                     any      holt:new  no PASS yet  15.0 gm  tsv
   holt:tumbleweed                    any      holt:new  no PASS yet  3.2 gm  tsv
+  holt:tuxedo                        any      holt:new  no PASS yet  5.6 gm  tsv
   holt:ubuntu24                      any      holt:new  no PASS yet  3.8 gm  tsv
   holt:ubuntu24-luks                 any      holt:new  no PASS yet  4.4 gm  tsv
   holt:ubuntu24-uefi                 any      holt:new  no PASS yet  5.6 gm  tsv
@@ -202,6 +217,7 @@ due: 116 of 116 cells, est. 637.4 gm, ~N wall, 28.9 GB (chopin 0.0, cinqcent 28.
   holt:ubuntu26-zfs                  any      holt:new  no PASS yet  7.7 gm  tsv
   holt:ubuntu26-zfsmirror            any      holt:new  no PASS yet  5.1 gm  tsv
   holt:uc24                          any      holt:new  no PASS yet  4.0 gm  tsv
+  holt:ultramarine45                 any      holt:new  no PASS yet  6.5 gm  tsv
   holt:vanilla3                      any      holt:new  no PASS yet  27.1 gm  tsv
   holt:void-musl                     any      holt:new  no PASS yet  2.7 gm  tsv
   holt:void-zbm                      any      holt:new  no PASS yet  6.0 gm  tsv
@@ -229,7 +245,7 @@ current: 0
 sweep: SweepTest2 never ran, due now
 plan only: nothing started, nothing written
 GuestTest2 plan: base BASE, ledger 0 rows (not pulled), facts chopin 05:00Z cinqcent 05:00Z
-due: 104 of 104 guests, est. 566.8 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
+due: 115 of 115 guests, est. 666.0 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
   guest:aeon                 any      new       no PASS yet  5.5 gm  tsv
   guest:aerynos              any      new       no PASS yet  1.8 gm  tsv
   guest:alpine324            any      new       no PASS yet  1.8 gm  tsv
@@ -252,6 +268,7 @@ due: 104 of 104 guests, est. 566.8 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0
   guest:debian13             any      new       no PASS yet  1.8 gm  tsv
   guest:debian13-stack       any      new       no PASS yet  1.8 gm  tsv
   guest:debian13-zfs         any      new       no PASS yet  1.8 gm  tsv
+  guest:debian14             any      new       no PASS yet  6.5 gm  tsv
   guest:devuan6              any      new       no PASS yet  1.8 gm  tsv
   guest:dragonfly6           any      new       no PASS yet  6.0 gm  tsv
   guest:elementary8          any      new       no PASS yet  18.3 gm  tsv
@@ -270,7 +287,12 @@ due: 104 of 104 guests, est. 566.8 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0
   guest:freebsd15-ufs        any      new       no PASS yet  1.8 gm  tsv
   guest:garuda               any      new       no PASS yet  3.3 gm  tsv
   guest:gentoo               any      new       no PASS yet  6.5 gm  tsv
+  guest:gentoo-btrfs         any      new       no PASS yet  6.5 gm  tsv
+  guest:gentoo-luks          any      new       no PASS yet  6.5 gm  tsv
+  guest:gentoo-sdboot        any      new       no PASS yet  6.5 gm  tsv
   guest:gentoo-systemd       any      new       no PASS yet  6.5 gm  tsv
+  guest:gentoo-ugrd          any      new       no PASS yet  6.5 gm  tsv
+  guest:gentoo-uki           any      new       no PASS yet  6.5 gm  tsv
   guest:ghostbsd26           any      new       no PASS yet  1.8 gm  tsv
   guest:ghostbsd26-zfs       any      new       no PASS yet  1.8 gm  tsv
   guest:guix15               any      new       no PASS yet  36.0 gm  tsv
@@ -282,6 +304,7 @@ due: 104 of 104 guests, est. 566.8 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0
   guest:hardenedbsd15        any      new       no PASS yet  1.8 gm  tsv
   guest:hardenedbsd15-zfs    any      new       no PASS yet  3.3 gm  tsv
   guest:kali                 any      new       no PASS yet  3.2 gm  tsv
+  guest:kdelinux             any      new       no PASS yet  25.0 gm  tsv
   guest:kinoite44            any      new       no PASS yet  3.3 gm  tsv
   guest:kubuntu2604          any      new       no PASS yet  14.0 gm  tsv
   guest:leap16               any      new       no PASS yet  4.3 gm  tsv
@@ -302,6 +325,7 @@ due: 104 of 104 guests, est. 566.8 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0
   guest:openbsd8-crypt       any      new       no PASS yet  3.3 gm  tsv
   guest:pclinuxos            any      new       no PASS yet  6.8 gm  tsv
   guest:pclinuxos-bios       any      new       no PASS yet  6.8 gm  tsv
+  guest:pearos2611           any      new       no PASS yet  3.3 gm  tsv
   guest:pikaos4              any      new       no PASS yet  14.1 gm  tsv
   guest:pikaos4-luks         any      new       no PASS yet  14.0 gm  tsv
   guest:pop24                any      new       no PASS yet  1.8 gm  tsv
@@ -316,10 +340,12 @@ due: 104 of 104 guests, est. 566.8 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0
   guest:slackware15          any      new       no PASS yet  12.0 gm  tsv
   guest:slackware15-uefi     any      new       no PASS yet  12.0 gm  tsv
   guest:solus49              any      new       no PASS yet  2.0 gm  tsv
+  guest:steamos3             any      new       no PASS yet  4.0 gm  tsv
   guest:tinyhat64            any      new       no PASS yet  2.5 gm  tsv
   guest:truenas25            any      new       no PASS yet  2.5 gm  tsv
   guest:truenas25-mirror     any      new       no PASS yet  2.5 gm  tsv
   guest:tumbleweed           any      new       no PASS yet  1.8 gm  tsv
+  guest:tuxedo               any      new       no PASS yet  14.0 gm  tsv
   guest:ubuntu24             any      new       no PASS yet  1.8 gm  tsv
   guest:ubuntu24-luks        any      new       no PASS yet  3.3 gm  tsv
   guest:ubuntu24-uefi        any      new       no PASS yet  3.3 gm  tsv
@@ -329,13 +355,14 @@ due: 104 of 104 guests, est. 566.8 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0
   guest:ubuntu26-zfs         any      new       no PASS yet  1.8 gm  tsv
   guest:ubuntu26-zfsmirror   any      new       no PASS yet  1.8 gm  tsv
   guest:uc24                 any      new       no PASS yet  4.5 gm  tsv
+  guest:ultramarine45        any      new       no PASS yet  14.0 gm  tsv
   guest:vanilla3             any      new       no PASS yet  3.3 gm  tsv
   guest:void-musl            any      new       no PASS yet  1.8 gm  tsv
   guest:void-zbm             any      new       no PASS yet  1.6 gm  tsv
   guest:void-zbm-enc         any      new       no PASS yet  1.6 gm  tsv
   guest:zorin18              any      new       no PASS yet  1.8 gm  tsv
 current: 0
-note: not in any spec: gnomeos51, kdelinux
+note: not in any spec: gnomeos51, gnomeos51-tpm
 sweep: SweepTest2 never ran, due now
 plan only: nothing started, nothing written
 ImgTest2: nothing due (7 not-runnable); base BASE
@@ -347,4 +374,4 @@ not runnable: img:dragonfly (dragonfly/bko-holt 29a491194633: no PASS at its dig
 not runnable: img:illumos (illumos/bko-holt 9f334a07f8e8: no PASS at its digest; run t2 HoltTest2 omnios60; illumos/restic-bko 0d82a9690d13: no PASS at its digest; run t2 SticTest2 ROUND omnios60; illumos/rustic-bko 5a87834d6355: no PASS at its digest; run t2 SticTest2 ROUND omnios60)
 not runnable: img:haiku (haiku/bko-holt bb9e1e37dcbe: no PASS at its digest; run t2 HoltTest2 haiku6; haiku/rustic-bko f0ca9138481d: no PASS at its digest; run t2 SticTest2 ROUND haiku6)
 sweep: SweepTest2 never ran, due now
-combined: 319 due, 1799.7 gm, 19293 s wall, 30.6 GB, ['gate:selftest'] left over
+combined: 346 due, 2040.7 gm, 21687 s wall, 60.8 GB, ['gate:selftest'] left over

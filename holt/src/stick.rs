@@ -83,11 +83,16 @@ stick.
                   Linux sticks: make the stick's boot menu boot entry ID by
                   itself once it has shown for --boot-timeout seconds, for a
                   computer reached only over the network.  ID is one of
-                  advanced>bko-rescue, advanced>bko-rescue-nomodeset,
-                  advanced>more>bko-rescue-serial,
-                  advanced>more>bko-rescue-toram and
-                  advanced>more>bko-rescue-toram-serial: the BackOtter menu,
-                  which writes nothing without a person.  Written as
+                  other>bko-rescue, other>bko-rescue-nomodeset,
+                  other>bko-rescue-serial, other>bko-rescue-toram and
+                  other>bko-rescue-toram-serial: the BackOtter menu, which
+                  writes nothing without a person.  Their paths in the older
+                  menus are taken too: other>advanced>bko-rescue and so on,
+                  and from before Other Options advanced>bko-rescue,
+                  advanced>bko-rescue-nomodeset and
+                  advanced>more>bko-rescue-serial, -toram and -toram-serial,
+                  which boot on a stick of any menu; a stick whose menu is
+                  older than a path refuses it.  Written as
                   backotter/boot.env on the config partition of the stick
                   this system was started from (mounted for the write).
                   `none` removes the file: the menu waits for a key again.
@@ -105,7 +110,8 @@ Exit status: 0 when the config partition was read (with --copy: and OUT
 written; with --boot-default: and boot.env written or removed), 1 when it
 is missing, damaged or unreadable, or with --copy when the machine's layout
 can't be had (the document says why), or with --boot-default when boot.env
-couldn't be written or removed, 2 for bad arguments, an OUT that isn't a new
+couldn't be written or removed, or the stick's image is too old to read it
+(nothing written), 2 for bad arguments, an OUT that isn't a new
 file in a private directory, or --boot-default not as root or under
 BKO_HOLT_NO_COMMIT.
 ";
@@ -3289,7 +3295,7 @@ pub mod sample {
     /// 32768 sectors (16 MiB) with serial 3F2A-9C71.
     pub fn marker(n: u32) -> String {
         format!(
-            "{{\n  \"format\": \"backotter-image\",\n  \"schema\": 1,\n  \"image_id\": \"{IMAGE_ID}\",\n  \"built\": \"2026-11-20T10:00:00Z\",\n  \"platform\": \"linux\",\n  \"system_schemas\": [1],\n  \"dump_schemas\": [1],\n  \"holt_features\": [\"no_commit_env\", \"stop\", \"progress\", \"candidates\", \"sizes\", \"stick\", \"recovery_words\", \"stick_copy\", \"luks_headers\", \"snapshot_layout\", \"open_stage\", \"fit_per_disk\", \"fit_fill_lv\", \"layouts_since\", \"stick_boot_default\"],\n  \"config_partition\": {{\"number\": {n}, \"sectors\": 32768, \"label\": \"BACKOTTER\", \"fat_serial\": \"3F2A-9C71\"}}\n}}\n"
+            "{{\n  \"format\": \"backotter-image\",\n  \"schema\": 1,\n  \"image_id\": \"{IMAGE_ID}\",\n  \"built\": \"2026-11-20T10:00:00Z\",\n  \"platform\": \"linux\",\n  \"system_schemas\": [1],\n  \"dump_schemas\": [1],\n  \"holt_features\": [\"no_commit_env\", \"stop\", \"progress\", \"candidates\", \"sizes\", \"stick\", \"recovery_words\", \"stick_copy\", \"luks_headers\", \"snapshot_layout\", \"open_stage\", \"fit_per_disk\", \"fit_fill_lv\", \"layouts_since\", \"stick_boot_default\", \"only_disk\", \"wipe_secret\", \"ssh_key\"],\n  \"config_partition\": {{\"number\": {n}, \"sectors\": 32768, \"label\": \"BACKOTTER\", \"fat_serial\": \"3F2A-9C71\"}}\n}}\n"
         )
     }
 
@@ -4924,7 +4930,7 @@ mod tests {
         );
         // An image from 134286f up to open question 32 (round-20261206,
         // the mybig512 rescue disk): snapshot_layout, but not layouts_since.
-        let mid = parse_marker(&marker(3).replace(", \"layouts_since\", \"stick_boot_default\"]", "]")).unwrap();
+        let mid = parse_marker(&marker(3).replace(", \"layouts_since\", \"stick_boot_default\", \"only_disk\", \"wipe_secret\", \"ssh_key\"]", "]")).unwrap();
         assert!(mid.holt_features.as_ref().is_some_and(|f| f.iter().any(|x| x == STICK_FEATURE) && !f.iter().any(|x| x == SINCE_FEATURE)));
         assert_eq!(
             schema_warnings(&mid, &sys).iter().map(|w| w.code).collect::<Vec<_>>(),

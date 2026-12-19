@@ -1,0 +1,1723 @@
+{
+  "format": "bko-holt-plan",
+  "schema": 1,
+  "version": "VERSION",
+  "generated": "GENERATED",
+  "dry_run": false,
+  "ok": false,
+  "exit": 4,
+  "plan_sha256": "PLAN_SHA256",
+  "layout": {
+    "path": "layout.json",
+    "sha256": "6a00dcc85f272b84f0ed87071fa8224cb38dc22f7c0229b313b133ee035811c1"
+  },
+  "args": ["load", "layout.json", "--map", "nvme0n1=sdq", "--repo", "/srv/bko-repo", "--json"],
+  "source": {
+    "hostname": "host1",
+    "os": {
+      "id": "steamos",
+      "version_id": "3.9.5",
+      "name": "SteamOS"
+    },
+    "family": "linux",
+    "arch": "x86_64",
+    "boot_mode": "uefi",
+    "loader": "grub",
+    "generated": "2026-12-14T19:40:59Z",
+    "dmi_uuid": null,
+    "reformat_possible": false
+  },
+  "here": {
+    "dmi_uuid": null,
+    "boot_mode": "bios",
+    "efivars": false,
+    "arch": "x86_64",
+    "privileged": true,
+    "same_machine": false
+  },
+  "disks": [
+    {
+      "source": {
+        "name": "nvme0n1",
+        "size_bytes": 68719476736,
+        "model": "QEMU NVMe Ctrl",
+        "serial": "serial1",
+        "wwid": "serial-2",
+        "sector": 512,
+        "table": "gpt",
+        "mounts": ["/efi", "/esp", "/home"],
+        "largest": {
+          "partition": "nvme0n1p8",
+          "size_bytes": 57041465344,
+          "holds": "ext4",
+          "mount": "/nix",
+          "used_bytes": 1156288512
+        }
+      },
+      "target": {
+        "node": "sdq",
+        "path": "/dev/sdq",
+        "by_id": null,
+        "size_bytes": 68719476736,
+        "model": null,
+        "serial": null,
+        "wwid": null,
+        "sector": 512,
+        "transport": null,
+        "removable": false,
+        "matched_by": "map",
+        "same_identity": false,
+        "blank": true,
+        "contents": [],
+        "ours": false,
+        "recorded": false,
+        "erase": false,
+        "will_erase": true,
+        "writes": ["partition", "format"],
+        "size": null
+      }
+    }
+  ],
+  "candidates": [
+    {
+      "node": "sdq",
+      "path": "/dev/sdq",
+      "by_id": null,
+      "size_bytes": 68719476736,
+      "model": null,
+      "serial": null,
+      "wwid": null,
+      "sector": 512,
+      "transport": null,
+      "removable": false,
+      "serial_shared": false,
+      "target_of": "nvme0n1",
+      "ours": false,
+      "blank": true,
+      "contents": [],
+      "refused": null,
+      "erase_needed": false,
+      "sizes": [
+        {
+          "source": "nvme0n1",
+          "verdict": "same",
+          "fit_pct": null,
+          "fill": false,
+          "change_pct": null,
+          "partition": "nvme0n1p8",
+          "mount": "/nix",
+          "old_bytes": 57041465344,
+          "new_bytes": null,
+          "used_bytes": 1156288512,
+          "margin_bytes": null,
+          "needed_bytes": null,
+          "most_bytes": null,
+          "data_fits": null,
+          "reason": null,
+          "grow": null,
+          "why": null
+        }
+      ]
+    }
+  ],
+  "erase": [],
+  "keys": [],
+  "tokens": [],
+  "reformat": [],
+  "fit": [],
+  "problems": [
+    {
+      "code": "password_needed",
+      "text": "--repo: give the repository's password with --password-file FILE (under --json nothing asks for it)"
+    }
+  ],
+  "notes": [
+    {
+      "code": "other",
+      "text": "SteamOS: the ESP (steamcl, the boot records), both efi partitions (GRUB, the partsets) and both rootfs are restored as they were; no mkinitcpio, no grub-install, no update-grub, no steamcl-install, no chroot: every PARTUUID and fsid they name is kept"
+    }
+  ],
+  "stages": [
+    {
+      "name": "partition",
+      "commands": [
+        {
+          "kind": "run",
+          "argv": ["wipefs", "--all", "/dev/sdq"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "nvme0n1 -> /dev/sdq: clear the old table and signatures",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=1M", "count=4", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "/dev/sdq: its first 4 MiB zeroed, and its last 1 MiB (a GPT's backup, md 0.90/1.0 superblocks, ZFS's end labels)",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "sh",
+            "-c",
+            "n=$(blockdev --getsz /dev/sdq) && dd if=/dev/zero of=/dev/sdq bs=512 seek=$((n - 2048)) count=2048 conv=fsync"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "note",
+          "argv": [],
+          "env": [],
+          "why": "the new partitions' old content zeroed through /dev/sdq, before its table names them (blocks of 512 bytes, at their start= sectors)",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=512", "seek=2048", "count=8192", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "nvme0n1p1: its first 4 MiB and its last 1 MiB",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=512", "seek=524288", "count=2048", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=512", "seek=526336", "count=8192", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "nvme0n1p2: its first 4 MiB and its last 1 MiB",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=512", "seek=655360", "count=2048", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=512", "seek=657408", "count=8192", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "nvme0n1p3: its first 4 MiB and its last 1 MiB",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=512", "seek=786432", "count=2048", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=512", "seek=788480", "count=8192", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "nvme0n1p4: its first 4 MiB and its last 1 MiB",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=512", "seek=11272192", "count=2048", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=512", "seek=11274240", "count=8192", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "nvme0n1p5: its first 4 MiB and its last 1 MiB",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=512", "seek=21757952", "count=2048", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=512", "seek=21760000", "count=8192", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "nvme0n1p6: its first 4 MiB and its last 1 MiB",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=512", "seek=22282240", "count=2048", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=512", "seek=22284288", "count=8192", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "nvme0n1p7: its first 4 MiB and its last 1 MiB",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=512", "seek=22806528", "count=2048", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=512", "seek=22808576", "count=8192", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "nvme0n1p8: its first 4 MiB and its last 1 MiB",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=512", "seek=134215640", "count=2048", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["udevadm", "settle"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "udev done with /dev/sdq before sfdisk takes it",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["sfdisk", "--wipe", "always", "--wipe-partitions", "always", "/dev/sdq"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": "label: gpt\nlabel-id: bc000000-0000-4000-8000-000000000001\nunit: sectors\nsector-size: 512\ntable-length: 128\nfirst-lba: 2048\nlast-lba: 134217694\n\n/dev/sdq1 : start=2048, size=524288, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, uuid=BC000000-0000-4000-8000-000000000002, name=\"esp\"\n/dev/sdq2 : start=526336, size=131072, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, uuid=BC000000-0000-4000-8000-000000000003, name=\"efi-A\"\n/dev/sdq3 : start=657408, size=131072, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, uuid=BC000000-0000-4000-8000-000000000004, name=\"efi-B\"\n/dev/sdq4 : start=788480, size=10485760, type=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709, uuid=BC000000-0000-4000-8000-000000000005, name=\"rootfs-A\"\n/dev/sdq5 : start=11274240, size=10485760, type=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709, uuid=BC000000-0000-4000-8000-000000000008, name=\"rootfs-B\"\n/dev/sdq6 : start=21760000, size=524288, type=4D21B016-B534-45C2-A9FB-5C16E091FD2D, uuid=BC000000-0000-4000-8000-00000000000B, name=\"var-A\"\n/dev/sdq7 : start=22284288, size=524288, type=4D21B016-B534-45C2-A9FB-5C16E091FD2D, uuid=BC000000-0000-4000-8000-00000000000E, name=\"var-B\"\n/dev/sdq8 : start=22808576, size=111409112, type=933AC7E1-2EB4-4F13-B844-0E14E2AEF915, uuid=BC000000-0000-4000-8000-000000000011, name=\"home\"\n",
+          "stdin_bytes": 1264,
+          "stdin_sha256": "75f6f97f0e784f273e1b3128ef06a67be8328796c2bc20f9235da79c27f17445",
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["udevadm", "settle"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        }
+      ]
+    },
+    {
+      "name": "assemble",
+      "commands": []
+    },
+    {
+      "name": "format",
+      "commands": [
+        {
+          "kind": "run",
+          "argv": [
+            "mkfs.fat",
+            "-F",
+            "16",
+            "-i",
+            "BC000001",
+            "-n",
+            "esp",
+            "-S",
+            "512",
+            "-s",
+            "8",
+            "-f",
+            "2",
+            "-R",
+            "8",
+            "-r",
+            "512",
+            "-h",
+            "2048",
+            "-g",
+            "16/32",
+            "-M",
+            "0xf8",
+            "/dev/sdq1"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "nvme0n1p1: vfat \"esp\"",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "check",
+          "argv": [],
+          "env": [],
+          "why": null,
+          "path": null,
+          "dev": "/dev/sdq1",
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "mkfs.fat",
+            "-F",
+            "16",
+            "-i",
+            "BC000002",
+            "-n",
+            "efi",
+            "-S",
+            "512",
+            "-s",
+            "4",
+            "-f",
+            "2",
+            "-R",
+            "4",
+            "-r",
+            "512",
+            "-h",
+            "526336",
+            "-g",
+            "8/32",
+            "-M",
+            "0xf8",
+            "/dev/sdq2"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "nvme0n1p2: vfat \"efi\"",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "check",
+          "argv": [],
+          "env": [],
+          "why": null,
+          "path": null,
+          "dev": "/dev/sdq2",
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "mkfs.fat",
+            "-F",
+            "16",
+            "-i",
+            "BC000003",
+            "-n",
+            "efi",
+            "-S",
+            "512",
+            "-s",
+            "4",
+            "-f",
+            "2",
+            "-R",
+            "4",
+            "-r",
+            "512",
+            "-h",
+            "657408",
+            "-g",
+            "8/32",
+            "-M",
+            "0xf8",
+            "/dev/sdq3"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "nvme0n1p3: vfat \"efi\"",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "check",
+          "argv": [],
+          "env": [],
+          "why": null,
+          "path": null,
+          "dev": "/dev/sdq3",
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "mkfs.btrfs",
+            "-f",
+            "-O",
+            "extref,skinny-metadata,no-holes,^raid56,^raid1c34,^zoned,^squota,free-space-tree,^block-group-tree",
+            "-U",
+            "bc000000-0000-4000-8000-000000000006",
+            "-L",
+            "rootfs",
+            "--csum",
+            "crc32c",
+            "-n",
+            "16384",
+            "-s",
+            "4096",
+            "-d",
+            "single",
+            "-m",
+            "dup",
+            "--device-uuid",
+            "bc000000-0000-4000-8000-000000000007",
+            "/dev/sdq4"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "nvme0n1p4: btrfs \"rootfs\"",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "check",
+          "argv": [],
+          "env": [],
+          "why": null,
+          "path": null,
+          "dev": "/dev/sdq4",
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "mkfs.btrfs",
+            "-f",
+            "-O",
+            "extref,skinny-metadata,no-holes,^raid56,^raid1c34,^zoned,^squota,free-space-tree,block-group-tree",
+            "-U",
+            "bc000000-0000-4000-8000-000000000009",
+            "-L",
+            "rootfs",
+            "--csum",
+            "crc32c",
+            "-n",
+            "16384",
+            "-s",
+            "4096",
+            "-d",
+            "single",
+            "-m",
+            "dup",
+            "--device-uuid",
+            "bc000000-0000-4000-8000-00000000000a",
+            "/dev/sdq5"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "nvme0n1p5: btrfs \"rootfs\"",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "check",
+          "argv": [],
+          "env": [],
+          "why": null,
+          "path": null,
+          "dev": "/dev/sdq5",
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "mke2fs",
+            "-F",
+            "-q",
+            "-t",
+            "ext4",
+            "-O",
+            "none,has_journal,ext_attr,resize_inode,dir_index,orphan_file,filetype,extent,64bit,flex_bg,metadata_csum_seed,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum",
+            "-U",
+            "bc000000-0000-4000-8000-00000000000c",
+            "-L",
+            "var",
+            "-b",
+            "1024",
+            "-I",
+            "256",
+            "-N",
+            "65536",
+            "-g",
+            "8192",
+            "-G",
+            "16",
+            "-E",
+            "hash_seed=bc000000-0000-4000-8000-00000000000d,desc_size=64,resize=33816576",
+            "/dev/sdq6",
+            "262144k"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "nvme0n1p6: ext4 \"var\"",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["tune2fs", "-r", "13107", "/dev/sdq6"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "check",
+          "argv": [],
+          "env": [],
+          "why": null,
+          "path": null,
+          "dev": "/dev/sdq6",
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "mke2fs",
+            "-F",
+            "-q",
+            "-t",
+            "ext4",
+            "-O",
+            "none,has_journal,ext_attr,resize_inode,dir_index,orphan_file,filetype,extent,64bit,flex_bg,metadata_csum_seed,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum",
+            "-U",
+            "bc000000-0000-4000-8000-00000000000f",
+            "-L",
+            "var",
+            "-b",
+            "1024",
+            "-I",
+            "256",
+            "-N",
+            "65536",
+            "-g",
+            "8192",
+            "-G",
+            "16",
+            "-E",
+            "hash_seed=bc000000-0000-4000-8000-000000000010,desc_size=64,resize=33816576",
+            "/dev/sdq7",
+            "262144k"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "nvme0n1p7: ext4 \"var\"",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["tune2fs", "-r", "13107", "/dev/sdq7"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "check",
+          "argv": [],
+          "env": [],
+          "why": null,
+          "path": null,
+          "dev": "/dev/sdq7",
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "mke2fs",
+            "-F",
+            "-q",
+            "-t",
+            "ext4",
+            "-O",
+            "none,has_journal,ext_attr,resize_inode,dir_index,orphan_file,filetype,extent,64bit,flex_bg,metadata_csum_seed,casefold,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum",
+            "-U",
+            "bc000000-0000-4000-8000-000000000012",
+            "-L",
+            "home",
+            "-b",
+            "4096",
+            "-I",
+            "256",
+            "-N",
+            "680000",
+            "-g",
+            "32768",
+            "-G",
+            "16",
+            "-E",
+            "hash_seed=bc000000-0000-4000-8000-000000000013,desc_size=64,resize=27262976",
+            "/dev/sdq8",
+            "55704556k"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "nvme0n1p8: ext4 \"home\"",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["tune2fs", "-r", "0", "/dev/sdq8"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "check",
+          "argv": [],
+          "env": [],
+          "why": null,
+          "path": null,
+          "dev": "/dev/sdq8",
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        }
+      ]
+    },
+    {
+      "name": "mount",
+      "commands": [
+        {
+          "kind": "run",
+          "argv": ["mkdir", "-p", "/mnt/bko-target"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mount", "-t", "btrfs", "-o", "compress-force=zstd", "/dev/sdq5", "/mnt/bko-target"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "SteamOS: rootfs-B, the slot the dump ran from, its rootfs; compress-force=zstd: Valve's image is zstd-compressed, and uncompressed its files don't fit",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mkdir", "-p", "/mnt/bko-target/efi"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mount", "-t", "vfat", "-o", "tz=UTC", "/dev/sdq3", "/mnt/bko-target/efi"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "SteamOS: efi-B, the slot the dump ran from; tz=UTC: the source's vfat kept /efi's FAT local-time stamps as UTC (sys_tz tz_minuteswest 0), whatever the rescue's kernel time zone; the restore and the boot stage write through this mount",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mkdir", "-p", "/mnt/bko-target/esp"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mount", "-t", "vfat", "-o", "tz=UTC", "/dev/sdq1", "/mnt/bko-target/esp"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "SteamOS: esp, the ESP (steamcl, the boot records); tz=UTC: the source's vfat kept /esp's FAT local-time stamps as UTC (sys_tz tz_minuteswest 0), whatever the rescue's kernel time zone; the restore and the boot stage write through this mount",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mkdir", "-p", "/mnt/bko-target/home"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mount", "-t", "ext4", "-o", "defaults", "/dev/sdq8", "/mnt/bko-target/home"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "SteamOS: home, home",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mkdir", "-p", "/mnt/bko-target/var"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mount", "-t", "ext4", "-o", "defaults", "/dev/sdq7", "/mnt/bko-target/var"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "SteamOS: var-B, the slot the dump ran from",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mkdir", "-p", "/mnt/bko-target/var/mnt"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mount", "-t", "btrfs", "-o", "compress-force=zstd", "/dev/sdq4", "/mnt/bko-target/var/mnt"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "SteamOS: rootfs-A, the other slot's rootfs; compress-force=zstd: Valve's image is zstd-compressed, and uncompressed its files don't fit",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mkdir", "-p", "/mnt/bko-target/var/mnt/efi"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mount", "-t", "vfat", "-o", "tz=UTC", "/dev/sdq2", "/mnt/bko-target/var/mnt/efi"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "SteamOS: efi-A, the other slot's; tz=UTC: the source's vfat kept /var/mnt/efi's FAT local-time stamps as UTC (sys_tz tz_minuteswest 0), whatever the rescue's kernel time zone; the restore and the boot stage write through this mount",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mkdir", "-p", "/mnt/bko-target/var/mnt/var"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mount", "-t", "ext4", "-o", "defaults", "/dev/sdq6", "/mnt/bko-target/var/mnt/var"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "SteamOS: var-A, the other slot's",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        }
+      ]
+    },
+    {
+      "name": "restore",
+      "commands": [
+        {
+          "kind": "run",
+          "argv": ["mkdir", "-p", "-m", "700", "/run/bko-holt"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "write",
+          "argv": [],
+          "env": [],
+          "why": "an empty profile for the archiver: rustic-bko reads this one alone, not the machine's (/etc/rustic, root's own), whose hooks and restore options would apply",
+          "path": "/run/bko-holt/archiver-profile.toml",
+          "dev": null,
+          "stdin": "",
+          "stdin_bytes": 0,
+          "stdin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "rustic-bko",
+            "-P",
+            "/run/bko-holt/archiver-profile.toml",
+            "--repository",
+            "/srv/bko-repo",
+            "--json-progress",
+            "--progress-interval",
+            "1s",
+            "restore",
+            "--numeric-id",
+            "--target-metadata",
+            "--glob",
+            "!/.bko-holt/luks-headers/**",
+            "--glob",
+            "!/.bko-holt/luks-headers",
+            "--glob",
+            "!/.bko-holt/system.json",
+            "--glob",
+            "!/.bko-holt/source-open.json",
+            "--glob",
+            "!/.bko-holt/**",
+            "--glob",
+            "!/.bko-holt",
+            "latest",
+            "/mnt/bko-target"
+          ],
+          "env": [
+            ["LC_ALL", "C"],
+            ["RUSTIC_STRICT_EXIT", "true"]
+          ],
+          "why": "snapshot latest of /srv/bko-repo, with BackOtter's restore flags",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": true
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "bash",
+            "-c",
+            "set -o pipefail; tdev=$(find /mnt/bko-target -maxdepth 0 -printf %D 2>/dev/null); mkdir -p -m 700 /run/bko-holt && rm -f /run/bko-holt/atimes.before /run/bko-holt/atimes.after /run/bko-holt/atimes.before.gz /run/bko-holt/atimes.before.gz.part /run/bko-holt/atimes.before.dev.gz /run/bko-holt/atimes.before.dev.gz.part /run/bko-holt/atimes.before.run.gz /run/bko-holt/atimes.before.run.gz.part && { { find /mnt/bko-target \\( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \\) -prune -o -printf '%A@\\t%p\\0'; true; } | LC_ALL=C sort -z | gzip -1 > /run/bko-holt/atimes.before.gz.part && { ! { [ -n \"$tdev\" ] && [ \"$(find /mnt/bko-target/dev -maxdepth 0 -printf %D 2>/dev/null)\" = \"$tdev\" ]; } || { { find /mnt/bko-target/dev -xdev -printf '%D\\t%A@\\t%p\\0'; true; } | ( LC_ALL=C; while IFS= read -r -d '' r; do if [ \"${r%%$'\\t'*}\" = \"$tdev\" ]; then printf '%s\\0' \"${r#*$'\\t'}\"; fi; done ) | LC_ALL=C sort -z | gzip -1 > /run/bko-holt/atimes.before.dev.gz.part && mv -f /run/bko-holt/atimes.before.dev.gz.part /run/bko-holt/atimes.before.dev.gz || { rm -f /run/bko-holt/atimes.before.dev.gz.part; false; }; }; } && { ! { [ -n \"$tdev\" ] && [ \"$(find /mnt/bko-target/run -maxdepth 0 -printf %D 2>/dev/null)\" = \"$tdev\" ]; } || { { find /mnt/bko-target/run -xdev -printf '%D\\t%A@\\t%p\\0'; true; } | ( LC_ALL=C; while IFS= read -r -d '' r; do if [ \"${r%%$'\\t'*}\" = \"$tdev\" ]; then printf '%s\\0' \"${r#*$'\\t'}\"; fi; done ) | LC_ALL=C sort -z | gzip -1 > /run/bko-holt/atimes.before.run.gz.part && mv -f /run/bko-holt/atimes.before.run.gz.part /run/bko-holt/atimes.before.run.gz || { rm -f /run/bko-holt/atimes.before.run.gz.part; false; }; }; } && mv -f /run/bko-holt/atimes.before.gz.part /run/bko-holt/atimes.before.gz || { rm -f /run/bko-holt/atimes.before.gz.part; false; }; }"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "the atimes the restore set, for boot to put back after its reads",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        }
+      ]
+    },
+    {
+      "name": "boot",
+      "commands": [
+        {
+          "kind": "note",
+          "argv": [],
+          "env": [],
+          "why": "refuses to start unless /mnt/bko-target/etc/steamos-atomupd/manifest.json is there: the restored rootfs",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["rm", "-rf", "/run/bko-holt/keys"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "the key steps are done: bko-holt's own keys go before anything runs from the restored system, each file zeroed first, by bko-holt itself (under --json, bko-rescue wipes its own on keys_done)",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "bash",
+            "-c",
+            "set -o pipefail; tdev=$(find /mnt/bko-target -maxdepth 0 -printf %D 2>/dev/null); [ -s /run/bko-holt/atimes.before.gz ] || { mkdir -p -m 700 /run/bko-holt && rm -f /run/bko-holt/atimes.before /run/bko-holt/atimes.after /run/bko-holt/atimes.before.gz /run/bko-holt/atimes.before.gz.part /run/bko-holt/atimes.before.dev.gz /run/bko-holt/atimes.before.dev.gz.part /run/bko-holt/atimes.before.run.gz /run/bko-holt/atimes.before.run.gz.part && { { find /mnt/bko-target \\( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \\) -prune -o -printf '%A@\\t%p\\0'; true; } | LC_ALL=C sort -z | gzip -1 > /run/bko-holt/atimes.before.gz.part && { ! { [ -n \"$tdev\" ] && [ \"$(find /mnt/bko-target/dev -maxdepth 0 -printf %D 2>/dev/null)\" = \"$tdev\" ]; } || { { find /mnt/bko-target/dev -xdev -printf '%D\\t%A@\\t%p\\0'; true; } | ( LC_ALL=C; while IFS= read -r -d '' r; do if [ \"${r%%$'\\t'*}\" = \"$tdev\" ]; then printf '%s\\0' \"${r#*$'\\t'}\"; fi; done ) | LC_ALL=C sort -z | gzip -1 > /run/bko-holt/atimes.before.dev.gz.part && mv -f /run/bko-holt/atimes.before.dev.gz.part /run/bko-holt/atimes.before.dev.gz || { rm -f /run/bko-holt/atimes.before.dev.gz.part; false; }; }; } && { ! { [ -n \"$tdev\" ] && [ \"$(find /mnt/bko-target/run -maxdepth 0 -printf %D 2>/dev/null)\" = \"$tdev\" ]; } || { { find /mnt/bko-target/run -xdev -printf '%D\\t%A@\\t%p\\0'; true; } | ( LC_ALL=C; while IFS= read -r -d '' r; do if [ \"${r%%$'\\t'*}\" = \"$tdev\" ]; then printf '%s\\0' \"${r#*$'\\t'}\"; fi; done ) | LC_ALL=C sort -z | gzip -1 > /run/bko-holt/atimes.before.run.gz.part && mv -f /run/bko-holt/atimes.before.run.gz.part /run/bko-holt/atimes.before.run.gz || { rm -f /run/bko-holt/atimes.before.run.gz.part; false; }; }; } && mv -f /run/bko-holt/atimes.before.gz.part /run/bko-holt/atimes.before.gz || { rm -f /run/bko-holt/atimes.before.gz.part; false; }; }; }"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "the restored atimes (the restore stage lists them), to put back after this stage's reads",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "note",
+          "argv": [],
+          "env": [],
+          "why": "SteamOS: the ESP (steamcl, the boot records), both efi partitions (GRUB, the partsets) and both rootfs are restored as they were; no mkinitcpio, no grub-install, no update-grub, no steamcl-install, no chroot: every PARTUUID and fsid they name is kept",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "sh",
+            "-c",
+            "t=$(readlink -f /mnt/bko-target) || exit 1; self=B; sel=B\npu() { case $1 in esp) echo bc000000-0000-4000-8000-000000000002 ;; efi-A) echo bc000000-0000-4000-8000-000000000003 ;; efi-B) echo bc000000-0000-4000-8000-000000000004 ;; rootfs-A) echo bc000000-0000-4000-8000-000000000005 ;; rootfs-B) echo bc000000-0000-4000-8000-000000000008 ;; var-A) echo bc000000-0000-4000-8000-00000000000b ;; var-B) echo bc000000-0000-4000-8000-00000000000e ;; home) echo bc000000-0000-4000-8000-000000000011 ;; esac; }\nfsid() { case $1 in A) echo bc000000-0000-4000-8000-000000000006 ;; B) echo bc000000-0000-4000-8000-000000000009 ;; esac; }\nextra() { case $1 in esac; return 1; }\nnogrub() { case $1 in esac; return 1; }\nbadgrub() { case $1 in esac; return 1; }\nnocfg() { case $1 in esac; return 1; }\nownldr() { case $1 in esac; return 1; }\ndevs() {\ngpt esp /dev/sdq 1\ngpt efi-A /dev/sdq 2\ngpt efi-B /dev/sdq 3\ngpt rootfs-A /dev/sdq 4\nrfs A /dev/sdq4\ngpt rootfs-B /dev/sdq 5\nrfs B /dev/sdq5\ngpt var-A /dev/sdq 6\ngpt var-B /dev/sdq 7\ngpt home /dev/sdq 8\n:\n}\nerrs=; nbad=0\nerr() { errs=\"${errs}steamos: $*\n\"; nbad=$((nbad + 1)); }\n# A program steamcl starts (its valid_efi_binary): 512 bytes, MZ, a PE header\n# before 0x180, x86-64.\nprog() {\n  [ -f \"$1\" ] || return 1\n  dd if=\"$1\" bs=512 count=1 2>/dev/null | od -An -v -tu1 | awk '\n    { for (i = 1; i <= NF; i++) b[n++] = $i }\n    END { if (n < 512 || b[0] != 77 || b[1] != 90) exit 1\n      p = b[60] + 256 * b[61] + 65536 * b[62] + 16777216 * b[63]\n      if (p >= 384) exit 1\n      exit !(b[p] == 80 && b[p+1] == 69 && b[p+2] == 0 && b[p+3] == 0 && b[p+4] == 100 && b[p+5] == 134) }'\n}\n# The loader slot $1's boot record names, whose efi partition is at $2: into\n# `lv` the value, `lp` the file (a relative path is from \\SteamOS); fails\n# unless it is a program there.\nldr() {\n  lv=; lp=\n  [ -f \"$t/esp/SteamOS/conf/$1.conf\" ] || return 1\n  lv=$(awk '\n    /^[ \\t]*#/ { next }\n    { p = match($0, /[:=]/); if (!p) next\n      key = substr($0, 1, p - 1); v = substr($0, p + 1)\n      gsub(/^[ \\t]+|[ \\t\\r]+$/, \"\", key); gsub(/^[ \\t]+|[ \\t\\r]+$/, \"\", v)\n      if (key == \"loader\") l = v }\n    END { print l }' \"$t/esp/SteamOS/conf/$1.conf\")\n  [ -n \"$lv\" ] || return 1\n  lp=$(printf '%s' \"$lv\" | tr '\\\\' /)\n  case $lp in /*) ;; *) lp=/SteamOS/$lp ;; esac\n  case $lp/ in */../*) return 1 ;; esac\n  lp=$2$lp\n  prog \"$lp\"\n}\nlc() { printf '%s' \"$1\" | tr 'A-Z' 'a-z' | tr -d ' \\t\\r'; }\nfor f in steamos/steamcl.efi boot/bootx64.efi; do\n  [ -f \"$t/esp/efi/$f\" ] || err \"efi/$f isn't on the restored ESP\"\ndone\n# The target's own GPT, and each rootfs's own superblock.\ngpt() {\n  u=$(sfdisk --part-uuid \"$2\" \"$3\" 2>/dev/null) || u=\n  u=$(lc \"$u\")\n  [ \"$u\" = \"$(pu \"$1\")\" ] || err \"$1 ($2, partition $3) has PARTUUID ${u:-(unreadable)}, not $(pu \"$1\"), which the partsets name\"\n}\nrfs() {\n  u=$(btrfs inspect-internal dump-super \"$2\" 2>/dev/null | awk '$1 == \"fsid\" { print $2; exit }')\n  u=$(lc \"$u\")\n  [ \"$u\" = \"$(fsid \"$1\")\" ] || err \"rootfs-$1 ($2) has fsid ${u:-(unreadable)}, not $(fsid \"$1\")\"\n}\ndevs\n[ \"$(fsid A)\" != \"$(fsid B)\" ] || err \"rootfs-A and rootfs-B have one fsid ($(fsid A)): GRUB finds either\"\n# Each efi partition's partsets: every line the GPT's, every name there.\npsf() {\n  f=$1/$3\n  if [ ! -f \"$f\" ]; then\n    [ \"$3\" = dev ] || err \"efi-$2: SteamOS/partsets/$3 isn't there\"\n    return 0\n  fi\n  seen=:\n  while read -r l || [ -n \"$l\" ]; do\n    l=$(printf '%s' \"$l\" | tr -d '\\r' | tr '\\t' ' ')\n    case $l in ''|'#'*) continue ;; esac\n    u=${l##* }; n=${l% *}\n    while [ \"$n\" != \"${n% }\" ]; do n=${n% }; done\n    seen=$seen$n:\n    lab=$n\n    case $n in\n      efi|rootfs|var)\n        case $3 in\n          self) lab=$n-$2 ;;\n          other) if [ \"$2\" = A ]; then lab=$n-B; else lab=$n-A; fi ;;\n          A|B) lab=$n-$3 ;;\n        esac ;;\n    esac\n    w=$(pu \"$lab\")\n    if [ -n \"$w\" ]; then\n      [ \"$(lc \"$u\")\" = \"$w\" ] || err \"efi-$2: SteamOS/partsets/$3 says $n is $u, but $lab is $w\"\n    else\n      extra \"$n $(lc \"$u\")\" || err \"efi-$2: SteamOS/partsets/$3 names $n ($u), not a partition of this disk\"\n    fi\n  done <\"$f\"\n  case $3 in\n    all) need=\"esp efi-A efi-B rootfs-A rootfs-B var-A var-B home\" ;;\n    shared) need=\"esp home\" ;;\n    dev) need= ;;\n    *) need=\"efi rootfs var\" ;;\n  esac\n  for n in $need; do\n    case $seen in *\":$n:\"*) ;; *) err \"efi-$2: SteamOS/partsets/$3 doesn't name $n\" ;; esac\n  done\n}\n# What slot $1 lacked on the source ($2) it may lack here, unless steamcl boots\n# it by that.\nlacked() {\n  echo \"steamos: warning: slot $1 had $2 on the source: restored so, and it boots nothing by GRUB\" >&2\n  if [ \"$1\" = \"$sel\" ] && ! ldr \"$1\" \"$3\"; then err \"slot $1, which steamcl boots, has no GRUB that boots\"; fi\n}\n# A slot's GRUB leads to that slot's own rootfs, kernel and initramfs: the\n# first linux line, the last search before it and the first initrd after it.\ngr() {\n  c=$3/EFI/steamos/grub.cfg\n  g=$3/EFI/steamos/grubx64.efi\n  [ -f \"$c\" ] || nocfg \"$1\" || err \"efi-$1: EFI/steamos/grub.cfg isn't there\"\n  if ! prog \"$g\"; then\n    if nogrub \"$1\"; then lacked \"$1\" \"no EFI/steamos/grubx64.efi\" \"$3\"; return 0; fi\n    if [ ! -f \"$g\" ]; then err \"efi-$1: EFI/steamos/grubx64.efi isn't there\"\n    elif badgrub \"$1\"; then lacked \"$1\" \"an EFI/steamos/grubx64.efi that isn't a valid x86-64 EFI program\" \"$3\"; return 0\n    else err \"efi-$1: EFI/steamos/grubx64.efi isn't a valid x86-64 EFI program\"; fi\n  fi\n  if [ ! -f \"$c\" ]; then\n    if nocfg \"$1\"; then lacked \"$1\" \"no EFI/steamos/grub.cfg\" \"$3\"; fi\n    return 0\n  fi\n  v=$(awk '\n    { i = 1; if ($1 == \"steamenv_boot\") i = 2 }\n    $i == \"search\" && k == \"\" {\n      kind = \"\"; val = \"\"\n      for (j = i + 1; j <= NF; j++) {\n        if ($j == \"--fs-uuid\" || $j == \"-u\") kind = \"fs-uuid\"\n        else if ($j == \"--part-uuid\") kind = \"part-uuid\"\n        else if ($j == \"--label\" || $j == \"-l\") kind = \"label\"\n        else if ($j == \"--file\" || $j == \"-f\") kind = \"file\"\n        if ($j !~ /^-/) val = $j\n      }\n      gsub(/[\\042\\047]/, \"\", val)\n      if (kind != \"\") { sk = kind; sv = val }\n    }\n    $i == \"linux\" && k == \"\" { k = $(i + 1) }\n    $i == \"initrd\" && k != \"\" && ini == \"\" { for (j = i + 1; j <= NF; j++) ini = ini \" \" $j }\n    END { print sk; print sv; print k; print ini }' \"$c\")\n  sk=$(printf '%s\\n' \"$v\" | sed -n 1p); sv=$(lc \"$(printf '%s\\n' \"$v\" | sed -n 2p)\")\n  k=$(printf '%s\\n' \"$v\" | sed -n 3p); i=$(printf '%s\\n' \"$v\" | sed -n 4p)\n  case $sk in\n    fs-uuid) [ \"$sv\" = \"$(fsid \"$1\")\" ] || err \"efi-$1: grub.cfg searches for the filesystem $sv, not rootfs-$1's ($(fsid \"$1\"))\" ;;\n    part-uuid) [ \"$sv\" = \"$(pu \"rootfs-$1\")\" ] || err \"efi-$1: grub.cfg searches for the partition $sv, not rootfs-$1 ($(pu \"rootfs-$1\"))\" ;;\n    '') err \"efi-$1: grub.cfg has no search before its linux line\" ;;\n    *) err \"efi-$1: grub.cfg searches by $sk ($sv), not for rootfs-$1\" ;;\n  esac\n  if [ -z \"$k\" ]; then err \"efi-$1: grub.cfg has no linux line\"; return 0; fi\n  [ -n \"$i\" ] || err \"efi-$1: grub.cfg has no initrd after its linux line\"\n  set -f\n  for p in $k $i; do\n    b=${p#\\(*\\)}\n    case $b in\n      /boot/*) [ -f \"$2$b\" ] || err \"efi-$1: grub.cfg's $b isn't on the restored rootfs-$1\" ;;\n      *) err \"efi-$1: grub.cfg's $p isn't in rootfs-$1's /boot\" ;;\n    esac\n  done\n  set +f\n}\nfor x in A B; do\n  if [ \"$x\" = \"$self\" ]; then r=$t; else r=$t/var/mnt; fi\n  for pf in all self other shared A B dev; do psf \"$r/efi/SteamOS/partsets\" \"$x\" \"$pf\"; done\n  gr \"$x\" \"$r\" \"$r/efi\"\n  if ldr \"$x\" \"$r/efi\"; then\n    echo \"steamos: warning: slot $x's boot record names its own loader ($lv), a valid EFI program: steamcl starts it, not GRUB, and where it leads isn't checked\" >&2\n  elif ownldr \"$x\"; then\n    err \"efi-$x: the loader its boot record names (${lv:-none}) isn't a valid x86-64 EFI program, as the dump's was\"\n  elif [ -n \"$lv\" ]; then\n    echo \"steamos: warning: the loader slot $x's boot record names ($lv) isn't a valid x86-64 EFI program on efi-$x: steamcl passes over it\" >&2\n  fi\ndone\n# The boot records, and the slot steamcl boots by its own rule: of the slots\n# with a loader (a program), the newest boot-requested-at first (a tie: B), image-invalid\n# ones after the rest, boot-other ones skipped (when all are, the last).\nrec() {\n  [ -f \"$t/esp/SteamOS/conf/$1.conf\" ] || return 1\n  awk '\n    function num(x) { return (x ~ /^[0-9]+$/ && length(x) < 19) ? x : \"0\" }\n    /^[ \\t]*#/ { next }\n    { p = match($0, /[:=]/); if (!p) next\n      key = substr($0, 1, p - 1); v = substr($0, p + 1)\n      gsub(/^[ \\t]+|[ \\t\\r]+$/, \"\", key); gsub(/^[ \\t]+|[ \\t\\r]+$/, \"\", v)\n      if (key == \"image-invalid\") inv = v\n      else if (key == \"boot-requested-at\") at = v\n      else if (key == \"boot-other\") oth = v }\n    END { print (num(inv) + 0 != 0), num(at), (num(oth) + 0 != 0) }' \"$t/esp/SteamOS/conf/$1.conf\"\n}\nif ra=$(rec A); then a=1; else a=; ra=\"1 0 1\"; fi\nif rb=$(rec B); then b=1; else b=; rb=\"1 0 1\"; fi\n[ -n \"$a\" ] || err \"SteamOS/conf/A.conf isn't on the restored ESP\"\n[ -n \"$b\" ] || err \"SteamOS/conf/B.conf isn't on the restored ESP\"\nif [ -n \"$a\" ] && [ -n \"$b\" ]; then\n  set -- $ra $rb\n  if [ \"$self\" = A ]; then da=$t; db=$t/var/mnt; else da=$t/var/mnt; db=$t; fi\n  la=0; if prog \"$da/efi/EFI/steamos/grubx64.efi\" || ldr A \"$da/efi\"; then la=1; fi\n  lb=0; if prog \"$db/efi/EFI/steamos/grubx64.efi\" || ldr B \"$db/efi\"; then lb=1; fi\n  if [ \"$1\" -lt \"$4\" ] || { [ \"$1\" -eq \"$4\" ] && [ \"$2\" -gt \"$5\" ]; }; then one=A; two=B; o1=$3; else one=B; two=A; o1=$6; fi\n  now=$one\n  [ \"$o1\" = 0 ] || now=$two\n  if [ \"$la\" = 0 ]; then now=B; fi\n  if [ \"$lb\" = 0 ]; then now=A; fi\n  if [ \"$la$lb\" = 00 ]; then now=\"(none: neither has a loader)\"; fi\n  [ \"$now\" = \"$sel\" ] || err \"the restored boot records select slot $now, the dump's $sel (a backup taken across an update or a switch of slots?)\"\nfi\nfor f in \"$t\"/esp/efi/steamos/factory-reset/*.[cC][fF][gG]; do\n  [ ! -e \"$f\" ] || err \"a factory reset is asked for: ${f#\"$t/esp/\"} on the restored ESP\"\ndone\n[ -z \"$errs\" ] || { printf %s \"$errs\" >&2; echo \"steamos: $nbad mismatches between the GPT, the partsets, the boot records and the two slots in the restored tree\" >&2; exit 1; }\necho \"steamos: steamcl boots slot $sel; the partsets match the GPT, and each slot's GRUB leads to its own rootfs, kernel and initramfs\"\n"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "the partsets match the target's GPT, each slot's GRUB leads to its own rootfs, kernel and initramfs, and the boot records select the dump's slot, in the restored tree",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "bko-holt",
+            "ovl-origin",
+            "--what",
+            "SteamOS slot A's /etc overlay",
+            "--source",
+            "77:0701000000000000050000000000000009000000",
+            "--source-uuid",
+            "bc000000-0000-4000-8000-000000000006",
+            "--entries",
+            "-",
+            "/mnt/bko-target/var/mnt/var/lib/overlays/etc/upper",
+            "/mnt/bko-target/var/mnt/etc"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "var-A's /etc upper root: its trusted.overlay.origin names the source rootfs-A's /etc by inode, which the restore made anew; 3.8's initramfs mounts the overlay with the index on, which checks it (ESTALE otherwise): rewritten to the restored /etc's handle, nothing else changed, when it named the source's /etc; the copied-up entries the dump paired with their own lower files (below) get the restored files' handles the same way",
+          "path": null,
+          "dev": null,
+          "stdin": "[{\"path\":\".pwd.lock\",\"lower\":\".pwd.lock\",\"origin\":\"00fb29004dbc000000000040008000000000000006e705000000000000050000000000000009000000\"},{\"path\":\"atomic-update.conf.d\",\"lower\":\"atomic-update.conf.d\",\"origin\":\"00fb29004dbc0000000000400080000000000000061f07000000000000050000000000000009000000\"},{\"path\":\"cups\",\"lower\":\"cups\",\"origin\":\"00fb29004dbc0000000000400080000000000000063b07000000000000050000000000000009000000\"},{\"path\":\"cups/classes.conf\",\"lower\":\"cups/classes.conf\",\"origin\":\"00fb29004dbc0000000000400080000000000000063c07000000000000050000000000000009000000\"},{\"path\":\"cups/printers.conf\",\"lower\":\"cups/printers.conf\",\"origin\":\"00fb29004dbc0000000000400080000000000000064207000000000000050000000000000009000000\"},{\"path\":\"default\",\"lower\":\"default\",\"origin\":\"00fb29004dbc0000000000400080000000000000066403000000000000050000000000000009000000\"},{\"path\":\"machine-id\",\"lower\":\"machine-id\",\"origin\":\"00fb29004dbc000000000040008000000000000006e605000000000000050000000000000009000000\"},{\"path\":\"pacman.d\",\"lower\":\"pacman.d\",\"origin\":\"00fb29004dbc0000000000400080000000000000060801000000000000050000000000000009000000\"},{\"path\":\"pacman.d/gnupg\",\"lower\":\"pacman.d/gnupg\",\"origin\":\"00fb29004dbc0000000000400080000000000000060901000000000000050000000000000009000000\"},{\"path\":\"sddm.conf.d\",\"lower\":\"sddm.conf.d\",\"origin\":\"00fb29004dbc000000000040008000000000000006c006000000000000050000000000000009000000\"},{\"path\":\"ssh\",\"lower\":\"ssh\",\"origin\":\"00fb29004dbc0000000000400080000000000000069c05000000000000050000000000000009000000\"},{\"path\":\"ssh/sshd_config.d\",\"lower\":\"ssh/sshd_config.d\",\"origin\":\"00fb29004dbc0000000000400080000000000000069f05000000000000050000000000000009000000\"},{\"path\":\"steamos-atomupd\",\"lower\":\"steamos-atomupd\",\"origin\":\"00fb29004dbc0000000000400080000000000000066707000000000000050000000000000009000000\"},{\"path\":\"systemd\",\"lower\":\"systemd\",\"origin\":\"00fb29004dbc0000000000400080000000000000067003000000000000050000000000000009000000\"},{\"path\":\"systemd/system\",\"lower\":\"systemd/system\",\"origin\":\"00fb29004dbc0000000000400080000000000000068a03000000000000050000000000000009000000\"},{\"path\":\"systemd/system/multi-user.target.wants\",\"lower\":\"systemd/system/multi-user.target.wants\",\"origin\":\"00fb29004dbc0000000000400080000000000000068f03000000000000050000000000000009000000\"},{\"path\":\"xdg\",\"lower\":\"xdg\",\"origin\":\"00fb29004dbc000000000040008000000000000006ac05000000000000050000000000000009000000\"},{\"path\":\"xdg/autostart\",\"lower\":\"xdg/autostart\",\"origin\":\"00fb29004dbc000000000040008000000000000006c005000000000000050000000000000009000000\"}]\n",
+          "stdin_bytes": 2564,
+          "stdin_sha256": "b104bf701db7f1316b4f8463d1ecb0479385b70ed4648d25b22116d25b6aa884",
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "bko-holt",
+            "ovl-origin",
+            "--what",
+            "SteamOS slot B's /etc overlay",
+            "--source",
+            "77:0501000000000000050000000000000009000000",
+            "--source-uuid",
+            "bc000000-0000-4000-8000-000000000009",
+            "--entries",
+            "-",
+            "/mnt/bko-target/var/lib/overlays/etc/upper",
+            "/mnt/bko-target/etc"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "var-B's /etc upper root: its trusted.overlay.origin names the source rootfs-B's /etc by inode, which the restore made anew; 3.8's initramfs mounts the overlay with the index on, which checks it (ESTALE otherwise): rewritten to the restored /etc's handle, nothing else changed, when it named the source's /etc; the copied-up entries the dump paired with their own lower files (below) get the restored files' handles the same way",
+          "path": null,
+          "dev": null,
+          "stdin": "[{\"path\":\".pwd.lock\",\"lower\":\".pwd.lock\",\"origin\":\"00fb29004dbc0000000000400080000000000000093905000000000000050000000000000009000000\"},{\"path\":\"atomic-update.conf.d\",\"lower\":\"atomic-update.conf.d\",\"origin\":\"00fb29004dbc0000000000400080000000000000096e06000000000000050000000000000009000000\"},{\"path\":\"brlapi.key\",\"lower\":\"brlapi.key\",\"origin\":\"00fb29004dbc0000000000400080000000000000098805000000000000050000000000000009000000\"},{\"path\":\"cups\",\"lower\":\"cups\",\"origin\":\"00fb29004dbc0000000000400080000000000000098a06000000000000050000000000000009000000\"},{\"path\":\"cups/classes.conf\",\"lower\":\"cups/classes.conf\",\"origin\":\"00fb29004dbc0000000000400080000000000000098b06000000000000050000000000000009000000\"},{\"path\":\"cups/printers.conf\",\"lower\":\"cups/printers.conf\",\"origin\":\"00fb29004dbc0000000000400080000000000000099106000000000000050000000000000009000000\"},{\"path\":\"cups/subscriptions.conf.O\",\"lower\":\"cups/subscriptions.conf\",\"origin\":\"00fb29004dbc0000000000400080000000000000099506000000000000050000000000000009000000\"},{\"path\":\"pacman.d\",\"lower\":\"pacman.d\",\"origin\":\"00fb29004dbc0000000000400080000000000000090601000000000000050000000000000009000000\"},{\"path\":\"pacman.d/gnupg\",\"lower\":\"pacman.d/gnupg\",\"origin\":\"00fb29004dbc0000000000400080000000000000090701000000000000050000000000000009000000\"},{\"path\":\"ssh\",\"lower\":\"ssh\",\"origin\":\"00fb29004dbc000000000040008000000000000009ee04000000000000050000000000000009000000\"},{\"path\":\"ssh/sshd_config.d\",\"lower\":\"ssh/sshd_config.d\",\"origin\":\"00fb29004dbc000000000040008000000000000009f304000000000000050000000000000009000000\"},{\"path\":\"steamos-atomupd\",\"lower\":\"steamos-atomupd\",\"origin\":\"00fb29004dbc0000000000400080000000000000097006000000000000050000000000000009000000\"},{\"path\":\"systemd\",\"lower\":\"systemd\",\"origin\":\"00fb29004dbc000000000040008000000000000009ff02000000000000050000000000000009000000\"},{\"path\":\"systemd/system\",\"lower\":\"systemd/system\",\"origin\":\"00fb29004dbc0000000000400080000000000000091c03000000000000050000000000000009000000\"},{\"path\":\"systemd/system/multi-user.target.wants\",\"lower\":\"systemd/system/multi-user.target.wants\",\"origin\":\"00fb29004dbc0000000000400080000000000000092103000000000000050000000000000009000000\"},{\"path\":\"xdg\",\"lower\":\"xdg\",\"origin\":\"00fb29004dbc000000000040008000000000000009ff04000000000000050000000000000009000000\"},{\"path\":\"xdg/autostart\",\"lower\":\"xdg/autostart\",\"origin\":\"00fb29004dbc0000000000400080000000000000092105000000000000050000000000000009000000\"}]\n",
+          "stdin_bytes": 2459,
+          "stdin_sha256": "543ca471a98fc988e7daae09ca24e458ace19cb85593e3f6002a9621438fc8e7",
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["bko-holt", "efi-dedupe", "/dev/sdq", "1", "\\EFI\\steamos\\steamcl.efi"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "NVRAM's entries for this partition and loader, from an earlier restore here, deleted",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "efibootmgr",
+            "--quiet",
+            "--create",
+            "--disk",
+            "/dev/sdq",
+            "--part",
+            "1",
+            "--label",
+            "SteamOS",
+            "--loader",
+            "\\EFI\\steamos\\steamcl.efi"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "bko-holt",
+            "log-copy",
+            "/mnt/bko-target",
+            "/mnt/bko-target/home/.steamos/offload/var/log/bko-holt"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "this restore's log, where the restored system's /var/log is (an offload bind from home)",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "bash",
+            "-c",
+            "set -o pipefail; tdev=$(find /mnt/bko-target -maxdepth 0 -printf %D 2>/dev/null); { if [ ! -f /run/bko-holt/atimes.before.dev.gz ]; then :; elif { [ -n \"$tdev\" ] && [ \"$(find /mnt/bko-target/dev -maxdepth 0 -printf %D 2>/dev/null)\" = \"$tdev\" ]; }; then gzip -dc /run/bko-holt/atimes.before.dev.gz | LC_ALL=C comm -z -23 - <({ find /mnt/bko-target/dev -xdev -printf '%D\\t%A@\\t%p\\0'; true; } | ( LC_ALL=C; while IFS= read -r -d '' r; do if [ \"${r%%$'\\t'*}\" = \"$tdev\" ]; then printf '%s\\0' \"${r#*$'\\t'}\"; fi; done ) | LC_ALL=C sort -z); else printf '%s\\n' 'atimes: /mnt/bko-target/dev: its atimes not put back: it is not on the restored file system now' >&2; fi && if [ ! -f /run/bko-holt/atimes.before.run.gz ]; then :; elif { [ -n \"$tdev\" ] && [ \"$(find /mnt/bko-target/run -maxdepth 0 -printf %D 2>/dev/null)\" = \"$tdev\" ]; }; then gzip -dc /run/bko-holt/atimes.before.run.gz | LC_ALL=C comm -z -23 - <({ find /mnt/bko-target/run -xdev -printf '%D\\t%A@\\t%p\\0'; true; } | ( LC_ALL=C; while IFS= read -r -d '' r; do if [ \"${r%%$'\\t'*}\" = \"$tdev\" ]; then printf '%s\\0' \"${r#*$'\\t'}\"; fi; done ) | LC_ALL=C sort -z); else printf '%s\\n' 'atimes: /mnt/bko-target/run: its atimes not put back: it is not on the restored file system now' >&2; fi && gzip -dc /run/bko-holt/atimes.before.gz | LC_ALL=C comm -z -23 - <(find /mnt/bko-target \\( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \\) -prune -o -printf '%A@\\t%p\\0' | LC_ALL=C sort -z); } | bko-holt atimes-back"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "the atimes this stage's reads changed, put back",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mkdir", "-p", "/run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000009"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "mount",
+            "-t",
+            "btrfs",
+            "-o",
+            "subvolid=5",
+            "/dev/sdq5",
+            "/run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000009"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "btrfs",
+            "property",
+            "set",
+            "-ts",
+            "/run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000009",
+            "ro",
+            "true"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "the top level (subvolume 5) read-only, as the source's was",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["umount", "/run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000009"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["mkdir", "-p", "/run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000006"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "mount",
+            "-t",
+            "btrfs",
+            "-o",
+            "subvolid=5",
+            "/dev/sdq4",
+            "/run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000006"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "btrfs",
+            "property",
+            "set",
+            "-ts",
+            "/run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000006",
+            "ro",
+            "true"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "the top level (subvolume 5) read-only, as the source's was",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["umount", "/run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000006"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        }
+      ]
+    },
+    {
+      "name": "close",
+      "commands": [
+        {
+          "kind": "run",
+          "argv": ["umount", "--recursive", "/mnt/bko-target"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": [
+            "sh",
+            "-c",
+            "me=$(readlink /proc/self/ns/mnt); seen=\" $me \"; at() { awk -v t=/mnt/bko-target '{ m = $5; if (m == t || length(m) > length(t) && substr(m, length(m) - length(t) + 1) == t) print m }'; }; for f in /proc/[0-9]*/mountinfo; do grep -q '/mnt/bko-target[ /]' \"$f\" 2>/dev/null || continue; p=${f#/proc/}; p=${p%/mountinfo}; ns=$(readlink /proc/$p/ns/mnt) || continue; case $seen in *\" $ns \"*) continue;; esac; echo \"unmounting /mnt/bko-target in $ns (pid $p, $(cat /proc/$p/comm))\"; for m in $(at <\"$f\"); do nsenter -t \"$p\" -m umount --recursive \"$m\" || true; done; [ \"$(readlink /proc/$p/ns/mnt 2>/dev/null)\" != \"$ns\" ] || seen=\"$seen$ns \"; done; awk '{ for (i = 7; i < NF; i++) if ($i == \"-\") { if ($(i + 1) == \"nsfs\" && $4 ~ /^mnt:\\[/) print $4, $5; break } }' /proc/self/mountinfo | while read -r ns b; do case $seen in *\" $ns \"*) continue;; esac; seen=\"$seen$ns \"; ms=$(nsenter --mount=\"$b\" cat /proc/self/mountinfo | at); [ -n \"$ms\" ] || continue; echo \"unmounting /mnt/bko-target in $ns (bound at $b)\"; for m in $ms; do nsenter --mount=\"$b\" umount --recursive \"$m\" || true; done; done"
+          ],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "other mount namespaces' copies of the target's mounts",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        }
+      ]
+    }
+  ],
+  "open": [],
+  "text": "# bko-holt load plan for layout.json\n# Source: host1, SteamOS, UEFI boot with grub, dumped 2026-12-14T19:40:59Z\n#\n# Disks:\n#   nvme0n1 (64 GiB, QEMU NVMe Ctrl, serial serial1) -> /dev/sdq\n#\n# Notes:\n#   - SteamOS: the ESP (steamcl, the boot records), both efi partitions (GRUB, the partsets) and both rootfs are restored as they were; no mkinitcpio, no grub-install, no update-grub, no steamcl-install, no chroot: every PARTUUID and fsid they name is kept\n\n# ---- partition ----\n# nvme0n1 -> /dev/sdq: clear the old table and signatures\nwipefs --all /dev/sdq\n# /dev/sdq: its first 4 MiB zeroed, and its last 1 MiB (a GPT's backup, md 0.90/1.0 superblocks, ZFS's end labels)\ndd if=/dev/zero of=/dev/sdq bs=1M count=4 conv=fsync\nsh -c 'n=$(blockdev --getsz /dev/sdq) && dd if=/dev/zero of=/dev/sdq bs=512 seek=$((n - 2048)) count=2048 conv=fsync'\n# the new partitions' old content zeroed through /dev/sdq, before its table names them (blocks of 512 bytes, at their start= sectors)\n# nvme0n1p1: its first 4 MiB and its last 1 MiB\ndd if=/dev/zero of=/dev/sdq bs=512 seek=2048 count=8192 conv=fsync\ndd if=/dev/zero of=/dev/sdq bs=512 seek=524288 count=2048 conv=fsync\n# nvme0n1p2: its first 4 MiB and its last 1 MiB\ndd if=/dev/zero of=/dev/sdq bs=512 seek=526336 count=8192 conv=fsync\ndd if=/dev/zero of=/dev/sdq bs=512 seek=655360 count=2048 conv=fsync\n# nvme0n1p3: its first 4 MiB and its last 1 MiB\ndd if=/dev/zero of=/dev/sdq bs=512 seek=657408 count=8192 conv=fsync\ndd if=/dev/zero of=/dev/sdq bs=512 seek=786432 count=2048 conv=fsync\n# nvme0n1p4: its first 4 MiB and its last 1 MiB\ndd if=/dev/zero of=/dev/sdq bs=512 seek=788480 count=8192 conv=fsync\ndd if=/dev/zero of=/dev/sdq bs=512 seek=11272192 count=2048 conv=fsync\n# nvme0n1p5: its first 4 MiB and its last 1 MiB\ndd if=/dev/zero of=/dev/sdq bs=512 seek=11274240 count=8192 conv=fsync\ndd if=/dev/zero of=/dev/sdq bs=512 seek=21757952 count=2048 conv=fsync\n# nvme0n1p6: its first 4 MiB and its last 1 MiB\ndd if=/dev/zero of=/dev/sdq bs=512 seek=21760000 count=8192 conv=fsync\ndd if=/dev/zero of=/dev/sdq bs=512 seek=22282240 count=2048 conv=fsync\n# nvme0n1p7: its first 4 MiB and its last 1 MiB\ndd if=/dev/zero of=/dev/sdq bs=512 seek=22284288 count=8192 conv=fsync\ndd if=/dev/zero of=/dev/sdq bs=512 seek=22806528 count=2048 conv=fsync\n# nvme0n1p8: its first 4 MiB and its last 1 MiB\ndd if=/dev/zero of=/dev/sdq bs=512 seek=22808576 count=8192 conv=fsync\ndd if=/dev/zero of=/dev/sdq bs=512 seek=134215640 count=2048 conv=fsync\n# udev done with /dev/sdq before sfdisk takes it\nudevadm settle\nsfdisk --wipe always --wipe-partitions always /dev/sdq <<'EOF'\nlabel: gpt\nlabel-id: bc000000-0000-4000-8000-000000000001\nunit: sectors\nsector-size: 512\ntable-length: 128\nfirst-lba: 2048\nlast-lba: 134217694\n\n/dev/sdq1 : start=2048, size=524288, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, uuid=BC000000-0000-4000-8000-000000000002, name=\"esp\"\n/dev/sdq2 : start=526336, size=131072, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, uuid=BC000000-0000-4000-8000-000000000003, name=\"efi-A\"\n/dev/sdq3 : start=657408, size=131072, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, uuid=BC000000-0000-4000-8000-000000000004, name=\"efi-B\"\n/dev/sdq4 : start=788480, size=10485760, type=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709, uuid=BC000000-0000-4000-8000-000000000005, name=\"rootfs-A\"\n/dev/sdq5 : start=11274240, size=10485760, type=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709, uuid=BC000000-0000-4000-8000-000000000008, name=\"rootfs-B\"\n/dev/sdq6 : start=21760000, size=524288, type=4D21B016-B534-45C2-A9FB-5C16E091FD2D, uuid=BC000000-0000-4000-8000-00000000000B, name=\"var-A\"\n/dev/sdq7 : start=22284288, size=524288, type=4D21B016-B534-45C2-A9FB-5C16E091FD2D, uuid=BC000000-0000-4000-8000-00000000000E, name=\"var-B\"\n/dev/sdq8 : start=22808576, size=111409112, type=933AC7E1-2EB4-4F13-B844-0E14E2AEF915, uuid=BC000000-0000-4000-8000-000000000011, name=\"home\"\nEOF\nudevadm settle\n\n# ---- assemble ----\n# (nothing to do)\n\n# ---- format ----\n# nvme0n1p1: vfat \"esp\"\nmkfs.fat -F 16 -i BC000001 -n esp -S 512 -s 8 -f 2 -R 8 -r 512 -h 2048 -g 16/32 -M 0xf8 /dev/sdq1\n# check: /dev/sdq1 is vfat with the source's FAT size, sector and cluster size (read back by bko-holt's own probe)\n# nvme0n1p2: vfat \"efi\"\nmkfs.fat -F 16 -i BC000002 -n efi -S 512 -s 4 -f 2 -R 4 -r 512 -h 526336 -g 8/32 -M 0xf8 /dev/sdq2\n# check: /dev/sdq2 is vfat with the source's FAT size, sector and cluster size (read back by bko-holt's own probe)\n# nvme0n1p3: vfat \"efi\"\nmkfs.fat -F 16 -i BC000003 -n efi -S 512 -s 4 -f 2 -R 4 -r 512 -h 657408 -g 8/32 -M 0xf8 /dev/sdq3\n# check: /dev/sdq3 is vfat with the source's FAT size, sector and cluster size (read back by bko-holt's own probe)\n# nvme0n1p4: btrfs \"rootfs\"\nmkfs.btrfs -f -O extref,skinny-metadata,no-holes,^raid56,^raid1c34,^zoned,^squota,free-space-tree,^block-group-tree -U bc000000-0000-4000-8000-000000000006 -L rootfs --csum crc32c -n 16384 -s 4096 -d single -m dup --device-uuid bc000000-0000-4000-8000-000000000007 /dev/sdq4\n# check: /dev/sdq4 is btrfs with the source's features (read back by bko-holt's own probe)\n# nvme0n1p5: btrfs \"rootfs\"\nmkfs.btrfs -f -O extref,skinny-metadata,no-holes,^raid56,^raid1c34,^zoned,^squota,free-space-tree,block-group-tree -U bc000000-0000-4000-8000-000000000009 -L rootfs --csum crc32c -n 16384 -s 4096 -d single -m dup --device-uuid bc000000-0000-4000-8000-00000000000a /dev/sdq5\n# check: /dev/sdq5 is btrfs with the source's features (read back by bko-holt's own probe)\n# nvme0n1p6: ext4 \"var\"\nmke2fs -F -q -t ext4 -O none,has_journal,ext_attr,resize_inode,dir_index,orphan_file,filetype,extent,64bit,flex_bg,metadata_csum_seed,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum -U bc000000-0000-4000-8000-00000000000c -L var -b 1024 -I 256 -N 65536 -g 8192 -G 16 -E hash_seed=bc000000-0000-4000-8000-00000000000d,desc_size=64,resize=33816576 /dev/sdq6 262144k\ntune2fs -r 13107 /dev/sdq6\n# check: /dev/sdq6 is ext4 with the source's features (read back by bko-holt's own probe)\n# nvme0n1p7: ext4 \"var\"\nmke2fs -F -q -t ext4 -O none,has_journal,ext_attr,resize_inode,dir_index,orphan_file,filetype,extent,64bit,flex_bg,metadata_csum_seed,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum -U bc000000-0000-4000-8000-00000000000f -L var -b 1024 -I 256 -N 65536 -g 8192 -G 16 -E hash_seed=bc000000-0000-4000-8000-000000000010,desc_size=64,resize=33816576 /dev/sdq7 262144k\ntune2fs -r 13107 /dev/sdq7\n# check: /dev/sdq7 is ext4 with the source's features (read back by bko-holt's own probe)\n# nvme0n1p8: ext4 \"home\"\nmke2fs -F -q -t ext4 -O none,has_journal,ext_attr,resize_inode,dir_index,orphan_file,filetype,extent,64bit,flex_bg,metadata_csum_seed,casefold,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum -U bc000000-0000-4000-8000-000000000012 -L home -b 4096 -I 256 -N 680000 -g 32768 -G 16 -E hash_seed=bc000000-0000-4000-8000-000000000013,desc_size=64,resize=27262976 /dev/sdq8 55704556k\ntune2fs -r 0 /dev/sdq8\n# check: /dev/sdq8 is ext4 with the source's features (read back by bko-holt's own probe)\n\n# ---- mount ----\nmkdir -p /mnt/bko-target\n# SteamOS: rootfs-B, the slot the dump ran from, its rootfs; compress-force=zstd: Valve's image is zstd-compressed, and uncompressed its files don't fit\nmount -t btrfs -o compress-force=zstd /dev/sdq5 /mnt/bko-target\nmkdir -p /mnt/bko-target/efi\n# SteamOS: efi-B, the slot the dump ran from; tz=UTC: the source's vfat kept /efi's FAT local-time stamps as UTC (sys_tz tz_minuteswest 0), whatever the rescue's kernel time zone; the restore and the boot stage write through this mount\nmount -t vfat -o tz=UTC /dev/sdq3 /mnt/bko-target/efi\nmkdir -p /mnt/bko-target/esp\n# SteamOS: esp, the ESP (steamcl, the boot records); tz=UTC: the source's vfat kept /esp's FAT local-time stamps as UTC (sys_tz tz_minuteswest 0), whatever the rescue's kernel time zone; the restore and the boot stage write through this mount\nmount -t vfat -o tz=UTC /dev/sdq1 /mnt/bko-target/esp\nmkdir -p /mnt/bko-target/home\n# SteamOS: home, home\nmount -t ext4 -o defaults /dev/sdq8 /mnt/bko-target/home\nmkdir -p /mnt/bko-target/var\n# SteamOS: var-B, the slot the dump ran from\nmount -t ext4 -o defaults /dev/sdq7 /mnt/bko-target/var\nmkdir -p /mnt/bko-target/var/mnt\n# SteamOS: rootfs-A, the other slot's rootfs; compress-force=zstd: Valve's image is zstd-compressed, and uncompressed its files don't fit\nmount -t btrfs -o compress-force=zstd /dev/sdq4 /mnt/bko-target/var/mnt\nmkdir -p /mnt/bko-target/var/mnt/efi\n# SteamOS: efi-A, the other slot's; tz=UTC: the source's vfat kept /var/mnt/efi's FAT local-time stamps as UTC (sys_tz tz_minuteswest 0), whatever the rescue's kernel time zone; the restore and the boot stage write through this mount\nmount -t vfat -o tz=UTC /dev/sdq2 /mnt/bko-target/var/mnt/efi\nmkdir -p /mnt/bko-target/var/mnt/var\n# SteamOS: var-A, the other slot's\nmount -t ext4 -o defaults /dev/sdq6 /mnt/bko-target/var/mnt/var\n\n# ---- restore ----\nmkdir -p -m 700 /run/bko-holt\n# an empty profile for the archiver: rustic-bko reads this one alone, not the machine's (/etc/rustic, root's own), whose hooks and restore options would apply\ncat > /run/bko-holt/archiver-profile.toml <<'EOF'\n\nEOF\n# snapshot latest of /srv/bko-repo, with BackOtter's restore flags\nRUSTIC_STRICT_EXIT=true rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt/source-open.json' --glob '!/.bko-holt/**' --glob '!/.bko-holt' latest /mnt/bko-target\n# the atimes the restore set, for boot to put back after its reads\nbash -c 'set -o pipefail; tdev=$(find /mnt/bko-target -maxdepth 0 -printf %D 2>/dev/null); mkdir -p -m 700 /run/bko-holt && rm -f /run/bko-holt/atimes.before /run/bko-holt/atimes.after /run/bko-holt/atimes.before.gz /run/bko-holt/atimes.before.gz.part /run/bko-holt/atimes.before.dev.gz /run/bko-holt/atimes.before.dev.gz.part /run/bko-holt/atimes.before.run.gz /run/bko-holt/atimes.before.run.gz.part && { { find /mnt/bko-target \\( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \\) -prune -o -printf '\\''%A@\\t%p\\0'\\''; true; } | LC_ALL=C sort -z | gzip -1 > /run/bko-holt/atimes.before.gz.part && { ! { [ -n \"$tdev\" ] && [ \"$(find /mnt/bko-target/dev -maxdepth 0 -printf %D 2>/dev/null)\" = \"$tdev\" ]; } || { { find /mnt/bko-target/dev -xdev -printf '\\''%D\\t%A@\\t%p\\0'\\''; true; } | ( LC_ALL=C; while IFS= read -r -d '\\'''\\'' r; do if [ \"${r%%$'\\''\\t'\\''*}\" = \"$tdev\" ]; then printf '\\''%s\\0'\\'' \"${r#*$'\\''\\t'\\''}\"; fi; done ) | LC_ALL=C sort -z | gzip -1 > /run/bko-holt/atimes.before.dev.gz.part && mv -f /run/bko-holt/atimes.before.dev.gz.part /run/bko-holt/atimes.before.dev.gz || { rm -f /run/bko-holt/atimes.before.dev.gz.part; false; }; }; } && { ! { [ -n \"$tdev\" ] && [ \"$(find /mnt/bko-target/run -maxdepth 0 -printf %D 2>/dev/null)\" = \"$tdev\" ]; } || { { find /mnt/bko-target/run -xdev -printf '\\''%D\\t%A@\\t%p\\0'\\''; true; } | ( LC_ALL=C; while IFS= read -r -d '\\'''\\'' r; do if [ \"${r%%$'\\''\\t'\\''*}\" = \"$tdev\" ]; then printf '\\''%s\\0'\\'' \"${r#*$'\\''\\t'\\''}\"; fi; done ) | LC_ALL=C sort -z | gzip -1 > /run/bko-holt/atimes.before.run.gz.part && mv -f /run/bko-holt/atimes.before.run.gz.part /run/bko-holt/atimes.before.run.gz || { rm -f /run/bko-holt/atimes.before.run.gz.part; false; }; }; } && mv -f /run/bko-holt/atimes.before.gz.part /run/bko-holt/atimes.before.gz || { rm -f /run/bko-holt/atimes.before.gz.part; false; }; }'\n\n# ---- boot ----\n# refuses to start unless /mnt/bko-target/etc/steamos-atomupd/manifest.json is there: the restored rootfs\n# the key steps are done: bko-holt's own keys go before anything runs from the restored system, each file zeroed first, by bko-holt itself (under --json, bko-rescue wipes its own on keys_done)\nrm -rf /run/bko-holt/keys\n# the restored atimes (the restore stage lists them), to put back after this stage's reads\nbash -c 'set -o pipefail; tdev=$(find /mnt/bko-target -maxdepth 0 -printf %D 2>/dev/null); [ -s /run/bko-holt/atimes.before.gz ] || { mkdir -p -m 700 /run/bko-holt && rm -f /run/bko-holt/atimes.before /run/bko-holt/atimes.after /run/bko-holt/atimes.before.gz /run/bko-holt/atimes.before.gz.part /run/bko-holt/atimes.before.dev.gz /run/bko-holt/atimes.before.dev.gz.part /run/bko-holt/atimes.before.run.gz /run/bko-holt/atimes.before.run.gz.part && { { find /mnt/bko-target \\( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \\) -prune -o -printf '\\''%A@\\t%p\\0'\\''; true; } | LC_ALL=C sort -z | gzip -1 > /run/bko-holt/atimes.before.gz.part && { ! { [ -n \"$tdev\" ] && [ \"$(find /mnt/bko-target/dev -maxdepth 0 -printf %D 2>/dev/null)\" = \"$tdev\" ]; } || { { find /mnt/bko-target/dev -xdev -printf '\\''%D\\t%A@\\t%p\\0'\\''; true; } | ( LC_ALL=C; while IFS= read -r -d '\\'''\\'' r; do if [ \"${r%%$'\\''\\t'\\''*}\" = \"$tdev\" ]; then printf '\\''%s\\0'\\'' \"${r#*$'\\''\\t'\\''}\"; fi; done ) | LC_ALL=C sort -z | gzip -1 > /run/bko-holt/atimes.before.dev.gz.part && mv -f /run/bko-holt/atimes.before.dev.gz.part /run/bko-holt/atimes.before.dev.gz || { rm -f /run/bko-holt/atimes.before.dev.gz.part; false; }; }; } && { ! { [ -n \"$tdev\" ] && [ \"$(find /mnt/bko-target/run -maxdepth 0 -printf %D 2>/dev/null)\" = \"$tdev\" ]; } || { { find /mnt/bko-target/run -xdev -printf '\\''%D\\t%A@\\t%p\\0'\\''; true; } | ( LC_ALL=C; while IFS= read -r -d '\\'''\\'' r; do if [ \"${r%%$'\\''\\t'\\''*}\" = \"$tdev\" ]; then printf '\\''%s\\0'\\'' \"${r#*$'\\''\\t'\\''}\"; fi; done ) | LC_ALL=C sort -z | gzip -1 > /run/bko-holt/atimes.before.run.gz.part && mv -f /run/bko-holt/atimes.before.run.gz.part /run/bko-holt/atimes.before.run.gz || { rm -f /run/bko-holt/atimes.before.run.gz.part; false; }; }; } && mv -f /run/bko-holt/atimes.before.gz.part /run/bko-holt/atimes.before.gz || { rm -f /run/bko-holt/atimes.before.gz.part; false; }; }; }'\n# SteamOS: the ESP (steamcl, the boot records), both efi partitions (GRUB, the partsets) and both rootfs are restored as they were; no mkinitcpio, no grub-install, no update-grub, no steamcl-install, no chroot: every PARTUUID and fsid they name is kept\n# the partsets match the target's GPT, each slot's GRUB leads to its own rootfs, kernel and initramfs, and the boot records select the dump's slot, in the restored tree\nsh -c 't=$(readlink -f /mnt/bko-target) || exit 1; self=B; sel=B\npu() { case $1 in esp) echo bc000000-0000-4000-8000-000000000002 ;; efi-A) echo bc000000-0000-4000-8000-000000000003 ;; efi-B) echo bc000000-0000-4000-8000-000000000004 ;; rootfs-A) echo bc000000-0000-4000-8000-000000000005 ;; rootfs-B) echo bc000000-0000-4000-8000-000000000008 ;; var-A) echo bc000000-0000-4000-8000-00000000000b ;; var-B) echo bc000000-0000-4000-8000-00000000000e ;; home) echo bc000000-0000-4000-8000-000000000011 ;; esac; }\nfsid() { case $1 in A) echo bc000000-0000-4000-8000-000000000006 ;; B) echo bc000000-0000-4000-8000-000000000009 ;; esac; }\nextra() { case $1 in esac; return 1; }\nnogrub() { case $1 in esac; return 1; }\nbadgrub() { case $1 in esac; return 1; }\nnocfg() { case $1 in esac; return 1; }\nownldr() { case $1 in esac; return 1; }\ndevs() {\ngpt esp /dev/sdq 1\ngpt efi-A /dev/sdq 2\ngpt efi-B /dev/sdq 3\ngpt rootfs-A /dev/sdq 4\nrfs A /dev/sdq4\ngpt rootfs-B /dev/sdq 5\nrfs B /dev/sdq5\ngpt var-A /dev/sdq 6\ngpt var-B /dev/sdq 7\ngpt home /dev/sdq 8\n:\n}\nerrs=; nbad=0\nerr() { errs=\"${errs}steamos: $*\n\"; nbad=$((nbad + 1)); }\n# A program steamcl starts (its valid_efi_binary): 512 bytes, MZ, a PE header\n# before 0x180, x86-64.\nprog() {\n  [ -f \"$1\" ] || return 1\n  dd if=\"$1\" bs=512 count=1 2>/dev/null | od -An -v -tu1 | awk '\\''\n    { for (i = 1; i <= NF; i++) b[n++] = $i }\n    END { if (n < 512 || b[0] != 77 || b[1] != 90) exit 1\n      p = b[60] + 256 * b[61] + 65536 * b[62] + 16777216 * b[63]\n      if (p >= 384) exit 1\n      exit !(b[p] == 80 && b[p+1] == 69 && b[p+2] == 0 && b[p+3] == 0 && b[p+4] == 100 && b[p+5] == 134) }'\\''\n}\n# The loader slot $1'\\''s boot record names, whose efi partition is at $2: into\n# `lv` the value, `lp` the file (a relative path is from \\SteamOS); fails\n# unless it is a program there.\nldr() {\n  lv=; lp=\n  [ -f \"$t/esp/SteamOS/conf/$1.conf\" ] || return 1\n  lv=$(awk '\\''\n    /^[ \\t]*#/ { next }\n    { p = match($0, /[:=]/); if (!p) next\n      key = substr($0, 1, p - 1); v = substr($0, p + 1)\n      gsub(/^[ \\t]+|[ \\t\\r]+$/, \"\", key); gsub(/^[ \\t]+|[ \\t\\r]+$/, \"\", v)\n      if (key == \"loader\") l = v }\n    END { print l }'\\'' \"$t/esp/SteamOS/conf/$1.conf\")\n  [ -n \"$lv\" ] || return 1\n  lp=$(printf '\\''%s'\\'' \"$lv\" | tr '\\''\\\\'\\'' /)\n  case $lp in /*) ;; *) lp=/SteamOS/$lp ;; esac\n  case $lp/ in */../*) return 1 ;; esac\n  lp=$2$lp\n  prog \"$lp\"\n}\nlc() { printf '\\''%s'\\'' \"$1\" | tr '\\''A-Z'\\'' '\\''a-z'\\'' | tr -d '\\'' \\t\\r'\\''; }\nfor f in steamos/steamcl.efi boot/bootx64.efi; do\n  [ -f \"$t/esp/efi/$f\" ] || err \"efi/$f isn'\\''t on the restored ESP\"\ndone\n# The target'\\''s own GPT, and each rootfs'\\''s own superblock.\ngpt() {\n  u=$(sfdisk --part-uuid \"$2\" \"$3\" 2>/dev/null) || u=\n  u=$(lc \"$u\")\n  [ \"$u\" = \"$(pu \"$1\")\" ] || err \"$1 ($2, partition $3) has PARTUUID ${u:-(unreadable)}, not $(pu \"$1\"), which the partsets name\"\n}\nrfs() {\n  u=$(btrfs inspect-internal dump-super \"$2\" 2>/dev/null | awk '\\''$1 == \"fsid\" { print $2; exit }'\\'')\n  u=$(lc \"$u\")\n  [ \"$u\" = \"$(fsid \"$1\")\" ] || err \"rootfs-$1 ($2) has fsid ${u:-(unreadable)}, not $(fsid \"$1\")\"\n}\ndevs\n[ \"$(fsid A)\" != \"$(fsid B)\" ] || err \"rootfs-A and rootfs-B have one fsid ($(fsid A)): GRUB finds either\"\n# Each efi partition'\\''s partsets: every line the GPT'\\''s, every name there.\npsf() {\n  f=$1/$3\n  if [ ! -f \"$f\" ]; then\n    [ \"$3\" = dev ] || err \"efi-$2: SteamOS/partsets/$3 isn'\\''t there\"\n    return 0\n  fi\n  seen=:\n  while read -r l || [ -n \"$l\" ]; do\n    l=$(printf '\\''%s'\\'' \"$l\" | tr -d '\\''\\r'\\'' | tr '\\''\\t'\\'' '\\'' '\\'')\n    case $l in '\\'''\\''|'\\''#'\\''*) continue ;; esac\n    u=${l##* }; n=${l% *}\n    while [ \"$n\" != \"${n% }\" ]; do n=${n% }; done\n    seen=$seen$n:\n    lab=$n\n    case $n in\n      efi|rootfs|var)\n        case $3 in\n          self) lab=$n-$2 ;;\n          other) if [ \"$2\" = A ]; then lab=$n-B; else lab=$n-A; fi ;;\n          A|B) lab=$n-$3 ;;\n        esac ;;\n    esac\n    w=$(pu \"$lab\")\n    if [ -n \"$w\" ]; then\n      [ \"$(lc \"$u\")\" = \"$w\" ] || err \"efi-$2: SteamOS/partsets/$3 says $n is $u, but $lab is $w\"\n    else\n      extra \"$n $(lc \"$u\")\" || err \"efi-$2: SteamOS/partsets/$3 names $n ($u), not a partition of this disk\"\n    fi\n  done <\"$f\"\n  case $3 in\n    all) need=\"esp efi-A efi-B rootfs-A rootfs-B var-A var-B home\" ;;\n    shared) need=\"esp home\" ;;\n    dev) need= ;;\n    *) need=\"efi rootfs var\" ;;\n  esac\n  for n in $need; do\n    case $seen in *\":$n:\"*) ;; *) err \"efi-$2: SteamOS/partsets/$3 doesn'\\''t name $n\" ;; esac\n  done\n}\n# What slot $1 lacked on the source ($2) it may lack here, unless steamcl boots\n# it by that.\nlacked() {\n  echo \"steamos: warning: slot $1 had $2 on the source: restored so, and it boots nothing by GRUB\" >&2\n  if [ \"$1\" = \"$sel\" ] && ! ldr \"$1\" \"$3\"; then err \"slot $1, which steamcl boots, has no GRUB that boots\"; fi\n}\n# A slot'\\''s GRUB leads to that slot'\\''s own rootfs, kernel and initramfs: the\n# first linux line, the last search before it and the first initrd after it.\ngr() {\n  c=$3/EFI/steamos/grub.cfg\n  g=$3/EFI/steamos/grubx64.efi\n  [ -f \"$c\" ] || nocfg \"$1\" || err \"efi-$1: EFI/steamos/grub.cfg isn'\\''t there\"\n  if ! prog \"$g\"; then\n    if nogrub \"$1\"; then lacked \"$1\" \"no EFI/steamos/grubx64.efi\" \"$3\"; return 0; fi\n    if [ ! -f \"$g\" ]; then err \"efi-$1: EFI/steamos/grubx64.efi isn'\\''t there\"\n    elif badgrub \"$1\"; then lacked \"$1\" \"an EFI/steamos/grubx64.efi that isn'\\''t a valid x86-64 EFI program\" \"$3\"; return 0\n    else err \"efi-$1: EFI/steamos/grubx64.efi isn'\\''t a valid x86-64 EFI program\"; fi\n  fi\n  if [ ! -f \"$c\" ]; then\n    if nocfg \"$1\"; then lacked \"$1\" \"no EFI/steamos/grub.cfg\" \"$3\"; fi\n    return 0\n  fi\n  v=$(awk '\\''\n    { i = 1; if ($1 == \"steamenv_boot\") i = 2 }\n    $i == \"search\" && k == \"\" {\n      kind = \"\"; val = \"\"\n      for (j = i + 1; j <= NF; j++) {\n        if ($j == \"--fs-uuid\" || $j == \"-u\") kind = \"fs-uuid\"\n        else if ($j == \"--part-uuid\") kind = \"part-uuid\"\n        else if ($j == \"--label\" || $j == \"-l\") kind = \"label\"\n        else if ($j == \"--file\" || $j == \"-f\") kind = \"file\"\n        if ($j !~ /^-/) val = $j\n      }\n      gsub(/[\\042\\047]/, \"\", val)\n      if (kind != \"\") { sk = kind; sv = val }\n    }\n    $i == \"linux\" && k == \"\" { k = $(i + 1) }\n    $i == \"initrd\" && k != \"\" && ini == \"\" { for (j = i + 1; j <= NF; j++) ini = ini \" \" $j }\n    END { print sk; print sv; print k; print ini }'\\'' \"$c\")\n  sk=$(printf '\\''%s\\n'\\'' \"$v\" | sed -n 1p); sv=$(lc \"$(printf '\\''%s\\n'\\'' \"$v\" | sed -n 2p)\")\n  k=$(printf '\\''%s\\n'\\'' \"$v\" | sed -n 3p); i=$(printf '\\''%s\\n'\\'' \"$v\" | sed -n 4p)\n  case $sk in\n    fs-uuid) [ \"$sv\" = \"$(fsid \"$1\")\" ] || err \"efi-$1: grub.cfg searches for the filesystem $sv, not rootfs-$1'\\''s ($(fsid \"$1\"))\" ;;\n    part-uuid) [ \"$sv\" = \"$(pu \"rootfs-$1\")\" ] || err \"efi-$1: grub.cfg searches for the partition $sv, not rootfs-$1 ($(pu \"rootfs-$1\"))\" ;;\n    '\\'''\\'') err \"efi-$1: grub.cfg has no search before its linux line\" ;;\n    *) err \"efi-$1: grub.cfg searches by $sk ($sv), not for rootfs-$1\" ;;\n  esac\n  if [ -z \"$k\" ]; then err \"efi-$1: grub.cfg has no linux line\"; return 0; fi\n  [ -n \"$i\" ] || err \"efi-$1: grub.cfg has no initrd after its linux line\"\n  set -f\n  for p in $k $i; do\n    b=${p#\\(*\\)}\n    case $b in\n      /boot/*) [ -f \"$2$b\" ] || err \"efi-$1: grub.cfg'\\''s $b isn'\\''t on the restored rootfs-$1\" ;;\n      *) err \"efi-$1: grub.cfg'\\''s $p isn'\\''t in rootfs-$1'\\''s /boot\" ;;\n    esac\n  done\n  set +f\n}\nfor x in A B; do\n  if [ \"$x\" = \"$self\" ]; then r=$t; else r=$t/var/mnt; fi\n  for pf in all self other shared A B dev; do psf \"$r/efi/SteamOS/partsets\" \"$x\" \"$pf\"; done\n  gr \"$x\" \"$r\" \"$r/efi\"\n  if ldr \"$x\" \"$r/efi\"; then\n    echo \"steamos: warning: slot $x'\\''s boot record names its own loader ($lv), a valid EFI program: steamcl starts it, not GRUB, and where it leads isn'\\''t checked\" >&2\n  elif ownldr \"$x\"; then\n    err \"efi-$x: the loader its boot record names (${lv:-none}) isn'\\''t a valid x86-64 EFI program, as the dump'\\''s was\"\n  elif [ -n \"$lv\" ]; then\n    echo \"steamos: warning: the loader slot $x'\\''s boot record names ($lv) isn'\\''t a valid x86-64 EFI program on efi-$x: steamcl passes over it\" >&2\n  fi\ndone\n# The boot records, and the slot steamcl boots by its own rule: of the slots\n# with a loader (a program), the newest boot-requested-at first (a tie: B), image-invalid\n# ones after the rest, boot-other ones skipped (when all are, the last).\nrec() {\n  [ -f \"$t/esp/SteamOS/conf/$1.conf\" ] || return 1\n  awk '\\''\n    function num(x) { return (x ~ /^[0-9]+$/ && length(x) < 19) ? x : \"0\" }\n    /^[ \\t]*#/ { next }\n    { p = match($0, /[:=]/); if (!p) next\n      key = substr($0, 1, p - 1); v = substr($0, p + 1)\n      gsub(/^[ \\t]+|[ \\t\\r]+$/, \"\", key); gsub(/^[ \\t]+|[ \\t\\r]+$/, \"\", v)\n      if (key == \"image-invalid\") inv = v\n      else if (key == \"boot-requested-at\") at = v\n      else if (key == \"boot-other\") oth = v }\n    END { print (num(inv) + 0 != 0), num(at), (num(oth) + 0 != 0) }'\\'' \"$t/esp/SteamOS/conf/$1.conf\"\n}\nif ra=$(rec A); then a=1; else a=; ra=\"1 0 1\"; fi\nif rb=$(rec B); then b=1; else b=; rb=\"1 0 1\"; fi\n[ -n \"$a\" ] || err \"SteamOS/conf/A.conf isn'\\''t on the restored ESP\"\n[ -n \"$b\" ] || err \"SteamOS/conf/B.conf isn'\\''t on the restored ESP\"\nif [ -n \"$a\" ] && [ -n \"$b\" ]; then\n  set -- $ra $rb\n  if [ \"$self\" = A ]; then da=$t; db=$t/var/mnt; else da=$t/var/mnt; db=$t; fi\n  la=0; if prog \"$da/efi/EFI/steamos/grubx64.efi\" || ldr A \"$da/efi\"; then la=1; fi\n  lb=0; if prog \"$db/efi/EFI/steamos/grubx64.efi\" || ldr B \"$db/efi\"; then lb=1; fi\n  if [ \"$1\" -lt \"$4\" ] || { [ \"$1\" -eq \"$4\" ] && [ \"$2\" -gt \"$5\" ]; }; then one=A; two=B; o1=$3; else one=B; two=A; o1=$6; fi\n  now=$one\n  [ \"$o1\" = 0 ] || now=$two\n  if [ \"$la\" = 0 ]; then now=B; fi\n  if [ \"$lb\" = 0 ]; then now=A; fi\n  if [ \"$la$lb\" = 00 ]; then now=\"(none: neither has a loader)\"; fi\n  [ \"$now\" = \"$sel\" ] || err \"the restored boot records select slot $now, the dump'\\''s $sel (a backup taken across an update or a switch of slots?)\"\nfi\nfor f in \"$t\"/esp/efi/steamos/factory-reset/*.[cC][fF][gG]; do\n  [ ! -e \"$f\" ] || err \"a factory reset is asked for: ${f#\"$t/esp/\"} on the restored ESP\"\ndone\n[ -z \"$errs\" ] || { printf %s \"$errs\" >&2; echo \"steamos: $nbad mismatches between the GPT, the partsets, the boot records and the two slots in the restored tree\" >&2; exit 1; }\necho \"steamos: steamcl boots slot $sel; the partsets match the GPT, and each slot'\\''s GRUB leads to its own rootfs, kernel and initramfs\"\n'\n# var-A's /etc upper root: its trusted.overlay.origin names the source rootfs-A's /etc by inode, which the restore made anew; 3.8's initramfs mounts the overlay with the index on, which checks it (ESTALE otherwise): rewritten to the restored /etc's handle, nothing else changed, when it named the source's /etc; the copied-up entries the dump paired with their own lower files (below) get the restored files' handles the same way\nbko-holt ovl-origin --what 'SteamOS slot A'\\''s /etc overlay' --source 77:0701000000000000050000000000000009000000 --source-uuid bc000000-0000-4000-8000-000000000006 --entries - /mnt/bko-target/var/mnt/var/lib/overlays/etc/upper /mnt/bko-target/var/mnt/etc <<'EOF'\n[{\"path\":\".pwd.lock\",\"lower\":\".pwd.lock\",\"origin\":\"00fb29004dbc000000000040008000000000000006e705000000000000050000000000000009000000\"},{\"path\":\"atomic-update.conf.d\",\"lower\":\"atomic-update.conf.d\",\"origin\":\"00fb29004dbc0000000000400080000000000000061f07000000000000050000000000000009000000\"},{\"path\":\"cups\",\"lower\":\"cups\",\"origin\":\"00fb29004dbc0000000000400080000000000000063b07000000000000050000000000000009000000\"},{\"path\":\"cups/classes.conf\",\"lower\":\"cups/classes.conf\",\"origin\":\"00fb29004dbc0000000000400080000000000000063c07000000000000050000000000000009000000\"},{\"path\":\"cups/printers.conf\",\"lower\":\"cups/printers.conf\",\"origin\":\"00fb29004dbc0000000000400080000000000000064207000000000000050000000000000009000000\"},{\"path\":\"default\",\"lower\":\"default\",\"origin\":\"00fb29004dbc0000000000400080000000000000066403000000000000050000000000000009000000\"},{\"path\":\"machine-id\",\"lower\":\"machine-id\",\"origin\":\"00fb29004dbc000000000040008000000000000006e605000000000000050000000000000009000000\"},{\"path\":\"pacman.d\",\"lower\":\"pacman.d\",\"origin\":\"00fb29004dbc0000000000400080000000000000060801000000000000050000000000000009000000\"},{\"path\":\"pacman.d/gnupg\",\"lower\":\"pacman.d/gnupg\",\"origin\":\"00fb29004dbc0000000000400080000000000000060901000000000000050000000000000009000000\"},{\"path\":\"sddm.conf.d\",\"lower\":\"sddm.conf.d\",\"origin\":\"00fb29004dbc000000000040008000000000000006c006000000000000050000000000000009000000\"},{\"path\":\"ssh\",\"lower\":\"ssh\",\"origin\":\"00fb29004dbc0000000000400080000000000000069c05000000000000050000000000000009000000\"},{\"path\":\"ssh/sshd_config.d\",\"lower\":\"ssh/sshd_config.d\",\"origin\":\"00fb29004dbc0000000000400080000000000000069f05000000000000050000000000000009000000\"},{\"path\":\"steamos-atomupd\",\"lower\":\"steamos-atomupd\",\"origin\":\"00fb29004dbc0000000000400080000000000000066707000000000000050000000000000009000000\"},{\"path\":\"systemd\",\"lower\":\"systemd\",\"origin\":\"00fb29004dbc0000000000400080000000000000067003000000000000050000000000000009000000\"},{\"path\":\"systemd/system\",\"lower\":\"systemd/system\",\"origin\":\"00fb29004dbc0000000000400080000000000000068a03000000000000050000000000000009000000\"},{\"path\":\"systemd/system/multi-user.target.wants\",\"lower\":\"systemd/system/multi-user.target.wants\",\"origin\":\"00fb29004dbc0000000000400080000000000000068f03000000000000050000000000000009000000\"},{\"path\":\"xdg\",\"lower\":\"xdg\",\"origin\":\"00fb29004dbc000000000040008000000000000006ac05000000000000050000000000000009000000\"},{\"path\":\"xdg/autostart\",\"lower\":\"xdg/autostart\",\"origin\":\"00fb29004dbc000000000040008000000000000006c005000000000000050000000000000009000000\"}]\nEOF\n# var-B's /etc upper root: its trusted.overlay.origin names the source rootfs-B's /etc by inode, which the restore made anew; 3.8's initramfs mounts the overlay with the index on, which checks it (ESTALE otherwise): rewritten to the restored /etc's handle, nothing else changed, when it named the source's /etc; the copied-up entries the dump paired with their own lower files (below) get the restored files' handles the same way\nbko-holt ovl-origin --what 'SteamOS slot B'\\''s /etc overlay' --source 77:0501000000000000050000000000000009000000 --source-uuid bc000000-0000-4000-8000-000000000009 --entries - /mnt/bko-target/var/lib/overlays/etc/upper /mnt/bko-target/etc <<'EOF'\n[{\"path\":\".pwd.lock\",\"lower\":\".pwd.lock\",\"origin\":\"00fb29004dbc0000000000400080000000000000093905000000000000050000000000000009000000\"},{\"path\":\"atomic-update.conf.d\",\"lower\":\"atomic-update.conf.d\",\"origin\":\"00fb29004dbc0000000000400080000000000000096e06000000000000050000000000000009000000\"},{\"path\":\"brlapi.key\",\"lower\":\"brlapi.key\",\"origin\":\"00fb29004dbc0000000000400080000000000000098805000000000000050000000000000009000000\"},{\"path\":\"cups\",\"lower\":\"cups\",\"origin\":\"00fb29004dbc0000000000400080000000000000098a06000000000000050000000000000009000000\"},{\"path\":\"cups/classes.conf\",\"lower\":\"cups/classes.conf\",\"origin\":\"00fb29004dbc0000000000400080000000000000098b06000000000000050000000000000009000000\"},{\"path\":\"cups/printers.conf\",\"lower\":\"cups/printers.conf\",\"origin\":\"00fb29004dbc0000000000400080000000000000099106000000000000050000000000000009000000\"},{\"path\":\"cups/subscriptions.conf.O\",\"lower\":\"cups/subscriptions.conf\",\"origin\":\"00fb29004dbc0000000000400080000000000000099506000000000000050000000000000009000000\"},{\"path\":\"pacman.d\",\"lower\":\"pacman.d\",\"origin\":\"00fb29004dbc0000000000400080000000000000090601000000000000050000000000000009000000\"},{\"path\":\"pacman.d/gnupg\",\"lower\":\"pacman.d/gnupg\",\"origin\":\"00fb29004dbc0000000000400080000000000000090701000000000000050000000000000009000000\"},{\"path\":\"ssh\",\"lower\":\"ssh\",\"origin\":\"00fb29004dbc000000000040008000000000000009ee04000000000000050000000000000009000000\"},{\"path\":\"ssh/sshd_config.d\",\"lower\":\"ssh/sshd_config.d\",\"origin\":\"00fb29004dbc000000000040008000000000000009f304000000000000050000000000000009000000\"},{\"path\":\"steamos-atomupd\",\"lower\":\"steamos-atomupd\",\"origin\":\"00fb29004dbc0000000000400080000000000000097006000000000000050000000000000009000000\"},{\"path\":\"systemd\",\"lower\":\"systemd\",\"origin\":\"00fb29004dbc000000000040008000000000000009ff02000000000000050000000000000009000000\"},{\"path\":\"systemd/system\",\"lower\":\"systemd/system\",\"origin\":\"00fb29004dbc0000000000400080000000000000091c03000000000000050000000000000009000000\"},{\"path\":\"systemd/system/multi-user.target.wants\",\"lower\":\"systemd/system/multi-user.target.wants\",\"origin\":\"00fb29004dbc0000000000400080000000000000092103000000000000050000000000000009000000\"},{\"path\":\"xdg\",\"lower\":\"xdg\",\"origin\":\"00fb29004dbc000000000040008000000000000009ff04000000000000050000000000000009000000\"},{\"path\":\"xdg/autostart\",\"lower\":\"xdg/autostart\",\"origin\":\"00fb29004dbc0000000000400080000000000000092105000000000000050000000000000009000000\"}]\nEOF\n# NVRAM's entries for this partition and loader, from an earlier restore here, deleted\nbko-holt efi-dedupe /dev/sdq 1 '\\EFI\\steamos\\steamcl.efi'\nefibootmgr --quiet --create --disk /dev/sdq --part 1 --label SteamOS --loader '\\EFI\\steamos\\steamcl.efi'\n# this restore's log, where the restored system's /var/log is (an offload bind from home)\nbko-holt log-copy /mnt/bko-target /mnt/bko-target/home/.steamos/offload/var/log/bko-holt\n# the atimes this stage's reads changed, put back\nbash -c 'set -o pipefail; tdev=$(find /mnt/bko-target -maxdepth 0 -printf %D 2>/dev/null); { if [ ! -f /run/bko-holt/atimes.before.dev.gz ]; then :; elif { [ -n \"$tdev\" ] && [ \"$(find /mnt/bko-target/dev -maxdepth 0 -printf %D 2>/dev/null)\" = \"$tdev\" ]; }; then gzip -dc /run/bko-holt/atimes.before.dev.gz | LC_ALL=C comm -z -23 - <({ find /mnt/bko-target/dev -xdev -printf '\\''%D\\t%A@\\t%p\\0'\\''; true; } | ( LC_ALL=C; while IFS= read -r -d '\\'''\\'' r; do if [ \"${r%%$'\\''\\t'\\''*}\" = \"$tdev\" ]; then printf '\\''%s\\0'\\'' \"${r#*$'\\''\\t'\\''}\"; fi; done ) | LC_ALL=C sort -z); else printf '\\''%s\\n'\\'' '\\''atimes: /mnt/bko-target/dev: its atimes not put back: it is not on the restored file system now'\\'' >&2; fi && if [ ! -f /run/bko-holt/atimes.before.run.gz ]; then :; elif { [ -n \"$tdev\" ] && [ \"$(find /mnt/bko-target/run -maxdepth 0 -printf %D 2>/dev/null)\" = \"$tdev\" ]; }; then gzip -dc /run/bko-holt/atimes.before.run.gz | LC_ALL=C comm -z -23 - <({ find /mnt/bko-target/run -xdev -printf '\\''%D\\t%A@\\t%p\\0'\\''; true; } | ( LC_ALL=C; while IFS= read -r -d '\\'''\\'' r; do if [ \"${r%%$'\\''\\t'\\''*}\" = \"$tdev\" ]; then printf '\\''%s\\0'\\'' \"${r#*$'\\''\\t'\\''}\"; fi; done ) | LC_ALL=C sort -z); else printf '\\''%s\\n'\\'' '\\''atimes: /mnt/bko-target/run: its atimes not put back: it is not on the restored file system now'\\'' >&2; fi && gzip -dc /run/bko-holt/atimes.before.gz | LC_ALL=C comm -z -23 - <(find /mnt/bko-target \\( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \\) -prune -o -printf '\\''%A@\\t%p\\0'\\'' | LC_ALL=C sort -z); } | bko-holt atimes-back'\nmkdir -p /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000009\nmount -t btrfs -o subvolid=5 /dev/sdq5 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000009\n# the top level (subvolume 5) read-only, as the source's was\nbtrfs property set -ts /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000009 ro true\numount /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000009\nmkdir -p /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000006\nmount -t btrfs -o subvolid=5 /dev/sdq4 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000006\n# the top level (subvolume 5) read-only, as the source's was\nbtrfs property set -ts /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000006 ro true\numount /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000006\n\n# ---- close ----\numount --recursive /mnt/bko-target\n# other mount namespaces' copies of the target's mounts\nsh -c 'me=$(readlink /proc/self/ns/mnt); seen=\" $me \"; at() { awk -v t=/mnt/bko-target '\\''{ m = $5; if (m == t || length(m) > length(t) && substr(m, length(m) - length(t) + 1) == t) print m }'\\''; }; for f in /proc/[0-9]*/mountinfo; do grep -q '\\''/mnt/bko-target[ /]'\\'' \"$f\" 2>/dev/null || continue; p=${f#/proc/}; p=${p%/mountinfo}; ns=$(readlink /proc/$p/ns/mnt) || continue; case $seen in *\" $ns \"*) continue;; esac; echo \"unmounting /mnt/bko-target in $ns (pid $p, $(cat /proc/$p/comm))\"; for m in $(at <\"$f\"); do nsenter -t \"$p\" -m umount --recursive \"$m\" || true; done; [ \"$(readlink /proc/$p/ns/mnt 2>/dev/null)\" != \"$ns\" ] || seen=\"$seen$ns \"; done; awk '\\''{ for (i = 7; i < NF; i++) if ($i == \"-\") { if ($(i + 1) == \"nsfs\" && $4 ~ /^mnt:\\[/) print $4, $5; break } }'\\'' /proc/self/mountinfo | while read -r ns b; do case $seen in *\" $ns \"*) continue;; esac; seen=\"$seen$ns \"; ms=$(nsenter --mount=\"$b\" cat /proc/self/mountinfo | at); [ -n \"$ms\" ] || continue; echo \"unmounting /mnt/bko-target in $ns (bound at $b)\"; for m in $ms; do nsenter --mount=\"$b\" umount --recursive \"$m\" || true; done; done'\n\n# Nothing was written.  To run it: bko-holt load layout.json ... --through close --commit\n"
+}
+

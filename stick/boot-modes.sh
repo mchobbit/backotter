@@ -26,8 +26,18 @@
 # --guest DIR's disks (default BKO_WORK's vms/ubuntu26-uefi) up to a first stick, then boots
 # a second from RAM, pulls it, plugs the first in as another disk and restores from it with
 # the console's "Restore this PC" (--restore-otherdisk DIR; about 5 GiB in TMPDIR); and
-# uefi-boot-env boots a boot.env naming a harmless entry, then one naming bko-restore-ram,
-# which GRUB must ignore (--boot-env).  Every Linux mode also checks the image's menu and
+# uefi-boot-env boots a boot.env naming a harmless entry by its old path (an alias since
+# Other Options), then one naming bko-restore-ram, which GRUB must ignore (--boot-env);
+# bios-boot-env the same under BIOS, where the first boot also gets noise on the serial
+# line during GRUB's countdown, which must go on (boot-test.py's boot-env-serial-noise).
+# uefi-default-restore-2g and uefi-default-restore-4g boot the top "Restore this PC"
+# itself (boot-menu.md, "Automatic low-RAM mode"; --default-restore MIB) in a 2 GiB guest,
+# which must skip the RAM copy and run from the stick in low-RAM mode (the console's line,
+# the thread cap, zram all of RAM), and in a 4 GiB one, which must still run from RAM; both
+# need a --test image (its top items' console is on the serial line).
+# Every Linux mode also checks the image's menu (its top items Restore this PC, Back up
+# this PC and Other Options..., bko.lowmem=auto on those two only, every path the harness
+# boots) and
 # GRUB's menu on the serial line (boot-test.py).  For each,
 # boot-test.py (beside this script) writes OUT/boot-MODE.log (the serial console),
 # OUT/boot-MODE.out (its verdicts) and OUT/boot-MODE.rc (its exit status).  At most N
@@ -101,9 +111,9 @@ for m in "${MODES[@]}"; do
     bios-2stick|uefi-2stick|uefi-secureboot-2stick|uefi-2stick-oldmenu|\
     bios-toram|uefi-toram|uefi-secureboot-toram|bios-toram-lowmem|uefi-toram-lowmem|uefi-secureboot-toram-lowmem|\
     bios-toram-repo|uefi-toram-repo|uefi-secureboot-toram-repo|\
-    uefi-backup-ram|uefi-restore-ram-otherdisk|uefi-boot-env)
+    uefi-backup-ram|uefi-restore-ram-otherdisk|uefi-boot-env|bios-boot-env|uefi-default-restore-2g|uefi-default-restore-4g)
         [[ $P == linux ]] || { echo "boot-modes: $m is for the Linux image" >&2; exit 2; } ;;
-    *) echo "boot-modes: MODE: bios, uefi, uefi-secureboot, cdrom, cdrom-uefi, bios-2stick, uefi-2stick, uefi-secureboot-2stick, uefi-2stick-oldmenu, {bios,uefi,uefi-secureboot}-toram, {bios,uefi,uefi-secureboot}-toram-lowmem, {bios,uefi,uefi-secureboot}-toram-repo, uefi-backup-ram, uefi-restore-ram-otherdisk or uefi-boot-env, not '$m'" >&2; exit 2 ;;
+    *) echo "boot-modes: MODE: bios, uefi, uefi-secureboot, cdrom, cdrom-uefi, bios-2stick, uefi-2stick, uefi-secureboot-2stick, uefi-2stick-oldmenu, {bios,uefi,uefi-secureboot}-toram, {bios,uefi,uefi-secureboot}-toram-lowmem, {bios,uefi,uefi-secureboot}-toram-repo, uefi-backup-ram, uefi-restore-ram-otherdisk, {uefi,bios}-boot-env or uefi-default-restore-{2g,4g}, not '$m'" >&2; exit 2 ;;
     esac
 done
 [[ -f $IMG ]] || { echo "boot-modes: no $IMG" >&2; exit 2; }
@@ -202,6 +212,9 @@ boot() {
     uefi-backup-ram) mm=uefi; set -- --backup-ram "$@" ;;
     uefi-restore-ram-otherdisk) mm=uefi; set -- --restore-otherdisk "$GUEST" "$@" ;;
     uefi-boot-env) mm=uefi; set -- --boot-env "$@" ;;
+    bios-boot-env) mm=bios; set -- --boot-env "$@" ;;
+    uefi-default-restore-2g) mm=uefi; set -- --default-restore 2048 "$@" ;;
+    uefi-default-restore-4g) mm=uefi; set -- --default-restore 4096 "$@" ;;
     esac
     [[ $P != linux || ! $m =~ ^(uefi|.*-toram|.*-toram-repo)$ ]] || set -- --swap-disk "$@"
     [[ -z $ZDIR ]] || nozoo "$m" || set -- --zoo "$ZDIR" "$@"

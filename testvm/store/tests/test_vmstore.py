@@ -7,6 +7,7 @@ qcow2 images; elsewhere (the Mac) hand-built headers stand in.
 """
 
 import contextlib
+import errno
 import fcntl
 import hashlib
 import importlib.util
@@ -4354,6 +4355,720 @@ class TestDiskset(StoreTest):
         self.assertEqual((rc, f["skew"]), (0, 0), err)
         self.assertNotIn("ro-boot-zoo", f["latest"])
         self.assertNotIn("ro-boot-zoo", f["hosts"]["cage"]["guests"])
+
+
+# --- rebuild inputs (manifest kind "inputs", docs/design/iso-store.md) -------------------
+
+def can_reflink(d):
+    p = Path(d) / "probe"
+    p.write_bytes(b"x" * 4096)
+    try:
+        return vs.reflink_ok(p, Path(d))
+    finally:
+        p.unlink()
+
+
+class TestInputs(StoreTest):
+    """Rebuild inputs as entries in.NAME: published from a folder, materialized as reflink copies
+    with names and modes, linked into the inputs dir, held while a build runs, pruned on the
+    mirror only with VM_STORE_INPUTS_PRUNE=1 and fetched back from Bigfoot."""
+
+    def setUp(self):
+        super().setUp()
+        self.inputs = self.tmp / "rebuild-inputs"
+        self.inputs.mkdir()
+        self.hotfile = self.tmp / "keep-hot"
+        self.hotfile.write_text("# none\n")
+        env = {"VM_STORE_INPUTS_DIR": str(self.inputs), "VM_STORE_INPUTS_ATTIC": str(self.tmp / "attic"),
+               "VM_STORE_INPUTS_KEEP_HOT": str(self.hotfile), "VM_STORE_INPUTS_WT": str(self.tmp / "*-wt"),
+               "VM_STORE_INPUTS_PRUNE": "", "VM_STORE_INPUTS_CAP": "", "VM_STORE_INPUTS_HOT": "",
+               "VM_STORE_INPUTS_COPY": "" if can_reflink(self.tmp) else "full"}
+        p = mock.patch.dict(os.environ, env)
+        p.start()
+        self.addCleanup(p.stop)
+        self.src = self.tmp / "src"
+
+    def folder(self, name="mageia10", files=None):
+        d = self.src / name
+        d.mkdir(parents=True, exist_ok=True)
+        files = files or {"Mageia-10-x86_64.iso": (b"ISO" * 5000, 0o644),
+                          "SHA256SUMS": (b"sums\n", 0o664),
+                          "tools/run.sh": (b"#!/bin/sh\necho hi\n", 0o755),
+                          "copy-of.iso": (b"ISO" * 5000, 0o644)}
+        for rel, (data, mode) in files.items():
+            p = d / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+            p.chmod(mode)
+        return d
+
+    def publish(self, d, name=None, *extra, rc=0):
+        args = ["publish", "--from", str(d), "--inputs"] + ([name] if name else []) + list(extra)
+        got, out, err = self.run_vs(*args)
+        self.assertEqual(got, rc, err)
+        return out.split()[1] if got == 0 and out.split() else None
+
+    def bigfoot(self):
+        self.bf_stage.mkdir(parents=True)
+        self.assertEqual(self.run_vs("init", "--bigfoot")[0], 0, self.last_err)
+
+    def age(self, root, days=30):
+        for o in os.listdir(root / "used"):
+            t = time.time() - days * 86400
+            os.utime(root / "used" / o, (t, t))
+
+    # --- section 1.4: which files ---
+
+    def test_input_files_rules(self):
+        quiet = contextlib.redirect_stderr(io.StringIO())       # input_files says what it skips
+        quiet.__enter__()
+        self.addCleanup(quiet.__exit__, None, None, None)
+        d = self.folder("f", {"a.iso": (b"a", 0o644), "sub/b.img": (b"b", 0o644), ".hidden": (b"h", 0o644),
+                              "x/study.txt": (b"x", 0o644), "try2/t": (b"t", 0o644), "dl.log": (b"l", 0o644),
+                              "c.iso": (b"c", 0o644), "c.iso.part": (b"cp", 0o644), "fetch.pid": (b"999999999\n", 0o644),
+                              "qubes-bko-1a2b.iso": (b"q", 0o644), "qubes-bko-1a2b.iso.sha256": (b"q", 0o644),
+                              "p-auto-part-9f.iso": (b"p", 0o644), "notes.joined": (b"j", 0o644)})
+        self.assertEqual(vs.input_files(d), ["a.iso", "sub/b.img"])
+        self.assertEqual(vs.input_files(d, include=["x/study.txt", "c.iso"]), ["a.iso", "c.iso", "sub/b.img", "x/study.txt"])
+        self.assertEqual(vs.input_files(d, exclude=["sub"]), ["a.iso"])
+        # refusals: a live download, a symlink, a guest's recovery key
+        (d / "fetch.pid").write_text(f"{os.getpid()}\n")
+        with self.assertRaisesRegex(vs.StoreError, "a download runs"):
+            vs.input_files(d)
+        (d / "fetch.pid").unlink()
+        (d / "big.iso.part.3").write_bytes(b"z")
+        with self.assertRaisesRegex(vs.StoreError, "split download"):
+            vs.input_files(d)
+        (d / "big.iso.part.3").unlink()
+        (d / "link.iso").symlink_to("a.iso")
+        with self.assertRaisesRegex(vs.StoreError, "symlink"):
+            vs.input_files(d)
+        self.assertEqual(vs.input_files(d, exclude=["link.iso"]), ["a.iso", "sub/b.img"])
+        (d / "link.iso").unlink()
+        (d / "x" / "dangling").symlink_to("nowhere")                # inside a skipped dir: skipped
+        self.assertEqual(vs.input_files(d), ["a.iso", "sub/b.img"])
+        (d / "uc24-fde.recovery").write_bytes(b"k")
+        with self.assertRaisesRegex(vs.StoreError, "recovery key"):
+            vs.input_files(d)
+        # the study and scratch dirs only at the top: Slackware's tree has its X series in slackware64/x
+        t = self.folder("slackware15", {"slackware64/x/xorg.txz": (b"x", 0o644), "slackware64/a/bash.txz": (b"a", 0o644),
+                                        "x/notes": (b"n", 0o644)})
+        self.assertEqual(vs.input_files(t), ["slackware64/a/bash.txz", "slackware64/x/xorg.txz"])
+        # a top .vm-store.json is a live dir's record name: never taken, --include or not
+        (t / ".vm-store.json").write_text("{}")
+        self.assertEqual(vs.input_files(t, include=[".vm-store.json"]), ["slackware64/a/bash.txz", "slackware64/x/xorg.txz"])
+
+    # --- sections 1.1-1.3: publish ---
+
+    def test_publish_manifest_vid_modes_and_dedupe(self):
+        d = self.folder()
+        fake = FakeFarm({"m@cage.local": all_ok})
+        with mock.patch.object(vs, "run_lines", fake), \
+                mock.patch.dict(os.environ, {"VM_STORE_CACHE_HOSTS": "cage=m@cage.local"}):
+            rc, out, err = self.run_vs("publish", "--from", str(d), "--inputs", "--note", "first")
+        self.assertEqual(rc, 0, err)
+        name, vid = out.split()
+        self.assertEqual(name, "in.mageia10")                      # in. + the folder's name
+        self.assertTrue(vs.VID_RE.fullmatch(vid) and vid[0] == "i", vid)
+        self.assertEqual(fake.calls, [])
+        self.assertIn("in.mageia10: rebuild inputs: no cache host links it", err)
+        m = self.manifest(self.mirror, "in.mageia10")
+        self.assertEqual((m["kind"], m["disks"], m["note"], m["filter"]), ("inputs", [], "first",
+                                                                          {"include": [], "exclude": []}))
+        self.assertEqual(sorted(m["files"]), ["Mageia-10-x86_64.iso", "SHA256SUMS", "copy-of.iso", "tools/run.sh"])
+        self.assertEqual({r: f["mode"] for r, f in m["files"].items()},
+                         {"Mageia-10-x86_64.iso": "0644", "SHA256SUMS": "0664", "copy-of.iso": "0644", "tools/run.sh": "0755"})
+        self.assertEqual(m["files"]["copy-of.iso"]["object"], m["files"]["Mageia-10-x86_64.iso"]["object"])
+        objs = sorted(os.listdir(self.mirror / "objects"))
+        self.assertEqual(len([o for o in objs if o.endswith(".file")]), 3)  # identical bytes: one object
+        for o in objs:
+            if o.endswith(".file"):
+                self.assertEqual(stat_mode(self.mirror / "objects" / o), 0o400)
+                self.assertEqual(sha(self.mirror / "objects" / o), vs.OBJ_RE.fullmatch(o)[1])
+        self.assertEqual(self.latest(self.mirror, "in.mageia10"), vid)
+        self.assertEqual(vs.nonguests(vs.Store(self.mirror, vs.Config(os.environ))), {"in.mageia10": "inputs"})
+        # the same tree again: nothing new
+        self.assertEqual(self.publish(d, "in.mageia10"), vid)
+        self.assertIn("already published", self.last_err)
+        # a changed folder is a new version, and latest always moves to it (no --set-latest)
+        (d / "SHA256SUMS").write_bytes(b"other sums\n")
+        v2 = self.publish(d, "in.mageia10")
+        self.assertNotEqual(v2, vid)
+        self.assertEqual(self.latest(self.mirror, "in.mageia10"), v2)
+        # a mode change is a new version too
+        (d / "SHA256SUMS").chmod(0o644)
+        self.assertNotIn(self.publish(d, "in.mageia10"), (vid, v2))
+        self.assertEqual(self.run_vs("verify")[0], 0, self.last_err)
+        rc, out, _ = self.run_vs("list", "in.mageia10", "--json")
+        rows = json.loads(out)["in.mageia10"]
+        self.assertEqual({r["kind"] for r in rows}, {"inputs"})
+        first = next(r for r in rows if r["version"] == vid)
+        self.assertEqual(first["bytes"], 2 * 15000 + 5 + len(b"#!/bin/sh\necho hi\n"))
+
+    def test_publish_refusals(self):
+        d = self.folder()
+        self.assertEqual(self.run_vs("publish", "--inputs", "in.x")[0], 2)            # --inputs goes with --from
+        self.assertEqual(self.run_vs("publish", "--from", str(d), "--inputs", "--diskset", "in.x")[0], 2)
+        self.assertEqual(self.run_vs("publish", "g1", "--include", "*")[0], 2)
+        self.assertEqual(self.publish(d, "mageia10", rc=2), None)                   # no in. prefix
+        self.assertIn("in.NAME", self.last_err)
+        (d / "k.recovery").write_bytes(b"k")
+        self.publish(d, "in.mageia10", rc=1)
+        self.assertIn("recovery key", self.last_err)
+        self.assertFalse((self.mirror / "guests" / "in.mageia10" / "latest").exists())
+        self.publish(d, "in.mageia10", "--exclude", "*.recovery")
+        self.assertEqual(self.manifest(self.mirror, "in.mageia10")["filter"]["exclude"], ["*.recovery"])
+        # a name keeps one kind
+        g = self.guest("in.guest")
+        self.assertEqual(self.run_vs("publish", "in.guest")[0], 0, self.last_err)
+        self.publish(g, "in.guest", rc=1)
+        self.assertIn("in.guest's latest is a guest, not a inputs", self.last_err)
+        # publish runs on the mirror only
+        self.init_cache()
+        rc, _, err = self.run_vs("publish", "--from", str(d), "--inputs", "in.y", root=self.cache)
+        self.assertEqual(rc, 1, err)
+
+    # --- section 1.5: materialize, the record, 0555 dirs, rebuild of a changed copy ---
+
+    def test_link_on_the_mirror_makes_named_copies(self):
+        d = self.folder()
+        vid = self.publish(d)
+        rc, out, err = self.run_vs("link", "--inputs", "in.mageia10")
+        self.assertEqual((rc, out.split()), (0, ["in.mageia10", vid]), err)
+        link = self.inputs / "mageia10"
+        leaf = self.mirror / "live" / "in.mageia10" / vid / "in.mageia10"
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(os.path.realpath(link), str(leaf))
+        for rel in ("Mageia-10-x86_64.iso", "SHA256SUMS", "tools/run.sh", "copy-of.iso"):
+            p = link / rel
+            self.assertTrue(p.is_file() and not p.is_symlink(), rel)
+            self.assertEqual(sha(p), sha(d / rel))
+            self.assertEqual(stat_mode(p), stat_mode(d / rel), rel)
+            self.assertEqual(os.path.basename(os.path.realpath(p)), os.path.basename(rel))
+        self.assertTrue(os.access(link / "tools/run.sh", os.X_OK))
+        self.assertEqual((stat_mode(leaf), stat_mode(leaf / "tools")), (0o555, 0o555))
+        self.assertFalse((leaf / "image-state").exists())
+        rec = json.loads((leaf / ".vm-store.json").read_text())
+        self.assertEqual((rec["kind"], rec["version"]), ("inputs", vid))
+        self.assertEqual(rec["files"]["SHA256SUMS"]["size"], 5)
+        if not IS_ROOT:
+            with self.assertRaises(PermissionError):
+                (leaf / "new-file").write_bytes(b"no")           # a builder can't add files there
+        # a cp of a copy is writable; the copies are writable by their owner (modes as published)
+        shutil.copy(link / "SHA256SUMS", self.tmp / "mine")
+        (self.tmp / "mine").write_bytes(b"ok")
+        # the mirror stamps inputs (section 1.7)
+        self.assertTrue(set(vs.manifest_objects(self.manifest(self.mirror, "in.mageia10"))) <= set(os.listdir(self.mirror / "used")))
+        # again: nothing to do; --dry-run says so
+        rc, out, err = self.run_vs("link", "--inputs", "in.mageia10")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("already links", err)
+        # a guest link refuses inputs, and link --inputs a real folder without --adopt
+        self.init_cache()
+        rc, _, err = self.run_vs("link", "in.mageia10", root=self.cache)
+        self.assertEqual(rc, 1, err)
+        self.assertIn("link --inputs in.mageia10", err)
+        real = self.folder("other")
+        shutil.copytree(real, self.inputs / "other")
+        self.publish(real)
+        rc, _, err = self.run_vs("link", "--inputs", "in.other")
+        self.assertEqual(rc, 1, err)
+        self.assertIn("unpublished inputs", err)
+        self.assertTrue((self.inputs / "other").is_dir() and not (self.inputs / "other").is_symlink())
+        self.assertEqual(self.run_vs("link", "--adopt", "in.other")[0], 2)            # --adopt goes with --inputs
+        # publish --from the inputs dir's link: named by the link (in.mageia10), not by where it leads
+        rc, out, err = self.run_vs("publish", "--from", str(link), "--inputs")
+        self.assertEqual((rc, out.split()), (0, ["in.mageia10", vid]), err)
+
+    def test_an_inputs_publish_whose_shared_object_went_meanwhile_publishes_nothing(self):
+        d = self.folder()
+        vid = self.publish(d)
+        st = vs.Store(self.mirror, vs.Config(os.environ))
+        m = self.manifest(self.mirror, "in.mageia10")
+        m2 = dict(m, version="i0123456789abcdef")
+        gone = m["files"]["SHA256SUMS"]["object"]
+        (st.obj(gone)).unlink()                   # a prune took it after the publish deduped it
+        tmp = st.incoming / "tmp.x"
+        tmp.write_bytes(b"new")
+        with self.assertRaisesRegex(vs.StoreError, "went meanwhile"):
+            vs.commit_version(st, "in.mageia10", "i0123456789abcdef", m2, [(tmp, "sha256-" + "0" * 64 + ".file")],
+                              True, whole=True)
+        self.assertFalse(tmp.exists())
+        self.assertFalse((st.vdir("in.mageia10") / "i0123456789abcdef.json").exists())
+        self.assertEqual(self.latest(self.mirror, "in.mageia10"), vid)
+
+    def test_a_changed_copy_is_rebuilt_unless_held(self):
+        d = self.folder()
+        vid = self.publish(d)
+        self.assertEqual(self.run_vs("link", "--inputs", "in.mageia10")[0], 0, self.last_err)
+        p = self.inputs / "mageia10" / "SHA256SUMS"
+        p.write_bytes(b"a builder wrote this\n")
+        rc, out, err = self.run_vs("verify")
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("live copy SHA256SUMS changed", out)
+        self.assertEqual(self.run_vs("link", "--inputs", "in.mageia10")[0], 0, self.last_err)
+        self.assertIn("rebuilt 1 changed live copy", self.last_err)
+        self.assertEqual(p.read_bytes(), b"sums\n")
+        self.assertEqual(stat_mode(p), 0o664)
+        self.assertEqual(self.run_vs("verify", "--deep")[0], 0, self.last_err)
+        # same size, same mtime, other bytes: only --deep finds it
+        st = os.stat(p)
+        p.write_bytes(b"SUMS\n")
+        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.assertEqual(self.run_vs("verify")[0], 0, self.last_err)
+        rc, out, _ = self.run_vs("verify", "--deep")
+        self.assertEqual(rc, 1)
+        self.assertIn("its bytes aren't", out)
+        # a live hold leaves a changed copy alone (the build may be using it)
+        self.assertEqual(self.run_vs("hold", f"in.mageia10@{vid}", "build1", "--pid", str(os.getpid()))[0], 0,
+                         self.last_err)
+        p.write_bytes(b"in use\n")
+        rc, out, err = self.run_vs("ensure", "in.mageia10", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["changed"], ["SHA256SUMS"])
+        self.assertIn("held by build1", err)
+        self.assertEqual(p.read_bytes(), b"in use\n")
+        self.assertEqual(self.run_vs("release", "build1")[0], 0)
+        self.assertEqual(self.run_vs("ensure", "in.mageia10")[0], 0, self.last_err)
+        self.assertEqual(p.read_bytes(), b"sums\n")
+
+    def test_reflink_refusal_stops_materialize(self):
+        if can_reflink(self.tmp):
+            self.skipTest("this file system reflinks")
+        d = self.folder()
+        self.publish(d)
+        with mock.patch.dict(os.environ, {"VM_STORE_INPUTS_COPY": ""}):
+            rc, _, err = self.run_vs("ensure", "in.mageia10")
+        self.assertEqual(rc, 1, err)
+        self.assertIn("refused the clone", err)
+        self.assertIn("VM_STORE_INPUTS_COPY=full", err)
+        self.assertFalse((self.mirror / "live" / "in.mageia10" / self.latest(self.mirror, "in.mageia10")).exists())
+        with mock.patch.dict(os.environ, {"VM_STORE_INPUTS_COPY": "bogus"}):
+            self.assertEqual(self.run_vs("ensure", "in.mageia10")[0], 2)
+
+    # --- sections 1.6, 1.7: caches, holds, gc removes the link ---
+
+    def test_cache_fetches_links_holds_and_gc_evicts_with_the_link(self):
+        d = self.folder()
+        vid = self.publish(d)
+        self.init_cache(cap="10G")
+        cin = self.tmp / "cache-inputs"
+        child = subprocess.Popen(["sleep", "300"])
+        self.addCleanup(lambda: (child.kill(), child.wait()))
+        with mock.patch.dict(os.environ, {"VM_STORE_INPUTS_DIR": str(cin)}):
+            rc, out, err = self.run_vs("link", "--inputs", "in.mageia10", "--hold", "rb1", "--pid", str(child.pid),
+                                       root=self.cache)
+            self.assertEqual((rc, out.split()), (0, ["in.mageia10", vid]), err)
+            self.assertTrue(any("objects/sha256-" in c["src"] for c in self.rsync_calls()))
+            self.assertEqual(sha(cin / "mageia10" / "copy-of.iso"), sha(d / "copy-of.iso"))
+            self.assertTrue((self.cache / "holds" / "in.mageia10" / "rb1").is_file())
+            self.age(self.cache)
+            with mock.patch.dict(os.environ, {"VM_STORE_CAP": "1K"}):
+                rc, out, err = self.run_vs("gc", root=self.cache)
+            self.assertEqual(rc, 4, out + err)                    # the held version can't go
+            self.assertIn("held by rb1", out + err)
+            self.assertTrue((cin / "mageia10").is_symlink())
+            st = self.run_vs("status", "--inputs", "--json", root=self.cache)[1]
+            self.assertEqual(json.loads(st)["inputs"]["in.mageia10"]["versions"][vid]["held"], ["rb1"])
+            child.kill()
+            child.wait()                                        # the build ended (or crashed): its hold too
+            with mock.patch.dict(os.environ, {"VM_STORE_CAP": "1K"}):
+                rc, out, err = self.run_vs("gc", root=self.cache)
+            self.assertEqual(rc, 0, out + err)
+            self.assertFalse(os.path.lexists(cin / "mageia10"), err)    # gone with the version
+            self.assertFalse((self.cache / "live" / "in.mageia10" / vid).exists())
+            self.assertFalse((self.cache / "holds" / "in.mageia10" / "rb1").exists())   # the dead hold too
+            self.assertEqual(self.run_vs("verify", root=self.cache)[0], 0, self.last_err)
+            # a link held at its version isn't moved to a newer one
+            self.assertEqual(self.run_vs("link", "--inputs", "in.mageia10", root=self.cache)[0], 0, self.last_err)
+            self.assertEqual(self.run_vs("hold", "in.mageia10", "rb2", "--hours", "1", root=self.cache)[0], 0)
+            (d / "SHA256SUMS").write_bytes(b"new\n")
+            v2 = self.publish(d)
+            rc, out, err = self.run_vs("link", "--inputs", "in.mageia10", root=self.cache)
+            self.assertEqual((rc, out.split()), (0, ["in.mageia10", vid]), err)
+            self.assertIn("held by rb2", err)
+            self.assertEqual(self.run_vs("release", "rb2", root=self.cache)[1].split(), ["in.mageia10", "rb2"])
+            rc, out, err = self.run_vs("link", "--inputs", "in.mageia10", root=self.cache)
+            self.assertEqual((rc, out.split()), (0, ["in.mageia10", v2]), err)
+            self.assertEqual((cin / "mageia10" / "SHA256SUMS").read_bytes(), b"new\n")
+
+    def test_a_cache_keeps_a_pinned_link_past_a_day_while_under_its_cap(self):
+        d = self.folder()
+        vid = self.publish(d)
+        self.init_cache(cap="10G")
+        cin = self.tmp / "cache-inputs"
+        with mock.patch.dict(os.environ, {"VM_STORE_INPUTS_DIR": str(cin)}):
+            rc, out, err = self.run_vs("link", "--inputs", f"in.mageia10@{vid}", root=self.cache)
+            self.assertEqual(rc, 0, err)
+            self.assertFalse((self.cache / "guests" / "in.mageia10" / "latest").exists())   # pinned: none cached
+            self.age(self.cache, days=2)
+            rc, out, err = self.run_vs("gc", "--prune-only", root=self.cache)
+            self.assertEqual(rc, 0, out + err)
+            self.assertTrue((cin / "mageia10").is_symlink(), out + err)     # no retention for a cache's inputs
+            self.assertTrue((self.cache / "live" / "in.mageia10" / vid).is_dir())
+            self.assertEqual(self.run_vs("gc", root=self.cache)[0], 0, self.last_err)
+            self.assertTrue((cin / "mageia10").is_symlink())               # under its cap: stays
+            # an older version stays too, until the cap needs its room
+            (d / "SHA256SUMS").write_bytes(b"new\n")
+            v2 = self.publish(d)
+            self.assertEqual(self.run_vs("link", "--inputs", "in.mageia10", root=self.cache)[0], 0, self.last_err)
+            self.age(self.cache, days=2)
+            self.assertEqual(self.run_vs("gc", root=self.cache)[0], 0, self.last_err)
+            self.assertTrue((self.cache / "live" / "in.mageia10" / vid).is_dir())
+            self.assertTrue((self.cache / "live" / "in.mageia10" / v2).is_dir())
+
+    def test_cache_gc_frees_an_evicted_inputs_live_dir_at_once(self):
+        # A reflink file system, by a free() that counts each distinct file's bytes once (an
+        # object and its live copy share their extents): an evicted object frees nothing until
+        # its live dir goes, so gc must take that at once and read free again.
+        big = b"I" * (4 << 20)
+        d = self.folder("mageia10", {"a.iso": (big, 0o644)})
+        self.publish(d)
+        self.init_cache(cap="10G")
+        cin = self.tmp / "cache-inputs"
+        base = 100 << 20
+
+        def free(_p):
+            seen = {}
+            for top in (self.cache / "objects", self.cache / "live"):
+                for dp, _, fns in os.walk(top):
+                    for f in fns:
+                        p = os.path.join(dp, f)
+                        if not os.path.islink(p) and not f.startswith("."):
+                            seen[sha(p)] = os.path.getsize(p)
+            return base - sum(seen.values())
+        with mock.patch.dict(os.environ, {"VM_STORE_INPUTS_DIR": str(cin), "VM_STORE_INPUTS_COPY": ""}):
+            with mock.patch.object(vs, "reflink_ok", lambda *a: True), \
+                    mock.patch.object(vs, "copy_file", lambda s, t, how="auto": (shutil.copyfile(s, t), "reflink")[1]):
+                self.assertEqual(self.run_vs("link", "--inputs", "in.mageia10", root=self.cache)[0], 0, self.last_err)
+            self.age(self.cache, days=3)
+            floor = base - (4 << 20) - (1 << 20)
+            with mock.patch.object(vs, "free_bytes", free), \
+                    mock.patch.dict(os.environ, {"VM_STORE_ROOT": str(self.cache), "VM_STORE_FLOOR": str(floor)}):
+                cfg = vs.Config()
+                st = vs.Store(cfg.root, cfg)
+                with contextlib.redirect_stderr(io.StringIO()), st.lock():
+                    plan = vs.gc(cfg, st, need=2 << 20, protect=set(), keep=None)
+            self.assertEqual(plan["free"], base)
+            self.assertFalse(os.path.lexists(cin / "mageia10"))
+
+    def test_a_qemu_reading_a_live_copy_keeps_its_version(self):
+        d = self.folder()
+        vid = self.publish(d)
+        self.init_cache(cap="10G")
+        cin = self.tmp / "cache-inputs"
+        with mock.patch.dict(os.environ, {"VM_STORE_INPUTS_DIR": str(cin)}):
+            self.assertEqual(self.run_vs("link", "--inputs", "in.mageia10", root=self.cache)[0], 0, self.last_err)
+            self.age(self.cache)
+            release = self.hold(cin / "mageia10" / "Mageia-10-x86_64.iso", 100)     # a cdrom, unheld
+            with mock.patch.dict(os.environ, {"VM_STORE_CAP": "1K"}):
+                rc, out, err = self.run_vs("gc", root=self.cache)
+            self.assertEqual(rc, 4, out + err)
+            self.assertIn("qemu lock on", out + err)
+            self.assertTrue((self.cache / "live" / "in.mageia10" / vid).is_dir())
+            release()
+            with mock.patch.dict(os.environ, {"VM_STORE_CAP": "1K"}):
+                self.assertEqual(self.run_vs("gc", root=self.cache)[0], 0, self.last_err)
+            self.assertFalse(os.path.lexists(cin / "mageia10"))
+
+    def test_adopt_refuses_an_attic_a_folder_cant_be_renamed_into(self):
+        d = self.folder()
+        self.publish(d)
+        self.init_cache(cap="10G")
+        cin = self.tmp / "cache-inputs"
+        cin.mkdir()
+        shutil.copytree(d, cin / "mageia10")
+        real_rename = os.rename
+
+        def rename(a, b, *k):                  # a bind mount: EXDEV out of it, on one file system
+            if str(a).startswith(str(cin)) and not str(b).startswith(str(cin)):
+                raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
+            return real_rename(a, b, *k)
+        with mock.patch.dict(os.environ, {"VM_STORE_INPUTS_DIR": str(cin)}), mock.patch.object(vs.os, "rename", rename):
+            rc, out, err = self.run_vs("link", "--inputs", "--adopt", "in.mageia10", root=self.cache)
+        self.assertEqual(rc, 1, err)
+        self.assertIn("VM_STORE_INPUTS_ATTIC must be on the inputs dir's own mount; nothing adopted", err)
+        self.assertEqual([o for o in os.listdir(self.cache / "objects") if o.endswith(".file")], [])
+        self.assertTrue((cin / "mageia10").is_dir() and not (cin / "mageia10").is_symlink())
+        self.assertEqual([n for n in os.listdir(cin) if n.startswith(".")], [])
+
+    def test_no_such_entry(self):
+        rc, _, err = self.run_vs("link", "--inputs", "in.nosuch")
+        self.assertEqual(rc, 6, err)
+        self.init_cache()
+        rc, _, err = self.run_vs("link", "--inputs", "in.nosuch", root=self.cache)
+        self.assertEqual(rc, 6, err)                              # Chopin answered: no such entry
+        self.assertEqual(self.run_vs("link", "--inputs", "nosuch", root=self.cache)[0], 2)
+        rc, _, err = self.run_vs("hold", "in.nosuch", "t")
+        self.assertEqual(rc, 6, err)
+
+    def test_adopt_a_matching_folder_fetches_nothing(self):
+        d = self.folder()
+        vid = self.publish(d)
+        self.init_cache(cap="10G")
+        cin = self.tmp / "cache-inputs"
+        cin.mkdir()
+        shutil.copytree(d, cin / "mageia10")
+        (cin / "mageia10" / "dl.log").write_text("a log: skipped, as at publish\n")
+        with mock.patch.dict(os.environ, {"VM_STORE_INPUTS_DIR": str(cin),
+                                          "VM_STORE_INPUTS_ATTIC": str(self.tmp / "cattic")}):
+            rc, out, err = self.run_vs("link", "--inputs", "--adopt", "in.mageia10", "--dry-run", root=self.cache)
+            self.assertEqual(rc, 0, err)
+            self.assertTrue((cin / "mageia10").is_dir() and not (cin / "mageia10").is_symlink())
+            rc, out, err = self.run_vs("link", "--inputs", "--adopt", "in.mageia10", root=self.cache)
+            self.assertEqual((rc, out.split()), (0, ["in.mageia10", vid]), err)
+            self.assertEqual([c for c in self.rsync_calls() if "objects/sha256-" in c["src"]], [])   # nothing fetched
+            self.assertTrue((cin / "mageia10").is_symlink())
+            self.assertTrue((self.tmp / "cattic" / "mageia10" / "dl.log").is_file())
+            self.assertEqual(sha(cin / "mageia10" / "copy-of.iso"), sha(d / "copy-of.iso"))
+            self.assertEqual(self.run_vs("verify", root=self.cache)[0], 0, self.last_err)
+            # a folder that differs is refused, nothing changed
+            shutil.copytree(d, cin / "other")
+            other = self.folder("other")
+            self.publish(other)
+            (cin / "other" / "extra.iso").write_bytes(b"e")
+            (cin / "other" / "SHA256SUMS").write_bytes(b"SUMS\n")
+            rc, out, err = self.run_vs("link", "--inputs", "--adopt", "in.other", root=self.cache)
+            self.assertEqual(rc, 1, err)
+            self.assertIn("extra.iso: here, not in", err)
+            self.assertIn("SHA256SUMS: other bytes", err)
+            self.assertTrue((cin / "other").is_dir() and not (cin / "other").is_symlink())
+            self.assertFalse((self.tmp / "cattic" / "other").exists())
+
+    def test_adopt_on_the_mirror(self):
+        d = self.folder()
+        vid = self.publish(d)
+        shutil.copytree(d, self.inputs / "mageia10")
+        rc, out, err = self.run_vs("link", "--inputs", "--adopt", "in.mageia10")
+        self.assertEqual((rc, out.split()), (0, ["in.mageia10", vid]), err)
+        self.assertTrue((self.inputs / "mageia10").is_symlink())
+        self.assertTrue((self.tmp / "attic" / "mageia10" / "copy-of.iso").is_file())
+
+    # --- sections 1.7, 3.2: the mirror's retention, inputs_cap, fetch-back ---
+
+    def test_mirror_prunes_only_when_switched_on_and_fetches_back(self):
+        self.bigfoot()
+        d = self.folder()
+        vid = self.publish(d)
+        self.assertEqual(self.run_vs("link", "--inputs", "in.mageia10")[0], 0, self.last_err)
+        objs = vs.manifest_objects(self.manifest(self.mirror, "in.mageia10"))
+        # unpushed: kept even when pruning is on
+        self.age(self.mirror)
+        with mock.patch.dict(os.environ, {"VM_STORE_INPUTS_PRUNE": "1"}):
+            rc, out, err = self.run_vs("gc")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("unpushed", out)
+        self.assertEqual(self.run_vs("push", "--now")[0], 0, self.last_err)
+        # the default (VM_STORE_INPUTS_PRUNE=0): nothing of it is pruned, latest or not
+        self.assertEqual(self.run_vs("gc")[0], 0, self.last_err)
+        self.assertTrue(all((self.mirror / "objects" / o).exists() for o in objs))
+        # used within VM_STORE_INPUTS_HOT: kept
+        with mock.patch.dict(os.environ, {"VM_STORE_INPUTS_PRUNE": "1"}):
+            self.assertEqual(self.run_vs("ensure", "in.mageia10")[0], 0)
+            rc, out, err = self.run_vs("gc")
+            self.assertIn("VM_STORE_INPUTS_HOT", out)
+            self.assertTrue(all((self.mirror / "objects" / o).exists() for o in objs))
+            # on the keep-hot list: kept however cold
+            self.age(self.mirror)
+            self.hotfile.write_text("in.mage*\n")
+            rc, out, err = self.run_vs("gc")
+            self.assertIn("on keep-hot", out)
+            self.assertTrue(all((self.mirror / "objects" / o).exists() for o in objs))
+            self.hotfile.write_text("")
+            # cold, whole on Bigfoot: pruned, latest though it is; its link and live dir go
+            rc, out, err = self.run_vs("gc")
+            self.assertEqual(rc, 0, out + err)
+            self.assertIn(f"pruned in.mageia10@{vid}", out)
+        self.assertFalse(any((self.mirror / "objects" / o).exists() for o in objs))
+        self.assertTrue((self.mirror / "guests" / "in.mageia10" / "versions" / f"{vid}.pruned").exists())
+        self.assertFalse(os.path.lexists(self.inputs / "mageia10"))
+        self.assertFalse((self.mirror / "live" / "in.mageia10" / vid).exists())
+        self.assertEqual(self.run_vs("verify")[0], 0, self.last_err)
+        self.assertEqual(self.run_vs("verify", "--where", "bigfoot")[0], 0, self.last_err)
+        # Bigfoot's pool not readable: no fetch, and the message says so
+        with mock.patch.dict(os.environ, {"FAKE_ZPOOL_HEALTH": "SUSPENDED"}):
+            rc, _, err = self.run_vs("link", "--inputs", "in.mageia10")
+        self.assertEqual(rc, 1, err)
+        self.assertIn("only on Bigfoot and Bigfoot's pool is not readable", err)
+        # ssh to Bigfoot failing: the same words (section 3.1)
+        with mock.patch.object(vs, "bigfoot_gate", side_effect=vs.Unreachable("ssh: bigfoot: No route to host")):
+            rc, _, err = self.run_vs("link", "--inputs", "in.mageia10")
+        self.assertEqual(rc, 1, err)
+        self.assertIn("only on Bigfoot and Bigfoot's pool is not readable (ssh: bigfoot: No route to host)", err)
+        # fetched back: uncompressed, bandwidth-limited, sha-checked; the marker goes
+        self.log.unlink(missing_ok=True)
+        rc, out, err = self.run_vs("link", "--inputs", "in.mageia10")
+        self.assertEqual((rc, out.split()), (0, ["in.mageia10", vid]), err)
+        calls = [c for c in self.rsync_calls() if "objects/sha256-" in c["src"]]
+        self.assertEqual(len(calls), len(set(objs)))
+        for c in calls:
+            self.assertTrue(c["src"].startswith(str(self.bf_root)), c["src"])
+            self.assertNotIn("--compress", c["argv"])
+            self.assertTrue(any(x.startswith("--bwlimit=") for x in c["argv"]))
+        self.assertTrue(all((self.mirror / "objects" / o).exists() for o in objs))
+        self.assertFalse((self.mirror / "guests" / "in.mageia10" / "versions" / f"{vid}.pruned").exists())
+        self.assertEqual(sha(self.inputs / "mageia10" / "copy-of.iso"), sha(d / "copy-of.iso"))
+        self.assertEqual(self.run_vs("verify")[0], 0, self.last_err)
+
+    def test_a_pruned_version_published_again_is_stamped(self):
+        self.bigfoot()
+        d = self.folder()
+        vid = self.publish(d)
+        self.assertEqual(self.run_vs("push", "--now")[0], 0, self.last_err)
+        objs = vs.manifest_objects(self.manifest(self.mirror, "in.mageia10"))
+        with mock.patch.dict(os.environ, {"VM_STORE_INPUTS_PRUNE": "1"}):
+            self.assertEqual(self.run_vs("gc")[0], 0, self.last_err)
+            self.assertTrue((self.mirror / "guests" / "in.mageia10" / "versions" / f"{vid}.pruned").exists())
+            self.assertEqual(self.publish(d), vid)
+            self.assertIn("was pruned here; whole again", self.last_err)
+            self.assertTrue(all(time.time() - os.stat(self.mirror / "used" / o).st_mtime < 60 for o in objs))
+            rc, out, err = self.run_vs("gc")                    # hot now: the next prune keeps it
+            self.assertEqual(rc, 0, out + err)
+            self.assertIn("VM_STORE_INPUTS_HOT", out)
+        self.assertTrue(all((self.mirror / "objects" / o).exists() for o in objs))
+
+    def test_inputs_cap_prunes_the_coldest_hot_ones_never_held(self):
+        self.bigfoot()
+        vids = {}
+        for i, n in enumerate(("a1", "a2", "a3")):
+            vids[n] = self.publish(self.folder(n, {f"{n}.iso": (bytes([65 + i]) * 200000, 0o644)}))
+        self.assertEqual(self.run_vs("push", "--now")[0], 0, self.last_err)
+        for i, n in enumerate(("a1", "a2", "a3")):
+            self.assertEqual(self.run_vs("ensure", f"in.{n}")[0], 0, self.last_err)
+            for o in vs.manifest_objects(self.manifest(self.mirror, f"in.{n}")):
+                t = time.time() - (3 - i) * 3600                # a1 the coldest, all within INPUTS_HOT
+                os.utime(self.mirror / "used" / o, (t, t))
+        self.assertEqual(self.run_vs("hold", "in.a1", "keep", "--hours", "2")[0], 0)
+        one = vs.allocated(next((self.mirror / "objects").glob("sha256-*.file")))
+        with mock.patch.dict(os.environ, {"VM_STORE_INPUTS_PRUNE": "1", "VM_STORE_INPUTS_CAP": str(2 * one)}):
+            rc, out, err = self.run_vs("gc")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn(f"pruned in.a2@{vids['a2']}", out)          # the coldest unheld one
+        self.assertNotIn("in.a3@", " ".join(l for l in out.splitlines() if l.startswith("pruned")))
+        self.assertIn("held by keep", out)
+        self.assertTrue((self.mirror / "guests" / "in.a2" / "versions" / f"{vids['a2']}.pruned").exists())
+        # a fetch-back that would pass the cap prunes others first; with only held ones left, NoRoom
+        with mock.patch.dict(os.environ, {"VM_STORE_INPUTS_PRUNE": "1", "VM_STORE_INPUTS_CAP": str(one)}):
+            rc, out, err = self.run_vs("ensure", "in.a2")
+        self.assertEqual(rc, 4, err)
+        self.assertIn("inputs_cap", err)
+        with mock.patch.dict(os.environ, {"VM_STORE_INPUTS_PRUNE": "1", "VM_STORE_INPUTS_CAP": str(2 * one)}):
+            rc, out, err = self.run_vs("ensure", "in.a2")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue((self.mirror / "guests" / "in.a3" / "versions" / f"{vids['a3']}.pruned").exists(), err)
+
+    def test_verify_sha_on_bigfoot(self):
+        self.bigfoot()
+        d = self.folder()
+        self.publish(d)
+        self.assertEqual(self.run_vs("push", "--now")[0], 0, self.last_err)
+        rc, out, err = self.run_vs("verify", "--where", "bigfoot", "--sha", "in.mageia10")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("sha256 on bigfoot", out)
+        self.assertEqual(self.run_vs("verify", "--where", "bigfoot", "--sha")[0], 2)
+        self.assertEqual(self.run_vs("verify", "--sha", "in.mageia10")[0], 2)
+        o = self.manifest(self.mirror, "in.mageia10")["files"]["SHA256SUMS"]["object"]
+        bo = self.bf_root / "objects" / o
+        bo.chmod(0o644)
+        bo.write_bytes(b"SUMS\n")                               # same size: only the sha finds it
+        rc, out, err = self.run_vs("verify", "--where", "bigfoot", "in.mageia10")
+        self.assertEqual(rc, 0, out + err)
+        rc, out, err = self.run_vs("verify", "--where", "bigfoot", "--sha", "in.mageia10")
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn(o, out)
+
+    # --- holds, export, status --inputs, the other commands ---
+
+    def test_hold_liveness(self):
+        now = time.time()
+        me = vs.here()
+        self.assertTrue(vs.hold_alive({"expires": now + 60}))
+        self.assertFalse(vs.hold_alive({"expires": now - 1}))
+        self.assertTrue(vs.hold_alive({"pid": os.getpid(), "host": me, "pid_start": vs.pid_start(os.getpid()),
+                                       "expires": now + 60}))
+        p = subprocess.Popen(["true"])
+        p.wait()
+        self.assertFalse(vs.hold_alive({"pid": p.pid, "host": me, "expires": now + 3600}))
+        self.assertTrue(vs.hold_alive({"pid": 1, "host": "elsewhere", "expires": now + 60}))   # unchecked: expiry
+        self.assertFalse(vs.hold_alive({"pid": 1, "host": "elsewhere", "expires": now - 60}))
+        if os.path.isdir("/proc/self"):                       # a reused pid: another start time
+            self.assertFalse(vs.hold_alive({"pid": os.getpid(), "host": me, "pid_start": "1", "expires": now + 60}))
+        self.assertEqual(self.run_vs("hold", "in.x@i0123456789abcdef", "bad token")[0], 2)
+        self.assertEqual(self.run_vs("hold", "x@i0123456789abcdef", "t")[0], 2)
+        rc, _, err = self.run_vs("hold", "in.x@i0123456789abcdef", "t", "--pid", str(p.pid))
+        self.assertEqual(rc, 1, err)
+        self.assertEqual(self.run_vs("hold", "in.x@i0123456789abcdef", "t", "--hours", "1")[0], 0)
+        st = vs.Store(self.mirror, vs.Config(os.environ))
+        self.assertEqual(vs.live_holds(st), {("in.x", "i0123456789abcdef"): ["t"]})
+        self.assertEqual(self.run_vs("release", "t")[1].split(), ["in.x", "t"])
+        self.assertEqual(vs.live_holds(st), {})
+        self.assertEqual(self.run_vs("release", "t")[0], 0)                 # nothing left: fine
+
+    def test_export(self):
+        d = self.folder()
+        vid = self.publish(d)
+        out_dir = self.tmp / "exported" / "mageia10"
+        rc, out, err = self.run_vs("export", f"in.mageia10@{vid}", str(out_dir))
+        self.assertEqual((rc, out.strip()), (0, str(out_dir)), err)
+        for rel in ("Mageia-10-x86_64.iso", "SHA256SUMS", "tools/run.sh", "copy-of.iso"):
+            self.assertEqual(sha(out_dir / rel), sha(d / rel))
+            self.assertEqual(stat_mode(out_dir / rel), stat_mode(d / rel))
+        self.assertFalse((out_dir / ".vm-store.json").exists())
+        self.assertEqual(os.listdir(self.mirror / "holds" / "in.mageia10"), [])   # its own hold went
+        self.assertEqual(self.run_vs("export", "in.mageia10", str(out_dir))[0], 1)  # exists
+        self.guest("g1")
+        self.run_vs("publish", "g1")
+        self.assertEqual(self.run_vs("export", "g1", str(self.tmp / "g"))[0], 2)
+
+    def test_status_inputs_lists_real_dirs_links_and_wt_media(self):
+        d = self.folder()
+        vid = self.publish(d)
+        self.assertEqual(self.run_vs("link", "--inputs", "in.mageia10")[0], 0, self.last_err)
+        self.folder("newos")
+        shutil.copytree(self.src / "newos", self.inputs / "newos")
+        (self.inputs / "gone").symlink_to(self.tmp / "nowhere")
+        wt = self.tmp / "easyos-wt"
+        (wt / "inputs").mkdir(parents=True)
+        (wt / "inputs" / "easy.img").write_bytes(b"i" * 100)
+        (wt / "vms" / "easy").mkdir(parents=True)
+        (wt / "vms" / "easy" / "boot.img").write_bytes(b"guest")          # a guest folder: not media
+        rc, out, err = self.run_vs("status", "--inputs", "--json")
+        self.assertEqual(rc, 0, err)
+        st = json.loads(out)
+        h = st["hosts"][vs.here()]
+        self.assertEqual(h["entries"]["mageia10"], {"kind": "link", "target": h["entries"]["mageia10"]["target"],
+                                                    "exists": True, "version": vid, "entry": "in.mageia10"})
+        self.assertEqual(h["entries"]["newos"]["kind"], "dir")
+        self.assertEqual(h["entries"]["gone"]["kind"], "foreign")
+        self.assertEqual(h["wt"][str(wt)]["media"], [["inputs/easy.img", 100]])
+        self.assertTrue(st["inputs"]["in.mageia10"]["versions"][vid]["resident"])
+        self.assertFalse(st["inputs_prune"])
+        rc, out, err = self.run_vs("status", "--inputs")
+        self.assertIn("unpublished inputs: newos/", out)
+        self.assertIn(f"media in {wt}", out)
+        self.assertIn("pruning off", out)
+        self.assertEqual(self.run_vs("status", "--inputs", "--farm")[0], 2)
+        rc, out, _ = self.run_vs("status")
+        self.assertIn("inputs: 1 entries", out)
+
+    def test_relink_and_status_farm_leave_inputs_out(self):
+        self.guest("g1")
+        self.run_vs("publish", "g1")
+        self.publish(self.folder())
+        fake = FakeFarm({"m@cage.local": all_ok})
+        FakeFarm.vids = {"g1": self.latest(self.mirror, "g1")}
+        with mock.patch.object(vs, "run_lines", fake), \
+                mock.patch.dict(os.environ, {"VM_STORE_CACHE_HOSTS": "cage=m@cage.local"}):
+            rc, out, err = self.run_vs("relink-caches")
+            self.assertEqual((rc, out.splitlines()), (0, ["cage: 1 linked"]), err)
+            self.assertIn("skipping in.mageia10: rebuild inputs, not a guest (never linked)", err)
+            rc, out, err = self.run_vs("relink-caches", "in.mageia10")
+            self.assertEqual(rc, 1, err)
+            self.assertIn("in.mageia10: rebuild inputs, not a guest", err)
+        st = vs.Store(self.mirror, vs.Config(os.environ))
+        with mock.patch.object(vs, "remote_py", lambda *a, **k: {"vms": "", "entries": {}}):
+            f = vs.farm(vs.Config(os.environ), st, [])
+        self.assertNotIn("in.mageia10", f["latest"])
 
 
 if __name__ == "__main__":

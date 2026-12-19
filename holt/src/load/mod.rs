@@ -13,26 +13,34 @@
 //! administrator: `--through mount`, restore by hand, then `--only boot`.
 
 pub mod abroot;
+pub mod archcap;
 pub mod archprofile;
 pub mod atimesback;
 pub mod codes;
+pub mod easyos;
 pub mod commands;
+pub mod deepin;
+pub mod dmcrypt;
 pub mod efidedupe;
 pub mod espdir;
 pub mod exec;
 pub mod fatset;
 pub mod fit;
+pub mod gentoo_bls;
 pub mod gnomeos;
 pub mod grubprefix;
 pub mod jsonout;
 pub mod kdelinux;
 pub mod kernelfs;
+pub mod keptwipe;
 pub mod layout;
 pub mod logcopy;
 pub mod luks1digest;
+pub mod mkinitfs;
 pub mod mkinitrd_rh;
 pub mod open;
 pub mod ostree;
+pub mod peppermint;
 pub mod plan;
 pub mod puppy;
 pub mod qubes;
@@ -53,13 +61,16 @@ pub mod target;
 pub mod tinyhat;
 pub mod transactional;
 pub mod truenas;
+pub mod ugrd;
 pub mod umounttree;
 pub mod unflag;
+pub(crate) mod unlisted;
 pub(crate) mod unrecognised;
 pub mod writetable;
 pub mod zfs_be;
 pub mod zfsbootmenu;
 pub mod zfsmount;
+pub mod zimaos;
 
 use crate::sys::{FakeRunner, Sys};
 
@@ -205,8 +216,19 @@ pub struct Options {
     /// restore: the archiver's repository; without it, restore is by hand.
     pub repo: Option<String>,
     pub password_file: Option<String>,
+    /// --ssh-key FILE: the private key that logs in to an sftp repository's
+    /// server (crate::sftp): opendal's `OPENDAL_KEY`, the file left where
+    /// it is.
+    pub ssh_key: Option<String>,
     pub snapshot: String,
     pub archiver: String,
+    /// --archiver-threads N (else `BKO_ARCHIVER_THREADS`, `cap_from_env`):
+    /// every archiver step runs on at most N CPUs (archcap.rs).  None: no
+    /// cap.
+    pub archiver_threads: Option<u32>,
+    /// Whether --archiver-threads was given (0 included): then
+    /// `cap_from_env` leaves `archiver_threads` as it is.
+    pub archiver_threads_given: bool,
     /// --btrfs-snapshots copy: btrfs snapshots restored as full copies, as
     /// before shared snapshots (docs/design/btrfs-snapshots.md).
     pub btrfs_copy: bool,
@@ -276,8 +298,11 @@ impl Options {
             removable: false,
             repo: None,
             password_file: None,
+            ssh_key: None,
             snapshot: DEFAULT_SNAPSHOT.to_string(),
             archiver: DEFAULT_ARCHIVER.to_string(),
+            archiver_threads: None,
+            archiver_threads_given: false,
             btrfs_copy: false,
             pools: vec![],
             accept_empty: vec![],
@@ -365,8 +390,10 @@ pub const USAGE: &str =
                      [--luks-header-dir DIR] [--new-machine]
                      [--leave-out-disk SRC]... [--no-inactive-bes]
                      [--only-disk DISK]... [--exclude-disk DISK]...
-                     [--repo REPO [--password-file FILE] [--snapshot ID]
-                      [--archiver PROGRAM]] [--btrfs-snapshots shared|copy]
+                     [--repo REPO [--password-file FILE] [--ssh-key FILE]
+                      [--snapshot ID] [--archiver PROGRAM]
+                      [--archiver-threads N]]
+                     [--btrfs-snapshots shared|copy]
                      [--json [--expect-plan SHA256]]
 
 Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
@@ -489,12 +516,31 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     a /dev/disk/by-id link or the disk's serial.  plan and
                     status list the disks left alone; give every stage the
                     same
-  --repo REPO       restore from this repository (rustic-bko's -r)
+  --repo REPO       restore from this repository (rustic-bko's -r).  An
+                    sftp one is sftp://[USER@]HOST[:PORT]/PATH, its path
+                    from / (not from the login's home), the login name
+                    root when it names none; the server's key must be in
+                    root's known_hosts already (nothing asks), and only a
+                    key logs in.  rustic-bko reads it through opendal
+                    (--repository opendal:sftp, the address in OPENDAL_*
+                    variables)
   --password-file FILE
                     the repository's password; without it rustic-bko asks
+  --ssh-key FILE    the private key (no passphrase) that logs in to an sftp
+                    repository's server; without it, ssh's own keys
   --snapshot ID     the snapshot to restore (default latest)
   --archiver PROGRAM
                     the archiver to run (default rustic-bko)
+  --archiver-threads N
+                    the archiver runs on at most N CPUs (1 to 1024; 0: no
+                    cap, the default): pinned to N of them, with
+                    GOMAXPROCS and RAYON_NUM_THREADS N, so that a restore
+                    needs less RAM (rustic-bko's has 4 readers a CPU it is
+                    pinned to).  The pinning is Linux's; on FreeBSD and
+                    illumos only the variables apply, which leave
+                    rustic-bko's readers as they are.
+                    Without it, the variable BKO_ARCHIVER_THREADS gives N.
+                    It changes how fast the restore goes, not what it writes
   --btrfs-snapshots shared|copy
                     shared (the default): btrfs snapshots in the backup
                     (snapper's) are made as snapshots of the one before
@@ -533,8 +579,10 @@ pub const VALUE_FLAGS: &[&str] = &[
     "--wipe-secret",
     "--repo",
     "--password-file",
+    "--ssh-key",
     "--snapshot",
     "--archiver",
+    "--archiver-threads",
     "--btrfs-snapshots",
     "--pools",
     "--leave-out-disk",
@@ -698,8 +746,15 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             "--removable" => o.removable = true,
             "--repo" => o.repo = Some(value(&mut it, a)?),
             "--password-file" => o.password_file = Some(value(&mut it, a)?),
+            "--ssh-key" => o.ssh_key = Some(value(&mut it, a)?),
             "--snapshot" => o.snapshot = value(&mut it, a)?,
             "--archiver" => o.archiver = value(&mut it, a)?,
+            "--archiver-threads" => {
+                let v = value(&mut it, a)?;
+                o.archiver_threads =
+                    archcap::parse(&v).map_err(|e| format!("--archiver-threads {e}"))?;
+                o.archiver_threads_given = true;
+            }
             "--btrfs-snapshots" => {
                 o.btrfs_copy = match value(&mut it, a)?.as_str() {
                     "shared" => false,
@@ -820,6 +875,9 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             "--password-file, --snapshot and --archiver are for restore; give --repo too".into(),
         );
     }
+    if let Some(why) = crate::sftp::check(&o.archiver, o.repo.as_deref(), o.ssh_key.as_deref()) {
+        return Err(why);
+    }
     if o.repo.is_none() && o.stages().contains(&Stage::Restore) {
         return Err(format!(
             "restore needs --repo; to restore by hand, run --through mount, restore into {}, then --only boot",
@@ -832,17 +890,26 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
 
 /// `bko-holt load ARGS`: prints the result and returns the exit status.
 /// Each run is recorded in `RUN_DIR` for `bko-holt report-bug`.
+/// Without --archiver-threads, the cap bko-holt's own environment names
+/// (`BKO_ARCHIVER_THREADS`, archcap.rs): a script exports it once for
+/// every run.  Only a run that runs reads it (`main_inner`), not
+/// `parse_args`, so that report-bug's plan of the last run, the scenarios
+/// and the tests never take their own environment's.
+pub fn cap_from_env(o: &mut Options) -> Result<(), String> {
+    if !o.archiver_threads_given {
+        o.archiver_threads = archcap::from_env()?;
+    }
+    Ok(())
+}
+
 pub fn main(args: &[String]) -> u8 {
     let (code, err) = main_inner(args);
     eprint!("{err}");
     if records_itself(args) {
         // Under --json a password in --repo's URL is refused and never
-        // recorded (holt-json.md, "args"); text mode records ARGS as ever.
-        if jsonout::find_json_flag(args, VALUE_FLAGS).is_some() {
-            crate::bugreport::record_load_run(&plan::args_redacted(args), code, &err);
-        } else {
-            crate::bugreport::record_load_run(args, code, &err);
-        }
+        // recorded (holt-json.md, "args"); text mode's is recorded as
+        // `REDACTED`, in ARGS and ERR alike (record_load_run).
+        crate::bugreport::record_load_run(args, code, &err);
     }
     code
 }
@@ -891,7 +958,10 @@ fn main_inner(args: &[String]) -> (u8, String) {
             &format!("\n{USAGE}"),
         );
     }
-    let opts = match parsed {
+    let opts = match parsed.and_then(|p| match p {
+        Parsed::Run(mut o) => cap_from_env(&mut o).map(|()| Parsed::Run(o)),
+        help => Ok(help),
+    }) {
         Ok(Parsed::Run(o)) => o,
         Ok(Parsed::Help) => return (EXIT_OK, String::new()),
         Err(e) => {
@@ -948,6 +1018,10 @@ fn main_inner(args: &[String]) -> (u8, String) {
         if !matches!(opts.stages().as_slice(), [Stage::Plan | Stage::Status]) {
             exec::arm();
         }
+    } else if !matches!(opts.stages().as_slice(), [Stage::Plan | Stage::Status]) {
+        // A writing run in text mode: a SIGTERM or SIGHUP to bko-holt alone
+        // ends the command it runs and its ssh masters before bko-holt.
+        crate::sys::catch_term_signals();
     }
     let (code, out, err) = run(&opts, &text, &sys);
     if opts.json {
@@ -1104,6 +1178,34 @@ pub fn shell_quote(s: &str) -> String {
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
     }
+}
+
+/// The shell word at the start of S as `shell_quote` writes one
+/// (bare, or in single quotes with `'\''` for a quote), and how many
+/// bytes of S it takes.
+pub(crate) fn shell_word(s: &str) -> (String, usize) {
+    let mut word = String::new();
+    let mut chars = s.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            ' ' | '\n' => return (word, i),
+            '\'' => {
+                for (_, q) in chars.by_ref() {
+                    if q == '\'' {
+                        break;
+                    }
+                    word.push(q);
+                }
+            }
+            '\\' => {
+                if let Some((_, e)) = chars.next() {
+                    word.push(e);
+                }
+            }
+            _ => word.push(c),
+        }
+    }
+    (word, s.len())
 }
 
 #[cfg(test)]
@@ -1352,6 +1454,43 @@ mod tests {
         assert!(err(&["a", "--through", "boot"]).contains("restore needs --repo"));
         assert!(err(&["a", "--only", "restore"]).contains("restore needs --repo"));
         assert!(err(&["a", "--snapshot", "x"]).contains("give --repo too"));
+        // --ssh-key: an absolute path, for rustic-bko's sftp repository
+        // only, whose address must be one it can be given (crate::sftp).
+        assert!(err(&["a", "--ssh-key", "/k"]).contains("give --repo sftp://"));
+        assert!(err(&["a", "--repo", "/r", "--ssh-key", "/k"]).contains("sftp repository"));
+        assert!(err(&["a", "--repo", "sftp://n/r", "--ssh-key", "k"]).contains("absolute"));
+        assert!(
+            err(&["a", "--repo", "sftp://n/r", "--archiver", "restic-bko", "--ssh-key", "/k"])
+                .contains("ssh's own keys")
+        );
+        assert!(err(&["a", "--repo", "sftp://-x/r"]).starts_with("--repo: an sftp address"));
+        assert!(err(&["a", "--repo", "sftp://n"]).contains("names no path"));
+        let o = opts(&["a", "--repo", "sftp://bko@n/r", "--ssh-key", "/k"]);
+        assert_eq!(o.ssh_key.as_deref(), Some("/k"));
+        // --archiver-threads (archcap.rs): 1 to 1024, 0 no cap; none given:
+        // no cap (parse_args never reads BKO_ARCHIVER_THREADS; a run reads
+        // it, cap_from_env, and only when the flag wasn't given).
+        assert_eq!(opts(&["a"]).archiver_threads, None);
+        assert!(!opts(&["a"]).archiver_threads_given);
+        let mut zero = opts(&["a", "--archiver-threads", "0"]);
+        assert!(zero.archiver_threads_given);
+        zero.archiver_threads = Some(5);
+        cap_from_env(&mut zero).unwrap();
+        assert_eq!(zero.archiver_threads, Some(5), "a given flag isn't overridden");
+        assert_eq!(opts(&["a", "--archiver-threads", "2"]).archiver_threads, Some(2));
+        assert_eq!(opts(&["a", "--archiver-threads", "0"]).archiver_threads, None);
+        assert_eq!(
+            opts(&["a", "--archiver-threads", "3", "--archiver-threads", "1"]).archiver_threads,
+            Some(1)
+        );
+        for bad in ["x", "-1", "1025", ""] {
+            assert!(
+                err(&["a", "--archiver-threads", bad])
+                    .starts_with(&format!("--archiver-threads {bad:?}: give the archiver's threads")),
+                "{bad}"
+            );
+        }
+        assert!(err(&["a", "--archiver-threads"]).contains("needs a value"));
         assert!(err(&["a", "--through", "mount", "--only", "boot"]).contains("don't go together"));
         assert!(err(&["a", "--map", "vda"]).contains("NAME=VALUE"));
         assert!(err(&["a", "--map", "=x"]).contains("NAME=VALUE"));
@@ -1625,5 +1764,16 @@ mod tests {
             shell_quote("\\EFI\\DEBIAN\\SHIMX64.EFI"),
             "'\\EFI\\DEBIAN\\SHIMX64.EFI'"
         );
+    }
+
+    /// `shell_word` reads back what `shell_quote` writes, and says where
+    /// the word ends.
+    #[test]
+    fn shell_word_reads_shell_quote() {
+        for s in ["/dev/sda1", "EFI System", "it's", "", "\\EFI\\X", "潲瑯 ' x"] {
+            let q = shell_quote(s);
+            assert_eq!(shell_word(&format!("{q} rest")), (s.to_string(), q.len()));
+            assert_eq!(shell_word(&q), (s.to_string(), q.len()));
+        }
     }
 }

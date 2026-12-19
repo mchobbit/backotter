@@ -209,7 +209,7 @@ echo "make-img-bsd t=$t parent=$parent tp=$BKO_TREE_PARENT" >>"$CALLS"
 h() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1 || shasum -a 256 "$1" | cut -d' ' -f1; }
 id=$(python3 -c 'import uuid; print(uuid.uuid4())')
 ids() {
-    for f in "$BKO_BIN/illumos/restic-bko" "$BKO_BIN/illumos/rustic-bko" "$BKO_HOLT_BIN/illumos/bko-holt"; do
+    for f in "$BKO_BIN/illumos/restic-bko" "$BKO_BIN/illumos/rustic-bko" "$BKO_HOLT_BIN/illumos/bko-holt" "$BKO_RESCUE_BIN/illumos/bko-rescue"; do
         [ -f "$f" ] && printf 'archive\t/usr/local/bin/%s\tf\t0755\t0:0\t1\t%s\t-\n' "${f##*/}" "$(h "$f")"
     done
     for x in archive stick; do printf '%s\t/.disk/backotter.json\tf\t0444\t0:0\t9\t%s\t-\n' $x "$id"; done

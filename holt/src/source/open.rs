@@ -13,6 +13,8 @@ use crate::sys::safe_dev_name;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+#[path = "deepin.rs"]
+mod deepin;
 #[path = "extra.rs"]
 mod extra;
 #[cfg(test)]
@@ -137,6 +139,8 @@ pub struct Root {
     pub at: RootAt,
     /// `ABRoot`'s present root's label (`vos-a` or `vos-b`).
     pub abroot: Option<String>,
+    /// deepin's Roota (`deepin`).
+    pub deepin: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -198,6 +202,8 @@ impl<'a> Opener<'a> {
                 altroot: o.altroot.clone(),
                 etc_upper: None,
                 tree_esps: Vec::new(),
+                tree_bes: Vec::new(),
+                view: Vec::new(),
                 steps: Vec::new(),
             },
             disks: Vec::new(),
@@ -625,6 +631,7 @@ impl<'a> Opener<'a> {
         self.degraded.clear();
         self.unmounted.clear();
         self.mounts.clear();
+        self.state.view.clear();
         self.opened.retain(|v| v.get_str("kind") == Some("set_ro"));
         self.open_layers()
     }
@@ -1931,7 +1938,14 @@ impl<'a> Opener<'a> {
         Some(format!("{root}/{}", parts.join("/")))
     }
 
+    /// The file REL under ROOT; the mounted installed system's, through its
+    /// own layers where it has them (`deepin`).
     fn read_in(&self, root: &str, rel: &str) -> Option<String> {
+        if root == self.o.altroot {
+            if let Some(p) = self.view_path(rel) {
+                return self.h.read(&p?);
+            }
+        }
         self.h.read(&self.in_root(root, rel)?)
     }
 
@@ -2075,6 +2089,7 @@ impl<'a> Opener<'a> {
                             legacy,
                         },
                         abroot: None,
+                        deepin: false,
                     },
                     String::new(),
                 )),
@@ -2154,6 +2169,7 @@ impl<'a> Opener<'a> {
                             path: p,
                         },
                         abroot: None,
+                        deepin: false,
                     },
                     label.clone(),
                 ));
@@ -2180,6 +2196,7 @@ impl<'a> Opener<'a> {
                             path: s.path.clone(),
                         },
                         abroot: None,
+                        deepin: false,
                     },
                     label.clone(),
                 ));
@@ -2200,24 +2217,38 @@ impl<'a> Opener<'a> {
             })?;
         }
         let mut frugal: Vec<String> = Vec::new();
+        let mut easyos: Vec<String> = Vec::new();
         for d in plain {
             let opts = parse::clean_options(&d.fstype);
             match self.probe(
                 &["mount", "-t", &d.fstype, "-o", opts, &d.name, &probe],
                 &probe,
-                |s| (s.is_root(&probe), s.puppy_dirs(&probe)),
+                |s| {
+                    (
+                        s.is_root(&probe) || s.is_deepin_root(&probe),
+                        s.is_deepin_root(&probe),
+                        s.puppy_dirs(&probe),
+                        crate::easyos::is_wkg_dir(&s.h.list(&format!("{probe}/easyos"))),
+                    )
+                },
             )? {
-                Some((false, dirs)) => frugal.extend(
-                    dirs.into_iter()
-                        .map(|x| format!("{}:{}", d.name, if x.is_empty() { "/" } else { &x })),
-                ),
-                Some((true, _)) => cands.push((
+                Some((false, _, dirs, wkg)) => {
+                    frugal.extend(
+                        dirs.into_iter()
+                            .map(|x| format!("{}:{}", d.name, if x.is_empty() { "/" } else { &x })),
+                    );
+                    if wkg {
+                        easyos.push(format!("{}:/easyos", d.name));
+                    }
+                }
+                Some((true, deepin, _, _)) => cands.push((
                     Root {
                         at: RootAt::Dev {
                             dev: d.name.clone(),
                             fstype: d.fstype.clone(),
                         },
                         abroot: None,
+                        deepin,
                     },
                     d.label.clone(),
                 )),
@@ -2237,6 +2268,37 @@ impl<'a> Opener<'a> {
                 })?;
             r.abroot = Some(present);
             return Ok(r);
+        }
+        // ZimaOS (crate::zimaos): its `/` is a squashfs slot, its /etc an
+        // overlay on p7; no installed root to open, read offline instead.
+        // Its fixed PARTUUIDs are conclusive, so it is told before EasyOS's
+        // working dir and Puppy's frugal install (an easyos/ dir on p7 or p8
+        // doesn't make it EasyOS); those two have no such GUIDs.
+        let zima: Vec<&str> = self
+            .devs
+            .iter()
+            .filter(|d| crate::zimaos::GUIDS.contains(&d.partuuid.to_ascii_lowercase().as_str()))
+            .map(|d| d.name.as_str())
+            .collect();
+        if cands.is_empty() && !zima.is_empty() {
+            return refuse(
+                "zimaos",
+                format!(
+                    "ZimaOS ({}), not an installed root: its / is a read-only squashfs slot and its /etc an overlay, so there is no / to open or to run the dump in; `bko-holt dump --disk DISK` reads it offline (p1-p7 raw, casaos-data's files)",
+                    zima.join(", ")
+                ),
+            );
+        }
+        // EasyOS's working partition (crate::easyos): likewise files on a
+        // partition, no installed root.
+        if cands.is_empty() && !easyos.is_empty() {
+            return refuse(
+                "easyos_wkg",
+                format!(
+                    "EasyOS's working partition ({}), not an installed root: there is no / to open or to run the dump in; `bko-holt dump --disk DISK` reads it offline (the working partition and the FAT, each mounted read-only as its backup source says), and the backup is of those two partitions",
+                    easyos.join(", ")
+                ),
+            );
         }
         // Puppy's frugal install (crate::puppy): files on a partition, no
         // installed root to mount or chroot into, and no fstab.
@@ -2443,6 +2505,9 @@ impl<'a> Opener<'a> {
                     )?;
                 }
             }
+        }
+        if root.deepin {
+            self.deepin_view()?;
         }
         self.root = Some(root_json(root, &self.os_of(&alt)));
         if let Some(l) = root.abroot.clone() {

@@ -216,8 +216,28 @@ pub mod sample {
     /// A LUKS2 header like `cryptsetup luksFormat --type luks2` makes, with
     /// one argon2id keyslot and the 16 KiB default header.
     pub fn luks2(uuid: &str, label: &str) -> Vec<u8> {
+        with_json(
+            uuid,
+            label,
+            r#"{"keyslots":{"0":{"type":"luks2","key_size":64,"af":{"type":"luks1","stripes":4000,"hash":"sha256"},"area":{"type":"raw","offset":"32768","size":"258048","encryption":"aes-xts-plain64","key_size":64},"kdf":{"type":"argon2id","time":4,"memory":1048576,"cpus":4,"salt":"c2FsdA=="}}},"tokens":{"0":{"type":"systemd-tpm2","keyslots":["0"]}},"segments":{"0":{"type":"crypt","offset":"16777216","size":"dynamic","iv_tweak":"0","encryption":"aes-xts-plain64","sector_size":4096}},"digests":{"0":{"type":"pbkdf2","keyslots":["0"],"segments":["0"],"hash":"sha256","iterations":1000,"salt":"eA==","digest":"eA=="}},"config":{"json_size":"12288","keyslots_size":"16744448","flags":["allow-discards"]}}"#,
+        )
+    }
+
+    /// A plain `cryptsetup -q luksFormat` with cryptsetup 2.7's defaults
+    /// (Ubuntu 24.04; TUXEDO OS's tux-install.sh, HoltTest1 tux1's source
+    /// dump): one argon2id keyslot (time 6, 1 GiB, 4 threads), 512-byte
+    /// sectors, no token and no persistent flags.
+    pub fn luks2_plain(uuid: &str, label: &str) -> Vec<u8> {
+        with_json(
+            uuid,
+            label,
+            r#"{"keyslots":{"0":{"type":"luks2","key_size":64,"af":{"type":"luks1","stripes":4000,"hash":"sha256"},"area":{"type":"raw","offset":"32768","size":"258048","encryption":"aes-xts-plain64","key_size":64},"kdf":{"type":"argon2id","time":6,"memory":1048576,"cpus":4,"salt":"c2FsdA=="}}},"tokens":{},"segments":{"0":{"type":"crypt","offset":"16777216","size":"dynamic","iv_tweak":"0","encryption":"aes-xts-plain64","sector_size":512}},"digests":{"0":{"type":"pbkdf2","keyslots":["0"],"segments":["0"],"hash":"sha256","iterations":1000,"salt":"eA==","digest":"eA=="}},"config":{"json_size":"12288","keyslots_size":"16744448"}}"#,
+        )
+    }
+
+    /// Both binary headers (16 KiB each) with JSON as their metadata.
+    fn with_json(uuid: &str, label: &str, json: &str) -> Vec<u8> {
         let mut img = vec![0u8; 1 << 20];
-        let json = r#"{"keyslots":{"0":{"type":"luks2","key_size":64,"af":{"type":"luks1","stripes":4000,"hash":"sha256"},"area":{"type":"raw","offset":"32768","size":"258048","encryption":"aes-xts-plain64","key_size":64},"kdf":{"type":"argon2id","time":4,"memory":1048576,"cpus":4,"salt":"c2FsdA=="}}},"tokens":{"0":{"type":"systemd-tpm2","keyslots":["0"]}},"segments":{"0":{"type":"crypt","offset":"16777216","size":"dynamic","iv_tweak":"0","encryption":"aes-xts-plain64","sector_size":4096}},"digests":{"0":{"type":"pbkdf2","keyslots":["0"],"segments":["0"],"hash":"sha256","iterations":1000,"salt":"eA==","digest":"eA=="}},"config":{"json_size":"12288","keyslots_size":"16744448","flags":["allow-discards"]}}"#;
         for off in [0usize, 16384] {
             let h = &mut img[off..off + 4096];
             h[0..6].copy_from_slice(if off == 0 {
@@ -296,6 +316,27 @@ mod tests {
         for secret in ["salt", "digest\"", "c2FsdA"] {
             assert!(!text.contains(secret), "{secret} leaked: {text}");
         }
+    }
+
+    /// cryptsetup 2.7's plain luksFormat (TUXEDO OS): no token, no
+    /// persistent flag, 512-byte sectors.
+    #[test]
+    fn luks2_plain_summary() {
+        let d = probe(&MemSource(sample::luks2_plain(U, "")))
+            .unwrap()
+            .details
+            .build();
+        assert_eq!(d.get("tokens"), Some(&Value::Arr(vec![])));
+        assert_eq!(d.get("config_flags"), Some(&Value::Arr(vec![])));
+        assert_eq!(
+            d.at(&["segments", "0", "sector_size"])
+                .and_then(Value::as_u64),
+            Some(512)
+        );
+        assert_eq!(
+            d.at(&["keyslots", "0", "kdf_time"]).and_then(Value::as_u64),
+            Some(6)
+        );
     }
 
     #[test]

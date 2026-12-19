@@ -1106,8 +1106,9 @@ def _holt_bin(r, c, plat, facts, src, opts):
 
 def _rescue_bin(r, plat, facts):
     """PLAT/bko-rescue: the host's rescue-bin's (facts.rescue_bin, docs/design/rescue-tui.md RT9) by
-    sha256, absent when the set hasn't it (optional until RT13; facts from before the part, as
-    _holt_bin reads them), missing when the part failed."""
+    sha256, absent when the set hasn't it (a host may lack one: the images need it since 2026-12-14,
+    a host's set doesn't; facts from before the part, as _holt_bin reads them), missing when the
+    part failed."""
     name = f"{plat}/bko-rescue"
     if _part_failed(facts, "rescue_bin"):
         r.put("bin", name, "missing")

@@ -381,3 +381,80 @@ def of(raw):
 
 def raw_sig(raw):
     return of(raw)[2]
+
+
+# --- cause keys (§5.6) ---------------------------------------------------------------------------
+# A finding's cause key CK, beside its SIG, computed here only (not in sig.rs); vectors in
+# sig-golden.tsv's `ck` rows.  SIGs with one CK count as one cause: `og2 bundle` never splits
+# one, and groups CKs by their FILE.  The text is the kind and its CK fields joined by "|":
+#   crash     crash|CLASS|F1          (F1 the top own frame FILE::FN; none: crash|CLASS|-)
+#   ub        ub|REPORT_KIND|F1       (the race or UB report's kind as its class)
+#   oracle    oracle|ID|MODULE
+#   fault     fault|PROGRAM|OPERATION|OUTCOME   (og2's own: not a fork finding)
+#   layout    layout|CHECK
+#   weak-test weak-test|FILE|FUNCTION
+# guest/tree findings and every fork SIG have none: they become fork items and get no fixer.
+# ck_file(): the FILE a CK groups under: F1's file (crash, ub), the module's file in its crate
+# (oracle: CRATE/src/MODULE as a path, .rs; the crate from the finding's target), the weak test's
+# file; for a CK with no file (fault, layout, no frame) the CK itself, so it bundles alone.
+
+CK_SEP = "|"
+
+
+def cause_key(kind, fields, fork=None):
+    """The CK text of a finding, or None (guest/tree, any fork finding)."""
+    if fork or kind == "guest" or kind not in KINDS:
+        return None
+    f = fields or {}
+    if kind in ("crash", "ub"):
+        fr = list(f.get("frames") or [])
+        cls = f.get("class") if kind == "crash" else f.get("report_kind")
+        parts = [kind, _line(cls), fr[0] if fr else "-"]
+    elif kind == "oracle":
+        parts = [kind, _line(f.get("oracle")), _line(f.get("module"))]
+    elif kind == "fault":
+        parts = [kind, _line(f.get("program")), _line(f.get("operation")), _line(f.get("outcome"))]
+    elif kind == "layout":
+        parts = [kind, _line(f.get("check"))]
+    else:                                     # weak-test
+        parts = [kind, _line(f.get("file")), _line(f.get("function"))]
+    return CK_SEP.join(p.replace(CK_SEP, "/") for p in parts)
+
+
+def module_file(crate, module):
+    """CRATE/src/MODULE.rs of an oracle's module (term::keys: rescue/src/term/keys.rs)."""
+    m = (module or "").replace("::", "/").replace(".", "/").strip("/")
+    return f"{crate or '?'}/src/{m or 'lib'}.rs"
+
+
+def crate_of_target(target):
+    """holt or rescue of a fuzz target name (holt.parttable, rescue/text_secrets), or None."""
+    t = (target or "").replace("/", ".")
+    c = t.split(".", 1)[0]
+    return c if c in ("holt", "rescue") and "." in t else None
+
+
+_UNSET = object()
+
+
+def ck_file(kind, fields, ck=_UNSET, crate=None, fork=None):
+    """The FILE a cause key groups under (see above); None when the finding has no CK."""
+    ck = cause_key(kind, fields, fork) if ck is _UNSET else ck
+    if ck is None:
+        return None
+    f = fields or {}
+    if kind in ("crash", "ub"):
+        fr = list(f.get("frames") or [])
+        if fr and "::" in fr[0]:
+            return fr[0].rsplit("::", 1)[0]
+        return ck
+    if kind == "oracle":
+        return module_file(crate, f.get("module"))
+    if kind == "weak-test":
+        return _line(f.get("file")) or ck
+    return ck
+
+
+def frame_files(fields):
+    """The files of a finding's own frames (its stack passes through them)."""
+    return [fr.rsplit("::", 1)[0] for fr in (fields or {}).get("frames") or () if "::" in fr]

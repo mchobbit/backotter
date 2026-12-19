@@ -152,6 +152,11 @@ pub fn snapshot(sys: &Sys, dev: &str, tag: &str) -> Result<Snapshot, String> {
 /// The copy-on-write file at COW: new, private, sparse, LEN bytes.
 fn make_cow(sys: &Sys, cow: &str, len: u64) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
+    // Where no command runs (dump's --sysroot) no snapshot can be made,
+    // and nothing is made in the tree the dump describes.
+    if !sys.runs_commands() {
+        return Err(std::io::Error::other("no command runs here"));
+    }
     std::fs::create_dir_all(sys.p(RUN_DIR))?;
     std::fs::OpenOptions::new()
         .write(true)

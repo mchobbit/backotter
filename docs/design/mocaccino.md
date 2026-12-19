@@ -345,10 +345,10 @@ There is no drive-only boot: family A unlocks nothing from the drive.
 On the stick:
 
 ```
-mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup
+mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-a100 /mnt/bs1-backup
 bash /mnt/bs1-backup/backshot1/mocaccino/mocaccino-bootstrap.sh S7XMNF0Y787118 \
     /mnt/bs1-backup/backshot1/mocaccino/MocaccinoOS-KDE-0.20261201.iso \
-    /mnt/bs1-backup/backshot1/keys thinkpad
+    /mnt/bs1-backup/backshot1/keys a100
 ```
 
 Then the Thinkpad boots it, with the passphrase typed at GRUB and possibly

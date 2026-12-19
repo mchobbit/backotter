@@ -15,21 +15,35 @@ use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 
 mod bystanders;
+mod centos;
+mod debian14;
+mod deepin;
+mod dmcrypt;
+mod easyos;
 mod espcopies;
+mod gentoo_bls;
 mod gnomeos;
+mod kaos;
 mod mageia;
+mod obarun;
 mod openindiana;
 mod pclinuxos;
+mod peppermint;
 mod puppy;
 mod qubes;
 mod rawpart;
 mod rawvol;
 mod slackware;
+mod sparky;
 mod steamos;
 mod tinyhat;
 mod truenas;
+mod tuxedo;
 mod ubuntu_core;
+mod ugrd;
+mod ultramarine;
 mod zfsbootmenu;
+mod zimaos;
 
 const MIB: usize = 1 << 20;
 const LINUX: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
@@ -1004,6 +1018,79 @@ fn luks_lvm() {
             .len(),
         1
     );
+}
+
+/// LVM tags (Nobara's `nobara_reserve`: read-only, no file system, one
+/// tag): `luks_lvm` with a tag on the group, two on `root` and one on
+/// `swap_1`, made read-only and holding nothing bko-holt recognises (a
+/// raw volume).  The dump keeps every tag, and the metadata load gives
+/// vgcfgrestore has them all, so it puts them back: read back as dump
+/// reads a PV, it has the source's group and LVs, tags and all, but for
+/// the read-only LV's WRITE (close's lvchange takes it away again).
+#[test]
+fn luks_lvm_tags() {
+    let t = luks_lvm_tree();
+    let swap_from = "id = \"sw4p00-aaaa-bbbb-cccc-dddd-eeee-ffffff\"\nstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\nflags = []\n";
+    let meta = lvm::sample::METADATA
+        .replacen(
+            "flags = []\nextent_size",
+            "flags = []\ntags = [\"site.lab\"]\nextent_size",
+            1,
+        )
+        .replacen(
+            "id = \"r00t00-aaaa-bbbb-cccc-dddd-eeee-ffffff\"\nstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\nflags = []\n",
+            "id = \"r00t00-aaaa-bbbb-cccc-dddd-eeee-ffffff\"\nstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\nflags = []\ntags = [\"os.root\", \"keep\"]\n",
+            1,
+        )
+        .replacen(
+            swap_from,
+            "id = \"sw4p00-aaaa-bbbb-cccc-dddd-eeee-ffffff\"\nstatus = [\"READ\", \"VISIBLE\"]\nflags = []\ntags = [\"nobara.rollback.reserve\"]\n",
+            1,
+        );
+    assert_eq!(meta.matches("tags = [").count(), 3, "{meta}");
+    t.disk("dm-0", "253:0", &lvm::sample::pv_with(512, 1 << 20, &meta), 512)
+        .disk("dm-2", "253:2", &vec![0u8; 64 * 1024], 512)
+        .file("/etc/fstab", "/dev/mapper/vg0-root / ext4 errors=remount-ro 0 1\n");
+    let v = run(&t, true, FakeRunner::default());
+    let vg = v.at(&["storage", "lvm", "volume_groups", "0"]).unwrap();
+    let tags = |x: &Value| x.get("tags").map(Value::compact);
+    assert_eq!(tags(vg).as_deref(), Some("[\"site.lab\"]"));
+    let lvs = arr(vg, &["logical_volumes"]);
+    assert_eq!(tags(&lvs[0]).as_deref(), Some("[\"os.root\",\"keep\"]"));
+    assert_eq!(
+        tags(&lvs[1]).as_deref(),
+        Some("[\"nobara.rollback.reserve\"]")
+    );
+    // swap_1 is a raw volume of the backup's.
+    let dms = arr(&v, &["storage", "dm_devices"]);
+    assert!(
+        dms[2].get("raw_volume").is_some_and(|r| !r.is_null()),
+        "{}",
+        dms[2].compact()
+    );
+    // What vgcfgrestore reads, read back as dump reads it.
+    let text = crate::load::commands::vg_metadata(vg).unwrap();
+    let back = lvm::vg_summary(&lvm::parse_config(&text).unwrap()).unwrap();
+    let mut want = vg.clone();
+    set_in(
+        &mut want,
+        &["logical_volumes", "1", "status"],
+        Value::Arr(vec!["READ".into(), "WRITE".into(), "VISIBLE".into()]),
+    );
+    for (k, x) in want.as_object().unwrap() {
+        if k == "logical_volumes" {
+            for (i, lv) in x.as_array().unwrap().iter().enumerate() {
+                let b = &back.get("logical_volumes").unwrap().as_array().unwrap()[i];
+                for (lk, lx) in lv.as_object().unwrap() {
+                    if lk != "active_device" {
+                        assert_eq!(b.get(lk), Some(lx), "LV {i} {lk}: {text}");
+                    }
+                }
+            }
+        } else if !matches!(k.as_str(), "physical_volumes" | "description") {
+            assert_eq!(back.get(k), Some(x), "{k}: {text}");
+        }
+    }
 }
 
 /// The VG UUID of `lvm::sample::THIN`, as device-mapper writes it.
@@ -2136,7 +2223,7 @@ fn vanilla_guest() {
         "efibootmgr --quiet --create --disk /dev/vdb --part 2 --label vanilla --loader '\\EFI\\vanilla\\shimx64.efi'\n",
     );
     let log = pos(" log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt\n");
-    let back = pos("atimes.after");
+    let back = pos("atimes-back");
     assert!(!bt.contains("cp -a"), "{bt}");
     assert!(
         listed < check && check < nvram && nvram < log && log < back,
@@ -2569,6 +2656,78 @@ fn vanilla_fresh_install_and_refusals() {
     let end = at + c[at..].find('}').unwrap() + 1;
     let w = crate::json::parse(&format!("{}\"abimage\":null{}", &c[..at], &c[end..])).unwrap();
     assert_eq!(crate::other::restored_marker(&w), "var/lib/abroot");
+}
+
+/// A root --sysroot dump (`Sys::sysroot`, privileged) of Vanilla OS runs
+/// no command, so it makes no read-only mount of an `ABRoot` filesystem the
+/// running system doesn't mount, and nothing in the tree for one: no
+/// /run/bko-holt/abroot-LABEL, no /run/bko-holt.  The init LV's
+/// ext4 is in the kernel (its /sys/fs/ext4 entry), so its read goes as far
+/// as `Sys::with_mount`.  The whole dump leaves the tree as it was.
+#[test]
+fn vanilla_sysroot_untouched() {
+    let t = vanilla_tree(true);
+    t.dir("/sys/fs/ext4/dm-0");
+    // dump's own mounts' contents, which the scenario lays out where a
+    // fake mount would show them: no mount here, so none.
+    std::fs::remove_dir_all(t.p(RUN_DIR)).unwrap();
+    let none = t.p("/nonexistent");
+    let before = tree_state(t.root(), &none);
+    let sys = Sys::sysroot(t.root(), true);
+    let os = crate::osrel::read(&sys);
+    let v = crate::report::build(&sys, os.as_ref(), "2026-11-04T00:00:00Z");
+    assert_eq!(s(&v, &["os", "id"]), "vanilla");
+    let a = v.at(&["boot", "abroot"]).expect("boot.abroot");
+    assert_eq!(s(a, &["present"]), "vos-a");
+    assert!(!t.p(RUN_DIR).exists());
+    let after = tree_state(t.root(), &none);
+    let changed: Vec<_> = before
+        .iter()
+        .filter(|l| !after.contains(l))
+        .chain(after.iter().filter(|l| !before.contains(l)))
+        .collect();
+    assert!(changed.is_empty(), "{changed:#?}");
+    // Nothing mounted, so nothing said of a failed mount.
+    let w = v.get("warnings").map(Value::compact).unwrap_or_default();
+    assert!(!w.contains("read-only mount"), "{w}");
+}
+
+/// Every file, directory and link under DIR, but SKIP, with its mode, size,
+/// mtime and (a small file's) bytes or (a link's) target: what a command
+/// that wrote nothing there leaves as it was.
+fn tree_state(dir: &std::path::Path, skip: &std::path::Path) -> Vec<String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p == skip {
+                continue;
+            }
+            let m = std::fs::symlink_metadata(&p).unwrap();
+            let what = if m.is_dir() {
+                todo.push(p.clone());
+                String::new()
+            } else if m.is_symlink() {
+                std::fs::read_link(&p).unwrap().display().to_string()
+            } else if m.size() <= 1 << 16 {
+                format!("{:?}", std::fs::read(&p).unwrap())
+            } else {
+                String::new()
+            };
+            out.push(format!(
+                "{} {:o} {} {}.{} {what}",
+                p.display(),
+                m.mode(),
+                m.size(),
+                m.mtime(),
+                m.mtime_nsec()
+            ));
+        }
+    }
+    out.sort();
+    out
 }
 
 /// Cinqcent-style md RAID1 over two disks' partitions, ext4 on md0.
@@ -3024,7 +3183,7 @@ fn chimera_uefi_zfs_thinkpad() {
     let asm = text(Stage::Assemble);
     let create = asm
         .lines()
-        .find(|l| l.starts_with("zpool create "))
+        .find(|l| l.contains("zpool create "))
         .expect(&asm);
     for w in [
         "-o feature@encryption=enabled",
@@ -3036,6 +3195,20 @@ fn chimera_uefi_zfs_thinkpad() {
     ] {
         assert!(create.contains(w), "{w}: {create}");
     }
+    // F6 (the user, 2026-12-16): made under the source's hostid, its label's
+    // 0x12345678, spl's put back after, so the labels (the export's too)
+    // carry the source's.
+    let set = create
+        .find("{ echo 305419896 > /sys/module/spl/parameters/spl_hostid; }")
+        .expect(create);
+    let made = create.find("zpool create ").expect(create);
+    let back = create.find(" 9>&-; s=$?; pb; exit $s").expect(create);
+    assert!(
+        create.contains(r#"pb() { trap "" HUP INT TERM; trap - EXIT; [ -z "$ho" ] || { echo "$ho" > /sys/module/spl/parameters/spl_hostid; }"#),
+        "{create}"
+    );
+    assert!(set < made && made < back && create.ends_with("exit $s'"), "{create}");
+    assert!(asm.contains("under the source's hostid 0x12345678"), "{asm}");
     assert!(asm.contains("zpool reguid -g 888 rpool\n"), "{asm}");
     // Encryption is inherited below the root, never set again.
     let all: String = [Stage::Assemble, Stage::Format, Stage::Mount]
@@ -3937,39 +4110,48 @@ fn gentoo_thinkpad() -> Tree {
         .file("/proc/sys/kernel/osrelease", format!("{k}\n"))
         .file("/proc/sys/kernel/hostname", "thinkpad\n")
         .file("/proc/cmdline", format!("BOOT_IMAGE=/boot/vmlinuz-{k} root=UUID={root_uuid} ro\n"));
-    for (cat, pf, use_) in [
-        ("sys-boot", "grub-2.16-r1", "device-mapper fonts nls"),
-        ("sys-boot", "grub-themes-gentoo-1.0-r2", ""),
-        ("sys-boot", "efibootmgr-18-r2", ""),
-        ("sys-kernel", "dracut-112", ""),
-        (
-            "sys-kernel",
-            "gentoo-kernel-bin-6.18.63",
-            "abi_x86_64 amd64 elibc_glibc initramfs kernel_linux",
-        ),
-        ("sys-kernel", "installkernel-70-r1", "dracut grub"),
-        ("sys-kernel", "linux-firmware-20261019", ""),
-        ("sys-fs", "lvm2-2.03.39", "lvm"),
-        ("sys-fs", "xfsprogs-7.2.1", ""),
-        ("sys-fs", "e2fsprogs-1.47.4", ""),
-        ("sys-fs", "dosfstools-4.2", ""),
-        ("sys-apps", "systemd-utils-258.3", "udev"),
-        ("media-fonts", "font-adobe-100dpi-1.0.4", ""),
-        ("acct-group", "avahi-0-r3", ""),
-        ("net-dns", "avahi-0.8-r10", ""),
-    ] {
-        let d = format!("/var/db/pkg/{cat}/{pf}");
-        t.file(&format!("{d}/PF"), format!("{pf}\n"))
-            .file(&format!("{d}/CATEGORY"), format!("{cat}\n"))
-            .file(&format!("{d}/CHOST"), "x86_64-pc-linux-gnu\n")
-            .file(&format!("{d}/USE"), format!("{use_}\n"));
-    }
+    gentoo_packages(
+        &t,
+        &[
+            ("sys-boot", "grub-2.16-r1", "device-mapper fonts nls"),
+            ("sys-boot", "grub-themes-gentoo-1.0-r2", ""),
+            ("sys-boot", "efibootmgr-18-r2", ""),
+            ("sys-kernel", "dracut-112", ""),
+            (
+                "sys-kernel",
+                "gentoo-kernel-bin-6.18.63",
+                "abi_x86_64 amd64 elibc_glibc initramfs kernel_linux",
+            ),
+            ("sys-kernel", "installkernel-70-r1", "dracut grub"),
+            ("sys-kernel", "linux-firmware-20261019", ""),
+            ("sys-fs", "lvm2-2.03.39", "lvm"),
+            ("sys-fs", "xfsprogs-7.2.1", ""),
+            ("sys-fs", "e2fsprogs-1.47.4", ""),
+            ("sys-fs", "dosfstools-4.2", ""),
+            ("sys-apps", "systemd-utils-258.3", "udev"),
+            ("media-fonts", "font-adobe-100dpi-1.0.4", ""),
+            ("acct-group", "avahi-0-r3", ""),
+            ("net-dns", "avahi-0.8-r10", ""),
+        ],
+    );
     // A merge under way isn't installed.
     t.file(
         "/var/db/pkg/sys-kernel/-MERGING-gentoo-kernel-bin-6.18.64/PF",
         "gentoo-kernel-bin-6.18.64\n",
     );
     t
+}
+
+/// Portage's database entries in `t`: each package's PF, CATEGORY, CHOST
+/// (glibc amd64) and USE.
+fn gentoo_packages(t: &Tree, pkgs: &[(&str, &str, &str)]) {
+    for (cat, pf, use_) in pkgs {
+        let d = format!("/var/db/pkg/{cat}/{pf}");
+        t.file(&format!("{d}/PF"), format!("{pf}\n"))
+            .file(&format!("{d}/CATEGORY"), format!("{cat}\n"))
+            .file(&format!("{d}/CHOST"), "x86_64-pc-linux-gnu\n")
+            .file(&format!("{d}/USE"), format!("{use_}\n"));
+    }
 }
 
 /// The Thinkpad's Gentoo read back and planned: Portage's packages by bare
@@ -4079,13 +4261,21 @@ fn gentoo_thinkpad_guest() {
         .iter()
         .map(commands::Cmd::shell)
         .collect();
-    // With the restored image's modules and resume (DRACUT_ONE_IMAGE).
+    // With the restored image's modules, resume, mode and owner
+    // (DRACUT_ONE_IMAGE_KEEP_MODE).
     let dracut = bt
         .find(&format!(
             "chroot /mnt/bko-target sh -c {} sh {k} /boot/initramfs-{k}.img\n",
-            crate::load::shell_quote(commands::DRACUT_ONE_IMAGE)
+            crate::load::shell_quote(commands::DRACUT_ONE_IMAGE_KEEP_MODE)
         ))
         .expect(&bt);
+    // The image's mode and owner, read before dracut and put back after
+    // (GF1: dracut's umask would leave it 0600).
+    assert!(
+        bt.contains("o=$(stat -c '\\''%a %u:%g'\\'' \"$i\")")
+            && bt.contains("chown \"${o#* }\" \"$i\" && chmod \"${o%% *}\" \"$i\""),
+        "{bt}"
+    );
     let install = bt.find("chroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/efi --bootloader-id=gentoo --no-nvram\n").expect(&bt);
     let cfg = bt
         .find("chroot /mnt/bko-target env LANG=C grub-mkconfig -o /boot/grub/grub.cfg\n")
@@ -4107,6 +4297,24 @@ fn gentoo_thinkpad_guest() {
         .collect();
     assert!(mnt.contains("/mnt/bko-target/efi\n"), "{mnt}");
 
+    // With a crypttab, the script that keeps its lines in the image too, and
+    // whose warnings reach the terminal (docs/design/centos.md).
+    assert_eq!(dracut_warns(&b), [false]);
+    let mut tab = v.clone();
+    set_at(&mut tab, &["storage", "crypttab"], crypttab_swap());
+    let tab = plan(tab);
+    assert_eq!(dracut_warns(&tab), [true]);
+    assert_eq!(
+        tab.stage(Stage::Boot)
+            .iter()
+            .map(commands::Cmd::shell)
+            .collect::<String>(),
+        bt.replace(
+            &crate::load::shell_quote(commands::DRACUT_ONE_IMAGE_KEEP_MODE),
+            &crate::load::shell_quote(commands::DRACUT_ONE_IMAGE_KEEP_MODE_TAB)
+        )
+    );
+
     // Each refusal names what it refuses.
     let with = |path: &[&str], val: Value| {
         let mut w = v.clone();
@@ -4118,7 +4326,8 @@ fn gentoo_thinkpad_guest() {
         p,
         vec!["Gentoo: the initramfs is genkernel's; bko-holt load remakes only dracut's (or none)"]
     );
-    assert!(with(&["boot", "initramfs", "generator"], "ugrd".into())[0].contains("ugrd's"));
+    // ugrd is remade (scenarios/ugrd.rs), by the ugrd installed: here none is.
+    assert!(with(&["boot", "initramfs", "generator"], "ugrd".into())[0].contains("sys-kernel/ugrd isn't installed"));
     assert!(
         with(&["boot", "initramfs", "generator"], "mkinitcpio".into())[0]
             .contains("initramfs generator mkinitcpio isn't one")
@@ -4137,7 +4346,14 @@ fn gentoo_thinkpad_guest() {
         &["boot", "initramfs", "installkernel", "layout"],
         "bls".into(),
     );
-    assert!(p.len() == 1 && p[0].contains("says layout=bls; bko-holt load supports only installkernel's grub and compat layouts"), "{p:?}");
+    // bls on GRUB: systemd-boot's layout (scenarios/gentoo_bls.rs) with
+    // another loader.
+    assert!(p.len() == 1 && p[0].contains("layout=bls with boot loader grub: bko-holt load supports that layout only with systemd-boot"), "{p:?}");
+    let p = with(
+        &["boot", "initramfs", "installkernel", "layout"],
+        "efistub".into(),
+    );
+    assert!(p.len() == 1 && p[0].contains("says layout=efistub; bko-holt load supports only installkernel's grub and compat layouts"), "{p:?}");
     assert!(
         with(
             &["boot", "initramfs", "installkernel", "layout"],
@@ -4175,10 +4391,36 @@ fn gentoo_thinkpad_guest() {
         .map(commands::Cmd::shell)
         .collect();
     assert!(!bt.contains("dracut"), "{bt}");
+    // The kernel still has its image in /boot: the note says so (GF1),
+    // not that it boots without one.
+    assert!(
+        b.notes.iter().any(|n| n == &format!("Gentoo: installkernel's initrd_generator=none, but /boot still has an initramfs for {k}: nothing is made, and the restored images stay as they were (grub-mkconfig still lists them)")),
+        "{:?}",
+        b.notes
+    );
+    assert!(
+        !b.notes.iter().any(|n| n.contains("boot without one")),
+        "{:?}",
+        b.notes
+    );
+    // With no image in /boot, they boot without one.
+    let (_, b) = gentoo_plan(|t| {
+        t.file(
+            "/usr/lib/kernel/install.conf",
+            "layout=grub\ninitrd_generator=none\nuki_generator=none\n",
+        );
+        for f in [
+            format!("/boot/initramfs-{k}.img"),
+            format!("/boot/initramfs-{k}.img.old"),
+        ] {
+            std::fs::remove_file(t.p(&f)).unwrap();
+        }
+    });
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
     assert!(
         b.notes
             .iter()
-            .any(|n| n.starts_with("Gentoo: no initramfs generator")),
+            .any(|n| n.starts_with("Gentoo: no initramfs generator") && n.ends_with("the kernels boot without one, as on the source")),
         "{:?}",
         b.notes
     );
@@ -4205,6 +4447,271 @@ fn gentoo_plan(change: impl Fn(&Tree)) -> (Value, crate::load::commands::Built) 
             },
         ),
     )
+}
+
+const GENTOO_BTRFS_KV: &str = "6.18.65-gentoo-dist-bin";
+const GENTOO_BTRFS_ESP: &str = "4e5f6a7b-2222-4222-8333-944455556666";
+/// The btrfs (`btrfs::sample::image`'s UUID).
+const GENTOO_BTRFS_ROOT: &str = "b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf";
+
+/// The A100's OpenRC Gentoo on btrfs in small (gentoo-finish.md GF2; run
+/// `gentoo-2.18-20261201-140722`, `gentoo-bootstrap.sh --init openrc
+/// --layout btrfs`, gentoo.sh's `efi-btrfs`): UEFI, GPT with the ESP at
+/// /efi, a swap partition and one btrfs whose subvolume @ is / (/boot in
+/// it, no /boot of its own) and @home /home, `defaults,noatime`, no
+/// compression; gentoo-kernel-bin by installkernel[dracut,grub], whose
+/// grub-mkconfig names the kernel /@/boot/... with rootflags=subvol=@;
+/// lvm2 only for GRUB's device-mapper (no lvm service), btrfs-progs; GRUB
+/// as `gentoo` from NVRAM.
+fn gentoo_btrfs() -> Tree {
+    use crate::efi::GLOBAL;
+    const SWAP: &str = "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f";
+    let t = Tree::new("scn-gentoo-btrfs");
+    let k = GENTOO_BTRFS_KV;
+    let root = GENTOO_BTRFS_ROOT;
+    let mut img = vec![0u8; 112 * MIB];
+    write_gpt(
+        &mut img,
+        512,
+        &GptSpec {
+            disk_guid: "6f1c2c3d-0000-4000-8000-00000000ffff",
+            parts: vec![
+                (ESP, GENTOO_BTRFS_ESP, 2048, 73727, 0, ""),
+                (
+                    SWAP,
+                    "4e5f6a7b-2222-4222-8333-944455557777",
+                    73728,
+                    81919,
+                    0,
+                    "",
+                ),
+                (
+                    LINUX,
+                    "4e5f6a7b-2222-4222-8333-944455558888",
+                    81920,
+                    204_766,
+                    0,
+                    "",
+                ),
+            ],
+        },
+    );
+    put(&mut img, 2048, &fat::sample::fat32(71680, 0x5678_abcd, ""));
+    put(&mut img, 73728, &misc::sample::swap(1024, ""));
+    put(
+        &mut img,
+        81920,
+        &btrfs::sample::image("", 0x1 | 0x20 | 0x40 | 0x100 | 0x200),
+    );
+    let swap_uuid = "c0c1c2c3-c4c5-c6c7-c8c9-cacbcccdcecf";
+    let opts = "rw,noatime,ssd,discard=async,space_cache=v2";
+    let v_ = |n: &str| format!("/sys/firmware/efi/efivars/{n}-{GLOBAL}");
+    t.disk("nvme0n1", "259:0", &img, 512)
+        .partition("nvme0n1", "nvme0n1p1", "259:1", 1, 2048, 71680, &img)
+        .partition("nvme0n1", "nvme0n1p2", "259:2", 2, 73728, 8192, &img)
+        .partition("nvme0n1", "nvme0n1p3", "259:3", 3, 81920, 122_847, &img)
+        .symlink(&format!("/dev/disk/by-partuuid/{GENTOO_BTRFS_ESP}"), "../../nvme0n1p1")
+        .file("/sys/firmware/efi/fw_platform_size", "64\n")
+        .file(&v_("Boot0001"), efi_load_option("gentoo", 1, 2048, 71680, GENTOO_BTRFS_ESP, "\\EFI\\gentoo\\grubx64.efi"))
+        .file(&v_("BootOrder"), [7u8, 0, 0, 0, 1, 0])
+        .file(&v_("BootCurrent"), [6u8, 0, 0, 0, 1, 0])
+        .file(&v_("SecureBoot"), [6u8, 0, 0, 0, 0])
+        .file(
+            "/proc/self/mountinfo",
+            format!("26 1 0:25 /@ / {opts} shared:1 - btrfs /dev/nvme0n1p3 rw,ssd,discard=async,space_cache=v2,subvolid=256,subvol=/@\n27 26 0:25 /@home /home {opts} shared:2 - btrfs /dev/nvme0n1p3 rw,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home\n28 26 259:1 / /efi rw,relatime shared:3 - vfat /dev/nvme0n1p1 rw,fmask=0077,dmask=0077\n"),
+        )
+        .file("/proc/swaps", "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n/dev/nvme0n1p2                          partition\t4096\t\t0\t\t-2\n")
+        .file(
+            "/etc/fstab",
+            format!("UUID={root}  /      btrfs  defaults,noatime,subvol=@      0 0\nUUID={root}  /home  btrfs  defaults,noatime,subvol=@home  0 0\nUUID=5678-ABCD  /efi   vfat  umask=0077        0 2\nUUID={swap_uuid}  none   swap  sw                0 0\n"),
+        )
+        .file("/etc/os-release", "NAME='Gentoo'\nID='gentoo'\nPRETTY_NAME='Gentoo Linux'\nVERSION='2.18'\nVERSION_ID='2.18'\nHOME_URL='https://www.gentoo.org/'\n")
+        .file("/etc/gentoo-release", "Gentoo Base System release 2.18\n")
+        .symlink("/lib", "usr/lib")
+        .symlink("/bin", "usr/bin")
+        .file("/usr/lib/kernel/install.conf", "# This file is managed by sys-kernel/installkernel\nlayout=grub\ninitrd_generator=dracut\nuki_generator=none\n")
+        .file(&format!("/boot/vmlinuz-{k}"), "k")
+        .file(&format!("/boot/initramfs-{k}.img"), "i")
+        .file(&format!("/boot/config-{k}"), "")
+        .file(&format!("/boot/System.map-{k}"), "")
+        .file("/boot/grub/x86_64-efi/normal.mod", "x")
+        .file("/boot/grub/x86_64-efi/btrfs.mod", "x")
+        .file(
+            "/boot/grub/grub.cfg",
+            format!("insmod part_gpt\ninsmod btrfs\nsearch --no-floppy --fs-uuid --set=root {root}\nmenuentry 'Gentoo GNU/Linux' {{\n\tlinux\t/@/boot/vmlinuz-{k} root=UUID={root} ro rootflags=subvol=@ \n\tinitrd\t/@/boot/initramfs-{k}.img\n}}\n"),
+        )
+        .file("/etc/default/grub", "GRUB_DISTRIBUTOR=\"Gentoo\"\n")
+        .dir(&format!("/usr/lib/modules/{k}/kernel/fs/btrfs"))
+        .file("/efi/EFI/gentoo/grubx64.efi", vec![2u8; 400])
+        .file("/proc/sys/kernel/osrelease", format!("{k}\n"))
+        .file("/proc/sys/kernel/hostname", "thinkpad\n")
+        .file("/proc/cmdline", format!("BOOT_IMAGE=/@/boot/vmlinuz-{k} root=UUID={root} ro rootflags=subvol=@\n"));
+    gentoo_packages(
+        &t,
+        &[
+            ("sys-boot", "grub-2.16-r2", "device-mapper fonts nls"),
+            ("sys-boot", "efibootmgr-18-r2", ""),
+            ("sys-kernel", "dracut-112", ""),
+            (
+                "sys-kernel",
+                "gentoo-kernel-bin-6.18.65",
+                "abi_x86_64 amd64 elibc_glibc initramfs kernel_linux",
+            ),
+            ("sys-kernel", "installkernel-70-r1", "dracut grub"),
+            ("sys-kernel", "linux-firmware-20261127", ""),
+            ("sys-fs", "lvm2-2.03.39", ""),
+            ("sys-fs", "btrfs-progs-6.17", ""),
+            ("sys-fs", "e2fsprogs-1.47.4", ""),
+            ("sys-fs", "dosfstools-4.2", ""),
+            ("sys-apps", "systemd-utils-258.3", "udev"),
+            ("sys-apps", "openrc-0.63", ""),
+        ],
+    );
+    t
+}
+
+/// What btrfs answers on the A100's Gentoo: @ and @home at the top level,
+/// the default the top level, nothing read-only.
+fn gentoo_btrfs_runner() -> FakeRunner {
+    let u = |n: u32| format!("7d9b2c3d-0000-4000-8000-000000000{n}");
+    FakeRunner::default()
+        .with(
+            "btrfs subvolume list -a -p -u -q /",
+            &format!(
+                "ID 256 gen 900 parent 5 top level 5 parent_uuid - uuid {} path <FS_TREE>/@\nID 257 gen 880 parent 5 top level 5 parent_uuid - uuid {} path <FS_TREE>/@home\n",
+                u(256),
+                u(257)
+            ),
+        )
+        .with("btrfs subvolume get-default /", "ID 5 (FS_TREE)\n")
+        .with("btrfs subvolume list -a -r /", "")
+        .with("btrfs property get -t s /", "ro=false\n")
+        .with("btrfs property get -t i /", "")
+        .with("btrfs property get -t s /home", "ro=false\n")
+        .with("btrfs property get -t i /home", "")
+}
+
+/// GF2: the A100's OpenRC Gentoo on btrfs, read back and planned.  The dump
+/// has @ and @home, /boot inside @ (no mount of its own), rootflags=subvol=@
+/// and dracut from installkernel.  The plan makes both subvolumes, mounts @
+/// as the target's / and @home in it, and /efi; then, in the chroot over @,
+/// remakes the initramfs by installkernel's name with the restored image's
+/// kernel modules (btrfs among them; host-only dracut over a btrfs / takes
+/// its `btrfs` module, gentoo.sh's root_module check), installs GRUB in /efi
+/// as `gentoo`, and runs grub-mkconfig, which on @ names the kernel
+/// /@/boot/... and puts rootflags=subvol=@ on its line (gentoo.sh checks
+/// both after its own); then the NVRAM entry.  No LVM, no reformat rewrite
+/// of rootflags, no defragment (no compression).
+#[test]
+fn gentoo_btrfs_subvolumes() {
+    use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
+    let k = GENTOO_BTRFS_KV;
+    let root = GENTOO_BTRFS_ROOT;
+    let v = run(&gentoo_btrfs(), true, gentoo_btrfs_runner());
+    assert_eq!(s(&v, &["os", "id"]), "gentoo");
+    assert_eq!(s(&v, &["boot", "loader", "name"]), "grub");
+    assert_eq!(s(&v, &["boot", "esps", "0", "mounted_at"]), "/efi");
+    assert_eq!(s(&v, &["boot", "initramfs", "generator"]), "dracut");
+    assert_eq!(s(&v, &["boot", "packages", "btrfs-progs"]), "6.17");
+    // The last word of /proc/cmdline keeps its newline (shell_words splits
+    // on blanks only); load trims the words it reads.
+    assert_eq!(
+        s(&v, &["boot", "cmdline", "storage", "rootflags"]).trim(),
+        "subvol=@"
+    );
+    let subs: Vec<&str> = arr(&v, &["storage", "btrfs", "0", "subvolumes"])
+        .iter()
+        .map(|x| s(x, &["path"]))
+        .collect();
+    assert_eq!(subs, vec!["<FS_TREE>/@", "<FS_TREE>/@home"]);
+    let kernels = arr(&v, &["boot", "kernels", "installed"]);
+    assert_eq!(kernels.len(), 1);
+    assert_eq!(s(&kernels[0], &["version"]), k);
+    assert!(v.at(&["storage", "lvm", "volume_groups", "0"]).is_none());
+    assert!(arr(&v, &["warnings"]).is_empty(), "{:?}", v.get("warnings"));
+
+    let l = Layout::from_json(v).unwrap();
+    let Ok(Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
+        unreachable!()
+    };
+    let b = commands::build(
+        &l,
+        &o,
+        &Mapping {
+            pairs: vec![("nvme0n1".into(), "vda".into())],
+            ..Mapping::default()
+        },
+    );
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let sh = |st: Stage| -> String { b.stage(st).iter().map(commands::Cmd::shell).collect() };
+    let (f, m, bt) = (sh(Stage::Format), sh(Stage::Mount), sh(Stage::Boot));
+    let top = format!("{RUN_DIR}/btrfs/{root}");
+    assert!(
+        f.contains(&format!("btrfs subvolume create {top}/@\n"))
+            && f.contains(&format!("btrfs subvolume create {top}/@home\n")),
+        "{f}"
+    );
+    // @ is the target's /, /boot in it (no mount of its own), so the
+    // chroot's grub-probe sees /boot at /@/boot on the btrfs.
+    let at = m
+        .find("mount -t btrfs -o noatime,subvol=@ /dev/vda3 /mnt/bko-target\n")
+        .expect(&m);
+    let efi = m
+        .find("mount -t vfat -o umask=0077 /dev/vda1 /mnt/bko-target/efi\n")
+        .expect(&m);
+    let home = m
+        .find("mount -t btrfs -o noatime,subvol=@home /dev/vda3 /mnt/bko-target/home\n")
+        .expect(&m);
+    assert!(at < efi && at < home, "{m}");
+    assert!(!m.contains("/mnt/bko-target/boot"), "{m}");
+    // The source's atime options on / before dracut, then dracut by
+    // installkernel's name with the restored image's modules (btrfs's
+    // among them) over the btrfs /, which host-only dracut gives its
+    // `btrfs` module; GRUB into /efi; grub-mkconfig over @ (its /@/boot
+    // paths and rootflags=subvol=@); the NVRAM entry.
+    let remount = bt
+        .find("mount -o remount,noatime /mnt/bko-target\n")
+        .expect(&bt);
+    let dracut = bt
+        .find(&format!(
+            "chroot /mnt/bko-target sh -c {} sh {k} /boot/initramfs-{k}.img\n",
+            crate::load::shell_quote(commands::DRACUT_ONE_IMAGE_KEEP_MODE)
+        ))
+        .expect(&bt);
+    let install = bt.find("chroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/efi --bootloader-id=gentoo --no-nvram\n").expect(&bt);
+    let cfg = bt
+        .find("chroot /mnt/bko-target env LANG=C grub-mkconfig -o /boot/grub/grub.cfg\n")
+        .expect(&bt);
+    let nvram = bt.find("efibootmgr --quiet --create --disk /dev/vda --part 1 --label gentoo --loader '\\EFI\\gentoo\\grubx64.efi'\n").expect(&bt);
+    assert!(
+        remount < dracut && dracut < install && install < cfg && cfg < nvram,
+        "{bt}"
+    );
+    assert_eq!(bt.matches(" dracut ").count(), 1, "{bt}");
+    assert!(
+        !bt.contains("defragment")
+            && !bt.contains("vgchange")
+            && !bt.contains("update-grub")
+            && !bt.contains("/@/boot")
+            && !bt.contains("rootflags=subvol"),
+        "{bt}"
+    );
+    assert!(b.notes.is_empty(), "{:?}", b.notes);
+}
+
+/// Whether each dracut command of the boot stage gives its warnings to the
+/// terminal (`Cmd::warns`): a lost crypttab line's, so only with a crypttab.
+fn dracut_warns(b: &crate::load::commands::Built) -> Vec<bool> {
+    b.stage(crate::load::Stage::Boot)
+        .iter()
+        .filter(|c| c.shell().contains("dracut --force "))
+        .map(|c| c.warns)
+        .collect()
+}
+
+/// A dump's crypttab with a LUKS swap's line alone.
+fn crypttab_swap() -> Value {
+    crate::json::parse(r#"[{"name":"swap","device":"UUID=5d1b8bd0-6d6c-4d0e-9a4e-0c5f5d1d7a11","key":"none","options":"luks"}]"#).unwrap()
 }
 
 /// One dracut command per kernel with an initramfs, in version order; a
@@ -4235,7 +4742,7 @@ fn gentoo_dracut_per_kernel() {
     let line = |kv: &str| {
         format!(
             "chroot /mnt/bko-target sh -c {} sh {kv} /boot/initramfs-{kv}.img\n",
-            crate::load::shell_quote(crate::load::commands::DRACUT_ONE_IMAGE)
+            crate::load::shell_quote(crate::load::commands::DRACUT_ONE_IMAGE_KEEP_MODE)
         )
     };
 
@@ -4434,6 +4941,199 @@ fn gentoo_generator_without_installkernel() {
     let (g, ev, _, _) = detect(&t);
     assert_eq!(g, "ugrd");
     assert_eq!(ev[0], "/etc/kernel/install.conf says initrd_generator=ugrd");
+}
+
+/// GF1 (g): genkernel 3's leftovers in /boot (kernel-genkernel-ARCH-K,
+/// initramfs-genkernel-ARCH-K, System.map-genkernel-ARCH-K) aren't a
+/// kernel named genkernel-ARCH-K: the kernels and the plan are as without
+/// them.
+#[test]
+fn gentoo_genkernel_leftovers_are_no_kernel() {
+    let k = GENTOO_KV;
+    let (v, b) = gentoo_plan(|t| {
+        for f in ["kernel", "initramfs", "System.map"] {
+            t.file(&format!("/boot/{f}-genkernel-x86_64-6.6.13-gentoo"), "g");
+        }
+    });
+    let kernels: Vec<&str> = arr(&v, &["boot", "kernels", "installed"])
+        .iter()
+        .map(|x| s(x, &["version"]))
+        .collect();
+    assert_eq!(kernels, vec![k]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(
+        !b.notes.iter().any(|n| n.contains("genkernel")),
+        "{:?}",
+        b.notes
+    );
+}
+
+/// GF1 (f), D4: what Gentoo's support leaves out is said at plan time.
+/// The dump's boot.gentoo has the packages' CHOST and whether /usr is
+/// split; load refuses split-usr and a ZFS root, and notes a musl CHOST as
+/// untested.  A merged-usr glibc Gentoo on ext4 gets none of them.
+#[test]
+fn gentoo_out_of_scope_at_plan_time() {
+    use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
+    let none_of_them = |b: &commands::Built| {
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        assert!(
+            !b.notes.iter().any(|n| n.contains("musl")),
+            "{:?}",
+            b.notes
+        );
+    };
+    let (v, b) = gentoo_plan(|_| {});
+    assert_eq!(s(&v, &["boot", "gentoo", "chost"]), "x86_64-pc-linux-gnu");
+    assert_eq!(
+        v.at(&["boot", "gentoo", "split_usr"]),
+        Some(&Value::Bool(false))
+    );
+    none_of_them(&b);
+    // Merged-usr's /bin -> usr/bin.
+    let (v, b) = gentoo_plan(|t| {
+        t.symlink("/bin", "usr/bin").dir("/usr/bin");
+    });
+    assert_eq!(
+        v.at(&["boot", "gentoo", "split_usr"]),
+        Some(&Value::Bool(false))
+    );
+    none_of_them(&b);
+    // split-usr: /bin a directory of its own.
+    let (v, b) = gentoo_plan(|t| {
+        t.dir("/bin");
+    });
+    assert_eq!(
+        v.at(&["boot", "gentoo", "split_usr"]),
+        Some(&Value::Bool(true))
+    );
+    assert_eq!(
+        b.problems,
+        vec![
+            "Gentoo with split /usr (/bin isn't a link into /usr) isn't supported by bko-holt load: only merged-usr, the 23.0 profiles' layout"
+        ]
+    );
+    // musl: a note, not a refusal.
+    let (v, b) = gentoo_plan(|t| {
+        for cat in std::fs::read_dir(t.p("/var/db/pkg")).unwrap() {
+            for pf in std::fs::read_dir(cat.unwrap().path()).unwrap() {
+                let c = pf.unwrap().path().join("CHOST");
+                if c.exists() {
+                    std::fs::write(c, "x86_64-gentoo-linux-musl\n").unwrap();
+                }
+            }
+        }
+    });
+    assert_eq!(
+        s(&v, &["boot", "gentoo", "chost"]),
+        "x86_64-gentoo-linux-musl"
+    );
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(
+        b.notes.contains(
+            &"Gentoo on musl (CHOST x86_64-gentoo-linux-musl): untested; bko-holt load plans it as it plans a glibc Gentoo".to_string()
+        ),
+        "{:?}",
+        b.notes
+    );
+    // A ZFS root.
+    let (v, _) = gentoo_plan(|_| {});
+    let j = v.compact();
+    let root = "\"target\":\"/\",\"source\":\"/dev/mapper/vg0-root\",\"fstype\":\"ext4\"";
+    assert!(j.contains(root), "{j}");
+    let z = crate::json::parse(&j.replacen(
+        root,
+        "\"target\":\"/\",\"source\":\"rpool/ROOT/gentoo\",\"fstype\":\"zfs\"",
+        1,
+    ))
+    .unwrap();
+    let Ok(Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
+        unreachable!()
+    };
+    let b = commands::build(
+        &Layout::from_json(z).unwrap(),
+        &o,
+        &Mapping {
+            pairs: vec![("nvme0n1".into(), "vda".into())],
+            ..Mapping::default()
+        },
+    );
+    assert!(
+        b.problems.contains(
+            &"Gentoo on a ZFS root isn't supported by bko-holt load (its plan would be dracut and the generic ZFS path, which no Gentoo has been tested on)".to_string()
+        ),
+        "{:?}",
+        b.problems
+    );
+}
+
+/// GF1 (c), D3: a Gentoo whose firmware has Secure Boot on and that boots
+/// without shim (the owner's own keys) is refused, as through shim is;
+/// with Secure Boot off it plans.
+#[test]
+fn gentoo_secure_boot_own_keys_refused() {
+    use crate::efi::GLOBAL;
+    let sb = format!("/sys/firmware/efi/efivars/SecureBoot-{GLOBAL}");
+    let (v, b) = gentoo_plan(|t| {
+        t.file(&sb, [6u8, 0, 0, 0, 1]);
+    });
+    assert_eq!(v.at(&["firmware", "secure_boot"]), Some(&Value::Bool(true)));
+    assert_eq!(
+        v.at(&["boot", "loader", "via_shim"]),
+        Some(&Value::Bool(false))
+    );
+    assert_eq!(
+        b.problems,
+        vec![
+            "Gentoo with Secure Boot on and no shim (grub signed with the owner's own keys, as sbctl or SECUREBOOT_SIGN_KEY do): bko-holt load would write an unsigned boot loader that the firmware won't start under Secure Boot, and doesn't support it"
+        ]
+    );
+    let (v, b) = gentoo_plan(|_| {});
+    assert_eq!(v.at(&["firmware", "secure_boot"]), Some(&Value::Bool(false)));
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+}
+
+/// GF1 (b): with no install.conf, initramfs images in /boot and no
+/// genkernel, the generator is dracut only when dracut is installed;
+/// without it, unknown, which load refuses by name instead of putting a
+/// dracut image (or a failing dracut) in the place of another's.
+#[test]
+fn gentoo_generator_unknown_without_dracut() {
+    let (v, b) = gentoo_plan(|t| {
+        std::fs::remove_file(t.p("/usr/lib/kernel/install.conf")).unwrap();
+    });
+    assert_eq!(s(&v, &["boot", "initramfs", "generator"]), "dracut");
+    let ev = arr(&v, &["boot", "initramfs", "evidence"]);
+    assert_eq!(ev[2].as_str(), Some("dracut is installed"));
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let (v, b) = gentoo_plan(|t| {
+        std::fs::remove_file(t.p("/usr/lib/kernel/install.conf")).unwrap();
+        std::fs::remove_dir_all(t.p("/var/db/pkg/sys-kernel/dracut-112")).unwrap();
+    });
+    assert_eq!(s(&v, &["boot", "initramfs", "generator"]), "unknown");
+    let ev: Vec<&str> = arr(&v, &["boot", "initramfs", "evidence"])
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        ev[1..3],
+        [
+            "/boot has initramfs-* and genkernel isn't installed",
+            "dracut isn't installed either"
+        ]
+    );
+    assert_eq!(
+        b.problems,
+        vec![
+            "Gentoo: /boot has initramfs images, but no installkernel install.conf names their generator and neither dracut nor genkernel is installed: bko-holt load can't tell what made them (a hand-made cpio, better-initramfs, ugrd without installkernel?) and remakes only dracut's (or none)"
+        ]
+    );
+    let bt: String = b
+        .stage(crate::load::Stage::Boot)
+        .iter()
+        .map(crate::load::commands::Cmd::shell)
+        .collect();
+    assert!(!bt.contains("dracut --force"), "{bt}");
 }
 
 const PIKA_KV: &str = "7.3.3-pikaos";
@@ -4796,8 +5496,55 @@ fn unmounted_esp_warns() {
             .unwrap()
             .starts_with("fstab mounts a vfat /boot/efi (UUID=1234-ABCD)")
     );
+    // A vfat /boot (gentoo-systemd's ESP) too (GF1).
+    std::fs::write(t.p("/etc/fstab"), fstab.replace(" /efi ", " /boot ")).unwrap();
+    let v = run(&t, true, FakeRunner::default());
+    assert!(
+        arr(&v, &["warnings"])[0]
+            .as_str()
+            .unwrap()
+            .starts_with("fstab mounts a vfat /boot (UUID=1234-ABCD), but nothing is mounted there")
+    );
     std::fs::write(t.p("/etc/fstab"), fstab.replace(" /efi ", " /mnt/stick ")).unwrap();
     assert!(arr(&run(&t, true, FakeRunner::default()), &["warnings"]).is_empty());
+}
+
+/// GF1 (d): a Gentoo whose fstab names an ESP (/efi, /boot/efi or a vfat
+/// /boot) that the dump doesn't have is refused, not planned with
+/// grub-install's --efi-directory=/boot/efi; with no ESP in fstab either,
+/// the fallback stays.
+#[test]
+fn gentoo_missing_esp_refused() {
+    let unmount = |t: &Tree, fstab_at: &str| {
+        let mi = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+        std::fs::write(
+            t.p("/proc/self/mountinfo"),
+            mi.lines()
+                .filter(|l| !l.contains(" /efi "))
+                .map(|l| format!("{l}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        let fstab = std::fs::read_to_string(t.p("/etc/fstab")).unwrap();
+        std::fs::write(t.p("/etc/fstab"), fstab.replace(" /efi ", &format!(" {fstab_at} "))).unwrap();
+    };
+    for at in ["/efi", "/boot/efi", "/boot"] {
+        let (v, b) = gentoo_plan(|t| unmount(t, at));
+        assert!(arr(&v, &["boot", "esps"]).is_empty());
+        assert_eq!(
+            b.problems,
+            vec![format!(
+                "Gentoo: fstab mounts a vfat {at} (UUID=1234-ABCD), but the dump has no ESP (nothing was mounted there): the backup has none of its files, and grub-install would go to the wrong place; mount {at}, dump and back up again"
+            )]
+        );
+    }
+    // No ESP in fstab either: the plan falls back to /boot/efi, as before.
+    let (_, b) = gentoo_plan(|t| unmount(t, "/mnt/stick"));
+    assert!(
+        !b.problems.iter().any(|p| p.contains("but the dump has no ESP")),
+        "{:?}",
+        b.problems
+    );
 }
 
 const BIGLINUX_ESP: &str = "b16b16b1-0000-4000-8000-000000000001";
@@ -7038,7 +7785,7 @@ fn elementary_guest() {
         }
         if luks {
             let open = asm
-                .find("cryptsetup open /dev/vdb3 cryptdata\n")
+                .find("cryptsetup open --persistent --allow-discards /dev/vdb3 cryptdata\n# LUKS2 on /dev/vdb3: cryptsetup open exits 0 even when it can't make the flags persistent\n# check: /dev/vdb3's LUKS2 header has exactly the source's persistent flags (allow-discards) (read back by bko-holt's own probe)\n")
                 .expect(&asm);
             assert!(
                 asm.contains("cryptsetup luksFormat ")
@@ -7152,7 +7899,7 @@ fn luks_restored_key_file_with_and_without_key_file() {
     assert!(
         asm.contains(" --key-file=/root/disk-passphrase /dev/vdb3\n")
             && asm
-                .contains("cryptsetup open --key-file=/root/disk-passphrase /dev/vdb3 cryptdata\n"),
+                .contains("cryptsetup open --key-file=/root/disk-passphrase --persistent --allow-discards /dev/vdb3 cryptdata\n# LUKS2 on /dev/vdb3: cryptsetup open exits 0 even when it can't make the flags persistent\n# check: /dev/vdb3's LUKS2 header has exactly the source's persistent flags (allow-discards) (read back by bko-holt's own probe)\n"),
         "{asm}"
     );
     let add = bt
@@ -8688,7 +9435,7 @@ fn proxmox_mirror_guest() {
     let asm = text(Stage::Assemble);
     assert!(
         asm.lines()
-            .any(|l| l.starts_with("zpool create ")
+            .any(|l| l.contains("zpool create ")
                 && l.contains("rpool mirror /dev/sda3 /dev/sdb3")),
         "{asm}"
     );
@@ -9696,7 +10443,14 @@ fn slackware_common(t: &Tree, fstab: &str) {
 /// and liloconfig's lilo.conf (boot=/dev/vda, the huge kernel by
 /// /boot/vmlinuz, root by name), no initrd; fstab by device name.
 fn slackware15() -> Tree {
-    let t = Tree::new("scn-slackware15");
+    slackware15_on("vda", "vda", 254)
+}
+
+/// `slackware15` on disk D (its partitions P1, P2: "vda" or "nvme0n1p"),
+/// its devices numbered in major MAJOR, the command line's root= the
+/// number lilo writes for P2 there.
+fn slackware15_on(d: &str, p: &str, major: u32) -> Tree {
+    let t = Tree::new(&if d == "vda" { "scn-slackware15".to_string() } else { format!("scn-slackware15-{d}") });
     let mut img = vec![0u8; 48 * MIB];
     img[..512].copy_from_slice(&crate::bootcode::samples::lilo_first_stage());
     img[440..444].copy_from_slice(&0x51ac_0015u32.to_le_bytes());
@@ -9713,22 +10467,22 @@ fn slackware15() -> Tree {
             "",
         ),
     );
-    t.disk("vda", "254:0", &img, 512)
-        .partition("vda", "vda1", "254:1", 1, 2048, 8192, &img)
-        .partition("vda", "vda2", "254:2", 2, 10240, 88064, &img)
-        .file("/sys/block/vda/device/model", "")
-        .file("/proc/self/mountinfo", "26 1 254:2 / / rw,relatime shared:1 - ext4 /dev/vda2 rw\n")
-        .file("/proc/swaps", "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n/dev/vda1                               partition\t4092\t\t0\t\t-2\n")
-        .file("/proc/cmdline", "BOOT_IMAGE=Linux ro root=fe02 vt.default_utf8=0\n")
+    t.disk(d, &format!("{major}:0"), &img, 512)
+        .partition(d, &format!("{p}1"), &format!("{major}:1"), 1, 2048, 8192, &img)
+        .partition(d, &format!("{p}2"), &format!("{major}:2"), 2, 10240, 88064, &img)
+        .file(&format!("/sys/block/{d}/device/model"), "")
+        .file("/proc/self/mountinfo", format!("26 1 {major}:2 / / rw,relatime shared:1 - ext4 /dev/{p}2 rw\n"))
+        .file("/proc/swaps", format!("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n/dev/{p}1                               partition\t4092\t\t0\t\t-2\n"))
+        .file("/proc/cmdline", format!("BOOT_IMAGE=Linux ro root={:x} vt.default_utf8=0\n", (major << 8) | 2))
         .file(
             "/etc/lilo.conf",
-            "# LILO configuration file\n# generated by 'liloconfig'\n#\n# Start LILO global section\n# Append any additional kernel parameters:\nappend=\" vt.default_utf8=0\"\nboot = /dev/vda\n\n#compact        # faster, but won't work on all systems.\n\n# Standard menu.\nmessage = /boot/boot_message.txt\nprompt\ntimeout = 50\n# Override dangerous defaults that rewrite the partition table:\nchange-rules\n  reset\n# Normal VGA console\nvga = normal\n# End LILO global section\n# Linux bootable partition config begins\nimage = /boot/vmlinuz\n  root = /dev/vda2\n  label = Linux\n  read-only\n# Linux bootable partition config ends\n",
+            format!("# LILO configuration file\n# generated by 'liloconfig'\n#\n# Start LILO global section\n# Append any additional kernel parameters:\nappend=\" vt.default_utf8=0\"\nboot = /dev/{d}\n\n#compact        # faster, but won't work on all systems.\n\n# Standard menu.\nmessage = /boot/boot_message.txt\nprompt\ntimeout = 50\n# Override dangerous defaults that rewrite the partition table:\nchange-rules\n  reset\n# Normal VGA console\nvga = normal\n# End LILO global section\n# Linux bootable partition config begins\nimage = /boot/vmlinuz\n  root = /dev/{p}2\n  label = Linux\n  read-only\n# Linux bootable partition config ends\n"),
         )
         .file("/boot/map", "lilo map")
         .file("/boot/boot_message.txt", "Welcome to the LILO Boot Loader!\n");
     slackware_common(
         &t,
-        "/dev/vda1        swap             swap        defaults         0   0\n/dev/vda2        /                ext4        defaults         1   1\n",
+        &format!("/dev/{p}1        swap             swap        defaults         0   0\n/dev/{p}2        /                ext4        defaults         1   1\n"),
     );
     t
 }
@@ -9937,11 +10691,13 @@ fn slackware15_guest() {
     let f: String = b.stage(Stage::Format).iter().map(Cmd::shell).collect();
     assert!(f.contains("mke2fs ") && f.contains("mkswap "), "{f}");
     let bt: String = b.stage(Stage::Boot).iter().map(Cmd::shell).collect();
-    // lilo runs on a copy of lilo.conf that gives the kernel root= by
-    // name (lilo writes /dev/vda2 as the rescue kernel's 254:2), and lilo
-    // root= as the source's number for it (the source's command line's
-    // root=fe02), then the copy goes; the restored lilo.conf isn't
-    // written.  -S /dev/null: no /boot/boot.NNNN backup.
+    // lilo runs on a copy of lilo.conf that gives lilo root= as the
+    // source's number for it (the source's command line's root=fe02; lilo
+    // would write /dev/vda2 as the rescue kernel's 254:2), then the copy
+    // goes; the restored lilo.conf isn't written.  The source's line, from
+    // a stock lilo.conf, has no root= by name, so the copy adds none: the
+    // map gives the restored kernel the source's line.  -S /dev/null: no
+    // /boot/boot.NNNN backup.
     let c = bt
         .find("cat > /mnt/bko-target/etc/lilo.conf.bko-holt <<'EOF'\n")
         .expect(&bt);
@@ -9962,8 +10718,10 @@ fn slackware15_guest() {
             && c.private),
         "{bt}"
     );
-    assert!(bt.contains("\nimage=\"/boot/vmlinuz\"\n  root=\"0xfe02\"\n  label=\"Linux\"\n  read-only\n  append=\" vt.default_utf8=0 root=/dev/vda2\"\nEOF\n"), "{bt}");
+    assert!(bt.contains("\nimage=\"/boot/vmlinuz\"\n  root=\"0xfe02\"\n  label=\"Linux\"\n  read-only\nEOF\n"), "{bt}");
     assert!(bt.contains("with root= as the device number the source's map has (Linux's root=/dev/vda2 as 0xfe02)"), "{bt}");
+    assert!(bt.contains("and with no root= by name added to append= where the source's command line has none (Linux: root=/dev/vda2)"), "{bt}");
+    assert!(!bt.contains("root= by name at the end of append="), "{bt}");
     assert!(bt.contains("\nappend=\" vt.default_utf8=0\"\nboot=\"/dev/vda\"\nmessage=\"/boot/boot_message.txt\"\nprompt\ntimeout=\"50\"\nchange-rules\nreset\nvga=\"normal\"\nimage="), "{bt}");
     assert!(
         !bt.contains("cat > /mnt/bko-target/etc/lilo.conf <<") && !bt.contains("lilo -t -v\n"),
@@ -9997,13 +10755,30 @@ fn slackware15_guest() {
         bt.contains("\nboot=\"/dev/vdb\"\n") && !bt.contains("boot=\"/dev/vda\""),
         "{bt}"
     );
+    assert!(bt.contains("\nimage=\"/boot/vmlinuz\"\n  root=\"0xfe02\"\n  label=\"Linux\"\n  read-only\nEOF\n"), "{bt}");
+    assert!(bt.contains("# LILO: /etc/lilo.conf copied with the target's disks by the names the rescue gives them (boot=/dev/vda as /dev/vdb): "), "{bt}");
+    assert!(bt.contains("and with root= as the device number the source's map has (Linux's root=/dev/vda2 as 0xfe02)"), "{bt}");
+    // A source whose line has root= by name too (the test guests'
+    // bootstrap runs lilo once with it, as the corpus's slackware15 has
+    // it): the copy adds it again, and the map gives the source's line.
+    let t = slackware15();
+    t.file(
+        "/proc/cmdline",
+        "BOOT_IMAGE=Linux ro root=fe02 vt.default_utf8=0 root=/dev/vda2\n",
+    );
+    let bt: String = slackware_plan(&t, "vdb", &[])
+        .1
+        .stage(Stage::Boot)
+        .iter()
+        .map(Cmd::shell)
+        .collect();
     assert!(bt.contains("\nimage=\"/boot/vmlinuz\"\n  root=\"0xfe02\"\n  label=\"Linux\"\n  read-only\n  append=\" vt.default_utf8=0 root=/dev/vda2\"\nEOF\n"), "{bt}");
     assert!(bt.contains("# LILO: /etc/lilo.conf copied with root= by name at the end of append= (Linux: root=/dev/vda2): "), "{bt}");
     assert!(bt.contains("and with the target's disks by the names the rescue gives them (boot=/dev/vda as /dev/vdb)"), "{bt}");
     assert!(bt.contains("and with root= as the device number the source's map has (Linux's root=/dev/vda2 as 0xfe02)"), "{bt}");
+    assert!(!bt.contains("where the source's command line has none"), "{bt}");
     // The source's command line's number wins over the source kernel's
-    // (its devno, 254:2 here): lilo ran under another kernel there.  With
-    // no image of BOOT_IMAGE's label, the devno's.
+    // (its devno, 254:2 here): lilo ran under another kernel there.
     let t = slackware15();
     t.file(
         "/proc/cmdline",
@@ -10015,7 +10790,9 @@ fn slackware15_guest() {
         .iter()
         .map(Cmd::shell)
         .collect();
-    assert!(bt.contains("\n  root=\"0xfd02\"\n"), "{bt}");
+    assert!(bt.contains("\n  root=\"0xfd02\"\n  label=\"Linux\"\n  read-only\nEOF\n"), "{bt}");
+    // With no image of BOOT_IMAGE's label, the devno's, and root= by name:
+    // the source's line for that image isn't known.
     t.file(
         "/proc/cmdline",
         "BOOT_IMAGE=Old ro root=fd02 vt.default_utf8=0\n",
@@ -10026,7 +10803,25 @@ fn slackware15_guest() {
         .iter()
         .map(Cmd::shell)
         .collect();
-    assert!(bt.contains("\n  root=\"0xfe02\"\n"), "{bt}");
+    assert!(bt.contains("\n  root=\"0xfe02\"\n  label=\"Linux\"\n  read-only\n  append=\" vt.default_utf8=0 root=/dev/vda2\"\nEOF\n"), "{bt}");
+    // A line whose number isn't the device lilo.conf's root= names now
+    // (root= moved and lilo run again, the dump taken before the reboot:
+    // another minor, or a fixed major that isn't the dump's): root= by
+    // name, as the source's next boot would find / by lilo.conf's root=.
+    for line in [
+        "BOOT_IMAGE=Linux ro root=fe01 vt.default_utf8=0\n",
+        "BOOT_IMAGE=Linux ro root=802 vt.default_utf8=0\n",
+    ] {
+        t.file("/proc/cmdline", line);
+        let bt: String = slackware_plan(&t, "vdb", &[])
+            .1
+            .stage(Stage::Boot)
+            .iter()
+            .map(Cmd::shell)
+            .collect();
+        assert!(bt.contains("\n  label=\"Linux\"\n  read-only\n  append=\" vt.default_utf8=0 root=/dev/vda2\"\nEOF\n"), "{line}: {bt}");
+        assert!(!bt.contains("where the source's command line has none"), "{line}: {bt}");
+    }
     assert!(
         !b.stage(Stage::Boot)
             .iter()
@@ -10109,6 +10904,23 @@ fn slackware15_two_disks() -> Tree {
     t
 }
 
+/// slackware15 on an NVMe disk, the command line lilo's stock one with
+/// root=10302 (259:2, the dump's devno for nvme0n1p2): the copy still adds
+/// root= by name, as the extended major's minors (BLOCK_EXT_MAJOR) are
+/// handed out in discovery order and the number may name another device
+/// on the restored machine (a second NVMe found first).
+#[test]
+fn slackware15_nvme_keeps_root_by_name() {
+    use crate::load::{Stage, commands::Cmd};
+    let t = slackware15_on("nvme0n1", "nvme0n1p", 259);
+    let (v, b) = slackware_plan_map(&t, &[("nvme0n1", "nvme0n1")], &[]);
+    assert_eq!(s(&v, &["boot", "cmdline", "raw"]), "BOOT_IMAGE=Linux ro root=10302 vt.default_utf8=0");
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let bt: String = b.stage(Stage::Boot).iter().map(Cmd::shell).collect();
+    assert!(bt.contains("\nimage=\"/boot/vmlinuz\"\n  root=\"0x10302\"\n  label=\"Linux\"\n  read-only\n  append=\" vt.default_utf8=0 root=/dev/nvme0n1p2\"\nEOF\n"), "{bt}");
+    assert!(!bt.contains("where the source's command line has none"), "{bt}");
+}
+
 /// Decision 5, option (d), on two disks: a name holds when its target is
 /// the same kind of disk in the same place among the target's, the
 /// rescue's own disk (vda here, never a target) left out.  vda, vdb onto
@@ -10132,9 +10944,10 @@ fn slackware15_device_names_at_boot() {
         bt.contains("boot=/dev/vda as /dev/vdb, disk=/dev/vda as /dev/vdb"),
         "{bt}"
     );
+    // The source's line is lilo's stock one: no root= by name added.
     assert!(
         bt.contains("  root=\"0xfe02\"\n")
-            && bt.contains("append=\" vt.default_utf8=0 root=/dev/vda2\""),
+            && !bt.contains("append=\" vt.default_utf8=0 root=/dev/vda2\""),
         "{bt}"
     );
     let m: String = b.stage(Stage::Mount).iter().map(Cmd::shell).collect();
@@ -10988,6 +11801,9 @@ const DUMPS: &[Dump] = &[
     ("elementary_luks", || {
         run(&elementary(true), true, FakeRunner::default())
     }),
+    ("tuxedo", tuxedo::tuxedo_dump),
+    ("deepin", deepin::deepin_dump),
+    ("deepin_plain", deepin::deepin_plain_dump),
     ("slackware15", || {
         run(&slackware15(), true, FakeRunner::default())
     }),
@@ -11763,7 +12579,7 @@ fn freebsd_pools_glob_file() {
     assert_eq!(
         rs[w].stdin.as_deref(),
         Some(
-            "!/data/**\n!/.bko-holt/luks-headers/**\n!/.bko-holt/luks-headers\n!/.bko-holt/system.json\n!/.bko-holt/source-open.json\n!/.bko-holt\n"
+            "!/data/**\n!/.bko-holt/luks-headers/**\n!/.bko-holt/luks-headers\n!/.bko-holt/system.json\n!/.bko-holt/source-open.json\n!/.bko-holt/**\n!/.bko-holt\n"
         )
     );
     let r = rs
@@ -13999,4 +14815,94 @@ fn nested_subvolume_older_than_its_parent() {
         !f.contains(&format!("mkdir -p {top}/@system/srv/a\n")),
         "{f}"
     );
+}
+
+/// GF1 review: genkernel 3's leftovers are no kernel's image for the
+/// generator either.  A Gentoo with a hand-built kernel and no initramfs,
+/// no install.conf and initramfs-genkernel-* left in /boot: the generator
+/// is none, not dracut (which would refuse it for want of an image).
+#[test]
+fn gentoo_genkernel_leftovers_make_no_generator() {
+    let k = GENTOO_KV;
+    let (v, b) = gentoo_plan(|t| {
+        std::fs::remove_file(t.p("/usr/lib/kernel/install.conf")).unwrap();
+        for f in [
+            format!("/boot/initramfs-{k}.img"),
+            format!("/boot/initramfs-{k}.img.old"),
+        ] {
+            std::fs::remove_file(t.p(&f)).unwrap();
+        }
+        std::fs::write(
+            t.p("/var/db/pkg/sys-kernel/gentoo-kernel-bin-6.18.63/USE"),
+            "abi_x86_64 amd64 elibc_glibc kernel_linux\n",
+        )
+        .unwrap();
+        for f in ["kernel", "initramfs", "System.map"] {
+            t.file(&format!("/boot/{f}-genkernel-x86_64-6.6.13-gentoo"), "g");
+        }
+    });
+    assert_eq!(s(&v, &["boot", "initramfs", "generator"]), "none");
+    let ev = arr(&v, &["boot", "initramfs", "evidence"]);
+    assert_eq!(ev[1].as_str(), Some("/boot has no initramfs-*"));
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+}
+
+/// GF1 review: a Gentoo dump without boot.initramfs.generator (one that
+/// never recorded it) is refused for that, not with the "unknown"
+/// message's claims about /boot, dracut and genkernel.
+#[test]
+fn gentoo_dump_without_generator_field() {
+    use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
+    let (mut v, _) = gentoo_plan(|_| {});
+    let Some(Value::Obj(kv)) = v.at_mut(&["boot", "initramfs"]) else {
+        unreachable!()
+    };
+    kv.retain(|(key, _)| key != "generator");
+    let l = Layout::from_json(v).unwrap();
+    let Ok(Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
+        unreachable!()
+    };
+    let b = commands::build(
+        &l,
+        &o,
+        &Mapping {
+            pairs: vec![("nvme0n1".into(), "vda".into())],
+            ..Mapping::default()
+        },
+    );
+    assert_eq!(
+        b.problems,
+        vec![
+            "Gentoo: the dump records no initramfs generator (no boot.initramfs.generator): bko-holt load can't tell whether the kernels have an initramfs or what made it, and remakes only dracut's (or none); dump the source again with this bko-holt"
+        ]
+    );
+}
+
+/// GF1 review: an unmounted vfat /boot in fstab is taken for an ESP only
+/// on Gentoo (gentoo-systemd's layout); elsewhere (a BIOS machine's vfat
+/// /boot, say) it isn't warned about.  /efi still is.
+#[test]
+fn unmounted_vfat_boot_warns_only_on_gentoo() {
+    let t = gentoo_thinkpad();
+    let mi = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+    std::fs::write(
+        t.p("/proc/self/mountinfo"),
+        mi.lines()
+            .filter(|l| !l.contains(" /efi "))
+            .map(|l| format!("{l}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    let fstab = std::fs::read_to_string(t.p("/etc/fstab")).unwrap();
+    std::fs::write(t.p("/etc/fstab"), fstab.replace(" /efi ", " /boot ")).unwrap();
+    std::fs::remove_file(t.p("/etc/gentoo-release")).unwrap();
+    let warned = |t: &Tree, at: &str| {
+        arr(&run(t, true, FakeRunner::default()), &["warnings"])
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|w| w.starts_with(&format!("fstab mounts a vfat {at} ")))
+    };
+    assert!(!warned(&t, "/boot"));
+    std::fs::write(t.p("/etc/fstab"), &fstab).unwrap();
+    assert!(warned(&t, "/efi"));
 }

@@ -18,6 +18,32 @@ rules); no other policy change. No host touched (OtterGrind1 holds the farm);
 facts come from the tree and the controller's host facts; *unverified*
 ones get a check in OG2-1.
 
+**Build status (2026-12-17, on `main`, unpushed).** Phase 1 (no farm) is
+built for every step that needs no farm: OG2-2/3/4 (earlier), OG2-11a
+(a12478ee, 00a9f931, 13273432, 8f505d04), OG2-12 (9c972d85, 6eb54695,
+e0780f4e, 001bec35), S1's `fuzz` job class (d217ab11), OG2-5 (6a987251,
+808cbe68, 1d148d0b, 4771fd6d), OG2-10 (1ac9f4d2, bbc63e41), OG2-7 with
+OG2-11b's fault-guest and rescuer kinds (43bbbf5e), OG2-9 (c33872fe),
+OG2-6 (e8368642), OG2-8 (c514b61a), and follow-ups (893d4ffd rebalance
+wired, a36247b9 freeze VM replays, 1c636545, da5d2763). Each is
+unit-tested on fakes (og2 suite: 414 tests; only 4 Mac-only failures:
+`/proc`, a timing test, `phase2_preflight_diff`, the `sudo` wrapper
+plant), og2-targets' `cargo test --offline` passes, `og2 dispatch --dry`
+plans every source, and ottergrind2.js passes its fake-world tests.
+Built but never run for real: the fuzz workspace (no nightly compile),
+the Go planter `og2-plant` (no Go on the Mac; go.sum from §7.3's fetch),
+every guest, loop-image, `sudo -n` and dm path. Not built: OG2-1's
+`testvm/og2/host-check` (written in OG2-1); Phase 2's held commits.
+**Waits for Bigfoot** (`linux-og`, under its farm claim, in the order
+docs/ottergrind2.md "Farm proofs that wait for Bigfoot" lists): OG2-1;
+Phase 2; OG2-13 (every plant via `og2 prove`, S1's first); OG2-11a's host
+jobs and the Linux-only holt lib-test proof; smoke 0; OG2-15a; OG2-16;
+milestone 1's and 2's proofs (S2, S4a, S3, S4b, S5, S6, the 100-job
+leftover checks); smokes 1 and 2; OG2-15. A user decision is due before
+the first S5 run: the head exits 0 on many outside-rules cases (sector
+size, duplicate UUIDs, odd labels, an LV bigger than its PVs), about
+10-12 SIGs unless some classes are ruled out.
+
 ## 0. Goal
 
 OtterGrind2 is OtterGrind1's successor: it hammers bko-holt and rescue for

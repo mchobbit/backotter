@@ -10,14 +10,21 @@ system). It borrows Ubuntu Core's fixed partition roles
 decision** (the last section), and put it on hold: nothing is built until
 the user says to proceed.
 
-**Status, 2026-12-09.** Built: S1-S5 (the guest `steamos3`, dump, the
-generic top-level `ro` and `compress-force=zstd`, load, the guest tools;
-"What S1 found", "What S5 found"). On the branch `og1/20261208`: S9
-(BackShot1's code) done, its rehearsal PASS on Chopin and Cinqcent ("What
-S9's first rehearsal found"), and S11 (the docs) done. Not run yet: S6-S8
-(SticTest1, HoltTest1, the golden plan and Test2 registration) and S10
-(BackShot1 on the A100). The guest is in Chopin's and Cinqcent's caches,
-not in the vm-store (Decision 13).
+**Status, 2026-12-15.** Built: S1-S5 (the guest `steamos3`, dump, the
+generic top-level `ro` and `compress-force=zstd`, load, the guest tools),
+S6 (SticTest1 PASS on Chopin and Cinqcent), S7 (HoltTest1 PASS on both),
+S9 (BackShot1's code; its rehearsal PASS on both, last at `920ef1c6`),
+S10 (BackShot1 PASS on the testbed x13, not the A100 (user, 2026-12-14:
+"Using x13"), 2026-12-15: run `steamos-3.9.8-20261215-064141`, both slots
+booted; "What S10 found") and S11 (the docs). S8 (the golden plan
+`holt/tests/corpus/steamos3` and Test2's registration) is committed, with no
+HoltTest2 or GuestTest2 run yet ("What the runs of 2026-12-14 found"). The
+guest is in Chopin's and Cinqcent's caches, not in the vm-store
+(Decision 13). **The user approved the restore output on 2026-12-15**
+(HoltTest1 s7b/s7c: 0 unexplained differences in 309126 paths; x13's
+verify: 0 unexpected), so the gate in docs/os-branches.md is met: ready
+to merge, on the Mac, `--no-ff`. SticTest1's provisional LIMIT entries
+still await the user's OK.
 
 **Conventions.** est. marks an estimate. *Check* marks a fact the sources
 don't settle. Each one is settled on the first guest (S1) or on the A100
@@ -299,7 +306,7 @@ A SteamOS block in bs1-manifest, gated by the marker `STEAMOS_SOURCE = "usr/lib/
 - `home/swapfile`, `home/hibernation.swapfile`, `home/.hibernation.metadata` (hibernation is disabled on Deck in 3.9.4+, by `jupiter-hibernate-disable`).
 - `var/lib/systemd/{random-seed,timesync/clock,timers/*}`, `var/lib/NetworkManager/*`, `var/lib/bluetooth/**`, `var/lib/sddm/**`, `var/lib/iwd/**`, and the same under `var/mnt/var/` for the other slot.
 - `var/lib/steamos-atomupd/**` and `var/lib/overlays/etc/upper/steamos-atomupd/remote-info.conf` (written by update checks).
-- The Steam client's churn under `home/<user>/.local/share/Steam/` (`logs/**`, `appcache/**`, `config/*.vdf`, `shadercache/**`) and `home/<user>/.steam/**`. Listed in S10 from the A100's first run, as Bazzite's were.
+- The Steam client's churn under `home/<user>/.local/share/Steam/` (`logs/**`, `appcache/**`, `config/*.vdf`, `shadercache/**`) and `home/<user>/.steam/**`. Listed in S10 from the A100's first run, as Bazzite's were. S10 ran on x13 instead, and these rules needed nothing more: every change its verify saw was expected ("What S10 found").
 - `var/lib/overlays/etc/upper/machine-id` must **not** change. It's on the keep list and is the system's identity.
 - **Remade at every Plasma login (the generic `REMADE`: the same bytes, mode and owner, a new mtime):** `home/*/.var/app/*/plasma-browser-integration-host` and each flatpak browser's `NativeMessagingHosts/` or `native-messaging-hosts/org.kde.plasma.browser_integration.json`. Plasma's kded module `browserintegrationflatpakintegrator.so` (plasma-browser-integration) writes them in place. S9 saw this on r5's restore: 14 files (7 browsers, none installed) changed only in mtime, with the source's mtimes at its own last login. On two boots of one overlay, the inode, bytes and mode stayed the same, the mtime was each login's, and the directories kept theirs. The rule is in the generic list because the module is Plasma's, not SteamOS's.
 
@@ -450,7 +457,7 @@ The A100 is a Lenovo IdeaCentre A100 all-in-one (F0J6006UFR): Intel N100 (Alder 
 
 A new `testvm/realworld/steamos-bootstrap.sh`, after the committed bootstrap scripts' pattern (`neon-bootstrap.sh`, `pika-bootstrap.sh`, `guix-bootstrap.sh`, `void-zbm-bootstrap.sh`; `testvm/realworld/backshot1/README.md:311, 396, 607`), with its rehearsal `steamos-bootstrap-qemu.sh` as theirs. The drive's `backshot1/steamos/` holds the script and Valve's system image `steamdeck-oobe-system-image-20260707.10-3.8.14.img.zst`, copied from Chopin's `/bkoscratch/rebuild-inputs/steamos3/` with its pinned SHA-256. Nothing outside `backshot1/` on mybig512 is touched. Run on the stick, detached:
 
-    sudo bash /mnt/bs1-backup/backshot1/steamos/steamos-bootstrap.sh --detach S7XMNF0Y787118 thinkpad
+    sudo bash /mnt/bs1-backup/backshot1/steamos/steamos-bootstrap.sh --detach S7XMNF0Y787118 a100
 
 It runs only our own code and the stick's tools. No SteamOS program runs on the stick.
 
@@ -582,7 +589,7 @@ Hands-free cycles (`backshot1 cycle`) work as for any system without LUKS, once 
 | S7 | HoltTest1 1Obscure: the three boots as in-guest reboots within one `vm_up`, the source's own other-slot boot for its baseline, `steamos_source` and `steamos_verify` and their dispatch (`ht1.sh:1830, 2354`), judge.py's KEPT, EXPECTED and REQUIRED rules with judge-test.py, `ram-sizes.tsv`. **Done when** runs PASS on two hosts with 0 file differences outside EXPECTED | 0.75 d |
 | S8 | Golden plan, corpus test (backup_sources equal the load plan's mount points), Test2 registration, p2 goldens. **Done when** two corpus builds hash equal, leakscan is 0 on two hosts and the Mac, and Test2's tests pass | 0.4 d |
 | S9 | BackShot1 code: `is_steamos` and UPDATERS in bs1-common; every `is_ostree`/`is_abroot` gate listed under "What adopt changes" made to take `is_steamos` too (bs1-common, bs1-backup, bs1-verify), with the automount trigger before `check_coverage`; `bs1-steamos` (preflight, record, boot-check) with `tests/test_bs1_steamos.py` after `test_bs1_abroot.py`; bs1-adopt's guard, sshd, keep file; bs1-manifest's STEAMOS block; bs1-verify's slot checks and other-slot boots; `steamos-bootstrap.sh`; its rehearsal `steamos-bootstrap-qemu.sh` (as `neon-`/`pika-`/`guix-bootstrap-qemu.sh`): a blank NVMe with the A100's serial gets the system image (Decision 2's path 2, so no second guest build), then the seed, first boot, the update into B, adopt, a BackShot1 run and both other-slot boots; the README's SteamOS section. **Done when** the rehearsal PASSes on two hosts | 2 d |
-| S10 | BackShot1 on the A100: the bootstrap from the stick, the attended first boot, the update into B, adopt, the run, the other-slot boots. **Done when** BackShot1 PASSes and both slots boot. Listing the Steam client's churn from this run is part of it | 0.75 d |
+| S10 | BackShot1 on the A100: the bootstrap from the stick, the attended first boot, the update into B, adopt, the run, the other-slot boots. **Done when** BackShot1 PASSes and both slots boot. Listing the Steam client's churn from this run is part of it. **Done 2026-12-15 on x13**, not the A100 ("What S10 found") | 0.75 d |
 | S11 | Docs and memory: holt/README.md's supported list (`:81`) and a SteamOS bullet after ABRoot's (`:95-102`), `osrel.rs`'s doc comment, `docs/design/layload.md`'s boot stage (`:253`, beside its ABRoot paragraph `:418-437`) and the FS_TREE `ro`, HoltTest1's 1Obscure row and HoltTest1All, SticTest1's README, a memory entry. **Done when** it's written | 0.1 d |
 | | *≈ 9.0 d in all; ≈ 6.25 d without BackShot1 (S9 and S10)* | |
 
@@ -686,6 +693,33 @@ S2 and S3 can start beside S1 from the source facts. Their golden plan (S8) wait
 - **The fourth review (2026-12-10, of the third review's fixes; the user: "Fix them").** (1) An entry the dump missed through a walk error (an unreadable xattr drops the entry, an unreadable directory its subtree; the walk only warned) or a walk bug still got the copy-up race's leniency. Now (a) dump records `etc_origins_walk_errors` (above), bs1-manifest gives no leniency to a slot whose count isn't 0 or is missing, and `bs1-steamos preflight` stops when it isn't 0; (b) the leniency also needs the entry's upper inode to be newer than the walk: its `st_ctime` at or after `etc_origins_walk_started`. A copy-up's last step renames its inode into the upper, which sets the ctime; dump reads the coarse realtime clock, which the kernel stamps ctimes with (a multigrain ctime is never before it), so a copy-up after the walk's start always compares at or after it, where a fine clock read could put the walk a tick after it. An unseen entry older than the walk was there to be seen and stays strict. An old entry changed after the walk (a new ctime) still gets the leniency, but the walk must have missed it too. The comparison needs nanosecond ctimes (ext4 with 256-byte inodes, SteamOS's var; mke2fs's default). (2) A var with no `/etc` upper made `read_upper` fail, so `etc_handle` came without `etc_origins` and the preflight's "couldn't pair" stop misled; a missing upper is now an empty walk (above), and the preflight's message for a genuinely missing `etc_origins` names what to look at (the layout's warnings about that var's upper and the rootfs's `/etc`). (3) The seen set was keyed by path only, so an entry renamed onto (or copied up anew at) a paired path after the walk counted as seen and stayed strict; an entry is now seen only when (path, lower path, value) matches a pair or its path is in `etc_origins_seen_unpaired`, otherwise the ctime decides. (4) `ovl_check_origin_fh`, after the decode, sends an upper that isn't a whiteout and whose type isn't the decoded inode's (`inode_wrong_type`) to `invalid:` ("invalid origin (…, ftype=…, origin ftype=…)"), which returns -ESTALE, and `ovl_check_origin` takes that as no origin; bs1-manifest's `decode_handle` now returns the decoded inode's type and `ovl_names_nothing` marks such an origin `unknown` (read in 5.15's `fs/overlayfs/namei.c`; the review cites the same path in 6.x, where the whiteout test is `ovl_upper_is_whiteout`). (5) holt's `tried_handle` decoded a zero-UUID origin; SteamOS's two filesystems rule out `uuid=off`, so `ovl_decode_real_fh` never decodes one: it is now not tried where the lower's `s_uuid` is known, as bs1-manifest has it, so load's warnings agree. bs1-manifest's `ovl_names_nothing` docstring no longer calls `unknown` harmless for an upper root: with the index on the mount compares the root's bytes (`ovl_verify_origin`) and fails with ESTALE, and no judge rule accepts a root becoming `unknown`. Checked: unit tests (`walk_upper_counts_and_times`, `tries_what_the_kernel_tries`, the scenarios `steamos_etc_origins` and `steamos_fresh_install` (B's var has no upper); test_bs1_steamos.py's `test_walk_errors`, `test_handle_without_pairs`, `test_entry_mark_walk_errors`, `test_entry_mark_ctime`, `test_entry_mark_renamed_onto_paired`, `test_entry_mark_unpaired`, `test_entry_mark_empty_pairing_fails`, `test_names_nothing_as_the_kernel`, `test_entry_mark`), and `restored_btrfs_end_to_end` as root on Bigfoot (6.19), now also asserting no walk errors, the walk time's form, and that a file renamed into the upper (ext4) after the walk has a ctime at or after its start (7.6 ms after, on that run). holt-warm on Chopin: 1520 passed; pytest test_bs1_steamos, test_bs1_manifest, test_bs1_abroot, test_bs1_sysupdate: 247 passed.
 - **The rehearsal PASSes (2026-12-09), S9's done criterion.** With `bko-holt` built from `0be9d445`: on Chopin, bs1-qemu.py resumed on r5's disk (`bs1-r9`) passed every step, `ovl-origin` rewrote both slots' upper roots, bs1-verify's `steamos_origin_rewritten` took them as the only change there, and both boots passed: the other slot (A, 3.8.14) by `reboot-other` and the default (B, 3.9.5). On Cinqcent the whole `steamos-bootstrap-qemu.sh` from a blank disk (`/bkoscratch/steamos-s9-c1`) passed: the rescue, the first boot, the update into B, adopt, the backup, the restore, bs1-verify and both boots. The A100 (S10) must be bootstrapped with this `steamos-bootstrap.sh` and backed up with this `bko-holt`.
 
+## What the runs of 2026-12-14 found
+
+On the branch `os/steamos`, cut from `origin/main` at `78305652`.
+
+- **An SSH login can fail an update.** 3.8.14's post-install binds `/run` into a temporary chroot and unmounts it at its end. With no other root session open, each login mounts `/run/user/0`. In the rehearsal r14 a progress check logged in at that moment (mount at 684.803 s, "umount: ... target is busy" at 684.807 s), post-install exited 1 and the update failed. The rehearsal now holds one root session open for the whole update (`920ef1c6`), and so must a real machine (backshot1/README.md, "SteamOS 3").
+- **The rehearsal PASSes with the final code**, from a blank disk: r15 on Chopin and c6 on Cinqcent, `bko-holt` from `933b57e3`, B on 3.9.8, both boots good. Every copied-up `/etc` entry was paired (A 19, B 21), with none left over and no walk errors. The same at `78305652` before the fixes: r13 and c5.
+- **HoltTest1 (S7) PASSes**: s7b on Chopin, s7c on Cinqcent. 309126 paths are held to the source's, with 0 differences and 670 excused ones, each with its reason (btrfs's own no-compress mark, the 36 rewritten overlay origins, load's log). Both slots boot in place. The first run, s7a, restored the files right but FAILed on one dump difference: cupsd had rotated `cups/subscriptions.conf.O` on the source after its dump and before its backup. judge.py now compares such an entry with the source disk's own record (`227900b2`).
+- **SticTest1 (S6) PASSes**: s6a on Cinqcent, s6b on Chopin, 41 PASS lines and 0 FAIL each, both archivers and both label forms. The top level's `ro` isn't kept by either archiver, as expected: load sets it (S3).
+- **What the reviews changed before the hardware run** (`da1db97f`, `47ec2813`, `d1b5f2de`, `720c8432`): the seed keeps the machine awake and SteamOS's automounter off the backup drive, BackShot1 stops an idle atomupd itself and refuses a busy one, and bko-holt no longer warns of ESTALE for a slot that never had an `/etc` upper. None of them changes what a restore writes.
+- **x13, first try:** the stick booted, and x13 left the network while the system image was being copied to it, before anything was erased. The cause: its USB network adapter ("What S10 found").
+
+## What S10 found (x13, 2026-12-15)
+
+BackShot1 PASSes on real hardware: the testbed x13 (ThinkPad X13, i5-10210U, internal NVMe `214532A60C34`), driven by hand from Bigfoot.
+
+- **The install.** `steamos-bootstrap.sh` wrote Valve's 3.8.14 image (`20260707.10`) into slot A; the first boot came up and answered SSH. Then one update into B (3.9.8, `20261208.2`), the reboot into B, adopt, the Steam client's own update, and `bs1-steamos preflight` OK.
+- **The run** `steamos-3.9.8-20261215-064141`: its record is in Bigfoot's `~/backotter-work/backshot1-runs/214532A60C34/`, its repository on Bigfoot's REST server; the logs of each step are in Bigfoot's `~/backotter-work/steamos-notes/` (`x13-*.log`; the second restore in `r2/`). Phase 1 OK, its backup 81 s.
+- **Restore #1:** plan PASS, phase2 PASS, both slot boots PASS, and verify FAIL on one file only: `var/lib/overlays/etc/upper/NetworkManager/conf.d/99-valve-wifi-backend.conf`, with the same bytes, mode and owner, and a new mtime. `steamos-wifi-set-backend` writes it again at every boot with a Wi-Fi device; the QEMU rehearsal has none, so it never showed there. The fix, `6debb248`: bs1-manifest accepts a new mtime, and nothing else, on that one path (the booted slot's upper), on SteamOS only.
+- **Restore #2**, of the same run with the fix, the whole sequence in order: plan PASS, phase2 PASS, verify PASS (349297 files compared; missing 8742, added 8746, changed 180, xattrs 36, all expected; the two rootfs's 309105 paths with no exception), `BOOT: other` PASS (A, 3.8.14), `BOOT: default` PASS (B, 3.9.8).
+- **What the restore writes is unchanged**: the fix is in the test's comparison only.
+- **Settled on x13:** the first-time setup on the screen didn't update by itself (atomupd was idle before our update), and A, with only the seed (adopt ran on B), was reached for its other-slot boot without adopt's mDNS.
+
+**A hardware lesson: x13's USB network adapter.** x13's network is USB Ethernet only; its adapter (AX88179 family, `cdc_ncm`, on a USB-C hub at USB path 4-1.4) twice went silent during a long download at full speed: once on the rescue stick, while the bootstrap copied the 3.3 GB image to it, and once during the update, which then failed (a casync GET error). The kernel logged nothing and the system kept running. What worked:
+
+- **The image put on the drive beforehand**, from the system x13 was running then (deepin), onto the stick's bs1 partition (`backshot1/bootstrap/bs-steamos/`). `backshot1 bootstrap` skips copying an input whose sha256 is already the same there.
+- **The update with a watchdog and retries:** a watchdog on the testbed that resets the adapter's USB device when the gateway stops answering, the update tried up to 4 times, and root lingering (`loginctl enable-linger root`) during it, so that `/run/user/0` stays mounted and a new root login doesn't mount it (the "target is busy" race above). Lingering was turned off afterwards (`loginctl disable-linger root`). The update then passed on its first try, with no reset needed.
+
 ## Estimate
 
 **≈ 9.0 d (est.)**, as the table above:
@@ -772,6 +806,8 @@ Each is a *check* above, gathered here with the milestone that settles it:
 - Whether Game Mode starts on the N100's i915 (S10, recorded only), and under QEMU (not needed: Decision 12).
 - What the 3.9 names are for `steamos-update` and `steamos-bootconf` (`holo-update`'s source isn't in the mirrors) (S1).
 - When the ESP grew from 64 to 256 MiB and the efi partitions from 32 to 64 MiB (not needed: load copies the table).
+
+Settled by S10 on x13 (2026-12-15): the first-time setup didn't update by itself before our update, and A needs no mDNS of adopt's for its other-slot boot ("What S10 found"). The `xfs` question no longer matters for S10: x13's drive is ext4.
 
 Settled by the 2026-11-27 review: `set-mode booted` doesn't clear `boot-other` (it's sticky; the tests reboot-other twice); GPT attribute bits are 0 in both images; `/mnt` exists in rootfs; the `client.conf` marker path; untriggered automounts are absent from `storage.mounts`; `rtl8168h-2.fw` is in 3.9.5.
 

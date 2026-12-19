@@ -20,6 +20,7 @@
 use super::codes::FailureCode;
 use super::commands::Cmd;
 use super::jsonout::{self, FailFacts};
+use super::keptwipe;
 use super::layout::Layout;
 use super::status::{self, State};
 use super::{
@@ -27,7 +28,7 @@ use super::{
 };
 use crate::json::{Obj, Value};
 use crate::sys::Sys;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -66,23 +67,57 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
     if let Some(path) = &c.write {
         return write_file(path, c.stdin.as_deref().unwrap_or(""), c.private).map(|()| Vec::new());
     }
+    // A SIGTERM or SIGHUP to bko-holt from here on waits for the command
+    // (crate::sys::catch_term_signals): passed on to it, then its masters
+    // ended, then bko-holt dies of it (`term_stop`).
+    crate::sys::term_begin();
+    // An sftp repository's ssh masters ended when it is done
+    // (crate::sftp::Masters).
+    let masters = crate::sftp::Masters::for_env(&c.env);
     let mut cmd = Command::new(&c.argv[0]);
+    masters.set(&mut cmd);
     cmd.args(&c.argv[1..])
         .env("LC_ALL", "C")
         .envs(c.env.iter().map(|(k, v)| (k, v)))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // The archiver's thread cap, when the step has one (archcap.rs).
+    super::archcap::pin(&mut cmd, &c.env);
     // No stdin given: the terminal's, so cryptsetup can ask for a passphrase.
     cmd.stdin(if c.stdin.is_some() {
         Stdio::piped()
     } else {
         Stdio::inherit()
     });
-    let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", c.argv[0]))?;
+    let mut child = match cmd.spawn() {
+        Ok(ch) => ch,
+        Err(e) => {
+            term_stop(log, masters);
+            return Err(format!("{}: {e}", c.argv[0]));
+        }
+    };
     let feeder = feed(c, &mut child);
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("{}: {e}", c.argv[0]))?;
+    let read = |p: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            if let Some(mut p) = p {
+                let _ = p.read_to_end(&mut b);
+            }
+            b
+        })
+    };
+    let out_r = read(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err_r = read(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let waited = wait_passing_term(&mut child);
+    // Stopped: bko-holt dies here, its output unread (an orphan of the
+    // command's may hold its pipes).
+    term_stop(log, masters);
+    let status = waited.map_err(|e| format!("{}: {e}", c.argv[0]))?;
+    let out = std::process::Output {
+        status,
+        stdout: out_r.join().unwrap_or_default(),
+        stderr: err_r.join().unwrap_or_default(),
+    };
     let unfed = fed_error(feeder);
     log_line(log, &String::from_utf8_lossy(&out.stdout));
     log_line(log, &String::from_utf8_lossy(&out.stderr));
@@ -90,7 +125,7 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
         if let Some(e) = unfed {
             return Err(format!("{}: writing its input: {e}", c.argv[0]));
         }
-        let err = String::from_utf8_lossy(&out.stderr);
+        let err = err_redacted(&out.stderr);
         Ok(if c.warns {
             err.lines()
                 .filter(|l| l.contains("warning:"))
@@ -100,26 +135,122 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
             Vec::new()
         })
     } else {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let tail: Vec<&str> = err
-            .lines()
-            .rev()
-            .take(5)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        Err(format!(
-            "{} failed ({}){}",
-            c.argv[0],
-            out.status,
-            if tail.is_empty() {
-                String::new()
-            } else {
-                format!(":\n    {}", tail.join("\n    "))
-            }
-        ))
+        let err = err_redacted(&out.stderr);
+        Err(failed_text(c, &c.argv[0], &out.status, &err, &stderr_tail(&err)))
     }
+}
+
+/// How long a command given text mode's SIGTERM or SIGHUP may take to end
+/// before it gets SIGKILL.
+const TERM_GRACE: Duration = Duration::from_secs(10);
+
+/// Waits for CHILD, `run_cmd`'s command.  A SIGTERM or SIGHUP bko-holt took
+/// meanwhile (crate::sys::catch_term_signals) goes on to CHILD (alone: it
+/// shares bko-holt's process group), and SIGKILL after `TERM_GRACE`.
+fn wait_passing_term(child: &mut std::process::Child) -> std::io::Result<std::process::ExitStatus> {
+    let pid = i32::try_from(child.id()).unwrap_or(0);
+    let mut passed: Option<Instant> = None;
+    let mut nap = Duration::from_millis(1);
+    loop {
+        if let Some(s) = child.try_wait()? {
+            return Ok(s);
+        }
+        if let Some(sig) = crate::sys::term_pending() {
+            match passed {
+                None if pid > 0 => {
+                    crate::sys::send_signal(pid, sig);
+                    passed = Some(Instant::now());
+                }
+                Some(t) if t.elapsed() >= TERM_GRACE => {
+                    let _ = child.kill();
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(nap);
+        nap = (nap * 2).min(Duration::from_millis(10));
+    }
+}
+
+/// The end of `run_cmd`'s command: MASTERS ended, and when a SIGTERM or
+/// SIGHUP came while it ran (crate::sys::term_end), the log told and
+/// bko-holt dies of it, as it would have with no handler.
+fn term_stop(log: &mut Option<std::fs::File>, masters: crate::sftp::Masters) {
+    // Ended first: a signal meanwhile still waits for them.
+    drop(masters);
+    if let Some(sig) = crate::sys::term_end() {
+        log_line(
+            log,
+            &format!(
+                "STOPPED: {} (the command it ran ended first)",
+                crate::sys::signal_name(sig)
+            ),
+        );
+        crate::sys::die_of(sig);
+    }
+}
+
+/// A command's standard error ERR as its failure, its warnings and their
+/// events quote it: every repository URL's password as `REDACTED`
+/// (`plan::text_repo_redacted`: text mode takes `--repo
+/// rest:https://user:pass@host/`, and the archiver may say the URL),
+/// before any line is picked or cut (ext-audit 006).
+fn err_redacted(err: &[u8]) -> String {
+    plan::text_repo_redacted(&String::from_utf8_lossy(err)).into_owned()
+}
+
+/// ERR's last 5 lines: a failed command's `tail`.
+fn stderr_tail(err: &str) -> Vec<&str> {
+    let mut tail: Vec<&str> = err.lines().rev().take(5).collect();
+    tail.reverse();
+    tail
+}
+
+/// How step C, PROG, failed with STATUS: `PROG failed (STATUS)`, then its
+/// standard error's TAIL, a line each.  For the archiver, the cause its
+/// standard error ERR gives where its last lines don't
+/// (`crate::sftp::archiver_cause`: ssh's reason an sftp login failed, which
+/// rustic-bko writes above its multi-line summary), else rustic-bko's own
+/// `Message:` (`crate::sftp::archiver_message`: e.g. that the repository
+/// has no config file, which sits above its last 5 lines) after the
+/// status: `PROG failed (STATUS): CAUSE`.
+fn failed_text(
+    c: &Cmd,
+    prog: &str,
+    status: &std::process::ExitStatus,
+    err: &str,
+    tail: &[&str],
+) -> String {
+    // Said already: in the tail's lines joined as the cause joins its own
+    // (a `Message:` paragraph of 2 or 3 lines is in no one tail line).
+    let joined = tail
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let said = |k: &String| joined.contains(k.as_str());
+    let cause = if c.archiver {
+        match crate::sftp::archiver_cause(err) {
+            Some(k) => Some(k).filter(|k| !said(k)),
+            None => crate::sftp::archiver_message(err).filter(|k| !said(k)),
+        }
+    } else {
+        None
+    };
+    let mut text = format!("{prog} failed ({status})");
+    if let Some(k) = cause {
+        text.push_str(": ");
+        text.push_str(&k);
+        for l in tail {
+            text.push_str("\n    ");
+            text.push_str(l);
+        }
+    } else if !tail.is_empty() {
+        text.push_str(":\n    ");
+        text.push_str(&tail.join("\n    "));
+    }
+    text
 }
 
 /// How a step failed: the text text mode prints after `bko-holt load:
@@ -280,7 +411,7 @@ fn logged_shell(c: &Cmd) -> String {
 type Piece = (bool, Option<Vec<u8>>);
 
 /// Reads R a line at a time into TX, then says it ended.
-fn reader<R: std::io::Read + Send + 'static>(
+fn reader<R: Read + Send + 'static>(
     r: R,
     is_err: bool,
     tx: std::sync::mpsc::Sender<Piece>,
@@ -378,12 +509,18 @@ fn run_cmd_json_out(
             .map_err(StepFail::of_text);
     }
     let prog = &c.argv[0];
+    // An sftp repository's ssh masters ended when it is done, however
+    // (crate::sftp::Masters): dropped after the wait below.
+    let masters = crate::sftp::Masters::for_env(&c.env);
     let mut cmd = Command::new(prog);
+    masters.set(&mut cmd);
     cmd.args(&c.argv[1..])
         .env("LC_ALL", "C")
         .envs(c.env.iter().map(|(k, v)| (k, v)))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // The archiver's thread cap, when the step has one (archcap.rs).
+    super::archcap::pin(&mut cmd, &c.env);
     // No prompt can be answered: nothing reads a terminal's input.
     cmd.stdin(if c.stdin.is_some() {
         Stdio::piped()
@@ -475,7 +612,7 @@ fn run_cmd_json_out(
             Ok((true, Some(l))) => {
                 if c.archiver {
                     if let Some((text, item)) =
-                        jsonout::archiver_warning(&String::from_utf8_lossy(&l))
+                        jsonout::archiver_warning(&err_redacted(&l))
                     {
                         warnings += 1;
                         ev.emit(
@@ -536,15 +673,8 @@ fn run_cmd_json_out(
     let kept = String::from_utf8_lossy(&kept).into_owned();
     log_line(log, &kept);
     log_line(log, &String::from_utf8_lossy(&stderr));
-    let err = String::from_utf8_lossy(&stderr);
-    let tail: Vec<&str> = err
-        .lines()
-        .rev()
-        .take(5)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
+    let err = err_redacted(&stderr);
+    let tail = stderr_tail(&err);
     let facts = FailFacts {
         status: status.code(),
         signal: status.signal(),
@@ -574,16 +704,9 @@ fn run_cmd_json_out(
         } else {
             Vec::new()
         };
-        Ok((warned, (kept, err.into_owned())))
+        Ok((warned, (kept, err)))
     } else {
-        let text = format!(
-            "{prog} failed ({status}){}",
-            if tail.is_empty() {
-                String::new()
-            } else {
-                format!(":\n    {}", tail.join("\n    "))
-            }
-        );
+        let text = failed_text(c, &prog, &status, &err, &tail);
         Err(StepFail {
             text,
             facts,
@@ -1229,6 +1352,29 @@ fn run_core(
         if ev.stop_asked() {
             return stopped(ev, &mut log, out, err);
         }
+        // The targets aren't just emptied any more (load/keptwipe.rs), be
+        // the stage skipped or not: assemble may not clear them again.
+        if opts.commit
+            && !p.built.kept.is_empty()
+            && keptwipe::ends(s, p.system.mounts.iter().any(|m| p.built.mount_points.contains(&m.target)))
+        {
+            if let Err(e) = forget_mark(sys, &keptwipe::emptied_marker()) {
+                log_line(&mut log, &format!("FAILED: {e}"));
+                ev.fail(
+                    jsonout::failed_event(
+                        Some(s.name()),
+                        None,
+                        FailureCode::WriteFailed,
+                        None,
+                        &FailFacts::default(),
+                        &e,
+                        log_at,
+                    ),
+                    t0,
+                );
+                return (EXIT_FAILED, out, format!("bko-holt load: {}: {e}\n", s.name()));
+            }
+        }
         // --through skips what's done already; --only does what it's told.
         if opts.through.is_some() {
             let (st, why) = state_of(layout, opts, sys, s);
@@ -1355,6 +1501,7 @@ fn run_core(
                 status::restore_done_marker(),
                 status::opened_marker(),
                 status::keys_done_marker(),
+                keptwipe::emptied_marker(),
             ] {
                 let _ = std::fs::remove_file(sys.p(&m));
             }
@@ -1569,7 +1716,14 @@ fn run_core(
             return (EXIT_FAILED, out, err);
         }
         if s == Stage::Partition {
-            if let Err(e) = write_records(sys, &p.mapping.records) {
+            // (And, for a kept header's container, that the disks are empty.)
+            let wrote = write_records(sys, &p.mapping.records).and_then(|()| {
+                if p.built.kept.is_empty() {
+                    return Ok(());
+                }
+                write_mark(sys, &keptwipe::emptied_marker(), &mark)
+            });
+            if let Err(e) = wrote {
                 log_line(&mut log, &format!("FAILED: {e}"));
                 ev.fail(
                     jsonout::failed_event(
@@ -2374,6 +2528,14 @@ fn write_mark(sys: &Sys, path: &str, text: &str) -> Result<(), String> {
     write_file(&sys.p(path).to_string_lossy(), text, false)
 }
 
+/// Removes the mark at PATH, where it is.
+fn forget_mark(sys: &Sys, path: &str) -> Result<(), String> {
+    match std::fs::remove_file(sys.p(path)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{path}: {e}")),
+        _ => Ok(()),
+    }
+}
+
 /// The partition stage's record of each table it wrote (`target::table_record`),
 /// through SYS as `write_mark`.
 fn write_records(sys: &Sys, records: &[(String, String)]) -> Result<(), String> {
@@ -2639,6 +2801,198 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.ends_with("x: warning: two\n    x: 1 failed"), "{e}");
+    }
+
+    /// The archiver's failure says what its last lines leave out: ssh's
+    /// reason its sftp login failed, which rustic-bko writes above its
+    /// multi-line summary (the real-sftp test, case 3); the tail as before.
+    /// Another command's failure: as before.
+    #[test]
+    fn an_archiver_failure_says_ssh_s_reason() {
+        let t = Tree::new("load-exec-ssh-reason");
+        t.file("/err", crate::sftp::tests::RUSTIC_REFUSED);
+        let script = format!("cat {} >&2; exit 1", t.p("/err").display());
+        let s = Sys::host();
+        let e = run_cmd(&Cmd::new(&["sh", "-c", &script]).archiver(), &mut None, &s).unwrap_err();
+        assert!(
+            e.starts_with("sh failed (exit status: 1): failed to connect to the remote host: bkosftpusr@otterhost-sftp: Permission denied (publickey)\n    Unexpected (temporary) at stat, context: "),
+            "{e}"
+        );
+        assert!(e.ends_with("    disabled backtrace (set 'RUST_BACKTRACE=\"1\"' environment variable to enable)"), "{e}");
+        assert_eq!(e.lines().count(), 6, "{e}");
+        let e = run_cmd(&Cmd::new(&["sh", "-c", &script]), &mut None, &s).unwrap_err();
+        assert!(e.starts_with("sh failed (exit status: 1):\n    Unexpected (temporary)"), "{e}");
+        // Said in the tail already: not twice.
+        let e = run_cmd(
+            &Cmd::new(&["sh", "-c", "echo 'subprocess ssh: Host key verification failed.' >&2; exit 1"]).archiver(),
+            &mut None,
+            &s,
+        )
+        .unwrap_err();
+        assert_eq!(e, "sh failed (exit status: 1):\n    subprocess ssh: Host key verification failed.");
+    }
+
+    /// With no ssh reason, the archiver's failure says rustic-bko's own
+    /// `Message:`, which sits above its last 5 lines: a missing repository
+    /// path's `No repository config file found` (the real-sftp test, case
+    /// 3); not twice when the tail has it; another command's: as before.
+    #[test]
+    fn an_archiver_failure_says_rustic_s_message() {
+        let t = Tree::new("load-exec-rustic-message");
+        t.file("/err", crate::sftp::tests::RUSTIC_NO_CONFIG);
+        let script = format!("cat {} >&2; exit 1", t.p("/err").display());
+        let s = Sys::host();
+        let e = run_cmd(&Cmd::new(&["sh", "-c", &script]).archiver(), &mut None, &s).unwrap_err();
+        assert!(
+            e.starts_with("sh failed (exit status: 1): No repository config file found for opendal:sftp:. Please check the repository.\n    "),
+            "{e}"
+        );
+        assert!(e.ends_with("    disabled backtrace (set 'RUST_BACKTRACE=\"1\"' environment variable to enable)"), "{e}");
+        assert_eq!(e.lines().count(), 6, "{e}");
+        let e = run_cmd(&Cmd::new(&["sh", "-c", &script]), &mut None, &s).unwrap_err();
+        assert!(e.starts_with("sh failed (exit status: 1):\n    "), "{e}");
+        assert!(!e.contains("No repository"), "{e}");
+        let e = run_cmd(
+            &Cmd::new(&["sh", "-c", "printf 'Message:\\nno such repo\\n' >&2; exit 1"]).archiver(),
+            &mut None,
+            &s,
+        )
+        .unwrap_err();
+        assert_eq!(e, "sh failed (exit status: 1):\n    Message:\n    no such repo");
+        // A paragraph of 2 lines, both in the tail: not twice either.
+        let e = run_cmd(
+            &Cmd::new(&["sh", "-c", "printf 'Message:\\nno such\\nrepo\\n\\nmore\\n' >&2; exit 1"]).archiver(),
+            &mut None,
+            &s,
+        )
+        .unwrap_err();
+        assert_eq!(e, "sh failed (exit status: 1):\n    Message:\n    no such\n    repo\n    \n    more");
+    }
+
+    /// Set in `text_term_child`'s process: `idle`, or the directory of its
+    /// files.
+    const TEXT_TERM_CHILD: &str = "BKO_HOLT_TEST_TEXT_TERM_CHILD";
+
+    /// In a process of its own (`text_mode_sigterm_ends_the_command_first`'s),
+    /// with text mode's handlers: a SIGTERM with no command running ends it
+    /// at once (`idle`); one that comes while a command with an sftp
+    /// repository's variables runs goes on to the command, then its ssh
+    /// master's socket gets `ssh -O exit` (the fake ssh on PATH), then the
+    /// process dies of it.  run_cmd never returns.
+    #[test]
+    fn text_term_child() {
+        let Some(v) = std::env::var_os(TEXT_TERM_CHILD) else {
+            return;
+        };
+        assert!(crate::sys::catch_term_signals());
+        let me = std::process::id() as i32;
+        if v == "idle" {
+            crate::sys::send_signal(me, crate::sys::SIGTERM);
+            std::thread::sleep(Duration::from_secs(5));
+            println!("TERM-CHILD-SURVIVED");
+            return;
+        }
+        let d = std::path::PathBuf::from(v);
+        let script = format!(
+            "echo $$ > {0}/pid.t; mv {0}/pid.t {0}/pid; printf %s \"$XDG_STATE_HOME\" > {0}/st.t; mv {0}/st.t {0}/st; exec sleep 30",
+            d.display()
+        );
+        let mut c = Cmd::new(&["sh", "-c", &script]);
+        c.env = vec![("OPENDAL_ENDPOINT".into(), "ssh://nas:22".into())];
+        let st = d.join("st");
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            while !st.exists() && t0.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let dir = std::path::PathBuf::from(std::fs::read_to_string(&st).unwrap());
+            std::fs::create_dir_all(dir.join(".ssh-connectionT")).unwrap();
+            let l = std::os::unix::net::UnixListener::bind(dir.join(".ssh-connectionT/master")).unwrap();
+            std::mem::forget(l);
+            crate::sys::send_signal(me, crate::sys::SIGTERM);
+        });
+        let mut log = Some(std::fs::File::create(d.join("log")).unwrap());
+        let r = run_cmd(&c, &mut log, &Sys::host());
+        println!("TERM-CHILD-RETURNED {r:?}");
+    }
+
+    /// `text_term_child`, run in new processes of this test binary: each
+    /// dies of the SIGTERM; the command's, its master ended and its
+    /// directory gone first, the log telling.
+    #[test]
+    fn text_mode_sigterm_ends_the_command_first() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::ExitStatusExt;
+        let exe = std::env::current_exe().unwrap();
+        let child = |v: &std::ffi::OsStr, path: Option<String>, state: Option<&std::path::Path>| {
+            let mut cmd = Command::new(&exe);
+            cmd.args(["--exact", "load::exec::tests::text_term_child", "--nocapture", "--test-threads", "1"])
+                .env(TEXT_TERM_CHILD, v)
+                .stdin(Stdio::null());
+            if let Some(p) = path {
+                cmd.env("PATH", p);
+            }
+            if let Some(s) = state {
+                cmd.env(crate::sftp::STATE_VAR, s);
+            }
+            cmd.output().unwrap()
+        };
+        let out = child("idle".as_ref(), None, None);
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert_eq!(out.status.signal(), Some(crate::sys::SIGTERM), "{:?}: {text}", out.status);
+        assert!(!text.contains("SURVIVED"), "{text}");
+        // Short, as a socket's path must be (the test directory may not).
+        let short = std::path::PathBuf::from(format!("/tmp/bkoh-tt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&short);
+        let state = short.join("state");
+        let bin = short.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let said = short.join("ssh-said");
+        std::fs::write(bin.join("ssh"), format!("#!/bin/sh\necho \"$@\" >> {}\n", said.display())).unwrap();
+        std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let out = child(short.as_os_str(), Some(path), Some(&state));
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.signal(), Some(crate::sys::SIGTERM), "{:?}: {text}", out.status);
+        assert!(!text.contains("RETURNED"), "{text}");
+        let dir = std::fs::read_to_string(short.join("st")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&said).unwrap(),
+            format!("-S {dir}/.ssh-connectionT/master -O exit bko-master\n")
+        );
+        assert!(!std::path::Path::new(&dir).exists(), "{dir}");
+        let pid: u32 = std::fs::read_to_string(short.join("pid")).unwrap().trim().parse().unwrap();
+        assert!(!crate::sys::process_alive(pid), "the command {pid} still runs");
+        let log = std::fs::read_to_string(short.join("log")).unwrap();
+        assert!(log.contains("STOPPED: SIGTERM"), "{log}");
+        let _ = std::fs::remove_dir_all(&short);
+    }
+
+    /// The crypttab lines dracut's step names as lost reach the terminal
+    /// through a command that `warns`, as that step's is for a source with a
+    /// crypttab (the script itself, its tools sh functions).
+    #[test]
+    fn run_cmd_crypttab_lost() {
+        let s = Sys::host();
+        let t = Tree::new("load-exec-crypttab");
+        t.file("/tab", "swap UUID=bko-no-such none\n");
+        let script = format!(
+            "lsinitrd() {{ case \"$*\" in *95resume*) ;; *-f*) [ -e \"$R/ran\" ] || cat \"$R/tab\" ;; *) echo etc/crypttab ;; esac; }}; \
+             dracut() {{ : > \"$R/ran\"; }}; {}",
+            super::super::commands::DRACUT_ONE_IMAGE_TAB.replace("</etc/crypttab", "<\"$R/tab\"")
+        );
+        let mut c = Cmd::new(&["sh", "-c", &script, "sh", "6.12.0-1", "/boot/i.img"]);
+        c.env.push(("R".into(), t.root().display().to_string()));
+        assert_eq!(run_cmd(&c, &mut None, &s), Ok(Vec::new()));
+        std::fs::remove_file(t.root().join("ran")).unwrap();
+        assert_eq!(
+            run_cmd(&c.warns(), &mut None, &s),
+            Ok(vec!["warning: the remade initramfs /boot/i.img lacks crypttab lines the restored one had: swap (/dev/disk/by-uuid/bko-no-such); device not found".to_string()])
+        );
     }
 
     /// A read-back runs in-process: the device as the source's passes, and
@@ -4452,6 +4806,51 @@ mod tests {
         );
     }
 
+    /// The archiver's words as text mode's failure and warning lines quote
+    /// them: every repository URL's password `REDACTED`, in the tail and in
+    /// the `Message:` cause above it alike (ext-audit 006).
+    #[test]
+    fn text_mode_failures_redact_url_passwords() {
+        let s = Sys::host();
+        let err = "Message:\nNo repository config file found for rest:https://zelda:s3cret@nas/r.\n\nerror: at rest:https://zelda:s3cret@nas/r/config\nline a\nline b\nwarning: sftp://u:hunter2@h/r is slow\n";
+        let script = format!("printf '%s' '{err}' >&2; exit 1");
+        let e = run_cmd(&Cmd::new(&["sh", "-c", &script]).archiver(), &mut None, &s).unwrap_err();
+        assert!(!e.contains("s3cret") && !e.contains("hunter2"), "{e}");
+        assert!(
+            e.starts_with("sh failed (exit status: 1): No repository config file found for rest:https://zelda:REDACTED@nas/r.\n")
+                && e.contains("\n    error: at rest:https://zelda:REDACTED@nas/r/config\n")
+                && e.ends_with("\n    warning: sftp://u:REDACTED@h/r is slow"),
+            "{e}"
+        );
+        let ok = format!("printf '%s' '{err}' >&2");
+        let w = run_cmd(&Cmd::new(&["sh", "-c", &ok]).warns(), &mut None, &s).unwrap();
+        assert_eq!(w, vec!["warning: sftp://u:REDACTED@h/r is slow".to_string()]);
+    }
+
+    /// Under --json the `failed` event's text and tail and a `warning`
+    /// event's text hold no repository URL's password, redacted before the
+    /// warning's 4096-byte cut, which here falls inside the password (the
+    /// cut text, `https://u:s3c`, has no `@` for a redaction after it).
+    #[test]
+    fn json_failures_and_warnings_redact_url_passwords() {
+        let t = Tree::new("load-exec-ev-urlpw");
+        let head = "restore etc/x: ";
+        let pad = "y".repeat(4096 - head.len() - " https://u:s3c".len());
+        let warn = format!("{head}{pad} https://u:s3cret@nas/r");
+        assert!(jsonout::clipped(&warn, 4096).ends_with("https://u:s3c"));
+        let script = format!(
+            "echo '[WARN] {warn}' >&2; echo 'error: rest:https://zelda:s3cret@nas/r: 401' >&2; exit 1"
+        );
+        let (r, evs, _) = stream(&t, &Cmd::new(&["sh", "-c", &script]).archiver(), &|_| false);
+        let f = r.unwrap_err();
+        assert!(!f.text.contains("s3c") && f.text.contains("zelda:REDACTED@nas"), "{}", f.text);
+        assert!(f.facts.tail.iter().all(|l| !l.contains("s3c")), "{:?}", f.facts.tail);
+        assert_eq!(f.facts.tail[1], "error: rest:https://zelda:REDACTED@nas/r: 401");
+        let w = evs.iter().find(|e| e.get_str("event") == Some("warning")).unwrap();
+        let text = w.get_str("text").unwrap();
+        assert!(!text.contains("s3c") && text.ends_with(" https://u:RED"), "{text}");
+    }
+
     /// The codes of a failed step.
     #[test]
     fn failure_codes() {
@@ -4563,6 +4962,23 @@ mod tests {
             ]),
             FailureCode::CmdFailed
         );
+        // Ubuntu's, its fallback path kept (GRUB_KEEP_FALLBACK): as the
+        // bare command, with and without --no-nvram.
+        let keep = |last: &str| {
+            code(&[
+                "chroot",
+                "/mnt/bko-target",
+                "sh",
+                "-c",
+                crate::load::commands::GRUB_KEEP_FALLBACK,
+                "sh",
+                "grub-install",
+                "--target=x86_64-efi",
+                last,
+            ])
+        };
+        assert_eq!(keep("--no-nvram"), FailureCode::CmdFailed);
+        assert_eq!(keep("--recheck"), FailureCode::EfiVars);
         assert_eq!(
             code(&["chroot", "/mnt/bko-target", "update-grub"]),
             FailureCode::CmdFailed

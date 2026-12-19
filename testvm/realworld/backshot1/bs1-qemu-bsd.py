@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Rehearse BackShot1's FreeBSD lane in QEMU: the whole cycle the A100 will run.
 
-Usage: bs1-qemu-bsd.py [--layouts L[,L...]|all] [--rounds N] [--port N]
-                       [--tool-root DIR] [--no-bootstrap] TEST_IMG MEDIA_DIR WORK_DIR
+Usage: bs1-qemu-bsd.py [--layouts L[,L...]|all] [--rounds N|0] [--port N]
+                       [--tool-root DIR] [--no-bootstrap] [--release R]
+                       TEST_IMG MEDIA_DIR WORK_DIR
 
 docs/design/freebsd-bs1.md, "The rehearsal" and F7.  TEST_IMG is a FreeBSD
 rescue image from "make-img-bsd.sh --test freebsd", MEDIA_DIR the memstick and
@@ -12,7 +13,15 @@ stick's copy, the NVMe disk (BKOBSDNVME01) with that layout installed, the
 lane drive (BKOBSDLANE01) formatted and staged with the memstick's
 repository, the stand-in mybig512 (012345678921: GPT, XFS, its GUID in
 NEVER_PARTUUIDS), and OVMF's variables with the install's FreeBSD entry.
---no-bootstrap: WORK_DIR holds that already.
+--no-bootstrap: WORK_DIR holds that already.  --release 15.2 installs
+FreeBSD 15.2 (15.1, the default): freebsd-bootstrap-qemu.sh's
+FREEBSD_RELEASE (MEDIA_DIR then holds 15.2's memstick and its checksums,
+its repository goes to the drive's backshot1/freebsd/media-15.2), and every
+FreeBSD layout's bootstrap here gets --release 15.2 and that media; each
+source is checked to be that release (freebsd-version -u), with the fixed
+ed25519 host key its only one (15.2's rc.d/sshd makes a mldsa44-ed25519 one
+too unless it is off), and its run named freebsd-15.2-.  The stick stays the
+15.1-based image.
 
 Then one QEMU, the A100 in small: the NVMe, the stick and the lane drive on
 EHCI all plugged in, no bootindex, so OVMF boots by its NVRAM alone (with a
@@ -50,9 +59,45 @@ then meets real NVRAM):
 GELI (zfs-geli): the loader's prompts are typed by testvm/console-boot.py
 and counted on the console: one at the source's boot, two a round (the
 stick's loader probes the NVMe too, then the restored system's), none for
-the other layouts.  After each verify, what the manifests show changed is
+the other layouts.
+
+Family F (zfs-bootpool-geli, F11; named, not in `all`): the boot pool
+layout, whose loader.lua asks "GELI Passphrase:" (typed, counted) until
+adopt's family F step (bs1-luks) writes /boot/lua/local.lua, the record
+/etc/backshot1/geli-unlock and the drive's keys/loader-mark; adopt again
+changes nothing.  Then D7's boots of the installed system: without the lane
+drive (unplugged by the monitor, the prompt comes and is typed, kenv
+bs1.unlock=none), then with it (nothing typed, no prompt from the loader or
+the kernel, bs1.unlock=drive:diskNpM), so the preflight says UNLOCK=drive.
+A round's boots ask nothing: the stick's loader tastes only GELIBOOT
+providers, and the restored system reads the drive (verify checks
+bs1.unlock), so `cycle` runs rounds 2..N.  The lane's boots carry no
+bootindex (a bootindex has OVMF delete the NVRAM entries QEMU's boot order
+doesn't name, F6), so OVMF connects every device, the lane drive too: family
+G's arrangement, "a boot with none connects everything", and on the A100 the
+same holds only if its firmware shows the USB drive to loader.efi (F2's
+lsdev).  --rounds 0 stops after phase 1 (the source's boots alone).  After each verify, what the manifests show changed is
 sorted by bs1-manifest's FreeBSD churn list (churn.txt), to settle it.
 The stand-in's image keeps its SHA-256 through all of it.
+
+GhostBSD (ghostbsd-zfs, F13; named, not in `all`): installed by
+ghostbsd-bootstrap.sh (pc-sysinstall from the ISO's live system, Install
+Station's ZFS layout, the desktop kept), from GHOSTBSD_MEDIA (the ISO and
+its .sha256, freebsd-bootstrap-qemu.sh), its entry "GhostBSD" on
+\\EFI\\ghostbsd\\BOOTX64.EFI; the boot checks read that label for it, and the
+bootstrap of the next layout deletes it as it does FreeBSD's.  The VM has
+8 GiB of RAM (the bootstrap's live system) and freebsd-bootstrap-qemu.sh
+makes the NVMe and the lane drive 32 GiB (WITH_GHOSTBSD=1).  GhostBSD has no
+FreeBSD-ports repository, so the stick's tool root comes from a FreeBSD
+layout before it (as on the A100, built at F8) or from --tool-root; a run
+whose first layout is GhostBSD's needs --tool-root.  After its install
+boots: os-release ghostbsd, the user tester, no Setup Station, lightdm up,
+/boot/efi from fstab, and how long an SSH login takes (R5).  --stock-esp
+installs it with the bootstrap's --stock-esp, as a stock install has its
+ESP: no fstab line, not mounted (F13's R1), so the backup doesn't hold it,
+bko-holt's dump keeps it as an image, adopt and the preflight say so, and
+each verify checks it came back byte for byte; the boot checks then want
+nda0p1 unmounted and in no fstab line.
 
 Everything is written in WORK_DIR (the stage's temporary copy too).  On any
 amd64 KVM host, under `cmp-run.sh --reserve 14 6` from /mnt/bko-ram with a
@@ -84,10 +129,21 @@ OVMF = "/usr/share/OVMF"
 # driver's MACS), the installer's label.
 SERIAL, LANE, STICK, NEVER = "BKOBSDNVME01", "BKOBSDLANE01", "BKOBSDSTICK1", "012345678921"
 MAC = "00:e0:4c:68:23:c3"
-LAYOUTS = ("zfs", "ufs", "zfs-geli")
+LAYOUTS = ("zfs", "ufs", "zfs-geli", "zfs-bootpool-geli", "ghostbsd-zfs")
+ALL = ("zfs", "ufs", "zfs-geli")
 B = "/mnt/bs1-backup/backshot1"
+# freebsd-bootstrap.sh's --release: the releases it knows, and its default.
+RELEASES, DEFAULT_RELEASE = ("15.1", "15.2"), "15.1"
 RESCUE_LABEL, OS_LABEL = "BKO rescue", "FreeBSD"
-PROMPT = re.compile(rb"GELI Passphrase for", re.I)
+# The installs' labels: FreeBSD's and GhostBSD's (ghostbsd-bootstrap.sh).
+OS_LABELS = ("FreeBSD", "GhostBSD")
+# GELIBOOT's loader ("GELI Passphrase for disk0p3:"), loader.lua's for
+# geom_eli_passphrase_prompt ("GELI Passphrase:"), the kernel's ("Enter
+# passphrase for nda0p4:").
+PROMPT = re.compile(rb"GELI Passphrase(?: for|:)|Enter passphrase for", re.I)
+KERNEL_PROMPT = re.compile(rb"Enter passphrase for", re.I)
+LANE_DEV = "/dev/ufs/BS1BSD"
+UMOUNT_LANE = f"m=$(mount -p | awk '$1 == \"{LANE_DEV}\" {{ print $2 }}'); [ -z \"$m\" ] || umount $m; sync"
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
 # FreeBSD's efibootmgr: "+Boot0004* FreeBSD HD(...)/File(...)" ("+" the
 # current one, "*" active), then a line of the device's name.
@@ -141,6 +197,85 @@ def labelled(nv, label):
     return sorted(n for n, (_, d) in nv["entries"].items() if label_of(d) == label)
 
 
+def os_label(layout):
+    """The boot entry's label LAYOUT's install makes."""
+    return "GhostBSD" if layout.startswith("ghostbsd-") else OS_LABEL
+
+
+def os_entries(nv):
+    """The entries labelled FreeBSD or GhostBSD, sorted."""
+    return sorted(n for label in OS_LABELS for n in labelled(nv, label))
+
+
+def media_for(release):
+    """The drive's media directory for RELEASE's repository, and the
+    bootstrap's option for it: 15.1's as before (freebsd/media, none)."""
+    if release == DEFAULT_RELEASE:
+        return f"{B}/freebsd/media", ""
+    return f"{B}/freebsd/media-{release}", f"--release {release} "
+
+
+def release_facts(out, release):
+    """`freebsd-version -u; ls /etc/ssh/ssh_host_*_key` on a source: (ok,
+    what it says).  Ok if the userland is RELEASE's (15.2-RELEASE, or a
+    patch level of it) and the fixed ed25519 key is the only host key."""
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    ver = lines[0] if lines else "?"
+    keys = [ln.rsplit("/", 1)[-1] for ln in lines[1:]]
+    ok = re.fullmatch(re.escape(release) + r"-RELEASE(-p[0-9]+)?", ver) is not None and keys == ["ssh_host_ed25519_key"]
+    return ok, f"{ver}; host keys {' '.join(keys) or 'none'}"
+
+
+def bootstrap_for(layout, stock_esp=False, release=None):
+    """How the stick installs LAYOUT: its command, its exit and output
+    files, the line that says it ended well, its NVRAM line, and how long
+    to wait (seconds).  STOCK_ESP: GhostBSD's ESP as a stock install has it
+    (the bootstrap's --stock-esp).  RELEASE: FreeBSD's (15.1 unless named)."""
+    if layout.startswith("ghostbsd-"):
+        return {"cmd": f"mdo sh {B}/ghostbsd/ghostbsd-bootstrap.sh {SERIAL} {layout[len('ghostbsd-'):]} {B}/ghostbsd/media {B}/keys a100"
+                       + (" --stock-esp" if stock_esp else ""),
+                "run": "/var/run/backotter/ghostbsd-install", "ok": "BKO-GHOSTBSD-INSTALL-OK", "label": "GhostBSD",
+                "name": "ghostbsd-bootstrap.sh", "limit": 3600}
+    media, opt = media_for(release or DEFAULT_RELEASE)
+    return {"cmd": f"mdo sh {B}/freebsd/freebsd-bootstrap.sh {opt}{SERIAL} {layout} {media} {B}/keys a100",
+            "run": "/var/run/backotter/freebsd-install", "ok": "BKO-FREEBSD-INSTALL-OK", "label": "FreeBSD",
+            "name": "freebsd-bootstrap.sh", "limit": 2400}
+
+
+def deleted_entries(log):
+    """The entries a bootstrap's log says it deleted (the last install's,
+    FreeBSD's or GhostBSD's)."""
+    return re.findall(r"deleting Boot([0-9A-F]{4}), the last install's (?:FreeBSD|GhostBSD) entry on nda0", log)
+
+
+# GhostBSD's install, as the boot after it shows it: (what, its pattern in
+# GHOST_FACTS's output).
+GHOST_FACTS = ("sed 's/^/OSREL /' /etc/os-release; sed 's/^/FSTAB /' /etc/fstab; mount -p; ls /etc/rc.conf.d | sed 's/^/RCCONFD /'; "
+               "ps -axo comm | sed 's/^/PROC /'; id tester 2>&1 | sed 's/^/TESTER /'; sysrc -a | sed 's/^/RC /'; "
+               "grep '^autologin' /usr/local/etc/lightdm/lightdm.conf 2>/dev/null | sed 's/^/LIGHTDM /'; true")
+
+
+def ghostbsd_checks(facts, stock_esp=False):
+    """[(ok, what)] for GHOST_FACTS's output on a fresh GhostBSD install;
+    STOCK_ESP: its ESP as a stock install has it, in no fstab line and not
+    mounted."""
+    has = lambda rx: re.search(rx, facts, re.M) is not None   # noqa: E731
+    if stock_esp:
+        esp = (not has(r"^FSTAB [^#\n]*\s/boot/efi\s") and not has(r"^/dev/nda0p1\s"),
+               "the ESP (nda0p1) in no fstab line and not mounted, as a stock install (--stock-esp)")
+    else:
+        esp = (has(r"^FSTAB /dev/nda0p1\s+/boot/efi\s+msdosfs\s") and has(r"^/dev/nda0p1\s+/boot/efi\s+msdosfs\s"),
+               "/boot/efi is nda0p1, from fstab, mounted")
+    return [
+        (has(r'^OSREL ID="?ghostbsd"?$'), "os-release ID=ghostbsd"),
+        (has(r"^zroot/ROOT/default\s+/\s+zfs\s"), "/ is zroot/ROOT/default"),
+        esp,
+        (has(r"^TESTER uid=") and not has(r"^RCCONFD initial_setup$"), "the user tester, and Setup Station off"),
+        (has(r"^PROC lightdm$") and not has(r"^LIGHTDM autologin-user=\S"), "lightdm running, nobody logged in by it"),
+        (has(r"^RC firewall_myservices: .*\b22/tcp\b") and has(r"^RC ifconfig_vtnet0: DHCP$"), "22/tcp through ipfw, vtnet0 by DHCP"),
+    ]
+
+
 def prompts(log, start, end=None):
     """The GELI passphrase prompts on the console between two offsets."""
     return len(PROMPT.findall(ANSI.sub(b"", log[start:end])))
@@ -186,8 +321,7 @@ def churn(mf, old, new):
     FREEBSD_EXPECTED or "remade:" one of FREEBSD_REMADE (the mtime alone),
     "general" (the general lists: EXPECTED, ADDED), or "unexpected"."""
     out = {}
-    bsd = mf.FREEBSD_EXPECTED if mf.FREEBSD_SOURCE in old else []
-    remade = mf.FREEBSD_REMADE if bsd else []
+    bsd, remade = mf.freebsd_lists(old)
 
     def put(key, p):
         out.setdefault(key, []).append(p)
@@ -215,10 +349,12 @@ def churn(mf, old, new):
 
 
 def churn_lines(seen, mf):
-    """The churn report: each FREEBSD_EXPECTED pattern with how many
+    """The churn report: each FREEBSD_EXPECTED pattern (the boot-pool
+    layout's FREEBSD_BOOTPOOL_EXPECTED too) with how many
     paths it took in how many verifies, those it never took, and the rest."""
     lines = []
-    for pat in list(mf.FREEBSD_EXPECTED) + [f"remade:{p}" for p in mf.FREEBSD_REMADE] + ["general", "unexpected"]:
+    for pat in (list(mf.FREEBSD_EXPECTED) + list(mf.FREEBSD_BOOTPOOL_EXPECTED) + [f"remade:{p}" for p in mf.FREEBSD_REMADE]
+                + ["general", "unexpected"]):
         hits = seen.get(pat, [])
         paths = sorted({p for _, ps in hits for p in ps})
         n = sum(1 for _, ps in hits if ps)
@@ -275,6 +411,7 @@ class Monitor:
 class Rehearsal:
     def __init__(self, a):
         self.a = a
+        self.ghost = any(x.startswith("ghostbsd-") for x in a.layouts)
         self.w = os.path.abspath(a.work)
         self.k = os.path.join(self.w, "keys")
         self.pw = os.path.join(self.k, "disk-passphrase")
@@ -283,12 +420,14 @@ class Rehearsal:
         self.mon = Monitor(os.path.join(self.w, "mon.sock"))
         self.vm = None
         self.standin_n = 0
+        self.lane_n = 0
         self.mf = manifest_module()
         self.churn_seen = {}
         self.churned = set()
         os.makedirs(os.path.join(self.w, "tmp"), exist_ok=True)
         self.env = dict(os.environ, BS1_CONF=os.path.join(self.w, "bs1.conf"), BS1_KEYS=self.k,
                         BS1_STATE=os.path.join(self.w, "state"), BS1_HOST="127.0.0.1", BS1_PREFIX="127.0.0",
+                        BS1_LOCK_DIR=os.path.join(self.w, "lock"),    # rehearsals share one serial
                         TMPDIR=os.path.join(self.w, "tmp"), PATH=f"{self.w}/bin:{os.environ['PATH']}")
 
     # ---- the driver, ssh, the console
@@ -340,7 +479,9 @@ class Rehearsal:
         sock = os.path.join(self.w, "mon.sock")
         if os.path.exists(sock):
             os.remove(sock)
-        cmd = ["qemu-system-x86_64", "-enable-kvm", "-cpu", "host", "-smp", "4", "-m", "4096", "-display", "none",
+        # (GhostBSD's bootstrap holds its live system in an md: 8 GiB.)
+        mem = "8192" if self.ghost else "4096"
+        cmd = ["qemu-system-x86_64", "-enable-kvm", "-cpu", "host", "-smp", "4", "-m", mem, "-display", "none",
                "-machine", "q35", "-monitor", f"unix:{sock},server=on,wait=off",
                "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={OVMF}/OVMF_CODE_4M.fd",
                "-drive", f"if=pflash,format=raw,unit=1,file={self.w}/vars.fd",
@@ -350,7 +491,7 @@ class Rehearsal:
                "-drive", f"if=none,id=stick,format=qcow2,file={self.w}/stick.qcow2",
                "-device", f"usb-storage,bus=ehci.0,drive=stick,serial={STICK}",
                "-drive", f"if=none,id=lane,format=raw,file={self.w}/lane.raw,discard=unmap",
-               "-device", f"usb-storage,bus=ehci.0,drive=lane,serial={LANE}",
+               "-device", f"usb-storage,bus=ehci.0,drive=lane,serial={LANE},id=lanedev0",
                "-nic", f"user,model=virtio-net-pci,mac={MAC},hostfwd=tcp:127.0.0.1:{self.a.port}-:22",
                "-serial", "stdio"]
         self.qlog = open(os.path.join(self.w, "qemu-lane.log"), "ab")
@@ -402,6 +543,80 @@ class Rehearsal:
             time.sleep(2)
         return check(False, f"the stand-in mybig512 {'plugged in' if plug else 'unplugged'} ({user}'s side): the system doesn't see it so")
 
+    # ---- the lane drive, out and in again (family F's boots)
+    def lane_present(self, user):
+        su = "mdo " if user == "backotter" else ""
+        rc, out = self.on(user, f"{su}test -e {LANE_DEV} && echo yes || echo no", 60)
+        return out.strip().split()[-1:] == ["yes"] if rc == 0 else None
+
+    def lane_drive(self, user, plug):
+        if plug:
+            self.lane_n += 1
+            n = self.lane_n
+            self.mon.cmd(f"drive_add 0 if=none,id=lane{n},format=raw,file={self.w}/lane.raw,discard=unmap")
+            self.mon.cmd(f"device_add usb-storage,bus=ehci.0,drive=lane{n},serial={LANE},id=lanedev{n}")
+        else:
+            self.mon.cmd(f"device_del lanedev{self.lane_n}")
+        for _ in range(30):
+            if self.lane_present(user) is plug:
+                return check(True, f"the lane drive {'plugged in' if plug else 'unplugged'} ({user}'s side)")
+            time.sleep(2)
+        return check(False, f"the lane drive {'plugged in' if plug else 'unplugged'} ({user}'s side): the system doesn't see it so")
+
+    def wait_down(self, user, timeout=180):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if self.on(user, "true", 10)[0] != 0:
+                return True
+            time.sleep(2)
+        return False
+
+    def unlock_boot(self, layout, drive):
+        """Family F: the installed system restarted with the lane drive
+        (nothing typed: no prompt from the loader or the kernel, bs1.unlock
+        drive:DEV) or without it (loader.lua's prompt, typed by
+        console-boot.py, once; bs1.unlock none)."""
+        what = "with the lane drive" if drive else "without the lane drive"
+        self.on("root", UMOUNT_LANE, 120)
+        if not drive and not self.lane_drive("root", False):
+            return False
+        at = self.offset()
+        self.on("root", "shutdown -r now", 30)
+        if not check(self.wait_down("root") and self.wait_user("root", 900), f"{layout}: the installed system restarts {what} and answers root's SSH"):
+            return False
+        log = ANSI.sub(b"", self.console()[at:])
+        n, k = len(PROMPT.findall(log)), len(KERNEL_PROMPT.findall(log))
+        _, kv = self.on("root", "kenv -q bs1.unlock", 60)
+        kv = kv.strip()
+        said = re.findall(rb"BackShot1: [^\r\n]*", log)
+        said = said[-1].decode(errors="replace") if said else "nothing from local.lua"
+        if drive:
+            check(n == 0 and re.fullmatch(r"drive:disk[0-9]+p[0-9]+", kv) is not None,
+                  f"{layout}: {what}, nothing typed: {n} prompt(s) (want 0), bs1.unlock={kv or '?'}; the loader: {said}")
+        else:
+            check(n == 1 and k == 0 and kv == "none",
+                  f"{layout}: {what}: {n} prompt(s) typed (want 1, loader.lua's), {k} from the kernel (want 0), bs1.unlock={kv or '?'}; the loader: {said}")
+            if not self.lane_drive("root", True):
+                return False
+        return True
+
+    def family_f(self, layout, out):
+        """After adopt: family F's files, a second adopt that changes
+        nothing, and D7's two boots of the installed system."""
+        rc, facts = self.on("root", f"grep -x 'family=F' /etc/backshot1/luks-unlock && test -s /boot/lua/local.lua && "
+                                    f"head -n 1 /boot/lua/local.lua && grep -E '^(providers|keyfiles)=' /etc/backshot1/geli-unlock && "
+                                    f"m=$(mount -p | awk '$1 == \"{LANE_DEV}\" {{ print $2 }}'); [ -n \"$m\" ] || {{ m=/mnt/bs1-backup; mount -t ufs {LANE_DEV} $m; }}; "
+                                    f"head -n 1 $m/backshot1/keys/loader-mark", 60)
+        check(rc == 0 and "luks: F:" in out and "BS1-LOADER-MARK BS1BSD " in facts and "keyfiles='/boot/encryption.key'" in facts,
+              f"{layout}: adopt's family F: local.lua, the record and the drive's loader-mark ({' | '.join(facts.split(chr(10))[1:5])[:200]})")
+        with open(self.pw, "rb") as f:
+            pw = f.read()
+        rc, hits = self.on("root", "cat >/tmp/bko-pw; grep -rlaF -f /tmp/bko-pw /etc/ /boot/ /root/ 2>/dev/null; rm -f /tmp/bko-pw", 120, input=pw)
+        check(not hits.strip(), f"{layout}: the passphrase is in no file of the installed /etc, /boot or /root: {hits.strip()[:200] or 'none'}")
+        rc, out2 = self.drv("adopt", timeout=2400)
+        check(rc == 0 and "luks: wrote" not in out2 and "luks: F:" in out2, f"{layout}: adopt again changes nothing (family F)")
+        return self.unlock_boot(layout, False) and self.unlock_boot(layout, True)
+
     def refused(self, what, *args):
         rc, out = self.drv(*args, timeout=900, quiet=True)
         return check(rc != 0 and names_standin(out, NEVER, self.never_uuid),
@@ -411,42 +626,50 @@ class Rehearsal:
     def bootstrap_from_stick(self, layout):
         """On the stick (to-stick'ed from the last layout's system): install
         LAYOUT over it, then boot it by the bootstrap's BootNext."""
+        bs = bootstrap_for(layout, self.a.stock_esp, self.a.release)
+        label = bs["label"]
         before = self.nv("backotter")
-        old = labelled(before, OS_LABEL) if before else []
+        old = os_entries(before) if before else []
         rc, _ = self.drv("list")
         check(rc == 0, f"{layout}: the stick mounts the lane drive (list)")
         t0 = time.monotonic()
-        rc, out = self.on("backotter", f"mdo sh {B}/freebsd/freebsd-bootstrap.sh {SERIAL} {layout} {B}/freebsd/media {B}/keys thinkpad", 300)
+        rc, out = self.on("backotter", bs["cmd"], 300)
         with open(os.path.join(self.w, f"bootstrap-{layout}.start"), "w") as f:
             f.write(out)
-        if not check(rc == 0, f"{layout}: freebsd-bootstrap.sh started, detached"):
+        if not check(rc == 0, f"{layout}: {bs['name']} started, detached"):
             return False
         st, misses = "", 0
-        while not st and time.monotonic() - t0 < 2400:
+        while not st and time.monotonic() - t0 < bs["limit"]:
             time.sleep(15)
-            rc, out = self.on("backotter", "mdo cat /var/run/backotter/freebsd-install.exit 2>/dev/null; true", 30)
+            rc, out = self.on("backotter", f"mdo cat {bs['run']}.exit 2>/dev/null; true", 30)
             if rc == 0:
                 st, misses = out.strip(), 0
             else:
                 misses += 1
                 if misses >= 20:
                     break
-        _, log = self.on("backotter", "mdo cat /var/run/backotter/freebsd-install.out", 60)
+        _, log = self.on("backotter", f"mdo cat {bs['run']}.out", 60)
         log = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", log.replace("\r", ""))
         with open(os.path.join(self.w, f"bootstrap-{layout}.log"), "w") as f:
             f.write(log)
-        print(f"  freebsd-bootstrap.sh: exit {st or 'none'} after {int(time.monotonic() - t0)} s (bootstrap-{layout}.log)", flush=True)
-        if not check(st == "0" and re.search(r"^BKO-FREEBSD-INSTALL-OK$", log, re.M) is not None,
-                     f"{layout}: the install ran to the end (exit 0, BKO-FREEBSD-INSTALL-OK)"):
+        if layout.startswith("ghostbsd-"):
+            _, pclog = self.on("backotter", "mdo cat /var/run/backotter/ghostbsd-pc-sysinstall.log", 60)
+            with open(os.path.join(self.w, f"pc-sysinstall-{layout}.log"), "w") as f:
+                f.write(pclog)
+        print(f"  {bs['name']}: exit {st or 'none'} after {int(time.monotonic() - t0)} s (bootstrap-{layout}.log)", flush=True)
+        if not check(st == "0" and re.search(rf"^{bs['ok']}$", log, re.M) is not None,
+                     f"{layout}: the install ran to the end (exit 0, {bs['ok']})"):
             return False
-        m = re.search(r"^NVRAM: Boot([0-9A-F]{4}) FreeBSD, BootNext$", log, re.M)
+        m = re.search(rf"^NVRAM: Boot([0-9A-F]{{4}}) {label}, BootNext$", log, re.M)
         entry = m.group(1) if m else None
-        deleted = re.findall(r"deleting Boot([0-9A-F]{4}), the last install's FreeBSD entry on nda0", log)
+        deleted = deleted_entries(log)
         check(bool(old) and sorted(deleted) == old,
-              f"{layout}: the bootstrap deleted the last install's FreeBSD entry, in real NVRAM: had {old or 'none'}, deleted {deleted or 'none'}")
+              f"{layout}: the bootstrap deleted the last install's entry, in real NVRAM: had {old or 'none'}, deleted {deleted or 'none'}")
         after = self.nv("backotter")
-        check(after is not None and entry is not None and labelled(after, OS_LABEL) == [entry] and after["next"] == entry,
-              f"{layout}: one FreeBSD entry now, Boot{entry}, BootNext: {labelled(after, OS_LABEL) if after else '?'}, BootNext {after['next'] if after else '?'}")
+        check(after is not None and entry is not None and os_entries(after) == [entry] and labelled(after, label) == [entry]
+              and after["next"] == entry,
+              f"{layout}: one {label} entry now (no other install's), Boot{entry}, BootNext: {os_entries(after) if after else '?'}, "
+              f"BootNext {after['next'] if after else '?'}")
         at = self.offset()
         self.drv("reboot")
         time.sleep(20)
@@ -455,10 +678,25 @@ class Rehearsal:
         nv = self.nv("root")
         check(nv is not None and nv["current"] == entry and nv["next"] is None,
               f"{layout}: BootCurrent the bootstrap's Boot{entry}, no BootNext left: {nv['current'] if nv else '?'}, {nv['next'] if nv else '?'}")
-        want = 1 if layout == "zfs-geli" else 0
+        want = 1 if layout.endswith("-geli") else 0
         n = self.prompts_since(at)
         check(n == want, f"{layout}: {n} GELI prompt(s) at the new install's boot (want {want})")
+        self.ghostbsd_facts(layout)
         return True
+
+    def ghostbsd_facts(self, layout):
+        """GhostBSD's install as its first boot shows it, and how long an
+        SSH login takes (R5: mDNS lookups behind ipfw)."""
+        if not layout.startswith("ghostbsd-"):
+            return
+        rc, facts = self.on("root", GHOST_FACTS, 120)
+        with open(os.path.join(self.w, f"{layout}-facts.txt"), "w") as f:
+            f.write(facts)
+        for ok, what in ghostbsd_checks(facts, self.a.stock_esp):
+            check(rc == 0 and ok, f"{layout}: {what}")
+        t0 = time.monotonic()
+        self.on("root", "true", 60)
+        print(f"  ({layout}: an SSH login took {time.monotonic() - t0:.1f} s)", flush=True)
 
     def tool_root(self, first):
         """WORK_DIR/stage-tools for stage (bko-holt, rustic-bko), and the
@@ -494,8 +732,15 @@ class Rehearsal:
     def source(self, layout, first):
         """adopt, the tool root, stage, preflight, the stand-in's refusals,
         phase1.  The run's name, or None."""
+        if not layout.startswith("ghostbsd-"):
+            rc, out = self.on("root", "freebsd-version -u; ls /etc/ssh/ssh_host_*_key", 60)
+            ok, why = release_facts(out, self.a.release)
+            if not check(rc == 0 and ok, f"{layout}: FreeBSD {self.a.release}, the fixed host key the only one ({why})"):
+                return None
         rc, out = self.drv("adopt", timeout=2400)
         if not check(rc == 0, f"{layout}: adopt"):
+            return None
+        if layout == "zfs-bootpool-geli" and not self.family_f(layout, out):
             return None
         if not self.tool_root(first):
             return None
@@ -505,7 +750,7 @@ class Rehearsal:
             return None
         rc, out = self.drv("preflight", timeout=1800)
         unlock = re.findall(r"^UNLOCK=(\S+)", out, re.M)
-        want = "attended" if layout == "zfs-geli" else "none"
+        want = {"zfs-geli": "attended", "zfs-bootpool-geli": "drive"}.get(layout, "none")
         if not check(rc == 0 and unlock[-1:] == [want], f"{layout}: preflight passes, UNLOCK={unlock[-1] if unlock else '?'} (want {want})"):
             return None
 
@@ -530,6 +775,8 @@ class Rehearsal:
         m = re.findall(r"^RUN=(\S+)$", out, re.M)
         if not check(rc == 0 and bool(m), f"{layout}: phase1, {m[-1] if m else 'no RUN='}"):
             return None
+        if not layout.startswith("ghostbsd-"):
+            check(m[-1].startswith(f"freebsd-{self.a.release}-"), f"{layout}: the run is named for FreeBSD {self.a.release} ({m[-1]})")
         return m[-1]
 
     def fingerprint(self):
@@ -599,7 +846,7 @@ class Rehearsal:
                 self.standin("backotter", False)
             rc, out = self.drv("list")
             check(rc == 0 and run in out, f"{layout} round {i}: list on the stick shows {run}")
-            rc, out = self.on("backotter", f"mdo sh -c '{TOOLS}; $t/bin/python3 -c \"import json, ctypes, subprocess, sys; print(sys.prefix)\"'", 120)
+            rc, out = self.on("backotter", f"mdo sh -c '{TOOLS}; $t/bin/python3 -B -c \"import json, ctypes, subprocess, sys; print(sys.prefix)\"'", 120)
             check(rc == 0 and f"{B}/freebsd/tools/usr/local" in out,
                   f"{layout} round {i}: the relocated python3 finds its standard library ({out.strip()[-80:]})")
             # A tool root cut short: every step on the stick stops, naming
@@ -629,8 +876,8 @@ class Rehearsal:
         if not check(rc == 0, f"{layout} round {i}: wait-host: the restored system answers"):
             return None
         nv = self.nv("root")
-        os_entries = labelled(nv, OS_LABEL) if nv else []
-        check(nv is not None and nv["current"] in os_entries and nv["next"] is None and nv["order"] == nv0["order"]
+        ours = labelled(nv, os_label(layout)) if nv else []
+        check(nv is not None and nv["current"] in ours and nv["next"] is None and nv["order"] == nv0["order"]
               and nv["current"] == nv0["current"],
               f"{layout} round {i}: the restored ESP's entry booted (Boot{nv['current'] if nv else '?'}, as the source's "
               f"Boot{nv0['current']}), no BootNext left, BootOrder as before")
@@ -653,11 +900,12 @@ class Rehearsal:
             if not check(self.wait_user("root", 900), f"{layout}: the install boots by BootOrder (no bootindex) and answers root's SSH"):
                 return False
             nv = self.nv("root")
-            check(nv is not None and nv["order"][:1] == labelled(nv, OS_LABEL)[:1] and nv["current"] == nv["order"][0],
-                  f"{layout}: BootCurrent Boot{nv['current'] if nv else '?'}, BootOrder's first, FreeBSD's")
-            want = 1 if geli else 0
+            check(nv is not None and nv["order"][:1] == labelled(nv, os_label(layout))[:1] and nv["current"] == nv["order"][0],
+                  f"{layout}: BootCurrent Boot{nv['current'] if nv else '?'}, BootOrder's first, {os_label(layout)}'s")
+            want = 1 if layout.endswith("-geli") else 0
             n = self.prompts_since(at)
             check(n == want, f"{layout}: {n} GELI prompt(s) at its boot (want {want})")
+            self.ghostbsd_facts(layout)
         else:
             rc, out = self.drv("to-stick", timeout=900)
             if not check(rc == 0 and "RESCUE=127.0.0.1" in out, f"{layout}: to-stick from the last layout's system, to install over it"):
@@ -667,6 +915,8 @@ class Rehearsal:
         run = self.source(layout, first)
         if run is None:
             return False
+        if self.a.rounds == 0:
+            return True
         if geli:
             rc, out = self.drv("cycle", run, "1", "--erase-serial", SERIAL, timeout=300)
             check(rc != 0 and "is attended" in out, f"{layout}: cycle refuses an attended run, before anything changes")
@@ -707,8 +957,11 @@ class Rehearsal:
         if not a.no_bootstrap:
             print(f"== freebsd-bootstrap-qemu.sh {a.layouts[0]}: the stick, the lane drive, the first install", flush=True)
             with open(os.path.join(w, "bootstrap-qemu.log"), "w") as f:
+                # A GhostBSD layout later on: its media and sizes from the start.
+                env = dict(os.environ, **({"WITH_GHOSTBSD": "1"} if self.ghost else {}),
+                           **({"GHOSTBSD_STOCK_ESP": "1"} if a.stock_esp else {}), FREEBSD_RELEASE=a.release)
                 r = subprocess.run(["bash", BOOTSTRAP_QEMU, a.layouts[0], a.img, a.media, w, str(a.port)],
-                                   stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
+                                   stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, env=env)
             with open(os.path.join(w, "bootstrap-qemu.log")) as f:
                 lines = f.read().splitlines()
             print("\n".join(f"  | {ln}" for ln in lines if ln.startswith(("  FAIL", "FAILED", "PASS", "freebsd-bootstrap-qemu:"))), flush=True)
@@ -764,19 +1017,28 @@ def main():
     ap.add_argument("img")
     ap.add_argument("media")
     ap.add_argument("work")
-    ap.add_argument("--layouts", default="all", help="zfs, ufs, zfs-geli, a comma list, or all (zfs,ufs,zfs-geli)")
-    ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--layouts", default="all", help="zfs, ufs, zfs-geli, zfs-bootpool-geli, ghostbsd-zfs, a comma list, or all (zfs,ufs,zfs-geli)")
+    ap.add_argument("--rounds", type=int, default=3, help="restore rounds per layout; 0: the source's steps alone, through phase 1")
     ap.add_argument("--port", type=int, default=22890)
     ap.add_argument("--tool-root", help="a tool root built before (an earlier run's WORK_DIR/tool-root), sent by `backshot1 tools --from`, "
                     "which trims and checks it as it would pkg's, not built anew")
     ap.add_argument("--no-bootstrap", action="store_true", help="WORK_DIR holds freebsd-bootstrap-qemu.sh's output for the first layout")
+    ap.add_argument("--release", default=DEFAULT_RELEASE, choices=RELEASES,
+                    help="the FreeBSD release the FreeBSD layouts install (freebsd-bootstrap.sh --release; 15.1 the default)")
+    ap.add_argument("--stock-esp", action="store_true", help="GhostBSD's layouts with a stock install's ESP: no fstab line, not mounted "
+                    "(ghostbsd-bootstrap.sh --stock-esp; bko-holt keeps it as an image)")
     a = ap.parse_args()
-    a.layouts = list(LAYOUTS) if a.layouts == "all" else a.layouts.split(",")
+    a.layouts = list(ALL) if a.layouts == "all" else a.layouts.split(",")
     for lay in a.layouts:
         if lay not in LAYOUTS:
             sys.exit(f"bs1-qemu-bsd: no layout \"{lay}\" ({', '.join(LAYOUTS)})")
-    if a.rounds < 1:
-        sys.exit("bs1-qemu-bsd: --rounds is 1 or more")
+    if a.rounds < 0:
+        sys.exit("bs1-qemu-bsd: --rounds is 0 or more")
+    if a.stock_esp and not any(x.startswith("ghostbsd-") for x in a.layouts):
+        sys.exit("bs1-qemu-bsd: --stock-esp is for GhostBSD's layouts (ghostbsd-zfs)")
+    if a.layouts[0].startswith("ghostbsd-") and not a.tool_root:
+        sys.exit("bs1-qemu-bsd: GhostBSD has no FreeBSD-ports repository to build the stick's tool root from: "
+                 "put a FreeBSD layout first (zfs,ghostbsd-zfs), or give --tool-root (an earlier run's WORK_DIR/tool-root)")
     a.img, a.media = os.path.abspath(a.img), os.path.abspath(a.media)
     return Rehearsal(a).main()
 

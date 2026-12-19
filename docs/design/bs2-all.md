@@ -2,10 +2,17 @@
 
 2026-11-14. Plan agreed with the user in conversation.
 Revised the same day: parallel lanes, and the word runs early.
-**Status (2026-11-25; Sculpt OS 2026-12-03):** A0, A1 and the Linux lane (A2,
-A7, A9) built, and Sculpt OS of A6 ("Sculpt OS, built" below); A3-A5, A6's
-Haiku and Redox, and A8 not.  `bs2 BackShot2All` runs 54 Linux sources and
-Sculpt OS and lists the other sources and tier 3 as SKIPPED: PARTIAL PASS at best ("The Linux lane, built" below).
+**Status (2026-12-17):** A0, A1, the Linux lane (A2, A7, A9), Sculpt OS of
+A6 (2026-12-03), A3 for Linux, and A4-A6's families with their tier 0 are
+built ("A3-A6, built" below); A4-A6's tiers 1 and 2 and A8 are not.
+`bs2 BackShot2All` runs 73 sources at every tier (every Linux source with a
+family, ZFS, md and more than one disk too, and Sculpt OS) and 21 at tier 0
+only (the BSDs, illumos, Haiku, Redox: no tier 1 driver yet), and lists
+their tiers 1 and 2, 17 other sources (freebsd15-geli-ufs, A8's 2, "later"'s
+14) and tier 3 as SKIPPED: PARTIAL PASS at best.  **Nothing built
+2026-12-17 has run on the farm: it waits for Bigfoot** (the farm proofs in
+"A3-A6, built", then a full run).  How Bigfoot (`linux-og`) starts it:
+"Starting it from Bigfoot" below.
 Since 2026-11-25 a space preflight, leaner tools and slimmed big sources
 ("Room, slimming and placement" below): vanilla3 is off the SSD lane, and
 `plan` says ~7.8 h on six hosts.  The first full run (bs2all-20261125-120413)
@@ -209,10 +216,10 @@ as everywhere.
 | A0 | BackShot2Alpine run to phase 1's end (backshot2.md), measured with the reuse switches on and off | 0.5 d |
 | A1 | B11, grown: rule 2 tables and source quirks for the other Linux sources: dracut, mkinitcpio, booster, systemd-boot, shim, Limine, snapper, ostree (kinoite44), ABRoot and LVM thin pools (vanilla3: `abroot`, `lvm-thin`, built 2026-11-15), NixOS generations, Gentoo, Chimera. Plus rule 3's loader paths (Limine, systemd-boot entries, NixOS's generated GRUB) | 3 d |
 | A2 | B12: tier 1 and 2 for those sources: source map, `SECS` per source, which cases go to tier 2; a `/bkoscratch` mode for sources over the RAM disk (vanilla3, D 30 GiB) | 1 d |
-| A3 | ZFS, md and multi-disk drift, shared by Linux, BSD and illumos: ashift, vdev partitions placed and sized, md metadata version and offsets, per-disk targets, member placement. Rule 3 for pool and array names | 2 d |
-| A4 | BSD: rule 2 tables (gpart, newfs, bsdlabel and disklabel for OpenBSD and NetBSD, HAMMER2), tier 0 dry runs in a source guest, rule 3 (`/dev/ada0p2` in fstab, `vfs.root.mountfrom`, boot code) | 4 d |
-| A5 | illumos: EFI and VTOC labels, ZFS root, the loader and bootadm, rule 3. OmniOS's guests and OpenIndiana's, whose `oi2610` adds UEFI (an ESP nothing mounts), a boot environment with a `/var` child and the dump volume; and inactive boot environments, which come back as full copies since FO3 (openindiana.md), so a case's target must hold them | 1.75 d |
-| A6 | Haiku, Redox, Sculpt OS: partition drift, BFS block size, their rule 3 (Sculpt OS built 2026-12-03; Haiku and Redox not) | 1.5 d |
+| A3 | ZFS, md and multi-disk drift, shared by Linux, BSD and illumos: ashift, vdev partitions placed and sized, md metadata version and offsets, per-disk targets, member placement. Rule 3 for pool and array names (Linux sources built 2026-12-17 with the generic drift; A3's own drift not: a new GENERATOR) | 2 d |
+| A4 | BSD: rule 2 tables (gpart, newfs, bsdlabel and disklabel for OpenBSD and NetBSD, HAMMER2), tier 0 dry runs in a source guest, rule 3 (`/dev/ada0p2` in fstab, `vfs.root.mountfrom`, boot code) (families and tier 0 "plan" built 2026-12-17; tiers 1-2, dry runs and own drift not) | 4 d |
+| A5 | illumos: EFI and VTOC labels, ZFS root, the loader and bootadm, rule 3. OmniOS's guests and OpenIndiana's, whose `oi2610` adds UEFI (an ESP nothing mounts), a boot environment with a `/var` child and the dump volume; and inactive boot environments, which come back as full copies since FO3 (openindiana.md), so a case's target must hold them (family and tier 0 "plan" built 2026-12-17; tiers 1-2 not) | 1.75 d |
+| A6 | Haiku, Redox, Sculpt OS: partition drift, BFS block size, their rule 3 (Sculpt OS built 2026-12-03; Haiku's and Redox's families and tier 0 2026-12-17, their tiers 1-2 not) | 1.5 d |
 | A7 | Content recipes per filesystem | 1 d |
 | A8 | B10: tier 3 glue, a case onto the Thinkpad through backshot1. Copy the library runs' `layout.json` and repositories from mybig512 to a host | 0.75 d |
 | A9 | The `BackShot2All` word, its `plan`, SKIPPED families (naming the unbuilt piece) and PARTIAL PASS, its report | 0.5 d |
@@ -471,6 +478,111 @@ tier 2; tier 0 the plan and its invariants).  Haiku and Redox stay PLANNED.
   planted, one `--snapshot`. Guest generation 45d40f6a (build 2026-10-30,
   from a pinned copy), bko-holt 3b5c4485869d, rustic-bko rel16.
 
+### A3-A6, built (2026-12-17)
+
+Built on the Mac with no farm, host or testbed: unit tests, the self-tests,
+tier 0's plan run locally (the bs2_plan test binary built on the Mac) and
+a dry run of `BackShot2All plan` with the hosts stood in.  **All of it
+waits for Bigfoot's farm proofs** (below).
+
+- **A3, Linux.**  The ZFS, md and multi-disk Linux sources are built (16:
+  cachyos-zfs, chimera-zfs, debian13-stack, debian13-zfs, fedora44-raid,
+  guix15-zfs, proxmox9, proxmox9-mirror, rocky10-raid5, truenas25, ubuntu24,
+  ubuntu26-raid, ubuntu26-zfs, ubuntu26-zfsmirror, void-zbm, void-zbm-enc):
+  `sources.classify()` no longer skips them.  ht1.sh and ht1-bs2.sh already
+  take every dumped disk (src-I, dst-I, a target a disk), as HoltTest1 runs
+  them.  Their draws are what the generic generator already drew for them
+  (their goldens in `tests/golden/linux.json` unchanged): the partition
+  edits on the first disk, where the edits refuse what they can't follow (a
+  ZFS member's or an md member's size), and rule 3 as ever.  `case.touches_esp`
+  counts an ESP on md (fedora44-raid's md126) by its members.  The four over
+  the small hosts' ceiling (proxmox9-mirror, truenas25, ubuntu26-raid,
+  ubuntu26-zfsmirror) stay whole, not slimmed, until a first run passes
+  (`slim.A3_WHOLE`).  Not built: A3's own drift (ashift, vdev and member
+  placement on the other disks, md metadata, per-disk targets): a new
+  GENERATOR, after the first proof; and a ZFS content recipe (none drawn on
+  a ZFS `/srv`, as before).
+- **A4-A6's families** (`bs2lib/families/`): `freebsd` (FreeBSD, GhostBSD,
+  HardenedBSD), `netbsd` (NetBSD, AlpineBSD), `openbsd`, `dragonfly`,
+  `illumos` (OmniOS, OpenIndiana), `haiku`, `redox`; what they share is in
+  `_other.py`: `grow_only` (load writes their tables itself and refuses
+  `--fit-largest`), tier 0 `plan`, no content drift, and `tier1` None (a new
+  field of the interface: `ht1`, `offline` or None).  They draw only what
+  the plan and the rules show safe: FreeBSD the generic partition edits,
+  freebsd-boot and a glabel'd partition keeping their size, loader.conf in
+  rule 3's texts; an MBR slice with a disklabel (OpenBSD, NetBSD's
+  netbsd11, DragonFly) no partition edit at all, only a bigger target;
+  AlpineBSD's wedges and illumos's slices never renumbered (their names
+  follow the table's order or number), illumos's reserved partition and
+  every ESP kept byte for byte at their size; Haiku what rule 3 leaves
+  (`/dev/disk/scsi/.../N` names the partition by number); Redox as Sculpt
+  OS (its BIOS boot partition pinned, its ESP kept), never renumbered.
+  Goldens in `tests/golden/{freebsd,netbsd,openbsd,dragonfly,illumos,haiku,redox}.json`;
+  the smoke draws 300 cases of each, all valid (`tests/test_family_other.py`).
+- **Tier 0, run locally** (load's plan and invariants, bs2_plan built on the
+  Mac, 2026-12-17): 200 seeds a source, every distinct case PASS on 21
+  sources (freebsd14, freebsd15, -mirror, -geli, -geli-bios, ghostbsd26,
+  -zfs, hardenedbsd15, -zfs, alpinebsd, openbsd8, netbsd11, dragonfly6,
+  omnios58, -mirror, omnios60, -mirror, oi2610, -bios, haiku6, redox).
+  freebsd15-geli-ufs: load refuses every case without `--key-file
+  vtbd0p3:1=FILE` (its GELI key slot 1 holds a passphrase), so it stays
+  SKIPPED (A4, `sources.EXCLUDE`) until a case can carry one.
+- **Tier-0-only sources** (`sources.py` "tier0", 21): a family whose `tier1`
+  is None.  bs2-host makes one ready from its corpus dump (`source
+  SOURCE`: `source_from_corpus()`, no boot, no preparation, generation
+  `corpus:` and the dump's sha256), every host of a run holds it (`held()`),
+  its lead runs its 1,000 tier 0 cases, it draws no tier 1 or 2 case
+  (`n_of()`, `tier2_of()`), and the word lists its tiers 1 and 2 SKIPPED
+  under its piece (`allrun.skipped()`: entries with `"tiers": "1-2"`).
+  The verdict stays PARTIAL PASS at best until they have a driver.
+- **What tiers 1 and 2 need** (not built): BackShot2's case in
+  testvm/holttest1d/ht1-bsd.sh (`HT_VARIANT=bs2`: the drifted layout
+  written before load, the case's targets and options, content planted
+  through the rescuer), which BSD, illumos and Haiku guests run under; for
+  Redox, bs2-offline.sh's Redox path (redoxfs on a raw copy, the serial
+  console's boot check); then per filesystem the content recipes (UFS/FFS,
+  HAMMER2, BFS, RedoxFS, ZFS), tier 0's dry runs in a booted source guest
+  (`tier0` "guest"), and each family's own drift (disklabel partitions,
+  newfs and HAMMER2 geometry, BFS block size).
+- **A8** (tier 3, the Thinkpad's glue) is not built: it needs a testbed
+  (a100, x13 or g3) and BackShot1 library runs, now on Bigfoot
+  (`DantePool/backotter-backshots`), so the user's say-so.
+
+**Farm proofs Bigfoot runs first** (each from its branch head with
+`origin/main` merged in, under its farm claim, from `BS2_WT=bs2all-wt`):
+1. `bs2all build` (bko-holt and bs2_plan from that head, copied to every
+   host), then `bs2 BackShot2All plan`: the space preflight and placement
+   with the A3 sources and the tier-0-only ones on the real hosts.
+2. A3 at tiers 1 and 2, small: `bs2 BackShot2 cachyos-zfs debian13-zfs
+   debian13-stack fedora44-raid rocky10-raid5 ubuntu26-zfsmirror
+   proxmox9-mirror void-zbm truenas25 2 --sweep 50 --tier2 1`; every FAIL
+   gets a fixer (a bko-holt finding is shrunk into `cases/`, a harness one
+   fixed in bs2).
+3. The tier-0-only path: `bs2 BackShot2 freebsd15 alpinebsd openbsd8
+   omnios60 oi2610 haiku6 redox 1 --sweep 200` (no tier 1 case; each
+   source made ready from its corpus dump, no boot).
+4. Then the full `bs2all run` (or `bs2all start` and `bs2all finish`).
+
+### Starting it from Bigfoot
+
+Bigfoot (`linux-og`, user m) is the second controller (CLAUDE.md, "Two
+controllers"); `bs2` and `bs2all` run there as on the Mac (Linux, ssh to the
+hosts; Bigfoot never runs a guest).  Before it: the Mac's commits pushed to
+origin (the user), and the user makes sure the Mac has no farm-wide run or
+scheduled farm task in the window.  Then on Bigfoot, in its checkout:
+1. its branch (`og1/YYYYMMDD` or `og2/YYYYMMDD`, cut from `origin/main`) with
+   `origin/main` merged in (clean merges only);
+2. `testvm/ottergrind/preflight --owner linux-og`, then
+   `testvm/ottergrind/farm-claim take --owner linux-og`;
+3. `testvm/sync-hosts.sh HOST...` (naming the hosts, never a bare call) from
+   that head, with no t2 run of its own live;
+4. the farm proofs above, then `testvm/backshot2/bs2all run` (BS2_WT
+   bs2all-wt: build, `bs2 BackShot2All`, then finish: wait, corpus,
+   leftovers, report), refreshing the claim (`farm-claim refresh --owner
+   linux-og`) while it runs; `bs2 BackShot2All report RUN` says its verdict;
+5. `farm-claim release --owner linux-og`; fixes on its branch, pushed; the
+   Mac merges it back.
+
 ## The family interface (A1)
 
 Fixed by A1, 2026-11-14. Each later lane is briefed from this section: a
@@ -500,7 +612,8 @@ the table: there is no list to edit.
   call only this; `generate()` makes it once per case.
 - `PLANNED`: what isn't built, by the dump's OS (`freebsd: A4`, ...): a
   source with no family is SKIPPED, naming that piece (A9 reads it). A lane
-  that adds its family drops its row in the same commit.
+  that adds its family drops its row in the same commit (empty since
+  2026-12-17: every OS has a family).
 
 **What a module holds** (each optional; the default does nothing):
 
@@ -523,6 +636,7 @@ the table: there is no list to edit.
 | `sweep(dump, opts)` | load's options this source can take (`--removable` where its loader has it) | in turn |
 | `grow_only` | load refuses `--fit-largest` for the layout whole: a drawn target is never smaller, the flag never drawn (Sculpt OS) | any |
 | `tier0` | `chroot` (dry runs in a chroot of the source's root), `guest` (in one booted source guest, batched: A4-A6), `plan` (load plan and invariants only) | the family's |
+| `tier1`, `tier1_why` | tiers 1 and 2's driver: `ht1` (ht1.sh with ht1-bs2.sh), `offline` (bs2-offline.sh), None (none yet: the source runs tier 0 only, its tiers 1 and 2 SKIPPED; `tier1_why` says what's missing) (2026-12-17) | the family's |
 
 **Rules for lanes.**
 - A lane owns its modules and their tests (`tests/test_family_NAME.py`). The
@@ -591,3 +705,8 @@ the table: there is no list to edit.
   one night. To decide after A0's and A2's measured times.
 - Phase 2's shape changes: a spec of their own, after the first BackShot2All
   passes.
+- Left by 2026-12-17's build ("A3-A6, built"): tiers 1 and 2 of A4-A6 (a
+  BackShot2 case in ht1-bsd.sh, outside BackShot2's files; Redox in
+  bs2-offline.sh); A3's own drift (a new GENERATOR); content recipes for
+  ZFS, UFS/FFS, HAMMER2, BFS, RedoxFS; tier 0 dry runs in a booted guest;
+  freebsd15-geli-ufs's GELI key file; A8.

@@ -23,6 +23,9 @@ Needed: git, python3 3.10 or newer (t2 is stdlib only), bash, openssh
 client, rsync, tar, sha256sum or shasum. Useful: jq (agents' one-liners),
 flock and GNU timeout (a few unit tests skip without them), xz (one test),
 shellcheck (fixers lint shell). No Go, Rust or QEMU: those run on the hosts.
+To drive BackShot1's testbeds (testvm/realworld/backshot1/README.md), a Linux
+controller also needs bsdtar (`libarchive-tools`), ping (`iputils-ping`) and
+net-tools (`arp`) or iproute2 (`ip neigh`).
 
 - Debian/Ubuntu:
   `sudo apt-get install -y git python3 openssh-client rsync tar coreutils util-linux jq xz-utils shellcheck avahi-daemon libnss-mdns`
@@ -119,12 +122,12 @@ this machine. Commits end with the Co-Authored-By line (the workflow's
 ## 3. ssh to the farm
 
 The controller logs in as `m` to every host OtterGrind1 uses (chopin,
-cinqcent, cage, czerny, choubox, copland, clementi), non-interactively
+cinqcent, cage, czerny, copland, clementi), non-interactively
 (t2 uses `BatchMode=yes`). It needs no access to Bigfoot.
 
 1. Make a key for this machine: `ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_bko -C "<machine label>"`.
 2. The user adds the public key to `~m/.ssh/authorized_keys` on each of the
-   seven hosts (their decision, host by host; never Bigfoot).
+   six hosts (their decision, host by host; never Bigfoot).
 3. Load the key into an agent (BatchMode cannot ask for a passphrase):
    `ssh-add ~/.ssh/id_ed25519_bko` (macOS: `ssh-add --apple-use-keychain`).
    On Linux, `SSH_AUTH_SOCK` must be set in the shell that starts Claude
@@ -134,7 +137,7 @@ cinqcent, cage, czerny, choubox, copland, clementi), non-interactively
 4. `~/.ssh/config`:
 
    ```
-   Host chopin.local cinqcent.local cage.local czerny.local choubox.local copland.local clementi.local
+   Host chopin.local cinqcent.local cage.local czerny.local copland.local clementi.local
        User m
        IdentityFile ~/.ssh/id_ed25519_bko
        IdentitiesOnly yes
@@ -249,7 +252,7 @@ Then, still without touching the farm:
 
 ```sh
 testvm/test2/t2 self-test
-testvm/test2/t2 plan GateTest2 rel16 --hosts chopin,cinqcent,cage,czerny,choubox,copland,clementi
+testvm/test2/t2 plan GateTest2 rel16 --hosts chopin,cinqcent,cage,czerny,copland,clementi
 testvm/ottergrind/farm-claim show
 ```
 

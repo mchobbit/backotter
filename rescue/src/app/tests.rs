@@ -293,9 +293,41 @@ fn ok(stdout: Vec<u8>) -> Output {
 }
 
 impl Fake {
+    /// The features the api document it answers --version with lists.
+    fn api_features(&self) -> Vec<String> {
+        let v = self.version.clone().map(String::into_bytes).unwrap_or_else(|| fixture(&format!("scenarios/{}/01-version/stdout", self.holt)));
+        let v = if self.no_fit { v } else { with_fit(v) };
+        let doc = std::str::from_utf8(&v).ok().and_then(|t| crate::json::parse(t.trim()).ok());
+        doc.map(|d| d.arr_at(&["features"]).iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
+    }
+
+    /// The first flag of A a bko-holt with these features would refuse as
+    /// an unknown argument, by bko-holt's history (holt-json.md's open
+    /// question 50: a bko-holt listing a later feature had the flag
+    /// already), as fake-bko-holt's `refused_flag`.
+    fn refused_flag(&self, a: &[String]) -> Option<String> {
+        let f = self.api_features();
+        let has = |names: &[&str]| names.iter().any(|n| f.iter().any(|x| x == n));
+        a.iter().enumerate().find_map(|(i, x)| {
+            let ok = match x.as_str() {
+                "--ssh-key" => has(&["ssh_key"]),
+                "--wipe-secret" => has(&["wipe_secret", "stick_boot_default"]),
+                "--only-disk" => has(&["only_disk", "open_stage", "fit_per_disk"]),
+                "--fit" => has(&["fit_per_disk"]) && (!a.get(i + 1).is_some_and(|v| v.ends_with("=fill-lv")) || has(&["fit_fill_lv"])),
+                _ => true,
+            };
+            (!ok).then(|| x.clone())
+        })
+    }
+
     fn answer(&mut self, c: &Cmd, stdin: Option<&[u8]>) -> Output {
         let prog = c.prog.file_name().unwrap().to_string_lossy().to_string();
         let a: Vec<String> = c.args.iter().map(|x| x.to_string_lossy().to_string()).collect();
+        if prog == "bko-holt" && a[0] != "--version" {
+            if let Some(flag) = self.refused_flag(&a) {
+                panic!("fake: this bko-holt's api lists nothing that takes {flag}, so it refuses it as an unknown argument: {a:?}");
+            }
+        }
         match prog.as_str() {
             "bko-holt" => match a[0].as_str() {
                 "--version" => {
@@ -570,6 +602,9 @@ impl Sys for Fake {
     fn start_load(&mut self, c: Cmd, how: sys::How, _events: &Path, _stderr: &Path) -> Result<Box<dyn sys::Running>, String> {
         self.seen.borrow_mut().started.push((c.line(), c.env.clone(), how));
         let a: Vec<String> = c.args.iter().map(|x| x.to_string_lossy().to_string()).collect();
+        if let Some(flag) = self.refused_flag(&a) {
+            panic!("fake: this bko-holt's api lists nothing that takes {flag}, so it refuses it as an unknown argument: {a:?}");
+        }
         let call = self.call_seen(&a);
         let (lines, exit, stderr) = match &call {
             Some(d) => {
@@ -1274,6 +1309,131 @@ fn a_dry_run_locks_and_reports_stay_in_ram() {
     assert_eq!(t.app.run(&mut ui), Exit::Shell);
     let p = ui.flat("Problem: this stick's bko-holt", 0);
     assert!(p.contains("didn't confirm its lock"), "{p}");
+}
+
+/// stick-three's api document with each of OUT taken out of its features
+/// and each of IN added; `no_commit` true when DRY.
+fn api_with(out: &[&str], add: &[&str], dry: bool) -> String {
+    let mut v = String::from_utf8(fixture("scenarios/stick-three/01-version/stdout")).unwrap();
+    for f in out {
+        let q = format!("\"{f}\",");
+        assert!(v.contains(&q), "{f} in stick-three's api");
+        v = v.replacen(&q, "", 1);
+    }
+    for f in add {
+        v = v.replacen("\"features\":[", &format!("\"features\":[\"{f}\","), 1);
+    }
+    if dry {
+        v = v.replace(r#""no_commit":false"#, r#""no_commit":true"#);
+    }
+    v
+}
+
+/// Open question 50: a bko-holt without a flag every restore here passes
+/// (`--only-disk`; `--wipe-secret` in a run that may write) is refused at
+/// the start, before a machine is chosen, never as an unknown argument
+/// once the plans begin; one from before the feature was named that has
+/// the flag (it lists a later feature) is taken.
+#[test]
+fn a_bko_holt_without_a_flag_every_restore_passes_stops_at_the_start() {
+    let three = ["only_disk", "wipe_secret", "ssh_key"];
+    for (out, add, dry, lacks) in [
+        (&three[..], &[][..], false, Some("(--only-disk)")),
+        (&three[..], &[][..], true, Some("(--only-disk)")),
+        (&["wipe_secret", "ssh_key"][..], &[][..], false, Some("(--wipe-secret)")),
+        // A dry run never passes --wipe-secret.
+        (&["wipe_secret", "ssh_key"][..], &[][..], true, None),
+        // Named before the features were: open_stage or fit_per_disk says
+        // --only-disk, stick_boot_default --wipe-secret.
+        (&three[..], &["open_stage", "stick_boot_default"][..], false, None),
+        (&three[..], &["fit_per_disk", "stick_boot_default"][..], false, None),
+        (&three[..], &["fit_per_disk"][..], false, Some("(--wipe-secret)")),
+    ] {
+        let version = api_with(out, add, dry);
+        let mut t = t_with("stick-three", "lovelace", LINUX, dry, |f| {
+            f.version = Some(version);
+            f.no_fit = true;
+        });
+        let mut ui = Shots::new(if lacks.is_some() { vec![P, Reply::Quit] } else { script(&[&start(), &[Reply::Quit]]) });
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        let r = ran(&t);
+        match lacks {
+            Some(flag) => {
+                let p = ui.flat("Problem: this stick's bko-holt", 0);
+                assert!(p.contains("older than this bko-rescue") && p.contains(flag) && p.contains("nothing has been written"), "{out:?} {add:?} dry {dry}: {p}");
+                // Nothing but --version ran: Try again asks it again.
+                assert!(r.iter().all(|l| l == "/fake/bin/bko-holt --version --json"), "{r:?}");
+            }
+            None => {
+                assert_eq!(ui.titles(), ["Which machine is this?"], "{out:?} {add:?} dry {dry}");
+                assert!(r.iter().any(|l| l == "/fake/bin/bko-holt stick --json"), "{r:?}");
+            }
+        }
+    }
+    let version = api_with(&three, &[], false);
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| {
+        f.version = Some(version);
+        f.no_fit = true;
+    });
+    let mut ui = Shots::new([P, Reply::Quit]);
+    t.app.run(&mut ui);
+    ui.golden("Problem: this stick's bko-holt", 0, "holt-lacks-only-disk");
+}
+
+/// Open question 50: a bko-holt without `ssh_key` can't restore from an
+/// sftp server: Repository says so before the host key, a password or a
+/// plan, and nothing is run for that address; another machine's REST
+/// server goes on.
+#[test]
+fn a_bko_holt_without_ssh_key_stops_an_sftp_address_at_repository() {
+    let version = api_with(&["ssh_key"], &[], false);
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.version = Some(version));
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Back, Pick(1), Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert_eq!(ui.titles(), ["Which machine is this?", "Problem: this stick can't restore from an sftp server", "Which machine is this?", "The backup password"]);
+    let p = ui.flat("Problem: this stick can't restore from an sftp server", 0);
+    assert!(p.contains("lovelace's backups are at sftp://nas.local/backotter/lovelace") && p.contains("(--ssh-key)") && p.contains("< Type a location >"), "{p}");
+    assert!(!p.contains("Try again"), "{p}");
+    ui.golden("Problem: this stick can't restore from an sftp server", 0, "holt-no-sftp");
+    let r = ran(&t);
+    assert_eq!(r, ["/fake/bin/bko-holt --version --json", "/fake/bin/bko-holt stick --json"], "no keyscan, no rustic-bko, no plan");
+    // With ssh_key, the same machine goes on to its password.
+    let mut t = tt("stick-three", "lovelace");
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert_eq!(ui.titles(), ["Which machine is this?", "The backup password"]);
+}
+
+/// Open question 50's last guard, behind Start's and Repository's: a
+/// command line this bko-holt would refuse is never run.  Disks' plan (a
+/// load with --ssh-key, here past a Repository that let it through) stops
+/// on one problem screen that names the flag, Back goes back; each
+/// feature `needs` names has its own words.
+#[test]
+fn a_command_line_this_bko_holt_would_refuse_gets_one_problem_screen() {
+    let mut t = tt("stick-three", "lovelace");
+    t.app.holt = Some("/fake/bin/bko-holt".into());
+    t.app.version = Some("0.3.0".into());
+    t.app.holt_ssh_key = false;
+    let mut l = holt_args::Load::new(Path::new("/r/layout.json"), holt_args::Stage::Plan);
+    l.repo = Some("sftp://nas.local/backotter/lovelace".into());
+    l.ssh_key = Some("/run/bko-rescue/s-1-0/key".into());
+    let mut ui = Shots::new([Back]);
+    let r = t.app.holt_doc(&mut ui, &l, "bko-holt-plan", "Planning", "Planning the restore.");
+    assert!(matches!(r, Err(Go::Back)), "{r:?}");
+    let title = "Problem: this stick's bko-holt is older than its bko-rescue";
+    assert_eq!(ui.titles(), [title]);
+    let p = ui.flat(title, 0);
+    assert!(p.contains("needs bko-holt to restore from an sftp server (--ssh-key)") && p.contains("didn't run it"), "{p}");
+    assert!(!p.contains("Try again"), "{p}");
+    assert!(ran(&t).is_empty(), "nothing run: {:?}", ran(&t));
+    // With ssh_key it would run: the guard asks nothing else of this load.
+    t.app.holt_ssh_key = true;
+    assert_eq!(t.app.holt_lack(&HoltCmd::Load(&l)), None);
+    for f in ["only_disk", "wipe_secret", "ssh_key", "fit_per_disk", "fit_fill_lv"] {
+        assert_ne!(s::lacks_words(f), s::LACKS_OTHER, "{f}");
+        assert!(s::lacks_words(f).contains("(--"), "{f}: the flag named");
+    }
 }
 
 #[test]
@@ -2681,6 +2841,38 @@ fn headers_t(luks: Luks) -> T {
 
 const HEADER_FILES: [&str; 2] = ["luks2-header-bc000000-0000-4000-8000-00000000000a.img", "luks2-header-bc000000-0000-4000-8000-00000000000c.img"];
 
+/// The key given on Log in (holt-json.md's open question 49): every
+/// bko-holt run that reaches the sftp repository passes the session's copy
+/// as --ssh-key, the boot stage wipes it with the other secrets
+/// (--wipe-secret), and once the secrets are wiped no run passes it.
+#[test]
+fn the_sftp_key_goes_to_every_holt_run_that_reads_the_backup() {
+    let files: Vec<(String, Vec<u8>)> = HEADER_FILES.iter().map(|f| (f.to_string(), format!("LUKS header {f}").into_bytes())).collect();
+    let mut t = headers_t(Luks::Files(files));
+    let key = t.app.session.bytes_file("ssh-key", b"-----BEGIN OPENSSH PRIVATE KEY-----\n").unwrap();
+    t.app.ssh_key = Some(key.clone());
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, P, Pick(0), P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let r = ran(&t);
+    let arg = format!(" --ssh-key {} ", key.display());
+    let fetch = r.iter().find(|l| l.contains(" luks-headers ")).expect("a fetch");
+    assert!(fetch.contains(&arg), "{fetch}");
+    let loads: Vec<&String> = r.iter().filter(|l| l.contains("bko-holt load") && l.contains(" --repo ")).collect();
+    assert!(!loads.is_empty() && loads.iter().all(|l| l.contains(&arg)), "{r:#?}");
+    let mut run = t.app.full_load(holt_args::Stage::Through("close".into()), true).unwrap();
+    assert_eq!(run.ssh_key.as_deref(), Some(key.as_path()));
+    assert!(run.wipe_secrets.contains(&key), "{:?}", run.wipe_secrets);
+    run.commit = true;
+    let words: Vec<String> = holt_args::argv(&holt_args::HoltCmd::Load(&run), false).iter().map(|x| x.to_string_lossy().to_string()).collect();
+    let at = |w: &str| words.iter().enumerate().filter(|(_, x)| *x == w).map(|(i, _)| words[i + 1].clone()).collect::<Vec<_>>();
+    assert_eq!(at("--ssh-key"), [key.display().to_string()]);
+    assert!(at("--wipe-secret").contains(&key.display().to_string()), "{words:?}");
+    // A repository that isn't sftp gets none; after the wipe, none.
+    assert_eq!(t.app.ssh_key_for("/srv/restic"), None);
+    t.app.secrets_wiped = true;
+    assert_eq!(t.app.full_load(holt_args::Stage::Only("boot".into()), true).unwrap().ssh_key, None);
+}
+
 #[test]
 fn kept_headers_are_fetched_before_the_first_plan() {
     let files: Vec<(String, Vec<u8>)> = HEADER_FILES.iter().map(|f| (f.to_string(), format!("LUKS header {f}").into_bytes())).collect();
@@ -3013,6 +3205,32 @@ fn a_restore_runs_to_done_and_saves_its_log() {
     let dir = t.app.session.dir.clone();
     drop(t.app);
     assert!(!dir.exists(), "the session's files wiped once the load is gone");
+}
+
+/// Open question 50: a bko-holt without `ssh_key` still restores from a
+/// REST server, to Done: Repository lets the address through, and no
+/// command line carries --ssh-key.
+#[test]
+fn a_bko_holt_without_ssh_key_restores_from_a_rest_server_to_done() {
+    let stick = String::from_utf8(fixture("scenarios/stick-three/02-stick/stdout")).unwrap();
+    assert!(stick.contains("sftp://nas.local/backotter/lovelace"));
+    let stick = stick.replacen("sftp://nas.local/backotter/lovelace", "rest:http://10.0.0.5:8000/lovelace", 1);
+    let version = api_with(&["ssh_key"], &[], false);
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, move |f| {
+        f.disks = "app-rec-restore".into();
+        f.stick = Some(stick);
+        f.version = Some(version);
+        f.in_turn = true;
+    });
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(B_RESTART)]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Done(0));
+    ui.done();
+    assert!(!t.app.holt_ssh_key, "the api read lists no ssh_key");
+    let seen = t.seen.borrow();
+    assert_eq!(seen.started.len(), 1, "{:#?}", seen.started);
+    assert!(seen.started[0].0.contains(" --repo rest:http://10.0.0.5:8000/lovelace ") && seen.started[0].0.ends_with(" --commit"), "{}", seen.started[0].0);
+    assert!(seen.ran.iter().map(|(l, _, _)| l).chain(seen.started.iter().map(|(l, _, _)| l)).all(|l| !l.contains("--ssh-key")), "no --ssh-key anywhere");
+    assert!(ui.titles().iter().any(|x| x == "lovelace is restored"), "{:?}", ui.titles());
 }
 
 #[test]

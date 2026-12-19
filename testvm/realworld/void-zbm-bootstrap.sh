@@ -13,14 +13,15 @@
 #   SERIAL    the one disk to ERASE, by serial number (lsblk -dno SERIAL): an
 #             NVMe disk, /dev/disk/by-id/nvme-*_SERIAL (the pool's vdev), and
 #             not the disk the backup drive is on
-#   HOSTNAME  default thinkpad; TIMEZONE default Europe/Paris
+#   HOSTNAME  default a100; TIMEZONE default Europe/Paris
 #   --inputs  the directory with the two inputs (default <drive>/backshot1/void-zbm)
 #   --detach  in the background, past a dropped SSH connection: the log, pid
 #             and exit status in /run/bko-void-zbm/ (install.log, pid, exit)
 #
 # Takes no secrets.  The pool's passphrase is the backup drive's key file,
-# <drive>/backshot1/keys/disk-passphrase (no final newline), LABEL=mybig512,
-# mounted at /mnt/bs1-backup as backshot1's $DRIVE does when nothing has it.
+# <drive>/backshot1/keys/disk-passphrase (no final newline), LABEL=mybig512
+# (an XFS), or BACKUP_LABEL and BACKUP_FSTYPE in the environment, mounted at
+# /mnt/bs1-backup as backshot1's $DRIVE does when nothing has it.
 # It is never printed.  The same keys/ gives root's authorized_keys and the
 # fixed host key.  xbps's package cache and each run's log
 # (install-DATE-exitRC.log) stay in <drive>/backshot1/void-zbm.  Rerunnable
@@ -86,7 +87,7 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C
 
 USAGE="usage: void-zbm-bootstrap.sh [--detach] [--inputs DIR] SERIAL [HOSTNAME [TIMEZONE]]"
-BACKUP_LABEL=mybig512
+BACKUP_LABEL=${BACKUP_LABEL:-mybig512} BACKUP_FSTYPE=${BACKUP_FSTYPE:-xfs}
 USER_=m
 POOL=zroot
 ESP_SIZE=+1G
@@ -139,7 +140,7 @@ while [[ $# -gt 0 ]]; do
 done
 [[ ${#pos[@]} -ge 1 && ${#pos[@]} -le 3 ]] || die "$USAGE"
 SERIAL=${pos[0]}
-HOSTNAME_=${pos[1]:-thinkpad}
+HOSTNAME_=${pos[1]:-a100}
 TZ_=${pos[2]:-Europe/Paris}
 [[ $SERIAL =~ ^[A-Za-z0-9._-]+$ ]] || die "SERIAL \"$SERIAL\" isn't a plain serial number"
 [[ $HOSTNAME_ =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "HOSTNAME \"$HOSTNAME_\" isn't a plain host name"
@@ -219,8 +220,8 @@ findmnt -rn /sys/firmware/efi/efivars >/dev/null || mount -t efivarfs efivarfs /
 drive=$({ findmnt -nro TARGET -S "LABEL=$BACKUP_LABEL" || true; } | awk 'NR == 1')
 if [[ -z $drive ]]; then
     mkdir -p /mnt/bs1-backup
-    modprobe -q xfs 2>/dev/null || true
-    mount "LABEL=$BACKUP_LABEL" /mnt/bs1-backup || die "can't mount LABEL=$BACKUP_LABEL"
+    modprobe -q "$BACKUP_FSTYPE" 2>/dev/null || true
+    mount -t "$BACKUP_FSTYPE" "LABEL=$BACKUP_LABEL" /mnt/bs1-backup || die "can't mount LABEL=$BACKUP_LABEL"
     drive=/mnt/bs1-backup
 fi
 keys=$drive/backshot1/keys

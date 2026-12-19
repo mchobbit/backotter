@@ -127,7 +127,12 @@ the stick refused `bystander`)
 
 so the Rust tests' fake and fake-bko-holt answer the same calls.  The
 app-lovelace* scenarios' api documents (01-version, recorded before RT10n)
-list fit_per_disk too, as a bko-holt with --fit SRC=... writes them.  Each
+list fit_per_disk too, as a bko-holt with --fit SRC=... writes them.  Every
+scenario's api document that bko-rescue accepts (one listing stick_copy)
+lists only_disk, wipe_secret and ssh_key too (holt-json.md's open question
+50, `flag_features`): bko-rescue passes --only-disk, --wipe-secret and
+--ssh-key, and fake-bko-holt refuses them, as an older bko-holt does, when
+its api document doesn't list them.  Each
 scenario also has `03-copy`, `bko-holt stick --copy` of lovelace's layout
 as record-stick.py recorded it (scenarios/stick-layouts/03-copy: the
 document, and the dump it wrote to OUT as the call's `out`), which
@@ -1542,6 +1547,31 @@ def fit_feature():
                 f.write(t)
 
 
+# The api features for the flags bko-rescue passes that an older bko-holt
+# refuses (holt-json.md's open question 50): today's bko-holt lists them.
+FLAG_FEATURES = ("only_disk", "wipe_secret", "ssh_key")
+
+
+def flag_features():
+    """Every scenario's api document from a bko-holt bko-rescue accepts
+    (its documents name stick_copy) lists only_disk, wipe_secret and
+    ssh_key: the recorded ones are from before open question 50, and today's
+    bko-holt lists them.  The Rust tests and app-test.py take a bko-holt
+    without one from these documents, with the feature taken out."""
+    for scen in sorted(os.listdir(SC)):
+        p = os.path.join(SC, scen, "01-version", "stdout")
+        if not os.path.exists(p):
+            continue
+        t = open(p).read()
+        if '"stick_copy":[' not in t:
+            continue
+        for f in FLAG_FEATURES:
+            if '"%s"' % f not in t:
+                t = t.replace('"features":[', '"features":["%s",' % f, 1)
+        with open(p, "w") as fh:
+            fh.write(t)
+
+
 if __name__ == "__main__":
     rec()
     lovelace()
@@ -1570,3 +1600,4 @@ if __name__ == "__main__":
     reboot()
     closed()
     fit_feature()
+    flag_features()

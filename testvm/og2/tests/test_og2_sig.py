@@ -169,9 +169,14 @@ class Golden(unittest.TestCase):
                 elif t == "kind":
                     d = json.loads(r[2])
                     self.assertEqual(S.make(r[1], d["fields"], d.get("fork")), r[3])
+                elif t == "ck":
+                    d = json.loads(r[2])
+                    ck = S.cause_key(r[1], d["fields"], d.get("fork"))
+                    self.assertEqual(ck or "-", r[3])
+                    self.assertEqual(S.ck_file(r[1], d["fields"], ck, d.get("crate")) or "-", r[4])
                 else:
                     self.fail(f"unknown row type {t}")
-        for t in ("norm", "path", "frame", "crash", "oracle", "log", "kind"):
+        for t in ("norm", "path", "frame", "crash", "oracle", "log", "kind", "ck"):
             self.assertGreater(seen.get(t, 0), 0, t)
 
     def test_canonical_text(self):

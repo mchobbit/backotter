@@ -25,6 +25,8 @@ from bs2lib import room as RM, slim as SL, sources as S, space as SP  # noqa: E4
 
 # The user's list of 2026-11-25 (every source over the small hosts' ceiling but the three
 # full-fat ones), plus slackware15 and slackware15-uefi, which the same rule takes (D 16).
+# deepin25 (D 26, ram-sizes.tsv's row of 2026-12-15) is over it too, but left whole
+# (slim.WHOLE: its /usr is a read-only overlay; bs2a-20261216-0323's preparation).
 WANT = {"vanilla3", "anduinos2", "biglinux", "elementary8", "elementary8-luks", "endeavouros", "endeavouros-grub",
         "manjaro", "mint22", "mx25", "neon24", "omarchy", "pikaos4", "pikaos4-luks", "pop24", "solus49",
         "ubuntu26-uefi", "zorin18", "slackware15", "slackware15-uefi"}
@@ -41,11 +43,33 @@ class Which(unittest.TestCase):
             self.assertFalse(SL.slimmed(s), s)
         for s in ("alpine324", "alpine324-luks", "guix15", "debian13", "ubuntu24-luks", "nixos2605", "run:x"):
             self.assertFalse(SL.slimmed(s), s)
-        # Every built source room.py keeps off a small host is slimmed or full fat.
+        # Every built source room.py keeps off a small host is slimmed, full fat or whole.
         small = SL.SMALL_CEILING
         for s in built:
             d, m = RM.full_of(s)
-            self.assertEqual(d > small[0] or m > small[1], SL.slimmed(s) or s in SL.FULL_FAT, s)
+            self.assertEqual(d > small[0] or m > small[1], SL.slimmed(s) or s in SL.FULL_FAT or s in SL.WHOLE, s)
+
+    def test_whole_sources_stay_on_the_big_hosts(self):
+        """deepin25: over the ceiling (D 26), but its bulk is a read-only /usr overlay the step
+        can't slim, so it is never slimmed and keeps its full room (room.py's ceiling rule
+        keeps it off the small hosts, as before the rule took it)."""
+        self.assertEqual(sorted(SL.WHOLE), ["deepin25", "proxmox9-mirror", "truenas25", "ubuntu26-raid", "ubuntu26-zfsmirror"])
+        for s in ("proxmox9-mirror", "truenas25", "ubuntu26-raid", "ubuntu26-zfsmirror"):   # (A3's, until a first PASS)
+            self.assertEqual(SL.WHOLE[s], SL.A3_WHOLE)
+        self.assertIn("read-only", SL.WHOLE["deepin25"])
+        self.assertFalse(set(SL.WHOLE) & set(SL.FULL_FAT))
+        for s in SL.WHOLE:
+            self.assertTrue(SL.full_over_small(s), s)
+            self.assertFalse(SL.slimmed(s), s)
+            self.assertEqual(SL.suffix(s), "", s)
+            self.assertIsNone(RM.slim_row(s), s)
+            self.assertEqual(RM.of(s), RM.full_of(s), s)
+        with tempfile.TemporaryDirectory() as t:
+            p = f"{t}/ram-sizes.tsv"
+            with open(p, "w") as f:
+                f.write("deepin25\t-\tcinqcent\t1\t26\t6\tx\n")
+            self.assertTrue(SL.full_over_small("deepin25", p))
+            self.assertFalse(SL.slimmed("deepin25", p))
 
     def test_a_row_of_its_own(self):
         with tempfile.TemporaryDirectory() as t:
@@ -189,6 +213,105 @@ dufs | while read -r ud uf ut; do printf 'usedby du %s %s %s\\n' "$ud" "$uf" "$u
             out = subprocess.run(["sh", "-c", prog], text=True, capture_output=True, env=dict(env, NILFS=""))
             self.assertEqual(out.returncode, 0, out.stderr)
             self.assertEqual(out.stdout.splitlines(), ["used 8400000"])
+
+
+class ReadOnly(unittest.TestCase):
+    """A read-only tree (slim.READ_ONLY; deepin25's /usr overlay, bs2a-20261216-0323): a
+    per-root step whose paths are all read-only is skipped with a note, and a path rm can't
+    remove because its filesystem is read-only is kept with a note; neither is an error.
+    findmnt and rm are stubs: ROTREE is the read-only mount, and rm fails under it (and on
+    a path named stuck, a real failure)."""
+
+    def setUp(self):
+        self.text = SL.script("vanilla3")
+
+    def go(self, body, nofindmnt=False):
+        with tempfile.TemporaryDirectory() as t:
+            t = os.path.realpath(t)
+            r, bin_ = f"{t}/root", f"{t}/bin"
+            for d in ("usr/share/doc/a", "usr/share/man/b", "var/w/c", "var/stuck"):
+                os.makedirs(f"{r}/{d}")
+            os.makedirs(bin_)
+            stubs = {
+                "findmnt": '[ -z "${NOFINDMNT:-}" ] || exit 1\n'
+                           'for a; do last=$a; done\n'
+                           'case " $* " in *" -T "*) ;; *) printf \'/\\n%s\\n\' "$ROTREE"; exit 0 ;; esac\n'
+                           'case $last in "$ROTREE"|"$ROTREE"/*) echo "$ROTREE ro,relatime,lowerdir=a:b,redirect_dir=on" ;;\n'
+                           '    *) echo "/ rw,relatime" ;; esac',
+                "rm": 'for a; do last=$a; done\n'
+                      'case $last in "$ROTREE"/*|*stuck*) exit 1 ;; esac\n'
+                      f'exec {shutil.which("rm")} "$@"',
+            }
+            for n, b in stubs.items():
+                with open(f"{bin_}/{n}", "w") as f:
+                    f.write(f"#!/bin/sh\n{b}\n")
+                os.chmod(f"{bin_}/{n}", 0o755)
+            prelude = "\n".join(l for l in self.text.splitlines()
+                                if l.startswith(("say()", "err()", "kib()", "how()", "RMOPT=", "ROSEEN=", "TREE=")))
+            funcs = "\n".join(function(self.text, n) for n in ("never", "rofs", "rotree", "gone", "run"))
+            prog = f"""set -u
+ERR=0 R={r} HOW="" MEASURE=""
+{prelude}
+{funcs}
+{body}
+echo "ERR=$ERR"
+"""
+            env = dict(os.environ, PATH=f"{bin_}:{os.environ['PATH']}", ROTREE=f"{r}/usr")
+            if nofindmnt:
+                env["NOFINDMNT"] = "1"
+            out = subprocess.run(["sh", "-c", prog], text=True, capture_output=True, env=env)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            left = {d: os.path.isdir(f"{r}/{d}") for d in ("usr/share/doc/a", "var/w/c", "var/stuck")}
+            return out.stdout.replace(r, "R"), left
+
+    def test_a_read_only_tree_is_skipped(self):
+        o, left = self.go('docs() { echo RAN; gone "$R/usr/share/doc/a"; }\n'
+                          'TREE=1 MEASURE="/usr/share/doc /usr/share/man /usr/doc"; run docs docs')
+        self.assertNotIn("RAN", o)
+        self.assertIn("SLIM note docs R skipped: read-only R/usr\n", o)
+        self.assertIn("SLIM step docs R 0 skipped: read-only R/usr\n", o)
+        self.assertNotIn("SLIM error", o)
+        self.assertIn("ERR=0", o)
+        self.assertTrue(left["usr/share/doc/a"])
+
+    def test_a_writable_path_beside_it_is_slimmed_and_the_rest_kept(self):
+        o, left = self.go('st() { gone "$R/usr/share/doc/a" "$R/usr/share/man/b" "$R/var/w/c"; how "x"; }\n'
+                          'TREE=1 MEASURE="/usr/share/doc /var/w"; run st st')
+        self.assertEqual(o.count("SLIM note read-only R/usr: what is on it kept"), 1)   # once a mount
+        self.assertRegex(o, r"SLIM step st R \d+ x\n")
+        self.assertNotIn("skipped", o)
+        self.assertNotIn("SLIM error", o)
+        self.assertIn("ERR=0", o)
+        self.assertTrue(left["usr/share/doc/a"])
+        self.assertFalse(left["var/w/c"])
+
+    def test_once_steps_keep_a_read_only_path_too(self):
+        o, _ = self.go('st() { gone "$R/usr/share/doc/a"; }\nTREE=0 MEASURE="/usr/share/doc"; run st st')
+        self.assertNotIn("skipped", o)
+        self.assertIn("SLIM note read-only R/usr: what is on it kept", o)
+        self.assertIn("ERR=0", o)
+
+    def test_a_real_failure_is_still_an_error(self):
+        o, left = self.go('st() { gone "$R/var/stuck"; }\nTREE=1 MEASURE="/var"; run st st')
+        self.assertIn("SLIM error rm R/var/stuck", o)
+        self.assertIn("ERR=1", o)
+        self.assertTrue(left["var/stuck"])
+        # findmnt can't tell: nothing is taken for read-only, so rm's failure is an error.
+        o, left = self.go('st() { gone "$R/usr/share/doc/a"; }\nTREE=1 MEASURE="/usr/share/doc"; run st st',
+                          nofindmnt=True)
+        self.assertIn("SLIM error rm R/usr/share/doc/a", o)
+        self.assertIn("ERR=1", o)
+
+    def test_the_skip_is_recorded(self):
+        text = OUT.format(r=SL.RECIPE).replace(
+            "SLIM refused", "SLIM note docs / skipped: read-only /usr\nSLIM step docs / 0 skipped: read-only /usr\n"
+                            "SLIM note read-only /usr: what is on it kept\nSLIM refused")
+        r = SL.record(text, "running\n", "anduinos2")
+        self.assertEqual(r["steps"][-1], {"step": "docs", "root": "/", "freed": 0, "how": "skipped: read-only /usr"})
+        self.assertIn("read-only /usr: what is on it kept", r["notes"])
+        self.assertEqual(r["errors"], [])
+        self.assertEqual(r["read_only"], SL.READ_ONLY)
+        self.assertNotIn("read_only", SL.record(OUT.format(r=SL.RECIPE), "running\n", "anduinos2"))
 
 
 OUT = """PASS source boots

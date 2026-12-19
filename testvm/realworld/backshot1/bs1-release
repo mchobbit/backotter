@@ -14,9 +14,15 @@
 # it waits up to WAIT seconds (default 60) until the kernel has let go of the
 # file system: a lazy unmount only hides it while something still holds it
 # open, and pulling the drive then is what shut XFS down on 2026-12-07
-# (phase 1 still had it mounted at /mnt/bs1-backup).  Last, it checks that
-# nothing else on the same disk is mounted or open (mybig512 is also a
-# rescue disk: a system booted from it, not from RAM, has /cdrom there).
+# (phase 1 still had it mounted at /mnt/bs1-backup).
+#
+# Then the other partitions of the same disk (Linux): a desktop mounts every
+# partition of a stick (deepin on x13, 2026-12-14: the ESP and BACKOTTER,
+# under /media/bko).  Only mounts under /media, /run/media and /mnt, where
+# desktops and people put a removable drive, and only by plain umount.  Never
+# one anywhere else: mybig512 is also a rescue disk, and a system booted from
+# it, not from RAM, has /cdrom there.  Last, it checks that nothing on the
+# disk is mounted or open.
 #
 # Prints "SAFE TO PULL: ..." and exits 0 when the drive may be pulled (or
 # isn't here); else says why not and exits 1.  2 on bad usage.
@@ -35,7 +41,8 @@ SYS=/sys
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/run/current-system/sw/bin:/run/current-system/profile/sbin:/run/current-system/profile/bin:$PATH
 export PATH
 
-say() { echo "release-drive: $*"; }
+# printf: dash's echo would read a mount point's backslashes.
+say() { printf 'release-drive: %s\n' "$*"; }
 
 if [ "$(uname -s)" = FreeBSD ]; then
     lane=/dev/ufs/$L
@@ -90,7 +97,8 @@ else
         n=${n##*/}
         for t in xfs ext4 f2fs; do [ ! -e "$SYS/fs/$t/$n" ] || return 0; done
         command -v python3 >/dev/null 2>&1 || return 1
-        python3 -c 'import errno, os, sys
+        # -B: no bytecode cached into the system (sh -s, no bs1-common).
+        python3 -B -c 'import errno, os, sys
 try:
     os.close(os.open(sys.argv[1], os.O_RDONLY | os.O_EXCL))
 except OSError as e:
@@ -102,8 +110,34 @@ sys.exit(1)' "$1"
         for d in $devs; do ! busy "$d" || return 1; done
         return 0
     }
-    # findmnt -r's escapes: a space is \x20, a backslash \x5c.
-    unesc() { printf '%s\n' "$1" | sed 's/\\x20/ /g; s/\\x5c/\\/g'; }
+    # findmnt -r and lsblk -r write a space, a backslash and each byte that
+    # isn't printable ASCII (an accented letter's two) as \xHH.  dash's
+    # printf has no \xHH: as %b's \0OOO.
+    unesc() {
+        printf '%b' "$(printf '%s\n' "$1" | awk -v h=0123456789abcdef '{
+            o = ""
+            while ((i = index($0, "\\x")) > 0) {
+                n = 16 * (index(h, substr($0, i + 2, 1)) - 1) + index(h, substr($0, i + 3, 1)) - 1
+                o = o substr($0, 1, i - 1) sprintf("\\0%03o", n)
+                $0 = substr($0, i + 4)
+            }
+            print o $0
+        }')"
+    }
+    # others DISK: what is in use on DISK, "DEVICE TARGET" a line, as
+    # findmnt -r writes it: every mount of every partition, and lsblk's (one a
+    # partition), which has swap too.
+    others() {
+        {
+            lsblk -nrpo NAME,MOUNTPOINT "/dev/$1" 2>/dev/null | awk 'NF >= 2 { print $1 " " $2 }'
+            lsblk -nrpo NAME "/dev/$1" 2>/dev/null | while read -r p; do
+                findmnt -rno TARGET -S "$p" 2>/dev/null | while read -r m; do printf '%s %s\n' "$p" "$m"; done
+            done
+        } | LC_ALL=C sort -u
+    }
+    # removable TARGET: a place for a removable drive, never the running
+    # system's own (/cdrom, /, /boot, /run/live/medium).
+    removable() { case $1 in /media/*|/run/media/*|/mnt|/mnt/*) return 0 ;; esac; return 1; }
     if [ -z "$devs" ] && [ -z "$(mounts)" ]; then
         say "no file system labelled $L here: nothing to release"
         say "SAFE TO PULL: the drive labelled $L isn't here"
@@ -111,33 +145,40 @@ sys.exit(1)' "$1"
     fi
 fi
 
-sync
-lazied=
-# (A here-document, not a pipe: the loop's exit and lazied are this shell's.)
-while read -r m; do
-    [ -n "$m" ] || continue
-    t=$(unesc "$m")
-    ok=
+# let_go TARGET: plain umount, three times, naming what holds it.
+let_go() {
     for try in 1 2 3; do
-        if umount "$t" 2>/dev/null; then ok=1; break; fi
-        say "$t is busy (umount, try $try of 3)"
-        holders "$t" | sed 's/^/release-drive:   /'
+        if umount "$1" 2>/dev/null; then say "unmounted $1"; return 0; fi
+        say "$1 is busy (umount, try $try of 3)"
+        holders "$1" | sed 's/^/release-drive:   /'
         [ "$try" = 3 ] || sleep 2
     done
-    if [ -n "$ok" ]; then
-        say "unmounted $t"
-        continue
-    fi
-    say "the last resort: $lazy_word $t"
-    if lazy "$t"; then
-        lazied="$lazied $t"
-    else
-        say "NOT SAFE TO PULL: $t is still mounted ($lazy_word failed too)"
-        exit 1
-    fi
-done <<EOF
+    return 1
+}
+
+sync
+lazied=
+# In rounds: two mounts at one mount point are one line of mounts, and one
+# umount takes the upper.
+round=0
+while [ "$round" -lt 5 ] && [ -n "$(mounts)" ]; do
+    round=$((round + 1))
+    # (A here-document, not a pipe: the loop's exit and lazied are this shell's.)
+    while read -r m; do
+        [ -n "$m" ] || continue
+        t=$(unesc "$m")
+        ! let_go "$t" || continue
+        say "the last resort: $lazy_word $t"
+        if lazy "$t"; then
+            lazied="$lazied $t"
+        else
+            say "NOT SAFE TO PULL: $t is still mounted ($lazy_word failed too)"
+            exit 1
+        fi
+    done <<EOF
 $(mounts)
 EOF
+done
 
 # Let go for good: a lazily unmounted file system stays live until the
 # last process that holds it lets go.
@@ -154,17 +195,33 @@ until released; do
 done
 sync
 
-# Nothing else on the drive's disk: another partition mounted (the rescue
-# disk's /cdrom), swap, or a mapped or opened volume.
+# Nothing else on the drive's disk: another partition mounted (a removable
+# drive's mounts go first; the rescue disk's /cdrom stays), swap, a mapped or
+# opened volume, or a file system the kernel still has.
 if [ "$(uname -s)" != FreeBSD ]; then
     for d in $devs; do
         # The disk under it, through any mapping (lsblk -s: its parents).
         disk=$(lsblk -nrso NAME,TYPE "$d" 2>/dev/null | awk '$2 == "disk" { print $1; exit }')
         [ -n "$disk" ] || continue
-        others=$(lsblk -nrpo NAME,MOUNTPOINT "/dev/$disk" 2>/dev/null | awk 'NF >= 2 { print $1 " at " $2 }')
-        if [ -n "$others" ]; then
+        round=0 again=1
+        while [ "$round" -lt 5 ] && [ -n "$again" ]; do
+            round=$((round + 1)) again=
+            # The deepest first, whatever the partition.
+            while read -r p m; do
+                [ -n "$m" ] || continue
+                t=$(unesc "$m")
+                removable "$t" || continue
+                ! let_go "$t" || again=1
+            done <<EOF
+$(others "$disk" | LC_ALL=C sort -k 2r)
+EOF
+        done
+        left=$(others "$disk")
+        if [ -n "$left" ]; then
             say "the file system labelled $L is let go, but /dev/$disk holds more that is in use:"
-            printf '%s\n' "$others" | sed 's/^/release-drive:   /'
+            while read -r p m; do say "  $p at $(unesc "$m")"; done <<EOF
+$left
+EOF
             say "NOT SAFE TO PULL /dev/$disk"
             exit 1
         fi
@@ -174,6 +231,21 @@ if [ "$(uname -s)" != FreeBSD ]; then
             say "NOT SAFE TO PULL /dev/$disk"
             exit 1
         done
+        # A mount in another mount namespace, or one unmounted lazily, shows
+        # in neither findmnt nor lsblk.
+        for p in $(lsblk -nrpo NAME "/dev/$disk" 2>/dev/null); do
+            [ "$p" != "/dev/$disk" ] || continue
+            while busy "$p"; do
+                if [ "$waited" -ge "$WAIT" ]; then
+                    say "the file system labelled $L is let go, but after $WAIT s the kernel still has $p in use"
+                    say "NOT SAFE TO PULL /dev/$disk"
+                    exit 1
+                fi
+                sleep 2
+                waited=$((waited + 2))
+            done
+        done
+        sync
         disk_note=" (/dev/$disk, $(lsblk -dno MODEL "/dev/$disk" 2>/dev/null | sed 's/ *$//'), serial $(lsblk -dno SERIAL "/dev/$disk" 2>/dev/null | tr -d ' '))"
     done
 fi

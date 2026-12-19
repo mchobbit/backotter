@@ -22,7 +22,7 @@
 # Stays a desktop install (graphical target, the image's kernel command
 # line); a user "tester" in the installer's groups with a random password in
 # /root/tester-password (mode 600, printed nowhere), root by key only, sshd
-# and avahi (thinkpad.local) on.  Packages beyond the ISO (openssh-server,
+# and avahi (a100.local) on.  Packages beyond the ISO (openssh-server,
 # avahi-daemon, efibootmgr where missing) come from the online archives, so
 # this needs the stick's wired network.  Prints BKO-NEON-INSTALL-OK.
 

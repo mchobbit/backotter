@@ -871,6 +871,11 @@ pub fn largest(v: &Value, disk: &str) -> Option<(String, u32, u64)> {
             sectors * sector,
         ));
     }
+    // ZimaOS (load/zimaos.rs, decision 4): casaos-data (p8) is the one fit
+    // changes, whatever the raw slots' sizes.
+    if let Some(n) = super::zimaos::fit_partition(v, disk) {
+        return parts.into_iter().find(|p| p.0 == n);
+    }
     let most = parts.iter().map(|p| p.2).max()?;
     let mut big = parts.into_iter().filter(|p| p.2 == most);
     let first = big.next()?;
@@ -1556,7 +1561,14 @@ fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<P
     // The largest partition, which an MBR's extended container isn't.
     let mut cands: Vec<&P> = parts.iter().filter(|p| !p.extended).collect();
     cands.sort_by(|a, b| b.sectors.cmp(&a.sectors).then(a.number.cmp(&b.number)));
-    let Some(big) = cands.first().copied() else {
+    // ZimaOS (load/zimaos.rs, decision 4): casaos-data (p8) only, never a
+    // raw slot, whatever the sizes.
+    let zima = super::zimaos::fit_partition(v, &t.disk);
+    let chosen = match &zima {
+        Some(n) => parts.iter().find(|p| p.name == *n),
+        None => cands.first().copied(),
+    };
+    let Some(big) = chosen else {
         return no(why(
             "no_partition",
             "--fit-largest: the disk holds nothing but an extended partition".into(),
@@ -1567,7 +1579,7 @@ fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<P
         .filter(|p| p.sectors == big.sectors)
         .map(|p| format!("{} ({})", p.name, human(p.sectors * sector)))
         .collect();
-    if tied.len() > 1 {
+    if tied.len() > 1 && zima.is_none() {
         return no(why(
             "tied",
             format!(

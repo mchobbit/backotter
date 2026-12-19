@@ -59,8 +59,7 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   To test other work, rsync it to `~/backotter-work/<name>-wt` on a host and run
   from there.
 - Spread jobs with `testvm/pick-host --reserve D M --guest G`; never default to
-  chopin+cinqcent and never route around the small hosts' ceilings. Choubox has
-  no build role.
+  chopin+cinqcent and never route around the small hosts' ceilings.
 - Heavy test work goes in `/mnt/bko-ram` under `cmp-run.sh --reserve D M` (as
   `m`, not root), with `WEAR_TAG=FAMILY:RUN[:CELL]`. A pass deletes the bulk; a
   failure's state moves to `/bkoscratch`.
@@ -76,7 +75,13 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   A controller machine needs no access to Bigfoot. Exception (user, 2026-12-08):
   Bigfoot itself may be the second controller (`linux-og`). As a controller it
   only drives the farm over ssh; the rules above still hold for it.
-- Choubox also holds the user's own projects; never touch anything of theirs.
+  Exception (user, 2026-12-13): the ZFS dataset `DantePool/backotter-backshots`
+  (`/media/DantePool/backotter-backshots`, owner m) is BackShot1's network
+  backup store (its REST server), for every testbed.
+  Use only that dataset; never touch DantePool's other datasets.
+- Choubox is no longer a farm host (user, 2026-12-13): it is the BackShot1
+  testbed `g3`, renamed that day, a disabled row under its old name in
+  testvm/hosts.json. The user approved wiping it, its data saved on Bigfoot.
 - Never attach images with raw `qemu-nbd`: take `/run/lock/backotter-nbd.lock`
   or use `vm-mount`. One compare.py at a time. Wrap ssh to a slirp guest in
   `timeout`. Wait on exit files, not `pgrep -f`.
@@ -95,7 +100,7 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   restore output; light models for start, classify and lines-review agents.
 - Pass `--harness-stop 4` on loop runs and resumes; a freeze uses the policy
   value (no flag). Name every host with `--hosts` when a non-default host
-  (clementi) should take part.
+  should take part.
 - Use `testvm/holt-warm test TAG` for holt cargo tests (one tag per concurrent
   user). Run the test suite once (the fixer, not the reviewer). Keep
   `t2 self-test` green.
@@ -149,7 +154,14 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   (clean) and pushed first, so the images name a commit that is on origin;
   sync-hosts from that head while holding the claim. The ledger rows
   img-round and img-publish read (C4) are Bigfoot's; Mac rows move only with
-  `merge-controller-state` and the user's OK.
+  `merge-controller-state` and the user's OK. Every t2 run of a round
+  (HoltTest2, SticTest2, ImgTest2All and their prerequisites) runs from the
+  clean worktree `~/backotter-work/loop-wt`, checked out (detached) at the
+  branch head, never from the shared checkout: a PASS from a copy with
+  another session's uncommitted files doesn't count for ImgTest2 or C4
+  (the committed rule). Copy the bin round to every host t2 will use
+  (`build-round.sh --dist-only`, for a host that built none of it) before
+  SticTest2.
 - Procedure: docs/ottergrind1.md. Setup of a new controller:
   docs/ottergrind1-setup.md.
 
@@ -175,3 +187,10 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   CarpetBeater, BackShot*) mean their defined runs. Do not widen SweepTest2.
   Exception (user, 2026-12-08): after OtterGrind2's first run, its `rescue`
   and `og2:replay` gate layers join GateTest2 and SweepTest2.
+- BackShot1's testbeds are a100 (once "thinkpad"), x13 and g3 (once
+  "choubox"). A run is asked for as "Run BackShot1 on x13" (user, 2026-12-13);
+  with no testbed named, ask which, never assume one. Naming it is the user's
+  OK to erase that machine's internal disk, for that one run. Stop and ask at
+  anything unexpected: data that doesn't look like a test install, or another
+  session using the machine. A request that names an OS or layout:
+  testvm/realworld/backshot1/README.md, "Asking for a run".

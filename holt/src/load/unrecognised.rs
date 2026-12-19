@@ -87,6 +87,8 @@ fn own_tree(v: &Value) -> bool {
         || super::snapcore::of(v).is_some()
         || super::tinyhat::of(v).is_some()
         || super::puppy::of(v).is_some()
+        || super::zimaos::of(v).is_some()
+        || super::easyos::of(v).is_some()
 }
 
 /// Whether a mount of type T needs a filesystem on its device: not swap,
@@ -312,6 +314,11 @@ pub(crate) fn unused(v: &Value) -> Vec<Unused> {
     ] {
         used.extend(arr(v, &["storage", list]).iter().filter_map(|e| s(e, key)));
     }
+    used.extend(
+        arr(v, &["storage", "dmcrypt", "entries"])
+            .iter()
+            .filter_map(|e| s(e, "resolves_to")),
+    );
     for d in arr(v, &["storage", "dm_devices"]) {
         used.extend(arr(d, &["slaves"]).iter().filter_map(Value::as_str));
     }
@@ -895,6 +902,7 @@ mod tests {
             r#"{"snapcore": {}}"#,
             r#"{"tinyhat": {}}"#,
             r#"{"puppy": {}}"#,
+            r#"{"zimaos": {}}"#,
             r#"{"sysupdate": {"kdelinux": {}}}"#,
         ] {
             assert_eq!(named(&j(&format!(r#"{{{mounted}, "boot": {boot}}}"#))), []);

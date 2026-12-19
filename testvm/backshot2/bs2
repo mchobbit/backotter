@@ -9,9 +9,11 @@ names another, so two sessions' runs never share a copy).
                                     sources' cases that touch an ESP or the NVRAM (30 in all),
                                     then the corpus
   bs2 BackShot2 [SOURCE...] [N] [plan]   the same over the named sources (Alpine's four, Guix's
-                                    two, and every built source of bs2lib/sources.py: the one-disk
-                                    Linux corpus guests without ZFS or md; a skipped one is refused,
-                                    naming the piece that builds it); --sweep N: N tier 0 cases a
+                                    two, and every built source of bs2lib/sources.py: the Linux
+                                    corpus guests, ZFS, md and more than one disk too (A3); and the
+                                    tier-0-only ones, the BSDs, illumos, Haiku and Redox, which draw
+                                    their tier 0 sweep only; a skipped one is refused, naming the
+                                    piece that builds it); --sweep N: N tier 0 cases a
                                     source (default 5 x N), --tier2 N: N tier 2 cases a UEFI source
                                     (default 5, Alpine's 30 in all)
   bs2 BackShot2 corpus [plan]       the corpus alone, at tier 0 (tier 1 with --tier 1)
@@ -19,7 +21,8 @@ names another, so two sessions' runs never share a copy).
                                     holds, fresh (no ledger row excuses a case: the draws never read
                                     it), as bs2all-YYYYMMDD-HHMMSS: 1,000 tier 0, 20 tier 1 and 5 tier 2
                                     (UEFI) a source, Alpine's four as BackShot2Alpine (200 tier 1
-                                    each, its 30 tier 2); every unbuilt source and tier 3 SKIPPED,
+                                    each, its 30 tier 2), a tier-0-only source its 1,000 tier 0 and
+                                    its tiers 1 and 2 SKIPPED; every unbuilt source and tier 3 SKIPPED,
                                     naming the piece that builds it (bs2lib/allrun.py), and a built
                                     source no host holds SKIPPED "not on any host in this run"; a
                                     manifest (RUN/bs2all.json) on each host; then prints the rest:
@@ -128,7 +131,13 @@ from bs2lib import allrun as AR, allwait as AW, case as C, reach as REACH, room 
 ALPINE_SOURCES = SRC.ALPINE_SOURCES
 GUIX_SOURCES = SRC.GUIX_SOURCES
 OTHER_SOURCES = SRC.others()
-SOURCES = ALPINE_SOURCES + GUIX_SOURCES + OTHER_SOURCES
+# The tier-0-only sources (sources.py "tier0": the BSDs, illumos, Haiku, Redox; their family
+# has no tier 1 driver in BackShot2 yet): their lead runs their tier 0 sweep from their corpus
+# dump (bs2-host source writes it, no boot), and they draw no tier 1 or 2 case (n_of(),
+# tier2_of()); BackShot2All lists their tiers 1 and 2 as SKIPPED (allrun.skipped()).  Every
+# host holds them (held(): the dump is in the tree bs2 syncs).
+TIER0_SOURCES = tuple(SRC.tier0_only())
+SOURCES = ALPINE_SOURCES + GUIX_SOURCES + OTHER_SOURCES + TIER0_SOURCES
 # The UEFI sources (their corpus dumps' firmware), whose cases that touch an ESP or the
 # NVRAM go to tier 2 too.
 UEFI = {s for s in SOURCES if SRC.uefi(s)}
@@ -157,7 +166,7 @@ RUN_HOSTS = {h: HOSTS_TABLE.ssh(h) for h in HOSTS_TABLE.names(arch="amd64")}
 # preference (leads(), assign()): any host of the run that holds a source may lead it, and
 # each leads its share (img-speed F18, 2026-11-27).  Before F18 only the big ones led, since
 # BackShot2's sources are not published to the store and a small host's cache held at most
-# alpine324; copland, cage and czerny now hold all 54, choubox 36 (bs2 plan says who has what).
+# alpine324; copland, cage and czerny now hold all 54 (bs2 plan says who has what).
 HOME_HOSTS = [h for h in HOSTS_TABLE.names(default=True, arch="amd64") if HOSTS_TABLE.class_rank(h) == 0] or \
     list(HOSTS_TABLE.names(default=True, arch="amd64"))
 if not HOME_HOSTS:
@@ -171,7 +180,8 @@ def deal(sources, hosts):
     return {s: hosts[min(i // share, len(hosts) - 1)] for i, s in enumerate(sources)}
 
 
-HOME = dict(deal(ALPINE_SOURCES, HOME_HOSTS), **deal(GUIX_SOURCES, HOME_HOSTS), **deal(OTHER_SOURCES, HOME_HOSTS))
+HOME = dict(deal(ALPINE_SOURCES, HOME_HOSTS), **deal(GUIX_SOURCES, HOME_HOSTS), **deal(OTHER_SOURCES, HOME_HOSTS),
+            **deal(TIER0_SOURCES, HOME_HOSTS))
 CHOSEN = False   # --hosts given (its hosts are RUN_HOSTS; the leftovers set takes the first of them that holds it)
 ALPINE = list(ALPINE_SOURCES)
 ROOT = "/bkoscratch/backshot2"
@@ -245,7 +255,7 @@ def slots(h):
 
 def sweeps_at_once(h):
     """How many of H's tier 0 sweeps run at once (launch(), sweep_lanes()): BS2_SWEEPS (a
-    whole number, 1 or more), else its queue slots (slots(): big 5, small 2, Choubox 1), at
+    whole number, 1 or more), else its queue slots (slots(): big 5, small 2), at
     most SWEEPS_AT_ONCE.  A sweep is light (light()): one CPU, a memory peak of at most
     0.24 GB (the wear log's mpeak over every tier 0 sweep on chopin, cinqcent, cage and
     czerny to 2026-11-30), a few sparse files in the RAM disk, its own scratch and chroot
@@ -297,9 +307,13 @@ def held(sources, hosts=None):
         here, ceil = x
         CEILINGS[h] = ceil
         ok = disk_ok(h)
-        out[h], dropped = roomy(here, ceil, ok)
+        out[h], dropped = roomy(set(here) - set(TIER0_SOURCES), ceil, ok)
         for s in out[h]:
             SCRATCH[(h, s)] = RM.scratch(s, ceil, ok)
+        for s in sources:   # (a tier-0-only source: its corpus dump, in the tree; tier 0 works in RAM)
+            if s in TIER0_SOURCES:
+                out[h].add(s)
+                SCRATCH[(h, s)] = RM.RAM
         SHARED_ONLY[h] = {s for s in dropped if shared_placement() and RM.scratch(s, ceil, ok, shared=True)}
         for s in sorted(SHARED_ONLY[h]):
             SCRATCH[(h, s)] = RM.RAM
@@ -407,7 +421,7 @@ def tier2_of(source, sources):
     """Tier 2 cases SOURCE draws in a run of SOURCES: none for a BIOS one (UEFI); --tier2's;
     else for Alpine's, TIER2 shared by the run's Alpine UEFI sources (BackShot2Alpine's 10
     each), and TIER2_EACH for every other."""
-    if source not in UEFI:
+    if source not in UEFI or source in TIER0_SOURCES:
         return 0
     if COUNTS.get("tier2") is not None:
         return COUNTS["tier2"]
@@ -418,13 +432,21 @@ def tier2_of(source, sources):
 
 def n_of(n, source):
     """Tier 1 cases SOURCE draws: N, or N[SOURCE] when N is {source: count} (BackShot2All's,
-    bs2lib/allrun.py counts(): 200 an Alpine source, 20 the rest)."""
+    bs2lib/allrun.py counts(): 200 an Alpine source, 20 the rest); none for a tier-0-only one
+    (TIER0_SOURCES)."""
+    if source in TIER0_SOURCES:
+        return 0
     return n.get(source, 0) if isinstance(n, dict) else n
 
 
 def sweep_n(n, source=None):
-    """Tier 0 cases a source's sweep draws: --sweep's, else its tier 1 count (n_of()) * SWEEP."""
-    return COUNTS["sweep"] if COUNTS.get("sweep") is not None else n_of(n, source) * SWEEP
+    """Tier 0 cases a source's sweep draws: --sweep's, else its tier 1 count (n_of()) * SWEEP
+    (a tier-0-only source's: N * SWEEP, the tier 1 count it would have drawn)."""
+    if COUNTS.get("sweep") is not None:
+        return COUNTS["sweep"]
+    if source in TIER0_SOURCES:
+        return (n.get(source, 0) if isinstance(n, dict) else n) * SWEEP
+    return n_of(n, source) * SWEEP
 
 
 def jobs_of(sources, n):
@@ -612,9 +634,14 @@ REUSE_VARS = ("BS2_REUSE_SOURCE", "BS2_REUSE_BACKUP", "BS2_REPO_BIND", "BS2_RESC
 # default is /bkoscratch/backshot2/bin/bko-holt), so a fix can be run before it is in bin/;
 # and BS2_WORD, the word of the run (main() sets it), which each case's ledger rows name
 # (bs2lib/ledger.py word_of(): through light()'s draws and sweeps, the queue's cmp-run.sh and
-# sudo -E, to bs2-host tier1 and tier0's write_rows); and BS2_LEDGER, =1 to write the rows of
-# cases no word runs (replay, soak: ledger.py recording()).
-PASS_VARS = REUSE_VARS + ("BS2_HOLT", "BS2_WORD", "BS2_LEDGER")
+# sudo -E, to bs2-host tier1 and tier0's write_rows); BS2_LEDGER, =1 to write the rows of
+# cases no word runs (replay, soak: ledger.py recording()); and BS2_PLANNER, the bs2_plan
+# tier 0 plans with (a path on the hosts; bs2-host's default /bkoscratch/backshot2/bin/
+# bs2_plan), as BS2_HOLT: bs2a-20261216-0516 set it here, the hosts never saw it, and bin/'s
+# planner of 2026-12-01 refused deepin25's every tier 0 case.  SSD_FLOOR_GIB too (ssd_floor():
+# the plan's floor), so the cmp-run.sh that admits a case's --reserve-ssd (bs2-host queue's,
+# lane's, shrink's: their environment) keeps the same floor; for one run live with the user only.
+PASS_VARS = REUSE_VARS + ("BS2_HOLT", "BS2_PLANNER", "BS2_WORD", "BS2_LEDGER", "SSD_FLOOR_GIB")
 
 
 def reuse_env():
@@ -671,14 +698,18 @@ def slowest(parts, start):
     return max((wall(js, slots(h), (start or {}).get(h, 0), h) for h, js in parts.items()), default=0)
 
 
-def scratch_words(s, hosts):
-    """SOURCE's place on HOSTS in a plan's words: RAM, SSD, or RAM but SSD on some."""
+def scratch_words(s, hosts, counts=None):
+    """SOURCE's place on HOSTS in a plan's words: RAM, SSD, or RAM but SSD on some; with
+    COUNTS (counts_of()), the hosts where only its largest cases work on the SSD
+    (lane_gib(): their inode tables on LUKS take them over the RAM disk) too."""
     ssd = [h for h in hosts if scratch_on(h, s) == RM.SSD]
+    big = [h for h in hosts if h not in ssd and counts is not None and lane_gib(h, s, counts)]
+    more = f", its largest SSD on {', '.join(big)}" if big else ""
     if not ssd:
-        return "RAM"
+        return "RAM" + more
     if len(ssd) == len(hosts):
         return "SSD"
-    return f"RAM, SSD on {', '.join(ssd)}"
+    return f"RAM, SSD on {', '.join(ssd)}{more}"
 
 
 def plan_words(sources, n, have=None):
@@ -686,6 +717,7 @@ def plan_words(sources, n, have=None):
     its slowest host's seconds."""
     can, lead, parts, start = placement(sources, n, have)
     wide = PER_CASE.get("wide") or {}
+    counts = counts_of(parts)
     w = max([16] + [len(s) + 1 for s in sources])
 
     def sec(s, t):
@@ -702,7 +734,7 @@ def plan_words(sources, n, have=None):
         more = (f"; shared-backup cases also on {', '.join(sh)} ({there} there: {k} of its {n_of(n, s)} tier 1 cases are "
                 f"shared-backup slots, room.py shared_slots())") if sh else ""
         print(f"{s:{w}} {lead[s]:9} {sweep_n(n, s):6} {n_of(n, s):6} {t2:6}  {sec(s, 1):13} {sec(s, 2) if t2 else '-':13} "
-              f"{scratch_words(s, own):8} {', '.join(own)}{more}")
+              f"{scratch_words(s, own, counts):8} {', '.join(own)}{more}")
     longest = 0
     for h, js in parts.items():
         if not js:
@@ -772,10 +804,50 @@ def rooms_of(sources_of):
     return out
 
 
-def ssd_peak(h, js):
-    """The bytes H's SSD lane holds at once: its largest SSD case's (room.py need()'s D:
-    one at a time, bs2-host ssd_token()), 0 with none there."""
-    return max((RM.need(s)[0] * SP.GiB for s in {x[0] for x in js} if scratch_on(h, s) == RM.SSD), default=0)
+def counts_of(parts):
+    """{(source, tier): the run's cases of that source and tier} over every host of PARTS."""
+    out = {}
+    for js in parts.values():
+        for j in js:
+            out[(j[0], j[1])] = out.get((j[0], j[1]), 0) + 1
+    return out
+
+
+def most_of(s, counts):
+    """room.py most() of S over the seeds its lead may try for this run's cases (COUNTS,
+    counts_of(): N cases a tier, N * 40 seeds, room.py draws()): the most disk a case of S
+    reserves, with its inode tables on LUKS (bs2-host case_disk(), unclamped)."""
+    return RM.most(s, RM.draws(counts.get((s, 1), 0)), RM.draws(counts.get((s, 2), 0)))
+
+
+def lane_gib(h, s, counts):
+    """The disk (GiB) a case of S on H's SSD lane may reserve (cmp-run.sh --reserve-ssd D),
+    or 0 when none of S's cases works on H's SSD: most_of() when S works there (scratch_on()
+    "ssd", room.py scratch()), and when it works in H's RAM disk but its largest case is over
+    the disk ceiling (CEILINGS, held()'s) of a host that takes SSD cases (disk_ok()): bs2-host
+    over_ram() sends that case to the SSD (bs2a-20261216-0535: deepin25's D 26 fits chopin's
+    29, a case with 5-6 GiB of inode tables on LUKS asked --reserve-ssd 32 6 there, and with
+    62 GiB free under cmp-run.sh's 80 GiB floor it waited 2h20m, the plan having said RAM)."""
+    if scratch_on(h, s) == RM.SSD:
+        return most_of(s, counts)
+    ceil = CEILINGS.get(h)
+    if not ceil or shared_only(h, s) or not disk_ok(h):
+        return 0
+    d = most_of(s, counts)
+    return d if d > ceil[0] + RM.EPS else 0
+
+
+def ssd_peak(h, js, counts=None):
+    """(the bytes H's SSD lane holds at once: its largest SSD case's, lane_gib(); one at a
+    time, bs2-host ssd_token(); 0 with none there, and the source it is of, or None), of
+    JS, H's jobs; COUNTS: the run's (counts_of()), default JS' own."""
+    counts = counts_of({h: js}) if counts is None else counts
+    best = (0, None)
+    for s in sorted({x[0] for x in js}):
+        b = lane_gib(h, s, counts) * SP.GiB
+        if b > best[0]:
+            best = (b, s)
+    return best
 
 
 def space_of(sources, can, lead, parts, rooms, margin=None):
@@ -783,24 +855,43 @@ def space_of(sources, can, lead, parts, rooms, margin=None):
     PARTS: each prepares every source of SOURCES it holds (CAN), copies the tools of the
     ones it leads whose tier 0 has dry runs (tools_of()) and drops the rest, then runs its
     cases (its SSD lane, records): bs2lib/space.py need(), from ROOMS (rooms_of()).  A host
-    with SSD cases keeps at least its ssd_floor_gib (hosts.json, 80) free at the peak instead
+    with SSD cases keeps at least its ssd_floor() (SSD_FLOOR_GIB, else hosts.json, 80) free at the peak instead
     of MARGIN: cmp-run.sh starts a --reserve-ssd only within the free space less that floor,
-    so under it the lane would wait for ever (img-speed F3: a small host's SSD cases)."""
+    so under it the lane would wait for ever (img-speed F3: a small host's SSD cases).  The
+    lane is its largest case's as bs2-host reserve asks it (lane_gib(): the inode tables on
+    LUKS counted, and a case of a RAM-disk source that they take over the host's RAM disk)."""
     margin = SP.MARGIN_GIB if margin is None else margin
+    counts = counts_of(parts)
     out = {}
     for h in parts:
         mine = [s for s in sources if h in can.get(s, ())]
         led = [s for s in mine if lead.get(s) == h]
         r = rooms.get(h)
-        lane = ssd_peak(h, parts[h])
+        lane, by = ssd_peak(h, parts[h], counts)
         n = SP.need(mine, tools_of(led), (r or {}).get("sources") or {}, lane, len(parts[h]))
+        if by and scratch_on(h, by) != RM.SSD:
+            n.ssd_why = (f"{by}'s largest case, its inode tables on LUKS, over its RAM disk's "
+                         f"{CEILINGS[h][0]:g} GiB: on its SSD, bs2-host over_ram()")
+        elif by:
+            n.ssd_why = f"{by}'s largest case"
         free = r.get("free") if r else None
-        out[h] = (n, free, SP.check(n, free, max(margin, ssd_floor(h)) if lane else margin))
+        why = SP.check(n, free, max(margin, ssd_floor(h)) if lane else margin)
+        if why and lane and free is not None:
+            why += (f" (its SSD lane {lane / SP.GiB:.0f} GiB, {n.ssd_why}; cmp-run.sh admits an SSD case only "
+                    f"within the free space less its ssd_floor_gib (SSD_FLOOR_GIB, else hosts.json), {ssd_floor(h):g}: "
+                    f"it would wait for ever)")
+        out[h] = (n, free, why)
     return out
 
 
 def ssd_floor(h):
-    """H's ssd_floor_gib (hosts.json; hosts.py LIMITS' 80 for a host the table doesn't know)."""
+    """H's ssd_floor_gib: SSD_FLOOR_GIB from the environment when set to a non-negative number
+    (as cmp-run.sh's ssd_room() reads it; PASS_VARS takes it to the hosts' cmp-run.sh), for
+    one run live with the user only; else hosts.json's (hosts.py LIMITS' 80 for a host the
+    table doesn't know)."""
+    e = os.environ.get("SSD_FLOOR_GIB", "")
+    if re.fullmatch(r"[0-9]+([.][0-9]+)?", e):   # (cmp-run.sh's own test of it)
+        return float(e)
     try:
         return float(HOSTS_TABLE.limit(h, "ssd_floor_gib"))
     except Exception:   # (a host the table doesn't know: the default)
@@ -828,8 +919,9 @@ def space_words(space, sources):
             why_w = "OK" if not why else "REFUSED: " + why
         top = "; ".join(n.lines[:4]) + (f"; +{len(n.lines) - 4} more" if len(n.lines) > 4 else "")
         est = f"; est. for {len(n.est)} not in space-sizes.tsv" if n.est else ""
+        lw = f" ({n.ssd_why})" if n.ssd and n.ssd_why else ""
         lines.append(f"  {h}: peak +{n.peak / SP.GiB:.0f} GiB (once prepared {n.end / SP.GiB:+.0f}, SSD lane "
-                     f"{n.ssd / SP.GiB:.0f}, records {n.records / SP.GiB:.1f}), {f}: {why_w}"
+                     f"{n.ssd / SP.GiB:.0f}{lw}, records {n.records / SP.GiB:.1f}), {f}: {why_w}"
                      f"{' (' + top + est + ')' if top else ''}")
     return lines
 
@@ -981,6 +1073,8 @@ def draw_cmd(lead_host, ss, sources, n, run, classify=()):
     rd = f"{ROOT}/runs/{run}"
     c = []
     for s in ss:
+        if s in TIER0_SOURCES:
+            continue   # (its tier 0 sweep only: no tier 1 or 2 case to draw)
         c.append(light(lead_host, f"{HOST_BS2} enqueue {s} {n_of(n, s)} --tier 1 --run {run} --to {rd}/pick-{s}-t1.txt",
                        f"bs2:{run}:pick"))
         if tier2_of(s, sources):
@@ -1441,7 +1535,7 @@ def all_counts(run):
     """{source: tier 1 cases} of an All run of RUN (allrun.counts(): 200 an Alpine source,
     20 the rest); its tier 0 is COUNTS["sweep"] (main(): 1,000 unless --sweep) and tier 2
     tier2_of()'s."""
-    return {s: c[1] for s, c in AR.counts(run, tier2_of, ALPINE_SOURCES).items()}
+    return {s: c[1] for s, c in AR.counts(run, tier2_of, ALPINE_SOURCES, TIER0_SOURCES).items()}
 
 
 def all_later(have):
@@ -1783,7 +1877,7 @@ def main():
         sync([h])
         run = time.strftime("lo-%Y%m%d-%H%M")
         if plan:
-            ssh(h, f"cd ~/backotter-work && {HOST_BS2} leftovers {name} --plan --run {run}-plan")
+            ssh(h, f"cd ~/backotter-work && {reuse_env()}{HOST_BS2} leftovers {name} --plan --run {run}-plan")
             return
         leftovers_start(h, name, run)
     elif w in ("replay", "shrink", "soak"):
@@ -1807,7 +1901,7 @@ def main():
             if tier == 0:
                 ssh(h, root(f"{HOST_BS2} shrink {rp} --tier 0"))
             else:
-                ssh(h, f"cd ~/backotter-work && {HOST_BS2} shrink {rp} --tier {tier}")
+                ssh(h, f"cd ~/backotter-work && {reuse_env()}{HOST_BS2} shrink {rp} --tier {tier}")
         else:
             n = int(a[2])
             ok = 0

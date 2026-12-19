@@ -88,13 +88,17 @@ def sums_img(path):
 # size its floor counts when a platform with 2-stick modes has no test image yet.
 LANES_WIDTH = 2
 GUESS_IMG_BYTES = 1600000000
+# img-lanes.sh's modetmp: uefi-restore-ram-otherdisk's guest in TMPDIR (its backup and the
+# restored disks, about 5 GiB with ubuntu26-uefi, stick/boot-test.py), held at 5.5 GiB.
+OTHERDISK_TMP_GIB = 5.5
 
 
 def reserve_gib(d, plat, modes=()):
     """img-lanes.sh's RAM-disk figure for PLAT: 1.1 x the last peak + 0.25 GiB, else 6 (linux 1),
     and at least the test image + 0.5 GiB (the boot tests' copy in the RAM disk, img-speed.md §9),
     plus a copy more for each of MODES (img-one.sh's for PLAT) that is a 2-stick mode, as many
-    as run at once (LANES_WIDTH)."""
+    as run at once (LANES_WIDTH), plus OTHERDISK_TMP_GIB when MODES has
+    uefi-restore-ram-otherdisk."""
     k = first_line(os.path.join(d, "peak-kib"))
     if k and k.isdigit() and int(k) > 0:
         g = round(int(k) * 1.1 / 1048576 + 0.25, 1)
@@ -106,10 +110,11 @@ def reserve_gib(d, plat, modes=()):
     except OSError:
         b = 0
     n = min(LANES_WIDTH, sum(1 for m in modes or () if "-2stick" in m))
+    x = OTHERDISK_TMP_GIB if "uefi-restore-ram-otherdisk" in (modes or ()) else 0
     if n and not b:
         b = GUESS_IMG_BYTES
-    if b:
-        g = max(g, math.ceil(((1 + n) * b / 1073741824 + 0.5) * 10 - 1e-9) / 10)
+    if b or x:
+        g = max(g, math.ceil(((1 + n) * b / 1073741824 + 0.5 + x) * 10 - 1e-9) / 10)
     return g
 
 

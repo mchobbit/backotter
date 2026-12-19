@@ -240,8 +240,115 @@ pub fn small_env(extra: &[(String, String)]) -> Vec<(String, String)> {
     v
 }
 
+/// A job's own `XDG_STATE_HOME`, for rustic-bko's ssh masters (bko-holt's
+/// holt/src/sftp.rs, `Masters`, says why): opendal's sftp service starts
+/// `ssh -M -f -N -o ControlPersist=yes`, its control socket in
+/// `$XDG_STATE_HOME/.ssh-connection*/master`, a daemon out of the job's
+/// process group that only the session's drop ends.  A job killed (its
+/// time out, a quit) or one that exits without it would leave a root ssh
+/// logged in to the backup server, the key file wiped or not.  So each job
+/// gets a new directory 0700 in the session's (bko-holt, given it, makes
+/// its own runs' there too), and when the job ends, however, each master's
+/// socket in it gets `ssh -O exit` and the directory goes.
+struct SshState(Option<PathBuf>);
+
+/// The variable opendal's ssh (crate `openssh`) reads for its control
+/// directory.
+pub const SSH_STATE_VAR: &str = "XDG_STATE_HOME";
+
+impl SshState {
+    /// `xN` in SCRATCH, made new; none when it can't be made (the job runs
+    /// as before).  Short: a socket's path must fit in 108 bytes.
+    fn new(scratch: &Path, n: u32) -> SshState {
+        let d = scratch.join(format!("x{n}"));
+        match fs::DirBuilder::new().mode(0o700).create(&d) {
+            Ok(()) => SshState(Some(d)),
+            Err(_) => SshState(None),
+        }
+    }
+
+    fn set(&self, cmd: &mut Command) {
+        if let Some(d) = &self.0 {
+            cmd.env(SSH_STATE_VAR, d);
+        }
+    }
+
+    /// Its masters ended and the directory removed (once).
+    fn end(&mut self) {
+        if let Some(d) = self.0.take() {
+            if let Some(ssh) = which("ssh") {
+                end_ssh_masters(&d, &ssh);
+            }
+            let _ = fs::remove_dir_all(&d);
+        }
+    }
+}
+
+impl Drop for SshState {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+/// Each `master` socket in a `.ssh-connection*` directory in DIR, at most
+/// three levels down (a bko-holt run's own directory is one), links never
+/// followed.
+pub fn ssh_master_sockets(dir: &Path) -> Vec<PathBuf> {
+    use std::os::unix::fs::FileTypeExt as _;
+    fn walk(d: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = fs::read_dir(d) else { return };
+        for e in rd.flatten() {
+            if !e.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let p = e.path();
+            if e.file_name().to_string_lossy().starts_with(".ssh-connection") {
+                let m = p.join("master");
+                if fs::symlink_metadata(&m).is_ok_and(|x| x.file_type().is_socket()) {
+                    out.push(m);
+                }
+            } else if depth > 1 {
+                walk(&p, depth - 1, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, 3, &mut out);
+    out.sort();
+    out
+}
+
+/// `SSH -S SOCKET -O exit` for each master's socket in DIR, 5 s each.
+pub fn end_ssh_masters(dir: &Path, ssh: &Path) {
+    for s in ssh_master_sockets(dir) {
+        let Ok(mut child) = Command::new(ssh)
+            .arg("-S")
+            .arg(&s)
+            .args(["-O", "exit", "bko-master"])
+            .env_clear()
+            .envs(small_env(&[]))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        let t0 = Instant::now();
+        while matches!(child.try_wait(), Ok(None)) {
+            if t0.elapsed() >= Duration::from_secs(5) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 struct RealJob {
     child: Option<Child>,
+    ssh: SshState,
     out: PathBuf,
     err: PathBuf,
     max: usize,
@@ -294,6 +401,7 @@ impl Job for RealJob {
         match c.try_wait() {
             Ok(Some(st)) => {
                 self.child = None;
+                self.ssh.end();
                 let o = self.finish(st.code());
                 self.done = Some(o.clone());
                 Some(o)
@@ -319,6 +427,7 @@ impl Job for RealJob {
             crate::term::ffi::kill_group(c.id(), crate::term::ffi::SIGKILL);
             let _ = c.kill();
             let st = c.wait().ok();
+            self.ssh.end();
             let code = st.and_then(|s| if s.signal().is_some() { None } else { s.code() });
             let o = self.finish(code);
             self.done = Some(o);
@@ -421,6 +530,9 @@ struct ChildLoad {
     pid: u32,
     status: Option<Option<i32>>,
     detached: bool,
+    /// A dry run's ssh state (`SshState`), ended when it is reaped; a
+    /// detached load's none (it outlives us: bko-holt ends its own).
+    ssh: SshState,
 }
 
 impl Running for ChildLoad {
@@ -434,11 +546,13 @@ impl Running for ChildLoad {
                     Ok(Some(st)) => {
                         self.status = Some(st.code());
                         self.child = None;
+                        self.ssh.end();
                     }
                     Ok(None) => {}
                     Err(_) => {
                         self.status = Some(None);
                         self.child = None;
+                        self.ssh.end();
                     }
                 }
             }
@@ -465,6 +579,7 @@ impl Running for ChildLoad {
             crate::term::ffi::kill_group(self.pid, crate::term::ffi::SIGKILL);
             let _ = c.kill();
             self.status = Some(c.wait().ok().and_then(|s| s.code()));
+            self.ssh.end();
         }
     }
 }
@@ -568,6 +683,7 @@ impl Sys for RealSys {
             Ok(x) => x,
             Err(e) => return Box::new(Done(Output::failed_to_start(format!("its output files: {e}")))),
         };
+        let ssh = SshState::new(&self.scratch, self.n);
         let mut cmd = Command::new(&c.prog);
         cmd.args(&c.args)
             .env_clear()
@@ -576,6 +692,7 @@ impl Sys for RealSys {
             .stdout(o)
             .stderr(e)
             .process_group(0);
+        ssh.set(&mut cmd);
         let mut child = match cmd.spawn() {
             Ok(ch) => ch,
             Err(e) => {
@@ -591,6 +708,7 @@ impl Sys for RealSys {
         drop(c.stdin);
         Box::new(RealJob {
             child: Some(child),
+            ssh,
             out,
             err,
             max: c.stdout_max,
@@ -632,13 +750,21 @@ impl Sys for RealSys {
             }
             return Ok(Box::new(OtherLoad { ev, unit: Some(unit), status: None, asked: None }));
         }
+        let detached = how == How::Detached;
+        let ssh = if detached {
+            SshState(None)
+        } else {
+            self.n += 1;
+            SshState::new(&self.scratch, self.n)
+        };
         let mut cmd = Command::new(&c.prog);
         cmd.args(&c.args).env_clear().envs(small_env(&c.env)).stdin(Stdio::null()).stdout(out).stderr(err);
+        ssh.set(&mut cmd);
         // No terminal, and no one signals it but by its pid.
         crate::term::ffi::new_session(&mut cmd);
         let child = cmd.spawn().map_err(|e| e.to_string())?;
         let pid = child.id();
-        Ok(Box::new(ChildLoad { ev, child: Some(child), pid, status: None, detached: how == How::Detached }))
+        Ok(Box::new(ChildLoad { ev, child: Some(child), pid, status: None, detached, ssh }))
     }
 
     fn attach(&mut self, events: &Path, stderr: &Path) -> Result<Box<dyn Running>, String> {
@@ -1178,6 +1304,73 @@ mod tests {
         assert!(sys.start_load(Cmd::new(Path::new("/bin/true"), Vec::new()), How::Child, &ev, &er).is_err(), "never a file that was there");
         drop(j);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Each job and a dry run's load get an ssh state directory of their
+    /// own in the session's, gone once they end; each master's socket in
+    /// one, a nested bko-holt run's too, gets `ssh -S SOCKET -O exit`.
+    #[test]
+    fn a_jobs_ssh_masters_are_ended() {
+        let base = scratch("ssh");
+        let mut sys = RealSys::new(base.clone(), base.clone());
+        let script = "test -d \"$XDG_STATE_HOME\" && printf %s \"$XDG_STATE_HOME\"";
+        let mut j = sys.start(Cmd::new(Path::new("/bin/sh"), vec!["-c".into(), script.into()]));
+        let o = loop {
+            if let Some(o) = j.poll() {
+                break o;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let d = PathBuf::from(String::from_utf8_lossy(&o.stdout).to_string());
+        assert!(d.starts_with(&base) && d != base, "{d:?}");
+        assert!(!d.exists(), "{d:?}");
+        // Killed at its time out: gone too.
+        let mut c = Cmd::new(Path::new("/bin/sh"), vec!["-c".into(), "printf %s \"$XDG_STATE_HOME\"; exec sleep 30".into()]);
+        c.timeout_ms = 200;
+        let mut j = sys.start(c);
+        let o = loop {
+            if let Some(o) = j.poll() {
+                break o;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(o.timed_out);
+        let d = PathBuf::from(String::from_utf8_lossy(&o.stdout).to_string());
+        assert!(d.starts_with(&base) && !d.exists(), "{d:?}");
+        // A dry run's load.
+        let c = Cmd::new(Path::new("/bin/sh"), vec!["-c".into(), script.into()]);
+        let (ev, er) = (base.join("events-1"), base.join("stderr-1"));
+        let mut l = sys.start_load(c, How::Child, &ev, &er).unwrap();
+        let mut buf = Vec::new();
+        while l.ended(None).is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        l.read(&mut buf, 1 << 20);
+        let d = PathBuf::from(String::from_utf8_lossy(&buf).to_string());
+        assert!(d.starts_with(&base) && !d.exists(), "{d:?}");
+        drop(l);
+        let _ = fs::remove_dir_all(&base);
+        // The sockets, in a short directory (a socket's path must fit).
+        let d = PathBuf::from(format!("/tmp/bkor-sm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let sock = |p: PathBuf| {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::os::unix::net::UnixListener::bind(&p).unwrap()
+        };
+        let _a = sock(d.join(".ssh-connectionAb12Cd/master"));
+        let _b = sock(d.join("h9.0/.ssh-connectionEf34Gh/master"));
+        fs::create_dir_all(d.join(".ssh-connectionX")).unwrap();
+        fs::write(d.join(".ssh-connectionX/master"), "").unwrap();
+        let found = ssh_master_sockets(&d);
+        assert_eq!(found, [d.join(".ssh-connectionAb12Cd/master"), d.join("h9.0/.ssh-connectionEf34Gh/master")]);
+        let said = d.join("said");
+        let ssh = d.join("ssh");
+        fs::write(&ssh, format!("#!/bin/sh\necho \"$@\" >> {}\n", said.display())).unwrap();
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+        end_ssh_masters(&d, &ssh);
+        let want: Vec<String> = found.iter().map(|s| format!("-S {} -O exit bko-master", s.display())).collect();
+        assert_eq!(fs::read_to_string(&said).unwrap().lines().collect::<Vec<_>>(), want);
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

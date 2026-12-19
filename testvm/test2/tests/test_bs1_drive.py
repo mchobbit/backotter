@@ -39,16 +39,16 @@ for a; do
     echo "mkdir $a" >>"$FAKE_LOG"
 done
 """,
-    "modprobe": "#!/bin/sh\nexit 0\n",
+    "modprobe": '#!/bin/sh\necho "modprobe $*" >>"$FAKE_LOG"\n',
     "mount": '#!/bin/sh\necho "mount $*" >>"$FAKE_LOG"\nexit "${FAKE_MOUNT_RC:-0}"\n',
 }
 
 
-def drive_text():
-    """DRIVE's value, as backshot1 would send it for LABEL."""
+def drive_text(fstype="xfs"):
+    """DRIVE's value, as backshot1 would send it for LABEL, a drive of FSTYPE."""
     m = re.search(r"^DRIVE=.*$", (BS1 / "backshot1").read_text(), re.M)
     assert m, "no DRIVE= in backshot1"
-    out = subprocess.run([BASH, "-c", f'BACKUP_LABEL={LABEL}\n{m.group(0)}\nprintf %s "$DRIVE"'],
+    out = subprocess.run([BASH, "-c", f'BACKUP_LABEL={LABEL} BACKUP_FSTYPE={fstype}\n{m.group(0)}\nprintf %s "$DRIVE"'],
                          capture_output=True, text=True, timeout=10)
     assert out.returncode == 0, out.stderr
     return out.stdout
@@ -59,14 +59,15 @@ class Drive(unittest.TestCase):
     def setUp(self):
         self.t = Path(tempfile.mkdtemp(prefix="bs1-drive-"))
         self.addCleanup(shutil.rmtree, self.t, True)
-        # Only the fakes, and head: no real mkdir or mount can be reached.
+        # Only the fakes, head and grep: no real mkdir or mount can be reached.
         self.bin = self.t / "bin"
         self.bin.mkdir()
         for name, text in FAKES.items():
             p = self.bin / name
             p.write_text(text)
             os.chmod(p, os.stat(p).st_mode | stat.S_IXUSR)
-        os.symlink(shutil.which("head"), self.bin / "head")
+        for tool in ("head", "grep"):
+            os.symlink(shutil.which(tool), self.bin / tool)
         self.log = self.t / "log"
         self.log.write_text("")
 
@@ -80,15 +81,22 @@ class Drive(unittest.TestCase):
     def test_mounts_at_mnt(self):
         rc, out, err, calls = self.drive()
         self.assertEqual((rc, out, err), (0, "d=/mnt/bs1-backup\n", ""))
-        self.assertEqual(calls[1:], ["mkdir /mnt/bs1-backup", f"mount LABEL={LABEL} /mnt/bs1-backup"])
+        self.assertEqual(calls[1:], ["mkdir /mnt/bs1-backup", "modprobe -q xfs", f"mount -t xfs LABEL={LABEL} /mnt/bs1-backup"])
         self.assertEqual(calls[0], f"findmnt -nro TARGET -S LABEL={LABEL}")
+
+    def test_an_ext4_drive(self):
+        """BACKUP_FSTYPE=ext4, the rescue sticks' partition 4: its module, and
+        mounted as that by name."""
+        rc, out, err, calls = self.drive(drive_text("ext4"))
+        self.assertEqual((rc, out, err), (0, "d=/mnt/bs1-backup\n", ""))
+        self.assertEqual(calls[1:], ["mkdir /mnt/bs1-backup", "modprobe -q ext4", f"mount -t ext4 LABEL={LABEL} /mnt/bs1-backup"])
 
     def test_read_only_mnt_falls_back_to_run(self):
         """Aeon, MicroOS: /mnt can't take a directory, /run can; the first
         mkdir's complaint isn't shown."""
         rc, out, err, calls = self.drive(FAKE_RO="/mnt")
         self.assertEqual((rc, out, err), (0, "d=/run/bs1-backup\n", ""))
-        self.assertEqual(calls[1:], ["mkdir /run/bs1-backup", f"mount LABEL={LABEL} /run/bs1-backup"])
+        self.assertEqual(calls[1:], ["mkdir /run/bs1-backup", "modprobe -q xfs", f"mount -t xfs LABEL={LABEL} /run/bs1-backup"])
 
     def test_neither_can_be_made(self):
         """Stops, saying why, before any mount."""
@@ -106,12 +114,108 @@ class Drive(unittest.TestCase):
             self.assertEqual((rc, out, err), (0, f"d={at}\n", ""))
             self.assertEqual(len(calls), 1, calls)
 
+    KEY = ("/run/systemd/cryptsetup/keydev-luks-7e8ea3a8-a9bd-4082-a483-d59e7cfbb366", "/run/systemd/cryptsetup/keydev-home")
+
+    def test_a_key_mount_is_not_the_drives(self):
+        """systemd-cryptsetup's read-only mount of the drive, left after the
+        boot (g3, CentOS, 2026-12-14): another mount is taken, in any order."""
+        at = "/run/media/user/" + LABEL
+        for mounts in ((self.KEY[0], at), (at, self.KEY[0]), (*self.KEY, at), ("/run/cryptsetup-keydev-home", at)):
+            self.log.write_text("")
+            rc, out, err, calls = self.drive(FAKE_MOUNTED="\n".join(mounts))
+            self.assertEqual((rc, out, err), (0, f"d={at}\n", ""))
+            self.assertEqual(len(calls), 1, calls)
+
+    def test_only_key_mounts(self):
+        """The drive's own mount is made, after one remount read-write: the
+        kernel refuses a read-write mount of a file system mounted read-only."""
+        for mounts in (self.KEY[:1], self.KEY):
+            self.log.write_text("")
+            rc, out, err, calls = self.drive(FAKE_MOUNTED="\n".join(mounts))
+            self.assertEqual((rc, out, err), (0, "d=/mnt/bs1-backup\n", ""))
+            self.assertEqual(calls[1:], ["mkdir /mnt/bs1-backup", f"mount -o remount,rw {self.KEY[0]}", "modprobe -q xfs",
+                                         f"mount -t xfs LABEL={LABEL} /mnt/bs1-backup"])
+
+    def test_key_mounts_gone_meanwhile(self):
+        """A remount that fails (its umount service was quicker) tries the
+        next; the mount is tried all the same, and its status counts."""
+        rc, out, _, calls = self.drive(FAKE_MOUNTED="\n".join(self.KEY), FAKE_MOUNT_RC="32")
+        self.assertEqual((rc, out), (1, ""))
+        self.assertEqual(calls[2:], [f"mount -o remount,rw {k}" for k in self.KEY] + ["modprobe -q xfs", f"mount -t xfs LABEL={LABEL} /mnt/bs1-backup"])
+
+    def test_reboot_other_lets_go_of_every_mount(self):
+        """A key mount listed first must not keep the drive's own mounted: by
+        bs1-release, as restart (test_bs1_release.py has its mounts), and
+        before the reboot."""
+        src = (BS1 / "backshot1").read_text()
+        arm = src[src.index("\nreboot-other)\n"):]
+        arm = arm[:arm.index("\n    ;;\n")]
+        self.assertRegex(arm, r"(?m)^    reboot_host '.*--reboot-other")
+        self.assertNotIn("umount", arm)
+        fn = src[src.index("\nreboot_host() {"):]
+        fn = fn[:fn.index("\n}\n")]
+        self.assertLess(fn.index('<"$here/bs1-release" || die'), fn.index('on_host "$1"'))
+
     def test_mount_fails(self):
         for ro, at in (("", "/mnt/bs1-backup"), ("/mnt", "/run/bs1-backup")):
             self.log.write_text("")
             rc, out, _, calls = self.drive(FAKE_RO=ro, FAKE_MOUNT_RC="32")
             self.assertEqual((rc, out), (1, ""))
-            self.assertEqual(calls[-1], f"mount LABEL={LABEL} {at}")
+            self.assertEqual(calls[-1], f"mount -t xfs LABEL={LABEL} {at}")
+
+    def test_typed(self):
+        """The Linux lane's drive is mounted by type, its conf's: BusyBox's
+        mount (EasyOS) took the A100's hybrid-ISO drive for iso9660
+        (2026-12-12)."""
+        for fs in ("xfs", "ext4"):
+            text = drive_text(fs)
+            self.assertIn(f"modprobe -q {fs} 2>/dev/null; mount -t {fs} LABEL={LABEL} $d", text)
+            self.assertNotRegex(text, r"mount LABEL=")
+
+    def test_never_on_zimaos(self):
+        """ZimaOS's services could read the drive's keys: refused before
+        anything is looked for, mounted already or not; other systems go on."""
+        rel = self.t / "os-release"
+        text = drive_text("ext4")
+        self.assertEqual(text.count("/etc/os-release"), 1)
+        text = text.replace("/etc/os-release", str(rel))
+        for zid in ("ID=zimaos\n", 'NAME="ZimaOS"\nID="zimaos"\nVERSION_ID=1.8.1\n'):
+            rel.write_text(zid)
+            for env in ({}, {"FAKE_MOUNTED": "/media/bs1-g3"}):
+                rc, out, err, calls = self.drive(text, **env)
+                self.assertEqual((rc, out, calls), (1, "", []))
+                self.assertIn("this is ZimaOS, which must not mount the drive", err)
+        for other in ("ID=debian\nID_LIKE=zimaos\n", "NAME=x\n"):
+            rel.write_text(other)
+            self.log.write_text("")
+            rc, out, err, calls = self.drive(text)
+            self.assertEqual((rc, out, err), (0, "d=/mnt/bs1-backup\n", ""))
+            self.assertEqual(calls[-1], f"mount -t ext4 LABEL={LABEL} /mnt/bs1-backup")
+        # The driver mounts the drive by DRIVE alone.
+        src = (BS1 / "backshot1").read_text()
+        self.assertEqual([l[:6] for l in src.splitlines() if "LABEL=$BACKUP_LABEL \\$d" in l], ["DRIVE="])
+
+    def test_staged_check(self):
+        """STAGED, after DRIVE before a staged script: a drive without
+        backshot1/ is named, not sh's 127; stage itself goes without it."""
+        src = (BS1 / "backshot1").read_text()
+        m = re.search(r"^STAGED=.*$", src, re.M)
+        out = subprocess.run([BASH, "-c", f'BACKUP_LABEL={LABEL}\n{m.group(0)}\nprintf %s "$STAGED"'],
+                             capture_output=True, text=True, timeout=10)
+        staged = out.stdout
+        self.assertNotIn("'", staged)
+        (self.t / "drv").mkdir()
+        env = {"PATH": str(self.bin), "FAKE_LOG": str(self.log)}
+        r = subprocess.run(["/bin/sh", "-c", f'd={self.t}/drv; {staged}; echo reached'], capture_output=True, text=True, timeout=10, env=env)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"backshot1: LABEL={LABEL} is mounted at {self.t}/drv, but holds no backshot1/", r.stderr)
+        (self.t / "drv/backshot1").mkdir()
+        r = subprocess.run(["/bin/sh", "-c", f'd={self.t}/drv; {staged}; echo reached'], capture_output=True, text=True, timeout=10, env=env)
+        self.assertEqual((r.returncode, r.stdout), (0, "reached\n"))
+        for step in ('exec sh \\"\\$d/backshot1/bs1-adopt\\"', 'exec $HBASH \\"\\$d/backshot1/bs1-backup\\" --preflight',
+                     'exec $HBASH \\"\\$d/backshot1/bs1-to-stick\\"', 'exec $HBASH \\"\\$d/backshot1/$script\\" $*'):
+            self.assertIn("$DRIVE; $STAGED; " + step, src)
+        self.assertNotIn("$STAGED; mkdir -p \\$d/backshot1", src)
 
     def test_inside_single_quotes(self):
         """run_on_drive sends it to the stick as sudo -n bash -c '...'."""
@@ -194,6 +298,13 @@ class BsdDrive(Drive):
         rc, out, _, _ = self.bsd(f"/bin/sh -c '{text}; echo \"inner=$d\"'")
         self.assertEqual((rc, out), (0, "inner=/mnt/bs1-backup\nd=\n"))
 
+    def test_an_ext4_drive(self):
+        """BACKUP_FSTYPE=ext4, the rescue sticks' partition 4: its module, and
+        mounted as that by name."""
+        rc, out, err, calls = self.drive(drive_text("ext4"))
+        self.assertEqual((rc, out, err), (0, "d=/mnt/bs1-backup\n", ""))
+        self.assertEqual(calls[1:], ["mkdir /mnt/bs1-backup", "modprobe -q ext4", f"mount -t ext4 LABEL={LABEL} /mnt/bs1-backup"])
+
     def test_read_only_mnt_falls_back_to_run(self):
         self.skipTest("FreeBSD has no /run fallback")
 
@@ -209,7 +320,9 @@ LANE_FAKES = {
     "id": "#!/bin/sh\necho 0\n",
     "sysctl": '#!/bin/sh\necho "$FAKE_DISKS"\n',
     "diskinfo": """#!/bin/sh
-d=${2#/dev/}
+for d; do :; done
+d=${d#/dev/}
+for x in $FAKE_NOMEDIA; do [ "$x" = "$d" ] && { echo "diskinfo: /dev/$d: ioctl(DIOCGMEDIASIZE) failed, probably not a disk." >&2; exit 1; }; done
 eval "i=\\${FAKE_IDENT_$d-}"
 printf '\\t512\\t# sectorsize\\n\\t1000\\t# mediasize in bytes (1.0K)\\n\\t%s\\t# Disk descr.\\n\\t%s\\t# Disk ident.\\n' "Fake $d" "$i"
 """,
@@ -298,6 +411,29 @@ class Lane(unittest.TestCase):
                 self.assertEqual(rc, 1, out)
                 self.assertIn(why, err)
                 self.assertIn("unplug it (D3)", err)
+
+    def test_empty_card_reader_slot_is_skipped(self):
+        """The A100's reader: da1 the card, da2 its empty slot (same serial, no
+        medium, diskinfo fails as not a disk).  Skipped, in one line; the
+        dry format still finds one USB disk besides the stick."""
+        env = {"FAKE_DISKS": "nda0 da0 da1 da2", "FAKE_UMASS": "da0 da1 da2", "FAKE_NOMEDIA": "da2"}
+        rc, out, err, _ = self.lane("guard", **env)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("bs1-lane: da2: no medium", out)
+        self.assertEqual(sum("no medium" in l for l in out.splitlines()), 1)
+        self.assertIn("every disk here is", out)
+        rc, out, err, calls = self.lane("format", "LANE0001", **env)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("the lane drive to format: /dev/da1", out)
+        self.assertEqual(calls, [])
+
+    def test_medium_present_without_ident_still_refused(self):
+        """Only a missing medium is skipped: a readable disk with no ident stops it."""
+        rc, out, err, _ = self.lane("guard", FAKE_DISKS="nda0 da0 da1 da2", FAKE_UMASS="da0 da1 da2",
+                                    FAKE_IDENT_da2="", FAKE_NOMEDIA="")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("da2: no ident", err)
+        self.assertNotIn("no medium", out)
 
     def test_unset_stick_serial_refuses_the_stick(self):
         rc, _, err, _ = self.lane("guard", conf=CONF.replace("STICK_SERIAL=STICK001", "STICK_SERIAL="))

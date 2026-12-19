@@ -21,11 +21,15 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
 
 if os.geteuid() == 0:
     # These run BackShot1's scripts against fakes.  As root, on a real
@@ -80,7 +84,9 @@ def layout(slf="B"):
                         "fstype": FSTYPE[lab], "source": dev, "mount": None if mounted else hint, "note": "x"})
     sources.sort(key=lambda s: s["path"])
     slots = [{"slot": x, "booted": x == slf, "read": {"efi": True, "rootfs": True, "var": True}, "ro": True,
-              "roothash": False, "dirlock": False, "rootfs_rw_marker": False} for x in S.SLOTS]
+              "roothash": False, "dirlock": False, "rootfs_rw_marker": False, "etc_handle": f"77:0{i}", "etc_origins": [],
+              "etc_origins_seen_unpaired": [], "etc_origins_walk_errors": 0, "etc_origins_walk_started": "1765400000.000000000"}
+             for i, x in enumerate(S.SLOTS)]
     return {"boot": {"steamos": {
         "self": slf, "other": oth, "roles": roles, "missing_roles": [], "other_partitions": [],
         "esp": {"selected": slf, "selected_fallback": False, "boot_other": None, "factory_reset": False, "factory_reset_files": []},
@@ -236,8 +242,7 @@ class TestPreflight(unittest.TestCase):
         # A privileged dump with etc_handle but no etc_origins: its pairing
         # failed, so load would leave every copied-up entry: a stop.
         a, b = self.s["slots"]
-        a["etc_handle"] = b["etc_handle"] = "77:00"
-        b["etc_origins"] = []
+        del a["etc_origins"]
         p = self.problems()
         self.assertEqual([x for x in p if "etc_origins" in x],
                          ["bko-holt dump read slot A's /etc handle (etc_handle) but recorded no etc_origins for its /etc upper's "
@@ -248,18 +253,40 @@ class TestPreflight(unittest.TestCase):
         a.update({"etc_origins": [], "etc_origins_seen_unpaired": [], "etc_origins_walk_errors": 0,
                   "etc_origins_walk_started": "1765400000.000000000", "etc_origins_upper_absent": True})
         self.assertFalse(any("etc_origins" in x for x in self.problems()))
-        # Unprivileged (neither): not this stop.
-        del a["etc_origins"]
-        del a["etc_handle"], b["etc_handle"]
+        # Neither: not this stop, but test_rootfs_without_handle's.
+        del a["etc_origins"], a["etc_handle"], a["etc_origins_upper_absent"]
         self.assertFalse(any("etc_origins" in x for x in self.problems()))
+
+    def test_rootfs_without_handle(self):
+        # A rootfs the dump read with no etc_handle: load would leave the
+        # /etc upper's origin, so a stop, unless the var has no upper.
+        for i, x in enumerate(S.SLOTS):
+            sl = self.s["slots"][i]
+            h = sl.pop("etc_handle")
+            want = [f"bko-holt dump read slot {x}'s rootfs but recorded no handle of its /etc (etc_handle): look at the layout's "
+                    f"warnings about it, and that the dump ran as root; load would leave the /etc upper's origin naming the "
+                    f"source's inode, and the restored slot's /etc overlay may not mount (ESTALE)"]
+            self.assertEqual(self.problems(), want)
+            for v in (None, ""):
+                sl["etc_handle"] = v
+                self.assertEqual(self.problems(), want)
+            del sl["etc_handle"]
+            sl["etc_origins_upper_absent"] = False
+            self.assertEqual(self.problems(), want)
+            sl["etc_origins_upper_absent"] = True
+            self.assertEqual(self.problems(), [])
+            # A rootfs it couldn't read is its own stop, not this one.
+            del sl["etc_origins_upper_absent"]
+            sl["read"]["rootfs"] = False
+            self.assertEqual(self.problems(), [f"bko-holt dump couldn't read slot {x}'s rootfs"])
+            sl["read"]["rootfs"] = True
+            sl["etc_handle"] = h
+        self.assertEqual(self.problems(), [])
 
     def test_walk_errors(self):
         # The dump's walk of an upper met errors (an entry or a subtree it
         # couldn't read): a stop, naming the count.
-        a, b = self.s["slots"]
-        for x in (a, b):
-            x.update({"etc_handle": "77:00", "etc_origins": [], "etc_origins_seen_unpaired": [], "etc_origins_walk_errors": 0,
-                      "etc_origins_walk_started": "1765400000.000000000"})
+        b = self.s["slots"][1]
         self.assertEqual(self.problems(), [])
         b["etc_origins_walk_errors"] = 3
         p = self.problems()
@@ -319,6 +346,73 @@ class TestPreflight(unittest.TestCase):
         rc, out = self.main(self.d, {"readonly": "enabled"})
         self.assertEqual(rc, 2)
         self.assertIn("couldn't tell", out)
+
+
+class TestBusy(unittest.TestCase):
+    """bs1-steamos busy: an update running or waiting, not atomupd alone."""
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.asked = 0
+
+    def busy(self, atomupd="inactive", rauc="inactive", word="idle"):
+        def status():
+            self.asked += 1
+            return word
+        return S.busy(str(self.t), {"atomupd.service": atomupd, "rauc.service": rauc}.get, status)
+
+    def test_atomupd_merely_running(self):
+        for st in ("active", "activating"):
+            self.assertEqual(self.busy(atomupd=st), [])
+        self.assertEqual(self.asked, 2)
+
+    def test_never_asked_when_stopped(self):
+        # The question would start the daemon, by D-Bus.
+        for st in ("inactive", "failed"):
+            self.assertEqual(self.busy(atomupd=st, word="in-progress"), [])
+        self.assertEqual(self.asked, 0)
+
+    def test_an_update_at_any_stage(self):
+        for word in ("in-progress", "paused", "successful", "failed", "cancelled"):
+            with self.subTest(word=word):
+                got = self.busy(atomupd="active", word=word)
+                self.assertEqual(len(got), 1)
+                self.assertIn(f"atomupd says {word}", got[0])
+        for st in ("active", "activating", "deactivating"):
+            self.assertIn(f"rauc.service is {st}", self.busy(rauc=st)[0])
+
+    def test_a_word_it_doesnt_know(self):
+        with self.assertRaises(ValueError):
+            self.busy(atomupd="active", word="rebasing")
+
+    def test_marks(self):
+        (self.t / "run/steamos-atomupd").mkdir(parents=True)
+        for rel in (S.REBOOT_FOR_UPDATE, S.SYNC_TRIGGER):
+            (self.t / rel).touch()
+            self.assertEqual(len(self.busy()), 1)
+            self.assertIn(rel, self.busy()[0])
+            (self.t / rel).unlink()
+
+    def main(self, manager, state="active"):
+        d = self.t / "bin"
+        d.mkdir(exist_ok=True)
+        exe(d / "systemctl", f'#!/bin/sh\ncase "$*" in *atomupd*) echo {state} ;; *) echo inactive ;; esac\n')
+        exe(d / "atomupd-manager", f'#!/bin/sh\n[ "$*" = get-update-status ] || exit 9\n{manager}\n')
+        return subprocess.run([shutil.which("python3"), "-B", str(BS1 / "bs1-steamos"), "busy"], capture_output=True, text=True,
+                              env={**os.environ, "PATH": f"{d}:{os.environ['PATH']}"})
+
+    def test_exit_codes(self):
+        r = self.main("echo idle")
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+        r = self.main("echo in-progress")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("atomupd says in-progress", r.stdout)
+        for bad in ("exit 1", "echo what is this", "true", "echo unheard-of"):
+            r = self.main(bad)
+            self.assertEqual(r.returncode, 2, bad)
+            self.assertIn("couldn't tell", r.stdout)
+        self.assertEqual(self.main("exit 1", state="inactive").returncode, 0)
 
 
 class TestRecord(unittest.TestCase):
@@ -571,6 +665,94 @@ class TestManifest(unittest.TestCase):
                 rc, out = self.after((rel, "rewritten"))
                 self.assertEqual(rc, 1, out)
                 self.assertEqual(self.unexpected(out), [f"changed: {rel}"])
+
+    def test_steam_links(self):
+        """steam.sh's rm -f and ln -s at each start: a new mtime, no more."""
+        deck = self.root / "home/deck"
+        deck.mkdir(parents=True, exist_ok=True)
+
+        def link(rel, target, when):
+            p = self.root / rel
+            p.unlink(missing_ok=True)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(target, p)
+            os.utime(p, (when, when), follow_symlinks=False)
+
+        names = {"home/deck/.steampath": "/home/deck/.steam/sdk32/steam", "home/deck/.steampid": "/home/deck/.steam/steam.pid"}
+        # Others with a new mtime alone: every one still a difference.
+        others = {"home/deck/.steamroot": "x", "home/deck/sub/.steampath": "x", "home/.steampath": "x"}
+        for rel, target in {**names, **others}.items():
+            link(rel, target, 1000)
+        a = self.manifest("a.tsv")
+        for rel, target in names.items():
+            link(rel, target, 2000)
+        rc, out = self.compare(a, self.manifest("b.tsv"))
+        self.assertEqual(rc, 0, out)
+        for rel in others:
+            link(rel, "x", 2000)
+        rc, out = self.compare(a, self.manifest("b.tsv"))
+        self.assertEqual(sorted(self.unexpected(out)), sorted(f"changed: {rel}" for rel in others))
+        for rel in others:
+            link(rel, "x", 1000)
+        link("home/deck/.steampath", "/elsewhere", 2000)
+        rc, out = self.compare(a, self.manifest("b.tsv"))
+        self.assertEqual(self.unexpected(out), ["changed: home/deck/.steampath"])
+        # A file in the link's place, another owner or mode.
+        (self.root / "home/deck/.steampath").unlink()
+        (self.root / "home/deck/.steampath").write_text("/home/deck/.steam/sdk32/steam")
+        rc, out = self.compare(a, self.manifest("b.tsv"))
+        self.assertEqual(self.unexpected(out), ["changed: home/deck/.steampath"])
+        row = ["120777", "1000", "1000", "5", "1", "/t", "-"] + ["-"] * 4
+        rel = "home/deck/.steampid"
+        with mock.patch.object(M, "links_same", lambda x, y, flags=True: True):
+            self.assertTrue(M.same(rel, row, row[:4] + ["2"] + row[5:], None, steamos=True))
+            self.assertFalse(M.same(rel, row, row[:4] + ["2"] + row[5:], None))
+            for i, v in ((0, "120755"), (1, "0"), (2, "0"), (5, "/u")):
+                self.assertFalse(M.same(rel, row, row[:i] + [v] + row[i + 1:], None, steamos=True), i)
+
+    def test_wifi_backend(self):
+        """steamos-wifi-set-backend's drop-in, written again at each boot with
+        Wi-Fi (x13, 2026-12-15): in the booted slot's upper a new mtime, no
+        more; its twins elsewhere nothing."""
+        conf = "NetworkManager/conf.d/99-valve-wifi-backend.conf"
+        rel = M.STEAMOS_UPPER + conf
+        self.assertEqual(rel, M.STEAMOS_WIFI_BACKEND)
+        twins = (M.STEAMOS_UPPER + "previous/" + conf, "var/mnt/" + M.STEAMOS_UPPER + conf, "etc/" + conf)
+        body = "[device]\nwifi.backend=iwd\n"
+        for r in (rel,) + twins:
+            p = self.root / r
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body)
+            os.utime(p, (1000, 1000))
+        rc, out = self.after(rel)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.unexpected(out), [])
+        for r in twins:
+            with self.subTest(rel=r):
+                rc, out = self.after(r)
+                self.assertEqual(rc, 1, out)
+                self.assertEqual(self.unexpected(out), [f"changed: {r}"])
+        # Other bytes (the same size), or another mode.
+        rc, out = self.after((rel, body.replace("iwd", "wpa")))
+        self.assertEqual(self.unexpected(out), [f"changed: {rel}"])
+        (self.root / rel).write_text(body)
+        a = self.manifest("a.tsv")
+        os.chmod(self.root / rel, 0o600)
+        self.touch(rel)
+        rc, out = self.compare(a, self.manifest("b.tsv"))
+        self.assertEqual(self.unexpected(out), [f"changed: {rel}"])
+        # By rows: owner, size, flags; a link; off SteamOS.
+        row = ["100644", "0", "0", "67", "1", "d2b8", "-", "-", "0x80000"]
+        later = row[:4] + ["2"] + row[5:]
+        self.assertTrue(M.same(rel, row, later, None, steamos=True))
+        self.assertFalse(M.same(rel, row, later, None))
+        for r in twins:
+            self.assertFalse(M.same(r, row, later, None, steamos=True), r)
+        for i, v in ((0, "100600"), (1, "1000"), (2, "1000"), (3, "68"), (5, "e3c9"), (8, "0x0")):
+            self.assertFalse(M.same(rel, row, later[:i] + [v] + later[i + 1:], None, steamos=True), i)
+        self.assertFalse(M.same(rel, row, later[:8], None, steamos=True))
+        link = ["120777"] + row[1:5] + ["/x"] + row[6:]
+        self.assertFalse(M.same(rel, link, link[:4] + ["2"] + link[5:], None, steamos=True))
 
     def test_boot_records(self):
         conf = self.root / "esp/SteamOS/conf/B.conf"
@@ -1338,12 +1520,12 @@ class TestCommon(unittest.TestCase):
 
     def test_automounts_and_hold(self):
         calls = self.t / "systemctl.log"
-        exe(self.bin / "systemctl", f'#!/bin/sh\necho "$*" >>"{calls}"\ncase "$1" in is-active) [ "$3" = atomupd.service ] ;; esac\n')
+        exe(self.bin / "systemctl", f'#!/bin/sh\necho "$*" >>"{calls}"\ncase "$*" in "is-active atomupd.service") echo activating; exit 3 ;; is-active*) echo inactive; exit 3 ;; esac\n')
         names = ("steamos_automounts", "steamos_hold_updates")
         r = self.sh("steamos_automounts; steamos_hold_updates", lib_names=names)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(calls.read_text().splitlines(), [
-            "is-active -q atomupd.service", "stop atomupd.service", "is-active -q rauc.service",
+            "is-active atomupd.service", "stop atomupd.service", "is-active rauc.service",
             "mask --runtime atomupd.service rauc.service"])
         self.assertIn("SAY: stopped atomupd.service for this boot", r.stdout)
         self.assertIn("SAY: masked atomupd.service and rauc.service for this boot", r.stdout)
@@ -1356,8 +1538,8 @@ class TestCommon(unittest.TestCase):
     def test_updaters_and_gates(self):
         common = (BS1 / "bs1-common").read_text()
         self.assertRegex(common, r'(?m)^UPDATERS="[^"]*\batomupd rauc\b')
-        self.assertIn("if is_ostree || is_abroot || is_steamos || is_sysupdate; then", common)
-        self.assertIn("if is_abroot || is_steamos; then mount_hints", common)
+        self.assertIn("if is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy || is_easyos; then", common)
+        self.assertIn("if is_abroot || is_steamos || is_puppy || is_easyos; then mount_hints", common)
 
 
 class TestAdopt(unittest.TestCase):
@@ -1419,7 +1601,77 @@ class TestAdopt(unittest.TestCase):
         self.assertIn("/etc/ssh/sshd_config", keep.read_text().splitlines())
 
     def test_wired(self):
-        self.assertRegex(self.text, r'(?m)^if \[\[ \$distro == steamos \]\]; then\n.*\n    steamos_keep\nfi')
+        self.assertRegex(self.text, r'(?m)^if \[\[ \$distro == steamos \]\]; then\n.*\n    steamos_no_automount \|\| exit 1\n.*\n    steamos_keep\nfi')
+
+    def adopted(self, body):
+        """BODY with bs1-adopt's sleep and udev functions, their files under self.t."""
+        lib = bash_functions(BS1 / "bs1-adopt", "no_sleep", "sleep_on", "steamos_no_automount")
+        names = "".join(re.search(rf'^{v}=.*\n', self.text, re.M).group(0) for v in ("SLEEP_DROPINS", "SLEEP_LAST", "SLEEP_HEAD", "STEAMOS_UDEV"))
+        exe(self.t / "udevadm", f'#!/bin/sh\necho "$*" >>"{self.t}/udevadm.log"\n')
+        names = names.replace("/etc/", f"{self.t}/etc/")
+        r = subprocess.run(["bash", "-c", f"set -euo pipefail\ninit=systemd\n{names}{lib}\n{body}"], capture_output=True, text=True,
+                           env={**os.environ, "PATH": f"{self.t}:{os.environ['PATH']}"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def seed(self):
+        """What steamos-bootstrap.sh writes, with its upper at self.t/etc."""
+        t = (REALWORLD / "steamos-bootstrap.sh").read_text()
+        a = t.index("[[ ! -e $L/systemd/sleep.conf.d ]]")
+        b = t.index('chmod 644 "$U/udev/rules.d/98-backshot1.rules"')
+        (self.t / "etc/systemd").mkdir(parents=True)
+        r = subprocess.run(["bash", "-c", f'set -euo pipefail\ndie() {{ echo "$*" >&2; exit 1; }}\nL={self.t}/lower\nU={self.t}/etc\n{t[a:b]}'],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    FILES = ("etc/systemd/sleep.conf.d/90-backshot1.conf", "etc/systemd/sleep.conf.d/zz-backshot1.conf", "etc/udev/rules.d/98-backshot1.rules")
+
+    def test_seed_is_adopts(self):
+        """The seed's files, word for word: adopt then changes none."""
+        self.seed()
+        out = self.adopted("distro=steamos; no_sleep; steamos_no_automount")
+        self.assertEqual(out.splitlines(), [f"unchanged: {self.t}/{f}" for f in self.FILES])
+        self.assertFalse((self.t / "udevadm.log").exists())
+        shutil.rmtree(self.t / "etc")
+        out = self.adopted("distro=steamos; no_sleep; steamos_no_automount")
+        self.assertEqual(out.splitlines(), [f"wrote {self.t}/{f}" for f in self.FILES])
+        self.assertEqual((self.t / "udevadm.log").read_text(), "control --reload\n")
+        # Both on the keep lists, the seed's and adopt's.
+        t = (REALWORLD / "steamos-bootstrap.sh").read_text()
+        keep = t[t.index("keep=("):t.index(")", t.index("keep=("))].split()
+        for f in self.FILES:
+            self.assertIn("/" + f, keep)
+            self.assertRegex(self.text, rf'(?m)^/{re.escape(f)}$')
+        # --sleep-on takes both drop-ins away, and their directory.
+        self.adopted("sleep_on")
+        self.assertFalse((self.t / "etc/systemd/sleep.conf.d").exists())
+
+    def test_sleep_elsewhere(self):
+        self.adopted("distro=debian; no_sleep")
+        self.assertEqual(os.listdir(self.t / "etc/systemd/sleep.conf.d"), ["90-backshot1.conf"])
+
+    def test_sleep_wins_over_39s(self):
+        # 3.9's /usr/lib/systemd/sleep.conf.d/steamos-suspend-then-hibernate.conf
+        # allows hibernation; drop-ins are read in name order, the last wins.
+        ours = re.search(r"(?m)^SLEEP_LAST=/etc/systemd/sleep\.conf\.d/(.*)$", self.text).group(1)
+        self.assertGreater(ours, "steamos-suspend-then-hibernate.conf")
+
+    def test_udev_rule(self):
+        # After the by-label links are made, before either build's automounter.
+        ours = "98-backshot1.rules"
+        for before, after in (("60-persistent-storage.rules", "99-steamos-automount.rules"), ("80-udisks2.rules", "99-holo-automount.rules")):
+            self.assertEqual(sorted([after, ours, before]), [before, ours, after])
+        self.seed()
+        rules = [ln for ln in (self.t / self.FILES[2]).read_text().splitlines() if not ln.startswith("#")]
+        self.assertEqual(rules, ['SUBSYSTEM=="block", KERNEL=="mmcblk*|sd*", ENV{ID_FS_LABEL}=="bs1-*", ENV{ID_FS_USAGE}=""'])
+        # Every Linux testbed's drive has such a label.
+        for c in ("a100", "x13", "g3"):
+            self.assertRegex((BS1 / f"{c}.conf").read_text(), r"(?m)^BACKUP_LABEL=bs1-")
+
+    def test_seed_refuses_a_merged_sleep_dir(self):
+        (self.t / "lower/systemd/sleep.conf.d").mkdir(parents=True)
+        with self.assertRaisesRegex(AssertionError, "would be merged"):
+            self.seed()
 
 
 class TestWiring(unittest.TestCase):
@@ -1428,12 +1680,19 @@ class TestWiring(unittest.TestCase):
 
     def test_backup(self):
         t = (BS1 / "bs1-backup").read_text()
-        self.assertIn("is_abroot || is_steamos || check_coverage", t)
+        self.assertIn("is_abroot || is_steamos || is_puppy || is_easyos || check_coverage", t)
         self.assertRegex(t, r"is_ostree \|\| is_abroot \|\| is_steamos")
         # Held and recorded before the dump; refused if they moved.
         self.assertLess(t.index("steamos_hold_updates"), t.index("steamos-after.txt"))
         self.assertIn("bs1-steamos", t)
         self.assertIn("slots.txt", t)
+        # atomupd let go before the check that refuses a running updater, in
+        # --preflight too; asked before the stop and after the mask.
+        gate = t.index("if is_steamos; then\n    why=$(steamos_busy)")
+        self.assertRegex(t[gate:], r'^if is_steamos; then\n    why=\$\(steamos_busy\) \|\| die "\$why"\n    steamos_hold_updates\n'
+                                   r'    why=\$\(steamos_busy\) \|\| die [^\n]*\$why"\nfi\n'
+                                   r'if is_ostree \|\| is_abroot \|\| is_steamos \|\| is_sysupdate; then\n    for u in \$UPDATERS')
+        self.assertLess(gate, t.index("== --preflight ]]; then\n    say"))
         # The automounts triggered before each coverage check on SteamOS.
         for m in re.finditer(r"\n *steamos_automounts\n", t):
             self.assertIn("check_coverage", t[m.end():m.end() + 2500], t[m.start():m.end() + 80])
@@ -1533,6 +1792,59 @@ esac
         self.assertIn('os.setxattr(sys.argv[1], "trusted.overlay.opaque", b"y")', t)
         self.assertLess(t.index('"trusted.overlay.opaque", b"y"'), t.index('>"$U/atomic-update.conf.d/bko.conf"'))
 
+    def test_bootstrap_keys(self):
+        """--keys DIR, as backshot1 bootstrap's {KEYS} gives it, reaches the
+        detached run; without it, ../keys beside the inputs."""
+        t = (REALWORLD / "steamos-bootstrap.sh").read_text()
+        a, b = t.index("# --- Arguments"), t.index("# --- Detaching")
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d).resolve()
+            (d / "bootstrap/bs-steamos").mkdir(parents=True)
+            (d / "keys").mkdir()
+            inputs = d / "bootstrap/bs-steamos"
+
+            def args(*words):
+                return subprocess.run(["bash", "-c", 'set -euo pipefail\nUSAGE=usage\ndie() { echo "$*" >&2; exit 1; }\n' + t[a:b]
+                                       + '\nprintf "%s\\n" "${args[@]}"', str(inputs / "x"), *words], capture_output=True, text=True)
+            r = args("--inputs", str(inputs), "--keys", str(d / "keys"), "214532A60C34", "x13")
+            self.assertEqual(r.stdout.splitlines(), ["--inputs", str(inputs), "--keys", str(d / "keys"), "214532A60C34", "x13"], r.stderr)
+            r = args("--inputs", str(inputs), "214532A60C34", "x13")
+            self.assertEqual(r.stdout.splitlines()[2:4], ["--keys", str(d / "bootstrap/keys")])
+            r = args("--keys", str(d / "none"), "214532A60C34")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(f"no directory {d / 'none'}", r.stderr)
+        self.assertNotIn('"$inputs/.."', t)
+
+    def test_row(self):
+        """rows.json's lib-steamos-x13: x13's run of 2026-12-15, already on
+        the REST server, in place of the bootstrap row (bs1-all decision 1)."""
+        doc = json.loads((BS1 / "bs1-all" / "rows.json").read_text())
+        self.assertFalse([r for r in doc["rows"] if r["id"] == "bs-steamos"])
+        row = next(r for r in doc["rows"] if r["id"] == "lib-steamos-x13")
+        self.assertEqual((row["kind"], row["run"], row["origin_serial"], row["lane"]),
+                         ("library", "steamos-3.9.8-20261215-064141", "214532A60C34", "x13"))
+        self.assertEqual((row["attended"], row["unlock"], row["mode"], row["import"]), (False, "none", "cycle", "none"))
+        self.assertEqual(row["halves"], ["A", "B"])
+        self.assertIn("check-boot", row["extra_checks"])
+        self.assertNotIn("waiting", row)
+
+    def test_readme_bootstrap(self):
+        """README's backshot1 bootstrap line for x13: the script's arguments,
+        its image and its last line."""
+        t = (REALWORLD / "steamos-bootstrap.sh").read_text()
+        r = (BS1 / "README.md").read_text()
+        name = "steamdeck-oobe-system-image-20260707.10-3.8.14.img.zst"
+        self.assertIn(f"IMAGE={name}\n", t)
+        self.assertIn(f"--input chopin:/bkoscratch/rebuild-inputs/steamos3/{name}", r)
+        self.assertEqual(t.rstrip().splitlines()[-1], 'echo "BKO-STEAMOS-INSTALL-OK"')
+        self.assertIn("--ok BKO-STEAMOS-INSTALL-OK --limit 90 -- --keys {KEYS} {SERIAL} {HOST}", r)
+
+    def test_bootstrap_qemu_seed(self):
+        t = (REALWORLD / "steamos-bootstrap-qemu.sh").read_text()
+        for v in ("SEED_AWAKE", "SEED_UDEV"):
+            self.assertEqual(t.count(f'on root "${v}"'), 2)      # in A, and in B after the update
+        self.assertLess(t.index('on root "$SEED_ORIGINS"'), t.index('on root "$UPDATE_START"'))
+
     def test_bootstrap_qemu_bounded(self):
         # The rehearsal: no SSH command without a bound, the update detached
         # and polled, a dead guest's QEMU killed by its pid only.
@@ -1547,6 +1859,74 @@ esac
         # A failing assignment from a dead guest doesn't end the script (set -e).
         for v in ("cur", "fa", "fb"):
             self.assertRegex(t, rf"{v}=\$\(on root [^\n]*\) \|\| {v}=\"\"")
+
+    def test_bootstrap_qemu_held_session(self):
+        # One root session held over the update, so that no poll's login
+        # mounts /run/user/0 under rauc's post-install.
+        bash = shtools.bash(4, 4)
+        if not bash:
+            self.skipTest("steamos-bootstrap-qemu.sh's hold expands an empty OPTS under set -u: needs bash 4.4 or newer "
+                          "(on a Mac, Homebrew's bash)")
+        t = (REALWORLD / "steamos-bootstrap-qemu.sh").read_text()
+        self.assertLess(t.index("if ! hold_open; then"), t.index('elif ! on root "$UPDATE_START"'))
+        self.assertIn("trap 'hold_close; ", t)
+        for f in ("vm_kill", "vm_off"):
+            self.assertRegex(t, rf"(?m)^{f}\(\) \{{[^\n]*\n    hold_close$")
+        funcs = t[t.index("\nHOLD="):t.index("\nvm_kill() {")] + t[t.index('\nupdate_rc=""'):t.index("\n# The running slot")]
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            # ssh: the held session says "held" and stays, or drops at once
+            # the first time with $W/drop; each one's pid is in $W/pids.
+            (d / "ssh").write_text("""#!/bin/sh
+echo $$ >>"$W/pids"
+[ ! -e "$W/refuse" ] || { echo "Permission denied"; exit 255; }
+echo held
+if [ -e "$W/drop" ]; then rm "$W/drop"; sleep 1.5; echo "Connection reset"; exit 255; fi
+exec sleep 60
+""")
+            (d / "ssh").chmod(0o755)
+            head = f"""set -euo pipefail
+export W={d} PATH={d}:$PATH
+OPTS=() UPDATE_POLL=poll t1=0 qemu_pid=$$ n=0
+on_t() {{ echo poll >>"$W/polls"; [[ $(wc -l <"$W/polls") -lt 6 ]] && echo "running 5%" || echo "exit 0"; }}
+"""
+            end = """
+trap hold_close EXIT
+sleep() { command sleep 0.7; }
+hold_open || { echo NOT-HELD; exit 3; }
+update_wait 60 && echo "rc=$update_rc" || echo FAILED
+"""
+
+            def run(console, *flags):
+                for f in ("pids", "polls", "drop", "refuse"):
+                    (d / f).unlink(missing_ok=True)
+                for f in flags:
+                    (d / f).touch()
+                (d / "console-first.log").write_text(console)
+                r = subprocess.run([bash, "-c", head + funcs + end], capture_output=True, text=True, timeout=60)
+                pids = (d / "pids").read_text().split()
+                for p in pids:      # none outlives the script
+                    self.assertFalse(Path("/proc", p).exists(), r.stdout)
+                return r.stdout + r.stderr, len(pids)
+
+            started = "systemd[1]: Started [systemd-run] /bin/sh /run/bko-update.sh.\n"
+            post = started + "rauc[2450]: Starting post install handler: /usr/lib/rauc/post-install.sh\n"
+            out, n = run(started)
+            self.assertIn("rc=0", out)
+            self.assertEqual(n, 1)
+            out, n = run(started, "drop")                   # before the post-install: opened again
+            self.assertIn("dropped", out)
+            self.assertIn("open again", out)
+            self.assertIn("rc=0", out)
+            self.assertEqual(n, 2)
+            for console in (post, "no journal\n"):          # during it, or no way to tell: no new login
+                out, n = run(console, "drop")
+                self.assertIn("can't be reopened", out)
+                self.assertIn("FAILED", out)
+                self.assertEqual(n, 1)
+            out, n = run(started, "refuse")
+            self.assertIn("no held root session: Permission denied", out)
+            self.assertIn("NOT-HELD", out)
 
     def test_bootstrap_refuses(self):
         # Not the rescue stick, or not root: it stops before anything else.

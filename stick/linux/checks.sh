@@ -21,12 +21,12 @@ check layer-tools 'for c in wpa_supplicant efibootmgr zpool zfs sshd; do command
 check fs-tools 'for c in mkfs.vfat mkfs.jfs mkfs.nilfs2 mkfs.f2fs mkfs.bcachefs; do command -v $c >/dev/null || { echo missing $c; exit 1; }; done; bcachefs version'
 check binaries 'restic-bko version | head -n 1 | grep backotter && rustic-bko --version | grep backotter'
 check bko-holt 'bko-holt --version | grep "^bko-holt [0-9]"'
-# bko-rescue (docs/design/rescue-tui.md, RT9): a tool, optional until RT13, so an image
-# without it passes with a warning; its own checks on this serial console: the raw-mode
-# round trip, and a profile of a serial console drawing ASCII.
-check bko-rescue 'command -v bko-rescue >/dev/null || { echo "warning: no bko-rescue on this image (optional until RT13)"; exit 0; }; bko-rescue --version | grep "^bko-rescue [0-9]"'
-check rescue-tty 'command -v bko-rescue >/dev/null || { echo "warning: no bko-rescue on this image (optional until RT13)"; exit 0; }; bko-rescue --check-tty'
-check rescue-profile 'command -v bko-rescue >/dev/null || { echo "warning: no bko-rescue on this image (optional until RT13)"; exit 0; }; p=$(bko-rescue --profile) || exit 1; r=$(echo "$p" | sed -n "s/^rule //p"); l=$(echo "$p" | sed -n "s/^lines //p"); echo "rule $r; lines $l"; case $r in *"serial console"*) ;; *) exit 1 ;; esac; case $l in "ascii "*) ;; *) exit 1 ;; esac'
+# bko-rescue (docs/design/rescue-tui.md, RT9): a tool every image carries, as bko-holt
+# (the user, 2026-12-14), so an image without it fails; its own checks on this serial
+# console: the raw-mode round trip, and a profile of a serial console drawing ASCII.
+check bko-rescue 'command -v bko-rescue >/dev/null || { echo "no bko-rescue on this image (every image has one)"; exit 1; }; bko-rescue --version | grep "^bko-rescue [0-9]"'
+check rescue-tty 'command -v bko-rescue >/dev/null || { echo "no bko-rescue on this image (every image has one)"; exit 1; }; bko-rescue --check-tty'
+check rescue-profile 'command -v bko-rescue >/dev/null || { echo "no bko-rescue on this image (every image has one)"; exit 1; }; p=$(bko-rescue --profile) || exit 1; r=$(echo "$p" | sed -n "s/^rule //p"); l=$(echo "$p" | sed -n "s/^lines //p"); echo "rule $r; lines $l"; case $r in *"serial console"*) ;; *) exit 1 ;; esac; case $l in "ascii "*) ;; *) exit 1 ;; esac'
 check dump-schemas 'd() { tr -d " \011\012\015" | sed -n "s/.*\"dump_schemas\":\(\[[0-9,]*]\).*/\1/p"; }; f=/cdrom/.disk/backotter.json; m=$(d <$f); h=$(bko-holt --version --json | d); echo "marker ${m:-none}, bko-holt ${h:-none}"; test "$m" = "$h" && { test -n "$m" || ! grep -q dump_schemas $f; }'
 check holt-features 'g() { tr -d " \011\012\015" | sed -n "s/.*\"$1\":\(\[[^]]*]\).*/\1/p"; }; f=/cdrom/.disk/backotter.json; m=$(g holt_features <$f); h=$(bko-holt --version --json | g features); echo "marker ${m:-none}, bko-holt ${h:-none}"; { test "$m" = "$h" && test -n "$m"; } || { test -z "$m" && ! grep -q holt_features $f; }'
 check bcachefs-module 'v=$(modinfo -F vermagic bcachefs) && test "${v%% *}" = "$(uname -r)" && modinfo -F filename bcachefs && modinfo -F version bcachefs'
@@ -47,10 +47,12 @@ check casper-identity 'i=$(python3 -c "import json; print(json.load(open(\"/cdro
 # a CD no partitions, so a pin would name one that never comes.
 check cd-unpinned 's=$(findmnt -nro SOURCE /cdrom); p=$(tr " " "\n" </proc/cmdline | grep "^live-media="); case $s in /dev/sr*) echo "CD $s, ${p:-no live-media=}"; test -z "$p" ;; *) echo "not a CD: $s" ;; esac'
 # Swap in compressed RAM only (docs/design/rescue-ram.md, R4): zram0, half of
-# RAM at most 8 GiB, zstd; never a disk's (casper's 13swap is a no-op), and no
-# unit from systemd-gpt-auto-generator, which finds no disk under the overlay root.
+# RAM (all of it in low-RAM mode: bko.lowmem, or the initrd's mark
+# /run/backotter-lowmem; boot-menu.md, LR2 and "Automatic low-RAM mode") at most 8 GiB, zstd; never
+# a disk's (casper's 13swap is a no-op), and no unit from
+# systemd-gpt-auto-generator, which finds no disk under the overlay root.
 check swap-zram-only 's=$(swapon --show=NAME --noheadings | tr "\n" " "); echo "swap: ${s:-none}"; test "$s" = "/dev/zram0 "'
-check zram0 'm=$(awk "/^MemTotal:/{print int(\$2 / 1024)}" /proc/meminfo); z=$(($(cat /sys/block/zram0/disksize) / 1048576)); a=$(grep -o "\[[a-z0-9-]*\]" /sys/block/zram0/comp_algorithm); echo "zram0 $z MiB $a, RAM $m MiB"; w=$((m / 2)); test $w -gt 8192 && w=8192; test "$a" = "[zstd]" && test $((z - w)) -le 2 && test $((w - z)) -le 2'
+check zram0 'm=$(awk "/^MemTotal:/{print int(\$2 / 1024)}" /proc/meminfo); z=$(($(cat /sys/block/zram0/disksize) / 1048576)); a=$(grep -o "\[[a-z0-9-]*\]" /sys/block/zram0/comp_algorithm); w=$((m / 2)); k=half; if tr " " "\n" </proc/cmdline | grep -qx bko.lowmem; then w=$m; k="all (bko.lowmem)"; elif test -e /run/backotter-lowmem; then w=$m; k="all (automatic low-RAM mode)"; fi; echo "zram0 $z MiB $a, RAM $m MiB, $k"; test $w -gt 8192 && w=8192; test "$a" = "[zstd]" && test $((z - w)) -le 2 && test $((w - z)) -le 2'
 check gpt-auto-none 'f=$(grep -rls "systemd-gpt-auto-generator" /run/systemd/generator /run/systemd/generator.early /run/systemd/generator.late 2>/dev/null | tr "\n" " "); echo "${f:-no units from systemd-gpt-auto-generator}"; test -z "$f"'
 check wait-online-masked 'test "$(systemctl is-enabled systemd-networkd-wait-online.service 2>/dev/null)" = masked'
 check cloud-init-off 'test -e /etc/cloud/cloud-init.disabled'

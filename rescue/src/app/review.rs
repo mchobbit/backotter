@@ -957,7 +957,8 @@ impl App {
             (s::ONLY_COPY_TITLE, s::only_copy(&dev, ty.as_deref(), mount.as_deref(), disk().as_deref()), s::BTN_ERASE_IT)
         } else if x.code == "zfs_stale_pool" {
             let word = |v: &Option<String>| v.as_deref().map(|v| Clean::line(v, 64).as_str().to_string()).filter(|v| !v.is_empty());
-            let text = s::zfs_stale_pool(&dev, word(&x.pool).as_deref(), word(&x.guid).as_deref(), word(&x.live_guid).as_deref(), disk().as_deref());
+            let within = x.container.as_deref().map(|c| s::stale_pool_container(c, word(&x.container_at).as_deref()));
+            let text = s::zfs_stale_pool(&dev, word(&x.pool).as_deref(), word(&x.guid).as_deref(), word(&x.live_guid).as_deref(), disk().as_deref(), within.as_deref());
             (s::ZFS_STALE_POOL_TITLE, text, s::BTN_ERASE_IT)
         } else {
             (s::FS_UNRECOGNISED_TITLE, s::fs_unrecognised(&dev, ty.as_deref(), mount.as_deref(), x.by.as_deref() == Some("fstab")), s::BTN_LEAVE_EMPTY)

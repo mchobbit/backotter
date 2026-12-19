@@ -1054,8 +1054,11 @@ The tool erases disks.  So:
    record of a target with neither serial nor WWID names it by kernel
    name and size alone: the erase gate takes it only while that target
    still carries the table the record says (each partition at its
-   sectors), so another disk of that size that came up under the name is
-   refused without `--erase`.
+   sectors), or, for a source disk with no table, while it has no table
+   and no partitions and holds nothing but that disk's content (its type
+   and UUID; a ZFS member's pool by its name) or nothing at all
+   (review-today P-8), so another disk of that size that came up under the
+   name is refused without `--erase`.
    RUN_DIR is a tmpfs: a reboot forgets the records along with the
    session's mounts, imports and activations, so after one the disks count
    as found again and `--erase` starts over; so does a disk that comes back

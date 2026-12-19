@@ -8082,6 +8082,259 @@ mod tests {
         }
     }
 
+    /// Review-today P-8 (LA5's residual): a source disk with no partition
+    /// table, its target with no serial or WWID.  The partition stage ended
+    /// and its record names the target by kernel name and size alone; the
+    /// gate's table check (`partition_done`) has nothing to check for such
+    /// a disk, so another disk of that size that came up under the name,
+    /// carrying this layout's identifiers (another of its filesystems' UUID:
+    /// the source's own system disk, an earlier restore's), passed the
+    /// mapping (`is_ours`) and the gate, and `--only partition` wiped it
+    /// without --erase, in text mode and under --json.  Now such a disk must
+    /// hold nothing but the source disk's content (its type and UUID), or
+    /// nothing.  Neighbours that go on without --erase: the disk as the
+    /// stage left it, the disk with the swap format makes there; a disk
+    /// with a serial is told by it (the rule before, unchanged).  A disk
+    /// holding something of no UUID of the layout was refused before
+    /// (`not_blank`), and still is.
+    #[test]
+    fn p8_a_serialless_tableless_disk_swapped_in_after_the_partition_stage_is_not_wiped_without_erase()
+     {
+        use crate::parttable::build::{GptSpec, write_gpt};
+        use crate::probe::misc::sample::swap;
+        const SIZE: usize = 64 << 20;
+        let ours = swap(16, "");
+        let swap_uuid = crate::probe::probe_all(&crate::bytes::MemSource(ours.clone()))[0]
+            .uuid
+            .clone()
+            .unwrap();
+        // rocky10-lvm, and vdb: no table, a swap on the whole disk.
+        let l = {
+            let file = format!(
+                "{}/tests/corpus/rocky10-lvm/src.json",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let mut v = crate::json::parse(&std::fs::read_to_string(file).unwrap()).unwrap();
+            let mut vdb = v.at(&["storage", "disks", "0"]).unwrap().clone();
+            for (k, x) in [
+                ("name", Value::from("vdb")),
+                ("path", Value::from("/dev/vdb")),
+                ("devno", Value::from("252:16")),
+                ("size_bytes", Value::from(SIZE as u64)),
+                ("partition_table", Value::Null),
+                ("partitions", Value::from(Vec::<Value>::new())),
+                ("boot_code", Value::Null),
+                ("links", Value::from(Vec::<Value>::new())),
+            ] {
+                vdb.put(k, x);
+            }
+            vdb.put(
+                "content",
+                crate::json::parse(&format!(
+                    r#"{{"type": "swap", "usage": "other", "uuid": "{swap_uuid}", "label": null, "version": "1", "page_size": 4096, "last_page": 15, "size_bytes": 61440, "bad_pages": 0}}"#
+                ))
+                .unwrap(),
+            );
+            v.at_mut(&["storage", "disks"])
+                .and_then(Value::as_array_mut)
+                .unwrap()
+                .push(vdb);
+            Layout::from_json(v).unwrap()
+        };
+        assert!(l.disk("vdb").is_some_and(|d| d.table.is_none() && d.used));
+        // An ext4 "precious" under UUID U.
+        let ext = |u: &str| {
+            with_uuid(
+                crate::probe::ext::sample::image(0, 0, 0, "precious"),
+                1024 + 104,
+                u,
+            )
+        };
+        // The layout's /boot (vda2) UUID: this layout's identifier.
+        let boot = l
+            .content("vda2")
+            .and_then(|c| c.get_str("uuid"))
+            .unwrap()
+            .to_string();
+        let mut other_swap = swap(16, "");
+        other_swap[1036] ^= 0xff;
+        // What vdc holds at the rerun: the whole disk, or a GPT with this
+        // layout's disk GUID and vdc1 holding the second image.
+        enum Holds {
+            AsLeft,
+            Disk(Vec<u8>),
+            Gpt(Vec<u8>),
+        }
+        // What the rerun does.
+        #[derive(PartialEq, Debug, Clone, Copy)]
+        enum Then {
+            GoesOn,
+            Gate,
+            NotBlank,
+        }
+        type Case = (Option<&'static str>, Option<&'static str>, Holds, Then);
+        let cases: Vec<Case> = vec![
+            (None, None, Holds::Disk(ext(&boot)), Then::Gate),
+            (None, None, Holds::Gpt(ext(&boot)), Then::Gate),
+            (None, None, Holds::AsLeft, Then::GoesOn),
+            (None, None, Holds::Disk(ours), Then::GoesOn),
+            (
+                None,
+                None,
+                Holds::Disk(ext("0b0b0b0b-0000-4000-8000-0000000000aa")),
+                Then::NotBlank,
+            ),
+            (None, None, Holds::Disk(other_swap), Then::NotBlank),
+            (
+                Some("NEW1"),
+                Some("OTHER1"),
+                Holds::Disk(ext(&boot)),
+                Then::Gate,
+            ),
+            (
+                Some("NEW1"),
+                Some("NEW1"),
+                Holds::Disk(ext(&boot)),
+                Then::GoesOn,
+            ),
+        ];
+        let guid = l
+            .disk("vda")
+            .unwrap()
+            .table
+            .as_ref()
+            .unwrap()
+            .id
+            .clone()
+            .unwrap();
+        for (i, (first, then, holds, outcome)) in cases.into_iter().enumerate() {
+            for json in [false, true] {
+                let (t, s) = blank_rescue("load-exec-p8-swap", 33_554_432);
+                t.disk("vdc", "253:32", &vec![0u8; SIZE], 512);
+                if let Some(n) = first {
+                    t.file("/sys/block/vdc/serial", format!("{n}\n"));
+                }
+                let args = |only: bool| {
+                    let mut a = vec!["--map", "vda=vdb", "--map", "vdb=vdc", "--commit"];
+                    a.extend(if only {
+                        ["--only", "partition"]
+                    } else {
+                        ["--through", "partition"]
+                    });
+                    if json {
+                        a.push("--json");
+                    }
+                    opts_of(&a)
+                };
+                let ran = RefCell::new(Vec::new());
+                let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                    ran.borrow_mut().push(c.argv.join(" "));
+                    if c.argv.first().is_some_and(|p| p == "sfdisk") {
+                        t.file("/dev/vdb", written_gpt(&l, "vda"));
+                    }
+                    if c.argv.join(" ").contains("seek=446") {
+                        let mut disk = std::fs::read(t.p("/dev/vdb")).unwrap();
+                        disk[446] = 0x80;
+                        t.file("/dev/vdb", disk);
+                    }
+                    Ok(Vec::new())
+                };
+                let (code, out, err) = run_with(&l, &args(false), &s, &[Stage::Partition], &step);
+                assert_eq!(code, EXIT_OK, "{i} {json}: {out}{err}");
+                let record =
+                    std::fs::read_to_string(t.p(&crate::load::target::table_record("vdc")))
+                        .unwrap_or_default();
+                assert!(record.contains("no table: wiped"), "{i} {json}: {record}");
+                match &holds {
+                    Holds::AsLeft => {}
+                    Holds::Disk(img) => {
+                        let mut disk = vec![0u8; SIZE];
+                        disk[..img.len()].copy_from_slice(img);
+                        t.file("/dev/vdc", disk);
+                    }
+                    Holds::Gpt(img) => {
+                        let mut disk = vec![0u8; SIZE];
+                        let spec = GptSpec {
+                            disk_guid: &guid,
+                            parts: vec![(
+                                "0fc63daf-8483-4772-8e79-3d69d8477de4",
+                                "0b0b0b0b-0000-4000-8000-000000000002",
+                                2048,
+                                SIZE as u64 / 512 - 2048,
+                                0,
+                                "",
+                            )],
+                        };
+                        write_gpt(&mut disk, 512, &spec);
+                        disk[1 << 20..(1 << 20) + img.len()].copy_from_slice(img);
+                        t.file("/dev/vdc", &disk);
+                        t.partition(
+                            "vdc",
+                            "vdc1",
+                            "253:33",
+                            1,
+                            2048,
+                            SIZE as u64 / 512 - 4096,
+                            &disk,
+                        );
+                    }
+                }
+                match then {
+                    Some(n) => {
+                        t.file("/sys/block/vdc/serial", format!("{n}\n"));
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(t.p("/sys/block/vdc/serial"));
+                    }
+                }
+                // The gate as the stages after partition meet it (under
+                // --json, on every stage).
+                let o = opts_of(&[
+                    "--map", "vda=vdb", "--map", "vdb=vdc", "--only", "format", "--json",
+                ]);
+                let p = crate::load::target::prepare(&l, &o, &s);
+                let gate =
+                    crate::load::target::erase_gate(&p.layout, &o, &p.system, &s, &p.mapping);
+                let erase_required = gate.iter().any(|p| {
+                    p.code == crate::load::codes::ProblemCode::EraseRequired
+                        && p.str_field("target") == Some("vdc")
+                });
+                ran.borrow_mut().clear();
+                let before = std::fs::read(t.p("/dev/vdc")).unwrap();
+                let (code, out, err) = run_with(&l, &args(true), &s, &[Stage::Partition], &step);
+                if outcome == Then::GoesOn {
+                    assert_eq!(code, EXIT_OK, "{i} {json}: {out}{err}");
+                    assert!(
+                        ran.borrow().iter().any(|c| c == "wipefs --all /dev/vdc"),
+                        "{i} {json}: {:?}",
+                        ran.borrow()
+                    );
+                    assert!(gate.is_empty(), "{i} {json}: {gate:?}");
+                    continue;
+                }
+                assert_eq!(code, EXIT_PLAN_PROBLEMS, "{i} {json}: {out}{err}");
+                assert!(
+                    format!("{out}{err}").contains("--erase /dev/vdc"),
+                    "{i} {json}: {out}{err}"
+                );
+                assert!(ran.borrow().is_empty(), "{i} {json}: {:?}", ran.borrow());
+                assert_eq!(
+                    std::fs::read(t.p("/dev/vdc")).unwrap(),
+                    before,
+                    "{i} {json}"
+                );
+                assert_eq!(
+                    (
+                        erase_required,
+                        format!("{out}{err}").contains("isn't blank")
+                    ),
+                    (outcome == Then::Gate, outcome == Then::NotBlank),
+                    "{i} {json}: {gate:?} {out}{err}"
+                );
+            }
+        }
+    }
+
     /// Audit Batch 6 re-check, exec-1 J1: the format stage stopped just
     /// before `btrfs subvolume set-default` (its last mkfs done), under
     /// --json and in text mode.  Nothing is open and every filesystem's

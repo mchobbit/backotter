@@ -327,6 +327,13 @@ pub struct Problem {
     pub guid: Option<String>,
     /// `zfs_stale_pool`'s: the imported pool's GUID, the one the backup has.
     pub live_guid: Option<String>,
+    /// `zfs_stale_pool`'s, for a pool on LUKS or md (review-today P-5):
+    /// the container under it whose wipe erases it (`crypto_LUKS`,
+    /// `linux_raid_member`) ...
+    pub container: Option<String>,
+    /// ... and the device of the target disk that holds it now (kernel
+    /// name).
+    pub container_at: Option<String>,
 }
 
 /// A plan problem from bko-holt's JSON (holt-json.md, "Plan problems").
@@ -347,6 +354,8 @@ fn problem(p: &Value) -> Problem {
         pool: st(p, "pool"),
         guid: st(p, "guid"),
         live_guid: st(p, "live_guid"),
+        container: st(p, "container"),
+        container_at: st(p, "container_at"),
     }
 }
 

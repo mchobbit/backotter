@@ -1784,6 +1784,12 @@ mod tests {
         let pr = target::prepare(&l, &fit_opts(&["--fit", "vda=fill-lv"]), &s);
         let p = pr.mapping.problems.iter().find(|p| p.code == ProblemCode::FittedOtherPct).expect("fitted_other_pct");
         assert_eq!((p.str_field("flag"), p.str_field("partition")), (Some("--fit vda=fill"), Some("vda3")));
+        // Either fit changes vg0 (its PV's size; fill-lv its root LV too):
+        // load writes it at the dump's seqno (commands.rs, `restore_seqno`).
+        assert_eq!(pr.mapping.fitted_vgs, vec!["vg0".to_string()]);
+        let pr = target::prepare(&l, &fit_opts(&["--fit", "vda=fill"]), &s);
+        assert_eq!(pr.mapping.fitted_vgs, vec!["vg0".to_string()]);
+        assert!(target::prepare(&l, &fit_opts(&[]), &s).mapping.fitted_vgs.is_empty());
         // fill-lv made it: fill is told.
         let (_t, s) = at(Some(new));
         let (_, out, _) = run(&l, &fit_opts(&["--fit", "vda=fill-lv"]), &s);

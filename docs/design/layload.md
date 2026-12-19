@@ -273,6 +273,25 @@ live on.
   runs sees the group's own PVs only (`--devicesfile "" --devices PV,...`),
   so a group elsewhere on the machine, or a PV with one of the group's
   UUIDs on another disk, is never what it acts on.
+  The seqno: vgcfgrestore commits the file's seqno + 1, and each of close's
+  `lvchange`s (read-only, activation skip) one more (lvm2 2.03.31).  The
+  restored root's `/etc/lvm/backup/VG` is the source's, at the source's
+  seqno, and the first LVM command on the restored system that sees the
+  group at another (its boot's `vgchange -aay --autoactivation event`, even
+  a `vgs`) archives that file and the group in `/etc/lvm/archive`, making
+  the directory, and writes the backup anew (LVM's `check_current_backup`;
+  BackShot1, Xubuntu 26.04 on x13).  So the file's seqno is the source's
+  less one and less close's lvchanges, at least 0, and close checks the group's
+  seqno after them, before `vgchange -an`: a warning, on the terminal and
+  in the log, where it isn't the source's (the rescue system's LVM may
+  commit otherwise; a resumed load's open and close add to it) or where
+  `vgs` fails, never a failure.  Two kinds of group keep the dump's seqno in the file, and come
+  out above the source's, unchecked: one with thin pools (`lvcreate`
+  commits a pool or a thin LV two or three times), and one the fit changed
+  (its PVs' sizes, a fill-lv's LV: the restored backup describes the group
+  before the fit, and a seqno other than its own is what makes LVM write it
+  anew).  Not counted either: the restore stage's thin snapshots, and a
+  resumed load's open and close, which runs close's lvchanges again.
   Thin pools (Vanilla OS's `vos-root`, Proxmox's `pve/data`:
   docs/design/vanillaos.md, Decision 3) are left out of that metadata
   file: the pool, its `_tdata`/`_tmeta`, `lvol0_pmspare` and its thin LVs.

@@ -823,7 +823,11 @@ python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$tree_layout" 2>/de
 TREE_BASELINE=$RUN/layout.json
 make_tree "$disk" "$tree_layout"
 must python3 "$HERE/bs1-manifest" "$TREE" "$ATTEMPT/manifest-after.tsv"
-python3 "$HERE/bs1-manifest" --compare "$RUN/baseline/manifest.tsv" "$ATTEMPT/manifest-after.tsv" ${reformatted:+"$reformatted"} 2>&1 | tee "$ATTEMPT/compare.txt" | tee -a "$LOG" | tail -n 40
+# --lvm: the dumps say which volume groups load left above the source's
+# seqno (a thin pool, a fit), whose LVM backup and archive may be written
+# anew (bs1-manifest's lvm_groups); any other group's must stay as it was.
+python3 "$HERE/bs1-manifest" --compare "$RUN/baseline/manifest.tsv" "$ATTEMPT/manifest-after.tsv" ${reformatted:+"$reformatted"} \
+    --lvm "$RUN/layout.json" "$ATTEMPT/after.json" 2>&1 | tee "$ATTEMPT/compare.txt" | tee -a "$LOG" | tail -n 40
 [[ ${PIPESTATUS[0]} -eq 0 ]] || { say "  FAIL  files differ outside what a boot changes (compare.txt)"; fails=$((fails + 1)); }
 
 # TrueNAS: the manifest leaves the middleware's database's bytes alone (a

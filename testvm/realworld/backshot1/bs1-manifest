@@ -5,9 +5,12 @@ bs1-manifest ROOT OUT.tsv [--layout LAYOUT]
                                      every file under ROOT, with a checksum
                                      (LAYOUT: bko-holt dump's, for SteamOS's
                                      copied-up entries, below)
-bs1-manifest --compare OLD NEW [--reformatted]
+bs1-manifest --compare OLD NEW [--reformatted] [--lvm LAYOUT AFTER]
                                      differences; exit 1 if any isn't expected
-                                     (--reformatted: after bs1-restore --reformat)
+                                     (--reformatted: after bs1-restore --reformat;
+                                     --lvm: the source's and the restored system's
+                                     bko-holt dumps, for the volume groups whose
+                                     LVM backup may be written anew: lvm_groups)
 bs1-manifest --db-dump DB OUT        an SQLite database's schema and rows, sorted
 bs1-manifest --db-compare OLD NEW    two of those; exit 1 if they differ
                                      (TrueNAS's freenas-v1.db, TRUENAS_DB_VOLATILE)
@@ -226,7 +229,8 @@ EXPECTED = [
     # mounted at /swapfile), in use at backup time and written anew by
     # systemd-swap at every boot (docs/design/biglinux.md, BL6).
     "swapfile/*",
-    "etc/lvm/archive/*", "etc/lvm/backup/*", "etc/lvm/devices/*", "etc/selinux/*/active/*", ".autorelabel",
+    # (Not etc/lvm/backup or etc/lvm/archive: lvm_ok has them.)
+    "etc/lvm/devices/*", "etc/selinux/*/active/*", ".autorelabel",
     # bs1-adopt removes these, and some systems make them again at boot.  Not the
     # ed25519 key: that one has to stay what it was.
     "etc/ssh/ssh_host_rsa_key*", "etc/ssh/ssh_host_ecdsa_key*", "etc/ssh/ssh_host_dsa_key*",
@@ -376,8 +380,9 @@ QOL_EXPECTED = ["etc/group", "etc/group-", "etc/gshadow", "etc/gshadow-", QOL_TR
 # users' passwords and SSH keys, make the host keys anew (ssh_deletekeys),
 # set the locale and timezone, and the installer's cloud-config turns it off
 # after; Python compiles the modules it imported first; snapd seeds its
-# snaps (their units, the root's snap dirs); multipathd and LVM make their
-# directories at their first start (ubuntu26-luks: 48 added, 8 changed).
+# snaps (their units, the root's snap dirs); multipathd makes its
+# directories at its first start (ubuntu26-luks: 48 added, 8 changed), and
+# LVM's are lvm_ok's (a baseline without etc/lvm/backup/VG: its own rule).
 CLOUD_INIT_INSTANCES = "var/lib/cloud/instances/"
 CLOUD_INIT_FIRST = [
     "etc/cloud/cloud-init.disabled", "etc/ssh/sshd_config.d/50-cloud-init.conf", "etc/ssh/ssh_host_*",
@@ -385,8 +390,28 @@ CLOUD_INIT_FIRST = [
     "etc/timezone", "etc/localtime", "etc/locale.conf", "etc/locale.gen", "usr/lib/locale/locale-archive",
     "usr/lib/python3*/__pycache__*",
     "etc/systemd/system/*.wants/snap.*", "root/snap", "root/snap/*",
-    "etc/multipath", "etc/multipath/*", "etc/lvm/archive", "etc/lvm/backup", "root/.cache",
+    "etc/multipath", "etc/multipath/*", "root/.cache",
 ]
+# LVM's metadata backup and archive (lvm_ok).  bko-holt's load restores a
+# volume group at the source's seqno (docs/design/layload.md, "LVM: from
+# metadata"), so the restored /etc/lvm/backup/VG, the source's, is current,
+# and LVM writes neither it nor etc/lvm/archive.  At another seqno the first
+# LVM command that runs its check_current_backup (a boot's autoactivation on
+# Ubuntu 26.04, Rocky, Alma, Gentoo, Tumbleweed: BackShot1 with bko-holt
+# before fix/lvm-pv-used, every group one above the source's) archives the
+# old backup and the group into etc/lvm/archive/VG_NNNNN-N.vg, making the
+# directory, and writes the backup anew.  So those paths may differ only:
+# - for a group whose backup the baseline lacks (an installer's disk whose
+#   system never wrote one: Debian 13, Mint, Pop!_OS and elementary had none
+#   and got none; where one is made, it can't be told from the restore's);
+# - for a group lvm_groups names from the dumps (bs1-verify's --lvm: the
+#   source's layout.json and the restored system's after.json): one with a
+#   thin pool, one the fit changed (--fit-largest: a PV's size or extents,
+#   an LV's size), and one whose seqno is too small for load to keep, all
+#   of which load leaves above the source's seqno.
+# The directories themselves may be added only where such a group is.
+LVM_BACKUP, LVM_ARCHIVE = "etc/lvm/backup", "etc/lvm/archive"
+LVM_ARCHIVED = re.compile(r"(.+)_[0-9]+-[0-9]+\.vg")
 # sshd's first start makes every host key type there is none of (ssh-keygen
 # -A: Arch's sshdgenkeys.service, arch-gptauto's ed25519 and
 # mldsa44_ed25519).  Only with no host key in the baseline: a key it has
@@ -3028,7 +3053,71 @@ def without_btrfs_xattrs(row):
     return row[:6] + [",".join(kept) or "-"] + row[7:]
 
 
-def compare(old_path, new_path, reformatted=False):
+def lvm_groups(layout_path, after_path):
+    """{VG: why load left it above the source's seqno} from the source's dump
+    (LAYOUT_PATH, the run's layout.json) and the restored system's
+    (AFTER_PATH, bs1-verify's after.json); and a line per group saying its
+    seqno on both sides.  A group with a thin pool (lvcreate commits it
+    more than once), one the fit changed (its PV's size or extents, an LV's
+    size: load's Fit::vgs), and one whose source seqno is below
+    vgcfgrestore's commit and close's lvchanges (read-only and
+    ACTIVATION_SKIP LVs, one each).  A dump that can't be read names none."""
+    def groups(path):
+        try:
+            with open(path) as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            return None
+        return {g.get("name"): g for g in ((d.get("storage") or {}).get("lvm") or {}).get("volume_groups") or []
+                if isinstance(g, dict) and g.get("name")}
+    src, dst = groups(layout_path), groups(after_path)
+    if src is None or dst is None:
+        return {}, [f"LVM: {path} unreadable, so no group is excused" for path, g in ((layout_path, src), (after_path, dst)) if g is None]
+    free, lines = {}, []
+    for name, g in sorted(src.items()):
+        h = dst.get(name) or {}
+        lvs = g.get("logical_volumes") or []
+        sizes = lambda vg: ([(p.get("id"), p.get("dev_size_bytes"), p.get("pe_count")) for p in vg.get("physical_volumes") or []],
+                            sorted((lv.get("name") or "", lv.get("size_bytes") or 0) for lv in vg.get("logical_volumes") or []))
+        writes = 0
+        for lv in lvs:
+            flags = list(lv.get("status") or []) + list(lv.get("flags") or [])
+            writes += ("ACTIVATION_SKIP" in flags) + (lv.get("status") is not None and "WRITE" not in flags)
+        seq = g.get("seqno")
+        if any(s.get("type") == "thin-pool" for lv in lvs for s in lv.get("segments") or []):
+            free[name] = "a thin pool"
+        elif h and sizes(g) != sizes(h):
+            free[name] = "fitted"
+        elif isinstance(seq, int) and seq < 1 + writes:
+            free[name] = f"seqno {seq} below load's {1 + writes}"
+        lines.append(f"LVM: {name}: seqno {seq} in the source's dump, {h.get('seqno', '(no such group)')} restored"
+                     + (f"; {free[name]}, so LVM may write its backup and archive anew" if name in free else ""))
+    return free, lines
+
+
+def lvm_ok(rel, label, old, new, free):
+    """Whether REL's difference (LABEL: missing, added, changed, xattrs) is
+    LVM's own writing of its metadata backup or archive (LVM_BACKUP's
+    comment): a file of a group in FREE (lvm_groups), or of one whose
+    backup OLD, the baseline, lacks; either directory added, only with such
+    a group's file in it in NEW, the restored system's rows, or where the
+    baseline has no etc/lvm/backup at all (an LVM that never wrote one
+    makes both, empty, at its first start: Ubuntu's first boot, Q40)."""
+    def loose(vg):
+        return vg in free or f"{LVM_BACKUP}/{vg}" not in old
+
+    def file_ok(path):
+        top, _, name = path.rpartition("/")
+        if top == LVM_BACKUP:
+            return label != "missing" and loose(name)   # (LVM never deletes a backup)
+        m = LVM_ARCHIVED.fullmatch(name) if top == LVM_ARCHIVE else None
+        return bool(m) and loose(m.group(1))
+    if rel in (LVM_BACKUP, LVM_ARCHIVE):
+        return label == "added" and (LVM_BACKUP not in old or any(p.startswith(rel + "/") and file_ok(p) for p in new))
+    return file_ok(rel)
+
+
+def compare(old_path, new_path, reformatted=False, lvm=None):
     (old, odef), (new, ndef) = read(old_path), read(new_path)
     if reformatted:
         old = {p: without_btrfs_xattrs(r) for p, r in old.items()}
@@ -3147,6 +3236,9 @@ def compare(old_path, new_path, reformatted=False):
               f"the boot records ({' '.join(sorted(oc)) or 'none in the baseline'}) may change only in {' '.join(STEAMOS_CONF_KEYS)}; "
               f"each /etc upper root's {OVL_ORIGIN} only from naming its own lower /etc to naming it ({OVL_MARK}), and so each "
               f"copied-up entry's that the dump paired; one it didn't pair kept as it was, naming no inode as restored")
+    lvm_free, lvm_lines = lvm_groups(*lvm) if lvm else ({}, [])
+    for line in lvm_lines:
+        print(line)
     cloud_first = (not any(p.startswith(CLOUD_INIT_INSTANCES) for p in old)
                    and any(p.startswith(CLOUD_INIT_INSTANCES) for p in new))
     keys_first = (not any(fnmatch.fnmatch(p, SSH_HOST_KEYS) for p in old)
@@ -3154,7 +3246,7 @@ def compare(old_path, new_path, reformatted=False):
     first_boot = (CLOUD_INIT_FIRST if cloud_first else []) + ([SSH_HOST_KEYS] if keys_first else [])
     if cloud_first:
         print(f"first boot: cloud-init's first instance came after the backup (none in the baseline), so its work, "
-              f"snapd's seeding and multipathd's and LVM's first starts are expected: {' '.join(CLOUD_INIT_FIRST)}")
+              f"snapd's seeding and multipathd's first start are expected: {' '.join(CLOUD_INIT_FIRST)}")
     if keys_first:
         print(f"first boot: the baseline has no SSH host key, so those sshd's first start made are expected: {SSH_HOST_KEYS}")
     updated_first = all(p not in old and p in new for p in UPDATE_STAMPS)
@@ -3286,6 +3378,7 @@ def compare(old_path, new_path, reformatted=False):
                        and not (label == "changed" and tn_changed_ok(p, old[p], new[p], tn_changed))
                        and not (label in ("added", "changed") and any(fnmatch.fnmatch(p, pat) for pat in abroot_expected))
                        and not gcov_ok(label, p, old, new)
+                       and not lvm_ok(p, label, old, new, lvm_free)
                        and not (label in ("added", "changed") and SNAPPER_FILELIST.fullmatch(p))
                        and not (reformatted and any(fnmatch.fnmatch(p, pat) for pat in REFORMAT_EXPECTED))
                        and not (label == "xattrs" and (relabeled_boot(p, old[p], new[p]) or p in compressed
@@ -3364,8 +3457,16 @@ def db_compare(old_path, new_path, volatile=TRUENAS_DB_VOLATILE):
 
 def main():
     a = sys.argv[1:]
-    if len(a) in (3, 4) and a[0] == "--compare" and a[3:] in ([], ["--reformatted"]):
-        return compare(a[1], a[2], reformatted=a[3:] == ["--reformatted"])
+    if len(a) >= 3 and a[0] == "--compare":
+        rest, reformatted, lvm = a[3:], False, None
+        while rest:
+            if rest[0] == "--reformatted":
+                reformatted, rest = True, rest[1:]
+            elif rest[0] == "--lvm" and len(rest) >= 3 and lvm is None:
+                lvm, rest = (rest[1], rest[2]), rest[3:]
+            else:
+                sys.exit(__doc__)
+        return compare(a[1], a[2], reformatted=reformatted, lvm=lvm)
     if len(a) == 3 and a[0] == "--db-dump":
         db_dump(a[1], a[2])
         return 0

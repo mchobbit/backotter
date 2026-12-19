@@ -3062,7 +3062,58 @@ fn tags_of(v: &Value) -> Option<Value> {
 /// vgcfgrestore puts them back.  Err when the group's, a PV's or an LV's name
 /// isn't one LVM would make (`sys::safe_lvm_name`): the group's names a
 /// file under `RUN_DIR/lvm`, and all of them are LVM's argv (ext-audit 001).
+/// At the dump's seqno; load writes `vg_metadata_at` (`restore_seqno`).
 pub fn vg_metadata(vg: &Value) -> Result<String, String> {
+    vg_metadata_at(vg, num(vg, "seqno").unwrap_or(1))
+}
+
+/// The seqno of the metadata file vgcfgrestore reads, so that the group
+/// comes out at the source's own SOURCE after vgcfgrestore and the WRITES
+/// metadata changes that follow it: each commits once more (vgcfgrestore
+/// writes the file's seqno + 1, an lvchange of a flag + 1; LVM 2.03.31).
+/// Not one more: the restored root's /etc/lvm/backup/VG is the source's, at
+/// SOURCE, and the first LVM command on the restored system that sees the
+/// group at another seqno (its boot's `vgchange -aay --autoactivation
+/// event`, even a `vgs`) archives that file and the group into
+/// /etc/lvm/archive, which it makes, and writes the backup anew (LVM's
+/// check_current_backup; BackShot1, Xubuntu 26.04 on x13).  0 at the least.
+pub(crate) fn restore_seqno(source: Option<u64>, writes: u64) -> u64 {
+    source.unwrap_or(1).saturating_sub(1 + writes)
+}
+
+/// Close's check that volume group NAME (its PVs DEVICES) ends at the
+/// source's seqno WANT, the last of its metadata commits done: a warning
+/// (on the terminal too: `warns`) where it doesn't, or where vgs fails,
+/// never a failure.  The commits `restore_seqno` counts are lvm2 2.03.31's;
+/// the rescue system's LVM may commit otherwise, and a resumed load's open
+/// and close run the lvchanges again, which it doesn't count.
+pub(crate) fn seqno_check(name: &str, devices: &str, want: u64) -> Cmd {
+    let vgs = lvm_argv("vgs", devices, &["--noheadings", "-o", "vg_seqno", name])
+        .iter()
+        .map(|w| shell_quote(w))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let failed = shell_quote(&format!(
+        "warning: volume group {name}: vgs failed, so its seqno isn't checked against the source's {want}"
+    ));
+    let differs = shell_quote(&format!(
+        "warning: volume group {name} is at seqno %s, not the source's {want} (a resumed load's open and close add to it, or this LVM commits otherwise than bko-holt counts): the restored /etc/lvm/backup/{name} is at {want}, so the restored system's first LVM command writes that file anew and archives it in /etc/lvm/archive\\n"
+    ));
+    Cmd::new(&[
+        "sh",
+        "-c",
+        &format!(
+            "n=$({vgs}) || {{ echo {failed} >&2; exit 0; }}; n=$(echo $n); [ \"$n\" = {want} ] || printf {differs} \"$n\" >&2; true"
+        ),
+    ])
+    .warns()
+    .why(format!(
+        "volume group {name}: at the source's seqno {want}, as its restored /etc/lvm/backup has it"
+    ))
+}
+
+/// `vg_metadata` with SEQNO for the group's seqno.
+pub(crate) fn vg_metadata_at(vg: &Value, seqno: u64) -> Result<String, String> {
     use crate::json::Obj;
     let lvm_name = |what: &str, n: String| {
         if crate::sys::safe_lvm_name(&n) {
@@ -3174,7 +3225,7 @@ pub fn vg_metadata(vg: &Value) -> Result<String, String> {
     }
     let body = Obj::new()
         .set("id", vg.get("id").cloned().unwrap_or(Value::Null))
-        .set("seqno", num(vg, "seqno").unwrap_or(1))
+        .set("seqno", seqno)
         .set("format", s(vg, "format").unwrap_or("lvm2".into()))
         .set(
             "status",
@@ -4819,6 +4870,8 @@ impl Builder<'_> {
             "700",
             &format!("{RUN_DIR}/lvm"),
         ]));
+        // (Its seqno is set below, once the plan's later writes are known.)
+        let text_at = out.len();
         out.push(Cmd::write_file(&file, text).why(format!(
             "volume group {name}: its metadata, for pvcreate and vgcfgrestore"
         )));
@@ -5048,11 +5101,45 @@ impl Builder<'_> {
                 out.extend(auto_off(&l.name));
             }
         }
+        // The group's seqno after this plan, the source's (`restore_seqno`):
+        // the file's is one short of it for vgcfgrestore's commit and one
+        // more for each of close's lvchanges (a read-only LV's, an
+        // ACTIVATION_SKIP LV's), at least 0, so a source seqno too small
+        // for them leaves the group above it.  (Close runs each only where
+        // `lvs` finds its LV, `lv_flag_closer`: on a load that got this far
+        // all of them, since vgcfgrestore made every LV they name; one that
+        // stopped earlier has no group to check.)  Not with thin pools:
+        // lvcreate commits a pool or a thin LV two or three times (a new
+        // spare), as the LVM version has it.  Nor where the fit changed the group
+        // (`Mapping::fitted_vgs`): there the restored /etc/lvm/backup
+        // describes the group before the fit, and a seqno other than its
+        // own is what makes LVM write it anew.  Both keep the dump's seqno
+        // in the file and come out above the source's.  Not counted: the
+        // restore stage's thin snapshots (rawvol.rs), and a resumed load's
+        // open and close, which run a read-only LV's and an ACTIVATION_SKIP
+        // LV's lvchanges again.
+        let source = num(vg, "seqno");
+        let exact = thin.pools.is_empty() && !self.names.mapping.fitted_vgs.contains(&name);
+        if exact {
+            let writes = later
+                .iter()
+                .filter(|c| c.argv.first().is_some_and(|a| a == "lvchange"))
+                .count() as u64;
+            match vg_metadata_at(vg, restore_seqno(source, writes)) {
+                Ok(t) => out[text_at].stdin = Some(t),
+                Err(e) => self.problems.push(format!("volume group {name:?}: {e}")),
+            }
+        }
         self.closers.push(settled_unless_gone(
             &lvm_argv("vgs", &devices, &[&name]),
             &format!("volume group {name}: not found, nothing to deactivate"),
             &lvm_argv("vgchange", &devices, &["--activate", "n", &name]),
         ));
+        // (Closers run last first: this after close's lvchanges, before the
+        // group's vgchange -an.)
+        if let Some(want) = source.filter(|_| exact) {
+            self.closers.push(seqno_check(&name, &devices, want));
+        }
         // open: the PVs read back, close's read-only LVs writable again,
         // the group active (load/open.rs).
         let read_only: Vec<String> = later

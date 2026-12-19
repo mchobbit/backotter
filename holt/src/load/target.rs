@@ -508,6 +508,9 @@ pub struct Mapping {
     /// backup's files under it go back into it (`windows_found`; audit
     /// r2stacks-2).
     pub windows_found: Vec<String>,
+    /// The volume groups whose metadata the fit changed (`fit::Fit::vgs`):
+    /// load writes them at the dump's seqno, not the source's.
+    pub fitted_vgs: Vec<String>,
 }
 
 /// The in-core name a layout's pool takes when the name is taken here.
@@ -2564,6 +2567,7 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
             })
             .collect();
         fit = fit::fit_each(&src.v, &targets);
+        mapping.fitted_vgs = fit.vgs(&src.v);
         mapping.problems.extend(fit.problems.iter().cloned());
         mapping.notes.extend(fit.notes.iter().cloned());
         for d in &fit.new_end {

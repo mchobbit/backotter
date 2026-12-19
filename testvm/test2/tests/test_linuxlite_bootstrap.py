@@ -1037,6 +1037,7 @@ def language_chain(lang):
 
 KNOWN_LINE = "user@110.service loaded failed failed User Manager for UID 110"
 PAM_LINE = "user@110.service: Failed to set up PAM session: Operation not permitted"
+CHKPWD_LINE = "could not obtain user info (lightdm)"
 
 
 class RehearsalChecks(unittest.TestCase):
@@ -1071,13 +1072,16 @@ class RehearsalChecks(unittest.TestCase):
         self.assertIn('cmp -s "$W/linuxlite-locale.want" "$W/linuxlite-locale.conf"', QTEXT)
         self.assertNotIn("wc -l </etc/locale.conf", QTEXT)
 
-    def known_failed(self, passwd_field="x", shadow=False, journal=PAM_LINE):
+    def known_failed(self, passwd_field="x", shadow=False, journal=PAM_LINE, chkpwd=CHKPWD_LINE):
+        # Run 3's journal (cage, 2026-12-11): unix_chkpwd's line, then
+        # (systemd)'s; the stub journalctl gives unix_chkpwd's for -t.
         t = Path(tempfile.mkdtemp(prefix="ll-known-"))
         self.addCleanup(shutil.rmtree, t, True)
         (t / "bin").mkdir()
         stubs = {"id": "echo 110",
                  "getent": f"echo 'lightdm:{passwd_field}:110:122:Light Display Manager:/var/lib/lightdm:/bin/false'",
-                 "journalctl": f"printf '%s\\n' 'something else' '{journal}'"}
+                 "journalctl": (f"case \"$*\" in *'-t unix_chkpwd'*) printf '%s\\n' '{chkpwd}' ;;"
+                                f" *) printf '%s\\n' 'something else' '{chkpwd}' '{journal}' ;; esac")}
         for name, body in stubs.items():
             (t / "bin" / name).write_text(f"#!/bin/sh\n{body}\n")
             os.chmod(t / "bin" / name, 0o755)
@@ -1095,6 +1099,9 @@ class RehearsalChecks(unittest.TestCase):
         self.assertEqual(self.known_failed(shadow=True), "")
         self.assertEqual(self.known_failed(passwd_field="!"), "")
         self.assertEqual(self.known_failed(journal="user@110.service: Main process exited, code=exited, status=1/FAILURE"), "")
+        # PAM refused for another reason than lightdm's missing shadow entry.
+        self.assertEqual(self.known_failed(chkpwd="something else"), "")
+        self.assertIn('journalctl -b -o cat -t unix_chkpwd | grep -qx "could not obtain user info (lightdm)"', QTEXT)
 
     def test_other_failed(self):
         t = Path(tempfile.mkdtemp(prefix="ll-failed-"))

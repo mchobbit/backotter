@@ -121,14 +121,18 @@ checkv() {
     if "$@"; then echo "  ok    $name"; else echo "  FAIL  $name"; fails+=("$name"); found "$show"; fi
 }
 # KNOWN_FAILED (run as root on the guest): the one failed unit the image
-# itself makes on every boot (docs/design/linuxlite.md, "The image"), printed
-# as `systemctl --failed --plain --no-legend` prints it, and only while its
-# cause holds: LightDM's greeter user lightdm says "x" in /etc/passwd and the
-# image has no /etc/shadow, so pam_unix's account step (unix_chkpwd: "could
-# not obtain user info") refuses systemd-user's PAM session and
-# user@<lightdm's UID>.service fails; the journal must say so.  Any other
-# failed unit, or this one for another reason, still fails the boot.
+# itself makes on every boot (docs/design/linuxlite.md, "Verified facts about
+# the image"; run 3), printed as `systemctl --failed --plain --no-legend`
+# prints it, and only while its cause holds: LightDM's greeter user lightdm
+# says "x" in /etc/passwd and the image has no /etc/shadow, so when logind
+# starts the greeter's user@<lightdm's UID>.service, common-account's
+# pam_unix finds no shadow entry for lightdm (nss-systemd makes one for root
+# and nobody only), its helper unix_chkpwd says "could not obtain user info
+# (lightdm)", and systemd-user's PAM session is refused; the journal must say
+# both.  Any other failed unit, or this one for another reason, still fails
+# the boot.
 KNOWN_FAILED='u=$(id -u lightdm) && test "$(getent passwd lightdm | cut -d: -f2)" = x && test ! -e /etc/shadow &&
+    journalctl -b -o cat -t unix_chkpwd | grep -qx "could not obtain user info (lightdm)" &&
     journalctl -b -o cat | grep -qx "user@$u.service: Failed to set up PAM session: Operation not permitted" &&
     echo "user@$u.service loaded failed failed User Manager for UID $u"'
 # other_failed FAILED KNOWN: FAILED's lines (systemctl --failed's) but those

@@ -19,8 +19,12 @@ cryptroot's crypttab, and the rescue's zram0 didn't come back (both fixed,
 see "Where it is not the installer"). The second (cage, 2026-12-11) passed
 those and stopped at the users step's hash check, which asked `getent
 shadow` of an image with no `/etc/shadow` (fixed: the check reads the
-target's files, see "users"; not rerun yet). Nothing has touched the A100.
-Both wait for the user's approval.
+target's files, see "users"). The third (cage, 2026-12-11) installed
+(`BKO-LINUXLITE-INSTALL-OK`), booted the installed disk typed (GRUB and the
+two initramfs prompts) and passed about 40 checks and bs1-adopt (family A),
+but two checks of its own were wrong about the image: see "Open items"
+(fixed, not rerun yet). Nothing has touched the A100. Both wait for the
+user's approval.
 
 ## The ISO
 
@@ -61,7 +65,32 @@ Both wait for the user's approval.
 - `avahi-daemon` is installed but not enabled.
 - There is no `/etc/shadow` and no `/etc/gshadow` (only a 2020
   `shadow.org`); every `/etc/passwd` line says `x`, and `/etc/passwd` and
-  `/etc/group` are mode 664. `login.defs` has `ENCRYPT_METHOD YESCRYPT` and
+  `/etc/group` are mode 664. LightDM's greeter user is
+  `lightdm:x:110:122` (`/var/lib/lightdm`, `/bin/false`).
+- So **every boot of an install has one failed unit**,
+  `user@110.service` (the greeter's user manager, which logind starts for
+  LightDM's greeter session). common-account's `pam_unix` account step finds
+  no shadow entry for lightdm: there is no `/etc/shadow`, and nss-systemd
+  synthesizes one (`!*`) for root and nobody only, which is why root's
+  `user@0.service` and the boot's `su nobody` pass. Its helper `unix_chkpwd`
+  logs "could not obtain user info (lightdm)", systemd logs
+  "user@110.service: Failed to set up PAM session: Operation not permitted"
+  (status 224/PAM), and the boot ends `degraded`. The greeter itself starts
+  and works (its session is `lightdm-greeter`, `pam_permit` for account).
+  Nothing the installer does makes an `/etc/shadow`: unpackfs copies the
+  ISO's squashfs (`unpackfs.conf`: `/cdrom/casper/filesystem.squashfs`),
+  useradd and usermod keep the hash in `/etc/passwd`, and `users.conf` has
+  `setRootPassword: false`. Seen on the rehearsal's third run (its journal,
+  read from the disk read-only); the squashfs and those configs read from
+  the ISO as data. The rehearsal accepts exactly this unit, and only while
+  that cause holds (`KNOWN_FAILED`).
+- The image's `/etc/init.d/LiteDistroBuilder-firstboot` (SysV, run once on
+  the installed system's first boot, then `update-rc.d ... remove`) runs
+  `sed -i ... /etc/shadow` (fails: "can't read /etc/shadow") and rewrites
+  the mirror in `/etc/apt` (fails on `ubuntu.sources`, which
+  choose-apt-mirror.sh made immutable: "cannot rename ... Operation not
+  permitted"). Both failures are the stock install's; the script leaves
+  them be. `login.defs` has `ENCRYPT_METHOD YESCRYPT` and
   no `YESCRYPT_COST_FACTOR`; `nsswitch.conf` says `files systemd` for
   passwd, group and shadow. shadow 4.17.4 (`passwd 1:4.17.4-2ubuntu3`).
 - NetworkManager manages every device. Netplan has renderer networkd and no
@@ -148,7 +177,12 @@ key order (localeConf is a QMap), written through the image's
 so the "Locales enabled by Calamares" block holds only
 `fr_FR.UTF-8 UTF-8`; locale-gen builds both. The script stops if the
 image's SUPPORTED loses fr_FR.UTF-8 or gains an en_FR. Boot and unlock do
-not depend on it: the shellprocess helpers read only LANG.
+not depend on it: the shellprocess helpers read only LANG. Later,
+shellprocess's `calamares-write-language-chain.sh` appends
+`LANGUAGE=en_US:en` (from LANG: `en_US:en` for English, else
+`xx_YY:xx:en`) to `/etc/default/locale`, so through the link the installed
+`locale.conf` has eleven lines: LANG, the nine `LC_*`, then LANGUAGE (run
+3's disk, byte for byte).
 
 **keyboard** (X11 live session, so `useLocale1` is false and the module
 writes the files itself; `SetKeyboardLayoutJob.cpp`):
@@ -464,8 +498,9 @@ The four boots:
    - fstab, crypttab and openswap.conf;
    - the initramfs's crypttab;
    - GRUB's settings, the ESP, the keyboard files (`vconsole.conf` still
-     the link, no `KEYMAP=`), the locale (LANG en_US, `LC_*` fr_FR, both
-     built) and LightDM;
+     the link, no `KEYMAP=`), the locale (`locale.conf` whole: LANG en_US,
+     the nine `LC_*` fr_FR, then `LANGUAGE=en_US:en`; both built) and
+     LightDM;
    - the targets and units;
    - no installer package, `ubuntu.sources` immutable;
    - tester's yescrypt hash (`$y$j9T$`, from passwd, or shadow when
@@ -483,13 +518,20 @@ The four boots:
    (run from a copy in `/run`), and the passphrase in no file of `/etc`,
    `/root`, `/var/log` or `/boot`.
 
-Each later boot also checks:
+Each installed boot (2 to 4) also checks:
 
-- it finished with no failed unit;
+- it finished with no failed unit but the image's own
+  `user@<lightdm's UID>.service`, and that only while its cause holds
+  (see "Verified facts about the image");
 - `/` is on `luks-<UUID>`;
 - GRUB asked on the console;
 - the passphrase is not in the console log;
 - the firmware booted its NVMe entry.
+
+A failed check prints what it found (`found:` lines; never the
+passphrase, a key or a password hash), and each installed boot leaves its
+warnings (`NAME-journal-warnings.txt`) and its failed units' status
+(`NAME-failed-status.txt`) in the work dir.
 
 How to run it (after approval). Pick the host with `testvm/pick-host
 --reserve 8 12 --guest ...`. The ISO is on Czerny only. Czerny is small
@@ -561,10 +603,19 @@ items.
   asked `getent shadow tester`, and the image has no `/etc/shadow`, so
   shadow's chpasswd wrote the hash to `/etc/passwd` and getent found no
   line (found from the image's files and shadow's rules; the run's disk
-  wasn't opened). Fixed: the check reads the files; not rerun.
-  Nothing here has been checked on a booted system: the GRUB prompt on
-  OVMF's serial console, the blind typing's timing behind Plymouth,
-  cryptroot's resume line in a built initramfs.
+  wasn't opened). Fixed: the check reads the files.
+  The third run (cage, 2026-12-11) installed, booted the installed disk
+  (GRUB's prompt on OVMF's serial console, then the two initramfs prompts
+  typed blind behind Plymouth), and passed the layout, LUKS, swap, fstab,
+  crypttab, the initramfs's `cryptroot/crypttab` (both volumes), GRUB, the
+  ESP, the keyboard, LightDM, the users and bs1-adopt (family A, twice). Two
+  checks failed, both wrong about the image, not the install (its disk
+  opened read-only afterwards): "no unit failed" met the image's own
+  `user@110.service` (see "Verified facts about the image"), and the locale
+  check wanted ten lines in `locale.conf`, which has eleven: it forgot
+  shellprocess's `LANGUAGE=en_US:en`. Fixed: the boot checks accept that
+  one unit only while its cause holds, and compare `locale.conf` whole.
+  Not rerun yet; boots 3 and 4 (after bs1-adopt) haven't run.
 - **`chattr +i` on `ubuntu.sources`** (choose-apt-mirror.sh). Does bko-holt's
   backup record the immutable flag, and its restore put it back? If not,
   verify should show a difference. Restore fidelity says it must be kept. To

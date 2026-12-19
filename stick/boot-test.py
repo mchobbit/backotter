@@ -348,6 +348,9 @@ AUTO_LOWMEM = {"bko-restore-ram": "bko.restore", "bko-backup-ram": "bko.stick-ba
 DRY_RUN_PATH = "other>bko-rescue-dry-run"
 DRY_RUN_TITLE = "BackOtter rescue (dry run)"
 DRY_RUN_ARG = "bko.dry-run"
+# The status line of the console before RT13 (its old menu first, no bko-rescue): such an image
+# has no dry run's entry, and still works (D7), so menu-dry-run doesn't want one there.
+PRE_RT13_STATUS = b"BackOtter rescue stick (placeholder console) on "
 HARNESS_PATHS = ("bko-restore-ram", "bko-backup-ram", "other>bko-restore-serial",
                  "other>bko-backup-serial") + HARMLESS
 # The automatic low-RAM mode's edge (boot-menu.md): MemTotal under 3.0 GiB, in KiB.
@@ -858,6 +861,17 @@ def menu_shape_checks(text: bytes) -> list[tuple[str, bool, str]]:
     out.append(("menu-paths", not missing, "missing: " + ", ".join(missing) if missing
                 else f"all {len(HARNESS_PATHS)} the harness boots"))
     return out
+
+
+def dry_run_gate(checks: list[tuple[str, bool, str]], log: bytes) -> list[tuple[str, bool, str]]:
+    """CHECKS with menu-dry-run passed, saying why, when LOG (the serial line's) shows the
+    console from before RT13: its status line, and neither bko-rescue's first screen nor plain
+    mode's first question.  An image built before RT13 has no dry run's entry (D7: older images
+    still work); an image since has one, and its console shows bko-rescue first."""
+    if PRE_RT13_STATUS not in log or re.search(RESCUE_FIRST, log) or re.search(PLAIN_FIRST, log):
+        return checks
+    return [(n, True, d + "; not wanted: the console is from before RT13 (its old menu, no bko-rescue)")
+            if n == "menu-dry-run" and not ok else (n, ok, d) for n, ok, d in checks]
 
 
 def grub_text(log: bytes) -> bytes:
@@ -1702,7 +1716,7 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
                 type_script(repo_vars(named_script(platform, "replug-checks.sh")) + DONE_LINE)
             results = [(n.decode(), s == b"ok", d.decode(errors="replace").strip()) for n, s, d in
                        re.findall(rb"BKO-CHECK (\S+) (ok|FAIL) ?(.*?)\r?\n", log_contents(log_path))]
-            results += host
+            results += dry_run_gate(host, log_contents(log_path))
             print(f"{mode} ({media}): reached login in {boot_s:.0f} s")
             all_ok = bool(results)
             for name, ok, detail in results:

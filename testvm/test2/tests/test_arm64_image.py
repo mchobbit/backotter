@@ -347,6 +347,21 @@ class BootMenuHarness(unittest.TestCase):
                     spec_menu().replace('"BackOtter rescue (dry run)"', '"Dry run"'),
                     spec_menu().replace("$bko_media nomodeset ---", "$bko_media nomodeset bko.dry-run ---")):
             self.assertFalse(dict((n, ok) for n, ok, _ in BT.menu_shape_checks(bad.encode()))["menu-dry-run"])
+        # An image from before RT13 (its console's old menu first) has no dry run's entry: not
+        # wanted there (D7).  One whose console shows bko-rescue first wants it.
+        no_dry = spec_menu().replace("--id bko-rescue-dry-run", "--id x")
+        checks = BT.menu_shape_checks(no_dry.encode())
+        old_log = b"BackOtter rescue stick (placeholder console) on backotter\r\n  1) Shell\r\nChoose [1-6]: "
+        new_log = (b"BackOtter rescue stick: the menu, on backotter\r\n\x1b[7m Arrows: move | s: shell | "
+                   b"L: lines | C: colour | P: plain\x1b[0m\r\nChoose [1-6]: ")
+        gated = dict((n, (ok, d)) for n, ok, d in BT.dry_run_gate(checks, old_log))
+        self.assertTrue(gated["menu-dry-run"][0], gated["menu-dry-run"])
+        self.assertIn("before RT13", gated["menu-dry-run"][1])
+        self.assertEqual([c for c in BT.dry_run_gate(checks, old_log) if c[0] != "menu-dry-run"],
+                         [c for c in checks if c[0] != "menu-dry-run"], "only menu-dry-run")
+        self.assertFalse(dict((n, ok) for n, ok, _ in BT.dry_run_gate(checks, new_log))["menu-dry-run"])
+        self.assertFalse(dict((n, ok) for n, ok, _ in BT.dry_run_gate(checks, old_log + new_log))["menu-dry-run"])
+        self.assertFalse(dict((n, ok) for n, ok, _ in BT.dry_run_gate(checks, b"login: "))["menu-dry-run"])
         gone = spec_menu().replace("--id bko-rescue-toram-serial", "--id x")
         checks = dict((n, (ok, d)) for n, ok, d in BT.menu_shape_checks(gone.encode()))
         self.assertEqual(checks["menu-paths"], (False, "missing: other>bko-rescue-toram-serial"))

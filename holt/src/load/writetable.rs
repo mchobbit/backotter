@@ -83,10 +83,16 @@ pub(crate) fn chs_bytes(v: &Value, k: &str) -> Option<[u8; 3]> {
     Some([b(0)?, b(1)?, b(2)?])
 }
 
-/// Whether CHS bytes C name cylinder 1023, the last CHS reaches: an entry
-/// that ends past it (most of them, on disks over 8 GiB) says so.
-pub(crate) fn chs_maxed(c: [u8; 3]) -> bool {
-    ((u16::from(c[1] & 0xc0) << 2) | u16::from(c[2])) == 1023
+/// The first LBA CHS can't address (1024 cylinders of 255 heads and 63
+/// sectors).
+pub(crate) const CHS_REACH: u64 = 1024 * 255 * 63;
+
+/// Whether an MBR entry's recorded CHS bytes for sector OLD still hold for
+/// sector NEW: the same sector, or both past CHS's reach, where each tool
+/// writes its own marker (fe ff ff, ff ff ff), which stays the source's.
+/// Otherwise they are computed again, as fdisk does.
+pub(crate) fn chs_still(old: u64, new: u64) -> bool {
+    old == new || (old >= CHS_REACH && new >= CHS_REACH)
 }
 
 /// A GPT's protective MBR's four entries, bytes 446..510 of sector 0, as
@@ -155,10 +161,11 @@ pub(crate) fn pmbr_area(entries: &[Value], src_total: u64, total: u64) -> PmbrAr
         let mut chs_end = chs_bytes(e, "chs_end");
         if ty == 0xee && total != src_total && start.saturating_add(len) >= src_total.min(1 << 32)
         {
+            let last = |n: u64| start.saturating_add(n.saturating_sub(1));
+            let old_end = last(len);
             len = total.saturating_sub(start).min(u64::from(u32::MAX));
-            let end = start.saturating_add(len.saturating_sub(1));
             // Past CHS's reach on both disks: the source's own bytes for it.
-            if !(chs_end.is_some_and(chs_maxed) && end >= 1024 * 255 * 63) {
+            if !chs_still(old_end, last(len)) {
                 chs_end = None;
             }
         }

@@ -1041,6 +1041,100 @@ class GcovChurn(unittest.TestCase):
         self.assertNotIn("gcov:", out)
 
 
+class FwupdConfMode(unittest.TestCase):
+    """fwupd makes its config 0640 at its first start, which
+    fwupd-refresh.timer, overdue, brought on at the restored system's boot
+    (Xubuntu 26.04.1 on x13, ubuntu-26.04-20261219-073928, R4): that mode
+    change alone is expected; any other change of the file is not."""
+
+    CONF = "etc/fwupd/fwupd.conf"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        p = put(self.root, self.CONF, "# use 'man 5 fwupd.conf' for documentation\n[fwupd]\n")
+        os.chmod(p, 0o644)
+        put(self.root, "etc/fwupd/remotes.d/lvfs.conf", "[fwupd Remote]\n")
+
+    def compare(self, change, xattrs=lambda p: "-"):
+        a = self.t / "a.tsv"
+        b = self.t / "b.tsv"
+        with mock.patch.object(M, "xattrs", lambda p: "-"):
+            M.write(str(self.root), str(a))
+            change()
+        with mock.patch.object(M, "xattrs", xattrs):
+            M.write(str(self.root), str(b))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b))
+        return rc, buf.getvalue()
+
+    def chmod(self, mode, rel=None):
+        return lambda: os.chmod(self.root / (rel or self.CONF), mode)
+
+    def test_0640_at_fwupds_start(self):
+        rc, out = self.compare(self.chmod(0o640))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("changed: 1, of which unexpected: 0", out)
+        self.assertIn("fwupd: its start made etc/fwupd/fwupd.conf 0640", out)
+
+    def test_another_mode_is_a_change(self):
+        for mode in (0o600, 0o644 | 0o002, 0o440, 0o4640):
+            with self.subTest(mode=oct(mode)):
+                rc, out = self.compare(self.chmod(mode))
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"changed: {self.CONF}", out)
+                self.assertNotIn("fwupd:", out)
+                os.chmod(self.root / self.CONF, 0o644)
+
+    def test_from_another_mode_is_a_change(self):
+        os.chmod(self.root / self.CONF, 0o664)
+        rc, out = self.compare(self.chmod(0o640))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"changed: {self.CONF}", out)
+
+    def test_other_bytes_too_is_a_change(self):
+        def change():
+            p = self.root / self.CONF
+            st = p.stat()
+            p.write_text("# use 'man 5 fwupd.conf' for documentation\n[fwupd]\nX\n")
+            os.chmod(p, 0o640)
+            os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"changed: {self.CONF}", out)
+
+    def test_a_new_mtime_too_is_a_change(self):
+        def change():
+            p = self.root / self.CONF
+            os.chmod(p, 0o640)
+            t = time.time() + 100
+            os.utime(p, (t, t))
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"changed: {self.CONF}", out)
+
+    def test_another_xattr_too_is_unexpected(self):
+        label = "security.selinux=" + base64.b64encode(b"system_u:object_r:etc_t:s0\x00").decode()
+        rc, out = self.compare(self.chmod(0o640), xattrs=lambda p: label if p.endswith("fwupd.conf") else "-")
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"xattrs: {self.CONF}", out)
+
+    def test_only_fwupd_conf(self):
+        rc, out = self.compare(self.chmod(0o640, "etc/fwupd/remotes.d/lvfs.conf"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("changed: etc/fwupd/remotes.d/lvfs.conf", out)
+
+    def test_rows(self):
+        a = ["0o100644", "0", "0", "51", "1773310113000000000", "a25bd457", "-"]
+        ok = lambda b: M.fwupd_conf_ok("changed", self.CONF, {self.CONF: a}, {self.CONF: b})
+        self.assertTrue(ok(["0o100640", *a[1:]]))
+        self.assertFalse(ok(["0o100640", "0", "1", *a[3:]]))
+        self.assertFalse(ok(["0o120777", *a[1:]]))
+        self.assertFalse(M.fwupd_conf_ok("added", self.CONF, {self.CONF: a}, {self.CONF: ["0o100640", *a[1:]]}))
+
+
 class SnapperFilelist(unittest.TestCase):
     """snapper's comparison of a snapshot pair, kept in the later snapshot's
     directory beside its info.xml: written whenever snapper compares the

@@ -558,7 +558,7 @@ impl Ctx<'_> {
         val: &str,
         at: Option<&str>,
     ) -> Option<(&Dev, Option<Ambiguous>)> {
-        let mounted = |d: &&Dev| self.mounts.iter().any(|m| m.devno == d.b.devno);
+        let mounted = |d: &&Dev| self.mounts.iter().any(|m| self.mount_of(sys, m, d));
         let pick = |want: &dyn Fn(&Dev) -> bool| {
             let first = self.devs.iter().find(|d| want(d));
             match first {
@@ -640,7 +640,7 @@ impl Ctx<'_> {
             at.is_some_and(|a| {
                 self.mounts
                     .iter()
-                    .any(|m| m.devno == d.b.devno && m.target == a)
+                    .any(|m| m.target == a && self.mount_of(sys, m, d))
             })
         };
         let in_use = |d: &&Dev| !d.b.holders.is_empty();
@@ -671,6 +671,21 @@ impl Ctx<'_> {
                 link,
             }),
         ))
+    }
+
+    /// Whether mount M is of D.  A btrfs mount's device number is the
+    /// filesystem's anonymous one (0:N), never its device's: its source
+    /// (the device it was mounted from) says.  Without that, a mounted
+    /// btrfs beside an idle thin snapshot of its LV (one UUID and label)
+    /// was no mounted one, and `tag` took udev's link, which the
+    /// snapshot's activation (the dump's own) moves to the snapshot: a
+    /// raw volume load writes back unmounted, so nothing was restored
+    /// into the mount point (audit b1 btrfs-thin rerun).
+    fn mount_of(&self, sys: &Sys, m: &Mount, d: &Dev) -> bool {
+        m.devno == d.b.devno
+            || (m.fstype == "btrfs"
+                && m.source.starts_with("/dev/")
+                && self.resolve(sys, &m.source).as_deref() == Some(d.b.name.as_str()))
     }
 
     /// Whether LOWER is under UPPER: one of its holders, theirs, and so on.

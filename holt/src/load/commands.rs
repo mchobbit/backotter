@@ -7931,6 +7931,30 @@ impl Builder<'_> {
             // A raw partition (crate::rawpart) has no filesystem until the
             // restore stage writes its image, and is written unmounted.
             if self.is_raw_volume(&src) && !self.is_raw_partition(&src) {
+                // A dump from before the b1 btrfs-thin rerun's fix took a
+                // mounted btrfs as mounted nowhere (its mount's device
+                // number is the filesystem's own), so of the btrfs on a
+                // thin origin and an idle thin snapshot of it (one UUID)
+                // fstab got the snapshot, a raw volume, by udev's link:
+                // what the backup has under FILE would be restored nowhere.
+                let made: Vec<String> = e
+                    .at(&["ambiguous", "devices"])
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|d| *d != src && !self.is_raw_volume(d) && self.names.dev(d).is_some())
+                    .map(str::to_string)
+                    .collect();
+                if !fell_back && !made.is_empty() {
+                    let spec = s(e, "spec").unwrap_or_default();
+                    self.problems.push(format!(
+                        "fstab's {file} ({spec}) is on {src}, a raw volume, but {} {} that filesystem too and load makes it: the dump took the raw one, so the backup's files under {file} would be restored nowhere (a dump from an older bko-holt, which didn't take a mounted btrfs as mounted; dump again)",
+                        made.join(" and "),
+                        if made.len() == 1 { "holds" } else { "hold" }
+                    ));
+                    continue;
+                }
                 self.notes.push(format!(
                     "fstab's {file} is on {src}, a raw volume: written from its image by the restore stage, not mounted for the restore"
                 ));

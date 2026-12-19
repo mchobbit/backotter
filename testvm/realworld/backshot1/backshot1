@@ -51,12 +51,14 @@
 #                                 (--reformat: that filesystem comes back as TYPE;
 #                                 --load-wipes: bko-holt load's own wipe, not
 #                                 bs1-restore's)
-#   backshot1 reboot [--stick]    on the stick: boot the restored system (g3: the
-#                                 stick's switch first, or no reboot).  Which
-#                                 system is up is told by what answers, not by
-#                                 its address: the installed system is restarted
-#                                 as restart does; neither, nothing.  --stick:
-#                                 the stick or nothing (cycle's)
+#   backshot1 reboot [--stick]    on the stick: boot the restored system, once
+#                                 to-stick's "BKO rescue" entry is deleted (a
+#                                 failure there is a warning); g3: the stick's
+#                                 switch first, which deletes it, or no reboot.
+#                                 Which system is up is told by what answers,
+#                                 not by its address: the installed system is
+#                                 restarted as restart does; neither, nothing.
+#                                 --stick: the stick or nothing (cycle's)
 #   backshot1 wait-host           wait for the restored system to answer SSH
 #                                 (BS1_WAIT_HOST seconds, 600; attended 1800)
 #   backshot1 restart             the installed system: let the drive go, reboot,
@@ -1007,6 +1009,23 @@ stick_switch() (
     COPYFILE_DISABLE=1 tar -C "$lt" -cf - . |
         if [[ $1 == host ]]; then on_host "$cmd"; else on_rescue "sudo -n bash -c '$cmd'"; fi
 )
+# rescue_entry: to-stick's "BKO rescue" entry deleted from the firmware, from
+# the stick, at reboot, on a testbed without STICK_SWITCH (g3's stick_switch
+# does it there), so a finished run leaves none (user, 2026-12-16).  Only the
+# entries of that description that name the stick's ESP.  The Linux stick:
+# bs1-rescue-entry, this checkout's, as stick_switch sends its script; the
+# FreeBSD stick (no bash, no python3 without the drive): bs1-lane
+# rescue-entry, the conf ahead of it on stdin, as lane sends it.
+rescue_entry() (
+    if [[ -n $BSD ]]; then lane rescue rescue-entry; exit; fi
+    lt=$(mktemp -d "${TMPDIR:-/tmp}/bs1-entry.XXXXXX") || exit 1
+    trap 'rm -rf "${lt:?}"' EXIT
+    cp "$here"/bs1-{common,efi,rescue-entry} "$lt/" || exit 1
+    cp "$conf" "$lt/bs1.conf" || exit 1
+    # shellcheck disable=SC2016  # expanded on the stick
+    cmd='t=$(mktemp -d) || exit 1; tar -C "$t" -xf - && bash "$t/bs1-rescue-entry"; rc=$?; rm -rf "${t:?}"; exit $rc'
+    COPYFILE_DISABLE=1 tar -C "$lt" -cf - . | on_rescue "sudo -n bash -c '$cmd'"
+)
 # wait_stick LIMIT: to-stick's end: wait LIMIT seconds for the stick.  With
 # STICK_SWITCH, should the installed system be up instead, its switch goes
 # back to "internal", or its next restart would end on the stick.
@@ -1936,8 +1955,16 @@ reboot)
         reboot_host "$RESTART"
         exit
     fi
-    [[ -z $STICK_SWITCH ]] || stick_switch rescue ||
-        die "the stick's switch isn't set to \"internal\" (above), so $SOURCE_HOST would start the stick again: not restarted"
+    # BootNext is bs1-restore's by now: the firmware used to-stick's up
+    # starting the stick, so its entry has done its job.  Deleted, a finished
+    # run leaves none behind; left there, it is harmless (out of BootOrder),
+    # and the next to-stick deletes it before it makes its own.
+    if [[ -n $STICK_SWITCH ]]; then
+        stick_switch rescue ||
+            die "the stick's switch isn't set to \"internal\" (above), so $SOURCE_HOST would start the stick again: not restarted"
+    elif ! rescue_entry </dev/null; then
+        echo "backshot1: warning: to-stick's \"BKO rescue\" boot entry may still be in $SOURCE_HOST's firmware (above): restarting anyway; it is out of BootOrder, and the next to-stick replaces it" >&2
+    fi
     # 255 from ssh too: Linux's systemctl may take the session down first.
     on_rescue "$STICK_RESTART" </dev/null || true
     # The stick's address may be the installed system's next (host_sweep).

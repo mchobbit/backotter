@@ -1,6 +1,431 @@
-use super::{LINUX, TN_CHILDREN, TN_KV, TN_UUID, arr, member, run, s, truenas};
+use super::{LINUX, MIB, arr, efi_load_option, member, put, run, s};
 use crate::json::Value;
 use crate::load::RUN_DIR;
+use crate::parttable::build::{GptSpec, write_gpt};
+use crate::parttable::{BIOS_BOOT, ESP};
+use crate::probe::{fat, zfs};
+use crate::sys::FakeRunner;
+use crate::testutil::Tree;
+
+// ---- TrueNAS Community Edition 25.10 --------------------------------------
+
+/// `TrueNAS`'s kernel, as each BE's `truenas:kernel_version` names it.
+const TN_KV: &str = "6.12.33-production+truenas";
+
+/// The children of every `TrueNAS` boot environment (scale-build's fhs.py),
+/// with their mountpoints.
+const TN_CHILDREN: [(&str, &str); 15] = [
+    ("audit", "/audit"),
+    ("conf", "/conf"),
+    ("data", "/data"),
+    ("etc", "/etc"),
+    ("home", "/home"),
+    ("mnt", "/mnt"),
+    ("opt", "/opt"),
+    ("root", "/root"),
+    ("usr", "/usr"),
+    ("var", "/var"),
+    ("var/ca-certificates", "/var/local/ca-certificates"),
+    ("var/lib", "/var/lib"),
+    ("var/lib/incus", "/var/lib/incus"),
+    ("var/log", "/var/log"),
+    ("var/log/journal", "/var/log/journal"),
+];
+
+/// The UUID in .system's netdata dataset's name.
+const TN_UUID: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+
+/// The datasets an update clones from the BE before it.
+const TN_CLONED: [&str; 5] = ["audit", "data", "home", "root", "var/log"];
+
+/// The datasets of a BE that are readonly=on (its root among them, "").
+const TN_RO: [&str; 4] = ["", "conf", "opt", "usr"];
+
+/// `TrueNAS` CE 25.10 as its installer and two updates leave it
+/// (docs/design/truenas.md): Debian 12's os-release, /etc/version, the
+/// middleware's marks; on each boot disk a BIOS boot partition, an ESP
+/// (mkdosfs -F 32 -s 1 -n EFI) nothing mounts, and boot-pool's vdev.
+/// `mirror` false: the truenas25 guest, UEFI, one disk, three BEs
+/// (25.10.6 kept, 25.10.7, 25.10.8 booted and bootfs), .system on
+/// boot-pool.  `mirror` true: truenas25-mirror, BIOS, boot-pool a mirror
+/// of vda and vdb, two BEs (25.10.7, 25.10.8), and the data pool tank on
+/// vdc holding .system.  Each update's audit, data, home, root and var/log
+/// are clones of the BE before's.  The ESPs' files are where dump mounts
+/// them (/run/bko-holt/esp-DEV), the inactive BEs' /etc/version where it
+/// mounts their etc datasets; the runner answers those mounts.
+pub(super) fn truenas(mirror: bool) -> (Tree, FakeRunner) {
+    use crate::efi::GLOBAL;
+    const BF01: &str = "6a898cc3-1dd2-11b2-99a6-080020c9b98d";
+    let t = Tree::new(if mirror { "scn-tn-mirror" } else { "scn-tn" });
+    let bes: Vec<&str> = if mirror {
+        vec!["25.10.7", "25.10.8"]
+    } else {
+        vec!["25.10.6", "25.10.7", "25.10.8"]
+    };
+    let active = "25.10.8";
+    let disks: Vec<(&str, &str)> = if mirror {
+        vec![("vda", "254:0"), ("vdb", "254:16")]
+    } else {
+        vec![("vda", "254:0")]
+    };
+    let leaf = |n: &str, i: u64| {
+        format!(
+            r#"{{"type": "disk", "id": {i}, "guid": {}, "path": "/dev/{n}3", "whole_disk": 0}}"#,
+            21 + i
+        )
+    };
+    let tree = if mirror {
+        format!(
+            r#"{{"type": "mirror", "id": 0, "guid": 20, "ashift": 12, "children": [{}, {}]}}"#,
+            leaf("vda", 0),
+            leaf("vdb", 1)
+        )
+    } else {
+        r#"{"type": "disk", "id": 0, "guid": 21, "path": "/dev/vda3", "whole_disk": 0, "ashift": 12}"#.to_string()
+    };
+    let serials = [0x7e57_0001u32, 0x7e57_0002];
+    let var = |n: &str| format!("/sys/firmware/efi/efivars/{n}-{GLOBAL}");
+    let grubx64 = vec![7u8; 300];
+    let mut order = vec![7u8, 0, 0, 0];
+    for (i, (d, devno)) in disks.iter().enumerate() {
+        let partuuid = format!("7e7e7e7e-2222-4000-8000-00000000000{i}");
+        let mut img = vec![0u8; 96 * MIB];
+        write_gpt(
+            &mut img,
+            512,
+            &GptSpec {
+                disk_guid: if i == 0 {
+                    "7e7e7e7e-0000-4000-8000-00000000000a"
+                } else {
+                    "7e7e7e7e-0000-4000-8000-00000000000b"
+                },
+                parts: vec![
+                    (
+                        BIOS_BOOT,
+                        if i == 0 {
+                            "7e7e7e7e-1111-4000-8000-00000000000a"
+                        } else {
+                            "7e7e7e7e-1111-4000-8000-00000000000b"
+                        },
+                        34,
+                        2047,
+                        0,
+                        "",
+                    ),
+                    (ESP, &partuuid, 2048, 67583, 0, ""),
+                    (
+                        BF01,
+                        if i == 0 {
+                            "7e7e7e7e-3333-4000-8000-00000000000a"
+                        } else {
+                            "7e7e7e7e-3333-4000-8000-00000000000b"
+                        },
+                        67584,
+                        184_319,
+                        0,
+                        "",
+                    ),
+                ],
+            },
+        );
+        put(
+            &mut img,
+            2048,
+            &fat::sample::fat32(65536, serials[i], "EFI"),
+        );
+        let cfg = format!(
+            r#"{{"version": 5000, "name": "boot-pool", "state": 0, "txg": 4, "pool_guid": 777, "hostname": "truenas", "hostid": 305419896, "top_guid": {}, "guid": {},
+                "vdev_children": 1, "vdev_tree": {tree}, "features_for_read": {{"com.delphix:hole_birth": true}}}}"#,
+            if mirror { 20 } else { 21 },
+            21 + i
+        );
+        put(
+            &mut img,
+            67584,
+            &zfs::pack::vdev(116_736 * 512, &crate::json::parse(&cfg).unwrap()),
+        );
+        let major = devno.split(':').next().unwrap();
+        let minor: u32 = devno.split(':').nth(1).unwrap().parse().unwrap();
+        t.disk(d, devno, &img, 512)
+            .partition(
+                d,
+                &format!("{d}1"),
+                &format!("{major}:{}", minor + 1),
+                1,
+                34,
+                2014,
+                &img,
+            )
+            .partition(
+                d,
+                &format!("{d}2"),
+                &format!("{major}:{}", minor + 2),
+                2,
+                2048,
+                65536,
+                &img,
+            )
+            .partition(
+                d,
+                &format!("{d}3"),
+                &format!("{major}:{}", minor + 3),
+                3,
+                67584,
+                116_736,
+                &img,
+            )
+            .symlink(
+                &format!("/dev/disk/by-partuuid/{partuuid}"),
+                &format!("../../{d}2"),
+            );
+        if !mirror {
+            t.file(
+                &var(&format!("Boot000{i}")),
+                efi_load_option(
+                    &format!("TrueNAS-{i}"),
+                    2,
+                    2048,
+                    65536,
+                    &partuuid,
+                    "\\EFI\\debian\\grubx64.efi",
+                ),
+            );
+            order.extend([i as u8, 0]);
+        }
+        let esp = format!("/run/bko-holt/esp-{d}2");
+        t.file(&format!("{esp}/EFI/debian/grubx64.efi"), &grubx64)
+            .file(&format!("{esp}/EFI/boot/bootx64.efi"), &grubx64);
+    }
+    if mirror {
+        // The data pool: one GPT partition on vdc.
+        let mut img = vec![0u8; 96 * MIB];
+        write_gpt(
+            &mut img,
+            512,
+            &GptSpec {
+                disk_guid: "7e7e7e7e-0000-4000-8000-00000000000c",
+                parts: vec![(
+                    BF01,
+                    "7e7e7e7e-3333-4000-8000-00000000000c",
+                    2048,
+                    194_559,
+                    0,
+                    "",
+                )],
+            },
+        );
+        let cfg = r#"{"version": 5000, "name": "tank", "state": 0, "txg": 4, "pool_guid": 888, "hostname": "truenas", "hostid": 305419896, "top_guid": 31, "guid": 31,
+            "vdev_children": 1, "vdev_tree": {"type": "disk", "id": 0, "guid": 31, "path": "/dev/vdc1", "whole_disk": 0, "ashift": 12}, "features_for_read": {"com.delphix:hole_birth": true}}"#;
+        put(
+            &mut img,
+            2048,
+            &zfs::pack::vdev(192_512 * 512, &crate::json::parse(cfg).unwrap()),
+        );
+        t.disk("vdc", "254:32", &img, 512)
+            .partition("vdc", "vdc1", "254:33", 1, 2048, 192_512, &img);
+    } else {
+        t.file("/sys/firmware/efi/fw_platform_size", "64\n")
+            .file(&var("BootOrder"), order)
+            .file(&var("BootCurrent"), [6u8, 0, 0, 0, 0, 0])
+            .file(&var("SecureBoot"), [6u8, 0, 0, 0, 0]);
+    }
+    // Mounts: the booted BE at / and its children, boot-pool/grub, .system.
+    let mut mi = format!(
+        "26 1 0:30 / / ro,relatime shared:1 - zfs boot-pool/ROOT/{active} ro,xattr,noacl\n"
+    );
+    let mut n = 31;
+    for (c, mp) in TN_CHILDREN {
+        mi += &format!(
+            "{n} 26 0:{n} / {mp} rw,relatime shared:{n} - zfs boot-pool/ROOT/{active}/{c} rw,xattr,noacl\n"
+        );
+        n += 1;
+    }
+    let sys_pool = if mirror { "tank" } else { "boot-pool" };
+    mi += &format!(
+        "{n} 26 0:{n} / /boot/grub rw,relatime shared:{n} - zfs boot-pool/grub rw,xattr,noacl\n"
+    );
+    n += 1;
+    if mirror {
+        mi += &format!(
+            "{n} 26 0:{n} / /mnt/tank rw,relatime shared:{n} - zfs tank rw,xattr,posixacl\n"
+        );
+        n += 1;
+        mi += &format!(
+            "{n} 26 0:{n} / /mnt/tank/share rw,relatime shared:{n} - zfs tank/share rw,xattr,posixacl\n"
+        );
+        n += 1;
+    }
+    mi += &format!(
+        "{n} 26 0:{n} / /var/db/system rw,relatime shared:{n} - zfs {sys_pool}/.system rw,xattr,noacl\n"
+    );
+    n += 1;
+    let cores = n;
+    mi += &format!(
+        "{n} 26 0:{n} / /var/db/system/cores rw,relatime shared:{n} - zfs {sys_pool}/.system/cores rw,xattr,noacl\n"
+    );
+    n += 1;
+    // The netdata dataset at a path that isn't its name; cores again at
+    // systemd's coredump directory (the same dataset, twice: the 25.10.6
+    // guest's).
+    mi += &format!(
+        "{n} 26 0:{n} / /var/db/system/netdata rw,relatime shared:{n} - zfs {sys_pool}/.system/netdata-{TN_UUID} rw,xattr,noacl\n"
+    );
+    n += 1;
+    mi += &format!(
+        "{n} 26 0:{cores} / /var/lib/systemd/coredump rw,relatime shared:{n} - zfs {sys_pool}/.system/cores rw,xattr,noacl\n"
+    );
+    t.file("/etc/os-release", "PRETTY_NAME=\"Debian GNU/Linux 12 (bookworm)\"\nNAME=\"Debian GNU/Linux\"\nVERSION_ID=\"12\"\nVERSION=\"12 (bookworm)\"\nVERSION_CODENAME=bookworm\nID=debian\n")
+        .file("/etc/debian_version", "12.11\n")
+        .file("/etc/version", format!("{active}\n"))
+        .file("/data/freenas-v1.db", "SQLite format 3\0")
+        .file("/usr/local/bin/truenas-grub.py", "#!/usr/bin/python3\n")
+        .file("/proc/self/mountinfo", mi)
+        .file("/etc/fstab", "boot-pool/grub\t/boot/grub\tzfs\trelatime,defaults\t0\t0\ntmpfs\t/run/lock\ttmpfs\tdefaults\t0\t0\n")
+        .file("/etc/hostid", [0x78u8, 0x56, 0x34, 0x12])
+        .file(&format!("/boot/vmlinuz-{TN_KV}"), "k")
+        .file(&format!("/boot/initrd.img-{TN_KV}"), "i")
+        .file(&format!("/boot/config-{TN_KV}"), "")
+        .dir(&format!("/usr/lib/modules/{TN_KV}/kernel"))
+        .symlink("/lib", "usr/lib")
+        .file("/etc/initramfs-tools/initramfs.conf", "MODULES=most\n")
+        .file("/boot/grub/grub.cfg", format!("set default=0\nmenuentry \"TrueNAS Scale GNU/Linux {active}\" {{\n  linux /ROOT/{active}@/boot/vmlinuz-{TN_KV} root=ZFS=boot-pool/ROOT/{active} ro\n}}\n"))
+        .file("/proc/sys/kernel/osrelease", format!("{TN_KV}\n"))
+        .file("/proc/sys/kernel/hostname", "truenas\n")
+        .file("/proc/cmdline", format!("BOOT_IMAGE=/ROOT/{active}@/boot/vmlinuz-{TN_KV} root=ZFS=boot-pool/ROOT/{active} ro libata.allow_tpm=1\n"));
+    let pkgs = [
+        ("grub-pc", "2.06-13+deb12u1"),
+        ("grub-efi-amd64-bin", "2.06-13+deb12u1"),
+        ("grub-common", "2.06-13+deb12u1"),
+        ("zfsutils-linux", "2.3.4-1"),
+        ("zfs-initramfs", "2.3.4-1"),
+        ("initramfs-tools", "0.142"),
+        ("efibootmgr", "17-2"),
+        ("dosfstools", "4.2-1"),
+        ("middlewared", "25.10.8"),
+        ("truenas", "25.10.8"),
+    ];
+    let status: String = pkgs
+        .iter()
+        .map(|(n, v)| {
+            format!(
+                "Package: {n}\nStatus: install ok installed\nArchitecture: amd64\nVersion: {v}\n\n"
+            )
+        })
+        .collect();
+    t.file("/var/lib/dpkg/status", status);
+    // zfs list's columns: name type used available referenced mountpoint
+    // canmount mounted encryption encryptionroot keyformat keylocation
+    // keystatus origin compression ... (report::zfs_tools_json).
+    let fs = |name: &str, mp: &str, canmount: &str, mounted: &str, origin: &str| {
+        format!(
+            "{name}\tfilesystem\t900\t2000\t96\t{mp}\t{canmount}\t{mounted}\toff\t-\tnone\tnone\t-\t{origin}\ton\t131072\t-\t-\toff\tsa\tauto\tformD\ton\tsensitive\ton\ton\t1\t-\n"
+        )
+    };
+    let mut list = fs("boot-pool", "none", "off", "no", "-")
+        + &fs("boot-pool/ROOT", "none", "off", "no", "-")
+        + &fs("boot-pool/grub", "legacy", "off", "yes", "-");
+    let mut props = String::from(
+        "boot-pool\tcanmount\toff\tlocal\nboot-pool\tmountpoint\tnone\tlocal\nboot-pool\tcompression\ton\tlocal\nboot-pool\tacltype\toff\tlocal\nboot-pool\txattr\tsa\tlocal\nboot-pool\trelatime\ton\tlocal\nboot-pool\tdevices\toff\tlocal\nboot-pool/ROOT\tcanmount\toff\tlocal\nboot-pool/ROOT\torg.zectl:bootloader\tgrub\tlocal\nboot-pool/grub\tmountpoint\tlegacy\tlocal\nboot-pool/grub\tcanmount\toff\tlocal\n",
+    );
+    for (bi, be) in bes.iter().enumerate() {
+        let on = if *be == active { "yes" } else { "no" };
+        let root = format!("boot-pool/ROOT/{be}");
+        list += &fs(&root, "legacy", "on", on, "-");
+        props += &format!(
+            "{root}\tmountpoint\tlegacy\tlocal\n{root}\treadonly\ton\tlocal\n{root}\t{}\t{TN_KV}\tlocal\n{root}\tzectl:keep\t{}\tlocal\n",
+            crate::truenas::KERNEL_PROP,
+            if bi == 0 && !mirror { "True" } else { "False" }
+        );
+        for (c, mp) in TN_CHILDREN {
+            let ds = format!("{root}/{c}");
+            let origin = if bi > 0 && TN_CLONED.contains(&c) {
+                format!("boot-pool/ROOT/{}/{c}@install-2026-09-0{bi}", bes[bi - 1])
+            } else {
+                "-".to_string()
+            };
+            list += &fs(&ds, mp, "noauto", on, &origin);
+            props += &format!(
+                "{ds}\tmountpoint\t{mp}\tlocal\n{ds}\tcanmount\tnoauto\tlocal\n{ds}\torg.zectl:bootloader\t\tlocal\n"
+            );
+            if TN_RO.contains(&c) {
+                props += &format!("{ds}\treadonly\ton\tlocal\n");
+            }
+        }
+        if *be != active {
+            t.file(
+                &format!("/run/bko-holt/truenas-be-{be}/version"),
+                format!("{be}\n"),
+            );
+        }
+    }
+    for (ds, canmount) in [
+        (format!("{sys_pool}/.system"), "on"),
+        (format!("{sys_pool}/.system/cores"), "on"),
+        (format!("{sys_pool}/.system/netdata-{TN_UUID}"), "noauto"),
+    ] {
+        list += &fs(&ds, "legacy", canmount, "yes", "-");
+        props += &format!("{ds}\tmountpoint\tlegacy\tlocal\n");
+        if canmount != "on" {
+            props += &format!("{ds}\tcanmount\t{canmount}\tlocal\n");
+        }
+    }
+    let mut pools = "boot-pool\n".to_string();
+    if mirror {
+        pools += "tank\n";
+        list = fs("tank", "/mnt/tank", "on", "yes", "-")
+            + &fs("tank/share", "/mnt/tank/share", "on", "yes", "-")
+            + &list;
+        props += "tank\tmountpoint\t/tank\tlocal\ntank/share\tmountpoint\t/tank/share\tinherited\n";
+    }
+    let vdevs = if mirror {
+        r#"{"mirror-0": {"name": "mirror-0", "vdev_type": "mirror", "vdevs": {"/dev/vda3": {"name": "/dev/vda3", "vdev_type": "disk", "path": "/dev/vda3"}, "/dev/vdb3": {"name": "/dev/vdb3", "vdev_type": "disk", "path": "/dev/vdb3"}}}}"#
+    } else {
+        r#"{"/dev/vda3": {"name": "/dev/vda3", "vdev_type": "disk", "path": "/dev/vda3"}}"#
+    };
+    let status_of = |pool: &str, vdevs: &str| {
+        format!(
+            r#"{{"output_version": {{"command": "zpool status", "vers_major": 0, "vers_minor": 1}}, "pools": {{"{pool}": {{"name": "{pool}", "state": "ONLINE", "vdevs": {{"{pool}": {{"name": "{pool}", "vdev_type": "root", "vdevs": {vdevs}}}}}}}}}}}"#
+        )
+    };
+    let mut runner = FakeRunner::default()
+        .with("zpool list -H -o name", &pools)
+        .with(
+            "zpool get -H -p -o property,value,source all boot-pool",
+            &format!("size\t31138512896\t-\nashift\t12\tlocal\ncachefile\tnone\tlocal\ncompatibility\tgrub2\tlocal\nbootfs\tboot-pool/ROOT/{active}\tlocal\nfree\t1\t-\nfeature@async_destroy\tenabled\tlocal\nfeature@lz4_compress\tactive\tlocal\n"),
+        )
+        .with(
+            "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies,com.sun:auto-snapshot",
+            &list,
+        )
+        .with("zfs get -H -p -t filesystem,volume -s local,received -o name,property,value,source all", &props)
+        .with("zpool status -j --json-int -P boot-pool", &status_of("boot-pool", vdevs));
+    if mirror {
+        runner = runner
+            .with("zpool get -H -p -o property,value,source all tank", "size\t98784247808\t-\nashift\t12\tlocal\nfeature@async_destroy\tenabled\tlocal\n")
+            .with("zpool status -j --json-int -P tank", &status_of("tank", r#"{"/dev/vdc1": {"name": "/dev/vdc1", "vdev_type": "disk", "path": "/dev/vdc1"}}"#));
+    }
+    for (d, _) in &disks {
+        let at = format!("/run/bko-holt/esp-{d}2");
+        runner = runner
+            .with(
+                &format!("mount -t vfat -o ro,noexec,nodev,nosuid /dev/{d}2 {at}"),
+                "",
+            )
+            .with(&format!("umount {at}"), "");
+    }
+    for be in bes.iter().filter(|b| **b != active) {
+        let at = format!("/run/bko-holt/truenas-be-{be}");
+        runner = runner
+            .with(
+                &format!(
+                    "mount -t zfs -o ro,zfsutil,nodev,nosuid,noexec boot-pool/ROOT/{be}/etc {at}"
+                ),
+                "",
+            )
+            .with(&format!("umount {at}"), "");
+    }
+    (t, runner)
+}
 
 /// `TrueNAS`'s dump and plan: the source disks going to sda (sdb, sdc);
 /// `extra`, more of load's arguments; `pool_names`, the mapping's renames.

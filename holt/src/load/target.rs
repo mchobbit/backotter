@@ -1624,20 +1624,24 @@ fn holds_mount(sys: &Sys, system: &System, t: &TargetDisk, mount_point: &str) ->
         .is_some_and(|m| holds(sys, system, t, m))
 }
 
-/// Whether the mount M is of something on T (`holds_mount`'s test).
+/// Whether the mount M is of something on T (`holds_mount`'s test).  An
+/// empty device number (the BSDs' and illumos' scans fill in none, for
+/// mounts or devices) never matches: only the names do there (RT14: every
+/// disk "held" the repository's mount, so a plan refused them all).
 fn holds(sys: &Sys, system: &System, t: &TargetDisk, m: &Mount) -> bool {
     let mut names: Vec<String> = std::iter::once(t.b.name.clone())
         .chain(t.parts.iter().map(|p| p.name.clone()))
         .collect();
     names.extend(super::release::stack(&system.devs, &t.b.name));
     let src = resolve_name(sys, &m.source);
+    let devno = |d: &str| !m.devno.is_empty() && d == m.devno;
     names.iter().any(|n| {
         let b = system.devs.iter().find(|b| b.name == *n);
         *n == src
-            || b.is_some_and(|b| b.devno == m.devno || b.dm_name.as_deref() == Some(src.as_str()))
+            || b.is_some_and(|b| devno(&b.devno) || b.dm_name.as_deref() == Some(src.as_str()))
     }) || std::iter::once(&t.b)
         .chain(t.parts.iter())
-        .any(|b| b.devno == m.devno)
+        .any(|b| devno(&b.devno))
 }
 
 /// The disk scanned here that the mount M is on, when none of TARGETS (the
@@ -3907,6 +3911,45 @@ mod tests {
         assert!(p(&["--map", "vdz=vdb"]).contains("no disk vdz"));
         assert!(p(&["--map", "vda=vdq"]).contains("no whole disk vdq"));
         assert!(p(&["--map", "vda=vdb", "--erase", "vdc"]).contains("isn't a target"));
+    }
+
+    /// RT14: a scan that fills in no device numbers (the BSDs', illumos')
+    /// leaves them empty on the mounts and the disks alike, and two empty
+    /// ones are no match: the disk the repository's mount is on is still
+    /// known by its name, and no other disk holds it.
+    #[test]
+    fn an_empty_device_number_holds_nothing() {
+        let t = tree();
+        let s = sys(&t);
+        let o = opts(&[]);
+        let mut sy = scan(&s, &o, &[]);
+        for d in &mut sy.disks {
+            d.b.devno.clear();
+            d.parts.iter_mut().for_each(|p| p.devno.clear());
+        }
+        sy.devs.clear();
+        let at = |source: &str| Mount {
+            source: source.into(),
+            target: "/mnt/share".into(),
+            ..Default::default()
+        };
+        let held = |m: &Mount| -> Vec<String> {
+            sy.disks
+                .iter()
+                .filter(|d| holds(&s, &sy, d, m))
+                .map(|d| d.b.name.clone())
+                .collect()
+        };
+        assert!(held(&at("/dev/da1p1")).is_empty());
+        assert_eq!(held(&at("/dev/sda3")), ["sda"]);
+        // Linux's own, with its numbers, as before.
+        let linux = scan(&s, &o, &[]);
+        let m = Mount {
+            devno: "253:16".into(),
+            ..at("/dev/mapper/x")
+        };
+        assert!(linux.disks.iter().any(|d| d.b.name == "vdb" && holds(&s, &linux, d, &m)));
+        assert!(!linux.disks.iter().any(|d| d.b.name != "vdb" && holds(&s, &linux, d, &m)));
     }
 
     /// OG4 C-LOAD (4Kn): a source of 4096-byte logical sectors goes onto a

@@ -3099,6 +3099,8 @@ newer one on Linux).
 | openbsd8 | plain | the same stop (`rt14h`) |
 | netbsd11 | plain | the same stop (`rt14m`; `rt14k` before it: the decoy test, below) |
 | dragonfly6 | plain | the same stop (`rt14o`; `rt14l` and `rt14n` before it: the typing rate and the plain head, below) |
+| debian13, after the review (2026-12-20) | plain, the pin's bko-rescue | PASS, the same (`rt14r`) |
+| debian13, after the review | full, this branch's bko-rescue (`HT_RESCUE_BIN`, ca63e24065ab) | PASS, the same (`rt14t`; `rt14s` before it: the Done race, below) |
 
 **Found.**
 

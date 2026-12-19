@@ -2185,6 +2185,62 @@ fn warn_unbuildable(sys: &Sys, sections: &[&[Value]]) {
     }
 }
 
+/// BIOS boot code bko-holt load doesn't write back (audit B5; load's
+/// WARNING notes, load/biosboot.rs and load/puppy.rs): a hybrid MBR's
+/// entries beside the GPT's protective one (load writes a plain protective
+/// MBR), and on a machine that boots by BIOS (UEFI false), an MBR whose
+/// code isn't GRUB's starting GRUB in a partition (the dump doesn't keep
+/// the MBR's code), or a Puppy (load restores Puppy's UEFI boot only).
+/// The files are backed up as usual.
+fn warn_boot_code(sys: &Sys, disks: &[Value], uefi: bool, puppy: bool) {
+    let st = |v: &Value, path: &[&str]| v.at(path).and_then(Value::as_str).map(str::to_string);
+    for d in disks {
+        let n = st(d, &["name"]).unwrap_or_default();
+        let pm = d.at(&["partition_table", "protective_mbr"]);
+        if pm.and_then(|m| m.get("hybrid")).and_then(Value::as_bool) == Some(true) {
+            let types: Vec<String> = pm
+                .and_then(|m| m.get("entries"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.get("type").and_then(Value::as_str))
+                .filter(|t| *t != "0xee")
+                .map(str::to_string)
+                .collect();
+            sys.warn(format!(
+                "{n} has a hybrid MBR (beside the GPT, its MBR lists partitions of type {}): bko-holt load writes a plain protective MBR without them, so what reads only the MBR (BIOS-booted Windows, Boot Camp, some boot ROMs) won't find them on a restored disk until the hybrid MBR is made again (gdisk's recovery menu: r, then h)",
+                types.join(", ")
+            ));
+        }
+        if uefi {
+            continue;
+        }
+        let kind = st(d, &["boot_code", "kind"]).unwrap_or_else(|| "none".into());
+        if matches!(kind.as_str(), "none" | "grub2" | "grub-legacy") {
+            continue;
+        }
+        let in_part = d
+            .get("partitions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find_map(|p| {
+                st(p, &["boot_code"])
+                    .filter(|c| c.starts_with("grub"))
+                    .map(|_| st(p, &["name"]).unwrap_or_default())
+            });
+        if let Some(part) = in_part {
+            sys.warn(format!(
+                "{n}'s MBR holds {}, not GRUB's, which starts the GRUB installed in its partition {part}: the dump doesn't record the MBR's code, so a restore by bko-holt load writes none, and the restored disk won't start by BIOS until boot code is put in its MBR again by hand",
+                crate::load::biosboot::mbr_code_words(&kind)
+            ));
+        }
+    }
+    if puppy && !uefi {
+        sys.warn("Puppy booted by BIOS: bko-holt load restores Puppy's UEFI boot only (FrugalPup's shim and GRUB on the ESP) and writes no BIOS boot code, so a restored disk won't start by BIOS until its BIOS boot loader is installed again by hand");
+    }
+}
+
 /// The image file a file-backed erofs mount M reads (Linux 6.12's
 /// `CONFIG_EROFS_FS_BACKED_BY_FILE`: no block device at all; KDE Linux's
 /// /usr), as a path on the running system.  The mount's source is the path
@@ -3089,6 +3145,7 @@ pub fn build_with(
     // and a BIOS machine's dump then has no boot entries, the stick's.
     let esp_devs: Vec<String> = esps.iter().map(|(d, _)| d.clone()).collect();
     let uefi = crate::efi::machine_is_uefi(sys, &efi_boot, &mbr_codes, &esp_devs);
+    warn_boot_code(sys, &disks, uefi, puppy.is_some());
     // And a UEFI machine's keeps NVRAM's, not what the stick's boot set
     // (efi::offline_boot).
     let efi_boot = if uefi {

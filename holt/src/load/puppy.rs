@@ -347,6 +347,48 @@ impl Builder<'_> {
             self.notes.push(format!("Puppy: no NVRAM entry is made (--no-nvram or --removable): the restored disk boots by {FALLBACK} only where the source's ESP had it"));
         }
         self.notes.push("Puppy: boot the restored disk with the source's disk detached: both have the same file system UUIDs, which GRUB (search --fs-uuid) and Puppy's initrd (pdrv=) look for".into());
+        self.puppy_bios_note(p);
+    }
+
+    /// The source disk and the target holding Puppy's ESP, and the ESP's
+    /// partition number.
+    fn puppy_esp_target(&self, p: &Value) -> Option<(String, String, u32)> {
+        let dev = part(p, "esp").and_then(|x| s(x, "device"))?;
+        let (disk, num) = self.layout.disks.iter().find_map(|d| {
+            d.parts
+                .iter()
+                .find(|x| x.name == dev)
+                .map(|x| (d.name.clone(), x.number))
+        })?;
+        let tgt = self.names.mapping.target_of(&disk)?;
+        Some((disk, format!("/dev/{tgt}"), num))
+    }
+
+    /// audit niche-2: a Puppy the dump says booted by BIOS (a loader in the
+    /// MBR, syslinux's gptmbr.bin say).  Load restores Puppy's UEFI boot
+    /// only, writes no BIOS boot code and makes no NVRAM entry
+    /// (`puppy_nvram`): a WARNING, and how to boot it after.
+    fn puppy_bios_note(&mut self, p: &Value) {
+        if self.layout.uefi() {
+            return;
+        }
+        let esp = self.puppy_esp_target(p);
+        let mbr = esp
+            .as_ref()
+            .and_then(|(disk, _, _)| {
+                self.layout
+                    .device(disk)
+                    .and_then(|v| v.at(&["boot_code", "kind"]))
+                    .and_then(Value::as_str)
+                    .filter(|k| *k != "none")
+                    .map(|k| format!(" (the dump found {} in {disk}'s MBR)", super::biosboot::mbr_code_words(k)))
+            })
+            .unwrap_or_default();
+        let entry = match &esp {
+            Some((_, dev, n)) => format!("`efibootmgr --create --disk {dev} --part {n} --label \"{NVRAM_LABEL}\" --loader '{NVRAM_LOADER}'`"),
+            None => format!("efibootmgr, for {NVRAM_LOADER} on the ESP"),
+        };
+        self.notes.push(format!("WARNING: Puppy: the dump says the source booted by BIOS{mbr}, but bko-holt load restores only Puppy's UEFI boot (FrugalPup's shim and GRUB on the ESP): it writes no BIOS boot code and makes no NVRAM entry, so the restored disk won't start by BIOS; after the restore, boot it by UEFI with an NVRAM entry made by hand from the rescue ({entry}), or install the source's BIOS boot loader again by hand"));
     }
 
     /// The boot stage on Puppy (docs/design/puppy.md).
@@ -385,8 +427,7 @@ impl Builder<'_> {
             return Vec::new();
         }
         if !self.layout.uefi() {
-            self.notes.push("Puppy: the dump says the source didn't boot by UEFI: no NVRAM entry is made".into());
-            return Vec::new();
+            return Vec::new(); // puppy_bios_note says so, as a WARNING
         }
         if !w.shim {
             return Vec::new(); // puppy_problems refuses it

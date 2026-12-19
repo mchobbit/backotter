@@ -17,6 +17,7 @@ use crate::testutil::Tree;
 mod audit_md_probe;
 mod audit_probe;
 mod audit_r2bugreport;
+mod b5_boot_code;
 mod bystanders;
 mod centos;
 mod dmcrypt;

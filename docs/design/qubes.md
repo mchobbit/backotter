@@ -552,7 +552,16 @@ references are to files and functions.
   `raw_volume` {`image`, `why`, and `qube` and `volume` when qubes.xml
   names it, and `activated`}, and `storage.backup_sources` gets an entry of fstype `raw`
   with `from: null` and the path `/.bko-holt/raw/VG/LV.img`. The rule, in
-  order: a mounted LV never; a Qubes `volatile` volume never; a volume
+  order: a mounted LV never, nor one in use under what is stacked on it
+  (`stacked_in_use`, immutable-1, 2026-12-19: a holder in sysfs, such as a
+  LUKS or other dm mapping, an md array or an LV of a group on it, open
+  whether or not anything on it is mounted; or a device the kernel lists
+  for a mounted btrfs or bcachefs, under `/sys/fs/btrfs/UUID/devices` or
+  `/sys/fs/bcachefs/UUID/dev-N/block`, so not a thin snapshot that only
+  shares its UUID. Not a ZFS pool's member: ZFS shows no holder, and a thin
+  snapshot of a member has the same labels; load refuses a pool it would
+  make over a raw volume, below); a Qubes
+  `volatile` volume never; a volume
   qubes.xml names, with its revisions and `-snap`; a thin snapshot; the
   origin of one; an LV holding a partition table; an LV holding nothing
   bko-holt recognises, or a type load can't make (`MADE`); a PV of a volume
@@ -669,8 +678,17 @@ references are to files and functions.
 - **Refused** (`thin_problems`, with or without `--repo`): a thin snapshot
   with no dm device in the dump (inactive then; `--accept-empty` makes it
   an empty thin LV of its own, without an origin), or one the dump didn't
-  take raw (mounted, or an older dump). A snapshot gets its content only
-  from a raw image.
+  take raw (mounted, or something on it open, or an older dump). A snapshot
+  gets its content only from a raw image. A raw snapshot whose origin comes
+  back as files gets a note: it shares little with the restored origin, so
+  the pool needs room for both in full.
+- **Refused** (`raw_stack_problems`, immutable-1, 2026-12-19): a raw volume
+  that assemble or format makes something on (an md array, a LUKS
+  container open on it, a volume group or ZFS pool load makes, a btrfs
+  over it and a device that isn't raw). Only a dump from before
+  `stacked_in_use` has one: its image would be written under what load made
+  and restored files through, and the volume would come back as neither.
+  Dump again.
 - **Refused too** (`unread_problems`; 2026-12-02): any other thin LV, and
   any linear or striped one, that `inactive_lvs` finds in the dump, so
   nothing read it. Load made the first empty and the second

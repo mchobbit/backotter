@@ -262,9 +262,65 @@ pub(crate) fn image_path(vg: &str, lv: &str) -> String {
     format!("{RAW_DIR}/{vg}/{lv}.img")
 }
 
+/// The devices among DM (`storage.dm_devices`) that the kernel lists as
+/// members of a mounted multi-device filesystem: btrfs's
+/// `/sys/fs/btrfs/UUID/devices/NAME`, bcachefs's
+/// `/sys/fs/bcachefs/UUID/dev-N/block` (a link to NAME's device).  Both are
+/// there only while the filesystem is mounted, and name only the devices it
+/// has open: a member mountinfo doesn't name is in use all the same
+/// (immutable-1), and a thin snapshot of a member, which carries the same
+/// UUID, isn't one.
+pub(crate) fn mounted_fs_members(sys: &Sys, dm: &[Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    for d in dm {
+        let (Some(name), Some(ty), Some(uuid)) = (
+            s(d, "name"),
+            d.at(&["content", "type"]).and_then(Value::as_str),
+            d.at(&["content", "uuid"])
+                .and_then(Value::as_str)
+                .filter(|u| !u.is_empty() && !u.contains('/')),
+        ) else {
+            continue;
+        };
+        let member = match ty {
+            "btrfs" => sys.exists(&format!("/sys/fs/btrfs/{uuid}/devices/{name}")),
+            "bcachefs" => {
+                let dir = format!("/sys/fs/bcachefs/{uuid}");
+                sys.list(&dir)
+                    .iter()
+                    .filter(|e| e.starts_with("dev-"))
+                    .filter_map(|e| sys.readlink(&format!("{dir}/{e}/block")))
+                    .any(|l| l.rsplit('/').next() == Some(name.as_str()))
+            }
+            _ => false,
+        };
+        if member {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// Whether LV device D is in use though nothing mounts it itself
+/// (immutable-1): something stacked on it is open (a holder: a LUKS or
+/// other dm mapping, an md array, an LV of a group on it; open whether or
+/// not what is on that is mounted, and so through every layer), or it is a
+/// member of a multi-device filesystem mounted through another of its
+/// devices (IN_FS, `mounted_fs_members`).  Its image would be written under
+/// what load makes on it, so it is no raw volume.
+fn stacked_in_use(d: &Value, in_fs: &[String]) -> bool {
+    let held = d
+        .get("holders")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    held || s(d, "name").is_some_and(|n| in_fs.contains(&n))
+}
+
 /// Which LVs are raw volumes, and why: marks each such dm device with
 /// `raw_volume` {image, why, qube, volume} and gives its backup source.
-/// The rule, in order: a mounted LV never (its files are backed up); a
+/// The rule, in order: a mounted LV never (its files are backed up), nor
+/// one in use under what is stacked on it (`stacked_in_use`: its files,
+/// if mounted, are backed up through that); a
 /// Qubes volatile volume never (made empty); a volume qubes.xml names
 /// (its revisions and -snap too); a thin LV that is a snapshot, or the
 /// origin of one; an LV holding a partition table; an LV holding nothing
@@ -281,6 +337,7 @@ pub(crate) fn raw_volumes(
     lvm: &Value,
     qubes: Option<&Value>,
     activated: &[String],
+    in_fs: &[String],
 ) -> Vec<Value> {
     let vgs = lvm
         .get("volume_groups")
@@ -325,6 +382,7 @@ pub(crate) fn raw_volumes(
             || d.get("mounted_at")
                 .and_then(Value::as_array)
                 .is_some_and(|a| !a.is_empty())
+            || stacked_in_use(d, in_fs)
         {
             continue;
         }
@@ -2167,7 +2225,7 @@ mod tests {
         let Value::Arr(a) = &mut dms else {
             unreachable!()
         };
-        let mut src = raw_volumes(a, &lvm, None, &act);
+        let mut src = raw_volumes(a, &lvm, None, &act, &[]);
         assert_eq!(
             a[0].get("raw_volume").map(Value::compact).as_deref(),
             Some(
@@ -2187,9 +2245,105 @@ mod tests {
         let Value::Arr(one) = &mut one else {
             unreachable!()
         };
-        raw_volumes(one, &lvm, None, &act);
+        raw_volumes(one, &lvm, None, &act, &[]);
         assert!(one[0].at(&["raw_volume", "why"]).is_some());
         assert!(one[0].at(&["raw_volume", "activated"]).is_none());
+    }
+
+    /// immutable-1: a thin origin or snapshot that something stacked on it
+    /// uses (a holder: a LUKS mapping, open with or without its filesystem
+    /// mounted, an md array; or a member the kernel lists of a mounted btrfs
+    /// or bcachefs) is no raw volume.  One nothing uses stays raw: a btrfs
+    /// member whose filesystem nothing mounts, and a thin snapshot of a
+    /// mounted btrfs, which has its UUID but isn't one of its devices.
+    #[test]
+    fn in_use_under_a_stack_is_no_raw_volume() {
+        let mut lvs = String::new();
+        for i in 1..=5 {
+            lvs += &format!(
+                r#"{{"name": "o{i}", "status": ["VISIBLE"], "segments": [{{"type": "thin", "thin_pool": "p"}}]}},
+                   {{"name": "s{i}", "status": ["VISIBLE"], "segments": [{{"type": "thin", "thin_pool": "p", "origin": "o{i}"}}]}},"#
+            );
+        }
+        let lvm = crate::json::parse(&format!(
+            r#"{{"volume_groups": [{{"name": "vg", "logical_volumes": [{}]}}]}}"#,
+            lvs.trim_end_matches(',')
+        ))
+        .unwrap();
+        let dm = |n: &str, lv: &str, content: &str, holders: &str| {
+            format!(
+                r#"{{"name": "{n}", "holders": [{holders}], "dm": {{"target": "lvm", "vg": "vg", "lv": "{lv}"}}, "content": {content}, "mounted_at": []}}"#
+            )
+        };
+        let luks = r#"{"type": "crypto_LUKS", "uuid": "9b0e5c11-0000-4000-8000-0000000000da"}"#;
+        let fs = |t: &str, u: &str| format!(r#"{{"type": "{t}", "uuid": "{u}"}}"#);
+        let mut dms = crate::json::parse(&format!(
+            "[{}, {}, {}, {}, {}, {}, {}, {}, {}, {}]",
+            // A LUKS container open on the origin: its snapshot is idle.
+            dm("dm-0", "o1", luks, r#""dm-20""#),
+            dm("dm-1", "s1", luks, ""),
+            // A btrfs mounted through vda1 and the origin: the snapshot
+            // has its UUID, but isn't a device of it.
+            dm("dm-2", "o2", &fs("btrfs", "b1"), ""),
+            dm("dm-3", "s2", &fs("btrfs", "b1"), ""),
+            // A btrfs nothing mounts.
+            dm("dm-4", "o3", &fs("btrfs", "b2"), ""),
+            // An md array on the snapshot.
+            dm("dm-5", "s3", r#"{"type": "linux_raid_member"}"#, r#""md1""#),
+            dm("dm-6", "o4", &fs("ext4", "e"), ""),
+            dm("dm-7", "s4", &fs("ext4", "e"), ""),
+            // A bcachefs whose other member is mounted.
+            dm("dm-8", "o5", &fs("bcachefs", "c1"), ""),
+            dm("dm-9", "s5", &fs("bcachefs", "c1"), "")
+        ))
+        .unwrap();
+        let t = crate::testutil::Tree::new("qubes-in-use");
+        t.file("/sys/fs/btrfs/b1/devices/vda1", "")
+            .file("/sys/fs/btrfs/b1/devices/dm-2", "")
+            .symlink(
+                "/sys/fs/bcachefs/c1/dev-0/block",
+                "../../../../devices/virtual/block/dm-8",
+            )
+            .symlink(
+                "/sys/fs/bcachefs/c1/dev-1/block",
+                "../../../../devices/pci0000:00/0000:00:05.0/virtio2/block/vdb",
+            );
+        let sys = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let Value::Arr(a) = &mut dms else {
+            unreachable!()
+        };
+        let in_fs = mounted_fs_members(&sys, a);
+        assert_eq!(in_fs, ["dm-2", "dm-8"]);
+        let src = raw_volumes(a, &lvm, None, &[], &in_fs);
+        let raw: Vec<bool> = a.iter().map(|d| d.get("raw_volume").is_some()).collect();
+        assert_eq!(
+            raw,
+            [
+                false, true, false, true, true, false, true, true, false, true
+            ],
+            "{a:?}"
+        );
+        assert_eq!(
+            a[1].at(&["raw_volume", "why"]).and_then(Value::as_str),
+            Some("a thin snapshot of vg/o1")
+        );
+        assert_eq!(src.len(), 6);
+        assert!(
+            src.iter()
+                .all(|x| s(x, "device").as_deref() != Some("dm-0"))
+        );
+        // Without the holders and the members, as before: all raw.
+        let mut again = dms.clone();
+        let Value::Arr(b) = &mut again else {
+            unreachable!()
+        };
+        for d in b.iter_mut() {
+            if let Value::Obj(o) = d {
+                o.retain(|(k, _)| k != "raw_volume" && k != "holders");
+            }
+        }
+        raw_volumes(b, &lvm, None, &[], &[]);
+        assert!(b.iter().all(|d| d.get("raw_volume").is_some()));
     }
 
     #[test]

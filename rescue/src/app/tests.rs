@@ -3617,6 +3617,27 @@ fn try_again_with_go_on_refused_and_no_next_says_why() {
 }
 
 #[test]
+fn audit_la1_try_again_with_go_on_refused_is_never_done() {
+    // Audit list A, entry 1: Try again's status after a reboot, a target
+    // open can't take back (no serial to tell it from the source's own
+    // disk), as bko-holt gives it: next null and all_done true (nothing
+    // open could take), beside Go on's refusal.  bko-rescue ended Done
+    // here, on a half-restored disk; it shows bko-holt's reason, as with
+    // all_done false, and runs nothing.
+    let mut t = restore_t("app-rec-nonext-done", false);
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(R_TRY), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert!(!ui.titles().iter().any(|x| x.ends_with(" is restored")), "{:?}", ui.titles());
+    let m = ui.flat("Nothing to try again", 0);
+    assert!(m.contains("Go on can't run: /dev/vdb: it can't be told from the source machine's own disk"), "{m}");
+    assert!(t.app.restore.as_ref().is_none_or(|r| !matches!(r.end, Some(super::restore::End::Done))), "never Done");
+    let seen = t.seen.borrow();
+    assert_eq!(seen.started.len(), 1, "nothing more started: {:#?}", seen.started);
+    assert!(seen.loads.ends_with(&["30-status".to_string()]), "{:?}", seen.loads);
+}
+
+#[test]
 fn install_without_an_entry_writes_only_the_disks_confirmed() {
     let mut t = restore_t("app-rec-moved", false);
     let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(B_HELP), B(R_FIX), Reply::Yes, P, B(B_FIX), P, Reply::Quit]]));

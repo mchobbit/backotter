@@ -134,7 +134,15 @@ or its partitions), so another used disk that came up under the kernel
 name is still refused.  `format` first unmounts the btrfs top levels and
 keystore that attempt left mounted.
 The boot stage likewise removes `boot.done` as it begins (audit
-rewrite-6).  A shared btrfs snapshot an earlier restore stage made is
+rewrite-6), and writes `boot.started` with the copy marks' text.  Once
+the tree is closed close's row reads done, and the rows of mount, restore
+and boot can't see the tree, so status's `next` reads the marks too: while
+this session's restore stage began and didn't end (`restore.started`
+without `restore.done`), its boot stage did (`boot.started` without
+`boot.done`), the open stage took the disks and no boot stage ended since,
+or its partition stage wrote them and the copy and the boot stage haven't
+both ended since, `next` is mount, not "nothing" (audit list A, entry 1).
+A reboot clears these marks, and the rows decide as before.  A shared btrfs snapshot an earlier restore stage made is
 kept and made exact again (audit meta-3).
 
 So a lost state file (a reboot in the middle) costs nothing, and the state

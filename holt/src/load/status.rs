@@ -69,7 +69,10 @@ pub fn opened_marker() -> String {
 /// redone: it isn't done, and `--through` runs it again; audit rewrite-6).
 /// The boot stage unmounts the inactive boot environments and the tree
 /// ESPs first, so the mount row counts them done while unmounted once it
-/// began (`tree_unmounted`).  Removed where boot.done is.
+/// began (`tree_unmounted`).  Removed where boot.done is.  It holds
+/// `restore_mark_text`: while it's this layout's on these targets and
+/// there's no boot.done, the boot stage began and didn't end, and status's
+/// `next` isn't null once the tree is closed (audit list A, entry 1).
 pub fn boot_started_marker() -> String {
     format!("{RUN_DIR}/boot.started")
 }
@@ -427,6 +430,11 @@ pub(crate) struct Reading<'a> {
     /// format stage began and didn't end.  `next_stage` names the first
     /// even once close's row reads done.
     pub unfinished: Vec<Stage>,
+    /// This session's restore of the layout onto these targets didn't
+    /// reach the end of its boot stage, by its marks
+    /// (`restore_left_unfinished`): `next_stage` names the first of
+    /// mount, restore and boot not done even once close's row reads done.
+    pub left_unfinished: bool,
 }
 
 pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<'a> {
@@ -938,6 +946,7 @@ pub(crate) fn read_as<'a>(
         .into_iter()
         .filter(|s| unfinished_here(*s, layout, &mapping, sys))
         .collect();
+    let left_unfinished = restore_left_unfinished(layout, &mapping, &system, &out, sys);
     Reading {
         rows: out,
         problems,
@@ -948,7 +957,54 @@ pub(crate) fn read_as<'a>(
         imported,
         openable,
         unfinished,
+        left_unfinished,
     }
+}
+
+/// Whether this session's marks say its restore of LAYOUT onto these
+/// targets began and didn't reach the end of its boot stage (audit list A,
+/// entry 1).  Once the tree is closed, close's row reads done and the
+/// rows of mount, restore and boot say nothing (they read not done or
+/// unknown with nothing mounted), so only the marks can tell:
+/// - restore.started is this layout's on these targets and restore.done
+///   isn't (a restore stage that failed or stopped, then close);
+/// - boot.started is, and there's no boot.done (a boot stage that failed);
+/// - the open stage took the disks (opened, this layout's) and no boot
+///   stage ran since (a resume after a reboot that stopped before boot);
+/// - this session's partition stage wrote a target (its record) and the
+///   copy (restore.done) or the boot stage (boot.done) hasn't ended since:
+///   a lone `--through format`, or a failure whose marks are gone.
+///
+/// With none of these (a reboot cleared them, or nothing of this
+/// session's is on these targets) the tree decides, as before: a
+/// `--only close` repair after a reboot, a run that ended, a loader repair
+/// that booted.  ROWS are status's so far (boot's reads nothing on a
+/// family whose boot stage has nothing to do).
+fn restore_left_unfinished(
+    layout: &Layout,
+    mapping: &target::Mapping,
+    system: &target::System,
+    rows: &[(Stage, State, String)],
+    sys: &Sys,
+) -> bool {
+    let mark = restore_mark_text(layout, mapping);
+    let here = |path: String| sys.read(&path).is_some_and(|t| t == mark);
+    let complete = restore_complete(layout, mapping, sys);
+    let booted = sys.exists(&boot_marker())
+        || rows
+            .iter()
+            .any(|r| r.0 == Stage::Boot && r.1 == State::Nothing);
+    let opened = here(opened_marker());
+    let recorded = mapping.pairs.iter().any(|(src, tgt)| {
+        matches!(
+            (layout.disk(src), system.disk(tgt)),
+            (Some(d), Some(t)) if target::load_wrote(layout, d, t, sys)
+        )
+    });
+    (here(restore_started_marker()) && !complete)
+        || (here(boot_started_marker()) && !booted)
+        || (opened && !booted)
+        || (recorded && !opened && !(complete && booted))
 }
 
 /// The stage text mode names after `next:`: before close, the first one
@@ -960,17 +1016,37 @@ pub(crate) fn read_as<'a>(
 /// stage stopped after its last mkfs leaves too (before its subvolumes,
 /// default and quotas): `next` was null and `all_done` true under a
 /// `format partly` row, and bko-rescue's Try again ended Done with
-/// nothing restored (audit Batch 6 re-check, exec-1 J1).  Other rows
-/// under a closed tree say nothing (mount, restore and boot read not
-/// done or unknown with nothing mounted, format and assemble partly or
-/// not done with containers closed), so they don't count.
-fn next_stage(rows: &[(Stage, State, String)], unfinished: &[Stage]) -> Option<Stage> {
+/// nothing restored (audit Batch 6 re-check, exec-1 J1).  Else, while
+/// `left_unfinished` (`Reading::left_unfinished`: this session's restore
+/// didn't reach the end of its boot stage, by its marks), the first of
+/// mount, restore and boot not done: mount, as the tree is closed, so
+/// the copy or the boot stage runs again only once it's mounted again
+/// (audit list A, entry 1: `--only close` after a failed restore or boot
+/// stage, or a lone `--through format`, read "every stage is done").
+/// Other rows under a closed tree say nothing (mount, restore and boot
+/// read not done or unknown with nothing mounted, format and assemble
+/// partly or not done with containers closed), so they don't count.
+fn next_stage(
+    rows: &[(Stage, State, String)],
+    unfinished: &[Stage],
+    left_unfinished: bool,
+) -> Option<Stage> {
     if rows.last().is_some_and(|r| r.1 == State::Done) {
-        return rows
-            .iter()
-            .take_while(|r| r.0 != Stage::Close)
+        let before_close = || rows.iter().take_while(|r| r.0 != Stage::Close);
+        let stopped = before_close()
             .find(|r| unfinished.contains(&r.0) && !matches!(r.1, State::Done | State::Nothing))
             .map(|r| r.0);
+        if stopped.is_some() || !left_unfinished {
+            return stopped;
+        }
+        return Some(
+            before_close()
+                .find(|r| {
+                    matches!(r.0, Stage::Mount | Stage::Restore | Stage::Boot)
+                        && !matches!(r.1, State::Done | State::Nothing)
+                })
+                .map_or(Stage::Mount, |r| r.0),
+        );
     }
     Some(
         rows.iter()
@@ -1018,7 +1094,7 @@ pub fn run(layout: &Layout, opts: &Options, sys: &Sys) -> (u8, String, String) {
             }
         );
     }
-    match next_stage(&rows, &r.unfinished) {
+    match next_stage(&rows, &r.unfinished, r.left_unfinished) {
         None => out += "next: nothing; every stage is done\n",
         Some(s) => out += &format!("next: {}\n", s.name()),
     }
@@ -1178,7 +1254,11 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     } else {
         Vec::new()
     };
-    let mut next = if ok { next_stage(&r.rows, &r.unfinished) } else { None };
+    let mut next = if ok {
+        next_stage(&r.rows, &r.unfinished, r.left_unfinished)
+    } else {
+        None
+    };
     if ok && finished && next.is_some() {
         next = Some(Stage::Close);
     }
@@ -3301,5 +3381,170 @@ mod tests {
             let row = rows.iter().find(|r| r.0 == Stage::Assemble).unwrap();
             assert_eq!(row.1 == State::Done, done, "{row:?}");
         }
+    }
+
+    // ---- audit list A, entry 1: a failed or unfinished restore read as done
+
+    /// Open findings list A, entry 1 (Batch 6 re-check concern 1, Batch 4
+    /// concern 2, b5-resume and b6-reformat side observations): with the
+    /// tree closed (nothing open, every UUID on its device) close's row
+    /// reads done, and `next` looked only at assemble's and format's
+    /// unfinished marks.  So `--only close` after a restore or boot stage
+    /// that failed, or a lone `--through format`, read "next: nothing;
+    /// every stage is done" and `all_done: true`, and bko-rescue's Try
+    /// again ended Done on a half-restored disk.  Now, while this
+    /// session's marks say its restore of this layout onto these targets
+    /// didn't reach the end of boot, `next` is mount (the tree has to be
+    /// mounted again first), in text mode and under --json.  With no
+    /// marks (a reboot, or a `--only close` repair after one) the tree
+    /// decides, as before; a run that ended, a loader repair and a resume
+    /// that booted read done.
+    #[test]
+    fn audit_la1_a_closed_tree_after_an_unfinished_restore_is_not_all_done() {
+        // What this session left in RUN_DIR before its close: the
+        // partition record, restore.started, restore.done, boot.started,
+        // boot.done, opened; and the `next` status must give.
+        struct Case {
+            name: &'static str,
+            record: bool,
+            started: bool,
+            complete: bool,
+            boot_started: bool,
+            booted: bool,
+            opened: bool,
+            next: Option<&'static str>,
+        }
+        let case = |name, record, started, complete, boot_started, booted, opened, next| Case {
+            name,
+            record,
+            started,
+            complete,
+            boot_started,
+            booted,
+            opened,
+            next,
+        };
+        let cases = [
+            // A restore stage that failed (after the archiver, or the
+            // archiver itself), then `--only close` (bko-rescue's Start
+            // again begins so, and a text user may run it).
+            case("restore-failed", true, true, false, false, false, false, Some("mount")),
+            // The same on the source's own disk as found, in text mode
+            // (partition skipped as done: no record).
+            case("restore-failed-own-disk", false, true, false, false, false, false, Some("mount")),
+            // A boot stage that failed, then close.
+            case("boot-failed", true, true, true, true, false, false, Some("mount")),
+            case("boot-failed-own-disk", false, true, true, true, false, false, Some("mount")),
+            // A lone `--through format` (or partition and format alone):
+            // nothing mounted, nothing restored.
+            case("through-format", true, false, false, false, false, false, Some("mount")),
+            // A resume that opened (after a reboot) and stopped before boot.
+            case("opened-not-booted", true, false, false, false, false, true, Some("mount")),
+            // Legitimate ends: a run to close, a loader repair (open, mount,
+            // boot, close) or a resume that booted, and a reboot (no marks:
+            // the tree decides, as for a `--only close` repair after one).
+            case("clean", true, true, true, true, true, false, None),
+            case("own-disk-clean", false, true, true, true, true, false, None),
+            case("loader-repair", true, false, false, true, true, true, None),
+            case("reboot", false, false, false, false, false, false, None),
+        ];
+        let l = sample::bios_mbr();
+        let base = ["--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw", "--only", "status"];
+        let mut wrong = Vec::new();
+        for c in &cases {
+            let t = rescue_j(&format!("status-la1-{}", c.name), &source_mbr());
+            let s = sys_j(&t, FakeRunner::default());
+            formatted(&t);
+            let m = mark(&l, &s);
+            if c.record {
+                record(&t, &l, &s);
+            }
+            for (on, path) in [
+                (c.started, restore_started_marker()),
+                (c.complete, restore_done_marker()),
+                (c.boot_started, boot_started_marker()),
+                (c.opened, opened_marker()),
+            ] {
+                if on {
+                    t.file(&path, m.as_str());
+                }
+            }
+            if c.booted {
+                t.file(&boot_marker(), "");
+            }
+            let (code, text, err) = crate::load::run(&opts_j(&base), &l, &s);
+            assert_eq!(code, EXIT_OK, "{}: {text}{err}", c.name);
+            let (code, v, err) = doc_of(&l, &[&base[..], &["--json"]].concat(), &s);
+            assert_eq!(code, EXIT_OK, "{}: {err}", c.name);
+            // The shape: the tree closed, close's row done.
+            let close = v
+                .arr_at(&["stages"])
+                .iter()
+                .find(|r| r.get_str("name") == Some("close"))
+                .and_then(|r| r.get_str("state").map(str::to_string));
+            assert_eq!(close.as_deref(), Some("done"), "{}: {text}", c.name);
+            let want_text = c.next.map_or_else(
+                || "\nnext: nothing; every stage is done\n".to_string(),
+                |n| format!("\nnext: {n}\n"),
+            );
+            let got = (
+                text.contains(&want_text),
+                v.get_str("next").map(str::to_string),
+                v.get_bool("all_done"),
+            );
+            let want = (true, c.next.map(str::to_string), Some(c.next.is_none()));
+            if got != want {
+                wrong.push(format!(
+                    "{}: want next {:?} (all_done {}), got text {:?}, json next {:?}, all_done {:?}",
+                    c.name,
+                    c.next,
+                    c.next.is_none(),
+                    text.lines().last(),
+                    got.1,
+                    got.2
+                ));
+                continue;
+            }
+            // Where it isn't done and the session's partition stage wrote
+            // the disk, Go on (Try again) runs from mount to close: the
+            // tree is mounted again before the copy or boot runs.
+            if c.next.is_some() && c.record && !c.opened {
+                assert_eq!(
+                    v.at(&["resume"]).unwrap().compact(),
+                    r#"{"go_on":true,"why":[],"stages":["mount","restore","boot","close"]}"#,
+                    "{}",
+                    c.name
+                );
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The boot stage's start mark names the layout and targets, as the
+    /// copy marks do (audit list A, entry 1): a boot stage that began and
+    /// didn't end is this restore's, not another layout's in the session.
+    #[test]
+    fn audit_la1_a_failed_boot_stage_leaves_its_start_mark_for_this_layout() {
+        let t = rescue_j("status-la1-boot-mark", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let l = sample::bios_mbr();
+        record(&t, &l, &s);
+        mounted(&t);
+        formatted(&t);
+        t.file(&restore_started_marker(), mark(&l, &s))
+            .file(&restore_done_marker(), mark(&l, &s));
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let o = opts_j(&["--map", "vda=vdb", "--only", "boot", "--commit"]);
+        let fail = |c: &commands::Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            if c.shell().contains("grub-install") {
+                Err("grub-install: it failed".to_string())
+            } else {
+                Ok(Vec::new())
+            }
+        };
+        let (code, out, err) = crate::load::exec::run_with(&lay, &o, &s, &[Stage::Boot], &fail);
+        assert_eq!(code, super::super::EXIT_FAILED, "{out}{err}");
+        assert!(!s.exists(&boot_marker()), "{out}{err}");
+        assert_eq!(s.read(&boot_started_marker()), Some(mark(&l, &s)), "{out}{err}");
     }
 }

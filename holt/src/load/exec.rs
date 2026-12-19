@@ -1570,10 +1570,12 @@ fn run_core(
         // A boot stage run again isn't done until its end either: the
         // earlier run's mark goes (audit rewrite-6), and boot.started says
         // it began, for the mount row (it unmounts the inactive boot
-        // environments and the tree ESPs first).
+        // environments and the tree ESPs first), and with the copy marks'
+        // text, for status's `next` once the tree is closed (audit list A,
+        // entry 1).
         if s == Stage::Boot {
             let _ = std::fs::remove_file(sys.p(&status::boot_marker()));
-            if let Err(e) = write_mark(sys, &status::boot_started_marker(), "") {
+            if let Err(e) = write_mark(sys, &status::boot_started_marker(), &mark) {
                 log_line(&mut log, &format!("FAILED: {e}"));
                 ev.fail(
                     jsonout::failed_event(
@@ -7685,8 +7687,9 @@ mod tests {
     /// was null and `all_done` true under a `format partly` row (text:
     /// "next: nothing; every stage is done"), and bko-rescue's Try again
     /// ended Done with nothing restored.  Now `next` is format in both
-    /// modes and `all_done` false.  Once the stage ended, status is as
-    /// before: next null, all done (close's row done).
+    /// modes and `all_done` false.  Once the stage ended, mount (nothing
+    /// restored yet: audit list A, entry 1); once the copy and boot ended
+    /// too, next null, all done (close's row done).
     #[test]
     fn audit_b6_recheck_exec1_a_stop_in_format_is_next_with_close_done() {
         let l = corpus_layout("tumbleweed");
@@ -7773,7 +7776,11 @@ mod tests {
             assert_eq!(v.get_str("next"), Some("format"), "{json}: {text}");
             assert_eq!(v.get_bool("all_done"), Some(false), "{json}: {text}");
             // Run again (Try again's --only format, or the same --through):
-            // the stage ends, and status is as it was before this fix.
+            // the stage ends.  This session's partition stage wrote the
+            // disk and nothing has been mounted, restored or booted since
+            // (a lone `--through format`), so status names mount next, not
+            // "nothing" (audit list A, entry 1; this test read "nothing",
+            // null and true here before that fix).
             fail.set(false);
             let mut a2 = vec!["--map", "vda=vdb", "--only", "format", "--commit"];
             if json {
@@ -7787,6 +7794,21 @@ mod tests {
             );
             let (text, v) = st();
             assert_eq!(row(&v, "format").as_deref(), Some("done"), "{json}: {text}");
+            assert!(text.contains("\nnext: mount\n"), "{json}: {text}");
+            assert_eq!(v.get_str("next"), Some("mount"), "{json}: {text}");
+            assert_eq!(v.get_bool("all_done"), Some(false), "{json}: {text}");
+            // Once this session's copy and boot stage ended (their marks,
+            // as the stages after it leave them, closed again): as before,
+            // "nothing", null and all done.
+            let lay_mark = status::restore_mark_text(
+                &l,
+                &crate::load::target::prepare(&l, &opts_of(&["--map", "vda=vdb"]), &s).mapping,
+            );
+            t.file(&status::restore_started_marker(), lay_mark.as_str())
+                .file(&status::restore_done_marker(), lay_mark.as_str())
+                .file(&status::boot_started_marker(), lay_mark.as_str())
+                .file(&status::boot_marker(), "");
+            let (text, v) = st();
             assert!(
                 text.contains("\nnext: nothing; every stage is done\n"),
                 "{json}: {text}"

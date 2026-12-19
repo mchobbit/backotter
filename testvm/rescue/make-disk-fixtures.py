@@ -95,6 +95,11 @@ Review screens (rescue-tui.md, RT12), written into scenarios/:
   app-rec-nonext     app-rec-moved's failure, its Try again's status with Go on
                      refused and no next stage (open question 41): bko-holt's
                      reason shown, nothing run
+  app-rec-nonext-done app-rec-nonext as bko-holt gives it when nothing open
+                     could take is there (after a reboot, a disk with no
+                     serial): next null and all_done true beside Go on's
+                     refusal (audit list A, entry 1): the refusal shown, not
+                     Done, nothing run
   app-rec-goon       app-rec-debian13 gone on with: each stage from status's
                      next (assemble) to close alone, to Done
   app-rec-reboot     app-rec-debian13 after a reboot mid-copy (RT10o): Go on
@@ -666,6 +671,29 @@ def nonext():
     st = status_after_restore()
     st.update(next=None, all_done=False)
     st["resume"] = {"go_on": False, "why": ["/dev/vdb: it can't be told from the source machine's own disk (the dump or the disk has no serial or WWID to compare), so an earlier restore there can't be told from the old system, and this session has no record that load's partition stage wrote it (a reboot forgets them)"]}
+    write(scen, "30-status", load("status", KEY, MAPS, 0, only=True), st)
+    open(os.path.join(SC, scen, "README"), "w").write(readme)
+
+
+def nonext_done():
+    """app-rec-nonext as bko-holt writes it after a reboot when the target
+    can't be told from the source's own disk: nothing open could take, so
+    `all_done` true (status's `earlier_restore` needs `resumable`), with Go
+    on refused and its reason (audit list A, entry 1)."""
+    readme = ("Built by ../../make-disk-fixtures.py from rec-debian13-stack's recorded documents:\n"
+              "app-rec-moved's failed boot, its Try again's status after a reboot with one\n"
+              "target open can't take back, as bko-holt gives it: go_on false with\n"
+              "resume.why, next null and all_done true (nothing open could take).\n"
+              "bko-rescue shows bko-holt's reason, not Done, and runs nothing (audit list A,\n"
+              "entry 1).\n")
+    scen = "app-rec-nonext-done"
+    restore_base(scen)
+    write(scen, "20-restore", load("close", KEY, MAPS, 2, commit=True), exit=1,
+          events=stream(failed_boot(), "Built: the recorded stages through the copy, then grub-install fails in boot (cmd_failed), end 1."),
+          stderr="bko-holt load: boot: grub-install failed (exit status: 1)\n")
+    st = status_after_restore()
+    st.update(next=None, all_done=True)
+    st["resume"] = {"go_on": False, "why": ["/dev/vdb: it can't be told from the source machine's own disk (the dump or the disk has no serial or WWID to compare), so an earlier restore there can't be told from the old system, and this session has no record that load's partition stage wrote it (a reboot forgets them)"], "stages": []}
     write(scen, "30-status", load("status", KEY, MAPS, 0, only=True), st)
     open(os.path.join(SC, scen, "README"), "w").write(readme)
 
@@ -1623,6 +1651,7 @@ if __name__ == "__main__":
     restores()
     moved()
     nonext()
+    nonext_done()
     goon()
     reboot()
     closed()

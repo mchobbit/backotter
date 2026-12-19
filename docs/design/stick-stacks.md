@@ -202,9 +202,14 @@ exceptions):
   clr-boot-manager's, proxmox-boot-tool's) are BACKED UP: `source open`
   mounts each read-only in the tree, the dump describes it, the backup
   holds its files and load recreates and fills it, so the restored
-  machine boots from any disk.  Inactive boot environments (ZFS `noauto`
-  ones, ABRoot's other root) and D8's subvolumes keep their treatment
-  (listed, not backed up); swap stays skipped.  Any other filesystem
+  machine boots from any disk.  Inactive ZFS boot environments
+  (`canmount=noauto` roots the boot menu can boot) are BACKED UP too,
+  the user's decision of 2026-12-16 (F6): `source open` mounts each
+  read-only on the stick, the dump describes it, the backup holds its
+  files and load recreates and fills it, as for the ESP copies (see
+  "F6" under "Still owed").  ABRoot's other root and D8's subvolumes
+  keep their treatment (listed, not backed up); swap stays skipped.
+  Any other filesystem
   nothing mounts still stops the run (`uncovered`), or is listed with
   `--allow-uncovered`.
 - **D10. The order of `boot.esps`.** The dump lists first the ESP fstab
@@ -917,17 +922,21 @@ OK; BKO_HOLT is a linux bko-holt built from HEAD, IMG a current image):
    failures; on the Mac 12 tests fail only there, and the lib tests build
    only with ovlorigin's `open_tree_sees_beneath` gated to Linux), then
    `testvm/test2/t2 self-test`.
-2. The QEMU cases, on two hosts (S6):
-   `cmp-run.sh --reserve 17 8 python3
+2. The QEMU cases, on two hosts (S6), sized by the script (`--room`, since
+   2026-12-16; a fixed 17 left solus49 0.7 GiB):
+   `R=$(python3 testvm/realworld/stick-backup-qemu.py --room --cases
+   Q5,Q35,Q36,Q37,Q38,Q39,Q40,Q41,Q42 --keep-failed --keep-max 2)` ("21 8"),
+   hosts by `testvm/pick-host --reserve $R --guest ...`, then on each
+   `cmp-run.sh --reserve $R python3
    $HOME/backotter-work/stickstacks-wt/testvm/realworld/stick-backup-qemu.py IMG
    ~/backotter-work/vms/ubuntu26-uefi ~/backotter-work/vms/ubuntu26-luks
-   /mnt/bko-ram/stacks --holt BKO_HOLT --work-max 17 --keep-failed --keep-max 2
+   /mnt/bko-ram/stacks --holt BKO_HOLT --work-max ${R% *} --keep-failed --keep-max 2
    --cases Q5,Q35,Q36,Q37,Q38,Q39,Q40,Q41,Q42` (the script by its absolute
    path: cmp-run.sh runs CMD in ~/backotter-work; one guest's files peak at
-   up to 16.3 GiB with the bases (Q40 solus49; Q41 13.5, 2026-12-10), and
+   up to 16.3 GiB with the bases (Q40 solus49; Q41 13.8), and
    --keep-failed keeps a failed guest's only, at most --keep-max GiB in
-   all; kept files count inside --work-max, so keep --keep-max at 2-3: the
-   script's docstring).
+   all; kept files count inside --work-max and in --room's D; a --work-max
+   under --room's D is refused at once: the script's docstring).
    Each must PASS; besides each case's own checks, look at:
    - Q35: proxmox9 lists each ESP once in boot.esps; ubuntu26-raid has its
      `esp_copy`; vanilla3 `abroot_init`; solus `esp_cbm` (or v1's refusal on
@@ -1320,7 +1329,10 @@ Still failing:
 - Q40 void-zbm-enc (harness): HN3 not enough.  OVMF deletes the guest's
   ZFSBootMenu entries in boot A, because only the stick has a bootindex.
   Fix: give the source disks a bootindex too, or boot the stick by
-  BootNext.
+  BootNext.  2026-12-14: the disks have one now (after the stick's) when
+  boot A runs on the guest's own NVRAM, and a check wants the guest's entry
+  in the backup's layout.  deepin-stick-qemu.py's first run failed the same
+  way; not yet rerun for either guest.
 - Q38 ubuntu26-raid-ownesp (harness): bko-holt refuses as intended; the
   regex allows one device, the guest has three.
 - Q41 zfsmirror drop0 (harness): the /boot/efi check is applied to a BIOS
@@ -1343,6 +1355,7 @@ Still failing:
 | N3 | void-zbm-enc | PASS: /run mtime kept, no /run/bko-be |
 | E6 | solus49 | PASS: fsjudge 0 differences, old vs new only E3 |
 | H3 | arch-gptauto | PASS (H3 section) |
+| F4 | every judged guest | stacks-judge's INTENDED rule F4 (20261216): an atime under the root's own /dev or /run that OLD and NEW differ on is intended only where NEW has the source's; anywhere else it stays unexpected (and fsjudge src new fails NEW) |
 | E5, N1, N2, N4, E7, fork | | no restore-output change; no judge needed |
 
 Pre-existing, seen in old and new alike, left as they are: symlink
@@ -1371,7 +1384,12 @@ on purpose); md discard false (F3, informational).
   Options: VM_STORE_FLOOR_REFLINK=1 once, lower the floor, or free space.
   Until then it runs on Chopin only.  It is not registered in Test2.
 - Q40 at 17 GiB is tight (solus49 alone 16.3): reorder ROUNDTRIP or use
-  `--reserve 19 8 --work-max 19 --keep-max 2`.
+  `--reserve 19 8 --work-max 19 --keep-max 2`.  Done 2026-12-16 (both, in
+  the script): each guest's measured peak is in Q40_PEAK_GIB, Q40 runs its
+  guests the largest first, `--room` prints the `--reserve D M` the chosen
+  cases and guests need (peak plus ~10%, --keep-max under every guest but
+  the first; Q40 alone with --keep-max 2: 18 8, the stacks cases together
+  21 8), and a --work-max under it is refused at once.
 - Optional, restore output: F4, F5, F6 (back up inactive boot
   environments, or export under the source's hostid).  F7: leave.
 - Push: the main commits and the fork commits 47d8ccc5 and cae6e55.
@@ -1389,6 +1407,803 @@ on purpose); md discard false (F3, informational).
 - A bin round with rustic-bko +backotter.8.
 - S7: docs, an image round, then the Thinkpad runs (D7), each wipe only
   after the user's yes.
+
+## Finish (20261214og1)
+
+Branch og1/20261214 (Bigfoot, cut from origin/main 35faa58d), pushed
+(head f416d79a on 2026-12-16, origin/main merged in); the Mac merges.
+Bins: round rel18 (rustic cae6e55 with rustic_core 47d8ccc5,
++backotter.8), already sealed on every host; no new bin build was needed.
+Image: backotter-live-linux-dev.20261212.cf9c247-amd64.img.  bko-holt
+1153a8c6 (holt/ unchanged since).
+
+### Harness fixes
+
+- Q38 ubuntu26-raid-ownesp: the refusal names several vfat ESPs (d54a9e71).
+- Q41: /boot/efi checked only on UEFI guests (8a505965); zfsmirror PASS.
+- Rocky 10 first boot: hwdb.bin mtime and /tmp's relabel excused only when
+  the .updated stamps appear (403df503).
+- Void: etc/adjtime excused when runit's hwclock shutdown script is in the
+  baseline (eb41882e).  void-zbm-enc boots through ZFSBootMenu.
+- stacks-judge: uncovered ESPs and md discard excused only where the old
+  opener can't see them (d6352ae1).
+- stacks-judge (20261216og1a): F4's rule, as E2's, for the atimes under
+  the root's own /dev and /run (ubuntu26-raid: dev/fd, dev/stdin,
+  dev/stdout, dev/stderr).  Boot O now boots on the NVRAM boot A uses (a
+  copy of the guest's own store, boot_a_vars, its disks with a bootindex):
+  on a fresh store void-zbm-enc's src-oldopen dump had no ZFSBootMenu
+  entries and the src/oldopen check failed on boot.efi alone.  run.json
+  says oldopen_nvram (own or fresh).
+- Q41 drop0 cases restore DEGRADED onto the remaining disks (b3fd3850 ...);
+  the ESP read uses `lsblk -nro` (ba054d6c; `-l` with `-r` read nothing).
+
+### Restore-output changes (approved by the user, 2026-12-14)
+
+- A1: a degraded restore with disk 0 missing uses a surviving ESP copy,
+  mounts it at /boot/efi, and refuses before ERASE when no ESP or no
+  loader survives.  Warns not to reconnect the missing disk.
+- B1: load restores atimes on the btrfs alias directories (leap16).
+- C1: load adds nvme/mmc to Alpine's mkinitfs features when the target is
+  nvme*/mmcblk*; 'alpine' left OWN_BUS_BOOT_PREFIXES.
+
+### Results
+
+| check | code | host | result |
+|---|---|---|---|
+| Q38 | 35faa58d / d6352ae1 | cinqcent / chopin | PASS, 117 each |
+| Q40 rocky10-raid5 | d6352ae1 / 2e3a3665 | chopin / cinqcent | PASS |
+| Q40 void-zbm-enc | eb41882e manifest | cinqcent | PASS (chopin: FAIL only on adjtime, before eb41882e) |
+| Q40 alpine324-luks, -lvm (NVMe) | 1153a8c6 / 2e3a3665 | chopin / cinqcent | PASS |
+| Q40 leap16 | 1153a8c6 / 2e3a3665 | chopin / cinqcent | PASS |
+| Q41 (drop0 incl.) | ba054d6c | cinqcent | PASS, 272 checks |
+| Q41 | 2e3a3665 | chopin | 267 ok; FAILs only the broken ESP read fixed in ba054d6c |
+| Q41, origin/main merged | 3a34cd03 (bko-holt 7c89ecda) | chopin and cinqcent | PASS; drop0 /boot/efi from the first disk's ESP on both |
+| judge leap16 | 35faa58d vs 1153a8c6 | chopin | PASS; 10 alias-dir atimes now equal the source |
+| judge ubuntu26-raid | 35faa58d vs 1153a8c6 | chopin | only F4 (5 symlink atimes, same in old) |
+
+Unit, after the merge: holt 1858 pass (Rust 1.94.1 and 1.85.1), stick
+234, realworld 92.  t2 self-test all ok after two test fixes: the Gentoo
+cryptsetup stand-in didn't read its key (SIGPIPE under load, 54d75b4b),
+and test_bs2_slim lacked deepin25 (main fails it too, 536d3aa3).
+
+### For the user
+
+- A1 makes no UEFI boot entry for the stand-in ESP (a note says so).
+  Fixed 2026-12-16 (the user's yes): the restore makes it after load's
+  boot stage (stick-restore-boot.md, A1).
+- Optional: run the plan ESP check on whole (non-degraded) restores too.
+  Done 2026-12-16 (the user's yes).
+- F4 symlink atimes: excuse in the judge, or fix (restore output).
+  Fixed in load (705f7ae9, 1397d521); the judge's F4 rule (20261216)
+  takes OLD's old atimes under dev/ and run/ as intended where NEW's are
+  the source's.
+- BackShot2 now slims deepin25 (the ceiling rule); untried on deepin.
+- arch-gptauto publish and Q40 sizing, as above.
+
+### 2026-12-16
+
+- void-zbm-enc judge rerun (20261216og1b, chopin, after 63ff9a37): PASS.
+- Q40 sizes its own room from the guests chosen (59db4cd2).
+- A1's boot entry (3212915f, 90f7c652, 717efd9f) and load's entry for a
+  healed restore's lost ESP (6492b952, 27578d65, be126837).  The healed
+  whole-disk boot entry is untested: it needs `--guest-vars` on a raid
+  guest.
+- deepin25 (BackShot2): slimming left it whole (bea482e8); the run was
+  refused for space twice (chopin: 54 GiB needed, 49 free, even with
+  SSD_FLOOR_GIB=15, b40936c2).  On hold (the user, 2026-12-16).
+- Image round, HoltTest2 t2h-20261216T0952-2df7 from loop-wt at 84d4c019
+  (cage, czerny, copland, clementi): gate:holt PASS, 114 cells PASS, 14
+  skipped; holt, bko and rescue bins refreshed and promoted.  Images built
+  and copied to every host: freebsd, netbsd, openbsd, dragonfly, illumos,
+  haiku (dev.20261216.84d4c01).  linux failed in the layer step
+  (bcachefs-archive-keyring 1.40.2 against tools 1.40.1), fixed in
+  3f9d9346, not rebuilt.  ImgTest2All not run.  The round now belongs to
+  the "Update BKO recovery images" session.
+- Farm room: chopin's OS moved to a 512 GB SK900 (100 GB XFS root, the
+  rest btrfs zstd:1 at /mnt/chopin-cold, holt-warm on it: 209 GB in 78
+  GiB); /bkoscratch 49 -> 300 GB free.  Janitor rules tightened
+  (48129d21: holt-warm days=3, faildays=N for BackShot2 and holttest1d),
+  not yet installed on the hosts (`janitor farm install` after the Mac's
+  merge).
+
+### 2026-12-16, the Still-owed pass (Bigfoot)
+
+- F5: built (the user's decision of 2026-12-16): `fat_geometry` tells an
+  NVMe target (`/dev/nvmeN…`) `-g H/63` for a FAT of whole 63-sector
+  tracks, so the restored FAT has the source's sector count instead of
+  filling its partition (64/32 from the nvme driver); other targets as
+  before.  The BPB's heads are mkfs.fat's for that size (63-sector rows),
+  else 255: the dump doesn't record the source's.  Judge comparison owed
+  (Q40's UEFI guests: their ESPs' `total_sectors` now the source's).
+  Since the review of F5 (2026-12-16) the dump does record it (the vfat
+  content's `heads` and `sectors_per_track`, BPB 0x1A and 0x18), and load
+  gives mkfs.fat the source's `-g` on every Linux target (NVMe, eMMC,
+  virtio, SCSI) where the source's count is whole tracks of it: the FAT's
+  sector count and boot sector are the source's.  Older dumps (the
+  corpus's): as above, so no golden plan changed.
+- F6: built (the user's decision of 2026-12-16).  (a) `source open`
+  mounts each inactive ZFS boot environment the dump lists
+  (`zfs_be::list`, from the same `zfs list`) read-only on the stick,
+  outside the tree, on a tmpfs of ours under its work directory (`be`,
+  each dataset at its path below /run/bko-be), lists them in `extra`
+  (kind `zfs_be`, with `at`) and in the state's `tree_bes`, and no longer
+  in `unmounted`.  The dump, chrooted, gives those datasets back as not
+  mounted (so they stay inactive BEs with their backup sources) and
+  leaves their mounts out.  bko-stick-backup backs the directory up as
+  /run/bko-be and merges it with the tree's snapshot, as the ESP copies;
+  load already mounted the restored BEs at /run/bko-be and restored into
+  them, so they now come back with their files.  None without a real
+  /run in the root, beside a /run/bko-be of its own, for a BE whose key
+  isn't loaded, or a dataset that won't mount (listed as before).
+  (b) On Linux, load creates and imports each pool with spl_hostid set
+  to the source's (its label's, `pools_from_labels[].hostid` in the
+  dump, holt-json.md) and puts it back after, so the restored labels
+  carry the source's hostid, not the stick's; when the parameter can't
+  be set it warns and goes on.  The review of F6 (2026-12-16): the value
+  is put back on a SIGHUP, SIGINT or SIGTERM to the `sh -c` too (a trap,
+  once, a failed put-back a warning), under a lock (`flock
+  /run/bko-holt-spl-hostid.lock`, one load at a time), spl loaded first
+  (`modprobe zfs`); source open mounts a BE's children by path, parents
+  first (as load), and only those whose name, path and place the state
+  can read back (`state::tree_be_kept`), the rest as before with a note;
+  bko-stick-lib's `be_copies_dir` refuses `.`/`..` components, not names
+  with `..` in them.  Left as reported: BE paths nesting, illumos'
+  min-ashift, the pool label's hostname (the stick's).  Golden plans
+  re-blessed: the 12 Linux ZFS corpus guests' create and import lines.
+- F5/F6 judge, 20261216og1c (chopin, `stacks-judge.py run
+  --backup-by-each`; OLD bko-holt 4a669920 sha256 686625cf, NEW 92e60dbd
+  e0b0f166; judge from 0c2da53c): PASS for void-zbm-enc, ubuntu26-zfs and
+  ubuntu26-luks.  fsjudge src new 0 differences; old vs new 0
+  unexpected; dump src new 0 DIFF lines; dump old new only the intended
+  lines (F5: the ESP's clusters, heads, sectors_per_track, size_bytes,
+  total_sectors, where OLD filled the partition; F6: the pools' label
+  hostid; void-zbm-enc's inactive BE void-6.18 kernels and initramfs,
+  its restored copy the source's, atimes aside).  stacks-judge's
+  DUMP_INTENDED and OLD's backup not held to `zfs_be` (0c2da53c).
+- Q40 with NEW (bko-holt 92e60dbd, chopin, 20261216og1c/qemu):
+  void-zbm-enc, ubuntu26-zfs, ubuntu26-luks PASS, first boots included
+  (void-zbm-enc's passphrase typed, `zfs_be` expected).
+- Flakes: atimesback.rs's `sets_atimes_exactly_on_a_tree` and rootmeta's
+  root-meta restore test failed under a du of their TMPDIR (95 and 14 of
+  2000 with a tight du loop), as 077b1394's; Tree::hidden (c088e462),
+  then 0 of 2000 each.
+- holt suite (holt-warm linux-og-e13e, cinqcent, e13e44a1): 1892 lib
+  tests and every integration binary PASS; after F5/F6 and their review
+  (linux-og-f56): 1905 lib PASS.
+- t2 self-test: all ok on f7a617a0 after origin/main was merged in
+  (4a669920) and 7448bea4 (test_bs1_unlisted held the word 'unlisted'
+  against the self-test's temp dir name; test_host_caps lacked
+  debian14).
+- zorin18's stored dump: there, on Chopin
+  (/bkoscratch/test2/guest-dumps/zorin18/d3c88002….json and .pkgset,
+  2026-12-16 10:11), for the generation `vm-update --reproject` asked
+  for.  The reproject itself is the Mac's (Chopin's vm-update).
+- arch-gptauto: Chopin's /bkoscratch has 381 GiB free now (the floor
+  200), so `vm-store publish arch-gptauto` (from /bkoscratch/vms/
+  arch-gptauto, built 2026-12-10) should go through; for the Mac.
+- `janitor farm install` (48129d21's rules, with origin/main's): done on
+  all six hosts after the Mac's merge (4894ba60).
+
+### 2026-12-17, F6's leftovers (Bigfoot)
+
+- BE paths nesting: `zfs_be::build` places an inactive BE at
+  /run/bko-be/NAME, /run/bko-be/POOL/NAME where two pools share NAME, or
+  /run/bko-be/DATASET where one pool has NAME twice.  Those can nest: a BE
+  named after a pool (zroot's `tank` at /run/bko-be/tank) around pool
+  tank's `void` (/run/bko-be/tank/void, zroot has a `void` too), or one
+  pool's `rpool/ROOT/rpool` (/run/bko-be/rpool) around its
+  `rpool/ROOT/old` and `rpool/BE2/old` (/run/bko-be/rpool/ROOT/old, …); a
+  child's place (zroot's tank's /void) can be the other's very root.  What
+  broke: source open mounted BEs in dataset order, so the inner one went
+  first and the outer hid it (its files left out of the backup, and the
+  outer's own directory of that name backed up under the inner's path,
+  restored into the inner's dataset); with the outer first, its read-only
+  mount has no mount point for the inner, and a missing one refused the
+  whole open.  bko-stick-backup's merge only backs up what the stick's
+  directory shows, so it inherits that; load mounts by path, parents
+  first, and creates the inner's mount point inside the outer's restored
+  dataset (`mkdir -p`; the boot stage's rmdir takes it out again), then
+  restores the backup's files there.  Within one BE, two descendants at
+  one place (a legacy one at its name, `var`, beside one at /var) hide
+  each other on the source as at load.  Built (no restore output changes
+  where nothing nests): `zfs_be::nested` and `zfs_be::shadowed`; source
+  open leaves nesting BEs out, each with a note (they stay in
+  `unmounted`, load makes them empty, as before F6), and doesn't mount a
+  hidden descendant (the backup holds what it held: the top one's
+  files); the dump warns of nesting BEs (sources kept: a running
+  system's backup mounts them parents first).  Built (the user's OK of
+  f6-leftover-1.patch): `zfs_be::build` places every BE at its whole
+  dataset name when any two BEs' short places would nest, the booted,
+  locked and busy ones' counted too (whole names never nest: a BE inside
+  another isn't one), so such BEs are backed up and restored with their
+  files.  Its review (2026-12-17): `nested`, source open's refusal and
+  the dump's warning are gone (nothing `build` gives can nest, and load
+  never asked); and since source open places the BEs by the pools it
+  imported while the dump lists every imported pool, a pool imported
+  beside those could flip the whole names on one side only (the backup's
+  files at the short places, the dump's sources at the whole ones: a
+  restore leaves them in the target's /run/bko-be and the BEs empty).
+  `report::tree_bes_refusal` makes the chrooted dump refuse when a
+  dataset of the state's `tree_bes` isn't a backup source at its very
+  path (chroot_dump says why); no restore output changes.  Its message
+  names each BE once by its root, a few and "and N more", and blames
+  what the dump shows: its ZFS tools' error, else the pools imported
+  beside the opener's (export those), else nothing (a bug to report).
+
+- illumos' min-ashift (pre-existing): a pool whose ashift property is 0
+  (automatic) is made under the least ashift its vdevs' labels have
+  (`Builder::pool`; FreeBSD's installer raises the least to 12):
+  Linux's /sys/module/zfs/parameters/zfs_vdev_min_auto_ashift, FreeBSD's
+  `sysctl vfs.zfs.min_auto_ashift` (OpenZFS keeps that legacy name beside
+  vfs.zfs.vdev.min_auto_ashift; rec-freebsd15-geli ran it, so FreeBSD
+  stays).  Every other family took Linux's /sys path: on illumos
+  (oi2610, label ashift 9) the `cat` and the `echo >` fail, the create
+  runs anyway, and nothing is set.  illumos' ZFS has no such setting
+  (illumos-gate vdev.c: a new vdev takes its disk's ashift unless the
+  pool is made with `-o ashift=`, which makes the property local, no
+  longer the source's 0); NetBSD's is untried (no NetBSD ZFS guest in
+  the corpus), and gets the same.  What's restored doesn't
+  change (the setting never took); the plan's create line does.
+  Built (the user's OK): Linux's path on Linux targets,
+  FreeBSD's sysctl on FreeBSD's, nothing elsewhere, a note where the
+  source's ashift was more than 9 (f6-leftover-2.patch; oi2610's
+  plan.txt, plan+espfmt.txt and plan.json re-blessed).
+
+- The pool label's hostname (the stick's): OpenZFS writes
+  `utsname()->nodename` into every label it writes (spa_config.c
+  `spa_config_generate`), from the txg sync thread, a kernel thread in
+  the first UTS namespace; the pool history's host is the sync thread's
+  too.  Tried on Bigfoot (OpenZFS 2.4.5, a 64 MiB file pool in the
+  scratch directory, destroyed after): `zpool create`, `export` and
+  `import` under `unshare --uts` with another hostname all left
+  `bigfoot` in the labels (`zdb -l`) and in `zpool history -l`.  So
+  only this system's own hostname reaches them, and only the last label
+  write counts: the export's.  The restored system's first read-write
+  import rewrites the labels (spa.c, `spa_ld_check_for_config_update`
+  on an import) with its own hostname and hostid, so the stick's name
+  lasts until the first boot; judge.py excuses label hostnames for that
+  reason (its `storage...hostname` rule), so stacks-judge never shows
+  them.  FreeBSD's is prison0's hostname, illumos' the global zone's:
+  the same, global only.  Proposed, waiting for the user: on Linux,
+  each restored pool's export under the source label's hostname
+  (/proc/sys/kernel/hostname set and put back as F6's spl_hostid is,
+  under a lock, traps, warnings), f6-leftover-3.patch; the 14 Linux ZFS
+  corpus guests' close lines re-blessed.
+
+### D7 driver (2026-12-17)
+
+**As built** (2026-12-17): `testvm/realworld/backshot1/bs1-d7`, with the
+user's choices: one stick (Q-D7 (b)) and "the harness lends the key".
+Written and unit-tested offline; on g3 from 2026-12-17 (the first
+install's first boot found the key bug, "The key lent is the drive's
+own" below).  The design's
+findings first, as they were, then what was built.
+
+**The round trip on g3**, Q40's (stick-backup-qemu.py `stack_run`,
+`rt_restore`) on the hardware, per install: (A) the install, a BackShot1
+library restore; (B) boot the stick, the "before" manifest (`bko-holt
+source open` read-only, `bs1-manifest`, close), `bko-stick-backup`, the
+"writes nothing" checks; (C) wipe the internal disk, `bko-stick-restore`
+(dry run, then `ERASE`); (D) the restored system's first boot; (E) the
+stick again, the "after" manifest, `bs1-manifest --compare`: 0 unexpected.
+
+What was found:
+
+- **The library rows onto g3.**  All three are other lanes' `import: copy`
+  rows: lib-debian13 from the X13's disk (214532A60C34, 256 GB NVMe),
+  lib-fedora45 and lib-void-zbm from the A100's (S7XMNF0Y787118,
+  512,110,190,592 bytes, the size of g3's TWSC exactly).  bs1-all moves no
+  row between lanes (`check_records` parks it, "the record is under
+  ..."); README.md's "A backup from another testbed" is the way: the
+  record copied under g3's serial (`cp -Rp`), `put-run`, the steps one by
+  one.  All three come up as `thinkpad` (taken before 2026-12-13).  The
+  design added `thinkpad` to the conf's `FORMER_NAMES`; as built it does
+  not ("No A100" below): g3's restored systems are found by g3's MACs.
+- **Unlock.**  All three are `unlock: mybig512-label`, `attended: false`:
+  each boot opens the volumes with `/backshot1/keys/disk-passphrase` from a
+  file system labelled `mybig512` (families D, S and Z).  A drive labelled
+  so, holding mybig512's key (`~/.ssh/backshot1/mybig512-disk-passphrase`),
+  must be plugged in at every boot of them, the D7 restore's first boot
+  too; else a person types that passphrase at g3 (ZBM's prompt on void).
+  As built: the harness lends it on a partition of its own (below), as
+  the label alone isn't enough: each record's `/etc/backshot1/luks-unlock`
+  also says `fstype=xfs`.  The key at that path is not mybig512's,
+  though: a restored row opens only with the drive's own (below, "The
+  key lent").
+- **The image.**  `backotter-live-linux-dev.20261217.2dd7d12-amd64.img`
+  (1,284,833,280 bytes; cinqcent, both places).  `test/` holds `make-img.sh
+  --test`'s, whose default is the serial-console entry (QEMU's); a testbed
+  stick takes the plain one with BackShot1's keys (`stick/add-ssh-key.sh
+  --host-key ~/.ssh/backshot1/ssh_host_ed25519_key IMG
+  ~/.ssh/backshot1/id_ed25519.pub`), added to a copy on the controller
+  before anything is written, so the stick gets checked bytes.
+- **Where the backup goes.**  `bko-stick-backup` keeps its repository on
+  the booted stick's own partition 4 (btrfs `BKOBACKUP`, made by its first
+  run from the first MiB after partition 3 to the stick's end), never the
+  REST store (`BACKUP_REPO` is BackShot1's phase 1's).  The password:
+  `~/.ssh/backshot1/stick-backup-password`, into the stick's `/run`.
+- **The conflict.**  Any other partition 4, or any partition after 4,
+  stops `bko-stick-backup` with nothing written (stick-backup.md, "Growing
+  the stick").  g3's drive `bs1-g3` is that stick's partition 4 (ext4, from
+  16 GiB to the end, 101 GiB; 2026-12-16's flash kept it,
+  `~/backotter-work/bs1-sticks/g3-20261216`), and backshot1's `drive-label`
+  and `drive-info` (LANE_SH) take a drive only on the testbed's own stick.
+  So the reflashed stick holds the D7 backups or BackShot1's drive, not
+  both.
+
+**Q-D7** was where BackShot1's drive goes while partition 4 is
+bko-stick-backup's: (a) a second stick, (b) partition 4 taking turns, (c)
+bko-stick-backup changed.  The user (2026-12-17): **(b), one stick**, and
+the first boots unlocked by a key the harness lends, nobody typing.
+
+**What the unlock looks for** (read 2026-12-17 from each row's backup,
+read-only: `restic-bko --no-lock --no-cache dump` of
+`/mnt/bs1-src/etc/backshot1/luks-unlock` in the mybig512 copies on
+Bigfoot).  All three: `label=mybig512`, `path=/backshot1/keys/disk-passphrase`,
+`fstype=xfs`, `wait=30`.  lib-debian13 (family D, initramfs-tools
+keyscript) and lib-void-zbm (family Z, ZFSBootMenu's hook) mount it with
+`mount -t xfs`; lib-fedora45 (family S) names it in crypttab as
+`/backshot1/keys/disk-passphrase:LABEL=mybig512`, and systemd's keydev
+mount probes the type (dracut adds `xfs` and `ext4`).  So relabelling
+BKOBACKUP's btrfs `mybig512` would unlock Fedora only, and so would
+BackShot1's own `drive-label mybig512` on an ext4 drive (bs1-all's
+mybig512-label rows assume that one; no such row has run on hardware yet:
+**the D and Z rows of bs1-all can't unlock from an ext4 drive**, a flaw
+of bs1-all's to fix there, not here).
+
+**The lent key, as built: a partition of its own, never BKOBACKUP.**
+The stick's last 512 MiB (`KEY_MIB`) are kept out of partition 4 whatever
+it holds (the drive or BKOBACKUP both end at `KEY_START`, a MiB boundary
+512 MiB or a little more before the GPT's last sector).  Right before a
+restored system's first boot (install's and roundtrip's), from the booted
+stick: GPT entry 5, named `bs1-d7-key`, over that tail; XFS (`mkfs.xfs -c
+options=lts_5.10.conf`, features every kernel since 5.10 mounts, ZBM's
+too) labelled `mybig512`; the drive's key (next paragraph) at
+`/backshot1/keys/disk-passphrase`, sent on ssh's stdin, its sha256
+checked.  Right after the first boot (or its failure, by the EXIT trap on
+every path) the whole partition is zeroed, from the restored system or the
+stick; at the next step on the stick its GPT entry is deleted.  `bs1-d7
+restore-label` does the same by hand.  BKOBACKUP is never written,
+relabelled or mounted read-write by this; bko-stick-backup refuses any
+partition after 4, and the entry is never there when it runs.  The proof,
+each round trip (exit 6 if any fails): `rustic-bko snapshots --json` and
+`check` (read-only, `--no-cache`) of partition 4's repository, its
+`/backotter-backup.json` stick ID, and its btrfs generation, before the
+lend and after the entry is gone, equal; then `bko-stick-backup
+--dry-run` accepts partition 4.
+
+**The key lent is the drive's own** (fixed 2026-12-17, after g3's first
+`install lib-debian13`: phase2 passed, mybig512's passphrase was lent,
+and the restored system sat at its unlock prompt; its LUKS opened only
+with `~/.ssh/backshot1/disk-passphrase`, sha256 `f50d5c49...`, byte for
+byte the drive `bs1-g3`'s `backshot1/keys/disk-passphrase`).  BackShot1's
+phase2 runs `bs1-restore` from the drive, and its `layout_keys` gives
+`bko-holt load` the drive's `keys/disk-passphrase` for every LUKS volume
+(crypttab and dm-crypt names) and every ZFS encryption root with
+`keyformat=passphrase`: the restored volumes take that key, not the
+source's.  So for all three rows (lib-debian13's and lib-fedora45's LUKS2,
+lib-void-zbm's `zroot`) the first boot needs the drive's key, and
+roundtrip's `bko-stick-backup` opens the installed system with it and
+`bko-stick-restore` gives it to the restored one.  bs1-d7 names it once
+(`drive_key`): `backshot1/keys/disk-passphrase` taken from the drive's
+saved copy that `drive-make` put on the drive (the newest core copy, else
+the original; at roundtrip the drive is BKOBACKUP, and drive-to-backup's
+core copy is the drive as install had it), its bytes checked against that
+copy's `sums.txt` (made on g3 from the drive itself), into a private file
+on Bigfoot removed on exit.  That one file is lent, put in
+`/run/sbk-keys/NAME` for the stick tools and grepped for in their output,
+for the LUKS rows.
+
+**But a ZFS key file in the backup is the row's key** (fixed 2026-12-17,
+after g3's first `install lib-void-zbm`: phase2 restored every file, then
+`bko-holt load`'s boot stage refused: the restored `/etc/zfs/zroot.key` is
+not the key `--key-file zroot=` gave).  `zroot` has
+`keylocation=file:///etc/zfs/zroot.key`; the restore brings that file back
+as the source had it (sha256 `13aae152...`, mybig512's key, the A100's),
+and the BE's initramfs loads the pool's key from it, so bko-holt makes the
+pool with the given key only if it is that file (`key_file_check`, one
+`\n` at the end either way).  Restore output doesn't change: the key does.
+`row_key` reads the backup's own record (phase 1's
+`baseline/manifest.tsv` has the key file's SHA-256) and takes the drive's
+key if it is that one, else the one file in `~/.ssh/backshot1/` matching
+`*disk-passphrase` that is, by its bytes; none: exit 3 before g3 is asked
+anything.  A row with no file-keyed ZFS root (LUKS) keeps the drive's
+key.  When the row's key isn't the drive's, install stages it for `plan`
+and `phase2` (`stage_key`, RLIB's `key_stage`): from the stick, the
+drive's `keys/disk-passphrase` kept whole as `disk-passphrase.bs1-d7-drive`
+(a hard link: inode, mode, times), the row's key renamed into its place,
+the marker `state/staged` first; right after phase2, on any way out (the
+EXIT trap) or at the next step that finds the marker (install,
+save-drive, flash, drive-to-backup), the drive's own goes back
+(`key_unstage`), its SHA-256 the saved copy's, so drive-to-backup's core
+copy and every later check of the drive see the drive's own key.  That
+row key is the one tested, lent (ZFSBootMenu's load-key.d hook loads
+`zroot`'s key from the lent partition, the BE's initramfs from the
+restored `zroot.key`: the same key) and given to the stick tools at
+roundtrip.
+
+**The key tested before it is lent.**  Right before the lend (install:
+after phase2; roundtrip: after bko-stick-restore, before BKOBACKUP's
+"before" proof), from the stick, read-only, the key on stdin (RLIB's
+`key_test`): each LUKS container on the internal disk or its partitions,
+`cryptsetup open --test-passphrase --key-file` (no mapping); each ZFS pool
+on its partitions imported read-only (`zpool import -N -f -o readonly=on
+-o cachefile=none -d PART POOL`: nothing is written, and `-f` only lets a
+pool last imported by another boot in), every encryption root with
+`keyformat=passphrase` checked with `zfs load-key -n -L file://KEY` (a
+dry run), the pool exported again (any pool imported already: reported,
+not used).  Every volume must open, and as many as the row's record
+names (`baseline/unlock.txt`'s `drive` lines); else exit 3: no key
+partition made, g3 not rebooted.  A LUKS container inside LVM or another
+container isn't seen (none of the three rows has one).
+
+GPT edits are `sfdisk` scripts of the whole table (no `last-lba` line,
+`--no-reread --no-tell-kernel --wipe never`), sector 0 (the image's hybrid
+MBR) saved before and written back after, `sfdisk -V`, partitions 1-3
+compared before and after, `partx` for the one partition changed.  Every
+remote action runs from one library (`RLIB`, sent base64 in the ssh
+command, arguments plain words only) whose first act is `g3_here`: the
+machine must have disk `TTSMA259LX00914`, else exit 96 and nothing runs.
+
+**No A100** (the user, 2026-12-17: "Don't use A100, please.").  bs1-d7
+takes no conf but its own copy of g3.conf (`SOURCE_HOST=g3`, g3's serials)
+and refuses one that names the A100's disk (`S7XMNF0Y787118`) or its
+names (`a100`, `thinkpad`) in `FORMER_NAMES`; every backshot1 call is
+`--on` that conf, re-checked each time, with `BS1_HOST` and `BS1_STATE`
+unset; an address `backshot1 where` gives under the A100's names is
+refused.  So `thinkpad.local` (the A100's former name, and the library
+rows' hostname) is never asked: a restored row on g3 is found by
+backshot1's host sweep, by g3's MACs, and every step checks g3's disk
+serial before it acts.  backshot1's sweeps (find-rescue, the host sweep)
+look for g3's onboard MAC alone (`e0:51:d8:20:b1:d5`, enp1s0, g3.conf's
+`ONBOARD_MACS`), never the two shared USB Ethernet adapters (backshot1's
+`USB_MACS`), which may be on the A100: `bs1-d7 conf` adds
+`USB_MACS_NONE=yes` to its copy of g3.conf, which makes backshot1 leave
+the shared adapters out (a conf variable, unset in the environment like
+the conf's others; every other conf keeps them).  Each bs1-d7 run refuses
+unless the conf has `USB_MACS_NONE=yes` and `ONBOARD_MACS` exactly g3's,
+checked again before every backshot1 call, and `backshot1 --on CONF macs`
+(the sweeps' list as backshot1 makes it) says that MAC alone.  So the
+sweep never asks a machine on the shared adapters, the A100 included.  A
+g3-d7.conf written before 2026-12-17 lacks the line: `bs1-d7 conf` again.
+The library records of
+lib-fedora45 and lib-void-zbm live on Bigfoot under the A100's serial;
+`install` only reads them and copies them under g3's (`cp -Rp`): files on
+Bigfoot, not the A100.
+
+**The restored row keeps its name** (g3, 2026-12-17: verify's "hostname is
+g3, or the former choubox" FAILed on `thinkpad`).  The library records
+predate phase 1's `baseline/hostname.txt`, so bs1-verify fell back to the
+conf's names.  `install` reads the row's own name from its layout (the
+backup's dump, `host.hostname`, up to the first dot) and, from the stick
+before plan, writes it into the drive's record of the run as
+`baseline/hostname.txt` (RLIB's `run_hostname`; one there already must say
+the same).  bs1-verify's hostname check is that file's only reader
+("hostname is the backup's, thinkpad"); the name never enters the conf, an
+address or a backshot1 argument, so nothing finds a machine by it, and
+other testbeds' verify is unchanged.
+
+**No bytecode on g3.**  RLIB exports `PYTHONDONTWRITEBYTECODE=1` itself
+(the controller's export stays on Bigfoot), so its own `python3 -B` and
+whatever `tool_run` starts (bs1-verify --unlock, bs1-hold, bs1-xcheck and
+their children) write no `.pyc` into the restored system, which has none
+(a fresh Debian 13): the 2026-12-17 verify counted 40 and more added
+`__pycache__` files, written at 12:48:11Z.  They came before unlock (the
+lent marker went to scrubbed at 12:48:14Z, after the key scrub's session),
+the drive's tools already ran under bs1-common's export, and the modules
+(dbus, json, logging, pathlib, subprocess) are no BackShot1 tool's
+imports.  Found (g3's journal, 2026-12-17): the restored Debian 13's own
+`xfs_scrub_all.service`, a Python script started by its Persistent timer
+(a month overdue since the backup of 2026-11-16), started at 07:48:11.448
+local and the first `.pyc` followed at 07:48:11.51.  No BackShot1 process
+wrote them, and nothing here can stop a timer of the restored system
+before its first boot.
+
+**Decided: the D7-only allowance** (the user's choice, 2026-12-17, of
+"D7-only allowance").  BackShot1's verify (bs1-verify, bs1-manifest) stays
+exactly as it is, and still FAILs such a restore; only `bs1-d7 install`
+accepts it.  When `backshot1 verify` exits non-zero, install reads the
+drive's record of the run from the restored system (RLIB's `verify_out`:
+the newest `restores/STAMP/`, found as bs1-verify finds it, its
+`verify.log` and `compare.txt`, and the rows of `baseline/manifest.tsv`
+and that restore's `manifest-after.tsv` for the `.py` files under
+`usr/lib/python3*`), copies them to the run dir's `verify/`, and accepts
+(PYCHECK) only if: `verify.log` is that restore's, ended, with
+`RESULT: FAIL: 1 checks` and the files check ("files differ outside what a
+boot changes") its only FAIL line (n/a and skip are fine); in
+`compare.txt`, the unexpected counts are 0 missing, 0 changed, 0 xattrs,
+and every difference line after "files compared" is
+`added: usr/lib/python3*/.../__pycache__/NAME.cpython-3XX.pyc` (or the
+`__pycache__` folder itself, when it holds one of those .pyc: a folder the
+same boot made); and each .pyc's `../NAME.py` is a file in the baseline's
+manifest with the same row after (mode, owner, size, mtime, checksum,
+xattrs).  Then the install marker gets `note=verify: only first-boot .pyc
+caches added (N files, D7 allowance, user 2026-12-17)`, the files are
+listed in the run dir's `verify-pyc-added.txt`, and install goes on to
+xcheck.  Anything else: exit 6, as before.  `roundtrip`'s own
+`bs1-manifest --compare` (before and after the stick round trip) stays
+strict, with no allowance, and won't see this: its before manifest is
+taken from the installed system after that first boot, so the `.pyc`
+caches and xfs_scrub_all's timer stamp (`var/lib/systemd/timers/`) are in
+the before state already; the round-tripped system's first boot finds the
+timer not due and the caches current.
+
+**The words** (on Bigfoot, as m; `bs1-d7` with no word prints them).
+Every word that erases wants the exact serial (`--erase-serial`), checks
+the previous step's marker (`~/backotter-work/bs1-d7/state`), takes g3's
+BackShot1 lock and logs to `~/backotter-work/bs1-d7/runs/STAMP-WORD/d7.log`.
+Exit codes: 0 done; 1 a step failed; 2 usage; 3 refused, nothing changed;
+4 the lent key couldn't be taken back (`bs1-d7 restore-label`); 5 the drive
+holds a run not saved on Bigfoot; 6 a D7 check failed.
+
+- `conf`: `~/backotter-work/bs1-d7/g3-d7.conf`, g3.conf as it is, plus
+  `USB_MACS_NONE=yes` ("No A100", above).
+- `save-drive` (g3 up, either system): each run on the drive that Bigfoot
+  lacks, `save-run`; then the whole drive (38 GB on 2026-12-16) as a tar
+  in `~/backotter-work/bs1-d7/drive/original`, with every file's sha256 and
+  metadata made on g3 and checked against the tar on Bigfoot (`OK` when
+  they match).  Writes nothing on g3.
+- `flash --erase-serial FC012A3B5455B` (g3 on its installed system): the
+  image from cinqcent, its sha256 checked; BackShot1's keys added to a
+  copy (`add-ssh-key.sh --host-key`: needs mtools on Bigfoot); on g3 the
+  stick unmounted, wiped, the image written and read back, zeros to 4 GiB
+  + 64 MiB, the backup GPT moved to the stick's end; the tables before
+  and after in `~/backotter-work/bs1-d7/sticks-STAMP`.
+- `drive-make --erase-serial FC012A3B5455B [--full]`: partition 4 (none,
+  or a round trip's BKOBACKUP once that round trip passed) made the drive
+  `bs1-g3` again, ext4, from the first MiB after partition 3 to
+  `KEY_START`; the drive's contents put back and checked against the copy:
+  by default its core (backshot1/'s files, `bin`, `keys`, `runs`: from
+  the newest core copy, else the original without the installer caches),
+  `--full` everything (the original, then the newest core over it).
+- `install ROW --erase-serial TTSMA259LX00914`, rows in the order
+  lib-debian13, lib-fedora45, lib-void-zbm: the record copied under g3's
+  serial, `put-run --if-missing`, `to-stick`, the row's key staged on the
+  drive when it isn't the drive's own, `plan`, `phase2`, the drive's key
+  put back, the row's key tested against the restored disk (exit 3 if it doesn't
+  open it), the key lent, `reboot`, `wait-host`, the key zeroed, `unlock` (must say
+  `UNLOCK=drive`), `hold on`, `verify` (a failure passes only by the D7
+  allowance, above), `xcheck RUN --half A` with the row's `extra_checks`.  Run again after a failed first boot (and
+  `restore-label`), it starts over: `plan` and `phase2` anew (~10 min;
+  phase2's one-shot BootNext was spent by the failed boot), then the key
+  test, the lend and the boot.
+- `drive-to-backup --erase-serial FC012A3B5455B` (on the stick): refuses
+  (5) while the drive holds a run Bigfoot hasn't; a core copy of the
+  drive (the two newest kept); then partition 4 renamed `BKOBACKUP`, its
+  file system wiped and its first 65 MiB zeroed: bko-stick-backup's
+  "stopped first run" case, which it finishes (`mkfs.btrfs`) in place.
+- `roundtrip ROW --erase-serial TTSMA259LX00914 [--hash headers|full]`:
+  as step 2 of the design below, with the drive's key tested (exit 3) and
+  lent for the first boot and BKOBACKUP's proof around it; the D7 backup stays on partition 4 until
+  the next `drive-make`.  Ends on the stick.
+- `status` (exit 4 while a key is lent), `restore-label`.
+
+**The command sequence** (from `~/git/backotter-stick` on Bigfoot; g3 up
+on its Debian 14; `B=testvm/realworld/backshot1/bs1-d7`):
+
+    sudo apt-get install -y mtools        # once, for add-ssh-key.sh
+    $B conf
+    $B save-drive
+    $B flash --erase-serial FC012A3B5455B
+    $B drive-make --erase-serial FC012A3B5455B
+    # if the drive's bin lacks the new tools:
+    #   testvm/realworld/backshot1/backshot1 --on ~/backotter-work/bs1-d7/g3-d7.conf stage TOOLS_DIR
+    for ROW in lib-debian13 lib-fedora45 lib-void-zbm; do
+        $B install $ROW --erase-serial TTSMA259LX00914 &&
+        $B drive-to-backup --erase-serial FC012A3B5455B &&
+        $B roundtrip $ROW --erase-serial TTSMA259LX00914 || break
+        [ $ROW = lib-void-zbm ] && FULL=--full || FULL=
+        $B drive-make --erase-serial FC012A3B5455B $FULL || break
+    done
+    $B status
+
+**After D7.**  Partition 4 is the drive `bs1-g3` again with everything it
+held (`--full`), the key's partition gone (the stick's last 512 MiB stay
+unpartitioned; the next reflash takes them), g3 on its stick.  g3 is then
+a normal BackShot1 testbed (g3.conf, unchanged): its internal disk holds
+the restored lib-void-zbm, which boots only with the drive `bs1-g3`'s
+key (typed at ZBM), so the next BackShot1 run there wipes it as usual.
+`~/backotter-work/bs1-d7` (the markers, the drive copies with BackShot1's
+keys, the step logs) is kept until the user removes it (janitor-rules.tsv:
+infra; the image cache goes after 14 days).
+
+**Time.**  Once: save-drive ~20 min (38 GB), flash ~5 min, drive-make
+~2 min (core; `--full` ~30 min).  Per row: install ~30 min, drive-to-backup
+~2 min, roundtrip ~70-90 min (`--hash headers`), drive-make ~2 min.
+About 6 h for the three, unattended unless a first boot hangs.
+
+**The design, for reference** (its step 0 and the second stick are
+superseded by the words above):
+
+**Q-D7, for the user: where is BackShot1's drive during the D7 runs?**
+
+- **(a)** *(recommended)* A second USB stick, 8 GB or more, in another of
+  g3's own ports (not a hub), which the driver formats by its serial
+  (`--format-serial`): one partition, ext4, labelled `mybig512` from the
+  start, the bs1-g3 tree copied onto it, mybig512's key as
+  `keys/disk-passphrase` (g3's kept as `.own`).  backshot1's `DRIVE` mounts
+  by label on any disk (mybig512 was a drive of its own until 2026-12-13),
+  `bs1-restore` takes it as the drive, and `bko-stick-backup` and
+  `-restore` leave a USB disk alone ("external").  Nobody types.  The user
+  plugs it in and says that serial may be wiped; afterwards it stays g3's
+  drive, or the bs1-g3 partition is made again.
+- **(b)** No second device: per install, partition 4 is the ext4 drive for
+  the install, then is deleted so that `bko-stick-backup` makes BKOBACKUP
+  over it; the D7 first boot finds no drive, so a person types mybig512's
+  passphrase at g3, three times; the next install's drive is made again,
+  staged, `put-run`.  Each D7 backup goes when the next install takes the
+  partition back.  About 30 min more, and the person at three moments.
+- **(c)** `bko-stick-backup` taught to leave a foreign partition 4 alone
+  and put BKOBACKUP elsewhere: a change to where the stick keeps backups
+  (and `bko-stick-restore` looks), for the user to approve; not for this.
+
+**Steps, with (a).**  The driver: `testvm/realworld/backshot1/bs1-d7`
+(bash, backshot1's conventions), on Bigfoot.  BackShot1's own steps go
+through `backshot1 --on CONF WORD`; the rest by ssh with backshot1's
+options (the pinned `bs1-thinkpad` key).  Every word that erases wants the
+serial it erases (`--erase-serial TTSMA259LX00914` for the internal disk,
+`FC012A3B5455B` for the stick, `--format-serial` for the new drive), as
+`cycle` does, and checks it on the machine before writing.  Unit tests:
+`testvm/test2/tests/test_bs1_d7.py`, on fakes (usage, a wrong or missing
+serial, the stick or the drive not found, a run on the drive not saved).
+
+0. Once, g3 up on its Debian 14, both sticks in (~30 min):
+   - `bs1-d7 conf`: `~/backotter-work/bs1-d7/g3-d7.conf`, g3.conf with
+     `BACKUP_LABEL=mybig512` and `FORMER_NAMES="choubox thinkpad"`.
+   - `bs1-d7 save-drive`: `backshot1 --on g3 list`, `save-run` for each
+     run the controller lacks; stops at the first failure.
+   - `bs1-d7 prep-drive --format-serial SERIAL`: on g3, as root.  Wipes the
+     second stick.
+   - `bs1-d7 flash --erase-serial FC012A3B5455B`: the keyed copy and its
+     sha256 on Bigfoot; on g3 bs1-g3 unmounted, `wipefs -a` of it, the
+     image written (`dd`, `oflag=direct`, `conv=fsync`) and read back by
+     sha256, then zeros from the image's end to 4 GiB + 64 MiB (the range
+     `bko-stick-backup` probes for an earlier partition 4); `sfdisk -d`
+     before and after kept in `~/backotter-work/bs1-sticks/g3-DATE`.
+     Wipes the stick, bs1-g3 with it.  ~5 min.
+   - `backshot1 --on g3-d7.conf stage TOOLS_DIR` (bko-holt from 2dd7d12
+     or later, static; the promoted rustic-bko).
+1. `bs1-d7 install ROW --erase-serial TTSMA259LX00914`, ROW in the order
+   lib-debian13, lib-fedora45, lib-void-zbm: the record copied under
+   TTSMA259LX00914, `put-run --if-missing`, `to-stick`, whatever an
+   earlier restore left of the internal disk let go (RLIB's
+   `release_internal`: g3, 2026-12-17, a stopped phase2 left zroot and
+   sda1 mounted, and the next phase2 refused), `plan`, `phase2`,
+   `reboot`, `wait-host`, `hold on`, `verify`, `xcheck RUN --half A` with
+   the row's `extra_checks`, `unlock` says `drive`.  Wipes the internal
+   disk.  ~25-35 min.
+2. `bs1-d7 roundtrip ROW --erase-serial TTSMA259LX00914 [--hash
+   headers|full]`:
+   - `to-stick`; what a stopped run left of the internal disk let go
+     (`release_internal`, as install); on the stick, by ssh's stdin, mode 600, never an
+     argument: the disk key (as built: the drive's own, above) as `/run/sbk-keys/NAME` (NAME from the
+     run's layout: crypttab's name, or the ZFS encryption root) and the
+     password as `/run/sbk-pw`;
+   - the "writes nothing" baseline (below); the "before" manifest, fetched;
+     void: `zfs get` of every BE's mountpoint, canmount and
+     `org.zfsbootmenu:*`;
+   - `bko-stick-backup --dry-run`, then `printf 'YES\n' | bko-stick-backup
+     --password-file /run/sbk-pw --key-file NAME=/run/sbk-keys/NAME`:
+     `RESULT: PASS`, exit 0, its snapshot ID kept (the first install's
+     makes partition 4);
+   - the baseline again: unchanged; nothing left open (dmsetup, zpool
+     list, mounts);
+   - the wipe, by serial: `wipefs -a` of each partition and the disk,
+     `blkdiscard -f` (else zeros over the first and last 64 MiB);
+   - `bko-stick-restore --snapshot ID --password-file /run/sbk-pw
+     --passphrase-file /run/sbk-keys/NAME --dry-run`, then with `ERASE`:
+     `RESULT: PASS`, D8's compare 0 unexpected, no passphrase in its
+     output; the stick's partition 4 not written (its sector counters, in
+     place of Q40's sha256: 116 GiB at USB speed is ~20 min);
+   - `reboot` (the switch to "internal"), `wait-host`, `unlock` says
+     `drive`, `hold on`, `xcheck` as in 1;
+   - `to-stick`, the "after" manifest, `reboot`, `wait-host`;
+     `bs1-manifest --compare before after` on Bigfoot: exit 0.
+   - lib-void-zbm is F6's case: the backup has both BEs, the inactive one
+     too, and after the restore both have the source's properties (the
+     `zfs get` above) and ZBM lists both (`zbm-bes`).
+   ~70-90 min with `--hash headers`.
+3. After the last: the results here; Q-D7's drive kept or folded back.
+
+**Writes nothing, on hardware.**  Q40 hashes the whole disk; g3's is 512
+GB at the SATA SSD's ~500 MB/s, ~17 min a pass, two per round trip: ~1.7 h
+for the three.  Proposed (`--hash headers`, the default): the kernel's own
+counters of the disk (`/sys/block/sda/stat`: sectors written and
+discarded), read in the stick's boot before the manifest and after the
+backup, which any write through any partition, dm or ZFS device on it
+moves; and sha256 of the disk's first and last 64 MiB and of each
+partition's (GPT, LUKS2 headers, LVM metadata, ZFS labels L0-L3,
+superblocks: where the known risks would write), seconds.  `--hash full`
+adds the whole disk: +34 min a round trip.
+
+**Who is needed.**  With (a): the user only for Q-D7 and the second
+stick; nothing typed.  On a failure, as BackShot1: Esc as g3's stick
+leaves, the power button.  With (b): three typed boots.
+
+**Time.**  ~30 min once, then ~2 h per install: ~6.5 h for the three,
+unattended with (a).
+
+**Open risks.**
+
+- NVMe sources onto g3's SATA disk, never done: each initramfs is remade
+  by the restore's boot stage in a chroot on g3 (dracut's hostonly sees
+  `ahci` there); ZBM's EFI image is its own, generic.
+- Two USB disks at g3's firmware, which starts "the stick" whatever
+  BootNext says: with the drive plugged in it might try that one first
+  (no ESP: it should go on); the first `to-stick` shows.
+- The first `bko-stick-backup` on a real stick after a reflash (Q20's
+  probe): the zeros in step 0 are for it; should it still refuse, the
+  driver stops (no `--wipe-old-backups` by itself).
+- Three backups of one machine in one repository: each restore names its
+  snapshot (`--snapshot`).
+- `thinkpad` on the network twice (avahi's `thinkpad-2.local`): `find_host`
+  goes by the disk's serial.
+
+**Left unsafe or untested** (as built):
+
+- None of it has run on g3: the GPT rewrite of the image's hybrid-MBR
+  stick (sector 0 put back, partitions 1-3 compared, both checked in the
+  tests on a file), `partx` on a stick whose partitions are mounted, and
+  the GRUB/firmware behaviour with a fifth GPT entry, are first met there.
+- XFS with lts_5.10 features in the three rows' initramfs and ZBM: the
+  rows' own mybig512 drive was XFS too (that is why the records say
+  `fstype=xfs`), so this is the format they were made with.
+- A desktop that automounts BKOBACKUP at the restored first boot would
+  move its btrfs generation: the proof then fails (exit 6) although the
+  backup is intact; the snapshot list and check tell.
+- bs1-all's mybig512-label rows of families D and Z (above).
+
+### Still owed
+
+- The linux image from 3f9d9346 or later (now better from 0c2da53c or
+  later, so that it carries F5/F6's bko-holt), then ImgTest2All, then
+  img-publish (the user).  The "Update BKO recovery images" session owns
+  it; paused until the user says to go on.
+- Done (86ee536e): bs1-d7 releases what an earlier failed restore left on
+  the internal disk (`release_internal`) before install's plan and
+  roundtrip's keys; refuses if anything also rests on another disk.
+
+**D7 done (2026-12-17, g3, linux image dev.20261217.2dd7d12).**  All three
+rows PASS: lib-debian13 (LVM-on-LUKS2), lib-fedora45 (LUKS2 + btrfs,
+SELinux) and lib-void-zbm (encrypted ZFS, ZFSBootMenu, two BEs).  Each:
+install by BackShot1 phase2 with the lent key, first boot `UNLOCK=drive`,
+then bko-stick-backup to the stick's BKOBACKUP, wipe, bko-stick-restore,
+lent-key first boot; internal-disk hashes and ZFS state unchanged by the
+backup, 0 unexpected differences in the before/after manifest compare
+(245187, 172380 and 115463 files), the lent key zeroed and its GPT entry gone,
+BKOBACKUP untouched by the restore.  lib-debian13's install verify passed
+by the D7 allowance (62 first-boot .pyc).  Partition 4 is the drive bs1-g3
+again (`drive-make --full`).  Run dirs: ~/backotter-work/bs1-d7/runs on
+Bigfoot.  Driver fixes made on the way: hostname from the backup's
+record, symlinked .py sources, the snapshot ID from restorable.json, ssh
+retries for the stick's PerSourcePenalties, each row's own key
+(lib-void-zbm: the A100's, from its zroot.key; staged on the drive for
+phase2 only).
+
+- arch-gptauto publish: for the Mac (see above).
+- HoltTest2 of the 12 Linux ZFS corpus guests (and every HoltTest cell:
+  bko-holt and judge.py changed, so all are re-keyed); the next image
+  round's HoltTest2 covers it.
+- F6's review leftovers, done 2026-12-17/18 (see "2026-12-17, F6's
+  leftovers"): BE places that would nest go under full dataset names
+  (3296ddd9, the user approved); the dump refuses BE places that differ
+  from source open's (bb4b65ae, message 2d033fa4; the dead nesting
+  refusal of 622030fa removed); illumos plans write no Linux /sys
+  min-ashift (6400238f, the user approved, oi2610 goldens re-blessed);
+  the label hostname left as is (the user: first boot rewrites it; the
+  patch stays in the side-session note).  Each holt change had an
+  adversarial review; the holt suite passed.  Judge 20261217f6 (chopin,
+  void-zbm-enc, OLD b1675825 vs NEW 6400238f, --backup-by-each, image
+  dev.20261212.cf9c247): PASS; fsjudge src-new 0 differences, old-new 0
+  unexpected, dumps 0 DIFF lines.
+- Done 2026-12-18 (f07b0a83): stacks-judge.py writes the stick's
+  boot.env (bko_default=advanced>more>bko-rescue-serial, bko_timeout=1,
+  as `bko-holt stick --boot-default`) on each stick base, so release
+  images (no menu timeout) boot to the serial rescue entry by themselves;
+  live check on Chopin: dev.20261217.2dd7d12 under UEFI and BIOS and
+  dev.20261212.cf9c247 under UEFI all reached ssh.  A stick base left in
+  a reused WORK_DIR isn't rebuilt and gets no boot.env.
+- deepin25: on hold.
 
 ## Steps
 

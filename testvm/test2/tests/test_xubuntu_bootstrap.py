@@ -1,4 +1,4 @@
-"""xubuntu-bootstrap.sh (testvm/realworld: Xubuntu 26.04.1 on the Thinkpad,
+"""xubuntu-bootstrap.sh (testvm/realworld: Xubuntu 26.04.1 on the A100,
 the Lenovo A100, from the rescue stick, laid out as Xubuntu's installer,
 ubuntu-desktop-bootstrap over subiquity and curtin, does "Erase disk" with
 "Use LVM and encryption") and its QEMU rehearsal: the arguments, and the
@@ -74,7 +74,7 @@ BACKSPACE="guess"
 
 # subiquity's HOSTS_CONTENT.
 HOSTS = """127.0.0.1 localhost
-127.0.1.1 thinkpad
+127.0.1.1 a100
 
 # The following lines are desirable for IPv6 capable hosts
 ::1     ip6-localhost ip6-loopback
@@ -174,21 +174,21 @@ class Arguments(unittest.TestCase):
 
     def test_good_command_lines(self):
         iso = "/mnt/bs1-backup/backshot1/xubuntu/xubuntu-26.04.1-desktop-amd64.iso"
-        self.accepted("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "thinkpad")
+        self.accepted("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "a100")
         self.accepted("BKOXUBTEST", iso, "/mnt/bs1-backup/backshot1/keys", "xubtest")
 
     def test_bad_command_lines(self):
         iso, keys = "/x/x.iso", "/x/keys"
         self.refused("usage:")
         self.refused("usage:", "S7XMNF0Y787118", iso, keys)
-        self.refused("usage:", "S7XMNF0Y787118", iso, keys, "thinkpad", "extra")
-        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "thinkpad")
-        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "Thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "-thinkpad")
+        self.refused("usage:", "S7XMNF0Y787118", iso, keys, "a100", "extra")
+        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "a100")
+        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "a100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "A100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "-a100")
         self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "think.pad")
-        self.refused("absolute paths", "S7XMNF0Y787118", "x.iso", keys, "thinkpad")
-        self.refused("absolute paths", "S7XMNF0Y787118", iso, "keys", "thinkpad")
+        self.refused("absolute paths", "S7XMNF0Y787118", "x.iso", keys, "a100")
+        self.refused("absolute paths", "S7XMNF0Y787118", iso, "keys", "a100")
 
 
 class Pins(unittest.TestCase):
@@ -342,7 +342,7 @@ class Swap(Base):
             for avail in (8 * GIB, 30 * GIB, 200 * GIB):
                 self.assertEqual(int(self.out(f"swap_bytes {mem} {avail}")), swap_py(mem, avail), (mem, avail))
 
-    def test_the_thinkpads_ram(self):
+    def test_the_a100s_ram(self):
         # 8 GiB of RAM (MemTotal a little less) and a big /: 4 GiB, as the
         # rehearsal checks.
         self.assertEqual(int(self.out(f"swap_bytes {7800 * MIB} {35 * GIB}")), 4 * GIB)
@@ -429,7 +429,7 @@ class Grub(Base):
 
 class Files(Base):
     def test_hosts(self):
-        self.assertEqual(self.out("hosts_text thinkpad"), HOSTS)
+        self.assertEqual(self.out("hosts_text a100"), HOSTS)
 
     def test_keyboard(self):
         self.assertEqual(self.out('keyboard_text us "" ""'), DEFAULT_KEYBOARD)
@@ -522,7 +522,7 @@ class CloudInit(Base):
         prog = out / "ci.py"
         prog.write_text(self.out("cloudinit_py"))
         extra = '["/etc/cloud/cloud.cfg.d/00-subiquity-disable-cloudinit-networking.cfg", "/etc/netplan/00-installer-config.yaml"]'
-        r = subprocess.run(["python3", "-I", str(prog), "tester", "en_US.UTF-8", "Europe/Paris", "thinkpad", str(out), extra],
+        r = subprocess.run(["python3", "-I", str(prog), "tester", "en_US.UTF-8", "Europe/Paris", "a100", str(out), extra],
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         import yaml  # noqa: PLC0415 (only with PyYAML)
@@ -547,7 +547,7 @@ class CloudInit(Base):
         self.assertEqual(cfg["write_files"][0]["path"], "/etc/cloud/cloud-init.disabled")
         self.assertTrue(cfg["write_files"][0]["defer"])
         self.assertRegex(ds["datasource"]["None"]["metadata"]["instance-id"], r"^[0-9a-f-]{36}$")
-        self.assertEqual((out / "etc/hostname").read_text(), "thinkpad\n")
+        self.assertEqual((out / "etc/hostname").read_text(), "a100\n")
         clean = (c / "clean.d/99-installer").read_text()
         self.assertEqual(mode(c / "clean.d/99-installer"), 0o755)
         self.assertTrue(clean.startswith("#!/usr/bin/env python3\n# Remove live-installer config artifacts when running: sudo cloud-init clean\n"))
@@ -742,7 +742,6 @@ class RehearsalBs1(unittest.TestCase):
     def test_the_drive_is_a_fake_mybig512(self):
         self.assertIn("BIG=mybig512", QTEXT)
         self.assertIn('mkfs.xfs -q -L "$BIG"', QTEXT)
-        self.assertIn("BACKUP_LABEL=mybig512", (BS1 / "thinkpad.conf").read_text())
 
     def test_four_boots(self):
         for want in ("vm rescue rescue", "vm xubuntu drive", "vm xubuntu-drive drive", "vm xubuntu-nodrive\n",

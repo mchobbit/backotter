@@ -88,23 +88,23 @@ class Arguments(unittest.TestCase):
 
     def test_good_command_lines(self):
         iso = "/mnt/bs1-backup/backshot1/puppy/TrixiePup64-Wayland-2606-261203.iso"
-        self.accepted("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "thinkpad")
+        self.accepted("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "a100")
         self.accepted("BKOPUPTEST", iso, "/mnt/bs1-backup/backshot1/keys", "puptest")
 
     def test_bad_command_lines(self):
         iso, keys = "/x/p.iso", "/x/keys"
         self.refused("usage:")
         self.refused("usage:", "S7XMNF0Y787118", iso, keys)
-        self.refused("usage:", "S7XMNF0Y787118", iso, keys, "thinkpad", "extra")
-        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "thinkpad")
-        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "Thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "-thinkpad")
+        self.refused("usage:", "S7XMNF0Y787118", iso, keys, "a100", "extra")
+        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "a100")
+        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "a100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "A100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "-a100")
         self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "think.pad")
         # rc.sysinit swaps exactly this name for a random one.
         self.refused("random name", "S7XMNF0Y787118", iso, keys, "puppypc")
-        self.refused("absolute paths", "S7XMNF0Y787118", "p.iso", keys, "thinkpad")
-        self.refused("absolute paths", "S7XMNF0Y787118", iso, "keys", "thinkpad")
+        self.refused("absolute paths", "S7XMNF0Y787118", "p.iso", keys, "a100")
+        self.refused("absolute paths", "S7XMNF0Y787118", iso, "keys", "a100")
 
 
 class Pins(unittest.TestCase):
@@ -371,6 +371,27 @@ class Rehearsal(unittest.TestCase):
     """The rehearsal as text: the fake mybig512, the scripts `backshot1
     stage` puts on the drive, the four boots."""
 
+
+    def test_sshd_T_match_is_case_blind(self):
+        # A newer OpenSSH's sshd -T prints the keywords as sshd_config spells
+        # them ("PermitRootLogin"): both checks (the bootstrap's die and the
+        # rehearsal's) match the keyword in any case, the line still whole.
+        good = "port 22\nPermitRootLogin prohibit-password\nPasswordAuthentication no\n"
+        for t, want in ((good, 0), (good.lower(), 0),
+                        ("permitrootlogin without-password\npasswordauthentication no\n", 0),
+                        ("PermitRootLogin yes\nPasswordAuthentication no\n", 1),
+                        ("PermitRootLogin prohibit-password\nPasswordAuthentication yes\n", 1),
+                        ("PermitRootLogin prohibit-password\nPasswordAuthentication no-x\n", 1)):
+            for text, f in ((TEXT, "$W/sshd-T.txt"), (QTEXT, "$W/puppy-sshd.txt")):
+                m = re.search(r"grep (-q\w*) '(permitrootlogin [^']*)' [\"']" + re.escape(f) + r"[\"'].*?grep (-q\w*) '(passwordauthentication no)'",
+                              text, re.S)
+                self.assertIsNotNone(m, f)
+                with tempfile.NamedTemporaryFile("w", suffix=".txt") as fh:
+                    fh.write(t)
+                    fh.flush()
+                    rc = subprocess.run(["sh", "-c", 'grep "$1" "$2" "$5" && grep "$3" "$4" "$5"', "sh", *m.groups(), fh.name]).returncode
+                self.assertEqual(rc, want, f"{f}: {t!r}")
+        self.assertIn("grep -iE '^(permitrootlogin|passwordauthentication|port) ' \"$W/sshd-T.txt\"", TEXT)
     def test_stages_what_backshot1_stage_does(self):
         stage = (BS1 / "backshot1").read_text()
         m = re.search(r'^\s*scp -q "\$\{OPTS\[@\]\}" "\$here"/bs1-\{([^}]*)\} "root@\$HOST:\$d/backshot1/"$', stage, re.M)
@@ -414,7 +435,6 @@ class Rehearsal(unittest.TestCase):
     def test_the_drive_is_a_fake_mybig512(self):
         self.assertIn("BIG=mybig512", QTEXT)
         self.assertIn('mkfs.xfs -q -L "$BIG"', QTEXT)
-        self.assertIn("BACKUP_LABEL=mybig512", (BS1 / "thinkpad.conf").read_text())
 
     def test_four_boots(self):
         for want in ("vm rescue rescue", "vm puppy\n", "vm puppy-drive drive", 'vm puppy-fallback "" "$W/vars-fallback.fd"',

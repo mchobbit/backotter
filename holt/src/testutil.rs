@@ -78,23 +78,75 @@ fn write_sparse(p: &Path, data: &[u8]) {
     f.set_len(data.len() as u64).unwrap();
 }
 
+/// A loop device of an image file, its partitions' nodes made, for the
+/// root-only tests; detached when dropped.
+pub struct Loop(pub String);
+
+impl Loop {
+    pub fn new(img: &Path) -> Self {
+        let o = std::process::Command::new("losetup")
+            .args(["-f", "--show", "-P"])
+            .arg(img)
+            .output()
+            .expect("run losetup");
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let l = Self(String::from_utf8(o.stdout).unwrap().trim().to_string());
+        let _ = std::process::Command::new("udevadm").arg("settle").status();
+        l
+    }
+}
+
+impl Drop for Loop {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("losetup")
+            .args(["-d", &self.0])
+            .status();
+    }
+}
+
 /// A fake root directory.  Paths are given absolute ("/sys/block/sda/size")
 /// and land under the tree's own directory.
 pub struct Tree {
     dir: TempDir,
+    root: PathBuf,
+    hidden: bool,
 }
 
 impl Tree {
     pub fn new(tag: &str) -> Self {
+        let dir = TempDir::new(tag);
+        let root = dir.path().to_path_buf();
         Self {
-            dir: TempDir::new(tag),
+            dir,
+            root,
+            hidden: false,
+        }
+    }
+    /// A tree no other walker of the temporary directory comes into: its
+    /// root is DIR/t, and DIR is 0300 (passed through, not listed) until the
+    /// tree is dropped.  For a test of directory atimes: a `du` or `find`
+    /// over the temporary directory (HoltTest2's gate:holt samples its RAM
+    /// directory with du -sk every 0.2 s) reads every directory it comes to,
+    /// and the read moves its atime (relatime: an atime older than the
+    /// ctime).  Not from root, which lists DIR all the same.
+    pub fn hidden(tag: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new(tag);
+        let root = dir.path().join("t");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o300)).unwrap();
+        Self {
+            dir,
+            root,
+            hidden: true,
         }
     }
     pub fn root(&self) -> &Path {
-        self.dir.path()
+        &self.root
     }
     pub fn p(&self, abs: &str) -> PathBuf {
-        self.dir.path().join(abs.trim_start_matches('/'))
+        self.root.join(abs.trim_start_matches('/'))
     }
     pub fn file(&self, abs: &str, content: impl AsRef<[u8]>) -> &Self {
         let p = self.p(abs);
@@ -174,6 +226,17 @@ impl Tree {
             .file(&format!("{b}/size"), format!("{size}\n"))
             .dir(&format!("{b}/holders"))
             .file(&format!("/dev/{name}"), slice)
+    }
+}
+
+impl Drop for Tree {
+    /// `Tree::hidden`'s DIR listed again, so that its TempDir removes it.
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        if self.hidden {
+            let _ =
+                std::fs::set_permissions(self.dir.path(), std::fs::Permissions::from_mode(0o755));
+        }
     }
 }
 

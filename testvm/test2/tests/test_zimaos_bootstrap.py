@@ -1,5 +1,5 @@
-"""zimaos-bootstrap.sh (testvm/realworld: ZimaOS 1.8.1 on the Thinkpad, the
-Lenovo A100, from the rescue stick, laid out as ZimaOS's own installer's
+"""zimaos-bootstrap.sh (testvm/realworld: ZimaOS 1.8.1 on the
+A100, from the rescue stick, laid out as ZimaOS's own installer's
 legacy-installer does in its backend mode) and its QEMU rehearsal: the
 arguments, the pins, and the installer's rules as the script's own functions
 run them from its text: genimage-efi.cfg read by the installer's get_size and
@@ -20,7 +20,16 @@ import stat
 import subprocess
 import tempfile
 import unittest
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
+
+# The scripts run on Linux with GNU's touch -h -d '... HH:MM:SS.NNNNNNNNN UTC' (BSD's
+# takes neither that date nor its nanoseconds), find -printf and sha256sum.  On a Mac,
+# Homebrew's gtouch, gfind (findutils) and gsha256sum first.
+shtools.gnu_first("touch", "find", "sha256sum")
 
 if os.geteuid() == 0:
     # A run past the root check erases a disk.
@@ -188,25 +197,25 @@ class Arguments(unittest.TestCase):
 
     def test_good_command_lines(self):
         img = "/mnt/bs1-backup/backshot1/zimaos/zimaos-x86_64-1.8.1_installer.img"
-        self.accepted("S7XMNF0Y787118", img, "/mnt/bs1-backup/backshot1/keys", "thinkpad")
+        self.accepted("S7XMNF0Y787118", img, "/mnt/bs1-backup/backshot1/keys", "a100")
         self.accepted("BKOZIMATEST", img, "/mnt/bs1-backup/backshot1/keys", "zimatest")
-        self.accepted("--detach", "S7XMNF0Y787118", img, "/mnt/bs1-backup/backshot1/keys", "thinkpad")
+        self.accepted("--detach", "S7XMNF0Y787118", img, "/mnt/bs1-backup/backshot1/keys", "a100")
 
     def test_bad_command_lines(self):
         img, keys = "/x/z.img", "/x/keys"
         self.refused("usage:")
         self.refused("usage:", "S7XMNF0Y787118", img, keys)
-        self.refused("usage:", "S7XMNF0Y787118", img, keys, "thinkpad", "extra")
-        self.refused("isn't a plain serial number", "S7X MNF", img, keys, "thinkpad")
-        self.refused("isn't a plain serial number", "S7X;rm", img, keys, "thinkpad")
-        self.refused("isn't a plain serial number", "--bogus", img, keys, "thinkpad")
+        self.refused("usage:", "S7XMNF0Y787118", img, keys, "a100", "extra")
+        self.refused("isn't a plain serial number", "S7X MNF", img, keys, "a100")
+        self.refused("isn't a plain serial number", "S7X;rm", img, keys, "a100")
+        self.refused("isn't a plain serial number", "--bogus", img, keys, "a100")
         self.refused("usage:", "--detach", "S7XMNF0Y787118", img, keys)
-        self.refused("usage:", "S7XMNF0Y787118", "--detach", img, keys, "thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", img, keys, "Thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", img, keys, "-thinkpad")
+        self.refused("usage:", "S7XMNF0Y787118", "--detach", img, keys, "a100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", img, keys, "A100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", img, keys, "-a100")
         self.refused("isn't a plain host name", "S7XMNF0Y787118", img, keys, "think.pad")
-        self.refused("absolute paths", "S7XMNF0Y787118", "z.img", keys, "thinkpad")
-        self.refused("absolute paths", "S7XMNF0Y787118", img, "keys", "thinkpad")
+        self.refused("absolute paths", "S7XMNF0Y787118", "z.img", keys, "a100")
+        self.refused("absolute paths", "S7XMNF0Y787118", img, "keys", "a100")
 
 
 class Pins(unittest.TestCase):
@@ -348,9 +357,10 @@ class RunState(unittest.TestCase):
 
     def test_settle_not_fatal(self):
         # Every udevadm settle goes through settle(), whose timeout isn't fatal.
+        # But for the seed's helper: a program of its own, on ZimaOS.
         code = [l for l in TEXT.splitlines() if not l.lstrip().startswith("#")]
         bare = [l for l in code if "udevadm settle" in l and not l.startswith("settle() {")]
-        self.assertEqual(bare, [])
+        self.assertEqual(bare, ['    udevadm settle --timeout=20 || say "udevadm settle timed out; going on"'])
         self.assertIn('settle() { udevadm settle || echo', TEXT)
 
 
@@ -523,9 +533,9 @@ class SshdSeed(Base):
 
 class Hostname(Base):
     def test_helper(self):
-        text = self.out("hostname_helper thinkpad")
+        text = self.out("hostname_helper a100")
         self.assertTrue(text.startswith("#!/bin/bash\n"))
-        self.assertIn("\nHOSTNAME=thinkpad\n", text)
+        self.assertIn("\nHOSTNAME=a100\n", text)
         self.assertIn(". /usr/libexec/every-boot.d/06-generate-device-info || exit 1\n", text)
         self.assertIn("update_hostname --force || exit 1\n", text)
         self.assertIn('_tmp=$(mktemp /tmp/zimaos-release.XXXXXX)', text)
@@ -656,6 +666,336 @@ class Scripts(unittest.TestCase):
         for line in QTEXT.splitlines():
             if re.search(r"\bssh \"\$\{OPTS", line):
                 self.assertIn("timeout --foreground", line)
+
+
+SFDISK = shutil.which("sfdisk") or next((p for p in ("/usr/sbin/sfdisk", "/sbin/sfdisk") if os.path.exists(p)), None)
+
+
+class Space(unittest.TestCase):
+    """What keeps the rehearsal small: zeroes allocate nothing, no copy of
+    TEST_IMG (the stick is an overlay over it), an early check of the space."""
+
+    def test_zeroes_allocate_nothing(self):
+        self.assertIn("local z=discard=unmap,detect-zeroes=unmap", QTEXT)
+        for f in ("$INTERNAL", "$W/$BIG.raw", "$W/stick.qcow2"):
+            self.assertIn(f"file={f},$z\"", QTEXT)
+        # The 64 MiB decoy as it was.
+        self.assertIn('file=$W/decoy.raw" -device', QTEXT)
+        # The bootstrap itself zeroes p4-p6 with dd of /dev/zero, which QEMU
+        # turns into unallocated zero clusters; its script is the Thinkpad's.
+        self.assertIn('dd if=/dev/zero of="$(part $i)" bs=1M', SCRIPT.read_text())
+        self.assertIn("p4, p5 and p6 carry no signature (zeroed)", QTEXT)
+
+    def test_no_copy_of_test_img(self):
+        self.assertNotRegex(QTEXT, r'cp "\$IMG"')
+        self.assertIn('qemu-img create -q -f qcow2 -F raw -b "$IMG" "$W/stick-key.qcow2"', QTEXT)
+        self.assertIn('qemu-img create -q -f qcow2 -F qcow2 -b "$W/stick-key.qcow2" "$W/stick.qcow2" 16G', QTEXT)
+        head = QTEXT.split("\nset -euo pipefail\n", 1)[0]
+        self.assertIn("--reserve 8 10", head)
+        self.assertIn("(read, never\n# written", head)
+
+    @unittest.skipUnless(SFDISK and shutil.which("qemu-img"), "no sfdisk or qemu-img")
+    def test_stick_overlay(self):
+        # The stick block on a small GPT image, add-ssh-key.sh replaced by one
+        # that writes a marker into partition 3 (as its mcopy does): the
+        # overlay reads as TEST_IMG with that partition keyed, TEST_IMG unchanged.
+        block = QTEXT[QTEXT.index("# The stick, with no copy of TEST_IMG"):QTEXT.index("INTERNAL=$D/internal.qcow2")]
+        with tempfile.TemporaryDirectory() as d:
+            img, w = Path(d, "test.img"), Path(d, "w")
+            w.mkdir()
+            with open(img, "wb") as f:
+                f.write(os.urandom(12 * 1048576))
+            subprocess.run([SFDISK, "-q", "--label", "gpt", str(img)], input="start=2048,size=4096\nsize=4096\nsize=6144\n",
+                           text=True, check=True, capture_output=True)
+            orig = img.read_bytes()
+            fake = Path(d, "add-ssh-key.sh")
+            fake.write_text("#!/bin/bash\nset -e\n[[ $1 == --host-key ]] && shift 2\n"
+                            f"s=$({SFDISK} -J \"$1\" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)[\"partitiontable\"][\"partitions\"][2][\"start\"])')\n"
+                            "printf KEYED | dd of=\"$1\" bs=512 seek=$((s + 3)) conv=notrunc status=none\n")
+            fake.chmod(0o755)
+            script = ('set -euo pipefail\ndie() { echo "die: $*" >&2; exit 1; }\n' + block +
+                      'qemu-img convert -f qcow2 -O raw "$W/stick-key.qcow2" "$W/out.raw"\n')
+            env = dict(os.environ, IMG=str(img), W=str(w), K=d, HERE=d, ADD_SSH_KEY=str(fake),
+                       PATH=os.environ["PATH"] + os.pathsep + "/usr/sbin:/sbin")
+            r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=120, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(img.read_bytes(), orig)
+            out = Path(w, "out.raw").read_bytes()
+            at = (10240 + 3) * 512     # partition 3's start, and the marker's sectors in
+            self.assertEqual(out, orig[:at] + b"KEYED" + orig[at + 5:])
+            self.assertFalse(Path(w, "stick-keys.raw").exists())
+            info = subprocess.run(["qemu-img", "info", "-U", "--backing-chain", str(Path(w, "stick.qcow2"))],
+                                  capture_output=True, text=True, check=True).stdout
+            self.assertIn(str(img), info)
+            self.assertIn("stick-key.qcow2", info)
+            self.assertRegex(info, r"virtual size: 16 GiB")
+            # The overlay holds only partition 3's bytes, not a copy.
+            self.assertLess(Path(w, "stick-key.qcow2").stat().st_blocks * 512, 4 * 1048576)
+
+
+def qfn(name):
+    """A function of the rehearsal script, from `NAME() {` to its closing brace."""
+    return re.search(rf"(?ms)^{re.escape(name)}\(\) \{{.*?^\}}$", QTEXT).group(0)
+
+
+def heredoc(var):
+    """VAR=$(cat <<'EOS' ... EOS)'s body."""
+    return re.search(rf"(?ms)^{var}=\$\(cat <<'EOS'\n(.*?)\nEOS\n\)$", QTEXT).group(1)
+
+
+CHECK = 'fails=()\ncheck() { if "${@:2}"; then echo "ok $1"; else echo "FAIL $1"; fi; }\n'
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class G3(unittest.TestCase):
+    """G3=1: the testbed g3's layout (SATA, the drive on the stick, the stick first)."""
+
+    def sh(self, script, *args, env=None, cwd=None):
+        e = {**os.environ, **(env or {})}
+        e["PATH"] += os.pathsep + "/usr/sbin:/sbin"
+        return subprocess.run([BASH, "-c", "set -euo pipefail\n" + script, "x", *args], capture_output=True, text=True,
+                              timeout=120, env=e, cwd=cwd)
+
+    def vm_args(self, g3, *args):
+        """What vm() gives QEMU."""
+        with tempfile.TemporaryDirectory() as d:
+            q = Path(d, "qemu-system-x86_64")
+            q.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+            q.chmod(0o755)
+            r = self.sh(qfn("vm") + '\nvm "$@"; wait; cat "$W/qemu-$1.log"', *args,
+                        env=dict(PATH=d + os.pathsep + os.environ["PATH"], W=d, INTERNAL="/d/internal.qcow2", G3=g3, OVMF="/ovmf", PORT="1",
+                                 SERIAL="BKOZIMATEST", STICK_SERIAL="BKOSTICK", BIG="bs1-g3test" if g3 else "mybig512"))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.replace(d, "W")
+
+    def test_vm_unset_is_the_a100s(self):
+        a = self.vm_args("", "rescue", "rescue")
+        z = "discard=unmap,detect-zeroes=unmap"
+        devs = [x for x in a.splitlines() if x.startswith(("if=none", "nvme", "usb-storage", "ide-hd"))]
+        self.assertEqual(devs, [
+            f"if=none,id=internal,format=qcow2,file=/d/internal.qcow2,{z}", "nvme,drive=internal,serial=BKOZIMATEST",
+            f"if=none,id=stick,format=qcow2,file=W/stick.qcow2,{z}", "usb-storage,bus=usb.0,drive=stick,bootindex=1",
+            f"if=none,id=big,format=raw,file=W/mybig512.raw,{z}", "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512",
+            "if=none,id=decoy,format=raw,file=W/decoy.raw", "usb-storage,bus=usb.0,drive=decoy,serial=BKODECOY"])
+        a = self.vm_args("", "zimaos")
+        self.assertIn("nvme,drive=internal", a)
+        self.assertNotIn("usb-storage", a)
+
+    def test_vm_g3(self):
+        a = self.vm_args("1", "rescue", "rescue")
+        self.assertIn("\nide-hd,bus=ide.0,drive=internal,serial=BKOZIMATEST\n", a)
+        self.assertIn("\nusb-storage,bus=usb.0,drive=stick,serial=BKOSTICK,bootindex=1\n", a)
+        self.assertIn("drive=decoy", a)
+        self.assertNotRegex(a, "nvme|id=big")
+        # ZimaOS boots with the stick plugged in, and with no bootindex: it
+        # would take ZimaOS's own entry from BootOrder.
+        a = self.vm_args("1", "zimaos")
+        self.assertIn("\nusb-storage,bus=usb.0,drive=stick,serial=BKOSTICK\n", a)
+        self.assertNotRegex(a, "nvme|id=big|bootindex|decoy")
+
+    def test_bad_g3(self):
+        r = subprocess.run([BASH, str(QEMU), "a", "b", "c"], capture_output=True, text=True, timeout=30, env=dict(os.environ, G3="yes"))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("HARNESS: G3 is 1 or unset", r.stderr)
+
+    def test_default_has_no_g3_step(self):
+        # Each call of a g3_ function outside them is behind G3.
+        body = re.sub(r"(?ms)^g3_\w+\(\) \{.*?^\}$", "", QTEXT.split("\nset -euo pipefail\n", 1)[1])
+        for line in body.splitlines():
+            if re.search(r"\bg3_\w+", line) and not line.lstrip().startswith(("#", "g3_zimaos ")):
+                self.assertRegex(line, r"^\s*(\[\[ -z \$G3 \]\] \|\||if \[\[ -n \$G3 \]\]; then) ", line)
+        self.assertIn("[[ -n $G3 ]] || return 0", qfn("g3_zimaos"))
+
+    def test_partition_names(self):
+        # The old disk's partitions, and TP: p before the number only after a digit.
+        line = re.search(r"(?m)^case \$d in .*?esac", QTEXT).group(0)
+        for d, p in (("/dev/nvme0n1", "/dev/nvme0n1p"), ("/dev/sda", "/dev/sda")):
+            self.assertEqual(self.sh(f"d={d}\n{line}\necho $p").stdout.strip(), p)
+        self.assertNotIn("${TDEV}p1", QTEXT)
+        on = "harness() { echo \"H $*\"; exit 2; }\non() { printf '%s\\n' \"$OUT\"; }\nSERIAL=BKOZIMATEST\n"
+        r = self.sh(on + qfn("g3_disk") + '\ng3_disk; echo "$TDEV $TP"', env={"OUT": "sda BKOSTICK usb\nsdb BKOZIMATEST sata\nsr0  sata"})
+        self.assertEqual(r.stdout.splitlines()[-1], "sdb sdb", r.stderr)
+        for out in ("sda BKOSTICK usb", "nvme0n1 BKOZIMATEST nvme", "sdb BKOZIMATEST usb"):
+            self.assertEqual(self.sh(on + qfn("g3_disk") + "\ng3_disk", env={"OUT": out}).returncode, 2, out)
+
+    def test_the_stick_first(self):
+        f = qfn("g3_firmware")
+        self.assertIn('bash "$t/bs1-stick-switch" internal', f)
+        self.assertIn('efi.write("SysPrep0000", option)', f)
+        self.assertIn('efi.write("SysPrepOrder", struct.pack("<H", 0))', f)
+        self.assertIn(r'"\\EFI\\BOOT\\BOOTX64.EFI"', f)
+        for n in ("bs1-common", "bs1-efi", "bs1-stick-switch"):
+            self.assertTrue((QEMU.parent / "backshot1" / n).is_file())
+        efi = (QEMU.parent / "backshot1" / "bs1-efi").read_text()
+        for fn in ("ensure_mounted", "load_option", "write", "show_path", "parse_option"):
+            self.assertIn(f"\ndef {fn}(", efi)
+        # Set once the drive is unmounted, before the stick goes off.
+        self.assertLess(QTEXT.index('"the drive unmounts (the image isn\'t busy)"'), QTEXT.index("[[ -z $G3 ]] || g3_firmware"))
+        self.assertLess(QTEXT.index("[[ -z $G3 ]] || g3_firmware"), QTEXT.index("\nvm_off backotter"))
+
+    @unittest.skipUnless(SFDISK and shutil.which("qemu-img"), "no sfdisk or qemu-img")
+    def test_stick_partition_4(self):
+        with tempfile.TemporaryDirectory() as d:
+            img = Path(d, "test.img")
+            with open(img, "wb") as f:
+                f.write(os.urandom(12 * 1048576))
+            subprocess.run([SFDISK, "-q", "--label", "gpt", str(img)], input="start=2048,size=4096\nsize=4096\nsize=6144\n",
+                           text=True, check=True, capture_output=True)
+            orig = img.read_bytes()
+            r = self.sh('qemu-img create -q -f qcow2 -F raw -b "$IMG" "$W/stick.qcow2"\nbytes=$(stat -c %s "$IMG")\n' + qfn("g3_stick") +
+                        '\ng3_stick\nqemu-img convert -O raw "$W/stick.qcow2" "$W/out.raw"', env=dict(W=d, IMG=str(img), G3_STICK_GIB="1"))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(img.read_bytes(), orig)
+            self.assertFalse(Path(d, "g3-table.raw").exists())
+            out = Path(d, "out.raw")
+            self.assertEqual(out.stat().st_size, 1 << 30)
+            self.assertIn("No errors", subprocess.run([SFDISK, "--verify", str(out)], capture_output=True, text=True).stdout)
+            parts = re.findall(r"start= *(\d+), size= *(\d+)", subprocess.run([SFDISK, "-d", str(out)], capture_output=True, text=True).stdout)
+            self.assertEqual(parts[:3], [("2048", "4096"), ("6144", "4096"), ("10240", "6144")])
+            self.assertEqual(len(parts), 4)
+            self.assertGreater(int(parts[3][1]) * 512, (1 << 30) - 20 * 1048576)
+            with open(out, "rb") as f:      # the three partitions as they were
+                f.seek(2048 * 512)
+                self.assertEqual(f.read(14336 * 512), orig[2048 * 512:16384 * 512])
+
+    @unittest.skipUnless(shtools.gnu("find"), "no GNU find here (G3_SENTINEL's find -printf)")
+    def test_sentinel(self):
+        plant = re.search(r"(?s)<<'EOS' \|\| harness \"can't plant.*?\n(.*?)\nEOS\n", qfn("g3_plant")).group(1)
+        with tempfile.TemporaryDirectory() as d:
+            run = Path(d, "runs", "sentinel-1.0-20260101-000000")
+            r = self.sh(plant, str(run))
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+            def record():
+                return self.sh(heredoc("G3_SENTINEL"), str(run)).stdout
+            a = record()
+            self.assertEqual(len(a.splitlines()), 19)
+            self.assertIn('== 19 ]] || harness "the sentinel run\'s record isn\'t whole', qfn("g3_plant"))
+            self.assertNotIn((run / "repo-password").read_text(), a)
+            (run / "layout.json").read_text()
+            self.assertEqual(record(), a)    # reading changes nothing
+            for change in (lambda: (run / "baseline/unlock.txt").chmod(0o600), lambda: (run / "new").write_text("x"),
+                           lambda: (run / "PHASE1_OK").write_text("y"), lambda: (run / "baseline/link").unlink()):
+                before = record()
+                change()
+                self.assertNotEqual(record(), before)
+
+    UUID = "275ad422-e7df-4e8c-a8f7-54ebd4523eae"
+
+    def verdict(self, f):
+        v = self.sh(CHECK + "STICK_SERIAL=BKOSTICK BIG=bs1-g3test\n" + qfn("g3_verdict") + '\ng3_verdict boot "$1"', str(f))
+        self.assertEqual(v.returncode, 0, v.stderr)
+        return [l for l in v.stdout.splitlines() if l.startswith("FAIL")], v.stdout
+
+    @unittest.skipUnless(os.path.exists("/proc/self/mountinfo"), "G3_MOUNTS reads Linux's /proc (none here)")
+    def test_mounts_seen(self):
+        # G3_MOUNTS against this machine's own mount table: / as if it were the stick's.
+        dev = next((l.split()[2] for l in open("/proc/self/mountinfo") if l.split()[4] == "/"), None)
+        if dev is None:
+            self.skipTest("no / in mountinfo")
+        with tempfile.TemporaryDirectory() as d:
+            # As util-linux's: -l and -r exclude each other.
+            Path(d, "lsblk").write_text(f"""#!/bin/sh
+case $1 in -*l*r*|-*r*l*) echo "lsblk: mutually exclusive arguments" >&2; exit 1 ;; esac
+case "$*" in
+*NAME,SERIAL*) printf 'sda BKOZIMATEST\\nsdb BKOSTICK\\n' ;;
+"-lno NAME /dev/sdb") printf 'sdb\\nsdb1\\nsdb2\\nsdb3\\n'; [ -z "${{DEV4:-}}" ] || echo sdb4 ;;
+*MAJ:MIN,NAME*) printf '250:1 sdb\\n%s sdb2\\n' "${{DEV2:-250:3}}"; [ -z "${{DEV4:-}}" ] || echo "$DEV4 sdb4" ;;
+esac
+""")
+            Path(d, "sfdisk").write_text("""#!/bin/sh
+[ "$*" = "--dump /dev/sdb" ] || exit 1
+printf 'label: gpt\\nsector-size: 512\\n\\n/dev/sdb1 : start=          64, size=     1964056, type=E, attrs="GUID:60"\\n'
+printf '/dev/sdb4 : start=     2500608, size=    81383424, type=0, name="bs1"\\n'
+""")
+            Path(d, "blkid").write_text(f"""#!/bin/sh
+[ "$*" = "-p -n ext4 -O $((2500608 * 512)) -S $((81383424 * 512)) -o export /dev/sdb" ] || exit 2
+printf 'DEVNAME=/dev/sdb\\nLABEL=%s\\nUUID={self.UUID}\\nTYPE=ext4\\n' "${{LABEL4:-bs1-g3test}}"
+""")
+            log = "[ -n \"${NOLOG:-}\" ] || echo '%sEXT4-fs (sda7): mounted filesystem x'\n[ \"${WAS:-}\" != %s ] || echo \"%sEXT4-fs (${AS:-sdb4}): mounted filesystem " + self.UUID + " r/w\"\n"
+            Path(d, "journalctl").write_text("#!/bin/sh\n" + log % ("", "journal", ""))
+            Path(d, "dmesg").write_text("#!/bin/sh\n" + log % ("[    1.5] ", "dmesg", "[   12.25] "))
+            for n in ("lsblk", "sfdisk", "blkid", "journalctl", "dmesg"):
+                Path(d, n).chmod(0o755)
+            f = Path(d, "m.txt")
+            sees, kernel, never = "ZimaOS sees the stick", "isn't in ZimaOS's kernel", "nothing on ZimaOS has it mounted"
+            for env, serial, bad in (({}, "BKOSTICK", []),
+                                     # Another partition of the stick mounted: only listed.
+                                     ({"DEV2": dev}, "BKOSTICK", []),
+                                     ({"DEV4": "250:5"}, "BKOSTICK", [kernel]), ({"DEV4": dev}, "BKOSTICK", [kernel, never]),
+                                     ({"WAS": "journal"}, "BKOSTICK", [never]), ({"WAS": "dmesg"}, "BKOSTICK", [never]),
+                                     # Under another name: by its UUID.
+                                     ({"WAS": "dmesg", "AS": "sdc4"}, "BKOSTICK", [never]),
+                                     # Not on the stick, no kernel log, or no look: nothing is known.
+                                     ({"LABEL4": "other"}, "BKOSTICK", [sees, never]),
+                                     ({"NOLOG": "1"}, "BKOSTICK", [never]), ({}, "OTHER", [sees, kernel, never])):
+                e = dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"], **env)
+                r = subprocess.run(["sh", "-s", "--", serial, "bs1-g3test"], input=heredoc("G3_MOUNTS"), capture_output=True, text=True, timeout=60, env=e)
+                f.write_text(r.stdout + r.stdout)      # two looks
+                self.assertNotIn("sda7", r.stdout)
+                fails, out = self.verdict(f)
+                self.assertEqual(len(fails), len(bad), (env, r.stdout, out))
+                for want, got in zip(bad, fails):
+                    self.assertIn(want, got)
+                if env.get("DEV2"):
+                    self.assertRegex(out, r"(?m)^    sdb2 / ")
+            # Nothing read (no SSH): no pass.
+            f.write_text("")
+            self.assertEqual(len(self.verdict(f)[0]), 3)
+            good = f"UPTIME 130\nSTICK sdb\nPARTS sdb1 sdb2 sdb3\nONDISK 4 {self.UUID}\nSCANNED 900 4\nKLOG 2\n"
+            f.write_text(good)
+            self.assertEqual(self.verdict(f)[0], [])
+            # Any look of several counts, not the last alone.
+            for a, b, bad in (("SCANNED 900 4", "SCANNED 0 4", [never]), ("SCANNED 900 4", "SCANNED 900 0", [never]), ("SCANNED 900 4\n", "", [never]),
+                              ("PARTS sdb1 sdb2 sdb3\n", "", [sees, kernel]), ("sdb2 sdb3\n", "sdb2 sdb3 sdb4\n", [kernel]),
+                              ("SCANNED", "MOUNTED loop0 /DATA/.media/bs1-g3test ext4 rw\nSCANNED", [never]),
+                              ("SCANNED", "MOUNTED /dev/sdb4 /mnt/a ext4 rw\nSCANNED", [never])):
+                self.assertIn(a, good)
+                # A look that failed shows only as the last one where it is a number.
+                f.write_text(good.replace(a, b) + (good if a == "SCANNED" or "sdb4" in b else ""))
+                fails, out = self.verdict(f)
+                self.assertEqual(len(fails), len(bad), (a, b, out))
+                for want, got in zip(bad, fails):
+                    self.assertIn(want, got)
+
+    def test_seed_seen(self):
+        fn = (CHECK + 'on() { cat "$D/said"; }\n' + qfn("g3_seed") + '\ng3_seed boot "$D/g3-hide-boot.txt"')
+        unit = "UNIT zimaos-local-storage{} {} /etc/systemd/system/zimaos-local-storage{}.service.d/50-bs1-hide-drive.conf\n"
+        good = "## /run/bs1-drive-hidden\nsdb4 partition 4 of sdb\n## journal\n" + unit.format("-first", "active", "-first") + unit.format("", "active", "")
+        for text, n in ((good, 0), (good.replace("sdb4 partition 4 of sdb\n", "cat: no such file\n"), 1), (good.replace("first active", "first failed"), 1),
+                        (good.replace("/etc/systemd/system/zimaos-local-storage.service.d/50-bs1-hide-drive.conf", ""), 1), ("", 2)):
+            with tempfile.TemporaryDirectory() as d:
+                Path(d, "said").write_text(text)
+                r = self.sh(fn, env=dict(D=d))
+                self.assertEqual((r.returncode, r.stdout.count("FAIL")), (0, n), (text, r.stdout, r.stderr))
+        # The words are the helper's, the paths the seed's.
+        boot = (QEMU.parent / "zimaos-bootstrap.sh").read_text()
+        self.assertIn('echo "$1 partition $n of $disk" >>"$SEEN"', boot)
+        for want in ("SEEN=/run/bs1-drive-hidden ", "logger -t bs1-hide-drive ", '/50-bs1-hide-drive.conf"'):
+            self.assertIn(want, boot)
+        self.assertIn('g3_seed "$1" "$W/g3-hide-$1.txt"', qfn("g3_zimaos"))
+
+    def test_lsblk_options(self):
+        # util-linux's lsblk refuses -l with -r; so does the real one here.
+        for text in (QTEXT, (QEMU.parent / "zimaos-restore-qemu.sh").read_text(), (QEMU.parent / "zimaos-bootstrap.sh").read_text()):
+            words = re.findall(r"\blsblk((?: -[A-Za-z]+)+)", text)
+            self.assertTrue(words)
+            for w in words:
+                self.assertFalse("l" in w and "r" in w, w)
+        if shutil.which("lsblk"):
+            for opts in set(re.findall(r"lsblk (-ln?p?o) ", QTEXT)):
+                r = subprocess.run(["lsblk", opts, "NAME"], capture_output=True, text=True, timeout=30)
+                self.assertNotIn("mutually exclusive", r.stderr)
+
+    def test_grub_seen_leaving(self):
+        msg = b"BackShot1: leaving the stick for the internal disk. Press Esc for the rescue\r\n system."
+        self.assertIn(msg[:50].decode(), (QEMU.parent / "backshot1" / "bs1-stick-switch").read_text())
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d, "c.log")
+            for data, n in ((b"GNU GRUB\r\n\0BackOtter", 0), (b"\x1b[2J\x1b[01;01H" + msg + b"\r\n5 seconds\xff", 1),
+                            (b"a\r\n".join([msg, msg]), 2), (b"BackShot1: leaving \x1b[0mthe sti\r\nck for the internal disk", 1)):
+                f.write_bytes(data)
+                self.assertEqual(self.sh(qfn("g3_left") + '\ng3_left "$1"', str(f)).stdout.strip(), str(n), data)
 
 
 if __name__ == "__main__":

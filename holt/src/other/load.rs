@@ -692,6 +692,43 @@ fn newfs_size_in_sectors(words: &mut [String], sector: u64) -> Option<String> {
     Some(why)
 }
 
+/// For write-table's why: the ESPs of D the dump kept as their bytes
+/// (`esp_image`), which it writes whole, zeros first (write-table's
+/// `zero_spans`); empty when there are none.
+fn imaged_esps(layout: &Layout, d: &Disk) -> String {
+    let names: Vec<&str> = d
+        .parts
+        .iter()
+        .filter(|p| {
+            layout
+                .device(&p.name)
+                .is_some_and(|v| v.get("esp_image").is_some())
+        })
+        .map(|p| p.name.as_str())
+        .collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    // A dump since 2026-12-18 keeps only a FAT's metadata and allocated
+    // clusters (other::esp_image); an older one, and anything not FAT,
+    // the whole partition.
+    let fat = d.parts.iter().any(|p| {
+        layout.device(&p.name).is_some_and(|v| {
+            v.get("esp_image").is_some()
+                && v.at(&["esp_image_format", "kind"]).and_then(Value::as_str) == Some("fat")
+        })
+    });
+    format!(
+        ", and the ESP {} as the source's bytes (zeroed whole, then its non-zero runs{})",
+        names.join(", "),
+        if fat {
+            " in its FAT's metadata and allocated clusters: free clusters stay zeros"
+        } else {
+            ""
+        }
+    )
+}
+
 impl Builder<'_> {
     /// The table, written by bko-holt itself from the dump (GUIDs, names
     /// and attributes exactly), with the boot code the source's MBR and
@@ -770,7 +807,8 @@ impl Builder<'_> {
                     ),
                 ])
                 .why(format!(
-                    "{src} -> {dev}: the source's table, GUIDs and boot code exactly"
+                    "{src} -> {dev}: the source's table, GUIDs and boot code exactly{}",
+                    imaged_esps(&self.layout, &d)
                 )),
             );
             match fam {
@@ -1014,7 +1052,6 @@ impl Builder<'_> {
     /// is each pool's zpool.cache where the source kept it, and load's log.
     pub(crate) fn other_boot(&mut self, fam: Family) -> Vec<Cmd> {
         let t = self.opts.target.clone();
-        let qt = q(&t);
         let mut out = vec![Cmd::note(
             "the boot code (MBR, freebsd-boot) was written with the partition table".to_string(),
         )];
@@ -1041,18 +1078,8 @@ impl Builder<'_> {
                 out.push(Cmd::new(&["sh", "-c", &format!("[ ! -d {snap} ] || {{ touch -r {top} {r} && rmdir {snap} && touch -r {r} {top}; }}")]).why(format!("{file} had no .snap on the source (its directory's times kept)")));
             }
         }
-        let cache = self
-            .layout
-            .v
-            .at(&["storage", "zfs", "zpool_cache"])
-            .is_some_and(|c| !c.is_null());
-        for p in self.pools.clone() {
-            if cache {
-                out.push(
-                    Cmd::new(&["sh", "-c", &format!("for c in /etc/zfs/zpool.cache /boot/zfs/zpool.cache; do [ -f {qt}$c ] && zpool set cachefile={qt}$c {}; done; true", q(&p))])
-                        .why("the restored system's zpool.cache names the new pool"),
-                );
-            }
+        if let Some(c) = self.cache_rewrite() {
+            out.push(c);
         }
         if matches!(fam, Family::NetBsd | Family::OpenBsd) {
             out.extend(self.labelled_boot(fam));
@@ -1091,6 +1118,41 @@ impl Builder<'_> {
                 .why("this restore's log, on the restored system"),
         );
         out
+    }
+
+    /// The restored system's zpool.cache files (/etc/zfs's, /boot/zfs's,
+    /// each where the restore put the source's), written again to name the
+    /// new pools: the pools the source's cache named (all made, when it
+    /// named none of them).  ZFS keeps one cache file per pool, and moving
+    /// a pool's cachefile rewrites the file it leaves, without the pool
+    /// (removed when no pool is left in it); so every pool's cachefile is
+    /// set to the first of those files, and the others get its contents
+    /// (each keeps its own owner, mode and inode).  Pool by pool and file
+    /// by file, both files of a source with both ended with /boot/zfs's
+    /// alone, and the boot-pool layout (/boot a link into bootpool, which
+    /// only /etc/zfs's names at boot) restored without its bootpool
+    /// imported.  A file that leads outside the target (an absolute link
+    /// on the way) is left as it is.  (`cd -P`, not realpath(1), which
+    /// illumos lacks.)
+    fn cache_rewrite(&self) -> Option<Cmd> {
+        let cache = self.layout.v.at(&["storage", "zfs", "zpool_cache"]);
+        if cache.is_none_or(Value::is_null) || self.pools.is_empty() {
+            return None;
+        }
+        let pools = cache_pools(&self.pools, &self.names.mapping.pool_names, cache);
+        let t = &self.opts.target;
+        let qt = q(t);
+        let ps = pools.iter().map(|p| q(p)).collect::<Vec<_>>().join(" ");
+        Some(
+            Cmd::new(&["sh", "-c", &format!(
+                "set --; for c in /etc/zfs/zpool.cache /boot/zfs/zpool.cache; do [ -f {qt}$c ] && [ ! -L {qt}$c ] || continue; r=$(cd -P {qt}${{c%/*}} 2>/dev/null && pwd -P) || continue; r=$r/zpool.cache; case $r in {qt}/*) ;; *) echo \"$c leads outside the target ($r): left as it is\" >&2; continue ;; esac; for o; do [ \"$o\" != \"$r\" ] || continue 2; done; set -- \"$@\" \"$r\"; done; [ $# -gt 0 ] || exit 0; for p in {ps}; do zpool set cachefile=\"$1\" \"$p\" || exit 1; done; f=$1; shift; for c; do cat \"$f\" > \"$c\" || exit 1; done"
+            )])
+            .why(format!(
+                "the restored system's zpool.cache {} the new {}",
+                if pools.len() == 1 { "names" } else { "name" },
+                if pools.len() == 1 { "pool" } else { "pools" }
+            )),
+        )
     }
 
     /// illumos: the boot archive remade (it holds zpool.cache, now the new
@@ -1307,6 +1369,35 @@ impl Builder<'_> {
         let _ = mps;
         out.extend(self.closers.iter().rev().cloned());
         out
+    }
+}
+
+/// The pools whose cachefile `cache_rewrite` sets: those of the made pools
+/// (`made`, each by its name here, as zpool knows it now) the source's
+/// zpool.cache named, or all made when it named none.  The cache's names
+/// are the source's: a pool renamed here (`pool_names`, a pool of its name
+/// imported on the rescuer) is looked up by its source name, or it would
+/// drop out of the cache whenever some other pool is in it.
+fn cache_pools(
+    made: &[String],
+    pool_names: &[(String, String)],
+    cache: Option<&Value>,
+) -> Vec<String> {
+    let named: Vec<String> = made
+        .iter()
+        .filter(|h| {
+            let src = pool_names
+                .iter()
+                .find(|(_, here)| here == *h)
+                .map_or(h.as_str(), |(s, _)| s.as_str());
+            cache.and_then(|c| c.get(src)).is_some()
+        })
+        .cloned()
+        .collect();
+    if named.is_empty() {
+        made.to_vec()
+    } else {
+        named
     }
 }
 
@@ -2656,5 +2747,35 @@ mod tests {
             let raw: Vec<&str> = bad.split_whitespace().collect();
             assert!(!valid_newfs_words(&raw), "{bad}");
         }
+    }
+
+    /// The source's zpool.cache names pools by their source names; a pool
+    /// renamed here (tank as tank_bko) is still one it named.
+    #[test]
+    fn cache_pools_maps_renamed_pools_back() {
+        let v = |x: &[&str]| x.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let cache = crate::json::parse(r#"{"zroot":{},"tank":{}}"#).unwrap();
+        let renamed = vec![("tank".to_string(), "tank_bko".to_string())];
+        assert_eq!(
+            cache_pools(&v(&["zroot", "tank_bko"]), &renamed, Some(&cache)),
+            v(&["zroot", "tank_bko"])
+        );
+        // A pool the cache didn't name stays out of it, renamed or not.
+        let only = crate::json::parse(r#"{"zroot":{}}"#).unwrap();
+        assert_eq!(
+            cache_pools(&v(&["zroot", "tank_bko"]), &renamed, Some(&only)),
+            v(&["zroot"])
+        );
+        let zr = vec![("zroot".to_string(), "zroot_bko".to_string())];
+        assert_eq!(
+            cache_pools(&v(&["zroot_bko", "tank"]), &zr, Some(&only)),
+            v(&["zroot_bko"])
+        );
+        // A cache naming none of them: all of them.
+        let none = crate::json::parse(r#"{"other":{}}"#).unwrap();
+        assert_eq!(
+            cache_pools(&v(&["zroot", "tank_bko"]), &renamed, Some(&none)),
+            v(&["zroot", "tank_bko"])
+        );
     }
 }

@@ -64,7 +64,15 @@
 #            backup (rawpart_stage) and judged on the dumps (judge.py
 #            rawparts), with judge.py fs --gnomeos; gnomeos51-tpm's restored
 #            disk boots on the source's TPM (cell c) and on a new one
-#            (cell d: gnomeos_cell_d; README "The GNOME OS guests")
+#            (cell d: gnomeos_cell_d; README "The GNOME OS guests").
+#            A SteamOS source (steamos3) has its other slot booted too, by
+#            SteamOS's own `--reboot-other` over SSH, and its default again,
+#            all in one QEMU (the choice is kept on the ESP), on the source
+#            before its dump and on the restored disk after its dump, each
+#            held to the source's (steamos_source, steamos_verify), and
+#            judge.py fs gets --steamos-origins, what the /etc overlays'
+#            origins name in each tree (steamos_origins; README "The SteamOS
+#            guest")
 #
 # Where it works (ht1-lib.sh): with HT_RAM unset, in RAM when the run holds
 # a reservation of at least 1 GiB, else on /bkoscratch (a note: line says
@@ -422,6 +430,14 @@ fi
 # (phase_rebuild), its own disk 512.
 SBLK=()
 for ((i = 0; i < ${#fw[@]}; i++)); do [[ ${fw[i]} != --disk-block-sizes ]] || IFS=, read -ra SBLK <<<"${fw[i+1]}"; done
+# SBUS: the source's disk bus, vm-run-options' --disk-bus (easyos: nvme, as
+# its install's and the A100's disk), which stays in fw for the source's and
+# the restored disk's boots; the rescuer's targets are virtio as ever.  The
+# source's disk I is sdisk I in its dump: vdX, or nvmeIn1 (vm-run gives each
+# NVMe disk a controller of its own).
+SBUS=virtio
+for ((i = 0; i < ${#fw[@]}; i++)); do [[ ${fw[i]} != --disk-bus ]] || SBUS=${fw[i+1]}; done
+[[ $SBUS == virtio || $SBUS == nvme ]] || { echo "ht1: $G's --disk-bus $SBUS: ht1.sh knows virtio and nvme" >&2; exit 2; }
 # HT_RESUME: the source's disks have serials (bko-holt reads a virtio disk's
 # from /sys/block/NAME/serial, open question 43), so its dump records them
 # and Go on after the rescuer's reboot can tell the targets (bkotgtI,
@@ -520,11 +536,12 @@ if [[ $VARIANT == img ]]; then RHOLT=/usr/local/bin/bko-holt RARCH=/usr/local/bi
 n=${#imgs[@]}
 src=() dst=() extra_src=() extra_dst=() map=() erase=()
 letters=(a b c d e f g h)
+sdisk() { if [[ $SBUS == nvme ]]; then echo "nvme${1}n1"; else echo "vd${letters[$1]}"; fi; }   # (SBUS above)
 for ((i = 0; i < n; i++)); do
     src+=("$R/src-$i.qcow2"); dst+=("$R/dst-$i.qcow2")
     ((i > 0)) && extra_src+=(--disk "$R/src-$i.qcow2") && extra_dst+=(--disk "$R/dst-$i.qcow2")
     # The rescuer's own disk is vda: the source's vdX goes to the next letter on.
-    map+=(--map "vd${letters[i]}=vd${letters[i+1]}"); erase+=(--erase "/dev/vd${letters[i+1]}")
+    map+=(--map "$(sdisk "$i")=vd${letters[i+1]}"); erase+=(--erase "/dev/vd${letters[i+1]}")
 done
 size_of() { qemu-img info --output=json "$1" | python3 -c 'import json,sys; print(json.load(sys.stdin)["virtual-size"])'; }
 # HT_POOLS=NAME[,NAME]: load's --pools, so only those ZFS pools are restored
@@ -568,6 +585,7 @@ HT_BULK+=(source.tpm restored.tpm)   # (a --guest-tpm guest's: gvars)
 # (GNOME OS: the raw partitions' images for the backup, rawpart_stage; the
 # restored boots' TPMs and variable stores of cells c and d, gnomeos_cell_c
 # and gnomeos_cell_d.)
+HT_BULK+=(rawvol-stage)   # (the raw volumes' images for the backup: rawvol_stage)
 HT_BULK+=(rawpart-stage restored-same.tpm restored-same-vars.fd restored-setup-vars.fd)
 HT_BULK+=('source-zbm-*-vars.fd' 'restored-zbm-*-vars.fd')   # (ZFSBootMenu's menu boots: zbm_menu_boot)
 HT_BULK+=(dst-booted.qcow2)   # (Tiny Hat's restored boots kept on an overlay: tinyhat_verify)
@@ -584,6 +602,9 @@ case $G in microos*|aeon*) [[ -n ${HT_SOURCE_PREP+set} ]] || HT_SOURCE_PREP=$HER
 # openSUSE Leap 16: snapper's chain, the old root and a rolled-back default
 # restored as on Tumbleweed (docs/design/leap16.md, L5).
 case $G in leap16*) [[ -n ${HT_SOURCE_PREP+set} ]] || HT_SOURCE_PREP=$HERE/prep/tumbleweed-snapper.sh ;; esac
+# EasyOS: a whiteout and an opaque directory in the session's overlay upper,
+# made through the running overlay (prep/easyos-overlay.sh; easyos_compare).
+case $G in easyos*) [[ -n ${HT_SOURCE_PREP+set} ]] || HT_SOURCE_PREP=$HERE/prep/easyos-overlay.sh ;; esac
 # shellcheck source=ht1-tu.sh
 . "$HERE/ht1-tu.sh"
 ht_require
@@ -660,8 +681,125 @@ rawpart_unstage() {
     if mountpoint -q "$b" 2>/dev/null; then umount "$b" 2>/dev/null || umount -l "$b"; fi
     rm -rf "$RAWDEV" "$RAWSTAGE"
 }
+# The raw volumes' images (crate::qubes::raw_volumes: an LV the dump takes
+# as its bytes, not its files: one holding nothing bko-holt recognises,
+# such as Nobara's read-only nobara_reserve, docs/design/nobara.md G7; a
+# partition table; a type load can't make).  The dump lists each as a
+# backup source of fstype raw, from null, at /.bko-holt/raw/VG/LV.img of
+# the backup's tree, which load lists before it erases anything and writes
+# back to its LV (bko-holt raw-write).  Nothing mounts them, so a backup of
+# the mounted tree alone has none, and load refuses it (exit 4, "the raw
+# images in the backup couldn't be checked").  rawvol_source makes
+# /.bko-holt/raw in the live source's root, their mount point, as a backup
+# of the running machine would.  rawvol_stage MOUNTPOINT copies each LV
+# sparse from vm-mount's read-only mapping of it (its state's "lv VG LV
+# DMNAME" line; a group LVM activated itself, /dev/VG/LV) into RAWVOLSTAGE
+# (R's, HT_BULK) as VG/LV.img, each its dump's size, with its SHA-256
+# beside it (LV.img.sha256, which load checks the image by), refusing one
+# the stage's file system has no room for at the LV's full size; gives the
+# stage's root the mount point's mode, owner, xattrs and times (the
+# backup's node of /.bko-holt/raw is the stage's root, and the restore
+# keeps that directory: only what is under it goes to the LVs); and binds
+# it read-only there.  rawvol_unstage unbinds and removes it, after the
+# backup and before fsmeta's record of the source (which the restored
+# tree, without the images, is held to), and from ht_release after a cut.
+# Exit 1 (a FAIL said) when a dump with raw volumes can't be staged.
+RAWVOLSTAGE=$R/rawvol-stage RAWVOL_MAPPER=/dev/mapper
+# A line each: VG LV SIZE_BYTES PATH ("?" first for one that isn't
+# /dev/VG/LV at /.bko-holt/raw/VG/LV.img, SIZE "?" for one with no size).
+RAWVOLS_PY='import json, sys
+d = json.load(open(sys.argv[1]))
+st = d.get("storage") or {}
+size = {}
+for g in (st.get("lvm") or {}).get("volume_groups") or []:
+    for l in g.get("logical_volumes") or []:
+        size[(g.get("name"), l.get("name"))] = l.get("size_bytes")
+for b in st.get("backup_sources") or []:
+    p, src = str(b.get("path") or ""), str(b.get("source") or "")
+    if b.get("fstype") != "raw" or not p.startswith("/.bko-holt/raw/"):
+        continue
+    w = src[len("/dev/"):].split("/") if src.startswith("/dev/") else []
+    if len(w) != 2 or not all(w) or p != f"/.bko-holt/raw/{w[0]}/{w[1]}.img":
+        print("?", src or "?", "?", p)
+        continue
+    print(w[0], w[1], size.get((w[0], w[1])) or "?", p)'
+# SRC DST: DST (a directory) given SRC's owner, mode, xattrs (ACLs and the
+# SELinux label among them) and atime and mtime.
+RAWVOL_META_PY='import os, sys
+src, dst = sys.argv[1], sys.argv[2]
+st = os.lstat(src)
+os.chown(dst, st.st_uid, st.st_gid)
+os.chmod(dst, st.st_mode & 0o7777)
+for n in os.listxattr(src, follow_symlinks=False):
+    os.setxattr(dst, n, os.getxattr(src, n, follow_symlinks=False), follow_symlinks=False)
+os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=False)'
+# The raw volumes' mount point in the live source (gkey's guest): made when
+# the dump lists any.  Exit 1 (a FAIL said) when it can't be made.
+rawvol_source() {
+    local n
+    [[ -s $R/dumps/src.json ]] || return 0
+    n=$(python3 -I -c "$RAWVOLS_PY" "$R/dumps/src.json" 2>/dev/null | grep -c .) || n=0
+    [[ $n -gt 0 ]] || return 0
+    sshk "$gkey" 'mkdir -p /.bko-holt/raw' ||
+        { bad "rawvol: make /.bko-holt/raw in the source's root (the $n raw volumes' mount point for the backup)"; return 1; }
+    ok "rawvol: the dump lists $n raw volumes; /.bko-holt/raw made in the source's root, their images' mount point for the backup"
+}
+rawvol_stage() {
+    local mp=$1 want st vg lv bytes path dev dm img sum have free n=0 err
+    # (No dump, or a broken one: the source phase said so already.)
+    [[ -s $R/dumps/src.json ]] || return 0
+    want=$(python3 -I -c "$RAWVOLS_PY" "$R/dumps/src.json" 2>/dev/null) || { say "note: rawvol: dumps/src.json unreadable: no raw volume staged"; return 0; }
+    [[ -n $want ]] || return 0
+    if grep -q '^?' <<<"$want"; then
+        bad "rawvol: a raw volume's source isn't /dev/VG/LV at /.bko-holt/raw/VG/LV.img: $(grep '^?' <<<"$want" | head -n 2 | cut -d' ' -f2,4 | tr '\n' ' ')"; return 1
+    fi
+    st=/run/vm-mount/$(systemd-escape --path "$(realpath "$mp")")
+    [[ -s $st ]] || { bad "rawvol: no vm-mount state for $mp ($st)"; return 1; }
+    [[ -d $mp/.bko-holt/raw ]] || { bad "rawvol: the source's tree has no .bko-holt/raw to bind the images at (rawvol_source makes it)"; return 1; }
+    rm -rf "$RAWVOLSTAGE"; mkdir -p "$RAWVOLSTAGE"; : > "$R/logs/rawvol-stage.txt"
+    while read -r vg lv bytes path; do
+        [[ $bytes =~ ^[0-9]+$ ]] || { bad "rawvol: $vg/$lv: the dump has no size of it"; rawvol_unstage; return 1; }
+        dm=$(awk -v g="$vg" -v l="$lv" '$1 == "lv" && $2 == g && $3 == l { print $4 }' "$st" | tail -n 1)
+        if [[ -n $dm ]]; then
+            dev=$RAWVOL_MAPPER/$dm
+        elif awk -v g="$vg" '$1 == "vg" && $2 == g { f = 1 } END { exit !f }' "$st"; then
+            dev=/dev/$vg/$lv   # (a group LVM activated itself, under its own names)
+        else
+            bad "rawvol: $vg/$lv: vm-mount set up no volume group $vg ($st)"; rawvol_unstage; return 1
+        fi
+        [[ -r $dev ]] || { bad "rawvol: $vg/$lv: no $dev (not active?)"; rawvol_unstage; return 1; }
+        have=$(blockdev --getsize64 "$dev" 2>/dev/null || stat -L -c %s "$dev")
+        [[ $have == "$bytes" ]] || { bad "rawvol: $vg/$lv: $dev holds $have bytes, the dump's LV $bytes"; rawvol_unstage; return 1; }
+        free=$(df -B1 --output=avail "$RAWVOLSTAGE" | tail -n 1 | tr -d ' ')
+        [[ $free =~ ^[0-9]+$ ]] || free=0
+        ((free > bytes)) ||
+            { bad "rawvol: $vg/$lv: $((bytes >> 20)) MiB wouldn't surely fit in $RAWVOLSTAGE ($((free >> 20)) MiB free; run on /bkoscratch: HT_RAM=0)"; rawvol_unstage; return 1; }
+        img=$RAWVOLSTAGE/${path#/.bko-holt/raw/}
+        mkdir -p "${img%/*}"
+        if ! err=$(cp --sparse=always "$dev" "$img" 2>&1); then
+            bad "rawvol: $vg/$lv: copy $dev: $err"; rawvol_unstage; return 1
+        fi
+        sum=$(sha256sum < "$img" | cut -c1-64)
+        [[ ${#sum} == 64 ]] || { bad "rawvol: $vg/$lv: no SHA-256 of $img"; rawvol_unstage; return 1; }
+        echo "$sum  ${img##*/}" > "$img.sha256"
+        echo "$vg/$lv $bytes $sum $dev" >> "$R/logs/rawvol-stage.txt"
+        n=$((n + 1))
+    done <<<"$want"
+    if ! err=$(python3 -I -c "$RAWVOL_META_PY" "$mp/.bko-holt/raw" "$RAWVOLSTAGE" 2>&1); then
+        bad "rawvol: give the stage the mode, owner, xattrs and times of $mp/.bko-holt/raw: $(tail -n 1 <<<"$err")"; rawvol_unstage; return 1
+    fi
+    if ! mount --bind "$RAWVOLSTAGE" "$mp/.bko-holt/raw" || ! mount -o remount,bind,ro,noatime "$mp/.bko-holt/raw"; then
+        bad "rawvol: bind the staged images read-only at $mp/.bko-holt/raw"; rawvol_unstage; return 1
+    fi
+    ok "rawvol: $n raw volumes staged from the source's LVs ($(cut -d' ' -f1 "$R/logs/rawvol-stage.txt" | paste -sd ' ' -); each its dump's size, a .sha256 beside it: $(du -sh "$RAWVOLSTAGE" | cut -f1) on disk) and bound read-only at .bko-holt/raw for the backup"
+}
+rawvol_unstage() {
+    local b=$SRC_MP/.bko-holt/raw
+    if mountpoint -q "$b" 2>/dev/null; then umount "$b" 2>/dev/null || umount -l "$b"; fi
+    rm -rf "$RAWVOLSTAGE"
+}
 HT_MOUNTED=""
-ht_release() { [[ $VARIANT != bs2 ]] || { bs2_repo_release; bs2_rescuer_keep; }; rawpart_unstage; rm -f "$R/img-key" "$R/img-key.pub"; [[ -n $HT_MOUNTED ]] && mountpoint -q "$HT_MOUNTED" && "$T/vm-umount" "$HT_MOUNTED" >/dev/null 2>&1; rmdir "$SRC_MP" "$DST_MP" 2>/dev/null; [[ $VARIANT != bs2 ]] || bs2_dst_release; }
+ht_release() { [[ $VARIANT != bs2 ]] || { bs2_repo_release; bs2_rescuer_keep; }; rawpart_unstage; rawvol_unstage; rm -f "$R/img-key" "$R/img-key.pub"; [[ -n $HT_MOUNTED ]] && mountpoint -q "$HT_MOUNTED" && "$T/vm-umount" "$HT_MOUNTED" >/dev/null 2>&1; rmdir "$SRC_MP" "$DST_MP" 2>/dev/null; [[ $VARIANT != bs2 ]] || bs2_dst_release; }
 
 # ConnectTimeout is SSH_CTO (ht1-lib.sh, 30 s: a rescuer's sshd busy after a
 # big write can take longer than 5 s to answer); vm_wait's polls keep their
@@ -774,12 +912,41 @@ vm_wait() { local key=$1 end=$((SECONDS + 600))
     while ((SECONDS < end)); do TMO=8 sshk "$key" true 2>/dev/null && return 0; sleep 1; done
     return 1
 }
+# What PORT (QEMU's forward of the guest's port 22) says once vm_wait gave
+# up, while the VM is still up: one line for a FAIL.  A connection QEMU closes
+# at once is no guest listening; one that stays silent is a guest (or its
+# network) that doesn't answer; a banner is an sshd that refused the key.
+port_note() {
+    python3 -I - "$1" <<'EOF' 2>/dev/null || echo "port $1: not probed"
+import socket, sys
+p = int(sys.argv[1])
+try:
+    s = socket.create_connection(("127.0.0.1", p), timeout=5)
+except OSError as e:
+    print(f"port {p}: no connection ({e.strerror or e}): QEMU's forward is gone")
+    sys.exit(0)
+s.settimeout(15)
+try:
+    b = s.recv(256)
+except OSError:
+    print(f"port {p}: connected, no SSH banner in 15 s: the guest or its network doesn't answer")
+    sys.exit(0)
+if not b:
+    print(f"port {p}: connected, closed with no banner: nothing in the guest took port 22")
+else:
+    line = b.splitlines()[0].decode("ascii", "replace").strip()[:60]
+    print(f"port {p}: the guest's sshd answered ({line}): SSH with the key failed")
+EOF
+}
 # Reboot the guest over SSH and wait for its next boot (a new boot ID: its
 # SSH answers for a while after `systemctl reboot`, so vm_wait can't tell).
-vm_reboot() { local key=$1 id now
+# CMD, when given, is what reboots it (SteamOS's --reboot-other), its output
+# in LOG.
+vm_reboot() { local key=$1 cmd=${2:-} log=${3:-/dev/null} id now
     id=$(TMO=20 sshk "$key" cat /proc/sys/kernel/random/boot_id) && [[ -n $id ]] || return 1
     # Guix System (Shepherd) has no systemctl: its own reboot.
-    TMO=20 sshk "$key" 'if command -v systemctl >/dev/null; then systemctl reboot; else reboot; fi' >/dev/null 2>&1
+    [[ -n $cmd ]] || cmd='if command -v systemctl >/dev/null; then systemctl reboot; else reboot; fi'
+    TMO=20 sshk "$key" "$cmd" >"$log" 2>&1
     local end=$((SECONDS + 600))
     while ((SECONDS < end)); do
         now=$(TMO=8 sshk "$key" cat /proc/sys/kernel/random/boot_id 2>/dev/null) && [[ -n $now && $now != "$id" ]] && return 0
@@ -812,7 +979,7 @@ if command -v zpool >/dev/null && [ -n "$(zpool list -H -o name 2>/dev/null)" ];
 [ -r /proc/mdstat ] && command -v mdadm >/dev/null && for a in $(awk "/^md/ {print \$1}" /proc/mdstat); do st=$(mdadm --detail /dev/$a | sed -n "s/^ *State : *//p" | sed "s/ *$//"); case $st in clean|active|"active, resyncing"|"clean, resyncing") echo "$a $st" ;; "clean, degraded"|"active, degraded") [ "${DEGRADED:-0}" = 1 ] && echo "$a $st" || no "$a: $st" ;; *) no "$a: $st" ;; esac; done
 [ -f /etc/crypttab ] && awk "\$1 !~ /^#/ && NF" /etc/crypttab | grep -q . && ! command -v cryptsetup >/dev/null && gone cryptsetup
 [ -f /etc/crypttab ] && command -v cryptsetup >/dev/null && for c in $(awk "\$1 !~ /^#/ && NF {print \$1}" /etc/crypttab); do cryptsetup status "$c" 2>/dev/null | grep -q "is active" && echo "$c open" || no "LUKS $c not open"; done
-{ ls /var/log/bko-holt/load.log || ls /var/lib/tinyhat/bko-holt/load.log; } >/dev/null 2>&1 && echo "load log kept" || no "/var/log/bko-holt/load.log missing"
+{ ls /var/log/bko-holt/load.log || ls /var/lib/tinyhat/bko-holt/load.log || ls /mnt/*/bko-holt/load.log; } >/dev/null 2>&1 && echo "load log kept" || no "/var/log/bko-holt/load.log missing"
 exit $f'
 # HT_REFORMAT's /=TYPE of another type than ext4: load's fstab rewrite gives
 # / pass 0 (judge.py reformat_expect), which findmnt --verify before
@@ -849,14 +1016,51 @@ rf_health() {
 # then one line per failed unit or service that isn't up, sorted.  A
 # restored machine may have no line its source lacked.  Under s6 the boot's
 # s6-rc change may still be running when SSH answers (sshd is a longrun,
-# up before the oneshots behind it, e.g. Artix's mount-net): wait for it to
-# end first, as systemd's is-system-running --wait does (up to 300 s).  So
+# up before the oneshots behind it): wait for it to end first, as systemd's
+# is-system-running --wait does (up to 300 s).  Artix's mount-net isn't in
+# that change: it is in the network bundle, which network-detection's
+# oneshot brings up from a background `sh .../network-detection/shell_up`
+# that polls `ip route` each second (up to 60 s) and then runs its own
+# `s6-rc -bu change network`; between the two changes no s6-rc process
+# runs, so wait while that sh does too (t2h-20261212T0744-5429 choubox:
+# "down mount-net" on the restored side only, with the s6-rc wait alone).  So
 # with OpenRC (while an openrc, or Gentoo's older rc, process runs the
 # runlevel, or rc-status shows a service starting) and dinit (while dinitctl
 # list shows one starting, "<<"), and PCLinuxOS (while its rc, or the prcsys
 # it starts the services by, runs).  Each wait logs on stderr.
-BOOTSTATE='if [ -d /run/systemd/system ]; then
+# systemd is PID 1's name or executable, not /run/systemd/system alone:
+# KaOS's dinit makes that directory (its rcboot.sh) with no systemctl there,
+# so run kaos1 compared nothing with nothing ("as the source's ()").  Where
+# neither tells (a PID 1 that is only "init"), systemctl decides.  66
+# (Obarun) goes by PID 1's name, 66-scandir, and its `66` command.
+BOOTSTATE='if grep -qs "^DISTRO_NAME_NORMAL=.EasyOS" /etc/DISTRO_SPECS; then
+    # EasyOS (BusyBox init): /etc/rc.d/rc[.]services starts each executable
+    # /etc/init.d script; until it ends (300 s at most), then the daemons of
+    # those ht1.sh knows.  Its rc[.]services_ipc helpers wait for events for
+    # ever (X, which never starts here), so they are no part of it.  (This
+    # text is on the command line of the shell that runs it: nowhere in it
+    # is that name spelt plainly.)
+    rcs() { for c in /proc/[0-9]*/cmdline; do tr "\0" " " 2>/dev/null < "$c"; echo; done | grep -qE "/rc[.]services( |$)"; }
+    t=$(date +%s) i=0; while [ $i -lt 300 ] && rcs; do sleep 1; i=$(($(date +%s) - t)); done; [ $i = 0 ] || echo "bootstate: waited ${i} s for rc[.]services" >&2
+    echo "easyos-init"
+    for p in sshd-backshot1:sshd network-manager:NetworkManager; do
+        [ -x "/etc/init.d/${p%%:*}" ] || continue; pidof "${p#*:}" >/dev/null || echo "down ${p%%:*}"
+    done | sort
+elif [ -d /run/systemd/system ] && { p=$(cat /proc/1/comm 2>/dev/null); [ "$p" = systemd ] || p=$(readlink /proc/1/exe 2>/dev/null) || p=
+        case ${p##*/} in systemd|"systemd (deleted)") ;; ""|init|"init (deleted)") command -v systemctl >/dev/null ;; *) false ;; esac; }; then
     timeout 300 systemctl is-system-running --wait; systemctl --failed --no-legend --plain | awk "{print \$1}" | sort
+elif [ "$(cat /proc/1/comm 2>/dev/null)" = 66-scandir ] && command -v 66 >/dev/null; then
+    # 66 (Obarun): each service `66 status` lists as enabled, with the Status
+    # line of its own `66 status NAME` ("enabled, up (pid N) ...", "enabled,
+    # done ..."), each call bounded; while one is starting, stopping,
+    # finishing or restarting (or one does not answer), wait (300 s at most);
+    # then "down NAME" for each neither up nor done.  The login shell of root
+    # is zsh there: no unquoted variable is split and no pattern globs.
+    s66() { timeout 10 66 status 2>/dev/null | awk "{ gsub(/\033\[[0-9;]*m/, \"\") } /^[|\`]-[^ ]+ \(pid=.*state=Enabled/ { sub(/^[|\`]-/, \"\"); sub(/ .*\$/, \"\"); print }" |
+        while read -r n; do echo "$n $(timeout 10 66 status "$n" 2>/dev/null | awk "{ gsub(/\033\[[0-9;]*m/, \"\") } sub(/^Status *: */, \"\") { print; exit }")"; done; }
+    echo 66
+    t=$(date +%s) i=0; while [ $i -lt 300 ] && s66 | awk "{ sub(/^[^ ]+ ?/, \"\") } /^\$|(^|[^a-z])(starting|stopping|finishing|restarting)([^a-z]|\$)/ { f = 1 } END { exit !f }"; do sleep 2; i=$(($(date +%s) - t)); done; [ $i = 0 ] || echo "bootstate: waited ${i} s for 66" >&2
+    s66 | awk "!/^[^ ]+ enabled, (up \(pid [0-9]+\)|done)( |\$)/ {print \"down \" \$1}" | sort
 elif command -v rc-status >/dev/null; then
     echo openrc
     i=0; while [ $i -lt 300 ] && { grep -qsxE "openrc|rc" /proc/[0-9]*/comm || rc-status -a 2>/dev/null | grep -q "\[ *starting"; }; do sleep 1; i=$((i + 1)); done; [ $i = 0 ] || echo "bootstate: waited ${i} s for openrc" >&2
@@ -868,7 +1072,7 @@ elif command -v dinitctl >/dev/null; then
     dinitctl list | awk "!/^\\[[^]]*\\+[^]]*\\]/ {sub(/^\\[[^]]*\\] */, \"\"); print \"down \" \$1}" | sort
 elif command -v s6-rc >/dev/null; then
     echo s6
-    i=0; while [ $i -lt 300 ] && grep -qsx s6-rc /proc/[0-9]*/comm; do sleep 1; i=$((i + 1)); done; [ $i = 0 ] || echo "bootstate: waited ${i} s for s6-rc" >&2
+    i=0; while [ $i -lt 300 ] && { grep -qsx s6-rc /proc/[0-9]*/comm || ps -e -o args= 2>/dev/null | grep -q "^[^ ]*sh /etc/s6/sv/network-detection/shell_up"; }; do sleep 1; i=$((i + 1)); done; [ $i = 0 ] || echo "bootstate: waited ${i} s for s6-rc" >&2
     s6-rc -da list | sed "s/^/down /" | sort
 elif command -v herd >/dev/null; then
     # Guix System: herd status lists its services under Started:, Stopped:
@@ -1522,7 +1726,6 @@ tinyhat_blocks() {
 import json, os, struct, subprocess, sys
 src, mode, base, other, tmp, variant = sys.argv[1:7]
 d = json.load(open(src))
-p2 = next(p for p in d["boot"]["tinyhat"]["partitions"] if p["role"] == "boot")
 def dd(img, out, start, size):
     # (qemu-img dd's count ends the copy at that block of the input: it
     # counts the skipped blocks too, QEMU 11.1's as before it.)
@@ -1557,6 +1760,8 @@ if gap:
 print(f"sectors 0-2047: MBR code {'same' if a[:440] == b[:440] else 'CHANGED'}, gap {'same' if not gap else 'CHANGED'}"
       f"{', table entries ' + ('same' if a[446:510] == b[446:510] else 'differ') if mode == 'boot' else ''}{'; ' + '; '.join(said) if said else ''}")
 if mode == "boot":
+    # (Tiny Hat's alone: restore's checks are any MBR disk's, EasyOS's too.)
+    p2 = next(p for p in d["boot"]["tinyhat"]["partitions"] if p["role"] == "boot")
     x, y = dd(base, f"{tmp}/th-c", p2["start_bytes"], p2["size_bytes"]), dd(other, f"{tmp}/th-d", p2["start_bytes"], p2["size_bytes"])
     logstart, = struct.unpack(">Q", x[48:56]); logblocks, = struct.unpack(">I", x[96:100])
     agblocks, = struct.unpack(">I", x[84:88]); agblklog = x[124]
@@ -1650,6 +1855,199 @@ tinyhat_verify() {
         else
             bad "Tiny Hat: the restored disk boots by SeaBIOS (no SSH; logs/restored-bios-serial.log)"; vm_down "$gkey"
         fi
+    fi
+}
+# EasyOS (docs/design/easyos.md; HoltTest1 1Obscure: easyos, made from the
+# QEMU rehearsal's install on its NVMe disk, SBUS nvme): / is an overlay of
+# the sfs and the working directory's .session/session1 on an ext4 at
+# /mnt/<its name>, the FAT with Limine mounted by nothing.  EASYOS_PROBE's
+# "EO key=value" lines (read-only) are recorded on the source and the
+# restored boot (logs/WHO-easyos.txt) and held to what easyos-bootstrap.sh
+# and the dump want (easyos_check): EasyOS 7.5.3, the session written to the
+# disk (.zramtl.flg 0, EOS_TOP_LEVEL_ZRAM 0, the overlay's upper
+# .session/session1 on the ext4 wkg_uuid= names, no zram mount, no
+# lockdown), sshd running, nothing asked (one keymap.* file, .qlang, root's
+# shadow "*", no menu choice left: no .rollback.flg, .fsckme.flg only
+# rc.sysinit's own, no root/bootcnt.txt), no fscrypt policy; the restored
+# boot's EASYOS_SAME values the source's (the marker /root/bko-persist and
+# prep/easyos-overlay.sh's whiteout and opaque directory among them) and
+# load's log in /mnt/<dev>/bko-holt (easyos_compare).  Each boot's power-on
+# to SSH (easyos_boot) must be under EASYOS_BOOT_LIMIT: every timed prompt
+# of the initrd waits 240 or 300 s, an untimed one for ever.
+easyos=0; case $G in easyos*) easyos=1 ;; esac
+EASYOS_BOOT_LIMIT=240
+EASYOS_PROBE='kv() { printf "EO %s=%s\n" "$1" "$2"; }
+kv distro "$(. /etc/DISTRO_SPECS 2>/dev/null; echo "$DISTRO_NAME_NORMAL $DISTRO_VERSION")"
+kv kernel "$(uname -r)"
+. /etc/rc.d/PUPSTATE 2>/dev/null
+d=${WKG_DEV#/dev/} w=/mnt/${WKG_DEV#/dev/}/${WKG_DIR%/}
+kv wkg_dev "$d"
+kv wkg_uuid "$WKG_UUID"
+kv wkg_dir "${WKG_DIR%/}"
+kv cmdline_uuid "$(tr " " "\n" < /proc/cmdline | sed -n "s/^wkg_uuid=//p")"
+kv eosmode_zram "$(( ${EOSMODE:-0} & 2 ))"
+kv top_level_zram "$EOS_TOP_LEVEL_ZRAM"
+kv boot_lock "$BOOT_LOCK"
+kv upper "$(awk "\$2 == \"/\" && \$3 == \"overlay\"" /proc/mounts | tail -n 1 | tr "," "\n" | sed -n "s/^upperdir=//p")"
+kv want_upper "$w/.session/session1"
+kv wkg_mounted "$(awk -v d="/dev/$d" "\$1 == d { print \$2 }" /proc/mounts | head -n 1)"
+kv zramtl "$(cat "$w/.zramtl.flg" 2>/dev/null)"
+kv zram_mounts "$(grep -c "^/dev/zram" /proc/mounts)"
+kv sshd "$(pidof sshd >/dev/null && echo running || echo down)"
+kv hostname "$(cat /etc/hostname 2>/dev/null)"
+kv mark "$(cat /root/bko-persist 2>/dev/null)"
+kv keymaps "$(cd "$w/sfs/settings/initrd" 2>/dev/null && ls -1 keymap.* 2>/dev/null | tr "\n" " ")"
+kv qlang "$(cat "$w/.qlang" 2>/dev/null)"
+kv shadow_root "$(sed -n "s/^root:\([^:]*\):.*/\1/p" /etc/shadow 2>/dev/null)"
+f=""; [ -e "$w/.rollback.flg" ] && f="$f .rollback.flg"; [ -e "$w/.fsckme.flg" ] && [ "$(cat "$w/.fsckme.flg")" != "$d,ext4," ] && f="$f .fsckme.flg:$(cat "$w/.fsckme.flg")"; [ -e "$w/.session/session1/root/bootcnt.txt" ] && f="$f root/bootcnt.txt"
+kv menu_left "${f# }"
+f=""; for x in containers releases files sfs .session .session/session1 data; do [ -e "$w/$x" ] && lsattr -d "$w/$x" 2>/dev/null | awk "{ print \$1 }" | grep -q E && f="$f $x"; done
+kv fscrypt "${f# }"
+m=/root/bko-overlay-marks
+kv whiteout "$(p=$(sed -n "s/^whiteout //p" $m 2>/dev/null); [ -n "$p" ] && { [ -e "$p" ] && echo "$p there" || echo "$p gone"; })"
+kv whiteout_upper "$(p=$(sed -n "s/^whiteout //p" $m 2>/dev/null); [ -n "$p" ] && stat -c %F:%t:%T "$w/.session/session1$p" 2>/dev/null)"
+kv opaque "$(p=$(sed -n "s/^opaque //p" $m 2>/dev/null); [ -n "$p" ] && echo "$p: $(ls -A "$p" 2>/dev/null | tr "\n" " ")")"
+kv opaque_xattr "$(p=$(sed -n "s/^opaque //p" $m 2>/dev/null); [ -n "$p" ] && python3 -c "import os, sys; print(os.getxattr(sys.argv[1], \"trusted.overlay.opaque\").decode())" "$w/.session/session1$p" 2>&1)"
+kv load_log "$(ls /mnt/*/bko-holt/ 2>/dev/null | tr "\n" " ")"'
+EASYOS_SAME="distro kernel wkg_dev wkg_uuid wkg_dir upper zramtl hostname mark keymaps qlang shadow_root whiteout whiteout_upper opaque opaque_xattr"
+eo_val() { sed -n "s/^EO $2=//p" "$1" | head -1; }   # FILE KEY
+easyos_record() {  # WHO KEY
+    ((easyos)) || return 0
+    sshk "$2" "$EASYOS_PROBE" > "$R/logs/$1-easyos.txt" 2>&1
+}
+# easyos_check WHO: logs/WHO-easyos.txt is EasyOS as the bootstrap makes it
+# and the dump wants it.  Prints the reasons it isn't, one per line.
+easyos_check() {
+    local f=$R/logs/$1-easyos.txt u
+    [[ $(eo_val "$f" distro) == "EasyOS 7.5.3" ]] || echo "DISTRO_SPECS says \"$(eo_val "$f" distro)\", not EasyOS 7.5.3"
+    u=$(eo_val "$f" upper)
+    [[ -n $u && $u == "$(eo_val "$f" want_upper)" && $u == */.session/session1 ]] || echo "the overlay's upper at / is \"$u\", not $(eo_val "$f" want_upper)"
+    [[ -n $(eo_val "$f" wkg_uuid) && $(eo_val "$f" wkg_uuid) == "$(eo_val "$f" cmdline_uuid)" ]] || echo "PUPSTATE's WKG_UUID \"$(eo_val "$f" wkg_uuid)\" isn't the cmdline's wkg_uuid= \"$(eo_val "$f" cmdline_uuid)\""
+    [[ $(eo_val "$f" wkg_mounted) == /mnt/"$(eo_val "$f" wkg_dev)" ]] || echo "the working partition is mounted at \"$(eo_val "$f" wkg_mounted)\", not /mnt/$(eo_val "$f" wkg_dev)"
+    [[ $(eo_val "$f" zramtl) == 0 && $(eo_val "$f" top_level_zram) == 0 && $(eo_val "$f" eosmode_zram) == 0 && $(eo_val "$f" zram_mounts) == 0 ]] ||
+        echo "the session isn't written to the disk: .zramtl.flg \"$(eo_val "$f" zramtl)\", EOS_TOP_LEVEL_ZRAM \"$(eo_val "$f" top_level_zram)\", EOSMODE's zram bit $(eo_val "$f" eosmode_zram), $(eo_val "$f" zram_mounts) zram mounts"
+    [[ -z $(eo_val "$f" boot_lock) || $(eo_val "$f" boot_lock) == 0 ]] || echo "lockdown (BOOT_LOCK $(eo_val "$f" boot_lock))"
+    [[ $(eo_val "$f" sshd) == running ]] || echo "sshd isn't running"
+    [[ $(eo_val "$f" keymaps) =~ ^keymap\.[^\ ]+\ $ ]] || echo "keymap files: \"$(eo_val "$f" keymaps)\", not one (the initrd asked for a keyboard)"
+    [[ $(eo_val "$f" shadow_root) == '*' ]] || echo "root's shadow password is \"$(eo_val "$f" shadow_root)\", not * (the initrd asked for one)"
+    [[ -n $(eo_val "$f" qlang) ]] || echo "no .qlang (the initrd asks for a language)"
+    [[ -z $(eo_val "$f" menu_left) ]] || echo "a menu choice left pending: $(eo_val "$f" menu_left)"
+    [[ -z $(eo_val "$f" fscrypt) ]] || echo "an fscrypt policy on $(eo_val "$f" fscrypt)"
+    [[ -n $(eo_val "$f" mark) ]] || echo "no marker /root/bko-persist"
+}
+easyos_boot() {  # WHO SECONDS: power-on to SSH under EASYOS_BOOT_LIMIT
+    ((easyos)) || return 0
+    if (($2 < EASYOS_BOOT_LIMIT)); then
+        ok "EasyOS, $1: SSH $2 s after power-on (under ${EASYOS_BOOT_LIMIT} s: no prompt of the initrd waited)"
+    else
+        bad "EasyOS, $1: SSH only $2 s after power-on, not under ${EASYOS_BOOT_LIMIT} s: a prompt of the initrd waited (its screen: no serial console)"
+    fi
+}
+easyos_source() {  # the source's record, held to easyos_check
+    ((easyos)) || return 0
+    local why
+    easyos_record source "$gkey"
+    why=$(easyos_check source)
+    if [[ -z $why ]]; then
+        ok "EasyOS, source: $(eo_val "$R/logs/source-easyos.txt" distro), upper $(eo_val "$R/logs/source-easyos.txt" upper), .zramtl.flg 0, sshd, nothing asked, marker \"$(eo_val "$R/logs/source-easyos.txt" mark)\""
+    else
+        bad "EasyOS, source: $(tr '\n' ';' <<<"$why" | sed 's/;$//; s/;/; /g') (logs/source-easyos.txt)"
+    fi
+    [[ -n $(eo_val "$R/logs/source-easyos.txt" whiteout) ]] || say "note: EasyOS: no overlay marks (prep/easyos-overlay.sh didn't run): the whiteout and opaque directory aren't checked"
+}
+easyos_compare() {  # WHO: logs/WHO-easyos.txt against the source's and easyos_check
+    ((easyos)) || return 0
+    local s=$R/logs/source-easyos.txt f=$R/logs/$1-easyos.txt k bad_=() why
+    while IFS= read -r why; do [[ -z $why ]] || bad_+=("$why"); done < <(easyos_check "$1")
+    for k in $EASYOS_SAME; do
+        [[ $(eo_val "$f" "$k") == "$(eo_val "$s" "$k")" ]] || bad_+=("$k \"$(eo_val "$f" "$k")\", the source's \"$(eo_val "$s" "$k")\"")
+    done
+    [[ $(eo_val "$f" load_log) == *bko-holt* || $(eo_val "$f" load_log) == *load.log* ]] || bad_+=("no load.log in /mnt/<dev>/bko-holt")
+    if ((${#bad_[@]})); then
+        bad "EasyOS, $1: $(printf '%s; ' "${bad_[@]}")(logs/$1-easyos.txt)"
+    else
+        ok "EasyOS, $1: as the source ($EASYOS_SAME), the session on the disk, nothing asked, load's log in /mnt/$(eo_val "$f" wkg_dev)/bko-holt"
+    fi
+}
+# easyos_env: vm-mount's tree for this guest is the dump's: the working
+# partition at /mnt/<the name the dump's backup source has> (the running
+# EasyOS's, nvme0n1p2), and the FAT with tz=UTC, so its local times read the
+# same on the host whatever its sys_tz (the backup reads, load writes and the
+# restored record reads them alike).
+easyos_env() {
+    ((easyos)) || return 0
+    local n
+    n=$(python3 -I -c 'import json, sys
+d = json.load(open(sys.argv[1]))
+b = [x["path"] for x in d["storage"].get("backup_sources") or [] if x.get("path", "").startswith("/mnt/")]
+assert len(b) == 1, b
+print(b[0][len("/mnt/"):])' "$R/dumps/src.json" 2>/dev/null)
+    if [[ ! $n =~ ^[A-Za-z0-9_-]+$ ]]; then
+        bad "EasyOS: the working partition's place /mnt/NAME from the source's dump's backup sources (dumps/src.json)"; return 1
+    fi
+    export VM_MOUNT_EASYOS_WKG=$n VM_MOUNT_EASYOS_ESP_OPTS=tz=UTC
+    say "note: EasyOS: the working partition mounted here at /mnt/$n (the dump's), the FAT with -o tz=UTC"
+}
+# easyos_verify: the restored disk's sectors 0-2047 (the MBR's code: Limine's
+# stage 1, its disk and boot signatures, and the gap's stage 2) byte for byte
+# the source's (tinyhat_blocks restore, before any boot); and what the two
+# dumps say of the disk: the kernel, initrd and sfs (size and SHA-256),
+# limine.conf, BOOTX64.EFI, BOOTIA32.EFI and limine-bios.sys, the ext4's UUID (wkg_uuid=), label and
+# features (encrypt among them), the FAT's id and label, the MBR's disk id,
+# types, boot flag and partitions' places, all the source's.
+easyos_verify() {
+    ((easyos)) || return 0
+    if tinyhat_blocks restore "${src[0]}" "${dst[0]}" > "$R/logs/easyos-mbr-gap.txt" 2>&1; then
+        ok "EasyOS: the restored MBR's boot code (Limine's stage 1), its signatures and the gap (sectors 1-2047, Limine's stage 2) byte for byte the source's ($(head -1 "$R/logs/easyos-mbr-gap.txt"))"
+    else
+        bad "EasyOS: MBR code or gap: $(grep '^DIFF' "$R/logs/easyos-mbr-gap.txt" | head -3 | tr '\n' ' ')(logs/easyos-mbr-gap.txt)"
+    fi
+    if python3 -I - "$R/dumps/src.json" "$R/dumps/dst.json" > "$R/logs/easyos-dumps.txt" 2>&1 <<'PY'
+import json, sys
+a, b = (json.load(open(p)) for p in sys.argv[1:3])
+def disk(d):
+    e = d["boot"]["easyos"]
+    k = next(x for x in d["storage"]["disks"] if x.get("name") == e["disk"])
+    return e, k
+bad, said = [], []
+(ea, ka), (eb, kb) = disk(a), disk(b)
+for f in ("kernel", "initrd", "sfs"):
+    x, y = ea["wkg"].get(f) or {}, eb["wkg"].get(f) or {}
+    (said if x.get("sha256") and (x.get("path"), x.get("size_bytes"), x.get("sha256")) == (y.get("path"), y.get("size_bytes"), y.get("sha256")) else bad).append(
+        f"{f} {x.get('path')} {x.get('size_bytes')} bytes sha256 {str(x.get('sha256'))[:12]} -> {y.get('path')} {y.get('size_bytes')} {str(y.get('sha256'))[:12]}")
+for f in ("limine_conf", "bootx64", "bootia32", "limine_bios_sys"):
+    x, y = ea["esp"].get(f) or {}, eb["esp"].get(f) or {}
+    (said if x.get("sha256") and x.get("sha256") == y.get("sha256") else bad).append(f"{f} sha256 {str(x.get('sha256'))[:12]} -> {str(y.get('sha256'))[:12]}")
+def parts(k):
+    return {p.get("number"): p for p in k.get("partitions") or []}
+pa, pb = parts(ka), parts(kb)
+for key in ("disk_signature", "type"):
+    x, y = (ka.get("partition_table") or {}).get(key), (kb.get("partition_table") or {}).get(key)
+    (said if x == y else bad).append(f"partition table {key} {x} -> {y}")
+for n, p in sorted(pa.items()):
+    q = pb.get(n) or {}
+    for key in ("start_lba", "sectors", "type", "bootable", "flags", "uuid"):
+        if p.get(key) != q.get(key):
+            bad.append(f"partition {n} {key} {p.get(key)} -> {q.get(key)}")
+    c, d = p.get("content") or {}, q.get("content") or {}
+    keys = [k for k in ("type", "uuid", "label", "features", "compat_features", "incompat_features", "ro_compat_features", "block_size", "volume_id", "fat_bits", "cluster_size") if k in c or k in d]
+    diff = [k for k in keys if c.get(k) != d.get(k)]
+    (bad if diff else said).append(f"partition {n} {c.get('type')} " + ("differs in " + ", ".join(f"{k} {c.get(k)} -> {d.get(k)}" for k in diff) if diff else
+        f"{', '.join(k for k in keys)} kept (uuid {c.get('uuid')}, label {c.get('label')})"))
+feat = " ".join(str(v) for p in pb.values() for k, v in (p.get("content") or {}).items() if "feature" in k and (p.get("content") or {}).get("type") == "ext4")
+(said if "encrypt" in feat else bad).append("the restored ext4's features " + ("have" if "encrypt" in feat else "lack") + " encrypt")
+if set(pa) != set(pb):
+    bad.append(f"partitions {sorted(pa)} -> {sorted(pb)}")
+for m in said:
+    print(m)
+for m in bad:
+    print("DIFF " + m)
+sys.exit(1 if bad else 0)
+PY
+    then
+        ok "EasyOS: the dumps' kernel, initrd, sfs, limine.conf and BOOTX64.EFI, the MBR and both file systems' ids, labels and features (encrypt among them) the source's ($(grep -c . "$R/logs/easyos-dumps.txt") lines: logs/easyos-dumps.txt)"
+    else
+        bad "EasyOS: the dumps: $(grep -E '^(DIFF|Traceback|[A-Za-z]+Error)' "$R/logs/easyos-dumps.txt" | head -4 | tr '\n' ' ')(logs/easyos-dumps.txt)"
     fi
 }
 # The restored read-only snapshots against the source's: each still there and
@@ -2162,6 +2560,119 @@ kdelinux_verify() {
             bad "kdelinux: $v's boot state: source $(tr '\n' ' ' < "$L/source-kdelinux-$v-bootstate.txt"), restored $(tr '\n' ' ' < "$L/restored-kdelinux-$v-bootstate.txt")"
         fi
     done
+}
+# A SteamOS 3 guest (steamos3; docs/design/steamos.md, S7) has two slots, A
+# and B, each a read-only btrfs image with its own var (/etc's overlay upper)
+# and efi (GRUB and the partsets).  steamcl on the ESP starts the one the
+# boot records there name (SteamOS/conf/{A,B}.conf); `holo-reboot
+# --reboot-other` (3.8: steamos-reboot) writes them for the other slot, which
+# stays the choice until it is asked again.  So the other slot's boot and the
+# one back are reboots in the same QEMU, never a new --snapshot one, which
+# would drop those records: on the source before its dump (its writes go into
+# the backup: the records end as they began, the default chosen), and on the
+# restored disk after its dump.  STEAMOS_STATE is what a boot shows (judge.py's
+# STEAMOS_BOOT_KEYS and STEAMOS_BOOT_FILES); it waits for the unit that marks
+# the boot good, which starts after graphical.target, so boot-attempts is this
+# boot's last word.  (No single quote in it: ht1.sh has it in a pair.)
+# shellcheck disable=SC2016  # the guest's
+STEAMOS_STATE='bc=$(command -v holo-bootconf || command -v steamos-bootconf); slot=$("$bc" this-image 2>/dev/null)
+u=holo-boot.service; systemctl cat $u >/dev/null 2>&1 || u=steamos-boot.service
+p() { systemctl show -p "$1" --value $u 2>/dev/null; }
+i=0; while [ $i -lt 180 ]; do
+    case $(p ActiveState),$(p ExecMainExitTimestampMonotonic) in active,*|failed,*|inactive,[1-9]*) break ;; esac
+    sleep 1; i=$((i + 1))
+done
+case $(p ActiveState),$(p ExecMainExitTimestampMonotonic) in active,*|inactive,[1-9]*) r=$(p Result) ;; *) r="never ran ($(p ActiveState))" ;; esac
+m() { sed -n "s/^.*\"$1\": *\"\([^\"]*\)\".*/\1/p" /etc/steamos-atomupd/manifest.json | head -n 1; }
+echo "slot ${slot:-none}"
+echo "root $(lsblk -dno PARTLABEL,PARTUUID "$(findmnt -vno SOURCE /)" | tr -s " ")"
+echo "ro $(btrfs property get -ts / ro 2>&1 | sed -n "s/^ro=//p")"
+echo "build $(m buildid) $(m version) $(m variant)"
+echo "bko-slot $(cat /etc/bko-slot 2>/dev/null)"
+echo "boot-unit $u $r"
+ls /efi/SteamOS /esp/SteamOS >/dev/null 2>&1   # (automounts)
+echo "boot-attempts $(sed -n "s/^boot-attempts:[[:space:]]*//p" "/esp/SteamOS/conf/$slot.conf" 2>/dev/null)"
+echo "cmdline $(cat /proc/cmdline)"
+for f in /efi/EFI/steamos/grub.cfg /efi/EFI/steamos/grubx64.efi /efi/SteamOS/partsets/* /esp/efi/boot/bootx64.efi /esp/efi/steamos/steamcl.efi \
+    /esp/efi/steamos/steamcl-version /esp/efi/steamos/steamcl-restricted /esp/efi/steamos/steamcl-verbose /esp/efi/steamos/steamcl-menu; do
+    [ -f "$f" ] && echo "file:$f $(sha256sum < "$f" | cut -d" " -f1)"
+done; :'
+# shellcheck disable=SC2016  # the guest's
+STEAMOS_OTHER='r=$(command -v holo-reboot || command -v steamos-reboot) && "$r" --reboot-other'
+# Exit 0 for a SteamOS source (steamos_source's record).
+steamos_is() { [[ -s $R/logs/source-steamos-slots.txt ]]; }
+# WHO NAME: the running guest's state in logs/WHO-steamos-NAME.txt.
+steamos_state() { TMO=300 sshk "$gkey" "$STEAMOS_STATE" > "$R/logs/$1-steamos-$2.txt" 2> "$R/logs/$1-steamos-$2.err"; }
+# WHO SLOT: the running guest reboots into its other slot, which is SLOT.
+# Exit 1 (a FAIL said) when nothing answers on a new boot.
+steamos_reboot_other() {
+    vm_reboot "$gkey" "$STEAMOS_OTHER" "$R/logs/$1-steamos-reboot-$2.log" && return 0
+    bad "steamos: $1: slot $2 boots by --reboot-other (no SSH on a new boot; logs/$1-steamos-reboot-$2.log, logs/$1-serial.log)"; return 1
+}
+# The source's baseline: logs/source-steamos-{A,B}.txt, the other slot's boot
+# state, and source-steamos-slots.txt, the default first.  Exit 1 when the
+# run can go no further.
+steamos_source() {
+    local L=$R/logs out own other
+    steamos_state source first
+    out=$(python3 "$HERE/judge.py" steamos-slots "$L/source-steamos-first.txt" 2>&1) ||
+        { bad "steamos: the source's slots: $out (logs/source-steamos-first.txt)"; return 1; }
+    read -r own other <<<"$out"
+    steamos_reboot_other source "$other" || return 1
+    steamos_state source "$other"
+    bootstate "$gkey" > "$L/source-steamos-other-bootstate.txt"
+    steamos_reboot_other source "$own" || return 1
+    steamos_state source "$own"
+    cmp -s "$L/source-steamos-first.txt" "$L/source-steamos-$own.txt" ||
+        { bad "steamos: the source's boot of $own after $other isn't its first: $(diff "$L/source-steamos-first.txt" "$L/source-steamos-$own.txt" | grep '^[<>]' | head -2 | tr '\n' ' ')"; return 1; }
+    python3 "$HERE/judge.py" steamos-baseline "$own=$L/source-steamos-$own.txt" "$other=$L/source-steamos-$other.txt" > "$L/source-steamos-baseline.txt" 2>&1 ||
+        { bad "steamos: the source's boots: $(grep '^DIFF' "$L/source-steamos-baseline.txt" | head -3 | tr '\n' ' ')(logs/source-steamos-baseline.txt)"; return 1; }
+    printf '%s\n' "$own" "$other" > "$L/source-steamos-slots.txt"
+    ok "steamos: the source booted its default slot $own ($(sed -n 's/^build //p' "$L/source-steamos-$own.txt")), $other ($(sed -n 's/^build //p' "$L/source-steamos-$other.txt")) by --reboot-other and $own again, each marked good, with boot-attempts 0"
+}
+# TREE WHO [SRC.json]: what the /etc overlays' origins name in TREE, a
+# mounted SteamOS disk, for judge.py fs (R/logs/WHO-steamos-origins.json).
+steamos_origins() {
+    steamos_is || return 0
+    local f=$R/logs/$2-steamos-origins
+    rm -f "$f.json"
+    python3 "$HERE/judge.py" steamos-origins "$1" ${3:+"$3"} > "$f.json" 2> "$f.err" && rm -f "$f.err" && return 0
+    rm -f "$f.json"
+    bad "steamos: read the $2 tree's /etc overlay origins: $(tail -n 1 "$f.err") (logs/$2-steamos-origins.err)"
+}
+# SLOT NAME HOW: the restored boot's state (logs/restored-steamos-NAME.txt)
+# held to the source's boot of SLOT.
+steamos_judge_boot() {
+    local L=$R/logs j=$R/logs/restored-steamos-$2-judge.txt
+    steamos_state restored "$2"
+    if python3 "$HERE/judge.py" steamos-boot "$L/source-steamos-$1.txt" "$L/restored-steamos-$2.txt" "$1" > "$j" 2>&1; then
+        ok "steamos: the restored $3 of slot $1 is the source's: this-image, rootfs-$1's PARTUUID, ro=true, the build, /etc/bko-slot, marked good, boot-attempts 0, the command line, GRUB, the partsets and steamcl"
+    else
+        bad "steamos: the restored $3 of slot $1 isn't the source's: $(grep '^DIFF' "$j" | head -4 | tr '\n' ' ')(logs/${j##*/})"
+    fi
+}
+# SLOT SOURCE RESTORED: the restored boot's state (systemd's) against the source's of SLOT.
+steamos_bootstate() {
+    local L=$R/logs
+    bootstate "$gkey" > "$L/$3"
+    if bootstate_same "$L/$2" "$L/$3"; then
+        ok "steamos: slot $1's boot state as the source's ($(tr '\n' ' ' < "$L/$3" | sed 's/ $//'))"
+    else
+        bad "steamos: slot $1's boot state: source $(tr '\n' ' ' < "$L/$2"), restored $(tr '\n' ' ' < "$L/$3")"
+    fi
+}
+# The restored disk's boots against the baseline: the default (booted
+# already, and dumped), the other slot and the default again.
+steamos_verify() {
+    local L=$R/logs own other
+    { read -r own; read -r other; } < "$L/source-steamos-slots.txt"
+    steamos_judge_boot "$own" "$own" "default boot"
+    steamos_reboot_other restored "$other" || return
+    steamos_judge_boot "$other" "$other" "--reboot-other boot"
+    steamos_bootstate "$other" source-steamos-other-bootstate.txt restored-steamos-other-bootstate.txt
+    steamos_reboot_other restored "$own" || return
+    steamos_judge_boot "$own" back "--reboot-other boot back"
+    steamos_bootstate "$own" source-bootstate.txt restored-steamos-back-bootstate.txt
 }
 # A GNOME OS guest (gnomeos51; gnomeos51-tpm, its root in LUKS2 with the key
 # sealed to its TPM; docs/design/gnome-os.md, GN7): two versions, each a
@@ -3101,10 +3612,11 @@ phase_source() {
         rm -rf "$R/source.tpm"
         cp -a "$GTPM" "$R/source.tpm" && chmod -R u+w "$R/source.tpm" || { bad "copy the guest's TPM ($GTPM) for the source's boots"; return; }
     fi
-    gvars source; local svfw=("${VFW[@]}")
+    gvars source; local svfw=("${VFW[@]}") t0=$SECONDS
     CONSOLE_KEY=$ckey vm_up "${src[0]}" "$R/logs/source-serial.log" "${fw[@]}" "${svfw[@]}" "${extra_src[@]}"
     vm_wait "$gkey" || { bad "source boots (no SSH)"; vm_down "$gkey"; return; }
     ok "source boots${detached:+, with ${detached##*/} detached}"
+    easyos_boot source $((SECONDS - t0))
     if [[ -n $GVARS ]]; then
         sshk "$gkey" "$NVBOOT" > "$R/logs/source-nvram-boot.txt" 2>&1
         if grep -q 'HD(' "$R/logs/source-nvram-boot.txt"; then
@@ -3186,7 +3698,16 @@ phase_source() {
     rm -f "$R/logs/source-kdelinux"*
     # And a GNOME OS source each version's boot, and its TPM policy (gnomeos_source).
     rm -f "$R/logs/source-gnomeos"* "$R/logs/source-tpm-policy.txt"
-    case $(sshk "$gkey" 'if [ -e /run/ostree-booted ]; then echo ostree; elif [ -f /usr/share/abroot/abroot.json ] && command -v abroot >/dev/null; then echo abroot; elif [ -d /var/guix/profiles ] && command -v guix >/dev/null; then echo guix; elif command -v tukit >/dev/null && findmnt -no OPTIONS / | tr , "\n" | grep -qx ro; then echo tu; elif [ -f /data/freenas-v1.db ] && command -v midclt >/dev/null; then echo truenas; elif grep -qxE "ID=\"?org[.]gnome[.]os\"?" /usr/lib/os-release 2>/dev/null && lsblk -no PARTLABEL | grep -q "^gnomeos_usr_"; then echo gnomeos; elif [ -d /system/etc.mstack.v ] && ls /system/kde-linux_*.erofs >/dev/null 2>&1; then echo kdelinux; else echo plain; fi') in
+    # And a SteamOS source its other slot, then its default again (steamos_source).
+    rm -f "$R/logs/source-steamos"*
+    # deepin 25's immutable system (deepin25; docs/design/deepin.md) comes
+    # first: its initramfs writes /run/ostree-booted, but it has no BLS
+    # entries and no ostree deployments that boot as ostree_source wants
+    # (holt/src/deepin.rs, bs1-common is_deepin).  Its source is the plain
+    # one: /, /persistent, /boot and /boot/efi, dumped as they are, with
+    # its LUKS2 header kept (dflags, below).
+    local deepin=0
+    case $(sshk "$gkey" 'if [ -f /persistent/ostree/data/status.list ] && grep -sqxE "ID=\"?deepin\"?" /etc/os-release /usr/lib/os-release; then echo deepin; elif [ -e /run/ostree-booted ]; then echo ostree; elif [ -f /usr/share/abroot/abroot.json ] && command -v abroot >/dev/null; then echo abroot; elif [ -d /var/guix/profiles ] && command -v guix >/dev/null; then echo guix; elif command -v tukit >/dev/null && findmnt -no OPTIONS / | tr , "\n" | grep -qx ro; then echo tu; elif [ -f /data/freenas-v1.db ] && command -v midclt >/dev/null; then echo truenas; elif grep -qxE "ID=\"?org[.]gnome[.]os\"?" /usr/lib/os-release 2>/dev/null && lsblk -no PARTLABEL | grep -q "^gnomeos_usr_"; then echo gnomeos; elif [ -d /system/etc.mstack.v ] && ls /system/kde-linux_*.erofs >/dev/null 2>&1; then echo kdelinux; elif [ -f /usr/lib/steamos-atomupd/client.conf ] && { command -v holo-bootconf || command -v steamos-bootconf; } >/dev/null; then echo steamos; else echo plain; fi') in
         ostree) ostree_source || { vm_down "$gkey"; return; } ;;
         abroot) abroot_source || { vm_down "$gkey"; return; } ;;
         guix) guix_source || { vm_down "$gkey"; return; } ;;
@@ -3194,6 +3715,8 @@ phase_source() {
         truenas) truenas_source || { vm_down "$gkey"; return; } ;;
         kdelinux) kdelinux_source || { vm_down "$gkey"; return; } ;;
         gnomeos) gnomeos_source || { vm_down "$gkey"; return; } ;;
+        steamos) steamos_source || { vm_down "$gkey"; return; } ;;
+        deepin) deepin=1 ;;
         plain) ;;
         *) bad "source: no answer over SSH to whether it is ostree"; vm_down "$gkey"; return ;;
     esac
@@ -3202,6 +3725,7 @@ phase_source() {
 # t2-only-end
     bootstate "$gkey" > "$R/logs/source-bootstate.txt"
     tinyhat_record source "$gkey"
+    easyos_source
     sshk "$gkey" "$LVMID" > "$R/logs/source-lvmid.txt" 2>&1
     keyfiles_record source "$gkey" "$R/logs/source-serial.log"
     ((mok || sbreq)) && sshk "$gkey" "$SBSTATE" > "$R/logs/source-sbstate.txt" 2>&1
@@ -3233,8 +3757,14 @@ phase_source() {
     # RAM, never in the backup): load restores them, so the recovery key
     # and the TPM2 token come back (docs/design/aeon.md, A2).  The files go
     # beside the layout in the share, where load looks for them.
+    # deepin keeps its header too, as BackShot1 and the stick do
+    # (docs/design/deepin.md, plan item 3): its installer's usec-full-crypt
+    # token, the volume key and the salts come back only with it, and judge
+    # compares the restored container's tokens and sequence_id to the
+    # source's (t2h-20261214T1941-c179).  load opens it with the passphrase
+    # (--key-file luks_crypt0=/mnt/share/passphrase).
     local dflags=()
-    if [[ -n $GTPM ]]; then
+    if [[ -n $GTPM ]] || ((deepin)); then
         read -ra dflags <<<"$(sshk "$gkey" 'for d in $(blkid -t TYPE=crypto_LUKS -o device); do printf -- "--keep-luks-header %s " "$d"; done')"
     fi
 # t2-only: rolog
@@ -3258,6 +3788,7 @@ phase_source() {
         fi
     fi
     sshk "$gkey" 'rm -f /root/bko-holt'
+    rawvol_source || { vm_down "$gkey"; return; }
     if zbm_is "$R/dumps/src.json"; then zbm_source || { vm_down "$gkey"; return; }; fi
     vm_down "$gkey"
 # t2-only: rolog
@@ -3271,6 +3802,7 @@ phase_backup() {
     [[ $VARIANT != bs2 ]] || { phase_backup_bs2; return; }
     say "== backup"
     tinyhat_env || return
+    easyos_env || return
     gnomeos_env || return
     rm -rf "$S/repo"; head -c 24 /dev/urandom | base64 > "$S/repo-password"
     mkdir -p "$SRC_MP"
@@ -3286,6 +3818,11 @@ phase_backup() {
         (trap '' TERM INT HUP; exec "$T/vm-umount" "$SRC_MP") >> "$R/logs/backup-mount.log" 2>&1; HT_MOUNTED=
         return
     fi
+    if ! rawvol_stage "$SRC_MP"; then
+        rawpart_unstage
+        (trap '' TERM INT HUP; exec "$T/vm-umount" "$SRC_MP") >> "$R/logs/backup-mount.log" 2>&1; HT_MOUNTED=
+        return
+    fi
 # t2-only: rolog
     [[ -z $ROLOG ]] || rolog_backup_mounts || return
 # t2-only-end
@@ -3295,7 +3832,10 @@ phase_backup() {
     else
         bad "rustic-bko backup (logs/backup.log)"
     fi
+    # (The raw volumes' images are in the backup; the record is of the tree without them, as the restore makes it.)
+    rawvol_unstage
     python3 "$T/compare/fsmeta.py" record "$SRC_MP" "$(ht_meta_new src)" > "$R/logs/fsmeta-src.log" 2>&1 || bad "fsmeta record of the source"
+    steamos_origins "$SRC_MP" source "$R/dumps/src.json"
     esp_record "$SRC_MP" src >> "$R/logs/esp-record.log" 2>&1 || bad "record the source's ESPs that nothing mounts (logs/esp-record.log)"
     truenas_record "$SRC_MP" src
     rawpart_unstage
@@ -3432,10 +3972,12 @@ phase_rebuild() {
     pools_keep
     # (DOFF: an offline dump's disks are named as the rescuer saw them, vdb on: th_offline.)
     local DOFF=0; ! th_offline || DOFF=1
+    # (SD: the source's disk I as its dump names it: sdisk, or the rescuer's vdX for an offline dump.)
+    local SD=(); for ((i = 0; i < n; i++)); do if ((DOFF)); then SD+=("vd${letters[i+DOFF]}"); else SD+=("$(sdisk "$i")"); fi; done
     map=() erase=()
     for ((i = 0; i < n; i++)); do
         [[ -z ${KEEP[i]:-} ]] || continue
-        map+=(--map "vd${letters[i+DOFF]}=vd${letters[i+1]}"); erase+=(--erase "/dev/vd${letters[i+1]}")
+        map+=(--map "${SD[i]}=vd${letters[i+1]}"); erase+=(--erase "/dev/vd${letters[i+1]}")
     done
     # HT_FIT: each mapped source disk's own --fit SRC=fill, SRC=fill-lv or SRC=PCT.
     if [[ -n $FIT_OWN ]]; then
@@ -3553,10 +4095,10 @@ phase_rebuild() {
     fi
     # Safety first: each refuses and writes nothing.
     load_step 4 refuse-nomap
-    load_step 4 refuse-root --map "vd${letters[DOFF]}=vda" --erase vda
+    load_step 4 refuse-root --map "${SD[0]}=vda" --erase vda
     # The decoy, mapped without --erase, must be refused for holding a
     # filesystem (the other disks map to their blank targets).
-    load_step 4 refuse-decoy "--map vd${letters[DOFF]}=${decoy#/dev/}" "${map[@]:2}" \
+    load_step 4 refuse-decoy "--map ${SD[0]}=${decoy#/dev/}" "${map[@]:2}" \
         && { cat "$R/logs/rebuild-refuse-decoy".{out,err} | grep -q "isn't blank" || bad "load refuse-decoy: refused, but not for the decoy's filesystem"; }
     fi
     [[ -n $gpass ]] && flags+=($(python3 - "$S/layout.json" <<'PY'
@@ -3793,7 +4335,10 @@ restored_journal() {
         rm -rf "$d"; RJ_NOTE="no journal: its disks don't mount, logs/restored-journal-mount.log"; return
     fi
     HT_MOUNTED=$DST_MP
+    # (SteamOS: /var/log is a bind of home's .steamos/offload/var/log, and
+    # var's own var/log an empty mount point: docs/design/steamos.md.)
     j=$DST_MP/var/log/journal
+    [[ -d $DST_MP/home/.steamos/offload/var/log/journal ]] && j=$DST_MP/home/.steamos/offload/var/log/journal
     id=$(grep -aoE 'bootid=[0-9a-f]{32}' "$R/logs/restored-serial.log" | tail -n 1 | cut -d= -f2)
     if [[ ! -d $j ]]; then
         RJ_NOTE="no journal: no /var/log/journal on the restored root"
@@ -3811,6 +4356,7 @@ restored_journal() {
 phase_verify() {
     say "== verify"
     tinyhat_env || return
+    easyos_env || return
     gnomeos_env || return
     pools_keep   # (HT_POOLS's kept disks: boot_each_disk)
     [[ $VARIANT != bs2 ]] || bs2_verify_begin
@@ -3824,6 +4370,7 @@ phase_verify() {
         HT_MOUNTED=$DST_MP
         python3 "$T/compare/fsmeta.py" record "$DST_MP" "$(ht_meta_new dst)" "${BS2_FSMETA[@]}" > "$R/logs/fsmeta-dst.log" 2>&1
         [[ $VARIANT != bs2 ]] || bs2_after_dst_record
+        steamos_origins "$DST_MP" restored
         esp_record "$DST_MP" dst >> "$R/logs/esp-record.log" 2>&1 || bad "record the restored ESPs that nothing mounts (logs/esp-record.log)"
         truenas_record "$DST_MP" dst
         mok_check "$DST_MP"
@@ -3843,6 +4390,13 @@ phase_verify() {
         local kdl=(); [[ ! -s $R/logs/source-kdelinux-versions.txt ]] || kdl=(--kdelinux "$(head -n 1 "$R/logs/source-kdelinux-versions.txt")")
         # (GNOME OS: the ESP held to the source's bytes, the staged raw images left out: judge.py's GNOMEOS_SOURCE.)
         ! gnomeos_is || kdl+=(--gnomeos)
+        # (SteamOS: what the /etc overlays' origins, which load rewrites, name in each tree; without both a DIFF.)
+        if steamos_is && [[ -s $R/logs/source-steamos-origins.json && -s $R/logs/restored-steamos-origins.json ]]; then
+            kdl+=(--steamos-origins "$R/logs/source-steamos-origins.json" "$R/logs/restored-steamos-origins.json")
+        fi
+        # (EasyOS: a running one's dump, so load's reset of its running
+        # flags is expected, and required: judge.py's easyos_flags.)
+        ((easyos)) && kdl+=(--easyos-dump "$R/dumps/src.json")
         if python3 "$HERE/judge.py" fs "$T/compare/fsmeta.py" "$(ht_meta src)" "$(ht_meta dst)" "${BS2_FSJUDGE[@]}" "${REFORMAT[@]}" "${swapsof[@]}" "${thdump[@]}" "${kdl[@]}" > "$R/logs/fsjudge.txt" 2>&1; then
             ok "fsmeta: the files agree but for the boot stage's ($(tail -1 "$R/logs/fsjudge.txt"))"
         else
@@ -3877,12 +4431,15 @@ phase_verify() {
             bad "cell c: copy the source's TPM (R/source.tpm) and uefi-vars.fd for the restored boot: on a new machine's instead"
         fi
     fi
+    local t0=$SECONDS
     CONSOLE_KEY=$ckey vm_up "${dst[0]}" "$R/logs/restored-serial.log" --snapshot "${fw[@]}" "${dvfw[@]}" "${BS2_VFW[@]}" "${extra_dst[@]}"
     if ! vm_wait "$gkey"; then
+        local pn="its QEMU had ended"; [[ -z $(ht_qemus "$R") ]] || pn=$(port_note "$PORT")
         snap_hold "$R"; vm_down "$gkey"; restored_journal
-        bad "the restored disk boots by itself (no SSH; logs/restored-serial.log; $RJ_NOTE)"; return
+        bad "the restored disk boots by itself (no SSH: $pn; logs/restored-serial.log; $RJ_NOTE)"; return
     fi
     ok "the restored disk boots by itself, SSH with the guest's key"
+    easyos_boot restored $((SECONDS - t0))
     ! gnomeos_is || gnomeos_cell_c
     # GRUB's environment block (grubenv's env_block=512+1, in btrfs's
     # reserved area, which mkfs.btrfs zeroes): load's format stage writes
@@ -3915,6 +4472,7 @@ phase_verify() {
         ok "boot state no worse than the source's (running; the source's $(tr '\n' ' ' < "$R/logs/source-bootstate.txt" | sed 's/ $//'))"
     fi
     tinyhat_record restored "$gkey"; tinyhat_compare restored "$( ((uefi)) && echo uefi || echo bios)"
+    easyos_record restored "$gkey"; easyos_compare restored
     lvmid_check "$gkey"
     keyfiles_check "$gkey"
     sb_check "$gkey"
@@ -3944,7 +4502,18 @@ phase_verify() {
     gput "$gkey" "$S/bko-holt" /root/bko-holt
     ! gnomeos_is || gnomeos_check
     solus_mount_boot restored "$gkey"
-    sshk "$gkey" '/root/bko-holt dump; rm -f /root/bko-holt' > "$R/dumps/dst.json" 2> "$R/logs/restored-dump.err" || bad "dump of the restored system"
+    # A deepin source's dump kept its LUKS2 header (phase_source's dflags),
+    # and dump's deepin note (a warning) depends on that: the restored
+    # system's is made with the same flags, so the notes compare
+    # (t2h-20261214T2127-a64c).  The header goes to /run/bko-holt/luks-headers
+    # (RAM); storage.luks_headers is judge.py's to ignore.
+    local rflags=()
+    if python3 -I -c 'import json, sys
+d = json.load(open(sys.argv[1]))
+sys.exit(0 if (d.get("boot") or {}).get("deepin") and (d.get("storage") or {}).get("luks_headers") else 1)' "$R/dumps/src.json" 2>/dev/null; then
+        read -ra rflags <<<"$(sshk "$gkey" 'for d in $(blkid -t TYPE=crypto_LUKS -o device); do printf -- "--keep-luks-header %s " "$d"; done')"
+    fi
+    sshk "$gkey" "/root/bko-holt dump${rflags[*]:+ ${rflags[*]}}; rm -f /root/bko-holt" > "$R/dumps/dst.json" 2> "$R/logs/restored-dump.err" || bad "dump of the restored system"
     fi
     # An ostree source's baseline (its source phase): the rollback boots too,
     # after the dump, which is of the default boot as the source's was.
@@ -3963,6 +4532,8 @@ phase_verify() {
     [[ ! -f $R/logs/source-kdelinux-versions.txt ]] || kdelinux_verify
     # And a GNOME OS source's other versions, by bootctl set-oneshot.
     ! gnomeos_is || gnomeos_verify
+    # And a SteamOS source's other slot and its default again, by --reboot-other.
+    ! steamos_is || steamos_verify
     if [[ $VARIANT == bs2 ]]; then bs2_restored_down; else vm_down "$gkey"; fi
     # A GNOME OS source with GTPM: cell d, the restored disk on a new machine.
     gnomeos_cell_d
@@ -3973,6 +4544,7 @@ phase_verify() {
         auto) ((nb > 1)) && multi_esp && boot_each_disk ;;
     esac
     tinyhat_verify
+    easyos_verify
     local how=(); [[ $VARIANT == bigger ]] && how=(--grow "$DELTA")
     [[ $VARIANT == degraded ]] && how=(--degraded)
     # The fitting variants: judge.py works the new geometry out as load did,
@@ -3984,8 +4556,14 @@ phase_verify() {
 # t2-only: rolog
     [[ -z $ROLOG ]] || rolog_judge_src
 # t2-only-end
+    # SteamOS: what the restored /etc overlays' origins named before the first
+    # boot, which the restored system may have changed by its dump, and what
+    # the source's did on its disk, which it may have changed after its dump.
+    local preboot=()
+    ! steamos_is || [[ ! -s $R/logs/restored-steamos-origins.json ]] || preboot=(--steamos-preboot "$R/logs/restored-steamos-origins.json")
+    ! steamos_is || [[ ! -s $R/logs/source-steamos-origins.json ]] || preboot+=(--steamos-source "$R/logs/source-steamos-origins.json")
     # (--reformat first: --degraded has to come right before the dumps.)
-    if python3 "$HERE/judge.py" "${REFORMAT[@]}" "${how[@]}" "$jsrc" "$R/dumps/dst.json" > "$R/logs/judge.txt" 2>&1; then
+    if python3 "$HERE/judge.py" "${REFORMAT[@]}" "${preboot[@]}" "${how[@]}" "$jsrc" "$R/dumps/dst.json" > "$R/logs/judge.txt" 2>&1; then
         ok "the dumps agree ($(tail -1 "$R/logs/judge.txt"))"
     else
         bad "the dumps differ: $(grep -c '^DIFF' "$R/logs/judge.txt") fields (logs/judge.txt)"

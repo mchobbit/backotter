@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The os-release ids whose GRUB is Debian's (update-grub, and grub-install
 /// with Debian's --force-extra-removable).
-const DEBIAN_GRUB_IDS: [&str; 8] = [
+const DEBIAN_GRUB_IDS: [&str; 11] = [
     "debian",
     "ubuntu",
     "linuxmint",
@@ -25,7 +25,36 @@ const DEBIAN_GRUB_IDS: [&str; 8] = [
     "elementary",
     "anduinos",
     "kali",
+    // SparkyLinux 8: Debian 13's grub-efi-amd64 (and shim-signed with
+    // grub-efi-amd64-signed when its installer put them in).
+    "sparky",
+    "peppermint",
+    // TUXEDO OS 24.04 (docs/design/tuxedo.md): Ubuntu 24.04's GRUB 2.12.
+    "tuxedo",
 ];
+
+/// Of those, the ones whose GRUB is Ubuntu's, for a dump that has no
+/// version of its package (`grub_install_is_ubuntus`).
+const UBUNTU_GRUB_IDS: [&str; 7] = [
+    "ubuntu",
+    "linuxmint",
+    "zorin",
+    "neon",
+    "elementary",
+    "anduinos",
+    "tuxedo",
+];
+
+/// Of those, the ones that install their loader in EFI/ubuntu, not in a
+/// directory of their own name (elementary's distinst says so, Mint's
+/// grub-install is Ubuntu's: docs/design/elementary.md, sparky.md S4).
+const EFI_UBUNTU_IDS: [&str; 2] = ["linuxmint", "elementary"];
+
+/// Directories under EFI/ that an installer names after its system, beside
+/// those called by an os-release ID of `osrel::SUPPORTED`
+/// (`Builder::others_vendor_dir`).  Not MX's and antiX's: their own
+/// os-release says debian, so EFI/MX can be such a "debian"'s own.
+const VENDOR_EFI_DIRS: [&str; 3] = ["microsoft", "opensuse", "redhat"];
 
 /// A closer for a device just let go of (an LV, a LUKS mapping, an md
 /// array): udev probes a device when the last writer closes it, and while
@@ -44,6 +73,73 @@ fn settled(argv: &[&str]) -> Cmd {
             "i=0; until udevadm settle; {cmd}; do i=$((i + 1)); [ $i -lt 5 ] || exit 1; sleep 1; done"
         ),
     ])
+}
+
+/// spl's hostid (OpenZFS on Linux), which a pool takes when it is created
+/// or imported: `spa_add` keeps `zone_get_hostid()` in the pool, and every
+/// label it writes after carries it, its export's too.
+const SPL_HOSTID: &str = "/sys/module/spl/parameters/spl_hostid";
+
+/// The lock the loads in one kernel take turns at spl's hostid under
+/// (`under_hostid`): two at once would each keep the other's value.
+const SPL_HOSTID_LOCK: &str = "/run/bko-holt-spl-hostid.lock";
+
+/// A `sh -c` script that runs CMD (shell words: the `zpool create` or
+/// `zpool import`) with spl's hostid set to HOSTID, PRE (more settings)
+/// after that and POST (theirs put back) after CMD: the restored pool's
+/// labels then carry the source's hostid, not this system's (F6, the user's
+/// decision of 2026-12-16).  Where it can't be set, a warning, and the pool
+/// takes this system's, as before.  The script exits with CMD's status.
+///
+/// - The value before is put back however the shell ends: by CMD's end, or
+///   by SIGHUP, SIGINT or SIGTERM (load passes its own SIGTERM and SIGHUP to
+///   the shell alone, `exec::wait_passing_term`; a Ctrl-C reaches its whole
+///   process group).  A trapped signal is taken when CMD has ended; the
+///   shell then exits 128 + its number.  The put-back runs once (it clears
+///   the traps first and ignores the signals while it runs), and a failed
+///   write of it is a warning.
+/// - One load at a time, between saving the value and putting it back:
+///   `flock` on `SPL_HOSTID_LOCK` (the stick's util-linux has it; without
+///   it, or without a /run to hold the lock, none), CMD not holding it.
+/// - spl loaded first (`modprobe zfs`, as zpool would load it): before it is,
+///   there is no spl_hostid to read or set, and the first pool made would
+///   carry this system's hostid with a warning.
+pub(crate) fn under_hostid(hostid: u64, pre: &[String], cmd: &str, post: &[String]) -> String {
+    hostid_script(SPL_HOSTID, SPL_HOSTID_LOCK, hostid, pre, cmd, post)
+}
+
+/// `under_hostid` with the parameter file PARAM and the lock LOCK (a test's).
+fn hostid_script(
+    param: &str,
+    lock: &str,
+    hostid: u64,
+    pre: &[String],
+    cmd: &str,
+    post: &[String],
+) -> String {
+    let (p, l) = (shell_quote(param), shell_quote(lock));
+    let mut back = format!(
+        "[ -z \"$ho\" ] || {{ echo \"$ho\" > {p}; }} 2>/dev/null || echo \"warning: spl_hostid can not be put back to $ho, so a pool made or imported here before a reboot carries the source hostid 0x{hostid:08x}\" >&2"
+    );
+    for c in post {
+        back = format!("{back}; {c}");
+    }
+    let mut s = format!(
+        "ho=; pb() {{ trap \"\" HUP INT TERM; trap - EXIT; {back}; }}; trap pb EXIT; trap \"pb; exit 129\" HUP; trap \"pb; exit 130\" INT; trap \"pb; exit 143\" TERM; \
+         if command -v flock >/dev/null 2>&1 && (exec 9>>{l}) 2>/dev/null; then exec 9>>{l}; flock 9; fi; \
+         [ -e {p} ] || modprobe -q zfs 2>/dev/null; \
+         ho=$(cat {p} 2>/dev/null) && {{ echo {hostid} > {p}; }} 2>/dev/null || {{ ho=; echo \"warning: spl_hostid can not be set to the source hostid 0x{hostid:08x}, so the pool labels carry this system hostid until its first import\" >&2; }}; "
+    );
+    for c in pre {
+        s = format!("{s}{c}; ");
+    }
+    format!("{s}{cmd} 9>&-; s=$?; pb; exit $s")
+}
+
+/// What a pool made or imported under the source's HOSTID is, in a plan's
+/// words.
+pub(crate) fn hostid_words(hostid: u64) -> String {
+    format!("under the source's hostid 0x{hostid:08x} (its pool label's), so that the labels carry it, as the source's did, not this system's")
 }
 
 /// A wait for a zvol's /dev/zvol/NAME, which udev's 60-zvol.rules links
@@ -272,6 +368,17 @@ impl Cmd {
     }
 }
 
+/// CMDS with ENV (an sftp repository's variables, crate::sftp, and the
+/// thread cap's, archcap.rs) added to each step that runs the archiver
+/// (`Cmd::archiver`): the restore, its msdosfs wrapper and `restore
+/// --help` check, the shared snapshots' and the raw images' scripts.
+fn with_repo_env(mut cmds: Vec<Cmd>, env: &[(String, String)]) -> Vec<Cmd> {
+    for c in cmds.iter_mut().filter(|c| c.archiver) {
+        c.env.extend(env.iter().cloned());
+    }
+    cmds
+}
+
 pub(crate) fn safe_target_subpath(p: &str) -> bool {
     p.starts_with('/') && !p.contains('\0') && !p.split('/').any(|c| c == "..")
 }
@@ -279,7 +386,7 @@ pub(crate) fn safe_target_subpath(p: &str) -> bool {
 /// Whether crypttab's key field names a file the restore brings back: an
 /// absolute path in the restored tree, not systemd's path:device form, a
 /// raw key device or a USB stick under /dev, or /proc, /sys or /run.
-fn restorable_key_file(k: &str) -> bool {
+pub(crate) fn restorable_key_file(k: &str) -> bool {
     !k.contains(':')
         && safe_target_subpath(k)
         && !["/dev/", "/proc/", "/sys/", "/run/"]
@@ -318,6 +425,63 @@ pub(crate) enum HookKey {
     Add(String),
     /// None is, and the plan says why.
     Note(String),
+}
+
+/// LUKS2's persistent activation flags (the header's `config.flags`, as
+/// cryptsetup's `persistent_flags` table spells them) and the `cryptsetup
+/// open` option that asks for each.  `no-journal` (dm-integrity's) isn't
+/// here: load makes no integrity device, and refuses it.
+pub(crate) const LUKS2_PERSISTENT_FLAGS: &[(&str, &str)] = &[
+    ("allow-discards", "--allow-discards"),
+    ("same-cpu-crypt", "--perf-same_cpu_crypt"),
+    ("submit-from-crypt-cpus", "--perf-submit_from_crypt_cpus"),
+    ("no-read-workqueue", "--perf-no_read_workqueue"),
+    ("no-write-workqueue", "--perf-no_write_workqueue"),
+    ("high_priority", "--perf-high_priority"),
+];
+
+/// The `cryptsetup open` options that make a restored LUKS2 header carry
+/// the LUKS2 content C's persistent flags (`config_flags`): `--persistent`
+/// and one option per flag, in the dump's order; empty when it has none
+/// (or none is recorded).  Err names each flag bko-holt can't set (one it
+/// doesn't know, or not a string), so that nothing is silently dropped.
+pub(crate) fn luks2_persistent_options(c: &Value) -> Result<Vec<String>, String> {
+    let flags = match c.get("config_flags") {
+        None | Some(Value::Null) => return Ok(vec![]),
+        Some(Value::Arr(f)) => f,
+        Some(v) => return Err(format!("config_flags {} isn't a list", v.compact())),
+    };
+    let mut opts: Vec<String> = Vec::new();
+    let mut bad = Vec::new();
+    for f in flags {
+        match f
+            .as_str()
+            .and_then(|f| LUKS2_PERSISTENT_FLAGS.iter().find(|(n, _)| *n == f))
+        {
+            Some((_, o)) => {
+                if !opts.iter().any(|x| x == o) {
+                    opts.push((*o).to_string());
+                }
+            }
+            None => bad.push(f.compact()),
+        }
+    }
+    if !bad.is_empty() {
+        return Err(format!(
+            "persistent flag{} {} bko-holt can't set (it sets {})",
+            if bad.len() == 1 { "" } else { "s" },
+            bad.join(", "),
+            LUKS2_PERSISTENT_FLAGS
+                .iter()
+                .map(|(n, _)| *n)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !opts.is_empty() {
+        opts.insert(0, "--persistent".into());
+    }
+    Ok(opts)
 }
 
 /// The file name of a container's temporary key under `RUN_DIR/keys`, the
@@ -413,6 +577,9 @@ pub struct Built {
     /// again.  Not among `stages`, so neither the text plan nor
     /// `plan_sha256` has them.
     pub open: Vec<Cmd>,
+    /// The containers assemble clears before it writes their kept headers
+    /// back (load/keptwipe.rs).
+    pub kept: Vec<super::keptwipe::KeptWipe>,
 }
 
 impl Built {
@@ -458,6 +625,90 @@ impl Built {
 
 fn s(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::to_string)
+}
+
+/// Whether two entries of a dump's ESP file list (`esp_inventory`) are byte
+/// copies of each other, as its `same_as` says (the first copy found):
+/// either names the other, or both name a third; paths matched without
+/// case, as FAT does.
+fn esp_entries_same(a: &Value, b: &Value) -> bool {
+    let names = |x: &Value, y: &Value| {
+        s(x, "same_as")
+            .zip(s(y, "path"))
+            .is_some_and(|(x, y)| x.eq_ignore_ascii_case(&y))
+    };
+    names(a, b)
+        || names(b, a)
+        || s(a, "same_as")
+            .zip(s(b, "same_as"))
+            .is_some_and(|(x, y)| x.eq_ignore_ascii_case(&y))
+}
+
+/// The directory under EFI/ (not EFI/BOOT) a loader's path F names
+/// ("debian" of `\EFI\debian\shimx64.efi`), as the source spells it
+/// (BigLinux's EFI/BigLinux): FAT ignores case, but the plan says what
+/// the installer did.
+fn efi_dir_of(f: &str) -> Option<String> {
+    let parts: Vec<&str> = f.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
+    (parts.len() >= 3
+        && parts[0].eq_ignore_ascii_case("EFI")
+        && !parts[1].eq_ignore_ascii_case("BOOT"))
+    .then(|| parts[1].to_string())
+}
+
+/// Whether FILES, an ESP's file list in the dump, has a file under EFI/DIR
+/// whose path ends in END (lower case).
+fn dir_has(files: &[Value], dir: &str, end: &str) -> bool {
+    files.iter().filter_map(|f| s(f, "path")).any(|p| {
+        p.to_ascii_lowercase().ends_with(end)
+            && efi_dir_of(&p).is_some_and(|d| d.eq_ignore_ascii_case(dir))
+    })
+}
+
+/// What to do when this system, its directory EFI/OWN, doesn't start.
+fn own_first_fix(own: &str) -> String {
+    format!("choose EFI/{own}'s entry in the firmware's boot menu and put it first (efibootmgr --bootorder), or make one (efibootmgr --create --loader)")
+}
+
+/// Whose loader a boot entry starts (`Builder::loader_of`).
+enum Loader<'a> {
+    /// This system's.
+    Own,
+    /// The one in this directory under EFI/, another system's, on this ESP.
+    Other(String, &'a Value),
+    /// Nobody's that the dump shows.
+    Unknown,
+}
+
+/// Of FOUND (directories under EFI/, each with its shim or GRUB files, as
+/// `Builder::esp_loader_dirs` gives them), those whose files the fallback
+/// loader FALLBACK is a byte copy of one of (`esp_entries_same`).
+fn copied_by_fallback<'a, 'v>(
+    found: &'a [(String, Vec<&'v Value>)],
+    fallback: Option<&Value>,
+) -> Vec<&'a (String, Vec<&'v Value>)> {
+    found
+        .iter()
+        .filter(|(_, fs)| fallback.is_some_and(|fb| fs.iter().any(|f| esp_entries_same(f, fb))))
+        .collect()
+}
+
+/// `Builder::esp_loader_dirs`'s answer: the directories under EFI/ holding
+/// the shim or GRUB image, each with those files; the fallback loader; and
+/// the file list of the ESP they are on.
+type EspLoaders<'v> = (Vec<(String, Vec<&'v Value>)>, Option<&'v Value>, Vec<&'v Value>);
+
+/// Calamares's bootloader module's `efi_label`: the --bootloader-id it
+/// makes of a name, space, '/', '(' and ')' each made '_', '-', '_' and
+/// '_', char by char (docs/design/openmandriva.md).
+fn calamares_efi_label(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            ' ' | '(' | ')' => '_',
+            '/' => '-',
+            c => c,
+        })
+        .collect()
 }
 
 /// K's number in V as load reads a dump's numbers: `Value::get_u64_lenient`
@@ -594,6 +845,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         note_codes: vec![],
         closers: vec![],
         openers: vec![],
+        kept: vec![],
         pools: vec![],
         filesystems: vec![],
         datasets: vec![],
@@ -608,6 +860,10 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         under: BTreeMap::new(),
         accepted: BTreeSet::new(),
         unmade: BTreeSet::new(),
+        own_first: None,
+        unlisted_btrfs_ways: vec![],
+        unlisted_globs: vec![],
+        grub_efi_written: None,
     };
     b.be_mounts = b.find_be_mounts();
     b.be_restored = b.find_restored_bes();
@@ -634,6 +890,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     b.unread_problems();
     b.thin_problems();
     b.rawpart_problems();
+    b.dmcrypt_problems();
     // --reformat's findings (reformat.rs), carried in the edited layout
     // with their codes.
     for p in layout
@@ -671,7 +928,16 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     let partition = b.partition();
     let assemble = b.assemble();
     b.unrecognised_problems();
-    let format = b.format();
+    let mut format = b.format();
+    // EasyOS: no running-flag times from an earlier load (load/easyos.rs,
+    // `flags_cmd`); then the mark that this format stage made the working
+    // ext4, last.
+    if let Some(c) = b.easyos_flags_clear() {
+        format.push(c);
+    }
+    if let Some(c) = b.easyos_format_mark(&format) {
+        format.push(c);
+    }
     let mount = b.mount();
     let restore = b.restore();
     let boot = b.boot();
@@ -699,6 +965,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         mount_points: b.mount_points,
         keys: b.key_asks,
         open: b.openers,
+        kept: b.kept,
     }
 }
 
@@ -716,6 +983,8 @@ pub(crate) struct Builder<'a> {
     /// What the open stage runs, in the order assemble made it
     /// (load/open.rs).
     pub(crate) openers: Vec<Cmd>,
+    /// Built's `kept`.
+    pub(crate) kept: Vec<super::keptwipe::KeptWipe>,
     pub(crate) pools: Vec<String>,
     pub(crate) filesystems: Vec<(String, String, Option<String>)>,
     pub(crate) datasets: Vec<String>,
@@ -745,6 +1014,21 @@ pub(crate) struct Builder<'a> {
     /// Those devices (source names), which nothing mounts
     /// (load/unrecognised.rs).
     pub(crate) unmade: BTreeSet<String>,
+    /// The boot entry `efi_entries` makes first, and why: this system's,
+    /// where the source's first one starts another system's loader that
+    /// has nothing to start (`put_own_first`).
+    pub(crate) own_first: Option<(Value, String)>,
+    /// What becomes of each btrfs mount no fstab line made (unlisted.rs),
+    /// by path: `btrfs_plans` decides, the mount stage acts.
+    pub(crate) unlisted_btrfs_ways: Vec<(String, super::unlisted::BtrfsWay)>,
+    /// The restore's exclusions of a filesystem's second mount point
+    /// (unlisted.rs): its files are restored at its first.
+    pub(crate) unlisted_globs: Vec<String>,
+    /// Where the boot stage's grub-install writes this system's EFI loader:
+    /// (the ESP's directory in the tree, `--efi-directory`; its
+    /// `--bootloader-id`; whether shim goes there with GRUB).  For
+    /// `efi_entries`' entries of a lost disk's ESP (`lost_esp_entry`).
+    pub(crate) grub_efi_written: Option<(String, String, bool)>,
 }
 
 /// Marks the steps OUT[FROM..] that nothing marked yet as made on DISKS
@@ -1065,6 +1349,10 @@ pub fn sfdisk_script(d: &Disk, target: &str, same_size: bool) -> Result<String, 
 /// end, ZFS's two labels at each end, filesystem superblocks.
 pub const ZERO_HEAD: u64 = 4 << 20;
 pub const ZERO_TAIL: u64 = 1 << 20;
+/// As `ZERO_HEAD`, for what a kept LUKS2 header brings back (`kept_wipe`):
+/// past 4 MiB, the furthest from its start that a LUKS2 container's second
+/// header can be.
+const KEPT_HEAD: u64 = 8 << 20;
 
 /// `dracut_keep_read`!'s first part: `l` and `m`.
 macro_rules! dracut_keep_mods {
@@ -1119,6 +1407,105 @@ macro_rules! dracut_keep_done {
     };
 }
 
+/// `dracut_keep_tab`!'s sh functions.
+///
+/// `t` reads a crypttab and prints each line as `ID NAME DEV`: DEV its
+/// device (UUID= and the like as their /dev/disk link), ID that device's
+/// MAJ:MIN, or DEV again when it isn't a block device that is there.
+///
+/// `h` reads such lines and prints dracut's --add-device for each device
+/// there and those under it.  Only a device named in a way that stays the
+/// same: a kernel name (/dev/sda3, /dev/dm-1) may be another device's in the
+/// rescue system, and dracut would take it as this machine's.  Any other
+/// name of a device-mapper device stays: /dev/VG/LV.
+///
+/// `u MAJ:MIN` prints a block device and those under it (a partition's
+/// disk, an LV's PVs, an array's members), as dracut's
+/// `check_block_and_slaves_all` follows them: `..` only when it is a block
+/// device.  An NVMe disk's is its controller's character device, and
+/// /dev/block/MAJ:MIN of that number is another device or none.
+macro_rules! dracut_tab_fns {
+    () => {
+        "t() { while read -r x d _ || [ -n \"$x\" ]; do case $x in ''|\\#*) continue ;; esac; \
+case $d in UUID=*) d=/dev/disk/by-uuid/${d#*=} ;; PARTUUID=*) d=/dev/disk/by-partuuid/${d#*=} ;; ID=*) d=/dev/disk/by-id/${d#*=} ;; \
+LABEL=*) d=/dev/disk/by-label/${d#*=} ;; PARTLABEL=*) d=/dev/disk/by-partlabel/${d#*=} ;; '') continue ;; esac; \
+set -- $(stat -L -c '%f %t %T' \"$d\" 2>/dev/null); case ${1-} in 6???) set -- \"$(printf '%d:%d' \"0x$2\" \"0x$3\")\" ;; *) set -- \"$d\" ;; esac; \
+printf '%s %s %s\\n' \"$1\" \"$x\" \"$d\"; done; }; \
+u() { echo \"$1\"; for y in \"/sys/dev/block/$1/slaves/\"* \"/sys/dev/block/$1/..\"; do \
+[ ! -e \"$y/dev\" ] || [ ! \"$y/subsystem\" -ef /sys/class/block ] || u \"$(cat \"$y/dev\")\"; done; }; \
+h() { while read -r d v p; do case $d:$p in [0-9]*:/dev/disk/*|[0-9]*:/dev/mapper/*|[0-9]*:/dev/md*) u \"$d\" ;; \
+[0-9]*:/dev/dm-*) ;; [0-9]*) [ ! -e \"/sys/dev/block/$d/dm\" ] || u \"$d\" ;; esac; done | sort -u | sed 's/^/--add-device /'; }; "
+    };
+}
+
+/// Before dracut: `c`, the restored image's own crypttab (`lsinitrd LSF`);
+/// empty when its listing `l` names none.
+macro_rules! dracut_tab_read {
+    ($lsf:literal) => {
+        concat!(
+            "c=; case $l in *etc/crypttab*) c=$(lsinitrd ",
+            $lsf,
+            " 2>/dev/null) ;; esac; "
+        )
+    };
+}
+
+/// dracut with `dracut_keep_args`! and `$to`, its image arguments, run so
+/// that the remade image keeps the crypttab lines the restored one had
+/// (docs/design/centos.md, "The swap's crypttab line").  Host-only, dracut
+/// takes a line of /etc/crypttab only for a device it counts as the
+/// host's (or with `force` or `x-initrd.attach`), and a swap counts only
+/// when it is on, which the rescue system's never is.  So a LUKS swap of
+/// its own lost its line, and with it its key, and the boot asked for its
+/// passphrase.
+///
+/// dracut runs as it always did.  `g` then prints the lines the restored
+/// image had and the remade one lacks (`$lsf` reads both), by their device,
+/// of those still in /etc/crypttab.  Only when there are any whose device
+/// `h` gives --add-device for does it run again, with that: dracut then
+/// writes the line itself, and the rd.luks.uuid= the source's image had
+/// where it writes a host-only command line.  Any other system's image is
+/// the first run's.  The second run failing (a dracut without the option),
+/// the first is run once more, and its status is the step's.  `w` is what
+/// is lost after the last run, for `dracut_tab_warn`!.
+///
+/// A device goes as MAJ:MIN, a form `_get_fs_type` takes (dracut 049 to
+/// 109) and 99base doesn't: by its /dev name, a host-only command line
+/// would also make the boot wait for the device with no time limit, which
+/// the source's, where it was a swap, didn't.  `x` is digits, colons and
+/// the option alone, so it goes unquoted.  Each device once: dracut's
+/// `push_user_devs` stops at the first it already has.
+macro_rules! dracut_keep_tab {
+    ($opts:literal, $to:literal, $lsf:literal) => {
+        concat!(
+            "g() { j=\" $(lsinitrd ", $lsf, " 2>/dev/null | t | tr '\\n' ' ') \"; ",
+            "e=\" $(t 2>/dev/null </etc/crypttab | tr '\\n' ' ') \"; ",
+            "printf '%s\\n' \"$c\" | t | while read -r d v p; do case $j in *\" $d \"*) continue ;; esac; ",
+            "case $e in *\" $d \"*) printf '%s %s %s\\n' \"$d\" \"$v\" \"$p\" ;; esac; done; }; w=; ",
+            "dracut --force ", $opts, dracut_keep_args!(), $to,
+            " && { [ -z \"$c\" ] || w=$(g); x=$(printf '%s\\n' \"$w\" | h); ",
+            "[ -z \"$x\" ] || { { dracut --force ", $opts, dracut_keep_args!(), " $x", $to,
+            " || dracut --force ", $opts, dracut_keep_args!(), $to, "; } && { w=$(g); :; }; }; }; "
+        )
+    };
+}
+
+/// After dracut's last run and `dracut_keep_done`!: a warning naming the
+/// crypttab lines that image (`$what`) still lacks, and one for those whose
+/// device isn't there.  The step's status stays dracut's.  Its command needs
+/// `Cmd::warns`, or only load.log has them.
+macro_rules! dracut_tab_warn {
+    ($what:literal) => {
+        concat!(
+            "[ \"$s\" -ne 0 ] || [ -z \"$w\" ] || printf '%s\\n' \"$w\" | { r=; y=; while read -r d v p; do ",
+            "if stat -L -c '%f %t %T' \"$p\" >/dev/null 2>&1; then r=\"$r${r:+, }$v ($p)\"; else y=\"$y${y:+, }$v ($p)\"; fi; done; ",
+            "q='warning: the remade initramfs %s lacks crypttab lines the restored one had: %s; %s\\n'; ",
+            "[ -z \"$r\" ] || printf \"$q\" \"", $what, "\" \"$r\" 'the boot may ask for their passphrases' >&2; ",
+            "[ -z \"$y\" ] || printf \"$q\" \"", $what, "\" \"$y\" 'device not found' >&2; }; "
+        )
+    };
+}
+
 /// The boot stage's dracut, in the restored system's chroot: each installed
 /// kernel's initramfs remade (not --regenerate-all: it takes every
 /// directory in /lib/modules, and a removed kernel can leave one behind
@@ -1163,6 +1550,64 @@ pub(crate) const DRACUT_EACH_KERNEL: &str = concat!(
     "[ \"$s\" -eq 0 ] || exit \"$s\"; n=$((n + 1)); done; [ \"$n\" -gt 0 ]"
 );
 
+/// `DRACUT_EACH_KERNEL` for a source with a crypttab: each remade image also
+/// keeps the crypttab lines the restored one had (`dracut_keep_tab`!).
+pub(crate) const DRACUT_EACH_KERNEL_TAB: &str = concat!(
+    dracut_tab_fns!(),
+    "n=0; for k in /lib/modules/*; do [ -d \"$k/kernel\" ] || continue; ",
+    dracut_keep_read!(
+        "-k \"${k##*/}\"",
+        "-k \"${k##*/}\" -f etc/cmdline.d/95resume.conf"
+    ),
+    dracut_tab_read!("-k \"${k##*/}\" -f etc/crypttab"),
+    dracut_keep_tab!(
+        "--kver \"${k##*/}\" ",
+        "",
+        "-k \"${k##*/}\" -f etc/crypttab"
+    ),
+    dracut_keep_done!(),
+    dracut_tab_warn!("of kernel ${k##*/}"),
+    "[ \"$s\" -eq 0 ] || exit \"$s\"; n=$((n + 1)); done; [ \"$n\" -gt 0 ]"
+);
+
+/// `DRACUT_ONE_IMAGE`'s script, with PRE before what it reads and POST
+/// after dracut (`s` its status), before its exit.  With `tab`, for a source
+/// with a crypttab: the crypttab lines kept too (`dracut_keep_tab`!), so PRE
+/// is before its first dracut and POST after its last.
+macro_rules! dracut_one_image {
+    ($pre:literal, $post:literal) => {
+        dracut_one_image!(
+            @ "",
+            $pre,
+            "",
+            concat!("dracut --force ", dracut_keep_args!(), " \"$i\" \"$k\"; "),
+            $post
+        )
+    };
+    (tab, $pre:literal, $post:literal) => {
+        dracut_one_image!(
+            @ dracut_tab_fns!(),
+            $pre,
+            dracut_tab_read!("-f etc/crypttab \"$i\""),
+            dracut_keep_tab!("", " \"$i\" \"$k\"", "-f etc/crypttab \"$i\""),
+            concat!($post, dracut_tab_warn!("$i"))
+        )
+    };
+    (@ $fns:expr, $pre:literal, $read:expr, $run:expr, $post:expr) => {
+        concat!(
+            $fns,
+            "k=$1; i=$2; ",
+            $pre,
+            dracut_keep_read!("\"$i\"", "-f etc/cmdline.d/95resume.conf \"$i\""),
+            $read,
+            $run,
+            dracut_keep_done!(),
+            $post,
+            "exit \"$s\""
+        )
+    };
+}
+
 /// `DRACUT_EACH_KERNEL`'s dracut for one kernel and one image, both named:
 /// `sh -c DRACUT_ONE_IMAGE sh KVER IMAGE`.  Gentoo's (`gentoo_initramfs)`:
 /// its 01-gentoo.conf is host-only too, so the image IMAGE was (read by
@@ -1170,15 +1615,31 @@ pub(crate) const DRACUT_EACH_KERNEL: &str = concat!(
 /// modules still in the tree, its resume module and its 95resume.conf, as
 /// `DRACUT_EACH_KERNEL`'s restored images do.  With no image lsinitrd can
 /// read, it is plain `dracut --force IMAGE KVER`.
-pub(crate) const DRACUT_ONE_IMAGE: &str = concat!(
-    "k=$1; i=$2; ",
-    dracut_keep_read!("\"$i\"", "-f etc/cmdline.d/95resume.conf \"$i\""),
-    "dracut --force ",
-    dracut_keep_args!(),
-    " \"$i\" \"$k\"; ",
-    dracut_keep_done!(),
-    "exit \"$s\""
+pub(crate) const DRACUT_ONE_IMAGE: &str = dracut_one_image!("", "");
+
+/// `DRACUT_ONE_IMAGE`, with IMAGE's mode and owner as they were before
+/// dracut put back after it (docs/design/gentoo-finish.md, GF1 and D2):
+/// dracut writes its image under its umask 077, so it comes out 0600 where
+/// the restored one (installkernel's) was 0644.  Only a regular file IMAGE
+/// (not a link) is read; with none, dracut's mode stays.  A failed chown or
+/// chmod is the script's failure.  Gentoo's alone (`gentoo_initramfs`):
+/// the other users of `DRACUT_ONE_IMAGE` keep it as it is.
+pub(crate) const DRACUT_ONE_IMAGE_KEEP_MODE: &str = dracut_one_image!(
+    "o=; if [ -f \"$i\" ] && [ ! -h \"$i\" ]; then o=$(stat -c '%a %u:%g' \"$i\") || exit; fi; ",
+    "[ \"$s\" -ne 0 ] || [ -z \"$o\" ] || { chown \"${o#* }\" \"$i\" && chmod \"${o%% *}\" \"$i\"; } || s=$?; "
 );
+
+/// `DRACUT_ONE_IMAGE_KEEP_MODE` for a source with a crypttab: the mode and
+/// owner IMAGE had before the first dracut, put back after the last (user,
+/// 2026-12-14).
+pub(crate) const DRACUT_ONE_IMAGE_KEEP_MODE_TAB: &str = dracut_one_image!(
+    tab,
+    "o=; if [ -f \"$i\" ] && [ ! -h \"$i\" ]; then o=$(stat -c '%a %u:%g' \"$i\") || exit; fi; ",
+    "[ \"$s\" -ne 0 ] || [ -z \"$o\" ] || { chown \"${o#* }\" \"$i\" && chmod \"${o%% *}\" \"$i\"; } || s=$?; "
+);
+
+/// `DRACUT_ONE_IMAGE` for a source with a crypttab (`dracut_keep_tab`!).
+pub(crate) const DRACUT_ONE_IMAGE_TAB: &str = dracut_one_image!(tab, "", "");
 
 /// `EndeavourOS`'s and Garuda's dracut-rebuild (host-only images, then
 /// non-host-only fallbacks), with dracut's resume module kept as
@@ -1327,6 +1788,15 @@ i=1; while :; do sync; put '\\000\\000' || exit; trap 'back; exit 1' HUP INT TER
 get || { put 44; exit 1; }; [ \"$m\" = 3434 ] || { put 44 || r=1; break; }; [ \"$r\" -ne 0 ] && [ \"$i\" -lt 3 ] || break; i=$((i + 1)); \
 echo \"$d: GRUB exited $r with that superblock back on the disk (NILFS2 wrote it while GRUB ran): its magic cleared again, run $i of 3\"; done; exit \"$r\"";
 
+/// Ubuntu's UEFI grub-install with the fallback path (EFI/BOOT) kept as it
+/// is: `chroot T sh -c GRUB_KEEP_FALLBACK sh COMMAND...` runs COMMAND
+/// (grub-install and its arguments) with --no-extra-removable after them
+/// when its own --help lists that option, else as given.  In the chroot, and
+/// COMMAND in the argv, so that the step is grub-install's as a bare `chroot
+/// T grub-install ...` is (`jsonout::program_of`, exec.rs's
+/// `writes_efi_vars`).
+pub(crate) const GRUB_KEEP_FALLBACK: &str = "case \"$(\"$1\" --help 2>&1)\" in *--no-extra-removable*) set -- \"$@\" --no-extra-removable ;; esac; exec \"$@\"";
+
 /// Mageia's /boot/grub2/install.sh in the target T made to name DISK, where
 /// BIOS GRUB was just installed (docs/design/mageia.md, decision 11), by
 /// a name the restored machine gives it too; `PCLinuxOS`'s likewise
@@ -1391,6 +1861,94 @@ pub(crate) fn zero_disk(dev: &str) -> Vec<Cmd> {
         Cmd::new(&["dd", "if=/dev/zero", &format!("of={dev}"), "bs=1M", &format!("count={}", ZERO_HEAD >> 20), "conv=fsync"]).why(format!("{dev}: its first {} MiB zeroed, and its last {} MiB (a GPT's backup, md 0.90/1.0 superblocks, ZFS's end labels)", ZERO_HEAD >> 20, ZERO_TAIL >> 20)),
         Cmd::new(&["sh", "-c", &format!("n=$(blockdev --getsz {q}) && dd if=/dev/zero of={q} bs=512 seek=$((n - {tail})) count={tail} conv=fsync")]),
     ]
+}
+
+/// LEN zero bytes at byte OFFSET of DEV (both whole 512-byte sectors), in
+/// the largest blocks they are whole numbers of.
+fn zero_at(dev: &str, offset: u64, len: u64) -> Cmd {
+    let bs = [1 << 20, 4096]
+        .into_iter()
+        .find(|bs| offset % bs == 0 && len % bs == 0)
+        .unwrap_or(512);
+    zero(dev, bs, offset / bs, len / bs)
+}
+
+/// The data segment of a LUKS2 container on DEV that starts at byte OFFSET
+/// and has SIZE bytes (None: `dynamic`, to DEV's end, read when it runs):
+/// its first 8 MiB and its last 1 MiB, or all of it when it's smaller.
+fn zero_segment(dev: &str, offset: u64, size: Option<u64>) -> Cmd {
+    let end = size.map_or_else(
+        || "e=$n".to_string(),
+        |s| format!("e={}", offset.saturating_add(s) / 512),
+    );
+    let (o, head, tail) = (offset / 512, KEPT_HEAD / 512, ZERO_TAIL / 512);
+    Cmd::new(&[
+        "sh",
+        "-c",
+        &format!(
+            "d={}; o={o}; n=$(blockdev --getsz \"$d\") || exit; {end}; \
+[ \"$o\" -lt \"$e\" ] && [ \"$e\" -le \"$n\" ] || {{ echo \"$d has $n sectors: the data segment ($o to $e) isn't in it\" >&2; exit 1; }}; \
+h=$((o + {head})); [ \"$h\" -le \"$e\" ] || h=$e; t=$((e - {tail})); [ \"$t\" -ge \"$h\" ] || t=$h; \
+z() {{ [ \"$1\" -ge \"$2\" ] || dd if=/dev/zero of=\"$d\" bs=512 seek=\"$1\" count=$(($2 - $1)) conv=notrunc,fsync; }}; z \"$o\" \"$h\" && z \"$t\" \"$e\"",
+            shell_quote(dev)
+        ),
+    ])
+}
+
+/// Where the LVs of VG start and end on its physical volume PV, in bytes
+/// of PV: (LV, offset, length), the first 8 MiB and the last 1 MiB of each
+/// (of each of its stripes).  Any number the dump lacks, or that overflows,
+/// leaves that LV out.
+fn lv_ends(vg: &Value, pv: &Value) -> Vec<(String, u64, u64)> {
+    let mut out = Vec::new();
+    let (Some(pv_name), Some(start), Some(ext)) = (
+        s(pv, "name"),
+        num(pv, "pe_start_bytes"),
+        num(vg, "extent_size_bytes"),
+    ) else {
+        return out;
+    };
+    for lv in vg
+        .get("logical_volumes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let name = s(lv, "name").unwrap_or_default();
+        let segs = lv.get("segments").and_then(Value::as_array);
+        let segs = segs.map_or(&[][..], |a| a);
+        for (i, seg) in segs.iter().enumerate() {
+            let (first, last) = (i == 0, i + 1 == segs.len());
+            let stripes = seg.get("stripes").and_then(Value::as_array);
+            let stripes = stripes.map_or(&[][..], |a| a);
+            let n = (stripes.len() / 2) as u64;
+            let Some(len) = num(seg, "extent_count")
+                .and_then(|c| c.checked_div(n))
+                .and_then(|c| c.checked_mul(ext))
+                .filter(|&l| l > 0)
+            else {
+                continue;
+            };
+            for st in stripes.chunks_exact(2) {
+                let at = st[1]
+                    .as_u64()
+                    .and_then(|e| e.checked_mul(ext))
+                    .and_then(|b| b.checked_add(start))
+                    .filter(|b| b.checked_add(len).is_some());
+                let Some(at) = at.filter(|_| st[0].as_str() == Some(pv_name.as_str())) else {
+                    continue;
+                };
+                let head = if first { len.min(KEPT_HEAD) } else { 0 };
+                let tail = if last { (len - head).min(ZERO_TAIL) } else { 0 };
+                for (o, l) in [(at, head), (at + len - tail, tail)] {
+                    if l > 0 {
+                        out.push((name.clone(), o, l));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Each partition the table will have: its first 4 MiB (all of it when
@@ -2151,9 +2709,18 @@ pub(crate) fn lvm_size(bytes: u64) -> String {
     }
 }
 
+/// The tags of a group or an LV in the dump (`tags`, there only where it
+/// has some), as the metadata text has them: None where it has none.
+fn tags_of(v: &Value) -> Option<Value> {
+    v.get("tags")
+        .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()))
+        .cloned()
+}
+
 /// The volume group as `vgcfgrestore` reads it, from the dump's view of it:
 /// without its thin pools and thin LVs (`thin_of`'s `dropped`), which
-/// lvcreate makes after it.  Err when the group's, a PV's or an LV's name
+/// lvcreate makes after it.  The group's and its LVs' tags are in it, so
+/// vgcfgrestore puts them back.  Err when the group's, a PV's or an LV's name
 /// isn't one LVM would make (`sys::safe_lvm_name`): the group's names a
 /// file under `RUN_DIR/lvm`, and all of them are LVM's argv (ext-audit 001).
 pub fn vg_metadata(vg: &Value) -> Result<String, String> {
@@ -2251,6 +2818,7 @@ pub fn vg_metadata(vg: &Value) -> Result<String, String> {
             .set("id", lv.get("id").cloned().unwrap_or(Value::Null))
             .set("status", Value::Arr(status))
             .set("flags", Value::Arr(flags))
+            .set_some("tags", tags_of(lv))
             .set(
                 "creation_host",
                 lv.get("creation_host").cloned().unwrap_or(Value::Null),
@@ -2277,6 +2845,7 @@ pub fn vg_metadata(vg: &Value) -> Result<String, String> {
             "flags",
             vg.get("flags").cloned().unwrap_or(Value::Arr(vec![])),
         )
+        .set_some("tags", tags_of(vg))
         .set("extent_size", ext)
         .set("max_lv", num(vg, "max_lv").unwrap_or(0))
         .set("max_pv", num(vg, "max_pv").unwrap_or(0))
@@ -2583,10 +3152,10 @@ impl Builder<'_> {
             let name = s(dm, "name").unwrap_or_default();
             // Made at every boot by crypttab with a random key: nothing to
             // make here (format passes over what's on it).
-            if let Some((open_as, key, opt)) = self.layout.random_key_crypt(&name) {
+            if let Some((open_as, key, opt, by)) = self.layout.random_key_crypt(&name) {
                 let under = self.layout.slaves(&name).join(", ");
                 self.notes.push(format!(
-                    "{name} ({open_as}): plain dm-crypt that crypttab makes at every boot with a random key from {key} ({opt}): nothing is made on {under} but the partition (its ends zeroed, as every new partition's); the restored system's crypttab makes it at its first boot"
+                    "{name} ({open_as}): plain dm-crypt that {by} makes at every boot with a random key from {key} ({opt}): nothing is made on {under} but the partition (its ends zeroed, as every new partition's); the restored system's {by} makes it at its first boot"
                 ));
                 continue;
             }
@@ -2754,6 +3323,20 @@ impl Builder<'_> {
                 missing.join(", ")
             ));
         }
+        // Before any command of the stage: all the containers it clears.
+        if !self.kept.is_empty() {
+            let mut c = super::keptwipe::guard(
+                &self.kept,
+                "/sys",
+                &super::keptwipe::emptied_marker(),
+            );
+            for d in self.kept.iter().flat_map(|k| &k.disks) {
+                if !c.on.contains(d) {
+                    c.on.push(d.clone());
+                }
+            }
+            out.insert(0, c);
+        }
         out
     }
 
@@ -2863,10 +3446,27 @@ impl Builder<'_> {
         // The dump kept this header (crate::luksheader): written back, not
         // made anew.
         if let Some(h) = crate::luksheader::kept(&self.layout.v, &under).cloned() {
-            self.luks_keep_header(&under, &dev, &open_as, &c, &h, out);
+            self.luks_keep_header(&name, &under, &dev, &open_as, &c, &h, out);
             return;
         }
         let version = s(&c, "version").unwrap_or("2".into());
+        // LUKS2's persistent flags (the header's config.flags: Anaconda's
+        // allow-discards), written once by `open --persistent` below, as
+        // the installer's `refresh/open --persistent` did (alma1: one more
+        // header write, so the source's sequence_id too).  A flag
+        // bko-holt can't set is refused, before anything is written.
+        // LUKS1 has none.
+        let persistent = if version == "1" {
+            vec![]
+        } else {
+            match luks2_persistent_options(&c) {
+                Ok(o) => o,
+                Err(e) => {
+                    self.problems.push(format!("LUKS2 on {dev}: its header's {e}"));
+                    return;
+                }
+            }
+        };
         let mut a = vec![
             "cryptsetup".to_string(),
             "luksFormat".into(),
@@ -2931,11 +3531,15 @@ impl Builder<'_> {
         } else {
             let seg = c.at(&["segments", "0"]).cloned().unwrap_or(Value::Null);
             // The PBKDF the new passphrase's keyslot takes: the first source
-            // keyslot no token names.  A token's (systemd-cryptenroll's
-            // TPM2, FIDO2 or recovery key: Aeon's two) has its minimal PBKDF
+            // keyslot no token names (deepin: below).  A token's
+            // (systemd-cryptenroll's TPM2, FIDO2 or recovery key: Aeon's
+            // two) has its minimal PBKDF
             // (PBKDF2, 1000 iterations), meant for a high-entropy key, which
             // on a typed passphrase would cost an attacker nothing; with no
-            // other, cryptsetup's own (benchmarked) instead.
+            // other, cryptsetup's own (benchmarked) instead.  deepin's
+            // usec-full-crypt token marks its typed passphrase's slot, so
+            // that slot's is copied, before any other's (the user's
+            // decision, 2026-12-14).
             let ks = luks_passphrase_keyslot(&c);
             if ks.is_null()
                 && c.get("keyslots")
@@ -3214,12 +3818,44 @@ impl Builder<'_> {
         if let Some(k) = &key {
             o.push(format!("--key-file={k}"));
         }
+        // The source's persistent flags, into the new header (one write)
+        // and onto this mapping too (allow-discards: the restore's own
+        // writes may discard through it).
+        let why = (!persistent.is_empty()).then(|| {
+            format!(
+                "LUKS2 on {dev}: opened as {open_as}, and its header given the source's persistent flags ({}), as the source's header had them",
+                c.get("config_flags")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        });
+        let flagged = !persistent.is_empty();
+        o.extend(persistent);
         o.push(dev.clone());
         o.push(open_as.clone());
         out.push(Cmd {
             argv: o,
+            why,
             ..Cmd::default()
         });
+        // cryptsetup's open exits 0 when it can't write the flags ("Device
+        // activated but cannot make flags persistent.") and writes only
+        // those the kernel reports active: the header is read back, its
+        // config.flags held to exactly the source's (readback.rs,
+        // `luks2_flags`).  Only after a flagged open: a flagless or LUKS1
+        // source's steps are as they were.
+        if flagged {
+            let want = super::readback::luks2_flags_want(
+                c.get("config_flags").unwrap_or(&Value::Null),
+            );
+            out.push(Cmd::read_back(&dev, &want).why(format!(
+                "LUKS2 on {dev}: cryptsetup open exits 0 even when it can't make the flags persistent"
+            )));
+        }
         self.closers
             .push(settled(&["cryptsetup", "close", &open_as]));
         self.open_luks(&under, &dev, &open_as, key.as_deref());
@@ -3287,9 +3923,12 @@ impl Builder<'_> {
     /// with --key-file (by the container's name, its LUKS label or the
     /// device): the source's volume key, keyslots and tokens, so whatever
     /// opened it there (a TPM-sealed key, a recovery key) opens it here.  No
-    /// luksFormat, no luksAddKey, no token change.
+    /// luksFormat, no luksAddKey, no token change.  NAME is the opened
+    /// container's source device.
+    #[allow(clippy::too_many_arguments)]
     fn luks_keep_header(
         &mut self,
+        name: &str,
         under: &str,
         dev: &str,
         open_as: &str,
@@ -3329,6 +3968,7 @@ impl Builder<'_> {
                 _ => {}
             }
         }
+        let wipe = self.kept_wipe(name, under, dev, c);
         let key = self
             .opts
             .key_file(open_as)
@@ -3367,6 +4007,8 @@ impl Builder<'_> {
             let name = label.clone().unwrap_or_else(|| open_as.to_string());
             let how = if super::gnomeos::of(&self.layout.v).is_some() {
                 "GNOME OS: its recovery key as text, the dashed groups exactly with no newline, as `printf %s KEY > FILE` writes them"
+            } else if super::deepin::of(&self.layout.v).is_some() {
+                super::deepin::KEY_HOW
             } else {
                 "Ubuntu Core: its recovery key, made into FILE by `bko-holt recovery-key-file FILE`"
             };
@@ -3376,6 +4018,14 @@ impl Builder<'_> {
             self.coded(Problem::new(ProblemCode::KeptHeaderKeyNeeded, text).with("name", &name));
             return;
         };
+        if !wipe.is_empty() {
+            self.kept.push(super::keptwipe::KeptWipe {
+                under: under.to_string(),
+                dev: dev.to_string(),
+                disks: self.disks_under(under),
+            });
+        }
+        out.extend(wipe);
         out.push(Cmd::new(&["cryptsetup", "luksHeaderRestore", "--batch-mode", dev, "--header-backup-file", &file]).why(format!(
             "LUKS2 on {dev}: the source's header{}, kept byte for byte (its volume key, keyslots and tokens); no luksFormat, no luksAddKey",
             label.map(|l| format!(" ({l})")).unwrap_or_default()
@@ -3390,6 +4040,103 @@ impl Builder<'_> {
         self.closers
             .push(settled(&["cryptsetup", "close", open_as]));
         self.open_luks(under, dev, open_as, Some(&key));
+    }
+
+    /// What a kept header would bring back with it, zeroed on DEV before
+    /// the header is written there.  The header has the source's volume key,
+    /// so on the source's own disk (or one restored to before) the old
+    /// ciphertext, which the partition stage left beyond the partition's
+    /// ends, decrypts to the old contents: pvcreate refuses a physical volume
+    /// that is in a group ("without -ff", deepin's first real cycle), LVM,
+    /// md or udev may take the old layers up as soon as the container is
+    /// open, and an LV load leaves empty (NTFS, a closed LUKS container)
+    /// would have its old filesystem.  A container luksFormat makes has a
+    /// new volume key, and none of this.  So, on the raw device, where
+    /// nothing sees the old signatures even for a moment: both ends of each
+    /// data segment, and of each LV of the group on the container, which
+    /// vgcfgrestore puts back at the same extents.
+    ///
+    /// Only the assemble stage has this, and it would clear a finished
+    /// restore just as well: `--through` runs assemble again once close has
+    /// taken the containers' nodes away, the partition stage skipped by its
+    /// record (or by the table alone, without --erase).  So such a run is
+    /// refused before it writes anything, unless this session's partition
+    /// stage has just emptied the disk, and the stage's first command looks
+    /// at every container once more (load/keptwipe.rs).  wipefs goes first,
+    /// for its `O_EXCL` open: a container still open stops there, with
+    /// nothing of it written.  And the header goes on last, so no offset here
+    /// can harm it.
+    fn kept_wipe(&mut self, name: &str, under: &str, dev: &str, c: &Value) -> Vec<Cmd> {
+        let segs = c.get("segments").and_then(Value::as_array);
+        let segs: Vec<(Option<u64>, Option<u64>, bool)> = segs
+            .into_iter()
+            .flatten()
+            .map(|g| {
+                (
+                    num(g, "offset").filter(|o| o % 512 == 0),
+                    num(g, "size"),
+                    g.get("integrity").is_some_and(|i| !i.is_null()),
+                )
+            })
+            .collect();
+        if segs.is_empty() || segs.iter().any(|(o, _, _)| o.is_none()) {
+            self.problems.push(format!("{under}: the dump doesn't say where its kept LUKS2 header's data segment starts, so what the source's volume key would bring back there can't be cleared"));
+            return vec![];
+        }
+        if segs.iter().any(|(_, _, integrity)| *integrity) {
+            self.problems.push(format!("{under}: its kept LUKS2 header has dm-integrity under the data segment, whose superblock and tags aren't in the header: load can't make them again"));
+            return vec![];
+        }
+        let mut out = vec![Cmd::new(&["wipefs", "--all", dev]).why(format!(
+            "{dev}: what the source's volume key would bring back of its old contents, cleared before its header is there (wipefs first: it refuses a container still open)"
+        ))];
+        for (offset, size, _) in &segs {
+            out.push(zero_segment(dev, offset.unwrap_or(0), *size).why(format!(
+                "{under}: its data segment's first {} MiB and last {} MiB",
+                KEPT_HEAD >> 20,
+                ZERO_TAIL >> 20
+            )));
+        }
+        // With one segment, a byte of the container is that byte of the
+        // segment; with more (a reencryption under way) the LVs aren't
+        // worked out.
+        let [(Some(offset), size, _)] = segs[..] else {
+            return out;
+        };
+        let have = self.layout.device(under).and_then(|v| num(v, "size_bytes"));
+        let end = size.map_or(have, |s| offset.checked_add(s));
+        let mut lvs: Vec<(String, u64, u64)> = Vec::new();
+        for vg in self.layout.arr(&["storage", "lvm", "volume_groups"]) {
+            let pvs = vg.get("physical_volumes").and_then(Value::as_array);
+            for pv in pvs.into_iter().flatten() {
+                if s(pv, "device").as_deref() == Some(name) {
+                    let vn = s(vg, "name").unwrap_or_default();
+                    lvs.extend(
+                        lv_ends(vg, pv)
+                            .into_iter()
+                            .map(|(l, o, n)| (format!("{vn}/{l}"), o, n)),
+                    );
+                }
+            }
+        }
+        let mut last = String::new();
+        for (lv, o, len) in lvs {
+            let Some(at) = offset.checked_add(o).filter(|a| {
+                a % 512 == 0
+                    && len % 512 == 0
+                    && a.checked_add(len)
+                        .is_some_and(|e| end.is_some_and(|end| e <= end))
+            }) else {
+                continue;
+            };
+            let mut z = zero_at(dev, at, len);
+            if lv != last {
+                z = z.why(format!("{lv}: where it starts and ends in the container"));
+                last = lv;
+            }
+            out.push(z);
+        }
+        out
     }
 
     fn vg(&mut self, vg: &Value, out: &mut Vec<Cmd>) {
@@ -3662,6 +4409,22 @@ impl Builder<'_> {
         self.closers.extend(later);
     }
 
+    /// The hostid in the source's labels of pool NAME (the dump's
+    /// `storage.zfs.pools_from_labels`), where load runs on Linux (spl's
+    /// hostid, `under_hostid`): what the restored pool is made and imported
+    /// under (F6).  None without one, or with one of more than 32 bits.
+    pub(crate) fn source_hostid(&self, name: &str) -> Option<u64> {
+        if !self.fam.is_none_or(crate::other::Family::on_linux) {
+            return None;
+        }
+        self.layout
+            .arr(&["storage", "zfs", "pools_from_labels"])
+            .iter()
+            .find(|l| s(l, "name").as_deref() == Some(name))
+            .and_then(|l| num(l, "hostid"))
+            .filter(|&h| h > 0 && h <= u64::from(u32::MAX))
+    }
+
     fn pool(&mut self, p: &Value, out: &mut Vec<Cmd>) {
         let name = s(p, "name").unwrap_or_default();
         let mut words = vec![];
@@ -3792,33 +4555,58 @@ impl Builder<'_> {
             Some(v) => format!("ZFS pool {name}, at the source's version {v} (no feature flags)"),
             None => format!("ZFS pool {name}, with the source's feature flags only"),
         };
-        match min_ashift {
-            Some(n) => {
-                let create = a
-                    .iter()
-                    .map(|w| shell_quote(w))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let p = "/sys/module/zfs/parameters/zfs_vdev_min_auto_ashift";
-                let script = if self.fam == Some(crate::other::Family::FreeBsd) {
-                    format!(
-                        "old=$(sysctl -n vfs.zfs.min_auto_ashift); sysctl vfs.zfs.min_auto_ashift={n} >/dev/null; {create}; s=$?; sysctl vfs.zfs.min_auto_ashift=$old >/dev/null; exit $s"
-                    )
-                } else {
-                    format!(
-                        "old=$(cat {p}); echo {n} > {p}; {create}; s=$?; echo $old > {p}; exit $s"
-                    )
-                };
-                out.push(
-                    Cmd::new(&["sh", "-c", &script])
-                        .why(format!("{why}; its vdevs' ashift {n}, as the source's")),
-                );
+        // What the create runs under, set before it and put back after:
+        // the vdevs' minimum ashift, and the source's hostid (F6).
+        let hostid = self.source_hostid(&name);
+        let (mut pre, mut post, mut said) = (Vec::new(), Vec::new(), Vec::new());
+        if let Some(n) = min_ashift {
+            let p = "/sys/module/zfs/parameters/zfs_vdev_min_auto_ashift";
+            match self.fam {
+                Some(crate::other::Family::FreeBsd) => {
+                    pre.push(format!("old=$(sysctl -n vfs.zfs.min_auto_ashift); sysctl vfs.zfs.min_auto_ashift={n} >/dev/null"));
+                    post.push("sysctl vfs.zfs.min_auto_ashift=$old >/dev/null".to_string());
+                    said.push(format!("its vdevs' ashift {n}, as the source's"));
+                }
+                f if f.is_none_or(crate::other::Family::on_linux) => {
+                    pre.push(format!("old=$(cat {p}); echo {n} > {p}"));
+                    post.push(format!("echo $old > {p}"));
+                    said.push(format!("its vdevs' ashift {n}, as the source's"));
+                }
+                // illumos' ZFS (and NetBSD's) has no least ashift to set: a
+                // vdev takes its disk's.  9, the least there is, needs
+                // nothing; more is the pool's `ashift` property, which
+                // would no longer be 0, as the source's: a note.
+                Some(_) if n > 9 => self.notes.push(format!(
+                    "ZFS pool {name}: the source's vdevs have ashift {n}, its pool property 0 (automatic); this system's ZFS has no least ashift to set, so each vdev takes its disk's ({n} where its sectors are {} bytes or more, less on a disk with smaller ones)",
+                    1u64 << n.min(16)
+                )),
+                _ => {}
             }
-            None => out.push(Cmd {
+        }
+        if let Some(h) = hostid {
+            said.push(hostid_words(h));
+        }
+        if pre.is_empty() && hostid.is_none() {
+            out.push(Cmd {
                 argv: a,
                 why: Some(why),
                 ..Cmd::default()
-            }),
+            });
+        } else {
+            let create = a
+                .iter()
+                .map(|w| shell_quote(w))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let script = match hostid {
+                Some(h) => under_hostid(h, &pre, &create, &post),
+                None => format!("{}; {create}; s=$?; {}; exit $s", pre.join("; "), post.join("; ")),
+            };
+            let mut c = Cmd::new(&["sh", "-c", &script]).why(format!("{why}; {}", said.join("; ")));
+            if hostid.is_some() {
+                c = c.warns();
+            }
+            out.push(c);
         }
         let guid = self
             .layout
@@ -4520,13 +5308,17 @@ pub fn grub_env_block(dev: &str, vars: &Value) -> Result<Cmd, String> {
 /// mkfs.fat with the source's geometry.  It rounds the FAT up to whole
 /// clusters and the sectors down to whole tracks by itself, so a FAT the
 /// source's mkfs (dosfstools 3.0.28's, PCLinuxOS's) didn't align, its size no
-/// multiple of a cluster, takes `-a`: the same FAT, sectors and clusters.
-/// A FAT whose sector count isn't whole 63-sector tracks takes `-g`
-/// (`fat_geometry`), or it comes out short.
+/// multiple of a cluster, takes `-a` (`fat_unaligned`): the same FAT,
+/// sectors and clusters, and no rounding to whole tracks.
+/// Its `-g` is the source's geometry where the dump has it, on every
+/// target (`fat_geometry`): the source's sector count and boot sector.  In
+/// an older dump, a FAT whose sector count isn't whole 63-sector tracks
+/// takes one, or it comes out short; one that is takes it on an NVMe
+/// target, or it fills its partition (F5).
 pub fn mkfs_fat(dev: &str, c: &Value) -> Vec<String> {
     let mut a = vec!["mkfs.fat".to_string()];
-    let spc = num(c, "sectors_per_cluster").unwrap_or(0);
-    if spc > 1 && num(c, "fat_sectors").is_some_and(|n| n % spc != 0) {
+    let unaligned = fat_unaligned(c);
+    if unaligned {
         a.push("-a".into());
     }
     if let Some(b) = num(c, "fat_bits") {
@@ -4550,7 +5342,7 @@ pub fn mkfs_fat(dev: &str, c: &Value) -> Vec<String> {
             a.extend([f.into(), n.to_string()]);
         }
     }
-    if let Some((heads, spt)) = fat_geometry(c) {
+    if let Some((heads, spt)) = fat_geometry(c, dev, unaligned) {
         a.extend(["-g".into(), format!("{heads}/{spt}")]);
     }
     if let Some(m) = num(c, "media") {
@@ -4560,30 +5352,80 @@ pub fn mkfs_fat(dev: &str, c: &Value) -> Vec<String> {
     a
 }
 
-/// The `-g HEADS/SECTORS` mkfs.fat is told for the FAT C, if any.
-/// mkfs.fat (dosfstools 4.x) rounds the filesystem's sector count down to
-/// whole tracks of the disk's geometry (its man page, `-g`), which the
-/// target reports: QEMU's disks and the BIOS translation have 63 sectors to
-/// a track.  A source FAT of whole 63-sector tracks keeps its size there
-/// and is told nothing, as before, its geometry the target's.  Any other is
-/// told a geometry whose sectors per track divide its count, the one its
-/// source most likely had: mkfs.fat's own for a disk without one, where
+/// Whether mkfs.fat is given `-a` for the FAT C: the source's FAT (its
+/// size in sectors) is no multiple of a cluster, so its mkfs didn't align
+/// its structures.  `mkfs_fat` and `fat_geometry` both go by it.
+fn fat_unaligned(c: &Value) -> bool {
+    let spc = num(c, "sectors_per_cluster").unwrap_or(0);
+    spc > 1 && num(c, "fat_sectors").is_some_and(|n| n % spc != 0)
+}
+
+/// The `-g HEADS/SECTORS` mkfs.fat is told for the FAT C on DEV, if any;
+/// UNALIGNED is whether it is also told `-a` (`fat_unaligned`).
+/// mkfs.fat (dosfstools 4.2) writes the geometry into the boot sector, and
+/// unless told `-a` rounds the filesystem's sector count down to whole
+/// tracks of it (its `setup_tables`, under `align_structures` only), which
+/// the target reports where it isn't told one.
+///
+/// The source's own, from its boot sector (`heads` and `sectors_per_track`,
+/// dumps since the review of F5, 2026-12-16), on every target: the FAT
+/// then has the source's sector count and the source's BPB, whatever the
+/// target reports (an NVMe namespace's 64/32, an eMMC's or a virtio disk's
+/// own).  With `-a` it always is, as nothing is rounded (PCLinuxOS's ESP,
+/// 16/63 and 585728 sectors, no whole tracks: 2026-12-17).  Without, as
+/// long as its count is whole tracks of it, as an aligned mkfs.fat makes
+/// it; one that isn't (made by another tool) keeps its count: the source's
+/// heads, with the sectors per track the rest picks.
+///
+/// Without them (an older dump), as before: QEMU's disks and the BIOS
+/// translation have 63 sectors to a track.  A source FAT of whole 63-sector
+/// tracks keeps its size there
+/// and is told nothing, as before, its geometry the target's; on an NVMe
+/// target (`reports_64_32`), which reports 32 sectors to a track, it is
+/// told 63 (F5, the user's decision of 2026-12-16): left to the device's
+/// 64/32, mkfs.fat made it whole 32-sector tracks, which in a partition of
+/// whole MiB is the whole partition, more than the source's.  Its heads are
+/// mkfs.fat's own for a FAT of that size where those have 63-sector tracks,
+/// else 255 (LBA-Assist's): the dump doesn't hold the source's.  Any other
+/// FAT is told a geometry whose sectors per track divide its count, the one
+/// its source most likely had: mkfs.fat's own for a disk without one, where
 /// that divides it (`mkfs_fat_default_geometry`: an image file's, as Tiny
 /// Hat's 16 MiB ESP of 32768 sectors has, 2/32, which a 63-sector disk made
 /// 32760); else Linux's 64/32 for a disk that reports none (NVMe's, a
 /// virtio disk's without one), where 32 divides it; else the largest
 /// sectors per track up to 63 that do.
-fn fat_geometry(c: &Value) -> Option<(u64, u64)> {
-    let total = num(c, "total_sectors").filter(|&t| t > 0 && t % 63 != 0)?;
+fn fat_geometry(c: &Value, dev: &str, unaligned: bool) -> Option<(u64, u64)> {
+    let total = num(c, "total_sectors").filter(|&t| t > 0)?;
+    // mkfs.fat takes 1 to 65535 of each, as the boot sector holds them.
+    let word = |k: &str| num(c, k).filter(|n| (1..=65535).contains(n));
+    let source = (word("heads"), word("sectors_per_track"));
+    if let (Some(h), Some(spt)) = source {
+        if unaligned || total % spt == 0 {
+            return Some((h, spt));
+        }
+    }
     let bps = num(c, "bytes_per_sector").filter(|&b| b > 0).unwrap_or(512);
     let (heads, spt) = mkfs_fat_default_geometry(total.saturating_mul(bps));
-    Some(if total % spt == 0 {
+    let (heads, spt) = if total % 63 == 0 {
+        let heads = if spt == 63 { heads } else { 255 };
+        if source.0.is_none() && !reports_64_32(dev) {
+            return None;
+        }
+        (heads, 63)
+    } else if total % spt == 0 {
         (heads, spt)
     } else if total % 32 == 0 {
         (64, 32)
     } else {
         (heads, (1..=63).rev().find(|s| total % s == 0).unwrap_or(1))
-    })
+    };
+    Some((source.0.unwrap_or(heads), spt))
+}
+
+/// Whether DEV is on a disk Linux gives 64 heads and 32 sectors to a track
+/// whatever its size: an NVMe namespace (the nvme driver's `getgeo`).
+fn reports_64_32(dev: &str) -> bool {
+    dev.strip_prefix("/dev/nvme").is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 /// The heads and sectors per track mkfs.fat 4.2 gives a disk of BYTES that
@@ -5884,6 +6726,12 @@ impl Builder<'_> {
                     mounts.push(Mount { target, subvol });
                 }
             }
+            // The source's mounts of it that no fstab line made (a mount by
+            // hand, a .mount unit: load/unlisted.rs), which the backup holds
+            // its files at and the mount stage mounts too.
+            let sub_paths: Vec<String> = subs.iter().map(|x| x.path.clone()).collect();
+            let ways = self.unlisted_btrfs(&devs, &sub_paths, &mut mounts);
+            self.unlisted_btrfs_ways.extend(ways);
             // KDE Linux: its tree is the top level at / (load/kdelinux.rs),
             // whatever fstab says.  A line the user added (the same btrfs's
             // subvol=/ at /mnt/top) would plan the shared snapshots from
@@ -5966,6 +6814,31 @@ impl Builder<'_> {
                     .map(move |c| format!("{t}{}/{}", x.backup, c.rest));
                 me.into_iter().chain(kids)
             })
+            .collect()
+    }
+
+    /// Every mount the mount stage makes, as a path of the restored system
+    /// (`/` for the root).
+    fn tree_mount_points(&self) -> Vec<String> {
+        self.mount_points
+            .iter()
+            .filter_map(|d| d.strip_prefix(self.opts.target.as_str()))
+            .map(|r| if r.is_empty() { "/".to_string() } else { r.to_string() })
+            .collect()
+    }
+
+    /// The directories, as paths in the target, that the atimes' listing has
+    /// to name because `find` won't come to them (`looped_mount_points`);
+    /// those in a read-only shared snapshot are left out with it
+    /// (`ro_shared`: no atime can be put back there).
+    fn atime_dirs(&self) -> Vec<String> {
+        let (t, ro) = (&self.opts.target, self.ro_shared());
+        let mount_points = self.tree_mount_points();
+        self.btrfs
+            .values()
+            .flat_map(|p| p.looped_mount_points(&mount_points))
+            .map(|p| format!("{t}{p}"))
+            .filter(|p| !ro.iter().any(|r| super::shared::under_dir(p, r)))
             .collect()
     }
 
@@ -6217,7 +7090,7 @@ impl Builder<'_> {
     /// DEV DIR`, at `at` in the restored system; an fstab `auto` one too
     /// when the source had a vfat/msdos filesystem mounted there) with
     /// `fat_time_option`'s option added, and the plan saying why.
-    fn fat_time(&self, at: &str, c: &mut Cmd) {
+    pub(crate) fn fat_time(&self, at: &str, c: &mut Cmd) {
         if self.fam.is_some()
             || c.argv.len() != 7
             || c.argv[0] != "mount"
@@ -6292,6 +7165,40 @@ impl Builder<'_> {
     /// FILE resolves (a stale or alternate line beside the one the source
     /// mounted: that one is mounted), or when E names its subvolume by
     /// `subvolid=` only (no id the dump's mounts show).
+    /// FreeBSD: where the source had fstab's line E (FILE) mounted, when
+    /// that is another path: a mount point below a link, which mount(8)
+    /// resolved and `mount -p` shows resolved.  bsdinstall's boot-pool
+    /// layout has fstab's /boot/efi, /boot being a link to bootpool/boot,
+    /// so the ESP is mounted at /bootpool/boot/efi; mounted at /boot/efi
+    /// here, the mount stage's directory would stand where the restore
+    /// makes the link (and fail there), and the ESP's files would go
+    /// nowhere the restored system has them.  Only the one mount of E's
+    /// spec, of its type, a safe path that ends in FILE's last component.
+    fn fstab_real_mount_point(&self, e: &Value, file: &str) -> Option<String> {
+        if self.fam != Some(crate::other::Family::FreeBsd) {
+            return None;
+        }
+        let (spec, ty) = (s(e, "spec")?, s(e, "type")?);
+        let mut at = self
+            .layout
+            .arr(&["storage", "mounts"])
+            .iter()
+            .filter(|m| m.get("alias_of").is_none())
+            .filter(|m| {
+                s(m, "source").as_deref() == Some(spec.as_str())
+                    && s(m, "fstype").as_deref() == Some(ty.as_str())
+            })
+            .filter_map(|m| s(m, "target"));
+        let t = at.next()?;
+        let last = |p: &str| p.trim_end_matches('/').rsplit('/').next().map(str::to_string);
+        (at.next().is_none()
+            && t != file
+            && safe_target_subpath(&t)
+            && t != "/"
+            && last(&t) == last(file))
+        .then_some(t)
+    }
+
     fn mounted_device_at(
         &self,
         fstab: &[Value],
@@ -6343,6 +7250,8 @@ impl Builder<'_> {
             Some(("GNOME OS", "the root's btrfs top level and the ESP"))
         } else if super::steamos::of(&self.layout.v).is_some() {
             Some(("SteamOS", "its eight partitions"))
+        } else if super::zimaos::of(&self.layout.v).is_some() {
+            Some(("ZimaOS", "p7 and p8 where ZimaOS mounts them"))
         } else {
             None
         };
@@ -6373,6 +7282,7 @@ impl Builder<'_> {
         let fstab = if super::snapcore::of(&self.layout.v).is_some()
             || super::tinyhat::of(&self.layout.v).is_some()
             || super::puppy::of(&self.layout.v).is_some()
+            || super::easyos::of(&self.layout.v).is_some()
             || own_fstab.is_some()
         {
             &[][..]
@@ -6391,6 +7301,9 @@ impl Builder<'_> {
                 ));
                 continue;
             }
+            // FreeBSD: mounted where the source had it, below a link's
+            // target (fstab_real_mount_point).
+            let file = self.fstab_real_mount_point(e, &file).unwrap_or(file);
             // A spec the dump couldn't resolve (a dump before OG4 H-2's fix
             // took PARTLABEL=data,\040"x" as `data, "x`), for a mount point
             // the source had a device mounted on when it was dumped: that
@@ -6417,7 +7330,14 @@ impl Builder<'_> {
                             s(b, "path").as_deref() == Some(file.as_str())
                                 && s(b, "source") == s(e, "spec")
                         });
-                if !legacy_source {
+                let stand_in = (file.trim_end_matches('/') == "/boot/efi")
+                    .then(|| self.tree_esp_for_boot_efi())
+                    .flatten();
+                if let Some((dev, _, _)) = stand_in {
+                    self.notes.push(format!(
+                        "fstab's {file} ({ty}) was on a disk missing from the backup: the ESP copy {dev} has its UUID now, and the boot stage mounts it there, with its own files (the missing disk's aren't in the backup)"
+                    ));
+                } else if !legacy_source {
                     self.notes.push(format!(
                         "fstab's {file} ({ty}) isn't on the layout's disks; not mounted"
                     ));
@@ -6682,6 +7602,19 @@ impl Builder<'_> {
             let extra = self.puppy_mounts(pp);
             ms.extend(extra);
         }
+        // ZimaOS (load/zimaos.rs): p7 (live) and p8 at the backup's tree;
+        // no fstab of its own here, and no `/` (a slot's squashfs, raw).
+        if let Some(z) = super::zimaos::of(&self.layout.v).cloned() {
+            let extra = self.zimaos_mounts(&z);
+            ms.extend(extra);
+        }
+        // EasyOS (load/easyos.rs): the working partition and the FAT at the
+        // backup's tree; no fstab of its own and no `/`.
+        let easyos = super::easyos::of(&self.layout.v).cloned();
+        if let Some(e) = &easyos {
+            let extra = self.easyos_mounts(e);
+            ms.extend(extra);
+        }
         // Solus: the ESP at /boot, which fstab leaves out
         // (docs/design/solus.md): the restore puts its files back on it.
         if self.solus_cbm() && !ms.iter().any(|(p, _)| p == "/boot") {
@@ -6692,13 +7625,22 @@ impl Builder<'_> {
         // docs/design/stick-stacks.md D9): those a stick backup has under
         // /run/bko-esp, and gpt-auto's at /efi or /boot, which no fstab
         // line mounts.  Not where the system's own module has the tree.
-        if own_fstab.is_none() && snapcore.is_none() && tinyhat.is_none() && puppy.is_none() {
+        if own_fstab.is_none()
+            && snapcore.is_none()
+            && tinyhat.is_none()
+            && puppy.is_none()
+            && easyos.is_none()
+        {
             let extra = self.tree_esp_mounts();
             ms.extend(extra);
             let have: Vec<String> = ms.iter().map(|(p, _)| p.clone()).collect();
             let extra = self.gpt_auto_esp_mounts(&have);
             ms.extend(extra);
         }
+        // What the source had mounted where no fstab line mounts anything,
+        // on a filesystem load makes again (load/unlisted.rs): mounted
+        // there, so that its files go back on it.
+        self.unlisted_mounts(&mut ms);
         ms.sort_by(|a, b| {
             let depth = |p: &str| if p == "/" { 0 } else { p.matches('/').count() };
             depth(&a.0).cmp(&depth(&b.0)).then(a.0.cmp(&b.0))
@@ -6707,6 +7649,8 @@ impl Builder<'_> {
             && snapcore.is_none()
             && tinyhat.is_none()
             && puppy.is_none()
+            && super::zimaos::of(&self.layout.v).is_none()
+            && easyos.is_none()
         {
             self.problems
                 .push("nothing in fstab or the ZFS datasets mounts /".into());
@@ -6728,6 +7672,10 @@ impl Builder<'_> {
             if tinyhat.is_some() && p == crate::tinyhat::BOOT_AT {
                 out.push(super::tinyhat::no_reserve(&dir));
             }
+            // EasyOS: mke2fs's lost+found, where the source had none.
+            if let Some(c) = easyos.as_ref().and_then(|e| self.easyos_lost_found(e, &p)) {
+                out.push(c);
+            }
         }
         out
     }
@@ -6748,6 +7696,24 @@ impl Builder<'_> {
                     .iter()
                     .map(|g| Cmd::note(format!("Puppy: leave out {} too (its save folder's work/ restored empty: overlayfs's scratch)", g.trim_start_matches('!')))),
             );
+            v.extend(self.zimaos_restore_globs().iter().map(|g| {
+                Cmd::note(format!(
+                    "ZimaOS: leave out {} too (p7's work_etc restored empty: overlayfs's scratch)",
+                    g.trim_start_matches('!')
+                ))
+            }));
+            v.extend(
+                self.easyos_restore_globs()
+                    .iter()
+                    .map(|g| Cmd::note(format!("EasyOS: leave out {} too (its .session/tempwork restored empty: overlayfs's work directory)", g.trim_start_matches('!')))),
+            );
+            // A filesystem mounted at two paths (load/unlisted.rs): its
+            // files restored at the one that holds them.
+            v.extend(
+                self.unlisted_globs
+                    .iter()
+                    .map(|g| Cmd::note(format!("leave out {} too (a filesystem mounted at two paths, its files restored at the other: the plan's notes say which)", g.trim_start_matches('!')))),
+            );
             return v;
         };
         // rustic-bko's empty profile (archprofile.rs), in every archiver
@@ -6756,7 +7722,15 @@ impl Builder<'_> {
         let profile = super::archprofile::args(&self.opts.archiver);
         let mut a = vec![self.opts.archiver.clone()];
         a.extend(profile.iter().cloned());
-        a.extend(["--repository".into(), repo.clone()]);
+        // An sftp repository is rustic-bko's opendal:sftp, its address and
+        // key in variables every archiver step of the stage runs with
+        // (crate::sftp, `with_repo_env`).
+        let (repo_arg, mut repo_env) =
+            crate::sftp::archiver_repo(&self.opts.archiver, repo, self.opts.ssh_key.as_deref());
+        // The archiver's thread cap (archcap.rs, --archiver-threads): its
+        // variables in every archiver step too; nothing without one.
+        repo_env.extend(super::archcap::env(self.opts.archiver_threads));
+        a.extend(["--repository".into(), repo_arg]);
         if let Some(p) = &self.opts.password_file {
             a.extend(["--password-file".into(), p.clone()]);
         }
@@ -6786,25 +7760,25 @@ impl Builder<'_> {
             .values()
             .flat_map(super::shared::Plan::globs)
             .collect();
-        // The mount-point directories the aliases show bare, let through
-        // again (stick-stacks.md E4: the source's times on openSUSE's
-        // /home, /var, ... under / rather than the mount stage's mkdir's),
-        // right after the aliases' exclusions, so that what --pools,
-        // --reformat and the rest leave out after them stays out.
-        let target = self.opts.target.as_str();
-        let mount_points: Vec<String> = self
-            .mount_points
-            .iter()
-            .filter_map(|d| d.strip_prefix(target))
-            .map(|r| if r.is_empty() { "/".to_string() } else { r.to_string() })
-            .collect();
+        // The mount-point directories the aliases show, and what they hold
+        // under the mounts, let through again (stick-stacks.md E4: the
+        // source's times on openSUSE's /home, /var, ... under / rather than
+        // the mount stage's mkdir's; MicroOS's slot's own /var and
+        // /usr/local, which only the alias shows), right after the
+        // aliases' exclusions, so that what --pools, --reformat and the
+        // rest leave out after them stays out.
+        let mount_points = self.tree_mount_points();
         let alias_mps: Vec<String> = self
             .btrfs
             .values()
             .flat_map(|p| p.alias_mount_point_globs(&mount_points))
             .collect();
         let alias_mps_any = !alias_mps.is_empty();
-        globs.extend(alias_mps);
+        // What the aliases' and shared snapshots' exclusions leave out below
+        // those directories stays out, and a directory below that comes
+        // through again: each glob after those of the paths above it.
+        let ordered = super::shared::let_through_in_order(&globs, alias_mps);
+        globs.extend(ordered);
         let pool_globs = self.left_out_pool_globs();
         let reformat_globs: Vec<String> = self
             .layout
@@ -6814,8 +7788,12 @@ impl Builder<'_> {
             .map(str::to_string)
             .collect();
         let raw_globs = self.raw_globs();
-        // Puppy (load/puppy.rs): the save folder's work/ restored empty.
-        let puppy_globs = self.puppy_restore_globs();
+        // Puppy (load/puppy.rs): the save folder's work/ restored empty;
+        // EasyOS (load/easyos.rs): its .session/tempwork likewise.
+        let easyos_globs = self.easyos_restore_globs();
+        let easyos_scratch = !easyos_globs.is_empty();
+        let mut puppy_globs = self.puppy_restore_globs();
+        puppy_globs.extend(easyos_globs);
         // The backup tool's own files in the snapshot, never put in the
         // tree, whatever the layout given says: the copies of the LUKS2
         // headers a dump kept (luksfetch.rs: key material, fetched by
@@ -6825,12 +7803,15 @@ impl Builder<'_> {
         // system.json, in every snapshot since open question 15
         // (snaplayout.rs); the opener's document a stick backup of stacked
         // disks keeps beside it (stick-stacks.md E3: a record of the backup,
-        // left out even when /.bko-holt is restored); and /.bko-holt when no
-        // raw volume is under it
+        // left out even when /.bko-holt is restored); and /.bko-holt with
+        // all that is under it when no raw volume is under it
         // (raw_globs leaves the raw partitions' directory out too):
         // the backup tool's staging, not the system's (a glob leaves out
         // the one path it names, `/**` only what is under it; rustic-bko
-        // 0.12.0+backotter.4 checked, oq12 review and record-snaplayout.py).
+        // 0.12.0+backotter.4 checked, oq12 review and record-snaplayout.py),
+        // so both, as for the headers' directory: a file a later backup run
+        // puts there that no glob names comes back otherwise (approved
+        // 2026-12-10, stick-backup.md B6).
         // A snapshot without them matches nothing.  When nothing else is
         // left out, they go on the command line (`--glob`), with no glob
         // file to write; else in the glob file with the rest.
@@ -6841,15 +7822,25 @@ impl Builder<'_> {
             format!("!{}", crate::luksfetch::SOURCE_OPEN_PATH),
         ];
         if !self.has_raw_volumes() {
+            bko_globs.push(format!("!{}/**", crate::luksfetch::BKO_DIR));
             bko_globs.push(format!("!{}", crate::luksfetch::BKO_DIR));
         }
         let be_globs = self.be_globs();
         let bes = !be_globs.is_empty();
-        let only_bko = globs.is_empty()
+        // A filesystem's second mount point (load/unlisted.rs).
+        let twice_globs = self.unlisted_globs.clone();
+        let only_twice = !twice_globs.is_empty()
+            && globs.is_empty()
             && pool_globs.is_empty()
             && reformat_globs.is_empty()
             && raw_globs.is_empty()
             && puppy_globs.is_empty();
+        let only_bko = globs.is_empty()
+            && pool_globs.is_empty()
+            && reformat_globs.is_empty()
+            && raw_globs.is_empty()
+            && puppy_globs.is_empty()
+            && twice_globs.is_empty();
         let only_puppy = globs.is_empty()
             && pool_globs.is_empty()
             && reformat_globs.is_empty()
@@ -6862,10 +7853,16 @@ impl Builder<'_> {
             && !raw_globs.is_empty();
         let only_pools = globs.is_empty() && !pool_globs.is_empty() && reformat_globs.is_empty();
         let only_reformat = globs.is_empty() && pool_globs.is_empty();
+        let twice_any = !twice_globs.is_empty();
         globs.extend(pool_globs);
         globs.extend(reformat_globs);
+        globs.extend(twice_globs);
         globs.extend(raw_globs);
         globs.extend(puppy_globs);
+        // ZimaOS (load/zimaos.rs), live: p7's work_etc restored empty.
+        let zimaos_globs = self.zimaos_restore_globs();
+        let zimaos_any = !zimaos_globs.is_empty();
+        globs.extend(zimaos_globs);
         globs.extend(bko_globs);
         globs.splice(0..0, be_globs);
         // A glob without `!` lets only what some glob lets through: `**`
@@ -6950,7 +7947,12 @@ impl Builder<'_> {
             let why = if only_bko {
                 format!("left out of the restore: {bko_why}")
             } else {
-                let base = if only_puppy {
+                let twice_why = "what a filesystem mounted at two paths has at the one that doesn't hold its files (restored at the other)";
+                let base = if only_twice {
+                    "left out of the restore: what a filesystem mounted at two paths has at the one that doesn't hold its files (restored at the other; this one stays an empty directory)"
+                } else if only_puppy && easyos_scratch {
+                    "left out of the restore: what EasyOS's .session/tempwork has (overlayfs's work directory, which it wants empty at mount; the directory itself restored)"
+                } else if only_puppy {
                     "left out of the restore: what Puppy's save folder has in work/ (overlayfs's scratch, which it wants empty at mount; the directory itself restored)"
                 } else if only_raw {
                     match (
@@ -6972,11 +7974,22 @@ impl Builder<'_> {
                 } else if only_reformat {
                     "left out of the restore (--reformat): btrfs subvolumes mounted elsewhere, seen again (aliases), and btrfs snapshots, which the new type can't hold as snapshots"
                 } else if alias_mps_any {
-                    "left out of the restore: btrfs subvolumes mounted elsewhere, seen again (aliases), but for the mount-point directories they show bare (whose own metadata the backup holds only there), and the contents of the shared snapshots, made after it"
+                    "left out of the restore: btrfs subvolumes mounted elsewhere, seen again (aliases), but for the mount-point directories they show, with what those hold under the mounts (which the backup holds only there), and the contents of the shared snapshots, made after it"
                 } else {
                     "left out of the restore: btrfs subvolumes mounted elsewhere, seen again (aliases), and the contents of the shared snapshots, made after it"
                 };
-                format!("{base}; and {bko_why}")
+                if twice_any && !only_twice {
+                    format!("{base}; and {twice_why}; and {bko_why}")
+                } else {
+                    format!("{base}; and {bko_why}")
+                }
+            };
+            let why = if zimaos_any {
+                format!(
+                    "{why}; and on ZimaOS what p7's work_etc has (overlayfs's scratch, which it wants empty at mount; the directory itself restored)"
+                )
+            } else {
+                why
             };
             pre.push(
                 Cmd::write_file(&file, globs.iter().map(|g| format!("{g}\n")).collect()).why(why),
@@ -7009,7 +8022,7 @@ impl Builder<'_> {
                 ..Cmd::default()
             }));
             out.extend(self.root_meta_cmds());
-            return out;
+            return with_repo_env(out, &repo_env);
         }
         let mut out = pre;
         out.push(Cmd {
@@ -7029,11 +8042,14 @@ impl Builder<'_> {
         // (load/rootmeta.rs), before the atimes are listed: the boot
         // stage's reads of / move its atime back too.
         out.extend(self.root_meta_cmds());
-        out.push(
-            Cmd::new(&["sh", "-c", &self.atimes(&self.opts.target, "before")])
-                .why("the atimes the restore set, for boot to put back after its reads"),
-        );
-        out
+        // EasyOS: this restore put the running flags back as the snapshot
+        // has them, so no times a reset saved before it count
+        // (load/easyos.rs, `flags_refs`).
+        if let Some(c) = self.easyos_flags_clear() {
+            out.push(c);
+        }
+        out.push(self.atimes_cmd(&self.opts.target, "before"));
+        with_repo_env(out, &repo_env)
     }
 
     /// The restore on a system whose msdosfs (FreeBSD's FAT: the ESP at
@@ -7049,7 +8065,10 @@ impl Builder<'_> {
             .arr(&["storage", "fstab"])
             .iter()
             .filter(|e| s(e, "type").as_deref() == Some("msdosfs") && s(e, "resolves_to").is_some())
-            .filter_map(|e| s(e, "file"))
+            .filter_map(|e| {
+                let f = s(e, "file")?;
+                Some(self.fstab_real_mount_point(e, &f).unwrap_or(f))
+            })
             .filter(|f| f.starts_with('/') && f != "/")
             .map(|f| f.trim_matches('/').to_string())
             .collect();
@@ -7372,29 +8391,87 @@ fn snapshot_path(snapshot: &str, path: &str) -> (String, String) {
     }
 }
 
-/// Every path's atime under the target (not the bind-mounted /dev, /proc,
-/// /sys, /run): "before" lists them to `RUN_DIR/atimes.before` (the restore
-/// stage, right after the archiver: nothing has read the tree yet);
-/// "if-missing" does so unless it's done (boot, after a restore made some
-/// other way); "restore" lists them again and puts back each that changed
-/// with `bko-holt atimes-back` (atimesback.rs: one utimensat a path, a
-/// symlink's own atime, what is gone skipped, an immutable or append-only
-/// one's flags off for the moment), which reads `comm`'s records of the
-/// paths whose atime moved.
-pub(crate) fn atimes_cmd(t: &str, what: &str, prune: &[String]) -> String {
-    atimes_cmd_in(t, what, prune, None)
-}
-
-/// `atimes_cmd`; with `RUN_KEEP` (a directory of T/run), that directory is
+/// Every path's atime under the target, T/dev and T/run listed apart (see
+/// below), T/proc and T/sys left out: "before" lists them, compressed, to
+/// `RUN_DIR/atimes.before.gz` (the restore stage, right after the archiver:
+/// nothing has read the tree yet); "if-missing" does so unless it's done
+/// (boot, after a restore made some other way); "restore" lists them again
+/// and puts back each that changed with `bko-holt atimes-back`
+/// (atimesback.rs: one utimensat a path, a symlink's own atime, what is gone
+/// skipped, an immutable or append-only one's flags off for the moment),
+/// which reads `comm`'s records of the paths whose atime moved.  What PRUNE
+/// names is left out, with all below it.
+///
+/// The restored T/dev and T/run (the source's own, under the devtmpfs and
+/// tmpfs a running system mounts there: Debian's dev/fd and dev/std*
+/// symlinks, run/shm; F4, docs/design/stick-stacks.md) are listed apart,
+/// each to its own `RUN_DIR/atimes.before.NAME.gz` (`atimes_apart`), and
+/// only where the directory is on T's own file system (`find`'s `%D`, the
+/// st_dev): never the boot stage's binds of the rescue system's /dev and
+/// /run over them, nor a mount below them (`-xdev`, and no record of a
+/// mount point itself: load's tree ESPs at run/bko-esp, `TrueNAS`'s boot
+/// environments at run/bko-be).  "restore" puts one back only when its
+/// list was made and its directory is T's again (a list made by an older
+/// bko-holt, or while it wasn't, is no list, and the directory is then left
+/// unread, as before); a list made whose directory isn't T's own now
+/// (mounted over, or gone) is said on stderr, one line, and left.  T/proc
+/// and T/sys are left out as they were.
+///
+/// The order of the reads: "before" lists the main tree first, then the
+/// apart ones (T/run itself, with `RUN_KEEP`, is the main list's, recorded
+/// before T/run's apart listing reads it); "restore" lists the apart ones
+/// first, so that atimes-back sets none of T/run's records before every
+/// listing that reads T/run is done (the main one's records go to
+/// atimes-back only once its `sort` has all of them).
+///
+/// The lists are in RAM (`RUN_DIR`, a tmpfs that is 10 % of RAM on the Linux
+/// rescue image) and a million-file tree's is some 200 MiB, so the before
+/// list is kept `gzip -1`ed (some 12 times smaller; gzip is on every Linux
+/// load runs on, busybox's too), and the after list is never a file: it goes
+/// from `sort` straight into `comm` (bash's process substitution).  The
+/// order of the reads is as with a file: `sort` writes nothing until `find`
+/// is done, so every read of the after listing (its readdirs move directory
+/// atimes) is over before `comm` has a record for atimes-back.
+///
+/// The before list is written to a `.part` file and renamed, under
+/// `pipefail`, so a `sort` or `gzip` that fails (ENOSPC) fails the step and
+/// leaves no list for "if-missing" to take as done (`find`'s own status is
+/// ignored, as it always was: a btrfs loop it won't go into is an error to
+/// it).  The apart lists are written before the main list is renamed, each
+/// the same way, so the main list's being there says they are done too.
+/// "restore" fails on a list missing, cut short or damaged (gzip's CRC); an
+/// after list cut short only sends atimes-back more records, each set to
+/// the atime the restore gave it.  "before" also removes the uncompressed
+/// lists an older bko-holt left in `RUN_DIR`.  Every form needs bash
+/// (`Builder::atimes_cmd`).
+///
+/// DIRS are directories listed by name, beside what `find` comes to from T:
+/// the mount points a btrfs subvolume shows bare where it appears again
+/// below itself (`Builder::atime_dirs`).  `find` doesn't go into such a
+/// loop, but openSUSE's setfiles and grub2-mkconfig do, in this stage (Q40
+/// leap16; the user's decision, 2026-12-14).
+///
+/// With `RUN_KEEP` (a directory of T/run), that directory is
 /// listed, not pruned with the rest of T/run: Ubuntu Core's whole tree is
 /// in run/mnt (load/snapcore.rs), Tiny Hat's ESP and TINYHAT in run/tinyhat
-/// (load/tinyhat.rs).
+/// (load/tinyhat.rs).  The rest of T/run is listed apart, as without
+/// (`-mindepth 1`: T/run itself and RUN_KEEP's directory are the main
+/// list's).
 pub(crate) fn atimes_cmd_in(
     t: &str,
     what: &str,
     prune: &[String],
+    dirs: &[String],
     run_keep: Option<&str>,
 ) -> String {
+    let exe = std::env::current_exe()
+        .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
+    atimes_script(RUN_DIR, &exe, t, what, prune, dirs, run_keep)
+}
+
+/// The `find` of `atimes_cmd_in`'s listing (one, or a group of two with
+/// DIRS), unsorted.
+fn atimes_find(t: &str, prune: &[String], dirs: &[String], run_keep: Option<&str>) -> String {
     let more: String = prune
         .iter()
         .map(|p| format!(" -o -path {}", shell_quote(p)))
@@ -7410,24 +8487,141 @@ pub(crate) fn atimes_cmd_in(
     } else {
         format!("-path {}", shell_quote(&format!("{t}/run")))
     };
-    let list = format!(
-        "find {qt} \\( -path {} -o -path {} -o -path {} -o {run}{more} \\) -prune -o -printf '%A@\\t%p\\0' | LC_ALL=C sort -z",
+    let mut find = format!(
+        "find {qt} \\( -path {} -o -path {} -o -path {} -o {run}{more} \\) -prune -o -printf '%A@\\t%p\\0'",
         shell_quote(&format!("{t}/dev")),
         shell_quote(&format!("{t}/proc")),
         shell_quote(&format!("{t}/sys"))
     );
-    let b = format!("{RUN_DIR}/atimes.before");
+    if !dirs.is_empty() {
+        let dirs: Vec<String> = dirs.iter().map(|d| shell_quote(d)).collect();
+        find = format!(
+            "{{ {find}; find {} -maxdepth 0 -printf '%A@\\t%p\\0'; }}",
+            dirs.join(" ")
+        );
+    }
+    find
+}
+
+/// `atimes_cmd_in`'s listing: every record, sorted for `comm`, on stdout.
+pub(crate) fn atimes_list(
+    t: &str,
+    prune: &[String],
+    dirs: &[String],
+    run_keep: Option<&str>,
+) -> String {
+    format!("{} | LC_ALL=C sort -z", atimes_find(t, prune, dirs, run_keep))
+}
+
+/// The directories of T that `atimes_cmd_in` lists apart (F4), each as
+/// (NAME, its path, what of it the main list has): dev, and run; with
+/// RUN_KEEP, T/run/RUN_KEEP (and T/run itself) is the main list's.
+fn atimes_apart(t: &str, run_keep: Option<&str>) -> Vec<(&'static str, String, Option<String>)> {
+    vec![
+        ("dev", format!("{t}/dev"), None),
+        ("run", format!("{t}/run"), run_keep.map(|k| format!("{t}/run/{k}"))),
+    ]
+}
+
+/// bash: whether the directory D (quoted) is on T's own file system, the
+/// `$tdev` the script set: what the restore put there, not a mount over it.
+fn atimes_apart_here(qd: &str) -> String {
+    format!("{{ [ -n \"$tdev\" ] && [ \"$(find {qd} -maxdepth 0 -printf %D 2>/dev/null)\" = \"$tdev\" ]; }}")
+}
+
+/// bash: the records of D (quoted) and of all below it on T's file system,
+/// unsorted: `-xdev` doesn't go into a mount, and the loop drops the record
+/// of the mount point itself (its st_dev is the mount's).  With MAIN (what
+/// of D the main list has), neither D itself nor MAIN and what is below it.
+/// `find`'s status is ignored, as the main listing's is.
+fn atimes_apart_find(qd: &str, main: Option<&str>) -> String {
+    let skip = main.map_or_else(String::new, |m| {
+        format!(" -mindepth 1 -path {} -prune -o", shell_quote(m))
+    });
+    format!(
+        "{{ find {qd} -xdev{skip} -printf '%D\\t%A@\\t%p\\0'; true; }} | ( LC_ALL=C; while IFS= read -r -d '' r; do if [ \"${{r%%$'\\t'*}}\" = \"$tdev\" ]; then printf '%s\\0' \"${{r#*$'\\t'}}\"; fi; done )"
+    )
+}
+
+/// `atimes_cmd_in` with the list in RUN (a directory of the tests' own) and
+/// EXE run as atimes-back's command (a stand-in in the tests).
+pub(crate) fn atimes_script(
+    run: &str,
+    exe: &str,
+    t: &str,
+    what: &str,
+    prune: &[String],
+    dirs: &[String],
+    run_keep: Option<&str>,
+) -> String {
+    let r = shell_quote(run);
+    let b = shell_quote(&format!("{run}/atimes.before.gz"));
+    let part = shell_quote(&format!("{run}/atimes.before.gz.part"));
+    let find = atimes_find(t, prune, dirs, run_keep);
+    // T's st_dev, which an apart directory must be on to be listed.
+    let tdev = format!(
+        "tdev=$(find {} -maxdepth 0 -printf %D 2>/dev/null); ",
+        shell_quote(t)
+    );
+    let apart = atimes_apart(t, run_keep);
+    // Every apart list a "before" may find, RUN_KEEP or not.
+    let mut gone = String::new();
+    for name in ["dev", "run"] {
+        gone.push_str(&format!(
+            " {} {}",
+            shell_quote(&format!("{run}/atimes.before.{name}.gz")),
+            shell_quote(&format!("{run}/atimes.before.{name}.gz.part"))
+        ));
+    }
+    let mut write_apart = String::new();
+    let mut back_apart = String::new();
+    for (name, d, main) in &apart {
+        let qd = shell_quote(d);
+        let (bd, pd) = (
+            shell_quote(&format!("{run}/atimes.before.{name}.gz")),
+            shell_quote(&format!("{run}/atimes.before.{name}.gz.part")),
+        );
+        let (here, list) = (atimes_apart_here(&qd), atimes_apart_find(&qd, main.as_deref()));
+        let said = shell_quote(&format!(
+            "atimes: {d}: its atimes not put back: it is not on the restored file system now"
+        ));
+        write_apart.push_str(&format!(
+            "{{ ! {here} || {{ {list} | LC_ALL=C sort -z | gzip -1 > {pd} && mv -f {pd} {bd} || {{ rm -f {pd}; false; }}; }}; }} && "
+        ));
+        back_apart.push_str(&format!(
+            "if [ ! -f {bd} ]; then :; elif {here}; then gzip -dc {bd} | LC_ALL=C comm -z -23 - <({list} | LC_ALL=C sort -z); else printf '%s\\n' {said} >&2; fi && "
+        ));
+    }
+    let write = format!(
+        "mkdir -p -m 700 {r} && rm -f {old} {oldafter} {b} {part}{gone} && {{ {{ {find}; true; }} | LC_ALL=C sort -z | gzip -1 > {part} && {write_apart}mv -f {part} {b} || {{ rm -f {part}; false; }}; }}",
+        old = shell_quote(&format!("{run}/atimes.before")),
+        oldafter = shell_quote(&format!("{run}/atimes.after")),
+    );
     if what == "before" {
-        format!("mkdir -p -m 700 {RUN_DIR} && {list} > {b}")
+        format!("set -o pipefail; {tdev}{write}")
     } else if what == "if-missing" {
-        format!("[ -s {b} ] || {{ mkdir -p -m 700 {RUN_DIR} && {list} > {b}; }}")
+        format!("set -o pipefail; {tdev}[ -s {b} ] || {{ {write}; }}")
     } else {
-        let exe = std::env::current_exe()
-            .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
         format!(
-            "{list} > {RUN_DIR}/atimes.after && LC_ALL=C comm -z -23 {b} {RUN_DIR}/atimes.after | {} atimes-back",
-            shell_quote(&exe)
+            "set -o pipefail; {tdev}{{ {back_apart}gzip -dc {b} | LC_ALL=C comm -z -23 - <({}); }} | {} atimes-back",
+            atimes_list(t, prune, dirs, run_keep),
+            shell_quote(exe)
         )
+    }
+}
+
+/// For tests: every step of TEXT (`Cmd::shell`s) that names the atimes list
+/// is run by bash (`Builder::atimes_cmd`: pipefail and the process
+/// substitution are bash's), and there is one.
+#[cfg(test)]
+pub(crate) fn assert_atimes_by_bash(text: &str) {
+    let steps: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.starts_with('#') && l.contains("atimes.before"))
+        .collect();
+    assert!(!steps.is_empty(), "no atimes step: {text}");
+    for l in steps {
+        assert!(l.starts_with("bash -c "), "{l}");
     }
 }
 
@@ -7450,6 +8644,7 @@ impl Builder<'_> {
         first.extend(self.be_activate_cmds());
         first.extend(self.be_unmount_cmds());
         first.extend(self.tree_esp_unmount_cmds());
+        first.extend(self.tree_esp_boot_efi_mount());
         out.splice(at..at, first);
         out.extend(self.readonly_sets());
         out
@@ -7458,6 +8653,9 @@ impl Builder<'_> {
     fn boot_stage(&mut self) -> Vec<Cmd> {
         if let Some(fam) = self.fam {
             return self.other_boot(fam);
+        }
+        if let Some(d) = super::deepin::of(&self.layout.v) {
+            return self.deepin_boot(&d.clone());
         }
         if let Some(o) = super::ostree::of(&self.layout.v) {
             return self.ostree_boot(&o.clone());
@@ -7474,6 +8672,9 @@ impl Builder<'_> {
         if let Some(pp) = super::puppy::of(&self.layout.v) {
             return self.puppy_boot(&pp.clone());
         }
+        if let Some(e) = super::easyos::of(&self.layout.v) {
+            return self.easyos_boot(&e.clone());
+        }
         if let Some(x) = super::transactional::of(&self.layout.v) {
             return self.transactional_boot(&x.clone());
         }
@@ -7485,6 +8686,9 @@ impl Builder<'_> {
         }
         if let Some(st) = super::steamos::of(&self.layout.v) {
             return self.steamos_boot(&st.clone());
+        }
+        if let Some(z) = super::zimaos::of(&self.layout.v) {
+            return self.zimaos_boot(&z.clone());
         }
         let t = self.opts.target.clone();
         let mut out = Vec::new();
@@ -7554,7 +8758,7 @@ impl Builder<'_> {
         // reads gets its atime bumped: each file's atime, as the restore
         // set it, is kept here and put back at the end.
         out.extend(self.root_atime_remount(&t));
-        out.push(Cmd::new(&["sh", "-c", &atimes_cmd(&t, "if-missing", &self.ro_shared())]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
+        out.push(self.atimes_cmd(&t, "if-missing"));
         out.extend(self.rewrite_cmd(false));
         // LVM's devices file (RHEL, Fedora): LVM run in the chroot (by dracut)
         // would record the rescue system's names for the PVs in it; it's
@@ -7585,6 +8789,7 @@ impl Builder<'_> {
             // Each boot environment's initrd came back with it (the truenas
             // arm's note says so).
         } else if gentoo {
+            self.gentoo_out_of_scope();
             let cmds = self.gentoo_initramfs(&t);
             out.extend(cmds);
         } else if solus {
@@ -7622,6 +8827,12 @@ impl Builder<'_> {
             .layout
             .v
             .at(&["boot", "loader", "via_shim"])
+            .and_then(Value::as_bool)
+            == Some(true);
+        let secure_boot = self
+            .layout
+            .v
+            .at(&["firmware", "secure_boot"])
             .and_then(Value::as_bool)
             == Some(true);
         match (loader.as_str(), uefi) {
@@ -7669,6 +8880,13 @@ impl Builder<'_> {
             }
             (_, true) if gentoo && via_shim => {
                 self.problems.push(format!("Gentoo through shim (Secure Boot, {loader}): bko-holt load would write an unsigned boot loader over the signed one, and doesn't support it"));
+            }
+            // Gentoo with Secure Boot on and no shim: the owner's own keys
+            // (sbctl, installkernel's SECUREBOOT_SIGN_KEY) signed its
+            // loader, and grub-install would put an unsigned one in its
+            // place that the firmware won't start (GF1, D3).
+            (_, true) if gentoo && secure_boot => {
+                self.problems.push(format!("Gentoo with Secure Boot on and no shim ({loader} signed with the owner's own keys, as sbctl or SECUREBOOT_SIGN_KEY do): bko-holt load would write an unsigned boot loader that the firmware won't start under Secure Boot, and doesn't support it"));
             }
             // NixOS and Guix System: grub.cfg is written by
             // switch-to-configuration (guix system reconfigure), which would
@@ -7797,6 +9015,13 @@ impl Builder<'_> {
                 let cmds = self.qubes_boot_cmds(&t, via_shim);
                 out.extend(cmds);
             }
+            // Peppermint OS (load/peppermint.rs): shim and GRUB at the
+            // removable path only, as its installer put them, or a problem
+            // when its GRUB can't be told from another system's on the ESP.
+            ("grub", true) if self.peppermint_grub().is_some() => {
+                let cmds = self.peppermint_grub_cmds(&t);
+                out.extend(cmds);
+            }
             // Not PCLinuxOS's, whatever via_shim says (docs/design/
             // pclinuxos.md): it has no shim, and via_shim says how the
             // source booted, not that shim is installed (a Fedora whose
@@ -7838,13 +9063,41 @@ impl Builder<'_> {
                 }
             }
             ("grub", true) => {
+                // Gentoo with no ESP in the dump but one in fstab (/efi,
+                // say, which the boot that dumped didn't mount): /boot/efi
+                // would be the wrong place, and the backup has none of the
+                // ESP's files (GF1).
+                if gentoo && self.layout.str_at(&["boot", "esps", &self.grub_esp(), "mounted_at"]).is_none() {
+                    if let Some(e) = self.layout.arr(&["storage", "fstab"]).iter().find(|e| {
+                        s(e, "type").as_deref() == Some("vfat") && matches!(s(e, "file").as_deref(), Some("/efi" | "/boot/efi" | "/boot"))
+                    }) {
+                        let (file, spec) = (s(e, "file").unwrap_or_default(), s(e, "spec").unwrap_or_default());
+                        self.problems.push(format!("Gentoo: fstab mounts a vfat {file} ({spec}), but the dump has no ESP (nothing was mounted there): the backup has none of its files, and grub-install would go to the wrong place; mount {file}, dump and back up again"));
+                    }
+                }
                 let esp = self
                     .layout
                     .str_at(&["boot", "esps", &self.grub_esp(), "mounted_at"])
                     .filter(|m| safe_target_subpath(m))
                     .unwrap_or("/boot/efi")
                     .to_string();
-                let id = self.bootloader_id();
+                // The directory a boot entry or the ESP says, but this
+                // system's own (OWNS's first) where a boot entry names one
+                // that is positively another system's: the source was
+                // started from Debian's GRUB menu, say (user, 2026-12-14;
+                // docs/design/sparky.md).
+                let picked = self.bootloader_id();
+                let mut owns = self.own_efi_dirs(&picked);
+                let passed_over = !owns[0].eq_ignore_ascii_case(&picked)
+                    && self.entry_bootloader_id().is_some()
+                    && self.others_vendor_dir(&picked);
+                let id = if passed_over { owns[0].clone() } else { picked.clone() };
+                // For `put_own_first`: ID, where GRUB is written, first.
+                let first_owns: Vec<String> = if owns[0].eq_ignore_ascii_case(&id) {
+                    owns.clone()
+                } else {
+                    std::iter::once(id.clone()).chain(owns.iter().cloned()).collect()
+                };
                 let n = self.boot_names();
                 // Mageia's GRUB 2 (no shim; its grubx64.efi is grub2-install's
                 // own image, whose prefix names /boot's partition by number,
@@ -7864,6 +9117,13 @@ impl Builder<'_> {
                         self.notes.push(format!("PCLinuxOS: the source booted through shim, which PCLinuxOS doesn't have: grub2-install's EFI/{id}/{} is unsigned, so with Secure Boot on it must be signed again by hand", n.grub));
                     }
                 }
+                // via_shim says how the source was started: of an entry
+                // passed over, not whether EFI/ID has a shim to copy.
+                let via_shim = if passed_over {
+                    dir_has(self.grub_esp_files(), &id, &format!("/{}", n.shim))
+                } else {
+                    via_shim
+                };
                 let a = vec![
                     "chroot".to_string(),
                     t.clone(),
@@ -7873,6 +9133,17 @@ impl Builder<'_> {
                     format!("--bootloader-id={id}"),
                     "--no-nvram".into(),
                 ];
+                // Debian's and Ubuntu's grub-install put shim (the signed
+                // one shim-signed installs) beside the signed GRUB, by
+                // default, where the source booted through it.  Only into
+                // a directory of this system's own (`own_efi_dirs`).
+                if owns.iter().any(|o| o.eq_ignore_ascii_case(&id)) {
+                    self.grub_efi_written = Some((
+                        esp.clone(),
+                        id.clone(),
+                        via_shim && self.grub_install_is_debians(),
+                    ));
+                }
                 // --removable: Debian's grub-install writes the fallback
                 // path itself (--force-extra-removable, a Debian patch), and
                 // Ubuntu's 2.12 by default (its option is the opposite,
@@ -7897,13 +9168,120 @@ impl Builder<'_> {
                     format!("{t}{esp}/EFI/{id}/{}", n.grub),
                 );
                 let (qfb, qld) = (shell_quote(&fallback), shell_quote(&loader));
-                let copy = !self.opts.removable && self.fallback_is_grub_copy(&id);
-                let renew = !self.opts.reformats.is_empty() && !self.opts.removable && !copy;
+                // Ubuntu's grub-install writes the fallback path without being
+                // asked: over another system's loader too, the usual dual
+                // boot's, whether or not this one has a boot entry.  That
+                // one is kept (--no-extra-removable; user, 2026-12-14); one
+                // that is this system's, or a copy of nothing found, is
+                // written as ever.  This system's directory (OWN) is ID, or
+                // the one its name says when ID, which a boot entry or the
+                // fallback gave, is another (and was not passed over, above);
+                // any other directory by one of its names may be its own
+                // too, so a copy of a loader there is not positively
+                // another's (`own_efi_dirs`).
+                if !self.grub_install_is_ubuntus() {
+                    owns = vec![id.clone()];
+                }
+                let own = owns[0].clone();
+                let others = if self.opts.removable || !self.grub_install_is_ubuntus() {
+                    None
+                } else {
+                    self.others_fallback(&owns)
+                };
+                // Nor is another system's renewed as a copy of ID's GRUB,
+                // when ID is that system's directory.
+                let copy =
+                    !self.opts.removable && others.is_none() && self.fallback_is_grub_copy(&id);
+                let renew = !self.opts.reformats.is_empty()
+                    && !self.opts.removable
+                    && others.is_none()
+                    && !copy;
+                let written = self.opts.removable
+                    || copy
+                    || (others.is_none() && self.grub_install_writes_fallback());
+                let first = self.put_own_first(&first_owns, written, passed_over);
+                if passed_over {
+                    self.note_entry_passed_over(&picked, written);
+                }
+                self.notes.extend(first);
+                // A booting fallback that is a copy of another directory's
+                // loader (no boot entry, GRUB's directory not the one it
+                // copies: the stale-directory cost, docs/design/sparky.md)
+                // is left as restored, `renew` finding it unlike EFI/ID's
+                // GRUB: on a shared ESP it can be the other system's.
+                // Said; and when --reformat makes /boot's filesystem again,
+                // a problem, since if it is this system's old GRUB it reads
+                // only the old type.
+                //
+                // The problem only when the fallback is a copy of that
+                // directory's GRUB image, as grub-install or an installer's
+                // fallback copy makes it: a copy of its shim (Zorin's
+                // beside a Debian) is that system's, which --reformat of
+                // this one's filesystem doesn't break, and --removable
+                // would overwrite.  Even a GRUB copy can be another
+                // system's (the open item in docs/design/sparky.md).  No
+                // problem for a copy of EFI/ID's own GRUB where ID is the
+                // other system's directory (OWN isn't ID): the fallback
+                // kept is that system's, and the note is enough.
+                //
+                // One that Ubuntu's grub-install writes after all, a copy
+                // of a loader in a second directory by one of this system's
+                // names, isn't left: the note and the problem say so (it
+                // may still be another system's, a real Ubuntu's EFI/ubuntu
+                // beside elementary's EFI/elementary).
+                //
+                // A fallback that is a copy of no found directory's loader
+                // (nor Windows's) is left as restored too: a source whose
+                // GRUB lived only there (grub-install --removable), its
+                // pick a stale directory or none.  Under such a
+                // --reformat, said.
+                let reformat_grub = !self.opts.reformats.is_empty() && self.reformat_reaches_grub();
+                if !self.opts.removable {
+                    let fb = n.fallback;
+                    if let Some(other) = &others {
+                        if !own.eq_ignore_ascii_case(&id) {
+                            let by = if self.entry_bootloader_id().is_some() {
+                                "which a boot entry of the source names"
+                            } else {
+                                "picked with no boot entry to say"
+                            };
+                            self.notes.push(format!("GRUB is written to EFI/{id}, {by}, though EFI/{own} is this system's by its name: if EFI/{id} is another system's, its loader there is overwritten; only the fallback in EFI/BOOT, a copy of {other}, is left as restored"));
+                        }
+                        // The source's entry is what started this system.
+                        if self.opts.no_nvram && self.entry_bootloader_id().is_some() {
+                            self.notes.push(format!("--no-nvram: no boot entry is made, and the fallback {fb} is a copy of {other}, another system's, left as restored: firmware without the source's entries starts that loader, not this system's; make an entry for EFI/{id}'s loader (efibootmgr --create --loader), or give --removable (this system's loader at the fallback path, over the other's)"));
+                        }
+                    }
+                    let overwritten = others.is_none() && self.grub_install_writes_fallback();
+                    if let Some((other, grub_copy)) = self.unrenewed_fallback(&own) {
+                        self.notes.push(if overwritten {
+                            format!("the booting fallback {fb} is a copy of EFI/{other}'s loader, and is overwritten: GRUB is written to EFI/{id}, and this system's grub-install (Ubuntu's) writes EFI/{id}'s loader to the fallback path too, by default (on a shared ESP the old one can be another system's)")
+                        } else {
+                            format!("the booting fallback {fb} is a copy of EFI/{other}'s loader, not renewed: GRUB is written to EFI/{id}, and with no boot entry the firmware boots the fallback as restored (on a shared ESP it can be another system's)")
+                        });
+                        if grub_copy && reformat_grub && self.unrenewed_fallback(&id).is_some() {
+                            self.problems.push(if overwritten {
+                                format!("--reformat: the booting fallback {fb} is a copy of EFI/{other}'s GRUB, which this system's grub-install (Ubuntu's) overwrites with EFI/{id}'s loader by default: give --removable to say that it may (this system's loader at the fallback path, over EFI/{other}'s copy, then checked)")
+                            } else {
+                                format!("--reformat: the booting fallback {fb} is a copy of EFI/{other}'s GRUB, not renewed; if it is this system's GRUB as it was, it reads /boot only as the old filesystem type and the firmware stops in grub rescue: give --removable (this system's GRUB at the fallback path, over EFI/{other}'s copy) or leave out --reformat")
+                            });
+                        }
+                    } else if reformat_grub
+                        && !overwritten
+                        && self.fallback_left_alone()
+                    {
+                        // Not said of a fallback Ubuntu's grub-install
+                        // writes by default: that one isn't left.
+                        self.notes.push(format!("--reformat: the booting fallback {fb} is no copy of EFI/{id}'s loader and is left as restored; if it is this system's GRUB it reads /boot only as the old filesystem type: give --removable to put this system's GRUB there"));
+                    }
+                }
                 if renew {
                     out.push(Cmd::new(&["sh", "-c", &format!("rm -f {RUN_DIR}/fallback-is-grub; [ ! -f {qfb} ] || ! cmp -s {qfb} {qld} || touch {RUN_DIR}/fallback-is-grub")]).why("--reformat: is the fallback loader a copy of GRUB?"));
                 }
                 if self.opts.removable && debian {
                     out.push(self.debian_grub_removable(&a, &t, &esp, &id, via_shim));
+                } else if let Some(other) = &others {
+                    out.push(self.grub_keep_fallback(&a, &own, other));
                 } else {
                     out.push(Cmd {
                         argv: a,
@@ -7956,13 +9334,12 @@ impl Builder<'_> {
                 out.extend(self.store_removable(&img));
             }
             ("systemd-boot", true) => {
-                out.push(Cmd::new(&[
-                    "chroot",
-                    &t,
-                    "bootctl",
-                    "install",
-                    "--no-variables",
-                ]));
+                // Gentoo's bls and uki layouts keep /etc/kernel/entry-token
+                // as the source had it (load/gentoo_bls.rs).
+                let c = self.gentoo_bootctl(&t).unwrap_or_else(|| {
+                    Cmd::new(&["chroot", &t, "bootctl", "install", "--no-variables"])
+                });
+                out.push(c);
                 if let Some(c) = self.gen_systemd_boot(&t) {
                     out.push(c);
                 }
@@ -8397,7 +9774,7 @@ impl Builder<'_> {
         })
     }
 
-    /// `atimes_cmd` for this layout (Ubuntu Core's tree is under T/run/mnt,
+    /// `atimes_cmd_in` for this layout (Ubuntu Core's tree is under T/run/mnt,
     /// Tiny Hat's ESP and TINYHAT under T/run/tinyhat, Puppy's ESP under
     /// T/run/puppy).
     pub(crate) fn atimes(&self, t: &str, what: &str) -> String {
@@ -8407,10 +9784,23 @@ impl Builder<'_> {
             Some("tinyhat")
         } else if super::puppy::of(&self.layout.v).is_some() {
             Some("puppy")
+        } else if super::easyos::of(&self.layout.v).is_some() {
+            Some("easyos")
         } else {
             None
         };
-        atimes_cmd_in(t, what, &self.ro_shared(), keep)
+        atimes_cmd_in(t, what, &self.ro_shared(), &self.atime_dirs(), keep)
+    }
+
+    /// The step of `atimes` WHAT ("before", "if-missing" or "restore"), run
+    /// with bash (pipefail, and the after list's process substitution).
+    pub(crate) fn atimes_cmd(&self, t: &str, what: &str) -> Cmd {
+        let why = match what {
+            "before" => "the atimes the restore set, for boot to put back after its reads",
+            "if-missing" => "the restored atimes (the restore stage lists them), to put back after this stage's reads",
+            _ => "the atimes this stage's reads changed, put back",
+        };
+        Cmd::new(&["bash", "-c", &self.atimes(t, what)]).why(why)
     }
 
     /// The dump's `storage.btrfs` entry of the filesystem on source device
@@ -8612,10 +10002,7 @@ impl Builder<'_> {
     pub(crate) fn boot_tail(&mut self, t: &str) -> Vec<Cmd> {
         let mut out = Vec::new();
         // Last but for read-only flags: nothing may read the tree after this.
-        out.push(
-            Cmd::new(&["bash", "-c", &self.atimes(t, "restore")])
-                .why("the atimes this stage's reads changed, put back"),
-        );
+        out.push(self.atimes_cmd(t, "restore"));
         // Read-only btrfs subvolumes: set now that the restore filled them,
         // and after the atimes are put back (touch can't on a read-only one).
         for fs in self.layout.arr(&["storage", "btrfs"]).to_vec() {
@@ -9007,6 +10394,16 @@ impl Builder<'_> {
         })
     }
 
+    /// The mkinitfs features the disks restored onto need (load/mkinitfs.rs).
+    fn mkinitfs_features(&self) -> Vec<&'static str> {
+        super::mkinitfs::features_of(
+            self.layout
+                .disks
+                .iter()
+                .filter_map(|d| self.names.mapping.target_of(&d.name)),
+        )
+    }
+
     /// Every initramfs remade by the source's own generator; None for one
     /// that came prebuilt with its kernel (`AerynOS`).
     fn initramfs(&self, t: &str) -> Option<Cmd> {
@@ -9038,15 +10435,12 @@ impl Builder<'_> {
                         false => Cmd::new(&["chroot", t, "dracut-rebuild"]),
                     }
                 }
+                Some("dracut") if self.has_crypttab() => {
+                    Cmd::new(&["chroot", t, "sh", "-c", DRACUT_EACH_KERNEL_TAB]).warns()
+                }
                 Some("dracut") => Cmd::new(&["chroot", t, "sh", "-c", DRACUT_EACH_KERNEL]),
-                // Alpine: mkinitfs KVER writes /boot/initramfs-FLAVOR.
-                Some("mkinitfs") => Cmd::new(&[
-                    "chroot",
-                    t,
-                    "sh",
-                    "-c",
-                    "for k in /lib/modules/*; do mkinitfs \"${k##*/}\" || exit; done",
-                ]),
+                // Alpine (load/mkinitfs.rs): with the disk driver a target needs.
+                Some("mkinitfs") => super::mkinitfs::initramfs(t, &self.mkinitfs_features()),
                 // PikaOS: what booster's own update-initramfs runs for each
                 // kernel, without its dpkg-trigger and backup paths; host-only
                 // as booster.yaml says, from the chroot's /sys (this machine's).
@@ -9074,6 +10468,23 @@ impl Builder<'_> {
         )
     }
 
+    /// Whether the source's crypttab has a line.
+    pub(crate) fn has_crypttab(&self) -> bool {
+        !self.layout.arr(&["storage", "crypttab"]).is_empty()
+    }
+
+    /// The dracut for one kernel and one image: PLAIN's script, or TAB's for
+    /// a source with a crypttab, whose warnings the terminal gets too
+    /// (`dracut_tab_warn`!).
+    pub(crate) fn dracut_one(&self, t: &str, plain: &str, tab: &str, k: &str, image: &str) -> Cmd {
+        let one = |script: &str| Cmd::new(&["chroot", t, "sh", "-c", script, "sh", k, image]);
+        if self.has_crypttab() {
+            one(tab).warns()
+        } else {
+            one(plain)
+        }
+    }
+
     /// Whether the source's fstab swaps on a device (not a swap file: what
     /// initramfs-tools' resume hook and dracut's resume module look for).
     fn swap_device(&self) -> bool {
@@ -9081,6 +10492,28 @@ impl Builder<'_> {
             s(e, "type").as_deref() == Some("swap")
                 && s(e, "spec").is_some_and(|sp| !sp.starts_with('/') || sp.starts_with("/dev/"))
         })
+    }
+
+    /// What Gentoo's support leaves out, said at plan time rather than at
+    /// run time or not at all (docs/design/gentoo-finish.md, GF1 and D4): a
+    /// ZFS root (dracut and the generic ZFS path, untested) and split-usr
+    /// (`boot.gentoo.split_usr`; the boot stage's os-prober bind fails on
+    /// it) are refused; a musl CHOST is noted as untested.
+    fn gentoo_out_of_scope(&mut self) {
+        if self
+            .layout
+            .arr(&["storage", "mounts"])
+            .iter()
+            .any(|m| s(m, "target").as_deref() == Some("/") && s(m, "fstype").as_deref() == Some("zfs"))
+        {
+            self.problems.push("Gentoo on a ZFS root isn't supported by bko-holt load (its plan would be dracut and the generic ZFS path, which no Gentoo has been tested on)".into());
+        }
+        if self.layout.v.at(&["boot", "gentoo", "split_usr"]).and_then(Value::as_bool) == Some(true) {
+            self.problems.push("Gentoo with split /usr (/bin isn't a link into /usr) isn't supported by bko-holt load: only merged-usr, the 23.0 profiles' layout".into());
+        }
+        if let Some(c) = self.layout.str_at(&["boot", "gentoo", "chost"]).filter(|c| c.contains("-linux-musl")) {
+            self.notes.push(format!("Gentoo on musl (CHOST {c}): untested; bko-holt load plans it as it plans a glibc Gentoo"));
+        }
     }
 
     /// Gentoo's initramfs step (docs/design/gentoo.md, decisions 2, 3 and
@@ -9091,8 +10524,10 @@ impl Builder<'_> {
     /// dracut 112 could pick /efi/MACHINE-ID/K/initrd or
     /// /lib/modules/K/initrd.  Its host-only image keeps what the restored
     /// one had and the rescue system's chroot can't show it (the modules,
-    /// the resume module and resume=: `DRACUT_ONE_IMAGE`).  `none` makes nothing.  Everything else is
-    /// refused by name: genkernel, ugrd, a unified kernel image, an
+    /// the resume module and resume=; and its mode and owner, which dracut's
+    /// umask would make 0600: `DRACUT_ONE_IMAGE_KEEP_MODE`).  `none` makes nothing.  ugrd
+    /// remakes its own (load/ugrd.rs, GF7).  Everything else is
+    /// refused by name: genkernel, a unified kernel image, an
     /// installkernel layout other than grub or compat, an image at
     /// /lib/modules/K/initrd.  installkernel's .old copies come back with
     /// /boot as they were.
@@ -9111,9 +10546,10 @@ impl Builder<'_> {
                 Some(u) => self.problems.push(format!("Gentoo: {conf} says uki_generator={u}; bko-holt load doesn't make unified kernel images")),
             }
             match s(ik, "layout").as_deref() {
-                Some("grub" | "compat") => {}
-                Some(l) => self.problems.push(format!("Gentoo: {conf} says layout={l}; bko-holt load supports only installkernel's grub and compat layouts (the kernels and their images in /boot)")),
-                None => self.problems.push(format!("Gentoo: {conf} names no layout; bko-holt load supports only installkernel's grub and compat layouts (the kernels and their images in /boot)")),
+                // bls and uki: systemd-boot's (load/gentoo_bls.rs, GF5, GF8).
+                Some("grub" | "compat" | "bls" | "uki") => {}
+                Some(l) => self.problems.push(format!("Gentoo: {conf} says layout={l}; bko-holt load supports only installkernel's grub and compat layouts (the kernels and their images in /boot), and its bls and uki layouts with systemd-boot")),
+                None => self.problems.push(format!("Gentoo: {conf} names no layout; bko-holt load supports only installkernel's grub and compat layouts (the kernels and their images in /boot), and its bls and uki layouts with systemd-boot")),
             }
         }
         for k in self
@@ -9124,13 +10560,22 @@ impl Builder<'_> {
             let k = k.as_str().unwrap_or_default();
             self.problems.push(format!("Gentoo: kernel {k} has its initramfs at /lib/modules/{k}/initrd, where bko-holt load doesn't make one"));
         }
+        // systemd-boot's layouts, bls and uki: the kernels on the ESP, not
+        // in /boot (load/gentoo_bls.rs; the prebuilt generic-uki is the
+        // one unified kernel image kept, GF8).
+        if let Some(l @ ("bls" | "uki")) = ik.as_ref().and_then(|ik| s(ik, "layout")).as_deref() {
+            out.extend(self.gentoo_sd_layouts(t, l));
+            return out;
+        }
+        // A dump without the field (no boot.initramfs.generator) recorded
+        // nothing about /boot or dracut: said as that, not as "unknown".
         let generator = self
             .layout
             .str_at(&["boot", "initramfs", "generator"])
-            .unwrap_or("unknown")
-            .to_string();
-        match generator.as_str() {
-            "dracut" => {
+            .map(str::to_string);
+        match generator.as_deref() {
+            None => self.problems.push("Gentoo: the dump records no initramfs generator (no boot.initramfs.generator): bko-holt load can't tell whether the kernels have an initramfs or what made it, and remakes only dracut's (or none); dump the source again with this bko-holt".into()),
+            Some("dracut") => {
                 // Kernels with an initramfs in /boot, remade or not: one whose
                 // modules are missing keeps its restored image, with a note.
                 let mut with_image = 0;
@@ -9144,16 +10589,39 @@ impl Builder<'_> {
                         self.notes.push(format!("Gentoo: kernel {v} has no /lib/modules/{v}, so dracut can't remake its initramfs; the restored one stays"));
                         continue;
                     }
-                    out.push(Cmd::new(&["chroot", t, "sh", "-c", DRACUT_ONE_IMAGE, "sh", &v, &format!("/boot/initramfs-{v}.img")])
-                        .why(format!("kernel {v}'s initramfs, by the name installkernel gives it, with the restored image's modules and resume")));
+                    let image = format!("/boot/initramfs-{v}.img");
+                    out.push(self.dracut_one(t, DRACUT_ONE_IMAGE_KEEP_MODE, DRACUT_ONE_IMAGE_KEEP_MODE_TAB, &v, &image)
+                        .why(format!("kernel {v}'s initramfs, by the name installkernel gives it, with the restored image's modules, resume, mode and owner")));
                 }
                 if with_image == 0 {
                     self.problems.push("Gentoo: the initramfs generator is dracut, but no kernel in /boot has an initramfs to remake".into());
                 }
             }
-            "none" => self.notes.push("Gentoo: no initramfs generator (installkernel's initrd_generator=none, or no initramfs in /boot): nothing is made, and the kernels boot without one, as on the source".into()),
-            "genkernel" | "ugrd" => self.problems.push(format!("Gentoo: the initramfs is {generator}'s; bko-holt load remakes only dracut's (or none)")),
-            other => self.problems.push(format!("Gentoo: initramfs generator {other} isn't one bko-holt load can run (only dracut, or none)")),
+            Some("none") => {
+                // Kernels with an image in /boot anyway (installkernel's
+                // initrd_generator=none, the images another tool's): said
+                // as seen, not "they boot without one" (GF1).
+                let with_image: Vec<String> = self
+                    .layout
+                    .arr(&["boot", "kernels", "installed"])
+                    .iter()
+                    .filter(|k| k.get("dir").is_none_or(Value::is_null) && k.get("initrd_bytes").is_some_and(|b| !b.is_null()))
+                    .filter_map(|k| s(k, "version"))
+                    .collect();
+                if with_image.is_empty() {
+                    self.notes.push("Gentoo: no initramfs generator (installkernel's initrd_generator=none, or no initramfs in /boot): nothing is made, and the kernels boot without one, as on the source".into());
+                } else {
+                    self.notes.push(format!("Gentoo: installkernel's initrd_generator=none, but /boot still has an initramfs for {}: nothing is made, and the restored images stay as they were (grub-mkconfig still lists them)", with_image.join(", ")));
+                }
+            }
+            Some("ugrd") => out.extend(self.gentoo_ugrd(t)),
+            Some("genkernel") => self.problems.push("Gentoo: the initramfs is genkernel's; bko-holt load remakes only dracut's (or none)".into()),
+            // The dump's fallback when /boot has images, no install.conf
+            // names their generator, and neither genkernel nor dracut is
+            // installed (GF1): a dracut image in their place would be
+            // another thing, and there is no dracut to make it.
+            Some("unknown") => self.problems.push("Gentoo: /boot has initramfs images, but no installkernel install.conf names their generator and neither dracut nor genkernel is installed: bko-holt load can't tell what made them (a hand-made cpio, better-initramfs, ugrd without installkernel?) and remakes only dracut's (or none)".into()),
+            Some(other) => self.problems.push(format!("Gentoo: initramfs generator {other} isn't one bko-holt load can run (only dracut, or none)")),
         }
         let old: Vec<String> = self
             .layout
@@ -9347,7 +10815,7 @@ impl Builder<'_> {
     /// under `TREE_ESP_DIR`.  The dump lists ESPs in
     /// the source's mount order, which its boot decides: a second ESP (a
     /// copy at /boot/efi2, for the other disk) may come first.
-    fn grub_esp(&self) -> String {
+    pub(crate) fn grub_esp(&self) -> String {
         let esps = self.layout.arr(&["boot", "esps"]);
         // Not an ESP copy under TREE_ESP_DIR (D9): the boot stage unmounts
         // and removes those first.  With only those, none (as a running
@@ -9363,14 +10831,16 @@ impl Builder<'_> {
             .to_string()
     }
 
+    /// The files of GRUB's ESP (`grub_esp`), as the dump listed them.
+    fn grub_esp_files(&self) -> &[Value] {
+        self.layout
+            .arr(&["boot", "esps", &self.grub_esp(), "contents", "files"])
+    }
+
     /// The path on GRUB's ESP (`grub_esp`), as the dump listed it, of the
     /// file whose name ends in `suffix` (any case), outside EFI/BOOT.
     fn esp_file(&self, suffix: &str) -> Option<String> {
-        let files = self
-            .layout
-            .arr(&["boot", "esps", &self.grub_esp(), "contents", "files"])
-            .to_vec();
-        files.iter().filter_map(|f| s(f, "path")).find(|p| {
+        self.grub_esp_files().iter().filter_map(|f| s(f, "path")).find(|p| {
             p.to_ascii_lowercase().ends_with(suffix)
                 && !p.to_ascii_lowercase().starts_with("efi/boot/")
         })
@@ -9389,6 +10859,433 @@ impl Builder<'_> {
                 .str_at(&["boot", "loader", "package"])
                 .is_some_and(|p| p.starts_with("grub-efi-"))
             || matches!(self.layout.str_at(&["os", "id"]), Some(id) if DEBIAN_GRUB_IDS.contains(&id))
+    }
+
+    /// The version of the package the source's grub-install comes in:
+    /// grub2-common's, else grub-common's (the same source package).
+    fn grub_install_version(&self) -> Option<&str> {
+        ["grub2-common", "grub-common"]
+            .iter()
+            .find_map(|p| self.layout.str_at(&["boot", "packages", p]))
+    }
+
+    /// Whether the source's grub-install is Ubuntu's, by its package's
+    /// version ("2.12-1ubuntu7.3", also on TUXEDO OS, Mint, elementary,
+    /// Zorin), or, where the dump has none, by the os-release ID.  Whether
+    /// it has --no-extra-removable its --help says, at load time
+    /// (`GRUB_KEEP_FALLBACK`).
+    fn grub_install_is_ubuntus(&self) -> bool {
+        match self.grub_install_version() {
+            Some(v) => v.contains("ubuntu"),
+            None => {
+                matches!(self.layout.str_at(&["os", "id"]), Some(id) if UBUNTU_GRUB_IDS.contains(&id))
+            }
+        }
+    }
+
+    /// Whether the source's grub-install writes the fallback path by default
+    /// (shim, or GRUB without it; `debian_grub_removable`): Ubuntu's since
+    /// 2.12, by `grub_install_version`.  For the plan's messages only: what
+    /// is run doesn't depend on it.
+    fn grub_install_writes_fallback(&self) -> bool {
+        self.grub_install_version().is_some_and(|v| {
+            v.contains("ubuntu")
+                && super::reformat::package_version(v).is_some_and(|n| n >= (2, 12))
+        })
+    }
+
+    /// The loader, as the dump's ESP inventory spells its path, of another
+    /// system that the fallback loader (EFI/BOOT/BOOTX64.EFI) of GRUB's ESP
+    /// (`grub_esp`, which grub-install writes) is a byte copy of: an EFI
+    /// binary in a directory under EFI/ other than BOOT and OWNS, this
+    /// system's (`own_efi_dirs`): EFI/debian's shim, Windows's
+    /// EFI/Microsoft/Boot/bootmgfw.efi.  None when the fallback is (also) a
+    /// copy of a shim or GRUB in one of OWNS; when it is a copy of nothing
+    /// found, whose is not known; and when there is none.  Boot entries
+    /// don't matter: they say what the firmware tries first, not whose the
+    /// fallback is.
+    fn others_fallback(&self, owns: &[String]) -> Option<String> {
+        let n = self.boot_names();
+        let esp = self.grub_esp();
+        let files = self
+            .layout
+            .arr(&["boot", "esps", &esp, "contents", "files"]);
+        let fb = files
+            .iter()
+            .find(|f| s(f, "path").is_some_and(|p| p.eq_ignore_ascii_case(n.fallback)))?;
+        let (shim, grub) = (format!("/{}", n.shim), format!("/{}", n.grub));
+        let mut other = None;
+        for f in files.iter().filter(|f| esp_entries_same(f, fb)) {
+            let Some(path) = s(f, "path") else { continue };
+            let Some(dir) = efi_dir_of(&path) else {
+                continue;
+            };
+            let low = path.to_ascii_lowercase();
+            if !owns.iter().any(|o| o.eq_ignore_ascii_case(&dir)) {
+                if low.ends_with(".efi") && other.is_none() {
+                    other = Some(path);
+                }
+            } else if low.ends_with(&shim) || low.ends_with(&grub) {
+                return None;
+            }
+        }
+        other
+    }
+
+    /// This system's own directories under EFI/ on GRUB's ESP, to pass over
+    /// a boot entry's that is another system's (`others_vendor_dir`), and,
+    /// for a source whose GRUB is Ubuntu's, to tell its fallback from
+    /// another system's (`others_fallback`).  The first is ID, the one
+    /// `bootloader_id` picked, unless it is none of this system's names and
+    /// the directory of one of them is there with a shim or GRUB: then that
+    /// one (of several, the one a boot entry names, in `entry_efi_dirs`'s
+    /// order, else in the names' order), and ID is not among them.  ID can
+    /// be another system's: the boot entry that started the source can be
+    /// the other's, whose GRUB menu lists this one, and with no entry the
+    /// fallback's directory is picked when no name tells (elementary's,
+    /// `esp_bootloader_id`).  The names, in its order: Calamares's label,
+    /// the os-release ID, `GRUB_DISTRIBUTOR`'s first word; and "ubuntu" for
+    /// `EFI_UBUNTU_IDS`.  After it, the names
+    /// themselves, there or not: the installer's directory and the one
+    /// grub-install makes of `GRUB_DISTRIBUTOR` can differ (elementary's
+    /// EFI/ubuntu and EFI/elementary, Linux Lite's EFI/Linux_Lite and
+    /// EFI/linux), and the fallback can be a copy of either's loader.
+    fn own_efi_dirs(&self, id: &str) -> Vec<String> {
+        let os = self.layout.str_at(&["os", "id"]);
+        let distributor = self
+            .layout
+            .str_at(&["boot", "grub", "default_grub", "GRUB_DISTRIBUTOR"])
+            .filter(|d| !d.contains(['$', '`']));
+        let names: Vec<String> = [
+            distributor
+                .filter(|d| d.contains([' ', '/', '(', ')']))
+                .map(calamares_efi_label),
+            os.map(str::to_string),
+            distributor
+                .and_then(|d| d.split_whitespace().next())
+                .map(str::to_string),
+            os.filter(|i| EFI_UBUNTU_IDS.contains(i))
+                .map(|_| "ubuntu".to_string()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if names.iter().any(|n| n.eq_ignore_ascii_case(id)) {
+            return std::iter::once(id.to_string()).chain(names).collect();
+        }
+        let n = self.boot_names();
+        let (shim, grub) = (format!("/{}", n.shim), format!("/{}", n.grub));
+        let dirs: Vec<String> = self
+            .layout
+            .arr(&["boot", "esps", &self.grub_esp(), "contents", "files"])
+            .iter()
+            .filter_map(|f| s(f, "path"))
+            .filter(|p| {
+                let low = p.to_ascii_lowercase();
+                low.ends_with(&shim) || low.ends_with(&grub)
+            })
+            .filter_map(|p| efi_dir_of(&p))
+            .collect();
+        let named = |d: &String| names.iter().any(|n| n.eq_ignore_ascii_case(d));
+        let own = self
+            .entry_efi_dirs()
+            .iter()
+            .filter(|d| named(d))
+            .chain(&names)
+            .find_map(|n| dirs.iter().find(|d| d.eq_ignore_ascii_case(n)))
+            .cloned();
+        match own {
+            Some(d) => std::iter::once(d).chain(names).collect(),
+            None => vec![id.to_string()],
+        }
+    }
+
+    /// Whether DIR, a directory under EFI/ by none of this system's names
+    /// (`own_efi_dirs`), is positively another system's: an installer's name
+    /// for its own system (Debian's EFI/debian, Windows's EFI/Microsoft).  A
+    /// neutral or chosen name isn't (Arch in its live EFI/GRUB beside a
+    /// stale EFI/arch).  Nor is the directory of this system's parent
+    /// distribution: some derivatives install there, so a directory by
+    /// their own name beside it can be a stale one (and securebootfix's
+    /// EFI/debian on `SparkyLinux` is a copy of Sparky's own).
+    fn others_vendor_dir(&self, dir: &str) -> bool {
+        let parents: &[&str] = match self.layout.str_at(&["os", "id"]) {
+            Some("biglinux") => &["arch", "manjaro"],
+            Some("artix" | "cachyos" | "endeavouros" | "garuda" | "manjaro") => &["arch"],
+            _ if self.grub_install_is_ubuntus() => &["ubuntu"],
+            _ if self.grub_install_is_debians() => &["debian"],
+            _ => &[],
+        };
+        let is = |n: &&str| n.eq_ignore_ascii_case(dir);
+        !parents.iter().any(is)
+            && (VENDOR_EFI_DIRS.iter().any(is)
+                || crate::osrel::SUPPORTED.iter().any(|(id, ..)| is(id)))
+    }
+
+    /// Whose loader the boot entry E starts on the restored machine, by its
+    /// partition and path.  OWNS: this system's directories
+    /// (`own_efi_dirs`); load writes GRUB to the first, on GRUB's ESP, and,
+    /// if WRITTEN, to the fallback there.  Any other file goes by the list of
+    /// the entry's own ESP: by its directory, or for one in EFI/BOOT by the
+    /// directories that have a byte copy of it.  None: the entry's ESP
+    /// doesn't have the file, so the firmware goes on to the next; load
+    /// doesn't make the entry again (its partition is on no disk); or a disk
+    /// that holds something has no target (the plan is refused), so what is
+    /// restored, another system's menu too, isn't known yet.
+    fn loader_of(&self, e: &Value, owns: &[String], written: bool) -> Option<Loader<'_>> {
+        let norm = super::efidedupe::norm_path;
+        let path = norm(&s(e, "file")?);
+        let part = e.at(&["partition", "device"])?.as_str()?;
+        let disks = &self.layout.disks;
+        let unmapped = |d: &Disk| d.used && self.names.mapping.target_of(&d.name).is_none();
+        let holds = |d: &Disk| d.parts.iter().any(|p| p.name == part);
+        if disks.iter().any(unmapped) || !disks.iter().any(holds) {
+            return None;
+        }
+        // (An md array's ESP has its entries on the members.)
+        let on = |e: &Value| s(e, "device").is_some_and(|d| d == part || self.sits_on(&d, part, 0));
+        let esps = self.layout.arr(&["boot", "esps"]);
+        let i = esps.iter().position(on);
+        if i.is_some_and(|i| i.to_string() == self.grub_esp())
+            && (efi_dir_of(&path).is_some_and(|d| d.eq_ignore_ascii_case(&owns[0]))
+                || (written && path == norm(self.boot_names().fallback)))
+        {
+            return Some(Loader::Own);
+        }
+        let Some(files) = i.and_then(|i| esps[i].at(&["contents", "files"])?.as_array()) else {
+            return Some(Loader::Unknown);
+        };
+        let dir = |f: &Value| s(f, "path").and_then(|p| efi_dir_of(&p));
+        let Some(file) = files.iter().find(|f| s(f, "path").is_some_and(|p| norm(&p) == path)) else {
+            // (The list is of EFI/, not of the ESP's other directories.)
+            return (!path.starts_with("efi\\")).then_some(Loader::Unknown);
+        };
+        let mut dirs: Vec<String> = match dir(file) {
+            Some(d) => vec![d],
+            None => files.iter().filter(|f| esp_entries_same(f, file)).filter_map(dir).collect(),
+        };
+        dirs.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        let own = |d: &String| owns.iter().any(|o| o.eq_ignore_ascii_case(d));
+        Some(match &dirs[..] {
+            [_, ..] if dirs.iter().all(own) => Loader::Own,
+            [d] if self.others_vendor_dir(d) => Loader::Other(d.clone(), &esps[i?]),
+            _ => Loader::Unknown,
+        })
+    }
+
+    /// The plan's notes where GRUB goes to this system's own directory and
+    /// not to EFI/OTHER, which the first boot entry that names a directory
+    /// names and which is another system's (`others_vendor_dir`): what is
+    /// known to start this system when no entry names its directory; with a
+    /// --reformat of GRUB's filesystem, what the menu that started the
+    /// source can't be counted on for; and what the first entry that starts
+    /// something starts (`loader_of`, WRITTEN as there), when that is another
+    /// system's loader whose menu isn't in the backup (`menu_not_restored`),
+    /// or isn't known and EFI/OTHER's menu isn't.
+    fn note_entry_passed_over(&mut self, other: &str, written: bool) {
+        let owns = self.own_efi_dirs(other);
+        let own = &owns[0];
+        let reformat_grub = !self.opts.reformats.is_empty() && self.reformat_reaches_grub();
+        let entries = self.layout_entries();
+        let numbered = |n: &str| entries.iter().copied().find(|e| s(e, "number").as_deref() == Some(n));
+        let order: Vec<&Value> = self.boot_order().iter().filter_map(|n| numbered(n)).collect();
+        let started = self.layout.str_at(&["boot", "efi", "boot_current"]).and_then(numbered);
+        let file = |e: &Value| s(e, "file").unwrap_or_default();
+        let loader = |e: &Value| self.loader_of(e, &owns, written);
+        let others_esp = entries.iter().find_map(|e| match loader(e)? {
+            Loader::Other(d, esp) if d.eq_ignore_ascii_case(other) => Some(esp),
+            _ => None,
+        });
+
+        let which = if started.is_some_and(|e| efi_dir_of(&file(e)).is_some()) {
+            "the boot entry that started the source"
+        } else {
+            "the source's first boot entry that names a directory"
+        };
+        let mut note = format!("GRUB is written to EFI/{own}, this system's own directory: {which} names EFI/{other}, another system's");
+        if others_esp.is_some() {
+            note += ", whose loader is left as restored";
+        }
+        // (With an entry put first, `put_own_first`'s note says which.)
+        if self.own_first.is_none()
+            && !order.iter().any(|e| efi_dir_of(&file(e)).is_some_and(|d| d.eq_ignore_ascii_case(own)))
+        {
+            let again = started.filter(|e| {
+                !self.opts.no_nvram
+                    && !reformat_grub
+                    && order.contains(e)
+                    && match loader(e) {
+                        Some(Loader::Own) => true,
+                        // (Any --reformat may be of the filesystem that
+                        // its menu is on, or of one that it starts.)
+                        Some(Loader::Other(d, esp)) => {
+                            self.opts.reformats.is_empty()
+                                && self.menu_not_restored(&d, esp).is_none()
+                        }
+                        _ => false,
+                    }
+            });
+            let did = again.map(|e| format!("as the source did, by its entry for {}, made again", file(e)));
+            let fallback = written.then(|| format!("by the fallback {}, written with this system's loader", self.boot_names().fallback));
+            let ways: Vec<String> = did.into_iter().chain(fallback).collect();
+            note += &format!("; the source's boot order has no entry for EFI/{own}, and none is made: ");
+            if !ways.is_empty() {
+                note += &format!("this system starts {}; ", ways.join(", or "));
+            }
+            note += &format!("to start it from EFI/{own}, make one (efibootmgr --create --loader)");
+        }
+        if let (true, Some(Loader::Other(d, _))) = (reformat_grub, started.and_then(loader)) {
+            note += &format!("; --reformat: EFI/{d}'s loader and menu were made for the old filesystem type, so if this system doesn't start from there, start EFI/{own}'s loader");
+        }
+
+        // (Another system's loader first is `put_own_first`'s.)
+        let first = order.iter().find_map(|e| Some((file(e), loader(e)?)));
+        let unknown = first.and_then(|(f, l)| match l {
+            Loader::Unknown => self.menu_not_restored(other, others_esp?).map(|(why, _)| format!("the entry for {f} is the first in the source's boot order that starts anything, and what it starts isn't known; EFI/{other}'s loader may have nothing to start: {why}; if this system doesn't start, {}", own_first_fix(own))),
+            _ => None,
+        });
+        self.notes.push(note);
+        self.notes.extend(unknown);
+    }
+
+    /// Where the first boot entry in the source's `BootOrder` that starts
+    /// anything (`loader_of`, OWNS and WRITTEN as there) starts another
+    /// system's loader whose menu or system isn't in the backup
+    /// (`menu_not_restored`), the restored machine stops there: Debian's
+    /// GRUB at its prompt, its root made empty, not going on to the next
+    /// entry (booted on Chopin, docs/design/sparky.md).  Then this system's
+    /// own entry is made first (user, 2026-12-15): the source's first one
+    /// that starts this system's loader, in `BootOrder` or not, else a new
+    /// one for EFI/OWNS[0]'s shim (GRUB with no shim there) on GRUB's ESP,
+    /// labelled OWNS[0], as grub-install labels it.  The source's others
+    /// are made again after it, in their order, the other system's files
+    /// left as they are (`efi_entries`).  The note that says so, returned;
+    /// with --no-nvram nothing is made, and it says what would be first and
+    /// how to make it so.  Nothing changes, and nothing is said, when the
+    /// first one's loader isn't known or is this system's, or a disk that
+    /// holds something has no target (`loader_of`).  With nowhere to make
+    /// a new entry (GRUB's ESP no partition of the layout's disks: an md
+    /// array), only a WARNING.  Nor where it is only a "may" (no grub.cfg
+    /// of Debian's that says which filesystem its menu is on): the order is
+    /// the source's, and where an entry was passed over for GRUB's
+    /// directory (PASSED_OVER) a WARNING says what to do, as before.
+    fn put_own_first(&mut self, owns: &[String], written: bool, passed_over: bool) -> Option<String> {
+        let own = &owns[0];
+        let entries = self.layout_entries();
+        let numbered = |n: &str| entries.iter().copied().find(|e| s(e, "number").as_deref() == Some(n));
+        let order: Vec<&Value> = self.boot_order().iter().filter_map(|n| numbered(n)).collect();
+        let file = |e: &Value| s(e, "file").unwrap_or_default();
+        let loader = |e: &Value| self.loader_of(e, owns, written);
+        let (by, other, (why, known)) = order.iter().find_map(|e| Some((file(e), loader(e)?))).and_then(|(by, l)| match l {
+            Loader::Other(d, esp) => Some((by, d.clone(), self.menu_not_restored(&d, esp)?)),
+            _ => None,
+        })?;
+        let head = format!("EFI/{other}'s loader is the first in the source's boot order that starts anything, by the entry for {by}, and {why}: it can stop there with nothing to start, and not go on to this system's");
+        if !known {
+            return passed_over.then(|| format!("WARNING: {head}: {}", own_first_fix(own)));
+        }
+        let is_own = |e: &&Value| matches!(loader(e), Some(Loader::Own));
+        let mine = order.iter().copied().find(is_own).or_else(|| entries.iter().copied().find(is_own));
+        let (entry, what, how) = if let Some(e) = mine {
+            let what = format!("this system's entry for {} ({:?})", file(e), s(e, "description").unwrap_or_default());
+            (e.clone(), what, "put it first (efibootmgr --bootorder)".to_string())
+        } else {
+            let esps = self.layout.arr(&["boot", "esps"]);
+            let esp = self.grub_esp().parse().ok().and_then(|i: usize| esps.get(i));
+            let Some((part, disk, num)) = esp.and_then(|e| s(e, "device")).and_then(|dev| {
+                self.layout.disks.iter().find_map(|k| {
+                    let p = k.parts.iter().find(|p| p.name == dev)?;
+                    Some((dev.clone(), k.name.clone(), p.number))
+                })
+            }) else {
+                return Some(format!("WARNING: {head}: {}", own_first_fix(own)));
+            };
+            let names = self.boot_names();
+            let shim = dir_has(self.grub_esp_files(), own, &format!("/{}", names.shim));
+            let img = if shim { names.shim } else { names.grub };
+            let path = format!("\\EFI\\{own}\\{img}");
+            let str = |x: &str| Value::Str(x.to_string());
+            let made = Value::Obj(vec![
+                ("description".into(), str(own)),
+                ("file".into(), str(&path)),
+                ("partition".into(), Value::Obj(vec![("device".into(), str(&part))])),
+            ]);
+            let target = self.names.mapping.target_of(&disk).unwrap_or(&disk);
+            let how = format!("make one, which goes first (efibootmgr --create --disk /dev/{target} --part {num} --label {own} --loader {})", shell_quote(&path));
+            (made, format!("a new entry for EFI/{own}'s loader, {path}, labelled {own:?}"), how)
+        };
+        if self.opts.no_nvram {
+            return Some(format!("--no-nvram: no boot entry is made. With the source's: {head}; load would make {what} first, the source's others after it in their order: {how}"));
+        }
+        let note = format!("{head}, so {what} is made first, the source's others after it in their order, EFI/{other}'s files left as they are");
+        self.own_first = Some((entry, format!("{what}, first: {head}")));
+        Some(note)
+    }
+
+    /// Why EFI/OTHER's loader on ESP, another system's, may find no menu or
+    /// system on the restored disks: the filesystem it reads is made empty,
+    /// the other system having been mounted nowhere, so not in the backup.
+    /// EFI/debian's grub.cfg says which one (`debian_grub_stub`); of any
+    /// other loader, each one made empty (or LUKS container that was closed)
+    /// may be it.  With whether it is known (by that grub.cfg) or a "may".
+    fn menu_not_restored(&self, other: &str, esp: &Value) -> Option<(String, bool)> {
+        let leaves = self.leaves();
+        let ty = |c: &Value| s(c, "type").unwrap_or_default();
+        let stub: Vec<&str> = esp
+            .at(&["contents", "debian_grub_stub", "search_uuids"])
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|_| other.eq_ignore_ascii_case("debian"))
+            .filter_map(Value::as_str)
+            .collect();
+        let searched = |c: &Value| {
+            s(c, "uuid").is_some_and(|u| stub.iter().any(|x| x.eq_ignore_ascii_case(&u)))
+        };
+        // (A pool's UUID is written another way in grub.cfg.)
+        if !stub.is_empty() && !leaves.iter().any(|(_, c)| searched(c) || ty(c) == "zfs_member") {
+            return Some((format!("its menu is on the filesystem {}, which load doesn't make", stub.join(", ")), true));
+        }
+        let empty: Vec<String> = leaves
+            .iter()
+            .filter(|(n, c)| match ty(c).as_str() {
+                "swap" | "vfat" | "msdos" => false,
+                "crypto_LUKS" => !self
+                    .layout
+                    .arr(&["storage", "dm_devices"])
+                    .iter()
+                    .filter_map(|d| s(d, "name"))
+                    .any(|d| self.sits_on(&d, n, 0)),
+                t if MADE_BY_ASSEMBLE.contains(&t) => false,
+                _ => !self.has_files(n, c),
+            })
+            .filter(|(_, c)| stub.is_empty() || searched(c))
+            .map(|(n, c)| format!("{n} ({})", ty(c)))
+            .collect();
+        if empty.is_empty() {
+            return None;
+        }
+        let what = if stub.is_empty() {
+            "its menu or system may have been on"
+        } else {
+            "its menu was on"
+        };
+        Some((format!("{what} {}, made empty: not mounted when the dump was made, so not in the backup", empty.join(", ")), !stub.is_empty()))
+    }
+
+    /// Ubuntu's grub-install (`a`, its argv: chroot T grub-install ...
+    /// --no-nvram) with the fallback path left alone, its loader being a
+    /// copy of OTHER, another system's (`others_fallback`):
+    /// `GRUB_KEEP_FALLBACK`.
+    fn grub_keep_fallback(&self, a: &[String], own: &str, other: &str) -> Cmd {
+        let (chroot, install) = a.split_at(2.min(a.len()));
+        let mut argv: Vec<&str> = chroot.iter().map(String::as_str).collect();
+        argv.extend(["sh", "-c", GRUB_KEEP_FALLBACK, "sh"]);
+        argv.extend(install.iter().map(String::as_str));
+        Cmd::new(&argv).why(format!(
+            "{} is a copy of {other}, not of EFI/{own}'s loader: another system's, so EFI/BOOT is left as restored (--no-extra-removable, when this grub-install's --help has it: Ubuntu's writes the fallback path by default)",
+            self.boot_names().fallback
+        ))
     }
 
     /// Whether the source's ESP had its fallback loader (EFI/BOOT/BOOTX64.EFI,
@@ -9415,16 +11312,7 @@ impl Builder<'_> {
         let (Some(fa), Some(fb)) = (find(a), find(b)) else {
             return false;
         };
-        let names = |x: &Value, y: &Value| {
-            s(x, "same_as")
-                .zip(s(y, "path"))
-                .is_some_and(|(x, y)| x.eq_ignore_ascii_case(&y))
-        };
-        names(fa, fb)
-            || names(fb, fa)
-            || s(fa, "same_as")
-                .zip(s(fb, "same_as"))
-                .is_some_and(|(x, y)| x.eq_ignore_ascii_case(&y))
+        esp_entries_same(fa, fb)
     }
 
     /// --removable for upstream GRUB, whose grub-install has no
@@ -9782,43 +11670,33 @@ impl Builder<'_> {
         out
     }
 
-    /// The directory under EFI/ the source's loader lives in ("debian").  Only
-    /// an entry on the layout's own disks can say: NVRAM outlives reinstalls,
-    /// and can list other disks' loaders and long-gone systems'.  The entry
-    /// that booted comes first, then `BootOrder`, then the rest; with none of
-    /// those, what's on the ESPs, GRUB's own (`grub_esp`, the one
-    /// --efi-directory names) first.
-    fn bootloader_id(&self) -> String {
-        let dir_of = |f: &str| {
-            let parts: Vec<&str> = f.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
-            // As the source spells it (BigLinux's EFI/BigLinux): FAT ignores
-            // case, but the plan says what the installer did.
-            (parts.len() >= 3
-                && parts[0].eq_ignore_ascii_case("EFI")
-                && !parts[1].eq_ignore_ascii_case("BOOT"))
-            .then(|| parts[1].to_string())
-        };
-        let mut wanted: Vec<String> = self
-            .layout
-            .str_at(&["boot", "efi", "boot_current"])
-            .map(str::to_string)
-            .into_iter()
-            .collect();
-        wanted.extend(
-            self.layout
-                .v
-                .at(&["boot", "efi", "boot_order"])
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|x| x.as_str().map(str::to_string)),
-        );
-        let rank = |e: &Value| {
-            s(e, "number")
-                .and_then(|n| wanted.iter().position(|w| *w == n))
-                .unwrap_or(usize::MAX)
-        };
-        let on_layout = |e: &Value| {
+    /// The directory under EFI/ the source's loader lives in ("debian"):
+    /// the one a boot entry names (`entry_bootloader_id`), else the ESP
+    /// scan's (`esp_bootloader_id`).  The generic GRUB step passes over an
+    /// entry's that is another system's (`others_vendor_dir`).
+    pub(crate) fn bootloader_id(&self) -> String {
+        self.entry_bootloader_id()
+            .unwrap_or_else(|| self.esp_bootloader_id())
+    }
+
+    /// The directory under EFI/ a boot entry names: `entry_efi_dirs`'s
+    /// first.
+    fn entry_bootloader_id(&self) -> Option<String> {
+        self.entry_efi_dirs().into_iter().next()
+    }
+
+    /// The source's `BootOrder`.
+    fn boot_order(&self) -> Vec<String> {
+        self.layout
+            .arr(&["boot", "efi", "boot_order"])
+            .iter()
+            .filter_map(|x| x.as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// The source's boot entries on the layout's own disks.
+    fn layout_entries(&self) -> Vec<&Value> {
+        let on_layout = |e: &&Value| {
             e.at(&["partition", "device"])
                 .and_then(Value::as_str)
                 .is_some_and(|part| {
@@ -9828,19 +11706,47 @@ impl Builder<'_> {
                         .any(|d| d.parts.iter().any(|p| p.name == part))
                 })
         };
-        let mut entries: Vec<&Value> = self
-            .layout
+        self.layout
             .arr(&["boot", "efi", "entries"])
             .iter()
-            .filter(|e| on_layout(e))
+            .filter(on_layout)
+            .collect()
+    }
+
+    /// The directories under EFI/ the boot entries name.  Only an entry on
+    /// the layout's own disks can say: NVRAM outlives reinstalls, and can
+    /// list other disks' loaders and long-gone systems'.  The entry that
+    /// booted comes first, then `BootOrder`, then the rest.  Spelled as the
+    /// entry spells it.
+    fn entry_efi_dirs(&self) -> Vec<String> {
+        let mut wanted: Vec<String> = self
+            .layout
+            .str_at(&["boot", "efi", "boot_current"])
+            .map(str::to_string)
+            .into_iter()
             .collect();
+        wanted.extend(self.boot_order());
+        let rank = |e: &Value| {
+            s(e, "number")
+                .and_then(|n| wanted.iter().position(|w| *w == n))
+                .unwrap_or(usize::MAX)
+        };
+        let mut entries = self.layout_entries();
         entries.sort_by_key(|e| rank(e));
-        if let Some(id) = entries
+        entries
             .iter()
-            .find_map(|e| e.get("file").and_then(Value::as_str).and_then(dir_of))
-        {
-            return id;
-        }
+            .filter_map(|e| e.get("file").and_then(Value::as_str).and_then(efi_dir_of))
+            .collect()
+    }
+
+    /// The directories under EFI/ holding the shim or GRUB image, in the
+    /// dump's order, each with those files, on the first ESP that has any,
+    /// GRUB's own (`grub_esp`, the one --efi-directory names) first; that
+    /// ESP's fallback loader (EFI/BOOT/BOOTX64.EFI), when it has one; and
+    /// its file list.  With none on any ESP, GRUB's own ESP's fallback and
+    /// file list.  A directory is spelled as the dump first lists it, and
+    /// matched without case (FAT's EFI/debian and EFI/Debian are one).
+    fn esp_loader_dirs(&self) -> EspLoaders<'_> {
         let n = self.boot_names();
         let (shim, grub) = (format!("/{}", n.shim), format!("/{}", n.grub));
         let esps = self.layout.arr(&["boot", "esps"]);
@@ -9851,22 +11757,253 @@ impl Builder<'_> {
                 .filter(|&(i, _)| i != first)
                 .map(|(_, e)| e),
         );
-        for esp in ordered {
-            let files = esp
-                .at(&["contents", "files"])
+        fn files_of(esp: Option<&Value>) -> Vec<&Value> {
+            esp.and_then(|e| e.at(&["contents", "files"]))
                 .and_then(Value::as_array)
                 .into_iter()
-                .flatten();
-            for path in files.filter_map(|f| f.get("path").and_then(Value::as_str)) {
+                .flatten()
+                .collect()
+        }
+        fn fallback_in<'v>(on_esp: &[&'v Value], fallback: &str) -> Option<&'v Value> {
+            on_esp
+                .iter()
+                .find(|f| s(f, "path").is_some_and(|p| p.eq_ignore_ascii_case(fallback)))
+                .copied()
+        }
+        let mut found: Vec<(String, Vec<&Value>)> = Vec::new();
+        for esp in ordered {
+            let on_esp = files_of(Some(esp));
+            for &f in &on_esp {
+                let Some(path) = f.get("path").and_then(Value::as_str) else {
+                    continue;
+                };
                 let low = path.to_ascii_lowercase();
-                if low.ends_with(&shim) || low.ends_with(&grub) {
-                    if let Some(id) = dir_of(path) {
-                        return id;
+                if !(low.ends_with(&shim) || low.ends_with(&grub)) {
+                    continue;
+                }
+                if let Some(id) = efi_dir_of(path) {
+                    match found.iter_mut().find(|(d, _)| d.eq_ignore_ascii_case(&id)) {
+                        Some((_, fs)) => fs.push(f),
+                        None => found.push((id, vec![f])),
                     }
                 }
             }
+            if !found.is_empty() {
+                let fallback = fallback_in(&on_esp, n.fallback);
+                return (found, fallback, on_esp);
+            }
         }
-        "debian".into()
+        let on_esp = files_of(esps.get(first));
+        (found, fallback_in(&on_esp, n.fallback), on_esp)
+    }
+
+    /// With no boot entry (`entry_bootloader_id`), the directory the ESP
+    /// says (`esp_loader_dirs`): the one holding the shim or GRUB image; of
+    /// several, by the steps below, never another system's directory when
+    /// the source's is named (user, 2026-12-13).  Spelled as the ESP
+    /// spells it.
+    fn esp_bootloader_id(&self) -> String {
+        let (found, fallback, _) = self.esp_loader_dirs();
+        let Some((first_found, _)) = found.first() else {
+            return "debian".into();
+        };
+        if found.len() == 1 {
+            return first_found.clone();
+        }
+        // Several: SparkyLinux's Calamares-made EFI/sparky and
+        // securebootfix's copy of it in EFI/debian (Debian's signed GRUB
+        // reads EFI/debian/grub.cfg), the dump listing EFI/debian first
+        // (Sys::list is case-sensitive); a stale directory beside the live
+        // one; or another system's loader on a shared ESP.  Nothing on the
+        // ESP says which is the source's for certain.  The rule (user,
+        // 2026-12-13): never another system's directory, even at the cost
+        // of a stale one of the source's own.  In this order:
+        let named = |among: &[&(String, Vec<&Value>)], name: &str| {
+            among
+                .iter()
+                .find(|(id, _)| id.eq_ignore_ascii_case(name))
+                .map(|(id, _)| id.clone())
+        };
+        let all: Vec<&(String, Vec<&Value>)> = found.iter().collect();
+        // GRUB_DISTRIBUTOR, when it is literal (no $ or backtick: Debian's
+        // own is `lsb_release ...`, Kali's and Fedora's run the shell, not
+        // known without running them).
+        let distributor = self
+            .layout
+            .str_at(&["boot", "grub", "default_grub", "GRUB_DISTRIBUTOR"])
+            .filter(|d| !d.contains(['$', '`']));
+        // 1. Calamares's: its grubcfg module writes its branding name
+        //    (bootloaderEntryName) as GRUB_DISTRIBUTOR, and its bootloader
+        //    module, unless its efiBootloaderId says another (KDE neon's
+        //    "neon", OpenMandriva's), passes the same name through
+        //    efi_label (`calamares_efi_label`: space, '/', '(' and ')'
+        //    made '_', '-', '_', '_', char by char) as --bootloader-id
+        //    (pearOS NiceC0re's 'pearOS NiceC0re' and EFI/pearOS_NiceC0re,
+        //    docs/design/pearos.md), so the directory spelled so is the
+        //    source's own, ahead of the one the os-release ID names
+        //    (pearOS's ID is "arch", and a real Arch's EFI/arch beside it
+        //    is another system's).  Matched without case.  Only a value
+        //    with one of those characters in it: a one-word value
+        //    (EndeavourOS's 'Arch') is step 4's.  A miss (an
+        //    efiBootloaderId of its own, a value grubcfg changed) falls
+        //    through to the steps below.  The os-release PRETTY_NAME is
+        //    not matched: where it would name the directory (pearOS's),
+        //    GRUB_DISTRIBUTOR does too.
+        if let Some(id) = distributor
+            .filter(|d| d.contains([' ', '/', '(', ')']))
+            .and_then(|d| named(&all, &calamares_efi_label(d)))
+        {
+            return id;
+        }
+        // 2. The one the os-release ID names (sparky, debian, kali, arch,
+        //    endeavouros), matched without case, of all of them: installers
+        //    name the directory after the system, so it is the source's
+        //    own.  A Debian's EFI/debian is never passed over for a
+        //    derivative's beside it holding Debian's signed shim (Kali's),
+        //    whatever the fallback loader is a copy of; nor for
+        //    GRUB_DISTRIBUTOR's first word, which can be the parent
+        //    distribution's (EndeavourOS's is 'Arch', its directory
+        //    EFI/endeavouros).  The cost: Arch installed with
+        //    --bootloader-id=GRUB, its GRUB also copied to EFI/BOOT, beside
+        //    a leftover EFI/arch gets the stale "arch", and its booting
+        //    fallback, a copy of EFI/GRUB's image, is not renewed: the
+        //    plan says so (`unrenewed_fallback`).
+        if let Some(id) = self
+            .layout
+            .str_at(&["os", "id"])
+            .and_then(|i| named(&all, i))
+        {
+            return id;
+        }
+        // 3. With no NVRAM entry, the firmware boots the fallback loader
+        //    (EFI/BOOT/BOOTX64.EFI): when it is a byte copy (esp_inventory's
+        //    same_as) of some directories' shim or GRUB, only those are
+        //    considered by steps 5 and 6.  That says what booted, not whose
+        //    it is (on a shared ESP it can be the other system's), so it
+        //    does not hide the directory step 4 names.
+        let mut cands = copied_by_fallback(&found, fallback);
+        if cands.is_empty() {
+            cands = all.clone();
+        }
+        // 4. The one GRUB_DISTRIBUTOR's first word names (of a value
+        //    without $ or backtick), of all of them: grub-install's default
+        //    bootloader id is its first word, lower-cased, so it is the
+        //    source's own too.
+        if let Some(id) = distributor
+            .and_then(|d| d.split_whitespace().next())
+            .and_then(|d| named(&all, d))
+        {
+            return id;
+        }
+        // Nothing names the source's directory from here on, and steps 5
+        // and 6 are guesses that can be another system's on a shared ESP
+        // (docs/design/sparky.md says which).
+        //
+        // 5. Not "debian" when another directory holds the same image as
+        //    EFI/debian (a copy of the installer's, as securebootfix's is).
+        //    Never reached by a source whose ID is "debian" while there is
+        //    an EFI/debian: step 2 took it.
+        if let Some((_, deb)) = cands
+            .iter()
+            .find(|(id, _)| id.eq_ignore_ascii_case("debian"))
+        {
+            if let Some((id, _)) = cands.iter().find(|(id, fs)| {
+                !id.eq_ignore_ascii_case("debian")
+                    && fs
+                        .iter()
+                        .any(|f| deb.iter().any(|g| esp_entries_same(f, g)))
+            }) {
+                return id.clone();
+            }
+        }
+        // 6. The first, in the dump's (case-sensitive) order.
+        //
+        // Spelled, as with one directory, as the ESP spells it, not as
+        // GRUB_DISTRIBUTOR or the os-release ID does: it is the name
+        // already on the disk.  FAT ignores case, so grub-install
+        // --bootloader-id and the fallback copy reach the same directory
+        // either way (Sparky's \EFI\Sparky\ entry and its EFI/sparky).
+        cands[0].0.clone()
+    }
+
+    /// With no boot entry (`entry_bootloader_id`), the directory, as the
+    /// ESP spells it, whose shim or GRUB the fallback loader (which is what
+    /// boots) is a byte copy of, when that is another of `esp_loader_dirs`
+    /// than ID's, and whether what it copies there is the GRUB image (not
+    /// only the shim; a directory whose GRUB it copies first): load writes
+    /// GRUB into EFI/ID and leaves the fallback as restored, since on a
+    /// shared ESP it can be another system's (docs/design/sparky.md).
+    /// Ubuntu's grub-install, which would overwrite it, is told not to
+    /// (`others_fallback`, which finds it too), but for a copy of a loader
+    /// in another directory by one of this system's names (`own_efi_dirs`).
+    fn unrenewed_fallback(&self, id: &str) -> Option<(String, bool)> {
+        if self.entry_bootloader_id().is_some() {
+            return None;
+        }
+        let (found, fallback, _) = self.esp_loader_dirs();
+        let fb = fallback?;
+        let copies = copied_by_fallback(&found, Some(fb));
+        if copies.iter().any(|(d, _)| d.eq_ignore_ascii_case(id)) {
+            return None;
+        }
+        let grub = format!("/{}", self.boot_names().grub);
+        let copies_grub = |fs: &[&Value]| {
+            fs.iter().any(|f| {
+                esp_entries_same(f, fb)
+                    && s(f, "path").is_some_and(|p| p.to_ascii_lowercase().ends_with(&grub))
+            })
+        };
+        copies
+            .iter()
+            .find(|(_, fs)| copies_grub(fs))
+            .or_else(|| copies.first())
+            .map(|(d, fs)| (d.clone(), copies_grub(fs)))
+    }
+
+    /// With no boot entry (`entry_bootloader_id`), whether the ESP's
+    /// fallback loader is there and a byte copy of no shim or GRUB under
+    /// EFI/ (`esp_loader_dirs`, EFI/ID's among them when it has one) nor
+    /// of anything under EFI/Microsoft (Windows's bootmgfw.efi): a source
+    /// whose GRUB lived only at the fallback path (grub-install
+    /// --removable), beside a stale directory or none.  Neither
+    /// `fallback_is_grub_copy` nor `renew`'s compare finds it a copy of
+    /// EFI/ID's GRUB, so it is left as restored, but by Ubuntu's
+    /// grub-install, which writes it (`grub_install_writes_fallback`).
+    fn fallback_left_alone(&self) -> bool {
+        if self.entry_bootloader_id().is_some() {
+            return false;
+        }
+        let (found, fallback, files) = self.esp_loader_dirs();
+        let Some(fb) = fallback else {
+            return false;
+        };
+        let windows = |p: &str| p.to_ascii_lowercase().starts_with("efi/microsoft/");
+        copied_by_fallback(&found, Some(fb)).is_empty()
+            && !s(fb, "same_as").is_some_and(|p| windows(&p))
+            && !files.iter().any(|f| {
+                s(f, "path").is_some_and(|p| windows(&p)) && esp_entries_same(f, fb)
+            })
+    }
+
+    /// Whether --reformat makes again the filesystem GRUB reads /boot from:
+    /// fstab's /boot, else its /, by the device each resolves to.  Yes when
+    /// the layout doesn't say.
+    fn reformat_reaches_grub(&self) -> bool {
+        let fstab = self.layout.arr(&["storage", "fstab"]);
+        let on = |m: &str| {
+            fstab
+                .iter()
+                .find(|e| s(e, "file").as_deref() == Some(m))
+                .and_then(|e| s(e, "resolves_to"))
+        };
+        let grub = on("/boot").or_else(|| on("/"));
+        self.opts
+            .reformats
+            .iter()
+            .any(|(m, _)| match (&grub, on(m)) {
+                (Some(g), Some(d)) => *g == d,
+                _ => true,
+            })
     }
 
     /// The source's boot entries on the restored disks, created in reverse
@@ -9874,15 +12011,7 @@ impl Builder<'_> {
     /// one at the front), each with its optional data.
     pub(crate) fn efi_entries(&mut self) -> Vec<Cmd> {
         let entries = self.layout.arr(&["boot", "efi", "entries"]).to_vec();
-        let order: Vec<String> = self
-            .layout
-            .v
-            .at(&["boot", "efi", "boot_order"])
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|x| x.as_str().map(str::to_string))
-            .collect();
+        let order = self.boot_order();
         let mut picked: Vec<&Value> = Vec::new();
         for n in &order {
             if let Some(e) = entries
@@ -9892,20 +12021,65 @@ impl Builder<'_> {
                 picked.push(e);
             }
         }
+        // This system's entry first, where the source's first one starts
+        // another system's loader with nothing to start (`put_own_first`):
+        // made last, so it goes first.
+        let first = self.own_first.clone();
+        if let Some((e, _)) = &first {
+            let n = s(e, "number");
+            picked.retain(|p| n.is_none() || s(p, "number") != n);
+            picked.insert(0, e);
+        }
+        // A healed restore (bko-stick-restore: a new disk in place of one
+        // the backup's machine had lost): the source's entries name the
+        // lost disk's ESP, which no disk of the layout has, and the ESP
+        // fstab mounts in its place has none of them.  Each such entry
+        // whose loader that ESP holds is made on it (`lost_esp_entry`);
+        // never where the source has an entry for it already.
+        let lost_to = self.lost_esp_target(&picked);
+        // Of one lost ESP only: the PARTUUID of the first such entry in the
+        // boot order (the lost disk's entries share it).
+        let lost_uuid: Option<String> = lost_to.as_ref().and_then(|to| {
+            picked
+                .iter()
+                .find(|e| self.lost_esp_entry(e, to).is_some())
+                .and_then(|e| e.at(&["partition", "uuid"]).and_then(Value::as_str))
+                .map(str::to_ascii_lowercase)
+        });
         let mut out = Vec::new();
         let proxmox_sd = self.proxmox_systemd_boot_esps();
         // The (disk, partition, loader)s NVRAM's old copies were deleted for
         // already: a second source entry for the same loader (another
         // kernel command line) mustn't delete the first one made.
         let mut deduped: Vec<(String, u32, String)> = Vec::new();
+        // The dump's partitions an entry is made for.
+        let mut made: Vec<String> = Vec::new();
         for e in picked.into_iter().rev() {
             let desc = s(e, "description").unwrap_or_default();
+            let mut lost = lost_to.as_ref().and_then(|to| self.lost_esp_entry(e, to));
+            let uuid = e
+                .at(&["partition", "uuid"])
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if let (Some(to), Some(first)) = (&lost, &lost_uuid) {
+                if !uuid.eq_ignore_ascii_case(first) {
+                    let file = s(e, "file").unwrap_or_default();
+                    self.notes.push(format!("UEFI entry {desc:?} ({file}) names the ESP {uuid}, which no disk of the backup has: not recreated (only the entries of {first}, the first such ESP in the boot order, are made on {to})"));
+                    lost = None;
+                }
+            }
             let (Some(file), Some(part)) = (
                 s(e, "file"),
-                e.at(&["partition", "device"]).and_then(Value::as_str),
+                e.at(&["partition", "device"])
+                    .and_then(Value::as_str)
+                    .or(lost.as_deref()),
             ) else {
                 continue;
             };
+            if let Some(to) = &lost {
+                self.notes.push(format!("UEFI entry {desc:?} ({file}) names the ESP {uuid}, which no disk of the backup has: made on {to}, the ESP the stick's heal put on the disk it added (fstab's {}), where grub-install writes that loader", self.grub_efi_written.as_ref().map_or("/boot/efi", |w| w.0.as_str())));
+            }
             // proxmox-boot-tool init's bootctl install makes this one (the
             // same partition and file) itself: not made twice.
             if proxmox_sd.iter().any(|d| d == part)
@@ -9974,12 +12148,101 @@ impl Builder<'_> {
                 }
                 None => {}
             }
-            out.push(Cmd {
+            made.push(part.to_string());
+            let mut c = Cmd {
                 argv: a,
                 ..Cmd::default()
-            });
+            };
+            if let Some((f, why)) = &first {
+                if std::ptr::eq(e, f) {
+                    c = c.why(why.clone());
+                }
+            }
+            out.push(c);
+        }
+        // The source's entry for its /boot/efi named the missing disk's
+        // partition, which the dump can't place (load/espdir.rs).
+        if let Some((dev, to, _)) = self.tree_esp_for_boot_efi() {
+            if !made.contains(&dev) {
+                self.notes.push(format!("no UEFI boot entry is made for {to}, the ESP copy {dev} that takes the place of the missing disk's: the source has none for it. If the firmware doesn't start the restored system by itself, choose that disk in its boot menu"));
+            }
         }
         out
+    }
+
+    /// The ESP (a partition of the layout's, by its source name) that takes
+    /// a lost disk's in a healed restore: the vfat partition fstab mounts
+    /// where the boot stage's grub-install writes (`grub_efi_written`), by
+    /// a line bko-stick-stacks' healer re-pointed to the disk it added
+    /// (`"added_by_heal": true`, beside its `resolves_to`), on a disk
+    /// restored onto, when none of PICKED (the source's entries
+    /// `efi_entries` makes) names it.  Nothing without that marker: a whole
+    /// restore's device-null entries (old installs, other disks, firmware's
+    /// "UEFI OS") are left as ever.  Not on a degraded build, whose
+    /// /boot/efi resolves to nothing (`tree_esp_for_boot_efi`;
+    /// bko-stick-restore makes its entries).  Only where load's boot stage
+    /// runs grub-install into a directory of this system's own: a healed
+    /// restore of a system load keeps the ESP's loader for (Fedora's and
+    /// RHEL's shim, NixOS and Guix, systemd-boot) gets no entry here.
+    fn lost_esp_target(&self, picked: &[&Value]) -> Option<String> {
+        let (dir, _, _) = self.grub_efi_written.as_ref()?;
+        let dir = dir.trim_end_matches('/');
+        let part = self.layout.arr(&["storage", "fstab"]).iter().find_map(|e| {
+            (matches!(s(e, "type").as_deref(), Some("vfat"))
+                && s(e, "file").is_some_and(|f| f.trim_end_matches('/') == dir)
+                && e.get("added_by_heal").and_then(Value::as_bool) == Some(true))
+            .then(|| s(e, "resolves_to"))
+            .flatten()
+        })?;
+        let disk = self
+            .layout
+            .disks
+            .iter()
+            .find(|d| d.parts.iter().any(|p| p.name == part))?;
+        self.names.mapping.target_of(&disk.name)?;
+        let named = picked.iter().any(|e| {
+            e.at(&["partition", "device"]).and_then(Value::as_str) == Some(part.as_str())
+        });
+        (!named).then_some(part)
+    }
+
+    /// The partition TO (`lost_esp_target`) when E, a source entry, names a
+    /// GPT partition on no disk of the layout (its device null, its
+    /// PARTUUID none of the layout's) and a loader the boot stage's
+    /// grub-install writes on TO: EFI/ID's GRUB, and its shim where that
+    /// goes too, ID being this system's own directory.  (So never
+    /// Windows's, nor a fallback or another system's loader.)
+    fn lost_esp_entry(&self, e: &Value, to: &str) -> Option<String> {
+        let norm = super::efidedupe::norm_path;
+        if e.at(&["partition", "device"]).is_some_and(|d| !d.is_null())
+            || e.at(&["partition", "table"]).and_then(Value::as_str) != Some("gpt")
+        {
+            return None;
+        }
+        let uuid = e.at(&["partition", "uuid"]).and_then(Value::as_str)?;
+        let on_layout = self.layout.disks.iter().any(|d| {
+            d.parts
+                .iter()
+                .any(|p| p.uuid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(uuid)))
+        });
+        if on_layout {
+            return None;
+        }
+        let path = norm(&s(e, "file")?);
+        // EFI\ID\NAME exactly: grub-install writes nothing deeper.
+        let parts: Vec<&str> = path.split('\\').collect();
+        let [efi, dir, name] = parts[..] else {
+            return None;
+        };
+        if efi != "efi" || dir == "boot" {
+            return None;
+        }
+        let n = self.boot_names();
+        let (_, id, shim) = self.grub_efi_written.as_ref()?;
+        (dir.eq_ignore_ascii_case(id)
+            && !dir.eq_ignore_ascii_case("microsoft")
+            && (name.eq_ignore_ascii_case(n.grub) || (*shim && name.eq_ignore_ascii_case(n.shim))))
+        .then(|| to.to_string())
     }
 
     /// `refind_linux.conf` (`boot.refind.linux_conf`) is kept as restored, so
@@ -10203,7 +12466,12 @@ impl Builder<'_> {
         // A snap's namespace has the target under /var/lib/snapd/hostfs as
         // well: every mount point whose path ends in the target's goes.
         // With nothing mounted at the target itself, so too every mount
-        // under such a path, deepest first.
+        // under such a path, deepest first.  The process a namespace is
+        // entered by may be a short-lived one (a udev worker) gone before
+        // nsenter opens its namespace ("cannot open /proc/PID/ns/mnt"):
+        // the namespace counts as done only if that process is still in it
+        // afterwards, else the next process in it (udevd itself) does it
+        // again (ImgTest2 ubuntu24+img, 2026-12-15: the pool stayed busy).
         let qt = shell_quote(t);
         let ns_script = if qt == *t && !t.bytes().any(|b| matches!(b, b'.' | b'^')) {
             let at = if rooted {
@@ -10220,9 +12488,10 @@ impl Builder<'_> {
                  at() {{ {at}; }}; \
                  for f in /proc/[0-9]*/mountinfo; do grep -q '{t}[ /]' \"$f\" 2>/dev/null || continue; \
                  p=${{f#/proc/}}; p=${{p%/mountinfo}}; ns=$(readlink /proc/$p/ns/mnt) || continue; \
-                 case $seen in *\" $ns \"*) continue;; esac; seen=\"$seen$ns \"; \
+                 case $seen in *\" $ns \"*) continue;; esac; \
                  echo \"unmounting {t} in $ns (pid $p, $(cat /proc/$p/comm))\"; \
-                 for m in $(at <\"$f\"); do nsenter -t \"$p\" -m umount --recursive \"$m\" || true; done; done; \
+                 for m in $(at <\"$f\"); do nsenter -t \"$p\" -m umount --recursive \"$m\" || true; done; \
+                 [ \"$(readlink /proc/$p/ns/mnt 2>/dev/null)\" != \"$ns\" ] || seen=\"$seen$ns \"; done; \
                  awk '{{ for (i = 7; i < NF; i++) if ($i == \"-\") {{ if ($(i + 1) == \"nsfs\" && $4 ~ /^mnt:\\[/) print $4, $5; break }} }}' /proc/self/mountinfo | \
                  while read -r ns b; do case $seen in *\" $ns \"*) continue;; esac; seen=\"$seen$ns \"; \
                  ms=$(nsenter --mount=\"$b\" cat /proc/self/mountinfo | at); [ -n \"$ms\" ] || continue; \
@@ -10240,9 +12509,10 @@ impl Builder<'_> {
                  at() {{ {at}; }}; \
                  for f in /proc/[0-9]*/mountinfo; do grep -Fq -- \"$t\" \"$f\" 2>/dev/null || continue; \
                  p=${{f#/proc/}}; p=${{p%/mountinfo}}; ns=$(readlink /proc/$p/ns/mnt) || continue; \
-                 case $seen in *\" $ns \"*) continue;; esac; seen=\"$seen$ns \"; \
+                 case $seen in *\" $ns \"*) continue;; esac; \
                  echo \"unmounting $t in $ns (pid $p, $(cat /proc/$p/comm))\"; \
-                 at <\"$f\" | while IFS= read -r m; do nsenter -t \"$p\" -m umount --recursive \"$m\" || true; done; done; \
+                 at <\"$f\" | while IFS= read -r m; do nsenter -t \"$p\" -m umount --recursive \"$m\" || true; done; \
+                 [ \"$(readlink /proc/$p/ns/mnt 2>/dev/null)\" != \"$ns\" ] || seen=\"$seen$ns \"; done; \
                  awk '{{ for (i = 7; i < NF; i++) if ($i == \"-\") {{ if ($(i + 1) == \"nsfs\" && $4 ~ /^mnt:\\[/) print $4, $5; break }} }}' /proc/self/mountinfo | \
                  while read -r ns b; do case $seen in *\" $ns \"*) continue;; esac; seen=\"$seen$ns \"; \
                  ms=$(nsenter --mount=\"$b\" cat /proc/self/mountinfo | at); [ -n \"$ms\" ] || continue; \
@@ -10329,10 +12599,13 @@ pub(crate) enum OptionalData {
     Bytes(Vec<u8>),
 }
 
-/// The LUKS2 content C's first keyslot that no token names (a passphrase's
-/// or a key file's), or Null when every one is a token's.
+/// The LUKS2 content C's only keyslot that deepin's `TOKEN` and no other
+/// token names, its typed passphrase's; else the first that no token names
+/// (a passphrase's or a key file's, which on deepin its owner added); else
+/// Null: every one is a token's, or which is the passphrase's can't be told.
 pub(crate) fn luks_passphrase_keyslot(c: &Value) -> Value {
-    let bound: Vec<String> = c
+    // (keyslot, the type of a token that names it)
+    let bound: Vec<(String, Option<String>)> = c
         .get("tokens")
         .and_then(Value::as_array)
         .into_iter()
@@ -10340,20 +12613,40 @@ pub(crate) fn luks_passphrase_keyslot(c: &Value) -> Value {
         .flat_map(|t| {
             t.get("keyslots")
                 .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default()
-        })
-        .filter_map(|k| {
-            k.as_str()
-                .map(str::to_string)
-                .or_else(|| k.as_u64().map(|n| n.to_string()))
+                .into_iter()
+                .flatten()
+                .filter_map(|k| {
+                    k.as_str()
+                        .map(str::to_string)
+                        .or_else(|| k.as_u64().map(|n| n.to_string()))
+                })
+                .map(|k| (k, s(t, "type")))
         })
         .collect();
-    c.get("keyslots")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|k| s(k, "id").is_none_or(|id| !bound.contains(&id)))
+    let slots = || {
+        c.get("keyslots")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+    };
+    // The types of the tokens that name the keyslot K.
+    let named_by = |k: &Value| -> Vec<Option<&str>> {
+        let id = s(k, "id");
+        bound
+            .iter()
+            .filter(|(b, _)| Some(b) == id.as_ref())
+            .map(|(_, t)| t.as_deref())
+            .collect()
+    };
+    let mut typed = slots().filter(|k| {
+        let by = named_by(k);
+        !by.is_empty() && by.iter().all(|t| *t == Some(crate::deepin::TOKEN))
+    });
+    if let (Some(k), None) = (typed.next(), typed.next()) {
+        return k.clone();
+    }
+    slots()
+        .find(|k| named_by(k).is_empty())
         .cloned()
         .unwrap_or(Value::Null)
 }
@@ -10507,6 +12800,49 @@ const LILO_COPY_SUFFIX: &str = ".bko-holt";
 /// 512, less its NUL): a longer append= it refuses, a longer line it cuts.
 const LILO_CMDLINE_MAX: usize = 511;
 
+/// Whether H is a number as lilo writes root= into the kernel's command
+/// line (bsect_common's `root=%x`): 1 to 8 hex digits.
+fn lilo_hex(h: &str) -> bool {
+    (1..=8).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The block majors a driver that asks for any gets: register_blkdev(0,
+/// ..) takes the first free one from 254 down (block/genhd.c), within
+/// devices.txt's 240-254 for local use.  `virtio_blk`'s is one, 254 under
+/// one kernel and 253 under another, as other such drivers load first.
+const DYNAMIC_BLOCK_MAJORS: std::ops::RangeInclusive<u64> = 240..=254;
+
+/// BLOCK_EXT_MAJOR (include/linux/major.h): the extended block major,
+/// whose minors the kernel hands out in discovery order (NVMe partitions,
+/// sd partitions past 15, mmcblk past 7), so a number in it may name
+/// another device on the restored hardware (a second NVMe found first).
+const BLOCK_EXT_MAJOR: u64 = 259;
+
+/// Whether lilo's `root=HEX` (glibc's makedev of the device's st_rdev where
+/// lilo ran) is the device the source's kernel numbers DEVNO
+/// (major, minor), so the map's number alone finds the same / on the
+/// restored machine: the same minor, and the same major, or two dynamic
+/// majors (`DYNAMIC_BLOCK_MAJORS`) when no other device in the dump
+/// (OTHERS, every device's devno, DEVNO's included or not) has HEX's own
+/// major:minor, since lilo may have run under another kernel than the one
+/// dumped (Slackware's installer: virtio_blk 254 there, 253 under the huge
+/// kernel).  The minor is the device's place on its driver's disks (vda2
+/// 2, vdb2 18), which a renumbered major keeps.  Never for
+/// `BLOCK_EXT_MAJOR`, on either side: its minors are discovery order.
+fn lilo_hex_is(h: &str, (ma, mi): (u64, u64), others: &[(u64, u64)]) -> bool {
+    let Some(n) = lilo_hex(h).then(|| u64::from_str_radix(h, 16).ok()).flatten() else {
+        return false;
+    };
+    let (hma, hmi) = ((n >> 8) & 0xfff, (n & 0xff) | ((n >> 12) & 0xf_ff00));
+    if hma == BLOCK_EXT_MAJOR || ma == BLOCK_EXT_MAJOR || hmi != mi {
+        return false;
+    }
+    hma == ma
+        || (DYNAMIC_BLOCK_MAJORS.contains(&hma)
+            && DYNAMIC_BLOCK_MAJORS.contains(&ma)
+            && !others.contains(&(hma, hmi)))
+}
+
 /// Whether lilo writes this root= as a device number (bsect.c's
 /// `bsect_common)`: any but `current`, /dev/mapper/..., LABEL= and UUID=,
 /// which go through as text.  Only /dev/ paths are rewritten here.
@@ -10541,7 +12877,14 @@ fn lilo_dump_items(v: &Value) -> Option<Vec<crate::boot::LiloItem>> {
 /// one it has, else the global one it inherits (an image's append= replaces
 /// the global one in lilo), so other images, which may have other roots,
 /// keep theirs.  Images with literal=, or a root= already in append= or
-/// addappend=, are left as they are.
+/// addappend=, are left as they are.  So is STOCK, the image the source
+/// booted when its command line is the one lilo makes from a stock
+/// lilo.conf, with root= only as the number (`lilo_stock_image`), and its
+/// root= has the source's number (NUMBER, below): the map then gives its
+/// kernel the source's line, byte for byte, and the source's number, which
+/// the restored kernel gives the same device.  A source whose line also
+/// has a root= by name (Slackware's installer as the test guests' bootstrap
+/// runs it, or a map from an earlier bko-holt load) gets it again.
 ///
 /// lilo also opens the devices boot=, disk=, root=, table=,
 /// raid-extra-boot= and other= name when it runs, in the rescue, where the
@@ -10569,6 +12912,7 @@ fn lilo_root_copy(
     lilo: &Value,
     rescue: &dyn Fn(&str) -> Option<String>,
     number: &dyn Fn(&str) -> Option<String>,
+    stock: Option<&Value>,
 ) -> Result<Option<LiloCopy>, String> {
     use crate::boot::lilo_get;
     let conf = s(lilo, "conf").unwrap_or_else(|| crate::boot::LILO_CONF.into());
@@ -10585,6 +12929,7 @@ fn lilo_root_copy(
     let mut added: Vec<String> = Vec::new();
     let mut renamed: Vec<String> = Vec::new();
     let mut numbered: Vec<String> = Vec::new();
+    let mut unnamed: Vec<String> = Vec::new();
     for img in lilo
         .get("images")
         .and_then(Value::as_array)
@@ -10614,7 +12959,16 @@ fn lilo_root_copy(
                 Some(i) => its[i].1.clone(),
                 None => g("append"),
             };
-            if !has_root(append.as_deref()) && !has_root(lilo_get(&its, "addappend")) {
+            // The source booted it with lilo's line from a stock lilo.conf
+            // (root= only as the number), and the copy gives lilo that
+            // number: the map gets the source's line as it was.
+            let as_source = stock == Some(img)
+                && kernel_dev_path(root.trim())
+                && number(root.trim()).is_some();
+            if as_source && !has_root(append.as_deref()) && !has_root(lilo_get(&its, "addappend")) {
+                let label = lilo_get(&its, "label").unwrap_or(&path).to_string();
+                unnamed.push(format!("{label}: root={}", md_name(&root)));
+            } else if !has_root(append.as_deref()) && !has_root(lilo_get(&its, "addappend")) {
                 let dev = md_name(&root);
                 let new = match append.as_deref() {
                     Some(a) if !a.trim().is_empty() => format!("{a} root={dev}"),
@@ -10745,7 +13099,7 @@ fn lilo_root_copy(
         );
     }
     rename("", &mut global, None);
-    if added.is_empty() && renamed.is_empty() && numbered.is_empty() {
+    if added.is_empty() && renamed.is_empty() && numbered.is_empty() && unnamed.is_empty() {
         return Ok(None);
     }
     // lilo_items reads no escapes or variables, so an item with a quote, a
@@ -10787,6 +13141,7 @@ fn lilo_root_copy(
         added,
         renamed,
         numbered,
+        unnamed,
     };
     let mut text = format!(
         "# bko-holt load: {conf} {}; lilo is run on this copy, then it is removed\n",
@@ -10802,14 +13157,16 @@ fn lilo_root_copy(
 
 /// `lilo_root_copy`'s copy of lilo.conf: its text, each `LABEL: root=DEV`
 /// added to an append=, each device named as the rescue names it
-/// (`boot=/dev/vda as /dev/vdb`), and each root= given as the source's
-/// device number (`Linux's root=/dev/vda2 as 0xfe02`).
+/// (`boot=/dev/vda as /dev/vdb`), each root= given as the source's
+/// device number (`Linux's root=/dev/vda2 as 0xfe02`), and each
+/// `LABEL: root=DEV` not added, as the source's command line has none.
 #[derive(Debug, PartialEq)]
 struct LiloCopy {
     text: String,
     added: Vec<String>,
     renamed: Vec<String>,
     numbered: Vec<String>,
+    unnamed: Vec<String>,
 }
 
 impl LiloCopy {
@@ -10834,6 +13191,12 @@ impl LiloCopy {
                 self.numbered.join(", ")
             ));
         }
+        if !self.unnamed.is_empty() {
+            w.push(format!(
+                "with no root= by name added to append= where the source's command line has none ({})",
+                self.unnamed.join(", ")
+            ));
+        }
         w.join(" and ")
     }
 }
@@ -10855,6 +13218,77 @@ impl Builder<'_> {
         self.names.dev(&src).filter(|t| md_name(t) != md_name(p))
     }
 
+    /// The source's kernel command line as the dump recorded it, word by
+    /// word (boot.cmdline.words; none in a dump that has no boot.cmdline).
+    fn cmdline_words(&self) -> Vec<&str> {
+        self.layout
+            .arr(&["boot", "cmdline", "words"])
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .collect()
+    }
+
+    /// The image of the dump's boot.lilo the source booted: LILO is the
+    /// loader, and the image's label (else its file's name) is the command
+    /// line's BOOT_IMAGE=.  None when the dump says neither.
+    fn lilo_booted(&self) -> Option<&Value> {
+        let words = self.cmdline_words();
+        let booted = words
+            .iter()
+            .find_map(|w| w.strip_prefix("BOOT_IMAGE="))
+            .filter(|_| self.layout.str_at(&["boot", "loader", "name"]) == Some("lilo"))?;
+        self.layout
+            .v
+            .at(&["boot", "lilo", "images"])
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|i| {
+                s(i, "kind").as_deref() != Some("other")
+                    && s(i, "label")
+                        .or_else(|| s(i, "path").and_then(|p| p.rsplit('/').next().map(str::to_string)))
+                        .as_deref()
+                        == Some(booted)
+            })
+    }
+
+    /// The image the source booted (`lilo_booted`) when its command line
+    /// is the one lilo makes from a stock lilo.conf: one root=, lilo's
+    /// `root=HEX` (bsect_common's), and no root= by name after it, as
+    /// Slackware's own lilo writes it after a kernel update.  For
+    /// `lilo_root_copy`, which then adds no root= by name to its append=,
+    /// so the map's number alone finds /.  So HEX must be the device the
+    /// image's root= names now (`lilo_hex_is`): lilo.conf's root= changed
+    /// and lilo run again, with the dump taken before the reboot, the line
+    /// still has the old device's number, which the copy would keep.
+    /// None when the dump has no command line (an older dump, or one with
+    /// no boot.cmdline), the line has a root= by name, or HEX can't be
+    /// checked against the dump's devno, isn't that device, or is in major
+    /// 259, whose minors are discovery order: root= by name is added as
+    /// before.
+    fn lilo_stock_image(&self) -> Option<&Value> {
+        let roots: Vec<&str> = self
+            .cmdline_words()
+            .into_iter()
+            .filter_map(|w| w.strip_prefix("root="))
+            .collect();
+        let [h] = roots.as_slice() else {
+            return None;
+        };
+        let image = self.lilo_booted()?;
+        let root = s(image, "root").or_else(|| self.layout.str_at(&["boot", "lilo", "root"]).map(str::to_string))?;
+        let root = root.trim();
+        (kernel_dev_path(root) && lilo_numbers_root(root))
+            .then(|| self.source_devno(root))
+            .flatten()
+            .filter(|&d| {
+                let all: Vec<(u64, u64)> = self.dump_devnos().into_iter().map(|(_, d)| d).collect();
+                lilo_hex_is(h, d, &all)
+            })
+            .map(|_| image)
+    }
+
     /// The device number the source's /boot/map has for lilo.conf's root=
     /// source device P, as lilo.conf takes a number (`0xfe02`), for
     /// `lilo_root_copy`.  The source's lilo wrote it where it ran, which may
@@ -10866,51 +13300,45 @@ impl Builder<'_> {
     /// the source's kernel gave it (the dump's devno), what the source's
     /// lilo would write when run there.  None when the dump has neither.
     fn lilo_root_number(&self, p: &str) -> Option<String> {
-        let words: Vec<&str> = self
-            .layout
-            .arr(&["boot", "cmdline", "words"])
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .collect();
+        let words = self.cmdline_words();
         let lilo = self.layout.v.at(&["boot", "lilo"])?;
-        let booted = words
-            .iter()
-            .find_map(|w| w.strip_prefix("BOOT_IMAGE="))
-            .filter(|_| self.layout.str_at(&["boot", "loader", "name"]) == Some("lilo"));
-        let image = booted.and_then(|b| {
-            lilo.get("images")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .find(|i| {
-                    s(i, "kind").as_deref() != Some("other")
-                        && s(i, "label")
-                            .or_else(|| {
-                                s(i, "path").and_then(|p| p.rsplit('/').next().map(str::to_string))
-                            })
-                            .as_deref()
-                            == Some(b)
-                })
-        });
-        let root = image.and_then(|i| s(i, "root").or_else(|| s(lilo, "root")));
+        let root = self
+            .lilo_booted()
+            .and_then(|i| s(i, "root").or_else(|| s(lilo, "root")));
         // bsect_common's `root=%x`, the first root= on the line: after it
         // only the append= the user gave.
         let hex = words
             .iter()
             .find_map(|w| w.strip_prefix("root="))
-            .filter(|h| (1..=8).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_hexdigit()));
+            .filter(|h| lilo_hex(h));
         if let (Some(r), Some(h)) = (root, hex) {
             if md_name(&r) == md_name(p) {
                 return Some(format!("0x{}", h.to_ascii_lowercase()));
             }
         }
+        let (ma, mi) = self.source_devno(p)?;
+        // glibc's makedev, as lilo's int st_rdev holds it.
+        (ma <= 0xfff && mi <= 0xf_ffff)
+            .then(|| format!("0x{:x}", ((mi & 0xf_ff00) << 12) | (ma << 8) | (mi & 0xff)))
+    }
+
+    /// The major:minor the source's kernel gave source device P (a kernel
+    /// name), from the dump's devno; None when the dump has none for it.
+    fn source_devno(&self, p: &str) -> Option<(u64, u64)> {
         let src = self
             .names
             .src_of_path(&md_name(p))
             .or_else(|| self.names.src_of_path(p))?;
-        let devno = self
-            .layout
+        self.dump_devnos()
+            .into_iter()
+            .find(|(n, _)| *n == src)
+            .map(|(_, d)| d)
+    }
+
+    /// Every disk's and partition's name and major:minor in the dump
+    /// (storage.disks' devno), those with a devno that reads.
+    fn dump_devnos(&self) -> Vec<(String, (u64, u64))> {
+        self.layout
             .arr(&["storage", "disks"])
             .iter()
             .flat_map(|d| {
@@ -10921,13 +13349,12 @@ impl Builder<'_> {
                         .flatten(),
                 )
             })
-            .find(|d| s(d, "name").as_deref() == Some(src.as_str()))
-            .and_then(|d| s(d, "devno"))?;
-        let (ma, mi) = devno.split_once(':')?;
-        let (ma, mi): (u64, u64) = (ma.parse().ok()?, mi.parse().ok()?);
-        // glibc's makedev, as lilo's int st_rdev holds it.
-        (ma <= 0xfff && mi <= 0xf_ffff)
-            .then(|| format!("0x{:x}", ((mi & 0xf_ff00) << 12) | (ma << 8) | (mi & 0xff)))
+            .filter_map(|d| {
+                let devno = s(d, "devno")?;
+                let (ma, mi) = devno.split_once(':')?;
+                Some((s(d, "name")?, (ma.parse().ok()?, mi.parse().ok()?)))
+            })
+            .collect()
     }
 
     /// Whether source device P (a kernel name) is the name its target has
@@ -11765,8 +14192,10 @@ impl Builder<'_> {
     /// number, or a device lilo opens (boot=, disk=, root=, other=, ...) is
     /// one the rescue names otherwise (`lilo_root_copy`), both run with -C on
     /// a copy of lilo.conf
-    /// that gives the kernel root= by name too and lilo the rescue's names,
-    /// removed after; the user's lilo.conf stays as restored.
+    /// that gives lilo root= as the source's number and the rescue's names,
+    /// and the kernel root= by name too unless the source booted that image
+    /// with lilo's stock line (`lilo_stock_image`), removed after; the
+    /// user's lilo.conf stays as restored.
     fn lilo_cmds(&mut self, t: &str) -> Vec<Cmd> {
         let Some(lilo) = self
             .layout
@@ -11829,6 +14258,7 @@ impl Builder<'_> {
         // lilo opens boot=, disk=, root= and other= here, not at boot.
         let rescue = |p: &str| self.rescue_name(p);
         let number = |p: &str| self.lilo_root_number(p);
+        let stock = self.lilo_stock_image();
         // lilo keeps the boot sector it overwrites in /boot/boot.NNNN, NNNN
         // boot='s device number here (the rescue's vdb, FE10), a file the
         // source doesn't have; the source's own backup came back with
@@ -11836,7 +14266,7 @@ impl Builder<'_> {
         // backup= or force-backup= in the config (lilo.c, raid.c), and
         // make_backup writes nothing to /dev/null (a 1:3 character device).
         let nb = "-S /dev/null: no backup of the boot sector it overwrites, which lilo would name /boot/boot.NNNN after boot='s device number in the rescue, a file the source never had (its own came back with /boot)";
-        match lilo_root_copy(&lilo, &rescue, &number) {
+        match lilo_root_copy(&lilo, &rescue, &number, stock) {
             Err(p) => {
                 self.problems.push(format!("LILO: {p}"));
                 Vec::new()
@@ -11864,6 +14294,12 @@ impl Builder<'_> {
                     why.push(format!(
                         "with root= as the device number the source's map has ({}): lilo writes a root=/dev/... into the map as the number the rescue kernel gives that device, here the target's, and a number as it is",
                         c.numbered.join(", ")
+                    ));
+                }
+                if !c.unnamed.is_empty() {
+                    why.push(format!(
+                        "with no root= by name added to append= ({}): the source booted it with lilo's line from {conf} as it is, root= only as that number, which the restored kernel gives the same device, so the map gives it the source's line",
+                        c.unnamed.join(", ")
                     ));
                 }
                 vec![

@@ -139,6 +139,14 @@ bs2_source_reuse() {
     done
     cp "$BS2_PREP_DIR/dumps/src.json" "$R/dumps/src.json" ||
         { say "note: source: a boot of its own (no dump in $BS2_PREP_DIR)"; BS2_PREP_DIR="" BS2_PREP_SNAP=""; return 1; }
+    # The LUKS2 headers its dump kept (deepin's; ht1.sh's phase_source copies a booted
+    # source's), kept with the preparation: beside the layout, where load looks for them.
+    rm -f "$S"/luks2-header-*.img
+    if compgen -G "$BS2_PREP_DIR/luks-headers/luks2-header-*.img" >/dev/null; then
+        cp "$BS2_PREP_DIR"/luks-headers/luks2-header-*.img "$S/" ||
+            { say "note: source: a boot of its own (its kept LUKS2 headers not copied from $BS2_PREP_DIR)"; BS2_PREP_DIR="" BS2_PREP_SNAP=""; return 1; }
+        ok "the source's kept LUKS2 headers copied beside the layout, from its preparation: $(cd "$S" && echo luks2-header-*.img)"
+    fi
     # Its records, as its own boot would have left them (ostree's too, when it has them).
     rm -f "$R/logs/source-ostree"*.txt "$R/logs/source-rollback-bootstate.txt"
     for f in "$BS2_PREP_DIR"/logs/source-*; do [[ ! -f $f ]] || cp "$f" "$R/logs/"; done
@@ -618,7 +626,7 @@ bs2_phase_after() {  # P
 # copied to R/dst-I.qcow2 first.  Nothing of the run's may hold a device: its
 # QEMU and qemu-nbd go now (ht_free, as ht_end does next).  Then each is freed.
 bs2_dst_release() {
-    ((${#BS2_ZDEV[@]})) || return 0
+    ((${#BS2_ZDEV[@]})) || { bs2_keep_room; return 0; }
     local j dev keep=1 out
     if [[ -n ${over:-} ]] || { [[ ${code:-1} == 0 ]] && [[ " ${PHASES[*]} " == *" ${HT_DONE_PHASE:-verify} "* ]]; }; then keep=0; fi
     ht_free "$R" "$GV" "$HT_MODE" || bs2_zram_log "release: ht_free: R is still held"
@@ -636,6 +644,43 @@ bs2_dst_release() {
         fi
         bs2_zram_free "$j" || echo "ht1-bs2: /dev/$dev couldn't be freed (logs/bs2-zram.txt): zram.py reclaim frees it once this driver is gone" >&2
     done
+    bs2_keep_room
+}
+
+# Last of ht_release (bs2_dst_release's, inside ht_end): a run that keeps
+# everything (ht_end's rule, its locals code and over) is moved from R to K on
+# /bkoscratch next.  When R's bytes would leave under BS2_KEEP_FREE_GIB (10) free
+# on K's file system, its bulk goes first (HT_BULK, as a pass's: the disks'
+# images, the share, the rescuer's disk), so the move takes its records and
+# logs; said on stderr and in logs/kept-room.txt (ht_end's kept.txt, written
+# after, still says "everything kept").  bs2a-20261216-0758's deepin25 tier 2
+# case on cinqcent: its 22.7 GiB move filled /bkoscratch to 100% before its
+# rsync failed and ht_end kept its records only, every other job there short
+# of room meanwhile.  Nothing done when R is K (a case on /bkoscratch), or when
+# either size can't be read.
+bs2_keep_room() {
+    [[ -n ${R:-} && -n ${K:-} && $R != "$K" && -d $R ]] || return 0
+    if [[ -n ${over:-} ]] || { [[ ${code:-1} == 0 ]] && [[ " ${PHASES[*]:-} " == *" ${HT_DONE_PHASE:-verify} "* ]]; }; then return 0; fi
+    local need free d=${K%/*} floor pat f gone=() why
+    floor=$(( ${BS2_KEEP_FREE_GIB:-10} * 1048576 ))
+    while [[ ! -d $d && $d == /?*/* ]]; do d=${d%/*}; done
+    need=$(du -sxk "$R" 2>/dev/null | cut -f1)
+    free=$(df -Pk "$d" 2>/dev/null | awk 'NR == 2 {print $4}')
+    [[ $need =~ ^[0-9]+$ && $free =~ ^[0-9]+$ ]] || return 0
+    ((free - need < floor)) || return 0
+    shopt -s nullglob
+    for pat in "${HT_BULK[@]}"; do
+        [[ -n $pat && $pat != /* && $pat != *..* ]] || continue
+        # shellcheck disable=SC2206  # a glob in R
+        for f in "$R"/$pat; do
+            [[ -e $f || -L $f ]] && rm -rf --one-file-system -- "$f" && gone+=("${f#"$R"/}")
+        done
+    done
+    shopt -u nullglob
+    why="room: R's $((need >> 20)) GiB would leave $(((free - need) >> 20)) GiB of $d's $((free >> 20)) GiB free, under BS2_KEEP_FREE_GIB ${BS2_KEEP_FREE_GIB:-10}"
+    why+=": its bulk deleted before the move (${gone[*]:-nothing}), $(du -sxk "$R" 2>/dev/null | cut -f1) KiB left to keep"
+    mkdir -p "$R/logs" && echo "$why" >>"$R/logs/kept-room.txt"
+    echo "ht1-bs2: $why" >&2
 }
 
 # In the rescuer, before the refusals and load: this step's seed (a stale

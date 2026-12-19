@@ -145,7 +145,8 @@ Read from the code, so the protocol is built on what's there.
   of them only on one branch of an `if`, and FreeBSD's msdosfs roots wrap
   it in `sh -c '"$@" 2>err ...'`.
 - `report-bug` (`bugreport.rs`): every load, plan and status included,
-  records itself in `RUN_DIR/last-load.json` (args, exit, stderr tail),
+  records itself in `RUN_DIR/last-load.json` (args, exit, stderr tail,
+  a repository URL's password `REDACTED` in both: "Secrets" 9),
   overwriting the last; report-bug redacts
   by `redact.rs`'s `Kind`s; `--no-redact`, `--stderr FILE`, `-- LOAD-ARGS`.
   `ISSUES` is `/issues/new/choose`.
@@ -525,7 +526,8 @@ Unchanged, plus one under `--json` only:
  "features": ["no_commit_env", "stop", "progress", "candidates", "sizes",
               "stick", "recovery_words", "stick_copy", "luks_headers",
               "snapshot_layout", "open_stage", "fit_per_disk",
-              "layouts_since"],
+              "fit_fill_lv", "layouts_since", "stick_boot_default",
+              "only_disk", "wipe_secret", "ssh_key"],
  "platform": {"os": "linux", "arch": "x86_64"},
  "run_dir": "/run/bko-holt", "no_commit": false}
 ```
@@ -543,6 +545,20 @@ Unchanged, plus one under `--json` only:
   `layouts_since` (open question 32: its `stick --json` passes each
   machine's `layouts_since` on), and the image's boot test checks the
   two lists are the same (`holt-features`).
+- `only_disk`, `wipe_secret` and `ssh_key` (open question 50) name the
+  flags bko-rescue passes that an older bko-holt refuses as unknown
+  arguments: load's `--only-disk` and `--wipe-secret`, and `--ssh-key`
+  (load, luks-headers, snapshot-layout) with an sftp repository at all.
+  A bko-holt from before a name was listed may have the flag already:
+  bko-rescue counts `open_stage` or `fit_per_disk` as `only_disk`, and
+  `stick_boot_default` as `wipe_secret` (their commits came after the
+  flag's); nothing older says `ssh_key`.  bko-rescue refuses, on Start,
+  a bko-holt without `only_disk` (every plan from Review on passes
+  `--only-disk`, a dry run's too) and, in a run that may write, without
+  `wipe_secret` (every committing run passes it); and, on Repository,
+  an sftp address when it lacks `ssh_key` (`holt_no_sftp`).  It never
+  runs a command line whose flags its bko-holt lacks (holt_args.rs
+  `needs`, `App::holt_cmd`).
 - `dump_schemas` lists the dump schemas this bko-holt's `load` reads
   (`layout.rs`'s `DUMP_SCHEMAS`).  An image build copies it into the
   stick's marker (`marker.py --holt-api`), so the backup tool can warn
@@ -993,7 +1009,7 @@ Every event has `event`.  The rest:
 | `stage_done` | `stage`, `secs`, `checked`, `would_restore` (the dry run's `restore` only) | `checked`: after the read-back showed it done; false in a dry run, which reads nothing back.  `would_restore`, when the dry run's archiver ran (open question 5): `files` and `dirs` (to restore, from its `Files:`/`Dirs:` lines; null if it printed none), `bytes` (its `total restore size`, which rustic-bko prints rounded to a tenth of its unit, e.g. `293.0 KiB`, in bytes; null if none), `size` (that text, several joined by ` + `), `ran` (archiver commands run dry), `not_run` (the stage's other archiver commands, a shared btrfs snapshot's script, left as `would`; their content isn't in the figures).  Absent otherwise. |
 | `stopping` | `signal` | SIGTERM, SIGHUP or SIGINT was taken (open question 6; the first one's name); the run ends after the command now running (J7). |
 | `keys_done` | `stage` (`boot`), `n` | Open question 25: the boot stage's key steps ran and its wipe of `RUN_DIR/keys` and of every `--wipe-secret` file (command `n`) did; right after that command's `cmd_done` (before keys.done is written, so a failure to write it comes as a `failed` after it), once a run, never in a dry run.  The front end wipes any key and password file of its own it didn't pass as `--wipe-secret`; nothing waits for it.  An older bko-holt writes none. |
-| `failed` | `stage`, `n` (or null), `code`, `program`, `argv` (both null when no step failed: the lock, a mark), `status`, `signal`, `text` (as text mode's stderr line), `tail` (the last 5 lines of the command's stderr, as now), `log` | Then `end`.  Codes below. |
+| `failed` | `stage`, `n` (or null), `code`, `program`, `argv` (both null when no step failed: the lock, a mark), `status`, `signal`, `text` (as text mode's stderr line), `tail` (the last 5 lines of the command's stderr, as now; every repository URL's password in them `REDACTED`, "Secrets" 9), `log` | Then `end`.  Codes below. |
 | `end` | `exit`, `stopped`, `secs` | Always last, also after a failure, a stop, problems or a panic (a panic hook writes `failed` with `internal`, then `end` with 101). |
 
 - Only SIGKILL, power loss or a write error on stdout can leave a stream
@@ -1111,7 +1127,10 @@ reads boot sectors only, the *Check* settled at RT10k).
   own `missing` or `damaged`, as before.  `config_from` is null when
   `config.state` isn't `ok`, `ram_copy` null unless it is `ram_copy`.
   The BSDs', Haiku's and illumos' images make no copy.  A document from
-  a bko-holt before R5 has neither member.
+  a bko-holt before R5 has neither member.  The copy is wiped if
+  nothing later reads it (approved 2026-12-10 by
+  the user; not built: this reader and bko-rescue's waiting reports
+  still read it later, rescue-tui.md's "Passwords").
 - `config.state`: `ok`; `missing` (no marker: not started from a stick;
   no partition N: a file-copying writer, or a CD); `damaged` (partition N
   of another size, not FAT, another FAT serial or label, stick.json
@@ -1300,7 +1319,8 @@ same bytes: the stick isn't read again between the check and the write.
 ### `bko-holt-luks-headers` (open question 12)
 
 `bko-holt luks-headers LAYOUT DIR --repo REPO --password-file FILE
-[--snapshot ID] [--archiver PROGRAM] --json`: the LUKS2 headers the dump
+[--ssh-key FILE] [--snapshot ID] [--archiver PROGRAM] --json`: the LUKS2
+headers the dump
 LAYOUT kept (`storage.luks_headers`: `dump --keep-luks-header DEV`, or
 `--keep-luks-header all` for every LUKS2 container (a stick backup's,
 stick-stacks D4), and an Ubuntu Core's encrypted partitions always),
@@ -1326,11 +1346,18 @@ DIR for `load LAYOUT --luks-header-dir DIR` (`src/luksfetch.rs`).
   every tree, whatever the layout kept (`!/.bko-holt/luks-headers/**`,
   `!/.bko-holt/luks-headers`, `!/.bko-holt/system.json`,
   `!/.bko-holt/source-open.json` (the opener's document a stick backup of
-  stacked disks keeps, stick-stacks.md E3), and `!/.bko-holt` when no raw
-  volume is under it: five `--glob` arguments when nothing else is left
-  out, else lines of its glob file): key material never
+  stacked disks keeps, stick-stacks.md E3), and `!/.bko-holt/**` and
+  `!/.bko-holt` when no raw volume is under it: six `--glob` arguments
+  when nothing else is left out, else lines of its glob file): key
+  material never
   lands on the restored disks, nor the backup tool's directories, even
-  when the layout given is another backup's.
+  when the layout given is another backup's.  Approved 2026-12-10 by the
+  user: `!/.bko-holt/source-open.json` always (built 2026-12-10,
+  ad7a9fb7), and `!/.bko-holt/**` beside `!/.bko-holt` when the layout
+  has no raw volumes (`!/.bko-holt` leaves out the one path it names,
+  not what is under it: stick-backup.md, B6), built 2026-12-14
+  (load/commands.rs's `restore`): a file under `/.bko-holt` that no
+  other glob names no longer comes back.
 - How: for each header, the archiver's `dump` of that one file, read-only
   toward the repository and every disk: `rustic-bko --repository REPO
   --password-file FILE --no-progress dump SNAPSHOT:/.bko-holt/luks-headers/FILE`
@@ -1371,8 +1398,9 @@ DIR for `load LAYOUT --luks-header-dir DIR` (`src/luksfetch.rs`).
 
 ### `bko-holt-snapshot-layout` (open question 15)
 
-`bko-holt snapshot-layout OUT --repo REPO --password-file FILE [--snapshot
-ID] [--install-id ID] [--archiver PROGRAM] --json`: the disk layout the
+`bko-holt snapshot-layout OUT --repo REPO --password-file FILE [--ssh-key
+FILE] [--snapshot ID] [--install-id ID] [--archiver PROGRAM] --json`: the
+disk layout the
 snapshot's own system.json carries, read from the backup and written to OUT
 for `load` (`src/snaplayout.rs`; stick-config.md's "Which copy wins", step
 2).
@@ -1533,8 +1561,30 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
     (`from` null, a vfat `ro` mount hint).  Load mounts each restored one
     there for the restore.  Its boot stage then unmounts them, removes
     the directories, and puts /run's times back (`src/load/espdir.rs`).
-  None of these needs `--allow-uncovered`.  ABRoot's other root, other
-  boot environments, D8's subvolumes and swap are still in `unmounted`.
+  - `zfs_be` (stick-stacks F6, the user 2026-12-16): each dataset of an
+    inactive ZFS boot environment (`zfs_be::list`'s: not mounted, its
+    key loaded), `dev` the dataset, `target` its path below
+    `/run/bko-be` (the BE's, then each child's at its mount point),
+    `fstype` zfs, `options` `zfs_be::ro_options`'s.  As the ESP copies:
+    mounted read-only on the stick at `at`
+    (`/run/bko-holt/source/be/…`, on a small tmpfs of the opener's),
+    backed up by bko-stick-backup as `/run/bko-be` and merged with the
+    tree's snapshot; only with a real /run in the root and no
+    /run/bko-be of its own (else a note, and they stay in `unmounted`);
+    a BE whose key isn't loaded, or a dataset that won't mount, is left
+    out with a note, and so is one whose name, `target` or `at` isn't a
+    path of printable-ASCII components without a comma or backslash
+    (what the state can read back).  A BE's children are mounted by
+    path, parents first, as load mounts them.  The state file lists them
+    as `tree_bes` (`[{"dataset", "path", "options", "at"}]`).  A dump chrooted into
+    the tree gives those datasets `mounted` `no` in
+    `storage.zfs.tools.datasets`, as the running system has them, so
+    they stay inactive BEs with their backup sources, and leaves their
+    mounts out; load mounts the restored BEs at /run/bko-be for the
+    restore and its boot stage removes them (N3).
+  None of these needs `--allow-uncovered`.  ABRoot's other root, a boot
+  environment `zfs_be` doesn't take, D8's subvolumes and swap are still
+  in `unmounted`.
 - `opened`: what was opened, in order (`set_ro`, `md`, `luks`, `vg`,
   `pool`, `keystore`, `zfs_key`, `btrfs_scan`).  `key` is the key file's
   NAME, never its contents: no key or passphrase is read by bko-holt, put
@@ -1547,7 +1597,8 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   Open goes on; the caller warns.
 - `unmounted`: what isn't backed up (D8): `subvolume` (btrfs subvolumes
   outside the mounted trees: snapshots, other roots), `dataset`
-  (canmount off or noauto, other boot environments and their children),
+  (canmount off or noauto, other boot environments and their children,
+  less those `extra`'s `zfs_be` mounted),
   `lv` (`VG/LV` LVM skips at activation, such as a thin snapshot),
   `swap`, `missing` (a nofail or noauto fstab entry whose device isn't
   here), `filesystem` (ABRoot's other root; with `--allow-uncovered`, a
@@ -1576,7 +1627,8 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   an ext3/4 journal needing recovery, a dirty XFS log, a btrfs log tree),
   `log_unknown`, `btrfs_missing_device`, `no_root`, `two_roots`,
   `puppy_frugal` (no installed root but a Puppy Linux frugal install:
-  read it with `dump --disk`), `mount_failed`, `close_failed`, `names_differ`, `not_internal`,
+  read it with `dump --disk`), `easyos_wkg` (no installed root but
+  EasyOS's working partition: read it with `dump --disk`), `mount_failed`, `close_failed`, `names_differ`, `not_internal`,
   `fstab_device_missing`, `target_unsafe`, `fs_unhandled` (an fstab type
   other than ext2/3/4, XFS, btrfs, vfat; `--allow-uncovered` lists it in
   `unmounted` instead), `uncovered` (a filesystem on
@@ -1709,7 +1761,23 @@ in the environment, in a document or in an event.  Only their paths do.
    Text mode takes one; its load.log has every such URL's password as
    `REDACTED`, in the run's arguments, the commands and their output
    (`text_repo_redacted`, ext-audit 006), so neither the log nor its copy
-   in the restored /var/log/bko-holt holds it.
+   in the restored /var/log/bko-holt holds it.  Nor does a failure's
+   message: the `failed` event's `text` and `tail`, a `warning` event's
+   `text`, text mode's failure and warning lines, luks-headers' and
+   snapshot-layout's errors, `last-load.json` (its `args` and `stderr`,
+   text mode's too) and report-bug's report, `--no-redact` or not.  Each
+   redacts before it cuts (the last 5 lines, a 400-character cause, the
+   record's last 64 KiB); where the cut comes first, as it is read (the
+   archiver's last 16 KiB of standard error for luks-headers and
+   snapshot-layout, a `--stderr` or `--attach` file's last 16 MiB), the
+   line it splits is dropped, as its rest is no URL a redaction knows;
+   every `--json` line gets the same redaction once more
+   (`jsonout::line`).  A quoted URL (`{:?}`'s and Go's `"..."`, a
+   shell's `'...'`, a JSON string of either) ends at its closing quote,
+   so a password typed with a space or a quote in it is redacted whole;
+   an argument that is a URL is redacted whole in `last-load.json`.
+   The plan text mode prints still shows `--repo` as
+   given: it is the user's own command line, to run by hand.
 10. **Core dumps:** under `--json` bko-holt sets `RLIMIT_CORE` to 0 for
     itself and its children (cryptsetup and the archiver hold keys), and
     bko-rescue's unit has `-p LimitCORE=0`.  The `luks1-digest` helper,
@@ -1831,7 +1899,7 @@ lists every one.
 | `password_needed` | new, `--json` only (`--repo` without `--password-file`) | | Repository |
 | `repo_has_password` | new, `--json` only | | internal |
 | `erase_required` | new, `--json` only (J19): a target that isn't blank, not in `--erase`, no record of this session | `disk`, `target`, `ours`, `same_identity` | Review with the disk in the ERASED list, or Start again |
-| `remake_after_restore` | new, `--json` only (J19): `assemble` or `format` would run again on a target this session's restore has begun on, with no `partition` in the same run wiping it first | `disk`, `target`, `stage` | Resume's Start again, or `--only open` |
+| `remake_after_restore` | new, `--json` only (J19): `assemble` or `format` would run again on a target this session's restore has begun on, with no `partition` in the same run wiping it first.  In text mode too, and with no restore begun (`load/keptwipe.rs`; "No remaking under a restore"): `assemble` would clear a container whose LUKS2 header the backup kept, on a target that nothing says was just emptied | `disk`, `target`, `stage` | Resume's Start again, or `--only open` |
 | `open_refused` | new, `--json` `--only open` (J14, RT10o): a target this session has no partition record of isn't an earlier restore's (`target::resumable`): its table isn't the layout's, it doesn't carry the layout's identifiers, it is the source machine's own disk (`same_identity`), or it can't be told from it (no WWID or serial on either side to compare; RT10o's review) | `disk`, `target`, `why` (`table`, `not_ours`, `same_identity`, `unknown_identity`) | Resume's Start again |
 | `key_lost` | new, `--only open` (J14, RT10o): a container whose only key was load's temporary one (no `--key-file` for it) can't be opened: the key's file is gone (a reboot), or, for LUKS and GELI, this session's boot replaced it with the restored key file | `name`, `kind`, `path` | Start again, or `--key-file NAME=FILE` with a key it opens with |
 | `plan_changed` | new, `--expect-plan` (J20): the run's `plan_sha256` isn't the one given | `expected`, `got`, `targets` (the disks whose identity moved) | back to Disks: a new plan and Review |
@@ -2334,9 +2402,24 @@ run would refuse):
   `remake_after_restore`.  The ways on are `--only open` and
   `--only mount`, or Start again (`--only partition` with `--erase`, then
   `--through`), which wipes first.
+- **Nor under a kept LUKS2 header, restore begun or not**
+  (`load/keptwipe.rs`; layload.md, "Stages check the disks").  `assemble` clears such a
+  container before its header goes back, so a run or plan in which it would
+  run has the same code, `stage` `assemble`, in text mode too, on each
+  target with one, unless the target is blank; or is named with `--erase`
+  and `partition` runs in the same run; or this session's `partition` wiped
+  it, nothing has gone on to `mount` since (`RUN_DIR/emptied`), and none of
+  these containers is open.  So it also comes where `restore.started` isn't
+  there: a tree mounted and filled by hand, a disk this session has no
+  record of wiping (an earlier boot's restore), an `assemble` that failed
+  with a container still open.  A target that already has `erase_required`
+  or `remake_after_restore` isn't given it twice.  The ways on are the same
+  two.  bko-stick-restore and bs1-restore take the second: refused for this
+  alone, they plan `--only partition` (no `--commit`), and after their own
+  confirmation to erase the disk run it, then `--through restore`.
 - The plan shows both ahead (`will_erase`, `writes`, and the problems), so
   Review's ERASED list is bko-holt's.
-- Text mode is unchanged now: an administrator's `--commit` without
+- Text mode is otherwise unchanged now: an administrator's `--commit` without
   `--erase` onto the source's own disk behaves as today.  J19 says when
   text mode gets the gate.
 
@@ -2443,6 +2526,24 @@ it.  Dumps of guests that have serials (aeon, truenas25-mirror) gain them
 once.  The partition record and `plan_sha256` still name a target by
 `device/serial` alone (`kernel_identity`), as before.  Redaction is by
 key (`serial`), so the new source is pseudonymised as the others are.
+
+### A FAT's geometry (the review of F5, 2026-12-16)
+
+A vfat content's `sectors_per_track` and `heads`: its boot sector's
+`BPB_SecPerTrk` (offset 0x18) and `BPB_NumHeads` (0x1A), as written
+(0 where the maker wrote none).  On Linux, load gives them to mkfs.fat as
+`-g HEADS/SECTORS` on every target, so the restored FAT has the source's
+sector count and the source's boot sector, whatever the target reports
+(NVMe's 64/32, an eMMC's, a virtio disk's).  A FAT load gives `-a` (its
+source's FAT no multiple of a cluster, as PCLinuxOS's dosfstools 3.0.28
+makes it) always takes them: with `-a` mkfs.fat 4.2 rounds nothing to
+whole tracks (PCLinuxOS's ESP, 16/63 and 585728 sectors, 2026-12-17).
+Without `-a`, mkfs.fat rounds the count down to whole tracks of the
+geometry, so it takes them where the source's count is whole tracks of
+them, as an aligned mkfs.fat makes it; one that isn't keeps its count:
+its heads, with the sectors per track load chose before.  A dump without
+them (older), or with a zero: as before (`fat_geometry`).
+Both are compared by HoltTest's judge, like the other FAT fields.
 
 ### Schema
 
@@ -5909,7 +6010,20 @@ every plan, so every golden plan was blessed again for that one flag.
     (`-t ID HERE` for a pool imported under another name; illumos `-d
     /dev/dsk`), each encryption root's `zfs load-key -L file://KEY`
     (`--key-file`'s, else load's temporary key), assemble's mountpoint,
-    the zvols' wait on Linux;
+    the zvols' wait on Linux.  On Linux, with the source pool's hostid
+    in the dump (`storage.zfs.pools_from_labels[].hostid`, its label's,
+    1 to 2^32-1), the import runs, as assemble's `zpool create` does,
+    with `/sys/module/spl/parameters/spl_hostid` set to it and put back
+    after, so the restored labels carry the source's hostid, not the
+    rescue system's (stick-stacks F6, the user 2026-12-16); when the
+    parameter can't be set it warns and goes on.  The `sh -c` around it
+    (`under_hostid`) loads spl first (`modprobe zfs`), holds
+    `flock /run/bko-holt-spl-hostid.lock` from the save to the put-back
+    (two loads in one kernel take turns; the zpool doesn't hold it), and
+    puts the value back once however it ends: the zpool's end, or a
+    SIGHUP, SIGINT or SIGTERM to the shell (taken when the zpool has
+    ended; it then exits 128 + the signal's number); a put-back that
+    fails is a warning;
   - GELI: `geli attach` with the key arguments assemble used (none,
     attended: geli asks);
   - softraid: `bioctl -c C -l CHUNK [-p PASS] softraid0`, the passphrase
@@ -6276,7 +6390,8 @@ Built 2026-12-07 (RT10N_FIX).
   this session's partition record shows load wrote it (`erase_required`),
   and nothing is made anew under a begun restore unless the same run wipes
   first (`remake_after_restore`); the plan shows `will_erase` and `writes`;
-  text mode unchanged until after OtterGrind1, then the user decides
+  text mode unchanged (but for a kept LUKS2 header's container, since
+  2026-12-14) until after OtterGrind1, then the user decides
   whether it gets the same gate (*recommended*: today `--commit` alone can
   luksFormat the machine's own disk or restore into its old filesystems,
   and the screens' Resume path passes no `--erase`).  Or the gate in text
@@ -6698,14 +6813,18 @@ Built 2026-12-07 (RT10N_FIX).
     before the boot stage starts; its timing approved 2026-12-10 by the
     user: right after the boot stage's key steps (they need the keys), before
     anything runs from the restored system; built 2026-12-10, "What open
-    question 25's wipe built" below; full isolation stays open, no design
-    yet).  Principle 8: the boot stage's
+    question 25's wipe built" below; the review of 2026-12-10's answers
+    approved 2026-12-10 by the user, "What the review of the wipe kept"
+    below; full isolation from a hostile restored system out of scope,
+    approved 2026-12-10 by the user).  Principle 8: the boot stage's
     chroot, with the host's `/dev` and `/run` in it, gives a hostile
     backup root on the rescue host.  To decide: whether the restored
     system's programs could run in something narrower (a mount namespace
     with only the target disks' device nodes and no host `/run`, a
     container, a VM), on which platforms, and what that costs the families
-    that need the host's devices today.  Not started.
+    that need the host's devices today.  Not started, and out of scope
+    (approved 2026-12-10 by the user): the wipe below is what bko does
+    against a hostile restored system.
     **What open question 25's wipe built** (2026-12-10):
     - The boot stage's commands are split: its first note, the *key
       steps* (`Cmd::key_step`: the restored key files' LUKS keyslots and
@@ -6762,6 +6881,20 @@ Built 2026-12-07 (RT10N_FIX).
       still names in `key_needed`/`kept_header_key_needed` (bko-holt's
       marker gone), typed once; Review's fixes go back to the password.
       The LUKS2 headers fetched (`h/`) are kept: no secret.
+    **What the review of the wipe kept** (approved 2026-12-10 by the
+    user; all of it built 2026-12-10, nothing left to build):
+    - `--wipe-secret FILE` as above is accepted.
+    - bko-rescue wipes the repository password (`password`) and the sftp
+      key (`ssh-key`) at the wipe too, beside the passphrases (built:
+      `sys::secret_files`, 2c996dca); a restart through Review after it
+      asks for them again.
+    - The refusal after a failed close stays as built: after the wipe,
+      Try again refuses a status that names a stage before boot
+      (restore.rs, `wiped_no_next`).
+    - The fill/fill-lv resume guard stays as built (target.rs's record
+      guard, "Telling fill from fill-lv on a resume").
+    - Full isolation from a hostile restored system (the first paragraph
+      above) is out of scope.
 26. **A wrong clock and the restore logs** (from open question 20's
     review, 2026-12-07; answered: approved 2026-12-07 by the user, the recommendation; built 2026-12-07, 9fb733ea, "rescue: a restore log under a wrong clock removes none (open question 26)", review fixes 67bf0283: "What a wrong clock and the restore logs built").  bko-rescue names each restore log by the
     clock (`time::stamp_z`) and, after it copies one into the machine's
@@ -7195,3 +7328,167 @@ Built 2026-12-07 (RT10N_FIX).
     it (make-disk-fixtures.py, whose hand-written plans for those calls
     list the bystanders as bko-holt does), and app-lovelace-bystander is
     the refusal; goldens app-review-bystander and app-help-bystander.
+    *The capability list:* bko-holt's `features` (the api document,
+    jsonout.rs `FEATURES`) does not list `--only-disk` (approved
+    2026-12-10 by the user, "for now": the user is reluctant to hide
+    options, and took this one because an older bko-holt without the
+    flag fails safe: it refuses the run, "unknown argument").
+    As built: `FEATURES` names none; look at it again when the list is
+    next changed.
+49. **bko-holt's own sftp runs** (from the sftp host-key screen's build,
+    rescue-tui.md, 2026-12-10; answered: approved 2026-12-10 by the user;
+    built 2026-12-14).  bko-rescue gives rustic-bko an sftp repository as
+    `--repository opendal:sftp` with `OPENDAL_*` variables (rescue's
+    app/repo.rs, `sftp_env`), since rustic-bko has no `sftp:` backend.
+    bko-holt's own rustic-bko runs (`luks-headers`, `snapshot-layout`,
+    load's restore and every other run with `--repo`) still pass
+    `--repository sftp://...`, which rustic-bko refuses, so no restore
+    from an sftp server gets past them.
+    *Answer:* a batch of its own for bko-holt:
+    - `--ssh-key FILE` beside `--repo` (the key stays in its file), and
+      the same translation bko-rescue's `sftp_env`
+      makes: `--repository opendal:sftp`, `OPENDAL_ENDPOINT=ssh://HOST:PORT`
+      (the port always), `OPENDAL_ROOT=/PATH`, `OPENDAL_USER`,
+      `OPENDAL_KEY=FILE` and `OPENDAL_KNOWN_HOSTS_STRATEGY=strict`; the
+      login name and host checked as repo.rs checks them.
+    - Keys only in v1: no password login.
+    - The server's key is in root's known_hosts in RAM, put there before
+      bko-holt runs (bko-rescue's host-key screen, app/hostkey.rs);
+      bko-holt adds none and asks nothing (strict: an unknown key fails).
+    - An `sftp://` address's path is always from `/` (opendal's root is
+      absolute), not from the login's home as restic's `sftp:` takes it
+      (backup-store.md, stick-config.md).
+    - The login name is the address's (`sftp://USER@HOST/...`), else
+      root.
+    - opendal's folder creation is left as it is, no fork patch: its sftp
+      service makes each folder of `OPENDAL_ROOT` that isn't there when it
+      connects (opendal-service-sftp 0.59.5, core.rs), so a path typed
+      wrong leaves empty folders on the server and then finds no
+      repository there.
+    *Built:* holt/src/sftp.rs (`parse`, `env`, `archiver_repo`, `check`):
+    `load`, `luks-headers` and `snapshot-layout` take `--ssh-key FILE`
+    (an absolute path; with an `sftp://` `--repo` and rustic-bko only,
+    else bad arguments; under --json checked as a key file is, load's
+    `key_file_unsafe` problem with `--ssh-key FILE` in its text).  An
+    `sftp://` address rustic-bko can't be given (no path, a password, a
+    login name or host as repo.rs refuses them, a bad port) is refused as
+    bad arguments.  The variables are set on every archiver step of
+    load's restore stage (`Cmd::archiver`: the restore, the msdosfs
+    wrapper, the `restore --help` check, the shared snapshots' and raw
+    images' scripts; the plan shows them before the command and in each
+    step's `env`), on the raw-image listing (rawlist.rs, through
+    `Runner::run_archiver`'s new ENV) and on luks-headers' and
+    snapshot-layout's dumps (`luksfetch::run_dump`).  `OPENDAL_USER` is
+    always set, root when the address names none.  restic-bko keeps its
+    own `sftp:` backend: an address goes to it as it is, and `--ssh-key`
+    is refused.  `report-bug` takes `--ssh-key`'s and `OPENDAL_KEY`'s
+    paths as key files and an sftp repository's host and login name (root
+    kept) as a hostname and a user name, its folder as a secret when 8
+    characters or more (a shorter one only where it is named as
+    `OPENDAL_ROOT`: `OPENDAL_ROOT=R` and the env pair, e8943e2a), from
+    `--repo` and from the `OPENDAL_*` variables alone.  The ssh masters
+    opendal's ssh leaves (`ssh -M -f -o ControlPersist=yes`, a daemon out
+    of the archiver's group) are ended after each run however it ended:
+    each sftp run gets its own `XDG_STATE_HOME` and its sockets get `ssh
+    -O exit` (sftp.rs `Masters`, 1ee41906; bko-rescue's jobs the same,
+    sys.rs `SshState`, 43079aa4).  A text-mode writing load given SIGTERM
+    or SIGHUP alone (not its group) while a command runs passes it on to
+    that command, waits for it (SIGKILL after 10 s), ends its masters and
+    then dies of the signal, as before; with no command running it dies at
+    once (sys.rs `catch_term_signals`; --json's stop is unchanged).  When
+    an sftp login fails, luks-headers', snapshot-layout's and load's
+    failure text adds ssh's reason (a refused key, an unknown host key, a
+    closed port) from opendal's `Source:` block (or restic-bko's
+    `subprocess ssh:` lines), which rustic's `Message:` and its last lines
+    leave out (sftp.rs `archiver_cause`; load's `tail` stays the last 5
+    lines).  bko-rescue's `repo::place` refuses an
+    sftp address as `parse` does, and gives `OPENDAL_USER=root` when the
+    address names none (c0374903).  bko-rescue passes the session's key copy (`ssh-key`, one of
+    its secret files, so also a `--wipe-secret`) as `--ssh-key` on
+    luks-headers, snapshot-layout and every load with `--repo`, for an
+    sftp address only, and none after `keys_done` (holt_args.rs,
+    `App::ssh_key_for`).  No new crates.  Tested with fakes only (unit
+    tests and json_cli's fake archivers); not yet tried against a real
+    sftp server.
+50. **A newer bko-rescue with an older bko-holt** (2026-12-14; answered:
+    "Yes, fix it", the user, 2026-12-14; built 2026-12-14).  bko-rescue
+    passes `--ssh-key` to bko-holt for an sftp repository since open
+    question 49, but bko-holt only took it from b45ce8d2, and its api
+    `features` didn't say so; bko-rescue checked only `fit_per_disk`,
+    `fit_fill_lv` and `layouts_since`.  The image round's commit check
+    (img_round.py `rescue_check`) passes a holt-bin older than rescue-bin,
+    so such a pair would pass it and fail every sftp restore at its first
+    plan with `unknown argument "--ssh-key"` (bad arguments).
+    *Every flag bko-rescue passes, against bko-holt's history since the
+    api's `features` existed (ea86b9ce, 2026-11-24):*
+    - `--version --json`: the first call, before any feature is known;
+      a bko-holt without it answers in text, `HOLT_TOO_OLD`.  Every other
+      call comes after it, on a bko-holt that passed `api`, so
+      `documents` (`NEEDS`: stick, recovery, stick_copy, plan, status)
+      cover `stick --json`, `stick --copy`, `recovery-words`, `load`'s
+      `--expect-plan`, `report-bug --attach` and `--strip-file` (all
+      before stick_copy, b9bc4ebb), and `--luks-header-dir`, `--reformat`,
+      `--key-file`, `--map`, `--erase`, `--snapshot`, `--removable`,
+      `--no-nvram`, `--through`, `--only` (older still).  A report made
+      on Start's problem screen passes `--output` alone (no strip lines,
+      nothing attached yet).
+    - `luks-headers`: called only for a layout whose copy counts headers,
+      which only a bko-holt with it counts (3100b259); `snapshot-layout`
+      and its `--install-id`: only when `documents` lists
+      `snapshot_layout` (134286f3).
+    - `--fit`: `fit_per_disk`; `--fit SRC=fill-lv`: `fit_fill_lv` (as
+      before).
+    - `--only open`: only when status's `resume.stages` says so, which
+      only a bko-holt with it writes (`open_stage`, 2ed75ba4).
+    - `--accept-empty VG/LV`: only for bko-holt's own `lv_unread` problem,
+      from the same commit (22704182).
+    - Not covered before: load's `--only-disk` (3997e3e5, 2026-12-05,
+      after `snapshot_layout` and before `open_stage`), passed on every
+      plan from Review on, dry runs too; `--wipe-secret` (e6ad44ee,
+      2026-12-10, after `fit_fill_lv` and before `stick_boot_default`),
+      on every committing run; `--ssh-key` (b45ce8d2), on every run that
+      reaches an sftp repository, which a bko-holt without it can't reach
+      at all (its rustic-bko is given `sftp://...`).
+    *Built:* bko-holt's `FEATURES` lists `only_disk`, `wipe_secret` and
+    `ssh_key` (jsonout.rs).  bko-rescue (app/mod.rs `api`) counts
+    `only_disk`, or `open_stage` or `fit_per_disk`, as the first;
+    `wipe_secret`, or `stick_boot_default`, as the second; `ssh_key`
+    alone as the third.  Without the first, and in a run that may write
+    without the second, Start's problem screen says what this bko-holt
+    can't do (`holt_lacks`: "older than this bko-rescue ... nothing has
+    been written"), before a machine is chosen: nothing but `--version
+    --json` has run.  Without the third, Repository stops at an sftp
+    address before its host key, a password or a plan (`holt_no_sftp`:
+    Type a location, Another machine, Shell, Report, Back; no Try again);
+    a local or REST repository goes on.  `holt_args::needs` names the
+    features a command line needs; each caller that can pass one asks
+    `App::holt_lack` first and, should it ever answer (the two checks
+    above come first), shows one problem screen naming the flag
+    (`Problem::holt_lacks`; a restore's run fails in the same words) and
+    runs nothing; `App::holt_cmd` builds none whose feature this
+    bko-holt lacks (the app tests fail on one built without asking).  The fake bko-holt (testvm/rescue/fake-bko-holt) refuses
+    `--ssh-key`, `--wipe-secret`, `--only-disk` and `--fit` as an older
+    bko-holt does (exit 2, `bad_args`, logged `refused`) when its
+    scenario's api document doesn't list them, and so does the Rust
+    tests' fake (a panic); every scenario's api document bko-rescue
+    accepts lists the three (make-disk-fixtures.py `flag_features`).
+    Tests: holt_args' `needs_names_each_later_flag`, the app tests
+    `a_bko_holt_without_a_flag_every_restore_passes_stops_at_the_start`
+    and `a_bko_holt_without_ssh_key_stops_an_sftp_address_at_repository`
+    (goldens `app-holt-lacks-only-disk`, `app-holt-no-sftp`), app-test.py's
+    `test_older_holt`, jsonout's `the_flag_features_are_listed_and_taken`.
+    The image round (review of 2026-12-14): `img_round.py`'s
+    `rescue_check` also refuses a holt-bin commit that lacks one of
+    `RESCUE_HOLT_FLOORS` (dd49f613, b45ce8d2, e6ad44ee, 3997e3e5: the
+    features, `--ssh-key`, `--wipe-secret`, `--only-disk`) that
+    rescue-bin's commit has, so no image pairs a bko-rescue with a
+    bko-holt it refuses or that refuses it; marker.py's `WANTED_FEATURES`
+    warns of a bko-holt without `ssh_key`.  The last guard's fallback
+    (`a_command_line_this_bko_holt_would_refuse_gets_one_problem_screen`)
+    and a REST restore to Done with a bko-holt without `ssh_key`
+    (`a_bko_holt_without_ssh_key_restores_from_a_rest_server_to_done`)
+    have tests; app-test.py's `test_older_holt` also drives Start's
+    `wipe_secret`-only refusal and its dry-run exemption.  The illumos
+    image keeps `ssh-keyscan` (keep.backotter, checks.sh `tools`), which
+    bko-rescue's host-key screen needs: without it a fresh stick's
+    strict host-key check refused every sftp server.

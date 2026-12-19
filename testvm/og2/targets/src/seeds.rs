@@ -340,6 +340,10 @@ fn all_seeds(target: &str, root: &Path) -> Vec<Seed> {
             ("plain".into(), prefixed(3, b"\x001\n")),
             ("plain-input".into(), prefixed(3, b"\x02text\x1b[A\x7f\n")),
         ],
+        // S2's properties: their generator's draws, seeded (an empty input is the plainest case).
+        t if t.starts_with("prop_") => (0..8u64)
+            .map(|i| (format!("gen{i}"), crate::prop::Gen::seeded(i, if i == 0 { 0 } else { 64 << i }).into_bytes()))
+            .collect(),
         _ => Vec::new(),
     }
 }

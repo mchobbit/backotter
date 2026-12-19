@@ -162,6 +162,33 @@ pub fn report(sys: &Sys, devs: &[String], generated: &str) -> Result<Value, Stri
         let v = tinyhat_report(sys, &th, disks_json, (bios, uefi), evidence, generated);
         return crate::tinyhat::refusal(&v).map_or(Ok(v), Err);
     }
+    // ZimaOS (crate::zimaos): p1-p7 raw, p8's files; told only by its
+    // fixed PARTUUIDs, before EasyOS's look (an MBR disk's, never ZimaOS's
+    // GPT) and Puppy's, which would mount its ext4s.  Its refusals first,
+    // then check_supported (its row: 1.8.x only).
+    if fam.is_none() {
+        if let Some(z) = crate::zimaos::offline(sys, &mut disks_json) {
+            // p1 is raw: no image of it as an ESP.
+            let esp: Vec<String> = z.boot_device.iter().cloned().collect();
+            let disks_json = drop_esp_images(disks_json, &esp);
+            let v = crate::zimaos::report(sys, &z, disks_json, (bios, uefi), evidence, generated);
+            if let Some(e) = crate::zimaos::refusal(&v) {
+                return Err(e);
+            }
+            crate::osrel::check_supported(z.os.as_ref())?;
+            return Ok(v);
+        }
+    }
+    // EasyOS (crate::easyos): its working partition and the FAT, named by
+    // the FAT's limine.conf.
+    if fam.is_none() {
+        if let Some(e) = crate::easyos::offline(sys, &disks_json) {
+            // Its FAT is in the backup tree as files: no image of it.
+            let disks_json = drop_esp_images(disks_json, &e.devices);
+            let v = easyos_report(sys, &e, disks_json, (bios, uefi), evidence, generated);
+            return crate::easyos::refusal(&v).map_or(Ok(v), Err);
+        }
+    }
     // Puppy (crate::puppy): its frugal install's ext4 and the ESP.
     if fam.is_none() {
         if let Some(p) = crate::puppy::offline(sys, &disks_json) {
@@ -171,7 +198,7 @@ pub fn report(sys: &Sys, devs: &[String], generated: &str) -> Result<Value, Stri
             return crate::puppy::refusal(&v).map_or(Ok(v), Err);
         }
     }
-    let fam = fam.ok_or("the disks hold neither RedoxFS (Redox), a GENODE partition with ext2 (Sculpt OS), a Puppy Linux frugal install, nor Tiny Hat's TINYHAT: bko-holt dump --disk reads only those")?;
+    let fam = fam.ok_or("the disks hold neither RedoxFS (Redox), a GENODE partition with ext2 (Sculpt OS), ZimaOS's installer layout (its fixed PARTUUIDs), EasyOS's drive image, a Puppy Linux frugal install, nor Tiny Hat's TINYHAT: bko-holt dump --disk reads only those")?;
     let (rootdev, rootfs, _uuid) = root.unwrap_or_default();
     let (id, name) = match fam {
         Family::Redox => ("redox", "Redox"),
@@ -249,7 +276,7 @@ fn is_tinyhat(table: Option<&Table>, found: &[super::Found]) -> bool {
     })
 }
 
-/// DISKS with no `esp_image` (nor `esp_image_too_big`) on the partitions
+/// DISKS with no `esp_image` (nor `esp_image_too_big`, `esp_image_format`) on the partitions
 /// named in DEVICES (kernel names): those of a Puppy frugal install
 /// `crate::puppy::offline` found, whose ESP is in the backup tree as files.
 /// Every other disk's ESP keeps its image, for load to write back.
@@ -266,7 +293,9 @@ fn drop_esp_images(mut disks: Vec<Value>, devices: &[String]) -> Vec<Value> {
                 .and_then(Value::as_str)
                 .is_some_and(|n| devices.iter().any(|x| x == n));
             if let (true, Value::Obj(kv)) = (ours, p) {
-                kv.retain(|(k, _)| k != "esp_image" && k != "esp_image_too_big");
+                kv.retain(|(k, _)| {
+                    !matches!(k.as_str(), "esp_image" | "esp_image_too_big" | "esp_image_format")
+                });
             }
         }
     }
@@ -329,6 +358,73 @@ pub(crate) fn puppy_report(
         )
         .build();
     let boot = crate::puppy::add_to_boot(boot, Some(p));
+    let mut out = Obj::new()
+        .set("format", crate::report::FORMAT)
+        .set("schema", crate::report::SCHEMA)
+        .set(
+            "tool",
+            Obj::new()
+                .set("name", "bko-holt")
+                .set("version", env!("CARGO_PKG_VERSION")),
+        )
+        .set("generated", generated)
+        .set("privileged", sys.privileged)
+        .set("host", Obj::new().set("hostname", Value::Null))
+        .set("os", os)
+        .set("firmware", Obj::new().set("mode", mode).set("boots", boots))
+        .set("storage", storage)
+        .set("boot", boot);
+    out.put("warnings", sys.warnings());
+    out.build()
+}
+
+/// The report of EasyOS read offline: its os-release made from the
+/// initrd's DISTRO_SPECS, the working partition and the FAT as the
+/// backup's sources (each with the read-only mount a backup makes for it),
+/// boot.easyos.  No fstab: EasyOS has none of its own (the merged root's is
+/// easy.sfs's).  The firmware is what the disk boots with: Limine's MBR
+/// code (BIOS) and the FAT's removable path (UEFI).
+pub(crate) fn easyos_report(
+    sys: &Sys,
+    e: &crate::easyos::Dump,
+    disks_json: Vec<Value>,
+    (bios, uefi): (bool, bool),
+    evidence: Vec<String>,
+    generated: &str,
+) -> Value {
+    let g = |k: &str| e.os.as_ref().and_then(|o| o.get(k)).map(str::to_string);
+    let arch = e.arch.clone().unwrap_or_else(|| "x86_64".to_string());
+    let os = Obj::new()
+        .set("id", g("ID"))
+        .set("version_id", g("VERSION_ID"))
+        .set("version_codename", g("VERSION_CODENAME"))
+        .set("pretty_name", g("PRETTY_NAME"))
+        .set("read_offline", true)
+        .set("architecture", arch.as_str())
+        .set("machine", arch.as_str());
+    let (mode, boots) = firmware_of(bios, uefi);
+    let storage = Obj::new()
+        .set("disks", disks_json)
+        .set("mounts", Vec::<Value>::new())
+        .set(
+            "backup_sources",
+            e.sources
+                .iter()
+                .map(crate::report::BackupSource::to_json)
+                .collect::<Vec<_>>(),
+        )
+        .set("swaps", Vec::<Value>::new())
+        .set("fstab", Vec::<Value>::new());
+    let boot = Obj::new()
+        .set(
+            "loader",
+            Obj::new()
+                .set("name", "limine")
+                .set("firmware", mode)
+                .set("evidence", evidence),
+        )
+        .build();
+    let boot = crate::easyos::add_to_boot(boot, Some(e));
     let mut out = Obj::new()
         .set("format", crate::report::FORMAT)
         .set("schema", crate::report::SCHEMA)

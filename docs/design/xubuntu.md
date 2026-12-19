@@ -333,7 +333,7 @@ Secure Boot build with an empty store, 8 GiB of RAM, QEMU's user network
 
 No farm guest builder exists for Xubuntu (none was asked for).
 
-Both runs were on Cinqcent (Chopin's RAM disk was full that day), under
+Runs 1 and 2 were on Cinqcent (Chopin's RAM disk was full that day), under
 `cmp-run.sh --reserve 10 12` in /mnt/bko-ram, `DISK_DIR=/bkoscratch/xubuntu-wt`,
 from a copy of `os/xubuntu` in `~/backotter-work/xubuntu-wt`, with the test
 image `backotter-live-linux-dev.20261212.cf9c247-amd64.img`. Their logs and
@@ -341,6 +341,7 @@ fact files are kept in `~/backotter-work/xubuntu-wt/runs/run{1,2}/` there.
 
 | run | commit | result |
 | --- | --- | --- |
+| 0 | 25848b09's code (b91b5ca4 records it) | Chopin, a scheduled run (the user approved it on 2026-12-11; the task was cancelled after it had run), test image 20261209.f5c0310: PASS, about 32 min. It ran the code from before b6aaa87d, so its install had the old-kernel removal that run 1 found; its checks didn't look for it |
 | 1 | 25848b09 | PASS, 56 checks; about 28 min, the install 23 min (the root copy 250 s, the postinstall 14 min: language packs and unattended-upgrades). But the facts showed the image's 7.0.0-30 kernel packages gone: see below |
 | 2 | b6aaa87d | PASS, 57 checks (the new old-kernel check included); about 26 min, the install 20.5 min. SSH 21 s after power-on with the drive, nothing typed; 72 s with the passphrase typed after keyfile-timeout |
 
@@ -369,10 +370,10 @@ rescue system (one BackOtter disk plugged in, wired network up) and run, as
 root:
 
 ```
-mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup   # thinkpad.conf's BACKUP_LABEL
+mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-a100 /mnt/bs1-backup   # a100.conf's BACKUP_LABEL
 bash /mnt/bs1-backup/backshot1/xubuntu/xubuntu-bootstrap.sh S7XMNF0Y787118 \
     /mnt/bs1-backup/backshot1/xubuntu/xubuntu-26.04.1-desktop-amd64.iso \
-    /mnt/bs1-backup/backshot1/keys thinkpad
+    /mnt/bs1-backup/backshot1/keys a100
 ```
 
 It ends with `BKO-XUBUNTU-INSTALL-OK`. The first boot asks for the

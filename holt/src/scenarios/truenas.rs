@@ -215,7 +215,7 @@ fn truenas_guest() {
     );
     let asm = text(Stage::Assemble);
     assert!(
-        asm.lines().any(|l| l.starts_with("zpool create ")
+        asm.lines().any(|l| l.contains("zpool create ")
             && l.contains("-o compatibility=grub2")
             && l.contains(" boot-pool /dev/sda3")
             && !l.contains(" -t ")),
@@ -502,13 +502,13 @@ fn truenas_mirror_guest() {
     };
     let asm = text(&b, Stage::Assemble);
     assert!(
-        asm.lines().any(|l| l.starts_with("zpool create ")
+        asm.lines().any(|l| l.contains("zpool create ")
             && l.contains("boot-pool mirror /dev/sda3 /dev/sdb3")),
         "{asm}"
     );
     assert!(
         asm.lines()
-            .any(|l| l.starts_with("zpool create ") && l.contains(" tank /dev/sdc1")),
+            .any(|l| l.contains("zpool create ") && l.contains(" tank /dev/sdc1")),
         "{asm}"
     );
     let bt = text(&b, Stage::Boot);

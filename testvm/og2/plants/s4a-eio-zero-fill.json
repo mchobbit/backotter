@@ -1,0 +1,18 @@
+{
+ "kind": "patch",
+ "harness": "S4a",
+ "target": "dump.failing-disk",
+ "budget_slot_min": 120,
+ "params": {
+  "fault_kinds": [
+   "error",
+   "dust"
+  ]
+ },
+ "expect": {
+  "kind": "fault",
+  "outcome": "silent-wrong",
+  "program": "bko-holt dump"
+ },
+ "note": "FileSource::raw_read_exact fills a failed read with zeros: dump reports the zeros as data, no warning"
+}

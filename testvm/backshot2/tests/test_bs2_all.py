@@ -65,7 +65,10 @@ class Counts(unittest.TestCase):
         n = B.all_counts(list(B.SOURCES))
         with mock.patch.dict(B.COUNTS, {"sweep": AR.T0}):
             jobs = B.jobs_of(list(B.SOURCES), n)
-            self.assertEqual(len([j for j in jobs if j[1] == 1]), 4 * 200 + 20 * (len(B.SOURCES) - 4))
+            self.assertEqual(len([j for j in jobs if j[1] == 1]), 4 * 200 + 20 * (len(B.SOURCES) - 4 - len(B.TIER0_SOURCES)))
+            self.assertTrue(B.TIER0_SOURCES and set(B.TIER0_SOURCES) <= set(B.SOURCES))
+            self.assertEqual([j for j in jobs if j[0] in B.TIER0_SOURCES], [])   # (their tier 0 sweep only)
+            self.assertEqual({n[s] for s in B.TIER0_SOURCES}, {0})
             self.assertEqual(len([j for j in jobs if j[0] == "alpine324-uefi" and j[1] == 2]), 10)
             self.assertEqual({B.sweep_n(n, s) for s in B.SOURCES}, {1000})
             c = B.draw_cmd("chopin", ["alpine324-uefi", "debian13"], list(B.SOURCES), n, "bs2all-x")
@@ -73,33 +76,45 @@ class Counts(unittest.TestCase):
             self.assertIn("enqueue alpine324-uefi 10 --tier 2 ", c)
             self.assertIn("enqueue debian13 20 --tier 1 ", c)
             self.assertNotIn("enqueue debian13 5 --tier 2", c, "debian13 is BIOS: no tier 2")
+            c = B.draw_cmd("chopin", ["oi2610", "debian13"], list(B.SOURCES), n, "bs2all-x")
+            self.assertNotIn("enqueue oi2610", c)   # (UEFI, but tier 0 only: no tier 1 or 2 case)
+            self.assertEqual(B.tier2_of("oi2610", list(B.SOURCES)), 0)
         # (A plain int n is as before: BackShot2's N, 5 x N tier 0.)
         self.assertEqual(B.sweep_n(200), 1000)
         self.assertEqual(B.n_of(7, "debian13"), 7)
+        self.assertEqual((B.n_of(7, "freebsd15"), B.sweep_n(7, "freebsd15")), (0, 35))   # (BackShot2 freebsd15 7)
 
 
 class Skipped(unittest.TestCase):
     def test_grouped_by_piece_from_the_real_corpus(self):
         sk = AR.skipped(S.table())
         pieces = [p for p, _ in AR.groups(sk)]
-        for p in ("A3", "A4", "A5", "A6", "A8"):
+        for p in ("A4", "A5", "A6", "A8"):
             self.assertIn(p, pieces)
+        self.assertNotIn("A3", pieces)   # (built 2026-12-17)
         self.assertEqual(pieces, sorted(pieces, key=list(AR.PIECES).index), "in PIECES' order")
-        names = {x["name"] for x in sk}
+        names = {x["name"] for x in sk if "tiers" not in x}
         self.assertEqual(names - {"tier 3"}, {n for n, c in S.skipped().items() if c.piece})
-        self.assertFalse(names & set(S.built()), "a built source is never SKIPPED by the table")
+        self.assertEqual({x["name"] for x in sk if "tiers" in x}, set(S.tier0_only()))
+        self.assertFalse({x["name"] for x in sk} & set(S.built()), "a built source is never SKIPPED by the table")
         self.assertIn({"name": "tier 3", "piece": "A8", "why": AR.TIER3["why"]}, sk)
-        by = dict(AR.groups(sk))
-        self.assertIn("freebsd15", [x["name"] for x in by["A4"]])
-        self.assertIn("omnios58", [x["name"] for x in by["A5"]])
-        self.assertEqual([x["name"] for x in by["A6"]], ["haiku6", "redox"])   # (Sculpt OS is built)
-        self.assertIn("ubuntu26-zfs", [x["name"] for x in by["A3"]])
-        self.assertIn("guix15-luks", [x["name"] for x in by["later"]])
+        tiers = {p: [x["name"] for x in xs] for p, xs in AR.groups(sk) if "tiers" in xs[0]}
+        whole = {p: [x["name"] for x in xs] for p, xs in AR.groups(sk) if "tiers" not in xs[0]}
+        self.assertIn("freebsd15", tiers["A4"])
+        self.assertEqual(whole["A4"], ["freebsd15-geli-ufs"])   # (its GELI passphrase: EXCLUDE)
+        self.assertIn("omnios58", tiers["A5"])
+        self.assertEqual(tiers["A6"], ["haiku6", "redox"])   # (Sculpt OS is built)
+        self.assertIn("guix15-luks", whole["later"])
         text = "\n".join(AR.skipped_words(sk))
-        self.assertIn("SKIPPED (A4: the BSDs): ", text)
+        self.assertIn("SKIPPED (A4: the BSDs, tiers 1 and 2; their tier 0 runs): ", text)
+        self.assertIn("SKIPPED (A4: the BSDs): 1: freebsd15-geli-ufs", text)
         self.assertIn("tier 3: the Thinkpad tier", text)
-        self.assertTrue(AR.best(sk).startswith(f"PARTIAL PASS at best ({AR.sources_skipped(sk)} sources SKIPPED: A3 "))
+        self.assertTrue(AR.best(sk).startswith(f"PARTIAL PASS at best ({AR.sources_skipped(sk)} sources SKIPPED: A4 1, "))
+        self.assertIn(f"tiers 1 and 2 of {len(S.tier0_only())} tier-0-only sources SKIPPED: A4 ", AR.best(sk))
         self.assertIn("tier 3 SKIPPED", AR.best(sk))
+        self.assertEqual(AR.tiers_skipped(sk), len(S.tier0_only()))
+        self.assertEqual(AR.counts(["freebsd15", "debian13"], lambda s, ss: 0, (), ("freebsd15",)),
+                         {"freebsd15": (AR.T0, 0, 0), "debian13": (AR.T0, AR.T1, 0)})
         self.assertEqual(AR.best([]), "PASS")
 
     def test_a_built_source_no_host_holds_is_skipped_not_an_exit(self):

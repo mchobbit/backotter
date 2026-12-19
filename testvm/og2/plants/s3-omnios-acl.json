@@ -1,0 +1,13 @@
+{
+ "kind": "wrap",
+ "harness": "S3bb",
+ "target": "bb.tree.omnios60",
+ "tool": "restic",
+ "budget_slot_min": 90,
+ "expect": {
+  "kind": "guest",
+  "fsmeta_kind": "acl",
+  "direction": "->restic-bko"
+ },
+ "note": "§10 S3: in the OmniOS guest, restic-bko's restore, then ACL entry 0 of the first file (sorted) with a named-user entry in its target removed (chmod A0-); found as an acl difference between the source's and the restore's `ls -V` listings, blaming restic-bko. Local proof (stand-in layer): tests/test_og2_s3.py."
+}

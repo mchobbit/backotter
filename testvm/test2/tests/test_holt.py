@@ -22,6 +22,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 T2 = os.path.dirname(HERE)
 WT = os.path.dirname(os.path.dirname(T2))
 sys.path.insert(0, T2)
+sys.path.insert(0, HERE)
+
+import shtools  # noqa: E402
+
+# build-holt.sh runs on the Linux hosts with GNU's realpath: its in_shared takes
+# realpath -m (BSD's has no -m: an empty path, whose dirname is ".", never "/", so it
+# loops for ever).  On a Mac, Homebrew's grealpath first.
+shtools.gnu_first("realpath")
 
 import t2lib  # noqa: E402
 from t2lib import holt, keys, rows_holt  # noqa: E402
@@ -719,7 +727,7 @@ class SpecJson(unittest.TestCase):
 
     def test_entries_and_kinds(self):
         names = self.sf.names()
-        self.assertEqual(len(names), 103)   # 98 (tinyhat64, kubuntu2604), and A6's five arm64 sources
+        self.assertEqual(len(names), 117)   # 112 (tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo, deepin25, ultramarine45, steamos3, debian14, gnomeos51, gnomeos51-tpm), and A6's five arm64 sources
         text = rd(os.path.join(WT, "testvm", "holttest1d", "ht1.sh"))
         m = re.search(r'case \$G in\n(.*?)\nesac', text, re.S)
         bsd = re.search(r"^\s*(\S+)\)\s*\n\s*exec .*ht1-bsd\.sh", m.group(1), re.M).group(1).split("|")
@@ -2187,6 +2195,41 @@ vm_boot() {
         self.assertEqual((rc, len(calls), err), (0, 1, ""))
 
 
+@unittest.skipUnless(modern_bash(), "needs bash 4 or newer with timeout and realpath (the test hosts')")
+class BuildHoltStdin(unittest.TestCase):
+    """2026-12-15, the first bko-rescue round: `ssh HOST bash -s <<EOS` ran build-holt.sh for
+    the seven and then img-refresh-rescue.sh, and the latter never ran (the ssh exit 0): a build's
+    guest ssh (vm_ssh, no -n) read the rest of the script off bash's stdin.  build-holt.sh reads
+    none: here a cargo that reads its stdin stands for every command under it."""
+
+    BUILD_HOLT = os.path.join(WT, "testvm", "holttest1d", "build-holt.sh")
+
+    def test_a_script_on_stdin_goes_on_after_it(self):
+        d = tempfile.mkdtemp(prefix="t2-bh-stdin-")
+        self.addCleanup(shutil.rmtree, d, True)
+        seen = os.path.join(d, "stdin-seen")
+        cargo = os.path.join(d, "bin", "cargo")
+        os.makedirs(os.path.dirname(cargo))
+        wr(cargo, f'#!/bin/sh\ncat >"{seen}"\necho "no build here" >&2\nexit 1\n')
+        os.chmod(cargo, 0o755)
+        tmp = os.path.join(d, "tmp")
+        os.makedirs(tmp)
+        for crate in ("holt", "rescue"):
+            with self.subTest(crate=crate):
+                e = {k: v for k, v in os.environ.items() if k not in ("T2_HOST_ROOT", "HOLT_CRATE", "HOLT_INFO")}
+                e.update(CARGO=cargo, TMPDIR=tmp, HOLT_CRATE=crate,
+                         HOLT_SRC=os.path.join(WT, "holt") if crate == "holt" else WT,
+                         HOLT_OUT=os.path.join(d, crate, "out"), HOLT_LOGS=os.path.join(d, crate, "logs"))
+                script = f'"{self.BUILD_HOLT}" linux; echo "build rc=$?"\necho "the line after"\n'
+                p = subprocess.run([modern_bash(), "-s"], input=script, capture_output=True, text=True,
+                                   env=e, timeout=120)
+                self.assertIn("build rc=1", p.stdout, p.stdout + p.stderr)
+                self.assertTrue(os.path.exists(seen), p.stdout + p.stderr)   # (the fake cargo ran)
+                self.assertEqual(rd(seen), "")
+                self.assertIn("the line after", p.stdout, p.stdout + p.stderr)
+                os.unlink(seen)
+
+
 class Ht1BootState(unittest.TestCase):
     """ht1.sh's bootstate_same: the restored boot state no worse than the source's."""
 
@@ -2224,6 +2267,259 @@ class Ht1BootState(unittest.TestCase):
 
     def test_the_restored_disks_check_uses_it(self):
         self.assertIn('bootstate_same "$R/logs/source-bootstate.txt" "$R/logs/restored-bootstate.txt"', self.HT1)
+
+
+class Ht1BootStateS6(unittest.TestCase):
+    """ht1.sh's BOOTSTATE under s6, over a stand-in /proc and stub s6-rc, ps and sleep: it waits while the
+    boot's s6-rc change runs and then while Artix's network-detection shell_up does, which brings the
+    network bundle (mount-net) up by a second s6-rc change after the first has ended
+    (t2h-20261212T0744-5429 choubox: "down mount-net" on the restored side only)."""
+
+    HT1 = open(os.path.join(WT, "testvm", "holttest1d", "ht1.sh"), encoding="utf-8").read()
+    SHELL_UP = "sh /etc/s6/sv/network-detection/shell_up"
+
+    def run_s6(self, rc_ticks, up_ticks, other=()):
+        """BOOTSTATE's output and stderr: an s6-rc process for RC_TICKS sleeps, shell_up for UP_TICKS;
+        mount-net down until shell_up ends; OTHER, more lines ps shows all along."""
+        for x in ("rc-status", "dinitctl"):
+            if shutil.which(x):
+                self.skipTest(f"{x} on this machine's PATH")
+        text = re.search(r"^BOOTSTATE='(.*?)'$", self.HT1, re.M | re.S)[1]
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            for x in ("bin", "proc/1", "proc/77", "run"):
+                os.makedirs(os.path.join(d, x))
+            with open(os.path.join(d, "proc/1/comm"), "w") as f:
+                f.write("s6-svscan\n")
+            if rc_ticks:
+                with open(os.path.join(d, "proc/77/comm"), "w") as f:
+                    f.write("s6-rc\n")
+            with open(os.path.join(d, "tick"), "w") as f:
+                f.write("0\n")
+            ps_lines = "".join(f"echo '{x}'; " for x in ("s6-svscan -s -c 1000 /run/service",) + tuple(other))
+            stubs = {
+                "s6-rc": f't=$(cat {d}/tick); [ "$1 $2" = "-da list" ] || exit 1; echo dbus-log; [ "$t" -ge {up_ticks} ] || echo mount-net',
+                "ps": f't=$(cat {d}/tick); {ps_lines}[ "$t" -ge {up_ticks} ] || echo "{self.SHELL_UP}"',
+                "sleep": f't=$(($(cat {d}/tick) + 1)); echo $t >{d}/tick; [ $t -lt {rc_ticks} ] || rm -f {d}/proc/77/comm'}
+            for n, body in stubs.items():
+                p = os.path.join(d, "bin", n)
+                with open(p, "w") as f:
+                    f.write("#!/bin/sh\n" + body + "\n")
+                os.chmod(p, 0o755)
+            text = text.replace("/proc/", f"{d}/proc/").replace("/run/systemd/", f"{d}/run/systemd/")
+            r = subprocess.run(["sh", "-c", text], capture_output=True, text=True,
+                               env={"PATH": f"{d}/bin:/usr/bin:/bin:/usr/sbin:/sbin"})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.splitlines(), r.stderr
+
+    def test_settled(self):
+        self.assertEqual(self.run_s6(0, 0), (["s6", "down dbus-log"], ""))
+
+    def test_waits_for_the_boots_change(self):
+        self.assertEqual(self.run_s6(3, 0), (["s6", "down dbus-log"], "bootstate: waited 3 s for s6-rc\n"))
+
+    def test_waits_for_network_detection_after_it(self):
+        # the default change over at tick 2, the network bundle's at 5: mount-net is up by then
+        self.assertEqual(self.run_s6(2, 5), (["s6", "down dbus-log"], "bootstate: waited 5 s for s6-rc\n"))
+        self.assertEqual(self.run_s6(0, 4), (["s6", "down dbus-log"], "bootstate: waited 4 s for s6-rc\n"))
+
+    def test_a_network_that_never_comes_is_still_seen(self):
+        # shell_up past the 300 s cap (its own is 60 s): mount-net is read as it is, down
+        self.assertEqual(self.run_s6(0, 400), (["s6", "down dbus-log", "down mount-net"], "bootstate: waited 300 s for s6-rc\n"))
+
+    def test_only_the_helper_itself_counts(self):
+        # the probe's own shell (ssh's bash -c) names the path in its arguments; so may an editor
+        out = self.run_s6(0, 0, other=(f"bash -c if [ -d /run/systemd/system ]; then ... {self.SHELL_UP} ...",
+                                       f"vi {self.SHELL_UP}"))
+        self.assertEqual(out, (["s6", "down dbus-log"], ""))
+
+
+
+class Ht1BootStatePid1(unittest.TestCase):
+    """ht1.sh's BOOTSTATE takes systemd's branch when systemd is PID 1, not for /run/systemd/system alone:
+    KaOS's dinit makes that directory, with no systemctl there (run kaos1: "as the source's ()").  Over a
+    stand-in /proc and /run, and a PATH of stubs and the few tools BOOTSTATE calls."""
+
+    HT1 = open(os.path.join(WT, "testvm", "holttest1d", "ht1.sh"), encoding="utf-8").read()
+    TOOLS = ("awk", "cat", "grep", "readlink", "sed", "sort")
+    STUBS = {"systemctl": 'case $1 in is-system-running) echo degraded ;; --failed) echo "b.service loaded failed"; echo "a.service loaded failed" ;; esac',
+             "timeout": 'shift; exec "$@"',
+             "dinitctl": 'echo "[{+}     ] sshd (pid: 314)"; echo "[     X] hwclock"; echo "[{ }     ] late"',
+             "rc-status": '[ "$1" != -a ] || { echo "Runlevel: default"; echo " sshd [  started  ]"; echo " ntpd [  stopped  ]"; }',
+             "s6-rc": "echo dbus-log", "ps": "exit 0", "sleep": "exit 0",
+             "herd": 'printf "Started:\\n + sshd\\nStopped:\\n - x\\n"'}
+    SYSTEMD = ["degraded", "a.service", "b.service"]
+    DINIT = ["dinit", "down hwclock", "down late"]
+
+    def run_it(self, comm, exe, cmds, rundir=True):
+        """BOOTSTATE's output: PID 1's COMM and EXE (None: can't be read), the init tools CMDS there."""
+        text = re.search(r"^BOOTSTATE='(.*?)'$", self.HT1, re.M | re.S)[1]
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            for x in ("bin", "proc/1", "run"):
+                os.makedirs(os.path.join(d, x))
+            if rundir:
+                os.makedirs(os.path.join(d, "run/systemd/system"))
+            if comm is not None:
+                with open(os.path.join(d, "proc/1/comm"), "w") as f:
+                    f.write(comm + "\n")
+            if exe is not None:
+                os.symlink(exe, os.path.join(d, "proc/1/exe"))
+            for n in self.TOOLS:
+                os.symlink(shutil.which(n), os.path.join(d, "bin", n))
+            for n in ("timeout", "ps", "sleep") + tuple(cmds):
+                with open(os.path.join(d, "bin", n), "w") as f:
+                    f.write("#!/bin/sh\n" + self.STUBS[n] + "\n")
+                os.chmod(os.path.join(d, "bin", n), 0o755)
+            text = text.replace("/proc/", f"{d}/proc/").replace("/run/systemd/", f"{d}/run/systemd/")
+            r = subprocess.run(["/bin/sh", "-c", text], capture_output=True, text=True, env={"PATH": f"{d}/bin"})
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
+            return r.stdout.splitlines()
+
+    def test_kaos(self):
+        # its systemd-dinit package has no systemctl; one left there would change nothing
+        for exe in ("/usr/bin/dinit", "/usr/bin/dinit (deleted)"):
+            for cmds in (("dinitctl",), ("dinitctl", "systemctl")):
+                with self.subTest(exe=exe, cmds=cmds):
+                    self.assertEqual(self.run_it("init", exe, cmds), self.DINIT)
+        self.assertEqual(self.run_it("init", None, ("dinitctl",)), self.DINIT)
+
+    def test_systemd(self):
+        # by its name, or by its executable under another one; other inits' tools beside it change nothing
+        for comm, exe in (("systemd", "/usr/lib/systemd/systemd"), ("systemd", None), ("init", "/usr/lib/systemd/systemd"),
+                          ("init", "/usr/lib/systemd/systemd (deleted)"), ("other", "/nix/store/x-systemd-258/lib/systemd/systemd")):
+            with self.subTest(comm=comm, exe=exe):
+                self.assertEqual(self.run_it(comm, exe, ("systemctl", "dinitctl", "rc-status")), self.SYSTEMD)
+
+    def test_pid_1_that_cannot_be_told(self):
+        for comm, exe in ((None, None), ("init", None), ("init", "/usr/sbin/init")):
+            with self.subTest(comm=comm, exe=exe):
+                self.assertEqual(self.run_it(comm, exe, ("systemctl", "dinitctl")), self.SYSTEMD)
+                self.assertEqual(self.run_it(comm, exe, ("dinitctl",)), self.DINIT)
+
+    def test_the_other_inits(self):
+        # as before: no /run/systemd/system there, and the branch is the tool's
+        for comm, exe, cmd, want in (("init", "/usr/bin/openrc-init", "rc-status", ["openrc", "down ntpd"]),
+                                     ("init", "/bin/busybox", "rc-status", ["openrc", "down ntpd"]),
+                                     ("dinit", "/usr/bin/dinit", "dinitctl", self.DINIT),
+                                     ("s6-svscan", "/usr/bin/s6-svscan", "s6-rc", ["s6", "down dbus-log"]),
+                                     ("shepherd", "/gnu/store/x-guile-3.0.9/bin/guile", "herd", ["shepherd", "down x"])):
+            with self.subTest(cmd=cmd, exe=exe):
+                self.assertEqual(self.run_it(comm, exe, (cmd,), rundir=False), want)
+        self.assertEqual(self.run_it("runit", "/usr/bin/runit", (), rundir=False), ["unknown init"])
+
+
+class Ht1BootState66(unittest.TestCase):
+    """ht1.sh's BOOTSTATE under 66 (Obarun: PID 1 66-scandir, docs/design/obarun.md): every
+    service `66 status`'s tree lists as enabled, by its own `66 status NAME` Status line,
+    waited for while one is changing, then "down NAME" for each neither up nor done.  Over a
+    stand-in /proc, a stub 66 (coloured, as 66 colours its words) and the few tools BOOTSTATE
+    calls; by every POSIX shell here, and by zsh (root's login shell on Obarun) where it is."""
+
+    HT1 = open(os.path.join(WT, "testvm", "holttest1d", "ht1.sh"), encoding="utf-8").read()
+    TOOLS = ("awk", "cat", "grep", "readlink", "rm", "sed", "sort")
+    TREE = ("Name        : global\nIn tree: global\n\\\n"
+            "|-sshd-log (pid=765, state=Enabled, type=classic, tree=global)\n"
+            "|-sshd (pid=767, state=Enabled, type=classic, tree=global)\n"
+            "|-old (pid=0, state=Disabled, type=classic, tree=global)\n"
+            "`-66-userd (pid=773, state=Enabled, type=classic, tree=global)\n\n"
+            "In tree: boot\n\\\n"
+            "|-boot@system:mount-proc (pid=done, state=Enabled, type=oneshot, tree=boot)\n"
+            "|-boot@system:hwclock (pid=down, state=Enabled, type=oneshot, tree=boot)\n"
+            "`-boot@system (pid=done, state=Enabled, type=module, tree=boot)\n")
+    # (66's own tree drawing has \033 colours around the names too.)
+    STUB66 = """#!/bin/sh
+if [ $# -eq 1 ]; then printf '\\033[1m'; cat "$S/tree"; printf '\\033[0m'; exit 0; fi
+f="$S/st-$2"
+[ -f "$f" ] || exit 1
+if [ -f "$f.first" ]; then st=$(cat "$f.first"); rm -f "$f.first"; else st=$(cat "$f"); fi
+[ -n "$st" ] || exit 0
+printf 'Name        : %s\\nVersion     : 0.9.2.0\\nStatus      : \\033[1;32m%s\\033[0m\\nType        : classic\\n' "$2" "$st"
+"""
+    UP = {"sshd-log": "enabled, up (pid 765) since 2s by boot", "sshd": "enabled, up (pid 767) since 2s by boot",
+          "66-userd": "enabled, up (pid 773) since 2s by boot", "boot@system:mount-proc": "enabled, done since 4s by boot",
+          "boot@system:hwclock": "enabled, done since 4s by boot", "boot@system": "enabled, done since 4s by boot",
+          "old": "disabled, down"}
+
+    def run_it(self, status, first=None, comm="66-scandir", shell=None):
+        """BOOTSTATE's (stdout lines, stderr): PID 1 COMM, `66 status NAME`'s Status STATUS[NAME]
+        (FIRST[NAME] on the first call), under SHELL (the first of shells() by default)."""
+        shell = shell or self.shells()[0]
+        text = re.search(r"^BOOTSTATE='(.*?)'$", self.HT1, re.M | re.S)[1]
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            for x in ("bin", "proc/1", "run", "s"):
+                os.makedirs(os.path.join(d, x))
+            with open(os.path.join(d, "proc/1/comm"), "w") as f:
+                f.write(comm + "\n")
+            os.symlink("/usr/bin/66-scandir", os.path.join(d, "proc/1/exe"))
+            with open(os.path.join(d, "s", "tree"), "w") as f:
+                f.write(self.TREE)
+            for n, st in status.items():
+                with open(os.path.join(d, "s", "st-" + n), "w") as f:
+                    f.write(st)
+            for n, st in (first or {}).items():
+                with open(os.path.join(d, "s", f"st-{n}.first"), "w") as f:
+                    f.write(st)
+            for n in self.TOOLS:
+                os.symlink(shutil.which(n), os.path.join(d, "bin", n))
+            # A clock that sleep moves: date +%s says the seconds slept so far.
+            with open(os.path.join(d, "s", "clock"), "w") as f:
+                f.write("1000\n")
+            for n, body in (("66", self.STUB66), ("timeout", 'shift; exec "$@"'), ("date", 'cat "$S/clock"'),
+                            ("sleep", 'c=$(cat "$S/clock"); echo $((c + $1)) >"$S/clock"')):
+                with open(os.path.join(d, "bin", n), "w") as f:
+                    f.write(body if body.startswith("#!") else "#!/bin/sh\n" + body + "\n")
+                os.chmod(os.path.join(d, "bin", n), 0o755)
+            text = text.replace("/proc/", f"{d}/proc/").replace("/run/systemd/", f"{d}/run/systemd/")
+            r = subprocess.run([shell, "-c", text], capture_output=True, text=True, timeout=60,
+                               env={"PATH": f"{d}/bin", "S": f"{d}/s"})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.splitlines(), r.stderr
+
+    @staticmethod
+    def old_bash(sh):
+        """Whether SH is a bash before 4: the Mac's /bin/sh (3.2) brace-expands the { ..., ... }
+        of an awk program in "..." within a "$(...)" (BOOTSTATE's `66 status NAME` line), as
+        bash 4 and every other shell don't; no guest's shell is one."""
+        r = subprocess.run([sh, "-c", 'echo "${BASH_VERSION-}"'], capture_output=True, text=True, timeout=10)
+        v = r.stdout.strip().split(".")[0]
+        return v.isdigit() and int(v) < 4
+
+    def shells(self):
+        return [s for s in (shutil.which("sh"), shutil.which("bash"), shutil.which("dash"), shutil.which("zsh"))
+                if s and not self.old_bash(s)]
+
+    def test_settled(self):
+        for sh in self.shells():
+            with self.subTest(shell=sh):
+                self.assertEqual(self.run_it(self.UP, shell=sh), (["66"], ""))
+
+    def test_down_and_failed(self):
+        st = {**self.UP, "boot@system:hwclock": "enabled, down (exitcode 1) since 4s by boot", "66-userd": "enabled, failed"}
+        for sh in self.shells():
+            with self.subTest(shell=sh):
+                out, _ = self.run_it(st, shell=sh)
+                self.assertEqual(out, ["66", "down 66-userd", "down boot@system:hwclock"])
+
+    def test_waits_while_one_changes(self):
+        for word in ("starting", "stopping", "finishing", "restarting"):
+            for sh in self.shells():
+                with self.subTest(word=word, shell=sh):
+                    out, err = self.run_it(self.UP, first={"sshd": f"enabled, {word} since 1s by boot"}, shell=sh)
+                    self.assertEqual(out, ["66"])
+                    self.assertEqual(err, "bootstate: waited 2 s for 66\n")
+
+    def test_one_with_no_status_is_waited_for_then_down(self):
+        st = {**self.UP, "sshd": ""}
+        out, err = self.run_it(st)
+        self.assertEqual(out, ["66", "down sshd"])
+        self.assertIn("bootstate: waited 300 s for 66", err)
+
+    def test_not_66(self):
+        # Another PID 1 with a 66 command beside it: not this branch.
+        out, _ = self.run_it(self.UP, comm="init")
+        self.assertNotEqual(out[:1], ["66"])
 
 
 if __name__ == "__main__":

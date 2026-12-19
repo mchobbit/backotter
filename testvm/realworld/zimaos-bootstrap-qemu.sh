@@ -11,22 +11,45 @@
 #
 #   zimaos-bootstrap-qemu.sh TEST_IMG IMAGE WORK_DIR [PORT]
 #
-# TEST_IMG is a rescue image from "make-img.sh --test" (copied, never
-# written); IMAGE zimaos-x86_64-1.8.1_installer.img (its sha256 is checked by
-# zimaos-bootstrap.sh).  Everything is written in WORK_DIR: the stick's copy
-# (with a fresh key added by stick/add-ssh-key.sh), a 32 GiB NVMe disk
-# (serial BKOZIMATEST), a fake mybig512 (USB, GPT, one 12 GiB XFS partition
-# labelled mybig512, as the Thinkpad's), OVMF's variables, keys, screendumps.
+# TEST_IMG is a rescue image from "make-img.sh --test" (read, never
+# written: the stick is TEST_IMG itself under qcow2 overlays, so it must stay
+# where it is, unchanged, while WORK_DIR's disks are in use); IMAGE
+# zimaos-x86_64-1.8.1_installer.img (its sha256 is checked by
+# zimaos-bootstrap.sh).  Everything is written in WORK_DIR: the stick
+# (stick-key.qcow2 over TEST_IMG, holding only stick/add-ssh-key.sh's fresh
+# key, and stick.qcow2 over that for the boot's writes), a 32 GiB NVMe disk
+# (serial BKOZIMATEST), a fake mybig512 (USB, GPT, one 40 GiB XFS partition
+# labelled mybig512, as the A100's was, in a sparse file), OVMF's variables,
+# keys, screendumps.
+# Every qcow2 and the fake mybig512 are attached with discard=unmap and
+# detect-zeroes=unmap: zeroes written (the zeroing of p4-p6, mkfs's and
+# ext4's inode tables, the installer's images) allocate nothing and read
+# back as zeroes.
+#
+# Its space, at the end (MiB, the most it should take): the stick's overlays
+# 512; internal.qcow2 3072 (p1's FAT 128, p2 24, p3's squashfs ~1640, p7,
+# p8 and what ZimaOS's two boots write there, the old disk's metadata);
+# mybig512.raw IMAGE's size + 512 (XFS's own, the log, the keys); the
+# records 256.  With IMAGE ~1.9 GiB about 6 GiB; it stops at once (exit 2)
+# when WORK_DIR's filesystem (and DISK_DIR's) has less free.  On the farm,
+# in the RAM disk:
+#
+#   cd /mnt/bko-ram && WEAR_TAG=zimaos:bootstrap1 ~/backotter-work/cmp-run.sh --reserve 8 10 \
+#       ~/backotter-work/zimaos-wt/testvm/realworld/zimaos-bootstrap-qemu.sh TEST_IMG \
+#       ~/backotter-work/zimaos-wt/dl/zimaos-x86_64-1.8.1_installer.img /mnt/bko-ram/zimaos-bootstrap1
+#
+# (8 GiB of RAM disk, 10 of memory: one 8 GiB guest.)
+#
 # The drive is staged over SSH as mybig512 is: the image and the script in
 # backshot1/zimaos/, the keys in backshot1/keys/.  The firmware is OVMF's
 # Secure Boot build with an empty store, so Secure Boot is off but supported,
-# as on the Thinkpad (ZimaOS's GRUB isn't signed).  8 GiB of RAM.  ZimaOS
+# as on the A100 (ZimaOS's GRUB isn't signed).  8 GiB of RAM.  ZimaOS
 # boots with only its own disk attached: its early init needs
 # root=PARTUUID on one disk only.  Three boots:
 #
 #   rescue   the stick, the disk, the drive and a 64 MiB decoy (USB, one
 #            partition carrying casaos-system1's fixed GUID).  First the
-#            old disk, made on the stick, as the Thinkpad's NVMe holds an
+#            old disk, made on the stick, as the A100's NVMe holds an
 #            earlier BackShot1 OS: a GPT with an ESP, a swap partition, a
 #            LUKS2 partition left open (its ext4 inside, unmounted) and an
 #            ext4 one; stale ext4 superblocks, outside any old partition,
@@ -35,7 +58,7 @@
 #            old ESP.  Then zimaos-bootstrap.sh in the foreground, which must
 #            refuse the decoy's fixed GUID and leave the old disk as it was;
 #            the decoy's GUIDs randomised; then zimaos-bootstrap.sh --detach
-#            (the Thinkpad's command), waited on through /run/bko-zimaos-run/
+#            (the A100's command), waited on through /run/bko-zimaos-run/
 #            exit.  Then the teardown: nothing of the disk or /run/bko-zimaos
 #            still mounted, in any process's mount namespace, no loop device
 #            left on the image, the log copied onto the drive, the old LUKS
@@ -72,6 +95,39 @@
 # ADD_SSH_KEY=FILE is stick/add-ssh-key.sh, where it isn't ../../stick's.
 # PORT defaults to 2985, which no other bootstrap rehearsal uses.
 #
+# G3=1: the testbed g3 (GMKtec NucBox G3 Pro) in place of the A100; unset,
+# nothing of this.  zimaos-restore-qemu.sh, whose G3=1 starts this one so,
+# says what that rehearsal proves.  What differs here:
+#   the disk   SATA (ide-hd on q35's AHCI), not NVMe, its name looked up by
+#              its serial on the stick (/dev/sdX, partitions /dev/sdXN).
+#   the drive  no fake mybig512: partition 4 of the stick itself, ext4,
+#              labelled bs1-g3test (the conf's BACKUP_LABEL).  stick.qcow2 is
+#              40 GiB (sparse), its GPT's backup moved to the end and
+#              partition 4 added here, on the host (g3_stick); the file
+#              system is made on the stick.  A planted run
+#              (runs/sentinel-1.0-20260101-000000) is recorded in
+#              g3-sentinel.txt; zimaos-restore-qemu.sh holds it to that at
+#              its end.
+#   the stick  serial BKOSTICK, plugged in at both ZimaOS boots too, and
+#              started first at every boot, as g3's firmware does: a UEFI
+#              SysPrep0000 entry for its \EFI\BOOT\BOOTX64.EFI, made at the
+#              end of the rescue boot (g3_firmware).  OVMF's BDS runs SysPrep
+#              entries before BootNext and BootOrder, and goes on to those
+#              when the stick's GRUB leaves with "exit 1" (EDK II's
+#              BdsEntry.c).  A QEMU bootindex wouldn't do: BootNext goes
+#              before it, and OVMF drops the HD() entries it doesn't name,
+#              ZimaOS's among them, from BootOrder (QemuBootOrderLib.c).  The
+#              stick's switch is at "internal", by bs1-stick-switch itself.
+#   ZimaOS     at both boots, SETTLE s after startup: the stick's GRUB started
+#              first and left (the serial console), ZimaOS sees the stick,
+#              partition 4 is in the stick's own table and not in the kernel,
+#              nothing has it mounted, in any process's mount namespace, and
+#              the kernel never mounted it since it started (g3-mounts-
+#              NAME.txt); the seed's helper took it away, and the automounter
+#              runs (g3-hide-NAME.txt).  Partitions 1-3, which ZimaOS mounts,
+#              are only listed.
+# The same space: the image and the logs go into stick.qcow2, not mybig512.raw.
+#
 # Prints PASS and exits 0 if all of that held.
 
 # shellcheck disable=SC2016,SC2029  # strings expanded on the guest, by design
@@ -81,27 +137,61 @@ IMAGE=${2:?}
 W=${3:?}
 PORT=${4:-2985}
 SETTLE=${SETTLE:-180}
+G3=${G3:-}
+case $G3 in ''|1) ;; *) echo "zimaos-bootstrap-qemu: HARNESS: G3 is 1 or unset, not \"$G3\"" >&2; exit 2 ;; esac
 HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKOZIMATEST HOST=zimatest
 TDEV=nvme0n1 SIZE=32G
+TP=${TDEV}p                     # its partitions' names, before the number
 SYSTEM0=8d3d53e3-6d49-4c38-8349-aff6859e82fd    # casaos-system0's fixed partition GUID
 SYSTEM1=a3ec664e-32ce-4665-95ea-7ae90ce9aa20    # casaos-system1's: the decoy's
 # Where p4, p5 and p6 start, in MiB (1 MiB, then 128M, 24M, 6144M, 24M,
 # 6144M, sgdisk -a 2048): the old disk's stale ext4 goes there.
 STALE_MIB=(6297 6321 12465)
-BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the Thinkpad's (thinkpad.conf)
+BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the A100's was
+BIG_GIB=40                     # its XFS partition's size (below; zimaos-restore-qemu.sh's too)
+STICK_SERIAL=BKOSTICK          # G3: the stick's (the conf's STICK_SERIAL)
+G3_STICK_GIB=40                # G3: the stick's size, partition 4 nearly all of it
+G3_RUN=sentinel-1.0-20260101-000000    # G3: the planted run
+[[ -z $G3 ]] || BIG=bs1-g3test
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/zimaos
 KD=$B/backshot1/keys
 export PATH=$PATH:/usr/sbin:/sbin
 fails=()
 die() { echo "zimaos-bootstrap-qemu: $*" >&2; exit 1; }
+harness() { echo "zimaos-bootstrap-qemu: HARNESS: $*" >&2; exit 2; }
+# room DIR MIB WHAT [FILE...]: DIR's filesystem has MIB free, or a harness
+# stop; the FILEs there (an earlier run's, which this one replaces) count as free.
+room() {
+    local free old=0
+    free=$(df -Pk "$1" | awk 'NR == 2 { print int($4 / 1024) }')
+    [[ $free =~ ^[0-9]+$ ]] || harness "can't read df of $1"
+    if (($# > 3)); then old=$(du -ck "${@:4}" 2>/dev/null | awk 'END { print int($1 / 1024) }') || true; fi
+    ((free + ${old:-0} >= $2)) || harness "$1's filesystem has $free MiB free (+${old:-0} of an earlier run's), and $3 needs $2 MiB (the header's estimate)"
+}
+# mib FILE: FILE's size in MiB, rounded up.
+mib() { echo $(( ($(stat -Lc %s "$1") + 1048575) / 1048576 )); }
 check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
 
 mkdir -p "$W"
 W=$(cd "$W" && pwd)
 [[ -s $IMG && -s $IMAGE ]] || die "no $IMG or $IMAGE"
+IMG=$(realpath "$IMG")
+D=${DISK_DIR:-$W}
+mkdir -p "$D"
+D=$(cd "$D" && pwd)
+[[ "$IMG$W$D" != *,* ]] || die "a comma in $IMG, $W or $D (QEMU's option syntax)"
+# The header's estimate: WORK_DIR's files, and the NVMe disk where it goes.
+need_w=$((512 + $(mib "$IMAGE") + 512 + 256)) need_d=3072
+old_w=("$W/stick.img" "$W/stick-key.qcow2" "$W/stick.qcow2" "$W/$BIG.raw" "$W/decoy.raw")
+if [[ $(stat -c %d "$W") == "$(stat -c %d "$D")" ]]; then
+    room "$W" $((need_w + need_d)) "this rehearsal" "${old_w[@]}" "$D/internal.qcow2"
+else
+    room "$W" "$need_w" "this rehearsal's WORK_DIR" "${old_w[@]}"
+    room "$D" "$need_d" "its NVMe disk (DISK_DIR)" "$D/internal.qcow2"
+fi
 K=$W/keys
 rm -rf "$K"; mkdir -m 700 "$K"
 ssh-keygen -q -t ed25519 -N '' -C zimaos-bootstrap-qemu -f "$K/id_ed25519"
@@ -109,24 +199,79 @@ ssh-keygen -q -t ed25519 -N '' -C root@zimaos-bootstrap-qemu -f "$K/ssh_host_ed2
 cp "$K/id_ed25519.pub" "$K/authorized_keys"
 printf 'zimaos-bootstrap-qemu %s\n' "$(cut -d' ' -f1,2 "$K/ssh_host_ed25519_key.pub")" >"$K/known_hosts"
 
-cp "$IMG" "$W/stick.img"
-"${ADD_SSH_KEY:-$HERE/../../stick/add-ssh-key.sh}" --host-key "$K/ssh_host_ed25519_key" "$W/stick.img" "$K/id_ed25519.pub" >/dev/null
-qemu-img create -q -f qcow2 -F raw -b "$W/stick.img" "$W/stick.qcow2" 16G
-D=${DISK_DIR:-$W}
-mkdir -p "$D"
-INTERNAL=$(cd "$D" && pwd)/internal.qcow2
+# The stick, with no copy of TEST_IMG: add-ssh-key.sh writes only in
+# partition 3 (BACKOTTER), so it runs on a sparse scratch file holding
+# TEST_IMG's two GPTs and that partition alone; the partition then goes into
+# stick-key.qcow2 (over TEST_IMG, read-only) at its own place, compared
+# there.  stick.qcow2, over stick-key.qcow2, takes the boot's writes.
+rm -f "$W/stick.img" "$W/stick-key.qcow2" "$W/stick.qcow2" "$W/stick-keys.raw"
+read -r p3s p3n < <(sfdisk -J "$IMG" | python3 -I -c '
+import json, sys
+print(*next((p["start"], p["size"]) for p in json.load(sys.stdin)["partitiontable"]["partitions"] if p["node"].endswith("3")))') ||
+    die "$IMG has no partition 3"
+bytes=$(stat -Lc %s "$IMG")
+truncate -s "$bytes" "$W/stick-keys.raw"
+for r in "0 1048576" "$((bytes - 1048576)) 1048576" "$((p3s * 512)) $((p3n * 512))"; do
+    read -r off len <<<"$r"
+    dd if="$IMG" of="$W/stick-keys.raw" bs=1M iflag=skip_bytes,count_bytes oflag=seek_bytes skip="$off" seek="$off" count="$len" \
+        conv=notrunc,sparse status=none || die "can't read $IMG"
+done
+"${ADD_SSH_KEY:-$HERE/../../stick/add-ssh-key.sh}" --host-key "$K/ssh_host_ed25519_key" "$W/stick-keys.raw" "$K/id_ed25519.pub" >/dev/null
+qemu-img create -q -f qcow2 -F raw -b "$IMG" "$W/stick-key.qcow2"
+p3="driver=raw,offset=$((p3s * 512)),size=$((p3n * 512))"
+qemu-img convert -n --image-opts "$p3,file.driver=file,file.filename=$W/stick-keys.raw" \
+    --target-image-opts "$p3,file.driver=qcow2,file.file.filename=$W/stick-key.qcow2" || die "can't write the key into stick-key.qcow2"
+qemu-img compare -q --image-opts "$p3,file.driver=file,file.filename=$W/stick-keys.raw" \
+    "$p3,file.driver=qcow2,file.file.filename=$W/stick-key.qcow2" || die "stick-key.qcow2's partition 3 isn't the keyed one"
+rm -f "$W/stick-keys.raw"
+qemu-img create -q -f qcow2 -F qcow2 -b "$W/stick-key.qcow2" "$W/stick.qcow2" 16G
+INTERNAL=$D/internal.qcow2
+# g3_stick: stick.qcow2 grown to G3_STICK_GIB, its GPT's backup at the new
+# end and partition 4 (Linux) in the new room.  sfdisk works on a sparse
+# scratch file holding TEST_IMG's two ends; the two new ends then go into
+# stick.qcow2 at their own places, compared there.
+g3_stick() {
+    local s=$W/g3-table.raw end=$((G3_STICK_GIB << 30)) off o
+    rm -f "$s"
+    qemu-img resize -q "$W/stick.qcow2" "${G3_STICK_GIB}G" || return 1
+    truncate -s "$bytes" "$s"
+    for off in 0 $((bytes - 1048576)); do
+        dd if="$IMG" of="$s" bs=1M iflag=skip_bytes,count_bytes oflag=seek_bytes skip="$off" seek="$off" count=1048576 conv=notrunc status=none || return 1
+    done
+    truncate -s "$end" "$s"
+    { sfdisk -q --relocate gpt-bak-std "$s" && sfdisk -q --append "$s" <<<'type=L,name=bs1'; } >"$W/g3-stick.log" 2>&1 || return 1
+    sfdisk -d "$s" >>"$W/g3-stick.log" 2>&1
+    for off in 0 $((end - 1048576)); do
+        o="driver=raw,offset=$off,size=1048576"
+        qemu-img convert -n --image-opts "$o,file.driver=file,file.filename=$s" \
+            --target-image-opts "$o,file.driver=qcow2,file.file.filename=$W/stick.qcow2" || return 1
+        qemu-img compare -q --image-opts "$o,file.driver=file,file.filename=$s" \
+            "$o,file.driver=qcow2,file.file.filename=$W/stick.qcow2" || return 1
+    done
+    rm -f "$s"
+}
+[[ -z $G3 ]] || g3_stick || harness "can't give the stick its partition 4 (g3-stick.log)"
 rm -f "$INTERNAL"
 qemu-img create -q -f qcow2 "$INTERNAL" "$SIZE"
 cp "$OVMF/OVMF_VARS_4M.fd" "$W/vars.fd"
-# The fake mybig512: GPT, one 12 GiB XFS partition labelled mybig512 at 1
-# MiB, empty until staged over SSH (the rescue boot, below).
-rm -f "$W/$BIG.raw" "$W/$BIG.part"
-truncate -s 12G "$W/$BIG.part"
-mkfs.xfs -q -L "$BIG" "$W/$BIG.part"
-truncate -s 12290M "$W/$BIG.raw"
-sfdisk -q --label gpt "$W/$BIG.raw" <<<"start=2048,size=25165824,type=L"
-dd if="$W/$BIG.part" of="$W/$BIG.raw" bs=1M seek=1 conv=notrunc,sparse status=none
-rm -f "$W/$BIG.part"
+# The fake mybig512: GPT, one BIG_GIB XFS partition labelled mybig512 at 1
+# MiB, empty until staged over SSH (the rescue boot, below).  Sparse: mkfs
+# writes 64 MiB of it (its log; the same at 12 GiB), and the file holds only
+# what the guests write.  40 GiB, as the bs1 phase of zimaos-restore-qemu.sh
+# needs: bs1-zimaos backup asks for p1-p7 at their full size twice (2 x
+# 12568 MiB: p3 and p5 are 6 GiB slots, p5 all zeros here) and p8's in use
+# (~2.9 GiB), ~28 GiB free, which a 12 GiB drive hadn't (rehearsal 3,
+# 2026-12-13), though what lands is ~4 GiB (holes, zero chunks deduplicated).
+# G3: none (the stick's partition 4).
+if [[ -z $G3 ]]; then
+    rm -f "$W/$BIG.raw" "$W/$BIG.part"
+    truncate -s "${BIG_GIB}G" "$W/$BIG.part"
+    mkfs.xfs -q -L "$BIG" "$W/$BIG.part"
+    truncate -s "$((BIG_GIB * 1024 + 2))M" "$W/$BIG.raw"
+    sfdisk -q --label gpt "$W/$BIG.raw" <<<"start=2048,size=$((BIG_GIB * 2097152)),type=L"
+    dd if="$W/$BIG.part" of="$W/$BIG.raw" bs=1M seek=1 conv=notrunc,sparse status=none
+    rm -f "$W/$BIG.part"
+fi
 # The decoy: one partition with casaos-system1's fixed GUID, so the
 # bootstrap's refusal of a second ZimaOS-GUID disk runs once.
 rm -f "$W/decoy.raw"
@@ -143,15 +288,26 @@ put() { ON_TIMEOUT=3600 on backotter "sudo -n sh -c 'umask 077 && mkdir -p \"\$(
 
 qemu_pid=
 vm() {      # vm NAME [rescue]: starts QEMU in the background
-    local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
-    local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
+    # Zeroes written allocate nothing (the header): discard=unmap,detect-zeroes=unmap.
+    local z=discard=unmap,detect-zeroes=unmap
+    local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL,$z" -device "nvme,drive=internal,serial=$SERIAL")
+    local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw,$z" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
+    local stick=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2,$z" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1")
+    if [[ -n $G3 ]]; then
+        # g3's: the disk on SATA, no drive but the stick.  bootindex only in
+        # the rescue boot, the first (the NVRAM is empty): see the header.
+        d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL,$z" -device "ide-hd,bus=ide.0,drive=internal,serial=$SERIAL")
+        big=()
+        stick=("${stick[@]:0:2}" -device "usb-storage,bus=usb.0,drive=stick,serial=$STICK_SERIAL${2:+,bootindex=1}")
+    fi
     # Secure Boot's firmware with an empty store (off, but supported).
     # shellcheck disable=SC2054  # QEMU's own commas
     local fw=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
               -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")
     case ${2:-} in
-    rescue) d+=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1" "${big[@]}"
+    rescue) d+=("${stick[@]}" ${big[@]+"${big[@]}"}
                 -drive "if=none,id=decoy,format=raw,file=$W/decoy.raw" -device "usb-storage,bus=usb.0,drive=decoy,serial=BKODECOY") ;;
+    *) [[ -z $G3 ]] || d+=("${stick[@]}") ;;
     esac
     rm -f "$W/qmp-$1.sock"
     qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 8192 -display none \
@@ -225,16 +381,191 @@ shots() {
 shots_stop() { [[ -z $shots_pid ]] || kill "$shots_pid" 2>/dev/null || true; shots_pid=; }
 trap 'vm_kill' EXIT
 
+# --- G3=1 (the header) -----------------------------------------------------
+# G3_SENTINEL: sh for the stick, as root: each path of the planted run $1
+# (mode, owner, size, times but the atime, link target), then each file's
+# SHA-256.
+G3_SENTINEL=$(cat <<'EOS'
+cd "$1" || exit 1
+find . -printf '%P %y %m %U:%G %s %T@ %C@ %n %l\n' | LC_ALL=C sort
+find . -type f -exec sha256sum {} + | LC_ALL=C sort -k 2
+EOS
+)
+# G3_MOUNTS: sh for ZimaOS, as root: the disk with serial $1 (STICK); the
+# partitions of it the kernel has (PARTS); the one of its own table, on disk,
+# whose ext4 is labelled $2, the drive (ONDISK NUMBER UUID); each mount of any
+# of it in any process's mount namespace, by device number, or at any .../$2
+# (MOUNTED NAME TARGET FSTYPE OPTIONS); what this boot's kernel said of its
+# file systems, by name or the drive's UUID (KERNEL ...: an ext4 mount that is
+# gone again still shows there).  And that it looked at all: SCANNED, the
+# mountinfo lines read and the stick's devices looked for; KLOG, the kernel
+# log's ext4 mounts, ZimaOS's own p7 and p8 among them.
+G3_MOUNTS=$(cat <<'EOS'
+PATH=$PATH:/usr/sbin:/sbin
+d=$(lsblk -dnro NAME,SERIAL 2>/dev/null | awk -v s="$1" '$2 == s { print $1 }')
+echo "UPTIME $(cut -d. -f1 /proc/uptime)"
+echo "STICK ${d:-none}"
+[ -n "$d" ] || exit 0
+echo "PARTS" $(lsblk -lno NAME "/dev/$d" | grep -vxF "$d")
+u=$(sfdisk --dump "/dev/$d" 2>/dev/null | sed -n 's|^/dev/[a-z]*\([0-9]*\) : start= *\([0-9]*\), size= *\([0-9]*\),.*|\1 \2 \3|p' |
+    while read -r n s z; do
+        o=$(blkid -p -n ext4 -O $((s * 512)) -S $((z * 512)) -o export "/dev/$d" 2>/dev/null)
+        [ "$(printf '%s\n' "$o" | sed -n 's/^LABEL=//p')" != "$2" ] || echo "$n $(printf '%s\n' "$o" | sed -n 's/^UUID=//p')"
+    done)
+echo "ONDISK ${u:-none}"
+u=${u#* }
+devs=$(lsblk -lno MAJ:MIN,NAME "/dev/$d" | tr '\n' ' ')
+cat /proc/[0-9]*/mountinfo 2>/dev/null | awk -v devs="$devs" -v label="$2" '
+    BEGIN { n = split(devs, w, " "); for (i = 1; i < n; i += 2) dev[w[i]] = w[i + 1] }
+    $3 in dev || $5 ~ ("/" label "$") {
+        for (i = 7; i <= NF; i++) if ($i == "-") break
+        print "MOUNTED " ($3 in dev ? dev[$3] : $(i + 2)) " " $5 " " $(i + 1) " " $6
+    }
+    END { print "SCANNED " NR " " int(n / 2) }' | sort -u
+k=$({ journalctl -k -b --no-pager -o cat; dmesg; } 2>/dev/null | sed 's/^\[[^]]*\] *//')
+echo "KLOG $(printf '%s\n' "$k" | grep -c 'EXT4-fs ([^)]*): mounted')"
+printf '%s\n' "$k" | grep -E "fs \($d[0-9]*\)|${u:-fs \($d\)}" | sort -u | sed 's/^/KERNEL /'
+EOS
+)
+# g3_verdict NAME FILE: FILE (G3_MOUNTS's output, once or more) held to what
+# g3 needs: the drive with the keys is on the stick, ZimaOS's kernel hasn't
+# it, and nothing has or had it mounted.  A look that read no kernel log or no
+# mounts is a FAIL.  The stick's other partitions, which ZimaOS mounts and
+# bs1-to-stick needs, are only listed.
+g3_verdict() {
+    local n=$1 f=$2 d p k s u
+    d=$(sed -n 's/^STICK //p' "$f" | tail -n 1)
+    p=$(sed -n 's/^PARTS //p' "$f" | tail -n 1)
+    read -r _ _ u < <(grep '^ONDISK ' "$f" | tail -n 1) || true
+    k=$(sed -n 's/^KLOG //p' "$f" | tail -n 1)
+    s=$(sed -n 's/^SCANNED //p' "$f" | tail -n 1)
+    check "$n: ZimaOS sees the stick ($STICK_SERIAL: ${p:-unread}), and $BIG is partition 4 of its own table" \
+        bash -c '[[ $1 =~ ^sd[a-z]+$ && " $2 " == *" ${1}2 ${1}3 "* && $3 =~ ^[0-9a-f-]{36}$ ]] && grep -qx "ONDISK 4 $3" "$4" && ! grep -qE "^(STICK|ONDISK) none" "$4"' bash "$d" "$p" "$u" "$f"
+    check "$n: $BIG, the drive with the keys, isn't in ZimaOS's kernel, at any look" \
+        bash -c 'grep -q "^PARTS ." "$2" && ! grep -qE "^PARTS (.* )?${1}4( |$)" "$2"' bash "${d:-none}" "$f"
+    check "$n: nothing on ZimaOS has it mounted, and this boot's kernel never mounted it (${k:-0} ext4 mounts in its log; mounts read, the stick's devices: ${s:-none})" \
+        bash -c '[[ $4 -gt 0 && $5 =~ ^[1-9][0-9]*\ ([2-9]|[1-9][0-9]+)$ && -n $3 ]] &&
+            ! grep -qE "^MOUNTED (/dev/)?${2}4 |^MOUNTED [^ ]+ [^ ]*/$6 |^KERNEL (EXT4|XFS)[^(]*\(${2}4\)|^KERNEL .*$3" "$1"' bash "$f" "${d:-none}" "$u" "${k:-0}" "$s" "$BIG"
+    echo "    mounted of the stick's other partitions (recorded only):"
+    grep '^MOUNTED ' "$f" | cut -d' ' -f2-4 | sort -u | sed 's/^/    /' || true
+}
+# g3_seed NAME FILE: what the seed did in this ZimaOS boot, into FILE: its
+# helper took partition 4 out of the kernel, and both units of the automounter
+# started with its drop-in.
+g3_seed() {
+    on root 'echo "## /run/bs1-drive-hidden"; cat /run/bs1-drive-hidden
+             echo "## journal"; journalctl -b -t bs1-hide-drive -o short-monotonic --no-pager
+             for u in zimaos-local-storage-first zimaos-local-storage; do
+                 echo "UNIT $u $(systemctl is-active $u.service) $(systemctl show -p DropInPaths --value $u.service)"
+             done' >"$2" 2>&1 || true
+    check "$1: the seed's helper took partition 4 out of the kernel (${2##*/})" grep -qE '^sd[a-z]+4 partition 4 of sd[a-z]+$' "$2"
+    check "$1: both units of zimaos-local-storage started, with the seed's drop-in" \
+        bash -c '[[ $(grep -cE "^UNIT [a-z-]+ active .*/50-bs1-hide-drive\.conf" "$1") == 2 ]]' bash "$2"
+}
+# g3_left CONSOLE: how many times the stick's GRUB said there that it leaves
+# for the internal disk (bs1-stick-switch's words; OVMF's console is the
+# serial port too).
+g3_left() {
+    LC_ALL=C tr -d '\000\r\n' <"$1" | LC_ALL=C sed 's/\x1b\[[0-9;=?]*[A-Za-z]//g' |
+        { LC_ALL=C grep -ao 'leaving the stick for the internal disk' || true; } | wc -l
+}
+# g3_disk: TDEV and TP, the internal disk as the stick names it.
+g3_disk() {
+    TDEV=$(on backotter 'lsblk -dnro NAME,SERIAL,TRAN' | awk -v s="$SERIAL" '$2 == s { print $1, $3 }') || true
+    [[ $TDEV =~ ^(sd[a-z]+)\ sata$ ]] || harness "the stick has no single SATA disk with serial $SERIAL: \"$TDEV\""
+    TDEV=${BASH_REMATCH[1]}
+    TP=$TDEV
+    echo "  the internal disk: /dev/$TDEV (SATA)"
+}
+# g3_mkfs: the file system of the stick's partition 4, on the stick.
+g3_mkfs() {
+    on backotter "sudo -n bash -s -- $STICK_SERIAL $BIG" >"$W/g3-mkfs.log" 2>&1 <<'EOS' || harness "can't make the stick's partition 4's file system (g3-mkfs.log)"
+set -euo pipefail
+d=$(lsblk -dnro NAME,SERIAL | awk -v s="$1" '$2 == s { print $1 }')
+[[ $d =~ ^sd[a-z]+$ && -b /dev/${d}4 ]] || { echo "no partition 4 on the disk with serial $1 (${d:-none})" >&2; exit 1; }
+mkfs.ext4 -q -L "$2" "/dev/${d}4"
+udevadm settle
+lsblk -o NAME,SIZE,FSTYPE,LABEL,SERIAL "/dev/$d"
+EOS
+}
+# g3_plant: the planted run, whole enough to look like one, and its record.
+# Its password is random and opens nothing.
+g3_plant() {
+    on backotter "sudo -n bash -s -- $B/backshot1/runs/$G3_RUN" >"$W/g3-plant.log" 2>&1 <<'EOS' || harness "can't plant the sentinel run (g3-plant.log)"
+set -euo pipefail
+umask 077
+mkdir -p "$1/baseline" "$1/restores/20260101-010000"
+cd "$1"
+head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >repo-password
+echo "rest:http://bs1@192.0.2.1:8432/bs1/${1##*/}" >repo-url
+echo '{"os": {"id": "sentinel", "version_id": "1.0"}}' >layout.json
+sha256sum layout.json | cut -d' ' -f1 >PHASE1_OK
+head -c 4194304 /dev/urandom >baseline/manifest.tsv
+echo none >baseline/unlock.txt
+echo PASS >restores/20260101-010000/RESULT
+ln -s manifest.tsv baseline/link
+chmod 640 baseline/unlock.txt
+find . -exec touch -h -d '2026-01-01 00:00:00.123456789 UTC' {} +
+sync
+EOS
+    on backotter "sudo -n sh -s -- $B/backshot1/runs/$G3_RUN" <<<"$G3_SENTINEL" >"$W/g3-sentinel.txt" || harness "can't record the sentinel run"
+    [[ $(grep -c . "$W/g3-sentinel.txt") == 19 ]] || harness "the sentinel run's record isn't whole (g3-sentinel.txt)"
+}
+# g3_firmware: the stick's switch to "internal", by this checkout's
+# bs1-stick-switch, as the driver's stick_switch runs it; then SysPrep0000,
+# the stick's loader, by bs1-efi's functions.
+g3_firmware() {
+    local t=$W/g3-switch
+    rm -rf "$t"; mkdir "$t"
+    cp "$HERE"/backshot1/bs1-{common,efi,stick-switch} "$t/"
+    printf '%s\n' "SOURCE_HOST=$HOST" "INTERNAL_SERIAL=$SERIAL" "BACKUP_LABEL=$BIG" "BACKUP_FSTYPE=ext4" \
+        "STICK_SWITCH=yes" "STICK_SERIAL=$STICK_SERIAL" >"$t/bs1.conf"
+    cat >"$t/sysprep.py" <<'EOS'
+import importlib.machinery, importlib.util, struct, sys
+loader = importlib.machinery.SourceFileLoader("bs1_efi", sys.argv[1])
+efi = importlib.util.module_from_spec(importlib.util.spec_from_loader("bs1_efi", loader))
+loader.exec_module(efi)
+efi.ensure_mounted()
+option = efi.load_option("the stick first, as g3", sys.argv[2], "\\EFI\\BOOT\\BOOTX64.EFI")
+efi.write("SysPrep0000", option)
+efi.write("SysPrepOrder", struct.pack("<H", 0))
+print("SysPrep0000: " + efi.show_path(efi.parse_option(option)[2]))
+EOS
+    cat >"$t/run" <<'EOS'
+set -euo pipefail
+t=$(cd "$(dirname "$0")" && pwd)
+bash "$t/bs1-stick-switch" internal
+d=$(lsblk -dnro NAME,SERIAL | awk -v s="$1" '$2 == s { print $1 }')
+esp=$(lsblk -lnpo NAME,FSTYPE,LABEL "/dev/$d" | awk '$2 == "vfat" && $3 == "ESP" { print $1; exit }')
+[[ -b $esp ]] || { echo "no ESP on the stick (${d:-none})" >&2; exit 1; }
+python3 -I -B "$t/sysprep.py" "$t/bs1-efi" "$esp"
+EOS
+    tar -C "$t" -cf - . | on backotter "sudo -n sh -c 't=/run/bko-g3-firmware; rm -rf \$t; umask 077; mkdir \$t && tar -C \$t -xf - && bash \$t/run $STICK_SERIAL; rc=\$?; rm -rf \$t; exit \$rc'" >"$W/g3-firmware.log" 2>&1 ||
+        harness "can't set the stick's switch and SysPrep0000 (g3-firmware.log)"
+    rm -rf "$t"
+    sed 's/^/    /' "$W/g3-firmware.log"
+}
+# g3_zimaos NAME: a settled ZimaOS boot with the stick plugged in (the header).
+g3_zimaos() {
+    [[ -n $G3 ]] || return 0
+    on root "sh -s -- $STICK_SERIAL $BIG" <<<"$G3_MOUNTS" >"$W/g3-mounts-$1.txt" 2>&1 || true
+    g3_verdict "$1" "$W/g3-mounts-$1.txt"
+    check "$1: the stick's GRUB started first and left for the internal disk (console-$1.log)" test "$(g3_left "$W/console-$1.log")" -ge 1
+    g3_seed "$1" "$W/g3-hide-$1.txt"
+}
+
 echo "== rescue: the stick, $SERIAL (made old here), $BIG and the decoy"
 vm rescue rescue
 wait_ssh backotter 400 || die "the stick never answered on SSH (console-rescue.log)"
 on backotter 'test -f /cdrom/.disk/backotter.json' || die "that isn't the rescue stick"
+if [[ -n $G3 ]]; then g3_disk; g3_mkfs; fi
 on backotter "sudo -n bash -c 'mkdir -p $B && mount LABEL=$BIG $B && mkdir -p $P && install -d -m 700 $KD'" ||
     die "couldn't mount the fake $BIG on the stick"
 t0=$SECONDS
 put "$HERE/zimaos-bootstrap.sh" "$P/zimaos-bootstrap.sh" 755
 put "$IMAGE" "$P/$(basename "$IMAGE")" 644
 for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub; do put "$K/$f" "$KD/$f" 600; done
+[[ -z $G3 ]] || g3_plant
 on backotter 'sudo -n sync'
 echo "  staged in $((SECONDS - t0)) s"
 
@@ -243,6 +574,7 @@ echo "  making $SERIAL an old disk (old-disk.log)"
 on backotter "sudo -n bash -s -- $TDEV ${STALE_MIB[*]}" >"$W/old-disk.log" 2>&1 <<'EOS' || die "couldn't make the old disk (old-disk.log)"
 set -euo pipefail
 d=/dev/$1; shift
+case $d in *[0-9]) p=${d}p ;; *) p=$d ;; esac    # nvme0n1p1, sda1
 for t in sgdisk cryptsetup mkswap mkfs.ext4 efibootmgr blockdev partx udevadm blkid truncate; do
     command -v $t >/dev/null || { echo "the stick has no $t" >&2; exit 1; }
 done
@@ -256,19 +588,19 @@ blockdev --rereadpt "$d" 2>/dev/null || partx -u "$d"
 udevadm settle
 for i in 1 2 3 4; do
     n=0
-    until test -b "${d}p$i"; do
-        ((++n <= 50)) || { echo "no ${d}p$i after the re-read" >&2; exit 1; }
+    until test -b "${p}$i"; do
+        ((++n <= 50)) || { echo "no ${p}$i after the re-read" >&2; exit 1; }
         sleep 0.2; udevadm settle
     done
 done
-mkswap "${d}p2" >/dev/null
+mkswap "${p}2" >/dev/null
 key=$(mktemp /run/bko-old-key.XXXXXX)
 head -c 32 /dev/urandom >"$key"
-cryptsetup luksFormat -q --type luks2 --pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file "$key" "${d}p3"
-cryptsetup open --key-file "$key" "${d}p3" bko-old
+cryptsetup luksFormat -q --type luks2 --pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file "$key" "${p}3"
+cryptsetup open --key-file "$key" "${p}3" bko-old
 rm -f "$key"
 mkfs.ext4 -q /dev/mapper/bko-old
-mkfs.ext4 -q "${d}p4"
+mkfs.ext4 -q "${p}4"
 # Stale ext4 where p4, p5 and p6 will start (outside every old partition, so
 # the old partitions' wipefs can't remove it; only the zeroing does).
 img=$(mktemp /run/bko-old-ext4.XXXXXX)
@@ -285,7 +617,7 @@ lsblk -o NAME,SIZE,TYPE,FSTYPE,PARTLABEL "$d"
 efibootmgr
 EOS
 sed 's/^/    /' "$W/old-disk.log"
-check "the old disk: LUKS open, p3 LUKS, p2 swap, p4 ext4" on backotter "test -e /dev/mapper/bko-old && sudo -n sh -c 'test \"\$(blkid -p -o value -s TYPE /dev/${TDEV}p3) \$(blkid -p -o value -s TYPE /dev/${TDEV}p2) \$(blkid -p -o value -s TYPE /dev/${TDEV}p4)\" = \"crypto_LUKS swap ext4\"'"
+check "the old disk: LUKS open, p3 LUKS, p2 swap, p4 ext4" on backotter "test -e /dev/mapper/bko-old && sudo -n sh -c 'test \"\$(blkid -p -o value -s TYPE /dev/${TP}3) \$(blkid -p -o value -s TYPE /dev/${TP}2) \$(blkid -p -o value -s TYPE /dev/${TP}4)\" = \"crypto_LUKS swap ext4\"'"
 check "the old disk: NVRAM entries OldOS and ZimaOS" sh -c "grep -qE '^Boot[0-9A-F]{4}\\*? OldOS' '$W/old-disk.log' && grep -qE '^Boot[0-9A-F]{4}\\*? ZimaOS' '$W/old-disk.log'"
 
 # The refusal: the decoy carries casaos-system1's GUID.
@@ -296,13 +628,13 @@ ON_TIMEOUT=900 on backotter "sudo -n bash -c 'cd / && bash $P/zimaos-bootstrap.s
 rc=$?
 set -e
 check "with the decoy attached, zimaos-bootstrap.sh refuses (exit $rc)" sh -c "test $rc -ne 0 && grep -q \"already carries ZimaOS's fixed partition GUIDs\" '$W/bootstrap-refused.log'"
-check "the refusal left the old disk as it was" on backotter "test -e /dev/mapper/bko-old && sudo -n sh -c 'test \"\$(blkid -p -o value -s TYPE /dev/${TDEV}p3)\" = crypto_LUKS'"
+check "the refusal left the old disk as it was" on backotter "test -e /dev/mapper/bko-old && sudo -n sh -c 'test \"\$(blkid -p -o value -s TYPE /dev/${TP}3)\" = crypto_LUKS'"
 # No partprobe on the stick; the change events make udev re-probe the new
 # GUIDs even if partx left the (unchanged) partitions in place.
 [[ -z $decoy ]] || on backotter "sudo -n sh -c 'sgdisk -G $decoy >/dev/null && { blockdev --rereadpt $decoy 2>/dev/null || partx -u $decoy; }; udevadm settle; udevadm trigger --action=change $decoy*; udevadm settle'" || true
 check "the decoy's GUIDs randomised" on backotter "! lsblk -rno PARTUUID | grep -qix $SYSTEM1"
 
-# The install, detached as on the Thinkpad, waited on through its exit file.
+# The install, detached as on the A100, waited on through its exit file.
 t0=$SECONDS
 on backotter "sudo -n bash -c 'cd / && bash $P/zimaos-bootstrap.sh --detach $SERIAL $P/$(basename "$IMAGE") $KD $HOST'" >"$W/bootstrap-start.log" 2>&1 ||
     die "zimaos-bootstrap.sh --detach didn't start (bootstrap-start.log)"
@@ -328,10 +660,11 @@ entry=$(awk '/^Boot[0-9A-F][0-9A-F][0-9A-F][0-9A-F]\*? ZimaOS[[:space:]]/ { prin
 check "an NVRAM entry ZimaOS for \\EFI\\BOOT\\BOOTX64.EFI" sh -c "grep -E '^Boot[0-9A-F]{4}\*? ZimaOS' '$W/efibootmgr-rescue.txt' | grep -qi 'EFI.BOOT.BOOTX64.EFI'"
 check "the ZimaOS entry is first in BootOrder" grep -q "^BootOrder: ${entry:-none}" "$W/efibootmgr-rescue.txt"
 check "the old NVRAM entries are gone: no OldOS, one ZimaOS" sh -c "! grep -qE '^Boot[0-9A-F]{4}\*? OldOS' '$W/efibootmgr-rescue.txt' && test \"\$(grep -cE '^Boot[0-9A-F]{4}\*? ZimaOS' '$W/efibootmgr-rescue.txt')\" = 1"
-check "p4, p5 and p6 start where the stale ext4 was" on backotter "test \"\$(cat /sys/class/block/${TDEV}p4/start /sys/class/block/${TDEV}p5/start /sys/class/block/${TDEV}p6/start | paste -sd ' ')\" = '$((STALE_MIB[0] * 2048)) $((STALE_MIB[1] * 2048)) $((STALE_MIB[2] * 2048))'"
-check "p4, p5 and p6 carry no signature (zeroed)" on backotter "sudo -n sh -c 'for i in 4 5 6; do test -z \"\$(blkid -p -o value -s TYPE /dev/${TDEV}p\$i)\" || exit 1; done'"
+check "p4, p5 and p6 start where the stale ext4 was" on backotter "test \"\$(cat /sys/class/block/${TP}4/start /sys/class/block/${TP}5/start /sys/class/block/${TP}6/start | paste -sd ' ')\" = '$((STALE_MIB[0] * 2048)) $((STALE_MIB[1] * 2048)) $((STALE_MIB[2] * 2048))'"
+check "p4, p5 and p6 carry no signature (zeroed)" on backotter "sudo -n sh -c 'for i in 4 5 6; do test -z \"\$(blkid -p -o value -s TYPE /dev/${TP}\$i)\" || exit 1; done'"
 check "the disk carries ZimaOS's eight partitions" on backotter "test \"\$(lsblk -rno PARTLABEL /dev/$TDEV | grep -c '^casaos-')\" = 8"
 check "the drive unmounts (the image isn't busy)" on backotter "sudo -n umount $B"
+[[ -z $G3 ]] || g3_firmware
 vm_off backotter 'sudo -n systemctl poweroff'
 
 # EFIVARS: sh for the guest, which need not have efibootmgr (ZimaOS 1.8.1
@@ -362,8 +695,48 @@ efi_words() {
 }
 EOF
 )
+# STEP0_FACTS: sh for the guest, the facts docs/design/zimaos.md's step 0
+# asks for (mounts, tools, the /etc overlay's state, who writes grubenv,
+# zimaos-etc-overlay). Facts only: no check reads them.
+STEP0_FACTS=$(cat <<'EOF'
+echo "## findmnt (all mounts): TARGET SOURCE FSTYPE OPTIONS FSROOT"
+findmnt -rno TARGET,SOURCE,FSTYPE,OPTIONS,FSROOT 2>&1 || true
+echo "## lsblk"
+lsblk -o NAME,SIZE,FSTYPE,LABEL,PARTLABEL,PARTUUID,MOUNTPOINTS 2>&1 || true
+echo "## tools"
+for t in python3 python3.11 perl findmnt lsblk blkid getfattr setfattr unsquashfs mksquashfs rsync tar xz zstd sha256sum efibootmgr mount.vfat fsck.vfat e2fsck mkfs.ext4 sgdisk sfdisk rauc; do
+    printf '%s: %s\n' "$t" "$(command -v "$t" || echo none)"
+done
+echo "## /mnt/overlay and .etc-state"
+ls -la /mnt/overlay /mnt/overlay/.etc-state /mnt/overlay/.etc-state/generations 2>&1 || true
+echo "## inode and device of upper_etc, upper_etc/hostname"
+stat -c '%i %d %n' /mnt/overlay/upper_etc /mnt/overlay/upper_etc/hostname 2>&1 || true
+echo "## .etc-state's regular files"
+for f in /mnt/overlay/.etc-state/*; do
+    if [ -f "$f" ]; then echo "--- $f"; cat "$f"; fi
+done 2>/dev/null | head -40 || true
+echo "## who names grubenv"
+grep -rl grubenv /usr/lib/systemd/system /etc/systemd/system /usr/bin /usr/sbin /usr/lib/zimaos* 2>/dev/null | head -20 || true
+echo "## zimaos-mark-good.service"
+systemctl cat zimaos-mark-good.service 2>&1 | head -30 || true
+echo "## zimaos-etc-overlay.service"
+systemctl cat zimaos-etc-overlay.service 2>&1 | head -30 || true
+echo "## zimaos-etc-overlay"
+p=$(command -v zimaos-etc-overlay) || p=
+if [ -n "$p" ]; then
+    echo "path: $p"
+    echo "size: $(wc -c <"$p" 2>&1)"
+    echo "first 4 bytes:"; head -c 4 "$p" 2>&1 | od -c 2>&1
+else
+    echo "zimaos-etc-overlay: none"
+fi
+true
+EOF
+)
 # zimaos_checks NAME: what both ZimaOS boots must show, and their facts in
-# WORK_DIR/facts-NAME.txt (stderr kept: a missing tool shows).
+# WORK_DIR/facts-NAME.txt (stderr kept: a missing tool shows); step 0's facts
+# follow there, and zimaos-etc-overlay, when a script, goes once (the first
+# boot that has it) to WORK_DIR/facts-NAME-etc-overlay.txt.
 zimaos_checks() {
     local n=$1
     on root "$EFIVARS"'
@@ -380,6 +753,12 @@ zimaos_checks() {
              efi_mount; echo "BootCurrent (efivarfs):" $(efi_words BootCurrent); echo "BootOrder (efivarfs):" $(efi_words BootOrder)
              if command -v efibootmgr >/dev/null; then efibootmgr | grep -E "^Boot(Current|Order)"; fi
              find /mnt/overlay -maxdepth 2 2>&1 | head -40' >"$W/facts-$n.txt" 2>&1 || true
+    on root "$STEP0_FACTS" >>"$W/facts-$n.txt" 2>&1 || true
+    if ! compgen -G "$W/facts-*-etc-overlay.txt" >/dev/null; then
+        on root 'p=$(command -v zimaos-etc-overlay) && [ "$(head -c 2 "$p")" = "#!" ] && cat "$p"' \
+            >"$W/facts-$n-etc-overlay.txt" 2>/dev/null || true
+        [ -s "$W/facts-$n-etc-overlay.txt" ] || rm -f "$W/facts-$n-etc-overlay.txt"
+    fi
     check "$n: slot A booted (rauc.slot=A, casaos-system0)" on root "grep -qw rauc.slot=A /proc/cmdline && grep -qi 'root=PARTUUID=$SYSTEM0' /proc/cmdline"
     check "$n: ZimaOS 1.8.1" on root "grep -qx ID=zimaos /etc/os-release && grep -qx VERSION_ID=1.8.1 /etc/os-release"
     check "$n: /etc is the overlay" on root "test \"\$(findmnt -no FSTYPE /etc)\" = overlay"
@@ -428,6 +807,7 @@ if ((${#fails[@]} == 0)); then
         zimaos_checks zimaos
         check "zimaos: casaos-first-boot.service ran the seed's hostname helper" on root "grep -q 'BackShot1: hostname set to $HOST' /var/log/icewhale/first-boot-hostname.log"
         settle_ssh zimaos
+        g3_zimaos zimaos
         vm_off root 'systemctl poweroff'
     else
         echo "  FAIL  root's SSH never answered (screen-zimaos-*.png)"
@@ -446,6 +826,7 @@ if [[ $zimaos_booted ]]; then
         zimaos_checks zimaos-again
         check "zimaos-again: the hostname helper ran once (first boot only)" on root "test \"\$(grep -c 'BackShot1: hostname set' /var/log/icewhale/first-boot-hostname.log)\" = 1"
         settle_ssh zimaos-again
+        g3_zimaos zimaos-again
         check "zimaos-again: slot A marked good (A_OK=1, A_TRY=0)" on root "grep -aqx A_OK=1 /mnt/boot/EFI/BOOT/grubenv && grep -aqx A_TRY=0 /mnt/boot/EFI/BOOT/grubenv"
         vm_off root 'systemctl poweroff'
     else

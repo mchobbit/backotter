@@ -1,0 +1,19 @@
+{
+ "kind": "patch",
+ "harness": "mutants",
+ "target": "mutants.luksfetch",
+ "budget_slot_min": 60,
+ "params": {
+  "slice": "holt:src/luksfetch.rs",
+  "shard": 0,
+  "re": "check_bytes"
+ },
+ "expect": {
+  "kind": "weak-test",
+  "file": "holt/src/luksfetch.rs",
+  "function": "check_bytes",
+  "operator": "replace -> Option<String> with None"
+ },
+ "canary": false,
+ "note": "§10 S6 mutants: luksfetch's tests that pass a wrong size or hash deleted (the_check_is_size_then_sum, any_failure_leaves_nothing's wrong-hash case); slice filter luksfetch::, --re check_bytes keeps it inside its budget."
+}

@@ -292,11 +292,16 @@ expected differences, not failures:
   … under their mounts) get their times from the mount stage's `mkdir`, as
   on every system without such an alias.~~  Since stick-stacks.md E4
   (2026-12-10) the restore lets those directories through again from the
-  alias (`Plan::alias_mount_point_globs`: the node alone, `**` first in the
-  glob file), so they get the source's mode, owner, times and extended
-  attributes; on a system without such an alias the backup has no record
-  of them and they keep the mount stage's `mkdir`'s.  compare.py's backups
-  leave the aliases out.
+  alias (`Plan::alias_mount_point_globs`, `**` first in the glob file),
+  so they get the source's mode, owner, times and extended attributes; on
+  a system without such an alias the backup has no record of them and they
+  keep the mount stage's `mkdir`'s.  compare.py's backups leave the aliases
+  out.  Since 2026-12-15 their contents come with them (`DIR/**`, and after
+  it any exclusion below DIR again, `shared::excluded_again`): what the
+  subvolume itself holds under the mount, which only the alias shows
+  (MicroOS's booted slot's own `/var` and `/usr/local`, written by
+  transactional-update before `@/var` and `@/usr/local` covered them;
+  HoltTest2 microos lost 19 `/usr/local` directories without it).
 
 ## Onto another filesystem
 

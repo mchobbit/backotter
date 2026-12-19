@@ -185,13 +185,13 @@ echo "shorewall $*" >>{self.log}
 [ "$1" != check ] || exit {check_rc}
 """)
         lib = function(ADOPT, "shorewall_open")
-        return self.bash(f'SOURCE_HOST=thinkpad\nSHOREWALL_ETC="{self.t}/etc"\n{lib}\nshorewall_open shorewall\n')
+        return self.bash(f'SOURCE_HOST=a100\nSHOREWALL_ETC="{self.t}/etc"\n{lib}\nshorewall_open shorewall\n')
 
     def test_first_and_second(self):
         r = self.run_open()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((self.d / "rules.backshot1").read_text(),
-                         "# BackShot1 (bs1-adopt): ssh, and the mDNS answers for thinkpad.local\n"
+                         "# BackShot1 (bs1-adopt): ssh, and the mDNS answers for a100.local\n"
                          "ACCEPT net fw tcp 22\nACCEPT net fw udp 5353\n")
         self.assertEqual(stat.S_IMODE((self.d / "rules.backshot1").stat().st_mode), 0o600)
         self.assertEqual((self.d / "rules").read_text(), self.DRAKX_RULES + "\nINCLUDE rules.backshot1\n")
@@ -265,12 +265,12 @@ class Hostname(Base):
     def run_it(self, distro, text):
         f = self.t / "network"
         f.write_text(text)
-        r = self.bash(f'distro={distro}\nSOURCE_HOST=thinkpad\nSYSCONFIG_NETWORK="{f}"\n{function(ADOPT, "sysconfig_hostname")}\nsysconfig_hostname\n')
+        r = self.bash(f'distro={distro}\nSOURCE_HOST=a100\nSYSCONFIG_NETWORK="{f}"\n{function(ADOPT, "sysconfig_hostname")}\nsysconfig_hostname\n')
         self.assertEqual(r.returncode, 0, r.stderr)
         return f.read_text()
 
     def test_rewritten(self):
-        self.assertEqual(self.run_it("mageia", "NETWORKING=yes\nHOSTNAME=localhost\n"), "NETWORKING=yes\nHOSTNAME=thinkpad\n")
+        self.assertEqual(self.run_it("mageia", "NETWORKING=yes\nHOSTNAME=localhost\n"), "NETWORKING=yes\nHOSTNAME=a100\n")
 
     def test_left_alone(self):
         self.assertEqual(self.run_it("mageia", "NETWORKING=yes\n"), "NETWORKING=yes\n")
@@ -410,10 +410,20 @@ class Bootstrap(Base):
         fixed = text.index('install -m 644 "$KEYS/ssh_host_ed25519_key.pub"')
         self.assertGreater(text.index("in_target ssh-keygen -A"), fixed)
 
-    def test_rehearsal_runs_the_thinkpad_line(self):
+    def test_rehearsal_runs_the_a100_line(self):
         text = REHEARSAL.read_text()
         self.assertIn('bash $G/mageia-bootstrap.sh $lflag --detach $SERIAL $G $KD $HOST', text)
         self.assertIn("SERIAL=BKOMGATEST", text)
+
+    def test_rehearsal_sshd_T_apart_and_case_blind(self):
+        # sshd -T's line in a file of its own, matched in any case: in the
+        # file with sshd_config's first lines, a case-blind match could take
+        # adopt's own "PermitRootLogin without-password" line.
+        text = REHEARSAL.read_text()
+        self.assertIn("""on root 'sshd -T | grep -i "^permitrootlogin"' >"$W/$n-sshd.txt" 2>&1 || true""", text)
+        self.assertIn("""grep -qix 'permitrootlogin without-password' '$W/$n-sshd.txt'""", text)
+        cap = next(x for x in text.splitlines() if '>"$W/$n-adopted.txt"' in x)
+        self.assertNotIn("sshd -T", cap)
 
     def test_rehearsal_stops_a_run_first(self):
         text = REHEARSAL.read_text()

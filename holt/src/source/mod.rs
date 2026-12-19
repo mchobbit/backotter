@@ -22,6 +22,7 @@ pub mod parse;
 pub mod state;
 #[cfg(test)]
 mod tests;
+pub mod view;
 
 use crate::json::{Obj, Value};
 use crate::load::jsonout::{self, ErrorCode as E};
@@ -103,9 +104,9 @@ pub fn chrooted_source() -> Option<crate::sys::SourceChroot> {
     let id = |p: &str| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
     let text = std::fs::read_to_string(STATE).ok()?;
     let (altroot, etc_upper) = state_source(&text)?;
-    let tree_esps = crate::json::parse(&text)
-        .map(|v| state::tree_esps_of(&v))
-        .unwrap_or_default();
+    let parsed = crate::json::parse(&text).ok();
+    let tree_esps = parsed.as_ref().map(state::tree_esps_of).unwrap_or_default();
+    let tree_bes = parsed.as_ref().map(state::tree_bes_of).unwrap_or_default();
     chroot_source_of(
         id("/")?,
         id("/proc/1/root"),
@@ -113,7 +114,28 @@ pub fn chrooted_source() -> Option<crate::sys::SourceChroot> {
         altroot,
         etc_upper,
     )
-    .map(|s| crate::sys::SourceChroot { tree_esps, ..s })
+    .map(|s| crate::sys::SourceChroot {
+        tree_esps,
+        tree_bes,
+        ..s
+    })
+}
+
+/// What the installed system mounts over its own root (`state::View`: deepin
+/// 25's layers), mounted for this process alone, which runs in the source
+/// `source open` mounted (`chrooted_source` is Some): before anything of the
+/// system is read.  Nothing on every other system.
+///
+/// # Errors
+///
+/// Why it can't be mounted.
+pub fn enter_source_view() -> Result<(), String> {
+    let view = std::fs::read_to_string(STATE)
+        .ok()
+        .and_then(|t| crate::json::parse(&t).ok())
+        .map(|v| state::view_of(&v))
+        .unwrap_or_default();
+    view::enter(&view)
 }
 
 /// The state file TEXT's altroot and /etc overlay upper, when it is one
@@ -151,6 +173,7 @@ fn chroot_source_of(
             altroot,
             etc_upper,
             tree_esps: Vec::new(),
+            tree_bes: Vec::new(),
         })
 }
 

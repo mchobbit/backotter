@@ -17,13 +17,13 @@
 # parrot-bootstrap.sh).  Everything is written in WORK_DIR: the stick's copy
 # (with a fresh key added by stick/add-ssh-key.sh), a 40 GiB NVMe disk
 # (serial BKOPARTEST), a fake mybig512 (USB, GPT, one 12 GiB XFS partition
-# labelled mybig512, as the Thinkpad's), OVMF's variables, keys, console
+# labelled mybig512, as the A100's), OVMF's variables, keys, console
 # logs.  The drive is staged over SSH as mybig512 is: the ISO and the script
 # in backshot1/parrot/, the keys in backshot1/keys/ with a fresh
 # disk-passphrase (24 lower-case letters and digits; no final newline, as
 # BackShot1 keeps it).  The firmware is OVMF's Secure Boot build with an
-# empty store, so Secure Boot is off but supported, as on the Thinkpad.  8 GiB
-# of RAM, as the Thinkpad has.  Three boots:
+# empty store, so Secure Boot is off but supported, as on the A100.  8 GiB
+# of RAM, as the A100 has.  Three boots:
 #
 #   rescue     the stick, the blank disk and the drive: parrot-bootstrap.sh;
 #              then the teardown: nothing of the disk or /run/bko-parrot
@@ -86,7 +86,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKOPARTEST HOST=partest
 TDEV=nvme0n1 SIZE=40G           # the target disk
-BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the Thinkpad's (thinkpad.conf)
+BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the A100's was
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/parrot
 KD=$B/backshot1/keys
@@ -96,7 +96,7 @@ die() { echo "parrot-bootstrap-qemu: $*" >&2; exit 1; }
 check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
 # What `backshot1 stage` copies of BackShot1's onto the drive (its scp line,
 # but the binaries: bs1-adopt and bs1-verify --unlock need none).
-BS1_SCRIPTS="common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi"
+BS1_SCRIPTS="common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi hold xcheck zimaos"
 # The record's fields as the rehearsal prints them (REC_FIELDS, run on the
 # guest after sourcing /etc/backshot1/luks-unlock), and what bs1-adopt must
 # have written (want_family_a, a pattern): family A, initramfs-tools, GRUB's
@@ -155,7 +155,7 @@ vm() {      # vm NAME [rescue|drive|-] [typed]: starts QEMU in the background
     local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
     local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
     # Secure Boot's firmware with an empty store (off, but supported, as on
-    # the Thinkpad).
+    # the A100).
     # shellcheck disable=SC2054  # QEMU's own commas
     local fw=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
               -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")
@@ -173,7 +173,10 @@ vm() {      # vm NAME [rescue|drive|-] [typed]: starts QEMU in the background
     # QMP, for screendumps.
     rm -f "$W/qmp-$1.sock"
     # The port free, so another session's VM on this host is never reached.
-    python3 -c 'import socket, sys; socket.socket().bind(("127.0.0.1", int(sys.argv[1])))' "$PORT" 2>/dev/null ||
+    # SO_REUSEADDR: the last boot's TIME_WAIT sockets on the port (its ssh
+    # sessions through the forward) are no conflict, as they are none to
+    # QEMU's forward; a listening socket (another VM's forward) still is.
+    python3 -c 'import socket, sys; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen()' "$PORT" 2>/dev/null ||
         die "127.0.0.1:$PORT is taken (another session's VM?): give another PORT"
     ${wrap[@]+"${wrap[@]}"} qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 8192 -display none \
         -qmp "unix:$W/qmp-$1.sock,server,nowait" \
@@ -330,7 +333,7 @@ adopt() {
     grep -E '^luks: |^bs1-adopt: ' "$W/adopt.log" | tail -n 12 || true
     check "bs1-adopt passes" test "$rc" = 0
     on root 'sshd -T | grep -i "^permitrootlogin"' >"$W/$n-sshd.txt" 2>&1 || true
-    check "sshd -T: permitrootlogin prohibit-password/without-password (root by key only)" grep -qxE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"
+    check "sshd -T: permitrootlogin prohibit-password/without-password (root by key only)" grep -qixE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"
     on root ". /etc/backshot1/luks-unlock && $REC_FIELDS" >"$W/luks-record.txt" 2>&1 || true
     cat "$W/luks-record.txt"
     check "the record: family A (attended), initramfs-tools, GRUB's reason first" grep -qE "$(want_family_a)" "$W/luks-record.txt"

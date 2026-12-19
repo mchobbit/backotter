@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Rehearse mageia-bootstrap.sh end to end in QEMU, as the Thinkpad (the
+# Rehearse mageia-bootstrap.sh end to end in QEMU, as the A100 (the
 # Lenovo A100) will run it: the rescue stick installs Mageia 10 onto a blank
 # NVMe disk from a fake mybig512, then the disk boots alone from NVRAM and
 # BackShot1's bs1-adopt runs on it; with --luks, BackShot1's family S
@@ -13,7 +13,7 @@
 # pinned SHA-512).  Everything is written in WORK_DIR: the stick's copy (a
 # fresh key added by stick/add-ssh-key.sh), a 40 GiB sparse NVMe disk
 # (serial BKOMGATEST), a fake mybig512 (USB, GPT, one 12 GiB XFS partition
-# labelled mybig512, as the Thinkpad's), OVMF's variables (no Secure Boot),
+# labelled mybig512, as the A100's), OVMF's variables (no Secure Boot),
 # keys, console logs, QMP screendumps (screen-*.png).  8 GiB of RAM and 4
 # CPUs.  urpmi's downloads are kept between runs in URPMI_CACHE (default
 # WORK_DIR/urpmi-cache): copied onto the drive before the install and back
@@ -25,7 +25,7 @@
 #   rescue   the stick, the blank disk and the drive.  The drive is staged
 #            over SSH as mybig512 is (backshot1/mageia/: the script and the
 #            ISO; backshot1/keys/), then the stick runs, as root, the
-#            Thinkpad's command line with the rehearsal's serial and host
+#            A100's command line with the rehearsal's serial and host
 #            name:
 #              mageia-bootstrap.sh [--luks] --detach BKOMGATEST INPUTS KEYS mgatest
 #            (BKO_MAGEIA_KERNEL_ARGUMENTS puts the kernel's log on the
@@ -106,7 +106,7 @@ if [[ -n $GUEST ]]; then
     HOST=$GUEST TDEV=vda SIZE=32G
 fi
 ISO=Mageia-10-Live-Xfce-x86_64.iso
-BIG=mybig512                    # bs1.conf's BACKUP_LABEL, as the Thinkpad's
+BIG=mybig512                    # bs1.conf's BACKUP_LABEL, as the A100's
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 G=$B/backshot1/mageia
 KD=$B/backshot1/keys
@@ -276,7 +276,7 @@ while [ ! -e "$3" ]; do
 done
 SH
 if [[ -z $GUEST ]]; then
-# A failed earlier run's leftover, as on the Thinkpad after one: an NVRAM
+# A failed earlier run's leftover, as on the A100 after one: an NVRAM
 # entry (oldos) for a partition that run's wipe took away, whose GUID only
 # the drive's old-partuuids still has.
 put /dev/stdin /run/bko-seed-oldos.sh 755 <<'SH'
@@ -473,11 +473,14 @@ adopt() {
     echo "  bs1-adopt: exit $rc (adopt.log)"
     grep -E 'family|dracut|shorewall|urpmi' "$W/adopt.log" | tail -n 8 || true
     check "bs1-adopt passes" test "$rc" = 0
-    on root 'cat /etc/shorewall/rules.backshot1; grep -n "^INCLUDE" /etc/shorewall/rules; head -n 3 /etc/ssh/sshd_config; sshd -T | grep -i "^permitrootlogin"' >"$W/$n-adopted.txt" 2>&1 || true
+    on root 'cat /etc/shorewall/rules.backshot1; grep -n "^INCLUDE" /etc/shorewall/rules; head -n 3 /etc/ssh/sshd_config' >"$W/$n-adopted.txt" 2>&1 || true
+    # sshd -T apart from sshd_config's lines, so the case-blind match (a newer
+    # OpenSSH prints "PermitRootLogin") can't take sshd_config's own line.
+    on root 'sshd -T | grep -i "^permitrootlogin"' >"$W/$n-sshd.txt" 2>&1 || true
     check "shorewall: rules.backshot1 has 22/tcp and 5353/udp from net, and rules INCLUDEs it" \
         sh -c "grep -qx 'ACCEPT net fw tcp 22' '$W/$n-adopted.txt' && grep -qx 'ACCEPT net fw udp 5353' '$W/$n-adopted.txt' && grep -qE '^[0-9]+:INCLUDE rules\\.backshot1$' '$W/$n-adopted.txt'"
     check "sshd -T: permitrootlogin without-password, sshd_config's first lines adopt's" \
-        sh -c "grep -qx 'permitrootlogin without-password' '$W/$n-adopted.txt' && test \$(grep -c '^# BackShot1$' '$W/$n-adopted.txt') = 1"
+        sh -c "grep -qix 'permitrootlogin without-password' '$W/$n-sshd.txt' && test \$(grep -c '^# BackShot1$' '$W/$n-adopted.txt') = 1"
     check "shorewall is still running" on root 'systemctl is-active -q shorewall.service'
     on root "$ADOPT_FILES; $LUKS_FILES" >"$W/adopt-files.txt" || true
     set +e

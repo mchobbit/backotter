@@ -250,7 +250,7 @@ pub fn kernel_version(v: &str) -> Option<(u32, u32)> {
 }
 
 /// "1.47.4-1" -> (1, 47).
-fn package_version(v: &str) -> Option<(u32, u32)> {
+pub(crate) fn package_version(v: &str) -> Option<(u32, u32)> {
     let v = v.split_once(':').map_or(v, |(_, r)| r);
     kernel_version(v)
 }
@@ -555,7 +555,9 @@ fn layout_refusal(v: &Value) -> Option<Problem> {
     // each keeps what names its filesystems elsewhere: ostree's and ABRoot's
     // own configuration, NixOS's and Guix's in the store.
     let id = v.at(&["os", "id"]).and_then(Value::as_str);
-    let other = if crate::load::ostree::of(v).is_some() {
+    let other = if crate::load::deepin::of(v).is_some() {
+        Some("deepin".to_string())
+    } else if crate::load::ostree::of(v).is_some() {
         Some("an ostree system".to_string())
     } else if crate::load::abroot::of(v).is_some() {
         Some("an ABRoot system".to_string())
@@ -569,6 +571,10 @@ fn layout_refusal(v: &Value) -> Option<Problem> {
         Some("Tiny Hat".to_string())
     } else if crate::load::puppy::of(v).is_some() {
         Some("Puppy Linux".to_string())
+    } else if crate::load::zimaos::of(v).is_some() {
+        Some("ZimaOS".to_string())
+    } else if crate::load::easyos::of(v).is_some() {
+        Some("EasyOS".to_string())
     } else {
         crate::store::system(id).map(|st| st.name.to_string())
     };

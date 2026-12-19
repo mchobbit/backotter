@@ -32,6 +32,13 @@ sys.path.insert(0, T2)
 from t2lib import hosts as H  # noqa: E402
 from t2lib import plan, words  # noqa: E402
 
+sys.path.insert(0, HERE)
+import shtools  # noqa: E402
+
+# a6-stages.sh --dry-run resolves --run with GNU's realpath -m (BSD's has no -m;
+# it runs on Bigfoot): Homebrew's on a Mac.
+shtools.gnu_first("realpath")
+
 ARM = ["alpine324-arm64", "debian13-arm64", "debian13-zfs-arm64", "fedora44-arm64", "ubuntu26-arm64"]
 
 

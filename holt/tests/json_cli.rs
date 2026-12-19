@@ -35,8 +35,11 @@ fn run_in(args: &[&str], env: &[(&str, &str)], stdin: Option<&str>) -> (Output, 
         "{args:?}: give --sysroot"
     );
     let mut c = Command::new(exe());
+    // Nor the archiver thread cap (load/archcap.rs) a shell may export,
+    // which changes the plans and their plan_sha256.
     c.args(args)
         .env_remove("BKO_HOLT_NO_COMMIT")
+        .env_remove("BKO_ARCHIVER_THREADS")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (k, v) in env {
@@ -1530,8 +1533,9 @@ fn luks_headers_fetches_what_load_reads() {
     std::fs::write(
         &arch,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\nfor a; do last=$a; done\nf='{}'/\"${{last##*/}}\"\n[ -f \"$f\" ] || {{ echo 'error: Path not found' >&2; exit 1; }}\ncat \"$f\"\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\nprintf '%s %s %s\\n' \"$OPENDAL_ENDPOINT\" \"$OPENDAL_ROOT\" \"$OPENDAL_USER\" > '{}'\nfor a; do last=$a; done\nf='{}'/\"${{last##*/}}\"\n[ -f \"$f\" ] || {{ echo 'error: Path not found' >&2; exit 1; }}\ncat \"$f\"\n",
             t.p("/argv").display(),
+            t.p("/env").display(),
             snap.display()
         ),
     )
@@ -1659,7 +1663,10 @@ fn luks_headers_fetches_what_load_reads() {
         );
     }
     let argv = without_profiles(&std::fs::read_to_string(t.p("/argv")).unwrap());
-    assert!(argv.starts_with(&format!("--repository\nsftp://nas.local/bko\n--password-file\n{}\n--no-progress\ndump\n1a2b3c4d:/.bko-holt/luks-headers/", path("pw"))), "{argv}");
+    // The sftp repository through opendal (bko_holt::sftp), its address in
+    // the variables.
+    assert!(argv.starts_with(&format!("--repository\nopendal:sftp\n--password-file\n{}\n--no-progress\ndump\n1a2b3c4d:/.bko-holt/luks-headers/", path("pw"))), "{argv}");
+    assert_eq!(std::fs::read_to_string(t.p("/env")).unwrap(), "ssh://nas.local:22 /bko root\n");
     assert!(!argv.contains("repository password") && !out(&o).contains("repository password"));
     // load takes DIR: no problem with the headers there (the missing
     // header's problem, naming this command, is scenarios.rs's, on mapped
@@ -1716,7 +1723,7 @@ fn luks_headers_fetches_what_load_reads() {
     // left out, so they are --glob arguments, with no glob file.
     assert!(
         with.get_str("text").unwrap().contains(
-            "restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt/source-open.json' --glob '!/.bko-holt' "
+            "restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt/source-open.json' --glob '!/.bko-holt/**' --glob '!/.bko-holt' "
         ) && !with.get_str("text").unwrap().contains("restore.globs"),
         "{}",
         with.get_str("text").unwrap()
@@ -2105,7 +2112,7 @@ fn snapshot_layout_writes_the_snapshots_own_layout() {
     assert_eq!(
         argv,
         format!(
-            "--repository\nsftp://nas.local/bko\n--password-file\n{pw}\n--no-progress\ndump\n1a2b3c4d:/.bko-holt/system.json\n"
+            "--repository\nopendal:sftp\n--password-file\n{pw}\n--no-progress\ndump\n1a2b3c4d:/.bko-holt/system.json\n"
         )
     );
     assert!(!out(&o).contains("repository password"));

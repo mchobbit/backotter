@@ -196,7 +196,8 @@ fn qubes_guest() {
     );
     // /.bko-holt is restored (raw volumes are under it), less the backup
     // tool's own records: system.json and the opener's document a stick
-    // backup of stacked disks keeps (stick-stacks.md E3).
+    // backup of stacked disks keeps (stick-stacks.md E3); neither it nor
+    // what is under it is left out whole (stick-backup.md B6).
     let globs = b
         .stage(Stage::Restore)
         .iter()
@@ -205,7 +206,8 @@ fn qubes_guest() {
     assert!(
         globs.lines().any(|l| l == "!/.bko-holt/system.json")
             && globs.lines().any(|l| l == "!/.bko-holt/source-open.json")
-            && !globs.lines().any(|l| l == "!/.bko-holt"),
+            && !globs.lines().any(|l| l == "!/.bko-holt")
+            && !globs.lines().any(|l| l == "!/.bko-holt/**"),
         "{globs}"
     );
     // Each raw write runs the archiver's dump: tagged (holt-json.md).

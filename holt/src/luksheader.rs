@@ -172,6 +172,13 @@ fn every_luks2(all: &[(String, String, Vec<String>, Value)], names: &mut Vec<Str
     }
 }
 
+/// The names of SECTIONS' devices (`capture`'s) that hold LUKS2.
+pub(crate) fn luks2_names(sections: &[&[Value]]) -> Vec<String> {
+    let mut names = Vec::new();
+    every_luks2(&luks_devices(sections), &mut names);
+    names
+}
+
 /// Saves the headers of WANT (device names; and those --keep-luks-header
 /// names) as files, and returns `storage.luks_headers`.  SECTIONS are the
 /// dump's disks, md and dm devices.
@@ -199,6 +206,11 @@ pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options
     // A running Puppy (crate::puppy) keeps /run in its save layer, not on
     // a tmpfs: the default directory would be saved with the system and
     // backed up with it.
+    // EasyOS (crate::easyos) likewise: /run is a directory of its session.
+    if opts.dir.is_none() && crate::easyos::is_easyos(sys) {
+        sys.warn(format!("--keep-luks-header: the LUKS2 headers of {} aren't saved: this is a running EasyOS, whose /run is a directory of its session, not a tmpfs, so {DEFAULT_DIR} would keep them in the system and its backups; give --luks-header-dir DIR (yours, off the session); load can't keep them otherwise", names.join(", ")));
+        return vec![];
+    }
     if opts.dir.is_none() && sys.is_file(crate::puppy::PUPSTATE) {
         sys.warn(format!("--keep-luks-header: the LUKS2 headers of {} aren't saved: this is a running Puppy Linux, whose /run is a directory of its save layer, not a tmpfs, so {DEFAULT_DIR} would keep them in the system and its backups; give --luks-header-dir DIR (yours, off the save layer); load can't keep them otherwise", names.join(", ")));
         return vec![];
@@ -216,6 +228,13 @@ pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options
         }
         if !sys.privileged {
             sys.warn(format!("{n}: not running as root, so its LUKS2 header wasn't saved: load can't keep it, and can't restore this layout"));
+            continue;
+        }
+        if !sys.runs_commands() {
+            // dump's --sysroot: cryptsetup isn't run, so nothing is made
+            // (or removed) in the tree it describes for its file; said as
+            // the command's failure is.
+            sys.warn(format!("{n}: `cryptsetup luksHeaderBackup {node}` failed: its LUKS2 header isn't kept, so load can't restore this layout"));
             continue;
         }
         let file = file_name(uuid, &n);
@@ -712,6 +731,15 @@ mod tests {
             dir: Some("/hdr-puppy".into()),
         };
         assert_eq!(capture(&sys, &[&disks], &["vda5".into()], &opts).len(), 1, "{:?}", sys.warnings());
+        // EasyOS (its easy.sfs has a PUPSTATE too) is said as itself.
+        t.file(crate::easyos::DISTRO_SPECS, crate::easyos::tests::SPECS);
+        let sys = backup();
+        assert!(capture(&sys, &[&disks], &["vda5".into()], &Options::default()).is_empty());
+        assert!(
+            sys.warnings()[0].contains("running EasyOS") && sys.warnings()[0].contains("--luks-header-dir"),
+            "{:?}",
+            sys.warnings()
+        );
     }
 
     /// `--keep-luks-header all`: every LUKS2 container's header, a LUKS1

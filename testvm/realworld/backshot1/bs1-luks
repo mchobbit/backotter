@@ -39,12 +39,18 @@
 #      crypttab's options, is taken out of GRUB's defaults, the entries,
 #      /etc/kernel/cmdline, grubenv's kernelopts and dracut's kernel_cmdline
 #      (below, "dracut with GRUB's BLS entries").
+#      A late volume systemd-gpt-auto-generator opens too (a Linux /home or
+#      /srv partition type: Anaconda's /home), under its own name, gets that
+#      name in crypttab, so crypttab's unit replaces gpt-auto's (lk_ga_volume;
+#      the record's renamed=).
 #   D  initramfs-tools' cryptroot: keyscript=/usr/local/lib/backshot1/unlock-key
 #      (bs1-unlock-key), the key field left as it was (none, or
 #      decrypt_keyctl's cache ID, which ours ignores).  A volume with
 #      Debian's own keyscript=decrypt_keyctl (MX Linux's installer: it only
 #      keeps one typed passphrase for every volume) gets ours instead; any
-#      other keyscript is attended.  On sysvinit, a volume the booted system
+#      other keyscript is attended.  deepin's own (usec-askpass) is
+#      replaced too, unless BS1_DEEPIN_UNLOCK=no (below, "deepin").  On
+#      sysvinit, a volume the booted system
 #      opens with Debian's cryptdisks-early or cryptdisks init script (the
 #      same crypttab, keyscript= honoured outside the initramfs too) is D's
 #      as well, its keyscript on the root file system.  Any other init that
@@ -85,12 +91,45 @@
 #      USB modules and the drive's file system.  The images are remade
 #      (booster build, as the restore does) and checked before
 #      refind_linux.conf names the preinit (below, "Family P").
+#   R  dracut without systemd, under an init that isn't systemd (Gentoo's
+#      OpenRC, Void's runit), booted by GRUB whose menu grub-mkconfig writes
+#      from /etc/default/grub (not its BLS entries): dracut's crypt module
+#      takes rd.luks.key=PATH:LABEL=LABEL and rd.luks.key.tout=WAIT from
+#      GRUB_CMDLINE_LINUX, which a block of BackShot1's at the end of
+#      /etc/default/grub adds to; then grub-mkconfig, and every linux line
+#      of the menu is checked.  BackShot1's dracut module (LK_KS_MOD) adds a
+#      pre-mount hook, bs1-unlock-key --dracut-done, that marks each volume
+#      drive or typed in /run/backshot1-unlock (below, "Family R").  A
+#      volume OpenRC's dmcrypt opens after the initramfs with a key file of
+#      its own on / (/etc/conf.d/dmcrypt's key=) is own; any other late one
+#      is attended.
 #   Z  ZFSBootMenu, with ZFS native encryption and no LUKS: a load-key.d hook
 #      (bs1-unlock-key --zfs) and a boot-sel.d hook on the ESP, which
 #      zbm.hookroot= in VMLINUZ.EFI's embedded command line names (below,
 #      "Family Z").  ZFS encryption without ZFSBootMenu changes nothing and
 #      writes no record, as before: attended.
-#   A  attended: anything else (non-systemd dracut, mkinitfs, ostree), and
+#   U  KDE Linux (docs/design/kde-linux.md, "Unlocking from the drive"):
+#      its initrd is inside the UKI, with no crypttab, and gpt-auto opens
+#      the root.  root=/dev/mapper/root rd.luks.name=UUID=root,
+#      rd.luks.key=UUID=PATH:LABEL=LABEL and
+#      rd.luks.options=UUID=keyfile-timeout=WAITs go in a global
+#      command-line addon, LK_U_ADDON on the ESP (ukify build with
+#      systemd's addon stub), which every UKI's systemd-stub loads (Secure
+#      Boot off: unsigned) and the restore brings back with the ESP.  The
+#      root= keeps gpt-auto off the root (no systemd-cryptsetup@root of
+#      its own), and the mapping must be named root: KDE Linux's
+#      kde-linux-mount-generator mounts the top level from
+#      /dev/gpt-auto-root, which udev links (90-image-dissect.rules) only
+#      to a crypt mapping whose DM_NAME is root.  So family B's own form,
+#      BS1_LUKS_U_FORM=uuid (rd.luks.uuid=UUID, the mapping luks-UUID),
+#      leaves the top level unmounted, and two units for one root besides
+#      (read in the image, 202611240254); it is kept for a test only.
+#      unlock_how U fails a boot that ran two (below, "Family U").
+#      kdelinux-bootstrap.sh --unlock-from leaves a one-off addon with the
+#      same command line for the first boot, LK_U_FIRST_REL: adopt removes
+#      it once its own addon is there (lk_u_first_off).
+#   A  attended: anything else (non-systemd dracut under systemd or without
+#      GRUB's /etc/default/grub, mkinitfs, ostree, deepin if told so), and
 #      any install but Guix whose GRUB reads /boot from a LUKS volume (it
 #      asks before Linux, whatever opens the volume after: lk_grub_luks).
 #      Nothing changes; the record says why.
@@ -156,6 +195,8 @@ LK_CUR_ROOT=
 # KaOS (docs/design/kaos.md): os-release, and linux's pacman hook script
 # (99-linux.hook's), which makes the two images Limine's entries boot.
 LK_OS_RELEASE=/etc/os-release
+# What an ostree system's initramfs leaves (and deepin's).
+LK_OSTREE_BOOTED=/run/ostree-booted
 LK_KAOS_HOOK=/usr/share/libalpm/scripts/dracut-install
 # What bs1-unlock-key runs in booster's image, as busybox applets (the
 # preinit links them under /backshot1-bin), and those adopt requires of
@@ -174,6 +215,17 @@ LK_DRACUT_CONF=/etc/dracut.conf.d/90-backshot1.conf
 LK_DRACUT_MODS=/usr/lib/dracut/modules.d
 LK_KS_MOD=99backshot1
 LK_KEYSTORE=
+# Family S on dracut under SELinux: BackShot1's module LK_KD_MOD (module
+# "backshot1-keydev") makes, in the initramfs, the directory in LK_KD_DIR a
+# late volume's drive is mounted on in the booted system (lk_kd_setup);
+# LK_KD_NAMES, those volumes' crypttab names; LK_SELINUX_FS, selinuxfs;
+# LK_SELINUX_CONF, the policy's configuration (lk_selinux).
+LK_KD_MOD=98backshot1-keydev
+LK_KD_DIR=/run/systemd/cryptsetup
+LK_KD_TMPFILES=usr/lib/tmpfiles.d/backshot1-keydev.conf
+LK_KD_NAMES=
+LK_SELINUX_FS=/sys/fs/selinux
+LK_SELINUX_CONF=/etc/selinux/config
 # Family S on openSUSE's sdbootutil: its boot loader setting.
 LK_SDBU_CONF=/etc/sysconfig/bootloader
 # Family S on dracut with GRUB's BLS entries: GRUB's defaults, the entries,
@@ -185,8 +237,46 @@ LK_GB_ENTRIES=/boot/loader/entries
 LK_GB_KCMDLINE=/etc/kernel/cmdline
 LK_GRUBENV=/boot/grub2/grubenv
 LK_DRACUT_MAIN=/etc/dracut.conf
+# Family R: GRUB's menu, where grub-mkconfig writes it (the first that
+# exists), and OpenRC's dmcrypt configuration (its own late volumes).
+LK_GRUB_CFGS="/boot/grub/grub.cfg /boot/grub2/grub.cfg"
+LK_DMCRYPT=/etc/conf.d/dmcrypt
+LK_R_MKCONFIG=
+LK_R_CFG=
+LK_R_WHY=
 LK_GB=no
 LK_GB_UUIDS=
+# Family U (KDE Linux): the ESP (gpt-auto's automount), the global addon
+# on it, systemd's addon stub, the Secure Boot variable, and the form
+# (name: the mapping root, as gpt-auto names it; above).
+LK_U_ESP=/boot
+LK_U_ADDON_REL=loader/addons/bs1-luks.addon.efi
+# kdelinux-bootstrap.sh --unlock-from's one-off addon (its FIRST_REL).
+LK_U_FIRST_REL=loader/addons/bs1-firstboot.addon.efi
+LK_U_STUB=/usr/lib/systemd/boot/efi/addonx64.efi.stub
+LK_SECUREBOOT=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
+LK_U_FORM=${BS1_LUKS_U_FORM:-name}
+
+# deepin (docs/design/deepin.md): its root opens by initramfs-tools' cryptroot
+# with deepin's own keyscript, LK_DEEPIN_KS, which asks through Plymouth and
+# reads no key file and no token.  Family D puts bs1-unlock-key in its
+# place and remakes the initrd with update-initramfs, which on deepin is a
+# wrapper (deepin-immutable-ctl admin exec) that writes the default
+# entry's initrd alone: the rollback entry keeps its own, and still asks.
+# On by default since a QEMU cycle (c5, 2026-12-14: backup, erase, restore)
+# unlocked by the drive with nothing typed.  To stay attended:
+#
+#   sudo BS1_DEEPIN_UNLOCK=no sh /PATH/TO/DRIVE/backshot1/bs1-adopt
+#
+# and so at each later bs1-adopt, or that one turns it on.  It turns nothing
+# off that is on already (the record says family D): `bs1-adopt --luks-off`
+# first, which puts deepin's keyscript back.
+LK_DEEPIN_KS="/lib/usec-crypt-kit/usec-askpass /usr/lib/usec-crypt-kit/usec-askpass"
+lk_deepin() { declare -F is_deepin >/dev/null && is_deepin; }
+lk_deepin_unlock() {
+    [[ ${BS1_DEEPIN_UNLOCK:-} == no ]] || return 0
+    [[ -r $LUKS_REC ]] && grep -qE "^family='?D'?\$" "$LUKS_REC"
+}
 
 lk_say() { echo "luks: $*"; }
 lk_err() { echo "bs1-adopt: $*" >&2; }
@@ -206,11 +296,26 @@ lk_save() {
     if [[ -e $1 ]]; then cp -p "$1" "$o"; else echo "$1" >>"$LUKS_MADE"; fi
 }
 
+# LUKS_DIR/remake-pending, while it exists: something the initramfs is made
+# from was changed and it hasn't been remade since, whatever cut that run
+# short.  LK_CHANGED knows only its own run's writes, so without it the next
+# adopt would find nothing to do.  It holds the family (luks_off's R has
+# GRUB's menu to write too, when the record is gone).  lk_put and lk_put_file
+# make it before they write, when LK_PENDING_FOR names a family.
+LK_PENDING_FOR=
+lk_pending() { [[ -e $LUKS_DIR/remake-pending ]]; }
+lk_mark_pending() {
+    [[ -n ${1:-} ]] && ! lk_pending || return 0
+    mkdir -p "$LUKS_DIR" && echo "$1" >"$LUKS_DIR/remake-pending"
+}
+lk_remade() { rm -f "$LUKS_DIR/remake-pending"; LK_PENDING_FOR=; }
+
 # lk_put FILE MODE CONTENT: writes CONTENT to FILE (and a final newline)
 # unless it's there already; MODE is a new file's (- for none: the ESP's
 # FAT, which has no modes to set).  LK_CHANGED counts the files changed.
 LK_CHANGED=0
 LK_EARLY_S=
+LK_LATE_S=
 LK_EARLY_D=
 LK_BLS_VOLS=()
 LK_UKI=no
@@ -218,6 +323,7 @@ LK_UKI_XLATE=no
 lk_put() {
     local file=$1 mode=$2 content=$3 new=no
     if [[ -f $file ]] && [[ $(cat "$file") == "$content" ]]; then return 0; fi
+    lk_mark_pending "$LK_PENDING_FOR" || return 1
     lk_save "$file" || return 1
     mkdir -p "$(dirname "$file")" || return 1
     [[ -e $file ]] || new=yes
@@ -231,7 +337,8 @@ lk_put() {
 # The initramfs generator, in the order holt's initramfs_json (and so the
 # restore's boot stage) picks it.
 lk_generator() {
-    if [[ -e /run/ostree-booted ]] || compgen -G '/usr/lib/kernel/*.initrd' >/dev/null; then echo prebuilt
+    # deepin has /run/ostree-booted too, and initramfs-tools like any Debian.
+    if { [[ -e $LK_OSTREE_BOOTED ]] && ! lk_deepin; } || compgen -G '/usr/lib/kernel/*.initrd' >/dev/null; then echo prebuilt
     # NixOS builds its initrd with the system (bko-holt's dump names none).
     elif [[ -e /etc/NIXOS ]]; then echo nixos
     # Guix System: its initrd is built with the system too (family G).
@@ -509,6 +616,12 @@ lk_current_image() {
         f=${LK_CUR_ROOT-}$f
         [[ -f $f ]] && { echo "$f"; return 0; }
     done
+    # MocaccinoOS's mocaccino-dracut writes /boot/initramfs-TYPE-ARCH-K
+    # (initramfs-vanilla-x86_64-6.18.65-mocaccino; docs/design/mocaccino.md),
+    # without dracut's systemd modules (-o on its command line only).
+    for f in "${LK_CUR_ROOT-}/boot/initramfs-"*"-$(uname -m)-$k"; do
+        [[ -f $f ]] && { echo "$f"; return 0; }
+    done
     return 1
 }
 
@@ -572,11 +685,14 @@ lk_keyscript() {
 # decrypt_keyctl (/lib/cryptsetup/scripts/, where Debian's cryptsetup finds a
 # bare name), which only keeps one typed passphrase for every volume, so D
 # may put BackShot1's in its place: a typed boot then asks for each volume.
+# deepin's own too, unless told to stay attended (lk_deepin_unlock).
 lk_ks_ours() {
-    case $(lk_keyscript "$1") in
+    local ks
+    ks=$(lk_keyscript "$1")
+    case $ks in
     "" | "$UNLOCK_KEY" | decrypt_keyctl | /lib/cryptsetup/scripts/decrypt_keyctl | /usr/lib/cryptsetup/scripts/decrypt_keyctl) return 0 ;;
     esac
-    return 1
+    [[ " $LK_DEEPIN_KS " == *" $ks "* ]] && lk_deepin && lk_deepin_unlock
 }
 
 # lk_cryptdisks: on sysvinit, Debian's cryptsetup init scripts
@@ -609,11 +725,14 @@ lk_on_root() {
 # rd.luks.name= to find the line by; OPTIONS, when given, are the options to
 # start from instead of the line's (the command line's rd.luks.options=, which
 # were in force; "," for none).  Edited lines are tab-separated, so a second
-# run reproduces them exactly.
+# run reproduces them exactly.  An S edit may go on with |NEW|OLD
+# (lk_ga_volume): the line named NAME, NEW or OLD is the volume's, and is
+# renamed NEW.
 lk_tab_edit() {
     local file=$1; shift
     { [[ -f $file ]] && cat "$file"; true; } | awk -v edits="$*" -v key="$LK_KEYSPEC" -v wait="$LUKS_WAIT" -v ks="$UNLOCK_KEY" '
-        BEGIN { n = split(edits, e, " "); for (i = 1; i <= n; i++) { split(e[i], f, "|"); how[f[1]] = f[2]; uuid[f[1]] = f[3]; add[f[1]] = f[4]; fixdev[f[1]] = f[5]; ov[f[1]] = f[6] } }
+        BEGIN { n = split(edits, e, " "); for (i = 1; i <= n; i++) { split(e[i], f, "|"); how[f[1]] = f[2]; uuid[f[1]] = f[3]; add[f[1]] = f[4]; fixdev[f[1]] = f[5]; ov[f[1]] = f[6]
+                if (f[7] != "") { nn[f[1]] = f[7]; alias[f[7]] = f[1]; if (f[8] != "" && f[8] != "-") alias[f[8]] = f[1] } } }
         function fix(name, dev, k, o,    a, m, i, out) {
             if (ov[name] != "") o = ov[name]
             m = split(o == "-" ? "" : o, a, ",")
@@ -626,12 +745,224 @@ lk_tab_edit() {
             }
             if (how[name] == "S") { k = key; out = out (out == "" ? "" : ",") "keyfile-timeout=" wait "s"; if (dev !~ /^(UUID=|\/dev\/disk\/by-uuid\/)/ && fixdev[name] == 1) dev = "UUID=" uuid[name] }
             if (how[name] == "D") out = out (out == "" ? "" : ",") "keyscript=" ks
-            return name "\t" dev "\t" k "\t" out
+            return (name in nn ? nn[name] : name) "\t" dev "\t" k "\t" out
         }
         /^[[:space:]]*(#|$)/ { print; next }
         $1 in how { seen[$1] = 1; print fix($1, $2, NF >= 3 ? $3 : "none", NF >= 4 ? $4 : ""); next }
+        $1 in alias { seen[alias[$1]] = 1; print fix(alias[$1], $2, NF >= 3 ? $3 : "none", NF >= 4 ? $4 : ""); next }
         { print }
         END { for (nm in how) if (!(nm in seen) && add[nm] == 1) print fix(nm, "UUID=" uuid[nm], "none", "") }'
+}
+
+# Family S and systemd-gpt-auto-generator (docs/design/centos.md, "Rehearsal
+# 2").  gpt-auto opens a LUKS partition of the Discoverable Partitions type
+# Linux /home as "home" (and /srv's as "srv") in the booted system, as unit
+# systemd-cryptsetup@home.service, whatever crypttab says; crypttab's unit
+# for the same partition, by another name (Anaconda's luks-<UUID>), races it
+# at each boot, and after adopt gpt-auto's, with no key, would ask with no
+# timeout.  So such a volume's crypttab line takes gpt-auto's name: crypttab's
+# unit, written by systemd-cryptsetup-generator into /run/systemd/generator,
+# then replaces gpt-auto's copy in /run/systemd/generator.late (systemd.unit(5):
+# generator is "medium priority", generator.late "low"), and opens it with the
+# drive's key.  Nothing else changes: fstab mounts by the file system's UUID.
+# Where gpt-auto wouldn't have opened it after all, the new name is harmless.
+#
+# When gpt-auto opens it, as systemd 257 has it (systemd-gpt-auto-generator(8)
+# on the installed CentOS Stream 10 and Debian 13, 257; upstream v257's
+# src/gpt-auto-generator/gpt-auto-generator.c, src/shared/dissect-image.c,
+# src/shared/blockdev-util.c, src/basic/proc-cmdline.c):
+# - systemd is init, and the generator runs: the first of
+#   /run, /etc, /usr/local/lib, /usr/lib/systemd/system-generators/ (and
+#   Debian's /lib) holding systemd-gpt-auto-generator isn't masked, a link to
+#   /dev/null or an empty file (systemd.generator(7));
+# - not in a container (run(): detect_container());
+# - systemd.gpt_auto isn't false: the SystemdOptions EFI variable's words,
+#   then /proc/cmdline's, the last one winning.  The variable as
+#   proc_cmdline_parse() reads it: systemd_efi_options_variable() reads PID
+#   1's copy, /run/systemd/efivars/SystemdOptions-<vendor> (efivars.c),
+#   which cache_efi_options_variable() writes at boot, and not under Secure
+#   Boot (read_efi_options_variable(): -EPERM), so no file, no words.  (Its
+#   SYSTEMD_EFI_OPTIONS environment variable isn't a generator's.)  Then: a bare systemd.gpt_auto is
+#   true, a value parse_boolean() can't read is ignored (1/yes/y/true/t/on,
+#   0/no/n/false/f/off, any case).  rd.systemd.gpt_auto counts only in the
+#   initrd (proc-cmdline.c's mangle_word() drops rd.* words outside it), and
+#   home and srv are found only outside it (run(): add_mounts() when
+#   !in_initrd()), so it changes nothing here;
+# - the partition is on the root's disk: blockdev_get_root() takes
+#   /run/systemd/volatile-root's device, else / (else a separate /usr) when
+#   it's on a single block device (a btrfs on several isn't), one level below
+#   a device-mapper device (its slaves, all on one disk, else the dm device
+#   itself), and enumerate_partitions() its whole disk, which must be GPT;
+#   root= doesn't matter (it turns off root's discovery only);
+# - its partition type is Linux /home (933ac7e1-2eb4-4f13-b844-0e14e2aef915,
+#   "home") or Linux server data (3b8f8425-20e0-4f3b-907f-1a25a76f98e8, "srv"),
+#   without the no-auto attribute (bit 63, SD_GPT_FLAG_NO_AUTO: dissect_image()
+#   skips it), and the first such partition by number ("the first one we see
+#   wins").
+# Left out: /var (its partition UUID must match an HMAC of the machine ID),
+# /var/tmp (the man page says /dev/mapper/tmp, the code var-tmp) and swap
+# (fstab's swap turns it off, and a swap is early anyway): not verified.
+# path_is_busy() (a /home on the root file system with files under it) isn't
+# checked: a daemon-reload, with /home mounted, makes the unit anyway, and a
+# boot that skipped it only finds the new name harmless.  Nor is
+# systemd.image_policy=: the default policy allows an encrypted /home.
+LK_GA_GENS="/run/systemd/system-generators /etc/systemd/system-generators /usr/local/lib/systemd/system-generators /usr/lib/systemd/system-generators /lib/systemd/system-generators"
+LK_GA_EFI_OPTIONS=/run/systemd/efivars/SystemdOptions-8cf2644b-4b0b-428f-9387-6d876050dc67
+LK_GA_VOLATILE=/run/systemd/volatile-root
+LK_SYS_BLOCK=/sys/class/block
+LK_SYS_BTRFS=/sys/fs/btrfs
+# Where a name crypttab gives a volume may be used besides (lk_ga_volume).
+LK_GA_REFS="/etc/fstab /etc/kdump.conf /etc/dracut.conf /etc/dracut.conf.d /etc/default/grub /etc/kernel/cmdline /boot/loader/entries /etc/systemd/system"
+# The renamed volumes: " NEW:UUID:OLD:DEV" each (the record's renamed=
+# has NEW:UUID:OLD).
+LK_GA_REN=
+
+# lk_ga_on: gpt-auto runs in the booted system, and the command line leaves
+# it on.
+lk_ga_on() {
+    local d g='' w v on=yes words=()
+    [[ $init == systemd ]] || return 1
+    for d in $LK_GA_GENS; do
+        if [[ -e $d/systemd-gpt-auto-generator || -L $d/systemd-gpt-auto-generator ]]; then g=$d/systemd-gpt-auto-generator; break; fi
+    done
+    [[ -n $g && $(readlink -f "$g") != /dev/null && -s $g ]] || return 1
+    ! { command -v systemd-detect-virt >/dev/null && systemd-detect-virt -cq; } || return 1
+    # PID 1's copy of the EFI variable (one line), then the command line.
+    read -r -d '' -a words < <({ [[ -r $LK_GA_EFI_OPTIONS ]] && head -n 1 "$LK_GA_EFI_OPTIONS"; echo; cat "$LK_CMDLINE"; } 2>/dev/null | tr -d '"') || true
+    for w in "${words[@]}"; do
+        case $w in
+        systemd.gpt_auto) on=yes ;;
+        systemd.gpt_auto=*)
+            v=${w#*=}
+            case ${v,,} in
+            1 | yes | y | true | t | on) on=yes ;;
+            0 | no | n | false | f | off) on=no ;;
+            esac
+            ;;
+        esac
+    done
+    [[ $on == yes ]]
+}
+
+# lk_ga_whole NAME: the whole disk a block device NAME is on (sysfs).
+lk_ga_whole() {
+    if [[ -e $LK_SYS_BLOCK/$1/partition ]]; then basename "$(readlink -f "$LK_SYS_BLOCK/$1/..")"; else echo "$1"; fi
+}
+
+# lk_ga_root_disk: the disk gpt-auto looks on, or false.
+lk_ga_root_disk() {
+    local p s fs uuid n='' k first='' one=yes
+    if [[ -L $LK_GA_VOLATILE ]]; then
+        lk_ga_whole "$(basename "$(readlink -f "$LK_GA_VOLATILE")")"
+        return
+    fi
+    for p in / /usr; do
+        read -r s fs uuid < <(findmnt -nvro SOURCE,FSTYPE,UUID --mountpoint "$p" 2>/dev/null)
+        [[ ${s:-} == /dev/* ]] || continue
+        if [[ $fs == btrfs && -d $LK_SYS_BTRFS/$uuid/devices ]]; then
+            [[ $(find "$LK_SYS_BTRFS/$uuid/devices" -mindepth 1 -maxdepth 1 | wc -l) -eq 1 ]] || return 1
+        fi
+        n=$(basename "$(readlink -f "$s")")
+        break
+    done
+    [[ -n $n ]] || return 1
+    for k in "$LK_SYS_BLOCK/$n/slaves"/*; do
+        [[ -e $k ]] || continue
+        k=${k##*/}
+        if [[ -z $first ]]; then first=$k
+        elif [[ $(lk_ga_whole "$k") != "$(lk_ga_whole "$first")" ]]; then one=no
+        fi
+    done
+    [[ -z $first || $one == no ]] || n=$first
+    lk_ga_whole "$n"
+}
+
+# lk_ga_noauto FLAGS: lsblk's PARTFLAGS (GPT attributes, 0x...) have bit 63.
+lk_ga_noauto() {
+    local f=${1#0x}
+    [[ $1 == 0x* && ${#f} -eq 16 && ${f:0:1} == [89a-fA-F] ]]
+}
+
+# lk_ga_name DEV: the name gpt-auto opens LUKS partition DEV under, or false.
+lk_ga_name() {
+    local n disk t type ga p num best='' bestn=''
+    lk_ga_on || return 1
+    n=$(basename "$(readlink -f "$1")")
+    disk=$(lk_ga_whole "$n")
+    [[ $disk != "$n" && $(lk_ga_root_disk) == "$disk" ]] || return 1
+    [[ $(lsblk -dnro PTTYPE "/dev/$disk" 2>/dev/null) == gpt ]] || return 1
+    type=$(lsblk -dnro PARTTYPE "/dev/$n" 2>/dev/null)
+    type=${type,,}
+    case $type in
+    933ac7e1-2eb4-4f13-b844-0e14e2aef915) ga=home ;;
+    3b8f8425-20e0-4f3b-907f-1a25a76f98e8) ga=srv ;;
+    *) return 1 ;;
+    esac
+    # The first partition of that type, by number, without no-auto.
+    for p in "$LK_SYS_BLOCK/$disk"/*/partition; do
+        [[ -f $p ]] || continue
+        num=$(cat "$p") p=${p%/partition} p=${p##*/}
+        t=$(lsblk -dnro PARTTYPE "/dev/$p" 2>/dev/null)
+        [[ ${t,,} == "$type" ]] || continue
+        lk_ga_noauto "$(lsblk -dnro PARTFLAGS "/dev/$p" 2>/dev/null)" && continue
+        if [[ -z $bestn || $num -lt $bestn ]]; then best=$p bestn=$num; fi
+    done
+    [[ $best == "$n" ]] || return 1
+    echo "$ga"
+}
+
+# lk_tab_names FILE NAME DEV UUID [NEW]: the name of each line of crypttab
+# FILE for the volume (by its name, NEW, its UUID or its device).
+lk_tab_names() {
+    local file=$1 name=$2 dev=$3 uuid=$4 new=${5:-} n d
+    [[ -f $file ]] || return 0
+    while read -r n d _; do
+        [[ -z $n || $n == \#* ]] && continue
+        if [[ $n == "$name" || (-n $new && $n == "$new") || $d == "UUID=$uuid" || $d == "/dev/disk/by-uuid/$uuid" || $(lk_resolve "$d") == "$(readlink -f "$dev")" ]]; then
+            echo "$n"
+        fi
+    done <"$file"
+}
+
+# lk_ga_volume NAME DEV UUID: a late family S volume NAME (its open name) on
+# DEV.  Nothing when gpt-auto doesn't open it; else "ok NEW OLD", NEW
+# gpt-auto's name for it, OLD crypttab's name for it before adopt (from the
+# original adopt kept, - for no line); or "bad WHY" when crypttab's line
+# can't be renamed: there's more than one, or the old name is used
+# elsewhere (/dev/mapper/OLD, or the volume's UUID, on the command line or
+# in LK_GA_REFS: fstab, kdump, dracut, GRUB, the boot entries, a unit of
+# /etc/systemd/system), which the new name could break.
+lk_ga_volume() {
+    local name=$1 dev=$2 uuid=$3 new names cur old f hits pat p
+    new=$(lk_ga_name "$dev") || return 0
+    names=$(lk_tab_names "$LK_TAB" "$name" "$dev" "$uuid" "$new")
+    if [[ $(grep -c . <<<"$names") -gt 1 ]]; then
+        echo "bad $LK_TAB has $(grep -c . <<<"$names") lines for $name ($(paste -s -d ' ' - <<<"$names")), which systemd-gpt-auto-generator also opens as $new: bs1-adopt renames one line only"
+        return 0
+    fi
+    cur=${names:--}
+    f=$(lk_orig_name "$LK_TAB")
+    [[ -f $f ]] || f=$LK_TAB
+    old=$(lk_tab_names "$f" "$name" "$dev" "$uuid" "$new" | head -n 1)
+    if [[ $cur != - && $cur != "$new" ]]; then
+        hits=$(tr -s '[:space:]' '\n' <"$LK_CMDLINE" 2>/dev/null | grep -F -e "$uuid" -e "/dev/mapper/$cur" | paste -s -d ' ' -)
+        [[ -z $hits ]] || { echo "bad $hits on the command line names $cur, which bs1-adopt would rename $new in $LK_TAB (systemd-gpt-auto-generator opens it as $new)"; return 0; }
+        # In the files, and in their paths (drop-in directories, .wants links,
+        # read as names, not followed): /dev/mapper/OLD, or OLD and the UUID
+        # as written or as unit names escape them (dashes as \x2d:
+        # systemd-cryptsetup@luks\x2d<UUID>.service, dev-mapper-....device).
+        pat=("/dev/mapper/$cur" "${cur//-/\\x2d}" "$uuid" "${uuid//-/\\x2d}")
+        # shellcheck disable=SC2086
+        hits=$({
+            grep -rlsF "${pat[@]/#/-e}" $LK_GA_REFS
+            for p in "${pat[@]:1}"; do
+                p=${p//\\/\\\\}
+                find $LK_GA_REFS \( -name "*$p*" -o -lname "*$p*" \) -print
+            done
+        } 2>/dev/null | LC_ALL=C sort -u | paste -s -d ' ' -)
+        [[ -z $hits ]] || { echo "bad $hits name the volume ($cur, or its UUID), which bs1-adopt would rename $new in $LK_TAB (systemd-gpt-auto-generator opens it as $new)"; return 0; }
+    fi
+    echo "ok $new ${old:--}"
 }
 
 # The mkinitcpio HOOKS and FILES, read as mkinitcpio reads its configuration.
@@ -996,7 +1327,7 @@ lk_uki_map() {
         luks.key=*)
             rest=${t#*luks.key=} k=$rest
             if [[ $rest =~ ^($LK_UUID_RE)=(.*)$ ]]; then u=${BASH_REMATCH[1]} k=${BASH_REMATCH[2]}; vkey[$u]=$k; fi
-            [[ $k == "$LK_KEYSPEC" ]] || echo "bad $t: a key of its own"
+            lk_key_ours "$k" || echo "bad $t: a key of its own"
             ;;
         *) echo "bad $t: only rd.luks.name, rd.luks.uuid and rd.luks.options are moved into crypttab" ;;
         esac
@@ -1057,6 +1388,7 @@ lk_uki_newfile() {
 # already; WHAT says what came out.
 lk_put_file() {
     cmp -s "$1" "$2" && return 0
+    lk_mark_pending "$LK_PENDING_FOR" || return 1
     lk_save "$1" || return 1
     cat "$2" >"$1" || return 1
     LK_CHANGED=$((LK_CHANGED + 1))
@@ -1274,6 +1606,22 @@ lk_drive() {
     LK_KEYSPEC=$LK_PATH:LABEL=$BACKUP_LABEL
 }
 
+# lk_key_ours KEY: KEY is BackShot1's entry, for this drive or for one it was
+# adopted from before under another label (mybig512, until the testbeds got
+# drives of their own; a backup from then brings it back): its own path on the
+# drive with any label, or what the last record says.  Such an entry is
+# written anew for this drive; any other key file is the user's, and stays.
+lk_key_ours() {
+    local p l
+    [[ $1 != "$LK_KEYSPEC" ]] || return 0
+    if [[ $1 == "$LK_PATH:LABEL="* ]]; then
+        l=${1#"$LK_PATH:LABEL="}
+        [[ ! $l =~ ^[A-Za-z0-9._-]+$ ]] || return 0
+    fi
+    p=$(lk_rec_field path) && l=$(lk_rec_field label) || return 1
+    [[ -n $p && -n $l && $1 == "$p:LABEL=$l" ]]
+}
+
 # Ubuntu's ZFS keystore (26.10's "ZFS + encryption", the Thinkpad
 # 2026-11-19): the pool POOL is natively encrypted, keylocation=
 # file:///run/keystore/POOL/system.key, and that file is on ext4 in LUKS2 on
@@ -1376,6 +1724,216 @@ lk_ks_hook() {
         "# BackShot1 (bs1-adopt), Ubuntu's ZFS keystore: $2." \
         "# TESTBED ONLY; bs1-adopt --luks-off removes it." \
         "$UNLOCK_KEY $1"
+}
+
+# Family S, a late volume, SELinux (docs/design/centos.md, "Rehearsal 3").
+# systemd-cryptsetup-generator mounts a crypttab line's key drive (KEY:DEV)
+# on /run/systemd/cryptsetup/keydev-NAME, and makes that directory itself
+# (systemd v257's src/cryptsetup/cryptsetup-generator.c,
+# generate_device_mount: mkdir, EEXIST alone allowed; else create_disk
+# fails and the line gets no unit).  In the booted system under SELinux it
+# runs as systemd_cryptsetup_generator_t, which EL10's policy lets search
+# /run/systemd (init_var_run_t) but not add to it.  A volume the initramfs
+# opens has its directory already, made there (no policy yet); a late one
+# (CentOS's /home) has none, so its line gets no unit: gpt-auto's or none
+# opens it, and /home waits with no time limit.  BackShot1's dracut module
+# makes those directories in the initramfs (systemd-tmpfiles-setup there),
+# and /run carries them into the booted system, where the generator's mkdir
+# finds them (EEXIST).  The file goes into the image only, not into the
+# root's tmpfiles.d, so the booted system's own tmpfiles never read it.
+#
+# Only search is needed in the booted system: systemd's mount_setup
+# relabels /run after loading the policy at switch-root, so the directories
+# are init_var_run_t there like the rest of /run/systemd, and the
+# generator's mkdir stops at EEXIST, which Linux returns before any
+# permission check.  Newer policies that label a new "cryptsetup"
+# directory in /run/systemd by name (init_pid_filetrans) still hit this
+# whenever an early volume exists: the initramfs made the directory, and
+# it was relabelled init_var_run_t.
+#
+# Edge case, not handled: a late line with header=FILE:DEV mounts DEV on
+# /run/systemd/cryptsetup/headerdev-NAME, which the generator makes the same
+# way.  This module's line for /run/systemd/cryptsetup makes that directory
+# init_var_run_t even with no early volume, where a policy that labels it
+# by name (rawhide's) would have let the generator add to it; so such a
+# line's headerdev-NAME would fail.  bs1-adopt makes no headerdev
+# directory.
+#
+# lk_selinux: SELinux is or will be on: selinuxfs is mounted, or the policy's
+# configuration says enforcing or permissive (an adopt in a boot with
+# selinux=0 must still serve the next normal boot).
+lk_selinux() {
+    [[ -e $LK_SELINUX_FS/enforce ]] && return 0
+    [[ -r $LK_SELINUX_CONF ]] || return 1
+    sed -nE 's/^[[:space:]]*SELINUX[[:space:]]*=[[:space:]]*["'\'']?([A-Za-z]+)["'\'']?[[:space:]]*(#.*)?$/\1/p' "$LK_SELINUX_CONF" |
+        tail -n 1 | grep -qixE 'enforcing|permissive'
+}
+
+# lk_kd_setup NAME...: LK_KD_MOD's module-setup.sh, asked for by
+# add_dracutmodules alone (check 255).  depends() names systemd alone, on
+# purpose: an old dracut whose systemd module lacks systemd-tmpfiles still
+# builds, and lk_check refuses an image without systemd-tmpfiles-setup
+# (lk_kd_check).
+lk_kd_setup() {
+    local n lines="d $LK_KD_DIR 0700 root root -"
+    for n in "$@"; do lines+=$'\n'"d $LK_KD_DIR/keydev-$n 0700 root root -"; done
+    cat <<EOF
+#!/bin/bash
+# BackShot1 (bs1-adopt): the directories the booted system mounts the backup
+# drive on for the late LUKS volumes' key (bs1-luks, lk_kd_setup), made in
+# the initramfs: under SELinux systemd-cryptsetup-generator can't make them.
+# TESTBED ONLY; bs1-adopt --luks-off removes this module.
+check() { return 255; }
+depends() { echo systemd; return 0; }
+install() {
+    inst_dir /${LK_KD_TMPFILES%/*}
+    cat >"\$initdir/$LK_KD_TMPFILES" <<'TMPFILES'
+$lines
+TMPFILES
+}
+EOF
+}
+
+# Family R: dracut without systemd (gentoo-finish.md GF6b; the contingency
+# of docs/design/bs1-luks-unattended.md).  Its crypt module reads no key
+# field but a key file's from crypttab (none for a typed volume), and takes
+# the command line's rd.luks.key=PATH:DEV: its udev rule probes DEV for
+# PATH as each block device appears (probe-keydev, which writes
+# /tmp/luks.keys), and cryptroot-ask, before it asks, reads the key from
+# there, retrying once a second rd.luks.key.tout times (dracut's
+# modules.d/*crypt: parse-keydev.sh, parse-crypt.sh, cryptroot-ask.sh).  A
+# key that doesn't fit, or no drive by then: it asks, as before.  GRUB
+# gives the command line: GRUB_CMDLINE_LINUX in /etc/default/grub, which
+# grub-mkconfig writes into each linux line of the menu.  OpenRC has no
+# journal to tell how a volume opened, so BackShot1's dracut module adds a
+# pre-mount hook (after every volume the initramfs opens is open):
+# bs1-unlock-key --dracut-done marks NAME drive when dracut found the key
+# on the drive (/tmp/luks.keys) and that key opens the volume, else typed.
+# The restore: bko-holt load remakes the initramfs from the restored
+# drop-in and module, and the restored /etc/default/grub and menu keep
+# rd.luks.key.
+
+# lk_r_grub: GRUB whose menu grub-mkconfig writes from /etc/default/grub:
+# sets LK_R_MKCONFIG and LK_R_CFG; else LK_R_WHY says why not, and false.
+lk_r_grub() {
+    local c v
+    LK_R_MKCONFIG='' LK_R_CFG='' LK_R_WHY=''
+    if [[ ! -f $LK_GRUB_DEFAULT ]]; then
+        LK_R_WHY="no $LK_GRUB_DEFAULT, where bs1-adopt would give dracut rd.luks.key"
+        return 1
+    fi
+    v=$(set +eu; . "$LK_GRUB_DEFAULT" >/dev/null 2>&1; echo "${GRUB_ENABLE_BLSCFG:-}")
+    if [[ $v == true ]]; then
+        LK_R_WHY="GRUB's BLS entries (GRUB_ENABLE_BLSCFG=true) carry command lines of their own, which bs1-adopt doesn't give rd.luks.key"
+        return 1
+    fi
+    for c in grub-mkconfig grub2-mkconfig; do
+        command -v "$c" >/dev/null && { LK_R_MKCONFIG=$c; break; }
+    done
+    [[ -n $LK_R_MKCONFIG ]] || { LK_R_WHY="no grub-mkconfig to write $LK_GRUB_DEFAULT's command line into GRUB's menu"; return 1; }
+    for c in $LK_GRUB_CFGS; do
+        [[ -f $c ]] && { LK_R_CFG=$c; break; }
+    done
+    [[ -n $LK_R_CFG ]] || { LK_R_WHY="no GRUB menu (${LK_GRUB_CFGS// / or }) for grub-mkconfig to write"; return 1; }
+}
+
+# lk_r_block: BackShot1's lines at the end of /etc/default/grub.
+lk_r_block() {
+    printf '%s\n' "# BackShot1 (bs1-adopt): dracut's crypt module reads the LUKS key from the" \
+        "# backup drive (rd.luks.key), trying for $LUKS_WAIT s before it asks." \
+        "# TESTBED ONLY; bs1-adopt --luks-off takes it out." \
+        "GRUB_CMDLINE_LINUX=\"\${GRUB_CMDLINE_LINUX:+\$GRUB_CMDLINE_LINUX }rd.luks.key=$LK_KEYSPEC rd.luks.key.tout=$LUKS_WAIT\""
+}
+
+# lk_r_base: /etc/default/grub as it was before adopt (its saved original).
+lk_r_base() {
+    local o
+    o=$(lk_orig_name "$LK_GRUB_DEFAULT")
+    if [[ -f $o ]]; then cat "$o"; else cat "$LK_GRUB_DEFAULT"; fi
+}
+
+# lk_r_own_key: an rd.luks.key= that isn't BackShot1's, on this boot's
+# command line or in /etc/default/grub as it was: printed, and true.
+lk_r_own_key() {
+    local w
+    for w in $(cat "$LK_CMDLINE") $(lk_r_base | grep -v '^[[:space:]]*#' | tr -s '"'"'"'"' ' '); do
+        case $w in
+        rd.luks.key.tout=*) ;;
+        rd.luks.key=*) lk_key_ours "${w#rd.luks.key=}" || { echo "$w"; return 0; } ;;
+        GRUB_CMDLINE_LINUX*=rd.luks.key=*) echo "$w"; return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# lk_r_cfg_check: every linux line of GRUB's menu has BackShot1's
+# rd.luks.key (and there is one).
+lk_r_cfg_check() {
+    awk -v k="rd.luks.key=$LK_KEYSPEC" '
+        $1 ~ /^linux(16|efi)?$/ { n++; if (index($0 " ", " " k " ") == 0) { bad++; print "  " $0 } }
+        END { exit !(n > 0 && bad == 0) }' "$LK_R_CFG" || {
+        lk_err "$LK_R_CFG has a linux line without rd.luks.key=$LK_KEYSPEC, or none"
+        return 1
+    }
+}
+
+# lk_r_mkconfig: GRUB's menu written again from /etc/default/grub.
+lk_r_mkconfig() {
+    lk_say "writing GRUB's menu ($LK_R_MKCONFIG -o $LK_R_CFG)"
+    "$LK_R_MKCONFIG" -o "$LK_R_CFG"
+}
+
+# lk_dmcrypt_own NAME: OpenRC's dmcrypt opens NAME (target=NAME in
+# /etc/conf.d/dmcrypt) with a key file of its own on the root file system
+# (key='PATH', or PATH:reg; not gpg's or a removable device's, which ask or
+# wait), that is there.
+lk_dmcrypt_own() {
+    local k
+    [[ $init == openrc && -f $LK_DMCRYPT ]] || return 1
+    k=$(awk -v n="$1" '
+        { sub(/^[[:space:]]+/, "") }
+        /^#/ { next }
+        /^(target|swap)=/ { v = substr($0, index($0, "=") + 1); gsub(/["'"'"']/, "", v); t = v; next }
+        /^key=/ && t == n { v = substr($0, index($0, "=") + 1); gsub(/["'"'"']/, "", v); k = v }
+        END { print k }' "$LK_DMCRYPT")
+    k=${k%:reg}
+    [[ $k == /* && $k != *:* && -s $k ]]
+}
+
+# lk_r_setup: LK_KS_MOD's module-setup.sh for family R.
+lk_r_setup() {
+    cat <<EOF
+#!/bin/bash
+# BackShot1 (bs1-adopt), family R: after dracut's crypt module opened the
+# volumes (rd.luks.key on GRUB's command line), a pre-mount hook marks in
+# /run/backshot1-unlock whether the backup drive's key opened each.
+# TESTBED ONLY; bs1-adopt --luks-off removes this module.
+check() { return 255; }
+depends() { echo crypt; return 0; }
+install() {
+    inst_simple $LUKS_REC
+    inst_script $UNLOCK_KEY
+    inst_multiple mount umount modprobe sleep cat mkdir rmdir rm
+    inst_multiple -o cryptsetup blkid
+    inst_hook pre-mount 95 "\$moddir/backshot1-unlock-done.sh"
+}
+EOF
+}
+
+# lk_kd_check IMAGE LIST: the image (LIST, its paths) makes each of
+# LK_KD_NAMES's directories, and runs tmpfiles at all: systemd-tmpfiles and
+# systemd-tmpfiles-setup.service, wanted by sysinit.target.
+lk_kd_check() {
+    local v tab bad=0
+    grep -Eq '(^|/)bin/systemd-tmpfiles$' <<<"$2" || { lk_err "$1 has no systemd-tmpfiles"; bad=1; }
+    grep -Eq '(^|/)systemd/system/sysinit\.target\.wants/systemd-tmpfiles-setup\.service$' <<<"$2" ||
+        { lk_err "$1 doesn't start systemd-tmpfiles-setup.service (sysinit.target.wants)"; bad=1; }
+    tab=$(lk_dracut_cat "$LK_KD_TMPFILES" "$1" 2>/dev/null)
+    for v in $LK_KD_NAMES; do
+        grep -qxF "d $LK_KD_DIR/keydev-$v 0700 root root -" <<<"$tab" ||
+            { lk_err "$1's /$LK_KD_TMPFILES doesn't make $LK_KD_DIR/keydev-$v"; bad=1; }
+    done
+    [[ $bad -eq 0 ]]
 }
 
 # lk_grub_luks VOLS: GRUB with /boot inside LUKS (bs1-common,
@@ -1665,27 +2223,131 @@ lk_p_check() {
     [[ $bad -eq 0 ]]
 }
 
-# lk_bsd_adopt DISK: luks_adopt on FreeBSD (docs/design/freebsd-bs1.md, D7),
-# a guard only: no LUKS and no initramfs.  What may ask at boot is GELI (the
-# loader, for a GELIBOOT provider; the kernel, for one without) and ZFS
-# native encryption.  Nothing here makes either unlock from the drive yet
-# (family F, a GELI boot pool keyed by passphrase and key file, is F11), so
+# Family F (docs/design/freebsd-bs1.md D7, F11): the boot-pool layout
+# (zfs-bootpool-geli: /boot on a plain pool, the root's GELI provider made
+# with geli init -b and keyed by a passphrase and the loader's key file
+# /boot/encryption.key).  The loader runs /boot/lua/local.lua before its own
+# "GELI Passphrase:" prompt (loader.lua: try_include("local"), then
+# password.check); BackShot1's reads the passphrase from the lane drive
+# (UFS, which the loader reads) and hands it to the kernel as
+# kern.geom.eli.passphrase, which g_eli tries, with the preloaded key file,
+# before it would ask.  The drive is known by keys/loader-mark beside
+# keys/disk-passphrase: "BS1-LOADER-MARK LABEL TOKEN", made once per drive
+# here, its line baked into local.lua, so no other disk's file is read.
+# Without that drive the loader asks, as installed.  local.lua and the
+# record are in the installed system (on the boot pool and in /etc), so
+# they come back with the restore.
+LK_BSD_LUA=${LK_BSD_LUA:-/boot/lua/local.lua}
+LK_BSD_MARK=keys/loader-mark
+
+# lk_bsd_lua MARK: the local.lua that looks for the drive whose
+# keys/loader-mark's first line is MARK.  The loader's Lua: io.open,
+# io.read with no size (the whole file), loader.setenv.  disk0-15, p1-p4:
+# the UEFI loader's names for what the firmware shows (lsdev).  The
+# passphrase is the key file's first line, as geli -j reads it.  bs1.unlock
+# (kenv after boot) says drive:DEV or none, for bs1-verify and unlock_mode.
+lk_bsd_lua() {
+    local mark=${1//\\/\\\\}
+    mark=${mark//\"/\\\"}
+    cat <<EOF
+-- BackShot1 (bs1-adopt, family F: docs/design/freebsd-bs1.md, D7).
+-- TESTBED ONLY: whoever has the lane drive and this machine together can
+-- read the disk.  bs1-adopt --luks-off removes it.
+-- Before the loader's GELI passphrase prompt: the lane drive's key, if the
+-- firmware shows that drive; else the prompt, as without this file.
+local mark = "$mark"
+local function slurp(path)
+	local f = io.open(path)
+	if f == nil then
+		return nil
+	end
+	local s = io.read(f)
+	io.close(f)
+	return s
+end
+local function find()
+	for d = 0, 15 do
+		for p = 1, 4 do
+			local dev = "disk" .. d .. "p" .. p
+			local m = slurp(dev .. ":/backshot1/$LK_BSD_MARK")
+			if m ~= nil and m:match("^[^\n]*") == mark then
+				local k = slurp(dev .. ":/backshot1/keys/disk-passphrase")
+				if k ~= nil then
+					k = k:match("^[^\n]*")
+					if k ~= "" then
+						return dev, k
+					end
+				end
+			end
+		end
+	end
+	return nil, nil
+end
+local dev, key = find()
+if dev ~= nil then
+	loader.setenv("kern.geom.eli.passphrase", key)
+	loader.setenv("geom_eli_passphrase_prompt", "NO")
+	loader.setenv("bs1.unlock", "drive:" .. dev)
+	print("BackShot1: the GELI passphrase from the lane drive (" .. dev .. ")")
+else
+	loader.setenv("bs1.unlock", "none")
+	print("BackShot1: no lane drive with this system's key; the GELI passphrase prompt follows")
+end
+EOF
+}
+
+# lk_bsd_mark: the drive's keys/loader-mark line, made once (mode 600, as
+# keys/ is the drive's secrets) and kept after.  A line of another label is
+# made again: a drive formatted anew.
+lk_bsd_mark() {
+    local f=$here/$LK_BSD_MARK line token
+    line=$(head -n 1 "$f" 2>/dev/null) || line=
+    if [[ $line =~ ^BS1-LOADER-MARK\ ([^ ]+)\ ([0-9a-f]{16})$ && ${BASH_REMATCH[1]} == "$BACKUP_LABEL" ]]; then
+        printf '%s\n' "$line"
+        return 0
+    fi
+    token=$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')
+    [[ $token =~ ^[0-9a-f]{16}$ ]] || { lk_err "no token from /dev/urandom"; return 1; }
+    line="BS1-LOADER-MARK $BACKUP_LABEL $token"
+    (umask 077 && printf '%s\n' "$line" >"$f") || { lk_err "can't write $f"; return 1; }
+    lk_say "wrote $f (the lane drive's mark for the loader)" >&2
+    printf '%s\n' "$line"
+}
+
+# lk_bsd_plain_boot: the loader can read /boot/lua: it isn't on a GELI
+# provider (a UFS /boot on .eli, or a pool with an .eli vdev).
+lk_bsd_plain_boot() {
+    local src
+    src=$(df -P /boot/lua/ 2>/dev/null | awk 'NR == 2 { print $1 }')
+    [[ -n $src ]] || return 1
+    case $src in
+    /dev/*) [[ $src != *.eli ]] ;;
+    *) zpool list -vHP "${src%%/*}" >/dev/null 2>&1 && ! zpool list -vHP "${src%%/*}" 2>/dev/null | grep -q '\.eli' ;;
+    esac
+}
+
+# lk_bsd_adopt DISK: luks_adopt on FreeBSD (docs/design/freebsd-bs1.md, D7).
+# What may ask at boot is GELI (the loader, for a GELIBOOT provider; the
+# loader's "GELI Passphrase:" or the kernel, for one without) and ZFS native
+# encryption.  Family F, where every provider that asks is a boot provider
+# (geli -b) without GELIBOOT, /boot is plain and no ZFS encryption asks:
+# local.lua and the record GELI_REC, then a reboot with the drive.  Else
 # nothing changes but the record: own where every provider opens by key
 # files alone, else attended, with why.  ZFS encryption alone writes no
 # record, as on Linux without ZFSBootMenu.  A provider that asks needs the
-# drive's key to open it (geli attach -C, which attaches nothing), as
+# drive's key to open it (geli attach -C, with the loader's key files), as
 # Linux's volumes do: the restore makes it again with that passphrase.
 lk_bsd_adopt() {
-    local disk=$1 name flags it zfs reason='' family why
-    local asks=() boot=() typed=() own_list=()
+    local disk=$1 name flags it zfs reason='' family why mark first
+    local asks=() boot=() typed=() own_list=() noboot=()
     zfs=$(zfs_passphrase_roots "$disk" | paste -s -d ' ' -)
     while read -r name flags it; do
         [[ -n $name ]] || continue
         if [[ $it == -1 ]]; then own_list+=("$name")
         else
             asks+=("$name")
-            # G_ELI_FLAG_GELIBOOT
-            if (( flags & 0x80 )); then boot+=("$name"); else typed+=("$name"); fi
+            # G_ELI_FLAG_GELIBOOT 0x80; G_ELI_FLAG_BOOT 0x2
+            if (( flags & 0x80 )); then boot+=("$name"); else typed+=("$name"); (( flags & 0x2 )) || noboot+=("$name"); fi
         fi
     done < <(geli_providers "$disk")
     if [[ ${#asks[@]} -eq 0 && ${#own_list[@]} -eq 0 ]]; then
@@ -1706,14 +2368,38 @@ lk_bsd_adopt() {
         lk_say "the drive's key opens every GELI provider on $disk that asks: ${asks[*]}"
         family=A
         [[ ${#boot[@]} -eq 0 ]] || reason="the loader asks for the passphrase of the GELIBOOT provider ${boot[*]}"
-        [[ ${#typed[@]} -eq 0 ]] || reason+="${reason:+; }${typed[*]} asks for a passphrase at boot, and unlocking it from the drive (family F) isn't built yet (freebsd-bs1.md F11)"
+        if [[ ${#typed[@]} -gt 0 ]]; then
+            if [[ ${#noboot[@]} -gt 0 ]]; then
+                reason+="${reason:+; }${noboot[*]} isn't attached by the kernel at boot (no geli -b): rc.d/geli asks, which the loader's key doesn't answer"
+            elif ! lk_bsd_plain_boot; then
+                reason+="${reason:+; }${typed[*]} asks at boot, and /boot is on GELI too, where the loader can't read a local.lua"
+            elif [[ -e $LK_BSD_LUA ]] && ! grep -q '^-- BackShot1 (bs1-adopt, family F' "$LK_BSD_LUA"; then
+                reason+="${reason:+; }${typed[*]} asks at boot, and $LK_BSD_LUA is this system's own, which family F would replace: move it aside and bs1-adopt again"
+            elif [[ ${#boot[@]} -eq 0 && -z $zfs ]]; then
+                family=F reason="the loader's local.lua reads the passphrase of ${typed[*]} from the lane drive ($BACKUP_LABEL), and asks without it"
+            fi
+        fi
     else
         family=own reason="every GELI provider opens with no one typing (key files only)"
     fi
     [[ -z $zfs ]] || { family=A; reason+="${reason:+; }ZFS native encryption asks for $zfs"; }
-    lk_say "$family: $reason; nothing else changes"
+    first=$LK_CHANGED
+    if [[ $family == F ]]; then
+        mark=$(lk_bsd_mark) || return 1
+        lk_put "$LK_BSD_LUA" 644 "$(lk_bsd_lua "$mark")" || return 1
+        lk_put "$GELI_REC" 644 "# BackShot1 (bs1-adopt, family F): the loader's $LK_BSD_LUA reads these
+# providers' passphrase from the lane drive.  TESTBED ONLY; bs1-adopt --luks-off removes it.
+label=$BACKUP_LABEL
+mark=$(lk_q "$mark")
+providers=$(lk_q "${typed[*]}")
+keyfiles=$(lk_q "$(for name in "${typed[@]}"; do geli_keyfiles "$name"; done | paste -s -d ' ' -)")" || return 1
+    fi
+    if [[ $family == F ]]; then lk_say "F: $reason"; else lk_say "$family: $reason; nothing else changes"; fi
     mkdir -p "$LUKS_DIR" || return 1
-    lk_put "$LUKS_REC" 644 "$(lk_record "$family" geli ufs "" "${own_list[*]}" "$reason")"
+    lk_put "$LUKS_REC" 644 "$(lk_record "$family" geli ufs "$([[ $family != F ]] || echo "${typed[*]}")" "${own_list[*]}" "$reason")" || return 1
+    if [[ $family == F && $LK_CHANGED -gt $first ]]; then
+        lk_say "done: reboot once with the lane drive plugged in, nothing typed, before the next backup (preflight wants a boot the drive unlocked)"
+    fi
 }
 
 # lk_tpm2_token DEV: does DEV's LUKS2 header hold a systemd-tpm2 token
@@ -1760,12 +2446,172 @@ lk_sysupdate() {
     lk_put "$LUKS_REC" 644 "$(lk_record "$family" "$(lk_generator)" "$fstype" "" "${own_list[*]}" "$reason")"
 }
 
+# Family U: KDE Linux (bs1-common's is_kdelinux).
+#
+# lk_u_args UUID: the addon's command line for the root UUID, in LK_U_FORM.
+lk_u_args() {
+    local u=$1 a
+    a="rd.luks.key=$u=$LK_KEYSPEC rd.luks.options=$u=keyfile-timeout=${LUKS_WAIT}s"
+    if [[ $LK_U_FORM == name ]]; then echo "root=/dev/mapper/root rd.luks.name=$u=root $a"
+    else echo "rd.luks.uuid=$u $a"
+    fi
+}
+
+# lk_secure_boot: is Secure Boot on (the EFI variable's data byte is 1)?
+lk_secure_boot() {
+    [[ -r $LK_SECUREBOOT ]] && [[ $(od -An -tu1 -j4 -N1 "$LK_SECUREBOOT" 2>/dev/null | tr -d ' \n') == 1 ]]
+}
+
+# lk_u_addon ARGS: the global addon on the ESP, built with ARGS as its
+# .cmdline unless it has them already (ukify's bytes aren't the same twice:
+# the section is compared); False, saying why, if it can't.
+lk_u_addon() {
+    local args=$1 f=$LK_U_ESP/$LK_U_ADDON_REL tmp
+    if [[ -f $f ]] && [[ $(lk_pe_section "$f" .cmdline) == "$args" ]]; then
+        lk_say "$f has the command line already"
+        return 0
+    fi
+    tmp=$(mktemp -d) || return 1
+    if ! ukify build --stub "$LK_U_STUB" --cmdline "$args" --output "$tmp/addon.efi" >"$tmp/log" 2>&1; then
+        lk_err "ukify build of the addon failed: $(tail -n 3 "$tmp/log" | paste -s -d ' ' -)"
+        rm -rf "$tmp"
+        return 1
+    fi
+    if [[ $(lk_pe_section "$tmp/addon.efi" .cmdline) != "$args" ]]; then
+        lk_err "the addon ukify built hasn't the command line in its .cmdline section"
+        rm -rf "$tmp"
+        return 1
+    fi
+    # shellcheck disable=SC2015
+    lk_save "$f" && mkdir -p "${f%/*}" && cp "$tmp/addon.efi" "$f.bs1-new" && mv -f "$f.bs1-new" "$f" ||
+        { lk_err "couldn't write $f"; rm -rf "$tmp"; return 1; }
+    rm -rf "$tmp"
+    sync
+    LK_CHANGED=$((LK_CHANGED + 1))
+    lk_say "wrote $f: $args"
+}
+
+# lk_u_esp_ok: is the ESP mounted at LK_U_ESP (gpt-auto's automount, which
+# the ls triggers)?  If not, an addon on it looks absent.
+lk_u_esp_ok() {
+    ls "$LK_U_ESP/loader" >/dev/null 2>&1
+    [[ $(findmnt -no FSTYPE --target "$LK_U_ESP/loader" 2>/dev/null | tail -n 1) == vfat ]]
+}
+
+# lk_u_first_off: the first boot's one-off addon (LK_U_FIRST_REL), if there,
+# removed from the ESP; False if it can't be.  It is the bootstrap's, not
+# adopt's: in neither LUKS_MADE nor LUKS_ORIG, so --luks-off never puts it
+# back (it would still unlock from the drive).  On KDE Linux the caller asks
+# lk_u_esp_ok first.
+lk_u_first_off() {
+    local f=$LK_U_ESP/$LK_U_FIRST_REL
+    [[ -e $f ]] || return 0
+    rm -f "$f" || { lk_err "couldn't remove $f, the bootstrap's one-off addon"; return 1; }
+    sync
+    LK_CHANGED=$((LK_CHANGED + 1))
+    lk_say "removed $f (the bootstrap's one-off addon for the first boot)"
+}
+
+# lk_is_root_dev NAME: whether / is on the mapping NAME (findmnt's source,
+# with -v, as a btrfs subvolume's has [/@system] else, and the mapping,
+# both resolved: the initrd may have mounted it by a symlink).
+lk_is_root_dev() {
+    local src m=${LK_MAPPER:-/dev/mapper}/$1
+    src=$(findmnt -vno SOURCE / 2>/dev/null | tail -n 1)
+    src=${src%%\[*}
+    [[ -n $src && -e $m ]] && [[ $(realpath -e "$src" 2>/dev/null) == "$(realpath -e "$m")" ]]
+}
+
+# lk_kdelinux VOLS FSTYPE: luks_adopt on KDE Linux.  The root gpt-auto
+# opens (mapping root; or luks-UUID, the uuid form's unit's mapping after a
+# boot the drive unlocked, if it is what / is on) unlocks from the drive
+# by the global addon (family U, above); a root with a systemd-tpm2 token
+# is own, as lk_sysupdate's; any other volume, Secure Boot on (systemd-stub loads only signed
+# addons), or no ukify or addon stub is attended, and family A over an
+# earlier U leaves its addon in place: --luks-off first.  The record keeps
+# the ESP and the addon (esp=, image=) and the form; its volumes name the
+# root both ways (root, and luks-UUID, the uuid form's unit's mapping), as
+# either unit may open it.  The bootstrap's one-off addon goes with family U
+# (only after U's own is on the ESP: a run cut short between them leaves both,
+# the same arguments twice, and the next run removes it) and with own (its
+# key would open the root in the token's place); family A leaves it, as
+# without it the next boot would ask, and says so.  The /etc the record is
+# in is the booted version's own layer (README.md, "KDE Linux").
+lk_kdelinux() {
+    local vols=$1 fstype=$2 dev uuid name family=U reason='' args='' vol_list=() own_list=() unhandled=() ruuid=''
+    case $LK_U_FORM in uuid | name) ;; *) lk_err "BS1_LUKS_U_FORM=$LK_U_FORM: uuid or name"; return 1 ;; esac
+    while read -r dev uuid name; do
+        [[ -n $dev ]] || continue
+        if [[ $name == - ]]; then unhandled+=("$dev isn't open, so it isn't in the backup"); continue; fi
+        if lk_tpm2_token "$dev"; then own_list+=("$name:$uuid:tpm2"); continue; fi
+        if [[ -n $ruuid ]] || ! { [[ $name == root ]] || { [[ $name == "luks-$uuid" ]] && lk_is_root_dev "$name"; }; }; then
+            unhandled+=("$name isn't the root gpt-auto opens (mapping root, or luks-UUID with / on it): on KDE Linux nothing else takes a key from the command line")
+            continue
+        fi
+        ruuid=$uuid
+    done <<<"$vols"
+    if [[ -n $ruuid ]]; then
+        if lk_secure_boot; then unhandled+=("Secure Boot is on, and systemd-stub loads only signed addons: the drive's key can't reach the initrd")
+        elif ! command -v ukify >/dev/null || [[ ! -f $LK_U_STUB ]]; then unhandled+=("no ukify or no $LK_U_STUB to build the addon with")
+        elif ! lk_u_esp_ok; then unhandled+=("the ESP isn't mounted at $LK_U_ESP")
+        else
+            args=$(lk_u_args "$ruuid")
+            vol_list+=("root:$ruuid:U")
+            [[ $LK_U_FORM == name ]] || vol_list+=("luks-$ruuid:$ruuid:U")
+        fi
+    fi
+    if [[ ${#unhandled[@]} -gt 0 ]]; then
+        family=A reason=$(printf '%s\n' "${unhandled[@]}" | awk '!seen[$0]++' | paste -s -d ';' - | sed 's/;/; /g')
+        if [[ -e $LK_U_ESP/$LK_U_ADDON_REL ]] && grep -qxF "$LK_U_ESP/$LK_U_ADDON_REL" "$LUKS_MADE" 2>/dev/null; then
+            lk_err "family A now ($reason), but the family U addon $LK_U_ESP/$LK_U_ADDON_REL is still there: bs1-adopt --luks-off first"
+            return 1
+        fi
+    elif [[ -n $ruuid ]]; then
+        reason="KDE Linux: the global addon $LK_U_ESP/$LK_U_ADDON_REL gives the initrd's systemd-cryptsetup-generator the drive's key ($LK_U_FORM form); each boot's journal must show one cryptsetup unit and the drive's key device"
+    else
+        family=own reason="every LUKS volume unlocks by its TPM2 token (the LUKS2 header's systemd-tpm2), as this image's own initrd does it; each boot's journal must show it"
+    fi
+    if [[ $family == U ]]; then
+        lk_say "U: the addon's command line: $args"
+        lk_say "  (the initrd's block and filesystems hooks, with no autodetect, should carry USB storage and $fstype: the rehearsal checks it)"
+        mkdir -p "$LUKS_DIR" || return 1
+        lk_u_addon "$args" || return 1
+    fi
+    if ! lk_u_esp_ok; then
+        if [[ $family != A ]]; then
+            lk_err "the ESP isn't mounted at $LK_U_ESP, so whether the bootstrap's one-off addon $LK_U_FIRST_REL is on it can't be seen: mount it there and run bs1-adopt again"
+            return 1
+        fi
+        lk_say "the ESP isn't mounted at $LK_U_ESP: if the bootstrap's one-off addon $LK_U_FIRST_REL is on it, the drive still opens the root"
+    elif [[ $family != A ]]; then lk_u_first_off || return 1
+    elif [[ -e $LK_U_ESP/$LK_U_FIRST_REL ]]; then
+        lk_say "kept $LK_U_ESP/$LK_U_FIRST_REL, the bootstrap's one-off addon: with the drive plugged in it still opens the root (if Secure Boot is off), and without it every boot asks; bs1-adopt again removes it once family U can, bs1-adopt --luks-off at once"
+    fi
+    lk_say "$family: $reason${own_list:+ (own: ${own_list[*]})}"
+    mkdir -p "$LUKS_DIR" || return 1
+    lk_put "$LUKS_REC" 644 "$(lk_record "$family" prebuilt "$fstype" "${vol_list[*]}" "${own_list[*]}" "$reason")
+esp=$(lk_q "$([[ $family == U ]] && echo "$LK_U_ESP")")
+image=$(lk_q "$([[ $family == U ]] && echo "$LK_U_ADDON_REL")")
+form=$(lk_q "$([[ $family == U ]] && echo "$LK_U_FORM")")"
+    [[ $family != U ]] || lk_say "done: reboot once with the drive plugged in, nothing typed, before the next backup (preflight wants a boot the drive unlocked)"
+}
+
 # luks_adopt: the step itself.  False, having changed nothing, if it can't.
 luks_adopt() {
     local disk key fstype gen family='' reason='' cmdline vols dev uuid name line k o how kf
-    local vol_list=() own_list=() edits_tab=() edits_ini=() edits_bls=() unhandled=() early hooks='' files='' cd cdname fix re f
+    local vol_list=() own_list=() edits_tab=() edits_ini=() edits_bls=() unhandled=() early hooks='' files='' cd cdname fix re f own
     local xl_vols=() xl_files=() xl_dir='' xl_kind xl_rest xl_o i e n why
-    if [[ ${BS1_LUKS:-yes} == no ]]; then lk_say "skipped (BS1_LUKS=no)"; return 0; fi
+    if [[ ${BS1_LUKS:-yes} == no ]]; then
+        lk_say "skipped (BS1_LUKS=no)"
+        if declare -F is_kdelinux >/dev/null && is_kdelinux; then
+            if ! lk_u_esp_ok; then
+                lk_say "the ESP isn't mounted at $LK_U_ESP: if the bootstrap's one-off addon $LK_U_FIRST_REL is on it, the drive still opens the root"
+            elif [[ -e $LK_U_ESP/$LK_U_FIRST_REL ]]; then
+                lk_say "left $LK_U_ESP/$LK_U_FIRST_REL, the bootstrap's one-off addon: the drive still opens the root, no record says so, and a backup has it; bs1-adopt --luks-off removes it"
+            fi
+        fi
+        return 0
+    fi
     disk=$(internal_disk) || { lk_err "no single disk has serial $INTERNAL_SERIAL"; return 1; }
     LK_DISK=$disk
     if [[ $OSTYPE == freebsd* ]]; then
@@ -1802,6 +2648,11 @@ luks_adopt() {
         lk_guix "$vols" "$fstype"
         return
     fi
+    # KDE Linux first: it is a sysupdate image too.
+    if declare -F is_kdelinux >/dev/null && is_kdelinux; then
+        lk_kdelinux "$vols" "$fstype"
+        return
+    fi
     if declare -F is_sysupdate >/dev/null && is_sysupdate; then
         lk_sysupdate "$vols" "$fstype"
         return
@@ -1809,7 +2660,9 @@ luks_adopt() {
 
     gen=$(lk_generator)
     cmdline=$(cat "$LK_CMDLINE")
-    if [[ -e /run/ostree-booted ]]; then family=A reason="ostree (bko-holt load refuses LUKS there)"
+    # deepin: attended only when told so (above, "deepin").
+    if lk_deepin && ! lk_deepin_unlock; then family=A reason="deepin asks for the passphrase by its own keyscript (usec-askpass), which reads no key file, and BS1_DEEPIN_UNLOCK=no keeps it (bs1-adopt without that puts BackShot1's in its place)"
+    elif [[ -e $LK_OSTREE_BOOTED ]] && ! lk_deepin; then family=A reason="ostree (bko-holt load refuses LUKS there)"
     # Vanilla OS: /sbin/init is ABRoot's wrapper, whose hook
     # /usr/share/init.d/090-abroot-unlock-var.sh asks for /var's passphrase
     # through Plymouth (abroot unlock-var) before systemd starts; its
@@ -1835,7 +2688,10 @@ luks_adopt() {
             if lk_sdbootutil && findmnt --fstab -no OPTIONS / 2>/dev/null | tr ',' '\n' | grep -qx ro; then
                 family=A reason="sdbootutil on a transactional system (/ read-only in fstab): bs1-adopt doesn't remake its snapshots' initrds"
             elif lk_dracut_systemd; then family=S
-            else family=A reason="dracut without its systemd module (rd.luks.key needs the command line)"
+            elif [[ $init == systemd ]]; then family=A reason="dracut without its systemd module (rd.luks.key needs the command line)"
+            elif ! lk_r_grub; then family=A reason="dracut without its systemd module, and $LK_R_WHY"
+            elif own=$(lk_r_own_key); then family=A reason="dracut without its systemd module, and $own of its own on the command line, which bs1-adopt doesn't replace"
+            else family=R
             fi
             ;;
         initramfs-tools) family=D ;;
@@ -1943,9 +2799,10 @@ luks_adopt() {
         [[ $family == D && -n $(lk_keyscript "$o") ]] && lk_ks_ours "$o" && kf=no
         # Own: a key file in crypttab (not ours), a token, or (busybox
         # encrypt, Alpine's mkinitfs) a key file built into the initramfs.
-        if [[ -n $line && $kf == yes && $k != none && $k != - && $k != "$LK_KEYSPEC" ]] ||
+        if { [[ -n $line && $kf == yes && $k != none && $k != - ]] && ! lk_key_ours "$k"; } ||
            [[ -n $line && ($o == *tpm2-device=* || $o == *fido2-device=* || $o == *pkcs11-uri=*) ]] ||
-           { [[ $early == yes ]] && { [[ $cmdline =~ $re_cryptkey ]] || [[ " $files " == *" /crypto_keyfile.bin "* ]]; }; }; then
+           { [[ $early == yes ]] && { [[ $cmdline =~ $re_cryptkey ]] || [[ " $files " == *" /crypto_keyfile.bin "* ]]; }; } ||
+           { [[ $family:$early == R:no ]] && lk_dmcrypt_own "$name"; }; then
             own_list+=("$name:$uuid")
             continue
         fi
@@ -1967,6 +2824,7 @@ luks_adopt() {
             ;;
         S:*) how=S ;;
         B:yes) how=B ;;
+        R:yes) how=R ;;
         P:yes)
             why=$(lk_p_volume "$uuid" "$name")
             case $why in
@@ -1988,6 +2846,8 @@ luks_adopt() {
                 elif ! lk_on_root "$UNLOCK_KEY"; then unhandled+=("$name is opened by cryptdisks after the initramfs, but $UNLOCK_KEY isn't on the root file system")
                 else how=D
                 fi
+            elif [[ $family == R && -f $LK_DMCRYPT ]] && grep -Eq "^[[:space:]]*(target|swap)=[\"']?$name[\"']?[[:space:]]*\$" "$LK_DMCRYPT"; then
+                unhandled+=("$name is opened after the initramfs by OpenRC's dmcrypt, without a key file of its own on / ($LK_DMCRYPT)")
             else unhandled+=("$name is opened after the initramfs, without systemd")
             fi
             ;;
@@ -2003,12 +2863,26 @@ luks_adopt() {
             done < <(tr -s '[:space:]' '\n' <<<"$gbcmd" | lk_gb_opts "$uuid")
             gb_uuids+=("$uuid")
         fi
-        vol_list+=("$name:$uuid:$how")
+        # S: a late volume systemd-gpt-auto-generator opens too, under its
+        # own name, gets that name in crypttab (lk_ga_volume).
+        local ga='' ga_old=''
+        if [[ $family:$how:$early == S:S:no ]]; then
+            ga=$(lk_ga_volume "$name" "$dev" "$uuid")
+            case $ga in
+            bad*) unhandled+=("${ga#bad }"); continue ;;
+            ok*)
+                read -r _ ga ga_old <<<"$ga"
+                # A rename only where crypttab had the volume by another name.
+                [[ $ga_old == - || $ga_old == "$ga" ]] || LK_GA_REN+=" $ga:$uuid:$ga_old:$dev"
+                ;;
+            esac
+        fi
+        vol_list+=("${ga:-$name}:$uuid:$how")
         fix=0
         [[ $scmd == *"$uuid"* ]] && fix=1
         case $how:$early in
         S:yes) edits_ini+=("$name|S|$uuid|1|$fix"); LK_EARLY_S+=" $name"; xl_vols+=("$name:$uuid") ;;
-        S:no) edits_tab+=("$name|S|$uuid|1|$fix") ;;
+        S:no) edits_tab+=("$name|S|$uuid|1|$fix${ga:+||$ga|$ga_old}"); LK_LATE_S+=" ${ga:-$name}" ;;
         D:yes) edits_tab+=("$name|D|$uuid|0|0"); LK_EARLY_D+=" $name" ;;
         D:no) edits_tab+=("$name|D|$uuid|0|0") ;;
         B:*) edits_bls+=("$uuid|$o") ;;
@@ -2046,6 +2920,16 @@ luks_adopt() {
         done
         [[ ${#xl_files[@]} -gt 0 || ${#unhandled[@]} -gt 0 ]] || unhandled+=("rd.luks arguments on the command line, but in none of ${ukifiles[*]}")
     fi
+    # S on dracut under SELinux: the late volumes' key drive directories,
+    # made in the initramfs (lk_kd_setup).
+    # Plain names only: systemd's keydev-NAME-umount.service must be a valid
+    # unit name (no "+", no "@").
+    if [[ $family:$gen == S:dracut && -n $LK_LATE_S ]] && lk_selinux; then
+        for n in $LK_LATE_S; do
+            if [[ $n =~ ^[A-Za-z0-9._:-]+$ ]]; then LK_KD_NAMES+=" $n"
+            else unhandled+=("$LK_TAB names a late volume $n, whose key drive directory ($LK_KD_DIR/keydev-NAME) bs1-adopt makes only for plain names"); fi
+        done
+    fi
     if [[ ${#unhandled[@]} -gt 0 ]]; then
         family=A reason=$(printf '%s\n' "${unhandled[@]}" | awk '!seen[$0]++' | paste -s -d ';' - | sed 's/;/; /g')
     elif [[ ${#vol_list[@]} -eq 0 ]]; then
@@ -2060,7 +2944,16 @@ luks_adopt() {
         return 0
     fi
     lk_say "family $family (initramfs: $gen): ${vol_list[*]}${own_list:+; own: ${own_list[*]}}"
+    for e in $LK_GA_REN; do
+        IFS=: read -r ga uuid ga_old dev <<<"$e"
+        lk_say "$LK_TAB's line for $dev is named $ga, systemd-gpt-auto-generator's name for it (it was $ga_old)"
+    done
+    for n in $LK_KD_NAMES; do
+        lk_say "SELinux: the initramfs makes $LK_KD_DIR/keydev-$n, which systemd-cryptsetup-generator may not make in the booted system"
+    done
 
+    LK_PENDING_FOR=$family
+    ! lk_pending || lk_say "an earlier run stopped before the initramfs was remade: remaking it"
     # The record first: D's and E's hooks copy it into the initramfs.
     lk_put "$LUKS_REC" 644 "$(lk_record "$family" "$gen" "$fstype" "${vol_list[*]}" "${own_list[*]}" "")" || return 1
     if [[ ${#edits_tab[@]} -gt 0 || ($LK_INI == "$LK_TAB" && ${#edits_ini[@]} -gt 0) ]]; then
@@ -2119,7 +3012,7 @@ luks_adopt() {
     if [[ $family == P && ${#LK_P_VOLS[@]} -gt 0 ]]; then
         for v in "${LK_P_VOLS[@]}"; do p_uuids+=("${v#*:}"); done
         p_text=$(lk_p_refind_text "$LK_REFIND_CONF" "${p_uuids[@]}")
-        if [[ $LK_CHANGED -eq 0 && $p_text == "$(cat "$LK_REFIND_CONF")" ]]; then
+        if [[ $LK_CHANGED -eq 0 ]] && ! lk_pending && [[ $p_text == "$(cat "$LK_REFIND_CONF")" ]]; then
             lk_say "unchanged; the initramfs isn't remade"
             return 0
         fi
@@ -2131,7 +3024,23 @@ luks_adopt() {
         return 1
     fi
 
-    if [[ $LK_CHANGED -eq 0 ]]; then
+    # R: /etc/default/grub's block, then the images, then GRUB's menu.
+    if [[ $family == R ]]; then
+        lk_put "$LK_GRUB_DEFAULT" 644 "$(lk_r_base)
+$(lk_r_block)" || return 1
+        if [[ $LK_CHANGED -eq 0 ]] && ! lk_pending && lk_r_cfg_check >/dev/null 2>&1; then
+            lk_say "unchanged; the initramfs isn't remade"
+            return 0
+        fi
+        if lk_remake_checked "$family" "$gen" && lk_r_mkconfig && lk_r_cfg_check; then
+            return 0
+        fi
+        lk_err "putting everything back"
+        luks_off
+        return 1
+    fi
+
+    if [[ $LK_CHANGED -eq 0 ]] && ! lk_pending; then
         # B: unless an earlier sync didn't take (the boot entries lack it).
         if [[ $family != B || ${#edits_bls[@]} -eq 0 ]] || lk_bls_check "${edits_bls[@]}" >/dev/null 2>&1; then
             lk_say "unchanged; the initramfs isn't remade"
@@ -2166,6 +3075,7 @@ lk_remake_checked() {
     fi
     rm -f "$stamp"
     [[ $rc -eq 0 ]] || return 1
+    lk_remade
     lk_say "done: reboot once with the drive plugged in, nothing typed, before the next backup (preflight wants a boot the drive unlocked)"
 }
 
@@ -2184,6 +3094,9 @@ volumes=$(lk_q "$4")
 own=$(lk_q "$5")
 reason=$(lk_q "$6")
 EOF
+    # Family S's crypttab lines renamed for gpt-auto (lk_ga_volume), each
+    # NEW:UUID:OLD; only where there are any, so other records stay as they were.
+    [[ $1 != S || -z ${LK_GA_REN:-} ]] || echo "renamed=$(lk_q "$(for v in $LK_GA_REN; do echo "${v%:*}"; done | paste -s -d ' ' -)")"
 }
 
 # lk_files FAMILY GENERATOR FSTYPE: the script, hooks and drop-ins.
@@ -2195,7 +3108,7 @@ lk_files() {
     # there, so its add_drivers stays as it was and a rerun doesn't remake it.
     mods=$(lk_modules "${3:-}") drivers=$(lk_modules)
     case $1 in
-    D | E) lk_put "$UNLOCK_KEY" 755 "$(cat "$here/bs1-unlock-key")" || return 1 ;;
+    D | E | R) lk_put "$UNLOCK_KEY" 755 "$(cat "$here/bs1-unlock-key")" || return 1 ;;
     esac
     case $1:$2 in
     S:dracut)
@@ -2204,13 +3117,28 @@ lk_files() {
 add_drivers+=\" ${drivers% } \"
 filesystems+=\" ${3:-ext4} \"${LK_DRACUT_EXTRA:+
 $LK_DRACUT_EXTRA}${LK_KEYSTORE:+
-add_dracutmodules+=\" ${LK_KS_MOD#[0-9][0-9]} \"}" || return 1
+add_dracutmodules+=\" ${LK_KS_MOD#[0-9][0-9]} \"}${LK_KD_NAMES:+
+add_dracutmodules+=\" ${LK_KD_MOD#[0-9][0-9]} \"}" || return 1
+        if [[ -n $LK_KD_NAMES ]]; then
+            # shellcheck disable=SC2086 # the names, one word each
+            lk_put "$LK_DRACUT_MODS/$LK_KD_MOD/module-setup.sh" 755 "$(lk_kd_setup $LK_KD_NAMES)" || return 1
+        fi
         if [[ -n $LK_KEYSTORE ]]; then
             lk_put "$UNLOCK_KEY" 755 "$(cat "$here/bs1-unlock-key")" || return 1
             lk_put "$LK_DRACUT_MODS/$LK_KS_MOD/module-setup.sh" 755 "$(lk_ks_setup)" || return 1
             lk_put "$LK_DRACUT_MODS/$LK_KS_MOD/backshot1-keystore.sh" 755 "$(lk_ks_hook --keystore "before the zfs module's 90-zfs-load-key.sh opens it, the drive's key as systemd-cryptsetup's key file for it")" || return 1
             lk_put "$LK_DRACUT_MODS/$LK_KS_MOD/backshot1-keystore-done.sh" 755 "$(lk_ks_hook --keystore-done "after 90-zfs-load-key.sh, whether that key opened it; the key taken away")" || return 1
         fi
+        ;;
+    R:dracut)
+        lk_put "$LK_DRACUT_CONF" 644 "# BackShot1 (bs1-adopt): what reading the LUKS key from the backup drive takes,
+# and BackShot1's module, which marks how each volume opened.
+# TESTBED ONLY; bs1-adopt --luks-off removes it.
+add_drivers+=\" ${drivers% } \"
+filesystems+=\" ${3:-ext4} \"
+add_dracutmodules+=\" ${LK_KS_MOD#[0-9][0-9]} \"" || return 1
+        lk_put "$LK_DRACUT_MODS/$LK_KS_MOD/module-setup.sh" 755 "$(lk_r_setup)" || return 1
+        lk_put "$LK_DRACUT_MODS/$LK_KS_MOD/backshot1-unlock-done.sh" 755 "$(lk_ks_hook --dracut-done "after dracut's crypt module opened the volumes, whether the drive's key opened each")" || return 1
         ;;
     S:mkinitcpio)
         local m q=
@@ -2317,6 +3245,7 @@ lk_check() {
         # A volume cryptdisks opens late reads the keyscript from /.
         D:*) [[ -z ${LK_EARLY_D:-} ]] || want=("${UNLOCK_KEY#/}" "${LUKS_REC#/}") ;;
         E:*) want=(hooks/bs1key "${UNLOCK_KEY#/}" "${LUKS_REC#/}") ;;
+        R:*) want=("${UNLOCK_KEY#/}" "${LUKS_REC#/}") ;;
         esac
         [[ $family == S && -n ${LK_KEYSTORE:-} ]] && want=("${UNLOCK_KEY#/}" "${LUKS_REC#/}")
         for v in "${want[@]}"; do
@@ -2331,6 +3260,14 @@ lk_check() {
             grep -Eq '(^|/)systemd-cryptsetup$' <<<"$list" || { lk_err "$img has no systemd-cryptsetup"; bad=1; }
             lk_dracut_modules "$img" 2>/dev/null | grep -x systemd >/dev/null || { lk_err "$img has no systemd in it"; bad=1; }
         fi
+        # R: BackShot1's pre-mount hook, and dracut's crypt module without
+        # systemd's (whose systemd-cryptsetup reads crypttab instead).
+        if [[ $family == R ]]; then
+            grep -Eq '(^|/)hooks/pre-mount/95-backshot1-unlock-done\.sh$' <<<"$list" || { lk_err "$img has no pre-mount hook 95-backshot1-unlock-done.sh"; bad=1; }
+            v=$(lk_dracut_modules "$img" 2>/dev/null)
+            grep -x crypt <<<"$v" >/dev/null || { lk_err "$img has no crypt module"; bad=1; }
+            ! grep -x systemd <<<"$v" >/dev/null || { lk_err "$img has systemd in it: family S's, not R's"; bad=1; }
+        fi
         if [[ $family == S && -n ${LK_EARLY_S:-} ]]; then
             [[ $gen != dracut ]] || lk_dracut_modules "$img" 2>/dev/null | grep -x systemd >/dev/null ||
                 { lk_err "$img has no systemd in it"; bad=1; }
@@ -2343,6 +3280,7 @@ lk_check() {
             done
         fi
         [[ $family:$gen != S:dracut || -z ${LK_GB_UUIDS:-} ]] || lk_gb_image "$img" "$list"
+        [[ $family:$gen != S:dracut || -z ${LK_KD_NAMES:-} ]] || lk_kd_check "$img" "$list" || bad=1
         grep -Eq '(^|/)usb-storage\.ko' <<<"$list" || grep -qs '/usb-storage\.ko' /lib/modules/*/modules.builtin ||
             lk_say "  $img: no usb-storage module in it (warning)"
         [[ $bad -eq 0 ]] && lk_say "  $img: ok"
@@ -2526,7 +3464,7 @@ lk_nixos() {
         if [[ -z $found ]]; then unhandled+=("$name isn't in boot.initrd.luks.devices (stage 1 doesn't open it)"); continue; fi
         if [[ $found != "$name" ]]; then unhandled+=("$name is $found in boot.initrd.luks.devices"); continue; fi
         # Own: a key file not ours, or a token.
-        if [[ $hw == hw || ($k != - && $k != "$LK_KEYSPEC" && $k != "$LK_NIX_COPY") ]]; then
+        if [[ $hw == hw ]] || { [[ $k != - && $k != "$LK_NIX_COPY" ]] && ! lk_key_ours "$k"; }; then
             own_list+=("$name:$uuid")
             continue
         fi
@@ -3416,14 +4354,42 @@ hooks=$(lk_q "$hdir")" || return 1
     lk_say "done: reboot once with the drive plugged in, nothing typed, before the next backup (preflight wants a boot the drive unlocked)"
 }
 
-# luks_off: everything luks_adopt wrote, put back, and the initramfs remade.
+# luks_off: everything luks_adopt wrote, put back, and the initramfs remade:
+# also when an earlier run put it back and got no further.
 luks_off() {
-    local o f gen changed=0 zhooks='' zesp failed=0
+    local o f gen changed=0 zhooks='' zesp failed=0 fam uaddon
     gen=$(lk_generator)
+    fam=$(lk_rec_field family) || fam=
+    if lk_pending; then changed=1 fam=$(cat "$LUKS_DIR/remake-pending"); fi
     # Family Z: the ESP's hook root, and no initramfs to remake (ZFSBootMenu's
     # image comes back from orig/ like any other file).  Only on that ESP,
     # mounted where adopt found it: else nothing changes.
     if [[ $(lk_rec_field generator) == zfsbootmenu ]]; then gen=zfsbootmenu zhooks=$(lk_rec_field hooks); fi
+    # FreeBSD (family F's local.lua and record, lk_bsd_adopt): no initramfs,
+    # nothing to remake; the files come back or go as family Z's do.
+    if [[ $OSTYPE == freebsd* ]]; then gen=zfsbootmenu; fi
+    # Family U (KDE Linux): the addon goes with LUKS_MADE; no initramfs to
+    # remake (it is in the UKI).  Only on the ESP, mounted at LK_U_ESP: an
+    # unmounted one hides the addon, which would then stay there (still
+    # unlocking) with no record or made-list left to say so.  Also with no
+    # record, if LUKS_MADE or LUKS_ORIG names the addon (an adopt cut short
+    # before its record): family U's still, so no initramfs to remake.
+    # Any KDE Linux at all: the bootstrap's one-off addon, recorded nowhere,
+    # is hidden the same way.
+    if [[ $(lk_rec_field family) == U ]]; then gen=addon; fi
+    uaddon=$LK_U_ESP/$LK_U_ADDON_REL
+    if [[ $gen == addon ]] || grep -qxF "$uaddon" "$LUKS_MADE" 2>/dev/null || [[ -e $(lk_orig_name "$uaddon") ]]; then
+        gen=addon
+    fi
+    if [[ $gen == addon ]] || { declare -F is_kdelinux >/dev/null && is_kdelinux; }; then
+        if ! lk_u_esp_ok; then
+            lk_err "the ESP isn't mounted at $LK_U_ESP, so an addon on it ($LK_U_ADDON_REL, $LK_U_FIRST_REL) can't be seen: mount it there and run bs1-adopt --luks-off again; nothing changed"
+            return 1
+        fi
+    fi
+    # The bootstrap's one-off addon too, recorded nowhere (so also before any
+    # adopt, or after family A): off means the next boot asks.
+    lk_u_first_off || return 1
     if [[ -n $zhooks ]]; then
         zesp=$(lk_rec_field esp)
         if ! lk_zbm_esp_ok "$zhooks" "$zesp"; then
@@ -3440,6 +4406,8 @@ luks_off() {
                 rm -f "$o" && lk_say "left out $f (gone since adopt: its kernel was removed)"
                 continue
             fi
+            # Pending until the remake below, but Z's and U's (which have none).
+            [[ $gen == zfsbootmenu || $gen == addon ]] || lk_mark_pending "${fam:-none}" || return 1
             if cat "$o" >"$f" && rm -f "$o"; then
                 lk_say "put back $f" && changed=1
             else
@@ -3457,9 +4425,11 @@ luks_off() {
     if [[ -f $LUKS_MADE ]]; then
         while read -r f; do
             [[ -n $f && -e $f ]] || continue
+            # The record alone (family A or own) changes no initramfs, nor
+            # do Z's hooks and U's addon.
+            [[ $f == "$LUKS_REC" || $gen == zfsbootmenu || $gen == addon ]] || lk_mark_pending "${fam:-none}" || return 1
             rm -f "$f" || continue
             lk_say "removed $f"
-            # The record alone (family A or own) changes no initramfs.
             [[ $f == "$LUKS_REC" ]] || changed=1
         done <"$LUKS_MADE"
     fi
@@ -3470,16 +4440,26 @@ luks_off() {
         rmdir -- "${LK_DRACUT_MODS:?}/${LK_KS_MOD:?}" 2>/dev/null ||
             lk_say "$LK_DRACUT_MODS/$LK_KS_MOD has files bs1-adopt didn't write; left there"
     fi
+    if [[ -d ${LK_DRACUT_MODS:?}/${LK_KD_MOD:?} ]]; then
+        rmdir -- "${LK_DRACUT_MODS:?}/${LK_KD_MOD:?}" 2>/dev/null ||
+            lk_say "$LK_DRACUT_MODS/$LK_KD_MOD has files bs1-adopt didn't write; left there"
+    fi
     # The hooks' directories, once empty: only BackShot1's own, by its name.
     if [[ $zhooks == /?*/"$LK_ZBM_DIR/$LK_ZBM_HOOKS" && -d $zhooks ]]; then
         rmdir -- "${zhooks:?}/${LK_ZBM_KEYHOOK%/*}" "${zhooks:?}/${LK_ZBM_MARKHOOK%/*}" "${zhooks:?}" 2>/dev/null || true
         [[ ! -d $zhooks ]] || lk_say "$zhooks has files bs1-adopt didn't write; left there"
     fi
-    if [[ $gen == zfsbootmenu ]]; then
+    if [[ $gen == zfsbootmenu || $gen == addon ]]; then
         if [[ $changed -eq 1 ]]; then sync; else lk_say "nothing to put back"; fi
     elif [[ $changed -eq 1 ]]; then
         if [[ $gen == prebuilt ]]; then lk_say "writing the boot entries again (moss boot sync)"; else lk_say "remaking the initramfs ($gen)"; fi
-        lk_remake "$gen" || { lk_err "remaking the initramfs failed: run it by hand before rebooting"; return 1; }
+        lk_remake "$gen" || { lk_err "remaking the initramfs failed: run it by hand before rebooting (or bs1-adopt --luks-off again)"; return 1; }
+        # R: GRUB's menu without rd.luks.key.
+        if [[ $fam == R ]]; then
+            lk_r_grub && lk_r_mkconfig || { lk_err "writing GRUB's menu failed: run ${LK_R_MKCONFIG:-grub-mkconfig} by hand before rebooting"; return 1; }
+        fi
+        lk_remade
+        rmdir "$LUKS_DIR" 2>/dev/null || true
     else
         lk_say "nothing to put back"
     fi

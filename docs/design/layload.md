@@ -116,6 +116,23 @@ then `mdadm --assemble`, `cryptsetup open`, `vgchange --activate y`,
 is open already.  It takes the disks as this session's (their partition
 records), so the stages after it run as they would have.
 
+With a kept LUKS2 header (below, "Encryption") `assemble` also clears the
+container first, and the header that then goes back opens what was there
+before, so run over a finished restore it would lose it.  So there, in text
+mode too, a run or a plan in which `assemble` would run is refused before
+anything is written (`load/keptwipe.rs`), unless the disk is blank; or is
+named with `--erase` and the partition stage runs in the same run; or this
+session's partition stage wiped it (its record) and nothing has gone on to
+`mount` since (`RUN_DIR/emptied`, written at that stage's end, removed once
+`mount`, `restore` or `boot` is reached, or `close` with the tree mounted)
+and no such container is still open.  So an `assemble` that failed runs
+again; a restore that began, finished or failed, or one from before a
+reboot, is opened with `--only open` or started again with `--only
+partition` and `--erase`.  `assemble`'s first command looks at all of these
+containers once more before any is cleared: each closed, and with no LUKS
+header unless `RUN_DIR/emptied` is there (the partition stage zeroes each
+partition's first 4 MiB).
+
 So a lost state file (a reboot in the middle) costs nothing, and the state
 file mainly helps `status` explain what happened.
 
@@ -402,14 +419,39 @@ efivarfs bound in):
      GRUB, by eos-dracut, and Garuda, by garuda-dracut-support, name each
      image after its kernel's package: their own `dracut-rebuild`);
    - mkinitcpio (Arch and its family): `mkinitcpio -P`; mkinitfs (Alpine):
-     `mkinitfs K` for each kernel;
-   - Gentoo (docs/design/gentoo.md): installkernel's `install.conf` names
-     the generator.  dracut makes each kernel's image under installkernel's
-     name, `dracut --force /boot/initramfs-K.img K`, for each kernel that
-     had one; `none` makes nothing.  genkernel, ugrd, a unified kernel
-     image, an installkernel layout other than `grub` or `compat`, and an
-     image at `/lib/modules/K/initrd` are refused by name.
-     installkernel's `.old` copies come back as they were, with a note;
+     `mkinitfs K` for each kernel, after adding `nvme` or `mmc` to
+     mkinitfs.conf's features when a disk restored onto needs it and they
+     lack it (`load/mkinitfs.rs`);
+   - Gentoo (docs/design/gentoo.md, docs/design/gentoo-finish.md):
+     installkernel's `install.conf` names the generator and the layout.
+     With the `grub` or `compat` layout, dracut makes each kernel's image
+     under installkernel's name, `dracut --force /boot/initramfs-K.img K`,
+     for each kernel that had one, and puts the restored image's mode and
+     owner back after it (`DRACUT_ONE_IMAGE_KEEP_MODE`: dracut's umask
+     would leave installkernel's 0644 image 0600; GF1); `none` makes
+     nothing, and its note names kernels that still have an image in
+     /boot.  ugrd (GF7) remakes each `/boot/initramfs-K.img` in the chroot
+     as installkernel's hook does, `ugrd --no-rotate --kver K` into a new
+     file that gets the old image's mode and owner and then replaces it
+     (a failed run leaves the restored one), with the restored
+     `config.toml` as it is, host-only and validated against the restored
+     mounts; refused without ugrd installed, with a detached header or a
+     key file missing at the dump.  The `bls` layout with systemd-boot
+     (GF5): dracut remakes the initrd each systemd-boot entry names on the
+     ESP, `ESP/TOKEN/KVER/initrd` (plain `DRACUT_ONE_IMAGE`: the ESP is
+     vfat), only for entries under this machine's entry token (else its
+     machine ID); another system's or a hand-written entry is kept with a
+     note, and none under the token while others exist (a reinstalled
+     ESP) is refused.  The `uki` layout (GF8): only the dist-kernel's
+     prebuilt `generic-uki` with no generator, kept as restored in
+     `ESP/EFI/Linux` (each checked against the dump's size), nothing
+     remade.  Refused by name: genkernel, an unknown generator (images in
+     /boot, no install.conf, no dracut), dracut- and ukify-made UKIs, other
+     layouts, an image at `/lib/modules/K/initrd`; at plan time also a ZFS
+     root and split-usr (a musl CHOST is a note).  All of GF1-GF8 is code
+     only so far: the guests that test it aren't built (gentoo.md,
+     "Status").  installkernel's `.old` copies come back as they were,
+     with a note;
    - booster (PikaOS, docs/design/pikaos.md; `booster.yaml`'s keys under
      `boot.initramfs.booster`): `booster build --force --kernel-version K
      /boot/booster.img-K` for each kernel that had one, host-only as the
@@ -468,7 +510,10 @@ efivarfs bound in):
      `grub2-mkconfig`) into the restored grub.cfg.  This also embeds the restored LV's
      `(lvmid/VG-UUID/LV-UUID)` when /boot/grub is on LVM (Gentoo's
      Thinkpad).  On Gentoo through shim it refuses: it would write an
-     unsigned GRUB over the signed one.
+     unsigned GRUB over the signed one.  So it does on Gentoo with
+     Secure Boot on and no shim (the owner's own keys, GF1), and on a
+     Gentoo with no ESP in the dump where fstab names one, instead of
+     falling back to `/boot/efi`.
      The ID keeps its case (BigLinux's `\EFI\BigLinux`).  On BigLinux with
      /boot on btrfs, `btrfs filesystem defragment --nocomp -r` of /boot
      and /usr/share/grub follows, as its installer's `btrfs-fix` does, so
@@ -513,7 +558,10 @@ efivarfs bound in):
    - GRUB's core in a BIOS boot partition (AnduinOS installs both): a
      `grub-install --target=i386-pc` on each disk whose BIOS boot partition
      held GRUB's core in the dump, before `update-grub`.
-   - systemd-boot: `bootctl install`.
+   - systemd-boot: `bootctl install`.  For Gentoo's `bls` and `uki`
+     layouts it runs in `BOOTCTL_KEEP_ETC`, which puts
+     `/etc/kernel/entry-token` back as the source had it (bootctl would
+     write one).
    - LILO (Slackware on BIOS, `boot.lilo`): `lilo -t -v`, then `lilo -v`,
      in the chroot, on a copy of lilo.conf (`/etc/lilo.conf.bko-holt`,
      removed after) in which each image whose root= is a /dev/ path gets
@@ -682,6 +730,32 @@ back where the disk has one, then the UEFI entries, the log in
 pending, and the plan says which slot the restored machine boots; on BLS
 it also says that sdbootutil's default (`LoaderEntryDefault`) is NVRAM's,
 not restored, and what a TPM2-sealed LUKS2 root needs after the restore.
+
+#### KDE Linux (systemd-sysupdate, UKIs, etc-mstack)
+
+Detailed in docs/design/kde-linux.md; `load/kdelinux.rs` is the code.
+
+- **Format:** `mkfs.btrfs -O squota` when the source had the `simple_quota`
+  feature. `btrfs_quota` then relies on that alone and never runs a full
+  `quota enable`. Subvolumes are made in path order, nested ones included,
+  and the snapshots' read-only flags are set after the restore.
+- **Mount:** the top level (`subvol=/`) at the target, then the ESP at
+  `@system/boot`.
+- **Gate:** the restored marker is `@system/etc/machine-id` (a file only the
+  restore writes), not `etc.mstack.v`, which the format stage creates.
+- **Boot stage:** no initramfs, no `bootctl install`, no chroot; the ESP, the
+  UKIs, `loader.conf`, the image files and the `/etc` layers come back as
+  they were. A check script requires each UKI's image file at the dumped
+  size, the booted version's UKI and image, each `etc_V.mstack` with its
+  `rw/data`, each `@system/.etc.<epoch>` as a subvolume, the `layer@0`
+  symlink and the two EFI loaders. Then NVRAM entries (unless `--no-nvram`),
+  the log in `@system/var/log/bko-holt`, and the generic tail.
+- **Not restored, said in the plan:** `LoaderConfigTimeout`,
+  `LoaderSystemToken` and `LoaderEntryDefault` (the restored machine boots
+  the newest version).
+- **Refused in v1:** a layout other than RootFSv3 with etc-mstack, a
+  `VARIANT_ID` other than `testing`, BIOS, `--new-uuids`, `--fit-largest`,
+  an active systemd-homed home, and an image file too big for the target.
 
 ### UEFI boot entries
 
@@ -1409,9 +1483,12 @@ The JSON records how each container was made but never a key.
 
 - LUKS: `cryptsetup luksFormat` with the recorded type (1 or 2), cipher, key
   size, sector size, data offset (`--offset`), header and keyslot area sizes,
-  label, subsystem and UUID, and the recorded KDF type (argon2id, argon2i or
-  pbkdf2).  The KDF's cost is benchmarked anew on this machine rather than
-  copied.  The keys follow how the original system unlocked itself (below).
+  label, subsystem and UUID, and the KDF (argon2id, argon2i or pbkdf2) and
+  cost of the source's passphrase keyslot: on deepin the one its own
+  `usec-full-crypt` token names, else the first that no token names.  With
+  none, a token's slots being made for machine keys, the KDF is cryptsetup's
+  default, benchmarked on this machine.  The keys follow how the original system
+  unlocked itself (below).
 - Tokens (systemd-tpm2, systemd-fido2, clevis) can't be restored: they're
   bound to hardware or to keys the backup doesn't hold.  `plan` lists them,
   and `status` reminds the administrator to enroll them again after the
@@ -1484,6 +1561,14 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   crypttab.initramfs and `rd.luks.key=`, not FILES's file by itself), a
   `cryptkey=` on a device, or another FILES entry no `cryptkey=rootfs:`
   names; nor for a dump made before the field existed (2026-12-12).
+- Volumes OpenRC's dmcrypt opens (`/etc/conf.d/dmcrypt`, the dump's
+  `storage.dmcrypt`) and ugrd's containers (`config.toml`'s
+  `[cryptsetup.NAME]`, `boot.initramfs.ugrd`) are crypttab's when
+  crypttab doesn't name them: a key file among them gets the temporary
+  key and its keyslot in `boot` (Gentoo, gentoo-finish.md GF6a and GF7).
+  load refuses a dmcrypt entry whose device the layout doesn't restore,
+  whose key file wasn't there or isn't in the backup, and a detached
+  header or loop file.
 - The restored keyslots of such a container (as on Manjaro's GRUB-read
   path) aren't the source's slot for slot: without `--key-file`, slot 0 is
   empty once the temporary key is removed, slot 1 is the new passphrase at

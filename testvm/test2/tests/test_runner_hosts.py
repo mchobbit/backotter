@@ -1156,7 +1156,8 @@ class HoltPick(unittest.TestCase):
     W/holt-bin/PLAT/bko-holt, which its SHA256SUMS must vouch for; never bin/'s by default."""
 
     def setUp(self):
-        self.t = tempfile.mkdtemp(prefix="t2-holt-pick-")
+        # realpath: on macOS /var is a link to /private/var, and the scripts see the latter.
+        self.t = os.path.realpath(tempfile.mkdtemp(prefix="t2-holt-pick-"))
         self.addCleanup(shutil.rmtree, self.t, True)
         self.w = os.path.join(self.t, "w")
         self.hb = os.path.join(self.w, "holt-bin")

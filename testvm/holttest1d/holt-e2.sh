@@ -5,10 +5,17 @@
 #
 #   holt-e2.sh PLATFORM VM_BIN CROSS_BIN OUT          (TMPDIR: a directory in the RAM disk)
 #   holt-e2.sh --reserved NAME PLATFORM VM_BIN CROSS_BIN OUT
-#             the same under cmp-run.sh --reserve HOLT_RESERVE M (default 3; M the guest's
-#             GiB and 2: its 4 GiB, illumos's 8, whose fork and exec reserve swap for a
-#             child's whole address space, so a 4 GiB guest's native test link fails with
-#             ENOMEM), TMPDIR /mnt/bko-ram/t2e-NAME-PLATFORM, made before and removed after
+#             the same under cmp-run.sh --reserve HOLT_RESERVE M (HOLT_RESERVE default 8:
+#             the RAM disk holds holt-cross.sh's target/, 4.2 GB for openbsd's tests, until
+#             the guest has its executables, then QEMU's -snapshot file, every guest write:
+#             7.8 GB at its peak (openbsd, 1873 lib tests, 2026-12-18; memory 11.8 GB).
+#             The scope's memory limit is D + M and counts those tmpfs pages: at the old
+#             3 + 6, ref-20261218-bsd5's four E2 jobs all hit memory.high, and openbsd's
+#             guest, throttled and swapped out to zram, stopped answering ssh mid-build.
+#             M the guest's GiB and 2: its 4 GiB, illumos's 8, whose fork and exec reserve
+#             swap for a child's whole address space, so a 4 GiB guest's native test link
+#             fails with ENOMEM), TMPDIR /mnt/bko-ram/t2e-NAME-PLATFORM, made before and
+#             removed after
 #
 #   step 0  holt_e2.py elf: the two ELF files' shapes (and the sysroot's symbol versions)  OUT/step0.txt
 #   step 1  both binaries' `--version --json` in the guest, holt_e2.py api  OUT/step1.txt
@@ -19,13 +26,15 @@
 #           test binary run as root with --test-threads=2; holt_e2.py tests compares
 #           them (OUT/cross/ and OUT/native/: tests.tsv NAME RC SECS, NAME.log)  OUT/step2.txt
 # The guest: a throwaway (-snapshot) copy of the image the VM build builds in,
-# WORK/vms-bko-build/VM-rust.qcow2 (the test guest freebsd14, netbsd11, omnios58 or openbsd8
-# with Rust and a C compiler), else of the test guest (dragonfly6, which has no build image), given Rust as build-holt.sh gives it
-# (network).  OUT/e2.txt: the three verdict lines.  Exit 0 when all three PASS, 1 when one
-# fails, 2 refused.  HOLT_SRC (the holt tree, beside a docs/design/holt-json.md),
-# HOLT_CROSS_CACHE and HOLT_RUST_TOOLCHAIN go to holt-cross.sh.  The guest takes a port
-# of 2600-2689 under ht1-queue.sh's /tmp/bko-ht1-ports locks.  Step 3 (HoltTest2 side by
-# side) runs from the Mac: holt_e2.py fetch and dumps (the module's docstring).
+# WORK/vms-bko-build/VM-rust.qcow2 (the test guest freebsd14, netbsd11 or openbsd8 with Rust
+# and a C compiler), else of the test guest (dragonfly6 and omnios60, which have no build
+# image), given Rust as build-holt.sh gives it (network).  Step 0 reads the sysroot of
+# holt-cross.sh's guest (XVM: illumos's is still omnios58).  OUT/e2.txt: the three verdict
+# lines.  Exit 0 when all three PASS, 1 when one fails, 2 refused.  HOLT_SRC (the holt
+# tree, beside a docs/design/holt-json.md), HOLT_CROSS_CACHE and HOLT_RUST_TOOLCHAIN go to
+# holt-cross.sh.  The guest takes a port of 2600-2689 under ht1-queue.sh's
+# /tmp/bko-ht1-ports locks.  Step 3 (HoltTest2 side by side) runs from the Mac: holt_e2.py
+# fetch and dumps (the module's docstring).
 set -uo pipefail
 
 WORK=${BKO_WORK:-/home/m/backotter-work}
@@ -45,7 +54,7 @@ if [[ ${1:-} == --reserved ]]; then
     finish() { rm -rf --one-file-system "$tmp"; exit "$1"; }
     trap 'finish 143' TERM; trap 'finish 130' INT; trap 'finish 129' HUP
     rm -rf --one-file-system "$tmp"; mkdir -p "$tmp" || finish 2
-    WEAR_TAG=e2:$name:$1 "${HOLT_CMP_RUN:-$WORK/cmp-run.sh}" --reserve "${HOLT_RESERVE:-3}" "$mem" \
+    WEAR_TAG=e2:$name:$1 "${HOLT_CMP_RUN:-$WORK/cmp-run.sh}" --reserve "${HOLT_RESERVE:-8}" "$mem" \
         env TMPDIR="$tmp" "$HERE/holt-e2.sh" "$@" || rc=$?
     finish "$rc"
 fi
@@ -53,11 +62,11 @@ fi
 [[ $# -eq 4 ]] || die "usage: holt-e2.sh [--reserved NAME] PLATFORM VM_BIN CROSS_BIN OUT"
 PLATFORM=$1 VMB=$(realpath -- "$2") XB=$(realpath -- "$3") OUT=$4
 GUEST_PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/sbin:/usr/local/bin:/usr/pkg/sbin:/usr/pkg/bin:/opt/ooce/bin:/usr/gnu/bin
-MEM=4096
+MEM=4096 XVM=
 case $PLATFORM in   # (build-holt.sh's guests and Rust installs)
     freebsd) VM=freebsd14 RUST='env ASSUME_ALWAYS_YES=yes pkg install -y rust' ;;
     netbsd) VM=netbsd11 RUST='pkg_info -e rust >/dev/null || pkgin -y install rust' ;;
-    illumos) VM=omnios58 RUST='pkg install -q ooce/developer/rust developer/gcc14; s=$?; [ $s -eq 0 ] || [ $s -eq 4 ]' MEM=8192 ;;
+    illumos) VM=omnios60 XVM=omnios58 RUST='pkg install -q ooce/developer/rust developer/gcc14; s=$?; [ $s -eq 0 ] || [ $s -eq 4 ]' MEM=8192 ;;
     openbsd) VM=openbsd8 RUST='pkg_add -I rust' ;;
     dragonfly) VM=dragonfly6 RUST='export ASSUME_ALWAYS_YES=yes; pkg upgrade -y && pkg install -y rust && cargo --version' ;;
     *) die "PLATFORM: freebsd, netbsd, illumos, openbsd or dragonfly" ;;
@@ -77,7 +86,7 @@ fail_rest() {  # WHY: steps 1 and 2 fail with it
 
 # --- step 0 ----------------------------------------------------------------------------
 # (the cross build's sysroot, holt-cross.sh's cache: the symbol versions its libraries define)
-sr=${HOLT_CROSS_CACHE:-$WORK/holt-cross}/sysroot/$VM
+sr=${HOLT_CROSS_CACHE:-$WORK/holt-cross}/sysroot/${XVM:-$VM}
 [[ -f $sr/.digest ]] || sr=""
 python3 -I "$E2PY" elf "$PLATFORM" "$VMB" "$XB" ${sr:+"$sr"} >"$OUT/step0.txt" 2>&1
 verdict "$OUT/step0.txt"
@@ -109,11 +118,22 @@ else
 fi
 env="PATH=$GUEST_PATH; export PATH"
 if ! vm_ssh "$env; command -v cargo" >/dev/null 2>&1; then
-    vm_ssh "$env; $RUST" >"$OUT/rust-install.log" 2>&1 || fail_rest "no Rust in the guest ($OUT/rust-install.log)"
+    # One more try, as build-holt.sh does: a package fetch fails now and then.
+    if ! vm_ssh "$env; $RUST" >"$OUT/rust-install.log" 2>&1; then
+        mv -f "$OUT/rust-install.log" "$OUT/rust-install-try1.log"
+        sleep 30
+        vm_ssh "$env; $RUST" >"$OUT/rust-install.log" 2>&1 || fail_rest "no Rust in the guest ($OUT/rust-install.log)"
+    fi
 fi
 vm_ssh "$env; rustc --version" >"$OUT/native-rustc.txt" 2>&1
 G=/tmp/bko-e2
-vm_ssh "rm -rf $G && mkdir -p $G"
+# The native build's target/ (NT): on illumos not in /tmp, a tmpfs backed by swap, where its
+# pages (debug test executables and their deps, GBs) took the anon reservation that fork and
+# exec need: ref-20261218-oi6's omnios60 guest (8 GiB, 2 GiB swap) failed rustc's exec of
+# gcc for the lib test link with ENOMEM ("Not enough space").  /var/tmp is the root pool's.
+NT=$G/native-target
+[[ $PLATFORM != illumos ]] || NT=/var/tmp/bko-e2-native
+vm_ssh "rm -rf $G $NT && mkdir -p $G"
 vm_put "$VMB" "$G/vm-bko-holt"
 vm_put "$XB" "$G/cross-bko-holt"
 
@@ -148,14 +168,29 @@ else
         vm_ssh "mkdir -p $(dirname "$path")" </dev/null
         vm_put "$path" "$path"
     done 3<"$OUT/testbins/artifacts.tsv"
+    # The guest has them now: holt-cross.sh's target/ (4.2 GB of the RAM disk for openbsd) goes
+    # before the guest's own build fills QEMU's -snapshot file there (TMPDIR) too.
+    rm -rf --one-file-system "$TMPDIR/e2-target"
     run_tests "$OUT/testbins/artifacts.tsv" "$OUT/cross"
     # The same tests built natively in this guest, from the same tree.
-    if T=3600 vm_ssh "$env; cd $tree && CARGO_TARGET_DIR=$G/native-target cargo test --no-run --offline --message-format=json-render-diagnostics" \
-            </dev/null >"$OUT/native.json" 2>"$OUT/native-build.log"; then
+    nrc=0
+    # (CARGO_INCREMENTAL=0: a throwaway build has no use for incremental's caches, which
+    # roughly double target/ in the guest's memory or QEMU's -snapshot file in TMPDIR.)
+    T=3600 vm_ssh "$env; cd $tree && CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$NT cargo test --no-run --offline --message-format=json-render-diagnostics" \
+        </dev/null >"$OUT/native.json" 2>"$OUT/native-build.log" || nrc=$?
+    # Room in the guest after it (target/'s size, and illumos's swap reservation): why a
+    # build that failed for want of memory or disk did.
+    vm_ssh "du -sh $NT; df -h /tmp $NT; if command -v swap >/dev/null; then swap -sh; fi" \
+        </dev/null >"$OUT/native-room.txt" 2>&1
+    if [[ $nrc -eq 0 ]]; then
         python3 -I "$E2PY" artifacts "$OUT/native.json" >"$OUT/native/artifacts.tsv"
         run_tests "$OUT/native/artifacts.tsv" "$OUT/native"
     else
-        echo "native build failed: $OUT/native-build.log" >"$OUT/native/failed"
+        # (255: ssh's own failure, the guest stopped answering; 124: T ran out)
+        why="exit $nrc"
+        [[ $nrc -ne 255 ]] || why+=", ssh lost the guest"
+        [[ $nrc -ne 124 ]] || why+=", timed out"
+        echo "native build failed ($why): $OUT/native-build.log" >"$OUT/native/failed"
     fi
     python3 -I "$E2PY" tests "$OUT/native" "$OUT/cross" "$PLATFORM" >"$OUT/step2.txt" 2>&1
 fi

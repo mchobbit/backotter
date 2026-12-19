@@ -82,6 +82,12 @@ EXPLAINED = {
          "illumos's ld writes a -R directory as both DT_RPATH and DT_RUNPATH, lld as DT_RUNPATH alone "
          "(--enable-new-dtags); ld.so.1 searches the same /usr/gcc/14/lib/amd64 either way, and the "
          "runpath line is compared on its own"),
+        # (omnios60's VM build: its ooce/developer/rust brings developer/gcc15, the newest gcc,
+        # which `gcc` runs; its -R is gcc 15's runtime directory.)
+        ("rpath: VM ['/usr/gcc/15/lib/amd64'] cross []",
+         "illumos's ld writes a -R directory as both DT_RPATH and DT_RUNPATH, lld as DT_RUNPATH alone "
+         "(--enable-new-dtags); ld.so.1 searches the same /usr/gcc/15/lib/amd64 either way, and the "
+         "runpath line is compared on its own"),
         # The VM build is linked by illumos's own ld, the cross build by lld: their layouts differ.
         ("load_flags: VM ['RE', 'RW'] cross ['R', 'RE', 'RW']",
          "lld gives read-only data a LOAD segment of its own (R) apart from the code (RE); no segment "
@@ -355,17 +361,19 @@ def cmd_api(va, vb, plat=""):
 
 
 TEST_LINE = re.compile(r"^test (\S+) \.\.\. (ok|FAILED|ignored)\b")
+RESULT_LINE = re.compile(r"^test result: (ok|FAILED)\.")   # libtest's last line: the run finished
 
 
 def test_results(d):
-    """{binary: {test: ok|FAILED|ignored}} and {binary: rc} from D/tests.tsv (NAME RC SECS) and
-    D/NAME.log (libtest's output)."""
-    res, rcs = {}, {}
+    """{binary: {test: ok|FAILED|ignored}}, {binary: rc} and the set of binaries whose run
+    finished (libtest's "test result:" line) from D/tests.tsv (NAME RC SECS) and D/NAME.log
+    (libtest's output)."""
+    res, rcs, done = {}, {}, set()
     try:
         with open(os.path.join(d, "tests.tsv")) as f:
             rows = [line.rstrip("\n").split("\t") for line in f if line.strip()]
     except OSError:
-        return None, None
+        return None, None, None
     for r in rows:
         rcs[r[0]] = r[1] if len(r) > 1 else "?"
         t = {}
@@ -375,21 +383,30 @@ def test_results(d):
                     m = TEST_LINE.match(line)
                     if m:
                         t[m.group(1)] = m.group(2)
+                    elif RESULT_LINE.match(line):
+                        done.add(r[0])
         except OSError:
             pass
         res[r[0]] = t
-    return res, rcs
+    return res, rcs, done
 
 
 def cmd_tests(native, cross, plat=""):
     """Step 2: holt's tests, cross-built, against the same tests built natively in the same guest
     (holt's tests assume Linux in places, so some fail on these systems whatever builds them): every
-    test that passes natively must pass cross-built, every binary must run, and every test the
-    native build has the cross build has."""
-    n, nrc = test_results(native)
-    x, xrc = test_results(cross)
+    test that passes natively must pass cross-built, every binary must run to its end on both
+    sides (a run cut short, the guest lost under it, holds only some of its tests), and every
+    test the native build has the cross build has."""
+    n, nrc, ndone = test_results(native)
+    x, xrc, xdone = test_results(cross)
     if not x or not n:
-        print(f"E2 step 2 {plat}: FAIL (no test results: {'native' if not n else 'cross'})")
+        side, d = ("native", native) if not n else ("cross", cross)
+        try:   # (holt-e2.sh's DIR/failed: why that side has none, a native build's exit)
+            with open(os.path.join(d, "failed"), errors="replace") as f:
+                why = f.read().strip()
+        except OSError:
+            why = ""
+        print(f"E2 step 2 {plat}: FAIL (no test results: {side}" + (f"; {why}" if why else "") + ")")
         return 1
     bad, both, tot = [], 0, 0
     for b in sorted(set(n) | set(x)):
@@ -404,6 +421,12 @@ def cmd_tests(native, cross, plat=""):
         if not xt and xrc.get(b) != "0":
             bad.append(b)
             print(f"DIFF {b}: the cross-built binary ran no test (exit {xrc.get(b)})")
+            continue
+        cut = [f"{w} (exit {rc.get(b)})" for w, done, rc in (("native", ndone, nrc), ("cross-built", xdone, xrc))
+               if b not in done]
+        if cut:   # (exit 255: ssh's own, the guest lost; 124: T ran out)
+            bad.append(b)
+            print(f"DIFF {b}: the {' and '.join(cut)} run didn't finish; native {len(nt)} results, cross {len(xt)}")
             continue
         worse = sorted(t for t, v in nt.items() if v == "ok" and xt.get(t) != "ok")
         nf = sorted(t for t, v in nt.items() if v == "FAILED")

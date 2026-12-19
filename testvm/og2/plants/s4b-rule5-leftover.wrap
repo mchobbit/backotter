@@ -1,0 +1,55 @@
+#!/bin/sh
+# OG2-PLANT: S4b rule 5 [bb] (docs/design/ottergrind2.md §10).  og2 prove copies this to
+# JOB/plant/NAME.wrap with rustic-bko's absolute path in place of the slot below.  It runs the real
+# rustic-bko; a restore into a target that already holds files (the leftovers of an interrupted
+# restore) then puts the first leftover file whose bytes the restore changed (a partial one) back
+# over its restored copy, the planted wrong thing.  Never a change to a fork, its tree or binary.
+cmd="" repo="" target="" prev="" last=""
+for a in "$@"; do
+    case "$prev" in -r|--repo) repo=$a ;; --target) target=$a ;; esac
+    case $a in backup|restore|check|forget|prune|init|snapshots|unlock) [ -n "$cmd" ] || cmd=$a ;; esac
+    prev=$a last=$a
+done
+[ "$cmd" = restore ] && [ -z "$target" ] && target=$last
+save=""
+if [ "$cmd" = restore ] && [ -d "$target" ]; then
+    save=$(mktemp -d) || save=""
+fi
+[ -n "$save" ] && python3 - save "$target" "$save" <<'PY'
+import hashlib, json, os, shutil, sys
+t, s = sys.argv[2], sys.argv[3]
+rows = []
+for dp, dns, fns in os.walk(t):
+    dns.sort()
+    for n in sorted(fns):
+        p = os.path.join(dp, n)
+        if n.startswith(".og2-") or os.path.islink(p) or not os.path.isfile(p):
+            continue
+        with open(p, "rb") as f:
+            h = hashlib.sha256(f.read()).hexdigest()
+        shutil.copyfile(p, os.path.join(s, str(len(rows))))
+        rows.append([os.path.relpath(p, t), h, str(len(rows))])
+with open(os.path.join(s, "index.json"), "w") as f:
+    json.dump(rows, f)
+PY
+@OG2_REAL@ "$@"
+rc=$?
+[ -n "$save" ] && python3 - back "$target" "$save" <<'PY'
+import hashlib, json, os, shutil, sys
+t, s = sys.argv[2], sys.argv[3]
+with open(os.path.join(s, "index.json")) as f:
+    rows = json.load(f)
+for rel, h, name in rows:
+    p = os.path.join(t, rel)
+    if not os.path.isfile(p):
+        continue
+    with open(p, "rb") as f:
+        if hashlib.sha256(f.read()).hexdigest() == h:
+            continue
+    st = os.stat(p)
+    shutil.copyfile(os.path.join(s, name), p)
+    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+    break
+PY
+[ -n "$save" ] && rm -rf "$save"
+exit $rc

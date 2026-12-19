@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::collect::Collector;
 use super::redactor::Redactor;
@@ -13,6 +13,13 @@ pub(super) struct Sealer {
     corpus_hex: String,
     pub(super) r: Redactor,
     counters: HashMap<&'static str, u64>,
+    /// (pseudonym, form, length) -> the core of a name's form's stand-in
+    /// in blobs (`standin`), lower case, which every prefix, case and
+    /// encoding of that form shares; `bin_used`: the (pad, number) of
+    /// every core so taken, whatever its length, so no core is another's
+    /// tail (`xx1` and `xxx1`), as when one counter numbered them all.
+    bin_cores: HashMap<(String, String, usize), String>,
+    bin_used: HashSet<(char, u64)>,
     /// A label's FreeBSD GEOM node subs (from, to, the label), added by
     /// `run` after every label: one whose node is another label's plain
     /// gpt/, label/ or ufs/ name, or an earlier label's node (GEOM trims
@@ -31,6 +38,8 @@ impl Sealer {
             corpus_hex,
             r: Redactor::default(),
             counters: HashMap::new(),
+            bin_cores: HashMap::new(),
+            bin_used: HashSet::new(),
             nodes: Vec::new(),
         }
     }
@@ -123,17 +132,182 @@ impl Sealer {
             .any(|s| s.from == from && s.edge == Edge::Word)
     }
 
-    pub(super) fn bin(&mut self, from: Vec<u8>, to: Vec<u8>, short: bool) {
+    pub(super) fn bin(&mut self, from: Vec<u8>, to: Vec<u8>, short: bool) -> bool {
         if from != to && !self.r.bin.iter().any(|(f, _, _)| *f == from) {
             self.r.bin.push((from, to, short));
+            return true;
+        }
+        false
+    }
+
+    /// A name's bytes in a blob: an EFI load option's UTF-16 description
+    /// (OVMF's "UEFI QEMU NVMe Ctrl SERIAL 1", a firmware's USB or SATA
+    /// entry with its disk's serial), its optional data, an overlay path's
+    /// bytes, boot code's embedded config (GRUB's search.fs_label).  A blob
+    /// keeps its length and every offset in it, so the name's stand-in has
+    /// the name's length (`standin`), which the pseudonym seldom has
+    /// (serial1 for a 13-character serial: deepin25's HoltTest2 dump).
+    /// The name as it is, in lower and in upper case, each as UTF-8 and as
+    /// UTF-16LE.  Where that is 8 bytes or more (as `ascii_bin`), anywhere
+    /// in any blob; 4 to 7 bytes (a 5-letter label in a load option's
+    /// ASCII optional data, a 3-letter hostname in UTF-16), only in EFI
+    /// load options and only as a word (`Redactor::bin_edges`), as text
+    /// has it.  Each stand-in maps back in text too: load writes a load
+    /// option's optional data into its plan as text.
+    pub(super) fn name_bin(&mut self, orig: &str, pseudo: &str) {
+        self.name_bin_after("", orig, pseudo, None);
+    }
+
+    /// `name_bin` of ORIG after PRE ("LABEL=", "/home/"), where text has
+    /// the name only there (one too short to be a word): PRE stays, the
+    /// name gets a stand-in of its length, and the form matches only
+    /// where EDGE fits, as its text sub does.  EDGE None: anywhere, or as
+    /// a word where the form is shorter than 8 bytes.
+    pub(super) fn name_bin_after(
+        &mut self,
+        pre: &str,
+        orig: &str,
+        pseudo: &str,
+        edge: Option<Edge>,
+    ) {
+        let mut forms: Vec<String> = vec![orig.to_string()];
+        for f in [orig.to_ascii_lowercase(), orig.to_ascii_uppercase()] {
+            if !forms.contains(&f) {
+                forms.push(f);
+            }
+        }
+        for f in forms {
+            let full = format!("{pre}{f}");
+            for wide in [false, true] {
+                let enc = |s: &str| {
+                    if wide {
+                        utf16le(s)
+                    } else {
+                        s.as_bytes().to_vec()
+                    }
+                };
+                let from = enc(&full);
+                if from.len() < 4 || self.r.bin.iter().any(|(x, _, _)| *x == from) {
+                    continue;
+                }
+                let short = from.len() < 8;
+                let edge = edge.or(short.then_some(Edge::Word));
+                let n = if wide {
+                    f.encode_utf16().count()
+                } else {
+                    f.len()
+                };
+                let Some(t) = self.standin(pre, &f, pseudo, n, wide) else {
+                    continue;
+                };
+                let t = format!("{pre}{t}");
+                if self.bin(from.clone(), enc(&t), short) {
+                    if let Some(e) = edge {
+                        self.r.bin_edges.insert(from, (e, wide));
+                    }
+                    if !self.r.bin_text.iter().any(|(_, x)| *x == t) {
+                        self.r.bin_text.push((full.clone(), t));
+                    }
+                }
+            }
+        }
+    }
+
+    /// N ASCII characters to stand for FORM (one of a name's forms, whose
+    /// pseudonym is PSEUDO) after PRE in a blob: the pseudonym padded with
+    /// x's (`serial1xxxxxx`), or where it is longer than N (or not ASCII),
+    /// x's and a number (`xxx1`, `bin_core`), the same for all of the
+    /// name's forms of that length (`bin_cores`); in FORM's case (lower,
+    /// upper, or the first letter upper for mixed case), so a name's
+    /// forms have stand-ins of their own.  Not one (after PRE) a blob,
+    /// the text, or another name's stand-in has already: `unbytes` and
+    /// `unredact` take it back to FORM only.  `wide`: the stand-in goes in
+    /// as UTF-16LE.
+    fn standin(
+        &mut self,
+        pre: &str,
+        form: &str,
+        pseudo: &str,
+        n: usize,
+        wide: bool,
+    ) -> Option<String> {
+        let up = form.bytes().any(|c| c.is_ascii_uppercase());
+        let low = form.bytes().any(|c| c.is_ascii_lowercase());
+        let shape = |s: &str| -> String {
+            let l = s.to_ascii_lowercase();
+            if up && !low {
+                l.to_ascii_uppercase()
+            } else if up {
+                l[..1].to_ascii_uppercase() + &l[1..]
+            } else {
+                l
+            }
+        };
+        let pad = if up && !low { "X" } else { "x" };
+        let full_form = format!("{pre}{form}");
+        let taken = |s: &Self, t: &str| {
+            let t = format!("{pre}{t}");
+            let b = if wide {
+                utf16le(&t)
+            } else {
+                t.as_bytes().to_vec()
+            };
+            s.r.bin.iter().any(|(f, x, _)| *f == b || *x == b)
+                || s.r.bin_text.iter().any(|(f, x)| *x == t && *f != full_form)
+                || s.c.blobs.iter().any(|h| crate::bytes::contains(h, &b))
+                || s.corpus_lc.contains(&t.to_ascii_lowercase())
+        };
+        if pseudo.is_ascii() && !pseudo.is_empty() && pseudo.len() <= n {
+            let t = shape(&format!("{pseudo}{}", pad.repeat(n - pseudo.len())));
+            if !taken(self, &t) {
+                return Some(t);
+            }
+        }
+        // The name's own core, after another prefix or in another case
+        // or encoding: one number for all of a name's forms of N
+        // characters, not one each (one 3-letter label had some 70).  A
+        // form whose case can't show in it (`x10` is X10 for Bcd and for
+        // BCD) has one of its own, kept under the form as it is.
+        let keys = [
+            (pseudo.to_ascii_lowercase(), form.to_ascii_lowercase(), n),
+            (pseudo.to_ascii_lowercase(), form.to_string(), n),
+        ];
+        for key in &keys {
+            if let Some(c) = self.bin_cores.get(key) {
+                let t = shape(c);
+                if !taken(self, &t) {
+                    return Some(t);
+                }
+            }
+        }
+        // Else the first core of N characters whose pad and number no
+        // other core has.
+        let mut k = 0;
+        loop {
+            let (c, id) = bin_core(n, k)?;
+            k += 1;
+            if self.bin_used.contains(&id) {
+                continue;
+            }
+            let t = shape(&c);
+            if !taken(self, &t) {
+                self.bin_used.insert(id);
+                let [lc, exact] = keys;
+                let key = if self.bin_cores.contains_key(&lc) {
+                    exact
+                } else {
+                    lc
+                };
+                self.bin_cores.insert(key, c);
+                return Some(t);
+            }
         }
     }
 
     pub(super) fn ascii_bin(&mut self, from: &str, to: &str) {
         if from.len() == to.len() && from.len() >= 8 {
             self.bin(from.as_bytes().to_vec(), to.as_bytes().to_vec(), false);
-            let u16 = |s: &str| s.bytes().flat_map(|c| [c, 0]).collect::<Vec<u8>>();
-            self.bin(u16(from), u16(to), false);
+            self.bin(utf16le(from), utf16le(to), false);
         }
     }
 
@@ -182,7 +356,12 @@ impl Sealer {
                 self.dec(*n, *w);
             }
         }
-        for id in idents {
+        // A keyed value last: one also learned whole (a path) keeps that
+        // pseudonym, and the path's own replacement is still made.
+        let (keyed, idents): (Vec<Ident>, Vec<Ident>) = idents
+            .into_iter()
+            .partition(|i| matches!(i, Ident::Keyed(..)));
+        for id in idents.into_iter().chain(keyed) {
             match id {
                 Ident::Name(Kind::Hostname, _) | Ident::Dec(..) => {}
                 Ident::Uuid(b, kind) => self.uuid(b, kind),
@@ -199,6 +378,7 @@ impl Sealer {
                 Ident::Name(Kind::Serial, s) => self.name(Kind::Serial, &s, "serial"),
                 Ident::Name(k, s) => self.name(k, &s, "name"),
                 Ident::Path(k, p) => self.path(k, &p),
+                Ident::Keyed(k, v, forms) => self.keyed(k, &v, &forms),
                 Ident::Strip(t) => self.strip(&t),
             }
         }
@@ -240,4 +420,37 @@ impl Sealer {
             || self.c.os_words.contains(&l)
             || l.starts_with("localhost")
     }
+}
+
+/// S as UTF-16LE: how EFI load options hold text.
+pub(super) fn utf16le(s: &str) -> Vec<u8> {
+    s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+/// The Kth lower-case core of N characters for a name's stand-in in a
+/// blob, with its (pad, number): a pad letter and a number (`xx1` ..
+/// `x99`, then `qq1` .. and six more pads), or for one character, a pad
+/// letter alone (number 0).  None past the last: 8 cores of one
+/// character, 72 of two, 792 of three.
+fn bin_core(n: usize, k: u64) -> Option<(String, (char, u64))> {
+    const PADS: &[u8] = b"xqzjkvwy";
+    if n == 0 {
+        return None;
+    }
+    if n == 1 {
+        let p = *PADS.get(usize::try_from(k).ok()?)? as char;
+        return Some((p.to_string(), (p, 0)));
+    }
+    // Numbers of up to N-1 digits: 10^(N-1) - 1 of them for each pad.
+    let per = u32::try_from(n - 1)
+        .ok()
+        .and_then(|d| 10u64.checked_pow(d))
+        .map_or(u64::MAX, |p| p - 1);
+    let pad = *PADS.get(usize::try_from(k / per).ok()?)? as char;
+    let num = k % per + 1;
+    let digits = num.to_string();
+    Some((
+        format!("{}{digits}", pad.to_string().repeat(n - digits.len())),
+        (pad, num),
+    ))
 }

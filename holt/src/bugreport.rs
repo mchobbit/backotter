@@ -57,10 +57,13 @@ device topology stay as they are.  It prints what it redacted, what it
 kept, and the file's path.  Read the file before you attach it: it is
 plain text, and a user name that is in no home directory's path (the
 \"by USER\" of restic's lock message) stays as it is.  The value of a
-password=, password2=, pass=, pass2= or secret= item (LILO's lilo.conf,
-a CIFS or Ceph mount's options) is <password> everywhere in the file, and
-a network mount's options (cifs, smb3, smbfs, ceph, davfs, sshfs) are
-<mount-options> in fstab's and mountinfo's lines, --no-redact or not.
+password=, password2=, pass=, pass2=, passwd=, passphrase= or secret=
+item (LILO's lilo.conf, a mount's options; also as --KEY VALUE and
+\"KEY\": \"VALUE\") and a URL's password are <password> or REDACTED
+everywhere in the file, and a network mount's options (cifs, smb3, smbfs,
+ceph, davfs, sshfs, curlftpfs, ncpfs) are <mount-options> in fstab's,
+mountinfo's and findmnt's lines and a mount command's -o, --no-redact or
+not.  load's output and log hide the same.
 
   --output FILE   write the report here (default: bko-report-DATE.txt in
                   the current directory)

@@ -1342,7 +1342,7 @@ fn render(layout: &Layout, opts: &Options, p: &Planned, elide: bool) -> (u8, Str
     } else {
         out.push('\n');
     }
-    // Never a recovery key nor a password= item's value (crate::redact),
+    // Never a recovery key nor a secret (crate::redact::scrub_passwords),
     // whatever the layout held.
     let out =
         crate::redact::scrub_passwords(&crate::redact::scrub_recovery_keys(&out)).into_owned();

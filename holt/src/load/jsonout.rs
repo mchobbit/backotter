@@ -293,11 +293,14 @@ pub fn header(format: &str) -> Obj {
 }
 
 /// One document as standard output carries it: one line, scrubbed of
-/// recovery keys and password= items' values as text plans are, and of
-/// every repository URL's password (`plan::text_repo_redacted`; each
-/// event's own text and tail are redacted before their cut already, so
-/// this is a last net, ext-audit 006).
+/// recovery keys and secrets as text plans are (`redact::scrub_value`
+/// over each string, so a heredoc's network mount line is seen as a line,
+/// then `scrub_passwords` over the line), and of every repository URL's
+/// password (`plan::text_repo_redacted`; each event's own text and tail
+/// are redacted before their cut already, so this is a last net, ext-audit
+/// 006).  `plan_sha256` is over the commands, not this text.
 pub fn line(v: &Value) -> String {
+    let v = crate::redact::scrub_value(v);
     let c = crate::redact::scrub_recovery_keys(&v.compact()).into_owned();
     let c = super::plan::text_repo_redacted(&c);
     crate::redact::scrub_passwords(&c).into_owned() + "\n"
@@ -1528,6 +1531,34 @@ mod tests {
         assert!(!l.contains("s3cret"), "{l}");
         let back = crate::json::parse(l.trim_end()).unwrap();
         assert_eq!(back.get_str("text"), Some("x rest:https://u:REDACTED@h/r y"));
+    }
+
+    /// A --json line hides what load.log and a bug report hide (audit
+    /// P-7): a heredoc's CIFS fstab line inside a string, a pass= item;
+    /// the line is still JSON, and a document with none is as it was.
+    #[test]
+    fn a_line_holds_no_mount_secret() {
+        let text = "cat > /mnt/bko-target/etc/fstab <<'EOF'\n//nas/s /mnt/a cifs username=u,pass=Pw'1,uid=1 0 0\nEOF\n";
+        let v = Obj::new()
+            .set("text", text)
+            .set(
+                "argv",
+                Value::Arr(vec![Value::from("--secret"), Value::from("Pw2")]),
+            )
+            .build();
+        let l = line(&v);
+        assert!(!l.contains("Pw"), "{l}");
+        let back = crate::json::parse(l.trim_end()).unwrap();
+        assert_eq!(
+            back.get_str("text"),
+            Some(
+                "cat > /mnt/bko-target/etc/fstab <<'EOF'\n//nas/s /mnt/a cifs <mount-options> 0 0\nEOF\n"
+            )
+        );
+        let plain = Obj::new()
+            .set("text", "mkfs.ext4 -L root /dev/sdq2")
+            .build();
+        assert_eq!(line(&plain), plain.compact() + "\n");
     }
 
     #[test]

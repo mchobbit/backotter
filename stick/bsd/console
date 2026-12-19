@@ -16,8 +16,8 @@
 # 80x24), then runs bko-rescue, not exec'd (OpenBSD's and illumos' checks
 # find this script on the console), again whenever it ends, with stty sane
 # after each run.  The menu (status, Shell, remote access, Reboot, Power off)
-# stays, as on Linux: after three quick failures in a row (bko-rescue ending
-# non-zero within QUICK_S s of its start), so a shell stays reachable; when
+# stays, as on Linux: after three failures in a row (bko-rescue ending
+# non-zero, however long it ran), so a shell stays reachable; when
 # bko-rescue ends with 0 (Leave bko-rescue, or the terminal hung up); for
 # good when the image has no bko-rescue; and from bko-rescue's shell, as
 # "menu" (an alias from $ENV) or "$BKO_MENU" (console --menu).  Enter alone
@@ -34,8 +34,7 @@ unalias menu 2>/dev/null
 here=/usr/local/lib/backotter
 RESCUE=/usr/local/bin/bko-rescue
 RUN=/var/run/backotter                   # remote-access's note is here too
-QUICK_S=10                               # an end this soon after the start is a quick failure
-FAILS_MAX=3                              # quick failures in a row before the menu
+FAILS_MAX=3                              # failures in a row (non-zero ends) before the menu
 VT_FONTS=/usr/share/vt/fonts
 
 disks() {
@@ -62,16 +61,6 @@ show_status() {
         cat $RUN/remote-access
     fi
     echo
-}
-
-# Seconds since 1970: date's %s, or the shell's SECONDS (illumos' ksh93, whose
-# date may lack %s), or 0, which makes every end a quick one.
-now() {
-    t=$(date +%s 2>/dev/null)
-    case $t in
-        '' | *[!0-9]*) t=${SECONDS:-0}; t=${t%%.*} ;;
-    esac
-    echo "$t"
 }
 
 # The terminal's name without /dev/: ttyE0, tty00, term/a, console.
@@ -171,7 +160,7 @@ console_setup() {
 # menu [WHY [STATUS]]: the status screen and the menu.  WHY says why it is
 # up, and with it Enter alone returns (to bko-rescue): nested (from
 # bko-rescue's shell, console --menu), left (bko-rescue ended with 0) or
-# failed (bko-rescue's quick failures; STATUS its last exit status).  With
+# failed (bko-rescue's failures in a row; STATUS its last exit status).  With
 # none (no bko-rescue) it never returns.  No terminal to read from: exit,
 # and getty (svc.startd on illumos) starts a fresh console.
 menu() {
@@ -184,8 +173,7 @@ menu() {
         clear 2>/dev/null
         show_status
         if [ "${1:-}" = failed ]; then
-            echo "bko-rescue ended (status ${2:-?}) $FAILS_MAX times in a row, each within $QUICK_S s of its start:"
-            echo "this menu instead."
+            echo "bko-rescue ended (status ${2:-?}) $FAILS_MAX times in a row: this menu instead."
             echo
         fi
         echo "  1) Shell"
@@ -230,19 +218,16 @@ launch() {
             menu
         elif [ $fails -ge $FAILS_MAX ]; then
             menu failed $rc
-            # One more quick failure brings the menu back.
+            # One more failure brings the menu back.
             fails=$((FAILS_MAX - 1))
         else
-            t0=$(now)
             run_rescue
             rc=$?
             if [ $rc -eq 0 ]; then
                 fails=0
                 menu left
-            elif [ $(($(now) - t0)) -lt $QUICK_S ]; then
-                fails=$((fails + 1))
             else
-                fails=0
+                fails=$((fails + 1))
             fi
         fi
     done

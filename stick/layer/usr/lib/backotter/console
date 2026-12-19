@@ -12,14 +12,23 @@
 #
 # The menu (status, Shell, remote access, Reboot, Power off, items 5 and 6
 # below) stays: bko-rescue doesn't offer most of it.  It comes up after three
-# quick failures in a row (bko-rescue ending non-zero within QUICK_S s of its
-# start), so a shell stays reachable; when bko-rescue ends with 0 (Leave
-# bko-rescue, or the terminal hung up); once, first, while a backup or
-# restore runs on another console, so its warning is seen; after the boot's
-# own backup or restore (its result screen's "menu"); for good when the
-# image has no bko-rescue; and from bko-rescue's shell, as "menu" (an alias
-# the shell gets from $ENV) or "$BKO_MENU" (console --menu).  Enter alone
-# there goes (back) to bko-rescue.
+# failures in a row (bko-rescue ending non-zero, however long it ran), so a
+# shell stays reachable; when bko-rescue ends with 0 (Leave bko-rescue, or
+# the terminal hung up); while a backup or restore runs on another console,
+# instead of bko-rescue, so its warning is seen and bko-rescue's look at the
+# disks can't get in its way; after the boot's own backup or restore (its
+# result screen's "menu"); for good when the image has no bko-rescue; and
+# from bko-rescue's shell, as "menu" (an alias the shell gets from $ENV) or
+# "$BKO_MENU" (console --menu).  Enter alone there goes (back) to
+# bko-rescue.  On a dry run's boot (bko.dry-run) the menu won't start items
+# 5 and 6, which write the stick or erase disks.
+#
+# Each console's bko-rescue gets a folder of its own for the mounts of its
+# look for backups (BKO_STORE_BASE, /run/bko-store/<tty>; bko-store scan):
+# tty1's and the serial console's then don't unmount each other's.  Before
+# the first bko-rescue, the RAM line (the stick may or may not be unplugged)
+# and the remote-access note are shown for a few seconds, as the menu's
+# status screen shows them.
 #
 # The GRUB entries "Back up this PC" put bko.stick-backup on the kernel's
 # command line (docs/design/stick-backup-boot.md).  Then, before anything
@@ -54,8 +63,9 @@ SELF=/usr/lib/backotter/console
 DRY_ARG=bko.dry-run                      # GRUB's "BackOtter rescue (dry run)" (rescue-tui.md, D14)
 SHELL_ENV=/run/backotter/shell-env       # $ENV of bko-rescue's shell: the "menu" alias
 FONTS=/usr/share/consolefonts
-QUICK_S=10                               # an end this soon after the start is a quick failure
-FAILS_MAX=3                              # quick failures in a row before the menu
+FAILS_MAX=3                              # failures in a row (non-zero ends) before the menu
+STORE_ROOT=/run/bko-store                # bko-store scan's mounts: a folder per console in it
+NOTE_S=8                                 # how long the first notes stay up, Enter skips
 
 # The run the command line asks for at boot, backup, restore (this stick) or
 # restore-any (any disk): the first of the three arguments it names.  False if
@@ -327,7 +337,6 @@ cmdline_has() {
     return 1
 }
 
-now() { printf '%(%s)T\n' -1; }
 
 # A serial line says 0x0 (only agetty sets 80x24 itself): bko-rescue and the
 # programs it starts get 80x24, the size it draws (rescue-tui.md, RT13).
@@ -392,6 +401,32 @@ shell_env() {
     export ENV=$SHELL_ENV
 }
 
+# BKO_STORE_BASE: this console's own folder for the mounts of bko-rescue's
+# look for backups (bko-store scan --base, which bko-rescue passes on).
+store_base() {
+    local t
+    t=$(this_tty) && [[ -n $t ]] || return 0
+    export BKO_STORE_BASE="$STORE_ROOT/${t//\//-}"
+}
+
+# first_notes: what the menu's status screen says that bko-rescue doesn't,
+# and that matters before it starts: the RAM line (whether the stick may be
+# unplugged) and the remote-access note (SSH open with the stick's keys).
+# Up for NOTE_S s, or until Enter; nothing when there is neither.
+first_notes() {
+    local ram note=
+    ram=$(ram_line)
+    [[ -s /run/backotter/remote-access ]] && note=$(</run/backotter/remote-access)
+    [[ -n $ram || -n $note ]] || return 0
+    clear 2>/dev/null
+    echo "BackOtter rescue stick, on $(hostname)"
+    [[ -z $ram ]] || printf '\n%s\n' "$ram"
+    [[ -z $note ]] || printf '\n%s\n' "$note"
+    echo
+    read -r -t "$NOTE_S" -p "Enter: start bko-rescue (or wait $NOTE_S s; \"menu\" in its shell shows this again) " _
+    echo
+}
+
 console_setup() {
     fix_size
     set_font
@@ -399,6 +434,7 @@ console_setup() {
     # (level 0) still shows.
     dmesg -n 1 2>/dev/null
     shell_env
+    store_base
 }
 
 # Whether a backup or restore runs on another console: the boot's (asked for,
@@ -414,23 +450,29 @@ stick_busy_elsewhere() {
 # menu [WHY [STATUS]]: the status screen and the menu.  WHY says why it is
 # up, and with it Enter alone returns (to bko-rescue): nested (from
 # bko-rescue's shell, console --menu), left (bko-rescue ended with 0), busy
-# (a run on another console), boot (after the boot's backup or restore, its
-# result screen's "menu") or failed (bko-rescue's quick failures; STATUS its
-# last exit status).  With none (no bko-rescue) it never returns.  No
-# terminal to read from: exit, and agetty starts a fresh console.
+# (a run on another console: the loop asks again), boot (after the boot's
+# backup or restore, its result screen's "menu") or failed (bko-rescue's
+# failures in a row; STATUS its last exit status).  With none (no
+# bko-rescue) it never returns.  No terminal to read from: exit, and agetty
+# starts a fresh console.  A dry run's boot: items 5 and 6 refused.
 menu() {
-    local choice back=
+    local choice back= dry=no
     case ${1:-} in
         nested | left) back="  Enter: back to bko-rescue" ;;
-        busy | boot) back="  Enter: start bko-rescue" ;;
+        busy) back="  Enter: start bko-rescue, once that run has ended" ;;
+        boot) back="  Enter: start bko-rescue" ;;
         failed) back="  Enter: start bko-rescue again" ;;
     esac
+    ! cmdline_has "$DRY_ARG" || dry=yes
     while :; do
         clear 2>/dev/null
         show_status
         if [[ ${1:-} == failed ]]; then
-            echo "bko-rescue ended (status ${2:-?}) $FAILS_MAX times in a row, each within $QUICK_S s of its start:"
-            echo "this menu instead."
+            echo "bko-rescue ended (status ${2:-?}) $FAILS_MAX times in a row: this menu instead."
+            echo
+        fi
+        if [[ $dry == yes ]]; then
+            echo "A dry run (bko.dry-run): 5 and 6 aren't started; boot BackOtter's other entries for them."
             echo
         fi
         echo "  1) Shell"
@@ -443,6 +485,10 @@ menu() {
         [[ -z $back ]] || echo "$back"
         echo
         read -r -p "Choose [1-6]: " choice || exit 0
+        if [[ $dry == yes && ( $choice == 5 || $choice == 6 ) ]]; then
+            read -r -p "Not in a dry run: it writes the stick or erases disks.  Press Enter to continue. " _ || exit 0
+            continue
+        fi
         case $choice in
             1) bash --login ;;
             2) /usr/lib/backotter/remote-access; read -r -p "Press Enter to continue. " _ ;;
@@ -471,29 +517,31 @@ run_rescue() {
 }
 
 # The loop: bko-rescue, again whenever it ends; the menu as menu() says.
+# Every non-zero end counts, however long bko-rescue ran: one that fails on
+# a key press, long after its start, would otherwise come back for ever.
+# The busy check comes before each start, not only the first: bko-rescue's
+# look for backups mounts the disks a restore on another console erases.
 launch() {
-    local fails=0 rc=0 t0 busy=no
+    local fails=0 rc=0 noted=no
     while :; do
         if [[ ! -x $RESCUE ]]; then
             menu
         elif ((fails >= FAILS_MAX)); then
             menu failed "$rc"
-            # One more quick failure brings the menu back.
+            # One more failure brings the menu back.
             fails=$((FAILS_MAX - 1))
-        elif [[ $busy == no ]] && stick_busy_elsewhere; then
-            busy=yes
+        elif stick_busy_elsewhere; then
             menu busy
         else
-            t0=$(now)
+            [[ $noted == yes ]] || first_notes
+            noted=yes
             run_rescue
             rc=$?
             if ((rc == 0)); then
                 fails=0
                 menu left
-            elif (($(now) - t0 < QUICK_S)); then
-                fails=$((fails + 1))
             else
-                fails=0
+                fails=$((fails + 1))
             fi
         fi
     done

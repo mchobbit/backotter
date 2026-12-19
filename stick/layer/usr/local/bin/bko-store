@@ -61,7 +61,11 @@ read-only mounts):
       a machine folder (either layout), as JSON
   scan [--base DIR] [--no-mount]
       every disk's backotter/ store (and old sticks' backups/), as JSON
-      (bko-rescue's "Backups found on this computer's disks")
+      (bko-rescue's "Backups found on this computer's disks"); DIR is
+      /run/bko-store, or a console's own folder in it (bko-rescue's
+      BKO_STORE_BASE, the Linux console's /run/bko-store/<tty>): another
+      scan's mounts under /run/bko-store aren't this one's to read, so a
+      filesystem mounted only there is mounted again under DIR
   release [--base DIR] [--keep PATH]
       unmount what scan left mounted under DIR (/run/bko-store), but the
       one holding PATH (the repository chosen); one line each, "released",
@@ -631,8 +635,22 @@ def lsblk():
     return json.loads(p.stdout).get("blockdevices") or []
 
 
+# Where every scan's mounts go: /run/bko-store itself, or a console's own
+# folder in it (rescue-tui.md, "What RT13 built": two consoles, two
+# bko-rescues).
+SCAN_ROOT = "/run/bko-store"
+
+
+def foreign(mnt, base):
+    """Whether MNT is another scan's mount: under SCAN_ROOT, and not a direct
+    child of BASE.  That scan may unmount it at any time (its release), so
+    this one mounts the filesystem again under BASE instead."""
+    return (mnt == SCAN_ROOT or mnt.startswith(SCAN_ROOT + "/")) and os.path.dirname(mnt) != base
+
+
 def scan(base, do_mount=True):
     stores, skipped = [], []
+    base = os.path.abspath(base)
 
     def walk(nodes, disk):
         for n in nodes:
@@ -648,7 +666,7 @@ def scan(base, do_mount=True):
     btrfs_at = {}
     for n, _ in nodes:
         u = n.get("uuid")
-        mps = [m for m in (n.get("mountpoints") or []) if m]
+        mps = [m for m in (n.get("mountpoints") or []) if m and not foreign(m, base)]
         if n.get("fstype") == "btrfs" and u and mps:
             btrfs_at.setdefault(u, mps[0])
     seen, seen_fs = set(), set()
@@ -662,7 +680,7 @@ def scan(base, do_mount=True):
             if u in seen_fs:
                 continue
             seen_fs.add(u)
-        mps = [m for m in (n.get("mountpoints") or []) if m]
+        mps = [m for m in (n.get("mountpoints") or []) if m and not foreign(m, base)]
         if not mps and u in btrfs_at:
             mps = [btrfs_at[u]]
         mnt, ours = (mps[0], False) if mps else (None, False)

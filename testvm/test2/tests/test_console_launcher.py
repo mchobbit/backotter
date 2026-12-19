@@ -2,10 +2,11 @@
 stick/layer/usr/lib/backotter/console (Linux, bash), stick/bsd/console (FreeBSD, NetBSD,
 OpenBSD, DragonFly, illumos; POSIX sh, run here under each sh this machine has) and
 stick/haiku/console (bash).  Each is sourced with BKO_CONSOLE_LIB=1 (its functions only) and
-driven with stubs: the loop (three quick failures bring the menu, a slow one resets the count,
-an end with 0 brings it, the menu's Enter goes back, no bko-rescue keeps it up), the dry run's
-flag, the boot's run first, --menu, the console's size and font, TERM where getty gave none,
-the shell's $ENV.  Last, where a bko-rescue is built (rescue/target, or BKO_RESCUE_BIN), the
+driven with stubs: the loop (three failures in a row bring the menu, however long each ran,
+an end with 0 brings it and resets the count, the menu's Enter goes back, no bko-rescue keeps
+it up), the dry run's flag (and its menu refusing items 5 and 6), the boot's run first, the
+busy menu before each start, --menu, the console's size and font, TERM where getty gave none,
+the shell's $ENV, the scan's folder per console, the first notes.  Last, where a bko-rescue is built (rescue/target, or BKO_RESCUE_BIN), the
 real thing on a pty through stick/boot-test.py's Console: its first screen, the shell, the
 menu from there, and back.  No host, no VM."""
 
@@ -81,6 +82,7 @@ class Lib:
                 f'menu() {{ echo "menu $*" >>"$LOG"; [ -s "{self.codes}" ] || exit 0; }}\n'
                 # Linux's: not this machine's /proc/cmdline or /run (a case may say otherwise).
                 'stick_busy_elsewhere() { return 1; }\n'
+                'first_notes() { :; }\n'
                 'clear() { :; }\n')
 
     def run(self, body, codes=(), times=(), env=None, stubs=True, stdin=""):
@@ -112,16 +114,20 @@ class LoopCases:
     def lib(self):
         return Lib(self, self.SCRIPT, self.SHELL)
 
-    def test_three_quick_failures_bring_the_menu_and_one_more_brings_it_back(self):
-        r, log = self.lib().run("launch", codes=(1, 1, 2, 2, 0), times=(0, 1, 2, 3, 4, 5, 6, 7, 8, 30))
+    def test_three_failures_bring_the_menu_and_one_more_brings_it_back(self):
+        r, log = self.lib().run("launch", codes=(1, 1, 2, 2, 0))
         self.assertEqual(log, ["run ", "stty sane", "run ", "stty sane", "run ", "stty sane", "menu failed 2",
                                "run ", "stty sane", "menu failed 2", "run ", "stty sane", "menu left"], r.stderr)
 
-    def test_a_slow_failure_resets_the_count(self):
-        r, log = self.lib().run("launch", codes=(1, 1, 1, 1, 1, 0),
-                                times=(0, 1, 2, 3, 10, 40, 41, 42, 43, 44, 45, 46))
-        self.assertEqual([x for x in log if x.startswith("menu")], ["menu left"], log)
-        self.assertEqual(log.count("run "), 6, log)
+    def test_a_slow_failure_counts_and_an_end_with_0_resets_the_count(self):
+        # However long each ran (the stub's clock is gone: a crash on a key press, long after
+        # the start, counts as one that came at once).
+        r, log = self.lib().run("launch", codes=(1, 1, 0, 1, 1, 1, 0))
+        self.assertEqual(log, ["run ", "stty sane", "run ", "stty sane", "run ", "stty sane", "menu left",
+                               "run ", "stty sane", "run ", "stty sane", "run ", "stty sane", "menu failed 1",
+                               "run ", "stty sane", "menu left"], r.stderr)
+        with open(self.SCRIPT) as f:
+            self.assertNotIn("QUICK_S", f.read())
 
     def test_an_end_with_0_brings_the_menu_and_its_enter_bko_rescue_again(self):
         r, log = self.lib().run("launch", codes=(0, 0), times=(0, 50, 60, 70))
@@ -158,9 +164,11 @@ class LoopCases:
             self.assertEqual(r.returncode, 0, (why, r.stderr))
             self.assertEqual("returned" in r.stdout, returned, (why, r.stdout))
             if why.startswith("failed"):
-                self.assertIn("bko-rescue ended (status 3) 3 times in a row, each within 10 s of its start:", r.stdout)
+                self.assertIn("bko-rescue ended (status 3) 3 times in a row: this menu instead.", r.stdout)
                 self.assertIn("  Enter: start bko-rescue again", r.stdout)
-            elif why in ("busy", "boot"):
+            elif why == "busy":
+                self.assertIn("  Enter: start bko-rescue, once that run has ended\n", r.stdout)
+            elif why == "boot":
                 self.assertIn("  Enter: start bko-rescue\n", r.stdout)
             elif why:
                 self.assertIn("  Enter: back to bko-rescue", r.stdout)
@@ -243,9 +251,55 @@ class LinuxLoop(LoopCases, unittest.TestCase):
                          'run_backup() { echo "backup $*" >>"$LOG"; }\nmain')
         self.assertEqual(log, ["backup boot", "menu "], r.stderr)
 
-    def test_a_run_on_another_console_shows_the_menu_first_once(self):
-        r, log = self.lib().run('stick_busy_elsewhere() { return 0; }\nlaunch', codes=(1, 0), times=(0, 50, 60, 70))
-        self.assertEqual(log, ["menu busy", "run ", "stty sane", "run ", "stty sane", "menu left"], r.stderr)
+    def test_a_run_on_another_console_keeps_the_menu_up_until_it_ends(self):
+        # Asked before each start, not only the first: bko-rescue's look for backups mounts the
+        # disks a restore there erases.  Busy twice (Enter each time), then not.
+        r, log = self.lib().run('n=0\nstick_busy_elsewhere() { n=$((n + 1)); [ $n -le 2 ]; }\nlaunch', codes=(1, 0))
+        self.assertEqual(log, ["menu busy", "menu busy", "run ", "stty sane", "run ", "stty sane", "menu left"],
+                         r.stderr)
+        r, log = self.lib().run('n=0\nstick_busy_elsewhere() { n=$((n + 1)); [ $n -eq 2 ]; }\nlaunch', codes=(1, 0))
+        self.assertEqual(log, ["run ", "stty sane", "menu busy", "run ", "stty sane", "menu left"], r.stderr)
+
+    def test_a_dry_runs_menu_refuses_5_and_6(self):
+        lib = self.lib()
+        body = ('show_status() { :; }\nclear() { :; }\nrun_backup() { echo backup >>"$LOG"; }\n'
+                'run_restore() { echo "restore $*" >>"$LOG"; }\nLOG=%s\nmenu nested; echo returned\n' % lib.log)
+        with open(lib.cmdline, "w") as f:
+            f.write("BOOT_IMAGE=/casper/vmlinuz bko.dry-run quiet\n")
+        r, log = lib.run(body, stubs=False, stdin="5\n\n6\n\n\n")
+        self.assertEqual(log, [], r.stdout + r.stderr)
+        self.assertIn("A dry run (bko.dry-run): 5 and 6 aren't started", r.stdout)
+        # (read -p's prompt shows on a terminal only.)
+        self.assertEqual(r.stdout.count("A dry run (bko.dry-run)"), 3, r.stdout)
+        self.assertIn("returned", r.stdout)
+        with open(lib.cmdline, "w") as f:
+            f.write("BOOT_IMAGE=/casper/vmlinuz quiet\n")
+        r, log = lib.run(body, stubs=False, stdin="5\n6\n\n")
+        self.assertEqual(log, ["backup", "restore any"], r.stdout + r.stderr)
+        self.assertNotIn("dry run", r.stdout)
+
+    def test_each_console_has_its_own_folder_for_the_scans_mounts(self):
+        lib = self.lib()
+        for tty, want in (("tty1", "/run/bko-store/tty1"), ("ttyS0", "/run/bko-store/ttyS0"),
+                          ("pts/3", "/run/bko-store/pts-3"), ("", "unset")):
+            r, _ = lib.run(f'this_tty() {{ [ -n "{tty}" ] && echo "{tty}"; }}\nunset BKO_STORE_BASE\nstore_base\n'
+                           'echo "base=${BKO_STORE_BASE:-unset}"')
+            self.assertIn(f"base={want}\n", r.stdout, (tty, r.stderr))
+        with open(LINUX) as f:
+            self.assertIn("    store_base\n}", f.read(), "console_setup sets it")
+
+    def test_the_first_notes_say_the_ram_line_and_remote_access_once(self):
+        lib = self.lib()
+        r, _ = lib.run('ram_line() { echo "Not enough RAM to copy the stick: running from it; leave it plugged in"; }\n'
+                       'hostname() { echo pc; }\nNOTE_S=1\neval "$(sed -n "/^first_notes() {/,/^}/p" "$SELF")"\n'
+                       'first_notes', stdin="\n")
+        self.assertIn("BackOtter rescue stick, on pc", r.stdout, r.stderr)
+        self.assertIn("leave it plugged in", r.stdout)
+        r, _ = lib.run('ram_line() { :; }\neval "$(sed -n "/^first_notes() {/,/^}/p" "$SELF")"\nfirst_notes; echo end',
+                       stdin="")
+        self.assertEqual(r.stdout, "end\n", "nothing to say: nothing shown")
+        r, log = lib.run('first_notes() { echo notes >>"$LOG"; }\nlaunch', codes=(1, 0))
+        self.assertEqual(log, ["notes", "run ", "stty sane", "run ", "stty sane", "menu left"], r.stderr)
 
     def test_the_linux_menu_keeps_its_items_and_prompt(self):
         with open(LINUX) as f:
@@ -355,10 +409,6 @@ def bsd_case(shell):
                                          ("NetBSD", "ttyE0", "", [])):
                 r, log = lib.run(body.format(os=os_, tty=tty, kenv=kenv), env={"SIZE": "67 240"})
                 self.assertEqual(log, want, (os_, tty, kenv, r.stderr))
-
-        def test_now_is_seconds(self):
-            r, _ = self.lib().run("now", stubs=False)
-            self.assertRegex(r.stdout.strip(), r"^[0-9]{9,}$", r.stderr)
 
     BsdLoop.__name__ = BsdLoop.__qualname__ = "BsdLoop_" + re.sub(r"\W", "_", os.path.basename(shell))
     return BsdLoop

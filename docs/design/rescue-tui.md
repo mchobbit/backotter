@@ -1066,10 +1066,13 @@ RT13, bko-rescue as the console:
 
 | File | Change |
 |---|---|
-| `stick/layer/usr/lib/backotter/console`, `stick/bsd/console`, `stick/haiku/console` | become launchers: on serial, `stty rows 24 columns 80` when the size is 0 0; run bko-rescue (not `exec`), then `stty sane`, in a loop; after three quick failures, today's menu, so a shell stays reachable; pick the largest font that leaves 80x24 where there is a tool for it (*Check* per platform) |
+| `stick/layer/usr/lib/backotter/console`, `stick/bsd/console`, `stick/haiku/console` | become launchers: on serial, `stty rows 24 columns 80` when the size is 0 0; run bko-rescue (not `exec`), then `stty sane`, in a loop; after three failures in a row, today's menu, so a shell stays reachable; pick the largest font that leaves 80x24 where there is a tool for it (*Check* per platform) |
 | `stick/illumos/on-tty` | the serial size (or left to the launcher) |
 | `stick/haiku/on-serial.py` | the pty's window size, 80x24 (`TIOCSWINSZ` from Python's own modules) |
 | `stick/boot-test.py`, `testvm/holttest1d/img-boot.py`, `testvm/test2/tests/test_holt_img.py` | the new first screen as a second `MENU` pattern beside the old one, so older images still work (D7).  The keys line is written as one run with one attribute, so its text is contiguous in the raw byte stream and a regex finds it |
+| `testvm/realworld/rw1a-qemu.py`, `testvm/rescuegrind/l1.py` | the first screen on to a shell: rw1a's `to_shell`, L1's `keyboard-shell` (`shell_keys`) |
+| `stick/layer/usr/local/bin/bko-store`, `rescue/src/app/scan.rs`, `rescue/src/app/sys.rs` | a scan's folder per console (`--base`, `BKO_STORE_BASE`), no other scan's mounts read; a killed job's child waited for 5 s at most |
+| `stick/config-partition/README.txt` | the shell for `--boot-default`: bko-rescue's `s` |
 
 The getty and SMF setups don't change: they still run `console`, which
 keeps OpenBSD's `console-screen` and `console-serial` checks true.
@@ -2858,15 +2861,47 @@ The menu comes up, its last line saying where Enter alone goes:
   there, and `exit` in the shell back to bko-rescue's screen;
 - when bko-rescue ends with 0 (Leave bko-rescue, or the terminal hung up):
   Enter starts it again;
-- after three quick failures in a row (bko-rescue ending non-zero within
-  10 s of its start), with the last status: Enter starts it again, and one
-  more quick failure brings the menu back.  A slower failure resets the
-  count.  So a shell stays reachable whatever bko-rescue does;
-- once, first, on a Linux console other than the primary one while the
-  boot's run goes on there, or a stick tool holds the stick lock, so the
-  warning not to reboot is seen;
+- after three failures in a row (bko-rescue ending non-zero, however long
+  it ran: one that fails on a key press long after its start counts too),
+  with the last status: Enter starts it again, and one more failure brings
+  the menu back.  An end with 0 resets the count.  So a shell stays
+  reachable whatever bko-rescue does;
+- instead of bko-rescue, on a Linux console other than the primary one
+  while the boot's run goes on there, or while a stick tool holds the stick
+  lock, asked again before each start (Enter there starts bko-rescue only
+  once the run has ended): the warning not to reboot is seen, and
+  bko-rescue's look for backups doesn't mount the disks a restore erases;
 - after the boot's own run (Linux), as its result screen's "menu" says;
 - for good, as before RT13, on an image without bko-rescue.
+
+**The first notes.**  Before a Linux console's first bko-rescue, what the
+menu's status screen says and bko-rescue doesn't, when there is any: the
+RAM line (run from RAM, or "leave it plugged in" after a toram boot short
+of RAM, or low-RAM mode) and the remote-access note (SSH open with the
+stick's keys), up for 8 s or until Enter.
+
+**Two consoles, two scans.**  Each Linux console's bko-rescue gets its own
+folder for the mounts of its look for backups: the console exports
+`BKO_STORE_BASE=/run/bko-store/<tty>` (`ttyS0`, `tty1`; `pts/N` as
+`pts-N`), bko-rescue passes it to `bko-store scan` and `release` as
+`--base` (only a folder of its own in `/run/bko-store`), and the scan
+reads no mount another scan made under `/run/bko-store` (that one's
+release may take it away at any time): it mounts that filesystem again
+(read-only, the same superblock) in its own folder.  So one console's
+release no longer unmounts the store the other kept, and two scans at boot
+don't rmdir each other's mount points.  bko-stick-backup's
+`release_store_mounts` still unmounts any of them on partition 4 before
+its own mount.  Still open: an idle bko-rescue on the other console keeps
+the stores it found mounted read-only until its disks are planned, so a
+restore on this console to a disk holding one says it is in use.
+
+**A job that won't die.**  bko-rescue's jobs had time limits (`bko-holt
+--version` and `stick` 60 s, `bko-store scan` 120 s), but after SIGKILL it
+waited for the child with no limit, and a child in uninterruptible sleep
+(a mount or read on a failing disk) never ends: the progress screen, which
+takes no key, stayed for good on both consoles.  Now it waits 5 s
+(`sys.rs`, `reap`), leaves the child behind, and the timed-out job's
+problem screen (with its shell key) comes up.
 
 **The dry run's entry (D14).**  `make-img.sh` writes "BackOtter rescue (dry
 run)" (`other>bko-rescue-dry-run`, `bko.dry-run` on its line) under Other
@@ -2876,7 +2911,12 @@ Options..., after the serial and RAM entries; the Linux console runs
 is `holt/src/stick/boot.rs`'s; adding it is a holt change, left out).
 boot-test.py's new `menu-dry-run` check (and `test_arm64_image.py`'s menu
 specs) want it there, titled so, and `bko.dry-run` on no other entry.
-Elsewhere `bko-rescue --dry-run` is typed in its shell.
+Elsewhere `bko-rescue --dry-run` is typed in its shell.  On a dry run's
+boot the menu shows items 5 and 6 but won't start them (they write the
+stick or erase disks), and says so.  menu-dry-run doesn't want the entry
+on an image from before RT13 (`dry_run_gate`: the serial line shows the
+old console's status line and no bko-rescue first screen), so today's
+images still pass boot-test (D7).
 
 **The test hooks (D7).**  boot-test.py's `MENU` matches the old prompt
 (`OLD_MENU`), bko-rescue's first screen (`RESCUE_FIRST`: its key line, the
@@ -2889,7 +2929,13 @@ prompt), so every caller sees the old menu as before and types `1`: an
 image from before RT13 works unchanged.  img-boot.py, key-login-test.py
 and ro-boot-zoo.py take `MENU` and the `Console` from boot-test.py;
 spike.py's `SerialLine` and stick-backup-qemu.py's `VM` do the same with
-their own `to_menu`.  The wait after agetty's autologin is 90 s (was 20):
+their own `to_menu`, and so does bko-realworld-1a's QEMU test
+(`rw1a-qemu.py`'s `to_shell`).  RescueGrind's L1 types on the screen, not
+the serial line: its `keyboard-shell` check types the keys `shell_keys`
+picks from what the console shows (the serial line's first screen, or on
+Linux the screen itself, `/dev/vcs1` by SSH): the old menu's `1`, else
+bko-rescue's `s` (after a Tab off a text field), and the marker's `echo`
+in that shell.  The wait after agetty's autologin is 90 s (was 20):
 bko-rescue asks bko-holt about the stick before its first screen.
 
 **Tests.**  `testvm/test2/tests/test_console_launcher.py` (71 cases, no
@@ -2949,19 +2995,37 @@ test_console_launcher.py checks the consoles for such lines).  On a
 serial-console boot NetBSD's screen shows `ttyE1` (the root shell) and
 BackOtter's console is on `ttyE0`, Ctrl-Alt-F1, as before RT13.
 
+**The review's fixes, on a real boot** (2026-12-19, chopin, the 2026-12-17
+Linux `--test` image behind boot-test.py's overlay, BIOS, with a small ext4
+holding a store as a second disk): the new console and bko-store put in
+the RAM root over SSH and the gettys restarted: the remote-access note
+came first, then bko-rescue's first screen 8 s later; each console's
+bko-rescue had its own `BKO_STORE_BASE` (`/run/bko-store/tty1`,
+`/run/bko-store/ttyS0`); two scans with those bases mounted the store
+disk in each folder beside the image's own scan's mount, and tty1's
+release left ttyS0's; L1's `VCS_TEXT` read tty1's first screen and
+`shell_keys` gave `s`; on `bko.dry-run` (a bind mount over
+`/proc/cmdline`) the menu refused 5; a bko-rescue that failed after 12 s
+brought the menu after three ends, and Enter brought the real one back.
+Then a full boot-test.py of the unchanged image passed, `menu-dry-run`
+"not wanted: the console is from before RT13".  Not booted: an image
+built with the changed bko-rescue (its `--base` and the bounded wait are
+covered by its unit tests), rw1a-qemu.py, RescueGrind's L1.
+
 **Left for the user.**
 
 - **Merge order**, as "Required on every image" says for that change:
   boot-test.py, the three consoles and make-img.sh are tests-digest and
   image inputs, so every ImgTest2 cell is due from the merge, and
-  `menu-dry-run` FAILs on every image built before RT13 until the next
-  round.  Merge right before an image round, and tell running loops.
+  ImgTest2 cells re-key.  (`menu-dry-run` no longer FAILs an image built
+  before RT13: see "The dry run's entry".)  Merge before an image round,
+  and tell running loops.
 - **Both consoles run a bko-rescue.**  On Linux tty1 and the serial
   console each start their own (as they each had a menu), and so does each
   console on the others: two sessions on one machine, each with its own
-  scan of the disks (read-only, no replay) when it reaches Type a location.
-  Whether the second should wait (a lock, or "bko-rescue runs on tty1")
-  is bko-rescue's to decide; nothing here stops it.
+  scan of the disks (read-only, no replay) into its own folder (see "Two
+  consoles, two scans").  Whether the second should wait (a lock, or
+  "bko-rescue runs on tty1") is bko-rescue's to decide.
 - **The menu from the first screen.**  It is a word in bko-rescue's shell;
   a key on the first screen (`m: menu`) would be a bko-rescue change, and
   its key line is the tests' pattern (`RESCUE_FIRST` allows keys between

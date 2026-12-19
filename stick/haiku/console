@@ -9,9 +9,8 @@
 # Terminal's is xterm-256color) 80x24, as the pty there starts at 80x25; then
 # bko-rescue, not exec'd, again whenever it ends, with stty sane after each
 # run.  The menu (status, Shell, remote access, Reboot, Power off) stays:
-# after three quick failures in a row (bko-rescue ending non-zero within
-# QUICK_S s of its start), so a shell stays reachable; when bko-rescue ends
-# with 0 (Leave bko-rescue, or the terminal hung up); for good when the image
+# after three failures in a row (bko-rescue ending non-zero, however long it
+# ran), so a shell stays reachable; when bko-rescue ends with 0 (Leave bko-rescue, or the terminal hung up); for good when the image
 # has no bko-rescue; and from bko-rescue's shell, as "menu" (an alias from
 # $ENV) or "$BKO_MENU" (console --menu).  Enter alone there goes (back) to
 # bko-rescue.  No font: the Terminal window is 80x25 in its own font.
@@ -24,8 +23,7 @@ here=/boot/system/non-packaged/lib/backotter
 RUN=/boot/system/var/run/backotter
 note=$RUN/remote-access
 RESCUE=/boot/system/non-packaged/bin/bko-rescue
-QUICK_S=10                               # an end this soon after the start is a quick failure
-FAILS_MAX=3                              # quick failures in a row before the menu
+FAILS_MAX=3                              # failures in a row (non-zero ends) before the menu
 
 # Each disk's raw device (/dev/disk/usb/0/0/raw, /dev/disk/nvme/0/raw, ...),
 # not file-backed ones.
@@ -49,7 +47,6 @@ show_status() {
     echo
 }
 
-now() { printf '%(%s)T\n' -1; }
 
 # The serial port's pty (TERM vt100): 80x24, the size bko-rescue draws, and a
 # terminal at the far end likely has (on-serial.py sets it too where its
@@ -86,7 +83,7 @@ console_setup() {
 # menu [WHY [STATUS]]: the status screen and the menu.  WHY says why it is
 # up, and with it Enter alone returns (to bko-rescue): nested (from
 # bko-rescue's shell, console --menu), left (bko-rescue ended with 0) or
-# failed (bko-rescue's quick failures; STATUS its last exit status).  With
+# failed (bko-rescue's failures in a row; STATUS its last exit status).  With
 # none (no bko-rescue) it never returns.  No terminal to read from: exit,
 # and the boot job starts a fresh console.
 menu() {
@@ -99,8 +96,7 @@ menu() {
         clear 2>/dev/null
         show_status
         if [[ ${1:-} == failed ]]; then
-            echo "bko-rescue ended (status ${2:-?}) $FAILS_MAX times in a row, each within $QUICK_S s of its start:"
-            echo "this menu instead."
+            echo "bko-rescue ended (status ${2:-?}) $FAILS_MAX times in a row: this menu instead."
             echo
         fi
         echo "  1) Shell"
@@ -138,25 +134,22 @@ run_rescue() {
 
 # The loop: bko-rescue, again whenever it ends; the menu as menu() says.
 launch() {
-    local fails=0 rc=0 t0
+    local fails=0 rc=0
     while :; do
         if [[ ! -x $RESCUE ]]; then
             menu
         elif ((fails >= FAILS_MAX)); then
             menu failed "$rc"
-            # One more quick failure brings the menu back.
+            # One more failure brings the menu back.
             fails=$((FAILS_MAX - 1))
         else
-            t0=$(now)
             run_rescue
             rc=$?
             if ((rc == 0)); then
                 fails=0
                 menu left
-            elif (($(now) - t0 < QUICK_S)); then
-                fails=$((fails + 1))
             else
-                fails=0
+                fails=$((fails + 1))
             fi
         fi
     done

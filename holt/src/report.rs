@@ -2659,9 +2659,9 @@ pub fn build_with(
     // Thin usage, Qubes's volumes and the raw volumes (crate::qubes).
     let mut lvm = lvm_json(&ctx);
     crate::qubes::thin_usage(sys, &mut lvm, &dm);
-    let in_fs = crate::qubes::mounted_fs_members(sys, &dm);
+    let in_use = crate::qubes::stacked_in_use(sys, &dm, &md);
     let mut raw_sources =
-        crate::qubes::raw_volumes(&mut dm, &lvm, qubes.as_ref(), &activated.lvs, &in_fs);
+        crate::qubes::raw_volumes(&mut dm, &lvm, qubes.as_ref(), &activated.lvs, &in_use);
     let inactive = crate::qubes::inactive_lvs(&lvm, &dm, qubes.as_ref(), dom0);
     crate::qubes::warn_inactive(sys, &inactive, &activated);
     // Raw GPT partitions (crate::rawpart, docs/design/gnome-os.md GN3): by

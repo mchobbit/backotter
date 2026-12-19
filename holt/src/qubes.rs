@@ -301,26 +301,66 @@ pub(crate) fn mounted_fs_members(sys: &Sys, dm: &[Value]) -> Vec<String> {
     out
 }
 
-/// Whether LV device D is in use though nothing mounts it itself
-/// (immutable-1): something stacked on it is open (a holder: a LUKS or
-/// other dm mapping, an md array, an LV of a group on it; open whether or
-/// not what is on that is mounted, and so through every layer), or it is a
-/// member of a multi-device filesystem mounted through another of its
-/// devices (IN_FS, `mounted_fs_members`).  Its image would be written under
-/// what load makes on it, so it is no raw volume.
-fn stacked_in_use(d: &Value, in_fs: &[String]) -> bool {
-    let held = d
-        .get("holders")
-        .and_then(Value::as_array)
-        .is_some_and(|a| !a.is_empty());
-    held || s(d, "name").is_some_and(|n| in_fs.contains(&n))
+/// Whether holder H of an LV of volume group VG is something load makes
+/// on it again (immutable-1; load/rawvol.rs `made_on_raw` refuses the
+/// same on a raw volume): a LUKS container (`dm_json`'s crypt of type
+/// LUKS*), an md array (one of MD), or an LV of another volume group, which
+/// lies on it.  Anything else load doesn't make (a kpartx partition
+/// mapping, a hand-made linear, dm-integrity, bcache, a plain dm-crypt:
+/// load refuses one with a real key, and leaves a random-key one to
+/// crypttab), so it writes the LV's image with nothing over it.
+fn made_again(h: &str, vg: &str, dm: &[Value], md: &[Value]) -> bool {
+    if md.iter().any(|m| s(m, "name").as_deref() == Some(h)) {
+        return true;
+    }
+    let Some(x) = dm.iter().find(|x| s(x, "name").as_deref() == Some(h)) else {
+        return false;
+    };
+    let at = |k: &str| x.at(&["dm", k]).and_then(Value::as_str);
+    match at("target") {
+        Some("crypt") => at("crypt_type").is_some_and(|t| t.starts_with("LUKS")),
+        Some("lvm") => at("vg").is_some_and(|g| g != vg),
+        _ => false,
+    }
+}
+
+/// The LV devices among DM in use though nothing mounts them themselves
+/// (immutable-1): one with a holder load makes on it again (`made_again`:
+/// open whether or not what is on that is mounted), or a member of a
+/// multi-device filesystem mounted through another of its devices
+/// (`mounted_fs_members`).  Its image would be written under what load
+/// makes on it, so it is no raw volume.  A holder load doesn't make keeps
+/// the LV raw: its image is all that brings back what is on it.  MD:
+/// `storage.md_arrays`.
+pub(crate) fn stacked_in_use(sys: &Sys, dm: &[Value], md: &[Value]) -> Vec<String> {
+    let mut out = mounted_fs_members(sys, dm);
+    for d in dm {
+        let (Some(name), Some("lvm"), Some(vg)) = (
+            s(d, "name"),
+            d.at(&["dm", "target"]).and_then(Value::as_str),
+            d.at(&["dm", "vg"]).and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        let held = d
+            .get("holders")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|h| made_again(h, vg, dm, md));
+        if held && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
 }
 
 /// Which LVs are raw volumes, and why: marks each such dm device with
 /// `raw_volume` {image, why, qube, volume} and gives its backup source.
 /// The rule, in order: a mounted LV never (its files are backed up), nor
-/// one in use under what is stacked on it (`stacked_in_use`: its files,
-/// if mounted, are backed up through that); a
+/// one in use under what load makes on it (IN_USE, `stacked_in_use`: its
+/// files, if mounted, are backed up through that); a
 /// Qubes volatile volume never (made empty); a volume qubes.xml names
 /// (its revisions and -snap too); a thin LV that is a snapshot, or the
 /// origin of one; an LV holding a partition table; an LV holding nothing
@@ -337,7 +377,7 @@ pub(crate) fn raw_volumes(
     lvm: &Value,
     qubes: Option<&Value>,
     activated: &[String],
-    in_fs: &[String],
+    in_use: &[String],
 ) -> Vec<Value> {
     let vgs = lvm
         .get("volume_groups")
@@ -382,7 +422,7 @@ pub(crate) fn raw_volumes(
             || d.get("mounted_at")
                 .and_then(Value::as_array)
                 .is_some_and(|a| !a.is_empty())
-            || stacked_in_use(d, in_fs)
+            || s(d, "name").is_some_and(|n| in_use.contains(&n))
         {
             continue;
         }
@@ -2250,16 +2290,20 @@ mod tests {
         assert!(one[0].at(&["raw_volume", "activated"]).is_none());
     }
 
-    /// immutable-1: a thin origin or snapshot that something stacked on it
-    /// uses (a holder: a LUKS mapping, open with or without its filesystem
-    /// mounted, an md array; or a member the kernel lists of a mounted btrfs
-    /// or bcachefs) is no raw volume.  One nothing uses stays raw: a btrfs
-    /// member whose filesystem nothing mounts, and a thin snapshot of a
-    /// mounted btrfs, which has its UUID but isn't one of its devices.
+    /// immutable-1: a thin origin or snapshot that something load makes
+    /// again uses (a holder: a LUKS mapping, open with or without its
+    /// filesystem mounted, an md array, an LV of a group on it; or a member
+    /// the kernel lists of a mounted btrfs or bcachefs) is no raw volume.
+    /// One nothing uses stays raw: a btrfs member whose filesystem nothing
+    /// mounts, and a thin snapshot of a mounted btrfs, which has its UUID
+    /// but isn't one of its devices.  So does one under a holder load
+    /// doesn't make (audit b1 review): a kpartx partition mapping on a disk
+    /// image, dm-integrity, a plain dm-crypt, bcache; were it no raw volume,
+    /// load would make it empty and lose what is on it.
     #[test]
     fn in_use_under_a_stack_is_no_raw_volume() {
         let mut lvs = String::new();
-        for i in 1..=5 {
+        for i in 1..=9 {
             lvs += &format!(
                 r#"{{"name": "o{i}", "status": ["VISIBLE"], "segments": [{{"type": "thin", "thin_pool": "p"}}]}},
                    {{"name": "s{i}", "status": ["VISIBLE"], "segments": [{{"type": "thin", "thin_pool": "p", "origin": "o{i}"}}]}},"#
@@ -2275,10 +2319,15 @@ mod tests {
                 r#"{{"name": "{n}", "holders": [{holders}], "dm": {{"target": "lvm", "vg": "vg", "lv": "{lv}"}}, "content": {content}, "mounted_at": []}}"#
             )
         };
+        let above = |n: &str, dm: &str| {
+            format!(
+                r#"{{"name": "{n}", "holders": [], "dm": {dm}, "content": null, "mounted_at": []}}"#
+            )
+        };
         let luks = r#"{"type": "crypto_LUKS", "uuid": "9b0e5c11-0000-4000-8000-0000000000da"}"#;
         let fs = |t: &str, u: &str| format!(r#"{{"type": "{t}", "uuid": "{u}"}}"#);
-        let mut dms = crate::json::parse(&format!(
-            "[{}, {}, {}, {}, {}, {}, {}, {}, {}, {}]",
+        let gpt = r#"null, "partition_table": {"type": "gpt"}"#;
+        let list = [
             // A LUKS container open on the origin: its snapshot is idle.
             dm("dm-0", "o1", luks, r#""dm-20""#),
             dm("dm-1", "s1", luks, ""),
@@ -2294,9 +2343,29 @@ mod tests {
             dm("dm-7", "s4", &fs("ext4", "e"), ""),
             // A bcachefs whose other member is mounted.
             dm("dm-8", "o5", &fs("bcachefs", "c1"), ""),
-            dm("dm-9", "s5", &fs("bcachefs", "c1"), "")
-        ))
-        .unwrap();
+            dm("dm-9", "s5", &fs("bcachefs", "c1"), ""),
+            // A disk image with kpartx's mapping of its partition 2.
+            dm("dm-10", "o6", gpt, r#""dm-21""#),
+            // dm-integrity, a plain dm-crypt and bcache on origins.
+            dm("dm-11", "o7", r#"{"type": "DM_integrity"}"#, r#""dm-22""#),
+            dm("dm-12", "o8", "null", r#""dm-23""#),
+            dm("dm-13", "o9", r#"{"type": "bcache"}"#, r#""bcache0""#),
+            // An LV of group g2, which lies on the snapshot.
+            dm("dm-14", "s9", r#"{"type": "LVM2_member"}"#, r#""dm-24""#),
+            above(
+                "dm-20",
+                r#"{"target": "crypt", "crypt_type": "LUKS2", "dm_name": "data"}"#,
+            ),
+            above("dm-21", r#"{"target": "partition", "dm_name": "vg-o6p2"}"#),
+            above("dm-22", r#"{"target": "integrity", "dm_name": "int"}"#),
+            above(
+                "dm-23",
+                r#"{"target": "crypt", "crypt_type": "PLAIN", "dm_name": "pl"}"#,
+            ),
+            above("dm-24", r#"{"target": "lvm", "vg": "g2", "lv": "inner"}"#),
+        ];
+        let mut dms = crate::json::parse(&format!("[{}]", list.join(", "))).unwrap();
+        let md = crate::json::parse(r#"[{"name": "md1", "md": {"level": "raid1"}}]"#).unwrap();
         let t = crate::testutil::Tree::new("qubes-in-use");
         t.file("/sys/fs/btrfs/b1/devices/vda1", "")
             .file("/sys/fs/btrfs/b1/devices/dm-2", "")
@@ -2312,22 +2381,30 @@ mod tests {
         let Value::Arr(a) = &mut dms else {
             unreachable!()
         };
-        let in_fs = mounted_fs_members(&sys, a);
-        assert_eq!(in_fs, ["dm-2", "dm-8"]);
-        let src = raw_volumes(a, &lvm, None, &[], &in_fs);
-        let raw: Vec<bool> = a.iter().map(|d| d.get("raw_volume").is_some()).collect();
+        assert_eq!(mounted_fs_members(&sys, a), ["dm-2", "dm-8"]);
+        let Value::Arr(md) = &md else { unreachable!() };
+        let in_use = stacked_in_use(&sys, a, md);
+        assert_eq!(in_use, ["dm-2", "dm-8", "dm-0", "dm-5", "dm-14"]);
+        let src = raw_volumes(a, &lvm, None, &[], &in_use);
+        let raw: Vec<&str> = a
+            .iter()
+            .filter(|d| d.get("raw_volume").is_some())
+            .filter_map(|d| d.at(&["dm", "lv"]).and_then(Value::as_str))
+            .collect();
         assert_eq!(
             raw,
-            [
-                false, true, false, true, true, false, true, true, false, true
-            ],
+            ["s1", "s2", "o3", "o4", "s4", "s5", "o6", "o7", "o8", "o9"],
             "{a:?}"
         );
         assert_eq!(
             a[1].at(&["raw_volume", "why"]).and_then(Value::as_str),
             Some("a thin snapshot of vg/o1")
         );
-        assert_eq!(src.len(), 6);
+        assert_eq!(
+            a[10].at(&["raw_volume", "why"]).and_then(Value::as_str),
+            Some("the origin of thin snapshots")
+        );
+        assert_eq!(src.len(), 10);
         assert!(
             src.iter()
                 .all(|x| s(x, "device").as_deref() != Some("dm-0"))
@@ -2343,7 +2420,14 @@ mod tests {
             }
         }
         raw_volumes(b, &lvm, None, &[], &[]);
-        assert!(b.iter().all(|d| d.get("raw_volume").is_some()));
+        assert!(
+            b.iter()
+                .filter(
+                    |d| d.at(&["dm", "target"]).and_then(Value::as_str) == Some("lvm")
+                        && d.at(&["dm", "vg"]).and_then(Value::as_str) == Some("vg")
+                )
+                .all(|d| d.get("raw_volume").is_some())
+        );
     }
 
     #[test]

@@ -1,14 +1,13 @@
 # Audit ledger: tests for findings not yet fixed
 
-The 2026-12-14 restore-fidelity audit left audit tests that fail because the finding they test is not fixed. Each is marked `#[ignore = "FINDING-ID: reason"]`, so a new failure in the suite stands out. They are listed, not hidden: `cargo test -- --ignored` runs them (all 67 still fail, with the 6 tests that were already ignored: 73 in all), and `cargo test -- --ignored --list` names them. When a finding is fixed, remove its `#[ignore]` and its row here. Finding ids refer to the audit's lists (`open-findings-A.md`, `open-findings-B.md`, `FIXES.md`, kept with the audit notes), cluster ids B1 to B28 and list A item numbers (A10, A18) likewise.
+The 2026-12-14 restore-fidelity audit left audit tests that fail because the finding they test is not fixed. Each is marked `#[ignore = "FINDING-ID: reason"]`, so a new failure in the suite stands out. They are listed, not hidden: `cargo test -- --ignored` runs them (all 66 still fail; with the 9 tests that were already ignored, 6 in the library and 3 in holt/tests, that is 75 in all), and `cargo test -- --ignored --list` names them. When a finding is fixed, remove its `#[ignore]` and its row here. Finding ids refer to the audit's lists (`open-findings-A.md`, `open-findings-B.md`, `FIXES.md`, kept with the audit notes), cluster ids B1 to B28 and list A item numbers (A10, A18) likewise.
 
 Status: **open** = fixable on Linux, needs the owner's approval and a comparison run unless the 'unblocks' column says a note only; **held** = deferred by the owner (B5, waiting for a BIOS PC); **needs-owner** = waits on a policy decision; **needs-BSD** = BSD, illumos or Haiku, checked from code only, needs such a host or guest.
 
-Totals: 67 ignored tests. By status: held 3, needs-BSD 18, needs-owner 3, open 43.
+Totals: 66 ignored tests. By status: held 3, needs-BSD 18, needs-owner 3, open 42.
 
 | id | test | severity | cluster | status | what unblocks it |
 |---|---|---|---|---|---|
-| immutable-1 | `scenarios::rawvol::no_raw_write_under_an_open_luks_on_a_thin_origin` | data-loss | B3 | fixed | 273646af (branch audit-20261214-b1-thin-luks): no longer ignored; farm VM comparison on debian13 passed 2026-12-19 (base: /th corrupt; fix: old dump refused, exit 4, nothing written; new dump restores and boots, /th's files and the raw LVs' SHA-256 as the source's) |
 | immutable-2 | `scenarios::vanilla_future_root_mounted_elsewhere` | data-loss | B3 | open | approval; Vanilla guest |
 | niche-1 | `scenarios::tinyhat::audit_niche1_fourth_partition_is_not_made_again_empty` | data-loss | B3 | open | approval; Tiny Hat guest |
 | cmds2-2 | `load::commands::tests::an_own_key_signed_loader_is_not_replaced_by_an_unsigned_one` | unbootable | B12 | open | approval; OVMF VM with custom keys |

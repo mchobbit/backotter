@@ -312,6 +312,37 @@ class E2Judges(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("the cross-built (exit 124) run didn't finish", out)
 
+    def test_tests_read_across_a_child_s_stray_output(self):
+        # e2b (illumos, 2026-12-19): a child cat's stderr between "test NAME ... " and "ok"
+        stray = "cat: /tmp/bko-holt-softraid-pass-1129-591/k/none: cannot open [No such file or directory]"
+        log = ("test a ... ok\n"
+               f"test other::softraid::tests::what_load_cannot_make_is_refused ... {stray}\nok\n"
+               f"test b ... {stray}\n{stray}\nFAILED\n"     # two stray lines, then the result
+               f"test c ... {stray}ignored\n"              # a stray write with no newline
+               f"test d ... ok{stray}\n"                   # one between "ok" and its newline
+               f"test e ... {stray}\n"                     # its result lost: missing, not the next's
+               "test f ... ok\n"
+               "test result: FAILED. 4 passed; 1 failed\n")
+        t, done = holt_e2.parse_libtest(log.splitlines(True))
+        self.assertTrue(done)
+        self.assertEqual(t, {"a": "ok", "other::softraid::tests::what_load_cannot_make_is_refused": "ok",
+                             "b": "FAILED", "c": "ignored", "d": "ok", "f": "ok"})
+        self.assertEqual(holt_e2.parse_libtest(["test g ... \n", "test result: ok. 0 passed\n", "ok\n"]),
+                         ({}, True), "the run's end leaves a waiting test missing")
+        n = self.results("n", {"lib-bko_holt": (0, "test other::softraid::tests::what_load_cannot_make_is_refused ... ok\n")})
+        x = self.results("x", {"lib-bko_holt": (0, "test other::softraid::tests::what_load_cannot_make_is_refused"
+                                                   f" ... {stray}\nok\n")})
+        rc, out = self.run_cmd(["tests", n, x, "illumos"])
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(out.splitlines()[-1].startswith("E2 step 2 illumos: PASS"), out)
+
+    def test_e2_puts_test_stderr_apart(self):
+        with open(os.path.join(H1D, "holt-e2.sh")) as f:
+            sh = f.read()
+        line = next(ln for ln in sh.splitlines() if "--test-threads=2" in ln and "vm_ssh" in ln)
+        self.assertNotIn("2>&1", line)
+        self.assertIn('>"$2/$name.log" 2>"$2/$name.err"', line)
+
     def test_artifacts(self):
         lines = [{"reason": "compiler-artifact", "target": {"kind": ["lib"], "name": "bko_holt"},
                   "profile": {"test": True}, "executable": "/t/deps/bko_holt-1"},

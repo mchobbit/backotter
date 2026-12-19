@@ -24,7 +24,8 @@
 #           (holt-cross.sh --tests, its executables put at the paths they were built at),
 #           and built natively there by the guest's own Rust (cargo test --no-run), each
 #           test binary run as root with --test-threads=2; holt_e2.py tests compares
-#           them (OUT/cross/ and OUT/native/: tests.tsv NAME RC SECS, NAME.log)  OUT/step2.txt
+#           them (OUT/cross/ and OUT/native/: tests.tsv NAME RC SECS, NAME.log, NAME.err)
+#           OUT/step2.txt
 # The guest: a throwaway (-snapshot) copy of the image the VM build builds in,
 # WORK/vms-bko-build/VM-rust.qcow2 (the test guest freebsd14, netbsd11 or openbsd8 with Rust
 # and a C compiler), else of the test guest (dragonfly6 and omnios60, which have no build
@@ -149,10 +150,14 @@ run_tests() {  # ARTIFACTS.tsv DIR: each test binary (NAME 1 PATH) run in the tr
     local name test path s rc
     : >"$2/tests.tsv"
     # (fd 3: vm_ssh's ssh reads stdin, and would eat the list)
+    # stdout (libtest's results) in NAME.log, stderr (a test's children's, which libtest's
+    # capture doesn't take, and ssh's own) apart in NAME.err: a child's message on stderr
+    # landed between "test NAME ... " and its "ok" (e2b, illumos, 2026-12-19), and the
+    # result was counted missing.  (vm_ssh has no tty: ssh keeps the two streams apart.)
     while IFS=$'\t' read -r -u 3 name test path; do
         [[ $test == 1 ]] || continue
         s=$SECONDS rc=0
-        T=3600 vm_ssh "cd $tree && $path --test-threads=2 2>&1" </dev/null >"$2/$name.log" 2>&1 || rc=$?
+        T=3600 vm_ssh "cd $tree && $path --test-threads=2" </dev/null >"$2/$name.log" 2>"$2/$name.err" || rc=$?
         printf '%s\t%s\t%s\n' "$name" "$rc" "$((SECONDS - s))" >>"$2/tests.tsv"
     done 3<"$1"
 }

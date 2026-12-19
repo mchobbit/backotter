@@ -599,14 +599,23 @@ Common rules:
   `--json`, the log: `stdin` is null and `stdin_bytes` and `stdin_sha256`
   stand for it; the plan's `text` shows `# (N bytes, private: not
   shown)` in its heredoc's place.
-- A `password=` item's value (lilo.conf's, global or an image's, which
-  the dump keeps in `boot.lilo`'s options for the copy) is `<password>`
-  in everything load prints, in either mode (the text plan, a dry run's
-  copy of lilo.conf, a Problem that quotes an item, standard error, every
-  document and event) and in the log, text mode's included
-  (`redact::scrub_passwords`, RustAudit1 HD1-01).  The dump and the file
-  load writes keep it as it is.  A text plan with no password in it is
-  unchanged.
+- A secret is hidden in everything load prints, in either mode (the text
+  plan, a dry run's copy of lilo.conf, a Problem that quotes an item,
+  standard error, every document and event) and in the log, text mode's
+  included, which the restored system keeps as /var/log/bko-holt
+  (`redact::scrub_passwords`, and `redact::scrub_value` over each string
+  of a document; RustAudit1 HD1-01, audit P-7).  It is report-bug's rule
+  (below): the value of a `password=`, `password2=`, `pass=`, `pass2=`,
+  `passwd=`, `passphrase=` or `secret=` item (lilo.conf's, global or an
+  image's, which the dump keeps in `boot.lilo`'s options for the copy; a
+  mount's options) as `<password>`, also as `--KEY VALUE`, `"KEY":
+  "VALUE"` and a line's `KEY: VALUE`; a CIFS user name's `%PASS` and
+  curlftpfs's `user=USER:PASS` in a list of options; a URL's password as
+  `REDACTED`; and a network mount's options field as `<mount-options>`
+  (an fstab line that a heredoc writes, a mount command's `-o`).  The
+  dump and the files load writes keep them as they are, and `plan_sha256`
+  is over the commands, not this text.  A text plan with no secret in it
+  is unchanged.
 
 ### `bko-holt-error`
 
@@ -2761,15 +2770,25 @@ once.
   it into a report.  A `password=` item's value is `<password>` wherever
   it is in a report (the layout's and the dump's `boot.lilo` options, the
   plan, a log an older bko-holt wrote), `--no-redact` or not (RustAudit1
-  HD1-01).  So is the value of a `password2=`, `pass=`, `pass2=` or
-  `secret=` item (CIFS's and Ceph's mount options; audit r2bugreport-3);
-  in a mount's options field (fstab's and mountinfo's `options`,
-  mountinfo's `super_options`, and those fields of such lines in a log or
-  an attached file) a value runs to its `,` (not `,,`) or white space,
-  quotes and backslashes included.  A network mount's (cifs, smb3, smbfs,
-  ceph, davfs, sshfs, as a FUSE subtype too) options fields are
-  `<mount-options>` whole; its type, source and mount point stay.  load's
-  own output and log hide `password=` alone, as before.
+  HD1-01).  So is the value of a `password2=`, `pass=`, `pass2=`,
+  `passwd=` (ncpfs; ecryptfs's `passphrase_passwd=`), `passphrase=` or
+  `secret=` item (CIFS's and Ceph's mount options; audit r2bugreport-3,
+  P-7), also as `--KEY VALUE` and `"KEY": "VALUE"` (a JSON member of
+  that name too), and `password`, `password2`, `passphrase` and `secret`
+  as a line's `KEY: VALUE`; a CIFS user name's `%PASS` and curlftpfs's
+  `user=USER:PASS` in a list of options; and a URL's password
+  (`REDACTED`).  A quote or backslash inside a word is in its value
+  (`password=Ab'cd`); in a list of options (the key after a `,`) a value
+  ends at its `,`.  In a mount's options field (fstab's and mountinfo's
+  `options`, mountinfo's `super_options`, and those fields of such lines
+  in a log or an attached file, one with a `# comment` after it too, and
+  a mount command's `-o`) a value runs to its `,` (not `,,`) or white
+  space, quotes and backslashes included.  A network mount's (cifs, smb3,
+  smbfs, ceph, davfs, sshfs, curlftpfs, ncpfs, as a FUSE subtype too)
+  options fields are `<mount-options>` whole; its type, source and mount
+  point stay; on another line that names such a type as a word (findmnt
+  with more columns), each list of options (`a=b,c`) is.  load's own
+  output and log hide the same (Common rules).
 
 ## What each screen needs, and where it comes from
 

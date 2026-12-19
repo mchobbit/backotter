@@ -1000,9 +1000,10 @@ fn main_inner(args: &[String]) -> (u8, String) {
 
 /// Runs what `opts` asks for on `sys` (the system load runs on, whose disks
 /// are the targets): the exit status, standard output and standard error,
-/// neither of them with a password= item's value in it (a dry run's copy
-/// of lilo.conf, a Problem that quotes an item; `crate::redact::`
-/// `scrub_passwords`, `RustAudit1` HD1-01).
+/// neither of them with a secret in it (a password= item's value in a dry
+/// run's copy of lilo.conf or a Problem that quotes an item, a network
+/// mount's options; `crate::redact::scrub_passwords`, `RustAudit1` HD1-01,
+/// audit P-7).
 pub fn run(opts: &Options, layout_text: &str, sys: &Sys) -> (u8, String, String) {
     let (code, out, err) = run_raw(opts, layout_text, sys);
     let shown = |t: &str| crate::redact::scrub_passwords(t).into_owned();

@@ -31,9 +31,10 @@ use std::io::{BufRead, Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// TEXT into the log, whatever the mode: a password= item's value as
-/// <password> (`crate::redact::scrub_passwords`: LILO's copy of lilo.conf,
-/// `RustAudit1` HD1-01), and the password of every repository URL in it as
+/// TEXT into the log, whatever the mode: every secret's value as
+/// <password> and a network mount's options as <mount-options>
+/// (`crate::redact::scrub_passwords`: LILO's copy of lilo.conf, `RustAudit1`
+/// HD1-01; an fstab heredoc's cifs line, audit P-7), and the password of every repository URL in it as
 /// `REDACTED` (`plan::text_repo_redacted`: text mode takes `--repo
 /// rest:https://user:pass@host/`, and the URL is in the run's arguments, the
 /// archiver's command and maybe its stderr, ext-audit 006).  The log goes
@@ -3474,6 +3475,51 @@ mod tests {
             "{logged}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    /// load.log, which the restored system keeps as /var/log/bko-holt,
+    /// hides what a bug report hides (audit P-7): a CIFS fstab line that a
+    /// heredoc (`--reformat`'s rewritten fstab) carries has its options as
+    /// <mount-options>; pass=, pass2=, password2=, secret= and passwd=
+    /// values, a mount command's -o, and a URL's password are hidden; the
+    /// rest of each line stays.
+    #[test]
+    fn load_log_hides_mount_secrets() {
+        let t = Tree::new("load-exec-log-mount-secrets");
+        let log_path = t.p("/load.log");
+        let mut log = Some(std::fs::File::create(&log_path).unwrap());
+        let fstab = "UUID=1 / ext4 defaults 0 1\n\
+                     //nas/s1 /mnt/b cifs username=alice,pass=PwOne1,uid=1000 0 0\n\
+                     mon:/ /mnt/c ceph name=a,secret=PwTwo2== 0 0 # ceph\n\
+                     /srv/enc /mnt/g fuse.gocryptfs pass2=Pw'Three3,allow_other 0 0\n";
+        log_line(
+            &mut log,
+            &Cmd::write_file("/mnt/bko-target/etc/fstab", fstab.to_string()).shell(),
+        );
+        log_line(
+            &mut log,
+            "mount -t cifs -o password2=PwFour4,uid=1 //nas/s /mnt\n",
+        );
+        log_line(&mut log, "ncpmount -o passwd=PwFive5 x\nsecret: PwSix6\n");
+        log_line(&mut log, "davfs https://u:PwSeven7@h/d\n");
+        drop(log);
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        for n in [
+            "PwOne1", "PwTwo2", "Three3", "PwFour4", "PwFive5", "PwSix6", "PwSeven7",
+        ] {
+            assert!(!logged.contains(n), "{n}: {logged}");
+        }
+        for want in [
+            "UUID=1 / ext4 defaults 0 1\n",
+            "//nas/s1 /mnt/b cifs <mount-options> 0 0\n",
+            "mon:/ /mnt/c ceph <mount-options> 0 0 # ceph\n",
+            "/srv/enc /mnt/g fuse.gocryptfs pass2=<password>,allow_other 0 0\n",
+            "mount -t cifs -o <mount-options> //nas/s /mnt\n",
+            "passwd=<password> x\nsecret: <password>\n",
+            "https://u:REDACTED@h/d",
+        ] {
+            assert!(logged.contains(want), "{want}\n{logged}");
+        }
     }
 
     /// The password in a repository's URL never reaches the log: not in the

@@ -1489,6 +1489,11 @@ fn run_core(
             }
         }
         log_line(&mut log, &format!("==== stage {}", s.name()));
+        // A new tree (or new disks): no copy the boot stage kept of an
+        // earlier one's files is this tree's (audit cmds2-5).
+        if matches!(s, Stage::Restore | Stage::Partition) {
+            clear_boot_kept_copies(sys);
+        }
         // A new tree needs its own boot stage.
         if s == Stage::Restore {
             let _ = std::fs::remove_file(sys.p(&status::boot_marker()));
@@ -2767,6 +2772,23 @@ fn settle_stage(
 /// host's `RUN_DIR`, or a test's tree).
 fn write_mark(sys: &Sys, path: &str, text: &str) -> Result<(), String> {
     write_file(&sys.p(path).to_string_lossy(), text, false)
+}
+
+/// `status::boot_kept_copies` removed through SYS: a directory with what's
+/// in it, anything else as itself; what isn't there, or won't go, is left.
+fn clear_boot_kept_copies(sys: &Sys) {
+    for k in status::boot_kept_copies() {
+        let p = sys.p(&k);
+        match std::fs::symlink_metadata(&p) {
+            Ok(m) if m.is_dir() => {
+                let _ = std::fs::remove_dir_all(&p);
+            }
+            Ok(_) => {
+                let _ = std::fs::remove_file(&p);
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 /// Format run again over an earlier attempt of it that didn't end (audit
@@ -8284,6 +8306,34 @@ mod tests {
             let (code, out, err) = run_with(&lay, &a, &s, &[stage], &fine);
             assert_eq!(code, EXIT_OK, "{name}: {out}{err}");
             assert!(!t.p(&status::keys_done_marker()).exists(), "{name}");
+        }
+    }
+
+    /// A restore forgets the copies a boot stage that didn't end kept in
+    /// RUN_DIR (LVM's devices file, audit cmds2-5): they are an earlier
+    /// tree's, maybe another layout's, and the next boot stage keeps only
+    /// what isn't kept.  Assemble leaves them (the tree is the same).
+    #[test]
+    fn restore_forgets_the_boot_stages_kept_copies() {
+        let (t, s, l) = restored("load-exec-boot-copies", "/usr/sbin/rustic-bko");
+        t.file("/usr/sbin/rustic-bko", "");
+        let lay = layout_of(&l);
+        let fine = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Ok(Vec::new());
+        let [parent, parent_new, new, dir] = status::boot_kept_copies();
+        for (name, stage, gone) in [("assemble", Stage::Assemble, false), ("restore", Stage::Restore, true)] {
+            t.file(&format!("{dir}/system.devices"), "IDTYPE=devname IDNAME=/dev/vdb3\n")
+                .file(&format!("{new}/system.devices"), "")
+                .file(&parent, "")
+                .file(&parent_new, "");
+            let a = opts_of(&[
+                "--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw", "--only", name,
+                "--commit",
+            ]);
+            let (code, out, err) = run_with(&lay, &a, &s, &[stage], &fine);
+            assert_eq!(code, EXIT_OK, "{name}: {out}{err}");
+            for k in [&parent, &parent_new, &new, &dir] {
+                assert_eq!(t.p(k).exists(), !gone, "{name}: {k}");
+            }
         }
     }
 

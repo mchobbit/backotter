@@ -117,9 +117,12 @@ with no Linux boot. On arm64 the serial name is `ttyAMA0`, as today.
    nothing on it can bring a byte: on the A100 (2026-12-16; a 16550A at
    0x3f8, no cable) the menu sat on the default until someone pressed Enter.
    A firmware that reads the port itself (OVMF's TerminalDxe, a BMC's console
-   redirection) still hands its keys to GRUB's console, so QEMU checks this
-   under BIOS only (boot mode `bios-boot-env`: boot-test.py `--boot-env`,
-   check `boot-env-serial-noise`).
+   redirection) still hands its keys to GRUB's console. QEMU checks this with
+   boot-test.py `--boot-env`, check `boot-env-serial-noise`: boot mode
+   `bios-boot-env`, and `uefi-boot-env` with OVMF kept off COM1 ("Serial noise
+   under UEFI in QEMU" below). Every image round's Linux boot check and
+   ImgTest2's `img:linux` run `bios-boot-env` (user, 2026-12-16);
+   `uefi-boot-env` is by hand only.
    `bko-holt stick --boot-default ID [--boot-timeout N]` writes the file (GRUB's
    1024-byte environment block); `--boot-default none` removes it. Absent on
    every image, so a stick never boots anything by itself unless someone asked.
@@ -195,7 +198,49 @@ only) keeps working for scripts and tests; no GRUB entry uses it.
   check the restore entries are hidden without a backup change to "shown,
   and the chooser says no backups found".
 - The image round's Linux boot check and ImgTest2's `img:linux` add
-  `uefi-backup-ram` (about 3 minutes).
+  `uefi-backup-ram` (about 3 minutes), and since 2026-12-16 `bios-boot-env`
+  (two short boots, about 2 minutes; "Headless boxes").
+
+### Serial noise under UEFI in QEMU
+
+OVMF as Debian ships it (2025.02) makes COM1 a console of its own: its
+PlatformBootManagerLib adds the ISA bridge's COM1 (and COM2) to `ConIn`,
+`ConOut` and `ErrOut` at every boot, with no PCD or fw_cfg switch, and its
+TerminalDxe relays the port's keys to GRUB's `console`. So noise on COM1
+stopped the countdown of the image with the fix as well as of the one without
+(Clementi, 2026-12-16: `--boot-env` under `uefi`, both FAIL). What was tried
+there, images from 84d4c019 (before) and 90368ee5 (the fix's branch), one
+layer, `make-img.sh --test` in the RAM disk:
+
+| OVMF's variables | before the fix | the fix |
+|---|---|---|
+| as shipped | FAIL (countdown stopped) | FAIL (countdown stopped) |
+| `ConIn` alone written, no COM1 | PASS | PASS |
+| `ConIn`, `ConOut` and `ErrOut` written, no COM1 | FAIL | PASS |
+
+The variables are written into the guest's copy of `OVMF_VARS_4M.fd` with
+`virt-fw-vars --set-json` before QEMU starts, with attributes OVMF never gives
+them (non-volatile and boot service, no runtime): edk2's variable driver
+refuses to rewrite a variable with other attributes, so OVMF's own update at
+boot fails and they stay as written. `ConIn` is the PS/2 keyboard alone,
+`ConOut` and `ErrOut` empty: OVMF never connects a terminal to COM1 and never
+reads it, as a PC without console redirection (the A100). GRUB's `serial
+--unit=0` still finds the UART at 0x3f8. With `ConIn` alone, OVMF's terminal on
+COM1 (there for `ConOut`) still drains the port and took the noise before
+GRUB on the image without the fix. Ruled out without a run: a second UART
+(OVMF adds COM2 to the consoles too, and GRUB's `--unit=0` reads only 0x3f8),
+a PCI UART (OVMF adds PCI 16550s to the consoles), PIIX4 as the south bridge
+(OVMF's SioBusDxe takes any ISA bridge), and a break (OVMF drops only the byte
+read with the break flag, QEMU's NUL; the space after it reaches both).
+
+boot-test.py's `--boot-env` does this for its noise boot under `uefi`
+(`QUIET_COM1_VARS`); the second boot, whose `boot.env` is ignored, has OVMF's
+variables as shipped. `uefi-boot-env` is not in img-one.sh's modes. Proof
+with the committed harness (`boot-modes.sh --no-zoo linux IMG OUT
+uefi-boot-env bios-boot-env`, Clementi, 2026-12-16, under `cmp-run.sh
+--reserve`): the image from 84d4c019 FAILs both (the countdown stopped at 5 s
+after the noise), the fix's PASSes both (65 checks ok, 0 FAIL);
+`uefi-boot-env` twice more on each, the same.
 
 ## Open questions (recommendations first)
 

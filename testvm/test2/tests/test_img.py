@@ -209,6 +209,22 @@ class Parse(unittest.TestCase):
         needs, _ = img.boot_needs(("bios",), files)
         self.assertEqual(needs, {"boot:bios:a": "PASS", "boot:bios": "FAIL"})
 
+    def test_a_first_boot_that_failed_says_why(self):
+        # bios-boot-env on an image from before the A100 fix (boot-menu.md, "Headless boxes"): the
+        # first boot's countdown stopped at the serial noise, the second boot's checks passed.
+        out = ("  note: boot-env-serial-noise FAIL: sent '\\x00 ' to the serial line at 5 s of GRUB's countdown, "
+               "which stopped: no tick and no kernel in 15 s (keys read from the serial line)\n"
+               "bios: GRUB's countdown stopped at 5 s after the serial noise (see /o/boot-bios-boot-env.log)\n"
+               "bios: boot.env naming bko-restore-ram, a second boot (serial log /o/boot-bios-boot-env.ignored.log)\n"
+               "bios (usb): reached login in 22 s\n"
+               "  ok   boot-env-ignored     console=tty0 console=ttyS0,115200n8\n"
+               "  ok   boot-env-ignored-countdown GRUB counted down from 3 s, as 3\n")
+        needs, fails = img.boot_needs(("bios-boot-env",), {"boot-bios-boot-env.out": out, "boot-bios-boot-env.rc": "1\n"})
+        self.assertEqual(needs, {"boot:bios-boot-env:boot-env-ignored": "PASS",
+                                 "boot:bios-boot-env:boot-env-ignored-countdown": "PASS", "boot:bios-boot-env": "FAIL"})
+        self.assertEqual(fails, ["boot:bios-boot-env: exit 1 though its checks passed: "
+                                 "GRUB's countdown stopped at 5 s after the serial noise"])
+
     NOTED = ("bios (usb): reached login in 41 s\n  ok   tools  all present\n"
              "  note: stall woken: the console was quiet 15 s waiting for b'BKO-CHECK x .*\\n': nudged 1 time(s) with '\\x14', and it answered within 2 s\n"
              "  note: slow, no stall: the console was quiet 15 s waiting for b'BKO-CHECK y .*\\n': nudged 1 time(s) with '\\x14'; nothing held back came at once\n"
@@ -2143,7 +2159,7 @@ class LanesSize(unittest.TestCase):
         wr(os.path.join(self.here, "img-one.sh"), re.sub(r'(?m)^MODES_linux="[^"]*"', f'MODES_linux="{line}"', self.one))
 
     def test_the_round_tests_the_two_stick_modes(self):
-        self.assertRegex(self.one, r'(?m)^MODES_linux="bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick uefi-toram uefi-toram-repo uefi-backup-ram uefi-restore-ram-otherdisk"$')
+        self.assertRegex(self.one, r'(?m)^MODES_linux="bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick uefi-toram uefi-toram-repo uefi-backup-ram uefi-restore-ram-otherdisk bios-boot-env"$')
         self.assertRegex(self.one, r'(?m)^MODES_other="bios uefi"$')
 
     def test_two_stick_copies_on_the_current_numbers(self):
@@ -2328,7 +2344,7 @@ class Spec(unittest.TestCase):
             d = json.load(f)
         self.assertEqual(sorted(d["entries"]), sorted(tool_img.PLATFORMS))
         self.assertEqual(d["entries"]["linux"]["modes"], ["bios", "uefi", "uefi-secureboot", "cdrom", "uefi-toram", "uefi-toram-repo",
-                                                          "uefi-backup-ram", "uefi-restore-ram-otherdisk"])
+                                                          "uefi-backup-ram", "uefi-restore-ram-otherdisk", "bios-boot-env"])
         self.assertEqual(d["entries"]["netbsd"]["modes"], ["bios", "uefi"])
         self.assertEqual(d["soft"], ["qemu", "ovmf"])
         self.assertTrue(d["kinds"]["image"]["bins_from_image"])

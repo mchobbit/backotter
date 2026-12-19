@@ -148,8 +148,11 @@ def boot_needs(modes, files):
             if not ok:
                 fails.append(cut(f"boot:{mode}:{name}: {detail}"))
         if rc not in ("", "0") and all(ok for _, ok, _ in got["checks"]):
+            # A mode of two boots (bios-boot-env) whose first failed: the second's checks passed,
+            # and the first's failure line says why.
             needs[f"boot:{mode}"] = "FAIL"
-            fails.append(cut(f"boot:{mode}: exit {rc} though its checks passed"))
+            fails.append(cut(f"boot:{mode}: exit {rc} though its checks passed"
+                             + (f": {got['why']}" if got["why"] else "")))
     return needs, fails
 
 

@@ -161,11 +161,22 @@ check_passphrase() {
     [[ $(LC_ALL=C tr -d ' -~' <"$1" | wc -c | tr -d ' ') == 0 ]] || die "$1 has a character that isn't printable ASCII: it must be typeable at GRUB's prompt"
 }
 
-# secure_boot_on VAR: whether efivarfs's SecureBoot variable VAR says on
-# (its value, the byte after the four of attributes, is 1).  No variable,
-# or 0: off.
+# secure_boot_on VAR: whether efivarfs's SecureBoot variable VAR (the EFI
+# global variable GUID's) says on: its value, the byte after the four of
+# attributes, is 1.  No variable: off; 0: off.  Fails closed: a variable
+# that is there but can't be read, has no value byte or holds anything
+# else dies rather than passing for off.
 secure_boot_on() {
-    [[ -f $1 && $(od -An -t u1 -j 4 -N 1 "$1" | tr -d ' ') == 1 ]]
+    local v
+    [[ -e $1 || -L $1 ]] || return 1
+    v=$(od -An -t u1 -j 4 -N 1 "$1" 2>/dev/null) || die "can't read $1: whether Secure Boot is on can't be told"
+    v=${v//[[:space:]]/}
+    [[ -n $v ]] || die "can't read $1: no value byte after its attributes, so whether Secure Boot is on can't be told"
+    case $v in
+        1) return 0 ;;
+        0) return 1 ;;
+        *) die "$1's value is $v, not 0 or 1: whether Secure Boot is on can't be told" ;;
+    esac
 }
 
 # swap_bytes RAM_BYTES AVAILABLE_BYTES: swapSuggestion for "small" swap: 2 x

@@ -674,13 +674,23 @@ the erase of `TTSMA259LX00914`.
 ### Step 2. The keys on bs1-g3
 
 ```
-rescue "sudo -n sh -c 'mkdir -p /mnt/bs1-backup; findmnt -S LABEL=bs1-g3 >/dev/null || mount -t ext4 LABEL=bs1-g3 /mnt/bs1-backup;
-  mkdir -p -m 700 $B/keys; df -h /mnt/bs1-backup; ls -la $B/keys'" </dev/null    # 6 GB free or more
+rescue 'findmnt -S LABEL=bs1-g3' </dev/null                # nothing, or TARGET /mnt/bs1-backup
 ```
 
-If `findmnt` shows the drive mounted somewhere else already, that is `B`'s
-start. The passphrase there now must be saved on Bigfoot before it is
-replaced: older g3 backups need theirs.
+`B`, `put` and Step 4's `bs1-efi` copy all use `/mnt/bs1-backup`. If
+`findmnt` shows bs1-g3 mounted anywhere else (`/run/bs1-backup`, say),
+unmount it there first, `rescue "sudo -n umount TARGET" </dev/null`, or
+the keys would land in a plain directory on the stick's own root file
+system. A busy umount: stop and ask (something on the stick uses it).
+Then:
+
+```
+rescue "sudo -n sh -c 'mkdir -p /mnt/bs1-backup; findmnt -S LABEL=bs1-g3 -M /mnt/bs1-backup >/dev/null || mount -t ext4 LABEL=bs1-g3 /mnt/bs1-backup || exit 1;
+  findmnt -S LABEL=bs1-g3 -M /mnt/bs1-backup && mkdir -p -m 700 $B/keys && df -h /mnt/bs1-backup && ls -la $B/keys'" </dev/null    # 6 GB free or more
+```
+
+The passphrase there now must be saved on Bigfoot before it is replaced:
+older g3 backups need theirs.
 
 ```
 rescue "sudo -n cat $B/keys/disk-passphrase" </dev/null | cmp -s - $P && echo USUAL-ALREADY
@@ -721,8 +731,10 @@ bs bootstrap bs-linuxlite linuxlite-bootstrap.sh --erase-serial TTSMA259LX00914 
 - The script refuses, with nothing erased: Secure Boot on, efivarfs not
   mounted, not exactly one disk with the serial, a USB disk, the ISO, the
   keys or the stick on that disk, something on it mounted, another ISO.
-- Its log (`$W/state/bootstrap-bs-linuxlite.log`, and beside the script on
-  the drive) must have `erasing /dev/sdX (TTSMA259LX00914, ...)`, `fstab
+- Its log: the script writes it to `/run/bs1-bootstrap/bs-linuxlite.log` on
+  the stick (a tmpfs, gone at the next boot); at the end `bootstrap` copies
+  it to `$W/state/bootstrap-bs-linuxlite.log` here and beside the script on
+  bs1-g3 (`$B/bootstrap/bs-linuxlite/bs-linuxlite.log`). It must have `erasing /dev/sdX (TTSMA259LX00914, ...)`, `fstab
   module: sdX ssd=yes`, three partitions (p3 about 8.8 GiB), `the fallback
   /boot/efi/EFI/BOOT/ holds GRUB (grubx64.efi)`, no rescue swap left off,
   and last `BKO-LINUXLITE-INSTALL-OK`. Nobody needs to watch it.
@@ -764,7 +776,8 @@ left it.
 
 ```
 bs find-rescue
-rescue "sudo -n sh -c 'mkdir -p /mnt/bs1-backup; findmnt -S LABEL=bs1-g3 >/dev/null || mount -t ext4 LABEL=bs1-g3 /mnt/bs1-backup'" </dev/null
+rescue 'findmnt -S LABEL=bs1-g3' </dev/null                # mounted elsewhere: umount it there first (Step 2)
+rescue "sudo -n sh -c 'mkdir -p /mnt/bs1-backup; findmnt -S LABEL=bs1-g3 -M /mnt/bs1-backup >/dev/null || mount -t ext4 LABEL=bs1-g3 /mnt/bs1-backup'" </dev/null
 put $D/bs1-efi bs1-efi
 DEV=$(rescue 'lsblk -dnrpo NAME,SERIAL' </dev/null | awk -v s=$SER '$2 == s { print $1 }'); echo "$DEV"      # /dev/sdX
 rescue "sudo -n python3 $B/bs1-efi oneshot 'Linux Lite first boot' ${DEV}1 '\\EFI\\BOOT\\BOOTX64.EFI'" </dev/null

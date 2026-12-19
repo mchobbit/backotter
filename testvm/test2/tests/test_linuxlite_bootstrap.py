@@ -1252,6 +1252,37 @@ class SecureBoot(Base):
         self.assertEqual(self.state(b"\x06\x00\x00\x00\x00"), "off")
         self.assertEqual(self.state(None), "off")
 
+    def refused(self, make):
+        with tempfile.TemporaryDirectory() as t:
+            v = Path(t, "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c")
+            make(v)
+            rc, out, err = self.sh(f"if secure_boot_on '{v}'; then echo on; else echo off; fi")
+        self.assertEqual(rc, 1, (out, err))
+        self.assertEqual(out, "")
+        return err
+
+    def test_fails_closed(self):
+        # There but unreadable (a directory: od fails, root or not), empty,
+        # attributes only, or a value that isn't 0 or 1: never "off".
+        self.assertIn("can't read", self.refused(lambda v: v.mkdir()))
+        self.assertIn("can't read", self.refused(lambda v: v.write_bytes(b"")))
+        self.assertIn("can't read", self.refused(lambda v: v.write_bytes(b"\x06\x00\x00\x00")))
+        self.assertIn("value is 2", self.refused(lambda v: v.write_bytes(b"\x06\x00\x00\x00\x02")))
+        # A dangling link is there too.
+        self.assertIn("can't read", self.refused(lambda v: v.symlink_to(Path(v.parent, "gone"))))
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a mode-000 file")
+    def test_unreadable_file(self):
+        def make(v):
+            v.write_bytes(b"\x06\x00\x00\x00\x00")
+            v.chmod(0)
+        self.assertIn("can't read", self.refused(make))
+
+    def test_efi_global_variable_guid(self):
+        # SecureBoot lives under EFI_GLOBAL_VARIABLE's GUID, nowhere else.
+        self.assertRegex(TEXT, r"\nSB_VAR=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c\n")
+        self.assertEqual(TEXT.count("SecureBoot-"), 1)
+
     def test_refused_before_anything_is_touched(self):
         self.assertIn("SB_VAR=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c\n", TEXT)
         sb = TEXT.index('! secure_boot_on "$SB_VAR" || die "Secure Boot is on')

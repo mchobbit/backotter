@@ -1744,6 +1744,57 @@ unmkinitramfs \"$i\" \"$d\" 2>/dev/null; r=$(cat \"$d/conf/conf.d/zz-resume-auto
 [ -z \"$r\" ] || { w=$(mktemp) && touch -r \"${c%/*}\" \"$w\" && printf 'RESUME=%s\\n' \"$r\" > \"$c\"; } || exit; update-initramfs -u -k all; s=$?; \
 [ -z \"$w\" ] || { rm -f \"$c\" && touch -r \"$w\" \"${c%/*}\" && rm -f \"$w\"; } || [ \"$s\" -ne 0 ] || s=1; exit \"$s\"";
 
+/// initramfs-tools' update-initramfs, with the LUKS swaps a restored image
+/// unlocked kept in the image it remakes: `sh -c CRYPT_SWAPS_VIEW sh T
+/// NAME... -- COMMAND...` runs COMMAND (the chroot's update-initramfs, or
+/// `UPDATE_INITRAMFS_RESUME`'s script) with the target's /proc/swaps showing
+/// those of NAME's mappings whose line the restored images'
+/// cryptroot/crypttab has.
+///
+/// cryptsetup-initramfs's cryptroot hook writes cryptroot/crypttab: the
+/// lines for / and /usr's devices, crypttab's `initramfs` ones, and the
+/// resume device's (its `get_resume_devno`).  That last one is RESUME when
+/// it is set (conf.d, `UPDATE_INITRAMFS_RESUME`'s zz-resume-auto), else
+/// /proc/swaps' biggest /dev entry: on the source, update-initramfs ran with
+/// the encrypted swap on (Calamares's installs do; so does a running
+/// system), so the image unlocks it; in the chroot no swap is on, the line
+/// is gone, and the restored system never opens its swap (Linux Lite 8.2
+/// on g3, 2026-12-19: swap.target failed, verify's "the same swap is in
+/// use" with it).  So for each NAME (load: a LUKS container in crypttab
+/// that holds a swap) whose line a restored /boot/initrd.img-* has
+/// (unmkinitramfs, in the chroot), its open mapping (`/dev/dm-N`, opened by
+/// assemble and still open: its key isn't needed) goes in a file of the
+/// rescue system's that is bound over T/proc/swaps while COMMAND runs.
+/// Nothing is turned on or written on the target, and the hook sees what
+/// it saw at the source's build: the mapping by its /dev path.  T/proc is
+/// an rbind made rslave, so the rescue's own /proc/swaps is untouched.  No
+/// such line (or no unmkinitramfs): COMMAND as it is, no mount.  The view
+/// and the file go on every exit, a signal's too (an EXIT trap; HUP, INT
+/// and TERM exit 129, 130 and 143, ignored while the bind is made and from
+/// the cleanup's start); a view not taken away fails the step.  After a
+/// COMMAND that succeeded, a remade image set without a NAME's line is a
+/// `warning:` (the restored system wouldn't unlock it).
+pub(crate) const CRYPT_SWAPS_VIEW: &str = concat!(
+    "set -f; t=$1; shift; n=; while [ $# -gt 0 ] && [ \"$1\" != -- ]; do n=\"$n $1\"; shift; done; [ $# -gt 1 ] || exit 2; shift; ",
+    "v=$t/proc/swaps; f=; g=; k=; ",
+    "u() { trap '' HUP INT TERM; [ -n \"$g\" ] || return 0; g=; umount \"$v\" || { echo \"$v: the view of the swaps not taken away\" >&2; return 1; }; }; ",
+    "trap 'u; rm -f \"$f\"' EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; ",
+    "r() { chroot \"$t\" sh -c 'command -v unmkinitramfs >/dev/null || exit 0; for i in /boot/initrd.img-*; do [ -f \"$i\" ] || continue; d=$(mktemp -d) || exit; ",
+    "unmkinitramfs \"$i\" \"$d\" 2>/dev/null; cat \"$d/cryptroot/crypttab\" \"$d/main/cryptroot/crypttab\" 2>/dev/null; rm -rf \"$d\"; done' | awk '$1 !~ /^#/ { print $1 }'; }; ",
+    "o=$(r); for x in $n; do printf '%s\\n' \"$o\" | grep -qxF -e \"$x\" || continue; ",
+    "if d=$(readlink -f \"/dev/mapper/$x\") && z=$(blockdev --getsize64 \"$d\"); then ",
+    "if [ -z \"$f\" ]; then f=$(mktemp) && printf 'Filename\\t\\t\\t\\tType\\t\\tSize\\t\\tUsed\\t\\tPriority\\n' > \"$f\" || exit; fi; ",
+    "printf '%s\\tpartition\\t%s\\t0\\t-2\\n' \"$d\" \"$((z / 1024))\" >> \"$f\" || exit; k=\"$k $x\"; ",
+    "echo \"$x: a restored initramfs unlocks it (its cryptroot/crypttab has its line): the chroot's /proc/swaps shows $d while the initramfs is remade\"; ",
+    "else echo \"warning: $x: a restored initramfs unlocks it, but /dev/mapper/$x isn't open: the remade one won't\" >&2; fi; done; ",
+    "if [ -n \"$f\" ]; then [ -f \"$v\" ] || { echo \"$v: not there (the target's /proc isn't mounted)\" >&2; exit 1; }; ",
+    "trap '' HUP INT TERM; mount --bind \"$f\" \"$v\" && g=1 || exit; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; fi; ",
+    "\"$@\"; s=$?; u || { [ \"$s\" -ne 0 ] || s=1; }; ",
+    "if [ \"$s\" -eq 0 ] && [ -n \"$k\" ]; then o=$(r); for x in $k; do printf '%s\\n' \"$o\" | grep -qxF -e \"$x\" || ",
+    "echo \"warning: $x: no remade initramfs's cryptroot/crypttab has its line, which the restored one had: the restored system won't unlock it at boot\" >&2; done; fi; ",
+    "exit \"$s\""
+);
+
 /// BIOS grub-install onto a disk that may end in a NILFS2 partition: `sh -c
 /// GRUB_BIOS_NILFS2 sh DISK COMMAND...` runs COMMAND with the disk's last
 /// 4 KiB not looking like a NILFS2 superblock.  grub-bios-setup won't embed
@@ -10461,11 +10512,87 @@ impl Builder<'_> {
                             .str_at(&["boot", "initramfs", "resume"])
                             .is_none_or(|r| r == "auto") =>
                 {
-                    Cmd::new(&["chroot", t, "sh", "-c", UPDATE_INITRAMFS_RESUME])
+                    self.crypt_swaps_view(
+                        t,
+                        Cmd::new(&["chroot", t, "sh", "-c", UPDATE_INITRAMFS_RESUME]),
+                    )
                 }
+                // A LUKS swap in crypttab: its line in the images kept too
+                // (CRYPT_SWAPS_VIEW); none, update-initramfs as it is.
+                Some("initramfs-tools") => self.crypt_swaps_view(
+                    t,
+                    Cmd::new(&["chroot", t, "update-initramfs", "-u", "-k", "all"]),
+                ),
                 _ => Cmd::new(&["chroot", t, "update-initramfs", "-u", "-k", "all"]),
             },
         )
+    }
+
+    /// initramfs-tools' command INNER, run inside `CRYPT_SWAPS_VIEW` when
+    /// the source has a LUKS swap in crypttab (`luks_swaps`): the
+    /// restored images' line for it stays in the remade ones.  Without
+    /// one, INNER as it is.
+    fn crypt_swaps_view(&self, t: &str, inner: Cmd) -> Cmd {
+        let names = self.luks_swaps();
+        if names.is_empty() {
+            return inner;
+        }
+        let mut argv: Vec<String> = ["sh", "-c", CRYPT_SWAPS_VIEW, "sh", t]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        argv.extend(names.iter().cloned());
+        argv.push("--".into());
+        argv.extend(inner.argv);
+        Cmd {
+            argv,
+            why: Some(format!(
+                "initramfs-tools: {} (LUKS, a swap, in crypttab): cryptsetup's hook gives an image the resume device's line in cryptroot/crypttab, \
+                 from RESUME, else from /proc/swaps, where the source had its swap on and this chroot has none\n\
+                 so the restored images are read first (unmkinitramfs), and each of these whose line they have is shown in the chroot's /proc/swaps \
+                 (a file of the rescue's bound over it) while the initramfs is remade, then taken away; nothing is turned on or written on the target\n\
+                 a remade image set without that line is a warning",
+                names.join(", ")
+            )),
+            warns: true,
+            ..inner
+        }
+    }
+
+    /// The crypttab names of the source's LUKS containers that hold a swap
+    /// directly (Calamares's encrypted swap, `luks-UUID`): what an
+    /// initramfs-tools image may unlock as its resume device.  Each is
+    /// opened under that name by assemble.  A swap LV in a volume group
+    /// on LUKS isn't one: its container is the PV's.
+    fn luks_swaps(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for d in self.layout.arr(&["storage", "dm_devices"]) {
+            let luks = d.at(&["dm", "target"]).and_then(Value::as_str) == Some("crypt")
+                && d.at(&["dm", "crypt_type"])
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| c.starts_with("LUKS"));
+            if !luks || d.at(&["content", "type"]).and_then(Value::as_str) != Some("swap") {
+                continue;
+            }
+            let Some(dm_name) = d.at(&["dm", "dm_name"]).and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(name) = self
+                .layout
+                .crypttab_entry(dm_name, d.at(&["dm", "luks_uuid"]).and_then(Value::as_str))
+                .and_then(|e| s(e, "name"))
+            else {
+                continue;
+            };
+            if crate::sys::safe_dev_name(&name)
+                && !name.starts_with('-')
+                && !name.chars().any(char::is_whitespace)
+                && !out.contains(&name)
+            {
+                out.push(name);
+            }
+        }
+        out
     }
 
     /// Whether the source's crypttab has a line.

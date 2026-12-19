@@ -412,7 +412,21 @@ efivarfs bound in):
    image embeds: crypttab, mdadm.conf, the zpool cache, LVM and md UUIDs):
    - Debian's family (and Chimera): `update-initramfs -u -k all`.  A dump
      with no generator load knows gets it only where the source has it
-     (`boot.initramfs.update_initramfs`), otherwise the plan has a problem;
+     (`boot.initramfs.update_initramfs`), otherwise the plan has a problem.
+     With RESUME unset or `auto` and a swap device, the resume device a
+     restored image's resume hook had picked (its `zz-resume-auto`) goes
+     in conf.d while it runs (`UPDATE_INITRAMFS_RESUME`).  With a swap in
+     a LUKS container of its own in crypttab (Calamares's encrypted swap),
+     it runs inside `CRYPT_SWAPS_VIEW`: cryptsetup's cryptroot hook gives
+     an image the resume device's line in cryptroot/crypttab, from RESUME
+     or else from /proc/swaps, where the source had that swap on and the
+     chroot has none.  So when a restored `/boot/initrd.img-*`'s
+     cryptroot/crypttab has the container's line, the target's
+     /proc/swaps shows its open mapping (`/dev/dm-N`; a file of the
+     rescue's bound over it, nothing turned on or written on the target)
+     while the initramfs is remade, and a remade set without the line is
+     a warning.  No such line: the command as it was (Linux Lite 8.2 on
+     g3, 2026-12-19);
    - dracut (Fedora, Rocky, Mageia, Void, EndeavourOS, Garuda, openSUSE):
      `dracut --force --kver K` for each kernel in `/lib/modules` (Mageia's
      dracut writes `/boot/initrd-K.img` by default; EndeavourOS with

@@ -845,6 +845,35 @@ each); only if something fails, Esc at "leaving the stick", or the power
 button. Step 1 needs one only if g3's installed system doesn't let the
 driver in.
 
+### The first restore's swap (run ubuntu-26.04-20261219-194009)
+
+The first g3 run's restore booted with its swap locked: systemd waited
+90 s for `dev-mapper-luks\x2d13f9....device`, swap.target failed, and
+verify FAILed "the same swap is in use". The source's
+`/boot/initrd.img-7.3.0-linuxlite` had both lines in cryptroot/crypttab,
+`/` and the swap `luks-13f9d6c2-...`; the restored system's had only `/`.
+cryptsetup's cryptroot hook adds the resume device's line, from RESUME, or
+with none set (this system has no conf.d `resume` and its image no
+`zz-resume-auto`) from /proc/swaps' biggest `/dev` entry: the installer
+had the swap on (`swapon` from the rescue's root, as the bootstrap's
+"mount" step does), and bko-holt's boot stage ran `update-initramfs -u -k
+all` in a chroot with no swap on. The same hook behaviour the bootstrap
+met itself (07dadd63).
+
+The fix, in bko-holt load (`CRYPT_SWAPS_VIEW`, holt/src/load/commands.rs;
+docs/design/layload.md, the boot stage's step 3): for an initramfs-tools
+source with a swap in a LUKS container of its own in crypttab, the boot
+stage first reads the restored images' cryptroot/crypttab
+(unmkinitramfs, in the chroot); a container whose line is there has its
+open mapping (`/dev/dm-N`, opened by assemble) shown in the chroot's
+/proc/swaps while the initramfs is remade, by a file of the rescue's
+bound over it, taken away after, on every exit. Nothing is turned on,
+nothing written on the target beyond the images, no key used. A remade
+image set without the line is a warning in restore.log. Systems whose
+images had no such line, and other generators, run the command as
+before. The user approved this restore-output change (2026-12-19); the
+next g3 run is its fsmeta/judge comparison.
+
 ### g3's risks
 
 - **The first boot has no NVRAM entry.** The installer's grub-install sees

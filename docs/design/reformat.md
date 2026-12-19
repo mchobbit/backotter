@@ -66,7 +66,15 @@ Out, refused by `plan` with a reason:
   filesystem it reads them from (`/boot`, or `/` with no `/boot`) is refused
   (`refind_reads`) when the dump's ESP inventory has a driver for its type
   and none for the new one, and only noted when the dump lists no ESP files
-  or no driver for either (audit rewrite-3);
+  or no driver for either (audit rewrite-3).  The inventory lists 500 files
+  of an ESP at most, the `drivers*` directories' and loader/entries' first,
+  and says `truncated` (with `truncated_drivers`, the drivers directories
+  not listed whole) when it leaves any out (`truncated: false` only on a
+  list of 500 that left nothing out; no key under that, as in older
+  dumps); with no driver for either type
+  listed and no kernel on the ESP, a drivers directory not listed whole, or
+  a dump older than the flag that lists 500 files or more, is refused too
+  (`refind_reads`; audit list A item 13);
 - hibernation into a swap file on the reformatted filesystem: the file would
   move, and `resume_offset=` with it.  A swap file elsewhere, or a swap
   partition, is fine.  Onto btrfs a swap file on the reformatted

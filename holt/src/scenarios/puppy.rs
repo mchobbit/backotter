@@ -711,3 +711,41 @@ fn audit_niche2_bios_booted_puppy_is_refused_or_keeps_its_boot_code() {
         b.notes
     );
 }
+
+/// niche-2, B5 (option 3): a Puppy booted by legacy BIOS is warned of at
+/// dump and in the plan (a WARNING note with the NVRAM entry to make by
+/// hand); the UEFI one is warned of by neither.  The boot stage is the
+/// same: no boot code written, no NVRAM entry made.
+#[test]
+fn b5_bios_booted_puppy_is_warned_of() {
+    use crate::load::Stage;
+    let mut img = disk(false);
+    img[..440].fill(0x90);
+    img[..3].copy_from_slice(&[0x33, 0xc0, 0xfa]);
+    let t = live_tree_on(12, false, &img);
+    std::fs::remove_dir_all(t.p("/sys/firmware")).unwrap();
+    let (v, refused) = live_run(&t);
+    assert_eq!(refused, None);
+    let w: Vec<&str> = arr(&v, &["warnings"]).iter().filter_map(Value::as_str).collect();
+    assert!(
+        w.iter().any(|x| x.starts_with("Puppy booted by BIOS: bko-holt load restores Puppy's UEFI boot only")),
+        "{w:#?}"
+    );
+    let b = plan_of(&v, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let warned: Vec<&String> = b.notes.iter().filter(|n| n.contains("booted by BIOS")).collect();
+    assert_eq!(warned.len(), 1, "{:#?}", b.notes);
+    assert!(
+        warned[0].starts_with("WARNING: Puppy: the dump says the source booted by BIOS (the dump found unrecognised boot code in vda's MBR), but bko-holt load restores only Puppy's UEFI boot")
+            && warned[0].contains("`efibootmgr --create --disk /dev/vdb --part 1 --label \"Puppy Linux - Grub2\" --loader '\\EFI\\Puppy\\bootx64.efi'`"),
+        "{}",
+        warned[0]
+    );
+    let bt = stage_text(&b, Stage::Boot);
+    assert!(!bt.contains("efibootmgr --quiet --create"), "{bt}");
+    // The UEFI one: no such warning at dump or in the plan.
+    let (v, _) = live_run(&live_tree(12, false));
+    assert!(!arr(&v, &["warnings"]).iter().any(|x| x.as_str().is_some_and(|x| x.contains("booted by BIOS"))));
+    let b = plan_of(&v, &[]);
+    assert!(!b.notes.iter().any(|n| n.contains("booted by BIOS")), "{:#?}", b.notes);
+}

@@ -2003,7 +2003,11 @@ written; plan and status list them), `not_restored` (`device`, `what`:
 KDE Linux, Tiny Hat, Puppy, EasyOS or Ubuntu Core; `mount`, fstab's mount
 point, where it has a line: format makes it anew and the restore puts
 nothing in it, since no backup of files has its files; an LV's is still
-`other`; load/unbacked.rs), and `other`.  Done's
+`other`; load/unbacked.rs), and `other` (among them, audit B5's
+WARNING notes on BIOS boot code a restore doesn't write back: a disk that
+boots by BIOS too, GRUB in a partition behind another MBR's code, a hybrid
+MBR, a Puppy booted by BIOS; layload.md, "BIOS boot code that isn't
+written back").  Done's
 "after the first start" lines come from `token`, `pool_renamed`,
 `reformat` and the `tokens` list.
 

@@ -15,6 +15,7 @@
 pub mod abroot;
 pub mod archprofile;
 pub mod atimesback;
+pub mod biosboot;
 pub mod codes;
 pub mod easyos;
 pub mod commands;

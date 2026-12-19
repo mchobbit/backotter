@@ -838,6 +838,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     b.dmcrypt_problems();
     if b.fam.is_none() {
         b.resume_offset_note();
+        b.partition_grub_note();
     }
     // --reformat's findings (reformat.rs), carried in the edited layout
     // with their codes.
@@ -1984,6 +1985,9 @@ impl Builder<'_> {
                     .collect();
                 out.push(Cmd::new(&["sh", "-c", &format!("printf '{oct}' | dd of={qdev} bs=1 seek=440 count=4 conv=notrunc status=none")]).why(format!("the protective MBR's disk signature, {sig:08x}, as the source's")));
             }
+            // A hybrid MBR's other entries aren't made again: a WARNING
+            // (load/biosboot.rs).
+            self.hybrid_mbr_note(&src, &dev);
             if d.parts.iter().any(|p| p.extended) {
                 self.notes.push(format!("{src}: the extended partition and its EBRs are made by sfdisk; logical partitions keep their starts"));
             }
@@ -9136,8 +9140,14 @@ impl Builder<'_> {
     /// file is gone before anything from the restored system runs
     /// (holt-json.md's open question 25, approved 2026-12-10 by the user).
     fn boot(&mut self) -> Vec<Cmd> {
+        let stage = self.boot_stage();
+        // A disk that boots by BIOS too, whose BIOS boot code this stage
+        // doesn't write (load/biosboot.rs): a WARNING.
+        if self.fam.is_none() {
+            self.bios_core_note(&stage);
+        }
         let (keys, mut out): (Vec<Cmd>, Vec<Cmd>) =
-            self.boot_stage().into_iter().partition(|c| c.key_step);
+            stage.into_iter().partition(|c| c.key_step);
         let at = usize::from(out.first().is_some_and(Cmd::is_note));
         let mut first = keys;
         first.push(Cmd::keys_wipe());
@@ -10692,7 +10702,7 @@ impl Builder<'_> {
     }
 
     /// grub-install / grub-mkconfig, or Fedora's grub2-*.
-    fn grub_tool(&self, what: &str) -> &'static str {
+    pub(crate) fn grub_tool(&self, what: &str) -> &'static str {
         match (self.grub_dir() == "/boot/grub2", what) {
             (true, "install") => "grub2-install",
             (true, _) => "grub2-mkconfig",
@@ -11528,28 +11538,12 @@ impl Builder<'_> {
     /// a BIOS install too).  A disk with a BIOS boot partition and no core
     /// recorded gets a note: it boots by UEFI only.
     pub(crate) fn grub_core_partition_devices(&mut self) -> Vec<String> {
-        const BIOS_BOOT: &str = "21686148-6449-6e6f-744e-656564454649";
         let mut out = Vec::new();
-        for d in &self.layout.disks {
-            let Some(t) = self.names.mapping.target_of(&d.name) else {
-                continue;
-            };
-            if !d
-                .parts
-                .iter()
-                .any(|p| p.ptype.eq_ignore_ascii_case(BIOS_BOOT))
-            {
-                continue;
-            }
-            let code = self.layout.device(&d.name).and_then(|v| v.get("boot_code"));
-            let at = |k: &str| code.and_then(|c| c.get(k));
-            let core = at("kind").and_then(Value::as_str) == Some("grub2")
-                && at("grub_core_in").and_then(Value::as_str) == Some("partition")
-                && at("grub_core_present").and_then(Value::as_bool) == Some(true);
+        for (src, t, _, core) in self.bios_boot_disks() {
             if core {
                 out.push(format!("/dev/{t}"));
             } else {
-                self.notes.push(format!("{} has a BIOS boot partition, but the dump records no GRUB core in it: no BIOS boot code is written, and /dev/{t} boots by UEFI only", d.name));
+                self.notes.push(format!("{src} has a BIOS boot partition, but the dump records no GRUB core in it: no BIOS boot code is written, and /dev/{t} boots by UEFI only"));
             }
         }
         out
@@ -11607,7 +11601,7 @@ impl Builder<'_> {
     /// adds for the missing one after the ZFS leaf's /dev/vdb: debconf's
     /// "/dev/vda, /dev/vdb" found only vdb, and the disk that was in the
     /// backup got no boot code.
-    fn grub_bios_devices(&self) -> Vec<String> {
+    pub(crate) fn grub_bios_devices(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         let mut stale = false;
         if let Some(list) =

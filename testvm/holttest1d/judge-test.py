@@ -7702,5 +7702,108 @@ class DevRootLink(unittest.TestCase):
         self.assertIn('DIFF storage.disks.0.partitions.0.links.0: "/dev/root" -> "<absent>"', out)
 
 
+
+class LvmSeqno(unittest.TestCase):
+    """A volume group's seqno (judge.py lvm_seqno_why): load restores it at
+    the source's, so the restored system's LVM finds /etc/lvm/backup current
+    and writes neither it nor /etc/lvm/archive; before fix/lvm-pv-used every
+    group came back one above (HoltTest1 rocky10-lvm 3 -> 4, ubuntu26-luks
+    2 -> 3; lvmfix1: 3 -> 3, 2 -> 2).  A group with a thin pool, one the fit
+    changed, and a source seqno below close's lvchanges land above."""
+
+    judge = Fit.judge
+    good = Fit.good
+    bad = Fit.bad
+
+    @staticmethod
+    def seqno(d, n, v=0):
+        d["storage"]["lvm"]["volume_groups"][v]["seqno"] = n
+        return d
+
+    @staticmethod
+    def shrunk(src):
+        """SRC (lvm_guest) fitted 1 GiB smaller, as Fit.test_lvm_shrink has it."""
+        dst = copy.deepcopy(src)
+        x = shrink_disk(dst, 0, -GIB)
+        fit_part(x, 2, -GIB)["content"]["device_size"] -= GIB
+        vg = dst["storage"]["lvm"]["volume_groups"][0]
+        vg["physical_volumes"][0]["dev_size_bytes"] -= GIB
+        vg["physical_volumes"][0]["pe_count"] -= 256
+        root = vg["logical_volumes"][1]
+        root["size_bytes"] -= GIB
+        root["segments"][0]["extent_count"] -= 256
+        vg["logical_volumes"][0]["segments"][0]["stripes"][1] -= 256
+        refit_fs(dst["storage"]["dm_devices"][0]["content"], -GIB)
+        dst["storage"]["dm_devices"][0]["size_bytes"] -= GIB
+        return dst
+
+    def test_equal_passes(self):
+        src = lvm_guest()
+        dst = copy.deepcopy(src)
+        dst["storage"]["lvm"]["volume_groups"][0]["creation_host"] = "ubuntu26-uefi"
+        self.good(src, dst)
+
+    def test_one_above_fails(self):
+        """main's bko-holt: vgcfgrestore's commit on top of the source's."""
+        src = lvm_guest()
+        out = self.bad(src, self.seqno(copy.deepcopy(src), 4))
+        self.assertIn("DIFF storage.lvm.volume_groups.0.seqno: 3 -> 4", out)
+        out = self.bad(src, self.seqno(copy.deepcopy(src), 2))
+        self.assertIn("DIFF storage.lvm.volume_groups.0.seqno: 3 -> 2", out)
+
+    def test_bigger_target_unfitted_fails(self):
+        """--grow (HT_VARIANT=bigger): nothing fitted, so the seqno is the source's."""
+        src = lvm_guest()
+        dst = self.seqno(copy.deepcopy(src), 4)
+        shrink_disk(dst, 0, GIB)
+        out = self.bad(src, dst, "--grow", str(GIB))
+        self.assertIn("DIFF storage.lvm.volume_groups.0.seqno: 3 -> 4", out)
+        self.assertEqual(out.count("DIFF "), 1, out)
+
+    def test_thin_group_above_ignored(self):
+        """vanilla3's vos-root (10 -> 18): lvcreate's commits; below the source's is still a DIFF."""
+        src = self.seqno(ThinPoolMade.thin(), 10)
+        dst = self.seqno(ThinPoolMade.thin(order=("init", "root", "root-a", "lvol0_pmspare", "root_tmeta", "root_tdata"),
+                                           at=(5376, 256, 512), host="ubuntu26-uefi", ids="d"), 18)
+        rc, out = self.judge(src, dst)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("a group with a thin pool", out)
+        rc, out = self.judge(src, self.seqno(copy.deepcopy(src), 9))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF storage.lvm.volume_groups.0.seqno: 10 -> 9", out)
+
+    def test_fitted_group_above_ignored(self):
+        src = lvm_guest()
+        out = self.good(src, self.seqno(self.shrunk(src), 4), "--fit", str(-GIB), "--fit-pct", "10")
+        self.assertIn("a group the fit changed", out)
+        self.good(src, self.shrunk(src), "--fit", str(-GIB), "--fit-pct", "10")
+        out = self.bad(src, self.seqno(self.shrunk(src), 2), "--fit", str(-GIB), "--fit-pct", "10")
+        self.assertIn("DIFF storage.lvm.volume_groups.0.seqno: 3 -> 2", out)
+
+    def test_fitted_flag_alone_holds_an_unchanged_group(self):
+        """--fit with a second group the fit leaves alone: that one is held."""
+        src = lvm_guest()
+        other = copy.deepcopy(src["storage"]["lvm"]["volume_groups"][0])
+        other.update(name="data", id="vguuid-0002", seqno=5, physical_volumes=[], logical_volumes=[])
+        src["storage"]["lvm"]["volume_groups"].append(other)
+        dst = self.seqno(self.shrunk(src), 4)
+        self.good(src, dst, "--fit", str(-GIB), "--fit-pct", "10")
+        out = self.bad(src, self.seqno(dst, 6, 1), "--fit", str(-GIB), "--fit-pct", "10")
+        self.assertIn("DIFF storage.lvm.volume_groups.1.seqno: 5 -> 6", out)
+        self.assertEqual(out.count("DIFF "), 1, out)
+
+    def test_small_source_seqno_floor(self):
+        """A read-only LV's lvchange and vgcfgrestore's commit: seqno 1 can't be kept, 2 is load's."""
+        src = self.seqno(lvm_guest(), 1)
+        src["storage"]["lvm"]["volume_groups"][0]["logical_volumes"][0]["status"] = ["READ", "VISIBLE"]
+        out = self.good(src, self.seqno(copy.deepcopy(src), 2))
+        self.assertIn("below vgcfgrestore's commit and close's 1 lvchange(s)", out)
+        out = self.bad(src, self.seqno(copy.deepcopy(src), 3))
+        self.assertIn("DIFF storage.lvm.volume_groups.0.seqno: 1 -> 3", out)
+        # A writable LV makes no commit: 1 is kept.
+        src["storage"]["lvm"]["volume_groups"][0]["logical_volumes"][0]["status"] = ["READ", "WRITE", "VISIBLE"]
+        self.bad(src, self.seqno(copy.deepcopy(src), 2))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

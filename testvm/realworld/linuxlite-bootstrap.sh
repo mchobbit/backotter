@@ -164,18 +164,24 @@ check_passphrase() {
 # secure_boot_on VAR: whether efivarfs's SecureBoot variable VAR (the EFI
 # global variable GUID's) says on: its value, the byte after the four of
 # attributes, is 1.  No variable: off; 0: off.  Fails closed: a variable
-# that is there but can't be read, has no value byte or holds anything
-# else dies rather than passing for off.
+# that is there but can't be read, isn't four bytes of attributes and one
+# of value, or holds anything else dies rather than passing for off.  od
+# reads the whole variable, no -j or -N: the rescue's od (Ubuntu 26.10's
+# uutils 0.12) fails "cannot skip past end of combined input" on an
+# efivarfs file it is asked to skip in, where GNU od reads it.
 secure_boot_on() {
-    local v
+    local out b=() x
     [[ -e $1 || -L $1 ]] || return 1
-    v=$(od -An -t u1 -j 4 -N 1 "$1" 2>/dev/null) || die "can't read $1: whether Secure Boot is on can't be told"
-    v=${v//[[:space:]]/}
-    [[ -n $v ]] || die "can't read $1: no value byte after its attributes, so whether Secure Boot is on can't be told"
-    case $v in
+    out=$(od -An -t u1 -v "$1" 2>&1) || die "can't read $1 (${out//$'\n'/ }): whether Secure Boot is on can't be told"
+    read -r -d '' -a b <<<"$out" || true
+    for x in ${b[@]+"${b[@]}"}; do
+        [[ $x =~ ^[0-9]+$ ]] || die "can't read $1 (od said: ${out//$'\n'/ }): whether Secure Boot is on can't be told"
+    done
+    (( ${#b[@]} == 5 )) || die "can't read $1: ${#b[@]} bytes, not four of attributes and one of value, so whether Secure Boot is on can't be told"
+    case ${b[4]} in
         1) return 0 ;;
         0) return 1 ;;
-        *) die "$1's value is $v, not 0 or 1: whether Secure Boot is on can't be told" ;;
+        *) die "$1's value is ${b[4]}, not 0 or 1: whether Secure Boot is on can't be told" ;;
     esac
 }
 

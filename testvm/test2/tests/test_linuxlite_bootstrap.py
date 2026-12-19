@@ -1268,8 +1268,48 @@ class SecureBoot(Base):
         self.assertIn("can't read", self.refused(lambda v: v.write_bytes(b"")))
         self.assertIn("can't read", self.refused(lambda v: v.write_bytes(b"\x06\x00\x00\x00")))
         self.assertIn("value is 2", self.refused(lambda v: v.write_bytes(b"\x06\x00\x00\x00\x02")))
+        # A value of more than one byte: not SecureBoot's UINT8.
+        self.assertIn("6 bytes", self.refused(lambda v: v.write_bytes(b"\x06\x00\x00\x00\x00\x00")))
         # A dangling link is there too.
         self.assertIn("can't read", self.refused(lambda v: v.symlink_to(Path(v.parent, "gone"))))
+
+    def test_an_od_that_cannot_skip(self):
+        # The rescue's od (Ubuntu 26.10's uutils 0.12) fails on an efivarfs
+        # file read with -j ("cannot skip past end of combined input"), where
+        # GNU od reads it: the QEMU rehearsal of 2026-12-19 died at once,
+        # Secure Boot off.  Here an od that fails on -j or -N: the variable
+        # is read whole, no skip.
+        real = shutil.which("od")
+        with tempfile.TemporaryDirectory() as bindir, tempfile.TemporaryDirectory() as t:
+            od = Path(bindir, "od")
+            od.write_text("#!/bin/sh\n"
+                          "for a in \"$@\"; do case $a in -j*|-N*) "
+                          "echo 'od: cannot skip past end of combined input' >&2; exit 1;; esac; done\n"
+                          f"exec '{real}' \"$@\"\n")
+            od.chmod(0o755)
+            v = Path(t, "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c")
+            for data, want in ((b"\x06\x00\x00\x00\x00", "off"), (b"\x06\x00\x00\x00\x01", "on")):
+                v.write_bytes(data)
+                self.assertEqual(self.out(f"PATH='{bindir}':$PATH\n"
+                                          f"if secure_boot_on '{v}'; then echo on; else echo off; fi").strip(), want)
+
+    def test_od_failure_shown(self):
+        # A failing od's own words go into the refusal, not to /dev/null.
+        with tempfile.TemporaryDirectory() as bindir, tempfile.TemporaryDirectory() as t:
+            od = Path(bindir, "od")
+            od.write_text("#!/bin/sh\necho 'od: some read error' >&2\nexit 1\n")
+            od.chmod(0o755)
+            v = Path(t, "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c")
+            v.write_bytes(b"\x06\x00\x00\x00\x00")
+            rc, out, err = self.sh(f"PATH='{bindir}':$PATH\n"
+                                   f"if secure_boot_on '{v}'; then echo on; else echo off; fi")
+        self.assertEqual((rc, out), (1, ""), err)
+        self.assertIn("can't read", err)
+        self.assertIn("od: some read error", err)
+
+    def test_no_skip_in_the_read(self):
+        body = function("secure_boot_on")
+        self.assertNotRegex(body, r"\bod\b[^\n]* -[jN]")
 
     @unittest.skipIf(os.geteuid() == 0, "root reads a mode-000 file")
     def test_unreadable_file(self):

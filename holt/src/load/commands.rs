@@ -8740,11 +8740,34 @@ impl Builder<'_> {
                     format!("{opts},compress-force=zstd")
                 };
             }
+            // An ext whose superblock says panic (tune2fs -e panic, which
+            // format keeps) and whose fstab names no errors=: mounted for
+            // the restore with errors=remount-ro, so that an error there (a
+            // failing or full target) fails the stage, settle seeing the
+            // read-only superblock, instead of panicking the rescue system
+            // mid-restore.  A mount option only: the superblock keeps the
+            // source's.
+            let calm = matches!(ty.as_str(), "ext2" | "ext3" | "ext4")
+                && !opts.split(',').any(|o| o.starts_with("errors="))
+                && self
+                    .layout
+                    .content(&src)
+                    .and_then(|c| s(c, "errors_behavior"))
+                    .is_some_and(|e| e == "panic");
+            if calm {
+                opts = if opts == "defaults" {
+                    "errors=remount-ro".to_string()
+                } else {
+                    format!("{opts},errors=remount-ro")
+                };
+            }
             let c = Cmd::new(&["mount", "-t", &ty, "-o", &opts, &dev, &dir]);
             ms.push((
                 file.clone(),
                 if force {
                     c.why("compress-force=zstd: the source's btrfs is zstd-compressed, and no property or fstab option says so")
+                } else if calm {
+                    c.why("errors=remount-ro for the restore only: the source's ext superblock says panic on an error (kept), which here would panic the rescue system instead of failing the stage")
                 } else {
                     c
                 },

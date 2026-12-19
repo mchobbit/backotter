@@ -3098,6 +3098,7 @@ newer one on Linux).
 | freebsd15 | full (vt100, ASCII, no colour) | the same screens held to screen.py, the same stop (`rt14j`; `rt14i` before it: zfs.ko's lines, below) |
 | openbsd8 | plain | the same stop (`rt14h`) |
 | netbsd11 | plain | the same stop (`rt14m`; `rt14k` before it: the decoy test, below) |
+| dragonfly6 | plain | the same stop (`rt14o`; `rt14l` and `rt14n` before it: the typing rate and the plain head, below) |
 
 **Found.**
 
@@ -3130,7 +3131,10 @@ newer one on Linux).
   strings(1) (NetBSD's image failed the strings test, `rt14k`; tr passed, `rt14m`); the Done box was read at its title, before its body; a run
   whose bko-rescue didn't reach Done skips verify (it would boot an empty
   disk); on DragonFly the driver types at boot-test.py's 960 bytes a second,
-  as its sio drops faster input (`rt14l` lost the end of the profile line).
+  as its sio drops faster input (`rt14l` lost the end of the profile line);
+  `testvm/rescue/drive.py` finds plain mode's head when it comes split
+  across reads, as a 9600-baud line gives it (`rt14n`: the screen got its
+  `\r`).
 
 **Not done.**  illumos (its console's service restart would take the run's
 sshd: a `ctrun` of its own first), Haiku (its paths), GELI and softraid

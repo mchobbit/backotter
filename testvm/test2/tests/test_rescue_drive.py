@@ -125,6 +125,19 @@ class SerialReader(unittest.TestCase):
         finally:
             a.close()
 
+    def test_the_plain_head_split_across_reads(self):
+        # (dragonfly6, rt14n: at 9600 baud "BackOtter rescue (plain mode)" came in pieces, and the
+        # screen got its \r)
+        d = rd.Serial(types.SimpleNamespace(master=-1))
+        d.begin({"size": "80x24", "lines": "ascii", "colour": "off", "caps": "sgr=joined cursor=hide clear=2J", "esc": "100ms"})
+        d.take(b"\x1b[2J\x1b[1;2HWhich machine is this?")
+        d.to_plain()
+        stream = b"\x1b[0m\x1b[?25h\x1b[2J\x1b[HBackOtter rescue (plain mode)\r\nWhich machine is this?\r\n"
+        for i in range(0, len(stream), 5):
+            d.take(stream[i:i + 5])
+        self.assertTrue(d.plain)
+        self.assertIn(b"Which machine is this?\r\n", d.text)
+
 
 def gpt_image(path, parts):
     """A small GPT image: PARTS [(type GUID text, first LBA, last LBA)]."""

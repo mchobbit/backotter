@@ -66,7 +66,7 @@ boot-test makes another path the default by writing it into that field in the
 stick's overlay, the image untouched (default_patches; an older image's
 "set default=N" gets the entry's number, as before).  Every Linux boot also has
 checks made here, printed beside the guest's: menu-top, menu-timeout,
-menu-restore, menu-lowmem and menu-paths (the image's /boot/grub/grub.cfg, read with
+menu-restore, menu-lowmem, menu-dry-run and menu-paths (the image's /boot/grub/grub.cfg, read with
 xorriso: the top items Restore this PC and Back up this PC, both run from RAM, and
 Other Options...; set timeout=-1 and no default on a release image, 3 and
 other>bko-rescue-serial on a --test one, whose top two also put the console on the
@@ -266,10 +266,25 @@ POWEROFF = {"linux": "poweroff", "illumos": "poweroff", "haiku": "shutdown -q"}
 # /etc/casper.conf says "ubuntu", but that copy isn't the one casper reads).
 LIVE_USER = "ubuntu-server"
 PROMPT = re.compile(rb"[$#] $")
-# Linux's console has [1-6] (item 5, the backup: stick-backup-boot.md; item 6, "Restore this
-# PC", always shown since boot-menu.md's OQ3; [1-5] on an older stick with no backup); the
-# others [1-4].
-MENU = re.compile(rb"Choose \[1-[456]\]: ")
+# The console's menu: Linux's has [1-6] (item 5, the backup: stick-backup-boot.md; item 6,
+# "Restore this PC", always shown since boot-menu.md's OQ3; [1-5] on an older stick with no
+# backup); the others [1-4].
+OLD_MENU = re.compile(rb"Choose \[1-[456]\]: ")
+# Since RT13 the console runs bko-rescue (docs/design/rescue-tui.md, D7), and its menu is a
+# command in bko-rescue's shell.  bko-rescue's first screen is told by its key line, which
+# only a first screen ends with L, C and P, and which a new dialog writes whole, as one run in
+# one attribute (a full frame): group 1 is the line up to its Shell key, back to the escape
+# before it ("Arrows" in it: a list has the focus, so s is a key there, not typed).  Plain
+# mode's first question offers s) shell.
+RESCUE_FIRST = rb"([^\x1b\r\n]*)\| s: shell \|(?:[^\x1b\r\n]*\|)? L: lines \| C: colour \| P: plain"
+PLAIN_FIRST = rb"Choose \[[^\]\r\n]*, s\]: "
+# Either.  Console.expect takes a MENU on bko-rescue's screen on to the console's menu
+# (Console.to_menu), so a caller sees the menu as before; img-boot.py and key-login-test.py
+# take MENU from here.
+MENU = re.compile(OLD_MENU.pattern + rb"|" + RESCUE_FIRST + rb"|" + PLAIN_FIRST)
+# What bko-rescue's shell runs to show the console's menu (the console exports BKO_MENU,
+# "console --menu"): exec, so that leaving the menu (Enter alone) goes back to bko-rescue.
+TO_MENU = "exec $BKO_MENU"
 LOGIN = re.compile(rb"login: ")
 # Linux, then the BSDs' panics (at a line's start, or after NetBSD's
 # timestamp: not NetBSD's "ddb.onpanic: 1 -> 0"), debugger and root-device
@@ -328,6 +343,11 @@ BOOT_ENV_ALIASES = {"advanced>bko-rescue": "other>bko-rescue",
                     "other>advanced>bko-rescue-toram": "other>bko-rescue-toram",
                     "other>advanced>bko-rescue-toram-serial": "other>bko-rescue-toram-serial"}
 AUTO_LOWMEM = {"bko-restore-ram": "bko.restore", "bko-backup-ram": "bko.stick-backup"}
+# The dry run's entry (docs/design/rescue-tui.md, "Dry run", D14; RT13): the console runs
+# bko-rescue --dry-run on DRY_RUN_ARG.
+DRY_RUN_PATH = "other>bko-rescue-dry-run"
+DRY_RUN_TITLE = "BackOtter rescue (dry run)"
+DRY_RUN_ARG = "bko.dry-run"
 HARNESS_PATHS = ("bko-restore-ram", "bko-backup-ram", "other>bko-restore-serial",
                  "other>bko-backup-serial") + HARMLESS
 # The automatic low-RAM mode's edge (boot-menu.md): MemTotal under 3.0 GiB, in KiB.
@@ -412,6 +432,7 @@ class Console:
         self.rate = rate
         self.nudge = nudge    # NUDGE's: sent after QUIET_S s of silence
         self.notes: list[str] = []
+        self.rescue_screens = 0   # bko-rescue's first screens taken on to the menu (to_menu)
 
     def expect(self, *patterns: re.Pattern[bytes], timeout: float, nudge: str | None = None) -> int:
         """Wait until one of the patterns matches; return its index.  On a console with a
@@ -445,6 +466,8 @@ class Console:
                             self.notes.append(f"stall woken: {what}, and it answered within {WOKEN_S:g} s")
                         else:
                             self.notes.append(f"slow, no stall: {what}; nothing held back came at once")
+                    if pat is MENU and not OLD_MENU.fullmatch(m[0]):
+                        self.to_menu(m)
                     return i
             now = time.monotonic()
             if window is not None and now > window_end:
@@ -481,6 +504,20 @@ class Console:
                 answered = True
                 if window is not None and last <= window_end:
                     window += chunk
+
+    def to_menu(self, m: re.Match[bytes]) -> None:
+        """MENU matched bko-rescue's first screen, M: its shell, then there TO_MENU, so that the
+        console's menu is up, as on an image before RT13.  Full screen: s, after a Tab when no
+        list has the focus (a text field's, such as Type a location's, would take the s as
+        typed: Tab moves it to a button); plain mode: s and Enter."""
+        self.rescue_screens += 1
+        if m[1] is not None:
+            self.send("s" if b"Arrows" in m[1] else "\ts")
+        else:
+            self.send("s\n")
+        self.expect(PROMPT, timeout=60, nudge="\r")
+        self.send(TO_MENU + "\n")
+        self.expect(OLD_MENU, timeout=60, nudge="")
 
     def send(self, text: str) -> None:
         assert self.proc.stdin is not None
@@ -760,8 +797,9 @@ def menu_shape_checks(text: bytes) -> list[tuple[str, bool, str]]:
     menu-timeout (-1 and no default on a release image; 3 and TEST_DEFAULT on a --test one, its
     field wide enough for any of HARNESS_PATHS), menu-restore (the restore entries bko.restore,
     never inside a restorable.json test), menu-lowmem (AUTO_LOWMEM's entries toram,
-    bko.lowmem=auto and their own word; no other entry bko.lowmem=auto, and none bko.lowmem)
-    and menu-paths (every one of HARNESS_PATHS there)."""
+    bko.lowmem=auto and their own word; no other entry bko.lowmem=auto, and none bko.lowmem),
+    menu-dry-run (DRY_RUN_PATH, titled DRY_RUN_TITLE, the one entry with DRY_RUN_ARG:
+    docs/design/rescue-tui.md, D14) and menu-paths (every one of HARNESS_PATHS there)."""
     t = text.decode(errors="replace")
     items = menu_items(t)
     by = {i["path"]: i for i in items}
@@ -812,6 +850,10 @@ def menu_shape_checks(text: bytes) -> list[tuple[str, bool, str]]:
                    else "toram bko.lowmem=auto")
                 + (f"; bko.lowmem=auto on others too: {', '.join(others)}" if others else "; on no other entry")
                 + (f"; bko.lowmem on {', '.join(forced)}" if forced else "; bko.lowmem on none")))
+    dry = [i["path"] for i in items if DRY_RUN_ARG in (i["linux"] or [])]
+    out.append(("menu-dry-run", dry == [DRY_RUN_PATH] and by[DRY_RUN_PATH]["title"] == DRY_RUN_TITLE,
+                f"{DRY_RUN_ARG} on: {', '.join(dry) or 'none'}"
+                + (f"; {DRY_RUN_PATH}: {by[DRY_RUN_PATH]['title']!r}" if DRY_RUN_PATH in by else f"; no {DRY_RUN_PATH}")))
     missing = [p for p in HARNESS_PATHS if p not in by]
     out.append(("menu-paths", not missing, "missing: " + ", ".join(missing) if missing
                 else f"all {len(HARNESS_PATHS)} the harness boots"))
@@ -1572,8 +1614,10 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
             if got == 1:
                 # Either agetty's "login: root (automatic login)" on the way
                 # to BackOtter's menu or a root shell, or a real login prompt.
+                # (bko-rescue's first screen, since RT13, comes once it has asked bko-holt about
+                # the stick and looked at the disks: longer than the old menu took.)
                 try:
-                    got = con.expect(MENU, PROMPT, timeout=20, nudge="")
+                    got = con.expect(MENU, PROMPT, timeout=90, nudge="")
                 except TimeoutError:
                     got = None
             as_root = True

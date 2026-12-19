@@ -1,0 +1,507 @@
+"""The rescue images' consoles as bko-rescue's launchers (docs/design/rescue-tui.md, RT13):
+stick/layer/usr/lib/backotter/console (Linux, bash), stick/bsd/console (FreeBSD, NetBSD,
+OpenBSD, DragonFly, illumos; POSIX sh, run here under each sh this machine has) and
+stick/haiku/console (bash).  Each is sourced with BKO_CONSOLE_LIB=1 (its functions only) and
+driven with stubs: the loop (three quick failures bring the menu, a slow one resets the count,
+an end with 0 brings it, the menu's Enter goes back, no bko-rescue keeps it up), the dry run's
+flag, the boot's run first, --menu, the console's size and font, TERM where getty gave none,
+the shell's $ENV.  Last, where a bko-rescue is built (rescue/target, or BKO_RESCUE_BIN), the
+real thing on a pty through stick/boot-test.py's Console: its first screen, the shell, the
+menu from there, and back.  No host, no VM."""
+
+import importlib.util
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+LINUX = os.path.join(WT, "stick", "layer", "usr", "lib", "backotter", "console")
+BSD = os.path.join(WT, "stick", "bsd", "console")
+HAIKU = os.path.join(WT, "stick", "haiku", "console")
+RESCUE_DIR = os.path.join(WT, "testvm", "rescue")
+
+
+def modern_bash():
+    """A bash of 4.2 or later (printf's %(...)T), or None: macOS's /bin/bash is 3.2."""
+    for b in (shutil.which("bash"), "/bin/bash", "/opt/homebrew/bin/bash", "/usr/local/bin/bash"):
+        if not b or not os.path.exists(b):
+            continue
+        r = subprocess.run([b, "-c", 'echo "${BASH_VERSINFO[0]} ${BASH_VERSINFO[1]}"'], capture_output=True, text=True)
+        try:
+            major, minor = map(int, r.stdout.split())
+        except ValueError:
+            continue
+        if (major, minor) >= (4, 2):
+            return b
+    return None
+
+
+BASH = modern_bash()
+# The POSIX shells to run stick/bsd/console under: the BSDs' sh is ash-like (dash here), OpenBSD's
+# and illumos' ksh-like.
+SHELLS = [s for s in (shutil.which("dash"), shutil.which("ksh"), shutil.which("mksh"), "/bin/sh") if s and os.path.exists(s)]
+
+
+class Lib:
+    """A console's functions with stubs, in a fresh shell per call, its log in a temp dir."""
+
+    def __init__(self, test, script, shell):
+        self.script, self.shell = script, shell
+        self.dir = tempfile.mkdtemp(prefix="bko-console-test-")
+        test.addCleanup(shutil.rmtree, self.dir, True)
+        self.log = os.path.join(self.dir, "log")
+        self.codes = os.path.join(self.dir, "codes")
+        self.times = os.path.join(self.dir, "times")
+        self.cmdline = os.path.join(self.dir, "cmdline")
+        with open(self.cmdline, "w") as f:
+            f.write("BOOT_IMAGE=/casper/vmlinuz quiet\n")
+        self.rescue = os.path.join(self.dir, "bko-rescue")
+        # The fake bko-rescue: its arguments logged, its exit status the next line of codes.
+        with open(self.rescue, "w") as f:
+            f.write("#!/bin/sh\n"
+                    f'echo "run $*" >>"{self.log}"\n'
+                    f'c=$(head -n 1 "{self.codes}" 2>/dev/null)\n'
+                    f'sed -e 1d "{self.codes}" >"{self.codes}.n" 2>/dev/null && mv "{self.codes}.n" "{self.codes}"\n'
+                    'exit "${c:-0}"\n')
+        os.chmod(self.rescue, 0o755)
+
+    def stubs(self):
+        """Shell stubs: now (the next line of times), stty (size from $SIZE, else logged), menu
+        (logged; the whole shell ends once no codes are left), console_setup, boot_run_here."""
+        return (f'T={self.dir}; LOG={self.log}\n'
+                f'now() {{ t=$(head -n 1 "{self.times}" 2>/dev/null); sed -e 1d "{self.times}" >"{self.times}.n" 2>/dev/null'
+                f' && mv "{self.times}.n" "{self.times}"; echo "${{t:-0}}"; }}\n'
+                'stty() { case $1 in size) echo "${SIZE:-24 80}" ;; -a) echo "${STTY_A:-}" ;;'
+                ' *) echo "stty $*" >>"$LOG" ;; esac; }\n'
+                f'menu() {{ echo "menu $*" >>"$LOG"; [ -s "{self.codes}" ] || exit 0; }}\n'
+                # Linux's: not this machine's /proc/cmdline or /run (a case may say otherwise).
+                'stick_busy_elsewhere() { return 1; }\n'
+                'clear() { :; }\n')
+
+    def run(self, body, codes=(), times=(), env=None, stubs=True, stdin=""):
+        with open(self.codes, "w") as f:
+            f.write("".join(f"{c}\n" for c in codes))
+        with open(self.times, "w") as f:
+            f.write("".join(f"{t}\n" for t in times))
+        if os.path.exists(self.log):
+            os.remove(self.log)
+        pre = (f'BKO_CONSOLE_LIB=1 . "{self.script}"\n'
+               f'RESCUE="{self.rescue}"; CMDLINE="{self.cmdline}"; RUN="{self.dir}/run"; SHELL_ENV="{self.dir}/run/shell-env"\n'
+               f'here="{os.path.dirname(self.script)}"; SELF="{self.script}"\n'
+               # Haiku's PATH has no /usr/bin here, where head and sed are.
+               'PATH=$PATH:/usr/bin:/bin\n')
+        r = subprocess.run([self.shell, "-c", pre + (self.stubs() if stubs else "") + body], capture_output=True,
+                           text=True, timeout=60, input=stdin, env=dict(os.environ, **(env or {})))
+        log = []
+        if os.path.exists(self.log):
+            with open(self.log) as f:
+                log = f.read().splitlines()
+        return r, log
+
+
+class LoopCases:
+    """The loop, the same on every console (SCRIPT under SHELL)."""
+    SCRIPT = None
+    SHELL = None
+
+    def lib(self):
+        return Lib(self, self.SCRIPT, self.SHELL)
+
+    def test_three_quick_failures_bring_the_menu_and_one_more_brings_it_back(self):
+        r, log = self.lib().run("launch", codes=(1, 1, 2, 2, 0), times=(0, 1, 2, 3, 4, 5, 6, 7, 8, 30))
+        self.assertEqual(log, ["run ", "stty sane", "run ", "stty sane", "run ", "stty sane", "menu failed 2",
+                               "run ", "stty sane", "menu failed 2", "run ", "stty sane", "menu left"], r.stderr)
+
+    def test_a_slow_failure_resets_the_count(self):
+        r, log = self.lib().run("launch", codes=(1, 1, 1, 1, 1, 0),
+                                times=(0, 1, 2, 3, 10, 40, 41, 42, 43, 44, 45, 46))
+        self.assertEqual([x for x in log if x.startswith("menu")], ["menu left"], log)
+        self.assertEqual(log.count("run "), 6, log)
+
+    def test_an_end_with_0_brings_the_menu_and_its_enter_bko_rescue_again(self):
+        r, log = self.lib().run("launch", codes=(0, 0), times=(0, 50, 60, 70))
+        self.assertEqual(log, ["run ", "stty sane", "menu left", "run ", "stty sane", "menu left"], r.stderr)
+
+    def test_no_bko_rescue_keeps_the_menu_up(self):
+        lib = self.lib()
+        os.remove(lib.rescue)
+        r, log = lib.run("launch")
+        self.assertEqual(log, ["menu "], r.stderr)
+
+    def test_dash_dash_menu_is_the_menu_alone(self):
+        r, log = self.lib().run('console_setup() { echo setup >>"$LOG"; }\nmain --menu; echo "after $?" >>"$LOG"',
+                                codes=(0,))
+        self.assertEqual(log, ["menu nested"], r.stderr)
+        self.assertEqual(r.returncode, 0)
+
+    def test_getty_arguments_start_the_loop(self):
+        r, log = self.lib().run('console_setup() { echo setup >>"$LOG"; }\nboot_run_here() { return 1; }\nmain -f root',
+                                codes=(0,), times=(0, 50))
+        self.assertEqual(log, ["setup", "run ", "stty sane", "menu left"], r.stderr)
+
+    def test_the_menu_enter_returns_only_when_it_has_somewhere_to_go(self):
+        # The real menu: Enter alone returns with a reason (bko-rescue to go back to), and
+        # without one (no bko-rescue) only a read's end leaves it, by exit 0.
+        lib = self.lib()
+        body = 'show_status() { :; }\nclear() { :; }\nmenu WHY; echo returned\n'
+        whys = (("nested", True), ("left", True), ("failed 3", True), ("", False))
+        if self.SCRIPT == LINUX:
+            whys += (("busy", True), ("boot", True))
+        for why, returned in whys:
+            r = subprocess.run([self.SHELL, "-c", f'BKO_CONSOLE_LIB=1 . "{lib.script}"\n' + body.replace("WHY", why)],
+                               input="\n", capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, (why, r.stderr))
+            self.assertEqual("returned" in r.stdout, returned, (why, r.stdout))
+            if why.startswith("failed"):
+                self.assertIn("bko-rescue ended (status 3) 3 times in a row, each within 10 s of its start:", r.stdout)
+                self.assertIn("  Enter: start bko-rescue again", r.stdout)
+            elif why in ("busy", "boot"):
+                self.assertIn("  Enter: start bko-rescue\n", r.stdout)
+            elif why:
+                self.assertIn("  Enter: back to bko-rescue", r.stdout)
+            else:
+                self.assertNotIn("Enter: ", r.stdout)
+            self.assertIn("  1) Shell\n  2) Allow remote access (SSH)\n  3) Reboot\n  4) Power off\n", r.stdout)
+
+    def test_a_0x0_line_becomes_80x24(self):
+        lib = self.lib()
+        for size, want in (("0 0", ["stty rows 24 columns 80"]), ("24 80", []), ("50 160", [])):
+            r, log = lib.run("fix_size", env={"SIZE": size, "TERM": "xterm"})
+            self.assertEqual(log, want, (size, r.stderr))
+
+    def test_the_shell_gets_the_menu_alias_from_env(self):
+        lib = self.lib()
+        r, _ = lib.run('shell_env; echo "ENV=$ENV"; echo "BKO_MENU=$BKO_MENU"; cat "$ENV"')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        env = re.search(r"^ENV=(.*)$", r.stdout, re.M)[1]
+        menu = re.search(r"^BKO_MENU=(.*)$", r.stdout, re.M)[1]
+        self.assertTrue(menu.endswith("console --menu"), menu)
+        self.assertIn(f"alias menu='{menu}'", r.stdout)
+        self.assertEqual(os.stat(os.path.dirname(env)).st_mode & 0o777, 0o700)
+        # Every POSIX shell here reads it when interactive, as bko-rescue's /bin/sh -i does.
+        for sh in SHELLS:
+            r = subprocess.run([sh, "-i"], input="alias menu\nexit\n", capture_output=True, text=True, timeout=30,
+                               env=dict(os.environ, ENV=env, PS1="$ "))
+            self.assertIn(menu, r.stdout + r.stderr, sh)
+            self.assertIn("menu: BackOtter's menu", r.stdout + r.stderr, sh)
+            # A shell running a script gets nothing from it: NetBSD's sh reads $ENV then too,
+            # and the console, run as "menu", would read its own "menu() {" as the alias.
+            r = subprocess.run([sh, "-c", f'. "{env}"; alias menu || echo NO-ALIAS'], capture_output=True,
+                               text=True, timeout=30)
+            self.assertIn("NO-ALIAS", r.stdout, sh)
+            self.assertNotIn("menu: BackOtter's menu", r.stdout + r.stderr, sh)
+        # And with the alias defined, as a shell that reads $ENV anyway might leave it, the
+        # console's own definitions still parse (unalias first, where aliases expand in scripts).
+        for sh in SHELLS:
+            r = subprocess.run([sh, "-c", f"alias menu='{menu}'\nBKO_CONSOLE_LIB=1 . \"{self.SCRIPT}\" && echo PARSED"],
+                               capture_output=True, text=True, timeout=30)
+            if self.SCRIPT == BSD:
+                self.assertIn("PARSED", r.stdout, (sh, r.stderr))
+
+
+class LinuxLoop(LoopCases, unittest.TestCase):
+    SCRIPT = LINUX
+    SHELL = BASH
+
+    def setUp(self):
+        if not BASH:
+            self.skipTest("no bash 4.2 or later here")
+
+    def test_bko_dry_run_on_the_command_line_runs_it_dry(self):
+        lib = self.lib()
+        with open(lib.cmdline, "w") as f:
+            f.write("BOOT_IMAGE=/casper/vmlinuz bko.dry-run quiet\n")
+        r, log = lib.run("launch", codes=(0,), times=(0, 50))
+        self.assertEqual(log, ["run --dry-run", "stty sane", "menu left"], r.stderr)
+        with open(lib.cmdline, "w") as f:
+            f.write("BOOT_IMAGE=/casper/vmlinuz bko.dry-runs quiet\n")
+        r, log = lib.run("launch", codes=(0,), times=(0, 50))
+        self.assertEqual(log[0], "run ", r.stderr)
+
+    def test_the_boots_run_comes_first(self):
+        r, log = self.lib().run('console_setup() { echo setup >>"$LOG"; }\nboot_run_here() { return 0; }\n'
+                                'boot_run_asked() { echo backup; }\nrun_backup() { echo "backup $*" >>"$LOG"; }\n'
+                                'main -f root', codes=(0,), times=(0, 50))
+        # Its result screen's "menu" is the menu, then bko-rescue.
+        self.assertEqual(log, ["setup", "backup boot", "menu boot", "run ", "stty sane", "menu left"], r.stderr)
+        r, log = self.lib().run('console_setup() { :; }\nboot_run_here() { return 0; }\n'
+                                'boot_run_asked() { echo restore-any; }\nrun_restore() { echo "restore $*" >>"$LOG"; }\n'
+                                'main', codes=(0,), times=(0, 50))
+        self.assertEqual(log[:3], ["restore any boot", "menu boot", "run "], r.stderr)
+        # No boot run asked: straight to bko-rescue.
+        r, log = self.lib().run('console_setup() { :; }\nboot_run_here() { return 1; }\nmain', codes=(0,), times=(0, 50))
+        self.assertEqual(log, ["run ", "stty sane", "menu left"], r.stderr)
+        # No bko-rescue on the image: the menu, once, as before RT13.
+        lib = self.lib()
+        os.remove(lib.rescue)
+        r, log = lib.run('console_setup() { :; }\nboot_run_here() { return 0; }\nboot_run_asked() { echo backup; }\n'
+                         'run_backup() { echo "backup $*" >>"$LOG"; }\nmain')
+        self.assertEqual(log, ["backup boot", "menu "], r.stderr)
+
+    def test_a_run_on_another_console_shows_the_menu_first_once(self):
+        r, log = self.lib().run('stick_busy_elsewhere() { return 0; }\nlaunch', codes=(1, 0), times=(0, 50, 60, 70))
+        self.assertEqual(log, ["menu busy", "run ", "stty sane", "run ", "stty sane", "menu left"], r.stderr)
+
+    def test_the_linux_menu_keeps_its_items_and_prompt(self):
+        with open(LINUX) as f:
+            src = f.read()
+        for s in ("5) Back up this PC to this stick", "6) Restore this PC", 'read -r -p "Choose [1-6]: " choice || exit 0',
+                  "1) bash --login ;;", "5) run_backup ;;", "6) run_restore any ;;"):
+            self.assertIn(s, src)
+
+    def test_the_font_leaves_80x24(self):
+        lib = self.lib()
+        # COLS ROWS WIDTH HEIGHT of the font in use -> the font.
+        for args, want in (("240 67 8 16", "Uni2-Terminus32x16"),    # 1920x1080
+                           ("170 48 8 16", "Uni2-Terminus32x16"),    # 1366x768: 85x24
+                           ("128 48 8 16", "Uni2-Terminus24x12"),    # 1024x768
+                           ("100 37 8 16", "Uni2-Terminus20x10"),    # 800x600
+                           ("80 30 8 16", ""),                       # 640x480
+                           ("80 25 8 16", ""),                       # VGA text
+                           ("120 33 16 32", ""),                     # 32x16 already
+                           ("160 50 8 12", "Uni2-Terminus24x12"),    # 1280x600 in 8x12
+                           ("80 25 8 x", "")):
+            r, _ = lib.run(f"pick_font {args}")
+            self.assertEqual(r.stdout.strip(), want, (args, r.stderr))
+
+    def test_set_font_only_on_a_virtual_terminal(self):
+        lib = self.lib()
+        body = ('command() {{ return 0; }}\nshowconsolefont() {{ printf "Character count: 512\\nFont width     : 8\\n'
+                'Font height    : 16\\n"; }}\nsetfont() {{ echo "setfont $*" >>"$LOG"; }}\nthis_tty() {{ echo {tty}; }}\n'
+                'FONTS="{fonts}"\nset_font')
+        fonts = os.path.join(lib.dir, "fonts")
+        os.makedirs(fonts)
+        open(os.path.join(fonts, "Uni2-Terminus32x16.psf.gz"), "w").close()
+        r, log = lib.run(body.format(tty="tty1", fonts=fonts), env={"SIZE": "67 240"})
+        self.assertEqual(log, [f"setfont {fonts}/Uni2-Terminus32x16.psf.gz"], r.stderr)
+        r, log = lib.run(body.format(tty="ttyS0", fonts=fonts), env={"SIZE": "67 240"})
+        self.assertEqual(log, [], r.stderr)
+        r, log = lib.run(body.format(tty="tty1", fonts=fonts), env={"SIZE": "48 128"})   # 24x12: not there
+        self.assertEqual(log, [], r.stderr)
+
+
+class HaikuLoop(LoopCases, unittest.TestCase):
+    SCRIPT = HAIKU
+    SHELL = BASH
+
+    def setUp(self):
+        if not BASH:
+            self.skipTest("no bash 4.2 or later here")
+
+    def test_a_0x0_line_becomes_80x24(self):
+        lib = self.lib()
+        for size, term, want in (("0 0", "xterm-256color", ["stty rows 24 columns 80"]),
+                                 ("25 80", "xterm-256color", []),
+                                 ("25 80", "vt100", ["stty rows 24 columns 80"]),
+                                 ("24 80", "vt100", [])):
+            r, log = lib.run("fix_size", env={"SIZE": size, "TERM": term})
+            self.assertEqual(log, want, (size, term, r.stderr))
+
+
+def bsd_case(shell):
+    class BsdLoop(LoopCases, unittest.TestCase):
+        SCRIPT = BSD
+        SHELL = shell
+
+        def test_term_where_getty_gave_none(self):
+            lib = self.lib()
+            for tty, want in (("ttyE0", "wsvt25"), ("tty00", "vt100"), ("term/a", "vt100")):
+                r, _ = lib.run(f'this_tty() {{ echo {tty}; }}\nfix_size() {{ :; }}\nset_font() {{ :; }}\n'
+                               'shell_env() { :; }\nunset TERM\nconsole_setup\necho "TERM=$TERM"')
+                self.assertIn(f"TERM={want}", r.stdout, (tty, r.stderr))
+            r, _ = lib.run('this_tty() { echo ttyE0; }\nfix_size() { :; }\nset_font() { :; }\nshell_env() { :; }\n'
+                           'TERM=vt220\nconsole_setup\necho "TERM=$TERM"')
+            self.assertIn("TERM=vt220", r.stdout)
+
+        def test_the_size_from_stty_a_where_stty_has_no_size(self):
+            lib = self.lib()
+            stub = 'stty() {{ case $1 in size) return 1 ;; -a) printf "%s\\n" "{a}" ;; *) echo "stty $*" >>"$LOG" ;; esac; }}\n'
+            for a, want in (("speed 9600 baud; rows = 0; columns = 0; ypixels = 0; xpixels = 0;", "0 0"),   # illumos
+                            ("speed 115200 baud; 24 rows; 80 columns;", "24 80"),                           # a BSD
+                            ("speed 9600 baud;", "")):
+                r, log = lib.run(stub.format(a=a) + 'stty_size; fix_size')
+                self.assertEqual(r.stdout.strip(), want, (a, r.stderr))
+                self.assertEqual(log, ["stty rows 24 columns 80"] if want == "0 0" else [], a)
+
+        def test_the_vt_font_leaves_80x24(self):
+            lib = self.lib()
+            for args, want in (("240 67", "terminus-b32"), ("170 48", "terminus-b32"), ("128 48", "spleen-12x24"),
+                               ("100 37", ""), ("80 25", "")):
+                r, _ = lib.run(f"pick_font {args}")
+                self.assertEqual(r.stdout.strip(), want, (args, r.stderr))
+
+        def test_set_font_only_where_the_loader_picked_none(self):
+            lib = self.lib()
+            fonts = os.path.join(lib.dir, "vt")
+            os.makedirs(fonts)
+            open(os.path.join(fonts, "terminus-b32.fnt"), "w").close()
+            body = ('uname() {{ echo {os}; }}\nthis_tty() {{ echo {tty}; }}\nsysctl() {{ echo vt; }}\n'
+                    'kenv() {{ [ -z "{kenv}" ] || echo "{kenv}"; }}\nvidcontrol() {{ echo "vidcontrol $*" >>"$LOG"; }}\n'
+                    f'VT_FONTS="{fonts}"\nset_font')
+            for os_, tty, kenv, want in (("FreeBSD", "ttyv0", "", [f"vidcontrol -f {fonts}/terminus-b32.fnt"]),
+                                         ("FreeBSD", "ttyv0", "16x32", []),
+                                         ("FreeBSD", "ttyu0", "", []),
+                                         ("NetBSD", "ttyE0", "", [])):
+                r, log = lib.run(body.format(os=os_, tty=tty, kenv=kenv), env={"SIZE": "67 240"})
+                self.assertEqual(log, want, (os_, tty, kenv, r.stderr))
+
+        def test_now_is_seconds(self):
+            r, _ = self.lib().run("now", stubs=False)
+            self.assertRegex(r.stdout.strip(), r"^[0-9]{9,}$", r.stderr)
+
+    BsdLoop.__name__ = BsdLoop.__qualname__ = "BsdLoop_" + re.sub(r"\W", "_", os.path.basename(shell))
+    return BsdLoop
+
+
+for _sh in SHELLS:
+    globals()["BsdLoop_" + re.sub(r"\W", "_", os.path.basename(_sh))] = bsd_case(_sh)
+del _sh
+
+
+class Syntax(unittest.TestCase):
+    def test_every_console_parses(self):
+        if BASH:
+            for s in (LINUX, HAIKU):
+                r = subprocess.run([BASH, "-n", s], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, (s, r.stderr))
+        for sh in SHELLS:
+            r = subprocess.run([sh, "-n", BSD], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, (sh, r.stderr))
+
+    def test_the_haiku_bridge_sets_80x24(self):
+        with open(os.path.join(WT, "stick", "haiku", "on-serial.py")) as f:
+            src = f.read()
+        self.assertIn("ROWS, COLS = 24, 80", src)
+        self.assertIn("set_size(0)", src)
+
+
+def rescue_bin():
+    b = os.environ.get("BKO_RESCUE_BIN")
+    if b:
+        return b
+    for kind in ("debug", "release"):
+        p = os.path.join(WT, "rescue", "target", kind, "bko-rescue")
+        if os.path.exists(p):
+            return p
+    return None
+
+
+BRIDGE = r"""
+import os, pty, select, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], sys.argv[1:])
+while True:
+    r, _, _ = select.select([0, fd], [], [])
+    if 0 in r:
+        d = os.read(0, 4096)
+        if not d:
+            break
+        os.write(fd, d)
+    if fd in r:
+        try:
+            d = os.read(fd, 4096)
+        except OSError:
+            break
+        if not d:
+            break
+        os.write(1, d)
+os.kill(pid, 9)
+os.waitpid(pid, 0)
+"""
+
+
+class RealRescue(unittest.TestCase):
+    """The Linux and BSD launchers with the real bko-rescue and the fake bko-holt
+    (testvm/rescue/fake-bko-holt) on a pty: the first screen (a Machine list; a Type a
+    location, its text field focused) as boot-test.py's MENU, its Console.to_menu to the
+    shell and the menu, a shell from the menu and back, then Enter back to bko-rescue."""
+
+    def setUp(self):
+        self.bin = rescue_bin()
+        if not self.bin or not BASH:
+            self.skipTest("no bko-rescue built (rescue/target) or no bash 4.2 here")
+        spec = importlib.util.spec_from_file_location("boot_test", os.path.join(WT, "stick", "boot-test.py"))
+        self.bt = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.bt)
+
+    def run_console(self, script, shell, scenario):
+        t = tempfile.mkdtemp(prefix="bko-console-real-")
+        self.addCleanup(shutil.rmtree, t, True)
+        holt_run = os.path.join(t, "holt-run")
+        os.makedirs(holt_run, mode=0o700)
+        rescue = os.path.join(t, "bko-rescue")
+        with open(rescue, "w") as f:
+            f.write("#!/bin/sh\n"
+                    f"export FAKE_BKO_HOLT_SCENARIO={RESCUE_DIR}/scenarios/{scenario}\n"
+                    f"export FAKE_BKO_RUSTIC_SCENARIO={RESCUE_DIR}/rustic/lovelace\n"
+                    f"export FAKE_BKO_HOLT_LOG={t}/fake.log FAKE_BKO_HOLT_RUN_DIR={holt_run}\n"
+                    f"export BKO_RESCUE_RUN_DIR={t}/run BKO_RESCUE_ASSUME_REACHABLE=1\n"
+                    f"export PATH={RESCUE_DIR}/fake-ssh:$PATH\n"
+                    f'echo "run $*" >>{t}/runs\n'
+                    f"exec {self.bin} --holt {RESCUE_DIR}/fake-bko-holt \"$@\"\n")
+        os.chmod(rescue, 0o755)
+        with open(os.path.join(t, "cmdline"), "w") as f:
+            f.write("quiet\n")
+        go = os.path.join(t, "go")
+        with open(go, "w") as f:
+            f.write(f"#!{shell}\nTERM=vt220; export TERM\n"
+                    f'BKO_CONSOLE_LIB=1 . "{script}"\n'
+                    f'RESCUE={rescue}; CMDLINE={t}/cmdline; SHELL_ENV={t}/run-b/shell-env; RUN={t}/run-b\n'
+                    f'SELF="{script}"; here="{os.path.dirname(script)}"\n'
+                    "set_font() { :; }\nmain\n")
+        os.chmod(go, 0o755)
+        proc = subprocess.Popen([sys.executable, "-c", BRIDGE, go], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+        def stop():
+            # The bridge's stdin closed: it kills its pty's child, whose session then hangs up.
+            proc.stdin.close()
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            proc.stdout.close()
+        self.addCleanup(stop)
+        log = open(os.path.join(t, "console.log"), "wb")
+        self.addCleanup(log.close)
+        return self.bt.Console(proc, log), t, log
+
+    def check(self, script, shell, scenario, old_menu):
+        con, t, log = self.run_console(script, shell, scenario)
+        bt = self.bt
+        try:
+            self.assertEqual(con.expect(bt.MENU, timeout=60, nudge=""), 0)
+            self.assertEqual(con.rescue_screens, 1)
+            con.send("1\n")    # the menu's Shell
+            con.expect(bt.PROMPT, timeout=30)
+            con.send("echo BKO-$((6 * 7))-DONE; exit\n")
+            con.expect(bt.DONE, timeout=30)
+            con.expect(old_menu, timeout=30)
+            con.send("\n")     # Enter: back to bko-rescue, on the same screen
+            con.expect(re.compile(bt.RESCUE_FIRST), timeout=60, nudge="")
+        except (TimeoutError, EOFError) as e:
+            log.flush()
+            with open(log.name, "rb") as f:
+                self.fail(f"{e}: {bt.ESCAPES.sub(b'', f.read())[-1500:]!r}")
+        with open(os.path.join(t, "runs")) as f:
+            self.assertEqual(f.read(), "run \n")   # one bko-rescue: the shell and menu were its children
+
+    def test_linux_machine_list(self):
+        self.check(LINUX, BASH, "app-three", re.compile(rb"Choose \[1-6\]: "))
+
+    def test_linux_type_a_location(self):
+        self.check(LINUX, BASH, "stick-empty", re.compile(rb"Choose \[1-6\]: "))
+
+    def test_bsd_type_a_location(self):
+        sh = next((s for s in SHELLS if os.path.basename(s) == "dash"), "/bin/sh")
+        self.check(BSD, sh, "stick-missing", re.compile(rb"Choose \[1-4\]: "))
+
+
+if __name__ == "__main__":
+    unittest.main()

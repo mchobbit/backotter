@@ -1,9 +1,25 @@
 #!/bin/bash
 # BackOtter rescue stick: the console on tty1 (and on a serial console).
 #
-# A placeholder until BackOtter's restore interface exists: it shows what the
-# stick can see and offers a shell.  agetty starts it as root, ignoring the
-# "-f root" arguments agetty passes, and starts it again whenever it exits.
+# The launcher of bko-rescue (docs/design/rescue-tui.md, RT13).  agetty
+# starts it as root, ignoring the "-f root" arguments agetty passes, and
+# starts it again whenever it exits.  It sets the console up (80x24 on a
+# serial line that says 0x0, the largest Terminus font that leaves 80x24 on a
+# framebuffer, the kernel's console log level 1), runs a boot's backup or
+# restore first (below), then runs bko-rescue, not exec'd, again whenever it
+# ends, with stty sane after each run.  bko.dry-run on the kernel's command
+# line (GRUB's "BackOtter rescue (dry run)") runs it with --dry-run.
+#
+# The menu (status, Shell, remote access, Reboot, Power off, items 5 and 6
+# below) stays: bko-rescue doesn't offer most of it.  It comes up after three
+# quick failures in a row (bko-rescue ending non-zero within QUICK_S s of its
+# start), so a shell stays reachable; when bko-rescue ends with 0 (Leave
+# bko-rescue, or the terminal hung up); once, first, while a backup or
+# restore runs on another console, so its warning is seen; after the boot's
+# own backup or restore (its result screen's "menu"); for good when the
+# image has no bko-rescue; and from bko-rescue's shell, as "menu" (an alias
+# the shell gets from $ENV) or "$BKO_MENU" (console --menu).  Enter alone
+# there goes (back) to bko-rescue.
 #
 # The GRUB entries "Back up this PC" put bko.stick-backup on the kernel's
 # command line (docs/design/stick-backup-boot.md).  Then, before anything
@@ -32,6 +48,14 @@ BOOT_MARK=/run/backotter/boot-backup     # made by the one console that starts t
 BACKUP=/usr/local/bin/bko-stick-backup
 RESTORE=/usr/local/bin/bko-stick-restore
 STICK_LOCK=/run/backotter/stick.lock     # bko-stick-lib's stick_lock: held while a stick tool runs
+CMDLINE=/proc/cmdline                   # cmdline_has's (the other readers say /proc/cmdline, for their tests)
+RESCUE=/usr/local/bin/bko-rescue
+SELF=/usr/lib/backotter/console
+DRY_ARG=bko.dry-run                      # GRUB's "BackOtter rescue (dry run)" (rescue-tui.md, D14)
+SHELL_ENV=/run/backotter/shell-env       # $ENV of bko-rescue's shell: the "menu" alias
+FONTS=/usr/share/consolefonts
+QUICK_S=10                               # an end this soon after the start is a quick failure
+FAILS_MAX=3                              # quick failures in a row before the menu
 
 # The run the command line asks for at boot, backup, restore (this stick) or
 # restore-any (any disk): the first of the three arguments it names.  False if
@@ -247,7 +271,7 @@ stick_run_going() {
 }
 
 show_status() {
-    echo "BackOtter rescue stick (placeholder console) on $(hostname)"
+    echo "BackOtter rescue stick: the menu, on $(hostname)"
     echo
     echo "Network:"
     ip -brief -4 address show scope global 2>/dev/null | sed 's/^/  /' | grep . ||
@@ -293,33 +317,203 @@ show_status() {
     echo
 }
 
-if boot_run_here; then
-    case $(boot_run_asked) in
-        backup) run_backup boot ;;
-        restore) run_restore stick boot ;;
-        restore-any) run_restore any boot ;;
-    esac
-fi
+# cmdline_has WORD: whether the kernel's command line has WORD.
+cmdline_has() {
+    local words w
+    read -r -a words 2>/dev/null <"$CMDLINE" || return 1
+    for w in "${words[@]}"; do
+        [[ $w != "$1" ]] || return 0
+    done
+    return 1
+}
 
-while :; do
-    clear 2>/dev/null
-    show_status
-    echo "  1) Shell"
-    echo "  2) Allow remote access (SSH)"
-    echo "  3) Reboot"
-    echo "  4) Power off"
-    echo "  5) Back up this PC to this stick"
-    # From this stick or any other disk (boot-menu.md, OQ3): always shown.
-    echo "  6) Restore this PC"
-    echo
-    # No terminal to read from: let agetty start a fresh one.
-    read -r -p "Choose [1-6]: " choice || exit 0
-    case $choice in
-        1) bash --login ;;
-        2) /usr/lib/backotter/remote-access; read -r -p "Press Enter to continue. " _ ;;
-        3) systemctl reboot ;;
-        4) systemctl poweroff ;;
-        5) run_backup ;;
-        6) run_restore any ;;
+now() { printf '%(%s)T\n' -1; }
+
+# A serial line says 0x0 (only agetty sets 80x24 itself): bko-rescue and the
+# programs it starts get 80x24, the size it draws (rescue-tui.md, RT13).
+fix_size() {
+    local r c
+    read -r r c < <(stty size 2>/dev/null) || return 0
+    [[ $r != 0 || $c != 0 ]] || stty rows 24 columns 80 2>/dev/null
+}
+
+# pick_font COLS ROWS WIDTH HEIGHT: of the Uni2-Terminus fonts, the tallest
+# taller than the one in use (WIDTH x HEIGHT pixels, COLS x ROWS cells) that
+# still leaves 80x24 on the same pixels; nothing when none does.  The screen's
+# pixels are taken as COLS x WIDTH by ROWS x HEIGHT (the remainder a font
+# leaves is never more than one cell), so the pick is never too big.
+pick_font() {
+    local cols=$1 rows=$2 w=$3 h=$4 f fw fh
+    [[ $cols =~ ^[0-9]+$ && $rows =~ ^[0-9]+$ && $w =~ ^[0-9]+$ && $h =~ ^[0-9]+$ ]] || return 0
+    for f in 32x16 28x14 24x12 22x11 20x10 18x10 16x8 14x8; do
+        fh=${f%x*} fw=${f#*x}
+        ((fh > h)) || return 0
+        if ((cols * w / fw >= 80 && rows * h / fh >= 24)); then
+            case $f in 16x8 | 14x8) f=${f%x8} ;; esac
+            echo "Uni2-Terminus$f"
+            return 0
+        fi
+    done
+}
+
+# On a virtual terminal on a framebuffer, the largest font that leaves 80x24
+# (kbd's setfont and console-setup's fonts, both on the image); not on VGA
+# text (vgacon), whose 80x25 leaves no room for a bigger one anyway.
+set_font() {
+    local t r c w= h= k v f
+    t=$(this_tty)
+    [[ $t == tty[1-9] || $t == tty[1-9][0-9] ]] || return 0
+    command -v setfont >/dev/null && command -v showconsolefont >/dev/null || return 0
+    read -r r c < <(stty size 2>/dev/null) || return 0
+    while IFS=: read -r k v; do
+        case $k in
+            *width*) w=${v//[^0-9]/} ;;
+            *height*) h=${v//[^0-9]/} ;;
+        esac
+    done < <(showconsolefont -i 2>/dev/null)
+    f=$(pick_font "$c" "$r" "$w" "$h")
+    [[ -z $f || ! -e $FONTS/$f.psf.gz ]] || setfont "$FONTS/$f.psf.gz" 2>/dev/null
+}
+
+# What bko-rescue's shell (/bin/sh -i, which reads $ENV) gets: the "menu"
+# alias and a line saying so, in an interactive shell only (as
+# stick/bsd/console's).  Written once a boot, in RAM.
+shell_env() {
+    export BKO_MENU="$SELF --menu"
+    if [[ ! -s $SHELL_ENV ]]; then
+        { [[ -d ${SHELL_ENV%/*} ]] || mkdir -m 700 "${SHELL_ENV%/*}"; } 2>/dev/null
+        printf '%s\n' 'case $- in *i*)' "alias menu='$BKO_MENU'" \
+            "echo \"menu: BackOtter's menu (remote access, back up or restore with the stick, reboot, power off).\"" ';; esac' \
+            >"$SHELL_ENV.$$" 2>/dev/null && mv -f "$SHELL_ENV.$$" "$SHELL_ENV" 2>/dev/null
+    fi
+    export ENV=$SHELL_ENV
+}
+
+console_setup() {
+    fix_size
+    set_font
+    # Kernel messages overwrite the screen (rescue-tui.md, "Risks"); a panic
+    # (level 0) still shows.
+    dmesg -n 1 2>/dev/null
+    shell_env
+}
+
+# Whether a backup or restore runs on another console: the boot's (asked for,
+# not on this console, not ended) or one a menu or shell started there.
+stick_busy_elsewhere() {
+    local p
+    if boot_run_asked >/dev/null && p=$(primary_console) && [[ $(this_tty) != "$p" && ! -e $BOOT_MARK/ended ]]; then
+        return 0
+    fi
+    stick_run_going
+}
+
+# menu [WHY [STATUS]]: the status screen and the menu.  WHY says why it is
+# up, and with it Enter alone returns (to bko-rescue): nested (from
+# bko-rescue's shell, console --menu), left (bko-rescue ended with 0), busy
+# (a run on another console), boot (after the boot's backup or restore, its
+# result screen's "menu") or failed (bko-rescue's quick failures; STATUS its
+# last exit status).  With none (no bko-rescue) it never returns.  No
+# terminal to read from: exit, and agetty starts a fresh console.
+menu() {
+    local choice back=
+    case ${1:-} in
+        nested | left) back="  Enter: back to bko-rescue" ;;
+        busy | boot) back="  Enter: start bko-rescue" ;;
+        failed) back="  Enter: start bko-rescue again" ;;
     esac
-done
+    while :; do
+        clear 2>/dev/null
+        show_status
+        if [[ ${1:-} == failed ]]; then
+            echo "bko-rescue ended (status ${2:-?}) $FAILS_MAX times in a row, each within $QUICK_S s of its start:"
+            echo "this menu instead."
+            echo
+        fi
+        echo "  1) Shell"
+        echo "  2) Allow remote access (SSH)"
+        echo "  3) Reboot"
+        echo "  4) Power off"
+        echo "  5) Back up this PC to this stick"
+        # From this stick or any other disk (boot-menu.md, OQ3): always shown.
+        echo "  6) Restore this PC"
+        [[ -z $back ]] || echo "$back"
+        echo
+        read -r -p "Choose [1-6]: " choice || exit 0
+        case $choice in
+            1) bash --login ;;
+            2) /usr/lib/backotter/remote-access; read -r -p "Press Enter to continue. " _ ;;
+            3) systemctl reboot ;;
+            4) systemctl poweroff ;;
+            5) run_backup ;;
+            6) run_restore any ;;
+            "") [[ -z $back ]] || return 0 ;;
+        esac
+    done
+}
+
+# run_rescue: bko-rescue once, in the foreground; its exit status.  Ctrl-C
+# (plain mode keeps ISIG) ends bko-rescue, not this script: a handler, which
+# bko-rescue doesn't inherit as ignored.  Then stty sane: bko-rescue puts the
+# terminal back itself, but nothing can after a SIGKILL.
+run_rescue() {
+    local rc args=()
+    ! cmdline_has "$DRY_ARG" || args=(--dry-run)
+    trap ':' INT
+    "$RESCUE" "${args[@]}"
+    rc=$?
+    trap - INT
+    stty sane 2>/dev/null
+    return $rc
+}
+
+# The loop: bko-rescue, again whenever it ends; the menu as menu() says.
+launch() {
+    local fails=0 rc=0 t0 busy=no
+    while :; do
+        if [[ ! -x $RESCUE ]]; then
+            menu
+        elif ((fails >= FAILS_MAX)); then
+            menu failed "$rc"
+            # One more quick failure brings the menu back.
+            fails=$((FAILS_MAX - 1))
+        elif [[ $busy == no ]] && stick_busy_elsewhere; then
+            busy=yes
+            menu busy
+        else
+            t0=$(now)
+            run_rescue
+            rc=$?
+            if ((rc == 0)); then
+                fails=0
+                menu left
+            elif (($(now) - t0 < QUICK_S)); then
+                fails=$((fails + 1))
+            else
+                fails=0
+            fi
+        fi
+    done
+}
+
+main() {
+    if [[ ${1:-} == --menu ]]; then
+        menu nested
+        exit 0
+    fi
+    console_setup
+    if boot_run_here; then
+        case $(boot_run_asked) in
+            backup) run_backup boot ;;
+            restore) run_restore stick boot ;;
+            restore-any) run_restore any boot ;;
+        esac
+        # Its result screen's "menu" is this menu, as before RT13 (a shell
+        # to read the reason in, or the run again); Enter starts bko-rescue.
+        [[ ! -x $RESCUE ]] || menu boot
+    fi
+    launch
+}
+
+# BKO_CONSOLE_LIB=1: only the functions (the launcher's unit tests).
+[[ -n ${BKO_CONSOLE_LIB:-} ]] || main "$@"

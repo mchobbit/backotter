@@ -1,6 +1,6 @@
 # bko-rescue: the terminal layer and its widgets
 
-Status: approved 2026-11-19, with every recommendation (D1-D13); D14 (dry run) added at the user's request 2026-11-24.  RT1 and RT2 built 2026-11-24 (see "What RT1 and RT2 found"), RT4 and RT5 the same day ahead of RT3, with a provisional table (see "What RT4 and RT5 found"), RT6 and RT7 after them (see "What RT6 and RT7 found"), RT8 after those (see "What RT8 found"), RT3 the same day on every console of the seven images, its findings folded into the table (see "What RT3 found"); RT11 on 2026-11-25 (see "What RT11 found"); RT12's first part (Disks, Passphrases, Resume, Review) the same day (see "What RT12 part 1 found"), its second part (Restore, Done, Failure) too (see "What RT12 part 2 found"); the layout from `bko-holt stick --copy` 2026-11-26 (see "What stick --copy changed"); RT9's code 2026-12-08 (see "What RT9 built": bko-rescue an optional tool in every image build, the rescue-bin set, the round's commit check; no rescue-bin filled and no image round yet); required on every image from 2026-12-14 (the user: "Ship bko-rescue from now on"; see "Required on every image"), still a tool, not the console; RT13 on are not.  RT10's own spec (D12), `holt-json.md`, approved 2026-11-24 with every recommendation (J1-J21); D14's first lock amended by J6.
+Status: approved 2026-11-19, with every recommendation (D1-D13); D14 (dry run) added at the user's request 2026-11-24.  RT1 and RT2 built 2026-11-24 (see "What RT1 and RT2 found"), RT4 and RT5 the same day ahead of RT3, with a provisional table (see "What RT4 and RT5 found"), RT6 and RT7 after them (see "What RT6 and RT7 found"), RT8 after those (see "What RT8 found"), RT3 the same day on every console of the seven images, its findings folded into the table (see "What RT3 found"); RT11 on 2026-11-25 (see "What RT11 found"); RT12's first part (Disks, Passphrases, Resume, Review) the same day (see "What RT12 part 1 found"), its second part (Restore, Done, Failure) too (see "What RT12 part 2 found"); the layout from `bko-holt stick --copy` 2026-11-26 (see "What stick --copy changed"); RT9's code 2026-12-08 (see "What RT9 built": bko-rescue an optional tool in every image build, the rescue-bin set, the round's commit check; no rescue-bin filled and no image round yet); required on every image from 2026-12-14 (the user: "Ship bko-rescue from now on"; see "Required on every image"), still a tool, not the console until RT13; RT13 built 2026-12-19 on the branch `bko-rescue` (see "What RT13 built": the launchers, the test hooks, fonts, the dry run's GRUB entry; no image built with it yet); RT14 not.  RT10's own spec (D12), `holt-json.md`, approved 2026-11-24 with every recommendation (J1-J21); D14's first lock amended by J6.
 
 An implementation plan for the stick's terminal UI that `ui.md` describes and
 the user decided on 2026-11-19: one Whiptail-style 80x24 program,
@@ -143,6 +143,9 @@ console, that start stays first, before the TUI.  Item 6 and `bko.stick-restore`
 when the stick holds a finished backup, and the TUI's own restore screen,
 when it has one, follows the same rule: no restore is offered from a stick
 that holds no backup.
+
+Since RT13 (see "What RT13 built") each of the three runs bko-rescue
+first and keeps that menu behind it.
 
 Three findings that shape the plan:
 
@@ -929,6 +932,7 @@ filled and no image round):
 The user, 2026-12-14: "Ship bko-rescue from now on."  bko-rescue goes on
 every rescue image, as bko-holt does, ahead of RT13.  It is still a tool:
 the console is still the old menu, and RT13's launchers stay unbuilt.
+(RT13 built them 2026-12-19: see "What RT13 built".)
 
 - **Builders.** `build-backotter-layer.sh` (amd64 and arm64 alike) and
   `make-img-bsd.sh` refuse a build, before anything is made, when the
@@ -2786,6 +2790,149 @@ built"):
   (make-disk-fixtures.py's `closed()`).  Practice mode can't go on after
   a reboot: `--only open` adopts nothing there, so mount's dry run
   refuses (`erase_required`); it fails closed.
+
+## What RT13 built
+
+Built 2026-12-19 on the branch `bko-rescue` (the user's Mac), from
+`origin/main` at 1313847f.  No image has been built with it: the next image
+round's (Bigfoot's) are the first.
+
+**The launchers.**  The three consoles (`stick/layer/usr/lib/backotter/console`
+for Linux, `stick/bsd/console` for FreeBSD, NetBSD, OpenBSD, DragonFly and
+illumos, `stick/haiku/console`) are bko-rescue's launchers.  The gettys,
+SMF and Haiku's boot job don't change: they still start `console`, which
+runs bko-rescue as a child (never `exec`, so OpenBSD's `console-screen`
+and `console-serial` checks and illumos' find the script on the console),
+then `stty sane` (nothing else can after a SIGKILL), in a loop.  Ctrl-C
+while it runs is bko-rescue's: the launcher traps SIGINT with a handler,
+which a child doesn't inherit as ignored.  Each console first:
+
+- **Size.**  A line that says 0x0 gets `stty rows 24 columns 80`.  illumos'
+  stty has no `size`: the figures come from `stty -a` there.  Haiku's serial
+  pty starts at 80x25: `on-serial.py` sets 80x24 on it (`TIOCSWINSZ`), and
+  the console sets 80x24 again on any vt100 line that isn't.
+  `illumos/on-tty` leaves the size to the console.
+- **TERM** where getty gave none (NetBSD's getty with `lo=` passes an empty
+  environment, "What RT3 found"): `wsvt25` on `ttyE*`, else `vt100`.
+- **Fonts** where a tool exists.  Linux: on a framebuffer VT, the tallest
+  `Uni2-Terminus` font (console-setup's, with kbd's `setfont` and
+  `showconsolefont`, both on the image) taller than the one in use that
+  still leaves 80x24 (`pick_font`; nothing on VGA text or a serial line).
+  FreeBSD: on vt(4) on a framebuffer, `terminus-b32` or `spleen-12x24` by
+  `vidcontrol -f`, unless the loader picked a font already (`kenv
+  screen.font`: loader.efi picks one for the screen itself, and a pick from
+  cells alone could make it smaller).  None elsewhere: NetBSD's and
+  OpenBSD's rasops pick their own, DragonFly's syscons has none wider than
+  8 pixels, illumos' tem picks its own, Haiku's Terminal is a window.
+- **Kernel messages** (Linux): `dmesg -n 1` (Risks), so a USB disk going
+  away doesn't write over the screen; a panic still shows.  The BSDs are
+  left as they were.
+- **The shell's `$ENV`**: a file in RAM (`/run/backotter/shell-env`, on
+  the BSDs and illumos `/var/run/backotter/shell-env`, on Haiku
+  `/boot/system/var/run/backotter/shell-env`) that bko-rescue's shell
+  (`/bin/sh -i`) reads: the alias `menu` (the console's menu) and a line
+  saying so, in an interactive shell only.  NetBSD's sh reads `$ENV` when
+  it runs a script too, and the console run as `menu` then took its own
+  `menu() {` for the alias (found on the image, below); the BSD console
+  also unaliases `menu` first.  `$BKO_MENU` (`console --menu`) is the same
+  command, for scripts: the tests run `exec $BKO_MENU`.
+
+**The menu stays.**  bko-rescue restores from a repository; the old menu's
+other items are the stick's.  What the menu offers that bko-rescue doesn't:
+
+| The menu's | bko-rescue | Kept reachable by |
+|---|---|---|
+| The status screen: network addresses, the disks, the RAM line (run from RAM, low-RAM mode), the remote-access note, a run on another console | none of it | the menu, as before |
+| 1) Shell (a login shell) | `s`: `/bin/sh -i` | both |
+| 2) Allow remote access (SSH) | none | the menu |
+| 3) Reboot, 4) Power off | only on Done (`restart_argv`, `power_off_argv`) | the menu |
+| Linux 5) Back up this PC to this stick (`bko-stick-backup`) | none | the menu, and the GRUB entries as before |
+| Linux 6) Restore this PC (`bko-stick-restore --any-disk`: a stick backup, on the stick or another disk) | none (its restore is bko-holt's, from a repository) | the menu, and the GRUB entries as before |
+| The boot's own run (`bko.stick-backup`, `bko.restore`, `bko.stick-restore`) on the primary console, once per boot, and its result screen | none | the launcher runs it first, before bko-rescue, as the menu did; its result screen's "menu" is the menu, then Enter starts bko-rescue |
+
+The menu comes up, its last line saying where Enter alone goes:
+
+- from bko-rescue's shell, as `menu` (or `$BKO_MENU`): Enter goes back
+  there, and `exit` in the shell back to bko-rescue's screen;
+- when bko-rescue ends with 0 (Leave bko-rescue, or the terminal hung up):
+  Enter starts it again;
+- after three quick failures in a row (bko-rescue ending non-zero within
+  10 s of its start), with the last status: Enter starts it again, and one
+  more quick failure brings the menu back.  A slower failure resets the
+  count.  So a shell stays reachable whatever bko-rescue does;
+- once, first, on a Linux console other than the primary one while the
+  boot's run goes on there, or a stick tool holds the stick lock, so the
+  warning not to reboot is seen;
+- after the boot's own run (Linux), as its result screen's "menu" says;
+- for good, as before RT13, on an image without bko-rescue.
+
+**The dry run's entry (D14).**  `make-img.sh` writes "BackOtter rescue (dry
+run)" (`other>bko-rescue-dry-run`, `bko.dry-run` on its line) under Other
+Options..., after the serial and RAM entries; the Linux console runs
+`bko-rescue --dry-run` on every console of a boot whose command line has
+`bko.dry-run`.  It isn't one of `boot.env`'s harmless defaults (that list
+is `holt/src/stick/boot.rs`'s; adding it is a holt change, left out).
+boot-test.py's new `menu-dry-run` check (and `test_arm64_image.py`'s menu
+specs) want it there, titled so, and `bko.dry-run` on no other entry.
+Elsewhere `bko-rescue --dry-run` is typed in its shell.
+
+**The test hooks (D7).**  boot-test.py's `MENU` matches the old prompt
+(`OLD_MENU`), bko-rescue's first screen (`RESCUE_FIRST`: its key line, the
+only one that ends `s: shell | ... | L: lines | C: colour | P: plain`,
+written as one run in one attribute) and plain mode's first question
+(`PLAIN_FIRST`).  `Console.expect` takes a first screen on to the old menu
+itself (`Console.to_menu`: `s`, after a Tab when no list has the focus, so
+a text field doesn't take the `s`; then `exec $BKO_MENU` at the shell's
+prompt), so every caller sees the old menu as before and types `1`: an
+image from before RT13 works unchanged.  img-boot.py, key-login-test.py
+and ro-boot-zoo.py take `MENU` and the `Console` from boot-test.py;
+spike.py's `SerialLine` and stick-backup-qemu.py's `VM` do the same with
+their own `to_menu`.  The wait after agetty's autologin is 90 s (was 20):
+bko-rescue asks bko-holt about the stick before its first screen.
+
+**Tests.**  `testvm/test2/tests/test_console_launcher.py` (71 cases, no
+host): each console sourced with `BKO_CONSOLE_LIB=1` and driven with
+stubs (the loop and its fallback, the slow failure, the end with 0, no
+bko-rescue, `--menu`, getty's arguments, the dry run, the boot's run first,
+the busy menu, the menu's Enter, the size, `stty -a` for illumos, TERM, the
+fonts, the `$ENV` file in every sh here, interactive and not); then, where a
+bko-rescue is built, the real one with the fake bko-holt on a pty, through
+boot-test.py's `Console`: its first screen (a Machine list, a Type a
+location), the menu, a shell from it and back, Enter back to bko-rescue.
+test_holt_img.py drives img-boot.py through a scripted first screen.
+
+**On the images** (2026-12-19, without a rebuild): the 2026-12-17 `--test`
+images of all seven platforms (2dd7d12, with bko-rescue as a tool) booted
+under BIOS on clementi (and chopin), the old menu's shell given the new
+console in /tmp and `exec`ed: on every platform bko-rescue's first screen
+came up on the serial line, `to_menu` reached the menu, the menu's shell
+and back, Enter back to bko-rescue, `menu` in bko-rescue's shell and back,
+`exit` back to its screen, and the line said 24x80.  Two defects were
+found and fixed there: NetBSD's sh reading `$ENV` for a script (the menu
+failed with a syntax error), and illumos' line staying 0x0 (its xpg4 awk
+took the field "0" for an empty string).  Not tried on the images: the
+screen consoles (fonts), the quick-failure fallback, the dry-run entry and
+the Linux boot runs; a boot-test of a rebuilt image is the next round's.
+
+**Left for the user.**
+
+- **Merge order**, as "Required on every image" says for that change:
+  boot-test.py, the three consoles and make-img.sh are tests-digest and
+  image inputs, so every ImgTest2 cell is due from the merge, and
+  `menu-dry-run` FAILs on every image built before RT13 until the next
+  round.  Merge right before an image round, and tell running loops.
+- **Both consoles run a bko-rescue.**  On Linux tty1 and the serial
+  console each start their own (as they each had a menu), and so does each
+  console on the others: two sessions on one machine, each with its own
+  scan of the disks (read-only, no replay) when it reaches Type a location.
+  Whether the second should wait (a lock, or "bko-rescue runs on tty1")
+  is bko-rescue's to decide; nothing here stops it.
+- **The menu from the first screen.**  It is a word in bko-rescue's shell;
+  a key on the first screen (`m: menu`) would be a bko-rescue change, and
+  its key line is the tests' pattern (`RESCUE_FIRST` allows keys between
+  `s: shell` and `L: lines`).
+- `gate_judge.py` and `bincheck.sh` still say "optional until RT13"; their
+  rewording re-keys every gate layer, so it waits for the user's call.
 
 ## The app on top (later)
 

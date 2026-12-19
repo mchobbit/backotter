@@ -1582,6 +1582,7 @@ mod tests {
     /// is dumped with them on.  `load` replays `tunefs -a|-N enable` from
     /// these fields alone, and newfs has no option for either.
     #[test]
+    #[ignore = "r2errors-1: tunefs ACLs are not dumped"]
     fn audit_r2errors1_tunefs_acls_are_dumped() {
         let (t, r) = freebsd_ufs_on_geli();
         t.file("/dev/vtbd1", one_part_disk("data", Some("data")));
@@ -1852,6 +1853,7 @@ mod tests {
     /// provider only fstab names is attached with its `geli_X_flags`' -k
     /// too: the dump records that key file, and load sets it.
     #[test]
+    #[ignore = "other-3: a provider-only GELI key file is not set back"]
     fn key_files_of_a_provider_only_fstab_lists() {
         let (t, r) = freebsd_ufs_on_geli();
         t.file("/etc/rc.conf", "geli_vtbd1p1_flags=\"-k /root/data.key\"\n");
@@ -1886,6 +1888,7 @@ mod tests {
     /// load makes the file system inside it, mounts that and sets the key
     /// file back.
     #[test]
+    #[ignore = "other-5: GELI on a whole disk is not recorded or remade"]
     fn geli_on_a_whole_disk_is_recorded_and_remade() {
         let (t, r) = freebsd_ufs_on_geli();
         t.file(

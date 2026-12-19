@@ -203,8 +203,16 @@ configuration: `grub-mkconfig`, `bootctl install`, and so on.
 
 **Read-back.** Afterwards, the stage lists each initramfs image
 (`lsinitrd`, `lsinitcpio`, `lsinitramfs`) and requires the new type's kernel
-module in it, unless that kernel has it built in (`modules.builtin`).  It
-also requires every loader entry's `options` to have no `subvol=` left.  A
+module in it, unless that kernel has it built in (`modules.builtin`).  An
+image whose kernel has no modules in the restored tree (no `kernel/` and no
+`modules.builtin` in `/usr/lib/modules/K` or `/lib/modules/K`) is logged as
+not checked: the stage remakes only the images of kernels with modules, so
+this one is as restored, nothing but it boots that kernel, and whether that
+kernel has the type built in can't be read.  Stock Fedora's install-time
+`initramfs-0-rescue-*.img` is one once that kernel is updated away; with it
+an error, `--reformat /=ext4` stopped here though the disks booted (audit
+b6-reformat).  It also
+requires every loader entry's `options` to have no `subvol=` left.  A
 failure stops the stage before `close`, with the system mounted for a look.
 
 The module check is only for a filesystem the initramfs mounts: `/`, `/usr`

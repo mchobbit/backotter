@@ -1561,7 +1561,8 @@ impl Run<'_> {
 
     /// Whether the image INSIDE (its file list, TEXT) has the new type's
     /// module, or its kernel (the first lib/modules/K it lists) has it
-    /// built in; logged, or an error.
+    /// built in; logged, or an error.  An image whose kernel has no modules
+    /// in the restored tree (`kernel_gone`) is logged as not checked.
     fn module_in(&mut self, inside: &str, text: &str, c: &Change) {
         let module = format!("/kernel/fs/{0}/{0}.ko", c.to);
         if text.lines().any(|l| l.contains(&module)) {
@@ -1589,6 +1590,22 @@ impl Run<'_> {
                 c.to,
                 kver.unwrap_or_default()
             );
+        } else if let Some(k) = kver.as_deref().filter(|k| self.kernel_gone(k)) {
+            // Load remade only the images of kernels with modules
+            // (DRACUT_EACH_KERNEL's `[ -d "$k/kernel" ]`), and a kernel
+            // without them boots from nothing but this image: Fedora's
+            // install-time rescue image once that kernel is updated away, a
+            // removed kernel's image left behind.  The default entries'
+            // images are the ones checked (audit b6-reformat side finding).
+            let what = if inside.contains("0-rescue") {
+                "dracut's rescue image, for kernel"
+            } else {
+                "the image of kernel"
+            };
+            self.log += &format!(
+                "bko-holt rewrite: {inside}: {what} {k}, which has no modules in the restored system: load doesn't remake it, and whether it mounts {0} can't be told here (no {0} module in it, no modules.builtin for its kernel); as restored, not checked\n",
+                c.to
+            );
         } else {
             self.errors.push(format!(
                 "{inside} has no {} module, and its kernel{} doesn't have it built in",
@@ -1596,6 +1613,31 @@ impl Run<'_> {
                 kver.map(|k| format!(" ({k})")).unwrap_or_default()
             ));
         }
+    }
+
+    /// Whether kernel K has no modules in the restored tree: neither
+    /// /usr/lib/modules/K nor /lib/modules/K (looked up inside the target)
+    /// is there, or is a directory with no `kernel` and no
+    /// `modules.builtin` entry of any kind (depmod's indexes left behind).
+    /// A K that isn't one plain path component, a K that isn't a
+    /// directory, or a lookup that fails counts as having them.
+    fn kernel_gone(&self, k: &str) -> bool {
+        if k.is_empty() || k == "." || k == ".." || k.contains('/') {
+            return false;
+        }
+        ["/usr/lib/modules", "/lib/modules"].iter().all(|m| {
+            match resolve_in_target(self.t, &self.at(&format!("{m}/{k}"))) {
+                Ok(None) => true,
+                Ok(Some(d)) => {
+                    is_dir(&d)
+                        && ["kernel", "modules.builtin"].iter().all(|f| {
+                            std::fs::symlink_metadata(d.join(f))
+                                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                        })
+                }
+                Err(_) => false,
+            }
+        })
     }
 
     /// Red Hat's mkinitrd's images (`PCLinuxOS`, docs/design/pclinuxos.md),
@@ -3070,7 +3112,8 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
     /// An image's file list has the new type's module, or names a kernel
     /// (its first lib/modules/K) whose modules.builtin in the target has it
     /// (/usr/lib/modules or /lib/modules); else it's an error naming the
-    /// kernel when the list gave one.
+    /// kernel when the list gave one, unless that kernel has no modules in
+    /// the target at all (a note).
     #[test]
     fn module_in_the_image_or_built_into_its_kernel() {
         let t = crate::testutil::TempDir::new("rewrite-module-in");
@@ -3131,7 +3174,6 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
                 " (6.12.9-arch1)",
             ),
             ("lib/modules/6.6.6/kernel/fs/xfs/xfs.ko\n", " (6.6.6)"),
-            ("lib/modules/9.9.9/kernel/fs/xfs/xfs.ko\n", " (9.9.9)"),
             ("etc/fstab\nlib/modules//x\n", ""),
         ] {
             let mut run = run_at(&root);
@@ -3141,6 +3183,118 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
                 run.errors,
                 [format!(
                     "/boot/initrd.img has no f2fs module, and its kernel{kernel} doesn't have it built in"
+                )]
+            );
+        }
+        // A kernel with no modules in the target at all is a note
+        // (`an_image_whose_kernel_has_no_modules_is_noted`).
+        let mut run = run_at(&root);
+        run.module_in(
+            "/boot/initrd.img",
+            "lib/modules/9.9.9/kernel/fs/xfs/xfs.ko\n",
+            &to_f2fs,
+        );
+        assert!(run.errors.is_empty(), "{:?}", run.errors);
+        assert!(
+            run.log
+                .contains("the image of kernel 9.9.9, which has no modules in the restored system"),
+            "{}",
+            run.log
+        );
+    }
+
+    /// An image whose kernel has no modules in the restored tree (neither a
+    /// kernel/ tree nor a modules.builtin in /usr/lib/modules/K or
+    /// /lib/modules/K: gone, or depmod's indexes left behind) is noted, not
+    /// an error: load doesn't remake it, nothing but it boots that kernel,
+    /// and whether that kernel has the type built in can't be read.  Stock
+    /// Fedora's install-time rescue image is one once that kernel is updated
+    /// away (audit b6-reformat side finding, open-findings-A entry 3:
+    /// `--reformat /=ext4` stopped at the boot stage, the disks booting).
+    /// A kernel with modules or a modules.builtin keeps the error.
+    #[test]
+    fn an_image_whose_kernel_has_no_modules_is_noted() {
+        let t = crate::testutil::TempDir::new("rewrite-module-gone");
+        let root = t.path().to_string_lossy().into_owned();
+        // Fedora: /lib -> usr/lib; 7.3.8 installed, ext4 built in; 7.2.0's
+        // directory left with depmod's indexes only.
+        std::fs::create_dir_all(format!("{root}/usr/lib/modules/7.3.8-200.fc44.x86_64")).unwrap();
+        std::fs::write(
+            format!("{root}/usr/lib/modules/7.3.8-200.fc44.x86_64/modules.builtin"),
+            "kernel/fs/ext4/ext4.ko\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(format!("{root}/usr/lib/modules/7.2.0-100.fc44.x86_64")).unwrap();
+        std::fs::write(
+            format!("{root}/usr/lib/modules/7.2.0-100.fc44.x86_64/modules.dep"),
+            "",
+        )
+        .unwrap();
+        // 7.1.0: modules, but no modules.builtin.
+        std::fs::create_dir_all(format!(
+            "{root}/usr/lib/modules/7.1.0-100.fc44.x86_64/kernel/fs"
+        ))
+        .unwrap();
+        std::os::unix::fs::symlink("usr/lib", format!("{root}/lib")).unwrap();
+        let to_ext4 = Change {
+            to: "ext4".into(),
+            ..change()
+        };
+        let rescue = "/boot/initramfs-0-rescue-6b6e557af0ae43d5b802b3440e5510d1.img";
+        let list = "-rw-r--r--   1 root     root        12 Jan  1  2026 usr/lib/modules/6.19.10-300.fc44.x86_64/kernel/fs/xfs/xfs.ko.xz\n";
+        let mut run = run_at(&root);
+        run.module_in(rescue, list, &to_ext4);
+        assert!(run.errors.is_empty(), "{:?}", run.errors);
+        assert_eq!(
+            run.log,
+            format!(
+                "bko-holt rewrite: {rescue}: dracut's rescue image, for kernel 6.19.10-300.fc44.x86_64, which has no modules in the restored system: load doesn't remake it, and whether it mounts ext4 can't be told here (no ext4 module in it, no modules.builtin for its kernel); as restored, not checked\n"
+            )
+        );
+        // A removed kernel's image left behind, its directory gone or with
+        // depmod's indexes only: the same, in other words.
+        for k in ["6.17.1-300.fc44.x86_64", "7.2.0-100.fc44.x86_64"] {
+            let mut run = run_at(&root);
+            run.module_in(
+                &format!("/boot/initramfs-{k}.img"),
+                &format!("usr/lib/modules/{k}/modules.dep\n"),
+                &to_ext4,
+            );
+            assert!(run.errors.is_empty(), "{k}: {:?}", run.errors);
+            assert_eq!(
+                run.log,
+                format!(
+                    "bko-holt rewrite: /boot/initramfs-{k}.img: the image of kernel {k}, which has no modules in the restored system: load doesn't remake it, and whether it mounts ext4 can't be told here (no ext4 module in it, no modules.builtin for its kernel); as restored, not checked\n"
+                )
+            );
+        }
+        // The check's own case stays an error: the kernel has modules (load
+        // remade its image) or a modules.builtin, and neither the image nor
+        // that list has the type; or the list names no kernel.
+        for (list, kernel) in [
+            (
+                "usr/lib/modules/7.3.8-200.fc44.x86_64/kernel/fs/ext4/ext4.ko.xz\n",
+                " (7.3.8-200.fc44.x86_64)",
+            ),
+            (
+                "usr/lib/modules/7.1.0-100.fc44.x86_64/kernel/fs/xfs/xfs.ko.xz\n",
+                " (7.1.0-100.fc44.x86_64)",
+            ),
+            ("etc/fstab\n", ""),
+            // A version that isn't one path component isn't looked up.
+            ("usr/lib/modules/../x\n", " (..)"),
+        ] {
+            let to_f2fs = Change {
+                to: "f2fs".into(),
+                ..change()
+            };
+            let mut run = run_at(&root);
+            run.module_in(rescue, list, &to_f2fs);
+            assert!(run.log.is_empty(), "{}", run.log);
+            assert_eq!(
+                run.errors,
+                [format!(
+                    "{rescue} has no f2fs module, and its kernel{kernel} doesn't have it built in"
                 )]
             );
         }

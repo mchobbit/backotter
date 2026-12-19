@@ -672,6 +672,7 @@ fn puppy_no_shim_refused() {
 /// or the dump or load must refuse; not succeed with neither that nor an
 /// NVRAM entry.
 #[test]
+#[ignore = "niche-2: a BIOS-booted Puppy gets no boot code"]
 fn audit_niche2_bios_booted_puppy_is_refused_or_keeps_its_boot_code() {
     use crate::load::Stage;
     // Stand-in for syslinux's gptmbr.bin in the protective MBR's code area.

@@ -2742,6 +2742,29 @@ pub(crate) fn restore_seqno(source: Option<u64>, writes: u64) -> u64 {
     source.unwrap_or(1).saturating_sub(1 + writes)
 }
 
+/// Close's check that volume group NAME (its PVs DEVICES) ends at the
+/// source's seqno WANT, the last of its metadata commits done: a note in
+/// the log where it doesn't, never a failure.  The commits `restore_seqno`
+/// counts are lvm2 2.03.31's; the rescue system's LVM may commit otherwise.
+pub(crate) fn seqno_check(name: &str, devices: &str, want: u64) -> Cmd {
+    let vgs = lvm_argv("vgs", devices, &["--noheadings", "-o", "vg_seqno", name])
+        .iter()
+        .map(|w| shell_quote(w))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let note = shell_quote(&format!(
+        "note: volume group {name} is at seqno %s, not the source's {want}: the restored /etc/lvm/backup/{name} is at {want}, so the restored system's first LVM command writes that file anew and archives it in /etc/lvm/archive\\n"
+    ));
+    Cmd::new(&[
+        "sh",
+        "-c",
+        &format!("n=$({vgs} | tr -d ' '); [ \"$n\" = {want} ] || printf {note} \"$n\" >&2; true"),
+    ])
+    .why(format!(
+        "volume group {name}: at the source's seqno {want}, as its restored /etc/lvm/backup has it"
+    ))
+}
+
 /// `vg_metadata` with SEQNO for the group's seqno.
 pub(crate) fn vg_metadata_at(vg: &Value, seqno: u64) -> Result<String, String> {
     use crate::json::Obj;
@@ -4407,11 +4430,42 @@ impl Builder<'_> {
                 out.extend(auto_off(&l.name));
             }
         }
+        // The group's seqno after this plan, the source's (`restore_seqno`):
+        // the file's is one short of it for vgcfgrestore's commit and one
+        // more for each of close's lvchanges (a read-only LV's, an
+        // ACTIVATION_SKIP LV's), at least 0, so a source seqno too small
+        // for them leaves the group above it.  Not with thin pools: lvcreate
+        // commits a pool or a thin LV two or three times (a new spare), as
+        // the LVM version has it.  Nor where the fit changed the group
+        // (`Mapping::fitted_vgs`): there the restored /etc/lvm/backup
+        // describes the group before the fit, and a seqno other than its
+        // own is what makes LVM write it anew.  Both keep the dump's seqno
+        // in the file and come out above the source's.  Not counted: the
+        // restore stage's thin snapshots (rawvol.rs), and a resumed load's
+        // open and close, which run a read-only LV's and an ACTIVATION_SKIP
+        // LV's lvchanges again.
+        let source = num(vg, "seqno");
+        let exact = thin.pools.is_empty() && !self.names.mapping.fitted_vgs.contains(&name);
+        if exact {
+            let writes = later
+                .iter()
+                .filter(|c| c.argv.first().is_some_and(|a| a == "lvchange"))
+                .count() as u64;
+            match vg_metadata_at(vg, restore_seqno(source, writes)) {
+                Ok(t) => out[text_at].stdin = Some(t),
+                Err(e) => self.problems.push(format!("volume group {name:?}: {e}")),
+            }
+        }
         self.closers.push(settled(&lvm_argv(
             "vgchange",
             &devices,
             &["--activate", "n", &name],
         )));
+        // (Closers run last first: this after close's lvchanges, before the
+        // group's vgchange -an.)
+        if let Some(want) = source.filter(|_| exact) {
+            self.closers.push(seqno_check(&name, &devices, want));
+        }
         // open: the PVs read back, close's read-only LVs writable again,
         // the group active (load/open.rs).
         let read_only: Vec<String> = later
@@ -4428,23 +4482,6 @@ impl Builder<'_> {
             .zip(pvs.iter().map(|(d, _)| d.clone()))
             .collect();
         self.open_vg(&name, &devices, &pv_srcs, &read_only);
-        // The group's seqno after this plan, the source's (`restore_seqno`):
-        // vgcfgrestore's commit and close's lvchanges, one each.  Not with
-        // thin pools: lvcreate commits a pool or thin LV two or three times
-        // (a new spare), as the LVM version has it, so such a group keeps
-        // the dump's seqno in the file and comes out above the source's.
-        // Nor counted: the restore stage's thin snapshots (rawvol.rs), and
-        // a later load's open and close of a read-only LV, two each.
-        if thin.pools.is_empty() {
-            let writes = later
-                .iter()
-                .filter(|c| c.argv.first().is_some_and(|a| a == "lvchange"))
-                .count() as u64;
-            match vg_metadata_at(vg, restore_seqno(num(vg, "seqno"), writes)) {
-                Ok(t) => out[text_at].stdin = Some(t),
-                Err(e) => self.problems.push(format!("volume group {name:?}: {e}")),
-            }
-        }
         self.closers.extend(later);
     }
 

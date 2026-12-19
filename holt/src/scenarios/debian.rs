@@ -374,7 +374,9 @@ fn luks_lvm_tags() {
         "{}",
         dms[2].compact()
     );
-    // What vgcfgrestore reads, read back as dump reads it.
+    // The group's metadata text at the dump's seqno (load writes the file
+    // vgcfgrestore reads at a lower one, `restore_seqno`), read back as
+    // dump reads it.
     let text = crate::load::commands::vg_metadata(vg).unwrap();
     let back = lvm::vg_summary(&lvm::parse_config(&text).unwrap()).unwrap();
     let mut want = vg.clone();

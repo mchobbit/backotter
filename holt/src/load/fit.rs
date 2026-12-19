@@ -515,6 +515,36 @@ pub fn fit(v: &Value, targets: &[Target], pct: u64) -> Fit {
     fit_each(v, &each)
 }
 
+impl Fit {
+    /// The names, in dump V, of the volume groups an edit of this fit
+    /// changes: a PV's size or extent count, an LV's segments (fill-lv), a
+    /// thin pool's.
+    pub fn vgs(&self, v: &Value) -> Vec<String> {
+        let groups = v
+            .at(&["storage", "lvm", "volume_groups"])
+            .and_then(Value::as_array);
+        let mut out: Vec<String> = Vec::new();
+        for (p, _) in self.disks.iter().flat_map(|d| d.edits.iter()) {
+            let [a, b, c, i, ..] = p.as_slice() else {
+                continue;
+            };
+            if (a.as_str(), b.as_str(), c.as_str()) != ("storage", "lvm", "volume_groups") {
+                continue;
+            }
+            let name = i
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| groups?.get(i))
+                .and_then(|g| g.get("name"))
+                .and_then(Value::as_str);
+            if let Some(n) = name.filter(|n| !out.iter().any(|o| o == n)) {
+                out.push(n.to_string());
+            }
+        }
+        out
+    }
+}
+
 /// The dump rewritten for TARGETS, each disk's largest partition fitted as
 /// its own flag asks.
 pub fn fit_each(v: &Value, targets: &[(Target, By)]) -> Fit {
@@ -5402,6 +5432,15 @@ mod tests {
         assert!(g.mount_stays.as_deref().is_some_and(|x| x.contains("no logical volume changes")), "{g:?}");
         assert!(z.mount.is_some(), "the root LV's mount names it: {z:?}");
         assert!(z.to_json().at(&["grow", "mount_stays"]).and_then(Value::as_str).is_some());
+        // The group the fit changed, by name, for load's seqno
+        // (`Mapping::fitted_vgs`); a fit that leaves it alone names none.
+        let name = v
+            .at(&["storage", "lvm", "volume_groups", "0", "name"])
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_string();
+        assert_eq!(f.vgs(&v), vec![name]);
+        assert!(Fit::default().vgs(&v).is_empty());
     }
 
     // ---- --fit SRC=fill-lv (holt-json.md's open question 37) ------------

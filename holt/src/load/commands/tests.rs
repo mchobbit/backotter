@@ -9088,13 +9088,21 @@ fn helpers() {
 /// Assemble's steps for volume group VG on a BIOS sample's plan: close's
 /// steps (argv joined) and assemble's own.
 fn vg_plan(vg: &Value) -> (Vec<String>, Vec<Cmd>) {
+    vg_plan_fitted(vg, &[])
+}
+
+/// `vg_plan` where the fit changed the groups FITTED.
+fn vg_plan_fitted(vg: &Value, fitted: &[&str]) -> (Vec<String>, Vec<Cmd>) {
     let j = sample::bios_mbr();
     let l = Layout::from_json(crate::json::parse(&j).unwrap()).unwrap();
     let o = match crate::load::parse_args(&["l.json".to_string()]).unwrap() {
         crate::load::Parsed::Run(o) => o,
         _ => unreachable!(),
     };
-    let m = Mapping::default();
+    let m = Mapping {
+        fitted_vgs: fitted.iter().map(ToString::to_string).collect(),
+        ..Mapping::default()
+    };
     let mut b = Builder {
         layout: &l,
         opts: &o,
@@ -9219,7 +9227,10 @@ fn vg_text() {
     );
     assert!(cl[an].contains(" --activate n vg0"), "{cl:?}");
     assert!(an < skip && an < ro, "{cl:?}");
-    assert_eq!(cl.len(), 3, "{cl:?}");
+    // The seqno's check, between them (`vg_restored_at_the_source_seqno`).
+    let check = at("vg_seqno");
+    assert!(an < check && check < skip && check < ro, "{cl:?}");
+    assert_eq!(cl.len(), 4, "{cl:?}");
     // A writable LV without the flag: no lvchange.
     let cl = closers(&vg);
     assert!(!cl.iter().any(|c| c.contains("lvchange")), "{cl:?}");
@@ -9265,8 +9276,8 @@ fn vg_restored_at_the_source_seqno() {
     assert_eq!(restore_seqno(Some(1), 0), 0);
     assert_eq!(restore_seqno(Some(1), 3), 0);
     assert_eq!(restore_seqno(None, 0), 0);
-    let written = |vg: &Value| {
-        let (_, out) = vg_plan(vg);
+    let written_fitted = |vg: &Value, fitted: &[&str]| {
+        let (_, out) = vg_plan_fitted(vg, fitted);
         let w: Vec<&Cmd> = out
             .iter()
             .filter(|c| c.write.as_deref().is_some_and(|f| f.ends_with(".vg")))
@@ -9274,6 +9285,7 @@ fn vg_restored_at_the_source_seqno() {
         assert_eq!(w.len(), 1, "{out:?}");
         w[0].stdin.clone().unwrap()
     };
+    let written = |vg: &Value| written_fitted(vg, &[]);
     let vg = crate::json::parse(
         r#"{"name": "vg0", "id": "AAAA", "seqno": 3, "format": "lvm2", "status": ["READ", "WRITE"], "flags": [], "extent_size_bytes": 4194304,
                 "max_lv": 0, "max_pv": 0, "metadata_copies": 0,
@@ -9309,12 +9321,44 @@ fn vg_restored_at_the_source_seqno() {
     );
     let t = written(&ro_skip);
     assert!(t.contains("\tseqno = 0\n"), "{t}");
-    // Thin pools: the dump's seqno, as before.
+    // Close checks the seqno, after the lvchanges (closers run last
+    // first), before vgchange -an; a note, never a failure.
+    let (cl, _) = vg_plan(&ro_skip);
+    let check = cl.iter().position(|c| c.contains("vg_seqno")).unwrap();
+    assert!(cl[check].contains("[ \"$n\" = 3 ] || printf "), "{cl:?}");
+    assert!(cl[check].ends_with("; true"), "{cl:?}");
+    assert!(
+        cl[check].contains("$(vgs --devicesfile '' --devices "),
+        "{cl:?}"
+    );
+    assert!(
+        cl[..check].iter().all(|c| !c.starts_with("lvchange")),
+        "{cl:?}"
+    );
+    assert!(
+        cl[check + 1..].iter().all(|c| c.starts_with("lvchange")),
+        "{cl:?}"
+    );
+    let sh = &vg_plan(&vg).0;
+    assert!(sh.iter().any(|c| c.contains("[ \"$n\" = 3 ]")), "{sh:?}");
+    // A group the fit changed: the dump's seqno, so LVM writes the
+    // restored backup (the source's, before the fit) anew; no check.
+    let (cl, out) = vg_plan_fitted(&ro_skip, &["vg0"]);
+    let w = out.iter().find(|c| c.write.is_some()).unwrap();
+    assert_eq!(
+        w.stdin.as_deref(),
+        Some(vg_metadata(&ro_skip).unwrap().as_str())
+    );
+    assert!(!cl.iter().any(|c| c.contains("vg_seqno")), "{cl:?}");
+    // Another group's fit changes nothing here.
+    assert!(written_fitted(&vg, &["vg1"]).contains("\tseqno = 2\n"));
+    // Thin pools: the dump's seqno, as before, and no check.
     let thin = crate::probe::lvm::sample::thin_vg();
     let want = num(&thin, "seqno").unwrap();
     let t = written(&thin);
     assert!(t.contains(&format!("\tseqno = {want}\n")), "{t}");
     assert_eq!(t, vg_metadata(&thin).unwrap());
+    assert!(!vg_plan(&thin).0.iter().any(|c| c.contains("vg_seqno")));
 }
 
 /// A volume group name LVM wouldn't make (a `..` in it would put its

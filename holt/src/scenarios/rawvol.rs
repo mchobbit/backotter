@@ -1790,6 +1790,109 @@ fn a_thin_pools_own_devices_are_no_btrfs_devices() {
     );
 }
 
+/// audit b1 rerun, --reformat: the btrfs on the thin origin, mounted at
+/// /srv, taken to ext4.  `load` works the change out on the dump as read,
+/// the --json plan's trials on the layout as load takes it (its raw
+/// snapshot's entry and the thin pool's own devices out); both give one
+/// change and no problem, for the dump, a btrfs-first pool's dump and an
+/// older dump with the pool's devices in storage.btrfs.  Two filesystems
+/// load makes with one fsid are still refused.
+#[test]
+fn reformat_takes_a_thin_origins_btrfs_as_load_makes_it() {
+    use crate::load::reformat;
+    let to_ext4 = [("/srv".to_string(), "ext4".to_string())];
+    let with_srv = |v: &Value, o: &str| {
+        let mut v = loadable(v);
+        let mut fstab = arr(&v, &["storage", "fstab"]).to_vec();
+        fstab.push(
+            crate::json::Obj::new()
+                .set("spec", format!("UUID={BTRFS_FSID}"))
+                .set("file", "/srv")
+                .set("type", "btrfs")
+                .set("options", "defaults")
+                .set("passno", Value::Int(0))
+                .set("resolves_to", o)
+                .build(),
+        );
+        set_in(&mut v, &["storage", "fstab"], Value::Arr(fstab));
+        v
+    };
+    let agree = |v: &Value, what: &str| {
+        let read = reformat::work_out(v, &to_ext4);
+        let taken = reformat::work_out(&Layout::from_json(v.clone()).unwrap().v, &to_ext4);
+        for (r, how) in [(&read, "as read"), (&taken, "as taken")] {
+            assert!(r.problems.is_empty(), "{what} {how}: {:#?}", r.problems);
+            assert_eq!(r.changes.len(), 1, "{what} {how}");
+        }
+        let edited = Layout::from_json(reformat::apply(v.clone(), &read)).unwrap();
+        assert!(
+            btrfs_entries(&edited.v).is_empty(),
+            "{what}: {:?}",
+            edited.v
+        );
+    };
+
+    let (v, o, sn, _) = btrfs_on_thin_origin(false);
+    let v = with_srv(&v, &o);
+    agree(&v, "dump");
+
+    let (p, po, _, pool) = btrfs_on_thin_origin(true);
+    let p = with_srv(&p, &po);
+    agree(&p, "pool-first dump");
+    // The older dump: -tpool and _tdata with the origin, the pool LV an
+    // entry of its own.
+    let fss: Vec<Value> = arr(&p, &["storage", "btrfs"]).to_vec();
+    let at = fss
+        .iter()
+        .position(|f| s(f, &["uuid"]) == BTRFS_FSID)
+        .unwrap();
+    let mut list = fss.clone();
+    set_in(
+        &mut list[at],
+        &["devices"],
+        Value::Arr(
+            [pool[0].as_str(), pool[1].as_str(), po.as_str()]
+                .into_iter()
+                .map(Value::from)
+                .collect(),
+        ),
+    );
+    let mut alone = list[at].clone();
+    set_in(
+        &mut alone,
+        &["devices"],
+        Value::Arr(vec![Value::from(pool[2].as_str())]),
+    );
+    list.insert(at + 1, alone);
+    let mut old = p.clone();
+    set_in(&mut old, &["storage", "btrfs"], Value::Arr(list));
+    agree(&old, "older pool-first dump");
+
+    // The snapshot no raw volume: twins load would make, refused either way.
+    let i = arr(&v, &["storage", "dm_devices"])
+        .iter()
+        .position(|d| s(d, &["name"]) == sn)
+        .unwrap()
+        .to_string();
+    let mut made = v.clone();
+    set_in(
+        &mut made,
+        &["storage", "dm_devices", &i, "raw_volume"],
+        Value::Null,
+    );
+    let twins = format!(
+        "two separate btrfs filesystems have the fsid {BTRFS_FSID}; --reformat takes a btrfs whose fsid is its own"
+    );
+    for w in [made.clone(), Layout::from_json(made).unwrap().v] {
+        let r = reformat::work_out(&w, &to_ext4);
+        assert!(
+            r.problems.iter().any(|p| p.text.contains(&twins)),
+            "{:#?}",
+            r.problems
+        );
+    }
+}
+
 /// immutable-1, load: a dump from before took the origin under the open
 /// LUKS as a raw volume.  The plan refuses it, and a run with --commit
 /// stops with exit 4 before any step.  So does a raw volume an md array

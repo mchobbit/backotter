@@ -1403,12 +1403,18 @@ fn change_notes(v: &Value, c: &Change, notes: &mut Notes) {
     notes.extend(n);
 }
 
-/// What --reformat changes, worked out from the source's layout.
+/// What --reformat changes, worked out from the source's layout, with its
+/// storage.btrfs as load makes it (`layout::btrfs_load_makes`: a raw
+/// snapshot's entry, a thin pool's own devices out), whether V is the dump
+/// as read (load, rewrite) or a `Layout`'s (the --json plan's trials).
 pub fn work_out(v: &Value, reformats: &[(String, String)]) -> Reformat {
     let mut r = Reformat::default();
     if reformats.is_empty() {
         return r;
     }
+    let mut taken = v.clone();
+    super::layout::btrfs_load_makes(&mut taken);
+    let v = &taken;
     r.mount_points = shared::backup_mount_points(v);
     if let Some(p) = layout_refusal(v) {
         r.problems.push(p);
@@ -1474,8 +1480,10 @@ fn content(c: &Change) -> Value {
 /// The layout every stage works from: each change's device holds its new
 /// filesystem, its btrfs entry is gone, its fstab entry is rewritten and its
 /// folded mounts are out.  R's problems and notes go in as
-/// `load_reformat.{problems,notes`}, for the plan.
+/// `load_reformat.{problems,notes`}, for the plan.  Its storage.btrfs is
+/// as load makes it (`work_out`'s).
 pub fn apply(mut v: Value, r: &Reformat) -> Value {
+    super::layout::btrfs_load_makes(&mut v);
     for c in &r.changes {
         for_each_device_mut(&mut v, |d| {
             if d.get("name").and_then(Value::as_str) == Some(c.src.as_str()) {

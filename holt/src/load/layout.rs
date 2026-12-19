@@ -380,7 +380,12 @@ pub(crate) fn btrfs_all_raw(fs: &Value, raw: &[String]) -> bool {
 ///   back after, and it would stand for the made one wherever load looks a
 ///   btrfs up by its fsid (its plan of shared snapshots, its mkfs), so it
 ///   goes.
-fn btrfs_load_makes(v: &mut Value) {
+///
+/// `Layout::from_json` runs it, and so do `reformat::work_out` and
+/// `reformat::apply`, which load runs on the dump as read: --reformat
+/// takes a btrfs as load makes it, as the --json plan's trials on the
+/// layout do.  Running it twice changes nothing.
+pub(crate) fn btrfs_load_makes(v: &mut Value) {
     let pool: Vec<String> = v
         .at(&["storage", "dm_devices"])
         .and_then(Value::as_array)

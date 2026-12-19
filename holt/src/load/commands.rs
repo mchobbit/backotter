@@ -69,6 +69,42 @@ fn settled_unless_gone(check: &[&str], gone: &str, argv: &[&str]) -> Cmd {
     ])
 }
 
+/// A step of close's after its closers that asks first whether what it
+/// sets is there: CHECK fails when it isn't (never made, assemble or the
+/// restore stopped or failed first; or its group closed by an earlier
+/// close), and then it says GONE and ends 0.  Else ARGV runs once, and its
+/// failure is close's, as before (audit review I-1, I-2: LA2's guard for
+/// md-lbs and for the LVs' flags).
+pub(crate) fn unless_gone(check: &[&str], gone: &str, argv: &[&str]) -> Cmd {
+    let q = |v: &[&str]| v.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
+    Cmd::new(&[
+        "sh",
+        "-c",
+        &format!(
+            "{} >/dev/null 2>&1 || {{ echo {}; exit 0; }}; {}",
+            q(check),
+            shell_quote(gone),
+            q(argv)
+        ),
+    ])
+}
+
+/// Close's `lvchange --devices DEVICES ... VG/LV` (C: an LV's
+/// ACTIVATION_SKIP or read-only flag, set back at close), run only when
+/// `lvs` finds VG/LV (`unless_gone`): close run again after its group was
+/// closed, or after a stop or failure before the LV was made, ends 0.
+pub(crate) fn lv_flag_closer(c: Cmd, devices: &str) -> Cmd {
+    let full = c.argv.last().cloned().unwrap_or_default();
+    let argv: Vec<&str> = c.argv.iter().map(String::as_str).collect();
+    let mut g = unless_gone(
+        &lvm_argv("lvs", devices, &[&full]),
+        &format!("{full}: not found, no flag to set"),
+        &argv,
+    );
+    g.why = c.why;
+    g
+}
+
 /// A wait for a zvol's /dev/zvol/NAME, which udev's 60-zvol.rules links
 /// after `zfs create -V` returns: what's made on it next (Ubuntu's keystore
 /// LUKS, a swap) fails without it.  Up to 30 s.
@@ -4600,7 +4636,8 @@ impl Builder<'_> {
             .zip(pvs.iter().map(|(d, _)| d.clone()))
             .collect();
         self.open_vg(&name, &devices, &pv_srcs, &read_only);
-        self.closers.extend(later);
+        self.closers
+            .extend(later.into_iter().map(|c| lv_flag_closer(c, &devices)));
     }
 
     /// The `pools_from_labels` record of imported pool P: the one of P's own
@@ -12168,14 +12205,23 @@ impl Builder<'_> {
                     continue;
                 };
                 let lbs = num(&c, "logical_block_size").unwrap_or(0);
+                // A member of an array assemble never made (it stopped or
+                // failed at an earlier `mdadm --create`) holds no
+                // superblock, as the partition stage zeroed it, and md-lbs
+                // refuses it: skipped, said, 0 (audit review I-1).  A
+                // superblock md-lbs can't fix still fails close.
                 out.push(
-                    Cmd::new(&[
-                        exe.as_str(),
-                        "md-lbs",
-                        dev.as_str(),
-                        &off.to_string(),
-                        &lbs.to_string(),
-                    ])
+                    unless_gone(
+                        &["mdadm", "--examine", dev.as_str()],
+                        &format!("{dev}: no md superblock (its array wasn't made), nothing to set"),
+                        &[
+                            exe.as_str(),
+                            "md-lbs",
+                            dev.as_str(),
+                            &off.to_string(),
+                            &lbs.to_string(),
+                        ],
+                    )
                     .why(format!(
                         "{src}: the md superblock as the source's kernel reads it"
                     )),
@@ -14016,4 +14062,4 @@ impl Builder<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

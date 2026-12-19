@@ -246,13 +246,13 @@ sh -c 'cryptsetup status md1_crypt >/dev/null 2>&1 || { echo '\''md1_crypt: not 
 sh -c 'test -e /dev/md/1 >/dev/null 2>&1 || { echo '\''/dev/md/1: not there, nothing to stop'\''; exit 0; }; i=0; until udevadm settle; mdadm --stop /dev/md/1; do i=$((i + 1)); [ $i -lt 5 ] || exit 1; sleep 1; done'
 sh -c 'test -e /dev/md/0 >/dev/null 2>&1 || { echo '\''/dev/md/0: not there, nothing to stop'\''; exit 0; }; i=0; until udevadm settle; mdadm --stop /dev/md/0; do i=$((i + 1)); [ $i -lt 5 ] || exit 1; sleep 1; done'
 # vda2: the md superblock as the source's kernel reads it
-bko-holt md-lbs /dev/sdq2 4096 0
+sh -c 'mdadm --examine /dev/sdq2 >/dev/null 2>&1 || { echo '\''/dev/sdq2: no md superblock (its array wasn'\''\'\'''\''t made), nothing to set'\''; exit 0; }; bko-holt md-lbs /dev/sdq2 4096 0'
 # vdb2: the md superblock as the source's kernel reads it
-bko-holt md-lbs /dev/sdr2 4096 0
+sh -c 'mdadm --examine /dev/sdr2 >/dev/null 2>&1 || { echo '\''/dev/sdr2: no md superblock (its array wasn'\''\'\'''\''t made), nothing to set'\''; exit 0; }; bko-holt md-lbs /dev/sdr2 4096 0'
 # vda3: the md superblock as the source's kernel reads it
-bko-holt md-lbs /dev/sdq3 4096 0
+sh -c 'mdadm --examine /dev/sdq3 >/dev/null 2>&1 || { echo '\''/dev/sdq3: no md superblock (its array wasn'\''\'\'''\''t made), nothing to set'\''; exit 0; }; bko-holt md-lbs /dev/sdq3 4096 0'
 # vdb3: the md superblock as the source's kernel reads it
-bko-holt md-lbs /dev/sdr3 4096 0
+sh -c 'mdadm --examine /dev/sdr3 >/dev/null 2>&1 || { echo '\''/dev/sdr3: no md superblock (its array wasn'\''\'\'''\''t made), nothing to set'\''; exit 0; }; bko-holt md-lbs /dev/sdr3 4096 0'
 
 # Nothing was written.  To run it: bko-holt load layout.json ... --through close --commit
 # golden_plans.rs: status made dm-0 /dev/mapper/md1_crypt

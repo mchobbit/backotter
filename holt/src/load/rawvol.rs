@@ -611,14 +611,15 @@ impl Builder<'_> {
                             if thin.no_autoactivation.contains(&l.name) { ", no autoactivation" } else { "" }
                         )));
                         if l.attrs.read_only {
-                            self.closers.push(
+                            self.closers.push(super::commands::lv_flag_closer(
                                 Cmd::new(&lvm_argv(
                                     "lvchange",
                                     &devices,
                                     &["--permission", "r", &full],
                                 ))
                                 .why(format!("{full}: read-only, as on the source")),
-                            );
+                                &devices,
+                            ));
                         }
                     }
                     if let Some(dm_val) = dm.as_ref().filter(|_| is_raw) {

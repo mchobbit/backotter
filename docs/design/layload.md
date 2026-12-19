@@ -835,7 +835,14 @@ exported it, and a failed assemble's hint says so.  Close's read-back
 wants everything made as well as nothing open; when format's row was not
 done as close began (a stop before format), close that leaves nothing open
 ends 0 with a note naming `--only partition --erase`, while a "not made"
-after a format that read done is still close's failure.
+after a format that read done, or after a copy began (`restore.started`),
+is still close's failure; status then names partition next, not
+assemble.  Close's other steps ask first too: each md member's `bko-holt
+md-lbs` runs only when `mdadm --examine` finds a superblock on it (a member
+of an array assemble never made has none, and is skipped, said, 0), and an
+LV's ACTIVATION_SKIP or read-only flag is set only when `lvs` finds the LV
+(skipped, said, when its group is closed or it was never made); where
+they find it, a failure still fails close.
 
 `close` runs only when asked: `--through close` (the normal full run) or
 `--only close`.  `--through boot` stops after `boot` and leaves everything

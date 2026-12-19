@@ -5,7 +5,7 @@ use crate::load::layout::{Layout, sample};
 /// sh scripts under DIR, for PATH.  Each file is written by a child
 /// process, so that no fd of this one has it open for writing when
 /// another test's thread forks (its exec would fail with ETXTBSY).
-fn fakes(dir: &std::path::Path, fakes: &[(&str, String)]) -> String {
+pub(crate) fn fakes(dir: &std::path::Path, fakes: &[(&str, String)]) -> String {
     use std::io::Write;
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let bin = dir.join(format!(
@@ -32,7 +32,7 @@ fn fakes(dir: &std::path::Path, fakes: &[(&str, String)]) -> String {
 
 /// SCRIPT run by sh with BIN first on PATH (or PATH alone, when
 /// given), $R for the chroot's / and TMPDIR for mktemp.
-fn run_script(
+pub(crate) fn run_script(
     script: &str,
     bin: &str,
     root: &std::path::Path,
@@ -6625,11 +6625,14 @@ fn vg_text() {
         at(" --setactivationskip y vg0/root"),
         at(" --permission r vg0/root"),
     );
-    assert!(
-        cl[skip].starts_with("lvchange --devicesfile ")
-            && cl[ro].starts_with("lvchange --devicesfile "),
-        "{cl:?}"
-    );
+    // Each only when lvs finds the LV (audit review I-2: close run again,
+    // or after a stop before the LV was made).
+    for c in [&cl[skip], &cl[ro]] {
+        assert!(
+            c.starts_with("sh -c lvs --devicesfile '' --devices '<>' vg0/root >/dev/null 2>&1 || { echo 'vg0/root: not found, no flag to set'; exit 0; }; lvchange --devicesfile '' --devices '<>' "),
+            "{cl:?}"
+        );
+    }
     assert!(cl[an].contains(" --activate n vg0"), "{cl:?}");
     assert!(an < skip && an < ro, "{cl:?}");
     assert_eq!(cl.len(), 3, "{cl:?}");
@@ -11624,6 +11627,159 @@ rm -f {d}/active-$vg"#
     assert!(ok && closed(), "the mapping no longer in use: {err}");
 }
 
+/// Audit review I-1 (LA2's gap): debian13-stack's assemble made md/0 and
+/// stopped (or failed) at md/1's `mdadm --create`, then `--only close`
+/// (bko-rescue's Start again).  md/1's members hold no superblock (the
+/// partition stage zeroed them), and the real `bko-holt md-lbs` exits 1
+/// there ("no md v1 superblock at byte OFF"): the fakes here fail as the
+/// real tools do (LA2's test faked bko-holt as always succeeding).  Close
+/// skips those members, saying so, and ends 0; md/0's members are still
+/// set; with both arrays made every member is set; and a superblock md-lbs
+/// refuses (its checksum) still fails close.
+#[test]
+fn close_after_a_stop_at_the_second_md_create_ends_0() {
+    let t = crate::testutil::TempDir::new("close-md-half");
+    let d = t.path().display().to_string();
+    let (tmp, target) = (t.path().join("tmp"), format!("{d}/target"));
+    let l = Layout::from_json(crate::json::parse(&corpus_json("debian13-stack")).unwrap()).unwrap();
+    let o = match crate::load::parse_args(&["l.json".into(), "--target".into(), target.clone()])
+        .unwrap()
+    {
+        crate::load::Parsed::Run(o) => o,
+        _ => unreachable!(),
+    };
+    let m = Mapping {
+        pairs: vec![("vda".into(), "vdb".into()), ("vdb".into(), "vdc".into())],
+        ..Mapping::default()
+    };
+    let b = build(&l, &o, &m);
+    // Each array's members, as assemble's create names them.
+    let members = |md: &str| -> Vec<String> {
+        let c = b
+            .stage(Stage::Assemble)
+            .iter()
+            .find(|c| c.argv.starts_with(&["mdadm".into(), "--create".into(), md.into()]))
+            .unwrap_or_else(|| panic!("{md}"));
+        c.argv
+            .iter()
+            .rev()
+            .take_while(|a| a.starts_with("/dev/vd"))
+            .map(|a| a.trim_start_matches("/dev/").to_string())
+            .collect()
+    };
+    let (m0, m1) = (members("/dev/md/0"), members("/dev/md/1"));
+    assert!(m0.len() == 2 && m1.len() == 2, "{m0:?} {m1:?}");
+    let exe = std::env::current_exe().unwrap().display().to_string();
+    let script = format!(
+        "set -e\n{}",
+        text(b.stage(Stage::Close))
+            .replace(&exe, "bko-holt-fake")
+            .replace("/dev/md/", &format!("{d}/md-"))
+    );
+    let log = format!("{d}/calls");
+    let bin = fakes(
+        t.path(),
+        &[
+            ("umount", String::new()),
+            ("mountpoint", "exit 1".into()),
+            (
+                "bko-holt-fake",
+                format!(
+                    r#"echo "bko-holt $*" >>{log}
+[ "$1" = md-lbs ] || exit 0
+b=${{2##*/}}
+[ -e {d}/sb-$b ] || {{ echo "bko-holt md-lbs: $2: no md v1 superblock at byte $3" >&2; exit 1; }}
+[ ! -e {d}/bad-$b ] || {{ echo "bko-holt md-lbs: $2: the superblock's checksum doesn't match; left alone" >&2; exit 1; }}"#
+                ),
+            ),
+            (
+                "mdadm",
+                format!(
+                    r#"echo "mdadm $*" >>{log}
+case $1 in
+--stop) [ -e "$2" ] || {{ echo "mdadm: error opening $2: No such file or directory" >&2; exit 1; }}
+    rm "$2" ;;
+--examine) b=${{2##*/}}
+    [ -e {d}/sb-$b ] || {{ echo "mdadm: No md superblock detected on $2." >&2; exit 1; }} ;;
+esac"#
+                ),
+            ),
+            (
+                "cryptsetup",
+                r#"[ "$1" = status ] || { echo "Device $2 not found" >&2; exit 4; }
+echo "/dev/mapper/$2 is inactive."; exit 4"#
+                    .into(),
+            ),
+            ("vgs", r#"for vg; do :; done; echo "Volume group \"$vg\" not found" >&2; exit 5"#.into()),
+            ("vgchange", "exit 5".into()),
+            ("lvs", "exit 5".into()),
+            ("lvchange", "exit 5".into()),
+            ("udevadm", String::new()),
+            ("nsenter", String::new()),
+            ("sleep", String::new()),
+        ],
+    );
+    let put = |f: &str| std::fs::write(t.path().join(f), "").unwrap();
+    let gone = |f: &str| {
+        let _ = std::fs::remove_file(t.path().join(f));
+    };
+    let close = || {
+        let _ = std::fs::remove_file(&log);
+        let o = run_script(&script, &bin, t.path(), &tmp, None);
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+            std::fs::read_to_string(&log).unwrap_or_default(),
+        )
+    };
+    let lbs = |calls: &str, m: &str| calls.contains(&format!("bko-holt md-lbs /dev/{m} "));
+
+    // Assemble made md/0 and stopped at md/1's create: md/1's members have
+    // no superblock and there is no md/1.
+    put("md-0");
+    for x in &m0 {
+        put(&format!("sb-{x}"));
+    }
+    let (ok, out, err, calls) = close();
+    assert!(ok, "a stop at the second create: {err}\n{out}\n{calls}\n{script}");
+    assert!(!t.path().join("md-0").exists(), "{calls}");
+    for x in &m0 {
+        assert!(lbs(&calls, x), "{x}: {calls}");
+    }
+    for x in &m1 {
+        assert!(!lbs(&calls, x), "{x}: {calls}");
+        assert!(
+            out.contains(&format!("/dev/{x}: no md superblock (its array wasn't made), nothing to set\n")),
+            "{x}: {out}"
+        );
+    }
+    assert!(out.contains(&format!("{d}/md-1: not there, nothing to stop\n")), "{out}");
+
+    // Both arrays made (a normal close, or a stop after the creates): every
+    // member set, as before.
+    put("md-0");
+    put("md-1");
+    for x in &m1 {
+        put(&format!("sb-{x}"));
+    }
+    let (ok, out, err, calls) = close();
+    assert!(ok, "both made: {err}\n{out}\n{calls}");
+    for x in m0.iter().chain(&m1) {
+        assert!(lbs(&calls, x), "{x}: {calls}");
+    }
+    assert!(!out.contains("nothing to set"), "{out}");
+
+    // A superblock md-lbs won't touch still fails close, loudly.
+    put(&format!("bad-{}", m1[0]));
+    let (ok, out, err, calls) = close();
+    assert!(
+        !ok && err.contains(&format!("bko-holt md-lbs: /dev/{}: the superblock's checksum doesn't match", m1[0])),
+        "a bad superblock: {err}\n{out}\n{calls}"
+    );
+    gone(&format!("bad-{}", m1[0]));
+}
+
 /// Audit r2rerun-4: Try again and `--through` run the whole format stage
 /// again over what a failed or stopped attempt left.  The datasets it made
 /// are still there (the pool is assemble's), and a bare `zfs create` of one
@@ -12509,6 +12665,14 @@ fn md_create_gives_a_journal_and_leaves_out_a_faulty_member() {
     assert!(!assemble.contains("/dev/vdf2"), "{assemble}");
 }
 
+/// The member close's step C gives `bko-holt md-lbs` (guarded by `mdadm
+/// --examine`, `unless_gone`), or None for another step.
+fn md_lbs_dev(c: &Cmd) -> Option<String> {
+    let s = c.argv.get(2)?;
+    let rest = s.split(" md-lbs ").nth(1)?;
+    Some(rest.split(' ').next()?.to_string())
+}
+
 /// cmds-1, the faulty member on a VM: RAID10 with a hot spare and a member
 /// the kernel had marked faulty and taken out of its slot.  The faulty one
 /// is left out of the create, so close gives md-lbs (which fixes a v1
@@ -12545,8 +12709,7 @@ fn md_close_leaves_out_a_faulty_member() {
     let lbs: Vec<String> = b
         .stage(Stage::Close)
         .iter()
-        .filter(|c| c.argv.get(1).is_some_and(|a| a == "md-lbs"))
-        .map(|c| c.argv[2].clone())
+        .filter_map(|c| md_lbs_dev(c))
         .collect();
     assert_eq!(
         lbs,
@@ -12566,7 +12729,7 @@ fn md_close_leaves_out_a_faulty_member() {
     let n = b
         .stage(Stage::Close)
         .iter()
-        .filter(|c| c.argv.get(1).is_some_and(|a| a == "md-lbs"))
+        .filter_map(|c| md_lbs_dev(c))
         .count();
     assert_eq!(n, 5);
 }

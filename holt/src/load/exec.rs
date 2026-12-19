@@ -1024,11 +1024,15 @@ fn asks_restore_help(c: &Cmd) -> bool {
 /// open ("not made: ..." is its word for that alone), and FORMAT, format's
 /// row as close began, says the making wasn't done either.  Close then did
 /// its part.  A "not made" where format read done stays close's failure
-/// (A14, r2stacks-2).
-fn closed_before_made(state: State, why: &str, format: State) -> bool {
+/// (A14, r2stacks-2), and so does one after a copy began (COPY_BEGAN:
+/// restore.started is there, which the partition stage removes): a stop
+/// before format never got that far, and a full run's real close failure
+/// isn't turned into 0 and advice to erase (audit review P-4).
+fn closed_before_made(state: State, why: &str, format: State, copy_began: bool) -> bool {
     state == State::NotDone
         && why.starts_with("not made: ")
         && matches!(format, State::NotDone | State::Partly)
+        && !copy_began
 }
 
 fn state_of(layout: &Layout, opts: &Options, sys: &Sys, s: Stage) -> (State, String) {
@@ -1914,7 +1918,8 @@ fn run_core(
         // done either, close did its part: a note, not a failure
         // (open-findings-A 2, exec-3's reguid stop).  Where format read
         // done, close's "not made" is still a failure (A14, r2stacks-2).
-        if format_before.is_some_and(|f| closed_before_made(st, &why, f)) {
+        let copy_began = sys.exists(&status::restore_started_marker());
+        if format_before.is_some_and(|f| closed_before_made(st, &why, f, copy_began)) {
             let erase: Vec<String> = disks
                 .iter()
                 .map(|d| {
@@ -4362,6 +4367,22 @@ mod tests {
             err.contains("bko-holt load: close: nothing of load's is open now, but the restore isn't made (not made: /dev/vdb1, /dev/vdb2, /dev/vdb3; format wasn't done as close began); to start again, run --only partition with --erase /dev/vdb\n"),
             "{err}"
         );
+        // Status agrees with the note: partition next, not assemble (audit
+        // review P-3).
+        let (_, st, _) = status::run(&l, &opts_of(&["--map", "vda=vdb", "--only", "status"]), &s);
+        assert!(st.contains("\nnext: partition\n"), "{st}");
+        // The same close where a copy began (restore.started is there): a
+        // failure, never the note and its advice to erase (audit review
+        // P-4: a full run's real close failure).
+        t.file(&status::restore_started_marker(), "layout x -\n");
+        let (code, out, err) = run_with(&l, &close, &s, &[Stage::Close], &close_step);
+        assert_eq!(code, EXIT_FAILED, "{out}{err}");
+        assert!(
+            err.contains("bko-holt load: close ran, but the disks don't show it done: not done (not made: ")
+                && !err.contains("--erase"),
+            "{err}"
+        );
+        std::fs::remove_file(s.p(&status::restore_started_marker())).unwrap();
 
         // After --only close: rpool exported, and the same run goes through.
         assert!(!imported.get());
@@ -4376,14 +4397,17 @@ mod tests {
     #[test]
     fn close_before_everything_was_made_is_close_done_only_then() {
         let nm = "not made: /dev/vdb1";
-        assert!(closed_before_made(State::NotDone, nm, State::NotDone));
-        assert!(closed_before_made(State::NotDone, nm, State::Partly));
-        assert!(!closed_before_made(State::NotDone, nm, State::Done));
-        assert!(!closed_before_made(State::NotDone, nm, State::Nothing));
-        assert!(!closed_before_made(State::NotDone, nm, State::Unknown));
-        assert!(!closed_before_made(State::NotDone, "still open", State::NotDone));
-        assert!(!closed_before_made(State::NotDone, "", State::NotDone));
-        assert!(!closed_before_made(State::Partly, nm, State::NotDone));
+        assert!(closed_before_made(State::NotDone, nm, State::NotDone, false));
+        assert!(closed_before_made(State::NotDone, nm, State::Partly, false));
+        assert!(!closed_before_made(State::NotDone, nm, State::Done, false));
+        assert!(!closed_before_made(State::NotDone, nm, State::Nothing, false));
+        assert!(!closed_before_made(State::NotDone, nm, State::Unknown, false));
+        assert!(!closed_before_made(State::NotDone, "still open", State::NotDone, false));
+        assert!(!closed_before_made(State::NotDone, "", State::NotDone, false));
+        assert!(!closed_before_made(State::Partly, nm, State::NotDone, false));
+        // A copy began (restore.started, audit review P-4): never.
+        assert!(!closed_before_made(State::NotDone, nm, State::NotDone, true));
+        assert!(!closed_before_made(State::NotDone, nm, State::Partly, true));
     }
 
     /// The neighbour in a run: a restored tree, format's file systems made

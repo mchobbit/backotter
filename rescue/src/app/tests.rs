@@ -3036,7 +3036,7 @@ fn an_old_pool_not_in_the_backup_is_erased_only_on_a_yes() {
     assert_eq!(t.app.accept_empty, ["sdb2"]);
     // Named in what Review shows, and in its run.
     let last = ui.flat("Ready to restore", ui.titles().iter().filter(|x| *x == "Ready to restore").count() - 1);
-    assert!(last.contains("sdb2 comes back empty: its content isn't in the backup.") && !last.contains("Problem:"), "{last}");
+    assert!(last.contains("sdb2 is erased: the old pool on it isn't in the backup.") && !last.contains("comes back empty") && !last.contains("Problem:"), "{last}");
     assert_eq!(only_run(&t).accept_empty, t.app.accept_empty);
     let plans: Vec<String> = holt_lines(&t).into_iter().map(|(l, _)| l).filter(|l| l.contains("--accept-empty")).collect();
     assert!(!plans.is_empty() && plans.iter().all(|l| l.ends_with("--accept-empty sdb2")), "{plans:?}");

@@ -1065,12 +1065,30 @@ fn next_stage(
                 .map_or(Stage::Mount, |r| r.0),
         );
     }
-    Some(
-        rows.iter()
-            .take_while(|r| r.0 != Stage::Close)
-            .find(|r| !matches!(r.1, State::Done | State::Nothing))
-            .map_or(Stage::Close, |r| r.0),
-    )
+    let first = rows
+        .iter()
+        .take_while(|r| r.0 != Stage::Close)
+        .find(|r| !matches!(r.1, State::Done | State::Nothing))
+        .map_or(Stage::Close, |r| r.0);
+    if first == Stage::Assemble && closed_after_a_stop_in_making(rows, unfinished) {
+        return Some(Stage::Partition);
+    }
+    Some(first)
+}
+
+/// After a stop or failure in assemble or format (UNFINISHED holds it) and
+/// a close that let go of everything (close's row says only "not made:
+/// ...", its word when nothing of load's is open): assemble can't make
+/// again over what it made, and close's own note (exec.rs,
+/// `closed_before_made`) says to start again with `--only partition
+/// --erase`, so `next` is partition, not assemble (audit review P-3).
+fn closed_after_a_stop_in_making(rows: &[(Stage, State, String)], unfinished: &[Stage]) -> bool {
+    unfinished
+        .iter()
+        .any(|s| matches!(s, Stage::Assemble | Stage::Format))
+        && rows.last().is_some_and(|r| {
+            r.0 == Stage::Close && r.1 == State::NotDone && r.2.starts_with("not made: ")
+        })
 }
 
 pub fn run(layout: &Layout, opts: &Options, sys: &Sys) -> (u8, String, String) {
@@ -1533,6 +1551,38 @@ mod tests {
         assert!(out.contains("partition  not done"), "{out}");
         assert!(out.contains("assemble   nothing to do"), "{out}");
         assert!(out.contains("next: partition\n"), "{out}");
+    }
+
+    /// Audit review P-3: after a stop in assemble (or format) and a close
+    /// that let go of everything, close's note says `--only partition
+    /// --erase`, and `next` says partition too, not assemble (which can't
+    /// make again over what it made).  While something is still open (no
+    /// "not made" from close), or with no stop marked, `next` is as before.
+    #[test]
+    fn next_after_a_stop_in_assemble_and_close_is_partition() {
+        let row = |s: Stage, st: State, why: &str| (s, st, why.to_string());
+        let rows = |close: (State, &str)| {
+            vec![
+                row(Stage::Partition, State::Done, ""),
+                row(Stage::Assemble, State::Partly, "not there: /dev/md/1"),
+                row(Stage::Format, State::NotDone, ""),
+                row(Stage::Mount, State::NotDone, ""),
+                row(Stage::Restore, State::NotDone, ""),
+                row(Stage::Boot, State::Unknown, ""),
+                row(Stage::Close, close.0, close.1),
+            ]
+        };
+        let closed = rows((State::NotDone, "not made: /dev/vdb1, /dev/vdb2"));
+        let open = rows((State::NotDone, "still open: /dev/md/0"));
+        for u in [&[Stage::Assemble][..], &[Stage::Format][..]] {
+            assert_eq!(next_stage(&closed, u, false), Some(Stage::Partition), "{u:?}");
+            assert_eq!(next_stage(&open, u, false), Some(Stage::Assemble), "{u:?}");
+        }
+        assert_eq!(next_stage(&closed, &[], false), Some(Stage::Assemble));
+        // Assemble done, format the first not done: as before.
+        let mut f = closed.clone();
+        f[1].1 = State::Done;
+        assert_eq!(next_stage(&f, &[Stage::Format], false), Some(Stage::Format));
     }
 
     /// The sample layout's MBR with its root partition `root` sectors long:

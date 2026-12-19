@@ -929,7 +929,12 @@ names resolve): `status::rows`, structured.
   since (audit list A, entry 1: `--only close` after a failed restore or
   boot stage, or a lone `--through format`, read "nothing; every stage
   is done").  With no marks (a reboot, a `--only close` repair after
-  one) the rows decide, as before.
+  one) the rows decide, as before.  After a stop in assemble or format
+  (its `STAGE.unfinished` mark) and a close that left nothing open
+  (close's row says only "not made"), `next` is partition where the rows
+  give assemble, in text mode too: assemble can't make again over what it
+  made, and close's note names `--only partition --erase` (audit review
+  P-3).
 - `marks`: what this RAM session recorded: the partition stage's table
   records, the copy's start and complete marks (new, J10) and
   `boot.done`.  All are in RUN_DIR, so a reboot forgets them.
@@ -1987,7 +1992,7 @@ nothing in it, since no backup of files has its files; an LV's is still
 | `archiver_failed` | the archiver exited non-zero; `tail` has its stderr (its `restore --help` check, which only a newer archiver passes, is `cmd_failed`) | Try again (the copy runs again) |
 | `efi_vars` | a step that writes UEFI variables (`efibootmgr`, or a `grub-install` for an `*-efi` target without `--no-nvram`) failed and `here.efivars` is false | Install without an entry |
 | `readback_failed` | a read-back found the device not as the source's | report |
-| `not_done_after` | a stage ran but the disks don't show it done | report |
+| `not_done_after` | a stage ran but the disks don't show it done.  Not for close after a stop before format (format's row not done as close began, no `restore.started`): when close leaves nothing of load's open and its row says only "not made", it ends 0 with a note on standard error ("close: nothing of load's is open now, but the restore isn't made (...; format wasn't done as close began); to start again, run --only partition with --erase DEV"), no `failed` event (layload.md, `close`) | report |
 | `no_restored_tree` | `boot` with no restored system in the tree (`--commit`) | Try again from Restore |
 | `commit_refused` | `--commit` under `--sysroot` or not as root | internal |
 | `write_failed` | a file load writes (a record, `boot.done`, a step's file), or a stage's writes not on the disks: a syncfs or fsync error, a file system the kernel made read-only, a ZFS pool suspended (holt/src/load/settle.rs) | report |

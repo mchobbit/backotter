@@ -830,7 +830,10 @@ impl App {
             let was = p.reformat.iter().find(|r| r.mount == *m).map(|r| fs_name(&r.kind)).unwrap_or_default();
             v.push(s::made_as(Clean::line(m, 64).as_str(), &fs_name(t), &was));
         }
-        match self.accept_empty.as_slice() {
+        // An old pool's device is erased; the rest come back empty.
+        let (pools, empty): (Vec<&String>, Vec<&String>) = self.accept_empty.iter().partition(|d| self.accept_empty_pools.contains(d));
+        v.extend(pools.iter().map(|d| s::pool_is_erased(Clean::line(d, cap::LINE).as_str())));
+        match empty.as_slice() {
             a if a.len() > 2 => v.push(s::come_back_empty(a.len(), a.iter().all(|x| x.contains('/')))),
             a => v.extend(a.iter().map(|lv| s::comes_back_empty(Clean::line(lv, cap::LINE).as_str()))),
         }
@@ -919,6 +922,13 @@ impl App {
             },
             (Go::Swap(Step::Review), None, None, Some(dev)) => {
                 let (title, text, yes) = self.accept_empty_words(x, &dev);
+                if x.code == "zfs_stale_pool" && !self.accept_empty_pools.contains(&dev) {
+                    let g = self.accept_empty(ui, dev.clone(), title, &text, yes);
+                    if self.accept_empty.contains(&dev) {
+                        self.accept_empty_pools.push(dev);
+                    }
+                    return g;
+                }
                 self.accept_empty(ui, dev, title, &text, yes)
             }
             (g, _, _, _) => g,

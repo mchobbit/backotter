@@ -1102,6 +1102,10 @@ pub fn grows(m: &str, pct: &str, old: &str, new: &str, fill: bool, short: bool, 
 pub fn made_as(m: &str, to: &str, was: &str) -> String {
     format!("{m} is made as {to}, not {was}.")
 }
+/// An accepted `zfs_stale_pool`'s device (Review's changes).
+pub fn pool_is_erased(dev: &str) -> String {
+    format!("{dev} is erased: the old pool on it isn't in the backup.")
+}
 pub fn comes_back_empty(lv: &str) -> String {
     format!("{lv} comes back empty: its content isn't in the backup.")
 }

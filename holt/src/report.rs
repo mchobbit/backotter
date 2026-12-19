@@ -2122,6 +2122,69 @@ fn warn_unmounted(
     }
 }
 
+/// Each stack the dump records that bko-holt load can't make, and so
+/// refuses at plan time (audit probe-4, r2stacks-4, probe-5; load's
+/// `unsupported` problems `md_external_metadata`, `bcache`, `xfs_realtime`):
+/// an md array of firmware RAID (`external:` metadata: Intel IMSM or DDF),
+/// a bcache backing or cache device, an XFS with a realtime section.  The
+/// files are backed up as usual; it is the restore of the layout that
+/// can't be done.  A firmware RAID container is said through its volumes.
+fn warn_unbuildable(sys: &Sys, sections: &[&[Value]]) {
+    let st = |v: &Value, path: &[&str]| v.at(path).and_then(Value::as_str).map(str::to_string);
+    let mut all: Vec<&Value> = Vec::new();
+    for sec in sections {
+        for x in *sec {
+            all.push(x);
+            all.extend(
+                x.get("partitions")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+    }
+    let metas: Vec<String> = all
+        .iter()
+        .filter_map(|x| st(x, &["md", "metadata_version"]))
+        .collect();
+    for x in all.iter().copied() {
+        let n = st(x, &["name"]).unwrap_or_default();
+        if let Some(meta) =
+            st(x, &["md", "metadata_version"]).filter(|m| m.starts_with("external:"))
+        {
+            let container = !meta.starts_with("external:/");
+            if container
+                && metas
+                    .iter()
+                    .any(|m| m.starts_with(&format!("external:/{n}/")))
+            {
+                continue;
+            }
+            sys.warn(format!(
+                "{n} is firmware RAID (md metadata {meta}: Intel Matrix Storage/IMSM or DDF, which the machine's firmware sets up), not a native md array: bko-holt load can't make it, and refuses to restore this layout; the files on it are backed up as usual"
+            ));
+        }
+        match st(x, &["content", "type"]).as_deref() {
+            Some("bcache") => sys.warn(format!(
+                "{n} is a bcache {} device (the block-layer cache, not bcachefs): bko-holt load can't make bcache, and refuses to restore this layout; the files on it are backed up as usual",
+                st(x, &["content", "role"]).unwrap_or_else(|| "member".into())
+            )),
+            Some("xfs") => {
+                let rt = x
+                    .at(&["content", "realtime_blocks"])
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if rt > 0 {
+                    sys.warn(format!(
+                        "{n} holds an XFS with a realtime section ({rt} blocks, on a realtime device of its own): bko-holt load can't make an XFS realtime section, and refuses to restore this filesystem; its files are backed up as usual"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The image file a file-backed erofs mount M reads (Linux 6.12's
 /// `CONFIG_EROFS_FS_BACKED_BY_FILE`: no block device at all; KDE Linux's
 /// /usr), as a path on the running system.  The mount's source is the path
@@ -2957,6 +3020,7 @@ pub fn build_with(
         }
     }
     warn_unmounted(sys, &[&disks, &md, &dm], &sources, &fstab_resolved);
+    warn_unbuildable(sys, &[&disks, &md, &dm]);
     let crypttab: Value = match sys.read("/etc/crypttab") {
         Some(t) => Value::Arr(
             mounts::parse_crypttab(&t)

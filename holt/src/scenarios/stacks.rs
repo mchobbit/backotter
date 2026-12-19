@@ -758,6 +758,126 @@ fn r2stacks_4_bcache_is_not_bcachefs() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The `what` of each `unsupported` problem of B.
+fn unsupported(b: &Built) -> Vec<String> {
+    b.coded_problems()
+        .iter()
+        .filter(|p| p.code == crate::load::codes::ProblemCode::Unsupported)
+        .filter_map(|p| p.str_field("what").map(str::to_string))
+        .collect()
+}
+
+/// The dump's warnings.
+fn warnings(v: &Value) -> Vec<String> {
+    v.at(&["warnings"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
+/// r2stacks-4 (B2): the dump records bcache as bcache, and warns of each
+/// device; load refuses the layout (`unsupported`, `bcache`) and formats
+/// nothing as bcachefs.
+#[test]
+fn b2_bcache_is_warned_at_dump_and_refused_at_load() {
+    let t = base();
+    add_disk(&t, "sdb", 16, super::LINUX, &bcache_sb(1));
+    add_disk(&t, "sdc", 32, super::LINUX, &bcache_sb(3));
+    t.disk("bcache0", "252:0", &data_ext4(), 512)
+        .file("/sys/block/bcache0/slaves/sdb1", "")
+        .file("/sys/block/bcache0/slaves/sdc1", "")
+        .file("/sys/block/sdb/sdb1/holders/bcache0", "")
+        .file("/sys/block/sdc/sdc1/holders/bcache0", "");
+    also(
+        &t,
+        "28 26 252:0 / /srv rw,relatime shared:3 - ext4 /dev/bcache0 rw\n",
+        &format!("UUID={DATA_UUID} /srv ext4 defaults 0 2\n"),
+    );
+    let v = run(&t, true, FakeRunner::default());
+    assert_eq!(
+        ["sdb1", "sdc1"].map(|p| content_type(&v, p)),
+        ["bcache", "bcache"]
+    );
+    let w = warnings(&v);
+    for want in [
+        "sdb1 is a bcache backing device (the block-layer cache, not bcachefs): bko-holt load can't make bcache, and refuses to restore this layout",
+        "sdc1 is a bcache cache device (the block-layer cache, not bcachefs): bko-holt load can't make bcache, and refuses to restore this layout",
+    ] {
+        assert!(w.iter().any(|l| l.starts_with(want)), "{want}\n{w:#?}");
+    }
+    let pairs = [
+        ("nvme1n1", "nvme9n1"),
+        ("sdb", "sdx"),
+        ("sdc", "sdy"),
+        ("bcache0", "sdz"),
+    ];
+    let b = plan(&v, &pairs);
+    assert_eq!(unsupported(&b), ["bcache", "bcache"], "{:?}", b.problems);
+    assert!(
+        b.problems
+            .iter()
+            .any(|p| p.starts_with("sdb1: a bcache backing device")
+                && p.contains("load can't make bcache")),
+        "{:?}",
+        b.problems
+    );
+    assert_eq!(cmds(&b, Stage::Format, "bcachefs").count(), 0);
+
+    // A dump an older bko-holt made: the same devices as bcachefs with no
+    // devices (its nr_devices is a byte of bcache's feature_compat).
+    let old = crate::json::parse(&v.compact().replace(
+        r#""type":"bcache","usage":"other""#,
+        r#""type":"bcachefs","usage":"filesystem","nr_devices":0"#,
+    ))
+    .unwrap();
+    assert_eq!(content_type(&old, "sdb1"), "bcachefs");
+    let b = plan(&old, &pairs);
+    assert_eq!(unsupported(&b), ["bcache", "bcache"], "{:?}", b.problems);
+    assert_eq!(cmds(&b, Stage::Format, "bcachefs").count(), 0);
+    // The neighbour: bcachefs on one device is still made.
+    let one = crate::json::parse(&v.compact().replace(
+        r#""type":"bcache","usage":"other""#,
+        r#""type":"bcachefs","usage":"filesystem","nr_devices":1"#,
+    ))
+    .unwrap();
+    let b = plan(&one, &pairs);
+    assert!(unsupported(&b).is_empty(), "{:?}", b.problems);
+    assert_eq!(cmds(&b, Stage::Format, "bcachefs").count(), 2);
+}
+
+/// B2's neighbours: native md metadata (1.2, 1.0, 0.90) is neither warned
+/// of nor refused as firmware RAID.
+#[test]
+fn b2_native_md_is_not_firmware_raid() {
+    for meta in ["1.2", "1.0", "0.90"] {
+        let t = base();
+        add_md0(&t, meta, &["sdb", "sdc"], &data_ext4());
+        also(
+            &t,
+            "28 26 9:0 / /srv rw,relatime shared:3 - ext4 /dev/md0 rw\n",
+            &format!("UUID={DATA_UUID} /srv ext4 defaults 0 2\n"),
+        );
+        let v = run(&t, true, FakeRunner::default());
+        let w = warnings(&v);
+        assert!(
+            !w.iter().any(|l| l.contains("firmware RAID")),
+            "{meta}: {w:#?}"
+        );
+        let b = plan(
+            &v,
+            &[("nvme1n1", "nvme9n1"), ("sdb", "sdx"), ("sdc", "sdy")],
+        );
+        assert!(unsupported(&b).is_empty(), "{meta}: {:?}", b.problems);
+        assert!(
+            md_create(&b).argv.contains(&format!("--metadata={meta}")),
+            "{meta}"
+        );
+    }
+}
+
 // r2stacks-5
 
 /// What mdadm says to C, the plan's `mdadm --create`, run for real with

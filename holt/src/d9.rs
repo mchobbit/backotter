@@ -446,7 +446,7 @@ fn mdsb(s: &dyn ByteSource, sc: &Scratch) -> Option<String> {
 }
 
 /// How many of `DEV_UNITS` are `probe_all`'s probes (the rest are other readers).
-const PROBES: usize = 20;
+const PROBES: usize = 21;
 /// `probe_all`'s unit number in a case.
 const PROBE_ALL: usize = 998;
 
@@ -461,6 +461,7 @@ const DEV_UNITS: &[(&str, DevUnit)] = &[
     ("xfs", |s, _| content(probe::xfs::probe(s))),
     ("ext", |s, _| content(probe::ext::probe(s))),
     ("btrfs", |s, _| content(probe::btrfs::probe(s))),
+    ("bcache", |s, _| content(probe::bcachefs::bcache(s))),
     ("bcachefs", |s, _| content(probe::bcachefs::probe(s))),
     ("f2fs", |s, _| content(probe::f2fs::probe(s))),
     ("nilfs2", |s, _| content(probe::nilfs2::probe(s))),
@@ -685,6 +686,7 @@ fn samples() -> Vec<Sample> {
     out.push(dev("btrfs", probe::btrfs::sample::image("b", 0x371)));
     out.push(dev("f2fs", probe::f2fs::sample::image("f", 0x1)));
     out.push(dev("bcachefs", probe::bcachefs::sample::image("c", 1)));
+    out.push(dev("bcache", probe::bcachefs::sample::bcache(1)));
     out.push(dev("ufs", probe::ufs::sample::image("u")));
     out.push(dev("hammer2", probe::hammer2::sample::image()));
     out.push(dev("bfs", probe::bfs::sample::image("Haiku")));

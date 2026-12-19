@@ -3577,6 +3577,15 @@ impl Builder<'_> {
         let meta = s(&md, "metadata_version")
             .or_else(|| s(&sb, "version"))
             .unwrap_or("1.2".into());
+        // Firmware RAID (audit probe-4): Intel Matrix Storage (IMSM) or
+        // SNIA DDF, the metadata the machine's firmware (its "RAID" mode)
+        // keeps: md records it as `external:` (`external:imsm`, a
+        // container; `external:/md127/0`, a volume in it).  `mdadm
+        // --create --metadata=external:...` refuses that, after the
+        // partition stage has wiped the targets.
+        if meta.starts_with("external:") {
+            self.coded(Problem::new(ProblemCode::Unsupported, format!("md array {name}: firmware RAID (metadata {meta}: Intel Matrix Storage/IMSM or DDF, which the machine's firmware sets up), not a native md array: bko-holt load can't make it, so it can't restore this layout")).with("what", "md_external_metadata"));
+        }
         let mut a = vec![
             "mdadm".to_string(),
             "--create".into(),
@@ -6140,7 +6149,7 @@ impl Builder<'_> {
             let non_linux_swap = ty == "swap" && self.fam.is_some_and(|f| !f.on_linux());
             let bad_fs = (ty == "bcachefs"
                 && (c.get("encrypted").and_then(Value::as_bool) == Some(true)
-                    || num(&c, "nr_devices").unwrap_or(1) > 1))
+                    || num(&c, "nr_devices").unwrap_or(1) != 1))
                 || (ty == "jfs" && c.get("external_log").and_then(Value::as_bool) == Some(true));
             if !imaged
                 && !non_linux_swap
@@ -6199,6 +6208,11 @@ impl Builder<'_> {
                         on.add(self.disks_under(ld));
                     }
                     let logdev = logsrc.and_then(|ld| self.names.dev(&ld));
+                    // A realtime section (audit probe-5): mkfs.xfs would get
+                    // no -r rtdev=, and the mount the source's rtdev=.
+                    if let Some(rt) = num(&c, "realtime_blocks").filter(|&n| n > 0) {
+                        self.coded(Problem::new(ProblemCode::Unsupported, format!("{src}: its XFS has a realtime section ({rt} blocks, on a realtime device of its own): bko-holt load can't make an XFS realtime section, so it can't restore this filesystem")).with("what", "xfs_realtime"));
+                    }
                     out.push(Cmd {
                         argv: mkfs_xfs(&dev, &c, logdev.as_deref()),
                         why: Some(why),
@@ -6293,6 +6307,13 @@ impl Builder<'_> {
                             )
                             .with("what", "bcachefs_encrypted"),
                         );
+                        continue;
+                    }
+                    // No devices: no bcachefs writes that.  An older dump
+                    // took a bcache superblock (whose magic bcachefs's first
+                    // versions kept) for bcachefs (audit r2stacks-4).
+                    if num(&c, "nr_devices") == Some(0) {
+                        self.coded(Problem::new(ProblemCode::Unsupported, format!("{src}: the dump records bcachefs with no devices (nr_devices 0), which is most likely a bcache device (the block-layer cache, not bcachefs) that this dump's bko-holt took for bcachefs: bko-holt load can't make bcache, and won't format it as bcachefs; dump again with this bko-holt to see what it is")).with("what", "bcache"));
                         continue;
                     }
                     if num(&c, "nr_devices").unwrap_or(1) > 1 {
@@ -6390,6 +6411,18 @@ impl Builder<'_> {
                     let c = self.other_newfs(&src, &dev);
                     out.extend(c);
                 }
+                // The block-layer cache (audit r2stacks-4): its backing
+                // and cache devices, and what is on bcache0.
+                "bcache" => self.coded(
+                    Problem::new(
+                        ProblemCode::Unsupported,
+                        format!(
+                            "{src}: a bcache {} device (the block-layer cache, not bcachefs): bko-holt load can't make bcache, so it can't restore this layout",
+                            s(&c, "role").unwrap_or_else(|| "member".into())
+                        ),
+                    )
+                    .with("what", "bcache"),
+                ),
                 other => self.coded(
                     Problem::new(
                         ProblemCode::Unsupported,

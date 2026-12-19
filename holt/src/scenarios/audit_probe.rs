@@ -406,3 +406,168 @@ fn probe_5_an_xfs_realtime_section_is_remade_or_refused() {
         );
     }
 }
+
+// ---- B2 (open-findings-B): refused at load, warned at dump ----
+
+/// The `unsupported` problems' `what` of B.
+fn unsupported(b: &Built) -> Vec<String> {
+    b.coded_problems()
+        .iter()
+        .filter(|p| p.code == ProblemCode::Unsupported)
+        .filter_map(|p| p.str_field("what").map(str::to_string))
+        .collect()
+}
+
+fn warnings(v: &Value) -> Vec<String> {
+    v.get("warnings")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
+/// probe-4's machine: an IMSM RAID1 volume md126 in container md127 (sdb,
+/// sdc), mounted at /data.
+fn imsm_machine() -> Tree {
+    let t = machine(
+        "b2-imsm",
+        "/dev/md126 /data ext4 defaults 0 2\n",
+        "23 22 9:126 / /data rw - ext4 /dev/md126 rw\n",
+    );
+    let mut data = vec![0u8; 72 * MIB];
+    put(&mut data, 0, &ext4(0x44, "data"));
+    for (n, d) in [("sdb", "8:16"), ("sdc", "8:32")] {
+        t.disk(n, d, &data, 512)
+            .file(&format!("/sys/block/{n}/holders/md126"), "")
+            .file(&format!("/sys/block/{n}/holders/md127"), "")
+            .file(
+                &format!("/run/udev/data/b{d}"),
+                "E:ID_FS_TYPE=isw_raid_member\nE:ID_FS_USAGE=raid\n",
+            );
+    }
+    t.disk("md127", "9:127", &[], 512)
+        .file("/sys/block/md127/md/metadata_version", "external:imsm\n")
+        .file("/sys/block/md127/md/level", "\n")
+        .file("/sys/block/md127/md/array_state", "inactive\n");
+    t.disk("md126", "9:126", &data, 512)
+        .file("/sys/block/md126/slaves/sdb", "")
+        .file("/sys/block/md126/slaves/sdc", "")
+        .file("/sys/block/md126/md/level", "raid1\n")
+        .file("/sys/block/md126/md/raid_disks", "2\n")
+        .file(
+            "/sys/block/md126/md/metadata_version",
+            "external:/md127/0\n",
+        )
+        .file("/sys/block/md126/md/array_state", "active\n")
+        .file("/sys/block/md126/md/dev-sdb/slot", "0\n")
+        .file("/sys/block/md126/md/dev-sdc/slot", "1\n");
+    t
+}
+
+/// probe-4 (B2): firmware RAID is warned of at dump (once, by its volume)
+/// and refused at load (`unsupported`, `md_external_metadata`), before any
+/// write.  The same dump with native metadata isn't.
+#[test]
+fn b2_firmware_raid_is_warned_at_dump_and_refused_at_load() {
+    let v = run(&imsm_machine(), true, FakeRunner::default());
+    let w = warnings(&v);
+    let fw: Vec<&String> = w.iter().filter(|l| l.contains("firmware RAID")).collect();
+    assert_eq!(fw.len(), 1, "{w:#?}");
+    assert!(
+        fw[0].starts_with("md126 is firmware RAID (md metadata external:/md127/0: Intel Matrix Storage/IMSM or DDF")
+            && fw[0].contains("bko-holt load can't make it, and refuses to restore this layout"),
+        "{}",
+        fw[0]
+    );
+    let b = planned(&v);
+    let what = unsupported(&b);
+    assert!(
+        !what.is_empty() && what.iter().all(|w| w == "md_external_metadata"),
+        "{:?}",
+        b.problems
+    );
+    assert!(
+        b.problems
+            .iter()
+            .any(|p| p.starts_with("md array md126: firmware RAID (metadata external:/md127/0")),
+        "{:?}",
+        b.problems
+    );
+    // The neighbours: the same arrays with native metadata.
+    for meta in ["1.2", "0.90"] {
+        let native = crate::json::parse(
+            &v.compact()
+                .replace("external:/md127/0", meta)
+                .replace("external:imsm", meta),
+        )
+        .unwrap();
+        let b = planned(&native);
+        assert!(
+            !unsupported(&b).iter().any(|w| w == "md_external_metadata"),
+            "{meta}: {:?}",
+            b.problems
+        );
+    }
+}
+
+/// XFS on sdb1, its realtime section (if RT) on sdc1.
+fn xfs_rt_dump(rt: bool) -> Value {
+    let opts = if rt { "rtdev=/dev/sdc1" } else { "defaults" };
+    let t = machine(
+        "b2-xfsrt",
+        &format!("/dev/sdb1 /big xfs {opts} 0 0\n"),
+        &format!(
+            "23 22 8:17 / /big rw - xfs /dev/sdb1 rw{}\n",
+            if rt { ",rtdev=/dev/sdc1" } else { "" }
+        ),
+    );
+    let mut x = xfs::sample::image("big");
+    x[8..16].copy_from_slice(&16384u64.to_be_bytes());
+    x[84..88].copy_from_slice(&4096u32.to_be_bytes());
+    x[96..100].copy_from_slice(&2560u32.to_be_bytes());
+    if rt {
+        x[16..24].copy_from_slice(&16384u64.to_be_bytes());
+        x[24..32].copy_from_slice(&1024u64.to_be_bytes());
+        x[80..84].copy_from_slice(&16u32.to_be_bytes());
+    }
+    let big = mbr_disk(&x);
+    let rtdisk = mbr_disk(&[]);
+    t.disk("sdb", "8:16", &big, 512)
+        .partition("sdb", "sdb1", "8:17", 1, START, SECTORS, &big)
+        .disk("sdc", "8:32", &rtdisk, 512)
+        .partition("sdc", "sdc1", "8:33", 1, START, SECTORS, &rtdisk);
+    run(&t, true, FakeRunner::default())
+}
+
+/// probe-5 (B2): an XFS with a realtime section is warned of at dump and
+/// refused at load (`unsupported`, `xfs_realtime`); one without isn't.
+#[test]
+fn b2_xfs_realtime_is_warned_at_dump_and_refused_at_load() {
+    let v = xfs_rt_dump(true);
+    let w = warnings(&v);
+    assert!(
+        w.iter().any(|l| l.starts_with("sdb1 holds an XFS with a realtime section (16384 blocks, on a realtime device of its own): bko-holt load can't make an XFS realtime section, and refuses to restore this filesystem")),
+        "{w:#?}"
+    );
+    let b = planned(&v);
+    assert_eq!(unsupported(&b), ["xfs_realtime"], "{:?}", b.problems);
+    assert!(
+        b.problems
+            .iter()
+            .any(|p| p.starts_with("sdb1: its XFS has a realtime section (16384 blocks")),
+        "{:?}",
+        b.problems
+    );
+    // The neighbour: ordinary XFS.
+    let v = xfs_rt_dump(false);
+    assert!(
+        !warnings(&v).iter().any(|l| l.contains("realtime")),
+        "{:?}",
+        warnings(&v)
+    );
+    let b = planned(&v);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(lines(&b, Stage::Format).contains("mkfs.xfs"));
+}

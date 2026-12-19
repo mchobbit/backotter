@@ -13272,14 +13272,16 @@ fn audit_b6_recheck_unlisted_mounts_beside_a_reformat() {
 }
 
 /// r2bugreport-4: an old dump (no `boot.package_db`) of an rpm-family
-/// system whose package list has none of its family's kernel packages
-/// (read from dpkg's or pacman's database, installed beside rpm's) is
-/// refused before anything is written; the corpus's own dumps, the same
-/// dump made by this bko-holt, and PCLinuxOS's (whose kernel packages the
-/// list never records) are not.
+/// system whose package list has none of the names an rpm database of the
+/// family records (read from dpkg's or pacman's database, installed beside
+/// rpm's) is refused before anything is written.  The corpus's own dumps,
+/// an old dump of a machine whose kernel flavour the list didn't record
+/// then (openSUSE's kernel-default-base or kernel-longterm, EL's
+/// kernel-64k-core, Mageia's kernel-linus-latest), the same dump made by
+/// this bko-holt, and PCLinuxOS's are not.
 #[test]
 fn an_old_dumps_foreign_package_list_is_refused() {
-    const WHY: &str = "the dump's package list (boot.packages) has no ";
+    const WHY: &str = "the dump's package list (boot.packages) has none of the packages ";
     let read = |g: &str| {
         crate::json::parse(
             &std::fs::read_to_string(format!(
@@ -13297,6 +13299,15 @@ fn an_old_dumps_foreign_package_list_is_refused() {
             .filter(|p| p.starts_with(WHY))
             .collect::<Vec<_>>()
     };
+    let with = |v: &Value, names: &[&str]| {
+        let mut v = v.clone();
+        let mut o = crate::json::Obj::new();
+        for n in names {
+            o = o.set(n, "1-1");
+        }
+        v.at_mut(&["boot"]).unwrap().put("packages", o.build());
+        v
+    };
     let without = |v: &Value, names: &[&str]| {
         let mut v = v.clone();
         if let Some(Value::Obj(o)) = v.at_mut(&["boot", "packages"]) {
@@ -13304,39 +13315,71 @@ fn an_old_dumps_foreign_package_list_is_refused() {
         }
         v
     };
-    for (g, kernel) in [
-        ("fedora44-uefi", "kernel-core"),
-        ("rocky10", "kernel-core"),
-        ("leap16", "kernel-default"),
-        ("tumbleweed", "kernel-default"),
-        ("mageia10", "kernel-desktop-latest"),
+    let kernels = [
+        "kernel-core",
+        "kernel-modules",
+        "kernel-default",
+        "kernel-desktop-latest",
+    ];
+    for (g, flavour) in [
+        ("fedora44-uefi", "kernel-rt-core"),
+        ("rocky10", "kernel-64k-core"),
+        ("leap16", "kernel-default-base"),
+        ("tumbleweed", "kernel-longterm"),
+        ("mageia10", "kernel-linus-latest"),
     ] {
         let v = read(g);
         assert_eq!(why(&v), Vec::<String>::new(), "{g}");
-        // dpkg's list on Fedora: nothing of rpm's.
-        let empty = {
-            let mut e = v.clone();
-            e.at_mut(&["boot"])
-                .unwrap()
-                .put("packages", crate::json::Obj::new().build());
-            e
-        };
-        let w = why(&empty);
-        assert_eq!(w.len(), 1, "{g}: {w:?}");
-        assert!(w[0].contains(kernel), "{g}: {w:?}");
-        assert_eq!(why(&without(&v, &[kernel])).len(), 1, "{g}");
-        // The same list from this bko-holt's dump, which says where it
-        // came from: a system with no kernel package is the source's own.
-        let mut new = without(&v, &[kernel]);
+        // dpkg's list on Fedora (empty), or pacman's (Arch's names): none
+        // of rpm's.
+        for foreign in [&[][..], &["grub", "linux", "mkinitcpio", "e2fsprogs"][..]] {
+            let w = why(&with(&v, foreign));
+            assert_eq!(w.len(), 1, "{g} {foreign:?}: {w:?}");
+            assert!(w[0].contains("dracut"), "{g}: {w:?}");
+        }
+        // An old dump of a machine with another kernel flavour: its list,
+        // which didn't record that kernel then, is rpm's all the same.
+        assert_eq!(why(&without(&v, &kernels)), Vec::<String>::new(), "{g}");
+        let mut other = without(&v, &kernels);
+        other
+            .at_mut(&["boot", "packages"])
+            .unwrap()
+            .put(flavour, "1-1");
+        assert_eq!(why(&other), Vec::<String>::new(), "{g} {flavour}");
+        assert_eq!(
+            why(&with(&v, &[flavour])),
+            Vec::<String>::new(),
+            "{g} {flavour}"
+        );
+        // The same empty list from this bko-holt's dump, which says where
+        // it came from: the source's own.
+        let mut new = with(&v, &[]);
         new.at_mut(&["boot"]).unwrap().put("package_db", "rpm");
         assert_eq!(why(&new), Vec::<String>::new(), "{g}");
     }
-    // PCLinuxOS's kernels carry their version in their names, so its old
-    // dumps list none; ostree and transactional systems remake no
-    // initramfs.
+    // Every kernel flavour of the family is a name the list records now.
+    for k in [
+        "kernel-core",
+        "kernel-64k-core",
+        "kernel-rt-core",
+        "kernel-debug-core",
+        "kernel-modules",
+        "kernel-default",
+        "kernel-default-base",
+        "kernel-longterm",
+        "kernel-64kb",
+        "kernel-rt",
+        "kernel-kvmsmall",
+        "kernel-desktop-latest",
+        "kernel-server-latest",
+        "kernel-linus-latest",
+    ] {
+        assert!(crate::boot::PACKAGES.contains(&k), "{k}");
+    }
+    // PCLinuxOS's old dumps are left out; ostree and transactional systems
+    // remake no initramfs.
     for g in ["pclinuxos", "kinoite44", "microos"] {
         let v = read(g);
-        let v = without(&v, &["kernel-core", "kernel-default"]);
-        assert_eq!(why(&v), Vec::<String>::new(), "{g}");
+        assert_eq!(why(&with(&v, &[])), Vec::<String>::new(), "{g}");
     }
 }

@@ -744,6 +744,59 @@ pub(crate) const PACKAGES: &[&str] = &[
     // whose names carry their version (kernel-V-pclosN).  A name no other
     // guest has (docs/design/pclinuxos.md).
     "nash",
+    // The rpm families' other kernel flavours ("kernel-core",
+    // "kernel-modules", "kernel-default" and Mageia's -latest above):
+    // Fedora's and EL's real-time, 64k-page and debug kernels, openSUSE's
+    // base, longterm, 64k-page, real-time and small-VM kernels, Mageia's
+    // kernel-linus (r2bugreport-4: load's guard against an old dump's
+    // foreign list).  Names no guest's dump has, so no fingerprint
+    // changes.
+    "kernel-rt-core",
+    "kernel-64k-core",
+    "kernel-debug-core",
+    "kernel-default-base",
+    "kernel-longterm",
+    "kernel-64kb",
+    "kernel-rt",
+    "kernel-kvmsmall",
+    "kernel-linus-latest",
+];
+
+/// The names of PACKAGES an rpm database of Fedora and its rebuilds,
+/// openSUSE or Mageia lists, and neither dpkg's nor pacman's on such a
+/// system: its GRUB 2, shim, SELinux policy, bootloader-utils, dracut and
+/// kernels.  Every rpm list of those has some; a list with none came from
+/// another package manager (r2bugreport-4, load::commands'
+/// `foreign_package_list`).
+pub(crate) const RPM_FAMILY_PACKAGES: &[&str] = &[
+    "grub2",
+    "grub2-common",
+    "grub2-pc",
+    "grub2-efi",
+    "grub2-efi-x64",
+    "grub2-efi-aa64",
+    "grub2-i386-pc",
+    "grub2-x86_64-efi",
+    "grub2-tools",
+    "shim-x64",
+    "shim-aa64",
+    "selinux-policy-targeted",
+    "bootloader-utils",
+    "dracut",
+    "kernel-core",
+    "kernel-rt-core",
+    "kernel-64k-core",
+    "kernel-debug-core",
+    "kernel-modules",
+    "kernel-default",
+    "kernel-default-base",
+    "kernel-longterm",
+    "kernel-64kb",
+    "kernel-rt",
+    "kernel-kvmsmall",
+    "kernel-desktop-latest",
+    "kernel-server-latest",
+    "kernel-linus-latest",
 ];
 
 /// debconf answers from /var/cache/debconf/config.dat whose names start with
@@ -772,6 +825,18 @@ pub(crate) fn parse_debconf(text: &str, prefixes: &[&str]) -> Vec<(String, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each name RPM_FAMILY_PACKAGES looks for is one dump records.
+    #[test]
+    fn rpm_family_packages_are_recorded() {
+        for n in RPM_FAMILY_PACKAGES {
+            assert!(PACKAGES.contains(n), "{n}");
+        }
+        let mut all = PACKAGES.to_vec();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), PACKAGES.len());
+    }
     use crate::sys::FakeRunner;
     use crate::testutil::Tree;
 

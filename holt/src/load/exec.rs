@@ -1019,6 +1019,18 @@ fn asks_restore_help(c: &Cmd) -> bool {
     c.argv.iter().any(|a| a.contains(" restore --help > "))
 }
 
+/// Close's read-back after a stop before everything was made: close's row
+/// (STATE, WHY) says only that things aren't made, never that anything is
+/// open ("not made: ..." is its word for that alone), and FORMAT, format's
+/// row as close began, says the making wasn't done either.  Close then did
+/// its part.  A "not made" where format read done stays close's failure
+/// (A14, r2stacks-2).
+fn closed_before_made(state: State, why: &str, format: State) -> bool {
+    state == State::NotDone
+        && why.starts_with("not made: ")
+        && matches!(format, State::NotDone | State::Partly)
+}
+
 fn state_of(layout: &Layout, opts: &Options, sys: &Sys, s: Stage) -> (State, String) {
     let (rows, _) = status::rows(layout, opts, sys);
     // open's read-back is assemble's row: every node there, every pool in.
@@ -1520,6 +1532,11 @@ fn run_core(
         // Partition's names each target's size and kernel identity too,
         // for the erase gate's rerun exemption (Batch 6 concern 2).
         let unfinishing = matches!(s, Stage::Partition | Stage::Assemble | Stage::Format);
+        // Format's row as close begins, with what's open still open (once
+        // closed, pools and volumes can't be looked into, and format's row
+        // reads partly after any close): `closed_before_made`.
+        let format_before = (s == Stage::Close && opts.commit)
+            .then(|| state_of(layout, opts, sys, Stage::Format).0);
         let umark = if s == Stage::Partition {
             status::partition_unfinished_text(layout, &p.mapping, &p.system, sys)
         } else {
@@ -1734,10 +1751,24 @@ fn run_core(
                                 format!("--erase {path}")
                             })
                             .collect();
-                        err += &format!(
-                            "bko-holt load: assemble: it can't make again what an earlier run of it made; to start again, run --only partition with {}, which lets go of that and wipes it\n",
-                            erase.join(" ")
-                        );
+                        // A pool it made stays imported, holds nothing in
+                        // sysfs for the partition stage to let go of, and
+                        // is load's own (the plan refuses it, naming
+                        // close): close exports it first (open-findings-A
+                        // 2, exec-3's reguid stop).
+                        if p.built.pools.is_empty() {
+                            err += &format!(
+                                "bko-holt load: assemble: it can't make again what an earlier run of it made; to start again, run --only partition with {}, which lets go of that and wipes it\n",
+                                erase.join(" ")
+                            );
+                        } else {
+                            err += &format!(
+                                "bko-holt load: assemble: it can't make again what an earlier run of it made; to start again, run --only close, which exports the {} it made ({}), then --only partition with {}, which wipes it\n",
+                                if p.built.pools.len() == 1 { "pool" } else { "pools" },
+                                p.built.pools.join(", "),
+                                erase.join(" ")
+                            );
+                        }
                     }
                     // Format run again makes its filesystems anew (each
                     // mkfs forces), but not a ZFS dataset the earlier
@@ -1852,7 +1883,32 @@ fn run_core(
         } else {
             state_of(layout, opts, sys, s)
         };
-        if !matches!(st, State::Done | State::Nothing) {
+        // Close after a stop before everything was made (a stop or failure
+        // in assemble or format, then `--only close`, bko-rescue's Start
+        // again's first run): its row wants everything made as well as
+        // nothing open, and says "not made" only when nothing of load's is
+        // open.  When format's row as close began said the making wasn't
+        // done either, close did its part: a note, not a failure
+        // (open-findings-A 2, exec-3's reguid stop).  Where format read
+        // done, close's "not made" is still a failure (A14, r2stacks-2).
+        if format_before.is_some_and(|f| closed_before_made(st, &why, f)) {
+            let erase: Vec<String> = disks
+                .iter()
+                .map(|d| {
+                    let path = p
+                        .system
+                        .disk(d)
+                        .map_or_else(|| format!("/dev/{d}"), super::target::TargetDisk::path);
+                    format!("--erase {path}")
+                })
+                .collect();
+            let note = format!(
+                "close: nothing of load's is open now, but the restore isn't made ({why}; format wasn't done as close began); to start again, run --only partition with {}",
+                erase.join(" ")
+            );
+            log_line(&mut log, &format!("note: {note}"));
+            err += &format!("bko-holt load: {note}\n");
+        } else if !matches!(st, State::Done | State::Nothing) {
             let msg = format!(
                 "{} ran, but the disks don't show it done: {}{}",
                 s.name(),
@@ -3561,6 +3617,15 @@ mod tests {
         );
     }
 
+    /// Whether C is close's unmount of the tree at /mnt/bko-target (umount
+    /// --recursive, behind a mountpoint check).
+    fn closes_the_tree(c: &Cmd) -> bool {
+        c.argv.first().is_some_and(|a| a == "sh")
+            && c.argv.last().is_some_and(|a| {
+                a.starts_with("if mountpoint -q /mnt/bko-target; then umount --recursive /mnt/bko-target;")
+            })
+    }
+
     // ---- --through after a stage that did not finish ----------------------
 
     /// A corpus guest's dump.
@@ -4150,6 +4215,180 @@ mod tests {
             lost.is_empty(),
             "steps after the structure are skipped for good: {lost:#?}"
         );
+    }
+
+    /// Audit exec-3's reguid way out (open-findings-A 2; VM z-H): debian13-zfs
+    /// stopped in assemble after `zpool create`, rpool imported under
+    /// --target.  The hint named `--only partition --erase`, which planned
+    /// clean and then failed at wipefs ("Device or resource busy": the pool
+    /// takes no holders and was never let go of).  Now the hint names
+    /// `--only close` first, `--only partition --erase` before it is refused
+    /// with nothing run, and after close has exported the pool the same run
+    /// wipes and partitions the disk.
+    #[test]
+    fn a_stop_in_zfs_assemble_has_a_way_out_without_a_reboot() {
+        use crate::sys::FakeRunner;
+        let l = corpus_layout("debian13-zfs");
+        let d = l.disk("vda").unwrap();
+        let (t, s) = blank_rescue("load-exec-reguid-out", d.size_bytes / 512);
+        let sig = d.table.as_ref().unwrap().id.clone().unwrap();
+        let sig = u32::from_str_radix(sig.trim_start_matches("0x"), 16).unwrap();
+        let mut mbr = vec![0u8; 512];
+        mbr[440..444].copy_from_slice(&sig.to_le_bytes());
+        for (slot, p) in d.parts.iter().enumerate() {
+            let (start, n) = (p.start_lba as u32, p.sectors as u32);
+            crate::parttable::build::mbr_entry(&mut mbr, slot, 0, 0x83, start, n);
+        }
+        // The pool load made, while it's imported (wipefs then can't have
+        // the disk).
+        let imported = Cell::new(false);
+        let wiped = Cell::new(0);
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            let all = c.argv.join(" ");
+            if c.argv.first().is_some_and(|p| p == "wipefs") {
+                if imported.get() {
+                    return Err("wipefs: error: /dev/vdb: probing initialization failed: Device or resource busy".to_string());
+                }
+                wiped.set(wiped.get() + 1);
+            }
+            if c.argv.first().is_some_and(|p| p == "sfdisk") {
+                t.file("/dev/vdb", &mbr);
+                for p in &d.parts {
+                    let b = format!("/sys/block/vdb/vdb{}", p.number);
+                    t.file(&format!("{b}/dev"), format!("253:{}\n", 16 + p.number))
+                        .file(&format!("{b}/partition"), format!("{}\n", p.number))
+                        .file(&format!("{b}/start"), format!("{}\n", p.start_lba))
+                        .file(&format!("{b}/size"), format!("{}\n", p.sectors))
+                        .dir(&format!("{b}/holders"))
+                        .file(&format!("/dev/vdb{}", p.number), "");
+                }
+            }
+            if all.starts_with("zpool create ") {
+                imported.set(true);
+            }
+            if all.starts_with("zpool reguid -g ") {
+                return Err("this step failed".to_string());
+            }
+            Ok(Vec::new())
+        };
+        let a = opts_of(&["--map", "vda=vdb", "--through", "assemble", "--commit"]);
+        let (code, out, err) = run_with(&l, &a, &s, &[Stage::Partition, Stage::Assemble], &step);
+        assert_eq!(code, EXIT_FAILED, "{out}{err}");
+        assert!(
+            err.contains("bko-holt load: assemble: it can't make again what an earlier run of it made; to start again, run --only close, which exports the pool it made (rpool), then --only partition with --erase /dev/vdb, which wipes it\n"),
+            "{err}"
+        );
+        assert_eq!(wiped.get(), 1);
+
+        // rpool imported under --target, as zpool create left it.
+        let with_pool = Sys::new(
+            t.root(),
+            Box::new(
+                FakeRunner::default()
+                    .with("/usr/sbin/rustic-bko --version", "rustic 0.12.0+backotter.4\n")
+                    .with("zpool list -H -o name,altroot", "rpool\t/mnt/bko-target\n")
+                    .with(
+                        "zpool status -P",
+                        "  pool: rpool\n state: ONLINE\nconfig:\n\n\tNAME         STATE     READ WRITE CKSUM\n\trpool        ONLINE       0     0     0\n\t  /dev/vdb3  ONLINE       0     0     0\n\nerrors: No known data errors\n",
+                    ),
+            ),
+            true,
+        );
+        let again = opts_of(&["--map", "vda=vdb", "--only", "partition", "--erase", "/dev/vdb", "--commit"]);
+        let (code, out, err) = run_with(&l, &again, &with_pool, &[Stage::Partition], &step);
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}{err}");
+        assert!(
+            format!("{out}{err}").contains("`--only close` first lets go of it"),
+            "{out}{err}"
+        );
+        assert_eq!(wiped.get(), 1, "nothing runs: {out}{err}");
+
+        // --only close: it exports rpool, and nothing else of load's is
+        // open; format never ran, so close's "not made" is a note, exit 0
+        // (bko-rescue's Start again runs it first, and stops on a failure).
+        let close = opts_of(&["--map", "vda=vdb", "--only", "close", "--commit"]);
+        let exported = Cell::new(false);
+        let close_step = |c: &Cmd, f: &mut Option<std::fs::File>, x: &Sys| {
+            if c.argv.join(" ").contains("zpool export rpool") {
+                exported.set(true);
+                imported.set(false);
+            }
+            step(c, f, x)
+        };
+        let (code, out, err) = run_with(&l, &close, &s, &[Stage::Close], &close_step);
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert!(exported.get(), "{out}{err}");
+        assert!(
+            err.contains("bko-holt load: close: nothing of load's is open now, but the restore isn't made (not made: /dev/vdb1, /dev/vdb2, /dev/vdb3; format wasn't done as close began); to start again, run --only partition with --erase /dev/vdb\n"),
+            "{err}"
+        );
+
+        // After --only close: rpool exported, and the same run goes through.
+        assert!(!imported.get());
+        let (code, out, err) = run_with(&l, &again, &s, &[Stage::Partition], &step);
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert_eq!(wiped.get(), 2);
+    }
+
+    /// Close's read-back takes "not made" as close's part done only while
+    /// format's row says the making isn't done: never "still open", never
+    /// where format reads done (A14's set-aside pool, r2stacks-2's NTFS).
+    #[test]
+    fn close_before_everything_was_made_is_close_done_only_then() {
+        let nm = "not made: /dev/vdb1";
+        assert!(closed_before_made(State::NotDone, nm, State::NotDone));
+        assert!(closed_before_made(State::NotDone, nm, State::Partly));
+        assert!(!closed_before_made(State::NotDone, nm, State::Done));
+        assert!(!closed_before_made(State::NotDone, nm, State::Nothing));
+        assert!(!closed_before_made(State::NotDone, nm, State::Unknown));
+        assert!(!closed_before_made(State::NotDone, "still open", State::NotDone));
+        assert!(!closed_before_made(State::NotDone, "", State::NotDone));
+        assert!(!closed_before_made(State::Partly, nm, State::NotDone));
+    }
+
+    /// The neighbour in a run: a restored tree, format's file systems made
+    /// as close begins; close lets go of it, and a partition then shows
+    /// nothing of the source's (here: its swap signature gone).  Close's
+    /// read-back still fails: format read done as close began.
+    #[test]
+    fn close_after_a_made_restore_still_fails_on_what_isnt_there() {
+        let (t, s, l) = restored("load-exec-close-unmade", "/usr/sbin/rustic-bko");
+        let with_uuid = |mut img: Vec<u8>, at: usize, uuid: &str| {
+            let hex: String = uuid.chars().filter(|c| *c != '-').collect();
+            for i in 0..16 {
+                img[at + i] = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+            }
+            img
+        };
+        t.file(
+            "/dev/vdb1",
+            with_uuid(crate::probe::ext::sample::image(0, 0, 0, ""), 1024 + 104, "0b0e2c6e-1111-4222-8333-444455556666"),
+        );
+        t.file(
+            "/dev/vdb2",
+            with_uuid(crate::probe::misc::sample::swap(16, ""), 1036, "5e5e5e5e-0000-4000-8000-000000000002"),
+        );
+        t.file(
+            "/dev/vdb3",
+            with_uuid(crate::probe::btrfs::sample::image("", 0), 0x10020, "b7b7b7b7-0000-4000-8000-000000000003"),
+        );
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let o = opts_of(&["--map", "vda=vdb", "--only", "close", "--commit"]);
+        assert_eq!(state_of(&lay, &o, &s, Stage::Format).0, State::Done);
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            if closes_the_tree(c) {
+                t.file("/proc/self/mountinfo", "");
+                t.file("/dev/vdb2", vec![0u8; 65536]);
+            }
+            Ok(Vec::new())
+        };
+        let (code, out, err) = run_with(&lay, &o, &s, &[Stage::Close], &step);
+        assert_eq!(code, EXIT_FAILED, "{out}{err}");
+        assert!(
+            err.contains("bko-holt load: close ran, but the disks don't show it done: not done (not made: /dev/vdb2)\n"),
+            "{err}"
+        );
+        assert!(!err.contains("nothing of load's is open now"), "{err}");
     }
 
     // ---- the copy marks (RT10e, J10) --------------------------------------
@@ -7964,7 +8203,7 @@ mod tests {
                     t.file("/proc/self/mountinfo", "36 35 0:50 / /mnt/bko-target rw - btrfs /dev/vdb3 rw\n37 36 253:17 / /mnt/bko-target/boot rw - ext4 /dev/vdb1 rw\n");
                 }
                 // Close's, the whole tree.
-                if c.argv == ["umount", "--recursive", "/mnt/bko-target"] {
+                if closes_the_tree(c) {
                     t.file("/proc/self/mountinfo", "");
                 }
                 mkfs_leaves(&t, &l, c);
@@ -8542,7 +8781,7 @@ mod tests {
             if c.argv.first().map(String::as_str) == Some("mount") {
                 t.file("/proc/self/mountinfo", "36 35 0:50 / /mnt/bko-target rw - btrfs /dev/vdb3 rw\n37 36 253:17 / /mnt/bko-target/boot rw - ext4 /dev/vdb1 rw\n");
             }
-            if c.argv == ["umount", "--recursive", "/mnt/bko-target"] {
+            if closes_the_tree(c) {
                 t.file("/proc/self/mountinfo", "");
             }
             if c.archiver {
@@ -8662,7 +8901,7 @@ mod tests {
             if c.argv.first().map(String::as_str) == Some("mount") {
                 t.file("/proc/self/mountinfo", "36 35 0:50 / /mnt/bko-target rw - btrfs /dev/vdb3 rw\n37 36 253:17 / /mnt/bko-target/boot rw - ext4 /dev/vdb1 rw\n");
             }
-            if c.argv == ["umount", "--recursive", "/mnt/bko-target"] {
+            if closes_the_tree(c) {
                 t.file("/proc/self/mountinfo", "");
             }
             Ok(Vec::new())

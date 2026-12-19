@@ -4158,7 +4158,14 @@ fn mount_restore_boot_close() {
         bt.contains("chroot /mnt/bko-target env LANG=C update-grub\n"),
         "{bt}"
     );
-    assert!(text(b.stage(Stage::Close)).starts_with("umount --recursive /mnt/bko-target\n"));
+    // The tree's umount --recursive, unless nothing is mounted there.
+    let cl = text(b.stage(Stage::Close));
+    let first = cl.lines().find(|l| !l.starts_with('#')).unwrap_or_default();
+    assert!(
+        first.starts_with("sh -c 'if mountpoint -q /mnt/bko-target; then umount --recursive /mnt/bko-target; else ")
+            && first.ends_with(" umount-tree /mnt/bko-target; fi'"),
+        "{cl}"
+    );
     let none = built(&[]);
     assert!(text(none.stage(Stage::Restore)).contains("no --repo"));
 }
@@ -11297,6 +11304,321 @@ esac"#
         again(&format!("close again after {pool}'s export failed once"));
     }
     assert!(broken.is_empty(), "{}", broken.join("\n"));
+}
+
+/// r2rerun-1's neighbours (open-findings-A 2), Ubuntu's ZFS root, its close
+/// stage run by sh over fakes that log each call: a close with everything
+/// there unmounts the tree with `umount --recursive` and exports both pools,
+/// as before; a close run again after it does nothing and ends 0; a tree
+/// that's busy fails the stage at its first command, loudly, before any
+/// pool is touched, and a pool that stays busy fails it after its tries.
+#[test]
+fn close_again_is_quiet_and_close_of_a_busy_tree_or_pool_is_loud() {
+    let t = crate::testutil::TempDir::new("close-neighbours");
+    let d = t.path().display().to_string();
+    let (tmp, target) = (t.path().join("tmp"), format!("{d}/target"));
+    let b = built_from(&corpus_json("ubuntu26-zfs"), &["--target", &target]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let exe = std::env::current_exe().unwrap().display().to_string();
+    let script = format!(
+        "set -e\n{}",
+        text(b.stage(Stage::Close)).replace(&exe, "bko-holt-fake")
+    );
+    let log = format!("{d}/calls");
+    let bin = fakes(
+        t.path(),
+        &[
+            (
+                "umount",
+                format!(
+                    r#"echo "umount $*" >>{log}
+for at; do :; done
+[ ! -e {d}/busy-tree ] || {{ echo "umount: $at: target is busy." >&2; exit 32; }}
+[ -e {d}/mounted ] || {{ echo "umount: $at: not mounted." >&2; exit 32; }}
+rm {d}/mounted"#
+                ),
+            ),
+            (
+                "zpool",
+                format!(
+                    r#"echo "zpool $*" >>{log}
+for p; do :; done
+[ -e {d}/pool-$p ] || {{ echo "cannot open '$p': no such pool" >&2; exit 1; }}
+case $1 in
+export) [ ! -e {d}/busy-$p ] || {{ echo "cannot export '$p': pool is busy" >&2; exit 1; }}
+    rm {d}/pool-$p ;;
+esac"#
+                ),
+            ),
+            ("mountpoint", format!("[ -e {d}/mounted ]")),
+            (
+                "bko-holt-fake",
+                format!(
+                    "echo \"bko-holt $*\" >>{log}\n[ \"$1\" != umount-tree ] || [ ! -e {d}/mounted ] || rm {d}/mounted"
+                ),
+            ),
+            ("zfs", String::new()),
+            ("udevadm", String::new()),
+            ("nsenter", String::new()),
+            ("sleep", String::new()),
+        ],
+    );
+    let there = |f: &str| t.path().join(f).exists();
+    let put = |f: &str| std::fs::write(t.path().join(f), "").unwrap();
+    let gone = |f: &str| {
+        let _ = std::fs::remove_file(t.path().join(f));
+    };
+    // Each close: its exit, stderr, and the calls it made.
+    let close = || {
+        gone("calls");
+        let o = run_script(&script, &bin, t.path(), &tmp, None);
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+            calls,
+        )
+    };
+    let closed = || !there("mounted") && !there("pool-rpool") && !there("pool-bpool");
+
+    // A normal close: the tree mounted, both pools imported.
+    put("mounted");
+    put("pool-rpool");
+    put("pool-bpool");
+    let (ok, err, calls) = close();
+    assert!(ok && closed(), "{err}\n{calls}\n{script}");
+    assert!(
+        calls.contains(&format!("umount --recursive {target}\n"))
+            && !calls.contains("umount-tree")
+            && calls.contains("zpool export rpool\n")
+            && calls.contains("zpool export bpool\n"),
+        "{calls}"
+    );
+
+    // Close run again after it: nothing to do, nothing done, 0.
+    let (ok, err, calls) = close();
+    assert!(ok && closed(), "close again: {err}\n{calls}");
+    assert!(
+        !calls.contains("umount ") && !calls.contains("zpool export"),
+        "close again acts on what's closed: {calls}"
+    );
+
+    // The tree busy: the first command fails the stage; no pool is touched.
+    put("mounted");
+    put("pool-rpool");
+    put("pool-bpool");
+    put("busy-tree");
+    let (ok, err, calls) = close();
+    assert!(
+        !ok && err.contains(&format!("umount: {target}: target is busy.")),
+        "a busy tree: {err}\n{calls}"
+    );
+    assert!(
+        there("mounted") && there("pool-rpool") && there("pool-bpool"),
+        "{calls}"
+    );
+    assert!(!calls.contains("zpool"), "{calls}");
+    gone("busy-tree");
+    let (ok, err, _) = close();
+    assert!(ok && closed(), "the tree no longer busy: {err}");
+
+    // A pool that stays busy, nothing mounted (a stop in format): the
+    // export is tried five times and the stage fails; the other pool is
+    // left imported for the next close.
+    put("pool-rpool");
+    put("pool-bpool");
+    put("busy-rpool");
+    let (ok, err, calls) = close();
+    assert!(
+        !ok && err.contains("cannot export 'rpool': pool is busy"),
+        "a busy pool: {err}\n{calls}"
+    );
+    assert_eq!(calls.matches("zpool export rpool\n").count(), 5, "{calls}");
+    assert!(there("pool-rpool") && there("pool-bpool"), "{calls}");
+    gone("busy-rpool");
+    let (ok, err, _) = close();
+    assert!(ok && closed(), "the pool no longer busy: {err}");
+}
+
+/// r2rerun-1 on md, LUKS and LVM (open-findings-A 2): debian13-stack's
+/// close (its VG on md1_crypt, LUKS on md/1, md/0 for /boot), run by sh over
+/// fakes.  Assemble that failed after making the arrays and before opening
+/// LUKS leaves nothing mounted, no mapping and no group: close stops the
+/// arrays and ends 0.  A normal close, and close run again, as before and
+/// quiet; a mapping still in use fails it, the arrays left running.
+#[test]
+fn close_after_a_partial_assemble_of_md_luks_and_lvm() {
+    let t = crate::testutil::TempDir::new("close-stack");
+    let d = t.path().display().to_string();
+    let (tmp, target) = (t.path().join("tmp"), format!("{d}/target"));
+    let l = Layout::from_json(crate::json::parse(&corpus_json("debian13-stack")).unwrap()).unwrap();
+    let o = match crate::load::parse_args(&["l.json".into(), "--target".into(), target.clone()])
+        .unwrap()
+    {
+        crate::load::Parsed::Run(o) => o,
+        _ => unreachable!(),
+    };
+    let m = Mapping {
+        pairs: vec![("vda".into(), "vdb".into()), ("vdb".into(), "vdc".into())],
+        ..Mapping::default()
+    };
+    let b = build(&l, &o, &m);
+    let exe = std::env::current_exe().unwrap().display().to_string();
+    let script = format!(
+        "set -e\n{}",
+        text(b.stage(Stage::Close))
+            .replace(&exe, "bko-holt-fake")
+            .replace("/dev/md/", &format!("{d}/md-"))
+    );
+    for want in [
+        " --devices /dev/mapper/md1_crypt --activate n host-1-vg;",
+        "cryptsetup close md1_crypt",
+        &format!("mdadm --stop {d}/md-1"),
+        &format!("mdadm --stop {d}/md-0"),
+    ] {
+        assert!(script.contains(want), "{want}: {script}");
+    }
+    let log = format!("{d}/calls");
+    let bin = fakes(
+        t.path(),
+        &[
+            (
+                "umount",
+                format!(
+                    r#"echo "umount $*" >>{log}
+for at; do :; done
+[ -e {d}/mounted ] || {{ echo "umount: $at: not mounted." >&2; exit 32; }}
+rm {d}/mounted"#
+                ),
+            ),
+            ("mountpoint", format!("[ -e {d}/mounted ]")),
+            (
+                "bko-holt-fake",
+                format!(
+                    "echo \"bko-holt $*\" >>{log}\n[ \"$1\" != umount-tree ] || [ ! -e {d}/mounted ] || rm {d}/mounted"
+                ),
+            ),
+            (
+                "mdadm",
+                format!(
+                    r#"echo "mdadm $*" >>{log}
+[ "$1" = --stop ] || exit 0
+[ -e "$2" ] || {{ echo "mdadm: error opening $2: No such file or directory" >&2; exit 1; }}
+rm "$2""#
+                ),
+            ),
+            (
+                "cryptsetup",
+                format!(
+                    r#"echo "cryptsetup $*" >>{log}
+case $1 in
+status) [ -e {d}/open-$2 ] || {{ echo "/dev/mapper/$2 is inactive." ; exit 4; }} ;;
+close) [ ! -e {d}/busy-$2 ] || {{ echo "Device $2 is still in use." >&2; exit 5; }}
+    [ -e {d}/open-$2 ] || {{ echo "Device $2 not found" >&2; exit 4; }}
+    rm {d}/open-$2 ;;
+esac"#
+                ),
+            ),
+            (
+                "vgs",
+                format!(
+                    r#"echo "vgs $*" >>{log}
+for vg; do :; done
+[ -e {d}/open-md1_crypt ] && [ -e {d}/vg-$vg ] || {{ echo "Volume group \"$vg\" not found" >&2; exit 5; }}"#
+                ),
+            ),
+            (
+                "vgchange",
+                format!(
+                    r#"echo "vgchange $*" >>{log}
+for vg; do :; done
+[ -e {d}/open-md1_crypt ] && [ -e {d}/vg-$vg ] || {{ echo "Volume group \"$vg\" not found" >&2; exit 5; }}
+rm -f {d}/active-$vg"#
+                ),
+            ),
+            ("udevadm", String::new()),
+            ("nsenter", String::new()),
+            ("sleep", String::new()),
+        ],
+    );
+    let there = |f: &str| t.path().join(f).exists();
+    let put = |f: &str| std::fs::write(t.path().join(f), "").unwrap();
+    let close = || {
+        let _ = std::fs::remove_file(&log);
+        let o = run_script(&script, &bin, t.path(), &tmp, None);
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+            std::fs::read_to_string(&log).unwrap_or_default(),
+        )
+    };
+    let open_all = || {
+        for f in [
+            "mounted",
+            "md-0",
+            "md-1",
+            "open-md1_crypt",
+            "vg-host-1-vg",
+            "active-host-1-vg",
+        ] {
+            put(f);
+        }
+    };
+    let closed = || {
+        !["mounted", "md-0", "md-1", "open-md1_crypt", "active-host-1-vg"]
+            .iter()
+            .any(|f| there(f))
+    };
+
+    // A normal close: everything open.
+    open_all();
+    let (ok, err, calls) = close();
+    assert!(ok && closed(), "{err}\n{calls}\n{script}");
+    for want in [
+        "vgchange --devicesfile  --devices /dev/mapper/md1_crypt --activate n host-1-vg\n",
+        "cryptsetup close md1_crypt\n",
+        &format!("mdadm --stop {d}/md-1\n"),
+        &format!("mdadm --stop {d}/md-0\n"),
+        "bko-holt md-lbs ",
+    ] {
+        assert!(calls.contains(want), "{want}: {calls}");
+    }
+
+    // Close run again: nothing left to let go of, and 0.
+    let (ok, err, calls) = close();
+    assert!(ok && closed(), "close again: {err}\n{calls}");
+    assert!(
+        !calls.contains("vgchange ")
+            && !calls.contains("cryptsetup close")
+            && !calls.contains("mdadm --stop"),
+        "close again acts on what's closed: {calls}"
+    );
+
+    // Assemble failed after both arrays, before luksFormat: no mount, no
+    // mapping, no group.
+    put("md-0");
+    put("md-1");
+    let (ok, err, calls) = close();
+    assert!(ok && closed(), "after a partial assemble: {err}\n{calls}");
+    assert!(
+        calls.contains(&format!("mdadm --stop {d}/md-1\n"))
+            && calls.contains(&format!("mdadm --stop {d}/md-0\n")),
+        "{calls}"
+    );
+
+    // The mapping in use: close fails there, loudly; the arrays under it
+    // are left running.
+    open_all();
+    put("busy-md1_crypt");
+    let (ok, err, calls) = close();
+    assert!(
+        !ok && err.contains("Device md1_crypt is still in use."),
+        "a busy mapping: {err}\n{calls}"
+    );
+    assert!(there("md-0") && there("md-1") && there("open-md1_crypt"), "{calls}");
+    std::fs::remove_file(t.path().join("busy-md1_crypt")).unwrap();
+    let (ok, err, _) = close();
+    assert!(ok && closed(), "the mapping no longer in use: {err}");
 }
 
 /// Audit r2rerun-4: Try again and `--through` run the whole format stage

@@ -579,6 +579,7 @@ fn map_disks(layout: &Layout, opts: &Options, system: &System, sys: &Sys) -> Map
         }
     }
     let ours = layout_uuids(layout);
+    let pools = layout_pools(layout);
     let left_alone: Vec<&TargetDisk> = system
         .disks
         .iter()
@@ -712,7 +713,8 @@ fn map_disks(layout: &Layout, opts: &Options, system: &System, sys: &Sys) -> Map
             );
             continue;
         }
-        check_target(d, t, opts, &ours, &mut m, sys);
+        let own = loads_own(sys, system, opts, &pools, &t.b.name);
+        check_target(d, t, opts, &ours, own, &mut m, sys);
         m.pairs.push((d.name.clone(), t.b.name.clone()));
     }
     // A pool of the layout's name imported here, but not from the targets
@@ -2263,11 +2265,16 @@ pub fn layout_uuids(layout: &Layout) -> Vec<String> {
     out
 }
 
+/// OWN: load's own is on T (`loads_own`), from an earlier stage of this
+/// layout: a mount under --target, or one of the layout's pools imported
+/// there.  Neither need be in `in_use` (load's own mounts aren't, and a
+/// pool takes no holders), and wipefs can't have the disk while it's there.
 fn check_target(
     src: &Disk,
     t: &TargetDisk,
     opts: &Options,
     ours: &[String],
+    own: bool,
     m: &mut Mapping,
     sys: &Sys,
 ) {
@@ -2331,9 +2338,12 @@ fn check_target(
     // that's what status and the later stages expect to find.
     let is_ours = t.is_ours(src, ours);
     let erase = is_erased(opts, t, sys);
-    if !t.in_use.is_empty() && is_ours && erase {
+    if (!t.in_use.is_empty() || own) && is_ours && erase {
         // An earlier stage's, or the old system's on the source's own disk:
-        // release_holders says which.
+        // release_holders says which.  Load's own pool, imported after a
+        // stop in assemble, holds nothing in sysfs: without OWN the plan
+        // passed and wipefs failed, "busy" (audit exec-3's reguid stop,
+        // open-findings-A 2).
         m.ours_busy.push(t.b.name.clone());
     }
     if !t.in_use.is_empty() && !is_ours {
@@ -5160,6 +5170,115 @@ mod tests {
             ["vdb2 is a vdev of the imported pool rpool"]
         );
         assert!(held("/mnt/bko-target").is_empty());
+    }
+
+    /// Audit exec-3's reguid stop (open-findings-A 2): assemble made the
+    /// layout's pool on vdb2, imported under --target, and stopped.  A pool
+    /// takes no holders, so the disk never counted as busy: `--only
+    /// partition --erase` planned clean, and wipefs then failed, "Device or
+    /// resource busy".  It's load's own, as a mount under --target is: with
+    /// --erase, when the partition stage runs, refused, naming `--only
+    /// close`; once close has exported it, planned clean.  Neighbours: no
+    /// --erase; the stage done (this session's record) under --through; a
+    /// pool of that name imported elsewhere, the system's, let go of.
+    #[test]
+    fn loads_own_pool_on_a_target_named_with_erase_is_ours_busy() {
+        let t = tree();
+        t.file("/dev/vdb", own_table());
+        for (n, start, size) in [
+            (1u32, 2048u64, 1_953_792u64),
+            (2, 1_955_840, 3_905_536),
+            (3, 5_861_376, 27_693_056),
+        ] {
+            t.partition(
+                "vdb",
+                &format!("vdb{n}"),
+                &format!("253:{}", 16 + n),
+                n,
+                start,
+                size,
+                &[],
+            );
+        }
+        let j = sample::bios_mbr().replace(
+            "\"zfs\": {\"pools_from_labels\": [], \"tools\": null}",
+            "\"zfs\": {\"pools_from_labels\": [], \"tools\": {\"imported_pools\": [{\"name\": \"rpool\", \"vdevs\": {}}], \"datasets\": []}}",
+        );
+        assert_ne!(j, sample::bios_mbr());
+        let l = Layout::from_json(crate::json::parse(&j).unwrap()).unwrap();
+        // rpool imported with ALTROOT, or (None) not imported.
+        let sys = |altroot: Option<&str>| {
+            let r = FakeRunner::default();
+            let r = match altroot {
+                Some(a) => r
+                    .with("zpool list -H -o name,altroot", &format!("rpool\t{a}\n"))
+                    .with(
+                        "zpool status -P",
+                        "  pool: rpool\n state: ONLINE\nconfig:\n\n\tNAME        STATE     READ WRITE CKSUM\n\trpool       ONLINE       0     0     0\n\t  /dev/vdb2 ONLINE       0     0     0\n\nerrors: No known data errors\n",
+                    ),
+                None => r,
+            };
+            Sys::new(t.root(), Box::new(r), true)
+        };
+        let run = |s: &Sys, a: &[&str]| prepare(&l, &opts(a), s).mapping;
+        let only = ["--map", "vda=vdb", "--erase", "/dev/vdb", "--only", "partition"];
+        let erase = ["--map", "vda=vdb", "--erase", "/dev/vdb"];
+        let through = [
+            "--map",
+            "vda=vdb",
+            "--erase",
+            "/dev/vdb",
+            "--through",
+            "mount",
+        ];
+        let refusal = "vda -> /dev/vdb: the partition stage would wipe it, but load's own is on it, from an earlier stage (mounted under /mnt/bko-target, or a pool of the layout's imported there); `--only close` first lets go of it";
+
+        // Load's own pool: refused where the partition stage runs, nothing
+        // let go of (close exports it).
+        let own = sys(Some("/mnt/bko-target"));
+        for a in [&only[..], &erase] {
+            let m = run(&own, a);
+            assert_eq!(codes(&m), [ProblemCode::OursBusy], "{a:?}: {:?}", m.problems);
+            assert!(m.problems.join("\n").contains(refusal), "{a:?}: {:?}", m.problems);
+            assert!(m.release.is_empty(), "{a:?}: {:?}", m.release);
+        }
+        // Without --erase: no ours_busy, as before.
+        let m = run(&own, &["--map", "vda=vdb", "--only", "partition"]);
+        assert!(!codes(&m).contains(&ProblemCode::OursBusy), "{:?}", m.problems);
+        assert!(m.release.is_empty(), "{:?}", m.release);
+        // The stage done in this session: --through goes on from the pool,
+        // nothing refused or let go of.
+        let (d, system) = (l.disk("vda").unwrap(), scan(&own, &opts(&erase), &[]));
+        let vdb = system.disk("vdb").unwrap();
+        t.file(&table_record("vdb"), table_record_text(&l, d, vdb, &own));
+        let m = run(&own, &through);
+        assert!(
+            m.problems.is_empty() && m.release.is_empty(),
+            "{:?} {:?}",
+            m.problems,
+            m.release
+        );
+        // --only partition still runs it, so still refused.
+        assert_eq!(codes(&run(&own, &only)), [ProblemCode::OursBusy]);
+
+        // After --only close: the pool exported, nothing in the way.
+        let none = sys(None);
+        let m = run(&none, &only);
+        assert!(
+            m.problems.is_empty() && m.release.is_empty(),
+            "{:?} {:?}",
+            m.problems,
+            m.release
+        );
+
+        // The same name imported elsewhere: the system's, exported first.
+        let other = sys(Some("-"));
+        let m = run(&other, &only);
+        assert!(m.problems.is_empty(), "{:?}", m.problems);
+        assert_eq!(
+            m.release.iter().map(|x| &x.action).collect::<Vec<_>>(),
+            vec![&super::super::release::Action::Pool("rpool".into())]
+        );
     }
 
     /// One of the layout's UUIDs on a disk doesn't make the disk this

@@ -9085,6 +9085,62 @@ fn helpers() {
     assert_eq!(c.shell(), "cat > /run/x <<'EOF'\na\nEOF\n");
 }
 
+/// Assemble's steps for volume group VG on a BIOS sample's plan: close's
+/// steps (argv joined) and assemble's own.
+fn vg_plan(vg: &Value) -> (Vec<String>, Vec<Cmd>) {
+    let j = sample::bios_mbr();
+    let l = Layout::from_json(crate::json::parse(&j).unwrap()).unwrap();
+    let o = match crate::load::parse_args(&["l.json".to_string()]).unwrap() {
+        crate::load::Parsed::Run(o) => o,
+        _ => unreachable!(),
+    };
+    let m = Mapping::default();
+    let mut b = Builder {
+        layout: &l,
+        opts: &o,
+        names: Names {
+            layout: &l,
+            mapping: &m,
+            made: BTreeMap::new(),
+        },
+        problems: vec![],
+        notes: vec![],
+        codes: vec![],
+        note_codes: vec![],
+        closers: vec![],
+        openers: vec![],
+        kept: vec![],
+        pools: vec![],
+        filesystems: vec![],
+        datasets: vec![],
+        mount_points: vec![],
+        fam: None,
+        btrfs: BTreeMap::new(),
+        timeshift: BTreeMap::new(),
+        readonly_later: vec![],
+        be_mounts: vec![],
+        be_restored: vec![],
+        key_asks: vec![],
+        under: BTreeMap::new(),
+        accepted: BTreeSet::new(),
+        unmade: BTreeSet::new(),
+        own_first: None,
+        unlisted_btrfs_ways: vec![],
+        unlisted_globs: vec![],
+        grub_efi_written: None,
+    };
+    let mut out = vec![];
+    b.vg(vg, &mut out);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    (
+        b.closers
+            .iter()
+            .map(|c| c.argv.join(" "))
+            .collect::<Vec<_>>(),
+        out,
+    )
+}
+
 #[test]
 fn vg_text() {
     let vg = crate::json::parse(
@@ -9144,56 +9200,7 @@ fn vg_text() {
     assert!(!rt.contains("ACTIVATION_SKIP"), "{rt}");
     // ... and close sets both again, before the group's vgchange -an
     // (closers run last first).
-    let closers = |vg: &Value| {
-        let j = sample::bios_mbr();
-        let l = Layout::from_json(crate::json::parse(&j).unwrap()).unwrap();
-        let o = match crate::load::parse_args(&["l.json".to_string()]).unwrap() {
-            crate::load::Parsed::Run(o) => o,
-            _ => unreachable!(),
-        };
-        let m = Mapping::default();
-        let mut b = Builder {
-            layout: &l,
-            opts: &o,
-            names: Names {
-                layout: &l,
-                mapping: &m,
-                made: BTreeMap::new(),
-            },
-            problems: vec![],
-            notes: vec![],
-            codes: vec![],
-            note_codes: vec![],
-            closers: vec![],
-            openers: vec![],
-            kept: vec![],
-            pools: vec![],
-            filesystems: vec![],
-            datasets: vec![],
-            mount_points: vec![],
-            fam: None,
-            btrfs: BTreeMap::new(),
-            timeshift: BTreeMap::new(),
-            readonly_later: vec![],
-            be_mounts: vec![],
-            be_restored: vec![],
-            key_asks: vec![],
-            under: BTreeMap::new(),
-            accepted: BTreeSet::new(),
-            unmade: BTreeSet::new(),
-            own_first: None,
-            unlisted_btrfs_ways: vec![],
-            unlisted_globs: vec![],
-            grub_efi_written: None,
-        };
-        let mut out = vec![];
-        b.vg(vg, &mut out);
-        assert!(b.problems.is_empty(), "{:?}", b.problems);
-        b.closers
-            .iter()
-            .map(|c| c.argv.join(" "))
-            .collect::<Vec<_>>()
-    };
+    let closers = |vg: &Value| vg_plan(vg).0;
     let cl = closers(&ro_skip);
     let at = |w: &str| {
         cl.iter()
@@ -9244,6 +9251,70 @@ fn vg_text() {
         rt
     );
     assert_eq!(closers(&tagged), closers(&ro_skip));
+}
+
+/// The metadata file vgcfgrestore reads is one commit short of the source's
+/// seqno for each that follows it in the plan (vgcfgrestore's own, and
+/// close's lvchanges), so the restored group comes out at the source's, as
+/// the restored /etc/lvm/backup has it.  A group with thin pools keeps the
+/// dump's: lvcreate's commits aren't one per command.
+#[test]
+fn vg_restored_at_the_source_seqno() {
+    assert_eq!(restore_seqno(Some(2), 0), 1);
+    assert_eq!(restore_seqno(Some(9), 2), 6);
+    assert_eq!(restore_seqno(Some(1), 0), 0);
+    assert_eq!(restore_seqno(Some(1), 3), 0);
+    assert_eq!(restore_seqno(None, 0), 0);
+    let written = |vg: &Value| {
+        let (_, out) = vg_plan(vg);
+        let w: Vec<&Cmd> = out
+            .iter()
+            .filter(|c| c.write.as_deref().is_some_and(|f| f.ends_with(".vg")))
+            .collect();
+        assert_eq!(w.len(), 1, "{out:?}");
+        w[0].stdin.clone().unwrap()
+    };
+    let vg = crate::json::parse(
+        r#"{"name": "vg0", "id": "AAAA", "seqno": 3, "format": "lvm2", "status": ["READ", "WRITE"], "flags": [], "extent_size_bytes": 4194304,
+                "max_lv": 0, "max_pv": 0, "metadata_copies": 0,
+                "physical_volumes": [{"name": "pv0", "id": "PPPP", "device_hint": "/dev/md0", "dev_size_bytes": 1073741824, "pe_start_bytes": 1048576, "pe_count": 255, "status": ["ALLOCATABLE"]}],
+                "logical_volumes": [{"name": "root", "id": "LLLL", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "creation_host": "h", "creation_time": 1700000000,
+                  "segments": [{"start_extent": 0, "extent_count": 100, "type": "striped", "stripe_count": 1, "stripes": ["pv0", 0]}]}]}"#,
+    )
+    .unwrap();
+    // vgcfgrestore alone: 2 + 1.
+    let t = written(&vg);
+    assert!(
+        t.starts_with("vg0 {\n\tid = \"AAAA\"\n\tseqno = 2\n"),
+        "{t}"
+    );
+    assert_eq!(t, vg_metadata_at(&vg, 2).unwrap());
+    // The dump's own view is unchanged.
+    assert!(vg_metadata(&vg).unwrap().contains("\tseqno = 3\n"));
+    // A read-only LV with ACTIVATION_SKIP: close's two lvchanges, one
+    // commit each (0 + 1 + 2).
+    let ro_skip = crate::json::parse(&vg.compact().replacen(
+        "\"status\":[\"READ\",\"WRITE\",\"VISIBLE\"],\"flags\":[]",
+        "\"status\":[\"READ\",\"VISIBLE\"],\"flags\":[\"ACTIVATION_SKIP\"]",
+        1,
+    ))
+    .unwrap();
+    assert_eq!(
+        vg_plan(&ro_skip)
+            .0
+            .iter()
+            .filter(|c| c.starts_with("lvchange "))
+            .count(),
+        2
+    );
+    let t = written(&ro_skip);
+    assert!(t.contains("\tseqno = 0\n"), "{t}");
+    // Thin pools: the dump's seqno, as before.
+    let thin = crate::probe::lvm::sample::thin_vg();
+    let want = num(&thin, "seqno").unwrap();
+    let t = written(&thin);
+    assert!(t.contains(&format!("\tseqno = {want}\n")), "{t}");
+    assert_eq!(t, vg_metadata(&thin).unwrap());
 }
 
 /// A volume group name LVM wouldn't make (a `..` in it would put its

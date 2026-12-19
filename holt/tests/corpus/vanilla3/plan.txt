@@ -109,7 +109,7 @@ mkdir -p -m 700 /run/bko-holt/lvm
 cat > /run/bko-holt/lvm/vos-var.vg <<'EOF'
 vos-var {
 	id = "bkoLVM-0000-0000-0000-0000-0000-000004"
-	seqno = 2
+	seqno = 1
 	format = "lvm2"
 	status = ["RESIZEABLE", "READ", "WRITE"]
 	flags = []

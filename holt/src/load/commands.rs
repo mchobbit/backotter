@@ -2723,7 +2723,27 @@ fn tags_of(v: &Value) -> Option<Value> {
 /// vgcfgrestore puts them back.  Err when the group's, a PV's or an LV's name
 /// isn't one LVM would make (`sys::safe_lvm_name`): the group's names a
 /// file under `RUN_DIR/lvm`, and all of them are LVM's argv (ext-audit 001).
+/// At the dump's seqno; load writes `vg_metadata_at` (`restore_seqno`).
 pub fn vg_metadata(vg: &Value) -> Result<String, String> {
+    vg_metadata_at(vg, num(vg, "seqno").unwrap_or(1))
+}
+
+/// The seqno of the metadata file vgcfgrestore reads, so that the group
+/// comes out at the source's own SOURCE after vgcfgrestore and the WRITES
+/// metadata changes that follow it: each commits once more (vgcfgrestore
+/// writes the file's seqno + 1, an lvchange of a flag + 1; LVM 2.03.31).
+/// Not one more: the restored root's /etc/lvm/backup/VG is the source's, at
+/// SOURCE, and the first LVM command on the restored system that sees the
+/// group at another seqno (its boot's `vgchange -aay --autoactivation
+/// event`, even a `vgs`) archives that file and the group into
+/// /etc/lvm/archive, which it makes, and writes the backup anew (LVM's
+/// check_current_backup; BackShot1, Xubuntu 26.04 on x13).  0 at the least.
+pub(crate) fn restore_seqno(source: Option<u64>, writes: u64) -> u64 {
+    source.unwrap_or(1).saturating_sub(1 + writes)
+}
+
+/// `vg_metadata` with SEQNO for the group's seqno.
+pub(crate) fn vg_metadata_at(vg: &Value, seqno: u64) -> Result<String, String> {
     use crate::json::Obj;
     let lvm_name = |what: &str, n: String| {
         if crate::sys::safe_lvm_name(&n) {
@@ -2835,7 +2855,7 @@ pub fn vg_metadata(vg: &Value) -> Result<String, String> {
     }
     let body = Obj::new()
         .set("id", vg.get("id").cloned().unwrap_or(Value::Null))
-        .set("seqno", num(vg, "seqno").unwrap_or(1))
+        .set("seqno", seqno)
         .set("format", s(vg, "format").unwrap_or("lvm2".into()))
         .set(
             "status",
@@ -4156,6 +4176,8 @@ impl Builder<'_> {
             "700",
             &format!("{RUN_DIR}/lvm"),
         ]));
+        // (Its seqno is set below, once the plan's later writes are known.)
+        let text_at = out.len();
         out.push(Cmd::write_file(&file, text).why(format!(
             "volume group {name}: its metadata, for pvcreate and vgcfgrestore"
         )));
@@ -4406,6 +4428,23 @@ impl Builder<'_> {
             .zip(pvs.iter().map(|(d, _)| d.clone()))
             .collect();
         self.open_vg(&name, &devices, &pv_srcs, &read_only);
+        // The group's seqno after this plan, the source's (`restore_seqno`):
+        // vgcfgrestore's commit and close's lvchanges, one each.  Not with
+        // thin pools: lvcreate commits a pool or thin LV two or three times
+        // (a new spare), as the LVM version has it, so such a group keeps
+        // the dump's seqno in the file and comes out above the source's.
+        // Nor counted: the restore stage's thin snapshots (rawvol.rs), and
+        // a later load's open and close of a read-only LV, two each.
+        if thin.pools.is_empty() {
+            let writes = later
+                .iter()
+                .filter(|c| c.argv.first().is_some_and(|a| a == "lvchange"))
+                .count() as u64;
+            match vg_metadata_at(vg, restore_seqno(num(vg, "seqno"), writes)) {
+                Ok(t) => out[text_at].stdin = Some(t),
+                Err(e) => self.problems.push(format!("volume group {name:?}: {e}")),
+            }
+        }
         self.closers.extend(later);
     }
 

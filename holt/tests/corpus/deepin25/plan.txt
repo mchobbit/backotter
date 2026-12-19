@@ -66,7 +66,7 @@ mkdir -p -m 700 /run/bko-holt/lvm
 cat > /run/bko-holt/lvm/vg1797229412.vg <<'EOF'
 vg1797229412 {
 	id = "bkoLVM-0000-0000-0000-0000-0000-000002"
-	seqno = 4
+	seqno = 3
 	format = "lvm2"
 	status = ["RESIZEABLE", "READ", "WRITE"]
 	flags = []
